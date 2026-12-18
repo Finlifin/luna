@@ -401,6 +401,51 @@ fn bind_associated(b: *Binder, unit: *UnitElab<>) -> !ElabErr void {
     }
 }
 
+-- A disjunction is not a choice of a preferred constructor. Only
+-- publish the marker if each alternative proves it with its own facts.
+-- Calls still resolve through the usual overlay and dispatch protocol.
+fn common_copy(file: UnitInput, b: *Binder, unit: *UnitElab<>) -> !ElabErr void
+where
+    quote fc: *Fcu,
+    requires separated(b, unit),
+{
+    let iface? = unit.overlay.lookup(.resource(.copy)) else { return; }
+    let root = b.owner.node.*;
+    let hir = file.hir;
+    for i in 0usize..hir.node(root).unwrap().children.len_usize() {
+        let clause = hir.node(hir.child(root, i).unwrap()).unwrap();
+        continue while not (clause.element matches .clause(.clause_parameter)) or has(clause.flags, 1u16);
+        let name? = clause.name else { continue; }
+        let t? = b.binding(name)! else { continue; }
+        continue while fc.pool.sort(t) != .ty;
+        let every =
+            requirements.by_cases<fc>(file, unit, 0u32) do || -> !ElabErr bool {
+                let actual? = unit.ptc.proven_constructor(fc.pool, t) else { return false; }
+                var pt = luna_fcu.PerThread<fc>.new(0u8);
+                let outcome =
+                    luna_resolution
+                        .select_trait_impl(
+                            pt.ref,
+                            TypeRef.pure_core(actual),
+                            iface,
+                            Slice<TypeRef>.empty(),
+                            .runtime_phase,
+                            unit.overlay,
+                            unit.inf,
+                            unit.ptc,
+                        );
+                outcome match {
+                    .selected(_) => true,
+                    .budget_exceeded => error ElabErr.BudgetExhausted,
+                    _ => false,
+                }
+            }!;
+        if every {
+            provide_trait<fc>(file, unit, t, iface, Slice<TermId>.empty(), .runtime_phase, 0u32)!;
+        }
+    }
+}
+
 fn bind(
     unit: *UnitElab<>,
     file: UnitInput,
@@ -434,6 +479,7 @@ fn bind(
     let hir = file.hir;
     let phase: StagePhase = if row.modifiers.is_comptime { .comptime_phase } else { .runtime_phase }
 
+    var split = false;
     if row.item_tag == .trait_def {
         let subject = b.ref.receiver()!;
         let head = b.ref.nominal(decl)!;
@@ -466,11 +512,17 @@ fn bind(
             let parts = conjuncts<fc>(file, id)!;
 
             for k in 0usize..parts.len() {
+                if op<fc>(file, parts[k].*) == "or" {
+                    split = true;
+                }
                 bind_fact<fc>(b.ref, unit, file, parts[k].*, phase)!;
             }
         }
     }
 
+    if split and phase == .runtime_phase {
+        common_copy<fc>(file, b.ref, unit)!;
+    }
     if depth > 0u32 and row.item_tag == .impl_trait_def {
         bind_associated(b.ref, unit)!;
     }
@@ -1316,4 +1368,19 @@ test variadic_spec_views_use_checked_origins_without_runtime_collector {
                 code.ref,
             );
     std.panic.assert(bad matches error ElabErr.TypeMismatch);
+}
+
+test copy_from_type_cases_requires_the_marker_in_every_alternative {
+    var code = 0u16;
+    let defs =
+        "pub trait Clone {} pub trait Copy :- Clone {} "
+        "struct A {} struct B {} impl Clone for A {} impl Copy for A {} impl Clone for B {} ";
+    let access = "fn get(x:*T) -> T where T, requires T == A or T == B, { x.* }";
+    let missing = std.fmt.format("{}{}", defs, access);
+    let valid = std.fmt.format("{}impl Copy for B {{}} {}", defs, access);
+    std.panic.assert(expr_tests.program(valid.as_str(), code.ref, .builtin_protocols = true) matches _!);
+    std
+        .panic
+        .assert(expr_tests.program(missing.as_str(), code.ref, .builtin_protocols = true) matches error _);
+    std.panic.assert_eq(code, luna_base.diag_codes.E2225.number);
 }
