@@ -29,7 +29,14 @@ impl Rewrite<A, alloc> where A :- Allocator, quote alloc: lift *A {
         pool.try_runtime_hole(i.as(u16))
     }
 
-    fn run(*self, pool: *SemanticPool<.A = A, .allocator = alloc>, ty: TypeRef, args: Slice<TypeRef>, depth: u32) -> !AllocErr TermId {
+    fn run(
+        *self,
+        pool: *SemanticPool<.A = A, .allocator = alloc>,
+        ty: TypeRef,
+        args: Slice<TypeRef>,
+        depth: u32,
+        .receiver: ?Tuple<DeclId, TypeRef> = null,
+    ) -> !AllocErr TermId {
         let id = ty.core;
         let tag = pool.tag_of(id);
         let data = pool.data_of(id);
@@ -39,6 +46,15 @@ impl Rewrite<A, alloc> where A :- Allocator, quote alloc: lift *A {
         }
         if tag == RawTermTag.RIGID_RUNTIME and self.abstract_rigid.* {
             return self.atom(pool, RuntimeAtom { kind: .rigid_param, payload_a: data, payload_b: 0u32 });
+        }
+
+        -- The receiver belongs to the caller. Lift through nested binders
+        -- like any other argument and never substitute inside the argument.
+        if tag == RawTermTag.RIGID_TYPE {
+            let (owner, replacement)? = receiver else { return id; }
+            return id while data != owner.raw_u32();
+            let shifted = pool.shift_bound(replacement.core, depth, 0u32)!;
+            return self.run(pool, TypeRef.with_env(shifted, replacement.env), Slice<TypeRef>.empty(), 0u32);
         }
         if tag == RawTermTag.BOUND or tag == RawTermTag.BOUND_LARGE {
             let (level, index, sort) = pool.bound_parts(id);
@@ -54,7 +70,7 @@ impl Rewrite<A, alloc> where A :- Allocator, quote alloc: lift *A {
         }
         if data_is_term(tag) {
             let sub = TypeRef.with_env(TermId.from_raw(data).unwrap(), ty.env);
-            let inner = self.run(pool, sub, args, depth)!;
+            let inner = self.run(pool, sub, args, depth, .receiver = receiver)!;
             return id while inner.raw_u32() == data;
             return pool.try_alloc_term(tag, inner.raw_u32());
         }
@@ -69,7 +85,7 @@ impl Rewrite<A, alloc> where A :- Allocator, quote alloc: lift *A {
             var w = raw;
             if fields.step(i, raw) == .term {
                 let sub = TypeRef.with_env(TermId.from_raw(raw).unwrap(), ty.env);
-                w = self.run(pool, sub, args, inner_depth)!.raw_u32();
+                w = self.run(pool, sub, args, inner_depth, .receiver = receiver)!.raw_u32();
             }
             changed = changed or w != raw;
             words.try_push(w)!;
@@ -136,7 +152,7 @@ impl:substitutions SemanticPool<.A = A, .allocator = alloc> where A :- Allocator
         self.try_intern(tag, 0u32, words.as_slice())
     }
 
-    pub fn try_instantiate(*self, ty: TypeRef, args: Slice<TypeRef>) -> !AllocErr TypeRef
+    pub fn try_instantiate(*self, ty: TypeRef, args: Slice<TypeRef>, .receiver: ?Tuple<DeclId, TypeRef> = null) -> !AllocErr TypeRef
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
@@ -146,7 +162,7 @@ impl:substitutions SemanticPool<.A = A, .allocator = alloc> where A :- Allocator
                 and system(),
     {
         var map = Rewrite<A, alloc>.new(false);
-        let core = map.run(self, ty, args, 0u32)!;
+        let core = map.run(self, ty, args, 0u32, .receiver = receiver)!;
         TypeRef.with_env(core, self.try_intern_env(map.atoms.as_slice())!)
     }
 
@@ -263,4 +279,22 @@ impl:substitutions SemanticPool<.A = A, .allocator = alloc> where A :- Allocator
     {
         deliver_alloc<alloc>(self.try_canonicalize_open_key(owner, decl, ordinary, signature, domains))
     }
+}
+
+test receiver_substitution_lifts_under_function_binders_without_reentering_input {
+    var pool = SemanticPool<>.new();
+    let iface = DeclId.new(15u32).unwrap();
+    let rigid = pool.alloc_term(RawTermTag.RIGID_TYPE, iface.raw_u32());
+    let other = pool.alloc_term(RawTermTag.RIGID_TYPE, 16u32);
+    let local = pool.try_bound(0u32, 0u32, 0u32).unwrap();
+    let words = [rigid.raw_u32(), 2u32, local.raw_u32(), other.raw_u32()];
+    let input = TypeRef.pure_core(pool.intern(RawTermTag.FUNCTION, 0u32, words.as_slice()));
+    let args = [TypeRef.pure_core(TermId.TY_BOOL)];
+    let sig = pool.try_instantiate(input, args.as_slice(), .receiver = (iface, TypeRef.pure_core(local))).unwrap();
+    let lifted = pool.try_bound(1u32, 0u32, 0u32).unwrap();
+    std.panic.assert_eq(pool.extra_word(sig.core, 0usize).unwrap(), lifted.raw_u32());
+    std.panic.assert_eq(pool.extra_word(sig.core, 2usize).unwrap(), local.raw_u32());
+    std.panic.assert_eq(pool.extra_word(sig.core, 3usize).unwrap(), other.raw_u32());
+    let same = pool.try_instantiate(input, args.as_slice(), .receiver = (iface, TypeRef.pure_core(rigid))).unwrap();
+    std.panic.assert_eq(same, input);
 }

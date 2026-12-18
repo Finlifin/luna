@@ -164,7 +164,10 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         -- A method binder protects its own parameters while the outer
         -- receiver substitution crosses the entire function signature.
         let nested = member.is_some() and self.member_binder(member.unwrap())!;
-        let specialized = if nested { fc.pool.try_instantiate(TypeRef.with_env(original, t.env), args).unwrap().core } else { original }
+        if nested {
+            return fc.pool.try_instantiate(TypeRef.with_env(original, t.env), args, .receiver = (iface, t)).unwrap().core;
+        }
+        let specialized = original;
         let sig? = self.callable(specialized) else { return error ElabErr.InvalidCall; }
         let count = fc.pool.extra_word(sig, 1usize).unwrap().as(usize);
         var words = Vec<u32>.new();
@@ -174,13 +177,7 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             var word = raw;
             if i == 0usize or (i >= 2usize and i < count + 2usize) {
                 let part = TermId.from_raw(raw).ok_or(ElabErr.InvalidType)!;
-                let actual = if fc.pool.tag_of(part) == RawTermTag.RIGID_TYPE and fc.pool.data_of(part) == iface.raw_u32() {
-                    t
-                } else if nested {
-                    ty(part)
-                } else {
-                    fc.pool.try_instantiate(TypeRef.with_env(part, t.env), args).unwrap()
-                }
+                let actual = fc.pool.try_instantiate(TypeRef.with_env(part, t.env), args, .receiver = (iface, t)).unwrap();
                 word = actual.core.raw_u32();
                 changed = changed or raw != word;
             }
@@ -497,4 +494,27 @@ test method_qualification_binds_trait_defaults_to_the_actual_receiver {
                 code.ref,
             );
     std.panic.assert(bad matches error ElabErr.InvalidCall);
+}
+
+test assumed_trait_receivers_substitute_nested_associated_projections {
+    var code = 0u16;
+    let body =
+        expr_tests
+            .program(
+                "pure comptime trait Stream { assoc Item: Type; comptime fn next(self) -> ?Item; } comptime fn pull(x:J) -> ?J.Item where J :- Stream { var rhs = x; rhs.as(Stream).next() }",
+                code.ref,
+            )
+            .unwrap();
+    std.panic.assert_eq(body.witnesses_slice().len(), 1usize);
+}
+
+test assumed_trait_receivers_reject_different_owners {
+    var code = 0u16;
+    let bad =
+        expr_tests
+            .program(
+                "pure comptime trait Stream { assoc Item: Type; comptime fn next(self) -> ?Item; } comptime fn pull(x:J, y:U) -> ?U.Item where J :- Stream, U :- Stream { var rhs = x; rhs.as(Stream).next() }",
+                code.ref,
+            );
+    std.panic.assert(bad matches error ElabErr.TypeMismatch);
 }
