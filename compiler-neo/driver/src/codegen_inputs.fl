@@ -15,6 +15,7 @@ fn snapshot(
     cases: Vec<luna_iir.CodegenOptionCase>,
     .methods: Vec<luna_iir.CodegenMethod> = Vec<luna_iir.CodegenMethod>.new(),
     .sources: ?*source_map.SourceMap<> = null,
+    .full_debug: bool = false,
 ) -> &fc !DriverErr CodegenInfo {
     var decls = Vec<CodegenDecl>.new();
     var fields = Vec<TermId>.new();
@@ -86,8 +87,12 @@ fn snapshot(
         decls.push(row);
     }
     var intrinsics = Vec<CodegenIntrinsic>.new();
+    var debug = DebugTable {}
     for i in 0usize..units.len() {
         collect_intrinsics(units[i], intrinsics.ref)!;
+        if sources is map? do {
+            collect_debug(fc, units[i], map, debug.ref, hash.ref, full_debug)!;
+        }
         let decl = units[i].key.decl.*.index();
         decls[decl].link.* = units[i].link_attrs.*;
     }
@@ -109,6 +114,7 @@ fn snapshot(
         hash.write_u64(fc.pool.content_hash(row.subject));
     }
     CodegenInfo {
+        debug: debug,
         methods: methods,
         intrinsics: intrinsics,
         option_cases: cases,
@@ -197,5 +203,98 @@ test resolved_intrinsics_collapse_duplicates_and_reject_conflicting_bindings {
             std.panic.assert_eq(rows.len(), (i + 1usize).min(2usize));
             std.panic.assert_eq(rows[rows.len() - 1usize].operation.*, IntrinsicOperation.count_ones);
         }
+    }
+}
+
+use luna_base.{ItemRelSpan, SymId}
+use luna_fcu.DeclSource;
+use luna_iir.{DebugLocal, DebugPosition, DebugRange, DebugTable}
+use source_map.SourceMap;
+
+fn position(map: *SourceMap<>, src: DeclSource, span: ItemRelSpan) -> !DriverErr DebugPosition {
+    let (byte, _)? = span.to_file_range(src.byte_origin) else { return DebugPosition {} }
+    let offset = byte.as(usize);
+    let index = map.byte_line_index(src.file, offset).ok_or(DriverErr.CompilationFailed)!;
+    let row = map.line(src.file, index).ok_or(DriverErr.CompilationFailed)!;
+    let column = offset - row.byte_start + 1usize;
+    DebugPosition { line: index.as(u32) + 1u32, column: if column <= u16.MAX.as(usize) { column.as(u32) } else { 0u32 } }
+}
+
+fn collect_debug(fc: *Fcu<>, unit: *IirUnit<>, map: *SourceMap<>, table: *DebugTable, hash: *Blake3Hasher, full: bool) -> !DriverErr void {
+    let key = unit.physical_key.*;
+    return while table.ranges.get(key).is_some();
+    let src? = fc.decls.source(key.decl) else { return; }
+    let start = table.positions.len();
+    let first = table.locals.len();
+    let anchor = position(map, src, ItemRelSpan.SYNTHETIC)!;
+    if full {
+        let guard = fc.decls.body(key.decl).ok_or(DriverErr.CacheCorrupted)!;
+        collect_locals(guard.view(), src, map, table, anchor)!;
+    }
+    hash.write_u64(unit.inst_count().as(u64));
+    for i in 0usize..unit.inst_count() {
+        let id = IirInstId.new(i.as(u32)).unwrap();
+        let at = position(map, src, unit.span_of(id).ok_or(DriverErr.CompilationFailed)!)!;
+        hash.write_u32(at.line);
+        hash.write_u32(at.column);
+        table.positions.push(at);
+        continue while not full or unit.op_of(id) != RawIirOp.LET_LOCAL;
+        let view = IirInstView<.unit = unit> { id: id }
+        let .let_local(store) = view else { return error DriverErr.CompilationFailed; }
+        let pos = first + store.target.index();
+        if pos < table.locals.len() {
+            table.locals[pos].position.* = at;
+        }
+    }
+    hash.write_u64((table.locals.len() - first).as(u64));
+    for i in first..table.locals.len() {
+        let local = table.locals.get(i).unwrap();
+        let name = fc.strings.get(local.name).unwrap_or("");
+        hash.write_u64(name.byte_length());
+        hash.write_str(name);
+        hash.write_u32(local.position.line);
+        hash.write_u32(local.position.column);
+        hash.write_u32(local.argument.unwrap_or(0u32));
+    }
+    let positions = ExtraSlice.new(start.as(u32), unit.inst_count().as(u32)).ok_or(DriverErr.CompilationFailed)!;
+    let locals = ExtraSlice.new(first.as(u32), (table.locals.len() - first).as(u32)).ok_or(DriverErr.CompilationFailed)!;
+    let _ = table.ranges.insert(key, DebugRange { positions: positions, locals: locals });
+}
+
+fn collect_locals(body: *luna_body_ir.BodyIr<>, src: DeclSource, map: *SourceMap<>, table: *DebugTable, anchor: DebugPosition) -> !DriverErr void {
+    let first = table.locals.len();
+    var ordinal = 0u32;
+    for i in 0usize..body.locals_slice().len() {
+        let local = body.locals_slice()[i].*;
+        let argument = local.is_param and not local.is_comptime and not local.is_env_param;
+        if argument {
+            ordinal += 1u32;
+        }
+        let name = if local.is_comptime or local.is_env_param { SymId.EMPTY } else { local.name }
+        table.locals.push(DebugLocal { name: name, position: anchor, argument: if argument { ordinal } else { null } });
+    }
+    for i in 0usize..body.pat_count() {
+        let pat = luna_body_ir.PatId.new(i.as(u32)).unwrap();
+        let local? = body.binding_local(pat) else { continue; }
+        let span = body.pat_spans_slice()[i].*;
+        table.locals[first + local.index()].position.* = position(map, src, span)!;
+    }
+}
+
+test debug_dump_tracks_instructions_and_visible_stack_variables {
+    let req = requests.SemanticRequest { path: "compiler-neo/driver/fixtures/wave7/debug.fl" }
+    for mode in 0usize..2usize {
+        var opts = requests.SessionOptions.default_options();
+        opts.no_cache = true;
+        opts.debug = if mode == 0usize { .lines } else { .full }
+        var driver = engine.DriverEngine<>.new(opts);
+        let dump = driver.execute_semantic(.dump_cmd(.llvm), req).unwrap();
+        std.panic.assert_eq(dump.exit_code, 0i32);
+        let text = dump.payload.as_str();
+        std.panic.assert(text.contains("DILocation(line: 2, column:"));
+        std.panic.assert(text.contains("DILocation(line: 3, column:"));
+        std.panic.assert(text.contains("DILocation(line: 7, column:"));
+        std.panic.assert_eq(text.contains("DILocalVariable(name: \"value\", arg: 1"), mode == 1usize);
+        std.panic.assert_eq(text.contains("DILocalVariable(name: \"delta\""), mode == 1usize);
     }
 }

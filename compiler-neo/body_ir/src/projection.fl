@@ -5,7 +5,7 @@
     its constructor. Handles are relocated by the body image writer.
 -}
 use body.BodyIr;
-use body_ids.RawPatOp;
+use body_ids.{LocalIdx, PatId, RawPatOp}
 use luna_base.{DeclId, ExtraSlice}
 use luna_pool.TermId;
 use std.mem.Allocator;
@@ -62,5 +62,14 @@ impl:projections BodyIr<.A = A, .allocator = alloc> where A :- Allocator, quote 
         }
         return null while not part.valid(self.expr_count());
         part
+    }
+
+    pub fn binding_local(*self, pat: PatId) -> ?LocalIdx {
+        let op = self.pat_op(pat)?;
+        return null while op != RawPatOp.BINDING and op != RawPatOp.OBSERVE;
+        let payload = self.pat_data(pat)?;
+        let local = LocalIdx.new(payload'bitvec[0..32].as(u32))?;
+        return null while local.index() >= self.locals_slice().len();
+        local
     }
 }

@@ -172,13 +172,6 @@ fn render(ctx: *llvm_kit.Context, ir: *llvm_kit.Module, cgu: *CguUnit<>, pool: *
         }
     }
     var module = Program { ctx: ctx, ir: ir, cgu: cgu, pool: pool, cfg: cfg, world: world.ref }
-    for i in 0usize..cgu.units.len() {
-        let unit = cgu.units[i];
-        luna_iir.verify_iir_unit(unit, pool)! {
-            _ => return error LlvmBackendErr.VerificationFailed,
-        }
-        emit_fn.function(unit, module.ref)!;
-    }
     if cfg.debug.* != .none {
         let detail = if cfg.debug.* == .full { llvm_kit.DebugDetail.full } else { llvm_kit.DebugDetail.lines }
         var primary: str = "<generated>";
@@ -193,20 +186,21 @@ fn render(ctx: *llvm_kit.Context, ir: *llvm_kit.Module, cgu: *CguUnit<>, pool: *
         let debug = ir.debug_info(primary, ".", detail, cfg.opt_level.* != 0u8 or cfg.opt_size.* != 0u8)! {
             _ => return error LlvmBackendErr.EmitFailed,
         }
-        if cfg.info.* is info? do {
-            for i in 0usize..cgu.units.len() {
-                let unit = cgu.units[i];
-                let d? = module.decl(unit.key.decl.*) else { continue; }
-                let file? = d.source_path else { continue; }
-                let path = info.strings.*.get(file).ok_or(LlvmBackendErr.VerificationFailed)!;
-                let symbol = module.symbol(unit.physical_key.*);
-                debug.annotate(symbol.as_str(), d.source_line, .file = path)! {
-                    _ => return error LlvmBackendErr.EmitFailed,
-                }
-            }
-        }
+        definitions(module.ref, debug.ref)!;
         debug.annotate_all()! {
             _ => return error LlvmBackendErr.EmitFailed,
         }
+    } else {
+        definitions(module.ref, null)!;
+    }
+}
+
+fn definitions(module: *Program, session: ?*llvm_kit.DebugInfo) -> !LlvmBackendErr void {
+    for i in 0usize..module.cgu.*.units.len() {
+        let unit = module.cgu.*.units[i];
+        luna_iir.verify_iir_unit(unit, module.pool.*)! {
+            _ => return error LlvmBackendErr.VerificationFailed,
+        }
+        emit_fn.function(unit, module, .debug = session)!;
     }
 }

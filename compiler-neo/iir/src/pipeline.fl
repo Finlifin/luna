@@ -112,6 +112,7 @@ pub struct CodegenOptionCase {
 derive Clone, Copy, Eq, Debug for CodegenOptionCase;
 
 pub struct CodegenInfo {
+    pub debug: debug.DebugTable = debug.DebugTable {},
     pub option_cases: Vec<CodegenOptionCase> = Vec<CodegenOptionCase>.new(),
     pub methods: Vec<CodegenMethod> = Vec<CodegenMethod>.new(),
     pub intrinsics: Vec<CodegenIntrinsic> = Vec<CodegenIntrinsic>.new(),

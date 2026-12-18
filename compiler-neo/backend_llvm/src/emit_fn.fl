@@ -52,6 +52,10 @@ struct Writer {
     ctx: u32 = 0u32,
     cont: u32 = 0u32,
 
+    impl use @emit_debug.source_debug;
+
+    source_range: ?luna_iir.DebugRange = null,
+    position: luna_iir.DebugPosition = luna_iir.DebugPosition {},
     terminated: bool = false,
     depth: u32 = 0u32,
     returns: LlvmTypeKind = .unit_type,
@@ -153,6 +157,9 @@ impl Writer {
 
     fn mark(*self, label: u32) {
         self.builder.* = self.block(label).builder();
+        if self.source_range.*.is_some() {
+            self.set_source(self.position.*);
+        }
         self.terminated.* = false;
     }
 
@@ -199,19 +206,25 @@ impl Writer {
         self.module.*.kind(self.core(id)!)
     }
 
-    fn allocate_locals(*self) -> !LlvmBackendErr void {
+    fn allocate_locals(*self, .debug: ?*llvm_kit.DebugInfo = null) -> !LlvmBackendErr void {
         let unit = self.unit.*;
         let module = self.module.*;
         for i in 0usize..unit.locals.len() {
             let t = unit.locals.get(i).unwrap().core;
             let k = module.kind(t)!;
             let ty = if k == .unit_type { LlvmTypeKind.integer(8u32) } else { k }
-            self.locals.push(self.result_slot(ty));
+            let storage = self.f.*.aligned_slot(self.ty(ty), 16u32).unwrap();
+            self.locals.push(self.keep(.pointer, storage.address()).id);
+            if debug is session? do {
+                if k != .unit_type {
+                    self.debug_local(session, i, t, storage)!;
+                }
+            }
         }
     }
 }
 
-fn function(unit: *IirUnit<>, module: *Program) -> !LlvmBackendErr void {
+fn function(unit: *IirUnit<>, module: *Program, .debug: ?*llvm_kit.DebugInfo = null) -> !LlvmBackendErr void {
     let name = module.symbol(unit.physical_key.*);
     let link = unit.link_attrs.*;
     let target = abi.target_abi(module.cfg.*.target.*, link.call_conv);
@@ -335,7 +348,10 @@ fn function(unit: *IirUnit<>, module: *Program) -> !LlvmBackendErr void {
             }
         }
     }
-    w.allocate_locals()!;
+    if debug is session? do {
+        w.begin_debug(session, name.as_str())!;
+    }
+    w.allocate_locals(.debug = debug)!;
     w.prepare_drops()!;
     for i in 0usize..plans.len() {
         let plan = plans.get(i).unwrap();
@@ -377,8 +393,15 @@ impl Writer {
         return Value.EMPTY while self.terminated.*;
         return error LlvmBackendErr.VerificationFailed while self.depth.* >= 1024u32;
         self.depth.* += 1u32;
+        let parent = self.position.*;
+        if self.source_range.*.is_some() {
+            self.instruction_location(id)!;
+        }
         let v = self.emit(id)!;
         self.save_temp(id, v);
+        if self.source_range.*.is_some() {
+            self.set_source(parent);
+        }
         self.depth.* -= 1u32;
         v
     }

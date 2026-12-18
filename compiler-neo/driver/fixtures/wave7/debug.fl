@@ -1,0 +1,8 @@
+fn increment(value: i32) -> i32 {
+    let delta = value + 2i32;
+    if delta > 20i32 { delta * 2i32 } else { delta }
+}
+
+fn main() -> i32 {
+    increment(19i32)
+}

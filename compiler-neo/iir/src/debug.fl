@@ -1,0 +1,37 @@
+{-
+    Immutable source coordinates for a codegen session. A physical instance
+    indexes its own cold range after optimization. No source text or backend
+    handle is retained in a semantic body.
+-}
+use keys.PhysicalCodegenKey;
+use luna_base.{ExtraSlice, SymId}
+use std.collections.HashMap;
+use std.prelude.*;
+
+pub struct DebugPosition {
+    pub line: u32 = 0u32,
+    pub column: u32 = 0u32,
+}
+
+derive Clone, Copy, Eq, Debug for DebugPosition;
+
+pub struct DebugLocal {
+    pub name: SymId,
+    pub position: DebugPosition,
+    pub argument: ?u32,
+}
+
+derive Clone, Copy for DebugLocal;
+
+pub struct DebugRange {
+    pub positions: ExtraSlice,
+    pub locals: ExtraSlice,
+}
+
+derive Clone, Copy for DebugRange;
+
+pub struct DebugTable {
+    pub ranges: HashMap<PhysicalCodegenKey, DebugRange> = HashMap<PhysicalCodegenKey, DebugRange>.new(),
+    pub positions: Vec<DebugPosition> = Vec<DebugPosition>.new(),
+    pub locals: Vec<DebugLocal> = Vec<DebugLocal>.new(),
+}

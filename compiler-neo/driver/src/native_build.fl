@@ -44,7 +44,14 @@ impl Native {
         let units = codegen.instances<fc>(self.pkg.*, selected, opts, self.bindings.*, null, .cases = cases.ref, .methods = methods.ref)!;
         let info =
             codegen_inputs
-                .snapshot(fc, units.as_slice(), cases, .methods = methods, .sources = if opts.debug == .none { null } else { self.sources.* })!;
+                .snapshot(
+                    fc,
+                    units.as_slice(),
+                    cases,
+                    .methods = methods,
+                    .full_debug = opts.debug == .full,
+                    .sources = if opts.debug == .none { null } else { self.sources.* },
+                )!;
         let cfg = CodegenConfig {
             target: opts.target,
             opt_level: opts.opt_level,

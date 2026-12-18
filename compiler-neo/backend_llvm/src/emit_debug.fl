@@ -1,0 +1,63 @@
+{-
+    Locations belong to the active recursive expression. Restore the
+    parent's location after its child and propagate it to fresh blocks.
+    Generated thunks are annotated separately after their definitions.
+-}
+use backend.LlvmBackendErr;
+use emit_fn.Writer;
+use luna_iir.{DebugPosition, IirInstId}
+use luna_pool.TermId;
+use std.prelude.*;
+
+impl:source_debug Writer {
+    fn begin_debug(*self, session: *llvm_kit.DebugInfo, symbol: str) -> !LlvmBackendErr void {
+        let module = self.module.*;
+        let info? = module.cfg.*.info.* else { return; }
+        let key = self.unit.*.physical_key.*;
+        let d? = module.decl(key.decl) else { return; }
+        let file? = d.source_path else { return; }
+        let path = info.strings.*.get(file).ok_or(LlvmBackendErr.VerificationFailed)!;
+        session.annotate(symbol, d.source_line, .file = path)! {
+            _ => return error LlvmBackendErr.EmitFailed,
+        }
+        self.source_range.* = info.debug.ranges.get(key);
+        self.set_source(DebugPosition { line: d.source_line });
+    }
+
+    fn set_source(*self, position: DebugPosition) {
+        self.position.* = position;
+        self.builder.set_location(position.line, position.column).unwrap();
+    }
+
+    fn instruction_location(*self, id: IirInstId) -> !LlvmBackendErr void {
+        let range? = self.source_range.* else { return; }
+        return error LlvmBackendErr.VerificationFailed while id.index() >= range.positions.len_usize();
+        let info = self.module.*.cfg.*.info.*.ok_or(LlvmBackendErr.VerificationFailed)!;
+        let at = info.debug.positions.get(range.positions.start_usize() + id.index()).ok_or(LlvmBackendErr.VerificationFailed)!;
+        self.set_source(at);
+    }
+
+    fn debug_local(*self, session: *llvm_kit.DebugInfo, local: usize, ty: TermId, storage: llvm_kit.StackSlot) -> !LlvmBackendErr void {
+        let range? = self.source_range.* else { return; }
+        return while local >= range.locals.len_usize();
+        let m = self.module.*;
+        let info = m.cfg.*.info.*.ok_or(LlvmBackendErr.VerificationFailed)!;
+        let row = info.debug.locals.get(range.locals.start_usize() + local).ok_or(LlvmBackendErr.VerificationFailed)!;
+        let name = info.strings.*.get(row.name).unwrap_or("");
+        return while name.is_empty();
+        let signed = if m.pool.*.integer_shape(ty) is shape? do { shape.signed } else { ty == TermId.TY_ISIZE }
+        session
+            .declare_local(
+                self.builder,
+                storage,
+                name,
+                row.position.line,
+                .column = row.position.column,
+                .signed = signed,
+                .argument = row.argument,
+                .pointer_bits = m.bits(),
+            )! {
+            _ => return error LlvmBackendErr.EmitFailed,
+        }
+    }
+}

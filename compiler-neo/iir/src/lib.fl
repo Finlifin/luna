@@ -1,6 +1,7 @@
 {-
     `luna_iir` — 高阶具体 IIR、独立优化管线与后端无关 `CodegenBackend` 显式导出入口。
 -}
+pub use debug.{DebugLocal, DebugPosition, DebugRange, DebugTable}
 pub use dynamic.{interface_methods, runtime_signature}
 pub use keys.{EnvAbiKind, MonoKey, PhysicalCodegenKey, RuntimeEnvShapeId}
 pub use pipeline.{
