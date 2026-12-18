@@ -18,7 +18,8 @@ fn image_data(abi: Digest128) -> !FlimgErr Vec<u8> {
     var exports = Swiss.new(40usize)!;
     for i in 0u32..40u32 {
         let text = std.fmt.format("x字段{}", i);
-        let key = strings.intern(text.as_str())! {
+        let saved = if i < 20u32 { strings.intern(text.as_str()) } else { strings.intern_generated(text.as_str()) }
+        let key = saved! {
             _ => return error FlimgErr.ImageTooLarge,
         }
         exports.insert(export_hash(1u32, text.as_str()), 1u32, key.raw_u32(), ExtraSlice.new(i, 1u32).unwrap())!;

@@ -16,9 +16,7 @@ fn text(map: *SourceMap<>, span: DiagSpan) -> &map.buffer() str {
 
 fn show(map: *SourceMap<>, strings: *StringPool<>, row: Hit, detail: str, format: OutputFormat, out: *String<>) -> !DriverErr void {
     let span = row.span;
-    let kind = if row.kind is id? do { strings.get(id).unwrap() } else { "expression" }
     let file = span.file;
-    let name = strings.get(row.spelling).unwrap_or("");
     let path = String<>.from_str(map.name(file).ok_or(DriverErr.InvalidRequest)!);
     let (line, column) = coordinate(map, file, span.start.as(usize))!;
     let (end_line, end_column) = coordinate(map, file, (span.start + span.len).as(usize))!;
@@ -28,8 +26,9 @@ fn show(map: *SourceMap<>, strings: *StringPool<>, row: Hit, detail: str, format
         out.push_str(",\"path\":");
         json_quote(out, path.as_str());
         out.push_str(",\"name\":");
-        json_quote(out, name);
+        json_quote(out, strings.get(row.spelling).unwrap_or(""));
         out.push_str(",\"kind\":");
+        let kind = if row.kind is id? do { strings.get(id).unwrap() } else { "expression" }
         json_quote(out, kind);
         out.push_str(",\"detail\":");
         json_quote(out, detail);
@@ -38,6 +37,8 @@ fn show(map: *SourceMap<>, strings: *StringPool<>, row: Hit, detail: str, format
         std.fmt.format_into(out, ",\"definition\":{},\"generated\":{}", row.definition, row.generated);
         out.push_str("}");
     } else {
+        let kind = if row.kind is id? do { strings.get(id).unwrap() } else { "expression" }
+        let name = strings.get(row.spelling).unwrap_or("");
         std.fmt.format_into(out, "{}:{}:{} {} {}", path, line + 1usize, column + 1usize, kind, name);
         if format == .text and not detail.is_empty() {
             std.fmt.format_into(out, "  {}", detail);

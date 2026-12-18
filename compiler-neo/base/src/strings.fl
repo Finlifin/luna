@@ -3,8 +3,9 @@
 
     设计理由：
     - 避免 `intern_kit.StringInterner` 对每个符号单独堆分配 `String` 的开销与缺失借用视图问题。
-    - 所有符号 UTF-8 字节紧密追加在单一连续 `bytes: Vec<u8>` 中，元数据为紧凑 `(offset: u32, len: u32)`，
-      开放寻址索引采用固定种子 `stable_hash64_str`（跨进程确定性，可直接落盘 `.flimg`）。
+    - 源码的 UTF-8 字节紧密追加在连续 `bytes: Vec<u8>` 中，元数据为紧凑 `(offset: u32, len: u32)`，
+      开放寻址索引采用固定种子 `stable_hash64_str`。并行求值生成的文本拥有独立且稳定的缓冲区，
+      与源码共享符号索引，写入 `.flimg` 时按镜像符号顺序连续输出。
     - 暴露 `spec fn buffer(*self) -> MemoryView`，使 `get(*self, id) -> &self.buffer() str`
       完全零拷贝并受 Flurry 可达性系统保护。
 
@@ -18,6 +19,7 @@ use hash.stable_hash64_str;
 use ids.SymId;
 use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
 use std.prelude.*;
+use std.sync.Mutex;
 
 const EMPTY_SLOT: u32 = u32.MAX;
 const INITIAL_BUCKETS: usize = 64usize;
@@ -43,6 +45,13 @@ where
     requires A :- Allocator,
     quote .allocator: lift *A = DefaultAllocator.default,
 {
+    -- Source text is packed before handing the pool to workers. Each
+    -- synthesized string owns immutable bytes so publishing a new symbol
+    -- never invalidates views held by another worker. Only the shared
+    -- index and tail descriptors need synchronization.
+    gate: Mutex<u8>,
+    generated: Vec<String<.A = A, .allocator = allocator>, .A = A, .allocator = allocator>,
+    generated_bytes: usize = 0usize,
     bytes: Vec<u8, .A = A, .allocator = allocator>,
     entries: Vec<SymEntry, .A = A, .allocator = allocator>,
     buckets: Vec<u32, .A = A, .allocator = allocator>,
@@ -55,11 +64,11 @@ where
     quote alloc: lift *A,
 {
     pub spec fn buffer(*self) -> MemoryView {
-        self.bytes.buffer()
+        union_view(self.bytes.buffer(), self.generated)
     }
 
     pub spec fn meta_view(*self) -> MemoryView {
-        union_view(self.entries.buffer(), self.buckets.buffer())
+        union_view(self.entries.buffer(), self.buckets.buffer(), self.generated.buffer())
     }
 
     pub fn try_new() -> !AllocErr Self {
@@ -73,24 +82,42 @@ where
         let h = stable_hash64_str("");
         let slot = h.as(usize) % INITIAL_BUCKETS;
         buckets.set(slot, 0u32);
-        Self { bytes: bytes, entries: entries, buckets: buckets }
+        Self {
+            gate: Mutex<u8>.new(0u8),
+            generated: Vec<String<.A = A, .allocator = alloc>, .A = A, .allocator = alloc>.new(),
+            bytes: bytes,
+            entries: entries,
+            buckets: buckets,
+        }
     }
 
     pub fn new() -> !DecideAllocErr(alloc) Self {
         deliver_alloc<alloc>(Self.try_new())
     }
 
-    pub fn len(*self) -> usize = self.entries.len();
+    fn count(*self) -> usize = self.entries.len() + self.generated.len();
 
-    pub fn byte_len(*self) -> usize = self.bytes.len();
+    pub fn len(*self) -> usize {
+        let guard = self.gate.lock();
+        self.count()
+    }
 
-    pub fn raw_bytes(*self) -> &self.buffer() Slice<u8> {
+    pub fn byte_len(*self) -> usize {
+        let guard = self.gate.lock();
+        self.bytes.len() + self.generated_bytes.*
+    }
+
+    -- Only the compact source prefix is contiguous.
+    pub fn source_bytes(*self) -> &self.buffer() Slice<u8> {
         self.bytes.as_slice()
     }
 
     pub fn get(*self, id: SymId) -> &self.buffer() ?str {
         let idx = id.index();
-        return null while idx >= self.entries.len();
+        if idx >= self.entries.len() {
+            let guard = self.gate.lock();
+            return self.generated.get_ref(idx - self.entries.len())?.as_str();
+        }
         let entry? = self.entries.get(idx) else { return null; }
         let start = entry.offset.as(usize);
         let end = start + entry.len.as(usize);
@@ -102,6 +129,15 @@ where
     }
 
     fn entry_matches(*self, sym_idx: u32, needle: Slice<u8>) -> bool {
+        if sym_idx.as(usize) >= self.entries.len() {
+            let text? = self.generated.get_ref(sym_idx.as(usize) - self.entries.len()) else { return false; }
+            let bytes = str_as_bytes(text.as_str());
+            return false while bytes.len() != needle.len();
+            for i in 0usize..needle.len() {
+                return false while bytes[i].* != needle[i].*;
+            }
+            return true;
+        }
         let entry? = self.entries.get(sym_idx.as(usize)) else { return false; }
         return false while entry.len.as(usize) != needle.len();
         let start = entry.offset.as(usize);
@@ -113,6 +149,11 @@ where
     }
 
     pub fn lookup(*self, text: str) -> ?SymId {
+        let guard = self.gate.lock();
+        self.find(text)
+    }
+
+    fn find(*self, text: str) -> ?SymId {
         let bcount = self.buckets.len();
         return null while bcount == 0usize;
         let needle = str_as_bytes(text);
@@ -133,10 +174,10 @@ where
         for _ in 0usize..new_cap {
             next.try_push(EMPTY_SLOT)!;
         }
-        let n = self.entries.len();
+        let n = self.count();
         for i in 0usize..n {
             let id? = SymId.new(i.as(u32)) else { continue; }
-            let s? = self.get(id) else { continue; }
+            let s = if i < self.entries.len() { self.get(id).unwrap() } else { self.generated.get_ref(i - self.entries.len()).unwrap().as_str() }
             let h = stable_hash64_str(s);
             var pos = h.as(usize) % new_cap;
             while true {
@@ -151,6 +192,57 @@ where
         self.buckets.* = next;
     }
 
+    fn add_slot(*self, sym: SymId, text: str) {
+        let bcount = self.buckets.len();
+        var pos = stable_hash64_str(text).as(usize) % bcount;
+        while self.buckets.get(pos) != EMPTY_SLOT {
+            pos = (pos + 1usize) % bcount;
+        }
+        self.buckets.set(pos, sym.raw_u32());
+    }
+
+    -- Once a worker has published text, future exclusive insertions also
+    -- append to the stable tail to keep all dense IDs valid.
+    pub fn intern_generated(*self, text: str) -> !DecideAllocErr(alloc) !BaseErr SymId
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(text, .heap)
+                and write(.heap)
+                and kill(self.meta_view(), .heap)
+                and system(),
+    {
+        deliver_domain_alloc<alloc>(BaseErr, self.try_generated(text))
+    }
+
+    fn try_generated(*self, text: str) -> ![AllocErr, BaseErr] SymId
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(text, .heap)
+                and write(.heap)
+                and kill(self.meta_view(), .heap)
+                and system(),
+    {
+        let guard = self.gate.lock();
+        if self.find(text) is existing? do {
+            return existing;
+        }
+        let next = self.count();
+        return error BaseErr.SymbolTableOverflow while next >= u32.MAX.as(usize);
+        let total = self.bytes.len() + self.generated_bytes.*;
+        return error BaseErr.BufferOverflow while text.len() > u32.MAX.as(usize) - total;
+        if (next + 1usize) * 10usize >= self.buckets.len() * 6usize {
+            self.try_grow_buckets()!;
+        }
+        let saved = String<.A = A, .allocator = alloc>.try_from_str(text)!;
+        self.generated.try_push(saved)!;
+        self.generated_bytes.* += text.len();
+        let id = SymId.new(next.as(u32)).unwrap();
+        self.add_slot(id, text);
+        id
+    }
+
     pub fn try_intern(*self, text: str) -> ![AllocErr, BaseErr] SymId
     where
         outcomes
@@ -160,7 +252,8 @@ where
                 and kill(self.buffer(), self.meta_view(), .heap)
                 and system(),
     {
-        if self.lookup(text) is existing? do {
+        return self.try_generated(text) while not self.generated.is_empty();
+        if self.find(text) is existing? do {
             return existing;
         }
         if (self.entries.len() + 1usize) * 10usize >= self.buckets.len() * 6usize {
@@ -185,16 +278,7 @@ where
                 return error e;
             },
         }
-        let bcount = self.buckets.len();
-        var pos = stable_hash64_str(text).as(usize) % bcount;
-        while true {
-            let cur? = self.buckets.get(pos) else { break; }
-            if cur == EMPTY_SLOT {
-                self.buckets.set(pos, next_idx.as(u32));
-                break;
-            }
-            pos = (pos + 1usize) % bcount;
-        }
+        self.add_slot(sym, text);
         sym
     }
 
@@ -209,4 +293,23 @@ where
     {
         deliver_domain_alloc<alloc>(BaseErr, self.try_intern(text))
     }
+}
+
+test published_text_preserves_existing_views_and_dense_identity {
+    var strings = StringPool<>.new();
+    let first = strings.intern("source").unwrap();
+    let made = strings.intern_generated("generated").unwrap();
+    for i in 0u32..256u32 {
+        var name = String<>.from_str("symbol");
+        name.push_char(char.from_u32(128u32 + i).unwrap());
+        let id = strings.intern_generated(name.as_str()).unwrap();
+        std.panic.assert_eq(id.raw_u32(), i + 3u32);
+        std.panic.assert_eq(strings.lookup(name.as_str()), id);
+    }
+    std.panic.assert_eq(strings.get(made).unwrap(), "generated");
+    std.panic.assert_eq(strings.intern_generated("source").unwrap(), first);
+    std.panic.assert_eq(strings.intern("generated").unwrap(), made);
+    let after = strings.intern("after").unwrap();
+    std.panic.assert_eq(strings.get(after).unwrap(), "after");
+    std.panic.assert_eq(strings.len(), 260usize);
 }

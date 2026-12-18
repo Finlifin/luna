@@ -63,7 +63,7 @@ fn dump(path: str, source: str, stage: DumpStage) -> !DriverErr DriverResponse<>
             },
         .hir => {
             if not has_errors(diagnostics.ref) {
-                lowering.dump_hir(tree.ref, pool.ref, diagnostics.ref, out.ref)!;
+                out = lowering.dump_hir(tree.ref, pool.ref, diagnostics.ref)!;
             }
         },
         _ => return error DriverErr.InvalidRequest,

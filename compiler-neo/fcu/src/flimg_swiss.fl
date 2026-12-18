@@ -27,7 +27,10 @@ fn encode_strings(strings: *StringPool<.A = A, .allocator = alloc>) -> !FlimgErr
         pos = pos.checked_add(s.len().as(u32)).ok_or(FlimgErr.ImageTooLarge)!;
         result.word(pos);
     }
-    result.ref.bytes.extend_from_slice(strings.raw_bytes());
+    for i in 0usize..strings.len() {
+        let id = SymId.new(i.as(u32)).unwrap();
+        result.ref.bytes.extend_from_slice(str_as_bytes(strings.get(id).unwrap()));
+    }
     result
 }
 

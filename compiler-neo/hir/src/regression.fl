@@ -37,15 +37,17 @@ fn resolve(ast: *AstTree<map, file>, strings: *StringPool<>, pkg: PackageId) -> 
     }
 }
 
-fn reduce_file(ast: *AstTree<map, file>, strings: *StringPool<>, failures: *usize) -> FileHir<> where quote map: *SourceMap, quote file: FileId {
+fn reduce_file(ast: *AstTree<map, file>, strings: *StringPool<>) -> Tuple<FileHir<>, usize> where quote map: *SourceMap, quote file: FileId {
     let pkg = PackageId.new(0u16).unwrap();
     var scope = resolve(ast, strings, pkg);
     let module = scope.tree.module_for_file(file).unwrap();
-    lower_file_to_hir(ast, scope.ref, strings, pkg, module)# {
+    var failures = 0usize;
+    let hir = lower_file_to_hir(ast, scope.ref, strings, pkg, module)# {
         emit_diag(_) => {
-            failures.* += 1usize;
+            failures += 1usize;
         },
     }
+    return (hir, failures);
 }
 
 fn build(text: str, strings: *StringPool<>, .expected: usize = 0usize) -> FileHir<> {
@@ -57,8 +59,7 @@ fn build(text: str, strings: *StringPool<>, .expected: usize = 0usize) -> FileHi
         _ => std.panic.panic("lex"),
     }
     var tree = parse(tokens.ref, strings);
-    var failures = 0usize;
-    let hir = reduce_file(tree.ref, strings, failures.ref);
+    let (hir, failures) = reduce_file(tree.ref, strings);
     std.panic.assert_eq(failures, expected);
     hir
 }

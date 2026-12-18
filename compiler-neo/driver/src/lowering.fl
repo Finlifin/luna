@@ -41,21 +41,22 @@ fn dump_hir(
     tree: *AstTree<map, file>,
     pool: *StringPool<>,
     diagnostics: *Vec<CompilerDiag<>>,
-    out: *String<>,
-) -> !DriverErr void where quote map: *SourceMap, quote file: FileId {
+) -> !DriverErr String<> where quote map: *SourceMap, quote file: FileId {
     let pkg = PackageId.new(0u16).unwrap();
     let name = pool.intern("dump")! {
         _ => return error DriverErr.CompilationFailed,
     }
     var resolved = resolve(tree, pool, pkg, name, diagnostics)! {
         _ => {
-            return while frontend.has_errors(diagnostics);
+            return String<>.new() while frontend.has_errors(diagnostics);
             return error DriverErr.CompilationFailed;
         },
     }
     let module? = resolved.tree.module_for_file(file) else { return error DriverErr.CompilationFailed; }
     let hir = lower(tree, resolved.ref, pool, pkg, module, diagnostics);
-    dump_hir_sexpr(hir.ref, pool, out)! {
+    var out = String<>.new();
+    dump_hir_sexpr(hir.ref, pool, out.ref)! {
         _ => return error DriverErr.CompilationFailed,
     }
+    out
 }
