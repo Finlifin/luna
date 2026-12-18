@@ -355,6 +355,69 @@ fn elaborate_body(pt: *PerThread<fc>, input: UnitInput, unit: *UnitElab<>) -> #e
     check_in_phase<fc, RuntimeOwner>(pt, input, unit, owner)#
 }
 
+-- The driver schedules storage before entering the VM. A lexical lookup
+-- alone misses Self and constants declared in an inherent impl. Probe each
+-- static receiver in its own inference scope with the caller's worker.
+pub fn initializer_dependencies(pt: *PerThread<fc>, input: UnitInput, root: HirNodeId, .owner: ?DeclId = null) -> Vec<DeclId> where quote fc: *Fcu {
+    var nodes = Vec<HirNodeId>.new();
+    var refs = Vec<DeclId>.new();
+    nodes.push(root);
+    while nodes.pop() is id? do {
+        let node = input.hir.node(id).unwrap();
+        for j in 0usize..node.children.len_usize() {
+            nodes.push(input.hir.edge(node.children, j).unwrap());
+        }
+        let .expr(expr) = node.element else { continue; }
+        if input.hir.expr_tag(expr) == .projection and owner.is_some() {
+            let current = owner.unwrap();
+            let row = input.owner(current).unwrap();
+            let target = if row.modifiers.is_comptime or row.item_tag == .const_def {
+                initializer_member<fc, ComptimeOwner>(pt, input, current, node)
+            } else {
+                initializer_member<fc, RuntimeOwner>(pt, input, current, node)
+            }
+            if target is member? do {
+                refs.push(member);
+                continue;
+            }
+        }
+        if sigs.initializer_reference(fc, input, id) is target? do {
+            refs.push(target);
+        }
+    }
+    refs
+}
+
+fn initializer_member(pt: *PerThread<fc>, input: UnitInput, owner: DeclId, node: HirNode) -> ?DeclId where quote fc: *Fcu, OwnerPhase: Type {
+    let name = node.name?;
+    let base = input.hir.edge(node.children, 0usize)?;
+    let .expr(receiver) = input.hir.element(base)? else { return null; }
+    let kind = input.hir.expr_tag(receiver)?;
+    return null while not (kind matches .ty_self or .resolved_def or .path or .nf_call);
+    var unit = UnitElab<>.new(owner);
+    var state = Expressions<
+        fc,
+        OwnerPhase> {
+        pt: pt,
+        input: input,
+        unit: unit.ref,
+        returns: null,
+        site: base,
+        unreachable: Vec<luna_base.DiagSpan>.new(),
+        frames: Vec<Frame>.new(),
+    }
+
+    -- This walk precedes argument evaluation. A failed probe leaves the
+    -- diagnostic to the expression checker with the complete context.
+    let core = state.ref.type_at(base)! {
+        _ => return null,
+    }
+    let member = state.ref.inherent_member(ty(core), name, true)! {
+        _ => return null,
+    }
+    member?.id
+}
+
 fn check_in_phase(
     pt: *PerThread<fc>,
     input: UnitInput,

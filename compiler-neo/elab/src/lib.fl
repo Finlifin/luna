@@ -14,7 +14,7 @@ pub use input.UnitInput;
 pub use scheduler.{GoalStep, LocalScheduler, ScheduleErr, WakeOutcome, await_fact, resume_goal_step, run_goal_step}
 pub use unit_elab.{ElabErr, UnitBudgets, UnitElab}
 
-pub use exprs.elaborate_contract;
+pub use exprs.{elaborate_contract, initializer_dependencies}
 use infra_freeze_tests;
 use infra_tests;
 use tests;

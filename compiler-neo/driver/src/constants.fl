@@ -4,28 +4,12 @@
     through an initializer has no such boundary and must be diagnosed.
 -}
 use luna_base.{DeclId, DiagCode}
-use luna_elab.{UnitInput, initializer_reference}
+use luna_elab.{UnitInput, initializer_dependencies}
 use luna_fcu.{Fcu, PerThread}
 use luna_hir.HirNodeId;
 use providers.{ensure_const_val, ensure_fn_body}
 use requests.DriverErr;
 use std.prelude.*;
-
-fn dependencies(fc: *Fcu<>, input: UnitInput, root: HirNodeId) -> Vec<DeclId> {
-    var nodes = Vec<HirNodeId>.new();
-    var refs = Vec<DeclId>.new();
-    nodes.push(root);
-    while nodes.pop() is id? do {
-        let node = input.hir.node(id).unwrap();
-        for j in 0usize..node.children.len_usize() {
-            nodes.push(input.hir.edge(node.children, j).unwrap());
-        }
-        if initializer_reference(fc, input, id) is target? do {
-            refs.push(target);
-        }
-    }
-    refs
-}
 
 enum InitState {
     unseen,
@@ -46,6 +30,7 @@ derive Clone, Copy for Work;
 
 fn initializers(fc: *Fcu<>, inputs: Slice<UnitInput>, fuel: u64) -> !DriverErr void {
     let base = fc.decls.first_local().as(usize);
+    var pt = PerThread<fc>.new(0u8);
     var state = Vec<InitState>.new();
     var failed = false;
     var files = Vec<usize>.new();
@@ -64,7 +49,7 @@ fn initializers(fc: *Fcu<>, inputs: Slice<UnitInput>, fuel: u64) -> !DriverErr v
             }
             continue while not splice or node.children.len_usize() == 0usize;
             let last = input.hir.edge(node.children, node.children.len_usize() - 1usize).unwrap();
-            let refs = dependencies(fc, input, last);
+            let refs = initializer_dependencies(pt.ref, input, last);
             for j in 0usize..refs.len() {
                 stack.push(Work { id: refs.get(j).unwrap() });
             }
@@ -79,7 +64,6 @@ fn initializers(fc: *Fcu<>, inputs: Slice<UnitInput>, fuel: u64) -> !DriverErr v
             }
         }
     }
-    var pt = PerThread<fc>.new(0u8);
     while stack.pop() is job? do {
         let id = job.id;
         continue while id.index() < base;
@@ -124,7 +108,7 @@ fn initializers(fc: *Fcu<>, inputs: Slice<UnitInput>, fuel: u64) -> !DriverErr v
         }
         state[index].* = .active;
         stack.push(Work { id: id, caller: job.caller, finish: true });
-        let deps = dependencies(fc, input, root);
+        let deps = initializer_dependencies(pt.ref, input, root, .owner = id);
         for k in 0usize..deps.len() {
             stack.push(Work { id: deps.get(k).unwrap(), caller: index });
         }
@@ -151,4 +135,25 @@ test lexical_storage_relocations_follow_siblings_and_respect_scope {
     std.panic.assert_eq(cycle.exit_code, 1i32);
     std.panic.assert_eq(cycle.diagnostics.len(), 1usize);
     std.panic.assert_eq(cycle.diagnostics[0usize].code.*.number, 5230u16);
+}
+
+test initializer_members_follow_self_and_selected_inherent_impls {
+    let path = std.fmt.format("/tmp/luna-inherent-members-{}.fl", std.process.id());
+    var driver = engine.DriverEngine<>.new(requests.SessionOptions.default_options());
+    let req = requests.SemanticRequest { path: path.as_str() }
+    let valid =
+        "struct Item { n: u32, pub const FIRST: Self = Self { n: 1u32 } pub const ALIAS: Self = Self.FIRST; } "
+        "impl Item { pub const SECOND: Item = Item.ALIAS; } "
+        "struct Other { pub const SECOND: Item = COPY; } "
+        "typealias Wrapped = Item; const COPY: Wrapped = Wrapped.SECOND;";
+    driver.set_overlay(req.path, valid).unwrap();
+    let ok = driver.execute_semantic(.check_cmd, req).unwrap();
+    std.panic.assert_eq(ok.exit_code, 0i32);
+    std.panic.assert(ok.diagnostics.is_empty());
+    let cycle = "struct Cell { pub const FIRST:u32 = Self.SECOND; } impl Cell { pub const SECOND:u32 = Cell.FIRST; }";
+    driver.set_overlay(req.path, cycle).unwrap();
+    let failed = driver.execute_semantic(.check_cmd, req).unwrap();
+    std.panic.assert_eq(failed.exit_code, 1i32);
+    std.panic.assert_eq(failed.diagnostics.len(), 1usize);
+    std.panic.assert_eq(failed.diagnostics[0usize].code.*.number, 5230u16);
 }
