@@ -1,6 +1,6 @@
 use exprs.{Expressions, ty}
 use literals.{int_info, is_float}
-use luna_body_ir.{BodyOperand, ExprId, RawOp, pack2, pack_sub}
+use luna_body_ir.{BodyOperand, ExprId, MatchArm, PatId, RawOp, RawPatOp, VariantDomain, pack2, pack_sub}
 use luna_fcu.Fcu;
 use luna_hir.{HirExprTag, HirNode, HirNodeId}
 use luna_pool.{RawTermTag, TermId, TypeRef}
@@ -31,11 +31,69 @@ fn operation(symbol: str, t: TermId) -> !ElabErr RawOp {
 }
 
 impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
+    -- Lower through the same match plan used by explicit pattern tests.
+    -- The representation can use a niche and the payload need not support
+    -- equality. Only the non-literal operand is evaluated.
+    fn compare_null(*self, n: HirNode, id: HirNodeId, equal: bool) -> !ElabErr ExprId {
+        let source = self.check(id, null)!;
+        let t = self.value_type(source);
+        return error ElabErr.TypeMismatch while fc.pool.tag_of(t.core) != RawTermTag.OPTIONAL;
+        let out = ty(TermId.TY_BOOL);
+        let none = self.unit.*.body.push_pattern(RawPatOp.OPTIONAL_ABSENT, 0u64, .span = n.span);
+        let other = self.unit.*.body.push_pattern(RawPatOp.WILD, 0u64, .span = n.span);
+        let absent = self.emit(n, RawOp.LIT_BOOL, equal.select(1u64, 0u64), out);
+        let present = self.emit(n, RawOp.LIT_BOOL, equal.select(0u64, 1u64), out);
+        let arms = [MatchArm { pattern: none, body: absent }, MatchArm { pattern: other, body: present }];
+        self.finish_match(n, source, arms.as_slice(), Slice<VariantDomain>.empty(), out, false)
+    }
+
+    fn enum_ordinal(*self, n: HirNode, value: ExprId, domain: VariantDomain) -> !ElabErr ExprId {
+        let out = ty(TermId.TY_U32);
+        var arms = Vec<MatchArm>.new();
+        for i in 0u32..domain.tag_count {
+            self.unit.*.budgets.spend(1u64)!;
+            let tag = self.unit.*.body.variant_pattern(domain.decl, i, Slice<PatId>.empty(), .span = n.span)! {
+                _ => return error ElabErr.InvalidPattern,
+            }
+            let ordinal = self.emit(n, RawOp.LIT_U64, i.as(u64), out);
+            arms.push(MatchArm { pattern: tag, body: ordinal });
+        }
+        self.finish_match(n, value, arms.as_slice(), [domain].as_slice(), out, false)
+    }
+
+    -- A unit-only enum can compare its discriminants when there is no
+    -- equality witness. Failed or pending probes must still propagate.
+    fn compare_tags(*self, n: HirNode, a: ExprId, b: ExprId, equal: bool) -> !ElabErr ?ExprId {
+        let t = self.value_type(a);
+        let d? = self.nominal(t.core) else { return null; }
+        let meta = fc.metadata(d)! {
+            _ => return error ElabErr.InvalidDeclaration,
+        }
+        return null while meta.kind != .enumeration or meta.fields.is_empty();
+        for j in 0usize..meta.fields.len_usize() {
+            let payload = fc.field_type(d, j).ok_or(ElabErr.InvalidDeclaration)!;
+            return null while payload != TermId.TY_UNIT;
+        }
+        if ingest.builtin_trait(fc, self.input.*, "Eq") is iface? do {
+            return null while self.trial_method(t, iface, [t].as_slice(), false)!.is_some();
+        }
+        let domain = VariantDomain { decl: d, tag_count: meta.fields.len, stable: true, witness: null }
+        let lhs = self.enum_ordinal(n, a, domain)!;
+        let rhs = self.enum_ordinal(n, b, domain)!;
+        let op = if equal { RawOp.INT_EQ } else { RawOp.INT_NE }
+        self.emit(n, op, pack2(lhs.raw_u32(), rhs.raw_u32()), ty(TermId.TY_BOOL))
+    }
+
     fn apply_binary(*self, n: HirNode, a: ExprId, b: ExprId) -> !ElabErr ExprId {
         let t = self.value_type(a);
         let symbol = fc.strings.get(n.token.unwrap_or(SymId.EMPTY)).unwrap_or("");
         if self.bit_vector(t) and (symbol matches "++" or "and" or "or" or "==" or "!=") {
             return self.bit_binary(n, a, b, symbol);
+        }
+        if (symbol matches "==" or "!=") and t == self.value_type(b) {
+            if self.compare_tags(n, a, b, symbol == "==")! is result? do {
+                return result;
+            }
         }
         let primitive = operation(symbol, t.core);
         if t != self.value_type(b) or primitive matches error _ {
@@ -83,6 +141,10 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         if tag == .binary {
             let b = self.child(n, 1usize)!;
             let sign = fc.strings.get(n.token.unwrap_or(SymId.EMPTY)).unwrap_or("");
+            if sign matches "==" or "!=" {
+                return self.compare_null(n, b, sign == "==") while self.kind(a) == .null_val;
+                return self.compare_null(n, a, sign == "==") while self.kind(b) == .null_val;
+            }
             let context: ?TypeRef = sign match {
                 ">" or "<" or "<=" or ">=" or "==" or "!=" => null,
                 "++" => null,
@@ -281,4 +343,48 @@ test negative_literals_use_the_other_operand_without_erasing_suffixes {
     std.panic.assert(expr_tests.program("fn f(x:u8) -> bool { -1 < x }", code.ref) matches error ElabErr.TypeMismatch);
     let mismatch = expr_tests.program("fn f(x:i8) -> bool { x == -1i16 }", code.ref);
     std.panic.assert(mismatch matches error _);
+}
+
+test equality_on_unit_variants_compares_values_and_preserves_user_evidence {
+    var code = 0u16;
+    let plain = "enum State { idle, busy, done, } comptime fn same(a:State,b:State) -> bool { a == b }";
+    let body = expr_tests.program(plain, code.ref).unwrap();
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.MATCH));
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.INT_EQ));
+    let custom =
+        "trait Eq where .Rhs: Type = Self { fn eq(*self, other:*Rhs) -> bool; } enum State { idle, busy, } impl Eq for State { fn eq(*self, other:*State) -> bool { false } } fn same(a:State,b:State) -> bool { a == b }";
+    let by_user = expr_tests.program(custom, code.ref, .builtin_protocols = true).unwrap();
+    std.panic.assert(expr_tests.contains(by_user.ref, RawOp.CALL_TRAIT_WITNESS));
+    std.panic.assert_eq(by_user.witnesses_slice().len(), 1usize);
+    std.panic.assert(not expr_tests.contains(by_user.ref, RawOp.INT_EQ));
+    let payload = "enum State { idle, busy(u8), } fn same(a:State,b:State) -> bool { a == b }";
+    std.panic.assert(expr_tests.program(payload, code.ref) matches error ElabErr.TypeMismatch);
+    let distinct = "enum A { x, y, } enum B { x, y, } fn different(a:A,b:B) -> bool { a != b }";
+    std.panic.assert(expr_tests.program(distinct, code.ref) matches error ElabErr.TypeMismatch);
+}
+
+test equality_observations_execute_once_in_comptime {
+    var code = 0u16;
+    let tags =
+        "enum State { idle, busy, done, } fn check() -> u32 { inline if comptime { var n = 0u32; let same = do {n += 1u32; State.idle} == do {n += 1u32; State.idle}; same and n == 2u32 and State.busy != State.done } { 42u32 } else { 1u32 / 2u32 } }";
+    let tags_result = expr_tests.program(tags, code.ref)! {
+        _ => std.panic.panic("enum comparison {}", code),
+    }
+    std.panic.assert(not expr_tests.contains(tags_result.ref, RawOp.INT_DIV_TRUNC));
+    let option =
+        "fn check() -> u32 { inline if comptime { var n = 0u32; let x: ?u8 = null; let y: ?u8 = 1u8; (null == do { n += 1u32; x }) and y != null and n == 1u32 } { 42u32 } else { 1u32 / 2u32 } }";
+    let option_result = expr_tests.program(option, code.ref)! {
+        _ => std.panic.panic("optional comparison {}", code),
+    }
+    std.panic.assert(not expr_tests.contains(option_result.ref, RawOp.INT_DIV_TRUNC));
+}
+
+test equality_to_null_needs_only_the_optional_tag {
+    var code = 0u16;
+    let body = expr_tests.program("pure comptime fn has(x:?Type) -> bool { x != null }", code.ref).unwrap();
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.MATCH));
+    let other = expr_tests.program("struct NoEq {} fn empty(x:?NoEq) -> bool { null == x }", code.ref).unwrap();
+    std.panic.assert(expr_tests.contains(other.ref, RawOp.MATCH));
+    std.panic.assert(expr_tests.program("fn bad(x:u32) -> bool { x != null }", code.ref) matches error ElabErr.TypeMismatch);
+    std.panic.assert(expr_tests.program("fn bad(x:?u32,y:?u32) -> bool { x == y }", code.ref) matches error ElabErr.TypeMismatch);
 }
