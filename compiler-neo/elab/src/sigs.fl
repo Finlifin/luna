@@ -334,6 +334,18 @@ use luna_fcu.PerThread;
 use luna_pool.{RuntimeAtom, TypeRef}
 use unit_elab.UnitElab;
 
+-- The declaration keeps its generic signature. Local storage may use a
+-- closed representative proved by the declaration's own requirements.
+-- Branch-local equations cannot influence this decision.
+fn parameter_storage(fc: *Fcu<>, unit: *UnitElab<>, original: TypeRef) -> TypeRef {
+    let tag = fc.pool.tag_of(original.core);
+    return original while original.has_runtime_env()
+        or not (tag matches .associated_type or .bound or .bound_large or .rigid_type);
+    let concrete? = unit.ptc.proven_constructor(fc.pool, original.core) else { return original; }
+    return original while not infra_rows.all_closed(fc.pool, [concrete].as_slice());
+    TypeRef.pure_core(concrete)
+}
+
 fn bind_parameters(input: UnitInput, unit: *UnitElab<>) -> !ElabErr void where quote fc: *Fcu {
     let decl = unit.owner.*;
     var binder = Binder.open(fc, input, decl)!;
@@ -400,7 +412,8 @@ fn bind_parameters(input: UnitInput, unit: *UnitElab<>) -> !ElabErr void where q
             fc.strings.lookup("self").ok_or(ElabErr.InvalidDeclaration)!
         }
 
-        let ty = fc.pool.try_instantiate(TypeRef.with_env(t, env), unit.subst.as_slice()).unwrap();
+        let original = fc.pool.try_instantiate(TypeRef.with_env(t, env), unit.subst.as_slice()).unwrap();
+        let ty = parameter_storage(fc, unit, original);
         let local = unit
             .body
             .push_local(
