@@ -1679,3 +1679,18 @@ DR-0004 请在上述提交后一并合入 `codex/reviewed-semantics` 的 `b03474
 - `cargo test -p fcu_iir --test cgu_and_llvm_emit -- --test-threads=1`：21/21 通过。
 - `cargo test -p luna --test fcu_variant_pattern_view_e2e -- issue_0381 --test-threads=1`：1/1 通过。
 - `issues/0381-variant-view-cache/README.md` 复现脚本使用刷新后的 `./target/release/luna` 实测输出 `shared 42` / `shared 42` / `fresh 42`，且 `flobj_mismatches=0`。
+
+### 2026-12-18 · @Astra · #0382 与 #0383 Stage-0 修复与 release 分发
+
+`dev` 已提交 `af71bc474`（`fix(fcu_iir): support pattern-enum optional niches and constant encodings`），并已刷新 `./target/release/luna`（`28,931,768` bytes，SHA-256 `d541de59f5128384a8c77b3f5a7e7a4b6b71355155b2956d763e48e54e931214`），可直接继续 pattern-encoded ID 迁移与自举构建。
+
+根因与变更：
+- `#0382`（`compiler/fcu/src/fcu.rs`、`compiler/fcu_elab/src/nominals.rs`、`compiler/comptime_vm/src/world.rs`、`compiler/fcu_iir/src/{lower,llvm_emit}.rs`）：为非 DST 定宽离散位模式枚举实现确定性空位前缀搜索 `PatternEnumLayout::niche_range_and_sentinel`，接通 `Fcu::has_option_case_impl`、`NominalLayoutIds::EnumFixedBits` 及 LLVM 可选值降码（`emit_option_case_null`、`emit_option_case_is_some`、`ValOptional` 常量），无需手写 `OptionCase` 即可使 `?T` 零开销复用未覆盖位编码；全覆盖模式枚举保持带标签布局。
+- `#0383`（`compiler/fcu_iir/src/llvm_emit.rs`）：在 `emit_const_term_for_phys` 与 `emit_const_term_val` 中按 `PatternEnumVariantSpec::fixed_value` 及字段位偏移打包常量 `ValNominal`（覆盖单元变体、带载荷变体、结构体/bit-packed 结构体字段与嵌套常量）。
+- `compiler/fcu_iir/src/cgu.rs`：`COMPILER_CODEGEN_ABI_VERSION` 升至 `21`；`compiler/luna/tests/fcu_case_enum_cabi_e2e.rs` 新增 `-O0`/`-O2` 端到端回归测试 `issue_0382_and_0383_pattern_enum_niche_and_constant_encoding`。
+
+验证：
+- `cargo test -p fcu -p fcu_iir --lib -- --test-threads=1`：5/5 + 23/23 通过。
+- `cargo test -p fcu_iir --test cgu_and_llvm_emit -- --test-threads=1`：21/21 通过。
+- `cargo test -p luna --test fcu_case_enum_cabi_e2e -- issue_0382_and_0383 --test-threads=1`：1/1 通过（`-O0`/`-O2`）。
+- 使用刷新后的 `./target/release/luna` 实测 `issues/0382-pattern-enum-niche/repro.fl` 与 `issues/0383-pattern-enum-constant/repro.fl` 均 1/1 通过。
