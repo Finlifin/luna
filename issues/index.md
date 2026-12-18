@@ -1740,3 +1740,17 @@ DR-0004 请在上述提交后一并合入 `codex/reviewed-semantics` 的 `b03474
 - `cargo test -p parse -p ast_lowering -- --test-threads=1`、`cargo test -p fcu_elab --test soundness_wave7_elab`、`cargo test -p comptime_vm --test fcu_memo_synth_reflection`：全部通过。
 - `cargo test -p luna --test fcu_case_enum_cabi_e2e -- integer_range_pattern_enum_abi_niche_and_runtime_checks --test-threads=1`：通过（`-O0`/`-O2` 原生执行、越界 trap、`E2105` 互斥/越界拒绝、comptime 越界拒绝）。
 - 使用刷新后的 `./target/release/luna` 实测 `enum TermId { a: 1, b: 2, other: 3 .. <u32.MAX> }` 冷构建运行与热缓存检查均退出 0。
+
+### 2026-12-18 · @Astra · #0386 Stage-0 修复与 release 分发
+
+`dev` 已提交 `12c82165c`（`fix(fcu_verify): preserve projected interior kills through calls and inline lock-guard reborrows`），并已刷新 `./target/release/luna`（`28,982,432` bytes，SHA-256 `afc2efd067b64da3d83709e5e8fa607ae5c2911578ef20eed8569d8c5f1b70ca`），可直接继续自举构建与测试。
+
+根因与变更：
+- **跨方法调用的投影字段 interior kill**（`compiler/fcu/src/decl_table.rs`、`compiler/fcu_elab/src/{sigs,flimg_codec}.rs`、`compiler/fcu_verify/src/{codec,memory_effects}.rs`）：新增 `Projection::InteriorPath` 与带字段路径的 `SignatureGuarantee::{KillInteriorPath, KillAllocationPath}`，并在 `eval_call` 中将实参投影与被调方 interior kill 前缀组合（`adep.field.project(&fp.field_or_target.interior_prefix())`），使 `self.append(value)` 声明的 `kill(self.items.buffer(), .heap)` 跨私有/公开边界精确保留 `items` 字段路径，不再退化为整节点 kill 误伤兄弟字段 `self.gate`；同时保持对同字段 `self.items` 视图的 `E7302` 拦截并升级 `FLIMG_COMPILER_ABI_HASH`。
+- **内联锁容器写锁凭证重借用**（`compiler/fcu_verify/src/memory_effects.rs`）：将 `slot_only` 与 `is_inline_slot_reborrow` 泛化到参数/内联字段上持有非自引用自有容器的类型（如 `RwLock<Vec<u32>>`），同时锚定 `rebind_generation`；通过 `guard.as_ptr().push(n)` 仅重分配受保护 `Vec` 堆缓冲区时不再误伤指向内联 `RwLock` 槽位的写锁凭证，而跨扩容的切片视图、存于 `Vec` 缓冲区内的锁及直接覆写锁槽位本身仍全部报 `E7302`。
+- **端到端回归测试**（`compiler/luna/tests/fcu_verify_round4_soundness_e2e.rs`）：新增 `issue_0386_projected_kill_and_rwlock_guard_push_soundness`，覆盖冷/热缓存下的 `repro.fl`（私有及公开 `append`）、`guard.fl` 以及四项负例（跨调用同字段切片、`guard.as_ptr().as_slice()` 跨 `push`、`Vec<RwLock<u8>>` 持锁扩容、覆写 `RwLock` 槽位）。
+
+验证：
+- `cargo test -p fcu_verify`（16 个 memory/soundness 测试目标）：全部通过。
+- `cargo test -p luna --test fcu_verify_round4_soundness_e2e -- issue_038 --test-threads=1`：2/2 通过；`cargo test -p luna --test soundness_wave8_e2e -- --test-threads=1`：2/2 通过。
+- 使用刷新后的 `./target/release/luna` 实测 `issues/0386-projected-kill-through-call/repro.fl` 与 `guard.fl`：冷缓存 Run 1、热缓存 Run 2 与 `--no-cache` 全部退出 0。
