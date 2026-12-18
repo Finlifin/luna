@@ -74,6 +74,14 @@ fn shared(args: *Vec<String<>>, engine: *DriverEngine<>) -> ?Shared {
         i += 1usize;
         passthrough = passthrough or flag == "--";
         if not passthrough and i > 2usize {
+            -- A linker argument is opaque even if it spells a shared
+            -- option or the command-line separator itself.
+            if flag == "--link-arg" {
+                result.push(String<>.from_str(flag));
+                result.push(String<>.from_str(args.get_ref(i)?.as_str()));
+                i += 1usize;
+                continue;
+            }
             let (key, inline_value) = flag.split_once("=").unwrap_or((flag, ""));
             if flag == "--no-ansi" {
                 opts.no_ansi = true;
@@ -210,4 +218,11 @@ test shared_flags_preserve_subprocess_arguments {
     std.panic.assert_eq(state.options.max_diagnostics, 2usize);
     std.panic.assert_eq(state.args.len(), 5usize);
     std.panic.assert_eq(state.args.get_ref(4usize).unwrap().as_str(), "--format=text");
+    let link = file_args.arguments(["dump", "--link-arg", "--format=text", "--link-arg", "--", "--format", "json", "llvm", "a.fl"]);
+    let shared_link = shared(link.ref, engine.ref).unwrap();
+    std.panic.assert_eq(shared_link.options.format, .json);
+    std.panic.assert_eq(main.select_dump(shared_link.ref.args), .llvm);
+    let cli = semantic_args.parse(.dump_cmd(.llvm), shared_link.ref.args).unwrap();
+    std.panic.assert_eq(cli.link_args.get(0usize), "--format=text");
+    std.panic.assert_eq(cli.link_args.get(1usize), "--");
 }

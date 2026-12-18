@@ -66,6 +66,7 @@ fn dump_stage(name: str) -> ?DumpStage {
 -- same positional path. Do not consume values passed through to tools.
 fn select_dump(args: *Vec<String<>>) -> ?DumpStage {
     var stage: ?DumpStage = null;
+    var saw_path = false;
     var i = 2usize;
     while i < args.len() {
         let arg = args.get_ref(i)?.as_str();
@@ -81,12 +82,13 @@ fn select_dump(args: *Vec<String<>>) -> ?DumpStage {
             let _ = args.remove(i)?;
             continue;
         }
-        if i == 2usize and stage.is_none() {
+        if not saw_path and stage.is_none() and not arg.starts_with("-") {
             if dump_stage(arg) is positional? do {
                 stage = positional;
                 let _ = args.remove(i)?;
                 continue;
             }
+            saw_path = true;
         }
         i += arg match {
             "--jobs"
@@ -148,6 +150,12 @@ test shared_options_precede_selectors {
     std.panic.assert_eq(select_dump(post.ref), .llvm);
     let pre = file_args.arguments(["dump", "--emit", "asm", "a.fl"]);
     std.panic.assert_eq(select_dump(pre.ref), .asm);
+    let with_options = file_args.arguments(["dump", "--sysroot", "asm", "-j", "2", "iir", "a.fl"]);
+    std.panic.assert_eq(select_dump(with_options.ref), .iir);
+    let request = semantic_args.parse(.dump_cmd(.iir), with_options.ref).unwrap();
+    std.panic.assert_eq(request.req.sysroot, "asm");
+    std.panic.assert_eq(request.req.path, "a.fl");
+    std.panic.assert_eq(request.opts.jobs, 2u16);
     let conflict = file_args.arguments(["dump", "hir", "a.fl", "--emit", "asm"]);
     std.panic.assert(select_dump(conflict.ref).is_none());
     let inspect = file_args.arguments(["inspect", "--format", "json", "summary", "foo", "a.fl"]);
