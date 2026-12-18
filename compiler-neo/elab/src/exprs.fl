@@ -295,6 +295,7 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             .index_expr => self.index(n)!,
             .effect_req => self.effect_request(n)!,
             .effect_handle => self.handler(n)!,
+            .handler_use => self.handler_application(n, want)!,
             .call => self.call_expression(n, want)!,
             .post_lambda => self.call(self.node(self.child(n, 0usize)!), want, self.child(n, 1usize)!)!,
             .closure => self.closure(n, want)!,

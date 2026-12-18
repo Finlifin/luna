@@ -260,6 +260,89 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         self.packet(call, RawOp.EFFECT_COMPUTATION, .expr(value), packet.as_slice(), row)
     }
 
+    -- These ABI bridges are supplied by the trusted standard package.
+    -- Resolve declarations there even if the caller shadows their names.
+    fn runtime_export(*self, name: str) -> !ElabErr DeclId {
+        let input = self.input.*;
+        let count = if input.files is files? do { files.len() } else { 1usize }
+        var found: ?DeclId = null;
+        for i in 0usize..count {
+            let file = if input.files is files? do { files[i] } else { input.hir }
+            continue while file.pkg.*.index() >= input.sysroot_count;
+            let pkg = if input.package_names is names? do { names.get(file.pkg.*.index()) } else { input.package_name }
+            continue while pkg.is_none() or fc.strings.get(pkg.unwrap()) != "std";
+            let entries = file.owners_slice();
+            let range = if input.ranges is ranges? do { ranges[i].* } else { input.range }
+            for j in 0usize..entries.len() {
+                let entry = entries[j].*;
+                continue while entry.lexical_parent.is_some() or entry.visibility != .public or fc.strings.get(entry.name) != name;
+                return error ElabErr.Ambiguous while found.is_some();
+                found = DeclId.new(range.start + j.as(u32));
+            }
+        }
+        found.ok_or(ElabErr.InvalidCall)
+    }
+
+    fn pool_bridge(*self, n: HirNode, subject: TypeRef, receipt: TypeRef, acquiring: bool) -> !ElabErr ExprId {
+        let name = if acquiring { "stack_pool_vtable_acquire" } else { "stack_pool_vtable_release" }
+        let decl = self.runtime_export(name)!;
+        let item = self.input.*.for_decl(decl).ok_or(ElabErr.InvalidDeclaration)!.owner(decl).unwrap();
+        return error ElabErr.InvalidDeclaration while not item.modifiers.is_unsafe or item.modifiers.is_comptime;
+        let attrs = fc.decls.metadata(decl).ok_or(ElabErr.InvalidDeclaration)!;
+        let abi = attrs.abi.ok_or(ElabErr.InvalidDeclaration)!;
+        return error ElabErr.InvalidDeclaration while fc.strings.get(abi) != "c";
+        let args = [subject];
+        let sig = self.member_signature(self.signature(decl)!, decl, subject, args.as_slice())!;
+        let target = self.callable(sig).ok_or(ElabErr.InvalidCall)!;
+        let buffer = self.pointer_to(ty(TermId.TY_U8));
+        let size = ty(TermId.TY_USIZE);
+        let result = if acquiring { buffer } else { ty(TermId.TY_VOID) }
+        let inputs =
+            [
+                self.pointer_to(subject),
+                if acquiring { size } else { buffer },
+                if acquiring { self.pointer_to(size) } else { size },
+                self.pointer_to(receipt),
+            ];
+        return error ElabErr.InvalidType while self.signature_term(target, 0usize)! != result.core
+            or fc.pool.extra_word(target, 1usize) != inputs.len().as(u32);
+        for i in 0usize..inputs.len() {
+            let param = inputs[i].*;
+            return error ElabErr.InvalidType while self.signature_term(target, i + 2usize)! != param.core;
+        }
+        let words = [BodyOperand.word(1u32), BodyOperand.env(subject.env), BodyOperand.ty(subject)];
+        self.packet(n, RawOp.FUNCTION_INSTANCE, .decl(decl), words.as_slice(), TypeRef.with_env(sig, subject.env))
+    }
+
+    fn handler_application(*self, n: HirNode, want: ?TypeRef) -> !ElabErr ExprId {
+        return error ElabErr.InvalidCall while self.phase() != .runtime_phase;
+        let provider = self.check(self.child(n, 1usize)!, null)!;
+        let protocol = self.runtime_export("StackPool")!;
+        let receipt_decl = self.runtime_export("StackPoolReceipt")!;
+        let receipt = ty(self.signature(receipt_decl)!);
+        let root = self.materialize(n, provider)!;
+        var place = root.value;
+        var subject = self.value_type(place);
+        var depth = 0usize;
+        while self.trial_method(subject, protocol, Slice<TypeRef>.empty(), false)!.is_none() {
+            subject = self.pointee(subject).ok_or(ElabErr.InvalidCall)!;
+            depth += 1usize;
+            return error ElabErr.BudgetExhausted while depth > 128usize;
+            if depth > 1usize {
+                place = self.emit(n, RawOp.READ_PTR, place.raw_u32().as(u64), self.pointer_to(subject));
+            }
+        }
+        let _ = self.trial_method(subject, protocol, Slice<TypeRef>.empty(), true)!.ok_or(ElabErr.InvalidCall)!;
+        let pointer = if depth == 0usize { self.emit(n, RawOp.ADDRESS_OF, place.raw_u32().as(u64), self.pointer_to(subject)) } else { place }
+        let acquire = self.pool_bridge(n, subject, receipt, true)!;
+        let release = self.pool_bridge(n, subject, receipt, false)!;
+        let work = self.check(self.child(n, 0usize)!, want)!;
+        let words = [BodyOperand.expr(pointer), BodyOperand.expr(acquire), BodyOperand.expr(release)];
+        let installed = self.packet(n, RawOp.EFFECT_USING, .expr(work), words.as_slice(), self.value_type(work))!;
+        let setup = [root.binding];
+        self.finish_steps(n, setup.as_slice(), installed)
+    }
+
     fn handler(*self, n: HirNode) -> !ElabErr ExprId {
         let value = self.handled_computation(self.child(n, 0usize)!)!;
         let row = self.value_type(value);
@@ -343,4 +426,21 @@ test operation_arguments_distinguish_slots_and_specialize_signatures {
             expr_tests.program("inline effect deliver(value:T) where T; fn run(x:u32) -> #deliver<u32> void { deliver<bool>(false)#; }", code.ref)
                 matches error _,
         );
+}
+
+test explicit_stack_pool_requires_trusted_bridges_and_evidence {
+    var code = 0u16;
+    let text =
+        "pub pure comptime fn convention(name: Symbol) -> Object { { __flurry_abi: name } } pub trait StackPool {} pub struct StackPoolReceipt { top:usize, owner:u64, token:usize, } ^attrs.convention(.c) pub unsafe fn stack_pool_vtable_acquire(ctx:*P,n:usize,size:*usize,receipt:*StackPoolReceipt) -> *u8 where P, requires P :- StackPool; ^attrs.convention(.c) pub unsafe fn stack_pool_vtable_release(ctx:*P,base:*u8,n:usize,receipt:*StackPoolReceipt) where P, requires P :- StackPool; fn run(p:*P) -> u32 where P :- StackPool { (42u32).use(p) }";
+    let body = expr_tests.program(text, code.ref, .attrs_protocols = true, .standard_runtime = true).unwrap();
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.EFFECT_USING));
+    std.panic.assert_eq(body.ref.witnesses_slice().len(), 1usize);
+    var bridges = 0usize;
+    for i in 0usize..body.ref.expr_count() {
+        if body.ref.ops_slice()[i].* == RawOp.FUNCTION_INSTANCE {
+            bridges += 1usize;
+        }
+    }
+    std.panic.assert_eq(bridges, 2usize);
+    std.panic.assert(expr_tests.program(text, code.ref, .attrs_protocols = true) matches error ElabErr.InvalidCall);
 }
