@@ -19,6 +19,10 @@ impl:operands Walk<A, a> where A :- Allocator, quote a: lift *A {
             let node = lower.lower(self.body.*, current)!.instruction;
             if node.op == RawOp.LOCAL.raw {
                 inst.x = node.x;
+                let meta = self.body.*.locals_slice().get(node.x.as(usize)).ok_or(ComptimeErr.InvalidBody)!;
+                if chain.is_empty() and not meta.is_mutable {
+                    inst.y = receivers.FIXED_BINDING;
+                }
                 break;
             }
             if node.op == RawOp.CAPTURE_READ.raw {
@@ -228,6 +232,11 @@ impl:operands Walk<A, a> where A :- Allocator, quote a: lift *A {
 }
 
 test witness_receiver_mutation_reaches_the_caller_in_both_tiers {
+    exercise_loan(true);
+    exercise_loan(false);
+}
+
+fn exercise_loan(mutable: bool) {
     let method = execution_tests.projected_method();
     let t = execution_tests.ty(TermId.TY_U32);
     let unit = execution_tests.ty(TermId.TY_UNIT);
@@ -252,7 +261,7 @@ test witness_receiver_mutation_reaches_the_caller_in_both_tiers {
                 luna_body_ir.LocalMeta {
                     name: luna_base.SymId.EMPTY,
                     ty: t,
-                    is_mutable: true,
+                    is_mutable: mutable,
                     is_comptime: true,
                     is_param: false,
                     is_env_param: false,
@@ -272,7 +281,11 @@ test witness_receiver_mutation_reaches_the_caller_in_both_tiers {
     var pool = luna_pool.SemanticPool<>.new();
     for j in 0usize..2usize {
         let budget = engine.VmBudget.default_budget();
-        let v = execution_tests.invoke_projection(pool.ref, body.ref, method.ref, j != 0usize, budget).unwrap();
-        std.panic.assert_eq(pool.data_of(v), 42u32);
+        let result = execution_tests.invoke_projection(pool.ref, body.ref, method.ref, j != 0usize, budget);
+        if mutable {
+            std.panic.assert_eq(pool.data_of(result.unwrap()), 42u32);
+        } else {
+            std.panic.assert(result matches error ComptimeErr.BorrowConflict);
+        }
     }
 }

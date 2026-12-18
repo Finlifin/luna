@@ -1,6 +1,6 @@
 use arena.ComptimeArena;
 use engine.ComptimeErr;
-use luna_pool.{SemanticPool, TermId}
+use luna_pool.{RawTermTag, SemanticPool, TermId}
 use std.mem.{Allocator, DefaultAllocator}
 use std.prelude.*;
 use val.ComptimeVal;
@@ -10,6 +10,7 @@ pub struct SlotCell {
     pub ty: TermId,
     pub frame_depth: u16,
     pub locked: bool,
+    fixed: bool = false,
 }
 
 derive Clone, Copy, Eq, Debug for SlotCell;
@@ -47,13 +48,14 @@ impl ComptimeSlots<.A = A, .allocator = alloc> where A :- Allocator, quote alloc
         n.as(u32)
     }
 
-    fn resolve(*self, slot: usize) -> !ComptimeErr usize {
+    fn resolve(*self, slot: usize, .rebind: bool = false) -> !ComptimeErr usize {
         var i = slot;
         while true {
             let cell? = self.cells.get(i) else { return error ComptimeErr.IndexOutOfBounds; }
             let next? = cell.val.as_slot_ref() else { return i; }
             return error ComptimeErr.EscapingReference while next.as(usize) >= i;
             i = next.as(usize);
+            return error ComptimeErr.BorrowConflict while rebind and self.cells[i].fixed.*;
         }
         error ComptimeErr.InvalidValue
     }
@@ -65,11 +67,15 @@ impl ComptimeSlots<.A = A, .allocator = alloc> where A :- Allocator, quote alloc
         value
     }
 
-    pub fn borrow(*self, slot: usize) -> !ComptimeErr ComptimeVal {
+    pub fn borrow(*self, slot: usize, .fixed: bool = false) -> !ComptimeErr ComptimeVal {
         -- Each reborrow locks its own forwarding slot. Releasing it cannot
         -- unlock the caller's outer borrow.
         let _ = self.resolve(slot)!;
         return error ComptimeErr.BorrowConflict while self.cells[slot].locked.*;
+
+        -- Forwarded self parameters inherit the original permission. A
+        -- nested borrow cannot relax the fixed root or lock a mutable one.
+        self.cells[slot].fixed.* = fixed and self.cells[slot].val.*.as_slot_ref().is_none();
         self.cells[slot].locked.* = true;
         ComptimeVal.from_slot_ref(slot.as(u32))
     }
@@ -78,13 +84,23 @@ impl ComptimeSlots<.A = A, .allocator = alloc> where A :- Allocator, quote alloc
         let i? = token.as_slot_ref() else { return error ComptimeErr.InvalidValue; }
         return error ComptimeErr.BorrowConflict while i.as(usize) >= self.cells.len() or not self.cells[i.as(usize)].locked.*;
         self.cells[i.as(usize)].locked.* = false;
+        self.cells[i.as(usize)].fixed.* = false;
     }
 
     pub fn assign(*self, slot: usize, value: ComptimeVal) -> !ComptimeErr void {
-        let i = self.resolve(slot)!;
+        let i = self.resolve(slot, .rebind = true)!;
         return error ComptimeErr.BorrowConflict while self.cells[slot].locked.*;
         return error ComptimeErr.EscapingReference while value.as_slot_ref().is_some();
         self.cells[i].val.* = value;
+    }
+
+    -- Replacing a frozen representation with its identical mutable
+    -- arena object exposes fields. It does not rebind the receiver.
+    fn materialized(*self, slot: usize, object: ComptimeVal) -> !ComptimeErr void {
+        let i = self.resolve(slot)!;
+        return error ComptimeErr.BorrowConflict while self.cells[slot].locked.*;
+        return error ComptimeErr.InvalidValue while not object.is_arena_handle();
+        self.cells[i].val.* = object;
     }
 
     pub fn write_path(
@@ -116,7 +132,7 @@ impl ComptimeSlots<.A = A, .allocator = alloc> where A :- Allocator, quote alloc
             if current.as_term_id() is id? do {
                 current = arena.materialize(pool, id)!;
                 if i == 0usize {
-                    self.assign(slot, current)!;
+                    self.materialized(slot, current)!;
                 } else {
                     arena.replace(parent, last, current)!;
                 }
@@ -127,4 +143,26 @@ impl ComptimeSlots<.A = A, .allocator = alloc> where A :- Allocator, quote alloc
         }
         arena.replace(parent, last, value)
     }
+}
+
+test fixed_receiver_loans_keep_field_writes_and_reject_transitive_rebinding {
+    var slots = ComptimeSlots<>.new();
+    var arena = ComptimeArena<>.new();
+    var pool = SemanticPool<>.new();
+    let t = TermId.TY_ANY;
+    let words = [t.raw_u32(), u32.MAX, 1u32, TermId.VAL_TRUE.raw_u32()];
+    let source = pool.intern(RawTermTag.VAL_NOMINAL, 0u32, words.as_slice());
+    let _ = slots.push(ComptimeVal.from_term_id(source), t, 0u16).unwrap();
+    let first = slots.borrow(0usize, .fixed = true).unwrap();
+    let _ = slots.push(first, t, 1u16).unwrap();
+    let nested = slots.borrow(1usize).unwrap();
+    let _ = slots.push(nested, t, 2u16).unwrap();
+    std.panic.assert(slots.assign(2usize, ComptimeVal.FALSE) matches error ComptimeErr.BorrowConflict);
+    let path = [0u32];
+    slots.write_path(arena.ref, pool.ref, 2usize, path.as_slice(), ComptimeVal.FALSE, 1u32).unwrap();
+    slots.release(nested).unwrap();
+    std.panic.assert(slots.assign(1usize, ComptimeVal.TRUE) matches error ComptimeErr.BorrowConflict);
+    slots.release(first).unwrap();
+    let value = arena.freeze_to_term(pool.ref, slots.read(0usize).unwrap(), t).unwrap();
+    std.panic.assert_eq(pool.extra_word(value, 3usize), TermId.VAL_FALSE.raw_u32());
 }
