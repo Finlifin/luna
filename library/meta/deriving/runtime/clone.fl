@@ -33,7 +33,7 @@ where
                         acc =
                             union_view(
                                 acc,
-                                enums.enum_variant_field_ptr(Self, self, v_u, f_u) match {
+                                enums.observe_variant_field_ptr(Self, self, v_u, f_u) match {
                                     fp? => fty.as(Clone).clone_view(fp),
                                     null => empty_view(),
                                 },

@@ -489,6 +489,10 @@ pub fn enum_variant_field_ptr(comptime E: Type, ptr: *E, comptime v: usize, comp
     .enum_variant_field_ptr'builtin(E, ptr, v, f)
 }
 
+pub spec fn observe_variant_field_ptr(comptime E: Type, ptr: *E, comptime v: usize, comptime f: usize) -> &ptr ?*VariantFieldType(E, v, f) {
+    .enum_variant_field_ptr'builtin(E, ptr, v, f)
+}
+
 pub fn construct_enum(comptime E: Type, comptime v: usize, fields: F) -> &fields E where F: Type {
     .construct_enum'builtin(E, v, fields)
 }
