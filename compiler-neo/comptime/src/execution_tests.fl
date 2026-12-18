@@ -740,3 +740,30 @@ test destructure_projects_only_selected_alternatives_and_runs_guard_once {
         }
     }
 }
+
+test checked_intrinsics_keep_width_and_wrap_only_when_requested {
+    let operations = [luna_body_ir.IntrinsicOperation.count_ones, .wrapping_add, .bit_xor, .wrapping_shl, .bit_left, .reverse_bits];
+    let expected = [7u32, 7u32, 247u32, 252u32, 0u32, 127u32];
+    var pool = SemanticPool<>.new();
+    for j in 0usize..operations.len() {
+        var b = builder();
+        let t = ty(TermId.TY_U8);
+        let a = b.push_expr(RawOp.LIT_U64, 254u64, t);
+        let rhs = b.push_expr(RawOp.LIT_U64, 9u64, t);
+        let unary = j == 0usize or j == 5usize;
+        let items = [BodyOperand.word(3u32), .word(j.as(u32)), .word(unary.select(1u32, 2u32)), .expr(a), .expr(rhs)];
+        let all = items.as_slice();
+        let args = all.slice(0usize, unary.select(4usize, 5usize)).unwrap();
+        let op = operations[j].*;
+        let root = b.packet_expr(RawOp.INTRINSIC, .word(op.code()), args, t).unwrap();
+        let body = b.finish(root).unwrap();
+        for k in 0usize..2usize {
+            let result = eval(pool.ref, body.ref, k != 0usize, VmBudget.default_budget());
+            if op == .bit_left {
+                std.panic.assert(result matches error ComptimeErr.IntegerOverflow);
+            } else {
+                std.panic.assert_eq(pool.data_of(result.unwrap()), expected[j].*);
+            }
+        }
+    }
+}

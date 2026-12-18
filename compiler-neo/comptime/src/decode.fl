@@ -115,6 +115,14 @@ impl:operands Walk<A, a> where A :- Allocator, quote a: lift *A {
                     start += 1usize;
                 }
             },
+            42u8 => {
+                count = inputs.len_usize();
+                if count > 0usize {
+                    let first = ExprId.new(self.extra(start)!).ok_or(ComptimeErr.InvalidBody)!;
+                    let ty = self.body.*.ty_of(first).ok_or(ComptimeErr.InvalidBody)!;
+                    i.y = ty.core.raw_u32();
+                }
+            },
             45u8..=47u8 or 49u8 => count = x.as(usize),
             50u8 => {
                 for j in 0usize..x.as(usize) {

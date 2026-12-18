@@ -45,6 +45,7 @@ struct Vm {
     impl use @arithmetic.arithmetic;
     impl use @matching.tests;
     impl use @aggregate.aggregate;
+    impl use @intrinsics.target_ops;
 }
 
 impl Vm {
@@ -253,6 +254,7 @@ impl Vm {
                 ComptimeVal.UNIT
             },
             39u8 or 165u8 or 166u8 => self.get(f, x),
+            42u8 => self.intrinsic(f, i, tail),
             63u8..=87u8 or 117u8 => {
                 let a = self.get(f, x)!;
                 let b = if op == 63u8 or op == 75u8 { a } else { self.get(f, y)! }

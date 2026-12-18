@@ -48,3 +48,4 @@ pub use view_types.{
 pub use views.{BodyExprView, BodyExprViewPayload, BodyExprViewTag, FrozenBodyExprView}
 pub use wire.BodyWordSink;
 use tests;
+pub use intrinsics.IntrinsicOperation;

@@ -1,0 +1,135 @@
+{-
+    Checked operation IDs are shared by direct interpretation, bytecode and
+    native code generation. The pipeline resolves an authorized target
+    family first. Always retain its declaration and variant in BodyIr.
+    New entries are appended to keep existing wire numbers stable.
+-}
+use std.prelude.*;
+
+pub enum IntrinsicOperation {
+    count_ones,
+    leading_zeros,
+    trailing_zeros,
+    reverse_bits,
+    swap_bytes,
+    float_abs,
+    float_sqrt,
+    float_sin,
+    float_cos,
+    float_exp,
+    float_exp2,
+    float_log,
+    float_log2,
+    float_log10,
+    float_floor,
+    float_ceil,
+    float_round,
+    float_trunc,
+    float_fma,
+    float_pow,
+    float_min,
+    float_max,
+    bit_and,
+    bit_or,
+    bit_xor,
+    bit_left,
+    bit_right,
+    bit_signed_right,
+    copy_memory,
+    move_memory,
+    fill_memory,
+    abort,
+    wrapping_add,
+    wrapping_sub,
+    wrapping_mul,
+    wrapping_shl,
+    wrapping_shr,
+    float_roundeven,
+    float_copysign,
+}
+
+derive Clone, Copy, Eq, Debug for IntrinsicOperation;
+
+struct Binding {
+    family: str,
+    member: str,
+    op: IntrinsicOperation,
+}
+
+derive Clone, Copy for Binding;
+
+static BINDINGS: Array<Binding, 39usize> =
+    [
+        Binding { family: "Scalar", member: "ctpop", op: .count_ones },
+        Binding { family: "Scalar", member: "ctlz", op: .leading_zeros },
+        Binding { family: "Scalar", member: "cttz", op: .trailing_zeros },
+        Binding { family: "Scalar", member: "bitreverse", op: .reverse_bits },
+        Binding { family: "Scalar", member: "bswap", op: .swap_bytes },
+        Binding { family: "Scalar", member: "fabs", op: .float_abs },
+        Binding { family: "Scalar", member: "sqrt", op: .float_sqrt },
+        Binding { family: "Scalar", member: "sin", op: .float_sin },
+        Binding { family: "Scalar", member: "cos", op: .float_cos },
+        Binding { family: "Scalar", member: "exp", op: .float_exp },
+        Binding { family: "Scalar", member: "exp2", op: .float_exp2 },
+        Binding { family: "Scalar", member: "log", op: .float_log },
+        Binding { family: "Scalar", member: "log2", op: .float_log2 },
+        Binding { family: "Scalar", member: "log10", op: .float_log10 },
+        Binding { family: "Scalar", member: "floor", op: .float_floor },
+        Binding { family: "Scalar", member: "ceil", op: .float_ceil },
+        Binding { family: "Scalar", member: "round", op: .float_round },
+        Binding { family: "Scalar", member: "trunc", op: .float_trunc },
+        Binding { family: "Scalar", member: "fma", op: .float_fma },
+        Binding { family: "Scalar", member: "pow", op: .float_pow },
+        Binding { family: "Scalar", member: "minimumnum", op: .float_min },
+        Binding { family: "Scalar", member: "maximumnum", op: .float_max },
+        Binding { family: "Scalar", member: "bit_and", op: .bit_and },
+        Binding { family: "Scalar", member: "bit_or", op: .bit_or },
+        Binding { family: "Scalar", member: "bit_xor", op: .bit_xor },
+        Binding { family: "Scalar", member: "shl", op: .bit_left },
+        Binding { family: "Scalar", member: "shr", op: .bit_right },
+        Binding { family: "Scalar", member: "ashr", op: .bit_signed_right },
+        Binding { family: "Memory", member: "copy_nonoverlapping", op: .copy_memory },
+        Binding { family: "Memory", member: "copy", op: .move_memory },
+        Binding { family: "Memory", member: "set_bytes", op: .fill_memory },
+        Binding { family: "Control", member: "abort", op: .abort },
+        Binding { family: "Scalar", member: "wrapping_add", op: .wrapping_add },
+        Binding { family: "Scalar", member: "wrapping_sub", op: .wrapping_sub },
+        Binding { family: "Scalar", member: "wrapping_mul", op: .wrapping_mul },
+        Binding { family: "Scalar", member: "wrapping_shl", op: .wrapping_shl },
+        Binding { family: "Scalar", member: "wrapping_shr", op: .wrapping_shr },
+        Binding { family: "Scalar", member: "roundeven", op: .float_roundeven },
+        Binding { family: "Scalar", member: "copysign", op: .float_copysign },
+    ];
+
+impl IntrinsicOperation {
+    pub fn from_names(family: str, member: str) -> ?Self {
+        for i in 0usize..BINDINGS.len() {
+            let row = BINDINGS[i].*;
+            return row.op while row.family == family and row.member == member;
+        }
+        null
+    }
+
+    pub fn code(self) -> u32 {
+        for i in 0usize..BINDINGS.len() {
+            return i.as(u32) while BINDINGS[i].op.* == self;
+        }
+        std.panic.panic("unregistered intrinsic operation")
+    }
+
+    pub fn from_code(raw: u32) -> ?Self {
+        return null while raw.as(usize) >= BINDINGS.len();
+        BINDINGS[raw.as(usize)].op.*
+    }
+}
+
+test intrinsic_wire_ids_and_pipeline_bindings_are_unique {
+    for i in 0usize..BINDINGS.len() {
+        let row = BINDINGS[i].*;
+        let op = IntrinsicOperation.from_names(row.family, row.member).unwrap();
+        std.panic.assert_eq(op.code(), i.as(u32));
+        std.panic.assert_eq(IntrinsicOperation.from_code(op.code()).unwrap(), op);
+    }
+    std.panic.assert(IntrinsicOperation.from_names("Memory", "ctpop").is_none());
+    std.panic.assert(IntrinsicOperation.from_code(u32.MAX).is_none());
+}

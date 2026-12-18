@@ -144,6 +144,10 @@ fn lower(b: *BodyIr<.A = A, .allocator = a>, id: ExprId) -> !ComptimeErr Step wh
                     i.x = callee.raw_u32();
                     args = arguments;
                 },
+                .intrinsic { family: _, variant: _, checked_op, inputs } => {
+                    i.x = checked_op.ok_or(ComptimeErr.UnsupportedOp)!;
+                    args = inputs;
+                },
                 .method { member, iface: _, subject: _, interface_arguments: _, method_arguments: _ } => i.x = member.raw_u32(),
                 .function { decl, arguments: _ }
                 or .planned { decl, has_plan: _, arguments: _ }

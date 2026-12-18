@@ -89,42 +89,7 @@ pub struct CodegenMethod {
 
 derive Clone, Copy, Eq, Debug for CodegenMethod;
 
-pub enum IntrinsicOperation {
-    count_ones,
-    leading_zeros,
-    trailing_zeros,
-    reverse_bits,
-    swap_bytes,
-    float_abs,
-    float_sqrt,
-    float_sin,
-    float_cos,
-    float_exp,
-    float_exp2,
-    float_log,
-    float_log2,
-    float_log10,
-    float_floor,
-    float_ceil,
-    float_round,
-    float_trunc,
-    float_fma,
-    float_pow,
-    float_min,
-    float_max,
-    bit_and,
-    bit_or,
-    bit_xor,
-    bit_left,
-    bit_right,
-    bit_signed_right,
-    copy_memory,
-    move_memory,
-    fill_memory,
-    abort,
-}
-
-derive Clone, Copy, Eq, Debug for IntrinsicOperation;
+pub use luna_body_ir.IntrinsicOperation;
 
 pub struct CodegenIntrinsic {
     pub family: DeclId,

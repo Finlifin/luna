@@ -1,0 +1,140 @@
+{-
+    Use the checked operator identity and the actual width of the input.
+    The destination of a population count need not have the input width.
+    No host address or raw runtime call may enter the VM.
+-}
+use apint.APInt;
+use bytecode.Inst;
+use engine.ComptimeErr;
+use kernel.{Frame, Vm}
+use luna_body_ir.IntrinsicOperation;
+use luna_pool.TermId;
+use std.prelude.*;
+use val.ComptimeVal;
+
+impl:target_ops Vm {
+    fn fixed_integer(*self, value: ComptimeVal, width: usize) -> !ComptimeErr APInt<> {
+        let n = self.big(value)!;
+        APInt<>.from_int(width, n.ref)! {
+            _ => error ComptimeErr.InvalidValue,
+        }
+    }
+
+    fn fixed_result(*self, value: *APInt<>, ty: TermId, signed: bool) -> !ComptimeErr ComptimeVal {
+        return self.store_number(value.unsigned(), ty) while not signed;
+        let n = value.signed();
+        self.store_number(n.ref, ty)
+    }
+
+    fn intrinsic(*self, f: Frame, i: Inst, tail: Slice<u32>) -> !ComptimeErr ComptimeVal {
+        let op = IntrinsicOperation.from_code(i.x).ok_or(ComptimeErr.UnsupportedOp)!;
+        let arity = op match {
+            .count_ones or .leading_zeros or .trailing_zeros or .reverse_bits or .swap_bytes => 1usize,
+            .bit_and
+            or .bit_or
+            or .bit_xor
+            or .bit_left
+            or .bit_right
+            or .bit_signed_right
+            or .wrapping_add
+            or .wrapping_mul
+            or .wrapping_sub
+            or .wrapping_shl
+            or .wrapping_shr => 2usize,
+            .copy_memory or .move_memory or .fill_memory or .abort => return error ComptimeErr.PhaseMismatch,
+            _ => return error ComptimeErr.UnsupportedOp,
+        }
+        return error ComptimeErr.InvalidBody while tail.len() != arity;
+        let source = TermId.from_raw(i.y).ok_or(ComptimeErr.InvalidBody)!;
+        let shape = self.pool.*.integer_shape(source).ok_or(ComptimeErr.InvalidValue)!;
+        let width = shape.width.as(usize);
+        let a = self.fixed_integer(self.get(f, tail[0usize].*)!, width)!;
+        if op == .count_ones or op == .leading_zeros or op == .trailing_zeros {
+            var count = 0usize;
+            for j in 0usize..width {
+                let bit = a.bit(if op == .leading_zeros { width - 1usize - j } else { j }).unwrap();
+                if op == .count_ones {
+                    count += bit.select(1usize, 0usize);
+                } else {
+                    break while bit;
+                    count += 1usize;
+                }
+            }
+            return self.arena.unsigned(count.as(u64), i.ty);
+        }
+        return error ComptimeErr.InvalidBody while source != i.ty;
+        if op == .reverse_bits or op == .swap_bytes {
+            return error ComptimeErr.InvalidValue while op == .swap_bytes and width % 8usize != 0usize;
+            var words = Vec<u32>.new();
+            for j in 0usize..width {
+                if j % 32usize == 0usize {
+                    words.push(0u32);
+                }
+                let idx = if op == .reverse_bits { width - j - 1usize } else { width - 8usize - j / 8usize * 8usize + j % 8usize }
+                if a.bit(idx).unwrap() {
+                    words[j / 32usize].* += 1u32.wrapping_shl((j % 32usize).as(u32));
+                }
+            }
+            let n = num_big.BigInt<>.from_words(words.as_slice())! {
+                _ => return error ComptimeErr.AllocationFailed,
+            }
+            let result = APInt<>.from_int(width, n.ref)! {
+                _ => return error ComptimeErr.InvalidValue,
+            }
+            return self.fixed_result(result.ref, i.ty, shape.signed);
+        }
+        let wrapping = op == .wrapping_shl or op == .wrapping_shr;
+        if wrapping or op == .bit_left or op == .bit_right or op == .bit_signed_right {
+            let n = self.bit_operand(f, tail[1usize].*)!;
+            return error ComptimeErr.IntegerOverflow while not wrapping and n >= width;
+            let right = op != .bit_left and op != .wrapping_shl;
+            let inverse = (op == .bit_signed_right or (op == .wrapping_shr and shape.signed)) and a.sign_bit();
+            let shift = n % width;
+            let magnitude = if inverse {
+                let negative = a.bit_not();
+                negative.unsigned().try_shr(shift)! {
+                    _ => return error ComptimeErr.AllocationFailed,
+                }
+            } else if right {
+                a.unsigned().try_shr(shift)! {
+                    _ => return error ComptimeErr.AllocationFailed,
+                }
+            } else {
+                a.unsigned().try_shl(shift)! {
+                    _ => return error ComptimeErr.AllocationFailed,
+                }
+            }
+            let result = APInt<>.from_int(width, magnitude.ref)! {
+                _ => return error ComptimeErr.InvalidValue,
+            }
+            if inverse {
+                let complemented = result.bit_not();
+                return self.fixed_result(complemented.ref, i.ty, shape.signed);
+            }
+            return self.fixed_result(result.ref, i.ty, shape.signed);
+        }
+        let b = self.fixed_integer(self.get(f, tail[1usize].*)!, width)!;
+        if op == .wrapping_add or op == .wrapping_sub or op == .wrapping_mul {
+            let n = (op match {
+                .wrapping_add => a.unsigned().add(b.unsigned()),
+                .wrapping_sub => a.unsigned().sub(b.unsigned()),
+                _ => a.unsigned().mul(b.unsigned()),
+            })! {
+                _ => return error ComptimeErr.AllocationFailed,
+            }
+            let result = APInt<>.from_int(width, n.ref)! {
+                _ => return error ComptimeErr.InvalidValue,
+            }
+            return self.fixed_result(result.ref, i.ty, shape.signed);
+        }
+        let kind: apint.Logic = op match {
+            .bit_and => .bit_and,
+            .bit_or => .bit_or,
+            _ => .bit_xor,
+        }
+        let result = a.logic(kind, b.ref)! {
+            _ => return error ComptimeErr.InvalidValue,
+        }
+        self.fixed_result(result.ref, i.ty, shape.signed)
+    }
+}
