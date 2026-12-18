@@ -29,6 +29,15 @@ pub trait Reader {
         A: Type,
         requires A :- Allocator,
         quote a: lift *A,
+        requires separated(self, target.buffer()),
+        requires separated(a, target.buffer()),
+        outcomes
+            modify(self, target, A.as(Allocator).alloc_state_view(a))
+                and read(.heap, .external)
+                and write(.heap, .external)
+                and kill(target.buffer())
+                and kill(.heap)
+                and system(),
     {
         if max_bytes == 0 {
             return 0;
@@ -54,6 +63,15 @@ pub trait Reader {
         A: Type,
         requires A :- Allocator,
         quote a: lift *A,
+        requires separated(self, target.buffer()),
+        requires separated(a, target.buffer()),
+        outcomes
+            modify(self, target, A.as(Allocator).alloc_state_view(a))
+                and read(.heap, .external)
+                and write(.heap, .external)
+                and kill(target.buffer())
+                and kill(.heap)
+                and system(),
     {
         if count == 0 {
             return;
@@ -77,6 +95,15 @@ pub trait Reader {
         A: Type,
         requires A :- Allocator,
         quote a: lift *A,
+        requires separated(self, target.buffer()),
+        requires separated(a, target.buffer()),
+        outcomes
+            modify(self, target, A.as(Allocator).alloc_state_view(a))
+                and read(.heap, .external)
+                and write(.heap, .external)
+                and kill(target.buffer())
+                and kill(.heap)
+                and system(),
     {
         var total: usize = 0;
         let chunk: usize = 4096;
@@ -98,6 +125,14 @@ pub trait Reader {
         A: Type,
         requires A :- Allocator,
         quote a: lift *A,
+        requires separated(self, target.buffer()),
+        outcomes
+            modify(self, target, A.as(Allocator).alloc_state_view(a))
+                and read(.heap, .external)
+                and write(.heap, .external)
+                and kill(target.buffer())
+                and kill(.heap)
+                and system(),
     {
         var tmp = Vec<u8, .A = A, .allocator = a>.new();
         let total = self.read_to_end(tmp.ref)!;
