@@ -36,6 +36,7 @@ struct Expressions where quote fc: *Fcu, OwnerPhase: Type {
     site: HirNodeId,
     indices: Vec<expr_iteration.InlineIndex> = Vec<expr_iteration.InlineIndex>.new(),
     tuple_domains: Vec<TermId> = Vec<TermId>.new(),
+    field_defaults: Vec<Tuple<TypeRef, SymId>> = Vec<Tuple<TypeRef, SymId>>.new(),
     loops: Vec<control.LoopScope> = Vec<control.LoopScope>.new(),
     loop_floor: usize = 0usize,
     unreachable: Vec<luna_base.DiagSpan>,
@@ -93,7 +94,10 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         let unit = self.unit.*;
         var binder = sigs.Binder.open(fc, self.input.*, self.source_owner())!;
         binder.evidence = unit;
-        if self.input.default_owner.*.is_none() and not unit.subst.is_empty() {
+        let args = self.field_arguments()!;
+        if not args.is_empty() {
+            binder.alias_args = args.as_slice();
+        } else if self.input.default_owner.*.is_none() and not unit.subst.is_empty() {
             binder.alias_args = unit.subst.as_slice();
         }
         binder.resolve(id)
@@ -188,7 +192,10 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         if self.kind(id) == .resolved_clause_param {
             var binder = sigs.Binder.open(fc, self.input.*, self.source_owner())!;
             binder.evidence = self.unit.*;
-            if self.input.default_owner.*.is_none() and not self.unit.*.subst.is_empty() {
+            let args = self.field_arguments()!;
+            if not args.is_empty() {
+                binder.alias_args = args.as_slice();
+            } else if self.input.default_owner.*.is_none() and not self.unit.*.subst.is_empty() {
                 binder.alias_args = self.unit.*.subst.as_slice();
             }
             let value = binder.ref.resolve(id)!;

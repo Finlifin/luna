@@ -1,6 +1,6 @@
 {-
-    Constructor operands are stored in declaration order. A permutation
-    introduces local temporaries in source order to avoid reordering effects.
+    Named record initializers execute in declaration order. Anonymous
+    records retain source order and every spread is evaluated once.
     A projected place carries its path once and never copies its receiver.
 -}
 use exprs.{Expressions, ty}
@@ -20,6 +20,13 @@ struct Field {
 }
 
 derive Copy, Clone for Field;
+
+enum Initializer {
+    explicit(HirNodeId),
+    projected(ExprId, usize),
+}
+
+derive Copy, Clone for Initializer;
 
 impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     fn nominal_arguments(*self, t: TypeRef) -> !ElabErr Vec<TypeRef> {
@@ -220,7 +227,149 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         self.record(n, 0usize, self.operand_type(want))
     }
 
+    fn field_arguments(*self) -> !ElabErr Vec<TypeRef> {
+        let decl? = self.input.default_owner.* else { return Vec<TypeRef>.new(); }
+        return Vec<TypeRef>.new() while self.field_defaults.is_empty();
+        let (instance, _) = self.field_defaults.get(self.field_defaults.len() - 1usize).unwrap();
+        return Vec<TypeRef>.new() while self.nominal(instance.core) != decl;
+        let args = self.nominal_arguments(instance)!;
+        var values = Vec<TypeRef>.new();
+        for i in 0usize..args.len() {
+            let t = args.get(i).unwrap();
+            if fc.pool.sort(t.core) != .runtime_val {
+                values.push(t);
+            }
+        }
+        values
+    }
+
+    -- The default has the declaring record's generic arguments, lexical
+    -- names and access rights. Never resolve a free name to a caller local.
+    fn field_default(*self, t: TypeRef, key: SymId) -> !ElabErr ?ExprId {
+        let decl? = self.nominal(t.core) else { return null; }
+        let caller = self.input.*;
+        var file = caller.for_decl(decl).ok_or(ElabErr.InvalidDeclaration)!;
+        let owner = file.owner(decl).ok_or(ElabErr.InvalidDeclaration)!;
+        for i in 0usize..file.hir.node(owner.node).unwrap().children.len_usize() {
+            let edge = file.hir.child(owner.node, i).unwrap();
+            let field = file.hir.node(edge).unwrap();
+            continue while not (field.element matches .clause(.field)) or field.name != key;
+            let source? = file.hir.child(edge, 1usize) else { return null; }
+            for j in 0usize..self.field_defaults.len() {
+                let (instance, name) = self.field_defaults.get(j).unwrap();
+                return error ElabErr.InvalidExpression while instance == t and name == key;
+            }
+            let site = self.site.*;
+            let previous = self.scope_start.*;
+            let mark = self.unit.*.slots.len();
+            file.default_owner = decl;
+            self.input.* = file;
+            self.scope_start.* = mark;
+            self.site.* = edge;
+            self.field_defaults.push((t, key));
+            let result = self.check_field_default(t, key, source);
+            let _ = self.field_defaults.pop();
+            self.unit.*.slots.truncate(mark);
+            self.scope_start.* = previous;
+            self.input.* = caller;
+            self.site.* = site;
+            return result!;
+        }
+        null
+    }
+
+    fn check_field_default(*self, t: TypeRef, key: SymId, source: HirNodeId) -> !ElabErr ExprId {
+        let field = self.field(t, key)!;
+        self.check(source, field.t)
+    }
+
+    -- Route each property to a single slot before checking the ordinary
+    -- initializers. A spread is shared by all of its projected fields.
+    fn typed_record(*self, n: HirNode, start: usize, t: TypeRef) -> !ElabErr ExprId {
+        let site = self.site.*;
+        let decl = self.nominal(t.core);
+        let names = self.field_names(t)!;
+        var slots = Vec<?Initializer>.new();
+        for i in 0usize..names.len() {
+            slots.push(null);
+        }
+        var spreads = Vec<?ExprId>.new();
+        var steps = Vec<ExprId>.new();
+        for i in start..n.children.len_usize() {
+            let at = self.child(n, i)!;
+            let entry = self.node(at);
+            let source = self.child(entry, 0usize)!;
+            if entry.element matches .clause(.expand_argument) {
+                let value = self.check(source, null)!;
+                let origin = self.value_type(value);
+                let fields = self.field_names(origin)!;
+                let temp = self.materialize(entry, value)!;
+                if fields.is_empty() {
+                    steps.push(temp.binding);
+                    continue;
+                }
+                let group = spreads.len();
+                spreads.push(temp.binding);
+                for j in 0usize..fields.len() {
+                    let key = fields.get(j).unwrap();
+                    let from = self.field(origin, key)!;
+                    let op = if from.decl.is_some() { RawOp.FIELD } else { RawOp.ANON_FIELD }
+                    let projected = self.emit(entry, op, pack2(temp.value.raw_u32(), from.index.as(u32)), from.t);
+                    self.route_field(slots.ref, at, t, key, .projected(projected, group))!;
+                }
+            } else {
+                let key = entry.name.ok_or(ElabErr.InvalidExpression)!;
+                self.route_field(slots.ref, at, t, key, .explicit(source))!;
+            }
+        }
+        var packet = Vec<BodyOperand>.new();
+        if decl.is_some() {
+            packet.push(.word(names.len().as(u32)));
+        }
+
+        for i in 0usize..names.len() {
+            let key = names.get(i).unwrap();
+            self.site.* = site;
+            let initialized: ?ExprId = if slots.get(i).unwrap() is supplied? do {
+                let f = self.field(t, key)!;
+                supplied match {
+                    .explicit(source) => self.check(source, f.t)!,
+                    .projected(value, group) => {
+                        if spreads.get(group).unwrap() is init? do {
+                            steps.push(init);
+                            spreads.set(group, null);
+                        }
+                        self.coerce(n, value, f.t)!
+                    },
+                }
+            } else {
+                self.field_default(t, key)!
+            }
+            let value = initialized.ok_or(ElabErr.InvalidExpression)!;
+            let operand = if spreads.is_empty() { value } else { self.materialize(n, value)!.append(steps.ref) }
+            packet.push(.expr(operand));
+        }
+        let value = if decl is d? do {
+            self.packet(n, RawOp.RECORD, .decl(d), packet.as_slice(), t)!
+        } else {
+            self.packet(n, RawOp.ANON_RECORD, .word(names.len().as(u32)), packet.as_slice(), t)!
+        }
+        self.finish_steps(n, steps.as_slice(), value)
+    }
+
+    fn route_field(*self, slots: *Vec<?Initializer>, at: HirNodeId, t: TypeRef, key: SymId, source: Initializer) -> !ElabErr void {
+        self.site.* = at;
+        let f = self.field(t, key)!;
+        return error ElabErr.InvalidExpression while slots.get(f.index).unwrap().is_some();
+        slots.set(f.index, source);
+    }
+
     fn record(*self, n: HirNode, start: usize, target: ?TypeRef) -> !ElabErr ExprId {
+        if target is t? do {
+            if t.core != TermId.TY_OBJECT {
+                return self.typed_record(n, start, t);
+            }
+        }
         let dynamic_object = target == ty(TermId.TY_OBJECT);
         var keys = Vec<SymId>.new();
         var values = Vec<ExprId>.new();
@@ -244,13 +393,7 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 continue;
             }
             let key = child.name.ok_or(ElabErr.InvalidExpression)!;
-            var expected: ?TypeRef = null;
-            if target is t? do {
-                if not dynamic_object {
-                    expected = self.field(t, key)!.t;
-                }
-            }
-            var value = self.check(self.child(child, 0usize)!, expected)!;
+            var value = self.check(self.child(child, 0usize)!, null)!;
             if spread {
                 value = self.materialize(child, value)!.append(steps.ref);
             }
@@ -264,63 +407,29 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         }
         let count = values.len();
         var packet = Vec<BodyOperand>.new();
-        let value = when {
-            dynamic_object => {
-                for i in 0usize..count {
-                    packet.push(.symbol(keys.get(i).unwrap()));
-                    packet.push(.expr(values.get(i).unwrap()));
-                }
-                self.packet(n, RawOp.OBJECT, .word(count.as(u32)), packet.as_slice(), ty(TermId.TY_OBJECT))!
-            },
-            target.is_some() => {
-                let t = target.unwrap();
-                let decl = self.nominal(t.core);
-                let expected = self.field_names(t)!;
-                return error ElabErr.InvalidExpression while count != expected.len();
-                var ordered = Vec<?ExprId>.new();
-                var permuted = false;
-                for i in 0usize..count {
-                    ordered.push(null);
-                    permuted = permuted or expected.get(i) != keys.get(i);
-                }
-                for i in 0usize..count {
-                    let f = self.field(t, keys.get(i).unwrap())!;
-                    var v = self.coerce(n, values.get(i).unwrap(), f.t)!;
-                    if permuted and not spread {
-                        v = self.materialize(n, v)!.append(steps.ref);
-                    }
-                    ordered.set(f.index, v);
-                }
-                if decl.is_some() {
-                    packet.push(.word(count.as(u32)));
-                }
-                for i in 0usize..count {
-                    packet.push(.expr(ordered.get(i).unwrap().unwrap()));
-                }
-                if decl is d? do {
-                    self.packet(n, RawOp.RECORD, .decl(d), packet.as_slice(), t)!
-                } else {
-                    self.packet(n, RawOp.ANON_RECORD, .word(count.as(u32)), packet.as_slice(), t)!
-                }
-            },
-            else => {
-                var types = Vec<TypeRef>.new();
-                for i in 0usize..count {
-                    let v = values.get(i).unwrap();
-                    types.push(self.value_type(v));
-                    packet.push(.expr(v));
-                }
-                var cores = Vec<TermId>.new();
-                let env = self.share_environment(types.as_slice(), cores.ref);
-                var words = Vec<u32>.new();
-                words.push(count.as(u32));
-                for i in 0usize..count {
-                    words.push(keys.get(i).unwrap().raw_u32());
-                    words.push(cores.get(i).unwrap().raw_u32());
-                }
-                let core = fc.pool.intern(RawTermTag.RECORD, 0u32, words.as_slice());
-                self.packet(n, RawOp.ANON_RECORD, .word(count.as(u32)), packet.as_slice(), TypeRef.with_env(core, env))!
-            },
+        let value = if dynamic_object {
+            for i in 0usize..count {
+                packet.push(.symbol(keys.get(i).unwrap()));
+                packet.push(.expr(values.get(i).unwrap()));
+            }
+            self.packet(n, RawOp.OBJECT, .word(count.as(u32)), packet.as_slice(), ty(TermId.TY_OBJECT))!
+        } else {
+            var types = Vec<TypeRef>.new();
+            for i in 0usize..count {
+                let v = values.get(i).unwrap();
+                types.push(self.value_type(v));
+                packet.push(.expr(v));
+            }
+            var cores = Vec<TermId>.new();
+            let env = self.share_environment(types.as_slice(), cores.ref);
+            var words = Vec<u32>.new();
+            words.push(count.as(u32));
+            for i in 0usize..count {
+                words.push(keys.get(i).unwrap().raw_u32());
+                words.push(cores.get(i).unwrap().raw_u32());
+            }
+            let core = fc.pool.intern(RawTermTag.RECORD, 0u32, words.as_slice());
+            self.packet(n, RawOp.ANON_RECORD, .word(count.as(u32)), packet.as_slice(), TypeRef.with_env(core, env))!
         }
         self.finish_steps(n, steps.as_slice(), value)
     }
@@ -400,4 +509,53 @@ test qualified_enum_variants_bind_payloads_without_hiding_associated_calls {
         .panic
         .assert(expr_tests.program("enum Entry {some(u32),} fn run() -> Entry { Entry.some(true) }", code.ref) matches error ElabErr.TypeMismatch);
     std.panic.assert(expr_tests.program("enum Entry {some(u32),} fn run() -> Entry { Entry.some() }", code.ref) matches error ElabErr.InvalidCall);
+}
+
+test record_initializers_follow_the_declaration_and_cover_only_missing_fields {
+    var code = 0u16;
+    let body =
+        expr_tests
+            .program("struct Config { low:u32, mid:u32 = 20u32, high:u32, } fn make() -> Config { Config { high: 30u32, low: 10u32 } }", code.ref)
+            .unwrap();
+    var next = 10u64;
+    for i in 0usize..body.expr_count() {
+        continue while body.ops_slice()[i].* != RawOp.LIT_U64;
+        std.panic.assert_eq(body.data_slice()[i].*, next);
+        next += 10u64;
+    }
+    std.panic.assert_eq(next, 40u64);
+    let replaced =
+        expr_tests
+            .program("fn fallback() -> u32 { 8u32 } struct Widget { n:u32 = fallback(), } fn make() -> Widget { Widget { n: 3u32 } }", code.ref)
+            .unwrap();
+    std.panic.assert(not expr_tests.contains(replaced.ref, RawOp.CALL_SIMPLE));
+    std.panic.assert(not expr_tests.contains(replaced.ref, RawOp.CALL));
+    let omitted =
+        expr_tests
+            .program("fn fallback() -> u32 { 8u32 } struct Widget { n:u32 = fallback(), } fn make(fallback:bool) -> Widget { Widget {} }", code.ref)
+            .unwrap();
+    var calls = 0usize;
+    for i in 0usize..omitted.expr_count() {
+        let op = omitted.ops_slice()[i].*;
+        if op == RawOp.CALL_SIMPLE or op == RawOp.CALL {
+            calls += 1usize;
+        }
+    }
+    std.panic.assert_eq(calls, 1usize);
+}
+
+test generic_field_defaults_use_the_constructed_instance {
+    var code = 0u16;
+    let body =
+        expr_tests
+            .program("struct Flag where enabled:bool { value:bool = enabled, } fn make(enabled:u32) -> Flag<true> { Flag<true> {} }", code.ref)
+            .unwrap();
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.COMPTIME_VALUE));
+    std.panic.assert(not expr_tests.contains(body.ref, RawOp.LOCAL));
+    let wrong = expr_tests.program("struct Boxed { v:u32 = true, } fn bad() -> Boxed { Boxed {} }", code.ref);
+    std.panic.assert(wrong matches error ElabErr.TypeMismatch);
+    let missing = expr_tests.program("struct Two { a:u8 = 0u8, b:u8, } fn bad() -> Two { Two {} }", code.ref);
+    std.panic.assert(missing matches error ElabErr.InvalidExpression);
+    let cycle = expr_tests.program("struct Nested { n:u32 = Nested {}.n, } fn bad() -> Nested { Nested {} }", code.ref);
+    std.panic.assert(cycle matches error ElabErr.InvalidExpression);
 }
