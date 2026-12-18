@@ -519,8 +519,8 @@ fn explicit_cell(
         -- pointee here would move a possibly affine value into the spec.
         if role == .deref {
             let pointer = state.check(state.child(state.node(target), 0usize)!, null)!;
-            return error ElabErr.TypeMismatch while fc.pool.tag_of(state.value_type(pointer).core)
-                != luna_pool.RawTermTag.pointer;
+            let operand = state.value_operand(state.value_type(pointer)).ok_or(ElabErr.InvalidType)!;
+            return error ElabErr.TypeMismatch while state.pointee(operand).is_none();
             return state.emit(row, RawOp.mem_ref_cell_view, pack2(pointer.raw_u32(), u32.MAX), m);
         }
 
@@ -538,12 +538,19 @@ fn explicit_cell(
 
     return error ElabErr.InvalidType while take.kind != .take_ref_cell;
     let p = spec_views.referent(state, row, state.check(target, null)!)!;
-    return error ElabErr.InvalidType while fc.pool.tag_of(state.value_type(p).core)
-        != luna_pool.RawTermTag.pointer;
+    let operand = state.value_operand(state.value_type(p)).ok_or(ElabErr.InvalidType)!;
+    return error ElabErr.InvalidType while state.pointee(operand).is_none();
     var at = u32.MAX;
 
     if row.children.len == 2u32 {
-        at = state.check(state.child(row, 1usize)!, ty(TermId.ty_usize))!.raw_u32();
+        let selector = state.child(row, 1usize)!;
+        let index = ty(TermId.ty_usize);
+        let selected = if state.kind(selector) == .range_expr {
+            expr_ranges.interval(state, state.node(selector), index)!
+        } else {
+            state.check(selector, index)!
+        }
+        at = selected.raw_u32();
     }
     state.emit(row, RawOp.mem_ref_cell_view, pack2(p.raw_u32(), at), m)
 }

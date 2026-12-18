@@ -80,6 +80,7 @@ pub struct LanguageItems {
     protocols: Vec<Entry>,
     standalone: bool,
     runtime: HashMap<SymId, ?DeclId>,
+    records: HashMap<SymId, ?DeclId>,
 }
 
 fn record(table: *HashMap<SymId, ?DeclId>, key: SymId, decl: DeclId) {
@@ -94,6 +95,7 @@ impl LanguageItems {
     pub fn new() -> Self {
         Self {
             runtime: HashMap<SymId, ?DeclId>.new(),
+            records: HashMap<SymId, ?DeclId>.new(),
             symbols: HashMap<SymId, ?DeclId>.new(),
             protocols: Vec<Entry>.new(),
             standalone: true,
@@ -123,10 +125,14 @@ impl LanguageItems {
                     record(result.ref.symbols, symbol, DeclId.new(range.start + j.as(u32)).unwrap());
                 }
 
-                continue while owner.item_tag != .trait_def or owner.lexical_parent.is_some();
+                continue while owner.lexical_parent.is_some();
                 continue while owner.visibility != .public and input.builtin_root != file.module.*;
                 let id = DeclId.new(range.start + j.as(u32)).unwrap();
 
+                if primary and owner.item_tag == .struct_def {
+                    record(result.ref.records, owner.name, id);
+                }
+                continue while owner.item_tag != .trait_def;
                 if primary {
                     record(result.ref.runtime, owner.name, id);
                     order.push(owner.name);
@@ -164,6 +170,15 @@ impl LanguageItems {
             overlay.register(row.key, row.decl);
         }
     }
+}
+
+fn builtin_record(fc: *Fcu<>, input: UnitInput, name: str) -> ?DeclId {
+    let key = fc.strings.lookup(name)?;
+    if input.language_items is index? do {
+        return index.records.get(key)?;
+    }
+    let catalog = LanguageItems.collect(fc, input);
+    catalog.records.get(key)?
 }
 
 fn builtin_trait(fc: *Fcu<>, input: UnitInput, name: str) -> ?DeclId {

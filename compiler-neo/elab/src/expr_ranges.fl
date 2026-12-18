@@ -1,0 +1,145 @@
+{-
+    Range syntax selects a record in builtin. Its index argument and
+    fields are ordinary types and expressions in the caller's environment.
+    The selector of a refcell supplies a usize context for both bounds.
+-}
+use exprs.{Expressions, ty}
+use luna_base.DeclId;
+use luna_body_ir.{BodyOperand, ExprId, RawOp}
+use luna_fcu.Fcu;
+use luna_hir.HirNode;
+use luna_pool.{TermId, TypeRef}
+use std.prelude.*;
+use unit_elab.ElabErr;
+
+fn head(
+    state: *Expressions<fc, OwnerPhase>,
+    n: HirNode,
+) -> !ElabErr DeclId where quote fc: *Fcu, OwnerPhase: Type {
+    let name = n.children.len match {
+        0u32 => "RangeFull",
+        1u32 =>
+            n.flags match {
+                0u16 => "RangeTo",
+                1u16 => "RangeFrom",
+                2u16 => "RangeToInclusive",
+                _ => return error ElabErr.InvalidExpression,
+            },
+        2u32 => if n.flags == 3u16 { "RangeInclusive" } else { "Range" },
+        _ => return error ElabErr.InvalidExpression,
+    }
+    ingest.builtin_record(fc, state.input.*, name).ok_or(ElabErr.UnknownName)
+}
+
+fn literal(
+    state: *Expressions<fc, OwnerPhase>,
+    n: HirNode,
+    want: ?TypeRef,
+) -> !ElabErr ExprId where quote fc: *Fcu, OwnerPhase: Type {
+    let decl = head(state, n)!;
+    var domain: ?TypeRef = null;
+    if state.operand_type(want) is t? do {
+        if state.nominal(t.core) == decl {
+            let args = state.nominal_arguments(t)!;
+            domain = args.get(0usize);
+        }
+    }
+    interval(state, n, domain)
+}
+
+fn interval(
+    state: *Expressions<fc, OwnerPhase>,
+    n: HirNode,
+    expected: ?TypeRef,
+) -> !ElabErr ExprId where quote fc: *Fcu, OwnerPhase: Type {
+    let decl = head(state, n)!;
+    var domain = expected;
+    var types = Vec<TypeRef>.new();
+    var bounds = Vec<ExprId>.new();
+    if domain.is_none() and n.children.len == 2u32 and state.kind(state.child(n, 0usize)!) == .lit {
+        domain = state.observe_type(state.child(n, 1usize)!, null)!;
+    }
+    for i in 0usize..n.children.len_usize() {
+        let value = state.check(state.child(n, i)!, domain)!;
+        bounds.push(value);
+        if i == 0usize {
+            domain = domain.unwrap_or(state.value_type(value));
+            types.push(domain.unwrap());
+        }
+    }
+
+    let t = if types.is_empty() {
+        ty(state.signature(decl)!)
+    } else {
+        state.literal_instance(decl, types.as_slice())!
+    }
+    let fields = state.field_names(t)!;
+    let closed = n.flags == 3u16;
+    return error ElabErr.InvalidDeclaration while fields.len()
+        != bounds.len() + closed.select(1usize, 0usize);
+    var packet = Vec<BodyOperand>.new();
+    packet.push(.word(fields.len().as(u32)));
+    for i in 0usize..fields.len() {
+        let value = fc.strings.get(fields.get(i).unwrap()) match {
+            "start"? => bounds.get(0usize).ok_or(ElabErr.InvalidDeclaration)!,
+            "end"? => bounds.get(bounds.len() - 1usize).ok_or(ElabErr.InvalidDeclaration)!,
+            "exhausted"? if closed => state.emit(n, RawOp.lit_bool, 0u64, ty(TermId.ty_bool)),
+            _ => return error ElabErr.InvalidDeclaration,
+        }
+        packet.push(.expr(value));
+    }
+    state.packet(n, RawOp.record, .decl(decl), packet.as_slice(), t)
+}
+
+test range_record_preserves_refcell_selectors_and_rejects_bad_endpoints {
+    let body_source =
+        "pub struct Range where T { pub start:T, pub end:T, } "
+        "pub spec fn read(...xs:MemoryView) -> MemoryEffect; "
+        "fn f(p:*u8, off:usize) where outcomes read(p'refcell(off..off + 3)) {}";
+    var code = 0u16;
+    let body = expr_tests.program(body_source, code.ref, .builtin_protocols = true)! {
+        err => std.panic.panic("selector {} {}", code, err'tag_name),
+    }
+    var found = false;
+    for i in 0usize..body.expr_count() {
+        let id = ExprId.new(i.as(u32)).unwrap();
+        let view = luna_body_ir.BodyExprView<.body = body.ref> { id: id }
+        let .spec_op(.cell { range: range?, ... }) = view else { continue; }
+        let selector = luna_body_ir.BodyExprView<.body = body.ref> { id: range }
+        let .aggregate(.record { fields, ... }) = selector else { std.panic.panic("selector"); }
+        std.panic.assert_eq(fields.len, 2u32);
+        found = true;
+    }
+    std.panic.assert(found);
+    let wrong =
+        "pub struct Range where T { pub start:T, pub end:T, } "
+        "pub spec fn read(...xs:MemoryView) -> MemoryEffect; "
+        "fn f(p:*u8, b:bool) where outcomes read(p'refcell(0..b)) {}";
+    let bad = expr_tests.program(wrong, code.ref, .builtin_protocols = true);
+    std.panic.assert(bad matches error ElabErr.TypeMismatch);
+}
+
+test range_record_syntax_uses_the_declared_index_and_preserves_closed_upper_bound {
+    let source =
+        "pub struct Range where T { pub start:T, pub end:T, } "
+        "pub struct RangeInclusive where T { start:T, end:T, exhausted:bool, } "
+        "pub struct RangeFrom where T { pub start:T, } "
+        "pub struct RangeTo where T { pub end:T, } "
+        "pub struct RangeToInclusive where T { pub end:T, } "
+        "pub struct RangeFull {} "
+        "fn f(u:u8) { let a:Range<u8> = 0..u; let b:RangeInclusive<u8> = u..=255; "
+        "let c:RangeFrom<u8> = u..; let d:RangeTo<u8> = ..u; let e:RangeToInclusive<u8> = ..=u; "
+        "let r:RangeFull = ..; }";
+    var code = 0u16;
+    let body = expr_tests.program(source, code.ref, .builtin_protocols = true)! {
+        err => std.panic.panic("range {} {}", code, err'tag_name),
+    }
+    var count = 0usize;
+    for i in 0usize..body.expr_count() {
+        let id = ExprId.new(i.as(u32)).unwrap();
+        if body.op_of(id) == RawOp.record {
+            count += 1usize;
+        }
+    }
+    std.panic.assert_eq(count, 6usize);
+}
