@@ -83,8 +83,60 @@ fn cell_view(
         _ => return null,
     }
     let member = binder.member(selected, name)?;
-    let path = transparent_path(pt, input.for_decl(member)?, member, fuel)?;
-    on_receiver(fc, path, actual, 0u32)
+    let file = input.for_decl(member)?;
+    if transparent_path(pt, file, member, fuel) is path? do {
+        return on_receiver(fc, path, actual, 0u32);
+    }
+
+    -- A selector denotes only a subset of a cell. Never erase it to a
+    -- raw pointer or the entire receiver. Two invocations of the same
+    -- selected spec on the same value do denote the same subset.
+    return null while not (fc.pool.tag_of(ty) matches .nominal or .nominal_nullary);
+    let definition = file.owner(member)?;
+    return null while not definition.modifiers.is_spec;
+    let root = single_expression(file, definition.body?)?;
+    let op = file.hir.node(root)?;
+    let .expr(e) = op.element else { return null; }
+    return null while file.hir.expr_tag(e) != .take_view
+        or op.view?.kind != .take_ref_cell
+        or op.children.len != 2u32;
+    let call =
+        [member.raw_u32(), TermId.ty_memory_view.raw_u32(), 1u32, 1u32, ty.raw_u32(), actual.raw_u32()];
+    fc.pool.intern(RawTermTag.comptime_call, 0u32, call.as_slice())
+}
+
+-- Single direct return qualifiers use the same target-guided AsCell
+-- projection as a transparent spec. Check that the HIR still names
+-- precisely the frozen path before replacing it at the barrier.
+pub fn direct_view_root(
+    pt: *luna_fcu.PerThread<fc>,
+    input: UnitInput,
+    decl: DeclId,
+) -> ?TermId where quote fc: *Fcu {
+    return null while input.builtin_root.is_none();
+    let pool = fc.pool;
+    let sig = sigs.function_core(fc, fc.decls.signature(decl)?.term())?;
+    let result = TermId.from_raw(pool.extra_word(sig, 0usize)?)?;
+    return null while pool.tag_of(result) != RawTermTag.refinement
+        or pool.extra_word(result, 1usize) != TermId.ty_reachability.raw_u32();
+    let expected = TermId.from_raw(pool.extra_word(result, 2usize)?)?;
+    return null while not (pool.tag_of(expected) matches .bound or .bound_large or .runtime_field);
+    var b = sigs.Binder.open(fc, input, decl)! {
+        _ => return null,
+    }
+    let h = input.hir;
+    let root = b.expression(b.owner.node, 0usize)?;
+    let .expr(e)? = h.element(root) else { return null; }
+    return null while h.expr_tag(e) != .ty_reach;
+    let operand = h.child(root, 0usize)?;
+    let .expr(kind)? = h.element(operand) else { return null; }
+    return null while not (h.expr_tag(kind)?
+        matches .self_value or .resolved_param or .projection or .deref);
+    let (actual, ty) = b.reach_path(operand, 0u32)! {
+        _ => return null,
+    }
+    return null while actual != expected or not (pool.tag_of(ty) matches .nominal or .nominal_nullary);
+    cell_view(pt, b.ref, actual, ty, 16u32)
 }
 
 -- Keep a single selected interface projection symbolic when its
@@ -981,4 +1033,36 @@ test effect_conjunction_in_an_independent_spec_body_is_not_boolean {
     }
     std.panic.assert(expr_tests.contains(body.ref, RawOp.mem_effect_join));
     std.panic.assert(not expr_tests.contains(body.ref, RawOp.and_op));
+}
+
+test direct_and_inherited_nominal_selectors_keep_the_same_cell_recipe {
+    var fc = Fcu<>.new(luna_base.TargetSpec.host_x86_64_linux());
+    let source =
+        "pub trait AsCell { spec fn as_cell(self) -> MemoryView; } "
+        "pub struct Window where T { base:*T, len:usize, } "
+        "impl AsCell for Window<T> where T { "
+        "spec fn as_cell(self) -> MemoryView { self.base'refcell(0usize..self.len) } } "
+        "spec fn expose(x:*Window<T>) -> MemoryView where T { x.* } "
+        "fn borrow(x:*Window<T>) -> &x.* ?*T where T;";
+    let file = expr_tests.frontend(source, fc.ref.strings);
+    var input = UnitInput.new(file.ref, ingest.ingest_file(fc.ref, file.ref)).unwrap();
+    input.builtin_root = file.module;
+    do {
+        var declarations = luna_fcu.PerThread<fc.ref>.new(0u8);
+        infra_tests.register(input, declarations.ref);
+    }
+    var builder = luna_fcu.ImplIndexBuilder.new();
+    let done = infra_impls.collect_impls(fc.ref, input, builder.ref)# {
+        emit_diag(_) => std.panic.panic("unexpected impl diagnostic"),
+    }
+    done.unwrap();
+    fc.ref.impl_index.* = builder.freeze();
+    var pt = luna_fcu.PerThread<fc.ref>.new(0u8);
+    let view = infra_tests.find(fc.ref, input, "expose");
+    let method = infra_tests.find(fc.ref, input, "borrow");
+    let roots = transparent_view_roots(pt.ref, input, view);
+    std.panic.assert_eq(roots.len(), 1usize);
+    let direct = direct_view_root(pt.ref, input, method).unwrap();
+    std.panic.assert_eq(fc.ref.pool.tag_of(direct), RawTermTag.comptime_call);
+    std.panic.assert_eq(roots.get(0usize).unwrap(), direct);
 }

@@ -69,6 +69,7 @@ fn commit_set_contract(
     id: DeclId,
     words: Slice<u32>,
     forwarding: ?TermId,
+    direct_view: ?TermId,
 ) -> bool
 where
     outcomes
@@ -84,7 +85,9 @@ where
         return false;
     }
     cols.contract_extra.extend_from_slice(words);
-    cols.contracts[i].* = decl_columns.Contract { words: span, forwarding: forwarding }
+    cols
+        .contracts[i]
+        .* = decl_columns.Contract { words: span, forwarding: forwarding, direct_view: direct_view }
     true
 }
 
@@ -131,7 +134,13 @@ impl:verified_products DenseDeclTable {
         commit_discard_body(guard.as_ptr(), id)
     }
 
-    pub fn set_contract(*self, id: DeclId, words: Slice<u32>, .forwarding: ?TermId = null) -> bool
+    pub fn set_contract(
+        *self,
+        id: DeclId,
+        words: Slice<u32>,
+        .forwarding: ?TermId = null,
+        .direct_view: ?TermId = null,
+    ) -> bool
     where
         outcomes
             modify(self)
@@ -141,7 +150,7 @@ impl:verified_products DenseDeclTable {
                 and system(),
     {
         let guard = self.storage.write();
-        commit_set_contract(guard.as_ptr(), id, words, forwarding)
+        commit_set_contract(guard.as_ptr(), id, words, forwarding, direct_view)
     }
 
     pub fn forwarded_view(*self, id: DeclId) -> ?TermId {
@@ -150,6 +159,14 @@ impl:verified_products DenseDeclTable {
         let i = cols.local_index(id)?;
         let contract = cols.contracts.get(i).unwrap()?;
         contract.forwarding
+    }
+
+    pub fn direct_view(*self, id: DeclId) -> ?TermId {
+        let guard = self.storage.read();
+        let cols = guard.as_ptr();
+        let i = cols.local_index(id)?;
+        let contract = cols.contracts.get(i).unwrap()?;
+        contract.direct_view
     }
 
     pub fn contract_words(*self, id: DeclId) -> ?Vec<u32> {

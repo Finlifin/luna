@@ -40,5 +40,5 @@ use binder_tests;
 pub use type_display.TypePrinter;
 use diagnostic_tests;
 pub use layouts.validate_layouts;
-pub use spec_views.{inherited_view_roots, transparent_view_roots}
+pub use spec_views.{direct_view_root, inherited_view_roots, transparent_view_roots}
 pub use synth_methods.{SynthImplDraft, SynthMethod}

@@ -80,10 +80,11 @@ fn register(pt: *PerThread<fc>, input: UnitInput, id: DeclId) -> !DriverErr void
         }
     }
 
-    if declared or not words.is_empty() or forwarding.is_some() {
+    let direct = luna_elab.direct_view_root(pt, input, id);
+    if declared or not words.is_empty() or forwarding.is_some() or direct.is_some() {
         return error DriverErr.CompilationFailed while not fc
             .decls
-            .set_contract(id, words.as_slice(), .forwarding = forwarding);
+            .set_contract(id, words.as_slice(), .forwarding = forwarding, .direct_view = direct);
     }
 }
 

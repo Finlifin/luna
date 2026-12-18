@@ -24,6 +24,10 @@ impl Sync for DeclColumns {}
 struct Contract {
     words: ExtraSlice,
     forwarding: ?TermId,
+
+    -- A method can narrow an inherited view with its own explicit
+    -- qualifier. Keep the two independently checked projections apart.
+    direct_view: ?TermId,
 }
 
 derive Clone, Copy for Contract;

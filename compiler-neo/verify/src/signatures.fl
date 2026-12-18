@@ -63,7 +63,12 @@ fn return_root(pool: *SemanticPool<>, path: TermId) -> !VerifyErr ?Place {
 -- a particular receiver. A different view or the raw receiver must
 -- never discharge this requirement. Abstract Self is evidence only
 -- for callers of a checked method, never for its implementation.
-fn projection(pool: *SemanticPool<>, call: TermId, .caller: bool = false) -> !VerifyErr ?Place {
+fn projection(
+    pool: *SemanticPool<>,
+    call: TermId,
+    .caller: bool = false,
+    .selected: bool = false,
+) -> !VerifyErr ?Place {
     return null while pool.tag_of(call) != RawTermTag.comptime_call
         or pool.extra_word(call, 1usize) != TermId.ty_memory_view.raw_u32()
         or pool.extra_word(call, 2usize) != 1u32
@@ -71,7 +76,8 @@ fn projection(pool: *SemanticPool<>, call: TermId, .caller: bool = false) -> !Ve
     let subject = term(pool, call, 4usize)!;
     let tag = pool.tag_of(subject);
     return null while not (tag matches .bound or .bound_large)
-        and not (caller and tag == RawTermTag.rigid_type);
+        and not (caller and tag == RawTermTag.rigid_type)
+        and not (selected and (tag matches .nominal or .nominal_nullary));
     let path = term(pool, call, 5usize)!;
     let p? = return_root(pool, path)! else { return null; }
     var result = p;
@@ -139,7 +145,7 @@ impl Signature {
         let source? = fc.decls.source(member) else { return; }
         return while source.owner.modifiers.is_spec;
         if fc.decls.forwarded_view(member) is call? do {
-            let projected? = projection(fc.pool, call)! else { return; }
+            let projected? = projection(fc.pool, call, .selected = true)! else { return; }
             return while projected.ordinal != 0u32;
             self.returns.push(projected);
             self.views.clear();
@@ -187,7 +193,7 @@ impl Signature {
             }
 
             if fc.decls.forwarded_view(selected) is recipe? do {
-                let p? = projection(pool, recipe)! else { continue; }
+                let p? = projection(pool, recipe, .selected = true)! else { continue; }
                 continue while count != 1usize or p.ordinal != 0u32;
                 let actual = term(pool, call, 4usize + types)!;
                 let base? = return_root(pool, actual)! else { continue; }
@@ -289,7 +295,20 @@ impl Signature {
             _ => return error VerifyErr.CfgMalformed,
         }
         let ty? = found else { return Self.empty(); }
-        Self.decode(fc.pool, ty.term())
+        var info = Self.decode(fc.pool, ty.term())!;
+        return info while not info.declares_reach
+            or info.returns.len() != 1usize
+            or not info.views.is_empty();
+        let cell? = fc.decls.direct_view(id) else { return info; }
+        let place = if fc.pool.tag_of(cell) == RawTermTag.comptime_call {
+            projection(fc.pool, cell, .selected = true)!
+        } else {
+            return_root(fc.pool, cell)!
+        }
+        let root = place.ok_or(VerifyErr.CfgMalformed)!;
+        return error VerifyErr.CfgMalformed while not info.returns.get(0usize).unwrap().covers(root);
+        info.returns.set(0usize, root);
+        info
     }
 
     fn decode(pool: *SemanticPool<>, ty: TermId) -> !VerifyErr Self {
