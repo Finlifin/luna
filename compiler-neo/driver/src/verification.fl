@@ -241,3 +241,17 @@ test inherent_quote_contract_receives_the_selected_substitution {
     let result = compiler.execute_semantic(.check_cmd, req).unwrap();
     std.panic.assert_eq(result.exit_code, 0i32);
 }
+
+test receiver_quote_identity_waits_for_method_instantiation {
+    let path = std.fmt.format("/tmp/quote-identity-{}.fl", std.process.id());
+    let req = requests.SemanticRequest { path: path.as_str() }
+    var compiler = engine.DriverEngine<>.new(requests.SessionOptions.default_options());
+    let source =
+        "struct Key where quote x:lift Type.vars.Any {} static token:u32 = 1u32; "
+        "pure comptime fn same(quote x:lift Type.vars.Any) -> bool { Key<x> == Key<token.ref> } "
+        "struct Bag where quote p:lift *u32 {} impl Bag<p> where quote p:lift *u32 { "
+        "pub fn run(*self) -> u32 { inline if same(p) { 41u32 } else { 8u32 } } }";
+    compiler.set_overlay(req.path, source).unwrap();
+    let result = compiler.execute_semantic(.check_cmd, req).unwrap();
+    std.panic.assert_eq(result.exit_code, 0i32);
+}

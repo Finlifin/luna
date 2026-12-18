@@ -136,6 +136,12 @@ fn open_comptime_call(
             .constant(.type_value(t) or .comptime_value(t)) => {
                 dependent = dependent or not infra_rows.all_closed(fc.pool, [t.core].as_slice());
             },
+            -- An impl quote is supplied by the receiver. Its bound
+            -- identity can occur directly as a term, without a local
+            -- environment read or a residual producer edge.
+            .constant(.term(t)) if fc.pool.sort(t) == .runtime_val => {
+                open_quote = open_quote or not infra_rows.closed_identity(fc.pool, t);
+            },
             _ => {},
         }
     }

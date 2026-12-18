@@ -71,6 +71,16 @@ impl:type_app Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         -- identity yet. Retain its checked slot until specialization.
         let body = self.unit.*.body.body;
         let view = luna_body_ir.BodyExprView<.body = body> { id: value }
+        if view is .constant(.term(identity)) do {
+            if
+                fc.pool.sort(identity) == .runtime_val and not infra_rows.closed_identity(fc.pool, identity)
+            {
+                -- Retain the original carrier for the lexical freeze audit.
+                -- The lift describes the consumer, not the receiver binder.
+                return self
+                    .emit(self.node(arg.source), RawOp.residual_comptime, value.raw_u32().as(u64), domain);
+            }
+        }
         if view is .local_read(slot) do {
             let meta = body.locals_slice()[slot.index()].*;
             if meta.is_env_param {
