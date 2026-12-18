@@ -1,0 +1,18 @@
+pub pure comptime fn Width(T: Type) -> Integer {
+    if Type.size_of(T) == 1usize { 8 } else { 32 }
+}
+
+trait Narrow {
+    fn narrow(n: u32) -> Self;
+}
+
+impl Narrow for u8 {
+    fn narrow(n: u32) -> Self {
+        const width: Integer = Width(Self);
+        n'bitvec[0..width].as(Self)
+    }
+}
+
+test slice_width {
+    std.panic.assert_eq(u8.as(Narrow).narrow(511u32), 255u8);
+}
