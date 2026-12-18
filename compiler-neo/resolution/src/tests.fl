@@ -605,3 +605,46 @@ test inherent_bounds_follow_the_member_context_instead_of_the_impl_container {
     std.panic.assert_eq(ptc.scope_depth(), 0u32);
     std.panic.assert_eq(arena.meta_count(), 0usize);
 }
+
+test disjoint_primitive_candidates_do_not_submit_memory_goals_to_ptc {
+    var unit = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let iface = id(1u32);
+    var index = ImplIndexBuilder.new();
+    let domains = [TermId.ty_memory_view, TermId.ty_str, TermId.ty_bool];
+    for i in 0usize..domains.as_slice().len() {
+        let entry = ImplEntry {
+            impl_decl: id(10u32 + i.as(u32)),
+            trait_decl: iface,
+            subject: domains[i].*,
+            phase: .runtime,
+        }
+        std.panic.assert(index.add_for(unit.ref.pool, entry));
+    }
+
+    unit.ref.impl_index.* = index.freeze();
+    var overlay = ImplOverlay<>.new();
+    var inf = InferenceArena<>.new();
+    var ptc = PtcSolver<>.new();
+    var pt = PerThread<unit.ref>.new(0u8);
+    let args = Slice<TypeRef>.empty();
+    for i in 0usize..domains.as_slice().len() {
+        let subject = ty(domains[i].*);
+        let choice =
+            select_trait_impl(pt.ref, subject, iface, args, .runtime_phase, overlay.ref, inf.ref, ptc.ref);
+        std.panic.assert_eq(witness(choice), id(10u32 + i.as(u32)));
+    }
+    let missing =
+        select_trait_impl(
+            pt.ref,
+            ty(TermId.ty_i64),
+            iface,
+            args,
+            .runtime_phase,
+            overlay.ref,
+            inf.ref,
+            ptc.ref,
+        );
+    std.panic.assert(missing matches .no_matching_impl);
+    let prop = ptc.prove(.ty_eq(TermId.ty_memory_view, TermId.ty_str), .pool = unit.ref.pool);
+    std.panic.assert(prop matches .unknown(.unsupported_fragment));
+}

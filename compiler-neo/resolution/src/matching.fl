@@ -80,7 +80,25 @@ where
         return error TrialErr.Rejected while self.unit.*.pool.sort(pattern.core)
             != self.unit.*.pool.sort(value.core);
         return error TrialErr.Rejected while pattern.env != value.env;
-        let prop: PtcProp = self.unit.*.pool.sort(pattern.core) match {
+
+        -- The same index bucket can contain distinct free constructors.
+        -- Rule out incompatible heads before asking the PTC for evidence.
+        -- In particular, a spec-only type in another candidate must not
+        -- turn a closed structural mismatch into an unsupported goal.
+        let pool = self.unit.*.pool;
+        let a = pattern.core;
+        let b = value.core;
+        let tag = pool.tag_of(a);
+        let other = pool.tag_of(b);
+        if congruence.constructor(tag) and congruence.constructor(other) {
+            return error TrialErr.Rejected while tag != other;
+            let n = pool.extra_slice(a).len;
+            return error TrialErr.Rejected while n != pool.extra_slice(b).len;
+            return error TrialErr.Rejected while n == 0u32
+                and not data_is_term(tag)
+                and pool.data_of(a) != pool.data_of(b);
+        }
+        let prop: PtcProp = pool.sort(pattern.core) match {
             .ty => .ty_eq(pattern.core, value.core),
             .comptime_val => .val_eq(pattern.core, value.core),
             .runtime_val => return error TrialErr.Rejected,
