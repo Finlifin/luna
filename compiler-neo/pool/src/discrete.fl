@@ -215,3 +215,103 @@ impl EnumRepr {
         repr
     }
 }
+
+-- Consume declared field widths in source order. Each capture occupies a
+-- contiguous range and may not cross a fixed digit or an ignored segment.
+pub struct CaptureFields {
+    bits: u128,
+    cursor: u32,
+}
+
+impl CaptureFields {
+    pub fn new(repr: EnumRepr, leaf: BitEncoding) -> Self = Self { bits: leaf.captures, cursor: repr.width }
+
+    pub fn empty(*self) -> bool = self.bits.* == 0u128;
+
+    pub fn consume(*self, width: u32) -> ?u32 {
+        var high = self.cursor.*;
+        while high > 0u32 {
+            let bit = 1u128.wrapping_shl(high - 1u32);
+            break while builtin.math.bit_and(bit, self.bits.*) != 0u128;
+            high -= 1u32;
+        }
+        return null while width == 0u32 or width > high;
+        let offset = high - width;
+        let mask = low_bits(width).wrapping_shl(offset);
+        return null while builtin.math.bit_and(self.bits.*, mask) != mask;
+        self.bits.* -= mask;
+        self.cursor.* = offset;
+        offset
+    }
+}
+
+fn bit_value(pool: *SemanticPool<>, term: TermId) -> ?Tuple<u128, u32> {
+    return null while not pool.contains(term) or pool.tag_of(term) != .val_bitvec;
+    let width = pool.extra_word(term, 0usize)?;
+    return null while width == 0u32 or width > 128u32;
+    let value = plane(pool, term, 1usize, limbs(width))?;
+    return null while value > low_bits(width);
+    (value, width)
+}
+
+impl EnumRepr {
+    pub fn valid_residue(self, leaf: BitEncoding, value: u128, words: usize) -> bool =
+        words == limbs(self.width)
+            and value <= low_bits(self.width)
+            and builtin.math.bit_and(value, builtin.math.bit_or(leaf.mask, leaf.captures)) == 0u128;
+
+    -- Rebuild the representation once for both static initializers
+    -- and function-local constants. The trailer cannot change the tag
+    -- or override the initializer for any declared field.
+    pub fn frozen_word(self, pool: *SemanticPool<>, term: TermId) -> ?u128 {
+        return null while not pool.contains(term) or pool.tag_of(term) != .val_nominal;
+        let index = pool.extra_word(term, 1usize)?;
+        let count = pool.extra_word(term, 2usize)?.as(usize);
+        let leaf = self.leaf(pool, index.as(usize))?;
+        var raw = leaf.value;
+        var fields = CaptureFields.new(self, leaf);
+        for i in 0usize..count {
+            let child = TermId.from_raw(pool.extra_word(term, 3usize + i)?)?;
+            let (value, width) = bit_value(pool, child)?;
+            let at = fields.consume(width)?;
+            raw += value.wrapping_shl(at);
+        }
+        return null while not fields.empty();
+        if pool.extra_word(term, 3usize + count) is trailer? do {
+            let (value, width) = bit_value(pool, TermId.from_raw(trailer)?)?;
+            return null while width % 32u32 != 0u32
+                or not self.valid_residue(leaf, value, width.as(usize) / 32usize);
+            raw += value;
+        }
+        raw
+    }
+}
+
+test frozen_discrete_residue_cannot_overwrite_declared_bits {
+    var pool = SemanticPool<>.new();
+    var table = EncodingTable.new(8u32).unwrap();
+    std.panic.assert(table.append(BitEncoding { mask: 128u128, value: 128u128, captures: 63u128 }));
+    let repr = table.freeze(pool.ref, TermId.ty_u8).unwrap();
+    let core = pool.alloc_term(RawTermTag.nominal_nullary, 0u32);
+    let field = pool.intern(RawTermTag.val_bitvec, 0u32, [6u32, 42u32].as_slice());
+
+    let cases = [64u32, 1u32, 128u32, 256u32];
+    for bits in cases.as_slice() {
+        let trailer = pool.intern(RawTermTag.val_bitvec, 0u32, [32u32, bits.*].as_slice());
+        let words = [core.raw_u32(), 0u32, 1u32, field.raw_u32(), trailer.raw_u32()];
+        let term = pool.intern_checked(RawTermTag.val_nominal, 0u32, words.as_slice())! {
+            _ => unreachable(),
+        }
+        let encoded = repr.frozen_word(pool.ref, term);
+        if bits.* == 64u32 {
+            std.panic.assert_eq(encoded.unwrap(), 234u128);
+        } else {
+            std.panic.assert(encoded.is_none());
+        }
+    }
+    let invalid = [core.raw_u32(), 0u32, 1u32, field.raw_u32(), field.raw_u32()];
+    let _ = pool.intern_checked(RawTermTag.val_nominal, 0u32, invalid.as_slice())! {
+        _ => return,
+    }
+    std.panic.assert(false);
+}

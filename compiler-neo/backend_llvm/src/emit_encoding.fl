@@ -11,28 +11,6 @@ use luna_pool.{EnumRepr, RawTermTag, TermId}
 use std.prelude.*;
 use types.LlvmTypeKind;
 
-struct Positions {
-    bits: u128,
-    cursor: u32,
-}
-
-impl Positions {
-    fn consume(*self, width: u32) -> !LlvmBackendErr u32 {
-        while self.cursor.* > 0u32 {
-            let high = 1u128.wrapping_shl(self.cursor.* - 1u32);
-            break while builtin.math.bit_and(high, self.bits.*) != 0u128;
-            self.cursor.* -= 1u32;
-        }
-        return error LlvmBackendErr.VerificationFailed while width == 0u32 or width > self.cursor.*;
-        self.cursor.* -= width;
-        let mask = u128.MAX.wrapping_shr(128u32 - width).wrapping_shl(self.cursor.*);
-        return error LlvmBackendErr.VerificationFailed while builtin.math.bit_and(self.bits.*, mask)
-            != mask;
-        self.bits.* -= mask;
-        self.cursor.*
-    }
-}
-
 impl:discrete Writer {
     fn enum_word(*self, repr: EnumRepr, raw: u128) -> !LlvmBackendErr Operand {
         let kind = LlvmTypeKind.integer(repr.width);
@@ -46,15 +24,15 @@ impl:discrete Writer {
         let pool = self.frame.module.*.pool.*;
         let leaf = repr.leaf(pool, tag.as(usize)).ok_or(LlvmBackendErr.VerificationFailed)!;
         var result = self.enum_word(repr, leaf.value)!;
-        var remaining = Positions { bits: leaf.captures, cursor: repr.width }
+        var remaining = luna_pool.CaptureFields.new(repr, leaf);
         for i in 0usize..c.fields.len() {
             let child = self.frame.unit.*.input(c.fields, i).ok_or(LlvmBackendErr.VerificationFailed)!;
             let ty = self.frame.core(child)!;
             return error LlvmBackendErr.VerificationFailed while pool.tag_of(ty) != .primitive_bitvec;
-            let offset = remaining.ref.consume(pool.data_of(ty))!;
+            let offset = remaining.ref.consume(pool.data_of(ty)).ok_or(LlvmBackendErr.VerificationFailed)!;
             result = self.ir.put(result, self.visit(child)!, offset, false)!;
         }
-        return error LlvmBackendErr.VerificationFailed while remaining.bits != 0u128;
+        return error LlvmBackendErr.VerificationFailed while not remaining.empty();
         result
     }
 
@@ -87,19 +65,20 @@ impl:discrete Writer {
         }
         let pool = m.pool.*;
         let leaf = repr.leaf(pool, tag.as(usize)).ok_or(LlvmBackendErr.VerificationFailed)!;
-        var remaining = Positions { bits: leaf.captures, cursor: repr.width }
+        var remaining = luna_pool.CaptureFields.new(repr, leaf);
         let record = pool.tag_of(member) == RawTermTag.record;
         let count = if record { m.layout(member)!.fields.len_usize() } else { 1usize }
         var out = self.ir.number(m.kind(member)!, 0u64);
         for i in 0usize..count {
             let child = if record { m.member(member, i)! } else { member }
             return error LlvmBackendErr.VerificationFailed while pool.tag_of(child) != .primitive_bitvec;
-            let offset = remaining.ref.consume(pool.data_of(child))!;
+            let offset =
+                remaining.ref.consume(pool.data_of(child)).ok_or(LlvmBackendErr.VerificationFailed)!;
             let field = self.ir.take(input, offset, m.kind(child)!)!;
             let pos = if record { self.frame.field_offset(member, i)! } else { 0u32 }
             out = self.ir.put(out, field, pos, false)!;
         }
-        return error LlvmBackendErr.VerificationFailed while remaining.bits != 0u128;
+        return error LlvmBackendErr.VerificationFailed while not remaining.empty();
         out
     }
 }

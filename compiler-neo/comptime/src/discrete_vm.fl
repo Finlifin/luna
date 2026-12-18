@@ -1,0 +1,141 @@
+{-
+    A checked nominal representation is an observation of its defining
+    declaration. Query it through the active host so both VM execution
+    modes see the same layout without carrying an FCU pointer.
+-}
+use arena.ArenaObjKind;
+use engine.{ComptimeErr, comptime_host_observe}
+use kernel.Vm;
+use luna_pool.{CaptureFields, EnumRepr, RawTermTag, SemanticPool, TermId}
+use std.prelude.*;
+use val.ComptimeVal;
+
+struct Domain {
+    repr: EnumRepr,
+    members: Vec<TermId>,
+}
+
+fn field_count(pool: *SemanticPool<>, payload: TermId) -> !ComptimeErr usize {
+    return 0usize while payload == TermId.ty_unit;
+    return error ComptimeErr.InvalidValue while pool.tag_of(payload) != .record;
+    pool.extra_word(payload, 0usize).ok_or(ComptimeErr.InvalidValue)!.as(usize)
+}
+
+fn bit_field(pool: *SemanticPool<>, payload: TermId, index: usize) -> !ComptimeErr TermId {
+    let raw = pool.extra_word(payload, index * 2usize + 2usize).ok_or(ComptimeErr.InvalidValue)!;
+    let ty = TermId.from_raw(raw).ok_or(ComptimeErr.InvalidValue)!;
+    return error ComptimeErr.InvalidValue while not pool.contains(ty)
+        or pool.tag_of(ty) != .primitive_bitvec;
+    ty
+}
+
+impl:encoded Vm {
+    fn encoding(*self, ty: TermId) -> #comptime_host_observe !ComptimeErr Domain {
+        self.replayable.* = false;
+        let .enum_layout { repr, members } = comptime_host_observe(.enum_layout(ty))# else {
+            return error ComptimeErr.InvalidValue;
+        }
+        Domain { repr: repr, members: members }
+    }
+
+    fn word_bits(*self, raw: u128, ty: TermId) -> !ComptimeErr ComptimeVal {
+        let width = self.pool.*.data_of(ty);
+        return error ComptimeErr.InvalidValue while width == 0u32 or width > 128u32;
+        let count = (width.as(usize) + 31usize) / 32usize;
+        let value = self.arena.allocate(ArenaObjKind.BIT_VEC, ty, width, 0usize, count)!;
+        let row = self.arena.row(value)!;
+        for i in 0usize..count {
+            let part = raw.wrapping_shr(i.as(u32) * 32u32);
+            self.arena.data[row.words + i].* = part'bitvec[0..32].as(u32);
+        }
+        value
+    }
+
+    fn unsigned_word(*self, value: ComptimeVal, width: u32) -> !ComptimeErr u128 {
+        let n = self.big(value)!;
+        return error ComptimeErr.InvalidValue while n.ref.is_negative()
+            or n.ref.bit_len() > width.as(usize);
+        var raw = 0u128;
+        for i in 0usize..4usize {
+            raw += n.ref.magnitude_word(i).as(u128).wrapping_shl(i.as(u32) * 32u32);
+        }
+        raw
+    }
+
+    fn enum_bits(
+        *self,
+        src: ComptimeVal,
+        from: TermId,
+        target: TermId,
+    ) -> #comptime_host_observe !ComptimeErr ComptimeVal {
+        let pool = self.pool.*;
+        let domain = self.encoding(from)#!;
+        let repr = domain.repr;
+        return error ComptimeErr.InvalidValue while pool.data_of(target) != repr.width;
+        let value = self.object(src)!;
+        let row = self.arena.row(value)!;
+        return error ComptimeErr.InvalidValue while row.kind != ArenaObjKind.ENUM;
+        let payload = domain.members.get(row.aux.as(usize)).ok_or(ComptimeErr.InvalidValue)!;
+        return error ComptimeErr.InvalidValue while field_count(pool, payload)! != row.count;
+        let leaf = repr.leaf(pool, row.aux.as(usize)).ok_or(ComptimeErr.InvalidValue)!;
+        var fields = CaptureFields.new(repr, leaf);
+        var raw = 0u128;
+        return error ComptimeErr.InvalidValue while row.width > 4usize;
+        for i in 0usize..row.width {
+            raw += self.arena.data.get(row.words + i).unwrap().as(u128).wrapping_shl(i.as(u32) * 32u32);
+        }
+        return error ComptimeErr.InvalidValue while row.width != 0usize
+            and not repr.valid_residue(leaf, raw, row.width);
+        raw += leaf.value;
+        for i in 0usize..row.count {
+            let ty = bit_field(pool, payload, i)!;
+            let width = pool.data_of(ty);
+            let start = fields.consume(width).ok_or(ComptimeErr.InvalidValue)!;
+            let field = self.unpack(self.arena.field(value, i)!, ty)!;
+            raw += self.unsigned_word(field, width)!.wrapping_shl(start);
+        }
+        return error ComptimeErr.InvalidValue while not fields.empty();
+        self.word_bits(raw, target)
+    }
+
+    fn enum_from_bits(
+        *self,
+        src: ComptimeVal,
+        ty: TermId,
+    ) -> #comptime_host_observe !ComptimeErr ComptimeVal {
+        let pool = self.pool.*;
+        let domain = self.encoding(ty)#!;
+        let repr = domain.repr;
+        let raw = self.unsigned_word(src, repr.width)!;
+        for i in 0usize..domain.members.len() {
+            self.tick()!;
+            let leaf = repr.leaf(pool, i).ok_or(ComptimeErr.InvalidValue)!;
+            continue while not leaf.accepts(raw);
+            let payload = domain.members.get(i).unwrap();
+            let count = field_count(pool, payload)!;
+
+            -- Preserve anonymous bits in the value without inventing fields.
+            let declared = builtin.math.bit_or(leaf.mask, leaf.captures);
+            let ignored = builtin.math.bit_and(raw, builtin.math.bit_xor(declared, u128.MAX));
+            let words = if ignored == 0u128 { 0usize } else { (repr.width.as(usize) + 31usize) / 32usize }
+            let result = self.arena.allocate(ArenaObjKind.ENUM, ty, i.as(u32), count, words)!;
+            let row = self.arena.row(result)!;
+            for j in 0usize..words {
+                let part = ignored.wrapping_shr(j.as(u32) * 32u32);
+                self.arena.data[row.words + j].* = part'bitvec[0..32].as(u32);
+            }
+            var fields = CaptureFields.new(repr, leaf);
+            for j in 0usize..count {
+                let field = bit_field(pool, payload, j)!;
+                let width = pool.data_of(field);
+                let start = fields.consume(width).ok_or(ComptimeErr.InvalidValue)!;
+                let mask = u128.MAX.wrapping_shr(128u32 - width);
+                let data = builtin.math.bit_and(raw.wrapping_shr(start), mask);
+                self.arena.replace(result, j, self.word_bits(data, field)!)!;
+            }
+            return error ComptimeErr.InvalidValue while not fields.empty();
+            return result;
+        }
+        error ComptimeErr.InvalidValue
+    }
+}

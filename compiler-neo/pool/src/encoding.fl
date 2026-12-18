@@ -314,6 +314,9 @@ fn valid_shape(tag: RawTermTag, n: usize, a: u32, b: u32, c: u32, d: u32, e: u32
         .val_decimal => 2usize + b'bitvec[0..30].as(usize),
         .val_bitvec => 1usize + (first + 31usize) / 32usize,
         .refinement => return n == 2usize or (n == 3usize and b == TermId.ty_reachability.raw_u32()),
+        -- A variant may carry a trailing BitVec for the anonymous
+        -- positions of its representation. It is a term, not a field.
+        .val_nominal if b != u32.MAX and n == 4usize + c.as(usize) => n,
         .val_nominal or .val_closure => 3usize + c.as(usize),
         .val_store_handle => 4usize,
         _ => 0usize,

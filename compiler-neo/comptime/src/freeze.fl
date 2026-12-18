@@ -121,7 +121,9 @@ impl:boundary ComptimeArena<.A = A, .allocator = alloc> where A :- Allocator, qu
 
         let count = when {
             named => entries,
-            tag == RawTermTag.val_nominal => n - 3usize,
+            tag
+                == RawTermTag.val_nominal =>
+                pool.extra_word(term, 2usize).ok_or(ComptimeErr.InvalidValue)!.as(usize),
             else => 1usize,
         }
 
@@ -136,10 +138,36 @@ impl:boundary ComptimeArena<.A = A, .allocator = alloc> where A :- Allocator, qu
             else => u32.MAX,
         }
 
-        let v = self.allocate(kind, ty, aux, count, if typed { 2usize * count } else { entries })!;
+        var width = if typed { 2usize * count } else { entries }
+        var residual: ?TermId = null;
+        if kind == ArenaObjKind.ENUM and n > 3usize + count {
+            let id =
+                TermId
+                    .from_raw(pool.extra_word(term, 3usize + count).unwrap())
+                    .ok_or(ComptimeErr.InvalidValue)!;
+            return error ComptimeErr.InvalidValue while not pool.contains(id)
+                or pool.tag_of(id) != .val_bitvec;
+            let bits = pool.extra_word(id, 0usize).ok_or(ComptimeErr.InvalidValue)!;
+            return error ComptimeErr.InvalidValue while bits == 0u32
+                or bits > 128u32
+                or bits % 32u32 != 0u32;
+            width = bits.as(usize) / 32usize;
+            residual = id;
+        }
+        let v = self.allocate(kind, ty, aux, count, width)!;
         let row = self.row(v)!;
+        if residual is extra? do {
+            for i in 0usize..width {
+                self.data[row.words + i].* =
+                    pool.extra_word(extra, 1usize + i).ok_or(ComptimeErr.InvalidValue)!;
+            }
+        }
         for i in 0usize..count {
-            let pos = if named { 2usize + i * 2usize } else { n - count + i }
+            let pos = when {
+                named => 2usize + i * 2usize,
+                tag == RawTermTag.val_nominal => 3usize + i,
+                else => n - count + i,
+            }
 
             if typed {
                 let ty =

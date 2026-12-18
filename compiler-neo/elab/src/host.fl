@@ -337,6 +337,20 @@ where
             .ready(ComptimeVal.from_term_id(t))
         },
 
+        .enum_layout(t) => {
+            let head? = infra_reflect.head(fc, t) else { return failed(); }
+            let meta = fc.metadata(head)! {
+                _ => return failed(),
+            }
+            let repr? = meta.encoding else { return failed(); }
+            var members = Vec<TermId>.new();
+            for i in 0usize..meta.fields.len_usize() {
+                let field? = fc.field_type(head, i) else { return failed(); }
+                members.push(field);
+            }
+            .enum_layout { repr: repr, members: members }
+        },
+
         .type_layout(t) => {
             let size? = infra_reflect.layout(fc, t, 0u32, u32.MAX) else { return failed(); }
             let n? = ComptimeVal.from_u64(size, .size = true) else { return failed(); }

@@ -111,6 +111,7 @@ pub enum HostObserveReq {
     decl_attributes(DeclId),
     decl_sig(DeclId),
     type_layout(TermId),
+    enum_layout(TermId),
     trait_check { subject: TypeRef, trait_decl: DeclId, args: ExtraSlice },
     reflect_type(TermId),
     reflect { op: u8, selector: u32, subject: TermId, key: u32, variant: u32 },
@@ -128,6 +129,7 @@ pub enum HostObserveReq {
 derive Clone, Copy, Eq, Debug for HostObserveReq;
 
 pub enum HostObserveReply {
+    enum_layout { repr: luna_pool.EnumRepr, members: Vec<TermId> },
     text(String<>),
     symbol(SymId),
     ready(ComptimeVal),

@@ -182,6 +182,12 @@ impl:constructors SemanticPool<.A = A, .allocator = alloc> where A :- Allocator,
         }
         return error PoolErr.InvalidPayload while tag == RawTermTag.effect_qualified
             and (cursor.next_op != words.len() or cursor.second != ops);
+        if tag == RawTermTag.val_nominal and words.len() == 4usize + field(words, 2usize).as(usize) {
+            let trailer = TermId.from_raw(words[words.len() - 1usize].*).ok_or(PoolErr.InvalidReference)!;
+            return error PoolErr.InvalidPayload while self.tag_of(trailer) != RawTermTag.val_bitvec;
+            let bits = self.extra_word(trailer, 0usize).ok_or(PoolErr.InvalidPayload)!;
+            return error PoolErr.InvalidPayload while bits == 0u32 or bits > 128u32 or bits % 32u32 != 0u32;
+        }
         self.insert_term(tag, data, words, local)
     }
 

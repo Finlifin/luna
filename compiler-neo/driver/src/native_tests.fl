@@ -537,3 +537,12 @@ test discrete_enum_construction_and_matching_preserve_split_fields {
         .fixtures = "compiler-neo/driver/fixtures/wave7",
     );
 }
+
+test discrete_enum_vm_preserves_named_and_anonymous_bits_on_freeze {
+    native(
+        "discrete_comptime.fl",
+        42i32,
+        .sysroot = "compiler-neo/driver/fixtures/wave5/sysroot",
+        .fixtures = "compiler-neo/driver/fixtures/wave7",
+    );
+}

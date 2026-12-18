@@ -158,6 +158,7 @@ impl Boundary<A, alloc> where A :- Allocator, quote alloc: lift *A {
         }
 
         let obj = self.arena.*.row(value)!;
+
         if obj.kind == ArenaObjKind.ERASED {
             -- Use the ordinary typed value encoding for the existential
             -- pair (domain, payload). Neither a slot nor a VM object is saved.
@@ -241,6 +242,16 @@ impl Boundary<A, alloc> where A :- Allocator, quote alloc: lift *A {
             }
         }
 
+        if obj.kind == ArenaObjKind.ENUM and obj.width != 0usize {
+            return error ComptimeErr.InvalidValue while obj.width > 4usize;
+            var extra = Vec<u32>.new();
+            extra.push(obj.width.as(u32) * 32u32);
+            for i in 0usize..obj.width {
+                extra.push(self.arena.*.data.get(obj.words + i).unwrap());
+            }
+            let bits = self.pool.*.intern(RawTermTag.val_bitvec, 0u32, extra.as_slice());
+            words.push(bits.raw_u32());
+        }
         let result = self.pool.*.intern(tag, 0u32, words.as_slice());
         let _ = self.saved.try_insert(value, result)! {
             _ => return error ComptimeErr.AllocationFailed,

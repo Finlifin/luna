@@ -208,6 +208,16 @@ impl:globals FnCtx {
         var base = at;
         var direct = false;
         if index != u32.MAX {
+            if m.nominal(ty) is decl? do {
+                if decl.encoding is repr? do {
+                    let raw = repr.frozen_word(p, t).ok_or(LlvmBackendErr.VerificationFailed)!;
+                    out.add(at, repr.width.min(64u32), raw'bitvec[0..64].as(u64))!;
+                    if repr.width > 64u32 {
+                        out.add(at + 64u32, repr.width - 64u32, raw'bitvec[64..128].as(u64))!;
+                    }
+                    return;
+                }
+            }
             let off = m.layout(ty)!.align * 8u32;
             out.add(base, off, index.as(u64))!;
             base += off;

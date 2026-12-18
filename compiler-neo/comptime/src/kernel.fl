@@ -59,6 +59,7 @@ struct Vm {
     impl use @matching.tests;
     impl use @aggregate.aggregate;
     impl use @aggregate.construction;
+    impl use @discrete_vm.encoded;
     impl use @intrinsics.target_ops;
     impl use @meta_ops.session_ops;
     impl use @objects.object_ops;
@@ -617,7 +618,15 @@ impl Vm {
             62u8 => self.build_metadata(f, i, tail),
             135u8 or 136u8 => self.construct(f, i),
             138u8 => self.field_entry(f, i, tail),
-            164u8 => self.take_view(f, i),
+            164u8 => {
+                let from = TermId.from_raw(i.y).ok_or(ComptimeErr.InvalidBody)!;
+                if self.pool.*.tag_of(from) matches .nominal or .nominal_nullary {
+                    return error ComptimeErr.InvalidValue while self.pool.*.tag_of(i.ty)
+                        != .primitive_bitvec;
+                    return self.enum_bits(self.get(f, i.x)!, from, i.ty)#;
+                }
+                self.take_view(f, i)
+            },
             42u8 => self.intrinsic(f, i, tail)#,
             63u8..=87u8 or 117u8 => {
                 let a = self.get(f, x)!;
@@ -630,6 +639,9 @@ impl Vm {
             88u8..=90u8 or 92u8..=96u8 => self.vector_op(f, i, tail),
             91u8 => {
                 let src = self.get(f, y)!;
+                if x == 0u32 and (self.pool.*.tag_of(i.ty) matches .nominal or .nominal_nullary) {
+                    return self.enum_from_bits(src, i.ty)#;
+                }
                 return self.convert_bits(src, i.ty) while x == 0u32;
 
                 -- Pointer-sized integers use the compilation target, not

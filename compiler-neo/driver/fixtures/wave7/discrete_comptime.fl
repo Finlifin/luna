@@ -1,0 +1,35 @@
+use builtin.BitVec;
+
+^attrs.layout.base_type(u8)
+^attrs.layout.discrete_tag
+pub enum Byte {
+    low: 0b0 (v: BitVec<7>),
+    high: 0b1 (_: BitVec<1>) (v: BitVec<6>),
+}
+
+pure comptime fn read_byte(code: u8) -> Byte {
+    code.as(Byte)
+}
+
+pure comptime fn classify() -> u8 {
+    let x = (170u8'bitvec).as(Byte);
+    x match {
+        .low { v } => 0u8,
+        .high { v } => v.as(u8),
+    }
+}
+
+pure comptime fn initial() -> u8 {
+    let x = Byte.low { v: 42 };
+    (x'bitvec).as(u8)
+}
+
+pub fn main() -> i32 {
+    if (read_byte(234u8)'bitvec).as(u8) != 234u8 {
+        return 1i32;
+    }
+    if classify() != 42u8 {
+        return 2i32;
+    }
+    initial().as(i32)
+}
