@@ -836,14 +836,16 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
 
         -- A specialized method retains the origins fixed by its receiver.
         -- Only the method's own quote slots need new argument deliveries.
-        let env = fc.pool.compose_env(self.value_type(callee).env, clauses.env);
+        var env = fc.pool.compose_env(self.value_type(callee).env, clauses.env);
         let metas = clauses.metas.as_slice();
         let params = clauses.params.as_slice();
 
         if invoke.receiver is receiver? do {
             return error ElabErr.InvalidCall while count == 0usize;
             let formal = self.signature_term(sig, 2usize)!;
-            self.infer_argument(formal, self.value_type(receiver), metas, env)!;
+            if not clauses.infer_runtime {
+                self.infer_argument(formal, self.value_type(receiver), metas, env)!;
+            }
 
             if invoke.by_ref {
                 self.require_writable_receiver(receiver, target_decl.ok_or(ElabErr.InvalidCall)!)!;
@@ -867,6 +869,9 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         }
 
         sig = self.positional_signature(sig, clauses.input, args.as_slice(), params, metas.len())!;
+        if clauses.infer_runtime {
+            env = self.infer_runtime_arguments(n, sig, self.value_type(callee).env, clauses.ref, args.ref)!;
+        }
         let result = self.signature_term(sig, 0usize)!;
 
         -- A MemoryView context requests AsCell adaptation. Its source

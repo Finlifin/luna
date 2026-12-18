@@ -65,6 +65,7 @@ struct Clauses {
     params: Vec<HirNodeId>,
     metas: Vec<InferTermId>,
     env: RuntimeEnvId = RuntimeEnvId.empty,
+    infer_runtime: bool = false,
     values: Vec<ExprId>,
     input: UnitInput,
 }
@@ -237,6 +238,164 @@ impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         error ElabErr.InvalidCall
     }
 
+    fn runtime_origin(*self, t: TypeRef) -> ?RuntimeAtom {
+        let tag = fc.pool.tag_of(t.core);
+        let data = fc.pool.data_of(t.core);
+        if tag == RawTermTag.runtime_global {
+            let id? = GlobalRuntimeId.new(data) else { return null; }
+            return RuntimeAtom.global(id);
+        }
+        return null while tag != RawTermTag.hole or data / 65_536u32 != 2u32;
+        fc.pool.env_atom(t.env, data'bitvec[0..16].as(usize))
+    }
+
+    -- Follow only schema-defined term edges. The first walk identifies
+    -- producers without evaluating context-dependent arguments. The second
+    -- collects origins, leaving type equations for normal unification.
+    fn quote_origins(
+        *self,
+        formal: TypeRef,
+        actual: ?TypeRef,
+        atoms: *Vec<RuntimeAtom>,
+        depth: u32,
+    ) -> !ElabErr bool {
+        self.unit.*.budgets.spend(1u64)!;
+        return error ElabErr.BudgetExhausted while depth >= 256u32;
+        if self.runtime_origin(formal) is slot? do {
+            return false while slot.kind != .bound_var;
+            let t? = actual else { return true; }
+            let origin = self.runtime_origin(t).ok_or(ElabErr.TypeMismatch)!;
+            let index = slot.payload_a.as(usize);
+            let prev = atoms.get(index).ok_or(ElabErr.InvalidCall)!;
+            return error ElabErr.TypeMismatch while prev.kind != .bound_var and prev != origin;
+            atoms.set(index, origin);
+            return true;
+        }
+
+        let tag = fc.pool.tag_of(formal.core);
+        if actual is t? do {
+            return false while fc.pool.tag_of(t.core) != tag;
+        }
+        if luna_pool.data_is_term(tag) {
+            let sub = TermId.from_raw(fc.pool.data_of(formal.core)).unwrap();
+            var other: ?TypeRef = null;
+            if actual is t? do {
+                other = TypeRef.with_env(TermId.from_raw(fc.pool.data_of(t.core)).unwrap(), t.env);
+            }
+            return self.quote_origins(TypeRef.with_env(sub, formal.env), other, atoms, depth + 1u32);
+        }
+
+        var found = false;
+        for i in 0usize..fc.pool.extra_slice(formal.core).len_usize() {
+            continue while not fc.pool.extra_is_term(formal.core, i);
+            let sub = self.signature_term(formal.core, i)!;
+            var other: ?TypeRef = null;
+            if actual is t? do {
+                return error ElabErr.TypeMismatch while i >= fc.pool.extra_slice(t.core).len_usize()
+                    or not fc.pool.extra_is_term(t.core, i);
+                other = TypeRef.with_env(self.signature_term(t.core, i)!, t.env);
+            }
+            if (self.quote_origins(TypeRef.with_env(sub, formal.env), other, atoms, depth + 1u32)!) {
+                found = true;
+                break while actual.is_none();
+            }
+        }
+        found
+    }
+
+    fn inferred_delivery(*self, n: HirNode, a: RuntimeAtom, hole: u16) -> !ElabErr ExprId {
+        let body = self.unit.*.body.body;
+        var source = EnvDeliverySource.from_local_value(a.payload_a);
+        let local = a.kind match {
+            .rigid_param => {
+                let index = a.payload_b.as(usize);
+                let params = body.env_params_slice();
+                return error ElabErr.InvalidCall while a.payload_a != self.unit.*.owner.*.raw_u32()
+                    or index >= params.len()
+                    or params[index].hole_index.*.as(usize) != index;
+                source = .from_env_param(index.as(u16));
+                params[index].local.*
+            },
+            .local_slot or .field_proj => LocalIdx.new(a.payload_a).ok_or(ElabErr.InvalidCall)!,
+            _ => return error ElabErr.InvalidCall,
+        }
+        return error ElabErr.InvalidCall while local.index() >= body.locals_slice().len();
+        let read = self.unit.*.body.local_read(local, .span = n.span)! {
+            _ => return error ElabErr.InvalidCall,
+        }
+        let t = self.value_type(read);
+        let value = when {
+            a.kind == .field_proj => {
+                let keys = self.field_names(t)!;
+                let key = keys.get(a.payload_b.as(usize)).ok_or(ElabErr.InvalidCall)!;
+                let field = self.field(t, key)!;
+                let op = if field.decl.is_some() { RawOp.field } else { RawOp.anon_field }
+                self.emit(n, op, pack2(read.raw_u32(), a.payload_b), field.t)
+            },
+            a.kind == .local_slot and a.payload_b == 1u32 => {
+                source = .from_local_addr(a.payload_a);
+                let ptr = fc.pool.alloc_term(RawTermTag.pointer, t.core.raw_u32());
+                self.emit(n, RawOp.address_of, read.raw_u32().as(u64), TypeRef.with_env(ptr, t.env))
+            },
+            else => read,
+        }
+        let _ = self.unit.*.body.push_delivery(RuntimeDelivery { target_hole: hole, source: source })! {
+            _ => return error ElabErr.InvalidCall,
+        }
+        value
+    }
+
+    fn infer_runtime_arguments(
+        *self,
+        n: HirNode,
+        sig: TermId,
+        receiver: RuntimeEnvId,
+        clauses: *Clauses,
+        args: *Vec<calls.Argument>,
+    ) -> !ElabErr RuntimeEnvId {
+        let open_env = fc.pool.compose_env(receiver, clauses.env.*);
+        var atoms = Vec<RuntimeAtom>.new();
+        for i in 0usize..fc.pool.env_len(clauses.env.*) {
+            atoms.push(fc.pool.env_atom(clauses.env.*, i).unwrap());
+        }
+        for i in 0usize..args.len() {
+            let a = args.get(i).unwrap();
+            continue while a.c_argument or a.via_protocol;
+            let formal = TypeRef.with_env(self.signature_term(sig, 2usize + a.index)!, open_env);
+            continue while not (self.quote_origins(formal, null, atoms.ref, 0u32)!);
+            let v = if a.value is existing? do {
+                existing
+            } else {
+                self.check_argument(a, null, clauses.input.*)!
+            }
+            let actual = self.value_operand(self.value_type(v)).ok_or(ElabErr.InvalidType)!;
+            let _ = self.quote_origins(formal, actual, atoms.ref, 0u32)!;
+            args[i].value.* = v;
+        }
+
+        var count = 0usize;
+        for i in 0usize..atoms.len() {
+            let atom = atoms.get(i).unwrap();
+            return error ElabErr.InvalidCall while atom.kind == .bound_var;
+            continue while atom.kind == .global_singleton;
+            if fc.pool.env_atom(clauses.env.*, i).unwrap().kind == .bound_var {
+                let value = self.inferred_delivery(n, atom, i.as(u16))!;
+                return error ElabErr.InvalidCall while not clauses.values.insert(count, value);
+            }
+            count += 1usize;
+        }
+        clauses.env.* = fc.pool.intern_env(atoms.as_slice());
+        let env = fc.pool.compose_env(receiver, clauses.env.*);
+        for i in 0usize..args.len() {
+            let a = args.get(i).unwrap();
+            let v? = a.value else { continue; }
+            let formal = self.signature_term(sig, 2usize + a.index)!;
+            let actual = self.value_operand(self.value_type(v)).ok_or(ElabErr.InvalidType)!;
+            self.infer_argument(formal, actual, clauses.metas.as_slice(), env)!;
+        }
+        env
+    }
+
     fn call_parameters(*self, d: DeclId, explicit: ?HirNode, clauses: *Clauses) -> !ElabErr void {
         let input? = self.input.*.for_decl(d) else { return; }
         clauses.input.* = input;
@@ -304,7 +463,18 @@ impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             }
 
             if has(node.flags, 1u16) {
-                let src? = value else { return error ElabErr.InvalidCall; }
+                let src? = value else {
+                    clauses.infer_runtime.* = true;
+                    atoms
+                        .push(
+                            RuntimeAtom {
+                                kind: .bound_var,
+                                payload_a: atoms.len().as(u32),
+                                payload_b: 0u32,
+                            },
+                        );
+                    continue;
+                }
                 let a = self.runtime_identity(d, clauses, id, src, defaulted, atoms.len().as(u16))!;
                 atoms.push(a);
                 continue;
@@ -448,4 +618,48 @@ test local_address_identity_checks_global_carriers_before_erasing_addresses {
                 code.ref,
             );
     std.panic.assert(value matches error ElabErr.TypeMismatch);
+}
+
+test implicit_quotes_follow_nested_argument_origins {
+    var code = 0u16;
+    let body =
+        expr_tests
+            .program(
+                "struct Bucket where T, quote a: lift *T {} "
+                "trait Read { fn take(*self, b:*Bucket<T,a>) -> u32 where T, quote a:lift *T { 1u32 } } "
+                "struct File {} impl Read for File {} "
+                "fn run(b:*Bucket<T,a>) -> u32 where T, quote a:lift *T { var f = File {} f.as(Read).take(b) }",
+                code.ref,
+            )
+            .unwrap();
+    let plans = body.deliveries_slice();
+    std.panic.assert(plans.len() == 1usize);
+    std.panic.assert(plans[0usize].source.* matches .from_env_param(0u16));
+}
+
+test implicit_quotes_preserve_alias_constraints {
+    var code = 0u16;
+    let bad =
+        expr_tests
+            .program(
+                "struct B where quote a:lift *u32 {} "
+                "fn same(x:B<a>, y:B<a>) where quote a:lift *u32 {} "
+                "fn run(x:B<a>, y:B<b>) where quote a:lift *u32, quote b:lift *u32 { same(x,y); }",
+                code.ref,
+            );
+    std.panic.assert(bad matches error ElabErr.TypeMismatch);
+}
+
+test implicit_quotes_retain_global_identity_without_delivery {
+    var code = 0u16;
+    let body =
+        expr_tests
+            .program(
+                "static origin:u32 = 0u32; struct B where quote a:lift *u32 {} "
+                "fn pass(x:B<a>) -> B<a> where quote a:lift *u32 { x } "
+                "fn run(x:B<origin.ref>) -> B<origin.ref> { pass(x) }",
+                code.ref,
+            )
+            .unwrap();
+    std.panic.assert(body.deliveries_slice().is_empty());
 }
