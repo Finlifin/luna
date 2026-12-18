@@ -415,3 +415,43 @@ test parameterized_obligations_substitute_under_a_reversible_trial {
     std.panic.assert_eq(ptc.checkpoint().prop_len, before.prop_len);
     std.panic.assert_eq(ptc.checkpoint().arg_len, before.arg_len);
 }
+
+test nested_constraint_disjunctions_do_not_assume_a_failed_branch {
+    var unit = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let pool = unit.ref.pool;
+    let t = pool.try_bound(0u32, 0u32, 0u32).unwrap();
+    let iface = id(10u32);
+    var index = ImplIndexBuilder.new();
+
+    -- (T == i32 and not signed(T)) or (T == u32 or optional(T)).
+    let parts =
+        [
+            ImplRequirement.either(2u32, 3u32),
+            ImplRequirement.equal(t, TermId.TY_I32),
+            ImplRequirement.test_type(t, 0x80000014u32),
+            ImplRequirement.either(1u32, 1u32),
+            ImplRequirement.equal(t, TermId.TY_U32),
+            ImplRequirement.test_type(t, 0u32),
+        ];
+    let constraints = index.requirements(parts.as_slice());
+    let e = ImplEntry { impl_decl: id(11u32), trait_decl: iface, subject: t, params: 1u32, phase: .runtime, constraints: constraints }
+    std.panic.assert(index.add_for(pool, e));
+    let opt = pool.alloc_term(RawTermTag.OPTIONAL, TermId.TY_I32.raw_u32());
+    let subjects = [TermId.TY_I32, TermId.TY_BOOL, TermId.TY_U32, opt];
+    unit.ref.impl_index.* = index.freeze();
+    var pt = PerThread<unit.ref>.new(0u8);
+    var overlay = ImplOverlay<>.new();
+    var inf = InferenceArena<>.new();
+    var ptc = PtcSolver<>.new();
+    let empty = Vec<TypeRef>.new();
+    for i in 0usize..subjects.len() {
+        let hit = select_trait_impl(pt.ref, ty(subjects[i].*), iface, empty.as_slice(), .runtime_phase, overlay.ref, inf.ref, ptc.ref);
+        if i < 2usize {
+            std.panic.assert(hit matches .no_matching_impl);
+        } else {
+            std.panic.assert_eq(witness(hit), e.impl_decl);
+        }
+        std.panic.assert_eq(ptc.scope_depth(), 0u32);
+        std.panic.assert_eq(inf.meta_count(), 0usize);
+    }
+}

@@ -43,6 +43,11 @@ pub enum ImplRequirement {
 
     -- The second term is the nominal trait head with its ordered arguments.
     applied(TermId, TermId),
+
+    -- Prefix disjunction, followed by two nonempty conjunctions. Counts
+    -- are numbers of encoded records, including nested disjunctions.
+    either(u32, u32),
+    test_type(TermId, u32),
 }
 
 derive Clone, Copy, Eq, Debug for ImplRequirement;

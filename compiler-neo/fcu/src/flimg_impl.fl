@@ -75,6 +75,8 @@ fn encode_impls(index: *FrozenImplIndex, source: TermPlan) -> !FlimgErr Tuple<Te
         let (kind, left, right) = index.requirement(i).unwrap() match {
             .equal(a, b) => (0u32, plan.term(a)!, plan.term(b)!),
             .unequal(a, b) => (1u32, plan.term(a)!, plan.term(b)!),
+            .either(l, r) => (4u32, l, r),
+            .test_type(t, op) => (5u32, plan.term(t)!, op),
             .applied(a, head) => (3u32, plan.term(a)!, plan.term(head)!),
             .satisfies(a, t) => (2u32, plan.term(a)!, plan.decl(t.raw_u32())!),
         }
@@ -202,11 +204,21 @@ impl:impl_access MappedFlimg {
         return error FlimgErr.InvalidHandle while index >= layout.constraints;
         let data = self.view(.impl_swiss_table, layout.reqs + 12usize * index, 12usize)!;
         let lane = self.lane.*;
-        let left = decode_term(pool, lane, get(data, 1usize))!;
         let right = get(data, 2usize);
+        if get(data, 0usize) == 4u32 {
+            let count = get(data, 1usize);
+            let rest = layout.constraints - index - 1usize;
+            return error FlimgErr.InvalidRecord while count == 0u32
+                or right == 0u32
+                or count.as(usize) > rest
+                or right.as(usize) > rest - count.as(usize);
+            return ImplRequirement.either(count, right);
+        }
+        let left = decode_term(pool, lane, get(data, 1usize))!;
         get(data, 0usize) match {
             0u32 => .equal(left, decode_term(pool, lane, right)!),
             1u32 => .unequal(left, decode_term(pool, lane, right)!),
+            5u32 => .test_type(left, right),
             3u32 => {
                 let head = decode_term(pool, lane, right)!;
                 return error FlimgErr.InvalidRecord while pool.tag_of(head) != luna_pool.RawTermTag.NOMINAL

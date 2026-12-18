@@ -52,9 +52,68 @@ where
         }
     }
 
+    -- Neither speculative branch may publish its private conclusions
+    -- into the enclosing conjunction. Both share the original fuel.
+    fn branch(*self, lane: u8, start: usize, end: usize, inputs: Slice<TypeRef>, phase: StagePhase, depth: u32) -> !TrialErr void {
+        let mark = self.inf.*.checkpoint();
+        let scope = self.ptc.*.checkpoint();
+        let answer = self.conjunction(lane, start, end, inputs, phase, depth);
+        self.ptc.*.rollback(scope);
+        self.inf.*.rollback(mark);
+        answer
+    }
+
+    fn conjunction(*self, lane: u8, start: usize, end: usize, inputs: Slice<TypeRef>, phase: StagePhase, depth: u32) -> !TrialErr void {
+        return error TrialErr.Budget while depth >= 64u32;
+        var i = start;
+        while i < end {
+            self.spend()!;
+            let clause = self.unit.*.impl_requirement(lane, i)! {
+                err => return error TrialErr.InvalidImage(err),
+            }
+            i += 1usize;
+            if clause is .either(left, right) do {
+                return error TrialErr.InvalidImage(.InvalidRecord) while left == 0u32 or right == 0u32 or left.as(usize) > end - i;
+                let mid = i + left.as(usize);
+                return error TrialErr.InvalidImage(.InvalidRecord) while right.as(usize) > end - mid;
+                let stop = mid + right.as(usize);
+                self.branch(lane, i, mid, inputs, phase, depth + 1u32)! {
+                    .Rejected => self.branch(lane, mid, stop, inputs, phase, depth + 1u32)!,
+                    pending => {
+                        return error pending while not (pending matches .Pending(_, _) or .Failed(.unresolved_requirement(.unprovable)));
+                        self.branch(lane, mid, stop, inputs, phase, depth + 1u32)! {
+                            .Rejected => return error pending,
+                            other => return error other,
+                        }
+                    },
+                }
+                i = stop;
+            } else {
+                self.requirement(clause, inputs, phase, depth)!;
+            }
+        }
+    }
+
     fn requirement(*self, clause: ImplRequirement, inputs: Slice<TypeRef>, phase: StagePhase, depth: u32) -> !TrialErr void {
         let pool = self.unit.*.pool;
         let fact: PtcProp = clause match {
+            .either(_, _) => return error TrialErr.InvalidImage(.InvalidRecord),
+            .test_type(t, code) => {
+                let subject = pool.subst_term(t, inputs).core;
+                let raw = if overlay.abstract_head(pool.tag_of(subject)) { self.constructor_of(subject)!.unwrap_or(subject) } else { subject }
+                let tag = pool.tag_of(raw);
+                return error TrialErr
+                    .Failed(.unresolved_requirement(.unprovable)) while overlay.abstract_head(tag) or tag == luna_pool.RawTermTag.COMPTIME_CALL;
+                let axis = code % 0x80000000u32;
+                let verdict = if axis < 16u32 {
+                    type_predicates.type_qualifier(tag, axis)
+                } else {
+                    type_predicates.type_kind(self.unit.*, raw, axis - 16u32)
+                }
+                let yes = verdict.ok_or(TrialErr.Failed(.unresolved_requirement(.unsupported_fragment)))!;
+                return error TrialErr.Rejected while yes == (code >= 0x80000000u32);
+                return;
+            },
             .equal(a, b) or .unequal(a, b) => {
                 let x = pool.subst_term(a, inputs);
                 let y = pool.subst_term(b, inputs);

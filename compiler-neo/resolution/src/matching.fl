@@ -139,13 +139,7 @@ where
             let meta? = slots.get(i).unwrap_or(null) else { return error TrialErr.Pending(.candidate_set(e.impl_decl.raw_u32()), 0u64); }
             inputs.push(self.bound_value(meta)!);
         }
-        for i in 0usize..shape.constraints.as(usize) {
-            self.spend()!;
-            let clause = self.unit.*.impl_requirement(e.lane, e.constraints.start_usize() + i)! {
-                err => return error TrialErr.InvalidImage(err),
-            }
-            self.requirement(clause, inputs.as_slice(), q.phase, depth)!;
-        }
+        self.conjunction(e.lane, e.constraints.start_usize(), e.constraints.end_usize(), inputs.as_slice(), q.phase, depth)!;
         inputs
     }
 }

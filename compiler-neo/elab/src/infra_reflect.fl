@@ -87,61 +87,11 @@ fn layout(fc: *Fcu<>, id: TermId, selector: u32, key: u32) -> ?u64 {
     measure(fc, id, selector, answer)
 }
 
-fn head(fc: *Fcu<>, id: TermId) -> ?DeclId {
-    let tag = fc.pool.tag_of(id);
-    return DeclId.new(fc.pool.data_of(id)) while tag == RawTermTag.NOMINAL_NULLARY;
-    return null while tag != RawTermTag.NOMINAL and tag != RawTermTag.NORMAL_FORM_TYPE;
-    DeclId.new(fc.pool.extra_word(id, 0usize)?)
-}
+fn head(fc: *Fcu<>, id: TermId) -> ?DeclId = luna_resolution.nominal_head(fc, id);
 
-fn kind(fc: *Fcu<>, t: TermId, axis: u32) -> ?bool {
-    let tag = fc.pool.tag_of(t);
-    let n = t.raw_u32();
-    let signed = (n >= TermId.TY_I8.raw_u32() and n <= TermId.TY_I128.raw_u32()) or t == TermId.TY_ISIZE;
-    let unsigned = (n >= TermId.TY_U8.raw_u32() and n <= TermId.TY_U128.raw_u32()) or t == TermId.TY_USIZE;
-    axis match {
-        0u32 => t == TermId.TY_BOOL,
-        1u32 => t == TermId.TY_CHAR,
-        2u32 => t == TermId.TY_SYMBOL,
-        3u32 => t == TermId.TY_INTEGER or signed or unsigned,
-        4u32 => signed,
-        5u32 => unsigned,
-        6u32 => t == TermId.TY_FLOAT or (n >= TermId.TY_F16.raw_u32() and n <= TermId.TY_F64.raw_u32()),
-        7u32 or 8u32 or 9u32 or 11u32 or 13u32 => {
-            let owner? = head(fc, t) else { return false; }
-            let info = fc.metadata(owner)! {
-                _ => return null,
-            }
-            return info.kind == .product while axis == 13u32;
-            if fc.decls.source(owner) is src? do {
-                let item = src.owner.item_tag;
-                return axis match {
-                    7u32 => item == .struct_def,
-                    8u32 => item == .enum_def,
-                    9u32 => item == .newtype_def,
-                    _ => item == .union_def,
-                }
-            }
-            return info.kind == .enumeration while axis == 8u32;
-            return null;
-        },
-        10u32 => tag == RawTermTag.RECORD,
-        14u32 => tag == RawTermTag.POINTER,
-        15u32 => sigs.function_core(fc, t).is_some(),
-        _ => null,
-    }
-}
+fn kind(fc: *Fcu<>, t: TermId, axis: u32) -> ?bool = luna_resolution.type_kind(fc, t, axis);
 
-fn qualified(tag: RawTermTag, axis: u32) -> ?bool {
-    axis match {
-        0u32 => tag == RawTermTag.OPTIONAL,
-        1u32 => tag == RawTermTag.ERROR_QUALIFIED or tag == RawTermTag.DEFERRED_ERROR_RESULT,
-        2u32 => tag == RawTermTag.EFFECT_QUALIFIED,
-        3u32 => tag == RawTermTag.CLOSURE_QUALIFIED or tag == RawTermTag.CONTEXTUAL_CLOSURE,
-        4u32 => tag == RawTermTag.LIFT,
-        _ => null,
-    }
-}
+fn qualified(tag: RawTermTag, axis: u32) -> ?bool = luna_resolution.type_qualifier(tag, axis);
 
 fn members(fc: *Fcu<>, t: TermId, names: bool, input: ?UnitInput) -> ?Vec<ComptimeVal> {
     var fields = Vec<ComptimeVal>.new();

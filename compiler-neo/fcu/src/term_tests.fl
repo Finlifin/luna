@@ -52,7 +52,14 @@ fn save(pool: *SemanticPool<>, images: Slice<MappedFlimg>, root: TermId, path: s
     let trait_id = DeclId.new(0u32).unwrap();
     let item = DeclId.new(1u32).unwrap();
     let values = [TermId.TY_I32, root];
-    let constraints = [ImplRequirement.satisfies(root, trait_id), ImplRequirement.applied(root, head_term)];
+    let constraints =
+        [
+            ImplRequirement.satisfies(root, trait_id),
+            ImplRequirement.applied(root, head_term),
+            ImplRequirement.either(1u32, 1u32),
+            ImplRequirement.test_type(root, 0u32),
+            ImplRequirement.test_type(root, 0x80000001u32),
+        ];
     let args = builder2.terms(values.as_slice());
     let obligations = builder2.requirements(constraints.as_slice());
     let e = ImplEntry {
@@ -144,6 +151,10 @@ fn exercise(a: str, b: str, other: str) -> !FlimgErr void {
         std.panic.assert_eq(subject, entry.subject);
         std.panic.assert_eq(pool.extra_word(head, 0usize), trait_id.raw_u32());
         std.panic.assert_eq(pool.extra_word(head, 2usize), entry.subject.raw_u32());
+        let branch = img.impl_requirement(pool.ref, entry.constraints.start_usize() + 2usize)!;
+        std.panic.assert_eq(branch, ImplRequirement.either(1u32, 1u32));
+        let excluded = img.impl_requirement(pool.ref, entry.constraints.start_usize() + 4usize)!;
+        std.panic.assert_eq(excluded, ImplRequirement.test_type(entry.subject, 0x80000001u32));
         let assoc_ty = img.impl_term(pool.ref, entry.assoc_types.start_usize() + 1usize)!;
         std.panic.assert_eq(entry.subject, assoc_ty);
         std.panic.assert_eq(entry.precision, 2u32);
