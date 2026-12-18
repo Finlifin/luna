@@ -253,6 +253,36 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         self.check(id, required)
     }
 
+    -- A request delivers a handle immediately. Its eventual result
+    -- (including any error row) belongs to the handle, not the operation.
+    fn request_signature(*self, op: Operation) -> !ElabErr TermId {
+        return op.sig while op.abi != 3u32;
+        let yielded = ty(self.signature_term(op.sig, 0usize)!);
+        let unit = self.unit.*;
+        let traits = luna_resolution
+            .classify_resource_traits(self.pt.*, yielded, unit.overlay, unit.inf, unit.ptc)! {
+            .BudgetExceeded => return error ElabErr.BudgetExhausted,
+            _ => return error ElabErr.UnresolvedMandatoryObligation,
+        }
+        if traits.is_linear {
+            return error self
+                .reject(
+                    .InvalidType,
+                    luna_base.diag_codes.E2237,
+                    "an async operation cannot deliver a linear result through a droppable handle",
+                );
+        }
+        let decl = ingest.builtin_record(fc, self.input.*, "AsyncHandle").ok_or(ElabErr.InvalidCall)!;
+        let args = [yielded];
+        let result = self.literal_instance(decl, args.as_slice())!;
+        var words = Vec<u32>.new();
+        words.push(result.core.raw_u32());
+        for i in 1usize..fc.pool.extra_slice(op.sig).len_usize() {
+            words.push(fc.pool.extra_word(op.sig, i).ok_or(ElabErr.InvalidType)!);
+        }
+        fc.pool.intern(RawTermTag.function, fc.pool.data_of(op.sig), words.as_slice())
+    }
+
     fn request(*self, n: HirNode, call: HirNode, op: Operation, slot: u32) -> !ElabErr ExprId {
         return error ElabErr.InvalidCall while slot > 0x00ff_ffffu32;
         let count = op.count - op.catch_index.is_some().select(1usize, 0usize);
@@ -260,7 +290,8 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         var words = Vec<BodyOperand>.new();
         words.push(.decl(op.id));
         words.push(.word(op.key));
-        words.push(.ty(ty(op.sig)));
+        let signature = self.request_signature(op)!;
+        words.push(.ty(ty(signature)));
         words.push(.word(count.as(u32)));
         var j = 1usize;
         for i in 0usize..op.count {
@@ -270,7 +301,7 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             words.push(.expr(a));
             j += 1usize;
         }
-        let out = ty(self.signature_term(op.sig, 0usize)!);
+        let out = ty(self.signature_term(signature, 0usize)!);
         self.packet(n, RawOp.effect_request, .word(slot * 256u32 + op.abi), words.as_slice(), out)
     }
 
@@ -362,15 +393,9 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         operation_ref(fc, self.input.*, head).ok_or(ElabErr.UnknownName)
     }
 
-    fn handle_arm(
-        *self,
-        arm: HirNode,
-        op: Operation,
-        result: TypeRef,
-        words: *Vec<BodyOperand>,
-    ) -> !ElabErr void {
-        let mark = self.unit.*.slots.len();
-        let (app, asynchronous) = self.arm_pattern(arm)!;
+    fn check_arm_phase(*self, arm: HirNode, op: Operation) -> !ElabErr void {
+        let (_, asynchronous) = self.arm_pattern(arm)!;
+        let id = op.id;
         if asynchronous != (op.abi == 3u32) {
             let source = self.input.*.span(self.child(arm, 0usize)!);
             let (code, msg, hint) = if asynchronous {
@@ -388,16 +413,27 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             }
 
             var d = luna_base.CompilerDiag<>.new(code, .error_sev, source, msg);
-            if self.input.*.for_decl(op.id) is file? do {
+            if self.input.*.for_decl(id) is file? do {
                 diagnostics
-                    .label(d.ref, file.span(file.owner(op.id).unwrap().node), "operation declared here");
+                    .label(d.ref, file.span(file.owner(id).unwrap().node), "operation declared here");
             }
 
             diagnostics.help(d.ref, hint);
             self.issues.push(d);
             return error ElabErr.InvalidPattern;
         }
+    }
 
+    fn handle_arm(
+        *self,
+        arm: HirNode,
+        op: Operation,
+        result: TypeRef,
+        words: *Vec<BodyOperand>,
+    ) -> !ElabErr void {
+        let mark = self.unit.*.slots.len();
+        self.check_arm_phase(arm, op)!;
+        let (app, _) = self.arm_pattern(arm)!;
         return error ElabErr.InvalidPattern while app.children.len_usize() != op.count + 1usize;
         var patterns = Vec<PatId>.new();
         var domains = Vec<VariantDomain>.new();
@@ -426,8 +462,21 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         self.unit.*.slots.truncate(mark);
     }
 
-    fn handled_computation(*self, source: HirNodeId) -> !ElabErr ExprId {
+    fn handled_computation(*self, source: HirNodeId, .handler_node: ?HirNode = null) -> !ElabErr ExprId {
         let op? = self.called_operation(source)! else { return self.check(source, null)!; }
+
+        -- For a direct async request the arm kind is known even before
+        -- materializing the handle. Other computations must first be
+        -- checked for a valid effect row.
+        if op.abi == 3u32 and handler_node.is_some() {
+            let n = handler_node.unwrap();
+            for i in 1usize..n.children.len_usize() {
+                let arm = self.node(self.child(n, i)!);
+                if self.arm_operation(arm)! == op.id {
+                    self.check_arm_phase(arm, op)!;
+                }
+            }
+        }
 
         -- An immediately handled operation introduces a singleton row.
         -- Only the request targets its slot. Arm expressions still see
@@ -715,7 +764,7 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
     }
 
     fn handler(*self, n: HirNode) -> !ElabErr ExprId {
-        let value = self.handled_computation(self.child(n, 0usize)!)!;
+        let value = self.handled_computation(self.child(n, 0usize)!, .handler_node = n)!;
         let row = self.value_type(value);
         if fc.pool.tag_of(row.core) == RawTermTag.error_qualified {
             return error self
@@ -759,7 +808,7 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             handled.push(.word(op.key));
             handled.push(.word(op.abi));
             handled.push(.absent);
-            handled.push(.ty(ty(op.sig)));
+            handled.push(.ty(ty(self.request_signature(op)!)));
             handled.push(.word(arms.len().as(u32)));
 
             for j in 0usize..arms.len() {
@@ -978,4 +1027,22 @@ test await_uses_the_capability_and_checks_the_ambient_effect_row {
     std
         .panic
         .assert(expr_tests.program(fake.as_str(), code.ref, .builtin_protocols = true) matches error _);
+}
+
+test async_requests_deliver_a_handle_before_awaiting_the_output {
+    var code = 0u16;
+    let defs =
+        "pub struct AsyncHandle where T { value:T, } inline effect tick(); "
+        "pub trait Await { assoc Output:Type; fn await_value(self) -> #tick Self.Output; } "
+        "impl Await for AsyncHandle<T> where T { assoc Output:Type = T; "
+        "fn await_value(self) -> #tick T { self.value } } "
+        "async effect start(x:u32) -> u32; ";
+    let request = std.fmt.format("{}fn run() -> #start AsyncHandle<u32> {{ start(1u32)# }}", defs);
+    let body = expr_tests.program(request.as_str(), code.ref, .builtin_protocols = true).unwrap();
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.effect_request));
+    let ok = std.fmt.format("{}fn run() -> #[start,tick] u32 {{ start(1u32)#.await }}", defs);
+    let complete = expr_tests.program(ok.as_str(), code.ref, .builtin_protocols = true).unwrap();
+    std.panic.assert(expr_tests.contains(complete.ref, RawOp.effect_run));
+    let bad = std.fmt.format("{}fn run() -> #start u32 {{ start(1u32)# }}", defs);
+    std.panic.assert(expr_tests.program(bad.as_str(), code.ref, .builtin_protocols = true) matches error _);
 }
