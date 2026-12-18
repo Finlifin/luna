@@ -12,12 +12,14 @@ use std.prelude.*;
 
 struct Signature {
     pure_call: bool = false,
+    function: ?TermId = null,
     is_unsafe: bool = false,
     comptime_phase: bool = false,
     result: ?TermId = null,
     errors: ErrorRowId = ErrorRowId.EMPTY,
     effects: EffectRowId = EffectRowId.EMPTY,
     declares_reach: bool = false,
+    views: Vec<TermId> = Vec<TermId>.new(),
     returns: Vec<Place>,
     missing: Vec<Place> = Vec<Place>.new(),
 }
@@ -56,6 +58,12 @@ fn return_root(pool: *SemanticPool<>, path: TermId) -> !VerifyErr ?Place {
     error VerifyErr.CfgMalformed
 }
 
+pub fn append_view_root(pool: *SemanticPool<>, path: TermId, words: *Vec<u32>) -> !VerifyErr void {
+    let place? = return_root(pool, path)! else { return; }
+    let fact = places.Fact { action: .returned, place: place }
+    fact.encode(words);
+}
+
 fn make_row(pool: *SemanticPool<>, tag: RawTermTag, items: *Vec<u32>) -> TermId {
     items.set(0usize, items.len().as(u32) - 1u32);
     pool.intern(tag, 0u32, items.as_slice())
@@ -67,14 +75,63 @@ impl Signature {
     -- An implementation can narrow its result dependencies. Only a
     -- syntactically absent qualifier inherits the requirement. A spec
     -- expression that has no direct Place must not grant extra roots.
-    fn read(fc: *Fcu<>, id: DeclId) -> !VerifyErr Self {
+    fn read(fc: *Fcu<>, id: DeclId, .implementation: ?DeclId = null) -> !VerifyErr Self {
         var sig = Self.declared(fc, id)!;
-        return sig while sig.declares_reach or sig.result.is_none();
-        let method? = conformance.requirement(fc, id)! else { return sig; }
-        let requirement = Self.declared(fc, method)!;
-        sig.declares_reach = requirement.declares_reach;
-        sig.returns.extend_from_slice(requirement.returns.as_slice());
+        if not sig.declares_reach and sig.result.is_some() {
+            if (conformance.requirement(fc, id)!) is method? do {
+                let requirement = Self.declared(fc, method)!;
+                sig.declares_reach = requirement.declares_reach;
+                sig.returns.extend_from_slice(requirement.returns.as_slice());
+                sig.views.extend_from_slice(requirement.views.as_slice());
+            }
+        }
+        sig.resolve_views(fc, implementation.unwrap_or(id))!;
+        if
+            not sig.declares_reach
+                and sig.result.is_some()
+                and sig.function.is_some()
+                and contracts.boundary(fc, id)
+        {
+            sig.returns = closure_origins(fc, sig.result.unwrap(), sig.function.unwrap())!;
+        }
         sig
+    }
+
+    -- Substitute the actual argument path for the spec's formal. The
+    -- frozen footprint is relative to its parameter, not to the callee.
+    fn resolve_views(*self, fc: *Fcu<>, member: DeclId) -> !VerifyErr void {
+        let pool = fc.pool;
+        for i in 0usize..self.views.len() {
+            let call = self.views.get(i).unwrap();
+            let raw = pool.extra_word(call, 0usize).ok_or(VerifyErr.CfgMalformed)!;
+            let view_decl = DeclId.new(raw).ok_or(VerifyErr.CfgMalformed)!;
+            let types = pool.extra_word(call, 2usize).ok_or(VerifyErr.CfgMalformed)!.as(usize);
+            let count = pool.extra_word(call, 3usize).ok_or(VerifyErr.CfgMalformed)!.as(usize);
+            return error VerifyErr.CfgMalformed while pool.extra_slice(call).len_usize()
+                != 4usize + types + count;
+            var selected = view_decl;
+            if types != 0usize {
+                let concrete? = conformance.view_member(fc, member, view_decl)! else { continue; }
+                selected = concrete;
+            }
+
+            let contract = fc.contract_words(selected)! {
+                _ => return error VerifyErr.CfgMalformed,
+            }
+            let words? = contract else { continue; }
+            let width = places.Fact.WIDTH;
+            return error VerifyErr.CfgMalformed while words.len() % width != 0usize;
+            for j in 0usize..words.len() / width {
+                let fact = places.Fact.decode(words.as_slice(), j * width).ok_or(VerifyErr.CfgMalformed)!;
+                continue while fact.action != .returned;
+                let slot = fact.place.ordinal.as(usize);
+                return error VerifyErr.CfgMalformed while fact.place.root != .param or slot >= count;
+                let actual = term(pool, call, 4usize + types + slot)!;
+                let base? = return_root(pool, actual)! else { continue; }
+                let site = luna_body_ir.ExprId.new(0u32).unwrap();
+                self.returns.push(fact.place.rebase(base, site)!);
+            }
+        }
     }
 
     fn declared(fc: *Fcu<>, id: DeclId) -> !VerifyErr Self {
@@ -92,6 +149,7 @@ impl Signature {
             let tag = pool.tag_of(t);
 
             if tag == RawTermTag.function {
+                info.function = t;
                 info.read_result(pool, term(pool, t, 0usize)!)!;
                 return info;
             }
@@ -161,10 +219,16 @@ impl Signature {
                     and pool.extra_slice(t).len == 3u32
                     and pool.extra_word(t, 1usize) == TermId.ty_reachability.raw_u32() => {
                     self.declares_reach.* = true;
-                    let root = return_root(pool, term(pool, t, 2usize)!)!;
+                    let path = term(pool, t, 2usize)!;
+                    let root = return_root(pool, path)!;
 
                     if root is p? do {
                         self.returns.push(p);
+                    } else if
+                        pool.tag_of(path) == RawTermTag.comptime_call
+                            and pool.extra_word(path, 1usize) == TermId.ty_memory_view.raw_u32()
+                    {
+                        self.views.push(path);
                     }
                 },
                 else => {
@@ -222,4 +286,66 @@ test result_dereference_is_distinct_from_field_zero_in_frozen_facts {
     var encoded = Vec<u32>.new();
     a.encode(encoded.ref);
     std.panic.assert_eq(Place.decode(encoded.as_slice(), 0usize), a);
+}
+
+-- Only by-value storage can carry the opaque environment back out.
+-- A nominal argument on its own may be phantom. Function signatures,
+-- pointer targets and refinement predicates are not stored fields.
+fn stores_context(fc: *Fcu<>, result: TermId, context: TermId) -> !VerifyErr bool {
+    var pending = Vec<TermId>.new();
+    var seen = Vec<TermId>.new();
+    pending.push(result);
+    while pending.pop() is ty? do {
+        continue while seen.as_slice().contains(ty.ref);
+        return error VerifyErr.CfgMalformed while seen.len() >= 4096usize;
+        seen.push(ty);
+        fc.pool.tag_of(ty) match {
+            .contextual_closure => {
+                return true while term(fc.pool, ty, 0usize)! == context;
+            },
+            .optional or .lift_op => {
+                let child = TermId.from_raw(fc.pool.data_of(ty)).ok_or(VerifyErr.CfgMalformed)!;
+                pending.push(child);
+            },
+            .refinement
+            or .effect_qualified
+            or .error_qualified => pending.push(term(fc.pool, ty, 0usize)!),
+            .record => {
+                let count = fc.pool.extra_word(ty, 0usize).ok_or(VerifyErr.CfgMalformed)!;
+                for i in 0usize..count.as(usize) {
+                    pending.push(term(fc.pool, ty, 2usize + 2usize * i)!);
+                }
+            },
+            .nominal or .normal_form_type => {
+                let fields = luna_resolution
+                    .resource_fields(fc, luna_pool.TypeRef.pure_core(ty), .all_layouts = true)! {
+                    _ => continue,
+                }
+                for i in 0usize..fields.len() {
+                    pending.push(fields.get(i).unwrap().core);
+                }
+            },
+            _ => {},
+        }
+    }
+    false
+}
+
+-- An opaque closure context is a by-value element. Transport its
+-- incoming origins, without borrowing the local parameter slot.
+fn closure_origins(fc: *Fcu<>, result: TermId, callable: TermId) -> !VerifyErr Vec<Place> {
+    var origins = Vec<Place>.new();
+    let count = fc.pool.extra_word(callable, 1usize).ok_or(VerifyErr.CfgMalformed)!;
+
+    for i in 0usize..count.as(usize) {
+        let input = term(fc.pool, callable, 2usize + i)!;
+        continue while fc.pool.tag_of(input) != RawTermTag.contextual_closure;
+        let context = term(fc.pool, input, 0usize)!;
+        continue while not (fc.pool.tag_of(context) matches .bound or .bound_large or .rigid_value);
+
+        if (stores_context(fc, result, context)!) {
+            origins.push(Place { root: .param, ordinal: i.as(u32) });
+        }
+    }
+    origins
 }

@@ -29,6 +29,50 @@ fn contract_origin(b: *sigs.Binder, value: TermId) -> !ElabErr TermId {
     }
 }
 
+-- Freeze only a transparent, single storage path. Control flow, calls
+-- and selectors need a richer spec evaluator. Never approximate these
+-- with all storage reachable from the first argument.
+pub fn transparent_view_root(fc: *Fcu<>, input: UnitInput, decl: DeclId) -> ?TermId {
+    let owner = input.owner(decl)?;
+    return null while not owner.modifiers.is_spec;
+    let sig = sigs.function_core(fc, fc.decls.signature(decl)?.term())?;
+    return null while fc.pool.extra_word(sig, 0usize) != TermId.ty_memory_view.raw_u32();
+    let h = input.hir;
+    var id = owner.body?;
+    var cell = false;
+    for _ in 0usize..128usize {
+        let row = h.node(id)?;
+        let .expr(e) = row.element else { return null; }
+        h.expr_tag(e)? match {
+            .block_expr or .return_expr => {},
+            .take_view => {
+                return null while cell or row.view?.kind != .take_ref_cell;
+                cell = true;
+            },
+            .self_value or .resolved_param or .projection or .deref => {
+                var binder = sigs.Binder.open(fc, input, decl)! {
+                    _ => return null,
+                }
+
+                let (path, ty) = binder.reach_path(id, 0u32)! {
+                    _ => return null,
+                }
+
+                -- The pointer cell and the text view preserve the origin.
+                -- A general AsCell conversion can change storage.
+                return path while fc.pool.tag_of(ty) == RawTermTag.pointer;
+                return path while not cell and (ty == TermId.ty_str or ty == TermId.ty_memory_view);
+                return null;
+            },
+            _ => return null,
+        }
+
+        return null while row.children.len != 1u32;
+        id = h.child(id, 0usize)?;
+    }
+    null
+}
+
 struct Invocation {
     func: DeclId,
     args: ExtraSlice,

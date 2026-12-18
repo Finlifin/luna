@@ -672,9 +672,11 @@ impl Analysis {
             -- An opaque effect bound does not widen a declared return
             -- path. Relocate those paths below, retaining projections and
             -- excluding inputs the signature does not borrow from.
+            -- Transported values add origins. Only a declared return
+            -- bound can exclude other opaque arguments.
             var infer_result = true;
             for i in 0usize..d.facts.len() {
-                if d.facts.get(i).unwrap().action == .returned {
+                if not d.parametric_returns and d.facts.get(i).unwrap().action == .returned {
                     infer_result = false;
                     break;
                 }

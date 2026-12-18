@@ -67,6 +67,44 @@ fn requirement(fc: *Fcu<>, member: DeclId) -> !VerifyErr ?DeclId {
     null
 }
 
+-- A Self projection uses the implementation that owns the verified
+-- method. Do not take the default when the override is opaque.
+fn view_member(fc: *Fcu<>, member: DeclId, view_decl: DeclId) -> !VerifyErr ?DeclId {
+    for i in 0usize..fc.impl_index.len() {
+        let entry = fc.impl_index.entry(i).ok_or(VerifyErr.CfgMalformed)!;
+        continue while entry.inherent;
+        let owner = entry.impl_decl;
+        let iface = entry.trait_decl;
+        let required = member_for(fc, owner, iface, member)!;
+        continue while required.is_none();
+
+        let protocol = fc.metadata(iface)! {
+            _ => return error VerifyErr.CfgMalformed,
+        }
+        var belongs = false;
+        for j in 0usize..protocol.associated.len_usize() {
+            let candidate = fc.associated(iface, j)! {
+                _ => return error VerifyErr.CfgMalformed,
+            }
+            belongs = belongs or candidate == view_decl;
+        }
+        return null while not belongs;
+
+        let implementation = fc.metadata(owner)! {
+            _ => return error VerifyErr.CfgMalformed,
+        }
+        for j in 0usize..implementation.associated.len_usize() {
+            let candidate = fc.associated(owner, j)! {
+                _ => return error VerifyErr.CfgMalformed,
+            }
+            let mapped = member_for(fc, owner, iface, candidate)!;
+            return candidate while mapped == view_decl;
+        }
+        return view_decl;
+    }
+    null
+}
+
 fn receiver_input(fc: *Fcu<>, member: DeclId) -> !VerifyErr bool {
     let meta = fc.metadata(member)! {
         _ => return error VerifyErr.CfgMalformed,
@@ -86,7 +124,7 @@ fn check_method(fc: *Fcu<>, member: DeclId, root: ExprId, resources: *ResourceGr
     -- Its implementation must make the same promise, but a runtime P4
     -- upper bound cannot be inferred from it. Keep explicit outcomes,
     -- separation requirements and return paths in the ordinary checker.
-    let interface = signatures.Signature.read(fc, required)!;
+    let interface = signatures.Signature.read(fc, required, .implementation = member)!;
     let trusted = interface.comptime_phase and interface.pure_call;
     let contract = Draft.from_signature(fc, interface, required, .method_bound = true)!;
     resources.requirement.* = required;

@@ -15,6 +15,8 @@ use std.prelude.*;
 fn register(pt: *PerThread<fc>, input: UnitInput, id: DeclId) -> !DriverErr void where quote fc: *Fcu {
     let owner = input.owner(id).unwrap();
     let h = input.hir;
+    var words = Vec<u32>.new();
+    var declared = false;
     for i in 0usize..h.node(owner.node).unwrap().children.len_usize() {
         let child = h.child(owner.node, i).unwrap();
         continue while not (h.node(child).unwrap().element
@@ -50,12 +52,24 @@ fn register(pt: *PerThread<fc>, input: UnitInput, id: DeclId) -> !DriverErr void
             fc.report(d);
         }
 
-        let words = encoded! {
+        words = encoded! {
             _ => return error DriverErr.CompilationFailed,
         }
 
-        return error DriverErr.CompilationFailed while not fc.decls.set_contract(id, words.as_slice());
+        declared = true;
         break;
+    }
+
+    if owner.modifiers.is_spec {
+        if luna_elab.transparent_view_root(fc, input, id) is path? do {
+            luna_verify.append_view_root(fc.pool, path, words.ref)! {
+                _ => return error DriverErr.CompilationFailed,
+            }
+        }
+    }
+
+    if declared or not words.is_empty() {
+        return error DriverErr.CompilationFailed while not fc.decls.set_contract(id, words.as_slice());
     }
 }
 

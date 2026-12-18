@@ -13,9 +13,9 @@ use places;
 use quote_origins;
 use tests;
 pub use contracts.{boundary, checked_public_contract, public_contract}
-use signatures;
 pub use drop_effects.drop_method;
 pub use scalar_flow.{ScalarFlow, verify_scalar_flow}
+pub use signatures.append_view_root;
 use graphs;
 use oracle;
 use scc;

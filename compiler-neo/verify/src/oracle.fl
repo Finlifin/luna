@@ -65,6 +65,7 @@ struct Draft {
     behavior: Behavior,
     facts: Vec<Fact> = Vec<Fact>.new(),
     default_bound: bool = false,
+    parametric_returns: bool = false,
 }
 
 impl Draft {
@@ -127,7 +128,7 @@ impl Draft {
         }
         var explicit = false;
         for i in 0usize..d.facts.len() {
-            explicit = explicit or d.facts.get(i).unwrap().action != .separated;
+            explicit = explicit or not (d.facts.get(i).unwrap().action matches .separated or .returned);
         }
         let implicit_p4 = sig.pure_call and not (method_bound and sig.comptime_phase);
         d.default_bound = not explicit and not implicit_p4;
@@ -142,6 +143,7 @@ impl Draft {
     }
 
     fn add_returns(*self, sig: *Signature) {
+        self.parametric_returns.* = not sig.declares_reach.* and not sig.returns.is_empty();
         for i in 0usize..sig.returns.len() {
             self.facts.push(Fact { action: .returned, place: sig.returns.get(i).unwrap() });
         }

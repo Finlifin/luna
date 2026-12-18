@@ -483,3 +483,38 @@ test inline_receiver_refinement_is_local_to_the_strategy_branch {
         }
     }
 }
+
+test opaque_closure_results_keep_only_their_declared_or_owned_origins {
+    let path = std.fmt.format("/tmp/closure-origins-{}.fl", std.process.id());
+    let req = SemanticRequest { path: path.as_str() }
+    var engine = DriverEngine<>.new(SessionOptions.default_options());
+    let cases =
+        [
+            "pub fn forward(f:%c fn()->u32) -> %c fn()->u32 where c:Type.vars.Closure { f }",
+            "struct Packet where C:Type.vars.Closure { callback:%C fn()->u32, } "
+            "pub fn save(f:%c fn()->u32) -> Packet<c> where c:Type.vars.Closure { "
+            "Packet<c> { callback:f } }",
+            "struct Packet where C:Type.vars.Closure { callback:%C fn()->u32, } "
+            "pub fn save(f:%c fn()->u32,g:%c fn()->u32) -> &g Packet<c> where c:Type.vars.Closure { "
+            "Packet<c> { callback:f } }",
+            "struct Packet where C:Type.vars.Closure { callback:%C fn()->u32, text:str, } "
+            "pub fn save(f:%c fn()->u32,text:str) -> Packet<c> where c:Type.vars.Closure { "
+            "Packet<c> { callback:f, text:text } }",
+            "struct Packet where C:Type.vars.Closure { callback:%C fn()->u32, } "
+            "pub fn save(f:%c fn()->u32) -> Packet<c> where c:Type.vars.Closure { "
+            "Packet<c> { callback:f } } "
+            "pub fn forward(a:%c fn()->u32,b:%c fn()->u32) -> &a Packet<c> where c:Type.vars.Closure { "
+            "save(b) }",
+        ];
+    for i in 0usize..cases.len() {
+        engine.set_overlay(req.path, cases[i].*).unwrap();
+        let checked = engine.execute_semantic(.check_cmd, req).unwrap();
+        std.panic.assert_eq(checked.exit_code, (i < 2usize).select(0i32, 1i32));
+        if i >= 2usize {
+            std.panic.assert_eq(checked.diagnostics.len(), 1usize);
+            std
+                .panic
+                .assert_eq(checked.diagnostics[0usize].code.*.number, luna_base.diag_codes.E7304.number);
+        }
+    }
+}
