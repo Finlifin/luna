@@ -1163,6 +1163,39 @@ fn check_receiver_branch(
     }
 }
 
+-- Only a true conjunction or a false disjunction fixes both
+-- operands. In the other arms the selected operand is unknown.
+fn branch_domains(
+    state: *Expressions<fc, OwnerPhase>,
+    condition: ExprId,
+    truth: bool,
+    depth: u32,
+) -> !ElabErr void where quote fc: *Fcu, OwnerPhase: Type {
+    return error ElabErr.BudgetExhausted while depth >= 128u32;
+    let body = state.unit.*.body.body;
+    let view = luna_body_ir.BodyExprView<.body = body> { id: condition }
+    view match {
+        .arithmetic(.unary { op: .not_op, value }) => branch_domains(state, value, not truth, depth + 1u32),
+        .arithmetic(.binary { op, left, right }) => {
+            if (truth and op == RawOp.and_op) or (not truth and op == RawOp.or_op) {
+                branch_domains(state, left, truth, depth + 1u32)!;
+                branch_domains(state, right, truth, depth + 1u32)!;
+            }
+        },
+        .reflection(.query { op: .type_kind, selector, operand }) => {
+            let subject? = compared_type(state, operand) else { return; }
+            let axis = selector.as(u32) + 16u32;
+            if truth and axis == type_members.PRODUCT {
+                state.tuple_domains.push(subject);
+            }
+            if state.observing_inline.* {
+                state.shape_tests.push(shape_guards.Test { subject: subject, axis: axis, positive: truth });
+            }
+        },
+        _ => {},
+    }
+}
+
 fn check_branch(
     state: *Expressions<fc, OwnerPhase>,
     condition: ExprId,
@@ -1183,28 +1216,20 @@ fn check_branch(
         return check_trait_branch(state, subject, iface, arguments, item, want);
     }
 
-    if view is .reflection(.query { op, selector, operand }) do {
-        if truth and op == RawOp.type_kind and selector.as(u32) + 16u32 == type_members.PRODUCT {
-            let t? = compared_type(state, operand) else { return state.check(item, want); }
-            let depth = state.tuple_domains.len();
-            state.tuple_domains.push(t);
-
-            let branch = state.check(item, want);
-            state.tuple_domains.truncate(depth);
-            return branch;
-        }
-        if state.observing_inline.* and op == RawOp.type_kind {
-            let subject? = compared_type(state, operand) else { return state.check(item, want); }
-            let depth = state.shape_tests.len();
-            state
-                .shape_tests
-                .push(
-                    shape_guards.Test { subject: subject, axis: selector.as(u32) + 16u32, positive: truth },
-                );
-            let branch = state.check(item, want);
-            state.shape_tests.truncate(depth);
-            return branch;
-        }
+    let products = state.tuple_domains.len();
+    let tests_before = state.shape_tests.len();
+    branch_domains(state, condition, truth, 0u32)! {
+        err => {
+            state.tuple_domains.truncate(products);
+            state.shape_tests.truncate(tests_before);
+            return error err;
+        },
+    }
+    if state.tuple_domains.len() != products or state.shape_tests.len() != tests_before {
+        let branch = state.check(item, want);
+        state.tuple_domains.truncate(products);
+        state.shape_tests.truncate(tests_before);
+        return branch;
     }
 
     if state.predicate_comparison(condition) is comparison? do {

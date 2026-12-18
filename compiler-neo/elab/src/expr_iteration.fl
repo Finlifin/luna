@@ -961,3 +961,22 @@ test deferred_iteration_requires_the_producers_own_result_fact {
         );
     std.panic.assert(bad matches error ElabErr.InvalidType);
 }
+
+test tuple_domain_follows_only_required_operands_of_a_boolean_guard {
+    let both =
+        "fn visit(v:S, comptime flag:bool) where S { inline if Type.predicates.is_tuple(S) and flag "
+        "{ inline for x in v'tuple_enumerate {} } }";
+    let neither =
+        "fn visit(v:S, comptime flag:bool) where S { inline if not Type.predicates.is_tuple(S) or flag {} "
+        "else { inline for x in v'tuple_enumerate {} } }";
+    let either =
+        "fn visit(v:S, comptime flag:bool) where S { inline if Type.predicates.is_tuple(S) or flag "
+        "{ inline for x in v'tuple_enumerate {} } }";
+    let outside =
+        "fn visit(v:S, comptime flag:bool) where S { inline if Type.predicates.is_tuple(S) and flag {} "
+        "inline for x in v'tuple_enumerate {} }";
+    let _ = loop_source(both).unwrap();
+    let _ = loop_source(neither).unwrap();
+    std.panic.assert(loop_source(either) matches error ElabErr.InvalidType);
+    std.panic.assert(loop_source(outside) matches error ElabErr.InvalidType);
+}
