@@ -6,7 +6,7 @@
 -}
 use body.BodyIr;
 use body_ids.RawPatOp;
-use luna_base.{DeclId, ExtraSlice, SymId}
+use luna_base.{DeclId, ExtraSlice}
 use luna_pool.TermId;
 use std.mem.Allocator;
 use std.prelude.*;
@@ -35,7 +35,7 @@ impl Projection {
             self.has_decl() => DeclId.new(self.owner).is_some() and (self.op == RawPatOp.VARIANT or self.tag == 0u32),
             self.op == RawPatOp.THEN => self.owner.as(usize) < expressions and self.tag == 0u32 and self.field == 0u32,
             self.owner != 0u32 => false,
-            self.op == RawPatOp.ANON_RECORD => self.tag == 0u32 and SymId.new(self.field).is_some(),
+            self.op == RawPatOp.ANON_RECORD => self.tag == 0u32,
             self.op == RawPatOp.OPTIONAL_PRESENT => self.tag == 1u32 and self.field == 0u32,
             self.op == RawPatOp.ERROR_RESULT => self.field == 0u32 and (self.tag == u32.MAX or TermId.from_raw(self.tag).is_some()),
             self.op == RawPatOp.TYPE_TUPLE or self.op == RawPatOp.TUPLE => self.tag == 0u32,

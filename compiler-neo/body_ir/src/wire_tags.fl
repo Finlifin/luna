@@ -139,7 +139,6 @@ impl:wire_tags BodyIr<.A = A, .allocator = alloc> where A :- Allocator, quote al
             let count = data'bitvec[0..32].as(usize);
             when {
                 op == RawPatOp.CODE_EVIDENCE => series(pat, start + 1usize, count, 3usize, .ty)!,
-                op == RawPatOp.ANON_RECORD => series(pat, start, count, 2usize, .symbol)!,
                 else => {},
             }
         }
@@ -156,7 +155,6 @@ impl:wire_tags BodyIr<.A = A, .allocator = alloc> where A :- Allocator, quote al
                 when {
                     step.has_decl() => mark(tags, pos + 2usize, .decl)!,
                     step.op == RawPatOp.ERROR_RESULT => mark(tags, pos + 3usize, .term)!,
-                    step.op == RawPatOp.ANON_RECORD => mark(tags, pos + 4usize, .symbol)!,
                     else => {},
                 }
                 offset += step.width();
@@ -169,4 +167,22 @@ impl:wire_tags BodyIr<.A = A, .allocator = alloc> where A :- Allocator, quote al
         }
         storage
     }
+}
+
+test anonymous_pattern_fields_and_decision_paths_are_ordinals {
+    var b = builder.BodyIrBuilder<>.new(tests.owner());
+    let lit = b.push_pattern(RawPatOp.LIT_INLINE, builder.pack_sub(0u8, 1u32));
+    let fields = [lit];
+    let record = b.record_pattern(null, fields.as_slice()).unwrap();
+    let yes = b.push_expr(body_ids.RawOp.LIT_I64, 1u64, tests.num());
+    let arms = [match_plan.MatchArm { pattern: record, body: yes }];
+    let index = b.compile_match(tests.num(), arms.as_slice()).unwrap();
+    let root = b.body.plan_of(index).unwrap().root_decision;
+    let path = b.body.decisions.get(root.as(usize)).unwrap().path;
+    std.panic.assert_eq(b.body.projection(path, 0usize).unwrap().field, 0u32);
+    let tags = b.body.extra_tags()! {
+        _ => std.panic.panic("could not classify extra words"),
+    }
+    std.panic.assert(tags.get(path.start_usize() + 4usize) == Word.raw);
+    std.panic.assert(tags.get(b.body.extra.len()) == Word.raw);
 }
