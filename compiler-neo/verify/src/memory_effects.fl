@@ -546,6 +546,44 @@ impl Analysis {
         out
     }
 
+    -- A callee that returns &p.* borrows the value stored at p. For
+    -- an actual local address, use its current dataflow origins just
+    -- like a load. A field or cell address alone is still stack storage.
+    fn return_path(*self, graph: *DependencyGraph, id: ExprId, path: Place, fuel: u32) -> !VerifyErr void {
+        if path.root == .stack and path.indirect != 0u32 {
+            return error VerifyErr.MemoryBudgetExceeded(id) while fuel == 0u32;
+            let local = LocalIdx.new(path.ordinal).ok_or(VerifyErr.CfgMalformed)!;
+            let body = self.body.*;
+            let meta = body.locals_slice().get(local.index()).ok_or(VerifyErr.CfgMalformed)!;
+            var suffix = path.depth;
+            while suffix > 0u32 {
+                suffix -= 1u32;
+                continue while builtin.math.bit_and(path.indirect.wrapping_shr(suffix), 1u32) == 0u32;
+
+                -- A cell projection describes the slot itself.
+                break while builtin.math.bit_and(path.path.wrapping_shr(suffix * 8u32), 255u32) != 0u32;
+
+                let sources = graph.origins(.local(local), id)!;
+                if sources.is_empty() {
+                    -- An opaque descriptor can carry a dependency even
+                    -- when its representation has only scalar fields.
+                    if meta.is_param or meta.is_env_param {
+                        let formal = Place.local(body, local)!;
+                        graph.depend(.register(id), path.tail(suffix, formal, id)!);
+                        return;
+                    }
+                    break;
+                }
+                for j in 0usize..sources.len() {
+                    let base = sources.get(j).unwrap();
+                    self.return_path(graph, id, path.tail(suffix, base, id)!, fuel - 1u32)!;
+                }
+                return;
+            }
+        }
+        graph.depend(.register(id), path);
+    }
+
     fn relocate(
         *self,
         graph: *DependencyGraph,
@@ -568,7 +606,7 @@ impl Analysis {
         for i in 0usize..from.len() {
             let p = from.get(i).unwrap();
             if f.action == .returned {
-                graph.depend(.register(id), p);
+                self.return_path(graph, id, p, 4u32)!;
                 continue;
             }
 

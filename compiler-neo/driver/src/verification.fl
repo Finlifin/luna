@@ -282,3 +282,22 @@ test opaque_calls_relocate_only_the_declared_return_paths {
             "pub fn forward(a:*u32,b:*u32) -> &b *u32 { pick(b,a) }",
         );
 }
+
+test dereferencing_local_call_arguments_tracks_stored_origins {
+    negative_tests
+        .repair(
+            7306u16,
+            "pub fn get(s:**u32) -> &s.* *u32 { s.* } "
+            "pub fn f(p:*u32) -> &p *u32 { var x = 42u32; let q = x.ref; get(q.ref) }",
+            "pub fn get(s:**u32) -> &s.* *u32 { s.* } "
+            "pub fn f(p:*u32) -> &p *u32 { let q = p; get(q.ref) }",
+        );
+    negative_tests
+        .repair(
+            7304u16,
+            "pub fn get(s:***u32) -> &s.*.* *u32 { s.*.* } "
+            "pub fn f(p:**u32) -> *u32 { let q = p; get(q.ref) }",
+            "pub fn get(s:***u32) -> &s.*.* *u32 { s.*.* } "
+            "pub fn f(p:**u32) -> &p.* *u32 { let q = p; get(q.ref) }",
+        );
+}

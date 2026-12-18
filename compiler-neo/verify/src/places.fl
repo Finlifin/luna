@@ -123,6 +123,16 @@ impl Place {
         builtin.math.bit_and(self.indirect, suffix) != 0u32
     }
 
+    -- Replace the consumed prefix with the origin of a loaded value.
+    fn tail(self, count: u32, base: Self, id: ExprId) -> !VerifyErr Self {
+        return error VerifyErr.MemoryBudgetExceeded(id) while count >= self.depth or count >= 4u32;
+        var rest = self;
+        rest.depth = count;
+        rest.path = builtin.math.bit_and(self.path, 1u32.wrapping_shl(count * 8u32) - 1u32);
+        rest.indirect = builtin.math.bit_and(self.indirect, 1u32.wrapping_shl(count) - 1u32);
+        rest.rebase(base, id)
+    }
+
     fn rebase(self, base: Self, id: ExprId) -> !VerifyErr Self {
         let depth = base.depth + self.depth;
         return error VerifyErr.MemoryBudgetExceeded(id) while depth > 4u32;
