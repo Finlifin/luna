@@ -1424,6 +1424,34 @@ test trusted_runtime_uses_the_sysroot_range_without_builtin_prelude_identity {
     std.panic.assert(program(source, code.ref, .attrs_protocols = true) matches error ElabErr.InvalidCall);
 }
 
+test representation_byte_checks_pointer_index_and_fixed_output {
+    var code = 0u16;
+    let prefix =
+        "pub const mark = { __flurry_intrinsic_enum: true } ^attrs.mark enum Memory { representation_byte, } ";
+    let ok =
+        std
+            .fmt
+            .format(
+                "{}{}",
+                prefix,
+                "fn read(p:*T,i:usize) -> bool where T { unsafe { Memory.representation_byte'intrinsic(p,i) } != 0u8 }",
+            );
+    let checked =
+        program(ok.as_str(), code.ref, .standard_runtime = true, .attrs_protocols = true).unwrap();
+    std.panic.assert(contains(checked.ref, RawOp.intrinsic_op));
+    let wrong =
+        [
+            "fn read(p:u32) -> u8 { unsafe { Memory.representation_byte'intrinsic(p,0usize) } }",
+            "fn read(p:*u32) -> u8 { unsafe { Memory.representation_byte'intrinsic(p,true) } }",
+            "fn read(p:*u32) -> u32 { unsafe { Memory.representation_byte'intrinsic(p,0usize).as(u32) } }",
+        ];
+    for i in 0usize..wrong.len() {
+        let text = std.fmt.format("{}{}", prefix, wrong[i].*);
+        let bad = program(text.as_str(), code.ref, .standard_runtime = true, .attrs_protocols = true);
+        std.panic.assert(bad matches error ElabErr.TypeMismatch);
+    }
+}
+
 test unit_literal_is_void_before_success_injection {
     var code = 0u16;
     let plain = program("fn done() -> void { () }", code.ref).unwrap();

@@ -74,7 +74,19 @@ impl:intrinsic_calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
 
         var args = Vec<ExprId>.new();
         for i in 1usize..end {
-            args.push(self.check(self.child(n, i)!, null)!);
+            let index = op == IntrinsicOperation.mem_representation_byte and i == 2usize;
+            let expected: ?TypeRef = if index { ty(TermId.ty_usize) } else { null }
+            args.push(self.check(self.child(n, i)!, expected)!);
+        }
+
+        -- The representation of a byte is fixed even when the source
+        -- omits an explicit output type. The pointee need not be Copy.
+        if op == IntrinsicOperation.mem_representation_byte {
+            let base = self.value_type(args.get(0usize).unwrap());
+            return error ElabErr.TypeMismatch while fc.pool.tag_of(base.core) != RawTermTag.pointer
+                or self.value_type(args.get(1usize).unwrap()) != ty(TermId.ty_usize)
+                or (view.output.is_some() and out != ty(TermId.ty_u8));
+            out = ty(TermId.ty_u8);
         }
         self.intrinsic_packet(n, decl, ordinal, op, args.as_slice(), out)
     }
