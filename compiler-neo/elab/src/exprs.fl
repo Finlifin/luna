@@ -232,7 +232,12 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         self.emit(n, RawOp.TYPE_VALUE, term.raw_u32().as(u64), ty(TermId.TY_TYPE))
     }
 
-    fn check(*self, id: HirNodeId, want: ?TypeRef) -> !ElabErr ExprId {
+    fn check(*self, id: HirNodeId, expected: ?TypeRef) -> !ElabErr ExprId {
+        -- Any supplies no concrete context for a comptime literal or call.
+        -- Keep the synthesized carrier and its evidence. A later use still
+        -- has to satisfy its own expected type.
+        let wildcard = expected == ty(TermId.TY_ANY) and self.phase() == .comptime_phase;
+        let want: ?TypeRef = if wildcard { null } else { expected }
         self.site.* = id;
         self.unit.*.budgets.spend(1u64)!;
         return error ElabErr.BudgetExhausted while self.depth.* >= 256usize;

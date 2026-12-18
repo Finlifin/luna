@@ -209,3 +209,16 @@ test refined_domain_preserves_the_requirement_and_proves_each_call {
     let mismatch = "pub typealias Any = .Any'builtin; fn accept(v: refines {Type.predicates.is_integer(Itself)} Any) {} fn run(v:bool) {accept(v)}";
     std.panic.assert(expr_tests.program(mismatch, code.ref, .builtin_protocols = true) matches error ElabErr.TypeMismatch);
 }
+
+test comptime_any_preserves_the_actual_value_without_creating_type_equality {
+    var code = 0u16;
+    let accepted = "pub typealias Any = .Any'builtin; struct Payload {} comptime fn read(x:Payload) -> Any { x }";
+    let body = expr_tests.program(accepted, code.ref, .builtin_protocols = true).unwrap();
+    let input = body.locals_slice()[0usize].ty.*;
+    std.panic.assert(input.core != TermId.TY_ANY);
+    std.panic.assert_eq(body.ty_of(body.root.unwrap()).unwrap(), input);
+    let argument = "pub typealias Any = .Any'builtin; comptime fn take(x:Any) {} comptime fn run() { take(42) }";
+    let _ = expr_tests.program(argument, code.ref, .builtin_protocols = true).unwrap();
+    let invalid = "pub typealias Any = .Any'builtin; comptime fn bad(x:Any) -> bool { x }";
+    std.panic.assert(expr_tests.program(invalid, code.ref, .builtin_protocols = true) matches error ElabErr.TypeMismatch);
+}
