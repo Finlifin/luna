@@ -1,0 +1,18 @@
+^attrs.layout.base_type(u8)
+^attrs.layout.discrete_tag
+pub enum Color {
+    green: 0b0 (x: BitVec<7>),
+    red: 0b1 (x: BitVec<7>),
+}
+
+pure comptime fn word() -> u8 {
+    let c = 170u8.as(Color);
+    c match {
+        .green { x } => 1u8,
+        .red { x } => x.as(u8),
+    }
+}
+
+pub fn main() -> i32 {
+    word().as(i32)
+}
