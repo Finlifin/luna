@@ -123,8 +123,7 @@ impl:staged Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         }
         let frozen? = fc.decls.body(proof.owner) else { return error ElabErr.InvalidDeclaration; }
         let src = frozen.view();
-        var remap = Remap { source: src, dest: dest, plan: plan.ref, span: n.span, cache: Vec<?ExprId>.new() }
-        remap.locals()!;
+        var remap = Remap { source: src, witness: proof.ref, dest: dest, plan: plan.ref, span: n.span, cache: Vec<?ExprId>.new() }
         for i in 0usize..src.expr_count() {
             remap.cache.push(null);
         }
@@ -140,8 +139,7 @@ impl:staged Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         }
         let frozen? = fc.decls.body(w.owner.*) else { return error ElabErr.InvalidDeclaration; }
         let src = frozen.view();
-        var remap = Remap { source: src, dest: dest, plan: plan.ref, span: n.span, cache: Vec<?ExprId>.new() }
-        remap.locals()!;
+        var remap = Remap { source: src, witness: w, dest: dest, plan: plan.ref, span: n.span, cache: Vec<?ExprId>.new() }
         for i in 0usize..src.expr_count() {
             remap.cache.push(null);
         }
@@ -153,32 +151,43 @@ impl:staged Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
 
 struct Remap {
     source: *BodyIr<>,
+    witness: *CodeWitness,
     dest: *BodyIrBuilder<>,
     plan: *SplicePlan,
     span: ItemRelSpan,
     cache: Vec<?ExprId>,
+    renamed: Vec<?LocalIdx> = Vec<?LocalIdx>.new(),
     depth: usize = 0usize,
 }
 
 impl Remap {
-    fn locals(*self) -> !ElabErr void {
-        let total = self.source.*.locals_slice().len();
-        for i in 0usize..total {
-            var meta = self.source.*.locals_slice()[i].*;
-            meta.is_param = false;
-            meta.is_env_param = false;
-            let _ = self.dest.*.push_local(meta)! {
-                _ => return error ElabErr.InvalidDeclaration,
-            }
-        }
-    }
-
+    -- Only declarations in the reachable fragment become runtime
+    -- locals. Generator parameters and its other comptime state stay out
+    -- of the receiving body's layout and resource obligations.
     fn local(*self, raw: u32) -> !ElabErr u32 {
         let idx = LocalIdx.new(raw).ok_or(ElabErr.InvalidExpression)!;
         let moved = self.plan.*.translate(idx)! {
             _ => return error ElabErr.InvalidExpression,
         }
-        moved.raw_u32()
+        return moved.raw_u32() while moved.raw_u32() < self.plan.*.base.*;
+        if idx.index() < self.renamed.len() {
+            if self.renamed.get(idx.index()).unwrap() is previous? do {
+                return previous.raw_u32();
+            }
+        }
+        let meta = self.source.*.locals_slice().get(idx.index()).ok_or(ElabErr.InvalidExpression)!;
+        let frozen = self.witness.*.snapshot(idx, meta.ty)! {
+            _ => return error ElabErr.TypeMismatch,
+        }
+        return error ElabErr.InvalidExpression while frozen.is_some() or meta.is_param or meta.is_env_param;
+        let dest = self.dest.*.push_local(meta)! {
+            _ => return error ElabErr.InvalidDeclaration,
+        }
+        while self.renamed.len() <= idx.index() {
+            self.renamed.push(null);
+        }
+        self.renamed.set(idx.index(), dest);
+        dest.raw_u32()
     }
 
     fn extra(*self, i: usize) -> !ElabErr u32 {
@@ -239,7 +248,15 @@ impl Remap {
                     .absent => 0u64,
                     .pending { flags: _, spelling: _ } => return error ElabErr.InvalidExpression,
                 },
-            .local_read(slot) => self.local(slot.raw_u32())!.as(u64),
+            .local_read(slot) => {
+                let snapshot = self.witness.*.snapshot(slot, t)! {
+                    _ => return error ElabErr.TypeMismatch,
+                }
+                if snapshot is term? do {
+                    return self.dest.*.push_expr(RawOp.COMPTIME_VALUE, term.raw_u32().as(u64), t, .span = self.span.*);
+                }
+                self.local(slot.raw_u32())!.as(u64)
+            },
             .spec_op(.condition_check { role, condition }) => pack_sub(role.code(), self.moved(condition)!),
             .local_write(
                 change,

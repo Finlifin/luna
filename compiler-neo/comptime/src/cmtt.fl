@@ -1,7 +1,8 @@
 {-
     A quote is evaluated as syntax. It never reads or executes the fragment.
     Its witness names a frozen owner's expression or pattern and carries
-    checked ports. No VM register, reference or arena index leaves eval_code.
+    checked ports and immutable snapshots of generator data. No VM register,
+    reference or arena index leaves eval_code.
 -}
 use arena.ArenaObjKind;
 use bytecode.Inst;
@@ -23,6 +24,14 @@ pub struct CodePort {
 
 derive Clone, Copy, Eq, Debug for CodePort;
 
+struct Snapshot {
+    local: LocalIdx,
+    ty: TermId,
+    value: TermId,
+}
+
+derive Copy, Clone for Snapshot;
+
 pub struct CodeWitness {
     pub owner: DeclId,
     pub root: u32,
@@ -31,6 +40,7 @@ pub struct CodeWitness {
     pub result: TermId,
     pub ports: Vec<CodePort>,
     local_count: usize,
+    snapshots: Vec<Snapshot>,
 }
 
 pub struct SplicePlan {
@@ -46,6 +56,16 @@ impl SplicePlan {
 }
 
 impl CodeWitness {
+    pub fn snapshot(*self, slot: LocalIdx, ty: TypeRef) -> !ComptimeErr ?TermId {
+        for i in 0usize..self.snapshots.len() {
+            let entry = self.snapshots.get(i).unwrap();
+            continue while entry.local != slot;
+            return error ComptimeErr.InvalidQuote while ty.has_runtime_env() or ty.core != entry.ty;
+            return entry.value;
+        }
+        null
+    }
+
     fn find(*self, name: SymId) -> ?CodePort {
         for j in 0usize..self.ports.len() {
             let p = self.ports.get(j).unwrap();
@@ -125,15 +145,26 @@ impl:code Vm {
         let result? = TermId.from_raw(pool.extra_word(ty, 0usize).unwrap()) else { return error ComptimeErr.InvalidQuote; }
         let owner? = DeclId.new(self.arena.data.get(row.words).unwrap()) else { return error ComptimeErr.InvalidQuote; }
         let locals = self.arena.data.get(row.words + 1usize).unwrap().as(usize);
+        return error ComptimeErr.InvalidQuote while row.width < 5usize or (row.width - 5usize) % 4usize != 0usize;
+        let exposed = pool.extra_word(ty, 1usize).ok_or(ComptimeErr.InvalidQuote)!.as(usize);
+        return error ComptimeErr.InvalidQuote while exposed > (row.width - 5usize) / 4usize;
         var ports = Vec<CodePort>.new();
+        var snapshots = Vec<Snapshot>.new();
         for j in 0usize..(row.width - 5usize) / 4usize {
             let at = row.words + 5usize + j * 4usize;
             let name? = SymId.new(self.arena.data.get(at).unwrap()) else { return error ComptimeErr.InvalidQuote; }
             let local? = LocalIdx.new(self.arena.data.get(at + 1usize).unwrap()) else { return error ComptimeErr.InvalidQuote; }
             let core? = TermId.from_raw(self.arena.data.get(at + 2usize).unwrap()) else { return error ComptimeErr.InvalidQuote; }
-            let env? = RuntimeEnvId.new(self.arena.data.get(at + 3usize).unwrap()) else { return error ComptimeErr.InvalidQuote; }
+            let last = self.arena.data.get(at + 3usize).unwrap();
             return error ComptimeErr.InvalidQuote while local.index() >= locals;
-            ports.push(CodePort { name: name, local: local, ty: TypeRef { core: core, env: env } });
+            if j < exposed {
+                let env = RuntimeEnvId.new(last).ok_or(ComptimeErr.InvalidQuote)!;
+                ports.push(CodePort { name: name, local: local, ty: TypeRef { core: core, env: env } });
+            } else {
+                let term = TermId.from_raw(last).ok_or(ComptimeErr.InvalidQuote)!;
+                return error ComptimeErr.InvalidQuote while name != SymId.EMPTY or not pool.contains(term);
+                snapshots.push(Snapshot { local: local, ty: core, value: term });
+            }
         }
         CodeWitness {
             owner: owner,
@@ -143,6 +174,7 @@ impl:code Vm {
             result: result,
             ports: ports,
             local_count: locals,
+            snapshots: snapshots,
         }
     }
 
@@ -170,7 +202,8 @@ impl:code Vm {
         }
         let pattern = pool.tag_of(ty) == RawTermTag.CODE_PATTERN;
         return error ComptimeErr.InvalidQuote while not pattern and pool.tag_of(ty) != RawTermTag.CONTEXTUAL_CODE;
-        return error ComptimeErr.InvalidQuote while pool.extra_word(ty, 1usize) != count.as(u32);
+        let exposed = pool.extra_word(ty, 1usize).ok_or(ComptimeErr.InvalidQuote)!.as(usize);
+        return error ComptimeErr.InvalidQuote while exposed > count or ((not quoted or pattern) and exposed != count);
         if quoted {
             return error ComptimeErr.InvalidQuote while pattern and root >= tail[3usize].*;
             return error ComptimeErr.InvalidQuote while not pattern and (root >= tail[2usize].* or pool.extra_word(ty, 0usize) != tail[4usize].*);
@@ -180,20 +213,42 @@ impl:code Vm {
             let name = tail[at].*;
             let slot = tail[at + 1usize].*;
             return error ComptimeErr.InvalidQuote while slot >= tail[1usize].*;
-            if quoted {
+            if j >= exposed {
+                return error ComptimeErr.InvalidQuote while name != SymId.EMPTY.raw_u32() or tail[at + 3usize].* != RuntimeEnvId.EMPTY.raw_u32();
+            } else if quoted {
                 return error ComptimeErr.InvalidQuote while pool.extra_word(ty, 2usize + j * 2usize) != name
                     or pool.extra_word(ty, 3usize + j * 2usize) != tail[at + 2usize].*;
             }
             for k in 0usize..j {
-                return error ComptimeErr.InvalidQuote while name == tail[5usize + k * 4usize].*;
+                return error ComptimeErr.InvalidQuote while j < exposed and name == tail[5usize + k * 4usize].*;
                 return error ComptimeErr.InvalidQuote while quoted and slot == tail[6usize + k * 4usize].*;
             }
         }
+
+        -- The source fragment owns the slot identities. A splice checks
+        -- its substitution above, then forwards the same sealed witness.
+        return self.get(f, i.x) while not quoted;
         let v = self.arena.allocate(if pattern { ArenaObjKind.PATTERN } else { ArenaObjKind.CODE }, ty, root, 0usize, tail.len())!;
         let row = self.arena.row(v)!;
         self.arena.data[row.words].* = owner;
         for j in 1usize..tail.len() {
             self.arena.data[row.words + j].* = tail[j].*;
+        }
+
+        -- Capture rows keep the same fixed width as ports. Only the
+        -- unnamed suffix stores a frozen value instead of a runtime env.
+        for j in exposed..count {
+            let at = 5usize + j * 4usize;
+            let slot = f.base + tail[at + 1usize].*.as(usize);
+            let cell = self.slots.cells.get(slot).ok_or(ComptimeErr.InvalidQuote)!;
+            let declared = TermId.from_raw(tail[at + 2usize].*).ok_or(ComptimeErr.InvalidQuote)!;
+            let actual = self.specialize(f, declared)!;
+            return error ComptimeErr.InvalidQuote while cell.ty != actual or cell.frame_depth.as(u32) != self.depth.*;
+            self.check_phase(actual, actual)!;
+            let value = self.slots.read(slot)!;
+            let term = self.arena.freeze_to_term(pool, value, actual)!;
+            self.arena.data[row.words + at + 2usize].* = actual.raw_u32();
+            self.arena.data[row.words + at + 3usize].* = term.raw_u32();
         }
         ComptimeVal.from_code(v.arena_index().unwrap())
     }
@@ -266,5 +321,48 @@ fn read_code(pool: *SemanticPool<>, ir: *BodyIr<>, budget: VmBudget) -> !Comptim
     eval_code(pool, ir, args.as_slice(), cap.ref)# {
         comptime_host_observe(_req, _k) => error ComptimeErr.HostFailed,
         comptime_side_effect(_op) => error ComptimeErr.HostFailed,
+    }
+}
+
+test generator_snapshots_freeze_when_quoting_and_never_become_ports {
+    var pool = SemanticPool<>.new();
+    let ty = TypeRef.pure_core(TermId.TY_BOOL);
+    let words = [ty.core.raw_u32(), 0u32];
+    let code = TypeRef.pure_core(pool.intern(RawTermTag.CONTEXTUAL_CODE, 0u32, words.as_slice()));
+    for tier in 0usize..2usize {
+        var b = execution_tests.builder();
+        let local = luna_body_ir.LocalMeta { name: SymId.EMPTY, ty: ty, is_mutable: true, is_comptime: true, is_param: false, is_env_param: false }
+        let slot = b.push_local(local).unwrap();
+        let mut_code = luna_body_ir.LocalMeta {
+            name: SymId.EMPTY,
+            ty: code,
+            is_mutable: false,
+            is_comptime: true,
+            is_param: false,
+            is_env_param: false,
+        }
+        let saved = b.push_local(mut_code).unwrap();
+        let lit = b.push_expr(luna_body_ir.RawOp.LIT_BOOL, 1u64, ty);
+        let zero = b.push_expr(luna_body_ir.RawOp.LIT_BOOL, 0u64, ty);
+        let void = TypeRef.pure_core(TermId.TY_VOID);
+        let init = b.push_expr(luna_body_ir.RawOp.LET, luna_body_ir.pack2(slot.raw_u32(), lit.raw_u32()), void);
+        let read = b.local_read(slot).unwrap();
+        let bindings = [luna_body_ir.BodyOperand.word(1u32), .symbol(SymId.EMPTY), .local(slot)];
+        let expr = b.packet_expr(luna_body_ir.RawOp.QUOTE_EXPR, .expr(read), bindings.as_slice(), code).unwrap();
+        let save = b.push_expr(luna_body_ir.RawOp.LET, luna_body_ir.pack2(saved.raw_u32(), expr.raw_u32()), void);
+        let change = b.push_expr(luna_body_ir.RawOp.ASSIGN_LOCAL, luna_body_ir.pack2(slot.raw_u32(), zero.raw_u32()), void);
+        let result = b.local_read(saved).unwrap();
+        let statements = [init, save, change];
+        let root = b.block(statements.as_slice(), result, code).unwrap();
+        if tier == 1usize {
+            for _ in 0usize..65usize {
+                let _ = b.push_expr(luna_body_ir.RawOp.LIT_BOOL, 0u64, ty);
+            }
+        }
+        let ir = b.finish(root).unwrap();
+        let witness = read_code(pool.ref, ir.ref, VmBudget.default_budget()).unwrap();
+        std.panic.assert(witness.ports.is_empty());
+        std.panic.assert_eq(witness.snapshot(slot, ty).unwrap().unwrap(), TermId.VAL_TRUE);
+        std.panic.assert(witness.snapshot(slot, code) matches error ComptimeErr.InvalidQuote);
     }
 }

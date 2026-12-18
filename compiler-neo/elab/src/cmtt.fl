@@ -42,6 +42,14 @@ use luna_comptime.CodePort;
 use luna_fcu.Fcu;
 use luna_hir.HirNode;
 
+struct QuoteScope {
+    start: usize,
+    end: usize,
+    captures: usize,
+}
+
+derive Copy, Clone for QuoteScope;
+
 impl:code Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     fn runtime_port(*self, t: TermId) -> !ElabErr TypeRef {
         let k = fc.pool.tag_of(t);
@@ -80,14 +88,60 @@ impl:code Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         source
     }
 
+    -- Quoted runtime names and explicit ports shadow completed generator
+    -- data. A snapshot is read-only, so it never enters the place lookup
+    -- or the set of ports supplied by a later splice.
+    fn quote_snapshot(*self, name: SymId, n: HirNode) -> !ElabErr ?ExprId {
+        let scope? = self.quote_scope.* else { return null; }
+        return null while self.scope_start.* != scope.end or name == SymId.EMPTY;
+        inline if OwnerPhase != exprs.ComptimeOwner {
+            return null;
+        }
+        let unit = self.unit.*;
+        var i = scope.end;
+        while i > scope.start {
+            i -= 1usize;
+            let slot = unit.slots.get(i).unwrap();
+            let meta = unit.body.body.locals_slice()[slot.index()].*;
+            continue while name != meta.name;
+            return error ElabErr.InvalidType while meta.ty.has_runtime_env() or meta.is_env_param;
+            let _ = self.runtime_port(meta.ty.core)!;
+            var captured = false;
+            for j in scope.captures..self.quote_captures.len() {
+                captured = captured or self.quote_captures.get(j) == slot;
+            }
+            if not captured {
+                self.quote_captures.push(slot);
+            }
+            return unit.body.local_read(slot, .span = n.span)! {
+                _ => return error ElabErr.InvalidExpression,
+            }
+        }
+        null
+    }
+
     fn quote_code(*self, n: HirNode, pattern: bool, want: ?TypeRef) -> !ElabErr ExprId {
         return error ElabErr.InvalidExpression while self.phase() != .comptime_phase;
-        let tag = if pattern { RawTermTag.CODE_PATTERN } else { RawTermTag.CONTEXTUAL_CODE }
-        let mark = self.unit.*.slots.len();
-        let base = self.scope_start.*;
-        let outer_holes = self.holes.*;
-        self.scope_start.* = mark;
+        let outer = self.quote_scope.*;
+        let holes = self.holes.*;
+        let stage = self.staging.*;
+        let scope = QuoteScope { start: self.scope_start.*, end: self.unit.*.slots.len(), captures: self.quote_captures.len() }
+        self.quote_scope.* = scope;
+        self.scope_start.* = scope.end;
         self.holes.* = 0u8;
+        self.staging.* = false;
+        let result = self.quote_fragment(n, pattern, want, scope);
+        self.quote_scope.* = outer;
+        self.staging.* = stage;
+        self.holes.* = holes;
+        self.scope_start.* = scope.start;
+        self.unit.*.slots.truncate(scope.end);
+        self.quote_captures.truncate(scope.captures);
+        result
+    }
+
+    fn quote_fragment(*self, n: HirNode, pattern: bool, want: ?TypeRef, scope: QuoteScope) -> !ElabErr ExprId {
+        let tag = if pattern { RawTermTag.CODE_PATTERN } else { RawTermTag.CONTEXTUAL_CODE }
         let source = self.child(n, n.children.len_usize() - 1usize)!;
         var words = Vec<BodyOperand>.new();
         var target: ?TypeRef = null;
@@ -134,9 +188,14 @@ impl:code Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             }
             BodyOperand.expr(value)
         }
-        self.holes.* = outer_holes;
-        self.scope_start.* = base;
-        self.unit.*.slots.truncate(mark);
+
+        -- The code type gives the public port count. Trailing unnamed
+        -- bindings describe locals to freeze when constructing this quote.
+        for j in scope.captures..self.quote_captures.len() {
+            words.push(.symbol(SymId.EMPTY));
+            words.push(.local(self.quote_captures.get(j).unwrap()));
+        }
+        words.set(0usize, .word(((words.len() - 1usize) / 2usize).as(u32)));
         self.packet(n, RawOp.QUOTE_EXPR, head, words.as_slice(), context.unwrap())
     }
 
@@ -216,4 +275,34 @@ impl:code Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             _ => return error ElabErr.InvalidExpression,
         }
     }
+}
+
+test quoted_generator_data_is_frozen_and_runtime_ports_take_precedence {
+    var code = 0u16;
+    let captured =
+        expr_tests
+            .program(
+                "comptime fn emit(seed:bool) -> <|-bool> { let value = not seed; '(value) } fn run(value:bool) -> bool { ~<emit(false)> }",
+                code.ref,
+            )
+            .unwrap();
+    std.panic.assert(not expr_tests.contains(captured.ref, RawOp.SPLICE_EXPR));
+    std.panic.assert(not expr_tests.contains(captured.ref, RawOp.LOCAL));
+    std.panic.assert_eq(captured.locals_slice().len(), 1usize);
+    var constants = 0usize;
+    for i in 0usize..captured.expr_count() {
+        let expr = ExprId.new(i.as(u32)).unwrap();
+        let view = luna_body_ir.BodyExprView<.body = captured.ref> { id: expr }
+        let .constant(.comptime_value(v)) = view else { continue; }
+        std.panic.assert_eq(v.core, TermId.VAL_TRUE);
+        constants += 1usize;
+    }
+    std.panic.assert_eq(constants, 1usize);
+    let shadowed =
+        expr_tests.program("comptime fn emit(n:u32) -> <n:u32 |- u32> { '(n) } fn run(x:u32) -> u32 { ~[n = x]<emit(3u32)> }", code.ref).unwrap();
+    std.panic.assert(expr_tests.contains(shadowed.ref, RawOp.LOCAL));
+    std.panic.assert(not expr_tests.contains(shadowed.ref, RawOp.COMPTIME_VALUE));
+    std.panic.assert_eq(shadowed.locals_slice().len(), 1usize);
+    let absent = expr_tests.program("comptime fn emit() -> <|-bool> { '(unbound) }", code.ref);
+    std.panic.assert(absent matches error ElabErr.UnknownName);
 }

@@ -61,6 +61,7 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
 
     fn phase(*self) -> StagePhase {
         return .comptime_phase while self.staging.*;
+        return .runtime_phase while self.quote_scope.*.is_some();
         inline when {
             OwnerPhase == exprs.ComptimeOwner => .comptime_phase,
             else => .runtime_phase,
