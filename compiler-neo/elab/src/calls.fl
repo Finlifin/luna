@@ -868,7 +868,12 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         if collector is call? do {
             return self.collect_arguments(n, call, product);
         }
-        self.coerce(n, product, target_type)
+
+        -- The product domain constrains the individual arguments. Each
+        -- field has already been coerced or proved above. Requiring the
+        -- packed carrier itself to equal the constraint would erase
+        -- the actual field type (and its runtime origins) for refinements.
+        product
     }
 
     fn instance_callee(

@@ -101,3 +101,18 @@ test string_dependent_empty_product_needs_no_user_collector {
     std.panic.assert(contains(body.ref, RawOp.tuple));
     std.panic.assert(body.witnesses_slice().is_empty());
 }
+
+test refined_variadic_fields_are_checked_before_packing_their_actual_types {
+    var code = 0u16;
+    let defs =
+        "pub typealias Any = .Any'builtin; struct List where T {} pub const Tuple: pure comptime fn<...Es: List<Type>> -> Type = "
+        ".Tuple'builtin; trait Show {} impl Show for str {} "
+        "pure comptime fn Domain(s:str) -> Type { Tuple<refines { Itself :- Show } Any> } "
+        "fn take(idx:u32, comptime s:str, ...args:defer Domain(s)) {} ";
+    let good =
+        std.fmt.format("{}{}", defs, "fn run(msg:str) { take(1,\"a\",msg); take(2,\"b\",...(msg,)); }");
+    let bad = std.fmt.format("{}{}", defs, "fn run(flag:bool) { take(1,\"a\",flag); }");
+    let body = program(good.as_str(), code.ref, .builtin_protocols = true).unwrap();
+    std.panic.assert(contains(body.ref, RawOp.tuple));
+    std.panic.assert(program(bad.as_str(), code.ref, .builtin_protocols = true).is_err());
+}
