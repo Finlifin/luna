@@ -15,6 +15,7 @@ struct Step {
     captures: ExtraSlice = ExtraSlice.EMPTY,
     other: u32 = u32.MAX,
     update: ?bitvec.Target = null,
+    failure: u32 = u32.MAX,
 }
 
 derive Clone, Copy for Step;
@@ -160,6 +161,11 @@ fn lower(b: *BodyIr<.A = A, .allocator = a>, id: ExprId) -> !ComptimeErr Step wh
                 .bind { local, value } or .assign { local, value } => {
                     i.x = local.raw_u32();
                     i.y = value.raw_u32();
+                },
+                .pattern { pattern, value, guard, otherwise } => {
+                    i.x = value.raw_u32();
+                    i.y = pattern.raw_u32();
+                    return Step { instruction: i, other: register(guard), failure: register(otherwise) }
                 },
                 .place { local, fields, value } => {
                     i.x = value.raw_u32();

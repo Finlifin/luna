@@ -1,0 +1,170 @@
+{-
+    A let pattern has no match arm or result expression. Test and bind
+    paths with the same VM instructions used by the decision DAG. The
+    direct tier stops at the first failed probe. The bytecode tier
+    patches each failure to the next alternative or the shared else.
+-}
+use bytecode.{FAIL, FALSE_JUMP, Inst, JUMP, MATCH_BIND, MATCH_TEST}
+use engine.{ComptimeErr, comptime_host_observe, comptime_side_effect}
+use luna_body_ir.{PatId, RawPatOp}
+use std.mem.Allocator;
+use std.prelude.*;
+use tier0.Walk;
+
+impl:binding Walk<A, a> where A :- Allocator, quote a: lift *A {
+    fn accept(*self, reg: u32, failures: *Vec<u32>) -> !ComptimeErr bool {
+        return false while self.flow.* != 0u8;
+        if self.vm.* is machine? do {
+            return machine.truth(self.frame.*, reg);
+        }
+        failures.push(self.jump(FALSE_JUMP, reg, 0u32)!);
+        true
+    }
+
+    fn resolve_jumps(*self, jumps: *Vec<u32>) -> !ComptimeErr void {
+        while jumps.pop() is pos? do {
+            self.patch(pos)!;
+        }
+    }
+
+    fn destructure(*self, i: Inst, guard: u32, otherwise: u32) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr void {
+        self.visit(i.x)#!;
+        return while self.flow.* != 0u8;
+        var path = Vec<u32>.new();
+        var failures = Vec<u32>.new();
+        let root = PatId.new(i.y).ok_or(ComptimeErr.InvalidBody)!;
+        var ok = self.try_binding(i, root, path.ref, failures.ref, 0u32)#!;
+        if ok and guard != u32.MAX {
+            self.visit(guard)#!;
+            ok = self.accept(guard, failures.ref)!;
+        }
+        return while self.flow.* != 0u8;
+        if self.vm.is_none() {
+            let exit = self.jump(JUMP, 0u32, 0u32)!;
+            self.resolve_jumps(failures.ref)!;
+            if otherwise == u32.MAX {
+                let _ = self.jump(FAIL, 0u32, 0u32)!;
+            } else {
+                self.visit(otherwise)#!;
+            }
+            self.patch(exit)!;
+        } else if not ok {
+            return error ComptimeErr.NonExhaustiveMatch while otherwise == u32.MAX;
+            self.visit(otherwise)#!;
+        }
+        self.copy(i.dst, u32.MAX)
+    }
+
+    fn inner(*self, parent: PatId, raw: u32) -> !ComptimeErr PatId {
+        return error ComptimeErr.InvalidBody while raw >= parent.raw_u32();
+        PatId.new(raw).ok_or(ComptimeErr.InvalidBody)
+    }
+
+    fn try_binding(
+        *self,
+        i: Inst,
+        id: PatId,
+        path: *Vec<u32>,
+        failures: *Vec<u32>,
+        depth: u32,
+    ) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr bool {
+        return error ComptimeErr.InvalidBody while depth > 256u32;
+        let b = self.body.*;
+        let op = b.pat_op(id).ok_or(ComptimeErr.InvalidBody)!;
+        let data = b.pat_data(id).ok_or(ComptimeErr.InvalidBody)!;
+        let lo = data'bitvec[0..32].as(u32);
+        let hi = data'bitvec[32..64].as(u32);
+        var at = hi.as(usize);
+        if op == RawPatOp.WILD or op == RawPatOp.UNIT {
+            return true;
+        }
+        if op == RawPatOp.OR {
+            return error ComptimeErr.InvalidBody while lo == 0u32;
+            var accepted = Vec<u32>.new();
+            var rejected = Vec<u32>.new();
+            for j in 0u32..lo {
+                let child = self.inner(id, self.body.*.pat_extra_slice().get(at + j.as(usize)).ok_or(ComptimeErr.InvalidBody)!)!;
+                let last = j == lo - 1u32;
+                let ok = self.try_binding(i, child, path, if last { failures } else { rejected.ref }, depth + 1u32)#!;
+                if self.vm.is_some() {
+                    return ok while ok or last or self.flow.* != 0u8;
+                } else if not last {
+                    accepted.push(self.jump(JUMP, 0u32, 0u32)!);
+                    self.resolve_jumps(rejected.ref)!;
+                }
+            }
+            self.resolve_jumps(accepted.ref)!;
+            return true;
+        }
+        if op == RawPatOp.GUARD or op == RawPatOp.THEN {
+            let success = self.try_binding(i, self.inner(id, lo)!, path, failures, depth + 1u32)#!;
+            return false while not success;
+            if op == RawPatOp.GUARD {
+                self.visit(hi)#!;
+                return self.accept(hi, failures);
+            }
+            let reg = self.body.*.pat_extra_slice().get(at).ok_or(ComptimeErr.InvalidBody)!;
+            let next = self.inner(id, self.body.*.pat_extra_slice().get(at + 1usize).ok_or(ComptimeErr.InvalidBody)!)!;
+            self.visit(reg)#!;
+            return false while self.flow.* != 0u8;
+            var next_path = Vec<u32>.new();
+            var subject = i;
+            subject.x = reg;
+            return self.try_binding(subject, next, next_path.ref, failures, depth + 1u32)#;
+        }
+        let bind = op == RawPatOp.BINDING or op == RawPatOp.OBSERVE;
+        if bind {
+            let ok = self.try_binding(i, self.inner(id, hi)!, path, failures, depth + 1u32)#!;
+            return false while not ok;
+        }
+        let variant = op == RawPatOp.VARIANT or op == RawPatOp.VARIANT_UNIT;
+        let payload = op == RawPatOp.OPTIONAL_PRESENT or op == RawPatOp.ERROR_RESULT;
+        let absent = op == RawPatOp.OPTIONAL_ABSENT;
+        let literal = op == RawPatOp.LIT_INLINE or op == RawPatOp.LIT_TERM;
+        let nominal = op == RawPatOp.NOMINAL_TYPE or op == RawPatOp.NORMAL_FORM;
+        if bind or variant or payload or absent or literal or nominal {
+            let label = when {
+                op == RawPatOp.VARIANT => self.body.*.pat_extra_slice().get(at).ok_or(ComptimeErr.InvalidBody)!,
+                op == RawPatOp.OPTIONAL_PRESENT => 1u32,
+                absent => 0u32,
+                else => hi,
+            }
+            var operands = Vec<u32>.new();
+            operands.push(op.raw.as(u32));
+            operands.push(lo);
+            operands.push(hi);
+            operands.extend_from_slice(path.as_slice());
+            let probe = Inst { op: if bind { MATCH_BIND } else { MATCH_TEST }, dst: i.dst, x: i.x, y: label }
+            self.issue(probe, operands.as_slice())#!;
+            return true while bind;
+            let ok = self.accept(i.dst, failures)!;
+            return ok while not ok or op == RawPatOp.VARIANT_UNIT or absent or literal;
+        }
+        if payload {
+            path.push(0u32);
+            let ok = self.try_binding(i, self.inner(id, lo)!, path, failures, depth + 1u32)#!;
+            let _ = path.pop();
+            return ok;
+        }
+        let named = op == RawPatOp.ANON_RECORD;
+        var count = lo;
+        if op == RawPatOp.RECORD or variant or nominal {
+            at += variant.select(1usize, 0usize);
+            count = self.body.*.pat_extra_slice().get(at).ok_or(ComptimeErr.InvalidBody)!;
+            at += 1usize;
+        } else {
+            return error ComptimeErr.UnsupportedOp while not named and op != RawPatOp.TUPLE and op != RawPatOp.TYPE_TUPLE;
+        }
+        for j in 0u32..count {
+            let field = if named { self.body.*.pat_extra_slice().get(at).ok_or(ComptimeErr.InvalidBody)! } else { j }
+            at += named.select(1usize, 0usize);
+            let child = self.inner(id, self.body.*.pat_extra_slice().get(at).ok_or(ComptimeErr.InvalidBody)!)!;
+            at += 1usize;
+            path.push(field);
+            let ok = self.try_binding(i, child, path, failures, depth + 1u32)#!;
+            let _ = path.pop();
+            return false while not ok;
+        }
+        true
+    }
+}

@@ -39,6 +39,7 @@ struct Walk where A :- Allocator, quote a: lift *A {
     impl use @closures.closures;
     impl use @bitvec.write_bits;
     impl use @matching.decisions;
+    impl use @destructure.binding;
     impl use @errors.errors;
     impl use @control.control;
     impl use @decode.operands;
@@ -212,6 +213,7 @@ impl Walk<A, a> where A :- Allocator, quote a: lift *A {
             161u8 or 162u8 => self.error_control(i)#!,
             153u8 or 154u8 => self.quoted(i, projection.inputs)#!,
             56u8 => self.closure(i, projection.inputs, projection.captures)#!,
+            29u8 => self.destructure(i, projection.other, projection.failure)#!,
             33u8 => {
                 let _ = self.dispatch(i)#!;
             },

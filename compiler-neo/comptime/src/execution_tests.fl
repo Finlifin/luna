@@ -708,3 +708,35 @@ test both_tiers_compare_payloads_and_freeze_typed_nulls {
         }
     }
 }
+
+test destructure_projects_only_selected_alternatives_and_runs_guard_once {
+    for present in 0u32..3u32 {
+        var b = builder();
+        let t = ty(TermId.TY_U32);
+        let unit = ty(TermId.TY_VOID);
+        let local =
+            b.push_local(LocalMeta { name: SymId.EMPTY, ty: t, is_mutable: false, is_comptime: true, is_param: false, is_env_param: false }).unwrap();
+        let owner = DeclId.new(7u32).unwrap();
+        let n = b.push_expr(RawOp.LIT_U64, 42u64, t);
+        let fields = [BodyOperand.word(present), .word(1u32), .expr(n)];
+        let source = b.packet_expr(RawOp.VARIANT, .decl(owner), fields.as_slice(), t).unwrap();
+        let any = b.push_pattern(luna_body_ir.RawPatOp.WILD, 0u64);
+        let field = [b.bind_pattern(local, any).unwrap()];
+        let choices = [b.variant_pattern(owner, 1u32, field.as_slice()).unwrap(), b.variant_pattern(owner, 0u32, field.as_slice()).unwrap()];
+        let pattern = b.or_pattern(choices.as_slice()).unwrap();
+        let guard = b.push_expr(RawOp.LIT_BOOL, (present != 0u32).select(1u64, 0u64), ty(TermId.TY_BOOL));
+        let fallback = b.push_expr(RawOp.LIT_U64, 7u64, t);
+        let failure = b.push_expr(RawOp.RETURN, fallback.raw_u32().as(u64), ty(TermId.TY_NORETURN));
+        let words = [BodyOperand.expr(source), .expr(guard), .expr(failure)];
+        let binding = b.packet_expr(RawOp.LET_PATTERN, .pat(pattern), words.as_slice(), unit).unwrap();
+        let read = b.local_read(local).unwrap();
+        let stmts = [binding];
+        let root = b.block(stmts.as_slice(), read, t).unwrap();
+        let body = b.finish(root).unwrap();
+        var pool = SemanticPool<>.new();
+        for i in 0usize..2usize {
+            let value = eval(pool.ref, body.ref, i != 0usize, VmBudget.default_budget()).unwrap();
+            std.panic.assert_eq(pool.data_of(value), (present == 1u32).select(42u32, 7u32));
+        }
+    }
+}
