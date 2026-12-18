@@ -916,3 +916,35 @@ test inline_type_bindings_retain_the_identity_of_their_arguments {
         "} ",
     );
 }
+
+test nested_observation_preserves_closed_type_applications {
+    repair(
+        2202u16,
+        "pure comptime fn Element(s:Type, k:usize) -> Type { if k == 1usize { s } else { u8 } } "
+        "pub fn ptr(p:*S, comptime k:usize) -> &p *Element(S, k) where S; "
+        "pub fn consume(p:*T) where T {} "
+        "struct Item { x:u32, } "
+        "impl Item { "
+        "fn run(*self) { "
+        "const key:usize = 1usize; inline if true { "
+        "const other:usize = 0usize; "
+        "const Field = Element(Self,key); "
+        "consume<Field>(ptr(self,other)); "
+        "} "
+        "} "
+        "} ",
+        "pure comptime fn Element(s:Type, k:usize) -> Type { if k == 1usize { s } else { u8 } } "
+        "pub fn ptr(p:*S, comptime k:usize) -> &p *Element(S, k) where S; "
+        "pub fn consume(p:*T) where T {} "
+        "struct Item { x:u32, } "
+        "impl Item { "
+        "fn run(*self) { "
+        "const key:usize = 1usize; inline if true { "
+        "const other:usize = 0usize; "
+        "const Field = Element(Self,key); "
+        "consume<Field>(ptr(self,key)); "
+        "} "
+        "} "
+        "} ",
+    );
+}

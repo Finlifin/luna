@@ -465,6 +465,7 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
 
             return not slot.is_mutable and (not slot.is_param or self.quote_scope.*.is_some());
         }
+        return true while self.observing_inline.* and self.observed_types.contains(term);
         return false while tag == RawTermTag.function;
 
         if luna_pool.data_is_term(tag) {

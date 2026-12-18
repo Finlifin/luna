@@ -63,6 +63,7 @@ struct Expressions where quote fc: *Fcu, OwnerPhase: Type {
     observing_inline: bool = false,
     probe_receiver: ?TermId = null,
     inline_store: ?operators.InlineStore = null,
+    observed_types: Vec<TermId> = Vec<TermId>.new(),
     classifiers: Vec<receiver_cases.Definition> = Vec<receiver_cases.Definition>.new(),
     checking_contract: bool = false,
     spec_call: ?spec_views.Invocation = null,
