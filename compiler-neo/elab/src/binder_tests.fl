@@ -3,6 +3,7 @@ use infra_tests.registered_signature;
 use ingest.ingest_file;
 use input.UnitInput;
 use luna_base.TargetSpec;
+use luna_base.emit_diag;
 use luna_fcu.Fcu;
 use luna_pool.{RawTermTag, TermId}
 use std.prelude.*;
@@ -29,4 +30,37 @@ test nested_signatures_inherit_receiver_supertraits_and_outer_bounds {
     let input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
     var pt = luna_fcu.PerThread<fc.ref>.new(0u8);
     infra_tests.register(input, pt.ref);
+}
+
+test method_argument_cannot_borrow_the_receivers_trait_evidence {
+    let examples =
+        [
+            "trait Bound {} struct Checked where X :- Bound {} struct Cell where T {} impl Cell<T> where T :- Bound { fn extract(self,x:U) -> Checked<U> where U; }",
+            "trait Bound {} struct Checked where X :- Bound {} struct Cell where T {} impl Cell<T> where T :- Bound { fn extract(self,x:U) -> Checked<T> where U; }",
+        ];
+    for i in 0usize..examples.len() {
+        var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+        let file = frontend(examples[i].*, fc.ref.strings);
+        let input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
+        var pt = luna_fcu.PerThread<fc.ref>.new(0u8);
+        let method = fc.ref.strings.lookup("extract").unwrap();
+        var checked = false;
+        for j in 0usize..input.range.len_usize() {
+            let id = input.decl(j).unwrap();
+            continue while input.owner(id).unwrap().name != method;
+            let result = infra_headers.elaborate_decl_sig(pt.ref, input, id)# {
+                emit_diag(_) => {},
+            }
+            if i == 0usize {
+                std.panic.assert(result matches error unit_elab.ElabErr.TypeMismatch);
+            } else {
+                let sig = result.unwrap();
+                let out = TermId.from_raw(fc.ref.pool.extra_word(sig, 0usize).unwrap()).unwrap();
+                let outer = fc.ref.pool.try_bound(1u32, 0u32, 0u32).unwrap();
+                std.panic.assert_eq(fc.ref.pool.extra_word(out, 2usize), outer.raw_u32());
+            }
+            checked = true;
+        }
+        std.panic.assert(checked);
+    }
 }

@@ -153,8 +153,18 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         out
     }
 
-    fn member_signature(*self, original: TermId, iface: DeclId, t: TypeRef, args: Slice<TypeRef>) -> !ElabErr TermId {
-        let sig? = self.callable(original) else { return error ElabErr.InvalidCall; }
+    fn member_binder(*self, id: DeclId) -> !ElabErr bool {
+        let file? = self.input.*.for_decl(id) else { return false; }
+        var signature = Binder.open(fc, file, id)!;
+        signature.ref.has_method_frame()
+    }
+
+    fn member_signature(*self, original: TermId, iface: DeclId, t: TypeRef, args: Slice<TypeRef>, .member: ?DeclId = null) -> !ElabErr TermId {
+        -- A method binder protects its own parameters while the outer
+        -- receiver substitution crosses the entire function signature.
+        let nested = member.is_some() and self.member_binder(member.unwrap())!;
+        let specialized = if nested { fc.pool.try_instantiate(TypeRef.with_env(original, t.env), args).unwrap().core } else { original }
+        let sig? = self.callable(specialized) else { return error ElabErr.InvalidCall; }
         let count = fc.pool.extra_word(sig, 1usize).unwrap().as(usize);
         var words = Vec<u32>.new();
         var changed = false;
@@ -165,6 +175,8 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                 let part = TermId.from_raw(raw).ok_or(ElabErr.InvalidType)!;
                 let actual = if fc.pool.tag_of(part) == RawTermTag.RIGID_TYPE and fc.pool.data_of(part) == iface.raw_u32() {
                     t
+                } else if nested {
+                    ty(part)
                 } else {
                     fc.pool.try_instantiate(TypeRef.with_env(part, t.env), args).unwrap()
                 }
@@ -173,9 +185,9 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             }
             words.push(word);
         }
-        return original while not changed;
+        return specialized while not changed;
         let rebuilt = fc.pool.intern(RawTermTag.FUNCTION, 0u32, words.as_slice());
-        self.wrap_signature(original, rebuilt)
+        self.wrap_signature(specialized, rebuilt)
     }
 
     fn wrap_signature(*self, original: TermId, sig: TermId) -> !ElabErr TermId {
@@ -225,7 +237,7 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         let d? = self.method_id(owner, name) else { return error ElabErr.UnknownName; }
         let original = self.signature(d)!;
         let inputs = self.witness_inputs(record)!;
-        let sig = self.member_signature(original, iface, t, inputs.as_slice())!;
+        let sig = self.member_signature(original, iface, t, inputs.as_slice(), .member = d)!;
         var words = Vec<BodyOperand>.new();
         words.push(.decl(iface));
         words.push(.word(arguments.len().as(u32)));
@@ -293,7 +305,7 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             requirements.check(self.pt.*, self.unit.*, owner.ref, owner.owner.node, inputs)!;
         }
         return sig while inputs.is_empty();
-        self.member_signature(sig, parent, t, inputs)
+        self.member_signature(sig, parent, t, inputs, .member = member.id.*)
     }
 
     -- A trait qualifier restricts lookup without converting the receiver.

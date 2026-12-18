@@ -231,7 +231,7 @@ impl:types Binder {
         }
         let id? = self.parent() else { return null; }
         var outer = self.nested(id)!;
-        outer.frames = self.frames.*;
+        outer.frames = self.outer_frames();
         outer.binding(name)
     }
 
@@ -247,6 +247,7 @@ impl:types Binder {
             _ => {
                 let id? = self.parent() else { return error ElabErr.InvalidType; }
                 var outer = self.nested(id)!;
+                outer.frames = self.outer_frames();
                 outer.receiver()
             },
         }

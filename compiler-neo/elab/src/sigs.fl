@@ -139,6 +139,21 @@ impl Binder {
 
     fn parent(*self) -> ?DeclId = self.input.*.relocate(self.owner.lexical_parent.*?);
 
+    -- A method with its own generic clause must leave level zero free
+    -- for that clause when specializing the receiver's type arguments.
+    fn has_method_frame(*self) -> bool {
+        let owner = self.owner.*;
+        return false while not (owner.item_tag matches .fn_def or .fn_decl) or self.parent().is_none();
+        let h = self.input.hir.*;
+        for i in 0usize..h.node(owner.node).unwrap().children.len_usize() {
+            let n = h.node(h.child(owner.node, i).unwrap()).unwrap();
+            return true while (n.element matches .clause(.clause_parameter)) and not has(n.flags, 1u16);
+        }
+        false
+    }
+
+    fn outer_frames(*self) -> u32 = self.frames.* + self.has_method_frame().select(1u32, 0u32);
+
     fn nested(*self, decl: DeclId) -> !ElabErr Self {
         let input? = self.input.*.for_decl(decl) else { return error ElabErr.InvalidDeclaration; }
         var child = Self.open(self.fc.*, input, decl)!;

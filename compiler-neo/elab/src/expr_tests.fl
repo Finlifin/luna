@@ -875,3 +875,14 @@ test pointer_receiver_adaptation_checks_generic_and_trait_heads {
     std.panic.assert(contains(via_trait.ref, RawOp.CALL_TRAIT_WITNESS));
     std.panic.assert_eq(via_trait.witnesses_slice().len(), 1usize);
 }
+
+test method_binder_keeps_the_receiver_argument_distinct {
+    var code = 0u16;
+    let b =
+        program(
+            "struct Wrap where T { x:T, } impl Wrap<X> where X { fn map(self, other:Y) -> Y where Y { other } } fn run(v:Wrap<bool>) -> u32 { v.map(42u32) }",
+            code.ref,
+        )
+            .unwrap();
+    std.panic.assert_eq(b.ref.ty_of(b.root.unwrap()).unwrap().core, TermId.TY_U32);
+}

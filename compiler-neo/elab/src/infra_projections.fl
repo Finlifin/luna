@@ -140,7 +140,7 @@ impl:projections Binder {
         }
         if self.parent() is parent? do {
             var outer = self.nested(parent)!;
-            outer.frames = self.frames.*;
+            outer.frames = self.outer_frames();
             return outer.associated(base, name);
         }
         error ElabErr.UnknownName
