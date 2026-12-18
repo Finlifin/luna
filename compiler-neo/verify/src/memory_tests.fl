@@ -74,6 +74,25 @@ test stack_address_cannot_escape {
     std.panic.assert(escaping_address(0u32) matches error VerifyErr.StackEscape(_));
 }
 
+fn return_string(at_comptime: bool) -> !VerifyErr usize {
+    let unit = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let fc = unit.ref;
+    var b = BodyIrBuilder<>.new(fc.decls.add(.exported = true));
+    var input = param(TypeRef.pure_core(TermId.ty_str));
+    input.is_comptime = at_comptime;
+    let p = b.push_local(input).unwrap();
+    let read = b.local_read(p).unwrap();
+    let body = b.finish(read).unwrap();
+    let graph = build_cfg(body.ref).unwrap();
+    let result = verify_memory_effects(fc, body.ref, graph.ref, Slice<CleanupSite>.empty())!;
+    result.fact_count()
+}
+
+test only_runtime_string_arguments_introduce_borrow_roots {
+    std.panic.assert_eq(return_string(true).unwrap(), 0usize);
+    std.panic.assert(return_string(false) matches error VerifyErr.UndeclaredReachability(_));
+}
+
 test public_borrow_requires_contract {
     std.panic.assert(escaping_address(1u32) matches error VerifyErr.UndeclaredReachability(_));
 }

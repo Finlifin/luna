@@ -626,7 +626,8 @@ fn initial(ctx: *Analysis, region: Region) -> !VerifyErr DependencyGraph {
                     .ok_or(VerifyErr.CfgMalformed)!;
             return error VerifyErr.CfgMalformed while slot.index() >= body.locals_slice().len();
 
-            if carries_view(fc, body.locals_slice()[slot.index()].ty.*, 0u32) {
+            let local = body.locals_slice()[slot.index()].*;
+            if not local.is_comptime and carries_view(fc, local.ty, 0u32) {
                 start.depend(.local(slot), Place { root: .param, ordinal: i.as(u32) });
             }
         }
@@ -635,7 +636,8 @@ fn initial(ctx: *Analysis, region: Region) -> !VerifyErr DependencyGraph {
             let slot = ctx.capture(i.as(u32))!;
             return error VerifyErr.CfgMalformed while slot.index() >= body.locals_slice().len();
 
-            if carries_view(fc, body.locals_slice()[slot.index()].ty.*, 0u32) {
+            let local = body.locals_slice()[slot.index()].*;
+            if not local.is_comptime and carries_view(fc, local.ty, 0u32) {
                 start.depend(.local(slot), Place { root: .env_param, ordinal: i.as(u32) });
             }
         }
@@ -644,6 +646,10 @@ fn initial(ctx: *Analysis, region: Region) -> !VerifyErr DependencyGraph {
     }
     for i in 0usize..locals.len() {
         let slot = body.locals_slice()[i].*;
+
+        -- A comptime value has no caller-owned runtime storage. Quoted
+        -- runtime carriers are distinct environment slots and retain roots.
+        continue while slot.is_comptime;
         continue while not slot.is_param and not slot.is_env_param;
         continue while not slot.is_env_param and not carries_view(fc, slot.ty, 0u32);
 
