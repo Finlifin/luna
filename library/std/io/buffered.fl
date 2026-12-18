@@ -237,6 +237,7 @@ where
         B: Type,
         requires B :- Allocator,
         quote b: lift *B,
+        requires separated(self, out),
         outcomes
             modify(self, out, B.as(Allocator).alloc_state_view(b))
                 and read(.heap)
