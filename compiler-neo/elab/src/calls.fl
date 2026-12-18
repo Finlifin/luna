@@ -871,6 +871,7 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
 
         -- A MemoryView context requests AsCell adaptation. Its source
         -- type comes from the arguments and generic substitutions.
+        var delayed: ?TypeRef = null;
         let adapt = want == ty(TermId.ty_memory_view) and self.in_spec_context();
         if
             not adapt
@@ -879,11 +880,24 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 and self.type_calls(result, 0u32, true)!.is_none()
         {
             let expected = want.unwrap();
-            self.infer_argument(result, expected, metas, env)!;
+            let context = fc.pool.tag_of(expected.core);
+            let shape = fc.pool.tag_of(result);
+            if (context matches .optional or .error_qualified) and shape != context {
+                -- An argument may determine the payload before the caller
+                -- injects it, or it may already carry the entire wrapper.
+                if shape matches .bound or .bound_large {
+                    delayed = expected;
+                } else if self.apply_type(result, metas, env).is_none() {
+                    let payload = self.operand_type(expected).ok_or(ElabErr.InvalidType)!;
+                    self.infer_argument(result, payload, metas, env)!;
+                }
+            } else {
+                self.infer_argument(result, expected, metas, env)!;
+            }
         }
 
         let region = self.unit.*.scheduler.checkpoint();
-        self.gather(sig, metas, env, clauses.input, target_decl, args.ref)! {
+        self.gather(sig, metas, env, clauses.input, target_decl, args.ref, delayed)! {
             err => {
                 self.unit.*.scheduler.rollback(region);
 

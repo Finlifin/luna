@@ -202,6 +202,7 @@ impl:goals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         source: UnitInput,
         target: ?DeclId,
         args: *Vec<Argument>,
+        delayed: ?TypeRef,
     ) -> !ElabErr void {
         let u = self.unit.*;
         let schedule = u.scheduler;
@@ -217,7 +218,28 @@ impl:goals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         var numbers = Vec<usize>.new();
         var cursor = 0usize;
 
-        while cursor < args.len() + numbers.len() {
+        while true {
+            if cursor == args.len() and delayed.is_some() {
+                let context = delayed.unwrap();
+                let result = self.signature_term(sig, 0usize)!;
+                if self.apply_type(result, metas, env).is_none() {
+                    -- An unrelated numeric argument must not strip the
+                    -- wrapper from a result-only type parameter.
+                    var hint = context;
+                    for k in 0usize..numbers.len() {
+                        let arg = args.get(numbers.get(k).unwrap()).unwrap();
+                        let formal = self.signature_term(sig, 2usize + arg.index)!;
+                        let inner =
+                            self.operand_type(TypeRef.with_env(formal, env)).ok_or(ElabErr.InvalidType)!;
+                        if inner.core == result {
+                            hint = self.operand_type(context).ok_or(ElabErr.InvalidType)!;
+                            break;
+                        }
+                    }
+                    self.infer_argument(result, hint, metas, env)!;
+                }
+            }
+            break while cursor == args.len() + numbers.len();
             let retry = cursor >= args.len();
             let i = if retry { numbers.get(cursor - args.len()).unwrap() } else { cursor }
             cursor += 1usize;
@@ -258,6 +280,16 @@ impl:goals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             }
 
             if expected.is_none() and not a.defaulted {
+                -- A null literal itself requires an optional context.
+                if
+                    delayed.is_some()
+                        and self.kind(a.source) == .null_val
+                        and formal == (self.signature_term(sig, 0usize)!)
+                {
+                    let optional = self.literal_context(delayed).ok_or(ElabErr.InvalidType)!;
+                    self.infer_argument(formal, optional, metas, env)!;
+                    expected = optional;
+                }
                 if self.numeric_default(a.source) is fallback? do {
                     if not retry {
                         numbers.push(i);
@@ -382,4 +414,29 @@ test numeric_arguments_wait_for_independent_evidence_before_defaulting {
     let explicit =
         expr_tests.program("fn same(x:T,y:T) where T {} fn run(x:u8) { same(1i32,x); }", code.ref);
     std.panic.assert(explicit matches error ElabErr.TypeMismatch);
+}
+
+test result_injection_waits_for_argument_types {
+    let cases =
+        [
+            "fn take(a:T,b:T,c:T) -> T where T { a } fn run(x:u128) -> ?u128 { take(x,0,x) }",
+            "fn take(a:T,b:T) -> T where T { a } fn run(x:u8) -> ?u8 { take(0,x) }",
+            "fn id(a:T) -> T where T { a } fn run() -> ?u8 { id(1) }",
+            "fn id(a:T) -> T where T { a } fn run(x:?u8) -> ?u8 { id(x) }",
+            "enum ReadErr { Empty, } fn id(a:T) -> T where T { a } fn run(x:u8) -> !ReadErr u8 { id(x) }",
+            "fn id(a:T) -> T where T { a } fn run() -> ?u8 { id(null) }",
+            "fn make(a:S) -> T where S,T; fn run() -> ?u8 { make(1) }",
+        ];
+    for i in 0usize..cases.len() {
+        var code = 0u16;
+        let body = expr_tests.program(cases[i].*, code.ref)! {
+            err => std.panic.panic("call {} failed {} {}", i, code, err'tag_name),
+        }
+        let wrapped = expr_tests.contains(body.ref, luna_body_ir.RawOp.optional_present);
+        std.panic.assert_eq(wrapped, i < 3usize);
+        std.panic.assert_eq(expr_tests.contains(body.ref, luna_body_ir.RawOp.error_convert), i == 4usize);
+    }
+    var code = 0u16;
+    let bad = expr_tests.program("fn id(a:T) -> T where T { a } fn run(x:u32) -> ?u8 { id(x) }", code.ref);
+    std.panic.assert(bad matches error ElabErr.TypeMismatch);
 }
