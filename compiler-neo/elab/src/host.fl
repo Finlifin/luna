@@ -241,6 +241,9 @@ where
             return error ComptimeErr.InvalidValue while k.owner_unit_id != unit.owner.*.raw_u32();
             return ComptimeVal.from_abstract_param(unit.staged.stage(op, limit)!);
         },
+        -- Authorization only. The VM journals the artifact transactionally
+        -- and drops it if a later instruction or the final freeze fails.
+        .emit_artifact(_) => return ComptimeVal.TRUE,
         -- Build inputs require a tracked provider. No ambient file reads.
         .read_build_input(_) => return error ComptimeErr.HostFailed,
     }
@@ -253,6 +256,7 @@ fn execute(
     args: Slice<TermId>,
     cap: *VmBudget,
     memo: ?*ComptimeMemo,
+    session: ?*luna_comptime.MetaSession,
 ) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr TermId where quote fc: *Fcu {
     let id = body.owner.*;
     if fc.decls.source(id) is src? do {
@@ -263,7 +267,7 @@ fn execute(
                 Observation.new(.src_body_hash, id.raw_u32().as(u64), src.owner.body_hash),
                 Observation.new(.src_header_hash, id.raw_u32().as(u64), src.owner.header_hash),
             ];
-        if flags.is_pure and flags.is_comptime {
+        if flags.is_pure and flags.is_comptime and session.is_none() {
             if memo is cache? do {
                 return eval_memoized(cache, pt, body, args, cap, src.owner.body_hash, deps.as_slice())#;
             }
@@ -271,7 +275,7 @@ fn execute(
         pt.observe(deps[0usize].*);
         pt.observe(deps[1usize].*);
     }
-    eval_body_comptime(fc.pool, body, args, cap, .workspace = memo)#
+    eval_body_comptime(fc.pool, body, args, cap, .workspace = memo, .session = session)#
 }
 
 fn failure(err: ComptimeErr) -> str {
@@ -307,6 +311,14 @@ fn initial_span(fc: *Fcu<>, id: DeclId) -> DiagSpan {
     DiagSpan.new(FileId.from_raw(0u32).unwrap(), 0u32, 0u32)
 }
 
+-- A candidate can inspect a frozen function. Artifact emission is still
+-- intercepted by side_effect. Pattern journals belong to committed calls.
+fn active_session(input: UnitInput, trial: bool) -> &input ?*luna_comptime.MetaSession {
+    let session = input.meta_session?;
+    return null while trial and not session.is_pipeline();
+    session
+}
+
 fn fold(
     input: UnitInput,
     expression: luna_body_ir.ExprId,
@@ -314,7 +326,8 @@ fn fold(
     budget: *VmBudget,
 ) -> !ComptimeErr TermId where quote fc: *Fcu, quote pt: *PerThread<fc>, quote unit: *UnitElab<>, quote body: *BodyIr<> {
     let limit = budget.max_synth_defs.*;
-    luna_comptime.eval_tier0(fc.pool, body, Slice<TermId>.empty(), budget, .expression = expression, .workspace = input.memo)# {
+    let scope = active_session(input, unit.trial_depth.* != 0u32);
+    luna_comptime.eval_tier0(fc.pool, body, Slice<TermId>.empty(), budget, .expression = expression, .workspace = input.memo, .session = scope)# {
         comptime_host_observe(req, k) => {
             let response = observe<fc, pt, unit, body>(req, input);
             resume response;
@@ -337,7 +350,8 @@ fn run(
             active = src.memo;
         }
     }
-    let outcome = execute(pt, body, args, cap.ref, active)# {
+    let session = if input is file? do { active_session(file, unit.trial_depth.* != 0u32) } else { null }
+    let outcome = execute(pt, body, args, cap.ref, active, session)# {
         comptime_host_observe(req, k) => {
             let response = observe<fc, pt, unit, body>(req, input);
             resume response;

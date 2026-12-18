@@ -54,6 +54,7 @@ impl:intrinsic_calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
         let name = fc.strings.get(row.name).ok_or(ElabErr.InvalidCall)!;
         let label = fc.strings.get(key).ok_or(ElabErr.InvalidCall)!;
         let op = IntrinsicOperation.from_names(name, label);
+        return error ElabErr.InvalidCall while name == "meta";
         var end = n.children.len_usize();
         var out = ty(TermId.TY_VOID);
         if view.output.is_some() {
@@ -104,6 +105,83 @@ impl:intrinsic_calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
         if self.phase() == .runtime_phase { self.fold_call(n, value, mark) } else { value }
     }
 
+    -- Only the direct body of a trusted binding reaches this point. The
+    -- compiler protocol constrains both the argument domains and the result.
+    fn meta_application(*self, n: HirNode, op: IntrinsicOperation, out: TypeRef) -> !ElabErr ExprId {
+        let arity = op.arity();
+        return error ElabErr.InvalidCall while n.children.len_usize() != arity + 1usize;
+        let owner = self.source_owner();
+        let declaration = self.input.*.owner(owner).ok_or(ElabErr.InvalidDeclaration)!;
+        return error ElabErr.InvalidCall while not declaration.modifiers.is_comptime
+            or not op.permits_meta_call(arity, declaration.modifiers.is_pure);
+        var args = Vec<ExprId>.new();
+        for i in 0usize..arity {
+            let domain = op match {
+                .iir_emit_artifact => if i == 0usize { TermId.TY_USIZE } else { TermId.TY_STR },
+                .code_wrap_expr => TermId.TY_ANY,
+                .code_bind_port =>
+                    i match {
+                        0usize or 3usize => TermId.TY_U64,
+                        2usize => TermId.TY_SYMBOL,
+                        _ => TermId.TY_U32,
+                    },
+                .code_from_binding
+                or .code_binding_type
+                or .tuple_pat_prep_bind
+                or .tuple_pat_prep_try_bind
+                or .tuple_pat_prep_test => if i == 0usize { TermId.TY_U64 } else { TermId.TY_U32 },
+                .code_binding_tuple_elem =>
+                    i match {
+                        0usize => TermId.TY_U64,
+                        1usize => TermId.TY_U32,
+                        _ => TermId.TY_USIZE,
+                    },
+                .pattern_input_constant_as =>
+                    i match {
+                        0usize => TermId.TY_TYPE,
+                        1usize => TermId.TY_U64,
+                        _ => TermId.TY_U32,
+                    },
+                _ => TermId.TY_USIZE,
+            }
+            args.push(self.check(self.child(n, i + 1usize)!, ty(domain))!);
+        }
+        return error ElabErr.TypeMismatch while out.has_runtime_env();
+        let valid = op match {
+            .iir_verify_handle or .iir_emit_artifact => out.core == TermId.TY_BOOL,
+            .code_binding_type => out.core == TermId.TY_TYPE,
+            .code_wrap_expr
+            or .code_bind_port
+            or .code_from_binding
+            or .code_binding_tuple_elem
+            or .tuple_pat_prep_bind
+            or .tuple_pat_prep_try_bind
+            or .tuple_pat_prep_test => {
+                let product = self.shape(out)!;
+                let count = (op == .tuple_pat_prep_test).select(2usize, 3usize);
+                let last = if op matches .tuple_pat_prep_bind or .tuple_pat_prep_try_bind { TermId.TY_U32 } else { TermId.TY_TYPE }
+                product.element.is_none()
+                    and product.len == count
+                    and product.ref.at(0usize) == ty(TermId.TY_U64)
+                    and product.ref.at(1usize) == ty(TermId.TY_U32)
+                    and (count == 2usize or product.ref.at(2usize) == ty(last))
+            },
+            _ => {
+                return error ElabErr.TypeMismatch while fc.pool.tag_of(out.core) != RawTermTag.OPTIONAL;
+                let inner = TermId.from_raw(fc.pool.data_of(out.core)).ok_or(ElabErr.InvalidType)!;
+                op match {
+                    .iir_func_symbol or .iir_func_return_type or .iir_func_body_sexpr => inner == TermId.TY_STR,
+                    .iir_func_op_count or .iir_func_block_count => inner == TermId.TY_USIZE,
+                    .iir_func_param_names or .iir_func_param_types => self.list_element(ty(inner)) == ty(TermId.TY_STR),
+                    .pattern_input_constant_as => self.type_at(self.child(n, 1usize)!)! == inner,
+                    _ => false,
+                }
+            },
+        }
+        return error ElabErr.TypeMismatch while not valid;
+        self.intrinsic_packet(n, owner, 0u32, op, args.as_slice(), out)
+    }
+
     -- A source-level operation wrapper must be a top-level binding in
     -- a trusted module. Calls elsewhere use that declaration's identity.
     fn builtin_application(*self, n: HirNode, head: HirNodeId) -> !ElabErr ExprId {
@@ -123,6 +201,9 @@ impl:intrinsic_calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
         let symbol = fc.strings.get(key).ok_or(ElabErr.InvalidDeclaration)!;
         return error ElabErr.InvalidCall while self.phase() != .comptime_phase;
         let out = self.returns.*.ok_or(ElabErr.InvalidDeclaration)!;
+        if IntrinsicOperation.from_names("meta", symbol) is op? do {
+            return self.meta_application(n, op, out);
+        }
         let count = n.children.len_usize() - 1usize;
         let type_ty = ty(TermId.TY_TYPE);
         let index_ty = ty(TermId.TY_USIZE);
@@ -300,4 +381,20 @@ test reflection_constructors_bind_the_target_and_check_the_variant_index {
     std.panic.assert(expr_tests.contains(tag.ref, RawOp.CONSTRUCT_ENUM));
     std.panic.assert(expr_tests.program(mismatch, code.ref, .builtin_protocols = true) matches error ElabErr.TypeMismatch);
     std.panic.assert(expr_tests.program(bad, code.ref, .builtin_protocols = true) matches error ElabErr.TypeMismatch);
+}
+
+test session_intrinsics_require_checked_wrappers_and_exact_domains {
+    var code = 0u16;
+    let query = "pure comptime fn valid(id:usize) -> bool { .iir_verify_handle'builtin(id) }";
+    let body = expr_tests.program(query, code.ref, .builtin_protocols = true).unwrap();
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.INTRINSIC));
+    std.panic.assert(expr_tests.program(query, code.ref) matches error ElabErr.InvalidDeclaration);
+    let wrong = "pure comptime fn valid(id:bool) -> bool { .iir_verify_handle'builtin(id) }";
+    let bad = "pure comptime fn name(id:usize) -> ?usize { .iir_func_symbol'builtin(id) }";
+    let impure = "pure comptime fn emit(id:usize,k:str) -> bool { .iir_emit_artifact'builtin(id,k,k,k) }";
+    let mismatch = "pure comptime fn Binding(s:u64,b:u32) -> Type { .code_binding_type'builtin(b,s) }";
+    std.panic.assert(expr_tests.program(wrong, code.ref, .builtin_protocols = true) matches error ElabErr.TypeMismatch);
+    std.panic.assert(expr_tests.program(bad, code.ref, .builtin_protocols = true) matches error ElabErr.TypeMismatch);
+    std.panic.assert(expr_tests.program(impure, code.ref, .builtin_protocols = true) matches error ElabErr.InvalidCall);
+    std.panic.assert(expr_tests.program(mismatch, code.ref, .builtin_protocols = true) matches error ElabErr.TypeMismatch);
 }

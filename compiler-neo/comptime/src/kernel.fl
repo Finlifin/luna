@@ -28,6 +28,8 @@ struct Vm {
     depth: u32 = 0u32,
     spent: u64 = 0u64,
     staged: Vec<reflection.Staged>,
+    session: ?*meta_session.MetaSession = null,
+    saved: ?meta_session.Mark = null,
     projected: Vec<receivers.Loan> = Vec<receivers.Loan>.new(),
 
     impl use @receivers.receivers;
@@ -49,6 +51,7 @@ struct Vm {
     impl use @aggregate.aggregate;
     impl use @aggregate.construction;
     impl use @intrinsics.target_ops;
+    impl use @meta_ops.session_ops;
 }
 
 impl Vm {
@@ -64,13 +67,27 @@ impl Vm {
         }
     }
 
+    fn attach(*self, session: ?*meta_session.MetaSession) -> !ComptimeErr void {
+        let active? = session else { return; }
+        return error ComptimeErr.InvalidValue while active.pool.* != self.pool.*.session_id();
+        self.session.* = active;
+        self.saved.* = active.mark();
+    }
+
     fn finish(self, result: !ComptimeErr ComptimeVal, ty: TermId, workspace: ?*memo.ComptimeMemo) -> !ComptimeErr TermId {
         var arena = self.arena;
         let value = arena.freeze_result(self.pool, result, ty);
         if workspace is cache? do {
             cache.recycle(arena);
         }
-        value
+        value! {
+            reason => {
+                if self.session is active? do {
+                    active.rollback(self.saved.unwrap());
+                }
+                return error reason;
+            },
+        }
     }
 
     fn check_phase(*self, ty: TermId, source: TermId) -> !ComptimeErr void {

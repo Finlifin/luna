@@ -1,0 +1,126 @@
+{-
+    Construct projection inputs after the IIR verification barrier. Own all
+    texts as FCU symbols so the callback can outlive this particular IIR
+    borrow. The caller supplies the type display for the current scope.
+-}
+use luna_base.{DeclId, Digest128, ExtraSlice, ItemRelSpan, SymId, TargetSpec}
+use luna_body_ir.{BodyIrBuilder, BodyOperand, IntrinsicOperation, RawOp}
+use luna_comptime.{ComptimeErr, FrozenFunction, IirParameter, MetaSession, VmBudget, comptime_host_observe, comptime_side_effect}
+use luna_fcu.Fcu;
+use luna_iir.{IirUnit, MonoKey, PhysicalCodegenKey, RawIirOp, RuntimeEnvShapeId}
+use luna_pool.{RawTermTag, RuntimeEnvId, TermId, TypeId, TypeRef}
+use requests.DriverErr;
+use std.prelude.*;
+
+fn local_name(fc: *Fcu<>, unit: *IirUnit<>, index: usize) -> ?SymId {
+    let local = unit.params.get(index)?.local?;
+    let read = fc.decls.body(unit.key.decl.*)?;
+    let row = read.view().locals_slice().get(local.index())?;
+    return null while row.name == SymId.EMPTY;
+    row.name
+}
+
+fn text(fc: *Fcu<>, value: str) -> !DriverErr SymId
+where
+    outcomes
+        modify(fc)
+            and read(value, .heap, .external)
+            and write(.heap, .external)
+            and kill(fc.strings.buffer(), fc.strings.meta_view(), .heap)
+            and system(),
+{
+    fc.strings.intern(value)! {
+        _ => error DriverErr.CompilationFailed,
+    }
+}
+
+pub fn prepare_pipeline_session(fc: *Fcu<>, unit: *IirUnit<>, describe: %c fn(TypeRef) -> String<>) -> !DriverErr MetaSession
+where
+    c: Type.vars.Closure,
+    outcomes
+        modify(fc)
+            and read(unit, .heap, .external)
+            and write(.heap, .external)
+            and kill(fc.strings.buffer(), fc.strings.meta_view(), .heap, .external)
+            and system(),
+{
+    luna_iir.verify_iir_unit(unit, fc.pool)! {
+        _ => return error DriverErr.CompilationFailed,
+    }
+    let symbol = unit.symbol.*;
+    return error DriverErr.CompilationFailed while symbol == SymId.EMPTY or fc.strings.get(symbol).is_none();
+
+    -- Finish all borrowed reads before growing the FCU string pool or
+    -- entering the caller's formatter, which can itself observe the FCU.
+    var formals = Vec<Tuple<?SymId, TypeRef>>.new();
+    for i in 0usize..unit.params.len() {
+        let formal = unit.params.get(i).unwrap();
+        formals.push((local_name(fc, unit, i), TypeRef.with_env(formal.ty.term(), formal.env)));
+    }
+    var blocks = 0usize;
+    let ops = unit.ops_slice();
+    for i in 0usize..ops.len() {
+        if ops[i].* == RawIirOp.BLOCK {
+            blocks += 1usize;
+        }
+    }
+    let count = ops.len();
+    let result = TypeRef.with_env(unit.return_ty.*.term(), unit.return_env.*);
+    let body = luna_iir.dump_iir(unit, fc.pool);
+    var parameters = Vec<IirParameter>.new();
+    for i in 0usize..formals.len() {
+        let (source, t) = formals.get(i).unwrap();
+        let name = if source is id? do { id } else { text(fc, std.fmt.format("arg{}", i).as_str())! }
+        let label = describe(t);
+        parameters.push(IirParameter { name: name, type_name: text(fc, label.as_str())! });
+    }
+    let ret = describe(result);
+    let snapshot = FrozenFunction {
+        symbol: symbol,
+        parameters: parameters,
+        return_type: text(fc, ret.as_str())!,
+        block_count: blocks.max(1usize),
+        op_count: count,
+        body_sexpr: text(fc, body.as_str())!,
+    }
+    MetaSession.pipeline(fc.pool, snapshot)
+}
+
+fn describe_test_type(t: TypeRef) -> String<> = std.fmt.format("type({})", t.core.raw_u32());
+
+test only_verified_iir_can_supply_a_comptime_pipeline_snapshot {
+    let decl = DeclId.new(0u32).unwrap();
+    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let t = TypeId.from_term(fc.ref.pool, TermId.TY_U64).unwrap();
+    var unit =
+        IirUnit<>
+            .new(
+                MonoKey { decl: decl, type_args: ExtraSlice.EMPTY, env_shape: RuntimeEnvShapeId.EMPTY },
+                PhysicalCodegenKey { decl: decl, erased_abi_args: Digest128.ZERO, env_abi_kind: .zero_default_alloc, dispatch_hash: Digest128.ZERO },
+                t,
+            );
+    unit.symbol = fc.strings.intern("projection_target").unwrap();
+    std.panic.assert(prepare_pipeline_session(fc.ref, unit.ref, describe_test_type) matches error DriverErr.CompilationFailed);
+    unit.root = unit.append(RawIirOp.LIT_U64, 34u64, t, RuntimeEnvId.EMPTY, ItemRelSpan.SYNTHETIC);
+    let expected = luna_iir.dump_iir(unit.ref, fc.ref.pool);
+    var session = prepare_pipeline_session(fc.ref, unit.ref, describe_test_type).unwrap();
+    unit.root = null;
+
+    var b = BodyIrBuilder<>.new(decl);
+    let id = b.push_expr(RawOp.LIT_U64, session.id(), TypeRef.pure_core(TermId.TY_USIZE));
+    let optional = fc.pool.alloc_term(RawTermTag.OPTIONAL, TermId.TY_STR.raw_u32());
+    let args = [BodyOperand.decl(decl), .word(0u32), .word(1u32), .expr(id)];
+    let op = IntrinsicOperation.iir_func_body_sexpr;
+    let root = b.packet_expr(RawOp.INTRINSIC, .word(op.code()), args.as_slice(), TypeRef.pure_core(optional)).unwrap();
+    let body = b.finish(root).unwrap();
+    var budget = VmBudget.default_budget();
+    let result = luna_comptime.eval_body_comptime(fc.ref.pool, body.ref, Slice<TermId>.empty(), budget.ref, .session = session.ref)# {
+        comptime_host_observe(_, _) => error ComptimeErr.HostFailed,
+        comptime_side_effect(_) => error ComptimeErr.HostFailed,
+    }
+    let value = result.unwrap();
+    std.panic.assert_eq(fc.pool.tag_of(value), RawTermTag.VAL_OPT_SOME);
+    let term = TermId.from_raw(fc.pool.extra_word(value, 1usize).unwrap()).unwrap();
+    let sym = SymId.new(fc.pool.data_of(term)).unwrap();
+    std.panic.assert_eq(fc.strings.get(sym).unwrap(), expected.as_str());
+}

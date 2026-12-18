@@ -6,7 +6,7 @@
 use apint.APInt;
 use arena.ArenaObjKind;
 use bytecode.Inst;
-use engine.{ComptimeErr, comptime_host_observe}
+use engine.{ComptimeErr, comptime_host_observe, comptime_side_effect}
 use kernel.{Frame, Vm}
 use luna_body_ir.IntrinsicOperation;
 use luna_pool.{RawTermTag, TermId}
@@ -55,8 +55,14 @@ impl:target_ops Vm {
         self.arena.aggregate(ArenaObjKind.OPTIONAL, out, u32.MAX, [value].as_slice())
     }
 
-    fn intrinsic(*self, f: Frame, i: Inst, tail: Slice<u32>) -> #[comptime_host_observe] !ComptimeErr ComptimeVal {
+    fn intrinsic(*self, f: Frame, i: Inst, tail: Slice<u32>) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr ComptimeVal {
         let op = IntrinsicOperation.from_code(i.x).ok_or(ComptimeErr.UnsupportedOp)!;
+        if op.family() == "meta" {
+            self.replayable.* = false;
+            return error ComptimeErr.InvalidBody while tail.len() != op.arity();
+            let args = self.arguments(f, tail)!;
+            return self.session_op(op, i.ty, args.as_slice())#;
+        }
         return error ComptimeErr.PhaseMismatch while op.family() == "Atomic" or op.family() == "Memory";
         if op == .try_integer_convert {
             return error ComptimeErr.InvalidBody while tail.len() != 1usize;

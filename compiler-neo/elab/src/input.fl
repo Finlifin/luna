@@ -27,6 +27,7 @@ pub struct UnitInput {
     pub ranges: ?Slice<ExtraSlice> = null,
     pub links: ?*Vec<?DeclId> = null,
     pub memo: ?*luna_comptime.ComptimeMemo = null,
+    pub meta_session: ?*luna_comptime.MetaSession = null,
 }
 
 derive Clone, Copy for UnitInput;

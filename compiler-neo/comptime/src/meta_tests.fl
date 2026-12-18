@@ -1,0 +1,181 @@
+use engine.{ComptimeErr, VmBudget, compile_body_to_bc, comptime_host_observe, comptime_side_effect, eval_bytecode, eval_tier0}
+use execution_tests.{builder, ty}
+use luna_base.{DeclId, SymId}
+use luna_body_ir.{BodyIr, BodyIrBuilder, BodyOperand, ExprId, IntrinsicOperation, LocalMeta, RawOp}
+use luna_pool.{RawTermTag, SemanticPool, TermId}
+use meta_session.{FrozenFunction, IirParameter, MetaSession, PatternConstant}
+use std.prelude.*;
+use val.ComptimeVal;
+
+fn evaluate(pool: *SemanticPool<>, body: *BodyIr<>, session: *MetaSession, compiled: bool, .allow: bool = false) -> !ComptimeErr TermId {
+    var budget = VmBudget.default_budget();
+    let args = Slice<TermId>.empty();
+    if compiled {
+        let bc = compile_body_to_bc(body)!;
+        return eval_bytecode(pool, bc.ref, args, budget.ref, .session = session)# {
+            comptime_host_observe(_, _) => error ComptimeErr.HostFailed,
+            comptime_side_effect(e) => ComptimeVal.from_bool(allow and (e matches .emit_artifact(_))),
+        }
+    }
+    eval_tier0(pool, body, args, budget.ref, .session = session)# {
+        comptime_host_observe(_, _) => error ComptimeErr.HostFailed,
+        comptime_side_effect(e) => ComptimeVal.from_bool(allow and (e matches .emit_artifact(_))),
+    }
+}
+
+fn call(b: *BodyIrBuilder<>, op: IntrinsicOperation, args: Slice<ExprId>, result: TermId) -> ExprId {
+    var fields = Vec<BodyOperand>.new();
+    fields.push(.decl(DeclId.new(3u32).unwrap()));
+    fields.push(.word(0u32));
+    fields.push(.word(args.len().as(u32)));
+    for i in 0usize..args.len() {
+        fields.push(.expr(args[i].*));
+    }
+    b.packet_expr(RawOp.INTRINSIC, .word(op.code()), fields.as_slice(), ty(result)).unwrap()
+}
+
+fn snapshot(pool: *SemanticPool<>) -> MetaSession {
+    var params = Vec<IirParameter>.new();
+    params.push(IirParameter { name: SymId.new(5u32).unwrap(), type_name: SymId.new(6u32).unwrap() });
+    let function = FrozenFunction {
+        symbol: SymId.new(1u32).unwrap(),
+        parameters: params,
+        return_type: SymId.new(2u32).unwrap(),
+        op_count: 17usize,
+        block_count: 3usize,
+        body_sexpr: SymId.new(4u32).unwrap(),
+    }
+    MetaSession.pipeline(pool, function)
+}
+
+test iir_snapshots_check_identity_and_materialize_each_query_in_both_tiers {
+    let ops =
+        [
+            IntrinsicOperation.iir_verify_handle,
+            .iir_func_symbol,
+            .iir_func_return_type,
+            .iir_func_body_sexpr,
+            .iir_func_op_count,
+            .iir_func_block_count,
+            .iir_func_param_names,
+            .iir_func_param_types,
+        ];
+    let expected = [0u32, 1u32, 2u32, 4u32, 17u32, 3u32, 5u32, 6u32];
+    var pool = SemanticPool<>.new();
+    var active = snapshot(pool.ref);
+    var other = snapshot(pool.ref);
+    for j in 0usize..ops.len() {
+        let inner = j match {
+            4usize or 5usize => TermId.TY_USIZE,
+            6usize or 7usize => TermId.TY_OBJECT,
+            _ => TermId.TY_STR,
+        }
+        let t = if j == 0usize { TermId.TY_BOOL } else { pool.alloc_term(RawTermTag.OPTIONAL, inner.raw_u32()) }
+        var b = builder();
+        let handle = b.push_expr(RawOp.LIT_U64, active.id(), ty(TermId.TY_USIZE));
+        let root = call(b.ref, ops[j].*, [handle].as_slice(), t);
+        let body = b.finish(root).unwrap();
+        for tier in 0usize..2usize {
+            let value = evaluate(pool.ref, body.ref, active.ref, tier != 0usize).unwrap();
+            let stale = evaluate(pool.ref, body.ref, other.ref, tier != 0usize).unwrap();
+            if j == 0usize {
+                std.panic.assert_eq(value, TermId.VAL_TRUE);
+                std.panic.assert_eq(stale, TermId.VAL_FALSE);
+                continue;
+            }
+            std.panic.assert_eq(pool.tag_of(value), RawTermTag.VAL_OPT_SOME);
+            std.panic.assert_eq(pool.tag_of(stale), RawTermTag.VAL_OPT_NONE);
+            let child = TermId.from_raw(pool.extra_word(value, 1usize).unwrap()).unwrap();
+            let payload = if j >= 6usize { TermId.from_raw(pool.extra_word(child, 3usize).unwrap()).unwrap() } else { child }
+            std.panic.assert_eq(pool.data_of(payload), expected[j].*);
+        }
+    }
+}
+
+fn artifact(serial: u64, fail: bool) -> BodyIr<> {
+    var b = builder();
+    let handle = b.push_expr(RawOp.LIT_U64, serial, ty(TermId.TY_USIZE));
+    let k = b.push_expr(RawOp.LIT_STR, 7u64, ty(TermId.TY_STR));
+    let n = b.push_expr(RawOp.LIT_STR, 8u64, ty(TermId.TY_STR));
+    let content = b.push_expr(RawOp.LIT_STR, 9u64, ty(TermId.TY_STR));
+    let out = call(b.ref, .iir_emit_artifact, [handle, k, n, content].as_slice(), TermId.TY_BOOL);
+    return b.finish(out).unwrap() while not fail;
+    let t = ty(TermId.TY_U32);
+    let x = b.push_expr(RawOp.LIT_U64, 1u64, t);
+    let zero = b.push_expr(RawOp.LIT_U64, 0u64, t);
+    let error_site = b.binary(RawOp.INT_DIV_TRUNC, x, zero, t).unwrap();
+    let root = b.block([out].as_slice(), error_site, t).unwrap();
+    b.finish(root).unwrap()
+}
+
+test staged_artifact_needs_permission_and_successful_evaluation {
+    var pool = SemanticPool<>.new();
+    for i in 0usize..2usize {
+        var active = snapshot(pool.ref);
+        let good = artifact(active.id(), false);
+        let bad = artifact(active.id(), true);
+        std.panic.assert_eq(evaluate(pool.ref, good.ref, active.ref, i != 0usize).unwrap(), TermId.VAL_FALSE);
+        std.panic.assert(evaluate(pool.ref, bad.ref, active.ref, i != 0usize, .allow = true) matches error ComptimeErr.DivideByZero);
+        std.panic.assert(active.emitted().is_empty());
+        std.panic.assert_eq(evaluate(pool.ref, good.ref, active.ref, i != 0usize, .allow = true).unwrap(), TermId.VAL_TRUE);
+        std.panic.assert_eq(active.emitted().len(), 1usize);
+        std.panic.assert_eq(active.emitted()[0usize].content.*.raw_u32(), 9u32);
+    }
+}
+
+test checked_fragments_preserve_unbound_ports_and_isolate_substitutions {
+    var pool = SemanticPool<>.new();
+    let name = SymId.new(4u32).unwrap();
+    let t = TermId.TY_BOOL;
+    let layout = [t.raw_u32(), 1u32, name.raw_u32(), t.raw_u32()];
+    let code = pool.intern(RawTermTag.CONTEXTUAL_CODE, 0u32, layout.as_slice());
+    var b = builder();
+    let data = LocalMeta { name: name, ty: ty(t), is_mutable: false, is_comptime: false, is_param: false, is_env_param: false }
+    let port = b.push_local(data).unwrap();
+    let value = b.local_read(port).unwrap();
+    let items = [BodyOperand.word(1u32), .symbol(name), .local(port)];
+    let quote_node = b.packet_expr(RawOp.QUOTE_EXPR, .expr(value), items.as_slice(), ty(code)).unwrap();
+    let root = call(b.ref, .code_wrap_expr, [quote_node].as_slice(), TermId.TY_ANY);
+    let body = b.finish(root).unwrap();
+    for tier in 0usize..2usize {
+        var session = MetaSession.pattern(pool.ref);
+        let a = session.add_binding(ty(t)).unwrap();
+        let wrong = session.add_binding(ty(TermId.TY_U8)).unwrap();
+        let token = evaluate(pool.ref, body.ref, session.ref, tier != 0usize).unwrap();
+        let raw = TermId.from_raw(pool.extra_word(token, 4usize).unwrap()).unwrap();
+        let expr = pool.data_of(raw);
+        std.panic.assert(session.prepare(pool.ref, expr, true, false) matches error ComptimeErr.InvalidQuote);
+        std.panic.assert(session.attach(expr, name, wrong) matches error ComptimeErr.InvalidQuote);
+        let ready = session.attach(expr, name, a).unwrap();
+        std.panic.assert(session.attach(ready, name, a) matches error ComptimeErr.InvalidQuote);
+        std.panic.assert(session.prepare(pool.ref, ready, false, true) matches error ComptimeErr.InvalidQuote);
+        let (index, output) = session.prepare(pool.ref, ready, true, false).unwrap();
+        std.panic.assert_eq(index, 0u32);
+        std.panic.assert(output.is_none());
+        std.panic.assert_eq(session.preparations()[0usize].*, meta_session.Preparation.check(ready));
+        std.panic.assert(session.prepare(pool.ref, expr, true, false) matches error ComptimeErr.InvalidQuote);
+    }
+}
+
+test pattern_constant_checks_session_shape_and_integer_range {
+    var pool = SemanticPool<>.new();
+    let optional = pool.alloc_term(RawTermTag.OPTIONAL, TermId.TY_U8.raw_u32());
+    var session = MetaSession.pattern(pool.ref);
+    var wrong = MetaSession.pattern(pool.ref);
+    let args = [42u32, 256u32];
+    for i in 0usize..args.len() {
+        let number = pool.alloc_term(RawTermTag.VAL_INT, args[i].*);
+        let input = session.add_input(PatternConstant { ty: TermId.TY_INTEGER, value: number }).unwrap();
+        var b = builder();
+        let target = b.push_expr(RawOp.TYPE_VALUE, TermId.TY_U8.raw_u32().as(u64), ty(TermId.TY_TYPE));
+        let serial = b.push_expr(RawOp.LIT_U64, session.id(), ty(TermId.TY_U64));
+        let id = b.push_expr(RawOp.LIT_U64, input.as(u64), ty(TermId.TY_U32));
+        let root = call(b.ref, .pattern_input_constant_as, [target, serial, id].as_slice(), optional);
+        let body = b.finish(root).unwrap();
+        for tier in 0usize..2usize {
+            let term = evaluate(pool.ref, body.ref, session.ref, tier != 0usize).unwrap();
+            std.panic.assert_eq(pool.tag_of(term), if i == 0usize { RawTermTag.VAL_OPT_SOME } else { RawTermTag.VAL_OPT_NONE });
+            std.panic.assert(evaluate(pool.ref, body.ref, wrong.ref, tier != 0usize) matches error ComptimeErr.InvalidQuote);
+        }
+    }
+}

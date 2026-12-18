@@ -1,0 +1,187 @@
+{-
+    The same dispatch runs during direct interpretation and bytecode
+    execution. All identities are checked against the current invocation.
+    Results are ordinary values in the current VM arena.
+-}
+use arena.ArenaObjKind;
+use engine.{ComptimeErr, comptime_host_observe, comptime_side_effect}
+use kernel.Vm;
+use luna_base.SymId;
+use luna_body_ir.IntrinsicOperation;
+use luna_pool.{RawTermTag, TermId}
+use meta_session.{FrozenFunction, MetaSession, PipelineArtifact}
+use std.prelude.*;
+use val.ComptimeVal;
+
+impl:session_ops Vm {
+    fn identity(*self, value: ComptimeVal) -> !ComptimeErr u64 {
+        let n = self.arena.int_value(value).ok_or(ComptimeErr.InvalidValue)!;
+        return error ComptimeErr.InvalidValue while n < 0i128 or n > u64.MAX.as(i128);
+        n.as(u64)
+    }
+
+    fn name_id(*self, value: ComptimeVal, symbol: bool) -> !ComptimeErr SymId {
+        if value.as_term_id() is term? do {
+            let tag = if symbol { RawTermTag.VAL_SYMBOL } else { RawTermTag.VAL_STR }
+            return error ComptimeErr.InvalidValue while self.pool.*.tag_of(term) != tag;
+        } else {
+            let tag = if symbol { ArenaObjKind.SYMBOL } else { ArenaObjKind.STR }
+            return error ComptimeErr.InvalidValue while self.arena.row(value)!.kind != tag;
+        }
+        SymId.new(self.index_of(value)!).ok_or(ComptimeErr.InvalidValue)
+    }
+
+    fn string_id(*self, id: SymId) -> !ComptimeErr ComptimeVal {
+        self.arena.allocate(ArenaObjKind.STR, TermId.TY_STR, id.raw_u32(), 0usize, 0usize)
+    }
+
+    fn function_info(*self, fun: *FrozenFunction, op: IntrinsicOperation, domain: TermId) -> !ComptimeErr ComptimeVal {
+        op match {
+            .iir_func_symbol => self.string_id(fun.symbol.*),
+            .iir_func_body_sexpr => self.string_id(fun.body_sexpr.*),
+            .iir_func_return_type => self.string_id(fun.return_type.*),
+            .iir_func_op_count => self.arena.unsigned(fun.op_count.*.as(u64), TermId.TY_USIZE),
+            .iir_func_block_count => self.arena.unsigned(fun.block_count.*.as(u64), TermId.TY_USIZE),
+            .iir_func_param_names or .iir_func_param_types => {
+                let count = fun.parameters.len();
+                let list = self.arena.allocate(ArenaObjKind.LIST, domain, u32.MAX, count, 0usize)!;
+                for i in 0usize..count {
+                    self.tick()!;
+                    let p = fun.parameters.get(i).unwrap();
+                    let v = self.string_id(if op == .iir_func_param_names { p.name } else { p.type_name })!;
+                    self.arena.replace(list, i, v)!;
+                }
+                list
+            },
+            _ => error ComptimeErr.InvalidBody,
+        }
+    }
+
+    fn iir_query(*self, op: IntrinsicOperation, ty: TermId, args: Slice<ComptimeVal>) -> #comptime_side_effect !ComptimeErr ComptimeVal {
+        let flag = op == .iir_verify_handle or op == .iir_emit_artifact;
+        return error ComptimeErr.InvalidBody while if flag { ty != TermId.TY_BOOL } else { self.pool.*.tag_of(ty) != RawTermTag.OPTIONAL }
+        let missing = if flag { ComptimeVal.FALSE } else { ComptimeVal.null_of(ty) }
+        let id = self.identity(args[0usize].*)!;
+        let session? = self.session.* else { return missing; }
+        return missing while session.id() != id;
+        let fun? = session.function else { return missing; }
+        return ComptimeVal.TRUE while op == .iir_verify_handle;
+        if op == .iir_emit_artifact {
+            let artifact = PipelineArtifact {
+                kind: self.name_id(args[1usize].*, false)!,
+                name: self.name_id(args[2usize].*, false)!,
+                content: self.name_id(args[3usize].*, false)!,
+            }
+            return ComptimeVal.FALSE while artifact.name == SymId.EMPTY or artifact.kind == SymId.EMPTY;
+            let accepted = comptime_side_effect(.emit_artifact(artifact))#!;
+            return ComptimeVal.FALSE while accepted != ComptimeVal.TRUE;
+            session.artifacts.push(artifact);
+            return ComptimeVal.TRUE;
+        }
+        let inner = TermId.from_raw(self.pool.*.data_of(ty)).ok_or(ComptimeErr.InvalidBody)!;
+        let value = self.function_info(fun, op, inner)!;
+        self.arena.aggregate(ArenaObjKind.OPTIONAL, ty, u32.MAX, [value].as_slice())
+    }
+
+    fn expression_token(*self, session: *MetaSession, ty: TermId, id: u32) -> !ComptimeErr ComptimeVal {
+        let expr = session.fragment(id).ok_or(ComptimeErr.InvalidQuote)!;
+        let tokens =
+            [
+                self.arena.unsigned(session.id(), TermId.TY_U64)!,
+                self.arena.unsigned(id.as(u64), TermId.TY_U32)!,
+                ComptimeVal.from_term_id(expr.result.core.*),
+            ];
+        self.arena.aggregate(ArenaObjKind.TUPLE, ty, u32.MAX, tokens.as_slice())
+    }
+
+    fn constant_input(*self, session: *MetaSession, ty: TermId, id: u32, target: ComptimeVal) -> #comptime_host_observe !ComptimeErr ComptimeVal {
+        let pool = self.pool.*;
+        let domain = target.as_term_id().ok_or(ComptimeErr.InvalidQuote)!;
+        return error ComptimeErr.InvalidBody while pool.tag_of(ty) != RawTermTag.OPTIONAL or pool.data_of(ty) != domain.raw_u32();
+        let slot = session.inputs.get(id.as(usize)).ok_or(ComptimeErr.InvalidQuote)!;
+        let entry? = slot else { return ComptimeVal.null_of(ty); }
+        let result = if entry.ty == domain {
+            self.arena.thaw_from_term(pool, entry.value, domain)!
+        } else {
+            return ComptimeVal.null_of(ty) while entry.ty != TermId.TY_INTEGER;
+            let repr = self.layout_integer(domain)#!;
+            return ComptimeVal.null_of(ty) while pool.integer_shape(repr).is_none();
+            let integer = self.arena.thaw_from_term(pool, entry.value, entry.ty)!;
+            let value = self.big(integer)!;
+            self.store_number(value.ref, repr)! {
+                .IntegerOverflow => return ComptimeVal.null_of(ty),
+                e => return error e,
+            }
+        }
+        self.arena.aggregate(ArenaObjKind.OPTIONAL, ty, u32.MAX, [result].as_slice())
+    }
+
+    fn session_op(
+        *self,
+        op: IntrinsicOperation,
+        ty: TermId,
+        args: Slice<ComptimeVal>,
+    ) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr ComptimeVal {
+        if
+            op
+                matches .iir_verify_handle
+                or .iir_emit_artifact
+                or .iir_func_symbol
+                or .iir_func_return_type
+                or .iir_func_body_sexpr
+                or .iir_func_op_count
+                or .iir_func_block_count
+                or .iir_func_param_names
+                or .iir_func_param_types
+        {
+            return self.iir_query(op, ty, args)#;
+        }
+        let session = self.session.*.ok_or(ComptimeErr.InvalidQuote)!;
+        if op == .code_wrap_expr {
+            let code = self.witness(args[0usize].*)!;
+            return self.expression_token(session, ty, session.wrap(code)!);
+        }
+        let start = (op == .pattern_input_constant_as).select(1usize, 0usize);
+        let serial = self.identity(args[start].*)!;
+        return error ComptimeErr.InvalidQuote while serial != session.id();
+        let raw = self.identity(args[start + 1usize].*)!;
+        return error ComptimeErr.InvalidQuote while raw >= u32.MAX.as(u64);
+        let id = raw.as(u32);
+        let pool = self.pool.*;
+        op match {
+            .pattern_input_constant_as => self.constant_input(session, ty, id, args[0usize].*)#,
+            .code_binding_type => {
+                return error ComptimeErr.InvalidBody while ty != TermId.TY_TYPE;
+                ComptimeVal.from_term_id(session.binding(id).ok_or(ComptimeErr.InvalidQuote)!.core)
+            },
+            .code_bind_port => {
+                let port = self.name_id(args[2usize].*, true)!;
+                let other = self.identity(args[3usize].*)!;
+                let binding = self.identity(args[4usize].*)!;
+                return error ComptimeErr.InvalidQuote while other != session.id() or binding >= u32.MAX.as(u64);
+                self.expression_token(session, ty, session.attach(id, port, binding.as(u32))!)
+            },
+            .code_from_binding => {
+                let result = session.binding(id).ok_or(ComptimeErr.InvalidQuote)!;
+                let fresh = session.append(.binding(id), result, 0usize)!;
+                self.expression_token(session, ty, fresh)
+            },
+            .code_binding_tuple_elem => {
+                let index = self.identity(args[2usize].*)!;
+                return error ComptimeErr.IndexOutOfBounds while index > usize.MAX.as(u64);
+                self.expression_token(session, ty, session.project(pool, id, index.as(usize))!)
+            },
+            .tuple_pat_prep_bind or .tuple_pat_prep_try_bind or .tuple_pat_prep_test => {
+                let (step, binding) = session.prepare(pool, id, op == .tuple_pat_prep_test, op == .tuple_pat_prep_try_bind)!;
+                let sid = self.arena.unsigned(serial, TermId.TY_U64)!;
+                let key = self.arena.unsigned(step.as(u64), TermId.TY_U32)!;
+                if binding is b? do {
+                    let bound = self.arena.unsigned(b.as(u64), TermId.TY_U32)!;
+                    return self.arena.aggregate(ArenaObjKind.TUPLE, ty, u32.MAX, [sid, key, bound].as_slice());
+                }
+                self.arena.aggregate(ArenaObjKind.TUPLE, ty, u32.MAX, [sid, key].as_slice())
+            },
+            _ => error ComptimeErr.InvalidBody,
+        }
+    }
+}

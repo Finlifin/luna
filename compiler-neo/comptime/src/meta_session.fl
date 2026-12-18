@@ -1,0 +1,227 @@
+{-
+    Per-invocation capabilities for compiler protocols. Only an IIR provider
+    can supply a frozen snapshot. Pattern generators instead receive an
+    append-only journal of checked fragments, bindings and preparation steps.
+    No VM register, arena handle or address becomes a source-level capability.
+-}
+use cmtt.CodeWitness;
+use engine.ComptimeErr;
+use luna_base.{DeclId, SymId}
+use luna_pool.{RawTermTag, SemanticPool, TermId, TypeRef}
+use std.prelude.*;
+use std.sync.AtomicU64;
+use std.sync.atomics.static_atomic_u64;
+
+static next_session: AtomicU64 = static_atomic_u64(1u64);
+
+pub struct IirParameter {
+    pub name: SymId,
+    pub type_name: SymId,
+}
+
+derive Copy, Clone for IirParameter;
+
+pub struct FrozenFunction {
+    pub symbol: SymId,
+    pub parameters: Vec<IirParameter>,
+    pub return_type: SymId,
+    pub op_count: usize,
+    pub block_count: usize,
+    pub body_sexpr: SymId,
+}
+
+pub struct PipelineArtifact {
+    pub kind: SymId,
+    pub name: SymId,
+    pub content: SymId,
+}
+
+derive Copy, Clone, Eq, Debug for PipelineArtifact;
+
+pub struct PatternConstant {
+    pub ty: TermId,
+    pub value: TermId,
+}
+
+derive Copy, Clone for PatternConstant;
+
+pub enum FragmentOrigin {
+    quoted(CodeWitness),
+    binding(u32),
+    field { binding: u32, index: usize },
+    substitution { source: u32, port: SymId, binding: u32 },
+}
+
+pub struct BoundFragment {
+    pub origin: FragmentOrigin,
+    pub result: TypeRef,
+    unbound: usize,
+}
+
+pub enum Preparation {
+    bind { fragment: u32, binding: u32 },
+    try_bind { fragment: u32, binding: u32 },
+    check(u32),
+}
+
+derive Copy, Clone, Eq, Debug for Preparation;
+
+struct Mark {
+    artifacts: usize,
+    fragments: usize,
+    bindings: usize,
+    steps: usize,
+}
+
+derive Copy, Clone for Mark;
+
+pub struct MetaSession {
+    serial: u64,
+    pool: u64,
+    function: ?FrozenFunction = null,
+    product: ?DeclId = null,
+    artifacts: Vec<PipelineArtifact> = Vec<PipelineArtifact>.new(),
+    inputs: Vec<?PatternConstant> = Vec<?PatternConstant>.new(),
+    fragments: Vec<BoundFragment> = Vec<BoundFragment>.new(),
+    bindings: Vec<TypeRef> = Vec<TypeRef>.new(),
+    steps: Vec<Preparation> = Vec<Preparation>.new(),
+}
+
+impl MetaSession {
+    fn fresh() -> u64 = next_session.fetch_update(.relaxed, .relaxed, |id| id.checked_add(1u64)).expect("meta session identity space exhausted");
+
+    pub fn pipeline(pool: *SemanticPool<>, function: FrozenFunction) -> Self {
+        Self { serial: Self.fresh(), pool: pool.session_id(), function: function }
+    }
+
+    pub fn pattern(pool: *SemanticPool<>, .product: ?DeclId = null) -> Self {
+        Self { serial: Self.fresh(), pool: pool.session_id(), product: product }
+    }
+
+    pub fn id(*self) -> u64 = self.serial.*;
+    pub fn is_pipeline(*self) -> bool = self.function matches _?;
+    pub fn emitted(*self) -> &self.artifacts.buffer() Slice<PipelineArtifact> = self.artifacts.as_slice();
+    pub fn preparations(*self) -> &self.steps.buffer() Slice<Preparation> = self.steps.as_slice();
+    pub fn fragment(*self, id: u32) -> &self.fragments.buffer() ?*BoundFragment = self.fragments.get_ref(id.as(usize));
+    pub fn binding(*self, id: u32) -> ?TypeRef = self.bindings.get(id.as(usize));
+
+    fn mark(*self) -> Mark {
+        Mark { artifacts: self.artifacts.len(), fragments: self.fragments.len(), bindings: self.bindings.len(), steps: self.steps.len() }
+    }
+
+    fn rollback(*self, mark: Mark) {
+        self.artifacts.truncate(mark.artifacts);
+        self.fragments.truncate(mark.fragments);
+        self.bindings.truncate(mark.bindings);
+        self.steps.truncate(mark.steps);
+    }
+
+    fn index(*self, n: usize) -> !ComptimeErr u32 {
+        return error ComptimeErr.InvalidQuote while (self.function matches _?) or n >= u32.MAX.as(usize);
+        n.as(u32)
+    }
+
+    pub fn add_input(*self, value: ?PatternConstant) -> !ComptimeErr u32
+    where
+        outcomes modify(self) and read(.heap, .external) and write(.heap, .external) and kill(self.inputs.buffer(), .heap, .external) and system(),
+    {
+        let id = self.index(self.inputs.len())!;
+        self.inputs.push(value);
+        id
+    }
+
+    pub fn add_binding(*self, t: TypeRef) -> !ComptimeErr u32
+    where
+        outcomes modify(self) and read(.heap, .external) and write(.heap, .external) and kill(self.bindings.buffer(), .heap, .external) and system(),
+    {
+        let id = self.index(self.bindings.len())!;
+        self.bindings.push(t);
+        id
+    }
+
+    fn append(*self, origin: FragmentOrigin, result: TypeRef, unbound: usize) -> !ComptimeErr u32 {
+        let id = self.index(self.fragments.len())!;
+        self.fragments.push(BoundFragment { origin: origin, result: result, unbound: unbound });
+        id
+    }
+
+    pub fn wrap(*self, code: CodeWitness) -> !ComptimeErr u32
+    where
+        outcomes modify(self) and read(.heap, .external) and write(.heap, .external) and kill(self.fragments.buffer(), .heap, .external) and system(),
+    {
+        return error ComptimeErr.InvalidQuote while code.is_pattern;
+        let result = TypeRef.pure_core(code.result);
+        let missing = code.ports.len();
+        self.append(.quoted(code), result, missing)
+    }
+
+    -- An extension references the old immutable fragment. This retains all
+    -- captures and lets two branches discharge the same port independently.
+    fn port(*self, expr: u32, name: SymId) -> !ComptimeErr TypeRef {
+        var current = expr;
+        while true {
+            let row? = self.fragment(current) else { return error ComptimeErr.InvalidQuote; }
+            row.origin match {
+                .quoted(witness) => return witness.find(name).ok_or(ComptimeErr.InvalidQuote)!.ty,
+                .substitution { source, port, binding: _ } => {
+                    return error ComptimeErr.InvalidQuote while port.* == name or source.* >= current;
+                    current = source.*;
+                },
+                _ => return error ComptimeErr.InvalidQuote,
+            }
+        }
+        error ComptimeErr.InvalidQuote
+    }
+
+    fn attach(*self, expr: u32, name: SymId, binding: u32) -> !ComptimeErr u32 {
+        let ty = self.binding(binding).ok_or(ComptimeErr.InvalidQuote)!;
+        let expected = self.port(expr, name)!;
+        return error ComptimeErr.InvalidQuote while expected != ty and expected != TypeRef.pure_core(TermId.TY_ANY);
+        let row = self.fragment(expr).unwrap();
+        let value = row.result.*;
+        let missing = row.unbound.*;
+        return error ComptimeErr.InvalidQuote while missing == 0usize;
+        self.append(.substitution { source: expr, port: name, binding: binding }, value, missing - 1usize)
+    }
+
+    fn project(*self, pool: *SemanticPool<>, binding: u32, index: usize) -> !ComptimeErr u32 {
+        let t = self.binding(binding).ok_or(ComptimeErr.InvalidQuote)!;
+        let head = self.product.*.ok_or(ComptimeErr.InvalidQuote)!;
+        return error ComptimeErr.InvalidQuote while pool.tag_of(t.core) != RawTermTag.NORMAL_FORM_TYPE
+            or pool.extra_word(t.core, 0usize) != head.raw_u32()
+            or pool.extra_word(t.core, 1usize) != 1u32;
+        let arg = TermId.from_raw(pool.extra_word(t.core, 2usize).ok_or(ComptimeErr.InvalidQuote)!).ok_or(ComptimeErr.InvalidQuote)!;
+        let fields = pool.product_items(arg)! {
+            _ => return error ComptimeErr.InvalidQuote,
+        }
+        let field = fields.get(index).ok_or(ComptimeErr.IndexOutOfBounds)!;
+        let result = TypeRef.with_env(field, t.env);
+        self.append(.field { binding: binding, index: index }, result, 0usize)
+    }
+
+    fn prepare(*self, pool: *SemanticPool<>, expr: u32, test_only: bool, optional: bool) -> !ComptimeErr Tuple<u32, ?u32> {
+        let row = self.fragment(expr).ok_or(ComptimeErr.InvalidQuote)!;
+        return error ComptimeErr.InvalidQuote while row.unbound.* != 0usize;
+        let result = row.result.*;
+        let step = self.index(self.steps.len())!;
+        if test_only {
+            return error ComptimeErr.InvalidQuote while result != TypeRef.pure_core(TermId.TY_BOOL);
+            self.steps.push(.check(expr));
+            return (step, null);
+        }
+        let target = if optional {
+            return error ComptimeErr.InvalidQuote while pool.tag_of(result.core) != RawTermTag.OPTIONAL;
+            let inner = TermId.from_raw(pool.data_of(result.core)).ok_or(ComptimeErr.InvalidQuote)!;
+            TypeRef.with_env(inner, result.env)
+        } else {
+            result
+        }
+        let id = self.add_binding(target)!;
+        if optional {
+            self.steps.push(.try_bind { fragment: expr, binding: id });
+        } else {
+            self.steps.push(.bind { fragment: expr, binding: id });
+        }
+        (step, id)
+    }
+}
