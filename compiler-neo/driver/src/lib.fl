@@ -17,6 +17,7 @@ pub use requests.{
     InspectKind,
     OutputFormat,
     PkgOpKind,
+    ProjectionArtifact,
     QueryKind,
     SemanticRequest,
     SessionOptions,

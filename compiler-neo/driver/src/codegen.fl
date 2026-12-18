@@ -14,6 +14,7 @@ use std.prelude.*;
 struct Bindings {
     world: ImplOverlay<> = ImplOverlay<>.new(),
     allocation: ?AllocationContract = null,
+    pipeline: pipeline_session.Plan = pipeline_session.Plan {},
 }
 
 fn failure(fc: *Fcu<>, id: DeclId, stage: str, reason: str) -> DriverErr {
@@ -99,8 +100,21 @@ fn instances(
             continue while source.pkg != pkg or source.owner.modifiers.is_comptime or source.owner.lexical_parent.is_some();
             let is_test = source.owner.item_tag == .test_def;
             continue while not is_test and source.owner.item_tag != .fn_def;
+            continue while bindings.pipeline.needs_arguments(id);
             let meta = fc.decls.metadata(id).unwrap();
             continue while not is_test and not meta.exported and fc.strings.get(meta.name).unwrap_or("") != "main";
+            root(queue.ref, id)!;
+        }
+    }
+
+    -- A non-generic projection is an entry even with private visibility.
+    -- Generic projections are reached through concrete caller instances.
+    for i in 0usize..bindings.pipeline.jobs.len() {
+        let job = bindings.pipeline.jobs[i];
+        continue while not job.standalone.*;
+        let id = job.target.*;
+        let source = fc.decls.source(id).ok_or(DriverErr.CompilationFailed)!;
+        if source.pkg == pkg {
             root(queue.ref, id)!;
         }
     }
@@ -127,6 +141,7 @@ fn instances(
             }
         }
         unit.refresh_hash(fc.pool);
+        bindings.pipeline.dispatch<fc, unit.ref>()!;
         if dump is text? do {
             text.push_str("\n (after ");
             text.push_str(luna_iir.dump_iir(unit.ref, fc.pool).as_str());

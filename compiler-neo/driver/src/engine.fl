@@ -157,11 +157,14 @@ where
     fn try_response(*self, result: DriverResponse<>) -> ![AllocErr, DriverErr] DriverResponse<.A = A, .allocator = alloc> {
         var diags = Vec<CompilerDiag<>, .A = A, .allocator = alloc>.new();
         diags.try_append(result.ref.diagnostics)!;
+        var artifacts = Vec<requests.ProjectionArtifact, .A = A, .allocator = alloc>.new();
+        artifacts.try_append(result.ref.artifacts)!;
         DriverResponse<.A = A, .allocator = alloc> {
             exit_code: result.exit_code,
             payload: String<.A = A, .allocator = alloc>.try_from_str(result.payload.as_str())!,
             sources: result.sources,
             diagnostics: diags,
+            artifacts: artifacts,
         }
     }
 }

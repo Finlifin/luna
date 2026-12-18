@@ -166,13 +166,20 @@ fn compile_resolved(
         edit.trace(fc, inputs.as_slice());
     }
     analyze(fc, inputs.as_slice(), jobs, fuel, discard, .revision = revision)!;
-    let _ = pipeline_session.discover(fc, inputs.as_slice())!;
+    let projections = pipeline_session.discover(fc, inputs.as_slice())!;
     if bindings is output? do {
         if not inputs.is_empty() {
             output.world.* = luna_elab.protocol_overlay<fc>(inputs.get(0usize).unwrap());
         }
         if standard is pkg? do {
             output.allocation.* = allocation.bound_policy(fc, pkg, inputs.as_slice());
+        }
+        if not projections.is_empty() {
+            output.pipeline.jobs.* = projections;
+            output.pipeline.sources.* =
+                pipeline_session
+                    .Sources
+                    .take(files, ranges, links, names, paths, source_names, items, snapshot, attrs_root, builtin_root, sysroot_count, fuel);
         }
     }
     selected
@@ -316,7 +323,11 @@ fn process(
             shared.store(req, project.ref, sources.ref, fc, code, diags.ref, .revision = edit)!;
         }
     }
-    DriverResponse<> { exit_code: code, payload: payload, sources: sources, diagnostics: diags }
+    var artifacts = Vec<requests.ProjectionArtifact>.new();
+    if code == 0i32 {
+        artifacts.append(bindings.ref.pipeline.artifacts);
+    }
+    DriverResponse<> { exit_code: code, payload: payload, sources: sources, diagnostics: diags, artifacts: artifacts }
 }
 
 test check_frozen_source {

@@ -17,7 +17,10 @@ struct Projection {
     callback: DeclId,
     handle: TermId,
     seal: TermId,
+    standalone: bool,
 }
+
+derive Clone, Copy for Projection;
 
 -- A user package may declare a structurally identical type or even give
 -- it the same qualified spelling. Only the registered sysroot can supply
@@ -59,7 +62,19 @@ fn callback_signature(fc: *Fcu<>, input: luna_elab.UnitInput, target: DeclId, ca
     let seal = fc.field_type(d, fields.len())?;
     let witness = compiler_decl(fc, input, seal, "meta.compilation.IIR", "Seal")?;
     return null while fc.field_count(witness) != 0usize;
-    Projection { target: target, callback: callback, handle: handle, seal: seal }
+    let file = input.for_decl(target)?;
+    let owner = file.owner(target)?;
+    var standalone = true;
+    if owner.lexical_parent is parent? do {
+        standalone = file.owner(file.relocate(parent)?)?.item_tag == .mod_def;
+    }
+    for i in 0usize..file.hir.node(owner.node)?.children.len_usize() {
+        let n = file.hir.node(file.hir.child(owner.node, i)?)?;
+        if n.element matches .clause(.clause_parameter) {
+            standalone = false;
+        }
+    }
+    Projection { target: target, callback: callback, handle: handle, seal: seal, standalone: standalone }
 }
 
 -- Interface validation runs after the declaration and constant barriers,
@@ -100,6 +115,193 @@ fn discover(fc: *Fcu<>, inputs: Slice<luna_elab.UnitInput>) -> !DriverErr Vec<Pr
     plan
 }
 
+-- Own sources only while this code-generation request has concrete
+-- projection work. UnitInput stores borrows and is reconstructed at each
+-- invocation, after all vectors have moved to their final address.
+struct Sources {
+    files: Vec<luna_hir.FileHir<>>,
+    ranges: Vec<ExtraSlice>,
+    links: Vec<?DeclId>,
+    names: Vec<SymId>,
+    paths: Vec<SymId>,
+    index: luna_elab.SourceNames,
+    items: luna_elab.LanguageItems,
+    build: luna_elab.BuildInputs,
+    attrs: ?luna_base.ModuleId,
+    builtin_root: ?luna_base.ModuleId,
+    sysroot_count: usize,
+    fuel: u64,
+}
+
+impl Sources {
+    fn take(
+        files: Vec<luna_hir.FileHir<>>,
+        ranges: Vec<ExtraSlice>,
+        links: Vec<?DeclId>,
+        names: Vec<SymId>,
+        paths: Vec<SymId>,
+        index: luna_elab.SourceNames,
+        items: luna_elab.LanguageItems,
+        build: luna_elab.BuildInputs,
+        attrs: ?luna_base.ModuleId,
+        builtin_root: ?luna_base.ModuleId,
+        count: usize,
+        fuel: u64,
+    ) -> Self {
+        Self {
+            files: files,
+            ranges: ranges,
+            links: links,
+            names: names,
+            paths: paths,
+            index: index,
+            items: items,
+            build: build,
+            attrs: attrs,
+            builtin_root: builtin_root,
+            sysroot_count: count,
+            fuel: fuel,
+        }
+    }
+
+    fn input(*self, d: DeclId) -> &self ?luna_elab.UnitInput {
+        return null while self.files.is_empty();
+        var source = luna_elab.UnitInput.new(self.files[0usize], self.ranges.get(0usize)?)?;
+        source.files = self.files.as_slice();
+        source.ranges = self.ranges.as_slice();
+        source.links = self.links;
+        source.package_names = self.names.as_slice();
+        source.module_names = self.paths.as_slice();
+        source.source_names = self.index;
+        source.language_items = self.items;
+        source.build_inputs = self.build.*;
+        source.attrs_root = self.attrs.*;
+        source.builtin_root = self.builtin_root.*;
+        source.sysroot_count = self.sysroot_count.*;
+        source.for_decl(d)
+    }
+}
+
+fn number(fc: *Fcu<>, n: u64) -> TermId {
+    return fc.pool.alloc_term(RawTermTag.VAL_INT, n.as(u32)) while n <= i32.MAX.as(u64);
+    let low = n'bitvec[0..32].as(u32);
+    let high = n'bitvec[32..64].as(u32);
+    if high == 0u32 {
+        return fc.pool.intern(RawTermTag.VAL_INT_BIG, 0u32, [1u32, low].as_slice());
+    }
+    fc.pool.intern(RawTermTag.VAL_INT_BIG, 0u32, [2u32, low, high].as_slice())
+}
+
+fn handle(fc: *Fcu<>, unit: *IirUnit<>, job: Projection, session: *MetaSession) -> TermId {
+    let seal = fc.pool.intern(RawTermTag.VAL_NOMINAL, 0u32, [job.seal.raw_u32(), u32.MAX, 0u32].as_slice());
+    let words =
+        [
+            job.handle.raw_u32(),
+            u32.MAX,
+            5u32,
+            number(fc, session.id()).raw_u32(),
+            fc.pool.alloc_term(RawTermTag.VAL_STR, unit.symbol.*.raw_u32()).raw_u32(),
+            number(fc, unit.params.len().as(u64)).raw_u32(),
+            TermId.VAL_TRUE.raw_u32(),
+            seal.raw_u32(),
+        ];
+    fc.pool.intern(RawTermTag.VAL_NOMINAL, 0u32, words.as_slice())
+}
+
+fn snapshot(unit: *IirUnit<>, job: Projection) -> !DriverErr MetaSession where quote fc: *Fcu {
+    var failed = false;
+    var session =
+        prepare_pipeline_session(
+            fc,
+            unit,
+            |t| {
+                var label = String<>.new();
+                query_type.describe(fc, t.core, label.ref, 0usize)! {
+                    _ => failed = true,
+                }
+                if t.has_runtime_env() {
+                    std.fmt.format_into(label.ref, " (runtime origins {})", fc.pool.env_len(t.env));
+                }
+                label
+            },
+        )!;
+    return error codegen.failure(fc, job.target, "pipeline projection", "cannot describe the instantiated signature") while failed;
+    session
+}
+
+fn run_callback(unit: *IirUnit<>, job: Projection, sources: *Sources, session: *MetaSession) -> !DriverErr void where quote fc: *Fcu {
+    let read? = fc.decls.body(job.callback) else {
+        return error codegen.failure(fc, job.callback, "pipeline projection", "callback body is unavailable");
+    }
+    var input = sources.input(job.callback).ok_or(DriverErr.CompilationFailed)!;
+    input.meta_session = session;
+    var budget = VmBudget.default_budget();
+    budget.max_steps = sources.fuel.*;
+    var pt = luna_fcu.PerThread<fc>.new(0u8);
+    let args = [handle(fc, unit, job, session)];
+    var diags = Vec<luna_base.CompilerDiag<>>.new();
+    let value = luna_elab.eval_frozen(pt.ref, read.view(), args.as_slice(), budget.ref, .input = input)# {
+        luna_base.emit_diag(d) => frontend.record(diags.ref, d),
+    }
+    while diags.pop() is diagnostic? do {
+        fc.report(diagnostic);
+    }
+    let result = value! {
+        _ => return error codegen.failure(fc, job.target, "pipeline projection", "callback evaluation failed"),
+    }
+    if result != TermId.VAL_UNIT {
+        return error codegen
+            .failure(
+                fc,
+                job.target,
+                "pipeline projection",
+                "callback returned an error",
+            ) while fc.pool.tag_of(result) != RawTermTag.VAL_ERR_SUCCESS or fc.pool.extra_word(result, 1usize) != TermId.VAL_UNIT.raw_u32();
+    }
+}
+
+struct Plan {
+    jobs: Vec<Projection> = Vec<Projection>.new(),
+    sources: ?Sources = null,
+    artifacts: Vec<requests.ProjectionArtifact> = Vec<requests.ProjectionArtifact>.new(),
+}
+
+impl Plan {
+    fn needs_arguments(*self, id: DeclId) -> bool {
+        for i in 0usize..self.jobs.len() {
+            let job = self.jobs[i];
+            return not job.standalone.* while job.target.* == id;
+        }
+        false
+    }
+
+    fn dispatch(*self) -> !DriverErr void where quote fc: *Fcu, quote unit: *IirUnit {
+        let d = unit.key.decl.*;
+        for i in 0usize..self.jobs.len() {
+            let job = self.jobs.get(i).unwrap();
+            continue while job.target != d;
+            var session = snapshot<fc>(unit, job)!;
+            let source? = self.sources else { return error DriverErr.CompilationFailed; }
+            run_callback<fc>(unit, job, source, session.ref)!;
+            let records = session.emitted();
+            for j in 0usize..records.len() {
+                let record = records[j].*;
+                self
+                    .artifacts
+                    .push(
+                        requests.ProjectionArtifact {
+                            symbol: String<>.from_str(fc.strings.get(unit.symbol.*).ok_or(DriverErr.CompilationFailed)!),
+                            instance: unit.content_hash.*,
+                            kind: String<>.from_str(fc.strings.get(record.kind).ok_or(DriverErr.CompilationFailed)!),
+                            name: String<>.from_str(fc.strings.get(record.name).ok_or(DriverErr.CompilationFailed)!),
+                            content: String<>.from_str(fc.strings.get(record.content).ok_or(DriverErr.CompilationFailed)!),
+                        },
+                    );
+            }
+        }
+    }
+}
+
 fn local_name(fc: *Fcu<>, unit: *IirUnit<>, index: usize) -> ?SymId {
     let local = unit.params.get(index)?.local?;
     let read = fc.decls.body(unit.key.decl.*)?;
@@ -117,7 +319,7 @@ where
             and kill(fc.strings.buffer(), fc.strings.meta_view(), .heap)
             and system(),
 {
-    fc.strings.intern(value)! {
+    fc.strings.intern_generated(value)! {
         _ => error DriverErr.CompilationFailed,
     }
 }
@@ -241,7 +443,7 @@ fn install_pipeline_bindings(engine: *engine.DriverEngine<>) {
     engine
         .set_overlay(
             "compiler-neo/driver/fixtures/wave5/sysroot/meta/lib.fl",
-            "pub mod prelude {} pub mod compilation { pub enum CompileErr { Failed, } pub mod IIR { private struct Seal {} pub struct Func { raw_id:usize, raw_name:str, raw_param_count:usize, raw_is_frozen:bool, seal:Seal, } } }",
+            "pub pure comptime fn body(id:usize) -> ?str { .iir_func_body_sexpr'builtin(id) } pub comptime fn send(id:usize,k:str,n:str,c:str) -> bool { .iir_emit_artifact'builtin(id,k,n,c) } pub mod prelude {} pub mod compilation { pub enum CompileErr { Failed, } pub mod IIR { private struct Seal {} pub struct Func { raw_id:usize, raw_name:str, raw_param_count:usize, raw_is_frozen:bool, seal:Seal, } pub comptime fn publish(ir:Func) { if meta.body(ir.raw_id) is text? do { let _ = meta.send(ir.raw_id, \"frozen\", ir.raw_name, text); } } } }",
         )
         .unwrap();
     engine
@@ -269,4 +471,65 @@ test pipeline_projection_accepts_an_evaluated_constant_and_the_registered_handle
         eprintln("{}", result.diagnostics[i].message.as_str()).unwrap();
     }
     std.panic.assert_eq(result.exit_code, 0i32);
+}
+
+test pipeline_dispatch_publishes_only_successful_verified_instances {
+    use engine.DriverEngine;
+    let path = std.fmt.format("/tmp/luna-projection-run-{}.fl", std.process.id());
+    var driver = DriverEngine<>.new(SessionOptions.default_options());
+    install_pipeline_bindings(driver.ref);
+    let req = requests.SemanticRequest { path: path.as_str(), sysroot: "compiler-neo/driver/fixtures/wave5/sysroot" }
+    driver
+        .set_overlay(
+            req.path,
+            "^attrs.compilation.pipeline comptime fn emit(ir:meta.compilation.IIR.Func) { meta.compilation.IIR.publish(ir); } const project = {__flurry_pipeline_projection:emit} ^project fn calculate(value:u32) -> u32 { value }",
+        )
+        .unwrap();
+    let checked = driver.execute_semantic(.check_cmd, req).unwrap();
+    std.panic.assert_eq(checked.exit_code, 0i32);
+    std.panic.assert(checked.artifacts.is_empty());
+    let result = driver.execute_semantic(.dump_cmd(.iir), req).unwrap();
+    for i in 0usize..result.diagnostics.len() {
+        eprintln("{}", result.diagnostics[i].message.as_str()).unwrap();
+    }
+    std.panic.assert_eq(result.exit_code, 0i32);
+    std.panic.assert_eq(result.artifacts.len(), 1usize);
+    let artifact = result.artifacts[0usize];
+    std.panic.assert_eq(artifact.symbol.as_str(), "calculate");
+    std.panic.assert_eq(artifact.name.as_str(), "calculate");
+    std.panic.assert_eq(artifact.kind.as_str(), "frozen");
+    std.panic.assert(not artifact.content.is_empty() and result.payload.as_str().contains(artifact.content.as_str()));
+    driver
+        .set_overlay(
+            req.path,
+            "^attrs.compilation.pipeline comptime fn emit(ir:meta.compilation.IIR.Func) -> !meta.compilation.CompileErr void { meta.compilation.IIR.publish(ir); return error meta.compilation.CompileErr.Failed; } ^{__flurry_pipeline_projection:emit} fn calculate(value:u32) -> u32 { value }",
+        )
+        .unwrap();
+    let broken = driver.execute_semantic(.dump_cmd(.iir), req).unwrap();
+    std.panic.assert_eq(broken.exit_code, 1i32);
+    std.panic.assert(broken.artifacts.is_empty());
+    std.panic.assert(not broken.diagnostics.is_empty() and broken.diagnostics[0usize].message.as_str().contains("pipeline"));
+}
+
+test pipeline_dispatch_reaches_nested_declarations_and_concrete_call_edges {
+    use engine.DriverEngine;
+    let path = std.fmt.format("/tmp/luna-projection-mono-{}.fl", std.process.id());
+    var driver = DriverEngine<>.new(SessionOptions.default_options());
+    install_pipeline_bindings(driver.ref);
+    let req = requests.SemanticRequest { path: path.as_str(), sysroot: "compiler-neo/driver/fixtures/wave5/sysroot" }
+    driver
+        .set_overlay(
+            req.path,
+            "^attrs.compilation.pipeline comptime fn emit(ir:meta.compilation.IIR.Func) -> !meta.compilation.CompileErr void { meta.compilation.IIR.publish(ir); } const project = {__flurry_pipeline_projection:emit} ^project pub fn identity(value:T) -> T where T { value } pub fn public_entry(value:u32) -> u32 { identity(value) } mod private_namespace { ^{__flurry_pipeline_projection:emit} fn nested(x:u32) -> u32 { x } }",
+        )
+        .unwrap();
+    let result = driver.execute_semantic(.dump_cmd(.iir), req).unwrap();
+    for i in 0usize..result.diagnostics.len() {
+        eprintln("{}", result.diagnostics[i].message.as_str()).unwrap();
+    }
+    std.panic.assert_eq(result.exit_code, 0i32);
+    std.panic.assert_eq(result.artifacts.len(), 2usize);
+    let first = result.artifacts[0usize].symbol.as_str();
+    let last = result.artifacts[1usize].symbol.as_str();
+    std.panic.assert((first == "identity" and last == "nested") or (first == "nested" and last == "identity"));
 }

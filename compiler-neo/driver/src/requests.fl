@@ -141,6 +141,16 @@ pub enum DriverCommand {
 
 derive Clone, Copy, Eq, Debug for DriverCommand;
 
+-- These strings own their bytes. FCU symbol IDs and VM handles never
+-- escape into the client response.
+pub struct ProjectionArtifact {
+    pub symbol: String<>,
+    pub instance: luna_base.Digest256,
+    pub kind: String<>,
+    pub name: String<>,
+    pub content: String<>,
+}
+
 pub struct DriverResponse
 where
     .A: Type = DefaultAllocator,
@@ -151,6 +161,7 @@ where
     pub payload: String<.A = A, .allocator = allocator>,
     pub sources: SourceMap<>,
     pub diagnostics: Vec<CompilerDiag<>, .A = A, .allocator = allocator>,
+    pub artifacts: Vec<ProjectionArtifact, .A = A, .allocator = allocator> = Vec<ProjectionArtifact, .A = A, .allocator = allocator>.new(),
 }
 
 -- Borrow CLI strings for the duration of one request. SessionOptions
