@@ -34,6 +34,7 @@ struct Expressions where quote fc: *Fcu, OwnerPhase: Type {
     ambient: ?TypeRef = null,
     resume_type: ?TypeRef = null,
     site: HirNodeId,
+    indices: Vec<expr_iteration.InlineIndex> = Vec<expr_iteration.InlineIndex>.new(),
     loops: Vec<control.LoopScope> = Vec<control.LoopScope>.new(),
     loop_floor: usize = 0usize,
     unreachable: Vec<luna_base.DiagSpan>,
@@ -48,6 +49,7 @@ struct Expressions where quote fc: *Fcu, OwnerPhase: Type {
     impl use @cmtt.code;
     impl use @expr_stage.staged;
     impl use @expr_inline.inline_controls;
+    impl use @expr_iteration.iteration;
     impl use @expr_runtime.runtime;
     impl use @expr_sequences.sequences;
     impl use @expr_type_app.type_app;
@@ -153,13 +155,19 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         null
     }
 
-    fn reference(*self, id: HirNodeId, n: HirNode) -> !ElabErr ExprId {
+    fn reference(*self, id: HirNodeId, n: HirNode, .want: ?TypeRef = null) -> !ElabErr ExprId {
         let name = if self.kind(id) == .self_value {
             fc.strings.lookup("self").ok_or(ElabErr.InvalidDeclaration)!
         } else {
             n.name.unwrap_or(SymId.EMPTY)
         }
         if self.local(name) is slot? do {
+            for i in 0usize..self.indices.len() {
+                let bound = self.indices.get(i).unwrap();
+                if bound.slot == slot {
+                    return self.inline_integer(n, bound, want);
+                }
+            }
             if self.capture(slot) is index? do {
                 let t = self.unit.*.body.body.locals_slice()[slot.index()].ty.*;
                 return self.emit(n, RawOp.CAPTURE_READ, index.as(u64), t);
@@ -233,7 +241,12 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         tag match {
             .unit_val => self.emit(n, RawOp.UNIT, 0u64, ty(TermId.TY_UNIT)),
             .lit or .lit_conv or .symbol or .null_val => self.literal(n, tag, want)!,
-            .resolved_param or .resolved_local or .resolved_clause_param or .resolved_def or .path or .self_value => self.reference(id, n)!,
+            .resolved_param
+            or .resolved_local
+            or .resolved_clause_param
+            or .resolved_def
+            or .path
+            or .self_value => self.reference(id, n, .want = want)!,
             .comptime_block => self.staged_block(n, want)!,
             .block_expr or .unsafe_block => self.block(n, tag, want)!,
             .var_stmt or .let_stmt or .const_stmt => self.bind(n, tag)!,

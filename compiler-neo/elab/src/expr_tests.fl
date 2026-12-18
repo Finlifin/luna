@@ -919,3 +919,32 @@ test taking_a_type_does_not_retain_the_call_or_read_its_runtime_operand {
     std.panic.assert(not contains(body.ref, RawOp.FUNCTION));
     std.panic.assert(not contains(body.ref, RawOp.IF));
 }
+
+test inline_for_guards_only_emit_selected_iterations_and_check_empty_bodies {
+    var code = 0u16;
+    let body = program("fn run() -> u32 { var n = 0u32; inline for i if i != 1u32 in 0u32..=2u32 { n += i; } n }", code.ref).unwrap();
+    var count = 0usize;
+    for i in 0usize..body.ref.ops_slice().len() {
+        if body.ref.ops_slice()[i].* == RawOp.INT_ADD {
+            count += 1usize;
+        }
+    }
+    std.panic.assert_eq(count, 2usize);
+    std.panic.assert(not contains(body.ref, RawOp.LOOP));
+    std.panic.assert(not contains(body.ref, RawOp.IF));
+    std.panic.assert(program("fn f() { inline for i in 0u32..0u32 { let bad: bool = i; } }", code.ref) matches error ElabErr.TypeMismatch);
+    std.panic.assert(program("fn f(n:u32) { inline for i in 0u32..n { let _ = i; } }", code.ref) matches error _);
+}
+
+test inline_for_vm_uses_invocation_arguments_and_advances_after_continue {
+    var code = 0u16;
+    let body =
+        program(
+            "comptime fn sum(end:u32) -> u32 { var n = 0u32; inline for i in 0u32..end { if i == 2u32 { continue; } n += i; } n } fn run() -> u32 { inline if sum(4u32) == 4u32 { 42u32 } else { 0u32 } }",
+            code.ref,
+        )
+            .unwrap();
+    std.panic.assert(not contains(body.ref, RawOp.LOOP));
+    std.panic.assert(not contains(body.ref, RawOp.IF));
+    std.panic.assert_eq(literals.literal_index(body.ref, luna_body_ir.ExprId.new(0u32).unwrap()).unwrap(), 42u64);
+}

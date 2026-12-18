@@ -11,6 +11,8 @@ struct LoopScope {
     name: ?SymId,
     label: LocalIdx,
     has_exit: bool,
+    next_step: ?LocalIdx = null,
+    has_next: bool = false,
 }
 
 derive Clone, Copy for LoopScope;
@@ -221,6 +223,10 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             continue while name.is_some() and scope.name.* != name;
             let label = scope.label.*.raw_u32();
             if tag == .continue_expr {
+                if scope.next_step.* is next? do {
+                    scope.has_next.* = true;
+                    return self.emit(n, RawOp.BREAK, pack2(next.raw_u32(), 0u32), never);
+                }
                 return self.emit(n, RawOp.CONTINUE, label.as(u64), never);
             }
             scope.has_exit.* = true;

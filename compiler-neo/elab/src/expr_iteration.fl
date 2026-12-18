@@ -1,0 +1,221 @@
+{-
+    Inline ranges have a checked loop for ordinary normalization and VM
+    invocation. Runtime residuals instead substitute the index before
+    evaluating each guard. Continue exits just the current expansion,
+    while break exits the whole sequence, including nested labels.
+-}
+use control.LoopScope;
+use exprs.{Expressions, ty}
+use luna_base.SymId;
+use luna_body_ir.{ExprId, LocalIdx, RawOp, pack2}
+use luna_fcu.Fcu;
+use luna_hir.{HirNode, HirNodeId}
+use luna_pool.{RawTermTag, TermId, TypeRef}
+use std.prelude.*;
+use unit_elab.ElabErr;
+
+struct InlineIndex {
+    slot: LocalIdx,
+    value: i128,
+    domain: TypeRef,
+}
+
+derive Clone, Copy for InlineIndex;
+
+struct IndexRange {
+    low: HirNodeId,
+    high: HirNodeId,
+    closed: bool,
+    domain: TypeRef,
+    name: SymId,
+    guard: ?HirNodeId,
+    body: HirNodeId,
+}
+
+derive Clone, Copy for IndexRange;
+
+fn integer_value(fc: *Fcu<>, value: TermId) -> !ElabErr i128 {
+    let tag = fc.pool.tag_of(value);
+    if tag == RawTermTag.VAL_INT {
+        return fc.pool.data_of(value)'bitvec.as(i32).as(i128);
+    }
+    return error ElabErr.TypeMismatch while tag != RawTermTag.VAL_INT_BIG;
+    let count = fc.pool.extra_word(value, 0usize).ok_or(ElabErr.TypeMismatch)!;
+    let negative = count >= 0x8000_0000u32;
+    var i = count'bitvec[0..31].as(usize);
+    return error ElabErr.BudgetExhausted while i > 4usize;
+    var magnitude = 0u128;
+    while i > 0usize {
+        let limb = fc.pool.extra_word(value, i).ok_or(ElabErr.TypeMismatch)!;
+        magnitude = magnitude.wrapping_shl(32u32) + limb.as(u128);
+        i -= 1usize;
+    }
+    return i128.MIN while negative and magnitude == i128.MIN.unsigned_abs();
+    return error ElabErr.BudgetExhausted while magnitude > i128.MAX.as(u128);
+    if negative { -magnitude.as(i128) } else { magnitude.as(i128) }
+}
+
+impl:iteration Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
+    fn inline_integer(*self, n: HirNode, index: InlineIndex, want: ?TypeRef) -> !ElabErr ExprId {
+        var t = index.domain;
+        if t.core == TermId.TY_INTEGER {
+            if self.operand_type(want) is target? do {
+                if literals.int_info(target.core).is_some() {
+                    t = target;
+                }
+            }
+        }
+        let (width, signed) = literals.int_info(t.core).ok_or(ElabErr.TypeMismatch)!;
+        let v = index.value;
+        let magnitude = v.unsigned_abs();
+        if signed {
+            let limit = 1u128.wrapping_shl(width - 1u32);
+            return error ElabErr.TypeMismatch while magnitude > limit or (v >= 0i128 and magnitude == limit);
+        } else {
+            return error ElabErr.TypeMismatch while v < 0i128 or (width < 128u32 and magnitude >= 1u128.wrapping_shl(width));
+        }
+        if (signed and (v < i64.MIN.as(i128) or v > i64.MAX.as(i128))) or magnitude > u64.MAX.as(u128) {
+            let term = literals.wide_integer(fc, magnitude, v < 0i128);
+            return self.emit(n, RawOp.LIT_TERM, term.raw_u32().as(u64), t);
+        }
+        let op = if signed { RawOp.LIT_I64 } else { RawOp.LIT_U64 }
+        self.emit(n, op, v'bitvec[0..64].as(u64), t)
+    }
+
+    fn index_range(*self, n: HirNode) -> !ElabErr IndexRange {
+        let pattern = self.node(self.child(n, 0usize)!);
+        var index = pattern;
+        var guard: ?HirNodeId = null;
+        let .pattern(p) = pattern.element else { return error ElabErr.InvalidPattern; }
+        if self.input.hir.*.pat_tag(p) == .guard_pat {
+            guard = self.child(pattern, 1usize)!;
+            index = self.node(self.child(pattern, 0usize)!);
+        }
+        let .pattern(ip) = index.element else { return error ElabErr.InvalidPattern; }
+        let tag = self.input.hir.*.pat_tag(ip).ok_or(ElabErr.InvalidPattern)!;
+        return error ElabErr.InvalidPattern while tag != .binding and tag != .wild;
+        let source = self.child(n, 1usize)!;
+        let range = self.node(source);
+        return error ElabErr.InvalidControlFlow while self.kind(source) != .range_expr or range.children.len != 2u32;
+        let low = self.child(range, 0usize)!;
+        let high = self.child(range, 1usize)!;
+        let typed = if self.kind(low) == .lit { high } else { low }
+        let t = self.observe_type(typed, null)!;
+        return error ElabErr.TypeMismatch while literals.int_info(t.core).is_none();
+        IndexRange {
+            low: low,
+            high: high,
+            closed: range.flags == 3u16,
+            domain: t,
+            name: index.name.unwrap_or(SymId.EMPTY),
+            guard: guard,
+            body: self.child(n, 2usize)!,
+        }
+    }
+
+    fn index_bound(*self, id: HirNodeId, t: TypeRef) -> !ElabErr i128 {
+        let mark = self.unit.*.body.checkpoint();
+        self.staging.* = true;
+        let result = self.check(id, t);
+        self.staging.* = false;
+        let folded = self.fold_term(result!);
+        self.unit.*.body.rollback(mark);
+        integer_value(fc, folded!)
+    }
+
+    fn iteration_block(*self, n: HirNode, statements: Slice<ExprId>) -> !ElabErr ExprId {
+        self.unit.*.body.block(statements, null, ty(TermId.TY_VOID), .span = n.span)! {
+            _ => return error ElabErr.InvalidControlFlow,
+        }
+    }
+
+    fn leave_iteration(*self, n: HirNode, label: LocalIdx) -> ExprId {
+        self.emit(n, RawOp.BREAK, pack2(label.raw_u32(), 0u32), ty(TermId.TY_NORETURN))
+    }
+
+    fn wrap_exits(*self, n: HirNode, label: LocalIdx, body: ExprId) -> !ElabErr ExprId {
+        let steps = [body, self.leave_iteration(n, label)];
+        let step = self.iteration_block(n, steps.as_slice())!;
+        self.emit(n, RawOp.LOOP, pack2(label.raw_u32(), step.raw_u32()), ty(TermId.TY_VOID))
+    }
+
+    fn checked_iteration(*self, n: HirNode) -> !ElabErr ExprId {
+        let mark = self.unit.*.slots.len();
+        let limits = self.index_range(n)!;
+        let t = limits.domain;
+        let void = ty(TermId.TY_VOID);
+        let lower = self.check(limits.low, t)!;
+        let upper = self.check(limits.high, t)!;
+        let start = self.materialize(n, lower, .mutable = true, .is_comptime = true)!;
+        let end = self.materialize(n, upper, .is_comptime = true)!;
+        let label = self.declare(SymId.EMPTY, void, false, false)!;
+        let advance = self.declare(SymId.EMPTY, void, false, false)!;
+        let slot = self.declare(limits.name, t, false, true)!;
+        self.loops.push(LoopScope { name: n.name, label: label, next_step: advance, has_exit: false });
+        let guard: ?ExprId = if limits.guard is id? do { self.check(id, ty(TermId.TY_BOOL))! } else { null }
+        var body = self.check(limits.body, null)!;
+        if guard is g? do {
+            body = self.branch(n, g, body, null)!;
+        }
+        let scope = self.loops.pop().unwrap();
+        if scope.has_next {
+            body = self.wrap_exits(n, advance, body)!;
+        }
+        var steps = Vec<ExprId>.new();
+        steps.push(self.emit(n, RawOp.LET, pack2(slot.raw_u32(), start.value.raw_u32()), void));
+        steps.push(body);
+        let compare = pack2(start.value.raw_u32(), end.value.raw_u32());
+        let limit = if limits.closed { RawOp.INT_LE } else { RawOp.INT_LT }
+        let cond = self.emit(n, limit, compare, ty(TermId.TY_BOOL));
+        if limits.closed {
+            let at_end = self.emit(n, RawOp.INT_EQ, compare, ty(TermId.TY_BOOL));
+            steps.push(self.branch(n, at_end, self.leave_iteration(n, label), null)!);
+        }
+        let one = self.inline_integer(n, InlineIndex { slot: slot, domain: t, value: 1i128 }, null)!;
+        let increment = self.emit(n, RawOp.INT_ADD, pack2(start.value.raw_u32(), one.raw_u32()), t);
+        let rows = self.unit.*.body.body;
+        let view = luna_body_ir.BodyExprView<.body = rows> { id: start.value }
+        let .local_read(cursor) = view else { return error ElabErr.InvalidExpression; }
+        steps.push(self.emit(n, RawOp.ASSIGN_LOCAL, pack2(cursor.raw_u32(), increment.raw_u32()), void));
+        let step = self.iteration_block(n, steps.as_slice())!;
+        let run = self.branch(n, cond, step, self.leave_iteration(n, label))!;
+        let cycle = self.emit(n, RawOp.LOOP, pack2(label.raw_u32(), run.raw_u32()), void);
+        self.unit.*.slots.truncate(mark);
+        let setup = [start.binding, end.binding];
+        self.finish_steps(n, setup.as_slice(), cycle)
+    }
+
+    fn expand_iteration(*self, n: HirNode) -> !ElabErr ExprId {
+        let limits = self.index_range(n)!;
+        let mark = self.unit.*.slots.len();
+        var i = self.index_bound(limits.low, limits.domain)!;
+        let end = self.index_bound(limits.high, limits.domain)!;
+        let label = self.declare(SymId.EMPTY, ty(TermId.TY_VOID), false, false)!;
+        let slot = self.declare(limits.name, limits.domain, false, true)!;
+        var steps = Vec<ExprId>.new();
+        var exits = false;
+        while i < end or (limits.closed and i == end) {
+            self.unit.*.budgets.spend(1u64)!;
+            self.indices.push(InlineIndex { slot: slot, domain: limits.domain, value: i });
+            let keep = if limits.guard is condition? do { self.inline_condition(condition)! } else { true }
+            if keep {
+                let advance = self.declare(SymId.EMPTY, ty(TermId.TY_VOID), false, false)!;
+                self.loops.push(LoopScope { name: n.name, label: label, next_step: advance, has_exit: false });
+                var body = self.check(limits.body, null)!;
+                let scope = self.loops.pop().unwrap();
+                let _ = self.unit.*.slots.pop();
+                exits = exits or scope.has_exit;
+                if scope.has_next {
+                    body = self.wrap_exits(n, advance, body)!;
+                }
+                steps.push(body);
+            }
+            let _ = self.indices.pop();
+            break while i == end;
+            i += 1i128;
+        }
+        self.unit.*.slots.truncate(mark);
+        let expanded = self.iteration_block(n, steps.as_slice())!;
+        if exits { self.wrap_exits(n, label, expanded) } else { expanded }
+    }
+}

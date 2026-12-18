@@ -54,9 +54,9 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
     fn observe_type(*self, id: HirNodeId, want: ?TypeRef) -> !ElabErr TypeRef {
         let mark = self.unit.*.begin_trial();
         let warnings = self.unreachable.len();
-        var exits = Vec<bool>.new();
+        var exits = Vec<control.LoopScope>.new();
         for i in 0usize..self.loops.len() {
-            exits.push(self.loops.get(i).unwrap().has_exit);
+            exits.push(self.loops.get(i).unwrap());
         }
         var captures = Vec<usize>.new();
         for i in 0usize..self.frames.len() {
@@ -70,7 +70,7 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
         self.unreachable.truncate(warnings);
         self.loops.truncate(exits.len());
         for i in 0usize..exits.len() {
-            self.loops.get_ref(i).unwrap().has_exit.* = exits.get(i).unwrap();
+            self.loops.set(i, exits.get(i).unwrap());
         }
         self.frames.truncate(captures.len());
         for i in 0usize..captures.len() {
@@ -81,6 +81,15 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
 
     fn inline_control(*self, n: HirNode, want: ?TypeRef) -> !ElabErr ExprId {
         let id = self.child(n, 0usize)!;
+
+        if self.kind(id) == .for_expr {
+            let iteration = self.node(id);
+            if self.checking_inline.* or self.phase() == .comptime_phase {
+                return self.checked_iteration(iteration);
+            }
+            let _ = self.observe_type(self.site.*, want)!;
+            return self.expand_iteration(iteration);
+        }
 
         -- In a closed comptime body the invocation supplies ordinary
         -- parameters and mutable locals. A typed VM branch performs the
