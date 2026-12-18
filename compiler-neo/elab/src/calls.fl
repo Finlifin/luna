@@ -12,7 +12,7 @@ use luna_base.{DeclId, SymId}
 use luna_body_ir.{BodyExprView, BodyIr, BodyOperand, ExprId, RawOp}
 use luna_fcu.Fcu;
 use luna_hir.{HirNode, HirNodeId}
-use luna_pool.{InferTermId, MetaId, RawTermTag, RuntimeEnvId, TermId, TypeRef, data_is_term}
+use luna_pool.{InferTermId, RawTermTag, RuntimeEnvId, TermId, TypeRef, data_is_term}
 use std.prelude.*;
 use unit_elab.ElabErr;
 
@@ -281,14 +281,10 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 }
             }
         }
-        var solved = Vec<TypeRef>.new();
-        for i in 0usize..metas.len() {
-            let value = self.unit.*.inf.freeze_to_type_ref(fc.pool, metas[i].*, self.unit.*.body.body.locals_slice().len().as(u32))! {
-                _ => return null,
-            }
-            solved.push(value);
+        let limit = self.unit.*.body.body.locals_slice().len().as(u32);
+        self.unit.*.inf.try_freeze_application(fc.pool, TypeRef.with_env(formal, env), metas, limit)! {
+            _ => return null,
         }
-        fc.pool.try_instantiate(TypeRef.with_env(formal, env), solved.as_slice()).unwrap()
     }
 
     fn infer_argument(*self, t: TermId, actual: TypeRef, metas: Slice<InferTermId>, env: RuntimeEnvId) -> !ElabErr void {
@@ -596,14 +592,6 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             }
         }
         call
-    }
-
-    fn producer(*self, metas: Slice<InferTermId>) -> ?MetaId {
-        for i in 0usize..metas.len() {
-            let .meta(m) = self.unit.*.inf.term(metas[i].*).unwrap() else { continue; }
-            return m while self.unit.*.inf.solution(m).is_none();
-        }
-        null
     }
 
     fn check_argument(*self, arg: Argument, expected: ?TypeRef, source: UnitInput) -> !ElabErr ExprId {

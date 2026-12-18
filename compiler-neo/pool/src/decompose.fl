@@ -72,6 +72,44 @@ fn project(
 }
 
 impl:decomposition InferenceArena<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    -- Freeze a projection without forcing unrelated call arguments. A
+    -- lambda can supply its capture context once its own signature is
+    -- known, even if other arguments are still waiting in the scheduler.
+    pub fn try_freeze_application(
+        *self,
+        pool: *SemanticPool<.A = P, .allocator = pa>,
+        formal: TypeRef,
+        args: Slice<InferTermId>,
+        allowed_scope: u32,
+    ) -> ![AllocErr, FreezeErr] TypeRef
+    where
+        P :- Allocator,
+        quote pa: lift *P,
+        outcomes
+            modify(self, pool, A.as(Allocator).alloc_state_view(alloc), P.as(Allocator).alloc_state_view(pa))
+                and read(args, .heap, .external)
+                and write(.heap, .external)
+                and kill(pool.bindings_view(), .heap, .external)
+                and system(),
+    {
+        return error FreezeErr.InvalidReference while not pool.contains(formal.core) or not pool.has_env(formal.env);
+        var used = Vec<u32, .A = P, .allocator = pa>.new();
+        let lowered = project(pool, formal.core, 0u32, 0u32, not args.is_empty(), used.ref)!.ok_or(FreezeErr.InvalidReference)!;
+        var core = lowered;
+        if not args.is_empty() and used.is_empty() {
+            core = project(pool, lowered, 1u32, 0u32, false, used.ref)!.ok_or(FreezeErr.InvalidReference)!;
+        }
+        var inputs = Vec<TypeRef, .A = A, .allocator = alloc>.try_with_capacity(used.len())!;
+        for i in 0usize..used.len() {
+            let index = used.get(i).unwrap().as(usize);
+            return error FreezeErr.InvalidReference while index >= args.len();
+            inputs.try_push(self.try_freeze_to_type_ref(pool, args[index].*, allowed_scope)!)!;
+        }
+        let actual = pool.try_instantiate(TypeRef.with_env(core, formal.env), inputs.as_slice())!;
+        self.check_scope(pool, actual, allowed_scope)!;
+        actual
+    }
+
     fn operand(
         *self,
         pool: *SemanticPool<.A = P, .allocator = pa>,
@@ -200,4 +238,31 @@ impl:decomposition InferenceArena<.A = A, .allocator = alloc> where A :- Allocat
         }
         true
     }
+}
+
+test a_projected_signature_does_not_freeze_the_context_it_will_infer {
+    var pool = SemanticPool<>.new();
+    var inf = InferenceArena<>.new();
+    let m = inf.fresh_meta(.comptime_val, luna_base.ItemRelSpan.SYNTHETIC);
+    let pending = inf.try_intern_term(.meta(m)).unwrap();
+    let resolved = inf.try_intern_term(.frozen(TypeRef.pure_core(TermId.TY_U32))).unwrap();
+    let args = [pending, resolved];
+    let ctx = pool.try_bound(0u32, 0u32, 1u32).unwrap();
+    let result = pool.try_bound(1u32, 1u32, 0u32).unwrap();
+    let function = [result.raw_u32(), 0u32];
+    let sig = pool.intern(RawTermTag.FUNCTION, 0u32, function.as_slice());
+    let closure = [ctx.raw_u32(), sig.raw_u32()];
+    let qualified = pool.intern(RawTermTag.CONTEXTUAL_CLOSURE, 0u32, closure.as_slice());
+    let actual = inf.try_freeze_application(pool.ref, TypeRef.pure_core(sig), args.as_slice(), 0u32)! {
+        _ => std.panic.panic("cannot freeze projected application"),
+    }
+    std.panic.assert_eq(pool.extra_word(actual.core, 0usize).unwrap(), TermId.TY_U32.raw_u32());
+    let failed = inf.try_freeze_application(pool.ref, TypeRef.pure_core(qualified), args.as_slice(), 0u32);
+    std.panic.assert(failed matches error FreezeErr.UnresolvedMeta(_));
+    let empty = inf.try_intern_term(.frozen(TypeRef.pure_core(TermId.VAL_EMPTY_CLOSURE_CTX))).unwrap();
+    inf.try_assign(m, empty).unwrap();
+    let closed = inf.try_freeze_application(pool.ref, TypeRef.pure_core(qualified), args.as_slice(), 0u32)! {
+        _ => std.panic.panic("cannot freeze projected application"),
+    }
+    std.panic.assert_eq(closed, actual);
 }

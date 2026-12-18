@@ -9,6 +9,7 @@ use exprs.Expressions;
 use infra_binders.has;
 use input.UnitInput;
 use luna_base.{DeclId, StagePhase}
+use luna_body_ir.ExprId;
 use luna_fcu.{Fcu, PerThread}
 use luna_hir.HirNodeId;
 use luna_pool.{InferTermId, RawTermTag, RuntimeEnvId, TermId, TypeRef}
@@ -98,23 +99,55 @@ impl:goals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         }
     }
 
-    fn resume_closure(
-        *self,
-        arg: Argument,
-        position: usize,
-        formal: TermId,
-        metas: Slice<InferTermId>,
-        env: RuntimeEnvId,
-        input: UnitInput,
-        key: WaitKey,
-        seen: u64,
-    ) -> #await_fact GoalStep {
-        let .changed(_) = await_fact(key, seen)# else { return .aborted; }
-        let expected? = self.apply_type(formal, metas, env) else { return .rejected(.UnresolvedMandatoryObligation); }
-        let checked = self.check_argument(arg, expected, input)! {
-            e => return GoalStep.rejected(e),
+    -- The callable signature is an input to lambda checking. The capture
+    -- context is an output, so it cannot itself be a reason to suspend.
+    fn closure_input(*self, formal: TermId, metas: Slice<InferTermId>, env: RuntimeEnvId) -> ![luna_pool.FreezeErr, std.mem.AllocErr] TypeRef {
+        let subject = if fc.pool.tag_of(formal) == RawTermTag.CONTEXTUAL_CLOSURE {
+            let raw = fc.pool.extra_word(formal, 1usize).ok_or(luna_pool.FreezeErr.InvalidReference)!;
+            TermId.from_raw(raw).ok_or(luna_pool.FreezeErr.InvalidReference)!
+        } else {
+            formal
         }
-        GoalStep.argument { index: position, value: checked }
+        let limit = self.unit.*.body.body.locals_slice().len().as(u32);
+        self.unit.*.inf.try_freeze_application(fc.pool, TypeRef.with_env(subject, env), metas, limit)
+    }
+
+    fn closure_argument(*self, arg: Argument, formal: TermId, metas: Slice<InferTermId>, env: RuntimeEnvId, target: TypeRef) -> !ElabErr ExprId {
+        return self.check(arg.source, target) while fc.pool.tag_of(formal) != RawTermTag.CONTEXTUAL_CLOSURE;
+        self.site.* = arg.source;
+        self.unit.*.budgets.spend(1u64)!;
+        return error ElabErr.BudgetExhausted while self.depth.* >= 256usize;
+        self.depth.* += 1usize;
+        let result = self.closure(self.node(arg.source), target, .infer_context = true);
+        self.depth.* -= 1usize;
+        let value = result!;
+        let actual = self.value_type(value);
+        let context = if fc.pool.tag_of(actual.core) == RawTermTag.CONTEXTUAL_CLOSURE {
+            self.component(actual, self.signature_term(actual.core, 0usize)!)
+        } else {
+            TypeRef.pure_core(TermId.VAL_EMPTY_CLOSURE_CTX)
+        }
+        self.infer_argument(self.signature_term(formal, 0usize)!, context, metas, env)!;
+        value
+    }
+
+    fn resume_closure(*self, arg: Argument, position: usize, formal: TermId, metas: Slice<InferTermId>, env: RuntimeEnvId) -> #await_fact GoalStep {
+        while true {
+            let target = self.closure_input(formal, metas, env)! {
+                luna_pool.FreezeErr.UnresolvedMeta(m) => {
+                    let key = WaitKey.meta_var(m);
+                    let seen = self.unit.*.scheduler.generation(key);
+                    let .changed(_) = await_fact(key, seen)# else { return .aborted; }
+                    continue;
+                },
+                _ => return .rejected(.InvalidType),
+            }
+            let checked = self.closure_argument(arg, formal, metas, env, target)! {
+                e => return GoalStep.rejected(e),
+            }
+            return GoalStep.argument { index: position, value: checked }
+        }
+        .aborted
     }
 
     fn gather(
@@ -161,12 +194,16 @@ impl:goals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             let formal = self.signature_term(sig, 2usize + a.index)!;
             let expected = self.apply_type(formal, metas, env);
             if expected.is_none() and not a.defaulted and self.kind(a.source) == .closure {
-                let m? = self.producer(metas) else { return error ElabErr.UnresolvedMandatoryObligation; }
-                let key = WaitKey.meta_var(m);
-                let seen = schedule.generation(key);
-                schedule.submit(|| -> #await_fact GoalStep { self.resume_closure(a, i, formal, metas, env, source, key, seen)# })! {
-                    err => return error failed(err),
+                let target = self.closure_input(formal, metas, env)! {
+                    luna_pool.FreezeErr.UnresolvedMeta(_) => {
+                        schedule.submit(|| -> #await_fact GoalStep { self.resume_closure(a, i, formal, metas, env)# })! {
+                            err => return error failed(err),
+                        }
+                        continue;
+                    },
+                    _ => return error ElabErr.InvalidType,
                 }
+                args[i].value.* = self.closure_argument(a, formal, metas, env, target)!;
                 continue;
             }
             let value = self.check_argument(a, expected, source)!;
@@ -175,19 +212,31 @@ impl:goals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             }
             args[i].value.* = value;
         }
-        for j in 0usize..metas.len() {
-            let .meta(m) = u.inf.term(metas[j].*).unwrap() else { continue; }
-            let key = WaitKey.meta_var(m);
-            if u.inf.solution(m).is_none() {
-                schedule.producer_failed(key)! {
+
+        -- Resuming a lambda can solve a context declared before its
+        -- input type. Exhaust genuine producers before failing a waiter.
+        while true {
+            var pending: ?WaitKey = null;
+            var published = false;
+            for j in 0usize..metas.len() {
+                let .meta(m) = u.inf.term(metas[j].*).unwrap() else { continue; }
+                let key = WaitKey.meta_var(m);
+                if u.inf.solution(m).is_none() {
+                    pending = key;
+                    continue;
+                }
+                continue while not schedule.waiting_for(key);
+                schedule.publish(key)! {
                     err => return error failed(err),
                 }
-                return error ElabErr.UnresolvedMandatoryObligation;
+                published = true;
             }
-            continue while not schedule.waiting_for(key);
-            schedule.publish(key)! {
+            let key? = pending else { break; }
+            continue while published;
+            schedule.producer_failed(key)! {
                 err => return error failed(err),
             }
+            return error ElabErr.UnresolvedMandatoryObligation;
         }
         schedule.drain()! {
             err => return error failed(err),

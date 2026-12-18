@@ -198,6 +198,7 @@ impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             }
         }
         var atoms = Vec<RuntimeAtom>.new();
+        var binder = sigs.Binder.open(fc, input, d)!;
         for i in 0usize..items.len() {
             let id = items.get(i).unwrap();
             let node = input.hir.node(id).unwrap();
@@ -212,7 +213,8 @@ impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                 atoms.push(a);
                 continue;
             }
-            let meta = self.unit.*.inf.fresh_meta(.ty, node.span);
+            let sort: luna_pool.Sort = if binder.ref.domain_sort(id, node) == 0u32 { .ty } else { .comptime_val }
+            let meta = self.unit.*.inf.fresh_meta(sort, node.span);
             let t = self.unit.*.inf.try_intern_term(.meta(meta)).unwrap();
             if value is src? do {
                 let term = if defaulted { sigs.resolve_type(fc, input, d, src)! } else { self.type_at(src)! }

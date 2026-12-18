@@ -90,6 +90,12 @@ impl Rewrite<A, alloc> where A :- Allocator, quote alloc: lift *A {
             changed = changed or w != raw;
             words.try_push(w)!;
         }
+
+        -- The empty context is the identity of environment qualification.
+        -- This must also hold inside a result type or another callable.
+        if tag == RawTermTag.CONTEXTUAL_CLOSURE and n == 2usize and words.get(0usize) == TermId.VAL_EMPTY_CLOSURE_CTX.raw_u32() {
+            return TermId.from_raw(words.get(1usize).unwrap()).unwrap();
+        }
         return id while not changed;
         pool.try_intern(tag, 0u32, words.as_slice())
     }

@@ -63,7 +63,7 @@ impl:closures Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         sigs.function_core(fc, t)
     }
 
-    fn closure(*self, n: HirNode, want: ?TypeRef) -> !ElabErr ExprId {
+    fn closure(*self, n: HirNode, want: ?TypeRef, .infer_context: bool = false) -> !ElabErr ExprId {
         let mark = self.unit.*.slots.len();
         let outer_result = self.returns.*;
         let outer_loop = self.loop_floor.*;
@@ -156,7 +156,12 @@ impl:closures Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         var out = contextual(fc.pool, inferred, context.as_slice());
         if want is target? do {
             let head = fc.pool.tag_of(target.core);
-            if head != RawTermTag.CONTEXTUAL_CLOSURE and head != RawTermTag.CLOSURE_QUALIFIED {
+            if infer_context {
+                out = contextual(fc.pool, target, context.as_slice());
+            } else if head == RawTermTag.CONTEXTUAL_CLOSURE {
+                let sig = self.component(target, self.signature_term(target.core, 1usize)!);
+                out = contextual(fc.pool, sig, context.as_slice());
+            } else if head != RawTermTag.CLOSURE_QUALIFIED {
                 return error ElabErr.TypeMismatch while not context.is_empty();
                 out = target;
             }
@@ -199,4 +204,29 @@ test contextual_signature_follows_captures_with_shared_origins {
     std.panic.assert_eq(pool.extra_word(ctx, 1usize), pool.extra_word(ctx, 3usize));
     std.panic.assert(pool.extra_word(ctx, 1usize) != pool.extra_word(ctx, 2usize));
     std.panic.assert_eq(pool.env_len(result.env), 2usize);
+}
+
+test inferred_closure_context_is_produced_after_its_signature {
+    var code = 0u16;
+    var resumed = 0u64;
+    let delayed =
+        "fn invoke(f:%c fn(T) -> T, value:T) -> T where c:Type.vars.Closure, T { f(value) } fn run(n:u32) -> u32 { let answer = invoke(|x| x + n, 3u32); answer }";
+    let body = expr_tests.program(delayed, code.ref, .resumed = resumed.ref).unwrap();
+    std.panic.assert_eq(resumed, 1u64);
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.CLOSURE));
+    let empty = "fn invoke(f:%c fn(u32) -> u32) -> u32 where c:Type.vars.Closure { f(1u32) } fn run() -> u32 { invoke(|x| x) }";
+    let direct = expr_tests.program(empty, code.ref, .resumed = resumed.ref).unwrap();
+    std.panic.assert_eq(resumed, 0u64);
+    std.panic.assert(expr_tests.contains(direct.ref, RawOp.FUNCTION_INSTANCE));
+    let repeated =
+        "fn choose(f:%c fn(u32) -> u32, g:%c fn(u32) -> u32) -> u32 where c:Type.vars.Closure { f(g(1u32)) } fn run(n:u32) -> u32 { choose(|x| x + n, |y| y) }";
+    std.panic.assert(expr_tests.program(repeated, code.ref) matches error ElabErr.TypeMismatch);
+}
+
+test comptime_closure_captures_match_an_open_method_signature {
+    var code = 0u16;
+    let source =
+        "struct Holder where T { value:T, } impl Holder<T> where T { comptime fn accepts(self, pred:%c comptime fn(T) -> bool) -> bool where c:Type.vars.Closure { pred(self.value) } } comptime fn run(h:Holder<u32>, limit:u32) -> bool { h.accepts(|x| x < limit) }";
+    let body = expr_tests.program(source, code.ref).unwrap();
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.CLOSURE));
 }
