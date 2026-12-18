@@ -306,9 +306,9 @@ impl Builder {
         }
         register_preludes(self.tree, packages, ctx.strings)!;
         for i in 0usize..packages.len() {
-            if packages[i].auto_prelude.* {
-                inject_preludes(self.tree, packages[i].pkg.*)!;
-            }
+            -- A package's own prelude metadata cannot opt it out of
+            -- receiving the language preludes from the sysroot.
+            inject_preludes(self.tree, packages[i].pkg.*)!;
         }
     }
 }

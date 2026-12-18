@@ -114,10 +114,13 @@ test implicit_preludes_skip_self_and_std {
         let file = sources.add(names[i].*, text.as_str());
         inputs.push(PackageSources.new(PackageId.new(i.as(u16)).unwrap(), sym(strings.ref, names[i].*), file, .is_sysroot = true));
     }
+    let client = sources.add("app/lib.fl", "pub mod inner {}");
+    inputs.push(PackageSources.new(PackageId.new(6u16).unwrap(), sym(strings.ref, "app"), client, .auto_prelude = false));
+    std.panic.assert(not inputs[6usize].auto_prelude.*);
     var base = build(inputs.as_slice(), sources.ref, strings.ref)! {
         _ => std.panic.panic("register preludes"),
     }
-    for i in 0usize..names.len() {
+    for i in 0usize..inputs.len() {
         let root = base.tree.package_root(inputs[i].pkg.*).unwrap();
         for j in 0usize..fields.len() {
             let found = base.tree.lookup(root, sym(strings.ref, fields[j].*))! {
