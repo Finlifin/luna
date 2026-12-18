@@ -141,7 +141,7 @@ impl:values Lower {
             .convert { conversion, value } => {
                 p.push(self.visit(value)!);
                 p.word(conversion.as(u32));
-                if conversion == 1u8 {
+                if conversion == 0u8 or conversion == 1u8 or conversion == 3u8 {
                     self.pack_fields(p.ref);
                 }
                 RawIirOp.UNARY_CONV

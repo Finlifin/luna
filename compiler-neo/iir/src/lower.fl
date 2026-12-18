@@ -182,7 +182,12 @@ impl Lower {
             .reflection(.binary { op, left, right }) if op == RawOp.FIELD_PTR => self.reflected_pointer(frame, left, right, null),
             .reflection(.projection { op, subject, variant, field })
                 if op == RawOp.ENUM_VARIANT_FIELD_PTR => self.reflected_pointer(frame, subject, field, variant),
-            .take_view(target) => self.visit(target),
+            .take_view(target) => {
+                if self.fc.*.pool.tag_of(frame.ty.term()) == RawTermTag.PRIMITIVE_BITVEC {
+                    return self.arithmetic(frame, .convert { conversion: 3u8, value: target });
+                }
+                self.visit(target)
+            },
             .spec_op(.condition_check { role, condition }) => {
                 var p = Packet.new();
                 p.push(self.visit(condition)!);

@@ -318,6 +318,7 @@ impl Vm {
             88u8..=90u8 or 92u8..=96u8 => self.vector_op(f, i, tail),
             91u8 => {
                 let src = self.get(f, y)!;
+                return self.convert_bits(src, i.ty) while x == 0u32;
                 self.convert_numeric(src, i.ty)
             },
             20u8 => self.error_result(f, i, tail),

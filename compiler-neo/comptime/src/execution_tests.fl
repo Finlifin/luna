@@ -880,3 +880,17 @@ test association_preserves_decl_ids_and_ordinary_type_arguments {
     }
     std.panic.assert_eq(second.unwrap(), TermId.VAL_FALSE);
 }
+
+test bit_views_reinterpret_float_negative_zero_and_preserve_twos_complement {
+    var pool = SemanticPool<>.new();
+    let bits = pool.alloc_term(luna_pool.RawTermTag.PRIMITIVE_BITVEC, 32u32);
+    var b = builder();
+    let value = b.push_expr(RawOp.LIT_F32, 0x80000000u64, ty(TermId.TY_F32));
+    let view = b.push_expr(RawOp.TAKE_VIEW, value.raw_u32().as(u64), ty(bits));
+    let converted = b.push_expr(RawOp.UNARY_CONV, luna_body_ir.pack_sub(0u8, view.raw_u32()), ty(TermId.TY_I32));
+    let body = b.finish(converted).unwrap();
+    for j in 0usize..2usize {
+        let term = eval(pool.ref, body.ref, j != 0usize, VmBudget.default_budget()).unwrap();
+        std.panic.assert_eq(pool.data_of(term), 0x80000000u32);
+    }
+}

@@ -136,6 +136,33 @@ impl:construction Vm {
         error ComptimeErr.IndexOutOfBounds
     }
 
+    fn convert_bits(*self, source: ComptimeVal, target: TermId) -> !ComptimeErr ComptimeVal {
+        let row = self.arena.row(source)!;
+        return error ComptimeErr.InvalidValue while row.kind != ArenaObjKind.BIT_VEC;
+        let width = row.aux.as(usize);
+        let pool = self.pool.*;
+        if pool.integer_shape(target) is shape? do {
+            return error ComptimeErr.InvalidValue while width != shape.width.as(usize);
+            let bits = self.fixed_integer(source, width)!;
+            return self.fixed_result(bits.ref, target, shape.signed);
+        }
+        if pool.tag_of(target) == luna_pool.RawTermTag.PRIMITIVE_BITVEC {
+            return error ComptimeErr.InvalidValue while width != pool.data_of(target).as(usize);
+            return source;
+        }
+        let n = self.big(source)!;
+        let lo = n.magnitude_word(0usize);
+        when {
+            target == TermId.TY_BOOL and width == 1usize => ComptimeVal.from_bool(lo != 0u32),
+            target == TermId.TY_CHAR and width == 32usize => ComptimeVal.from_char(lo).ok_or(ComptimeErr.InvalidValue),
+            target == TermId.TY_F64 and width == 64usize => self.arena.float64(wide.low(n.ref)),
+            target == TermId.TY_F32 and width == 32usize => ComptimeVal.from_narrow(6u8, lo).ok_or(ComptimeErr.InvalidValue),
+            target == TermId.TY_F16 and width == 16usize => ComptimeVal.from_narrow(7u8, lo).ok_or(ComptimeErr.InvalidValue),
+            target == TermId.TY_BF16 and width == 16usize => ComptimeVal.from_narrow(8u8, lo).ok_or(ComptimeErr.InvalidValue),
+            else => error ComptimeErr.InvalidValue,
+        }
+    }
+
     fn take_view(*self, f: Frame, i: Inst) -> !ComptimeErr ComptimeVal {
         let v = self.get(f, i.x)!;
         let from = TermId.from_raw(i.y).ok_or(ComptimeErr.InvalidBody)!;

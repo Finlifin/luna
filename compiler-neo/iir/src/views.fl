@@ -328,7 +328,11 @@ impl Reader {
             74u8 => n >= 2usize and m < n,
             34u8 or 35u8 or 37u8 => true,
             36u8 => index and (m == 1usize or self.packed().is_some()),
-            52u8 => n == 1usize and index and (m == 1usize or (self.aux(0usize) == 1u32 and self.packed().is_some())),
+            52u8 =>
+                n == 1usize
+                    and index
+                    and (m == 1usize
+                        or ((self.aux(0usize) == 0u32 or self.aux(0usize) == 1u32 or self.aux(0usize) == 3u32) and self.packed().is_some())),
             44u8 or 46u8..=48u8 or 50u8 or 51u8 or 53u8 or 54u8 or 62u8 or 80u8 => n == 2usize and m >= 2usize,
             55u8 => n == 1usize and m == 2usize and self.aux(0usize) < self.aux(1usize),
             56u8 => n == 3usize,
