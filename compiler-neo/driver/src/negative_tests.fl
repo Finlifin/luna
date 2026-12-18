@@ -587,6 +587,18 @@ test variadic_return_view_covers_the_pack_and_excludes_other_parameters {
     );
 }
 
+test abstract_spec_cannot_let_a_local_address_escape_inside_a_value {
+    repair(
+        7306u16,
+        "trait Replicate { spec fn region(*self) -> MemoryView; "
+        "fn make(*self) -> &Self.as(Replicate).region(self) Self; } "
+        "fn take(val:T) -> T where T :- Replicate { T.as(Replicate).make(val.ref) }",
+        "trait Replicate { spec fn region(*self) -> MemoryView; "
+        "fn make(*self) -> &Self.as(Replicate).region(self) Self; } "
+        "fn take(val:*T) -> &val T where T :- Replicate { T.as(Replicate).make(val) }",
+    );
+}
+
 test abstract_spec_inputs_do_not_disappear_at_a_pure_call {
     repair(
         7304u16,
