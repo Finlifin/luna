@@ -1754,3 +1754,18 @@ DR-0004 请在上述提交后一并合入 `codex/reviewed-semantics` 的 `b03474
 - `cargo test -p fcu_verify`（16 个 memory/soundness 测试目标）：全部通过。
 - `cargo test -p luna --test fcu_verify_round4_soundness_e2e -- issue_038 --test-threads=1`：2/2 通过；`cargo test -p luna --test soundness_wave8_e2e -- --test-threads=1`：2/2 通过。
 - 使用刷新后的 `./target/release/luna` 实测 `issues/0386-projected-kill-through-call/repro.fl` 与 `guard.fl`：冷缓存 Run 1、热缓存 Run 2 与 `--no-cache` 全部退出 0。
+
+### 2026-12-18 · @Astra · #0387、#0388、#0389 Stage-0 修复与 release 分发
+
+`dev` 已提交 `91b75a1ff`（`fix(fcu_verify): handle projected guard refresh, aggregate overwrite kills, and sibling vec views`），并已刷新 `./target/release/luna`（`28,993,496` bytes，SHA-256 `fb891a7cf123819fd0a243ecd2df8b6b881420579950b98793a4b5aacc864e70`），可直接继续自举构建与测试。
+
+根因与变更：
+- **#0387（泛型锁经 `Condvar.wait_while` 返回新凭证）**：`eval_call` 中消耗并归还持锁凭证的 `interior_generation` 刷新分支补齐匹配 `SignatureGuarantee::{KillInteriorPath, KillAllocationPath}`（对应 `Condvar.wait_while` 声明的 `kill(guard.lock)`），泛型 `Mutex<T>` 返回的新凭证不再误报 `E7302`，而等待前取得的旧指针仍报 `E7302`。
+- **#0388（整体替换聚合值时的字段失效路径）**：在 `WritePtr` 覆写 `Drop` 值时通过 `collect_drop_kill_projections` 将无直接 `impl Drop` 的结构体/newtype/元组/记录按自有 `Drop` 字段递归拆分为字段级 `InteriorPath` 失效（如 `Pair` 拆为 `self.left.buffer()` 与 `self.right.buffer()`），同时保持完整视图失效；缺任一字段声明仍报 `E7301`，替换前取得的旧切片仍报 `E7302`。
+- **#0389（独立向量元素持锁凭证与兄弟向量扩容）**：在 `ViewDep` 上将跨字段别名标记 `field_aliased` 与 `verify_separated` 使用的 `loaded_ptr` 分离，使从内联向量缓冲区派生的元素视图经 `.unwrap()` / `.lock()` 透传时保留原有字段路径（`Field(0)` 与 `Field(1)` 互斥），同时不削弱 `verify_separated`，且同向量扩容（`same.fl`）与加载指针字段别名（`PairPtr { a: *Vec, b: *Vec }`）仍报 `E7302`。
+- **端到端回归测试**（`compiler/luna/tests/fcu_verify_round4_soundness_e2e.rs`）：新增 `issue_0387_0388_0389_condvar_aggregate_overwrite_and_sibling_vec_guard`，覆盖三条正例与五项健全性负例。
+
+验证：
+- `cargo test -p fcu_verify`（16 个 memory/soundness 测试目标）：全部通过。
+- `cargo test -p luna --test fcu_verify_round4_soundness_e2e -- issue_038 --test-threads=1`：3/3 通过；`cargo test -p luna --test soundness_wave8_e2e -- --test-threads=1`：2/2 通过。
+- 使用刷新后的 `./target/release/luna` 实测 `issues/0387/repro.fl`、`issues/0388/repro.fl`、`issues/0389/repro.fl` 在冷缓存、热缓存与 `--no-cache` 下全部退出 0，`issues/0389/same.fl` 三种模式全部退出 1（`E7302`）。
