@@ -1,0 +1,657 @@
+{-
+    Flat Data-Oriented Design (DOD) Document Arena for `silver_markdown`:
+    - Zero pointer-chasing / zero recursive `Box<Node>` allocations.
+    - Compact 4-byte `OptionCase` handles (`BlockId`, `InlineId`, `TableId`, `FootnoteId`)
+      whose `?Id` representation uses `u32.MAX` as a zero-overhead niche.
+    - `^attrs.packed.bit` style bitsets (`InlineStyleBits`, `BlockFlags`, `MarkdownExtensions`).
+    - Zero-copy `TextSlice` referencing either the original source buffer or a single
+      contiguous unescaped/decoded text pool (`pool: Vec<u8>`).
+    - Runtime-dependent allocator parameterization (`DefaultAllocator` by default with
+      zero `AllocErr`, custom allocators with deterministic `AllocErr` recovery).
+-}
+use std.collections.Vec;
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.prelude.*;
+
+-- ── Compact 4-Byte Niche Handles (`OptionCase`) ──────────────────────────────
+pub struct BlockId {
+    raw: u32,
+}
+
+derive Clone, Copy, Eq, Debug for BlockId;
+
+unsafe impl OptionCase for BlockId {
+    pure fn option_case_is_some(*self) -> bool = self.raw.* != u32.MAX;
+    unsafe fn option_case_null() -> Self = BlockId { raw: u32.MAX }
+}
+
+impl BlockId {
+    pub pure fn new(index: usize) -> Self = BlockId { raw: index.as(u32) }
+    pub pure fn index(self) -> usize = self.raw.as(usize);
+    pub pure fn raw_id(self) -> u32 = self.raw;
+}
+
+pub struct InlineId {
+    raw: u32,
+}
+
+derive Clone, Copy, Eq, Debug for InlineId;
+
+unsafe impl OptionCase for InlineId {
+    pure fn option_case_is_some(*self) -> bool = self.raw.* != u32.MAX;
+    unsafe fn option_case_null() -> Self = InlineId { raw: u32.MAX }
+}
+
+impl InlineId {
+    pub pure fn new(index: usize) -> Self = InlineId { raw: index.as(u32) }
+    pub pure fn index(self) -> usize = self.raw.as(usize);
+}
+
+pub struct TableId {
+    raw: u32,
+}
+
+derive Clone, Copy, Eq, Debug for TableId;
+
+unsafe impl OptionCase for TableId {
+    pure fn option_case_is_some(*self) -> bool = self.raw.* != u32.MAX;
+    unsafe fn option_case_null() -> Self = TableId { raw: u32.MAX }
+}
+
+impl TableId {
+    pub pure fn new(index: usize) -> Self = TableId { raw: index.as(u32) }
+    pub pure fn index(self) -> usize = self.raw.as(usize);
+}
+
+pub struct LinkMetaId {
+    raw: u32,
+}
+
+derive Clone, Copy, Eq, Debug for LinkMetaId;
+
+unsafe impl OptionCase for LinkMetaId {
+    pure fn option_case_is_some(*self) -> bool = self.raw.* != u32.MAX;
+    unsafe fn option_case_null() -> Self = LinkMetaId { raw: u32.MAX }
+}
+
+impl LinkMetaId {
+    pub pure fn new(index: usize) -> Self = LinkMetaId { raw: index.as(u32) }
+    pub pure fn index(self) -> usize = self.raw.as(usize);
+}
+
+-- ── Zero-Copy / Pooled Text Slice ────────────────────────────────────────────
+pub enum TextOrigin {
+    source,
+    pool,
+}
+
+derive Clone, Copy, Eq, Debug for TextOrigin;
+
+pub struct TextSlice {
+    pub origin: TextOrigin,
+    pub start: u32,
+    pub len: u32,
+}
+
+derive Clone, Copy, Eq, Debug for TextSlice;
+
+impl TextSlice {
+    pub pure fn empty() -> Self = TextSlice { origin: TextOrigin.source, start: 0u32, len: 0u32 }
+    pub pure fn from_source(start: usize, len: usize) -> Self = TextSlice { origin: TextOrigin.source, start: start.as(u32), len: len.as(u32) }
+    pub pure fn from_pool(start: usize, len: usize) -> Self = TextSlice { origin: TextOrigin.pool, start: start.as(u32), len: len.as(u32) }
+    pub pure fn is_empty(self) -> bool = self.len == 0u32;
+    pub pure fn byte_len(self) -> usize = self.len.as(usize);
+}
+
+-- ── Compact Bitfield Flags & Extensions ──────────────────────────────────────
+^attrs.packed.bit
+pub struct InlineStyleBits {
+    pub bold: bool,
+    pub italic: bool,
+    pub code: bool,
+    pub strikethrough: bool,
+    pub underline: bool,
+    pub highlight: bool,
+    pub link: bool,
+    pub math: bool,
+    pub kbd: bool,
+    pub superscript: bool,
+    pub subscript: bool,
+}
+
+derive Clone, Copy, Eq for InlineStyleBits;
+
+impl InlineStyleBits {
+    pub pure fn plain() -> Self {
+        InlineStyleBits {
+            bold: false,
+            italic: false,
+            code: false,
+            strikethrough: false,
+            underline: false,
+            highlight: false,
+            link: false,
+            math: false,
+            kbd: false,
+            superscript: false,
+            subscript: false,
+        }
+    }
+
+    pub pure fn has_pill_bg(self) -> bool = self.code or self.highlight or self.kbd or self.math;
+}
+
+^attrs.packed.bit
+pub struct MarkdownExtensions {
+    pub tables: bool,
+    pub task_lists: bool,
+    pub strikethrough: bool,
+    pub autolinks: bool,
+    pub callouts: bool,
+    pub footnotes: bool,
+    pub math: bool,
+    pub highlight_mark: bool,
+    pub front_matter: bool,
+    pub smart_inline_html: bool,
+    pub sanitize_urls: bool,
+}
+
+derive Clone, Copy, Eq for MarkdownExtensions;
+
+impl MarkdownExtensions {
+    pub pure fn gfm_full() -> Self {
+        MarkdownExtensions {
+            tables: true,
+            task_lists: true,
+            strikethrough: true,
+            autolinks: true,
+            callouts: true,
+            footnotes: true,
+            math: true,
+            highlight_mark: true,
+            front_matter: true,
+            smart_inline_html: true,
+            sanitize_urls: true,
+        }
+    }
+
+    pub pure fn commonmark_strict() -> Self {
+        MarkdownExtensions {
+            tables: false,
+            task_lists: false,
+            strikethrough: false,
+            autolinks: false,
+            callouts: false,
+            footnotes: false,
+            math: false,
+            highlight_mark: false,
+            front_matter: false,
+            smart_inline_html: false,
+            sanitize_urls: true,
+        }
+    }
+}
+
+pub struct ParseOptions {
+    pub extensions: MarkdownExtensions,
+    pub max_depth: usize,
+    pub max_input_bytes: usize,
+}
+
+derive Clone, Copy for ParseOptions;
+
+impl ParseOptions {
+    pub pure fn default_options() -> Self {
+        ParseOptions { extensions: MarkdownExtensions.gfm_full(), max_depth: 64usize, max_input_bytes: 32usize * 1024usize * 1024usize }
+    }
+
+    pub pure fn commonmark() -> Self {
+        ParseOptions { extensions: MarkdownExtensions.commonmark_strict(), max_depth: 64usize, max_input_bytes: 32usize * 1024usize * 1024usize }
+    }
+}
+
+-- ── Block & Inline Semantic Enums ────────────────────────────────────────────
+pub enum CalloutKind {
+    note,
+    tip,
+    important,
+    warning,
+    caution,
+}
+
+derive Clone, Copy, Eq, Debug for CalloutKind;
+
+pub enum TaskState {
+    unchecked,
+    checked,
+    mixed,
+}
+
+derive Clone, Copy, Eq, Debug for TaskState;
+
+pub enum TableAlign {
+    none,
+    left,
+    center,
+    right,
+}
+
+derive Clone, Copy, Eq, Debug for TableAlign;
+
+pub enum ListKind {
+    unordered(u8),
+    ordered(u32, u8),
+}
+
+derive Clone, Copy, Eq, Debug for ListKind;
+
+pub enum BlockKind {
+    heading(u8),
+    paragraph,
+    thematic_break,
+    code_block,
+    blockquote,
+    callout(CalloutKind),
+    list(ListKind, bool),
+    list_item(?TaskState),
+    table(TableId),
+    math_block,
+    html_block,
+    footnote_def(u32),
+}
+
+derive Clone, Copy, Eq, Debug for BlockKind;
+
+pub enum InlineKind {
+    text,
+    code_span,
+    soft_break,
+    hard_break,
+    image(LinkMetaId),
+    footnote_ref(u32),
+    math_inline,
+}
+
+derive Clone, Copy, Eq, Debug for InlineKind;
+
+-- ── Flat Arena Nodes ─────────────────────────────────────────────────────────
+pub struct InlineSpan {
+    pub kind: InlineKind,
+    pub style: InlineStyleBits,
+    pub text: TextSlice,
+    pub link: ?LinkMetaId,
+}
+
+derive Clone, Copy, Debug for InlineSpan;
+
+pub struct BlockNode {
+    pub kind: BlockKind,
+    pub parent: ?BlockId,
+    pub first_child: ?BlockId,
+    pub last_child: ?BlockId,
+    pub next_sibling: ?BlockId,
+    pub depth: u16,
+    pub inline_start: u32,
+    pub inline_count: u32,
+    pub text: TextSlice,
+    pub info: TextSlice,
+    pub slug: TextSlice,
+    pub source_line: u32,
+}
+
+derive Clone, Copy, Debug for BlockNode;
+
+pub struct LinkMeta {
+    pub url: TextSlice,
+    pub title: TextSlice,
+    pub safe: bool,
+}
+
+derive Clone, Copy, Debug for LinkMeta;
+
+pub struct TableCell {
+    pub inline_start: u32,
+    pub inline_count: u32,
+    pub is_header: bool,
+}
+
+derive Clone, Copy, Debug for TableCell;
+
+pub struct TableData {
+    pub col_count: u16,
+    pub row_count: u32,
+    pub align_start: u32,
+    pub cell_start: u32,
+}
+
+derive Clone, Copy, Debug for TableData;
+
+pub struct HeadingEntry {
+    pub block: BlockId,
+    pub level: u8,
+    pub title: TextSlice,
+    pub slug: TextSlice,
+}
+
+derive Clone, Copy, Debug for HeadingEntry;
+
+pub struct LinkRefDef {
+    pub label: TextSlice,
+    pub url: TextSlice,
+    pub title: TextSlice,
+}
+
+derive Clone, Copy, Debug for LinkRefDef;
+
+pub struct FootnoteDef {
+    pub number: u32,
+    pub label: TextSlice,
+    pub block: BlockId,
+}
+
+derive Clone, Copy, Debug for FootnoteDef;
+
+-- ── Owned Flat Document Arena (`MarkdownDoc`) ────────────────────────────────
+pub struct MarkdownDoc
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    source: Vec<u8, .A = A, .allocator = allocator>,
+    pool: Vec<u8, .A = A, .allocator = allocator>,
+    blocks: Vec<BlockNode, .A = A, .allocator = allocator>,
+    top_blocks: Vec<BlockId, .A = A, .allocator = allocator>,
+    inlines: Vec<InlineSpan, .A = A, .allocator = allocator>,
+    links: Vec<LinkMeta, .A = A, .allocator = allocator>,
+    tables: Vec<TableData, .A = A, .allocator = allocator>,
+    table_aligns: Vec<TableAlign, .A = A, .allocator = allocator>,
+    table_cells: Vec<TableCell, .A = A, .allocator = allocator>,
+    headings: Vec<HeadingEntry, .A = A, .allocator = allocator>,
+    link_refs: Vec<LinkRefDef, .A = A, .allocator = allocator>,
+    footnotes: Vec<FootnoteDef, .A = A, .allocator = allocator>,
+    front_matter: TextSlice,
+}
+
+impl MarkdownDoc<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub fn new() -> Self {
+        MarkdownDoc<.A = A, .allocator = alloc> {
+            source: Vec<u8, .A = A, .allocator = alloc>.new(),
+            pool: Vec<u8, .A = A, .allocator = alloc>.new(),
+            blocks: Vec<BlockNode, .A = A, .allocator = alloc>.new(),
+            top_blocks: Vec<BlockId, .A = A, .allocator = alloc>.new(),
+            inlines: Vec<InlineSpan, .A = A, .allocator = alloc>.new(),
+            links: Vec<LinkMeta, .A = A, .allocator = alloc>.new(),
+            tables: Vec<TableData, .A = A, .allocator = alloc>.new(),
+            table_aligns: Vec<TableAlign, .A = A, .allocator = alloc>.new(),
+            table_cells: Vec<TableCell, .A = A, .allocator = alloc>.new(),
+            headings: Vec<HeadingEntry, .A = A, .allocator = alloc>.new(),
+            link_refs: Vec<LinkRefDef, .A = A, .allocator = alloc>.new(),
+            footnotes: Vec<FootnoteDef, .A = A, .allocator = alloc>.new(),
+            front_matter: TextSlice.empty(),
+        }
+    }
+
+    -- Rewind all arena cursors while preserving heap capacity for zero-allocation re-parsing.
+    pub fn clear(*self)
+    where
+        outcomes
+            modify(self)
+                and read(.heap)
+                and write(.heap)
+                and kill(self.source.buffer())
+                and kill(self.pool.buffer())
+                and kill(self.blocks.buffer())
+                and kill(self.top_blocks.buffer())
+                and kill(self.inlines.buffer())
+                and kill(self.links.buffer())
+                and kill(self.tables.buffer())
+                and kill(self.table_aligns.buffer())
+                and kill(self.table_cells.buffer())
+                and kill(self.headings.buffer())
+                and kill(self.link_refs.buffer())
+                and kill(self.footnotes.buffer())
+                and kill(.heap)
+                and system(),
+    {
+        self.source.clear();
+        self.pool.clear();
+        self.blocks.clear();
+        self.top_blocks.clear();
+        self.inlines.clear();
+        self.links.clear();
+        self.tables.clear();
+        self.table_aligns.clear();
+        self.table_cells.clear();
+        self.headings.clear();
+        self.link_refs.clear();
+        self.footnotes.clear();
+        self.front_matter.* = TextSlice.empty();
+    }
+
+    pub fn source_bytes(*self) -> &self Slice<u8> = self.source.as_slice();
+    pub fn block_count(*self) -> usize = self.blocks.len();
+    pub fn top_block_count(*self) -> usize = self.top_blocks.len();
+    pub fn inline_count(*self) -> usize = self.inlines.len();
+    pub fn heading_count(*self) -> usize = self.headings.len();
+    pub fn table_count(*self) -> usize = self.tables.len();
+    pub fn link_count(*self) -> usize = self.links.len();
+    pub fn footnote_count(*self) -> usize = self.footnotes.len();
+
+    pub fn top_block_at(*self, idx: usize) -> BlockId = self.top_blocks[idx].*;
+    pub fn block(*self, id: BlockId) -> BlockNode = self.blocks[id.index()].*;
+    pub fn inline_at(*self, idx: usize) -> InlineSpan = self.inlines[idx].*;
+    pub fn link_meta(*self, id: LinkMetaId) -> LinkMeta = self.links[id.index()].*;
+    pub fn table_data(*self, id: TableId) -> TableData = self.tables[id.index()].*;
+    pub fn table_align_at(*self, idx: usize) -> TableAlign = self.table_aligns[idx].*;
+    pub fn table_cell_at(*self, idx: usize) -> TableCell = self.table_cells[idx].*;
+    pub fn heading_at(*self, idx: usize) -> HeadingEntry = self.headings[idx].*;
+    pub fn footnote_at(*self, idx: usize) -> FootnoteDef = self.footnotes[idx].*;
+    pub fn front_matter_slice(*self) -> TextSlice = self.front_matter.*;
+
+    pub fn slice_str(*self, slice: TextSlice) -> &self str {
+        return "" while slice.len == 0u32;
+        let lo = slice.start.as(usize);
+        let hi = lo + slice.len.as(usize);
+        let bytes = slice.origin match {
+            .source => self.source.as_slice(),
+            .pool => self.pool.as_slice(),
+        }
+        let sub = sub_bytes(bytes, lo, hi);
+        return "" while sub.len() == 0usize;
+
+        -- SAFETY: Both `self.source` and `self.pool` are populated exclusively from
+        -- validated UTF-8 source text and valid UTF-8 sequences emitted by our parser.
+        unsafe { builtin.text.from_utf8_unchecked(sub.ref) }
+    }
+
+    pub fn front_matter_str(*self) -> &self str = self.slice_str(self.front_matter.*);
+
+    pub fn toggle_task_item(*self, id: BlockId) -> ?TaskState {
+        return null while id.index() >= self.blocks.len();
+        self.blocks[id.index()].kind.* match {
+            .list_item(state) => {
+                let next = state match {
+                    .checked? => TaskState.unchecked,
+                    .unchecked? => TaskState.checked,
+                    .mixed? => TaskState.checked,
+                    null => return null,
+                }
+                self.blocks[id.index()].kind.* = BlockKind.list_item(next);
+                next
+            },
+            _ => null,
+        }
+    }
+
+    -- Internal arena mutators (package-visible for `parser.fl`)
+    fn try_set_source(*self, bytes: Slice<u8>) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(bytes)
+                and read(.heap)
+                and write(.heap)
+                and kill(self.source.buffer())
+                and kill(.heap)
+                and system(),
+    {
+        self.source.clear();
+        self.source.try_reserve(bytes.len())!;
+        for i in 0usize..bytes.len() {
+            self.source.try_push(bytes[i].*)!;
+        }
+    }
+
+    fn try_intern_bytes(*self, bytes: Slice<u8>) -> !AllocErr TextSlice
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(bytes)
+                and read(.heap)
+                and write(.heap)
+                and kill(self.pool.buffer())
+                and kill(.heap)
+                and system(),
+    {
+        return TextSlice.empty() while bytes.len() == 0usize;
+        let start = self.pool.len();
+        self.pool.try_reserve(bytes.len())!;
+        for i in 0usize..bytes.len() {
+            self.pool.try_push(bytes[i].*)!;
+        }
+        TextSlice.from_pool(start, bytes.len())
+    }
+
+    fn try_intern_str(*self, s: str) -> !AllocErr TextSlice
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(s)
+                and read(.heap)
+                and write(.heap)
+                and kill(self.pool.buffer())
+                and kill(.heap)
+                and system(),
+    {
+        self.try_intern_bytes(str_bytes(s))
+    }
+
+    fn try_push_block(*self, node: BlockNode) -> !AllocErr BlockId
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.blocks.buffer())
+                and kill(self.top_blocks.buffer())
+                and kill(.heap)
+                and system(),
+    {
+        let id = BlockId.new(self.blocks.len());
+        self.blocks.try_push(node)!;
+        if node.parent is pid? do {
+            let pidx = pid.index();
+            if self.blocks[pidx].last_child.* is prev? do {
+                self.blocks[prev.index()].next_sibling.* = id;
+            } else {
+                self.blocks[pidx].first_child.* = id;
+            }
+            self.blocks[pidx].last_child.* = id;
+        } else {
+            self.top_blocks.try_push(id)!;
+        }
+        id
+    }
+
+    fn try_push_inline(*self, span: InlineSpan) -> !AllocErr InlineId
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.inlines.buffer())
+                and kill(.heap)
+                and system(),
+    {
+        let id = InlineId.new(self.inlines.len());
+        self.inlines.try_push(span)!;
+        id
+    }
+
+    fn try_push_link(*self, meta: LinkMeta) -> !AllocErr LinkMetaId
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.links.buffer())
+                and kill(.heap)
+                and system(),
+    {
+        let id = LinkMetaId.new(self.links.len());
+        self.links.try_push(meta)!;
+        id
+    }
+
+    fn try_push_table(*self, col_count: u16, row_count: u32, align_start: u32, cell_start: u32) -> !AllocErr TableId
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.tables.buffer())
+                and kill(.heap)
+                and system(),
+    {
+        let id = TableId.new(self.tables.len());
+        self.tables.try_push(TableData { col_count: col_count, row_count: row_count, align_start: align_start, cell_start: cell_start })!;
+        id
+    }
+
+    fn find_link_ref(*self, normalized_label: Slice<u8>) -> ?LinkRefDef {
+        for i in 0usize..self.link_refs.len() {
+            let def = self.link_refs[i].*;
+            let existing = str_bytes(self.slice_str(def.label));
+            if bytes_eq(existing, normalized_label) {
+                return def;
+            }
+        }
+        null
+    }
+
+    fn find_footnote_number(*self, normalized_label: Slice<u8>) -> ?u32 {
+        for i in 0usize..self.footnotes.len() {
+            let def = self.footnotes[i].*;
+            let existing = str_bytes(self.slice_str(def.label));
+            if bytes_eq(existing, normalized_label) {
+                return def.number;
+            }
+        }
+        null
+    }
+}
+
+pub fn str_bytes(s: str) -> &s Slice<u8> {
+    return Slice<u8>.empty() while s.len() == 0usize;
+
+    -- SAFETY: `s.ptr()` points to `s.len()` valid contiguous UTF-8 bytes alive for `&s`.
+    unsafe { Slice<u8>.from_raw_parts(builtin.mem.ptr_addr(s.ptr()), s.len()) }
+}
+
+pub fn sub_bytes(bytes: Slice<u8>, lo: usize, hi: usize) -> &bytes Slice<u8> {
+    bytes.slice(lo, hi).unwrap_or(Slice<u8>.empty())
+}
+
+pub fn bytes_eq(a: Slice<u8>, b: Slice<u8>) -> bool {
+    return false while a.len() != b.len();
+    for i in 0usize..a.len() {
+        return false while a[i].* != b[i].*;
+    }
+    true
+}

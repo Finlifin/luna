@@ -1,0 +1,188 @@
+{-
+    Silver Markdown GPU Viewer Demo (`tmp/demos/markdown_viewer`):
+    - Desktop GPU window (Vulkan 1.3 / WebGPU / CPU fallback):
+        tmp/demos/markdown_viewer/run.sh [--vulkan|--wgpu|--cpu] [--profile]
+    - Headless single-pass GPU SDF snapshot export (PPM):
+        markdown_viewer --snapshot /tmp/markdown_demo.ppm [--light]
+    - Native parse + layout + O(log N) GPU SDF batch micro-benchmark:
+        markdown_viewer --bench
+-}
+mod docs;
+mod viewer;
+
+use docs.{showcase_markdown, stress_markdown}
+use silver_desktop.DesktopWindow;
+use silver_gui.{BackendKind, DesktopSession, SilverApp, Theme, window_config}
+use silver_markdown.{MarkdownGpuRenderer, MarkdownTheme, parse_markdown}
+use std.prelude.*;
+use viewer.{Mounted, Viewer}
+
+fn run_snapshot(out_path: str, light: bool) -> i32 {
+    let raw = showcase_markdown();
+    let doc = parse_markdown(raw.as_str())! {
+        _ => return 10i32,
+    }
+    let th = if light { MarkdownTheme.light() } else { MarkdownTheme.dark() }
+    var gpu = MarkdownGpuRenderer.new_offscreen(1080u32, 820u32, .theme = th)! {
+        _ => return 11i32,
+    }
+    gpu.prepare(doc.ref)! {
+        _ => return 12i32,
+    }
+    let frame = gpu.render_frame()! {
+        _ => return 13i32,
+    }
+    let stats = gpu.last_stats();
+    let ppm = gpu.encode_ppm_rgb();
+    std.fs.write_bytes(out_path, ppm.ref)! {
+        _ => return 14i32,
+    }
+    std
+        .fmt
+        .println(
+            "Wrote {} ({} bytes): blocks={}/{}, sdf_instances={}, draw_calls={}, ssbo_bytes={}",
+            out_path,
+            ppm.len(),
+            stats.visible_blocks,
+            stats.total_blocks,
+            frame.instanced_sdf_count,
+            frame.instanced_draw_calls,
+            stats.ssbo_bytes,
+        )! {
+        _ => {},
+    }
+    0i32
+}
+
+fn run_bench() -> i32 {
+    let raw = stress_markdown();
+    let t0 = std.time.Instant.now();
+    let doc = parse_markdown(raw.as_str())! {
+        _ => return 20i32,
+    }
+    let parse_us = t0.elapsed().as_micros().as(u64);
+
+    var gpu = MarkdownGpuRenderer.new_offscreen(1200u32, 800u32, .theme = MarkdownTheme.dark())! {
+        _ => return 21i32,
+    }
+    let t1 = std.time.Instant.now();
+    gpu.prepare(doc.ref)! {
+        _ => return 22i32,
+    }
+    let layout_us = t1.elapsed().as_micros().as(u64);
+
+    let t2 = std.time.Instant.now();
+    let frames = 60u64;
+    for f in 0u64..frames {
+        gpu.set_scroll_y(f.as(f32) * 85.0f32);
+        let _ = gpu.compile_gpu_batch()! {
+            _ => return 23i32,
+        }
+    }
+    let scroll_total_us = t2.elapsed().as_micros().as(u64);
+    let stats = gpu.last_stats();
+    std
+        .fmt
+        .println(
+            "Silver Markdown GPU Bench (300 blocks, {} bytes):\n  parse_us:         {} us\n  full_layout_us:   {} us\n  scroll_batch_avg: {} us/frame ({} frames, visible={}/{}, sdf_instances={}, draw_calls={})",
+            raw.len(),
+            parse_us,
+            layout_us,
+            scroll_total_us / frames,
+            frames,
+            stats.visible_blocks,
+            stats.total_blocks,
+            stats.sdf_instances,
+            stats.draw_calls,
+        )! {
+        _ => {},
+    }
+    0i32
+}
+
+pub fn main() -> i32 {
+    let args = std.env.args()! {
+        _ => return 1i32,
+    }
+    var backend: ?BackendKind = null;
+    var trace = false;
+    var bench = false;
+    var light = false;
+    var snapshot_path: ?String = null;
+
+    var i = 1usize;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        when {
+            arg == "--wgpu" => backend = BackendKind.wgpu_native,
+            arg == "--cpu" => backend = BackendKind.wgpu_fallback,
+            arg == "--vulkan" => backend = BackendKind.vulkan_native,
+            arg == "--profile" => trace = true,
+            arg == "--bench" => bench = true,
+            arg == "--light" => light = true,
+            arg == "--snapshot" and i + 1usize < args.len() => {
+                i += 1usize;
+                snapshot_path = String.from_str(args[i].as_str());
+            },
+            else => return 2i32,
+        }
+        i += 1usize;
+    }
+
+    if bench {
+        return run_bench();
+    }
+    if snapshot_path is path? do {
+        return run_snapshot(path.as_str(), light);
+    }
+
+    let win = DesktopWindow.open("Silver Markdown GPU Viewer", 1200u32, 800u32)! {
+        _ => return 3i32,
+    }
+    let cfg = window_config { title: "Silver Markdown GPU Viewer", width: 1200u32, height: 800u32, target_hz: 240u32 }
+    let app = SilverApp.new_wgpu_fallback(cfg, Theme.silver_dark())! {
+        _ => return 4i32,
+    }
+    let name = backend match {
+        .vulkan_native? => "Vulkan",
+        .wgpu_native? => "WebGPU",
+        .wgpu_fallback? => "CPU",
+        null => "Auto GPU",
+    }
+    var ui = DesktopSession<Mounted>.new(win, app, Mounted.new(Viewer.new(name)));
+    if backend is choice? do {
+        ui.use_renderer(choice);
+    }
+    ui.profile_renderer(trace);
+    ui.run()
+}
+
+test demo_documents_mount_and_render_on_gpu {
+    let cfg = window_config { title: "Silver Markdown Demo Test", width: 1200u32, height: 800u32 }
+    let theme = Theme.silver_dark();
+    var app = SilverApp.new_wgpu_fallback(cfg, theme)! {
+        _ => {
+            assert(false);
+            return;
+        },
+    }
+    var v = Viewer.new("GPU");
+    for tab in [viewer.DocTab.showcase, viewer.DocTab.architecture, viewer.DocTab.stress] {
+        v.load_tab(tab);
+        var scope = viewer.Scope.new();
+        let tree = v.build_ui(scope.ref)# {
+            silver_gui.theme_ctx() => theme,
+        }
+        let root = scope.mount(v.ref, tree)# {
+            silver_gui.theme_ctx() => theme,
+        }
+        let frame = app.render_tree(root, null)! {
+            _ => {
+                assert(false);
+                return;
+            },
+        }
+        assert(frame.instanced_draw_calls == 1u32);
+        assert(frame.instanced_sdf_count > 10usize);
+    }
+}

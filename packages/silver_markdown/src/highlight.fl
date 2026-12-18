@@ -1,0 +1,499 @@
+{-
+    Zero-regex, O(N) linear-time multi-language syntax highlighter producing
+    sorted, disjoint UTF-8 `silver_text.InkSpans` for GPU glyph coloring.
+
+    Supported languages: Flurry, Rust, C/C++, Python, JavaScript/TypeScript,
+    JSON, TOML/YAML, SQL, Bash/Shell, Diff/Patch, plus generic fallback.
+-}
+use entities.{is_ascii_alnum, is_ascii_alpha, is_ascii_digit, to_ascii_lower}
+use silver_text.InkSpans;
+use std.prelude.*;
+use theme.SyntaxPalette;
+use types.str_bytes;
+
+pub enum SyntaxLang {
+    plain,
+    flurry,
+    rust,
+    c_cpp,
+    python,
+    js_ts,
+    json,
+    toml_yaml,
+    sql,
+    shell,
+    diff,
+}
+
+derive Clone, Copy, Eq, Debug for SyntaxLang;
+
+fn eq_ci(bytes: Slice<u8>, target: str) -> bool {
+    let tb = str_bytes(target);
+    return false while bytes.len() != tb.len();
+    for i in 0usize..tb.len() {
+        return false while to_ascii_lower(bytes[i].*) != tb[i].*;
+    }
+    true
+}
+
+pub fn detect_language(info: str) -> SyntaxLang {
+    let b = str_bytes(info);
+    return SyntaxLang.plain while b.len() == 0usize;
+    when {
+        eq_ci(b, "flurry") or eq_ci(b, "fl") => SyntaxLang.flurry,
+        eq_ci(b, "rust") or eq_ci(b, "rs") => SyntaxLang.rust,
+        eq_ci(b, "c") or eq_ci(b, "cpp") or eq_ci(b, "c++") or eq_ci(b, "cc") or eq_ci(b, "h") or eq_ci(b, "hpp") => SyntaxLang.c_cpp,
+        eq_ci(b, "python") or eq_ci(b, "py") => SyntaxLang.python,
+        eq_ci(b, "js")
+            or eq_ci(b, "javascript")
+            or eq_ci(b, "ts")
+            or eq_ci(b, "typescript")
+            or eq_ci(b, "tsx")
+            or eq_ci(b, "jsx") => SyntaxLang.js_ts,
+        eq_ci(b, "json") or eq_ci(b, "jsonc") => SyntaxLang.json,
+        eq_ci(b, "toml") or eq_ci(b, "yaml") or eq_ci(b, "yml") => SyntaxLang.toml_yaml,
+        eq_ci(b, "sql") => SyntaxLang.sql,
+        eq_ci(b, "sh") or eq_ci(b, "bash") or eq_ci(b, "zsh") or eq_ci(b, "shell") => SyntaxLang.shell,
+        eq_ci(b, "diff") or eq_ci(b, "patch") => SyntaxLang.diff,
+        else => SyntaxLang.plain,
+    }
+}
+
+fn eq_slice(bytes: Slice<u8>, start: usize, end: usize, lit: str) -> bool {
+    let tb = str_bytes(lit);
+    return false while (end - start) != tb.len();
+    for i in 0usize..tb.len() {
+        return false while bytes[start + i].* != tb[i].*;
+    }
+    true
+}
+
+fn eq_slice_ci(bytes: Slice<u8>, start: usize, end: usize, lit: str) -> bool {
+    let tb = str_bytes(lit);
+    return false while (end - start) != tb.len();
+    for i in 0usize..tb.len() {
+        return false while to_ascii_lower(bytes[start + i].*) != tb[i].*;
+    }
+    true
+}
+
+fn is_ident_start(b: u8) -> bool = is_ascii_alpha(b) or b == 95u8;
+fn is_ident_cont(b: u8) -> bool = is_ascii_alnum(b) or b == 95u8;
+
+fn is_keyword(lang: SyntaxLang, bytes: Slice<u8>, lo: usize, hi: usize) -> bool {
+    lang match {
+        .flurry =>
+            eq_slice(bytes, lo, hi, "fn")
+                or eq_slice(bytes, lo, hi, "pub")
+                or eq_slice(bytes, lo, hi, "let")
+                or eq_slice(bytes, lo, hi, "var")
+                or eq_slice(bytes, lo, hi, "const")
+                or eq_slice(bytes, lo, hi, "struct")
+                or eq_slice(bytes, lo, hi, "enum")
+                or eq_slice(bytes, lo, hi, "trait")
+                or eq_slice(bytes, lo, hi, "impl")
+                or eq_slice(bytes, lo, hi, "use")
+                or eq_slice(bytes, lo, hi, "mod")
+                or eq_slice(bytes, lo, hi, "match")
+                or eq_slice(bytes, lo, hi, "when")
+                or eq_slice(bytes, lo, hi, "if")
+                or eq_slice(bytes, lo, hi, "else")
+                or eq_slice(bytes, lo, hi, "while")
+                or eq_slice(bytes, lo, hi, "for")
+                or eq_slice(bytes, lo, hi, "in")
+                or eq_slice(bytes, lo, hi, "return")
+                or eq_slice(bytes, lo, hi, "break")
+                or eq_slice(bytes, lo, hi, "continue")
+                or eq_slice(bytes, lo, hi, "pure")
+                or eq_slice(bytes, lo, hi, "comptime")
+                or eq_slice(bytes, lo, hi, "inline")
+                or eq_slice(bytes, lo, hi, "where")
+                or eq_slice(bytes, lo, hi, "requires")
+                or eq_slice(bytes, lo, hi, "effect")
+                or eq_slice(bytes, lo, hi, "derive")
+                or eq_slice(bytes, lo, hi, "unsafe")
+                or eq_slice(bytes, lo, hi, "error")
+                or eq_slice(bytes, lo, hi, "true")
+                or eq_slice(bytes, lo, hi, "false")
+                or eq_slice(bytes, lo, hi, "null")
+                or eq_slice(bytes, lo, hi, "and")
+                or eq_slice(bytes, lo, hi, "or")
+                or eq_slice(bytes, lo, hi, "not")
+                or eq_slice(bytes, lo, hi, "do")
+                or eq_slice(bytes, lo, hi, "quote")
+                or eq_slice(bytes, lo, hi, "lift")
+                or eq_slice(bytes, lo, hi, "test"),
+        .rust =>
+            eq_slice(bytes, lo, hi, "fn")
+                or eq_slice(bytes, lo, hi, "pub")
+                or eq_slice(bytes, lo, hi, "let")
+                or eq_slice(bytes, lo, hi, "mut")
+                or eq_slice(bytes, lo, hi, "const")
+                or eq_slice(bytes, lo, hi, "struct")
+                or eq_slice(bytes, lo, hi, "enum")
+                or eq_slice(bytes, lo, hi, "trait")
+                or eq_slice(bytes, lo, hi, "impl")
+                or eq_slice(bytes, lo, hi, "use")
+                or eq_slice(bytes, lo, hi, "mod")
+                or eq_slice(bytes, lo, hi, "match")
+                or eq_slice(bytes, lo, hi, "if")
+                or eq_slice(bytes, lo, hi, "else")
+                or eq_slice(bytes, lo, hi, "while")
+                or eq_slice(bytes, lo, hi, "for")
+                or eq_slice(bytes, lo, hi, "loop")
+                or eq_slice(bytes, lo, hi, "in")
+                or eq_slice(bytes, lo, hi, "return")
+                or eq_slice(bytes, lo, hi, "break")
+                or eq_slice(bytes, lo, hi, "continue")
+                or eq_slice(bytes, lo, hi, "where")
+                or eq_slice(bytes, lo, hi, "unsafe")
+                or eq_slice(bytes, lo, hi, "async")
+                or eq_slice(bytes, lo, hi, "await")
+                or eq_slice(bytes, lo, hi, "true")
+                or eq_slice(bytes, lo, hi, "false"),
+        .c_cpp =>
+            eq_slice(bytes, lo, hi, "int")
+                or eq_slice(bytes, lo, hi, "void")
+                or eq_slice(bytes, lo, hi, "char")
+                or eq_slice(bytes, lo, hi, "float")
+                or eq_slice(bytes, lo, hi, "double")
+                or eq_slice(bytes, lo, hi, "const")
+                or eq_slice(bytes, lo, hi, "static")
+                or eq_slice(bytes, lo, hi, "struct")
+                or eq_slice(bytes, lo, hi, "class")
+                or eq_slice(bytes, lo, hi, "enum")
+                or eq_slice(bytes, lo, hi, "if")
+                or eq_slice(bytes, lo, hi, "else")
+                or eq_slice(bytes, lo, hi, "for")
+                or eq_slice(bytes, lo, hi, "while")
+                or eq_slice(bytes, lo, hi, "switch")
+                or eq_slice(bytes, lo, hi, "case")
+                or eq_slice(bytes, lo, hi, "return")
+                or eq_slice(bytes, lo, hi, "break")
+                or eq_slice(bytes, lo, hi, "continue")
+                or eq_slice(bytes, lo, hi, "sizeof")
+                or eq_slice(bytes, lo, hi, "typedef")
+                or eq_slice(bytes, lo, hi, "auto")
+                or eq_slice(bytes, lo, hi, "true")
+                or eq_slice(bytes, lo, hi, "false")
+                or eq_slice(bytes, lo, hi, "nullptr"),
+        .python =>
+            eq_slice(bytes, lo, hi, "def")
+                or eq_slice(bytes, lo, hi, "class")
+                or eq_slice(bytes, lo, hi, "import")
+                or eq_slice(bytes, lo, hi, "from")
+                or eq_slice(bytes, lo, hi, "as")
+                or eq_slice(bytes, lo, hi, "if")
+                or eq_slice(bytes, lo, hi, "elif")
+                or eq_slice(bytes, lo, hi, "else")
+                or eq_slice(bytes, lo, hi, "for")
+                or eq_slice(bytes, lo, hi, "while")
+                or eq_slice(bytes, lo, hi, "in")
+                or eq_slice(bytes, lo, hi, "return")
+                or eq_slice(bytes, lo, hi, "yield")
+                or eq_slice(bytes, lo, hi, "with")
+                or eq_slice(bytes, lo, hi, "try")
+                or eq_slice(bytes, lo, hi, "except")
+                or eq_slice(bytes, lo, hi, "finally")
+                or eq_slice(bytes, lo, hi, "async")
+                or eq_slice(bytes, lo, hi, "await")
+                or eq_slice(bytes, lo, hi, "and")
+                or eq_slice(bytes, lo, hi, "or")
+                or eq_slice(bytes, lo, hi, "not")
+                or eq_slice(bytes, lo, hi, "None")
+                or eq_slice(bytes, lo, hi, "True")
+                or eq_slice(bytes, lo, hi, "False"),
+        .js_ts =>
+            eq_slice(bytes, lo, hi, "function")
+                or eq_slice(bytes, lo, hi, "const")
+                or eq_slice(bytes, lo, hi, "let")
+                or eq_slice(bytes, lo, hi, "var")
+                or eq_slice(bytes, lo, hi, "class")
+                or eq_slice(bytes, lo, hi, "interface")
+                or eq_slice(bytes, lo, hi, "type")
+                or eq_slice(bytes, lo, hi, "import")
+                or eq_slice(bytes, lo, hi, "export")
+                or eq_slice(bytes, lo, hi, "from")
+                or eq_slice(bytes, lo, hi, "if")
+                or eq_slice(bytes, lo, hi, "else")
+                or eq_slice(bytes, lo, hi, "for")
+                or eq_slice(bytes, lo, hi, "while")
+                or eq_slice(bytes, lo, hi, "return")
+                or eq_slice(bytes, lo, hi, "async")
+                or eq_slice(bytes, lo, hi, "await")
+                or eq_slice(bytes, lo, hi, "new")
+                or eq_slice(bytes, lo, hi, "true")
+                or eq_slice(bytes, lo, hi, "false")
+                or eq_slice(bytes, lo, hi, "null")
+                or eq_slice(bytes, lo, hi, "undefined"),
+        .json => eq_slice(bytes, lo, hi, "true") or eq_slice(bytes, lo, hi, "false") or eq_slice(bytes, lo, hi, "null"),
+        .toml_yaml => eq_slice(bytes, lo, hi, "true") or eq_slice(bytes, lo, hi, "false") or eq_slice(bytes, lo, hi, "null"),
+        .sql =>
+            eq_slice_ci(bytes, lo, hi, "select")
+                or eq_slice_ci(bytes, lo, hi, "from")
+                or eq_slice_ci(bytes, lo, hi, "where")
+                or eq_slice_ci(bytes, lo, hi, "insert")
+                or eq_slice_ci(bytes, lo, hi, "into")
+                or eq_slice_ci(bytes, lo, hi, "values")
+                or eq_slice_ci(bytes, lo, hi, "update")
+                or eq_slice_ci(bytes, lo, hi, "delete")
+                or eq_slice_ci(bytes, lo, hi, "create")
+                or eq_slice_ci(bytes, lo, hi, "table")
+                or eq_slice_ci(bytes, lo, hi, "join")
+                or eq_slice_ci(bytes, lo, hi, "order")
+                or eq_slice_ci(bytes, lo, hi, "group")
+                or eq_slice_ci(bytes, lo, hi, "by")
+                or eq_slice_ci(bytes, lo, hi, "and")
+                or eq_slice_ci(bytes, lo, hi, "or")
+                or eq_slice_ci(bytes, lo, hi, "not")
+                or eq_slice_ci(bytes, lo, hi, "null")
+                or eq_slice_ci(bytes, lo, hi, "as")
+                or eq_slice_ci(bytes, lo, hi, "limit"),
+        .shell =>
+            eq_slice(bytes, lo, hi, "if")
+                or eq_slice(bytes, lo, hi, "then")
+                or eq_slice(bytes, lo, hi, "else")
+                or eq_slice(bytes, lo, hi, "fi")
+                or eq_slice(bytes, lo, hi, "for")
+                or eq_slice(bytes, lo, hi, "in")
+                or eq_slice(bytes, lo, hi, "do")
+                or eq_slice(bytes, lo, hi, "done")
+                or eq_slice(bytes, lo, hi, "while")
+                or eq_slice(bytes, lo, hi, "export")
+                or eq_slice(bytes, lo, hi, "local")
+                or eq_slice(bytes, lo, hi, "echo")
+                or eq_slice(bytes, lo, hi, "return")
+                or eq_slice(bytes, lo, hi, "exit"),
+        _ => false,
+    }
+}
+
+fn is_builtin_type(lang: SyntaxLang, bytes: Slice<u8>, lo: usize, hi: usize) -> bool {
+    return false while lo >= hi;
+    let first = bytes[lo].*;
+
+    -- PascalCase identifiers are highlighted as types in Flurry / Rust / TS / Python.
+    if first >= 65u8 and first <= 90u8 and (hi - lo) >= 2usize {
+        if lang == SyntaxLang.flurry or lang == SyntaxLang.rust or lang == SyntaxLang.js_ts or lang == SyntaxLang.python {
+            return true;
+        }
+    }
+    if lang == SyntaxLang.flurry or lang == SyntaxLang.rust {
+        return eq_slice(bytes, lo, hi, "u8")
+            or eq_slice(bytes, lo, hi, "u16")
+            or eq_slice(bytes, lo, hi, "u32")
+            or eq_slice(bytes, lo, hi, "u64")
+            or eq_slice(bytes, lo, hi, "usize")
+            or eq_slice(bytes, lo, hi, "i8")
+            or eq_slice(bytes, lo, hi, "i16")
+            or eq_slice(bytes, lo, hi, "i32")
+            or eq_slice(bytes, lo, hi, "i64")
+            or eq_slice(bytes, lo, hi, "isize")
+            or eq_slice(bytes, lo, hi, "f32")
+            or eq_slice(bytes, lo, hi, "f64")
+            or eq_slice(bytes, lo, hi, "bool")
+            or eq_slice(bytes, lo, hi, "str")
+            or eq_slice(bytes, lo, hi, "void")
+            or eq_slice(bytes, lo, hi, "char");
+    }
+    false
+}
+
+-- Highlight a single line (or multi-line code snippet) into sorted, disjoint `InkSpans`.
+pub fn highlight_code(code: str, lang: SyntaxLang, palette: SyntaxPalette) -> InkSpans {
+    var inks = InkSpans.new();
+    let bytes = str_bytes(code);
+    let n = bytes.len();
+    return inks while n == 0usize;
+
+    -- Dedicated diff/patch line-level coloring.
+    if lang == SyntaxLang.diff {
+        var i = 0usize;
+        while i < n {
+            let line_start = i;
+            while i < n and bytes[i].* != 10u8 {
+                i += 1usize;
+            }
+            let line_end = i;
+            if line_end > line_start {
+                let c0 = bytes[line_start].*;
+                when {
+                    c0 == 43u8 => {
+                        let _ = inks.push(line_start, line_end, palette.diff_add);
+                    },
+                    c0 == 45u8 => {
+                        let _ = inks.push(line_start, line_end, palette.diff_del);
+                    },
+                    c0 == 64u8 => {
+                        let _ = inks.push(line_start, line_end, palette.attribute);
+                    },
+                    else => {},
+                }
+            }
+            if i < n {
+                i += 1usize;
+            }
+        }
+        return inks;
+    }
+
+    var i = 0usize;
+    while i < n {
+        let b = bytes[i].*;
+
+        -- Flurry / SQL `--` line comments
+        if (lang == SyntaxLang.flurry or lang == SyntaxLang.sql) and b == 45u8 and i + 1usize < n and bytes[i + 1usize].* == 45u8 {
+            let start = i;
+            while i < n and bytes[i].* != 10u8 {
+                i += 1usize;
+            }
+            let _ = inks.push(start, i, palette.comment);
+            continue;
+        }
+
+        -- Flurry `{- ... -}` block comment
+        if lang == SyntaxLang.flurry and b == 123u8 and i + 1usize < n and bytes[i + 1usize].* == 45u8 {
+            let start = i;
+            i += 2usize;
+            while i + 1usize < n and not (bytes[i].* == 45u8 and bytes[i + 1usize].* == 125u8) {
+                i += 1usize;
+            }
+            if i + 1usize < n {
+                i += 2usize;
+            } else {
+                i = n;
+            }
+            let _ = inks.push(start, i, palette.comment);
+            continue;
+        }
+
+        -- C-style `//` and `/* ... */` comments
+        if
+            (lang == SyntaxLang.rust or lang == SyntaxLang.c_cpp or lang == SyntaxLang.js_ts or lang == SyntaxLang.json)
+                and b == 47u8
+                and i + 1usize < n
+        {
+            if bytes[i + 1usize].* == 47u8 {
+                let start = i;
+                while i < n and bytes[i].* != 10u8 {
+                    i += 1usize;
+                }
+                let _ = inks.push(start, i, palette.comment);
+                continue;
+            }
+            if bytes[i + 1usize].* == 42u8 {
+                let start = i;
+                i += 2usize;
+                while i + 1usize < n and not (bytes[i].* == 42u8 and bytes[i + 1usize].* == 47u8) {
+                    i += 1usize;
+                }
+                if i + 1usize < n {
+                    i += 2usize;
+                } else {
+                    i = n;
+                }
+                let _ = inks.push(start, i, palette.comment);
+                continue;
+            }
+        }
+
+        -- Hash `#` line comments (Python, Shell, TOML/YAML) or C preprocessor directives
+        if b == 35u8 and (lang == SyntaxLang.python or lang == SyntaxLang.shell or lang == SyntaxLang.toml_yaml or lang == SyntaxLang.c_cpp) {
+            let start = i;
+            while i < n and bytes[i].* != 10u8 {
+                i += 1usize;
+            }
+            let color = if lang == SyntaxLang.c_cpp { palette.attribute } else { palette.comment }
+            let _ = inks.push(start, i, color);
+            continue;
+        }
+
+        -- Flurry `^attrs...` / Python `@decorator` attributes
+        if (lang == SyntaxLang.flurry and b == 94u8) or (lang == SyntaxLang.python and b == 64u8) {
+            let start = i;
+            i += 1usize;
+            while i < n and (is_ident_cont(bytes[i].*) or bytes[i].* == 46u8) {
+                i += 1usize;
+            }
+            if i > start + 1usize {
+                let _ = inks.push(start, i, palette.attribute);
+                continue;
+            }
+        }
+
+        -- Double-quoted and single-quoted string literals
+        if b == 34u8 or (b == 39u8 and lang != SyntaxLang.rust and lang != SyntaxLang.flurry) {
+            let delim = b;
+            let start = i;
+            i += 1usize;
+            while i < n and bytes[i].* != delim and bytes[i].* != 10u8 {
+                if bytes[i].* == 92u8 and i + 1usize < n {
+                    i += 2usize;
+                    continue;
+                }
+                i += 1usize;
+            }
+            if i < n and bytes[i].* == delim {
+                i += 1usize;
+            }
+
+            -- In JSON, a string immediately followed by `:` is a property key (attribute color).
+            var col = palette.string;
+            if lang == SyntaxLang.json {
+                var peek = i;
+                while peek < n and (bytes[peek].* == 32u8 or bytes[peek].* == 9u8) {
+                    peek += 1usize;
+                }
+                if peek < n and bytes[peek].* == 58u8 {
+                    col = palette.type_name;
+                }
+            }
+            let _ = inks.push(start, i, col);
+            continue;
+        }
+
+        -- Numeric literals (decimal, hex `0x`, binary `0b`, float with suffixes like `f32`/`usize`)
+        if is_ascii_digit(b) {
+            let start = i;
+            i += 1usize;
+            while i < n and (is_ascii_alnum(bytes[i].*) or bytes[i].* == 95u8 or bytes[i].* == 46u8) {
+                i += 1usize;
+            }
+            let _ = inks.push(start, i, palette.number);
+            continue;
+        }
+
+        -- Identifiers, keywords, types, and function calls (`ident(`)
+        if is_ident_start(b) {
+            let start = i;
+            i += 1usize;
+            while i < n and is_ident_cont(bytes[i].*) {
+                i += 1usize;
+            }
+            if is_keyword(lang, bytes, start, i) {
+                let _ = inks.push(start, i, palette.keyword);
+            } else if is_builtin_type(lang, bytes, start, i) {
+                let _ = inks.push(start, i, palette.type_name);
+            } else if i < n and bytes[i].* == 40u8 {
+                let _ = inks.push(start, i, palette.function);
+            }
+            continue;
+        }
+
+        -- TOML `[section]` headers
+        if lang == SyntaxLang.toml_yaml and b == 91u8 and (i == 0usize or bytes[i - 1usize].* == 10u8) {
+            let start = i;
+            while i < n and bytes[i].* != 93u8 and bytes[i].* != 10u8 {
+                i += 1usize;
+            }
+            if i < n and bytes[i].* == 93u8 {
+                i += 1usize;
+            }
+            let _ = inks.push(start, i, palette.attribute);
+            continue;
+        }
+
+        i += 1usize;
+    }
+    inks
+}

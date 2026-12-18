@@ -1,0 +1,353 @@
+{-
+    Interactive Silver Desktop GPU Markdown Viewer (`Viewer` + `MountableView`):
+    - Left sidebar: document switcher, live TOC from parsed headings, theme mode
+      & accent color swatches, scroll buttons.
+    - Main viewport: virtualized `MarkdownView` rendered on GPU via `SilverApp`
+      with interactive task-list toggling, clipboard code-copy, and link status!
+-}
+use docs.{architecture_markdown, showcase_markdown, stress_markdown}
+use silver_desktop.DesktopWindow;
+use silver_gui.style.linear_rgb;
+use silver_gui.{
+    Accent,
+    AlignItems,
+    Animator,
+    BindingSet,
+    ColorScheme,
+    Dimension,
+    LogicalInsets,
+    MountableView,
+    MountedState,
+    SchemeMode,
+    Theme,
+    UiChildren,
+    UiNode,
+    Visual,
+    WidgetEvent,
+    hbox,
+    label,
+    theme_ctx,
+    vbox,
+}
+use silver_markdown.{BlockId, MarkdownDoc, MarkdownTheme, UiTagConfig, parse_markdown, render_markdown_ui}
+use silver_widgets.{ActionStyle, Palette, Tone}
+use std.prelude.*;
+
+const ACCENTS: Array<Accent, 4> = [Accent.violet, Accent.teal, Accent.rose, Accent.blue];
+
+const LINK_TAG_BASE: u32 = 10000u32;
+const CHECKBOX_TAG_BASE: u32 = 20000u32;
+const COPY_TAG_BASE: u32 = 30000u32;
+
+pub enum DocTab {
+    showcase,
+    architecture,
+    stress,
+}
+
+derive Clone, Copy, Eq for DocTab;
+
+pub enum Change {
+    none,
+}
+
+derive Clone, Copy, Eq for Change;
+
+pub enum Command {
+    select_doc(DocTab),
+    toggle_dark,
+    accent(usize),
+    scroll(i32),
+    jump_block(usize),
+}
+
+derive Clone, Copy for Command;
+
+pub typealias Scope = BindingSet<Viewer, Change, Command>;
+pub typealias Mounted = MountedState<Viewer, Change, Command>;
+
+pure fn px(n: f32) -> Dimension = Dimension.px(if n < 0.0f32 { 0.0f32 } else { n });
+
+pub struct Viewer {
+    tab: DocTab,
+    doc: MarkdownDoc,
+    dark: bool,
+    accent_idx: usize,
+    first_block: usize,
+    visible_blocks: usize,
+    status: String,
+    backend: String,
+}
+
+impl Viewer {
+    pub fn new(backend: str) -> Self {
+        let raw = showcase_markdown();
+        let doc = parse_markdown(raw.as_str())! {
+            _ => MarkdownDoc.new(),
+        }
+        Viewer {
+            tab: DocTab.showcase,
+            doc: doc,
+            dark: true,
+            accent_idx: 0usize,
+            first_block: 0usize,
+            visible_blocks: 16usize,
+            status: String.from_str("Ready — GPU Single-Pass Analytic-SDF Renderer"),
+            backend: String.from_str(backend),
+        }
+    }
+
+    fn scheme(*self) -> ColorScheme {
+        let mode = if self.dark.* { SchemeMode.dark } else { SchemeMode.light }
+        ColorScheme.new(mode, .accent = ACCENTS[self.accent_idx.*].*)
+    }
+
+    fn load_tab(*self, tab: DocTab) {
+        self.tab.* = tab;
+        self.first_block.* = 0usize;
+        let src = tab match {
+            .showcase => showcase_markdown(),
+            .architecture => architecture_markdown(),
+            .stress => stress_markdown(),
+        }
+        self.doc.* = parse_markdown(src.as_str())! {
+            _ => MarkdownDoc.new(),
+        }
+        self.status.* =
+            std.fmt.format("Loaded {} blocks, {} headings, {} tables", self.doc.top_block_count(), self.doc.heading_count(), self.doc.table_count());
+    }
+
+    fn scroll(*self, delta: i32) {
+        let total = self.doc.top_block_count();
+        let next = if delta < 0i32 {
+            self.first_block.*.saturating_sub((0i64 - delta.as(i64)).as(usize))
+        } else {
+            self.first_block.*.saturating_add(delta.as(usize))
+        }
+        self.first_block.* = next.min(total.saturating_sub(1usize));
+    }
+
+    fn handle_markdown_tag(*self, tag: u32, win: *DesktopWindow) -> bool {
+        if tag >= COPY_TAG_BASE {
+            let bid = BlockId.new((tag - COPY_TAG_BASE).as(usize));
+            if bid.index() < self.doc.block_count() {
+                let code = self.doc.slice_str(self.doc.block(bid).text);
+                let ok = win.set_clipboard(code);
+                self.status.* = if ok { String.from_str("Copied code block to clipboard") } else { String.from_str("Code block selected") }
+                return true;
+            }
+        } else if tag >= CHECKBOX_TAG_BASE {
+            let bid = BlockId.new((tag - CHECKBOX_TAG_BASE).as(usize));
+            if self.doc.toggle_task_item(bid) is next? do {
+                let label_s = next match {
+                    .checked => "checked",
+                    .unchecked => "unchecked",
+                    .mixed => "mixed",
+                }
+                self.status.* = std.fmt.format("Toggled task checkbox -> {}", label_s);
+                return true;
+            }
+        } else if tag >= LINK_TAG_BASE {
+            let lidx = (tag - LINK_TAG_BASE).as(usize);
+            if lidx < self.doc.link_count() {
+                let lm = self.doc.link_meta(silver_markdown.LinkMetaId.new(lidx));
+                let url = self.doc.slice_str(lm.url);
+                self.status.* = if lm.safe { std.fmt.format("Link clicked: {}", url) } else { std.fmt.format("Blocked unsafe URL scheme: {}", url) }
+                return true;
+            }
+        }
+        false
+    }
+
+    fn build_ui(*self, scope: *Scope) -> #[theme_ctx] UiNode {
+        let p = Palette.current()#;
+        let md_theme = MarkdownTheme.from_theme(theme_ctx()#);
+        let side_w = 248.0f32;
+        let main_w = 1200.0f32 - side_w;
+
+        -- Snapshot `self` fields and build read-only document/status views BEFORE
+        -- registering interactive actions on `scope` (satisfies two-graph aliasing!).
+        let tab = self.tab.*;
+        let dark = self.dark.*;
+        let accent_idx = self.accent_idx.*;
+        let first_block = self.first_block.*;
+        let visible_blocks = self.visible_blocks.*;
+        let total_blocks = self.doc.top_block_count();
+
+        let tags = UiTagConfig { link_base_tag: LINK_TAG_BASE, checkbox_base_tag: CHECKBOX_TAG_BASE, copy_base_tag: COPY_TAG_BASE }
+        let doc_view = render_markdown_ui(self.doc, main_w, md_theme, .first_block = first_block, .max_blocks = visible_blocks, .tags = tags)#;
+
+        let pos_label =
+            std
+                .fmt
+                .format(
+                    "Blocks {}..{} / {} ({})",
+                    first_block + 1usize,
+                    (first_block + visible_blocks).min(total_blocks),
+                    total_blocks,
+                    self.backend.as_str(),
+                );
+        let status_bar = hbox {
+            width: px(main_w),
+            height: 36px,
+            padding: LogicalInsets.symmetric(16.0f32, 6.0f32),
+            bg: linear_rgb(p.canvas),
+            border_width: 1.0f32,
+            border_color: linear_rgb(p.edge),
+            align_items: AlignItems.center,
+            p.text(self.status.as_str(), main_w - 250.0f32, 24.0f32, .size = 12u16, .ink = p.muted)#,
+            p.text(pos_label.as_str(), 218.0f32, 24.0f32, .size = 12u16, .ink = p.accent, .align = 1.0f32)#,
+        }
+
+        -- Collect TOC entries from parsed headings before mutating `scope`.
+        let toc_count = self.doc.heading_count().min(6usize);
+        var toc_titles = std.collections.Vec<String>.with_capacity(toc_count);
+        var toc_indices = std.collections.Vec<usize>.with_capacity(toc_count);
+        for hi in 0usize..toc_count {
+            let h = self.doc.heading_at(hi);
+            toc_titles.push(String.from_str(self.doc.slice_str(h.title)));
+            var top_idx = 0usize;
+            for ti in 0usize..total_blocks {
+                if self.doc.top_block_at(ti) == h.block {
+                    top_idx = ti;
+                    break;
+                }
+            }
+            toc_indices.push(top_idx);
+        }
+
+        -- Register interactive actions on `scope`.
+        let nav_showcase = scope.on(Command.select_doc(.showcase), p.nav_item("Showcase (GFM)", tab == DocTab.showcase, side_w - 28.0f32)#);
+        let nav_arch = scope.on(Command.select_doc(.architecture), p.nav_item("Architecture (CJK)", tab == DocTab.architecture, side_w - 28.0f32)#);
+        let nav_stress = scope.on(Command.select_doc(.stress), p.nav_item("Stress (300 Blocks)", tab == DocTab.stress, side_w - 28.0f32)#);
+
+        let mode_btn = scope.on(Command.toggle_dark, p.action(if dark { "Light Mode" } else { "Dark Mode" }, ActionStyle.outline, side_w - 28.0f32)#);
+        var swatches = UiChildren.with_capacity(4usize);
+        for i in 0usize..4usize {
+            let rgb = ACCENTS[i].*.resolve(if dark { SchemeMode.dark } else { SchemeMode.light });
+            swatches.push(scope.on(Command.accent(i), p.swatch(rgb, accent_idx == i)));
+        }
+
+        let up_btn = scope.on(Command.scroll(-3i32), p.action("Scroll Up", ActionStyle.secondary, (side_w - 36.0f32) * 0.5f32)#);
+        let dn_btn = scope.on(Command.scroll(3i32), p.action("Scroll Down", ActionStyle.secondary, (side_w - 36.0f32) * 0.5f32)#);
+
+        var toc_items = UiChildren.with_capacity(toc_count);
+        for hi in 0usize..toc_count {
+            toc_items
+                .push(
+                    scope
+                        .on(
+                            Command.jump_block(toc_indices[hi].*),
+                            p.text(toc_titles[hi].as_str(), side_w - 28.0f32, 26.0f32, .size = 13u16, .ink = p.muted)#,
+                        ),
+                );
+        }
+
+        let sidebar = vbox {
+            width: px(side_w),
+            height: 800px,
+            padding: 14.0f32,
+            gap: 10.0f32,
+            bg: linear_rgb(p.canvas),
+            border_width: 1.0f32,
+            border_color: linear_rgb(p.edge),
+            p.text("Silver Markdown", side_w - 28.0f32, 28.0f32, .size = 18u16)#,
+            p.badge("GPU SDF", Tone.accent, 84.0f32)#,
+            p.divider(side_w - 28.0f32),
+            nav_showcase,
+            nav_arch,
+            nav_stress,
+            p.divider(side_w - 28.0f32),
+            mode_btn,
+            hbox { width: px(side_w - 28.0f32), height: 34px, gap: 10.0f32, swatches },
+            hbox { width: px(side_w - 28.0f32), height: 36px, gap: 8.0f32, up_btn, dn_btn },
+            p.divider(side_w - 28.0f32),
+            p.caption("OUTLINE", side_w - 28.0f32)#,
+            vbox { width: px(side_w - 28.0f32), gap: 2.0f32, toc_items },
+        }
+
+        let main_pane = vbox {
+            width: px(main_w),
+            height: 800px,
+            bg: linear_rgb(p.surface),
+            vbox { width: px(main_w), height: 764px, clip: true, doc_view },
+            status_bar,
+        }
+
+        hbox { width: 1200px, height: 800px, bg: linear_rgb(p.surface), sidebar, main_pane }
+    }
+}
+
+impl Animator for Viewer {
+    fn sample(*self, _slot: u32) -> Visual = Visual.offset(0.0f32, 0.0f32);
+}
+
+impl MountableView<Change, Command> for Viewer {
+    fn compose(*self, scope: *Scope) -> #[theme_ctx] UiNode = self.build_ui(scope)#;
+    fn tick(*self, _dt: f32) -> bool = false;
+
+    fn receive(*self, event: WidgetEvent, win: *DesktopWindow, scope: *Scope) -> bool {
+        event match {
+            .action(tag) => {
+                if scope.message(tag) is cmd? do {
+                    cmd match {
+                        .select_doc(tab) => {
+                            self.load_tab(tab);
+                            scope.refresh();
+                        },
+                        .toggle_dark => {
+                            self.dark.* = not self.dark.*;
+                            scope.set_colors(self.scheme());
+                        },
+                        .accent(i) => {
+                            self.accent_idx.* = i;
+                            scope.set_colors(self.scheme());
+                        },
+                        .scroll(delta) => {
+                            self.scroll(delta);
+                            scope.refresh();
+                        },
+                        .jump_block(idx) => {
+                            self.first_block.* = idx;
+                            scope.refresh();
+                        },
+                    }
+                } else if self.handle_markdown_tag(tag, win) {
+                    scope.refresh();
+                }
+            },
+            .wheel(n) => {
+                self.scroll(0i32 - n);
+                scope.refresh();
+            },
+            .desktop_key(key, _) => {
+                key match {
+                    .escape => return false,
+                    .down => {
+                        self.scroll(1i32);
+                        scope.refresh();
+                    },
+                    .up => {
+                        self.scroll(-1i32);
+                        scope.refresh();
+                    },
+                    .page_down => {
+                        self.scroll(8i32);
+                        scope.refresh();
+                    },
+                    .page_up => {
+                        self.scroll(-8i32);
+                        scope.refresh();
+                    },
+                    .home => {
+                        self.first_block.* = 0usize;
+                        scope.refresh();
+                    },
+                    _ => {},
+                }
+            },
+            _ => {},
+        }
+        true
+    }
+}

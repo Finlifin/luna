@@ -1,0 +1,595 @@
+{-
+    Compile-time lookup tables, CommonMark §2.4 ASCII punctuation & backslash
+    unescaping, HTML5 named & numeric character references (`&amp;`, `&#123;`,
+    `&#x1F600;`), GitHub-compatible heading slug generation, and URL safety
+    validation.
+-}
+use meta;
+use std.collections.Vec;
+use std.mem.{AllocErr, Allocator, DefaultAllocator}
+use std.prelude.*;
+use types.str_bytes;
+
+-- ── Comptime-Baked ASCII Classification Table ────────────────────────────────
+const CHAR_ASCII_PUNCT: u8 = 1u8;
+const CHAR_ASCII_SPACE: u8 = 2u8;
+const CHAR_ASCII_ALPHA: u8 = 4u8;
+const CHAR_ASCII_DIGIT: u8 = 8u8;
+const CHAR_ASCII_HEX: u8 = 16u8;
+const CHAR_INLINE_SPECIAL: u8 = 32u8;
+
+pure comptime fn row16(xs: meta.List<u8>, base: Integer) -> Array<u8, 16> {
+    [
+        xs[base],
+        xs[base + 1],
+        xs[base + 2],
+        xs[base + 3],
+        xs[base + 4],
+        xs[base + 5],
+        xs[base + 6],
+        xs[base + 7],
+        xs[base + 8],
+        xs[base + 9],
+        xs[base + 10],
+        xs[base + 11],
+        xs[base + 12],
+        xs[base + 13],
+        xs[base + 14],
+        xs[base + 15],
+    ]
+}
+
+pure comptime fn build_ascii_table() -> Array<Array<u8, 16>, 16> {
+    var xs: meta.List<u8> = [];
+    var i = 0;
+    while i < 256 {
+        var flags = 0u8;
+        let b = i.as(u8);
+
+        -- CommonMark §2.4 ASCII punctuation (32 characters)
+        if (b >= 33u8 and b <= 47u8) or (b >= 58u8 and b <= 64u8) or (b >= 91u8 and b <= 96u8) or (b >= 123u8 and b <= 126u8) {
+            flags = flags + CHAR_ASCII_PUNCT;
+        }
+
+        -- Whitespace: space, tab, LF, VT, FF, CR
+        if b == 32u8 or (b >= 9u8 and b <= 13u8) {
+            flags = flags + CHAR_ASCII_SPACE;
+        }
+        if (b >= 65u8 and b <= 90u8) or (b >= 97u8 and b <= 122u8) {
+            flags = flags + CHAR_ASCII_ALPHA;
+        }
+        if b >= 48u8 and b <= 57u8 {
+            flags = flags + CHAR_ASCII_DIGIT;
+            flags = flags + CHAR_ASCII_HEX;
+        } else if (b >= 65u8 and b <= 70u8) or (b >= 97u8 and b <= 102u8) {
+            flags = flags + CHAR_ASCII_HEX;
+        }
+
+        -- Fast-scan trigger bytes for inline Markdown parser
+        if
+            b == 92u8
+                or b == 96u8
+                or b == 42u8
+                or b == 95u8
+                or b == 126u8
+                or b == 91u8
+                or b == 93u8
+                or b == 33u8
+                or b == 60u8
+                or b == 38u8
+                or b == 61u8
+                or b == 36u8
+                or b == 10u8
+                or b == 13u8
+        {
+            flags = flags + CHAR_INLINE_SPECIAL;
+        }
+        xs.append(flags);
+        i = i + 1;
+    }
+    [
+        row16(xs, 0),
+        row16(xs, 16),
+        row16(xs, 32),
+        row16(xs, 48),
+        row16(xs, 64),
+        row16(xs, 80),
+        row16(xs, 96),
+        row16(xs, 112),
+        row16(xs, 128),
+        row16(xs, 144),
+        row16(xs, 160),
+        row16(xs, 176),
+        row16(xs, 192),
+        row16(xs, 208),
+        row16(xs, 224),
+        row16(xs, 240),
+    ]
+}
+
+const ASCII_TABLE: Array<Array<u8, 16>, 16> = build_ascii_table();
+
+^attrs.compilation.inline_always
+fn ascii_flags(b: u8) -> u8 = ASCII_TABLE[(b / 16u8).as(usize)][(b % 16u8).as(usize)].*;
+
+^attrs.compilation.inline_always
+pub fn is_ascii_punct(b: u8) -> bool = builtin.math.bit_and(ascii_flags(b), CHAR_ASCII_PUNCT) != 0u8;
+
+^attrs.compilation.inline_always
+pub fn is_ascii_space(b: u8) -> bool = builtin.math.bit_and(ascii_flags(b), CHAR_ASCII_SPACE) != 0u8;
+
+^attrs.compilation.inline_always
+pub fn is_ascii_alpha(b: u8) -> bool = builtin.math.bit_and(ascii_flags(b), CHAR_ASCII_ALPHA) != 0u8;
+
+^attrs.compilation.inline_always
+pub pure fn is_ascii_digit(b: u8) -> bool = b.wrapping_sub(48u8) <= 9u8;
+
+^attrs.compilation.inline_always
+pub fn is_ascii_alnum(b: u8) -> bool = is_ascii_alpha(b) or is_ascii_digit(b);
+
+^attrs.compilation.inline_always
+pub fn is_inline_special(b: u8) -> bool = builtin.math.bit_and(ascii_flags(b), CHAR_INLINE_SPECIAL) != 0u8;
+
+^attrs.compilation.inline_always
+pub pure fn to_ascii_lower(b: u8) -> u8 = if b >= 65u8 and b <= 90u8 { b + 32u8 } else { b }
+
+pub pure fn hex_digit_value(b: u8) -> ?u32 {
+    when {
+        b >= 48u8 and b <= 57u8 => (b - 48u8).as(u32),
+        b >= 65u8 and b <= 70u8 => (b - 55u8).as(u32),
+        b >= 97u8 and b <= 102u8 => (b - 87u8).as(u32),
+        else => null,
+    }
+}
+
+-- Unicode punctuation check for CommonMark §6.2 flanking delimiter rules.
+pub fn is_unicode_punct(cp: u32) -> bool {
+    return is_ascii_punct(cp.as(u8)) while cp < 128u32;
+    when {
+        cp >= 0x00A1u32 and cp <= 0x00BFu32 => true,
+        cp >= 0x2010u32 and cp <= 0x2027u32 => true,
+        cp >= 0x2030u32 and cp <= 0x205Eu32 => true,
+        cp >= 0x3001u32 and cp <= 0x303Fu32 => true,
+        cp >= 0xFF01u32 and cp <= 0xFF0Fu32 => true,
+        cp >= 0xFF1Au32 and cp <= 0xFF20u32 => true,
+        cp >= 0xFF3Bu32 and cp <= 0xFF40u32 => true,
+        cp >= 0xFF5Bu32 and cp <= 0xFF65u32 => true,
+        else => false,
+    }
+}
+
+pub fn is_unicode_whitespace(cp: u32) -> bool {
+    return is_ascii_space(cp.as(u8)) while cp < 128u32;
+    cp == 0x00A0u32 or cp == 0x1680u32 or (cp >= 0x2000u32 and cp <= 0x200Au32) or cp == 0x202Fu32 or cp == 0x205Fu32 or cp == 0x3000u32
+}
+
+-- ── UTF-8 Scalar Encoding ────────────────────────────────────────────────────
+pub fn push_utf8_scalar(out: *Vec<u8, .A = A, .allocator = alloc>, cp: u32) -> !AllocErr void
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    outcomes
+        modify(out, A.as(Allocator).alloc_state_view(alloc)) and read(.heap) and write(.heap) and kill(out.buffer()) and kill(.heap) and system(),
+{
+    -- CommonMark §2.3: U+0000 and invalid surrogates map to U+FFFD replacement character.
+    let valid = if cp == 0u32 or cp > 0x10FFFFu32 or (cp >= 0xD800u32 and cp <= 0xDFFFu32) { 0xFFFDu32 } else { cp }
+    when {
+        valid < 0x80u32 => {
+            out.try_push(valid.as(u8))!;
+        },
+        valid < 0x800u32 => {
+            out.try_push((0xC0u32 + (valid / 64u32)).as(u8))!;
+            out.try_push((0x80u32 + (valid % 64u32)).as(u8))!;
+        },
+        valid < 0x10000u32 => {
+            out.try_push((0xE0u32 + (valid / 4096u32)).as(u8))!;
+            out.try_push((0x80u32 + (valid / 64u32 % 64u32)).as(u8))!;
+            out.try_push((0x80u32 + (valid % 64u32)).as(u8))!;
+        },
+        else => {
+            out.try_push((0xF0u32 + (valid / 262144u32)).as(u8))!;
+            out.try_push((0x80u32 + (valid / 4096u32 % 64u32)).as(u8))!;
+            out.try_push((0x80u32 + (valid / 64u32 % 64u32)).as(u8))!;
+            out.try_push((0x80u32 + (valid % 64u32)).as(u8))!;
+        },
+    }
+}
+
+-- ── HTML5 Entity & Numeric Character Reference Decoder ───────────────────────
+fn eq_ascii_slice(bytes: Slice<u8>, start: usize, end: usize, lit: str) -> bool {
+    let target = str_bytes(lit);
+    return false while (end - start) != target.len();
+    for i in 0usize..target.len() {
+        return false while bytes[start + i].* != target[i].*;
+    }
+    true
+}
+
+fn lookup_named_entity(bytes: Slice<u8>, start: usize, end: usize) -> ?u32 {
+    let n = end - start;
+    return null while n < 2usize or n > 12usize;
+    let first = bytes[start].*;
+    when {
+        first == 97u8 => {
+            when {
+                eq_ascii_slice(bytes, start, end, "amp") => 38u32,
+                eq_ascii_slice(bytes, start, end, "apos") => 39u32,
+                eq_ascii_slice(bytes, start, end, "alpha") => 0x03B1u32,
+                eq_ascii_slice(bytes, start, end, "asymp") => 0x2248u32,
+                else => null,
+            }
+        },
+        first == 98u8 => {
+            when {
+                eq_ascii_slice(bytes, start, end, "bull") => 0x2022u32,
+                eq_ascii_slice(bytes, start, end, "beta") => 0x03B2u32,
+                else => null,
+            }
+        },
+        first == 99u8 => {
+            when {
+                eq_ascii_slice(bytes, start, end, "copy") => 0x00A9u32,
+                eq_ascii_slice(bytes, start, end, "cent") => 0x00A2u32,
+                eq_ascii_slice(bytes, start, end, "check") => 0x2713u32,
+                eq_ascii_slice(bytes, start, end, "cross") => 0x2717u32,
+                else => null,
+            }
+        },
+        first == 100u8 => {
+            when {
+                eq_ascii_slice(bytes, start, end, "deg") => 0x00B0u32,
+                eq_ascii_slice(bytes, start, end, "divide") => 0x00F7u32,
+                eq_ascii_slice(bytes, start, end, "darr") => 0x2193u32,
+                eq_ascii_slice(bytes, start, end, "delta") => 0x03B4u32,
+                else => null,
+            }
+        },
+        first == 101u8 => {
+            when {
+                eq_ascii_slice(bytes, start, end, "euro") => 0x20ACu32,
+                eq_ascii_slice(bytes, start, end, "emsp") => 0x2003u32,
+                eq_ascii_slice(bytes, start, end, "ensp") => 0x2002u32,
+                else => null,
+            }
+        },
+        first == 103u8 => {
+            when {
+                eq_ascii_slice(bytes, start, end, "gt") => 62u32,
+                eq_ascii_slice(bytes, start, end, "ge") => 0x2265u32,
+                eq_ascii_slice(bytes, start, end, "gamma") => 0x03B3u32,
+                else => null,
+            }
+        },
+        first == 104u8 => {
+            when {
+                eq_ascii_slice(bytes, start, end, "hellip") => 0x2026u32,
+                eq_ascii_slice(bytes, start, end, "harr") => 0x2194u32,
+                else => null,
+            }
+        },
+        first == 105u8 => {
+            when {
+                eq_ascii_slice(bytes, start, end, "infin") => 0x221Eu32,
+                else => null,
+            }
+        },
+        first == 108u8 => {
+            when {
+                eq_ascii_slice(bytes, start, end, "lt") => 60u32,
+                eq_ascii_slice(bytes, start, end, "le") => 0x2264u32,
+                eq_ascii_slice(bytes, start, end, "larr") => 0x2190u32,
+                eq_ascii_slice(bytes, start, end, "ldquo") => 0x201Cu32,
+                eq_ascii_slice(bytes, start, end, "lsquo") => 0x2018u32,
+                eq_ascii_slice(bytes, start, end, "laquo") => 0x00ABu32,
+                eq_ascii_slice(bytes, start, end, "lambda") => 0x03BBu32,
+                else => null,
+            }
+        },
+        first == 109u8 => {
+            when {
+                eq_ascii_slice(bytes, start, end, "mdash") => 0x2014u32,
+                eq_ascii_slice(bytes, start, end, "minus") => 0x2212u32,
+                eq_ascii_slice(bytes, start, end, "middot") => 0x00B7u32,
+                eq_ascii_slice(bytes, start, end, "micro") => 0x00B5u32,
+                else => null,
+            }
+        },
+        first == 110u8 => {
+            when {
+                eq_ascii_slice(bytes, start, end, "nbsp") => 0x00A0u32,
+                eq_ascii_slice(bytes, start, end, "ndash") => 0x2013u32,
+                eq_ascii_slice(bytes, start, end, "ne") => 0x2260u32,
+                eq_ascii_slice(bytes, start, end, "not") => 0x00ACu32,
+                else => null,
+            }
+        },
+        first == 112u8 => {
+            when {
+                eq_ascii_slice(bytes, start, end, "plusmn") => 0x00B1u32,
+                eq_ascii_slice(bytes, start, end, "para") => 0x00B6u32,
+                eq_ascii_slice(bytes, start, end, "pound") => 0x00A3u32,
+                eq_ascii_slice(bytes, start, end, "pi") => 0x03C0u32,
+                else => null,
+            }
+        },
+        first == 113u8 => if eq_ascii_slice(bytes, start, end, "quot") { 34u32 } else { null },
+        first == 114u8 => {
+            when {
+                eq_ascii_slice(bytes, start, end, "reg") => 0x00AEu32,
+                eq_ascii_slice(bytes, start, end, "rarr") => 0x2192u32,
+                eq_ascii_slice(bytes, start, end, "rdquo") => 0x201Du32,
+                eq_ascii_slice(bytes, start, end, "rsquo") => 0x2019u32,
+                eq_ascii_slice(bytes, start, end, "raquo") => 0x00BBu32,
+                else => null,
+            }
+        },
+        first == 115u8 => {
+            when {
+                eq_ascii_slice(bytes, start, end, "sect") => 0x00A7u32,
+                eq_ascii_slice(bytes, start, end, "sigma") => 0x03C3u32,
+                eq_ascii_slice(bytes, start, end, "sum") => 0x2211u32,
+                eq_ascii_slice(bytes, start, end, "star") => 0x2606u32,
+                else => null,
+            }
+        },
+        first == 116u8 => {
+            when {
+                eq_ascii_slice(bytes, start, end, "times") => 0x00D7u32,
+                eq_ascii_slice(bytes, start, end, "trade") => 0x2122u32,
+                else => null,
+            }
+        },
+        first == 117u8 => if eq_ascii_slice(bytes, start, end, "uarr") { 0x2191u32 } else { null },
+        first == 121u8 => if eq_ascii_slice(bytes, start, end, "yen") { 0x00A5u32 } else { null },
+        first == 65u8 => if eq_ascii_slice(bytes, start, end, "AMP") { 38u32 } else { null },
+        first == 71u8 => if eq_ascii_slice(bytes, start, end, "GT") { 62u32 } else { null },
+        first == 76u8 => if eq_ascii_slice(bytes, start, end, "LT") { 60u32 } else { null },
+        first == 81u8 => if eq_ascii_slice(bytes, start, end, "QUOT") { 34u32 } else { null },
+        first == 82u8 => if eq_ascii_slice(bytes, start, end, "REG") { 0x00AEu32 } else { null },
+        first == 67u8 => if eq_ascii_slice(bytes, start, end, "COPY") { 0x00A9u32 } else { null },
+        else => null,
+    }
+}
+
+-- Attempt to decode `&...;` starting at `pos` (`bytes[pos] == '&'`).
+-- Returns `(decoded_codepoint, next_byte_index)` or `null` if not a valid entity.
+pub fn try_decode_entity(bytes: Slice<u8>, pos: usize) -> ?Tuple<u32, usize> {
+    let n = bytes.len();
+    return null while pos + 3usize >= n or bytes[pos].* != 38u8;
+    var p = pos + 1usize;
+    if bytes[p].* == 35u8 {
+        p += 1usize;
+        return null while p >= n;
+        if bytes[p].* == 120u8 or bytes[p].* == 88u8 {
+            -- Hex numeric reference: &#xH...; (1..=6 hex digits per CommonMark §2.5)
+            p += 1usize;
+            let start = p;
+            var val = 0u32;
+            while p < n and (p - start) < 6usize {
+                let d? = hex_digit_value(bytes[p].*) else { break; }
+                val = val * 16u32 + d;
+                p += 1usize;
+            }
+            return null while p == start or p >= n or bytes[p].* != 59u8;
+            return (val, p + 1usize);
+        }
+
+        -- Decimal numeric reference: &#D...; (1..=7 decimal digits per CommonMark §2.5)
+        let start = p;
+        var val = 0u32;
+        while p < n and (p - start) < 7usize and is_ascii_digit(bytes[p].*) {
+            val = val * 10u32 + (bytes[p].* - 48u8).as(u32);
+            p += 1usize;
+        }
+        return null while p == start or p >= n or bytes[p].* != 59u8;
+        return (val, p + 1usize);
+    }
+
+    -- Named reference: &Name;
+    let start = p;
+    while p < n and (p - start) < 16usize and is_ascii_alnum(bytes[p].*) {
+        p += 1usize;
+    }
+    return null while p < start + 2usize or p >= n or bytes[p].* != 59u8;
+    let cp? = lookup_named_entity(bytes, start, p) else { return null; }
+    (cp, p + 1usize)
+}
+
+-- Decode backslash escapes and HTML entities into `out`. Returns `true` if any
+-- transformation occurred (so callers can stay zero-copy when false).
+pub fn unescape_into(bytes: Slice<u8>, start: usize, end: usize, out: *Vec<u8, .A = A, .allocator = alloc>) -> !AllocErr bool
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    outcomes
+        modify(out, A.as(Allocator).alloc_state_view(alloc))
+            and read(bytes)
+            and read(.heap)
+            and write(.heap)
+            and kill(out.buffer())
+            and kill(.heap)
+            and system(),
+{
+    var needs_decode = false;
+    for i in start..end {
+        let b = bytes[i].*;
+        if b == 92u8 or b == 38u8 or b == 0u8 {
+            needs_decode = true;
+            break;
+        }
+    }
+    return false while not needs_decode;
+    out.clear();
+    out.try_reserve(end - start)!;
+    var i = start;
+    while i < end {
+        let b = bytes[i].*;
+        if b == 92u8 and i + 1usize < end and is_ascii_punct(bytes[i + 1usize].*) {
+            out.try_push(bytes[i + 1usize].*)!;
+            i += 2usize;
+        } else if b == 38u8 {
+            if try_decode_entity(bytes, i) is (cp, next)? do {
+                if next <= end {
+                    push_utf8_scalar(out, cp)!;
+                    i = next;
+                    continue;
+                }
+            }
+            out.try_push(38u8)!;
+            i += 1usize;
+        } else if b == 0u8 {
+            push_utf8_scalar(out, 0xFFFDu32)!;
+            i += 1usize;
+        } else {
+            out.try_push(b)!;
+            i += 1usize;
+        }
+    }
+    true
+}
+
+-- Normalize a link/footnote reference label per CommonMark §4.7:
+-- trim outer whitespace, collapse internal whitespace runs to single ASCII space,
+-- and lowercase ASCII letters.
+pub fn normalize_label_into(bytes: Slice<u8>, start: usize, end: usize, out: *Vec<u8, .A = A, .allocator = alloc>) -> !AllocErr void
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    outcomes
+        modify(out, A.as(Allocator).alloc_state_view(alloc))
+            and read(bytes)
+            and read(.heap)
+            and write(.heap)
+            and kill(out.buffer())
+            and kill(.heap)
+            and system(),
+{
+    out.clear();
+    var lo = start;
+    var hi = end;
+    while lo < hi and is_ascii_space(bytes[lo].*) {
+        lo += 1usize;
+    }
+    while hi > lo and is_ascii_space(bytes[hi - 1usize].*) {
+        hi -= 1usize;
+    }
+    var in_space = false;
+    for i in lo..hi {
+        let b = bytes[i].*;
+        if is_ascii_space(b) {
+            if not in_space {
+                out.try_push(32u8)!;
+                in_space = true;
+            }
+        } else {
+            out.try_push(to_ascii_lower(b))!;
+            in_space = false;
+        }
+    }
+}
+
+-- Generate GitHub-compatible heading anchor slug (`Hello, World!` -> `hello-world`).
+pub fn slugify_into(text: Slice<u8>, out: *Vec<u8, .A = A, .allocator = alloc>) -> !AllocErr void
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    outcomes
+        modify(out, A.as(Allocator).alloc_state_view(alloc))
+            and read(text)
+            and read(.heap)
+            and write(.heap)
+            and kill(out.buffer())
+            and kill(.heap)
+            and system(),
+{
+    out.clear();
+    var pending_dash = false;
+    var i = 0usize;
+    while i < text.len() {
+        let b = text[i].*;
+        when {
+            is_ascii_alnum(b) => {
+                if pending_dash and out.len() > 0usize {
+                    out.try_push(45u8)!;
+                }
+                pending_dash = false;
+                out.try_push(to_ascii_lower(b))!;
+            },
+            b == 95u8 or b == 45u8 or is_ascii_space(b) => {
+                pending_dash = true;
+            },
+            b >= 0x80u8 => {
+                -- Keep non-ASCII UTF-8 bytes (e.g. CJK heading titles) intact in slug.
+                if pending_dash and out.len() > 0usize {
+                    out.try_push(45u8)!;
+                }
+                pending_dash = false;
+                out.try_push(b)!;
+            },
+            else => {},
+        }
+        i += 1usize;
+    }
+}
+
+-- Security check for link/image URLs: rejects `javascript:`, `vbscript:`, `data:text/html`.
+pub fn is_safe_url(url: Slice<u8>) -> bool {
+    var i = 0usize;
+    while i < url.len() and is_ascii_space(url[i].*) {
+        i += 1usize;
+    }
+    return true while i >= url.len();
+
+    -- Relative paths, anchors, and query links are always safe.
+    let c0 = url[i].*;
+    return true while c0 == 35u8 or c0 == 47u8 or c0 == 46u8 or c0 == 63u8;
+
+    -- Scan scheme up to ':' (RFC 3986).
+    let scheme_start = i;
+    var colon: ?usize = null;
+    while i < url.len() {
+        let b = url[i].*;
+        if b == 58u8 {
+            colon = i;
+            break;
+        }
+        return true while b == 47u8 or b == 63u8 or b == 35u8;
+        i += 1usize;
+    }
+    let end? = colon else { return true; }
+    let slen = end - scheme_start;
+    return false while slen == 0usize;
+    when {
+        eq_scheme_ci(url, scheme_start, end, "http") => true,
+        eq_scheme_ci(url, scheme_start, end, "https") => true,
+        eq_scheme_ci(url, scheme_start, end, "mailto") => true,
+        eq_scheme_ci(url, scheme_start, end, "tel") => true,
+        eq_scheme_ci(url, scheme_start, end, "ftp") => true,
+        eq_scheme_ci(url, scheme_start, end, "irc") => true,
+        eq_scheme_ci(url, scheme_start, end, "file") => true,
+        eq_scheme_ci(url, scheme_start, end, "data") => starts_with_ci(url, end + 1usize, "image/"),
+        else => false,
+    }
+}
+
+fn eq_scheme_ci(bytes: Slice<u8>, start: usize, end: usize, expected: str) -> bool {
+    let target = str_bytes(expected);
+    return false while (end - start) != target.len();
+    for i in 0usize..target.len() {
+        return false while to_ascii_lower(bytes[start + i].*) != target[i].*;
+    }
+    true
+}
+
+fn starts_with_ci(bytes: Slice<u8>, start: usize, prefix: str) -> bool {
+    let target = str_bytes(prefix);
+    return false while start + target.len() > bytes.len();
+    for i in 0usize..target.len() {
+        return false while to_ascii_lower(bytes[start + i].*) != target[i].*;
+    }
+    true
+}

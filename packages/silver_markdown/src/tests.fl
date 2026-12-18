@@ -1,0 +1,392 @@
+{-
+    Comprehensive verification suite for `silver_markdown`:
+    - CommonMark 0.31.2 + GFM + extension conformance
+    - Security & DoS resistance (O(N) pathological delimiters, max_depth, URL sanitizer)
+    - Custom allocator (`FixedBufferAllocator`) OOM recovery
+    - Zero-regex multi-language syntax highlighter & WCAG 4.5:1 theme contrast
+    - Single-pass GPU Analytic-SDF batching (`draw_call_count == 1`, 144B SSBO),
+      O(log N) viewport virtualization, hit-testing, pixel rendering, and `SilverApp`
+      declarative `Component` integration.
+-}
+use entities.{is_safe_url, try_decode_entity}
+use errors.MarkdownErr;
+use gpu_layout.{HitKind, MarkdownScene}
+use gpu_render.MarkdownGpuRenderer;
+use highlight.{SyntaxLang, detect_language, highlight_code}
+use parser.{MarkdownParser, parse_markdown}
+use silver_draw.SdfInstance;
+use silver_gui.colors.{Accent, ColorScheme, SchemeMode, contrast}
+use silver_gui.{SilverApp, Theme, window_config}
+use silver_layout.Vec2;
+use std.mem.{FixedBufferAllocator, Layout, RawBlock}
+use std.prelude.*;
+use theme.MarkdownTheme;
+use types.{BlockKind, CalloutKind, InlineKind, ListKind, MarkdownDoc, ParseOptions, TableAlign, TaskState, str_bytes}
+use ui_component.{MarkdownView, UiTagConfig}
+
+test commonmark_headings_slugs_and_front_matter {
+    let md =
+        "---\ntitle: Silver Docs\nauthor: Flurry\n---\n\n# Getting Started\n\n## Getting Started\n\nSetext Title\n============\n\nSub Heading\n---\n\n***\n";
+    let doc = parse_markdown(md)! {
+        _ => {
+            assert(false);
+            return;
+        },
+    }
+    assert(doc.front_matter_str().len() > 0usize);
+    assert(doc.heading_count() == 4usize);
+    assert(doc.slice_str(doc.heading_at(0usize).slug) == "getting-started");
+    assert(doc.slice_str(doc.heading_at(1usize).slug) == "getting-started-1");
+    assert(doc.heading_at(2usize).level == 1u8);
+    assert(doc.heading_at(3usize).level == 2u8);
+
+    -- Verify final block is a thematic break (not misclassified as Setext underline).
+    let last_id = doc.top_block_at(doc.top_block_count() - 1usize);
+    assert(doc.block(last_id).kind == BlockKind.thematic_break);
+}
+
+test gfm_tables_callouts_tasks_and_footnotes {
+    let md =
+        "> [!WARNING] GPU Memory\n> Keep atlas sizes bounded.\n\n| Name | Alignment | Expression |\n| :--- | :---: | ---: |\n| `a|b` | **Center** | 42 \\| 99 |\n| Row 2 | ==Mark== | ~~Old~~ |\n\n- [x] Build GPU SDF pipeline\n- [ ] Add live preview\n- [-] Deferred item\n\nSee reference[^perf] and [Flurry][fl].\n\n[^perf]: Single instanced draw call.\n[fl]: https://flurry-lang.org \"Flurry Home\"\n";
+    let doc = parse_markdown(md)! {
+        _ => {
+            assert(false);
+            return;
+        },
+    }
+
+    -- Callout check
+    let b0 = doc.block(doc.top_block_at(0usize));
+    assert(b0.kind == BlockKind.callout(CalloutKind.warning));
+    assert(doc.slice_str(b0.text) == "GPU Memory");
+
+    -- Table check (3 columns, 3 rows including header, preserved `a|b` code pipe & escaped `\|`)
+    assert(doc.table_count() == 1usize);
+    let b1 = doc.block(doc.top_block_at(1usize));
+    let tid = b1.kind match {
+        .table(t) => t,
+        _ => {
+            assert(false);
+            return;
+        },
+    }
+    let td = doc.table_data(tid);
+    assert(td.col_count == 3u16 and td.row_count == 3u32);
+    assert(doc.table_align_at(td.align_start.as(usize)) == TableAlign.left);
+    assert(doc.table_align_at(td.align_start.as(usize) + 1usize) == TableAlign.center);
+    assert(doc.table_align_at(td.align_start.as(usize) + 2usize) == TableAlign.right);
+
+    -- Task list check + interactive toggle
+    let b2 = doc.block(doc.top_block_at(2usize));
+    let first_item? = b2.first_child else {
+        assert(false);
+        return;
+    }
+    assert(doc.block(first_item).kind == BlockKind.list_item(TaskState.checked));
+    let toggled = doc.toggle_task_item(first_item);
+    assert(toggled.contains(TaskState.unchecked));
+    assert(doc.block(first_item).kind == BlockKind.list_item(TaskState.unchecked));
+
+    -- Footnote + forward reference link resolution
+    assert(doc.footnote_count() == 1usize);
+    assert(doc.link_count() == 1usize);
+    let lm = doc.link_meta(types.LinkMetaId.new(0usize));
+    assert(doc.slice_str(lm.url) == "https://flurry-lang.org");
+    assert(doc.slice_str(lm.title) == "Flurry Home");
+    assert(lm.safe);
+}
+
+test inline_delimiters_entities_math_and_url_security {
+    let md =
+        "***bold italic*** foo_bar_baz **a *b* c** ``code ` tick`` \$E=mc^2\$ &mdash; &#65; &#x2713; [bad](javascript:alert(1)) [ok](https://example.com) https://silver.dev/docs.\n";
+    let doc = parse_markdown(md)! {
+        _ => {
+            assert(false);
+            return;
+        },
+    }
+    assert(doc.top_block_count() == 1usize);
+    let blk = doc.block(doc.top_block_at(0usize));
+    var saw_bold_italic = false;
+    var saw_code_span = false;
+    var saw_math = false;
+    var saw_unsafe_link = false;
+    var saw_safe_autolink = false;
+    var saw_intraword_literal = false;
+
+    for idx in blk.inline_start.as(usize)..(blk.inline_start + blk.inline_count).as(usize) {
+        let sp = doc.inline_at(idx);
+        let txt = doc.slice_str(sp.text);
+        if sp.style.bold and sp.style.italic and txt == "bold italic" {
+            saw_bold_italic = true;
+        }
+        if sp.kind == InlineKind.code_span and txt == "code ` tick" {
+            saw_code_span = true;
+        }
+        if sp.kind == InlineKind.math_inline and txt == "E=mc^2" {
+            saw_math = true;
+        }
+        if txt == "bad" {
+            if sp.link is lid? do {
+                saw_unsafe_link = not doc.link_meta(lid).safe;
+            }
+        }
+        if txt == "https://silver.dev/docs" {
+            if sp.link is lid? do {
+                saw_safe_autolink = doc.link_meta(lid).safe;
+            }
+        }
+        if txt == " foo_bar_baz " or txt == "foo_bar_baz" {
+            saw_intraword_literal = true;
+        }
+    }
+    assert(saw_bold_italic);
+    assert(saw_code_span);
+    assert(saw_math);
+    assert(saw_unsafe_link);
+    assert(saw_safe_autolink);
+    assert(saw_intraword_literal);
+    assert(not is_safe_url(str_bytes("javascript:void(0)")));
+    assert(not is_safe_url(str_bytes("data:text/html,<script>")));
+    assert(is_safe_url(str_bytes("data:image/png;base64,AAA")));
+    assert(is_safe_url(str_bytes("#heading-anchor")));
+
+    let ent = try_decode_entity(str_bytes("&mdash;"), 0usize);
+    assert(ent matches (8212u32, 7usize)?);
+}
+
+test pathological_dos_guards_and_custom_allocator_oom {
+    -- 1. Pathological delimiter soup must resolve linearly without hanging.
+    var soup = String.new();
+    for _ in 0usize..200usize {
+        soup.push_str("*a_b~c[d");
+    }
+    let doc = parse_markdown(soup.as_str())! {
+        _ => {
+            assert(false);
+            return;
+        },
+    }
+    assert(doc.top_block_count() == 1usize);
+
+    -- 2. Nesting depth guard (`max_depth = 4`).
+    var opts = ParseOptions.default_options();
+    opts.max_depth = 4usize;
+    let parser = MarkdownParser.new(.options = opts);
+    let deep = "> > > > > > too deep";
+    let res = parser.parse(deep);
+    assert(res matches error MarkdownErr.MaxDepthExceeded);
+
+    -- 3. Input size limit guard.
+    opts.max_input_bytes = 8usize;
+    let small_parser = MarkdownParser.new(.options = opts);
+    assert(small_parser.parse("0123456789") matches error MarkdownErr.InputTooLarge);
+
+    -- 4. Custom FixedBufferAllocator OOM recovery (zero abort!).
+    let layout = Layout.new(64u64, 8u64).unwrap();
+    var backing = Array<u64, 8>.from_repeat(0u64);
+    var fba =
+        (unsafe {
+            let block = RawBlock.from_raw_parts(backing.as_ptr().addr(), layout);
+            FixedBufferAllocator.from_raw_block(block)
+        });
+    let oom_res =
+        MarkdownParser
+            .new()
+            .parse_with_alloc<.A = FixedBufferAllocator, .alloc = fba.ref>("# Heading\n\nParagraph with enough bytes to exceed 64 byte fixed arena.");
+    assert(oom_res matches error MarkdownErr.OutOfMemory);
+}
+
+test syntax_highlighter_and_wcag_contrast {
+    let dark = MarkdownTheme.dark();
+    let light = MarkdownTheme.light();
+
+    -- Verify WCAG 4.5:1 contrast across key light/dark Markdown pairs.
+    for th in [light, dark] {
+        assert(contrast(th.ink, th.surface) >= 4.5f32);
+        assert(contrast(th.link, th.surface) >= 4.5f32);
+        assert(contrast(th.inline_code_ink, th.inline_code_bg) >= 4.5f32);
+        assert(contrast(th.highlight_ink, th.highlight_bg) >= 4.5f32);
+        assert(contrast(th.syntax.plain, th.code_block_bg) >= 4.5f32);
+        assert(contrast(th.syntax.keyword, th.code_block_bg) >= 4.5f32);
+        assert(contrast(th.syntax.string, th.code_block_bg) >= 4.5f32);
+        assert(contrast(th.note_accent, th.note_bg) >= 4.5f32);
+        assert(contrast(th.warning_accent, th.warning_bg) >= 4.5f32);
+        assert(contrast(th.caution_accent, th.caution_bg) >= 4.5f32);
+    }
+
+    -- Verify Flurry syntax highlighting token classification.
+    assert(detect_language("flurry") == SyntaxLang.flurry);
+    assert(detect_language("RS") == SyntaxLang.rust);
+    let src = "pub fn demo(x: u32) -> str { \"ok\" } -- comment";
+    let inks = highlight_code(src, SyntaxLang.flurry, dark.syntax);
+    assert(inks.at(0usize).contains(dark.syntax.keyword));   -- `pub`
+    assert(inks.at(7usize).contains(dark.syntax.function));  -- `demo(`
+    assert(inks.at(15usize).contains(dark.syntax.type_name)); -- `u32`
+    assert(inks.at(30usize).contains(dark.syntax.string));   -- `"ok"`
+    assert(inks.at(40usize).contains(dark.syntax.comment));  -- `-- comment`
+}
+
+test gpu_single_pass_sdf_render_virtualization_and_hittest {
+    let md =
+        "# Silver GPU Markdown\n\nRich **bold**, *italic*, `inline_code`, ==highlight==, ~~strike~~, and [Silver Docs](https://silver.dev).\n\n> [!TIP]\n> Compiled into a single instanced Analytic-SDF draw call.\n\n```flurry\npub fn answer() -> u32 = 42u32;\n```\n\n- [x] Vulkan 1.3 Dynamic Rendering\n- [ ] WebGPU Parity\n\n| Stage | Complexity |\n| :--- | ---: |\n| Parse | O(N) |\n| Cull | O(log N) |\n\n$$\n\\sum_{i=1}^{n} i = n(n+1)/2\n$$\n";
+    let doc = parse_markdown(md)! {
+        _ => {
+            assert(false);
+            return;
+        },
+    }
+
+    var gpu = MarkdownGpuRenderer.new_offscreen(720u32, 480u32, .theme = MarkdownTheme.dark())! {
+        _ => {
+            assert(false);
+            return;
+        },
+    }
+    gpu.prepare(doc.ref)! {
+        _ => {
+            assert(false);
+            return;
+        },
+    }
+    assert(gpu.scene().block_count() == doc.top_block_count());
+    assert(gpu.scene().total_height() > 200.0f32);
+    assert(gpu.scroll_to_heading("silver-gpu-markdown"));
+
+    -- Render frame & assert single instanced GPU SDF draw call + exact 144-byte SSBO stride!
+    let submission = gpu.render_frame()! {
+        _ => {
+            assert(false);
+            return;
+        },
+    }
+    let stats = gpu.last_stats();
+    assert(stats.draw_calls == 1u32);
+    assert(stats.sdf_instances > 20usize);
+    assert(stats.ssbo_bytes == stats.sdf_instances * Type.size_of(SdfInstance));
+    assert(submission.instanced_draw_calls == 1u32);
+
+    -- Verify real pixels were rasterized (not a flat uniform screen) and PPM export is valid.
+    let bg = gpu.pixel_srgb(2u32, 2u32);
+    var diff_pixels = 0usize;
+    var y = 16u32;
+    while y < 440u32 {
+        var x = 16u32;
+        while x < 700u32 {
+            let px = gpu.pixel_srgb(x, y);
+            if px[0usize].* != bg[0usize].* or px[1usize].* != bg[1usize].* or px[2usize].* != bg[2usize].* {
+                diff_pixels += 1usize;
+            }
+            x += 8u32;
+        }
+        y += 8u32;
+    }
+    assert(diff_pixels > 50usize);
+    let ppm = gpu.encode_ppm_rgb();
+    assert(ppm.len() > 100usize and ppm[0usize].* == 80u8 and ppm[1usize].* == 54u8); -- "P6"
+
+    -- Verify interactive hit-testing locates link, checkbox, and copy button.
+    var found_link = false;
+    var found_checkbox = false;
+    var found_copy = false;
+    for hi in 0usize..gpu.scene().hit_count() {
+        let reg = gpu.scene().hits[hi].*;
+        let c = reg.rect.center();
+        let hit = gpu.scene().hit_test(c, 0.0f32);
+        if hit is h? do {
+            h.kind match {
+                .link(lid) => {
+                    if doc.slice_str(doc.link_meta(lid).url) == "https://silver.dev" {
+                        found_link = true;
+                    }
+                },
+                .checkbox(_) => found_checkbox = true,
+                .code_copy(_) => found_copy = true,
+                _ => {},
+            }
+        }
+    }
+    assert(found_link);
+    assert(found_checkbox);
+    assert(found_copy);
+}
+
+test gpu_virtualization_culls_large_document {
+    -- Build a 240-block document and verify O(log N) viewport culling emits only visible blocks!
+    var big = String.new();
+    for i in 0usize..120usize {
+        let h = std.fmt.format("## Section {}\n\nParagraph {} with **bold** and `code` content.\n\n", i, i);
+        big.push_str(h.as_str());
+    }
+    let doc = parse_markdown(big.as_str())! {
+        _ => {
+            assert(false);
+            return;
+        },
+    }
+    assert(doc.top_block_count() == 240usize);
+
+    var gpu = MarkdownGpuRenderer.new_offscreen(640u32, 400u32, .theme = MarkdownTheme.light())! {
+        _ => {
+            assert(false);
+            return;
+        },
+    }
+    gpu.prepare(doc.ref)! {
+        _ => {
+            assert(false);
+            return;
+        },
+    }
+    let _ = gpu.compile_gpu_batch()! {
+        _ => {
+            assert(false);
+            return;
+        },
+    }
+    let top_stats = gpu.last_stats();
+    assert(top_stats.total_blocks == 240usize);
+    assert(top_stats.visible_blocks > 0usize and top_stats.visible_blocks < 25usize);
+    assert(top_stats.draw_calls == 1u32);
+
+    -- Jump straight to Section 100 via heading slug and re-batch.
+    assert(gpu.scroll_to_heading("section-100"));
+    assert(gpu.scroll_y() > 1000.0f32);
+    let _ = gpu.compile_gpu_batch()! {
+        _ => {
+            assert(false);
+            return;
+        },
+    }
+    let mid_stats = gpu.last_stats();
+    assert(mid_stats.visible_blocks > 0usize and mid_stats.visible_blocks < 25usize);
+    assert(mid_stats.draw_calls == 1u32);
+}
+
+test silver_gui_component_and_app_integration {
+    let md =
+        "# SilverApp Integration\n\n> [!NOTE]\n> Follows `#theme_ctx` automatically.\n\n- [x] Declarative `UiNode`\n- [ ] Custom theme\n\n```rust\nfn main() { println!(\"hi\"); }\n```\n";
+    let doc = parse_markdown(md)! {
+        _ => {
+            assert(false);
+            return;
+        },
+    }
+    var view = MarkdownView.new(doc, 600.0f32).with_tags(UiTagConfig { link_base_tag: 1000u32, checkbox_base_tag: 2000u32, copy_base_tag: 3000u32 });
+
+    let cfg = window_config { title: "Silver Markdown Test", width: 640u32, height: 480u32 }
+    var app = SilverApp.new_wgpu_fallback(cfg, Theme.silver_dark())! {
+        _ => {
+            assert(false);
+            return;
+        },
+    }
+    let frame = app.render_component(view.ref)! {
+        _ => {
+            assert(false);
+            return;
+        },
+    }
+    assert(frame.instanced_draw_calls == 1u32);
+    assert(frame.instanced_sdf_count > 10usize);
+}

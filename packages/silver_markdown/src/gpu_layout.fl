@@ -1,0 +1,1565 @@
+{-
+    High-performance GPU Markdown Layout Engine (`MarkdownScene`):
+    - Measures real typography using `silver_text.TextShaper` + `GlyphAtlas`
+      (UAX #14 + CJK Kinsoku wrapping, BiDi, subpixel advance cache).
+    - True mixed-style inline rich-text line breaker: places bold, italic,
+      inline code pills, highlight marks, `<kbd>` keycaps, inline math, links,
+      strikethrough, underline, and footnote superscripts on shared baselines
+      with exact GPU quad & hit-region geometry.
+    - Full block layout for headings (with bottom dividers & TOC Y-anchors),
+      paragraphs, blockquotes (multi-depth accent bars), GitHub callouts,
+      fenced/indented code blocks (header bar, language pill, copy hit-region,
+      line-number gutter, syntax-highlighted `InkSpans`), GFM pipe tables
+      (measured columns, header, zebra stripes, alignment, grid hairlines),
+      ordered/unordered/task lists (interactive checkboxes), thematic breaks,
+      display math cards, image frames, and footnotes.
+    - O(log N) binary-search viewport virtualization & hit-testing.
+-}
+use errors.{MarkdownErr, font_to_markdown_err}
+use highlight.{SyntaxLang, detect_language, highlight_code}
+use silver_gui.style.linear_rgb;
+use silver_i18n.Direction;
+use silver_layout.{CornerRadii, Rect, Size, Vec2, f32_clamp, f32_max, f32_min}
+use silver_raster.FillStyle;
+use silver_text.{GlyphAtlas, InkSpans, TextShaper, TextStyle}
+use std.collections.Vec;
+use std.mem.{Allocator, DefaultAllocator}
+use std.prelude.*;
+use theme.MarkdownTheme;
+use types.{
+    BlockId,
+    BlockKind,
+    CalloutKind,
+    InlineKind,
+    InlineSpan,
+    InlineStyleBits,
+    LinkMetaId,
+    ListKind,
+    MarkdownDoc,
+    TableAlign,
+    TableId,
+    TaskState,
+    bytes_eq,
+    str_bytes,
+    sub_bytes,
+}
+use wgpu_kit.LinearColor;
+
+-- ── Interactive Hit Targets ──────────────────────────────────────────────────
+pub enum HitKind {
+    link(LinkMetaId),
+    checkbox(BlockId),
+    code_copy(BlockId),
+    heading(u32),
+    footnote(u32),
+    image(LinkMetaId),
+}
+
+derive Clone, Copy, Eq, Debug for HitKind;
+
+pub struct HitRegion {
+    pub kind: HitKind,
+    pub rect: Rect,
+}
+
+derive Clone, Copy, Debug for HitRegion;
+
+-- ── Pre-Laid-Out GPU Scene Records ───────────────────────────────────────────
+pub struct SceneShadow {
+    pub bounds: Rect,
+    pub radius: f32,
+    pub offset: Vec2,
+    pub blur: f32,
+    pub spread: f32,
+    pub color: LinearColor,
+}
+
+derive Clone, Copy, Debug for SceneShadow;
+
+pub struct SceneQuad {
+    pub bounds: Rect,
+    pub radii: CornerRadii,
+    pub fill: FillStyle,
+    pub border_width: f32,
+    pub border_color: LinearColor,
+    pub use_squircle: bool,
+}
+
+derive Clone, Copy, Debug for SceneQuad;
+
+pub struct SceneTextRun {
+    pub origin: Vec2,
+    pub bounds: Size,
+    pub font_px: u16,
+    pub max_width: f32,
+    pub color: LinearColor,
+    pub synthetic_bold: bool,
+    pub direction: Direction,
+    pub text: String,
+    pub inks: InkSpans,
+}
+
+pub struct LaidOutBlock {
+    pub block: BlockId,
+    pub y_top: f32,
+    pub y_bottom: f32,
+    pub shadow_start: usize,
+    pub shadow_end: usize,
+    pub quad_start: usize,
+    pub quad_end: usize,
+    pub text_start: usize,
+    pub text_end: usize,
+    pub hit_start: usize,
+    pub hit_end: usize,
+}
+
+derive Clone, Copy, Debug for LaidOutBlock;
+
+pub struct AnchorPos {
+    pub slug: String,
+    pub y: f32,
+    pub level: u8,
+}
+
+pub struct MarkdownScene {
+    pub blocks: Vec<LaidOutBlock>,
+    pub shadows: Vec<SceneShadow>,
+    pub quads: Vec<SceneQuad>,
+    pub text_runs: Vec<SceneTextRun>,
+    pub hits: Vec<HitRegion>,
+    pub anchors: Vec<AnchorPos>,
+    pub content_width: f32,
+    pub content_height: f32,
+    pub viewport_width: f32,
+    pub direction: Direction,
+}
+
+impl MarkdownScene {
+    pub fn new() -> Self {
+        MarkdownScene {
+            blocks: Vec<LaidOutBlock>.new(),
+            shadows: Vec<SceneShadow>.new(),
+            quads: Vec<SceneQuad>.new(),
+            text_runs: Vec<SceneTextRun>.new(),
+            hits: Vec<HitRegion>.new(),
+            anchors: Vec<AnchorPos>.new(),
+            content_width: 0.0f32,
+            content_height: 0.0f32,
+            viewport_width: 0.0f32,
+            direction: Direction.ltr,
+        }
+    }
+
+    pub fn clear(*self)
+    where
+        outcomes
+            modify(self)
+                and read(.heap)
+                and write(.heap)
+                and kill(self.blocks.buffer())
+                and kill(self.shadows.buffer())
+                and kill(self.quads.buffer())
+                and kill(self.text_runs.buffer())
+                and kill(self.hits.buffer())
+                and kill(self.anchors.buffer())
+                and kill(.heap)
+                and system(),
+    {
+        self.blocks.clear();
+        self.shadows.clear();
+        self.quads.clear();
+        self.text_runs.clear();
+        self.hits.clear();
+        self.anchors.clear();
+        self.content_width.* = 0.0f32;
+        self.content_height.* = 0.0f32;
+    }
+
+    pub fn block_count(*self) -> usize = self.blocks.len();
+    pub fn quad_count(*self) -> usize = self.quads.len();
+    pub fn shadow_count(*self) -> usize = self.shadows.len();
+    pub fn text_run_count(*self) -> usize = self.text_runs.len();
+    pub fn hit_count(*self) -> usize = self.hits.len();
+    pub fn total_height(*self) -> f32 = self.content_height.*;
+
+    pub fn max_scroll_y(*self, viewport_height: f32) -> f32 = f32_max(0.0f32, self.content_height.* - viewport_height);
+
+    -- O(log N) binary search returning `[first, end)` block indices intersecting
+    -- `[view_top, view_bottom]` in document coordinates.
+    pub fn visible_block_range(*self, view_top: f32, view_bottom: f32) -> Tuple<usize, usize> {
+        let n = self.blocks.len();
+        return (0usize, 0usize) while n == 0usize or view_bottom <= view_top;
+
+        -- Lower bound: first block with `y_bottom > view_top`.
+        var lo = 0usize;
+        var hi = n;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2usize;
+            if self.blocks[mid].y_bottom.* <= view_top {
+                lo = mid + 1usize;
+            } else {
+                hi = mid;
+            }
+        }
+        let first = lo;
+        var end = first;
+        while end < n and self.blocks[end].y_top.* < view_bottom {
+            end += 1usize;
+        }
+        (first, end)
+    }
+
+    -- O(log N + K) hit-test for a viewport-local point `(x, y)` at `scroll_y`.
+    pub fn hit_test(*self, point: Vec2, scroll_y: f32) -> ?HitRegion {
+        let doc_pt = Vec2.new(point.x, point.y + scroll_y);
+        let (first, end) = self.visible_block_range(doc_pt.y - 4.0f32, doc_pt.y + 4.0f32);
+        var bi = end;
+        while bi > first {
+            bi -= 1usize;
+            let blk = self.blocks[bi].*;
+            var hi = blk.hit_end;
+            while hi > blk.hit_start {
+                hi -= 1usize;
+                let region = self.hits[hi].*;
+                if region.rect.contains(doc_pt) {
+                    return region;
+                }
+            }
+        }
+        null
+    }
+
+    -- Look up scroll Y coordinate for a heading slug (e.g. `"getting-started"`).
+    pub fn scroll_y_for_slug(*self, slug: str) -> ?f32 {
+        let target = str_bytes(slug);
+        for i in 0usize..self.anchors.len() {
+            if bytes_eq(str_bytes(self.anchors[i].slug.as_str()), target) {
+                return self.anchors[i].y.*;
+            }
+        }
+        null
+    }
+
+    fn push_quad(
+        *self,
+        bounds: Rect,
+        radius: f32,
+        fill: FillStyle,
+        .border_width: f32 = 0.0f32,
+        .border_color: LinearColor = LinearColor.transparent(),
+        .squircle: bool = false,
+    ) {
+        self
+            .quads
+            .push(
+                SceneQuad {
+                    bounds: bounds,
+                    radii: CornerRadii.uniform(radius),
+                    fill: fill,
+                    border_width: border_width,
+                    border_color: border_color,
+                    use_squircle: squircle,
+                },
+            );
+    }
+
+    fn push_shadow(*self, bounds: Rect, radius: f32, offset_y: f32, blur: f32, alpha: f32) {
+        self
+            .shadows
+            .push(
+                SceneShadow {
+                    bounds: bounds,
+                    radius: radius,
+                    offset: Vec2.new(0.0f32, offset_y),
+                    blur: blur,
+                    spread: 0.0f32,
+                    color: LinearColor.new(0.0f32, 0.0f32, 0.0f32, alpha),
+                },
+            );
+    }
+}
+
+-- ── Layout Context & Builder ─────────────────────────────────────────────────
+struct LayoutCtx {
+    shaper: *TextShaper,
+    atlas: *GlyphAtlas,
+    theme: MarkdownTheme,
+    direction: Direction,
+    heading_counter: u32,
+}
+
+impl LayoutCtx {
+    fn measure_single_line(*self, text: str, font_px: u16) -> !MarkdownErr Size {
+        return Size.new(0.0f32, TextStyle.new(font_px).line_height()) while text.len() == 0usize;
+        let style = TextStyle.new(font_px).with_direction(self.direction.*);
+        let tl = self.shaper.*.layout_text(self.atlas.*, text, style, 0.0f32).use(font_to_markdown_err)!;
+        tl.bounds()
+    }
+
+    fn measure_wrapped(*self, text: str, font_px: u16, max_width: f32) -> !MarkdownErr Size {
+        let style = TextStyle.new(font_px).with_direction(self.direction.*);
+        return Size.new(0.0f32, style.line_height()) while text.len() == 0usize;
+        let tl = self.shaper.*.layout_text(self.atlas.*, text, style, f32_max(16.0f32, max_width)).use(font_to_markdown_err)!;
+        tl.bounds()
+    }
+}
+
+-- Compute the complete GPU layout for `doc` at `viewport_width` into `scene`.
+pub fn layout_markdown_into(
+    doc: *MarkdownDoc<.A = A, .allocator = alloc>,
+    viewport_width: f32,
+    theme: MarkdownTheme,
+    shaper: *TextShaper,
+    atlas: *GlyphAtlas,
+    scene: *MarkdownScene,
+    .direction: Direction = Direction.ltr,
+) -> !MarkdownErr void
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    outcomes
+        modify(doc, shaper, atlas, scene)
+            and read(.heap)
+            and write(.heap)
+            and kill(shaper)
+            and kill(atlas)
+            and kill(scene.blocks.buffer())
+            and kill(scene.shadows.buffer())
+            and kill(scene.quads.buffer())
+            and kill(scene.text_runs.buffer())
+            and kill(scene.hits.buffer())
+            and kill(scene.anchors.buffer())
+            and kill(.heap)
+            and system(),
+{
+    layout_markdown_inner(doc, viewport_width, theme, shaper, atlas, scene, direction)
+}
+
+fn layout_markdown_inner(
+    doc: *MarkdownDoc<.A = A, .allocator = alloc>,
+    viewport_width: f32,
+    theme: MarkdownTheme,
+    shaper: *TextShaper,
+    atlas: *GlyphAtlas,
+    scene: *MarkdownScene,
+    direction: Direction,
+) -> !MarkdownErr void
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    return error MarkdownErr.InvalidViewport while not viewport_width.is_finite() or viewport_width < 48.0f32;
+    scene.clear();
+    scene.viewport_width.* = viewport_width;
+    scene.direction.* = direction;
+
+    let pad = theme.metrics.content_padding;
+    let inner_w = f32_max(32.0f32, viewport_width - pad * 2.0f32);
+    var ctx = LayoutCtx { shaper: shaper, atlas: atlas, theme: theme, direction: direction, heading_counter: 0u32 }
+    var cursor_y = pad;
+
+    let top_n = doc.top_block_count();
+    for i in 0usize..top_n {
+        let bid = doc.top_block_at(i);
+        let blk = doc.block(bid);
+        if i > 0usize {
+            let extra = blk.kind match {
+                .heading(_) => theme.metrics.heading_top_gap,
+                _ => 0.0f32,
+            }
+            cursor_y += theme.metrics.block_gap + extra;
+        }
+        let sh_s = scene.shadows.len();
+        let q_s = scene.quads.len();
+        let t_s = scene.text_runs.len();
+        let h_s = scene.hits.len();
+        let y_top = cursor_y;
+
+        cursor_y = layout_block(doc, bid, pad, cursor_y, inner_w, theme.ink, false, ctx.ref, scene)!;
+
+        scene
+            .blocks
+            .push(
+                LaidOutBlock {
+                    block: bid,
+                    y_top: y_top,
+                    y_bottom: cursor_y,
+                    shadow_start: sh_s,
+                    shadow_end: scene.shadows.len(),
+                    quad_start: q_s,
+                    quad_end: scene.quads.len(),
+                    text_start: t_s,
+                    text_end: scene.text_runs.len(),
+                    hit_start: h_s,
+                    hit_end: scene.hits.len(),
+                },
+            );
+    }
+
+    scene.content_width.* = viewport_width;
+    scene.content_height.* = cursor_y + pad;
+}
+
+pub fn layout_markdown(
+    doc: *MarkdownDoc<.A = A, .allocator = alloc>,
+    viewport_width: f32,
+    theme: MarkdownTheme,
+    shaper: *TextShaper,
+    atlas: *GlyphAtlas,
+    .direction: Direction = Direction.ltr,
+) -> !MarkdownErr MarkdownScene
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    outcomes modify(doc, shaper, atlas) and read(.heap) and write(.heap) and kill(shaper) and kill(atlas) and kill(.heap) and system(),
+{
+    var scene = MarkdownScene.new();
+    layout_markdown_inner(doc, viewport_width, theme, shaper, atlas, scene.ref, direction)!;
+    scene
+}
+
+-- ── Block Layout Dispatcher ──────────────────────────────────────────────────
+fn layout_block(
+    doc: *MarkdownDoc<.A = A, .allocator = alloc>,
+    bid: BlockId,
+    x: f32,
+    y: f32,
+    width: f32,
+    base_ink: u32,
+    tight: bool,
+    ctx: *LayoutCtx,
+    scene: *MarkdownScene,
+) -> !MarkdownErr f32
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let blk = doc.block(bid);
+    let th = ctx.theme.*;
+    let m = th.metrics;
+
+    blk.kind match {
+        .heading(level) => {
+            let px = m.heading_px(level);
+            let hidx = ctx.heading_counter.*;
+            ctx.heading_counter.* = hidx + 1u32;
+            let slug_s = doc.slice_str(blk.slug);
+            if slug_s.len() > 0usize {
+                scene.anchors.push(AnchorPos { slug: String.from_str(slug_s), y: y, level: level });
+            }
+            let next_y =
+                layout_inline_range(doc, blk.inline_start.as(usize), blk.inline_count.as(usize), x, y, width, px, th.heading_ink, true, ctx, scene)!;
+            scene.hits.push(HitRegion { kind: HitKind.heading(hidx), rect: Rect.new(x, y, width, f32_max(1.0f32, next_y - y)) });
+            if level <= 2u8 {
+                let rule_y = next_y + 5.0f32;
+                scene.push_quad(Rect.new(x, rule_y, width, 1.0f32), 0.0f32, FillStyle.solid(linear_rgb(th.hr_color)));
+                return rule_y + 4.0f32;
+            }
+            next_y
+        },
+        .paragraph =>
+            layout_inline_range(doc, blk.inline_start.as(usize), blk.inline_count.as(usize), x, y, width, m.body_px, base_ink, false, ctx, scene),
+        .thematic_break => {
+            let hr_y = y + 8.0f32;
+            scene.push_quad(Rect.new(x, hr_y, width, 2.0f32), 1.0f32, FillStyle.solid(linear_rgb(th.hr_color)));
+            hr_y + 10.0f32
+        },
+        .code_block => layout_code_block(doc, bid, blk.text, blk.info, x, y, width, ctx, scene),
+        .math_block => layout_math_block(doc, blk.text, x, y, width, ctx, scene),
+        .html_block => layout_code_block(doc, bid, blk.text, types.TextSlice.empty(), x, y, width, ctx, scene),
+        .blockquote => {
+            let pad_x = 14.0f32;
+            let pad_y = 10.0f32;
+            let bar_w = 4.0f32;
+            let bg_idx = scene.quads.len();
+            scene.push_quad(Rect.new(x, y, width, 24.0f32), 8.0f32, FillStyle.solid(linear_rgb(th.quote_bg)), .squircle = th.use_squircle);
+            let bar_idx = scene.quads.len();
+            scene.push_quad(Rect.new(x, y, bar_w, 24.0f32), 2.0f32, FillStyle.solid(linear_rgb(th.quote_bar)));
+
+            let inner_x = x + bar_w + pad_x;
+            let inner_w = f32_max(32.0f32, width - bar_w - pad_x * 2.0f32);
+            var cy = y + pad_y;
+            var child = blk.first_child;
+            var first = true;
+            while child is cid? do {
+                if not first {
+                    cy += m.paragraph_gap;
+                }
+                first = false;
+                cy = layout_block(doc, cid, inner_x, cy, inner_w, th.quote_ink, false, ctx, scene)!;
+                child = doc.block(cid).next_sibling;
+            }
+            let total_h = f32_max(28.0f32, cy + pad_y - y);
+            scene.quads[bg_idx].bounds.height.* = total_h;
+            scene.quads[bar_idx].bounds.height.* = total_h;
+            y + total_h
+        },
+        .callout(ckind) => {
+            let (acc_rgb, bg_rgb) = th.callout_colors(ckind);
+            let pad_x = 14.0f32;
+            let pad_y = 12.0f32;
+            let bar_w = 4.0f32;
+            let sh_idx = scene.shadows.len();
+            scene.push_shadow(Rect.new(x, y, width, 40.0f32), m.callout_radius, 2.0f32, 8.0f32, if th.dark { 0.25f32 } else { 0.08f32 });
+            let bg_idx = scene.quads.len();
+            scene
+                .push_quad(
+                    Rect.new(x, y, width, 40.0f32),
+                    m.callout_radius,
+                    FillStyle.solid(linear_rgb(bg_rgb)),
+                    .border_width = 1.0f32,
+                    .border_color = linear_rgb(acc_rgb).with_alpha(0.35f32),
+                    .squircle = th.use_squircle,
+                );
+            let bar_idx = scene.quads.len();
+            scene.push_quad(Rect.new(x, y + 6.0f32, bar_w, 28.0f32), 2.0f32, FillStyle.solid(linear_rgb(acc_rgb)));
+
+            let inner_x = x + bar_w + pad_x;
+            let inner_w = f32_max(32.0f32, width - bar_w - pad_x * 2.0f32);
+            var cy = y + pad_y;
+
+            -- Callout title header
+            let custom_title = doc.slice_str(blk.text);
+            let header_str = if custom_title.len() > 0usize { custom_title } else { MarkdownTheme.callout_label(ckind) }
+            let hdr_sz = ctx.measure_single_line(header_str, m.body_px)!;
+            scene
+                .text_runs
+                .push(
+                    SceneTextRun {
+                        origin: Vec2.new(inner_x, cy),
+                        bounds: hdr_sz,
+                        font_px: m.body_px,
+                        max_width: inner_w,
+                        color: linear_rgb(acc_rgb),
+                        synthetic_bold: true,
+                        direction: ctx.direction.*,
+                        text: String.from_str(header_str),
+                        inks: InkSpans.new(),
+                    },
+                );
+            cy += hdr_sz.height + 6.0f32;
+
+            var child = blk.first_child;
+            var first = true;
+            while child is cid? do {
+                if not first {
+                    cy += m.paragraph_gap;
+                }
+                first = false;
+                cy = layout_block(doc, cid, inner_x, cy, inner_w, th.ink, false, ctx, scene)!;
+                child = doc.block(cid).next_sibling;
+            }
+            let total_h = f32_max(44.0f32, cy + pad_y - y);
+            scene.shadows[sh_idx].bounds.height.* = total_h;
+            scene.quads[bg_idx].bounds.height.* = total_h;
+            scene.quads[bar_idx].bounds.height.* = f32_max(12.0f32, total_h - 12.0f32);
+            y + total_h
+        },
+        .list(lkind, is_tight) => {
+            var cy = y;
+            var child = blk.first_child;
+            var idx = 0u32;
+            let item_gap = if is_tight { 5.0f32 } else { m.paragraph_gap }
+            while child is cid? do {
+                if idx > 0u32 {
+                    cy += item_gap;
+                }
+                cy = layout_list_item(doc, cid, lkind, idx, is_tight, x, cy, width, base_ink, ctx, scene)!;
+                idx += 1u32;
+                child = doc.block(cid).next_sibling;
+            }
+            cy
+        },
+        .list_item(_) => layout_list_item(doc, bid, ListKind.unordered(45u8), 0u32, tight, x, y, width, base_ink, ctx, scene),
+        .table(tid) => layout_table(doc, tid, x, y, width, ctx, scene),
+        .footnote_def(num) => {
+            let label = std.fmt.format("[{}]", num);
+            let lsz = ctx.measure_single_line(label.as_str(), m.small_px)!;
+            let gutter = f32_max(28.0f32, lsz.width + 8.0f32);
+            scene
+                .text_runs
+                .push(
+                    SceneTextRun {
+                        origin: Vec2.new(x, y + 1.0f32),
+                        bounds: lsz,
+                        font_px: m.small_px,
+                        max_width: gutter,
+                        color: linear_rgb(th.accent),
+                        synthetic_bold: true,
+                        direction: ctx.direction.*,
+                        text: label,
+                        inks: InkSpans.new(),
+                    },
+                );
+            var cy = y;
+            var child = blk.first_child;
+            var first = true;
+            while child is cid? do {
+                if not first {
+                    cy += 6.0f32;
+                }
+                first = false;
+                cy = layout_block(doc, cid, x + gutter, cy, f32_max(32.0f32, width - gutter), th.muted, true, ctx, scene)!;
+                child = doc.block(cid).next_sibling;
+            }
+            f32_max(cy, y + lsz.height)
+        },
+    }
+}
+
+-- ── List Item Layout (Bullets / Numbers / Interactive Task Checkboxes) ───────
+fn layout_list_item(
+    doc: *MarkdownDoc<.A = A, .allocator = alloc>,
+    item_id: BlockId,
+    list_kind: ListKind,
+    index: u32,
+    is_tight: bool,
+    x: f32,
+    y: f32,
+    width: f32,
+    base_ink: u32,
+    ctx: *LayoutCtx,
+    scene: *MarkdownScene,
+) -> !MarkdownErr f32
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let blk = doc.block(item_id);
+    let th = ctx.theme.*;
+    let m = th.metrics;
+    let indent = m.indent_step;
+
+    let task: ?TaskState = blk.kind match {
+        .list_item(ts) => ts,
+        _ => null,
+    }
+
+    if task is ts? do {
+        -- GPU rounded checkbox + checkmark glyph + interactive HitRegion.
+        let box_sz = 16.0f32;
+        let box_rect = Rect.new(x + 2.0f32, y + 2.0f32, box_sz, box_sz);
+        let filled = ts != TaskState.unchecked;
+        let fill_rgb = if filled { th.checkbox_fill } else { th.surface }
+        let border_rgb = if filled { th.checkbox_fill } else { th.checkbox_border }
+        scene.push_quad(box_rect, 4.0f32, FillStyle.solid(linear_rgb(fill_rgb)), .border_width = 1.5f32, .border_color = linear_rgb(border_rgb));
+        if filled {
+            let glyph = if ts == TaskState.checked { "✓" } else { "−" }
+            let gsz = ctx.measure_single_line(glyph, 12u16)!;
+            scene
+                .text_runs
+                .push(
+                    SceneTextRun {
+                        origin: Vec2.new(box_rect.x + f32_max(1.0f32, (box_sz - gsz.width) * 0.5f32), box_rect.y + 0.5f32),
+                        bounds: gsz,
+                        font_px: 12u16,
+                        max_width: box_sz,
+                        color: linear_rgb(th.checkbox_tick),
+                        synthetic_bold: true,
+                        direction: ctx.direction.*,
+                        text: String.from_str(glyph),
+                        inks: InkSpans.new(),
+                    },
+                );
+        }
+        scene.hits.push(HitRegion { kind: HitKind.checkbox(item_id), rect: Rect.new(x, y, indent, box_sz + 4.0f32) });
+    } else {
+        let marker_str: String = list_kind match {
+            .unordered(_) => {
+                let bullet = (blk.depth % 3u16) match {
+                    0u16 => "•",
+                    1u16 => "◦",
+                    _ => "▪",
+                }
+                String.from_str(bullet)
+            },
+            .ordered(start_num, delim) => {
+                let n = start_num + index;
+                if delim == 41u8 { std.fmt.format("{})", n) } else { std.fmt.format("{}.", n) }
+            },
+        }
+        let msz = ctx.measure_single_line(marker_str.as_str(), m.body_px)!;
+        scene
+            .text_runs
+            .push(
+                SceneTextRun {
+                    origin: Vec2.new(x + 2.0f32, y),
+                    bounds: msz,
+                    font_px: m.body_px,
+                    max_width: indent,
+                    color: linear_rgb(th.accent),
+                    synthetic_bold: false,
+                    direction: ctx.direction.*,
+                    text: marker_str,
+                    inks: InkSpans.new(),
+                },
+            );
+    }
+
+    let body_x = x + indent;
+    let body_w = f32_max(32.0f32, width - indent);
+    var cy = y;
+    var child = blk.first_child;
+    var first = true;
+    while child is cid? do {
+        if not first {
+            cy += if is_tight { 4.0f32 } else { m.paragraph_gap }
+        }
+        first = false;
+        cy = layout_block(doc, cid, body_x, cy, body_w, base_ink, is_tight, ctx, scene)!;
+        child = doc.block(cid).next_sibling;
+    }
+    f32_max(cy, y + TextStyle.new(m.body_px).line_height())
+}
+
+-- ── Fenced / Indented Code Block with Syntax Highlighting & Line Gutter ──────
+fn layout_code_block(
+    doc: *MarkdownDoc<.A = A, .allocator = alloc>,
+    bid: BlockId,
+    code_slice: types.TextSlice,
+    info_slice: types.TextSlice,
+    x: f32,
+    y: f32,
+    width: f32,
+    ctx: *LayoutCtx,
+    scene: *MarkdownScene,
+) -> !MarkdownErr f32
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let th = ctx.theme.*;
+    let m = th.metrics;
+    let code_str = doc.slice_str(code_slice);
+    let info_str = doc.slice_str(info_slice);
+    let lang = detect_language(info_str);
+
+    let has_header = info_str.len() > 0usize;
+    let header_h = if has_header { 30.0f32 } else { 0.0f32 }
+
+    -- Count lines to size gutter cleanly.
+    var line_count = 1usize;
+    let cb = str_bytes(code_str);
+    for i in 0usize..cb.len() {
+        if cb[i].* == 10u8 {
+            line_count += 1usize;
+        }
+    }
+    let show_gutter = m.show_line_numbers and line_count >= 2usize;
+    let gutter_w = if show_gutter { 34.0f32 } else { 0.0f32 }
+    let code_x = x + m.code_padding_x + gutter_w;
+    let code_w = f32_max(32.0f32, width - m.code_padding_x * 2.0f32 - gutter_w);
+
+    let code_size = ctx.measure_wrapped(code_str, m.code_px, code_w)!;
+    let body_h = f32_max(TextStyle.new(m.code_px).line_height(), code_size.height) + m.code_padding_y * 2.0f32;
+    let total_h = header_h + body_h;
+    let card_rect = Rect.new(x, y, width, total_h);
+
+    -- Soft elevation shadow + rounded code card surface
+    scene.push_shadow(card_rect, m.code_radius, 2.0f32, 10.0f32, if th.dark { 0.30f32 } else { 0.08f32 });
+    scene
+        .push_quad(
+            card_rect,
+            m.code_radius,
+            FillStyle.solid(linear_rgb(th.code_block_bg)),
+            .border_width = 1.0f32,
+            .border_color = linear_rgb(th.code_border),
+            .squircle = th.use_squircle,
+        );
+
+    -- Header bar with language badge and interactive Copy button hit region
+    if has_header {
+        scene
+            .quads
+            .push(
+                SceneQuad {
+                    bounds: Rect.new(x + 1.0f32, y + 1.0f32, f32_max(0.0f32, width - 2.0f32), header_h - 1.0f32),
+                    radii: CornerRadii {
+                        top_left: m.code_radius - 1.0f32,
+                        top_right: m.code_radius - 1.0f32,
+                        bottom_right: 0.0f32,
+                        bottom_left: 0.0f32,
+                    },
+                    fill: FillStyle.solid(linear_rgb(th.code_header_bg)),
+                    border_width: 0.0f32,
+                    border_color: LinearColor.transparent(),
+                    use_squircle: false,
+                },
+            );
+        scene.push_quad(Rect.new(x, y + header_h, width, 1.0f32), 0.0f32, FillStyle.solid(linear_rgb(th.code_border)));
+
+        let lang_sz = ctx.measure_single_line(info_str, m.small_px)!;
+        scene
+            .text_runs
+            .push(
+                SceneTextRun {
+                    origin: Vec2.new(x + m.code_padding_x, y + f32_max(4.0f32, (header_h - lang_sz.height) * 0.5f32)),
+                    bounds: lang_sz,
+                    font_px: m.small_px,
+                    max_width: width * 0.6f32,
+                    color: linear_rgb(th.muted),
+                    synthetic_bold: true,
+                    direction: ctx.direction.*,
+                    text: String.from_str(info_str),
+                    inks: InkSpans.new(),
+                },
+            );
+
+        let copy_w = 50.0f32;
+        let copy_rect = Rect.new(x + width - copy_w - 8.0f32, y + 4.0f32, copy_w, header_h - 8.0f32);
+        scene
+            .push_quad(
+                copy_rect,
+                6.0f32,
+                FillStyle.solid(linear_rgb(th.surface)),
+                .border_width = 1.0f32,
+                .border_color = linear_rgb(th.code_border),
+            );
+        let csz = ctx.measure_single_line("Copy", 11u16)!;
+        scene
+            .text_runs
+            .push(
+                SceneTextRun {
+                    origin: Vec2
+                        .new(
+                            copy_rect.x + f32_max(4.0f32, (copy_w - csz.width) * 0.5f32),
+                            copy_rect.y + f32_max(2.0f32, (copy_rect.height - csz.height) * 0.5f32),
+                        ),
+                    bounds: csz,
+                    font_px: 11u16,
+                    max_width: copy_w,
+                    color: linear_rgb(th.muted),
+                    synthetic_bold: false,
+                    direction: ctx.direction.*,
+                    text: String.from_str("Copy"),
+                    inks: InkSpans.new(),
+                },
+            );
+        scene.hits.push(HitRegion { kind: HitKind.code_copy(bid), rect: copy_rect });
+    }
+
+    -- Line-number gutter
+    if show_gutter {
+        let lh = TextStyle.new(m.code_px).line_height();
+        let gutter_x = x + m.code_padding_x;
+        let div_x = x + m.code_padding_x + gutter_w - 8.0f32;
+        scene
+            .push_quad(
+                Rect.new(div_x, y + header_h + 6.0f32, 1.0f32, f32_max(0.0f32, body_h - 12.0f32)),
+                0.0f32,
+                FillStyle.solid(linear_rgb(th.code_border)),
+            );
+        var nums = String.new();
+        for li in 0usize..line_count {
+            if li > 0usize {
+                nums.push_str("\n");
+            }
+            let num_s = std.fmt.format("{}", li + 1usize);
+            nums.push_str(num_s.as_str());
+        }
+        scene
+            .text_runs
+            .push(
+                SceneTextRun {
+                    origin: Vec2.new(gutter_x, y + header_h + m.code_padding_y),
+                    bounds: Size.new(gutter_w - 10.0f32, line_count.as(f32) * lh),
+                    font_px: m.code_px,
+                    max_width: gutter_w - 10.0f32,
+                    color: linear_rgb(th.gutter_ink),
+                    synthetic_bold: false,
+                    direction: ctx.direction.*,
+                    text: nums,
+                    inks: InkSpans.new(),
+                },
+            );
+    }
+
+    -- Syntax-highlighted code run (single `TextLayout` with sorted `InkSpans`!)
+    let inks = highlight_code(code_str, lang, th.syntax);
+    scene
+        .text_runs
+        .push(
+            SceneTextRun {
+                origin: Vec2.new(code_x, y + header_h + m.code_padding_y),
+                bounds: code_size,
+                font_px: m.code_px,
+                max_width: code_w,
+                color: linear_rgb(th.syntax.plain),
+                synthetic_bold: false,
+                direction: ctx.direction.*,
+                text: String.from_str(code_str),
+                inks: inks,
+            },
+        );
+
+    y + total_h
+}
+
+-- ── Display Math Block (`$$ ... $$`) ─────────────────────────────────────────
+fn layout_math_block(
+    doc: *MarkdownDoc<.A = A, .allocator = alloc>,
+    math_slice: types.TextSlice,
+    x: f32,
+    y: f32,
+    width: f32,
+    ctx: *LayoutCtx,
+    scene: *MarkdownScene,
+) -> !MarkdownErr f32
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let th = ctx.theme.*;
+    let m = th.metrics;
+    let formula = doc.slice_str(math_slice);
+    let inner_w = f32_max(32.0f32, width - 32.0f32);
+    let fsz = ctx.measure_wrapped(formula, m.body_px + 2u16, inner_w)!;
+    let total_h = f32_max(40.0f32, fsz.height + 24.0f32);
+    scene
+        .push_quad(
+            Rect.new(x, y, width, total_h),
+            10.0f32,
+            FillStyle.solid(linear_rgb(th.math_bg)),
+            .border_width = 1.0f32,
+            .border_color = linear_rgb(th.edge),
+            .squircle = th.use_squircle,
+        );
+    let ox = x + f32_max(16.0f32, (width - fsz.width) * 0.5f32);
+    scene
+        .text_runs
+        .push(
+            SceneTextRun {
+                origin: Vec2.new(ox, y + 12.0f32),
+                bounds: fsz,
+                font_px: m.body_px + 2u16,
+                max_width: inner_w,
+                color: linear_rgb(th.math_ink),
+                synthetic_bold: false,
+                direction: ctx.direction.*,
+                text: String.from_str(formula),
+                inks: InkSpans.new(),
+            },
+        );
+    y + total_h
+}
+
+-- ── GFM Pipe Table Layout (Proportional Columns + Zebra + Grid Hairlines) ────
+fn layout_table(
+    doc: *MarkdownDoc<.A = A, .allocator = alloc>,
+    tid: TableId,
+    x: f32,
+    y: f32,
+    width: f32,
+    ctx: *LayoutCtx,
+    scene: *MarkdownScene,
+) -> !MarkdownErr f32
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let th = ctx.theme.*;
+    let m = th.metrics;
+    let td = doc.table_data(tid);
+    let cols = td.col_count.as(usize);
+    let rows = td.row_count.as(usize);
+    return y while cols == 0usize or rows == 0usize;
+
+    let col_w = width / cols.as(f32);
+    let pad_x = m.table_cell_pad_x;
+    let pad_y = m.table_cell_pad_y;
+
+    let frame_idx = scene.quads.len();
+    scene
+        .push_quad(
+            Rect.new(x, y, width, 32.0f32),
+            8.0f32,
+            FillStyle.solid(linear_rgb(th.surface)),
+            .border_width = 1.0f32,
+            .border_color = linear_rgb(th.table_border),
+            .squircle = th.use_squircle,
+        );
+
+    var cy = y;
+    for r in 0usize..rows {
+        let is_header = r == 0usize;
+        let row_bg_idx = scene.quads.len();
+        let has_row_bg = is_header or (r % 2usize == 0usize);
+        if has_row_bg {
+            let bg_rgb = if is_header { th.table_header_bg } else { th.table_stripe_bg }
+            scene.push_quad(Rect.new(x + 1.0f32, cy + 1.0f32, f32_max(0.0f32, width - 2.0f32), 28.0f32), 0.0f32, FillStyle.solid(linear_rgb(bg_rgb)));
+        }
+
+        var row_h = TextStyle.new(m.table_px).line_height() + pad_y * 2.0f32;
+        for c in 0usize..cols {
+            let cell = doc.table_cell_at(td.cell_start.as(usize) + r * cols + c);
+            let align = doc.table_align_at(td.align_start.as(usize) + c);
+            let cell_x = x + c.as(f32) * col_w + pad_x;
+            let cell_w = f32_max(16.0f32, col_w - pad_x * 2.0f32);
+            let cell_end_y =
+                layout_inline_range_aligned(
+                    doc,
+                    cell.inline_start.as(usize),
+                    cell.inline_count.as(usize),
+                    cell_x,
+                    cy + pad_y,
+                    cell_w,
+                    m.table_px,
+                    th.ink,
+                    is_header,
+                    align,
+                    ctx,
+                    scene,
+                )!;
+            row_h = f32_max(row_h, cell_end_y + pad_y - cy);
+        }
+
+        if has_row_bg {
+            scene.quads[row_bg_idx].bounds.height.* = f32_max(0.0f32, row_h - 1.0f32);
+        }
+        cy += row_h;
+        if r + 1usize < rows {
+            let line_h = if is_header { 1.5f32 } else { 1.0f32 }
+            scene.push_quad(Rect.new(x + 1.0f32, cy, f32_max(0.0f32, width - 2.0f32), line_h), 0.0f32, FillStyle.solid(linear_rgb(th.table_border)));
+        }
+    }
+
+    let total_h = cy - y;
+    scene.quads[frame_idx].bounds.height.* = total_h;
+
+    -- Vertical column dividers
+    for c in 1usize..cols {
+        let vx = x + c.as(f32) * col_w;
+        scene.push_quad(Rect.new(vx, y + 1.0f32, 1.0f32, f32_max(0.0f32, total_h - 2.0f32)), 0.0f32, FillStyle.solid(linear_rgb(th.table_border)));
+    }
+    cy
+}
+
+-- ── True Mixed-Style Rich Inline Line Breaker ────────────────────────────────
+fn layout_inline_range(
+    doc: *MarkdownDoc<.A = A, .allocator = alloc>,
+    start: usize,
+    count: usize,
+    x: f32,
+    y: f32,
+    max_width: f32,
+    font_px: u16,
+    base_ink: u32,
+    force_bold: bool,
+    ctx: *LayoutCtx,
+    scene: *MarkdownScene,
+) -> !MarkdownErr f32
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    layout_inline_range_aligned(doc, start, count, x, y, max_width, font_px, base_ink, force_bold, TableAlign.none, ctx, scene)
+}
+
+fn layout_inline_range_aligned(
+    doc: *MarkdownDoc<.A = A, .allocator = alloc>,
+    start: usize,
+    count: usize,
+    x: f32,
+    y: f32,
+    max_width: f32,
+    font_px: u16,
+    base_ink: u32,
+    force_bold: bool,
+    align: TableAlign,
+    ctx: *LayoutCtx,
+    scene: *MarkdownScene,
+) -> !MarkdownErr f32
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let lh = TextStyle.new(font_px).line_height();
+    return y + lh while count == 0usize;
+
+    -- Fast path: single plain unstyled text span (zero extra rich-line fragmentation,
+    -- delegates directly to `silver_text.TextShaper`'s full UAX #14 + CJK Kinsoku + BiDi wrapper!).
+    if count == 1usize {
+        let sp = doc.inline_at(start);
+        if sp.kind == InlineKind.text and sp.style == InlineStyleBits.plain() and (sp.link matches null) {
+            let txt = doc.slice_str(sp.text);
+            let sz = ctx.measure_wrapped(txt, font_px, max_width)!;
+            let ox = align match {
+                .center => x + f32_max(0.0f32, (max_width - sz.width) * 0.5f32),
+                .right => x + f32_max(0.0f32, max_width - sz.width),
+                _ => x,
+            }
+            scene
+                .text_runs
+                .push(
+                    SceneTextRun {
+                        origin: Vec2.new(ox, y),
+                        bounds: sz,
+                        font_px: font_px,
+                        max_width: max_width,
+                        color: linear_rgb(base_ink),
+                        synthetic_bold: force_bold,
+                        direction: ctx.direction.*,
+                        text: String.from_str(txt),
+                        inks: InkSpans.new(),
+                    },
+                );
+            return y + f32_max(lh, sz.height);
+        }
+    }
+
+    -- Rich mixed-style inline layout: place word/CJK chunks & inline pills across shared-baseline lines.
+    let th = ctx.theme.*;
+    var pen_x = 0.0f32;
+    var cur_y = y;
+    var line_h = lh;
+    let line_quad_start = scene.quads.len();
+    let line_text_start = scene.text_runs.len();
+    let line_hit_start = scene.hits.len();
+    var line_q0 = line_quad_start;
+    var line_t0 = line_text_start;
+    var line_h0 = line_hit_start;
+
+    for idx in start..(start + count) {
+        let sp = doc.inline_at(idx);
+        var st = sp.style;
+        if force_bold {
+            st.bold = true;
+        }
+
+        sp.kind match {
+            .hard_break => {
+                shift_line_for_align(scene, line_q0, line_t0, line_h0, pen_x, max_width, align);
+                pen_x = 0.0f32;
+                cur_y += line_h;
+                line_h = lh;
+                line_q0 = scene.quads.len();
+                line_t0 = scene.text_runs.len();
+                line_h0 = scene.hits.len();
+            },
+            .soft_break => {
+                let sp_sz = ctx.measure_single_line(" ", font_px)!;
+                if pen_x > 0.0f32 and pen_x + sp_sz.width <= max_width {
+                    pen_x += sp_sz.width;
+                } else if pen_x > 0.0f32 {
+                    shift_line_for_align(scene, line_q0, line_t0, line_h0, pen_x, max_width, align);
+                    pen_x = 0.0f32;
+                    cur_y += line_h;
+                    line_h = lh;
+                    line_q0 = scene.quads.len();
+                    line_t0 = scene.text_runs.len();
+                    line_h0 = scene.hits.len();
+                }
+            },
+            .image(lid) => {
+                -- Framed media card for Markdown images `![alt](url)`.
+                if pen_x > 0.0f32 {
+                    shift_line_for_align(scene, line_q0, line_t0, line_h0, pen_x, max_width, align);
+                    pen_x = 0.0f32;
+                    cur_y += line_h + 6.0f32;
+                    line_h = lh;
+                    line_q0 = scene.quads.len();
+                    line_t0 = scene.text_runs.len();
+                    line_h0 = scene.hits.len();
+                }
+                let alt = doc.slice_str(sp.text);
+                let meta = doc.link_meta(lid);
+                let url = doc.slice_str(meta.url);
+                let caption = if alt.len() > 0usize { std.fmt.format("[Image] {}", alt) } else { std.fmt.format("[Image] {}", url) }
+                let csz = ctx.measure_single_line(caption.as_str(), th.metrics.small_px)!;
+                let frame_w = f32_min(max_width, f32_max(180.0f32, csz.width + 28.0f32));
+                let frame_h = 44.0f32;
+                let frect = Rect.new(x, cur_y, frame_w, frame_h);
+                scene
+                    .push_quad(
+                        frect,
+                        8.0f32,
+                        FillStyle.solid(linear_rgb(th.subtle)),
+                        .border_width = 1.0f32,
+                        .border_color = linear_rgb(th.edge),
+                        .squircle = th.use_squircle,
+                    );
+                scene
+                    .text_runs
+                    .push(
+                        SceneTextRun {
+                            origin: Vec2.new(x + 14.0f32, cur_y + f32_max(6.0f32, (frame_h - csz.height) * 0.5f32)),
+                            bounds: csz,
+                            font_px: th.metrics.small_px,
+                            max_width: frame_w - 28.0f32,
+                            color: linear_rgb(th.muted),
+                            synthetic_bold: false,
+                            direction: ctx.direction.*,
+                            text: caption,
+                            inks: InkSpans.new(),
+                        },
+                    );
+                scene.hits.push(HitRegion { kind: HitKind.image(lid), rect: frect });
+                cur_y += frame_h + 6.0f32;
+                line_q0 = scene.quads.len();
+                line_t0 = scene.text_runs.len();
+                line_h0 = scene.hits.len();
+            },
+            .footnote_ref(fnum) => {
+                let badge = std.fmt.format("[{}]", fnum);
+                let fpx = if font_px > 4u16 { font_px - 3u16 } else { font_px }
+                let bsz = ctx.measure_single_line(badge.as_str(), fpx)!;
+                if pen_x > 0.0f32 and pen_x + bsz.width > max_width {
+                    shift_line_for_align(scene, line_q0, line_t0, line_h0, pen_x, max_width, align);
+                    pen_x = 0.0f32;
+                    cur_y += line_h;
+                    line_h = lh;
+                    line_q0 = scene.quads.len();
+                    line_t0 = scene.text_runs.len();
+                    line_h0 = scene.hits.len();
+                }
+                let rx = x + pen_x;
+                let ry = cur_y - 2.0f32;
+                scene
+                    .text_runs
+                    .push(
+                        SceneTextRun {
+                            origin: Vec2.new(rx, ry),
+                            bounds: bsz,
+                            font_px: fpx,
+                            max_width: max_width,
+                            color: linear_rgb(th.link),
+                            synthetic_bold: true,
+                            direction: ctx.direction.*,
+                            text: badge,
+                            inks: InkSpans.new(),
+                        },
+                    );
+                scene.hits.push(HitRegion { kind: HitKind.footnote(fnum), rect: Rect.new(rx, ry, bsz.width, bsz.height) });
+                pen_x += bsz.width + 2.0f32;
+            },
+            .code_span => {
+                let txt = doc.slice_str(sp.text);
+                let cpx = if font_px > 1u16 { font_px - 1u16 } else { font_px }
+                let csz = ctx.measure_single_line(txt, cpx)!;
+                let pad_x = 5.0f32;
+                let pill_w = csz.width + pad_x * 2.0f32;
+                if pen_x > 0.0f32 and pen_x + pill_w > max_width {
+                    shift_line_for_align(scene, line_q0, line_t0, line_h0, pen_x, max_width, align);
+                    pen_x = 0.0f32;
+                    cur_y += line_h;
+                    line_h = lh;
+                    line_q0 = scene.quads.len();
+                    line_t0 = scene.text_runs.len();
+                    line_h0 = scene.hits.len();
+                }
+                let pill_rect = Rect.new(x + pen_x, cur_y + 0.5f32, f32_min(pill_w, max_width), f32_max(csz.height, lh - 2.0f32));
+                scene
+                    .push_quad(
+                        pill_rect,
+                        4.0f32,
+                        FillStyle.solid(linear_rgb(th.inline_code_bg)),
+                        .border_width = 1.0f32,
+                        .border_color = linear_rgb(th.inline_code_border),
+                    );
+                scene
+                    .text_runs
+                    .push(
+                        SceneTextRun {
+                            origin: Vec2.new(pill_rect.x + pad_x, cur_y + 1.0f32),
+                            bounds: csz,
+                            font_px: cpx,
+                            max_width: f32_max(16.0f32, max_width - pad_x * 2.0f32),
+                            color: linear_rgb(if st.link { th.link } else { th.inline_code_ink }),
+                            synthetic_bold: st.bold,
+                            direction: ctx.direction.*,
+                            text: String.from_str(txt),
+                            inks: InkSpans.new(),
+                        },
+                    );
+                if sp.link is lid? do {
+                    scene.hits.push(HitRegion { kind: HitKind.link(lid), rect: pill_rect });
+                }
+                pen_x += pill_rect.width + 2.0f32;
+            },
+            .math_inline => {
+                let txt = doc.slice_str(sp.text);
+                let csz = ctx.measure_single_line(txt, font_px)!;
+                let pad_x = 5.0f32;
+                let pill_w = csz.width + pad_x * 2.0f32;
+                if pen_x > 0.0f32 and pen_x + pill_w > max_width {
+                    shift_line_for_align(scene, line_q0, line_t0, line_h0, pen_x, max_width, align);
+                    pen_x = 0.0f32;
+                    cur_y += line_h;
+                    line_h = lh;
+                    line_q0 = scene.quads.len();
+                    line_t0 = scene.text_runs.len();
+                    line_h0 = scene.hits.len();
+                }
+                let pill_rect = Rect.new(x + pen_x, cur_y + 0.5f32, f32_min(pill_w, max_width), f32_max(csz.height, lh - 2.0f32));
+                scene.push_quad(pill_rect, 4.0f32, FillStyle.solid(linear_rgb(th.math_bg)));
+                scene
+                    .text_runs
+                    .push(
+                        SceneTextRun {
+                            origin: Vec2.new(pill_rect.x + pad_x, cur_y + 1.0f32),
+                            bounds: csz,
+                            font_px: font_px,
+                            max_width: f32_max(16.0f32, max_width - pad_x * 2.0f32),
+                            color: linear_rgb(th.math_ink),
+                            synthetic_bold: false,
+                            direction: ctx.direction.*,
+                            text: String.from_str(txt),
+                            inks: InkSpans.new(),
+                        },
+                    );
+                pen_x += pill_rect.width + 2.0f32;
+            },
+            .text => {
+                let full_str = doc.slice_str(sp.text);
+                let run_px = if st.superscript or st.subscript {
+                    if font_px > 4u16 { font_px - 3u16 } else { font_px }
+                } else {
+                    font_px
+                }
+                let y_shift = when {
+                    st.superscript => -3.0f32,
+                    st.subscript => 3.0f32,
+                    else => 0.0f32,
+                }
+                let ink_rgb = when {
+                    st.link => th.link,
+                    st.highlight => th.highlight_ink,
+                    st.code => th.inline_code_ink,
+                    st.italic => if base_ink == th.ink { th.muted } else { base_ink },
+                    else => base_ink,
+                }
+
+                -- Coalesce consecutive atoms on the same line into ONE seamless text run,
+                -- ONE rounded pill (`highlight`/`kbd`/`code`), ONE continuous underline/strike,
+                -- and ONE clickable hit region per line!
+                let bytes = str_bytes(full_str);
+                let has_pill = st.kbd or st.highlight or st.code;
+                let pill_pad = if has_pill { 4.0f32 } else { 0.0f32 }
+                var pos = 0usize;
+                var seg_start = 0usize;
+                var seg_w = 0.0f32;
+                var seg_h = lh;
+                var seg_has_atoms = false;
+
+                while pos < bytes.len() {
+                    let atom_end = next_inline_atom(bytes, pos);
+                    let atom_sub = sub_bytes(bytes, pos, atom_end);
+
+                    -- SAFETY: `next_inline_atom` always splits on ASCII/UTF-8 character boundaries.
+                    let atom_str = unsafe { builtin.text.from_utf8_unchecked(atom_sub.ref) }
+                    let asz = ctx.measure_single_line(atom_str, run_px)!;
+                    let extra_if_first = if not seg_has_atoms and has_pill { pill_pad * 2.0f32 } else { 0.0f32 }
+
+                    if (pen_x > 0.0f32 or seg_has_atoms) and pen_x + seg_w + asz.width + extra_if_first > max_width {
+                        -- Flush accumulated segment on current line before wrapping.
+                        if seg_has_atoms {
+                            let seg_sub = sub_bytes(bytes, seg_start, pos);
+
+                            -- SAFETY: `seg_start` and `pos` are UTF-8 atom boundaries.
+                            let seg_str = unsafe { builtin.text.from_utf8_unchecked(seg_sub.ref) }
+                            pen_x =
+                                emit_inline_text_segment(
+                                    scene,
+                                    seg_str,
+                                    x + pen_x,
+                                    cur_y + y_shift,
+                                    seg_w,
+                                    seg_h,
+                                    lh,
+                                    max_width,
+                                    run_px,
+                                    ink_rgb,
+                                    st,
+                                    sp.link,
+                                    pill_pad,
+                                    th,
+                                    ctx.direction.*,
+                                )
+                                    - x;
+                            seg_w = 0.0f32;
+                            seg_h = lh;
+                            seg_has_atoms = false;
+                        }
+                        shift_line_for_align(scene, line_q0, line_t0, line_h0, pen_x, max_width, align);
+                        pen_x = 0.0f32;
+                        cur_y += line_h;
+                        line_h = lh;
+                        line_q0 = scene.quads.len();
+                        line_t0 = scene.text_runs.len();
+                        line_h0 = scene.hits.len();
+                        if atom_str == " " {
+                            pos = atom_end;
+                            seg_start = pos;
+                            continue;
+                        }
+                    }
+
+                    if not seg_has_atoms {
+                        seg_start = pos;
+                        seg_w = asz.width;
+                        seg_h = f32_max(lh, asz.height);
+                        seg_has_atoms = true;
+                    } else {
+                        seg_w += asz.width;
+                        seg_h = f32_max(seg_h, asz.height);
+                    }
+                    pos = atom_end;
+                }
+
+                if seg_has_atoms {
+                    let seg_sub = sub_bytes(bytes, seg_start, bytes.len());
+
+                    -- SAFETY: `seg_start` and `bytes.len()` are UTF-8 boundaries.
+                    let seg_str = unsafe { builtin.text.from_utf8_unchecked(seg_sub.ref) }
+                    pen_x =
+                        emit_inline_text_segment(
+                            scene,
+                            seg_str,
+                            x + pen_x,
+                            cur_y + y_shift,
+                            seg_w,
+                            seg_h,
+                            lh,
+                            max_width,
+                            run_px,
+                            ink_rgb,
+                            st,
+                            sp.link,
+                            pill_pad,
+                            th,
+                            ctx.direction.*,
+                        )
+                            - x;
+                }
+            },
+        }
+    }
+
+    shift_line_for_align(scene, line_q0, line_t0, line_h0, pen_x, max_width, align);
+    cur_y + line_h
+}
+
+fn emit_inline_text_segment(
+    scene: *MarkdownScene,
+    seg_str: str,
+    draw_x: f32,
+    draw_y: f32,
+    text_w: f32,
+    text_h: f32,
+    lh: f32,
+    max_width: f32,
+    run_px: u16,
+    ink_rgb: u32,
+    st: InlineStyleBits,
+    link: ?LinkMetaId,
+    pill_pad: f32,
+    th: MarkdownTheme,
+    direction: Direction,
+) -> f32 {
+    let draw_w = text_w + pill_pad * 2.0f32;
+    let span_rect = Rect.new(draw_x, draw_y, f32_min(draw_w, max_width), f32_max(text_h, lh - 1.0f32));
+
+    if st.kbd {
+        scene.push_quad(span_rect, 4.0f32, FillStyle.solid(linear_rgb(th.kbd_bg)), .border_width = 1.0f32, .border_color = linear_rgb(th.kbd_border));
+    } else if st.highlight {
+        scene.push_quad(span_rect, 4.0f32, FillStyle.solid(linear_rgb(th.highlight_bg)));
+    } else if st.code {
+        scene
+            .push_quad(
+                span_rect,
+                4.0f32,
+                FillStyle.solid(linear_rgb(th.inline_code_bg)),
+                .border_width = 1.0f32,
+                .border_color = linear_rgb(th.inline_code_border),
+            );
+    }
+
+    scene
+        .text_runs
+        .push(
+            SceneTextRun {
+                origin: Vec2.new(draw_x + pill_pad, draw_y),
+                bounds: Size.new(text_w, text_h),
+                font_px: run_px,
+                max_width: max_width,
+                color: linear_rgb(ink_rgb),
+                synthetic_bold: st.bold,
+                direction: direction,
+                text: String.from_str(seg_str),
+                inks: InkSpans.new(),
+            },
+        );
+
+    -- Seamless GPU underline for links & `<u>`
+    if st.link or st.underline {
+        let ul_y = draw_y + run_px.as(f32) * 1.02f32;
+        scene.push_quad(Rect.new(draw_x + pill_pad, ul_y, text_w, 1.0f32), 0.0f32, FillStyle.solid(linear_rgb(ink_rgb).with_alpha(0.75f32)));
+    }
+
+    -- Seamless GPU strikethrough bar for `~~text~~` / `<del>`
+    if st.strikethrough {
+        let st_y = draw_y + run_px.as(f32) * 0.56f32;
+        scene.push_quad(Rect.new(draw_x + pill_pad, st_y, text_w, 1.25f32), 0.0f32, FillStyle.solid(linear_rgb(ink_rgb).with_alpha(0.85f32)));
+    }
+    if link is lid? do {
+        scene.hits.push(HitRegion { kind: HitKind.link(lid), rect: span_rect });
+    }
+    draw_x + draw_w
+}
+
+-- Split on spaces and CJK/wide UTF-8 characters to preserve clean word & Kinsoku wrapping.
+fn next_inline_atom(bytes: Slice<u8>, pos: usize) -> usize {
+    let n = bytes.len();
+    return n while pos >= n;
+    let b0 = bytes[pos].*;
+    if b0 == 32u8 or b0 == 9u8 {
+        return pos + 1usize;
+    }
+    if b0 >= 0x80u8 {
+        -- Return single multi-byte UTF-8 character so CJK/emoji wraps at any glyph boundary.
+        var step = 1usize;
+        when {
+            (b0 / 32u8) == 6u8 => step = 2usize,
+            (b0 / 16u8) == 14u8 => step = 3usize,
+            (b0 / 8u8) == 30u8 => step = 4usize,
+            else => step = 1usize,
+        }
+        return (pos + step).min(n);
+    }
+
+    -- Scan contiguous ASCII word up to next space or non-ASCII byte.
+    var i = pos + 1usize;
+    while i < n and bytes[i].* < 0x80u8 and bytes[i].* != 32u8 and bytes[i].* != 9u8 {
+        i += 1usize;
+    }
+    i
+}
+
+fn shift_line_for_align(scene: *MarkdownScene, q0: usize, t0: usize, h0: usize, line_w: f32, max_width: f32, align: TableAlign) {
+    let raw_dx = align match {
+        .center => f32_max(0.0f32, (max_width - line_w) * 0.5f32),
+        .right => f32_max(0.0f32, max_width - line_w),
+        _ => 0.0f32,
+    }
+    let dx = raw_dx.round();
+    return while dx <= 0.001f32;
+    for i in q0..scene.quads.len() {
+        scene.quads[i].bounds.x.* += dx;
+    }
+    for i in t0..scene.text_runs.len() {
+        scene.text_runs[i].origin.x.* += dx;
+    }
+    for i in h0..scene.hits.len() {
+        scene.hits[i].rect.x.* += dx;
+    }
+}

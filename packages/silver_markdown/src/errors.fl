@@ -1,0 +1,50 @@
+{-
+    Error types and reusable `HandleError` adapters for `silver_markdown`.
+    Follows Flurry naming conventions (`PascalCaseErr` + `PascalCase` variants).
+-}
+use silver_draw.RenderErr;
+use silver_text.FontErr;
+use std.mem.AllocErr;
+use std.prelude.*;
+
+pub enum MarkdownErr {
+    OutOfMemory,
+    InvalidUtf8,
+    InputTooLarge,
+    MaxDepthExceeded,
+    FontFailed(FontErr),
+    RenderFailed(RenderErr),
+    InvalidViewport,
+}
+
+derive Clone, Copy, Eq, Debug for MarkdownErr;
+
+pub struct AllocToMarkdownErr {}
+
+impl HandleError<AllocErr, !MarkdownErr T> for AllocToMarkdownErr where T {
+    fn handle_error(*self, _err: AllocErr) -> !MarkdownErr T {
+        error MarkdownErr.OutOfMemory
+    }
+}
+
+pub const alloc_to_markdown_err: AllocToMarkdownErr = AllocToMarkdownErr {}
+
+pub struct FontToMarkdownErr {}
+
+impl HandleError<FontErr, !MarkdownErr T> for FontToMarkdownErr where T {
+    fn handle_error(*self, err: FontErr) -> !MarkdownErr T {
+        error MarkdownErr.FontFailed(err)
+    }
+}
+
+pub const font_to_markdown_err: FontToMarkdownErr = FontToMarkdownErr {}
+
+pub struct RenderToMarkdownErr {}
+
+impl HandleError<RenderErr, !MarkdownErr T> for RenderToMarkdownErr where T {
+    fn handle_error(*self, err: RenderErr) -> !MarkdownErr T {
+        error MarkdownErr.RenderFailed(err)
+    }
+}
+
+pub const render_to_markdown_err: RenderToMarkdownErr = RenderToMarkdownErr {}

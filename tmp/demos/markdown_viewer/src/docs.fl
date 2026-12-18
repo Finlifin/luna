@@ -1,0 +1,42 @@
+{-
+    Curated Markdown documents for the Silver Markdown GPU Viewer demo:
+    1. Full CommonMark 0.31.2 + GFM + extensions showcase
+    2. Bilingual English/CJK architecture overview
+    3. Generated 300-block stress test for O(log N) GPU virtualization
+-}
+use std.prelude.*;
+
+pub fn showcase_markdown() -> String {
+    String
+        .from_str(
+            "---\ntitle: Silver Markdown GPU Showcase\nengine: Vulkan 1.3 Analytic SDF\n---\n\n# Silver Markdown GPU Renderer\n\nHigh-performance **CommonMark 0.31.2** + *GitHub Flavored Markdown* rendered in a **single instanced GPU SDF draw call** with `zero-copy` arena slices, ==WCAG 4.5:1== perceptual palettes, ~~legacy bloat~~, and [Silver GUI](https://flurry-lang.org).\n\n> [!TIP] Single-Pass GPU Pipeline\n> Every heading, rounded code card, table border, highlight pill, and shaped glyph compiles into a flat 144-byte `SdfInstance` SSBO for Vulkan 1.3 Dynamic Rendering or WebGPU.\n\n## Interactive Task Checklist\n\n- [x] Flat DOD arena with 4-byte `OptionCase` handles\n- [x] O(N) CommonMark delimiter stack & HTML5 entities (&mdash; &#x2713;)\n- [x] Zero-regex multi-language syntax highlighter\n- [ ] Click any checkbox to toggle state live!\n\n## Syntax-Highlighted Flurry Code\n\n```flurry\n-- Render Markdown directly into a single GPU SDF draw call\npub fn render_doc(src: str) -> !MarkdownErr FrameSubmission {\n    let doc = parse_markdown(src)!;\n    var gpu = MarkdownGpuRenderer.new(1280u32, 800u32)!;\n    gpu.prepare(doc.ref)!;\n    gpu.render_frame()\n}\n```\n\n## GFM Feature & Complexity Matrix\n\n| Subsystem | Algorithm | Worst-Case | GPU Path |\n| :--- | :---: | ---: | ---: |\n| Block Parser | Two-Phase Arena | O(N) | Zero-Copy |\n| Inline Stack | Rule-of-3 Bottoms | O(N) | Coalesced |\n| Syntax Lexer | Single-Pass DFA | O(N) | `InkSpans` |\n| Viewport Cull | Binary Search | O(log N) | 1 Draw Call |\n\n> [!WARNING] Security Hygiene\n> Unsafe schemes such as [blocked script](javascript:alert(1)) are statically flagged by `is_safe_url`, while safe links like <https://flurry-lang.org> remain active.\n\n## Display Math & Footnotes\n\n$$\n\\mathrm{SDF}(p, b, r) = \\|\\max(|p| - b + r, 0)\\|_2 + \\min(\\max(q_x, q_y), 0) - r\n$$\n\nInline formula \$E = mc^2\$ and footnote reference[^sdf].\n\n[^sdf]: Evaluated analytically per fragment in `silver.frag` for crisp HiDPI edges.\n",
+        )
+}
+
+pub fn architecture_markdown() -> String {
+    String
+        .from_str(
+            "# Silver Markdown 架构设计\n\n本文档展示 **中英文混排**、UAX #14 与 CJK 禁则换行（Kinsoku），以及与 `silver_draw` GPU 管线的无缝衔接。\n\n> [!NOTE] 零指针追踪 DOD 内存布局\n> 所有块级节点与行内片段连续存放在 `MarkdownDoc` 的平铺池中，句柄采用 4 字节 `OptionCase`（`u32.MAX` niche），默认零 `AllocErr` 噪声。\n\n## 双层渲染接入\n\n1. **直接 GPU SDF 管线（`MarkdownGpuRenderer`）**：通过二分查找仅发射视口可见块，单次 `vkCmdDraw(6, N, 0, 0)` 完成整页绘制。\n2. **声明式组件（`MarkdownView`）**：实现 `silver_gui.Component`，自动响应 `#theme_ctx` 亮暗主题与强调色切换。\n\n## Rust / Diff 对比示例\n\n```diff\n- recursive Box<Node> AST with quadratic backtracking\n+ flat DOD arena + O(N) delimiter stack + O(log N) GPU culling\n@@ single-pass Vulkan 1.3 / WebGPU SSBO @@\n```\n\n> [!CAUTION] 病理输入防护\n> 内置 `max_depth` 嵌套守卫与 `max_input_bytes` 上限，面对数万个未闭合 `*` / `[` / `~` 仍保持线性时间。\n",
+        )
+}
+
+pub fn stress_markdown() -> String {
+    var out = String.with_capacity(24000usize);
+    out
+        .push_str(
+            "# Virtualized 300-Block Stress Document\n\nScroll smoothly through **300 blocks** — `MarkdownScene.visible_block_range` culls off-screen blocks in O(log N) time!\n\n",
+        );
+    for i in 1usize..150usize {
+        let sec =
+            std
+                .fmt
+                .format(
+                    "## Section {}\n\nBlock {} with **bold**, *italic*, `code_{}`, and ==highlight== for GPU virtualization benchmarking.\n\n",
+                    i,
+                    i,
+                    i,
+                );
+        out.push_str(sec.as_str());
+    }
+    out
+}

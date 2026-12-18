@@ -1,0 +1,76 @@
+{-
+    `silver_markdown` — High-performance, GPU-accelerated CommonMark 0.31.2 +
+    GFM + modern Markdown parser, syntax highlighter, virtualized rich-text
+    layout engine, and single-pass Analytic-SDF renderer for Silver GUI.
+
+    Dual integration layers:
+    1. Direct GPU Analytic-SDF pipeline (`MarkdownScene`, `MarkdownGpuRenderer`,
+       `emit_scene_to_stream`) compiling visible blocks into a single instanced
+       Vulkan 1.3 / WebGPU SSBO draw call (`silver_draw.SdfInstanceBatch`).
+    2. Declarative `silver_gui.Component` (`MarkdownView`, `render_markdown_ui`)
+       following `#theme_ctx` with automatic WCAG 4.5:1 light/dark adaptation.
+-}
+pub mod entities;
+pub mod errors;
+pub mod gpu_layout;
+pub mod gpu_render;
+pub mod highlight;
+pub mod parser;
+pub mod theme;
+pub mod types;
+pub mod ui_component;
+mod tests;
+
+pub use entities.{is_safe_url, slugify_into, try_decode_entity}
+pub use errors.{
+    AllocToMarkdownErr,
+    FontToMarkdownErr,
+    MarkdownErr,
+    RenderToMarkdownErr,
+    alloc_to_markdown_err,
+    font_to_markdown_err,
+    render_to_markdown_err,
+}
+pub use gpu_layout.{
+    AnchorPos,
+    HitKind,
+    HitRegion,
+    LaidOutBlock,
+    MarkdownScene,
+    SceneQuad,
+    SceneShadow,
+    SceneTextRun,
+    layout_markdown,
+    layout_markdown_into,
+}
+pub use gpu_render.{GpuRenderStats, MarkdownGpuRenderer, emit_scene_to_stream}
+pub use highlight.{SyntaxLang, detect_language, highlight_code}
+pub use parser.{MarkdownParser, parse_markdown}
+pub use theme.{MarkdownMetrics, MarkdownTheme, SyntaxPalette}
+pub use types.{
+    BlockId,
+    BlockKind,
+    BlockNode,
+    CalloutKind,
+    FootnoteDef,
+    HeadingEntry,
+    InlineId,
+    InlineKind,
+    InlineSpan,
+    InlineStyleBits,
+    LinkMeta,
+    LinkMetaId,
+    LinkRefDef,
+    ListKind,
+    MarkdownDoc,
+    MarkdownExtensions,
+    ParseOptions,
+    TableAlign,
+    TableCell,
+    TableData,
+    TableId,
+    TaskState,
+    TextOrigin,
+    TextSlice,
+}
+pub use ui_component.{MarkdownView, UiTagConfig, render_markdown_ui}

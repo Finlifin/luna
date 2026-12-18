@@ -1,0 +1,272 @@
+{-
+    Perceptual light/dark `MarkdownTheme` derived from `silver_gui.ColorScheme`
+    and `silver_gui.Theme`, guaranteeing WCAG 4.5:1 contrast via `readable()`
+    across body copy, links, inline code pills, syntax tokens, tables, callouts,
+    and math cards.
+-}
+use silver_gui.colors.{ColorScheme, SchemeMode, mix, readable}
+use silver_gui.{Theme, theme_ctx}
+use std.prelude.*;
+use types.CalloutKind;
+
+pub struct SyntaxPalette {
+    pub plain: u32,
+    pub keyword: u32,
+    pub type_name: u32,
+    pub string: u32,
+    pub number: u32,
+    pub comment: u32,
+    pub function: u32,
+    pub attribute: u32,
+    pub operator: u32,
+    pub diff_add: u32,
+    pub diff_del: u32,
+}
+
+derive Clone, Copy, Eq, Debug for SyntaxPalette;
+
+pub struct MarkdownMetrics {
+    pub body_px: u16,
+    pub code_px: u16,
+    pub table_px: u16,
+    pub small_px: u16,
+    pub h1_px: u16,
+    pub h2_px: u16,
+    pub h3_px: u16,
+    pub h4_px: u16,
+    pub h5_px: u16,
+    pub h6_px: u16,
+    pub block_gap: f32,
+    pub paragraph_gap: f32,
+    pub heading_top_gap: f32,
+    pub indent_step: f32,
+    pub code_padding_x: f32,
+    pub code_padding_y: f32,
+    pub code_radius: f32,
+    pub callout_radius: f32,
+    pub table_cell_pad_x: f32,
+    pub table_cell_pad_y: f32,
+    pub content_padding: f32,
+    pub show_line_numbers: bool,
+}
+
+derive Clone, Copy, Debug for MarkdownMetrics;
+
+impl MarkdownMetrics {
+    pub pure fn standard() -> Self {
+        MarkdownMetrics {
+            body_px: 15u16,
+            code_px: 13u16,
+            table_px: 14u16,
+            small_px: 12u16,
+            h1_px: 30u16,
+            h2_px: 24u16,
+            h3_px: 20u16,
+            h4_px: 17u16,
+            h5_px: 15u16,
+            h6_px: 14u16,
+            block_gap: 14.0f32,
+            paragraph_gap: 10.0f32,
+            heading_top_gap: 10.0f32,
+            indent_step: 22.0f32,
+            code_padding_x: 14.0f32,
+            code_padding_y: 12.0f32,
+            code_radius: 10.0f32,
+            callout_radius: 10.0f32,
+            table_cell_pad_x: 12.0f32,
+            table_cell_pad_y: 8.0f32,
+            content_padding: 20.0f32,
+            show_line_numbers: true,
+        }
+    }
+
+    pub pure fn compact() -> Self {
+        var m = Self.standard();
+        m.body_px = 14u16;
+        m.code_px = 12u16;
+        m.h1_px = 24u16;
+        m.h2_px = 20u16;
+        m.h3_px = 17u16;
+        m.block_gap = 10.0f32;
+        m.content_padding = 12.0f32;
+        m
+    }
+
+    pub pure fn heading_px(self, level: u8) -> u16 {
+        level match {
+            1u8 => self.h1_px,
+            2u8 => self.h2_px,
+            3u8 => self.h3_px,
+            4u8 => self.h4_px,
+            5u8 => self.h5_px,
+            _ => self.h6_px,
+        }
+    }
+}
+
+pub struct MarkdownTheme {
+    pub dark: bool,
+    pub canvas: u32,
+    pub surface: u32,
+    pub subtle: u32,
+    pub edge: u32,
+    pub ink: u32,
+    pub heading_ink: u32,
+    pub muted: u32,
+    pub accent: u32,
+    pub link: u32,
+    pub link_hover_bg: u32,
+    pub inline_code_bg: u32,
+    pub inline_code_ink: u32,
+    pub inline_code_border: u32,
+    pub code_block_bg: u32,
+    pub code_header_bg: u32,
+    pub code_border: u32,
+    pub gutter_ink: u32,
+    pub quote_bg: u32,
+    pub quote_bar: u32,
+    pub quote_ink: u32,
+    pub highlight_bg: u32,
+    pub highlight_ink: u32,
+    pub kbd_bg: u32,
+    pub kbd_border: u32,
+    pub math_bg: u32,
+    pub math_ink: u32,
+    pub table_header_bg: u32,
+    pub table_stripe_bg: u32,
+    pub table_border: u32,
+    pub hr_color: u32,
+    pub checkbox_fill: u32,
+    pub checkbox_tick: u32,
+    pub checkbox_border: u32,
+    pub note_accent: u32,
+    pub note_bg: u32,
+    pub tip_accent: u32,
+    pub tip_bg: u32,
+    pub important_accent: u32,
+    pub important_bg: u32,
+    pub warning_accent: u32,
+    pub warning_bg: u32,
+    pub caution_accent: u32,
+    pub caution_bg: u32,
+    pub syntax: SyntaxPalette,
+    pub metrics: MarkdownMetrics,
+    pub use_squircle: bool,
+}
+
+derive Clone, Copy, Debug for MarkdownTheme;
+
+impl MarkdownTheme {
+    pub pure fn light() -> Self = Self.from_colors(ColorScheme.new(.light));
+    pub pure fn dark() -> Self = Self.from_colors(ColorScheme.new(.dark));
+
+    pub fn current() -> #[theme_ctx] Self {
+        let t = theme_ctx()#;
+        Self.from_theme(t)
+    }
+
+    pub pure fn from_theme(t: Theme, .metrics: MarkdownMetrics = MarkdownMetrics.standard()) -> Self {
+        var md = Self.from_colors(t.colors(), .metrics = metrics);
+        md.use_squircle = t.use_squircle;
+        md
+    }
+
+    pub pure fn from_colors(c: ColorScheme, .metrics: MarkdownMetrics = MarkdownMetrics.standard()) -> Self {
+        let dark = c.mode == SchemeMode.dark;
+        let code_bg = if dark { mix(c.canvas, c.surface, 0.35f32) } else { mix(c.surface, c.subtle, 0.85f32) }
+        let code_hdr = if dark { mix(code_bg, c.subtle, 0.55f32) } else { mix(code_bg, c.edge, 0.40f32) }
+        let inline_bg = if dark { mix(c.surface, c.subtle, 0.85f32) } else { c.subtle }
+        let highlight_bg = if dark { 0x4A3D14u32 } else { 0xFFF3B0u32 }
+        let math_bg = if dark { mix(c.surface, c.tint, 0.45f32) } else { mix(c.surface, c.tint, 0.35f32) }
+
+        let note_acc = if dark { 0x6CB6FFu32 } else { 0x0969DAu32 }
+        let tip_acc = c.positive;
+        let imp_acc = if dark { 0xC69CFFu32 } else { 0x8250DFu32 }
+        let warn_acc = c.caution;
+        let caut_acc = c.negative;
+
+        let syntax = SyntaxPalette {
+            plain: readable(c.ink, code_bg),
+            keyword: readable(if dark { 0xD2A8FFu32 } else { 0x8250DFu32 }, code_bg),
+            type_name: readable(if dark { 0x79C0FFu32 } else { 0x0550AEu32 }, code_bg),
+            string: readable(if dark { 0xA5D6FFu32 } else { 0x0A3069u32 }, code_bg),
+            number: readable(if dark { 0xFFA657u32 } else { 0x953800u32 }, code_bg),
+            comment: readable(c.muted, code_bg),
+            function: readable(if dark { 0x7EE787u32 } else { 0x116329u32 }, code_bg),
+            attribute: readable(if dark { 0xF8BD6Au32 } else { 0x976000u32 }, code_bg),
+            operator: readable(if dark { 0xFF7B72u32 } else { 0xCF222Eu32 }, code_bg),
+            diff_add: readable(c.positive, code_bg),
+            diff_del: readable(c.negative, code_bg),
+        }
+
+        MarkdownTheme {
+            dark: dark,
+            canvas: c.canvas,
+            surface: c.surface,
+            subtle: c.subtle,
+            edge: c.edge,
+            ink: c.ink,
+            heading_ink: c.ink,
+            muted: c.muted,
+            accent: c.accent,
+            link: readable(c.accent, c.surface),
+            link_hover_bg: c.tint,
+            inline_code_bg: inline_bg,
+            inline_code_ink: readable(c.accent, inline_bg),
+            inline_code_border: c.edge,
+            code_block_bg: code_bg,
+            code_header_bg: code_hdr,
+            code_border: c.edge,
+            gutter_ink: readable(c.muted, code_bg),
+            quote_bg: mix(c.surface, c.subtle, 0.50f32),
+            quote_bar: c.accent,
+            quote_ink: readable(c.muted, mix(c.surface, c.subtle, 0.50f32)),
+            highlight_bg: highlight_bg,
+            highlight_ink: readable(c.ink, highlight_bg),
+            kbd_bg: c.subtle,
+            kbd_border: c.edge,
+            math_bg: math_bg,
+            math_ink: readable(c.ink, math_bg),
+            table_header_bg: c.subtle,
+            table_stripe_bg: c.stripe,
+            table_border: c.edge,
+            hr_color: c.edge,
+            checkbox_fill: c.accent,
+            checkbox_tick: c.on_accent,
+            checkbox_border: c.muted,
+            note_accent: readable(note_acc, mix(c.surface, note_acc, 0.14f32)),
+            note_bg: mix(c.surface, note_acc, 0.14f32),
+            tip_accent: readable(tip_acc, mix(c.surface, tip_acc, 0.14f32)),
+            tip_bg: mix(c.surface, tip_acc, 0.14f32),
+            important_accent: readable(imp_acc, mix(c.surface, imp_acc, 0.14f32)),
+            important_bg: mix(c.surface, imp_acc, 0.14f32),
+            warning_accent: readable(warn_acc, mix(c.surface, warn_acc, 0.16f32)),
+            warning_bg: mix(c.surface, warn_acc, 0.16f32),
+            caution_accent: readable(caut_acc, mix(c.surface, caut_acc, 0.16f32)),
+            caution_bg: mix(c.surface, caut_acc, 0.16f32),
+            syntax: syntax,
+            metrics: metrics,
+            use_squircle: true,
+        }
+    }
+
+    pub pure fn callout_colors(self, kind: CalloutKind) -> Tuple<u32, u32> {
+        kind match {
+            .note => (self.note_accent, self.note_bg),
+            .tip => (self.tip_accent, self.tip_bg),
+            .important => (self.important_accent, self.important_bg),
+            .warning => (self.warning_accent, self.warning_bg),
+            .caution => (self.caution_accent, self.caution_bg),
+        }
+    }
+
+    pub pure fn callout_label(kind: CalloutKind) -> str {
+        kind match {
+            .note => "NOTE",
+            .tip => "TIP",
+            .important => "IMPORTANT",
+            .warning => "WARNING",
+            .caution => "CAUTION",
+        }
+    }
+}

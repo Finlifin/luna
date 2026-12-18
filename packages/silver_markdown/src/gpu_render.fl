@@ -1,0 +1,446 @@
+{-
+    Single-Pass GPU Analytic-SDF Renderer for `silver_markdown`:
+    - Emits only viewport-visible blocks via O(log N) `MarkdownScene.visible_block_range`
+      into `silver_draw.PrimitiveStream` (zero-pointer POD commands).
+    - Compiles directly into `silver_draw.SdfInstanceBatch` (144-byte std430 SSBO
+      records for Vulkan 1.3 Dynamic Rendering & Synchronization2 or WebGPU),
+      rendering the entire visible Markdown viewport in a SINGLE instanced GPU
+      draw call (`vkCmdDraw(6, instance_count, 0, 0)`).
+    - Supports hover highlight feedback, HiDPI scaling, synthetic GPU bold
+      subpixel reinforcement, smooth scrollbar indicator, and end-to-end
+      submission through `DualRenderBackend` (Vulkan 1.3 native -> WebGPU
+      native -> deterministic CPU reference rasterizer + PPM export).
+-}
+use errors.{MarkdownErr, font_to_markdown_err, render_to_markdown_err}
+use gpu_layout.{HitKind, HitRegion, MarkdownScene, layout_markdown_inner}
+use silver_draw.{
+    BackendKind,
+    DualRenderBackend,
+    FrameSubmission,
+    LayerFlags,
+    PrimitiveStream,
+    QuadPrimitive,
+    SdfInstanceBatch,
+    SdfPassPlan,
+    ShadowPrimitive,
+}
+use silver_gui.style.linear_rgb;
+use silver_i18n.Direction;
+use silver_layout.{CornerRadii, Rect, Vec2, f32_clamp, f32_max}
+use silver_raster.FillStyle;
+use silver_text.{GlyphAtlas, TextShaper, TextStyle}
+use std.collections.Vec;
+use std.mem.{Allocator, DefaultAllocator}
+use std.prelude.*;
+use theme.MarkdownTheme;
+use types.MarkdownDoc;
+use wgpu_kit.LinearColor;
+
+pub struct GpuRenderStats {
+    pub visible_blocks: usize,
+    pub total_blocks: usize,
+    pub emitted_quads: usize,
+    pub emitted_shadows: usize,
+    pub emitted_text_runs: usize,
+    pub sdf_instances: usize,
+    pub draw_calls: u32,
+    pub ssbo_bytes: usize,
+    pub culled_primitives: usize,
+}
+
+derive Clone, Copy, Debug for GpuRenderStats;
+
+-- Emit visible blocks of `scene` into `stream` clipped to `viewport` at `scroll_y`.
+pub fn emit_scene_to_stream(
+    scene: *MarkdownScene,
+    stream: *PrimitiveStream,
+    shaper: *TextShaper,
+    atlas: *GlyphAtlas,
+    viewport: Rect,
+    scroll_y: f32,
+    theme: MarkdownTheme,
+    .scale: f32 = 1.0f32,
+    .hovered: ?HitRegion = null,
+    .draw_background: bool = true,
+    .draw_scrollbar: bool = true,
+) -> !MarkdownErr GpuRenderStats
+where
+    outcomes
+        modify(scene, stream, shaper, atlas)
+            and read(.heap)
+            and write(.heap)
+            and kill(stream)
+            and kill(shaper)
+            and kill(atlas)
+            and kill(.heap)
+            and system(),
+{
+    emit_scene_inner(scene, stream, shaper, atlas, viewport, scroll_y, theme, scale, hovered, draw_background, draw_scrollbar)
+}
+
+fn emit_scene_inner(
+    scene: *MarkdownScene,
+    stream: *PrimitiveStream,
+    shaper: *TextShaper,
+    atlas: *GlyphAtlas,
+    viewport: Rect,
+    scroll_y: f32,
+    theme: MarkdownTheme,
+    scale: f32,
+    hovered: ?HitRegion,
+    draw_background: bool,
+    draw_scrollbar: bool,
+) -> !MarkdownErr GpuRenderStats {
+    return error MarkdownErr.InvalidViewport while viewport.width <= 0.0f32 or viewport.height <= 0.0f32 or scale <= 0.0f32;
+
+    let vp = Rect.new(viewport.x * scale, viewport.y * scale, viewport.width * scale, viewport.height * scale);
+    stream.emit_push_clip(vp);
+
+    var emitted_quads = 0usize;
+    var emitted_shadows = 0usize;
+    var emitted_texts = 0usize;
+
+    -- Surface background
+    if draw_background {
+        stream
+            .emit_quad(
+                QuadPrimitive {
+                    bounds: vp,
+                    radii: CornerRadii.zero(),
+                    fill: FillStyle.solid(linear_rgb(theme.surface)),
+                    border_width: 0.0f32,
+                    border_color: LinearColor.transparent(),
+                    flags: LayerFlags.standard(),
+                    spring_slot: null,
+                },
+            );
+        emitted_quads += 1usize;
+    }
+
+    -- O(log N) viewport culling: emit primitives ONLY for blocks intersecting [scroll_y, scroll_y + viewport.height].
+    let clamped_scroll = f32_clamp(scroll_y, 0.0f32, scene.max_scroll_y(viewport.height));
+    let (first, end) = scene.visible_block_range(clamped_scroll, clamped_scroll + viewport.height);
+    let ox = viewport.x;
+    let oy = viewport.y - clamped_scroll;
+
+    -- Optional hover pill behind hovered link/interactive region
+    if hovered is hr? do {
+        let hrect =
+            Rect
+                .new(
+                    (ox + hr.rect.x - 2.0f32) * scale,
+                    (oy + hr.rect.y - 1.0f32) * scale,
+                    (hr.rect.width + 4.0f32) * scale,
+                    (hr.rect.height + 2.0f32) * scale,
+                );
+        stream
+            .emit_quad(
+                QuadPrimitive {
+                    bounds: hrect,
+                    radii: CornerRadii.uniform(4.0f32 * scale),
+                    fill: FillStyle.solid(linear_rgb(theme.link_hover_bg)),
+                    border_width: 0.0f32,
+                    border_color: LinearColor.transparent(),
+                    flags: LayerFlags.standard(),
+                    spring_slot: null,
+                },
+            );
+        emitted_quads += 1usize;
+    }
+
+    for bi in first..end {
+        let blk = scene.blocks[bi].*;
+
+        -- 1. Analytic soft drop shadows
+        for si in blk.shadow_start..blk.shadow_end {
+            let sh = scene.shadows[si].*;
+            stream
+                .emit_shadow(
+                    ShadowPrimitive {
+                        bounds: Rect.new((ox + sh.bounds.x) * scale, (oy + sh.bounds.y) * scale, sh.bounds.width * scale, sh.bounds.height * scale),
+                        radii: CornerRadii.uniform(sh.radius * scale),
+                        offset: Vec2.new(sh.offset.x * scale, sh.offset.y * scale),
+                        blur_radius: sh.blur * scale,
+                        spread: sh.spread * scale,
+                        color: sh.color,
+                    },
+                );
+            emitted_shadows += 1usize;
+        }
+
+        -- 2. Rounded quads, squircles, borders, callouts, pills, tables, dividers
+        for qi in blk.quad_start..blk.quad_end {
+            let q = scene.quads[qi].*;
+            var flags = LayerFlags.standard();
+            flags.use_squircle = q.use_squircle;
+            flags.has_border = q.border_width > 0.0f32;
+            stream
+                .emit_quad(
+                    QuadPrimitive {
+                        bounds: Rect.new((ox + q.bounds.x) * scale, (oy + q.bounds.y) * scale, q.bounds.width * scale, q.bounds.height * scale),
+                        radii: CornerRadii {
+                            top_left: q.radii.top_left * scale,
+                            top_right: q.radii.top_right * scale,
+                            bottom_right: q.radii.bottom_right * scale,
+                            bottom_left: q.radii.bottom_left * scale,
+                        },
+                        fill: q.fill,
+                        border_width: q.border_width * scale,
+                        border_color: q.border_color,
+                        flags: flags,
+                        spring_slot: null,
+                    },
+                );
+            emitted_quads += 1usize;
+        }
+
+        -- 3. Shaped glyph runs with per-byte syntax/inline `InkSpans`
+        for ti in blk.text_start..blk.text_end {
+            let run = scene.text_runs[ti];
+            let txt = run.text.as_str();
+            continue while txt.len() == 0usize;
+            let px = (run.font_px.*.as(f32) * scale).round().as(u16).max(1u16);
+            let tstyle = TextStyle.new(px).with_direction(run.direction.*);
+            let wrap = run.max_width.* * scale;
+            var tl = shaper.layout_text(atlas, txt, tstyle, wrap).use(font_to_markdown_err)!;
+            tl.set_inks(run.inks);
+            let pos = Vec2.new((ox + run.origin.x.*) * scale, (oy + run.origin.y.*) * scale);
+            let col = run.color.*;
+
+            -- Synthetic GPU bold: subpixel horizontal reinforcement when bold is active.
+            if run.synthetic_bold.* {
+                var bold_tl = shaper.layout_text(atlas, txt, tstyle, wrap).use(font_to_markdown_err)!;
+                bold_tl.set_inks(run.inks);
+                stream.emit_text(bold_tl, Vec2.new(pos.x + 0.55f32 * scale, pos.y), col.with_alpha(col.a * 0.72f32));
+                emitted_texts += 1usize;
+            }
+            stream.emit_text(tl, pos, col);
+            emitted_texts += 1usize;
+        }
+    }
+
+    -- Crisp overlay scrollbar thumb when content exceeds viewport height.
+    if draw_scrollbar and scene.content_height.* > viewport.height + 1.0f32 {
+        let track_h = f32_max(16.0f32, viewport.height - 12.0f32);
+        let ratio = f32_clamp(viewport.height / scene.content_height.*, 0.08f32, 1.0f32);
+        let thumb_h = f32_max(24.0f32, track_h * ratio);
+        let max_scroll = scene.max_scroll_y(viewport.height);
+        let scroll_frac = if max_scroll > 0.0f32 { clamped_scroll / max_scroll } else { 0.0f32 }
+        let thumb_y = viewport.y + 6.0f32 + (track_h - thumb_h) * scroll_frac;
+        let thumb_w = 5.0f32;
+        stream
+            .emit_quad(
+                QuadPrimitive {
+                    bounds: Rect.new((viewport.right() - thumb_w - 4.0f32) * scale, thumb_y * scale, thumb_w * scale, thumb_h * scale),
+                    radii: CornerRadii.uniform(thumb_w * 0.5f32 * scale),
+                    fill: FillStyle.solid(linear_rgb(theme.muted).with_alpha(0.45f32)),
+                    border_width: 0.0f32,
+                    border_color: LinearColor.transparent(),
+                    flags: LayerFlags.standard(),
+                    spring_slot: null,
+                },
+            );
+        emitted_quads += 1usize;
+    }
+
+    stream.emit_pop_clip();
+
+    GpuRenderStats {
+        visible_blocks: end - first,
+        total_blocks: scene.blocks.len(),
+        emitted_quads: emitted_quads,
+        emitted_shadows: emitted_shadows,
+        emitted_text_runs: emitted_texts,
+        sdf_instances: 0usize,
+        draw_calls: 0u32,
+        ssbo_bytes: 0usize,
+        culled_primitives: 0usize,
+    }
+}
+
+-- ── Self-Contained GPU Markdown Renderer Session ─────────────────────────────
+-- Owns reusable `GlyphAtlas`, `TextShaper`, `PrimitiveStream`, `SdfInstanceBatch`,
+-- and `DualRenderBackend` (Vulkan 1.3 first -> WGPU/CPU fallback) so callers can
+-- parse, lay out, scroll, hit-test, and render Markdown directly onto GPU with
+-- zero steady-state allocations!
+pub struct MarkdownGpuRenderer {
+    atlas: GlyphAtlas,
+    shaper: TextShaper,
+    stream: PrimitiveStream,
+    batch: SdfInstanceBatch,
+    backend: DualRenderBackend,
+    scene: MarkdownScene,
+    theme: MarkdownTheme,
+    width: u32,
+    height: u32,
+    scale: f32,
+    scroll_y: f32,
+    hovered: ?HitRegion,
+    frame_number: u64,
+    last_stats: GpuRenderStats,
+}
+
+impl MarkdownGpuRenderer {
+    -- Create with Vulkan 1.3 preferred GPU backend (automatic WGPU fallback when headless).
+    pub fn new(width: u32, height: u32, .theme: MarkdownTheme = MarkdownTheme.dark(), .scale: f32 = 1.0f32) -> !MarkdownErr Self {
+        let backend = DualRenderBackend.create_preferred(width, height).use(render_to_markdown_err)!;
+        Self.with_backend(width, height, theme, scale, backend)
+    }
+
+    -- Deterministic WGPU / CPU reference backend (ideal for headless CI & pixel snapshots).
+    pub fn new_offscreen(width: u32, height: u32, .theme: MarkdownTheme = MarkdownTheme.light(), .scale: f32 = 1.0f32) -> !MarkdownErr Self {
+        let backend = DualRenderBackend.create_wgpu_fallback(width, height).use(render_to_markdown_err)!;
+        Self.with_backend(width, height, theme, scale, backend)
+    }
+
+    fn with_backend(width: u32, height: u32, theme: MarkdownTheme, scale: f32, backend: DualRenderBackend) -> !MarkdownErr Self {
+        return error MarkdownErr.InvalidViewport while width == 0u32 or height == 0u32 or scale <= 0.0f32;
+        let atlas = GlyphAtlas.new(1024u32, 1024u32, 64u32, 64u32).use(font_to_markdown_err)!;
+        let shaper = TextShaper.new(2048usize).use(font_to_markdown_err)!;
+        MarkdownGpuRenderer {
+            atlas: atlas,
+            shaper: shaper,
+            stream: PrimitiveStream.new(),
+            batch: SdfInstanceBatch.new(),
+            backend: backend,
+            scene: MarkdownScene.new(),
+            theme: theme,
+            width: width,
+            height: height,
+            scale: scale,
+            scroll_y: 0.0f32,
+            hovered: null,
+            frame_number: 0u64,
+            last_stats: GpuRenderStats {
+                visible_blocks: 0usize,
+                total_blocks: 0usize,
+                emitted_quads: 0usize,
+                emitted_shadows: 0usize,
+                emitted_text_runs: 0usize,
+                sdf_instances: 0usize,
+                draw_calls: 0u32,
+                ssbo_bytes: 0usize,
+                culled_primitives: 0usize,
+            },
+        }
+    }
+
+    pub fn backend_kind(*self) -> BackendKind = self.backend.backend_kind();
+    pub fn scene(*self) -> &self *MarkdownScene = self.scene;
+    pub fn stream(*self) -> &self *PrimitiveStream = self.stream;
+    pub fn sdf_batch(*self) -> &self *SdfInstanceBatch = self.batch;
+    pub fn last_stats(*self) -> GpuRenderStats = self.last_stats.*;
+    pub fn scroll_y(*self) -> f32 = self.scroll_y.*;
+    pub fn theme(*self) -> MarkdownTheme = self.theme.*;
+
+    pub fn set_theme(*self, theme: MarkdownTheme) {
+        self.theme.* = theme;
+    }
+
+    pub fn set_scroll_y(*self, y: f32) {
+        let vp_h = self.height.*.as(f32) / self.scale.*;
+        self.scroll_y.* = f32_clamp(y, 0.0f32, self.scene.max_scroll_y(vp_h));
+    }
+
+    pub fn scroll_by(*self, delta_y: f32) {
+        self.set_scroll_y(self.scroll_y.* + delta_y);
+    }
+
+    pub fn scroll_to_heading(*self, slug: str) -> bool {
+        let target? = self.scene.scroll_y_for_slug(slug) else { return false; }
+        self.set_scroll_y(target);
+        true
+    }
+
+    pub fn set_hovered(*self, region: ?HitRegion) {
+        self.hovered.* = region;
+    }
+
+    pub fn hit_test(*self, point: Vec2) -> ?HitRegion = self.scene.hit_test(point, self.scroll_y.*);
+
+    -- Lay out `doc` at the current logical viewport width.
+    pub fn prepare(*self, doc: *MarkdownDoc<.A = A, .allocator = alloc>, .direction: Direction = Direction.ltr) -> !MarkdownErr void
+    where
+        A: Type,
+        requires A :- Allocator,
+        quote alloc: lift *A,
+        outcomes
+            modify(self, doc)
+                and read(.heap)
+                and write(.heap)
+                and kill(self.shaper)
+                and kill(self.atlas)
+                and kill(self.scene)
+                and kill(.heap)
+                and system(),
+    {
+        let logical_w = self.width.*.as(f32) / self.scale.*;
+        layout_markdown_inner(doc, logical_w, self.theme.*, self.shaper, self.atlas, self.scene, direction)!;
+        self.set_scroll_y(self.scroll_y.*);
+    }
+
+    -- Compile the visible viewport into a single-pass std430 `SdfInstance` GPU batch.
+    pub fn compile_gpu_batch(*self, .damage: ?Rect = null) -> !MarkdownErr SdfPassPlan
+    where
+        outcomes
+            modify(self)
+                and read(.heap)
+                and write(.heap)
+                and kill(self.stream)
+                and kill(self.shaper)
+                and kill(self.atlas)
+                and kill(self.batch)
+                and kill(.heap)
+                and system(),
+    {
+        self.stream.clear_commands();
+        self.stream.emit_clear(linear_rgb(self.theme.*.surface));
+        let logical_w = self.width.*.as(f32) / self.scale.*;
+        let logical_h = self.height.*.as(f32) / self.scale.*;
+        let vp = Rect.new(0.0f32, 0.0f32, logical_w, logical_h);
+        var stats =
+            emit_scene_inner(
+                self.scene,
+                self.stream,
+                self.shaper,
+                self.atlas,
+                vp,
+                self.scroll_y.*,
+                self.theme.*,
+                self.scale.*,
+                self.hovered.*,
+                true,
+                true,
+            )!;
+        self.frame_number.* += 1u64;
+        let plan = self.batch.compile_stream(self.stream, self.width.*, self.height.*, damage, self.frame_number.*);
+        stats.sdf_instances = plan.instance_count().as(usize);
+        stats.draw_calls = plan.draw_call_count();
+        stats.ssbo_bytes = plan.ssbo_bytes();
+        stats.culled_primitives = plan.culled_count();
+        self.last_stats.* = stats;
+        plan
+    }
+
+    -- Execute a full GPU/offscreen frame submission via `DualRenderBackend`.
+    pub fn render_frame(*self, .damage: ?Rect = null) -> !MarkdownErr FrameSubmission
+    where
+        outcomes
+            modify(self)
+                and read(.heap)
+                and write(.heap)
+                and kill(self.stream)
+                and kill(self.shaper)
+                and kill(self.atlas)
+                and kill(self.batch)
+                and kill(self.backend)
+                and kill(.heap)
+                and system(),
+    {
+        let _ = self.compile_gpu_batch(.damage = damage)!;
+        self.backend.submit_frame(self.stream, self.atlas, damage).use(render_to_markdown_err)
+    }
+
+    pub fn pixel_srgb(*self, x: u32, y: u32) -> Array<u8, 4> = self.backend.pixel_srgb(x, y);
+    pub fn encode_ppm_rgb(*self) -> Vec<u8> = self.backend.encode_ppm_rgb();
+}

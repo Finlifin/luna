@@ -1,0 +1,24 @@
+{-
+    Package manifest for `lang.flurry.packages.silver_markdown`.
+    High-performance, GPU-accelerated CommonMark 0.31.2 + GFM + modern Markdown
+    parser, syntax highlighter, virtualized rich-text layout engine, and
+    single-pass Analytic-SDF GPU renderer for Silver GUI.
+-}
+pub const PACKAGE = {
+    namespace: "lang.flurry.packages",
+    name: "silver_markdown",
+    version: "0.1.0",
+    entry: "src/lib.fl",
+    implicit_prelude: false,
+    description: "GPU-accelerated CommonMark + GFM Markdown renderer component for Silver GUI",
+    dependencies: {
+        std: { namespace: "lang.flurry" },
+        wgpu_kit: { namespace: "lang.flurry.packages", version: "^0.1.0", path: "../wgpu_kit" },
+        silver_i18n: { namespace: "lang.flurry.packages", version: "^0.1.0", path: "../silver_i18n" },
+        silver_layout: { namespace: "lang.flurry.packages", version: "^0.1.0", path: "../silver_layout" },
+        silver_text: { namespace: "lang.flurry.packages", version: "^0.1.0", path: "../silver_text" },
+        silver_raster: { namespace: "lang.flurry.packages", version: "^0.1.0", path: "../silver_raster" },
+        silver_draw: { namespace: "lang.flurry.packages", version: "^0.1.0", path: "../silver_draw" },
+        silver_gui: { namespace: "lang.flurry.packages", version: "^0.1.0", path: "../silver_gui" },
+    },
+}

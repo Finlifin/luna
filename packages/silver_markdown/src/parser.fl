@@ -1,0 +1,2911 @@
+{-
+    Two-phase CommonMark 0.31.2 + GFM + modern Markdown parser:
+    - Phase 1: Block structure (YAML front matter, ATX & Setext headings with
+      unique slugs, thematic breaks, fenced & indented code blocks, blockquotes,
+      GitHub callouts `[!NOTE..CAUTION]`, ordered/unordered/task lists with
+      tight/loose detection, GFM pipe tables, link reference definitions,
+      footnotes, display math `$$`, HTML blocks, and paragraphs).
+    - Phase 2: Linear-time O(N) inline parser (backslash escapes, HTML5 named &
+      numeric character references, multi-backtick code spans, CommonMark §6.2
+      flanking delimiter stack for `*`/`_`/`~`/`==` with Rule-of-3 & opener
+      bottom tracking, inline & reference links/images, GFM extended autolinks,
+      inline math `$...$`, footnote refs, smart inline HTML tags, and URL
+      sanitization).
+
+    Every allocation flows through `MarkdownDoc`'s runtime-dependent allocator
+    with zero-`AllocErr` default paths and recoverable `MarkdownErr.OutOfMemory`
+    for custom allocators.
+-}
+use entities.{
+    is_ascii_alnum,
+    is_ascii_alpha,
+    is_ascii_digit,
+    is_ascii_punct,
+    is_ascii_space,
+    is_inline_special,
+    is_safe_url,
+    is_unicode_punct,
+    is_unicode_whitespace,
+    normalize_label_into,
+    push_utf8_scalar,
+    slugify_into,
+    to_ascii_lower,
+    try_decode_entity,
+    unescape_into,
+}
+use errors.{MarkdownErr, alloc_to_markdown_err}
+use std.collections.Vec;
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.prelude.*;
+use types.{
+    BlockId,
+    BlockKind,
+    BlockNode,
+    CalloutKind,
+    FootnoteDef,
+    HeadingEntry,
+    InlineKind,
+    InlineSpan,
+    InlineStyleBits,
+    LinkMeta,
+    LinkMetaId,
+    LinkRefDef,
+    ListKind,
+    MarkdownDoc,
+    ParseOptions,
+    TableAlign,
+    TableCell,
+    TableId,
+    TaskState,
+    TextOrigin,
+    TextSlice,
+    bytes_eq,
+    str_bytes,
+    sub_bytes,
+}
+
+-- ── Line Indexing Helpers ────────────────────────────────────────────────────
+struct LineView {
+    start: usize,
+    end: usize,
+    line_no: u32,
+}
+
+derive Clone, Copy for LineView;
+
+-- Count leading indentation columns (tab expands to next 4-column stop) and
+-- return `(columns, byte_index_of_first_non_ws)`.
+fn measure_indent(bytes: Slice<u8>, start: usize, end: usize) -> Tuple<usize, usize> {
+    var col = 0usize;
+    var i = start;
+    while i < end {
+        let b = bytes[i].*;
+        if b == 32u8 {
+            col += 1usize;
+            i += 1usize;
+        } else if b == 9u8 {
+            col += 4usize - (col % 4usize);
+            i += 1usize;
+        } else {
+            break;
+        }
+    }
+    (col, i)
+}
+
+-- Advance past up to `target_cols` indentation columns.
+fn skip_indent_cols(bytes: Slice<u8>, start: usize, end: usize, target_cols: usize) -> usize {
+    var col = 0usize;
+    var i = start;
+    while i < end and col < target_cols {
+        let b = bytes[i].*;
+        if b == 32u8 {
+            col += 1usize;
+            i += 1usize;
+        } else if b == 9u8 {
+            col += 4usize - (col % 4usize);
+            i += 1usize;
+        } else {
+            break;
+        }
+    }
+    i
+}
+
+fn is_blank_range(bytes: Slice<u8>, start: usize, end: usize) -> bool {
+    for i in start..end {
+        let b = bytes[i].*;
+        return false while b != 32u8 and b != 9u8;
+    }
+    true
+}
+
+fn trim_range(bytes: Slice<u8>, start: usize, end: usize) -> Tuple<usize, usize> {
+    var lo = start;
+    var hi = end;
+    while lo < hi and (bytes[lo].* == 32u8 or bytes[lo].* == 9u8) {
+        lo += 1usize;
+    }
+    while hi > lo and (bytes[hi - 1usize].* == 32u8 or bytes[hi - 1usize].* == 9u8) {
+        hi -= 1usize;
+    }
+    (lo, hi)
+}
+
+fn starts_with_ascii(bytes: Slice<u8>, pos: usize, end: usize, lit: str) -> bool {
+    let target = str_bytes(lit);
+    return false while pos + target.len() > end;
+    for i in 0usize..target.len() {
+        return false while bytes[pos + i].* != target[i].*;
+    }
+    true
+}
+
+fn starts_with_ci(bytes: Slice<u8>, pos: usize, end: usize, lit: str) -> bool {
+    let target = str_bytes(lit);
+    return false while pos + target.len() > end;
+    for i in 0usize..target.len() {
+        return false while to_ascii_lower(bytes[pos + i].*) != target[i].*;
+    }
+    true
+}
+
+-- CommonMark §4.1 Thematic break: up to 3 leading spaces, then 3+ matching `-`, `*`, or `_`
+-- with only optional spaces/tabs between them.
+fn is_thematic_break(bytes: Slice<u8>, start: usize, end: usize) -> bool {
+    let (indent, pos) = measure_indent(bytes, start, end);
+    return false while indent > 3usize or pos >= end;
+    let marker = bytes[pos].*;
+    return false while marker != 45u8 and marker != 42u8 and marker != 95u8;
+    var count = 0usize;
+    for i in pos..end {
+        let b = bytes[i].*;
+        if b == marker {
+            count += 1usize;
+        } else if b != 32u8 and b != 9u8 {
+            return false;
+        }
+    }
+    count >= 3usize
+}
+
+-- CommonMark §4.3 Setext heading underline (`===` -> 1, `---` -> 2).
+fn parse_setext_underline(bytes: Slice<u8>, start: usize, end: usize) -> ?u8 {
+    let (indent, pos) = measure_indent(bytes, start, end);
+    return null while indent > 3usize or pos >= end;
+    let marker = bytes[pos].*;
+    return null while marker != 61u8 and marker != 45u8;
+    var i = pos;
+    while i < end and bytes[i].* == marker {
+        i += 1usize;
+    }
+    while i < end and (bytes[i].* == 32u8 or bytes[i].* == 9u8) {
+        i += 1usize;
+    }
+    return null while i != end;
+    if marker == 61u8 { 1u8 } else { 2u8 }
+}
+
+-- CommonMark §4.2 ATX heading: returns `(level, content_start, content_end)`.
+fn parse_atx_heading(bytes: Slice<u8>, start: usize, end: usize) -> ?Tuple<u8, usize, usize> {
+    let (indent, pos) = measure_indent(bytes, start, end);
+    return null while indent > 3usize or pos >= end or bytes[pos].* != 35u8;
+    var hashes = 0usize;
+    var i = pos;
+    while i < end and bytes[i].* == 35u8 and hashes < 7usize {
+        hashes += 1usize;
+        i += 1usize;
+    }
+    return null while hashes == 0usize or hashes > 6usize;
+    return null while i < end and bytes[i].* != 32u8 and bytes[i].* != 9u8;
+    let (c_lo, mut_hi) = trim_range(bytes, i, end);
+    var c_hi = mut_hi;
+
+    -- Strip optional closing `#` sequence preceded by space/tab (or occupying entire content).
+    var scan = c_hi;
+    while scan > c_lo and bytes[scan - 1usize].* == 35u8 {
+        scan -= 1usize;
+    }
+    if scan < c_hi and (scan == c_lo or bytes[scan - 1usize].* == 32u8 or bytes[scan - 1usize].* == 9u8) {
+        c_hi = scan;
+        while c_hi > c_lo and (bytes[c_hi - 1usize].* == 32u8 or bytes[c_hi - 1usize].* == 9u8) {
+            c_hi -= 1usize;
+        }
+    }
+    (hashes.as(u8), c_lo, c_hi)
+}
+
+-- CommonMark §4.5 Fenced code opening: returns `(fence_char, fence_len, indent_cols, info_start, info_end)`.
+fn parse_code_fence_open(bytes: Slice<u8>, start: usize, end: usize) -> ?Tuple<u8, usize, usize, usize, usize> {
+    let (indent, pos) = measure_indent(bytes, start, end);
+    return null while indent > 3usize or pos >= end;
+    let ch = bytes[pos].*;
+    return null while ch != 96u8 and ch != 126u8;
+    var i = pos;
+    while i < end and bytes[i].* == ch {
+        i += 1usize;
+    }
+    let flen = i - pos;
+    return null while flen < 3usize;
+    let (info_lo, info_hi) = trim_range(bytes, i, end);
+
+    -- Backtick fence info strings cannot contain backtick characters.
+    if ch == 96u8 {
+        for k in info_lo..info_hi {
+            return null while bytes[k].* == 96u8;
+        }
+    }
+    (ch, flen, indent, info_lo, info_hi)
+}
+
+fn is_code_fence_close(bytes: Slice<u8>, start: usize, end: usize, fence_char: u8, min_len: usize) -> bool {
+    let (indent, pos) = measure_indent(bytes, start, end);
+    return false while indent > 3usize or pos >= end or bytes[pos].* != fence_char;
+    var i = pos;
+    while i < end and bytes[i].* == fence_char {
+        i += 1usize;
+    }
+    return false while (i - pos) < min_len;
+    while i < end and (bytes[i].* == 32u8 or bytes[i].* == 9u8) {
+        i += 1usize;
+    }
+    i == end
+}
+
+-- List item marker detection (CommonMark §5.2):
+-- returns `(list_kind, content_col, content_byte_start)`.
+fn parse_list_marker(bytes: Slice<u8>, start: usize, end: usize) -> ?Tuple<ListKind, usize, usize> {
+    let (indent, pos) = measure_indent(bytes, start, end);
+    return null while indent > 3usize or pos >= end;
+    let b = bytes[pos].*;
+    if b == 45u8 or b == 42u8 or b == 43u8 {
+        -- Disambiguate from thematic break (e.g. `---` or `- - -`).
+        return null while is_thematic_break(bytes, start, end);
+        let after = pos + 1usize;
+        if after == end {
+            return (ListKind.unordered(b), indent + 2usize, after);
+        }
+        return null while bytes[after].* != 32u8 and bytes[after].* != 9u8;
+        let (ws_cols, content_pos) = measure_indent(bytes, after, end);
+        let content_col = if content_pos == end or ws_cols > 4usize { indent + 2usize } else { indent + 1usize + ws_cols }
+        let content_start = if content_pos == end {
+            end
+        } else if ws_cols > 4usize {
+            after + 1usize
+        } else {
+            content_pos
+        }
+        return (ListKind.unordered(b), content_col, content_start);
+    }
+    if is_ascii_digit(b) {
+        var i = pos;
+        var num = 0u32;
+        var digits = 0usize;
+        while i < end and is_ascii_digit(bytes[i].*) and digits < 9usize {
+            num = num * 10u32 + (bytes[i].* - 48u8).as(u32);
+            i += 1usize;
+            digits += 1usize;
+        }
+        return null while i >= end;
+        let delim = bytes[i].*;
+        return null while delim != 46u8 and delim != 41u8;
+        let after = i + 1usize;
+        if after == end {
+            return (ListKind.ordered(num, delim), indent + digits + 2usize, after);
+        }
+        return null while bytes[after].* != 32u8 and bytes[after].* != 9u8;
+        let (ws_cols, content_pos) = measure_indent(bytes, after, end);
+        let marker_w = digits + 1usize;
+        let content_col = if content_pos == end or ws_cols > 4usize { indent + marker_w + 1usize } else { indent + marker_w + ws_cols }
+        let content_start = if content_pos == end {
+            end
+        } else if ws_cols > 4usize {
+            after + 1usize
+        } else {
+            content_pos
+        }
+        return (ListKind.ordered(num, delim), content_col, content_start);
+    }
+    null
+}
+
+pure fn list_kinds_compatible(a: ListKind, b: ListKind) -> bool {
+    a match {
+        .unordered(
+            ma,
+        ) =>
+            b match {
+                .unordered(mb) => ma == mb,
+                .ordered(_, _) => false,
+            },
+        .ordered(
+            _,
+            da,
+        ) =>
+            b match {
+                .ordered(_, db) => da == db,
+                .unordered(_) => false,
+            },
+    }
+}
+
+-- GFM task list prefix `[ ] `, `[x] `, `[X] `, `[-] ` -> `(TaskState, next_pos)`.
+fn parse_task_prefix(bytes: Slice<u8>, start: usize, end: usize) -> ?Tuple<TaskState, usize> {
+    return null while start + 3usize > end;
+    return null while bytes[start].* != 91u8 or bytes[start + 2usize].* != 93u8;
+    let mark = bytes[start + 1usize].*;
+    let state: TaskState = when {
+        mark == 32u8 => TaskState.unchecked,
+        mark == 120u8 or mark == 88u8 => TaskState.checked,
+        mark == 45u8 => TaskState.mixed,
+        else => return null,
+    }
+    let after = start + 3usize;
+    if after == end {
+        return (state, after);
+    }
+    return null while bytes[after].* != 32u8 and bytes[after].* != 9u8;
+    (state, after + 1usize)
+}
+
+-- GitHub / Obsidian callout marker `[!NOTE]`, `[!TIP]`, `[!IMPORTANT]`, `[!WARNING]`, `[!CAUTION]`.
+fn parse_callout_header(bytes: Slice<u8>, start: usize, end: usize) -> ?Tuple<CalloutKind, usize> {
+    let (lo, hi) = trim_range(bytes, start, end);
+    return null while lo + 6usize > hi or bytes[lo].* != 91u8 or bytes[lo + 1usize].* != 33u8;
+    when {
+        starts_with_ci(bytes, lo + 2usize, hi, "note]") => (CalloutKind.note, lo + 7usize),
+        starts_with_ci(bytes, lo + 2usize, hi, "tip]") => (CalloutKind.tip, lo + 6usize),
+        starts_with_ci(bytes, lo + 2usize, hi, "important]") => (CalloutKind.important, lo + 12usize),
+        starts_with_ci(bytes, lo + 2usize, hi, "warning]") => (CalloutKind.warning, lo + 10usize),
+        starts_with_ci(bytes, lo + 2usize, hi, "caution]") => (CalloutKind.caution, lo + 10usize),
+        else => null,
+    }
+}
+
+-- Blockquote line detection: up to 3 leading spaces, then `>`, then optional single space.
+fn strip_blockquote_prefix(bytes: Slice<u8>, start: usize, end: usize) -> ?usize {
+    let (indent, pos) = measure_indent(bytes, start, end);
+    return null while indent > 3usize or pos >= end or bytes[pos].* != 62u8;
+    var next = pos + 1usize;
+    if next < end and bytes[next].* == 32u8 {
+        next += 1usize;
+    }
+    next
+}
+
+-- GFM table delimiter row (`| :--- | :---: | ---: | --- |`).
+fn parse_table_delimiter_row(bytes: Slice<u8>, start: usize, end: usize, out_aligns: *Vec<TableAlign, .A = A, .allocator = alloc>) -> !AllocErr bool
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    outcomes
+        modify(out_aligns, A.as(Allocator).alloc_state_view(alloc))
+            and read(bytes)
+            and read(.heap)
+            and write(.heap)
+            and kill(out_aligns.buffer())
+            and kill(.heap)
+            and system(),
+{
+    out_aligns.clear();
+    let (lo, hi) = trim_range(bytes, start, end);
+    return false while lo >= hi;
+    var has_pipe = false;
+    for i in lo..hi {
+        let b = bytes[i].*;
+        if b == 124u8 {
+            has_pipe = true;
+        } else if b != 45u8 and b != 58u8 and b != 32u8 and b != 9u8 {
+            return false;
+        }
+    }
+    return false while not has_pipe;
+    var p = lo;
+    if bytes[p].* == 124u8 {
+        p += 1usize;
+    }
+    var limit = hi;
+    if limit > p and bytes[limit - 1usize].* == 124u8 {
+        limit -= 1usize;
+    }
+    while p <= limit {
+        var cell_end = p;
+        while cell_end < limit and bytes[cell_end].* != 124u8 {
+            cell_end += 1usize;
+        }
+        let (clo, chi) = trim_range(bytes, p, cell_end);
+        return false while clo >= chi;
+        let left_colon = bytes[clo].* == 58u8;
+        let right_colon = bytes[chi - 1usize].* == 58u8;
+        let d_lo = if left_colon { clo + 1usize } else { clo }
+        let d_hi = if right_colon { chi - 1usize } else { chi }
+        return false while d_lo >= d_hi;
+        for k in d_lo..d_hi {
+            return false while bytes[k].* != 45u8;
+        }
+        let align = when {
+            left_colon and right_colon => TableAlign.center,
+            left_colon => TableAlign.left,
+            right_colon => TableAlign.right,
+            else => TableAlign.none,
+        }
+        out_aligns.try_push(align)!;
+        break while cell_end >= limit;
+        p = cell_end + 1usize;
+    }
+    out_aligns.len() > 0usize
+}
+
+-- Split a GFM table row into cell byte ranges, respecting escaped `\|` and inline code `` `...` ``.
+fn split_table_row(bytes: Slice<u8>, start: usize, end: usize, out_ranges: *Vec<Tuple<usize, usize>>) -> bool {
+    out_ranges.clear();
+    let (lo, hi) = trim_range(bytes, start, end);
+    return false while lo >= hi;
+    var p = lo;
+    var had_pipe = false;
+    if bytes[p].* == 124u8 {
+        had_pipe = true;
+        p += 1usize;
+    }
+    var limit = hi;
+    if limit > p and bytes[limit - 1usize].* == 124u8 {
+        -- Check the trailing pipe isn't escaped by an odd number of backslashes.
+        var bs = 0usize;
+        var k = limit - 1usize;
+        while k > p and bytes[k - 1usize].* == 92u8 {
+            bs += 1usize;
+            k -= 1usize;
+        }
+        if (bs % 2usize) == 0usize {
+            had_pipe = true;
+            limit -= 1usize;
+        }
+    }
+    var cell_start = p;
+    var i = p;
+    var code_ticks = 0usize;
+    while i < limit {
+        let b = bytes[i].*;
+        if b == 92u8 and code_ticks == 0usize and i + 1usize < limit {
+            i += 2usize;
+            continue;
+        }
+        if b == 96u8 {
+            var ticks = 0usize;
+            while i < limit and bytes[i].* == 96u8 {
+                ticks += 1usize;
+                i += 1usize;
+            }
+            if code_ticks == 0usize {
+                code_ticks = ticks;
+            } else if code_ticks == ticks {
+                code_ticks = 0usize;
+            }
+            continue;
+        }
+        if b == 124u8 and code_ticks == 0usize {
+            had_pipe = true;
+            let (clo, chi) = trim_range(bytes, cell_start, i);
+            out_ranges.push((clo, chi));
+            cell_start = i + 1usize;
+        }
+        i += 1usize;
+    }
+    let (clo, chi) = trim_range(bytes, cell_start, limit);
+    out_ranges.push((clo, chi));
+    had_pipe
+}
+
+-- HTML block opener recognition (CommonMark §4.6 safe subset).
+fn is_html_block_start(bytes: Slice<u8>, start: usize, end: usize) -> bool {
+    let (indent, pos) = measure_indent(bytes, start, end);
+    return false while indent > 3usize or pos + 2usize >= end or bytes[pos].* != 60u8;
+    let next = bytes[pos + 1usize].*;
+    return true while starts_with_ascii(bytes, pos, end, "<!--");
+    return false while not is_ascii_alpha(next) and next != 47u8;
+    let tag_start = if next == 47u8 { pos + 2usize } else { pos + 1usize }
+    when {
+        starts_with_ci(bytes, tag_start, end, "div") => true,
+        starts_with_ci(bytes, tag_start, end, "table") => true,
+        starts_with_ci(bytes, tag_start, end, "details") => true,
+        starts_with_ci(bytes, tag_start, end, "summary") => true,
+        starts_with_ci(bytes, tag_start, end, "section") => true,
+        starts_with_ci(bytes, tag_start, end, "article") => true,
+        starts_with_ci(bytes, tag_start, end, "pre") => true,
+        starts_with_ci(bytes, tag_start, end, "script") => true,
+        starts_with_ci(bytes, tag_start, end, "style") => true,
+        starts_with_ci(bytes, tag_start, end, "hr") => true,
+        starts_with_ci(bytes, tag_start, end, "p>") => true,
+        else => false,
+    }
+}
+
+-- Try to parse a CommonMark §4.7 link reference definition `[label]: url "title"`
+-- or footnote definition `[^label]: body` on a single line.
+fn try_parse_footnote_def_start(bytes: Slice<u8>, start: usize, end: usize) -> ?Tuple<usize, usize, usize> {
+    let (indent, pos) = measure_indent(bytes, start, end);
+    return null while indent > 3usize or pos + 4usize >= end;
+    return null while bytes[pos].* != 91u8 or bytes[pos + 1usize].* != 94u8;
+    var i = pos + 2usize;
+    let label_start = i;
+    while i < end and bytes[i].* != 93u8 and not is_ascii_space(bytes[i].*) {
+        i += 1usize;
+    }
+    return null while i == label_start or i + 1usize >= end or bytes[i].* != 93u8 or bytes[i + 1usize].* != 58u8;
+    var body_start = i + 2usize;
+    while body_start < end and (bytes[body_start].* == 32u8 or bytes[body_start].* == 9u8) {
+        body_start += 1usize;
+    }
+    (label_start, i, body_start)
+}
+
+fn try_parse_link_ref_def(bytes: Slice<u8>, start: usize, end: usize) -> ?Tuple<usize, usize, usize, usize, usize, usize> {
+    let (indent, pos) = measure_indent(bytes, start, end);
+    return null while indent > 3usize or pos + 3usize >= end or bytes[pos].* != 91u8;
+
+    -- Do not hijack footnote definitions `[^id]:`.
+    return null while bytes[pos + 1usize].* == 94u8;
+    var i = pos + 1usize;
+    let label_start = i;
+    while i < end and bytes[i].* != 93u8 {
+        if bytes[i].* == 92u8 and i + 1usize < end {
+            i += 2usize;
+            continue;
+        }
+        return null while bytes[i].* == 91u8;
+        i += 1usize;
+    }
+    return null while i == label_start or i + 1usize >= end or bytes[i].* != 93u8 or bytes[i + 1usize].* != 58u8;
+    let label_end = i;
+    var p = i + 2usize;
+    while p < end and (bytes[p].* == 32u8 or bytes[p].* == 9u8) {
+        p += 1usize;
+    }
+    return null while p >= end;
+
+    -- Destination URL: either `<...>` or bare non-whitespace token.
+    var url_start = p;
+    var url_end = p;
+    if bytes[p].* == 60u8 {
+        p += 1usize;
+        url_start = p;
+        while p < end and bytes[p].* != 62u8 {
+            return null while bytes[p].* == 60u8;
+            p += 1usize;
+        }
+        return null while p >= end;
+        url_end = p;
+        p += 1usize;
+    } else {
+        url_start = p;
+        while p < end and not is_ascii_space(bytes[p].*) {
+            p += 1usize;
+        }
+        url_end = p;
+        return null while url_end == url_start;
+    }
+
+    -- Optional title in `"..."`, `'...'`, or `(...)`.
+    var title_start = p;
+    var title_end = p;
+    let after_url = p;
+    while p < end and (bytes[p].* == 32u8 or bytes[p].* == 9u8) {
+        p += 1usize;
+    }
+    if p < end {
+        return null while p == after_url;
+        let open = bytes[p].*;
+        let close = when {
+            open == 34u8 => 34u8,
+            open == 39u8 => 39u8,
+            open == 40u8 => 41u8,
+            else => return null,
+        }
+        p += 1usize;
+        title_start = p;
+        while p < end and bytes[p].* != close {
+            if bytes[p].* == 92u8 and p + 1usize < end {
+                p += 2usize;
+                continue;
+            }
+            p += 1usize;
+        }
+        return null while p >= end;
+        title_end = p;
+        p += 1usize;
+        while p < end and (bytes[p].* == 32u8 or bytes[p].* == 9u8) {
+            p += 1usize;
+        }
+        return null while p != end;
+    }
+    (label_start, label_end, url_start, url_end, title_start, title_end)
+}
+
+fn line_interrupts_paragraph(bytes: Slice<u8>, start: usize, end: usize, ext: types.MarkdownExtensions) -> bool {
+    return true while is_blank_range(bytes, start, end);
+    return true while not (parse_atx_heading(bytes, start, end) matches null);
+    return true while is_thematic_break(bytes, start, end);
+    return true while not (parse_code_fence_open(bytes, start, end) matches null);
+    return true while not (strip_blockquote_prefix(bytes, start, end) matches null);
+    if parse_list_marker(bytes, start, end) is (kind, _, content_start)? do {
+        -- CommonMark §5.2: ordered list interrupting paragraph must start with 1 and be non-empty.
+        let allowed = kind match {
+            .unordered(_) => content_start < end,
+            .ordered(n, _) => n == 1u32 and content_start < end,
+        }
+        return true while allowed;
+    }
+    if ext.math {
+        let (indent, pos) = measure_indent(bytes, start, end);
+        return true while indent <= 3usize and starts_with_ascii(bytes, pos, end, "$$");
+    }
+    return true while is_html_block_start(bytes, start, end);
+    false
+}
+
+-- ── Phase 2: O(N) Linear Delimiter-Stack Inline Parser ───────────────────────
+enum InlineTokenKind {
+    text,
+    delim,
+    code_span,
+    soft_break,
+    hard_break,
+    image,
+    link_start,
+    link_end,
+    footnote_ref,
+    math_inline,
+    style_on,
+    style_off,
+}
+
+derive Clone, Copy, Eq for InlineTokenKind;
+
+struct InlineToken {
+    kind: InlineTokenKind,
+    text: TextSlice,
+    delim_char: u8,
+    delim_count: u16,
+    can_open: bool,
+    can_close: bool,
+    orig_len: u16,
+    style: InlineStyleBits,
+    link: ?LinkMetaId,
+    footnote_num: u32,
+}
+
+derive Clone, Copy for InlineToken;
+
+fn plain_text_token(slice: TextSlice) -> InlineToken {
+    InlineToken {
+        kind: InlineTokenKind.text,
+        text: slice,
+        delim_char: 0u8,
+        delim_count: 0u16,
+        can_open: false,
+        can_close: false,
+        orig_len: 0u16,
+        style: InlineStyleBits.plain(),
+        link: null,
+        footnote_num: 0u32,
+    }
+}
+
+-- Decode the Unicode scalar immediately before `pos` (for CommonMark §6.2 flanking rules).
+fn prev_scalar(bytes: Slice<u8>, start: usize, pos: usize) -> u32 {
+    return 32u32 while pos <= start;
+    var p = pos - 1usize;
+    if bytes[p].* < 0x80u8 {
+        return bytes[p].*.as(u32);
+    }
+
+    -- Walk back over UTF-8 continuation bytes (`10xxxxxx`).
+    while p > start and builtin.math.bit_and(bytes[p].*, 0xC0u8) == 0x80u8 {
+        p -= 1usize;
+    }
+    let b0 = bytes[p].*.as(u32);
+    let rem = pos - p;
+    when {
+        b0 < 0x80u32 => b0,
+        rem >= 2usize and (b0 / 32u32) == 6u32 => b0 % 32u32 * 64u32 + (bytes[p + 1usize].*.as(u32) % 64u32),
+        rem >= 3usize
+            and (b0 / 16u32) == 14u32 => b0 % 16u32 * 4096u32 + bytes[p + 1usize].*.as(u32) % 64u32 * 64u32 + (bytes[p + 2usize].*.as(u32) % 64u32),
+        rem >= 4usize
+            and (b0 / 8u32)
+                == 30u32 =>
+            b0 % 8u32 * 262144u32
+                + bytes[p + 1usize].*.as(u32) % 64u32 * 4096u32
+                + bytes[p + 2usize].*.as(u32) % 64u32 * 64u32
+                + (bytes[p + 3usize].*.as(u32) % 64u32),
+        else => 0xFFFDu32,
+    }
+}
+
+fn next_scalar(bytes: Slice<u8>, pos: usize, end: usize) -> u32 {
+    return 32u32 while pos >= end;
+    let b0 = bytes[pos].*.as(u32);
+    let rem = end - pos;
+    when {
+        b0 < 0x80u32 => b0,
+        rem >= 2usize and (b0 / 32u32) == 6u32 => b0 % 32u32 * 64u32 + (bytes[pos + 1usize].*.as(u32) % 64u32),
+        rem >= 3usize
+            and (b0 / 16u32)
+                == 14u32 => b0 % 16u32 * 4096u32 + bytes[pos + 1usize].*.as(u32) % 64u32 * 64u32 + (bytes[pos + 2usize].*.as(u32) % 64u32),
+        rem >= 4usize
+            and (b0 / 8u32)
+                == 30u32 =>
+            b0 % 8u32 * 262144u32
+                + bytes[pos + 1usize].*.as(u32) % 64u32 * 4096u32
+                + bytes[pos + 2usize].*.as(u32) % 64u32 * 64u32
+                + (bytes[pos + 3usize].*.as(u32) % 64u32),
+        else => 0xFFFDu32,
+    }
+}
+
+-- Scan a balanced inline link destination `(url "title")` starting at `pos` (`bytes[pos] == '('`).
+-- Returns `(url_start, url_end, title_start, title_end, next_pos_after_rparen)`.
+fn scan_inline_dest(bytes: Slice<u8>, pos: usize, end: usize) -> ?Tuple<usize, usize, usize, usize, usize> {
+    return null while pos >= end or bytes[pos].* != 40u8;
+    var p = pos + 1usize;
+    while p < end and is_ascii_space(bytes[p].*) {
+        p += 1usize;
+    }
+    if p < end and bytes[p].* == 41u8 {
+        return (p, p, p, p, p + 1usize);
+    }
+    var url_start = p;
+    var url_end = p;
+    if p < end and bytes[p].* == 60u8 {
+        p += 1usize;
+        url_start = p;
+        while p < end and bytes[p].* != 62u8 and bytes[p].* != 10u8 {
+            return null while bytes[p].* == 60u8;
+            p += 1usize;
+        }
+        return null while p >= end or bytes[p].* != 62u8;
+        url_end = p;
+        p += 1usize;
+    } else {
+        url_start = p;
+        var parens = 0usize;
+        while p < end and not is_ascii_space(bytes[p].*) {
+            let b = bytes[p].*;
+            if b == 92u8 and p + 1usize < end and is_ascii_punct(bytes[p + 1usize].*) {
+                p += 2usize;
+                continue;
+            }
+            if b == 40u8 {
+                parens += 1usize;
+            } else if b == 41u8 {
+                break while parens == 0usize;
+                parens -= 1usize;
+            }
+            p += 1usize;
+        }
+        url_end = p;
+    }
+    while p < end and is_ascii_space(bytes[p].*) {
+        p += 1usize;
+    }
+    var title_start = p;
+    var title_end = p;
+    if p < end and (bytes[p].* == 34u8 or bytes[p].* == 39u8 or bytes[p].* == 40u8) {
+        let open = bytes[p].*;
+        let close = when {
+            open == 34u8 => 34u8,
+            open == 39u8 => 39u8,
+            else => 41u8,
+        }
+        p += 1usize;
+        title_start = p;
+        while p < end and bytes[p].* != close {
+            if bytes[p].* == 92u8 and p + 1usize < end {
+                p += 2usize;
+                continue;
+            }
+            p += 1usize;
+        }
+        return null while p >= end;
+        title_end = p;
+        p += 1usize;
+        while p < end and is_ascii_space(bytes[p].*) {
+            p += 1usize;
+        }
+    }
+    return null while p >= end or bytes[p].* != 41u8;
+    (url_start, url_end, title_start, title_end, p + 1usize)
+}
+
+-- Scan matching closing `]` for `[` at `open_pos`, respecting code spans and backslash escapes.
+fn find_closing_bracket(bytes: Slice<u8>, open_pos: usize, end: usize) -> ?usize {
+    var p = open_pos + 1usize;
+    var depth = 0usize;
+    while p < end {
+        let b = bytes[p].*;
+        if b == 92u8 and p + 1usize < end {
+            p += 2usize;
+            continue;
+        }
+        if b == 96u8 {
+            var ticks = 0usize;
+            let tick_start = p;
+            while p < end and bytes[p].* == 96u8 {
+                ticks += 1usize;
+                p += 1usize;
+            }
+            var scan = p;
+            var closed = false;
+            while scan < end {
+                if bytes[scan].* == 96u8 {
+                    var close_ticks = 0usize;
+                    while scan < end and bytes[scan].* == 96u8 {
+                        close_ticks += 1usize;
+                        scan += 1usize;
+                    }
+                    if close_ticks == ticks {
+                        p = scan;
+                        closed = true;
+                        break;
+                    }
+                } else {
+                    scan += 1usize;
+                }
+            }
+            if not closed {
+                p = tick_start + ticks;
+            }
+            continue;
+        }
+        if b == 91u8 {
+            depth += 1usize;
+        } else if b == 93u8 {
+            return p while depth == 0usize;
+            depth -= 1usize;
+        }
+        p += 1usize;
+    }
+    null
+}
+
+-- Scan angle-bracket autolink `<https://...>` or `<user@example.com>`.
+-- Returns `(is_email, inner_start, inner_end, next_pos)`.
+fn scan_angle_autolink(bytes: Slice<u8>, pos: usize, end: usize) -> ?Tuple<bool, usize, usize, usize> {
+    return null while pos + 4usize >= end or bytes[pos].* != 60u8;
+    var p = pos + 1usize;
+    while p < end and bytes[p].* != 62u8 {
+        let b = bytes[p].*;
+        return null while b == 60u8 or is_ascii_space(b);
+        p += 1usize;
+    }
+    return null while p >= end or p <= pos + 3usize;
+    let lo = pos + 1usize;
+    let hi = p;
+
+    -- URI autolink: scheme `alpha (alnum | + | - | .)* :`
+    if is_ascii_alpha(bytes[lo].*) {
+        var k = lo + 1usize;
+        while k < hi and (is_ascii_alnum(bytes[k].*) or bytes[k].* == 43u8 or bytes[k].* == 45u8 or bytes[k].* == 46u8) {
+            k += 1usize;
+        }
+        if k > lo + 1usize and k < hi and bytes[k].* == 58u8 {
+            return (false, lo, hi, p + 1usize);
+        }
+    }
+
+    -- Email autolink: contains `@` and `.` after `@`.
+    var at_pos: ?usize = null;
+    for k in lo..hi {
+        if bytes[k].* == 64u8 {
+            return null while not (at_pos matches null);
+            at_pos = k;
+        }
+    }
+    if at_pos is at? do {
+        if at > lo and at + 3usize < hi {
+            for k in (at + 1usize)..hi {
+                return (true, lo, hi, p + 1usize) while bytes[k].* == 46u8 and k > at + 1usize and k + 1usize < hi;
+            }
+        }
+    }
+    null
+}
+
+-- Scan GFM bare URL autolink (`https://...`, `http://...`, `www....`).
+fn scan_bare_autolink(bytes: Slice<u8>, pos: usize, end: usize) -> ?Tuple<bool, usize, usize> {
+    let is_http = starts_with_ci(bytes, pos, end, "https://") or starts_with_ci(bytes, pos, end, "http://");
+    let is_www = starts_with_ci(bytes, pos, end, "www.");
+    return null while not is_http and not is_www;
+    var p = pos;
+    while p < end and not is_ascii_space(bytes[p].*) and bytes[p].* != 60u8 {
+        p += 1usize;
+    }
+
+    -- GFM §6.5 trailing punctuation trimming (`?!.,:*_~` and unbalanced `)`).
+    while p > pos {
+        let last = bytes[p - 1usize].*;
+        if
+            last == 63u8
+                or last == 33u8
+                or last == 46u8
+                or last == 44u8
+                or last == 58u8
+                or last == 42u8
+                or last == 95u8
+                or last == 126u8
+                or last == 59u8
+        {
+            p -= 1usize;
+        } else if last == 41u8 {
+            var open_cnt = 0usize;
+            var closes = 0usize;
+            for k in pos..p {
+                if bytes[k].* == 40u8 {
+                    open_cnt += 1usize;
+                } else if bytes[k].* == 41u8 {
+                    closes += 1usize;
+                }
+            }
+            if closes > open_cnt {
+                p -= 1usize;
+            } else {
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+    let min_len = if is_www { 6usize } else { 10usize }
+    return null while (p - pos) < min_len;
+    (is_www, pos, p)
+}
+
+-- Smart inline HTML tag recognizer (`<br>`, `<b>`, `<strong>`, `<i>`, `<em>`, `<code>`,
+-- `<del>`, `<s>`, `<u>`, `<mark>`, `<sup>`, `<sub>`, `<kbd>`, `<!-- ... -->`).
+-- Returns `(is_close, is_br, style_delta, next_pos)`.
+fn scan_smart_inline_html(bytes: Slice<u8>, pos: usize, end: usize) -> ?Tuple<bool, bool, InlineStyleBits, usize> {
+    return null while pos + 3usize > end or bytes[pos].* != 60u8;
+
+    -- HTML comment `<!-- ... -->`
+    if starts_with_ascii(bytes, pos, end, "<!--") {
+        var p = pos + 4usize;
+        while p + 2usize < end {
+            if bytes[p].* == 45u8 and bytes[p + 1usize].* == 45u8 and bytes[p + 2usize].* == 62u8 {
+                return (false, false, InlineStyleBits.plain(), p + 3usize);
+            }
+            p += 1usize;
+        }
+        return null;
+    }
+    var p = pos + 1usize;
+    var is_close = false;
+    if p < end and bytes[p].* == 47u8 {
+        is_close = true;
+        p += 1usize;
+    }
+    let name_start = p;
+    while p < end and is_ascii_alpha(bytes[p].*) {
+        p += 1usize;
+    }
+    let name_end = p;
+    return null while name_end == name_start;
+    while p < end and (bytes[p].* == 32u8 or bytes[p].* == 9u8 or bytes[p].* == 47u8) {
+        p += 1usize;
+    }
+    return null while p >= end or bytes[p].* != 62u8;
+    let next = p + 1usize;
+    let nlen = name_end - name_start;
+    var style = InlineStyleBits.plain();
+    when {
+        nlen == 2usize and starts_with_ci(bytes, name_start, name_end, "br") => return (false, true, style, next),
+        (nlen == 1usize and starts_with_ci(bytes, name_start, name_end, "b"))
+            or (nlen == 6usize and starts_with_ci(bytes, name_start, name_end, "strong")) => {
+            style.bold = true;
+            return (is_close, false, style, next);
+        },
+        (nlen == 1usize and starts_with_ci(bytes, name_start, name_end, "i"))
+            or (nlen == 2usize and starts_with_ci(bytes, name_start, name_end, "em")) => {
+            style.italic = true;
+            return (is_close, false, style, next);
+        },
+        nlen == 4usize and starts_with_ci(bytes, name_start, name_end, "code") => {
+            style.code = true;
+            return (is_close, false, style, next);
+        },
+        (nlen == 3usize and starts_with_ci(bytes, name_start, name_end, "del"))
+            or (nlen == 1usize and starts_with_ci(bytes, name_start, name_end, "s")) => {
+            style.strikethrough = true;
+            return (is_close, false, style, next);
+        },
+        nlen == 1usize and starts_with_ci(bytes, name_start, name_end, "u") => {
+            style.underline = true;
+            return (is_close, false, style, next);
+        },
+        nlen == 4usize and starts_with_ci(bytes, name_start, name_end, "mark") => {
+            style.highlight = true;
+            return (is_close, false, style, next);
+        },
+        nlen == 3usize and starts_with_ci(bytes, name_start, name_end, "kbd") => {
+            style.kbd = true;
+            return (is_close, false, style, next);
+        },
+        nlen == 3usize and starts_with_ci(bytes, name_start, name_end, "sup") => {
+            style.superscript = true;
+            return (is_close, false, style, next);
+        },
+        nlen == 3usize and starts_with_ci(bytes, name_start, name_end, "sub") => {
+            style.subscript = true;
+            return (is_close, false, style, next);
+        },
+        else => null,
+    }
+}
+
+pure fn merge_style(base: InlineStyleBits, delta: InlineStyleBits) -> InlineStyleBits {
+    InlineStyleBits {
+        bold: base.bold or delta.bold,
+        italic: base.italic or delta.italic,
+        code: base.code or delta.code,
+        strikethrough: base.strikethrough or delta.strikethrough,
+        underline: base.underline or delta.underline,
+        highlight: base.highlight or delta.highlight,
+        link: base.link or delta.link,
+        math: base.math or delta.math,
+        kbd: base.kbd or delta.kbd,
+        superscript: base.superscript or delta.superscript,
+        subscript: base.subscript or delta.subscript,
+    }
+}
+
+pure fn clear_style(base: InlineStyleBits, delta: InlineStyleBits) -> InlineStyleBits {
+    InlineStyleBits {
+        bold: base.bold and not delta.bold,
+        italic: base.italic and not delta.italic,
+        code: base.code and not delta.code,
+        strikethrough: base.strikethrough and not delta.strikethrough,
+        underline: base.underline and not delta.underline,
+        highlight: base.highlight and not delta.highlight,
+        link: base.link and not delta.link,
+        math: base.math and not delta.math,
+        kbd: base.kbd and not delta.kbd,
+        superscript: base.superscript and not delta.superscript,
+        subscript: base.subscript and not delta.subscript,
+    }
+}
+
+-- ── Main Parser Engine ───────────────────────────────────────────────────────
+struct DeferredInlineJob {
+    target_is_table_cell: bool,
+    target_idx: usize,
+    raw: TextSlice,
+}
+
+derive Clone, Copy for DeferredInlineJob;
+
+pub struct MarkdownParser {
+    options: ParseOptions,
+}
+
+impl MarkdownParser {
+    pub pure fn new(.options: ParseOptions = ParseOptions.default_options()) -> Self {
+        MarkdownParser { options: options }
+    }
+
+    pub fn parse(*self, input: str) -> !MarkdownErr MarkdownDoc {
+        var doc = MarkdownDoc.new();
+        self.parse_into(input, doc.ref)!;
+        doc
+    }
+
+    pub fn parse_with_alloc(*self, input: str) -> !MarkdownErr MarkdownDoc<.A = A, .allocator = alloc>
+    where
+        A: Type,
+        requires A :- Allocator,
+        quote alloc: lift *A,
+    {
+        var doc = MarkdownDoc<.A = A, .allocator = alloc>.new();
+        self.parse_into(input, doc.ref)!;
+        doc
+    }
+
+    pub fn parse_into(*self, input: str, doc: *MarkdownDoc<.A = A, .allocator = alloc>) -> !MarkdownErr void
+    where
+        A: Type,
+        requires A :- Allocator,
+        quote alloc: lift *A,
+        outcomes
+            modify(doc, A.as(Allocator).alloc_state_view(alloc))
+                and read(self, input)
+                and read(.heap)
+                and write(.heap)
+                and kill(doc.source.buffer())
+                and kill(doc.pool.buffer())
+                and kill(doc.blocks.buffer())
+                and kill(doc.top_blocks.buffer())
+                and kill(doc.inlines.buffer())
+                and kill(doc.links.buffer())
+                and kill(doc.tables.buffer())
+                and kill(doc.table_aligns.buffer())
+                and kill(doc.table_cells.buffer())
+                and kill(doc.headings.buffer())
+                and kill(doc.link_refs.buffer())
+                and kill(doc.footnotes.buffer())
+                and kill(.heap)
+                and system(),
+    {
+        let opts = self.options.*;
+        let raw_bytes = str_bytes(input);
+        return error MarkdownErr.InputTooLarge while raw_bytes.len() > opts.max_input_bytes;
+
+        doc.clear();
+
+        -- Normalize line endings (`\r\n` / `\r` -> `\n`), strip optional UTF-8 BOM,
+        -- and replace NUL bytes with U+FFFD per CommonMark §2.3.
+        var start_off = 0usize;
+        if raw_bytes.len() >= 3usize and raw_bytes[0usize].* == 0xEFu8 and raw_bytes[1usize].* == 0xBBu8 and raw_bytes[2usize].* == 0xBFu8 {
+            start_off = 3usize;
+        }
+        doc.source.try_reserve(raw_bytes.len() - start_off).use(alloc_to_markdown_err)!;
+        var bi = start_off;
+        while bi < raw_bytes.len() {
+            let b = raw_bytes[bi].*;
+            if b == 13u8 {
+                doc.source.try_push(10u8).use(alloc_to_markdown_err)!;
+                if bi + 1usize < raw_bytes.len() and raw_bytes[bi + 1usize].* == 10u8 {
+                    bi += 2usize;
+                } else {
+                    bi += 1usize;
+                }
+            } else if b == 0u8 {
+                push_utf8_scalar(doc.source, 0xFFFDu32).use(alloc_to_markdown_err)!;
+                bi += 1usize;
+            } else {
+                doc.source.try_push(b).use(alloc_to_markdown_err)!;
+                bi += 1usize;
+            }
+        }
+
+        -- Index normalized lines into a flat array.
+        var lines = Vec<LineView>.new();
+        let src_len = doc.source.len();
+        var line_start = 0usize;
+        var line_no = 1u32;
+        for i in 0usize..src_len {
+            if doc.source[i].* == 10u8 {
+                lines.push(LineView { start: line_start, end: i, line_no: line_no });
+                line_start = i + 1usize;
+                line_no += 1u32;
+            }
+        }
+        if line_start < src_len {
+            lines.push(LineView { start: line_start, end: src_len, line_no: line_no });
+        }
+
+        var first_line = 0usize;
+
+        -- Optional YAML Front Matter (`--- ... ---`) at line 0.
+        if opts.extensions.front_matter and lines.len() >= 3usize {
+            let l0 = lines[0usize].*;
+            if eq_trimmed_marker(doc.source.as_slice(), l0.start, l0.end, "---") {
+                for j in 1usize..lines.len() {
+                    let lj = lines[j].*;
+                    if
+                        eq_trimmed_marker(doc.source.as_slice(), lj.start, lj.end, "---")
+                            or eq_trimmed_marker(doc.source.as_slice(), lj.start, lj.end, "...")
+                    {
+                        let fm_lo = lines[1usize].start.*;
+                        let fm_hi = if lj.start > 0usize { lj.start - 1usize } else { fm_lo }
+                        if fm_hi >= fm_lo {
+                            doc.front_matter.* = TextSlice.from_source(fm_lo, fm_hi - fm_lo);
+                        }
+                        first_line = j + 1usize;
+                        break;
+                    }
+                }
+            }
+        }
+
+        var jobs = Vec<DeferredInlineJob>.new();
+        parse_blocks_slice(doc, lines.as_slice(), first_line, lines.len(), null, 0u16, opts, jobs.ref)!;
+
+        -- Phase 2: Resolve all inline spans now that link reference definitions and
+        -- footnotes from the entire document have been registered.
+        for ji in 0usize..jobs.len() {
+            let job = jobs[ji].*;
+            let inline_start = doc.inlines.len().as(u32);
+            parse_inlines_for_slice(doc, job.raw, opts, 0usize)!;
+            let inline_count = (doc.inlines.len().as(u32)) - inline_start;
+            if job.target_is_table_cell {
+                doc.table_cells[job.target_idx].inline_start.* = inline_start;
+                doc.table_cells[job.target_idx].inline_count.* = inline_count;
+            } else {
+                doc.blocks[job.target_idx].inline_start.* = inline_start;
+                doc.blocks[job.target_idx].inline_count.* = inline_count;
+            }
+        }
+    }
+}
+
+fn eq_trimmed_marker(bytes: Slice<u8>, start: usize, end: usize, marker: str) -> bool {
+    let (lo, hi) = trim_range(bytes, start, end);
+    let m = str_bytes(marker);
+    return false while (hi - lo) != m.len();
+    for i in 0usize..m.len() {
+        return false while bytes[lo + i].* != m[i].*;
+    }
+    true
+}
+
+-- ── Recursive Block Parser (Bounded by `opts.max_depth`) ─────────────────────
+fn parse_blocks_slice(
+    doc: *MarkdownDoc<.A = A, .allocator = alloc>,
+    lines: Slice<LineView>,
+    start_idx: usize,
+    end_idx: usize,
+    parent: ?BlockId,
+    depth: u16,
+    opts: ParseOptions,
+    jobs: *Vec<DeferredInlineJob>,
+) -> !MarkdownErr void
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    outcomes
+        modify(doc, jobs, A.as(Allocator).alloc_state_view(alloc))
+            and read(lines)
+            and read(.heap)
+            and write(.heap)
+            and kill(doc.pool.buffer())
+            and kill(doc.blocks.buffer())
+            and kill(doc.top_blocks.buffer())
+            and kill(doc.inlines.buffer())
+            and kill(doc.links.buffer())
+            and kill(doc.tables.buffer())
+            and kill(doc.table_aligns.buffer())
+            and kill(doc.table_cells.buffer())
+            and kill(doc.headings.buffer())
+            and kill(doc.link_refs.buffer())
+            and kill(doc.footnotes.buffer())
+            and kill(jobs.buffer())
+            and kill(.heap)
+            and system(),
+{
+    return error MarkdownErr.MaxDepthExceeded while depth.as(usize) > opts.max_depth;
+    let ext = opts.extensions;
+    var i = start_idx;
+
+    while i < end_idx {
+        let lv = lines[i].*;
+        let src = doc.source.as_slice();
+
+        -- 1. Skip blank lines.
+        if is_blank_range(src, lv.start, lv.end) {
+            i += 1usize;
+            continue;
+        }
+
+        -- 2. Thematic break (`---`, `***`, `___`).
+        if is_thematic_break(src, lv.start, lv.end) {
+            let _ =
+                doc
+                    .try_push_block(
+                        BlockNode {
+                            kind: BlockKind.thematic_break,
+                            parent: parent,
+                            first_child: null,
+                            last_child: null,
+                            next_sibling: null,
+                            depth: depth,
+                            inline_start: 0u32,
+                            inline_count: 0u32,
+                            text: TextSlice.empty(),
+                            info: TextSlice.empty(),
+                            slug: TextSlice.empty(),
+                            source_line: lv.line_no,
+                        },
+                    )
+                    .use(alloc_to_markdown_err)!;
+            i += 1usize;
+            continue;
+        }
+
+        -- 3. ATX Heading (`#` .. `######`).
+        if parse_atx_heading(src, lv.start, lv.end) is (level, c_lo, c_hi)? do {
+            let text_slice = TextSlice.from_source(c_lo, c_hi - c_lo);
+            let slug = register_unique_slug(doc, text_slice)!;
+            let bid =
+                doc
+                    .try_push_block(
+                        BlockNode {
+                            kind: BlockKind.heading(level),
+                            parent: parent,
+                            first_child: null,
+                            last_child: null,
+                            next_sibling: null,
+                            depth: depth,
+                            inline_start: 0u32,
+                            inline_count: 0u32,
+                            text: text_slice,
+                            info: TextSlice.empty(),
+                            slug: slug,
+                            source_line: lv.line_no,
+                        },
+                    )
+                    .use(alloc_to_markdown_err)!;
+            doc.headings.try_push(HeadingEntry { block: bid, level: level, title: text_slice, slug: slug }).use(alloc_to_markdown_err)!;
+            jobs.push(DeferredInlineJob { target_is_table_cell: false, target_idx: bid.index(), raw: text_slice });
+            i += 1usize;
+            continue;
+        }
+
+        -- 4. Fenced Code Block (``` or ~~~).
+        if parse_code_fence_open(src, lv.start, lv.end) is (fch, flen, findent, info_lo, info_hi)? do {
+            -- Extract first word of info string as language tag.
+            var lang_end = info_lo;
+            while lang_end < info_hi and not is_ascii_space(src[lang_end].*) {
+                lang_end += 1usize;
+            }
+            let info_slice = TextSlice.from_source(info_lo, lang_end - info_lo);
+            var code_buf = Vec<u8>.new();
+            var j = i + 1usize;
+            while j < end_idx {
+                let cj = lines[j].*;
+                if is_code_fence_close(doc.source.as_slice(), cj.start, cj.end, fch, flen) {
+                    j += 1usize;
+                    break;
+                }
+                if code_buf.len() > 0usize {
+                    code_buf.push(10u8);
+                }
+                let strip_from = skip_indent_cols(doc.source.as_slice(), cj.start, cj.end, findent);
+                for bidx in strip_from..cj.end {
+                    code_buf.push(doc.source[bidx].*);
+                }
+                j += 1usize;
+            }
+            let code_slice = doc.try_intern_bytes(code_buf.as_slice()).use(alloc_to_markdown_err)!;
+            let _ =
+                doc
+                    .try_push_block(
+                        BlockNode {
+                            kind: BlockKind.code_block,
+                            parent: parent,
+                            first_child: null,
+                            last_child: null,
+                            next_sibling: null,
+                            depth: depth,
+                            inline_start: 0u32,
+                            inline_count: 0u32,
+                            text: code_slice,
+                            info: info_slice,
+                            slug: TextSlice.empty(),
+                            source_line: lv.line_no,
+                        },
+                    )
+                    .use(alloc_to_markdown_err)!;
+            i = j;
+            continue;
+        }
+
+        -- 5. Display Math Block (`$$ ... $$`).
+        if ext.math {
+            let (indent, pos) = measure_indent(src, lv.start, lv.end);
+            if indent <= 3usize and starts_with_ascii(src, pos, lv.end, "$$") {
+                let (rest_lo, rest_hi) = trim_range(src, pos + 2usize, lv.end);
+
+                -- Single-line `$$ formula $$`
+                if rest_hi >= rest_lo + 2usize and src[rest_hi - 2usize].* == 36u8 and src[rest_hi - 1usize].* == 36u8 {
+                    let (mlo, mhi) = trim_range(src, rest_lo, rest_hi - 2usize);
+                    let mslice = TextSlice.from_source(mlo, mhi - mlo);
+                    let _ =
+                        doc
+                            .try_push_block(
+                                BlockNode {
+                                    kind: BlockKind.math_block,
+                                    parent: parent,
+                                    first_child: null,
+                                    last_child: null,
+                                    next_sibling: null,
+                                    depth: depth,
+                                    inline_start: 0u32,
+                                    inline_count: 0u32,
+                                    text: mslice,
+                                    info: TextSlice.empty(),
+                                    slug: TextSlice.empty(),
+                                    source_line: lv.line_no,
+                                },
+                            )
+                            .use(alloc_to_markdown_err)!;
+                    i += 1usize;
+                    continue;
+                }
+                var math_buf = Vec<u8>.new();
+                if rest_hi > rest_lo {
+                    for k in rest_lo..rest_hi {
+                        math_buf.push(src[k].*);
+                    }
+                }
+                var j = i + 1usize;
+                while j < end_idx {
+                    let mj = lines[j].*;
+                    let (mlo, mhi) = trim_range(doc.source.as_slice(), mj.start, mj.end);
+                    if mhi >= mlo + 2usize and doc.source[mlo].* == 36u8 and doc.source[mlo + 1usize].* == 36u8 {
+                        j += 1usize;
+                        break;
+                    }
+                    if math_buf.len() > 0usize {
+                        math_buf.push(10u8);
+                    }
+                    for k in mj.start..mj.end {
+                        math_buf.push(doc.source[k].*);
+                    }
+                    j += 1usize;
+                }
+                let mslice = doc.try_intern_bytes(math_buf.as_slice()).use(alloc_to_markdown_err)!;
+                let _ =
+                    doc
+                        .try_push_block(
+                            BlockNode {
+                                kind: BlockKind.math_block,
+                                parent: parent,
+                                first_child: null,
+                                last_child: null,
+                                next_sibling: null,
+                                depth: depth,
+                                inline_start: 0u32,
+                                inline_count: 0u32,
+                                text: mslice,
+                                info: TextSlice.empty(),
+                                slug: TextSlice.empty(),
+                                source_line: lv.line_no,
+                            },
+                        )
+                        .use(alloc_to_markdown_err)!;
+                i = j;
+                continue;
+            }
+        }
+
+        -- 6. Indented Code Block (4+ leading columns).
+        let (lead_indent, _) = measure_indent(src, lv.start, lv.end);
+        if lead_indent >= 4usize {
+            var code_buf = Vec<u8>.new();
+            var j = i;
+            var last_nonblank_len = 0usize;
+            while j < end_idx {
+                let cj = lines[j].*;
+                if is_blank_range(doc.source.as_slice(), cj.start, cj.end) {
+                    if code_buf.len() > 0usize {
+                        code_buf.push(10u8);
+                    }
+                    j += 1usize;
+                    continue;
+                }
+                let (ci, _) = measure_indent(doc.source.as_slice(), cj.start, cj.end);
+                break while ci < 4usize;
+                if code_buf.len() > 0usize {
+                    code_buf.push(10u8);
+                }
+                let strip_from = skip_indent_cols(doc.source.as_slice(), cj.start, cj.end, 4usize);
+                for k in strip_from..cj.end {
+                    code_buf.push(doc.source[k].*);
+                }
+                last_nonblank_len = code_buf.len();
+                j += 1usize;
+            }
+            let trimmed = sub_bytes(code_buf.as_slice(), 0usize, last_nonblank_len);
+            let code_slice = doc.try_intern_bytes(trimmed).use(alloc_to_markdown_err)!;
+            let _ =
+                doc
+                    .try_push_block(
+                        BlockNode {
+                            kind: BlockKind.code_block,
+                            parent: parent,
+                            first_child: null,
+                            last_child: null,
+                            next_sibling: null,
+                            depth: depth,
+                            inline_start: 0u32,
+                            inline_count: 0u32,
+                            text: code_slice,
+                            info: TextSlice.empty(),
+                            slug: TextSlice.empty(),
+                            source_line: lv.line_no,
+                        },
+                    )
+                    .use(alloc_to_markdown_err)!;
+            i = j;
+            continue;
+        }
+
+        -- 7. Blockquote or GitHub Callout (`> ...` / `> [!NOTE]`).
+        if strip_blockquote_prefix(src, lv.start, lv.end) is first_after? do {
+            var sub_lines = Vec<LineView>.new();
+            sub_lines.push(LineView { start: first_after, end: lv.end, line_no: lv.line_no });
+            var j = i + 1usize;
+            while j < end_idx {
+                let qj = lines[j].*;
+                if strip_blockquote_prefix(doc.source.as_slice(), qj.start, qj.end) is after? do {
+                    sub_lines.push(LineView { start: after, end: qj.end, line_no: qj.line_no });
+                    j += 1usize;
+                } else if
+                    not is_blank_range(doc.source.as_slice(), qj.start, qj.end)
+                        and not line_interrupts_paragraph(doc.source.as_slice(), qj.start, qj.end, ext)
+                {
+                    -- CommonMark §5.1 lazy continuation line.
+                    sub_lines.push(qj);
+                    j += 1usize;
+                } else {
+                    break;
+                }
+            }
+            var kind = BlockKind.blockquote;
+            var callout_title = TextSlice.empty();
+            var sub_start = 0usize;
+            if ext.callouts and sub_lines.len() > 0usize {
+                let sl0 = sub_lines[0usize].*;
+                if parse_callout_header(doc.source.as_slice(), sl0.start, sl0.end) is (ckind, title_pos)? do {
+                    kind = BlockKind.callout(ckind);
+                    let (tlo, thi) = trim_range(doc.source.as_slice(), title_pos, sl0.end);
+                    callout_title = TextSlice.from_source(tlo, thi - tlo);
+                    sub_start = 1usize;
+                }
+            }
+            let bq_id =
+                doc
+                    .try_push_block(
+                        BlockNode {
+                            kind: kind,
+                            parent: parent,
+                            first_child: null,
+                            last_child: null,
+                            next_sibling: null,
+                            depth: depth,
+                            inline_start: 0u32,
+                            inline_count: 0u32,
+                            text: callout_title,
+                            info: TextSlice.empty(),
+                            slug: TextSlice.empty(),
+                            source_line: lv.line_no,
+                        },
+                    )
+                    .use(alloc_to_markdown_err)!;
+            parse_blocks_slice(doc, sub_lines.as_slice(), sub_start, sub_lines.len(), bq_id, depth + 1u16, opts, jobs)!;
+            i = j;
+            continue;
+        }
+
+        -- 8. Footnote definition (`[^id]: ...`).
+        if ext.footnotes {
+            if try_parse_footnote_def_start(src, lv.start, lv.end) is (l_lo, l_hi, body_pos)? do {
+                var norm = Vec<u8>.new();
+                normalize_label_into(src, l_lo, l_hi, norm.ref).use(alloc_to_markdown_err)!;
+                let label_slice = doc.try_intern_bytes(norm.as_slice()).use(alloc_to_markdown_err)!;
+                let fn_num = (doc.footnotes.len() + 1usize).as(u32);
+                var sub_lines = Vec<LineView>.new();
+                if body_pos < lv.end {
+                    sub_lines.push(LineView { start: body_pos, end: lv.end, line_no: lv.line_no });
+                }
+                var j = i + 1usize;
+                while j < end_idx {
+                    let fj = lines[j].*;
+                    if is_blank_range(doc.source.as_slice(), fj.start, fj.end) {
+                        -- Continue only if next line is indented by >= 2 columns.
+                        if j + 1usize < end_idx {
+                            let (ni, _) = measure_indent(doc.source.as_slice(), lines[j + 1usize].start.*, lines[j + 1usize].end.*);
+                            if ni >= 2usize {
+                                sub_lines.push(fj);
+                                j += 1usize;
+                                continue;
+                            }
+                        }
+                        break;
+                    }
+                    let (fi, _) = measure_indent(doc.source.as_slice(), fj.start, fj.end);
+                    break while fi < 2usize;
+                    let stripped = skip_indent_cols(doc.source.as_slice(), fj.start, fj.end, if fi >= 4usize { 4usize } else { 2usize });
+                    sub_lines.push(LineView { start: stripped, end: fj.end, line_no: fj.line_no });
+                    j += 1usize;
+                }
+                let fn_bid =
+                    doc
+                        .try_push_block(
+                            BlockNode {
+                                kind: BlockKind.footnote_def(fn_num),
+                                parent: parent,
+                                first_child: null,
+                                last_child: null,
+                                next_sibling: null,
+                                depth: depth,
+                                inline_start: 0u32,
+                                inline_count: 0u32,
+                                text: label_slice,
+                                info: TextSlice.empty(),
+                                slug: TextSlice.empty(),
+                                source_line: lv.line_no,
+                            },
+                        )
+                        .use(alloc_to_markdown_err)!;
+                doc.footnotes.try_push(FootnoteDef { number: fn_num, label: label_slice, block: fn_bid }).use(alloc_to_markdown_err)!;
+                parse_blocks_slice(doc, sub_lines.as_slice(), 0usize, sub_lines.len(), fn_bid, depth + 1u16, opts, jobs)!;
+                i = j;
+                continue;
+            }
+        }
+
+        -- 9. Link Reference Definition (`[label]: url "title"`).
+        if try_parse_link_ref_def(src, lv.start, lv.end) is (l_lo, l_hi, u_lo, u_hi, t_lo, t_hi)? do {
+            var norm = Vec<u8>.new();
+            normalize_label_into(src, l_lo, l_hi, norm.ref).use(alloc_to_markdown_err)!;
+
+            -- CommonMark §4.7: first matching definition wins.
+            if norm.len() > 0usize and (doc.find_link_ref(norm.as_slice()) matches null) {
+                let label_slice = doc.try_intern_bytes(norm.as_slice()).use(alloc_to_markdown_err)!;
+                let url_slice = unescape_or_slice(doc, u_lo, u_hi)!;
+                let title_slice = unescape_or_slice(doc, t_lo, t_hi)!;
+                doc.link_refs.try_push(LinkRefDef { label: label_slice, url: url_slice, title: title_slice }).use(alloc_to_markdown_err)!;
+            }
+            i += 1usize;
+            continue;
+        }
+
+        -- 10. Lists (Unordered `-`, `*`, `+` and Ordered `1.`, `1)` + GFM Task Lists).
+        if parse_list_marker(src, lv.start, lv.end) is (first_kind, _, _)? do {
+            let list_id =
+                doc
+                    .try_push_block(
+                        BlockNode {
+                            kind: BlockKind.list(first_kind, true),
+                            parent: parent,
+                            first_child: null,
+                            last_child: null,
+                            next_sibling: null,
+                            depth: depth,
+                            inline_start: 0u32,
+                            inline_count: 0u32,
+                            text: TextSlice.empty(),
+                            info: TextSlice.empty(),
+                            slug: TextSlice.empty(),
+                            source_line: lv.line_no,
+                        },
+                    )
+                    .use(alloc_to_markdown_err)!;
+            var j = i;
+            var is_loose = false;
+            var saw_blank_between = false;
+            while j < end_idx {
+                let cur = lines[j].*;
+                if is_blank_range(doc.source.as_slice(), cur.start, cur.end) {
+                    saw_blank_between = true;
+                    j += 1usize;
+                    continue;
+                }
+                let (item_kind, content_col, content_start)? = parse_list_marker(doc.source.as_slice(), cur.start, cur.end) else { break; }
+                break while not list_kinds_compatible(first_kind, item_kind);
+                if saw_blank_between {
+                    is_loose = true;
+                    saw_blank_between = false;
+                }
+
+                var task: ?TaskState = null;
+                var first_line_start = content_start;
+                if ext.task_lists {
+                    if parse_task_prefix(doc.source.as_slice(), content_start, cur.end) is (ts, after_ts)? do {
+                        task = ts;
+                        first_line_start = after_ts;
+                    }
+                }
+                var item_lines = Vec<LineView>.new();
+                item_lines.push(LineView { start: first_line_start, end: cur.end, line_no: cur.line_no });
+
+                var k = j + 1usize;
+                var had_blank_inside = false;
+                while k < end_idx {
+                    let next = lines[k].*;
+                    if is_blank_range(doc.source.as_slice(), next.start, next.end) {
+                        -- Peek ahead to see whether subsequent content is indented inside this item.
+                        var peek = k + 1usize;
+                        while peek < end_idx and is_blank_range(doc.source.as_slice(), lines[peek].start.*, lines[peek].end.*) {
+                            peek += 1usize;
+                        }
+                        if peek < end_idx {
+                            let (pi, _) = measure_indent(doc.source.as_slice(), lines[peek].start.*, lines[peek].end.*);
+                            if pi >= content_col {
+                                item_lines.push(next);
+                                had_blank_inside = true;
+                                k += 1usize;
+                                continue;
+                            }
+                        }
+                        break;
+                    }
+                    let (ni, _) = measure_indent(doc.source.as_slice(), next.start, next.end);
+                    if ni >= content_col {
+                        let stripped = skip_indent_cols(doc.source.as_slice(), next.start, next.end, content_col);
+                        item_lines.push(LineView { start: stripped, end: next.end, line_no: next.line_no });
+                        k += 1usize;
+                    } else if not line_interrupts_paragraph(doc.source.as_slice(), next.start, next.end, ext) {
+                        -- Lazy continuation of list item paragraph.
+                        item_lines.push(next);
+                        k += 1usize;
+                    } else {
+                        break;
+                    }
+                }
+                if had_blank_inside {
+                    is_loose = true;
+                }
+                let item_id =
+                    doc
+                        .try_push_block(
+                            BlockNode {
+                                kind: BlockKind.list_item(task),
+                                parent: list_id,
+                                first_child: null,
+                                last_child: null,
+                                next_sibling: null,
+                                depth: depth + 1u16,
+                                inline_start: 0u32,
+                                inline_count: 0u32,
+                                text: TextSlice.empty(),
+                                info: TextSlice.empty(),
+                                slug: TextSlice.empty(),
+                                source_line: cur.line_no,
+                            },
+                        )
+                        .use(alloc_to_markdown_err)!;
+                parse_blocks_slice(doc, item_lines.as_slice(), 0usize, item_lines.len(), item_id, depth + 2u16, opts, jobs)!;
+                j = k;
+            }
+            if is_loose {
+                doc.blocks[list_id.index()].kind.* = BlockKind.list(first_kind, false);
+            }
+            i = j;
+            continue;
+        }
+
+        -- 11. GFM Pipe Table (header row + delimiter row matching column count).
+        if ext.tables and i + 1usize < end_idx {
+            let next_lv = lines[i + 1usize].*;
+            var aligns = Vec<TableAlign>.new();
+            if (parse_table_delimiter_row(src, next_lv.start, next_lv.end, aligns.ref).use(alloc_to_markdown_err)!) {
+                var header_ranges = Vec<Tuple<usize, usize>>.new();
+                if split_table_row(src, lv.start, lv.end, header_ranges.ref) and header_ranges.len() == aligns.len() {
+                    let cols = aligns.len();
+                    let align_start = doc.table_aligns.len().as(u32);
+                    for ci in 0usize..cols {
+                        doc.table_aligns.try_push(aligns[ci].*).use(alloc_to_markdown_err)!;
+                    }
+                    let cell_start = doc.table_cells.len().as(u32);
+                    for ci in 0usize..cols {
+                        let (clo, chi) = header_ranges[ci].*;
+                        let cell_idx = doc.table_cells.len();
+                        doc.table_cells.try_push(TableCell { inline_start: 0u32, inline_count: 0u32, is_header: true }).use(alloc_to_markdown_err)!;
+                        let cell_raw = normalize_table_cell_pipes(doc, clo, chi)!;
+                        jobs.push(DeferredInlineJob { target_is_table_cell: true, target_idx: cell_idx, raw: cell_raw });
+                    }
+                    var row_count = 1u32;
+                    var j = i + 2usize;
+                    var row_ranges = Vec<Tuple<usize, usize>>.new();
+                    while j < end_idx {
+                        let rlv = lines[j].*;
+                        break while is_blank_range(doc.source.as_slice(), rlv.start, rlv.end);
+                        break while not split_table_row(doc.source.as_slice(), rlv.start, rlv.end, row_ranges.ref);
+                        for ci in 0usize..cols {
+                            let cell_idx = doc.table_cells.len();
+                            doc
+                                .table_cells
+                                .try_push(TableCell { inline_start: 0u32, inline_count: 0u32, is_header: false })
+                                .use(alloc_to_markdown_err)!;
+                            if ci < row_ranges.len() {
+                                let (clo, chi) = row_ranges[ci].*;
+                                let cell_raw = normalize_table_cell_pipes(doc, clo, chi)!;
+                                jobs.push(DeferredInlineJob { target_is_table_cell: true, target_idx: cell_idx, raw: cell_raw });
+                            }
+                        }
+                        row_count += 1u32;
+                        j += 1usize;
+                    }
+                    let tid = doc.try_push_table(cols.as(u16), row_count, align_start, cell_start).use(alloc_to_markdown_err)!;
+                    let _ =
+                        doc
+                            .try_push_block(
+                                BlockNode {
+                                    kind: BlockKind.table(tid),
+                                    parent: parent,
+                                    first_child: null,
+                                    last_child: null,
+                                    next_sibling: null,
+                                    depth: depth,
+                                    inline_start: 0u32,
+                                    inline_count: 0u32,
+                                    text: TextSlice.empty(),
+                                    info: TextSlice.empty(),
+                                    slug: TextSlice.empty(),
+                                    source_line: lv.line_no,
+                                },
+                            )
+                            .use(alloc_to_markdown_err)!;
+                    i = j;
+                    continue;
+                }
+            }
+        }
+
+        -- 12. HTML block (stored cleanly without corrupting surrounding blocks).
+        if is_html_block_start(src, lv.start, lv.end) {
+            var j = i + 1usize;
+            while j < end_idx and not is_blank_range(doc.source.as_slice(), lines[j].start.*, lines[j].end.*) {
+                j += 1usize;
+            }
+            let h_end = lines[j - 1usize].end.*;
+            let h_slice = TextSlice.from_source(lv.start, h_end - lv.start);
+            let _ =
+                doc
+                    .try_push_block(
+                        BlockNode {
+                            kind: BlockKind.html_block,
+                            parent: parent,
+                            first_child: null,
+                            last_child: null,
+                            next_sibling: null,
+                            depth: depth,
+                            inline_start: 0u32,
+                            inline_count: 0u32,
+                            text: h_slice,
+                            info: TextSlice.empty(),
+                            slug: TextSlice.empty(),
+                            source_line: lv.line_no,
+                        },
+                    )
+                    .use(alloc_to_markdown_err)!;
+            i = j;
+            continue;
+        }
+
+        -- 13. Paragraph (or Setext heading if immediately underlined by `===` / `---`).
+        var para_buf = Vec<u8>.new();
+        var setext_level: ?u8 = null;
+        var j = i;
+        while j < end_idx {
+            let plv = lines[j].*;
+            if j > i {
+                if parse_setext_underline(doc.source.as_slice(), plv.start, plv.end) is lvl? do {
+                    setext_level = lvl;
+                    j += 1usize;
+                    break;
+                }
+                break while line_interrupts_paragraph(doc.source.as_slice(), plv.start, plv.end, ext);
+
+                -- Also break if a GFM table starts on this line.
+                if ext.tables and j + 1usize < end_idx {
+                    var peek_aligns = Vec<TableAlign>.new();
+                    if
+                        (parse_table_delimiter_row(doc.source.as_slice(), lines[j + 1usize].start.*, lines[j + 1usize].end.*, peek_aligns.ref)
+                            .use(alloc_to_markdown_err)!)
+                    {
+                        break;
+                    }
+                }
+            }
+            let (lo, _) = trim_range(doc.source.as_slice(), plv.start, plv.end);
+            if para_buf.len() > 0usize {
+                para_buf.push(10u8);
+            }
+            for k in lo..plv.end {
+                para_buf.push(doc.source[k].*);
+            }
+            j += 1usize;
+        }
+
+        -- Trim trailing spaces/tabs from final paragraph line.
+        var trimmed_len = para_buf.len();
+        while trimmed_len > 0usize and (para_buf[trimmed_len - 1usize].* == 32u8 or para_buf[trimmed_len - 1usize].* == 9u8) {
+            trimmed_len -= 1usize;
+        }
+        let raw_slice = if j == i + 1usize and (setext_level matches null) {
+            -- Single-line paragraph fast path: zero-copy slice directly into `doc.source`!
+            let (lo, hi) = trim_range(doc.source.as_slice(), lv.start, lv.end);
+            TextSlice.from_source(lo, hi - lo)
+        } else {
+            doc.try_intern_bytes(sub_bytes(para_buf.as_slice(), 0usize, trimmed_len)).use(alloc_to_markdown_err)!
+        }
+
+        if setext_level is lvl? do {
+            let slug = register_unique_slug(doc, raw_slice)!;
+            let bid =
+                doc
+                    .try_push_block(
+                        BlockNode {
+                            kind: BlockKind.heading(lvl),
+                            parent: parent,
+                            first_child: null,
+                            last_child: null,
+                            next_sibling: null,
+                            depth: depth,
+                            inline_start: 0u32,
+                            inline_count: 0u32,
+                            text: raw_slice,
+                            info: TextSlice.empty(),
+                            slug: slug,
+                            source_line: lv.line_no,
+                        },
+                    )
+                    .use(alloc_to_markdown_err)!;
+            doc.headings.try_push(HeadingEntry { block: bid, level: lvl, title: raw_slice, slug: slug }).use(alloc_to_markdown_err)!;
+            jobs.push(DeferredInlineJob { target_is_table_cell: false, target_idx: bid.index(), raw: raw_slice });
+        } else {
+            let bid =
+                doc
+                    .try_push_block(
+                        BlockNode {
+                            kind: BlockKind.paragraph,
+                            parent: parent,
+                            first_child: null,
+                            last_child: null,
+                            next_sibling: null,
+                            depth: depth,
+                            inline_start: 0u32,
+                            inline_count: 0u32,
+                            text: raw_slice,
+                            info: TextSlice.empty(),
+                            slug: TextSlice.empty(),
+                            source_line: lv.line_no,
+                        },
+                    )
+                    .use(alloc_to_markdown_err)!;
+            jobs.push(DeferredInlineJob { target_is_table_cell: false, target_idx: bid.index(), raw: raw_slice });
+        }
+        i = j;
+    }
+}
+
+fn normalize_table_cell_pipes(doc: *MarkdownDoc<.A = A, .allocator = alloc>, lo: usize, hi: usize) -> !MarkdownErr TextSlice
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    outcomes
+        modify(doc, A.as(Allocator).alloc_state_view(alloc))
+            and read(.heap)
+            and write(.heap)
+            and kill(doc.pool.buffer())
+            and kill(.heap)
+            and system(),
+{
+    var has_esc_pipe = false;
+    for i in lo..hi {
+        if doc.source[i].* == 92u8 and i + 1usize < hi and doc.source[i + 1usize].* == 124u8 {
+            has_esc_pipe = true;
+            break;
+        }
+    }
+    return TextSlice.from_source(lo, hi - lo) while not has_esc_pipe;
+    var buf = Vec<u8>.new();
+    var i = lo;
+    while i < hi {
+        if doc.source[i].* == 92u8 and i + 1usize < hi and doc.source[i + 1usize].* == 124u8 {
+            buf.push(124u8);
+            i += 2usize;
+        } else {
+            buf.push(doc.source[i].*);
+            i += 1usize;
+        }
+    }
+    doc.try_intern_bytes(buf.as_slice()).use(alloc_to_markdown_err)
+}
+
+fn unescape_or_slice(doc: *MarkdownDoc<.A = A, .allocator = alloc>, lo: usize, hi: usize) -> !MarkdownErr TextSlice
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    outcomes
+        modify(doc, A.as(Allocator).alloc_state_view(alloc))
+            and read(.heap)
+            and write(.heap)
+            and kill(doc.pool.buffer())
+            and kill(.heap)
+            and system(),
+{
+    return TextSlice.empty() while hi <= lo;
+    var scratch = Vec<u8>.new();
+    let changed = unescape_into(doc.source.as_slice(), lo, hi, scratch.ref).use(alloc_to_markdown_err)!;
+    if changed { doc.try_intern_bytes(scratch.as_slice()).use(alloc_to_markdown_err) } else { TextSlice.from_source(lo, hi - lo) }
+}
+
+fn register_unique_slug(doc: *MarkdownDoc<.A = A, .allocator = alloc>, title: TextSlice) -> !MarkdownErr TextSlice
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    outcomes
+        modify(doc, A.as(Allocator).alloc_state_view(alloc))
+            and read(.heap)
+            and write(.heap)
+            and kill(doc.pool.buffer())
+            and kill(.heap)
+            and system(),
+{
+    var base = Vec<u8>.new();
+    slugify_into(str_bytes(doc.slice_str(title)), base.ref).use(alloc_to_markdown_err)!;
+    return TextSlice.empty() while base.len() == 0usize;
+    var dup_count = 0usize;
+    for i in 0usize..doc.headings.len() {
+        let existing = str_bytes(doc.slice_str(doc.headings[i].slug.*));
+        if bytes_eq(existing, base.as_slice()) {
+            dup_count += 1usize;
+        }
+    }
+    if dup_count > 0usize {
+        var suffix_str = std.fmt.format("-{}", dup_count);
+        let sb = str_bytes(suffix_str.as_str());
+        for k in 0usize..sb.len() {
+            base.push(sb[k].*);
+        }
+    }
+    doc.try_intern_bytes(base.as_slice()).use(alloc_to_markdown_err)
+}
+
+-- ── Phase 2 Implementation: O(N) Delimiter-Stack Inline Parser ───────────────
+fn parse_inlines_for_slice(doc: *MarkdownDoc<.A = A, .allocator = alloc>, raw: TextSlice, opts: ParseOptions, depth: usize) -> !MarkdownErr void
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    outcomes
+        modify(doc, A.as(Allocator).alloc_state_view(alloc))
+            and read(.heap)
+            and write(.heap)
+            and kill(doc.pool.buffer())
+            and kill(doc.inlines.buffer())
+            and kill(doc.links.buffer())
+            and kill(.heap)
+            and system(),
+{
+    return while raw.len == 0u32;
+
+    -- Copy target bytes to a local slice buffer so interning into `doc.pool`
+    -- never invalidates our read slice.
+    var work = Vec<u8>.with_capacity(raw.byte_len());
+    let view = str_bytes(doc.slice_str(raw));
+    for k in 0usize..view.len() {
+        work.push(view[k].*);
+    }
+    parse_inlines_bytes(doc, work.as_slice(), raw.origin, raw.start.as(usize), opts, depth, InlineStyleBits.plain(), null)
+}
+
+fn slice_from_work(
+    doc: *MarkdownDoc<.A = A, .allocator = alloc>,
+    work: Slice<u8>,
+    origin: TextOrigin,
+    base_offset: usize,
+    lo: usize,
+    hi: usize,
+) -> !MarkdownErr TextSlice
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    outcomes
+        modify(doc, A.as(Allocator).alloc_state_view(alloc))
+            and read(work)
+            and read(.heap)
+            and write(.heap)
+            and kill(doc.pool.buffer())
+            and kill(.heap)
+            and system(),
+{
+    return TextSlice.empty() while hi <= lo;
+    origin match {
+        .source => TextSlice.from_source(base_offset + lo, hi - lo),
+        .pool => doc.try_intern_bytes(sub_bytes(work, lo, hi)).use(alloc_to_markdown_err),
+    }
+}
+
+fn parse_inlines_bytes(
+    doc: *MarkdownDoc<.A = A, .allocator = alloc>,
+    bytes: Slice<u8>,
+    origin: TextOrigin,
+    base_offset: usize,
+    opts: ParseOptions,
+    depth: usize,
+    inherited_style: InlineStyleBits,
+    inherited_link: ?LinkMetaId,
+) -> !MarkdownErr void
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    outcomes
+        modify(doc, A.as(Allocator).alloc_state_view(alloc))
+            and read(bytes)
+            and read(.heap)
+            and write(.heap)
+            and kill(doc.pool.buffer())
+            and kill(doc.inlines.buffer())
+            and kill(doc.links.buffer())
+            and kill(.heap)
+            and system(),
+{
+    let n = bytes.len();
+    return while n == 0usize;
+    if depth > opts.max_depth {
+        -- Graceful flat fallback at max recursion depth instead of aborting.
+        let sl = slice_from_work(doc, bytes, origin, base_offset, 0usize, n)!;
+        let _ =
+            doc
+                .try_push_inline(InlineSpan { kind: InlineKind.text, style: inherited_style, text: sl, link: inherited_link })
+                .use(alloc_to_markdown_err)!;
+        return;
+    }
+
+    let ext = opts.extensions;
+    var tokens = Vec<InlineToken>.new();
+    var text_start = 0usize;
+    var i = 0usize;
+
+    while i < n {
+        let b = bytes[i].*;
+
+        -- Fast scan over ordinary bytes (including non-ASCII UTF-8 bytes & bare autolink check).
+        if not is_inline_special(b) {
+            if
+                ext.autolinks
+                    and (b == 104u8 or b == 72u8 or b == 119u8 or b == 87u8)
+                    and (i == 0usize or is_ascii_space(bytes[i - 1usize].*) or bytes[i - 1usize].* == 40u8)
+            {
+                if scan_bare_autolink(bytes, i, n) is (is_www, alo, ahi)? do {
+                    if i > text_start {
+                        tokens.push(plain_text_token(slice_from_work(doc, bytes, origin, base_offset, text_start, i)!));
+                    }
+                    let url_slice = if is_www {
+                        var prefixed = Vec<u8>.with_capacity(8usize + (ahi - alo));
+                        let pre = str_bytes("https://");
+                        for k in 0usize..pre.len() {
+                            prefixed.push(pre[k].*);
+                        }
+                        for k in alo..ahi {
+                            prefixed.push(bytes[k].*);
+                        }
+                        doc.try_intern_bytes(prefixed.as_slice()).use(alloc_to_markdown_err)!
+                    } else {
+                        slice_from_work(doc, bytes, origin, base_offset, alo, ahi)!
+                    }
+                    let safe = if ext.sanitize_urls { is_safe_url(str_bytes(doc.slice_str(url_slice))) } else { true }
+                    let link_id = doc.try_push_link(LinkMeta { url: url_slice, title: TextSlice.empty(), safe: safe }).use(alloc_to_markdown_err)!;
+                    let label_slice = slice_from_work(doc, bytes, origin, base_offset, alo, ahi)!;
+                    var link_style = InlineStyleBits.plain();
+                    link_style.link = true;
+                    tokens
+                        .push(
+                            InlineToken {
+                                kind: InlineTokenKind.text,
+                                text: label_slice,
+                                delim_char: 0u8,
+                                delim_count: 0u16,
+                                can_open: false,
+                                can_close: false,
+                                orig_len: 0u16,
+                                style: link_style,
+                                link: link_id,
+                                footnote_num: 0u32,
+                            },
+                        );
+                    i = ahi;
+                    text_start = i;
+                    continue;
+                }
+            }
+            i += 1usize;
+            continue;
+        }
+
+        -- Flush accumulated plain text run before handling special byte.
+        if i > text_start {
+            tokens.push(plain_text_token(slice_from_work(doc, bytes, origin, base_offset, text_start, i)!));
+        }
+
+        -- 1. Backslash escape (`\*`) or backslash hard break (`\\\n`).
+        if b == 92u8 {
+            if i + 1usize < n and bytes[i + 1usize].* == 10u8 {
+                tokens
+                    .push(
+                        InlineToken {
+                            kind: InlineTokenKind.hard_break,
+                            text: TextSlice.empty(),
+                            delim_char: 0u8,
+                            delim_count: 0u16,
+                            can_open: false,
+                            can_close: false,
+                            orig_len: 0u16,
+                            style: InlineStyleBits.plain(),
+                            link: null,
+                            footnote_num: 0u32,
+                        },
+                    );
+                i += 2usize;
+                text_start = i;
+                continue;
+            }
+            if i + 1usize < n and is_ascii_punct(bytes[i + 1usize].*) {
+                tokens.push(plain_text_token(slice_from_work(doc, bytes, origin, base_offset, i + 1usize, i + 2usize)!));
+                i += 2usize;
+                text_start = i;
+                continue;
+            }
+            tokens.push(plain_text_token(slice_from_work(doc, bytes, origin, base_offset, i, i + 1usize)!));
+            i += 1usize;
+            text_start = i;
+            continue;
+        }
+
+        -- 2. Line breaks (`\n`): 2+ trailing spaces -> hard break, otherwise soft break.
+        if b == 10u8 {
+            var trailing_spaces = 0usize;
+            var sp = i;
+            while sp > 0usize and bytes[sp - 1usize].* == 32u8 {
+                trailing_spaces += 1usize;
+                sp -= 1usize;
+            }
+
+            -- Trim trailing spaces from previous text token if present.
+            if trailing_spaces > 0usize and tokens.len() > 0usize {
+                let last_idx = tokens.len() - 1usize;
+                if tokens[last_idx].kind.* == InlineTokenKind.text {
+                    let prev_len = tokens[last_idx].text.len.*;
+                    let trim = trailing_spaces.min(prev_len.as(usize)).as(u32);
+                    tokens[last_idx].text.len.* = prev_len - trim;
+                }
+            }
+            tokens
+                .push(
+                    InlineToken {
+                        kind: if trailing_spaces >= 2usize { InlineTokenKind.hard_break } else { InlineTokenKind.soft_break },
+                        text: TextSlice.empty(),
+                        delim_char: 0u8,
+                        delim_count: 0u16,
+                        can_open: false,
+                        can_close: false,
+                        orig_len: 0u16,
+                        style: InlineStyleBits.plain(),
+                        link: null,
+                        footnote_num: 0u32,
+                    },
+                );
+            i += 1usize;
+            text_start = i;
+            continue;
+        }
+
+        -- 3. HTML5 Named / Numeric Character References (`&amp;`, `&#123;`, `&#x1F600;`).
+        if b == 38u8 {
+            if try_decode_entity(bytes, i) is (cp, next)? do {
+                var utf8_buf = Vec<u8>.with_capacity(4usize);
+                push_utf8_scalar(utf8_buf.ref, cp).use(alloc_to_markdown_err)!;
+                let sl = doc.try_intern_bytes(utf8_buf.as_slice()).use(alloc_to_markdown_err)!;
+                tokens.push(plain_text_token(sl));
+                i = next;
+                text_start = i;
+                continue;
+            }
+            tokens.push(plain_text_token(slice_from_work(doc, bytes, origin, base_offset, i, i + 1usize)!));
+            i += 1usize;
+            text_start = i;
+            continue;
+        }
+
+        -- 4. Inline Code Spans (CommonMark §6.1).
+        if b == 96u8 {
+            var ticks = 0usize;
+            let open_start = i;
+            while i < n and bytes[i].* == 96u8 {
+                ticks += 1usize;
+                i += 1usize;
+            }
+            let content_start = i;
+            var scan = i;
+            var found_end: ?usize = null;
+            while scan < n {
+                if bytes[scan].* == 96u8 {
+                    let cs = scan;
+                    var ct = 0usize;
+                    while scan < n and bytes[scan].* == 96u8 {
+                        ct += 1usize;
+                        scan += 1usize;
+                    }
+                    if ct == ticks {
+                        found_end = cs;
+                        break;
+                    }
+                } else {
+                    scan += 1usize;
+                }
+            }
+            if found_end is c_end? do {
+                -- CommonMark §6.1: line endings become spaces; strip one leading and one
+                -- trailing space if both present and content is not all spaces.
+                var buf = Vec<u8>.with_capacity(c_end - content_start);
+                var all_spaces = true;
+                for k in content_start..c_end {
+                    let ch = if bytes[k].* == 10u8 { 32u8 } else { bytes[k].* }
+                    if ch != 32u8 {
+                        all_spaces = false;
+                    }
+                    buf.push(ch);
+                }
+                var slo = 0usize;
+                var shi = buf.len();
+                if not all_spaces and shi >= 2usize and buf[0usize].* == 32u8 and buf[shi - 1usize].* == 32u8 {
+                    slo = 1usize;
+                    shi -= 1usize;
+                }
+                let code_sl = doc.try_intern_bytes(sub_bytes(buf.as_slice(), slo, shi)).use(alloc_to_markdown_err)!;
+                var cstyle = InlineStyleBits.plain();
+                cstyle.code = true;
+                tokens
+                    .push(
+                        InlineToken {
+                            kind: InlineTokenKind.code_span,
+                            text: code_sl,
+                            delim_char: 0u8,
+                            delim_count: 0u16,
+                            can_open: false,
+                            can_close: false,
+                            orig_len: 0u16,
+                            style: cstyle,
+                            link: null,
+                            footnote_num: 0u32,
+                        },
+                    );
+                i = scan;
+                text_start = i;
+                continue;
+            }
+            tokens.push(plain_text_token(slice_from_work(doc, bytes, origin, base_offset, open_start, content_start)!));
+            text_start = i;
+            continue;
+        }
+
+        -- 5. Inline Math (`$E = mc^2$`).
+        if b == 36u8 and ext.math {
+            if i + 1usize < n and bytes[i + 1usize].* != 36u8 and not is_ascii_space(bytes[i + 1usize].*) {
+                var scan = i + 1usize;
+                var close_pos: ?usize = null;
+                while scan < n {
+                    if bytes[scan].* == 92u8 and scan + 1usize < n {
+                        scan += 2usize;
+                        continue;
+                    }
+                    if bytes[scan].* == 36u8 and not is_ascii_space(bytes[scan - 1usize].*) {
+                        let followed_by_digit = scan + 1usize < n and is_ascii_digit(bytes[scan + 1usize].*);
+                        if not followed_by_digit {
+                            close_pos = scan;
+                            break;
+                        }
+                    }
+                    scan += 1usize;
+                }
+                if close_pos is cp? do {
+                    let msl = slice_from_work(doc, bytes, origin, base_offset, i + 1usize, cp)!;
+                    var mstyle = InlineStyleBits.plain();
+                    mstyle.math = true;
+                    tokens
+                        .push(
+                            InlineToken {
+                                kind: InlineTokenKind.math_inline,
+                                text: msl,
+                                delim_char: 0u8,
+                                delim_count: 0u16,
+                                can_open: false,
+                                can_close: false,
+                                orig_len: 0u16,
+                                style: mstyle,
+                                link: null,
+                                footnote_num: 0u32,
+                            },
+                        );
+                    i = cp + 1usize;
+                    text_start = i;
+                    continue;
+                }
+            }
+            tokens.push(plain_text_token(slice_from_work(doc, bytes, origin, base_offset, i, i + 1usize)!));
+            i += 1usize;
+            text_start = i;
+            continue;
+        }
+
+        -- 6. Angle-bracket autolink (`<https://...>`, `<user@host>`) or smart inline HTML (`<br>`, `<b>`, `<kbd>`, ...).
+        if b == 60u8 {
+            if scan_angle_autolink(bytes, i, n) is (is_email, lo, hi, next)? do {
+                let label_slice = slice_from_work(doc, bytes, origin, base_offset, lo, hi)!;
+                let url_slice = if is_email {
+                    var mb = Vec<u8>.with_capacity(7usize + (hi - lo));
+                    let pre = str_bytes("mailto:");
+                    for k in 0usize..pre.len() {
+                        mb.push(pre[k].*);
+                    }
+                    for k in lo..hi {
+                        mb.push(bytes[k].*);
+                    }
+                    doc.try_intern_bytes(mb.as_slice()).use(alloc_to_markdown_err)!
+                } else {
+                    label_slice
+                }
+                let safe = if ext.sanitize_urls { is_safe_url(str_bytes(doc.slice_str(url_slice))) } else { true }
+                let lid = doc.try_push_link(LinkMeta { url: url_slice, title: TextSlice.empty(), safe: safe }).use(alloc_to_markdown_err)!;
+                var lstyle = InlineStyleBits.plain();
+                lstyle.link = true;
+                tokens
+                    .push(
+                        InlineToken {
+                            kind: InlineTokenKind.text,
+                            text: label_slice,
+                            delim_char: 0u8,
+                            delim_count: 0u16,
+                            can_open: false,
+                            can_close: false,
+                            orig_len: 0u16,
+                            style: lstyle,
+                            link: lid,
+                            footnote_num: 0u32,
+                        },
+                    );
+                i = next;
+                text_start = i;
+                continue;
+            }
+            if ext.smart_inline_html {
+                if scan_smart_inline_html(bytes, i, n) is (is_close, is_br, st, next)? do {
+                    if is_br {
+                        tokens
+                            .push(
+                                InlineToken {
+                                    kind: InlineTokenKind.hard_break,
+                                    text: TextSlice.empty(),
+                                    delim_char: 0u8,
+                                    delim_count: 0u16,
+                                    can_open: false,
+                                    can_close: false,
+                                    orig_len: 0u16,
+                                    style: InlineStyleBits.plain(),
+                                    link: null,
+                                    footnote_num: 0u32,
+                                },
+                            );
+                    } else if st != InlineStyleBits.plain() {
+                        tokens
+                            .push(
+                                InlineToken {
+                                    kind: if is_close { InlineTokenKind.style_off } else { InlineTokenKind.style_on },
+                                    text: TextSlice.empty(),
+                                    delim_char: 0u8,
+                                    delim_count: 0u16,
+                                    can_open: false,
+                                    can_close: false,
+                                    orig_len: 0u16,
+                                    style: st,
+                                    link: null,
+                                    footnote_num: 0u32,
+                                },
+                            );
+                    }
+                    i = next;
+                    text_start = i;
+                    continue;
+                }
+            }
+            tokens.push(plain_text_token(slice_from_work(doc, bytes, origin, base_offset, i, i + 1usize)!));
+            i += 1usize;
+            text_start = i;
+            continue;
+        }
+
+        -- 7. Images `![alt](url "title")` and Links `[text](url)` / `[text][ref]` / `[^fn]`.
+        if (b == 33u8 and i + 1usize < n and bytes[i + 1usize].* == 91u8) or b == 91u8 {
+            let is_image = b == 33u8;
+            let open_br = if is_image { i + 1usize } else { i }
+
+            -- Footnote reference `[^label]`
+            if not is_image and ext.footnotes and open_br + 2usize < n and bytes[open_br + 1usize].* == 94u8 {
+                if find_closing_bracket(bytes, open_br, n) is close_br? do {
+                    var norm = Vec<u8>.new();
+                    normalize_label_into(bytes, open_br + 2usize, close_br, norm.ref).use(alloc_to_markdown_err)!;
+                    if doc.find_footnote_number(norm.as_slice()) is fnum? do {
+                        let fsl = slice_from_work(doc, bytes, origin, base_offset, open_br + 2usize, close_br)!;
+                        var fstyle = InlineStyleBits.plain();
+                        fstyle.superscript = true;
+                        fstyle.link = true;
+                        tokens
+                            .push(
+                                InlineToken {
+                                    kind: InlineTokenKind.footnote_ref,
+                                    text: fsl,
+                                    delim_char: 0u8,
+                                    delim_count: 0u16,
+                                    can_open: false,
+                                    can_close: false,
+                                    orig_len: 0u16,
+                                    style: fstyle,
+                                    link: null,
+                                    footnote_num: fnum,
+                                },
+                            );
+                        i = close_br + 1usize;
+                        text_start = i;
+                        continue;
+                    }
+                }
+            }
+
+            if find_closing_bracket(bytes, open_br, n) is close_br? do {
+                var resolved: ?Tuple<TextSlice, TextSlice, usize> = null;
+                let after_br = close_br + 1usize;
+
+                -- 7a. Inline destination `[label](url "title")`
+                if after_br < n and bytes[after_br].* == 40u8 {
+                    if scan_inline_dest(bytes, after_br, n) is (u_lo, u_hi, t_lo, t_hi, next_p)? do {
+                        var tmp = Vec<u8>.new();
+                        let u_changed = unescape_into(bytes, u_lo, u_hi, tmp.ref).use(alloc_to_markdown_err)!;
+                        let url_sl = if u_changed {
+                            doc.try_intern_bytes(tmp.as_slice()).use(alloc_to_markdown_err)!
+                        } else {
+                            slice_from_work(doc, bytes, origin, base_offset, u_lo, u_hi)!
+                        }
+                        let t_changed = unescape_into(bytes, t_lo, t_hi, tmp.ref).use(alloc_to_markdown_err)!;
+                        let title_sl = if t_changed {
+                            doc.try_intern_bytes(tmp.as_slice()).use(alloc_to_markdown_err)!
+                        } else {
+                            slice_from_work(doc, bytes, origin, base_offset, t_lo, t_hi)!
+                        }
+                        resolved = (url_sl, title_sl, next_p);
+                    }
+                }
+
+                -- 7b. Full reference `[label][ref]` or collapsed `[label][]`
+                if (resolved matches null) and after_br < n and bytes[after_br].* == 91u8 {
+                    if find_closing_bracket(bytes, after_br, n) is ref_close? do {
+                        let rlo = if ref_close == after_br + 1usize { open_br + 1usize } else { after_br + 1usize }
+                        let rhi = if ref_close == after_br + 1usize { close_br } else { ref_close }
+                        var norm = Vec<u8>.new();
+                        normalize_label_into(bytes, rlo, rhi, norm.ref).use(alloc_to_markdown_err)!;
+                        if doc.find_link_ref(norm.as_slice()) is def? do {
+                            resolved = (def.url, def.title, ref_close + 1usize);
+                        }
+                    }
+                }
+
+                -- 7c. Shortcut reference `[label]`
+                if resolved matches null {
+                    var norm = Vec<u8>.new();
+                    normalize_label_into(bytes, open_br + 1usize, close_br, norm.ref).use(alloc_to_markdown_err)!;
+                    if doc.find_link_ref(norm.as_slice()) is def? do {
+                        resolved = (def.url, def.title, after_br);
+                    }
+                }
+
+                if resolved is (url_sl, title_sl, next_p)? do {
+                    let safe = if ext.sanitize_urls { is_safe_url(str_bytes(doc.slice_str(url_sl))) } else { true }
+                    let lid = doc.try_push_link(LinkMeta { url: url_sl, title: title_sl, safe: safe }).use(alloc_to_markdown_err)!;
+                    if is_image {
+                        let alt_sl = slice_from_work(doc, bytes, origin, base_offset, open_br + 1usize, close_br)!;
+                        tokens
+                            .push(
+                                InlineToken {
+                                    kind: InlineTokenKind.image,
+                                    text: alt_sl,
+                                    delim_char: 0u8,
+                                    delim_count: 0u16,
+                                    can_open: false,
+                                    can_close: false,
+                                    orig_len: 0u16,
+                                    style: InlineStyleBits.plain(),
+                                    link: lid,
+                                    footnote_num: 0u32,
+                                },
+                            );
+                    } else {
+                        -- Emit link markers wrapping recursively parsed inner label spans.
+                        tokens
+                            .push(
+                                InlineToken {
+                                    kind: InlineTokenKind.link_start,
+                                    text: TextSlice.from_source(open_br + 1usize, close_br - (open_br + 1usize)),
+                                    delim_char: 0u8,
+                                    delim_count: 0u16,
+                                    can_open: false,
+                                    can_close: false,
+                                    orig_len: 0u16,
+                                    style: InlineStyleBits.plain(),
+                                    link: lid,
+                                    footnote_num: 0u32,
+                                },
+                            );
+                    }
+                    i = next_p;
+                    text_start = i;
+                    continue;
+                }
+            }
+            tokens.push(plain_text_token(slice_from_work(doc, bytes, origin, base_offset, i, i + 1usize)!));
+            i += 1usize;
+            text_start = i;
+            continue;
+        }
+
+        -- 8. Emphasis / Strong / Strikethrough / Highlight Delimiter Runs (`*`, `_`, `~`, `=`).
+        if b == 42u8 or b == 95u8 or (b == 126u8 and ext.strikethrough) or (b == 61u8 and ext.highlight_mark) {
+            let run_start = i;
+            while i < n and bytes[i].* == b {
+                i += 1usize;
+            }
+            let run_len = i - run_start;
+
+            -- Highlight requires `==` (exact length 2); single `=` stays literal text.
+            if b == 61u8 and run_len != 2usize {
+                tokens.push(plain_text_token(slice_from_work(doc, bytes, origin, base_offset, run_start, i)!));
+                text_start = i;
+                continue;
+            }
+
+            -- GFM strikethrough allows `~` or `~~` (not 3+ tildes).
+            if b == 126u8 and run_len > 2usize {
+                tokens.push(plain_text_token(slice_from_work(doc, bytes, origin, base_offset, run_start, i)!));
+                text_start = i;
+                continue;
+            }
+            let before_cp = prev_scalar(bytes, 0usize, run_start);
+            let after_cp = next_scalar(bytes, i, n);
+            let before_ws = is_unicode_whitespace(before_cp);
+            let after_ws = is_unicode_whitespace(after_cp);
+            let before_punct = is_unicode_punct(before_cp);
+            let after_punct = is_unicode_punct(after_cp);
+
+            let left_flank = not after_ws and (not after_punct or before_ws or before_punct);
+            let right_flank = not before_ws and (not before_punct or after_ws or after_punct);
+
+            let can_open = if b == 95u8 { left_flank and (not right_flank or before_punct) } else { left_flank }
+            let can_close = if b == 95u8 { right_flank and (not left_flank or after_punct) } else { right_flank }
+
+            let delim_sl = slice_from_work(doc, bytes, origin, base_offset, run_start, i)!;
+            tokens
+                .push(
+                    InlineToken {
+                        kind: InlineTokenKind.delim,
+                        text: delim_sl,
+                        delim_char: b,
+                        delim_count: run_len.min(65535usize).as(u16),
+                        can_open: can_open,
+                        can_close: can_close,
+                        orig_len: run_len.min(65535usize).as(u16),
+                        style: InlineStyleBits.plain(),
+                        link: null,
+                        footnote_num: 0u32,
+                    },
+                );
+            text_start = i;
+            continue;
+        }
+
+        -- Fallback: emit single literal byte and advance.
+        tokens.push(plain_text_token(slice_from_work(doc, bytes, origin, base_offset, i, i + 1usize)!));
+        i += 1usize;
+        text_start = i;
+    }
+
+    if text_start < n {
+        tokens.push(plain_text_token(slice_from_work(doc, bytes, origin, base_offset, text_start, n)!));
+    }
+
+    -- Resolve emphasis/strong/strikethrough/highlight delimiter runs in O(N) time
+    -- using CommonMark §6.2 opener-bottom tracking to prevent quadratic backtracking!
+    let tlen = tokens.len();
+    var add_styles = Vec<InlineStyleBits>.with_capacity(tlen);
+    var rem_styles = Vec<InlineStyleBits>.with_capacity(tlen);
+    for _ in 0usize..tlen {
+        add_styles.push(InlineStyleBits.plain());
+        rem_styles.push(InlineStyleBits.plain());
+    }
+
+    -- Opener bottom array indexed by `(delim_group * 3 + closer_orig_len % 3)` for O(N) bound.
+    var openers_bottom = Array<usize, 12>.from_repeat(0usize);
+    var ci = 0usize;
+    while ci < tlen {
+        let ct = tokens[ci].*;
+        if ct.kind != InlineTokenKind.delim or not ct.can_close or ct.delim_count == 0u16 {
+            ci += 1usize;
+            continue;
+        }
+        let dch = ct.delim_char;
+        let group: usize = when {
+            dch == 42u8 => 0usize,
+            dch == 95u8 => 1usize,
+            dch == 126u8 => 2usize,
+            else => 3usize,
+        }
+        let bkey = group * 3usize + (ct.orig_len.as(usize) % 3usize);
+        let bottom = openers_bottom[bkey].*;
+        var oi = ci;
+        var matched = false;
+        while oi > bottom {
+            oi -= 1usize;
+            let ot = tokens[oi].*;
+            continue while ot.kind != InlineTokenKind.delim or ot.delim_char != dch or not ot.can_open or ot.delim_count == 0u16;
+
+            -- CommonMark §6.2 Rule of 3 for `*` and `_`:
+            if (dch == 42u8 or dch == 95u8) and (ot.can_close or ct.can_open) {
+                let sum = ot.orig_len.as(usize) + ct.orig_len.as(usize);
+                if (sum % 3usize) == 0usize and ((ot.orig_len.as(usize) % 3usize) != 0usize or (ct.orig_len.as(usize) % 3usize) != 0usize) {
+                    continue;
+                }
+            }
+
+            -- GFM strikethrough requires exact match length (`~` with `~`, `~~` with `~~`).
+            if dch == 126u8 and ot.orig_len != ct.orig_len {
+                continue;
+            }
+
+            let use_cnt: u16 = when {
+                dch == 61u8 => 2u16,
+                dch == 126u8 => ot.delim_count,
+                ot.delim_count >= 2u16 and ct.delim_count >= 2u16 => 2u16,
+                else => 1u16,
+            }
+            tokens[oi].delim_count.* = ot.delim_count - use_cnt;
+            tokens[ci].delim_count.* = ct.delim_count - use_cnt;
+
+            -- Disable unmatched intermediate delimiters between `oi` and `ci`.
+            for mid in (oi + 1usize)..ci {
+                if tokens[mid].kind.* == InlineTokenKind.delim {
+                    tokens[mid].can_open.* = false;
+                }
+            }
+
+            var delta = InlineStyleBits.plain();
+            when {
+                dch == 126u8 => delta.strikethrough = true,
+                dch == 61u8 => delta.highlight = true,
+                use_cnt >= 2u16 => delta.bold = true,
+                else => delta.italic = true,
+            }
+            add_styles[oi].* = merge_style(add_styles[oi].*, delta);
+            rem_styles[ci].* = merge_style(rem_styles[ci].*, delta);
+            matched = true;
+            break;
+        }
+        if not matched {
+            openers_bottom[bkey] = ci;
+            if not ct.can_open {
+                tokens[ci].can_close.* = false;
+            }
+            ci += 1usize;
+        } else if tokens[ci].delim_count.* == 0u16 {
+            ci += 1usize;
+        }
+    }
+
+    -- Flatten resolved token stream into contiguous `doc.inlines` spans with active style stack.
+    var active_style = inherited_style;
+    for ti in 0usize..tlen {
+        let tok = tokens[ti].*;
+        active_style = clear_style(active_style, rem_styles[ti].*);
+
+        tok.kind match {
+            .delim => {
+                -- Emit any leftover unmatched delimiter characters as literal text!
+                if tok.delim_count > 0u16 {
+                    let rem_sl = TextSlice { origin: tok.text.origin, start: tok.text.start, len: tok.delim_count.as(u32) }
+                    push_coalesced_inline(doc, InlineKind.text, active_style, rem_sl, inherited_link)!;
+                }
+            },
+            .text => {
+                let eff_style = merge_style(active_style, tok.style);
+                let eff_link: ?LinkMetaId = tok.link match {
+                    lid? => lid,
+                    null => inherited_link,
+                }
+                push_coalesced_inline(doc, InlineKind.text, eff_style, tok.text, eff_link)!;
+            },
+            .code_span => {
+                let eff_style = merge_style(active_style, tok.style);
+                push_coalesced_inline(doc, InlineKind.code_span, eff_style, tok.text, inherited_link)!;
+            },
+            .math_inline => {
+                let eff_style = merge_style(active_style, tok.style);
+                push_coalesced_inline(doc, InlineKind.math_inline, eff_style, tok.text, inherited_link)!;
+            },
+            .soft_break => {
+                let _ =
+                    doc
+                        .try_push_inline(
+                            InlineSpan { kind: InlineKind.soft_break, style: active_style, text: TextSlice.empty(), link: inherited_link },
+                        )
+                        .use(alloc_to_markdown_err)!;
+            },
+            .hard_break => {
+                let _ =
+                    doc
+                        .try_push_inline(
+                            InlineSpan { kind: InlineKind.hard_break, style: active_style, text: TextSlice.empty(), link: inherited_link },
+                        )
+                        .use(alloc_to_markdown_err)!;
+            },
+            .image => {
+                let lid = tok.link.unwrap();
+                let _ =
+                    doc
+                        .try_push_inline(InlineSpan { kind: InlineKind.image(lid), style: active_style, text: tok.text, link: lid })
+                        .use(alloc_to_markdown_err)!;
+            },
+            .footnote_ref => {
+                let eff_style = merge_style(active_style, tok.style);
+                let _ =
+                    doc
+                        .try_push_inline(InlineSpan { kind: InlineKind.footnote_ref(tok.footnote_num), style: eff_style, text: tok.text, link: null })
+                        .use(alloc_to_markdown_err)!;
+            },
+            .link_start => {
+                let sub_lo = tok.text.start.as(usize);
+                let sub_hi = sub_lo + tok.text.len.as(usize);
+                var link_style = active_style;
+                link_style.link = true;
+                parse_inlines_bytes(doc, sub_bytes(bytes, sub_lo, sub_hi), origin, base_offset + sub_lo, opts, depth + 1usize, link_style, tok.link)!;
+            },
+            .link_end => {},
+            .style_on => {
+                active_style = merge_style(active_style, tok.style);
+            },
+            .style_off => {
+                active_style = clear_style(active_style, tok.style);
+            },
+        }
+        active_style = merge_style(active_style, add_styles[ti].*);
+    }
+}
+
+-- Coalesce adjacent plain `InlineKind.text` spans when their origin & bytes are contiguous
+-- and their `(style, link)` match, reducing downstream shaping & GPU draw primitives.
+fn push_coalesced_inline(
+    doc: *MarkdownDoc<.A = A, .allocator = alloc>,
+    kind: InlineKind,
+    style: InlineStyleBits,
+    text: TextSlice,
+    link: ?LinkMetaId,
+) -> !MarkdownErr void
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    outcomes
+        modify(doc, A.as(Allocator).alloc_state_view(alloc))
+            and read(.heap)
+            and write(.heap)
+            and kill(doc.inlines.buffer())
+            and kill(.heap)
+            and system(),
+{
+    return while text.len == 0u32 and kind == InlineKind.text;
+    let n = doc.inlines.len();
+    if n > 0usize and kind == InlineKind.text {
+        let prev = doc.inlines[n - 1usize].*;
+        if
+            prev.kind == InlineKind.text
+                and prev.style == style
+                and prev.link == link
+                and prev.text.origin == text.origin
+                and prev.text.start + prev.text.len == text.start
+        {
+            doc.inlines[n - 1usize].text.len.* = prev.text.len + text.len;
+            return;
+        }
+    }
+    let _ = doc.try_push_inline(InlineSpan { kind: kind, style: style, text: text, link: link }).use(alloc_to_markdown_err)!;
+}
+
+-- Convenience top-level entry point for default-allocator callers.
+pub fn parse_markdown(input: str, .options: ParseOptions = ParseOptions.default_options()) -> !MarkdownErr MarkdownDoc {
+    let parser = MarkdownParser.new(.options = options);
+    parser.parse(input)
+}
