@@ -1,9 +1,12 @@
 -- CLI coordinates start at one. Resident protocols pass byte offsets
 -- after converting their negotiated position encoding independently.
-use cli.{EXIT_FAIL, EXIT_OK, EXIT_USAGE}
+use arguments.Arguments;
+use cli.{EXIT_FAIL, EXIT_OK, Tree}
+use common.Request;
 use luna_base.str_as_bytes;
-use luna_driver.{DriverCommand, DriverEngine, SemanticRequest, SessionOptions}
+use luna_driver.{DriverCommand, DriverEngine, QueryKind}
 use std.io.Reader;
+use std.mem.AllocErr;
 use std.prelude.*;
 
 struct Location {
@@ -47,137 +50,135 @@ fn location(engine: *DriverEngine<>, pos: Location) -> ?usize {
     luna_driver.query_offset(text.as_str(), pos.line, pos.column)
 }
 
-struct Command {
-    kind: DriverCommand,
-    req: SemanticRequest,
-    opts: SessionOptions,
-    args: Vec<str>,
+fn limits(tree: *Tree, node: usize) -> !AllocErr void {
+    tree.project(node)!;
+    tree.option(node, "max-results", "N", "Limit the number of matches")!;
+    tree.option(node, "max-items", "N", "Alias for --max-results", .key = "max-results")
 }
 
-fn parse(cmd: DriverCommand, args: *Vec<String<>>, shared: SessionOptions) -> &args ?Command {
-    var req = SemanticRequest { path: "." }
-    var opts = shared;
-    if cmd == .outline_cmd {
-        req.filter = "public";
+fn target(tree: *Tree, node: usize, rename: bool) -> !AllocErr void {
+    limits(tree, node)!;
+    tree.positional(node, "target", "NAME|FILE:LINE:COL", "Symbol or source location", .required = true)!;
+    if rename {
+        tree.positional(node, "replacement", "NEW_NAME", "New symbol name", .required = true)!;
+        tree.flag(node, "dry-run", "Preview edits without writing")!;
     }
-    var names = Vec<str>.new();
-    var kind = cmd;
-    var i = 2usize;
-    if cmd matches .query_cmd(_) {
-        kind = args.get_ref(i)?.as_str() match {
-            "symbol" => .query_cmd(.symbol_q),
-            "def" => .query_cmd(.def_q),
-            "refs" => .query_cmd(.refs_q),
-            "impls" or "impl" => .query_cmd(.impls_q),
-            "type" => .query_cmd(.type_q),
-            _ => return null,
-        }
-        i += 1usize;
-    } else if cmd == .rename_cmd {
-        return null while args.get_ref(i)?.as_str() != "rename";
-        i += 1usize;
+    tree.positional(node, "path", "PATH", "Project root")
+}
+
+fn commands(tree: *Tree) -> !AllocErr void {
+    let outline = tree.command("outline", "List declarations", .run_driver(.outline_cmd))!;
+    limits(tree, outline)!;
+    tree.flag(outline, "private", "Include private items")!;
+    tree.positional(outline, "path", "PATH", "Source or package")!;
+
+    let expand = tree.command("expand", "Show expanded declarations", .run_driver(.expand_cmd))!;
+    limits(tree, expand)!;
+    tree.option(expand, "item", "NAME", "Expand one item")!;
+    tree.positional(expand, "path", "PATH", "Source or package")!;
+
+    let query = tree.command("query", "Resolve symbols and types", .group)!;
+    limits(tree, query)!;
+    let names = ["symbol", "def", "refs", "impls", "impl", "type"];
+    let about =
+        [
+            "Find a symbol",
+            "Find a definition",
+            "Find references",
+            "List implementations",
+            "Alias for impls",
+            "Inspect the type",
+        ];
+    let kinds: Array<QueryKind, 6usize> = [.symbol_q, .def_q, .refs_q, .impls_q, .impls_q, .type_q];
+    for i in 0usize..names.as_slice().len() {
+        let action = cli.CliAction.run_driver(.query_cmd(kinds[i].*));
+        let node = tree.command(names[i].*, about[i].*, action, .parent = query)!;
+        target(tree, node, false)!;
     }
-    var literal = false;
-    while i < args.len() {
-        let arg = args.get_ref(i)?.as_str();
-        i += 1usize;
-        if literal or not arg.starts_with("-") {
-            names.push(arg);
-            continue;
-        }
-        arg match {
-            "--" => literal = true,
-            "--dry-run" if cmd == .rename_cmd => req.write = false,
-            "--no-cache" => opts.no_cache = true,
-            "--workspace" => opts.workspace_all = true,
-            "--no-sysroot" => opts.no_sysroot = true,
-            "--list" if cmd == .explain_cmd => names.push("--list"),
-            "-v" or "--verbose" if cmd == .demangle_cmd => req.filter = "verbose",
-            "--private" if cmd == .outline_cmd => req.filter = "private",
-            "--max-results"
-            or "--max-items"
-            or "--sysroot"
-            or "--cache-dir"
-            or "--item"
-            or "--stage"
-            or "--object"
-            or "--lookup"
-            or "--address"
-            or "-p"
-            or "--package" => {
-                let value = args.get_ref(i)?.as_str();
-                i += 1usize;
-                arg match {
-                    "--max-items"
-                    or "--max-results" =>
-                        req.limit = usize.from_str(value)! {
-                            _ => return null,
-                        },
-                    "--sysroot" => req.sysroot = value,
-                    "--cache-dir" => req.cache_dir = value,
-                    "-p" or "--package" => req.member = value,
-                    "--item" if cmd == .expand_cmd => req.entry = value,
-                    "--stage" if cmd == .explain_cmd => req.filter = value,
-                    "--object" if cmd == .symbolize_cmd => req.path = value,
-                    "--lookup" or "--address" if cmd == .symbolize_cmd => {
-                        return null while not req.entry.is_empty();
-                        req.filter = arg;
-                        req.entry = value;
-                    },
-                    _ => return null,
-                }
-            },
-            _ => return null,
-        }
+
+    let edit = tree.command("refactor", "Preview refactorings", .group)!;
+    limits(tree, edit)!;
+    let rename = tree.command("rename", "Rename a symbol", .run_driver(.rename_cmd), .parent = edit)!;
+    target(tree, rename, true)!;
+    tools(tree)
+}
+
+fn tools(tree: *Tree) -> !AllocErr void {
+    let explain = tree.command("explain", "Explain a diagnostic", .run_driver(.explain_cmd))!;
+    limits(tree, explain)!;
+    tree.positional(explain, "code", "CODE", "Diagnostic code")!;
+    tree.flag(explain, "list", "List available diagnostics")!;
+    tree.option(explain, "stage", "NAME", "Filter by compiler stage")!;
+
+    let decode = tree.command("demangle", "Decode compiler symbols", .run_driver(.demangle_cmd))!;
+    limits(tree, decode)!;
+    tree.positional(decode, "symbols", "SYMBOL", "Read from stdin when omitted", .many = true)!;
+    tree.flag(decode, "verbose", "Include symbol details", .short = 'v')!;
+
+    let sym = tree.command("symbolize", "Look up symbols or addresses", .run_driver(.symbolize_cmd))!;
+    limits(tree, sym)!;
+    tree.positional(sym, "binary", "FILE", "Object file")!;
+    tree.positional(sym, "pc", "ADDRESS", "Code address")!;
+    tree.option(sym, "object", "FILE", "Read an object file")!;
+    tree.option(sym, "lookup", "NAME", "Find a symbol")!;
+    tree.option(sym, "address", "ADDRESS", "Decode a code address")
+}
+
+fn parse(args: *Arguments, start: Request) -> &(args, start) ?Request {
+    var plan = start;
+    if args.has("max-results") {
+        plan.req.limit = args.number("max-results")?.as(usize);
     }
-    kind match {
-        .demangle_cmd => {},
+
+    plan.command match {
+        .demangle_cmd => {
+            if args.has("verbose") {
+                plan.req.filter = "verbose";
+            }
+        },
         .explain_cmd => {
-            return null while names.len() != 1usize;
-            req.entry = names.get(0usize)?;
+            return null while args.has("list") == args.has("code");
+            plan.req.entry = args.text("code", .fallback = "--list");
+            plan.req.filter = args.text("stage");
         },
         .query_cmd(_) or .rename_cmd => {
-            let rename = kind == .rename_cmd;
-            let need = if rename { 2usize } else { 1usize }
-            return null while names.len() < need or names.len() > need + 1usize;
-            let target = names.get(0usize)?;
+            let target = args.value("target")?;
             if position(target) is pos? do {
-                req.path = pos.file;
-                req.file = pos.file;
+                plan.req.file = pos.file;
+                plan.req.path = args.text("path", .fallback = pos.file);
             } else {
-                return null while kind matches .query_cmd(.def_q) or .query_cmd(.type_q);
-                req.entry = target;
+                return null while plan.command matches .query_cmd(.def_q) or .query_cmd(.type_q);
+                plan.req.entry = target;
             }
-            if rename {
-                req.replacement = names.get(1usize)?;
+            if args.has("dry-run") {
+                plan.req.write = false;
             }
-            if names.len() > need {
-                req.path = names.get(need)?;
-            }
+            plan.req.replacement = args.text("replacement");
         },
         .symbolize_cmd => {
-            if names.len() == 2usize and req.path == "." and req.entry.is_empty() {
-                req.path = names.get(0usize)?;
-                req.entry = names.get(1usize)?;
-                req.filter = "--address";
+            if args.has("binary") {
+                return null while args.has("object") or args.has("lookup") or args.has("address");
+                plan.req.path = args.value("binary")?;
+                plan.req.entry = args.value("pc")?;
+                plan.req.filter = "--address";
             } else {
-                return null while not names.is_empty() or req.path == "." or req.entry.is_empty();
+                return null while args.has("lookup") == args.has("address");
+                plan.req.path = args.value("object")?;
+                plan.req.entry = args.text("lookup", .fallback = args.text("address"));
+                plan.req.filter = if args.has("lookup") { "--lookup" } else { "--address" }
             }
         },
-        _ => {
-            return null while names.len() > 1usize;
-            if not names.is_empty() {
-                req.path = names.get(0usize)?;
-            }
-        },
+        .outline_cmd => plan.req.filter = if args.has("private") { "private" } else { "public" },
+        .expand_cmd => plan.req.entry = args.text("item"),
+        _ => return null,
     }
-    Command { kind: kind, req: req, opts: opts, args: names }
+    plan
 }
 
-fn decode(engine: *DriverEngine<>, c: *Command) -> i32 {
+fn decode(engine: *DriverEngine<>, c: *Request, args: *Arguments) -> i32 {
     var names = Vec<String<>>.new();
     var input = String<>.new();
-    if c.args.is_empty() {
+    if not args.has("symbols") {
         var stdin = std.io.stdin();
         let _ = stdin.read_to_string(input.ref)! {
             _ => return EXIT_FAIL,
@@ -188,10 +189,11 @@ fn decode(engine: *DriverEngine<>, c: *Command) -> i32 {
             }
         }
     } else {
-        for k in 0usize..c.args.len() {
-            names.push(String<>.from_str(c.args.get(k).unwrap()));
+        for k in 0usize..args.parsed.count("symbols") {
+            names.push(String<>.from_str(args.value("symbols", .index = k).unwrap()));
         }
     }
+
     var out = String<>.new();
     let json = c.opts.format.* == .json and names.len() != 1usize;
     if json {
@@ -211,43 +213,11 @@ fn decode(engine: *DriverEngine<>, c: *Command) -> i32 {
     if json {
         out.push_str("]\n");
     }
+
     print("{}", out.as_str())! {
         _ => return EXIT_FAIL,
     }
     EXIT_OK
-}
-
-fn dispatch(cmd: DriverCommand, args: *Vec<String<>>, engine: *DriverEngine<>) -> i32 {
-    let c? = parse(cmd, args, engine.options.*) else {
-        eprintln("luna: invalid arguments for {}", args.get_ref(1usize).unwrap().as_str())! {
-            _ => return EXIT_USAGE,
-        }
-        return EXIT_USAGE;
-    }
-    engine.options = c.opts;
-    if cmd == .demangle_cmd {
-        return decode(engine, c.ref);
-    }
-    var req = c.req;
-    if not req.file.is_empty() {
-        let pos = position(c.args.get(0usize).unwrap()).unwrap();
-        req.offset = location(engine, pos);
-        if req.offset.is_none() {
-            eprintln("luna: file unavailable or position out of range: {}", pos.file)! {
-                _ => return EXIT_FAIL,
-            }
-            return EXIT_FAIL;
-        }
-    }
-    let result = engine.execute_semantic(c.kind, req)! {
-        e => {
-            eprintln("luna: {} failed ({})", args.get_ref(1usize).unwrap().as_str(), e'tag_name)! {
-                _ => return EXIT_FAIL,
-            }
-            return EXIT_FAIL;
-        },
-    }
-    common.show(result, c.opts)
 }
 
 test rightmost_line_and_column {

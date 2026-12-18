@@ -1,0 +1,241 @@
+use arguments.{Arguments, Outcome}
+use cli.Tree;
+use luna_driver.DriverCommand;
+use std.prelude.*;
+
+fn parse(tree: *Tree, tail: Array<str, N>) -> Outcome where N: usize {
+    var tokens = Vec<String<>>.new();
+    tokens.push(String<>.from_str("luna"));
+    for i in 0usize..N {
+        tokens.push(String<>.from_str(tail[i].*));
+    }
+    arguments.parse(tree, tokens.ref).unwrap()
+}
+
+fn command(tail: Array<str, N>) -> Arguments where N: usize {
+    let tree = Tree.new().unwrap();
+    let .command(input) = parse(tree.ref, tail) else {
+        std.panic.panic("invalid command {}", tail[0usize].*);
+    }
+    input
+}
+
+fn invalid(tail: Array<str, N>) -> bool where N: usize {
+    let tree = Tree.new().unwrap();
+    parse(tree.ref, tail) match {
+        .invalid => true,
+        .command(input) => common.request(input.ref).is_none(),
+        _ => false,
+    }
+}
+
+test cli_subcommand_classification {
+    let tree = Tree.new().unwrap();
+    std.panic.assert(parse(tree.ref, ["--help"]) matches .help(0usize));
+    std.panic.assert(parse(tree.ref, ["--version"]) matches .version);
+    std.panic.assert(command(["check"]).action matches .run_driver(_));
+    std.panic.assert(command(["lsp"]).action matches .run_serve(_));
+    std.panic.assert(parse(tree.ref, ["--bogus"]) matches .invalid);
+}
+
+test shared_options_precede_selectors {
+    let args = command(["dump", "--format", "json", "iir", "a.fl"]);
+    let plan = common.request(args.ref).unwrap();
+    std.panic.assert_eq(plan.opts.format, .json);
+    std.panic.assert_eq(plan.command, DriverCommand.dump_cmd(.iir));
+    std.panic.assert_eq(plan.req.path, "a.fl");
+    let post = command(["dump", "a.fl", "--emit=llvm"]);
+    std.panic.assert_eq(common.request(post.ref).unwrap().command, DriverCommand.dump_cmd(.llvm));
+    let pre = command(["dump", "--emit", "asm", "a.fl"]);
+    std.panic.assert_eq(common.request(pre.ref).unwrap().command, DriverCommand.dump_cmd(.asm));
+    let inputs = command(["dump", "--sysroot", "asm", "-j", "2", "iir", "a.fl"]);
+    let request = common.request(inputs.ref).unwrap();
+    std.panic.assert_eq(request.req.sysroot, "asm");
+    std.panic.assert_eq(request.req.path, "a.fl");
+    std.panic.assert_eq(request.opts.jobs, 2u16);
+    std.panic.assert(invalid(["dump", "hir", "a.fl", "--emit", "asm"]));
+    let inspect = command(["inspect", "--format", "json", "summary", "foo", "a.fl"]);
+    let req = common.request(inspect.ref).unwrap();
+    std.panic.assert_eq(req.command, DriverCommand.inspect_cmd(.verify_insp));
+    std.panic.assert_eq(req.opts.format, .json);
+    let pkg = command(["tree", "--format", "json", "--no-ansi", "--locked", "dir"]);
+    let tree = common.request(pkg.ref).unwrap();
+    std.panic.assert(tree.opts.no_ansi and tree.opts.locked and tree.opts.format == .json);
+}
+
+test shared_flags_preserve_subprocess_arguments {
+    let input =
+        command(
+            [
+                "run",
+                "--format=jsonl",
+                "--no-ansi",
+                "--max-diagnostics",
+                "2",
+                "src.fl",
+                "--",
+                "--format=text",
+            ],
+        );
+    let run = common.request(input.ref).unwrap();
+    std.panic.assert(run.opts.no_ansi and run.opts.format == .jsonl);
+    std.panic.assert_eq(run.opts.max_diagnostics, 2usize);
+    std.panic.assert_eq(run.req.path, "src.fl");
+    std.panic.assert_eq(run.run_args.len(), 1usize);
+    std.panic.assert_eq(run.run_args.get(0usize), "--format=text");
+    let link =
+        command(
+            ["dump", "--link-arg", "--format=text", "--link-arg", "--", "--format", "json", "llvm", "a.fl"],
+        );
+    let plan = common.request(link.ref).unwrap();
+    std.panic.assert_eq(plan.opts.format, .json);
+    std.panic.assert_eq(plan.command, DriverCommand.dump_cmd(.llvm));
+    std.panic.assert_eq(plan.link_args.get(0usize), "--format=text");
+    std.panic.assert_eq(plan.link_args.get(1usize), "--");
+}
+
+test read_only_file_options {
+    let ast = command(["dump", "path.fl", "--emit", "ast"]);
+    let request = common.request(ast.ref).unwrap();
+    std.panic.assert_eq(request.req.path, "path.fl");
+    std.panic.assert(request.command matches .dump_cmd(.ast));
+    let hir = command(["dump", "--emit", "hir", "path.fl"]);
+    std.panic.assert(common.request(hir.ref).unwrap().command matches .dump_cmd(.hir));
+    let list = command(["fmt", "--check", "-l", "a.fl"]);
+    std.panic.assert(common.request(list.ref).unwrap().mode == .list);
+    std.panic.assert(invalid(["fmt", "--emit", "stdout", "-l", "a.fl"]));
+    std.panic.assert(invalid(["dump", "--emit"]));
+    std.panic.assert(invalid(["fmt", "a.fl", "b.fl"]));
+}
+
+test package_cli_options_reject_conflicts_and_duplicates {
+    std.panic.assert(invalid(["init", "--lib", "--umbrella"]));
+    std.panic.assert(invalid(["tree", "-p", "codec", "--workspace"]));
+    std.panic.assert(invalid(["tree", "--depth", "3", "--depth=2"]));
+    let add = command(["add", "../codec", "--alias", "bytes", "--version=^1.2", "--dev"]);
+    let cmd = common.request(add.ref).unwrap();
+    std.panic.assert_eq(cmd.req.package.version, "^1.2");
+    std.panic.assert_eq(cmd.req.package.alias, "bytes");
+    std.panic.assert(cmd.req.package.dev);
+}
+
+test semantic_command_line {
+    let input = command(["check", "--threads=4", "--cache-dir", "cache", "pkg"]);
+    let cmd = common.request(input.ref).unwrap();
+    std.panic.assert_eq(cmd.opts.jobs, 4u16);
+    std.panic.assert_eq(cmd.req.path, "pkg");
+    std.panic.assert(invalid(["comptime", "--entry", "f", "--fuel", "bad", "main.fl"]));
+    let eval = command(["eval", "-1", "--comptime", "--pkg", "abc"]);
+    std.panic.assert_eq(common.request(eval.ref).unwrap().req.expression, "-1");
+}
+
+test inspect_and_codegen_arguments {
+    let input = command(["dump", "iir", "a.fl", "--opt-level=2", "--entry", "emit", "-j", "4"]);
+    let cmd = common.request(input.ref).unwrap();
+    std.panic.assert_eq(cmd.opts.opt_level, 2u8);
+    std.panic.assert_eq(cmd.opts.jobs, 4u16);
+    std.panic.assert_eq(cmd.req.entry, "emit");
+    std.panic.assert(invalid(["dump", "iir", "a.fl", "--opt-level", "4"]));
+    let inspect = command(["inspect", "summary", "choose", "a.fl"]);
+    let parsed = common.request(inspect.ref).unwrap();
+    std.panic.assert_eq(parsed.req.entry, "choose");
+    std.panic.assert_eq(parsed.req.path, "a.fl");
+}
+
+test native_arguments_and_forwarding {
+    let build = command(["build", "p.fl", "--emit=bitcode", "-o", "p.bc", "--release", "--lto=thin"]);
+    let cli = common.request(build.ref).unwrap();
+    std.panic.assert_eq(cli.command, DriverCommand.build_cmd(.thinlto_bitcode));
+    std.panic.assert_eq(cli.req.output, "p.bc");
+    std.panic.assert(cli.opts.opt_level == 2u8 and cli.opts.thin_lto);
+    let execute = command(["run", "a.fl", "-lm", "-L", "libs", "--", "--release", "2"]);
+    let exec = common.request(execute.ref).unwrap();
+    std.panic.assert_eq(exec.link_args.len(), 3usize);
+    std.panic.assert_eq(exec.link_args.get(0usize), "-lm");
+    std.panic.assert_eq(exec.link_args.get(1usize), "-L");
+    std.panic.assert_eq(exec.link_args.get(2usize), "libs");
+    std.panic.assert_eq(exec.run_args.get(0usize), "--release");
+    std.panic.assert_eq(exec.opts.opt_level, 0u8);
+    std.panic.assert(invalid(["build", "a.fl", "--emit", "asm", "--emit", "llvm"]));
+}
+
+test every_command_and_nested_path_has_generated_help {
+    let tree = Tree.new().unwrap();
+    let root = tree.ref.help(0usize).unwrap();
+    std.panic.assert(root.as_str().contains("Usage: luna"));
+    var count = 0usize;
+    for i in 1usize..tree.routes.len() {
+        let row = tree.routes[i];
+        let text = tree.ref.help(i).unwrap();
+        std.panic.assert(text.as_str().contains("--help"));
+        std.panic.assert(text.as_str().contains(row.name.as_str()));
+        if row.parent.* == 0usize and row.action.* != .show_help {
+            count += 1usize;
+            std.panic.assert(root.as_str().contains(row.name.as_str()));
+            let .help(at) = parse(tree.ref, [row.name.as_str(), "--help"]) else { std.panic.panic("help"); }
+            std.panic.assert_eq(at, i);
+        }
+    }
+    std.panic.assert_eq(count, 26usize);
+    let .help(id) = parse(tree.ref, ["query", "def", "--help"]) else { std.panic.panic("nested help"); }
+    let .help(alias) = parse(tree.ref, ["help", "query", "def"]) else { std.panic.panic("help topic"); }
+    std.panic.assert_eq(id, alias);
+    let help = tree.ref.help(id).unwrap();
+    std.panic.assert(help.as_str().contains("Usage: luna query def"));
+    std.panic.assert(help.as_str().contains("--max-results"));
+}
+
+test repeatable_options_survive_subcommand_selection {
+    let input =
+        command(
+            [
+                "--overlay",
+                "x=a",
+                "dump",
+                "--overlay-json=b",
+                "-Ldir",
+                "llvm",
+                "a.fl",
+                "--link-arg",
+                "--help",
+                "--overlay",
+                "z=c",
+                "-lm",
+            ],
+        );
+    let plan = common.request(input.ref).unwrap();
+    std.panic.assert_eq(plan.link_args.len(), 3usize);
+    std.panic.assert_eq(plan.link_args.get(0usize), "-Ldir");
+    std.panic.assert_eq(plan.link_args.get(1usize), "--help");
+    std.panic.assert_eq(plan.link_args.get(2usize), "-lm");
+    std.panic.assert_eq(input.value("overlay", .index = 0usize), "x=a");
+    std.panic.assert_eq(input.value("overlay", .index = 1usize), "b");
+    std.panic.assert_eq(input.value("overlay", .index = 2usize), "z=c");
+    std.panic.assert(input.json.get(1usize).unwrap());
+}
+
+test command_boundaries_preserve_opaque_operands {
+    let input = command(["run", "app.fl", "--link-arg", "--", "--", "", "--", "--help", "-j0"]);
+    let plan = common.request(input.ref).unwrap();
+    std.panic.assert_eq(plan.link_args.get(0usize), "--");
+    std.panic.assert_eq(plan.run_args.len(), 4usize);
+    std.panic.assert_eq(plan.run_args.get(0usize), "");
+    std.panic.assert_eq(plan.run_args.get(1usize), "--");
+    std.panic.assert_eq(plan.run_args.get(2usize), "--help");
+    std.panic.assert_eq(plan.run_args.get(3usize), "-j0");
+
+    std.panic.assert(invalid(["unknown", "check"]));
+    std.panic.assert(invalid(["unknown", "--help"]));
+    std.panic.assert(invalid(["query", "extra", "def", "f.fl:1:1"]));
+    std.panic.assert(invalid(["run", "app.fl", "extra"]));
+    std.panic.assert(invalid(["build", "--no-cache", "--cache-dir", "cache"]));
+}
+
+test compiler_flags_and_linker_operands_in_one_cluster {
+    let input = command(["build", "app.fl", "-gLlibs", "-lm", "-O2"]);
+    let plan = common.request(input.ref).unwrap();
+    std.panic.assert_eq(plan.link_args.len(), 2usize);
+    std.panic.assert_eq(plan.link_args.get(0usize), "-Llibs");
+    std.panic.assert_eq(plan.link_args.get(1usize), "-lm");
+    std.panic.assert(plan.opts.debug == .full and plan.opts.opt_level == 2u8);
+}

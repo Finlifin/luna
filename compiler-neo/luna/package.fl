@@ -8,9 +8,10 @@ pub const PACKAGE = {
     name: "luna",
     version: "0.1.0",
     entry: "src/main.fl",
-    description: "Pure-Flurry self-hosting single-binary compiler CLI, serve daemon, LSP and MCP entrypoint",
+    description: "Single-binary Flurry compiler CLI, JSON-RPC daemon, LSP and MCP servers",
     dependencies: {
         std: { namespace: "lang.flurry" },
+        cli_kit: { path: "../../packages/cli_kit" },
         luna_base: { path: "../base" },
         luna_fmt: { path: "../fmt" },
         luna_driver: { path: "../driver" },

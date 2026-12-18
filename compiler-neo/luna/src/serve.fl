@@ -1,61 +1,31 @@
-{-
-    Stdio must carry protocol bytes exclusively. Parse startup options
-    before constructing the one shared driver for the connection.
--}
-use cli.{EXIT_USAGE, ServeProtocol}
-use luna_driver.{DriverEngine, SessionOptions, serve_stdio}
+-- Protocol stdout belongs exclusively to the selected transport.
+use arguments.Arguments;
+use cli.{ServeProtocol, Tree}
+use luna_driver.{DriverEngine, serve_stdio}
+use std.mem.AllocErr;
 use std.prelude.*;
 
-fn usage() -> i32 {
-    eprintln("usage: luna lsp | luna mcp | luna serve rpc [--sysroot DIR] [--cache-dir DIR] [-j N]")! {
-        _ => return EXIT_USAGE,
+fn commands(tree: *Tree) -> !AllocErr void {
+    let serve = tree.command("serve", "Start a resident compiler session", .group)!;
+    tree.session(serve)!;
+    let rpc = tree.command("rpc", "Serve JSON-RPC over stdio", .run_serve(.rpc_json), .parent = serve)!;
+    let lsp = tree.command("lsp", "Start the language server", .run_serve(.lsp_stdio))!;
+    let mcp = tree.command("mcp", "Start the MCP server", .run_serve(.mcp_stdio))!;
+    let nodes = [rpc, lsp, mcp];
+    for i in 0usize..3usize {
+        let node = nodes[i].*;
+        tree.session(node)!;
+        tree.flag(node, "stdio", "Use standard input and output")!;
+        tree.flag(node, "locked", "Require an up-to-date lock file")!;
+        tree.flag(node, "no-ansi", "Disable terminal colors")!;
     }
-    EXIT_USAGE
 }
 
-fn dispatch(protocol: ServeProtocol, args: *Vec<String<>>) -> i32 {
-    var index = 2usize;
+fn dispatch(protocol: ServeProtocol, args: *Arguments, engine: *DriverEngine<>) -> i32 {
     let mode = protocol match {
         .lsp_stdio => "lsp",
         .mcp_stdio => "mcp",
-        .rpc_json => {
-            let name? = args.get_ref(index) else { return usage(); }
-            return usage() while name.as_str() != "rpc";
-            index += 1usize;
-            "rpc"
-        },
+        .rpc_json => "rpc",
     }
-    var cache = "";
-    var sysroot = "";
-    var opts = SessionOptions.default_options();
-    opts.format = .json;
-    while index < args.len() {
-        let key = args.get_ref(index).unwrap().as_str();
-        index += 1usize;
-        key match {
-            "--stdio" => {},
-            "--no-ansi" => opts.no_ansi = true,
-            "--no-cache" => opts.no_cache = true,
-            "--no-sysroot" => opts.no_sysroot = true,
-            "--locked" => opts.locked = true,
-            "--sysroot" or "--cache-dir" or "-j" or "--jobs" or "--threads" => {
-                let value? = args.get_ref(index) else { return usage(); }
-                index += 1usize;
-                let s = value.as_str();
-                key match {
-                    "--cache-dir" => cache = s,
-                    "--sysroot" => sysroot = s,
-                    _ => {
-                        opts.jobs = u16.from_str(s)! {
-                            _ => return usage(),
-                        }
-                        return usage() while opts.jobs == 0u16;
-                    },
-                }
-            },
-            _ => return usage(),
-        }
-    }
-    var engine = DriverEngine<>.new(opts);
-    serve_stdio(engine.ref, mode, .cache_dir = cache, .sysroot = sysroot)
+    serve_stdio(engine, mode, .cache_dir = args.text("cache-dir"), .sysroot = args.text("sysroot"))
 }

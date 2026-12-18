@@ -1,104 +1,30 @@
-{-
-    Read-only single-file requests. The driver owns the input snapshot and
-    produces the formatted text or diff before a transport writes any bytes.
--}
-use cli.{EXIT_FAIL, EXIT_USAGE}
-use luna_driver.{DriverCommand, DriverEngine, DriverErr, FormatMode}
+-- Formatting remains read-only. The driver owns the source snapshot and diff.
+use arguments.Arguments;
+use cli.Tree;
+use common.Request;
+use std.mem.AllocErr;
 use std.prelude.*;
 
-struct FileArgs {
-    cmd: DriverCommand,
-    mode: FormatMode,
-    path: str,
+fn commands(tree: *Tree) -> !AllocErr void {
+    let fmt = tree.command("fmt", "Format files without writing to disk", .run_driver(.format_cmd))!;
+    tree.shared(fmt)!;
+    tree.positional(fmt, "path", "FILE|DIR", "Source file or directory", .required = true)!;
+    tree.option(fmt, "emit", "MODE", "Emit stdout or check formatting")!;
+    tree.flag(fmt, "check", "Report formatting differences")!;
+    tree.flag(fmt, "files-with-diff", "Only list changed files", .short = 'l')
 }
 
-fn parse_file_args(cmd: DriverCommand, args: *Vec<String<>>) -> &args ?FileArgs {
-    var result = FileArgs { cmd: cmd, mode: .stdout, path: "" }
-    var selected = false;
-    var i = 2usize;
-    while i < args.len() {
-        let arg = args.get_ref(i).unwrap().as_str();
-        i += 1usize;
-        if arg == "--emit" or arg.starts_with("--emit=") {
-            let value = if arg == "--emit" {
-                i += 1usize;
-                args.get_ref(i - 1usize)?.as_str()
-            } else {
-                arg.strip_prefix("--emit=")?
-            }
-            return null while selected;
-            result = emission(result, value)?;
-            selected = true;
-            continue;
-        }
-        if arg == "--check" or arg == "-l" or arg == "--files-with-diff" {
-            return null while cmd != .format_cmd or (selected and result.mode == .stdout);
-            if arg != "--check" or result.mode != .list {
-                result.mode = if arg == "--check" { .check } else { .list }
-            }
-            selected = true;
-            continue;
-        }
-        return null while arg.starts_with("-") or not result.path.is_empty();
-        result.path = arg;
+fn parse(args: *Arguments, request: Request) -> &request ?Request {
+    var plan = request;
+    let check = args.has("check");
+    let list = args.has("files-with-diff");
+    let mode = args.text("emit");
+    return null while mode == "stdout" and (check or list);
+    return null while not (mode matches "" or "stdout" or "check");
+    plan.mode = when {
+        list => .list,
+        check or mode == "check" => .check,
+        else => .stdout,
     }
-    return null while result.path.is_empty();
-    result
-}
-
-fn emission(request: FileArgs, value: str) -> &request ?FileArgs {
-    var result = request;
-    return null while result.cmd != .format_cmd;
-    result.mode = value match {
-        "stdout" => .stdout,
-        "check" => .check,
-        _ => return null,
-    }
-    result
-}
-
-fn failure(path: str, reason: DriverErr) -> i32 {
-    eprintln("luna: {}: {}", path, reason'tag_name)! {
-        _ => return EXIT_FAIL,
-    }
-    EXIT_FAIL
-}
-
-fn dispatch(cmd: DriverCommand, args: *Vec<String<>>, engine: *DriverEngine<>) -> i32 {
-    let request? = parse_file_args(cmd, args) else {
-        eprintln("usage: luna dump [--emit] ast|hir|iir|llvm|asm FILE | luna fmt [--emit stdout|--check|-l] FILE")! {
-            _ => return EXIT_USAGE,
-        }
-        return EXIT_USAGE;
-    }
-    let result = engine.execute_file(request.cmd, request.path, request.mode)! {
-        err => return failure(request.path, err),
-    }
-    common.show_report(result, engine.options.*)
-}
-
-fn arguments(tail: Array<str, N>) -> Vec<String<>> where N: usize {
-    var args = Vec<String<>>.new();
-    args.push(String<>.from_str("luna"));
-    for i in 0usize..N {
-        args.push(String<>.from_str(tail[i].*));
-    }
-    args
-}
-
-test read_only_file_options {
-    let ast = arguments(["dump", "path.fl", "--emit", "ast"]);
-    let request = parse_file_args(DriverCommand.dump_cmd(main.select_dump(ast.ref).unwrap()), ast.ref).unwrap();
-    std.panic.assert_eq(request.path, "path.fl");
-    std.panic.assert(request.cmd matches .dump_cmd(.ast));
-    let hir = arguments(["dump", "--emit", "hir", "path.fl"]);
-    std.panic.assert(parse_file_args(DriverCommand.dump_cmd(main.select_dump(hir.ref).unwrap()), hir.ref).unwrap().cmd matches .dump_cmd(.hir));
-    let list = arguments(["fmt", "--check", "-l", "a.fl"]);
-    std.panic.assert(parse_file_args(.format_cmd, list.ref).unwrap().mode == .list);
-    let conflict = arguments(["fmt", "--emit", "stdout", "-l", "a.fl"]);
-    std.panic.assert(parse_file_args(.format_cmd, conflict.ref).is_none());
-    let missing = arguments(["dump", "--emit"]);
-    std.panic.assert(main.select_dump(missing.ref).is_none());
-    let extra = arguments(["fmt", "a.fl", "b.fl"]);
-    std.panic.assert(parse_file_args(.format_cmd, extra.ref).is_none());
+    plan
 }

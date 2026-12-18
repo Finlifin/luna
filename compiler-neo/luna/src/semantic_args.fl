@@ -1,285 +1,234 @@
-use cli.EXIT_USAGE;
-use file_args.failure;
-use luna_driver.{ArtifactKind, DriverCommand, DriverEngine, SemanticRequest, SessionOptions}
+use arguments.Arguments;
+use cli.Tree;
+use cli_kit.ArgSpec;
+use common.Request;
+use luna_driver.{ArtifactKind, DriverCommand, DumpStage}
+use std.mem.AllocErr;
 use std.prelude.*;
 
-struct CommandLine {
-    req: SemanticRequest,
-    opts: SessionOptions,
-    command: DriverCommand,
-    link_args: Vec<str>,
-    run_args: Vec<str>,
+fn project(tree: *Tree, name: str, about: str, cmd: DriverCommand) -> !AllocErr usize {
+    let node = tree.command(name, about, .run_driver(cmd))!;
+    tree.project(node)!;
+    tree.positional(node, "path", "FILE|DIR", "Input source or package")!;
+    node
 }
 
-fn parse(cmd: DriverCommand, args: *Vec<String<>>, .options: SessionOptions = SessionOptions.default_options()) -> &args ?CommandLine {
-    var req = SemanticRequest { path: "" }
-    var opts = options;
-    let dump = cmd matches .dump_cmd(_);
-    let build = cmd matches .build_cmd(_);
-    let native = build or (cmd matches .run_cmd or .test_cmd or .dump_cmd(.llvm) or .dump_cmd(.asm));
-    var command = cmd;
-    var link_args = Vec<str>.new();
-    var run_args = Vec<str>.new();
-    var i = 2usize;
-    var opt = false;
-    var positional = false;
-    var literal = false;
-    var workers = false;
-    var fuel = false;
-    while i < args.len() {
-        let arg = args.get_ref(i).unwrap().as_str();
-        i += 1usize;
-        if literal and cmd == .run_cmd and positional {
-            run_args.push(arg);
-            continue;
+fn optimize(tree: *Tree, node: usize) -> !AllocErr void {
+    tree.option(node, "opt-level", "LEVEL", "Optimize at level 0, 1, 2 or 3")
+}
+
+fn native(tree: *Tree, node: usize) -> !AllocErr void {
+    tree.flag(node, "release", "Build with optimizations enabled")!;
+    tree.option(node, "optimization", "0..3|s|z", "Set optimization", .short = 'O', .short_only = true)!;
+    tree.flag(node, "thin-lto", "Enable ThinLTO")!;
+    tree.option(node, "lto", "thin", "Select link-time optimization")!;
+    tree.option(node, "debug", "LEVEL", "Emit lines or full debug information")!;
+    tree
+        .schema
+        .add_arg_to(node, ArgSpec.flag("debug-full", .short = 'g', .help = "Emit full debug information"))!;
+    tree.option(node, "linker", "CC", "Select the link driver")!;
+    tree.option(node, "link-arg", "ARG", "Forward an argument to the linker", .many = true)!;
+    tree.option(node, "link-arg", "DIR", "Library path", .short = 'L', .many = true, .short_only = true)!;
+    tree.option(node, "link-arg", "NAME", "Link a library", .short = 'l', .many = true, .short_only = true)
+}
+
+fn entry(tree: *Tree, node: usize) -> !AllocErr void {
+    tree.option(node, "entry", "NAME", "Select the entry point")
+}
+
+fn dump(tree: *Tree) -> !AllocErr void {
+    let parent =
+        tree.command("dump", "Print an intermediate representation", .run_driver(.dump_cmd(.ast)))!;
+    tree.project(parent)!;
+    tree.positional(parent, "path", "FILE", "Input source")!;
+    tree.option(parent, "emit", "STAGE", "Select ast, hir, iir, llvm or asm")!;
+    entry(tree, parent)!;
+    optimize(tree, parent)!;
+    native(tree, parent)!;
+
+    let names = ["ast", "hir", "iir", "llvm", "asm"];
+    let descriptions = ["Syntax tree", "High-level IR", "Instance IR", "LLVM IR", "Target assembly"];
+    for i in 0usize..names.as_slice().len() {
+        let name = names[i].*;
+        let stage = dump_stage(name).unwrap();
+        let action = cli.CliAction.run_driver(.dump_cmd(stage));
+        let child = tree.command(name, descriptions[i].*, action, .parent = parent)!;
+        tree.project(child)!;
+        tree.positional(child, "path", "FILE", "Input source", .required = true)!;
+        entry(tree, child)!;
+        optimize(tree, child)!;
+        if stage matches .llvm or .asm {
+            native(tree, child)!;
         }
-        if not literal and arg.starts_with("-") {
-            if native {
-                if arg == "--release" or (arg.starts_with("-O") and arg.len() == 3usize) {
-                    return null while opt;
-                    opt = true;
-                    opts.opt_level = arg match {
-                        "-O0" => 0u8,
-                        "-O1" => 1u8,
-                        "-O2" or "--release" or "-Os" or "-Oz" => 2u8,
-                        "-O3" => 3u8,
-                        _ => return null,
-                    }
-                    opts.opt_size = if arg == "-Os" { 1u8 } else { (arg == "-Oz").select(2u8, 0u8) }
-                    opts.build_mode = if opts.opt_size > 0u8 { .release_small } else { .release_safe }
-                    continue;
-                }
-                if arg == "--emit" or arg.starts_with("--emit=") {
-                    return null while not build or req.emit_only;
-                    let value = if arg == "--emit" {
-                        i += 1usize;
-                        args.get_ref(i - 1usize)?.as_str()
-                    } else {
-                        arg.slice(7u64, arg.byte_length())?
-                    }
-                    let kind: ArtifactKind = value match {
-                        "object" => .native_object,
-                        "bitcode" => .thinlto_bitcode,
-                        "llvm" => .llvm_ir_text,
-                        "asm" => .target_asm,
-                        _ => return null,
-                    }
-                    command = .build_cmd(kind);
-                    req.emit_only = true;
-                    continue;
-                }
-                if (arg.starts_with("-L") or arg.starts_with("-l")) and arg.len() > 2usize {
-                    link_args.push(arg);
-                    continue;
-                }
-                arg match {
-                    "--thin-lto" or "--lto=thin" => {
-                        opts.thin_lto = true;
-                        continue;
-                    },
-                    "-g" or "--debug=full" => {
-                        opts.debug = .full;
-                        continue;
-                    },
-                    "--debug=lines" => {
-                        opts.debug = .lines;
-                        continue;
-                    },
-                    "-o" or "--output" or "--filter" or "--linker" or "--link-arg" or "-L" or "-l" => {
-                        let value = args.get_ref(i)?.as_str();
-                        return null while value.is_empty();
-                        i += 1usize;
-                        arg match {
-                            "-o" or "--output" => {
-                                return null while not build or not req.output.is_empty();
-                                req.output = value;
-                            },
-                            "--filter" => {
-                                return null while cmd != .test_cmd or not req.filter.is_empty();
-                                req.filter = value;
-                            },
-                            "--linker" => {
-                                return null while not req.linker.is_empty();
-                                req.linker = value;
-                            },
-                            "--link-arg" => link_args.push(value),
-                            _ => {
-                                link_args.push(arg);
-                                link_args.push(value);
-                            },
-                        }
-                        continue;
-                    },
-                    _ => {},
-                }
-            }
-            if arg == "--opt-level" or arg.starts_with("--opt-level=") {
-                return null while opt or not (dump or native);
-                opt = true;
-                let value = if arg == "--opt-level" {
-                    i += 1usize;
-                    args.get_ref(i - 1usize)?.as_str()
-                } else {
-                    arg.slice(12u64, arg.len().as(u64))?
-                }
-                opts.opt_level = u8.from_str(value)! {
-                    _ => return null,
-                }
-                return null while opts.opt_level > 3u8;
-                continue;
-            }
-            if arg.starts_with("--threads=") or arg.starts_with("--jobs=") {
-                return null while workers;
-                let begin = arg.starts_with("--jobs=").select(7u64, 10u64);
-                opts.jobs = u16.from_str(arg.slice(begin, arg.len().as(u64))?)! {
-                    _ => return null,
-                }
-                workers = true;
-                continue;
-            }
-            arg match {
-                "--" => literal = true,
-                "--workspace" => opts.workspace_all = true,
-                "--no-cache" => opts.no_cache = true,
-                "--no-sysroot" => opts.no_sysroot = true,
-                "--comptime" => {
-                    return null while not (cmd matches .eval_cmd(_));
-                },
-                "--jobs" or "--threads" or "-j" or "--sysroot" or "--cache-dir" or "--entry" or "--pkg" or "--fuel" or "--package" or "-p" => {
-                    let value = args.get_ref(i)?.as_str();
-                    i += 1usize;
-                    return null while value.is_empty();
-                    arg match {
-                        "--jobs" or "--threads" or "-j" => {
-                            return null while workers;
-                            opts.jobs = u16.from_str(value)! {
-                                _ => return null,
-                            }
-                            workers = true;
-                        },
-                        "--fuel" => {
-                            return null while fuel or not (cmd matches .eval_cmd(_) or .comptime_cmd);
-                            req.fuel = u64.from_str(value)! {
-                                _ => return null,
-                            }
-                            fuel = true;
-                        },
-                        "--sysroot" => {
-                            return null while not req.sysroot.is_empty();
-                            req.sysroot = value;
-                        },
-                        "--cache-dir" => {
-                            return null while not req.cache_dir.is_empty();
-                            req.cache_dir = value;
-                        },
-                        "--entry" => {
-                            return null while (cmd != .comptime_cmd and not dump and not build and cmd != .run_cmd) or not req.entry.is_empty();
-                            req.entry = value;
-                        },
-                        "--pkg" => {
-                            return null while not (cmd matches .eval_cmd(_)) or not req.path.is_empty();
-                            req.path = value;
-                        },
-                        _ => {
-                            return null while not req.member.is_empty();
-                            req.member = value;
-                        },
-                    }
-                },
-                _ => {
-                    return null while not (cmd matches .eval_cmd(_)) or positional or arg.starts_with("--");
-                    req.expression = arg;
-                    positional = true;
-                },
-            }
-            continue;
+    }
+}
+
+fn inspect(tree: *Tree) -> !AllocErr void {
+    let parent = tree.command("inspect", "Inspect a declaration", .group)!;
+    tree.project(parent)!;
+    let item =
+        tree.command("item", "Inspect an item", .run_driver(.inspect_cmd(.item_insp)), .parent = parent)!;
+    let summary =
+        tree
+            .command(
+                "summary",
+                "Show verification facts",
+                .run_driver(.inspect_cmd(.verify_insp)),
+                .parent = parent,
+            )!;
+    let nodes = [item, summary];
+    for i in 0usize..2usize {
+        let node = nodes[i].*;
+        tree.project(node)!;
+        tree.positional(node, "entry", "NAME", "Declaration to inspect", .required = true)!;
+        tree.positional(node, "path", "FILE", "Input source", .required = true)!;
+    }
+}
+
+fn commands(tree: *Tree) -> !AllocErr void {
+    let _ = project(tree, "check", "Check source files and packages", .check_cmd)!;
+    let build = project(tree, "build", "Build a package or source file", .build_cmd(.native_object))!;
+    entry(tree, build)!;
+    tree.option(build, "output", "FILE", "Write the artifact here", .short = 'o')!;
+    tree.option(build, "emit", "KIND", "Emit object, bitcode, llvm or asm without linking")!;
+
+    let run = project(tree, "run", "Run a program and pass through all arguments after --", .run_cmd)!;
+    entry(tree, run)!;
+    let suite = project(tree, "test", "Run tests", .test_cmd)!;
+    tree.option(suite, "filter", "NAME", "Only run matching tests")!;
+    let nodes = [build, run, suite];
+    for i in 0usize..3usize {
+        optimize(tree, nodes[i].*)!;
+        native(tree, nodes[i].*)!;
+    }
+
+    let ct = tree.command("comptime", "Evaluate a comptime entry", .run_driver(.comptime_cmd))!;
+    tree.project(ct)!;
+    tree.positional(ct, "path", "FILE", "Input source", .required = true)!;
+    entry(tree, ct)!;
+    tree.option(ct, "fuel", "N", "Set the evaluation budget")!;
+
+    let eval = tree.command("eval", "Evaluate an expression", .run_driver(.eval_cmd(.comptime_eval)))!;
+    tree.project(eval)!;
+    tree.positional(eval, "expr", "EXPR", "Expression to evaluate", .required = true)!;
+    tree.option(eval, "expr", "EXPR", "Supply the expression as an option")!;
+    tree.option(eval, "pkg", "DIR", "Select the package context")!;
+    tree.option(eval, "fuel", "N", "Set the evaluation budget")!;
+    tree.flag(eval, "comptime", "Evaluate at compile time")!;
+    dump(tree)!;
+    inspect(tree)
+}
+
+fn dump_stage(name: str) -> ?DumpStage {
+    name match {
+        "ast" => .ast,
+        "hir" => .hir,
+        "iir" => .iir,
+        "llvm" => .llvm,
+        "asm" => .asm,
+        _ => null,
+    }
+}
+
+fn artifact(value: str) -> ?ArtifactKind {
+    value match {
+        "object" => .native_object,
+        "bitcode" => .thinlto_bitcode,
+        "llvm" => .llvm_ir_text,
+        "asm" => .target_asm,
+        _ => null,
+    }
+}
+
+fn codegen(args: *Arguments, plan: *Request) -> bool {
+    let count =
+        args.parsed.count("optimization") + args.parsed.count("opt-level") + args.parsed.count("release");
+    return false while count > 1usize;
+    if args.has("opt-level") {
+        let level? = args.number("opt-level") else { return false; }
+        return false while level > 3u64;
+        plan.opts.opt_level = level.as(u8);
+    }
+    if args.has("optimization") or args.has("release") {
+        let level = args.text("optimization", .fallback = "2");
+        plan.opts.opt_level = level match {
+            "0" => 0u8,
+            "1" => 1u8,
+            "2" or "s" or "z" => 2u8,
+            "3" => 3u8,
+            _ => return false,
         }
-        return null while positional or arg.is_empty();
-        cmd match {
-            .eval_cmd(_) => req.expression = arg,
-            .inspect_cmd(_) => {
-                command = arg match {
-                    "summary" => .inspect_cmd(.verify_insp),
-                    "item" => .inspect_cmd(.item_insp),
-                    _ => return null,
-                }
-                req.entry = args.get_ref(i)?.as_str();
-                i += 1usize;
-                req.path = args.get_ref(i)?.as_str();
-                i += 1usize;
+        plan.opts.opt_size = if level == "s" { 1u8 } else { (level == "z").select(2u8, 0u8) }
+        plan.opts.build_mode = if plan.opts.opt_size.* > 0u8 { .release_small } else { .release_safe }
+    }
+
+    return false while args.has("lto") and args.text("lto") != "thin";
+    plan.opts.thin_lto = args.has("thin-lto") or args.has("lto");
+    plan.opts.debug = args.text("debug") match {
+        "lines" => .lines,
+        "full" => .full,
+        "" => if args.has("debug-full") { .full } else { .none },
+        _ => return false,
+    }
+    true
+}
+
+fn linker(args: *Arguments) -> &args ?Vec<str> {
+    var links = Vec<str>.new();
+    for i in 0usize..args.links.len() {
+        let value = args.value("link-arg", .index = i)?;
+        args.links.get(i)? match {
+            .argument => {},
+            .library => links.push("-l"),
+            .directory => links.push("-L"),
+            .joined(at) => {
+                links.push(args.attached[at].as_str());
+                continue;
             },
-            _ => req.path = arg,
         }
-        positional = true;
+        links.push(value);
     }
-    return null while (opts.no_cache and not req.cache_dir.is_empty()) or (opts.no_sysroot and not req.sysroot.is_empty());
-    return null while (workers and opts.jobs == 0u16) or opts.jobs > 128u16;
-    return null while not positional and cmd != .check_cmd and not native;
-    return null while req.emit_only and (not link_args.is_empty() or not req.linker.is_empty());
-    return null while req.emit_only and opts.thin_lto and command == .build_cmd(.native_object);
-    if cmd == .comptime_cmd and req.entry.is_empty() {
-        req.entry = "main";
-    }
-    if (cmd == .check_cmd or native) and req.path.is_empty() {
-        req.path = ".";
-    }
-    CommandLine { req: req, opts: opts, command: command, link_args: link_args, run_args: run_args }
+    links
 }
 
-fn dispatch_semantic(cmd: DriverCommand, args: *Vec<String<>>, engine: *DriverEngine<>) -> i32 {
-    let cli? = parse(cmd, args, .options = engine.options.*) else {
-        eprintln("luna: invalid arguments for {} (try luna --help)", args.get_ref(1usize).unwrap().as_str())! {
-            _ => return EXIT_USAGE,
-        }
-        return EXIT_USAGE;
+fn parse(args: *Arguments, start: Request) -> &(args, start) ?Request {
+    var plan = start;
+    plan.req.entry = args.text("entry");
+    plan.req.filter = args.text("filter");
+    plan.req.output = args.text("output");
+    plan.req.linker = args.text("linker");
+    if args.has("fuel") {
+        plan.req.fuel = args.number("fuel")?;
     }
-    let opts = cli.opts;
-    engine.options = opts;
-    var request = cli.req;
-    request.link_args = cli.link_args.as_slice();
-    request.run_args = cli.run_args.as_slice();
-    let result = engine.execute_semantic(cli.command, request)! {
-        err => return failure(cli.req.path, err),
+
+    plan.command match {
+        .comptime_cmd if plan.req.entry.is_empty() => plan.req.entry = "main",
+        .eval_cmd(_) => {
+            plan.req.path = args.text("pkg");
+            plan.req.expression = args.value("expr")?;
+        },
+        .build_cmd(_) if args.has("emit") => {
+            plan.command = .build_cmd(artifact(args.text("emit"))?);
+            plan.req.emit_only = true;
+        },
+        .dump_cmd(_) => {
+            if args.value("emit") is stage? do {
+                return null while args.parsed.depth() != 2usize;
+                plan.command = .dump_cmd(dump_stage(stage)?);
+            }
+            return null while not args.has("path");
+        },
+        _ => {},
     }
-    common.show_report(result, opts)
-}
 
-test semantic_command_line {
-    let input = file_args.arguments(["check", "--threads=4", "--cache-dir", "cache", "pkg"]);
-    let cmd = parse(.check_cmd, input.ref).unwrap();
-    std.panic.assert_eq(cmd.opts.jobs, 4u16);
-    std.panic.assert_eq(cmd.req.path, "pkg");
-    let bad = file_args.arguments(["comptime", "--entry", "f", "--fuel", "bad", "main.fl"]);
-    std.panic.assert(parse(.comptime_cmd, bad.ref).is_none());
-    let eval_args = file_args.arguments(["eval", "-1", "--comptime", "--pkg", "abc"]);
-    std.panic.assert_eq(parse(.eval_cmd(.comptime_eval), eval_args.ref).unwrap().req.expression, "-1");
-}
-
-test inspect_and_codegen_arguments {
-    let input = file_args.arguments(["dump", "iir", "a.fl", "--opt-level=2", "--entry", "emit", "-j", "4"]);
-    let cmd = parse(.dump_cmd(main.select_dump(input.ref).unwrap()), input.ref).unwrap();
-    std.panic.assert_eq(cmd.opts.opt_level, 2u8);
-    std.panic.assert_eq(cmd.opts.jobs, 4u16);
-    std.panic.assert_eq(cmd.req.entry, "emit");
-    let bad = file_args.arguments(["dump", "iir", "a.fl", "--opt-level", "4"]);
-    std.panic.assert(parse(.dump_cmd(main.select_dump(bad.ref).unwrap()), bad.ref).is_none());
-    let inspect = file_args.arguments(["inspect", "summary", "choose", "a.fl"]);
-    let parsed = parse(.inspect_cmd(.verify_insp), inspect.ref).unwrap();
-    std.panic.assert_eq(parsed.req.entry, "choose");
-    std.panic.assert_eq(parsed.req.path, "a.fl");
-}
-
-test native_arguments_and_forwarding {
-    let build = file_args.arguments(["build", "p.fl", "--emit=bitcode", "-o", "p.bc", "--release", "--lto=thin"]);
-    let cli = parse(.build_cmd(.native_object), build.ref).unwrap();
-    std.panic.assert_eq(cli.command, DriverCommand.build_cmd(.thinlto_bitcode));
-    std.panic.assert_eq(cli.req.output, "p.bc");
-    std.panic.assert(cli.opts.opt_level == 2u8 and cli.opts.thin_lto);
-    let execute = file_args.arguments(["run", "a.fl", "-lm", "-L", "libs", "--", "--release", "2"]);
-    let exec = parse(.run_cmd, execute.ref).unwrap();
-    std.panic.assert_eq(exec.link_args.len(), 3usize);
-    std.panic.assert_eq(exec.run_args.get(0usize), "--release");
-    std.panic.assert_eq(exec.opts.opt_level, 0u8);
-    let bad = file_args.arguments(["build", "a.fl", "--emit", "asm", "--emit", "llvm"]);
-    std.panic.assert(parse(.build_cmd(.native_object), bad.ref).is_none());
+    return null while not codegen(args, plan.ref);
+    plan.link_args = linker(args)?;
+    if plan.req.emit_only {
+        return null while not plan.link_args.is_empty() or not plan.req.linker.is_empty();
+        return null while plan.opts.thin_lto and plan.command == .build_cmd(.native_object);
+    }
+    for i in 0usize..args.tail.len() {
+        plan.run_args.push(args.tail[i].as_str());
+    }
+    plan
 }

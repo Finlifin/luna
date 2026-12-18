@@ -1,0 +1,243 @@
+{-
+    cli_kit owns matching and validation. Its public getters return owned
+    strings grouped by argument id. Keep them alive while the driver borrows
+    request fields, and retain spelling order for the linker and overlays.
+-}
+use cli.{CliAction, Tree}
+use cli_kit.{ArgvList, ParsedMatches, parse_argv}
+use std.mem.AllocErr;
+use std.prelude.*;
+
+enum LinkForm {
+    argument,
+    library,
+    directory,
+    joined(usize),
+}
+
+derive Copy, Clone for LinkForm;
+
+struct Value {
+    key: String<>,
+    binding: String<>,
+    items: Vec<String<>>,
+}
+
+struct Input {
+    argv: ArgvList<> = ArgvList<>.new(),
+    tail: Vec<String<>> = Vec<String<>>.new(),
+    attached: Vec<String<>> = Vec<String<>>.new(),
+    links: Vec<LinkForm> = Vec<LinkForm>.new(),
+    json: Vec<bool> = Vec<bool>.new(),
+    node: usize = 0usize,
+    stray_prefix: bool = false,
+}
+
+impl Input {
+    -- Track only the source information ParsedMatches does not expose.
+    -- A value consumed by a preceding option is opaque, even if it is
+    -- spelled "--", "--help" or the name of another subcommand.
+    fn option(*self, tree: *Tree, token: str) -> bool {
+        if token.starts_with("--") {
+            let (key, _) = token.split_once("=").unwrap_or((token, ""));
+            for i in 0usize..tree.fields.len() {
+                let field = tree.fields[i];
+                continue while field.node.* != self.node.* or field.long.as_str() != key;
+                field.key.as_str() match {
+                    "link-arg" => self.links.push(.argument),
+                    "overlay" => self.json.push(key == "--overlay-json"),
+                    _ => {},
+                }
+                return key == token;
+            }
+            return false;
+        }
+
+        -- In a short cluster the first value-taking option owns the suffix.
+        -- For example, in -gLlib only -Llib goes to the linker.
+        for pos in 1usize..token.len() {
+            let byte = token.byte(pos.as(u64));
+            for i in 0usize..tree.fields.len() {
+                let field = tree.fields[i];
+                continue while field.node.* != self.node.*;
+                let ch? = field.short.* else { continue; }
+                continue while byte != ch.as(u8);
+                let separate = pos + 1usize == token.len();
+                if field.key.as_str() == "link-arg" {
+                    if separate {
+                        self.links.push(if ch == 'L' { .directory } else { .library });
+                    } else {
+                        let suffix = token.slice(pos.as(u64), token.byte_length()).unwrap();
+                        self.attached.push(std.fmt.format("-{}", suffix));
+                        self.links.push(.joined(self.attached.len() - 1usize));
+                    }
+                }
+                return separate;
+            }
+        }
+        false
+    }
+
+    fn collect(tree: *Tree, args: *Vec<String<>>) -> !AllocErr Self {
+        var input = Self {}
+        var operand = false;
+        var literal = false;
+        var forward = false;
+        var positional = false;
+
+        for i in 1usize..args.len() {
+            let token = args[i].as_str();
+            if forward {
+                input.tail.push(String<>.from_str(token));
+                continue;
+            }
+            if literal or operand {
+                operand = false;
+                input.argv.push(token)!;
+                continue;
+            }
+
+            let action = tree.routes[input.node].action.*;
+            if token matches "--help" or "-h" {
+                input.argv.push(token)!;
+                break;
+            }
+            if token == "--" {
+                literal = true;
+                forward = action == .run_driver(.run_cmd);
+            } else if token.starts_with("-") and token != "-" {
+                if action == .run_driver(.eval_cmd(.comptime_eval)) and negative(token) {
+                    input.argv.push("--expr")!;
+                } else {
+                    operand = input.ref.option(tree, token);
+                }
+            } else if tree.schema.find_subcommand(input.node, token) is child? do {
+                -- cli_kit only exposes the active level's positionals.
+                -- A word before a child must not silently disappear.
+                input.stray_prefix = input.stray_prefix or positional;
+                input.node = child;
+            } else {
+                positional = true;
+                input.stray_prefix = input.stray_prefix or action == .group;
+            }
+            input.argv.push(token)!;
+        }
+        input
+    }
+}
+
+fn negative(text: str) -> bool {
+    let ch? = text.byte(1u64) else { return false; }
+    ch >= 48u8 and ch <= 57u8
+}
+
+struct Arguments {
+    action: CliAction,
+    name: String<>,
+    values: Vec<Value> = Vec<Value>.new(),
+    parsed: ParsedMatches<>,
+    tail: Vec<String<>>,
+    attached: Vec<String<>> = Vec<String<>>.new(),
+    links: Vec<LinkForm>,
+    json: Vec<bool>,
+}
+
+impl Arguments {
+    fn has(*self, key: str) -> bool = self.parsed.count(key) > 0usize;
+
+    fn number(*self, key: str) -> ?u64 {
+        self.parsed.get_u64(key)! {
+            _ => return null,
+        }
+    }
+
+    fn value(*self, key: str, .index: usize = 0usize) -> &self ?str {
+        var at = index;
+        for i in 0usize..self.values.len() {
+            let record = self.values[i];
+            continue while record.key.as_str() != key;
+            if at < record.items.len() {
+                return record.items[at].as_str();
+            }
+            at -= record.items.len();
+        }
+        null
+    }
+
+    fn text(*self, key: str, .fallback: str = "") -> &(self, fallback) str {
+        self.value(key).unwrap_or(fallback)
+    }
+
+    fn loaded(*self, binding: str) -> bool {
+        for i in 0usize..self.values.len() {
+            return true while self.values[i].binding.as_str() == binding;
+        }
+        false
+    }
+
+    fn collect_values(*self, tree: *Tree) -> !AllocErr bool {
+        for i in 0usize..tree.fields.len() {
+            let field = tree.fields[i];
+            let binding = field.binding.as_str();
+            continue while self.parsed.count(binding) == 0usize or self.loaded(binding);
+            let items = self.parsed.get_many(binding)!;
+            for j in 0usize..items.len() {
+                return false while items[j].is_empty();
+            }
+            self
+                .values
+                .push(
+                    Value {
+                        key: String<>.from_str(field.key.as_str()),
+                        binding: String<>.from_str(binding),
+                        items: items,
+                    },
+                );
+        }
+        true
+    }
+}
+
+enum Outcome {
+    help(usize),
+    version,
+    command(Arguments),
+    invalid,
+}
+
+fn parse(tree: *Tree, args: *Vec<String<>>) -> !AllocErr Outcome {
+    return .help(0usize) while args.len() <= 1usize;
+    let input = Input.collect(tree, args)!;
+    return .invalid while input.stray_prefix;
+    let matched = parse_argv(tree.schema, input.argv.ref)! {
+        .HelpRequested => return .help(input.node),
+        .VersionRequested => return .version,
+        _ => return .invalid,
+    }
+    let id = matched.active_node_idx();
+    let route = tree.routes[id];
+    return .invalid while id == 0usize or matched.active_positionals_len() > route.capacity.*;
+
+    if route.action.* == .show_help {
+        let path = matched.get_many("topic")!;
+        var topic = 0usize;
+        for i in 0usize..path.len() {
+            let child? = tree.schema.find_subcommand(topic, path[i].as_str()) else { return .invalid; }
+            topic = child;
+        }
+        return .help(topic);
+    }
+
+    let command = if route.parent.* == 0usize { id } else { route.parent.* }
+    var result = Arguments {
+        action: route.action.*,
+        name: String<>.from_str(tree.routes[command].name.as_str()),
+        parsed: matched,
+        tail: input.tail,
+        attached: input.attached,
+        links: input.links,
+        json: input.json,
+    }
+    return .invalid while not result.ref.collect_values(tree)!;
+    .command(result)
+}

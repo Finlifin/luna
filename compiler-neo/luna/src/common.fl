@@ -2,7 +2,9 @@
     CLI-only decoding. The resident transports consume the same in-memory
     source snapshots and diagnostic records without reparsing terminal text.
 -}
+use arguments.Arguments;
 use cli.EXIT_FAIL;
+use luna_driver.{DriverCommand, SemanticRequest}
 use luna_driver.{DriverEngine, DriverResponse, Json, OutputFormat, SessionOptions, json_quote}
 use std.io.Reader;
 use std.prelude.*;
@@ -59,58 +61,73 @@ fn output_format(name: str) -> ?OutputFormat {
     }
 }
 
-struct Shared {
-    options: SessionOptions,
-    args: Vec<String<>>,
+fn overlays(args: *Arguments, engine: *DriverEngine<>) -> bool {
+    for i in 0usize..args.json.len() {
+        let flag = if args.json.get(i).unwrap() { "--overlay-json" } else { "--overlay" }
+        let value? = args.value("overlay", .index = i) else { return false; }
+        return false while not apply_overlay(engine, flag, value);
+    }
+    true
 }
 
-fn shared(args: *Vec<String<>>, engine: *DriverEngine<>) -> ?Shared {
-    var opts = engine.options.*;
-    var result = Vec<String<>>.new();
-    var i = 0usize;
-    var passthrough = false;
-    while i < args.len() {
-        let flag = args[i].as_str();
-        i += 1usize;
-        passthrough = passthrough or flag == "--";
-        if not passthrough and i > 2usize {
-            -- A linker argument is opaque even if it spells a shared
-            -- option or the command-line separator itself.
-            if flag == "--link-arg" {
-                result.push(String<>.from_str(flag));
-                result.push(String<>.from_str(args.get_ref(i)?.as_str()));
-                i += 1usize;
-                continue;
-            }
-            let (key, inline_value) = flag.split_once("=").unwrap_or((flag, ""));
-            if flag == "--no-ansi" {
-                opts.no_ansi = true;
-                continue;
-            }
-            if flag == "--locked" {
-                opts.locked = true;
-                continue;
-            }
-            if key matches "--overlay" or "--overlay-json" or "--format" or "--max-diagnostics" {
-                var value = inline_value;
-                if key == flag {
-                    value = args.get_ref(i)?.as_str();
-                    i += 1usize;
-                }
-                return null while value.is_empty();
-                key match {
-                    "--format" => opts.format = output_format(value)?,
-                    "--max-diagnostics" => opts.max_diagnostics = usize.from_str(value).ok()?,
-                    _ => {
-                        return null while not apply_overlay(engine, key, value);
-                    },
-                }
-                continue;
-            }
-        }
-        result.push(String<>.from_str(flag));
+fn options(args: *Arguments) -> ?SessionOptions {
+    var opts = SessionOptions.default_options();
+    if args.action.* matches .run_driver(.pkg_op_cmd(.metadata_view)) or .run_serve(_) {
+        opts.format = .json;
     }
-    Shared { options: opts, args: result }
+    if args.value("format") is name? do {
+        opts.format = output_format(name)?;
+    }
+    if args.has("max-diagnostics") {
+        opts.max_diagnostics = args.number("max-diagnostics")?.as(usize);
+    }
+
+    if args.has("threads") {
+        let workers = args.number("threads")?;
+        return null while workers == 0u64 or workers > 128u64;
+        opts.jobs = workers.as(u16);
+    }
+    opts.no_ansi = args.has("no-ansi");
+    opts.locked = args.has("locked");
+    opts.no_cache = args.has("no-cache");
+    opts.no_sysroot = args.has("no-sysroot");
+    opts.workspace_all = args.has("workspace");
+    return null while opts.no_cache and args.has("cache-dir");
+    return null while opts.no_sysroot and args.has("sysroot");
+    opts
+}
+
+struct Request {
+    command: DriverCommand,
+    opts: SessionOptions,
+    req: SemanticRequest,
+    mode: luna_driver.FormatMode = .stdout,
+    link_args: Vec<str> = Vec<str>.new(),
+    run_args: Vec<str> = Vec<str>.new(),
+}
+
+fn request(args: *Arguments) -> &args ?Request {
+    let .run_driver(cmd) = args.action.* else { return null; }
+    let req = SemanticRequest {
+        path: args.text("path", .fallback = "."),
+        sysroot: args.text("sysroot"),
+        cache_dir: args.text("cache-dir"),
+        member: args.text("package"),
+    }
+    let start = Request { command: cmd, opts: options(args)?, req: req }
+    cmd match {
+        .format_cmd => file_args.parse(args, start),
+        .pkg_op_cmd(kind) => pkg_args.parse(args, start, kind),
+        .check_cmd
+        or .build_cmd(_)
+        or .run_cmd
+        or .test_cmd
+        or .comptime_cmd
+        or .inspect_cmd(_)
+        or .eval_cmd(_)
+        or .dump_cmd(_) => semantic_args.parse(args, start),
+        _ => query_args.parse(args, start),
+    }
 }
 
 fn diagnostic(result: *DriverResponse<>, i: usize, concise: bool) -> String<> {
@@ -122,7 +139,9 @@ fn diagnostic(result: *DriverResponse<>, i: usize, concise: bool) -> String<> {
     }
     let code = diag.code.number.*;
     if concise {
-        return std.fmt.format("{}:{}:{}: E{}: {}", path, line + 1usize, col + 1usize, code, diag.message.as_str());
+        return std
+            .fmt
+            .format("{}:{}:{}: E{}: {}", path, line + 1usize, col + 1usize, code, diag.message.as_str());
     }
     var out = String<>.from_str("{\"code\":\"E");
     std.fmt.format_into(out.ref, "{}\",\"path\":", code);
@@ -151,8 +170,9 @@ fn diagnostic(result: *DriverResponse<>, i: usize, concise: bool) -> String<> {
     out
 }
 
-fn show(result: DriverResponse<>, opts: SessionOptions) -> i32 {
-    if result.diagnostics.is_empty() {
+fn show(result: DriverResponse<>, opts: SessionOptions, .payload_envelope: bool = false) -> i32 {
+    let structured = payload_envelope and (opts.format matches .json or .jsonl);
+    if result.diagnostics.is_empty() and not structured {
         print("{}", result.payload.as_str())! {
             _ => return EXIT_FAIL,
         }
@@ -169,6 +189,7 @@ fn show_report(result: DriverResponse<>, opts: SessionOptions) -> i32 {
     if structured and opts.format == .json {
         out.push_str("{\"diagnostics\":[");
     }
+
     for i in 0usize..count {
         if structured {
             if i != 0usize and opts.format == .json {
@@ -187,10 +208,17 @@ fn show_report(result: DriverResponse<>, opts: SessionOptions) -> i32 {
             continue;
         }
         let diag = result.diagnostics.get_ref(i).unwrap();
-        luna_base.render_diag_to_writer(diag, result.ref.sources, stderr.ref, .color = if opts.no_ansi { .never } else { .auto })! {
+        luna_base
+            .render_diag_to_writer(
+                diag,
+                result.ref.sources,
+                stderr.ref,
+                .color = if opts.no_ansi { .never } else { .auto },
+            )! {
             _ => return EXIT_FAIL,
         }
     }
+
     let payload = result.payload.as_str();
     if structured {
         if opts.format == .json {
@@ -198,7 +226,14 @@ fn show_report(result: DriverResponse<>, opts: SessionOptions) -> i32 {
         } else {
             out.push_char('{');
         }
-        std.fmt.format_into(out.ref, "\"exit_code\":{},\"diagnostic_count\":{},\"output\":", result.exit_code, result.diagnostics.len());
+        std
+            .fmt
+            .format_into(
+                out.ref,
+                "\"exit_code\":{},\"diagnostic_count\":{},\"output\":",
+                result.exit_code,
+                result.diagnostics.len(),
+            );
         json_quote(out.ref, payload);
         out.push_str("}\n");
     } else {
@@ -208,21 +243,4 @@ fn show_report(result: DriverResponse<>, opts: SessionOptions) -> i32 {
         _ => return EXIT_FAIL,
     }
     result.exit_code
-}
-
-test shared_flags_preserve_subprocess_arguments {
-    let input = file_args.arguments(["run", "--format=jsonl", "--no-ansi", "--max-diagnostics", "2", "src.fl", "--", "--format=text"]);
-    var engine = DriverEngine<>.new(SessionOptions.default_options());
-    let state = shared(input.ref, engine.ref).unwrap();
-    std.panic.assert(state.options.no_ansi and state.options.format == .jsonl);
-    std.panic.assert_eq(state.options.max_diagnostics, 2usize);
-    std.panic.assert_eq(state.args.len(), 5usize);
-    std.panic.assert_eq(state.args.get_ref(4usize).unwrap().as_str(), "--format=text");
-    let link = file_args.arguments(["dump", "--link-arg", "--format=text", "--link-arg", "--", "--format", "json", "llvm", "a.fl"]);
-    let shared_link = shared(link.ref, engine.ref).unwrap();
-    std.panic.assert_eq(shared_link.options.format, .json);
-    std.panic.assert_eq(main.select_dump(shared_link.ref.args), .llvm);
-    let cli = semantic_args.parse(.dump_cmd(.llvm), shared_link.ref.args).unwrap();
-    std.panic.assert_eq(cli.link_args.get(0usize), "--format=text");
-    std.panic.assert_eq(cli.link_args.get(1usize), "--");
 }

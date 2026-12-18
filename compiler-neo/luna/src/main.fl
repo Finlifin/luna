@@ -1,170 +1,105 @@
-{-
-    `luna` — 纯 Flurry 自举编译器单二进制入口（薄协议适配层，全部语义与构建由 `luna_driver` 统一承载）。
--}
-use cli.{CliAction, EXIT_FAIL, EXIT_OK, EXIT_USAGE, LUNA_VERSION, classify_top_command, help_text}
-use luna_driver.{DriverCommand, DriverEngine, DumpStage, SessionOptions}
+-- Single-binary compiler entry. The driver owns all semantic operations.
+use arguments.Arguments;
+use cli.{EXIT_FAIL, EXIT_OK, EXIT_USAGE, LUNA_VERSION, Tree}
+use common.Request;
+use luna_driver.{DriverEngine, DriverErr, DriverResponse}
 use std.prelude.*;
+use tests;
 
 fn emit_out(msg: str) -> i32 {
-    println("{}", msg)! {
+    print("{}", msg)! {
         _ => return EXIT_FAIL,
     }
     EXIT_OK
 }
 
-fn emit_err(msg: str, code: i32) -> i32 {
-    -- Best-effort stderr reporting before returning the caller's exit status.
-    eprintln("{}", msg)! {
-        _ => return code,
+fn usage() -> i32 {
+    eprintln("luna: invalid arguments (try luna --help)")! {
+        _ => return EXIT_USAGE,
     }
-    code
+    EXIT_USAGE
 }
 
 pub fn main() -> i32 {
     let args = std.env.args()! {
-        _ => return emit_err("luna: failed to read process arguments", EXIT_USAGE),
+        _ => return usage(),
     }
-    if args.len() <= 1usize {
-        return emit_out(help_text());
+    let tree = Tree.new()! {
+        _ => return EXIT_FAIL,
     }
-    let first? = args.get_ref(1usize) else { return EXIT_USAGE; }
-    let action = classify_top_command(first.as_str());
-    action match {
-        .show_help => emit_out(help_text()),
-        .show_version => emit_out(LUNA_VERSION),
-        .run_driver(cmd) => dispatch(cmd, args.ref),
-        .run_serve(protocol) => serve.dispatch(protocol, args.ref),
-        .usage_error => {
-            eprintln("luna: unknown command `{}` (try `luna --help`)", first.as_str())! {
-                _ => return EXIT_USAGE,
+    let result = arguments.parse(tree.ref, args.ref)! {
+        _ => return EXIT_FAIL,
+    }
+    result match {
+        .help(node) => {
+            let text = tree.ref.help(node)! {
+                _ => return EXIT_FAIL,
             }
-            EXIT_USAGE
+            emit_out(text.as_str())
+        },
+        .version => emit_out(std.fmt.format("{}\n", LUNA_VERSION).as_str()),
+        .command(input) => dispatch(input.ref),
+        .invalid => usage(),
+    }
+}
+
+fn dispatch(args: *Arguments) -> i32 {
+    if args.action.* is .run_serve(protocol) do {
+        let opts? = common.options(args) else { return usage(); }
+        return usage() while opts.format != .json or not args.json.is_empty();
+        var server = DriverEngine<>.new(opts);
+        return serve.dispatch(protocol, args, server.ref);
+    }
+
+    let plan? = common.request(args) else { return usage(); }
+    var engine = DriverEngine<>.new(plan.opts);
+    return usage() while not common.overlays(args, engine.ref);
+    if plan.command == .demangle_cmd {
+        return query_args.decode(engine.ref, plan.ref, args);
+    }
+
+    let result = execute(args, plan.ref, engine.ref)! {
+        err => {
+            eprintln("luna: {}: {}", plan.req.path, err'tag_name)! {
+                _ => return EXIT_FAIL,
+            }
+            return EXIT_FAIL;
         },
     }
-}
 
-test cli_subcommand_classification {
-    std.panic.assert_eq(classify_top_command("--help"), CliAction.show_help);
-    std.panic.assert_eq(classify_top_command("--version"), CliAction.show_version);
-    std.panic.assert(classify_top_command("check") matches .run_driver(_));
-    std.panic.assert(classify_top_command("lsp") matches .run_serve(_));
-    std.panic.assert_eq(classify_top_command("--bogus"), CliAction.usage_error);
-}
-
-fn dump_stage(name: str) -> ?DumpStage {
-    name match {
-        "ast" => .ast,
-        "hir" => .hir,
-        "iir" => .iir,
-        "llvm" => .llvm,
-        "asm" => .asm,
-        _ => null,
-    }
-}
-
--- Remove exactly one stage selector so that both front ends see the
--- same positional path. Do not consume values passed through to tools.
-fn select_dump(args: *Vec<String<>>) -> ?DumpStage {
-    var stage: ?DumpStage = null;
-    var saw_path = false;
-    var i = 2usize;
-    while i < args.len() {
-        let arg = args.get_ref(i)?.as_str();
-        break while arg == "--";
-        if arg == "--emit" or arg.starts_with("--emit=") {
-            return null while stage.is_some();
-            if arg == "--emit" {
-                let _ = args.remove(i)?;
-                stage = dump_stage(args.get_ref(i)?.as_str())?;
-            } else {
-                stage = dump_stage(arg.strip_prefix("--emit=")?)?;
-            }
-            let _ = args.remove(i)?;
-            continue;
+    let package = plan.command matches .pkg_op_cmd(_);
+    if package and result.exit_code != 0i32 and not (plan.opts.format matches .json or .jsonl) {
+        eprint("{}", result.payload.as_str())! {
+            _ => return EXIT_FAIL,
         }
-        if not saw_path and stage.is_none() and not arg.starts_with("-") {
-            if dump_stage(arg) is positional? do {
-                stage = positional;
-                let _ = args.remove(i)?;
-                continue;
-            }
-            saw_path = true;
-        }
-        i += arg match {
-            "--jobs"
-            or "--threads"
-            or "-j"
-            or "--sysroot"
-            or "--cache-dir"
-            or "--entry"
-            or "--opt-level"
-            or "--package"
-            or "-p"
-            or "--linker"
-            or "--link-arg"
-            or "-L"
-            or "-l" => 2usize,
-            _ => 1usize,
-        }
+        return result.exit_code;
     }
-    stage.unwrap_or(.ast)
+    let envelope =
+        plan.command
+            matches .check_cmd
+            or .build_cmd(_)
+            or .run_cmd
+            or .comptime_cmd
+            or .test_cmd
+            or .format_cmd
+            or .inspect_cmd(_)
+            or .dump_cmd(_)
+            or .eval_cmd(_);
+    common.show(result, plan.opts, .payload_envelope = envelope)
 }
 
-fn dispatch(cmd: DriverCommand, args: *Vec<String<>>) -> i32 {
-    var opts = SessionOptions.default_options();
-    if cmd == .pkg_op_cmd(.metadata_view) {
-        opts.format = .json;
+fn execute(args: *Arguments, plan: *Request, engine: *DriverEngine<>) -> !DriverErr DriverResponse<> {
+    var req = plan.req.*;
+    let cmd = plan.command.*;
+    if cmd matches .format_cmd or .dump_cmd(.ast) or .dump_cmd(.hir) {
+        return engine.execute_file(cmd, req.path, plan.mode.*);
     }
-    var engine = DriverEngine<>.new(opts);
-    let shared? = common.shared(args, engine.ref) else { return EXIT_USAGE; }
-    engine.options = shared.options;
-    let tail = shared.ref.args;
-    var command = cmd;
-    if cmd matches .dump_cmd(_) {
-        let stage? = select_dump(tail) else { return EXIT_USAGE; }
-        command = .dump_cmd(stage);
+    if not req.file.is_empty() {
+        let pos = query_args.position(args.text("target")).unwrap();
+        req.offset = query_args.location(engine, pos);
+        return error DriverErr.IoFailed while req.offset.is_none();
     }
-    command match {
-        .format_cmd or .dump_cmd(.ast) or .dump_cmd(.hir) => file_args.dispatch(command, tail, engine.ref),
-        .check_cmd
-        or .build_cmd(_)
-        or .run_cmd
-        or .test_cmd
-        or .comptime_cmd
-        or .inspect_cmd(_)
-        or .eval_cmd(_)
-        or .dump_cmd(_) => semantic_args.dispatch_semantic(command, tail, engine.ref),
-        .pkg_op_cmd(kind) => pkg_args.dispatch(kind, tail, engine.ref),
-        _ => query_args.dispatch(command, tail, engine.ref),
-    }
-}
-
-test shared_options_precede_selectors {
-    var engine = DriverEngine<>.new(SessionOptions.default_options());
-    let input = file_args.arguments(["dump", "--format", "json", "iir", "a.fl"]);
-    let shared = common.shared(input.ref, engine.ref).unwrap();
-    std.panic.assert_eq(shared.options.format, .json);
-    std.panic.assert_eq(select_dump(shared.ref.args), .iir);
-    std.panic.assert_eq(shared.args.get_ref(2usize).unwrap().as_str(), "a.fl");
-    let post = file_args.arguments(["dump", "a.fl", "--emit=llvm"]);
-    std.panic.assert_eq(select_dump(post.ref), .llvm);
-    let pre = file_args.arguments(["dump", "--emit", "asm", "a.fl"]);
-    std.panic.assert_eq(select_dump(pre.ref), .asm);
-    let with_options = file_args.arguments(["dump", "--sysroot", "asm", "-j", "2", "iir", "a.fl"]);
-    std.panic.assert_eq(select_dump(with_options.ref), .iir);
-    let request = semantic_args.parse(.dump_cmd(.iir), with_options.ref).unwrap();
-    std.panic.assert_eq(request.req.sysroot, "asm");
-    std.panic.assert_eq(request.req.path, "a.fl");
-    std.panic.assert_eq(request.opts.jobs, 2u16);
-    let conflict = file_args.arguments(["dump", "hir", "a.fl", "--emit", "asm"]);
-    std.panic.assert(select_dump(conflict.ref).is_none());
-    let inspect = file_args.arguments(["inspect", "--format", "json", "summary", "foo", "a.fl"]);
-    let parsed = common.shared(inspect.ref, engine.ref).unwrap();
-    let req = semantic_args.parse(.inspect_cmd(.item_insp), parsed.ref.args, .options = parsed.options).unwrap();
-    std.panic.assert_eq(req.command, DriverCommand.inspect_cmd(.verify_insp));
-    std.panic.assert_eq(req.opts.format, .json);
-    let pkg = file_args.arguments(["tree", "--format", "json", "--no-ansi", "--locked", "dir"]);
-    let tree = common.shared(pkg.ref, engine.ref).unwrap();
-    let request = pkg_args.parse(.tree_view, tree.ref.args, .options = tree.options).unwrap();
-    std.panic.assert(request.opts.no_ansi and request.opts.locked and request.opts.format == .json);
+    req.link_args = plan.link_args.as_slice();
+    req.run_args = plan.run_args.as_slice();
+    engine.execute_semantic(cmd, req)
 }

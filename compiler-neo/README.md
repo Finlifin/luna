@@ -72,6 +72,10 @@ Layer 4 — 统一请求引擎与单二进制入口
 
 ## 工程、查询和编辑器
 
+命令树和选项由 [cli_kit](../packages/cli_kit/) 统一解析。运行 `luna --help` 查看全部命令，
+用 `luna build --help` 或 `luna query --help` 查看对应选项。运行程序时，
+`luna run main.fl -- --help` 会把分隔符后的 `--help` 交给程序，并返回程序的退出码。
+
 在仓库根目录运行以下示例。`new` 创建新目录，`init` 初始化现有目录。
 包命令读取磁盘上的清单，支持本地路径、工作区成员和 sysroot 依赖。
 `add` 修改可直接编辑的清单对象。`lock --check` 和 `--locked` 在依赖漂移时报告差异并返回失败。
@@ -353,7 +357,6 @@ cmp "$D/s1check_j1.out" "$D/s1check_j4.out"
 - [0374](../issues/0374-branch-cleanup/README.md) 和 [0375](../issues/0375-loop-match-temporary/README.md)
   分别记录条件取出错误限定值载荷和循环分支内临时字符串清理时的原生崩溃。
 - 冷缓存首次检查 `source_map` 依赖可能触发 [issues/0356-source-map-cold-cache-view-diagnostics.md](../issues/0356-source-map-cold-cache-view-diagnostics.md)（同缓存二次运行或先 build `compiler-neo/luna` 可绕过）。
-- 当前 `packages/fast_num` 与 `packages/cli_kit` 在本机 Stage-0 基线上有既有检查失败，`driver` 与 `luna` 暂未在 `package.fl` 中挂接 `json_kit_neo` 与 `cli_kit`，待上游修复后再接入。
 - [0376](../issues/0376-raw-string-const/README.md) 记录 Stage-0 格式化原始字符串常量时丢失分号的问题。
 - [0377](../issues/0377-consuming-loop-exit/README.md) 记录嵌套向量消费循环提前退出时的清理崩溃。
 - [0379](../issues/0379-cold-release-effect.md) 记录冷缓存 release 构建中随缓存状态变化的 E7301。

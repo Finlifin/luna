@@ -1,19 +1,19 @@
 {-
-    `luna.cli` — 单二进制命令行参数契约与退出码规范（严格对齐 Stage-0 `luna`）。
-
-    退出码契约：
-    - `0`：正常成功（含 `--help`/`--version`）
-    - `1`：编译/测试/检查/格式化差异失败
-    - `2`：参数错误 / 未知子命令（错误写入 stderr）
-    - `run`：原样透传子进程退出码
+    The same command tree drives option validation, dispatch and help.
+    Numeric node handles come from CommandSpec.add_subcommand. A parent
+    carries the top-level name used by the diagnostic renderer.
 -}
-use luna_driver.{ArtifactKind, DriverCommand, DumpStage, EvalMode, InspectKind, PkgOpKind, QueryKind}
+use cli_kit.{ArgSpec, CommandSpec, render_help_string}
+use luna_driver.DriverCommand;
+use std.mem.AllocErr;
 use std.prelude.*;
 
 pub const LUNA_VERSION: str = "luna 0.1.0 (self-hosting architecture)";
 
 pub const EXIT_OK: i32 = 0i32;
+
 pub const EXIT_FAIL: i32 = 1i32;
+
 pub const EXIT_USAGE: i32 = 2i32;
 
 pub enum ServeProtocol {
@@ -26,48 +26,170 @@ derive Clone, Copy, Eq, Debug for ServeProtocol;
 
 pub enum CliAction {
     show_help,
-    show_version,
     run_driver(DriverCommand),
     run_serve(ServeProtocol),
-    usage_error,
+    group,
 }
 
 derive Clone, Copy, Eq, Debug for CliAction;
 
-pub pure fn classify_top_command(arg: str) -> CliAction {
-    arg match {
-        "-h" or "--help" or "help" => CliAction.show_help,
-        "-V" or "--version" => CliAction.show_version,
-        "check" => CliAction.run_driver(DriverCommand.check_cmd),
-        "build" => CliAction.run_driver(DriverCommand.build_cmd(ArtifactKind.native_object)),
-        "run" => CliAction.run_driver(DriverCommand.run_cmd),
-        "test" => CliAction.run_driver(DriverCommand.test_cmd),
-        "comptime" => CliAction.run_driver(DriverCommand.comptime_cmd),
-        "dump" => CliAction.run_driver(DriverCommand.dump_cmd(DumpStage.ast)),
-        "fmt" => CliAction.run_driver(DriverCommand.format_cmd),
-        "outline" => CliAction.run_driver(DriverCommand.outline_cmd),
-        "query" => CliAction.run_driver(DriverCommand.query_cmd(QueryKind.symbol_q)),
-        "inspect" => CliAction.run_driver(DriverCommand.inspect_cmd(InspectKind.item_insp)),
-        "expand" => CliAction.run_driver(DriverCommand.expand_cmd),
-        "eval" => CliAction.run_driver(DriverCommand.eval_cmd(EvalMode.comptime_eval)),
-        "refactor" => CliAction.run_driver(DriverCommand.rename_cmd),
-        "explain" => CliAction.run_driver(DriverCommand.explain_cmd),
-        "init" => CliAction.run_driver(DriverCommand.pkg_op_cmd(PkgOpKind.init_pkg)),
-        "new" => CliAction.run_driver(DriverCommand.pkg_op_cmd(PkgOpKind.new_pkg)),
-        "add" => CliAction.run_driver(DriverCommand.pkg_op_cmd(PkgOpKind.add_dep)),
-        "tree" => CliAction.run_driver(DriverCommand.pkg_op_cmd(PkgOpKind.tree_view)),
-        "lock" => CliAction.run_driver(DriverCommand.pkg_op_cmd(PkgOpKind.lock_file)),
-        "metadata" => CliAction.run_driver(DriverCommand.pkg_op_cmd(PkgOpKind.metadata_view)),
-        "clean" => CliAction.run_driver(DriverCommand.pkg_op_cmd(PkgOpKind.clean_cache)),
-        "demangle" => CliAction.run_driver(DriverCommand.demangle_cmd),
-        "symbolize" => CliAction.run_driver(DriverCommand.symbolize_cmd),
-        "serve" => CliAction.run_serve(ServeProtocol.rpc_json),
-        "lsp" => CliAction.run_serve(ServeProtocol.lsp_stdio),
-        "mcp" => CliAction.run_serve(ServeProtocol.mcp_stdio),
-        _ => CliAction.usage_error,
-    }
+struct Route {
+    action: CliAction,
+    parent: usize,
+    name: String<>,
+    capacity: usize = 0usize,
 }
 
-pub pure fn help_text() -> str {
-    "luna — Pure-Flurry self-hosting compiler\n\nUsage: luna <command> [options]\n  luna check [FILE|DIR] [--workspace] [-p MEMBER] [--cache-dir DIR]\n  luna comptime FILE [--entry NAME] [--fuel N]\n  luna eval EXPR [--pkg DIR] [--comptime] [--fuel N]\n  luna inspect item NAME FILE\n  luna inspect summary NAME FILE [--cache-dir DIR]\n  luna build [FILE|DIR] [-o OUTPUT] [--emit object|bitcode|llvm|asm]\n  luna run [FILE|DIR] [-- ARG...]\n  luna test [FILE|DIR] [--filter NAME]\n  Native options: --release, -O0..3, -Os, -Oz, --lto=thin, -g, --debug=lines, --linker CC, -L DIR, -l NAME, --link-arg ARG\n  luna dump [--emit] ast|hir|iir|llvm|asm FILE [--entry NAME] [--opt-level 0..3]\n  Shared options: --format text|json|jsonl|concise, --no-ansi, --max-diagnostics N\n  --overlay FILE=SOURCE, --overlay-json PATH, --locked, --sysroot DIR, --no-sysroot, --no-cache, -j N, --threads N\n  luna fmt [--emit stdout|--check|-l] FILE|DIR (read-only)\n  luna new|init [DIR] [--bin|--lib|--umbrella]\n  luna tree|metadata|lock [DIR] [--locked]\n  luna lsp | luna mcp | luna serve rpc [--cache-dir DIR]\n\nCommands:\n  check, build, run, test, comptime, dump, fmt\n  init, new, add, tree, lock, metadata, clean\n  outline, query, inspect, expand, eval, refactor, explain\n  demangle, symbolize, serve, lsp, mcp, help\n"
+struct Field {
+    key: String<>,
+    binding: String<>,
+    node: usize,
+    long: String<>,
+    short: ?char,
+}
+
+struct Tree {
+    schema: CommandSpec<>,
+    routes: Vec<Route> = Vec<Route>.new(),
+    fields: Vec<Field> = Vec<Field>.new(),
+}
+
+impl Tree {
+    fn new() -> !AllocErr Self {
+        let schema =
+            CommandSpec<>.new("luna", .version = "0.1.0", .about = "Pure-Flurry self-hosting compiler")!;
+        var tree = Self { schema: schema }
+        tree.routes.push(Route { action: .group, parent: 0usize, name: String<>.from_str("luna") });
+        tree.ref.shared(0usize)!;
+        tree.ref.session(0usize)!;
+
+        semantic_args.commands(tree.ref)!;
+        file_args.commands(tree.ref)!;
+        pkg_args.commands(tree.ref)!;
+        query_args.commands(tree.ref)!;
+        serve.commands(tree.ref)!;
+
+        let help = tree.ref.command("help", "Show help for a command", .show_help)!;
+        tree.ref.positional(help, "topic", "COMMAND", "Command path", .many = true)!;
+        tree
+    }
+
+    fn command(
+        *self,
+        name: str,
+        about: str,
+        action: CliAction,
+        .parent: usize = 0usize,
+    ) -> !AllocErr usize {
+        let group = action == .group;
+        let node =
+            self
+                .schema
+                .add_subcommand(name, .about = about, .parent_idx = parent, .subcommand_required = group)!;
+        self.routes.push(Route { action: action, parent: parent, name: String<>.from_str(name) });
+        node
+    }
+
+    fn flag(*self, node: usize, name: str, help: str, .short: ?char = null) -> !AllocErr void {
+        self.schema.add_arg_to(node, ArgSpec.flag(name, .short = short, .long = name, .help = help))
+    }
+
+    fn argument(*self, node: usize, key: str, arg: ArgSpec) -> !AllocErr void {
+        self.schema.add_arg_to(node, arg)!;
+        let d = arg.descriptor();
+        let long = if d.long_name is name? do { std.fmt.format("--{}", name) } else { String<>.new() }
+        self
+            .fields
+            .push(
+                Field {
+                    key: String<>.from_str(key),
+                    binding: String<>.from_str(arg.id()),
+                    node: node,
+                    long: long,
+                    short: d.short_name,
+                },
+            );
+    }
+
+    fn option(
+        *self,
+        node: usize,
+        name: str,
+        label: str,
+        help: str,
+        .short: ?char = null,
+        .key: ?str = null,
+        .many: bool = false,
+        .short_only: bool = false,
+    ) -> !AllocErr void {
+        -- ParsedMatches chooses the innermost binding. Give repeatable
+        -- options a per-node id so a child cannot hide earlier values.
+        let id = key.unwrap_or(name);
+        let binding = if many { std.fmt.format("{}@{}", id, node) } else { String<>.from_str(id) }
+        let long: ?str = if short_only { null } else { name }
+        let arg =
+            ArgSpec
+                .option(
+                    binding.as_str(),
+                    .short = short,
+                    .long = long,
+                    .value_name = label,
+                    .multiple = many,
+                    .help = help,
+                );
+        self.argument(node, id, arg)
+    }
+
+    fn positional(
+        *self,
+        node: usize,
+        key: str,
+        label: str,
+        help: str,
+        .required: bool = false,
+        .many: bool = false,
+    ) -> !AllocErr void {
+        let index = self.routes[node].capacity.*;
+        let arg =
+            ArgSpec
+                .positional(
+                    key,
+                    index,
+                    .value_name = label,
+                    .required = required,
+                    .multiple = many,
+                    .help = help,
+                );
+        self.argument(node, key, arg)!;
+        self.routes[node].capacity.* = if many { usize.MAX } else { index + 1usize }
+    }
+
+    fn shared(*self, node: usize) -> !AllocErr void {
+        self.option(node, "format", "MODE", "Diagnostics in text, concise, json or jsonl")!;
+        self.flag(node, "no-ansi", "Disable terminal colors")!;
+        self.option(node, "max-diagnostics", "N", "Limit the number of diagnostics")!;
+        self.option(node, "overlay", "FILE=SOURCE", "Replace a source file in memory", .many = true)!;
+        self.option(node, "overlay-json", "PATH", "Read overlays as JSON", .key = "overlay", .many = true)!;
+        self.flag(node, "locked", "Require an up-to-date lock file")
+    }
+
+    fn session(*self, node: usize) -> !AllocErr void {
+        self.option(node, "sysroot", "DIR", "Select the standard library")!;
+        self.flag(node, "no-sysroot", "Disable the standard library")!;
+        self.option(node, "cache-dir", "DIR", "Set the compilation cache directory")!;
+        self.flag(node, "no-cache", "Disable the compilation cache")!;
+        self.option(node, "threads", "N", "Use 1 to 128 workers", .short = 'j')!;
+        self.option(node, "jobs", "N", "Alias for --threads", .key = "threads")
+    }
+
+    fn project(*self, node: usize) -> !AllocErr void {
+        self.shared(node)!;
+        self.session(node)!;
+        self.option(node, "package", "MEMBER", "Select a workspace member", .short = 'p')!;
+        self.flag(node, "workspace", "Select all workspace members")
+    }
+
+    fn help(*self, node: usize) -> !AllocErr String<> {
+        render_help_string(self.schema, .node_idx = node)
+    }
 }
