@@ -211,31 +211,62 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         args
     }
 
-    fn trait_member(*self, t: TypeRef, name: SymId) -> !ElabErr ?DeclId {
+    -- Receiver-directed inference supplies possible instances only. Every
+    -- complete argument vector, including those obtained from caller facts,
+    -- still goes through the same transactional selection as a qualifier.
+    fn method_instances(*self, iface: DeclId, t: TypeRef) -> !ElabErr Vec<Vec<TypeRef>> {
+        if self.trait_arguments(iface, t, null)! is defaults? do {
+            var direct = Vec<Vec<TypeRef>>.new();
+            direct.push(defaults);
+            return direct;
+        }
+        let u = self.unit.*;
+        luna_resolution.member_instances(self.pt.*, t, iface, u.overlay, u.inf, u.ptc) match {
+            .found(instances) => instances,
+            .failed(.budget_exceeded) => error ElabErr.BudgetExhausted,
+            .failed(.blocked { ... }) => error ElabErr.UnresolvedMandatoryObligation,
+            .failed(.ambiguous { ... }) => error ElabErr.Ambiguous,
+            .failed(_) => error ElabErr.InvalidCall,
+        }
+    }
+
+    fn trait_layer(*self, t: TypeRef, name: SymId, staged: bool, chosen: *Vec<TypeRef>) -> !ElabErr ?DeclId {
         var selected: ?DeclId = null;
         var concrete: ?DeclId = null;
         let boundary = fc.decls.first_local().as(usize);
         for i in 0usize..boundary + fc.decls.len() {
             let iface = DeclId.new(i.as(u32)).unwrap();
             continue while self.method_id(iface, name).is_none() or not self.visible_trait(iface);
-            if self.phase() == .runtime_phase {
-                if fc.decls.source(iface) is row? do {
-                    continue while row.owner.modifiers.is_comptime;
-                }
-            }
-            let args? = self.trait_arguments(iface, t, null)! else { continue; }
-            let record? = self.trial_method(t, iface, args.as_slice(), false)! else { continue; }
+            let comptime_source = if fc.decls.source(iface) is row? do { row.owner.modifiers.is_comptime } else { false }
+            continue while comptime_source != staged;
+            let instances = self.method_instances(iface, t)!;
+            for j in 0usize..instances.len() {
+                let args = instances.get_ref(j).unwrap().as_slice();
+                let record? = self.trial_method(t, iface, args, false)! else { continue; }
 
-            -- The ordinary interface and its registered comptime counterpart
-            -- can resolve to exactly the same trait. Keep the shared query
-            -- for coherence but count the selected declaration only once.
-            return error ElabErr.Ambiguous while concrete.is_some() and concrete != record.trait_decl;
-            if selected.is_none() or iface != record.trait_decl {
-                selected = iface;
+                -- Two heads can produce one interface instance. Different
+                -- arguments of the same trait remain distinct sources.
+                if concrete.is_some() {
+                    return error ElabErr.Ambiguous while concrete != record.trait_decl or chosen.as_slice() != args;
+                } else {
+                    chosen.extend_from_slice(args);
+                }
+                if selected.is_none() or iface != record.trait_decl {
+                    selected = iface;
+                }
+                concrete = record.trait_decl;
             }
-            concrete = record.trait_decl;
         }
         selected
+    }
+
+    fn trait_member(*self, t: TypeRef, name: SymId, chosen: *Vec<TypeRef>) -> !ElabErr ?DeclId {
+        if self.phase() == .comptime_phase {
+            if self.trait_layer(t, name, true, chosen)! is iface? do {
+                return iface;
+            }
+        }
+        self.trait_layer(t, name, false, chosen)
     }
 
     fn commit_method(*self, n: HirNode, t: TypeRef, name: SymId, receiver: ?ExprId, iface: DeclId, arguments: Slice<TypeRef>) -> !ElabErr Invocation {
@@ -443,9 +474,9 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                 return Invocation { callee: method, receiver: receiver, by_ref: true, subject: t }
             }
         }
-        let iface? = self.trait_member(t, name)! else { return null; }
-        let defaults? = self.trait_arguments(iface, t, null)! else { return null; }
-        self.commit_method(n, t, name, receiver, iface, defaults.as_slice())!
+        var inferred = Vec<TypeRef>.new();
+        let iface? = self.trait_member(t, name, inferred.ref)! else { return null; }
+        self.commit_method(n, t, name, receiver, iface, inferred.as_slice())!
     }
 
     -- Lookup has chosen an unambiguous subject. Never reload a pointee
@@ -542,4 +573,33 @@ test a_type_parameter_dispatches_on_its_value_domain {
     std.panic.assert(expr_tests.contains(body.ref, RawOp.CALL));
     let item = "struct S {} impl S { pure comptime fn measured() -> usize { 3usize } } comptime fn f() -> usize { S.measured() }";
     let _ = expr_tests.program(item, code.ref).unwrap();
+}
+
+test unqualified_generic_methods_retain_the_receivers_complete_instance {
+    var code = 0u16;
+    let assumed = "trait Source where T { fn read(self) -> T; } fn sample(x:S, y:R) -> bool where S :- Source<bool>, R :- Source<u32> { x.read() }";
+    let body = expr_tests.program(assumed, code.ref).unwrap();
+    std.panic.assert_eq(body.witnesses_slice().len(), 1usize);
+    std.panic.assert(body.witnesses_slice()[0usize].kind.* matches .caller_assumption(_));
+    let wrong = "trait Source where T { fn read(self) -> T; } fn sample(x:S, y:R) -> u32 where S :- Source<bool>, R :- Source<u32> { x.read() }";
+    std.panic.assert(expr_tests.program(wrong, code.ref) matches error ElabErr.TypeMismatch);
+    let staged =
+        "pure comptime trait Bounds where T { comptime fn start(self) -> T; comptime fn first(self) -> T { self.start() } } comptime fn sample(x:R) -> u32 where R :- Bounds<u32> { x.first() }";
+    let checked = expr_tests.program(staged, code.ref).unwrap();
+    std.panic.assert_eq(checked.witnesses_slice().len(), 1usize);
+}
+
+test receiver_patterns_infer_interface_arguments_without_guessing_between_instances {
+    var code = 0u16;
+    let source =
+        "trait Read where T { fn read(self, fallback:T) -> T; } impl Read<T> for ?T where T { fn read(self, fallback:T) -> T { fallback } } fn run(x:?u32) -> u32 { x.read(42u32) }";
+    let body = expr_tests.program(source, code.ref).unwrap();
+    std.panic.assert_eq(body.witnesses_slice().len(), 1usize);
+    std.panic.assert(body.witnesses_slice()[0usize].kind.* matches .frozen_impl(_));
+    let ambiguous = "trait Marker where T { fn tag(self) -> u32; } fn run(x:S) -> u32 where S, requires S :- Marker<u32> + Marker<bool> { x.tag() }";
+    std.panic.assert(expr_tests.program(ambiguous, code.ref) matches error ElabErr.Ambiguous);
+    let explicit =
+        "trait Marker where T { fn tag(self) -> u32; } fn run(x:S) -> u32 where S, requires S :- Marker<u32> + Marker<bool> { x.as(Marker<bool>).tag() }";
+    let exact = expr_tests.program(explicit, code.ref).unwrap();
+    std.panic.assert_eq(exact.witnesses_slice().len(), 1usize);
 }

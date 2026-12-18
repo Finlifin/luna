@@ -215,3 +215,112 @@ where
     return .rejected while failure matches .no_matching_impl;
     InherentMatch.failed(failure)
 }
+
+-- These are candidate queries, never impl selections. A method with no
+-- explicit qualifier can learn a complete interface instance from the
+-- receiver head or a rigid caller assumption. Only select_trait_impl may
+-- discharge requirements, resolve phases and commit the actual witness.
+pub enum MemberInstances {
+    found(Vec<Vec<TypeRef>>),
+    failed(SelectOutcome),
+}
+
+fn probe_instance(probe: *Search<OA, oa, IA, ia, PA, pa>, subject: TypeRef, candidate: overlay.Candidate) -> !search.TrialErr Vec<TypeRef>
+where
+    OA :- Allocator,
+    quote oa: lift *OA,
+    IA :- Allocator,
+    quote ia: lift *IA,
+    PA :- Allocator,
+    quote pa: lift *PA,
+{
+    let mark = probe.inf.*.checkpoint();
+    let scope = probe.ptc.*.checkpoint();
+    let attempt = instance_arguments(probe, subject, candidate);
+    probe.ptc.*.rollback(scope);
+    probe.inf.*.rollback(mark);
+    attempt
+}
+
+fn instance_arguments(probe: *Search<OA, oa, IA, ia, PA, pa>, subject: TypeRef, candidate: overlay.Candidate) -> !search.TrialErr Vec<TypeRef>
+where
+    OA :- Allocator,
+    quote oa: lift *OA,
+    IA :- Allocator,
+    quote ia: lift *IA,
+    PA :- Allocator,
+    quote pa: lift *PA,
+{
+    let entry = candidate.entry;
+    let source = TypeRef.with_env(entry.subject, candidate.env);
+    var arguments = Vec<TypeRef>.new();
+    if candidate.assumed is range? do {
+        probe.equivalent(source, subject)!;
+        let storage = probe.world.*.arguments.as_slice();
+        let supplied = storage.slice(range.start_usize(), range.end_usize()).ok_or(search.TrialErr.Rejected)!;
+        arguments.extend_from_slice(supplied);
+        return arguments;
+    }
+
+    var slots = Vec<?luna_pool.MetaId>.new();
+    probe.visit(slots.ref, source, subject, 0u32, 0u32)!;
+    let shape = probe.precision(entry)!;
+    return error search.TrialErr.Budget while shape.slots > probe.fuel.*;
+    var inputs = Vec<TypeRef>.new();
+    for i in 0usize..shape.slots.as(usize) {
+        let meta? = slots.get(i).unwrap_or(null) else { return error search.TrialErr.Pending(.candidate_set(entry.impl_decl.raw_u32()), 0u64); }
+        inputs.push(probe.bound_value(meta)!);
+    }
+    let fc = probe.unit.*;
+    for i in entry.args.start_usize()..entry.args.end_usize() {
+        let formal = fc.impl_term(entry.lane, i)! {
+            err => return error search.TrialErr.InvalidImage(err),
+        }
+        arguments.push(fc.pool.subst_term(formal, inputs.as_slice()));
+    }
+    arguments
+}
+
+pub fn member_instances(
+    pt: *PerThread<fcu>,
+    subject: TypeRef,
+    iface: DeclId,
+    world: *ImplOverlay<.A = OA, .allocator = oa>,
+    inf: *InferenceArena<.A = IA, .allocator = ia>,
+    ptc: *PtcSolver<.A = PA, .allocator = pa>,
+    .fuel: u32 = 65536u32,
+) -> MemberInstances
+where
+    quote fcu: *Fcu,
+    OA :- Allocator,
+    quote oa: lift *OA,
+    IA :- Allocator,
+    quote ia: lift *IA,
+    PA :- Allocator,
+    quote pa: lift *PA,
+    outcomes
+        modify(inf, ptc, fcu)
+            and read(world, .heap, .external)
+            and write(.heap, .external)
+            and kill(inf.state_view(), ptc.state_view(), .heap, .external)
+            and system(),
+{
+    var probe = Search<OA, oa, IA, ia, PA, pa> { unit: fcu, world: world, inf: inf, ptc: ptc, fuel: fuel }
+    let choices = world.collect(fcu, iface, subject.core)! {
+        err => return .failed(.invalid_image(err)),
+    }
+    var instances = Vec<Vec<TypeRef>>.new();
+    for i in 0usize..choices.len() {
+        let attempt = probe_instance(probe.ref, subject, choices.get(i).unwrap());
+        let arguments = attempt! {
+            .Rejected => continue,
+            .Budget => return .failed(.budget_exceeded),
+            .Allocation => return .failed(.allocation_failed),
+            .InvalidImage(err) => return .failed(.invalid_image(err)),
+            .Failed(outcome) => return .failed(outcome),
+            .Pending(wait, seen) => return .failed(.blocked { wait_key: wait, observed_gen: seen, higher_precision_pending: true }),
+        }
+        instances.push(arguments);
+    }
+    MemberInstances.found(instances)
+}

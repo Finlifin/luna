@@ -7,11 +7,13 @@ pub use solver.{
     AssocOutcome,
     CapabilityKind,
     InherentMatch,
+    MemberInstances,
     PatternProtoKind,
     PatternViewWitness,
     ResourceTraits,
     SelectOutcome,
     match_inherent,
+    member_instances,
     select_infer_impl,
     select_trait_impl,
 }
