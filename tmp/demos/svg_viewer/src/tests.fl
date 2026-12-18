@@ -1,0 +1,130 @@
+use files.Document;
+use silver_desktop.DesktopEvent;
+use silver_gui.{CanvasSurface, Size, Viewport}
+use std.prelude.*;
+use viewer.{FIT, IN, Viewer, config, stage}
+
+fn near(a: f32, b: f32) {
+    assert((a - b).abs() < 0.001f32);
+}
+
+fn send(v: *Viewer, surface: *CanvasSurface, event: DesktopEvent) {
+    surface.input(v, event.ref);
+}
+
+fn click(v: *Viewer, surface: *CanvasSurface, tag: u32) {
+    let button? = surface.app.rect_of_tag(tag) else { builtin.control.runtime_abort(); }
+    let x = (button.center().x * surface.scale.*).as(i32);
+    let y = (button.center().y * surface.scale.*).as(i32);
+    send(v, surface, DesktopEvent.mouse_down(x, y, 1u8));
+    send(v, surface, DesktopEvent.mouse_up(x, y, 1u8));
+}
+
+test real_tree_at_high_dpi_and_pointer_capture {
+    var surface = CanvasSurface.new(config(), 1400u32, 980u32, 1.4f32)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    var v = Viewer.new();
+    let size = Size.new(100.0f32, 100.0f32);
+    v.doc = Document {
+        path: String.from_str("a file.svg"),
+        source: String.from_str("<svg viewBox='0 0 100 100'><rect width='100' height='100' fill='#ff0000'/></svg>"),
+        size: size,
+    }
+    v.camera = Viewport.new(size, stage(surface.size));
+    let _ = surface.draw(v.ref)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    let skipped = surface.draw(v.ref)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    assert(not skipped);
+    let initial = v.camera.zoom;
+    let center = surface.app.pixel_srgb(700u32, 490u32);
+    assert(center[0usize].* == 255u8 and center[1usize].* == 0u8);
+    click(v.ref, surface.ref, IN);
+    assert(v.camera.zoom > initial);
+    click(v.ref, surface.ref, FIT);
+    near(v.camera.zoom, initial);
+    send(v.ref, surface.ref, DesktopEvent.mouse_move(700i32, 490i32));
+    send(v.ref, surface.ref, DesktopEvent.mouse_wheel(1i32));
+    assert(v.camera.zoom > initial);
+    v.camera.fit();
+    send(v.ref, surface.ref, DesktopEvent.mouse_down(700i32, 490i32, 1u8));
+    send(v.ref, surface.ref, DesktopEvent.mouse_move(840i32, 560i32));
+    near(v.camera.pan.x, 100.0f32);
+    near(v.camera.pan.y, 50.0f32);
+    send(v.ref, surface.ref, DesktopEvent.focus_lost);
+    send(v.ref, surface.ref, DesktopEvent.mouse_move(700i32, 490i32));
+    near(v.camera.pan.x, 100.0f32);
+    send(v.ref, surface.ref, DesktopEvent.mouse_down(700i32, 490i32, 2u8));
+    send(v.ref, surface.ref, DesktopEvent.mouse_up(700i32, 490i32, 1u8));
+    send(v.ref, surface.ref, DesktopEvent.mouse_move(728i32, 504i32));
+    near(v.camera.pan.x, 120.0f32);
+    near(v.camera.pan.y, 60.0f32);
+    send(v.ref, surface.ref, DesktopEvent.mouse_up(728i32, 504i32, 2u8));
+    send(v.ref, surface.ref, DesktopEvent.mouse_move(700i32, 5i32));
+    send(v.ref, surface.ref, DesktopEvent.mouse_wheel(1i32));
+    near(v.camera.zoom, initial);
+    near(v.camera.pan.x, 120.0f32);
+    v.open("");
+    assert(v.doc.name() == "a file.svg" and not v.status.is_empty());
+    v.camera.zoom_at(v.camera.stage.center(), 50.0f32);
+    surface.request_repaint();
+    let _ = surface.draw(v.ref)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    let toolbar = surface.app.pixel_srgb(700u32, 5u32);
+    assert(toolbar[0usize].* != 255u8);
+}
+
+test malformed_paint_is_discarded_and_next_frame_recovers {
+    var surface = CanvasSurface.new(config(), 640u32, 400u32, 1.0f32)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    var v = Viewer.new();
+    v.doc.source = String.from_str("<svg><rect width='300' height='150' fill='red'/><unknown/></svg>");
+    let _ = surface.draw(v.ref)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    assert(v.render_failed and not v.status.is_empty());
+    let center = surface.app.pixel_srgb(320u32, 200u32);
+    assert(center[0usize].* != 255u8);
+    v.doc.source = String.from_str("<svg><rect width='300' height='150' fill='red'/></svg>");
+    surface.request_repaint();
+    let _ = surface.draw(v.ref)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    assert(not v.render_failed and v.status.is_empty());
+    let red = surface.app.pixel_srgb(320u32, 200u32);
+    assert(red[0usize].* == 255u8);
+}
+
+test drag_frames_match_a_fresh_paint {
+    var surface = CanvasSurface.new(config(), 840u32, 560u32, 1.4f32)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    var v = Viewer.new();
+    v.doc.source = String.from_str("<svg width='300' height='150'><circle cx='150' cy='75' r='74' fill='#f036'/></svg>");
+    let _ = surface.draw(v.ref)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    send(v.ref, surface.ref, DesktopEvent.mouse_down(420i32, 280i32, 1u8));
+    for i in 0i32..5i32 {
+        send(v.ref, surface.ref, DesktopEvent.mouse_move(295i32 + i * 86i32, 202i32 + i * 45i32));
+        let _ = surface.draw(v.ref)! {
+            _ => builtin.control.runtime_abort(),
+        }
+
+        -- The same camera and UI, without any prior pixels to inherit.
+        var fresh = CanvasSurface.new(config(), 840u32, 560u32, 1.4f32)! {
+            _ => builtin.control.runtime_abort(),
+        }
+        let _ = fresh.draw(v.ref)! {
+            _ => builtin.control.runtime_abort(),
+        }
+        let actual = surface.app.rgba_bytes();
+        let expected = fresh.app.rgba_bytes();
+        assert(actual.eq(expected.ref));
+    }
+}

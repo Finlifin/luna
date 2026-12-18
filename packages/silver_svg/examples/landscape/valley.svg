@@ -1,0 +1,44 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 480 270">
+  <rect width="480" height="270" fill="#223358"/>
+  <path fill="#635488" d="M0 40 Q180 81 320 54T480 58V230H0Z"/>
+  <path fill="#bc7091" d="M0 70Q140 96 282 75T480 82V230H0Z"/>
+  <path fill="#ff9c82" d="M0 99Q190 115 333 93T480 110V230H0Z"/>
+  <circle cx="313" cy="103" r="50" fill="#ffdd9a" fill-opacity=".25"/>
+  <circle cx="313" cy="103" r="39" fill="#fff1c9"/>
+  <g fill="#ffdcac" opacity="1">
+    <path d="M100 87h91q8 0 18 4H76zM310 119h47l18 3h-91zM309 110h29l9 2h-54z"/>
+    <circle cx="120" cy="22" r="1"/><circle cx="336" cy="33" r="1.2"/>
+    <circle cx="56" cy="16" r="1.3"/><circle cx="247" cy="46" r="1"/>
+    <path d="M201 13l1 4 5 1-5 1-1 4-1-4-5-1 5-1Z"/>
+  </g>
+  <path d="M0 140L45 104 82 126 165 71 223 122 241 116 268 132 297 137 348 119 377 105 407 123 480 115V167H0Z" fill="#624b79"/>
+  <polygon fill="#cea6b9" points="116,104 165,71 194,97 164,86 149,94 145,91"/>
+  <path d="M165 71l58 51 18-6 27 16 29 5 14 19h-80l-43-31Z" fill="#413f6d"/>
+  <path d="M0 85l28 8 52 19 30 20 55 6 33 23H0Z" fill="#283f63"/>
+  <path d="M480 61Q451 84 421 91T358 133L295 161H480Z" fill="#234365"/>
+  <rect y="159" width="480" height="111" fill="#40648e"/>
+  <path d="M0 159H480V165Q330 170 230 176T0 171Z" fill="#9c83ac"/>
+  <g fill="#ffcf9d">
+    <ellipse cx="285" cy="163" rx="45" ry="1.3"/>
+    <ellipse cx="311" cy="169" rx="34" ry="1"/>
+    <path d="M261 173h65l-6 2h-55ZM293 181h26l-14 2h-36Z"/>
+  </g>
+  <g fill="none" stroke="#a5cce1" stroke-linecap="round">
+    <path d="M91 196h36m7 0h11m9 22h52m17-10h14m60-15h63m-18 13h44m-197-24h28"/>
+  </g>
+  <path d="M0 97Q26 132 77 148T149 166H0Z" fill="#143353"/>
+  <path d="M480 118Q431 149 407 158T379 173H480Z" fill="#153355"/>
+  <g transform="translate(241 174)">
+    <path d="M-16 10H18L10 16H-10Z" fill="#101e38"/>
+    <path d="M-1-17V8H-14Z" fill="#ffdeb0"/>
+    <path d="M1-25V8H18Z" fill="#fff5e2"/>
+    <path d="M-10 19H11L3 21H-6Z" fill="#263859"/>
+  </g>
+  <g fill="#122541">
+    <path d="M0 179Q94 199 129 236T260 270H0ZM480 188Q418 193 379 225T245 270H480Z"/>
+    <path id="pine" d="M39 66l-17 56 9-4-19 40 11-4L1 198h31v18h13v-18h28l-20-42 10 5-17-43 8 5Z"/>
+    <path transform="translate(58 134) scale(.48)" d="M39 66l-17 56 9-4-19 40 11-4L1 198h31v18h13v-18h28l-20-42 10 5-17-43 8 5Z"/>
+    <path transform="translate(413 60) scale(.8)" d="M39 66l-17 56 9-4-19 40 11-4L1 198h31v18h13v-18h28l-20-42 10 5-17-43 8 5Z"/>
+    <path transform="translate(375 130) scale(.48)" d="M39 66l-17 56 9-4-19 40 11-4L1 198h31v18h13v-18h28l-20-42 10 5-17-43 8 5Z"/>
+  </g>
+</svg>

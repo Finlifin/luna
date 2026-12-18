@@ -126,7 +126,7 @@ pub struct DualRenderBackend {
     frame_counter: u64,
 }
 
--- Mirrors GpuFrame in the platform Vulkan adapter. All three spans are
+-- Mirrors GpuFrame in the platform Vulkan adapter. All spans are
 -- borrowed only for the synchronous upload into a fence-protected slot.
 ^attrs.packed.byte
 struct GpuFrame {
@@ -149,6 +149,39 @@ struct GpuFrame {
     layer_count: u32,
     layers: usize,
     commit: u64,
+    atlas_id: u64,
+    regions: usize,
+}
+
+-- One descriptor per entry so a consumer can catch up from any older count.
+^attrs.packed.byte
+struct AtlasRegion {
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+    color: u32,
+}
+
+derive Copy, Clone for AtlasRegion;
+
+fn patch_bitmap(dst: *Vec<u8>, src: Slice<u8>, width: u32, channels: usize, region: AtlasRegion) {
+    if region.w == 0u32 or region.h == 0u32 {
+        return;
+    }
+    let stride = width.as(usize) * channels;
+    let bytes = region.w.as(usize) * channels;
+    assert(region.x <= width and region.w <= width - region.x);
+    assert(src.len() == dst.len() and region.y.as(usize) + region.h.as(usize) <= src.len() / stride);
+    let start = region.y.as(usize) * stride + region.x.as(usize) * channels;
+    let target = dst.as_addr();
+    let source = src.as_addr();
+    for row in 0usize..region.h.as(usize) {
+        let off = start + row * stride;
+
+        -- Distinct owners. Both spans contain the entire plane.
+        unsafe { builtin.mem.copy_bytes_nonoverlapping(target + off, source + off, bytes) }
+    }
 }
 
 -- One writer. Publish position and velocity together, versioned by the
@@ -191,6 +224,8 @@ impl Sample {
 -- until this slot is retired, including during autonomous resampling.
 pub struct FrameArena {
     batch: SdfInstanceBatch,
+    atlas_id: u64,
+    regions: Vec<AtlasRegion>,
     mask: Vec<u8>,
     color: Vec<u8>,
     tracks: Vec<SpringTrack>,
@@ -198,7 +233,6 @@ pub struct FrameArena {
     commands: usize,
     scale: f32,
     generation: u32,
-    entries: u32,
     mask_w: u32,
     mask_h: u32,
     color_w: u32,
@@ -209,6 +243,8 @@ impl FrameArena {
     pub fn new() -> Self {
         FrameArena {
             batch: SdfInstanceBatch.new(),
+            atlas_id: 0u64,
+            regions: Vec<AtlasRegion>.new(),
             mask: Vec<u8>.new(),
             color: Vec<u8>.new(),
             tracks: Vec<SpringTrack>.new(),
@@ -216,7 +252,6 @@ impl FrameArena {
             commands: 0usize,
             scale: 1.0f32,
             generation: 0u32,
-            entries: 0u32,
             mask_w: 0u32,
             mask_h: 0u32,
             color_w: 0u32,
@@ -235,6 +270,7 @@ impl FrameArena {
                 and kill(self.batch)
                 and kill(self.tracks.buffer())
                 and kill(self.samples.buffer())
+                and kill(self.regions.buffer())
                 and kill(self.mask.buffer())
                 and kill(self.color.buffer())
                 and kill(.heap)
@@ -254,16 +290,11 @@ impl FrameArena {
                 self.samples[i].sequence.store(0u64, AtomicOrdering.relaxed);
             }
         }
-        if
-            self.mask_w.* != atlas.r8_width()
-                or self.mask_h.* != atlas.r8_height()
-                or self.color_w.* != atlas.rgba_width()
-                or self.color_h.* != atlas.rgba_height()
-                or self.generation.* != atlas.generation()
-                or self.entries.* != atlas.entry_count().as(u32)
-        {
+        let full = self.atlas_id.* != atlas.identity() or self.generation.* != atlas.generation() or self.regions.len() > atlas.entry_count();
+        if full {
+            self.regions.clear();
+            self.atlas_id.* = atlas.identity();
             self.generation.* = atlas.generation();
-            self.entries.* = atlas.entry_count().as(u32);
             self.mask_w.* = atlas.r8_width();
             self.mask_h.* = atlas.r8_height();
             self.color_w.* = atlas.rgba_width();
@@ -272,6 +303,18 @@ impl FrameArena {
             self.color.clear();
             self.mask.extend_from_slice(atlas.mask_bytes());
             self.color.extend_from_slice(atlas.color_bytes());
+        }
+        for i in self.regions.len()..atlas.entry_count() {
+            let e = atlas.entry_at(i).expect("missing atlas entry");
+            let region = AtlasRegion { x: e.atlas_x, y: e.atlas_y, w: e.width, h: e.height, color: if e.flags.is_color { 1u32 } else { 0u32 } }
+            self.regions.push(region);
+            if not full {
+                if e.flags.is_color {
+                    patch_bitmap(self.color, atlas.color_bytes(), self.color_w.*, 4usize, region);
+                } else {
+                    patch_bitmap(self.mask, atlas.mask_bytes(), self.mask_w.*, 1usize, region);
+                }
+            }
         }
     }
 
@@ -446,7 +489,8 @@ impl DualRenderBackend {
         outcomes modify(self) and modify(arena) and modify(compositor) and read(.heap) and write(.heap) and kill(self.sdf_batch) and system(),
     {
         let next = self.frame_counter.* + 1u64;
-        assert(Type.size_of(GpuFrame) == 96usize);
+        assert(Type.size_of(GpuFrame) == 112usize);
+        assert(Type.size_of(AtlasRegion) == 20usize);
         assert(Type.size_of(GpuLayer) == 48usize);
         let plan? = arena.batch.last_plan() else { return error RenderErr.BackendUnavailable; }
         return error RenderErr.BackendUnavailable while arena.batch.layers.len() != compositor.layers.len();
@@ -472,7 +516,9 @@ impl DualRenderBackend {
             b: c0.b,
             a: c0.a,
             generation: arena.generation.*,
-            entries: arena.entries.*,
+            entries: arena.regions.len().as(u32),
+            atlas_id: arena.atlas_id.*,
+            regions: arena.regions.as_addr(),
         }
         let address = unsafe { builtin.mem.ptr_addr(frame.ref) }
         return error RenderErr.BackendUnavailable while not draw(address);

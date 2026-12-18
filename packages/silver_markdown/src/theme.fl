@@ -4,7 +4,7 @@
     across body copy, links, inline code pills, syntax tokens, tables, callouts,
     and math cards.
 -}
-use silver_gui.colors.{ColorScheme, SchemeMode, mix, readable}
+use silver_gui.colors.{Accent, ColorScheme, SchemeMode, foreground, mix, readable}
 use silver_gui.{Theme, theme_ctx}
 use std.prelude.*;
 use types.CalloutKind;
@@ -47,35 +47,39 @@ pub struct MarkdownMetrics {
     pub table_cell_pad_x: f32,
     pub table_cell_pad_y: f32,
     pub content_padding: f32,
+
+    -- Zero allows full-width layouts in embedded views.
+    pub max_content_width: f32,
     pub show_line_numbers: bool,
 }
 
-derive Clone, Copy, Debug for MarkdownMetrics;
+derive Clone, Copy, Eq, Debug for MarkdownMetrics;
 
 impl MarkdownMetrics {
     pub pure fn standard() -> Self {
         MarkdownMetrics {
-            body_px: 15u16,
-            code_px: 13u16,
+            body_px: 17u16,
+            code_px: 14u16,
             table_px: 14u16,
-            small_px: 12u16,
-            h1_px: 30u16,
-            h2_px: 24u16,
+            small_px: 13u16,
+            h1_px: 34u16,
+            h2_px: 23u16,
             h3_px: 20u16,
-            h4_px: 17u16,
+            h4_px: 18u16,
             h5_px: 15u16,
             h6_px: 14u16,
-            block_gap: 14.0f32,
-            paragraph_gap: 10.0f32,
-            heading_top_gap: 10.0f32,
-            indent_step: 22.0f32,
-            code_padding_x: 14.0f32,
-            code_padding_y: 12.0f32,
-            code_radius: 10.0f32,
-            callout_radius: 10.0f32,
+            block_gap: 18.0f32,
+            paragraph_gap: 12.0f32,
+            heading_top_gap: 16.0f32,
+            indent_step: 26.0f32,
+            code_padding_x: 18.0f32,
+            code_padding_y: 16.0f32,
+            code_radius: 5.0f32,
+            callout_radius: 4.0f32,
             table_cell_pad_x: 12.0f32,
             table_cell_pad_y: 8.0f32,
-            content_padding: 20.0f32,
+            content_padding: 32.0f32,
+            max_content_width: 760.0f32,
             show_line_numbers: true,
         }
     }
@@ -89,6 +93,7 @@ impl MarkdownMetrics {
         m.h3_px = 17u16;
         m.block_gap = 10.0f32;
         m.content_padding = 12.0f32;
+        m.max_content_width = 0.0f32;
         m
     }
 
@@ -155,11 +160,34 @@ pub struct MarkdownTheme {
     pub use_squircle: bool,
 }
 
-derive Clone, Copy, Debug for MarkdownTheme;
+derive Clone, Copy, Eq, Debug for MarkdownTheme;
 
 impl MarkdownTheme {
-    pub pure fn light() -> Self = Self.from_colors(ColorScheme.new(.light));
-    pub pure fn dark() -> Self = Self.from_colors(ColorScheme.new(.dark));
+    -- A neutral reading surface. Hosts can still pass an unmodified custom
+    -- scheme through from_colors or from_theme.
+    pub pure fn reading_colors(mode: SchemeMode, .accent: Accent = .teal) -> ColorScheme {
+        let dark = mode == SchemeMode.dark;
+        var c = ColorScheme.new(mode, .accent = accent);
+        c.canvas = if dark { 0x181C1Eu32 } else { 0xF2F1ECu32 }
+        c.surface = if dark { 0x202426u32 } else { 0xFCFBF7u32 }
+        c.subtle = if dark { 0x2A3032u32 } else { 0xF0F0EAu32 }
+        c.edge = if dark { 0x373E40u32 } else { 0xDFE1DBu32 }
+        c.ink = if dark { 0xE4E5DFu32 } else { 0x272F2Du32 }
+        c.muted = if dark { 0xA4AFADu32 } else { 0x606B68u32 }
+        c.accent = readable(mix(c.accent, c.muted, 0.46f32), c.surface);
+        c.on_accent = foreground(c.accent);
+        c.tint = mix(c.surface, c.accent, 0.14f32);
+        c.on_tint = readable(c.accent, c.tint);
+        c.hover = mix(c.surface, c.accent, 0.08f32);
+        c.pressed = mix(c.surface, c.accent, 0.22f32);
+        c.selected = mix(c.surface, c.accent, 0.38f32);
+        c.stripe = mix(c.surface, c.subtle, 0.45f32);
+        c.positive = if dark { 0x96C6AEu32 } else { 0x346955u32 }
+        c
+    }
+
+    pub pure fn light() -> Self = Self.from_colors(Self.reading_colors(.light));
+    pub pure fn dark() -> Self = Self.from_colors(Self.reading_colors(.dark));
 
     pub fn current() -> #[theme_ctx] Self {
         let t = theme_ctx()#;
@@ -177,25 +205,25 @@ impl MarkdownTheme {
         let code_bg = if dark { mix(c.canvas, c.surface, 0.35f32) } else { mix(c.surface, c.subtle, 0.85f32) }
         let code_hdr = if dark { mix(code_bg, c.subtle, 0.55f32) } else { mix(code_bg, c.edge, 0.40f32) }
         let inline_bg = if dark { mix(c.surface, c.subtle, 0.85f32) } else { c.subtle }
-        let highlight_bg = if dark { 0x4A3D14u32 } else { 0xFFF3B0u32 }
+        let highlight_bg = if dark { 0x4A3D14u32 } else { 0xF6EBC8u32 }
         let math_bg = if dark { mix(c.surface, c.tint, 0.45f32) } else { mix(c.surface, c.tint, 0.35f32) }
 
         let note_acc = if dark { 0x6CB6FFu32 } else { 0x0969DAu32 }
         let tip_acc = c.positive;
-        let imp_acc = if dark { 0xC69CFFu32 } else { 0x8250DFu32 }
+        let imp_acc = if dark { 0xC69CFFu32 } else { 0x765483u32 }
         let warn_acc = c.caution;
         let caut_acc = c.negative;
 
         let syntax = SyntaxPalette {
             plain: readable(c.ink, code_bg),
-            keyword: readable(if dark { 0xD2A8FFu32 } else { 0x8250DFu32 }, code_bg),
-            type_name: readable(if dark { 0x79C0FFu32 } else { 0x0550AEu32 }, code_bg),
+            keyword: readable(if dark { 0xC5AFD6u32 } else { 0x765483u32 }, code_bg),
+            type_name: readable(if dark { 0xA3BDCFu32 } else { 0x385D77u32 }, code_bg),
             string: readable(if dark { 0xA5D6FFu32 } else { 0x0A3069u32 }, code_bg),
-            number: readable(if dark { 0xFFA657u32 } else { 0x953800u32 }, code_bg),
+            number: readable(if dark { 0xDFBC91u32 } else { 0x953800u32 }, code_bg),
             comment: readable(c.muted, code_bg),
-            function: readable(if dark { 0x7EE787u32 } else { 0x116329u32 }, code_bg),
+            function: readable(if dark { 0x99C9B5u32 } else { 0x31624Fu32 }, code_bg),
             attribute: readable(if dark { 0xF8BD6Au32 } else { 0x976000u32 }, code_bg),
-            operator: readable(if dark { 0xFF7B72u32 } else { 0xCF222Eu32 }, code_bg),
+            operator: readable(if dark { 0xDCA78Du32 } else { 0x8B493Au32 }, code_bg),
             diff_add: readable(c.positive, code_bg),
             diff_del: readable(c.negative, code_bg),
         }
@@ -215,7 +243,7 @@ impl MarkdownTheme {
             link_hover_bg: c.tint,
             inline_code_bg: inline_bg,
             inline_code_ink: readable(c.accent, inline_bg),
-            inline_code_border: c.edge,
+            inline_code_border: inline_bg,
             code_block_bg: code_bg,
             code_header_bg: code_hdr,
             code_border: c.edge,
@@ -236,12 +264,12 @@ impl MarkdownTheme {
             checkbox_fill: c.accent,
             checkbox_tick: c.on_accent,
             checkbox_border: c.muted,
-            note_accent: readable(note_acc, mix(c.surface, note_acc, 0.14f32)),
-            note_bg: mix(c.surface, note_acc, 0.14f32),
-            tip_accent: readable(tip_acc, mix(c.surface, tip_acc, 0.14f32)),
-            tip_bg: mix(c.surface, tip_acc, 0.14f32),
-            important_accent: readable(imp_acc, mix(c.surface, imp_acc, 0.14f32)),
-            important_bg: mix(c.surface, imp_acc, 0.14f32),
+            note_accent: readable(note_acc, mix(c.surface, note_acc, 0.08f32)),
+            note_bg: mix(c.surface, note_acc, 0.08f32),
+            tip_accent: readable(tip_acc, mix(c.surface, tip_acc, 0.08f32)),
+            tip_bg: mix(c.surface, tip_acc, 0.08f32),
+            important_accent: readable(imp_acc, mix(c.surface, imp_acc, 0.08f32)),
+            important_bg: mix(c.surface, imp_acc, 0.08f32),
             warning_accent: readable(warn_acc, mix(c.surface, warn_acc, 0.16f32)),
             warning_bg: mix(c.surface, warn_acc, 0.16f32),
             caution_accent: readable(caut_acc, mix(c.surface, caut_acc, 0.16f32)),

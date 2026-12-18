@@ -6,6 +6,7 @@ use control_chain.{SilverLoopDriver, SilverLoopOps, render_dirty}
 use dsl.{Animator, Component, DirtyMask}
 use runtime.{CoroutineStep, StackInstance, WidgetEvent, WidgetId, pull_event, widget_wait}
 use scheduler.{FrameScheduler, ListId, SlotId}
+use scroll.{ScrollInput, WheelChain}
 use silver_draw.RenderErr;
 use silver_layout.Vec2;
 use silver_text.FontErr;
@@ -131,6 +132,38 @@ fn poll_window(ctx: usize, max_wait: u64) -> bool {
 
 async effect launch_control(driver: *SilverLoopDriver);
 
+struct ScrollPointer {
+    point: ?Vec2 = null,
+    over: ?u32 = null,
+    held: ?Tuple<u32, Vec2> = null,
+}
+
+impl ScrollPointer {
+    fn focus(*self, queue: *FrameScheduler, routes: *Routes, next: ?u32) {
+        return while next == self.over.*;
+        let previous = self.over.*;
+        self.over.* = next;
+        let from = routes.target(queue, previous);
+        let to = routes.target(queue, next);
+        if previous is old? do {
+            queue.post(from, WidgetEvent.scroll(old, ScrollInput.leave));
+        }
+        if next is tag? do {
+            queue.post(to, WidgetEvent.scroll(tag, ScrollInput.enter));
+        }
+    }
+
+    fn cancel(*self, queue: *FrameScheduler, routes: *Routes) {
+        let previous = self.over.*;
+        self.point.* = null;
+        self.over.* = null;
+        self.held.* = null;
+        if previous is tag? do {
+            queue.post(routes.target(queue, tag), WidgetEvent.scroll(tag, ScrollInput.cancel));
+        }
+    }
+}
+
 -- A watch bit names a child update scope. The root handles unclaimed signals.
 -- A scope may own multiple tagged leaves, but has just one suspended stack.
 struct Routes {
@@ -210,14 +243,14 @@ where
 
     pub fn run(*self) -> i32
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.app) and kill(.heap) and system(),
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.app) and kill(self.view) and kill(.heap) and system(),
     {
         self.run_with(null)
     }
 
     pub fn run_with(*self, control: ?(fn(*SilverLoopDriver) -> #[AsyncRuntimeOps, SilverLoopOps, render_dirty] void)) -> i32
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.app) and kill(.heap) and system(),
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.app) and kill(self.view) and kill(.heap) and system(),
     {
         let choice = self.renderer.* match {
             .vulkan_native? => QueueChoice.vulkan,
@@ -315,6 +348,8 @@ where
         let motion = queue.mount(StackInstance.spawn(WidgetId.from_index(65usize), || model_motion(view, app, state)#), root);
         var routes = Routes { root: root, children: queue.keyed_list(root), bits: Vec<u64>.new(), targets: HashMap<u32, u64>.new() }
         var capture: ?u32 = null;
+        var frame = window_frame.WindowFrame {}
+        var scroll_pointer = ScrollPointer {}
         var drag_value: ?f32 = null;
         var hover: ?u32 = null;
         var present = true;
@@ -403,6 +438,7 @@ where
                         return driver.finish_session(3i32)#;
                     },
                     .focus_lost => {
+                        scroll_pointer.cancel(queue.ref, routes.ref);
                         samples.clear();
                         hover = null;
                         capture = null;
@@ -410,6 +446,7 @@ where
                         queue.post(root, WidgetEvent.hover_tag(null));
                     },
                     .resized(width, height) => {
+                        scroll_pointer.cancel(queue.ref, routes.ref);
                         app.raster.staged.* = false;
                         if app.raster.busy.* and not app.raster.gpu.* {
                             let _ = app.finish_raster()! {
@@ -425,7 +462,33 @@ where
                         present = true;
                     },
                     .mouse_move(x, y) => {
+                        -- Native surface leave (including a move onto the caption)
+                        -- must never be interpreted as a drag to the first page.
+                        if x.* == -1i32 and y.* == -1i32 {
+                            scroll_pointer.cancel(queue.ref, routes.ref);
+                            samples.clear();
+                            hover = null;
+                            queue.post(root, WidgetEvent.hover_tag(null));
+                            continue;
+                        }
                         let raw = Vec2.new(x.*.as(f32), y.*.as(f32));
+                        let point = app.surface_point(raw);
+                        scroll_pointer.point = point;
+                        if scroll_pointer.held is pair? do {
+                            let (tag, origin) = pair;
+                            queue.post(routes.target(queue.ref, tag), WidgetEvent.scroll(tag, ScrollInput.drag(point.sub(origin))));
+                            continue;
+                        }
+                        if capture matches null {
+                            let next = app.track_at(point) match {
+                                hit? => {
+                                    let (tag, _) = hit;
+                                    tag
+                                },
+                                null => null,
+                            }
+                            scroll_pointer.focus(queue.ref, routes.ref, next);
+                        }
                         samples.push_sample(PointerSample { pos: raw, timestamp_ns: win.motion_ns(), pressure: 1.0f32 });
                         let (pos, velocity)? = samples.predict(clock.target(win.now_ns()), clock.interval_ns()) else { continue; }
                         let tag = app.surface_hit(pos);
@@ -448,11 +511,20 @@ where
                         app.show_caret(true);
                         if b.* == 1u8 {
                             drag_value = null;
-                            capture = app.surface_hit(Vec2.new(x.*.as(f32), y.*.as(f32)));
+                            let point = app.surface_point(Vec2.new(x.*.as(f32), y.*.as(f32)));
+                            scroll_pointer.point = point;
+                            if app.track_at(point) is track? do {
+                                let (tag, origin) = track;
+                                scroll_pointer.focus(queue.ref, routes.ref, tag);
+                                scroll_pointer.held = track;
+                                app.focus_tag(tag);
+                                queue.post(routes.target(queue.ref, tag), WidgetEvent.scroll(tag, ScrollInput.press(point.sub(origin))));
+                                continue;
+                            }
+                            capture = app.hit_test_tag(point);
                             app.focus_tag(capture);
                             hover = capture;
                             queue.post(routes.target(queue.ref, capture), WidgetEvent.press_tag(capture));
-                            let point = app.surface_point(Vec2.new(x.*.as(f32), y.*.as(f32)));
                             queue.post(routes.target(queue.ref, capture), WidgetEvent.pointer_down(point));
                             if capture is tag? do {
                                 drag_value = app.slider_at(tag, point);
@@ -464,7 +536,18 @@ where
                     },
                     .mouse_up(x, y, b) => {
                         if b.* == 1u8 {
-                            let over = app.surface_hit(Vec2.new(x.*.as(f32), y.*.as(f32)));
+                            let released = app.surface_point(Vec2.new(x.*.as(f32), y.*.as(f32)));
+                            scroll_pointer.point = released;
+                            if scroll_pointer.held is pair? do {
+                                let (tag, origin) = pair;
+                                scroll_pointer.held = null;
+                                queue.post(routes.target(queue.ref, tag), WidgetEvent.scroll(tag, ScrollInput.release(released.sub(origin))));
+                                if app.track_at(released) matches null {
+                                    scroll_pointer.focus(queue.ref, routes.ref, null);
+                                }
+                                continue;
+                            }
+                            let over = app.hit_test_tag(released);
                             hover = over;
                             if capture is tag? do {
                                 let point = app.surface_point(Vec2.new(x.*.as(f32), y.*.as(f32)));
@@ -481,7 +564,20 @@ where
                             queue.post(root, WidgetEvent.press_tag(null));
                         }
                     },
-                    .mouse_wheel(amount) => queue.post(root, WidgetEvent.wheel(amount.*)),
+                    .mouse_wheel(amount) => {
+                        continue while scroll_pointer.held matches _?;
+                        if scroll_pointer.point is point? do {
+                            var chain = WheelChain.at(app, point, -amount.*.as(f32) * 56.0f32);
+                            if chain.next matches _? {
+                                while chain.take(app) is part? do {
+                                    let (tag, delta) = part;
+                                    queue.post(routes.target(queue.ref, tag), WidgetEvent.scroll(tag, ScrollInput.wheel(delta)));
+                                }
+                                continue;
+                            }
+                        }
+                        queue.post(root, WidgetEvent.wheel(amount.*));
+                    },
                     .key_down(key, mods) => {
                         blink_at = 0u64;
                         app.show_caret(true);
@@ -494,6 +590,10 @@ where
                                 queue.post(routes.target(queue.ref, tag), WidgetEvent.value_changed(tag, value));
                                 continue;
                             }
+                        }
+                        if app.scroll_key(key.*) is owner? do {
+                            queue.post(routes.target(queue.ref, owner), WidgetEvent.scroll(owner, ScrollInput.key(key.*)));
+                            continue;
                         }
                         queue.post(root, WidgetEvent.desktop_key(key.*, mods.*));
                     },
@@ -519,6 +619,9 @@ where
                 present = true;
             }
 
+            frame.update(win, app.theme())! {
+                err => return driver.finish_session(report("window decoration", err))#,
+            }
             return driver.finish_session(4i32)# while app.raster.broken();
 
             -- Input may prepare the spare arena before this submission

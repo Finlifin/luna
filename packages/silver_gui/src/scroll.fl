@@ -1,0 +1,479 @@
+-- All distances, pointer positions and extents stay in logical pixels.
+use dsl.{UiChildren, UiNode, UiNodeKind, hbox, vbox}
+use silver_draw.{LayerFlags, QuadPrimitive}
+use silver_layout.{AlignItems, CornerRadii, Dimension, LogicalInsets, Rect, Size, Vec2}
+use silver_raster.FillStyle;
+use silver_window.native.DesktopKey;
+use std.prelude.*;
+use wgpu_kit.LinearColor;
+
+pub enum ScrollAxis {
+    horizontal,
+    vertical,
+}
+
+derive Clone, Copy, Eq, Debug for ScrollAxis;
+
+impl ScrollAxis {
+    pub pure fn along(self, point: Vec2) -> f32 = if self == Self.vertical { point.y } else { point.x }
+    pub pure fn length(self, size: Size) -> f32 = if self == Self.vertical { size.height } else { size.width }
+    pure fn cross(self, size: Size) -> f32 = if self == Self.vertical { size.width } else { size.height }
+
+    pure fn rect(self, start: f32, side: f32, length: f32, thickness: f32) -> Rect {
+        if self == Self.vertical { Rect.new(side, start, thickness, length) } else { Rect.new(start, side, length, thickness) }
+    }
+}
+
+pure fn extent(v: f32) -> f32 = if v.is_finite() { v.max(0.0f32) } else { 0.0f32 }
+
+-- The retained tree only needs these two numbers to route a burst of
+-- wheel input before a model has had time to compose another frame.
+struct ScrollRange {
+    target: f32,
+    limit: f32,
+}
+
+derive Clone, Copy, Debug for ScrollRange;
+
+impl ScrollRange {
+    fn take(*self, delta: f32) -> f32 {
+        let used = delta.max(-self.target.*).min(self.limit.* - self.target.*);
+        self.target.* += used;
+        used
+    }
+}
+
+pub struct ScrollState {
+    content: f32,
+    viewport: f32,
+    offset: f32,
+    target: f32,
+}
+
+derive Clone, Copy, Eq, Debug for ScrollState;
+
+impl ScrollState {
+    pub fn new(content: f32, viewport: f32, .offset: f32 = 0.0f32) -> Self {
+        var state = ScrollState { content: extent(content), viewport: extent(viewport), offset: 0.0f32, target: 0.0f32 }
+        state.scroll_to(offset);
+        state
+    }
+
+    pub pure fn limit(self) -> f32 = (self.content - self.viewport).max(0.0f32);
+    pub pure fn offset(self) -> f32 = self.offset;
+    pub pure fn target(self) -> f32 = self.target;
+    pub pure fn content(self) -> f32 = self.content;
+    pub pure fn viewport(self) -> f32 = self.viewport;
+    pub pure fn moving(self) -> bool = self.offset != self.target;
+
+    pub fn resize(*self, content: f32, viewport: f32) {
+        self.content.* = extent(content);
+        self.viewport.* = extent(viewport);
+        let limit = self.*.limit();
+        self.offset.* = self.offset.*.min(limit);
+        self.target.* = self.target.*.min(limit);
+    }
+
+    pub fn scroll_to(*self, value: f32, .animate: bool = false) {
+        return while not value.is_finite();
+        self.target.* = value.max(0.0f32).min(self.*.limit());
+        if not animate {
+            self.offset.* = self.target.*;
+        }
+    }
+
+    -- A burst accumulates against the destination, even before the next
+    -- frame. Return the part of the request an enclosing view may consume.
+    pub fn scroll_by(*self, delta: f32, .animate: bool = false) -> f32 {
+        return 0.0f32 while not delta.is_finite();
+        let base = if animate { self.target.* } else { self.offset.* }
+        let used = delta.max(-base).min(self.*.limit() - base);
+        self.scroll_to(base + used, .animate = animate);
+        delta - used
+    }
+
+    pub fn ensure_visible(*self, start: f32, end: f32, .animate: bool = false) {
+        return while not start.is_finite() or not end.is_finite() or end < start;
+        let next = when {
+            start < self.target.* or end - start > self.viewport.* => start,
+            end > self.target.* + self.viewport.* => end - self.viewport.*,
+            else => self.target.*,
+        }
+        self.scroll_to(next, .animate = animate);
+    }
+
+    pub fn tick(*self, dt: f32) -> bool {
+        return false while not self.*.moving() or dt <= 0.0f32 or not dt.is_finite();
+        let old = self.offset.*;
+        let diff = self.target.* - old;
+        let k = 1.0f32 + dt * 12.0f32;
+        let next = self.target.* - diff / (k * k);
+        self.offset.* = if next == old or (next - self.target.*).abs() < 0.25f32 { self.target.* } else { next }
+        true
+    }
+}
+
+pub enum ScrollInput {
+    enter,
+    leave,
+    press(Vec2),
+    drag(Vec2),
+    release(Vec2),
+    cancel,
+    wheel(f32),
+    key(DesktopKey),
+}
+
+derive Clone, Copy, Debug for ScrollInput;
+
+pub struct ScrollStyle {
+    pub thickness: f32 = 5.0f32,
+    pub expanded: f32 = 9.0f32,
+    pub hit_width: f32 = 16.0f32,
+    pub inset: f32 = 4.0f32,
+    pub minimum: f32 = 24.0f32,
+    pub opacity: f32 = 0.48f32,
+    pub hold: f32 = 0.65f32,
+    pub fade: f32 = 0.22f32,
+    pub auto_hide: bool = true,
+}
+
+derive Clone, Copy, Eq, Debug for ScrollStyle;
+
+pub struct ScrollGeometry {
+    pub track: Rect,
+    pub thumb: Rect,
+    pub travel: f32,
+    pub start: f32,
+    pub length: f32,
+    inset: f32,
+}
+
+derive Clone, Copy, Debug for ScrollGeometry;
+
+pub struct ScrollBar {
+    pub axis: ScrollAxis,
+    pub style: ScrollStyle,
+    hovered: bool = false,
+    grab: ?f32 = null,
+    remaining: f32 = 0.0f32,
+}
+
+derive Clone, Copy, Debug for ScrollBar;
+
+impl ScrollBar {
+    pub fn new(axis: ScrollAxis, .style: ScrollStyle = ScrollStyle {}) -> Self {
+        ScrollBar { axis: axis, style: style }
+    }
+
+    -- A standalone track reserves a strip beside the host content.
+    pub fn node(self, tag: u32, state: ScrollState, ink: LinearColor) -> UiNode {
+        let width = extent(self.style.hit_width);
+        let size = if self.axis == ScrollAxis.vertical { Size.new(width, state.viewport) } else { Size.new(state.viewport, width) }
+        let view = ScrollView { state: state, size: size, bar: self }
+        view.layer(tag, UiChildren.new(), ink)
+    }
+
+    pub pure fn dragging(self) -> bool = self.grab matches _?;
+    pub pure fn active(self) -> bool = self.hovered or self.dragging();
+
+    pub pure fn opacity(self) -> f32 {
+        return 0.84f32 while self.active();
+        let s = self.style;
+        let base = extent(s.opacity).min(1.0f32);
+        return base while not s.auto_hide or self.remaining > extent(s.fade);
+        base * (self.remaining / extent(s.fade).max(0.001f32)).min(1.0f32)
+    }
+
+    pub fn show(*self) {
+        self.remaining.* = extent(self.style.hold.*) + extent(self.style.fade.*);
+    }
+
+    pub fn tick(*self, dt: f32) -> bool {
+        return false while self.*.active() or not self.style.auto_hide.* or self.remaining.* <= 0.0f32;
+        let old = self.*.opacity();
+        self.remaining.* = (self.remaining.* - extent(dt)).max(0.0f32);
+        old != self.*.opacity()
+    }
+
+    pub pure fn geometry(self, state: ScrollState, size: Size) -> ?ScrollGeometry {
+        let axis = self.axis;
+        let length = axis.length(size);
+        let cross = axis.cross(size);
+        return null while state.limit() <= 0.0f32 or state.viewport <= 0.0f32 or length <= 0.0f32 or cross <= 0.0f32;
+        let s = self.style;
+        let inset = extent(s.inset).min(length * 0.125f32).min(cross * 0.25f32);
+        let lane = length - 2.0f32 * inset;
+        let thumb = (lane * (state.viewport / state.content)).max(extent(s.minimum).min(lane * 0.8f32));
+        let travel = lane - thumb;
+        let start = inset + travel * (state.offset / state.limit());
+        let width = extent(if self.active() { s.expanded } else { s.thickness }).min(cross - inset);
+        let hit = extent(s.hit_width).max(width + inset).min(cross);
+        ScrollGeometry {
+            track: axis.rect(0.0f32, cross - hit, length, hit),
+            thumb: axis.rect(start, cross - inset - width, thumb, width),
+            travel: travel,
+            start: start,
+            length: thumb,
+            inset: inset,
+        }
+    }
+
+    fn drag_to(*self, state: *ScrollState, size: Size, point: Vec2) {
+        let grab? = self.grab.* else { return; }
+        let g? = self.*.geometry(state.*, size) else { return; }
+        return while g.travel <= 0.0f32;
+        let distance = self.axis.*.along(point) - grab - g.inset;
+        state.scroll_to(distance / g.travel * state.*.limit());
+    }
+
+    pub fn input(*self, state: *ScrollState, size: Size, input: ScrollInput) -> bool {
+        let axis = self.axis.*;
+        input match {
+            .enter => self.hovered.* = true,
+            .leave => self.hovered.* = false,
+            .cancel => {
+                self.grab.* = null;
+                self.hovered.* = false;
+            },
+            .press(p) => {
+                let g? = self.*.geometry(state.*, size) else { return false; }
+                return false while not g.track.contains(p);
+                self.hovered.* = true;
+                let d = axis.along(p) - g.start;
+                if d >= 0.0f32 and d < g.length {
+                    self.grab.* = d;
+                    state.scroll_to(state.offset.*);
+                } else {
+                    let page = 0.9f32 * state.viewport.*;
+                    let _ = state.scroll_by(if d < 0.0f32 { -page } else { page }, .animate = true);
+                }
+            },
+            .drag(p) => self.drag_to(state, size, p),
+            .release(p) => {
+                self.drag_to(state, size, p);
+                self.grab.* = null;
+                self.hovered.* = self.*.geometry(state.*, size) match {
+                    g? => g.track.contains(p),
+                    null => false,
+                }
+            },
+            .wheel(delta) => {
+                return false while self.*.dragging();
+                let _ = state.scroll_by(delta, .animate = true);
+            },
+            .key(key) => {
+                return false while self.*.dragging();
+                let delta = key match {
+                    .home => -state.target.*,
+                    .end => state.*.limit() - state.target.*,
+                    .page_up => -0.9f32 * state.viewport.*,
+                    .page_down => 0.9f32 * state.viewport.*,
+                    .down if axis == ScrollAxis.vertical => 48.0f32,
+                    .up if axis == ScrollAxis.vertical => -48.0f32,
+                    .left if axis == ScrollAxis.horizontal => -48.0f32,
+                    .right if axis == ScrollAxis.horizontal => 48.0f32,
+                    _ => return false,
+                }
+                let _ = state.scroll_by(delta, .animate = true);
+            },
+        }
+        self.show();
+        true
+    }
+}
+
+-- A ScrollView owns one axis. Fixed content is translated by wrap().
+-- Virtual lists can pass already positioned visible children to layer().
+pub struct ScrollView {
+    pub state: ScrollState,
+    pub bar: ScrollBar,
+    size: Size,
+}
+
+derive Clone, Copy, Debug for ScrollView;
+
+impl ScrollView {
+    pub fn new(axis: ScrollAxis, size: Size, content: f32, .style: ScrollStyle = ScrollStyle {}, .offset: f32 = 0.0f32) -> Self {
+        ScrollView { state: ScrollState.new(content, axis.length(size), .offset = offset), bar: ScrollBar.new(axis, .style = style), size: size }
+    }
+
+    pub fn resize(*self, size: Size, content: f32) {
+        let axis = self.bar.axis.*;
+        let length = axis.length(size);
+        if length != self.state.viewport.* or content != self.state.content.* {
+            self.bar.grab.* = null;
+        }
+        self.size.* = size;
+        self.state.resize(content, length);
+        if self.state.*.limit() == 0.0f32 {
+            self.bar.hovered.* = false;
+            self.bar.remaining.* = 0.0f32;
+        }
+    }
+
+    pub fn input(*self, event: ScrollInput) -> bool {
+        self.bar.input(self.state, self.size.*, event)
+    }
+
+    pub fn scroll_to(*self, value: f32, .animate: bool = false) {
+        self.state.scroll_to(value, .animate = animate);
+        self.bar.show();
+    }
+
+    pub fn scroll_by(*self, delta: f32, .animate: bool = false) -> f32 {
+        let rest = self.state.scroll_by(delta, .animate = animate);
+        if rest != delta {
+            self.bar.show();
+        }
+        rest
+    }
+
+    pub fn ensure_visible(*self, start: f32, end: f32, .animate: bool = false) {
+        let previous = self.state.*;
+        self.state.ensure_visible(start, end, .animate = animate);
+        if previous != self.state.* {
+            self.bar.show();
+        }
+    }
+
+    pub pure fn needs_frame(self) -> bool {
+        self.state.moving() or (self.bar.style.auto_hide and self.bar.remaining > 0.0f32 and not self.bar.active())
+    }
+
+    -- Redraw only when pixels changed. needs_frame() also covers the hold
+    -- interval before fading and stops after the last visible frame.
+    pub fn tick(*self, dt: f32) -> bool {
+        if self.state.tick(dt) {
+            self.bar.show();
+            return true;
+        }
+        self.bar.tick(dt)
+    }
+
+    pub pure fn geometry(self) -> ?ScrollGeometry = self.bar.geometry(self.state, self.size);
+
+    pub fn wrap(self, tag: u32, content: UiNode, ink: LinearColor) -> &content UiNode {
+        let horizontal = self.bar.axis == ScrollAxis.horizontal;
+        let width = if horizontal { self.state.content } else { self.size.width }
+        let height = if horizontal { self.size.height } else { self.state.content }
+        let x = if horizontal { -self.state.offset } else { 0.0f32 }
+        let y = if horizontal { 0.0f32 } else { -self.state.offset }
+        var layer = UiChildren.new();
+        layer
+            .push(
+                vbox {
+                    width: Dimension.px(width),
+                    height: Dimension.px(height),
+                    flex_shrink: 0.0f32,
+                    margin: LogicalInsets.new(x, y, 0.0f32, -(y + height)),
+                    content,
+                },
+            );
+        self.layer(tag, layer, ink)
+    }
+
+    pub fn layer(
+        self,
+        tag: ?u32,
+        children: UiChildren,
+        ink: LinearColor,
+        .background: ?LinearColor = null,
+        .draw_bar: bool = true,
+    ) -> &children UiNode {
+        var items = children;
+        if draw_bar {
+            if self.geometry() is g? do {
+                let alpha = self.bar.opacity();
+                if alpha > 0.0f32 {
+                    let t = g.thumb;
+                    items
+                        .push(
+                            hbox {
+                                width: Dimension.px(t.width),
+                                height: Dimension.px(t.height),
+                                flex_shrink: 0.0f32,
+                                margin: LogicalInsets.new(t.x, t.y, 0.0f32, -(t.y + t.height)),
+                                radius: t.width.min(t.height) * 0.5f32,
+                                bg: ink.with_alpha(ink.a * alpha),
+                            },
+                        );
+                }
+                if tag matches _? {
+                    let r = g.track;
+                    var track = hbox {
+                        width: Dimension.px(r.width),
+                        height: Dimension.px(r.height),
+                        flex_shrink: 0.0f32,
+                        margin: LogicalInsets.new(r.x, r.y, 0.0f32, -(r.y + r.height)),
+                    }
+                    track.kind = UiNodeKind.scroll_track;
+                    items.push(track);
+                }
+            }
+        }
+        var node = vbox {
+            width: Dimension.px(self.size.width),
+            height: Dimension.px(self.size.height),
+            flex_shrink: 0.0f32,
+            align_items: AlignItems.start,
+            clip: true,
+            tag: tag,
+            items,
+        }
+        if background is color? do {
+            node.props.fill = FillStyle.solid(color);
+        }
+        node.kind = if self.bar.axis == ScrollAxis.vertical { UiNodeKind.scroll_vertical } else { UiNodeKind.scroll_horizontal }
+        node.props.scroll_range = ScrollRange { target: self.state.target, limit: self.state.limit() }
+        node
+    }
+
+    pub fn bar_quad(self, origin: Vec2, ink: LinearColor, scale: f32) -> ?QuadPrimitive {
+        let g? = self.geometry() else { return null; }
+        let alpha = self.bar.opacity();
+        return null while alpha <= 0.0f32;
+        let t = g.thumb;
+        QuadPrimitive {
+            bounds: Rect.new((origin.x + t.x) * scale, (origin.y + t.y) * scale, t.width * scale, t.height * scale),
+            radii: CornerRadii.uniform(t.width.min(t.height) * 0.5f32 * scale),
+            fill: FillStyle.solid(ink.with_alpha(ink.a * alpha)),
+            border_width: 0.0f32,
+            border_color: LinearColor.transparent(),
+            flags: LayerFlags.standard(),
+            spring_slot: null,
+        }
+    }
+}
+
+use app.SilverApp;
+use silver_layout.NodeId;
+
+-- Route only through ancestors of the hit leaf. Updating the retained
+-- destination lets consecutive events see already reserved motion.
+struct WheelChain {
+    next: ?NodeId,
+    remaining: f32,
+}
+
+impl WheelChain {
+    fn at(scene: *SilverApp, point: Vec2, distance: f32) -> Self {
+        let hit = scene.hit_node(point);
+        WheelChain { next: scene.scroll_parent(hit), remaining: distance }
+    }
+
+    fn take(*self, scene: *SilverApp) -> ?Tuple<u32, f32> {
+        return null while self.remaining.* == 0.0f32;
+        while self.next.* is id? do {
+            let parent = scene.scene.parent_of(id);
+            self.next.* = scene.scroll_parent(parent);
+            let props = scene.mounted[id.index()].props;
+            let tag? = props.tag.* else { continue; }
+            let used = props.scroll_range.take(self.remaining.*);
+            continue while used == 0.0f32;
+            self.remaining.* -= used;
+            return (tag, used);
+        }
+        null
+    }
+}

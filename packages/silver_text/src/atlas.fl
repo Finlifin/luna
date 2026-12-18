@@ -4,12 +4,22 @@
     analytic stem darkening for thin strokes on linear-light displays.
 -}
 use builtin.math.{bit_and, bit_xor, floor, sqrt}
-use outline.{Mask, TrueType}
+use fonts.FontCascade;
+use outline.Mask;
 use sfnt.{FontErr, GlyphId}
 use silver_layout.{f32_abs, f32_clamp, f32_max, f32_min}
 use std.collections.Vec;
 use std.mem.{Allocator, DefaultAllocator}
 use std.prelude.*;
+use std.sync.atomics.static_atomic_u64;
+use std.sync.{AtomicOrdering, AtomicU64}
+
+-- A recycled allocation can have the same address, generation and glyph count.
+static next_atlas: AtomicU64 = static_atomic_u64(1u64);
+
+fn atlas_id() -> u64 {
+    next_atlas.fetch_update(AtomicOrdering.relaxed, AtomicOrdering.relaxed, |id| id.checked_add(1u64)).expect("atlas identity space exhausted")
+}
 
 pub enum GlyphChannel {
     alpha_r8,
@@ -172,6 +182,7 @@ where
     requires A :- Allocator,
     quote .allocator: lift *A = DefaultAllocator.default,
 {
+    identity: u64,
     generation: u32,
     r8_packer: ShelfPacker,
     r8_pixels: Vec<u8, .A = A, .allocator = allocator>,
@@ -179,9 +190,7 @@ where
     rgba_pixels: Vec<u8, .A = A, .allocator = allocator>,
     entries: Vec<GlyphEntry, .A = A, .allocator = allocator>,
     buckets: Vec<?EntryIndex, .A = A, .allocator = allocator>,
-    font: TrueType,
-    fallback: TrueType,
-    tried_fallback: bool,
+    fonts: FontCascade,
 }
 
 -- Analytic distance to a line segment `ab` for crisp vector glyph strokes
@@ -294,6 +303,7 @@ where
             _ => return error FontErr.OutOfMemory,
         }
         return bytes while len == 0usize;
+
         -- The entire reserved range is writable and zero is a valid u8.
         -- Publish the length only after initializing all bytes.
         unsafe {
@@ -307,6 +317,7 @@ where
         let r8_pixels = Self.pixels(r8_w, r8_h, 1usize)!;
         let rgba_pixels = Self.pixels(rgba_w, rgba_h, 4usize)!;
         GlyphAtlas<.A = A, .allocator = alloc> {
+            identity: atlas_id(),
             generation: 0u32,
             r8_packer: ShelfPacker.new(r8_w, r8_h),
             r8_pixels: r8_pixels,
@@ -314,9 +325,7 @@ where
             rgba_pixels: rgba_pixels,
             entries: Vec<GlyphEntry, .A = A, .allocator = alloc>.new(),
             buckets: Vec<?EntryIndex, .A = A, .allocator = alloc>.new(),
-            font: TrueType.system(),
-            fallback: TrueType.empty(),
-            tried_fallback: false,
+            fonts: FontCascade.system(),
         }
     }
 
@@ -355,6 +364,10 @@ where
     pub fn mask_bytes(*self) -> &self.r8_pixels.buffer() Slice<u8> = self.r8_pixels.as_slice();
     pub fn color_bytes(*self) -> &self.rgba_pixels.buffer() Slice<u8> = self.rgba_pixels.as_slice();
 
+    -- Bitmaps are immutable in insertion order until reset.
+    pub fn identity(*self) -> u64 = self.identity.*;
+    pub fn entry_at(*self, index: usize) -> ?GlyphEntry = self.entries.get(index);
+
     pub fn entry_count(*self) -> usize {
         self.entries.len()
     }
@@ -378,25 +391,17 @@ where
         [self.rgba_pixels[base].*, self.rgba_pixels[base + 1usize].*, self.rgba_pixels[base + 2usize].*, self.rgba_pixels[base + 3usize].*]
     }
 
-    fn outline(*self, cp: u32, px: f32, phase: u8) -> ?Mask {
-        let primary? = self.font.render(cp, px, phase) else {
-            return null while not is_wide_codepoint(cp);
-            if not self.tried_fallback.* {
-                self.fallback.* = TrueType.fallback();
-                self.tried_fallback.* = true;
-            }
-            return self.fallback.render(cp, px, phase);
-        }
-        primary
-    }
-
     ^attrs.compilation.inline_always
     pub fn get_or_rasterize(*self, codepoint: u32, font_px: u16, subpixel_phase: u8) -> !FontErr GlyphEntry
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap) and write(.heap) and kill(.heap)
-                and kill(self.entries.buffer()) and kill(self.buckets.buffer())
+                and read(.heap)
+                and write(.heap)
+                and kill(.heap)
+                and kill(self.entries.buffer())
+                and kill(self.buckets.buffer())
+                and kill(self.fonts.faces.buffer())
                 and system(),
     {
         let phase = subpixel_phase % 4u8;
@@ -436,7 +441,9 @@ where
             _ => return error FontErr.OutOfMemory,
         }
         for _ in 0usize..capacity {
-            buckets.try_push(null)! { _ => return error FontErr.OutOfMemory, }
+            buckets.try_push(null)! {
+                _ => return error FontErr.OutOfMemory,
+            }
         }
         self.buckets.* = buckets;
         for i in 0usize..self.entries.len() {
@@ -450,18 +457,27 @@ where
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap) and write(.heap) and kill(.heap)
-                and kill(self.entries.buffer()) and kill(self.buckets.buffer())
+                and read(.heap)
+                and write(.heap)
+                and kill(.heap)
+                and kill(self.entries.buffer())
+                and kill(self.buckets.buffer())
+                and kill(self.fonts.faces.buffer())
                 and system(),
     {
         let index = self.entries.len();
         if index >= self.buckets.len() / 2usize {
             self.grow_index()!;
         }
+
         -- Reserve before touching either shelf. AtlasFull publishes no key.
-        self.entries.ensure_spare(1usize)! { _ => return error FontErr.OutOfMemory, }
+        self.entries.ensure_spare(1usize)! {
+            _ => return error FontErr.OutOfMemory,
+        }
         let entry = self.rasterize(codepoint, font_px, eff_phase, color)!;
-        self.entries.try_push(entry)! { _ => return error FontErr.OutOfMemory, }
+        self.entries.try_push(entry)! {
+            _ => return error FontErr.OutOfMemory,
+        }
         self.index_entry(hash, index);
         entry
     }
@@ -470,14 +486,16 @@ where
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap) and write(.heap) and kill(.heap)
-                and kill(self.entries.buffer())
+                and read(.heap)
+                and write(.heap)
+                and kill(.heap)
+                and kill(self.fonts.faces.buffer())
                 and system(),
     {
         let px_f = f32_max(6.0f32, font_px.as(f32));
         let wide = is_wide_codepoint(codepoint);
 
-        let bitmap: ?Mask = if color { null } else { self.outline(codepoint, px_f, eff_phase) }
+        let bitmap: ?Mask = if color { null } else { self.fonts.render(codepoint, px_f, eff_phase) }
         bitmap match {
             mask? => {
                 var ink = mask;

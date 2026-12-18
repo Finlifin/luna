@@ -1,0 +1,117 @@
+use std.prelude.*;
+
+pub enum SvgErr {
+    Syntax,
+    InvalidNumber,
+    InvalidColor,
+    InvalidViewport,
+    Unsupported,
+    LimitExceeded,
+    OutOfMemory,
+}
+
+derive Clone, Copy, Debug, Eq for SvgErr;
+
+-- Non-owning offsets used for both element attributes and path data.
+struct Reader {
+    pos: u64 = 0u64,
+}
+
+fn digit(c: u8) -> bool = c >= 48u8 and c <= 57u8;
+fn letter(c: u8) -> bool = (c >= 65u8 and c <= 90u8) or (c >= 97u8 and c <= 122u8);
+
+impl Reader {
+    fn peek(*self, s: str) -> u8 = s.byte(self.pos.*).unwrap_or(0u8);
+
+    fn take(*self, s: str, b: u8) -> bool {
+        return false while self.peek(s) != b;
+        self.pos.* += 1u64;
+        true
+    }
+
+    fn spaces(*self, s: str) {
+        while self.peek(s) matches 32u8 or 9u8 or 10u8 or 13u8 {
+            self.pos.* += 1u64;
+        }
+    }
+
+    fn done(*self, s: str) -> bool {
+        self.spaces(s);
+        self.pos.* == s.byte_length()
+    }
+
+    fn name(*self, s: str) -> &s !SvgErr str {
+        let first = self.pos.*;
+        while true {
+            let c = self.peek(s);
+            break while not letter(c) and not digit(c) and c != 45u8 and c != 58u8 and c != 95u8;
+            self.pos.* += 1u64;
+        }
+        return error SvgErr.Syntax while self.pos.* == first;
+        s.slice(first, self.pos.*).unwrap_or("")
+    }
+
+    fn quoted(*self, s: str) -> &s !SvgErr str {
+        self.spaces(s);
+        return error SvgErr.Syntax while not self.take(s, 61u8);
+        self.spaces(s);
+        let q = self.peek(s);
+        return error SvgErr.Syntax while q != 34u8 and q != 39u8;
+        self.pos.* += 1u64;
+        let first = self.pos.*;
+        while self.peek(s) != q {
+            return error SvgErr.Syntax while self.pos.* >= s.byte_length() or self.peek(s) == 60u8;
+            self.pos.* += 1u64;
+        }
+        let value = s.slice(first, self.pos.*).unwrap_or("");
+        self.pos.* += 1u64;
+        value
+    }
+
+    fn digits(*self, s: str) -> bool {
+        let first = self.pos.*;
+        while digit(self.peek(s)) {
+            self.pos.* += 1u64;
+        }
+        self.pos.* != first
+    }
+
+    fn sign(*self, s: str) {
+        if self.peek(s) matches 45u8 or 43u8 {
+            self.pos.* += 1u64;
+        }
+    }
+
+    fn number(*self, s: str) -> !SvgErr f32 {
+        self.spaces(s);
+        if self.take(s, 44u8) {
+            self.spaces(s);
+        }
+        let first = self.pos.*;
+        self.sign(s);
+        var ok = self.digits(s);
+        if self.take(s, 46u8) {
+            ok = self.digits(s) or ok;
+        }
+        return error SvgErr.InvalidNumber while not ok;
+        if self.peek(s) matches 69u8 or 101u8 {
+            self.pos.* += 1u64;
+            self.sign(s);
+            return error SvgErr.InvalidNumber while not self.digits(s);
+        }
+        let raw = s.slice(first, self.pos.*).unwrap_or("");
+        let value = builtin.text.parse_f32(raw)! {
+            _ => return error SvgErr.InvalidNumber,
+        }
+        return error SvgErr.InvalidNumber while not value.is_finite() or value.abs() > 1000000.0f32;
+        value
+    }
+}
+
+fn length(s: str) -> !SvgErr f32 {
+    let raw = s.strip_suffix("px").unwrap_or(s);
+    var r = Reader {}
+    let v = r.number(raw)!;
+    return error SvgErr.InvalidNumber while not r.done(raw);
+    v
+}

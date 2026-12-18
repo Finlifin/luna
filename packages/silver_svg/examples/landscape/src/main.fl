@@ -1,0 +1,20 @@
+use silver_svg.render_svg;
+use std.prelude.*;
+
+pub fn main() -> i32 {
+    let args = std.env.args()! {
+        _ => return 1i32,
+    }
+    return 2i32 while args.len() != 3usize;
+    let svg = std.fs.read_to_string(args[1].as_str())! {
+        _ => return 3i32,
+    }
+    let canvas = render_svg(svg.as_str(), 960u32, 540u32)! {
+        _ => return 4i32,
+    }
+    let ppm = canvas.encode_ppm_rgb();
+    std.fs.write_bytes(args[2].as_str(), ppm.ref)! {
+        _ => return 5i32,
+    }
+    0i32
+}

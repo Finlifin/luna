@@ -1,0 +1,309 @@
+use files.{Document, OpenErr, choose}
+use silver_desktop.{DesktopKey, KeyMod}
+use silver_gui.style.linear_rgb;
+use silver_gui.{
+    AlignItems,
+    CanvasConfig,
+    CanvasEvent,
+    CanvasFrame,
+    CanvasView,
+    Component,
+    Dimension,
+    Rect,
+    Size,
+    Theme,
+    UiNode,
+    Vec2,
+    Viewport,
+    button,
+    canvas,
+    hbox,
+    label,
+    theme_ctx,
+    vbox,
+    window_config,
+}
+use silver_raster.RasterCanvas;
+use silver_svg.{SvgErr, render_in}
+use std.prelude.*;
+
+const STAGE_BG: u32 = 0x10141du32;
+const BAR: f32 = 64.0f32;
+const FOOT: f32 = 34.0f32;
+const OPEN: u32 = 1u32;
+const OUT: u32 = 2u32;
+const IN: u32 = 3u32;
+const FIT: u32 = 4u32;
+const ACTUAL: u32 = 5u32;
+const GRID: u32 = 6u32;
+
+const STAGE: u32 = 7u32;
+
+fn config() -> CanvasConfig {
+    CanvasConfig { tag: STAGE, minimum: Size.new(500.0f32, 240.0f32), theme: Theme.silver_dark() }
+}
+
+fn stage(size: Size) -> Rect {
+    Rect.new(0.0f32, BAR, size.width, (size.height - BAR - FOOT).max(1.0f32))
+}
+
+struct Viewer {
+    doc: Document,
+    camera: Viewport,
+    status: str = "",
+    render_failed: bool = false,
+    grid: bool = true,
+    hover: ?u32 = null,
+    pressed: ?u32 = null,
+}
+
+fn svg_message(e: SvgErr) -> str {
+    e match {
+        .Unsupported => "Unsupported SVG feature",
+        .LimitExceeded => "SVG exceeds the rendering limit",
+        .OutOfMemory => "Insufficient memory",
+        _ => "Invalid SVG document",
+    }
+}
+
+fn px(v: f32) -> Dimension = Dimension.px(v.max(0.0f32));
+
+impl Viewer {
+    fn new() -> Self {
+        let size = Size.new(300.0f32, 150.0f32);
+        Viewer { doc: Document { path: String.new(), source: String.new(), size: size }, camera: Viewport.new(size, Rect.zero()) }
+    }
+
+    fn open(*self, path: str) {
+        self.render_failed.* = false;
+        let doc = Document.read(path)! {
+            OpenErr.Invalid(e) => {
+                self.status.* = svg_message(e);
+                return;
+            },
+            _ => {
+                self.status.* = "Unable to read the SVG file";
+                return;
+            },
+        }
+        self.camera.* = Viewport.new(doc.size, self.camera.stage.*);
+        self.doc.* = doc;
+        self.status.* = "";
+    }
+
+    fn pick(*self) {
+        self.pressed.* = null;
+        let selection = choose(true)! {
+            _ =>
+                choose(false)! {
+                    _ => {
+                        self.status.* = "Install kdialog or zenity, or pass a file path at launch";
+                        return;
+                    },
+                },
+        }
+        if selection is path? do {
+            self.open(path.as_str());
+        }
+    }
+
+    fn control(*self, tag: u32, text: str, width: f32, active: bool) -> #[theme_ctx] UiNode {
+        let hot = self.hover.* == tag;
+        let down = self.pressed.* == tag;
+        let bg = when {
+            down => 0x456288u32,
+            tag == OPEN => if hot { 0x88e3d0u32 } else { 0x60cfb9u32 },
+            hot => 0x354154u32,
+            active => 0x233e41u32,
+            else => 0x252d3au32,
+        }
+        let fg = if tag == OPEN and not down {
+            0x0b2927u32
+        } else if active {
+            0x83e7d2u32
+        } else {
+            0xe3eaf5u32
+        }
+        button {
+            text,
+            tag: tag,
+            width: px(width),
+            height: 34px,
+            bg: linear_rgb(bg),
+            color: linear_rgb(fg),
+            radius: 8.0f32,
+            padding: 2.0f32,
+            single_line: true,
+            text_align: 0.5f32,
+            font_px: if tag == OUT or tag == IN { 21u16 } else { 14u16 },
+        }#
+    }
+}
+
+impl Component for Viewer {
+    fn view(*self) -> #[theme_ctx] UiNode {
+        let stage = self.camera.stage.*;
+        let w = stage.width;
+        let name = if self.doc.source.is_empty() { "Silver SVG" } else { self.doc.name() }
+        let percent = (self.camera.zoom.* * 100.0f32).round().min(1000000000.0f32).as(u32);
+        let zoom = std.fmt.format("{}%", percent);
+        let dimensions = std.fmt.format("{} × {} px", self.doc.size.width.*.round().as(u32), self.doc.size.height.*.round().as(u32));
+        let message = when {
+            not self.status.*.is_empty() => self.status.*,
+            self.doc.source.is_empty() => "Open an SVG to begin",
+            w < 760.0f32 => "Scroll to zoom   /   Drag to pan",
+            else => "Scroll to zoom     ·     Drag to pan     ·     F to fit     ·     Ctrl+O to open",
+        }
+        let bar = hbox {
+            width: px(w),
+            height: px(BAR),
+            padding: 15.0f32,
+            gap: 8.0f32,
+            align_items: AlignItems.center,
+            bg: linear_rgb(0x181e29u32),
+            self.control(OPEN, "Open SVG", 100.0f32, false)#,
+            label {
+                name,
+                width: px(w - 496.0f32),
+                height: 30px,
+                font_px: 15u16,
+                padding: 4.0f32,
+                single_line: true,
+                color: linear_rgb(0xe1e7f1u32),
+            }#,
+            self.control(OUT, "−", 36.0f32, false)#,
+            label {
+                zoom.as_str(),
+                width: 68px,
+                height: 30px,
+                font_px: 14u16,
+                text_align: 0.5f32,
+                single_line: true,
+                color: linear_rgb(0xe1e7f1u32),
+            }#,
+            self.control(IN, "+", 36.0f32, false)#,
+            self.control(FIT, "Fit", 52.0f32, self.camera.fitting.*)#,
+            self.control(ACTUAL, "1:1", 52.0f32, self.camera.zoom.* == 1.0f32)#,
+            self.control(GRID, "Grid", 64.0f32, self.grid.*)#,
+        }
+        let footer = hbox {
+            width: px(w),
+            height: px(FOOT),
+            align_items: AlignItems.center,
+            bg: linear_rgb(0x181e29u32),
+            label {
+                if self.doc.source.is_empty() { "" } else { dimensions.as_str() },
+                width: 154px,
+                height: 24px,
+                text_align: 0.5f32,
+                font_px: 13u16,
+                color: linear_rgb(0xaab8cfu32),
+                single_line: true,
+            }#,
+            label {
+                message,
+                width: px(w - 176.0f32),
+                height: 24px,
+                text_align: 1.0f32,
+                font_px: 13u16,
+                color: linear_rgb(if self.status.*.is_empty() { 0xaab8cfu32 } else { 0xffb599u32 }),
+                single_line: true,
+            }#,
+        }
+        vbox {
+            width: px(w),
+            height: px(stage.height + BAR + FOOT),
+            bar,
+            canvas { tag: STAGE, width: px(w), height: px(stage.height), bg: linear_rgb(STAGE_BG) },
+            footer,
+        }
+    }
+}
+
+impl Viewer {
+    fn action(*self, tag: u32) -> bool {
+        let center = self.camera.stage.*.center();
+        when {
+            tag == OPEN => self.pick(),
+            tag == OUT => self.camera.zoom_at(center, self.camera.zoom.* / 1.25f32),
+            tag == IN => self.camera.zoom_at(center, self.camera.zoom.* * 1.25f32),
+            tag == ACTUAL => self.camera.zoom_at(center, 1.0f32),
+            tag == FIT => self.camera.fit(),
+            tag == GRID => {
+                self.grid.* = not self.grid.*;
+            },
+            else => return false,
+        }
+        true
+    }
+
+    fn keyboard(*self, key: DesktopKey, mods: KeyMod) -> bool {
+        let step = if mods.shift { 120.0f32 } else { 36.0f32 }
+        key match {
+            .left => self.camera.translate(Vec2.new(-step, 0.0f32)),
+            .right => self.camera.translate(Vec2.new(step, 0.0f32)),
+            .up => self.camera.translate(Vec2.new(0.0f32, -step)),
+            .down => self.camera.translate(Vec2.new(0.0f32, step)),
+            .home => self.camera.fit(),
+            .char(c) => {
+                return c match {
+                    79u8 or 111u8 => self.action(OPEN),
+                    43u8 or 61u8 => self.action(IN),
+                    45u8 or 95u8 => self.action(OUT),
+                    70u8 or 102u8 or 48u8 => self.action(FIT),
+                    49u8 => self.action(ACTUAL),
+                    71u8 or 103u8 => self.action(GRID),
+                    _ => false,
+                }
+            },
+            _ => return false,
+        }
+        true
+    }
+}
+
+impl CanvasView for Viewer {
+    fn prepare(*self, size: Size) {
+        if self.render_failed.* {
+            self.status.* = "";
+            self.render_failed.* = false;
+        }
+        self.camera.resize(stage(size));
+    }
+
+    fn canvas_event(*self, event: CanvasEvent) -> bool {
+        event match {
+            .controls(hover, pressed) => {
+                let changed = self.hover.* != hover or self.pressed.* != pressed;
+                self.hover.* = hover;
+                self.pressed.* = pressed;
+                changed
+            },
+            .activate(tag) => self.action(tag),
+            .key(key, mods) => self.keyboard(key, mods),
+            .wheel(point, steps) => {
+                self.camera.wheel(point, steps);
+                true
+            },
+            .drag(delta) => {
+                self.camera.translate(delta);
+                true
+            },
+        }
+    }
+
+    fn paint(*self, target: *RasterCanvas, frame: CanvasFrame) -> bool {
+        return true while self.doc.source.is_empty();
+        let viewport = frame.pixels(self.camera.bounds());
+        let gray: ?u32 = if self.grid.* { 0xe5e8edu32 } else { null }
+        frame.backdrop(target, viewport, 0xffffffu32, .alternate = gray);
+        render_in(self.doc.source.as_str(), target, viewport)! {
+            e => {
+                self.status.* = svg_message(e);
+                self.render_failed.* = true;
+                return false;
+            },
+        }
+        true
+    }
+}

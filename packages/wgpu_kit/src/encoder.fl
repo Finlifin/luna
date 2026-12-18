@@ -7,7 +7,7 @@
 use std.collections.Vec;
 use std.mem.{AllocErr, DefaultAllocator, deliver_alloc}
 use std.prelude.*;
-use types.{LinearColor, ScissorRect, clamp01}
+use types.{LinearColor, ScissorRect, clamp01, srgb_to_linear}
 
 pub enum DrawCmd {
     clear(LinearColor),
@@ -88,6 +88,7 @@ derive Clone, Copy for BlendEntry;
 
 pub struct Framebuffer {
     blends: Vec<BlendEntry>,
+    decode: Array<f32, 256>,
     width: u32,
     height: u32,
     scissor: ScissorRect,
@@ -103,8 +104,17 @@ impl Framebuffer {
         let count? = width.as(usize).checked_mul(height.as(usize)) else { return error AllocErr.InvalidLayout; }
         let total? = count.checked_mul(4usize) else { return error AllocErr.InvalidLayout; }
         var pixels = Vec<u8>.try_with_capacity(total)!;
-        for _ in 0usize..total {
-            pixels.try_push(0u8)!;
+        if total != 0usize {
+            -- Capacity covers the entire RGBA surface. Publish only after
+            -- every byte has been initialized to transparent black.
+            unsafe {
+                builtin.mem.write_bytes(pixels.as_ptr(), 0u8, total);
+                pixels.set_len(total);
+            }
+        }
+        var decode = Array<f32, 256>.from_repeat(0.0f32);
+        for i in 0usize..256usize {
+            decode[i].* = srgb_to_linear(i.as(f32) / 255.0f32);
         }
         var blends = Vec<BlendEntry>.try_with_capacity(2048usize)!;
         for _ in 0usize..2048usize {
@@ -112,6 +122,7 @@ impl Framebuffer {
         }
         Framebuffer {
             blends: blends,
+            decode: decode,
             width: width,
             height: height,
             scissor: ScissorRect { x: 0i32, y: 0i32, width: width, height: height },
@@ -180,11 +191,13 @@ impl Framebuffer {
         let x1 = rect.right().min(sc.right()).min(self.width.*.as(i64));
         let y1 = rect.bottom().min(sc.bottom()).min(self.height.*.as(i64));
         return while x1 <= x0 or y1 <= y0;
+        return while color.a <= 0.0f32;
+        if color.a >= 1.0f32 {
+            self.clear_rect(x0.as(u32), y0.as(u32), (x1 - x0).as(u32), (y1 - y0).as(u32), color);
+            return;
+        }
         for py in y0..y1 {
-            let row = py.as(usize) * self.width.*.as(usize);
-            for px in x0..x1 {
-                self.blend((row + px.as(usize)) * 4, color);
-            }
+            self.blend_span(x0.as(u32), x1.as(u32), py.as(u32), color);
         }
     }
 
@@ -232,7 +245,16 @@ impl Framebuffer {
         -- destination bytes with an unaligned, endian-independent key.
         let addr = self.pixels.as_addr() + base;
         let background = unsafe { builtin.mem.raw_read_unaligned(u32, addr) }
-        let bin = (sa * 255.0f32).as(usize) * 8usize + (self.pixels[base].*.as(usize) % 8usize);
+
+        -- Fractional glyph positions produce several distinct coverages
+        -- inside a single 8-bit alpha bin. Include their mantissa bits.
+        let key =
+            sa
+                .to_bits()
+                .wrapping_mul(0x9e3779b1u32)
+                .wrapping_add(background.wrapping_mul(0x85ebca77u32))
+                .wrapping_add(src.r.to_bits().wrapping_mul(0xc2b2ae3du32));
+        let bin = key.wrapping_shr(21u32).as(usize);
         let entry = self.blends[bin].*;
         if entry.dst == background and entry.src.r == src.r and entry.src.g == src.g and entry.src.b == src.b and entry.src.a == src.a {
             unsafe { builtin.mem.raw_write_unaligned(addr, entry.result) }
@@ -248,7 +270,14 @@ impl Framebuffer {
             self.write(base, src.to_srgb_u8());
             return;
         }
-        let dst = LinearColor.from_srgb_u8(self.pixels[base].*, self.pixels[base + 1].*, self.pixels[base + 2].*, self.pixels[base + 3].*);
+        let dst =
+            LinearColor
+                .new(
+                    self.decode[self.pixels[base].*.as(usize)].*,
+                    self.decode[self.pixels[base + 1].*.as(usize)].*,
+                    self.decode[self.pixels[base + 2].*.as(usize)].*,
+                    self.pixels[base + 3].*.as(f32) / 255.0f32,
+                );
 
         -- Storage is straight-alpha sRGB. Composite in premultiplied
         -- linear light and normalize only the final output channels.

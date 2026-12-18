@@ -2171,3 +2171,200 @@ test ink_ranges_keep_utf8_geometry_and_expire_on_plain_reuse {
     }
     check(app.layout_passes() == 1u64);
 }
+
+test snapped_runs_have_integer_device_origins {
+    let theme = Theme.silver_light();
+    let cfg = window_config { title: "Document", width: 192u32, height: 32u32 }
+    var app = SilverApp.new_wgpu_fallback(cfg, theme)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    app.fit_surface(240u32, 40u32)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    var first = 0.0f32;
+    for dx in [0u32, 1u32] {
+        let child = label { "A", snapped_text_dx: dx, width: 80px, height: 24px }# {
+            theme_ctx() => theme,
+        }
+        let root = hbox { width: 192px, height: 32px, padding: 3.0f32, child }
+        let _ = app.render_tree(root, null)! {
+            _ => builtin.control.runtime_abort(),
+        }
+        let batch = app.backend.last_sdf_batch();
+        let x = batch.instance_at(batch.instance_count() - 1usize).bounds_x();
+        check(x == x.round());
+        if dx == 0u32 {
+            first = x;
+        } else {
+            check(x == first + 1.0f32);
+        }
+    }
+}
+
+use canvas_view.{CanvasConfig, CanvasEvent, CanvasFrame, CanvasSurface, CanvasView}
+use dsl.canvas;
+use silver_layout.{CornerRadii, Rect, Size}
+use silver_raster.{FillStyle, RasterCanvas}
+use style.linear_rgb;
+
+struct CanvasProbe {
+    x: f32,
+    complete: bool,
+    paints: u32,
+}
+
+impl Component for CanvasProbe {
+    fn view(*self) -> #[theme_ctx] UiNode {
+        vbox {
+            width: 80px,
+            height: 48px,
+            hbox { width: 80px, height: 8px, bg: linear_rgb(0x00ff00u32) },
+            canvas { tag: 12u32, width: 80px, height: 40px, bg: linear_rgb(0u32) },
+        }
+    }
+}
+
+impl CanvasView for CanvasProbe {
+    fn prepare(*self, size: Size) {}
+
+    fn canvas_event(*self, event: CanvasEvent) -> bool = false;
+
+    fn paint(*self, target: *RasterCanvas, frame: CanvasFrame) -> bool {
+        self.paints.* += 1u32;
+        let red = linear_rgb(0xff0000u32);
+        target
+            .fill_rounded_rect(
+                frame.pixels(Rect.new(self.x.*, 0.0f32, 24.0f32, 40.0f32)),
+                CornerRadii.uniform(0.0f32),
+                FillStyle.solid(red.with_alpha(0.5f32)),
+                0.0f32,
+                red,
+                false,
+            );
+        self.complete.*
+    }
+}
+
+test canvas_is_invalidated_independently_of_component_patches {
+    let cfg = CanvasConfig { tag: 12u32, minimum: Size.new(80.0f32, 48.0f32), theme: Theme.silver_light() }
+    var surface = CanvasSurface.new(cfg, 100u32, 60u32, 1.25f32)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    var probe = CanvasProbe { x: 0.0f32, complete: true, paints: 0u32 }
+    let first = surface.draw(probe.ref)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    let idle = surface.draw(probe.ref)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    check(first and not idle and probe.paints == 1u32);
+    let original = surface.app.pixel_srgb(22u32, 20u32);
+    check(original[0usize].* > 0u8 and original[0usize].* < 255u8);
+    probe.x = 12.0f32;
+    surface.request_repaint();
+    surface.request_repaint();
+    let _ = surface.draw(probe.ref)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    check(probe.paints == 2u32);
+    check(surface.app.pixel_srgb(5u32, 20u32)[0usize].* == 0u8);
+    check(surface.app.pixel_srgb(22u32, 20u32)[0usize].* == original[0usize].*);
+    check(surface.app.pixel_srgb(22u32, 4u32)[1usize].* == 255u8);
+    probe.complete = false;
+    surface.request_repaint();
+    let _ = surface.draw(probe.ref)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    check(surface.app.pixel_srgb(22u32, 20u32)[0usize].* == 0u8);
+    check(surface.app.pixel_srgb(22u32, 4u32)[1usize].* == 255u8);
+}
+
+use scroll.{ScrollAxis, ScrollInput, ScrollState, ScrollStyle, ScrollView, WheelChain}
+use silver_window.native.DesktopKey;
+
+test scroll_state_accumulates_motion_clamps_and_reveals {
+    var s = ScrollState.new(600.0f32, 100.0f32);
+    check(s.scroll_by(300.0f32, .animate = true) == 0.0f32);
+    check(s.scroll_by(240.0f32, .animate = true) == 40.0f32);
+    check(s.offset() == 0.0f32 and s.target() == 500.0f32);
+    check(s.tick(0.016f32) and s.offset() > 0.0f32 and s.offset() < s.target());
+    s.resize(140.0f32, 100.0f32);
+    check(s.offset() == 40.0f32 and s.target() == 40.0f32);
+    s.ensure_visible(15.0f32, 55.0f32);
+    check(s.offset() == 15.0f32);
+    s.ensure_visible(100.0f32, 130.0f32);
+    check(s.offset() == 30.0f32);
+    check(s.scroll_by(-80.0f32) == -50.0f32 and s.offset() == 0.0f32);
+}
+
+test horizontal_thumb_drag_page_capture_and_idle_fade {
+    var v = ScrollView.new(.horizontal, Size.new(200.0f32, 40.0f32), 20000.0f32);
+    let g? = v.geometry() else { builtin.control.runtime_abort(); }
+    check(g.thumb.width == 24.0f32 and v.bar.opacity() == 0.0f32);
+    check(v.input(.enter));
+    let hot? = v.geometry() else { builtin.control.runtime_abort(); }
+    check(hot.thumb.height > g.thumb.height);
+    let start = hot.thumb.center();
+    check(v.input(.press(start)));
+    check(v.input(.drag(Vec2.new(start.x + hot.travel * 0.5f32, -100.0f32))));
+    check_near(v.state.offset(), 9900.0f32, 0.01f32);
+    check(v.input(.release(Vec2.new(300.0f32, 90.0f32))));
+    check(not v.bar.dragging() and v.state.offset() == 19800.0f32);
+    check(v.input(.press(Vec2.new(8.0f32, 39.0f32))));
+    check(v.state.target() == 19620.0f32 and not v.bar.dragging());
+    check(v.input(.cancel));
+    for _ in 0usize..180usize {
+        let _ = v.tick(0.016f32);
+    }
+    check(not v.needs_frame() and v.bar.opacity() == 0.0f32 and v.state.offset() == 19620.0f32);
+    check(v.input(.key(DesktopKey.home)) and v.state.target() == 0.0f32);
+    v.resize(Size.new(100.0f32, 90.0f32), 99.0f32);
+    check(v.geometry() matches null);
+}
+
+test nested_scroll_uses_hit_ancestry_and_reserves_wheel_bursts {
+    let cfg = window_config { title: "Nested scroll", width: 240u32, height: 140u32 }
+    var app = SilverApp.new_wgpu_fallback(cfg, Theme.silver_dark())! {
+        _ => builtin.control.runtime_abort(),
+    }
+    let color = linear_rgb(0xffffffu32);
+    let outer = ScrollView.new(.vertical, Size.new(240.0f32, 140.0f32), 600.0f32);
+    let inner = ScrollView.new(.vertical, Size.new(180.0f32, 100.0f32), 200.0f32, .offset = 20.0f32);
+    let content = vbox { width: 180px, height: 200px, tag: 13u32, bg: color }
+    let tree = outer.wrap(11u32, inner.wrap(12u32, content, color), color);
+    let _ = app.render_tree(tree, null)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    let r? = app.rect_of_tag(13u32) else { builtin.control.runtime_abort(); }
+    check_near(r.y, -20.0f32, 0.01f32);
+    let (bar, origin)? = app.track_at(Vec2.new(175.0f32, 20.0f32)) else { builtin.control.runtime_abort(); }
+    check(bar == 12u32 and origin.y == 0.0f32);
+    check(app.hit_test_tag(Vec2.new(55.0f32, 115.0f32)) == 11u32);
+    app.focus_tag(13u32);
+    check(app.scroll_key(DesktopKey.page_down) == 12u32);
+    let point = Vec2.new(55.0f32, 20.0f32);
+    var a = WheelChain.at(app.ref, point, 56.0f32);
+    let (tag, pixels)? = a.take(app.ref) else { builtin.control.runtime_abort(); }
+    check(tag == 12u32 and pixels == 56.0f32);
+    var b = WheelChain.at(app.ref, point, 56.0f32);
+    let (child, partial)? = b.take(app.ref) else { builtin.control.runtime_abort(); }
+    let (parent, rest)? = b.take(app.ref) else { builtin.control.runtime_abort(); }
+    check(child == 12u32 and partial == 24.0f32 and parent == 11u32 and rest == 32.0f32);
+    check(b.take(app.ref) matches null);
+}
+
+test grid_scroll_rebinds_only_at_cell_boundaries {
+    var grid = virtual_grid.VirtualGrid.new(4usize, 6usize);
+    let cell = Size.new(80.0f32, 20.0f32);
+    var v = grid.scroll_view(.vertical, cell, 100000usize);
+    v.scroll_to(19.0f32);
+    grid.apply_scroll(v, cell, 100000usize, 10usize);
+    check(grid.top() == 0usize and not grid.rebinding());
+    v.scroll_to(v.state.limit());
+    grid.apply_scroll(v, cell, 100000usize, 10usize);
+    check(grid.top() == 99996usize and grid.rebinding());
+    var h = grid.scroll_view(.horizontal, cell, 10usize);
+    h.scroll_to(160.0f32);
+    grid.apply_scroll(h, cell, 100000usize, 10usize);
+    check(grid.left() == 2usize and grid.top() == 99996usize);
+}

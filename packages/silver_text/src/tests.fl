@@ -1,8 +1,12 @@
 use atlas.{GlyphAtlas, GlyphEntryFlags, apply_stem_darkening, quantize_subpixel_x}
+use fonts;
+use outline;
 use pipeline.{ScriptKind, TextRunFlags, TextShaper, TextStyle}
 use rope.TextRope;
+use selection.{RunRange, SelectionRun, SelectionSource, TextPos, TextSelection}
 use sfnt.{FontErr, GlyphId, SfntDirectory, sfnt_tag}
 use silver_i18n.Direction;
+use silver_layout.{Rect, Vec2}
 use std.collections.Vec;
 use std.prelude.*;
 
@@ -342,6 +346,7 @@ test silver_text_atlas_rehash_preserves_keys_and_coordinates {
     let first = atlas.get_or_rasterize(65u32, 12u16, 0u8)! {
         _ => builtin.control.runtime_abort(),
     }
+
     -- Revisit every key in reverse order after several index expansions.
     for pass in 0usize..2usize {
         for i in 0usize..512usize {
@@ -397,4 +402,196 @@ test silver_text_atlas_failed_insert_keeps_existing_hits {
         _ => builtin.control.runtime_abort(),
     }
     check(next.codepoint == 0x1F681u32 and atlas.entry_count() == 1usize);
+}
+
+test fallback_and_index_growth_keep_atlas_pixel_views_live {
+    var atlas = GlyphAtlas.new(512u32, 512u32, 32u32, 32u32)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    let mask = atlas.mask_bytes();
+    let color = atlas.color_bytes();
+    let wide = atlas.get_or_rasterize(0x4E2Du32, 16u16, 0u8)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    for cp in 33u32..127u32 {
+        let _ = atlas.get_or_rasterize(cp, 16u16, 0u8)! {
+            _ => builtin.control.runtime_abort(),
+        }
+    }
+    check(atlas.entry_count() == 95usize);
+    let row = wide.atlas_y.as(usize) * atlas.r8_width().as(usize);
+    check(mask[row + wide.atlas_x.as(usize)].* == atlas.sample_r8(wide.atlas_x, wide.atlas_y));
+    check(color[0usize].* == 0u8);
+}
+
+test collection_faces_use_absolute_shared_table_offsets {
+    -- TTC v1 with two face directories at 20 and 48 and one shared head.
+    var bytes = Vec<u8>.new();
+    for _ in 0usize..130usize {
+        bytes.push(0u8);
+    }
+    bytes[0].* = 116u8;
+    bytes[1].* = 116u8;
+    bytes[2].* = 99u8;
+    bytes[3].* = 102u8;
+    bytes[5].* = 1u8;
+    bytes[11].* = 2u8;
+    bytes[15].* = 20u8;
+    bytes[19].* = 48u8;
+    for i in 0usize..2usize {
+        let base = 20usize + i * 28usize;
+        bytes[base + 1usize].* = 1u8;
+        bytes[base + 5usize].* = 1u8;
+        bytes[base + 12usize].* = 104u8;
+        bytes[base + 13usize].* = 101u8;
+        bytes[base + 14usize].* = 97u8;
+        bytes[base + 15usize].* = 100u8;
+        bytes[base + 23usize].* = 76u8;
+        bytes[base + 27usize].* = 54u8;
+    }
+    bytes[94].* = 4u8;
+    let count = SfntDirectory.face_count(bytes.as_slice())! {
+        _ => builtin.control.runtime_abort(),
+    }
+    check(count == 2u32);
+    for i in 0u32..count {
+        let dir = SfntDirectory.parse_face(bytes.as_slice(), i)! {
+            _ => builtin.control.runtime_abort(),
+        }
+        let head = dir.parse_head(bytes.as_slice())! {
+            _ => builtin.control.runtime_abort(),
+        }
+        check(head.units_per_em == 1024u16);
+    }
+    check(SfntDirectory.parse_face(bytes.as_slice(), count) matches error FontErr.InvalidTableOffset);
+    bytes[19].* = 126u8;
+    check(SfntDirectory.parse_face(bytes.as_slice(), 1u32) matches error FontErr.TruncatedTable);
+    bytes[19].* = 0u8;
+    check(SfntDirectory.parse_face(bytes.as_slice(), 1u32) matches error FontErr.InvalidTableOffset);
+    bytes[5].* = 2u8;
+    check(SfntDirectory.parse(bytes.as_slice()) matches error FontErr.InvalidTableOffset);
+    bytes[8].* = 255u8;
+    check(SfntDirectory.face_count(bytes.as_slice()) matches error FontErr.TruncatedTable);
+}
+
+test font_cascade_uses_actual_coverage {
+    -- Exercise an explicit cascade independently of the host's default family.
+    -- Skip the system fixture on hosts without these fonts.
+    let primary = "/usr/share/fonts/noto/NotoSans-Regular.ttf";
+    let secondary = "/usr/share/fonts/sarasa-gothic/Sarasa-Regular.ttc";
+    return while not std.fs.path_exists(primary) or not std.fs.path_exists(secondary);
+    let latin? = outline.TrueType.load(primary, 0u32) else { builtin.control.runtime_abort(); }
+    let collection? = outline.TrueType.load(secondary, 12u32) else { builtin.control.runtime_abort(); }
+    var faces = Vec<fonts.CachedFace>.new();
+    faces.push(fonts.CachedFace { rank: 0usize, font: latin });
+    faces.push(fonts.CachedFace { rank: 1usize, font: collection });
+    var cascade = fonts.FontCascade { catalog: null, faces: faces }
+    check(cascade.faces[0].render(0x4E2Du32, 16.0f32, 0u8) matches null);
+    let middle? = cascade.render(0x4E2Du32, 16.0f32, 0u8) else { builtin.control.runtime_abort(); }
+    let writing? = cascade.render(0x6587u32, 16.0f32, 0u8) else { builtin.control.runtime_abort(); }
+    check(middle.gid != writing.gid and middle.w > 0usize and writing.w > 0usize);
+    check(cascade.render(0x10FFFFu32, 16.0f32, 0u8) matches null);
+}
+
+-- Plain runs with non-selectable chrome and an empty group between paragraphs.
+struct SampleText {}
+
+impl SelectionSource for SampleText {
+    fn run_count(*self) -> usize = 5usize;
+    fn group_count(*self) -> usize = 3usize;
+
+    fn group_runs(*self, index: usize) -> RunRange {
+        when {
+            index == 0usize => RunRange.new(0usize, 3usize),
+            index == 1usize => RunRange.new(3usize, 3usize),
+            else => RunRange.new(3usize, 5usize),
+        }
+    }
+
+    fn line_break(*self, previous_y: f32, next_y: f32) -> bool = previous_y != next_y;
+
+    fn run_at(*self, index: usize) -> &self SelectionRun {
+        let text = when {
+            index == 0usize => "Alpha",
+            index == 2usize => "中文，测试",
+            index == 3usize => "café",
+            else => "Copy",
+        }
+        SelectionRun {
+            text: text,
+            bounds: Rect.new(10.0f32, index.as(f32) * 30.0f32, 200.0f32, 22.0f32),
+            style: TextStyle.new(16u16),
+            wrap_width: 200.0f32,
+            selectable: index != 1usize and index != 4usize,
+        }
+    }
+}
+
+test generic_selection_preserves_byte_boundaries_and_group_order {
+    var doc = SampleText {}
+    let all? = TextSelection.all(doc.ref) else { builtin.control.runtime_abort(); }
+    let inverse = TextSelection.range(all.focus, all.anchor);
+    let full = inverse.text(doc.ref);
+    check(full.as_str() == "Alpha\n中文，测试\n\ncafé");
+    check(inverse.byte_len(doc.ref) == full.len());
+    let word = TextSelection.word_at(doc.ref, TextPos.new(2usize, 4usize));
+    check(word.text(doc.ref).as_str() == "中文");
+    check(TextPos.new(3usize, 5usize).word("café").text(doc.ref).as_str() == "café");
+    check(TextSelection.word_at(doc.ref, TextPos.new(1usize, 2usize)).is_empty());
+    let block = TextSelection.block_at(doc.ref, word.anchor);
+    check(block.text(doc.ref).as_str() == "Alpha\n中文，测试");
+    let part = TextSelection.range(TextPos.new(3usize, 2usize), TextPos.new(2usize, 9usize));
+    check(part.text(doc.ref).as_str() == "测试\n\nca");
+    check(part.byte_len(doc.ref) == 10usize);
+    check(TextSelection.collapsed(all.anchor).byte_len(doc.ref) == 0usize);
+    check(TextSelection.in_runs(doc.ref, RunRange.new(1usize, 2usize)) matches null);
+}
+
+test generic_selection_clips_geometry_to_requested_runs {
+    var doc = SampleText {}
+    var atlas = GlyphAtlas.new(512u32, 512u32, 32u32, 32u32)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    var shaper = TextShaper.new(64usize)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    let all? = TextSelection.all(doc.ref) else { builtin.control.runtime_abort(); }
+    let span = RunRange.new(2usize, 3usize);
+    let rects = all.rects(doc.ref, span, shaper.ref, atlas.ref);
+    check(rects.len() == 1usize and rects[0].y.* == 60.0f32 and rects[0].width.* > 0.0f32);
+    let hit? = TextPos.hit_test(doc.ref, span, Vec2.new(10.0f32, 65.0f32), shaper.ref, atlas.ref) else { builtin.control.runtime_abort(); }
+    check(hit == TextPos.new(2usize, 0usize));
+    check(TextPos.hit_test(doc.ref, RunRange.new(1usize, 2usize), Vec2.new(10.0f32, 31.0f32), shaper.ref, atlas.ref) matches null);
+}
+
+test raster_scale_preserves_wrap_and_caret_geometry {
+    var atlas = GlyphAtlas.new(512u32, 512u32, 32u32, 32u32)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    var shaper = TextShaper.new(128usize)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    let text = "Silver 文字 Silver text";
+    let style = TextStyle.new(15u16);
+    let logical = shaper.layout_text(atlas.ref, text, style, 71.0f32)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    check(logical.line_count() > 1usize);
+    for scale in [1.25f32, 1.4f32, 2.0f32] {
+        let device = shaper.layout_text(atlas.ref, text, style, 71.0f32, .raster_scale = scale)! {
+            _ => builtin.control.runtime_abort(),
+        }
+        check(device.glyph_at(0usize).entry.font_px == (15.0f32 * scale).round().as(u16));
+        check(device.line_count() == logical.line_count());
+        check(device.cluster_count() == logical.cluster_count());
+        for i in 0usize..logical.cluster_count() {
+            let a = logical.cluster_at(i);
+            let b = device.cluster_at(i);
+            check(b.line_index == a.line_index and b.byte_start == a.byte_start);
+            check(b.x == a.x * scale and b.width == a.width * scale);
+            let y = (a.line_index.as(f32) + 0.5f32) * logical.line_height();
+            let x = a.x + a.width * 0.25f32;
+            check(device.hit_test_caret(x * scale, y * scale) == logical.hit_test_caret(x, y));
+        }
+    }
 }

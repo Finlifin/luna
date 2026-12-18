@@ -43,8 +43,8 @@ use smallvec::SmallVec;
 
 use crate::ingest::{IngestReport, register_protocol_if_match};
 
-/// v35 persists projected interior kill guarantees (`KillInteriorPath`/`KillAllocationPath`) and `Projection::InteriorPath`.
-pub const FLIMG_COMPILER_ABI_HASH: u64 = 0x4643_555F_464C_497A; // "FCU_FLIz"
+/// Projected allocation reachability is part of the imported view contract.
+pub const FLIMG_COMPILER_ABI_HASH: u64 = 0x4643_555F_464C_4A31; // "FCU_FLJ1"
 
 /// Reserved `local_decl` key inside `SectionId::BodyIndexAndIr` carrying the package's
 /// full semantic metadata table (`FSM8`), lazily BLAKE3-verified by `MappedFlimg::body_ir_bytes`.

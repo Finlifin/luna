@@ -1,0 +1,176 @@
+use reader.{Reader, SvgErr, length}
+use std.prelude.*;
+use wgpu_kit.LinearColor;
+
+fn nibble(b: u8) -> !SvgErr u8 {
+    b match {
+        48u8..=57u8 => b - 48u8,
+        65u8..=70u8 => b - 55u8,
+        97u8..=102u8 => b - 87u8,
+        _ => error SvgErr.InvalidColor,
+    }
+}
+
+fn channel(s: str, index: u64, small: bool) -> !SvgErr u8 {
+    let i = if small { index } else { index * 2u64 }
+    let first = nibble(s.byte(i).unwrap_or(0u8))!;
+    return first * 17u8 while small;
+    first * 16u8 + nibble(s.byte(i + 1u64).unwrap_or(0u8))!
+}
+
+fn hex(s: str) -> !SvgErr LinearColor {
+    let n = s.byte_length();
+    let small = n == 3u64 or n == 4u64;
+    return error SvgErr.InvalidColor while not small and n != 6u64 and n != 8u64;
+    let alpha = if n == 4u64 or n == 8u64 { channel(s, 3u64, small)! } else { 255u8 }
+    LinearColor.from_srgb_u8(channel(s, 0u64, small)!, channel(s, 1u64, small)!, channel(s, 2u64, small)!, alpha)
+}
+
+fn component(r: *Reader, s: str) -> !SvgErr u8 {
+    let value = r.number(s)!;
+    let scaled = if r.take(s, 37u8) { value * 2.55f32 } else { value }
+    scaled.max(0.0f32).min(255.0f32).round().as(u8)
+}
+
+fn opacity(s: str) -> !SvgErr f32 {
+    var r = Reader {}
+    let v = r.number(s)!;
+    let fraction = if r.take(s, 37u8) { v * 0.01f32 } else { v }
+    return error SvgErr.InvalidNumber while not r.done(s);
+    fraction.max(0.0f32).min(1.0f32)
+}
+
+fn color(s: str) -> !SvgErr LinearColor {
+    if s.strip_prefix("#") is h? do {
+        return hex(h);
+    }
+    if s.starts_with("rgb(") or s.starts_with("rgba(") {
+        var cur = Reader { pos: if s.starts_with("rgb(") { 4u64 } else { 5u64 } }
+        let r = component(cur.ref, s)!;
+        let g = component(cur.ref, s)!;
+        let b = component(cur.ref, s)!;
+        cur.spaces(s);
+        var a = 1.0f32;
+        if cur.peek(s) != 41u8 {
+            let _ = cur.take(s, 47u8);
+            a = cur.number(s)!;
+            if cur.take(s, 37u8) {
+                a *= 0.01f32;
+            }
+            cur.spaces(s);
+        }
+        return error SvgErr.InvalidColor while not cur.take(s, 41u8) or not cur.done(s);
+        return LinearColor.from_srgb_u8(r, g, b, 255u8).with_alpha(a);
+    }
+    s match {
+        "black" => hex("000"),
+        "white" => hex("fff"),
+        "red" => hex("f00"),
+        "blue" => hex("00f"),
+        "green" => hex("008000"),
+        "lime" => hex("0f0"),
+        "yellow" => hex("ff0"),
+        "cyan" or "aqua" => hex("0ff"),
+        "magenta" or "fuchsia" => hex("f0f"),
+        "orange" => hex("ffa500"),
+        "purple" => hex("800080"),
+        "pink" => hex("ffc0cb"),
+        "gray" or "grey" => hex("808080"),
+        "teal" => hex("008080"),
+        "navy" => hex("000080"),
+        "transparent" => LinearColor.transparent(),
+        _ => error SvgErr.InvalidColor,
+    }
+}
+
+enum Paint {
+    none,
+    current,
+    solid(LinearColor),
+}
+
+derive Clone, Copy for Paint;
+
+impl Paint {
+    fn parse(s: str) -> !SvgErr Self {
+        s match {
+            "none" => Paint.none,
+            "currentColor" => Paint.current,
+            _ => Paint.solid(color(s)!),
+        }
+    }
+
+    fn resolve(self, current: LinearColor, opacity: f32) -> LinearColor {
+        let c = self match {
+            .none => LinearColor.transparent(),
+            .current => current,
+            .solid(col) => col,
+        }
+        c.with_alpha(c.a * opacity)
+    }
+}
+
+struct Style {
+    foreground: LinearColor,
+    fill: Paint,
+    stroke: Paint,
+    width: f32,
+    fill_alpha: f32,
+    stroke_alpha: f32,
+    even: bool,
+    round: bool,
+}
+
+derive Clone, Copy for Style;
+
+impl Style {
+    fn new() -> Self {
+        let ink = LinearColor.new(0.0f32, 0.0f32, 0.0f32, 1.0f32);
+        Style {
+            foreground: ink,
+            fill: Paint.solid(ink),
+            stroke: Paint.none,
+            width: 1.0f32,
+            fill_alpha: 1.0f32,
+            stroke_alpha: 1.0f32,
+            even: false,
+            round: false,
+        }
+    }
+
+    fn property(*self, key: str, value: str) -> !SvgErr void {
+        key match {
+            "color" => {
+                self.foreground.* = color(value)!;
+            },
+            "fill" => {
+                self.fill.* = Paint.parse(value)!;
+            },
+            "stroke" => {
+                self.stroke.* = Paint.parse(value)!;
+            },
+            "stroke-width" => {
+                self.width.* = length(value)!;
+                return error SvgErr.InvalidNumber while self.width.* < 0.0f32;
+            },
+            "fill-opacity" => {
+                self.fill_alpha.* = opacity(value)!;
+            },
+            "stroke-opacity" => {
+                self.stroke_alpha.* = opacity(value)!;
+            },
+            "fill-rule" => {
+                return error SvgErr.Unsupported while value != "evenodd" and value != "nonzero";
+                self.even.* = value == "evenodd";
+            },
+            "stroke-linecap" => {
+                return error SvgErr.Unsupported while value != "round" and value != "butt";
+                self.round.* = value == "round";
+            },
+            "stroke-linejoin" => {
+                return error SvgErr.Unsupported while value != "round";
+            },
+            _ => return error SvgErr.Unsupported,
+        }
+    }
+}

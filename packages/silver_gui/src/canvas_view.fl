@@ -1,0 +1,282 @@
+-- Synchronous software surfaces share SilverApp layout, components, and hit
+-- testing. The canvas is a single opaque, non-overlapping leaf. A desktop
+-- render worker must never be holding the same raster buffer during paint.
+use app.{GuiErr, SilverApp}
+use dsl.Component;
+use silver_layout.{Rect, Size, Vec2}
+use silver_raster.RasterCanvas;
+use silver_window.native.{DesktopEvent, DesktopKey, DesktopWindow, KeyMod}
+use silver_window.{WindowErr, window_config}
+use std.prelude.*;
+use style.linear_rgb;
+use theme.Theme;
+
+pub struct CanvasConfig {
+    pub tag: u32,
+    pub minimum: Size,
+    pub theme: Theme,
+}
+
+derive Clone, Copy for CanvasConfig;
+
+pub enum CanvasEvent {
+    controls(?u32, ?u32),
+    activate(u32),
+    drag(Vec2),
+    wheel(Vec2, i32),
+    key(DesktopKey, KeyMod),
+}
+
+pub struct CanvasFrame {
+    pub bounds: Rect,
+    pub scale: f32,
+}
+
+derive Clone, Copy for CanvasFrame;
+
+impl CanvasFrame {
+    pub pure fn pixels(self, rect: Rect) -> Rect {
+        Rect.new(rect.x * self.scale, rect.y * self.scale, rect.width * self.scale, rect.height * self.scale)
+    }
+
+    -- Paint only visible tiles, preserving the pattern under translation.
+    pub fn backdrop(self, target: *RasterCanvas, rect: Rect, base: u32, .alternate: ?u32 = null, .tile: f32 = 14.0f32) {
+        let r? = target.active_clip().intersect(rect) else { return; }
+        let x0 = r.x.ceil().max(0.0f32).as(u32);
+        let y0 = r.y.ceil().max(0.0f32).as(u32);
+        let x1 = r.right().floor().as(u32);
+        let y1 = r.bottom().floor().as(u32);
+        return while x1 <= x0 or y1 <= y0;
+        let fb = target.framebuffer();
+        fb.clear_rect(x0, y0, x1 - x0, y1 - y0, linear_rgb(base));
+        let alt? = alternate else { return; }
+        let side = (tile * self.scale).round().max(1.0f32).as(u32);
+        let color = linear_rgb(alt);
+        let dx = (r.x - rect.x).round().as(u64);
+        let dy = (r.y - rect.y).round().as(u64);
+        var y = y0;
+        while y < y1 {
+            let row = dy + (y - y0).as(u64);
+            let h = (side - (row % side.as(u64)).as(u32)).min(y1 - y);
+            var x = x0;
+            while x < x1 {
+                let col = dx + (x - x0).as(u64);
+                let w = (side - (col % side.as(u64)).as(u32)).min(x1 - x);
+                if ((col / side.as(u64)) + (row / side.as(u64))) % 2u64 == 0u64 {
+                    fb.clear_rect(x, y, w, h, color);
+                }
+                x += w;
+            }
+            y += h;
+        }
+    }
+}
+
+pub trait CanvasView {
+    -- Called once before composing a dirty frame, including the first frame.
+    fn prepare(*self, size: Size) -> void;
+
+    -- Return true to request a frame. Input is always in logical pixels.
+    fn canvas_event(*self, event: CanvasEvent) -> bool;
+
+    -- Return false to discard an incomplete paint and remount error UI.
+    fn paint(*self, target: *RasterCanvas, frame: CanvasFrame) -> bool;
+}
+
+pub struct CanvasSurface {
+    pub app: SilverApp,
+    pub scale: f32,
+    pub size: Size,
+    config: CanvasConfig,
+    dirty: bool = true,
+    pointer: ?Vec2 = null,
+    capture: ?u32 = null,
+    button: u8 = 0u8,
+    hover: ?u32 = null,
+}
+
+impl CanvasSurface {
+    pub fn new(config: CanvasConfig, width: u32, height: u32, dpi: f32) -> !GuiErr Self {
+        let w = width.as(f32);
+        let h = height.as(f32);
+        let scale = dpi.min(w / config.minimum.width.max(1.0f32)).min(h / config.minimum.height.max(1.0f32)).max(0.25f32);
+        let cfg = window_config { title: "Silver Canvas", width: width, height: height, scale_factor: scale }
+        var app = SilverApp.new_wgpu_fallback(cfg, config.theme)!;
+        app.fit_surface(width, height)!;
+        CanvasSurface { app: app, size: Size.new(w / scale, h / scale), scale: scale, config: config }
+    }
+
+    pub fn request_repaint(*self) {
+        self.dirty.* = true;
+    }
+
+    pub fn draw(*self, view: *T) -> !GuiErr bool
+    where
+        T,
+        requires T :- CanvasView,
+        requires T :- Component,
+        outcomes modify(self) and modify(view) and read(.heap) and write(.heap) and kill(self.app) and kill(.heap) and system(),
+    {
+        return false while not self.dirty.*;
+        view.prepare(self.size.*);
+        let _ = self.app.render_component(view)!;
+        let tag = self.config.tag.*;
+        let (rect, bg) = self.app.canvas_region(tag)!;
+        let frame = CanvasFrame { bounds: rect, scale: self.scale.* }
+        let area = frame.pixels(rect);
+        let clip = Rect.new(area.x.round(), area.y.round(), area.right().round() - area.x.round(), area.bottom().round() - area.y.round());
+        let target? = self.app.software_canvas() else { return error GuiErr.NotMounted; }
+
+        -- The component diff may be empty on a pan. Restore the whole clipped
+        -- backing before alpha compositing, even when no widget was patched.
+        target.push_clip(clip);
+        target.clear(bg);
+        let complete = view.paint(target, frame);
+        if not complete {
+            target.clear(bg);
+        }
+        target.pop_clip();
+        if not complete {
+            let _ = self.app.render_component(view)!;
+        }
+        self.dirty.* = false;
+        true
+    }
+
+    fn dispatch(*self, view: *T, event: CanvasEvent)
+    where
+        T,
+        requires T :- CanvasView,
+    {
+        if view.canvas_event(event) {
+            self.request_repaint();
+        }
+    }
+
+    fn controls(*self, view: *T)
+    where
+        T,
+        requires T :- CanvasView,
+    {
+        self.dispatch(view, CanvasEvent.controls(self.hover.*, self.capture.*));
+    }
+
+    fn cancel(*self, view: *T)
+    where
+        T,
+        requires T :- CanvasView,
+    {
+        self.pointer.* = null;
+        self.hover.* = null;
+        self.capture.* = null;
+        self.button.* = 0u8;
+        self.controls(view);
+    }
+
+    pub fn input(*self, view: *T, event: *DesktopEvent)
+    where
+        T,
+        requires T :- CanvasView,
+    {
+        let tag = self.config.tag.*;
+        event match {
+            .exposed => self.request_repaint(),
+            .key_down(key, mods) => self.dispatch(view, CanvasEvent.key(key.*, mods.*)),
+            .focus_lost => self.cancel(view),
+            .mouse_wheel(steps) => {
+                let at? = self.pointer.* else { return; }
+                if steps.* != 0i32 and self.app.hit_test_tag(at) == tag {
+                    self.dispatch(view, CanvasEvent.wheel(at, steps.*));
+                }
+            },
+            .mouse_down(x, y, b) => {
+                return while self.button.* != 0u8 or (b.* != 1u8 and b.* != 2u8);
+                let at = self.app.surface_point(Vec2.new(x.*.as(f32), y.*.as(f32)));
+                let hit? = self.app.hit_test_tag(at) else { return; }
+                return while b.* == 2u8 and hit != tag;
+                self.pointer.* = at;
+                self.button.* = b.*;
+                self.capture.* = hit;
+                self.hover.* = hit;
+                self.controls(view);
+            },
+            .mouse_move(x, y) => {
+                if x.* < 0i32 or y.* < 0i32 {
+                    self.cancel(view);
+                    return;
+                }
+                let at = self.app.surface_point(Vec2.new(x.*.as(f32), y.*.as(f32)));
+                let prior = self.pointer.*;
+                self.pointer.* = at;
+                if self.capture.* == tag {
+                    let prev? = prior else { return; }
+                    self.dispatch(view, CanvasEvent.drag(at.sub(prev)));
+                    return;
+                }
+                let hit = self.app.hit_test_tag(at);
+                if self.hover.* != hit {
+                    self.hover.* = hit;
+                    self.controls(view);
+                }
+            },
+            .mouse_up(x, y, b) => {
+                return while b.* != self.button.*;
+                let at = self.app.surface_point(Vec2.new(x.*.as(f32), y.*.as(f32)));
+                let old = self.capture.*;
+                self.pointer.* = at;
+                self.hover.* = self.app.hit_test_tag(at);
+                self.capture.* = null;
+                self.button.* = 0u8;
+                self.controls(view);
+                if old is pressed? do {
+                    return while pressed == tag or self.hover.* != pressed;
+                    self.dispatch(view, CanvasEvent.activate(pressed));
+                }
+            },
+            _ => {},
+        }
+    }
+
+    pub fn run(win: *DesktopWindow, config: CanvasConfig, view: *T) -> !GuiErr void
+    where
+        T,
+        requires T :- CanvasView,
+        requires T :- Component,
+    {
+        let (w, h) = win.physical_size();
+        var surface = Self.new(config, w, h, win.dpi_scale())!;
+        var frame = window_frame.WindowFrame {}
+        var resize = false;
+        var pending = false;
+        while true {
+            for _ in 0usize..128usize {
+                let event? = win.poll_event() else { break; }
+                event.ref match {
+                    .quit => {
+                        return;
+                    },
+                    .backend_failed => return error GuiErr.WindowFailed(WindowErr.DisplayUnavailable),
+                    .key_down(key, _) if key.* == DesktopKey.escape => {
+                        return;
+                    },
+                    .resized(_, _) => {
+                        resize = true;
+                        surface.cancel(view);
+                    },
+                    _ => surface.input(view, event.ref),
+                }
+            }
+            frame.update(win, config.theme)!;
+            if (resize or surface.dirty or pending) and win.frame_ready() {
+                if resize {
+                    let (width, height) = win.physical_size();
+                    surface = Self.new(config, width, height, win.dpi_scale())!;
+                    resize = false;
+                }
+                let _ = surface.draw(view)!;
+                pending = not win.present_bytes(surface.app.rgba_bytes());
+            }
+            win.wait_event();
+        }
+    }
+}

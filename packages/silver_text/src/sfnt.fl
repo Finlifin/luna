@@ -5,6 +5,7 @@
 use std.collections.Vec;
 use std.prelude.*;
 
+pub const TTC_MAGIC: u32 = 0x74746366u32; -- ttcf
 pub const SFNT_TRUETYPE_MAGIC: u32 = 0x00010000u32;
 pub const SFNT_OPENTYPE_MAGIC: u32 = 0x4F54544Fu32; -- 'OTTO'
 pub const SFNT_APPLE_TRUE_MAGIC: u32 = 0x74727565u32; -- 'true'
@@ -109,31 +110,57 @@ pub struct SfntDirectory {
 
 impl SfntDirectory {
     pub fn parse(data: Slice<u8>) -> !FontErr Self {
-        if data.len() < 12usize {
-            return error FontErr.InvalidHeader;
+        Self.parse_face(data, 0u32)
+    }
+
+    -- TTC directories share tables. Record offsets remain file-relative,
+    -- even when the selected face directory starts in the middle of the file.
+    pub fn face_count(data: Slice<u8>) -> !FontErr u32 {
+        return error FontErr.InvalidHeader while data.len() < 12usize;
+        let magic = read_be_u32(data, 0usize).unwrap_or(0u32);
+        if magic != TTC_MAGIC {
+            return error FontErr.InvalidHeader while magic != SFNT_TRUETYPE_MAGIC and magic != SFNT_OPENTYPE_MAGIC and magic != SFNT_APPLE_TRUE_MAGIC;
+            return 1u32;
         }
-        let magic = read_be_u32(data, 0usize) match {
-            v? => v,
-            null => return error FontErr.InvalidHeader,
+        let version = read_be_u32(data, 4usize).unwrap_or(0u32);
+        return error FontErr.InvalidHeader while version != 0x00010000u32 and version != 0x00020000u32;
+        let count = read_be_u32(data, 8usize).unwrap_or(0u32);
+        return error FontErr.InvalidHeader while count == 0u32;
+        let footer = if version == 0x00020000u32 { 12u64 } else { 0u64 }
+        return error FontErr.TruncatedTable while 12u64 + 4u64 * count.as(u64) + footer > data.len().as(u64);
+        count
+    }
+
+    pub fn parse_face(data: Slice<u8>, index: u32) -> !FontErr Self {
+        let count = Self.face_count(data)!;
+        return error FontErr.InvalidTableOffset while index >= count;
+        var base = 0usize;
+        if read_be_u32(data, 0usize).unwrap_or(0u32) == TTC_MAGIC {
+            let offset? = read_be_u32(data, 12usize + 4usize * index.as(usize)) else { return error FontErr.TruncatedTable; }
+            base = offset.as(usize);
+            let footer = if read_be_u32(data, 4usize).unwrap_or(0u32) == 0x00020000u32 { 12usize } else { 0usize }
+            return error FontErr.InvalidTableOffset while base < 12usize + 4usize * count.as(usize) + footer or base > data.len();
+            return error FontErr.TruncatedTable while data.len() - base < 12usize;
         }
+        let magic = read_be_u32(data, base).unwrap_or(0u32);
         if magic != SFNT_TRUETYPE_MAGIC and magic != SFNT_OPENTYPE_MAGIC and magic != SFNT_APPLE_TRUE_MAGIC {
             return error FontErr.InvalidHeader;
         }
-        let num_tables = read_be_u16(data, 4usize) match {
+        let num_tables = read_be_u16(data, base + 4usize) match {
             v? => v.as(usize),
             null => return error FontErr.InvalidHeader,
         }
         if num_tables == 0usize {
             return error FontErr.InvalidHeader;
         }
-        let dir_end = 12usize + num_tables * 16usize;
+        let dir_end = base + 12usize + num_tables * 16usize;
         if dir_end > data.len() {
             return error FontErr.TruncatedTable;
         }
 
         var tables = Vec<SfntTableRecord>.new();
         for i in 0usize..num_tables {
-            let rec_off = 12usize + i * 16usize;
+            let rec_off = base + 12usize + i * 16usize;
             let tag = read_be_u32(data, rec_off) match {
                 v? => v,
                 null => return error FontErr.TruncatedTable,

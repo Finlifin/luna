@@ -26,7 +26,8 @@ typedef struct {
   size_t capacity[5];
   WGPUTexture texture;
   WGPUTextureFormat format;
-  uint32_t width, height, generation, entries;
+  uint32_t width, height;
+  AtlasCursor atlas;
   uint64_t commit;
   atomic_bool failed;
 } Web;
@@ -132,12 +133,18 @@ static bool create_pipeline(Web *w) {
   w->layout = wgpuRenderPipelineGetBindGroupLayout(w->pipeline, 0);
   return w->layout && !w->failed;
 }
-static void *web_open(struct wl_display *display, struct wl_surface *surface) {
+static Web *open_backend(struct wl_display *display, struct wl_surface *surface,
+                         WGPUInstanceBackend backends) {
   Web *w = calloc(1, sizeof *w);
   if (!w)
     return NULL;
   atomic_init(&w->failed, false);
   WGPUInstanceDescriptor instance = WGPU_INSTANCE_DESCRIPTOR_INIT;
+  WGPUInstanceExtras extras = {0};
+  extras.chain.sType = (WGPUSType)WGPUSType_InstanceExtras;
+  extras.backends = backends;
+  extras.flags = WGPUInstanceFlag_Default;
+  instance.nextInChain = &extras.chain;
   w->instance = wgpuCreateInstance(&instance);
   if (!w->instance)
     goto fail;
@@ -209,6 +216,13 @@ fail:
   return NULL;
 }
 
+static void *web_open(struct wl_display *display, struct wl_surface *surface) {
+  // Avoid initializing a second graphics stack on Vulkan-capable desktops.
+  // Retain adapter discovery on machines without a usable Vulkan device.
+  Web *w = open_backend(display, surface, WGPUInstanceBackend_Vulkan);
+  return w ? w : open_backend(display, surface, WGPUInstanceBackend_All);
+}
+
 // Queue writes are ordered against previous submissions. Keep bindings stable
 // until a growing span needs a larger allocation.
 static bool upload(Web *w, unsigned i, const void *src, size_t size) {
@@ -242,15 +256,43 @@ static bool update(Web *w, const GpuFrame *frame) {
       return false;
     w->commit = frame->commit;
   }
-  if (!w->buffers[1] || frame->generation != w->generation ||
-      frame->entries != w->entries) {
+  if (!atlas_continues(w->atlas, frame)) {
+    w->atlas = (AtlasCursor){0};
     if (!upload(w, 1, frame->mask, (size_t)frame->mask_w * frame->mask_h) ||
         !upload(w, 2, frame->color,
                 (size_t)frame->color_w * frame->color_h * 4))
       return false;
-    w->generation = frame->generation;
-    w->entries = frame->entries;
+  } else if (w->atlas.entries != frame->entries) {
+    // Queue writes require word alignment. Merge adjacent shelves into one
+    // contiguous write per changed plane instead of queuing each glyph row.
+    size_t start[3] = {0, SIZE_MAX, SIZE_MAX}, end[3] = {0};
+    for (uint32_t i = w->atlas.entries; i < frame->entries; ++i) {
+      AtlasRegion r = frame->regions[i];
+      if (!r.w || !r.h)
+        continue;
+      AtlasPatch p;
+      if (!atlas_patch(frame, r, &p))
+        return false;
+      unsigned b = p.binding;
+      size_t last = p.offset + (p.rows - 1) * p.stride + p.bytes;
+      if (p.offset < start[b])
+        start[b] = p.offset & ~(size_t)3;
+      if (last > end[b])
+        end[b] = (last + 3) & ~(size_t)3;
+    }
+    for (unsigned b = 1; b <= 2; ++b) {
+      if (!end[b])
+        continue;
+      if (end[b] > w->capacity[b])
+        return false;
+      const uint8_t *plane = b == 1 ? frame->mask : frame->color;
+      wgpuQueueWriteBuffer(w->queue, w->buffers[b], start[b], plane + start[b],
+                           end[b] - start[b]);
+    }
+    if (w->failed)
+      return false;
   }
+  w->atlas = atlas_cursor(frame);
   struct {
     float width, height;
     uint32_t mask, color;
@@ -345,5 +387,5 @@ static bool web_present(void *ctx) {
   w->texture = NULL;
   return status == WGPUStatus_Success && !w->failed;
 }
-const SilverWebGPU silver_webgpu_v1 = {web_open, web_draw, web_present,
+const SilverWebGPU silver_webgpu_v2 = {web_open, web_draw, web_present,
                                        web_close};

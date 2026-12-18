@@ -1,9 +1,68 @@
 #include "wayland.c"
 #include <assert.h>
 #include <stdio.h>
-int main(void) {
-  Window *w = sw_open("Silver native test", 484, 728);
+
+static void test_caption_input(void) {
+  Window w = {.w = 400, .h = 300, .scale = 168};
+  w.caption.height = CAPTION_HEIGHT;
+  assert(caption_hit(&w, 378, 18) == CAPTION_CLOSE);
+  assert(caption_hit(&w, 334, 18) == CAPTION_ZOOM);
+  assert(caption_hit(&w, 290, 18) == CAPTION_MIN);
+  assert(!caption_hit(&w, 180, 18) && !caption_hit(&w, 399, 36));
+  assert(resize_edge(&w, true, 1, 1) == XDG_TOPLEVEL_RESIZE_EDGE_TOP_LEFT);
+  assert(resize_edge(&w, false, 399, 299) ==
+         XDG_TOPLEVEL_RESIZE_EDGE_BOTTOM_RIGHT);
+  assert(!resize_edge(&w, false, 50, 0));
+  w.caption.maximized = true;
+  assert(!resize_edge(&w, true, 1, 1));
+  caption_motion(&w, true, 378, 18);
+  assert(caption_button(&w, true, 0, 100, 272, true));
+  caption_motion(&w, true, 334, 18);
+  assert(caption_button(&w, true, 0, 101, 272, false));
+  assert(!w.count && !w.caption.down);
+  caption_motion(&w, true, 378, 18);
+  assert(caption_button(&w, true, 0, 110, 272, true));
+  assert(caption_button(&w, true, 0, 111, 272, false));
+  assert(w.count == 1 && w.queue[w.head].kind == 1 && !w.closed);
+}
+
+static void test_caption_surface(void) {
+  Window *w = sw_open_mode("Silver caption", 420, 300, DECOR_CLIENT);
   assert(w);
+  CaptionInfo ci;
+  if (w->caption.client && w->caption.manager) {
+    assert(sw_caption_info(w, &ci, 0));
+    assert(ci.width == sw_width(w) && ci.height == pixels(36, w->scale));
+    assert(!strcmp(ci.title, "Silver caption"));
+    uint8_t *data = calloc((size_t)ci.width * ci.height, 4);
+    assert(data && !sw_caption_present(w, data, ci.width - 1, ci.height));
+    assert(sw_caption_present(w, data, ci.width, ci.height));
+    free(data);
+    assert(!sw_caption_info(w, &ci, 0));
+    sw_title(w, "New title");
+    assert(sw_caption_info(w, &ci, 0) && !strcmp(ci.title, "New title"));
+    int width = w->w, height = w->h;
+    w->caption.next_fullscreen = true;
+    w->next_w = 900;
+    w->next_h = 600;
+    caption_configure(w);
+    assert(!sw_caption_info(w, &ci, 1) && w->h == 600);
+    w->caption.next_fullscreen = false;
+    w->next_w = w->next_h = 0;
+    caption_configure(w);
+    assert(w->w == width && w->h == height && sw_caption_info(w, &ci, 0));
+    decoration(w, NULL, ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE);
+    caption_configure(w);
+  }
+  assert(!w->caption.height && !sw_caption_info(w, &ci, 1));
+  sw_close(w);
+}
+
+int main(void) {
+  test_caption_input();
+  test_caption_surface();
+  Window *w = sw_open("Silver native test", 484, 728);
+  assert(w && !w->caption.surface);
   assert(cursor_size(NULL) == 24 && cursor_size("") == 24);
   assert(cursor_size("48") == 48 && cursor_size("0") == 24);
   assert(cursor_size("42px") == 24 && cursor_size("-1") == 24);
@@ -64,7 +123,9 @@ int main(void) {
     Gpu *gpu = web ? sw_webgpu_open(w) : sw_gpu_open(w);
     assert(gpu && sw_gpu_active(w) == !web);
     assert((web ? sw_gpu_open(w) : sw_webgpu_open(w)) == NULL);
-    uint32_t data[36] = {0}, texel = 0xffffffff;
+    uint32_t data[36] = {0}, color[4] = {0};
+    uint8_t mask[12] = {0};
+    const AtlasRegion regions[] = {{1, 1, 2, 2, 0}, {1, 0, 1, 2, 1}};
     float quad[24] = {8, 8, 100, 60, 0, 0, 0, 0, 0.3f, 0.6f, 0.9f, 1,
                       0, 0, 0,   0,  0, 0, 0, 0, 0,    0,    320,  180};
     memcpy(data, quad, sizeof quad);
@@ -76,20 +137,37 @@ int main(void) {
         while (sw_poll(w, &e))
           assert(!w->closed);
       }
+      // Both slots start empty, then one skips a mask-only update. Reuse
+      // the entry count across a replacement and a generation change.
+      if (i == 2)
+        mask[5] = mask[6] = mask[9] = mask[10] = 0xff;
+      if (i == 3)
+        color[1] = color[3] = 0xff001122;
+      if (i >= 4)
+        mask[5] = i;
       GpuFrame frame = {.instances = data,
                         .count = 1,
                         .width = sw_width(w),
                         .height = sw_height(w),
-                        .mask = &texel,
-                        .color = &texel,
+                        .mask = mask,
+                        .color = color,
                         .mask_w = 4,
-                        .mask_h = 1,
-                        .color_w = 1,
-                        .color_h = 1,
+                        .mask_h = 3,
+                        .color_w = 2,
+                        .color_h = 2,
+                        .atlas_id = i == 4 ? 2 : 1,
+                        .generation = i == 5,
+                        .entries = i < 2 ? 0 : i == 2 ? 1 : 2,
+                        .regions = regions,
                         .clear = {0, 0, 0, 1}};
       if (i % 2 == 0)
         assert(sw_gpu_wait(gpu));
-      assert(sw_gpu_draw(gpu, &frame));
+      assert(sw_gpu_draw_v2(gpu, &frame));
+      if (!web) {
+        Flight *slot = &gpu->flights[gpu->slot];
+        assert(!memcmp(slot->data[1].map, mask, sizeof mask));
+        assert(!memcmp(slot->data[2].map, color, sizeof color));
+      }
       assert(gpu->pending);
       if (gpu->tick)
         assert(!sw_gpu_present(gpu) && gpu->pending);

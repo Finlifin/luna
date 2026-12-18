@@ -623,6 +623,8 @@ pub enum SignatureGuarantee<'a> {
     KillInteriorPath(u32, &'a [u32]),
     KillAllocationPath(u32, &'a [u32]),
     ReachNested(u32),
+    /// The sole result target is the allocation of an inline field.
+    ReachAllocation(u32, &'a [u32]),
     ReachDeref(u32, &'a [u32]),
     Read(u32, &'a [u32]),
     Write(u32, &'a [u32]),
@@ -657,10 +659,13 @@ impl<'a> SignatureGuarantee<'a> {
             Self::KillInterior(slot) => out.extend([6, slot]),
             Self::KillInteriorPath(slot, []) => out.extend([6, slot]),
             Self::KillAllocationPath(slot, []) => out.extend([23, slot]),
-            Self::KillInteriorPath(slot, path) | Self::KillAllocationPath(slot, path) => {
+            Self::KillInteriorPath(slot, path)
+            | Self::KillAllocationPath(slot, path)
+            | Self::ReachAllocation(slot, path) => {
                 let tag = match self {
                     Self::KillInteriorPath(..) => 27,
-                    _ => 28,
+                    Self::KillAllocationPath(..) => 28,
+                    _ => 29,
                 };
                 out.extend([tag, slot, path.len() as u32]);
                 out.extend_from_slice(path);
@@ -719,7 +724,7 @@ impl<'a> SignatureGuarantee<'a> {
                         17 => Self::GhostAlignment(slot, *words.split_off_first()?),
                         13 => Self::ReachStatic(slot),
                         14 => Self::ReachSubset(slot, *words.split_off_first()?),
-                        8..=11 | 27 | 28 => {
+                        8..=11 | 27..=29 => {
                             let n = *words.split_off_first()? as usize;
                             let path = words.split_off(..n)?;
                             match tag {
@@ -728,7 +733,8 @@ impl<'a> SignatureGuarantee<'a> {
                                 10 => Self::Write(slot, path),
                                 11 => Self::ReachDeref(slot, path),
                                 27 => Self::KillInteriorPath(slot, path),
-                                _ => Self::KillAllocationPath(slot, path),
+                                28 => Self::KillAllocationPath(slot, path),
+                                _ => Self::ReachAllocation(slot, path),
                             }
                         }
                         _ => return None,

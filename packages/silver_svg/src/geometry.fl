@@ -1,0 +1,253 @@
+use reader.{Reader, SvgErr, letter}
+use silver_layout.Vec2;
+use std.collections.Vec;
+use std.prelude.*;
+
+const PI: f32 = 3.141592654f32;
+
+struct Matrix {
+    a: f32 = 1.0f32,
+    b: f32 = 0.0f32,
+    c: f32 = 0.0f32,
+    d: f32 = 1.0f32,
+    e: f32 = 0.0f32,
+    f: f32 = 0.0f32,
+}
+
+derive Clone, Copy for Matrix;
+
+impl Matrix {
+    fn point(self, p: Vec2) -> Vec2 = Vec2.new(self.a * p.x + self.c * p.y + self.e, self.b * p.x + self.d * p.y + self.f);
+
+    fn concat(self, m: Self) -> !SvgErr Self {
+        let t = self.point(Vec2.new(m.e, m.f));
+        let result = Matrix {
+            a: self.a * m.a + self.c * m.b,
+            b: self.b * m.a + self.d * m.b,
+            c: self.a * m.c + self.c * m.d,
+            d: self.b * m.c + self.d * m.d,
+            e: t.x,
+            f: t.y,
+        }
+        let norm = result.a.abs() + result.b.abs() + result.c.abs() + result.d.abs() + t.x.abs() + t.y.abs();
+        return error SvgErr.InvalidNumber while not norm.is_finite() or norm > 1.0e8f32;
+        result
+    }
+
+    fn parse(s: str) -> !SvgErr Self {
+        var cur = Reader {}
+        var m = Matrix {}
+        while not cur.done(s) {
+            let key = cur.name(s)!;
+            cur.spaces(s);
+            return error SvgErr.Syntax while not cur.take(s, 40u8);
+            let first = cur.number(s)!;
+            cur.spaces(s);
+            let extra = cur.peek(s) != 41u8;
+            let next = key match {
+                "translate" => Matrix { e: first, f: if extra { cur.number(s)! } else { 0.0f32 } },
+                "scale" => Matrix { a: first, d: if extra { cur.number(s)! } else { first } },
+                "rotate" => {
+                    let x = if extra { cur.number(s)! } else { 0.0f32 }
+                    let y = if extra { cur.number(s)! } else { 0.0f32 }
+                    let a = first * (PI / 180.0f32);
+                    let co = a.cos();
+                    let si = a.sin();
+                    Matrix { a: co, b: si, c: -si, d: co, e: x - co * x + si * y, f: y - si * x - co * y }
+                },
+                "matrix" => Matrix { a: first, b: cur.number(s)!, c: cur.number(s)!, d: cur.number(s)!, e: cur.number(s)!, f: cur.number(s)! },
+                _ => return error SvgErr.Unsupported,
+            }
+            cur.spaces(s);
+            return error SvgErr.Syntax while not cur.take(s, 41u8);
+            cur.spaces(s);
+            if cur.take(s, 44u8) {
+                return error SvgErr.Syntax while cur.done(s);
+            }
+            m = m.concat(next)!;
+        }
+        m
+    }
+}
+
+struct Edge {
+    a: Vec2,
+    b: Vec2,
+    closing: bool,
+}
+
+derive Clone, Copy for Edge;
+
+struct Path {
+    edges: Vec<Edge>,
+    start: Vec2,
+    pen: Vec2,
+    scale: f32,
+}
+
+impl Path {
+    fn new(m: Matrix) -> Self {
+        Path { edges: Vec<Edge>.new(), start: Vec2.zero(), pen: Vec2.zero(), scale: (m.a.abs() + m.b.abs()).max(m.c.abs() + m.d.abs()) }
+    }
+
+    fn edge(*self, to: Vec2, closing: bool) -> !SvgErr void {
+        return error SvgErr.LimitExceeded while self.edges.len() >= 32768usize;
+        return error SvgErr.InvalidNumber while not to.x.is_finite() or not to.y.is_finite() or to.x.abs() > 1.0e8f32 or to.y.abs() > 1.0e8f32;
+        let from = self.pen.*;
+        if from.x != to.x or from.y != to.y {
+            self.edges.push(Edge { a: from, b: to, closing: closing });
+        }
+        self.pen.* = to;
+    }
+
+    fn line(*self, p: Vec2) -> !SvgErr void = self.edge(p, false);
+
+    fn begin(*self, p: Vec2) -> !SvgErr void {
+        self.edge(self.start.*, true)!;
+        self.start.* = p;
+        self.pen.* = p;
+    }
+
+    fn cubic(*self, b: Vec2, c: Vec2, d: Vec2) -> !SvgErr void {
+        let a = self.pen.*;
+        let curvature = a.add(c).sub(b.scale(2.0f32)).length().max(b.add(d).sub(c.scale(2.0f32)).length());
+        let n = (curvature * self.scale.* * 6.0f32).sqrt().ceil().max(1.0f32).min(512.0f32).as(usize);
+        for i in 1usize..n {
+            let t = i.as(f32) / n.as(f32);
+            let u = 1.0f32 - t;
+            self.line(a.scale(u * u * u).add(b.scale(3.0f32 * u * u * t)).add(c.scale(3.0f32 * u * t * t)).add(d.scale(t * t * t)))!;
+        }
+        self.line(d)!
+    }
+
+    fn quad(*self, b: Vec2, d: Vec2) -> !SvgErr void {
+        let a = self.pen.*;
+        self.cubic(a.add(b.sub(a).scale(2.0f32 / 3.0f32)), d.add(b.sub(d).scale(2.0f32 / 3.0f32)), d)!
+    }
+
+    fn ellipse(*self, center: Vec2, x_axis: Vec2, y_axis: Vec2, begin: f32, sweep: f32, end: Vec2) -> !SvgErr void {
+        let radius = x_axis.length().max(y_axis.length()) * self.scale.*;
+        let n = (sweep.abs() * radius.sqrt()).ceil().min(1024.0f32).max(4.0f32).as(usize);
+        for i in 1usize..n {
+            let t = begin + sweep * i.as(f32) / n.as(f32);
+            self.line(center.add(x_axis.scale(t.cos())).add(y_axis.scale(t.sin())))!;
+        }
+        self.line(end)!
+    }
+
+    fn arc(*self, radii: Vec2, rotation: f32, large: bool, forward: bool, to: Vec2) -> !SvgErr void {
+        var rx = radii.x.abs();
+        var ry = radii.y.abs();
+        let from = self.pen.*;
+        if rx == 0.0f32 or ry == 0.0f32 or (from.x == to.x and from.y == to.y) {
+            return self.line(to);
+        }
+
+        -- Map endpoints to the unit circle, enlarge undersized radii, then
+        -- choose the center on the side specified by the two SVG arc flags.
+        let rad = rotation * (PI / 180.0f32);
+        let co = rad.cos();
+        let si = rad.sin();
+        let half = from.sub(to).scale(0.5f32);
+        var x = (co * half.x + si * half.y) / rx;
+        var y = (co * half.y - si * half.x) / ry;
+        let dist = x * x + y * y;
+        return error SvgErr.InvalidNumber while not dist.is_finite() or dist == 0.0f32;
+        let k = dist.sqrt().max(1.0f32);
+        x /= k;
+        y /= k;
+        rx *= k;
+        ry *= k;
+        let factor = (1.0f32 / dist - 1.0f32).max(0.0f32).sqrt() * (if large == forward { -1.0f32 } else { 1.0f32 });
+        let cx = y * factor;
+        let cy = -x * factor;
+        let u = Vec2.new(co * rx, si * rx);
+        let v = Vec2.new(-si * ry, co * ry);
+        let center = from.add(to).scale(0.5f32).add(u.scale(cx)).add(v.scale(cy));
+        let angle = builtin.math.atan2(y - cy, x - cx);
+        var sweep = builtin.math.atan2(-y - cy, -x - cx) - angle;
+        if forward and sweep < 0.0f32 {
+            sweep += 2.0f32 * PI;
+        }
+        if not forward and sweep > 0.0f32 {
+            sweep -= 2.0f32 * PI;
+        }
+        self.ellipse(center, u, v, angle, sweep, to)!
+    }
+
+    fn parse(*self, s: str) -> !SvgErr void {
+        var r = Reader {}
+        var command = 0u8;
+        var previous = 0u8;
+        var control = Vec2.zero();
+        while not r.done(s) {
+            if letter(r.peek(s)) {
+                command = r.peek(s);
+                r.pos += 1u64;
+            }
+            let relative = command >= 97u8;
+            let op = if relative { command - 32u8 } else { command }
+            return error SvgErr.Syntax while op == 0u8 or (previous == 0u8 and op != 77u8);
+            let p = self.pen.*;
+            let base = if relative { p } else { Vec2.zero() }
+            let reflected = p.scale(2.0f32).sub(control);
+            op match {
+                77u8 => {
+                    self.begin(pair(r.ref, s, base)!)!;
+                    command = if relative { 108u8 } else { 76u8 }
+                },
+                76u8 => self.line(pair(r.ref, s, base)!)!,
+                72u8 => self.line(Vec2.new(base.x + r.number(s)!, p.y))!,
+                86u8 => self.line(Vec2.new(p.x, base.y + r.number(s)!))!,
+                81u8 or 84u8 => {
+                    control = when {
+                        op == 81u8 => pair(r.ref, s, base)!,
+                        previous == 81u8 or previous == 84u8 => reflected,
+                        else => p,
+                    }
+                    self.quad(control, pair(r.ref, s, base)!)!;
+                },
+                67u8 or 83u8 => {
+                    let first = when {
+                        op == 67u8 => pair(r.ref, s, base)!,
+                        previous == 67u8 or previous == 83u8 => reflected,
+                        else => p,
+                    }
+                    control = pair(r.ref, s, base)!;
+                    self.cubic(first, control, pair(r.ref, s, base)!)!;
+                },
+                65u8 => {
+                    let radii = pair(r.ref, s, Vec2.zero())!;
+                    let rot = r.number(s)!;
+                    let big = flag(r.ref, s)!;
+                    let forward = flag(r.ref, s)!;
+                    let to = pair(r.ref, s, base)!;
+                    self.arc(radii, rot, big, forward, to)!;
+                },
+                90u8 => {
+                    self.line(self.start.*)!;
+                    command = 0u8;
+                },
+                _ => return error SvgErr.Unsupported,
+            }
+            previous = op;
+        }
+        self.edge(self.start.*, true)!
+    }
+}
+
+fn flag(r: *Reader, s: str) -> !SvgErr bool {
+    r.spaces(s);
+    if r.take(s, 44u8) {
+        r.spaces(s);
+    }
+    return true while r.take(s, 49u8);
+    return false while r.take(s, 48u8);
+    error SvgErr.Syntax
+}
+
+fn pair(r: *Reader, s: str, base: Vec2) -> !SvgErr Vec2 {
+    let x = r.number(s)!;
+    let y = r.number(s)!;
+    Vec2.new(base.x + x, base.y + y)
+}

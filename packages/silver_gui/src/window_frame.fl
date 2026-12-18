@@ -1,0 +1,192 @@
+-- Caption painting stays on the UI thread and uses a private, small glyph
+-- cache. It can run while a renderer owns the document atlas.
+use app.GuiErr;
+use colors.ColorScheme;
+use silver_draw.RenderErr;
+use silver_layout.{CornerRadii, Rect, Vec2}
+use silver_raster.{FillStyle, RasterCanvas}
+use silver_text.{GlyphAtlas, TextLayout, TextShaper, TextStyle}
+use silver_window.WindowErr;
+use silver_window.native.{Caption, CaptionButton, DesktopWindow}
+use std.prelude.*;
+use style.linear_rgb;
+use theme.Theme;
+use wgpu_kit.LinearColor;
+
+struct Title {
+    text: String,
+    px: u16,
+    atlas: GlyphAtlas,
+    layout: TextLayout,
+}
+
+impl Title {
+    fn shape(text: str, px: u16) -> ?Self {
+        Self.new(text, px)! {
+            _ => return null,
+        }
+    }
+
+    fn new(text: str, px: u16) -> !silver_text.FontErr Self {
+        var atlas = GlyphAtlas.new(512u32, 256u32, 128u32, 128u32)!;
+        var shaper = TextShaper.new(64usize)!;
+        let layout = shaper.layout_text(atlas.ref, text, TextStyle.new(px), 0.0f32)!;
+        Title { text: String.from_str(text), px: px, atlas: atlas, layout: layout }
+    }
+}
+
+struct WindowFrame {
+    colors: ?ColorScheme = null,
+    title: ?Title = null,
+}
+
+fn line(target: *RasterCanvas, x: f32, y: f32, dx: f32, dy: f32, scale: f32, ink: LinearColor) {
+    target.stroke_capsule(Vec2.new(x, y), Vec2.new(x + dx, y + dy), scale * 0.64f32, ink);
+}
+
+fn control(target: *RasterCanvas, info: *Caption, theme: Theme, action: CaptionButton, index: f32) {
+    let s = info.scale.*;
+    let stride = info.button_width.*.as(f32);
+    let x = (info.width.*.as(f32) - stride * (index + 0.5f32)).floor() + 0.5f32;
+    let y = (info.height.*.as(f32) * 0.5f32).floor() + 0.5f32;
+    let hot = info.hover.* == action;
+    let down = hot and info.pressed.* == action;
+    let close = action == CaptionButton.close;
+    let ink = when {
+        hot and close => linear_rgb(0xffffffu32),
+        hot or info.active.* => theme.text_primary,
+        else => theme.text_secondary,
+    }
+    if hot {
+        let side = (27.0f32 * s).min(stride - 2.0f32);
+        let bg = when {
+            close => linear_rgb(if down { 0x962D36u32 } else { 0xBE3945u32 }),
+            down => linear_rgb(theme.colors().pressed),
+            else => linear_rgb(theme.colors().hover),
+        }
+        target
+            .fill_rounded_rect(
+                Rect.new(x - side * 0.5f32, y - side * 0.5f32, side, side),
+                CornerRadii.uniform(side * 0.5f32),
+                FillStyle.solid(bg),
+                0.0f32,
+                bg,
+                false,
+            );
+    }
+    let d = (4.5f32 * s).round();
+    action match {
+        .minimize => line(target, x - d, y, 2.0f32 * d, 0.0f32, s, ink),
+        .close => {
+            line(target, x - d, y - d, 2.0f32 * d, 2.0f32 * d, s, ink);
+            line(target, x + d, y - d, -2.0f32 * d, 2.0f32 * d, s, ink);
+        },
+        .maximize => {
+            let shift = if info.maximized.* { (2.5f32 * s).round() } else { 0.0f32 }
+            let side = d * 2.0f32 - shift;
+            let left = x - d;
+            let top = y - d + shift;
+            line(target, left, top, side, 0.0f32, s, ink);
+            line(target, left, top, 0.0f32, side, s, ink);
+            line(target, left + side, top, 0.0f32, side, s, ink);
+            line(target, left, top + side, side, 0.0f32, s, ink);
+            if info.maximized.* {
+                line(target, left + shift, y - d, side, 0.0f32, s, ink);
+                line(target, x + d, y - d, 0.0f32, side, s, ink);
+            }
+        },
+    }
+}
+
+impl WindowFrame {
+    fn paint(*self, info: *Caption, theme: Theme) -> !GuiErr RasterCanvas {
+        var canvas = RasterCanvas.new(info.width.*, info.height.*)! {
+            e => return error GuiErr.RenderFailed(RenderErr.RasterFailed(e)),
+        }
+        var flags = canvas.flags();
+        flags.hdr_tone_map = false;
+        canvas.set_flags(flags);
+        canvas.clear(theme.surface);
+        let s = info.scale.*;
+        let w = info.width.*.as(f32);
+        let h = info.height.*.as(f32);
+        let pad = (17.0f32 * s).round();
+        let space = w - 3.0f32 * info.button_width.*.as(f32) - pad * 2.0f32;
+        if space > 0.0f32 and not info.title.is_empty() {
+            let px = (14.0f32 * s).round().max(1.0f32).as(u16);
+            if self.title is cached? do {
+                if cached.px.* != px or cached.text.as_str() != info.title.as_str() {
+                    self.title.* = null;
+                }
+            }
+            if self.title matches null {
+                -- Keep the window controls usable even if a title cannot be shaped.
+                self.title.* = Title.shape(info.title.as_str(), px);
+            }
+            if self.title is title? do {
+                let baseline = (h * 0.5f32 + px.as(f32) * 0.36f32).round();
+                let origin = Vec2.new(pad, baseline - title.layout.line_at(0usize).baseline_y);
+                canvas.push_clip(Rect.new(pad, 0.0f32, space, h));
+                canvas.blit_text_layout(title.atlas, title.layout, origin, if info.active.* { theme.text_primary } else { theme.text_secondary });
+                canvas.pop_clip();
+            }
+        }
+        control(canvas.ref, info, theme, .minimize, 2.0f32);
+        control(canvas.ref, info, theme, .maximize, 1.0f32);
+        control(canvas.ref, info, theme, .close, 0.0f32);
+        canvas.framebuffer().clear_rect(0u32, info.height.* - 1u32, info.width.*, 1u32, theme.border);
+        canvas
+    }
+
+    fn update(*self, win: *DesktopWindow, theme: Theme) -> !GuiErr void {
+        let colors = theme.colors();
+        let refresh = self.colors.* != colors;
+        self.colors.* = colors;
+        let info? = win.caption(.refresh = refresh) else { return; }
+        var painted = self.paint(info.ref, theme)!;
+        if not win.present_caption(painted.framebuffer().rgba_bytes(), info.width, info.height) {
+            return error GuiErr.WindowFailed(WindowErr.DisplayUnavailable);
+        }
+    }
+}
+
+test caption_tracks_theme_focus_and_window_state {
+    var painter = WindowFrame {}
+    var info = Caption {
+        width: 420u32,
+        height: 36u32,
+        button_width: 44u32,
+        hover: null,
+        pressed: null,
+        active: true,
+        maximized: false,
+        scale: 1.0f32,
+        title: String.from_str("Silver"),
+    }
+    let dark = Theme.silver_dark();
+    var normal = painter.paint(info.ref, dark)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    info.active = false;
+    var inactive = painter.paint(info.ref, dark)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    info.active = true;
+    info.maximized = true;
+    var restored = painter.paint(info.ref, dark)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    let a = normal.framebuffer().rgba_bytes();
+    let b = inactive.framebuffer().rgba_bytes();
+    let c = restored.framebuffer().rgba_bytes();
+    assert(not a.eq(b.ref) and not a.eq(c.ref));
+    info.hover = CaptionButton.close;
+    var light = painter.paint(info.ref, Theme.silver_light())! {
+        _ => builtin.control.runtime_abort(),
+    }
+    let bg = light.pixel_srgb(2u32, 2u32);
+    let other = normal.pixel_srgb(2u32, 2u32);
+    assert(bg[0usize].* > other[0usize].*);
+    let hot = light.pixel_srgb(398u32, 10u32);
+    assert(hot[0usize].* > hot[1usize].*);
+}

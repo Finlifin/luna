@@ -104,11 +104,13 @@ const Native: Type = DynamicLink {
     sw_viewport_open: fn(usize) -> i32,
     sw_viewport: fn(usize, usize, u32, u32, i32) -> i32,
     sw_gpu_active: fn(usize) -> i32,
-    sw_gpu_draw: fn(usize, usize) -> i32,
+    sw_gpu_draw_v2: fn(usize, usize) -> i32,
     sw_gpu_interrupt: fn(usize) -> void,
     sw_gpu_wait: fn(usize) -> i32,
     sw_gpu_present: fn(usize) -> i32,
-    sw_open: fn(usize, u32, u32) -> usize,
+    sw_open_mode: fn(usize, u32, u32, i32) -> usize,
+    sw_caption_info: fn(usize, usize, i32) -> i32,
+    sw_caption_present: fn(usize, usize, u32, u32) -> i32,
     sw_close: fn(usize) -> void,
     sw_title: fn(usize, usize) -> void,
     sw_copy: fn(usize, usize) -> i32,
@@ -149,6 +151,61 @@ struct NativeEvent {
     text: usize,
 }
 
+pub enum WindowDecoration {
+    system,
+    client,
+    hidden,
+    automatic,
+}
+
+derive Clone, Copy, Eq for WindowDecoration;
+
+pub enum CaptionButton {
+    close,
+    maximize,
+    minimize,
+}
+
+derive Clone, Copy, Eq for CaptionButton;
+
+impl CaptionButton {
+    fn decode(id: u32) -> ?Self {
+        id match {
+            1u32 => Self.close,
+            2u32 => Self.maximize,
+            3u32 => Self.minimize,
+            _ => null,
+        }
+    }
+}
+
+^attrs.packed.byte
+struct NativeCaption {
+    width: u32,
+    height: u32,
+    stride: u32,
+    hover: u32,
+    pressed: u32,
+    active: u32,
+    maximized: u32,
+    scale: u32,
+    title: usize,
+}
+
+derive Default for NativeCaption;
+
+pub struct Caption {
+    pub width: u32,
+    pub height: u32,
+    pub button_width: u32,
+    pub hover: ?CaptionButton,
+    pub pressed: ?CaptionButton,
+    pub active: bool,
+    pub maximized: bool,
+    pub scale: f32,
+    pub title: String,
+}
+
 pub enum QueueChoice {
     automatic,
     vulkan,
@@ -177,7 +234,7 @@ impl GpuQueue {
 
     pub unsafe fn wait_frame(*self) -> bool = self.api.sw_gpu_wait(self.device.*) != 0i32;
     pub unsafe fn present(*self) -> bool = self.api.sw_gpu_present(self.device.*) != 0i32;
-    pub unsafe fn submit(*self, frame: usize) -> bool = self.api.sw_gpu_draw(self.device.*, frame) != 0i32;
+    pub unsafe fn submit(*self, frame: usize) -> bool = self.api.sw_gpu_draw_v2(self.device.*, frame) != 0i32;
 }
 
 pub struct DesktopWindow {
@@ -187,14 +244,20 @@ pub struct DesktopWindow {
     button_mods: KeyMod,
 }
 
-fn open_handle(api: *Native, title: str, width: u32, height: u32) -> usize {
-    with_cstr(title, |p| unsafe { api.sw_open(p.addr(), width, height) })! {
+fn open_handle(api: *Native, title: str, width: u32, height: u32, decoration: WindowDecoration) -> usize {
+    let mode = decoration match {
+        .system => 0i32,
+        .client => 1i32,
+        .hidden => 2i32,
+        .automatic => 3i32,
+    }
+    with_cstr(title, |p| unsafe { api.sw_open_mode(p.addr(), width, height, mode) })! {
         _ => return 0usize,
     }
 }
 
 impl DesktopWindow {
-    pub fn open(title: str, width: u32, height: u32) -> !DesktopErr Self {
+    pub fn open(title: str, width: u32, height: u32, .decoration: WindowDecoration = .system) -> !DesktopErr Self {
         -- On Linux the dynamic loader resolves $ORIGIN against the executable.
         -- A packaged window library takes precedence over a system installation.
         var lib = Native.instantiate("\$ORIGIN/libsilver_window.so")! {
@@ -203,11 +266,35 @@ impl DesktopWindow {
                     _ => return error DesktopErr.NativeUnavailable,
                 },
         }
-        let handle = open_handle(lib.ref, title, width, height);
+        let handle = open_handle(lib.ref, title, width, height, decoration);
         if handle == 0usize {
             return error DesktopErr.CreateWindowFailed;
         }
         DesktopWindow { lib: lib, handle: handle, frame: SoftwareFrame.new(), button_mods: KeyMod.from_xkb(0u16) }
+    }
+
+    -- Client decoration is a separate surface. A description is returned
+    -- only while a redraw is due and a released SHM buffer is available.
+    pub fn caption(*self, .refresh: bool = false) -> ?Caption {
+        var raw = NativeCaption.default();
+        let ready = unsafe { self.lib.sw_caption_info(self.handle.*, builtin.mem.ptr_addr(raw.ref), refresh.select(1i32, 0i32)) }
+        return null while ready == 0i32;
+        Caption {
+            width: raw.width,
+            height: raw.height,
+            button_width: raw.stride,
+            hover: CaptionButton.decode(raw.hover),
+            pressed: CaptionButton.decode(raw.pressed),
+            active: raw.active != 0u32,
+            maximized: raw.maximized != 0u32,
+            scale: raw.scale.as(f32) / 120.0f32,
+            title: read_string(raw.title),
+        }
+    }
+
+    pub fn present_caption(*self, bytes: Slice<u8>, width: u32, height: u32) -> bool {
+        return false while bytes.len() != width.as(usize) * height.as(usize) * 4usize;
+        unsafe { self.lib.sw_caption_present(self.handle.*, bytes.as_addr(), width, height) } != 0i32
     }
 
     pub fn gpu_queue(*self, .choice: QueueChoice = .vulkan) -> &self GpuQueue {

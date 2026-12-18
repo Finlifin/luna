@@ -114,6 +114,10 @@ where
 
 -- ── Declarative UI Tree & Zero-Macro Variadic Collectors ─────────────────────
 pub enum UiNodeKind {
+    scroll_vertical,
+    scroll_horizontal,
+    scroll_track,
+    canvas,
     framebuffer,
     container,
     card,
@@ -168,11 +172,16 @@ pub struct UiProps {
     radius: ?f32,
     squircle: ?bool,
     elevated: bool,
+
+    -- Fixed document runs keep logical metrics and snap to the device grid.
+    -- The optional offset is in physical pixels, after snapping.
+    snapped_text_dx: ?u32,
     single_line: bool,
     text_align: f32,
     font_px: u16,
     tag: ?u32,
     progress_value: f32,
+    scroll_range: scroll.ScrollRange,
     spring_slot: ?u32,
     clip_children: bool,
 }
@@ -195,11 +204,13 @@ impl UiProps {
             radius: null,
             squircle: null,
             elevated: false,
+            snapped_text_dx: null,
             single_line: false,
             text_align: 0.0f32,
             font_px: 14u16,
             tag: null,
             progress_value: 0.0f32,
+            scroll_range: scroll.ScrollRange { target: 0.0f32, limit: 0.0f32 },
             spring_slot: null,
             clip_children: false,
         }
@@ -269,7 +280,11 @@ impl ExtendedVariadicCollector for WidgetProps<kind> where kind: Symbol {
                 inline if key == .grid_cols and kind != .grid {
                     meta.compilation.err("grid_cols requires a grid")
                 }
-                inline if (key == .single_line or key == .text_align or key == .font_px or key == .color) and kind != .label and kind != .button {
+                inline if
+                    (key == .snapped_text_dx or key == .single_line or key == .text_align or key == .font_px or key == .color)
+                        and kind != .label
+                        and kind != .button
+                {
                     meta.compilation.err("text properties require a label or button")
                 }
                 inline if key == .value or key == .progress_value {
@@ -342,7 +357,7 @@ impl UiNode {
         }
     }
 
-    fn decorate(*self) -> &self *Decoration {
+    fn decorate(*self) -> &self.decoration *Decoration {
         if self.decoration matches null {
             self.decoration.* = Box<Decoration>.new(Decoration { identity: Identity.position, animation: null, inks: InkSpans.new() });
         }
@@ -705,6 +720,12 @@ fn make_progress(ratio: f32, props: WidgetProps<.progress>) -> #[theme_ctx] UiNo
     }
     p.style = s;
     UiNode { projection: null, decoration: null, kind: UiNodeKind.progress, props: p, text: String.new(), children: Vec<UiNode>.new() }
+}
+
+-- A software paint target participates in ordinary layout and hit testing.
+-- Only framebuffer nodes are eligible for the external video feed.
+pub fn canvas(...props: WidgetProps<.canvas>) -> UiNode {
+    UiNode { projection: null, decoration: null, kind: UiNodeKind.canvas, props: props.props, text: String.new(), children: Vec<UiNode>.new() }
 }
 
 -- The platform source supplies the pixels. Only layout, clipping and the

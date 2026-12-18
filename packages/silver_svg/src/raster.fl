@@ -1,0 +1,155 @@
+use geometry.{Edge, Matrix, PI, Path}
+use reader.SvgErr;
+use silver_layout.{Rect, Vec2}
+use silver_raster.RasterCanvas;
+use std.collections.Vec;
+use std.prelude.*;
+use wgpu_kit.LinearColor;
+
+-- Assemble stroke outlines in user space so arbitrary affine transforms
+-- affect the pen as well as the center line. Keep all contours clockwise.
+fn outline(path: *Path, width: f32, round: bool) -> !SvgErr Path {
+    let radius = width * 0.5f32;
+    var shape = Path.new(Matrix {});
+    shape.scale = path.scale.*;
+    let count = path.edges.len();
+    for i in 0usize..count {
+        let edge = path.edges[i].*;
+        continue while edge.closing;
+        let delta = edge.b.sub(edge.a);
+        let len = delta.length();
+        continue while len == 0.0f32;
+        let offset = Vec2.new(-delta.y, delta.x).scale(radius / len);
+        let a = edge.a;
+        let b = edge.b;
+        shape.begin(a.add(offset))!;
+        shape.line(a.sub(offset))!;
+        shape.line(b.sub(offset))!;
+        shape.line(b.add(offset))!;
+        shape.line(shape.start)!;
+        let prev = if i > 0usize { i - 1usize } else { count - 1usize }
+        let connected = not path.edges[prev].closing.* and same(path.edges[prev].b.*, a);
+        if round or connected {
+            disk(shape.ref, a, radius)!;
+        }
+        if round and (i + 1usize == count or path.edges[i + 1usize].closing.* or not same(path.edges[i + 1usize].a.*, b)) {
+            disk(shape.ref, b, radius)!;
+        }
+    }
+    shape
+}
+
+fn same(a: Vec2, b: Vec2) -> bool = a.x == b.x and a.y == b.y;
+
+fn disk(path: *Path, center: Vec2, r: f32) -> !SvgErr void {
+    let u = Vec2.new(r, 0.0f32);
+    let v = Vec2.new(0.0f32, r);
+    path.begin(center.add(u))!;
+    path.ellipse(center, u, v, 0.0f32, 2.0f32 * PI, center.add(u))!
+}
+
+struct Crossing {
+    x: f32,
+    direction: i32,
+}
+
+derive Clone, Copy for Crossing;
+
+-- Deposit a signed step in two neighboring cells. Prefix summation then
+-- gives exact horizontal coverage for the sub-row without visiting its span.
+fn step(row: *Vec<f32>, x: f32, weight: f32) {
+    let limit = row.len() - 1usize;
+    let p = x.max(0.0f32).min(limit.as(f32));
+    let i = p.as(usize);
+    return while i >= limit;
+    let fraction = p - i.as(f32);
+    row[i].* += weight * (1.0f32 - fraction);
+    row[i + 1usize].* += weight * fraction;
+}
+
+fn sample(edges: *Vec<Edge>, y: f32, x0: f32, even: bool, hits: *Vec<Crossing>, row: *Vec<f32>, budget: *usize) -> !SvgErr void {
+    hits.clear();
+    for i in 0usize..edges.len() {
+        let edge = edges[i].*;
+        let a = edge.a;
+        let b = edge.b;
+        continue while y < a.y.min(b.y) or y >= a.y.max(b.y);
+        let x = a.x + (y - a.y) / (b.y - a.y) * (b.x - a.x) - x0;
+        let hit = Crossing { x: x, direction: if a.y < b.y { 1i32 } else { -1i32 } }
+        var at = hits.len();
+        hits.push(hit);
+        while at > 0usize and hits[at - 1usize].x.* > x {
+            return error SvgErr.LimitExceeded while budget.* == 0usize;
+            budget.* -= 1usize;
+            hits[at].* = hits[at - 1usize].*;
+            at -= 1usize;
+        }
+        hits[at].* = hit;
+    }
+    var winding = 0i32;
+    for i in 0usize..hits.len() {
+        let hit = hits[i].*;
+        let before = winding != 0i32;
+        winding = if even { 1i32 - winding } else { winding + hit.direction }
+        let after = winding != 0i32;
+        if before != after {
+            step(row, hit.x, if after { 0.25f32 } else { -0.25f32 });
+        }
+    }
+}
+
+fn fill(canvas: *RasterCanvas, clip: Rect, path: *Path, matrix: Matrix, color: LinearColor, even: bool, budget: *usize) -> !SvgErr void {
+    return while path.edges.len() == 0usize or color.a <= 0.0f32;
+    let w = canvas.width().as(f32);
+    let h = canvas.height().as(f32);
+    var left = w;
+    var top = h;
+    var right = 0.0f32;
+    var bottom = 0.0f32;
+    var edges = Vec<Edge>.with_capacity(path.edges.len());
+    for i in 0usize..path.edges.len() {
+        let e = path.edges[i].*;
+        let a = matrix.point(e.a);
+        let b = matrix.point(e.b);
+        continue while a.y == b.y;
+        edges.push(Edge { a: a, b: b, closing: false });
+        left = left.min(a.x).min(b.x);
+        top = top.min(a.y).min(b.y);
+        right = right.max(a.x).max(b.x);
+        bottom = bottom.max(a.y).max(b.y);
+    }
+    let x0 = left.floor().max((clip.x - 0.5f32).ceil()).max(0.0f32).min(w).as(usize);
+    let y0 = top.floor().max((clip.y - 0.5f32).ceil()).max(0.0f32).min(h).as(usize);
+    let x1 = right.ceil().min((clip.right() - 0.5f32).ceil()).max(0.0f32).min(w).as(usize);
+    let y1 = bottom.ceil().min((clip.bottom() - 0.5f32).ceil()).max(0.0f32).min(h).as(usize);
+    return while x0 >= x1 or y0 >= y1;
+
+    let size = x1 - x0;
+    let work = (size + edges.len() * 4usize) * (y1 - y0);
+    return error SvgErr.LimitExceeded while work > budget.*;
+    budget.* -= work;
+    var row = Vec<f32>.with_capacity(size + 1usize);
+    for _ in 0usize..(size + 1usize) {
+        row.push(0.0f32);
+    }
+    var hits = Vec<Crossing>.new();
+    let fb = canvas.framebuffer();
+    for y in y0..y1 {
+        for k in 0usize..4usize {
+            let sy = y.as(f32) + (k.as(f32) + 0.5f32) * 0.25f32;
+            sample(edges.ref, sy, x0.as(f32), even, hits.ref, row.ref, budget)!;
+        }
+        var alpha = 0.0f32;
+        var start = 0usize;
+        for j in 0usize..(size + 1usize) {
+            let inc = row[j].*;
+            continue while inc == 0.0f32 and j < size;
+            if alpha > 0.0f32 and start < j {
+                fb.blend_span((x0 + start).as(u32), (x0 + j).as(u32), y.as(u32), color.with_alpha(color.a * alpha.min(1.0f32)));
+            }
+            alpha += inc;
+            row[j].* = 0.0f32;
+            start = j;
+        }
+    }
+}

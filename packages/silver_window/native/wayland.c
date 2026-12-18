@@ -42,7 +42,10 @@ typedef struct PresentationClock {
   bool trace;
 } PresentationClock;
 
+#include "decoration.h"
+
 typedef struct Window {
+  Caption caption;
   PresentationClock clock;
   SilverDmaFeed *feed;
   bool feed_ready;
@@ -140,6 +143,7 @@ static void gpu_configure(Window *w) {
     wl_surface_set_buffer_scale(w->surface, w->scale / 120);
 }
 static void resize(Window *w) {
+  if (w->caption.height) w->caption.dirty = true;
   if (sw_width(w) < 1 || sw_height(w) < 1 ||
       (int64_t)sw_width(w) * sw_height(w) > 33554432) {
     w->closed = true;
@@ -153,14 +157,12 @@ static void ping(void *d, struct xdg_wm_base *s, uint32_t serial) {
   xdg_wm_base_pong(s, serial);
 }
 static const struct xdg_wm_base_listener shell_listener = {ping};
+static void caption_configure(Window *w);
 static void configure(void *d, struct xdg_surface *s, uint32_t serial) {
   Window *w = d;
   xdg_surface_ack_configure(s, serial);
   w->ready = true;
-  if (w->next_w > 0)
-    w->w = w->next_w;
-  if (w->next_h > 0)
-    w->h = w->next_h;
+  caption_configure(w);
   resize(w);
 }
 static const struct xdg_surface_listener configure_listener = {configure};
@@ -169,6 +171,14 @@ static void size_hint(void *d, struct xdg_toplevel *t, int32_t width,
   Window *w = d;
   w->next_w = width;
   w->next_h = height;
+  Caption *c = &w->caption;
+  c->next_maximized = c->next_activated = c->next_fullscreen = false;
+  uint32_t *item;
+  wl_array_for_each(item, states) {
+    if (*item == XDG_TOPLEVEL_STATE_ACTIVATED) c->next_activated = true;
+    if (*item == XDG_TOPLEVEL_STATE_MAXIMIZED) c->next_maximized = true;
+    if (*item == XDG_TOPLEVEL_STATE_FULLSCREEN) c->next_fullscreen = true;
+  }
 }
 static void close_window(void *d, struct xdg_toplevel *t) {
   // A toplevel close is a request. The client may keep drawing to confirm.
@@ -177,7 +187,10 @@ static void close_window(void *d, struct xdg_toplevel *t) {
 static const struct xdg_toplevel_listener top_listener = {
     .configure = size_hint, .close = close_window};
 static void decoration(void *d, struct zxdg_toplevel_decoration_v1 *t,
-                       uint32_t mode) {}
+                       uint32_t mode) {
+  Window *w = d;
+  w->caption.client = mode == ZXDG_TOPLEVEL_DECORATION_V1_MODE_CLIENT_SIDE;
+}
 static const struct zxdg_toplevel_decoration_v1_listener deco_listener = {
     decoration};
 static void apply_cursor(Window *w);
@@ -359,7 +372,7 @@ Gpu *sw_webgpu_open(Window *w) {
   if (!g->module)
     g->module = dlopen("libsilver_webgpu.so", RTLD_NOW | RTLD_LOCAL);
   if (g->module)
-    g->api = dlsym(g->module, "silver_webgpu_v1");
+    g->api = dlsym(g->module, "silver_webgpu_v2");
   if (!g->api) {
     fprintf(stderr, "Silver WebGPU module unavailable: %s\n", dlerror());
     gpu_drop(g);
@@ -519,6 +532,8 @@ int sw_viewport(Window *w, const ViewportFrame *v, uint32_t width,
 static uint32_t swap_rb(uint32_t c) {
   return (c & 0xff00) | ((c & 255) << 16) | ((c >> 16) & 255);
 }
+#include "caption.h"
+
 int sw_present(Window *w, const uint8_t *p, int width, int height, int native) {
   if (width != sw_width(w) || height != sw_height(w) || !p)
     return 0;
@@ -544,7 +559,9 @@ static void motion(void *d, struct wl_pointer *p, uint32_t time, wl_fixed_t x,
   Window *w = d;
   w->x = wl_fixed_to_int(x);
   w->y = wl_fixed_to_int(y);
-  mouse(w, 6, (int32_t)time);
+  bool title = p ? w->caption.inside : w->caption.touching;
+  caption_motion(w, title, w->x, w->y);
+  if (!title) mouse(w, 6, (int32_t)time);
 }
 static int cursor_size(const char *value) {
   if (!value || !*value)
@@ -574,6 +591,11 @@ static struct wl_cursor_image *cursor_image(Window *w, const char *name,
 static void apply_cursor(Window *w) {
   if (!w->pointer || !w->pointer_inside)
     return;
+  if (w->caption.edge && w->shape) {
+    wp_cursor_shape_device_v1_set_shape(w->shape, w->enter_serial,
+                                       edge_cursor(w->caption.edge));
+    return;
+  }
   const char *theme = getenv("XCURSOR_THEME");
   const char *size = getenv("XCURSOR_SIZE");
   // A compositor-managed cursor tracks desktop preference changes.
@@ -624,14 +646,23 @@ static void apply_cursor(Window *w) {
 static void enter(void *d, struct wl_pointer *p, uint32_t serial,
                   struct wl_surface *s, wl_fixed_t x, wl_fixed_t y) {
   Window *w = d;
-  motion(d, p, 0, x, y);
+  w->caption.inside = s == w->caption.surface;
   w->pointer_inside = true;
   w->enter_serial = serial;
+  motion(d, p, 0, x, y);
   apply_cursor(w);
 }
 static void leave(void *d, struct wl_pointer *p, uint32_t serial,
                   struct wl_surface *s) {
-  ((Window *)d)->pointer_inside = false;
+  Window *w = d;
+  w->pointer_inside = false;
+  w->caption.edge = 0;
+  if (w->caption.inside) {
+    w->caption.inside = false;
+    w->caption.down = w->caption.over = 0;
+    w->caption.dirty = true;
+    return;
+  }
   emit(d, 6, -1, -1, 0, NULL);
 }
 static int key_modifiers(struct xkb_state *s) {
@@ -653,12 +684,13 @@ static void button(void *d, struct wl_pointer *p, uint32_t serial,
   if (w->clock.trace)
     fprintf(stderr, "silver %s %llu\n", state ? "press" : "release",
             (unsigned long long)sw_now_ns());
+  if (caption_button(w, w->caption.inside, serial, time, code, state)) return;
   int id = code == 272 ? 1 : code == 273 ? 3 : 2;
   mouse(w, state ? 5 : 7, id | (key_modifiers(w->keys) << 8));
 }
 static void axis(void *d, struct wl_pointer *p, uint32_t time, uint32_t axis,
                  wl_fixed_t value) {
-  if (!axis && value)
+  if (!axis && value && !((Window *)d)->caption.inside)
     emit(d, 8, value < 0 ? 1 : -1, 0, 0, NULL);
 }
 static const struct wl_pointer_listener pointer_listener = {.enter = enter,
@@ -674,7 +706,12 @@ static void touch_down(void *d, struct wl_touch *t, uint32_t serial,
     return;
   w->serial = serial;
   w->finger = id;
+  w->caption.touching = s == w->caption.surface;
   motion(d, NULL, time, x, y);
+  if (caption_button(w, w->caption.touching, serial, time, 272, true)) {
+    w->caption.touching = true;
+    return;
+  }
   mouse(w, 5, 1);
 }
 static void touch_move(void *d, struct wl_touch *t, uint32_t time, int32_t id,
@@ -688,6 +725,12 @@ static void touch_up(void *d, struct wl_touch *t, uint32_t serial,
   if (w->finger == id) {
     w->serial = serial;
     w->finger = -1;
+    if (w->caption.touching) {
+      caption_button(w, true, serial, time, 272, false);
+      w->caption.touching = false;
+      w->caption.over = 0;
+      return;
+    }
     mouse(w, 7, 1);
     leave(d, NULL, 0, NULL);
   }
@@ -695,6 +738,12 @@ static void touch_up(void *d, struct wl_touch *t, uint32_t serial,
 static void touch_cancel(void *d, struct wl_touch *t) {
   Window *w = d;
   w->finger = -1;
+  if (w->caption.touching) {
+    w->caption.touching = false;
+    w->caption.down = w->caption.over = 0;
+    w->caption.dirty = true;
+    return;
+  }
   emit(w, 7, -1, -1, 1, NULL);
 }
 static void touch_frame(void *d, struct wl_touch *t) {}
@@ -977,6 +1026,7 @@ static void global(void *d, struct wl_registry *r, uint32_t name,
     return;
   }
   BIND(compositor, wl_compositor, 4, 6)
+  BIND(caption.manager, wl_subcompositor, 1, 1)
   if (!w->shm && v >= 1 && !strcmp(type, "wl_shm")) {
     w->shm = wl_registry_bind(r, name, &wl_shm_interface, 1);
     wl_shm_add_listener(w->shm, &shm_listener, w);
@@ -1024,6 +1074,12 @@ void sw_close(Window *w) {
 #define DROP(field, iface)                                                     \
   if (w->field)                                                                \
   iface##_destroy(w->field)
+  free(w->caption.title);
+  for (int i = 0; i < 3; ++i) discard(&w->caption.buffers[i]);
+  DROP(caption.view, wp_viewport);
+  DROP(caption.sub, wl_subsurface);
+  DROP(caption.surface, wl_surface);
+  DROP(caption.manager, wl_subcompositor);
   DROP(frame, wl_callback);
   DROP(input, zwp_text_input_v3);
   DROP(ime, zwp_text_input_manager_v3);
@@ -1062,11 +1118,17 @@ void sw_close(Window *w) {
 }
 void sw_title(Window *w, const char *title) {
   xdg_toplevel_set_title(w->top, title);
+  char *copy = strdup(title);
+  free(w->caption.title);
+  w->caption.title = copy;
+  w->caption.dirty = true;
 }
-Window *sw_open(const char *title, int width, int height) {
+Window *sw_open_mode(const char *title, int width, int height, int mode) {
   Window *w = calloc(1, sizeof *w);
   if (!w)
     return NULL;
+  w->caption.mode = mode;
+  w->caption.client = true;
   w->clock.trace = getenv("SILVER_TRACE") != NULL;
   w->wake_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
   if (w->wake_fd < 0)
@@ -1101,7 +1163,9 @@ Window *sw_open(const char *title, int width, int height) {
                                                                  w->top);
     zxdg_toplevel_decoration_v1_add_listener(w->deco, &deco_listener, w);
     zxdg_toplevel_decoration_v1_set_mode(
-        w->deco, ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE);
+        w->deco, mode == DECOR_CLIENT || mode == DECOR_HIDDEN
+                     ? ZXDG_TOPLEVEL_DECORATION_V1_MODE_CLIENT_SIDE
+                     : ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE);
   }
   if (w->scales && w->viewporter) {
     w->viewport = wp_viewporter_get_viewport(w->viewporter, w->surface);
@@ -1129,6 +1193,9 @@ Window *sw_open(const char *title, int width, int height) {
 fail:
   sw_close(w);
   return NULL;
+}
+Window *sw_open(const char *title, int width, int height) {
+  return sw_open_mode(title, width, height, DECOR_SYSTEM);
 }
 int sw_attach_feed(Window *w, SilverDmaFeed *feed) {
   if (!feed || feed->ready < 0 ||

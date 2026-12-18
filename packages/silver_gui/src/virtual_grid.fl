@@ -1,4 +1,6 @@
 use scheduler.VirtualWindow;
+use scroll.{ScrollAxis, ScrollView}
+use silver_layout.Size;
 use std.prelude.*;
 
 pub struct GridCell {
@@ -81,6 +83,26 @@ impl VirtualGrid {
         self.top.* = top;
         self.left.* = left;
         self.invalidate_all();
+    }
+
+    -- The grid rebinds whole cells. Pixel deltas accumulate in the view
+    -- until the next slot boundary, independently for each axis.
+    pub fn scroll_view(*self, axis: ScrollAxis, cell: Size, count: usize) -> ScrollView {
+        let size = Size.new(self.columns.*.as(f32) * cell.width, self.rows.*.as(f32) * cell.height);
+        let stride = axis.length(cell);
+        let first = if axis == ScrollAxis.vertical { self.top.* } else { self.left.* }
+        ScrollView.new(axis, size, count.as(f32) * stride, .offset = first.as(f32) * stride)
+    }
+
+    pub fn apply_scroll(*self, view: ScrollView, cell: Size, total_rows: usize, total_columns: usize) {
+        let stride = view.bar.axis.length(cell);
+        return while stride <= 0.0f32 or not stride.is_finite();
+        let first = (view.state.offset() / stride).floor().as(usize);
+        if view.bar.axis == ScrollAxis.vertical {
+            self.scroll_to(first, self.left.*, total_rows, total_columns);
+        } else {
+            self.scroll_to(self.top.*, first, total_rows, total_columns);
+        }
     }
 
     pub fn reveal(*self, row: usize, column: usize, total_rows: usize, total_columns: usize) {

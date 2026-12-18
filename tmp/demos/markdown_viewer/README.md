@@ -16,12 +16,13 @@ tmp/demos/markdown_viewer/run.sh --cpu
 ./target/release/luna build tmp/demos/markdown_viewer --sysroot library --release
 ./tmp/demos/markdown_viewer/target/luna/markdown_viewer --bench
 ./tmp/demos/markdown_viewer/target/luna/markdown_viewer --snapshot /tmp/silver_markdown.ppm
+./tmp/demos/markdown_viewer/target/luna/markdown_viewer --window-snapshot /tmp/reading.ppm --scale 1.4
 ```
 
 ## Features
 
-- Switch between **Showcase (GFM)**, **Architecture (CJK)**, and **Stress (300 Blocks)**.
-- **Full interactive text selection**: drag across paragraphs, tables, and code blocks to highlight and select text; double-click selects a word; triple-click selects a block; press `Ctrl+A` to select all and `Ctrl+C` (or click **Copy Selection**) to copy to clipboard.
-- **Smooth pixel scrolling** with zero layout distortion (`mouse wheel`, `Up`/`Down`, `PageUp`/`PageDown`, `Home`/`End`, or click headings in **Outline**).
+- Switch between **Markdown guide**, **Architecture (中文)**, and **Long document (300 blocks)**.
+- **Full interactive text selection**: drag across paragraphs, tables, and code blocks to highlight and select text; double-click selects a word; triple-click selects a block; press `Ctrl+A` to select all and `Ctrl+C` (or click **Copy**) to copy to clipboard.
+- **Smooth pixel scrolling** with a draggable, auto-hiding scroll bar and click-to-page track (`mouse wheel`, `Up`/`Down`, `PageUp`/`PageDown`, `Home`/`End`, or click headings in **On this page**).
 - Click GFM task checkboxes to toggle completion live, click `Copy` on code blocks to copy to clipboard, and click links to inspect URL sanitization.
-- Switch **Light / Dark** mode and **4 OKLCH Accent Swatches** in real time.
+- Switch **Light / Dark** mode and **4 accent colors** in real time.

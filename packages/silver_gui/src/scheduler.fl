@@ -209,7 +209,8 @@ impl FrameScheduler {
     -- A completion carries the generation captured when its task started.
     pub fn complete(*self, id: SlotId, token: u64)
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.normal.buffer()) and kill(.heap) and system(),
+        outcomes
+            modify(self) and read(.heap) and write(.heap) and kill(self.normal.buffer()) and kill(self.slots.buffer()) and kill(.heap) and system(),
     {
         return while not self.active(id);
         let slot = self.slots[id.index];
@@ -403,6 +404,7 @@ impl FrameScheduler {
                 and kill(self.frames.buffer())
                 and kill(self.idle.buffer())
                 and kill(self.spare.buffer())
+                and kill(self.slots.buffer())
                 and kill(.heap)
                 and system(),
     {
@@ -423,6 +425,7 @@ impl FrameScheduler {
                 and kill(self.frames.buffer())
                 and kill(self.idle.buffer())
                 and kill(self.spare.buffer())
+                and kill(self.slots.buffer())
                 and kill(.heap)
                 and system(),
     {
@@ -454,6 +457,7 @@ impl FrameScheduler {
                 and kill(self.idle.buffer())
                 and kill(self.frames.buffer())
                 and kill(self.spare.buffer())
+                and kill(self.slots.buffer())
                 and kill(.heap)
                 and system(),
     {

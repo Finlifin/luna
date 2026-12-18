@@ -394,7 +394,15 @@ where
 
     pub fn reuse_line(*self, text: str, px: u16, rect: Rect, align: f32, dy: f32, color: LinearColor) -> !DecideAllocErr(alloc) bool
     where
-        outcomes modify(self) and read(text) and read(.heap) and write(.heap) and kill(self.commands.buffer()) and kill(.heap) and system(),
+        outcomes
+            modify(self)
+                and read(text)
+                and read(.heap)
+                and write(.heap)
+                and kill(self.commands.buffer())
+                and kill(self.text_runs.buffer())
+                and kill(.heap)
+                and system(),
     {
         let i = self.text_count.*;
         return false while i >= self.text_runs.len() or self.text_runs[i].font_px.* != px or not self.text_runs[i].text.equals_str(text);

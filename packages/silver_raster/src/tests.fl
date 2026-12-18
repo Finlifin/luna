@@ -244,3 +244,41 @@ test solid_span_preserves_fractional_edge_coverage {
         }
     }
 }
+
+test solid_spans_match_per_pixel_compositing {
+    var fast = RasterCanvas.new(81u32, 51u32)! {
+        _ => std.process.abort(),
+    }
+    var scalar = RasterCanvas.new(81u32, 51u32)! {
+        _ => std.process.abort(),
+    }
+    let paper = LinearColor.from_hex(0x082941u32, 0.42f32);
+    let border = LinearColor.from_hex(0xb2431du32, 0.75f32);
+    for squircle in [true, false] {
+        for alpha in [0.0f32, 0.38f32, 1.0f32] {
+            let ink = LinearColor.from_hex(0x9756fau32, alpha);
+
+            -- A constant gradient exercises scalar coverage and tone mapping
+            -- independently of the solid span implementation.
+            let reference = FillStyle.linear_gradient(ink, ink, Vec2.zero(), Vec2.new(1.0f32, 0.0f32));
+            fast.clear(paper);
+            scalar.clear(paper);
+            for layer in 0usize..3usize {
+                let area = when {
+                    layer == 0usize => Rect.new(0.0f32, 2.0f32, 66.0f32, 38.0f32),
+                    layer == 1usize => Rect.new(9.25f32, 10.75f32, 68.5f32, 38.5f32),
+                    else => Rect.new(-2.0f32, 6.25f32, 56.5f32, 33.25f32),
+                }
+                let radii = CornerRadii.uniform(if layer == 0usize { 0.0f32 } else { 5.5f32 });
+                let stroke = if layer == 2usize { 1.5f32 } else { 0.0f32 }
+                fast.fill_rounded_rect(area, radii, FillStyle.solid(ink), stroke, border, squircle);
+                scalar.fill_rounded_rect(area, radii, reference, stroke, border, squircle);
+                let a = fast.framebuffer().rgba_bytes();
+                let b = scalar.framebuffer().rgba_bytes();
+                for i in 0usize..a.len() {
+                    check(a[i].* == b[i].*);
+                }
+            }
+        }
+    }
+}

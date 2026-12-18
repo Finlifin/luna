@@ -76,3 +76,40 @@ slots.elem_ptr(0usize).set_text(app, String.from_str("完成"))!;
 从仓库根目录运行 `luna test packages/silver_gui`、`luna test tmp/demos/calculator` 和 `luna test tmp/demos/csv_editor`。执行 `python3 -B packages/silver_gui/tests/properties.py` 检查合法属性、四类错误属性，以及句柄元组的正序、错序和长度不匹配用例。重复参数在调用点诊断，其他三类在构建时特化收集器才会报告，当前 `luna check` 不覆盖这些特化。
 
 运行 release 版 `csv_editor --bench` 可分别读取数据源和 GUI 时间，单位为微秒。基准断言每次单格编辑只刷新一个源单元格，滚动和编辑不增加布局次数和已分配场景槽位。
+
+## 自绘画布
+
+[SVG Viewer](../../tmp/demos/svg_viewer/src/viewer.fl) 演示了如何让同一个模型实现
+`Component` 与 `CanvasView`。在 `view` 中声明一个有唯一 tag 和不透明纯色背景的
+`canvas`，将 tag 传给 `CanvasConfig`。`CanvasSurface.run` 处理窗口事件、帧就绪和尺寸变化。
+离屏测试使用 `CanvasSurface.new`、`input` 和 `draw`。
+
+- `prepare` 在需要重画时接收逻辑窗口尺寸。用 `Viewport` 保存文档尺寸、适应窗口模式和手动缩放位置。
+  `wheel` 按指针位置缩放，`document_point` 将窗口坐标转换成文档坐标。
+- `canvas_event` 中的指针位置和拖动增量使用逻辑像素。左键或中键在画布内按下后捕获拖动，
+  对应按键释放、离开窗口或失焦时取消。返回 true 请求重绘。直接修改模型后可调用
+  `request_repaint`，同一帧内的多次请求会合并。
+- `paint` 的目标使用物理像素。用 `frame.pixels` 转换逻辑矩形。即使组件树没有变化，
+  每次重绘都会先在画布范围内恢复背景，再执行绘制。返回 false 会丢弃本次局部绘制并刷新错误提示。
+  画布以外的工具栏等组件不受清除操作影响。
+
+当前同步软件路径支持单个无重叠的矩形画布。独立渲染线程和 GPU 外部视频源继续使用各自的提交路径。
+
+## 滚动容器
+
+`ScrollState` 保存单轴的内容长度、可视长度、当前位置和动画目标。尺寸与输入均用逻辑像素。
+`scroll_to`、`scroll_by` 和 `ensure_visible` 默认立即生效，传 `.animate = true` 可平滑滚动。
+`scroll_by` 返回越过边界的剩余距离。
+
+- 普通内容用 `ScrollView.new(.vertical, size, content_height)` 创建持久状态，
+  组合时调用 `view.wrap(tag, child, ink)`。横向改用 `.horizontal` 和内容宽度。
+- 虚拟列表在可视区内自行定位子项，调用 `view.layer(tag, children, ink)` 添加裁剪和滑块。
+  `VirtualGrid.scroll_view` 按固定单元格尺寸建立视图，`apply_scroll` 在跨过单元格边界时才重新绑定。
+- 需要单独留出轨道的布局可用 `view.bar.node(tag, view.state, ink)`。
+  `ScrollStyle` 分开设置命中宽度、常态和悬停宽度、延时与淡出时间。
+
+使用唯一的 tag。桌面按命中路径派发 `WidgetEvent.scroll(tag, input)`，
+连续滚轮事件按目标位置累计，内层越界的距离交给父容器。轨道捕获与内容指针事件互斥。
+模型在 `receive` 内调用 `view.input(input)`，返回 true 时调用 `scope.refresh()`。
+在 `sample_inputs` 内调用 `view.tick(dt)`，仅在结果为 true 时刷新，返回
+`view.needs_frame()` 使动画在淡出后停止。布局变化时用 `view.resize(size, content_height)` 更新范围。

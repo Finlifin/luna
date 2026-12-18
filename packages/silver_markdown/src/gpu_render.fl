@@ -25,8 +25,9 @@ use silver_draw.{
     ShadowPrimitive,
 }
 use silver_gui.style.linear_rgb;
+use silver_gui.{ScrollStyle, ScrollView, Size}
 use silver_i18n.Direction;
-use silver_layout.{CornerRadii, Rect, Vec2, f32_clamp, f32_max}
+use silver_layout.{CornerRadii, Rect, Vec2, f32_max}
 use silver_raster.FillStyle;
 use silver_text.{GlyphAtlas, TextShaper, TextStyle}
 use std.collections.Vec;
@@ -77,7 +78,16 @@ where
             and kill(.heap)
             and system(),
 {
-    emit_scene_inner(scene, stream, shaper, atlas, viewport, scroll_y, theme, scale, hovered, selection_rects, draw_background, draw_scrollbar)
+    let scroll =
+        ScrollView
+            .new(
+                .vertical,
+                Size.new(viewport.width, viewport.height),
+                scene.content_height.*,
+                .style = ScrollStyle { auto_hide: false },
+                .offset = scroll_y,
+            );
+    emit_scene_inner(scene, stream, shaper, atlas, viewport, scroll, theme, scale, hovered, selection_rects, draw_background, draw_scrollbar)
 }
 
 fn emit_scene_inner(
@@ -86,7 +96,7 @@ fn emit_scene_inner(
     shaper: *TextShaper,
     atlas: *GlyphAtlas,
     viewport: Rect,
-    scroll_y: f32,
+    scroll: ScrollView,
     theme: MarkdownTheme,
     scale: f32,
     hovered: ?HitRegion,
@@ -121,7 +131,7 @@ fn emit_scene_inner(
     }
 
     -- O(log N) viewport culling: emit primitives ONLY for blocks intersecting [scroll_y, scroll_y + viewport.height].
-    let clamped_scroll = f32_clamp(scroll_y, 0.0f32, scene.max_scroll_y(viewport.height));
+    let clamped_scroll = scroll.state.offset();
     let (first, end) = scene.visible_block_range(clamped_scroll, clamped_scroll + viewport.height);
     let ox = viewport.x;
     let oy = viewport.y - clamped_scroll;
@@ -196,66 +206,18 @@ fn emit_scene_inner(
                 );
             emitted_quads += 1usize;
         }
-
-        -- 2b. Translucent selection highlight rectangles intersecting this block (drawn behind text!)
-        for sri in 0usize..selection_rects.len() {
-            let sr = selection_rects[sri].*;
-            continue while sr.bottom() <= blk.y_top or sr.y >= blk.y_bottom;
-            stream
-                .emit_quad(
-                    QuadPrimitive {
-                        bounds: Rect.new((ox + sr.x) * scale, (oy + sr.y) * scale, sr.width * scale, sr.height * scale),
-                        radii: CornerRadii.uniform(3.0f32 * scale),
-                        fill: FillStyle.solid(linear_rgb(theme.selection_bg).with_alpha(if theme.dark { 0.75f32 } else { 0.88f32 })),
-                        border_width: 0.0f32,
-                        border_color: LinearColor.transparent(),
-                        flags: LayerFlags.standard(),
-                        spring_slot: null,
-                    },
-                );
-            emitted_quads += 1usize;
-        }
-
-        -- 3. Shaped glyph runs with per-byte syntax/inline `InkSpans`
-        for ti in blk.text_start..blk.text_end {
-            let run = scene.text_runs[ti];
-            let txt = run.text.as_str();
-            continue while txt.len() == 0usize;
-            let px = (run.font_px.*.as(f32) * scale).round().as(u16).max(1u16);
-            let tstyle = TextStyle.new(px).with_direction(run.direction.*);
-            let wrap = run.max_width.* * scale;
-            var tl = shaper.layout_text(atlas, txt, tstyle, wrap).use(font_to_markdown_err)!;
-            tl.set_inks(run.inks);
-            let pos = Vec2.new((ox + run.origin.x.*) * scale, (oy + run.origin.y.*) * scale);
-            let col = run.color.*;
-
-            -- Synthetic GPU bold: subpixel horizontal reinforcement when bold is active.
-            if run.synthetic_bold.* {
-                var bold_tl = shaper.layout_text(atlas, txt, tstyle, wrap).use(font_to_markdown_err)!;
-                bold_tl.set_inks(run.inks);
-                stream.emit_text(bold_tl, Vec2.new(pos.x + 0.55f32 * scale, pos.y), col.with_alpha(col.a * 0.72f32));
-                emitted_texts += 1usize;
-            }
-            stream.emit_text(tl, pos, col);
-            emitted_texts += 1usize;
-        }
     }
 
-    -- Crisp overlay scrollbar thumb when content exceeds viewport height.
-    if draw_scrollbar and scene.content_height.* > viewport.height + 1.0f32 {
-        let track_h = f32_max(16.0f32, viewport.height - 12.0f32);
-        let ratio = f32_clamp(viewport.height / scene.content_height.*, 0.08f32, 1.0f32);
-        let thumb_h = f32_max(24.0f32, track_h * ratio);
-        let max_scroll = scene.max_scroll_y(viewport.height);
-        let scroll_frac = if max_scroll > 0.0f32 { clamped_scroll / max_scroll } else { 0.0f32 }
-        let thumb_y = viewport.y + 6.0f32 + (track_h - thumb_h) * scroll_frac;
-        let thumb_w = 5.0f32;
+    -- Emit each selection rectangle once, between backgrounds and glyphs.
+    for sri in 0usize..selection_rects.len() {
+        let sr = selection_rects[sri].*;
+        continue while sr.bottom() <= clamped_scroll or sr.y >= clamped_scroll + viewport.height;
         stream
             .emit_quad(
                 QuadPrimitive {
-                    bounds: Rect.new((viewport.right() - thumb_w - 4.0f32) * scale, thumb_y * scale, thumb_w * scale, thumb_h * scale),
-                    radii: CornerRadii.uniform(thumb_w * 0.5f32 * scale),
-                    fill: FillStyle.solid(linear_rgb(theme.muted).with_alpha(0.45f32)),
+                    bounds: Rect.new((ox + sr.x) * scale, (oy + sr.y) * scale, sr.width * scale, sr.height * scale),
+                    radii: CornerRadii.uniform(3.0f32 * scale),
+                    fill: FillStyle.solid(linear_rgb(theme.selection_bg).with_alpha(if theme.dark { 0.75f32 } else { 0.88f32 })),
                     border_width: 0.0f32,
                     border_color: LinearColor.transparent(),
                     flags: LayerFlags.standard(),
@@ -263,6 +225,41 @@ fn emit_scene_inner(
                 },
             );
         emitted_quads += 1usize;
+    }
+
+    for bi in first..end {
+        let blk = scene.blocks[bi].*;
+
+        -- 3. Shaped glyph runs with per-byte syntax/inline `InkSpans`
+        for ti in blk.text_start..blk.text_end {
+            let run = scene.text_runs[ti];
+            let txt = run.text.as_str();
+            continue while txt.len() == 0usize;
+            let px = run.font_px.*;
+            let tstyle = TextStyle.new(px).with_direction(run.direction.*);
+            let wrap = run.max_width.*;
+            var tl = shaper.layout_text(atlas, txt, tstyle, wrap).use(font_to_markdown_err)!;
+            tl.set_inks(run.inks);
+            let pos = Vec2.new(((ox + run.origin.x.*) * scale).round(), (oy + run.origin.y.*) * scale);
+            let col = run.color.*;
+
+            -- Synthetic GPU bold: one device pixel of reinforcement when bold is active.
+            if run.synthetic_bold.* {
+                var bold_tl = shaper.layout_text(atlas, txt, tstyle, wrap).use(font_to_markdown_err)!;
+                bold_tl.set_inks(run.inks);
+                stream.emit_text(bold_tl, Vec2.new(pos.x + 1.0f32, pos.y), col.with_alpha(col.a * 0.72f32));
+                emitted_texts += 1usize;
+            }
+            stream.emit_text(tl, pos, col);
+            emitted_texts += 1usize;
+        }
+    }
+
+    if draw_scrollbar {
+        if scroll.bar_quad(Vec2.new(viewport.x, viewport.y), linear_rgb(theme.muted), scale) is thumb? do {
+            stream.emit_quad(thumb);
+            emitted_quads += 1usize;
+        }
     }
 
     stream.emit_pop_clip();
@@ -296,7 +293,7 @@ pub struct MarkdownGpuRenderer {
     width: u32,
     height: u32,
     scale: f32,
-    scroll_y: f32,
+    pub scroll: ScrollView,
     hovered: ?HitRegion,
     sel_rects: Vec<Rect>,
     frame_number: u64,
@@ -331,7 +328,7 @@ impl MarkdownGpuRenderer {
             width: width,
             height: height,
             scale: scale,
-            scroll_y: 0.0f32,
+            scroll: ScrollView.new(.vertical, Size.new(width.as(f32) / scale, height.as(f32) / scale), 0.0f32),
             hovered: null,
             sel_rects: Vec<Rect>.new(),
             frame_number: 0u64,
@@ -354,7 +351,7 @@ impl MarkdownGpuRenderer {
     pub fn stream(*self) -> &self *PrimitiveStream = self.stream;
     pub fn sdf_batch(*self) -> &self *SdfInstanceBatch = self.batch;
     pub fn last_stats(*self) -> GpuRenderStats = self.last_stats.*;
-    pub fn scroll_y(*self) -> f32 = self.scroll_y.*;
+    pub fn scroll_y(*self) -> f32 = self.scroll.state.*.offset();
     pub fn theme(*self) -> MarkdownTheme = self.theme.*;
 
     pub fn set_theme(*self, theme: MarkdownTheme) {
@@ -362,12 +359,11 @@ impl MarkdownGpuRenderer {
     }
 
     pub fn set_scroll_y(*self, y: f32) {
-        let vp_h = self.height.*.as(f32) / self.scale.*;
-        self.scroll_y.* = f32_clamp(y, 0.0f32, self.scene.max_scroll_y(vp_h));
+        self.scroll.scroll_to(y);
     }
 
     pub fn scroll_by(*self, delta_y: f32) {
-        self.set_scroll_y(self.scroll_y.* + delta_y);
+        let _ = self.scroll.scroll_by(delta_y);
     }
 
     pub fn scroll_to_heading(*self, slug: str) -> bool {
@@ -394,7 +390,7 @@ impl MarkdownGpuRenderer {
         self.sel_rects.clear();
     }
 
-    pub fn hit_test(*self, point: Vec2) -> ?HitRegion = self.scene.hit_test(point, self.scroll_y.*);
+    pub fn hit_test(*self, point: Vec2) -> ?HitRegion = self.scene.hit_test(point, self.scroll.state.*.offset());
 
     -- Lay out `doc` at the current logical viewport width.
     pub fn prepare(*self, doc: *MarkdownDoc<.A = A, .allocator = alloc>, .direction: Direction = Direction.ltr) -> !MarkdownErr void
@@ -414,7 +410,7 @@ impl MarkdownGpuRenderer {
     {
         let logical_w = self.width.*.as(f32) / self.scale.*;
         layout_markdown_inner(doc, logical_w, self.theme.*, self.shaper, self.atlas, self.scene, direction)!;
-        self.set_scroll_y(self.scroll_y.*);
+        self.scroll.resize(Size.new(logical_w, self.height.*.as(f32) / self.scale.*), self.scene.content_height.*);
     }
 
     -- Compile the visible viewport into a single-pass std430 `SdfInstance` GPU batch.
@@ -443,7 +439,7 @@ impl MarkdownGpuRenderer {
                 self.shaper,
                 self.atlas,
                 vp,
-                self.scroll_y.*,
+                self.scroll.*,
                 self.theme.*,
                 self.scale.*,
                 self.hovered.*,

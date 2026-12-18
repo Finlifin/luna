@@ -1,4 +1,17 @@
-pub use silver_window.native.{DesktopErr, DesktopEvent, DesktopKey, DesktopWindow, GPU_ATLAS_DIM, GpuRect, GpuVertex, KeyMod, Rgb8}
+pub use silver_window.native.{
+    Caption,
+    CaptionButton,
+    DesktopErr,
+    DesktopEvent,
+    DesktopKey,
+    DesktopWindow,
+    GPU_ATLAS_DIM,
+    GpuRect,
+    GpuVertex,
+    KeyMod,
+    Rgb8,
+    WindowDecoration,
+}
 use std.prelude.*;
 
 test silver_desktop_layout_and_keys {

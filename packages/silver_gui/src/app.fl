@@ -254,6 +254,7 @@ pure fn props_visual_eq(a: UiProps, b: UiProps) -> bool {
         and same_visual(a.visual, b.visual)
         and opt_u32_eq(a.motion_slot, b.motion_slot)
         and a.editing == b.editing
+        and opt_u32_eq(a.snapped_text_dx, b.snapped_text_dx)
         and a.single_line == b.single_line
         and a.text_align == b.text_align
         and a.font_px == b.font_px
@@ -500,6 +501,13 @@ impl SilverApp {
 
     pub fn surface_hit(*self, point: Vec2) -> ?u32 {
         self.hit_test_tag(self.surface_point(point))
+    }
+
+    -- Borrow the completed CPU surface for custom drawing before presentation.
+    -- A worker-owned or GPU frame has no writable application-side canvas.
+    pub fn software_canvas(*self) -> &self ?*RasterCanvas {
+        return null while self.raster.gpu.* or self.raster.busy.*;
+        self.backend.canvas()
     }
 
     pub fn rgba_bytes(*self) -> &self Slice<u8> = self.backend.canvas().framebuffer().rgba_bytes();
@@ -1974,10 +1982,13 @@ impl SilverApp {
                 null => t.text_primary,
             }
             let dy = props.visual.y * scale;
-            if not props.single_line or not self.stream.reuse_line(txt, px, rect, props.text_align, dy, tc) {
-                let tstyle = TextStyle.new(px).with_direction(self.direction.*);
-                let wrap = if props.single_line { 0.0f32 } else { rect.width }
-                var tl = self.shaper.layout_text(self.atlas, self.mounted[idx].text.as_str(), tstyle, wrap)! {
+            let snap = props.snapped_text_dx matches _?;
+            let fixed = not props.single_line and snap;
+            if snap or not props.single_line or not self.stream.reuse_line(txt, px, rect, props.text_align, dy, tc) {
+                let raster_scale = fixed.select(scale, 1.0f32);
+                let tstyle = TextStyle.new(fixed.select(props.font_px, px)).with_direction(self.direction.*);
+                let wrap = if props.single_line { 0.0f32 } else { rect.width / raster_scale }
+                var tl = self.shaper.layout_text(self.atlas, self.mounted[idx].text.as_str(), tstyle, wrap, .raster_scale = raster_scale)! {
                     e => return error GuiErr.FontFailed(e),
                 }
                 if props.single_line and tl.bounds().width > rect.width {
@@ -2003,7 +2014,10 @@ impl SilverApp {
                     .stream
                     .emit_text(
                         tl,
-                        text_origin,
+                        props.snapped_text_dx match {
+                            dx? => Vec2.new(text_origin.x.round() + dx.as(f32), text_origin.y),
+                            null => text_origin,
+                        },
                         tc,
                         .offset_y = props.single_line.select(dy, 0.0f32),
                         .line = if props.single_line { self.mounted[idx].text.as_str() } else { "" },
@@ -2038,6 +2052,24 @@ impl SilverApp {
                 self.stream.end_layer();
             }
         }
+    }
+
+    -- Only an opaque rectangular software canvas can be restored with
+    -- a clear. Reject bindings to other controls and translucent fills.
+    fn canvas_region(*self, tag: u32) -> !GuiErr Tuple<Rect, LinearColor> {
+        for i in 0usize..self.mounted.len() {
+            let entry = self.mounted[i];
+            continue while entry.props.tag.* != tag;
+            return error GuiErr.InvalidBinding(tag) while entry.kind.* != UiNodeKind.canvas;
+            let fill? = entry.props.fill.* else { return error GuiErr.InvalidBinding(tag); }
+            let color = fill match {
+                .solid(c) if c.a == 1.0f32 => c,
+                _ => return error GuiErr.InvalidBinding(tag),
+            }
+            let rect? = self.scene.computed_rect(entry.layout_id.*) else { return error GuiErr.NotMounted; }
+            return (rect, color);
+        }
+        return error GuiErr.MissingBinding(tag);
     }
 
     pub fn rect_of_tag(*self, target_tag: u32) -> ?Rect {
@@ -2128,20 +2160,55 @@ impl SilverApp {
         best
     }
 
-    pub fn hit_test_tag(*self, point: Vec2) -> ?u32 {
+    fn hit_node(*self, point: Vec2) -> ?NodeId {
         let root = self.root_node.* match {
             r? => r,
             null => return null,
         }
-        let candidate = if self.raster.gpu.* and self.stream.spring_count() > 0usize {
-            self.hit_presented(root, point)
-        } else {
-            self.scene.hit_test(root, point)
+        if self.raster.gpu.* and self.stream.spring_count() > 0usize { self.hit_presented(root, point) } else { self.scene.hit_test(root, point) }
+    }
+
+    fn track_at(*self, point: Vec2) -> ?Tuple<u32, Vec2> {
+        let id? = self.hit_node(point) else { return null; }
+        return null while self.mounted[id.index()].kind.* != UiNodeKind.scroll_track;
+        let owner? = self.scene.parent_of(id) else { return null; }
+        let tag? = self.mounted[owner.index()].props.tag.* else { return null; }
+        let rect? = self.scene.computed_rect(owner) else { return null; }
+        (tag, Vec2.new(rect.x, rect.y))
+    }
+
+    fn scroll_parent(*self, start: ?NodeId) -> ?NodeId {
+        var next = start;
+        while next is id? do {
+            let kind = self.mounted[id.index()].kind.*;
+            if kind == UiNodeKind.scroll_vertical or kind == UiNodeKind.scroll_horizontal {
+                if self.mounted[id.index()].props.tag.* matches _? {
+                    return id;
+                }
+            }
+            next = self.scene.parent_of(id);
         }
-        let hit = candidate match {
-            id? => id,
-            null => return null,
+        null
+    }
+
+    fn scroll_key(*self, key: silver_window.native.DesktopKey) -> ?u32 {
+        if self.focused.* is focused? do {
+            return null while self.mounted[focused.index()].props.editing.* matches _?;
         }
+        let id? = self.scroll_parent(self.focused.*) else { return null; }
+        let item = self.mounted[id.index()];
+        let vertical = item.kind.* == UiNodeKind.scroll_vertical;
+        let accept = key match {
+            .home or .end or .page_up or .page_down => true,
+            .up or .down => vertical,
+            .left or .right => not vertical,
+            _ => false,
+        }
+        if accept { item.props.tag.* } else { null }
+    }
+
+    pub fn hit_test_tag(*self, point: Vec2) -> ?u32 {
+        let hit? = self.hit_node(point) else { return null; }
         var node = hit;
         while node.index() < self.mounted.len() {
             if self.mounted[node.index()].props.*.tag is tag? do {

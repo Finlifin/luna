@@ -236,14 +236,17 @@ impl RasterCanvas {
         let squircle = use_squircle or f.squircle_corners;
         let bc = self.effective_color(border_color);
 
-        -- Encode opaque solid interiors once. The antialiased band, curved
-        -- corners, gradients and translucent layers keep exact SDF coverage.
+        -- Both rounded boxes and squircles have flat interiors. Convert a
+        -- solid once, then replace opaque spans or composite translucent ones.
+        -- Keep the SDF for fractional edges, borders and corner arcs.
         let solid: ?LinearColor = fill match {
-            .solid(color) if color.a == 1.0f32 and not squircle => self.effective_color(color),
+            .solid(color) => self.effective_color(color),
             _ => null,
         }
         let radius = f32_max(f32_max(clamped_r.top_left, clamped_r.top_right), f32_max(clamped_r.bottom_left, clamped_r.bottom_right));
         if solid is color? do {
+            return while color.a <= 0.0f32 and (border_width <= 0.0f32 or bc.a <= 0.0f32);
+
             -- Integral square edges have exact binary pixel coverage.
             if
                 radius == 0.0f32
@@ -254,7 +257,13 @@ impl RasterCanvas {
                     and rect.height == rect.height.floor()
             {
                 let (left, top, right, bottom)? = self.pixel_bounds(rect) else { return; }
-                self.fb.clear_rect(left, top, right - left, bottom - top, color);
+                if color.a == 1.0f32 {
+                    self.fb.clear_rect(left, top, right - left, bottom - top, color);
+                } else {
+                    for y in top..bottom {
+                        self.fb.blend_span(left, right, y, color);
+                    }
+                }
                 return;
             }
         }
@@ -269,13 +278,17 @@ impl RasterCanvas {
             if stop > start {
                 if solid is c? do {
                     if room >= inset {
-                        self.fb.clear_rect(start, py, stop - start, 1u32, c);
+                        if c.a == 1.0f32 {
+                            self.fb.clear_rect(start, py, stop - start, 1u32, c);
+                        } else if c.a > 0.0f32 {
+                            self.fb.blend_span(start, stop, py, c);
+                        }
                         skip = true;
                     } else if border_width == 0.0f32 {
                         -- Between the corner arcs the distance depends only on y.
                         let coverage = f32_clamp(0.5f32 + room, 0.0f32, 1.0f32);
                         if coverage > 0.001f32 {
-                            self.fb.blend_span(start, stop, py, c.with_alpha(coverage));
+                            self.fb.blend_span(start, stop, py, c.with_alpha(c.a * coverage));
                         }
                         skip = true;
                     }
@@ -296,7 +309,10 @@ impl RasterCanvas {
                 if cov <= 0.001f32 {
                     continue;
                 }
-                let sample = self.effective_color(fill.sample(fx, fy));
+                let sample = solid match {
+                    c? => c,
+                    null => self.effective_color(fill.sample(fx, fy)),
+                }
                 if border_width > 0.0f32 and d > (0.0f32 - border_width) {
                     let inner_cov = f32_clamp(0.5f32 - (d + border_width), 0.0f32, 1.0f32);
                     let border_cov = f32_clamp(cov - inner_cov, 0.0f32, 1.0f32);

@@ -1,0 +1,12 @@
+mod reader;
+
+pub use reader.SvgErr;
+
+mod geometry;
+mod raster;
+mod paint;
+mod svg;
+
+pub use svg.{intrinsic_size, render_in, render_into, render_svg}
+
+mod tests;

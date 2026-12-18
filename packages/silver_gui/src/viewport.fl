@@ -1,0 +1,131 @@
+use silver_layout.{Rect, Size, Vec2}
+use std.prelude.*;
+
+-- All interaction happens in logical pixels. The document point under the
+-- cursor stays put even if a zoom step reaches a scale limit.
+pub struct Viewport {
+    pub size: Size,
+    pub stage: Rect,
+    pub zoom: f32,
+    pub pan: Vec2,
+    pub fitting: bool,
+    padding: f32,
+    grab: f32,
+}
+
+derive Clone, Copy for Viewport;
+
+impl Viewport {
+    pub fn new(size: Size, stage: Rect, .padding: f32 = 40.0f32, .grab: f32 = 24.0f32) -> Self {
+        var view = Viewport {
+            size: Size.new(size.width.max(0.001f32), size.height.max(0.001f32)),
+            padding: padding.max(0.0f32),
+            grab: grab.max(0.0f32),
+            stage: stage,
+            zoom: 1.0f32,
+            pan: Vec2.zero(),
+            fitting: true,
+        }
+        view.fit();
+        view
+    }
+
+    pub fn fit_scale(*self) -> f32 {
+        let w = (self.stage.width.* - self.padding.* * 2.0f32).max(1.0f32);
+        let h = (self.stage.height.* - self.padding.* * 2.0f32).max(1.0f32);
+        (w / self.size.width.*).min(h / self.size.height.*)
+    }
+
+    pub fn fit(*self) {
+        self.zoom.* = self.fit_scale();
+        self.pan.* = Vec2.zero();
+        self.fitting.* = true;
+    }
+
+    pub fn resize(*self, stage: Rect) {
+        self.stage.* = stage;
+        if self.fitting.* {
+            self.fit();
+        } else {
+            self.constrain();
+        }
+    }
+
+    pub fn bounds(*self) -> Rect {
+        let center = self.stage.*.center().add(self.pan.*);
+        let w = self.size.width.* * self.zoom.*;
+        let h = self.size.height.* * self.zoom.*;
+        Rect.new(center.x - w * 0.5f32, center.y - h * 0.5f32, w, h)
+    }
+
+    pub fn constrain(*self) {
+        -- Keep a grab area visible on both axes.
+        let r = self.bounds();
+        let x = ((self.stage.width.* + r.width) * 0.5f32 - self.grab.*).max(0.0f32);
+        let y = ((self.stage.height.* + r.height) * 0.5f32 - self.grab.*).max(0.0f32);
+        self.pan.* = Vec2.new(self.pan.x.*.min(x).max(-x), self.pan.y.*.min(y).max(-y));
+    }
+
+    pub fn translate(*self, offset: Vec2) {
+        self.fitting.* = false;
+        self.pan.* = self.pan.*.add(offset);
+        self.constrain();
+    }
+
+    pub fn document_point(*self, point: Vec2) -> Vec2 {
+        let r = self.bounds();
+        Vec2.new((point.x - r.x) / self.zoom.*, (point.y - r.y) / self.zoom.*)
+    }
+
+    pub fn wheel(*self, anchor: Vec2, steps: i32) {
+        return while steps == 0i32;
+        let factor = if steps > 0i32 { 1.2f32 } else { 1.0f32 / 1.2f32 }
+        var next = self.zoom.*;
+        for _ in 0i32..steps.max(-64i32).min(64i32).abs() {
+            next *= factor;
+        }
+        self.zoom_at(anchor, next);
+    }
+
+    pub fn zoom_at(*self, anchor: Vec2, scale: f32) {
+        let fit = self.fit_scale();
+        let next = scale.max((fit * 0.05f32).min(0.1f32)).min((fit * 32.0f32).max(16.0f32));
+        let delta = anchor.sub(self.stage.*.center()).sub(self.pan.*);
+        let offset = delta.scale(1.0f32 - next / self.zoom.*);
+        self.zoom.* = next;
+        self.translate(offset);
+    }
+}
+
+fn near(a: f32, b: f32) {
+    assert((a - b).abs() < 0.001f32);
+}
+
+test pointer_zoom_resize_and_fit {
+    let stage = Rect.new(0.0f32, 64.0f32, 880.0f32, 480.0f32);
+    var view = Viewport.new(Size.new(400.0f32, 200.0f32), stage);
+    near(view.zoom, 2.0f32);
+    view.translate(Vec2.new(36.0f32, 18.0f32));
+    let anchor = Vec2.new(280.0f32, 196.0f32);
+    let x = (anchor.x - view.bounds().x) / view.zoom;
+    let y = (anchor.y - view.bounds().y) / view.zoom;
+    view.zoom_at(anchor, 3.0f32);
+    near((anchor.x - view.bounds().x) / view.zoom, x);
+    near((anchor.y - view.bounds().y) / view.zoom, y);
+    let point = view.document_point(anchor);
+    view.wheel(anchor, 2i32);
+    near(view.zoom, 4.32f32);
+    near(view.document_point(anchor).x, point.x);
+    near(view.document_point(anchor).y, point.y);
+    view.wheel(anchor, -2i32);
+    let narrow = Rect.new(0.0f32, 64.0f32, 480.0f32, 400.0f32);
+    view.resize(narrow);
+    near(view.zoom, 3.0f32);
+    view.translate(Vec2.new(-50000.0f32, 50000.0f32));
+    assert(view.bounds().right() > narrow.x and view.bounds().y < narrow.bottom());
+    view.fit();
+    near(view.zoom, 1.0f32);
+    near(view.bounds().center().x, narrow.center().x);
+    view.resize(stage);
+    near(view.zoom, 2.0f32);
+}

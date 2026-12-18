@@ -1,0 +1,381 @@
+use geometry.{Matrix, PI, Path, pair}
+use paint.{Style, opacity}
+use raster.{fill, outline}
+use reader.{Reader, SvgErr, length}
+use silver_layout.{Rect, Size, Vec2}
+use silver_raster.{RasterCanvas, RasterErr}
+use std.collections.Vec;
+use std.prelude.*;
+
+enum Kind {
+    root,
+    group,
+    rect,
+    circle,
+    ellipse,
+    line,
+    polygon,
+    polyline,
+    path,
+}
+
+derive Clone, Copy, Eq for Kind;
+
+impl Kind {
+    fn parse(name: str) -> !SvgErr Self {
+        name match {
+            "svg" => .root,
+            "g" => .group,
+            "rect" => .rect,
+            "circle" => .circle,
+            "ellipse" => .ellipse,
+            "line" => .line,
+            "polyline" => .polyline,
+            "polygon" => .polygon,
+            "path" => .path,
+            _ => error SvgErr.Unsupported,
+        }
+    }
+}
+
+struct ViewBox {
+    left: f32,
+    top: f32,
+    width: f32,
+    height: f32,
+}
+
+derive Clone, Copy for ViewBox;
+
+impl ViewBox {
+    fn parse(raw: str) -> !SvgErr Self {
+        var r = Reader {}
+        let x = r.number(raw)!;
+        let y = r.number(raw)!;
+        let w = r.number(raw)!;
+        let h = r.number(raw)!;
+        return error SvgErr.InvalidViewport while not r.done(raw) or w <= 0.0f32 or h <= 0.0f32;
+        ViewBox { left: x, top: y, width: w, height: h }
+    }
+
+    fn mapping(self, w: f32, h: f32, stretch: bool) -> Matrix {
+        let sx = w / self.width;
+        let sy = h / self.height;
+        let x = if stretch { sx } else { sx.min(sy) }
+        let y = if stretch { sy } else { sx.min(sy) }
+        Matrix { a: x, d: y, e: (w - self.width * x) * 0.5f32 - self.left * x, f: (h - self.height * y) * 0.5f32 - self.top * y }
+    }
+}
+
+struct Frame {
+    kind: Kind,
+    style: Style,
+    matrix: Matrix,
+}
+
+derive Clone, Copy for Frame;
+
+struct Node {
+    frame: Frame,
+    view: ?ViewBox = null,
+    stretch: bool = false,
+    local: Matrix,
+    x: f32 = 0.0f32,
+    y: f32 = 0.0f32,
+    x2: f32 = 0.0f32,
+    y2: f32 = 0.0f32,
+    width: ?f32 = null,
+    height: ?f32 = null,
+    rx: ?f32 = null,
+    ry: ?f32 = null,
+    alpha: f32 = 1.0f32,
+    begin: u64 = 0u64,
+    end: u64 = 0u64,
+}
+
+impl Node {
+    fn property(*self, key: str, value: str) -> !SvgErr void {
+        if key == "opacity" {
+            self.alpha.* = opacity(value)!;
+        } else {
+            self.frame.style.property(key, value)!;
+        }
+    }
+
+    fn style(*self, raw: str) -> !SvgErr void {
+        for part in raw.split(";") {
+            continue while part.trim().is_empty();
+            let (key, value)? = part.split_once(":") else { return error SvgErr.Syntax; }
+            self.property(key.trim(), value.trim())!;
+        }
+    }
+
+    fn attributes(*self, source: str, r: *Reader) -> !SvgErr bool {
+        var style: ?str = null;
+        var count = 0usize;
+        while true {
+            r.spaces(source);
+            break while r.peek(source) == 62u8 or r.peek(source) == 47u8;
+            count += 1usize;
+            return error SvgErr.LimitExceeded while count > 128usize;
+            let key = r.name(source)!;
+            let raw = r.quoted(source)!;
+            let v = raw.trim();
+            key match {
+                "viewBox" => {
+                    self.view.* = ViewBox.parse(v)!;
+                },
+                "preserveAspectRatio" => {
+                    return error SvgErr.Unsupported while v != "none" and v != "xMidYMid meet" and v != "xMidYMid";
+                    self.stretch.* = v == "none";
+                },
+                "transform" => {
+                    self.local.* = Matrix.parse(v)!;
+                },
+                "x" or "x1" or "cx" => {
+                    self.x.* = length(v)!;
+                },
+                "y" or "y1" or "cy" => {
+                    self.y.* = length(v)!;
+                },
+                "x2" => {
+                    self.x2.* = length(v)!;
+                },
+                "y2" => {
+                    self.y2.* = length(v)!;
+                },
+                "width" => {
+                    self.width.* = length(v)!;
+                },
+                "height" => {
+                    self.height.* = length(v)!;
+                },
+                "rx" => {
+                    self.rx.* = length(v)!;
+                },
+                "ry" => {
+                    self.ry.* = length(v)!;
+                },
+                "r" => {
+                    self.rx.* = length(v)!;
+                    self.ry.* = self.rx.*;
+                },
+                "d" or "points" => {
+                    self.end.* = r.pos.* - 1u64;
+                    self.begin.* = self.end.* - raw.byte_length();
+                },
+                "style" => {
+                    style = v;
+                },
+                "xmlns" or "xmlns:xlink" or "id" or "role" or "version" or "class" => {},
+                _ => {
+                    if not key.starts_with("aria-") and not key.starts_with("data-") {
+                        self.property(key, v)!;
+                    }
+                },
+            }
+        }
+        if style is rule? do {
+            self.style(rule)!;
+        }
+        let closed = r.take(source, 47u8);
+        return error SvgErr.Syntax while not r.take(source, 62u8);
+        return error SvgErr.InvalidNumber while self.width.*.unwrap_or(0.0f32) < 0.0f32
+            or self.height.*.unwrap_or(0.0f32) < 0.0f32
+            or self.rx.*.unwrap_or(0.0f32) < 0.0f32
+            or self.ry.*.unwrap_or(0.0f32) < 0.0f32;
+        closed
+    }
+
+    fn rectangle(*self, path: *Path) -> !SvgErr void {
+        let x = self.x.*;
+        let y = self.y.*;
+        let w = self.width.*.unwrap_or(0.0f32);
+        let h = self.height.*.unwrap_or(0.0f32);
+        return while w == 0.0f32 or h == 0.0f32;
+        let rx = self.rx.*.unwrap_or(self.ry.*.unwrap_or(0.0f32)).min(w * 0.5f32);
+        let ry = self.ry.*.unwrap_or(self.rx.*.unwrap_or(0.0f32)).min(h * 0.5f32);
+        let radii = Vec2.new(rx, ry);
+        path.begin(Vec2.new(x + rx, y))!;
+        path.line(Vec2.new(x + w - rx, y))!;
+        path.arc(radii, 0.0f32, false, true, Vec2.new(x + w, y + ry))!;
+        path.line(Vec2.new(x + w, y + h - ry))!;
+        path.arc(radii, 0.0f32, false, true, Vec2.new(x + w - rx, y + h))!;
+        path.line(Vec2.new(x + rx, y + h))!;
+        path.arc(radii, 0.0f32, false, true, Vec2.new(x, y + h - ry))!;
+        path.line(Vec2.new(x, y + ry))!;
+        path.arc(radii, 0.0f32, false, true, path.start.*)!
+    }
+
+    fn build(*self, path: *Path, data: str) -> !SvgErr void {
+        let pos = Vec2.new(self.x.*, self.y.*);
+        self.frame.kind.* match {
+            .rect => self.rectangle(path)!,
+            .ellipse or .circle => {
+                let rx = self.rx.*.unwrap_or(0.0f32);
+                let ry = self.ry.*.unwrap_or(0.0f32);
+                return while rx == 0.0f32 or ry == 0.0f32;
+                let start = Vec2.new(pos.x + rx, pos.y);
+                path.begin(start)!;
+                path.ellipse(pos, Vec2.new(rx, 0.0f32), Vec2.new(0.0f32, ry), 0.0f32, 2.0f32 * PI, start)!;
+            },
+            .line => {
+                path.begin(pos)!;
+                path.line(Vec2.new(self.x2.*, self.y2.*))!;
+            },
+            .path => path.parse(data)!,
+            .polygon or .polyline => {
+                var r = Reader {}
+                path.begin(pair(r.ref, data, Vec2.zero())!)!;
+                while not r.done(data) {
+                    path.line(pair(r.ref, data, Vec2.zero())!)!;
+                }
+                path.edge(path.start.*, self.frame.kind.* == Kind.polyline)!;
+            },
+            _ => return error SvgErr.Syntax,
+        }
+    }
+
+    fn default_size(*self) -> Size {
+        if self.view.* is box? do {
+            let w = self.width.*.unwrap_or(if self.height.* is h? do { h * box.width / box.height } else { box.width });
+            let h = self.height.*.unwrap_or(if self.width.* is v? do { v * box.height / box.width } else { box.height });
+            return Size.new(w, h);
+        }
+        Size.new(self.width.*.unwrap_or(300.0f32), self.height.*.unwrap_or(150.0f32))
+    }
+
+    fn draw(*self, canvas: *RasterCanvas, clip: Rect, source: str, budget: *usize) -> !SvgErr void {
+        let style = self.frame.style.*;
+        let m = self.frame.matrix.*;
+        var path = Path.new(m);
+        self.build(path.ref, source.slice(self.begin.*, self.end.*).unwrap_or(""))!;
+        let work = path.edges.len() * 32usize;
+        return error SvgErr.LimitExceeded while work > budget.*;
+        budget.* -= work;
+        let ink = style.fill.resolve(style.foreground, self.alpha.* * style.fill_alpha);
+        let stroke = style.stroke.resolve(style.foreground, self.alpha.* * style.stroke_alpha);
+        if self.frame.kind.* != Kind.line {
+            fill(canvas, clip, path.ref, m, ink, style.even, budget)!;
+        }
+        if stroke.a > 0.0f32 and style.width > 0.0f32 {
+            var contour = outline(path.ref, style.width, style.round)!;
+            fill(canvas, clip, contour.ref, m, stroke, false, budget)!;
+        }
+    }
+}
+
+fn skip(r: *Reader, s: str, open: str, close: str) -> !SvgErr bool {
+    let rest = s.slice(r.pos.*, s.byte_length()).unwrap_or("");
+    let tail? = rest.strip_prefix(open) else { return false; }
+    let size? = tail.find(close) else { return error SvgErr.Syntax; }
+    r.pos.* += open.byte_length() + size + close.byte_length();
+    true
+}
+
+-- Read the opening tag only. This also handles documents without a viewBox
+-- whose initial user space must stay fixed as the destination changes.
+pub fn intrinsic_size(source: str) -> !SvgErr Size {
+    return error SvgErr.LimitExceeded while source.len() > 4194304usize;
+    var r = Reader {}
+    while not r.done(source) {
+        continue while (skip(r.ref, source, "<!--", "-->")!) or (skip(r.ref, source, "<?xml", "?>")!);
+        return error SvgErr.Syntax while not r.take(source, 60u8) or r.name(source)! != "svg";
+        var root = Node { frame: Frame { kind: Kind.root, style: Style.new(), matrix: Matrix {} }, local: Matrix {} }
+        let _ = root.attributes(source, r.ref)!;
+        let size = root.default_size();
+        return error SvgErr.InvalidViewport while size.width <= 0.0f32 or size.height <= 0.0f32;
+        return size;
+    }
+    error SvgErr.Syntax
+}
+
+-- Source-over onto existing pixels. Already drawn elements remain on error.
+pub fn render_into(source: str, canvas: *RasterCanvas) -> !SvgErr void {
+    let bounds = Rect.new(0.0f32, 0.0f32, canvas.width().as(f32), canvas.height().as(f32));
+    draw_document(source, canvas, bounds, false)!
+}
+
+-- Map the document into a translated, possibly much larger viewport. Only
+-- the part intersecting the current canvas clip is rasterized.
+pub fn render_in(source: str, canvas: *RasterCanvas, viewport: Rect) -> !SvgErr void {
+    return error SvgErr.InvalidViewport while viewport.width <= 0.0f32
+        or viewport.height <= 0.0f32
+        or not viewport.x.is_finite()
+        or not viewport.y.is_finite()
+        or not viewport.right().is_finite()
+        or not viewport.bottom().is_finite();
+    draw_document(source, canvas, viewport, true)!
+}
+
+fn draw_document(source: str, canvas: *RasterCanvas, bounds: Rect, intrinsic: bool) -> !SvgErr void {
+    return error SvgErr.LimitExceeded while source.len() > 4194304usize;
+    let clip = canvas.active_clip().intersect(bounds).unwrap_or(Rect.zero());
+    var stack = Vec<Frame>.new();
+    var r = Reader {}
+    var seen = false;
+    var budget = 128000000usize;
+    var nodes = 0usize;
+    while not r.done(source) {
+        if (skip(r.ref, source, "<!--", "-->")!) {
+            continue;
+        }
+        if not seen and (skip(r.ref, source, "<?xml", "?>")!) {
+            continue;
+        }
+        return error SvgErr.Syntax while not r.take(source, 60u8);
+        if r.take(source, 47u8) {
+            let kind = Kind.parse(r.name(source)!)!;
+            let prev? = stack.pop() else { return error SvgErr.Syntax; }
+            r.spaces(source);
+            return error SvgErr.Syntax while prev.kind != kind or not r.take(source, 62u8);
+            continue;
+        }
+        nodes += 1usize;
+        return error SvgErr.LimitExceeded while nodes > 16384usize or stack.len() >= 64usize;
+        let kind = Kind.parse(r.name(source)!)!;
+        return error SvgErr.Syntax while (not seen) != (kind == Kind.root);
+        var frame = Frame { kind: kind, style: Style.new(), matrix: Matrix {} }
+        if seen {
+            let parent? = stack.last() else { return error SvgErr.Syntax; }
+            return error SvgErr.Syntax while parent.kind != Kind.root and parent.kind != Kind.group;
+            frame.style = parent.style;
+            frame.matrix = parent.matrix;
+        }
+        seen = true;
+        var node = Node { frame: frame, local: Matrix {} }
+        let closed = node.attributes(source, r.ref)!;
+        if kind == Kind.root {
+            let size = if intrinsic {
+                node.default_size()
+            } else {
+                Size.new(node.width.unwrap_or(bounds.width), node.height.unwrap_or(bounds.height))
+            }
+            let viewport = node.view.unwrap_or(ViewBox { left: 0.0f32, top: 0.0f32, width: size.width, height: size.height });
+            return error SvgErr.InvalidViewport while viewport.width <= 0.0f32 or viewport.height <= 0.0f32;
+            let origin = Matrix { e: bounds.x, f: bounds.y }
+            node.frame.matrix = origin.concat(viewport.mapping(bounds.width, bounds.height, node.stretch))!;
+        }
+        node.frame.matrix = node.frame.matrix.concat(node.local)!;
+        if kind == Kind.group or kind == Kind.root {
+            return error SvgErr.Unsupported while node.alpha != 1.0f32;
+        } else {
+            node.draw(canvas, clip, source, budget.ref)!;
+        }
+        if not closed {
+            stack.push(node.frame);
+        }
+    }
+    return error SvgErr.Syntax while not seen or stack.len() != 0usize;
+}
+
+pub fn render_svg(source: str, width: u32, height: u32) -> !SvgErr RasterCanvas {
+    return error SvgErr.InvalidViewport while width == 0u32 or height == 0u32;
+    return error SvgErr.LimitExceeded while width.as(u64) * height.as(u64) > 16777216u64;
+    var canvas = RasterCanvas.new(width, height)! {
+        RasterErr.InvalidDimensions => return error SvgErr.InvalidViewport,
+        RasterErr.OutOfMemory => return error SvgErr.OutOfMemory,
+    }
+    render_into(source, canvas.ref)!;
+    canvas
+}

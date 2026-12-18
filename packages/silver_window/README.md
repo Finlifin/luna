@@ -9,7 +9,22 @@
 3. 有重绘需求且 frame_ready 返回 true 时，按 physical_size 绘制。present_bytes 接收连续 RGBA8，present_xrgb 接收 XRGB8888。窗口不缩放输入。尺寸不匹配、帧回调未到或缓冲区忙时返回 false，保留脏标记。
 4. 空闲时调用 wait_event。合成器通知、键盘重复和缓冲区释放均能唤醒。平台层仅在 wl_buffer.release 后重用缓冲区。
 
-当前原生窗口支持 Linux Wayland，呈现路径包括原生 Vulkan、可选 WebGPU 和共享内存。触控映射第一个触点，输入法提供 text-input-v3 事件。剪贴板复制限 4096 字节，接收最多 65535 字节。尚未支持拖放、完整的输入法上下文同步或客户端标题栏。验证入口见 tmp/demos/calculator。
+当前原生窗口支持 Linux Wayland，呈现路径包括原生 Vulkan、可选 WebGPU 和共享内存。触控映射第一个触点，输入法提供 text-input-v3 事件。剪贴板复制限 4096 字节，接收最多 65535 字节。尚未支持拖放和完整的输入法上下文同步。验证入口见 tmp/demos/calculator。
+
+### 窗口装饰
+
+例如用 `DesktopWindow.open("Silver", 960u32, 640u32, .decoration = .client)` 打开窗口，再交给 Silver GUI 的 `DesktopSession` 或 `CanvasSurface.run`。更新后需重新运行 `packages/silver_window/native/build.sh` 并把新的 `libsilver_window.so` 放到应用旁。
+
+| WindowDecoration | 请求与回退 |
+| --- | --- |
+| `.system`（默认） | 请求系统装饰，保持已有原生应用的行为。 |
+| `.automatic` | 优先系统装饰，合成器要求客户端绘制或缺少装饰协议时使用 Silver。 |
+| `.client` | 优先 Silver，合成器选择系统装饰时撤下 Silver 标题栏。 |
+| `.hidden` | 请求客户端装饰并省略 Silver 标题栏，系统仍可强制显示装饰。 |
+
+Silver 标题栏需要 Wayland 子表面支持。标题栏高 36 个逻辑像素，位于内容上方，全屏时隐藏。初始尺寸、`physical_size()`、指针和绘制坐标均相对内容区。合成器指定外部尺寸时扣除标题栏高度。标题栏使用独立的共享内存缓冲区，跟随窗口缩放、主题和焦点，悬停无需重绘文档或画布。
+
+拖动标题栏移动窗口，双击切换最大化，右键请求窗口菜单，拖动四边或四角调整大小。关闭按钮发送普通关闭请求，应用可以取消。直接编写原生事件循环时，选择 `.client` 或 `.automatic` 后应在排空事件后检查 `caption()`，有返回值时按给出的物理尺寸绘制 RGBA8 并调用 `present_caption`。主题改变时使用 `caption(.refresh = true)`。
 
 ### 光标主题
 

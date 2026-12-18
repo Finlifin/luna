@@ -1,0 +1,14 @@
+pub const PACKAGE = {
+    namespace: "lang.flurry.packages",
+    name: "silver_svg",
+    version: "0.1.0",
+    entry: "src/lib.fl",
+    implicit_prelude: false,
+    description: "SVG icon renderer for Silver raster canvases",
+    dependencies: {
+        std: { namespace: "lang.flurry" },
+        wgpu_kit: { namespace: "lang.flurry.packages", version: "^0.1.0", path: "../wgpu_kit" },
+        silver_layout: { namespace: "lang.flurry.packages", version: "^0.1.0", path: "../silver_layout" },
+        silver_raster: { namespace: "lang.flurry.packages", version: "^0.1.0", path: "../silver_raster" },
+    },
+}

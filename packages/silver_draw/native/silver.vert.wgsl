@@ -29,6 +29,9 @@ struct Vertex {
   let local = item.box.xy - vec2f(pad) + uv * (item.box.zw + vec2f(2.0 * pad));
   var xy = local;
   var i = item.flags.y >> 8u;
+  if item.flags.x <= 1u && i == 0u {
+    xy = clamp(xy, floor(item.clipBox.xy), ceil(item.clipBox.zw));
+  }
   while i != 0u {
     let layer = layers[i - 1u];
     let m = layer.transform;

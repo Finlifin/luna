@@ -1,0 +1,406 @@
+-- Logical positions use UTF-8 byte offsets. A source keeps ownership of its
+-- text, layout and styling. Blocks partition runs into ordered half-open ranges.
+use atlas.{GlyphAtlas, is_wide_codepoint}
+use pipeline.{TextLayout, TextShaper, TextStyle}
+use silver_layout.{Rect, Vec2, f32_max}
+use std.collections.Vec;
+use std.prelude.*;
+
+pub struct RunRange {
+    pub start: usize,
+    pub end: usize,
+}
+
+derive Clone, Copy, Eq for RunRange;
+
+impl RunRange {
+    pub pure fn new(start: usize, end: usize) -> Self = RunRange { start: start, end: end }
+}
+
+pub struct SelectionRun {
+    pub text: str,
+    pub bounds: Rect,
+    pub style: TextStyle,
+    pub wrap_width: f32,
+    pub selectable: bool,
+}
+
+pub trait SelectionSource {
+    fn run_count(*self) -> usize
+    where
+        outcomes read(self) and system();
+    fn run_at(*self, index: usize) -> &self SelectionRun
+    where
+        outcomes read(self) and system();
+
+    -- Run baselines can differ slightly on a mixed-size visual line.
+    fn line_break(*self, previous_y: f32, next_y: f32) -> bool
+    where
+        outcomes read(self) and system();
+
+    -- Sources with explicit soft wraps can distinguish visual line ends
+    -- from separators in the underlying document.
+    fn separator(*self, previous: usize, previous_y: f32, next_y: f32) -> str {
+        if self.line_break(previous_y, next_y) { "\n" } else { "" }
+    }
+
+    fn group_count(*self) -> usize
+    where
+        outcomes read(self) and system();
+    fn group_runs(*self, index: usize) -> RunRange
+    where
+        outcomes read(self) and system();
+}
+
+pub struct TextPos {
+    pub run: usize,
+    pub byte: usize,
+}
+
+derive Clone, Copy, Eq, Debug for TextPos;
+
+impl TextPos {
+    pub pure fn new(run: usize, byte: usize) -> Self = TextPos { run: run, byte: byte }
+
+    pub pure fn less_than(self, other: Self) -> bool {
+        self.run < other.run or (self.run == other.run and self.byte < other.byte)
+    }
+
+    pub pure fn less_or_eq(self, other: Self) -> bool {
+        self.run < other.run or (self.run == other.run and self.byte <= other.byte)
+    }
+}
+
+pub struct TextSelection {
+    pub anchor: TextPos,
+    pub focus: TextPos,
+}
+
+derive Clone, Copy, Eq, Debug for TextSelection;
+
+impl TextSelection {
+    pub pure fn collapsed(pos: TextPos) -> Self = TextSelection { anchor: pos, focus: pos }
+    pub pure fn range(start: TextPos, end: TextPos) -> Self = TextSelection { anchor: start, focus: end }
+    pub pure fn is_empty(self) -> bool = self.anchor == self.focus;
+
+    pub pure fn ordered(self) -> Tuple<TextPos, TextPos> {
+        if self.focus.less_than(self.anchor) { (self.focus, self.anchor) } else { (self.anchor, self.focus) }
+    }
+}
+
+-- Find the first group with an end past the requested run, skipping empty
+-- groups. Extraction only searches once and advances monotonically from here.
+fn group_at(source: *S, run: usize) -> usize where S :- SelectionSource {
+    var lo = 0usize;
+    var hi = source.group_count();
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2usize;
+        if source.group_runs(mid).end <= run {
+            lo = mid + 1usize;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}
+
+-- A layout-independent position within a stable group of selectable text.
+-- Only the two endpoint groups need to be traversed when reflowing a view.
+pub struct TextAnchor {
+    group: usize,
+    offset: usize,
+    downstream: bool,
+}
+
+derive Clone, Copy for TextAnchor;
+
+impl TextAnchor {
+    pub fn capture(source: *S, pos: TextPos) -> ?Self where S :- SelectionSource {
+        let group = group_at(source, pos.run);
+        return null while group >= source.group_count();
+        var offset = 0usize;
+        var prev: ?usize = null;
+        var y = 0.0f32;
+        let runs = source.group_runs(group);
+        for i in runs.start..runs.end {
+            let run = source.run_at(i);
+            continue while not run.selectable or run.text.is_empty();
+            if prev is index? do {
+                offset += source.separator(index, y, run.bounds.y).len();
+            }
+            if i == pos.run {
+                return TextAnchor { group: group, offset: offset + pos.byte, downstream: pos.byte == 0usize }
+            }
+            offset += run.text.len();
+            prev = i;
+            y = run.bounds.y;
+        }
+        null
+    }
+
+    pub fn resolve(self, source: *S) -> ?TextPos where S :- SelectionSource {
+        return null while self.group >= source.group_count();
+        let runs = source.group_runs(self.group);
+        var remaining = self.offset;
+        var last: ?TextPos = null;
+        var y = 0.0f32;
+        for i in runs.start..runs.end {
+            let run = source.run_at(i);
+            continue while not run.selectable or run.text.is_empty();
+            if last is end? do {
+                let gap = source.separator(end.run, y, run.bounds.y).len();
+                return end while remaining < gap;
+                remaining -= gap;
+            }
+            let n = run.text.len();
+            if remaining < n or (remaining == n and not self.downstream) {
+                return TextPos.new(i, run.text.floor_char_boundary(remaining.as(u64)).as(usize));
+            }
+            remaining -= n;
+            last = TextPos.new(i, n);
+            y = run.bounds.y;
+        }
+        last
+    }
+}
+
+enum WordClass {
+    space,
+    word,
+    wide,
+    punctuation,
+}
+
+derive Clone, Copy, Eq for WordClass;
+
+fn word_class(text: str, index: u64) -> WordClass {
+    let (ch, _)? = builtin.text.decode_utf8_char(text, index) else { return .space; }
+    let cp = ch.as(u32);
+    return .space while builtin.text.is_unicode_whitespace(ch);
+    return .word while (ch >= 'a' and ch <= 'z') or (ch >= 'A' and ch <= 'Z') or (ch >= '0' and ch <= '9') or ch == '_';
+    return .punctuation while cp < 128u32
+        or (cp >= 0x2000u32 and cp <= 0x206Fu32)
+        or (cp >= 0x3000u32 and cp <= 0x303Fu32)
+        or (cp >= 0xFF01u32 and cp <= 0xFF0Fu32)
+        or (cp >= 0xFF1Au32 and cp <= 0xFF20u32)
+        or (cp >= 0xFF3Bu32 and cp <= 0xFF40u32)
+        or (cp >= 0xFF5Bu32 and cp <= 0xFF65u32);
+    if is_wide_codepoint(cp) or (cp >= 0x20000u32 and cp <= 0x323AFu32) { .wide } else { .word }
+}
+
+impl TextPos {
+    -- The caller can narrow the candidate range with a viewport index.
+    pub fn hit_test(source: *S, candidates: RunRange, point: Vec2, shaper: *TextShaper, atlas: *GlyphAtlas) -> ?Self
+    where
+        S :- SelectionSource,
+        outcomes
+            read(source)
+                and modify(shaper, atlas)
+                and read(.heap)
+                and write(.heap)
+                and kill(.heap)
+                and kill(shaper.advance_cache.buffer())
+                and kill(atlas.entries.buffer())
+                and kill(atlas.buckets.buffer())
+                and kill(atlas.fonts.faces.buffer())
+                and system(),
+    {
+        return null while candidates.start >= candidates.end.min(source.run_count());
+        var best: ?usize = null;
+        var score = 1.0e30f32;
+        for i in candidates.start..candidates.end.min(source.run_count()) {
+            let run = source.run_at(i);
+            continue while not run.selectable or run.text.is_empty();
+            let r = run.bounds;
+            let dx = f32_max(0.0f32, f32_max(r.x - point.x, point.x - r.x - f32_max(1.0f32, r.width)));
+            let dy = f32_max(0.0f32, f32_max(r.y - point.y, point.y - r.y - f32_max(run.style.line_height(), r.height)));
+            let distance = dy * 8.0f32 + dx;
+            if distance < score {
+                score = distance;
+                best = i;
+            }
+        }
+        let i? = best else { return null; }
+        let run = source.run_at(i);
+        let length = run.text.len();
+        let layout = shaper.layout_text(atlas, run.text, run.style, run.wrap_width)! {
+            _ => return null,
+        }
+        Self.new(i, layout.hit_test_caret(point.x - run.bounds.x, point.y - run.bounds.y).min(length))
+    }
+
+    pub fn word(self, text: str) -> TextSelection {
+        return TextSelection.collapsed(self) while text.is_empty();
+        let probe = text.floor_char_boundary(self.byte.as(u64).min(text.byte_length() - 1u64));
+        let kind = word_class(text, probe);
+        var lo = probe;
+        while lo > 0u64 {
+            let prev = text.floor_char_boundary(lo - 1u64);
+            break while word_class(text, prev) != kind;
+            lo = prev;
+        }
+        var hi = text.ceil_char_boundary(probe + 1u64);
+        while hi < text.byte_length() and word_class(text, hi) == kind {
+            hi = text.ceil_char_boundary(hi + 1u64);
+        }
+        TextSelection.range(Self.new(self.run, lo.as(usize)), Self.new(self.run, hi.as(usize)))
+    }
+}
+
+impl TextSelection {
+    pub fn in_runs(source: *S, runs: RunRange) -> ?Self where S :- SelectionSource {
+        let end = runs.end.min(source.run_count());
+        var lo = runs.start;
+        while lo < end {
+            let run = source.run_at(lo);
+            break while run.selectable and not run.text.is_empty();
+            lo += 1usize;
+        }
+        var hi = end;
+        while hi > lo {
+            hi -= 1usize;
+            let run = source.run_at(hi);
+            if run.selectable and not run.text.is_empty() {
+                return Self.range(TextPos.new(lo, 0usize), TextPos.new(hi, run.text.len()));
+            }
+        }
+        null
+    }
+
+    pub fn all(source: *S) -> ?Self where S :- SelectionSource {
+        Self.in_runs(source, RunRange.new(0usize, source.run_count()))
+    }
+
+    pub fn block_at(source: *S, pos: TextPos) -> Self where S :- SelectionSource {
+        let index = group_at(source, pos.run);
+        return Self.collapsed(pos) while index >= source.group_count();
+        Self.in_runs(source, source.group_runs(index)).unwrap_or(Self.collapsed(pos))
+    }
+
+    pub fn word_at(source: *S, pos: TextPos) -> Self where S :- SelectionSource {
+        return Self.collapsed(pos) while pos.run >= source.run_count();
+        let run = source.run_at(pos.run);
+        if run.selectable { pos.word(run.text) } else { Self.collapsed(pos) }
+    }
+
+    -- Count and copy use exactly the same separators. The status bar can
+    -- observe the byte count without constructing a clipboard string.
+    fn visit(self, source: *S, output: ?*String) -> usize where S :- SelectionSource {
+        let (start, end) = self.ordered();
+        let n = source.run_count();
+        return 0usize while self.is_empty() or start.run >= n;
+        var group = group_at(source, start.run);
+        var prev_group = group;
+        var previous = start.run;
+        var prev_y = 0.0f32;
+        var total = 0usize;
+        for i in start.run..(end.run.min(n - 1usize) + 1usize) {
+            let run = source.run_at(i);
+            continue while not run.selectable or run.text.is_empty();
+            let lo = if i == start.run { run.text.floor_char_boundary(start.byte.as(u64)) } else { 0u64 }
+            let hi = if i == end.run { run.text.floor_char_boundary(end.byte.as(u64)) } else { run.text.byte_length() }
+            continue while lo >= hi;
+            while group < source.group_count() and i >= source.group_runs(group).end {
+                group += 1usize;
+            }
+            let separator = when {
+                total == 0usize => "",
+                group != prev_group => "\n\n",
+                else => source.separator(previous, prev_y, run.bounds.y),
+            }
+            let part? = run.text.slice(lo, hi) else { continue; }
+            if output is out? do {
+                if not separator.is_empty() {
+                    out.push_str(separator);
+                }
+                out.push_str(part);
+            }
+            total += separator.len() + part.len();
+            prev_group = group;
+            previous = i;
+            prev_y = run.bounds.y;
+        }
+        total
+    }
+
+    pub fn byte_len(self, source: *S) -> usize where S :- SelectionSource {
+        self.visit(source, null)
+    }
+
+    pub fn text(self, source: *S) -> String where S :- SelectionSource {
+        var out = String.new();
+        let _ = self.visit(source, out.ref);
+        out
+    }
+
+    pub fn rects(self, source: *S, runs: RunRange, shaper: *TextShaper, atlas: *GlyphAtlas) -> Vec<Rect>
+    where
+        S :- SelectionSource,
+        outcomes
+            read(source)
+                and modify(shaper, atlas)
+                and read(.heap)
+                and write(.heap)
+                and kill(.heap)
+                and kill(shaper.advance_cache.buffer())
+                and kill(atlas.entries.buffer())
+                and kill(atlas.buckets.buffer())
+                and kill(atlas.fonts.faces.buffer())
+                and system(),
+    {
+        var result = Vec<Rect>.new();
+        let (start, end) = self.ordered();
+        let n = source.run_count();
+        return result while self.is_empty() or start.run >= n;
+        let first = start.run.max(runs.start);
+        let limit = (end.run.min(n - 1usize) + 1usize).min(runs.end);
+        return result while first >= limit;
+        for i in first..limit {
+            let run = source.run_at(i);
+            continue while not run.selectable or run.text.is_empty();
+            let lo = if i == start.run { run.text.floor_char_boundary(start.byte.as(u64)).as(usize) } else { 0usize }
+            let hi = if i == end.run { run.text.floor_char_boundary(end.byte.as(u64)).as(usize) } else { run.text.len() }
+            continue while lo >= hi;
+            let layout = shaper.layout_text(atlas, run.text, run.style, run.wrap_width)! {
+                _ => continue,
+            }
+            append_rects(layout.ref, lo, hi, run.bounds, result.ref);
+        }
+        result
+    }
+}
+
+-- Clusters are in visual order. Merge only adjacent selected clusters so a
+-- logical BiDi selection can leave holes on the same line. Spaces count too.
+fn append_rects(layout: *TextLayout, lo: usize, hi: usize, origin: Rect, out: *Vec<Rect>) {
+    let lh = layout.line_height();
+    var active = false;
+    var line = 0u32;
+    var had_selected = false;
+    var left = 0.0f32;
+    var right = 0.0f32;
+    for i in 0usize..layout.cluster_count() {
+        let c = layout.cluster_at(i);
+        let selected = c.byte_start < hi and c.byte_end > lo;
+        if active and (not selected or c.line_index != line) {
+            out.push(Rect.new(origin.x + left, origin.y + line.as(f32) * lh, f32_max(4.0f32, right - left), lh));
+            active = false;
+        }
+        continue while not selected;
+        if not active {
+            if had_selected and c.line_index > line + 1u32 {
+                for blank in (line + 1u32)..c.line_index {
+                    out.push(Rect.new(origin.x, origin.y + blank.as(f32) * lh, 8.0f32, lh));
+                }
+            }
+            had_selected = true;
+            line = c.line_index;
+            left = c.x;
+            active = true;
+        }
+        right = c.x + c.width;
+    }
+    if active {
+        out.push(Rect.new(origin.x + left, origin.y + line.as(f32) * lh, f32_max(4.0f32, right - left), lh));
+    }
+}

@@ -1,0 +1,14 @@
+pub const PACKAGE = {
+    namespace: "lang.flurry.demos",
+    name: "svg_viewer",
+    version: "0.1.0",
+    entry: "src/main.fl",
+    implicit_prelude: false,
+    dependencies: {
+        std: { namespace: "lang.flurry" },
+        silver_gui: { namespace: "lang.flurry.packages", version: "^0.1.0", path: "../../../packages/silver_gui" },
+        silver_raster: { namespace: "lang.flurry.packages", version: "^0.1.0", path: "../../../packages/silver_raster" },
+        silver_desktop: { namespace: "lang.flurry.packages", version: "^0.1.0", path: "../../../packages/silver_desktop" },
+        silver_svg: { namespace: "lang.flurry.packages", version: "^0.1.0", path: "../../../packages/silver_svg" },
+    },
+}

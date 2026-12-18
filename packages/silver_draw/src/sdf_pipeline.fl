@@ -15,7 +15,7 @@
 -}
 use builtin.math.{bit_or, wrapping_shl}
 use primitives.{DrawCmd, PrimitiveStream}
-use silver_layout.{Rect, Vec2, f32_max, f32_min}
+use silver_layout.{CornerRadii, Rect, Vec2, f32_max, f32_min}
 use silver_raster.FillStyle;
 use std.collections.Vec;
 use std.ffi.c.ConstPtr;
@@ -120,6 +120,51 @@ pure fn rects_overlap(a: Rect, b: Rect) -> bool {
         and a.right() > b.x
         and a.y < b.bottom()
         and a.bottom() > b.y
+}
+
+-- Conservative envelope of pixels painted over an opaque root. A solid
+-- repaint of the root color can only change pixels inside that envelope.
+-- Keep the original SDF geometry, including its fractional edge coverage.
+struct Backdrop {
+    active: bool,
+    left: f32,
+    top: f32,
+    right: f32,
+    bottom: f32,
+}
+
+impl Backdrop {
+    pure fn covers(r: Rect, viewport: Rect) -> bool {
+        r.x == 0.0f32 and r.y == 0.0f32 and r.width == viewport.width and r.height == viewport.height
+    }
+
+    pure fn square(r: CornerRadii) -> bool {
+        r.top_left == 0.0f32 and r.top_right == 0.0f32 and r.bottom_left == 0.0f32 and r.bottom_right == 0.0f32
+    }
+
+    fn repaint_clip(*self, clip: Rect, bounds: Rect) -> ?Array<f32, 4> {
+        let x0 = f32_max(clip.x, self.left.*);
+        let y0 = f32_max(clip.y, self.top.*);
+        let x1 = f32_min(clip.right(), self.right.*);
+        let y1 = f32_min(clip.bottom(), self.bottom.*);
+        return null while x0 >= x1
+            or y0 >= y1
+            or bounds.x - 1.0f32 >= x1
+            or bounds.y - 1.0f32 >= y1
+            or bounds.right() + 1.0f32 <= x0
+            or bounds.bottom() + 1.0f32 <= y0;
+        [x0, y0, x1, y1]
+    }
+
+    fn include(*self, rect: Rect) {
+        return while not self.active.*;
+
+        -- Matches the vertex shader's one-pixel fringe for static items.
+        self.left.* = f32_min(self.left.*, rect.x - 1.0f32);
+        self.top.* = f32_min(self.top.*, rect.y - 1.0f32);
+        self.right.* = f32_max(self.right.*, rect.right() + 1.0f32);
+        self.bottom.* = f32_max(self.bottom.*, rect.bottom() + 1.0f32);
+    }
 }
 
 pure fn color_to_vec4(c: LinearColor) -> Array<f32, 4> {
@@ -300,6 +345,8 @@ impl SdfInstanceBatch {
         }
         var clear_col = LinearColor.new(0.0f32, 0.0f32, 0.0f32, 1.0f32);
         var culled: usize = 0usize;
+        var backdrop = Backdrop { active: false, left: vp_rect.width, top: vp_rect.height, right: 0.0f32, bottom: 0.0f32 }
+        var folded = false;
 
         var layer = 0u32;
         let cmd_count = stream.command_count();
@@ -309,9 +356,14 @@ impl SdfInstanceBatch {
             let start = self.instances.len();
             cmd match {
                 .clear(c) => {
-                    clear_col = c;
+                    -- A pass clear precedes all instances, including a folded root.
+                    if not folded {
+                        clear_col = c;
+                    }
                 },
                 .begin_layer(slot, bounds) => {
+                    -- The compositor can move retained content after compilation.
+                    backdrop.active = false;
                     self.layers.push(LayerSpec { parent: layer, bounds: bounds, slot: slot });
                     layer = self.layers.len().as(u32);
                 },
@@ -336,6 +388,8 @@ impl SdfInstanceBatch {
                     }
                 },
                 .shadow(sh) => {
+                    -- Blur has a variable footprint beyond the geometry.
+                    backdrop.active = false;
                     let pad = sh.blur_radius * 2.0f32 + f32_max(0.0f32, sh.spread);
                     let srect =
                         Rect
@@ -393,11 +447,35 @@ impl SdfInstanceBatch {
                                 flags = bit_or(flags, SDF_FLAG_TRACK1_SPRING);
                             }
 
+                            var clip = [cur_clip.x, cur_clip.y, cur_clip.right(), cur_clip.bottom()];
+                            var repaint = false;
                             var ca = [0.0f32, 0.0f32, 0.0f32, 0.0f32];
                             var cb = [0.0f32, 0.0f32, 0.0f32, 0.0f32];
                             var gp = [0.0f32, 0.0f32, 0.0f32, 0.0f32];
                             q.fill match {
                                 .solid(c) => {
+                                    if layer == 0u32 and flags == 0u32 and not qf.dma_surface and c.a == 1.0f32 and pres.opacity == 1.0f32 {
+                                        if
+                                            start == 0usize
+                                                and Backdrop.covers(moved, vp_rect)
+                                                and Backdrop.covers(cur_clip, vp_rect)
+                                                and Backdrop.square(q.radii)
+                                        {
+                                            clear_col = c;
+                                            folded = true;
+                                            backdrop.active = true;
+                                            culled += 1usize;
+                                            continue;
+                                        }
+                                        if backdrop.active and c.r == clear_col.r and c.g == clear_col.g and c.b == clear_col.b {
+                                            repaint = true;
+                                            let visible? = backdrop.repaint_clip(cur_clip, moved) else {
+                                                culled += 1usize;
+                                                continue;
+                                            }
+                                            clip = visible;
+                                        }
+                                    }
                                     ca = color_to_vec4(c);
                                     cb = ca;
                                 },
@@ -415,6 +493,9 @@ impl SdfInstanceBatch {
                                 },
                             }
 
+                            if not repaint {
+                                backdrop.include(moved);
+                            }
                             self
                                 .instances
                                 .push(
@@ -424,7 +505,7 @@ impl SdfInstanceBatch {
                                         color_a: ca,
                                         color_b: cb,
                                         border_color: color_to_vec4(q.border_color),
-                                        clip_rect: [cur_clip.x, cur_clip.y, cur_clip.right(), cur_clip.bottom()],
+                                        clip_rect: clip,
                                         grad_pts: gp,
                                         params: [if qf.has_border { q.border_width } else { 0.0f32 }, 0.0f32, 0.0f32, pres.opacity],
                                         meta: [kind, flags, 0u32, 0u32],
@@ -454,6 +535,7 @@ impl SdfInstanceBatch {
                         if layer == 0u32 and not rects_overlap(grect, cur_clip) {
                             culled = culled + 1usize;
                         } else {
+                            backdrop.include(grect);
                             let gflags = if pg.entry.flags.is_color { SDF_FLAG_COLOR_GLYPH } else { 0u32 }
                             self
                                 .instances
@@ -488,6 +570,7 @@ impl SdfInstanceBatch {
                     if layer == 0u32 and not rects_overlap(brect, cur_clip) {
                         culled = culled + 1usize;
                     } else {
+                        backdrop.include(brect);
                         let col4 = color_to_vec4(bz.color);
                         self
                             .instances

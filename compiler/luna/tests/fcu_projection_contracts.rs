@@ -27,6 +27,53 @@ fn projection_contracts_preserve_the_root_and_every_field() {
         }
     };
 
+    let cache = r#"use std.prelude.*;
+struct Plane { pixels: Vec<u8> }
+struct Cache { plane: Plane, index: Vec<u8> }
+impl Cache {
+    pub fn bytes(*self) -> &self.plane.pixels.buffer() Slice<u8> = self.plane.pixels.as_slice();
+}
+fn read_after_growth(p: *Cache) -> u8 {
+    let s = p.bytes();
+    p.index.push(1u8);
+    s[0usize].*
+}
+"#;
+    let loaded = r#"use std.prelude.*;
+struct Pair { a: Vec<u8>, b: *Vec<u8> }
+pub fn first(p: *Pair) -> &p.a.buffer() Slice<u8> = p.a.as_slice();
+pub fn change(p: *Pair)
+where outcomes modify(p) and kill(.heap) and write(.heap) and read(.heap) and kill(p.b.buffer()) and system(),
+{ p.b.push(1u8); }
+fn run(p: *Pair) -> u8 {
+    let s = first(p);
+    change(p);
+    s[0usize].*
+}
+"#;
+    for _ in 0..2 {
+        check("allocation_sibling", cache, 0, &[]);
+        check(
+            "allocation_stale",
+            &cache.replace("p.index.push", "p.plane.pixels.push"),
+            1,
+            &["E7302"],
+        );
+        check(
+            "allocation_wrong",
+            &cache.replace("self.plane.pixels.as_slice", "self.index.as_slice"),
+            1,
+            &["E7304", "self.index"],
+        );
+        check("allocation_loaded_kill", loaded, 1, &["E7302"]);
+        check(
+            "allocation_loaded_view",
+            &loaded.replace("a: Vec<u8>", "a: *Vec<u8>"),
+            1,
+            &["E7302"],
+        );
+    }
+
     let globals = r#"
 static first: i32 = 1;
 static second: i32 = 2;
@@ -558,4 +605,58 @@ where
         2,
         &["[E7301]", "read(alloc.drops)", "write(alloc.drops)"],
     );
+}
+
+#[test]
+fn opaque_call_kills_follow_direct_inline_arguments() {
+    let dir = TempDir::new("callback-projection");
+    let sysroot = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../library");
+    let source = r#"use std.prelude.*;
+struct Pane { lines: Vec<i32>, other: Vec<i32> }
+struct Editor { pane: Pane, extra: Vec<i32> }
+pub fn dispatch(state: *Editor, change: fn(*Vec<i32>))
+where
+    outcomes modify(state) and kill(state.pane.lines.buffer()) and modify(.heap) and kill(.heap) and system(),
+{
+    change(state.pane.lines);
+}
+"#;
+    let stale = r#"
+fn stale(state: *Editor, change: fn(*Vec<i32>)) -> usize {
+    let before = state.pane.lines.as_slice();
+    dispatch(state, change);
+    before.len()
+}
+"#;
+    let loaded = r#"use std.prelude.*;
+struct Proxy { link: *Vec<i32>, data: Vec<i32> }
+pub fn dispatch(s: *Proxy, change: fn(*Vec<i32>))
+where
+    outcomes modify(s) and kill(s.data.buffer()) and modify(.heap) and kill(.heap) and system(),
+{
+    change(s.link.*);
+}
+"#;
+    for (name, input, expected) in [
+        ("direct", source.to_owned(), None),
+        ("loaded", loaded.to_owned(), Some("kill(s.buffer())")),
+        (
+            "sibling",
+            source.replace("kill(state.pane.lines", "kill(state.pane.other"),
+            Some("E7301"),
+        ),
+        ("stale", format!("{source}{stale}"), Some("E7302")),
+    ] {
+        let path = dir.join(format!("{name}.fl"));
+        fs::write(&path, input).unwrap();
+        for _ in 0..2 {
+            let report = check_path_fcu(&path, &sysroot, &dir.join("cache"), 2).unwrap();
+            let diagnostics = report.diagnostics.join("\n");
+            if let Some(code) = expected {
+                assert!(diagnostics.contains(code), "{name}: {diagnostics}");
+            } else {
+                assert_eq!(report.error_count, 0, "{name}: {diagnostics}");
+            }
+        }
+    }
 }

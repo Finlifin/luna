@@ -420,3 +420,105 @@ test glyph_ink_is_per_instance_and_resets_when_reusing_a_line {
     frame.capture(stream.ref, atlas.ref, 128u32, 64u32, 1.0f32);
     check(frame.batch.instance_at(1usize).color_a[1usize].* == 1.0f32);
 }
+
+fn check_capture(arena: *FrameArena, atlas: *GlyphAtlas) {
+    var stream = PrimitiveStream.new();
+    arena.capture(stream.ref, atlas, 100u32, 100u32, 1.0f32);
+    let mask = atlas.mask_bytes();
+    let color = atlas.color_bytes();
+    check(arena.regions.len() == atlas.entry_count());
+    check(arena.mask.len() == mask.len() and arena.color.len() == color.len());
+    for i in 0usize..mask.len() {
+        check(arena.mask[i].* == mask[i].*);
+    }
+    for i in 0usize..color.len() {
+        check(arena.color[i].* == color[i].*);
+    }
+}
+
+fn add_glyph(atlas: *GlyphAtlas, cp: u32) {
+    let _ = atlas.get_or_rasterize(cp, 14u16, 0u8)! {
+        _ => builtin.control.runtime_abort(),
+    }
+}
+
+test atlas_snapshots_follow_each_consumer_independently {
+    var first = FrameArena.new();
+    var second = FrameArena.new();
+    var atlas = GlyphAtlas.new(128u32, 128u32, 64u32, 64u32)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    check_capture(first.ref, atlas.ref);
+    add_glyph(atlas.ref, 65u32);
+    check_capture(second.ref, atlas.ref);
+    add_glyph(atlas.ref, 32u32);
+    add_glyph(atlas.ref, 0x1F680u32);
+    check_capture(first.ref, atlas.ref);
+    add_glyph(atlas.ref, 87u32);
+    check_capture(second.ref, atlas.ref);
+    check_capture(first.ref, atlas.ref);
+    check_capture(first.ref, atlas.ref);
+
+    var other = GlyphAtlas.new(128u32, 128u32, 64u32, 64u32)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    for cp in 74u32..78u32 {
+        add_glyph(other.ref, cp);
+    }
+    check(atlas.identity() != other.identity());
+    check_capture(first.ref, other.ref);
+    atlas.reset();
+    for cp in 80u32..84u32 {
+        add_glyph(atlas.ref, cp);
+    }
+    check_capture(second.ref, atlas.ref);
+    check_capture(first.ref, atlas.ref);
+}
+
+fn solid_panel(bounds: Rect, color: LinearColor) -> QuadPrimitive {
+    QuadPrimitive {
+        bounds: bounds,
+        radii: CornerRadii.uniform(0.0f32),
+        fill: FillStyle.solid(color),
+        border_width: 0.0f32,
+        border_color: LinearColor.transparent(),
+        flags: LayerFlags.standard(),
+        spring_slot: null,
+    }
+}
+
+test opaque_backdrop_keeps_repaint_edges_and_respects_clips {
+    let window = Rect.new(0.0f32, 0.0f32, 200.0f32, 120.0f32);
+    let bg = LinearColor.from_hex(0x183461u32, 1.0f32);
+    let panel = solid_panel(window, bg);
+    var arena = FrameArena.new();
+    var stream = PrimitiveStream.new();
+    stream.emit_clear(LinearColor.transparent());
+    stream.emit_quad(panel);
+    stream.emit_quad(solid_panel(Rect.new(0.0f32, 0.0f32, 39.25f32, 120.0f32), LinearColor.from_hex(0x451819u32, 1.0f32)));
+    stream.emit_quad(solid_panel(Rect.new(39.25f32, 0.0f32, 160.75f32, 120.0f32), bg));
+    stream.emit_quad(solid_panel(Rect.new(90.0f32, 0.0f32, 50.0f32, 120.0f32), bg));
+    let plan = arena.batch.compile_stream(stream.ref, 200u32, 120u32, null, 0u64);
+    check(plan.clear_color.r == bg.r and plan.clear_color.a == 1.0f32);
+    check(plan.instance_count() == 2u32 and plan.culled_count() == 2usize);
+    let edge = arena.batch.instance_at(1usize);
+    check(edge.bounds_x() == 39.25f32 and edge.clip_rect[2usize].* == 40.25f32);
+
+    var clipped = PrimitiveStream.new();
+    clipped.emit_push_clip(Rect.new(1.0f32, 2.0f32, 80.0f32, 20.0f32));
+    clipped.emit_quad(panel);
+    clipped.emit_pop_clip();
+    let limited = arena.batch.compile_stream(clipped.ref, 200u32, 120u32, null, 0u64);
+    check(limited.instance_count() == 1u32);
+    var rounded = panel;
+    rounded.radii = CornerRadii.uniform(5.0f32);
+    var layers = PrimitiveStream.new();
+    layers.emit_quad(rounded);
+    layers.emit_quad(solid_panel(window, bg.with_alpha(0.5f32)));
+    layers.begin_layer(0u32, window);
+    layers.emit_quad(panel);
+    layers.end_layer();
+    layers.emit_quad(panel);
+    let kept = arena.batch.compile_stream(layers.ref, 200u32, 120u32, null, 0u64);
+    check(kept.instance_count() == 4u32);
+}
