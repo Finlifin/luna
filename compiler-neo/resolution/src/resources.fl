@@ -133,6 +133,18 @@ where
         }
     }
 
+    -- An unresolved guard proves no positive permission. In particular
+    -- it cannot justify the structural Send or Sync fallback either.
+    -- Drop, Linear and Once remain mandatory queries: losing one of
+    -- those results could discard an obligation.
+    fn permission(*self, subject: TypeRef, key: ResourceKind, structural: bool) -> !ResourceErr bool {
+        let present = self.evidence(subject, key)! {
+            .Unresolved(.unresolved_requirement(.unprovable)) => return false,
+            other => return error other,
+        }
+        present or structural
+    }
+
     fn child(*self, subject: TypeRef, index: usize) -> !ResourceErr TypeRef {
         let pool = self.search.unit.*.pool;
         let raw? = pool.extra_word(subject.core, index) else { return error ResourceErr.MissingLayout; }
@@ -267,13 +279,13 @@ where
             }
         }
 
-        let copy = self.evidence(subject, .copy)!;
-        let clone = self.evidence(subject, .clone)!;
+        let copy = self.permission(subject, .copy, false)!;
+        let clone = self.permission(subject, .clone, false)!;
         return error ResourceErr.LinearConflict while linear and (custom or copy or clone);
         return error ResourceErr.InvalidCopy while copy
             and (custom or fields.drop_fields or not fields.copy or not clone);
-        let send = self.evidence(subject, .send)!;
-        let sync = self.evidence(subject, .sync)!;
+        let send = self.permission(subject, .send, fields.owns and fields.send)!;
+        let sync = self.permission(subject, .sync, fields.owns and fields.sync)!;
         ResourceTraits {
             is_copy: copy,
             is_clone: clone,
@@ -283,8 +295,8 @@ where
                 or fields.drop_fields
                 or (fields.unresolved_layout and not copy and not linear),
             has_custom_drop: custom,
-            is_send: send or (fields.owns and fields.send),
-            is_sync: sync or (fields.owns and fields.sync),
+            is_send: send,
+            is_sync: sync,
         }
     }
 }

@@ -483,3 +483,44 @@ test later_obligations_share_the_budget_spent_on_earlier_proofs {
         );
     std.panic.assert_eq(witness(restored), id(3u32));
 }
+
+test an_unproved_guard_grants_no_resource_permissions_or_cleanup_exemption {
+    var unit = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let p = unit.ref.pool;
+    let rigid = p.alloc_term(RawTermTag.rigid_type, 1u32);
+    let target = TermId.ty_u32;
+    let iface = id(25u32);
+    var index = ImplIndexBuilder.new();
+    let rules = [ImplRequirement.equal(rigid, target)];
+    let constraints = index.requirements(rules.as_slice());
+    let rule = ImplEntry {
+        impl_decl: id(51u32),
+        trait_decl: iface,
+        subject: target,
+        phase: .runtime,
+        constraints: constraints,
+    }
+    std.panic.assert(index.add_for(p, rule));
+    unit.ref.impl_index.* = index.freeze();
+    var pt = PerThread<unit.ref>.new(0u8);
+    var overlay = ImplOverlay<>.new();
+    var inf = InferenceArena<>.new();
+    var ptc = PtcSolver<>.new();
+    overlay.ref.register(.resource(.copy), iface);
+    overlay.ref.register(.resource(.clone), iface);
+    overlay.ref.register(.resource(.send), iface);
+    overlay.ref.register(.resource(.sync), iface);
+    let result =
+        resources.classify_resource_traits(pt.ref, ty(target), overlay.ref, inf.ref, ptc.ref).unwrap();
+    std
+        .panic
+        .assert(not result.is_copy and not result.is_clone and not result.is_send and not result.is_sync);
+
+    overlay.ref.register(.resource(.drop), iface);
+    let cleanup = resources.classify_resource_traits(pt.ref, ty(target), overlay.ref, inf.ref, ptc.ref);
+    std
+        .panic
+        .assert(
+            cleanup matches error resources.ResourceErr.Unresolved(.unresolved_requirement(.unprovable)),
+        );
+}
