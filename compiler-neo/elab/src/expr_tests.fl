@@ -1452,6 +1452,28 @@ test representation_byte_checks_pointer_index_and_fixed_output {
     }
 }
 
+test local_const_evaluates_in_its_own_phase_before_runtime_use {
+    var code = 0u16;
+    let ok =
+        program(
+            "pure comptime fn inc(x:u32)->u32 { x + 1u32 } fn run() -> u32 { const n = inc(41u32); n }",
+            code.ref,
+        )
+            .unwrap();
+    std.panic.assert(contains(ok.ref, RawOp.comptime_value));
+    let folded =
+        program(
+            "fn run()->u32{ const n = do { var a = 0u32; inline for _ in 0..3 { a += 14u32; } a } n }",
+            code.ref,
+        )
+            .unwrap();
+    std.panic.assert(contains(folded.ref, RawOp.comptime_value));
+    let runtime = program("fn run(x:u32) -> u32 { const n = x + 1u32; n }", code.ref);
+    std.panic.assert(runtime matches error _);
+    let call = program("fn source()->u32 { 4u32 } fn run()->u32 { const n=source(); n }", code.ref);
+    std.panic.assert(call matches error _);
+}
+
 test unit_literal_is_void_before_success_injection {
     var code = 0u16;
     let plain = program("fn done() -> void { () }", code.ref).unwrap();

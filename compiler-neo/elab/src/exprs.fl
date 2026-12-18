@@ -48,6 +48,7 @@ struct Expressions where quote fc: *Fcu, OwnerPhase: Type {
     scope_start: usize = 0usize,
     holes: ?u8 = null,
     staging: bool = false,
+    const_initializer: bool = false,
     checking_inline: bool = false,
     checking_contract: bool = false,
     spec_call: ?spec_views.Invocation = null,
@@ -403,6 +404,16 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             .code_pat_quote => self.quote_code(n, true, want)!,
             .take_view => self.take_view(n)!,
             .code_splice => self.splice_code(n)!,
+            .inline_control if self.const_initializer.* and self.staging.* => {
+                -- In an initializer the VM runs the entire computation,
+                -- including loop-carried state, before freezing the result.
+                let child = self.child(n, 0usize)!;
+                if self.kind(child) == .for_expr {
+                    self.checked_iteration(self.node(child))!
+                } else {
+                    self.check(child, want)!
+                }
+            },
             .inline_control => self.inline_control(n, want)!,
             .attributed => self.check(self.child(n, n.children.len_usize().saturating_sub(1usize))!, want)!,
             .nf_call => self.type_application(id, n)!,

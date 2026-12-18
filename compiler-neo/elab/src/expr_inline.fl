@@ -52,7 +52,11 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
 
     fn staged_block(*self, n: HirNode, want: ?TypeRef) -> !ElabErr ExprId {
         if self.phase() == .comptime_phase {
-            return self.block(n, .block_expr, want);
+            let outer = self.const_initializer.*;
+            self.const_initializer.* = false;
+            let checked = self.block(n, .block_expr, want);
+            self.const_initializer.* = outer;
+            return checked;
         }
         let mark = self.unit.*.body.checkpoint();
         self.staging.* = true;

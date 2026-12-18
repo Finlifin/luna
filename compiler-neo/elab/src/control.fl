@@ -236,6 +236,31 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         block
     }
 
+    fn binding_value(*self, id: HirNodeId, want: ?TypeRef, tag: HirExprTag) -> !ElabErr ExprId {
+        if tag != .const_stmt or self.phase() == .comptime_phase {
+            return self.check(id, want, .initializer = true);
+        }
+
+        -- Enter the initializer's own phase before selecting protocols.
+        -- Restore the enclosing phase even on a failed initializer.
+        let before = self.staging.*;
+        let outer = self.const_initializer.*;
+        let mark = self.unit.*.body.checkpoint();
+        self.staging.* = true;
+        self.const_initializer.* = true;
+        let checked = self.check(id, want, .initializer = true);
+        self.const_initializer.* = outer;
+        self.staging.* = before;
+        let value = checked!;
+
+        -- Frozen type identities and contextual code retain their own
+        -- representations. Only ordinary data needs VM materialization.
+        let body = self.unit.*.body.body;
+        let view = luna_body_ir.BodyExprView<.body = body> { id: value }
+        return value while view matches .constant(.type_value(_) or .function(_)) or .quote_op(_);
+        self.fold_call(self.node(id), value, mark, .failure = luna_base.diag_codes.E2504)
+    }
+
     fn bind(*self, n: HirNode, tag: HirExprTag) -> !ElabErr ExprId {
         let pattern = self.child(n, 0usize)!;
         let binder = self.node(pattern);
@@ -260,7 +285,7 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             annotation = self.local_type(self.child(n, 1usize)!)!;
         }
 
-        let value = self.check(self.child(n, end - 1usize)!, annotation, .initializer = true)!;
+        let value = self.binding_value(self.child(n, end - 1usize)!, annotation, tag)!;
         let t = annotation.unwrap_or(self.value_type(value));
         let void_ty = ty(TermId.ty_void);
 
