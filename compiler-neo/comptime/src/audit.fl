@@ -75,6 +75,7 @@ impl Boundary<A, alloc> where A :- Allocator, quote alloc: lift *A {
         let r = self.arena.*.row(v)!;
         return error ComptimeErr.EscapingReference while r.kind == ArenaObjKind.CLOSURE
             or r.kind == ArenaObjKind.CODE
+            or r.kind == ArenaObjKind.COMPOSITION
             or r.kind == ArenaObjKind.PATTERN
             or r.kind == ArenaObjKind.REFLECTION;
         return error ComptimeErr.InvalidValue while r.kind == ArenaObjKind.ANON_RECORD

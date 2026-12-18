@@ -1,0 +1,19 @@
+fn choose(flag: bool) -> ?i32 {
+    const code: < gate: bool |- ?i32 > = do {
+        let test_code: < gate: bool |- bool > = '(gate);
+        let yes: < |- i32 > = '(42i32);
+        let no: < |- ?i32 > = '(null);
+        meta.value_as(meta.branch(test_code, yes, no), < gate: bool |- ?i32 >)
+    }
+    ~[gate = flag]<code>
+}
+
+pub fn main() -> i32 {
+    if choose(false) is null do {
+        return choose(true) match {
+            v? => v,
+            null => 1i32,
+        }
+    }
+    2i32
+}

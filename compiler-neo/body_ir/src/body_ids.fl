@@ -473,6 +473,8 @@ pub enum RawOp {
     trait_test = 170,
     mem_reach_static = 171,
     mem_reach_subset = 172,
+    code_seq = 173,
+    code_branch = 174,
 }
 
 ^attrs.layout.base_type(u8)
@@ -777,6 +779,8 @@ impl RawOp {
             .trait_test => "trait_test",
             .mem_reach_static => "mem_reach_static",
             .mem_reach_subset => "mem_reach_subset",
+            .code_seq => "code_seq",
+            .code_branch => "code_branch",
         }
     }
 }

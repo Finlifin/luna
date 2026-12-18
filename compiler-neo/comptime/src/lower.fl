@@ -454,6 +454,12 @@ fn lower_reflection(inst: Inst, q: luna_body_ir.ReflectionExpr) -> Step {
             args = entries;
         },
 
+        .code_branch { condition, yes, no } => {
+            i.x = condition.raw_u32();
+            i.y = yes.raw_u32();
+            other = no.raw_u32();
+        },
+
         .entry { value, field, ty: expected } => {
             i.x = value.raw_u32();
             i.y = field.raw_u32();

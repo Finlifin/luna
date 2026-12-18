@@ -1,0 +1,21 @@
+fn bump(p: *i32) {
+    p.* += 1i32;
+}
+
+fn perform(dst: *i32, other: *i32) -> i32 {
+    const code: < p: *i32, q: *i32 |- i32 > = do {
+        let first: < p: *i32 |- void > = '(bump(p));
+        let second: < q: *i32 |- void > = '(bump(q));
+        let value: < |- i32 > = '(40i32);
+        let pair = meta.seq(first, second);
+        meta.value_as(meta.seq(pair, value), < p: *i32, q: *i32 |- i32 >)
+    }
+    ~[p = dst, q = other]<code>
+}
+
+pub fn main() -> i32 {
+    var x = 0i32;
+    var y = 0i32;
+    let value = perform(x.ref, y.ref);
+    if x == 1i32 and y == 1i32 { value + ~<meta.value_as('(2i32), < |- i32 >)> } else { 1i32 }
+}

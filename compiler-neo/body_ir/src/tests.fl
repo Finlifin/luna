@@ -1036,13 +1036,15 @@ test checked_rawop_wire_codes {
     std.panic.assert_eq(RawOp.trait_test.code(), 170u8);
     std.panic.assert_eq(RawOp.mem_reach_static.code(), 171u8);
     std.panic.assert_eq(RawOp.mem_reach_subset.code(), 172u8);
+    std.panic.assert_eq(RawOp.code_seq.code(), 173u8);
+    std.panic.assert_eq(RawOp.code_branch.code(), 174u8);
     for i in 0usize..256usize {
         let code = i.as(u8);
         if RawOp.try_from(code) is op? do {
-            std.panic.assert(i < 173usize);
+            std.panic.assert(i < 175usize);
             std.panic.assert_eq(op.code(), code);
         } else {
-            std.panic.assert(i >= 173usize);
+            std.panic.assert(i >= 175usize);
         }
     }
 }
@@ -1128,4 +1130,39 @@ test postcondition_slots_are_checked_rolled_back_and_persisted {
     std.panic.assert_eq(out.words.get(27usize).unwrap(), 1u32);
     b.rollback(mark);
     std.panic.assert_eq(b.body.contracts, BodyContracts.EMPTY);
+}
+
+test composed_code_uses_expression_edges_and_rejects_cyclic_wire_operands {
+    let any = TypeRef.pure_core(TermId.ty_any);
+    var b = BodyIrBuilder<>.new(owner());
+    let arg = LocalMeta {
+        name: SymId.empty,
+        ty: any,
+        is_mutable: false,
+        is_comptime: true,
+        is_env_param: false,
+        is_param: true,
+    }
+    let first = b.push_local(arg).unwrap();
+    let second = b.push_local(arg).unwrap();
+    let x = b.local_read(first).unwrap();
+    let y = b.local_read(second).unwrap();
+    let seq = b.binary(RawOp.code_seq, x, y, any).unwrap();
+    let inputs = [BodyOperand.expr(seq), BodyOperand.expr(x)];
+    let root = b.packet_expr(RawOp.code_branch, .expr(y), inputs.as_slice(), any).unwrap();
+    let body = b.finish(root).unwrap();
+    let view = BodyExprView<.body = body.ref> { id: root }
+    let .reflection(.code_branch { condition, yes, no }) = view else {
+        std.panic.panic("missing code composition operands");
+    }
+    std.panic.assert(condition == y and yes == seq and no == x);
+    var sink = Words { words: Vec<u32>.new() }
+    body.write_words(sink.ref).unwrap();
+
+    for op in [RawOp.code_seq, RawOp.code_branch] {
+        var malformed = BodyIrBuilder<>.new(owner());
+        let bad = malformed.push_expr(op, 0u64, any);
+        let cycle = malformed.finish(bad).unwrap();
+        std.panic.assert(cycle.write_words(sink.ref) matches error BodyErr.InvalidWireData);
+    }
 }

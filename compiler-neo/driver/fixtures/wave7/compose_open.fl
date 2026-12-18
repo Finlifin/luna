@@ -1,0 +1,15 @@
+fn choose(flag: bool, value: i32) -> i32 {
+    const code: < gate: bool, x: i32 |- i32 > = do {
+        let test_code: < gate: bool |- bool > = '(gate);
+        let offset = 2i32;
+        let yes: < x: i32 |- i32 > = '(x + offset);
+        let no: < x: i32 |- i32 > = '(x - offset);
+        let choose_code = meta.branch(test_code, yes, no);
+        meta.value_as(choose_code, < gate: bool, x: i32 |- i32 >)
+    }
+    ~[gate = flag, x = value]<code>
+}
+
+pub fn main() -> i32 {
+    if choose(true, 40i32) == 42i32 { choose(false, 44i32) } else { 0i32 }
+}

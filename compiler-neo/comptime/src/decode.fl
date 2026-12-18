@@ -138,7 +138,7 @@ impl:operands Walk<A, a> where A :- Allocator, quote a: lift *A {
                 }
             },
 
-            137u8 or 138u8 => {
+            137u8 or 138u8 or 174u8 => {
                 self.visit(x)#!;
                 self.visit(y)#!;
                 self.visit(other)#!;
@@ -186,7 +186,8 @@ impl:operands Walk<A, a> where A :- Allocator, quote a: lift *A {
             or 134u8
             or 136u8
             or 158u8
-            or 169u8 => {
+            or 169u8
+            or 173u8 => {
                 self.visit(x)#!;
                 self.visit(y)#!;
             },

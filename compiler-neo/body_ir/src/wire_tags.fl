@@ -74,12 +74,17 @@ impl:wire_tags BodyIr<.A = A, .allocator = alloc> where A :- Allocator, quote al
             let data = self.hot.col_get(.data, i).unwrap();
             let at = data'bitvec[32..64].as(usize);
             op match {
-                .mem_reach_static or .mem_reach_subset => {
+                .code_branch => {
+                    return error BodyErr.InvalidWireData while data'bitvec[0..32].as(usize) >= i
+                        or self.number(at)! >= i
+                        or self.number(at + 1usize)! >= i;
+                },
+                .mem_reach_static or .mem_reach_subset or .code_seq => {
                     -- Both words are local expression references, never
                     -- handles. Validate postorder before exposing a packet.
                     return error BodyErr.InvalidWireData while data'bitvec[0..32].as(usize) >= i
                         or (op matches .mem_reach_static) and at != 0usize
-                        or (op matches .mem_reach_subset) and at >= i;
+                        or (op matches .mem_reach_subset or .code_seq) and at >= i;
                 },
                 .trait_test => {
                     mark(tags, at, .ty)!;

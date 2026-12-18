@@ -350,6 +350,8 @@ fn checked_tag(r: Reader) -> BodyExprViewTag {
         or .field_value
         or .construct_struct
         or .construct_enum
+        or .code_seq
+        or .code_branch
         or .variant_field_type
         or .comptime_field_entry
         or .enum_variant_field_ptr

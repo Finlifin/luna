@@ -282,6 +282,7 @@ pub enum ReflectionExpr {
     unary { op: RawOp, value: ExprId },
     binary { op: RawOp, left: ExprId, right: ExprId },
     projection { op: RawOp, subject: ExprId, variant: ExprId, field: ExprId },
+    code_branch { condition: ExprId, yes: ExprId, no: ExprId },
     entry { value: ExprId, field: ExprId, ty: ExprId },
     publish { declaration: DeclId, captures: ExtraSlice },
 }

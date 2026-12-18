@@ -481,3 +481,11 @@ test gradual_values_and_closed_code_recover_their_original_types {
     native("gradual_values.fl", 42i32, .fixtures = dir, .sysroot = sys);
     native("gradual_code.fl", 42i32, .fixtures = dir, .sysroot = sys);
 }
+
+test code_composition_shares_ports_and_freshens_spliced_values {
+    let dir = "compiler-neo/driver/fixtures/wave7";
+    let sys = "compiler-neo/driver/fixtures/wave5/sysroot";
+    native("compose_open.fl", 42i32, .fixtures = dir, .sysroot = sys);
+    native("compose_sequence.fl", 42i32, .fixtures = dir, .sysroot = sys);
+    native("compose_optional.fl", 42i32, .fixtures = dir, .sysroot = sys);
+}

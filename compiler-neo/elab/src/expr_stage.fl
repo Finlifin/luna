@@ -421,6 +421,17 @@ impl:staged Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     ) -> !ElabErr ExprId {
         var proof = self.generator(n, value, mark)!;
         return error ElabErr.TypeMismatch while proof.ty != t.core or t.has_runtime_env();
+        let fragment = self.materialize_fragment(n, proof.ref)!;
+        self.unit.*.body.rollback(mark);
+        let local = self.declare(name, t, false, true)!;
+        self.fragments.push(LocalFragment { local: local, proof: fragment.proof, body: fragment.body });
+        self.emit(n, RawOp.unit, 0u64, ty(TermId.ty_void))
+    }
+
+    -- Quotes produced by the active declaration must be copied before
+    -- rollback removes their source expressions. Only the runtime fragment
+    -- and its open ports survive in this independent buffer.
+    fn materialize_fragment(*self, n: HirNode, proof: *CodeWitness) -> !ElabErr Materialized {
         let u = self.unit.*;
         var buffer = BodyIrBuilder<>.new(u.owner.*);
         var ports = Vec<CodePort>.new();
@@ -442,23 +453,33 @@ impl:staged Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             ports.push(port);
         }
         let root =
-            expand_fragment(self, buffer.ref, n.span, proof.ref, ports.as_slice(), .active = u.body.body)!;
+            expand_fragment(self, buffer.ref, n.span, proof, ports.as_slice(), .active = u.body.body)!;
         let body = buffer.finish(root)! {
             _ => return error ElabErr.InvalidExpression,
         }
-        proof.result = body.ref.ty_of(root).ok_or(ElabErr.InvalidType)!.core;
+        proof.result.* = body.ref.ty_of(root).ok_or(ElabErr.InvalidType)!.core;
         let saved = proof.relocated(body.ref, ports)! {
             _ => return error ElabErr.InvalidExpression,
         }
-        u.body.rollback(mark);
-        let local = self.declare(name, t, false, true)!;
-        self.fragments.push(LocalFragment { local: local, proof: saved, body: body });
-        self.emit(n, RawOp.unit, 0u64, ty(TermId.ty_void))
+        Materialized { proof: saved, body: body }
     }
 
     fn expand(*self, n: HirNode, w: *CodeWitness, ports: Slice<CodePort>) -> !ElabErr ExprId {
         expand_fragment(self, self.unit.*.body, n.span, w, ports)
     }
+}
+
+struct Materialized {
+    proof: CodeWitness,
+    body: BodyIr<>,
+}
+
+fn reads_owner(proof: *CodeWitness, owner: DeclId) -> bool {
+    return true while proof.owner.* == owner;
+    for i in 0usize..proof.nested.len() {
+        return true while reads_owner(proof.nested.get_ref(i).unwrap(), owner);
+    }
+    false
 }
 
 struct LocalFragment {
@@ -476,13 +497,92 @@ fn expand_fragment(
     .active: ?*BodyIr<> = null,
 ) -> !ElabErr ExprId where quote fc: *Fcu, OwnerPhase: Type {
     return error ElabErr.InvalidType while w.is_pattern.*;
+    if w.form.* != .fragment {
+        return expand_composition(caller, dest, span, w, ports, active);
+    }
     if active is body? do {
         if w.owner.* == body.owner.* {
             return copy_fragment(caller, dest, span, w, ports, body);
         }
     }
     let frozen? = fc.decls.body(w.owner.*) else { return error ElabErr.InvalidDeclaration; }
-    copy_fragment(caller, dest, span, w, ports, frozen.view())
+    copy_fragment(caller, dest, span, w, ports, frozen.view(), .active = active)
+}
+
+-- Child ports use the source fragment's local numbering. Only the
+-- connected runtime slots are shared. Each child receives its own fresh
+-- locals and expression cache, even if both arms reuse a generator.
+fn expand_composition(
+    caller: *Expressions<fc, OwnerPhase>,
+    dest: *BodyIrBuilder<>,
+    span: ItemRelSpan,
+    w: *CodeWitness,
+    ports: Slice<CodePort>,
+    active: ?*BodyIr<>,
+) -> !ElabErr ExprId where quote fc: *Fcu, OwnerPhase: Type {
+    let branch = w.form.* == .branch;
+    return error ElabErr.InvalidExpression while w.nested.len() != branch.select(3usize, 2usize)
+        or w.ports.len() != ports.len();
+
+    var values = Vec<ExprId>.new();
+    for i in 0usize..w.nested.len() {
+        let child = w.nested.get_ref(i).unwrap();
+        var inputs = Vec<CodePort>.new();
+        for j in 0usize..child.ports.len() {
+            let formal = child.ports.get(j).unwrap();
+            for k in 0usize..ports.len() {
+                let actual = ports[k].*;
+                continue while actual.name != formal.name;
+                return error ElabErr.TypeMismatch while actual.ty != formal.ty or inputs.len() != j;
+                inputs.push(actual);
+            }
+            return error ElabErr.TypeMismatch while inputs.len() != j + 1usize;
+        }
+        let expr = expand_fragment(caller, dest, span, child, inputs.as_slice(), .active = active)!;
+        values.push(expr);
+    }
+
+    let first = values.get(0usize).unwrap();
+    let left = values.get(1usize).unwrap();
+    let leading = dest.body.ty_of(first).ok_or(ElabErr.InvalidType)!;
+    let result = ty(w.result.*);
+    if not branch {
+        return error ElabErr.TypeMismatch while leading != ty(TermId.ty_void)
+            and leading != ty(TermId.ty_noreturn);
+        let actual = dest.body.ty_of(left).ok_or(ElabErr.InvalidType)!;
+        return error ElabErr.TypeMismatch while actual != result and result.core != TermId.ty_any;
+        return dest.block([first].as_slice(), left, actual, .span = span)! {
+            _ => return error ElabErr.InvalidExpression,
+        }
+    }
+    return error ElabErr.TypeMismatch while leading != ty(TermId.ty_bool);
+    let right = values.get(2usize).unwrap();
+    let target = if result.core == TermId.ty_any {
+        dest.body.ty_of(left).ok_or(ElabErr.InvalidType)!
+    } else {
+        result
+    }
+    let yes = splice_arm(fc, dest, span, left, target)!;
+    let no = splice_arm(fc, dest, span, right, target)!;
+    let arms = [BodyOperand.expr(yes), BodyOperand.expr(no)];
+    dest.packet_expr(RawOp.if_op, .expr(first), arms.as_slice(), target, .span = span)! {
+        _ => return error ElabErr.InvalidExpression,
+    }
+}
+
+fn splice_arm(
+    fc: *Fcu,
+    dest: *BodyIrBuilder<>,
+    span: ItemRelSpan,
+    arm: ExprId,
+    target: TypeRef,
+) -> !ElabErr ExprId {
+    let actual = dest.body.ty_of(arm).ok_or(ElabErr.InvalidType)!;
+    return arm while actual == target or actual == ty(TermId.ty_noreturn);
+    return error ElabErr.TypeMismatch while target.env != actual.env
+        or fc.pool.tag_of(target.core) != RawTermTag.optional
+        or fc.pool.data_of(target.core) != actual.core.raw_u32();
+    dest.push_expr(RawOp.optional_present, arm.raw_u32().as(u64), target, .span = span)
 }
 
 fn copy_fragment(
@@ -492,6 +592,7 @@ fn copy_fragment(
     w: *CodeWitness,
     ports: Slice<CodePort>,
     src: *BodyIr<>,
+    .active: ?*BodyIr<> = null,
 ) -> !ElabErr ExprId where quote fc: *Fcu, OwnerPhase: Type {
     let base = dest.body.locals_slice().len().as(u32);
     let plan = w.bind(dest.body, ports, base)! {
@@ -499,6 +600,7 @@ fn copy_fragment(
     }
     var remap = Remap<fc, OwnerPhase> {
         source: src,
+        active: active,
         witness: w,
         caller: caller,
         dest: dest,
@@ -528,6 +630,7 @@ fn copy_fragment(
 struct Remap where quote fc: *Fcu, OwnerPhase: Type {
     caller: *Expressions<fc, OwnerPhase>,
     source: *BodyIr<>,
+    active: ?*BodyIr<> = null,
     witness: *CodeWitness,
     dest: *BodyIrBuilder<>,
     plan: *SplicePlan,
@@ -623,7 +726,14 @@ impl Remap<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         return error ElabErr.TypeMismatch while src.ty_of(code) != ty(child.ty.*)
             or (result.core != TermId.ty_any
                 and result != self.caller.*.captured_type(child, ty(child.result.*))!);
-        expand_fragment(self.caller.*, self.dest.*, self.span.*, child, actuals.as_slice(), .active = src)
+        expand_fragment(
+            self.caller.*,
+            self.dest.*,
+            self.span.*,
+            child,
+            actuals.as_slice(),
+            .active = self.active.*.unwrap_or(src),
+        )
     }
 
     fn emit(*self, id: ExprId, op: RawOp, t: TypeRef) -> !ElabErr ExprId {
@@ -1434,4 +1544,12 @@ test quoted_types_capture_boolean_formals_and_reduce_after_insertion {
     let body = expr_tests.program(good.as_str(), diag.ref).unwrap();
     std.panic.assert_eq(body.ty_of(body.root.unwrap()).unwrap(), ty(TermId.ty_opt_u8));
     std.panic.assert(expr_tests.program(bad.as_str(), diag.ref) matches error ElabErr.TypeMismatch);
+}
+
+test immediate_quote_splicing_preserves_the_active_fragment_across_rollback {
+    var diag = 0u16;
+    let ir = expr_tests.program("fn run() -> i32 { ~<'(42i32)> }", diag.ref).unwrap();
+    std.panic.assert(not expr_tests.contains(ir.ref, RawOp.quote_expr));
+    std.panic.assert(not expr_tests.contains(ir.ref, RawOp.splice_expr));
+    std.panic.assert_eq(ir.ty_of(ir.root.unwrap()).unwrap(), ty(TermId.ty_i32));
 }

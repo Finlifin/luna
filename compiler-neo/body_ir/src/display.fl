@@ -242,6 +242,14 @@ impl Print<A, alloc> where A :- Allocator, quote alloc: lift *A {
         }
 
         op match {
+            .code_branch =>
+                format_into(
+                    self.line,
+                    " (condition {}) (then {}) (else {})",
+                    lo,
+                    words.get(start).unwrap_or(u32.MAX),
+                    words.get(start + 1usize).unwrap_or(u32.MAX),
+                )!,
             .trait_test => {
                 format_into(
                     self.line,
@@ -373,6 +381,7 @@ impl Print<A, alloc> where A :- Allocator, quote alloc: lift *A {
             or .field_value
             or .field_offset_of
             or .construct_enum
+            or .code_seq
             or .mem_effect_join
             or .mem_reach_subset
             or .mem_separated

@@ -534,9 +534,22 @@ impl:code Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                     );
             }
         }
-        let proof = self.generator(n, code, mark)!;
-        self.unit.*.body.rollback(mark);
+        var proof = self.generator(n, code, mark)!;
         return error ElabErr.TypeMismatch while proof.ty != t.core;
+        if expr_stage.reads_owner(proof.ref, self.unit.*.owner.*) {
+            let frozen = self.materialize_fragment(n, proof.ref)!;
+            self.unit.*.body.rollback(mark);
+            return expr_stage
+                .copy_fragment(
+                    self,
+                    self.unit.*.body,
+                    n.span,
+                    frozen.proof.ref,
+                    actuals.as_slice(),
+                    frozen.body.ref,
+                );
+        }
+        self.unit.*.body.rollback(mark);
         self.expand(n, proof.ref, actuals.as_slice())
     }
 

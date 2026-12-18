@@ -327,6 +327,26 @@ impl:intrinsic_calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
         let index_ty = ty(TermId.ty_usize);
         let name_ty = ty(TermId.ty_symbol);
 
+        if symbol == "code_seq" or symbol == "code_branch" {
+            let branch = symbol == "code_branch";
+            let any = ty(TermId.ty_any);
+            return error ElabErr.InvalidCall while count != branch.select(3usize, 2usize)
+                or not owner.modifiers.is_comptime
+                or out != any;
+            let first = self.check(self.child(n, 1usize)!, null)!;
+            let second = self.check(self.child(n, 2usize)!, null)!;
+            return error ElabErr.TypeMismatch while self.value_type(first) != any
+                or self.value_type(second) != any;
+            if not branch {
+                let data = luna_body_ir.pack2(first.raw_u32(), second.raw_u32());
+                return self.emit(n, RawOp.code_seq, data, out);
+            }
+            let third = self.check(self.child(n, 3usize)!, null)!;
+            return error ElabErr.TypeMismatch while self.value_type(third) != any;
+            let arms = [BodyOperand.expr(second), BodyOperand.expr(third)];
+            return self.packet(n, RawOp.code_branch, .expr(first), arms.as_slice(), out);
+        }
+
         if symbol == "value_as" {
             return error ElabErr.InvalidCall while count != 2usize or not owner.modifiers.is_comptime;
             let actual = self.check(self.child(n, 1usize)!, null)!;

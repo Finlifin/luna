@@ -203,6 +203,12 @@ impl:values Reader {
                     field: self.expr(self.word(1usize)?)?,
                 },
 
+            .code_branch =>
+                .code_branch {
+                    condition: self.expr(x)?,
+                    yes: self.expr(self.word(0usize)?)?,
+                    no: self.expr(self.word(1usize)?)?,
+                },
             .comptime_field_entry =>
                 .entry {
                     value: self.expr(x)?,

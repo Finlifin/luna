@@ -558,3 +558,34 @@ test gradual_comptime_recovery_rejects_unrelated_or_stale_evidence {
         std.panic.assert_eq(rejected.diagnostics[0usize].code.*.number, luna_base.diag_codes.E2501.number);
     }
 }
+
+test code_composition_checks_all_children_before_runtime_selection {
+    let path = std.fmt.format("/tmp/luna-code-join-{}.fl", std.process.id());
+    let req = SemanticRequest { path: path.as_str(), sysroot: "compiler-neo/driver/fixtures/wave5/sysroot" }
+    var engine = DriverEngine<>.new(SessionOptions.default_options());
+    let inputs =
+        [
+            "meta.seq(x,x)",
+            "meta.seq(42i32,x)",
+            "meta.branch(x,x,x)",
+            "meta.branch(c,x,c)",
+            "meta.branch(c,x,false)",
+            "do { let p:<a:i32|-i32> = '(a); let q:<a:bool|-i32> = '(0i32); meta.branch(c,p,q) }",
+            "do { let p:<a:i32|-i32> = '(a); meta.branch(c,p,x) }",
+        ];
+    for input in inputs {
+        let source =
+            std
+                .fmt
+                .format(
+                    "pub fn main() -> i32 {{ const code:<|-i32> = do {{ "
+                    "let c:<|-bool> = '(true); let x:<|-i32> = '(42i32); "
+                    "let result={}; meta.value_as(result,<|-i32>) }} ~<code> }}",
+                    input,
+                );
+        engine.set_overlay(req.path, source.as_str()).unwrap();
+        let rejected = engine.execute_semantic(.check_cmd, req).unwrap();
+        std.panic.assert_eq(rejected.exit_code, 1i32);
+        std.panic.assert_eq(rejected.diagnostics[0usize].code.*.number, luna_base.diag_codes.E2501.number);
+    }
+}

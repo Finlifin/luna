@@ -65,3 +65,11 @@ pub pure comptime fn value_type(value: Any) -> Type {
 pub pure comptime fn value_as(value: Any, comptime T: Type) -> T {
     .value_as'builtin(value, T)
 }
+
+pub pure comptime fn seq(first: Any, second: Any) -> Any {
+    .code_seq'builtin(first, second)
+}
+
+pub pure comptime fn branch(cond: Any, yes: Any, no: Any) -> Any {
+    .code_branch'builtin(cond, yes, no)
+}

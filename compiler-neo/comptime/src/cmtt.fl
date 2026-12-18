@@ -32,7 +32,16 @@ struct Snapshot {
 
 derive Copy, Clone for Snapshot;
 
+pub enum CodeForm {
+    fragment,
+    sequence,
+    branch,
+}
+
+derive Clone, Copy, Eq, Debug for CodeForm;
+
 pub struct CodeWitness {
+    pub form: CodeForm = .fragment,
     pub owner: DeclId,
     pub root: u32,
     pub is_pattern: bool,
@@ -42,8 +51,8 @@ pub struct CodeWitness {
     local_count: usize,
     snapshots: Vec<Snapshot>,
 
-    -- One expression hole per quotation. Its code is owned by this
-    -- witness after evaluation. No VM handle crosses the arena boundary.
+    -- A leaf may own a single captured splice. A composition owns its
+    -- operands in source order. No VM handle crosses the arena boundary.
     pub splice_slot: ?LocalIdx,
     pub nested: Vec<CodeWitness>,
 }
@@ -126,7 +135,8 @@ impl CodeWitness {
 
     pub fn bind(*self, body: *BodyIr<>, ports: Slice<CodePort>, base: u32) -> !ComptimeErr SplicePlan {
         let locals = body.locals_slice();
-        return error ComptimeErr.InvalidQuote while ports.len() != self.ports.len()
+        return error ComptimeErr.InvalidQuote while self.form.* != .fragment
+            or ports.len() != self.ports.len()
             or base.as(usize) < locals.len();
         return error ComptimeErr.InvalidQuote while base.as(usize) + self.local_count.* > u32.MAX.as(usize);
         var plan = SplicePlan { base: base, locals: Vec<LocalIdx>.new() }
@@ -194,12 +204,134 @@ impl:quotes Walk<A, a> where A :- Allocator, quote a: lift *A {
     }
 }
 
+fn optional_of(pool: *SemanticPool<>, outer: TermId, inner: TermId) -> bool =
+    pool.tag_of(outer) == RawTermTag.optional and pool.data_of(outer) == inner.raw_u32();
+
+-- The actual result, including the evidence of a gradual quote, controls
+-- composition. A bare Any is no proof that a condition will be boolean.
+fn joined(pool: *SemanticPool<>, yes: TermId, no: TermId) -> !ComptimeErr TermId {
+    return yes while yes == no or no == TermId.ty_noreturn or optional_of(pool, yes, no);
+    return no while yes == TermId.ty_noreturn or optional_of(pool, no, yes);
+    error ComptimeErr.InvalidQuote
+}
+
+fn composition(pool: *SemanticPool<>, children: Vec<CodeWitness>) -> !ComptimeErr CodeWitness {
+    let count = children.len();
+    return error ComptimeErr.InvalidQuote while count != 2usize and count != 3usize;
+    var ports = Vec<CodePort>.new();
+    for i in 0usize..count {
+        let part = children.get_ref(i).unwrap();
+        return error ComptimeErr.InvalidQuote while part.is_pattern.*;
+        for j in 0usize..part.ports.len() {
+            let port = part.ports.get(j).unwrap();
+            var shared = false;
+            for k in 0usize..ports.len() {
+                let other = ports.get(k).unwrap();
+                continue while port.name != other.name;
+                return error ComptimeErr.InvalidQuote while port.ty != other.ty;
+                shared = true;
+                break;
+            }
+            if not shared {
+                let slot = LocalIdx.new(ports.len().as(u32)).ok_or(ComptimeErr.InvalidQuote)!;
+                ports.push(CodePort { name: port.name, local: slot, ty: port.ty });
+            }
+        }
+    }
+
+    let first = children.get_ref(0usize).unwrap();
+    let second = children.get_ref(1usize).unwrap().result.*;
+    let branch = count == 3usize;
+    let result = if branch {
+        return error ComptimeErr.InvalidQuote while first.result.* != TermId.ty_bool;
+        joined(pool, second, children.get_ref(2usize).unwrap().result.*)!
+    } else {
+        return error ComptimeErr.InvalidQuote while first.result.* != TermId.ty_void
+            and first.result.* != TermId.ty_noreturn;
+        second
+    }
+
+    var words = Vec<u32>.new();
+    words.push(result.raw_u32());
+    words.push(ports.len().as(u32));
+    for j in 0usize..ports.len() {
+        let port = ports.get(j).unwrap();
+        words.push(port.name.raw_u32());
+        words.push(port.ty.core.raw_u32());
+    }
+    let ty = pool.intern(RawTermTag.contextual_code, 0u32, words.as_slice());
+    let local_count = ports.len();
+    CodeWitness {
+        form: if branch { .branch } else { .sequence },
+        -- Keep the origin for diagnostics. Only a leaf may bind to a body.
+        owner: first.owner.*,
+        root: first.root.*,
+        is_pattern: false,
+        ty: ty,
+        result: result,
+        local_count: local_count,
+        ports: ports,
+        snapshots: Vec<Snapshot>.new(),
+        splice_slot: null,
+        nested: children,
+    }
+}
+
 impl:code Vm {
-    fn witness(*self, v: ComptimeVal, .depth: usize = 0usize) -> !ComptimeErr CodeWitness {
+    fn compose_code(*self, f: Frame, i: Inst, tail: Slice<u32>) -> !ComptimeErr ComptimeVal {
+        let branch = i.op == luna_body_ir.RawOp.code_branch.code();
+        return error ComptimeErr.InvalidBody while i.ty != TermId.ty_any
+            or tail.len() != branch.select(2usize, 0usize);
+        var args = Vec<ComptimeVal>.new();
+        args.push(self.get(f, i.x)!);
+        args.push(self.get(f, i.y)!);
+        if branch {
+            return error ComptimeErr.InvalidBody while tail[0usize].* != i.y;
+            args.push(self.get(f, tail[1usize].*)!);
+        }
+
+        var children = Vec<CodeWitness>.new();
+        var remaining = self.budget.max_arena_bytes.*;
+        for j in 0usize..args.len() {
+            children.push(self.read_witness(args.get(j).unwrap(), 1usize, remaining.ref)!);
+        }
+        let checked = composition(self.pool.*, children)!;
+        let sealed = self.arena.aggregate(ArenaObjKind.COMPOSITION, checked.ty, 0u32, args.as_slice())!;
+        ComptimeVal.from_code(sealed.arena_index().unwrap())
+    }
+
+    fn witness(*self, v: ComptimeVal) -> !ComptimeErr CodeWitness {
+        var remaining = self.budget.max_arena_bytes.*;
+        self.read_witness(v, 0usize, remaining.ref)
+    }
+
+    -- A DAG may share its children exponentially. Bound the expanded tree
+    -- before allocating owned proofs, including repeated capture snapshots.
+    fn read_witness(*self, v: ComptimeVal, depth: usize, remaining: *usize) -> !ComptimeErr CodeWitness {
         return error ComptimeErr.InvalidQuote while depth >= 128usize;
         let index? = v.as_code() else { return error ComptimeErr.InvalidQuote; }
         return error ComptimeErr.InvalidQuote while index == 0u32 or index.as(usize) > self.arena.objects.*;
         let row = self.arena.rows.get(index.as(usize) - 1usize).unwrap();
+        let entries = if row.kind == ArenaObjKind.COMPOSITION {
+            self.pool.*.extra_slice(row.ty).len_usize() / 2usize
+        } else {
+            row.width / 4usize
+        }
+        let charge = Type.size_of(CodeWitness) + entries * Type.size_of(CodePort);
+        return error ComptimeErr.ArenaBudgetExhausted while charge > remaining.*;
+        remaining.* -= charge;
+        if row.kind == ArenaObjKind.COMPOSITION {
+            return error ComptimeErr.InvalidQuote while row.count != 2usize and row.count != 3usize;
+            var children = Vec<CodeWitness>.new();
+            for j in 0usize..row.count {
+                let child = self.arena.fields.get(row.fields + j).ok_or(ComptimeErr.InvalidQuote)!;
+                return error ComptimeErr.InvalidQuote while child.as_code().unwrap_or(index) >= index;
+                children.push(self.read_witness(child, depth + 1usize, remaining)!);
+            }
+            let checked = composition(self.pool.*, children)!;
+            return error ComptimeErr.InvalidQuote while checked.ty != row.ty;
+            return checked;
+        }
         return error ComptimeErr.InvalidQuote while row.kind != ArenaObjKind.CODE
             and row.kind != ArenaObjKind.PATTERN;
         let ty = row.ty;
@@ -251,7 +383,7 @@ impl:code Vm {
                 return error ComptimeErr.InvalidQuote while name != SymId.empty or not pool.contains(core);
                 if pool.tag_of(core) == RawTermTag.contextual_code {
                     return error ComptimeErr.InvalidQuote while splice_slot.is_some() or last >= index;
-                    let child = self.witness(ComptimeVal.from_code(last), .depth = depth + 1usize)!;
+                    let child = self.read_witness(ComptimeVal.from_code(last), depth + 1usize, remaining)!;
                     return error ComptimeErr.InvalidQuote while child.is_pattern or child.ty != core;
                     splice_slot = local;
                     nested.push(child);

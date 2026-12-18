@@ -1241,3 +1241,48 @@ test gradual_comptime_values_preserve_domain_in_both_tiers_and_across_freezing {
         std.panic.assert(eval(pool.ref, wrong.ref, bc, budget) matches error ComptimeErr.InvalidValue);
     }
 }
+
+fn closed_fragment(b: *BodyIrBuilder<>, pool: *SemanticPool<>, value: ExprId, result: TermId) -> ExprId {
+    let words = [result.raw_u32(), 0u32];
+    let code = pool.intern(luna_pool.RawTermTag.contextual_code, 0u32, words.as_slice());
+    let ports = [BodyOperand.word(0u32)];
+    b.packet_expr(RawOp.quote_expr, .expr(value), ports.as_slice(), ty(code)).unwrap()
+}
+
+test code_composition_checks_interfaces_without_running_fragment_children_in_both_tiers {
+    var pool = SemanticPool<>.new();
+    for mode in 0usize..4usize {
+        var b = builder();
+        let void = b.push_expr(RawOp.unit, 0u64, ty(TermId.ty_void));
+        let flag = b.push_expr(RawOp.lit_bool, 1u64, ty(TermId.ty_bool));
+        let zero = b.push_expr(RawOp.lit_u64, 0u64, ty(TermId.ty_u8));
+        let bad = b.binary(RawOp.int_div_trunc, zero, zero, ty(TermId.ty_u8)).unwrap();
+        let cond = closed_fragment(b.ref, pool.ref, flag, TermId.ty_bool);
+        let pre = closed_fragment(b.ref, pool.ref, void, TermId.ty_void);
+        let yes = closed_fragment(b.ref, pool.ref, zero, TermId.ty_u8);
+        let no = closed_fragment(b.ref, pool.ref, bad, TermId.ty_u8);
+        let arms = [BodyOperand.expr(yes), BodyOperand.expr(no)];
+        let any = ty(TermId.ty_any);
+        let branch = b.packet_expr(RawOp.code_branch, .expr(cond), arms.as_slice(), any).unwrap();
+        let prefix = if mode >= 2usize { cond } else { pre }
+        let root = b.binary(RawOp.code_seq, prefix, branch, any).unwrap();
+        if mode % 2usize == 1usize {
+            for _ in 0usize..65usize {
+                let _ = b.push_expr(RawOp.unit, 0u64, ty(TermId.ty_void));
+            }
+        }
+
+        let body = b.finish(root).unwrap();
+        let proof = cmtt.read_code(pool.ref, body.ref, VmBudget.default_budget());
+        if mode >= 2usize {
+            std.panic.assert(proof matches error ComptimeErr.InvalidQuote);
+        } else {
+            let code = proof.unwrap();
+            std.panic.assert_eq(code.form, cmtt.CodeForm.sequence);
+            std.panic.assert_eq(code.result, TermId.ty_u8);
+            let select = code.nested.get_ref(1usize).unwrap();
+            std.panic.assert_eq(select.form.*, cmtt.CodeForm.branch);
+            std.panic.assert_eq(select.nested.get_ref(2usize).unwrap().root.*, bad.raw_u32());
+        }
+    }
+}
