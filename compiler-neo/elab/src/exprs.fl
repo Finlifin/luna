@@ -134,7 +134,9 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             name: name,
             ty: t,
             is_mutable: mutable,
-            is_comptime: is_ct,
+            -- Quoted runtime code has its own phase even inside a
+            -- comptime owner. Only active comptime locals use VM slots.
+            is_comptime: is_ct or self.phase() == .comptime_phase,
             is_param: false,
             is_env_param: false,
         }

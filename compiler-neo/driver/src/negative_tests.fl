@@ -105,6 +105,16 @@ test recursive_effect_propagation_hits_the_round_budget {
     repair(7309u16, slow.as_str(), fast.as_str());
 }
 
+test comptime_local_reads_do_not_consume_runtime_ownership {
+    repair(
+        7402u16,
+        "struct Part { value:u32, } impl Part { fn get(self) -> u32 { self.value } } "
+        "fn run() -> u32 { let entry = Part { value:21u32 }; entry.get() + entry.get() }",
+        "struct Part { value:u32, } impl Part { pure comptime fn get(self) -> u32 { self.value } } "
+        "pure comptime fn run() -> u32 { let entry = Part { value:21u32 }; entry.get() + entry.get() }",
+    );
+}
+
 test grouped_effects_keep_distinct_members_and_slots {
     repair(
         5102u16,
