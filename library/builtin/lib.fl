@@ -50,6 +50,7 @@ pub use implicit_passing.{CallDescription, Context, ImplicitPassing}
 pub use iterator_impl.{
     ChainIterator,
     ClonedIterator,
+    CloneValue,
     CopiedIterator,
     CycleIterator,
     DoubleEndedIterator,
@@ -711,6 +712,7 @@ pub mod iterator {
     pub use iterator_impl.{
         ChainIterator,
         ClonedIterator,
+        CloneValue,
         CopiedIterator,
         CycleIterator,
         DoubleEndedIterator,

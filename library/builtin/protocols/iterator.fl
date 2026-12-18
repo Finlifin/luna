@@ -59,9 +59,16 @@ where
     slot
 }
 
-fn duplicate_clone(val: T) -> Tuple<T, T> where T :- Clone {
-    let copy = T.as(Clone).clone(val.ref);
-    (val, copy)
+-- An emitted value can outlive the iterator's separator slot. Clone on
+-- its own also permits a view borrowed from that slot.
+pub trait CloneValue :- Clone {
+    fn clone_value(*self) -> Self;
+}
+
+impl CloneValue for T where T :- Copy {
+    fn clone_value(*self) -> Self {
+        self.*
+    }
 }
 
 pub trait Sum where .A: IterationType = Self {
@@ -95,7 +102,7 @@ pub trait Iterator {
 
     inline fn intersperse(self, separator: Item) -> IntersperseIterator<Self, Item>
     where
-        requires Item :- Clone,
+        requires Item :- CloneValue,
     {
         IntersperseIterator<Self, Item> { iter: self, separator: separator }
     }
@@ -1858,7 +1865,7 @@ impl FusedIterator for SkipIterator<I> where I :- FusedIterator {}
 pub struct IntersperseIterator
 where
     I :- Iterator,
-    T :- Clone,
+    T :- CloneValue,
     requires I.Item == T,
 {
     iter: I,
@@ -1868,29 +1875,20 @@ where
 impl Iterator for IntersperseIterator<I, T>
 where
     I :- Iterator,
-    T :- Clone,
+    T :- CloneValue,
     requires I.Item == T,
 {
     assoc Item: IterationType = T;
 
     inline fn iterate(self) -> #emit_item<T> IterationUnit {
-        var sep: ?T = self.separator;
+        let separator = self.separator;
         var first = true;
         self.iter.as(Iterator).iterate()# {
             emit_item(value) => {
                 if first {
                     first = false;
                 } else {
-                    let prev = sep;
-                    sep = null;
-                    prev match {
-                        cur? => {
-                            let (kept, copy) = duplicate_clone(cur);
-                            sep = kept;
-                            emit_item(copy)#;
-                        },
-                        null => {},
-                    };
+                    emit_item(T.as(CloneValue).clone_value(separator.ref))#;
                 }
                 emit_item(value)#;
             },

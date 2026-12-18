@@ -65,6 +65,19 @@ checks ordinary interpretation, joint expansion with no remaining handler/reques
 nodes, and LLVM O0/O3 execution. The sysroot iteration stage also checks the public
 interface and resource cleanup without pasting library source into the test.
 
+## Stored separators
+
+`Iterator.intersperse(separator)` retains the separator and calls
+`builtin.iterator.CloneValue.clone_value` once per gap. The returned item
+may carry the original value's external dependencies. It must remain valid
+after the iterator releases its own separator slot.
+
+Ordinary `Clone` implementations can borrow their receiver through
+`clone_view`. Types implementing `Copy` already satisfy `CloneValue` by
+copying the value. For other types, implement `CloneValue` when a clone
+can meet the stronger lifetime contract, or use `intersperse_with` to
+generate a fresh item at each gap.
+
 ## Generated separators
 
 `Iterator.intersperse_with(make)` produces one separator between consecutive
