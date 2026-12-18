@@ -770,6 +770,25 @@ test private_callback_checks_do_not_depend_on_module_order_or_previous_success {
     callback_modules("z", "a");
 }
 
+test parametric_results_use_the_applied_receiver_without_widening_an_explicit_bound {
+    let method =
+        "impl Choice<T> for ?T where T { fn first(self,fallback:T) -> T { "
+        "self match { value? => value, null => fallback, } } }";
+    let inferred = "trait Choice where T { fn first(self,fallback:T) -> T; } ";
+    let precise = "trait Choice where T { fn first(self,fallback:T) -> &fallback T; } ";
+    let invalid = std.fmt.format("{}{}", precise, method);
+    let valid = std.fmt.format("{}{}", inferred, method);
+    repair(7304u16, invalid.as_str(), valid.as_str());
+}
+
+test an_abstract_receiver_remains_a_possible_element_source_at_dispatch {
+    let api = "trait Choice where T { fn first(self,fallback:T) -> T; } ";
+    let body = "T where T, I :- Choice<T> { I.as(Choice<T>).first(x,d) }";
+    let invalid = std.fmt.format("{}pub fn pick(x:I,d:T) -> &d {}", api, body);
+    let valid = std.fmt.format("{}pub fn pick(x:I,d:T) -> &d &x {}", api, body);
+    repair(7304u16, invalid.as_str(), valid.as_str());
+}
+
 test free_view_forwarders_rebase_their_own_parameter_on_the_actual_field {
     let api =
         "trait Access { spec fn view(*self) -> MemoryView; "

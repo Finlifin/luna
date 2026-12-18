@@ -179,6 +179,15 @@ impl Draft {
             d.facts.push(Fact { action: .read, place: Place { root: .param, ordinal: 0u32 } });
         }
         d.add_returns(sig.ref);
+        if not method_bound and not sig.declares_reach and sig.function.is_some() {
+            let inputs = element_origins.abstract_inputs(fc, sig.function.unwrap())!;
+            for i in 0usize..inputs.len() {
+                d.facts.push(Fact { action: .returned, place: inputs.get(i).unwrap() });
+            }
+            if not inputs.is_empty() and not d.parametric_returns {
+                d.transports_elements = true;
+            }
+        }
         d
     }
 

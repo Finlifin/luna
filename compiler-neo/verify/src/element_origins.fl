@@ -148,3 +148,31 @@ fn transport(fc: *Fcu<>, result: TermId, function: TermId) -> !VerifyErr Vec<Pla
     }
     roots
 }
+
+-- An abstract receiver can carry a T even when a second input is
+-- already known to have type T. This is a caller-side upper bound
+-- only. A concrete implementation must prove its actual field paths.
+fn abstract_inputs(fc: *Fcu<>, function: TermId) -> !VerifyErr Vec<Place> {
+    let pool = fc.pool;
+    var roots = Vec<Place>.new();
+    let count = pool.extra_word(function, 1usize).ok_or(VerifyErr.CfgMalformed)!;
+    for i in 0usize..count.as(usize) {
+        let formal = term(pool, function, 2usize + i)!;
+        let pointer = pool.tag_of(formal) == RawTermTag.pointer;
+        let inner = if pointer {
+            TermId.from_raw(pool.data_of(formal)).ok_or(VerifyErr.CfgMalformed)!
+        } else {
+            formal
+        }
+        continue while pool.tag_of(inner) != RawTermTag.rigid_type;
+        if roots.is_empty() {
+            let result = term(pool, function, 0usize)!;
+            let keys = parameters(fc, result)!;
+            return roots while keys.is_empty();
+        }
+        let path = Place { root: .param, ordinal: i.as(u32) }
+        let site = ExprId.new(0u32).unwrap();
+        roots.push(if pointer { path.pointee(site)! } else { path });
+    }
+    roots
+}

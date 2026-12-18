@@ -171,8 +171,17 @@ impl Signature {
                 and sig.function.is_some()
                 and contracts.boundary(fc, id)
         {
-            let result = sig.result.unwrap();
-            let callable = sig.function.unwrap();
+            var result = sig.result.unwrap();
+            var callable = sig.function.unwrap();
+            if implementation is provided? do {
+                -- Elaboration has checked this method against the applied
+                -- interface. Its formal types expose the actual fields
+                -- behind Self. No implementation facts or annotations are
+                -- imported into the requirement.
+                let concrete = Self.declared(fc, provided)!;
+                callable = concrete.function.ok_or(VerifyErr.CfgMalformed)!;
+                result = concrete.result.ok_or(VerifyErr.CfgMalformed)!;
+            }
             sig.returns = closure_origins(fc, result, callable)!;
             let closure = not sig.returns.is_empty();
             let qualified = term(fc.pool, callable, 0usize)!;
