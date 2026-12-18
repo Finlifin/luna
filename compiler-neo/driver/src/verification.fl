@@ -17,6 +17,7 @@ fn register(pt: *PerThread<fc>, input: UnitInput, id: DeclId) -> !DriverErr void
     let h = input.hir;
     var words = Vec<u32>.new();
     var declared = false;
+    var forwarding: ?luna_pool.TermId = null;
     for i in 0usize..h.node(owner.node).unwrap().children.len_usize() {
         let child = h.child(owner.node, i).unwrap();
         continue while not (h.node(child).unwrap().element
@@ -67,14 +68,22 @@ fn register(pt: *PerThread<fc>, input: UnitInput, id: DeclId) -> !DriverErr void
             luna_elab.inherited_view_roots(pt, input, id)
         }
         for i in 0usize..paths.len() {
-            luna_verify.append_view_root(fc.pool, paths.get(i).unwrap(), words.ref)! {
+            let path = paths.get(i).unwrap();
+            if fc.pool.tag_of(path) == luna_pool.RawTermTag.comptime_call {
+                return error DriverErr.CompilationFailed while paths.len() != 1usize;
+                forwarding = path;
+                continue;
+            }
+            luna_verify.append_view_root(fc.pool, path, words.ref)! {
                 _ => return error DriverErr.CompilationFailed,
             }
         }
     }
 
-    if declared or not words.is_empty() {
-        return error DriverErr.CompilationFailed while not fc.decls.set_contract(id, words.as_slice());
+    if declared or not words.is_empty() or forwarding.is_some() {
+        return error DriverErr.CompilationFailed while not fc
+            .decls
+            .set_contract(id, words.as_slice(), .forwarding = forwarding);
     }
 }
 

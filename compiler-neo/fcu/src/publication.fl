@@ -9,7 +9,7 @@ use fcu.Fcu;
 use flimg.FlimgErr;
 use luna_base.{DeclId, ExtraSlice}
 use luna_body_ir.BodyIr;
-use luna_pool.SemanticPool;
+use luna_pool.{SemanticPool, TermId}
 use std.mem.Allocator;
 use std.prelude.*;
 use verify_summary.FnVerificationSummary;
@@ -64,7 +64,12 @@ where
     true
 }
 
-fn commit_set_contract(cols: *decl_columns.DeclColumns, id: DeclId, words: Slice<u32>) -> bool
+fn commit_set_contract(
+    cols: *decl_columns.DeclColumns,
+    id: DeclId,
+    words: Slice<u32>,
+    forwarding: ?TermId,
+) -> bool
 where
     outcomes
         modify(cols)
@@ -79,7 +84,7 @@ where
         return false;
     }
     cols.contract_extra.extend_from_slice(words);
-    cols.contracts[i].* = span;
+    cols.contracts[i].* = decl_columns.Contract { words: span, forwarding: forwarding }
     true
 }
 
@@ -126,7 +131,7 @@ impl:verified_products DenseDeclTable {
         commit_discard_body(guard.as_ptr(), id)
     }
 
-    pub fn set_contract(*self, id: DeclId, words: Slice<u32>) -> bool
+    pub fn set_contract(*self, id: DeclId, words: Slice<u32>, .forwarding: ?TermId = null) -> bool
     where
         outcomes
             modify(self)
@@ -136,14 +141,22 @@ impl:verified_products DenseDeclTable {
                 and system(),
     {
         let guard = self.storage.write();
-        commit_set_contract(guard.as_ptr(), id, words)
+        commit_set_contract(guard.as_ptr(), id, words, forwarding)
+    }
+
+    pub fn forwarded_view(*self, id: DeclId) -> ?TermId {
+        let guard = self.storage.read();
+        let cols = guard.as_ptr();
+        let i = cols.local_index(id)?;
+        let contract = cols.contracts.get(i).unwrap()?;
+        contract.forwarding
     }
 
     pub fn contract_words(*self, id: DeclId) -> ?Vec<u32> {
         let guard = self.storage.read();
         let cols = guard.as_ptr();
         let i = cols.local_index(id)?;
-        let span = cols.contracts.get(i).unwrap()?;
+        let span = cols.contracts.get(i).unwrap()?.words;
         var result = Vec<u32>.new();
         result
             .extend_from_slice(cols.contract_extra.as_slice().slice(span.start_usize(), span.end_usize())?);

@@ -87,6 +87,30 @@ fn cell_view(
     on_receiver(fc, path, actual, 0u32)
 }
 
+-- Keep a single selected interface projection symbolic when its
+-- receiver type is a parameter. The receiver must be the actual
+-- argument of this call, with no intervening reinterpretation.
+fn projected_call(b: *sigs.Binder, id: HirNodeId, ty: TermId, path: TermId) -> ?TermId {
+    let pool = b.fc.*.pool;
+    return null while pool.tag_of(ty) != RawTermTag.pointer;
+    let subject = TermId.from_raw(pool.data_of(ty))?;
+    return null while not (pool.tag_of(subject) matches .bound or .bound_large);
+    let call = b.reach(id)! {
+        _ => return null,
+    }
+    return null while pool.tag_of(call) != RawTermTag.comptime_call
+        or pool.extra_word(call, 1usize) != TermId.ty_memory_view.raw_u32()
+        or pool.extra_word(call, 2usize) != 1u32
+        or pool.extra_word(call, 3usize) != 1u32
+        or pool.extra_word(call, 4usize) != subject.raw_u32()
+        or pool.extra_word(call, 5usize) != path.raw_u32();
+    let method = DeclId.new(pool.extra_word(call, 0usize)?)?;
+    let file = b.input.*.for_decl(method)?;
+    let protocol = file.relocate(file.owner(method)?.lexical_parent?)?;
+    return null while file.owner(protocol)?.item_tag != .trait_def;
+    call
+}
+
 fn forwarded_view(
     pt: *luna_fcu.PerThread<fc>,
     input: UnitInput,
@@ -130,6 +154,11 @@ fn forwarded_view(
     let actual = h.child(id, 1usize)?;
     let (path, ty) = binder.reach_path(actual, 0u32)! {
         _ => return null,
+    }
+    if not cell and h.expr_tag(e) == .projection {
+        if projected_call(binder, id, ty, path) is projection? do {
+            return projection;
+        }
     }
     var route = Path { steps: Vec<Step>.new() }
     let slot = trace(fc, input, owner, id, route.ref)?;
@@ -309,6 +338,12 @@ pub fn transparent_view_roots(
 
         -- A partial union cannot serve as the caller's full footprint.
         let path? = transparent_path(pt, input, decl, 16u32, .operand = id) else {
+            return Vec<TermId>.new();
+        }
+
+        -- A symbolic component cannot be dropped from a union, nor
+        -- substituted for its other operands.
+        if fc.pool.tag_of(path) == RawTermTag.comptime_call and id != root {
             return Vec<TermId>.new();
         }
         roots.push(path);

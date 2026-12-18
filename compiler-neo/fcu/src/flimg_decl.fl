@@ -223,7 +223,7 @@ fn declarations(
 
     for i in 0usize..table.len() {
         let r? = table.contracts.get(i).unwrap() else { continue; }
-        size = size.checked_add(r.len).ok_or(FlimgErr.ImageTooLarge)!;
+        size = size.checked_add(r.words.len).ok_or(FlimgErr.ImageTooLarge)!;
     }
 
     out.word(size);
@@ -231,8 +231,8 @@ fn declarations(
     for i in 0usize..table.len() {
         if table.contracts.get(i).unwrap() is contract? do {
             out.word(base);
-            out.word(contract.len);
-            base = base.checked_add(contract.len).ok_or(FlimgErr.ImageTooLarge)!;
+            out.word(contract.words.len);
+            base = base.checked_add(contract.words.len).ok_or(FlimgErr.ImageTooLarge)!;
         } else {
             out.word(u32.MAX);
             out.word(0u32);
@@ -241,7 +241,7 @@ fn declarations(
 
     for i in 0usize..table.len() {
         let range? = table.contracts.get(i).unwrap() else { continue; }
-        for j in range.start_usize()..range.end_usize() {
+        for j in range.words.start_usize()..range.words.end_usize() {
             out.word(table.contract_extra.get(j).unwrap());
         }
     }

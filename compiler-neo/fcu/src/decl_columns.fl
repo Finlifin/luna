@@ -18,6 +18,16 @@ impl Send for DeclColumns {}
 
 impl Sync for DeclColumns {}
 
+-- The optional checked projection refines one local result bound. Only
+-- the portable footprint can cross the package boundary. Without the
+-- recipe a reader must retain the abstract view from the signature.
+struct Contract {
+    words: ExtraSlice,
+    forwarding: ?TermId,
+}
+
+derive Clone, Copy for Contract;
+
 struct DeclColumns {
     base: u32,
     vector_storage: ?DeclId = null,
@@ -28,7 +38,7 @@ struct DeclColumns {
     signatures: Vec<?luna_pool.TypeId>,
     values: Vec<?TermId>,
     summaries: Vec<?FnVerificationSummary>,
-    contracts: Vec<?ExtraSlice>,
+    contracts: Vec<?Contract>,
     contract_extra: Vec<u32>,
     layouts: Vec<?TypeLayout>,
     offsets: Vec<u64>,
@@ -50,7 +60,7 @@ impl DeclColumns {
             signatures: Vec<?luna_pool.TypeId>.new(),
             values: Vec<?TermId>.new(),
             summaries: Vec<?FnVerificationSummary>.new(),
-            contracts: Vec<?ExtraSlice>.new(),
+            contracts: Vec<?Contract>.new(),
             contract_extra: Vec<u32>.new(),
             layouts: Vec<?TypeLayout>.new(),
             offsets: Vec<u64>.new(),

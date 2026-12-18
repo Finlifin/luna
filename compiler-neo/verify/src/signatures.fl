@@ -59,6 +59,27 @@ fn return_root(pool: *SemanticPool<>, path: TermId) -> !VerifyErr ?Place {
     error VerifyErr.CfgMalformed
 }
 
+-- A projected result depends on a particular interface member at
+-- a particular receiver. A different view or the raw receiver must
+-- never discharge this requirement. Abstract Self is evidence only
+-- for callers of a checked method, never for its implementation.
+fn projection(pool: *SemanticPool<>, call: TermId, .caller: bool = false) -> !VerifyErr ?Place {
+    return null while pool.tag_of(call) != RawTermTag.comptime_call
+        or pool.extra_word(call, 1usize) != TermId.ty_memory_view.raw_u32()
+        or pool.extra_word(call, 2usize) != 1u32
+        or pool.extra_word(call, 3usize) != 1u32;
+    let subject = term(pool, call, 4usize)!;
+    let tag = pool.tag_of(subject);
+    return null while not (tag matches .bound or .bound_large)
+        and not (caller and tag == RawTermTag.rigid_type);
+    let path = term(pool, call, 5usize)!;
+    let p? = return_root(pool, path)! else { return null; }
+    var result = p;
+    let raw = pool.extra_word(call, 0usize).ok_or(VerifyErr.CfgMalformed)!;
+    result.projection = DeclId.new(raw).ok_or(VerifyErr.CfgMalformed)!;
+    result
+}
+
 pub fn append_view_root(pool: *SemanticPool<>, path: TermId, words: *Vec<u32>) -> !VerifyErr void {
     let place? = return_root(pool, path)! else { return; }
     let fact = places.Fact { action: .returned, place: place }
@@ -117,6 +138,13 @@ impl Signature {
     fn inherited_roots(*self, fc: *Fcu<>, member: DeclId) -> !VerifyErr void {
         let source? = fc.decls.source(member) else { return; }
         return while source.owner.modifiers.is_spec;
+        if fc.decls.forwarded_view(member) is call? do {
+            let projected? = projection(fc.pool, call)! else { return; }
+            return while projected.ordinal != 0u32;
+            self.returns.push(projected);
+            self.views.clear();
+            return;
+        }
         let contract = fc.contract_words(member)! {
             _ => return error VerifyErr.CfgMalformed,
         }
@@ -147,10 +175,26 @@ impl Signature {
             let count = pool.extra_word(call, 3usize).ok_or(VerifyErr.CfgMalformed)!.as(usize);
             return error VerifyErr.CfgMalformed while pool.extra_slice(call).len_usize()
                 != 4usize + types + count;
+            if (projection(pool, call)!) is direct? do {
+                self.returns.push(direct);
+                let _ = unresolved.pop();
+                continue;
+            }
             var selected = view_decl;
             if types != 0usize {
                 let concrete? = conformance.view_member(fc, member, view_decl)! else { continue; }
                 selected = concrete;
+            }
+
+            if fc.decls.forwarded_view(selected) is recipe? do {
+                let p? = projection(pool, recipe)! else { continue; }
+                continue while count != 1usize or p.ordinal != 0u32;
+                let actual = term(pool, call, 4usize + types)!;
+                let base? = return_root(pool, actual)! else { continue; }
+                let site = luna_body_ir.ExprId.new(0u32).unwrap();
+                self.returns.push(p.rebase(base, site)!);
+                let _ = unresolved.pop();
+                continue;
             }
 
             let contract = fc.contract_words(selected)! {
@@ -205,7 +249,14 @@ impl Signature {
     fn opaque_view_inputs(*self, pool: *SemanticPool<>) -> !VerifyErr Vec<places.Fact> {
         var out = Vec<places.Fact>.new();
         var pending = Vec<TermId>.new();
-        pending.extend_from_slice(self.views.as_slice());
+        for i in 0usize..self.views.len() {
+            let path = self.views.get(i).unwrap();
+            if (projection(pool, path, .caller = true)!) is selected? do {
+                out.push(places.Fact { action: .returned, place: selected });
+            } else {
+                pending.push(path);
+            }
+        }
         var fuel = 65536usize;
         while pending.pop() is path? do {
             return error VerifyErr

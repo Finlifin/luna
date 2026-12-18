@@ -64,6 +64,11 @@ struct Place {
     -- One bit per step. A dereference and field zero have distinct
     -- provenance even though both use an all - zero ordinal byte.
     indirect: u32 = 0u32,
+
+    -- Only a result contract uses this refinement. Alias, kill and
+    -- separation checks still see the full receiver. Encoding erases
+    -- the local proof and retains that same conservative footprint.
+    projection: ?luna_base.DeclId = null,
 }
 
 derive Clone, Copy, Eq, Debug for Place;
@@ -142,6 +147,13 @@ impl Place {
             depth: depth,
             path: base.path.wrapping_shl(8u32 * self.depth) + self.path,
             indirect: base.indirect.wrapping_shl(self.depth) + self.indirect,
+            projection: if base.projection.is_none() {
+                self.projection
+            } else if self.depth == 0u32 and self.projection.is_none() {
+                base.projection
+            } else {
+                null
+            },
         }
     }
 
@@ -258,6 +270,9 @@ impl Fact {
     }
 
     fn covers(self, other: Self) -> bool {
+        if self.action == .returned and self.place.projection.is_some() {
+            return self == other;
+        }
         self.action == other.action and self.place.covers(other.place) and self.target.covers(other.target)
     }
 
@@ -286,4 +301,23 @@ test formal_projection_relocation_and_codec {
     std.panic.assert_eq(Fact.decode(out.as_slice(), 0usize).unwrap(), f);
     std.panic.assert(Fact.decode(out.as_slice(), 1usize).is_none());
     std.panic.assert(base.project(256u32, id) matches error VerifyErr.MemoryBudgetExceeded(_));
+}
+
+test symbolic_view_evidence_does_not_narrow_aliases_or_cross_images {
+    let site = ExprId.new(0u32).unwrap();
+    let base = Place { root: .param, ordinal: 0u32 }
+    let raw = base.project(1u32, site).unwrap();
+    var projected = base;
+    projected.projection = luna_base.DeclId.new(4u32).unwrap();
+    let observed = projected.rebase(raw, site).unwrap();
+    let exact = Fact { action: .returned, place: observed }
+    let wider = Fact { action: .returned, place: raw }
+    std.panic.assert(not exact.covers(wider));
+    std.panic.assert(wider.covers(exact));
+    std.panic.assert(exact.covers(exact));
+    std.panic.assert(observed.overlaps(raw));
+    std.panic.assert(not observed.disjoint(raw));
+    var encoded = Vec<u32>.new();
+    exact.encode(encoded.ref);
+    std.panic.assert_eq(Fact.decode(encoded.as_slice(), 0usize).unwrap(), wider);
 }
