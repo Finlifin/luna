@@ -1,0 +1,32 @@
+use std.prelude.*;
+
+^attrs.layout.base_type(u32)
+^attrs.layout.width(32)
+^attrs.layout.discrete_tag
+enum Ticket {
+    empty = 0,
+    at: 0b01 (index: BitVec<30>),
+}
+
+struct Domain {}
+
+struct Wrapper where D {
+    raw: Ticket,
+}
+
+newtype Key = Ticket;
+
+test nested {
+    std
+        .fmt
+        .eprintln(
+            "ticket {} wrapper {} key {}",
+            Type.size_of(?Ticket),
+            Type.size_of(?Wrapper<Domain>),
+            Type.size_of(?Key),
+        )
+        .unwrap();
+    std.panic.assert_eq(Type.size_of(?Ticket), 4usize);
+    std.panic.assert_eq(Type.size_of(Wrapper<Domain>), 4usize);
+    std.panic.assert_eq(Type.size_of(?Wrapper<Domain>), Type.size_of(Ticket));
+}
