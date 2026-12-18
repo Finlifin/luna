@@ -211,10 +211,12 @@ impl:memory Builder {
         Value { module: slot.module, function: slot.function, raw: raw }
     }
 
-    pub fn fence(*self, order: Ordering) -> !LlvmErr void {
+    pub fn fence(*self, order: Ordering, .single_thread: bool = false) -> !LlvmErr void {
         self.check_open()!;
         return error LlvmErr.Parameter while order.code() < 4i32;
-        let _ = unsafe { self.block.*.module.context.*.api.*.LLVMBuildFence.get()(self.raw.*, order.code(), 0i32, "\0".ptr()) }
+        let _ = unsafe {
+            self.block.*.module.context.*.api.*.LLVMBuildFence.get()(self.raw.*, order.code(), single_thread.select(1i32, 0i32), "\0".ptr())
+        }
     }
 
     pub fn copy_bytes(

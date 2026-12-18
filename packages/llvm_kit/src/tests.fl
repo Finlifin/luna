@@ -663,11 +663,14 @@ test atomics_and_aligned_memory {
     let pair = b.cmpxchg(cell, old, original, .acq_rel, .acquire, .weak = true).unwrap();
     expect(b.fence(.unordered) matches error LlvmErr.Parameter);
     b.fence(.seq_cst).unwrap();
+    b.fence(.acquire, .single_thread = true).unwrap();
+    expect(b.fence(.monotonic, .single_thread = true) matches error LlvmErr.Parameter);
     b.ret(b.extract(pair, 0u32).unwrap()).unwrap();
     m.verify().unwrap();
     let ir = m.ir();
     let text = ir.as_str().unwrap();
     expect(text.contains("cmpxchg weak") and text.contains("atomicrmw add") and text.contains("fence seq_cst"));
+    expect(text.contains("fence syncscope(\"singlethread\") acquire"));
     expect(text.contains("llvm.memcpy") and text.contains("llvm.memset") and text.contains("llvm.memmove"));
     expect(text.contains("load atomic volatile") and text.contains("getelementptr"));
     let target = TargetMachine.host(api.ref).unwrap();
