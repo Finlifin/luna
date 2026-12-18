@@ -39,6 +39,51 @@ impl:types Binder {
         self.resolve(id)
     }
 
+    -- A refinement binds Itself in the predicate only. Store a trait
+    -- head with its actual arguments, or the selector of a canonical
+    -- Type predicate. Nested conjuncts retain the same checked subject.
+    fn refined(*self, base: TermId, proposition: HirNodeId, depth: u32) -> !ElabErr TermId {
+        let fc = self.fc.*;
+        let input = self.input.*;
+        let pool = fc.pool;
+        return error ElabErr.BudgetExhausted while depth >= 128u32;
+        return error ElabErr.InvalidType while pool.sort(base) != .ty;
+        let current = input.hir.node(proposition).ok_or(ElabErr.InvalidType)!;
+        let .expr(expr) = current.element else { return error ElabErr.InvalidType; }
+        let tag = input.hir.expr_tag(expr).unwrap();
+        let op = infra_contracts.op<fc>(input, proposition);
+        if tag == .binary and op == "and" {
+            let lhs = self.refined(base, self.child(proposition, 0usize)!, depth + 1u32)!;
+            return self.refined(lhs, self.child(proposition, 1usize)!, depth + 1u32);
+        }
+        let bound = tag == .binary and op == ":-";
+        return error ElabErr.Unsupported while (not bound and tag != .call) or current.children.len != 2u32;
+        let subject = self.child(proposition, bound.select(0usize, 1usize))!;
+        let checked = input.hir.node(subject).unwrap();
+        let .expr(obj) = checked.element else { return error ElabErr.InvalidType; }
+        return error ElabErr.InvalidType while input.hir.expr_tag(obj) != .path or fc.strings.get(checked.name.unwrap_or(SymId.EMPTY)) != "Itself";
+        let requirement = if bound {
+            var args = Vec<TermId>.new();
+            let iface = infra_impls.trait_head(self, self.child(proposition, 1usize)!, args.ref)!;
+            if args.is_empty() {
+                pool.alloc_term(RawTermTag.NOMINAL_NULLARY, iface.raw_u32())
+            } else {
+                var words = Vec<u32>.new();
+                words.push(iface.raw_u32());
+                words.push(args.len().as(u32));
+                for i in 0usize..args.len() {
+                    words.push(args.get(i).unwrap().raw_u32());
+                }
+                pool.intern(RawTermTag.NOMINAL, 0u32, words.as_slice())
+            }
+        } else {
+            let .test_type(axis)? = type_members.resolve(self, self.child(proposition, 0usize)!)! else { return error ElabErr.Unsupported; }
+            pool.alloc_term(RawTermTag.VAL_INT, axis)
+        }
+        let parts = [base.raw_u32(), requirement.raw_u32()];
+        pool.intern(RawTermTag.REFINED, 0u32, parts.as_slice())
+    }
+
     fn resolve_node(*self, id: HirNodeId) -> !ElabErr TermId {
         let input = self.input.*;
         let node? = input.hir.node(id) else { return error ElabErr.InvalidType; }
@@ -162,6 +207,10 @@ impl:types Binder {
                     words.push(pool.extra_word(head, j).unwrap());
                 }
                 pool.intern(RawTermTag.TRAIT_OBJECT, 0u32, words.as_slice())
+            },
+            .ty_refined => {
+                let base = self.resolve(self.child(id, 1usize)!)!;
+                self.refined(base, self.child(id, 0usize)!, 0u32)
             },
             .ty_err or .ty_eff => self.qualified(id, ty == .ty_eff),
             .take_view => {
