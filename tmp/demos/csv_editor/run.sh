@@ -6,7 +6,7 @@ demo=tmp/demos/csv_editor
 out=$demo/target/luna
 binary="$PWD/$out/csv_editor"
 backend=$out/libsilver_window.so
-compiler=target/cargo/debug/luna
+compiler=target/cargo/release/luna
 
 # Reuse the local build on ordinary launches. Force a clean check after
 # deleting sources or changing build flags with LEDGER_REBUILD=1.
