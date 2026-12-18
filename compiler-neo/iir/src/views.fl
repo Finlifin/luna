@@ -131,6 +131,7 @@ pub enum IirInstViewTag {
     drop_call_ptr,
     ptr_elem,
     union_init,
+    enum_variant_index,
 }
 
 derive Clone, Copy, Eq, Debug for IirInstViewTag;
@@ -163,6 +164,7 @@ pub pure comptime fn IirInstViewPayload(tag: Symbol) -> Type {
         or .float_neg
         or .logical_not
         or .address_of
+        or .enum_variant_index
         or .read_ptr
         or .optional_present
         or .effect_resume => IirInstId,
@@ -450,6 +452,7 @@ impl Reader {
             or .read_ptr
             or .optional_present
             or .effect_resume => n == 1usize,
+            .enum_variant_index => n == 1usize and m == 0usize,
 
             .dyn_cast => self.dynamic_cast().is_some(),
             .dyn_call => self.dynamic_call().is_some(),
@@ -595,6 +598,7 @@ impl Reader {
             .bit_write_ptr => .bit_write_ptr,
 
             .address_of => .address_of,
+            .enum_variant_index => .enum_variant_index,
             .read_ptr => .read_ptr,
             .write_ptr => .write_ptr,
             .ptr_field => .ptr_field,
@@ -668,6 +672,7 @@ fn payload(r: Reader, comptime tag: Symbol) -> IirInstViewPayload(tag) {
             or tag == .float_neg
             or tag == .logical_not
             or tag == .address_of
+            or tag == .enum_variant_index
             or tag == .read_ptr
             or tag == .optional_present
             or tag == .effect_resume => r.first(),

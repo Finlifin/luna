@@ -19,6 +19,7 @@ enum Projection {
     record,
     product,
     variant,
+    variant_index,
     construct_struct,
     construct_enum,
 }
@@ -27,6 +28,7 @@ derive Copy, Clone, Eq for Projection;
 
 fn operation(symbol: str) -> ?Projection {
     symbol match {
+        "enum_variant_index" => .variant_index,
         "construct_struct" => .construct_struct,
         "construct_enum" => .construct_enum,
         "field_ptr" => .record,
@@ -58,6 +60,7 @@ fn binding(fc: *Fcu<>, file: UnitInput, item: HirOwnerRecord) -> ?Projection {
     let kind = operation(fc.strings.get(h.node(h.child(head, 0usize)?)?.name?)?)?;
     let constructs = kind matches .construct_struct or .construct_enum;
     let arity = kind match {
+        .variant_index => 1usize,
         .construct_enum => 3usize,
         .variant => 4usize,
         _ => 2usize,
@@ -89,7 +92,7 @@ fn binding(fc: *Fcu<>, file: UnitInput, item: HirOwnerRecord) -> ?Projection {
         return null while h.expr_tag(use_site) != .resolved_param
             or h.node(arg)?.name != formal
             or infra_binders.has(node.flags, 2u16) != (index != runtime);
-        if index == runtime {
+        if index == runtime and kind != .variant_index {
             origin = formal;
         }
         index += 1usize;
@@ -118,6 +121,25 @@ fn emit(
     state.emit(n, RawOp.field_ptr, pack2(ptr.raw_u32(), field.raw_u32()), result)
 }
 
+fn variant_index(
+    state: *Expressions<fc, Phase>,
+    n: HirNode,
+    ptr: ExprId,
+    owner: TypeRef,
+    result: TypeRef,
+) -> !ElabErr ExprId where quote fc: *Fcu, Phase: Type {
+    return error ElabErr.TypeMismatch while result != ty(TermId.ty_usize);
+    let tag = fc.pool.tag_of(owner.core);
+    if not (tag matches .bound or .bound_large or .comptime_call) {
+        let decl = state.nominal(owner.core).ok_or(ElabErr.TypeMismatch)!;
+        let file = state.input.*.for_decl(decl).ok_or(ElabErr.InvalidDeclaration)!;
+        let item = file.owner(decl).ok_or(ElabErr.InvalidDeclaration)!;
+        return error ElabErr.TypeMismatch while item.item_tag != .enum_def;
+    }
+    let data = luna_body_ir.pack_sub(RawOp.ENUM_VARIANT_INDEX_PTR, ptr.raw_u32());
+    state.emit(n, RawOp.reflect_unary, data, result)
+}
+
 fn definition(
     state: *Expressions<fc, Phase>,
     n: HirNode,
@@ -135,6 +157,7 @@ fn definition(
     let pos = (op == .variant).select(2usize, 1usize);
     let ptr = state.check(state.child(n, pos)!, null)!;
     let owner = state.pointee(state.value_type(ptr)).ok_or(ElabErr.TypeMismatch)!;
+    return variant_index(state, n, ptr, owner, out) while op == .variant_index;
     var variant: ?ExprId = null;
     if op == .variant {
         let target = state.type_at(state.child(n, 1usize)!)!;
@@ -192,6 +215,9 @@ fn specialize(
     let tagged = op == .variant;
     let ptr = argument(args, tagged.select(1usize, 0usize))!;
     let owner = state.pointee(state.value_type(ptr)).ok_or(ElabErr.TypeMismatch)!;
+    if op == .variant_index {
+        return variant_index(state, n, ptr, owner, out)!;
+    }
     let selector = argument(args, tagged.select(3usize, 1usize))!;
     let tag = fc.pool.tag_of(owner.core);
     return null while tag matches .bound or .bound_large or .comptime_call;
@@ -199,7 +225,7 @@ fn specialize(
     var variant: ?ExprId = null;
     var index = 0usize;
     let field = op match {
-        .construct_struct or .construct_enum => return error ElabErr.InvalidCall,
+        .variant_index or .construct_struct or .construct_enum => return error ElabErr.InvalidCall,
         .record => {
             let raw? = constant(state, selector, RawTermTag.val_symbol) else { return null; }
             let name = SymId.new(raw).ok_or(ElabErr.InvalidType)!;
@@ -297,4 +323,22 @@ test reflection_pointer_call_resolves_fields_in_the_caller {
                 .program(std.fmt.format("{}{}", defs, bad).as_str(), code.ref, .builtin_protocols = true)
                 matches error ElabErr.TypeMismatch,
         );
+}
+
+test enum_variant_index_checks_runtime_pointer_and_result {
+    var code = 0u16;
+    let ok = "fn index(ptr:*T) -> usize where T { .enum_variant_index'builtin(ptr) }";
+    let body = expr_tests.program(ok, code.ref, .builtin_protocols = true).unwrap();
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.reflect_unary));
+    let scalar = "fn index(ptr:*i32) -> usize { .enum_variant_index'builtin(ptr) }";
+    let wrong = "fn index(ptr:*T) -> i32 where T { .enum_variant_index'builtin(ptr) }";
+    let by_value = "fn index(ptr:T) -> usize where T { .enum_variant_index'builtin(ptr) }";
+    for source in [scalar, wrong, by_value] {
+        std
+            .panic
+            .assert(
+                expr_tests.program(source, code.ref, .builtin_protocols = true)
+                    matches error ElabErr.TypeMismatch,
+            );
+    }
 }

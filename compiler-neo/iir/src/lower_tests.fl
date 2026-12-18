@@ -1401,3 +1401,61 @@ test frozen_data_reads_materialize_literals_without_runtime_storage {
     let .lit_term(x) = value else { std.panic.panic("expected frozen literal"); }
     std.panic.assert_eq(x, term);
 }
+
+test enum_variant_index_is_checked_after_specialization {
+    for is_enum in [true, false] {
+        var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+        let shape = fc.decls.add();
+        let members = [TermId.ty_unit, TermId.ty_i32];
+        let kind = if is_enum { luna_pool.NominalKind.enumeration } else { luna_pool.NominalKind.structure }
+        std.panic.assert(fc.decls.set_fields(shape, members.as_slice(), .kind = kind));
+        let owner = fc.pool.alloc_term(RawTermTag.nominal_nullary, shape.raw_u32());
+        let decl = fc.decls.add();
+        var b = BodyIrBuilder<>.new(decl);
+        let t = fc.pool.try_bound(0u32, 0u32, 0u32).unwrap();
+        let ptr = TypeRef.pure_core(fc.pool.alloc_term(RawTermTag.pointer, t.raw_u32()));
+        let local =
+            b
+                .push_local(
+                    LocalMeta {
+                        name: SymId.empty,
+                        ty: ptr,
+                        is_mutable: false,
+                        is_env_param: false,
+                        is_comptime: false,
+                        is_param: true,
+                    },
+                )
+                .unwrap();
+        let read = b.local_read(local, .span = origin()).unwrap();
+        let data = luna_body_ir.pack_sub(RawOp.ENUM_VARIANT_INDEX_PTR, read.raw_u32());
+        let index =
+            b.push_expr(RawOp.reflect_unary, data, TypeRef.pure_core(TermId.ty_usize), .span = origin());
+        let body = b.finish(index).unwrap();
+        let summary = certificate();
+        let arguments = [TypeRef.pure_core(owner)];
+        let ir = lower_body(
+            fc.ref,
+            body.ref,
+            summary.ref,
+            Slice<u32>.empty(),
+            logical(decl),
+            physical(decl),
+            arguments.as_slice(),
+        )! {
+            IirVerifyErr.MalformedTypeRef => {
+                std.panic.assert(not is_enum);
+                continue;
+            },
+            _ => {
+                std.panic.assert(false);
+                return;
+            },
+        }
+        std.panic.assert(is_enum);
+        let root = IirInstView<.unit = ir.ref> { id: ir.root.unwrap() }
+        let .enum_variant_index(pointer) = root else { std.panic.panic("missing discriminant"); }
+        std.panic.assert_eq(ir.ref.op_of(pointer).unwrap(), RawIirOp.local);
+        std.panic.assert_eq(ir.return_ty.term(), TermId.ty_usize);
+    }
+}

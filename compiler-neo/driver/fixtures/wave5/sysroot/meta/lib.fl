@@ -20,7 +20,7 @@ where
     .field_ptr'builtin(ptr, name)
 }
 
-pub pure fn enum_variant_field_ptr(
+pub fn enum_variant_field_ptr(
     comptime E: Type,
     ptr: *E,
     comptime v: usize,
@@ -35,4 +35,8 @@ pub fn construct_struct(comptime S: Type, fields: F) -> &fields S where F: Type 
 
 pub fn construct_enum(comptime E: Type, comptime v: usize, fields: F) -> &fields E where F: Type {
     .construct_enum'builtin(E, v, fields)
+}
+
+pub fn enum_variant_index(ptr: *E) -> usize where E: Type {
+    .enum_variant_index'builtin(ptr)
 }

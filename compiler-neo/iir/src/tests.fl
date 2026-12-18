@@ -53,7 +53,7 @@ test checked_inst_payloads {
     let broken = IirInstView<.unit = ir.ref> { id: invalid }
     std.panic.assert(broken matches .invalid);
     std.panic.assert_eq(Type.size_of(?TypeId), 4usize);
-    for i in 0usize..83usize {
+    for i in 0usize..84usize {
         let op = RawIirOp.try_from(i.as(u8)).unwrap();
         std.panic.assert(op.name() != "invalid");
     }
@@ -325,13 +325,14 @@ test reject_uncertified_intrinsics_and_effects_at_their_source {
 test checked_rawiirop_wire_codes {
     std.panic.assert_eq(Type.size_of(RawIirOp), 1usize);
     std.panic.assert_eq(RawIirOp.effect_using.code(), 82u8);
+    std.panic.assert_eq(RawIirOp.enum_variant_index.code(), 83u8);
     for i in 0usize..256usize {
         let code = i.as(u8);
         if RawIirOp.try_from(code) is op? do {
-            std.panic.assert(i < 83usize);
+            std.panic.assert(i < 84usize);
             std.panic.assert_eq(op.code(), code);
         } else {
-            std.panic.assert(i >= 83usize);
+            std.panic.assert(i >= 84usize);
         }
     }
 }

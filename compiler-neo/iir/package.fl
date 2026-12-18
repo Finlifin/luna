@@ -1,6 +1,6 @@
 {-
     `luna_iir`: Demand-driven monomorphization (MonoKey -> PhysicalCodegenKey), concrete
-    non-SSA flat SoA IirUnit (83 IirOps, strictly separate Error vs Effect ABIs,
+    non-SSA flat SoA IirUnit (84 IirOps, strictly separate Error vs Effect ABIs,
     StableVariantPatternView), 7-invariant verify_iir_unit gate, standalone IIR-to-IIR
     optimization passes (inline_effects, bitvec_opt, scan_opt), deterministic CguPlan,
     and backend-agnostic CodegenBackend trait (zero LLVM imports!).

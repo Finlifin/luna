@@ -1043,3 +1043,29 @@ test reflection_construction_keeps_the_field_pack_origin {
             );
     }
 }
+
+test enum_variant_index_reads_only_the_discriminant {
+    let unit = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let fc = unit.ref;
+    let decl = fc.decls.add();
+    let members = [TermId.ty_unit, TermId.ty_u32];
+    std.panic.assert(fc.decls.set_fields(decl, members.as_slice(), .kind = .enumeration));
+    let owner = fc.pool.alloc_term(RawTermTag.nominal_nullary, decl.raw_u32());
+    let ptr = TypeRef.pure_core(fc.pool.alloc_term(RawTermTag.pointer, owner.raw_u32()));
+    var b = BodyIrBuilder<>.new(fc.decls.add());
+    let slot = b.push_local(param(ptr)).unwrap();
+    let pointer = b.local_read(slot).unwrap();
+    let data = luna_body_ir.pack_sub(RawOp.ENUM_VARIANT_INDEX_PTR, pointer.raw_u32());
+    let root = b.push_expr(RawOp.reflect_unary, data, TypeRef.pure_core(TermId.ty_usize));
+    let body = b.finish(root).unwrap();
+    let cfg = build_cfg(body.ref).unwrap();
+    let facts = verify_memory_effects(fc, body.ref, cfg.ref, Slice<CleanupSite>.empty()).unwrap();
+    let formal = Place { root: .param, ordinal: 0u32 }
+    var observed = false;
+    for i in 0usize..facts.ref.fact_count() {
+        let fact = facts.ref.resources.facts.get(i).unwrap();
+        std.panic.assert(fact.action != .returned and fact.action != .write);
+        observed = observed or (fact.action == .read and fact.place == formal);
+    }
+    std.panic.assert(observed);
+}

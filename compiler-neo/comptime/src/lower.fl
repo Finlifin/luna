@@ -110,6 +110,8 @@ fn lower(
 
         .aggregate(v) => return lower_aggregate(i, v),
 
+        .reflection(.query { op: .reflect_unary, selector, operand: _ })
+            if selector == RawOp.ENUM_VARIANT_INDEX_PTR => i.op = PHASE,
         .reflection(q) => return lower_reflection(i, q),
 
         .type_op(t) => return lower_type_op(i, op, t),
@@ -516,6 +518,33 @@ test predicate_gate_runs_at_the_statement_in_both_vm_tiers {
                 std.panic.assert(verdict matches error ComptimeErr.ContractViolation);
             } else {
                 let _ = verdict.unwrap();
+            }
+        }
+    }
+}
+
+test enum_variant_index_keeps_pointer_observation_out_of_both_vm_tiers {
+    use luna_body_ir.BodyOperand;
+    use luna_pool.TermId;
+    var pool = luna_pool.SemanticPool<>.new();
+    for address in [false, true] {
+        var b = execution_tests.builder();
+        let decl = luna_base.DeclId.new(7u32).unwrap();
+        let ty = execution_tests.ty(pool.alloc_term(luna_pool.RawTermTag.nominal_nullary, decl.raw_u32()));
+        let value = b.push_expr(RawOp.lit_u64, 37u64, execution_tests.ty(TermId.ty_u32));
+        let words = [BodyOperand.word(1u32), BodyOperand.word(1u32), BodyOperand.expr(value)];
+        let variant = b.packet_expr(RawOp.variant_op, .decl(decl), words.as_slice(), ty).unwrap();
+        let selector = if address { RawOp.ENUM_VARIANT_INDEX_PTR } else { 21u8 }
+        let data = luna_body_ir.pack_sub(selector, variant.raw_u32());
+        let result = if address { TermId.ty_usize } else { TermId.ty_integer }
+        let query = b.push_expr(RawOp.reflect_unary, data, execution_tests.ty(result));
+        let body = b.finish(query).unwrap();
+        for bc in [false, true] {
+            let outcome = execution_tests.eval(pool.ref, body.ref, bc, engine.VmBudget.default_budget());
+            if address {
+                std.panic.assert(outcome matches error ComptimeErr.PhaseMismatch);
+            } else {
+                std.panic.assert_eq(pool.data_of(outcome.unwrap()), 1u32);
             }
         }
     }

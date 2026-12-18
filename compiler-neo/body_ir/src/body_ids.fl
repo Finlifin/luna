@@ -577,6 +577,10 @@ impl RawOp {
     pub const TYPE_ATTRIBUTES: u32 = 26u32;
     pub const DECL_ATTRIBUTES: u32 = 27u32;
 
+    -- Pointer observation is runtime only. Selector 21 observes an
+    -- evaluated comptime value and cannot accept a storage address.
+    pub const ENUM_VARIANT_INDEX_PTR: u8 = 254u8;
+
     pub pure fn name(self) -> str {
         self match {
             .unit => "unit",

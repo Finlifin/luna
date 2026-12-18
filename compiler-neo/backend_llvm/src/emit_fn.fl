@@ -517,6 +517,7 @@ impl Writer {
             .bit_update(x) => self.bit_store(id, x, false)!,
             .bit_write_ptr(x) => self.bit_pointer(id, x)!,
             .address_of(x) => self.address(x)!,
+            .enum_variant_index(x) => self.variant_index(id, x)!,
             .read_ptr(x) => self.ir.load(self.frame.kind(id)!, addr_of(self.visit(x)!)),
             .write_ptr(b) => self.write_pointer(b)!,
             .error_wrap(e) => self.error_wrap(id, e)!,

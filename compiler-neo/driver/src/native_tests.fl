@@ -438,3 +438,12 @@ test reflected_construction_evaluates_each_field_pack_once {
         .sysroot = "compiler-neo/driver/fixtures/wave5/sysroot",
     );
 }
+
+test reflected_discriminants_observe_active_and_empty_variants {
+    native(
+        "reflection_index.fl",
+        42i32,
+        .fixtures = "compiler-neo/driver/fixtures/wave7",
+        .sysroot = "compiler-neo/driver/fixtures/wave5/sysroot",
+    );
+}

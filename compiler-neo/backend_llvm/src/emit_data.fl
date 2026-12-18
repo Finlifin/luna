@@ -119,8 +119,7 @@ impl:data Writer {
                     0u32
                 }
                 return error LlvmBackendErr.UnsupportedIirOp while offset % 8u32 != 0u32;
-                let count = m.nominal(stored).ok_or(LlvmBackendErr.VerificationFailed)!.fields.len;
-                let tag = self.tag_value(self.ir.load(m.kind(stored)!, addr_of(value)), stored, count)!;
+                let tag = self.variant_tag_at(value, stored)!;
                 let valid = self.ir.cmp(.eq, tag, self.ir.number(kind_of(tag), variant.as(u64)));
                 let addr = emit_fn.pointer(self.ir.at_offset(addr_of(value), layout.align + offset / 8u32));
                 return self.ir.choose(valid, addr, self.ir.number(.pointer, 0u64));

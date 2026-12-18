@@ -1,0 +1,19 @@
+enum Choice {
+    first,
+    second(i32),
+    third(u8, u32),
+}
+
+fn tag(ptr: *T) -> usize where T {
+    meta.enum_variant_index(ptr)
+}
+
+pub fn main() -> i32 {
+    let a = Choice.first;
+    let b = Choice.second(123i32);
+    let c = Choice.third(1u8, 0u32);
+    let x = meta.enum_variant_index(a.ref);
+    let y = tag(b.ref);
+    let z = tag(c.ref);
+    if x == 0usize and y == 1usize and z == 2usize { 42i32 } else { 1i32 }
+}

@@ -12,6 +12,14 @@ use luna_pool.{NicheKind, RawTermTag, TermId}
 use std.prelude.*;
 use types.LlvmTypeKind;
 
+fn discriminant_bits(domain: u32) -> u32 {
+    when {
+        domain <= 256u32 => 8u32,
+        domain <= 65536u32 => 16u32,
+        else => 32u32,
+    }
+}
+
 impl:tagged Writer {
     fn option_helper(*self, child: TermId, observed: ?Operand) -> !LlvmBackendErr Operand {
         let m = self.frame.module.*;
@@ -101,6 +109,25 @@ impl:tagged Writer {
         (self.ir.take(v, offset * 8u32, m.kind(inner)!)!, inner)
     }
 
+    -- Read only the discriminant. An inactive payload may contain
+    -- uninitialized storage and an enum can be larger than an integer.
+    fn variant_tag_at(*self, address: Operand, owner: TermId) -> !LlvmBackendErr Operand {
+        let decl = self.frame.module.*.nominal(owner).ok_or(LlvmBackendErr.VerificationFailed)!;
+        return error LlvmBackendErr.VerificationFailed while decl.kind != .enumeration
+            or decl.fields.len == 0u32
+            or kind_of(address) != .pointer;
+        self.ir.load(.integer(discriminant_bits(decl.fields.len)), addr_of(address))
+    }
+
+    fn variant_index(*self, id: IirInstId, source: IirInstId) -> !LlvmBackendErr Operand {
+        let pointer = self.frame.core(source)!;
+        let pool = self.frame.module.*.pool.*;
+        return error LlvmBackendErr.VerificationFailed while pool.tag_of(pointer) != RawTermTag.pointer;
+        let owner = TermId.from_raw(pool.data_of(pointer)).ok_or(LlvmBackendErr.VerificationFailed)!;
+        let tag = self.variant_tag_at(self.visit(source)!, owner)!;
+        self.ir.cast(tag, self.frame.kind(id)!, false, false)
+    }
+
     fn tag_value(*self, input: Operand, core: TermId, domain: u32) -> !LlvmBackendErr Operand {
         let m = self.frame.module.*;
         let tag = m.pool.*.tag_of(core);
@@ -141,12 +168,7 @@ impl:tagged Writer {
         if kind_of(input) matches .integer(_) {
             return input;
         }
-        let width = when {
-            domain <= 256u32 => 8u32,
-            domain <= 65536u32 => 16u32,
-            else => 32u32,
-        }
-        self.ir.take(input, 0u32, .integer(width))
+        self.ir.take(input, 0u32, .integer(discriminant_bits(domain)))
     }
 
     fn projected(

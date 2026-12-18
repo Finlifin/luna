@@ -479,6 +479,8 @@ impl Builder {
                 self.append(right)!;
             },
 
+            .reflection(.query { op: .reflect_unary, selector, operand })
+                if selector == RawOp.ENUM_VARIANT_INDEX_PTR => self.append(operand)!,
             .reflection(.projection { op, subject, variant, field })
                 if op == RawOp.enum_variant_field_ptr => {
                 self.append(subject)!;

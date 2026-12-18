@@ -1,5 +1,5 @@
 {-
-    `luna_iir.unit` — 具体、非 SSA 扁平 SoA `IirUnit`（83 `IirOp`）、ABI 属性与 `StableVariantPatternView`。
+    `luna_iir.unit` — 具体、非 SSA 扁平 SoA `IirUnit`（84 `IirOp`）、ABI 属性与 `StableVariantPatternView`。
 
     核心不变量（对齐 `docs/compilation/iir-and-codegen.md` 与 `AGENTS.md` §5）：
     - `IirUnit` 不预设 SSA，保留结构化循环、闭包、模式匹配计划与效应处理；
@@ -166,6 +166,7 @@ pub enum RawIirOp {
     ptr_elem = 80,
     union_init = 81,
     effect_using = 82,
+    enum_variant_index = 83,
 }
 
 impl Clone for RawIirOp {
@@ -272,6 +273,7 @@ impl RawIirOp {
             .bit_write_ptr => "bit_write_ptr",
 
             .address_of => "address_of",
+            .enum_variant_index => "enum_variant_index",
             .read_ptr => "read_ptr",
             .write_ptr => "write_ptr",
             .ptr_field => "ptr_field",
@@ -364,6 +366,7 @@ impl RawIirOp {
             or .bit_update
             or .bit_write_ptr
             or .address_of
+            or .enum_variant_index
             or .read_ptr
             or .write_ptr
             or .ptr_field

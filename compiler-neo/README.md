@@ -27,7 +27,7 @@ Layer 2 — FCU 终态中端（零 nir::Package，对齐 docs/compilation/fcu-ar
 
 Layer 3 — 验证、高阶 IIR 与严格隔离后端
   verify (luna_verify)         -> base, pool, body_ir, fcu, resolution (5 子验证器 + 私有局部 Tarjan SCC)
-  iir (luna_iir)               -> base, pool, body_ir, fcu, resolution, verify (MonoKey/PhysicalKey + 83-Op IirUnit + 独立 IIR 优化 + CodegenBackend)
+  iir (luna_iir)               -> base, pool, body_ir, fcu, resolution, verify (MonoKey/PhysicalKey + 84-Op IirUnit + 独立 IIR 优化 + CodegenBackend)
   backend_llvm (luna_backend_llvm) -> base, pool, iir, llvm_kit (全仓唯一依赖 llvm_kit 的薄适配层)
 
 Layer 4 — 统一请求引擎与单二进制入口

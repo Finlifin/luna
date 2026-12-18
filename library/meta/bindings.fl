@@ -481,11 +481,11 @@ pub pure comptime fn comptime_construct_struct(comptime S: Type, fields: F) -> S
     .construct_struct'builtin(S, fields)
 }
 
-pub pure fn enum_variant_index(ptr: *E) -> usize where E: Type {
+pub fn enum_variant_index(ptr: *E) -> usize where E: Type {
     .enum_variant_index'builtin(ptr)
 }
 
-pub pure fn enum_variant_field_ptr(comptime E: Type, ptr: *E, comptime v: usize, comptime f: usize) -> &ptr ?*VariantFieldType(E, v, f) {
+pub fn enum_variant_field_ptr(comptime E: Type, ptr: *E, comptime v: usize, comptime f: usize) -> &ptr ?*VariantFieldType(E, v, f) {
     .enum_variant_field_ptr'builtin(E, ptr, v, f)
 }
 

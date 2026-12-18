@@ -206,6 +206,8 @@ impl Lower {
             .arithmetic(a) => self.arithmetic(frame, a),
             .aggregate(agg) => self.aggregate(frame, agg),
             .memory(mem) => self.memory(frame, mem),
+            .reflection(.query { op: .reflect_unary, selector, operand })
+                if selector == RawOp.ENUM_VARIANT_INDEX_PTR => self.variant_index(frame, operand),
             .reflection(.binary { op, left, right })
                 if op == RawOp.field_ptr => self.reflected_pointer(frame, left, right, null),
             .reflection(.projection { op, subject, variant, field })

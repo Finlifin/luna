@@ -126,6 +126,7 @@ fn origin_required(op: RawIirOp) -> bool {
         or .bit_assign
         or .bit_update
         or .bit_write_ptr
+        or .enum_variant_index
         or .read_ptr
         or .write_ptr
         or .error_wrap
@@ -322,6 +323,15 @@ fn check_instructions(
         return error IirVerifyErr.MalformedInstruction while view matches .invalid;
         let tag = pool.tag_of(ty);
         view match {
+            .enum_variant_index(pointer) => {
+                let ptr = unit.ty_of(pointer).ok_or(IirVerifyErr.MalformedTypeRef)!.term();
+                return error IirVerifyErr.MalformedTypeRef while ty != TermId.ty_usize
+                    or env != RuntimeEnvId.empty
+                    or pool.tag_of(ptr) != RawTermTag.pointer;
+                let owner = TermId.from_raw(pool.data_of(ptr)).ok_or(IirVerifyErr.MalformedTypeRef)!;
+                return error IirVerifyErr.MalformedTypeRef while not (pool.tag_of(owner)
+                    matches .nominal or .nominal_nullary);
+            },
             .local(slot) => {
                 return error IirVerifyErr.InvalidLocal while slot.index() >= unit.locals.len();
                 return error IirVerifyErr.MalformedTypeRef while unit.locals.get(slot.index())

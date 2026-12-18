@@ -69,6 +69,25 @@ impl:projections Lower {
         error IirVerifyErr.InvalidControlTarget
     }
 
+    fn variant_index(*self, frame: Frame, pointer: ExprId) -> !IirVerifyErr IirInstId {
+        let fc = self.fc.*;
+        let base = self.visit(pointer)!;
+        let ptr = self.out.*.ty_of(base).ok_or(IirVerifyErr.MalformedTypeRef)!.term();
+        return error IirVerifyErr.MalformedTypeRef while fc.pool.tag_of(ptr) != RawTermTag.pointer
+            or frame.ty.term() != TermId.ty_usize;
+        let owner = TermId.from_raw(fc.pool.data_of(ptr)).ok_or(IirVerifyErr.MalformedTypeRef)!;
+        let decl = luna_resolution.nominal_head(fc, owner).ok_or(IirVerifyErr.MalformedTypeRef)!;
+        let meta = fc.metadata(decl)! {
+            _ => return error IirVerifyErr.MalformedTypeRef,
+        }
+        return error IirVerifyErr.MalformedTypeRef while meta.kind != .enumeration
+            or meta.fields.len == 0u32;
+        self.out.*.nominals.push(owner);
+        var p = Packet.new();
+        p.push(base);
+        self.emit(frame, RawIirOp.enum_variant_index, p.ref)
+    }
+
     fn reflected_pointer(
         *self,
         frame: Frame,
