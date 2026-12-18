@@ -41,6 +41,7 @@ enum MoveKind {
     uninitialized,
     loop_move,
     partial_move,
+    callback_consumption,
 }
 
 derive Clone, Copy, Eq, Debug for MoveKind;

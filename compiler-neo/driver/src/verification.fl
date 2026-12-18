@@ -80,6 +80,7 @@ fn certify(
     inputs: Slice<UnitInput>,
     batch: Slice<Pending>,
     private_group: bool,
+    checks: ?*luna_verify.CallbackChecks,
 ) -> #emit_diag !QueryErr Vec<VerifyOutput<>> where quote fc: *Fcu {
     var guards = Vec<BodyRead>.new();
     for i in 0usize..batch.len() {
@@ -97,7 +98,8 @@ fn certify(
     var overlay = luna_elab.protocol_overlay<fc>(inputs[batch[0usize].source.*].*);
     let hir = inputs[batch[0usize].source.*].*.hir;
     if private_group {
-        let checked = luna_verify.verify_group(pt, bodies.as_slice(), overlay.ref, .hir = hir)#;
+        let checked =
+            luna_verify.verify_group(pt, bodies.as_slice(), overlay.ref, .hir = hir, .checks = checks)#;
 
         return checked! {
             _ => return error QueryErr.Failed,
@@ -128,8 +130,9 @@ fn provide(
     inputs: Slice<UnitInput>,
     batch: Slice<Pending>,
     private_group: bool,
+    checks: ?*luna_verify.CallbackChecks,
 ) -> !QueryErr UnitResult where quote fc: *Fcu {
-    let candidate = certify(pt, inputs, batch, private_group)# {
+    let candidate = certify(pt, inputs, batch, private_group, checks)# {
         emit_diag(d) => fc.report(d),
     }
     let results = candidate!;
@@ -155,10 +158,11 @@ fn publish(
     batch: Slice<Pending>,
     private_group: bool,
     discard: bool,
+    .checks: ?*luna_verify.CallbackChecks = null,
 ) -> !DriverErr void where quote fc: *Fcu {
     let first = batch[0usize].decl.*;
     let leader = AnalUnit.of(.fn_verify, first.raw_u32());
-    let _ = pt.ensure_unit(leader, |worker, key| provide(worker, inputs, batch, private_group))! {
+    let _ = pt.ensure_unit(leader, |worker, key| provide(worker, inputs, batch, private_group, checks))! {
         _ => return error DriverErr.CompilationFailed,
     }
 

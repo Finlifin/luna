@@ -1,4 +1,5 @@
 {- Frozen BodyIr verification and pure accessors to persisted verification plans. -}
+pub use callbacks.CallbackChecks;
 pub use cfg.{Cfg, Edge, EdgeKind, Region, build_cfg}
 pub use passes.{
     CleanupKind,

@@ -627,3 +627,145 @@ test splice_reports_the_generator_failure_once_at_the_use_site {
     std.panic.assert(d.message.as_str().contains("division by zero"));
     std.panic.assert_eq(d.primary.start.*.as(u64), source.find("~<").unwrap());
 }
+
+test private_callback_uses_require_preserved_captures_only_after_reuse {
+    let defs =
+        "struct Ticket { number:u32, } fn finish(t:Ticket) -> u32 { t.number } "
+        "fn twice(f:%c fn() -> u32) -> u32 where c:Type.vars.Closure { f() + f() } ";
+    let rejected = std.fmt.format("{}pub fn run(t:Ticket) -> u32 {{ twice(|| finish(t)) }}", defs);
+    let accepted = std.fmt.format("{}pub fn run(t:Ticket) -> u32 {{ twice(|| t.number) }}", defs);
+    repair(7402u16, rejected.as_str(), accepted.as_str());
+
+    let unknown =
+        std
+            .fmt
+            .format("{}pub fn run(f:%c fn() -> u32) -> u32 where c:Type.vars.Closure {{ twice(f) }}", defs);
+    repair(
+        7402u16,
+        unknown.as_str(),
+        "struct Ticket { number:u32, } fn finish(t:Ticket) -> u32 { t.number } "
+        "fn once(f:%c fn() -> u32) -> u32 where c:Type.vars.Closure { f() } "
+        "pub fn run(t:Ticket) -> u32 { once(|| finish(t)) }",
+    );
+
+    let erased = std.fmt.format("{}pub fn run() -> u32 {{ let g = twice; 7u32 }}", defs);
+    let alias = std.fmt.format("{}pub fn run(t:Ticket) -> u32 {{ let g = || t.number; twice(g) }}", defs);
+    repair(7402u16, erased.as_str(), alias.as_str());
+}
+
+test private_callback_obligations_reach_the_caller_across_a_cycle {
+    let defs =
+        "struct Ticket { number:u32, } fn finish(t:Ticket) -> u32 { t.number } "
+        "fn first(f:%c fn() -> u32,n:u32) -> u32 where c:Type.vars.Closure { "
+        "if n == 0u32 { f() + f() } else { second(f,n - 1u32) } } "
+        "fn second(h:%d fn() -> u32,n:u32) -> u32 where d:Type.vars.Closure { first(h,n) } ";
+    let rejected = std.fmt.format("{}pub fn run(t:Ticket) -> u32 {{ second(|| finish(t),2u32) }}", defs);
+    let accepted = std.fmt.format("{}pub fn run(t:Ticket) -> u32 {{ second(|| t.number,2u32) }}", defs);
+    repair(7402u16, rejected.as_str(), accepted.as_str());
+}
+
+test private_callback_loop_requires_each_exit_to_preserve_the_capture {
+    let defs =
+        "struct Ticket { number:u32, } fn finish(t:Ticket) -> u32 { t.number } "
+        "fn repeat(f:%c fn() -> u32,n:u32) -> u32 where c:Type.vars.Closure { "
+        "var m = n; var total = 0u32; while m > 0u32 { total += f(); m -= 1u32; } total } ";
+    let rejected =
+        std
+            .fmt
+            .format(
+                "{}pub fn run(t:Ticket,b:bool) -> u32 {{ repeat(|| if b {{ finish(t) }} "
+                "else {{ t.number }}, 2u32) }}",
+                defs,
+            );
+    let accepted = std.fmt.format("{}pub fn run(t:Ticket) -> u32 {{ repeat(|| t.number,2u32) }}", defs);
+    repair(7402u16, rejected.as_str(), accepted.as_str());
+}
+
+test private_callback_preserving_a_call_does_not_preserve_a_transfer {
+    let defs =
+        "struct Ticket { number:u32, } fn consume(f:%c fn() -> u32) -> u32 "
+        "where c:Type.vars.Closure { f() } "
+        "fn forward(f:%c fn() -> u32) -> u32 where c:Type.vars.Closure ";
+    let caller = "pub fn run(t:Ticket) -> u32 { forward(|| t.number) }";
+    let rejected = std.fmt.format("{}{{ f() + consume(f) + f() }} {}", defs, caller);
+    let accepted = std.fmt.format("{}{{ f() + consume(f) }} {}", defs, caller);
+    repair(7401u16, rejected.as_str(), accepted.as_str());
+}
+
+fn callback_modules(first: str, second: str) {
+    let root = std.fmt.format("/tmp/luna-callback-{}-{}", std.process.id(), first);
+    let src = std.fmt.format("{}/src", root.as_str());
+    let manifest = std.fmt.format("{}/package.fl", root.as_str());
+    let entry = std.fmt.format("{}/lib.fl", src.as_str());
+    let provider = std.fmt.format("{}/{}.fl", src.as_str(), first);
+    let consumer = std.fmt.format("{}/{}.fl", src.as_str(), second);
+    std.fs.create_dir_all(src.as_str()).unwrap();
+    std
+        .fs
+        .write_str(
+            manifest.as_str(),
+            "pub const PACKAGE = {name:\"calls\",version:\"1.0.0\",entry:\"src/lib.fl\"}",
+        )
+        .unwrap();
+    std.fs.write_str(entry.as_str(), "mod a; mod z;").unwrap();
+    let header =
+        std
+            .fmt
+            .format(
+                "use .{}.invoke; struct Ticket {{ number:u32, }} "
+                "fn finish(t:Ticket) -> u32 {{ t.number }} ",
+                first,
+            );
+    let once = "fn invoke(f:%c fn() -> u32) -> u32 where c:Type.vars.Closure { f() }";
+    let twice = "fn invoke(f:%c fn() -> u32) -> u32 where c:Type.vars.Closure { f() + f() }";
+    let consume = std.fmt.format("{}fn run(t:Ticket) -> u32 {{ invoke(|| finish(t)) }}", header.as_str());
+    let borrow = std.fmt.format("{}fn run(t:Ticket) -> u32 {{ invoke(|| t.number) }}", header.as_str());
+    let erased = std.fmt.format("{}fn run() -> u32 {{ let g = invoke; 7u32 }}", header.as_str());
+    std.fs.write_str(provider.as_str(), once).unwrap();
+    std.fs.write_str(consumer.as_str(), consume.as_str()).unwrap();
+    let req = requests.SemanticRequest { path: root.as_str() }
+    var compiler = DriverEngine<>.new(SessionOptions.default_options());
+    std.panic.assert_eq(compiler.execute_semantic(.check_cmd, req).unwrap().exit_code, 0i32);
+
+    -- The declaration is unchanged. Only its body starts requiring
+    -- retention. An old consumer certificate cannot answer this edit.
+    std.fs.write_str(provider.as_str(), twice).unwrap();
+    let bad = compiler.execute_semantic(.check_cmd, req).unwrap();
+    std.panic.assert_eq(bad.exit_code, 1i32);
+    std.panic.assert_eq(bad.diagnostics[0usize].code.number.*, 7402u16);
+    std.fs.write_str(consumer.as_str(), borrow.as_str()).unwrap();
+    std.panic.assert_eq(compiler.execute_semantic(.check_cmd, req).unwrap().exit_code, 0i32);
+    std.fs.write_str(consumer.as_str(), erased.as_str()).unwrap();
+    let lost = compiler.execute_semantic(.check_cmd, req).unwrap();
+    std.panic.assert_eq(lost.exit_code, 1i32);
+    std.panic.assert_eq(lost.diagnostics[0usize].code.number.*, 7402u16);
+
+    let qualified =
+        std
+            .fmt
+            .format(
+                "use .{}; struct Ticket {{ number:u32, }} fn finish(t:Ticket) -> u32 {{ t.number }} "
+                "fn run(t:Ticket) -> u32 {{ {}.invoke(|| finish(t)) }}",
+                first,
+                first,
+            );
+    std.fs.write_str(provider.as_str(), once).unwrap();
+    std.fs.write_str(consumer.as_str(), qualified.as_str()).unwrap();
+    std.panic.assert_eq(compiler.execute_semantic(.check_cmd, req).unwrap().exit_code, 0i32);
+    std.fs.write_str(provider.as_str(), twice).unwrap();
+    let changed = compiler.execute_semantic(.check_cmd, req).unwrap();
+    std.panic.assert_eq(changed.exit_code, 1i32);
+    std.panic.assert_eq(changed.diagnostics[0usize].code.number.*, 7402u16);
+
+    std.fs.remove_file(consumer.as_str()).unwrap();
+    std.fs.remove_file(provider.as_str()).unwrap();
+    std.fs.remove_file(entry.as_str()).unwrap();
+    std.fs.remove_file(manifest.as_str()).unwrap();
+    std.fs.remove_dir(src.as_str()).unwrap();
+    std.fs.remove_dir(root.as_str()).unwrap();
+}
+
+test private_callback_checks_do_not_depend_on_module_order_or_previous_success {
+    callback_modules("a", "z");
+    callback_modules("z", "a");
+}

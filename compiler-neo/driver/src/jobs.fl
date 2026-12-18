@@ -242,6 +242,7 @@ fn analyze(
     let public_jobs = interfaces.as_slice();
     var start = 0usize;
 
+    var checks = luna_verify.CallbackChecks.new();
     var unavailable = Vec<usize>.new();
     while start < local.len() {
         let module = local[start].module.*;
@@ -261,7 +262,7 @@ fn analyze(
             }
         }
         if complete {
-            verification.publish(pt.ref, inputs, batch, true, discard)! {
+            verification.publish(pt.ref, inputs, batch, true, discard, .checks = checks.ref)! {
                 .CompilationFailed => complete = false,
                 err => return error err,
             }
@@ -270,6 +271,21 @@ fn analyze(
             unavailable.push(module);
         }
         start = end;
+    }
+
+    -- No public consumer may use a private batch until its calls
+    -- to other modules have discharged all latent conditions.
+    if unavailable.is_empty() {
+        var diagnostics = Vec<luna_base.CompilerDiag<>>.new();
+        let checked = checks.finish(fc)# {
+            emit_diag(d) => frontend.record(diagnostics.ref, d),
+        }
+        while diagnostics.pop() is d? do {
+            fc.report(d);
+        }
+        checked! {
+            _ => return error DriverErr.CompilationFailed,
+        }
     }
 
     -- Interface calls depend only on the registered contracts. Failure of

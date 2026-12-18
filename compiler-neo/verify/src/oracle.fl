@@ -66,6 +66,7 @@ struct Draft {
     facts: Vec<Fact> = Vec<Fact>.new(),
     default_bound: bool = false,
     parametric_returns: bool = false,
+    required_callbacks: Vec<u32> = Vec<u32>.new(),
 }
 
 impl Draft {
@@ -75,6 +76,11 @@ impl Draft {
         let old = self.behavior.*;
         self.behavior.absorb(next.behavior.*);
         var changed = old != self.behavior.*;
+        for i in 0usize..next.required_callbacks.len() {
+            if callbacks.add(self.required_callbacks, next.required_callbacks.get(i).unwrap()) {
+                changed = true;
+            }
+        }
         for i in 0usize..next.facts.len() {
             let item = next.facts.get(i).unwrap();
             continue while item.permits(self.facts.as_slice());

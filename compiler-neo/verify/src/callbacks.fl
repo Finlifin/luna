@@ -1,0 +1,255 @@
+{-
+    A repeated invocation needs evidence about the exact callable value.
+    The low four parameter bits encode ordinary memory access. This
+    additional precondition belongs to a private verification summary,
+    never to the closure's type or to the global resource solver.
+-}
+use calls.Call;
+use cfg.Cfg;
+use luna_base.{CompilerDiag, DeclId, DiagSpan, diag_codes, emit_diag}
+use luna_body_ir.{BodyExprView, BodyIr, ExprId, LocalIdx}
+use luna_fcu.Fcu;
+use luna_pool.{RawTermTag, TermId}
+use oracle.Oracle;
+use passes.{OwnershipIssue, VerifyErr}
+use places.Place;
+use std.prelude.*;
+
+const PRESERVE_ENV: u32 = 16u32;
+
+struct Evidence {
+    parameters: Vec<u32> = Vec<u32>.new(),
+    literals: Vec<ExprId> = Vec<ExprId>.new(),
+    bindings: Vec<LocalIdx> = Vec<LocalIdx>.new(),
+}
+
+fn add(out: *Vec<u32>, ordinal: u32) -> bool {
+    return false while out.as_slice().contains(ordinal.ref);
+    out.push(ordinal);
+    true
+}
+
+-- An unbound local, a concrete closure environment and a mutable
+-- parameter can each denote different values on different paths.
+fn formal(fc: *Fcu<>, body: *BodyIr<>, local: LocalIdx) -> !VerifyErr ?u32 {
+    let slot = body.locals_slice()[local.index()].*;
+    return null while not slot.is_param or slot.is_env_param or slot.is_mutable or slot.is_comptime;
+    let core = slot.ty.core;
+    return null while fc.pool.tag_of(core) != RawTermTag.contextual_closure;
+    let raw = fc.pool.extra_word(core, 0usize).ok_or(VerifyErr.CfgMalformed)!;
+    let context = TermId.from_raw(raw).ok_or(VerifyErr.CfgMalformed)!;
+    return null while not (fc.pool.tag_of(context) matches .bound or .bound_large or .rigid_value);
+    let path = Place.local(body, local)!;
+    path.ordinal
+}
+
+fn demands(fc: *Fcu<>, target: DeclId, oracle: *Oracle) -> !VerifyErr Vec<u32> {
+    var out = Vec<u32>.new();
+    if oracle.indices.get(target) is index? do {
+        let draft = oracle.table.get_ref(index).ok_or(VerifyErr.CfgMalformed)!;
+        out.extend_from_slice(draft.required_callbacks.as_slice());
+        return out;
+    }
+
+    -- A public declaration only exposes its declared signature.
+    return out while contracts.boundary(fc, target);
+    published(fc, target)
+}
+
+fn published(fc: *Fcu<>, target: DeclId) -> !VerifyErr Vec<u32> {
+    var out = Vec<u32>.new();
+    let cert = fc.certificate(target)! {
+        _ => return error VerifyErr.CfgMalformed,
+    }
+    let value? = cert else {
+        -- A declaration without an implementation has no inferred
+        -- condition. Missing evidence for a body must not grant one.
+        return error VerifyErr.CfgMalformed while defined(fc, target);
+        return out;
+    }
+    let words = value.summary.words(value.words.as_slice(), 2usize).ok_or(VerifyErr.CfgMalformed)!;
+    for i in 0usize..words.len() {
+        if builtin.math.bit_and(words[i].*, PRESERVE_ENV) != 0u32 {
+            out.push(i.as(u32));
+        }
+    }
+    out
+}
+
+fn defined(fc: *Fcu<>, target: DeclId) -> bool {
+    let source? = fc.decls.source(target) else { return false; }
+    source.owner.item_tag == .fn_def and source.owner.body.is_some()
+}
+
+struct Deferred {
+    target: DeclId,
+    ordinal: u32,
+    span: ?DiagSpan,
+}
+
+derive Clone, Copy for Deferred;
+
+-- A package-visible function can be used before or after its module's
+-- local verification group. Keep only target parameter evidence, never
+-- a BodyIr borrow. The driver checks these after every group has sealed.
+pub struct CallbackChecks {
+    waiting: Vec<Deferred> = Vec<Deferred>.new(),
+}
+
+impl CallbackChecks {
+    pub fn new() -> Self = Self {}
+
+    pub fn finish(*self, fc: *Fcu<>) -> #emit_diag !VerifyErr void {
+        var failed = false;
+        for i in 0usize..self.waiting.len() {
+            let item = self.waiting.get(i).unwrap();
+            let needed = published(fc, item.target)!;
+            continue while not needed.as_slice().contains(item.ordinal.ref);
+            let span? = item.span else { continue; }
+            let d =
+                CompilerDiag<>
+                    .new(
+                        diag_codes.E7402,
+                        .error_sev,
+                        span,
+                        "cannot prove callback environment retention across this module boundary",
+                    );
+            emit_diag(d)#;
+            failed = true;
+        }
+        return error VerifyErr.CfgMalformed while failed;
+    }
+}
+
+fn defer_use(
+    fc: *Fcu<>,
+    body: *BodyIr<>,
+    site: ExprId,
+    target: DeclId,
+    call: ?Call,
+    evidence: *Evidence,
+    oracle: *Oracle,
+    checks: ?*CallbackChecks,
+) -> !VerifyErr bool {
+    return false while oracle.indices.get(target).is_some() or contracts.boundary(fc, target);
+    let a = fc.decls.metadata(body.owner.*).ok_or(VerifyErr.CfgMalformed)!;
+    let b = fc.decls.metadata(target).ok_or(VerifyErr.CfgMalformed)!;
+    return false while a.module == b.module or not defined(fc, target);
+
+    -- Cross-module callers cannot infer a new precondition from a
+    -- different SCC. Their concrete evidence matters only once.
+    return true while not oracle.final_round.*;
+    let source = fc.decls.source(body.owner.*).ok_or(VerifyErr.CfgMalformed)!;
+    let ctx = verify_diagnostics.Context { fc: fc, body: body, source: source, hir: null, sig: null }
+    let sig = signatures.Signature.declared(fc, target)!;
+    let fun = sig.function.ok_or(VerifyErr.CfgMalformed)!;
+    let count = fc.pool.extra_word(fun, 1usize).ok_or(VerifyErr.CfgMalformed)!.as(usize);
+    for i in 0usize..count {
+        let input = signatures.term(fc.pool, fun, i + 2usize)!;
+        continue while fc.pool.tag_of(input) != RawTermTag.contextual_closure;
+
+        -- A public caller consults the sealed parameter word only
+        -- for a signature that can carry a retention precondition.
+        let sink? = checks else { return false; }
+        var at = site;
+        var checked = false;
+        if call is direct? do {
+            at = direct.argument(body, i)!;
+            checked = proven(body, at, evidence);
+        }
+        sink
+            .waiting
+            .push(
+                Deferred {
+                    target: target,
+                    ordinal: i.as(u32),
+                    span: if checked { null } else { ctx.span(at) },
+                },
+            );
+    }
+    true
+}
+
+fn proven(body: *BodyIr<>, actual: ExprId, evidence: *Evidence) -> bool {
+    let view = BodyExprView<.body = body> { id: actual }
+    view match {
+        .constant(.function(_)) => true,
+        .local_read(local) => evidence.bindings.as_slice().contains(local.ref),
+        _ => evidence.literals.as_slice().contains(actual.ref),
+    }
+}
+
+fn unavailable(id: ExprId, local: ?LocalIdx) -> VerifyErr =
+    VerifyErr.UseAfterMove(OwnershipIssue { id: id, local: local, kind: .callback_consumption });
+
+fn require_value(
+    fc: *Fcu<>,
+    body: *BodyIr<>,
+    actual: ExprId,
+    evidence: *Evidence,
+    forward: bool,
+    out: *Vec<u32>,
+) -> !VerifyErr void {
+    return while proven(body, actual, evidence);
+    let view = BodyExprView<.body = body> { id: actual }
+    let .local_read(local) = view else { return error unavailable(actual, null); }
+    if forward {
+        if (formal(fc, body, local)!) is index? do {
+            let _ = add(out, index);
+            return;
+        }
+    }
+    error unavailable(actual, local)
+}
+
+fn check(
+    fc: *Fcu<>,
+    body: *BodyIr<>,
+    graph: *Cfg,
+    evidence: *Evidence,
+    oracle: *Oracle,
+    checks: ?*CallbackChecks,
+) -> !VerifyErr Vec<u32> {
+    var out = Vec<u32>.new();
+    out.extend_from_slice(evidence.parameters.as_slice());
+    let owner = body.owner.*;
+    let private_group = oracle.indices.get(owner).is_some();
+
+    for i in 0usize..body.expr_count() {
+        let id = ExprId.new(i.as(u32)).unwrap();
+        continue while not graph.reachable_including_closures(id);
+
+        -- Taking the address of a constrained function would erase the
+        -- precondition. Only a direct invocation can discharge it here.
+        if oracle.final_round.* {
+            if calls.target(body, id) is decl? do {
+                if graph.parent(id) is parent? do {
+                    if (Call.read(body, parent)!) is site? do {
+                        continue while site.function == id and site.callee == decl;
+                    }
+                }
+                continue while defer_use(fc, body, id, decl, null, evidence, oracle, checks)!;
+                let needed = demands(fc, decl, oracle)!;
+                return error unavailable(id, null) while not needed.is_empty();
+            }
+        }
+
+        let call? = Call.read(body, id)! else { continue; }
+        let target? = call.callee else { continue; }
+        continue while defer_use(fc, body, id, target, call, evidence, oracle, checks)!;
+        let needed = demands(fc, target, oracle)!;
+        for j in 0usize..needed.len() {
+            let index = needed.get(j).unwrap().as(usize);
+            let actual = call.argument(body, index)!;
+            require_value(
+                fc,
+                body,
+                actual,
+                evidence,
+                private_group and graph.reachable(id) and oracle.indices.get(target).is_some(),
+                out.ref,
+            )!;
+        }
+    }
+    out
+}

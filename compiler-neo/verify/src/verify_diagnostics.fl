@@ -360,6 +360,13 @@ fn ownership(ctx: Context, e: VerifyErr, issue: OwnershipIssue) -> CompilerDiag<
                         "end the borrow's scope before transferring ownership",
                     ),
 
+                .callback_consumption =>
+                    (
+                        diag_codes.E7402,
+                        "cannot prove callback environment retention for",
+                        "pass a callback that leaves its captures live after every call",
+                    ),
+
                 .double_move =>
                     (
                         diag_codes.E7402,

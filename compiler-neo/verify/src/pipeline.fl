@@ -4,7 +4,7 @@
     purity verification on that evidence. Publication is a separate
     commit by the FCU owner after the entire group succeeds.
 -}
-use affine_cleanup.{CleanupPlan, verify_affine_cleanup}
+use affine_cleanup.CleanupPlan;
 use cfg.{Cfg, build_cfg}
 use contracts.boundary;
 use luna_base.{DeclId, ExtraSlice, emit_diag}
@@ -36,19 +36,21 @@ struct LocalEvidence {
 struct Certified {
     certification: Certification,
     memory: MemoryEffects,
+    required_callbacks: Vec<u32>,
 }
 
 fn prepare(
     pt: *PerThread<fc>,
     body: *BodyIr<>,
     overlay: *ImplOverlay<>,
+    .private_group: bool = false,
 ) -> !VerifyErr LocalEvidence where quote fc: *Fcu {
     let sig = Signature.read(fc, body.owner.*)!;
     let graph = build_cfg(body)!;
     purity_stack.safety(fc, body, graph.ref, sig.ref)!;
     let scalar = verify_scalar_flow(fc.pool, body, graph.ref)!;
     let text = verify_text_regions(fc.pool, body, graph.ref)!;
-    let cleanup = verify_affine_cleanup(pt, body, graph.ref, overlay)!;
+    let cleanup = affine_cleanup.check_locals(pt, body, graph.ref, overlay, private_group)!;
     LocalEvidence { cfg: graph, scalar: scalar, text: text, cleanup: cleanup, sig: sig }
 }
 
@@ -58,7 +60,9 @@ fn solve(
     proof: *LocalEvidence,
     oracle: *Oracle,
     cyclic: bool,
+    .checks: ?*callbacks.CallbackChecks = null,
 ) -> !VerifyErr Certified {
+    let required = callbacks.check(fc, body, proof.cfg, proof.cleanup.callback_evidence, oracle, checks)!;
     let memory =
         analyze(
             fc,
@@ -76,7 +80,7 @@ fn solve(
     flags.needs_drop_glue = not proof.cleanup.sites.is_empty();
     flags.has_drop_across_unwind = proof.cleanup.has_drop_across_unwind.*;
     cert.flags = flags;
-    Certified { certification: cert, memory: memory }
+    Certified { certification: cert, memory: memory, required_callbacks: required }
 }
 
 fn append_words(words: *Vec<u32>, data: Slice<u32>) -> !VerifyErr ExtraSlice {
@@ -162,7 +166,12 @@ fn publish(
     header.footprint = encoded_facts(words.ref, facts, false)!;
     header.reachability = encoded_facts(words.ref, facts, true)!;
 
-    let parameters = params(body, facts, f.has_dynamic_call or f.conservative_fallback);
+    var parameters = params(body, facts, f.has_dynamic_call or f.conservative_fallback);
+    for i in 0usize..result.required_callbacks.len() {
+        let ordinal = result.required_callbacks.get(i).unwrap().as(usize);
+        let bits = parameters.get(ordinal).ok_or(VerifyErr.CfgMalformed)!;
+        parameters.set(ordinal, builtin.math.bit_or(bits, callbacks.PRESERVE_ENV));
+    }
     header.param_contracts = append_words(words.ref, parameters.as_slice())!;
     var sites = Vec<CleanupSite>.new();
     let start = words.len();
@@ -242,7 +251,14 @@ fn round(
         let behavior = Behavior { purity: c.purity_tag(), flags: c.flags, stack: c.bounded_stack_bytes }
         let memory = result.memory;
         let resources = memory.resources;
-        next.push(Draft { behavior: behavior, facts: resources.facts });
+        next
+            .push(
+                Draft {
+                    behavior: behavior,
+                    facts: resources.facts,
+                    required_callbacks: result.required_callbacks,
+                },
+            );
     }
     var changed = false;
     for i in 0usize..component.members.len() {
@@ -273,12 +289,13 @@ pub fn verify_group(
     bodies: Slice<*BodyIr<>>,
     overlay: *ImplOverlay<>,
     .hir: ?*FileHir<> = null,
+    .checks: ?*callbacks.CallbackChecks = null,
 ) -> #emit_diag !VerifyErr Vec<VerifyOutput<>> where quote fc: *Fcu {
     var proofs = Vec<LocalEvidence>.new();
     var recursive = Vec<bool>.new();
     for i in 0usize..bodies.len() {
         let body = bodies[i].*;
-        let evidence = prepare(pt, body, overlay)! {
+        let evidence = prepare(pt, body, overlay, .private_group = true)! {
             e => return error diagnostic(fc, body, e, hir)#,
         }
 
@@ -320,7 +337,7 @@ pub fn verify_group(
     for i in 0usize..bodies.len() {
         let body = bodies[i].*;
         let proof = proofs.get_ref(i).unwrap();
-        let solved = solve(fc, body, proof, oracle.ref, recursive.get(i).unwrap())! {
+        let solved = solve(fc, body, proof, oracle.ref, recursive.get(i).unwrap(), .checks = checks)! {
             e => return error diagnostic(fc, body, e, hir, .sig = proof.sig)#,
         }
 

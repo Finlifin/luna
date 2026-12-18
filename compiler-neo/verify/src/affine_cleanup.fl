@@ -25,6 +25,7 @@ pub struct CleanupPlan {
     pub sites: Vec<CleanupSite> = Vec<CleanupSite>.new(),
     pub drop_glue_roots: Vec<TermId> = Vec<TermId>.new(),
     pub has_drop_across_unwind: bool = false,
+    callback_evidence: callbacks.Evidence = callbacks.Evidence {},
 }
 
 enum State {
@@ -395,7 +396,10 @@ impl Machine {
             }
 
             let left = self.plan.check(slot, id, event, before)!;
-            if slot.life.capture and slot.closes(id, event) {
+
+            -- An error return or abandoned continuation can leave
+            -- before a later reinitialization on the normal path.
+            if slot.life.capture and (slot.closes(id, event) or event.error_exit or event.barrier) {
                 if retained == State.unseen {
                     retained = left;
                 }
@@ -718,6 +722,16 @@ pub fn verify_affine_cleanup(
     graph: *Cfg,
     overlay: *ImplOverlay<>,
 ) -> !VerifyErr CleanupPlan where quote fc: *Fcu {
+    check_locals(pt, body, graph, overlay, false)
+}
+
+fn check_locals(
+    pt: *PerThread<fc>,
+    body: *BodyIr<>,
+    graph: *Cfg,
+    overlay: *ImplOverlay<>,
+    private_group: bool,
+) -> !VerifyErr CleanupPlan where quote fc: *Fcu {
     let n = body.expr_count();
     let locals = body.locals_slice();
     var evidence = Evidence {}
@@ -844,6 +858,14 @@ pub fn verify_affine_cleanup(
             let life = program.locals.get(i).unwrap();
             continue while meta.is_comptime or meta.is_env_param or life.observed or not life.active;
 
+            if not meta.is_mutable {
+                if life.literal is id? do {
+                    if m.plan.callback_evidence.literals.as_slice().contains(id.ref) {
+                        m.plan.callback_evidence.bindings.push(LocalIdx.new(i.as(u32)).unwrap());
+                    }
+                }
+            }
+
             let info = evidence.get(pt, overlay, meta.ty)!;
             let r = info.traits;
             continue while r.is_copy;
@@ -879,7 +901,7 @@ pub fn verify_affine_cleanup(
                             .MissingCleanup(OwnershipIssue { id: life.scope, local: local }),
                 }
 
-                let slot = Slot {
+                var slot = Slot {
                     local: local,
                     ty: part.ty,
                     life: life,
@@ -899,7 +921,35 @@ pub fn verify_affine_cleanup(
                 }
 
                 part.start = m.plan.sites.len();
-                let left = m.run(slot, graph, program.ref)!;
+                let roots = m.plan.drop_glue_roots.len();
+                let unwind = m.plan.has_drop_across_unwind;
+                let left = m.run(slot, graph, program.ref)! {
+                    .UseAfterMove(issue) => {
+                        -- Retry only an invocation of the original opaque
+                        -- formal. Moves and replacements still transfer it.
+                        let rejected = VerifyErr.UseAfterMove(issue);
+                        return error rejected while not private_group
+                            or not root
+                            or not contextual
+                            or region.closure.is_some()
+                            or slot.retained == State.live;
+                        let at? = issue.previous else { return error rejected; }
+                        let prior = program.events.get(at.index()).ok_or(VerifyErr.CfgMalformed)!;
+                        return error rejected while prior.local != local
+                            or prior.action != .invoke
+                            or prior.field.is_some();
+                        let ordinal? = callbacks.formal(fc, body, local)! else { return error rejected; }
+
+                        m.plan.sites.truncate(part.start);
+                        m.plan.drop_glue_roots.truncate(roots);
+                        m.plan.has_drop_across_unwind = unwind;
+                        slot.retained = State.live;
+                        let checked = m.run(slot, graph, program.ref)!;
+                        let _ = callbacks.add(m.plan.callback_evidence.parameters.ref, ordinal);
+                        checked
+                    },
+                    err => return error err,
+                }
                 if not slot.copy {
                     m.check_borrows(slot, body, graph, program.ref)!;
                 }
@@ -936,6 +986,17 @@ pub fn verify_affine_cleanup(
 
             if life.capture {
                 ownership.slots[context + life.capture_index].* = retained;
+            }
+        }
+
+        if region.closure is literal? do {
+            var intact = true;
+            let end = context + program.captures.len_usize() / 4usize;
+            for index in context..end {
+                intact = intact and ownership.slots.get(index) == State.live;
+            }
+            if intact {
+                m.plan.callback_evidence.literals.push(literal);
             }
         }
     }
