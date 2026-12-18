@@ -214,7 +214,7 @@ fn compile_resolved(
     }
 
     if bindings is output? do {
-        if not projections.is_empty() {
+        if not projections.is_empty() or codegen.needs_sources(fc) {
             output.pipeline.jobs.* = projections;
             output.pipeline.sources.* =
                 pipeline_session

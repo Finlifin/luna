@@ -411,3 +411,7 @@ test runtime_arguments_use_instantiated_type_domains {
 test generic_integer_literal_uses_the_instance_width {
     native("typed_value.fl", 42i32, .fixtures = "compiler-neo/driver/fixtures/wave7");
 }
+
+test inline_choices_use_the_verified_generic_body_and_each_instances_arguments {
+    native("inline_instance.fl", 42i32, .fixtures = "compiler-neo/driver/fixtures/wave7");
+}

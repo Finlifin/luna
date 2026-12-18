@@ -85,12 +85,82 @@ fn expand(
     }
 
     let cert? = saved else { return error failure(fc, id, "lowering", "missing certificate"); }
+    if deferred(fc, id) {
+        let sources? = bindings.pipeline.sources else {
+            return error failure(fc, id, "specialization", "the declaration source is unavailable");
+        }
+        let input = sources.input(id).ok_or(DriverErr.CompilationFailed)!;
+        let actuals = queue.arguments(item.key).ok_or(DriverErr.CompilationFailed)!;
+        var pt = luna_fcu.PerThread<fc>.new(0u8);
+        let expanded = luna_elab.elaborate_verified_instance(pt.ref, input, id, actuals)# {
+            luna_base.emit_diag(diag) => fc.report(diag),
+        }
+        let body = expanded! {
+            _ => return error failure(fc, id, "specialization", "could not instantiate the inline body"),
+        }
+        return error failure(
+            fc,
+            id,
+            "specialization",
+            "the inline selector is still open",
+        ) while body.flags.has_inline_control;
+        var scope = luna_elab.body_assumptions<fc>(input, id)! {
+            _ =>
+                return error failure(
+                    fc,
+                    id,
+                    "specialization",
+                    "could not bind the declaration constraints",
+                ),
+        }
+        let check = luna_verify
+            .verify_fn_unit(
+                pt.ref,
+                id,
+                body.ref,
+                bindings.world,
+                .hir = input.hir,
+                .assumptions = scope.ref,
+            )# {
+            luna_base.emit_diag(diag) => fc.report(diag),
+        }
+        let proof = check! {
+            _ => return error DriverErr.CompilationFailed,
+        }
+        let local = luna_fcu.Certificate { summary: proof.summary, words: proof.extra_words }
+        return lower_verified(queue, item, bindings, body.ref, local.ref);
+    }
     let guard? = fc.decls.body(id) else {
         return error failure(fc, id, "lowering", "the verified body is unavailable");
     }
+    lower_verified(queue, item, bindings, guard.view(), cert.ref)
+}
 
-    let body = guard.view();
-    let edges = queue.discover(item, body, cert.ref)! {
+-- Release the declaration read guard before instantiating a new body.
+fn deferred(fc: *Fcu<>, id: DeclId) -> bool {
+    let guard? = fc.decls.body(id) else { return false; }
+    guard.view().flags.*.has_inline_control
+}
+
+fn needs_sources(fc: *Fcu<>) -> bool {
+    for i in 0usize..fc.decls.len() {
+        let id = DeclId.new(fc.decls.first_local() + i.as(u32)).unwrap();
+        return true while deferred(fc, id);
+    }
+    false
+}
+
+-- Discovery, lowering and drop references must all see the same
+-- instance body. Never publish this local certificate over the generic one.
+fn lower_verified(
+    queue: *MonoQueue<fc>,
+    item: Instance,
+    bindings: *Bindings,
+    body: *luna_body_ir.BodyIr<>,
+    cert: *luna_fcu.Certificate,
+) -> !DriverErr IirUnit<> where quote fc: *Fcu {
+    let id = item.key.decl;
+    let edges = queue.discover(item, body, cert)! {
         e => return error failure(fc, id, "discovery", e.description()),
     }
 
@@ -103,7 +173,7 @@ fn expand(
         .lower_body(
             fc,
             body,
-            cert.ref.summary,
+            cert.summary,
             cert.words.as_slice(),
             item.key,
             item.physical,
@@ -131,11 +201,7 @@ fn expand(
         },
     }
 
-    let referenced? = fc.decls.body(id) else {
-        return error failure(fc, id, "lowering", "the verified body is unavailable");
-    }
-
-    queue.discover_references(item, referenced.view(), unit.ref, edges.ref)! {
+    queue.discover_references(item, body, unit.ref, edges.ref)! {
         e => return error failure(fc, id, "function reference discovery", e.description()),
     }
 
@@ -144,11 +210,7 @@ fn expand(
     unit.link_attrs.is_test = source.owner.item_tag == .test_def;
     return unit while unit.instance_drops.is_empty();
 
-    let frozen? = fc.decls.body(id) else {
-        return error failure(fc, id, "lowering", "the verified body is unavailable");
-    }
-
-    queue.discover_drops(frozen.view(), unit.ref)! {
+    queue.discover_drops(body, unit.ref)! {
         e => return error failure(fc, id, "drop discovery", e.description()),
     }
     unit

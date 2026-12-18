@@ -1,0 +1,7 @@
+fn value(x: T) -> u32 where T {
+    inline if T == u32 { x } else { 3u32 }
+}
+
+pub fn main() -> u32 {
+    value(39u32) + value(77u8)
+}

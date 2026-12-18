@@ -219,9 +219,11 @@ fn elaborate(
     input: UnitInput,
     decl: DeclId,
     .actuals: ?Slice<TypeRef> = null,
+    .normalized_instance: bool = false,
 ) -> #emit_diag !ElabErr Frozen where quote fc: *Fcu {
     let owner? = input.owner(decl) else { return error ElabErr.InvalidDeclaration; }
     var unit = UnitElab<>.new(decl);
+    unit.normalized_instance = normalized_instance;
     if actuals is args? do {
         unit.ref.subst.extend_from_slice(args);
     }
@@ -266,6 +268,23 @@ fn elaborate(
             return error err;
         },
     }
+}
+
+-- Only a declaration that has passed ordinary normalization and
+-- verification may be replayed with its inline choices specialized.
+pub fn elaborate_verified_instance(
+    pt: *PerThread<fc>,
+    input: UnitInput,
+    decl: DeclId,
+    actuals: Slice<TypeRef>,
+) -> #emit_diag !ElabErr BodyIr<> where quote fc: *Fcu {
+    let saved = fc.certificate(decl)! {
+        _ => return error ElabErr.InvalidDeclaration,
+    }
+    return error ElabErr.InvalidDeclaration while saved.is_none();
+    let frozen = elaborate(pt, input, decl, .actuals = actuals, .normalized_instance = true)#!;
+    return error ElabErr.FreezeFailed while not frozen.keys.is_empty();
+    frozen.body
 }
 
 pub fn elaborate_fn_body(

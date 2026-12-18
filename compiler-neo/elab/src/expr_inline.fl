@@ -404,7 +404,11 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
             return self.check(id, want);
         }
 
-        let _ = self.observe_type(id, want)!;
+        -- The generic proof covers both branches with their respective
+        -- refinements. A concrete substitution may contradict one of them.
+        if not self.unit.*.normalized_instance.* {
+            let _ = self.observe_type(id, want)!;
+        }
         let control = self.node(id);
         self.kind(id) match {
             .if_expr => {
