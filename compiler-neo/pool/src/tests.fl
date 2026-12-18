@@ -1143,3 +1143,28 @@ test compact_index_layouts {
     std.panic.assert_eq(Type.size_of(TermId), 4usize);
     std.panic.assert_eq(Type.size_of(?TermId), Type.size_of(TermId));
 }
+
+test range_payloads_preserve_encoded_addresses {
+    std.panic.assert_eq(Type.size_of(?TermId), 4usize);
+    std.panic.assert_eq(Type.size_of(?RuntimeEnvId), 4usize);
+    std.panic.assert(TermId.from_raw(54u32) matches .ty_opt_u8?);
+    for raw in 55u32..64u32 {
+        let .reserved(index) = TermId.from_raw(raw).unwrap() else { std.panic.panic("reserved ID"); }
+        std.panic.assert_eq(index, raw);
+    }
+    for raw in [64u32, 0x0100_0000u32, 0x7FFF_FFFFu32] {
+        let .local(word) = TermId.from_raw(raw).unwrap() else { std.panic.panic("local ID"); }
+        std.panic.assert_eq(word, raw);
+    }
+    for raw in [0x8000_0000u32, 0xFEFF_FFFFu32] {
+        let .mmap(word) = TermId.from_raw(raw).unwrap() else { std.panic.panic("mapped ID"); }
+        std.panic.assert_eq(word, raw);
+    }
+    std.panic.assert(TermId.from_raw(0xFF00_0000u32).is_none());
+    std.panic.assert(RuntimeEnvId.new(0u32) matches .empty?);
+    std.panic.assert(RuntimeEnvId.new(0x8000_0000u32).is_none());
+    for raw in [1u32, 2u32, 0x7FFF_FFFFu32] {
+        let .at { index } = RuntimeEnvId.new(raw).unwrap() else { std.panic.panic("nonempty env"); }
+        std.panic.assert_eq(index, raw);
+    }
+}

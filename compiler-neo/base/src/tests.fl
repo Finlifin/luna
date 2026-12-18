@@ -124,3 +124,11 @@ test compact_index_layouts {
     std.panic.assert_eq(Type.size_of(ExpansionId), 4usize);
     std.panic.assert_eq(Type.size_of(?ExpansionId), Type.size_of(ExpansionId));
 }
+
+test range_payloads_distinguish_symbols_and_expansions_from_zero {
+    for raw in [1u32, 2u32, 0x7FFF_FFFFu32] {
+        let .at { index } = SymId.new(raw).unwrap() else { std.panic.panic("nonempty symbol"); }
+        std.panic.assert_eq(index, raw);
+        std.panic.assert_eq(ExpansionId.at { index: raw }, ExpansionId.new(raw).unwrap());
+    }
+}

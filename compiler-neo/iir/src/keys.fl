@@ -16,39 +16,7 @@ use std.sync.{Send, Sync}
 ^attrs.layout.discrete_tag
 pub enum RuntimeEnvShapeId {
     empty = 0,
-    at.{
-        first = 1,
-        bits_1: 0b0000000000000000000000000000001 (index: BitVec<1>),
-        bits_2: 0b000000000000000000000000000001 (index: BitVec<2>),
-        bits_3: 0b00000000000000000000000000001 (index: BitVec<3>),
-        bits_4: 0b0000000000000000000000000001 (index: BitVec<4>),
-        bits_5: 0b000000000000000000000000001 (index: BitVec<5>),
-        bits_6: 0b00000000000000000000000001 (index: BitVec<6>),
-        bits_7: 0b0000000000000000000000001 (index: BitVec<7>),
-        bits_8: 0b000000000000000000000001 (index: BitVec<8>),
-        bits_9: 0b00000000000000000000001 (index: BitVec<9>),
-        bits_10: 0b0000000000000000000001 (index: BitVec<10>),
-        bits_11: 0b000000000000000000001 (index: BitVec<11>),
-        bits_12: 0b00000000000000000001 (index: BitVec<12>),
-        bits_13: 0b0000000000000000001 (index: BitVec<13>),
-        bits_14: 0b000000000000000001 (index: BitVec<14>),
-        bits_15: 0b00000000000000001 (index: BitVec<15>),
-        bits_16: 0b0000000000000001 (index: BitVec<16>),
-        bits_17: 0b000000000000001 (index: BitVec<17>),
-        bits_18: 0b00000000000001 (index: BitVec<18>),
-        bits_19: 0b0000000000001 (index: BitVec<19>),
-        bits_20: 0b000000000001 (index: BitVec<20>),
-        bits_21: 0b00000000001 (index: BitVec<21>),
-        bits_22: 0b0000000001 (index: BitVec<22>),
-        bits_23: 0b000000001 (index: BitVec<23>),
-        bits_24: 0b00000001 (index: BitVec<24>),
-        bits_25: 0b0000001 (index: BitVec<25>),
-        bits_26: 0b000001 (index: BitVec<26>),
-        bits_27: 0b00001 (index: BitVec<27>),
-        bits_28: 0b0001 (index: BitVec<28>),
-        bits_29: 0b001 (index: BitVec<29>),
-        bits_30: 0b01 (index: BitVec<30>),
-    },
+    at: (1..0x8000_0000) as index,
 }
 
 impl Clone for RuntimeEnvShapeId {
@@ -125,3 +93,13 @@ pub struct PhysicalCodegenKey {
 }
 
 derive Clone, Copy, Eq, Hash, Debug for PhysicalCodegenKey;
+
+test range_payload_distinguishes_the_empty_environment_shape {
+    std.panic.assert_eq(Type.size_of(?RuntimeEnvShapeId), 4usize);
+    std.panic.assert(RuntimeEnvShapeId.new(0u32) matches .empty?);
+    std.panic.assert(RuntimeEnvShapeId.new(0x8000_0000u32).is_none());
+    for raw in [1u32, 2u32, 0x7FFF_FFFFu32] {
+        let .at { index } = RuntimeEnvShapeId.new(raw).unwrap() else { std.panic.panic("nonempty shape"); }
+        std.panic.assert_eq(index, raw);
+    }
+}

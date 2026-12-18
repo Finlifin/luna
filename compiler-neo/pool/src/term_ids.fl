@@ -77,67 +77,11 @@ pub enum TermId {
     ty_opt_usize = 52,
     ty_opt_bool = 53,
     ty_opt_u8 = 54,
-    reserved_55 = 55,
-    reserved_56 = 56,
-    reserved_57 = 57,
-    reserved_58 = 58,
-    reserved_59 = 59,
-    reserved_60 = 60,
-    reserved_61 = 61,
-    reserved_62 = 62,
-    reserved_63 = 63,
+    reserved: 55..64,
 
-    -- Keep the existing 8+24 wire space. Each prefix fixes the most
-    -- significant nonzero bit of a live address above the first 64 IDs.
-    local.{
-        low_6: 0b00000000000000000000000001 (index: BitVec<6>),
-        low_7: 0b0000000000000000000000001 (index: BitVec<7>),
-        low_8: 0b000000000000000000000001 (index: BitVec<8>),
-        low_9: 0b00000000000000000000001 (index: BitVec<9>),
-        low_10: 0b0000000000000000000001 (index: BitVec<10>),
-        low_11: 0b000000000000000000001 (index: BitVec<11>),
-        low_12: 0b00000000000000000001 (index: BitVec<12>),
-        low_13: 0b0000000000000000001 (index: BitVec<13>),
-        low_14: 0b000000000000000001 (index: BitVec<14>),
-        low_15: 0b00000000000000001 (index: BitVec<15>),
-        low_16: 0b0000000000000001 (index: BitVec<16>),
-        low_17: 0b000000000000001 (index: BitVec<17>),
-        low_18: 0b00000000000001 (index: BitVec<18>),
-        low_19: 0b0000000000001 (index: BitVec<19>),
-        low_20: 0b000000000001 (index: BitVec<20>),
-        low_21: 0b00000000001 (index: BitVec<21>),
-        low_22: 0b0000000001 (index: BitVec<22>),
-        low_23: 0b000000001 (index: BitVec<23>),
-        low_24: 0b00000001 (index: BitVec<24>),
-        lanes_1: 0b0000001 (lane: BitVec<1>) (index: BitVec<24>),
-        lanes_2: 0b000001 (lane: BitVec<2>) (index: BitVec<24>),
-        lanes_3: 0b00001 (lane: BitVec<3>) (index: BitVec<24>),
-        lanes_4: 0b0001 (lane: BitVec<4>) (index: BitVec<24>),
-        lanes_5: 0b001 (lane: BitVec<5>) (index: BitVec<24>),
-        lanes_6: 0b01 (lane: BitVec<6>) (index: BitVec<24>),
-    },
-
-    -- The first zero after the high bit selects the mapped lane range.
-    -- No leaf accepts 11111111, so the last lane stays uninhabited.
-    mmap.{
-        upstream_6: 0b10 (lane: BitVec<6>) (index: BitVec<24>),
-        upstream_5: 0b110 (lane: BitVec<5>) (index: BitVec<24>),
-        upstream_4: 0b1110 (lane: BitVec<4>) (index: BitVec<24>),
-        upstream_3: 0b11110 (lane: BitVec<3>) (index: BitVec<24>),
-        upstream_2: 0b111110 (lane: BitVec<2>) (index: BitVec<24>),
-        upstream_1: 0b1111110 (lane: BitVec<1>) (index: BitVec<24>),
-        upstream_0: 0b11111110 (index: BitVec<24>),
-    },
-}
-
--- One physical address format for every lane. TermId additionally
--- distinguishes pre-interned entries and rejects the unused prefix.
-^attrs.layout.base_type(u32)
-^attrs.layout.width(32)
-^attrs.layout.discrete_tag
-enum LaneAddress {
-    local: 0b0 (lane: BitVec<7>) (index: BitVec<24>),
-    mmap: 0b1 (lane: BitVec<7>) (index: BitVec<24>),
+    -- The payload is the entire encoded address, including the lane.
+    local: 64..0x8000_0000,
+    mmap: 0x8000_0000..0xFF00_0000,
 }
 
 impl Clone for TermId {
@@ -184,14 +128,7 @@ impl TermId {
 
     pub pure fn pack(lane: u8, local_idx: u32) -> ?Self {
         return null while local_idx > 0x00FF_FFFFu32;
-        let index = local_idx'bitvec[0..24];
-        let low = lane'bitvec[0..7];
-        let word: LaneAddress = if lane < Self.FIRST_MMAP_LANE {
-            .local { lane: low, index: index }
-        } else {
-            .mmap { lane: low, index: index }
-        }
-        Self.try_from(word'bitvec.as(u32))
+        Self.try_from((lane'bitvec ++ local_idx'bitvec[0..24]).as(u32))
     }
 
     pub pure fn from_raw(bits: u32) -> ?Self = Self.try_from(bits);
@@ -204,12 +141,12 @@ impl TermId {
 
     pub pure fn is_preinterned(self) -> bool {
         self match {
-            .local or .mmap => false,
+            .local(_) or .mmap(_) => false,
             _ => true,
         }
     }
 
-    pub pure fn is_mmap_lane(self) -> bool = self matches .mmap;
+    pub pure fn is_mmap_lane(self) -> bool = self matches .mmap(_);
 }
 
 ^attrs.layout.base_type(u32)
@@ -217,39 +154,7 @@ impl TermId {
 ^attrs.layout.discrete_tag
 pub enum RuntimeEnvId {
     empty = 0,
-    at.{
-        first = 1,
-        bits_1: 0b0000000000000000000000000000001 (index: BitVec<1>),
-        bits_2: 0b000000000000000000000000000001 (index: BitVec<2>),
-        bits_3: 0b00000000000000000000000000001 (index: BitVec<3>),
-        bits_4: 0b0000000000000000000000000001 (index: BitVec<4>),
-        bits_5: 0b000000000000000000000000001 (index: BitVec<5>),
-        bits_6: 0b00000000000000000000000001 (index: BitVec<6>),
-        bits_7: 0b0000000000000000000000001 (index: BitVec<7>),
-        bits_8: 0b000000000000000000000001 (index: BitVec<8>),
-        bits_9: 0b00000000000000000000001 (index: BitVec<9>),
-        bits_10: 0b0000000000000000000001 (index: BitVec<10>),
-        bits_11: 0b000000000000000000001 (index: BitVec<11>),
-        bits_12: 0b00000000000000000001 (index: BitVec<12>),
-        bits_13: 0b0000000000000000001 (index: BitVec<13>),
-        bits_14: 0b000000000000000001 (index: BitVec<14>),
-        bits_15: 0b00000000000000001 (index: BitVec<15>),
-        bits_16: 0b0000000000000001 (index: BitVec<16>),
-        bits_17: 0b000000000000001 (index: BitVec<17>),
-        bits_18: 0b00000000000001 (index: BitVec<18>),
-        bits_19: 0b0000000000001 (index: BitVec<19>),
-        bits_20: 0b000000000001 (index: BitVec<20>),
-        bits_21: 0b00000000001 (index: BitVec<21>),
-        bits_22: 0b0000000001 (index: BitVec<22>),
-        bits_23: 0b000000001 (index: BitVec<23>),
-        bits_24: 0b00000001 (index: BitVec<24>),
-        bits_25: 0b0000001 (index: BitVec<25>),
-        bits_26: 0b000001 (index: BitVec<26>),
-        bits_27: 0b00001 (index: BitVec<27>),
-        bits_28: 0b0001 (index: BitVec<28>),
-        bits_29: 0b001 (index: BitVec<29>),
-        bits_30: 0b01 (index: BitVec<30>),
-    },
+    at: (1..0x8000_0000) as index,
 }
 
 impl Clone for RuntimeEnvId {
