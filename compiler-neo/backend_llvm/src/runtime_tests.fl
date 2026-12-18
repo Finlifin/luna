@@ -9,9 +9,9 @@ test nested_suspension_and_out_of_stack_drop_chain {
     for mode in 0u8..2u8 {
         let cfg = config(2u8 * mode, .native_object);
         let rt = backend.compile_cont_runtime(cfg.ref).unwrap();
-        let caller = backend.compile("", cfg.ref, .harness = true).unwrap();
+        let caller = probe_object(backend.ref, cfg.ref, false);
         std.panic.assert_eq(run(caller.as_slice(), .runtime = rt.as_slice()), 0i32);
-        let standalone = backend.compile("", cfg.ref, .harness = true, .runtime = true).unwrap();
+        let standalone = probe_object(backend.ref, cfg.ref, true);
         std.panic.assert_eq(run(standalone.as_slice()), 0i32);
     }
 }
@@ -74,7 +74,7 @@ test bounded_stack_pool_callbacks_hold_the_original_receipt {
     var pool = Pool.new(4usize).unwrap();
     for mode in 0u8..2u8 {
         let cfg = config(2u8 * mode, .native_object);
-        let bytes = backend.compile("", cfg.ref, .harness = true, .runtime = true).unwrap();
+        let bytes = probe_object(backend.ref, cfg.ref, true);
         let dir = std.fmt.format("/tmp/luna-cont-{}-{}", std.process.id(), mode);
         std.fs.create_dir(dir.as_str()).unwrap();
         let obj = std.fmt.format("{}/probe.o", dir.as_str());
@@ -99,4 +99,15 @@ test bounded_stack_pool_callbacks_hold_the_original_receipt {
         std.fs.remove_file(name.as_str()).unwrap();
         std.fs.remove_dir(dir.as_str()).unwrap();
     }
+}
+
+fn probe_object(owner: *LlvmBackend, cfg: *luna_iir.CodegenConfig, include: bool) -> Vec<u8> {
+    let api = owner.api().unwrap();
+    let ctx = llvm_kit.Context.new(api.ref);
+    let m = ctx.module("probe").unwrap();
+    if include {
+        cont_rt.runtime(ctx.ref, m.ref, cfg.target.*).unwrap();
+    }
+    probe.harness(ctx.ref, m.ref).unwrap();
+    session.compile(api.ref, m, cfg).unwrap()
 }

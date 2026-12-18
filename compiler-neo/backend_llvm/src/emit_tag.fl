@@ -22,16 +22,13 @@ impl:tagged Writer {
             let key = if presence { row.is_some } else { row.make_null }
             let symbol = m.symbol(key);
             let k = if presence { LlvmTypeKind.integer(1u32) } else { m.kind(child)! }
-            if m.definition(key).is_none() {
-                let params = if presence { "ptr" } else { "" }
-                m.declare(std.fmt.format("declare fastcc {} @{}({})", k.name(), symbol.as_str(), params).as_str());
-            }
+            var args = Vec<Value>.new();
             if observed is v? do {
                 let slot = self.result_slot(v.ty);
                 self.store(slot, v);
-                return self.instruction(k, std.fmt.format("call fastcc i1 @{}(ptr %v{})", symbol.as_str(), slot));
+                args.push(emit_fn.pointer(slot));
             }
-            return self.instruction(k, std.fmt.format("call fastcc {} @{}()", k.name(), symbol.as_str()));
+            return self.simple(k, symbol.as_str(), args.as_slice(), .fast);
         }
         error LlvmBackendErr.VerificationFailed
     }
@@ -54,7 +51,7 @@ impl:tagged Writer {
         }
         return self.option_helper(child, null) while niche == .option_case_custom;
         if k == .pointer {
-            return self.instruction(k, String<>.from_str("freeze ptr null"));
+            return self.number(k, 0u64);
         }
         let sentinel = niche match {
             .bool_niche => 2u64,
@@ -79,7 +76,7 @@ impl:tagged Writer {
                     .non_zero => 0u64,
                     _ => return error LlvmBackendErr.UnsupportedIirOp,
                 }
-                return self.instruction(.integer(1u32), std.fmt.format("icmp ne {} %v{}, {}", raw.ty.name(), raw.id, sentinel));
+                return self.cmp(.ne, raw, self.number(raw.ty, (sentinel).as(u64)));
             }
         }
         if input.ty matches .integer(_) {

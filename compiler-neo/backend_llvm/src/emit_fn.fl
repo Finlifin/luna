@@ -26,26 +26,20 @@ struct LoopTarget {
 
 derive Clone, Copy for LoopTarget;
 
-fn convention(cc: CallConv) -> str {
-    cc match {
-        .flurry_fast => "fastcc ",
-        .cold_cc => "coldcc ",
-        .stdcall => "x86_stdcallcc ",
-        .win64 => "win64cc ",
-        .sysv64 => "x86_64_sysvcc ",
-        _ => "",
-    }
-}
+fn pointer(id: u32) -> Value = Value { ty: .pointer, id: id }
 
 struct Writer {
     unit: *IirUnit<>,
     module: *Program,
-    text: String<> = String<>.new(),
+    f: llvm_kit.Function,
+    builder: llvm_kit.Builder,
+    values: Vec<llvm_kit.Value> = Vec<llvm_kit.Value>.new(),
+    blocks: Vec<llvm_kit.BasicBlock> = Vec<llvm_kit.BasicBlock>.new(),
     locals: Vec<u32> = Vec<u32>.new(),
     loops: Vec<LoopTarget> = Vec<LoopTarget>.new(),
     ctx: u32 = 0u32,
     cont: u32 = 0u32,
-    next: u32 = 1u32,
+
     terminated: bool = false,
     depth: u32 = 0u32,
     returns: LlvmTypeKind = .unit_type,
@@ -79,35 +73,63 @@ struct Writer {
 }
 
 impl Writer {
-    fn new(unit: *IirUnit<>, module: *Program) -> &(unit, module) Self {
-        Self { unit: unit, module: module }
+    fn new(unit: *IirUnit<>, module: *Program, f: llvm_kit.Function) -> &(unit, module, f) Self {
+        var w = Self { unit: unit, module: module, f: f, builder: f.entry().builder() }
+        w
     }
+
+    fn ty(*self, k: LlvmTypeKind) -> &self llvm_kit.Type = k.lower(self.module.*.ctx.*);
+    fn get(*self, id: u32) -> &self llvm_kit.Value = self.values.get(id.as(usize) - 1usize).unwrap();
+
+    fn keep(*self, k: LlvmTypeKind, v: llvm_kit.Value) -> Value {
+        self.values.push(v);
+        Value { ty: k, id: self.values.len().as(u32) }
+    }
+
+    fn param(*self, k: LlvmTypeKind, i: u32) -> Value = self.keep(k, self.f.*.parameter(i).unwrap());
+    fn function_ptr(*self, f: llvm_kit.Function) -> Value = self.keep(.pointer, self.f.*.function_address(f).unwrap());
 
     fn fresh(*self) -> u32 {
-        let id = self.next.*;
-        self.next.* += 1u32;
-        id
+        let label = self.blocks.len().as(u32);
+        self.blocks.push(self.f.*.block());
+        label
     }
 
-    fn instruction(*self, k: LlvmTypeKind, line: String<>) -> Value {
-        return Value.EMPTY while self.terminated.*;
-        if k == .unit_type {
-            std.fmt.format_into(self.text, "  {}\n", line.as_str());
-            return Value.EMPTY;
-        }
-        let id = self.fresh();
-        std.fmt.format_into(self.text, "  %v{} = {}\n", id, line.as_str());
-        Value { ty: k, id: id }
+    fn block(*self, label: u32) -> &self llvm_kit.BasicBlock = self.blocks.get(label.as(usize)).unwrap();
+
+    fn storage(*self, ptr: u32, k: LlvmTypeKind) -> &self llvm_kit.StackSlot {
+        -- Addresses are created with their layout or recovered from an ABI slot.
+        unsafe { self.builder.indirect(self.get(ptr), self.ty(k)) }.unwrap()
     }
 
     fn load(*self, k: LlvmTypeKind, ptr_id: u32) -> Value {
-        return Value.EMPTY while k == .unit_type;
-        self.instruction(k, std.fmt.format("load {}, ptr %v{}, align 1", k.name(), ptr_id))
+        return Value.EMPTY while k == .unit_type or self.terminated.*;
+        self.keep(k, self.builder.load_with(self.storage(ptr_id, k), llvm_kit.Access { alignment: 1u32 }).unwrap())
     }
 
     fn store(*self, ptr_id: u32, v: Value) {
         return while v.ty == .unit_type or self.terminated.*;
-        std.fmt.format_into(self.text, "  store {} %v{}, ptr %v{}, align 1\n", v.ty.name(), v.id, ptr_id);
+        self.builder.store_with(self.storage(ptr_id, v.ty), self.get(v.id), llvm_kit.Access { alignment: 1u32 }).unwrap();
+    }
+
+    fn gep(*self, base: u32, index: Value) -> Value {
+        self.keep(.pointer, self.builder.gep(self.storage(base, .integer(8u32)), self.get(index.id)).unwrap().address())
+    }
+
+    fn convert(*self, op: llvm_kit.Cast, v: Value, k: LlvmTypeKind) -> Value {
+        self.keep(k, self.builder.cast(op, self.get(v.id), self.ty(k)).unwrap())
+    }
+
+    fn math(*self, op: llvm_kit.Arithmetic, a: Value, b: Value) -> Value {
+        self.keep(a.ty, self.builder.arithmetic(op, self.get(a.id), self.get(b.id)).unwrap())
+    }
+
+    fn cmp(*self, op: llvm_kit.IntPredicate, a: Value, b: Value) -> Value {
+        self.keep(.integer(1u32), self.builder.compare(op, self.get(a.id), self.get(b.id)).unwrap())
+    }
+
+    fn choose(*self, condition: Value, a: Value, b: Value) -> Value {
+        self.keep(a.ty, self.builder.select(self.get(condition.id), self.get(a.id), self.get(b.id)).unwrap())
     }
 
     fn slot(*self, local: usize) -> !LlvmBackendErr u32 {
@@ -115,19 +137,19 @@ impl Writer {
     }
 
     fn mark(*self, label: u32) {
-        std.fmt.format_into(self.text, "b{}:\n", label);
+        self.builder.* = self.block(label).builder();
         self.terminated.* = false;
     }
 
     fn jump(*self, label: u32) {
         return while self.terminated.*;
-        std.fmt.format_into(self.text, "  br label %b{}\n", label);
+        self.builder.branch(self.block(label)).unwrap();
         self.terminated.* = true;
     }
 
     fn branch(*self, condition: Value, yes: u32, no: u32) {
         return while self.terminated.*;
-        std.fmt.format_into(self.text, "  br i1 %v{}, label %b{}, label %b{}\n", condition.id, yes, no);
+        self.builder.cond_branch(self.get(condition.id), self.block(yes), self.block(no)).unwrap();
         self.terminated.* = true;
     }
 
@@ -136,20 +158,21 @@ impl Writer {
         self.flush(0usize);
         if self.result_address.* != 0u32 {
             self.store(self.result_address.*, val);
-            self.text.push_str("  ret void\n");
-        } else if val.ty == .unit_type {
-            self.text.push_str("  ret void\n");
+        }
+        if self.result_address.* != 0u32 or val.ty == .unit_type {
+            self.builder.ret_void().unwrap();
         } else {
             let delivered = if self.result_wire.* == .unit_type { val } else { self.transfer(val, self.result_wire.*) }
-            std.fmt.format_into(self.text, "  ret {} %v{}\n", delivered.ty.name(), delivered.id);
+            self.builder.ret(self.get(delivered.id)).unwrap();
         }
         self.terminated.* = true;
     }
 
     fn trap(*self) {
         return while self.terminated.*;
-        self.module.*.declare("declare void @llvm.trap()");
-        self.text.push_str("  call void @llvm.trap()\n  unreachable\n");
+        let f = self.module.*.declare("llvm.trap", .unit_type, Slice<LlvmTypeKind>.empty(), .c).unwrap();
+        self.builder.call_void(f, Slice<llvm_kit.Value>.empty()).unwrap();
+        self.builder.unreachable().unwrap();
         self.terminated.* = true;
     }
 
@@ -168,155 +191,173 @@ impl Writer {
             let t = unit.locals.get(i).unwrap().core;
             let k = module.kind(t)!;
             let ty = if k == .unit_type { LlvmTypeKind.integer(8u32) } else { k }
-            let address = self.instruction(.pointer, std.fmt.format("alloca {}, align 16", ty.name()));
-            self.locals.push(address.id);
+            self.locals.push(self.result_slot(ty));
         }
-        self.prepare_drops()!;
     }
+}
 
-    fn function(*self) -> !LlvmBackendErr void {
-        let unit = self.unit.*;
-        let module = self.module.*;
-        let name = module.symbol(unit.physical_key.*);
-        let link = unit.link_attrs.*;
-        let target = abi.target_abi(module.cfg.*.target.*, link.call_conv);
-        let cc = module.call_cc(link.call_conv);
-        let root = unit.root.*.ok_or(LlvmBackendErr.VerificationFailed)!;
-        var result_type = unit.return_ty.*.term();
-        let errors = unit.error_row.*.term();
-        if errors != TermId.VAL_EMPTY_ERROR_ROW {
-            var labels = Vec<TermId>.new();
-            for i in 1usize..module.pool.*.extra_slice(errors).len_usize() {
-                labels.push(module.child(errors, i)!);
+fn function(unit: *IirUnit<>, module: *Program) -> !LlvmBackendErr void {
+    let name = module.symbol(unit.physical_key.*);
+    let link = unit.link_attrs.*;
+    let target = abi.target_abi(module.cfg.*.target.*, link.call_conv);
+    let cc = module.call_cc(link.call_conv);
+    let root = unit.root.*.ok_or(LlvmBackendErr.VerificationFailed)!;
+    var result_type = unit.return_ty.*.term();
+    let errors = unit.error_row.*.term();
+    if errors != TermId.VAL_EMPTY_ERROR_ROW {
+        var labels = Vec<TermId>.new();
+        for i in 1usize..module.pool.*.extra_slice(errors).len_usize() {
+            labels.push(module.child(errors, i)!);
+        }
+        result_type = module.pool.*.error_result(result_type, labels.as_slice());
+    }
+    let ret = module.kind(result_type)!;
+    let result_plan = module.abi(result_type, ret, link.call_conv, true)!;
+    let indirect = result_plan.class == .indirect_sret;
+    let wire = if indirect { LlvmTypeKind.unit_type } else { result_plan.wire_ty }
+    var plans = Vec<backend.CAbiParamPlan>.new();
+    var params = Vec<LlvmTypeKind>.new();
+    var slots = Vec<usize>.new();
+    var types = Vec<LlvmTypeKind>.new();
+    var byval = false;
+    if indirect {
+        params.push(.pointer);
+    }
+    for i in 0usize..unit.params.len() {
+        let p = unit.params.get(i).unwrap();
+        let k = module.kind(p.ty.term())!;
+        continue while k == .unit_type;
+        let plan = module.abi(p.ty.term(), k, link.call_conv, false)!;
+        byval = byval or plan.class == .indirect_byval;
+        plans.push(plan);
+        params.push(plan.wire_ty);
+        slots.push(if p.local is loc? do { loc.index() } else { i });
+        types.push(k);
+    }
+    for i in 0usize..unit.env_params.len() {
+        let p = unit.env_params.get(i).unwrap();
+        let k = module.kind(p.ty)!;
+        continue while k == .unit_type;
+        plans.push(abi.direct(k));
+        params.push(k);
+        slots.push(p.local.index());
+        types.push(k);
+    }
+    let needs_ctx = unit.effect_row.*.term() != TermId.VAL_EMPTY_EFFECT_ROW;
+    if needs_ctx {
+        params.push(.pointer);
+    }
+    let f = module.declare(name.as_str(), wire, params.as_slice(), cc, .variadic = link.is_variadic)!;
+    var w = Writer.new(unit, module, f);
+    w.returns = ret;
+    w.result_wire = wire;
+    if errors != TermId.VAL_EMPTY_ERROR_ROW {
+        w.error_return = result_type;
+    }
+    if indirect {
+        w.result_address = w.param(.pointer, 0u32).id;
+        abi.parameter(module.ctx.*, result_plan, target, 0u32, f, null)!;
+    }
+    if needs_ctx {
+        w.ctx = w.param(.pointer, params.len().as(u32) - 1u32).id;
+    }
+    var at = indirect.select(1u32, 0u32);
+    for i in 0usize..unit.params.len() {
+        let p = unit.params.get(i).unwrap();
+        let k = module.kind(p.ty.term())!;
+        continue while k == .unit_type;
+        if k == .pointer {
+            let a = p.ptr_attrs;
+            if a.noalias {
+                f.parameter_attribute(at, .noalias).unwrap();
             }
-            result_type = module.pool.*.error_result(result_type, labels.as_slice());
-            self.error_return.* = result_type;
-        }
-        let ret = module.kind(result_type)!;
-        self.returns.* = ret;
-        module.entry(unit, name.as_str(), ret, cc)!;
-        let weak = if link.is_weak { "weak " } else { "" }
-        let result_plan = module.abi(result_type, ret, link.call_conv, true)!;
-        let indirect = result_plan.class == .indirect_sret;
-        let wire = if indirect { LlvmTypeKind.unit_type } else { result_plan.wire_ty }
-        self.result_wire.* = wire;
-        std.fmt.format_into(self.text, "define {}{}{} @{}(", weak, cc, wire.name(), name.as_str());
-        if indirect {
-            self.result_address.* = self.fresh();
-            std.fmt.format_into(self.text, "{} %v{}", abi.parameter(result_plan, target), self.result_address.*);
-        }
-        var plans = Vec<backend.CAbiParamPlan>.new();
-        var args = Vec<Value>.new();
-        var slots = Vec<usize>.new();
-        for i in 0usize..unit.params.len() {
-            let p = unit.params.get(i).unwrap();
-            let ty = module.kind(p.ty.term())!;
-            continue while ty == .unit_type;
-            if indirect or not args.is_empty() {
-                self.text.push_str(", ");
+            if a.nocapture {
+                f.parameter_attribute(at, .nocapture).unwrap();
             }
-            let id = self.fresh();
-            let plan = module.abi(p.ty.term(), ty, link.call_conv, false)!;
-            plans.push(plan);
-            self.text.push_str(abi.parameter(plan, target).as_str());
-            if ty == .pointer {
-                let a = p.ptr_attrs;
-                if a.noalias {
-                    self.text.push_str(" noalias");
-                }
-                if a.nocapture {
-                    self.text.push_str(" nocapture");
-                }
-                if a.readonly {
-                    self.text.push_str(" readonly");
-                }
-                if a.writeonly {
-                    self.text.push_str(" writeonly");
-                }
-                if a.nonnull {
-                    self.text.push_str(" nonnull");
-                }
+            if a.readonly {
+                f.parameter_attribute(at, .readonly).unwrap();
             }
-            std.fmt.format_into(self.text, " %v{}", id);
-            args.push(Value { ty: ty, id: id });
-            slots.push(if p.local is at? do { at.index() } else { i });
-        }
-        for i in 0usize..unit.env_params.len() {
-            let p = unit.env_params.get(i).unwrap();
-            let ty = module.kind(p.ty)!;
-            continue while ty == .unit_type;
-            if indirect or not args.is_empty() {
-                self.text.push_str(", ");
+            if a.writeonly {
+                f.parameter_attribute(at, .writeonly).unwrap();
             }
-            let id = self.fresh();
-            std.fmt.format_into(self.text, "{} %v{}", ty.name(), id);
-            args.push(Value { ty: ty, id: id });
-            slots.push(p.local.index());
-            plans.push(abi.direct(ty));
-        }
-        let needs_ctx = unit.effect_row.*.term() != TermId.VAL_EMPTY_EFFECT_ROW;
-        if needs_ctx {
-            if indirect or not args.is_empty() {
-                self.text.push_str(", ");
-            }
-            self.ctx.* = self.fresh();
-            std.fmt.format_into(self.text, "ptr %v{}", self.ctx.*);
-        }
-        if link.is_variadic {
-            if indirect or not args.is_empty() or needs_ctx {
-                self.text.push_str(", ");
-            }
-            self.text.push_str("...");
-        }
-        self.text.push_str(")");
-        if link.is_cold {
-            self.text.push_str(" cold");
-        }
-        let attrs = unit.behavior.*;
-        if module.cfg.*.opt_size.* != 0u8 {
-            self.text.push_str(" optsize");
-            if module.cfg.*.opt_size.* == 2u8 {
-                self.text.push_str(" minsize");
+            if a.nonnull {
+                f.parameter_attribute(at, .nonnull).unwrap();
             }
         }
+        at += 1u32;
+    }
+    if link.is_weak {
+        f.symbol(.weak).unwrap();
+    }
+    if link.is_cold {
+        f.attribute(.cold).unwrap();
+    }
+    let attrs = unit.behavior.*;
+    if module.cfg.*.opt_size.* != 0u8 {
+        f.attribute(.optsize).unwrap();
+    }
+    if module.cfg.*.opt_size.* == 2u8 {
+        f.attribute(.minsize).unwrap();
+    }
+    if attrs.no_trap_or_unwind {
+        f.attribute(.nounwind).unwrap();
+    }
+    if not needs_ctx and not attrs.has_capturing_effect {
         if attrs.no_free {
-            self.text.push_str(" nofree");
+            f.attribute(.nofree).unwrap();
         }
         if attrs.no_sync {
-            self.text.push_str(" nosync");
+            f.attribute(.nosync).unwrap();
         }
-        if attrs.no_trap_or_unwind {
-            self.text.push_str(" nounwind");
+        if attrs.terminates and attrs.no_trap_or_unwind {
+            f.attribute(.willreturn).unwrap();
         }
-        if attrs.terminates {
-            self.text.push_str(" willreturn");
-        }
-        if not indirect and not needs_ctx and not attrs.has_capturing_effect {
+        if not indirect and not byval {
             if attrs.readnone_mem {
-                self.text.push_str(" memory(none)");
+                f.attribute(.readnone).unwrap();
             } else if attrs.readonly_mem {
-                self.text.push_str(" memory(read)");
+                f.attribute(.readonly).unwrap();
             }
         }
-        self.text.push_str(" {\nentry:\n");
-        self.allocate_locals()!;
-        for i in 0usize..args.len() {
-            let plan = plans.get(i).unwrap();
-            let arg = args.get(i).unwrap();
-            let value = if plan.class == .indirect_byval {
-                self.load(arg.ty, arg.id)
-            } else {
-                self.transfer(Value { ty: plan.wire_ty, id: arg.id }, arg.ty)
-            }
-            self.store(self.slot(slots.get(i).unwrap())!, value);
-        }
-        let result = self.visit(root)!;
-        if not self.terminated.* {
-            self.finish(result);
-        }
-        self.text.push_str("}\n");
     }
+    w.allocate_locals()!;
+    w.prepare_drops()!;
+    for i in 0usize..plans.len() {
+        let plan = plans.get(i).unwrap();
+        let index = i.as(u32) + indirect.select(1u32, 0u32);
+        abi.parameter(module.ctx.*, plan, target, index, f, null)!;
+        let arg = w.param(plan.wire_ty, index);
+        let ty = types.get(i).unwrap();
+        let value = if plan.class == .indirect_byval { w.load(ty, arg.id) } else { w.transfer(arg, ty) }
+        w.store(w.slot(slots.get(i).unwrap())!, value);
+    }
+    let result = w.visit(root)!;
+    if not w.terminated {
+        w.consume_local(root);
+        w.finish(result);
+    }
+    return while module.cfg.*.entry.* != unit.key.decl.*;
+    return error LlvmBackendErr.UnsupportedIirOp while not params.is_empty() and (not indirect or params.len() != 1usize);
+    let status_ty = LlvmTypeKind.integer(32u32);
+    let entry = module.declare("main", status_ty, Slice<LlvmTypeKind>.empty(), .c)!;
+    var main_writer = Writer.new(unit, module, entry);
+    let status =
+        main_writer
+            .invoke_abi(null, name.as_str(), link.call_conv, null, result_type, Slice<Value>.empty(), Slice<backend.CAbiParamPlan>.empty(), null)!;
+    let code = when {
+        ret == .unit_type => main_writer.number(status_ty, 0u64),
+        errors != TermId.VAL_EMPTY_ERROR_ROW => {
+            let tag = main_writer.take(status, 0u32, .integer(main_writer.tag_width(result_type)))!;
+            let failed = main_writer.cmp(.ne, tag, main_writer.number(tag.ty, 0u64));
+            main_writer.cast(failed, status_ty, false, false)!
+        },
+        ret matches .integer(_) => main_writer.cast(status, status_ty, false, false)!,
+        else => return error LlvmBackendErr.UnsupportedIirOp,
+    }
+    main_writer.finish(code);
+}
 
+impl Writer {
     fn visit(*self, id: IirInstId) -> !LlvmBackendErr Value {
         return Value.EMPTY while self.terminated.*;
         return error LlvmBackendErr.VerificationFailed while self.depth.* >= 1024u32;
@@ -336,11 +377,8 @@ impl Writer {
             .lit_bool(x) => self.number(self.kind(id)!, x.select(1u64, 0u64)),
             .lit_char(c) => self.number(self.kind(id)!, c.as(u64)),
             .lit_u64(x) => self.number(self.kind(id)!, x),
-            .lit_i64(x) => self.instruction(self.kind(id)!, std.fmt.format("freeze {} {}", self.kind(id)!.name(), x)),
-            .lit_f16(bits) or .lit_bf16(bits) or .lit_f32(bits) or .lit_f64(bits) => {
-                let k = self.kind(id)!;
-                self.instruction(k, std.fmt.format("bitcast i{} {} to {}", k.width(64u32), bits, k.name()))
-            },
+            .lit_i64(x) => self.signed_number(self.kind(id)!, x),
+            .lit_f16(bits) or .lit_bf16(bits) or .lit_f32(bits) or .lit_f64(bits) => self.number(self.kind(id)!, bits),
             .lit_term(t) => self.frozen(t, self.core(id)!, 0u32)!,
             .lit_str(s) => self.string_image(self.kind(id)!, s)!,
             .lit_sym(s) => self.number(self.kind(id)!, s.raw_u32().as(u64)),
@@ -349,7 +387,7 @@ impl Writer {
             .tuple_value(vals) or .array_value(vals) => self.aggregate(id, vals)!,
             .record_value(c) or .union_init(c) => self.aggregate(id, c.fields)!,
             .variant_value(c) or .variant_unit(c) => self.variant(id, c)!,
-            .anon_record(c) => self.aggregate(id, c.inputs)!,
+            .anon_record(c) => self.aggregate(id, c.inputs, .mapping = c.aux)!,
             .field(p) or .anon_field(p) => self.project(id, p, false)!,
             .ptr_field(p) or .ptr_anon_field(p) => self.project(id, p, true)!,
             .assign_place(s) => self.place(id, s)!,
@@ -397,7 +435,7 @@ impl Writer {
             },
             .int_binary(b) or .float_binary(b) or .scalar_cmp(b) or .bit_eq(b) => self.binary(id, b)!,
             .and_op(b) or .or_op(b) => self.short(b, view matches .and_op(_))!,
-            .logical_not(x) => self.instruction(.integer(1u32), std.fmt.format("xor i1 %v{}, true", self.visit(x)!.id)),
+            .logical_not(x) => self.math(.bit_xor, self.visit(x)!, self.number(.integer(1u32), 1u64)),
             .int_neg(x) => self.negate(x, false)!,
             .float_neg(x) => self.negate(x, true)!,
             .unary_conv(c) => self.conversion(id, c)!,

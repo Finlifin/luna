@@ -12,64 +12,41 @@ use std.prelude.*;
 use types.LlvmTypeKind;
 
 impl:dynamic Writer {
-    fn erased_method(*self, entry: CodegenMethod) -> !LlvmBackendErr String<> {
+    fn erased_method(*self, entry: CodegenMethod) -> &self !LlvmBackendErr llvm_kit.Function {
         let m = self.module.*;
         let p = m.pool.*;
         let name = m.symbol(entry.target);
         let cc = m.call_cc(m.link(entry.target).call_conv);
-        let sig = entry.signature;
-        return error LlvmBackendErr.VerificationFailed while p.tag_of(sig) != RawTermTag.FUNCTION;
+        let sig = self.signature(entry.signature)!;
         let n = p.extra_word(sig, 1usize).ok_or(LlvmBackendErr.VerificationFailed)!;
         return error LlvmBackendErr.VerificationFailed while n == 0u32;
         let ret = m.child(sig, 0usize)!;
         let out = m.kind(ret)!;
         let ctx = p.tag_of(ret) == RawTermTag.EFFECT_QUALIFIED;
-        let ty = m.kind(m.child(sig, 2usize)!)!;
-        let mut = m.serial();
-        let adapter = std.fmt.format(".witness{}", mut);
-        var args = String<>.from_str("ptr %receiver");
-        var values = String<>.new();
-        var abi = String<>.new();
-        if ty != .unit_type {
-            abi.push_str(ty.name().as_str());
-            if ty == .pointer {
-                values.push_str("ptr %receiver");
-            } else {
-                std.fmt.format_into(values.ref, "{} %value", ty.name());
-            }
-        }
+        let receiver = m.child(sig, 2usize)!;
+        let by_value = receiver == entry.subject;
+        let ty = m.kind(receiver)!;
+        return error LlvmBackendErr.VerificationFailed while not by_value and ty != .pointer;
+        let adapter = std.fmt.format(".witness{}", m.serial());
+        var params = Vec<LlvmTypeKind>.new();
+        params.push(.pointer);
         for i in 1usize..n.as(usize) + ctx.select(1usize, 0usize) {
             let k = if i == n.as(usize) { LlvmTypeKind.pointer } else { m.kind(m.child(sig, 2usize + i)!)! }
-            continue while k == .unit_type;
-            std.fmt.format_into(args.ref, ", {} %a{}", k.name(), i);
-            if not abi.is_empty() {
-                abi.push_str(", ");
-                values.push_str(", ");
+            if k != .unit_type {
+                params.push(k);
             }
-            abi.push_str(k.name().as_str());
-            std.fmt.format_into(values.ref, "{} %a{}", k.name(), i);
         }
-        if m.definition(entry.target).is_none() {
-            let prototype = std.fmt.format("declare {}{} @{}({})", cc, out.name(), name.as_str(), abi.as_str());
-            m.declare(prototype.as_str());
+        let f = m.declare(adapter.as_str(), out, params.as_slice(), .fast, .local = true)!;
+        var thunk = Writer.new(self.unit.*, m, f);
+        let addr = thunk.param(.pointer, 0u32);
+        var args = Vec<Value>.new();
+        args.push(if by_value { thunk.load(ty, addr.id) } else { addr });
+        for i in 1usize..params.len() {
+            args.push(thunk.param(params.get(i).unwrap(), i.as(u32)));
         }
-        std.fmt.format_into(m.globals, "define internal fastcc {} @{}({}) ", out.name(), adapter.as_str(), args.as_str());
-        m.globals.push_str("{\nentry:\n");
-        if ty != .unit_type and ty != .pointer {
-            std.fmt.format_into(m.globals, "  %value = load {}, ptr %receiver, align 1\n", ty.name());
-        }
-        m.globals.push_str("  ");
-        if out != .unit_type {
-            m.globals.push_str("%out = ");
-        }
-        std.fmt.format_into(m.globals, "call {}{} @{}({})\n", cc, out.name(), name.as_str(), values.as_str());
-        if out == .unit_type {
-            m.globals.push_str("  ret void\n");
-        } else {
-            std.fmt.format_into(m.globals, "  ret {} %out\n", out.name());
-        }
-        m.globals.push_str("}\n");
-        adapter
+        let result = thunk.simple(out, name.as_str(), args.as_slice(), cc)!;
+        thunk.finish(result);
+        f
     }
 
     fn vtable(*self, iface: DeclId, subject: TermId) -> !LlvmBackendErr Value {
@@ -91,22 +68,19 @@ impl:dynamic Writer {
             count += 1usize;
         }
         return error LlvmBackendErr.UnsupportedIirOp while count == 0usize;
-        var array = String<>.new();
+        var array = Vec<llvm_kit.Value>.new();
         for j in 0usize..entries.len() {
-            if j != 0usize {
-                array.push_str(", ");
-            }
             if entries.get(j).unwrap() is method? do {
-                let name = self.erased_method(method)!;
-                std.fmt.format_into(array.ref, "ptr @{}", name.as_str());
+                let f = self.erased_method(method)!;
+                array.push(self.f.*.function_address(f).unwrap());
             } else {
                 return error LlvmBackendErr.VerificationFailed while j != 0usize;
-                array.push_str("ptr null");
+                array.push(self.f.*.zero(m.ctx.*.pointer()).unwrap());
             }
         }
-        let id = m.serial();
-        std.fmt.format_into(m.globals, "@.vtable{} = private constant [{} x ptr] [{}]\n", id, entries.len(), array.as_str());
-        self.instruction(.pointer, std.fmt.format("freeze ptr @.vtable{}", id))
+        let table = self.f.*.constant_array(m.ctx.*.pointer(), array.as_slice()).unwrap();
+        let global = m.ir.*.global_constant(table).unwrap();
+        self.keep(.pointer, self.f.*.global_address(global).unwrap())
     }
 
     fn dyn_cast(*self, id: IirInstId, c: Call) -> !LlvmBackendErr Value {
@@ -142,33 +116,32 @@ impl:dynamic Writer {
         let receiver = self.visit(u.input(c.arguments, 0usize).ok_or(LlvmBackendErr.VerificationFailed)!)!;
         let data = self.take(receiver, 0u32, .pointer)!;
         let table = self.take(receiver, m.bits(), .pointer)!;
-        let addr = self.instruction(.pointer, std.fmt.format("getelementptr ptr, ptr %v{}, i32 {}", table.id, slot));
-        let fnptr = self.load(.pointer, addr.id);
+        let addr = self.at_offset(table.id, slot * (m.bits() / 8u32));
+        let fnptr = self.load(.pointer, addr);
         var args = Vec<Value>.new();
+        args.push(data);
+        if u.extra_slice()[base + 2usize].* != 0u32 {
+            self.consume_local(u.input(c.arguments, 0usize).unwrap());
+        }
         for i in 1usize..c.arguments.len() {
             args.push(Value.EMPTY);
         }
         for i in 1usize..c.arguments.len() {
             let flags = u.extra_slice()[base + i + 2usize].*;
             let target = (flags / 256u32).as(usize);
-            return error LlvmBackendErr.VerificationFailed while target >= args.len();
+            return error LlvmBackendErr.VerificationFailed while target == 0usize or target >= args.len();
             let child = u.input(c.arguments, i).ok_or(LlvmBackendErr.VerificationFailed)!;
             let value = if flags % 4u32 == 0u32 { self.visit(child)! } else { self.address(child)! }
+            if flags % 4u32 == 0u32 {
+                self.consume_local(child);
+            }
             args.set(target, value);
-        }
-        let k = self.kind(id)!;
-        var expr = std.fmt.format("call fastcc {} %v{}(ptr %v{}", k.name(), fnptr.id, data.id);
-        for i in 0usize..args.len() {
-            let arg = args.get(i).unwrap();
-            continue while arg.ty == .unit_type;
-            std.fmt.format_into(expr.ref, ", {} %v{}", arg.ty.name(), arg.id);
         }
         if m.pool.*.tag_of(self.core(id)!) == RawTermTag.EFFECT_QUALIFIED {
             return error LlvmBackendErr.VerificationFailed while self.ctx.* == 0u32;
-            std.fmt.format_into(expr.ref, ", ptr %v{}", self.ctx.*);
+            args.push(emit_fn.pointer(self.ctx.*));
         }
-        expr.push_str(")");
-        self.instruction(k, expr)
+        self.call_ptr(self.kind(id)!, fnptr, args.as_slice(), .fast)
     }
 }
 
@@ -215,11 +188,19 @@ test dynamic_method_loads_data_from_an_erased_receiver {
     var world = PoolLayoutWorld<>.new(pool.ref);
     for j in 0u8..2u8 {
         cfg.opt_level = j * 2u8;
-        let m = emit.Program { cgu: plan.groups[0usize], pool: pool.ref, cfg: cfg.ref, world: world.ref }
-        var body = std.fmt.format("define fastcc i32 @{}(i32 %x) ", m.symbol(target));
-        body.push_str("{\n %a = add i32 %x, 3\n ret i32 %a\n}\n");
+        let api = backend.api().unwrap();
+        let ctx = llvm_kit.Context.new(api.ref);
+        let ir = ctx.module("method_test").unwrap();
+        let name = tests.companion_symbol(ctx.ref, ir.ref, plan.groups[0usize], pool.ref, cfg.ref, target);
+        method_object(ctx.ref, ir.ref, name.as_str());
         let obj = backend.compile_cgu(plan.groups[0usize], pool.ref, cfg.ref).unwrap();
-        let companion = backend.compile(body.as_str(), cfg.ref).unwrap();
+        let companion = session.compile(api.ref, ir, cfg.ref).unwrap();
         std.panic.assert_eq(tests.run(obj.as_slice(), .runtime = companion.as_slice()), 42i32);
     }
+}
+
+fn method_object(ctx: *llvm_kit.Context, ir: *llvm_kit.Module, name: str) {
+    let f = ir.function(name, ctx.integer(32u32).unwrap(), 1u32, .convention = .fast).unwrap();
+    let b = f.entry().builder();
+    b.ret(b.add(f.parameter(0u32).unwrap(), f.constant(3u64).unwrap()).unwrap()).unwrap();
 }

@@ -33,11 +33,11 @@ impl:bits Writer {
         return error LlvmBackendErr.VerificationFailed while n > width;
         let boolean = LlvmTypeKind.integer(1u32);
         let lo = self.cast(start, .integer(64u32), false, false)!;
-        self.require_true(self.instruction(boolean, std.fmt.format("icmp ule i64 %v{}, {}", lo.id, width - n)));
+        self.require_true(self.cmp(.ule, lo, self.number(lo.ty, (width - n).as(u64))));
         if end is upper? do {
             let hi = self.cast(upper, .integer(64u32), false, false)!;
-            let expect = self.instruction(.integer(64u32), std.fmt.format("add i64 %v{}, {}", lo.id, n));
-            self.require_true(self.instruction(boolean, std.fmt.format("icmp eq i64 %v{}, %v{}", hi.id, expect.id)));
+            let expect = self.math(.add, lo, self.number(.integer(64u32), (n).as(u64)));
+            self.require_true(self.cmp(.eq, hi, expect));
         }
         lo
     }
@@ -54,7 +54,7 @@ impl:bits Writer {
         let offset = self.selection(lo, hi, k.width(width), input.ty.width(width))!;
         return Value.EMPTY while k == .unit_type;
         let sh = self.cast(offset, input.ty, false, false)!;
-        let shifted = self.instruction(input.ty, std.fmt.format("lshr {} %v{}, %v{}", input.ty.name(), input.id, sh.id));
+        let shifted = self.math(.lshr, input, sh);
         self.take(shifted, 0u32, k)
     }
 
@@ -118,7 +118,7 @@ impl:bits Writer {
                 else => return error LlvmBackendErr.VerificationFailed,
             }
             n = length;
-            offset = self.instruction(.integer(64u32), std.fmt.format("add i64 %v{}, %v{}", offset.id, index.id));
+            offset = self.math(.add, offset, index);
         }
         return error LlvmBackendErr.VerificationFailed while pos != end;
         let write = self.raw(self.visit(rhs)!)!;
@@ -128,12 +128,12 @@ impl:bits Writer {
         let ty = before.ty;
         let sh = self.cast(offset, ty, false, false)!;
         let a = self.cast(write, ty, false, false)!;
-        let word = self.instruction(ty, std.fmt.format("shl {} %v{}, %v{}", ty.name(), a.id, sh.id));
-        let mask = self.instruction(ty, std.fmt.format("lshr {} -1, {}", ty.name(), ty.width(size) - n));
-        let bits = self.instruction(ty, std.fmt.format("shl {} %v{}, %v{}", ty.name(), mask.id, sh.id));
-        let keep = self.instruction(ty, std.fmt.format("xor {} %v{}, -1", ty.name(), bits.id));
-        let cleared = self.instruction(ty, std.fmt.format("and {} %v{}, %v{}", ty.name(), before.id, keep.id));
-        self.store(ptr, self.instruction(ty, std.fmt.format("or {} %v{}, %v{}", ty.name(), cleared.id, word.id)));
+        let word = self.math(.shl, a, sh);
+        let mask = self.math(.lshr, self.signed_number(ty, -1i64), self.number(ty, (ty.width(size) - n).as(u64)));
+        let bits = self.math(.shl, mask, sh);
+        let keep = self.math(.bit_xor, bits, self.signed_number(ty, -1i64));
+        let cleared = self.math(.bit_and, before, keep);
+        self.store(ptr, self.math(.bit_or, cleared, word));
         Value.EMPTY
     }
 

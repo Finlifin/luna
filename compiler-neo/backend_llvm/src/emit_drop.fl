@@ -6,7 +6,7 @@
     context. It contains no pointers into the compiler's IIR storage.
 -}
 use backend.LlvmBackendErr;
-use emit_fn.{Value, Writer, convention}
+use emit_fn.{Value, Writer, pointer}
 use luna_base.{DeclId, ExtraSlice}
 use luna_iir.{Cleanup, DropSite, IirInstId, IirInstView, RawIirOp, TemporaryDrop}
 use luna_pool.{RawTermTag, TermId}
@@ -25,7 +25,7 @@ struct DropCell {
 derive Clone, Copy for DropCell;
 
 struct CleanupFrame {
-    serial: u32,
+    callback: u32,
     data: u32,
     ctx: u32,
     node: u32,
@@ -120,22 +120,39 @@ impl:drops Writer {
                 self.consume_local(s.value);
                 self.set_live(s.target.index(), true);
             },
-            .call_direct(c) => {
-                let call? = unit.direct_call(c) else { return; }
-                for i in 0usize..call.arguments.len() {
-                    let arg? = unit.argument(call, i) else { return; }
-                    if arg.passing == .value {
-                        self.consume_local(arg.value);
-                    }
+            .tuple_value(list) or .array_value(list) => self.consume_inputs(list),
+            .record_value(c) or .union_init(c) or .variant_value(c) or .variant_unit(c) => self.consume_inputs(c.fields),
+            .anon_record(c) => self.consume_inputs(c.inputs),
+            .optional_present(x) => self.consume_local(x),
+            .error_wrap(e) => {
+                if e.kind != .error_check {
+                    self.consume_local(e.source);
+                }
+            },
+            .assign_place(s) => self.consume_local(s.value),
+            .dyn_cast(c) => {
+                if unit.extra_slice().get(c.bindings.start_usize() + 3usize) == 0u32 {
+                    self.consume_inputs(c.arguments);
                 }
             },
             _ => {},
         }
     }
 
+    fn consume_inputs(*self, items: luna_iir.InstList) {
+        for i in 0usize..items.len() {
+            if self.unit.*.input(items, i) is child? do {
+                self.consume_local(child);
+            }
+        }
+    }
+
     fn consume_local(*self, id: IirInstId) {
         let unit = self.unit.*;
         let view = IirInstView<.unit = unit> { id: id }
+        if self.find_cell(id.raw_u32(), u32.MAX, true) is temp? do {
+            self.store(temp.alive, self.number(.integer(1u32), 0u64));
+        }
         if view is .local(local) do {
             self.set_live(local.index(), false);
         }
@@ -165,8 +182,8 @@ impl:drops Writer {
 
     fn invoke_drop(*self, frame: CleanupFrame) {
         return while self.terminated.*;
-        let cc = cont_rt.drop_convention(self.module.*.cfg.*.target.*);
-        std.fmt.format_into(self.text, "  call {}void @flurry_drop_{}(ptr %v{}, i32 1, ptr %v{})\n", cc, frame.serial, frame.data, frame.ctx);
+        let args = [pointer(frame.data), self.number(.integer(32u32), 1u64), pointer(frame.ctx)];
+        let _ = self.call_ptr(.unit_type, pointer(frame.callback), args.as_slice(), self.module.*.call_cc(.cold_cc)).unwrap();
     }
 
     fn finish_drops(*self, depth: usize, leaving: bool) {
@@ -222,57 +239,56 @@ impl:drops Writer {
         self.register_drop(id, cell, d.unwind, d.witness, d.deliveries, false)
     }
 
-    fn register_drop(
+    fn build_drop_thunk(
         *self,
         id: IirInstId,
         cell: DropCell,
-        unwind: bool,
         witness: ?DeclId,
         deliveries: ExtraSlice,
         dynamic: bool,
-    ) -> !LlvmBackendErr Value {
+        frame: u32,
+    ) -> !LlvmBackendErr u32 {
         let m = self.module.*;
         let u = self.unit.*;
-        let cc = cont_rt.drop_convention(m.cfg.*.target.*);
+        let cc = m.call_cc(.cold_cc);
         let number = m.serial();
-        let frame = self.effect_array(2usize + deliveries.len_usize());
-        self.store(frame, Value { ty: .pointer, id: cell.address });
-        self.store(self.at_offset(frame, 8u32), Value { ty: .pointer, id: cell.alive });
-        var thunk = Writer.new(u, m);
-        thunk.ctx = 2u32;
-        thunk.next = 3u32;
-        std.fmt.format_into(thunk.text.ref, "define internal {}void @flurry_drop_{}(ptr %v1, i32 %live, ptr %v2) cold nounwind ", cc, number);
-        thunk.text.push_str("{\nentry:\n");
-        let bit = thunk.load(.pointer, thunk.at_offset(1u32, 8u32));
+        let label = std.fmt.format("flurry_drop_{}", number);
+        let sig = [LlvmTypeKind.pointer, LlvmTypeKind.integer(32u32), LlvmTypeKind.pointer];
+        let callback = m.declare(label.as_str(), .unit_type, sig.as_slice(), cc, .local = true)!;
+        callback.attribute(.cold).unwrap();
+        var thunk = Writer.new(u, m, callback);
+        let record = thunk.param(.pointer, 0u32);
+        thunk.ctx = thunk.param(.pointer, 2u32).id;
+        let bit = thunk.load(.pointer, thunk.at_offset(record.id, 8u32));
         let run = thunk.fresh();
         let done = thunk.fresh();
         thunk.branch(thunk.load(.integer(1u32), bit.id), run, done);
         thunk.mark(run);
         thunk.store(bit.id, thunk.number(.integer(1u32), 0u64));
-        let target = thunk.load(.pointer, 1u32);
+        let target = thunk.load(.pointer, record.id);
         let tag = m.pool.*.tag_of(cell.ty);
         if dynamic or tag == RawTermTag.TRAIT_OBJECT or tag == RawTermTag.TRAIT_OBJECT_NULLARY {
             let data = thunk.load(.pointer, target.id);
             let table = thunk.load(.pointer, thunk.at_offset(target.id, m.bits() / 8u32));
             let code = thunk.load(.pointer, table.id);
             let invoke = thunk.fresh();
-            let needed = thunk.instruction(.integer(1u32), std.fmt.format("icmp ne ptr %v{}, null", code.id));
+            let needed = thunk.cmp(.ne, code, thunk.number(.pointer, 0u64));
             thunk.branch(needed, invoke, done);
             thunk.mark(invoke);
-            std.fmt.format_into(thunk.text.ref, "  call fastcc void %v{}(ptr %v{})\n", code.id, data.id);
+            let args = [data];
+            let _ = thunk.call_ptr(.unit_type, code, args.as_slice(), .fast)!;
         } else {
             let key = u.callee_for(id).ok_or(LlvmBackendErr.UnsupportedIirOp)!;
             return error LlvmBackendErr.VerificationFailed while witness != key.decl;
-            let call_cc = convention(m.link(key).call_conv);
+            let call_cc = m.call_cc(m.link(key).call_conv);
             let name = m.symbol(key);
-            var signature = std.fmt.format("declare {}void @{}(ptr", call_cc, name.as_str());
-            var call = std.fmt.format("  call {}void @{}(ptr %v{}", call_cc, name.as_str(), target.id);
+            var args = Vec<Value>.new();
+            args.push(target);
             for i in 0usize..deliveries.len_usize() {
                 let item = u.deliveries.get(deliveries.start_usize() + i).ok_or(LlvmBackendErr.VerificationFailed)!;
                 if item.source is .from_global_static(global) do {
                     let address = thunk.global_ptr(global)!;
-                    signature.push_str(", ptr");
-                    std.fmt.format_into(call.ref, ", ptr %v{}", address.id);
+                    args.push(address);
                     continue;
                 }
                 let (index, addr) = item.source match {
@@ -284,37 +300,45 @@ impl:drops Writer {
                 }
                 let pos = 16u32 + i.as(u32) * 8u32;
                 self.store(self.at_offset(frame, pos), Value { ty: .pointer, id: self.slot(index)! });
-                let base = thunk.load(.pointer, thunk.at_offset(1u32, pos));
+                let base = thunk.load(.pointer, thunk.at_offset(record.id, pos));
                 let kind = m.kind(u.locals.get(index).ok_or(LlvmBackendErr.VerificationFailed)!.core)!;
                 let value = if addr { base } else { thunk.load(kind, base.id) }
                 continue while value.ty == .unit_type;
-                std.fmt.format_into(signature.ref, ", {}", value.ty.name());
-                std.fmt.format_into(call.ref, ", {} %v{}", value.ty.name(), value.id);
+                args.push(value);
             }
-            signature.push_str(")");
-            if m.definition(key).is_none() {
-                m.declare(signature.as_str());
-            }
-            call.push_str(")\n");
-            thunk.text.push_str(call.as_str());
+            let _ = thunk.simple(.unit_type, name.as_str(), args.as_slice(), call_cc)!;
         }
         thunk.jump(done);
         thunk.mark(done);
         thunk.finish(Value.EMPTY);
-        thunk.text.push_str("}\n");
-        m.globals.push_str(thunk.text.as_str());
+        self.function_ptr(callback).id
+    }
+
+    fn register_drop(
+        *self,
+        id: IirInstId,
+        cell: DropCell,
+        unwind: bool,
+        witness: ?DeclId,
+        deliveries: ExtraSlice,
+        dynamic: bool,
+    ) -> !LlvmBackendErr Value {
+        let frame = self.effect_array(2usize + deliveries.len_usize());
+        self.store(frame, Value { ty: .pointer, id: cell.address });
+        self.store(self.at_offset(frame, 8u32), Value { ty: .pointer, id: cell.alive });
+        let callback = self.build_drop_thunk(id, cell, witness, deliveries, dynamic, frame)!;
         let ctx = if self.ctx.* != 0u32 { self.ctx.* } else { self.root_context() }
         var node = 0u32;
         if unwind and self.ctx.* != 0u32 {
             node = self.effect_array(4usize);
             self.store(node, self.load(.pointer, ctx));
-            let fnptr = self.instruction(.pointer, std.fmt.format("freeze ptr @flurry_drop_{}", number));
+            let fnptr = pointer(callback);
             self.store(self.at_offset(node, 8u32), fnptr);
             self.store(self.at_offset(node, 16u32), Value { ty: .pointer, id: frame });
             self.store(self.at_offset(node, 24u32), self.number(.integer(64u32), 1u64));
             self.store(ctx, Value { ty: .pointer, id: node });
         }
-        self.cleanup_frames.push(CleanupFrame { serial: number, data: frame, ctx: ctx, node: node, replace: null, unwind: unwind });
+        self.cleanup_frames.push(CleanupFrame { callback: callback, data: frame, ctx: ctx, node: node, replace: null, unwind: unwind });
         Value.EMPTY
     }
 }
@@ -367,14 +391,26 @@ test cleanup_calls_selected_method_once_with_runtime_dependency {
     let backend = LlvmBackend.open().unwrap();
     var cfg = tests.config(0u8, .native_object);
     let plan = CguPlan.build(units, cfg, pool.ref);
-    var world = PoolLayoutWorld<>.new(pool.ref);
     for j in 0u8..2u8 {
         cfg.opt_level = j * 2u8;
-        let module = emit.Program { cgu: plan.groups[0usize], pool: pool.ref, cfg: cfg.ref, world: world.ref }
-        var drop = std.fmt.format("define fastcc void @{}(ptr %x, ptr %env) ", module.symbol(method));
-        drop.push_str("{\n %a = load i32, ptr %x\n %b = load i32, ptr %env\n %c = add i32 %a, %b\n store i32 %c, ptr %env\n ret void\n}\n");
+        let api = backend.api().unwrap();
+        let ctx = llvm_kit.Context.new(api.ref);
+        let ir = ctx.module("drop_test").unwrap();
+        let name = tests.companion_symbol(ctx.ref, ir.ref, plan.groups[0usize], pool.ref, cfg.ref, method);
+        drop_object(ctx.ref, ir.ref, name.as_str());
         let obj = backend.compile_cgu(plan.groups[0usize], pool.ref, cfg.ref).unwrap();
-        let impl_obj = backend.compile(drop.as_str(), cfg.ref).unwrap();
+        let impl_obj = session.compile(api.ref, ir, cfg.ref).unwrap();
         std.panic.assert_eq(tests.run(obj.as_slice(), .runtime = impl_obj.as_slice()), 42i32);
     }
+}
+
+fn drop_object(ctx: *llvm_kit.Context, ir: *llvm_kit.Module, name: str) {
+    let inputs = [ctx.pointer(), ctx.pointer()];
+    let f = ir.procedure(name, inputs.as_slice(), .convention = .fast).unwrap();
+    let b = f.entry().builder();
+    let ty = ctx.integer(32u32).unwrap();
+    let arg = unsafe { b.indirect(f.parameter(0u32).unwrap(), ty) }.unwrap();
+    let env = unsafe { b.indirect(f.parameter(1u32).unwrap(), ty) }.unwrap();
+    b.store(env, b.add(b.load(arg).unwrap(), b.load(env).unwrap()).unwrap()).unwrap();
+    b.ret_void().unwrap();
 }

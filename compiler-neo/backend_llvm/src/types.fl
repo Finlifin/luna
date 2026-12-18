@@ -25,28 +25,29 @@ pub enum LlvmTypeKind {
 derive Clone, Copy, Eq, Debug for LlvmTypeKind;
 
 impl LlvmTypeKind {
-    fn name(self) -> String<> {
+    fn lower(self, ctx: *llvm_kit.Context) -> &ctx llvm_kit.Type {
         self match {
-            .unit_type => String<>.from_str("void"),
-            .integer(bits) or .aggregate(bits) => std.fmt.format("i{}", bits),
-            .half => String<>.from_str("half"),
-            .bfloat => String<>.from_str("bfloat"),
-            .single => String<>.from_str("float"),
-            .double => String<>.from_str("double"),
-            .pointer => String<>.from_str("ptr"),
+            .unit_type => ctx.structure(Slice<llvm_kit.Type>.empty()).unwrap(),
+            .integer(bits) or .aggregate(bits) => ctx.integer(bits).unwrap(),
+            .pointer => ctx.pointer(),
+            .half => ctx.floating(.half),
+            .bfloat => ctx.floating(.bfloat),
+            .single => ctx.floating(.single),
+            .double => ctx.floating(.double),
             .registers { bytes, mask, lane } => {
                 if lane != 0u8 {
-                    let count = bytes / lane.as(u32);
-                    return std.fmt.format("[{} x {}]", count, if lane == 8u8 { "double" } else { "float" });
+                    let element = lane match {
+                        2u8 => ctx.floating(.half),
+                        3u8 => ctx.floating(.bfloat),
+                        4u8 => ctx.floating(.single),
+                        _ => ctx.floating(.double),
+                    }
+                    return ctx.array(element, (bytes / (if lane == 3u8 { 2u32 } else { lane.as(u32) })).as(u64)).unwrap();
                 }
-                let mut = bytes.min(8u32);
-                let first = abi.register_name(mut, mask % 2u8 != 0u8);
+                let first = abi.register(ctx, bytes.min(8u32), mask % 2u8 != 0u8);
                 return first while bytes <= 8u32;
-                let second = abi.register_name(bytes - 8u32, mask >= 2u8);
-                var output = String<>.from_str("{ ");
-                std.fmt.format_into(output.ref, "{}, {}", first.as_str(), second.as_str());
-                output.push_str(" }");
-                output
+                let parts = [first, abi.register(ctx, bytes - 8u32, mask >= 2u8)];
+                ctx.structure(parts.as_slice()).unwrap()
             },
         }
     }

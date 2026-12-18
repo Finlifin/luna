@@ -35,11 +35,11 @@ handler 分支可以产生新的错误，输出错误行独立计算。不能因
 
 ### 前置与后置 catch
 
-最多有一个前置 catch 和一个后置 catch，分别放在普通 arm 之前和之后。只有一个 catch 时按后置处理。二者只在输入是错误时执行，绑定的是原始完整错误限定值，而不是已经剥去标签的载荷。
+最多有一个前置 catch 和一个后置 catch，分别放在普通 arm 之前和之后。普通 arm 之前的 catch 是前置分支，之后的是后置分支。没有普通 arm 时，单独的 catch 按后置处理。二者只在输入是错误时执行，绑定的是原始完整错误限定值，而不是已经剥去标签的载荷。
 
-错误路径依次执行前置 catch、匹配的普通 arm、后置 catch。任何一步显式退出时，不再执行同一路径的后续步骤。
+错误路径先执行前置 catch，再按顺序尝试普通 arm。任何一步显式退出时，保留该步的控制流和返回值。
 
-存在后置 catch 时，普通 arm 的普通完成不提前结束消去：其值被丢弃，然后执行后置 catch；后置路径交付错误路径的最终结果或执行显式控制动作。没有普通 arm 匹配时也进入后置 catch。
+命中的普通 arm 直接交付结果并结束消去。只有普通 arm 全部未命中时才执行后置 catch。没有后置 catch 时，未覆盖的错误需要合法的传播路径。
 
 前置和普通 arm 对错误的观察、后置对完整值的交付必须满足资源规则。不隐式复制一次性载荷；如果某步已经移出后续仍需要的部分，不能再把完整错误当作有效值。
 
@@ -70,21 +70,20 @@ test {
 
 输出 1。错误处理没有重新执行 load_number，也不会从 return 之后继续执行它。
 
-### 共同观察与共同结果
+### 共同观察与未匹配时的结果
 
 ~~~flurry
 test {
     let value = load_number(false, true)! {
         catch _ => println("before"),
-        InputErr.Missing => println("missing"),
-        ParseErr.Invalid => println("invalid"),
+        InputErr.Missing => { println("missing"); 3u32 },
         catch _ => 9u32,
     }
     println("{}", value);
 }
 ~~~
 
-依次输出 before、missing、9。若输入成功，两个 catch 均不执行，直接得到 42。
+依次输出 before、missing、3。若输入为 ParseErr.Invalid，则输出 before、9。若输入成功，两个 catch 均不执行，直接得到 42。
 
 ### 后置 catch 控制重试
 
@@ -99,8 +98,8 @@ fn with_retry() -> !RetryErr u32 {
     var number = 0u32;
     while :retry_loop true {
         let value = attempt(number)! {
-            .Again => println("retry requested"),
             catch failure => {
+                println("retry requested");
                 if number < 2u32 {
                     number += 1u32;
                     continue retry_loop;
@@ -132,7 +131,7 @@ Rust Result 与 Zig error union 都提供成功／错误结果；C 可用返回�
 1. 只求值一次被消去表达式，保存完整结果及责任。
 2. 成功时交付成功载荷，跳过全部错误 arm。
 3. 错误时先执行前置 catch，再选择普通错误分支。
-4. 存在后置 catch 时，将普通分支完成接到后置入口；无匹配也接到该入口。
+4. 普通分支完成时交付结果。仅将未匹配路径接到后置 catch 入口。
 5. 没有后置 catch 时，匹配分支交付结果，未覆盖错误按剩余路径传播。
 6. 每个退出边按实际剩余责任清理，不复制整个错误供各步骤任意消费。
 

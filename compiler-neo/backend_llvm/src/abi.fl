@@ -43,8 +43,16 @@ use emit_fn.{Value, Writer}
 use luna_iir.CallConv;
 use luna_pool.{RawTermTag, TermId}
 
-fn register_name(bytes: u32, fp: bool) -> String<> {
-    if fp { String<>.from_str(if bytes == 4u32 { "float" } else { "double" }) } else { std.fmt.format("i{}", bytes * 8u32) }
+fn register(ctx: *llvm_kit.Context, bytes: u32, fp: bool) -> &ctx llvm_kit.Type {
+    return ctx.integer(bytes * 8u32).unwrap() while not fp;
+    ctx
+        .floating(
+            bytes match {
+                2u32 => .half,
+                4u32 => .single,
+                _ => .double,
+            },
+        )
 }
 
 fn is_foreign(cc: CallConv) -> bool = cc != .flurry_fast and cc != .cold_cc;
@@ -64,16 +72,37 @@ fn direct(ty: LlvmTypeKind) -> CAbiParamPlan {
     CAbiParamPlan { class: .direct_reg, byte_size: 0u64, align: 1u32, wire_ty: ty }
 }
 
-fn parameter(plan: CAbiParamPlan, target: TargetSpec) -> String<> {
-    plan.class match {
-        .indirect_sret => std.fmt.format("ptr sret([{} x i8]) align {}", plan.byte_size, plan.align),
-        .indirect_byval => {
-            if target.arch == .aarch64 or (target.arch == .x86_64 and target.os == .windows) {
-                return String<>.from_str("ptr");
+-- Native AArch64 and Win64 callees receive a pointer to the caller's copy.
+-- SysV uses byval and the stack copy is materialized by the target backend.
+fn parameter(
+    ctx: *llvm_kit.Context,
+    plan: CAbiParamPlan,
+    target: TargetSpec,
+    index: u32,
+    def: ?llvm_kit.Function,
+    site: ?llvm_kit.CallSite,
+) -> !LlvmBackendErr void {
+    return while plan.class != .indirect_sret and plan.class != .indirect_byval;
+    let storage = ctx.array(ctx.integer(8u32).unwrap(), plan.byte_size).unwrap();
+    let attrs =
+        [
+            if plan.class == .indirect_sret { llvm_kit.ParameterAttribute.sret(storage) } else { llvm_kit.ParameterAttribute.byval(storage) },
+            llvm_kit.ParameterAttribute.align(plan.align),
+        ];
+    for i in 0usize..2usize {
+        continue while i == 0usize
+            and plan.class == .indirect_byval
+            and (target.arch == .aarch64 or (target.arch == .x86_64 and target.os == .windows));
+        if def is f? do {
+            f.parameter_attribute(index, attrs[i].*)! {
+                _ => return error LlvmBackendErr.VerificationFailed,
             }
-            std.fmt.format("ptr byval([{} x i8]) align {}", plan.byte_size, plan.align)
-        },
-        _ => plan.wire_ty.name(),
+        }
+        if site is c? do {
+            c.parameter_attribute(index, attrs[i].*)! {
+                _ => return error LlvmBackendErr.VerificationFailed,
+            }
+        }
     }
 }
 
@@ -84,14 +113,20 @@ struct Classification {
     count: u32 = 0u32,
     lane: u32 = 0u32,
     homogeneous: bool = true,
+    bf: bool = false,
 }
 
 impl:classify Program {
-    fn call_cc(*self, cc: CallConv) -> str {
+    fn call_cc(*self, cc: CallConv) -> llvm_kit.CallingConvention {
         let arch = self.cfg.*.target.arch.*;
-        return cont_rt.drop_convention(self.cfg.*.target.*) while cc == .cold_cc;
-        return "" while cc == .stdcall and arch != .x86;
-        emit_fn.convention(cc)
+        cc match {
+            .flurry_fast => .fast,
+            .cold_cc => if arch == .x86 or arch == .x86_64 { .cold } else { .c },
+            .stdcall if arch == .x86 => .stdcall,
+            .win64 => .win64,
+            .sysv64 => .sysv64,
+            _ => .c,
+        }
     }
 
     fn classify_fields(*self, core: TermId, offset: u64, parts: *Classification, depth: u32) -> !LlvmBackendErr void {
@@ -106,6 +141,17 @@ impl:classify Program {
         if def is d? do {
             if d.kind == .transparent {
                 return self.classify_fields(self.member(core, 0usize)!, offset, parts, depth + 1u32);
+            }
+            if d.kind == .shared_storage {
+                var largest = 0u32;
+                let prior = parts.count.*;
+                for j in 0usize..d.fields.len_usize() {
+                    parts.count.* = prior;
+                    self.classify_fields(self.member(core, j)!, offset, parts, depth + 1u32)!;
+                    largest = largest.max(parts.count.* - prior);
+                }
+                parts.count.* = prior + largest;
+                return;
             }
             fields = d.kind == .structure or d.kind == .packed_byte or d.kind == .product or d.kind == .array;
             if d.kind == .array {
@@ -125,7 +171,11 @@ impl:classify Program {
         if offset % layout.align.as(u64) != 0u64 {
             parts.unaligned.* = true;
         }
-        let fp = ty == .single or ty == .double;
+        let fp = ty.floating();
+        if parts.lane.* != 0u32 and parts.bf.* != (ty == .bfloat) {
+            parts.homogeneous.* = false;
+        }
+        parts.bf.* = ty == .bfloat;
         if not fp or (parts.lane.* != 0u32 and parts.lane.* != layout.size.as(u32)) {
             parts.homogeneous.* = false;
         }
@@ -159,14 +209,17 @@ impl:classify Program {
                 plan.wire_ty = .pointer;
             } else if size <= 16u32 {
                 let fp = builtin.math.bit_and(parts.fp, builtin.math.bit_xor(parts.integer, 3u8));
-                if fp != 0u8 {
+                if fp != 0u8 or (size > 8u32 and layout.align < 16u32) {
                     plan.wire_ty = .registers { bytes: size, mask: fp, lane: 0u8 }
                 }
             }
         }
+        if target.arch == .aarch64 and size > 8u32 and size <= 16u32 and layout.align < 16u32 {
+            plan.wire_ty = .registers { bytes: size, mask: 0u8, lane: 0u8 }
+        }
         if target.arch == .aarch64 and parts.homogeneous and parts.count <= 4u32 and parts.lane * parts.count == size {
             plan.class = .direct_reg;
-            plan.wire_ty = .registers { bytes: size, mask: 0u8, lane: parts.lane.as(u8) }
+            plan.wire_ty = .registers { bytes: size, mask: 0u8, lane: if parts.bf { 3u8 } else { parts.lane.as(u8) } }
         }
         plan
     }
@@ -175,17 +228,21 @@ impl:classify Program {
 impl:abi_values Writer {
     fn transfer(*self, v: Value, k: LlvmTypeKind) -> Value {
         return v while v.ty == k or v.ty == .unit_type;
-        if (v.ty matches .registers { bytes: _, mask: _, lane: _ }) or (k matches .registers { bytes: _, mask: _, lane: _ }) {
-            let slot = self.result_slot(v.ty);
-            self.store(slot, v);
-            return self.load(k, slot);
-        }
         let bits = self.module.*.bits();
         let a = v.ty.width(bits);
         let b = k.width(bits);
-        return Value { ty: k, id: v.id } while a == b;
-        let op = if a < b { "zext" } else { "trunc" }
-        self.instruction(k, std.fmt.format("{} i{} %v{} to i{}", op, a, v.id, b))
+        if (v.ty matches .registers { bytes: _, mask: _, lane: _ }) or (k matches .registers { bytes: _, mask: _, lane: _ }) {
+            let storage = LlvmTypeKind.aggregate(a.max(b));
+            let slot = self.result_slot(storage);
+            self.store(slot, self.number(storage, 0u64));
+            self.store(slot, v);
+            return self.load(k, slot);
+        }
+        if a == b {
+            return self.convert(.bitcast, v, k) while v.ty.floating() or k.floating();
+            return Value { ty: k, id: v.id }
+        }
+        self.convert(if a < b { .zext } else { .trunc }, v, k)
     }
 }
 

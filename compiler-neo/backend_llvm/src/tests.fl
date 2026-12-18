@@ -3,7 +3,7 @@ use luna_base.Digest128;
 use std.prelude.*;
 
 test llvm_backend_abi_identity {
-    std.panic.assert_eq(LLVM_BACKEND_ABI_VERSION, 23u32);
+    std.panic.assert_eq(LLVM_BACKEND_ABI_VERSION, 24u32);
     let backend = LlvmBackend.new();
     let id = backend.backend_abi_id();
     std.panic.assert(id != Digest128.ZERO);
@@ -129,4 +129,17 @@ test debug_metadata_and_cross_target_selection {
     cfg.target.env = .msvc;
     let win = backend.compile_cgu(cgu, pool.ref, cfg.ref).unwrap();
     std.panic.assert(win.get(0usize) == 100u8 and win.get(1usize) == 134u8);
+}
+
+fn companion_symbol(
+    ctx: *llvm_kit.Context,
+    ir: *llvm_kit.Module,
+    cgu: *luna_iir.CguUnit<>,
+    pool: *SemanticPool<>,
+    cfg: *CodegenConfig,
+    key: PhysicalCodegenKey,
+) -> String<> {
+    var world = luna_pool.PoolLayoutWorld<>.new(pool);
+    let program = emit.Program { ctx: ctx, ir: ir, cgu: cgu, pool: pool, cfg: cfg, world: world.ref }
+    program.symbol(key)
 }

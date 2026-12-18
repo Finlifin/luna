@@ -43,7 +43,7 @@ impl:patterns Writer {
                 } else {
                     self.frozen(TermId.from_raw(lo).ok_or(LlvmBackendErr.VerificationFailed)!, t, 0u32)!
                 }
-                let ok = self.instruction(.integer(1u32), std.fmt.format("icmp eq {} %v{}, %v{}", v.ty.name(), v.id, expected.id));
+                let ok = self.compare_values(v, expected, 69u32, false, t)!;
                 self.test_pattern(ok, fail);
             },
             op == RawPatOp.OR => {
@@ -64,7 +64,7 @@ impl:patterns Writer {
             op == RawPatOp.OPTIONAL_ABSENT or op == RawPatOp.OPTIONAL_PRESENT => {
                 let some = op == RawPatOp.OPTIONAL_PRESENT;
                 let tag = self.tag_value(v, t, 2u32)!;
-                let ok = self.instruction(.integer(1u32), std.fmt.format("icmp eq {} %v{}, {}", tag.ty.name(), tag.id, some.select(1u32, 0u32)));
+                let ok = self.cmp(.eq, tag, self.number(tag.ty, some.select(1u64, 0u64)));
                 self.test_pattern(ok, fail);
                 if some {
                     let inner = TermId.from_raw(m.pool.*.data_of(t)).ok_or(LlvmBackendErr.VerificationFailed)!;
@@ -84,7 +84,7 @@ impl:patterns Writer {
                     let decl = m.nominal(t).ok_or(LlvmBackendErr.VerificationFailed)!;
                     let tag = self.tag_value(v, t, decl.fields.len)!;
                     let target = if op == RawPatOp.VARIANT_UNIT { hi } else { u.pattern_word(cursor).ok_or(LlvmBackendErr.VerificationFailed)! }
-                    self.test_pattern(self.instruction(.integer(1u32), std.fmt.format("icmp eq {} %v{}, {}", tag.ty.name(), tag.id, target)), fail);
+                    self.test_pattern(self.cmp(.eq, tag, self.number(tag.ty, (target).as(u64))), fail);
                     return while op == RawPatOp.VARIANT_UNIT;
                     cursor += 1usize;
                     kind = m.member(t, target.as(usize))!;

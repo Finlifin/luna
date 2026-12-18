@@ -8,7 +8,7 @@ use types.LlvmTypeKind;
 impl:control Writer {
     fn result_slot(*self, k: LlvmTypeKind) -> u32 {
         return 0u32 while k == .unit_type;
-        self.instruction(.pointer, std.fmt.format("alloca {}, align 16", k.name())).id
+        self.keep(.pointer, self.f.*.aligned_slot(self.ty(k), 16u32).unwrap().address()).id
     }
 
     fn short(*self, b: Binary, and_op: bool) -> !LlvmBackendErr Value {
@@ -64,8 +64,10 @@ impl:control Writer {
 
     fn decision_tree(*self, s: Switch, source: Value, ty: luna_pool.TermId, slot: u32, end: u32, fail: ?u32) -> !LlvmBackendErr void {
         let unit = self.unit.*;
-        let base = self.next.*;
-        self.next.* += s.root + 1u32;
+        let base = self.blocks.len().as(u32);
+        for _ in 0u32..s.root + 1u32 {
+            let _ = self.fresh();
+        }
         self.jump(base + s.root);
         for i in 0usize..(s.root.as(usize) + 1usize) {
             let d = unit.decision(s, DecisionIdx.new(i).unwrap()).ok_or(LlvmBackendErr.VerificationFailed)!;
@@ -98,7 +100,7 @@ impl:control Writer {
                         },
                         else => return error LlvmBackendErr.VerificationFailed,
                     }
-                    let cond = self.instruction(.integer(1u32), std.fmt.format("icmp eq {} %v{}, %v{}", input.ty.name(), input.id, value.id));
+                    let cond = self.compare_values(input, value, 69u32, false, core)!;
                     self.branch(cond, base + yes.index().as(u32), base + no.index().as(u32));
                 },
                 .bind { local_pattern, next } => {
@@ -112,12 +114,17 @@ impl:control Writer {
                     return error LlvmBackendErr.UnsupportedIirOp while implementation.is_some();
                     let tag = self.tag_value(input, core, domain)!;
                     let miss = if fallback is fall? do { base + fall.index().as(u32) } else { self.fresh() }
-                    std.fmt.format_into(self.text, "  switch {} %v{}, label %b{} [\n", tag.ty.name(), tag.id, miss);
+                    var cases = Vec<llvm_kit.Value>.new();
+                    var blocks = Vec<llvm_kit.BasicBlock>.new();
                     for j in 0usize..targets.len_usize() / 2usize {
                         let edge = unit.tag_target(targets, j).ok_or(LlvmBackendErr.VerificationFailed)!;
-                        std.fmt.format_into(self.text, "    {} {}, label %b{}\n", tag.ty.name(), edge.tag, base + edge.target.index().as(u32));
+                        cases.push(self.f.*.constant_of(self.ty(tag.ty), edge.tag.as(u64)).unwrap());
+                        blocks.push(self.block(base + edge.target.index().as(u32)));
                     }
-                    self.text.push_str("  ]\n");
+                    self.builder.switch(self.get(tag.id), self.block(miss), cases.as_slice(), blocks.as_slice())! {
+                        _ => return error LlvmBackendErr.VerificationFailed,
+                    }
+                    self.terminated.* = true;
                     if fallback.is_none() {
                         self.mark(miss);
                         self.trap();
@@ -131,23 +138,16 @@ impl:control Writer {
         let k = self.kind(id)!;
         let slot = self.result_slot(k);
 
-        -- Loop-carried locals and the result slot outlive an iteration.
-        -- Restore the stack on all backedges and exits, after cleanup,
-        -- to retire temporary call arguments and suspended request slots.
-        self.module.*.declare("declare ptr @llvm.stacksave.p0()");
-        self.module.*.declare("declare void @llvm.stackrestore.p0(ptr)");
-        let base = self.instruction(.pointer, String<>.from_str("call ptr @llvm.stacksave.p0()"));
+        -- All fixed stack slots belong to the entry block. Backedges reuse them.
         let body = self.fresh();
         let end = self.fresh();
         self.loops.push(LoopTarget { depth: self.cleanup_frames.len(), local: l.label.index(), repeat: body, end: end, slot: slot });
         self.jump(body);
         self.mark(body);
-        std.fmt.format_into(self.text, "  call void @llvm.stackrestore.p0(ptr %v{})\n", base.id);
         let _ = self.visit(l.body)!;
         self.jump(body);
         let _ = self.loops.pop();
         self.mark(end);
-        std.fmt.format_into(self.text, "  call void @llvm.stackrestore.p0(ptr %v{})\n", base.id);
         self.load(k, slot)
     }
 
@@ -159,6 +159,7 @@ impl:control Writer {
             continue while target.local != local;
             if result is value? do {
                 let v = self.visit(value)!;
+                self.consume_local(value);
                 if target.slot != 0u32 {
                     self.store(target.slot, v);
                 }

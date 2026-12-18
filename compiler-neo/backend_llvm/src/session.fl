@@ -55,19 +55,11 @@ fn triple(target: TargetSpec) -> !LlvmErr String<> {
     if abi.is_empty() { std.fmt.format("{}-{}", arch, os) } else { std.fmt.format("{}-{}-{}", arch, os, abi) }
 }
 
-fn compile(api: *Llvm, text: str, cfg: *CodegenConfig, runtime: bool, harness: bool) -> !LlvmErr Vec<u8> {
+fn compile(api: *Llvm, module: llvm_kit.Module, cfg: *CodegenConfig) -> !LlvmErr Vec<u8> {
     let name = triple(cfg.target.*)!;
     let options = TargetOptions { triple: name.as_str(), opt_level: if cfg.opt_size.* > 0u8 { 2u8 } else { cfg.opt_level.* } }
     let machine = TargetMachine.create(api, options)!;
-    let context = Context.new(api);
-    let module = if text.is_empty() { context.module("luna")! } else { context.parse_ir(text)! }
     machine.configure(module.ref)!;
-    if runtime {
-        cont_rt.runtime(context.ref, module.ref, cfg.target.*)!;
-    }
-    if harness {
-        probe.harness(context.ref, module.ref)!;
-    }
     if cfg.debug.* != .none {
         let detail = if cfg.debug.* == .full { DebugDetail.full } else { DebugDetail.lines }
         let debug = module.debug_info("luna.fl", ".", detail, options.opt_level != 0u8)!;

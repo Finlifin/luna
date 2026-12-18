@@ -18,7 +18,7 @@ impl:data Writer {
         if v.ty.floating() or k.floating() {
             let bits = self.module.*.bits();
             return error LlvmBackendErr.UnsupportedIirOp while v.ty.width(bits) != k.width(bits);
-            return self.instruction(k, std.fmt.format("bitcast {} %v{} to {}", v.ty.name(), v.id, k.name()));
+            return self.convert(.bitcast, v, k);
         }
         self.cast(v, k, false, false)
     }
@@ -37,7 +37,7 @@ impl:data Writer {
         return error LlvmBackendErr.VerificationFailed while offset > width or n > width - offset;
         var a = self.raw(v)!;
         if offset != 0u32 {
-            a = self.instruction(a.ty, std.fmt.format("lshr i{} %v{}, {}", width, a.id, offset));
+            a = self.math(.lshr, a, self.number(a.ty, (offset).as(u64)));
         }
         let sub = self.cast(a, .integer(n), false, false)!;
         self.reinterpret(sub, k)
@@ -52,21 +52,21 @@ impl:data Writer {
         let k = LlvmTypeKind.integer(width);
         var source = self.cast(self.raw(v)!, k, false, false)!;
         if offset != 0u32 {
-            source = self.instruction(k, std.fmt.format("shl i{} %v{}, {}", width, source.id, offset));
+            source = self.math(.shl, source, self.number(k, (offset).as(u64)));
         }
         var preserved = self.raw(base)!;
         if overwrite and n < width {
-            var mask = self.instruction(k, std.fmt.format("lshr i{} -1, {}", width, width - n));
+            var mask = self.math(.lshr, self.signed_number(k, -1i64), self.number(k, (width - n).as(u64)));
             if offset != 0u32 {
-                mask = self.instruction(k, std.fmt.format("shl i{} %v{}, {}", width, mask.id, offset));
+                mask = self.math(.shl, mask, self.number(k, (offset).as(u64)));
             }
-            let clear = self.instruction(k, std.fmt.format("xor i{} %v{}, -1", width, mask.id));
-            preserved = self.instruction(k, std.fmt.format("and i{} %v{}, %v{}", width, preserved.id, clear.id));
+            let clear = self.math(.bit_xor, mask, self.signed_number(k, -1i64));
+            preserved = self.math(.bit_and, preserved, clear);
         }
         if n == width {
             return self.reinterpret(source, base.ty);
         }
-        let result = self.instruction(k, std.fmt.format("or i{} %v{}, %v{}", width, preserved.id, source.id));
+        let result = self.math(.bit_or, preserved, source);
         self.reinterpret(result, base.ty)
     }
 
@@ -96,14 +96,19 @@ impl:data Writer {
 
     fn member(*self, core: TermId, index: usize) -> !LlvmBackendErr TermId = self.module.*.member(core, index);
 
-    fn aggregate(*self, id: IirInstId, fields: InstList) -> !LlvmBackendErr Value {
+    fn aggregate(*self, id: IirInstId, fields: InstList, .mapping: luna_base.ExtraSlice = luna_base.ExtraSlice.EMPTY) -> !LlvmBackendErr Value {
         let core = self.core(id)!;
         let k = self.kind(id)!;
         var result = self.number(k, 0u64);
         for i in 0usize..fields.len() {
             let child = self.unit.*.input(fields, i).ok_or(LlvmBackendErr.VerificationFailed)!;
             let val = self.visit(child)!;
-            let offset = self.field_offset(core, i)!;
+            var index = i;
+            if mapping.len != 0u32 {
+                return error LlvmBackendErr.VerificationFailed while mapping.len_usize() != fields.len();
+                index = self.unit.*.extra_slice().get(mapping.start_usize() + i).ok_or(LlvmBackendErr.VerificationFailed)!.as(usize);
+            }
+            let offset = self.field_offset(core, index)!;
             result = self.put(result, val, offset, false)!;
         }
         result
@@ -133,9 +138,21 @@ impl:data Writer {
         let core = self.core(p.base)!;
         if pointer {
             let stored = TermId.from_raw(self.module.*.pool.*.data_of(core)).ok_or(LlvmBackendErr.VerificationFailed)!;
+            if p.variant is variant? do {
+                let m = self.module.*;
+                let payload = self.member(stored, variant.as(usize))!;
+                let layout = m.layout(stored)!;
+                let offset = if m.pool.*.tag_of(payload) == RawTermTag.RECORD { self.field_offset(payload, p.index.as(usize))! } else { 0u32 }
+                return error LlvmBackendErr.UnsupportedIirOp while offset % 8u32 != 0u32;
+                let count = m.nominal(stored).ok_or(LlvmBackendErr.VerificationFailed)!.fields.len;
+                let tag = self.tag_value(self.load(m.kind(stored)!, value.id), stored, count)!;
+                let valid = self.cmp(.eq, tag, self.number(tag.ty, variant.as(u64)));
+                let addr = emit_fn.pointer(self.at_offset(value.id, layout.align + offset / 8u32));
+                return self.choose(valid, addr, self.number(.pointer, 0u64));
+            }
             let offset = self.field_offset(stored, p.index.as(usize))!;
             return error LlvmBackendErr.UnsupportedIirOp while offset % 8u32 != 0u32;
-            return self.instruction(.pointer, std.fmt.format("getelementptr i8, ptr %v{}, i64 {}", value.id, offset / 8u32));
+            return emit_fn.pointer(self.at_offset(value.id, offset / 8u32));
         }
         self.take(value, self.field_offset(core, p.index.as(usize))!, self.kind(id)!)
     }
@@ -172,19 +189,8 @@ impl:data Writer {
         let info = m.cfg.*.info.*.ok_or(LlvmBackendErr.VerificationFailed)!;
         let owner = String<>.from_str(info.strings.*.get(s).ok_or(LlvmBackendErr.VerificationFailed)!);
         let text = owner.as_str();
-        let serial = m.serial();
         let bytes = luna_base.str_as_bytes(text);
-        let hex = "0123456789ABCDEF";
-        std.fmt.format_into(m.globals, "@.s{} = private unnamed_addr constant [{} x i8] c\"", serial, bytes.len());
-        for i in 0usize..bytes.len() {
-            let hi = (bytes[i].* / 16u8).as(u64);
-            let lo = (bytes[i].* % 16u8).as(u64);
-            m.globals.push_str("\\");
-            m.globals.push_str(hex.slice(hi, hi + 1u64).unwrap());
-            m.globals.push_str(hex.slice(lo, lo + 1u64).unwrap());
-        }
-        m.globals.push_str("\"\n");
-        let addr = self.instruction(.pointer, std.fmt.format("freeze ptr @.s{}", serial));
+        let addr = self.keep(.pointer, self.f.*.global_bytes(text));
         let len = self.number(.integer(m.bits()), bytes.len().as(u64));
         let ptr = self.put(self.number(ty, 0u64), addr, 0u32, false)!;
         self.put(ptr, len, m.bits(), false)
@@ -251,10 +257,10 @@ impl:indexing Writer {
         let item = m.child(core, 2usize)!;
         let size = m.layout(item)!.size;
         let pos = self.cast(self.visit(index)!, .integer(64u32), false, false)!;
-        let ok = self.instruction(.integer(1u32), std.fmt.format("icmp ult i64 %v{}, {}", pos.id, n));
+        let ok = self.cmp(.ult, pos, self.number(pos.ty, (n).as(u64)));
         self.require_true(ok);
-        let offset = self.instruction(.integer(64u32), std.fmt.format("mul i64 %v{}, {}", pos.id, size));
-        self.instruction(.pointer, std.fmt.format("getelementptr i8, ptr %v{}, i64 %v{}", ptr, offset.id)).id
+        let offset = self.math(.mul, pos, self.number(.integer(64u32), (size).as(u64)));
+        self.gep(ptr, offset).id
     }
 
     fn element(*self, id: IirInstId, b: Binary) -> !LlvmBackendErr Value {

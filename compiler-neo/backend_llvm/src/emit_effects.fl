@@ -5,66 +5,64 @@
     Direct passing evaluates its zero-argument arm exactly once.
 -}
 use backend.LlvmBackendErr;
-use emit_fn.{Value, Writer}
+use emit_fn.{Value, Writer, pointer}
 use luna_body_ir.{PatId, RawPatOp}
 use luna_iir.{EffectAbi, EffectRequest, EffectSlot, Handler, IirInstId}
 use luna_pool.TermId;
 use std.prelude.*;
 use types.LlvmTypeKind;
 
-fn lookup_ir() -> str {
-@builtin.str.raw {
-    define internal ptr @flurry_find_operation(ptr %ctx, i64 %key) nounwind {
-    entry:
-        %slot = getelementptr i8, ptr %ctx, i64 48
-        %first = load ptr, ptr %slot
-        br label %test
-    test:
-        %p = phi ptr [%first, %entry], [%prev, %next]
-        %empty = icmp eq ptr %p, null
-        br i1 %empty, label %fail, label %compare
-    compare:
-        %kp = getelementptr i8, ptr %p, i64 8
-        %candidate = load i64, ptr %kp
-        %ok = icmp eq i64 %key, %candidate
-        br i1 %ok, label %found, label %next
-    next:
-        %prev = load ptr, ptr %p
-        br label %test
-    found:
-        ret ptr %p
-    fail:
-        call void @llvm.trap()
-        unreachable
-    }
-    }
-}
-
 fn key(operation: u32, args: u32) -> u64 = (operation'bitvec ++ args'bitvec).as(u64);
 
 impl:effects Writer {
     fn at_offset(*self, base: u32, index: u32) -> u32 {
-        self.instruction(.pointer, std.fmt.format("getelementptr i8, ptr %v{}, i64 {}", base, index)).id
+        self.gep(base, self.number(.integer(64u32), index.as(u64))).id
     }
 
     fn effect_array(*self, n: usize) -> u32 {
-        self.instruction(.pointer, std.fmt.format("alloca i64, i64 {}, align 16", n.max(1usize))).id
+        let ty = self.module.*.ctx.*.array(self.ty(.integer(64u32)), n.max(1usize).as(u64)).unwrap();
+        self.keep(.pointer, self.f.*.aligned_slot(ty, 16u32).unwrap().address()).id
+    }
+
+    fn lookup(*self, ctx: u32, op: Value) -> !LlvmBackendErr Value {
+        let m = self.module.*;
+        if not m.lookup_ready.* {
+            let _ = cont_rt.lookup(m.ctx.*, m.ir.*)! {
+                _ => return error LlvmBackendErr.EmitFailed,
+            }
+            m.lookup_ready.* = true;
+        }
+        let args = [pointer(ctx), op];
+        self.simple(.pointer, "flurry_find_operation", args.as_slice(), .c)
     }
 
     fn capture_frame(*self) -> u32 {
-        let frame = self.effect_array(self.locals.len());
+        let frame = self.effect_array(self.locals.len() + 2usize * self.drop_cells.len());
         for i in 0usize..self.locals.len() {
             let ptr = self.at_offset(frame, i.as(u32) * 8u32);
             self.store(ptr, Value { ty: .pointer, id: self.locals.get(i).unwrap() });
         }
+        for i in 0usize..self.drop_cells.len() {
+            let cell = self.drop_cells.get(i).unwrap();
+            let offset = (self.locals.len() + i * 2usize).as(u32) * 8u32;
+            self.store(self.at_offset(frame, offset), pointer(cell.address));
+            self.store(self.at_offset(frame, offset + 8u32), pointer(cell.alive));
+        }
         frame
     }
 
-    fn recover_frame(*self, frame: u32) {
+    fn recover_frame(*self, frame: u32, parent: *Writer) {
         for i in 0usize..self.unit.*.locals.len() {
             let slot = self.at_offset(frame, i.as(u32) * 8u32);
             let ptr = self.load(.pointer, slot);
             self.locals.push(ptr.id);
+        }
+        for i in 0usize..parent.drop_cells.len() {
+            var cell = parent.drop_cells.get(i).unwrap();
+            let offset = (self.locals.len() + i * 2usize).as(u32) * 8u32;
+            cell.address = self.load(.pointer, self.at_offset(frame, offset)).id;
+            cell.alive = self.load(.pointer, self.at_offset(frame, offset + 8u32)).id;
+            self.drop_cells.push(cell);
         }
     }
 
@@ -87,34 +85,30 @@ impl:effects Writer {
         let args = self.pack_args(req)!;
         let tag = key(req.operation.raw_u32(), req.operation_arguments);
         if req.abi == .capturing or req.abi == .async_request {
-            self.module.*.declare("declare void @flurry_cont_yield(ptr, ptr, ptr, i64, i64)");
             let answer = if result == .unit_type { self.effect_array(1usize) } else { self.result_slot(result) }
             let size = (result.width(self.module.*.bits()) + 7u32) / 8u32;
-            std
-                .fmt
-                .format_into(
-                    self.text,
-                    "  call void @flurry_cont_yield(ptr %v{}, ptr %v{}, ptr %v{}, i64 {}, i64 {})\n",
-                    self.ctx.*,
-                    args,
-                    answer,
-                    size,
-                    tag,
-                );
+            let values =
+                [pointer(self.ctx.*), pointer(args), pointer(answer), self.number(.integer(64u32), size.as(u64)), self.number(.integer(64u32), tag)];
+            let _ = self.simple(.unit_type, "flurry_cont_yield", values.as_slice(), .c)!;
             return self.load(result, answer);
         }
-        self.module.*.declare("declare void @llvm.trap()");
-        self.module.*.declare(lookup_ir());
-        let binding = self.instruction(.pointer, std.fmt.format("call ptr @flurry_find_operation(ptr %v{}, i64 {})", self.ctx.*, tag));
+        let binding = self.lookup(self.ctx.*, self.number(.integer(64u32), tag))!;
         let entry = self.load(.pointer, self.at_offset(binding.id, 16u32));
         return self.load(result, entry.id) while req.abi == .direct_passing;
         let env = self.load(.pointer, self.at_offset(binding.id, 24u32));
         let prev = self.load(.pointer, self.at_offset(binding.id, 32u32));
-        self
-            .instruction(
-                result,
-                std.fmt.format("call {} %v{}(ptr %v{}, ptr %v{}, ptr %v{}, ptr null)", result.name(), entry.id, env.id, prev.id, args),
-            )
+        let values = [env, pointer(self.ctx.*), pointer(args), self.number(.pointer, 0u64)];
+        self.call_arm(result, entry, values.as_slice(), self.ctx.*, prev)
+    }
+
+    -- An arm sees the outer evidence but the actual active stack and C barriers.
+    fn call_arm(*self, result: LlvmTypeKind, entry: Value, args: Slice<Value>, ctx: u32, prev: Value) -> !LlvmBackendErr Value {
+        let head = self.at_offset(ctx, 48u32);
+        let saved = self.load(.pointer, head);
+        self.store(head, prev);
+        let v = self.call_ptr(result, entry, args, .c)!;
+        self.store(head, saved);
+        v
     }
 
     fn match_argument(*self, pat: PatId, ty: LlvmTypeKind, address: u32, failed: u32) -> !LlvmBackendErr void {
@@ -135,7 +129,7 @@ impl:effects Writer {
             }
             if op == RawPatOp.LIT_INLINE and ty matches .integer(_) {
                 let arg = self.load(ty, address);
-                let equality = self.instruction(.integer(1u32), std.fmt.format("icmp eq {} %v{}, {}", ty.name(), arg.id, hi));
+                let equality = self.cmp(.eq, arg, self.number(ty, hi.as(u64)));
                 let next = self.fresh();
                 self.branch(equality, next, failed);
                 self.mark(next);
@@ -170,22 +164,23 @@ impl:effects Writer {
     }
 
     fn emit_arm(*self, h: Handler, slot: EffectSlot, ret: LlvmTypeKind) -> !LlvmBackendErr u32 {
-        let number = self.module.*.serial();
-        var arm = Writer.new(self.unit.*, self.module.*);
-        arm.next = 5u32;
-        arm.ctx = 2u32;
+        let m = self.module.*;
+        let label = std.fmt.format("flurry_arm_{}", m.serial());
+        let params = [LlvmTypeKind.pointer, LlvmTypeKind.pointer, LlvmTypeKind.pointer, LlvmTypeKind.pointer];
+        let f = m.declare(label.as_str(), ret, params.as_slice(), .c, .local = true)!;
+        var arm = Writer.new(self.unit.*, m, f);
+        let frame = arm.param(.pointer, 0u32);
+        arm.ctx = arm.param(.pointer, 1u32).id;
+        let args = arm.param(.pointer, 2u32);
         arm.returns = ret;
         if slot.abi == .capturing or slot.abi == .async_request {
-            arm.cont = 4u32;
+            arm.cont = arm.param(.pointer, 3u32).id;
         }
-        std.fmt.format_into(arm.text.ref, "define internal {} @flurry_arm_{}(ptr %v1, ptr %v2, ptr %v3, ptr %v4) nounwind ", ret.name(), number);
-        arm.text.push_str("{\nentry:\n");
-        arm.recover_frame(1u32);
-        arm.prepare_drops()!;
+        arm.recover_frame(frame.id, self);
         for j in 0usize..slot.arms.len_usize() / 3usize {
             let row = self.unit.*.handler_arm(h, slot, j).ok_or(LlvmBackendErr.VerificationFailed)!;
             let failed = arm.fresh();
-            arm.match_params(row.pattern, slot, 3u32, failed)!;
+            arm.match_params(row.pattern, slot, args.id, failed)!;
             if row.guard is condition? do {
                 let yes = arm.fresh();
                 arm.branch(arm.visit(condition)!, yes, failed);
@@ -199,9 +194,7 @@ impl:effects Writer {
             arm.mark(failed);
         }
         arm.trap();
-        arm.text.push_str("}\n");
-        self.module.*.globals.push_str(arm.text.as_str());
-        number
+        self.function_ptr(f).id
     }
 
     -- A resume exits its arm. Save Y into the suspended stack here,
@@ -215,20 +208,15 @@ impl:effects Writer {
             self.finish(y);
             return Value.EMPTY;
         }
-        self.module.*.declare("declare void @flurry_cont_prepare(ptr, ptr, i64)");
         let cell = self.cont.*;
         let k = self.load(.pointer, cell);
         let ptr = self.effect_slot(y.ty);
         self.store(ptr, y);
         let n = (y.ty.width(self.module.*.bits()) + 7u32) / 8u32;
-        std
-            .fmt
-            .format_into(self.text, "  call void @flurry_cont_prepare(ptr %v{}, ptr %v{}, i64 {})\n  store ptr null, ptr %v{}\n", k.id, ptr, n, cell);
-        let unused = if self.returns.* == .unit_type {
-            Value.EMPTY
-        } else {
-            self.instruction(self.returns.*, std.fmt.format("freeze {} zeroinitializer", self.returns.*.name()))
-        }
+        let args = [k, pointer(ptr), self.number(.integer(64u32), n.as(u64))];
+        let _ = self.simple(.unit_type, "flurry_cont_prepare", args.as_slice(), .c)!;
+        self.store(cell, self.number(.pointer, 0u64));
+        let unused = self.number(self.returns.*, 0u64);
         self.finish(unused);
         Value.EMPTY
     }
@@ -238,21 +226,20 @@ impl:effects Writer {
     }
 
     fn emit_computation(*self, h: Handler, result: LlvmTypeKind) -> !LlvmBackendErr u32 {
-        var child = Writer.new(self.unit.*, self.module.*);
-        let serial = self.module.*.serial();
-        child.ctx = 3u32;
-        child.next = 4u32;
-        std.fmt.format_into(child.text.ref, "define internal void @flurry_body_{}(ptr %v1, ptr %v2, ptr %v3) nounwind ", serial);
-        child.text.push_str("{\nentry:\n");
-        child.recover_frame(1u32);
-        child.prepare_drops()!;
+        let m = self.module.*;
+        let label = std.fmt.format("flurry_body_{}", m.serial());
+        let params = [LlvmTypeKind.pointer, LlvmTypeKind.pointer, LlvmTypeKind.pointer];
+        let f = m.declare(label.as_str(), .unit_type, params.as_slice(), .c, .local = true)!;
+        var child = Writer.new(self.unit.*, m, f);
+        let frame = child.param(.pointer, 0u32);
+        let out = child.param(.pointer, 1u32);
+        child.ctx = child.param(.pointer, 2u32).id;
+        child.recover_frame(frame.id, self);
         let value = child.visit(h.computation)!;
         return error LlvmBackendErr.VerificationFailed while not child.terminated and value.ty != result;
-        child.store(2u32, value);
+        child.store(out.id, value);
         child.finish(Value.EMPTY);
-        child.text.push_str("}\n");
-        self.module.*.globals.push_str(child.text.as_str());
-        serial
+        self.function_ptr(f).id
     }
 
     -- The runtime stores a stable B buffer on the pooled stack. Normal
@@ -261,34 +248,14 @@ impl:effects Writer {
     fn capture(*self, h: Handler, result: LlvmTypeKind, ctx: u32, frame: u32) -> !LlvmBackendErr Value {
         let m = self.module.*;
         return error LlvmBackendErr.UnsupportedTarget while m.bits() != 64u32;
-        m.declare("declare void @llvm.trap()");
-        m.declare(lookup_ir());
-        m.declare("declare ptr @flurry_cap_start(ptr, ptr, ptr, ptr, i64, i64)");
-        m.declare("declare ptr @flurry_cont_args(ptr)");
-        m.declare("declare i64 @flurry_cont_operation(ptr)");
-        m.declare("declare ptr @flurry_cont_continue(ptr, ptr, ptr)");
-        m.declare("declare void @flurry_cont_forward(ptr, ptr)");
-        m.declare("declare void @flurry_cont_abort(ptr, ptr)");
         let body = self.emit_computation(h, result)!;
         let slot = self.effect_slot(result);
         let token = self.effect_slot(.pointer);
         let n = (result.width(m.bits()) + 7u32) / 8u32;
-        let initial =
-            self
-                .instruction(
-                    .pointer,
-                    std
-                        .fmt
-                        .format(
-                            "call ptr @flurry_cap_start(ptr @flurry_body_{}, ptr %v{}, ptr %v{}, ptr %v{}, i64 0, i64 {})",
-                            body,
-                            frame,
-                            slot,
-                            ctx,
-                            n,
-                        ),
-                );
-        self.require_true(self.instruction(.integer(1u32), std.fmt.format("icmp ne ptr %v{}, inttoptr (i64 1 to ptr)", initial.id)));
+        let start =
+            [pointer(body), pointer(frame), pointer(slot), pointer(ctx), self.number(.integer(64u32), 0u64), self.number(.integer(64u32), n.as(u64))];
+        let initial = self.simple(.pointer, "flurry_cap_start", start.as_slice(), .c)!;
+        self.require_true(self.cmp(.ne, initial, self.number(.pointer, 1u64)));
         self.store(token, initial);
         let check = self.fresh();
         let dispatch = self.fresh();
@@ -298,44 +265,44 @@ impl:effects Writer {
         self.jump(check);
         self.mark(check);
         let k = self.load(.pointer, token);
-        let ready = self.instruction(.integer(1u32), std.fmt.format("icmp eq ptr %v{}, null", k.id));
+        let ready = self.cmp(.eq, k, self.number(.pointer, 0u64));
         self.branch(ready, complete, dispatch);
         self.mark(dispatch);
-        let tag = self.instruction(.integer(64u32), std.fmt.format("call i64 @flurry_cont_operation(ptr %v{})", k.id));
-        let binding = self.instruction(.pointer, std.fmt.format("call ptr @flurry_find_operation(ptr %v{}, i64 %v{})", ctx, tag.id));
+        let single = [k];
+        let tag = self.simple(.integer(64u32), "flurry_cont_operation", single.as_slice(), .c)!;
+        let binding = self.lookup(ctx, tag)!;
 
         -- The arm must execute on the stack that owns its boundary.
         -- Forwarding preserves the innermost Y slot, and links all
         -- intervening stacks for cancellation by the outer owner.
         let owner = self.load(.pointer, self.at_offset(binding.id, 40u32));
-        let here = self.instruction(.integer(1u32), std.fmt.format("icmp eq ptr %v{}, %v{}", owner.id, ctx));
+        let here = self.cmp(.eq, owner, pointer(ctx));
         let local = self.fresh();
         let forward = self.fresh();
         self.branch(here, local, forward);
         self.mark(forward);
-        std.fmt.format_into(self.text, "  call void @flurry_cont_forward(ptr %v{}, ptr %v{})\n", ctx, k.id);
+        let pair = [pointer(ctx), k];
+        let _ = self.simple(.unit_type, "flurry_cont_forward", pair.as_slice(), .c)!;
         self.jump(again);
         self.mark(local);
         let entry = self.load(.pointer, self.at_offset(binding.id, 16u32));
         let env = self.load(.pointer, self.at_offset(binding.id, 24u32));
         let prev = self.load(.pointer, self.at_offset(binding.id, 32u32));
-        let args = self.instruction(.pointer, std.fmt.format("call ptr @flurry_cont_args(ptr %v{})", k.id));
-        let val =
-            self
-                .instruction(
-                    result,
-                    std.fmt.format("call {} %v{}(ptr %v{}, ptr %v{}, ptr %v{}, ptr %v{})", result.name(), entry.id, env.id, prev.id, args.id, token),
-                );
+        let args = self.simple(.pointer, "flurry_cont_args", single.as_slice(), .c)!;
+        let request = [env, pointer(ctx), args, pointer(token)];
+        let val = self.call_arm(result, entry, request.as_slice(), ctx, prev)!;
         let retained = self.load(.pointer, token);
-        let resumed = self.instruction(.integer(1u32), std.fmt.format("icmp eq ptr %v{}, null", retained.id));
+        let resumed = self.cmp(.eq, retained, self.number(.pointer, 0u64));
         self.branch(resumed, again, abandon);
         self.mark(again);
-        let next = self.instruction(.pointer, std.fmt.format("call ptr @flurry_cont_continue(ptr %v{}, ptr %v{}, ptr %v{})", k.id, slot, ctx));
+        let next_args = [k, pointer(slot), pointer(ctx)];
+        let next = self.simple(.pointer, "flurry_cont_continue", next_args.as_slice(), .c)!;
         self.store(token, next);
         self.jump(check);
         self.mark(abandon);
         self.store(slot, val);
-        std.fmt.format_into(self.text, "  call void @flurry_cont_abort(ptr %v{}, ptr %v{})\n", k.id, ctx);
+        let cancel = [k, pointer(ctx)];
+        let _ = self.simple(.unit_type, "flurry_cont_abort", cancel.as_slice(), .c)!;
         self.jump(complete);
         self.mark(complete);
         self.load(result, slot)
@@ -343,7 +310,7 @@ impl:effects Writer {
 
     fn root_context(*self) -> u32 {
         let ctx = self.effect_array(8usize);
-        std.fmt.format_into(self.text, "  store i512 0, ptr %v{}, align 16\n", ctx);
+        self.store(ctx, self.number(.aggregate(512u32), 0u64));
         ctx
     }
 
@@ -351,10 +318,14 @@ impl:effects Writer {
         let size = self.unit.*.extra_slice().get(h.slots.start_usize()).ok_or(LlvmBackendErr.VerificationFailed)!.as(usize);
         let saved = self.ctx.*;
         let parent = if saved == 0u32 { self.root_context() } else { saved }
-        let ctx = self.effect_array(8usize);
-        self.store(ctx, self.load(.aggregate(512u32), parent));
+        let ctx = parent;
         let frame = self.capture_frame();
         let head = self.at_offset(ctx, 48u32);
+        let outer = self.load(.pointer, head);
+        let flags = self.at_offset(ctx, 24u32);
+        let state = self.load(.integer(32u32), flags);
+        self.store(flags, self.math(.bit_and, state, self.signed_number(state.ty, -3i64)));
+        var installed = outer;
         var capturing = false;
         let output = self.kind(id)!;
         for i in 0usize..size {
@@ -367,32 +338,31 @@ impl:effects Writer {
             }
             let name = self.emit_arm(h, slot, result)!;
             let code = if slot.abi == .direct_passing {
-                let val =
-                    self
-                        .instruction(
-                            result,
-                            std.fmt.format("call {} @flurry_arm_{}(ptr %v{}, ptr %v{}, ptr null, ptr null)", result.name(), name, frame, parent),
-                        );
+                let empty = self.number(.pointer, 0u64);
+                let args = [pointer(frame), pointer(parent), empty, empty];
+                let val = self.call_ptr(result, pointer(name), args.as_slice(), .c)!;
                 let addr = if result == .unit_type { self.effect_array(1usize) } else { self.result_slot(result) }
                 self.store(addr, val);
                 addr
             } else {
-                self.instruction(.pointer, std.fmt.format("freeze ptr @flurry_arm_{}", name)).id
+                name
             }
             let binding = self.effect_array(6usize);
-            self.store(binding, self.load(.pointer, head));
+            self.store(binding, installed);
             let tag = key(slot.operation.raw_u32(), slot.operation_arguments);
             self.store(self.at_offset(binding, 8u32), self.number(.integer(64u32), tag));
             self.store(self.at_offset(binding, 16u32), Value { ty: .pointer, id: code });
             self.store(self.at_offset(binding, 24u32), Value { ty: .pointer, id: frame });
-            self.store(self.at_offset(binding, 32u32), Value { ty: .pointer, id: parent });
+            self.store(self.at_offset(binding, 32u32), outer);
             self.store(self.at_offset(binding, 40u32), Value { ty: .pointer, id: ctx });
-            self.store(head, Value { ty: .pointer, id: binding });
+            installed = pointer(binding);
         }
-        return self.capture(h, output, ctx, frame) while capturing;
+        self.store(head, installed);
         self.ctx.* = ctx;
-        let value = self.visit(h.computation)!;
+        let value = if capturing { self.capture(h, output, ctx, frame)! } else { self.visit(h.computation)! }
         self.ctx.* = saved;
+        self.store(head, outer);
+        self.store(flags, state);
         return error LlvmBackendErr.VerificationFailed while not self.terminated.* and self.kind(id)! != value.ty;
         value
     }

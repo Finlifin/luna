@@ -1,7 +1,3 @@
-{-
-    Emit typed LLVM assembly into a single module buffer. The owning
-    session parses and verifies this buffer with LLVM-C in its own context.
--}
 use backend.LlvmBackendErr;
 use emit_fn.Writer;
 use luna_base.{DeclId, Sha256Hasher, str_as_bytes}
@@ -10,13 +6,22 @@ use luna_pool.{PoolLayoutWorld, SemanticPool, TermId}
 use std.prelude.*;
 use types.LlvmTypeKind;
 
+struct Static {
+    decl: DeclId,
+    symbol: llvm_kit.Global,
+}
+
+derive Clone, Copy for Static;
+
 struct Program {
     cgu: *CguUnit<>,
     pool: *SemanticPool<>,
     cfg: *CodegenConfig,
     world: *PoolLayoutWorld<>,
-    globals: String<> = String<>.new(),
-    imports: Vec<String<>> = Vec<String<>>.new(),
+    ctx: *llvm_kit.Context,
+    ir: *llvm_kit.Module,
+    globals: Vec<Static> = Vec<Static>.new(),
+    lookup_ready: bool = false,
     sequence: u32 = 0u32,
 
     impl use @types.types;
@@ -29,11 +34,36 @@ impl Program {
         self.sequence.*
     }
 
-    fn declare(*self, text: str) {
-        for i in 0usize..self.imports.len() {
-            return while self.imports[i].as_str() == text;
+    fn declare(
+        *self,
+        name: str,
+        result: LlvmTypeKind,
+        args: Slice<LlvmTypeKind>,
+        cc: llvm_kit.CallingConvention,
+        .variadic: bool = false,
+        .local: bool = false,
+    ) -> &(self.ctx.*, self.ir.*) !LlvmBackendErr llvm_kit.Function {
+        var params = Vec<llvm_kit.Type>.new();
+        let ctx = self.ctx.*;
+        for i in 0usize..args.len() {
+            let k = args[i].*;
+            if k != .unit_type {
+                params.push(k.lower(ctx));
+            }
         }
-        self.imports.push(String<>.from_str(text));
+        let f = if result == .unit_type {
+            self.ir.*.procedure(name, params.as_slice(), .convention = cc, .variadic = variadic, .reuse = true)! {
+                _ => return error LlvmBackendErr.VerificationFailed,
+            }
+        } else {
+            self.ir.*.declare(name, result.lower(ctx), params.as_slice(), .convention = cc, .variadic = variadic, .reuse = true)! {
+                _ => return error LlvmBackendErr.VerificationFailed,
+            }
+        }
+        if local {
+            f.symbol(.internal).unwrap();
+        }
+        f
     }
 
     fn definition(*self, key: PhysicalCodegenKey) -> &self ?*IirUnit<> {
@@ -118,41 +148,9 @@ impl Program {
         }
         result
     }
-
-    fn entry(*self, unit: *IirUnit<>, name: str, ret: LlvmTypeKind, cc: str) -> !LlvmBackendErr void {
-        return while self.cfg.*.entry.* != unit.key.decl.*;
-        return error LlvmBackendErr.UnsupportedIirOp while not unit.params.is_empty()
-            or not unit.env_params.is_empty()
-            or unit.effect_row.*.term() != TermId.VAL_EMPTY_EFFECT_ROW;
-        self.globals.push_str("define i32 @main() {\nentry:\n  ");
-        if ret != .unit_type {
-            self.globals.push_str("%status = ");
-        }
-        std.fmt.format_into(self.globals, "call {}{} @{}()\n", cc, ret.name(), name);
-        when {
-            ret == .unit_type => self.globals.push_str("  ret i32 0\n"),
-            unit.error_row.*.term() != TermId.VAL_EMPTY_ERROR_ROW => {
-                let width = ret.width(self.bits());
-                if width > 8u32 {
-                    std.fmt.format_into(self.globals, "  %tag = trunc i{} %status to i8\n  %fail = icmp ne i8 %tag, 0\n", width);
-                } else {
-                    std.fmt.format_into(self.globals, "  %fail = icmp ne i{} %status, 0\n", width);
-                }
-                self.globals.push_str("  %exit = zext i1 %fail to i32\n  ret i32 %exit\n");
-            },
-            ret == .integer(32u32) => self.globals.push_str("  ret i32 %status\n"),
-            ret matches .integer(_) => {
-                let width = ret.width(self.bits());
-                let cast = if width > 32u32 { "trunc" } else { "zext" }
-                std.fmt.format_into(self.globals, "  %exit = {} i{} %status to i32\n  ret i32 %exit\n", cast, width);
-            },
-            else => return error LlvmBackendErr.UnsupportedIirOp,
-        }
-        self.globals.push_str("}\n");
-    }
 }
 
-fn render(cgu: *CguUnit<>, pool: *SemanticPool<>, cfg: *CodegenConfig) -> !LlvmBackendErr String<> {
+fn render(ctx: *llvm_kit.Context, ir: *llvm_kit.Module, cgu: *CguUnit<>, pool: *SemanticPool<>, cfg: *CodegenConfig) -> !LlvmBackendErr void {
     return error LlvmBackendErr.UnsupportedTarget while cfg.target.endian.* != .little;
     var world = PoolLayoutWorld<>.new(pool, .pointer_bytes = cfg.target.*.pointer_bytes().as(u32));
     if cfg.info.* is info? do {
@@ -167,21 +165,12 @@ fn render(cgu: *CguUnit<>, pool: *SemanticPool<>, cfg: *CodegenConfig) -> !LlvmB
             world.register(DeclId.new(j.as(u32)).unwrap(), definition.kind, fields, .niche = definition.niche);
         }
     }
-    var module = Program { cgu: cgu, pool: pool, cfg: cfg, world: world.ref }
-    var out = String<>.from_str("source_filename = \"luna\"\n");
+    var module = Program { ctx: ctx, ir: ir, cgu: cgu, pool: pool, cfg: cfg, world: world.ref }
     for i in 0usize..cgu.units.len() {
         let unit = cgu.units[i];
         luna_iir.verify_iir_unit(unit, pool)! {
             _ => return error LlvmBackendErr.VerificationFailed,
         }
-        var writer = Writer.new(unit, module.ref);
-        writer.function()!;
-        out.push_str(writer.text.as_str());
+        emit_fn.function(unit, module.ref)!;
     }
-    out.push_str(module.globals.as_str());
-    for i in 0usize..module.imports.len() {
-        out.push_str(module.imports[i].as_str());
-        out.push_str("\n");
-    }
-    out
 }

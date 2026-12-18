@@ -42,6 +42,13 @@ impl:globals Writer {
         let width = m.kind(ty)!.width(m.bits());
         tag.raw match {
             45u8 => {},
+            64u8 or 65u8 => {
+                let ok = tag == RawTermTag.VAL_ERR_SUCCESS;
+                let child_ty = if ok { m.child(ty, 0usize)! } else { m.child(t, 1usize)! }
+                let index = if ok { 0u32 } else { self.error_tag(ty, child_ty)! }
+                out.add(at, self.tag_width(ty), index.as(u64))!;
+                self.frozen_image(out, m.child(t, if ok { 1usize } else { 2usize })!, child_ty, at + m.layout(ty)!.align * 8u32, depth + 1u32)!;
+            },
             46u8..=50u8 or 57u8 => out.add(at, width, data.as(u64))!,
             51u8 or 53u8 or 55u8 => {
                 let head = p.extra_word(t, 0usize).ok_or(LlvmBackendErr.VerificationFailed)!;
@@ -112,6 +119,12 @@ impl:globals Writer {
 
     fn static_ptr(*self, decl: DeclId, source: ?IirInstId, core: TermId) -> !LlvmBackendErr Value {
         let m = self.module.*;
+        for i in 0usize..m.globals.len() {
+            let item = m.globals.get(i).unwrap();
+            if item.decl == decl {
+                return self.keep(.pointer, self.f.*.global_address(item.symbol).unwrap());
+            }
+        }
         let meta = m.decl(decl).ok_or(LlvmBackendErr.VerificationFailed)!;
         let size = m.layout(core)!;
         let n = size.size.max(1u64);
@@ -120,8 +133,21 @@ impl:globals Writer {
         for _ in 0u64..n {
             data.bytes.push(0u8);
         }
+        var initializer: ?llvm_kit.Value = null;
         if meta.value is value? do {
-            self.frozen_image(data.ref, value, core, 0u32, 0u32)!;
+            let tag = m.pool.*.tag_of(value);
+            if tag == RawTermTag.VAL_STR {
+                let info = m.cfg.*.info.*.ok_or(LlvmBackendErr.VerificationFailed)!;
+                let sym = luna_base.SymId.new(m.pool.*.data_of(value)).ok_or(LlvmBackendErr.VerificationFailed)!;
+                let text = info.strings.*.get(sym).ok_or(LlvmBackendErr.VerificationFailed)!;
+                let pieces = [self.f.*.global_bytes(text), self.f.*.constant_of(self.ty(.integer(m.bits())), text.len().as(u64)).unwrap()];
+                initializer = self.f.*.constant_struct(pieces.as_slice()).unwrap();
+            } else if tag == RawTermTag.RUNTIME_GLOBAL {
+                let addr = self.global_ptr(GlobalRuntimeId.new(m.pool.*.data_of(value)).ok_or(LlvmBackendErr.VerificationFailed)!)!;
+                initializer = self.get(addr.id);
+            } else {
+                self.frozen_image(data.ref, value, core, 0u32, 0u32)!;
+            }
         } else if source is child? do {
             let u = self.unit.*;
             let view = IirInstView<.unit = u> { id: child }
@@ -130,7 +156,12 @@ impl:globals Writer {
                 .unit_op => {},
                 .lit_bool(b) => data.add(0u32, bits, b.select(1u64, 0u64))!,
                 .lit_char(c) => data.add(0u32, bits, c.as(u64))!,
-                .lit_i64(x) => data.add(0u32, bits, x'bitvec.as(u64))!,
+                .lit_i64(x) => {
+                    data.add(0u32, bits, x'bitvec.as(u64))!;
+                    if bits > 64u32 and x < 0i64 {
+                        data.add(64u32, bits - 64u32, u64.MAX)!;
+                    }
+                },
                 .lit_u64(x) or .lit_f16(x) or .lit_bf16(x) or .lit_f32(x) or .lit_f64(x) => data.add(0u32, bits, x)!,
                 .lit_term(t) => self.frozen_image(data.ref, t, core, 0u32, 0u32)!,
                 _ => return error LlvmBackendErr.UnsupportedIirOp,
@@ -138,18 +169,28 @@ impl:globals Writer {
         } else {
             return error LlvmBackendErr.UnsupportedIirOp while size.size != 0u64;
         }
-        let name = std.fmt.format("_FL3D{}", decl.raw_u32());
-        let storage = if source.is_none() { "global" } else { "constant" }
-        var line = std.fmt.format("@{} = linkonce_odr {} [{} x i8] [", name.as_str(), storage, n);
-        for i in 0usize..data.bytes.len() {
-            if i != 0usize {
-                line.push_str(", ");
+        var name = std.fmt.format("_FL3D{}_", decl.raw_u32());
+        if m.cfg.*.info.* is info? do {
+            let digest = info.digest.*.bytes;
+            for i in 0usize..16usize {
+                std.fmt.format_into(name.ref, "{}_", digest[i].*);
             }
-            std.fmt.format_into(line.ref, "i8 {}", data.bytes.get(i).unwrap());
         }
-        std.fmt.format_into(line.ref, "], align {}", size.align);
-        m.declare(line.as_str());
-        self.instruction(.pointer, std.fmt.format("freeze ptr @{}", name.as_str()))
+        let value = if initializer is init? do { init } else { self.f.*.constant_bytes(data.bytes.as_slice()) }
+        let global = if source.is_none() {
+            m.ir.*.global_variable(value, .symbol = name.as_str())! {
+                _ => return error LlvmBackendErr.VerificationFailed,
+            }
+        } else {
+            m.ir.*.global_constant(value, .symbol = name.as_str())! {
+                _ => return error LlvmBackendErr.VerificationFailed,
+            }
+        }
+        global.symbol(.link_once_odr).unwrap();
+        global.alignment(size.align).unwrap();
+        let result = self.keep(.pointer, self.f.*.global_address(global).unwrap());
+        m.globals.push(emit.Static { decl: decl, symbol: global });
+        return result;
     }
 
     fn global_ptr(*self, id: GlobalRuntimeId) -> !LlvmBackendErr Value {

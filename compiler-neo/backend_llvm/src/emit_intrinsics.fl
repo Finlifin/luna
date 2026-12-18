@@ -8,17 +8,6 @@ use luna_iir.{Call, IirInstId, IntrinsicOperation}
 use std.prelude.*;
 use types.LlvmTypeKind;
 
-fn suffix(k: LlvmTypeKind) -> !LlvmBackendErr String<> {
-    k match {
-        .single => String<>.from_str("f32"),
-        .double => String<>.from_str("f64"),
-        .half => String<>.from_str("f16"),
-        .bfloat => String<>.from_str("bf16"),
-        .integer(_) or .aggregate(_) => k.name(),
-        _ => error LlvmBackendErr.UnsupportedIirOp,
-    }
-}
-
 impl:intrinsics Writer {
     fn intrinsic_kind(*self, c: Call) -> !LlvmBackendErr IntrinsicOperation {
         let m = self.module.*;
@@ -50,40 +39,6 @@ impl:intrinsics Writer {
             _ => 1usize,
         }
         return error LlvmBackendErr.VerificationFailed while args.len() != n;
-        let name = op match {
-            .count_ones => "ctpop",
-            .leading_zeros => "ctlz",
-            .trailing_zeros => "cttz",
-            .reverse_bits => "bitreverse",
-            .swap_bytes => "bswap",
-            .float_abs => "fabs",
-            .float_sqrt => "sqrt",
-            .float_sin => "sin",
-            .float_cos => "cos",
-            .float_exp => "exp",
-            .float_exp2 => "exp2",
-            .float_log => "log",
-            .float_log2 => "log2",
-            .float_log10 => "log10",
-            .float_floor => "floor",
-            .float_ceil => "ceil",
-            .float_round => "round",
-            .float_trunc => "trunc",
-            .float_fma => "fma",
-            .float_pow => "pow",
-            .float_min => "minnum",
-            .float_max => "maxnum",
-            .bit_and => "and",
-            .bit_or => "or",
-            .bit_xor => "xor",
-            .bit_left => "shl",
-            .bit_right => "lshr",
-            .bit_signed_right => "ashr",
-            .copy_memory => "memcpy.p0.p0",
-            .move_memory => "memmove.p0.p0",
-            .fill_memory => "memset.p0",
-            .abort => return error LlvmBackendErr.VerificationFailed,
-        }
         let m = self.module.*;
         let shift = op == .bit_left or op == .bit_right or op == .bit_signed_right;
         if op == .bit_and or op == .bit_or or op == .bit_xor or shift {
@@ -92,32 +47,67 @@ impl:intrinsics Writer {
                 let _ = self.selection(other, null, 1u32, first.ty.width(m.bits()))!;
             }
             let right = self.cast(other, first.ty, false, false)!;
-            return self.instruction(k, std.fmt.format("{} {} %v{}, %v{}", name, first.ty.name(), first.id, right.id));
-        }
-        let mem = op == .copy_memory or op == .move_memory or op == .fill_memory;
-        let overload = if mem { args.get(2usize).unwrap().ty } else { first.ty }
-        let out = if mem { LlvmTypeKind.unit_type } else { first.ty }
-        let qualified = std.fmt.format("@llvm.{}.{}", name, suffix(overload)!);
-        var line = std.fmt.format("call {} {}(", out.name(), qualified.as_str());
-        var decl = std.fmt.format("declare {} {}(", out.name(), qualified.as_str());
-        for i in 0usize..args.len() {
-            let arg = args.get(i).unwrap();
-            if i != 0usize {
-                line.push_str(", ");
-                decl.push_str(", ");
+            let which: llvm_kit.Arithmetic = op match {
+                .bit_and => .bit_and,
+                .bit_or => .bit_or,
+                .bit_xor => .bit_xor,
+                .bit_left => .shl,
+                .bit_right => .lshr,
+                _ => .ashr,
             }
-            std.fmt.format_into(line.ref, "{} %v{}", arg.ty.name(), arg.id);
-            decl.push_str(arg.ty.name().as_str());
+            return self.math(which, first, right);
         }
-        if mem or op == .leading_zeros or op == .trailing_zeros {
-            line.push_str(", i1 false");
-            decl.push_str(", i1");
+        if op == .copy_memory or op == .move_memory or op == .fill_memory {
+            let dst = self.storage(first.id, .integer(8u32));
+            let second = args.get(1usize).unwrap();
+            let count = self.get(args.get(2usize).unwrap().id);
+            if op == .fill_memory {
+                self.builder.fill_bytes(dst, self.get(second.id), count)! {
+                    _ => return error LlvmBackendErr.VerificationFailed,
+                }
+            } else {
+                self.builder.copy_bytes(dst, self.storage(second.id, .integer(8u32)), count, .overlap = op == .move_memory)! {
+                    _ => return error LlvmBackendErr.VerificationFailed,
+                }
+            }
+            return Value.EMPTY;
         }
-        line.push_str(")");
-        decl.push_str(")");
-        m.declare(decl.as_str());
-        let result = self.instruction(out, line);
-        self.cast(result, k, false, false)
+        let which: llvm_kit.Intrinsic = op match {
+            .count_ones => .ctpop,
+            .leading_zeros => .ctlz,
+            .trailing_zeros => .cttz,
+            .reverse_bits => .bitreverse,
+            .swap_bytes => .bswap,
+            .float_abs => .fabs,
+            .float_sqrt => .sqrt,
+            .float_sin => .sin,
+            .float_cos => .cos,
+            .float_exp => .exp,
+            .float_exp2 => .exp2,
+            .float_log => .log,
+            .float_log2 => .log2,
+            .float_log10 => .log10,
+            .float_floor => .floor,
+            .float_ceil => .ceil,
+            .float_round => .round,
+            .float_trunc => .trunc,
+            .float_fma => .fma,
+            .float_pow => .pow,
+            .float_min => .minnum,
+            .float_max => .maxnum,
+            _ => return error LlvmBackendErr.UnsupportedIirOp,
+        }
+        let target = m.ir.*.intrinsic(which, self.ty(first.ty))! {
+            _ => return error LlvmBackendErr.UnsupportedIirOp,
+        }
+        var inputs = self.operands(args.as_slice());
+        if op == .leading_zeros or op == .trailing_zeros {
+            inputs.push(self.f.*.boolean(false));
+        }
+        let result = self.builder.call(target, inputs.as_slice())! {
+            _ => return error LlvmBackendErr.VerificationFailed,
+        }
+        self.cast(self.keep(first.ty, result), k, false, false)
     }
 }
 
