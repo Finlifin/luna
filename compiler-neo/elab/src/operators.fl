@@ -7,9 +7,9 @@ use luna_pool.{RawTermTag, TermId, TypeRef}
 use std.prelude.*;
 use unit_elab.ElabErr;
 
-fn operation(symbol: str, t: TermId) -> !ElabErr RawOp {
+fn operation(fc: *Fcu<>, symbol: str, t: TermId) -> !ElabErr RawOp {
     let fp = is_float(t);
-    let integral = int_info(t).is_some();
+    let integral = int_info(fc, t).is_some();
     let numeric = integral or fp;
     symbol match {
         "+" or "+=" if numeric => if fp { RawOp.FLOAT_ADD } else { RawOp.INT_ADD },
@@ -95,7 +95,7 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
                 return result;
             }
         }
-        let primitive = operation(symbol, t.core);
+        let primitive = operation(fc, symbol, t.core);
         if t != self.value_type(b) or primitive matches error _ {
             let protocol = expr_overloads.binary_operation(symbol).ok_or(ElabErr.TypeMismatch)!;
             return self.protocol_operator(n, protocol, a, b);
@@ -155,7 +155,7 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
             if infer_left and not infer_right {
                 let right = self.check(b, null)!;
                 let t = self.value_type(right);
-                let numeric = int_info(t.core).is_some() or is_float(t.core) or self.bit_vector(t);
+                let numeric = int_info(fc, t.core).is_some() or is_float(t.core) or self.bit_vector(t);
                 let left = self.check(a, if numeric { t } else { null })!;
                 return self.apply_binary(n, left, right);
             }
@@ -163,7 +163,7 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
             let t = self.value_type(left);
             let hint: ?TypeRef = when {
                 self.kind(b) matches .null_val or .symbol => t,
-                infer_right and (self.bit_vector(t) or int_info(t.core).is_some() or is_float(t.core)) => t,
+                infer_right and (self.bit_vector(t) or int_info(fc, t.core).is_some() or is_float(t.core)) => t,
                 else => null,
             }
             let right = self.check(b, hint)!;
@@ -176,8 +176,8 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
             if self.bit_vector(self.value_type(value)) {
                 return self.convert_bits(n, value, t);
             }
-            let allow_from = int_info(src).is_some() or is_float(src) or src == TermId.TY_CHAR or src == TermId.TY_BOOL;
-            let allow_to = int_info(t).is_some() or is_float(t) or t == TermId.TY_CHAR;
+            let allow_from = int_info(fc, src).is_some() or is_float(src) or src == TermId.TY_CHAR or src == TermId.TY_BOOL;
+            let allow_to = int_info(fc, t).is_some() or is_float(t) or t == TermId.TY_CHAR;
             return value while src == t;
             if not allow_from or not allow_to {
                 let source = self.value_type(value);
@@ -204,7 +204,7 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         let t = self.value_type(value);
         let op = when {
             negative and is_float(t.core) => RawOp.FLOAT_NEG,
-            negative and int_info(t.core).is_some() => RawOp.INT_NEG,
+            negative and int_info(fc, t.core).is_some() => RawOp.INT_NEG,
             (t.core == TermId.TY_BOOL or self.bit_vector(t)) and fc.strings.get(n.token.unwrap_or(SymId.EMPTY)) == "not" => RawOp.NOT,
             negative => return self.protocol_operator(n, expr_overloads.Operation { protocol: "Neg", member: "neg" }, value, null),
             fc.strings.get(n.token.unwrap_or(SymId.EMPTY))

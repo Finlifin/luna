@@ -21,25 +21,33 @@ fn child_named(scope: UnitInput, decl: DeclId, name: SymId) -> ?DeclId {
     null
 }
 
+-- A builtin binding and a suffixed literal must intern the same
+-- primitive, including widths outside the preinterned set.
+fn integer_or_primitive(fc: *luna_fcu.Fcu<>, text: str) -> ?TermId {
+    if primitive(text) is id? do {
+        return id;
+    }
+    let bytes = str_as_bytes(text);
+    return null while bytes.len() < 2usize or bytes.len() > 6usize;
+    let first = bytes[0usize].*;
+    return null while first != 105u8 and first != 117u8;
+    return null while bytes[1usize].* == 48u8;
+    var width = 0u32;
+    for i in 1usize..bytes.len() {
+        let c = bytes[i].*;
+        return null while c < 48u8 or c > 57u8;
+        width = width * 10u32 + (c - 48u8).as(u32);
+    }
+    return null while width > u16.MAX.as(u32);
+    fc.pool.integer_type(width.as(u16), first == 105u8)
+}
+
 impl:scopes Binder {
     fn intrinsic(*self, sym: SymId) -> !ElabErr TermId {
         let fc = self.fc.*;
         let text? = fc.strings.get(sym) else { return error ElabErr.InvalidType; }
         return TermId.TY_ANY while text == "Any";
-        if primitive(text) is id? do {
-            return id;
-        }
-        let bytes = str_as_bytes(text);
-        return error ElabErr.UnknownName while bytes.len() < 2usize or bytes.len() > 4usize;
-        let first = bytes[0usize].*;
-        return error ElabErr.UnknownName while first != 105u8 and first != 117u8;
-        var width = 0u16;
-        for i in 1usize..bytes.len() {
-            let c = bytes[i].*;
-            return error ElabErr.InvalidType while c < 48u8 or c > 57u8;
-            width = width * 10u16 + (c - 48u8).as(u16);
-        }
-        fc.pool.integer_type(width, first == 105u8).ok_or(ElabErr.InvalidType)
+        integer_or_primitive(fc, text).ok_or(ElabErr.InvalidType)
     }
 
     -- Only the defining builtin view can introduce a primitive constructor.

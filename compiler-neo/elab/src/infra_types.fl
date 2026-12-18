@@ -254,8 +254,8 @@ impl:types Binder {
         }
         let value = literals.integer(text)!;
         if node.name is suffix? do {
-            let ty = primitive(fc.strings.get(suffix).unwrap()).ok_or(ElabErr.InvalidType)!;
-            let (width, signed) = literals.int_info(ty).ok_or(ElabErr.InvalidType)!;
+            let ty = infra_scopes.integer_or_primitive(fc, fc.strings.get(suffix).unwrap()).ok_or(ElabErr.InvalidType)!;
+            let (width, signed) = literals.int_info(self.fc.*, ty).ok_or(ElabErr.InvalidType)!;
             return error ElabErr.TypeMismatch while negative and not signed;
             let bits = width - signed.select(1u32, 0u32);
             if bits < 128u32 {

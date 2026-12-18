@@ -123,7 +123,7 @@ impl:bits Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             return literal.as(u32);
         }
         let target = self.observe_type(id, null)!;
-        return error ElabErr.TypeMismatch while literals.int_info(target.core).is_none();
+        return error ElabErr.TypeMismatch while literals.int_info(fc, target.core).is_none();
         let value = self.index_bound(id, target)!;
         return error ElabErr.InvalidExpression while value < 0i128 or value > width.as(i128);
         value.as(u32)

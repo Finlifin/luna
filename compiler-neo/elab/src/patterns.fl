@@ -372,7 +372,7 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                 return self.literal_term(n, term);
             },
             else => {
-                let (width, signed)? = int_info(subject.core) else { return error ElabErr.InvalidPattern; }
+                let (width, signed)? = int_info(fc, subject.core) else { return error ElabErr.InvalidPattern; }
                 let mag = integer(text)!;
                 let bits = width - signed.select(1u32, 0u32);
                 return error ElabErr.InvalidPattern while negative and not signed;
@@ -438,13 +438,13 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         var check: ?ExprId = null;
         if lower {
             let endpoint = self.range_endpoint(self.child(n, 0usize)!, t)!;
-            let op = operators.operation("<=", t.core)!;
+            let op = operators.operation(fc, "<=", t.core)!;
             check = self.emit(n, op, pack2(endpoint.raw_u32(), value.raw_u32()), boolean);
         }
         if upper {
             let index = lower.select(1usize, 0usize);
             let endpoint = self.range_endpoint(self.child(n, index)!, t)!;
-            let op = operators.operation(closed.select("<=", "<"), t.core)!;
+            let op = operators.operation(fc, closed.select("<=", "<"), t.core)!;
             let last = self.emit(n, op, pack2(value.raw_u32(), endpoint.raw_u32()), boolean);
             if check is first? do {
                 check = self.emit(n, RawOp.AND, pack2(first.raw_u32(), last.raw_u32()), boolean);

@@ -79,12 +79,12 @@ impl:iteration Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         var t = index.domain;
         if t.core == TermId.TY_INTEGER {
             if self.operand_type(want) is target? do {
-                if literals.int_info(target.core).is_some() {
+                if literals.int_info(fc, target.core).is_some() {
                     t = target;
                 }
             }
         }
-        let (width, signed) = literals.int_info(t.core).ok_or(ElabErr.TypeMismatch)!;
+        let (width, signed) = literals.int_info(fc, t.core).ok_or(ElabErr.TypeMismatch)!;
         let v = index.value;
         let magnitude = v.unsigned_abs();
         if signed {
@@ -120,7 +120,7 @@ impl:iteration Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         let high = self.child(range, 1usize)!;
         let typed = if self.kind(low) == .lit { high } else { low }
         let t = self.observe_type(typed, null)!;
-        return error ElabErr.TypeMismatch while literals.int_info(t.core).is_none();
+        return error ElabErr.TypeMismatch while literals.int_info(fc, t.core).is_none();
         IndexRange {
             low: low,
             high: high,

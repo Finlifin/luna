@@ -35,7 +35,7 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
     fn measure_loop(*self, n: HirNode, id: HirNodeId) -> !ElabErr ExprId {
         let value = self.check(id, null)!;
         let t = self.value_type(value);
-        let (_, signed) = literals.int_info(t.core).ok_or(ElabErr.TypeMismatch)!;
+        let (_, signed) = literals.int_info(fc, t.core).ok_or(ElabErr.TypeMismatch)!;
         let boolean = ty(TermId.TY_BOOL);
         let void = ty(TermId.TY_VOID);
         let ct = self.phase() == .comptime_phase;
