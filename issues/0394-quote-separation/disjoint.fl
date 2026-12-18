@@ -1,0 +1,10 @@
+fn consume(x: *u32)
+where
+    quote p: lift *u32,
+    requires separated(x, p),
+{}
+
+pub fn relay(x: *u32) {
+    var local = 0u32;
+    consume<local.ref>(x);
+}

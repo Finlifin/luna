@@ -1,0 +1,9 @@
+fn consume(x: *u32)
+where
+    quote p: lift *u32,
+    requires separated(x, p),
+{}
+
+pub fn relay(x: *u32) {
+    consume<x>(x);
+}
