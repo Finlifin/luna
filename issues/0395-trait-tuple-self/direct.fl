@@ -1,0 +1,7 @@
+trait Retain {
+    fn retain(self) -> Self;
+}
+
+fn keep(x: T) -> T where T :- Retain {
+    x.as(Retain).retain()
+}

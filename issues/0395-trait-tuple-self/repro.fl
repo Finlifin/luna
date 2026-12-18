@@ -1,0 +1,9 @@
+use builtin.Tuple;
+
+trait Split {
+    fn split(self) -> Tuple<Self, Self>;
+}
+
+fn pair(x: T) -> Tuple<T, T> where T :- Split {
+    x.as(Split).split()
+}
