@@ -474,3 +474,10 @@ test quoted_field_and_variant_selectors_recover_their_typed_ordinals {
         .sysroot = "compiler-neo/driver/fixtures/wave5/sysroot",
     );
 }
+
+test gradual_values_and_closed_code_recover_their_original_types {
+    let dir = "compiler-neo/driver/fixtures/wave7";
+    let sys = "compiler-neo/driver/fixtures/wave5/sysroot";
+    native("gradual_values.fl", 42i32, .fixtures = dir, .sysroot = sys);
+    native("gradual_code.fl", 42i32, .fixtures = dir, .sysroot = sys);
+}

@@ -112,6 +112,17 @@ fn lower(
 
         .reflection(.query { op: .reflect_unary, selector, operand: _ })
             if selector == RawOp.ENUM_VARIANT_INDEX_PTR => i.op = PHASE,
+        .reflection(.query { op: .reflect_unary, selector, operand }) if selector == RawOp.ERASE_ANY => {
+            -- The output is always Any. Carry the input's domain through
+            -- both instruction paths, even for identical integer payloads.
+            let input = b.ty_of(operand).ok_or(ComptimeErr.InvalidBody)!;
+            return error ComptimeErr.EscapingReference while input.has_runtime_env();
+            return error ComptimeErr.InvalidBody while ty
+                != luna_pool.TypeRef.pure_core(luna_pool.TermId.ty_any);
+            i.ty = input.core;
+            i.x = selector.as(u32);
+            i.y = operand.raw_u32();
+        },
         .reflection(q) => return lower_reflection(i, q),
 
         .type_op(t) => return lower_type_op(i, op, t),

@@ -3,6 +3,7 @@ use bytecode.Inst;
 use engine.{ComptimeErr, ComptimeSideEffect, HostObserveReq, comptime_host_observe, comptime_side_effect}
 use kernel.{Frame, Vm}
 use luna_base.{Blake3Hasher, ItemRelSpan, SymId}
+use luna_body_ir.RawOp;
 use luna_fcu.{SynthDeclKey, SynthDeclKind}
 use luna_pool.{PoolTypeIdWorld, RawTermTag, TermId, TypeRef}
 use std.prelude.*;
@@ -117,6 +118,52 @@ impl:reflection Vm {
         out
     }
 
+    -- The tag of an immediate is a VM representation, not its source type.
+    -- Keep the evidence on the value itself across calls and branch joins.
+    fn gradual(
+        *self,
+        f: Frame,
+        i: Inst,
+        input: ComptimeVal,
+    ) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr ComptimeVal {
+        let pool = self.pool.*;
+        let domain = self.resolve_operand(f, i.ty, 0u32)#!;
+        return error ComptimeErr.InvalidBody while pool.sort(domain) != .ty;
+        self.check_phase(domain, domain)!;
+        if i.x == RawOp.ERASE_ANY.as(u32) {
+            return error ComptimeErr.EscapingReference while input == ComptimeVal.UNINIT
+                or input.as_slot_ref().is_some();
+            return input while domain == TermId.ty_any;
+            return self.arena.aggregate(ArenaObjKind.ERASED, domain, 0u32, [input].as_slice());
+        }
+
+        -- A code value is already backed by a checked quotation. Recover its
+        -- original category and complete port contract, never just the result.
+        if input.as_code().is_some() {
+            let proof = self.witness(input)!;
+            if i.x == RawOp.VALUE_TYPE.as(u32) {
+                return error ComptimeErr.InvalidBody while domain != TermId.ty_type;
+                return ComptimeVal.from_term_id(proof.ty);
+            }
+            return error ComptimeErr.InvalidQuote while domain != proof.ty and domain != TermId.ty_any;
+            return input;
+        }
+        let evidence = self.unpack(input, TermId.ty_any)!;
+        let row = self.arena.row(evidence)!;
+        return error ComptimeErr.InvalidValue while row.kind != ArenaObjKind.ERASED
+            or row.count != 1usize
+            or row.ty == TermId.ty_any
+            or not pool.contains(row.ty)
+            or pool.sort(row.ty) != .ty;
+        if i.x == RawOp.VALUE_TYPE.as(u32) {
+            return error ComptimeErr.InvalidBody while domain != TermId.ty_type;
+            return ComptimeVal.from_term_id(row.ty);
+        }
+        return evidence while domain == TermId.ty_any;
+        return error ComptimeErr.InvalidValue while domain != row.ty;
+        self.unpack(self.arena.field(evidence, 0usize)!, domain)
+    }
+
     fn reflect(
         *self,
         f: Frame,
@@ -131,6 +178,14 @@ impl:reflection Vm {
         let unary = i.op <= 126u8;
         let input = self.get(f, if unary { i.y } else { i.x })!;
         let selector = if unary { i.x } else { 0u32 }
+        if
+            i.op == RawOp.reflect_unary.code()
+                and (selector == RawOp.ERASE_ANY.as(u32)
+                    or selector == RawOp.VALUE_AS.as(u32)
+                    or selector == RawOp.VALUE_TYPE.as(u32))
+        {
+            return self.gradual(f, i, input)#;
+        }
         let mut_input = if input.as_abstract_param().is_some() {
             var resolved = ComptimeVal.UNINIT;
 

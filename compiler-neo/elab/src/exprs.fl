@@ -369,6 +369,18 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         } else {
             value
         }
+        if wildcard {
+            let actual = self.value_type(value);
+            return value while actual == ty(TermId.ty_any);
+            return error ElabErr.InvalidType while actual.has_runtime_env();
+
+            -- Preserve evidence for Any without changing the inferred input.
+            -- Contextual code already has an interface in its own witness.
+            let tag = fc.pool.tag_of(actual.core);
+            return value while tag matches .contextual_code or .code_pattern;
+            let data = luna_body_ir.pack_sub(RawOp.ERASE_ANY, value.raw_u32());
+            return self.emit(self.node(id), RawOp.reflect_unary, data, ty(TermId.ty_any));
+        }
         let required? = want else { return value; }
         self.coerce(self.node(id), value, required)! {
             err => {
@@ -502,7 +514,16 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             .inline_control => self.inline_control(n, want)!,
             .attributed => self.check(self.child(n, n.children.len_usize().saturating_sub(1usize))!, want)!,
             .nf_call => self.type_application(id, n)!,
-            .ty_ptr or .ty_fn or .ty_self or .ty_opt or .ty_lift or .ty_err or .ty_eff or .ty_refined => {
+            .ctx_expr_ty
+            or .ctx_pat_ty
+            or .ty_ptr
+            or .ty_fn
+            or .ty_self
+            or .ty_opt
+            or .ty_lift
+            or .ty_err
+            or .ty_eff
+            or .ty_refined => {
                 let term = self.type_at(id)!;
                 self.emit(n, RawOp.type_value, term.raw_u32().as(u64), ty(TermId.ty_type))
             },

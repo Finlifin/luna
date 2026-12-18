@@ -424,7 +424,14 @@ test comptime_any_preserves_the_actual_value_without_creating_type_equality {
     let body = expr_tests.program(accepted, code.ref, .builtin_protocols = true).unwrap();
     let input = body.locals_slice()[0usize].ty.*;
     std.panic.assert(input.core != TermId.ty_any);
-    std.panic.assert_eq(body.ty_of(body.root.unwrap()).unwrap(), input);
+    let root = body.root.unwrap();
+    let erased = luna_body_ir.BodyExprView<.body = body.ref> { id: root }
+    let .reflection(.query { op: .reflect_unary, selector, operand }) = erased else {
+        std.panic.panic("missing evidence at the Any boundary");
+    }
+    std.panic.assert_eq(selector, RawOp.ERASE_ANY);
+    std.panic.assert_eq(body.ty_of(operand).unwrap(), input);
+    std.panic.assert_eq(body.ty_of(root).unwrap(), ty(TermId.ty_any));
     let argument =
         "pub typealias Any = .Any'builtin; comptime fn take(x:Any) {} comptime fn run() { take(42) }";
     let _ = expr_tests.program(argument, code.ref, .builtin_protocols = true).unwrap();

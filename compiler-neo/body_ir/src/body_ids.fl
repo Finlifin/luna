@@ -577,6 +577,11 @@ impl RawOp {
     pub const TYPE_ATTRIBUTES: u32 = 26u32;
     pub const DECL_ATTRIBUTES: u32 = 27u32;
 
+    -- Gradual comptime boundaries carry the value's actual domain.
+    pub const ERASE_ANY: u8 = 251u8;
+    pub const VALUE_TYPE: u8 = 252u8;
+    pub const VALUE_AS: u8 = 253u8;
+
     -- Pointer observation is runtime only. Selector 21 observes an
     -- evaluated comptime value and cannot accept a storage address.
     pub const ENUM_VARIANT_INDEX_PTR: u8 = 254u8;

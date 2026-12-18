@@ -55,3 +55,13 @@ pub pure comptime fn comptime_tuple_append(
 ) -> TupleAppend(T, E) where T: Type, E: Type {
     .tuple_append'builtin(tuple, element)
 }
+
+const type_of: comptime fn(Any) -> Type = .value_type'builtin;
+
+pub pure comptime fn value_type(value: Any) -> Type {
+    type_of(value)
+}
+
+pub pure comptime fn value_as(value: Any, comptime T: Type) -> T {
+    .value_as'builtin(value, T)
+}

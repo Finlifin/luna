@@ -208,8 +208,12 @@ impl:goals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         let schedule = u.scheduler;
         let first = schedule.answers.len();
 
+        var staged = false;
         if target is d? do {
             self.schedule_bounds(source, d, metas)!;
+            if source.owner(d) is declaration? do {
+                staged = declaration.modifiers.is_comptime;
+            }
         }
 
         -- Keep the source-ordered call packet intact. Postpone only
@@ -328,7 +332,12 @@ impl:goals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             let old = self.result_context.*;
             self.result_context.* = false;
 
+            -- A comptime call initiated by a runtime expression still
+            -- elaborates its operands in the invocation's own phase.
+            let previous = self.staging.*;
+            self.staging.* = previous or staged;
             let result = self.check_argument(a, expected, source);
+            self.staging.* = previous;
             self.result_context.* = old;
             let value = result! {
                 err => {

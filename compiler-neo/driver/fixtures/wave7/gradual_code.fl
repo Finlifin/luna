@@ -1,0 +1,11 @@
+pure comptime fn keep(x: Any) -> Any {
+    x
+}
+
+pub fn main() -> i32 {
+    const code: < |- i32 > = do {
+        let source: < |- i32 > = '(42i32);
+        meta.value_as(keep(source), < |- i32 >)
+    }
+    ~<code>
+}

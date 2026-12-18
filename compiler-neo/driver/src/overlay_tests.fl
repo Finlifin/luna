@@ -535,3 +535,26 @@ test inline_deriver_cannot_apply_subject_guards_to_unrelated_operands {
     std.panic.assert_eq(rejected.exit_code, 1i32);
     std.panic.assert_eq(rejected.diagnostics[0usize].code.*.number, 2202u16);
 }
+
+test gradual_comptime_recovery_rejects_unrelated_or_stale_evidence {
+    let path = std.fmt.format("/tmp/luna-gradual-{}.fl", std.process.id());
+    let req = SemanticRequest { path: path.as_str(), sysroot: "compiler-neo/driver/fixtures/wave5/sysroot" }
+    var engine = DriverEngine<>.new(SessionOptions.default_options());
+    let cases =
+        [
+            "pub fn main() -> i32 { const n=meta.value_as(42u32,i32); n }",
+            "struct A { x:i32, } struct B { x:i32, } pub fn main() -> i32 { "
+            "const r=meta.value_as(A { x:42i32 },B); r.x }",
+            "comptime fn stale() -> i32 { var item:Any=42i32; let before=meta.value_type(item); "
+            "item=42u64; let _=meta.value_as(item,before); 42i32 } "
+            "pub fn main() -> i32 { const n=stale(); n }",
+            "pub fn main() -> i32 { const code:<|-i32> = do { "
+            "let open:<x:i32|-i32> = '(x); meta.value_as(open,<|-i32>) } ~<code> }",
+        ];
+    for source in cases {
+        engine.set_overlay(req.path, source).unwrap();
+        let rejected = engine.execute_semantic(.check_cmd, req).unwrap();
+        std.panic.assert_eq(rejected.exit_code, 1i32);
+        std.panic.assert_eq(rejected.diagnostics[0usize].code.*.number, luna_base.diag_codes.E2501.number);
+    }
+}

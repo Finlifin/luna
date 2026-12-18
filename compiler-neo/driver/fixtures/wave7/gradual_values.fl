@@ -1,0 +1,14 @@
+pure comptime fn choose(flag: bool, left: Any, right: Any) -> Any {
+    if flag { left } else { right }
+}
+
+comptime fn recover() -> i32 {
+    let a = choose(true, 42u8, 42i32);
+    let b = choose(false, 42u8, 42i32);
+    if meta.value_type(a) == u8 and meta.value_type(b) == i32 { meta.value_as(b, i32) } else { 1i32 }
+}
+
+pub fn main() -> i32 {
+    const answer = recover();
+    answer
+}

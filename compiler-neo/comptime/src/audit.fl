@@ -157,6 +157,17 @@ impl Boundary<A, alloc> where A :- Allocator, quote alloc: lift *A {
         }
 
         let obj = self.arena.*.row(value)!;
+        if obj.kind == ArenaObjKind.ERASED {
+            -- Use the ordinary typed value encoding for the existential
+            -- pair (domain, payload). Neither a slot nor a VM object is saved.
+            return error ComptimeErr.InvalidValue while obj.count != 1usize
+                or obj.ty == TermId.ty_any
+                or self.pool.*.sort(obj.ty) != .ty;
+            let child = self.arena.*.field(value, 0usize)!;
+            let frozen = self.freeze(child, obj.ty, depth + 1usize)!;
+            let fields = [TermId.ty_any.raw_u32(), 0u32, 2u32, obj.ty.raw_u32(), frozen.raw_u32()];
+            return self.pool.*.intern(RawTermTag.val_nominal, 0u32, fields.as_slice());
+        }
         let mut_ty = obj.ty;
         var words = Vec<u32>.new();
         let tag = obj.kind.raw match {

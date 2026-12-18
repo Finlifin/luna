@@ -42,6 +42,7 @@ impl ArenaObjKind {
     pub const REFLECTION: Self = Self { raw: 24u8 }
     pub const SYMBOL: Self = Self { raw: 25u8 }
     pub const FUNCTION: Self = Self { raw: 26u8 }
+    pub const ERASED: Self = Self { raw: 27u8 }
 }
 
 struct Object {

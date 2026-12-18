@@ -327,6 +327,16 @@ impl:intrinsic_calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
         let index_ty = ty(TermId.ty_usize);
         let name_ty = ty(TermId.ty_symbol);
 
+        if symbol == "value_as" {
+            return error ElabErr.InvalidCall while count != 2usize or not owner.modifiers.is_comptime;
+            let actual = self.check(self.child(n, 1usize)!, null)!;
+            let domain = self.type_at(self.child(n, 2usize)!)!;
+            return error ElabErr.TypeMismatch while self.value_type(actual) != ty(TermId.ty_any)
+                or out != ty(domain);
+            let data = luna_body_ir.pack_sub(RawOp.VALUE_AS, actual.raw_u32());
+            return self.emit(n, RawOp.reflect_unary, data, out);
+        }
+
         if symbol == "tuple_append" {
             return reflection_products.definition(self, n, out);
         }
@@ -611,6 +621,22 @@ impl:intrinsic_calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
         }
         return self.build_structure(n, d) while name == "build_struct";
         name match {
+            "value_type" => {
+                let sig = self.staged_signature(n, d, 1usize)!;
+                return error ElabErr.InvalidDeclaration while self.signature_term(sig, 2usize)!
+                    != TermId.ty_any
+                    or self.signature_term(sig, 0usize)! != TermId.ty_type;
+                let mark = self.unit.*.body.checkpoint();
+                let before = self.staging.*;
+                self.staging.* = true;
+                let source = self.check(self.child(n, 1usize)!, ty(TermId.ty_any));
+                self.staging.* = before;
+                let value = source!;
+                let data = luna_body_ir.pack_sub(RawOp.VALUE_TYPE, value.raw_u32());
+                let call = self.emit(n, RawOp.reflect_unary, data, ty(TermId.ty_type))!;
+                return self.fold_call(n, call, mark) while self.phase() == .runtime_phase;
+                return call;
+            },
             "type_name" or "type_id" => return self.type_identity_call(n, d, name == "type_name"),
             "enum_group_paths" => return self.metadata_list_call(n, d, 0u8),
             "enum_variant_paths" => return self.metadata_list_call(n, d, 1u8),

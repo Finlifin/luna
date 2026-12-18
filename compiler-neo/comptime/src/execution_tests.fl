@@ -1202,3 +1202,42 @@ test reflected_append_handles_empty_and_heterogeneous_products_in_both_tiers {
         std.panic.assert_eq(pool.data_of(answer), 42u32);
     }
 }
+
+fn gradual_body(input: TermId, output: ?TermId, .frozen: ?TermId = null) -> BodyIr<> {
+    var b = builder();
+    let carrier = if frozen is term? do {
+        b.push_expr(RawOp.comptime_value, term.raw_u32().as(u64), ty(TermId.ty_any))
+    } else {
+        let value = b.push_expr(RawOp.lit_u64, 42u64, ty(input));
+        let args = luna_body_ir.pack_sub(RawOp.ERASE_ANY, value.raw_u32());
+        b.push_expr(RawOp.reflect_unary, args, ty(TermId.ty_any))
+    }
+    let root = if output is target? do {
+        let op = if target == TermId.ty_type { RawOp.VALUE_TYPE } else { RawOp.VALUE_AS }
+        let args = luna_body_ir.pack_sub(op, carrier.raw_u32());
+        b.push_expr(RawOp.reflect_unary, args, ty(target))
+    } else {
+        carrier
+    }
+    b.finish(root).unwrap()
+}
+
+test gradual_comptime_values_preserve_domain_in_both_tiers_and_across_freezing {
+    var pool = SemanticPool<>.new();
+    let budget = VmBudget.default_budget();
+    for bc in [false, true] {
+        let narrow = gradual_body(TermId.ty_u8, null);
+        let wide = gradual_body(TermId.ty_u64, null);
+        let a = eval(pool.ref, narrow.ref, bc, budget).unwrap();
+        let b = eval(pool.ref, wide.ref, bc, budget).unwrap();
+        std.panic.assert(a != b);
+
+        let observed = gradual_body(TermId.ty_u8, TermId.ty_type, .frozen = a);
+        let recovered = gradual_body(TermId.ty_u64, TermId.ty_u64, .frozen = b);
+        let wrong = gradual_body(TermId.ty_u8, TermId.ty_u64, .frozen = a);
+        std.panic.assert_eq(eval(pool.ref, observed.ref, bc, budget).unwrap(), TermId.ty_u8);
+        let n = eval(pool.ref, recovered.ref, bc, budget).unwrap();
+        std.panic.assert_eq(pool.data_of(n), 42u32);
+        std.panic.assert(eval(pool.ref, wrong.ref, bc, budget) matches error ComptimeErr.InvalidValue);
+    }
+}
