@@ -151,3 +151,31 @@ test wrapping_intrinsics_use_the_observed_target_pointer_width {
     std.panic.assert_eq(fc.ref.pool.tag_of(value), RawTermTag.VAL_INT_BIG);
     std.panic.assert_eq(fc.ref.pool.extra_word(value, 1usize).unwrap(), u32.MAX);
 }
+
+test centralized_field_bindings_query_nominal_shapes_through_the_vm {
+    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let file =
+        frontend(
+            "struct Data { value:u16, } enum Tag { first, second(u64), } pure comptime fn Field(t:Type,k:Symbol) -> Type { .struct_field_type'builtin(t,k) } pure comptime fn Payload(t:Type,v:usize,k:usize) -> Type { .variant_field_type'builtin(t,v,k) } const item = Field(Data,.value); const payload = Payload(Tag,1usize,0usize);",
+            fc.ref.strings,
+        );
+    var input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
+    input.builtin_root = file.module;
+    var pt = PerThread<fc.ref>.new(0u8);
+    register(input, pt.ref);
+    let functions = ["Field", "Payload"];
+    let names = ["item", "payload"];
+    let expected = [TermId.TY_U16, TermId.TY_U64];
+    for i in 0usize..2usize {
+        let decl = infra_tests.find(fc.ref, input, functions[i].*);
+        let published = elaborate_and_publish_body(pt.ref, input, decl)# {
+            emit_diag(d) => std.panic.panic("field binding failed {} at {}", d.code.number, i),
+        }
+        published.unwrap();
+        let id = infra_tests.find(fc.ref, input, names[i].*);
+        let result = elaborate_const_val(pt.ref, input, id)# {
+            emit_diag(d) => std.panic.panic("field query failed {} at {}", d.code.number, i),
+        }
+        std.panic.assert_eq(result.unwrap(), expected[i].*);
+    }
+}
