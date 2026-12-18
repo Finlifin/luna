@@ -148,7 +148,17 @@ where
                     },
                     _ => return error TrialErr.InvalidImage(.InvalidRecord),
                 }
-                let query = Query { subject: subject, trait_decl: id, args: arguments.as_slice(), phase: phase }
+
+                -- A pure comptime trait denotes a comptime proposition even
+                -- when required by a runtime implementation. Use the very
+                -- same phase for lookup, caller facts and learned evidence.
+                var required = phase;
+                if self.unit.*.decls.source(id) is source? do {
+                    if source.owner.modifiers.is_comptime {
+                        required = .comptime_phase;
+                    }
+                }
+                let query = Query { subject: subject, trait_decl: id, args: arguments.as_slice(), phase: required }
                 let range = if arguments.is_empty() {
                     ExtraSlice.EMPTY
                 } else {
@@ -156,7 +166,7 @@ where
                         _ => return error TrialErr.Allocation,
                     }
                 }
-                let proof = PtcProp.trait_sat { subject: subject, trait_decl: id, args: range, phase: phase }
+                let proof = PtcProp.trait_sat { subject: subject, trait_decl: id, args: range, phase: required }
                 let oracle = self.prove(proof).outcome;
                 oracle match {
                     .proved(_) => return,

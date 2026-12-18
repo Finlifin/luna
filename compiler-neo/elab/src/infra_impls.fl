@@ -612,3 +612,24 @@ where
         return error reason;
     }
 }
+
+test pure_comptime_bounds_choose_the_declared_phase_even_in_runtime_heads {
+    var code = 0u16;
+    let runtime =
+        "pure comptime trait Fits where U {} comptime impl Fits<u8> for bool {} "
+        "trait Store { fn size(self) -> u32; } struct Cell where T {} "
+        "impl Store for Cell<T> where T, requires T :- Fits<u8> { fn size(self) -> u32 { 1u32 } } "
+        "fn size_of_cell(x:Cell<bool>) -> u32 { x.as(Store).size() }";
+    let body = expr_tests.program(runtime, code.ref)! {
+        err => std.panic.panic("runtime head {} {}", code, err'tag_name),
+    }
+    std.panic.assert_eq(body.witnesses_slice().len(), 1usize);
+    std.panic.assert_eq(body.witnesses_slice()[0usize].phase.*, luna_base.StagePhase.runtime_phase);
+    let generic =
+        "pure comptime trait Sized {} struct Cell where T {} "
+        "impl Cell<T> where T :- Sized { comptime fn count(self) -> u32 { 1u32 } } "
+        "comptime fn measure(x:Cell<T>) -> u32 where T :- Sized { x.count() }";
+    let _ = expr_tests.program(generic, code.ref)! {
+        err => std.panic.panic("comptime member {} {}", code, err'tag_name),
+    }
+}

@@ -242,3 +242,38 @@ test paired_generic_constraints_use_the_candidate_phase_and_the_overlay {
     std.panic.assert_eq(ptc.scope_depth(), 0u32);
     std.panic.assert_eq(inf.meta_count(), 0usize);
 }
+
+test inherent_bounds_follow_the_member_context_instead_of_the_impl_container {
+    var unit = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let pool = unit.ref.pool;
+    let iface = id(1u32);
+    let t = pool.try_bound(0u32, 0u32, 0u32).unwrap();
+    let subject = ty(app(pool, TermId.TY_BOOL));
+    var index = ImplIndexBuilder.new();
+    let bound = index.requirements([ImplRequirement.satisfies(t, iface)].as_slice());
+    let owner = ImplEntry {
+        impl_decl: id(2u32),
+        trait_decl: id(2u32),
+        subject: app(pool, t),
+        phase: .runtime,
+        inherent: true,
+        params: 1u32,
+        constraints: bound,
+    }
+    let evidence = ImplEntry { impl_decl: id(3u32), trait_decl: iface, subject: TermId.TY_BOOL, phase: .compile_time }
+    std.panic.assert(index.add_for(pool, evidence));
+    unit.ref.impl_index.* = index.freeze();
+    var pt = PerThread<unit.ref>.new(0u8);
+    var overlay = ImplOverlay<>.new();
+    var arena = InferenceArena<>.new();
+    var ptc = PtcSolver<>.new();
+    let answer = solver.match_inherent(pt.ref, subject, owner, .comptime_phase, overlay.ref, arena.ref, ptc.ref);
+    let .applicable(args) = answer else { std.panic.panic("expected the comptime bound"); }
+    std.panic.assert_eq(args.get(0usize), ty(TermId.TY_BOOL));
+    let unavailable = solver.match_inherent(pt.ref, subject, owner, .runtime_phase, overlay.ref, arena.ref, ptc.ref);
+    let .failed(.missing_phase { impl_decl, expected }) = unavailable else { std.panic.panic("missing runtime phase"); }
+    std.panic.assert_eq(impl_decl, evidence.impl_decl);
+    std.panic.assert_eq(expected, luna_base.StagePhase.runtime_phase);
+    std.panic.assert_eq(ptc.scope_depth(), 0u32);
+    std.panic.assert_eq(arena.meta_count(), 0usize);
+}
