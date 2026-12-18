@@ -1029,3 +1029,67 @@ test associated_slots_follow_the_trait_and_substitute_defaults {
         std.panic.assert_eq(value.core, expected[i].*);
     }
 }
+
+test pure_boolean_predicates_substitute_nested_type_and_value_parameters {
+    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let file =
+        frontend(
+            "pure comptime fn narrow(T: Type) -> bool { T == i8 or T == u8 } pure comptime fn valid(T: Type, N: usize) -> bool { narrow(T) and (N == 2usize or N == 4usize) and not false } struct Pack where T, N: usize {} trait Selectable {} impl Selectable for Pack<T, N> where T, N: usize, requires valid(T, N) {}",
+            fc.ref.strings,
+        );
+    let input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
+    var builder = ImplIndexBuilder.new();
+    let done = collect_impls(fc.ref, input, builder.ref)# {
+        emit_diag(_) => std.panic.panic("pure predicate was not captured"),
+    }
+    done.unwrap();
+    fc.ref.impl_index.* = builder.freeze();
+    let iface = find(fc.ref, input, "Selectable");
+    let pack = find(fc.ref, input, "Pack");
+    var pt = PerThread<fc.ref>.new(0u8);
+    var unit = UnitElab<>.new(iface);
+    let types = [TermId.TY_I8, TermId.TY_U8, TermId.TY_I32, TermId.TY_I8];
+    let counts = [2u32, 4u32, 4u32, 3u32];
+    for i in 0usize..4usize {
+        let count = fc.ref.pool.alloc_term(RawTermTag.VAL_INT, counts[i].*);
+        let args = [types[i].*, count];
+        let subject = luna_pool.TypeRef.pure_core(fc.ref.pool.application(RawTermTag.NOMINAL, pack, args.as_slice()));
+        let result =
+            luna_resolution
+                .select_trait_impl(
+                    pt.ref,
+                    subject,
+                    iface,
+                    Slice<luna_pool.TypeRef>.empty(),
+                    .runtime_phase,
+                    unit.ref.overlay,
+                    unit.ref.inf,
+                    unit.ref.ptc,
+                );
+        if i < 2usize {
+            std.panic.assert(result matches .selected(_));
+        } else {
+            std.panic.assert(result matches .no_matching_impl);
+        }
+    }
+}
+
+test predicate_expansion_never_discards_statements_or_effects {
+    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let file =
+        frontend(
+            "pure comptime fn extra(T:Type) -> bool { let v = T; T == u8 } comptime fn effectful(T: Type) -> bool { T == i32 } trait Marker {} impl Marker for T where T, requires extra(T) {} impl Marker for T where T, requires effectful(T) {}",
+            fc.ref.strings,
+        );
+    let input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
+    var builder = ImplIndexBuilder.new();
+    var count = 0u32;
+    let result = collect_impls(fc.ref, input, builder.ref)# {
+        emit_diag(_) => {
+            count += 1u32;
+        },
+    }
+    std.panic.assert(result matches error unit_elab.ElabErr.Unsupported);
+    std.panic.assert_eq(count, 2u32);
+    std.panic.assert_eq(builder.freeze().len(), 0usize);
+}

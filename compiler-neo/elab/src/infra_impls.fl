@@ -65,22 +65,98 @@ fn trait_requirements(b: *Binder, x: TermId, request: HirNodeId, obligations: *V
     }
 }
 
+-- Beta-reduce pure proposition calls into the same constraint tree as the
+-- caller. Only a complete expression body is eligible. Dropping a sibling
+-- statement or an unproved precondition would change candidate validity.
+fn predicate_call(b: *Binder, id: HirNodeId, obligations: *Vec<ImplRequirement>, depth: u32, negated: bool) -> !ElabErr void {
+    let input = b.input.*;
+    let head = b.child(id, 0usize)!;
+    let .expr(expr) = input.hir.element(head).unwrap() else { return error ElabErr.InvalidCall; }
+    let kind = input.hir.expr_tag(expr).unwrap();
+    if kind == .projection and input.resolved(head).is_none() {
+        return error ElabErr.Unsupported;
+    }
+    return error ElabErr.Unsupported while not (kind matches .path or .resolved_def or .projection or .nf_call);
+    let pool = b.fc.*.pool;
+    let call = b.recipe(id, false, .deferred = true)!;
+    return error ElabErr.Unsupported while pool.tag_of(call) != RawTermTag.COMPTIME_CALL;
+    return error ElabErr.TypeMismatch while pool.extra_word(call, 1usize) != TermId.TY_BOOL.raw_u32();
+    let decl = DeclId.new(pool.extra_word(call, 0usize).unwrap()).ok_or(ElabErr.InvalidCall)!;
+    var callee = b.nested(decl)!;
+    let owner = callee.owner;
+    return error ElabErr.Unsupported while owner.item_tag != .fn_def or not owner.modifiers.is_comptime or not owner.modifiers.is_pure;
+    let hir = callee.input.hir;
+    var body = owner.body.ok_or(ElabErr.Unsupported)!;
+    let .expr(wrapper) = hir.element(body).unwrap() else { return error ElabErr.Unsupported; }
+    if hir.expr_tag(wrapper) == .block_expr {
+        let block = hir.node(body).unwrap();
+        return error ElabErr.Unsupported while block.children.len != 1u32;
+        body = callee.ref.child(body, 0usize)!;
+        let .expr(tail) = hir.element(body).unwrap() else { return error ElabErr.Unsupported; }
+        if hir.expr_tag(tail) == .return_expr {
+            body = callee.ref.child(body, 0usize)!;
+        } else {
+            return error ElabErr.InvalidType while block.flags != 0u16;
+        }
+    }
+    var args = Vec<TypeRef>.new();
+    for i in 4usize..pool.extra_slice(call).len_usize() {
+        let term = TermId.from_raw(pool.extra_word(call, i).unwrap()).ok_or(ElabErr.InvalidCall)!;
+        return error ElabErr.InvalidType while pool.sort(term) == .runtime_val;
+        return error ElabErr.Unsupported while pool.tag_of(term) == RawTermTag.COMPTIME_CALL;
+        args.push(TypeRef.pure_core(term));
+    }
+    let n = pool.extra_word(call, 2usize).unwrap().as(usize);
+    var where_at = 0usize;
+    var pos = n;
+    for i in 0usize..hir.node(owner.node).unwrap().children.len_usize() {
+        let edge = hir.child(owner.node, i).unwrap();
+        let node = hir.node(edge).unwrap();
+        let at = node.element match {
+            .clause(.clause_parameter) => {
+                return error ElabErr.Unsupported while has(node.flags, 1024u16) or has(node.flags, 1u16);
+                where_at += 1usize;
+                where_at - 1usize
+            },
+            .clause(.parameter) => {
+                pos += 1usize;
+                pos - 1usize
+            },
+            .clause(_) => return error ElabErr.Unsupported,
+            _ => continue,
+        }
+        let actual = args.get(at).ok_or(ElabErr.InvalidCall)!;
+        let sort = callee.ref.domain_sort(edge, node);
+        return error ElabErr.TypeMismatch while sort == 0u32 != (pool.sort(actual.core) == .ty);
+    }
+    return error ElabErr.InvalidCall while where_at != n or pos != args.len();
+    callee.alias_args = args.as_slice();
+    requirements(callee.ref, body, obligations, .depth = depth + 1u32, .negated = negated)
+}
+
 -- Adjacent requirements form a conjunction. Each disjunction records
 -- both subtree sizes, so a rejected branch can roll back all of its facts
 -- before trying the other branch in the same candidate transaction.
 fn requirements(b: *Binder, id: HirNodeId, obligations: *Vec<ImplRequirement>, .depth: u32 = 0u32, .negated: bool = false) -> !ElabErr void {
-    return error ElabErr.BudgetExhausted while depth >= 256u32;
+    return error ElabErr.BudgetExhausted while depth >= 256u32 or obligations.len() >= 65536usize;
     let fc = b.fc.*;
     let input = b.input.*;
     let .expr(expr) = input.hir.element(id).unwrap() else { return error ElabErr.InvalidType; }
     let tag = input.hir.expr_tag(expr).unwrap();
     let op = infra_contracts.op<fc>(input, id);
+    if tag == .lit {
+        let value = b.resolve(id)!;
+        return error ElabErr.TypeMismatch while fc.pool.tag_of(value) != RawTermTag.VAL_BOOL;
+        obligations.push(.equal(value, if negated { TermId.VAL_FALSE } else { TermId.VAL_TRUE }));
+        return;
+    }
     if tag == .unary and op == "not" {
         return requirements(b, b.child(id, 0usize)!, obligations, .depth = depth + 1u32, .negated = not negated);
     }
-    if tag == .call and input.hir.node(id).unwrap().children.len == 2u32 {
+    if tag == .call {
         let head = b.child(id, 0usize)!;
-        let .test_type(axis)? = type_members.resolve(b, head)! else { return error ElabErr.Unsupported; }
+        let .test_type(axis)? = type_members.resolve(b, head)! else { return predicate_call(b, id, obligations, depth, negated); }
+        return error ElabErr.InvalidCall while input.hir.node(id).unwrap().children.len != 2u32;
         let x = b.resolve(b.child(id, 1usize)!)!;
         return error ElabErr.InvalidType while fc.pool.sort(x) != .ty;
         obligations.push(.test_type(x, axis + negated.select(0x80000000u32, 0u32)));
