@@ -300,7 +300,22 @@ impl:binders Binder {
             -- clause only. Its positional arguments are supplied later.
             let function_value = entry.item_tag matches .fn_def or .fn_decl;
             self.bind_arguments(binder.ref, formal_owner, not nominal and not function_value, args, names, named, values.ref, substitutions.ref)!;
-            requirements.application(self, binder.ref, formal_owner, substitutions.as_slice())!;
+            if self.obligations.* is pending? do {
+                if requirements.constrained(scope, formal_owner) {
+                    var inputs = Vec<TypeRef>.new();
+                    inputs.extend_from_slice(substitutions.as_slice());
+                    pending
+                        .push(
+                            infra_methods.SignatureObligation {
+                                owner: self.decl.*,
+                                goal: .application(decl, formal_owner, self.frames.*),
+                                inputs: inputs,
+                            },
+                        );
+                }
+            } else {
+                requirements.application(self, binder.ref, formal_owner, substitutions.as_slice())!;
+            }
             if function_value {
                 return error ElabErr.InvalidType while values.len() != substitutions.len();
                 return fc.pool.alloc_term(RawTermTag.VAL_FN_NULLARY, decl.raw_u32()) while values.is_empty();

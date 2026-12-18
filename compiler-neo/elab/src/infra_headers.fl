@@ -25,6 +25,18 @@ fn members(fc: *Fcu<>, input: UnitInput, decl: DeclId) -> !ElabErr void {
         let .item(member) = hir.element(id).unwrap() else { continue; }
         ids.push(input.decl(member.index()).ok_or(ElabErr.InvalidDeclaration)!);
     }
+
+    -- Collection and the later signature query can request the same
+    -- member table. Reuse its range instead of appending a second copy.
+    if fc.decls.metadata(decl) is prior? do {
+        if prior.associated.len_usize() == ids.len() {
+            var same = true;
+            for i in 0usize..ids.len() {
+                same = same and fc.decls.associated(decl, i) == ids.get(i);
+            }
+            return while same;
+        }
+    }
     return error ElabErr.InvalidDeclaration while not fc.decls.set_associated(decl, ids.as_slice());
 }
 

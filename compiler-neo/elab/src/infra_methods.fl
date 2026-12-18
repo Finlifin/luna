@@ -81,12 +81,20 @@ fn signature(b: *Binder) -> !ElabErr TermId {
     b.function(declaration.node, declaration.modifiers, false, .abi = attrs.abi, .c_tail = tail)
 }
 
-pub struct SignatureObligation {
-    owner: DeclId,
-    pair: MethodPair,
+-- Header collection owns the substituted inputs. No active binder or
+-- inference state escapes the declaration that scheduled the obligation.
+enum SignatureGoal {
+    method(MethodPair),
+    application(DeclId, luna_hir.HirNodeId, u32),
 }
 
-derive Clone, Copy for SignatureObligation;
+derive Clone, Copy for SignatureGoal;
+
+pub struct SignatureObligation {
+    owner: DeclId,
+    goal: SignatureGoal,
+    inputs: Vec<TypeRef> = Vec<TypeRef>.new(),
+}
 
 struct ProjectionObligation {
     implementation: DeclId,
@@ -407,15 +415,36 @@ pub fn validate_methods(fc: *Fcu<>, inputs: Slice<UnitInput>, pending: Slice<Sig
         let _ = rows.insert(row.impl_decl, i);
     }
     for i in 0usize..pending.len() {
-        let entry = pending[i].*;
-        let index = rows.get(entry.owner).ok_or(ElabErr.InvalidDeclaration)!;
+        let entry = pending[i];
+        let owner = entry.owner.*;
+        let .method(pair) = entry.goal.* else {
+            let .application(callee, formal, frames) = entry.goal.* else { return error ElabErr.InvalidDeclaration; }
+            var origin: ?UnitInput = null;
+            for j in 0usize..inputs.len() {
+                continue while inputs[j].*.owner(owner).is_none();
+                origin = inputs[j].*;
+                break;
+            }
+            let file = origin.ok_or(ElabErr.InvalidDeclaration)!;
+            var caller = Binder.open(fc, file, owner)!;
+            caller.frames = frames;
+            var target = caller.nested(callee)!;
+            requirements.application(caller.ref, target.ref, formal, entry.inputs.as_slice())! {
+                _ => {
+                    infra_headers.diagnostic(file, caller.owner.node, 5201u16, "implementation does not satisfy the applied type's constraints")#;
+                    failed = true;
+                },
+            }
+            continue;
+        }
+        let index = rows.get(owner).ok_or(ElabErr.InvalidDeclaration)!;
         let row = fc.impl_index.entry(index).unwrap();
         var found = false;
         for j in 0usize..inputs.len() {
             let file = inputs[j].*;
-            let method? = file.owner(entry.pair.implementation) else { continue; }
+            let method? = file.owner(pair.implementation) else { continue; }
             found = true;
-            validate_pair(fc, file, row, entry.pair)! {
+            validate_pair(fc, file, row, pair)! {
                 _ => {
                     infra_headers.diagnostic(file, method.node, 5201u16, "method signature does not implement the selected interface")#;
                     failed = true;

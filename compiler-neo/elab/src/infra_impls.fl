@@ -408,7 +408,7 @@ fn associated_slots(
     for i in 0usize..methods.len() {
         let pair = methods.get(i).unwrap();
         if pending is queue? do {
-            queue.push(infra_methods.SignatureObligation { owner: b.decl.*, pair: pair });
+            queue.push(infra_methods.SignatureObligation { owner: b.decl.*, goal: .method(pair) });
         } else {
             infra_methods.check(b, iface, subject, actuals.as_slice(), out.as_slice(), pair, null)!;
         }
@@ -517,6 +517,10 @@ where
         var binder = Binder.open(fc, input, input.decl(i).unwrap())!;
         var failure: ?sigs.TypeFailure = null;
         binder.failure = failure.ref;
+        binder.obligations = pending;
+        if pending.is_some() {
+            infra_headers.members(fc, input, binder.decl)!;
+        }
         let candidate = entry_for(binder.ref, builder, .pending = pending)! {
             err => {
                 if failure is at? do {

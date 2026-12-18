@@ -111,8 +111,13 @@ fn ensure_impl_bucket(
                     for i in 0usize..input.range.len_usize() {
                         let owner = input.hir.owners_slice()[i].*;
                         continue while not (owner.item_tag matches .impl_def or .impl_trait_def);
-                        let sig = ensure_decl_sig(worker, input, input.decl(i).unwrap())!;
-                        let bytes = sig.digest.bytes;
+
+                        -- A constrained impl subject may need a later impl.
+                        -- Record source dependencies now, then let the normal
+                        -- signature query run against the completed index.
+                        let id = input.decl(i).unwrap();
+                        worker.observe(Observation.new(.src_header_hash, id.raw_u32().as(u64), owner.header_hash));
+                        let bytes = owner.header_hash.bytes;
                         hash.write_bytes(bytes.as_slice());
                     }
                     add_impls<fc>(input, builder, pending)!;

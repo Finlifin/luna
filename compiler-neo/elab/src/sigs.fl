@@ -175,6 +175,7 @@ struct Binder {
     evidence: ?*UnitElab<> = null,
     invocations: ?*infra_invocations.Invocations = null,
     runtime_scope: ?*expr_runtime.RuntimeScope = null,
+    obligations: ?*Vec<infra_methods.SignatureObligation> = null,
 
     impl use @infra_types.types;
     impl use @infra_rows.rows;
@@ -216,6 +217,7 @@ impl Binder {
         child.failure = self.failure.*;
         child.evidence = self.evidence.*;
         child.invocations = self.invocations.*;
+        child.obligations = self.obligations.*;
         child.depth = self.depth.* + 1u32;
         return error ElabErr.BudgetExhausted while child.depth >= 128u32;
         child

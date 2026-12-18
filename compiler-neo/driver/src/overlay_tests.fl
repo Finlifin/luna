@@ -242,3 +242,25 @@ test independent_invalid_impls_in_different_modules_are_reported_and_recover {
     std.panic.assert_eq(fixed.exit_code, 0i32);
     std.panic.assert(fixed.diagnostics.is_empty());
 }
+
+test constrained_impl_heads_are_checked_after_candidate_collection {
+    let good = "trait Allowed {} struct Boxed where T :- Allowed {} impl Boxed<u32> {} impl Allowed for u32 {} fn run(v:Boxed<u32>) {}";
+    let bad = "trait Allowed {} struct Boxed where T :- Allowed {} impl Boxed<u32> {} impl Allowed for bool {}";
+    let path = std.fmt.format("/tmp/luna-bound-index-{}.fl", std.process.id());
+    let req = SemanticRequest { path: path.as_str() }
+    let jobs = [1u16, 4u16];
+    for i in 0usize..2usize {
+        var opts = SessionOptions.default_options();
+        opts.jobs = jobs[i].*;
+        var engine = DriverEngine<>.new(opts);
+        engine.set_overlay(req.path, good).unwrap();
+        let checked = engine.execute_semantic(.check_cmd, req).unwrap();
+        std.panic.assert_eq(checked.exit_code, 0i32);
+        std.panic.assert(checked.diagnostics.is_empty());
+        engine.set_overlay(req.path, bad).unwrap();
+        let invalid = engine.execute_semantic(.check_cmd, req).unwrap();
+        std.panic.assert(invalid.exit_code != 0i32);
+        std.panic.assert(not invalid.diagnostics.is_empty());
+        std.panic.assert_eq(invalid.diagnostics[0usize].code.number.*, 5201u16);
+    }
+}
