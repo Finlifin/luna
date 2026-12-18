@@ -408,3 +408,21 @@ test variant_payload_addresses_require_the_enclosing_layout_to_survive {
         ".a(n) => n.ref, .b(_) => return 0i32, }; p.* = 4i32; p.* }",
     );
 }
+
+test inferred_locals_track_actual_borrows_without_importing_formal_paths {
+    repair(
+        luna_base.diag_codes.E7305.number,
+        "fn get(x:*u32) -> &x *u32 { x } "
+        "fn run(a:*u32, b:*u32) { let p: &a *u32 = get(b); }",
+        "fn get(x:*u32) -> &x *u32 { x } "
+        "fn read(x:*u32) -> u32 { x.* } "
+        "fn run() -> u32 { var n = 21u32; let p = get(n.ref); read(p) + read(p) }",
+    );
+    repair(
+        luna_base.diag_codes.E7304.number,
+        "fn get(x:*u32) -> &x *u32 { x } "
+        "fn run(a:*u32, b:*u32) -> &a *u32 { let p = get(b); p }",
+        "fn get(x:*u32) -> &x *u32 { x } "
+        "fn run(a:*u32, b:*u32) -> &b *u32 { let p = get(b); p }",
+    );
+}
