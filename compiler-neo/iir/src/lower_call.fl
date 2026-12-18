@@ -357,6 +357,13 @@ impl:calls Lower {
     }
 
     fn handler(*self, p: *Packet, at: usize) -> !IirVerifyErr void {
+        if (self.read(at + 2usize)! >= 2u32) {
+            var flags = self.out.*.behavior.*;
+            flags.has_capturing_effect = true;
+            flags.no_free = false;
+            flags.no_sync = false;
+            self.out.*.behavior.* = flags;
+        }
         for i in 0usize..4usize {
             p.word(self.read(at + i)!);
         }

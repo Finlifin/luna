@@ -517,3 +517,40 @@ test call_targets_follow_emitted_instructions_across_reordering {
     ir.callees[0usize].decl.* = owner;
     std.panic.assert(verify_iir_unit(ir.ref, fc.ref.pool) matches error IirVerifyErr.InvalidControlTarget);
 }
+
+test quote_formals_are_separate_from_pointer_contracts_and_both_rows {
+    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let decl = fc.decls.add();
+    var b = BodyIrBuilder<>.new(decl);
+    let ptr = TypeRef.pure_core(TermId.TY_PTR_U8);
+    var item = LocalMeta { name: SymId.EMPTY, ty: ptr, is_mutable: false, is_env_param: true, is_comptime: false, is_param: true }
+    let k = b.push_local(item).unwrap();
+    b.push_env_param(RuntimeEnvParam { local: k, hole_index: 0u16, by_pointer: true, ty: ptr.core }).unwrap();
+    item.is_env_param = false;
+    let value = b.push_local(item).unwrap();
+    let root = b.local_read(value).unwrap();
+    let body = b.finish(root).unwrap();
+    let holes = [fc.pool.runtime_hole(0u16)];
+    let op = fc.pool.application(RawTermTag.NOMINAL, fc.decls.add(), holes.as_slice());
+    let row = [1u32, op.raw_u32()];
+    let error_terms = fc.pool.intern(RawTermTag.ERROR_ROW, 0u32, row.as_slice());
+    let effect_terms = fc.pool.intern(RawTermTag.EFFECT_ROW, 0u32, row.as_slice());
+    var summary =
+        FnVerificationSummary.new(ErrorRowId.from_term(fc.pool.ref, error_terms).unwrap(), EffectRowId.from_term(fc.pool.ref, effect_terms).unwrap());
+    summary.param_contracts = ExtraSlice.new(0u32, 1u32).unwrap();
+    let facts = [1u32];
+    let args = Slice<TypeRef>.empty();
+    var ir = lower_body(fc.ref, body.ref, summary.ref, facts.as_slice(), logical(decl), physical(decl), args).unwrap();
+    std.panic.assert_eq(ir.params.len(), 1usize);
+    std.panic.assert_eq(ir.params.get(0usize).unwrap().local, value);
+    let attrs = ir.params.get(0usize).unwrap().ptr_attrs;
+    std.panic.assert(attrs.readonly);
+    std.panic.assert_eq(ir.env_params.len(), 1usize);
+    std.panic.assert(not ir.error_row_env.is_empty());
+    std.panic.assert_eq(ir.error_row_env, ir.effect_row_env);
+    ir.error_row_env = RuntimeEnvId.EMPTY;
+    tests.must_reject(ir.ref, fc.pool.ref, .DanglingRuntimeEnv);
+    ir.error_row_env = ir.effect_row_env;
+    ir.effect_row_env = RuntimeEnvId.EMPTY;
+    tests.must_reject(ir.ref, fc.pool.ref, .DanglingRuntimeEnv);
+}

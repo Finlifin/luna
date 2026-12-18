@@ -127,14 +127,14 @@ impl:hashes IirUnit<.A = A, .allocator = alloc> where A :- Allocator, quote allo
 
     pub fn refresh_hash(*self, pool: *SemanticPool<>) {
         var hash = Blake3Hasher.new();
-        hash.write_str("luna.iir.abi.v1");
+        hash.write_str("luna.iir.abi.v2");
         dependency(hash.ref, self.physical_key.*);
         let link = self.link_attrs.*;
         hash.write_str(link.call_conv'tag_name);
         hash.write_u32(link.is_variadic.select(1u32, 0u32));
         ty(hash.ref, pool, self.return_ty.*.term(), self.return_env.*);
-        hash.write_u64(pool.content_hash(self.error_row.*.term()));
-        hash.write_u64(pool.content_hash(self.effect_row.*.term()));
+        ty(hash.ref, pool, self.error_row.*.term(), self.error_row_env.*);
+        ty(hash.ref, pool, self.effect_row.*.term(), self.effect_row_env.*);
         hash.write_u64(self.params.len().as(u64));
         for i in 0usize..self.params.len() {
             let p = self.params.get(i).unwrap();

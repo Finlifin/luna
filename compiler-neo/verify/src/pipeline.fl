@@ -82,9 +82,8 @@ fn params(body: *BodyIr<>, facts: Slice<Fact>, unknown_escape: bool) -> Vec<u32>
     let locals = body.locals_slice();
     for i in 0usize..locals.len() {
         if locals[i].is_param.* and not locals[i].is_env_param.* {
-            -- An opaque callee may retain an argument. Do not promise
-            -- nocapture to IIR unless all transfers were understood.
-            words.push(unknown_escape.select(4u32, 0u32));
+            -- Opaque calls may read, write, retain or alias any argument.
+            words.push(unknown_escape.select(15u32, 0u32));
         }
     }
     for i in 0usize..facts.len() {

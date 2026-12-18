@@ -104,7 +104,9 @@ impl:types Lower {
         self.out.*.return_ty.* = TypeId.from_term(fc.pool, ret.core).ok_or(IirVerifyErr.MalformedTypeRef)!;
         self.out.*.return_env.* = ret.env;
         let errors = self.specialize(TypeRef.with_env(summary.error_row.term(), formal))!;
-        let effects = self.specialize(TypeRef.pure_core(summary.effect_row.term()))!;
+        let effects = self.specialize(TypeRef.with_env(summary.effect_row.term(), formal))!;
+        self.out.*.error_row_env.* = errors.env;
+        self.out.*.effect_row_env.* = effects.env;
         self.out.*.error_row.* = ErrorRowId.from_term(fc.pool, errors.core).ok_or(IirVerifyErr.ErrorEffectAbiMismatch)!;
         self.out.*.effect_row.* = EffectRowId.from_term(fc.pool, effects.core).ok_or(IirVerifyErr.ErrorEffectAbiMismatch)!;
     }
@@ -162,7 +164,7 @@ impl:types Lower {
             let local = body.locals_slice()[i].*;
             let ty = self.specialize(local.ty)!;
             self.out.*.locals.push(ty);
-            continue while not local.is_param;
+            continue while not local.is_param or local.is_env_param;
             let attrs = ptr_attrs(pool.tag_of(ty.core) == RawTermTag.POINTER, contracts.get(at));
             at += 1usize;
             continue while local.is_comptime;

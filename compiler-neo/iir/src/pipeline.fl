@@ -200,7 +200,7 @@ where
         modify(unit, A.as(Allocator).alloc_state_view(alloc))
             and read(pool, .heap, .external)
             and write(.heap, .external)
-            and kill(unit.extra.buffer(), .heap)
+            and kill(unit.extra.buffer(), unit.callees.buffer(), unit.callee_sites.buffer(), .heap)
             and system(),
 {
     return while opt_level == 0u8;

@@ -18,7 +18,7 @@ where
         modify(unit, A.as(Allocator).alloc_state_view(alloc))
             and read(pool, .heap, .external)
             and write(.heap, .external)
-            and kill(unit.extra.buffer(), .heap)
+            and kill(unit.extra.buffer(), unit.callees.buffer(), unit.callee_sites.buffer(), .heap)
             and system(),
 {
     var changed = 0usize;
@@ -61,6 +61,11 @@ where
                 }
                 let packet = unit.try_encode(args.as_slice(), aux.as_slice())! {
                     _ => continue,
+                }
+                if unit.callee_for(call.callee) is target? do {
+                    unit.try_bind_callee(id, target)! {
+                        _ => continue,
+                    }
                 }
                 unit.rewrite(id, RawIirOp.CALL_DIRECT, packet);
                 changed += 1usize;

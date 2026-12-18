@@ -129,6 +129,18 @@ fn controls(body: *BodyIr<>, graph: *Cfg, scalar: *ScalarFlow, behavior: *Behavi
         let v = BodyExprView<.body = body> { id: id }
         v match {
             .control_flow(.cycle { label: _, body: _ }) => flags.terminates = false,
+            .effect_op(.handle { handlers, ... }) => {
+                var at = handlers.start_usize();
+                while at < handlers.end_usize() {
+                    return error VerifyErr.CfgMalformed while at + 7usize > handlers.end_usize();
+                    let words = body.extra_slice();
+                    if words[at + 2usize].* >= 2u32 {
+                        flags.has_non_direct_effect = true;
+                        behavior.purity.* = 0u8;
+                    }
+                    at += 7usize + words[at + 6usize].*.as(usize) * 3usize;
+                }
+            },
             .effect_op(.request { abi, ... }) => {
                 behavior.purity.* = 0u8;
                 if abi != 1u8 {
@@ -156,6 +168,17 @@ fn controls(body: *BodyIr<>, graph: *Cfg, scalar: *ScalarFlow, behavior: *Behavi
             .invalid or .other(_) => return error VerifyErr.CfgMalformed,
             _ => {},
         }
+    }
+    let body_flags = body.flags.*;
+    if flags.has_non_direct_effect or body_flags.has_capturing_effect or body_flags.has_async_effect {
+        -- A capturing handler can allocate and retire stack segments
+        -- and synchronize while unlinking one-shot continuations.
+        flags.has_non_direct_effect = true;
+        flags.no_free = false;
+        flags.no_sync = false;
+        flags.no_trap_or_unwind = false;
+        flags.terminates = false;
+        behavior.stack.* = null;
     }
     behavior.flags.* = flags;
 }
@@ -214,6 +237,8 @@ fn certify(
     }
     if nonreturning(fc, sig.effects.*) {
         flags.has_non_direct_effect = true;
+        flags.no_free = false;
+        flags.no_sync = false;
         flags.terminates = false;
         flags.no_trap_or_unwind = false;
         behavior.purity = 0u8;

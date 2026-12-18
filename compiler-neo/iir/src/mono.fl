@@ -95,6 +95,9 @@ fn erases_pointers(body: *BodyIr<>) -> bool {
         let id = ExprId.new(i.as(u32)).unwrap();
         let view = BodyExprView<.body = body> { id: id }
         view match {
+            -- The physical null image and the presence test depend on
+            -- the concrete OptionCase witness, even when T is a pointer.
+            .constant(.present(_)) or .constant(.absent) => return false,
             .local_read(_) or .local_write(_) or .control_flow(_) or .constant(_) or .unit_val => {},
             _ => return false,
         }
@@ -330,4 +333,23 @@ test canonical_slots_preserve_aliases_and_do_not_charge_singletons {
     std.panic.assert(x.key != z.key and x.physical != z.physical);
     std.panic.assert_eq(g.physical.env_abi_kind, EnvAbiKind.zero_default_alloc);
     std.panic.assert_eq(x.physical.env_abi_kind, EnvAbiKind.pointer_slots);
+}
+
+test optional_construction_disables_pointer_erasure {
+    var fc = Fcu<>.new(luna_base.TargetSpec.host_x86_64_linux());
+    let ptr = fc.ref.pool.alloc_term(RawTermTag.POINTER, TermId.TY_U64.raw_u32());
+    let a = [TypeRef.pure_core(TermId.TY_PTR_U8)];
+    let b = [TypeRef.pure_core(ptr)];
+    for i in 0usize..2usize {
+        var q = MonoQueue<fc.ref>.new();
+        var body = BodyIr<>.new(fc.ref.decls.add());
+        let t = fc.ref.pool.try_bound(0u32, 0u32, 0u32).unwrap();
+        let opt = TypeRef.pure_core(fc.ref.pool.alloc_term(RawTermTag.OPTIONAL, t.raw_u32()));
+        let op = if i == 0usize { RawOp.OPTIONAL_ABSENT } else { RawOp.OPTIONAL_PRESENT }
+        let _ = body.push_expr(RawOp.UNIT, 0u64, TypeRef.pure_core(t), luna_base.ItemRelSpan.SYNTHETIC);
+        body.root = body.push_expr(op, 0u64, opt, luna_base.ItemRelSpan.SYNTHETIC);
+        let x = q.enqueue(body.ref, a.as_slice(), RuntimeEnvId.EMPTY).unwrap();
+        let y = q.enqueue(body.ref, b.as_slice(), RuntimeEnvId.EMPTY).unwrap();
+        std.panic.assert(x.physical != y.physical);
+    }
 }

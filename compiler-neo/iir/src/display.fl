@@ -35,10 +35,12 @@ pub fn dump_iir(unit: *IirUnit<>, pool: *SemanticPool<>) -> String<> {
             std
                 .fmt
                 .format(
-                    " (return {}) (error-row {}) (effect-row {})",
+                    " (return {}) (error-row {} (env {})) (effect-row {} (env {}))",
                     pool.content_hash(unit.return_ty.*.term()),
                     pool.content_hash(unit.error_row.*.term()),
+                    hash.environment_hash(pool, unit.error_row_env.*),
                     pool.content_hash(unit.effect_row.*.term()),
+                    hash.environment_hash(pool, unit.effect_row_env.*),
                 )
                 .as_str(),
         );

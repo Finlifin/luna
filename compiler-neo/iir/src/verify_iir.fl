@@ -125,8 +125,10 @@ pub fn verify_iir_unit(
     return error IirVerifyErr.ErrorEffectAbiMismatch while ErrorRowId.from_term(pool, errors).is_none()
         or EffectRowId.from_term(pool, effects).is_none()
         or pool.tag_of(unit.return_ty.*.term()) == RawTermTag.EFFECT_QUALIFIED;
-    types.term(TypeRef.pure_core(errors), 0usize, 0u32)!;
-    types.term(TypeRef.pure_core(effects), 0usize, 0u32)!;
+    types.environment(unit.error_row_env.*)!;
+    types.term(TypeRef.with_env(errors, unit.error_row_env.*), 0usize, 0u32)!;
+    types.environment(unit.effect_row_env.*)!;
+    types.term(TypeRef.with_env(effects, unit.effect_row_env.*), 0usize, 0u32)!;
     for i in 0usize..unit.locals.len() {
         types.check(unit.locals.get(i).unwrap())!;
     }

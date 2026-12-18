@@ -196,6 +196,10 @@ test devirtualization_preserves_evaluation_order_and_quote_slots {
     let signature = TypeId.from_term(pool.ref, callable).unwrap();
     var ir = empty(ty);
     let fn_ref = literal(ir.ref, RawIirOp.FN_REF, 7u64, signature);
+    var key = ir.physical_key;
+    key.decl = DeclId.new(7u32).unwrap();
+    key.dispatch_hash = luna_base.Digest128.hash_bytes(luna_base.str_as_bytes("selected impl"));
+    ir.bind_callee(fn_ref, key);
     let left = literal(ir.ref, RawIirOp.LIT_U64, 32u64, ty);
     let right = literal(ir.ref, RawIirOp.LIT_U64, 16u64, ty);
     let hidden = literal(ir.ref, RawIirOp.LIT_U64, 128u64, ty);
@@ -222,6 +226,7 @@ test devirtualization_preserves_evaluation_order_and_quote_slots {
         return;
     }
     let after = ir.direct_call(chosen).unwrap();
+    std.panic.assert_eq(ir.callee_for(id), key);
     std.panic.assert_eq(chosen.target.raw_u32(), 7u32);
     std.panic.assert_eq(ir.argument(after, 0usize), first);
     std.panic.assert_eq(ir.argument(after, 1usize).unwrap().value, right);
