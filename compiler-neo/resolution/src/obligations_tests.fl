@@ -503,24 +503,17 @@ test an_unproved_guard_grants_no_resource_permissions_or_cleanup_exemption {
     std.panic.assert(index.add_for(p, rule));
     unit.ref.impl_index.* = index.freeze();
     var pt = PerThread<unit.ref>.new(0u8);
-    var overlay = ImplOverlay<>.new();
     var inf = InferenceArena<>.new();
     var ptc = PtcSolver<>.new();
-    overlay.ref.register(.resource(.copy), iface);
-    overlay.ref.register(.resource(.clone), iface);
-    overlay.ref.register(.resource(.send), iface);
-    overlay.ref.register(.resource(.sync), iface);
-    let result =
-        resources.classify_resource_traits(pt.ref, ty(target), overlay.ref, inf.ref, ptc.ref).unwrap();
-    std
-        .panic
-        .assert(not result.is_copy and not result.is_clone and not result.is_send and not result.is_sync);
-
-    overlay.ref.register(.resource(.drop), iface);
-    let cleanup = resources.classify_resource_traits(pt.ref, ty(target), overlay.ref, inf.ref, ptc.ref);
-    std
-        .panic
-        .assert(
-            cleanup matches error resources.ResourceErr.Unresolved(.unresolved_requirement(.unprovable)),
-        );
+    let kinds = [protocols.ResourceKind.copy, .clone, .send, .sync, .drop];
+    for i in 0usize..kinds.as_slice().len() {
+        var scope = ImplOverlay<>.new();
+        scope.ref.register(.resource(kinds[i].*), iface);
+        let result = resources.classify_resource_traits(pt.ref, ty(target), scope.ref, inf.ref, ptc.ref);
+        std
+            .panic
+            .assert(
+                result matches error resources.ResourceErr.Unresolved(.unresolved_requirement(.unprovable)),
+            );
+    }
 }
