@@ -320,6 +320,36 @@ impl Program {
         }
     }
 
+    -- Pattern inputs become live on dispatch. A branch ending in return
+    -- or break can have a reachable entry with no normal exit at arm.body.
+    fn arm_bindings(*self, body: *BodyIr<>, graph: *Cfg, region: Region) -> !VerifyErr void {
+        let arms = body.arms_slice();
+        return while arms.is_empty();
+        var entered = Vec<bool>.new();
+        for _ in 0usize..arms.len() {
+            entered.push(false);
+        }
+
+        for i in 0usize..body.expr_count() {
+            let source = ExprId.new(i.as(u32)).unwrap();
+            continue while not graph.active(source, region);
+            let edges = graph.outgoing(source);
+            for j in 0usize..edges.len() {
+                let index = edges[j].kind.* match {
+                    .arm(n) or .guard_miss(n) => n.as(usize),
+                    _ => continue,
+                }
+
+                return error VerifyErr.CfgMalformed while index >= arms.len();
+                continue while entered[index].*;
+                entered[index].* = true;
+                let arm = arms[index].*;
+                let life = Lifetime { scope: arm.body, arm: index.as(u32), guard: arm.guard }
+                self.bindings(body, arm.pattern.raw_u32(), body.pat_count(), life, 0usize)!;
+            }
+        }
+    }
+
     fn new(fc: *Fcu<>, body: *BodyIr<>, graph: *Cfg, region: Region) -> !VerifyErr Self {
         let root = region.root;
         var program = Self { region: region, events: Vec<Event>.new(), locals: Vec<Lifetime>.new() }
@@ -359,14 +389,7 @@ impl Program {
             }
         }
 
-        let arms = body.arms_slice();
-        for i in 0usize..arms.len() {
-            let arm = arms[i].*;
-            continue while not arm.reachable or not graph.active(arm.body, region);
-
-            let life = Lifetime { scope: arm.body, arm: i.as(u32), guard: arm.guard }
-            program.bindings(body, arm.pattern.raw_u32(), body.pat_count(), life, 0usize)!;
-        }
+        program.arm_bindings(body, graph, region)!;
 
         for i in 0usize..body.expr_count() {
             let id = ExprId.new(i.as(u32)).unwrap();

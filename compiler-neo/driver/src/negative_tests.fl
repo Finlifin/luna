@@ -107,6 +107,18 @@ test indirect_calls_retain_the_purity_of_the_callable_type {
     );
 }
 
+test terminating_match_arms_initialize_affine_bindings_once {
+    repair(
+        7402u16,
+        "struct Packet { a:u32, } fn consume(item:Packet) {} "
+        "pub fn pick(x:?Packet) -> ?Packet { x match { "
+        "mapped? => { consume(mapped); return mapped; }, null => {}, } null }",
+        "pub fn pick(x:?T) -> ?T where T { x match { mapped? => { return mapped; }, null => {}, } null } "
+        "pub fn pass(x:!E u32) -> !E u32 where E { x match { "
+        "n! => n, error failure => { return error failure; }, } }",
+    );
+}
+
 test frozen_parameter_storage_uses_only_proved_copy_evidence {
     repair(
         7402u16,
