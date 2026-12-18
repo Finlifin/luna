@@ -103,6 +103,8 @@ where
 }
 
 pub enum HostObserveReq {
+    read_text(SymId),
+    intern_text(str),
     decl_attributes(DeclId),
     decl_sig(DeclId),
     type_layout(TermId),
@@ -119,6 +121,8 @@ pub enum HostObserveReq {
 derive Clone, Copy, Eq, Debug for HostObserveReq;
 
 pub enum HostObserveReply {
+    text(String<>),
+    symbol(SymId),
     ready(ComptimeVal),
     items(Vec<ComptimeVal>),
     bytecode(ComptimeBc<>),

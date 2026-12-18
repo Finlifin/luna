@@ -55,8 +55,82 @@ impl:target_ops Vm {
         self.arena.aggregate(ArenaObjKind.OPTIONAL, out, u32.MAX, [value].as_slice())
     }
 
+    fn read_text(*self, input: ComptimeVal, symbol: bool) -> #comptime_host_observe !ComptimeErr String<> {
+        let id = self.name_id(input, symbol)!;
+        let .text(text) = comptime_host_observe(.read_text(id))# else { return error ComptimeErr.HostFailed; }
+        return error ComptimeErr.ArenaBudgetExhausted while text.len() > self.budget.max_arena_bytes.*;
+        text
+    }
+
+    fn publish_text(*self, text: str) -> #comptime_host_observe !ComptimeErr ComptimeVal {
+        return error ComptimeErr.ArenaBudgetExhausted while text.len() > self.budget.max_arena_bytes.*;
+        let .symbol(id) = comptime_host_observe(.intern_text(text))# else { return error ComptimeErr.HostFailed; }
+        self.string_id(id)
+    }
+
+    fn text_operation(*self, op: IntrinsicOperation, ty: TermId, args: Slice<ComptimeVal>) -> #comptime_host_observe !ComptimeErr ComptimeVal {
+        let first = args[0usize].*;
+        let optional = op == .str_slice or op == .str_byte or op == .symbol_byte;
+        let length = op == .str_byte_length or op == .symbol_byte_length;
+        let dest = when {
+            optional => {
+                return error ComptimeErr.InvalidBody while self.pool.*.tag_of(ty) != RawTermTag.OPTIONAL;
+                let inner = if op == .str_slice { TermId.TY_STR } else { TermId.TY_U8 }
+                return error ComptimeErr.InvalidBody while self.pool.*.data_of(ty) != inner.raw_u32();
+                ty
+            },
+            length => TermId.TY_U64,
+            op == .str_to_symbol => TermId.TY_SYMBOL,
+            else => TermId.TY_STR,
+        }
+        return error ComptimeErr.InvalidBody while ty != dest;
+        op match {
+            .str_to_symbol => return self.arena.allocate(ArenaObjKind.SYMBOL, ty, self.name_id(first, false)!.raw_u32(), 0usize, 0usize),
+            .symbol_to_str => return self.string_id(self.name_id(first, true)!),
+            .int_to_str => {
+                let n = self.big(first)!;
+                let text = n.to_dec_str()! {
+                    _ => return error ComptimeErr.AllocationFailed,
+                }
+                return self.publish_text(text.as_str())#;
+            },
+            .str_from_char => {
+                let c = char.from_u32(first.as_char().ok_or(ComptimeErr.InvalidValue)!).ok_or(ComptimeErr.InvalidValue)!;
+                var text = String<>.new();
+                text.push_char(c);
+                return self.publish_text(text.as_str())#;
+            },
+            _ => {},
+        }
+        var source = self.read_text(first, op == .symbol_byte or op == .symbol_byte_length)#!;
+        return self.arena.unsigned(source.len().as(u64), ty) while length;
+        if op == .str_concat {
+            let suffix = self.read_text(args[1usize].*, false)#!;
+            return error ComptimeErr.ArenaBudgetExhausted while suffix.len() > self.budget.max_arena_bytes.* - source.len();
+            source.push_str(suffix.as_str());
+            return self.publish_text(source.as_str())#;
+        }
+        let start = self.identity(args[1usize].*)!;
+        let item = if op == .str_slice {
+            let end = self.identity(args[2usize].*)!;
+            let bytes = source.as_str();
+            return ComptimeVal.null_of(ty) while start > end or not bytes.is_char_boundary(start) or not bytes.is_char_boundary(end);
+            let part? = bytes.slice(start, end) else { return ComptimeVal.null_of(ty); }
+            self.publish_text(part)#!
+        } else {
+            let byte? = source.as_str().byte(start) else { return ComptimeVal.null_of(ty); }
+            self.arena.unsigned(byte.as(u64), TermId.TY_U8)!
+        }
+        self.arena.aggregate(ArenaObjKind.OPTIONAL, ty, u32.MAX, [item].as_slice())
+    }
+
     fn intrinsic(*self, f: Frame, i: Inst, tail: Slice<u32>) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr ComptimeVal {
         let op = IntrinsicOperation.from_code(i.x).ok_or(ComptimeErr.UnsupportedOp)!;
+        if op.family() == "text" or op == .str_byte or op == .str_byte_length or op == .str_slice {
+            return error ComptimeErr.InvalidBody while tail.len() != op.arity();
+            let args = self.arguments(f, tail)!;
+            return self.text_operation(op, i.ty, args.as_slice())#;
+        }
         if op.family() == "object" {
             return error ComptimeErr.InvalidBody while tail.len() != op.arity();
             let args = self.arguments(f, tail)!;

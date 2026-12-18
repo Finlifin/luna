@@ -154,6 +154,13 @@ pub enum IntrinsicOperation {
     object_replace,
     object_remove,
     object_slice,
+    int_to_str,
+    str_to_symbol,
+    symbol_to_str,
+    str_concat,
+    str_from_char,
+    symbol_byte_length,
+    symbol_byte,
 }
 
 derive Clone, Copy, Eq, Debug for IntrinsicOperation;
@@ -166,7 +173,7 @@ struct Binding {
 
 derive Clone, Copy for Binding;
 
-static BINDINGS: Array<Binding, 147usize> =
+static BINDINGS: Array<Binding, 154usize> =
     [
         Binding { family: "Scalar", member: "ctpop", op: .count_ones },
         Binding { family: "Scalar", member: "ctlz", op: .leading_zeros },
@@ -315,6 +322,13 @@ static BINDINGS: Array<Binding, 147usize> =
         Binding { family: "object", member: "object_replace", op: .object_replace },
         Binding { family: "object", member: "object_remove", op: .object_remove },
         Binding { family: "object", member: "object_slice", op: .object_slice },
+        Binding { family: "text", member: "int_to_str", op: .int_to_str },
+        Binding { family: "text", member: "str_to_symbol", op: .str_to_symbol },
+        Binding { family: "text", member: "symbol_to_str", op: .symbol_to_str },
+        Binding { family: "text", member: "str_concat", op: .str_concat },
+        Binding { family: "text", member: "str_from_char", op: .str_from_char },
+        Binding { family: "text", member: "symbol_byte_length", op: .symbol_byte_length },
+        Binding { family: "text", member: "symbol_byte", op: .symbol_byte },
     ];
 
 impl IntrinsicOperation {
@@ -333,7 +347,9 @@ impl IntrinsicOperation {
     -- These operations are safe only inside checked comptime wrappers.
     -- Keep them distinct from the intrinsic whitelist for native IIR.
     pub fn permits_meta_call(self, inputs: usize, pure_call: bool) -> bool {
-        (self.family() == "meta" or self.family() == "object") and self.arity() == inputs and (self != .iir_emit_artifact or not pure_call)
+        (self.family() == "meta" or self.family() == "object" or self.family() == "text")
+            and self.arity() == inputs
+            and (self != .iir_emit_artifact or not pure_call)
     }
 
     pub fn arity(self) -> usize {
@@ -360,6 +376,7 @@ impl IntrinsicOperation {
             or .atomic_fetch_min => 3usize,
             .atomic_load => 2usize,
             .scalar_fshl or .scalar_fshr or .str_slice or .float_fma or .copy_memory or .move_memory or .fill_memory => 3usize,
+            .str_concat or .symbol_byte => 2usize,
             .str_byte
             or .scalar_powi
             or .scalar_ldexp

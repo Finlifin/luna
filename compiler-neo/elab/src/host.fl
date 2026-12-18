@@ -139,6 +139,16 @@ fn observe(
     input: ?UnitInput,
 ) -> HostObserveReply where quote fc: *Fcu, quote pt: *PerThread<fc>, quote unit: *UnitElab<>, quote body: *BodyIr<> {
     req match {
+        .read_text(id) => {
+            let s? = fc.strings.get(id) else { return failed(); }
+            HostObserveReply.text(String<>.from_str(s))
+        },
+        .intern_text(s) => {
+            let id = fc.strings.intern_generated(s)! {
+                _ => return failed(),
+            }
+            HostObserveReply.symbol(id)
+        },
         .check_application { head, term } => {
             let file? = input else { return failed(); }
             requirements.dynamic(pt, unit, file, head, term)! {
