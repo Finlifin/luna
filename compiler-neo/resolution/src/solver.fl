@@ -329,6 +329,25 @@ where
     arguments
 }
 
+-- A two-phase pair (or several applicable heads) can infer the same
+-- trait arguments. Probe each distinct query once. Selection still sees
+-- every matching implementation and retains true coherence conflicts.
+fn duplicate_instance(found: *Vec<Vec<TypeRef>>, args: Slice<TypeRef>) -> bool {
+    for i in 0usize..found.len() {
+        let prior = found.get_ref(i).unwrap().as_slice();
+        continue while prior.len() != args.len();
+        var same = true;
+        for j in 0usize..args.len() {
+            if prior[j].* != args[j].* {
+                same = false;
+                break;
+            }
+        }
+        return true while same;
+    }
+    false
+}
+
 pub fn member_instances(
     pt: *PerThread<fcu>,
     subject: TypeRef,
@@ -374,6 +393,7 @@ where
                     .blocked { wait_key: wait, observed_gen: seen, higher_precision_pending: true },
                 ),
         }
+        continue while duplicate_instance(instances.ref, arguments.as_slice());
         instances.push(arguments);
     }
     MemberInstances.found(instances)

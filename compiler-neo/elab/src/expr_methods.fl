@@ -187,7 +187,18 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             .selected(w) => w,
             .no_matching_impl => null,
             .budget_exceeded => error ElabErr.BudgetExhausted,
-            .ambiguous { candidate_count: _ } => error ElabErr.Ambiguous,
+            .ambiguous { candidate_count } => {
+                let msg =
+                    std
+                        .fmt
+                        .format(
+                            "{} equally precise implementations of `{}` apply to `{}`",
+                            candidate_count,
+                            self.printer().decl_name(iface.raw_u32()),
+                            self.printer().format(t).as_str(),
+                        );
+                error self.reject(ElabErr.Ambiguous, luna_base.diag_codes.E2601, msg.as_str())
+            },
             .missing_phase { impl_decl: decl, expected: phase } => error self.missing_phase(decl, phase),
             .blocked {
                 wait_key: _,
@@ -327,7 +338,15 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             .found(instances) => instances,
             .failed(.budget_exceeded) => error ElabErr.BudgetExhausted,
             .failed(.blocked { ... }) => error ElabErr.UnresolvedMandatoryObligation,
-            .failed(.ambiguous { ... }) => error ElabErr.Ambiguous,
+            .failed(
+                .ambiguous { ... },
+            ) =>
+                error self
+                    .reject(
+                        ElabErr.Ambiguous,
+                        luna_base.diag_codes.E2601,
+                        "ambiguous implementation while inferring trait arguments from this receiver",
+                    ),
             .failed(_) => error ElabErr.InvalidCall,
         }
     }
@@ -374,9 +393,35 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
 
                 -- Two heads can produce one interface instance. Different
                 -- arguments of the same trait remain distinct sources.
-                if concrete.is_some() {
-                    return error ElabErr.Ambiguous while concrete != record.trait_decl
-                        or chosen.as_slice() != args;
+                if concrete is first? do {
+                    if first != record.trait_decl or chosen.as_slice() != args {
+                        let method = fc.strings.get(name).unwrap_or("_");
+                        let msg = if first == record.trait_decl {
+                            std
+                                .fmt
+                                .format(
+                                    "method `{}` has multiple applicable argument lists for `{}`",
+                                    method,
+                                    self.printer().decl_name(first.raw_u32()),
+                                )
+                        } else {
+                            std
+                                .fmt
+                                .format(
+                                    "method `{}` is supplied by both `{}` and `{}`",
+                                    method,
+                                    self.printer().decl_name(first.raw_u32()),
+                                    self.printer().decl_name(record.trait_decl.raw_u32()),
+                                )
+                        }
+                        return error self
+                            .reject(
+                                ElabErr.Ambiguous,
+                                luna_base.diag_codes.E2601,
+                                msg.as_str(),
+                                .hint = "qualify the receiver with the intended trait and its arguments",
+                            );
+                    }
                 } else {
                     chosen.extend_from_slice(args);
                 }
@@ -607,7 +652,16 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             }
         }
 
-        return error ElabErr.Ambiguous while tied;
+        if tied {
+            let msg =
+                std
+                    .fmt
+                    .format(
+                        "multiple equally precise inherent implementations provide `{}`",
+                        fc.strings.get(name).unwrap_or("_"),
+                    );
+            return error self.reject(ElabErr.Ambiguous, luna_base.diag_codes.E2601, msg.as_str());
+        }
         picked
     }
 
@@ -1078,4 +1132,17 @@ test inline_probe_checks_dependent_member_and_commits_only_concrete_evidence {
                 code.ref,
             );
     std.panic.assert(wrong matches error ElabErr.TypeMismatch);
+}
+
+test dual_trait_receiver_uses_one_corresponding_instance {
+    var code = 0u16;
+    let types =
+        "pub trait Sample where T { fn present(self) -> bool; } "
+        "impl Sample<T> for ?T where T { fn present(self) -> bool = true; } "
+        "pub pure comptime trait ComptimeSample where T { comptime fn present(self) -> bool; } "
+        "comptime impl ComptimeSample<T> for ?T where T { comptime fn present(self) -> bool = true; } "
+        "fn run(x:?u32) -> bool = x.present();";
+    let body = expr_tests.program(types, code.ref, .builtin_protocols = true).unwrap();
+    std.panic.assert_eq(body.witnesses_slice().len(), 1usize);
+    std.panic.assert_eq(body.witnesses_slice()[0usize].phase.*, StagePhase.runtime_phase);
 }
