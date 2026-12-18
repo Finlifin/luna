@@ -92,7 +92,18 @@ impl Draft {
 
     fn from_declaration(fc: *Fcu<>, id: DeclId) -> !VerifyErr Self {
         let sig = Signature.read(fc, id)!;
+        Self.from_signature(fc, sig, id)
+    }
+
+    -- The callable type still promises purity and result reachability
+    -- when a function value has no statically known declaration.
+    fn from_signature(fc: *Fcu<>, sig: Signature, declaration: ?DeclId) -> !VerifyErr Self {
         var d = Self { behavior: Behavior { purity: sig.pure_call.select(4u8, 0u8), stack: null } }
+        let id? = declaration else {
+            d.default_bound = not sig.pure_call;
+            d.add_returns(sig.ref);
+            return d;
+        }
 
         -- A specification member promises stable observations even
         -- before its default or selected implementation is checked.
@@ -120,10 +131,14 @@ impl Draft {
         if (conformance.receiver_input(fc, id)!) {
             d.facts.push(Fact { action: .read, place: Place { root: .param, ordinal: 0u32 } });
         }
-        for i in 0usize..sig.returns.len() {
-            d.facts.push(Fact { action: .returned, place: sig.returns.get(i).unwrap() });
-        }
+        d.add_returns(sig.ref);
         d
+    }
+
+    fn add_returns(*self, sig: *Signature) {
+        for i in 0usize..sig.returns.len() {
+            self.facts.push(Fact { action: .returned, place: sig.returns.get(i).unwrap() });
+        }
     }
 }
 

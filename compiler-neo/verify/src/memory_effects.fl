@@ -548,6 +548,9 @@ impl Analysis {
         let fc = self.fc.*;
         let d = if site.callee is decl? do {
             self.oracle.*.resolve(fc, body.owner.*, decl)!
+        } else if site.function is value? do {
+            let t = body.ty_of(value).ok_or(VerifyErr.CfgMalformed)!;
+            Draft.from_signature(fc, Signature.decode(fc.pool, t.core)!, null)!
         } else {
             Draft { behavior: Behavior { purity: 0u8, stack: null }, default_bound: true }
         }

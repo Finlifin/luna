@@ -227,7 +227,10 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             let old = fc.pool.extra_word(t, i).unwrap();
             var word = old;
 
-            if fc.pool.extra_is_term(t, i) {
+            -- A reachability path names the callable's own parameters.
+            -- Keep its ordinals intact for relocation at the call site.
+            let path = i == 2usize and infra_methods.reachability(fc, t);
+            if not path and fc.pool.extra_is_term(t, i) {
                 word =
                     self
                         .open_slot(

@@ -76,6 +76,26 @@ test killing_loaded_storage_preserves_the_owner_but_not_the_old_pointer {
     );
 }
 
+test indirect_calls_retain_the_purity_of_the_callable_type {
+    repair(
+        7304u16,
+        "pub fn apply(f:pure fn(p:*u32) -> &p *u32, x:*u32) -> *u32 { f(x) }",
+        "pub fn apply(f:pure fn(p:*u32) -> &p *u32, x:*u32) -> &x *u32 { f(x) }",
+    );
+    repair(
+        7501u16,
+        "pub pure fn apply(f:fn(u32) -> u32, x:u32) -> u32 { f(x) }",
+        "pub pure fn apply(f:pure fn(u32) -> u32, x:u32) -> u32 { f(x) }",
+    );
+    repair(
+        7501u16,
+        "fn apply(f:fn(u32) -> u32, x:u32) -> u32 { f(x) } "
+        "pub pure fn run(f:fn(u32)->u32) -> u32 { apply(f,1u32) }",
+        "fn apply(comptime f:pure fn(T) -> U, x:T) -> U where T,U { f(x) } "
+        "pure fn one(n:u32) -> u32 { n } pub pure fn run(n:u32) -> u32 { apply(one,n) }",
+    );
+}
+
 test private_borrow_inference_does_not_cross_a_public_boundary {
     repair(7304u16, "pub fn borrow(p:*u32) -> *u32 { p }", "fn borrow(p:*u32) -> *u32 { p }");
 }
