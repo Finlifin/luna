@@ -101,8 +101,11 @@ impl Signature {
     -- frozen footprint is relative to its parameter, not to the callee.
     fn resolve_views(*self, fc: *Fcu<>, member: DeclId) -> !VerifyErr void {
         let pool = fc.pool;
+        var unresolved = Vec<TermId>.new();
         for i in 0usize..self.views.len() {
             let call = self.views.get(i).unwrap();
+            unresolved.push(call);
+            let before = self.returns.len();
             let raw = pool.extra_word(call, 0usize).ok_or(VerifyErr.CfgMalformed)!;
             let view_decl = DeclId.new(raw).ok_or(VerifyErr.CfgMalformed)!;
             let types = pool.extra_word(call, 2usize).ok_or(VerifyErr.CfgMalformed)!.as(usize);
@@ -131,7 +134,46 @@ impl Signature {
                 let site = luna_body_ir.ExprId.new(0u32).unwrap();
                 self.returns.push(fact.place.rebase(base, site)!);
             }
+
+            if self.returns.len() > before {
+                let _ = unresolved.pop();
+            }
         }
+        self.views.* = unresolved;
+    }
+
+    -- An opaque spec can observe any one of its actuals. This upper
+    -- bound is solely for callers. Granting these roots while checking
+    -- an implementation would incorrectly accept a sibling projection.
+    fn opaque_view_inputs(*self, pool: *SemanticPool<>) -> !VerifyErr Vec<places.Fact> {
+        var out = Vec<places.Fact>.new();
+        var pending = Vec<TermId>.new();
+        pending.extend_from_slice(self.views.as_slice());
+        var fuel = 65536usize;
+        while pending.pop() is path? do {
+            return error VerifyErr
+                .MemoryBudgetExceeded(luna_body_ir.ExprId.new(0u32).unwrap()) while fuel == 0usize;
+            fuel -= 1usize;
+            if (return_root(pool, path)!) is p? do {
+                out.push(places.Fact { action: .returned, place: p });
+                continue;
+            }
+
+            if pool.tag_of(path) == RawTermTag.runtime_field {
+                pending.push(term(pool, path, 0usize)!);
+                continue;
+            }
+
+            continue while pool.tag_of(path) != RawTermTag.comptime_call;
+            let types = pool.extra_word(path, 2usize).ok_or(VerifyErr.CfgMalformed)!.as(usize);
+            let count = pool.extra_word(path, 3usize).ok_or(VerifyErr.CfgMalformed)!.as(usize);
+            return error VerifyErr.CfgMalformed while pool.extra_slice(path).len_usize()
+                != 4usize + types + count;
+            for i in 0usize..count {
+                pending.push(term(pool, path, 4usize + types + i)!);
+            }
+        }
+        out
     }
 
     fn declared(fc: *Fcu<>, id: DeclId) -> !VerifyErr Self {

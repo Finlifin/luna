@@ -84,10 +84,15 @@ impl Draft {
         changed
     }
 
-    fn decode(*self, words: Slice<u32>) -> !VerifyErr void {
+    fn decode(*self, words: Slice<u32>, .spec_projection: bool = false) -> !VerifyErr void {
         return error VerifyErr.CfgMalformed while words.len() % Fact.WIDTH != 0usize;
         for i in 0usize..words.len() / Fact.WIDTH {
-            self.facts.push(Fact.decode(words, i * Fact.WIDTH).ok_or(VerifyErr.CfgMalformed)!);
+            let fact = Fact.decode(words, i * Fact.WIDTH).ok_or(VerifyErr.CfgMalformed)!;
+
+            -- A MemoryView template describes the storage a spec denotes.
+            -- It is not a runtime borrow of the spec result itself.
+            continue while spec_projection and fact.action == .returned;
+            self.facts.push(fact);
         }
     }
 
@@ -105,6 +110,10 @@ impl Draft {
         .method_bound: bool = false,
     ) -> !VerifyErr Self {
         var d = Self { behavior: Behavior { purity: sig.pure_call.select(4u8, 0u8), stack: null } }
+        if not method_bound and not sig.views.is_empty() {
+            let inputs = sig.opaque_view_inputs(fc.pool)!;
+            d.facts.extend_from_slice(inputs.as_slice());
+        }
         let id? = declaration else {
             d.default_bound = not sig.pure_call;
             d.add_returns(sig.ref);
@@ -124,7 +133,7 @@ impl Draft {
             _ => return error VerifyErr.CfgMalformed,
         }
         if contract is words? do {
-            d.decode(words.as_slice())!;
+            d.decode(words.as_slice(), .spec_projection = sig.result == luna_pool.TermId.ty_memory_view)!;
         }
         var explicit = false;
         for i in 0usize..d.facts.len() {
@@ -198,4 +207,20 @@ test monotone_summary_join_does_not_grant_recursive_termination {
     std.panic.assert_eq(a.facts.len(), 1usize);
     std.panic.assert_eq(a.behavior.purity, 4u8);
     std.panic.assert(a.behavior.stack.is_none());
+}
+
+test spec_projection_is_distinct_from_a_runtime_return {
+    let formal = Place { root: .param, ordinal: 0u32 }
+    let read = Fact { action: .read, place: formal }
+    let projection = Fact { action: .returned, place: formal }
+    var words = Vec<u32>.new();
+    read.encode(words.ref);
+    projection.encode(words.ref);
+    var runtime = Draft.seed();
+    runtime.decode(words.as_slice()).unwrap();
+    std.panic.assert_eq(runtime.facts.len(), 2usize);
+    var view = Draft.seed();
+    view.decode(words.as_slice(), .spec_projection = true).unwrap();
+    std.panic.assert_eq(view.facts.len(), 1usize);
+    std.panic.assert_eq(view.facts.get(0usize).unwrap(), read);
 }

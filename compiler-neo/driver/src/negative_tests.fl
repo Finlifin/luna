@@ -518,6 +518,22 @@ test forwarding_reachable_views_keeps_the_carrier_and_checks_external_capture {
     );
 }
 
+test nested_return_spec_keeps_receiver_and_leaf_projections {
+    repair(
+        7304u16,
+        "struct Inner { a:u32, b:u32, } "
+        "impl Inner { spec fn origin(*self) -> MemoryView { self.a'refcell } } "
+        "struct Outer { data:Inner, } impl Outer { "
+        "spec fn origin(*self) -> MemoryView { self.data.origin() } "
+        "pub fn get(*self) -> &self.origin() *u32 { self.data.b } }",
+        "struct Inner { a:u32, b:u32, } "
+        "impl Inner { spec fn origin(*self) -> MemoryView { self.a'refcell } } "
+        "struct Outer { data:Inner, } impl Outer { "
+        "spec fn origin(*self) -> MemoryView { self.data.origin() } "
+        "pub fn get(*self) -> &self.origin() *u32 { self.data.a } }",
+    );
+}
+
 test inherited_return_spec_uses_selected_projection_and_default {
     let invalid =
         "struct Item { left:u32, right:u32, } trait Access { "
@@ -541,6 +557,18 @@ test inherited_return_spec_uses_selected_projection_and_default {
         "spec fn origin(*self) -> MemoryView { self'refcell } "
         "fn get(*self) -> &Self.as(Access).origin(self) *u32; } "
         "impl Access for Item { fn get(*self) -> *u32 { self.right } }",
+    );
+}
+
+test abstract_spec_inputs_do_not_disappear_at_a_pure_call {
+    repair(
+        7304u16,
+        "trait Access { spec fn origin(*self) -> MemoryView; "
+        "pure fn get(*self) -> &Self.as(Access).origin(self) *u32; } "
+        "pub pure fn forward(a:*T) -> *u32 where T :- Access { T.as(Access).get(a) }",
+        "trait Access { spec fn origin(*self) -> MemoryView; "
+        "pure fn get(*self) -> &Self.as(Access).origin(self) *u32; } "
+        "pub pure fn forward(a:*T) -> &a *u32 where T :- Access { T.as(Access).get(a) }",
     );
 }
 

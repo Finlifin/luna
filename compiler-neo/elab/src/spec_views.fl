@@ -29,14 +29,91 @@ fn contract_origin(b: *sigs.Binder, value: TermId) -> !ElabErr TermId {
     }
 }
 
--- Freeze only a transparent, single storage path. Control flow, calls
--- and selectors need a richer spec evaluator. Never approximate these
--- with all storage reachable from the first argument.
-pub fn transparent_view_root(fc: *Fcu<>, input: UnitInput, decl: DeclId) -> ?TermId {
+-- Rebase the returned field chain of a single-receiver spec on the
+-- caller's receiver. Never transfer a result from an unrelated formal.
+fn on_receiver(fc: *Fcu<>, path: TermId, receiver: TermId, depth: u32) -> ?TermId {
+    if fc.pool.tag_of(path) matches .bound or .bound_large {
+        let (_, slot, sort) = fc.pool.bound_parts(path);
+        return null while slot != 0u32 or sort != 2u32;
+        return receiver;
+    }
+
+    return null while depth >= 4u32 or fc.pool.tag_of(path) != RawTermTag.runtime_field;
+    let parent = TermId.from_raw(fc.pool.extra_word(path, 0usize)?)?;
+    let base = on_receiver(fc, parent, receiver, depth + 1u32)?;
+    let pair = [base.raw_u32(), fc.pool.extra_word(path, 1usize)?];
+    fc.pool.intern(RawTermTag.runtime_field, 0u32, pair.as_slice())
+}
+
+fn forwarded_view(
+    fc: *Fcu<>,
+    input: UnitInput,
+    owner: HirOwnerRecord,
+    binder: *sigs.Binder,
+    id: HirNodeId,
+    cell: bool,
+    fuel: u32,
+) -> ?TermId {
+    let h = input.hir;
+    let call = h.node(id)?;
+    return null while call.flags != 0u16;
+    let head = h.child(id, 0usize)?;
+    let .expr(e)? = h.element(head) else { return null; }
+
+    if not cell and call.children.len == 1u32 and h.expr_tag(e) == .projection {
+        let member = h.node(head)?;
+        let name = member.name?;
+        let (receiver, ty) = binder.reach_path(h.child(head, 0usize)?, 0u32)! {
+            _ => return null,
+        }
+        return null while fc.pool.tag_of(ty) != RawTermTag.pointer;
+        let inner = TermId.from_raw(fc.pool.data_of(ty))?;
+        return null while fc.pool.tag_of(inner) == RawTermTag.pointer;
+        let selected = infra_inherent.lookup(binder, ty, name, true)! {
+            _ => return null,
+        }
+
+        let sig = sigs.function_core(fc, fc.decls.signature(selected)?.term())?;
+        return null while fc.pool.extra_word(sig, 1usize) != 1u32;
+        let formal = TermId.from_raw(fc.pool.extra_word(sig, 2usize)?)?;
+        return null while fc.pool.tag_of(formal) != RawTermTag.pointer;
+        let path = transparent_path(fc, input.for_decl(selected)?, selected, fuel)?;
+        return on_receiver(fc, path, receiver, 0u32);
+    }
+
+    -- Only an authenticated address reinterpretation or text conversion
+    -- preserves its argument's place. Ordinary wrappers are traced through
+    -- their bodies even when their names coincide with compiler symbols.
+    return null while call.children.len != 2u32;
+    let actual = h.child(id, 1usize)?;
+    let (path, ty) = binder.reach_path(actual, 0u32)! {
+        _ => return null,
+    }
+    var route = Path { steps: Vec<Step>.new() }
+    let slot = trace(fc, input, owner, id, route.ref)?;
+    var original = Path { steps: Vec<Step>.new() }
+    return null while trace(fc, input, owner, actual, original.ref)? != slot
+        or route.steps.len() != original.steps.len() + 1usize;
+    let first = route.steps.get(0usize)?;
+    return path while cell and (first matches .address);
+    return path while not cell and (first matches .text) and ty == TermId.ty_str;
+    null
+}
+
+-- Freeze a transparent storage path without evaluating a function body.
+-- Unknown calls, branching and selectors never grant the whole receiver.
+pub fn transparent_view_root(fc: *Fcu<>, input: UnitInput, decl: DeclId) -> ?TermId =
+    transparent_path(fc, input, decl, 16u32);
+
+fn transparent_path(fc: *Fcu<>, input: UnitInput, decl: DeclId, fuel: u32) -> ?TermId {
+    return null while fuel == 0u32;
     let owner = input.owner(decl)?;
     return null while not owner.modifiers.is_spec;
     let sig = sigs.function_core(fc, fc.decls.signature(decl)?.term())?;
     return null while fc.pool.extra_word(sig, 0usize) != TermId.ty_memory_view.raw_u32();
+    var binder = sigs.Binder.open(fc, input, decl)! {
+        _ => return null,
+    }
     let h = input.hir;
     var id = owner.body?;
     var cell = false;
@@ -49,11 +126,8 @@ pub fn transparent_view_root(fc: *Fcu<>, input: UnitInput, decl: DeclId) -> ?Ter
                 return null while cell or row.view?.kind != .take_ref_cell;
                 cell = true;
             },
+            .call => return forwarded_view(fc, input, owner, binder.ref, id, cell, fuel - 1u32),
             .self_value or .resolved_param or .projection or .deref => {
-                var binder = sigs.Binder.open(fc, input, decl)! {
-                    _ => return null,
-                }
-
                 let (path, ty) = binder.reach_path(id, 0u32)! {
                     _ => return null,
                 }
