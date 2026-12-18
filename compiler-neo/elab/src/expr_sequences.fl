@@ -238,6 +238,18 @@ impl:sequences Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         } else {
             shape.element.ok_or(ElabErr.InvalidType)!
         }
+
+        -- A physical sequence shape provides bounds, not the result of
+        -- the user's indexing protocol. Reuse the checked index exactly once.
+        if self.phase() == .runtime_phase {
+            if ingest.builtin_trait(fc, self.input.*, "Index") is iface? do {
+                let arguments = [self.value_type(index)];
+                if self.trial_method(self.value_type(base), iface, arguments.as_slice(), false)!.is_some() {
+                    let op = expr_overloads.Operation { protocol: "Index", member: "index", rhs: true }
+                    return self.invoke_operator(n, iface, op, base, index, arguments.as_slice());
+                }
+            }
+        }
         self.emit(n, RawOp.index, pack2(base.raw_u32(), index.raw_u32()), t)
     }
 

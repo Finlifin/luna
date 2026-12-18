@@ -21,6 +21,23 @@ test array_and_product_use_the_declared_normal_form_binding {
     std.panic.assert(contains(b.ref, RawOp.index));
 }
 
+test runtime_index_uses_the_protocol_result_on_a_known_sequence {
+    var code = 0u16;
+    let body =
+        program(
+            "pub const Array: pure comptime fn<T: Type, N: usize> -> Type = .Array'builtin; "
+            "trait Index where Idx { assoc Output: Type; fn index(*self,i:Idx) -> *Output; } "
+            "impl Index<usize> for Array<T,N> where T, N:usize { assoc Output:Type=T; "
+            "fn index(*self,i:usize) -> *T; } "
+            "fn run(a:Array<u32,2>) -> u32 { a[1].* }",
+            code.ref,
+            .builtin_protocols = true,
+        )
+            .unwrap();
+    std.panic.assert(contains(body.ref, RawOp.call_trait_witness));
+    std.panic.assert(contains(body.ref, RawOp.read_ptr));
+}
+
 test literal_head_and_bounds_are_checked {
     var code = 0u16;
     let shadow =
