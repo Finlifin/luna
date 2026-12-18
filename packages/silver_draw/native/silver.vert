@@ -22,6 +22,10 @@ void main() {
  Item item=items[index];
  float pad=item.meta.x==2u ? item.params.y*2.2+abs(item.params.z)+2.0 : 1.0;
  vec2 xy=item.box.xy-vec2(pad)+uv[gl_VertexIndex]*(item.box.zw+vec2(2.0*pad));
+ // Static quads use gl_FragCoord for distance. Trim rasterization to a
+ // conservative integer clip while keeping the exact fragment test.
+ if(item.meta.x<=1u && (item.meta.y>>8)==0u)
+   xy=clamp(xy,floor(item.clipBox.xy),ceil(item.clipBox.zw));
  local=xy;
  for(uint i=item.meta.y>>8;i!=0u;){
    Layer l=layers[i-1u];
