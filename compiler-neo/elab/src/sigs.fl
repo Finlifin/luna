@@ -239,8 +239,12 @@ impl Binder {
 
     fn parent(*self) -> ?DeclId = self.input.*.relocate(self.owner.lexical_parent.*?);
 
-    -- A method with its own generic clause must leave level zero free
-    -- for that clause when specializing the receiver's type arguments.
+    -- Positional comptime parameters follow the where arguments of the
+    -- same frame. Receiver specialization must agree with formal lookup.
+    fn binds_formal(*self, flags: u16) -> bool =
+        self.owner.item_tag.* == .typealias_def or self.owner.modifiers.is_comptime.* or has(flags, 3u16);
+
+    -- Level zero belongs to the method whenever it binds arguments.
     fn has_method_frame(*self) -> bool {
         let owner = self.owner.*;
         return false while not (owner.item_tag matches .fn_def or .fn_decl) or self.parent().is_none();
@@ -248,6 +252,7 @@ impl Binder {
         for i in 0usize..h.node(owner.node).unwrap().children.len_usize() {
             let n = h.node(h.child(owner.node, i).unwrap()).unwrap();
             return true while (n.element matches .clause(.clause_parameter)) and not has(n.flags, 1u16);
+            return true while (n.element matches .clause(.parameter)) and self.binds_formal(n.flags);
         }
         false
     }

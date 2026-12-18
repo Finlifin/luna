@@ -346,10 +346,26 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
 
             positions.push(actual);
         }
-        return sig while not any and declared;
 
-        let substitutions: ?Slice<?TermId> = if any { positions.as_slice() } else { null }
-        self.rewrite_signature(sig, count, substitutions, first, .consume = not declared)
+        -- A method whose only frame is positional has no where slots
+        -- left after this call. Lower the lifted receiver arguments once.
+        let positional_frame =
+            declared
+                and first == 0usize
+                and not positions.is_empty()
+                and owner.unwrap().lexical_parent.is_some();
+        return sig while not any and declared and not positional_frame;
+
+        let substitutions: ?Slice<
+            ?TermId> = if any or positional_frame { positions.as_slice() } else { null }
+        self
+            .rewrite_signature(
+                sig,
+                count,
+                substitutions,
+                first,
+                .consume = not declared or positional_frame,
+            )
     }
 
     fn callable_signature(*self, core: TermId) -> !ElabErr TermId {
@@ -929,12 +945,6 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
 
         if invoke.receiver is receiver? do {
             return error ElabErr.InvalidCall while count == 0usize;
-            let formal = self.signature_term(sig, 2usize)!;
-            if not clauses.infer_runtime {
-                let actual = self.value_operand(self.value_type(receiver)).ok_or(ElabErr.InvalidType)!;
-                self.infer_argument(formal, actual, metas, env)!;
-            }
-
             if invoke.by_ref {
                 self.require_writable_receiver(receiver, target_decl.ok_or(ElabErr.InvalidCall)!)!;
             }
@@ -973,6 +983,13 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             }
         }
         sig = self.positional_signature(sig, clauses.input, args.as_slice(), params, metas.len())!;
+        if invoke.receiver is receiver? do {
+            if not clauses.infer_runtime {
+                let formal = self.signature_term(sig, 2usize)!;
+                let actual = self.value_operand(self.value_type(receiver)).ok_or(ElabErr.InvalidType)!;
+                self.infer_argument(formal, actual, metas, env)!;
+            }
+        }
         if clauses.infer_runtime {
             env = self.infer_runtime_arguments(n, sig, self.value_type(callee).env, clauses.ref, args.ref)!;
         }

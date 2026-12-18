@@ -139,9 +139,7 @@ impl:rows Binder {
             let edge = self.child(owner.node, i)!;
             let node = hir.node(edge).unwrap();
             continue while not (node.element matches .clause(.parameter));
-            continue while owner.item_tag != .typealias_def
-                and not owner.modifiers.is_comptime
-                and not has(node.flags, 3u16);
+            continue while not self.binds_formal(node.flags);
             if node.name == name {
                 return self.formal_term(index, self.domain_sort(edge, node));
             }

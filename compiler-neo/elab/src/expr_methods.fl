@@ -961,6 +961,22 @@ test a_type_parameter_dispatches_on_its_value_domain {
     let _ = expr_tests.program(item, code.ref).unwrap();
 }
 
+test positional_method_formals_do_not_alias_the_impl_frame {
+    var code = 0u16;
+    let source =
+        "struct Bag where T { v:T, } impl Bag<T> where T { "
+        "fn empty(*self, comptime U:Type) -> ?U { null } } ";
+    let good = std.fmt.format("{}fn run(b:*Bag<u32>) -> ?u8 {{ b.empty(u8) }}", source);
+    let _ = expr_tests.program(good.as_str(), code.ref).unwrap();
+    let bad = std.fmt.format("{}fn run(b:*Bag<u32>) -> ?u32 {{ b.empty(u8) }}", source);
+    std.panic.assert(expr_tests.program(bad.as_str(), code.ref) matches error ElabErr.TypeMismatch);
+    let both =
+        "struct Bag where T { v:T, } struct Pair where A,B { left:A, right:B, } "
+        "impl Bag<T> where T { fn empty(*self, comptime U:Type) -> ?Pair<T,U> { null } } "
+        "fn run(b:*Bag<X>) -> ?Pair<X,Y> where X,Y { b.empty(Y) }";
+    let _ = expr_tests.program(both, code.ref).unwrap();
+}
+
 test unqualified_generic_methods_retain_the_receivers_complete_instance {
     var code = 0u16;
     let assumed =

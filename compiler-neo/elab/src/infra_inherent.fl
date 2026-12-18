@@ -113,7 +113,7 @@ fn evidence(b: *Binder, ty: TermId, symbol: ?SymId) -> !ElabErr ?Evidence {
     }
     let parent? = b.parent() else { return null; }
     var outer = b.nested(parent)!;
-    outer.frames = b.frames.*;
+    outer.frames = b.outer_frames();
     evidence(outer.ref, ty, symbol)
 }
 
