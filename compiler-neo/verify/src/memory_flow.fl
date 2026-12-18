@@ -1,0 +1,162 @@
+{-
+    Attach address and pattern origins before a guard or alternative
+    can observe a binding. Grouped values retain the union of possible
+    incoming roots. Reading their address follows the actual storage.
+-}
+use cfg.Cfg;
+use contracts.extra_expr;
+use graphs.{DependencyGraph, Slot}
+use luna_base.ExtraSlice;
+use luna_body_ir.{BodyExprView, ExprId, MatchPlanIdx, PatId, RawOp}
+use luna_pool.RawTermTag;
+use memory_effects.{Analysis, carries_view, field_index}
+use passes.VerifyErr;
+use places.{Fact, Place}
+use std.prelude.*;
+
+impl:origins Analysis {
+    fn address(*self, graph: *DependencyGraph, source: ExprId, target: ExprId, depth: u32) -> !VerifyErr void {
+        return error VerifyErr.MemoryBudgetExceeded(target) while depth >= 128u32;
+        let body = self.body.*;
+        let inner = BodyExprView<.body = body> { id: source }
+        let slot = Slot.register(target);
+        inner match {
+            .local_read(l) => graph.depend(slot, Place { root: .stack, ordinal: l.raw_u32() }),
+            .aggregate(.field { value, index, ... }) => {
+                self.address(graph, value, target, depth + 1u32)!;
+                graph.project(slot, index, target)!;
+            },
+            .memory(.unary { op, value }) if op == RawOp.READ_PTR => graph.transfer(.register(value), slot, target)!,
+            .memory(.index { value, index }) => {
+                let ty = body.ty_of(value).ok_or(VerifyErr.CfgMalformed)!;
+                if self.fc.*.pool.tag_of(ty.core) == RawTermTag.POINTER {
+                    graph.transfer(.register(value), slot, target)!;
+                } else {
+                    self.address(graph, value, target, depth + 1u32)!;
+                }
+                if field_index(body, index) is n? do {
+                    if n < 256u32 {
+                        graph.project(slot, n, target)!;
+                    }
+                }
+            },
+            .memory(.constant { ... }) => graph.depend(slot, Place { root: .constant, ordinal: 0u32 }),
+            .memory(.address(d)) => graph.depend(slot, Place { root: .global, ordinal: d.raw_u32() }),
+            _ => graph.depend(slot, Place { root: .temporary, ordinal: source.raw_u32() }),
+        }
+    }
+
+    fn bind(*self, graph: *DependencyGraph, pattern: PatId, source: ExprId, depth: usize) -> !VerifyErr void {
+        return error VerifyErr.MemoryBudgetExceeded(source) while depth >= 256usize;
+        let body = self.body.*;
+        let node = pattern_tree.Node.read(body, pattern)!;
+        if node.local is local? do {
+            let t = body.locals_slice()[local.index()].ty.*;
+            if carries_view(self.fc.*, t, 0u32) {
+                graph.reset(.local(local));
+                graph.transfer(.register(source), .local(local), source)!;
+            }
+        }
+        for i in 0usize..node.children {
+            self.bind(graph, node.child(body, i)!, source, depth + 1usize)!;
+        }
+    }
+
+    fn match_edges(*self, graph: *DependencyGraph, plan: MatchPlanIdx, source: ExprId, target: ?ExprId) -> !VerifyErr void {
+        let body = self.body.*;
+        let p = body.plan_of(plan).ok_or(VerifyErr.CfgMalformed)!;
+        for i in p.arms.start_usize()..p.arms.end_usize() {
+            let arm = body.arms_slice().get(i).ok_or(VerifyErr.CfgMalformed)!;
+            continue while not arm.reachable;
+            if target is id? do {
+                graph.transfer(.register(arm.body), .register(id), id)!;
+            } else {
+                self.bind(graph, arm.pattern, source, 0usize)!;
+            }
+        }
+    }
+
+    fn errors(*self, graph: *DependencyGraph, handlers: ExtraSlice, source: ExprId, target: ?ExprId) -> !VerifyErr void {
+        for i in 0usize..handlers.len_usize() / 2usize {
+            let plan? = MatchPlanIdx.new(self.body.*.extra_slice()[handlers.start_usize() + i * 2usize + 1usize].*) else { continue; }
+            self.match_edges(graph, plan, source, target)!;
+        }
+    }
+
+    fn effects(*self, graph: *DependencyGraph, handlers: ExtraSlice, source: ExprId, target: ?ExprId) -> !VerifyErr void {
+        var pos = handlers.start_usize();
+        while pos < handlers.end_usize() {
+            let count = self.body.*.extra_slice().get(pos + 6usize).ok_or(VerifyErr.CfgMalformed)!.as(usize);
+            pos += 7usize;
+            return error VerifyErr.CfgMalformed while pos + 3usize * count > handlers.end_usize();
+            for i in 0usize..count {
+                if target is id? do {
+                    let arm = ExprId.new(self.body.*.extra_slice()[pos + 2usize].*).ok_or(VerifyErr.CfgMalformed)!;
+                    graph.transfer(.register(arm), .register(id), id)!;
+                } else {
+                    let pat = PatId.new(self.body.*.extra_slice()[pos].*).ok_or(VerifyErr.CfgMalformed)!;
+                    self.bind(graph, pat, source, 0usize)!;
+                }
+                pos += 3usize;
+            }
+        }
+    }
+
+    fn bind_source(*self, graph: *DependencyGraph, cfg: *Cfg, id: ExprId) -> !VerifyErr void {
+        let body = self.body.*;
+        let parent? = cfg.parent(id) else { return; }
+        let v = BodyExprView<.body = body> { id: parent }
+        v match {
+            .local_write(.pattern { value, pattern, ... }) if id == value => self.bind(graph, pattern, id, 0usize)!,
+            .control_flow(.select_arm { scrutinee, plan, ... }) if id == scrutinee => self.match_edges(graph, plan, id, null)!,
+            .error_op(.handle { value, handlers, pre, post, ... }) if id == value => {
+                if pre is p? do {
+                    self.bind(graph, p, id, 0usize)!;
+                }
+                if post is p? do {
+                    self.bind(graph, p, id, 0usize)!;
+                }
+                self.errors(graph, handlers, id, null)!;
+            },
+            .effect_op(.handle { computation, handlers, ... }) if id == computation => self.effects(graph, handlers, id, null)!,
+            _ => {},
+        }
+    }
+
+    fn opaque_operand(*self, graph: *DependencyGraph, id: ExprId, actual: ExprId, dynamic: bool) -> !VerifyErr void {
+        let body = self.body.*;
+        let t = body.ty_of(actual).ok_or(VerifyErr.CfgMalformed)!;
+        return while not carries_view(self.fc.*, t, 0u32);
+
+        -- A direct pointer is a borrowed formal under the signature
+        -- default. By-value aggregates can transport embedded views.
+        let may_escape = dynamic or (self.fc.*.pool.tag_of(t.core) != RawTermTag.POINTER and t.core != luna_pool.TermId.TY_STR);
+        let paths = graph.origins(.register(actual), id)!;
+        for i in 0usize..paths.len() {
+            let p = paths.get(i).unwrap();
+            self.output.resources.record(Fact { action: .read, place: p }, id)!;
+            if p.root != .constant or self.fc.*.pool.tag_of(t.core) == RawTermTag.POINTER {
+                self.output.resources.record(Fact { action: .write, place: p }, id)!;
+                graph.invalidate(p, .layout_only = true);
+            }
+            if may_escape {
+                self.output.resources.record(Fact { action: .connect, place: p, target: Place.EXTERNAL }, id)!;
+            }
+            if carries_view(self.fc.*, body.ty_of(id).unwrap(), 0u32) {
+                graph.depend(.register(id), p);
+            }
+        }
+    }
+
+    fn intrinsic(*self, graph: *DependencyGraph, id: ExprId, inputs: ExtraSlice) -> !VerifyErr void {
+        -- The memory intrinsics use destination, source-or-byte, length.
+        -- Non-pointer operands do not expose addressable memory.
+        let body = self.body.*;
+        for i in 0usize..inputs.len_usize() {
+            let actual = extra_expr(body, inputs, i)!;
+            let ty = body.ty_of(actual).ok_or(VerifyErr.CfgMalformed)!;
+            continue while self.fc.*.pool.tag_of(ty.core) != RawTermTag.POINTER;
+            self.pointers(graph, id, actual, null, i == 0usize)!;
+        }
+    }
+}

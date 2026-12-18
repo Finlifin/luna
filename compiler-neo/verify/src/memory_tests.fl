@@ -122,7 +122,7 @@ use luna_body_ir.BodyOperand;
 -- The closure expression and the code to execute when it is invoked
 -- have separate escape points. The former can leak an initializer and
 -- the latter can leak its own stack frame.
-fn lambda_escape(outer: bool, invalid: bool) -> !VerifyErr usize {
+fn lambda_escape(outer: bool, invalid: bool, .store: bool = false) -> !VerifyErr usize {
     let unit = Fcu<>.new(TargetSpec.host_x86_64_linux());
     let fc = unit.ref;
     let owner = fc.decls.add();
@@ -140,6 +140,10 @@ fn lambda_escape(outer: bool, invalid: bool) -> !VerifyErr usize {
     let capture = b.push_expr(RawOp.CAPTURE_READ, 0u64, ptr);
     let value = b.local_read(arg).unwrap();
     let result = when {
+        store => {
+            let addr = b.push_expr(RawOp.ADDRESS_OF, value.raw_u32().as(u64), ptr);
+            b.push_expr(RawOp.ASSIGN_CAPTURE, pack2(0u32, addr.raw_u32()), num)
+        },
         outer => b.push_expr(RawOp.READ_PTR, capture.raw_u32().as(u64), num),
         invalid => b.push_expr(RawOp.ADDRESS_OF, value.raw_u32().as(u64), ptr),
         else => value,
@@ -164,6 +168,7 @@ fn lambda_escape(outer: bool, invalid: bool) -> !VerifyErr usize {
 }
 
 test closure_creation_and_lambda_return_have_distinct_escape_checks {
+    std.panic.assert(lambda_escape(true, false, .store = true) matches error VerifyErr.StackEscape(_));
     for outer in [true, false] {
         std.panic.assert_eq(lambda_escape(outer, false).unwrap(), 0usize);
         std.panic.assert(lambda_escape(outer, true) matches error VerifyErr.StackEscape(_));
@@ -210,4 +215,129 @@ test replacing_a_variant_invalidates_payload_but_not_structural_addresses {
     interior_pointer(false, true).unwrap();
     interior_pointer(true, false).unwrap();
     std.panic.assert(interior_pointer(true, true) matches error VerifyErr.LayoutInvalidated(_));
+}
+
+use luna_body_ir.RawPatOp;
+
+fn branch_escape(which: u32) -> !VerifyErr void {
+    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let owner = fc.decls.add();
+    var b = BodyIrBuilder<>.new(owner);
+    let num = TypeRef.pure_core(TermId.TY_U32);
+    let ptr = TypeRef.pure_core(fc.ref.pool.alloc_term(RawTermTag.POINTER, num.core.raw_u32()));
+    let slot = b.push_local(param(num)).unwrap();
+    let x = b.local_read(slot).unwrap();
+    let addr = b.push_expr(RawOp.ADDRESS_OF, x.raw_u32().as(u64), ptr);
+    let wild = b.push_pattern(RawPatOp.WILD, 0u64);
+    let computation = b.push_expr(RawOp.LIT_U64, 1u64, num);
+    let root = which match {
+        0u32 => {
+            var meta = param(ptr);
+            meta.is_param = false;
+            let alias = b.push_local(meta).unwrap();
+            let pat = b.bind_pattern(alias, wild).unwrap();
+            let words = [BodyOperand.expr(addr), .absent, .absent];
+            let bind = b.packet_expr(RawOp.LET_PATTERN, .pat(pat), words.as_slice(), num).unwrap();
+            let read = b.local_read(alias).unwrap();
+            b.block([bind].as_slice(), read, ptr).unwrap()
+        },
+        1u32 => {
+            let stop = b.push_expr(RawOp.BREAK, pack2(slot.raw_u32(), addr.raw_u32() + 1u32), TypeRef.pure_core(TermId.TY_NORETURN));
+            b.push_expr(RawOp.LOOP, pack2(slot.raw_u32(), stop.raw_u32()), ptr)
+        },
+        2u32 => {
+            let packet = [BodyOperand.absent, .absent, .pat(wild), .expr(addr), .word(0u32)];
+            b.packet_expr(RawOp.ERROR_ELIM, .expr(computation), packet.as_slice(), ptr).unwrap()
+        },
+        3u32 => {
+            let packet =
+                [
+                    BodyOperand.word(1u32),
+                    .word(0u32),
+                    .decl(owner),
+                    .word(0u32),
+                    .word(0u32),
+                    .absent,
+                    .ty(num),
+                    .word(1u32),
+                    .pat(wild),
+                    .absent,
+                    .expr(addr),
+                ];
+            b.packet_expr(RawOp.EFFECT_HANDLE, .expr(computation), packet.as_slice(), ptr).unwrap()
+        },
+        _ => {
+            let words = [1u32, 2u32, ptr.core.raw_u32()];
+            let rec = TypeRef.pure_core(fc.ref.pool.intern(RawTermTag.RECORD, 0u32, words.as_slice()));
+            let fields = [BodyOperand.expr(addr)];
+            let value = b.packet_expr(RawOp.ANON_RECORD, .word(1u32), fields.as_slice(), rec).unwrap();
+            let d = fc.decls.add(.exported = true);
+            let target = b.push_expr(RawOp.FUNCTION, d.raw_u32().as(u64), num);
+            b.call(target, [value].as_slice(), num).unwrap()
+        },
+    }
+    let body = b.finish(root).unwrap();
+    let cfg = build_cfg(body.ref).unwrap();
+    let _ = verify_memory_effects(fc.ref, body.ref, cfg.ref, Slice<CleanupSite>.empty())!;
+}
+
+test stack_origins_let_pattern {
+    std.panic.assert(branch_escape(0u32) matches error VerifyErr.StackEscape(_));
+}
+
+test stack_origins_loop {
+    std.panic.assert(branch_escape(1u32) matches error VerifyErr.StackEscape(_));
+}
+
+test stack_origins_catch {
+    std.panic.assert(branch_escape(2u32) matches error VerifyErr.StackEscape(_));
+}
+
+test stack_origins_handler {
+    std.panic.assert(branch_escape(3u32) matches error VerifyErr.StackEscape(_));
+}
+
+test stack_origins_opaque_aggregate {
+    std.panic.assert(branch_escape(4u32) matches error VerifyErr.StackEscape(_));
+}
+
+test memory_intrinsics_cannot_write_readonly_storage {
+    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let owner = fc.decls.add();
+    var b = BodyIrBuilder<>.new(owner);
+    let num = TypeRef.pure_core(TermId.TY_U32);
+    let ptr = TypeRef.pure_core(fc.ref.pool.alloc_term(RawTermTag.POINTER, num.core.raw_u32()));
+    let x = b.push_expr(RawOp.LIT_U64, 1u64, num);
+    let constant = b.push_expr(RawOp.CONST_ADDRESS, pack2(owner.raw_u32(), x.raw_u32()), ptr);
+    let packet = [BodyOperand.decl(owner), .word(0u32), .word(3u32), .expr(constant), .expr(x), .expr(x)];
+    let fill = b.packet_expr(RawOp.INTRINSIC, .absent, packet.as_slice(), num).unwrap();
+    let body = b.finish(fill).unwrap();
+    let graph = build_cfg(body.ref).unwrap();
+    std.panic.assert(verify_memory_effects(fc.ref, body.ref, graph.ref, Slice<CleanupSite>.empty()) matches error VerifyErr.ReadOnlyWrite(_));
+}
+
+test address_of_dereferenced_projection_preserves_the_borrowed_root {
+    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let owner = fc.decls.add();
+    let num = TypeRef.pure_core(TermId.TY_U32);
+    let words = [1u32, 2u32, num.core.raw_u32()];
+    let rec = TypeRef.pure_core(fc.ref.pool.intern(RawTermTag.RECORD, 0u32, words.as_slice()));
+    let base = TypeRef.pure_core(fc.ref.pool.alloc_term(RawTermTag.POINTER, rec.core.raw_u32()));
+    let ptr = TypeRef.pure_core(fc.ref.pool.alloc_term(RawTermTag.POINTER, num.core.raw_u32()));
+    var b = BodyIrBuilder<>.new(owner);
+    let p = b.push_local(param(base)).unwrap();
+    let read = b.local_read(p).unwrap();
+    let deref = b.push_expr(RawOp.READ_PTR, read.raw_u32().as(u64), rec);
+    let projection = b.push_expr(RawOp.FIELD, pack2(deref.raw_u32(), 0u32), num);
+    let root = b.push_expr(RawOp.ADDRESS_OF, projection.raw_u32().as(u64), ptr);
+    let body = b.finish(root).unwrap();
+    let graph = build_cfg(body.ref).unwrap();
+    let out = verify_memory_effects(fc.ref, body.ref, graph.ref, Slice<CleanupSite>.empty()).unwrap();
+    let formal = Place { root: .param, ordinal: 0u32 }
+    var seen = false;
+    for i in 0usize..out.fact_count() {
+        let fact = out.resources.facts.get(i).unwrap();
+        seen = seen or (fact.action == .returned and fact.place == formal.project(0u32, root).unwrap());
+    }
+    std.panic.assert(seen);
 }

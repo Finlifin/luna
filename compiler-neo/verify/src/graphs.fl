@@ -165,6 +165,14 @@ impl DependencyGraph {
         list
     }
 
+    fn project(*self, slot: Slot, index: u32, at: ExprId) -> !VerifyErr void {
+        for i in 0usize..self.edges.len() {
+            let link = self.edges.get(i).unwrap();
+            continue while link.slot != slot;
+            self.edges[i].place.* = link.place.project(index, at)!;
+        }
+    }
+
     fn invalidate(*self, p: Place, .layout_only: bool = false) {
         for i in 0usize..self.edges.len() {
             var link = self.edges.get(i).unwrap();

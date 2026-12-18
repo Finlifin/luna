@@ -377,7 +377,10 @@ impl Builder {
                         self.series(body, environments, 1usize)!;
                     },
                     .intrinsic { family: _, variant: _, checked_op: _, inputs } => self.series(body, inputs, 1usize)!,
-                    .dyn_cast { value, iface: _, subject: _, by_pointer: _, env_args: _, env_terms: _ } => self.append(value)!,
+                    .dyn_cast { value, env_args, ... } => {
+                        self.append(value)!;
+                        self.series(body, env_args, 1usize)!;
+                    },
                     .dyn_call { receiver, iface: _, member: _, by_value: _, arguments, bindings: _ } => {
                         self.append(receiver)!;
                         self.series(body, arguments, 2usize)!;

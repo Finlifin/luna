@@ -88,17 +88,57 @@ impl DropTarget {
         p.rebase(x, self.at)!
     }
 
-    fn apply(self, body: *BodyIr<>, pool: *SemanticPool<>, resources: *ResourceGraph, deps: *DependencyGraph, fact: Fact) -> !VerifyErr void {
-        let mapped = self.relocate(body, pool, fact.place)!;
-        let place? = mapped else { return; }
-        let other = self.relocate(body, pool, fact.target)!;
-        let target? = other else { return; }
-        if fact.action == .separated {
-            return resources.require_separation(place, target, self.at);
+    fn paths(self, body: *BodyIr<>, pool: *SemanticPool<>, deps: *DependencyGraph, p: Place) -> !VerifyErr Vec<Place> {
+        var result = Vec<Place>.new();
+        if p.root == .env_param {
+            let atom = pool.env_atom(self.env, p.ordinal.as(usize));
+            let delivery = witness_env(body, self.witness, p.ordinal)!;
+            var local: ?u32 = null;
+            if delivery is .from_local_value(i)? do {
+                local = i;
+            }
+            if atom is a? do {
+                if delivery.is_none() and (a.kind == .field_proj or (a.kind == .local_slot and a.payload_b == 0u32)) {
+                    local = a.payload_a;
+                }
+            }
+            if local is i? do {
+                let slot = LocalIdx.new(i).ok_or(VerifyErr.CfgMalformed)!;
+                let origins = deps.origins(.local(slot), self.at)!;
+                for j in 0usize..origins.len() {
+                    var base = origins.get(j).unwrap();
+                    if atom is a? do {
+                        if a.kind == .field_proj and a.payload_a == i {
+                            base = base.project(a.payload_b, self.at)!;
+                        }
+                    }
+                    result.push(p.rebase(base, self.at)!);
+                }
+                return result while not result.is_empty();
+            }
         }
-        let relocated = Fact { action: fact.action, place: place, target: target }
-        resources.record(relocated, self.at)!;
-        deps.apply(relocated)
+        if self.relocate(body, pool, p)! is mapped? do {
+            result.push(mapped);
+        }
+        result
+    }
+
+    fn apply(self, body: *BodyIr<>, pool: *SemanticPool<>, resources: *ResourceGraph, deps: *DependencyGraph, fact: Fact) -> !VerifyErr void {
+        let source = self.paths(body, pool, deps, fact.place)!;
+        let destinations = self.paths(body, pool, deps, fact.target)!;
+        for i in 0usize..source.len() {
+            let place = source.get(i).unwrap();
+            for j in 0usize..destinations.len() {
+                let target = destinations.get(j).unwrap();
+                if fact.action == .separated {
+                    resources.require_separation(place, target, self.at)!;
+                    continue;
+                }
+                let relocated = Fact { action: fact.action, place: place, target: target }
+                resources.record(relocated, self.at)!;
+                deps.apply(relocated)!;
+            }
+        }
     }
 }
 
@@ -189,6 +229,7 @@ test implicit_drop_relocates_env_not_receiver {
     meta.is_param = false;
     let local = b.push_local(meta).unwrap();
     let expr = b.local_read(a).unwrap();
+    let delivery = b.push_delivery(RuntimeDelivery { target_hole: 0u16, source: .from_local_value(local.raw_u32()) }).unwrap();
     let body = b.finish(expr).unwrap();
     var pool = SemanticPool<>.new();
     let w = BodyWitnessRecord {
@@ -212,6 +253,10 @@ test implicit_drop_relocates_env_not_receiver {
     dropper.env = pool.intern_env(slots.as_slice());
     dropper.apply(body.ref, pool.ref, g.ref, deps.ref, write).unwrap();
     std.panic.assert(g.facts.is_empty());
+    deps.depend(.local(local), Place { root: .param, ordinal: 0u32 });
+    dropper.witness.env_deliveries = ExtraSlice.new(delivery, 1u32).unwrap();
+    std.panic.assert(dropper.apply(body.ref, pool.ref, g.ref, deps.ref, write) matches error VerifyErr.FootprintExceeded(_));
+    dropper.witness.env_deliveries = ExtraSlice.EMPTY;
     let fields = [RuntimeAtom { kind: .field_proj, payload_a: 1u32, payload_b: 3u32 }];
     dropper.env = pool.intern_env(fields.as_slice());
     std.panic.assert(dropper.apply(body.ref, pool.ref, g.ref, deps.ref, write) matches error VerifyErr.FootprintExceeded(_));

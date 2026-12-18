@@ -27,6 +27,8 @@ pub struct MemoryEffects {
 }
 
 struct Analysis {
+    impl use @memory_flow.origins;
+
     fc: *Fcu<>,
     body: *BodyIr<>,
     oracle: *Oracle,
@@ -65,6 +67,18 @@ where
 {
     return true while borrowed(fc.pool, ty.core) or depth >= 64u32;
     let tag = fc.pool.tag_of(ty.core);
+    if tag == RawTermTag.OPTIONAL or tag == RawTermTag.LIFT {
+        let child = TermId.from_raw(fc.pool.data_of(ty.core)).unwrap();
+        return carries_view(fc, luna_pool.TypeRef.with_env(child, ty.env), depth + 1u32);
+    }
+    if tag == RawTermTag.ERROR_QUALIFIED or tag == RawTermTag.EFFECT_QUALIFIED or tag == RawTermTag.REACHABILITY_QUALIFIED {
+        for i in 0usize..fc.pool.extra_slice(ty.core).len_usize() {
+            continue while not fc.pool.extra_is_term(ty.core, i);
+            let item = TermId.from_raw(fc.pool.extra_word(ty.core, i).unwrap()).unwrap();
+            return true while carries_view(fc, luna_pool.TypeRef.with_env(item, ty.env), depth + 1u32);
+        }
+        return false;
+    }
     if tag == RawTermTag.RECORD {
         for i in 0usize..fc.pool.extra_word(ty.core, 0usize).unwrap().as(usize) {
             let member = TermId.from_raw(fc.pool.extra_word(ty.core, i * 2usize + 2usize).unwrap()).unwrap();
@@ -73,25 +87,13 @@ where
         return false;
     }
     return false while tag != RawTermTag.NOMINAL and tag != RawTermTag.NOMINAL_NULLARY and tag != RawTermTag.NORMAL_FORM_TYPE;
-    let fields = luna_resolution.resource_fields(fc, ty)! {
+    let fields = luna_resolution.resource_fields(fc, ty, .all_layouts = true)! {
         _ => return true,
     }
     for i in 0usize..fields.len() {
         return true while carries_view(fc, fields.get(i).unwrap(), depth + 1u32);
     }
     false
-}
-
-fn address(body: *BodyIr<>, id: ExprId, depth: u32) -> !VerifyErr Place {
-    return error VerifyErr.MemoryBudgetExceeded(id) while depth > 128u32;
-    let v = BodyExprView<.body = body> { id: id }
-    v match {
-        .local_read(l) => Place { root: .stack, ordinal: l.raw_u32() },
-        .aggregate(.field { op: _, value, index }) => address(body, value, depth + 1u32)!.project(index, id),
-        .memory(.constant { decl: _, value: _ }) => Place { root: .constant, ordinal: 0u32 },
-        .memory(.address(d)) => Place { root: .global, ordinal: d.raw_u32() },
-        _ => Place { root: .temporary, ordinal: id.raw_u32() },
-    }
 }
 
 fn returned(resources: *ResourceGraph, graph: *DependencyGraph, value: ExprId, at: ExprId) -> !VerifyErr void {
@@ -195,16 +197,23 @@ impl Analysis {
         }
     }
 
-    fn step(*self, graph: *DependencyGraph, id: ExprId) -> !VerifyErr void {
+    fn step(*self, graph: *DependencyGraph, id: ExprId, cfg: *Cfg) -> !VerifyErr void {
         let body = self.body.*;
         let reg = Slot.register(id);
-        graph.reset(reg);
+        if body.op_of(id) != RawOp.LOOP {
+            graph.reset(reg);
+        }
         let v = BodyExprView<.body = body> { id: id }
         v match {
             .local_read(l) => graph.transfer(.local(l), reg, id)!,
             .capture(.load(idx)) => graph.transfer(.local(self.capture(idx.index)!), reg, id)!,
             .capture(.store { capture, value }) => {
                 let cell = Slot.local(self.capture(capture.index)!);
+                let origins = graph.origins(.register(value), id)!;
+                for i in 0usize..origins.len() {
+                    let target = Place { root: .env_param, ordinal: capture.index }
+                    self.output.resources.record(Fact { action: .connect, place: origins.get(i).unwrap(), target: target }, id)!;
+                }
                 graph.reset(cell);
                 graph.transfer(.register(value), cell, id)!;
             },
@@ -216,14 +225,15 @@ impl Analysis {
             },
             .memory(.store_field { local, field: _, value })
             or .memory(.store_index { local, index: _, value })
-            or .local_write(.place { local, fields: _, value }) => graph.transfer(.register(value), .local(local), id)!,
-            .memory(.unary { op, value }) if op == RawOp.ADDRESS_OF => {
-                let inner = BodyExprView<.body = body> { id: value }
-                inner match {
-                    .memory(.unary { op: load, value: p }) if load == RawOp.READ_PTR => graph.transfer(.register(p), reg, id)!,
-                    _ => graph.depend(reg, address(body, value, 0u32)!),
+            or .local_write(.place { local, fields: _, value }) => {
+                var storage = Place { root: .stack, ordinal: local.raw_u32() }
+                if v is .memory(.store_field { field, ... }) do {
+                    storage = storage.project(field, id)!;
                 }
+                graph.invalidate(storage, .layout_only = true);
+                graph.transfer(.register(value), .local(local), id)!;
             },
+            .memory(.unary { op, value }) if op == RawOp.ADDRESS_OF => self.address(graph, value, id, 0u32)!,
             .memory(.unary { op: _, value }) => self.pointers(graph, id, value, null, false)!,
             .memory(.field { op: _, pointer, index }) => graph.transfer(.register(pointer), reg, id, .project = index)!,
             .reflection(.projection { op, subject, variant: _, field }) if op == RawOp.ENUM_VARIANT_FIELD_PTR => {
@@ -242,7 +252,12 @@ impl Analysis {
                     graph.transfer(.register(value), reg, id, .project = index)!;
                 }
             },
-            .constant(.present(x))
+            .effect_op(.computation { body: x, ... })
+            or .effect_op(.run { computation: x, ... })
+            or .effect_op(.resume_with(x))
+            or .effect_op(.async_op(x))
+            or .effect_op(.propagate(x))
+            or .constant(.present(x))
             or .control_flow(.scope { op: _, child: x })
             or .take_view(x)
             or .error_op(.convert { conversion: _, value: x })
@@ -259,14 +274,31 @@ impl Analysis {
                     graph.transfer(.register(other), reg, id)!;
                 }
             },
-            .control_flow(.select_arm { scrutinee: _, plan, arms: _ }) => {
-                let p = body.plan_of(plan).ok_or(VerifyErr.CfgMalformed)!;
-                for i in p.arms.start_usize()..p.arms.end_usize() {
-                    let arm = body.arms_slice()[i].*;
-                    if arm.reachable {
-                        graph.transfer(.register(arm.body), reg, id)!;
-                    }
+            .control_flow(.select_arm { scrutinee, plan, ... }) => self.match_edges(graph, plan, scrutinee, id)!,
+            .control_flow(.leave { value: x?, ... }) => {
+                let edges = cfg.outgoing(id);
+                return error VerifyErr.CfgMalformed while edges.len() != 1usize;
+                graph.transfer(.register(x), .register(edges[0usize].to.*), id)!;
+            },
+            .error_op(.handle { value, before, after, handlers, ... }) => {
+                graph.transfer(.register(value), reg, id)!;
+                if before is x? do {
+                    graph.transfer(.register(x), reg, id)!;
                 }
+                if after is x? do {
+                    graph.transfer(.register(x), reg, id)!;
+                }
+                self.errors(graph, handlers, value, id)!;
+            },
+            .effect_op(.request { arguments, ... }) => self.aggregate(graph, id, arguments, 1usize)!,
+            .effect_op(.handle { computation, handlers, ... }) => {
+                graph.transfer(.register(computation), reg, id)!;
+                self.effects(graph, handlers, computation, id)!;
+            },
+            .call(.intrinsic { inputs, ... }) => self.intrinsic(graph, id, inputs)!,
+            .call(.dyn_cast { value, env_args, ... }) => {
+                graph.transfer(.register(value), reg, id)!;
+                self.aggregate(graph, id, env_args, 1usize)!;
             },
             .call(_) or .call_witness(_) => {
                 let call = Call.read(body, id)!;
@@ -277,6 +309,7 @@ impl Analysis {
             .invalid or .other(_) => return error VerifyErr.CfgMalformed,
             _ => {},
         }
+        self.bind_source(graph, cfg, id)!;
         if self.root.* == id {
             returned(self.output.resources, graph, id, id)!;
         }
@@ -378,15 +411,10 @@ impl Analysis {
         if d.default_bound {
             self.output.resources.record(Fact { action: .system_event, place: Place.EXTERNAL }, id)!;
             for i in 0usize..site.count() {
-                let actual = site.argument(body, i)!;
-                let core = body.ty_of(actual).ok_or(VerifyErr.CfgMalformed)!.core;
-                let ptr = fc.pool.tag_of(core) == RawTermTag.POINTER;
-                continue while not ptr and not borrowed(fc.pool, core);
-                let p = Place { root: .param, ordinal: i.as(u32) }
-                self.relocate(graph, site, id, Fact { action: .read, place: p })!;
-                if ptr {
-                    self.relocate(graph, site, id, Fact { action: .write, place: p })!;
-                }
+                self.opaque_operand(graph, id, site.argument(body, i)!, flags.has_dynamic_call)!;
+            }
+            for i in 0usize..site.environments.len_usize() {
+                self.opaque_operand(graph, id, extra_expr(body, site.environments, i)!, flags.has_dynamic_call)!;
             }
         }
 
@@ -529,7 +557,7 @@ fn run_region(ctx: *Analysis, cfg: *Cfg, sites: Slice<CleanupSite>, region: Regi
         visits += 1usize;
         return error VerifyErr.MemoryBudgetExceeded(id) while visits > budget;
         var state = table.take_state(i)!;
-        ctx.step(state.ref, id)!;
+        ctx.step(state.ref, id, cfg)!;
         var cleanup = table.first.get(i).unwrap();
         while cleanup is j? do {
             let site = sites[j].*;

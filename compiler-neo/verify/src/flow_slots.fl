@@ -137,54 +137,17 @@ fn effectful(fc: *Fcu<>, body: *BodyIr<>, id: ExprId) -> !VerifyErr bool {
     }
 }
 
-fn word(body: *BodyIr<>, index: usize) -> !VerifyErr u32 {
-    let xs = body.pat_extra_slice();
-    return error VerifyErr.CfgMalformed while index >= xs.len();
-    xs[index].*
-}
-
 impl Program {
     fn bindings(*self, body: *BodyIr<>, index: u32, limit: usize, life: Lifetime, depth: usize) -> !VerifyErr void {
         return error VerifyErr.CfgMalformed while index.as(usize) >= limit or depth > 256usize;
-        let pat = PatId.new(index).unwrap();
-        let op = body.pat_op(pat).unwrap();
-        let data = body.pat_data(pat).unwrap();
-        let x = data'bitvec[0..32].as(u32);
-        let y = data'bitvec[32..64].as(u32);
-        var count = x.as(usize);
-        var pos = y.as(usize);
-        when {
-            op == RawPatOp.BINDING or op == RawPatOp.OBSERVE => {
-                return error VerifyErr.CfgMalformed while count >= self.locals.len();
-                self.locals[count].* = life;
-                self.locals[count].observed.* = op == RawPatOp.OBSERVE;
-                return self.bindings(body, y, pat.index(), life, depth + 1usize);
-            },
-            op == RawPatOp.OPTIONAL_PRESENT
-                or op == RawPatOp.ERROR_RESULT
-                or op == RawPatOp.GUARD
-                or op == RawPatOp.REMAP => return self.bindings(body, x, pat.index(), life, depth + 1usize),
-            op == RawPatOp.THEN => {
-                self.bindings(body, x, pat.index(), life, depth + 1usize)!;
-                return self.bindings(body, word(body, pos + 1usize)!, pat.index(), life, depth + 1usize);
-            },
-            op == RawPatOp.VARIANT => {
-                count = word(body, pos + 1usize)!.as(usize);
-                pos += 2usize;
-            },
-            op == RawPatOp.RECORD or op == RawPatOp.NOMINAL_TYPE or op == RawPatOp.NORMAL_FORM => {
-                count = word(body, pos)!.as(usize);
-                pos += 1usize;
-            },
-            op == RawPatOp.TUPLE or op == RawPatOp.OR or op == RawPatOp.ANON_RECORD or op == RawPatOp.TYPE_TUPLE => {},
-            else => return,
+        let node = pattern_tree.Node.read(body, PatId.new(index).ok_or(VerifyErr.CfgMalformed)!)!;
+        if node.local is local? do {
+            self.locals[local.index()].* = life;
+            self.locals[local.index()].observed.* = node.op == RawPatOp.OBSERVE;
         }
-        for i in 0usize..count {
-            if op == RawPatOp.ANON_RECORD {
-                pos += 1usize;
-            }
-            self.bindings(body, word(body, pos)!, pat.index(), life, depth + 1usize)!;
-            pos += 1usize;
+        for i in 0usize..node.children {
+            let child = node.child(body, i)!;
+            self.bindings(body, child.raw_u32(), node.id.index(), life, depth + 1usize)!;
         }
     }
 

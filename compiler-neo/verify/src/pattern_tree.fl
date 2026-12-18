@@ -1,0 +1,64 @@
+{-
+    Traverse the frozen pattern child table with bounded depth and
+    strictly descending ids. Keep field ordinals separate from PatId.
+-}
+use luna_body_ir.{BodyIr, LocalIdx, PatId, RawPatOp}
+use passes.VerifyErr;
+use std.prelude.*;
+
+struct Node {
+    id: PatId,
+    op: RawPatOp,
+    local: ?LocalIdx = null,
+    children: usize = 0usize,
+    first: usize = 0usize,
+    direct: ?u32 = null,
+}
+
+derive Clone, Copy for Node;
+
+fn word(body: *BodyIr<>, index: usize) -> !VerifyErr u32 = body.pat_extra_slice().get(index).ok_or(VerifyErr.CfgMalformed);
+
+impl Node {
+    fn read(body: *BodyIr<>, id: PatId) -> !VerifyErr Self {
+        let op = body.pat_op(id).ok_or(VerifyErr.CfgMalformed)!;
+        let data = body.pat_data(id).ok_or(VerifyErr.CfgMalformed)!;
+        let x = data'bitvec[0..32].as(u32);
+        let y = data'bitvec[32..64].as(usize);
+        var node = Self { id: id, op: op, first: y }
+        when {
+            op == RawPatOp.BINDING or op == RawPatOp.OBSERVE => {
+                return error VerifyErr.CfgMalformed while x.as(usize) >= body.locals_slice().len();
+                node.local = LocalIdx.new(x);
+                node.direct = y.as(u32);
+                node.children = 1usize;
+            },
+            op == RawPatOp.OPTIONAL_PRESENT or op == RawPatOp.ERROR_RESULT or op == RawPatOp.GUARD or op == RawPatOp.REMAP or op == RawPatOp.THEN => {
+                node.direct = x;
+                node.children = (op == RawPatOp.THEN).select(2usize, 1usize);
+            },
+            op == RawPatOp.VARIANT => {
+                node.children = word(body, y + 1usize)!.as(usize);
+                node.first += 2usize;
+            },
+            op == RawPatOp.RECORD or op == RawPatOp.NOMINAL_TYPE or op == RawPatOp.NORMAL_FORM => {
+                node.children = word(body, y)!.as(usize);
+                node.first += 1usize;
+            },
+            op == RawPatOp.TUPLE or op == RawPatOp.OR or op == RawPatOp.ANON_RECORD or op == RawPatOp.TYPE_TUPLE => node.children = x.as(usize),
+            else => {},
+        }
+        node
+    }
+
+    fn child(self, body: *BodyIr<>, i: usize) -> !VerifyErr PatId {
+        return error VerifyErr.CfgMalformed while i >= self.children;
+        let raw = when {
+            i == 0usize and self.direct.is_some() => self.direct.unwrap(),
+            self.op == RawPatOp.ANON_RECORD => word(body, self.first + i * 2usize + 1usize)!,
+            else => word(body, self.first + i)!,
+        }
+        return error VerifyErr.CfgMalformed while raw.as(usize) >= self.id.index();
+        PatId.new(raw).ok_or(VerifyErr.CfgMalformed)
+    }
+}
