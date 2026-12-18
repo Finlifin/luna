@@ -13,6 +13,7 @@ use luna_fcu.Fcu;
 use luna_hir.{HirNodeId, HirOwnerRecord}
 use luna_pool.{TermId, TypeRef}
 use sigs.Binder;
+use std.collections.HashMap;
 use std.prelude.*;
 use unit_elab.{ElabErr, UnitElab}
 
@@ -173,6 +174,84 @@ fn bind_fact(b: *Binder, unit: *UnitElab<>, file: UnitInput, id: HirNodeId, phas
     }
 }
 
+-- Associated definitions of this implementation are lexical equations in
+-- its own methods. No equation escapes into a caller or a competing impl.
+struct AssocEquation {
+    projection: TermId,
+    value: TermId,
+}
+
+derive Clone, Copy for AssocEquation;
+
+struct AssocScope {
+    equations: HashMap<DeclId, AssocEquation>,
+    finished: HashMap<DeclId, bool>,
+}
+
+impl AssocScope {
+    -- Validate the entire local dependency chain before publishing any
+    -- equation. A recursive definition cannot justify its own equality.
+    fn visit(*self, fc: *Fcu<>, unit: *UnitElab<>, term: TermId, frames: u32, depth: u32) -> !ElabErr void {
+        return error ElabErr.BudgetExhausted while depth >= 128u32;
+        unit.budgets.spend(1u64)!;
+        let pool = fc.pool;
+        let tag = pool.tag_of(term);
+        if tag == luna_pool.RawTermTag.ASSOCIATED_TYPE {
+            let id = DeclId.new(pool.extra_word(term, 1usize).unwrap()).ok_or(ElabErr.InvalidDeclaration)!;
+            if self.equations.get(id) is equation? do {
+                if term == pool.try_lift_under_binders(equation.projection, frames).unwrap() {
+                    if self.finished.get(id) is done? do {
+                        return error ElabErr.InvalidDeclaration while not done;
+                        return;
+                    }
+                    let _ = self.finished.insert(id, false);
+                    self.visit(fc, unit, equation.value, 0u32, depth + 1u32)!;
+                    let _ = self.finished.insert(id, true);
+                    return;
+                }
+            }
+        }
+        if luna_pool.data_is_term(tag) {
+            let child = TermId.from_raw(pool.data_of(term)).ok_or(ElabErr.InvalidType)!;
+            return self.visit(fc, unit, child, frames, depth + 1u32);
+        }
+        let level = frames + (tag == luna_pool.RawTermTag.FUNCTION).select(1u32, 0u32);
+        for i in 0usize..pool.extra_slice(term).len_usize() {
+            continue while not pool.extra_is_term(term, i);
+            let child = TermId.from_raw(pool.extra_word(term, i).unwrap()).ok_or(ElabErr.InvalidType)!;
+            self.visit(fc, unit, child, level, depth + 1u32)!;
+        }
+    }
+}
+
+fn bind_associated(b: *Binder, unit: *UnitElab<>) -> !ElabErr void {
+    let hir = b.input.hir.*;
+    let fc = b.fc.*;
+    let root = b.owner.node.*;
+    var scope = AssocScope { equations: HashMap<DeclId, AssocEquation>.new(), finished: HashMap<DeclId, bool>.new() }
+    var ordered = Vec<AssocEquation>.new();
+    for i in 0usize..hir.node(root).unwrap().children.len_usize() {
+        let .item(child) = hir.element(b.child(root, i)!).unwrap() else { continue; }
+        let item = hir.owner(child).unwrap();
+        continue while item.item_tag != .assoc_decl;
+        let projection? = b.self_projection(item.name)! else { continue; }
+        continue while fc.pool.tag_of(projection) != luna_pool.RawTermTag.ASSOCIATED_TYPE;
+        let value = infra_impls.implementation_value(b, item.name)!.ok_or(ElabErr.InvalidDeclaration)!;
+        return error ElabErr.InvalidType while fc.pool.sort(value) != .ty;
+        let member = DeclId.new(fc.pool.extra_word(projection, 1usize).unwrap()).ok_or(ElabErr.InvalidDeclaration)!;
+        let equation = AssocEquation { projection: projection, value: value }
+        return error ElabErr.InvalidDeclaration while scope.ref.equations.insert(member, equation).is_some();
+        ordered.push(equation);
+    }
+    for i in 0usize..ordered.len() {
+        scope.ref.visit(fc, unit, ordered.get(i).unwrap().projection, 0u32, 0u32)!;
+    }
+    for i in 0usize..ordered.len() {
+        let equation = ordered.get(i).unwrap();
+        unit.ptc.assume(.ty_eq(equation.projection, equation.value));
+    }
+}
+
 fn bind(unit: *UnitElab<>, file: UnitInput, decl: DeclId, .frames: u32 = 0u32, .depth: u32 = 0u32) -> !ElabErr void where quote fc: *Fcu {
     return error ElabErr.BudgetExhausted while depth >= 128u32;
     var b = Binder.open(fc, file, decl)!;
@@ -214,6 +293,9 @@ fn bind(unit: *UnitElab<>, file: UnitInput, decl: DeclId, .frames: u32 = 0u32, .
                 bind_fact<fc>(b.ref, unit, file, parts[k].*, phase)!;
             }
         }
+    }
+    if depth > 0u32 and row.item_tag == .impl_trait_def {
+        bind_associated(b.ref, unit)!;
     }
 }
 
@@ -578,4 +660,22 @@ test branches_refine_only_the_guarded_type_equality {
     }
     std.panic.assert(expr_tests.program(leak, code.ref) matches error ElabErr.TypeMismatch);
     std.panic.assert(expr_tests.program(wrong, code.ref) matches error ElabErr.TypeMismatch);
+}
+
+test associated_definitions_prove_method_rows_only_for_their_own_trait_instance {
+    var code = 0u16;
+    let source =
+        "pure comptime trait Read where S { assoc Err:Type; pure comptime fn read(s:S) -> !Err Self; } pure comptime trait Write where T { assoc Err:Type; pure comptime fn write(self) -> !Err T; } comptime impl Write<T> for S where S,T, requires T :- Read<S> { assoc Err:Type = T.as(Read<S>).Err; pure comptime fn write(self) -> !Err T { T.as(Read<S>).read(self) } } fn run() {}";
+    let _ = expr_tests.program(source, code.ref)! {
+        _ => std.panic.panic("missing local assoc equality for an error row {}", code),
+    }
+
+    -- Reversing receiver and argument changes the projection even though
+    -- both complete interface instances are available in the same scope.
+    let wrong =
+        "pure comptime trait Read where S { assoc Err:Type; pure comptime fn read(s:S) -> !Err Self; } pure comptime trait Write where T { assoc Err:Type; pure comptime fn write(self) -> !Err T; } comptime impl Write<T> for S where S,T, requires T :- Read<S>, requires S :- Read<T> { assoc Err:Type = S.as(Read<T>).Err; pure comptime fn write(self) -> !Err T { T.as(Read<S>).read(self) } } fn run() {}";
+    std.panic.assert(expr_tests.program(wrong, code.ref) matches error ElabErr.TypeMismatch);
+    let cycle =
+        "pure comptime trait Pair { assoc A:Type; assoc B:Type; comptime fn touch(self); } struct Box {} comptime impl Pair for Box { assoc A:Type = ?B; assoc B:Type = A; pure comptime fn touch(self) {} } fn run() {}";
+    std.panic.assert(expr_tests.program(cycle, code.ref) matches error ElabErr.InvalidDeclaration);
 }
