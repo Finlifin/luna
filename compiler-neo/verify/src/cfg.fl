@@ -162,6 +162,30 @@ impl Builder {
         }
     }
 
+    -- Dynamic selections contain executable index expressions. Evaluate
+    -- each one before the RHS, in the same order used by VM and IIR.
+    fn selections(*self, body: *BodyIr<>, words: ExtraSlice) -> !VerifyErr void {
+        let data = body.extra_slice();
+        var pos = words.start_usize();
+        while pos < words.end_usize() {
+            let tag = data[pos].*;
+            let width = tag match {
+                0u32 => 3usize,
+                1u32 => 2usize,
+                2u32 => 4usize,
+                _ => return error VerifyErr.CfgMalformed,
+            }
+            return error VerifyErr.CfgMalformed while words.end_usize() - pos < width;
+            if tag != 0u32 {
+                self.append(ExprId.new(data[pos + 1usize].*).ok_or(VerifyErr.CfgMalformed)!)!;
+                if tag == 2u32 {
+                    self.append(ExprId.new(data[pos + 2usize].*).ok_or(VerifyErr.CfgMalformed)!)!;
+                }
+            }
+            pos += width;
+        }
+    }
+
     fn fork(*self, from: ExprId, arm: ?ExprId, kind: EdgeKind) -> !VerifyErr void {
         if arm is id? do {
             let entry = self.child(id)!;
@@ -310,7 +334,7 @@ impl Builder {
                 op match {
                     .binary { op, left, right } => {
                         self.append(left)!;
-                        if op == RawOp.AND or op == RawOp.OR {
+                        if (op == RawOp.AND or op == RawOp.OR) and body.ty_of(id).ok_or(VerifyErr.CfgMalformed)!.core == TermId.TY_BOOL {
                             self.fork(left, right, if op == RawOp.AND { EdgeKind.yes } else { EdgeKind.no })!;
                             self.link(left, id, if op == RawOp.AND { EdgeKind.no } else { EdgeKind.yes });
                             self.tail.* = null;
@@ -321,15 +345,19 @@ impl Builder {
                     .unary { op: _, value }
                     or .convert { conversion: _, value }
                     or .slice_bits { value, start: _, end: _ }
-                    or .store_bits { value, storage: _, local: _, fields: _, start: _, end: _ }
-                    or .update_bits { value, storage: _, local: _, fields: _, selections: _ } => self.append(value)!,
+                    or .store_bits { value, storage: _, local: _, fields: _, start: _, end: _ } => self.append(value)!,
+                    .update_bits { value, storage: _, local: _, fields: _, selections } => {
+                        self.selections(body, selections)!;
+                        self.append(value)!;
+                    },
                     .window { value, start, end } => {
                         self.append(value)!;
                         self.append(start)!;
                         self.append(end)!;
                     },
-                    .write_pointer { pointer, value, selections: _ } => {
+                    .write_pointer { pointer, value, selections } => {
                         self.append(pointer)!;
+                        self.selections(body, selections)!;
                         self.append(value)!;
                     },
                 },
@@ -544,4 +572,26 @@ test cfg_if_return_and_unreachable_suffix {
     std.panic.assert_eq(graph.outgoing(otherwise)[0usize].to.*, branch);
     std.panic.assert(graph.reachable(n));
     std.panic.assert(graph.reachable(branch));
+}
+
+test cfg_bit_operations_evaluate_both_values_and_dynamic_selectors {
+    var b = BodyIrBuilder<>.new(DeclId.new(1u32).unwrap());
+    var pool = luna_pool.SemanticPool<>.new();
+    let bit = TypeRef.pure_core(pool.alloc_term(luna_pool.RawTermTag.PRIMITIVE_BITVEC, 1u32));
+    let scalar = TypeRef.pure_core(TermId.TY_USIZE);
+    let pointer = b.push_expr(RawOp.LIT_U64, 0u64, scalar);
+    let index = b.push_expr(RawOp.LIT_U64, 1u64, scalar);
+    let left = b.push_expr(RawOp.LIT_U64, 0u64, bit);
+    let right = b.push_expr(RawOp.LIT_U64, 1u64, bit);
+    let logical = b.push_expr(RawOp.AND, luna_body_ir.pack2(left.raw_u32(), right.raw_u32()), bit);
+    let operands = [BodyOperand.expr(logical), BodyOperand.word(1u32), BodyOperand.word(1u32), BodyOperand.expr(index)];
+    let store = b.packet_expr(RawOp.BIT_WRITE_PTR, .expr(pointer), operands.as_slice(), TypeRef.pure_core(TermId.TY_VOID)).unwrap();
+    let body = b.finish(store).unwrap();
+    let graph = build_cfg(body.ref).unwrap();
+    let order = [pointer, index, left, right, logical, store];
+    for i in 1usize..order.len() {
+        let next = graph.outgoing(order[i - 1usize].*);
+        std.panic.assert_eq(next.len(), 1usize);
+        std.panic.assert_eq(next[0usize].to.*, order[i].*);
+    }
 }
