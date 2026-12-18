@@ -117,6 +117,9 @@ fn program(text: str, code: *u16, .builtin_protocols: bool = false, .attrs_proto
         var pt = PerThread<fc.ref>.new(0u8);
         for i in 0usize..range.len_usize() {
             let decl = input.decl(i).unwrap();
+
+            -- Module owners establish a namespace and have no signature job.
+            continue while input.owner(decl).unwrap().item_tag == .mod_def;
             let sig = infra_headers.elaborate_decl_sig(pt.ref, input, decl)# {
                 emit_diag(d) => {
                     code.* = d.code.number;

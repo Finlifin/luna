@@ -74,9 +74,55 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         error ElabErr.UnknownName
     }
 
+    -- Name resolution normally resolves the full qualified path. If a
+    -- separately supplied module still has a projection, restrict the
+    -- search to that module and enforce package visibility.
+    fn module_reference(*self, id: HirNodeId, n: HirNode) -> !ElabErr ExprId {
+        let input = self.input.*;
+        var found = input.resolved(id);
+        if found.is_none() {
+            let parent = self.child(n, 0usize)!;
+            return error ElabErr.UnknownName while self.kind(parent) != .resolved_module;
+            let .expr(module) = self.node(parent).element else { return error ElabErr.UnknownName; }
+            let key = input.hir.expr_raw_data(module).ok_or(ElabErr.UnknownName)!.as(u32);
+            let name = n.name.ok_or(ElabErr.UnknownName)!;
+            let first = fc.decls.first_local().as(usize);
+            for i in first..first + fc.decls.len() {
+                let d = DeclId.new(i.as(u32)).unwrap();
+                let source? = fc.decls.source(d) else { continue; }
+                let o = source.owner;
+                continue while o.module.raw_u32() != key or o.name != name;
+                if o.lexical_parent is local? do {
+                    let origin = input.for_decl(d).ok_or(ElabErr.UnknownName)!;
+                    let parent = origin.owner(origin.relocate(local).ok_or(ElabErr.UnknownName)!).ok_or(ElabErr.UnknownName)!;
+                    continue while parent.item_tag != .mod_def;
+                }
+                continue while o.visibility != .public and source.pkg != input.hir.pkg.*;
+                continue while o.visibility == .private_vis and o.module != input.hir.module.*;
+                return error ElabErr.Ambiguous while found.is_some();
+                found = d;
+            }
+        }
+        let d = found.ok_or(ElabErr.UnknownName)!;
+        let sig = self.signature(d)!;
+        if input.for_decl(d) is file? do {
+            let item = file.owner(d).unwrap();
+            if item.item_tag matches .struct_def or .enum_def or .union_def or .newtype_def or .typealias_def {
+                return self.emit(n, RawOp.TYPE_VALUE, sig.raw_u32().as(u64), ty(TermId.TY_TYPE));
+            }
+        }
+        if sigs.function_core(fc, sig).is_some() {
+            return self.emit(n, RawOp.FUNCTION, d.raw_u32().as(u64), ty(sig));
+        }
+        self.constant_value(n, d, sig)!.ok_or(ElabErr.InvalidDeclaration)
+    }
+
     fn projection(*self, n: HirNode) -> !ElabErr ExprId {
         let id = self.child(n, 0usize)!;
         let name? = n.name else { return error ElabErr.InvalidExpression; }
+        if self.kind(id) == .resolved_module {
+            return self.module_reference(self.site.*, n);
+        }
         let base = self.check(id, null)!;
         let t = self.value_type(base);
         if t.core == TermId.TY_TYPE {
@@ -287,4 +333,12 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         }
         self.packet(n, RawOp.ASSIGN_PLACE, .expr(value), words.as_slice(), ty(TermId.TY_VOID))
     }
+}
+
+test qualified_declaration_is_not_shadowed_by_a_local_with_the_same_leaf {
+    var code = 0u16;
+    let body =
+        expr_tests.program("mod inner { pub fn answer() -> u32 { 42u32 } } fn run() -> u32 { let answer = 1u32; inner.answer() }", code.ref).unwrap();
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.FUNCTION));
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.CALL_SIMPLE));
 }

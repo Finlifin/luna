@@ -159,6 +159,9 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     }
 
     fn reference(*self, id: HirNodeId, n: HirNode, .want: ?TypeRef = null) -> !ElabErr ExprId {
+        if self.kind(id) == .resolved_def and not n.children.is_empty() and self.kind(self.child(n, 0usize)!) == .resolved_module {
+            return self.module_reference(id, n);
+        }
         let name = if self.kind(id) == .self_value {
             fc.strings.lookup("self").ok_or(ElabErr.InvalidDeclaration)!
         } else {
