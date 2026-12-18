@@ -6,8 +6,8 @@
 -}
 use control.LoopScope;
 use exprs.{Expressions, ty}
-use luna_base.SymId;
-use luna_body_ir.{ExprId, LocalIdx, RawOp, pack2}
+use luna_base.{DeclId, SymId}
+use luna_body_ir.{BodyOperand, ExprId, LocalIdx, MatchArm, PatId, RawOp, RawPatOp, VariantDomain, pack2}
 use luna_fcu.Fcu;
 use luna_hir.{HirNode, HirNodeId}
 use luna_pool.{RawTermTag, TermId, TypeRef}
@@ -140,6 +140,123 @@ impl:iteration Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         self.emit(n, RawOp.LOOP, pack2(label.raw_u32(), step.raw_u32()), ty(TermId.TY_VOID))
     }
 
+    fn iteration_member(*self, n: HirNode, value: ExprId, iface: DeclId, name: str, associated: str) -> !ElabErr Tuple<ExprId, TypeRef> {
+        let subject = self.value_type(value);
+        let key = fc.strings.lookup(name).ok_or(ElabErr.InvalidCall)!;
+        let call = self.commit_method(n, subject, key, value, iface, Slice<TypeRef>.empty())!;
+        let slot = call.witness.ok_or(ElabErr.InvalidCall)!;
+        let u = self.unit.*;
+        let w = u.body.body.witness_of(slot).ok_or(ElabErr.InvalidCall)!;
+        let evidence = expr_protocol_calls.ProtocolCall { slot: slot, record: w }
+        let args = [value];
+        let app = self.protocol_apply(n, evidence, call.callee, args.as_slice())!;
+        let file = self.input.*.for_decl(iface).ok_or(ElabErr.InvalidDeclaration)!;
+        let owner = file.owner(iface).ok_or(ElabErr.InvalidDeclaration)!;
+        let root = file.hir.node(owner.node).unwrap();
+        var index = 0u16;
+        for i in 0usize..root.children.len_usize() {
+            let id = file.hir.child(owner.node, i).unwrap();
+            let .item(item) = file.hir.element(id).unwrap() else { continue; }
+            let entry = file.hir.owner(item).unwrap();
+            if entry.item_tag == .assoc_decl and fc.strings.get(entry.name) == associated {
+                if w.kind matches .caller_assumption(_) {
+                    var b = sigs.Binder.open(fc, self.input.*, self.source_owner())!;
+                    let projected = b.interface_member(iface, Slice<TermId>.empty(), subject.core, entry.name)!.ok_or(ElabErr.InvalidType)!;
+                    return (app, self.component(subject, projected));
+                }
+                let resolved = luna_resolution.normalize_assoc_type(self.pt.*, subject, iface, index, self.phase(), u.overlay, u.inf, u.ptc);
+                return resolved match {
+                    .normalized(t) or .rigid_projection(t) => (app, t),
+                    .budget_exceeded => error ElabErr.BudgetExhausted,
+                    _ => error ElabErr.UnresolvedMandatoryObligation,
+                }
+            }
+            index += 1u16;
+        }
+        error ElabErr.InvalidType
+    }
+
+    -- A delivery receives the original item just once. The normal pattern
+    -- compiler then observes it, enters its bindings and tests the guard.
+    -- A failed observation falls through to the next delivery.
+    fn delivery_arm(*self, n: HirNode, subject: TypeRef, label: LocalIdx) -> !ElabErr Tuple<PatId, ExprId, LoopScope> {
+        let void = ty(TermId.TY_VOID);
+        let advance = self.declare(SymId.EMPTY, void, false, false)!;
+        let slot = self.declare(SymId.EMPTY, subject, false, false)!;
+        let wild = self.unit.*.body.push_pattern(RawPatOp.WILD, 0u64, .span = n.span);
+        let binding = self.unit.*.body.bind_pattern(slot, wild, .span = n.span)! {
+            _ => return error ElabErr.InvalidPattern,
+        }
+        let parameters = [binding];
+        let tuple = self.unit.*.body.tuple_pattern(parameters.as_slice(), .span = n.span)! {
+            _ => return error ElabErr.InvalidPattern,
+        }
+        let value = self.unit.*.body.local_read(slot, .span = n.span)! {
+            _ => return error ElabErr.InvalidExpression,
+        }
+        let head = self.child(n, 0usize)!;
+        let node = self.node(head);
+        let .pattern(p) = node.element else { return error ElabErr.InvalidPattern; }
+        let guarded = self.input.hir.*.pat_tag(p) == .guard_pat;
+        let pattern = if guarded { self.child(node, 0usize)! } else { head }
+        var domains = Vec<VariantDomain>.new();
+        let element = self.pattern(pattern, subject, domains.ref)!;
+        self.loops.push(LoopScope { name: n.name, label: label, next_step: advance, has_exit: false });
+        let guard: ?ExprId = if guarded { self.check(self.child(node, 1usize)!, ty(TermId.TY_BOOL))! } else { null }
+        let branch = self.check(self.child(n, 2usize)!, void)!;
+        let scope = self.loops.pop().unwrap();
+        let skip = self.emit(n, RawOp.UNIT, 0u64, void);
+        let arms = [MatchArm { pattern: element, guard: guard, body: branch }, MatchArm { pattern: wild, body: skip }];
+        let decision = self.finish_match(n, value, arms.as_slice(), domains.as_slice(), void, false)!;
+        let body = if scope.has_next { self.wrap_exits(n, advance, decision)! } else { decision }
+        return (tuple, body, scope);
+    }
+
+    fn runtime_iteration(*self, n: HirNode) -> !ElabErr ExprId {
+        let marker = self.unit.*.slots.len();
+        let source = self.check(self.child(n, 1usize)!, null)!;
+        let iface = ingest.builtin_trait(fc, self.input.*, "Iterator").ok_or(ElabErr.InvalidCall)!;
+        var setup = Vec<ExprId>.new();
+        var iterator = self.materialize(n, source)!.append(setup.ref);
+        if self.trial_method(self.value_type(iterator), iface, Slice<TypeRef>.empty(), false)!.is_none() {
+            let conversion = ingest.builtin_trait(fc, self.input.*, "IntoIterator").ok_or(ElabErr.InvalidCall)!;
+            let (converted, expected) = self.iteration_member(n, iterator, conversion, "into_iter", "Iter")!;
+            return error ElabErr.TypeMismatch while self.value_type(converted) != expected;
+            iterator = self.materialize(n, converted)!.append(setup.ref);
+        }
+        let (computation, item) = self.iteration_member(n, iterator, iface, "iterate", "Item")!;
+        let row = self.value_type(computation);
+        let ops = self.operations(row)!;
+        let void = ty(TermId.TY_VOID);
+        return error ElabErr.InvalidCall while self.operand_type(row) != void or ops.len() != 1usize;
+        let op = ops.get(0usize).unwrap();
+        let decl = self.input.*.for_decl(op.id).ok_or(ElabErr.InvalidDeclaration)!.owner(op.id).unwrap();
+        return error ElabErr.InvalidCall while not decl.modifiers.is_inline or op.abi != 0u32 or op.count != 1usize;
+        return error ElabErr.TypeMismatch while self.signature_term(op.sig, 0usize)! != TermId.TY_VOID
+            or self.component(row, self.signature_term(op.sig, 2usize)!) != item;
+        let label = self.declare(SymId.EMPTY, void, false, false)!;
+        let (tuple, body, scope) = self.delivery_arm(n, item, label)!;
+        let words =
+            [
+                BodyOperand.word(1u32),
+                BodyOperand.word(0u32),
+                BodyOperand.decl(op.id),
+                BodyOperand.word(op.key),
+                BodyOperand.word(op.abi),
+                BodyOperand.absent,
+                BodyOperand.ty(ty(op.sig)),
+                BodyOperand.word(1u32),
+                BodyOperand.pat(tuple),
+                BodyOperand.absent,
+                BodyOperand.expr(body),
+            ];
+        let installed = self.packet(n, RawOp.EFFECT_HANDLE, .expr(computation), words.as_slice(), void)!;
+        let run = if scope.has_exit { self.wrap_exits(n, label, installed)! } else { installed }
+        self.unit.*.slots.truncate(marker);
+        let measured = self.measured(n, scope.history, run)!;
+        self.finish_steps(n, setup.as_slice(), measured)
+    }
+
     fn checked_iteration(*self, n: HirNode) -> !ElabErr ExprId {
         let mark = self.unit.*.slots.len();
         let limits = self.index_range(n)!;
@@ -243,4 +360,51 @@ test ordinary_comptime_ranges_evaluate_bounds_per_invocation {
             )
             .unwrap();
     std.panic.assert_eq(literals.literal_index(closed.ref, ExprId.new(0u32).unwrap()).unwrap(), 42u64);
+}
+
+test runtime_iteration_is_a_witness_call_and_an_inline_delivery_handler {
+    var code = 0u16;
+    let text =
+        "inline effect give(v:T) where T; trait Iterator { assoc Item: Type; inline fn iterate(self) -> #give<Item> void; } struct Counter {} impl Iterator for Counter { assoc Item:Type = u32; inline fn iterate(self) -> #give<u32> void { give(1u32)#; } } fn run(src:Counter) -> u32 { var n=0u32; for i if i != 0u32 in src { if i == 2u32 {continue;} if i == 3u32 {break;} n += i; } n }";
+    let body = expr_tests.program(text, code.ref, .builtin_protocols = true).unwrap();
+    std.panic.assert_eq(body.ref.witnesses_slice().len(), 1usize);
+    var handlers = 0usize;
+    for i in 0usize..body.ref.expr_count() {
+        if body.ref.ops_slice()[i].* == RawOp.EFFECT_HANDLE {
+            handlers += 1usize;
+        }
+    }
+    std.panic.assert_eq(handlers, 1usize);
+    std.panic.assert(expr_tests.program(text, code.ref) matches error _);
+}
+
+test runtime_iteration_converts_once_and_requires_the_item_contract {
+    var code = 0u16;
+    let text =
+        "inline effect give(v:T) where T; trait Iterator { assoc Item: Type; inline fn iterate(self) -> #give<Item> void; } trait IntoIterator { assoc Iter:Type; fn into_iter(self) -> Iter; } struct Boxed {value:u32,} impl IntoIterator for Boxed {assoc Iter:Type=u32; fn into_iter(self) -> u32 {self.value}} impl Iterator for u32 {assoc Item:Type=bool; inline fn iterate(self) -> #give<bool> void {give(false)#;}} fn run(src:Boxed) { for true in src {} }";
+    let body = expr_tests.program(text, code.ref, .builtin_protocols = true).unwrap();
+    std.panic.assert_eq(body.ref.witnesses_slice().len(), 2usize);
+    std
+        .panic
+        .assert(
+            expr_tests
+                .program(
+                    "inline effect give(v:u32); trait Iterator {assoc Item:Type; inline fn iterate(self) -> #give void;} impl Iterator for u32 {assoc Item:Type=bool; inline fn iterate(self) -> #give void {give(self)#;}} fn run(src:u32) {for x in src {}}",
+                    code.ref,
+                    .builtin_protocols = true,
+                )
+                matches error _,
+        );
+}
+
+test runtime_iteration_accepts_caller_evidence_and_rejects_unrelated_methods {
+    var code = 0u16;
+    let text =
+        "inline effect give(v:T) where T; trait Iterator { assoc Item: Type; inline fn iterate(self) -> #give<Item> void; } fn run(src:I) where I :- Iterator { for i in src { let item:I.Item=i; } }";
+    let body = expr_tests.program(text, code.ref, .builtin_protocols = true).unwrap();
+    std.panic.assert_eq(body.ref.witnesses_slice().len(), 1usize);
+    std.panic.assert(body.ref.witnesses_slice()[0usize].kind.* matches .caller_assumption(_));
+    let lookalike =
+        "inline effect give(v:T) where T; trait Iterator { assoc Item: Type; inline fn iterate(self) -> #give<Item> void; } struct Stream {} impl Stream { inline fn iterate(self) -> #give<u32> void { give(1u32)#; } } fn run(src:Stream) { for i in src {} }";
+    std.panic.assert(expr_tests.program(lookalike, code.ref, .builtin_protocols = true) matches error _);
 }
