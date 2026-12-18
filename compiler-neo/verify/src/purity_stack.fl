@@ -112,10 +112,21 @@ fn frame_bytes(fc: *Fcu<>, body: *BodyIr<>) -> ?u32 {
 
 -- The checked operation is the resolved intrinsic identity. The
 -- declaration-local variant ordinal has no cross-enum meaning.
-fn scalar_operation(code: ?u32, count: usize) -> bool {
+fn value_operation(code: ?u32, count: usize) -> bool {
     let raw? = code else { return false; }
     let op? = luna_body_ir.IntrinsicOperation.from_code(raw) else { return false; }
-    op.family() == "Scalar" and op.arity() == count
+    (op.family() == "Scalar" or op.register_operation()) and op.arity() == count
+}
+
+test register_intrinsic_effects_exclude_memory_and_wrong_arities {
+    let compare = luna_body_ir.IntrinsicOperation.x86_sse2_pcmpeqb.code();
+    let load = luna_body_ir.IntrinsicOperation.x86_avx2_loadu_256.code();
+    let store = luna_body_ir.IntrinsicOperation.x86_avx512_storea_512.code();
+    std.panic.assert(value_operation(compare, 2usize));
+    std.panic.assert(not value_operation(compare, 1usize));
+    std.panic.assert(not value_operation(load, 1usize));
+    std.panic.assert(not value_operation(store, 2usize));
+    std.panic.assert(not value_operation(null, 2usize));
 }
 
 fn controls(body: *BodyIr<>, graph: *Cfg, scalar: *ScalarFlow, behavior: *Behavior) -> !VerifyErr void {
@@ -177,11 +188,11 @@ fn controls(body: *BodyIr<>, graph: *Cfg, scalar: *ScalarFlow, behavior: *Behavi
                 flags.no_trap_or_unwind = false;
             },
 
-            -- Scalar operations are value computations. An implementation
+            -- Register operations compute values. An implementation
             -- may use a math library, so this grants neither a stack bound
             -- nor a proof that the call cannot trap.
             .call(.intrinsic { checked_op, inputs, ... })
-                if scalar_operation(checked_op, inputs.len_usize()) => {
+                if value_operation(checked_op, inputs.len_usize()) => {
                 flags.no_trap_or_unwind = false;
                 behavior.stack.* = null;
             },

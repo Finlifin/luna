@@ -161,6 +161,95 @@ pub enum IntrinsicOperation {
     str_from_char,
     symbol_byte_length,
     symbol_byte,
+
+    x86_sse2_loadu_128,
+    x86_sse2_loada_128,
+    x86_sse2_storeu_128,
+    x86_sse2_storea_128,
+    x86_sse2_splat_epi8,
+    x86_sse2_splat_epi32,
+    x86_sse2_splat_epi64,
+    x86_sse2_pcmpeqb,
+    x86_sse2_pcmpgtb,
+    x86_sse2_pcmpltu8,
+    x86_sse2_pand,
+    x86_sse2_por,
+    x86_sse2_pxor,
+    x86_sse2_pandn,
+    x86_sse2_paddb,
+    x86_sse2_psubb,
+    x86_sse2_pminub,
+    x86_sse2_pmaxub,
+    x86_sse2_pmovmskb,
+    x86_sse2_psrl_nibble,
+    x86_sse2_paddd,
+    x86_sse2_psubd,
+    x86_sse2_addpd,
+    x86_sse2_subpd,
+    x86_sse2_mulpd,
+    x86_sse2_divpd,
+    x86_ssse3_pshufb,
+    x86_pclmul_clmul_prefix_xor,
+    x86_pclmul_pclmulqdq,
+    x86_avx2_loadu_256,
+    x86_avx2_loada_256,
+    x86_avx2_storeu_256,
+    x86_avx2_storea_256,
+    x86_avx2_splat_epi8,
+    x86_avx2_splat_epi32,
+    x86_avx2_splat_epi64,
+    x86_avx2_vpcmpeqb,
+    x86_avx2_vpcmpgtb,
+    x86_avx2_vpcmpltu8,
+    x86_avx2_vpand,
+    x86_avx2_vpor,
+    x86_avx2_vpxor,
+    x86_avx2_vpandn,
+    x86_avx2_vpaddb,
+    x86_avx2_vpsubb,
+    x86_avx2_vpminub,
+    x86_avx2_vpmaxub,
+    x86_avx2_vpshufb,
+    x86_avx2_vpmovmskb,
+    x86_avx2_vpsrl_nibble,
+    x86_avx2_vpaddd,
+    x86_avx2_vpsubd,
+    x86_avx2_vaddpd,
+    x86_avx2_vsubpd,
+    x86_avx2_vmulpd,
+    x86_avx2_vdivpd,
+    x86_avx512_loadu_512,
+    x86_avx512_loada_512,
+    x86_avx512_storeu_512,
+    x86_avx512_storea_512,
+    x86_avx512_splat_epi8,
+    x86_avx512_splat_epi32,
+    x86_avx512_splat_epi64,
+    x86_avx512_vpcmpeqb_mask,
+    x86_avx512_vpcmpltu8_mask,
+    x86_avx512_vpcmpgtu8_mask,
+    x86_avx512_vpcmpgtb_mask,
+    x86_avx512_vpandq,
+    x86_avx512_vporq,
+    x86_avx512_vpxorq,
+    x86_avx512_vpaddb,
+    x86_avx512_vpsubb,
+    x86_avx512_vpminub,
+    x86_avx512_vpmaxub,
+    x86_avx512_vpshufb,
+    x86_avx512_vmovb2m,
+    x86_avx512_vpsrl_nibble,
+    x86_avx512_vpaddd,
+    x86_avx512_vpsubd,
+    x86_avx512_vaddpd,
+    x86_avx512_vsubpd,
+    x86_avx512_vmulpd,
+    x86_avx512_vdivpd,
+    x86_bmi1_tzcnt64,
+    x86_bmi1_blsr64,
+    x86_bmi1_blsi64,
+    x86_bmi2_pext64,
+    x86_bmi2_pdep64,
 }
 
 derive Clone, Copy, Eq, Debug for IntrinsicOperation;
@@ -173,7 +262,7 @@ struct Binding {
 
 derive Clone, Copy for Binding;
 
-static BINDINGS: Array<Binding, 154usize> =
+static BINDINGS: Array<Binding, 242usize> =
     [
         Binding { family: "Scalar", member: "ctpop", op: .count_ones },
         Binding { family: "Scalar", member: "ctlz", op: .leading_zeros },
@@ -329,6 +418,94 @@ static BINDINGS: Array<Binding, 154usize> =
         Binding { family: "text", member: "str_from_char", op: .str_from_char },
         Binding { family: "text", member: "symbol_byte_length", op: .symbol_byte_length },
         Binding { family: "text", member: "symbol_byte", op: .symbol_byte },
+        Binding { family: "X86", member: "sse2.loadu_128", op: .x86_sse2_loadu_128 },
+        Binding { family: "X86", member: "sse2.loada_128", op: .x86_sse2_loada_128 },
+        Binding { family: "X86", member: "sse2.storeu_128", op: .x86_sse2_storeu_128 },
+        Binding { family: "X86", member: "sse2.storea_128", op: .x86_sse2_storea_128 },
+        Binding { family: "X86", member: "sse2.splat_epi8", op: .x86_sse2_splat_epi8 },
+        Binding { family: "X86", member: "sse2.splat_epi32", op: .x86_sse2_splat_epi32 },
+        Binding { family: "X86", member: "sse2.splat_epi64", op: .x86_sse2_splat_epi64 },
+        Binding { family: "X86", member: "sse2.pcmpeqb", op: .x86_sse2_pcmpeqb },
+        Binding { family: "X86", member: "sse2.pcmpgtb", op: .x86_sse2_pcmpgtb },
+        Binding { family: "X86", member: "sse2.pcmpltu8", op: .x86_sse2_pcmpltu8 },
+        Binding { family: "X86", member: "sse2.pand", op: .x86_sse2_pand },
+        Binding { family: "X86", member: "sse2.por", op: .x86_sse2_por },
+        Binding { family: "X86", member: "sse2.pxor", op: .x86_sse2_pxor },
+        Binding { family: "X86", member: "sse2.pandn", op: .x86_sse2_pandn },
+        Binding { family: "X86", member: "sse2.paddb", op: .x86_sse2_paddb },
+        Binding { family: "X86", member: "sse2.psubb", op: .x86_sse2_psubb },
+        Binding { family: "X86", member: "sse2.pminub", op: .x86_sse2_pminub },
+        Binding { family: "X86", member: "sse2.pmaxub", op: .x86_sse2_pmaxub },
+        Binding { family: "X86", member: "sse2.pmovmskb", op: .x86_sse2_pmovmskb },
+        Binding { family: "X86", member: "sse2.psrl_nibble", op: .x86_sse2_psrl_nibble },
+        Binding { family: "X86", member: "sse2.paddd", op: .x86_sse2_paddd },
+        Binding { family: "X86", member: "sse2.psubd", op: .x86_sse2_psubd },
+        Binding { family: "X86", member: "sse2.addpd", op: .x86_sse2_addpd },
+        Binding { family: "X86", member: "sse2.subpd", op: .x86_sse2_subpd },
+        Binding { family: "X86", member: "sse2.mulpd", op: .x86_sse2_mulpd },
+        Binding { family: "X86", member: "sse2.divpd", op: .x86_sse2_divpd },
+        Binding { family: "X86", member: "ssse3.pshufb", op: .x86_ssse3_pshufb },
+        Binding { family: "X86", member: "pclmul.clmul_prefix_xor", op: .x86_pclmul_clmul_prefix_xor },
+        Binding { family: "X86", member: "pclmul.pclmulqdq", op: .x86_pclmul_pclmulqdq },
+        Binding { family: "X86", member: "avx2.loadu_256", op: .x86_avx2_loadu_256 },
+        Binding { family: "X86", member: "avx2.loada_256", op: .x86_avx2_loada_256 },
+        Binding { family: "X86", member: "avx2.storeu_256", op: .x86_avx2_storeu_256 },
+        Binding { family: "X86", member: "avx2.storea_256", op: .x86_avx2_storea_256 },
+        Binding { family: "X86", member: "avx2.splat_epi8", op: .x86_avx2_splat_epi8 },
+        Binding { family: "X86", member: "avx2.splat_epi32", op: .x86_avx2_splat_epi32 },
+        Binding { family: "X86", member: "avx2.splat_epi64", op: .x86_avx2_splat_epi64 },
+        Binding { family: "X86", member: "avx2.vpcmpeqb", op: .x86_avx2_vpcmpeqb },
+        Binding { family: "X86", member: "avx2.vpcmpgtb", op: .x86_avx2_vpcmpgtb },
+        Binding { family: "X86", member: "avx2.vpcmpltu8", op: .x86_avx2_vpcmpltu8 },
+        Binding { family: "X86", member: "avx2.vpand", op: .x86_avx2_vpand },
+        Binding { family: "X86", member: "avx2.vpor", op: .x86_avx2_vpor },
+        Binding { family: "X86", member: "avx2.vpxor", op: .x86_avx2_vpxor },
+        Binding { family: "X86", member: "avx2.vpandn", op: .x86_avx2_vpandn },
+        Binding { family: "X86", member: "avx2.vpaddb", op: .x86_avx2_vpaddb },
+        Binding { family: "X86", member: "avx2.vpsubb", op: .x86_avx2_vpsubb },
+        Binding { family: "X86", member: "avx2.vpminub", op: .x86_avx2_vpminub },
+        Binding { family: "X86", member: "avx2.vpmaxub", op: .x86_avx2_vpmaxub },
+        Binding { family: "X86", member: "avx2.vpshufb", op: .x86_avx2_vpshufb },
+        Binding { family: "X86", member: "avx2.vpmovmskb", op: .x86_avx2_vpmovmskb },
+        Binding { family: "X86", member: "avx2.vpsrl_nibble", op: .x86_avx2_vpsrl_nibble },
+        Binding { family: "X86", member: "avx2.vpaddd", op: .x86_avx2_vpaddd },
+        Binding { family: "X86", member: "avx2.vpsubd", op: .x86_avx2_vpsubd },
+        Binding { family: "X86", member: "avx2.vaddpd", op: .x86_avx2_vaddpd },
+        Binding { family: "X86", member: "avx2.vsubpd", op: .x86_avx2_vsubpd },
+        Binding { family: "X86", member: "avx2.vmulpd", op: .x86_avx2_vmulpd },
+        Binding { family: "X86", member: "avx2.vdivpd", op: .x86_avx2_vdivpd },
+        Binding { family: "X86", member: "avx512.loadu_512", op: .x86_avx512_loadu_512 },
+        Binding { family: "X86", member: "avx512.loada_512", op: .x86_avx512_loada_512 },
+        Binding { family: "X86", member: "avx512.storeu_512", op: .x86_avx512_storeu_512 },
+        Binding { family: "X86", member: "avx512.storea_512", op: .x86_avx512_storea_512 },
+        Binding { family: "X86", member: "avx512.splat_epi8", op: .x86_avx512_splat_epi8 },
+        Binding { family: "X86", member: "avx512.splat_epi32", op: .x86_avx512_splat_epi32 },
+        Binding { family: "X86", member: "avx512.splat_epi64", op: .x86_avx512_splat_epi64 },
+        Binding { family: "X86", member: "avx512.vpcmpeqb_mask", op: .x86_avx512_vpcmpeqb_mask },
+        Binding { family: "X86", member: "avx512.vpcmpltu8_mask", op: .x86_avx512_vpcmpltu8_mask },
+        Binding { family: "X86", member: "avx512.vpcmpgtu8_mask", op: .x86_avx512_vpcmpgtu8_mask },
+        Binding { family: "X86", member: "avx512.vpcmpgtb_mask", op: .x86_avx512_vpcmpgtb_mask },
+        Binding { family: "X86", member: "avx512.vpandq", op: .x86_avx512_vpandq },
+        Binding { family: "X86", member: "avx512.vporq", op: .x86_avx512_vporq },
+        Binding { family: "X86", member: "avx512.vpxorq", op: .x86_avx512_vpxorq },
+        Binding { family: "X86", member: "avx512.vpaddb", op: .x86_avx512_vpaddb },
+        Binding { family: "X86", member: "avx512.vpsubb", op: .x86_avx512_vpsubb },
+        Binding { family: "X86", member: "avx512.vpminub", op: .x86_avx512_vpminub },
+        Binding { family: "X86", member: "avx512.vpmaxub", op: .x86_avx512_vpmaxub },
+        Binding { family: "X86", member: "avx512.vpshufb", op: .x86_avx512_vpshufb },
+        Binding { family: "X86", member: "avx512.vmovb2m", op: .x86_avx512_vmovb2m },
+        Binding { family: "X86", member: "avx512.vpsrl_nibble", op: .x86_avx512_vpsrl_nibble },
+        Binding { family: "X86", member: "avx512.vpaddd", op: .x86_avx512_vpaddd },
+        Binding { family: "X86", member: "avx512.vpsubd", op: .x86_avx512_vpsubd },
+        Binding { family: "X86", member: "avx512.vaddpd", op: .x86_avx512_vaddpd },
+        Binding { family: "X86", member: "avx512.vsubpd", op: .x86_avx512_vsubpd },
+        Binding { family: "X86", member: "avx512.vmulpd", op: .x86_avx512_vmulpd },
+        Binding { family: "X86", member: "avx512.vdivpd", op: .x86_avx512_vdivpd },
+        Binding { family: "X86", member: "bmi1.tzcnt64", op: .x86_bmi1_tzcnt64 },
+        Binding { family: "X86", member: "bmi1.blsr64", op: .x86_bmi1_blsr64 },
+        Binding { family: "X86", member: "bmi1.blsi64", op: .x86_bmi1_blsi64 },
+        Binding { family: "X86", member: "bmi2.pext64", op: .x86_bmi2_pext64 },
+        Binding { family: "X86", member: "bmi2.pdep64", op: .x86_bmi2_pdep64 },
     ];
 
 impl IntrinsicOperation {
@@ -352,7 +529,113 @@ impl IntrinsicOperation {
             and (self != .iir_emit_artifact or not pure_call)
     }
 
+    -- Grouped target operations declare their operand count and
+    -- register-only status together. Unknown operations get no proof.
+    fn target_shape(self) -> ?Tuple<usize, bool> {
+        self match {
+            .x86_sse2_loadu_128
+            or .x86_sse2_loada_128
+            or .x86_avx2_loadu_256
+            or .x86_avx2_loada_256
+            or .x86_avx512_loadu_512
+            or .x86_avx512_loada_512 => (1usize, false),
+            .x86_sse2_storeu_128
+            or .x86_sse2_storea_128
+            or .x86_avx2_storeu_256
+            or .x86_avx2_storea_256
+            or .x86_avx512_storeu_512
+            or .x86_avx512_storea_512 => (2usize, false),
+            .x86_sse2_splat_epi8
+            or .x86_sse2_splat_epi32
+            or .x86_sse2_splat_epi64
+            or .x86_sse2_pmovmskb
+            or .x86_sse2_psrl_nibble
+            or .x86_pclmul_clmul_prefix_xor
+            or .x86_avx2_splat_epi8
+            or .x86_avx2_splat_epi32
+            or .x86_avx2_splat_epi64
+            or .x86_avx2_vpmovmskb
+            or .x86_avx2_vpsrl_nibble
+            or .x86_avx512_splat_epi8
+            or .x86_avx512_splat_epi32
+            or .x86_avx512_splat_epi64
+            or .x86_avx512_vmovb2m
+            or .x86_avx512_vpsrl_nibble
+            or .x86_bmi1_tzcnt64
+            or .x86_bmi1_blsr64
+            or .x86_bmi1_blsi64 => (1usize, true),
+            .x86_sse2_pcmpeqb
+            or .x86_sse2_pcmpgtb
+            or .x86_sse2_pcmpltu8
+            or .x86_sse2_pand
+            or .x86_sse2_por
+            or .x86_sse2_pxor
+            or .x86_sse2_pandn
+            or .x86_sse2_paddb
+            or .x86_sse2_psubb
+            or .x86_sse2_pminub
+            or .x86_sse2_pmaxub
+            or .x86_sse2_paddd
+            or .x86_sse2_psubd
+            or .x86_sse2_addpd
+            or .x86_sse2_subpd
+            or .x86_sse2_mulpd
+            or .x86_sse2_divpd
+            or .x86_ssse3_pshufb
+            or .x86_avx2_vpcmpeqb
+            or .x86_avx2_vpcmpgtb
+            or .x86_avx2_vpcmpltu8
+            or .x86_avx2_vpand
+            or .x86_avx2_vpor
+            or .x86_avx2_vpxor
+            or .x86_avx2_vpandn
+            or .x86_avx2_vpaddb
+            or .x86_avx2_vpsubb
+            or .x86_avx2_vpminub
+            or .x86_avx2_vpmaxub
+            or .x86_avx2_vpshufb
+            or .x86_avx2_vpaddd
+            or .x86_avx2_vpsubd
+            or .x86_avx2_vaddpd
+            or .x86_avx2_vsubpd
+            or .x86_avx2_vmulpd
+            or .x86_avx2_vdivpd
+            or .x86_avx512_vpcmpeqb_mask
+            or .x86_avx512_vpcmpltu8_mask
+            or .x86_avx512_vpcmpgtu8_mask
+            or .x86_avx512_vpcmpgtb_mask
+            or .x86_avx512_vpandq
+            or .x86_avx512_vporq
+            or .x86_avx512_vpxorq
+            or .x86_avx512_vpaddb
+            or .x86_avx512_vpsubb
+            or .x86_avx512_vpminub
+            or .x86_avx512_vpmaxub
+            or .x86_avx512_vpshufb
+            or .x86_avx512_vpaddd
+            or .x86_avx512_vpsubd
+            or .x86_avx512_vaddpd
+            or .x86_avx512_vsubpd
+            or .x86_avx512_vmulpd
+            or .x86_avx512_vdivpd
+            or .x86_bmi2_pext64
+            or .x86_bmi2_pdep64 => (2usize, true),
+            .x86_pclmul_pclmulqdq => (3usize, true),
+            _ => null,
+        }
+    }
+
+    pub fn register_operation(self) -> bool {
+        let shape? = self.target_shape() else { return false; }
+        let (_, registers) = shape;
+        registers
+    }
+
     pub fn arity(self) -> usize {
+        if self.target_shape() is shape? do {
+            let (inputs, _) = shape;
+            return inputs;
+        }
         self match {
             .object_append or .object_replace => 4usize,
             .object_value or .object_get or .object_slice => 3usize,
