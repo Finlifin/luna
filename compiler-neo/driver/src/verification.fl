@@ -375,3 +375,12 @@ test moving_a_generic_value_does_not_authorize_external_retention {
             "impl Send for Batch<T> where T { fn submit(self) { use_value(self.item); } }",
         );
 }
+
+test a_refined_scalar_does_not_borrow_the_generic_parameter {
+    negative_tests
+        .repair(
+            7304u16,
+            "pub fn project(x:T, y:*u32) -> &y *u32 where T { inline if T == *u32 { x } else { y } }",
+            "pub fn project(x:T) -> u32 where T { inline if T == u32 { x } else { 0u32 } }",
+        );
+}

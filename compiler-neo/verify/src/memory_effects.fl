@@ -34,6 +34,7 @@ struct Analysis {
     oracle: *Oracle,
     output: MemoryEffects,
     root: ExprId,
+    scalar_signature: ?TermId = null,
     local_arms: Vec<?ExprId> = Vec<?ExprId>.new(),
     async_arm: ?ExprId = null,
     captures: ExtraSlice = ExtraSlice.EMPTY,
@@ -110,16 +111,28 @@ where
     false
 }
 
-fn returned(
-    resources: *ResourceGraph,
-    graph: *DependencyGraph,
-    value: ExprId,
-    at: ExprId,
-) -> !VerifyErr void {
+fn returned(ctx: *Analysis, graph: *DependencyGraph, value: ExprId, at: ExprId) -> !VerifyErr void {
     let origins = graph.origins(.register(value), at)!;
     for i in 0usize..origins.len() {
         let p = origins.get(i).unwrap();
-        resources
+
+        -- Open value parameters conservatively carry views at entry. A
+        -- branch proving T == u32, for example, delivers an independent
+        -- scalar. Validate the source above, then discharge only that
+        -- direct value edge. Keep storage, projections and quoted roots.
+        if p.root == .param and p.depth == 0u32 {
+            if ctx.scalar_signature.* is signature? do {
+                let pool = ctx.fc.*.pool;
+                let word = pool.extra_word(signature, 2usize + p.ordinal.as(usize));
+                if word is raw? do {
+                    let input = TermId.from_raw(raw).ok_or(VerifyErr.CfgMalformed)!;
+                    continue while element_origins.open_parameter(pool, input);
+                }
+            }
+        }
+        ctx
+            .output
+            .resources
             .record(
                 Fact { action: .returned, place: p },
                 at,
@@ -404,7 +417,7 @@ impl Analysis {
             or .aggregate(
                 .variant { decl: _, index: _, fields },
             ) => self.aggregate(graph, id, fields, 1usize)!,
-            .control_flow(.ret(x?)) => returned(self.output.resources, graph, x, id)!,
+            .control_flow(.ret(x?)) => returned(self, graph, x, id)!,
             .control_flow(.branch { condition: _, yes, no }) => {
                 graph.transfer(.register(yes), reg, id)!;
 
@@ -477,7 +490,7 @@ impl Analysis {
 
         self.bind_source(graph, cfg, id)!;
         if self.root.* == id {
-            returned(self.output.resources, graph, id, id)!;
+            returned(self, graph, id, id)!;
         } else if v is .control_flow(.block { statements, ... }) do {
             for i in 0usize..statements.len_usize() {
                 let statement = extra_expr(body, statements, i)!;
@@ -1000,6 +1013,28 @@ fn analyze(
     }
 
     ctx.output.resources = resources;
+
+    -- Inspect the original result, before removing error rows or reach
+    -- qualifications. A scalar success payload alone is not sufficient.
+    if sig.function.* is signature? do {
+        let raw = fc.pool.extra_word(signature, 0usize).ok_or(VerifyErr.CfgMalformed)!;
+        let out = TermId.from_raw(raw).ok_or(VerifyErr.CfgMalformed)!;
+        if
+            fc.pool.integer_shape(out).is_some()
+                or fc.pool.tag_of(out) == RawTermTag.primitive_bitvec
+                or (out
+                    matches .ty_bool
+                    or .ty_char
+                    or .ty_usize
+                    or .ty_isize
+                    or .ty_f16
+                    or .ty_bf16
+                    or .ty_f32
+                    or .ty_f64)
+        {
+            ctx.scalar_signature = signature;
+        }
+    }
     run_region(ctx.ref, cfg, sites, paths, cfg.regions[0usize].*, table.ref, work.ref)!;
     if ctx.output.resources.missing_return is issue? do {
         sig.missing.extend_from_slice(ctx.output.resources.missing.as_slice());
