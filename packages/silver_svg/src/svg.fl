@@ -2,7 +2,7 @@ use geometry.{Matrix, PI, Path, pair}
 use paint.{Style, opacity}
 use raster.{fill, outline}
 use reader.{Reader, SvgErr, length}
-use silver_layout.Vec2;
+use silver_layout.{Rect, Size, Vec2}
 use silver_raster.{RasterCanvas, RasterErr}
 use std.collections.Vec;
 use std.prelude.*;
@@ -236,7 +236,16 @@ impl Node {
         }
     }
 
-    fn draw(*self, canvas: *RasterCanvas, source: str, budget: *usize) -> !SvgErr void {
+    fn default_size(*self) -> Size {
+        if self.view.* is box? do {
+            let w = self.width.*.unwrap_or(if self.height.* is h? do { h * box.width / box.height } else { box.width });
+            let h = self.height.*.unwrap_or(if self.width.* is v? do { v * box.height / box.width } else { box.height });
+            return Size.new(w, h);
+        }
+        Size.new(self.width.*.unwrap_or(300.0f32), self.height.*.unwrap_or(150.0f32))
+    }
+
+    fn draw(*self, canvas: *RasterCanvas, clip: Rect, source: str, budget: *usize) -> !SvgErr void {
         let style = self.frame.style.*;
         let m = self.frame.matrix.*;
         var path = Path.new(m);
@@ -247,11 +256,11 @@ impl Node {
         let ink = style.fill.resolve(style.foreground, self.alpha.* * style.fill_alpha);
         let stroke = style.stroke.resolve(style.foreground, self.alpha.* * style.stroke_alpha);
         if self.frame.kind.* != Kind.line {
-            fill(canvas, path.ref, m, ink, style.even, budget)!;
+            fill(canvas, clip, path.ref, m, ink, style.even, budget)!;
         }
         if stroke.a > 0.0f32 and style.width > 0.0f32 {
             var contour = outline(path.ref, style.width, style.round)!;
-            fill(canvas, contour.ref, m, stroke, false, budget)!;
+            fill(canvas, clip, contour.ref, m, stroke, false, budget)!;
         }
     }
 }
@@ -264,11 +273,44 @@ fn skip(r: *Reader, s: str, open: str, close: str) -> !SvgErr bool {
     true
 }
 
+-- Read the opening tag only. This also handles documents without a viewBox
+-- whose initial user space must stay fixed as the destination changes.
+pub fn intrinsic_size(source: str) -> !SvgErr Size {
+    return error SvgErr.LimitExceeded while source.len() > 4194304usize;
+    var r = Reader {}
+    while not r.done(source) {
+        continue while (skip(r.ref, source, "<!--", "-->")!) or (skip(r.ref, source, "<?xml", "?>")!);
+        return error SvgErr.Syntax while not r.take(source, 60u8) or r.name(source)! != "svg";
+        var root = Node { frame: Frame { kind: Kind.root, style: Style.new(), matrix: Matrix {} }, local: Matrix {} }
+        let _ = root.attributes(source, r.ref)!;
+        let size = root.default_size();
+        return error SvgErr.InvalidViewport while size.width <= 0.0f32 or size.height <= 0.0f32;
+        return size;
+    }
+    error SvgErr.Syntax
+}
+
 -- Source-over onto existing pixels. Already drawn elements remain on error.
 pub fn render_into(source: str, canvas: *RasterCanvas) -> !SvgErr void {
+    let bounds = Rect.new(0.0f32, 0.0f32, canvas.width().as(f32), canvas.height().as(f32));
+    draw_document(source, canvas, bounds, false)!
+}
+
+-- Map the document into a translated, possibly much larger viewport. Only
+-- the part intersecting the current canvas clip is rasterized.
+pub fn render_in(source: str, canvas: *RasterCanvas, viewport: Rect) -> !SvgErr void {
+    return error SvgErr.InvalidViewport while viewport.width <= 0.0f32
+        or viewport.height <= 0.0f32
+        or not viewport.x.is_finite()
+        or not viewport.y.is_finite()
+        or not viewport.right().is_finite()
+        or not viewport.bottom().is_finite();
+    draw_document(source, canvas, viewport, true)!
+}
+
+fn draw_document(source: str, canvas: *RasterCanvas, bounds: Rect, intrinsic: bool) -> !SvgErr void {
     return error SvgErr.LimitExceeded while source.len() > 4194304usize;
-    let width = canvas.width().as(f32);
-    let height = canvas.height().as(f32);
+    let clip = canvas.active_clip().intersect(bounds).unwrap_or(Rect.zero());
     var stack = Vec<Frame>.new();
     var r = Reader {}
     var seen = false;
@@ -304,16 +346,21 @@ pub fn render_into(source: str, canvas: *RasterCanvas) -> !SvgErr void {
         var node = Node { frame: frame, local: Matrix {} }
         let closed = node.attributes(source, r.ref)!;
         if kind == Kind.root {
-            let viewport =
-                node.view.unwrap_or(ViewBox { left: 0.0f32, top: 0.0f32, width: node.width.unwrap_or(width), height: node.height.unwrap_or(height) });
+            let size = if intrinsic {
+                node.default_size()
+            } else {
+                Size.new(node.width.unwrap_or(bounds.width), node.height.unwrap_or(bounds.height))
+            }
+            let viewport = node.view.unwrap_or(ViewBox { left: 0.0f32, top: 0.0f32, width: size.width, height: size.height });
             return error SvgErr.InvalidViewport while viewport.width <= 0.0f32 or viewport.height <= 0.0f32;
-            node.frame.matrix = viewport.mapping(width, height, node.stretch);
+            let origin = Matrix { e: bounds.x, f: bounds.y }
+            node.frame.matrix = origin.concat(viewport.mapping(bounds.width, bounds.height, node.stretch))!;
         }
         node.frame.matrix = node.frame.matrix.concat(node.local)!;
         if kind == Kind.group or kind == Kind.root {
             return error SvgErr.Unsupported while node.alpha != 1.0f32;
         } else {
-            node.draw(canvas, source, budget.ref)!;
+            node.draw(canvas, clip, source, budget.ref)!;
         }
         if not closed {
             stack.push(node.frame);

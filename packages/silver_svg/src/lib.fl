@@ -7,6 +7,6 @@ mod raster;
 mod paint;
 mod svg;
 
-pub use svg.{render_into, render_svg}
+pub use svg.{intrinsic_size, render_in, render_into, render_svg}
 
 mod tests;

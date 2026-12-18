@@ -1,6 +1,6 @@
 use geometry.{Edge, Matrix, PI, Path}
 use reader.SvgErr;
-use silver_layout.Vec2;
+use silver_layout.{Rect, Vec2}
 use silver_raster.RasterCanvas;
 use std.collections.Vec;
 use std.prelude.*;
@@ -98,9 +98,8 @@ fn sample(edges: *Vec<Edge>, y: f32, x0: f32, even: bool, hits: *Vec<Crossing>, 
     }
 }
 
-fn fill(canvas: *RasterCanvas, path: *Path, matrix: Matrix, color: LinearColor, even: bool, budget: *usize) -> !SvgErr void {
+fn fill(canvas: *RasterCanvas, clip: Rect, path: *Path, matrix: Matrix, color: LinearColor, even: bool, budget: *usize) -> !SvgErr void {
     return while path.edges.len() == 0usize or color.a <= 0.0f32;
-    let clip = canvas.active_clip();
     let w = canvas.width().as(f32);
     let h = canvas.height().as(f32);
     var left = w;

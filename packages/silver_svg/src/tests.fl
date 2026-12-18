@@ -2,7 +2,7 @@ use reader.SvgErr;
 use silver_layout.Rect;
 use silver_raster.RasterCanvas;
 use std.prelude.*;
-use svg.{render_into, render_svg}
+use svg.{intrinsic_size, render_in, render_into, render_svg}
 
 fn image(s: str) -> RasterCanvas {
     render_svg(s, 64u32, 64u32)! {
@@ -83,4 +83,33 @@ test primitives {
     assert(at(canvas.ref, 32u32, 20u32, 0usize) == 255u8);
     assert(at(canvas.ref, 18u32, 40u32, 2usize) == 255u8);
     assert(at(canvas.ref, 50u32, 12u32, 0usize) == 255u8);
+}
+
+test translated_viewport_preserves_clip_and_intrinsic_units {
+    let src = "<?xml version='1.0'?><!-- icon --><svg width='48px' viewBox='10 5 24 12'><rect x='10' y='5' width='50' height='30' fill='red'/></svg>";
+    let size = intrinsic_size(src)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    assert(size.width == 48.0f32 and size.height == 24.0f32);
+    var canvas = image("<svg/>");
+    canvas.push_clip(Rect.new(0.0f32, 0.0f32, 32.0f32, 64.0f32));
+    let target = Rect.new(-8.0f32, 12.0f32, 48.0f32, 24.0f32);
+    render_in(src, canvas.ref, target)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    assert(at(canvas.ref, 0u32, 11u32, 3usize) == 0u8);
+    assert(at(canvas.ref, 0u32, 12u32, 0usize) == 255u8);
+    assert(at(canvas.ref, 31u32, 35u32, 0usize) == 255u8);
+    assert(at(canvas.ref, 32u32, 35u32, 3usize) == 0u8);
+    assert(at(canvas.ref, 31u32, 36u32, 3usize) == 0u8);
+    assert(render_in("<svg><path d='M'/></svg>", canvas.ref, target) matches error SvgErr.InvalidNumber);
+    assert(canvas.active_clip().width == 32.0f32 and canvas.active_clip().height == 64.0f32);
+    assert(render_in(src, canvas.ref, Rect.zero()) matches error SvgErr.InvalidViewport);
+    assert(intrinsic_size("<svg width='0'/>") matches error SvgErr.InvalidViewport);
+    canvas.pop_clip();
+    render_in("<svg><rect width='100' height='50'/></svg>", canvas.ref, Rect.new(20.0f32, 40.0f32, 60.0f32, 30.0f32))! {
+        _ => builtin.control.runtime_abort(),
+    }
+    assert(at(canvas.ref, 39u32, 49u32, 3usize) == 255u8);
+    assert(at(canvas.ref, 40u32, 49u32, 3usize) == 0u8);
 }

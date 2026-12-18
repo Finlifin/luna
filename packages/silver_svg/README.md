@@ -8,6 +8,14 @@ Pure Flurry renderer for small, static SVG illustrations and icons.
 - `render_into(source: str, canvas: *RasterCanvas) -> !SvgErr void` composites
   over existing pixels using the canvas clip and damage tracking. Earlier
   elements remain visible on error. Use a fresh canvas for atomic replacement.
+- `intrinsic_size(source: str) -> !SvgErr Size` reads the opening tag. Explicit
+  pixel dimensions take priority. Missing dimensions use the viewBox aspect
+  ratio or, without a viewBox, defaults of 300 by 150 user units.
+- `render_in(source: str, canvas: *RasterCanvas, viewport: Rect) -> !SvgErr void`
+  maps that coordinate space into a destination in canvas pixels. The viewport
+  may extend offscreen. Drawing respects both the viewport and canvas clip,
+  without allocating an image the size of the zoomed document. As with
+  `render_into`, a later error can leave earlier elements visible.
 
 Run from the repository root with a built Luna. The example reads an SVG file
 and exports a 960 × 540 binary PPM image.
