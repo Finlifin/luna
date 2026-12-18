@@ -142,6 +142,19 @@ impl:values Lower {
     }
 
     fn store(*self, f: Frame, store: LocalWriteExpr) -> !IirVerifyErr IirInstId {
+        -- A frozen Type binding is definition-time evidence. Keep its
+        -- slot for stable indices, but emit no runtime representation.
+        -- A surviving read still fails in local(), as do open producers.
+        if store is .bind { local, value } do {
+            let body = self.body.*;
+            let meta = body.locals_slice().get(local.index()).ok_or(IirVerifyErr.InvalidControlTarget)!;
+            if meta.is_comptime and not meta.is_mutable and meta.ty.core == TermId.ty_type {
+                let init = luna_body_ir.BodyExprView<.body = body> { id: value }
+                if init matches .constant(.type_value(_)) {
+                    return self.push(f, RawIirOp.unit, 0u64);
+                }
+            }
+        }
         var p = Packet.new();
         let kind = store match {
             .bind { local, value } or .assign { local, value } => {
