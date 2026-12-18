@@ -81,6 +81,7 @@ struct Writer {
     impl use @emit_drop.drops;
     impl use @emit_calls.calls;
     impl use @emit_intrinsics.intrinsics;
+    impl use @emit_scalar.scalar;
     impl use @emit_text.text_intrinsics;
     impl use @emit_atomic.atomic_intrinsics;
     impl use @emit_memory.memory_intrinsics;

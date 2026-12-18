@@ -57,6 +57,7 @@ fn run(object: Slice<u8>, .runtime: Slice<u8> = Slice<u8>.empty()) -> i32 {
         std.fs.write_slice(support.as_str(), runtime).unwrap();
         let _ = cc.arg(support.as_str());
     }
+    let _ = cc.arg("-lm");
     let _ = cc.arg("-o");
     let _ = cc.arg(exe.as_str());
     std.panic.assert(cc.status().unwrap().success());

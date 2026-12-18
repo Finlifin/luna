@@ -62,7 +62,7 @@ fn driver_name(req: SemanticRequest, thin: bool) -> !DriverErr String<> {
     error DriverErr.LinkFailed
 }
 
-fn link(req: SemanticRequest, objects: *Vec<Vec<u8>>, thin: bool, folder: str, log: *String<>) -> !DriverErr String<> {
+fn link(req: SemanticRequest, objects: *Vec<Vec<u8>>, target: luna_base.TargetSpec, thin: bool, folder: str, log: *String<>) -> !DriverErr String<> {
     let program = driver_name(req, thin)! {
         _ => {
             log.push_str("luna: no compiler driver for native linking\n");
@@ -81,6 +81,9 @@ fn link(req: SemanticRequest, objects: *Vec<Vec<u8>>, thin: bool, folder: str, l
             _ => return error DriverErr.IoFailed,
         }
         let _ = command.arg(path.as_str());
+    }
+    if target.os matches .linux or .freebsd {
+        let _ = command.arg("-lm");
     }
     if req.link_args is flags? do {
         let _ = command.args(flags);
@@ -104,19 +107,19 @@ fn link(req: SemanticRequest, objects: *Vec<Vec<u8>>, thin: bool, folder: str, l
     result.into_string()
 }
 
-fn publish(req: SemanticRequest, objects: *Vec<Vec<u8>>, thin: bool, output: str, log: *String<>) -> !DriverErr void {
+fn publish(req: SemanticRequest, objects: *Vec<Vec<u8>>, target: luna_base.TargetSpec, thin: bool, output: str, log: *String<>) -> !DriverErr void {
     let parent = Path.new(output).parent().unwrap_or(Path.new("."));
     let scratch = Scratch.create(if parent.is_empty() { "." } else { parent.as_str() })!;
-    let path = link(req, objects, thin, scratch.path.as_str(), log)!;
+    let path = link(req, objects, target, thin, scratch.path.as_str(), log)!;
     std.fs.rename(path.as_str(), output)! {
         _ => return error DriverErr.IoFailed,
     }
 }
 
-fn execute(req: SemanticRequest, objects: *Vec<Vec<u8>>, thin: bool, log: *String<>) -> !DriverErr i32 {
+fn execute(req: SemanticRequest, objects: *Vec<Vec<u8>>, target: luna_base.TargetSpec, thin: bool, log: *String<>) -> !DriverErr i32 {
     let base = std.env.temp_dir();
     let scratch = Scratch.create(base.as_str())!;
-    let path = link(req, objects, thin, scratch.path.as_str(), log)!;
+    let path = link(req, objects, target, thin, scratch.path.as_str(), log)!;
     var command = Command<>.new(path.as_str());
     if req.run_args is args? do {
         let _ = command.args(args);

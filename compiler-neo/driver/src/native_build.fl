@@ -152,10 +152,10 @@ fn execute(
     }
     let bytes = build.objects<fc>(id)!;
     if cmd == .run_cmd {
-        return linker.execute(req, bytes.ref, opts.thin_lto, log);
+        return linker.execute(req, bytes.ref, opts.target, opts.thin_lto, log);
     }
     let output = destination(req, "")!;
-    linker.publish(req, bytes.ref, opts.thin_lto, output.as_str(), log)!;
+    linker.publish(req, bytes.ref, opts.target, opts.thin_lto, output.as_str(), log)!;
     0i32
 }
 

@@ -29,7 +29,7 @@ fn run(build: *Native, log: *String<>) -> !DriverErr i32 where quote fc: *Fcu {
         }
         let objects = build.objects<fc>(id)!;
         let work = Scratch.create(base.as_str())!;
-        let path = linker.link(request, objects.ref, build.options.thin_lto.*, work.path.as_str(), log)!;
+        let path = linker.link(request, objects.ref, build.options.target.*, build.options.thin_lto.*, work.path.as_str(), log)!;
         var command = Command<>.new(path.as_str());
         let then = Instant.now();
         let report = command.output()! {

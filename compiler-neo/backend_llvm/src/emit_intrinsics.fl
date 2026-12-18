@@ -110,7 +110,62 @@ impl:intrinsics Writer {
             }
             return self.math(which, first, right);
         }
+        let input = self.unit.*.input(c.arguments, 0usize).ok_or(LlvmBackendErr.VerificationFailed)!;
+        let signed = m.signed(self.core(input)!);
+        let overflow = op matches .scalar_add_overflow or .scalar_sub_overflow or .scalar_mul_overflow;
         let which: llvm_kit.Intrinsic = op match {
+            .scalar_isnan or .scalar_isinf or .scalar_isfinite or .scalar_isnormal or .scalar_issubnormal or .scalar_signbit => {
+                return error LlvmBackendErr.VerificationFailed while k != .integer(1u32);
+                return self.classify_float(op, first);
+            },
+            .scalar_minimum or .scalar_maximum or .float_min or .float_max or .scalar_nextafter => {
+                return error LlvmBackendErr.VerificationFailed while k != first.ty;
+                return self.compare_float(op, first, args.get(1usize).unwrap());
+            },
+            .scalar_mul_high => {
+                return error LlvmBackendErr.VerificationFailed while k != first.ty;
+                return self.mul_high(first, args.get(1usize).unwrap(), signed);
+            },
+            .scalar_tan
+            or .scalar_asin
+            or .scalar_acos
+            or .scalar_atan
+            or .scalar_atan2
+            or .scalar_sinh
+            or .scalar_cosh
+            or .scalar_tanh
+            or .scalar_asinh
+            or .scalar_acosh
+            or .scalar_atanh
+            or .scalar_cbrt
+            or .scalar_hypot
+            or .scalar_expm1
+            or .scalar_log1p
+            or .scalar_fdim
+            or .scalar_erf
+            or .scalar_erfc
+            or .scalar_tgamma
+            or .scalar_lgamma
+            or .scalar_lgamma_sign
+            or .scalar_remquo_rem
+            or .scalar_remquo_quo => {
+                let side = op == .scalar_lgamma_sign or op == .scalar_remquo_quo;
+                let expected = if side { LlvmTypeKind.integer(32u32) } else { first.ty }
+                return error LlvmBackendErr.VerificationFailed while k != expected;
+                return self.libm(op, args.as_slice());
+            },
+            .scalar_powi => .powi,
+            .scalar_ldexp => .ldexp,
+            .scalar_fshl => .fshl,
+            .scalar_fshr => .fshr,
+            .scalar_abs => .abs,
+            .scalar_add_sat => if signed { .sadd_sat } else { .uadd_sat },
+            .scalar_sub_sat => if signed { .ssub_sat } else { .usub_sat },
+            .scalar_min => if signed { .smin } else { .umin },
+            .scalar_max => if signed { .smax } else { .umax },
+            .scalar_add_overflow => if signed { .sadd_overflow } else { .uadd_overflow },
+            .scalar_sub_overflow => if signed { .ssub_overflow } else { .usub_overflow },
+            .scalar_mul_overflow => if signed { .smul_overflow } else { .umul_overflow },
             .count_ones => .ctpop,
             .leading_zeros => .ctlz,
             .trailing_zeros => .cttz,
@@ -133,19 +188,21 @@ impl:intrinsics Writer {
             .float_trunc => .trunc,
             .float_fma => .fma,
             .float_pow => .pow,
-            .float_min => .minnum,
-            .float_max => .maxnum,
             _ => return error LlvmBackendErr.UnsupportedIirOp,
         }
         let target = m.ir.*.intrinsic(which, self.ty(first.ty))! {
             _ => return error LlvmBackendErr.UnsupportedIirOp,
         }
         var inputs = self.operands(args.as_slice());
-        if op == .leading_zeros or op == .trailing_zeros {
+        if op == .leading_zeros or op == .trailing_zeros or op == .scalar_abs {
             inputs.push(self.f.*.boolean(false));
         }
         let result = self.builder.call(target, inputs.as_slice())! {
             _ => return error LlvmBackendErr.VerificationFailed,
+        }
+        if overflow {
+            return error LlvmBackendErr.VerificationFailed while k != .integer(1u32);
+            return self.keep(k, self.builder.extract(result, 1u32).unwrap());
         }
         self.cast(self.keep(first.ty, result), k, false, false)
     }

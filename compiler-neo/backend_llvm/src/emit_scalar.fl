@@ -1,0 +1,222 @@
+{-
+    Preserve the input floating format for classification, minimum,
+    maximum and nextafter. In particular f16 and bf16 have equal storage
+    widths but distinct exponent and fraction fields.
+-}
+use backend.LlvmBackendErr;
+use emit_fn.{Value, Writer}
+use luna_iir.IntrinsicOperation;
+use std.prelude.*;
+use types.LlvmTypeKind;
+
+struct FloatMasks {
+    sign: u64,
+    infinity: u64,
+    normal: u64,
+}
+
+derive Clone, Copy for FloatMasks;
+
+impl FloatMasks {
+    fn for_kind(k: LlvmTypeKind) -> !LlvmBackendErr Self {
+        k match {
+            .half => Self { sign: 0x8000u64, infinity: 0x7c00u64, normal: 0x0400u64 },
+            .bfloat => Self { sign: 0x8000u64, infinity: 0x7f80u64, normal: 0x0080u64 },
+            .single => Self { sign: 0x80000000u64, infinity: 0x7f800000u64, normal: 0x00800000u64 },
+            .double => Self { sign: 0x8000000000000000u64, infinity: 0x7ff0000000000000u64, normal: 0x0010000000000000u64 },
+            _ => error LlvmBackendErr.VerificationFailed,
+        }
+    }
+}
+
+impl:scalar Writer {
+    fn magnitude(*self, raw: Value, masks: FloatMasks) -> Value {
+        self.math(.bit_and, raw, self.number(raw.ty, masks.sign - 1u64))
+    }
+
+    fn classify_float(*self, op: IntrinsicOperation, first: Value) -> !LlvmBackendErr Value {
+        let masks = FloatMasks.for_kind(first.ty)!;
+        let raw = self.raw(first)!;
+        let magnitude = self.magnitude(raw, masks);
+        let inf = self.number(raw.ty, masks.infinity);
+        let normal = self.number(raw.ty, masks.normal);
+        op match {
+            .scalar_isnan => self.cmp(.ugt, magnitude, inf),
+            .scalar_isinf => self.cmp(.eq, magnitude, inf),
+            .scalar_isfinite => self.cmp(.ult, magnitude, inf),
+            .scalar_isnormal => self.math(.bit_and, self.cmp(.uge, magnitude, normal), self.cmp(.ult, magnitude, inf)),
+            .scalar_issubnormal => self.math(.bit_and, self.cmp(.ult, magnitude, normal), self.cmp(.ne, magnitude, self.number(raw.ty, 0u64))),
+            .scalar_signbit => self.cmp(.uge, raw, self.number(raw.ty, masks.sign)),
+            _ => error LlvmBackendErr.VerificationFailed,
+        }
+    }
+
+    -- Flipping the positive sign bit and complementing negative values
+    -- gives a monotone unsigned key with -0 immediately before +0.
+    fn ordered_float(*self, raw: Value, sign: Value) -> Value {
+        let flip = self.choose(self.cmp(.uge, raw, sign), self.number(raw.ty, u64.MAX), sign);
+        self.math(.bit_xor, raw, flip)
+    }
+
+    fn compare_float(*self, op: IntrinsicOperation, first: Value, second: Value) -> !LlvmBackendErr Value {
+        return error LlvmBackendErr.VerificationFailed while first.ty != second.ty;
+        let masks = FloatMasks.for_kind(first.ty)!;
+        let a = self.raw(first)!;
+        let b = self.raw(second)!;
+        let sign = self.number(a.ty, masks.sign);
+        let inf = self.number(a.ty, masks.infinity);
+        let x = self.magnitude(a, masks);
+        let y = self.magnitude(b, masks);
+        let left_nan = self.cmp(.ugt, x, inf);
+        let right_nan = self.cmp(.ugt, y, inf);
+        let quiet = self.number(a.ty, masks.normal / 2u64);
+        let left_quiet = self.math(.bit_or, a, quiet);
+        let right_quiet = self.math(.bit_or, b, quiet);
+        let less = self.cmp(.ult, self.ordered_float(a, sign), self.ordered_float(b, sign));
+        var result = self.choose(less, a, b);
+        if op == .scalar_maximum or op == .float_max {
+            result = self.choose(less, b, a);
+        }
+        if op == .scalar_nextafter {
+            let zero = self.number(a.ty, 0u64);
+            let one = self.number(a.ty, 1u64);
+            let inc = self.math(.bit_xor, less, self.cmp(.uge, a, sign));
+            let next = self.choose(inc, self.math(.add, a, one), self.math(.sub, a, one));
+            let tiny = self.math(.bit_or, self.math(.bit_and, b, sign), one);
+            let from_zero = self.choose(self.cmp(.eq, y, zero), b, tiny);
+            let nonzero = self.choose(self.cmp(.eq, a, b), b, next);
+            result = self.choose(self.cmp(.eq, x, zero), from_zero, nonzero);
+        }
+        if op == .float_min or op == .float_max {
+            result = self.choose(left_nan, self.choose(right_nan, left_quiet, b), self.choose(right_nan, a, result));
+        } else {
+            result = self.choose(left_nan, left_quiet, self.choose(right_nan, right_quiet, result));
+        }
+        self.reinterpret(result, first.ty)
+    }
+
+    fn mul_high(*self, a: Value, b: Value, signed: bool) -> !LlvmBackendErr Value {
+        return error LlvmBackendErr.VerificationFailed while a.ty != b.ty or not (a.ty matches .integer(_));
+        let width = a.ty.width(self.module.*.bits());
+        return error LlvmBackendErr.VerificationFailed while width > 128u32;
+        let wide = LlvmTypeKind.integer(width * 2u32);
+        let product = self.math(.mul, self.cast(a, wide, signed, signed)!, self.cast(b, wide, signed, signed)!);
+        self.cast(self.math(.lshr, product, self.number(wide, width.as(u64))), a.ty, false, false)
+    }
+
+    fn libm(*self, op: IntrinsicOperation, args: Slice<Value>) -> !LlvmBackendErr Value {
+        let ty = args[0usize].ty.*;
+        return error LlvmBackendErr.VerificationFailed while not ty.floating();
+        let k = if ty == .double { LlvmTypeKind.double } else { LlvmTypeKind.single }
+        var values = Vec<Value>.new();
+        for i in 0usize..args.len() {
+            return error LlvmBackendErr.VerificationFailed while args[i].ty.* != ty;
+            values.push(self.cast(args[i].*, k, false, false)!);
+        }
+        let gamma = op == .scalar_lgamma or op == .scalar_lgamma_sign;
+        let remquo = op == .scalar_remquo_rem or op == .scalar_remquo_quo;
+        let name = when {
+            gamma => "lgamma",
+            remquo => "remquo",
+            else => op.member(),
+        }
+        let symbol = std.fmt.format("{}{}{}", name, if k == .single { "f" } else { "" }, if gamma { "_r" } else { "" });
+        if gamma or remquo {
+            let slot = self.result_slot(.integer(32u32));
+            self.store(slot, self.number(.integer(32u32), 0u64));
+            values.push(Value { ty: .pointer, id: slot });
+            let result = self.simple(k, symbol.as_str(), values.as_slice(), .c)!;
+            if op == .scalar_lgamma_sign or op == .scalar_remquo_quo {
+                return self.load(.integer(32u32), slot);
+            }
+            return self.cast(result, ty, false, false);
+        }
+        self.cast(self.simple(k, symbol.as_str(), values.as_slice(), .c)!, ty, false, false)
+    }
+}
+
+use luna_base.{DeclId, Digest256, ItemRelSpan, StringPool}
+use luna_iir.{CodegenDecl, CodegenInfo, CodegenIntrinsic, IirInstId, RawIirOp}
+use luna_pool.{RuntimeEnvId, SemanticPool, TermId, TypeId}
+
+-- Compare all 32 bits, including NaN payloads, rather than narrowing the
+-- operation's result to the process exit status.
+fn check_scalar(op: IntrinsicOperation, input: TermId, output: TermId, values: Slice<u64>, expected: u64) {
+    var pool = SemanticPool<>.new();
+    var strings = StringPool<>.new();
+    var info = CodegenInfo { strings: strings.ref, declarations: Vec<CodegenDecl>.new(), fields: Vec<TermId>.new(), digest: Digest256.ZERO }
+    let family = DeclId.new(1u32).unwrap();
+    info.intrinsics.push(CodegenIntrinsic { family: family, variant: 7u32, operation: op });
+    var u = emit_data.test_unit(pool.ref);
+    let span = ItemRelSpan.direct(1u32, 1u32).unwrap();
+    let env = RuntimeEnvId.EMPTY;
+    let flag = TypeId.from_term(pool.ref, TermId.TY_BOOL).unwrap();
+    var inputs = Vec<IirInstId>.new();
+    for i in 0usize..values.len() {
+        let exponent = i == 1usize and (op == .scalar_powi or op == .scalar_ldexp);
+        let t = if exponent { TermId.TY_I32 } else { input }
+        let k = if t == TermId.TY_F32 { RawIirOp.LIT_F32 } else { RawIirOp.LIT_U64 }
+        inputs.push(u.append(k, values[i].*, TypeId.from_term(pool.ref, t).unwrap(), env, span));
+    }
+    let aux = [family.raw_u32(), 7u32, op.code(), 0u32];
+    let data = u.encode(inputs.as_slice(), aux.as_slice());
+    let result = u.append(RawIirOp.INTRINSIC, data, TypeId.from_term(pool.ref, output).unwrap(), env, span);
+    let to_bits = [result];
+    let kind = [if output == TermId.TY_BOOL { 6u32 } else { 0u32 }];
+    let cast = u.encode(to_bits.as_slice(), kind.as_slice());
+    let actual = u.append(RawIirOp.UNARY_CONV, cast, u.return_ty, env, span);
+    let wanted = u.append(RawIirOp.LIT_U64, expected, u.return_ty, env, span);
+    let operands = [actual, wanted];
+    let eq = [69u32, 0u32];
+    let compare = u.encode(operands.as_slice(), eq.as_slice());
+    let equal = u.append(RawIirOp.SCALAR_CMP, compare, flag, env, span);
+    let condition = [equal];
+    let conv = [6u32];
+    let widen = u.encode(condition.as_slice(), conv.as_slice());
+    u.root = u.append(RawIirOp.UNARY_CONV, widen, u.return_ty, env, span);
+    emit_data.execute(pool.ref, u, 1i32, .info = info.ref);
+}
+
+test scalar_intrinsics_integer_bounds_and_high_half {
+    let signed = TermId.TY_I32;
+    let unsigned = TermId.TY_U32;
+    let over = [0x7fffffffu64, 1u64];
+    check_scalar(.scalar_add_sat, signed, signed, over.as_slice(), 0x7fffffffu64);
+    check_scalar(.scalar_add_overflow, signed, TermId.TY_BOOL, over.as_slice(), 1u64);
+    check_scalar(.scalar_add_overflow, unsigned, TermId.TY_BOOL, over.as_slice(), 0u64);
+    let negative = [0x80000000u64];
+    check_scalar(.scalar_abs, signed, signed, negative.as_slice(), 0x80000000u64);
+    let mul = [0xfffffffdu64, 2u64];
+    check_scalar(.scalar_mul_high, unsigned, unsigned, mul.as_slice(), 1u64);
+    check_scalar(.scalar_mul_high, signed, signed, mul.as_slice(), 0xffffffffu64);
+    let triple = [1u64, 0x80000000u64, 33u64];
+    check_scalar(.scalar_fshl, unsigned, unsigned, triple.as_slice(), 3u64);
+}
+
+test scalar_intrinsics_edge_cases_keep_ieee_representations {
+    let f = TermId.TY_F32;
+    let zero = [0u64, 0x80000000u64];
+    check_scalar(.scalar_minimum, f, f, zero.as_slice(), 0x80000000u64);
+    check_scalar(.float_max, f, f, zero.as_slice(), 0u64);
+    let nan = [0x7f80000au64, 0x3f800000u64];
+    check_scalar(.scalar_maximum, f, f, nan.as_slice(), 0x7fc0000au64);
+    check_scalar(.float_min, f, f, nan.as_slice(), 0x3f800000u64);
+    let tiny = [0x80000001u64];
+    check_scalar(.scalar_issubnormal, f, TermId.TY_BOOL, tiny.as_slice(), 1u64);
+    check_scalar(.scalar_isnormal, f, TermId.TY_BOOL, tiny.as_slice(), 0u64);
+    let toward_negative = [0u64, 0xbf800000u64];
+    check_scalar(.scalar_nextafter, f, f, toward_negative.as_slice(), 0x80000001u64);
+}
+
+test scalar_intrinsics_integer_exponents_and_libm_outputs {
+    let f = TermId.TY_F32;
+    let exponent = [0x40400000u64, 2u64];
+    check_scalar(.scalar_ldexp, f, f, exponent.as_slice(), 0x41400000u64);
+    check_scalar(.scalar_powi, f, f, exponent.as_slice(), 0x41100000u64);
+    let legs = [0x40400000u64, 0x40800000u64];
+    check_scalar(.scalar_hypot, f, f, legs.as_slice(), 0x40a00000u64);
+    check_scalar(.scalar_remquo_rem, f, f, legs.as_slice(), 0xbf800000u64);
+    check_scalar(.scalar_remquo_quo, f, TermId.TY_I32, legs.as_slice(), 1u64);
+    let negative_half = [0xbf000000u64];
+    check_scalar(.scalar_lgamma_sign, f, TermId.TY_I32, negative_half.as_slice(), 0xffffffffu64);
+}

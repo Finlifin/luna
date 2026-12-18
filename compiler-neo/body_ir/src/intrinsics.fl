@@ -81,6 +81,51 @@ pub enum IntrinsicOperation {
     mem_manually_drop_unwrap,
     mem_representation_byte,
     try_integer_convert,
+    scalar_powi,
+    scalar_ldexp,
+    scalar_minimum,
+    scalar_maximum,
+    scalar_fshl,
+    scalar_fshr,
+    scalar_isnan,
+    scalar_isinf,
+    scalar_isfinite,
+    scalar_isnormal,
+    scalar_issubnormal,
+    scalar_signbit,
+    scalar_add_sat,
+    scalar_sub_sat,
+    scalar_min,
+    scalar_max,
+    scalar_abs,
+    scalar_tan,
+    scalar_asin,
+    scalar_acos,
+    scalar_atan,
+    scalar_atan2,
+    scalar_sinh,
+    scalar_cosh,
+    scalar_tanh,
+    scalar_asinh,
+    scalar_acosh,
+    scalar_atanh,
+    scalar_cbrt,
+    scalar_hypot,
+    scalar_expm1,
+    scalar_log1p,
+    scalar_fdim,
+    scalar_nextafter,
+    scalar_erf,
+    scalar_erfc,
+    scalar_tgamma,
+    scalar_lgamma,
+    scalar_lgamma_sign,
+    scalar_remquo_rem,
+    scalar_remquo_quo,
+    scalar_add_overflow,
+    scalar_sub_overflow,
+    scalar_mul_overflow,
+    scalar_mul_high,
 }
 
 derive Clone, Copy, Eq, Debug for IntrinsicOperation;
@@ -93,7 +138,7 @@ struct Binding {
 
 derive Clone, Copy for Binding;
 
-static BINDINGS: Array<Binding, 74usize> =
+static BINDINGS: Array<Binding, 119usize> =
     [
         Binding { family: "Scalar", member: "ctpop", op: .count_ones },
         Binding { family: "Scalar", member: "ctlz", op: .leading_zeros },
@@ -169,6 +214,51 @@ static BINDINGS: Array<Binding, 74usize> =
         Binding { family: "Memory", member: "manually_drop_unwrap", op: .mem_manually_drop_unwrap },
         Binding { family: "Memory", member: "representation_byte", op: .mem_representation_byte },
         Binding { family: "builtin", member: "try_integer_convert", op: .try_integer_convert },
+        Binding { family: "Scalar", member: "powi", op: .scalar_powi },
+        Binding { family: "Scalar", member: "ldexp", op: .scalar_ldexp },
+        Binding { family: "Scalar", member: "minimum", op: .scalar_minimum },
+        Binding { family: "Scalar", member: "maximum", op: .scalar_maximum },
+        Binding { family: "Scalar", member: "fshl", op: .scalar_fshl },
+        Binding { family: "Scalar", member: "fshr", op: .scalar_fshr },
+        Binding { family: "Scalar", member: "isnan", op: .scalar_isnan },
+        Binding { family: "Scalar", member: "isinf", op: .scalar_isinf },
+        Binding { family: "Scalar", member: "isfinite", op: .scalar_isfinite },
+        Binding { family: "Scalar", member: "isnormal", op: .scalar_isnormal },
+        Binding { family: "Scalar", member: "issubnormal", op: .scalar_issubnormal },
+        Binding { family: "Scalar", member: "signbit", op: .scalar_signbit },
+        Binding { family: "Scalar", member: "add_sat", op: .scalar_add_sat },
+        Binding { family: "Scalar", member: "sub_sat", op: .scalar_sub_sat },
+        Binding { family: "Scalar", member: "min", op: .scalar_min },
+        Binding { family: "Scalar", member: "max", op: .scalar_max },
+        Binding { family: "Scalar", member: "abs", op: .scalar_abs },
+        Binding { family: "Scalar", member: "tan", op: .scalar_tan },
+        Binding { family: "Scalar", member: "asin", op: .scalar_asin },
+        Binding { family: "Scalar", member: "acos", op: .scalar_acos },
+        Binding { family: "Scalar", member: "atan", op: .scalar_atan },
+        Binding { family: "Scalar", member: "atan2", op: .scalar_atan2 },
+        Binding { family: "Scalar", member: "sinh", op: .scalar_sinh },
+        Binding { family: "Scalar", member: "cosh", op: .scalar_cosh },
+        Binding { family: "Scalar", member: "tanh", op: .scalar_tanh },
+        Binding { family: "Scalar", member: "asinh", op: .scalar_asinh },
+        Binding { family: "Scalar", member: "acosh", op: .scalar_acosh },
+        Binding { family: "Scalar", member: "atanh", op: .scalar_atanh },
+        Binding { family: "Scalar", member: "cbrt", op: .scalar_cbrt },
+        Binding { family: "Scalar", member: "hypot", op: .scalar_hypot },
+        Binding { family: "Scalar", member: "expm1", op: .scalar_expm1 },
+        Binding { family: "Scalar", member: "log1p", op: .scalar_log1p },
+        Binding { family: "Scalar", member: "fdim", op: .scalar_fdim },
+        Binding { family: "Scalar", member: "nextafter", op: .scalar_nextafter },
+        Binding { family: "Scalar", member: "erf", op: .scalar_erf },
+        Binding { family: "Scalar", member: "erfc", op: .scalar_erfc },
+        Binding { family: "Scalar", member: "tgamma", op: .scalar_tgamma },
+        Binding { family: "Scalar", member: "lgamma", op: .scalar_lgamma },
+        Binding { family: "Scalar", member: "lgamma_sign", op: .scalar_lgamma_sign },
+        Binding { family: "Scalar", member: "remquo_rem", op: .scalar_remquo_rem },
+        Binding { family: "Scalar", member: "remquo_quo", op: .scalar_remquo_quo },
+        Binding { family: "Scalar", member: "add_overflow", op: .scalar_add_overflow },
+        Binding { family: "Scalar", member: "sub_overflow", op: .scalar_sub_overflow },
+        Binding { family: "Scalar", member: "mul_overflow", op: .scalar_mul_overflow },
+        Binding { family: "Scalar", member: "mul_high", op: .scalar_mul_high },
     ];
 
 impl IntrinsicOperation {
@@ -181,6 +271,8 @@ impl IntrinsicOperation {
     }
 
     pub fn family(self) -> str = BINDINGS[self.code().as(usize)].family.*;
+
+    pub fn member(self) -> str = BINDINGS[self.code().as(usize)].member.*;
 
     pub fn arity(self) -> usize {
         self match {
@@ -198,8 +290,26 @@ impl IntrinsicOperation {
             or .atomic_fetch_max
             or .atomic_fetch_min => 3usize,
             .atomic_load => 2usize,
-            .str_slice or .float_fma or .copy_memory or .move_memory or .fill_memory => 3usize,
+            .scalar_fshl or .scalar_fshr or .str_slice or .float_fma or .copy_memory or .move_memory or .fill_memory => 3usize,
             .str_byte
+            or .scalar_powi
+            or .scalar_ldexp
+            or .scalar_minimum
+            or .scalar_maximum
+            or .scalar_add_sat
+            or .scalar_sub_sat
+            or .scalar_min
+            or .scalar_max
+            or .scalar_atan2
+            or .scalar_hypot
+            or .scalar_fdim
+            or .scalar_nextafter
+            or .scalar_remquo_rem
+            or .scalar_remquo_quo
+            or .scalar_add_overflow
+            or .scalar_sub_overflow
+            or .scalar_mul_overflow
+            or .scalar_mul_high
             or .wrapping_add
             or .wrapping_sub
             or .wrapping_mul
