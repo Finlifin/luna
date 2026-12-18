@@ -1,2 +1,30 @@
 -- No prelude declarations are required for these isolated ABI fixtures.
 pub mod prelude {}
+
+pub pure comptime fn FieldType(comptime S: Type, comptime name: Symbol) -> Type
+where
+    requires Type.predicates.has_field(S, name),
+{
+    .struct_field_type'builtin(S, name)
+}
+
+pub pure comptime fn VariantFieldType(comptime E: Type, comptime v: usize, comptime f: usize) -> Type {
+    .variant_field_type'builtin(E, v, f)
+}
+
+pub pure fn field_ptr(ptr: *S, comptime name: Symbol) -> &ptr *FieldType(S, name)
+where
+    S: Type,
+    requires Type.predicates.has_field(S, name),
+{
+    .field_ptr'builtin(ptr, name)
+}
+
+pub pure fn enum_variant_field_ptr(
+    comptime E: Type,
+    ptr: *E,
+    comptime v: usize,
+    comptime f: usize,
+) -> &ptr ?*VariantFieldType(E, v, f) {
+    .enum_variant_field_ptr'builtin(E, ptr, v, f)
+}

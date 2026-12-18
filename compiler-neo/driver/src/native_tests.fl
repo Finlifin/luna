@@ -420,3 +420,12 @@ test generic_integer_literal_uses_the_instance_width {
 test inline_choices_use_the_verified_generic_body_and_each_instances_arguments {
     native("inline_instance.fl", 42i32, .fixtures = "compiler-neo/driver/fixtures/wave7");
 }
+
+test reflected_pointers_keep_static_field_positions_and_check_variant_activity {
+    native(
+        "reflection_ptr.fl",
+        42i32,
+        .fixtures = "compiler-neo/driver/fixtures/wave7",
+        .sysroot = "compiler-neo/driver/fixtures/wave5/sysroot",
+    );
+}
