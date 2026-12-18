@@ -274,7 +274,19 @@ impl:sequences Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
             }
 
             if list.is_none() {
-                expected = self.shape(t)!;
+                -- Use the active type equation only to obtain element
+                -- hints. The final coercion still checks the original
+                -- target and the complete runtime environment.
+                let tag = fc.pool.tag_of(t.core);
+                let hint = if
+                    not t.has_runtime_env()
+                        and (tag matches .associated_type or .bound or .bound_large or .rigid_type)
+                {
+                    ty(self.unit.*.ptc.proven_constructor(fc.pool, t.core).unwrap_or(t.core))
+                } else {
+                    t
+                }
+                expected = self.shape(hint)!;
                 return error ElabErr.TypeMismatch while expected.element.is_some() != array;
             }
         }

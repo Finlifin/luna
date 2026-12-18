@@ -425,7 +425,7 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
 
     fn binding_value(*self, id: HirNodeId, want: ?TypeRef, tag: HirExprTag) -> !ElabErr ExprId {
         if tag != .const_stmt or self.phase() == .comptime_phase {
-            return self.check(id, want, .initializer = true);
+            return self.check(id, want, .deliver_value = true);
         }
 
         -- Enter the initializer's own phase before selecting protocols.
@@ -435,7 +435,7 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         let mark = self.unit.*.body.checkpoint();
         self.staging.* = true;
         self.const_initializer.* = true;
-        let checked = self.check(id, want, .initializer = true);
+        let checked = self.check(id, want, .deliver_value = true);
         self.const_initializer.* = outer;
         self.staging.* = before;
         let value = checked!;

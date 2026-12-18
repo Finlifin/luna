@@ -139,6 +139,18 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         Operation { id: id, key: key, sig: specialized, abi: abi, count: count, catch_index: continuation }
     }
 
+    -- Parameterized operations retain the complete type/value argument
+    -- list in their key. A local equation can relate two instances of
+    -- the same declaration. It cannot supply a missing operation.
+    fn same_operation(*self, a: Operation, b: Operation) -> bool {
+        return false while a.id != b.id;
+        return true while a.key == b.key;
+        return false while a.key == 0u32 or b.key == 0u32;
+        let first? = TermId.from_raw(a.key) else { return false; }
+        let second? = TermId.from_raw(b.key) else { return false; }
+        self.unit.*.ptc.prove(.ty_eq(first, second), .pool = fc.pool) matches .proved(_)
+    }
+
     fn operations(*self, row: TypeRef) -> !ElabErr Vec<Operation> {
         return error ElabErr.InvalidType while fc.pool.tag_of(row.core) != RawTermTag.effect_qualified;
         let count = fc.pool.extra_word(row.core, 1usize).unwrap().as(usize);
@@ -164,7 +176,7 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             let entry = self.operation(op, args.as_slice())!;
             for j in 0usize..entries.len() {
                 let prior = entries.get(j).unwrap();
-                return error ElabErr.InvalidType while prior.id == op and prior.key == entry.key;
+                return error ElabErr.InvalidType while self.same_operation(prior, entry);
             }
 
             entries.push(entry);
@@ -178,7 +190,7 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         let slots = self.operations(row)!;
         for i in 0usize..slots.len() {
             let slot = slots.get(i).unwrap();
-            return i.as(u32) while slot.id == op.id and slot.key == op.key;
+            return i.as(u32) while self.same_operation(slot, op);
         }
         error self.unhandled_effect(op)
     }
@@ -388,7 +400,9 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         let outer = self.resume_type.*;
         self.resume_type.* = ty(self.signature_term(op.sig, 0usize)!);
 
-        let checked = self.check(self.child(arm, 1usize)!, target);
+        -- An arm runs outside its own boundary. Deliver Y by routing any
+        -- computation through the ambient row before coercing its value.
+        let checked = self.check(self.child(arm, 1usize)!, target, .deliver_value = true);
         self.resume_type.* = outer;
         let branch = checked!;
         words.push(.pat(pat));
@@ -748,6 +762,30 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
     }
 }
 
+test handler_results_run_with_the_outer_operation_instance {
+    var code = 0u16;
+    let defs =
+        "inline effect emit(n:T) where T; "
+        "fn source(n:u32) -> #emit<u32> void { emit(n)#; } "
+        "fn relay(n:u32) -> #emit<bool> void { emit(n==0u32)#; } ";
+    let arm = "source(n)# { emit(value) => relay(value), }";
+    let ok = std.fmt.format("{}fn forward(n:u32) -> #[emit<u32>,emit<bool>] void {{ {} }}", defs, arm);
+    let body = expr_tests.program(ok.as_str(), code.ref).unwrap();
+    var runs = 0usize;
+    for i in 0usize..body.expr_count() {
+        let view = luna_body_ir.BodyExprView<.body = body.ref> { id: ExprId.new(i.as(u32)).unwrap() }
+        if view is .effect_op(.run { computation: _, slots }) do {
+            runs += 1usize;
+            std.panic.assert_eq(slots.len_usize(), 1usize);
+            std.panic.assert_eq(body.extra_slice()[slots.start_usize()].*, 1u32);
+        }
+    }
+    std.panic.assert_eq(runs, 1usize);
+    let bad = std.fmt.format("{}fn forward(n:u32) -> #emit<u32> void {{ {} }}", defs, arm);
+    std.panic.assert(expr_tests.program(bad.as_str(), code.ref) matches error ElabErr.InvalidCall);
+    std.panic.assert_eq(code, luna_base.diag_codes.E2243.number);
+}
+
 test operation_arguments_distinguish_slots_and_specialize_signatures {
     var code = 0u16;
     let body =
@@ -844,4 +882,22 @@ test explicit_stack_pool_requires_trusted_bridges_and_evidence {
         .assert(
             expr_tests.program(text, code.ref, .attrs_protocols = true) matches error ElabErr.InvalidCall,
         );
+}
+
+test requested_operation_parameters_follow_local_type_equations {
+    let defs =
+        "inline effect emit(n:T) where T; "
+        "fn relay(n:u32) -> #emit<bool> void { emit(n==0u32)#; } ";
+    var code = 0u16;
+    let ok =
+        std
+            .fmt
+            .format(
+                "{}fn forward(n:u32) -> #emit<T> void where T, requires T == bool {{ relay(n)# }}",
+                defs,
+            );
+    let _ = expr_tests.program(ok.as_str(), code.ref).unwrap();
+    let open = std.fmt.format("{}fn forward(n:u32) -> #emit<T> void where T {{ relay(n)# }}", defs);
+    std.panic.assert(expr_tests.program(open.as_str(), code.ref) matches error ElabErr.InvalidCall);
+    std.panic.assert_eq(code, luna_base.diag_codes.E2243.number);
 }

@@ -813,6 +813,16 @@ fn loop_source(body: str) -> !ElabErr luna_body_ir.BodyIr<> {
     expr_tests.program(text.as_str(), code.ref, .builtin_protocols = true, .load_bindings = true)
 }
 
+test product_literal_uses_equation_for_its_expected_shape {
+    let _ = loop_source("fn pair(x:T) -> U where T,U, requires U == Product<u32,T> { (1,x) }").unwrap();
+    std
+        .panic
+        .assert(
+            loop_source("fn pair(x:T) -> U where T,U, requires U == Product<bool,T> { (1u32,x) }")
+                matches error ElabErr.TypeMismatch,
+        );
+}
+
 test tuple_iteration_heterogeneous_fields_and_scope {
     let body =
         loop_source(
