@@ -194,6 +194,10 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
             let b = self.child(n, 1usize)!;
             let sign = fc.strings.get(n.token.unwrap_or(SymId.empty)).unwrap_or("");
 
+            if sign == ":-" {
+                return self.trait_condition(n, a, b);
+            }
+
             if sign matches "==" or "!=" {
                 return self.compare_null(n, b, sign == "==") while self.kind(a) == .null_val;
                 return self.compare_null(n, a, sign == "==") while self.kind(b) == .null_val;

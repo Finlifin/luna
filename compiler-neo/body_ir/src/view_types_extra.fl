@@ -52,6 +52,12 @@ impl:forms Reader {
         let op = self.op.*;
         op match {
             .type_unary => .unary { kind: self.sub()?, value: self.expr(y)? },
+            .trait_test =>
+                .trait_test {
+                    iface: DeclId.new(x)?,
+                    subject: self.ty(0usize)?,
+                    arguments: self.span(3usize, self.count(2usize)?)?,
+                },
             .trait_object_type =>
                 .trait_object {
                     iface: DeclId.new(x)?,

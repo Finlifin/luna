@@ -470,6 +470,7 @@ pub enum RawOp {
     async_effect = 167,
     effect_using = 168,
     field_offset_of = 169,
+    trait_test = 170,
 }
 
 ^attrs.layout.base_type(u8)
@@ -762,6 +763,7 @@ impl RawOp {
             .async_effect => "async_effect",
             .effect_using => "effect_using",
             .field_offset_of => "field_offset_of",
+            .trait_test => "trait_test",
         }
     }
 }

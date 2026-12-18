@@ -160,8 +160,9 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         iface: DeclId,
         arguments: Slice<TypeRef>,
         commit: bool,
+        .requested: ?StagePhase = null,
     ) -> !ElabErr ?BodyWitnessRecord {
-        let stage = self.phase();
+        let stage = requested.unwrap_or(self.phase());
         let pt = self.pt.*;
         let u = self.unit.*;
         let plans = self.delivery(t)!;

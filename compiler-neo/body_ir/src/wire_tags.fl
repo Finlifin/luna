@@ -74,6 +74,10 @@ impl:wire_tags BodyIr<.A = A, .allocator = alloc> where A :- Allocator, quote al
             let data = self.hot.col_get(.data, i).unwrap();
             let at = data'bitvec[32..64].as(usize);
             op match {
+                .trait_test => {
+                    mark(tags, at, .ty)!;
+                    series(tags, at + 3usize, self.number(at + 2usize)!, 1usize, .term)!;
+                },
                 .effect_computation => self.operation_keys(tags, at + 1usize, self.number(at)!)!,
                 .effect_request or .dyn_cast or .associated_value => {
                     if (op matches .effect_request) {

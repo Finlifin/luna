@@ -251,6 +251,7 @@ pub enum MemoryExpr {
 pub enum TypeExpr {
     unary { kind: u8, value: ExprId },
     trait_object { iface: DeclId, arguments: ExtraSlice },
+    trait_test { iface: DeclId, subject: TypeRef, arguments: ExtraSlice },
     closure { signature: ExprId, environment: ExtraSlice },
     signature { is_comptime: bool, flags: ExtraSlice, parameters: ExtraSlice },
     binary { op: RawOp, left: ExprId, right: ExprId },

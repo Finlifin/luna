@@ -982,16 +982,43 @@ test metadata_declaration_operands_relocate_and_positional_keys_stay_absent {
     std.panic.assert(bad.write_words(sink.ref) matches error BodyErr.InvalidWireData);
 }
 
+test trait_test_relocates_interface_subject_and_arguments {
+    var b = BodyIrBuilder<>.new(owner());
+    let iface = DeclId.new(9u32).unwrap();
+    let args: Array<BodyOperand, 3> = [.ty(open_ty()), .word(1u32), .term(TermId.ty_bool)];
+    let test_id =
+        b
+            .packet_expr(RawOp.trait_test, .decl(iface), args.as_slice(), TypeRef.pure_core(TermId.ty_bool))
+            .unwrap();
+    let body = b.finish(test_id).unwrap();
+    let view = BodyExprView<.body = body.ref> { id: test_id }
+    let .type_op(.trait_test { iface: found, subject, arguments }) = view else {
+        std.panic.panic("missing trait predicate");
+    }
+    std.panic.assert_eq(found, iface);
+    std.panic.assert_eq(subject, open_ty());
+    std.panic.assert_eq(arguments.len, 1u32);
+    var sink = Words { words: Vec<u32>.new() }
+    body.write_words(sink.ref).unwrap();
+    let words = sink.words.as_slice();
+    std.panic.assert_eq(words[33usize].*, 20_009u32);
+    std.panic.assert_eq(words[38usize].*, 10_000u32 + open_ty().core.raw_u32());
+    std.panic.assert_eq(words[39usize].*, 30_002u32);
+    std.panic.assert_eq(words[40usize].*, 1u32);
+    std.panic.assert_eq(words[41usize].*, 10_000u32 + TermId.ty_bool.raw_u32());
+}
+
 test checked_rawop_wire_codes {
     std.panic.assert_eq(Type.size_of(RawOp), 1usize);
     std.panic.assert_eq(RawOp.field_offset_of.code(), 169u8);
+    std.panic.assert_eq(RawOp.trait_test.code(), 170u8);
     for i in 0usize..256usize {
         let code = i.as(u8);
         if RawOp.try_from(code) is op? do {
-            std.panic.assert(i < 170usize);
+            std.panic.assert(i < 171usize);
             std.panic.assert_eq(op.code(), code);
         } else {
-            std.panic.assert(i >= 170usize);
+            std.panic.assert(i >= 171usize);
         }
     }
 }

@@ -129,10 +129,11 @@ fn provide_trait(
     args: Slice<TermId>,
     requested: StagePhase,
     depth: u32,
+    .env: luna_pool.RuntimeEnvId = luna_pool.RuntimeEnvId.empty,
 ) -> !ElabErr void where quote fc: *Fcu {
     return error ElabErr.BudgetExhausted while depth >= 128u32;
     let phase = trait_phase(fc, iface, requested);
-    let t = TypeRef.pure_core(subject);
+    let t = TypeRef.with_env(subject, env);
     var actual = Vec<TypeRef>.new();
 
     for i in 0usize..args.len() {
@@ -898,6 +899,80 @@ fn compared_type(
     }
 }
 
+-- Follow immutable Type aliases back to their producers. A runtime
+-- local and a mutable binding do not justify a type proposition.
+fn condition_type(
+    state: *Expressions<fc, OwnerPhase>,
+    operand: ExprId,
+) -> ?TypeRef where quote fc: *Fcu, OwnerPhase: Type {
+    let body = state.unit.*.body.body;
+    var current = operand;
+    var before = current.index();
+    for _ in 0usize..128usize {
+        let view = luna_body_ir.BodyExprView<.body = body> { id: current }
+        if view is .constant(.type_value(t) or .comptime_value(t)) do {
+            return null while fc.pool.sort(t.core) != .ty;
+            return t;
+        }
+        let .local_read(slot) = view else { return null; }
+        let meta = body.locals_slice()[slot.index()].*;
+        return null while meta.is_mutable or not meta.is_comptime or meta.ty != ty(TermId.ty_type);
+        return ty(compared_type(state, current)?) while meta.is_param;
+        let (bind, init) = expr_stage.local_binding(body, slot, before)?;
+        before = bind.index();
+        current = init;
+    }
+    null
+}
+
+fn check_trait_branch(
+    state: *Expressions<fc, OwnerPhase>,
+    subject: TypeRef,
+    iface: DeclId,
+    arguments: ExtraSlice,
+    item: HirNodeId,
+    want: ?TypeRef,
+) -> !ElabErr ExprId where quote fc: *Fcu, OwnerPhase: Type {
+    let u = state.unit.*;
+    let words = u.body.body.extra_slice();
+    var args = Vec<TermId>.new();
+    for i in arguments.start_usize()..arguments.end_usize() {
+        args.push(TermId.from_raw(words[i].*).ok_or(ElabErr.InvalidType)!);
+    }
+
+    -- Existing evidence already justifies the branch. Do not create a
+    -- second receiver instance for the same argument vector.
+    var actual = Vec<TypeRef>.new();
+    for i in 0usize..args.len() {
+        actual.push(state.component(subject, args.get(i).unwrap()));
+    }
+    let phase = trait_phase(fc, iface, state.phase());
+    let evidence = state.trial_method(subject, iface, actual.as_slice(), false, .requested = phase)!;
+    return state.check(item, want) while evidence.is_some();
+
+    let overlay = u.overlay.checkpoint();
+    let mark = u.ptc.checkpoint();
+    let given =
+        provide_trait<
+            fc>(
+            state.input.*,
+            u,
+            subject.core,
+            iface,
+            args.as_slice(),
+            state.phase(),
+            0u32,
+            .env = subject.env,
+        );
+    let checked = given match {
+        _! => state.check(item, want),
+        error err => error err,
+    }
+    u.ptc.rollback(mark);
+    u.overlay.rollback(overlay);
+    checked
+}
+
 fn check_branch(
     state: *Expressions<fc, OwnerPhase>,
     condition: ExprId,
@@ -911,6 +986,11 @@ fn check_branch(
         if op == RawOp.not_op {
             return check_branch(state, value, not truth, item, want);
         }
+    }
+
+    if view is .type_op(.trait_test { iface, subject, arguments }) do {
+        return state.check(item, want) while not truth;
+        return check_trait_branch(state, subject, iface, arguments, item, want);
     }
 
     if view is .reflection(.query { op, selector, operand }) do {

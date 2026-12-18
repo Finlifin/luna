@@ -317,6 +317,7 @@ fn checked_tag(r: Reader) -> BodyExprViewTag {
             if r.memory().is_some() { BodyExprViewTag.memory } else { BodyExprViewTag.invalid },
 
         .type_unary
+        or .trait_test
         or .trait_object_type
         or .closure_type
         or .function_type

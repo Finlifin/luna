@@ -100,6 +100,7 @@ fn direct(op: RawOp) -> Word {
         or .planned_fn_instance
         or .const_address
         or .static_address
+        or .trait_test
         or .trait_object_type
         or .nominal_type
         or .check_type_alias

@@ -242,6 +242,20 @@ impl Print<A, alloc> where A :- Allocator, quote alloc: lift *A {
         }
 
         op match {
+            .trait_test => {
+                format_into(
+                    self.line,
+                    " (trait {}) (subject {} {}) (arguments",
+                    lo,
+                    words.get(start).unwrap(),
+                    words.get(start + 1usize).unwrap(),
+                )!;
+                let count = words.get(start + 2usize).unwrap().as(usize);
+                for j in 0usize..count {
+                    format_into(self.line, " {}", words.get(start + 3usize + j).unwrap())!;
+                }
+                format_into(self.line, ")")!;
+            },
             .local => format_into(self.line, " (local {})", lo)!,
             .effect_using =>
                 format_into(
