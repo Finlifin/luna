@@ -303,10 +303,9 @@ impl:sequences Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
 
         for i in 0usize..values.len() {
             let value = values.get(i).unwrap();
-            let t = self.value_type(value);
-
+            let t = self.value_operand(self.value_type(value)).ok_or(ElabErr.InvalidType)!;
             if expected.ref.at(i) is known? do {
-                return error ElabErr.TypeMismatch while known != t;
+                return error ElabErr.TypeMismatch while self.value_operand(known) != t;
             }
 
             if array and i != 0usize {

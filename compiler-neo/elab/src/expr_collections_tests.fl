@@ -93,3 +93,27 @@ test index_store_preserves_mutability_and_single_evaluation {
         );
     std.panic.assert(bad matches error ElabErr.InvalidExpression);
 }
+
+test product_elements_use_the_carrier_of_a_borrowed_result {
+    var code = 0u16;
+    let b =
+        program(
+            "struct List where T {} pub const Tuple: pure comptime fn<...Es:List<Type>> -> Type = "
+            ".Tuple'builtin; fn get(p:*u32) -> &p *u32 { p } "
+            "fn pair(p:*u32) -> Tuple<*u32,*u32> { let q = get(p); (p,q) }",
+            code.ref,
+            .builtin_protocols = true,
+        )
+            .unwrap();
+    std.panic.assert(contains(b.ref, RawOp.tuple));
+    std.panic.assert(contains(b.ref, RawOp.call_simple) or contains(b.ref, RawOp.call));
+    let wrong =
+        program(
+            "struct List where T {} pub const Tuple: pure comptime fn<...Es:List<Type>> -> Type = "
+            ".Tuple'builtin; fn get(p:*u32) -> &p *u32 { p } "
+            "fn pair(p:*u32) -> Tuple<*u32,*u64> { let q = get(p); (p,q) }",
+            code.ref,
+            .builtin_protocols = true,
+        );
+    std.panic.assert(wrong matches error ElabErr.TypeMismatch);
+}
