@@ -101,7 +101,14 @@ where
             -- runtime. A comptime-only witness grants no such permission.
             -- Actual invocations still report the missing winning phase.
             .missing_phase { ... } if key matches .clone or .copy => false,
-            .no_matching_impl => false,
+            -- Fixed-width integers are builtin numeric scalars even when
+            -- their widths have no source-level impl in the sysroot. A
+            -- descriptor grants representation copying only for registered
+            -- resource protocols. It never supplies a method witness.
+            .no_matching_impl =>
+                not self.search.world.*.standalone.*
+                    and (key matches .copy or .clone)
+                    and self.search.unit.*.pool.integer_shape(subject.core).is_some(),
             .budget_exceeded => error ResourceErr.BudgetExceeded,
             _ => error ResourceErr.Unresolved(result.outcome),
         }
@@ -294,4 +301,45 @@ test enum_resource_evidence_checks_payloads_without_inventing_record_obligations
     std.panic.assert(not affine.is_copy and not affine.is_send and not affine.is_sync and affine.needs_drop);
     std.panic.assert_eq(drops.len(), 1usize);
     std.panic.assert_eq(drops.get(0usize), resource);
+}
+
+test integer_resource_contracts_preserve_phase_and_ownership_checks {
+    use luna_base.TargetSpec;
+    use overlay.LocalImplEntry;
+    var unit = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let pool = unit.ref.pool;
+    let decls = unit.ref.decls;
+    let flags = decls.add();
+    let user_type = decls.add();
+    let value = TypeRef.pure_core(pool.alloc_term(RawTermTag.NOMINAL_NULLARY, flags.raw_u32()));
+    let owned = TypeRef.pure_core(pool.alloc_term(RawTermTag.NOMINAL_NULLARY, user_type.raw_u32()));
+    let unsigned = pool.integer_type(17u16, false).unwrap();
+    let signed = pool.integer_type(5u16, true).unwrap();
+    std.panic.assert(decls.set_fields(flags, [unsigned, signed, TermId.TY_U8].as_slice()));
+    std.panic.assert(decls.set_fields(user_type, [signed].as_slice()));
+    var pt = PerThread<unit.ref>.new(0u8);
+    var overlay = ImplOverlay<>.new();
+    var inf = InferenceArena<>.new();
+    var ptc = PtcSolver<>.new();
+    let field = TypeRef.pure_core(unsigned);
+    let unbound = classify_resource_traits(pt.ref, field, overlay.ref, inf.ref, ptc.ref).unwrap();
+    std.panic.assert(not unbound.is_copy and not unbound.is_clone);
+    let copy = decls.add();
+    let clone = decls.add();
+    protocol_tests.bind(overlay.ref, .resource(.copy), copy, value);
+    protocol_tests.bind(overlay.ref, .resource(.clone), clone, value);
+    let valid = classify_resource_traits(pt.ref, value, overlay.ref, inf.ref, ptc.ref).unwrap();
+    std.panic.assert(valid.is_copy and valid.is_clone and not valid.needs_drop);
+    let affine = classify_resource_traits(pt.ref, owned, overlay.ref, inf.ref, ptc.ref).unwrap();
+    std.panic.assert(not affine.is_copy and not affine.is_clone);
+    let mark = overlay.checkpoint();
+    overlay.push_local_impl(LocalImplEntry { local_id: 9u32, trait_decl: copy, subject: field, phase: .comptime_phase });
+    let shadowed = classify_resource_traits(pt.ref, field, overlay.ref, inf.ref, ptc.ref).unwrap();
+    std.panic.assert(not shadowed.is_copy);
+    std.panic.assert(classify_resource_traits(pt.ref, value, overlay.ref, inf.ref, ptc.ref) matches error ResourceErr.InvalidCopy);
+    overlay.rollback(mark);
+    std.panic.assert(decls.set_fields(flags, [unsigned, owned.core].as_slice()));
+    std.panic.assert(classify_resource_traits(pt.ref, value, overlay.ref, inf.ref, ptc.ref) matches error ResourceErr.InvalidCopy);
+    protocol_tests.bind(overlay.ref, .resource(.linear), decls.add(), owned);
+    std.panic.assert(classify_resource_traits(pt.ref, value, overlay.ref, inf.ref, ptc.ref) matches error ResourceErr.LinearConflict);
 }

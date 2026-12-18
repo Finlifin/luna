@@ -14,15 +14,18 @@ pub fn nominal_head(fc: *Fcu<>, id: TermId) -> ?DeclId {
 pub fn type_kind(fc: *Fcu<>, t: TermId, axis: u32) -> ?bool {
     let tag = fc.pool.tag_of(t);
     let n = t.raw_u32();
-    let signed = (n >= TermId.TY_I8.raw_u32() and n <= TermId.TY_I128.raw_u32()) or t == TermId.TY_ISIZE;
-    let unsigned = (n >= TermId.TY_U8.raw_u32() and n <= TermId.TY_U128.raw_u32()) or t == TermId.TY_USIZE;
     axis match {
         0u32 => t == TermId.TY_BOOL,
         1u32 => t == TermId.TY_CHAR,
         2u32 => t == TermId.TY_SYMBOL,
-        3u32 => t == TermId.TY_INTEGER or signed or unsigned,
-        4u32 => signed,
-        5u32 => unsigned,
+        3u32 => t == TermId.TY_INTEGER or t == TermId.TY_ISIZE or t == TermId.TY_USIZE or fc.pool.integer_shape(t).is_some(),
+        4u32 or 5u32 => {
+            let signed = axis == 4u32;
+            if fc.pool.integer_shape(t) is shape? do {
+                return shape.signed == signed;
+            }
+            t == signed.select(TermId.TY_ISIZE, TermId.TY_USIZE)
+        },
         6u32 => t == TermId.TY_FLOAT or (n >= TermId.TY_F16.raw_u32() and n <= TermId.TY_F64.raw_u32()),
         7u32 or 8u32 or 9u32 or 11u32 or 13u32 => {
             -- The unit value is the empty product and has no NF head.
@@ -75,4 +78,21 @@ pub fn type_qualifier(tag: RawTermTag, axis: u32) -> ?bool {
         4u32 => tag == RawTermTag.LIFT,
         _ => null,
     }
+}
+
+test numeric_type_kinds_use_the_same_integer_descriptor_at_all_widths {
+    var fc = Fcu<>.new(luna_base.TargetSpec.host_x86_64_linux());
+    let narrow = fc.ref.pool.integer_type(1u16, false).unwrap();
+    let wide = fc.ref.pool.integer_type(71u16, true).unwrap();
+    std.panic.assert(type_kind(fc.ref, narrow, 3u32).unwrap());
+    std.panic.assert(not type_kind(fc.ref, narrow, 4u32).unwrap());
+    std.panic.assert(type_kind(fc.ref, narrow, 5u32).unwrap());
+    std.panic.assert(type_kind(fc.ref, wide, 3u32).unwrap());
+    std.panic.assert(type_kind(fc.ref, wide, 4u32).unwrap());
+    std.panic.assert(not type_kind(fc.ref, wide, 5u32).unwrap());
+    std.panic.assert(type_kind(fc.ref, TermId.TY_ISIZE, 4u32).unwrap());
+    std.panic.assert(type_kind(fc.ref, TermId.TY_USIZE, 5u32).unwrap());
+    std.panic.assert(type_kind(fc.ref, TermId.TY_INTEGER, 3u32).unwrap());
+    std.panic.assert(not type_kind(fc.ref, TermId.TY_INTEGER, 4u32).unwrap());
+    std.panic.assert(not type_kind(fc.ref, TermId.TY_BOOL, 3u32).unwrap());
 }
