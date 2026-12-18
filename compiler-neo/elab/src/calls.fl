@@ -775,10 +775,26 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         self.finish_steps(n, steps.as_slice(), call)
     }
 
+    fn product_fields(*self, t: TypeRef) -> !ElabErr ?expr_sequences.Sequence {
+        let shape = self.shape(t)! {
+            ElabErr.InvalidType => return null,
+            err => return error err,
+        }
+        return null while shape.element.is_some();
+        shape
+    }
+
     fn collect_spread(*self, n: HirNode, target_type: TypeRef, items: Slice<HirNodeId>) -> !ElabErr ExprId {
+        -- A structural product already has the default collection shape.
+        -- Only custom destinations need a collector witness.
+        let fields = self.product_fields(target_type)!;
+        let direct = fields.ref matches _?;
         let empty = Vec<TypeRef>.new();
-        let collector =
-            self.protocol_call(target_type, .variadic_collector, self.phase(), empty.as_slice())!;
+        let collector: ?expr_protocol_calls.ProtocolCall = if direct {
+            null
+        } else {
+            self.protocol_call(target_type, .variadic_collector, self.phase(), empty.as_slice())!
+        }
 
         -- Evaluate each spread once. Bind preceding arguments too so
         -- flattening a later spread cannot reorder their effects.
@@ -797,7 +813,8 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 continue;
             }
 
-            let value = self.check(id, null)!;
+            let want: ?TypeRef = if fields.ref is shape? do { shape.at(values.len()) } else { null }
+            let value = self.check(id, want)!;
             if spread {
                 values.push(self.materialize(item, value)!.append(steps.ref));
             } else {
@@ -805,8 +822,19 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             }
         }
 
+        if direct {
+            let domain = fields.unwrap();
+            return error ElabErr.InvalidCall while domain.len != values.len();
+            for i in 0usize..values.len() {
+                let value = self.coerce(n, values.get(i).unwrap(), domain.at(i).unwrap())!;
+                values.set(i, value);
+            }
+        }
         let product = self.argument_tuple(n, steps.as_slice(), values.as_slice())!;
-        self.collect_arguments(n, collector, product)!
+        if collector is call? do {
+            return self.collect_arguments(n, call, product);
+        }
+        self.coerce(n, product, target_type)
     }
 
     fn instance_callee(
@@ -1014,9 +1042,10 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             continue while not arg.via_protocol;
 
             let formal = self.signature_term(sig, 2usize + arg.index)!;
-            let target_type? = self.apply_type(formal, metas, env) else {
+            let applied? = self.apply_type(formal, metas, env) else {
                 return error ElabErr.UnresolvedMandatoryObligation;
             }
+            let target_type = self.reduce_type_call(applied)!;
 
             let param = clauses.input.hir.node(params[arg.index].*).unwrap();
             let value = if has(param.flags, 256u16) {
