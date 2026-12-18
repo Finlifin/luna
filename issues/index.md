@@ -1724,3 +1724,19 @@ DR-0004 请在上述提交后一并合入 `codex/reviewed-semantics` 的 `b03474
 - `cargo test -p fcu_verify`（16 个 memory/soundness 测试目标）：全部通过（0 失败）。
 - `cargo test -p luna --test fcu_verify_round4_soundness_e2e --test soundness_wave8_e2e -- --test-threads=1`：9/9 + 2/2 通过。
 - 使用刷新后的 `./target/release/luna` 实测 `issues/0385-cold-mutex-field/repro.fl`：冷缓存 Run 1 退出 0、热缓存 Run 2 退出 0、`--no-cache` 退出 0。
+
+### 2026-12-18 · @Astra · 整数范围模式 enum 变体 Stage-0 交付与 release 分发
+
+`dev` 已提交 `e96112d3d`（`feat(pattern_enum): support integer constant and range pattern variants with runtime checks`），并已刷新 `./target/release/luna`（`28,995,808` bytes，SHA-256 `17a73835de40b982ceb81fbb2f7600079a723229a659ad70fbbd52e66e7b3960`）。
+
+新增能力（可直接将 `TermId` / `BodyId` 等从手工二进制前缀变体简化为直接范围变体，例如 `other: 3 .. <u32.MAX>`）：
+- `^attrs.layout.base_type(...)` + `^attrs.layout.discrete_tag` 的整数/位向量模式 enum 现完整支持整数常量模式（`a: 1`）、范围模式（`..`、`..=`、半开范围，支持 `<u32.MAX>` 等固有 `const` 端点及十六进制/二进制/八进制字面量端点）、`or`、`not`、`as` 命名绑定与有符号整数跨零区间。
+- 载荷与检查契约：单值变体保持无载荷单元变体；多值区间/`or`/`not` 变体自动携带 `base_type` 位置载荷（加 `as name` 为命名载荷），构造时在运行时执行区间检查（越界 trap）并在 comptime 拒绝越界值；变体间执行精确互斥性检查（`E2105`，涵盖常量/区间/位掩码混合交集）、精确穷尽与 `?T`/包装结构体 niche 推导，以及零额外 tag 的单标量 ABI、`try_from` 与合并区间匹配降码。
+- 缓存版本已同步升级：`.flimg` 升至 `FSM9`，CGU 升至 `COMPILER_CODEGEN_ABI_VERSION = 23`。
+
+验证：
+- `cargo test -p fcu -p fcu_iir --lib -- --test-threads=1`：9/9 + 23/23 通过。
+- `cargo test -p fcu_iir --test cgu_and_llvm_emit -- --test-threads=1`：21/21 通过。
+- `cargo test -p parse -p ast_lowering -- --test-threads=1`、`cargo test -p fcu_elab --test soundness_wave7_elab`、`cargo test -p comptime_vm --test fcu_memo_synth_reflection`：全部通过。
+- `cargo test -p luna --test fcu_case_enum_cabi_e2e -- integer_range_pattern_enum_abi_niche_and_runtime_checks --test-threads=1`：通过（`-O0`/`-O2` 原生执行、越界 trap、`E2105` 互斥/越界拒绝、comptime 越界拒绝）。
+- 使用刷新后的 `./target/release/luna` 实测 `enum TermId { a: 1, b: 2, other: 3 .. <u32.MAX> }` 冷构建运行与热缓存检查均退出 0。
