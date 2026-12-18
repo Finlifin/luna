@@ -414,3 +414,67 @@ test open_comptime_arguments_do_not_hide_runtime_reads {
             );
     std.panic.assert(rejected matches error ElabErr.ComptimeFailed);
 }
+
+test flat_wire_preserves_wide_scalar_bits_and_rejects_incompatible_domains {
+    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let hir = frontend("pub const answer = 42u32;", fc.ref.strings);
+    let input = UnitInput.new(hir.ref, ingest_file(fc.ref, hir.ref)).unwrap();
+    let bytes = [3u8, 42u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8];
+    var reader = flat_wire.Decoder { fc: fc.ref, input: input, bytes: bytes.as_slice() }
+    let value = reader.decode(TermId.ty_i32, 0usize).unwrap();
+    std.panic.assert_eq(fc.ref.pool.data_of(value), 42u32);
+    std.panic.assert_eq(reader.at, bytes.len());
+    reader.at = 0usize;
+    std.panic.assert(reader.decode(TermId.ty_bool, 0usize).is_none());
+    reader.at = 0usize;
+    std.panic.assert(reader.decode(TermId.ty_i32, flat_wire.MAX_DEPTH + 1usize).is_none());
+    let negative =
+        flat_numbers.integer(fc.ref, TermId.ty_i128, 1u128.wrapping_shl(127u32), true, true).unwrap();
+    let unsigned = flat_numbers.integer(fc.ref, TermId.ty_u128, u128.MAX, false, true).unwrap();
+    std.panic.assert(flat_numbers.integer(fc.ref, TermId.ty_i128, u128.MAX, false, true).is_none());
+    std.panic.assert(flat_numbers.integer(fc.ref, TermId.ty_u64, u64.MAX.as(u128), true, false).is_none());
+    let nan = flat_numbers.float_term(fc.ref.pool, TermId.ty_f64, 0x7ff8000000001234u64).unwrap();
+    let minus_zero = flat_numbers.float_term(fc.ref.pool, TermId.ty_f64, 0x8000000000000000u64).unwrap();
+    let terms = [negative, unsigned, nan, minus_zero];
+    let types = [TermId.ty_i128, TermId.ty_u128, TermId.ty_f64, TermId.ty_f64];
+    for i in 0usize..terms.len() {
+        var writer = flat_wire.Encoder { fc: fc.ref, input: input, out: Vec<u8>.new() }
+        writer.encode(terms[i].*, 0usize).unwrap();
+        var decoder = flat_wire.Decoder { fc: fc.ref, input: input, bytes: writer.out.as_slice() }
+        std.panic.assert_eq(decoder.decode(types[i].*, 0usize).unwrap(), terms[i].*);
+        std.panic.assert_eq(decoder.at, writer.out.len());
+    }
+}
+
+test flat_binding_validation_uses_roles_and_precise_byte_domains {
+    var code = 0u16;
+    let wrong_element =
+        expr_tests
+            .program(
+                "pub const Seq: pure comptime fn<T: Type> -> Type = .List'builtin; "
+                "pure comptime fn bad(x: i32) -> Seq<i32> { .meta_runtime_encode_flat'builtin(x) }",
+                code.ref,
+                .builtin_protocols = true,
+            );
+    std.panic.assert(wrong_element matches error ElabErr.TypeMismatch);
+
+    let wrong_output =
+        expr_tests
+            .program(
+                "pub const Seq: pure comptime fn<T: Type> -> Type = .List'builtin; "
+                "pure comptime fn bad(x: Seq<u8>) -> ?i32 { .meta_runtime_decode_flat'builtin(u64, x) }",
+                code.ref,
+                .builtin_protocols = true,
+            );
+    std.panic.assert(wrong_output matches error ElabErr.TypeMismatch);
+
+    let fake_role =
+        expr_tests
+            .program(
+                "struct List where T {} pure comptime fn bad(x: i32) -> List<u8> "
+                "{ .meta_runtime_encode_flat'builtin(x) }",
+                code.ref,
+                .builtin_protocols = true,
+            );
+    std.panic.assert(fake_role matches error ElabErr.TypeMismatch);
+}

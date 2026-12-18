@@ -73,3 +73,20 @@ pub pure comptime fn seq(first: Any, second: Any) -> Any {
 pub pure comptime fn branch(cond: Any, yes: Any, no: Any) -> Any {
     .code_branch'builtin(cond, yes, no)
 }
+
+pub const Sequence: pure comptime fn<T: Type> -> Type = .List'builtin;
+
+pub pure comptime fn snapshot(value: T) -> Sequence<u8> where T: Type {
+    .meta_runtime_encode_flat'builtin(value)
+}
+
+pub pure comptime fn restore(comptime T: Type, bytes: Sequence<u8>) -> ?T {
+    .meta_runtime_decode_flat'builtin(T, bytes)
+}
+
+pub pure comptime fn fingerprint(target: str, bytes: Sequence<u8>) -> str {
+    .meta_runtime_cache_key'builtin(target, bytes)
+}
+
+pub const combine: comptime fn(comptime T: Type, Sequence<T>, Sequence<T>) -> Sequence<T> =
+    .list_concat'builtin;

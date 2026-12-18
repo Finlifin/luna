@@ -326,6 +326,7 @@ impl:reflection Vm {
         let pool = self.pool.*;
         let answer = comptime_host_observe(req)#;
         answer match {
+            .rejected(reason) => return error reason,
             .ready(v) => {
                 return error ComptimeErr.EscapingReference while v.is_arena_handle()
                     or v.as_slot_ref().is_some()

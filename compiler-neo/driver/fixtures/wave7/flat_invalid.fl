@@ -1,0 +1,27 @@
+pure comptime fn check_values() -> i32 {
+    let n = meta.snapshot(256u32);
+    return -1i32 while meta.restore(u8, n) matches _?;
+    return -2i32 while meta.restore(bool, n) matches _?;
+    let b: meta.Sequence<u8> = [70u8, 76u8, 86u8, 49u8, 1u8, 0u8, 1u8, 2u8];
+    return -3i32 while meta.restore(bool, b) matches _?;
+    let short: meta.Sequence<u8> = [70u8, 76u8, 86u8, 49u8, 1u8, 0u8, 1u8];
+    return -4i32 while meta.restore(bool, short) matches _?;
+    let extra: meta.Sequence<u8> = [70u8, 76u8, 86u8, 49u8, 1u8, 0u8, 1u8, 1u8, 0u8];
+    return -5i32 while meta.restore(bool, extra) matches _?;
+    let invalid_utf8: meta.Sequence<u8> =
+        [70u8, 76u8, 86u8, 49u8, 1u8, 0u8, 8u8, 1u8, 0u8, 0u8, 0u8, 255u8];
+    return -6i32 while meta.restore(str, invalid_utf8) matches _?;
+    let bad_version: meta.Sequence<u8> = [70u8, 76u8, 86u8, 49u8, 2u8, 0u8, 1u8, 1u8];
+    return -7i32 while meta.restore(bool, bad_version) matches _?;
+    let bad_magic: meta.Sequence<u8> = [0u8, 76u8, 86u8, 49u8, 1u8, 0u8, 1u8, 1u8];
+    return -8i32 while meta.restore(bool, bad_magic) matches _?;
+    let forged: meta.Sequence<u8> = [70u8, 76u8, 86u8, 49u8, 1u8, 0u8, 255u8];
+    return -9i32 while meta.restore(i32, forged) matches _?;
+    return -10i32 while meta.restore(u32, meta.snapshot(-1i32)) matches _?;
+    42i32
+}
+
+pub fn main() -> i32 {
+    const value = check_values();
+    value
+}

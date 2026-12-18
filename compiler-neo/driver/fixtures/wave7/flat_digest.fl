@@ -1,0 +1,9 @@
+pure comptime fn digest() -> i32 {
+    let key = meta.fingerprint("fixture", meta.snapshot(42i32));
+    if key == "419d0229b17c7874c8375c323a7cf9bbdb2e351cd0f3b761c7f07035e61ada62" { 42i32 } else { 1i32 }
+}
+
+pub fn main() -> i32 {
+    const value = digest();
+    value
+}

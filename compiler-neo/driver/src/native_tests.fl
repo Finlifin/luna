@@ -518,3 +518,13 @@ test static_arguments_specialize_callees_and_preserve_runtime_operand_order {
         .sysroot = "compiler-neo/driver/fixtures/wave5/sysroot",
     );
 }
+
+test flat_values_use_portable_bytes_and_exact_domain_checks {
+    let dir = "compiler-neo/driver/fixtures/wave7";
+    let sys = "compiler-neo/driver/fixtures/wave5/sysroot";
+    native("flat_value.fl", 42i32, .fixtures = dir, .sysroot = sys);
+    native("flat_invalid.fl", 42i32, .fixtures = dir, .sysroot = sys);
+    native("flat_digest.fl", 42i32, .fixtures = dir, .sysroot = sys);
+    native("flat_nested.fl", 42i32, .fixtures = dir, .sysroot = sys);
+    native("flat_sequences.fl", 42i32, .fixtures = dir, .sysroot = sys);
+}

@@ -311,6 +311,9 @@ pub enum IntrinsicOperation {
     simd_interleave_lo,
     simd_interleave_hi,
     product_append_type,
+    flat_encode,
+    flat_decode,
+    flat_cache_key,
 }
 
 derive Clone, Copy, Eq, Debug for IntrinsicOperation;
@@ -323,7 +326,7 @@ struct Binding {
 
 derive Clone, Copy for Binding;
 
-static BINDINGS: Array<Binding, 303usize> =
+static BINDINGS: Array<Binding, 306usize> =
     [
         Binding { family: "Scalar", member: "ctpop", op: .count_ones },
         Binding { family: "Scalar", member: "ctlz", op: .leading_zeros },
@@ -628,6 +631,9 @@ static BINDINGS: Array<Binding, 303usize> =
         Binding { family: "LlvmSimd", member: "simd_interleave_lo", op: .simd_interleave_lo },
         Binding { family: "LlvmSimd", member: "simd_interleave_hi", op: .simd_interleave_hi },
         Binding { family: "meta", member: "tuple_append_type", op: .product_append_type },
+        Binding { family: "meta", member: "meta_runtime_encode_flat", op: .flat_encode },
+        Binding { family: "meta", member: "meta_runtime_decode_flat", op: .flat_decode },
+        Binding { family: "meta", member: "meta_runtime_cache_key", op: .flat_cache_key },
     ];
 
 impl IntrinsicOperation {
@@ -814,7 +820,9 @@ impl IntrinsicOperation {
             .code_bind_port => 5usize,
             .iir_emit_artifact => 4usize,
             .code_binding_tuple_elem or .pattern_input_constant_as => 3usize,
-            .product_append_type
+            .flat_decode
+            or .flat_cache_key
+            or .product_append_type
             or .code_from_binding
             or .code_binding_type
             or .tuple_pat_prep_bind

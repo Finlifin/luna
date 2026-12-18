@@ -1,0 +1,131 @@
+use flat_wire.{Decoder, Encoder, FlatErr, Tag, arg}
+use input.UnitInput;
+use luna_fcu.Fcu;
+use luna_pool.{RawTermTag, SemanticPool, TermId}
+use std.prelude.*;
+
+-- Read through the compiler binding, independently of the public name.
+fn sequence(fc: *Fcu<>, input: UnitInput, ty: TermId) -> ?Tag {
+    return null while fc.pool.tag_of(ty) != RawTermTag.normal_form_type;
+    let head = infra_reflect.head(fc, ty)?;
+    let binding = ingest.compiler_symbol(input, head)?;
+    let name = fc.strings.get(binding)?;
+    return Tag.list while name == "List";
+    return Tag.product while name == "Array" or name == "Tuple";
+    null
+}
+
+-- A concatenation may have single elements as well as sublists. Recurse
+-- only through children of the same domain. Charge empty nodes too, so
+-- an exponentially shared DAG cannot bypass the snapshot size budget.
+fn gather(
+    pool: *SemanticPool<>,
+    t: TermId,
+    ty: TermId,
+    out: *Vec<TermId>,
+    depth: usize,
+    fuel: *usize,
+) -> !FlatErr void {
+    return error FlatErr.TooDeep while depth > flat_wire.MAX_DEPTH;
+    return error FlatErr.TooLarge while fuel.* == 0usize;
+    fuel.* -= 1usize;
+    let tag = pool.tag_of(t);
+    let concat = tag == RawTermTag.val_list_concat;
+    let product = tag == RawTermTag.val_nominal and pool.extra_word(t, 1usize) == u32.MAX;
+    if (not concat and not product) or pool.extra_word(t, 0usize) != ty.raw_u32() {
+        return error FlatErr.Unsupported while depth == 0usize;
+        out.push(t);
+        return;
+    }
+    let offset = concat.select(2usize, 3usize);
+    let n = pool.extra_word(t, offset - 1usize).ok_or(FlatErr.Unsupported)!.as(usize);
+    return error FlatErr.Unsupported while n + offset != pool.extra_slice(t).len_usize();
+    if not concat {
+        return error FlatErr.TooLarge while n > fuel.*;
+        fuel.* -= n;
+    }
+    for i in 0usize..n {
+        let item = arg(pool, t, i + offset).ok_or(FlatErr.Unsupported)!;
+        if concat {
+            gather(pool, item, ty, out, depth + 1usize, fuel)!;
+        } else {
+            out.push(item);
+        }
+    }
+}
+
+fn elements(pool: *SemanticPool<>, value: TermId, ty: TermId) -> !FlatErr Vec<TermId> {
+    var fuel = flat_wire.MAX_BYTES;
+    var parts = Vec<TermId>.new();
+    gather(pool, value, ty, parts.ref, 0usize, fuel.ref)!;
+    parts
+}
+
+fn encode(writer: *Encoder, value: TermId, depth: usize) -> !FlatErr void {
+    let fc = writer.fc.*;
+    let pool = fc.pool;
+    if pool.tag_of(value) == RawTermTag.val_record {
+        return flat_records.encode_record(writer, value, depth);
+    }
+    let ty = arg(pool, value, 0usize).ok_or(FlatErr.Unsupported)!;
+    if pool.tag_of(ty) matches .nominal or .nominal_nullary {
+        return flat_records.encode_nominal(writer, value, ty, depth);
+    }
+    let kind = sequence(fc, writer.input.*, ty).ok_or(FlatErr.Unsupported)!;
+    let parts = elements(pool, value, ty)!;
+    writer.tag(kind)!;
+    writer.put(parts.len().as(u128), 4usize)!;
+    for i in 0usize..parts.len() {
+        writer.encode(parts.get(i).unwrap(), depth + 1usize)!;
+    }
+}
+
+fn decode(reader: *Decoder, target: TermId, kind: Tag, depth: usize) -> ?TermId {
+    let fc = reader.fc.*;
+    let pool = fc.pool;
+    if kind matches .success or .failure {
+        return flat_records.decode_error(reader, target, kind, depth);
+    }
+    if kind matches .record or .variant {
+        return flat_records.decode_record(reader, target, kind, depth);
+    }
+    let expected = sequence(fc, reader.input.*, target)?;
+    let head = infra_reflect.head(fc, target)?;
+    let role = fc.strings.get(ingest.compiler_symbol(reader.input.*, head)?)?;
+    let count = reader.length()?;
+    var fields = Vec<TermId>.new();
+    var uniform: ?TermId = null;
+    if role == "Tuple" {
+        return null while not (kind matches .product);
+        for i in 2usize..pool.extra_slice(target).len_usize() {
+            let field_types = pool.product_items(arg(pool, target, i)?)! {
+                _ => return null,
+            }
+            fields.extend_from_slice(field_types.as_slice());
+        }
+        return null while fields.len() != count;
+    } else {
+        return null while not (kind matches .product or .list or .bytes);
+        if expected matches .product {
+            let length = arg(pool, target, 3usize)?;
+            return null while pool.tag_of(length) != RawTermTag.val_int
+                or pool.data_of(length).as(usize) != count;
+        }
+        uniform = arg(pool, target, 2usize)?;
+        return null while (kind matches .bytes) and uniform != TermId.ty_u8;
+    }
+    var words = Vec<u32>.new();
+    words.push(target.raw_u32());
+    words.push(u32.MAX);
+    words.push(count.as(u32));
+    for i in 0usize..count {
+        if kind matches .bytes {
+            let byte = pool.alloc_term(RawTermTag.val_int, reader.read(1usize)?.as(u32));
+            words.push(byte.raw_u32());
+        } else {
+            let ty = if uniform is domain? do { domain } else { fields.get(i)? }
+            words.push(reader.decode(ty, depth + 1usize)?.raw_u32());
+        }
+    }
+    pool.intern(RawTermTag.val_nominal, 0u32, words.as_slice())
+}

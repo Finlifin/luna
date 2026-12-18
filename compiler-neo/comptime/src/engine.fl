@@ -44,6 +44,9 @@ pub enum ComptimeErr {
     NonExhaustiveMatch,
     HostFailed,
     InvalidQuote,
+    UnsupportedFlatValue,
+    FlatValueTooDeep,
+    FlatValueTooLarge,
 }
 
 derive Clone, Copy, Eq, Debug for ComptimeErr;
@@ -117,6 +120,9 @@ pub enum HostObserveReq {
     associated_value(TermId),
     check_application { head: DeclId, term: TermId },
     append_product { prefix: TermId, element: TermId },
+    flat_encode(TermId),
+    flat_decode { domain: TermId, bytes: TermId },
+    flat_cache_key { target: SymId, bytes: TermId },
 }
 
 derive Clone, Copy, Eq, Debug for HostObserveReq;
@@ -129,6 +135,7 @@ pub enum HostObserveReply {
     groups(Vec<Vec<ComptimeVal>>),
     bytecode(ComptimeBc<>),
     observed_body { code: ComptimeBc<>, header: Digest128, body: Digest128 },
+    rejected(ComptimeErr),
     failed(DiagCode),
 }
 

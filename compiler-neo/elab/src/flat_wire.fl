@@ -1,0 +1,319 @@
+{-
+    FLV1 is self-contained. Data is encoded little endian, with UTF-8
+    text and length-prefixed collections. Internal symbol and term numbers
+    are used only when reconstructing values in this compilation.
+-}
+use input.UnitInput;
+use luna_base.{Sha256Hasher, SymId}
+use luna_comptime.{ComptimeErr, ComptimeVal, HostObserveReply}
+use luna_fcu.Fcu;
+use luna_pool.{RawTermTag, SemanticPool, TermId}
+use std.prelude.*;
+
+const MAX_DEPTH: usize = 64usize;
+const MAX_BYTES: usize = 67108864usize;
+
+^attrs.layout.base_type(u8)
+^attrs.layout.width(8)
+^attrs.layout.discrete_tag
+enum Tag {
+    unit = 0,
+    boolean = 1,
+    character = 2,
+    signed = 3,
+    unsigned = 4,
+    wide_signed = 5,
+    wide_unsigned = 6,
+    float_bits = 7,
+    text = 8,
+    symbol = 9,
+    bytes = 10,
+    list = 11,
+    product = 12,
+    record = 13,
+    variant = 14,
+    absent = 15,
+    present = 16,
+    success = 17,
+    failure = 18,
+}
+
+enum FlatErr {
+    Unsupported,
+    TooLarge,
+    TooDeep,
+}
+
+fn arg(pool: *SemanticPool<>, t: TermId, i: usize) -> ?TermId {
+    let id = TermId.from_raw(pool.extra_word(t, i)?)?;
+    return null while not pool.contains(id);
+    id
+}
+
+fn bytes_of(pool: *SemanticPool<>, t: TermId) -> ?Vec<u8> {
+    if pool.tag_of(t) == RawTermTag.val_list_concat {
+        let parts = flat_shapes.elements(pool, t, arg(pool, t, 0usize)?)! {
+            _ => return null,
+        }
+        var result = Vec<u8>.new();
+        for i in 0usize..parts.len() {
+            let byte = parts.get(i)?;
+            return null while pool.tag_of(byte) != RawTermTag.val_int or pool.data_of(byte) > 255u32;
+            result.push(pool.data_of(byte).as(u8));
+        }
+        return result;
+    }
+    return null while pool.tag_of(t) != RawTermTag.val_nominal or pool.extra_word(t, 1usize) != u32.MAX;
+    let count = pool.extra_word(t, 2usize)?.as(usize);
+    return null while count > MAX_BYTES or pool.extra_slice(t).len_usize() != count + 3usize;
+    var bytes = Vec<u8>.new();
+    for i in 0usize..count {
+        let byte = arg(pool, t, i + 3usize)?;
+        return null while pool.tag_of(byte) != RawTermTag.val_int or pool.data_of(byte) > 255u32;
+        bytes.push(pool.data_of(byte).as(u8));
+    }
+    bytes
+}
+
+fn key_for(target: str, input: Slice<u8>) -> String<> {
+    var target_hash = Sha256Hasher.new();
+    target_hash.write_str(target);
+    let code = target_hash.finish_256().bytes;
+
+    -- Tier 1 default policy permits no host capabilities.
+    var policy = Sha256Hasher.new();
+    policy.write_str("FLURRY-INVOKE-POLICY-V1:");
+    policy.write_bytes([0u8, 0u8, 0u8, 0u8, 0u8].as_slice());
+    policy.write_bytes(1048576u64.to_le_bytes().as_slice());
+    policy.write_bytes(30000u64.to_le_bytes().as_slice());
+    let defaults = policy.finish_256().bytes;
+
+    var h = Sha256Hasher.new();
+    h.write_str("FLURRY-META-RUNTIME-INVOKE-V1:");
+    h.write_bytes([1u8].as_slice());
+    h.write_bytes(code.as_slice());
+    h.write_bytes(input.len().as(u64).to_le_bytes().as_slice());
+    h.write_bytes(input);
+    h.write_bytes(defaults.as_slice());
+    let digest = h.finish_256().bytes;
+    crypto_hash.to_hex(digest.as_slice())
+}
+
+fn cache_key(fc: *Fcu<>, target: SymId, input: TermId) -> ?HostObserveReply {
+    let bytes = bytes_of(fc.pool, input)?;
+    let key = key_for(fc.strings.get(target)?, bytes.as_slice());
+    let symbol = fc.strings.intern_generated(key.as_str())! {
+        _ => return null,
+    }
+    let result = fc.pool.alloc_term(RawTermTag.val_str, symbol.raw_u32());
+    HostObserveReply.ready(ComptimeVal.from_term_id(result))
+}
+
+struct Encoder {
+    fc: *Fcu<>,
+    input: UnitInput,
+    out: Vec<u8>,
+}
+
+impl Encoder {
+    fn put(*self, word: u128, width: usize) -> !FlatErr void {
+        return error FlatErr.TooLarge while self.out.len() > MAX_BYTES - width;
+        var n = word;
+        for _ in 0usize..width {
+            self.out.push(n'bitvec[0..8].as(u8));
+            n = n.wrapping_shr(8u32);
+        }
+    }
+
+    fn tag(*self, kind: Tag) -> !FlatErr void = self.put(kind'bitvec.as(u128), 1usize);
+
+    fn text(*self, s: str) -> !FlatErr void {
+        self.put(s.len().as(u128), 4usize)!;
+        return error FlatErr.TooLarge while s.len() > MAX_BYTES - self.out.len();
+        for i in 0u64..s.len().as(u64) {
+            self.out.push(s.byte(i).unwrap());
+        }
+    }
+
+    fn encode(*self, value: TermId, depth: usize) -> !FlatErr void {
+        return error FlatErr.TooDeep while depth > MAX_DEPTH;
+        let fc = self.fc.*;
+        let pool = fc.pool;
+        let tag = pool.tag_of(value);
+        let data = pool.data_of(value);
+        tag match {
+            .val_unit => self.tag(.unit),
+            .val_bool => {
+                self.tag(.boolean)!;
+                self.put(data.as(u128), 1usize)
+            },
+            .val_char => {
+                self.tag(.character)!;
+                self.put(data.as(u128), 4usize)
+            },
+            .val_int or .val_int_big => {
+                let n = flat_numbers.read(pool, value).ok_or(FlatErr.Unsupported)!;
+                let narrow = n.magnitude
+                    <= if n.negative { 1u128.wrapping_shl(63u32) } else { i64.MAX.as(u128) }
+                let bits = if n.negative { 0u128.wrapping_sub(n.magnitude) } else { n.magnitude }
+                if narrow {
+                    self.tag(.signed)!;
+                    return self.put(bits, 8usize);
+                }
+                self
+                    .tag(
+                        if not n.negative and bits > i128.MAX.as(u128) {
+                            .wide_unsigned
+                        } else {
+                            .wide_signed
+                        },
+                    )!;
+                self.put(bits, 16usize)
+            },
+            .val_f64 or .val_f32 or .val_f16 or .val_bf16 => {
+                let bits = flat_numbers.float_bits(pool, value).ok_or(FlatErr.Unsupported)!;
+                self.tag(.float_bits)!;
+                self.put(bits.as(u128), 8usize)
+            },
+            .val_str or .val_symbol => {
+                self.tag(if tag == RawTermTag.val_str { .text } else { .symbol })!;
+                let name = SymId.new(data).ok_or(FlatErr.Unsupported)!;
+                self.text(fc.strings.get(name).ok_or(FlatErr.Unsupported)!)
+            },
+            .val_opt_none => self.tag(.absent),
+            .val_opt_some or .val_err_success or .val_err_label => {
+                let kind: Tag = tag match {
+                    .val_opt_some => .present,
+                    .val_err_success => .success,
+                    _ => .failure,
+                }
+                self.tag(kind)!;
+                let offset = (tag == RawTermTag.val_err_label).select(2usize, 1usize);
+                self.encode(arg(pool, value, offset).ok_or(FlatErr.Unsupported)!, depth + 1usize)
+            },
+            .val_nominal or .val_record or .val_list_concat => flat_shapes.encode(self, value, depth),
+            _ => error FlatErr.Unsupported,
+        }
+    }
+}
+
+fn encode(fc: *Fcu<>, input: UnitInput, value: TermId) -> ?HostObserveReply {
+    var writer = Encoder { fc: fc, input: input, out: Vec<u8>.new() }
+    writer.out.extend_from_slice([70u8, 76u8, 86u8, 49u8, 1u8, 0u8].as_slice());
+    writer.encode(value, 0usize)! {
+        FlatErr.Unsupported => return HostObserveReply.rejected(ComptimeErr.UnsupportedFlatValue),
+        FlatErr.TooDeep => return HostObserveReply.rejected(ComptimeErr.FlatValueTooDeep),
+        FlatErr.TooLarge => return HostObserveReply.rejected(ComptimeErr.FlatValueTooLarge),
+    }
+    var items = Vec<ComptimeVal>.new();
+    for i in 0usize..writer.out.len() {
+        items.push(ComptimeVal.from_u64(writer.out.get(i)?.as(u64))?);
+    }
+    HostObserveReply.items(items)
+}
+
+struct Decoder {
+    fc: *Fcu<>,
+    input: UnitInput,
+    bytes: Slice<u8>,
+    at: usize = 0usize,
+}
+
+impl Decoder {
+    fn read(*self, width: usize) -> ?u128 {
+        let bytes = self.bytes.*;
+        return null while width > bytes.len() - self.at.*;
+        var n = 0u128;
+        for i in 0usize..width {
+            n += bytes[self.at.* + i].*.as(u128).wrapping_shl((8usize * i).as(u32));
+        }
+        self.at.* += width;
+        n
+    }
+
+    fn length(*self) -> ?usize {
+        let count = self.read(4usize)?.as(usize);
+        return null while count > self.bytes.*.len() - self.at.*;
+        count
+    }
+
+    fn text(*self) -> ?String<> {
+        let length = self.length()?;
+        let start = self.at.*;
+        self.at.* += length;
+        String<>.from_utf8(self.bytes.*.slice(start, self.at.*)?)! {
+            _ => return null,
+        }
+    }
+
+    fn decode(*self, target: TermId, depth: usize) -> ?TermId {
+        return null while depth > MAX_DEPTH;
+        let kind = Tag.try_from(self.read(1usize)?.as(u8))?;
+        let fc = self.fc.*;
+        let pool = fc.pool;
+        kind match {
+            .unit if target == TermId.ty_void or target == TermId.ty_unit => TermId.val_unit,
+            .boolean
+                if target
+                    == TermId.ty_bool =>
+                self.read(1usize)? match {
+                    0u128 => TermId.val_false,
+                    1u128 => TermId.val_true,
+                    _ => return null,
+                },
+            .character if target == TermId.ty_char => {
+                let scalar = self.read(4usize)?.as(u32);
+                let _ = char.from_u32(scalar)?;
+                pool.alloc_term(RawTermTag.val_char, scalar)
+            },
+            .signed or .unsigned or .wide_signed or .wide_unsigned => {
+                let wide = kind matches .wide_signed or .wide_unsigned;
+                let signed = kind matches .signed or .wide_signed;
+                let raw = self.read(wide.select(16usize, 8usize))?;
+                flat_numbers.integer(fc, target, raw, signed, wide)?
+            },
+            .float_bits => flat_numbers.float_term(pool, target, self.read(8usize)?.as(u64))?,
+            .text or .symbol => {
+                let symbol = kind matches .symbol;
+                return null while target != if symbol { TermId.ty_symbol } else { TermId.ty_str }
+                let text = self.text()?;
+                let id = fc.strings.intern_generated(text.as_str())! {
+                    _ => return null,
+                }
+                pool
+                    .alloc_term(
+                        if symbol { RawTermTag.val_symbol } else { RawTermTag.val_str },
+                        id.raw_u32(),
+                    )
+            },
+            .absent or .present if pool.tag_of(target) == RawTermTag.optional => {
+                if kind matches .absent {
+                    return pool.alloc_term(RawTermTag.val_opt_none, target.raw_u32());
+                }
+                let child = self.decode(TermId.from_raw(pool.data_of(target))?, depth + 1usize)?;
+                pool.intern(RawTermTag.val_opt_some, 0u32, [target.raw_u32(), child.raw_u32()].as_slice())
+            },
+            .record
+            or .variant
+            or .product
+            or .list
+            or .bytes
+            or .success
+            or .failure => flat_shapes.decode(self, target, kind, depth)?,
+            _ => return null,
+        }
+    }
+}
+
+fn decode(fc: *Fcu<>, input: UnitInput, target: TermId, raw: TermId) -> HostObserveReply {
+    let ty = fc.pool.alloc_term(RawTermTag.optional, target.raw_u32());
+    let missing = HostObserveReply.ready(ComptimeVal.null_of(ty));
+    let bytes? = bytes_of(fc.pool, raw) else { return missing; }
+    var reader = Decoder { fc: fc, input: input, bytes: bytes.as_slice() }
+    return missing while reader.read(4usize) != 0x31564c46u128 or reader.read(2usize) != 1u128;
+    let result? = reader.decode(target, 0usize) else { return missing; }
+    return missing while reader.at != bytes.len();
+    let words = [ty.raw_u32(), result.raw_u32()];
+    let some = fc.pool.intern(RawTermTag.val_opt_some, 0u32, words.as_slice());
+    HostObserveReply.ready(ComptimeVal.from_term_id(some))
+}

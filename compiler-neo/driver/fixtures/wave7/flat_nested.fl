@@ -1,0 +1,44 @@
+struct Packet where T {
+    payload: T,
+    checked: bool,
+}
+
+struct Other {
+    payload: i32,
+    checked: bool,
+}
+
+enum Message {
+    empty,
+    content(Packet<i32>),
+}
+
+enum SampleErr {
+    Broken(i32),
+}
+
+pure comptime fn broken() -> !SampleErr i32 {
+    error SampleErr.Broken(42i32)
+}
+
+pure comptime fn examine() -> i32 {
+    let packet = Packet<i32> { payload: 42i32, checked: true }
+    return 1i32 while meta.restore(Other, meta.snapshot(packet)) matches _?;
+    let bytes = meta.snapshot(Message.content(packet));
+    let decoded? = meta.restore(Message, bytes) else { return 2i32; }
+    let value = decoded match {
+        .empty => 0i32,
+        .content(p) => if p.checked { p.payload } else { 0i32 },
+    }
+    return 3i32 while value != packet.payload;
+
+    let result? = meta.restore(!SampleErr i32, meta.snapshot(broken())) else { return 4i32; }
+    result! {
+        SampleErr.Broken(n) => n,
+    }
+}
+
+pub fn main() -> i32 {
+    const answer = examine();
+    answer
+}

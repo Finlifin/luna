@@ -262,6 +262,15 @@ where
 
             HostObserveReply.symbol(id)
         },
+        .flat_encode(value) => {
+            let file? = input else { return failed(); }
+            flat_wire.encode(fc, file, value).unwrap_or(failed())
+        },
+        .flat_decode { domain, bytes } => {
+            let file? = input else { return failed(); }
+            flat_wire.decode(fc, file, domain, bytes)
+        },
+        .flat_cache_key { target, bytes } => flat_wire.cache_key(fc, target, bytes).unwrap_or(failed()),
         .append_product { prefix, element } => {
             let file? = input else { return failed(); }
             let result = reflection_products.append_type(fc, unit, file, prefix, element)! {
@@ -495,6 +504,9 @@ fn failure(err: ComptimeErr) -> str {
         .NonExhaustiveMatch => "non-exhaustive comptime match",
         .HostFailed => "comptime dependency is unavailable",
         .InvalidQuote => "invalid contextual code at comptime",
+        .UnsupportedFlatValue => "value cannot be represented in an FLV1 comptime snapshot",
+        .FlatValueTooDeep => "FLV1 snapshot exceeds the maximum nesting depth of 64",
+        .FlatValueTooLarge => "FLV1 snapshot exceeds the 64 MiB encoding budget",
     }
 }
 

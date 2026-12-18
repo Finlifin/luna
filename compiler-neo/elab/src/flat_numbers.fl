@@ -1,0 +1,108 @@
+use apfloat.{APFloat, BFLOAT16, BINARY16, BINARY32, BINARY64, Format}
+use luna_fcu.Fcu;
+use luna_pool.{RawTermTag, SemanticPool, TermId}
+use num_big.BigInt;
+use std.prelude.*;
+
+struct Number {
+    magnitude: u128,
+    negative: bool,
+}
+
+fn read(pool: *SemanticPool<>, value: TermId) -> ?Number {
+    if pool.tag_of(value) == RawTermTag.val_int {
+        let n = pool.data_of(value)'bitvec.as(i32).as(i128);
+        return Number { magnitude: n.unsigned_abs(), negative: n < 0i128 }
+    }
+    let bits = pool.extra_word(value, 0usize)?;
+    let width = bits'bitvec[0..31].as(usize);
+    return null while width > 4usize;
+    var raw = 0u128;
+    for i in 0usize..width {
+        raw += pool.extra_word(value, i + 1usize)?.as(u128).wrapping_shl(i.as(u32) * 32u32);
+    }
+    let negative = bits >= 0x80000000u32;
+    return null while negative and raw > 1u128.wrapping_shl(127u32);
+    Number { magnitude: raw, negative: negative }
+}
+
+fn fits(fc: *Fcu<>, domain: TermId, mag: u128, neg: bool) -> bool {
+    return true while domain == TermId.ty_integer;
+    var signed = domain == TermId.ty_isize;
+    var width = 0u32;
+    if signed or domain == TermId.ty_usize {
+        let size? = infra_reflect.layout(fc, domain, 0u32, u32.MAX) else { return false; }
+        width = size.as(u32) * 8u32;
+    } else {
+        let shape? = fc.pool.integer_shape(domain) else { return false; }
+        width = shape.width.as(u32);
+        signed = shape.signed;
+    }
+    return false while (neg and not signed) or width == 0u32;
+    let bits = width - signed.select(1u32, 0u32);
+    return true while bits >= 128u32;
+    let bound = 1u128.wrapping_shl(bits);
+    if neg { mag <= bound } else { mag < bound }
+}
+
+fn integer(fc: *Fcu<>, domain: TermId, raw: u128, signed: bool, wide: bool) -> ?TermId {
+    let negative = signed and raw >= 1u128.wrapping_shl(wide.select(127u32, 63u32));
+    var mag = raw;
+    if negative {
+        mag = if wide { 0u128.wrapping_sub(raw) } else { 1u128.wrapping_shl(64u32) - raw }
+    }
+    return null while not fits(fc, domain, mag, negative);
+    if mag <= negative.select(2147483648u128, 2147483647u128) {
+        return fc.pool.alloc_term(RawTermTag.val_int, raw'bitvec[0..32].as(u32));
+    }
+    var words = Vec<u32>.new();
+    words.push(0u32);
+    while mag != 0u128 {
+        words.push(mag'bitvec[0..32].as(u32));
+        mag = mag.wrapping_shr(32u32);
+    }
+    words[0usize].* = negative.select(0x80000000u32, 0u32) + (words.len() - 1usize).as(u32);
+    fc.pool.intern(RawTermTag.val_int_big, 0u32, words.as_slice())
+}
+
+fn convert(raw: u64, src: Format, dst: Format) -> ?u64 {
+    let input = BigInt<>.from_u64(raw)! {
+        _ => return null,
+    }
+    let x = APFloat<>.from_bits(src, input.ref)! {
+        _ => return null,
+    }
+    let y = x.convert(dst)! {
+        _ => return null,
+    }
+    let bits = y.to_bits();
+    (bits.magnitude_word(1usize)'bitvec ++ bits.magnitude_word(0usize)'bitvec).as(u64)
+}
+
+fn float_bits(pool: *SemanticPool<>, value: TermId) -> ?u64 {
+    let raw = pool.data_of(value).as(u64);
+    pool.tag_of(value) match {
+        .val_f16 => convert(raw, BINARY16, BINARY64),
+        .val_bf16 => convert(raw, BFLOAT16, BINARY64),
+        .val_f32 => convert(raw, BINARY32, BINARY64),
+        .val_f64 => {
+            let lo = pool.extra_word(value, 0usize)?;
+            let hi = pool.extra_word(value, 1usize)?;
+            (hi'bitvec ++ lo'bitvec).as(u64)
+        },
+        _ => null,
+    }
+}
+
+fn float_term(pool: *SemanticPool<>, target: TermId, bits: u64) -> ?TermId {
+    target match {
+        .ty_f64 => {
+            let words = [bits'bitvec[0..32].as(u32), bits'bitvec[32..64].as(u32)];
+            pool.intern(RawTermTag.val_f64, 0u32, words.as_slice())
+        },
+        .ty_f32 => pool.alloc_term(RawTermTag.val_f32, convert(bits, BINARY64, BINARY32)?.as(u32)),
+        .ty_f16 => pool.alloc_term(RawTermTag.val_f16, convert(bits, BINARY64, BINARY16)?.as(u32)),
+        .ty_bf16 => pool.alloc_term(RawTermTag.val_bf16, convert(bits, BINARY64, BFLOAT16)?.as(u32)),
+        _ => null,
+    }
+}

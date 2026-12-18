@@ -171,6 +171,32 @@ impl:target_ops Vm {
         self.arena.aggregate(ArenaObjKind.OPTIONAL, ty, u32.MAX, [item].as_slice())
     }
 
+    -- Only immutable terms cross this boundary. Code, live references
+    -- and VM object handles cannot be serialized as process-local words.
+    fn flat_snapshot(
+        *self,
+        op: IntrinsicOperation,
+        ty: TermId,
+        args: Slice<ComptimeVal>,
+    ) -> #comptime_host_observe !ComptimeErr ComptimeVal {
+        let pool = self.pool.*;
+        let payload = args[args.len() - 1usize].*;
+        let term = self.arena.freeze_to_term(pool, payload, TermId.ty_any)!;
+        if op == .flat_encode {
+            return self.observed(.flat_encode(term), ty)#;
+        }
+        if op == .flat_cache_key {
+            return error ComptimeErr.InvalidBody while ty != TermId.ty_str;
+            let target = self.name_id(args[0usize].*, false)!;
+            return self.observed(.flat_cache_key { target: target, bytes: term }, ty)#;
+        }
+        let domain = args[0usize].*.as_term_id().ok_or(ComptimeErr.InvalidValue)!;
+        return error ComptimeErr.InvalidBody while pool.tag_of(ty) != RawTermTag.optional
+            or pool.data_of(ty) != domain.raw_u32();
+        let value = self.observed(.flat_decode { domain: domain, bytes: term }, ty)#!;
+        self.unpack(value, ty)
+    }
+
     fn intrinsic(
         *self,
         f: Frame,
@@ -196,6 +222,12 @@ impl:target_ops Vm {
             return error ComptimeErr.InvalidBody while tail.len() != op.arity();
 
             let args = self.arguments(f, tail)!;
+            if op matches .flat_encode or .flat_decode or .flat_cache_key {
+                -- Ordinary comptime parameters can determine the optional payload
+                -- even when this frame has no generic instance.
+                let ty = self.resolve_operand(f, i.ty, 0u32)#!;
+                return self.flat_snapshot(op, ty, args.as_slice())#;
+            }
             return self.session_op(op, i.ty, args.as_slice())#;
         }
 

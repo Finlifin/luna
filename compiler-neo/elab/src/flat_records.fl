@@ -1,0 +1,173 @@
+use flat_wire.{Decoder, Encoder, FlatErr, Tag, arg}
+use input.UnitInput;
+use luna_base.SymId;
+use luna_comptime.ComptimeVal;
+use luna_fcu.Fcu;
+use luna_pool.{RawTermTag, TermId}
+use std.prelude.*;
+
+-- Wire identities must survive a different declaration registration order.
+-- Neither a local type without a path nor a process-local handle qualifies.
+fn path(fc: *Fcu<>, input: UnitInput, ty: TermId, variant: bool) -> ?String<> {
+    let head = infra_reflect.head(fc, ty)?;
+    let file = input.for_decl(head)?;
+    let owner = file.owner(head)?;
+    return null while owner.lexical_parent.is_some();
+    if variant {
+        return null while owner.item_tag != .enum_def;
+    } else {
+        return null while owner.item_tag != .struct_def;
+    }
+    let prefix = fc.strings.get(file.module_name?)?;
+    let name = fc.strings.get(owner.name)?;
+    return null while prefix.is_empty() or name.is_empty();
+    std.fmt.format("{}.{}", prefix, name)
+}
+
+fn encode_record(writer: *Encoder, value: TermId, depth: usize) -> !FlatErr void {
+    let fc = writer.fc.*;
+    let pool = fc.pool;
+    let n = pool.extra_word(value, 0usize).ok_or(FlatErr.Unsupported)!.as(usize);
+
+    -- Reflection objects have an additional type column, unlike records.
+    return error FlatErr.Unsupported while pool.extra_slice(value).len_usize() != 1usize + n * 2usize;
+    writer.tag(.record)!;
+    writer.text("")!;
+    writer.put(n.as(u128), 4usize)!;
+    for i in 0usize..n {
+        let word = pool.extra_word(value, 1usize + 2usize * i).ok_or(FlatErr.Unsupported)!;
+        let name = fc.strings.get(SymId.new(word).ok_or(FlatErr.Unsupported)!).ok_or(FlatErr.Unsupported)!;
+        writer.text(name)!;
+        writer.encode(arg(pool, value, 2usize + 2usize * i).ok_or(FlatErr.Unsupported)!, depth + 1usize)!;
+    }
+}
+
+fn encode_nominal(writer: *Encoder, value: TermId, ty: TermId, depth: usize) -> !FlatErr void {
+    let fc = writer.fc.*;
+    let pool = fc.pool;
+    let tag = pool.extra_word(value, 1usize).ok_or(FlatErr.Unsupported)!;
+    let count = pool.extra_word(value, 2usize).ok_or(FlatErr.Unsupported)!.as(usize);
+    return error FlatErr.Unsupported while count + 3usize != pool.extra_slice(value).len_usize();
+    let variant = tag != u32.MAX;
+    let name = path(fc, writer.input.*, ty, variant).ok_or(FlatErr.Unsupported)!;
+    writer.tag(if variant { .variant } else { .record })!;
+    writer.text(name.as_str())!;
+    if variant {
+        writer.text(std.fmt.format("#{}", tag).as_str())!;
+    }
+    writer.put(count.as(u128), 4usize)!;
+    for i in 0usize..count {
+        if not variant {
+            writer.text(std.fmt.format("_{}", i).as_str())!;
+        }
+        writer.encode(arg(pool, value, i + 3usize).ok_or(FlatErr.Unsupported)!, depth + 1usize)!;
+    }
+}
+
+fn variant_payload(
+    fc: *Fcu<>,
+    input: UnitInput,
+    ty: TermId,
+    index: usize,
+    part: TermId,
+) -> ?Vec<ComptimeVal> {
+    let decl = infra_reflect.head(fc, ty)?;
+    let file = input.for_decl(decl)?;
+    var variants = Vec<luna_hir.HirNodeId>.new();
+    infra_headers.leaves(file, file.owner(decl)?.node, variants.ref, 0u32)! {
+        _ => return null,
+    }
+    infra_reflect.variant_fields(fc, file, variants.get(index)?, part, false)
+}
+
+fn decode_variant(reader: *Decoder, target: TermId, depth: usize, fields: Slice<ComptimeVal>) -> ?TermId {
+    let fc = reader.fc.*;
+    let wire_tag = reader.text()?;
+    for i in 0usize..fields.len() {
+        continue while wire_tag.as_str() != std.fmt.format("#{}", i).as_str();
+        let part = fields[i].*.as_term_id()?;
+        let payload = variant_payload(fc, reader.input.*, target, i, part)?;
+        return null while reader.length()? != payload.len();
+        var words = Vec<u32>.new();
+        words.push(target.raw_u32());
+        words.push(i.as(u32));
+        words.push(payload.len().as(u32));
+        for j in 0usize..payload.len() {
+            let child = reader.decode(payload.get(j)?.as_term_id()?, depth + 1usize)?;
+            words.push(child.raw_u32());
+        }
+        return fc.pool.intern(RawTermTag.val_nominal, 0u32, words.as_slice());
+    }
+    null
+}
+
+fn decode_record(reader: *Decoder, target: TermId, kind: Tag, depth: usize) -> ?TermId {
+    let fc = reader.fc.*;
+    let pool = fc.pool;
+    let shape = pool.tag_of(target);
+    let variant = kind matches .variant;
+    let name = reader.text()?;
+    if shape == RawTermTag.record {
+        return null while variant or not name.is_empty();
+    } else {
+        return null while not (shape matches .nominal or .nominal_nullary);
+        let expected = path(fc, reader.input.*, target, variant)?;
+        return null while expected.as_str() != name.as_str();
+    }
+    let fields = infra_reflect.members(fc, target, false, reader.input.*)?;
+    return decode_variant(reader, target, depth, fields.as_slice()) while variant;
+    let names = infra_reflect.members(fc, target, true, reader.input.*)?;
+    let count = reader.length()?;
+    return null while count != fields.len() or count != names.len();
+    var words = Vec<u32>.new();
+    if shape matches .nominal or .nominal_nullary {
+        words.push(target.raw_u32());
+        words.push(u32.MAX);
+    }
+    words.push(count.as(u32));
+    for i in 0usize..count {
+        let key = reader.text()?;
+        let field = pool.data_of(names.get(i)?.as_term_id()?);
+        let name = fc.strings.get(SymId.new(field)?)?;
+        if shape == RawTermTag.record {
+            return null while key.as_str() != name;
+            words.push(field);
+        } else {
+            return null while key.as_str() != name and key.as_str() != std.fmt.format("_{}", i).as_str();
+        }
+        let child = reader.decode(fields.get(i)?.as_term_id()?, depth + 1usize)?;
+        words.push(child.raw_u32());
+    }
+    let tag = if shape == RawTermTag.record { RawTermTag.val_record } else { RawTermTag.val_nominal }
+    pool.intern(tag, 0u32, words.as_slice())
+}
+
+-- FLV1 carries the declared identity of the error payload. Reject an
+-- absent or ambiguous label, including distinct applications of one head.
+fn decode_error(reader: *Decoder, target: TermId, kind: Tag, depth: usize) -> ?TermId {
+    let fc = reader.fc.*;
+    let pool = fc.pool;
+    return null while pool.tag_of(target) != RawTermTag.error_qualified;
+    if kind matches .success {
+        let value = reader.decode(arg(pool, target, 0usize)?, depth + 1usize)?;
+        let row = [target.raw_u32(), value.raw_u32()];
+        return pool.intern(RawTermTag.val_err_success, 0u32, row.as_slice());
+    }
+    let start = reader.at.*;
+    let payload_kind = Tag.try_from(reader.read(1usize)?.as(u8))?;
+    return null while not (payload_kind matches .record or .variant);
+    let name = reader.text()?;
+    var label: ?TermId = null;
+    for i in 2usize..pool.extra_slice(target).len_usize() {
+        let domain = arg(pool, target, i)?;
+        let id? = path(fc, reader.input.*, domain, payload_kind matches .variant) else { continue; }
+        continue while name.as_str() != id.as_str();
+        return null while label.is_some();
+        label = domain;
+    }
+    reader.at.* = start;
+    let ty = label?;
+    let value = reader.decode(ty, depth + 1usize)?;
+    let row = [target.raw_u32(), ty.raw_u32(), value.raw_u32()];
+    pool.intern(RawTermTag.val_err_label, 0u32, row.as_slice())
+}

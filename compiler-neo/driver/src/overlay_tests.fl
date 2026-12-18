@@ -589,3 +589,23 @@ test code_composition_checks_all_children_before_runtime_selection {
         std.panic.assert_eq(rejected.diagnostics[0usize].code.*.number, luna_base.diag_codes.E2501.number);
     }
 }
+
+test flat_snapshots_reject_type_handles_without_reporting_missing_dependencies {
+    let path = std.fmt.format("/tmp/luna-flat-rejected-{}.fl", std.process.id());
+    let req = SemanticRequest { path: path.as_str(), sysroot: "compiler-neo/driver/fixtures/wave5/sysroot" }
+    var engine = DriverEngine<>.new(SessionOptions.default_options());
+    engine
+        .set_overlay(
+            req.path,
+            "pub fn main() -> i32 { const key = meta.fingerprint(\"type\", meta.snapshot(i32)); "
+            "if key == \"\" { 1i32 } else { 0i32 } }",
+        )
+        .unwrap();
+    let rejected = engine.execute_semantic(.check_cmd, req).unwrap();
+    std.panic.assert_eq(rejected.exit_code, 1i32);
+    let diagnostic = rejected.diagnostics[0usize];
+    std.panic.assert_eq(diagnostic.code.*.number, luna_base.diag_codes.E2501.number);
+    std
+        .panic
+        .assert(diagnostic.message.as_str().contains("cannot be represented in an FLV1 comptime snapshot"));
+}

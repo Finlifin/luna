@@ -19,6 +19,8 @@ pub const PACKAGE = {
         luna_base: { path: "../base" },
         source_map: { path: "../../packages/source_map" },
         apfloat: { path: "../../packages/apfloat" },
+        crypto_hash: { path: "../../packages/crypto_hash" },
+        num_big: { path: "../../packages/num_big" },
         luna_lex: { path: "../lex" },
         luna_syntax: { path: "../syntax" },
         luna_resolve: { path: "../resolve" },

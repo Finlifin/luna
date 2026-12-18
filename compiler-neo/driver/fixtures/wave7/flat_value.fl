@@ -1,0 +1,21 @@
+pure comptime fn examine() -> i32 {
+    let scalar? = meta.restore(char, meta.snapshot('A')) else { return 1i32; }
+    return 2i32 while scalar != 'A';
+    let finite? = meta.restore(f32, meta.snapshot(42.5f32)) else { return 3i32; }
+    return 4i32 while finite != 42.5f32;
+    let big: u64 = 9223372036854775808u64;
+    let wide? = meta.restore(u64, meta.snapshot(big)) else { return 5i32; }
+    return 6i32 while wide != big;
+    let source: ?i32 = null;
+    let absent? = meta.restore(?i32, meta.snapshot(source)) else { return 7i32; }
+    return 8i32 while absent matches _?;
+    let payload = meta.snapshot(42i32);
+    let nested? = meta.restore(meta.Sequence<u8>, meta.snapshot(payload)) else { return 9i32; }
+    let actual? = meta.restore(i32, nested) else { return 10i32; }
+    actual
+}
+
+pub fn main() -> i32 {
+    const value = examine();
+    value
+}

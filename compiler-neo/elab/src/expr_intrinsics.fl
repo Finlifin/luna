@@ -212,6 +212,35 @@ impl:intrinsic_calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
             or not op.permits_meta_call(arity, declaration.modifiers.is_pure);
         var args = Vec<ExprId>.new();
 
+        if op matches .flat_encode or .flat_decode or .flat_cache_key {
+            return error ElabErr.InvalidType while out.has_runtime_env();
+            let first = self.child(n, 1usize)!;
+            let expected: ?TypeRef = op match {
+                .flat_decode => ty(TermId.ty_type),
+                .flat_cache_key => ty(TermId.ty_str),
+                _ => null,
+            }
+            let subject = self.check(first, expected)!;
+            return error ElabErr.InvalidType while self.value_type(subject).has_runtime_env();
+            args.push(subject);
+            if op == .flat_encode {
+                return error ElabErr.TypeMismatch while self.list_element(out) != ty(TermId.ty_u8);
+            } else {
+                let bytes = self.check(self.child(n, 2usize)!, null)!;
+                let domain = self.value_type(bytes);
+                return error ElabErr.TypeMismatch while domain.has_runtime_env()
+                    or self.list_element(domain) != ty(TermId.ty_u8);
+                args.push(bytes);
+                if op == .flat_decode {
+                    return error ElabErr.TypeMismatch while fc.pool.tag_of(out.core) != RawTermTag.optional
+                        or fc.pool.data_of(out.core) != self.type_at(first)!.raw_u32();
+                } else {
+                    return error ElabErr.TypeMismatch while out.core != TermId.ty_str;
+                }
+            }
+            return self.intrinsic_packet(n, owner, 0u32, op, args.as_slice(), out);
+        }
+
         for i in 0usize..arity {
             let domain = op match {
                 .iir_emit_artifact => if i == 0usize { TermId.ty_usize } else { TermId.ty_str },
