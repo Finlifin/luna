@@ -184,7 +184,7 @@ impl Vm {
 
     -- A specialized function is a normal interned VAL_FN. Never edit
     -- the shared declaration bytecode when a caller supplies arguments.
-    fn instance_value(*self, f: Frame, decl: u32, tail: Slice<u32>) -> !ComptimeErr ComptimeVal {
+    fn instance_value(*self, f: Frame, decl: u32, tail: Slice<u32>) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr ComptimeVal {
         let pool = self.pool.*;
         return error ComptimeErr.InvalidBody while DeclId.new(decl).is_none();
         if tail.is_empty() {
@@ -195,7 +195,7 @@ impl Vm {
         words.push(tail.len().as(u32));
         for j in 0usize..tail.len() {
             let term = TermId.from_raw(tail[j].*).ok_or(ComptimeErr.InvalidBody)!;
-            words.push(self.specialize(f, term)!.raw_u32());
+            words.push(self.resolve_operand(f, term, 0u32)#!.raw_u32());
         }
         ComptimeVal.from_term_id(pool.intern(RawTermTag.VAL_FN, 0u32, words.as_slice()))
     }
@@ -223,6 +223,92 @@ impl Vm {
         let actual = pool.subst_term(term, args.as_slice());
         return error ComptimeErr.EscapingReference while actual.has_runtime_env();
         actual.core
+    }
+
+    -- A declaration may mention an ordinary comptime input in a type.
+    -- A frame's first slots are supplied by the function instance. The
+    -- remainder are parameters and immutable locals of this invocation.
+    fn bound_operand(*self, f: Frame, term: TermId) -> !ComptimeErr TermId {
+        let pool = self.pool.*;
+        let (depth, index, sort) = pool.bound_parts(term);
+        return error ComptimeErr.InvalidBody while depth != 0u32 or sort > 1u32;
+        var position = index.as(usize);
+        if f.instance is instance? do {
+            let count = pool.extra_word(instance, 1usize).ok_or(ComptimeErr.InvalidBody)!.as(usize);
+            return self.specialize(f, term) while position < count;
+            position -= count;
+        }
+        let at = f.base + position;
+        let cell = self.slots.cells.get(at).ok_or(ComptimeErr.InvalidBody)!;
+        let value = self.slots.read(at)!;
+        let frozen = self.arena.freeze_to_term(pool, value, cell.ty)!;
+        let expected = if sort == 0u32 { luna_pool.Sort.ty } else { luna_pool.Sort.comptime_val }
+        return error ComptimeErr.InvalidValue while pool.sort(frozen) != expected;
+        frozen
+    }
+
+    -- Force a pure deferred invocation at the use of its dependent type.
+    -- Preserve the head of every normal form, and never open the binder
+    -- of a nested callable when looking up the caller's live arguments.
+    fn resolve_operand(*self, f: Frame, term: TermId, depth: u32) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr TermId {
+        let pool = self.pool.*;
+        return error ComptimeErr.InvalidBody while not pool.contains(term);
+        return error ComptimeErr.CallDepthExceeded while depth >= 128u32;
+        let tag = pool.tag_of(term);
+        return term while tag == RawTermTag.PRIMITIVE;
+        self.tick()!;
+        return self.bound_operand(f, term) while tag == RawTermTag.BOUND or tag == RawTermTag.BOUND_LARGE;
+        return self.specialize(f, term) while tag == RawTermTag.FUNCTION;
+        if luna_pool.data_is_term(tag) {
+            let inner = TermId.from_raw(pool.data_of(term)).ok_or(ComptimeErr.InvalidBody)!;
+            let closed = self.resolve_operand(f, inner, depth + 1u32)#!;
+            return term while closed == inner;
+            return pool.alloc_term(tag, closed.raw_u32());
+        }
+        let count = pool.extra_slice(term).len_usize();
+        return term while count == 0usize;
+        var words = Vec<u32>.new();
+        var changed = false;
+        for i in 0usize..count {
+            let raw = pool.extra_word(term, i).ok_or(ComptimeErr.InvalidBody)!;
+            if pool.extra_is_term(term, i) {
+                let child = TermId.from_raw(raw).ok_or(ComptimeErr.InvalidBody)!;
+                let closed = self.resolve_operand(f, child, depth + 1u32)#!;
+                changed = changed or child != closed;
+                words.push(closed.raw_u32());
+            } else {
+                words.push(raw);
+            }
+        }
+        if tag != RawTermTag.COMPTIME_CALL {
+            return term while not changed;
+            return pool.intern(tag, 0u32, words.as_slice());
+        }
+        return error ComptimeErr.InvalidBody while count < 4usize;
+        let decl = DeclId.new(words.get(0usize).unwrap()).ok_or(ComptimeErr.InvalidBody)!;
+        let domain = TermId.from_raw(words.get(1usize).unwrap()).ok_or(ComptimeErr.InvalidBody)!;
+        let params = words.get(2usize).unwrap().as(usize);
+        let args = words.get(3usize).unwrap().as(usize);
+        return error ComptimeErr.InvalidBody while count != 4usize + params + args;
+        var instance: ?TermId = null;
+        if params > 0usize {
+            var bindings = Vec<u32>.new();
+            bindings.push(decl.raw_u32());
+            bindings.push(params.as(u32));
+            for i in 0usize..params {
+                bindings.push(words.get(4usize + i).unwrap());
+            }
+            instance = pool.intern(RawTermTag.VAL_FN, 0u32, bindings.as_slice());
+        }
+        var values = Vec<ComptimeVal>.new();
+        for i in 0usize..args {
+            let item = TermId.from_raw(words.get(4usize + params + i).unwrap()).ok_or(ComptimeErr.InvalidBody)!;
+            values.push(ComptimeVal.from_term_id(item));
+        }
+        let value = self.external(decl, values.as_slice(), .instance = instance)#!;
+        let answer = self.arena.freeze_to_term(pool, value, domain)!;
+        return error ComptimeErr.InvalidValue while domain == TermId.TY_TYPE and pool.sort(answer) != .ty;
+        answer
     }
 
     fn callable(*self, f: Frame, inst: Inst) -> !ComptimeErr DeclId {
@@ -294,10 +380,12 @@ impl Vm {
 
     fn apply(*self, f: Frame, inst: Inst, tail: Slice<u32>) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr void {
         var step = inst;
-        if f.instance.is_some() {
-            step.ty = self.specialize(f, inst.ty)!;
+        return error ComptimeErr.InvalidBody while not self.pool.*.contains(inst.ty);
+        let tag = self.pool.*.tag_of(inst.ty);
+        if f.instance.is_some() or tag == RawTermTag.COMPTIME_CALL {
+            step.ty = self.resolve_operand(f, inst.ty, 0u32)#!;
             if inst.op == RawOp.TYPE_VALUE.raw or inst.op == RawOp.COMPTIME_VALUE.raw {
-                step.x = self.specialize(f, TermId.from_raw(inst.x).ok_or(ComptimeErr.InvalidBody)!)!.raw_u32();
+                step.x = self.resolve_operand(f, TermId.from_raw(inst.x).ok_or(ComptimeErr.InvalidBody)!, 0u32)#!.raw_u32();
             }
             if inst.op == RawOp.INTRINSIC.raw and not tail.is_empty() {
                 step.y = self.specialize(f, TermId.from_raw(inst.y).ok_or(ComptimeErr.InvalidBody)!)!.raw_u32();
@@ -360,7 +448,7 @@ impl Vm {
                 ComptimeVal.UNIT
             },
             13u8 => self.slots.read(f.base + x.as(usize)),
-            57u8 => self.instance_value(f, x, tail),
+            57u8 => self.instance_value(f, x, tail)#,
             14u8 or 58u8 or 60u8 or 61u8 => self.arena.allocate(ArenaObjKind.FUNCTION, i.ty, x, 0usize, 0usize),
             19u8 => ComptimeVal.null_of(i.ty),
             28u8 or 30u8 => {
@@ -402,7 +490,8 @@ impl Vm {
             },
             20u8 => self.error_result(f, i, tail),
             233u8 or 234u8 => self.error_test(f, i),
-            18u8 or 31u8 or 45u8..=55u8 or 127u8..=129u8 or 158u8..=160u8 => self.collection(f, i, tail),
+            49u8 or 50u8 => self.packet(f, i, tail)#,
+            18u8 or 31u8 or 45u8..=48u8 or 51u8..=55u8 or 127u8..=129u8 or 158u8..=160u8 => self.collection(f, i, tail),
             112u8 or 115u8 or 116u8 => self.application(f, i, tail)#,
             118u8..=126u8 or 130u8..=132u8 or 134u8 or 137u8 or 169u8 => self.reflect(f, i, tail)#,
             140u8 or 141u8 => self.diagnostic(f, i, tail)#,

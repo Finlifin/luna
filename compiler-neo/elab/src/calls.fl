@@ -24,6 +24,7 @@ struct Argument {
     via_protocol: bool = false,
     c_argument: bool = false,
     value: ?ExprId = null,
+    semantic: ?TermId = null,
 }
 
 derive Clone, Copy for Argument;
@@ -165,10 +166,11 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 return fc.pool.try_bound(level - 1u32, index, sort).unwrap();
             }
             if positions is bindings? do {
-                return t while level != depth or sort != 0u32 or index.as(usize) < first;
+                return t while level != depth or sort > 1u32 or index.as(usize) < first;
                 let pos = index.as(usize) - first;
                 return t while pos >= bindings.len();
                 let bound? = bindings[pos].* else { return error ElabErr.UnresolvedMandatoryObligation; }
+                return error ElabErr.TypeMismatch while fc.pool.sort(bound) == .ty != (sort == 0u32);
                 return fc.pool.try_lift_under_binders(bound, depth + (first > 0usize).select(1u32, 0u32))! {
                     _ => return error ElabErr.BudgetExhausted,
                 }
@@ -198,10 +200,32 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         fc.pool.intern(tag, 0u32, words.as_slice())
     }
 
-    -- Type-valued parameters share the binder with the where clause.
-    -- Index them in declaration order even for a named or method call.
-    -- Ordinary values consume a comptime position but cannot stand in
-    -- for a type. The call packet retains the original evaluation order.
+    -- A signature can depend on ordinary comptime values as well as
+    -- types. Only reify values actually mentioned by a dependent term.
+    -- Evaluation remains in the original call packet.
+    fn value_positions(*self, t: TermId, first: usize, depth: u32, used: *Vec<bool>) -> !ElabErr void {
+        self.unit.*.budgets.spend(1u64)!;
+        let tag = fc.pool.tag_of(t);
+        if tag == RawTermTag.BOUND or tag == RawTermTag.BOUND_LARGE {
+            let (level, index, sort) = fc.pool.bound_parts(t);
+            return while sort != 1u32 or level != depth or index.as(usize) < first;
+            let at = index.as(usize) - first;
+            if at < used.len() {
+                used.set(at, true);
+            }
+            return;
+        }
+        if data_is_term(tag) {
+            return self.value_positions(TermId.from_raw(fc.pool.data_of(t)).unwrap(), first, depth, used);
+        }
+        let next = depth + (tag == RawTermTag.FUNCTION).select(1u32, 0u32);
+        for i in 0usize..fc.pool.extra_slice(t).len_usize() {
+            continue while not fc.pool.extra_is_term(t, i);
+            let child = TermId.from_raw(fc.pool.extra_word(t, i).unwrap()).unwrap();
+            self.value_positions(child, first, next, used)!;
+        }
+    }
+
     fn positional_signature(*self, sig: TermId, source: UnitInput, args: Slice<Argument>, params: Slice<HirNodeId>, first: usize) -> !ElabErr TermId {
         let decl = source.default_owner;
         let owner = if decl is target? do { source.owner(target) } else { null }
@@ -213,6 +237,16 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         var positions = Vec<?TermId>.new();
         var any = false;
         let count = fc.pool.extra_word(sig, 1usize).ok_or(ElabErr.InvalidCall)!.as(usize);
+        var values = Vec<bool>.new();
+        for _ in 0usize..count {
+            values.push(false);
+        }
+        if declared {
+            self.value_positions(self.signature_term(sig, 0usize)!, first, 0u32, values.ref)!;
+            for i in 0usize..count {
+                self.value_positions(self.signature_term(sig, 2usize + i)!, first, 0u32, values.ref)!;
+            }
+        }
 
         -- First-class functions and annotated operation constants carry
         -- their parameter domains in the signature, without HIR formals.
@@ -223,7 +257,8 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 continue while not owner.unwrap().modifiers.is_comptime and not has(p.flags, 3u16);
             }
             var actual: ?TermId = null;
-            if self.signature_term(sig, 2usize + i)! == TermId.TY_TYPE {
+            let is_type = self.signature_term(sig, 2usize + i)! == TermId.TY_TYPE;
+            if is_type or values.get(positions.len()).unwrap_or(false) {
                 any = true;
                 for j in 0usize..args.len() {
                     let a = args[j].*;
@@ -236,8 +271,9 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                     let t = resolved! {
                         _ => break,
                     }
-                    break while fc.pool.sort(t) != .ty;
+                    break while fc.pool.sort(t) != (if is_type { luna_pool.Sort.ty } else { luna_pool.Sort.comptime_val });
                     actual = t;
+                    args[j].semantic.* = t;
                     break;
                 }
             }
@@ -722,4 +758,21 @@ test nullary_members_keep_the_callers_rigid_type_arguments {
     let inherent = "struct Cell where T {} impl Cell<T> where T { fn new() -> Cell<T> { Cell<T> {} } } fn run() -> Cell<T> where T { Cell<T>.new() }";
     let made = expr_tests.program(inherent, code.ref).unwrap();
     std.panic.assert(expr_tests.contains(made.ref, RawOp.CALL_SIMPLE));
+}
+
+test dependent_results_substitute_value_positions_and_keep_their_identity {
+    var code = 0u16;
+    let pass =
+        "pure comptime fn Family(S:Type, k:Symbol) -> Type { S } pure comptime fn read(v:S,k:Symbol) -> Family(S,k) where S; pure comptime fn relay(v:T, key:Symbol) -> Family(T,key) where T { read(v,key) }";
+    let _ = expr_tests.program(pass, code.ref)! {
+        err => std.panic.panic("could not forward the value binder {} {}", err'tag_name, code),
+    }
+    let fail =
+        "pure comptime fn Family(S:Type, k:Symbol) -> Type { S } pure comptime fn read(v:S,k:Symbol) -> Family(S,k) where S; pure comptime fn relay(v:T, key:Symbol, other:Symbol) -> Family(T,key) where T { read(v,other) }";
+    std.panic.assert(expr_tests.program(fail, code.ref).is_err());
+    let local =
+        "pure comptime fn Family(S:Type, k:Symbol) -> Type { S } pure comptime fn read(v:S,k:Symbol) -> Family(S,k) where S; pure comptime fn relay(v:T) where T { const key:Symbol = .name; let x = read(v,key); }";
+    let _ = expr_tests.program(local, code.ref)! {
+        err => std.panic.panic("could not reify local binder {} {}", err'tag_name, code),
+    }
 }

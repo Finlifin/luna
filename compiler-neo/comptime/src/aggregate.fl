@@ -16,9 +16,6 @@ impl:aggregate Vm {
 
     fn collection(*self, f: Frame, i: Inst, tail: Slice<u32>) -> !ComptimeErr ComptimeVal {
         let op = i.op;
-        if op == 49u8 or op == 50u8 {
-            return self.packet(f, i, tail);
-        }
         if op == 55u8 {
             let found = self.named(self.get(f, i.x)!, i.y)!;
             let field? = found else { return error ComptimeErr.IndexOutOfBounds; }

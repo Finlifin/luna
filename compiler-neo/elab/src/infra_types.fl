@@ -101,6 +101,7 @@ impl:types Binder {
             }
         }
         ty match {
+            .resolved_local => self.local_term(node.name.ok_or(ElabErr.InvalidType)!),
             .path or .resolved_def or .resolved_clause_param or .resolved_param or .projection or .symbol => {
                 let name? = node.name else { return error ElabErr.InvalidType; }
                 if ty matches .resolved_param or .path or .resolved_clause_param {

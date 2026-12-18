@@ -405,6 +405,10 @@ fn append_formals(b: *Binder, body: *luna_body_ir.BodyIr<>, args: Slice<calls.Ar
         if sort == 0u32 and param.name.is_some() {
             for j in 0usize..args.len() {
                 continue while args[j].index.* != slot;
+                if args[j].semantic.* is term? do {
+                    actual = TypeRef.pure_core(term);
+                    break;
+                }
                 let value = args[j].value.*.ok_or(ElabErr.InvalidCall)!;
                 let view = luna_body_ir.BodyExprView<.body = body> { id: value }
                 view match {

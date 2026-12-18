@@ -84,6 +84,37 @@ impl:rows Binder {
         }
     }
 
+    -- A comptime frame starts with its where arguments. Its parameter
+    -- locals follow in declaration order, then immutable local snapshots.
+    -- Use the body's physical slot, never a name or a VM storage address.
+    fn local_term(*self, name: SymId) -> !ElabErr TermId {
+        let owner = self.owner.*;
+        return error ElabErr.InvalidType while not owner.modifiers.is_comptime and owner.item_tag != .const_def;
+        let unit = self.evidence.*.ok_or(ElabErr.InvalidType)!;
+        return error ElabErr.InvalidType while unit.owner.* != self.decl.*;
+        var pos = unit.slots.len();
+        while pos > 0usize {
+            pos -= 1usize;
+            let idx = unit.slots.get(pos).unwrap();
+            let local = unit.body.body.locals_slice()[idx.index()].*;
+            continue while local.name != name;
+            return error ElabErr.InvalidType while local.is_mutable or local.ty.has_runtime_env();
+            var slot = idx.raw_u32();
+            let hir = self.input.hir.*;
+            for i in 0usize..hir.node(owner.node).unwrap().children.len_usize() {
+                let param = hir.node(self.child(owner.node, i)!).unwrap();
+                if (param.element matches .clause(.clause_parameter)) and not has(param.flags, 1u16) {
+                    slot += 1u32;
+                }
+            }
+            let sort = (local.ty.core == TermId.TY_TYPE).select(0u32, 1u32);
+            return self.fc.*.pool.try_bound(self.frames.*, slot, sort)! {
+                _ => return error ElabErr.BudgetExhausted,
+            }
+        }
+        error ElabErr.UnknownName
+    }
+
     -- Where-binders precede explicit compile-time formals. Their numbers
     -- must remain stable even if a runtime parameter is inserted.
     fn formal(*self, name: SymId) -> !ElabErr TermId {

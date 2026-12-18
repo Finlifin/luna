@@ -193,11 +193,21 @@ fn query(pt: *PerThread<fc>, op: u8, selector: u32, t: TermId, key: u32, variant
         return failed() while b.is_none();
         return HostObserveReply.ready(ComptimeVal.from_bool(b.unwrap()));
     }
-    if op == RawOp.TYPE_HAS_FIELD.raw or op == RawOp.TYPE_FIELD_TYPE.raw or op == RawOp.STRUCT_FIELD_TYPE.raw or op == RawOp.FIELD_OFFSET_OF.raw {
+    if
+        op == RawOp.TYPE_HAS_FIELD.raw
+            or op == RawOp.TYPE_FIELD_TYPE.raw
+            or op == RawOp.STRUCT_FIELD_TYPE.raw
+            or op == RawOp.FIELD_OFFSET_OF.raw
+            or op == RawOp.FIELD_VALUE.raw
+    {
         let names? = members(fc, t, true, input) else { return failed(); }
         for i in 0usize..names.len() {
             let sym = names.get(i).unwrap().as_term_id().unwrap();
             continue while fc.pool.data_of(sym) != key;
+            if op == RawOp.FIELD_VALUE.raw {
+                let value? = ComptimeVal.from_u64(i.as(u64), .size = true) else { return failed(); }
+                return HostObserveReply.ready(value);
+            }
             if op == RawOp.FIELD_OFFSET_OF.raw {
                 let offset? = layout(fc, t, 4u32, i.as(u32)) else { return failed(); }
                 let value? = ComptimeVal.from_u64(offset, .size = true) else { return failed(); }
@@ -263,4 +273,39 @@ fn query(pt: *PerThread<fc>, op: u8, selector: u32, t: TermId, key: u32, variant
         },
         _ => failed(),
     }
+}
+
+test local_symbol_arguments_force_dependent_field_results_in_the_current_frame {
+    var fc = Fcu<>.new(luna_base.TargetSpec.host_x86_64_linux());
+    let file =
+        expr_tests
+            .frontend(
+                "struct Data { flag:bool, code:u32, } pure comptime fn Field(S:Type,k:Symbol) -> Type { .struct_field_type'builtin(S,k) } pure comptime fn read(v:S,k:Symbol) -> Field(S,k) where S { .field_value'builtin(v,k) } pure comptime fn inspect(v:S) -> Object where S { const a:Symbol = .code; const b:Symbol = .flag; let x = read(v,a); let y = read(v,b); { left:x, right:y } } const result = inspect(Data {flag:true,code:19u32});",
+                fc.ref.strings,
+            );
+    var input = UnitInput.new(file.ref, ingest.ingest_file(fc.ref, file.ref)).unwrap();
+    input.builtin_root = file.module;
+    literals.prepare_literals(fc.ref, input);
+    var pt = PerThread<fc.ref>.new(0u8);
+    infra_tests.register(input, pt.ref);
+    let functions = ["Field", "read", "inspect"];
+    for i in 0usize..functions.len() {
+        let id = infra_tests.find(fc.ref, input, functions[i].*);
+        let body = freeze.elaborate_and_publish_body(pt.ref, input, id)# {
+            luna_base.emit_diag(d) => std.panic.panic("dependent field body {} {}", i, d.code.number),
+        }
+        body.unwrap();
+    }
+    let target = infra_tests.find(fc.ref, input, "result");
+    let evaluated = infra_eval.elaborate_const_val(pt.ref, input, target)# {
+        luna_base.emit_diag(d) => std.panic.panic("dependent field call {} {}", d.code.number, d.message.as_str()),
+    }
+    let pool = fc.ref.pool;
+    let value = evaluated.unwrap();
+    std.panic.assert_eq(pool.tag_of(value), RawTermTag.VAL_RECORD);
+    let left = TermId.from_raw(pool.extra_word(value, 2usize).unwrap()).unwrap();
+    std.panic.assert_eq(pool.data_of(left), 19u32);
+    std.panic.assert_eq(pool.extra_word(value, 4usize), TermId.VAL_TRUE.raw_u32());
+    std.panic.assert_eq(pool.extra_word(value, 5usize), TermId.TY_U32.raw_u32());
+    std.panic.assert_eq(pool.extra_word(value, 6usize), TermId.TY_BOOL.raw_u32());
 }

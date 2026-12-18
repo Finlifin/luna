@@ -42,7 +42,7 @@ impl:reflection Vm {
         null
     }
 
-    fn packet(*self, f: Frame, i: Inst, tail: Slice<u32>) -> !ComptimeErr ComptimeVal {
+    fn packet(*self, f: Frame, i: Inst, tail: Slice<u32>) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr ComptimeVal {
         let n = i.x.as(usize);
         let anon = i.op == 49u8;
         return error ComptimeErr.InvalidBody while tail.len() != (if anon { n } else { n * 3usize });
@@ -56,7 +56,8 @@ impl:reflection Vm {
             let reg = if anon { tail[j].* } else { tail[j * 3usize + 1usize].* }
             if not anon {
                 let domain = TermId.from_raw(tail[j * 3usize + 2usize].*).ok_or(ComptimeErr.InvalidBody)!;
-                self.arena.data[row.words + n + j].* = self.specialize(f, domain)!.raw_u32();
+                let closed = self.resolve_operand(f, domain, 0u32)#!;
+                self.arena.data[row.words + n + j].* = closed.raw_u32();
             }
             let value = self.get(f, reg)!;
             self.arena.data[row.words + j].* = field;
@@ -132,6 +133,17 @@ impl:reflection Vm {
                 self.arena.replace(values, j, field)!;
             }
             return values;
+        }
+        if i.op == luna_body_ir.RawOp.FIELD_VALUE.raw {
+            let object = self.object(mut_input)!;
+            let row = self.arena.row(object)!;
+            if row.kind == ArenaObjKind.STRUCT {
+                let req = HostObserveReq.reflect { op: i.op, selector: 0u32, subject: row.ty, key: key, variant: u32.MAX }
+                let ordinal = self.observed(req, TermId.TY_USIZE)#!;
+                let pos = self.index_of(ordinal)!.as(usize);
+                return error ComptimeErr.IndexOutOfBounds while pos >= row.count;
+                return self.unpack(self.arena.field(object, pos)!, i.ty);
+            }
         }
         if i.op == 134u8 or input.as_abstract_param().is_some() {
             let found = self.named(mut_input, key)!;
