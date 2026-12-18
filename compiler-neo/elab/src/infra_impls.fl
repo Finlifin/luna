@@ -151,6 +151,10 @@ fn associated_value(b: *Binder, decl: DeclId, body: HirNodeId) -> !ElabErr TermI
     for i in 0usize..h.node(owner).unwrap().children.len_usize() {
         let clause = h.node(b.child(owner, i)!).unwrap();
         continue while not (clause.element matches .clause(.clause_parameter));
+
+        -- Quote parameters live in the receiver runtime substitution. They
+        -- neither allocate comptime argument slots nor shift bound indices.
+        continue while has(clause.flags, 1u16);
         let name = clause.name.ok_or(ElabErr.InvalidDeclaration)!;
         let argument = b.binding(name)!.ok_or(ElabErr.InvalidDeclaration)!;
         return error ElabErr.InvalidDeclaration while fc.pool.sort(argument) == .runtime_val;
@@ -233,6 +237,7 @@ where
             and kill(fc.pool.bindings_view(), builder, .heap, .external)
             and system(),
 {
+    var first: ?ElabErr = null;
     for i in 0usize..input.range.len_usize() {
         let owner = input.hir.owners_slice()[i].*;
         continue while not (owner.item_tag matches .impl_def or .impl_trait_def);
@@ -255,12 +260,20 @@ where
                 } else {
                     diagnostic(input, owner.node, 5201u16, "invalid implementation head or constraint")#;
                 }
-                return error err;
+                if first.is_none() {
+                    first = err;
+                }
+                continue;
             },
         }
         if not builder.add_for(fc.pool, candidate) {
             diagnostic(input, owner.node, 5202u16, "implementation cannot be indexed by this subject")#;
-            return error ElabErr.InvalidDeclaration;
+            if first.is_none() {
+                first = ElabErr.InvalidDeclaration;
+            }
         }
+    }
+    if first is reason? do {
+        return error reason;
     }
 }

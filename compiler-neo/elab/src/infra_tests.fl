@@ -937,3 +937,48 @@ test shadowed_predicate_namespace_is_not_compiler_evidence {
     std.panic.assert(result matches error unit_elab.ElabErr.Unsupported);
     std.panic.assert_eq(builder.freeze().len(), 0usize);
 }
+
+test invalid_impl_headers_report_each_independent_owner {
+    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let file =
+        frontend(
+            "trait Family { assoc Map: for<S: Type> Type; } impl Family for i32 { assoc Map: for<S: Type> Type = |x: u32| -> Type { i32 } } impl Family for u32 { assoc Map: for<S: Type> Type = |x: i8| -> Type { u8 } }",
+            fc.ref.strings,
+        );
+    let input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
+    var builder = ImplIndexBuilder.new();
+    var errors = 0u32;
+    let result = collect_impls(fc.ref, input, builder.ref)# {
+        emit_diag(d) => {
+            std.panic.assert_eq(d.code.number, 5201u16);
+            errors += 1u32;
+        },
+    }
+    std.panic.assert(result matches error unit_elab.ElabErr.TypeMismatch);
+    std.panic.assert_eq(errors, 2u32);
+    std.panic.assert_eq(builder.freeze().len(), 0usize);
+}
+
+test associated_lambda_does_not_capture_quote_origins {
+    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let file =
+        frontend(
+            "trait Rebind { assoc F: for<U: Type> Type; } struct Buffer where T, N: usize, quote .store: lift *T = default {} impl Rebind for Buffer<T, N, .store = alloc> where T, quote alloc: lift *T, N: usize { assoc F: for<S: Type> Type = |_s: Type| -> Type { _s } }",
+            fc.ref.strings,
+        );
+    let input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
+    var builder = ImplIndexBuilder.new();
+    let done = collect_impls(fc.ref, input, builder.ref)# {
+        emit_diag(_) => std.panic.panic("unexpected quote capture diagnostic"),
+    }
+    done.unwrap();
+    fc.ref.impl_index.* = builder.freeze();
+    let row = fc.ref.impl_index.entry(0usize).unwrap();
+    let value = fc.impl_term(0u8, row.assoc_types.start_usize()).unwrap();
+    let pool = fc.ref.pool;
+    std.panic.assert_eq(row.params, 2u32);
+    std.panic.assert_eq(pool.extra_word(value, 1usize), 2u32);
+    let args = [luna_pool.TypeRef.pure_core(TermId.TY_I64), luna_pool.TypeRef.pure_core(TermId.VAL_INT_1)];
+    let closure = pool.subst_term(value, args.as_slice()).core;
+    std.panic.assert_eq(pool.extra_word(closure, 3usize), TermId.VAL_INT_1.raw_u32());
+}
