@@ -367,10 +367,25 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         if qualified.is_none() and self.is_dynamic(self.value_type(source)) {
             return Invocation { callee: source, receiver: source, dynamic: true }
         }
+        let name = n.name.ok_or(ElabErr.InvalidCall)!;
         let static_call = self.value_type(source).core == TermId.TY_TYPE;
+
+        -- A value such as a function parameter of type Type may have
+        -- methods of its own. Only a type expression is itself a static
+        -- qualifier. A projected Type value must be evaluated once.
+        if static_call and qualified.is_none() {
+            let body = self.unit.*.body.body;
+            let view = luna_body_ir.BodyExprView<.body = body> { id: source }
+            if not (view matches .constant(.type_value(_))) {
+                let domain = self.value_type(source);
+                let args = Slice<TypeRef>.empty();
+                if self.method_at(n, domain, name, source, null, args)! is invocation? do {
+                    return self.adapt_receiver(n, invocation, domain);
+                }
+            }
+        }
         var t = if static_call { ty(self.type_at(origin)!) } else { self.value_type(source) }
         let receiver: ?ExprId = if static_call { null } else { source }
-        let name = n.name.ok_or(ElabErr.InvalidCall)!;
         for _ in 0usize..128usize {
             let arguments = if qualified is iface? do {
                 let target = self.child(self.node(base), 1usize)!;
@@ -517,4 +532,14 @@ test default_trait_methods_use_interface_binders_and_the_selected_witness {
     std.panic.assert_eq(iface, record.trait_decl);
     std.panic.assert(member != iface);
     std.panic.assert_eq(call.actuals().unwrap().len, 2u32);
+}
+
+test a_type_parameter_dispatches_on_its_value_domain {
+    var code = 0u16;
+    let src =
+        "impl Type { pure comptime fn measured(self) -> usize { Type.size_of(self) } } comptime fn f(subject:Type) -> usize { subject.measured() }";
+    let body = expr_tests.program(src, code.ref, .builtin_protocols = true).unwrap();
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.CALL));
+    let item = "struct S {} impl S { pure comptime fn measured() -> usize { 3usize } } comptime fn f() -> usize { S.measured() }";
+    let _ = expr_tests.program(item, code.ref).unwrap();
 }
