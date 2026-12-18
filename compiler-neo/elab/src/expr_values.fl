@@ -278,17 +278,35 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             origin
         }
 
+        let name = member.name.ok_or(ElabErr.InvalidExpression)!;
+        let checked = n.children.len_usize() == 2usize and fc.strings.get(name) == "try_from";
         if self.kind(base) != .ty_self {
             let decl? = self.direct_target(base) else { return null; }
-            let row? = fc.decls.source(decl) else { return null; }
-            return null while not (row.owner.item_tag matches .enum_def or .union_def or .typealias_def);
+            if fc.decls.source(decl) is row? do {
+                return null while not (row.owner.item_tag
+                    matches .enum_def or .union_def or .typealias_def);
+            } else {
+                return null while not checked;
+                let meta = fc.metadata(decl)! {
+                    _ => return null,
+                }
+                return null while meta.encoding.is_none();
+            }
         }
 
         let t = self.local_type(origin)!;
         let decl? = self.nominal(t.core) else { return null; }
+        if checked {
+            let meta = fc.metadata(decl)! {
+                _ => return null,
+            }
+            if meta.encoding is repr? do {
+                return null while self.inherent_member(t, name, false)!.is_some();
+                return self.checked_encoding(n, t, repr, meta.fields.len_usize())!;
+            }
+        }
         let file? = self.input.*.for_decl(decl) else { return null; }
         let owner = file.owner(decl).ok_or(ElabErr.InvalidDeclaration)!;
-        let name = member.name.ok_or(ElabErr.InvalidExpression)!;
 
         if owner.item_tag == .union_def {
             let field = self.field(t, name, .constructing = true)! {

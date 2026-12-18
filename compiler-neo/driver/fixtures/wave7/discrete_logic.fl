@@ -1,0 +1,19 @@
+use builtin.BitVec;
+
+fn counted(count: *u8, raw: u8) -> BitVec<8> {
+    count.* += 1u8;
+    raw'bitvec
+}
+
+pub fn main() -> i32 {
+    var count = 0u8;
+    let a = 170u8'bitvec and counted(count.ref, 15u8);
+    let b = 240u8'bitvec or counted(count.ref, 15u8);
+    if a.as(u8) != 10u8 or b.as(u8) != 255u8 {
+        return 1i32;
+    }
+    if count != 2u8 {
+        return 2i32;
+    }
+    42i32
+}

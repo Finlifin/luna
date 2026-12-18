@@ -513,7 +513,23 @@ impl Writer {
             .continue_op(l) => self.leave(l.index(), null, true)!,
             .return_op(value) => self.emit_return(value)!,
             .int_binary(b) or .float_binary(b) or .scalar_cmp(b) or .bit_eq(b) => self.binary(id, b)!,
-            .and_op(b) or .or_op(b) => self.emit_short_circuit(b, view matches .and_op(_))!,
+            .and_op(b) or .or_op(b) => {
+                let conjunction = view matches .and_op(_);
+                let domain = self.frame.core(id)!;
+                if domain == TermId.ty_bool {
+                    self.emit_short_circuit(b, conjunction)!
+                } else {
+                    -- BitVec operations evaluate both operands, including BitVec<1>.
+                    let pool = self.frame.module.*.pool.*;
+                    return error LlvmBackendErr.VerificationFailed while pool.tag_of(domain)
+                        != .primitive_bitvec;
+                    let left = self.visit(b.left)!;
+                    return null while self.ir.terminated.*;
+                    let right = self.visit(b.right)!;
+                    return null while self.ir.terminated.*;
+                    self.ir.math(if conjunction { .bit_and } else { .bit_or }, left, right)
+                }
+            },
             .logical_not(x) => self.ir.math(.bit_xor, self.visit(x)!, self.ir.number(.integer(1u32), 1u64)),
             .int_neg(x) => self.negate(x, false)!,
             .float_neg(x) => self.negate(x, true)!,

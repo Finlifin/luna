@@ -546,3 +546,21 @@ test discrete_enum_vm_preserves_named_and_anonymous_bits_on_freeze {
         .fixtures = "compiler-neo/driver/fixtures/wave7",
     );
 }
+
+test bit_vector_and_or_evaluate_both_operands {
+    native(
+        "discrete_logic.fl",
+        42i32,
+        .sysroot = "compiler-neo/driver/fixtures/wave5/sysroot",
+        .fixtures = "compiler-neo/driver/fixtures/wave7",
+    );
+}
+
+test discrete_enum_checked_construction_preserves_call_order_and_inherent_priority {
+    native(
+        "discrete_checked.fl",
+        42i32,
+        .sysroot = "compiler-neo/driver/fixtures/wave5/sysroot",
+        .fixtures = "compiler-neo/driver/fixtures/wave7",
+    );
+}

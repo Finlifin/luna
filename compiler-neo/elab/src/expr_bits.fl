@@ -7,7 +7,7 @@ use exprs.{Expressions, ty}
 use luna_body_ir.{BodyOperand, ExprId, RawOp, pack2, pack_sub}
 use luna_fcu.Fcu;
 use luna_hir.{HirNode, HirNodeId}
-use luna_pool.{PoolLayoutWorld, RawTermTag, TermId, TypeRef}
+use luna_pool.{EnumRepr, PoolLayoutWorld, RawTermTag, TermId, TypeRef}
 use std.prelude.*;
 use unit_elab.ElabErr;
 
@@ -43,6 +43,65 @@ impl:bits Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         }
         let repr? = metadata.encoding else { return false; }
         repr.exhaustive and (source.is_none() or source == repr.base)
+    }
+
+    -- A disjoint set of masks defines the entire acceptance predicate.
+    -- Balance the disjunction so large opcode tables do not produce
+    -- expression chains as deep as the number of constructors.
+    fn encoding_matches(
+        *self,
+        n: HirNode,
+        repr: EnumRepr,
+        bits: ExprId,
+        start: usize,
+        end: usize,
+    ) -> !ElabErr ExprId {
+        return error ElabErr.InvalidDeclaration while start >= end;
+        if end - start == 1usize {
+            let leaf = repr.leaf(fc.pool, start).ok_or(ElabErr.InvalidDeclaration)!;
+            let t = self.value_type(bits);
+            let mask = self.bit_value(n, t, leaf.mask)!;
+            let expected = self.bit_value(n, t, leaf.value)!;
+            let masked = self.bit_binary(n, bits, mask, "and")!;
+            return self.bit_binary(n, masked, expected, "==")!;
+        }
+
+        let middle = start + (end - start) / 2usize;
+        let left = self.encoding_matches(n, repr, bits, start, middle)!;
+        let right = self.encoding_matches(n, repr, bits, middle, end)!;
+        self.emit(n, RawOp.or_op, pack2(left.raw_u32(), right.raw_u32()), ty(TermId.ty_bool))
+    }
+
+    fn checked_encoding(
+        *self,
+        n: HirNode,
+        target: TypeRef,
+        repr: EnumRepr,
+        count: usize,
+    ) -> !ElabErr ExprId {
+        let input = self.check(self.child(n, 1usize)!, ty(repr.base))!;
+        let once = self.materialize(n, input)!;
+        let optional =
+            TypeRef.with_env(fc.pool.alloc_term(RawTermTag.optional, target.core.raw_u32()), target.env);
+
+        -- Conversion belongs strictly to the success arm. Both paths
+        -- consume the same materialized argument even for an effectful call.
+        let decoded = self.emit(n, RawOp.unary_conv, pack_sub(0u8, once.value.raw_u32()), target);
+        let some = self.emit(n, RawOp.optional_present, decoded.raw_u32().as(u64), optional);
+        if repr.exhaustive {
+            return self.finish_steps(n, [once.binding].as_slice(), some)!;
+        }
+
+        let domain = self.bit_domain(repr.width);
+        let bits = if domain.core == repr.base {
+            once.value
+        } else {
+            self.emit(n, RawOp.take_view, once.value.raw_u32().as(u64), domain)
+        }
+        let accepted = self.encoding_matches(n, repr, bits, 0usize, count)!;
+        let none = self.emit(n, RawOp.optional_absent, 0u64, optional);
+        let result = self.branch(n, accepted, some, none)!;
+        self.finish_steps(n, [once.binding].as_slice(), result)
     }
 
     fn take_bits(*self, n: HirNode) -> !ElabErr ExprId {

@@ -1,0 +1,53 @@
+use builtin.BitVec;
+
+^attrs.layout.base_type(u8)
+^attrs.layout.discrete_tag
+pub enum Byte {
+    zero = 0,
+    mid: 0b10 (v: BitVec<6>),
+    top: 0b111 (_: BitVec<2>) 101,
+}
+
+^attrs.layout.base_type(u8)
+^attrs.layout.discrete_tag
+pub enum Full {
+    a: 0b1 (value: BitVec<7>),
+    b: 0b0 (value: BitVec<7>),
+}
+
+impl Full {
+    pub fn try_from(raw: u8) -> i32 {
+        raw.as(i32)
+    }
+}
+
+fn next(p: *u8, raw: u8) -> u8 {
+    p.* += 1u8;
+    raw
+}
+
+pure comptime fn extract(x: u8) -> u8 {
+    let b? = Byte.try_from(x) else { return 17u8; }
+    (b'bitvec).as(u8)
+}
+
+pub fn main() -> i32 {
+    var calls = 0u8;
+    let accepted? = Byte.try_from(next(calls.ref, 253u8)) else { return 1i32; }
+    if (accepted'bitvec).as(u8) != 253u8 {
+        return 2i32;
+    }
+    if Byte.try_from(next(calls.ref, 254u8)) is ok? do {
+        return 3i32;
+    }
+    if calls != 2u8 {
+        return 4i32;
+    }
+    if extract(253u8) != 253u8 or extract(1u8) != 17u8 {
+        return 5i32;
+    }
+    if extract(0u8) != 0u8 or extract(170u8) != 170u8 {
+        return 6i32;
+    }
+    Full.try_from(42u8)
+}
