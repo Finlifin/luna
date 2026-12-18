@@ -35,6 +35,9 @@ fn operation(fc: *Fcu<>, symbol: str, t: TermId) -> !ElabErr RawOp {
     }
 }
 
+fn scalar_cast_type(fc: *Fcu<>, t: TermId, source: bool) -> bool =
+    int_info(fc, t).is_some() or is_float(t) or t == TermId.ty_char or (source and t == TermId.ty_bool);
+
 fn scalar_code(fc: *Fcu<>, symbol: str, t: TermId, unary: bool) -> ?RawOp {
     if unary {
         return RawOp.float_neg while symbol == "-" and is_float(t);
@@ -184,6 +187,23 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         }
         return null while not uniform!;
         common
+    }
+
+    -- The cast stays abstract until specialization. Check both endpoints
+    -- independently so separate disjunctions may justify separate types.
+    fn allows_scalar_cast(*self, t: TermId, source: bool) -> !ElabErr bool {
+        return true while scalar_cast_type(fc, t, source);
+        return false while not (fc.pool.tag_of(t)
+            matches .bound or .bound_large or .rigid_type or .associated_type);
+        let unit = self.unit.*;
+        if unit.ptc.proven_constructor(fc.pool, t) is known? do {
+            return scalar_cast_type(fc, known, source);
+        }
+
+        requirements.by_cases<fc>(self.input.*, unit, 0u32) do || -> !ElabErr bool {
+            let known? = unit.ptc.proven_constructor(fc.pool, t) else { return false; }
+            scalar_cast_type(fc, known, source)
+        }
     }
 
     fn apply_binary(*self, n: HirNode, a: ExprId, right: ExprId) -> !ElabErr ExprId {
@@ -346,12 +366,6 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
                 return self.convert_bits(n, value, t);
             }
 
-            let allow_from =
-                int_info(fc, src).is_some()
-                    or is_float(src)
-                    or src == TermId.ty_char
-                    or src == TermId.ty_bool;
-            let allow_to = int_info(fc, t).is_some() or is_float(t) or t == TermId.ty_char;
             return value while src == t;
 
             if fc.pool.tag_of(src) == RawTermTag.pointer or fc.pool.tag_of(t) == RawTermTag.pointer {
@@ -365,7 +379,7 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
                     ) while not self.unsafe_access();
             }
 
-            if not allow_from or not allow_to {
+            if not self.allows_scalar_cast(src, true)! or not (self.allows_scalar_cast(t, false)!) {
                 let source = self.value_type(value);
                 let dest = TypeRef.with_env(t, source.env);
                 return error ElabErr.TypeMismatch while self.representation(source)! != dest

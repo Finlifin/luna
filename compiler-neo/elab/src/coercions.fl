@@ -533,3 +533,17 @@ test as_cell_respects_pointer_specialization {
     std.panic.assert(expr_tests.contains(body.ref, RawOp.call_trait_witness));
     std.panic.assert(not expr_tests.contains(body.ref, RawOp.mem_ref_cell_view));
 }
+
+test scalar_casts_require_evidence_for_every_admissible_endpoint {
+    var code = 0u16;
+    let source =
+        "fn cast(x:T) -> U where T, U, requires T == f16 or T == bf16, "
+        "requires U == f32 or U == f64 { x.as(U) }";
+    let body = expr_tests.program(source, code.ref).unwrap();
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.unary_conv));
+
+    let bad = "fn cast(x:T) -> f32 where T, requires T == f16 or T == str { x.as(f32) }";
+    std.panic.assert(expr_tests.program(bad, code.ref).is_err());
+    let bad_output = "fn cast(x:u8) -> T where T, requires T == u32 or T == bool { x.as(T) }";
+    std.panic.assert(expr_tests.program(bad_output, code.ref).is_err());
+}
