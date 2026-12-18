@@ -300,9 +300,10 @@ fn bind(unit: *UnitElab<>, file: UnitInput, decl: DeclId, .frames: u32 = 0u32, .
     b.evidence = unit;
     b.frames = frames;
     if b.parent() is parent? do {
-        let enclosing = file.owner(parent).ok_or(ElabErr.InvalidDeclaration)!;
+        let scope = file.for_decl(parent).ok_or(ElabErr.InvalidDeclaration)!;
+        let enclosing = scope.owner(parent).ok_or(ElabErr.InvalidDeclaration)!;
         if enclosing.item_tag matches .impl_def or .impl_trait_def or .trait_def or .struct_def or .enum_def or .newtype_def or .union_def {
-            bind<fc>(unit, file, parent, .frames = b.ref.outer_frames(), .depth = depth + 1u32)!;
+            bind<fc>(unit, scope, parent, .frames = b.ref.outer_frames(), .depth = depth + 1u32)!;
         }
     }
     let row = b.owner;

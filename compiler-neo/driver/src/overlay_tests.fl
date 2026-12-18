@@ -350,3 +350,18 @@ test derivation_guards_cannot_use_their_own_conclusions {
         std.panic.assert_eq(result.exit_code, (i == 2usize).select(0i32, 1i32));
     }
 }
+
+test derivation_proofs_relocate_the_enclosing_module {
+    let path = std.fmt.format("/tmp/luna-derive-module-{}.fl", std.process.id());
+    let req = SemanticRequest { path: path.as_str() }
+    var engine = DriverEngine<>.new(SessionOptions.default_options());
+    let defs = "trait A {} derive fn make for A where requires Type.predicates.is_struct(Self) {} ";
+    let ok = std.fmt.format("{}mod inner {{ struct Value {{}} derive A.use(make) for Value; }}", defs);
+    engine.set_overlay(req.path, ok.as_str()).unwrap();
+    std.panic.assert_eq(engine.execute_semantic(.check_cmd, req).unwrap().exit_code, 0i32);
+    let bad = std.fmt.format("{}mod inner {{ derive A.use(make) for u64; }}", defs);
+    engine.set_overlay(req.path, bad.as_str()).unwrap();
+    let rejected = engine.execute_semantic(.check_cmd, req).unwrap();
+    std.panic.assert_eq(rejected.exit_code, 1i32);
+    std.panic.assert_eq(rejected.diagnostics[0usize].message.as_str(), "derivation strategy requirement is not satisfied");
+}

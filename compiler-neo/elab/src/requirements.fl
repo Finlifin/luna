@@ -40,11 +40,11 @@ fn by_cases(
     frames: u32,
     lambda prove: %c fn() -> !ElabErr bool,
 ) -> !ElabErr bool where quote fc: *Fcu, c: Type.vars.Closure {
-    let file? = source.for_decl(unit.owner.*) else { return false; }
-    let hir = file.hir;
     var owner = unit.owner.*;
     var level = frames;
     for _ in 0usize..128usize {
+        let file? = source.for_decl(owner) else { return false; }
+        let hir = file.hir;
         var scope = Binder.open(fc, file, owner)!;
         scope.evidence = unit;
         scope.frames = level;
@@ -81,7 +81,8 @@ fn by_cases(
             }
         }
         let parent? = scope.ref.parent() else { return false; }
-        let outer = file.owner(parent).ok_or(ElabErr.InvalidDeclaration)!;
+        let parent_file = file.for_decl(parent).ok_or(ElabErr.InvalidDeclaration)!;
+        let outer = parent_file.owner(parent).ok_or(ElabErr.InvalidDeclaration)!;
         return false while not (outer.item_tag
             matches .impl_def or .impl_trait_def or .trait_def or .struct_def or .enum_def or .newtype_def or .union_def);
         level = scope.ref.outer_frames();
