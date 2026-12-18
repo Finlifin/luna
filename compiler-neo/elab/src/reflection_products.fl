@@ -117,7 +117,7 @@ fn specialize(
 ) -> !ElabErr ?ExprId where quote fc: *Fcu, Phase: Type {
     let left = reflection_projections.argument(args, 0usize)!;
     let right = reflection_projections.argument(args, 1usize)!;
-    let tag = fc.pool.tag_of(state.value_type(left).core);
+    let tag = fc.pool.tag_of(state.value_operand(state.value_type(left)).ok_or(ElabErr.InvalidType)!.core);
     return null while tag matches .bound or .bound_large or .comptime_call;
     let expected = state.value_operand(out).ok_or(ElabErr.InvalidType)!;
     append(state, state.unit.*.body, n.span, left, right, expected)!
@@ -131,8 +131,17 @@ fn append(
     right: ExprId,
     expected: ?TypeRef,
 ) -> !ElabErr ExprId where quote fc: *Fcu, Phase: Type {
-    let prefix = dest.body.ty_of(left).ok_or(ElabErr.InvalidExpression)!;
-    let element = dest.body.ty_of(right).ok_or(ElabErr.InvalidExpression)!;
+    -- Parameter paths describe the call result's provenance. The product
+    -- carries value types, while each original operand retains those paths
+    -- for the dependency verifier.
+    let prefix =
+        state
+            .value_operand(dest.body.ty_of(left).ok_or(ElabErr.InvalidExpression)!)
+            .ok_or(ElabErr.InvalidType)!;
+    let element =
+        state
+            .value_operand(dest.body.ty_of(right).ok_or(ElabErr.InvalidExpression)!)
+            .ok_or(ElabErr.InvalidType)!;
     var terms = Vec<TypeRef>.new();
     if not empty(prefix.core) {
         let row = state.shape(prefix)!;
@@ -228,4 +237,19 @@ test reflected_append_rechecks_the_inserted_shape_and_rejects_erasure {
     std.panic.assert(wrong matches error ElabErr.TypeMismatch);
     let erased = product_template("fn run(x:Type.vars.Any) -> Row { pack(Row,x) }");
     std.panic.assert(erased matches error ElabErr.InvalidType);
+}
+
+test reflected_append_observes_values_without_changing_result_provenance {
+    let body =
+        product_template(
+            "fn load(input:*u32) -> &input.* u32 { input.* } "
+            "fn run(source:*u32) -> Row { const code: < p:*u32 |- Type.vars.Any > = do { "
+            "let empty: < p:*u32 |- Type.vars.Any > = '(()); "
+            "let first: < p:*u32 |- Type.vars.Any > = '(append(~[p=p]<empty>,load(p))); "
+            "let fields: < p:*u32 |- Type.vars.Any > = '(append(~[p=p]<first>,true)); "
+            "'(pack(Row,~[p=p]<fields>)) } ~[p=source]<code> }",
+        )
+            .unwrap();
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.record));
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.call));
 }

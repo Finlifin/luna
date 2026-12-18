@@ -70,7 +70,10 @@ fn unpack(
     types: Slice<TypeRef>,
     output: *Vec<BodyOperand>,
 ) -> !ElabErr ExprId where quote fc: *Fcu, Phase: Type {
-    let source = dest.body.ty_of(fields).ok_or(ElabErr.InvalidExpression)!;
+    let source =
+        state
+            .value_operand(dest.body.ty_of(fields).ok_or(ElabErr.InvalidExpression)!)
+            .ok_or(ElabErr.InvalidType)!;
     if source.core == TermId.ty_unit or source.core == TermId.ty_void {
         return error ElabErr.TypeMismatch while not types.is_empty();
         return fields;
@@ -128,7 +131,8 @@ fn specialize(
 ) -> !ElabErr ?ExprId where quote fc: *Fcu, Phase: Type {
     let fields = argument(args, tagged.select(2usize, 1usize))!;
     let target = fc.pool.tag_of(out.core);
-    let source = fc.pool.tag_of(state.value_type(fields).core);
+    let source =
+        fc.pool.tag_of(state.value_operand(state.value_type(fields)).ok_or(ElabErr.InvalidType)!.core);
     return null while target matches .bound or .bound_large or .comptime_call;
     return null while source matches .bound or .bound_large or .comptime_call;
     var variant: ?usize = null;

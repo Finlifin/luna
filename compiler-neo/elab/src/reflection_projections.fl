@@ -232,8 +232,8 @@ fn defer_inputs(
                 fc,
                 state.input.*,
                 target.core,
-                state.value_type(left).core,
-                state.value_type(right).core,
+                state.value_operand(state.value_type(left)).ok_or(ElabErr.InvalidType)!.core,
+                state.value_operand(state.value_type(right)).ok_or(ElabErr.InvalidType)!.core,
             );
         return state.emit(n, RawOp.tuple_append, pack2(left.raw_u32(), right.raw_u32()), ty(TermId.ty_any));
     }
