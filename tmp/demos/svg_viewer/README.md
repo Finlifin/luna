@@ -1,0 +1,46 @@
+# Silver SVG Viewer
+
+A Silver GUI desktop demo for viewing local SVG files on Linux and Wayland.
+The toolbar and status bar use Silver widgets. The drawing area renders
+vector paths into the software canvas at the display scale.
+
+## Run
+
+From the Luna checkout with a built `target/release/luna` and the
+`silver_window` native build dependencies installed, run
+
+```sh
+tmp/demos/svg_viewer/run.sh
+tmp/demos/svg_viewer/run.sh "art/my drawing.svg"
+```
+
+The first command opens the bundled valley illustration. Relative paths
+resolve from the caller's directory. **Open SVG** uses KDialog or Zenity.
+A path argument also works without a file picker. Cancelling the picker
+or opening an invalid file leaves the current document in place.
+
+| Action | Controls |
+|---|---|
+| Open a local file | Open SVG, Ctrl+O or O |
+| Zoom around the pointer | Mouse wheel over the drawing area |
+| Zoom around the center | − / + buttons, minus or plus keys |
+| Pan | Left or middle drag, arrow keys, Shift+arrows for larger steps |
+| Fit and recenter | Fit, F, Home or 0 |
+| One source unit per logical pixel | 1:1 or 1 |
+| Toggle checkerboard / white backing | Grid or G |
+| Close | Esc or window close |
+
+Fit tracks window size changes. Manual zoom keeps its scale on resize.
+Only visible pixels are rasterized. Zooming does not create a bitmap the
+size of the enlarged document. Very complex paths can still hit the
+renderer work limit. See [silver_svg](../../../packages/silver_svg/README.md)
+for supported elements, paint and size limits. External resources,
+text and gradients are unsupported.
+
+## Headless checks
+
+```sh
+tmp/demos/svg_viewer/run.sh --snapshot /tmp/silver-svg.ppm
+tmp/demos/svg_viewer/run.sh --snapshot /tmp/custom.ppm "art/my drawing.svg"
+target/release/luna test tmp/demos/svg_viewer --sysroot library --cache-dir tmp/demos/svg_viewer/target/cache
+```

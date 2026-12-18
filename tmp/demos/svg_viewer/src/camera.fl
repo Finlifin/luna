@@ -1,0 +1,73 @@
+use silver_gui.{Rect, Size, Vec2}
+use std.prelude.*;
+
+-- All interaction happens in logical pixels. The document point under the
+-- cursor stays put even if a zoom step reaches a scale limit.
+struct Camera {
+    size: Size,
+    stage: Rect,
+    zoom: f32,
+    pan: Vec2,
+    fitting: bool,
+}
+
+derive Clone, Copy for Camera;
+
+impl Camera {
+    fn new(size: Size, stage: Rect) -> Self {
+        var view = Camera { size: size, stage: stage, zoom: 1.0f32, pan: Vec2.zero(), fitting: true }
+        view.fit();
+        view
+    }
+
+    fn fit_scale(*self) -> f32 {
+        let w = (self.stage.width.* - 80.0f32).max(1.0f32);
+        let h = (self.stage.height.* - 80.0f32).max(1.0f32);
+        (w / self.size.width.*).min(h / self.size.height.*)
+    }
+
+    fn fit(*self) {
+        self.zoom.* = self.fit_scale();
+        self.pan.* = Vec2.zero();
+        self.fitting.* = true;
+    }
+
+    fn resize(*self, stage: Rect) {
+        self.stage.* = stage;
+        if self.fitting.* {
+            self.fit();
+        } else {
+            self.constrain();
+        }
+    }
+
+    fn bounds(*self) -> Rect {
+        let center = self.stage.*.center().add(self.pan.*);
+        let w = self.size.width.* * self.zoom.*;
+        let h = self.size.height.* * self.zoom.*;
+        Rect.new(center.x - w * 0.5f32, center.y - h * 0.5f32, w, h)
+    }
+
+    fn constrain(*self) {
+        -- Keep a grab area visible on both axes.
+        let r = self.bounds();
+        let x = ((self.stage.width.* + r.width) * 0.5f32 - 24.0f32).max(0.0f32);
+        let y = ((self.stage.height.* + r.height) * 0.5f32 - 24.0f32).max(0.0f32);
+        self.pan.* = Vec2.new(self.pan.x.*.min(x).max(-x), self.pan.y.*.min(y).max(-y));
+    }
+
+    fn translate(*self, offset: Vec2) {
+        self.fitting.* = false;
+        self.pan.* = self.pan.*.add(offset);
+        self.constrain();
+    }
+
+    fn zoom_at(*self, anchor: Vec2, scale: f32) {
+        let fit = self.fit_scale();
+        let next = scale.max((fit * 0.05f32).min(0.1f32)).min((fit * 32.0f32).max(16.0f32));
+        let delta = anchor.sub(self.stage.*.center()).sub(self.pan.*);
+        let offset = delta.scale(1.0f32 - next / self.zoom.*);
+        self.zoom.* = next;
+        self.translate(offset);
+    }
+}

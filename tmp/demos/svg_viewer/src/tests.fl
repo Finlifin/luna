@@ -1,0 +1,109 @@
+use camera.Camera;
+use files.Document;
+use silver_desktop.DesktopEvent;
+use silver_gui.{Rect, Size, Vec2}
+use std.prelude.*;
+use viewer.{FIT, IN, Surface, Viewer}
+
+fn near(a: f32, b: f32) {
+    assert((a - b).abs() < 0.001f32);
+}
+
+test pointer_zoom_resize_and_fit {
+    let stage = Rect.new(0.0f32, 64.0f32, 880.0f32, 480.0f32);
+    var view = Camera.new(Size.new(400.0f32, 200.0f32), stage);
+    near(view.zoom, 2.0f32);
+    view.translate(Vec2.new(36.0f32, 18.0f32));
+    let anchor = Vec2.new(280.0f32, 196.0f32);
+    let x = (anchor.x - view.bounds().x) / view.zoom;
+    let y = (anchor.y - view.bounds().y) / view.zoom;
+    view.zoom_at(anchor, 3.0f32);
+    near((anchor.x - view.bounds().x) / view.zoom, x);
+    near((anchor.y - view.bounds().y) / view.zoom, y);
+    let narrow = Rect.new(0.0f32, 64.0f32, 480.0f32, 400.0f32);
+    view.resize(narrow);
+    near(view.zoom, 3.0f32);
+    view.translate(Vec2.new(-50000.0f32, 50000.0f32));
+    assert(view.bounds().right() > narrow.x and view.bounds().y < narrow.bottom());
+    view.fit();
+    near(view.zoom, 1.0f32);
+    near(view.bounds().center().x, narrow.center().x);
+    view.resize(stage);
+    near(view.zoom, 2.0f32);
+}
+
+fn send(v: *Viewer, surface: *Surface, event: DesktopEvent) {
+    let _ = v.input(event.ref, surface.app);
+}
+
+fn click(v: *Viewer, surface: *Surface, tag: u32) {
+    let button? = surface.app.rect_of_tag(tag) else { builtin.control.runtime_abort(); }
+    let x = (button.center().x * surface.scale.*).as(i32);
+    let y = (button.center().y * surface.scale.*).as(i32);
+    send(v, surface, DesktopEvent.mouse_down(x, y, 1u8));
+    send(v, surface, DesktopEvent.mouse_up(x, y, 1u8));
+}
+
+test real_tree_at_high_dpi_and_pointer_capture {
+    var surface = Surface.new(1400u32, 980u32, 1.4f32)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    var v = Viewer.new(surface.stage());
+    let size = Size.new(100.0f32, 100.0f32);
+    v.doc = Document {
+        path: String.from_str("a file.svg"),
+        source: String.from_str("<svg viewBox='0 0 100 100'><rect width='100' height='100' fill='#ff0000'/></svg>"),
+        size: size,
+    }
+    v.camera = Camera.new(size, surface.stage());
+    v.draw(surface.ref)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    let initial = v.camera.zoom;
+    let center = surface.app.pixel_srgb(700u32, 490u32);
+    assert(center[0usize].* == 255u8 and center[1usize].* == 0u8);
+    click(v.ref, surface.ref, IN);
+    assert(v.camera.zoom > initial);
+    click(v.ref, surface.ref, FIT);
+    near(v.camera.zoom, initial);
+    send(v.ref, surface.ref, DesktopEvent.mouse_move(700i32, 490i32));
+    send(v.ref, surface.ref, DesktopEvent.mouse_wheel(1i32));
+    assert(v.camera.zoom > initial);
+    v.camera.fit();
+    send(v.ref, surface.ref, DesktopEvent.mouse_down(700i32, 490i32, 1u8));
+    send(v.ref, surface.ref, DesktopEvent.mouse_move(840i32, 560i32));
+    near(v.camera.pan.x, 100.0f32);
+    near(v.camera.pan.y, 50.0f32);
+    send(v.ref, surface.ref, DesktopEvent.focus_lost);
+    send(v.ref, surface.ref, DesktopEvent.mouse_move(700i32, 490i32));
+    near(v.camera.pan.x, 100.0f32);
+    v.open("");
+    assert(v.doc.name() == "a file.svg" and not v.status.is_empty());
+    v.camera.zoom_at(v.camera.stage.center(), 50.0f32);
+    v.draw(surface.ref)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    let toolbar = surface.app.pixel_srgb(700u32, 5u32);
+    assert(toolbar[0usize].* != 255u8);
+}
+
+test malformed_paint_is_discarded_and_next_frame_recovers {
+    var surface = Surface.new(640u32, 400u32, 1.0f32)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    var v = Viewer.new(surface.stage());
+    v.doc.source = String.from_str("<svg><rect width='300' height='150' fill='red'/><unknown/></svg>");
+    v.draw(surface.ref)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    assert(v.render_failed and not v.status.is_empty());
+    let center = surface.app.pixel_srgb(320u32, 200u32);
+    assert(center[0usize].* != 255u8);
+    v.doc.source = String.from_str("<svg><rect width='300' height='150' fill='red'/></svg>");
+    v.draw(surface.ref)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    assert(not v.render_failed and v.status.is_empty());
+    let red = surface.app.pixel_srgb(320u32, 200u32);
+    assert(red[0usize].* == 255u8);
+}

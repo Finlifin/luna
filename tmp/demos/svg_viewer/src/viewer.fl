@@ -1,0 +1,396 @@
+use camera.Camera;
+use files.{Document, OpenErr, choose}
+use silver_desktop.{DesktopEvent, DesktopKey, KeyMod}
+use silver_gui.style.linear_rgb;
+use silver_gui.{
+    AlignItems,
+    Dimension,
+    GuiErr,
+    Rect,
+    SilverApp,
+    Size,
+    Theme,
+    UiNode,
+    Vec2,
+    button,
+    framebuffer,
+    hbox,
+    label,
+    theme_ctx,
+    vbox,
+    window_config,
+}
+use silver_raster.RasterCanvas;
+use silver_svg.{SvgErr, render_in}
+use std.prelude.*;
+
+const BAR: f32 = 64.0f32;
+const FOOT: f32 = 34.0f32;
+const OPEN: u32 = 1u32;
+const OUT: u32 = 2u32;
+const IN: u32 = 3u32;
+const FIT: u32 = 4u32;
+const ACTUAL: u32 = 5u32;
+const GRID: u32 = 6u32;
+
+struct Surface {
+    app: SilverApp,
+    width: u32,
+    height: u32,
+    scale: f32,
+}
+
+impl Surface {
+    fn new(w: u32, h: u32, dpi: f32) -> !GuiErr Self {
+        let scale = dpi.min(w.as(f32) / 500.0f32).min(h.as(f32) / 240.0f32).max(0.25f32);
+        let cfg = window_config { title: "Silver SVG", width: w, height: h, scale_factor: scale }
+        var app = SilverApp.new_wgpu_fallback(cfg, Theme.silver_dark())!;
+        app.fit_surface(w, h)!;
+        Surface { app: app, width: w, height: h, scale: scale }
+    }
+
+    fn stage(*self) -> Rect {
+        Rect.new(0.0f32, BAR, self.width.*.as(f32) / self.scale.*, self.height.*.as(f32) / self.scale.* - BAR - FOOT)
+    }
+}
+
+struct Viewer {
+    doc: Document,
+    camera: Camera,
+    status: str = "",
+    render_failed: bool = false,
+    grid: bool = true,
+    hover: ?u32 = null,
+    pressed: ?u32 = null,
+    pointer: Vec2,
+    dragging: bool = false,
+}
+
+fn svg_message(e: SvgErr) -> str {
+    e match {
+        .Unsupported => "Unsupported SVG feature",
+        .LimitExceeded => "SVG exceeds the rendering limit",
+        .OutOfMemory => "Insufficient memory",
+        _ => "Invalid SVG document",
+    }
+}
+
+fn px(v: f32) -> Dimension = Dimension.px(v.max(0.0f32));
+
+impl Viewer {
+    fn new(stage: Rect) -> Self {
+        let size = Size.new(300.0f32, 150.0f32);
+        Viewer { doc: Document { path: String.new(), source: String.new(), size: size }, camera: Camera.new(size, stage), pointer: stage.center() }
+    }
+
+    fn open(*self, path: str) {
+        self.render_failed.* = false;
+        let doc = Document.read(path)! {
+            OpenErr.Invalid(e) => {
+                self.status.* = svg_message(e);
+                return;
+            },
+            _ => {
+                self.status.* = "Unable to read the SVG file";
+                return;
+            },
+        }
+        self.camera.* = Camera.new(doc.size, self.camera.stage.*);
+        self.doc.* = doc;
+        self.status.* = "";
+        self.dragging.* = false;
+    }
+
+    fn pick(*self) {
+        self.pressed.* = null;
+        self.dragging.* = false;
+        let selection = choose(true)! {
+            _ =>
+                choose(false)! {
+                    _ => {
+                        self.status.* = "Install kdialog or zenity, or pass a file path at launch";
+                        return;
+                    },
+                },
+        }
+        if selection is path? do {
+            self.open(path.as_str());
+        }
+    }
+
+    fn control(*self, tag: u32, text: str, width: f32, active: bool) -> #[theme_ctx] UiNode {
+        let hot = self.hover.* == tag;
+        let down = self.pressed.* == tag;
+        let bg = when {
+            down => 0x456288u32,
+            tag == OPEN => if hot { 0x88e3d0u32 } else { 0x60cfb9u32 },
+            hot => 0x354154u32,
+            active => 0x233e41u32,
+            else => 0x252d3au32,
+        }
+        let fg = if tag == OPEN and not down {
+            0x0b2927u32
+        } else if active {
+            0x83e7d2u32
+        } else {
+            0xe3eaf5u32
+        }
+        button {
+            text,
+            tag: tag,
+            width: px(width),
+            height: 34px,
+            bg: linear_rgb(bg),
+            color: linear_rgb(fg),
+            radius: 8.0f32,
+            padding: 2.0f32,
+            single_line: true,
+            text_align: 0.5f32,
+            font_px: if tag == OUT or tag == IN { 21u16 } else { 14u16 },
+        }#
+    }
+
+    fn ui(*self) -> #[theme_ctx] UiNode {
+        let stage = self.camera.stage.*;
+        let w = stage.width;
+        let name = if self.doc.source.is_empty() { "Silver SVG" } else { self.doc.name() }
+        let percent = (self.camera.zoom.* * 100.0f32).round().min(1000000000.0f32).as(u32);
+        let zoom = std.fmt.format("{}%", percent);
+        let dimensions = std.fmt.format("{} × {} px", self.doc.size.width.*.round().as(u32), self.doc.size.height.*.round().as(u32));
+        let message = when {
+            not self.status.*.is_empty() => self.status.*,
+            self.doc.source.is_empty() => "Open an SVG to begin",
+            w < 760.0f32 => "Scroll to zoom   /   Drag to pan",
+            else => "Scroll to zoom     ·     Drag to pan     ·     F to fit     ·     Ctrl+O to open",
+        }
+        let bar = hbox {
+            width: px(w),
+            height: px(BAR),
+            padding: 15.0f32,
+            gap: 8.0f32,
+            align_items: AlignItems.center,
+            bg: linear_rgb(0x181e29u32),
+            self.control(OPEN, "Open SVG", 100.0f32, false)#,
+            label {
+                name,
+                width: px(w - 496.0f32),
+                height: 30px,
+                font_px: 15u16,
+                padding: 4.0f32,
+                single_line: true,
+                color: linear_rgb(0xe1e7f1u32),
+            }#,
+            self.control(OUT, "−", 36.0f32, false)#,
+            label {
+                zoom.as_str(),
+                width: 68px,
+                height: 30px,
+                font_px: 14u16,
+                text_align: 0.5f32,
+                single_line: true,
+                color: linear_rgb(0xe1e7f1u32),
+            }#,
+            self.control(IN, "+", 36.0f32, false)#,
+            self.control(FIT, "Fit", 52.0f32, self.camera.fitting.*)#,
+            self.control(ACTUAL, "1:1", 52.0f32, self.camera.zoom.* == 1.0f32)#,
+            self.control(GRID, "Grid", 64.0f32, self.grid.*)#,
+        }
+        let footer = hbox {
+            width: px(w),
+            height: px(FOOT),
+            align_items: AlignItems.center,
+            bg: linear_rgb(0x181e29u32),
+            label {
+                if self.doc.source.is_empty() { "" } else { dimensions.as_str() },
+                width: 154px,
+                height: 24px,
+                text_align: 0.5f32,
+                font_px: 13u16,
+                color: linear_rgb(0xaab8cfu32),
+                single_line: true,
+            }#,
+            label {
+                message,
+                width: px(w - 176.0f32),
+                height: 24px,
+                text_align: 1.0f32,
+                font_px: 13u16,
+                color: linear_rgb(if self.status.*.is_empty() { 0xaab8cfu32 } else { 0xffb599u32 }),
+                single_line: true,
+            }#,
+        }
+        vbox {
+            width: px(w),
+            height: px(stage.height + BAR + FOOT),
+            bar,
+            framebuffer { width: px(w), height: px(stage.height), bg: linear_rgb(0x10141du32) },
+            footer,
+        }
+    }
+
+    fn chrome(*self, surface: *Surface) -> !GuiErr void {
+        let tree = self.ui()# {
+            theme_ctx() => Theme.silver_dark(),
+        }
+        let _ = surface.app.render_tree(tree, null)!;
+    }
+
+    fn draw(*self, surface: *Surface) -> !GuiErr void {
+        if self.render_failed.* {
+            self.status.* = "";
+            self.render_failed.* = false;
+        }
+        self.chrome(surface)!;
+        return while self.doc.source.is_empty();
+        let canvas? = surface.app.software_canvas() else { return; }
+        let s = surface.scale.*;
+        let r = self.camera.bounds();
+        let viewport = Rect.new(r.x * s, r.y * s, r.width * s, r.height * s);
+        let stage = self.camera.stage.*;
+        let clip = Rect.new(0.0f32, (stage.y * s).round(), surface.width.*.as(f32), (stage.bottom() * s).round() - (stage.y * s).round());
+        canvas.set_damage_rect(clip);
+        paint_paper(canvas, viewport, self.grid.*, s);
+        render_in(self.doc.source.as_str(), canvas, viewport)! {
+            e => {
+                self.status.* = svg_message(e);
+                self.render_failed.* = true;
+            },
+        }
+        canvas.clear_damage_rect();
+
+        -- Discard partial pixels and display the error in this same frame.
+        if self.render_failed.* {
+            self.chrome(surface)!;
+        }
+    }
+}
+
+fn paint_paper(canvas: *RasterCanvas, viewport: Rect, grid: bool, scale: f32) {
+    let r? = canvas.active_clip().intersect(viewport) else { return; }
+    let x0 = r.x.ceil().max(0.0f32).as(u32);
+    let y0 = r.y.ceil().max(0.0f32).as(u32);
+    let x1 = r.right().floor().as(u32);
+    let y1 = r.bottom().floor().as(u32);
+    return while x1 <= x0 or y1 <= y0;
+    let fb = canvas.framebuffer();
+    fb.clear_rect(x0, y0, x1 - x0, y1 - y0, linear_rgb(0xffffffu32));
+    return while not grid;
+    let tile = (14.0f32 * scale).round().as(u32).max(1u32);
+    let gray = linear_rgb(0xe5e8edu32);
+    var y = y0;
+    while y < y1 {
+        var x = x0;
+        while x < x1 {
+            if ((x - x0) / tile + (y - y0) / tile) % 2u32 == 0u32 {
+                fb.clear_rect(x, y, tile.min(x1 - x), tile.min(y1 - y), gray);
+            }
+            x += tile;
+        }
+        y += tile;
+    }
+}
+
+impl Viewer {
+    fn action(*self, tag: u32) -> bool {
+        let center = self.camera.stage.*.center();
+        when {
+            tag == OPEN => self.pick(),
+            tag == OUT => self.camera.zoom_at(center, self.camera.zoom.* / 1.25f32),
+            tag == IN => self.camera.zoom_at(center, self.camera.zoom.* * 1.25f32),
+            tag == ACTUAL => self.camera.zoom_at(center, 1.0f32),
+            tag == FIT => self.camera.fit(),
+            tag == GRID => {
+                self.grid.* = not self.grid.*;
+            },
+            else => return false,
+        }
+        true
+    }
+
+    fn keyboard(*self, key: DesktopKey, mods: KeyMod) -> bool {
+        let step = if mods.shift { 120.0f32 } else { 36.0f32 }
+        key match {
+            .left => self.camera.translate(Vec2.new(-step, 0.0f32)),
+            .right => self.camera.translate(Vec2.new(step, 0.0f32)),
+            .up => self.camera.translate(Vec2.new(0.0f32, -step)),
+            .down => self.camera.translate(Vec2.new(0.0f32, step)),
+            .home => self.camera.fit(),
+            .char(c) => {
+                return c match {
+                    79u8 or 111u8 => self.action(OPEN),
+                    43u8 or 61u8 => self.action(IN),
+                    45u8 or 95u8 => self.action(OUT),
+                    70u8 or 102u8 or 48u8 => self.action(FIT),
+                    49u8 => self.action(ACTUAL),
+                    71u8 or 103u8 => self.action(GRID),
+                    _ => false,
+                }
+            },
+            _ => return false,
+        }
+        true
+    }
+
+    fn release(*self) {
+        self.pressed.* = null;
+        self.dragging.* = false;
+        self.hover.* = null;
+    }
+
+    fn input(*self, event: *DesktopEvent, app: *SilverApp) -> bool {
+        event match {
+            .key_down(key, mods) => self.keyboard(key.*, mods.*),
+            .focus_lost => {
+                self.release();
+                true
+            },
+            .mouse_wheel(steps) => {
+                let point = self.pointer.*;
+                return false while not self.camera.stage.*.contains(point) or steps.* == 0i32;
+                let k = if steps.* > 0i32 { 1.2f32 } else { 1.0f32 / 1.2f32 }
+                self.camera.zoom_at(point, self.camera.zoom.* * k);
+                true
+            },
+            .mouse_down(x, y, b) => {
+                return false while b.* != 1u8 and b.* != 2u8;
+                let point = app.surface_point(Vec2.new(x.*.as(f32), y.*.as(f32)));
+                self.pointer.* = point;
+                self.dragging.* = self.camera.stage.*.contains(point);
+                if b.* == 1u8 and not self.dragging.* {
+                    self.pressed.* = app.hit_test_tag(point);
+                }
+                true
+            },
+            .mouse_move(x, y) => {
+                if x.* < 0i32 or y.* < 0i32 {
+                    self.release();
+                    self.pointer.* = Vec2.new(-1.0f32, -1.0f32);
+                    return true;
+                }
+                let point = app.surface_point(Vec2.new(x.*.as(f32), y.*.as(f32)));
+                let delta = point.sub(self.pointer.*);
+                self.pointer.* = point;
+                if self.dragging.* {
+                    self.camera.translate(delta);
+                    return true;
+                }
+                let next = app.hit_test_tag(point);
+                let changed = self.hover.* != next;
+                self.hover.* = next;
+                changed
+            },
+            .mouse_up(x, y, b) => {
+                return false while b.* != 1u8 and b.* != 2u8;
+                let point = app.surface_point(Vec2.new(x.*.as(f32), y.*.as(f32)));
+                let pressed = self.pressed.*;
+                self.release();
+                let tag? = pressed else { return true; }
+                if app.hit_test_tag(point) == tag {
+                    return self.action(tag);
+                }
+                true
+            },
+            _ => false,
+        }
+    }
+}

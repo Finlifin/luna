@@ -1,0 +1,105 @@
+mod tests;
+mod camera;
+mod files;
+mod viewer;
+
+use silver_desktop.{DesktopKey, DesktopWindow}
+use std.prelude.*;
+use viewer.{Surface, Viewer}
+
+const SAMPLE: str = "packages/silver_svg/examples/landscape/valley.svg";
+
+fn snapshot(path: str, dest: str) -> i32 {
+    var surface = Surface.new(1100u32, 740u32, 1.0f32)! {
+        _ => return 1i32,
+    }
+    var viewer = Viewer.new(surface.stage());
+    viewer.open(path);
+    if viewer.doc.source.is_empty() {
+        let _ = std.fmt.println("{}", viewer.status);
+        return 2i32;
+    }
+    viewer.draw(surface.ref)! {
+        _ => return 3i32,
+    }
+    if viewer.render_failed {
+        let _ = std.fmt.println("{}", viewer.status);
+        return 3i32;
+    }
+    let ppm = surface.app.encode_ppm_rgb();
+    std.fs.write_bytes(dest, ppm.ref)! {
+        _ => return 4i32,
+    }
+    0i32
+}
+
+fn desktop(path: str) -> i32 {
+    var win = DesktopWindow.open("Silver SVG", 1100u32, 740u32)! {
+        _ => {
+            let _ = std.fmt.println("Silver SVG needs a Wayland display and libsilver_window.so");
+            return 1i32;
+        },
+    }
+    let (w, h) = win.physical_size();
+    var surface = Surface.new(w, h, win.dpi_scale())! {
+        _ => return 2i32,
+    }
+    var viewer = Viewer.new(surface.stage());
+    viewer.open(path);
+    var dirty = true;
+    var resize = false;
+    while true {
+        for _ in 0usize..128usize {
+            let event? = win.poll_event() else { break; }
+            event.ref match {
+                .quit => return 0i32,
+                .backend_failed => return 3i32,
+                .key_down(key, _) if key.* == DesktopKey.escape => return 0i32,
+                .resized(_, _) => {
+                    resize = true;
+                    dirty = true;
+                },
+                .exposed => {
+                    dirty = true;
+                },
+                _ => {
+                    if viewer.input(event.ref, surface.app.ref) {
+                        dirty = true;
+                    }
+                },
+            }
+        }
+        if dirty and win.frame_ready() {
+            if resize {
+                let (width, height) = win.physical_size();
+                surface = Surface.new(width, height, win.dpi_scale())! {
+                    _ => return 4i32,
+                }
+                viewer.camera.resize(surface.stage());
+                viewer.release();
+                resize = false;
+            }
+            viewer.draw(surface.ref)! {
+                _ => return 5i32,
+            }
+            dirty = not win.present_bytes(surface.app.rgba_bytes());
+        }
+        win.wait_event();
+    }
+    0i32
+}
+
+pub fn main() -> i32 {
+    let args = std.env.args()! {
+        _ => return 1i32,
+    }
+    return desktop(SAMPLE) while args.len() < 2usize;
+    if args[1].as_str() == "--snapshot" {
+        if args.len() < 3usize {
+            let _ = std.fmt.println("Usage: svg_viewer --snapshot OUTPUT.ppm [FILE.svg]");
+            return 1i32;
+        }
+        return snapshot(if args.len() >= 4usize { args[3].as_str() } else { SAMPLE }, args[2].as_str());
+    }
+    desktop(args[1].as_str())
+}

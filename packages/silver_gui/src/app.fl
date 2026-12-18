@@ -502,6 +502,13 @@ impl SilverApp {
         self.hit_test_tag(self.surface_point(point))
     }
 
+    -- Borrow the completed CPU surface for custom drawing before presentation.
+    -- A worker-owned or GPU frame has no writable application-side canvas.
+    pub fn software_canvas(*self) -> &self ?*RasterCanvas {
+        return null while self.raster.gpu.* or self.raster.busy.*;
+        self.backend.canvas()
+    }
+
     pub fn rgba_bytes(*self) -> &self Slice<u8> = self.backend.canvas().framebuffer().rgba_bytes();
 
     pub fn render_component(*self, component: *T) -> !GuiErr FrameSubmission

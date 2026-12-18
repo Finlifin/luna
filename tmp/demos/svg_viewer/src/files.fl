@@ -1,0 +1,70 @@
+use silver_gui.Size;
+use silver_svg.{SvgErr, intrinsic_size, render_svg}
+use std.prelude.*;
+use std.process.Command;
+
+enum OpenErr {
+    ReadFailed,
+    Invalid(SvgErr),
+    NoPicker,
+}
+
+struct Document {
+    path: String,
+    source: String,
+    size: Size,
+}
+
+impl Document {
+    fn read(path: str) -> !OpenErr Self {
+        let meta = std.fs.metadata(path)! {
+            _ => return error OpenErr.ReadFailed,
+        }
+        return error OpenErr.ReadFailed while not meta.is_file();
+        return error OpenErr.Invalid(SvgErr.LimitExceeded) while meta.len() > 4194304u64;
+        let raw = std.fs.read_to_string(path)! {
+            _ => return error OpenErr.ReadFailed,
+        }
+        let size = intrinsic_size(raw.as_str())! {
+            e => return error OpenErr.Invalid(e),
+        }
+
+        -- Validate the entire document before replacing the current view.
+        let _ = render_svg(raw.as_str(), 64u32, 64u32)! {
+            e => return error OpenErr.Invalid(e),
+        }
+        Document { path: String.from_str(path), source: raw, size: size }
+    }
+
+    fn name(*self) -> &self str {
+        let path = self.path.as_str();
+        std.path.Path.new(path).file_name().unwrap_or(path)
+    }
+}
+
+-- Cancellation keeps the current document. Never interpolate paths into a shell.
+fn choose(kde: bool) -> !OpenErr ?String {
+    var cmd = Command<>.new(if kde { "kdialog" } else { "zenity" });
+    if kde {
+        let _ = cmd.arg("--getopenfilename");
+        let _ = cmd.arg(".");
+        let _ = cmd.arg("*.svg *.SVG|SVG files");
+        let _ = cmd.arg("--title");
+        let _ = cmd.arg("Open SVG");
+    } else {
+        let _ = cmd.arg("--file-selection");
+        let _ = cmd.arg("--title=Open SVG");
+        let _ = cmd.arg("--file-filter=SVG files | *.svg *.SVG");
+    }
+    let output = cmd.output()! {
+        _ => return error OpenErr.NoPicker,
+    }
+    return null while output.status.code() matches 1i32?;
+    return error OpenErr.NoPicker while not output.status.success();
+    let line = output.stdout_str()! {
+        _ => return error OpenErr.ReadFailed,
+    }
+    let path = line.strip_suffix("\n").unwrap_or(line);
+    return null while path.is_empty();
+    String.from_str(path)
+}
