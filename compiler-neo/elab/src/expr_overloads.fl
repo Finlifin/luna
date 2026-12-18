@@ -1,0 +1,144 @@
+{-
+    Binary suffixes are ordinary str arguments of an operator protocol.
+    Resolve the protocol by declaration identity, then use the same
+    transactional selection and receiver adaptation as a method call.
+-}
+use expr_protocol_calls.ProtocolCall;
+use exprs.{Expressions, ty}
+use luna_base.DeclId;
+use luna_body_ir.{ExprId, RawOp}
+use luna_fcu.Fcu;
+use luna_hir.HirNode;
+use luna_pool.{RawTermTag, TermId, TypeRef}
+use std.prelude.*;
+use unit_elab.ElabErr;
+
+struct Operation {
+    protocol: str,
+    member: str,
+    rhs: bool = false,
+    suffix: ?str = null,
+    comparison: bool = false,
+}
+
+derive Clone, Copy for Operation;
+
+fn binary_operation(symbol: str) -> ?Operation {
+    symbol match {
+        "==" or "!=" => return Operation { protocol: "Eq", member: if symbol == "==" { "eq" } else { "ne" }, rhs: true, comparison: true },
+        "<" => return Operation { protocol: "Ord", member: "lt", comparison: true },
+        "<=" => return Operation { protocol: "Ord", member: "le", comparison: true },
+        ">" => return Operation { protocol: "Ord", member: "gt", comparison: true },
+        ">=" => return Operation { protocol: "Ord", member: "ge", comparison: true },
+        _ => {},
+    }
+    let base = symbol.slice(0u64, 1u64)?;
+    let suffix = symbol.slice(1u64, symbol.len().as(u64))?;
+    let (trait_name, method) = base match {
+        "+" => ("Add", "add"),
+        "-" => ("Sub", "sub"),
+        "*" => ("Mul", "mul"),
+        "/" => ("Div", "div"),
+        "%" => ("Rem", "rem"),
+        "<" => ("Lt", "lt"),
+        ">" => ("Gt", "gt"),
+        _ => return null,
+    }
+    Operation { protocol: trait_name, member: method, rhs: true, suffix: suffix }
+}
+
+impl:overloads Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
+    fn protocol_operator(*self, n: HirNode, op: Operation, left: ExprId, right: ?ExprId) -> !ElabErr ExprId {
+        let iface = ingest.builtin_trait(fc, self.input.*, op.protocol).ok_or(ElabErr.TypeMismatch)!;
+        let arguments = self.operator_parameters(op, right)!;
+        self.invoke_operator(n, iface, op, left, right, arguments.as_slice())
+    }
+
+    fn operator_parameters(*self, op: Operation, right: ?ExprId) -> !ElabErr Vec<TypeRef> {
+        var args = Vec<TypeRef>.new();
+        if op.rhs {
+            args.push(self.value_type(right.ok_or(ElabErr.InvalidCall)!));
+        }
+        if op.suffix is suffix? do {
+            let text = fc.strings.lookup(suffix).ok_or(ElabErr.InvalidType)!;
+            args.push(ty(fc.pool.alloc_term(RawTermTag.VAL_STR, text.raw_u32())));
+        }
+        args
+    }
+
+    fn invoke_operator(*self, n: HirNode, iface: DeclId, op: Operation, left: ExprId, right: ?ExprId, parameters: Slice<TypeRef>) -> !ElabErr ExprId {
+        var subject = self.value_type(left);
+        while self.pointee(subject) is inner? do {
+            if self.trial_method(subject, iface, parameters, false)!.is_some() {
+                break;
+            }
+            subject = inner;
+        }
+        let key = fc.strings.lookup(op.member).ok_or(ElabErr.InvalidCall)!;
+        let invocation = self.commit_method(n, subject, key, left, iface, parameters)!;
+        let call = self.adapt_receiver(n, invocation, subject)!;
+        let slot = call.witness.ok_or(ElabErr.InvalidCall)!;
+        let evidence = ProtocolCall { slot: slot, record: self.unit.*.body.body.witnesses_slice()[slot.index()].* }
+        let signature = self.callable(self.value_type(call.callee).core).ok_or(ElabErr.InvalidCall)!;
+        var values = Vec<ExprId>.new();
+        values.push(call.receiver.ok_or(ElabErr.InvalidCall)!);
+        if right is operand? do {
+            let ty_rhs = self.value_type(operand);
+            let formal = self.signature_term(signature, 3usize)!;
+            if self.phase() == .runtime_phase and self.pointee(ty(formal)) == ty(ty_rhs.core) {
+                values.push(self.emit(n, RawOp.ADDRESS_OF, operand.raw_u32().as(u64), self.pointer_to(ty_rhs)));
+            } else {
+                values.push(operand);
+            }
+        }
+        let value = self.protocol_apply(n, evidence, call.callee, values.as_slice())!;
+        return error ElabErr.TypeMismatch while op.comparison and self.value_type(value) != ty(TermId.TY_BOOL);
+        value
+    }
+}
+
+test binary_protocols_use_the_selected_impl_and_actual_rhs {
+    let source =
+        "trait Add where .Rhs:Type = Self, .postfix:str = \"\" { assoc Output:Type; fn add(self,rhs:Rhs) -> Output; } struct Flag {} impl Add<.Rhs = bool> for Flag { assoc Output:Type = bool; fn add(self, rhs:bool) -> bool {rhs} } fn run(x:Flag,y:bool) -> bool {x + y}";
+    var code = 0u16;
+    let body = expr_tests.program(source, code.ref, .builtin_protocols = true).unwrap();
+    std.panic.assert_eq(body.witnesses_slice().len(), 1usize);
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.CALL_TRAIT_WITNESS));
+    std.panic.assert(expr_tests.program(source, code.ref) matches error ElabErr.TypeMismatch);
+    std
+        .panic
+        .assert(
+            expr_tests
+                .program(
+                    "trait Add where .Rhs:Type = Self, .postfix:str = \"\" { assoc Output:Type; fn add(self,rhs:Rhs) -> Output; } struct Flag {} impl Add<.Rhs = bool> for Flag { assoc Output:Type = bool; fn add(self, rhs:bool) -> bool {rhs} } fn run(x:Flag,y:bool) -> bool {x +% y}",
+                    code.ref,
+                    .builtin_protocols = true,
+                )
+                matches error ElabErr.InvalidCall,
+        );
+}
+
+test comparison_protocols_borrow_arguments_and_keep_the_selected_witness {
+    var code = 0u16;
+    let source =
+        "trait Eq where .Rhs: Type = Self { fn eq(*self, other:*Rhs) -> bool; } struct Key {} impl Eq for Key { fn eq(*self, other:*Key) -> bool { true } } fn compare(x:Key, y:Key) -> bool {x == y}";
+    let body = expr_tests.program(source, code.ref, .builtin_protocols = true).unwrap();
+    var refs = 0usize;
+    let ops = body.ops_slice();
+    for i in 0usize..ops.len() {
+        if ops[i].* == RawOp.ADDRESS_OF {
+            refs += 1usize;
+        }
+    }
+    std.panic.assert_eq(refs, 2usize);
+    std.panic.assert_eq(body.witnesses_slice().len(), 1usize);
+}
+
+test operator_postfix_is_a_regular_comptime_string_argument {
+    let source =
+        "trait Sub where .Rhs: Type = Self, .postfix:str = \"\" { assoc Output:Type; fn sub(self,rhs:Rhs) -> Output; } impl Sub<.postfix = \"%\"> for u32 { assoc Output:Type = u32; fn sub(self, rhs:u32) -> u32 {rhs} } fn run(x:u32,y:u32) -> u32 { x -% y }";
+    var code = 0u16;
+    let body = expr_tests.program(source, code.ref, .builtin_protocols = true).unwrap();
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.CALL_TRAIT_WITNESS));
+    std.panic.assert(not expr_tests.contains(body.ref, RawOp.INT_SUB));
+}

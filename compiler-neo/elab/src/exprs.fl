@@ -70,6 +70,7 @@ struct Expressions where quote fc: *Fcu, OwnerPhase: Type {
     impl use @control.control;
     impl use @literals.literals;
     impl use @operators.operators;
+    impl use @expr_overloads.overloads;
     impl use @patterns.patterns;
     impl use @calls.calls;
     impl use @call_goals.goals;

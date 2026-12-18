@@ -23,6 +23,23 @@ where
         let node = input.hir.node(HirNodeId.new(i).unwrap()).unwrap();
         let token? = node.token else { continue; }
         let text? = fc.strings.get(token) else { continue; }
+        if node.element is .expr(expr) do {
+            if input.hir.expr_tag(expr) == .binary {
+                if expr_overloads.binary_operation(text) is op? do {
+                    if op.suffix is suffix? do {
+                        -- Interning can grow the source string pool. Own the
+                        -- suffix before passing it back into that pool.
+                        continue while fc.strings.lookup(suffix).is_some();
+                        var saved = String<>.new();
+                        saved.push_str(suffix);
+                        let _ = fc.strings.intern(saved.as_str())! {
+                            _ => return,
+                        }
+                    }
+                }
+                continue;
+            }
+        }
         continue while not text.starts_with("\"");
         let decoded = decode_string_literal(text)! {
             _ => continue,
