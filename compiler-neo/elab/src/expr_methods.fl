@@ -771,8 +771,13 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         arguments: Slice<TypeRef>,
     ) -> !ElabErr ?Invocation {
         if qualified is iface? do {
+            -- Inline observation checks a signature before the generator
+            -- runs. Only its rollback-only trial can use this provisional
+            -- receiver. The selected path must still select a real impl.
+            -- Exhaust pointer lookup before deferring the pointee.
+            let probing = self.observing_inline.* and (receiver.is_none() or self.pointee(t).is_none());
             if
-                (self.phase() == .comptime_phase or self.quote_scope.*.is_some())
+                (self.phase() == .comptime_phase or self.quote_scope.*.is_some() or probing)
                     and not t.has_runtime_env()
                     and (self.frame_dependent(t.core, 0u32)!)
             {
@@ -1037,4 +1042,40 @@ test borrowed_caller_parameter_is_lifted_under_generic_method_binders {
             )
             .unwrap();
     std.panic.assert_eq(body.witnesses_slice().len(), 1usize);
+}
+
+test inline_probe_checks_dependent_member_and_commits_only_concrete_evidence {
+    var code = 0u16;
+    let b =
+        expr_tests
+            .program(
+                "trait Tag { fn give() -> u32; } impl Tag for u32 { fn give() -> u32 { 42u32 } } "
+                "pure comptime fn Choose(flag:bool) -> Type { if flag { u32 } else { bool } } "
+                "fn run() -> u32 { inline if true { const t = Choose(true); t.as(Tag).give() } else { 0u32 } }",
+                code.ref,
+            )
+            .unwrap();
+    std.panic.assert_eq(b.witnesses_slice().len(), 1usize);
+    let chosen = b.witnesses_slice()[0usize].*;
+    std.panic.assert(chosen.kind matches .frozen_impl(_));
+    std.panic.assert_eq(chosen.subject, ty(TermId.ty_u32));
+
+    let absent =
+        expr_tests
+            .program(
+                "trait Tag { fn give() -> u32; } impl Tag for u32 { fn give() -> u32 { 42u32 } } "
+                "pure comptime fn Choose(flag:bool) -> Type { if flag { u32 } else { bool } } "
+                "fn run() -> u32 { inline if true { const t = Choose(false); t.as(Tag).give() } else { 0u32 } }",
+                code.ref,
+            );
+    std.panic.assert(absent.is_err());
+    let wrong =
+        expr_tests
+            .program(
+                "trait Tag { fn give() -> bool; } "
+                "pure comptime fn Choose(flag:bool) -> Type { if flag { u32 } else { bool } } "
+                "fn run() -> u32 { inline if false { const t = Choose(false); t.as(Tag).give() } else { 0u32 } }",
+                code.ref,
+            );
+    std.panic.assert(wrong matches error ElabErr.TypeMismatch);
 }
