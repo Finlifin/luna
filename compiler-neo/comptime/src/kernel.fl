@@ -10,6 +10,7 @@ use std.prelude.*;
 use val.ComptimeVal;
 
 struct Frame {
+    instance: ?TermId = null,
     closure: ComptimeVal = ComptimeVal.UNINIT,
     base: usize,
     first: usize,
@@ -163,6 +164,49 @@ impl Vm {
         ComptimeVal.from_term_id(term)
     }
 
+    -- A specialized function is a normal interned VAL_FN. Never edit
+    -- the shared declaration bytecode when a caller supplies arguments.
+    fn instance_value(*self, f: Frame, decl: u32, tail: Slice<u32>) -> !ComptimeErr ComptimeVal {
+        let pool = self.pool.*;
+        return error ComptimeErr.InvalidBody while DeclId.new(decl).is_none();
+        if tail.is_empty() {
+            return ComptimeVal.from_term_id(pool.alloc_term(RawTermTag.VAL_FN_NULLARY, decl));
+        }
+        var words = Vec<u32>.new();
+        words.push(decl);
+        words.push(tail.len().as(u32));
+        for j in 0usize..tail.len() {
+            let term = TermId.from_raw(tail[j].*).ok_or(ComptimeErr.InvalidBody)!;
+            words.push(self.specialize(f, term)!.raw_u32());
+        }
+        ComptimeVal.from_term_id(pool.intern(RawTermTag.VAL_FN, 0u32, words.as_slice()))
+    }
+
+    fn instance_of(*self, f: Frame, i: Inst) -> !ComptimeErr ?TermId {
+        return null while i.op == RawOp.CALL_TRAIT_WITNESS.raw;
+        let id? = self.get(f, i.x)!.as_term_id() else { return null; }
+        return id while self.pool.*.tag_of(id) == RawTermTag.VAL_FN;
+        null
+    }
+
+    fn specialize(*self, f: Frame, term: TermId) -> !ComptimeErr TermId {
+        let pool = self.pool.*;
+        return error ComptimeErr.InvalidBody while not pool.contains(term);
+        let instance? = f.instance else { return term; }
+        return term while pool.tag_of(term) == RawTermTag.PRIMITIVE;
+        let n = pool.extra_word(instance, 1usize).ok_or(ComptimeErr.InvalidBody)!.as(usize);
+        return error ComptimeErr.InvalidBody while n + 2usize != pool.extra_slice(instance).len_usize();
+        var args = Vec<TypeRef>.new();
+        for j in 0usize..n {
+            let t = TermId.from_raw(pool.extra_word(instance, j + 2usize).unwrap()).ok_or(ComptimeErr.InvalidBody)!;
+            return error ComptimeErr.InvalidBody while not pool.contains(t);
+            args.push(TypeRef.pure_core(t));
+        }
+        let actual = pool.subst_term(term, args.as_slice());
+        return error ComptimeErr.EscapingReference while actual.has_runtime_env();
+        actual.core
+    }
+
     fn callable(*self, f: Frame, inst: Inst) -> !ComptimeErr DeclId {
         if inst.op == RawOp.CALL_TRAIT_WITNESS.raw {
             let decl? = DeclId.new(inst.x) else { return error ComptimeErr.InvalidBody; }
@@ -219,13 +263,28 @@ impl Vm {
         bc
     }
 
-    fn external(*self, id: DeclId, args: Slice<ComptimeVal>) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr ComptimeVal {
+    fn external(
+        *self,
+        id: DeclId,
+        args: Slice<ComptimeVal>,
+        .instance: ?TermId = null,
+    ) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr ComptimeVal {
         let bc = self.load_code(id)#!;
-        tier1.run(self, bc.ref, args)#
+        tier1.run(self, bc.ref, args, .instance = instance)#
     }
 
     fn apply(*self, f: Frame, inst: Inst, tail: Slice<u32>) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr void {
-        let value = self.operation(f, inst, tail)#!;
+        var step = inst;
+        if f.instance.is_some() {
+            step.ty = self.specialize(f, inst.ty)!;
+            if inst.op == RawOp.TYPE_VALUE.raw or inst.op == RawOp.COMPTIME_VALUE.raw {
+                step.x = self.specialize(f, TermId.from_raw(inst.x).ok_or(ComptimeErr.InvalidBody)!)!.raw_u32();
+            }
+            if inst.op == RawOp.INTRINSIC.raw and not tail.is_empty() {
+                step.y = self.specialize(f, TermId.from_raw(inst.y).ok_or(ComptimeErr.InvalidBody)!)!.raw_u32();
+            }
+        }
+        let value = self.operation(f, step, tail)#!;
         self.put(f, inst.dst, value)
     }
 
@@ -282,7 +341,8 @@ impl Vm {
                 ComptimeVal.UNIT
             },
             13u8 => self.slots.read(f.base + x.as(usize)),
-            14u8 or 57u8 or 58u8 or 60u8 or 61u8 => self.arena.allocate(ArenaObjKind.FUNCTION, i.ty, x, 0usize, 0usize),
+            57u8 => self.instance_value(f, x, tail),
+            14u8 or 58u8 or 60u8 or 61u8 => self.arena.allocate(ArenaObjKind.FUNCTION, i.ty, x, 0usize, 0usize),
             19u8 => ComptimeVal.null_of(i.ty),
             28u8 or 30u8 => {
                 let val = self.get(f, y)!;

@@ -115,6 +115,14 @@ impl:operands Walk<A, a> where A :- Allocator, quote a: lift *A {
                     count = size;
                 }
             },
+            57u8 => {
+                return error ComptimeErr.InvalidBody while inputs.len_usize() % 2usize != 0usize;
+                for j in 0usize..inputs.len_usize() / 2usize {
+                    let pos = start + 2usize * j;
+                    return error ComptimeErr.EscapingReference while self.extra(pos + 1usize)! != 0u32;
+                    tail.push(self.extra(pos)!);
+                }
+            },
             42u8 => {
                 count = inputs.len_usize();
                 if count > 0usize {

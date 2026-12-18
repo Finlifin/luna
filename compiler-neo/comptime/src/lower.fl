@@ -157,8 +157,12 @@ fn lower(b: *BodyIr<.A = A, .allocator = a>, id: ExprId) -> !ComptimeErr Step wh
                         other = subject.core.raw_u32();
                     }
                 },
-                .function { decl, arguments: _ }
-                or .planned { decl, has_plan: _, arguments: _ }
+                .function { decl, arguments } => {
+                    return error ComptimeErr.EscapingReference while not arguments.runtime.is_empty();
+                    i.x = decl.raw_u32();
+                    args = arguments.types;
+                },
+                .planned { decl, has_plan: _, arguments: _ }
                 or .comptime_call { decl, statements: _, arguments: _, observations: _ } => i.x = decl.raw_u32(),
                 _ => return error ComptimeErr.UnsupportedOp,
             },

@@ -179,3 +179,41 @@ test centralized_field_bindings_query_nominal_shapes_through_the_vm {
         std.panic.assert_eq(result.unwrap(), expected[i].*);
     }
 }
+
+test generic_calls_keep_distinct_arguments_on_reused_bytecode {
+    var target = TargetSpec.host_x86_64_linux();
+    target.pointer_bits = 32u8;
+    var fc = Fcu<>.new(target);
+    let file =
+        frontend(
+            "pub const mark = { __flurry_intrinsic_enum: true } ^attrs.compilation.mark enum Scalar { wrapping_sub, } pure comptime fn difference(a:T,b:T) -> T where T { unsafe { Scalar.wrapping_sub'intrinsic(a,b).as(T) } } pure comptime fn forward(x:T,y:T) -> T where T { difference(x,y) } const small = forward(0u8,1u8); const large = forward(0usize,1usize);",
+            fc.ref.strings,
+        );
+    var input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
+    input.builtin_root = file.module;
+    input.attrs_root = file.module;
+    var pt = PerThread<fc.ref>.new(0u8);
+    register(input, pt.ref);
+    let functions = ["difference", "forward"];
+    for i in 0usize..functions.len() {
+        let decl = infra_tests.find(fc.ref, input, functions[i].*);
+        let published = elaborate_and_publish_body(pt.ref, input, decl)# {
+            emit_diag(d) => std.panic.panic("generic operation failed {} at {}", d.code.number, i),
+        }
+        published.unwrap();
+    }
+    let names = ["small", "large", "small"];
+    for i in 0usize..names.len() {
+        let id = infra_tests.find(fc.ref, input, names[i].*);
+        let result = elaborate_const_val(pt.ref, input, id)# {
+            emit_diag(d) => std.panic.panic("generic evaluation failed {} at {}", d.code.number, i),
+        }
+        let value = result.unwrap();
+        if i == 1usize {
+            std.panic.assert_eq(fc.ref.pool.tag_of(value), RawTermTag.VAL_INT_BIG);
+            std.panic.assert_eq(fc.ref.pool.extra_word(value, 1usize).unwrap(), u32.MAX);
+        } else {
+            std.panic.assert_eq(value, fc.ref.pool.alloc_term(RawTermTag.VAL_INT, 255u32));
+        }
+    }
+}

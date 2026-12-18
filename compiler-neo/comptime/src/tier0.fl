@@ -51,6 +51,7 @@ fn run(
     bc: *ComptimeBc<>,
     args: Slice<ComptimeVal>,
     .expression: ?ExprId = null,
+    .instance: ?TermId = null,
 ) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr ComptimeVal where A :- Allocator, quote a: lift *A {
     let root? = (if expression.is_some() { expression } else { body.root.* }) else { return error ComptimeErr.InvalidBody; }
     let n = body.expr_count();
@@ -63,6 +64,7 @@ fn run(
             machine.owner.* = body.owner.*.raw_u32();
         }
         f = machine.enter(n)!;
+        f.instance = instance;
     } else {
         bc.num_regs.* = n.min(255usize).as(u8);
         bc.spill_slots.* = (n - bc.num_regs.*.as(usize)).as(u16);
@@ -73,7 +75,7 @@ fn run(
     for i in 0usize..locals.len() {
         let ty = locals[i].ty.core.*;
         if vm is machine? do {
-            machine.local(ty, if i < args.len() { args[i].* } else { ComptimeVal.UNINIT })!;
+            machine.local(machine.specialize(f, ty)!, if i < args.len() { args[i].* } else { ComptimeVal.UNINIT })!;
         } else {
             bc.consts.push(ty);
         }
@@ -167,10 +169,11 @@ impl Walk<A, a> where A :- Allocator, quote a: lift *A {
                 self.invoke_closure(machine, value, argv.as_slice())#!
             } else {
                 let target = machine.callable(self.frame.*, inst)!;
+                let bound = machine.instance_of(self.frame.*, inst)!;
                 if target == self.body.*.owner.* {
-                    run(machine, self.body.*, self.bc.*, argv.as_slice())#!
+                    run(machine, self.body.*, self.bc.*, argv.as_slice(), .instance = bound)#!
                 } else {
-                    machine.external(target, argv.as_slice())#!
+                    machine.external(target, argv.as_slice(), .instance = bound)#!
                 }
             }
             for i in 0usize..argv.len() {
@@ -202,7 +205,7 @@ impl Walk<A, a> where A :- Allocator, quote a: lift *A {
         }
         if self.vm.* is machine? do {
             machine.tick()!;
-            machine.check_phase(ty, source)!;
+            machine.check_phase(machine.specialize(self.frame.*, ty)!, machine.specialize(self.frame.*, source)!)!;
         } else {
             let _ = self.jump(CHARGE, ty.raw_u32(), source.raw_u32())!;
             self.bc.*.cold_spans.push(b.spans_slice()[id.index()].*);
