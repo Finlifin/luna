@@ -65,23 +65,23 @@ impl Debug for ConversionErr {
 }
 
 pub trait Into where Target {
-    fn into(self) -> Target;
+    fn into(self) -> &self Target;
 }
 
 pub trait From where Source {
-    fn from(source: Source) -> Self;
+    fn from(source: Source) -> &source Self;
 }
 
 pub trait TryInto where Target {
     assoc Err: Type;
 
-    fn try_into(self) -> !Err Target;
+    fn try_into(self) -> &self !Err Target;
 }
 
 pub trait TryFrom where Source {
     assoc Err: Type;
 
-    fn try_from(source: Source) -> !Err Self;
+    fn try_from(source: Source) -> &source !Err Self;
 }
 
 pub trait AsRef where Target: Type {
@@ -112,7 +112,7 @@ where
     Target,
     requires Target :- From<Source>,
 {
-    fn into(self) -> Target {
+    fn into(self) -> &self Target {
         Target.as(From<Source>).from(self)
     }
 }
@@ -125,7 +125,7 @@ where
 {
     assoc Err: Type = InfallibleErr;
 
-    fn try_from(source: Source) -> !InfallibleErr Self {
+    fn try_from(source: Source) -> &source !InfallibleErr Self {
         source.as(Into<Target>).into()
     }
 }
@@ -138,7 +138,7 @@ where
 {
     assoc Err: Type = Target.as(TryFrom<Source>).Err;
 
-    fn try_into(self) -> !Err Target {
+    fn try_into(self) -> &self !Err Target {
         Target.as(TryFrom<Source>).try_from(self)
     }
 }
