@@ -453,7 +453,17 @@ fn query(
             .ready(ComptimeVal.from_term_id(result))
         },
 
-        12u32 or 25u32 => {
+        12u32 => {
+            let printer = type_display.TypePrinter { fc: fc, input: input }
+            let text = printer.format(TypeRef.pure_core(t));
+            let key = fc.strings.intern(text.as_str())! {
+                _ => return failed(),
+            }
+            let word = fc.pool.alloc_term(RawTermTag.val_str, key.raw_u32());
+            .ready(ComptimeVal.from_term_id(word))
+        },
+
+        25u32 => {
             let owner? = d else { return failed(); }
             let md = fc.metadata(owner)! {
                 _ => return failed(),

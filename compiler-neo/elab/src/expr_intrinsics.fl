@@ -401,6 +401,25 @@ impl:intrinsic_calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
         sig
     }
 
+    fn type_identity_call(*self, n: HirNode, d: DeclId, name: bool) -> !ElabErr ExprId {
+        let sig = self.staged_signature(n, d, 1usize)!;
+        let out = if name { TermId.ty_str } else { TermId.ty_u128 }
+        return error ElabErr.InvalidDeclaration while self.signature_term(sig, 2usize)! != TermId.ty_type
+            or self.signature_term(sig, 0usize)! != out;
+
+        let mark = self.unit.*.body.checkpoint();
+        let arg = self.child(n, 1usize)!;
+        let before = self.staging.*;
+        self.staging.* = true;
+        let source = self.check(arg, ty(TermId.ty_type));
+        self.staging.* = before;
+        let subject = source!;
+        let selector = if name { 12u8 } else { 11u8 }
+        let data = luna_body_ir.pack_sub(selector, subject.raw_u32());
+        let call = self.emit(n, RawOp.reflect_unary, data, ty(out))!;
+        if self.phase() == .runtime_phase { self.fold_call(n, call, mark) } else { call }
+    }
+
     -- The operation is selected by the resolved compiler binding. Its
     -- result uses the declared collection constructor and element domain.
     fn metadata_list_call(*self, n: HirNode, d: DeclId, selector: u8) -> !ElabErr ExprId {
@@ -598,6 +617,7 @@ impl:intrinsic_calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
         let name = fc.strings.get(key).ok_or(ElabErr.InvalidDeclaration)!;
         return self.build_structure(n, d) while name == "build_struct";
         name match {
+            "type_name" or "type_id" => return self.type_identity_call(n, d, name == "type_name"),
             "enum_group_paths" => return self.metadata_list_call(n, d, 0u8),
             "enum_variant_paths" => return self.metadata_list_call(n, d, 1u8),
             "enum_variant_shapes" => return self.metadata_list_call(n, d, 2u8),
@@ -1066,4 +1086,22 @@ test vector_intrinsics_require_the_resolved_storage_binding {
             expr_tests.program(fake.as_str(), code.ref, .builtin_protocols = true, .attrs_protocols = true)
                 matches error ElabErr.TypeMismatch,
         );
+}
+
+test staged_type_identity_queries_check_the_binding_and_fold_in_runtime_code {
+    var code = 0u16;
+    let source =
+        "const name: comptime fn(Type) -> str = .type_name'builtin; "
+        "const id: comptime fn(Type) -> u128 = .type_id'builtin; "
+        "struct Point { x:u32, } comptime fn show(t:Type) -> str { name(t) } "
+        "fn display() -> str { show(Point) }";
+    let body = expr_tests.program(source, code.ref, .builtin_protocols = true).unwrap();
+    std.panic.assert(not expr_tests.contains(body.ref, RawOp.reflect_unary));
+    let staged =
+        "const id: comptime fn(Type) -> u128 = .type_id'builtin; comptime fn f(t:Type) -> u128 { id(t) }";
+    let query = expr_tests.program(staged, code.ref, .builtin_protocols = true).unwrap();
+    std.panic.assert(expr_tests.contains(query.ref, RawOp.reflect_unary));
+    let wrong =
+        "const id: comptime fn(Type) -> str = .type_id'builtin; comptime fn f(t:Type) -> str { id(t) }";
+    std.panic.assert(expr_tests.program(wrong, code.ref, .builtin_protocols = true).is_err());
 }
