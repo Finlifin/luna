@@ -610,7 +610,7 @@ struct ResourceNode {
     interior_generation: u32,
     nested_generation: u32,
     interior_gen_bump_expr: ExprId,
-    interior_kills: Vec<(Projection, u32, bool, ExprId)>,
+    interior_kills: Vec<(Projection, u32, u8, u8, ExprId)>,
     /// Whole-value overwrite/rebind epoch (bumped on `AssignLocal`/`AssignPlace`/`WritePtr`
     /// overwriting a `Drop`-owning resource or whole-slot `kill`, NOT on interior buffer
     /// reallocations like `ArenaAllocator.allocate` during `String.push_str`; Issue 0089).
@@ -630,34 +630,38 @@ struct ResourceNode {
 
 impl ResourceNode {
     fn view_generation(&self, dep: &ViewDep) -> u32 {
-        if dep.nested {
+        if dep.nested || dep.buffer_depth >= 2 {
             self.nested_generation
         } else {
             self.interior_generation
         }
     }
 
-    // Track interior buffer kills per projected field so reallocating one sibling
-    // field (e.g. `self.items.push(...)`) does not invalidate views of a disjoint
-    // inline sibling field (e.g. `self.gate.lock()`), while keeping whole-node and
-    // loaded/aliasing kills conservative (issues/0385).
+    // Track interior buffer kills per projected field and allocation depth range
+    // `[min_depth..=max_depth]` so:
+    // - reallocating one sibling inline field (`self.items.push(...)`) does not invalidate
+    //   views of a disjoint inline field (`self.gate.lock()` / `self.gates[i].lock()`, #0385/#0389);
+    // - reallocating an inner container buffer (`guard.as_ptr().push(...)` at depth 2) does not
+    //   invalidate an outer-buffer guard at depth 1 (#0390), while still invalidating depth-2
+    //   views into that inner buffer (`guard.as_ptr().as_slice()`).
     fn record_interior_kill(
         &mut self,
         field: &Projection,
         epoch: u32,
-        affects_nested: bool,
+        min_depth: u8,
+        max_depth: u8,
         site: ExprId,
     ) {
         self.interior_generation = self.interior_generation.max(epoch);
-        if affects_nested {
+        if max_depth >= 2 {
             self.nested_generation = self.nested_generation.max(epoch);
         }
         self.interior_gen_bump_expr = site;
         self.reallocated = true;
-        if let Some((_, previous, _, cause)) = self
+        if let Some((_, previous, _, _, cause)) = self
             .interior_kills
             .iter_mut()
-            .find(|(f, _, n, _)| f == field && *n == affects_nested)
+            .find(|(f, _, lo, hi, _)| f == field && *lo == min_depth && *hi == max_depth)
         {
             if epoch > *previous {
                 *previous = epoch;
@@ -665,7 +669,7 @@ impl ResourceNode {
             }
         } else {
             self.interior_kills
-                .push((field.clone(), epoch, affects_nested, site));
+                .push((field.clone(), epoch, min_depth, max_depth, site));
         }
     }
 
@@ -677,16 +681,18 @@ impl ResourceNode {
         let can_use_field = !dep.field_aliased
             && !dep.from_connect
             && !matches!(dep.field, Projection::DerefPath(_));
+        let dep_depth = dep.effective_buffer_depth();
         let matched = self
             .interior_kills
             .iter()
-            .filter(|(field, epoch, affects_nested, _)| {
+            .filter(|(field, epoch, min_depth, max_depth, _)| {
                 *epoch > ig
-                    && (!dep.nested || *affects_nested)
+                    && dep_depth >= *min_depth
+                    && dep_depth <= *max_depth
                     && (!can_use_field || !field.disjoint(&dep.field))
             })
-            .max_by_key(|(_, epoch, _, _)| *epoch)
-            .map(|(_, _, _, site)| *site);
+            .max_by_key(|(_, epoch, _, _, _)| *epoch)
+            .map(|(_, _, _, _, site)| *site);
         if matched.is_some() {
             return matched;
         }
@@ -762,6 +768,21 @@ struct ViewDep {
     /// an already-derived container interior view through `.unwrap()` or `.lock()` does
     /// NOT introduce cross-field aliasing with disjoint sibling inline fields.
     field_aliased: bool,
+    /// Allocation nesting depth of this interior view relative to `node` (`0` for inline
+    /// storage, `1` for direct owned buffer elements such as `self.lanes[i]` or its inline
+    /// lock guard, `2` for buffers owned by depth-1 elements such as `guard.as_ptr().as_slice()`).
+    buffer_depth: u8,
+}
+
+impl ViewDep {
+    #[inline]
+    fn effective_buffer_depth(&self) -> u8 {
+        if self.nested {
+            self.buffer_depth.max(2)
+        } else {
+            self.buffer_depth.max(1)
+        }
+    }
 }
 
 type DepSet = SmallVec<[ViewDep; 4]>;
@@ -818,6 +839,7 @@ fn insert_dep(set: &mut DepSet, dep: ViewDep) {
             && d.field == dep.field
             && d.strength == dep.strength
             && d.nested == dep.nested
+            && d.buffer_depth == dep.buffer_depth
             && d.origin_expr == dep.origin_expr
     }) {
         // Keep the earliest (stalest) generation/epoch when merging across loop iterations
@@ -1070,7 +1092,7 @@ impl TwoGraphState {
                             origin_expr: body.root,
                             indirect_deref: false,
                             from_connect: false,
-                            loaded_ptr: false, field_aliased: false,
+                            loaded_ptr: false, field_aliased: false, buffer_depth: 0,
                         },
                     );
                 }
@@ -1090,7 +1112,7 @@ impl TwoGraphState {
                         origin_expr: body.root,
                         indirect_deref: false,
                         from_connect: false,
-                        loaded_ptr: false, field_aliased: false,
+                        loaded_ptr: false, field_aliased: false, buffer_depth: 0,
                     },
                 );
             }
@@ -1268,8 +1290,11 @@ impl TwoGraphState {
             if let Some(node) = self.nodes.get_mut(cur.0 as usize) {
                 node.generation = node.generation.wrapping_add(1);
                 node.gen_bump_expr = cause_expr;
-                let next_int = node.interior_generation.wrapping_add(1);
-                node.record_interior_kill(&Projection::Whole, next_int, true, cause_expr);
+                let next_int = node
+                    .interior_generation
+                    .max(node.nested_generation)
+                    .wrapping_add(1);
+                node.record_interior_kill(&Projection::Whole, next_int, 1, u8::MAX, cause_expr);
                 node.rebind_generation = node.rebind_generation.wrapping_add(1);
                 node.rebind_bump_expr = cause_expr;
                 node.reallocated = true;
@@ -1300,14 +1325,15 @@ impl TwoGraphState {
     }
 
     fn bump_interior_generation(&mut self, id: ResourceNodeId, cause_expr: ExprId) {
-        self.bump_interior_generation_at(id, &Projection::Whole, true, cause_expr);
+        self.bump_interior_generation_at(id, &Projection::Whole, 1, u8::MAX, cause_expr);
     }
 
     fn bump_interior_generation_at(
         &mut self,
         id: ResourceNodeId,
         field: &Projection,
-        affects_nested: bool,
+        min_depth: u8,
+        max_depth: u8,
         cause_expr: ExprId,
     ) {
         let mut worklist = SmallVec::<[(ResourceNodeId, bool); 8]>::new();
@@ -1318,10 +1344,18 @@ impl TwoGraphState {
                 continue;
             }
             if let Some(node) = self.nodes.get_mut(cur.0 as usize) {
-                let next_int = node.interior_generation.wrapping_add(1);
+                let next_int = node
+                    .interior_generation
+                    .max(node.nested_generation)
+                    .wrapping_add(1);
                 let proj = if is_root { field } else { &Projection::Whole };
-                node.record_interior_kill(proj, next_int, affects_nested, cause_expr);
-                if affects_nested {
+                let (lo_d, hi_d) = if is_root {
+                    (min_depth, max_depth)
+                } else {
+                    (1, u8::MAX)
+                };
+                node.record_interior_kill(proj, next_int, lo_d, hi_d, cause_expr);
+                if max_depth >= 2 {
                     for &child in &node.contains {
                         worklist.push((child, false));
                     }
@@ -1342,8 +1376,11 @@ impl TwoGraphState {
                 node.alive = AliveState::Dead { kill_expr, reason };
                 node.generation = node.generation.wrapping_add(1);
                 node.gen_bump_expr = kill_expr;
-                let next_int = node.interior_generation.wrapping_add(1);
-                node.record_interior_kill(&Projection::Whole, next_int, true, kill_expr);
+                let next_int = node
+                    .interior_generation
+                    .max(node.nested_generation)
+                    .wrapping_add(1);
+                node.record_interior_kill(&Projection::Whole, next_int, 1, u8::MAX, kill_expr);
                 for &child in &node.contains {
                     worklist.push(child);
                 }
@@ -1422,8 +1459,8 @@ impl TwoGraphState {
                 self.nodes[i].rebind_bump_expr = other.nodes[i].rebind_bump_expr;
                 self.nodes[i].reallocated |= other.nodes[i].reallocated;
             }
-            for (field, epoch, affects_nested, site) in &other.nodes[i].interior_kills {
-                self.nodes[i].record_interior_kill(field, *epoch, *affects_nested, *site);
+            for (field, epoch, min_depth, max_depth, site) in &other.nodes[i].interior_kills {
+                self.nodes[i].record_interior_kill(field, *epoch, *min_depth, *max_depth, *site);
             }
             for (field, epoch, site) in &other.nodes[i].layout_writes {
                 self.nodes[i].record_layout_write(field, *epoch, *site);
@@ -1689,9 +1726,7 @@ impl LoopFixpointSnapshot {
                             let node = state.nodes.get(d.node.0 as usize)?;
                             let is_dead = matches!(node.alive, AliveState::Dead { .. });
                             let gen_stale = d.generation != node.generation;
-                            let int_stale = d
-                                .interior_generation
-                                .is_some_and(|ig| ig != node.view_generation(d))
+                            let int_stale = node.interior_invalidation(d).is_some()
                                 || d.rebind_generation
                                     .is_some_and(|rg| rg != node.rebind_generation);
                             let lay_stale = node.layout_invalidation(d).is_some();
@@ -1980,7 +2015,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             origin_expr,
                             indirect_deref: false,
                             from_connect: false,
-                            loaded_ptr: false, field_aliased: false,
+                            loaded_ptr: false, field_aliased: false, buffer_depth: 0,
                         },
                     );
                 }
@@ -2182,7 +2217,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             origin_expr: expr,
             indirect_deref: false,
             from_connect: false,
-            loaded_ptr: false, field_aliased: false,
+            loaded_ptr: false, field_aliased: false, buffer_depth: 0,
         };
         for (set, suspended) in &mut self.effect_comp_dep_sets {
             if *suspended {
@@ -2492,7 +2527,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         origin_expr: site.expr,
                         indirect_deref: false,
                         from_connect: false,
-                        loaded_ptr: false, field_aliased: false,
+                        loaded_ptr: false, field_aliased: false, buffer_depth: 0,
                     };
                     self.record_access_for_dep_at(state, &dep, fp.kind, field, site);
                 }
@@ -4336,7 +4371,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 origin_expr: expr,
                 indirect_deref: false,
                 from_connect: false,
-                loaded_ptr: false, field_aliased: false,
+                loaded_ptr: false, field_aliased: false, buffer_depth: 0,
             },
         );
         out
@@ -4469,7 +4504,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         origin_expr: expr,
                         indirect_deref: false,
                         from_connect: false,
-                        loaded_ptr: false, field_aliased: false,
+                        loaded_ptr: false, field_aliased: false, buffer_depth: 0,
                     },
                 );
                 deps
@@ -5129,7 +5164,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             origin_expr: expr,
                             indirect_deref: false,
                             from_connect: false,
-                            loaded_ptr: false, field_aliased: false,
+                            loaded_ptr: false, field_aliased: false, buffer_depth: 0,
                         },
                     );
                     self.record_comp_deps(&out);
@@ -5161,7 +5196,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                 origin_expr: expr,
                                 indirect_deref: false,
                                 from_connect: false,
-                                loaded_ptr: false, field_aliased: false,
+                                loaded_ptr: false, field_aliased: false, buffer_depth: 0,
                             },
                         );
                         union_deps(&mut out, &inner_deps);
@@ -6615,7 +6650,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             origin_expr: expr,
                             indirect_deref: false,
                             from_connect: false,
-                            loaded_ptr: false, field_aliased: false,
+                            loaded_ptr: false, field_aliased: false, buffer_depth: 0,
                         },
                     );
                     return out;
@@ -7065,7 +7100,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                         origin_expr: arm.body,
                                         indirect_deref: false,
                                         from_connect: false,
-                                        loaded_ptr: false, field_aliased: false,
+                                        loaded_ptr: false, field_aliased: false, buffer_depth: 0,
                                     };
                                     if let Some(slot_deps) =
                                         arm_state.local_deps.get_mut(ploc.index())
@@ -7453,7 +7488,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                 origin_expr: expr,
                                 indirect_deref: false,
                                 from_connect: false,
-                                loaded_ptr: false, field_aliased: false,
+                                loaded_ptr: false, field_aliased: false, buffer_depth: 0,
                             },
                         );
                     }
@@ -7472,7 +7507,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                 origin_expr: expr,
                                 indirect_deref: false,
                                 from_connect: false,
-                                loaded_ptr: false, field_aliased: false,
+                                loaded_ptr: false, field_aliased: false, buffer_depth: 0,
                             },
                         );
                     }
@@ -7801,7 +7836,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                 origin_expr: expr,
                                 indirect_deref: false,
                                 from_connect: false,
-                                loaded_ptr: false, field_aliased: false,
+                                loaded_ptr: false, field_aliased: false, buffer_depth: 0,
                             };
                             if let Some(slot_deps) = closure_state.local_deps.get_mut(ploc.index())
                             {
@@ -8044,7 +8079,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             origin_expr: expr,
                             indirect_deref: false,
                             from_connect: false,
-                            loaded_ptr: false, field_aliased: false,
+                            loaded_ptr: false, field_aliased: false, buffer_depth: 0,
                         },
                     );
                     self.record_comp_deps(&deps);
@@ -9067,16 +9102,20 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             .get(callee_decl.0)
             .map(|sig| self.pt.fcu.pool.extra_slice(sig.result_guarantees))
             .unwrap_or(&[]);
-        let mut nodes_to_bump_interior_gen: SmallVec<[(ResourceNodeId, Projection, bool); 4]> =
+        let mut nodes_to_bump_interior_gen: SmallVec<[(ResourceNodeId, Projection, u8, u8); 4]> =
             SmallVec::new();
-        let push_interior_bump = |list: &mut SmallVec<[(ResourceNodeId, Projection, bool); 4]>,
+        let push_interior_bump = |list: &mut SmallVec<[(ResourceNodeId, Projection, u8, u8); 4]>,
                                   nid: ResourceNodeId,
                                   proj: Projection,
-                                  affects_nested: bool| {
-            if let Some(existing) = list.iter_mut().find(|(n, p, _)| *n == nid && *p == proj) {
-                existing.2 |= affects_nested;
+                                  min_depth: u8,
+                                  max_depth: u8| {
+            if let Some(existing) = list
+                .iter_mut()
+                .find(|(n, p, lo, hi)| *n == nid && *p == proj && *lo == min_depth && *hi == max_depth)
+            {
+                let _ = existing;
             } else {
-                list.push((nid, proj, affects_nested));
+                list.push((nid, proj, min_depth, max_depth));
             }
         };
         let mut writes = CallWrites::default();
@@ -9482,9 +9521,8 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             if fp.kind == FootprintKind::Kill {
                                 let is_interior = fp.field_or_target.is_interior();
                                 if is_interior {
-                                    let is_direct = adep.interior_generation.is_none()
-                                        && !adep.indirect_deref
-                                        && SignatureGuarantee::decode(guarantees).any(|g| {
+                                    let is_alloc_only = SignatureGuarantee::decode(guarantees)
+                                        .any(|g| {
                                             matches!(
                                                 g,
                                                 SignatureGuarantee::KillAllocation(slot)
@@ -9500,7 +9538,39 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                                     | SignatureGuarantee::Kill(_)
                                             )
                                         });
-                                    let kill_proj = if !adep.loaded_ptr
+                                    let arg_pointee_is_owned = arg_exprs
+                                        .get(fp.slot as usize)
+                                        .copied()
+                                        .filter(|ae| ae.is_some() && ae.index() < self.body.node_count())
+                                        .and_then(|ae| match self.pt.fcu.pool.view(self.body.ty(ae).core) {
+                                            semantic_pool::TermData::Pointer(inner) => Some(inner),
+                                            _ => None,
+                                        })
+                                        .is_some_and(|inner| has_owned_storage(self.pt.fcu, inner, 0));
+                                    let (kill_min_depth, kill_max_depth) =
+                                        if adep.interior_generation.is_none() {
+                                            if !adep.indirect_deref && is_alloc_only {
+                                                (1u8, 1u8)
+                                            } else {
+                                                (1u8, u8::MAX)
+                                            }
+                                        } else if !adep.field_aliased
+                                            && !adep.from_connect
+                                            && !matches!(adep.field, Projection::DerefPath(_))
+                                            && arg_pointee_is_owned
+                                            && adep.buffer_depth >= 1
+                                        {
+                                            let target_depth = adep.buffer_depth.saturating_add(1);
+                                            if is_alloc_only {
+                                                (target_depth, target_depth)
+                                            } else {
+                                                (target_depth, u8::MAX)
+                                            }
+                                        } else {
+                                            (1u8, u8::MAX)
+                                        };
+                                    let kill_proj = if !adep.field_aliased
+                                        && !adep.from_connect
                                         && !matches!(adep.field, Projection::DerefPath(_))
                                     {
                                         adep.field.project(&fp.field_or_target.interior_prefix())
@@ -9511,7 +9581,8 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                         &mut nodes_to_bump_interior_gen,
                                         adep.node,
                                         kill_proj,
-                                        !is_direct,
+                                        kill_min_depth,
+                                        kill_max_depth,
                                     );
                                     // Issue 0163: when `kill(self.*)` runs on a non-owning view
                                     // carrier local (`*Slice<T>`, `*str`, `**T`), `s.ref` carries
@@ -9547,7 +9618,8 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                                 &mut nodes_to_bump_interior_gen,
                                                 cdep.node,
                                                 Projection::Whole,
-                                                true,
+                                                1,
+                                                u8::MAX,
                                             );
                                             if let Some(cnode) =
                                                 state.nodes.get(cdep.node.0 as usize)
@@ -9629,7 +9701,8 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                                     &mut nodes_to_bump_interior_gen,
                                                     q_nid,
                                                     Projection::Whole,
-                                                    true,
+                                                    1,
+                                                    u8::MAX,
                                                 );
                                             }
                                         }
@@ -9810,7 +9883,8 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                 &mut nodes_to_bump_interior_gen,
                                 adep.node,
                                 Projection::Whole,
-                                true,
+                                1,
+                                u8::MAX,
                             );
                         }
                     }
@@ -9820,8 +9894,8 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         for nid in nodes_to_bump_gen {
             state.bump_generation(nid, call_expr);
         }
-        for (nid, proj, affects_nested) in nodes_to_bump_interior_gen {
-            state.bump_interior_generation_at(nid, &proj, affects_nested, call_expr);
+        for (nid, proj, min_depth, max_depth) in nodes_to_bump_interior_gen {
+            state.bump_interior_generation_at(nid, &proj, min_depth, max_depth, call_expr);
         }
         // Issue 0163: re-anchor only the view-carrier local (`s`) whose elements were overwritten
         // in place (`s.fill(...)`), and ONLY when its carried dep was already valid prior to the
@@ -10264,6 +10338,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                                 {
                                                     propagated.interior_generation =
                                                         Some(cnode.interior_generation);
+                                                    propagated.buffer_depth = 1;
                                                 }
                                                 if edge.strength == DepStrength::LayoutStable {
                                                     propagated.strength = DepStrength::LayoutStable;
@@ -10314,6 +10389,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             // aliases, connected payloads or views invalidated earlier.
                             if !arg_is_ptr
                                 && !adep.from_connect
+                                && adep.interior_generation.is_some()
                                 && edge.field_index == Projection::Whole
                                 && let Some(actual) = actual
                                 && self.body.ty(actual).core == call_ret_ty
@@ -10372,6 +10448,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                     {
                                         c_prop.interior_generation =
                                             Some(cnode.interior_generation);
+                                        c_prop.buffer_depth = 1;
                                     }
                                     if edge.strength == DepStrength::LayoutStable {
                                         c_prop.strength = DepStrength::LayoutStable;
@@ -10392,6 +10469,14 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             }) || state.nodes.get(adep.node.0 as usize).is_some_and(|n| {
                                 matches!(n.origin, ResourceOrigin::Param(_))
                             });
+                            let is_slot_reborrow = ptr_ty.is_some_and(|ptr| {
+                                is_inline_slot_reborrow(
+                                    self.pt,
+                                    ptr,
+                                    call_ret_ty,
+                                    &self.view_protocol_traits,
+                                )
+                            });
                             let slot_only = edge.field_index == Projection::Whole
                                 && edge.strength == DepStrength::Alive
                                 && adep.strength == DepStrength::Alive
@@ -10402,14 +10487,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                 && !adep.loaded_ptr
                                 && !adep.from_connect
                                 && is_direct_inline_root
-                                && ptr_ty.is_some_and(|ptr| {
-                                    is_inline_slot_reborrow(
-                                        self.pt,
-                                        ptr,
-                                        call_ret_ty,
-                                        &self.view_protocol_traits,
-                                    )
-                                });
+                                && is_slot_reborrow;
                             if slot_only
                                 && let Some(ptr) = ptr_ty
                                 && let semantic_pool::TermData::Pointer(slot_ty) =
@@ -10422,14 +10500,27 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             if !slot_only
                                 && (arg_is_ptr || edge.field_index.is_deref_value())
                                 && edge.field_index != PARAMETRIC_ELEM_PROVENANCE_FIELD
-                                && propagated.interior_generation.is_none()
                                 && let Some(node) = state.nodes.get(adep.node.0 as usize)
                             {
-                                propagated.nested = SignatureGuarantee::decode(guarantees).any(|g| {
-                                    matches!(g, SignatureGuarantee::ReachNested(slot) if slot == edge.param_slot)
-                                });
-                                propagated.interior_generation =
-                                    Some(node.view_generation(&propagated));
+                                if propagated.interior_generation.is_none() {
+                                    propagated.nested =
+                                        SignatureGuarantee::decode(guarantees).any(|g| {
+                                            matches!(g, SignatureGuarantee::ReachNested(slot) if slot == edge.param_slot)
+                                        });
+                                    propagated.buffer_depth = if propagated.nested { 2 } else { 1 };
+                                    propagated.interior_generation =
+                                        Some(node.view_generation(&propagated));
+                                } else if arg_is_ptr
+                                    && !is_slot_reborrow
+                                    && adep.buffer_depth >= 1
+                                {
+                                    let was_valid = node.interior_invalidation(adep).is_none();
+                                    propagated.buffer_depth = adep.buffer_depth.saturating_add(1);
+                                    if was_valid && adep.buffer_depth == 1 {
+                                        propagated.interior_generation =
+                                            Some(node.nested_generation);
+                                    }
+                                }
                             }
                             if edge.field_index != ReachabilityEdge::WHOLE_SLOT
                                 && edge.field_index != DEREF_VALUE_PROVENANCE_FIELD
@@ -10471,10 +10562,26 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             propagated.loaded_ptr |= is_parametric
                                 || edge.field_index != ReachabilityEdge::WHOLE_SLOT
                                 || !arg_is_ptr;
+                            let by_val_is_carried_view = !arg_is_ptr
+                                && !adep.field_aliased
+                                && !adep.from_connect
+                                && actual.is_some_and(|ae| {
+                                    let arg_ty = self.body.ty(ae).core;
+                                    type_may_carry_view(
+                                        self.pt.fcu,
+                                        arg_ty,
+                                        &self.view_protocol_traits,
+                                    ) && !matches!(
+                                        state.nodes.get(adep.node.0 as usize).map(|n| n.origin),
+                                        Some(ResourceOrigin::Local(loc))
+                                            if matches!(self.body.expr_view(ae), ExprView::Local(l) if l == loc)
+                                    )
+                                });
                             if (is_parametric
                                 || edge.field_index != ReachabilityEdge::WHOLE_SLOT
                                 || !arg_is_ptr)
                                 && adep.interior_generation.is_none()
+                                && !by_val_is_carried_view
                             {
                                 propagated.field_aliased = true;
                             }
@@ -10506,7 +10613,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             origin_expr: call_expr,
                             indirect_deref: false,
                             from_connect: false,
-                            loaded_ptr: false, field_aliased: false,
+                            loaded_ptr: false, field_aliased: false, buffer_depth: 0,
                         },
                     );
                 }
@@ -10527,7 +10634,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             origin_expr: call_expr,
                             indirect_deref: false,
                             from_connect: false,
-                            loaded_ptr: false, field_aliased: false,
+                            loaded_ptr: false, field_aliased: false, buffer_depth: 0,
                         },
                     );
                 }
@@ -10547,7 +10654,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             origin_expr: call_expr,
                             indirect_deref: false,
                             from_connect: false,
-                            loaded_ptr: false, field_aliased: false,
+                            loaded_ptr: false, field_aliased: false, buffer_depth: 0,
                         },
                     );
                 }
@@ -10598,7 +10705,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         origin_expr: call_expr,
                         indirect_deref: false,
                         from_connect: false,
-                        loaded_ptr: false, field_aliased: false,
+                        loaded_ptr: false, field_aliased: false, buffer_depth: 0,
                     },
                 );
             }
@@ -11258,7 +11365,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             origin_expr: site,
                             indirect_deref: false,
                             from_connect: false,
-                            loaded_ptr: false, field_aliased: false,
+                            loaded_ptr: false, field_aliased: false, buffer_depth: 0,
                         };
                         insert_dep(&mut slot_layout_deps, layout_dep.clone());
                         if scrutinee_is_ptr {
@@ -13998,17 +14105,18 @@ fn is_inline_slot_reborrow(
     };
     let mut budget = 256;
     inline_slot_shape(pt, slot, ptr, 0, &mut budget) == Some(false)
-        && !type_may_carry_view(pt.fcu, slot, view_traits)
-        && !slot_owns_self_typed_container(pt.fcu, slot)
+        && !slot_may_alias_self_ptr(pt.fcu, slot, view_traits)
         && inline_slot_shape(pt, result, ptr, 0, &mut budget) == Some(true)
 }
 
-/// Returns `true` if `slot` transitively references its own type inside any nominal
-/// type argument or field (e.g. recursive containers `struct Node { children: Vec<Node> }`),
-/// which could allow a `&self` method returning `*Slot` to point into an owned heap buffer
-/// rather than the inline slot itself.
-fn slot_owns_self_typed_container(fcu: &fcu::Fcu, slot: TermId) -> bool {
-    fn contains_target(
+/// Returns `true` if `slot` itself is a view-protocol carrier or transitively references
+/// `slot`, an untyped/polymorphic pointer (`*void`/`*dyn`/`*T`), or an opaque view/closure
+/// inside any nominal type argument or field, which could allow a `&self` method returning
+/// `*Slot` to point into an owned heap buffer or aliased storage rather than the inline slot.
+/// Unrelated concrete element pointers (such as `Vec<*u32>` inside `RwLock<Rows>`, #0392)
+/// cannot alias `*RwLock<Rows>` and return `false`.
+fn slot_may_alias_self_ptr(fcu: &fcu::Fcu, slot: TermId, view_traits: &[DeclId]) -> bool {
+    fn may_alias_target(
         fcu: &fcu::Fcu,
         ty: TermId,
         target: TermId,
@@ -14026,24 +14134,42 @@ fn slot_owns_self_typed_container(fcu: &fcu::Fcu, slot: TermId) -> bool {
         }
         visited.push(ty);
         match fcu.pool.view(ty) {
+            semantic_pool::TermData::Pointer(inner) => {
+                inner == target
+                    || inner == TermId::VOID
+                    || matches!(
+                        fcu.pool.view(inner),
+                        semantic_pool::TermData::TraitObject { .. }
+                            | semantic_pool::TermData::Rigid { .. }
+                            | semantic_pool::TermData::Bound { .. }
+                    )
+                    || may_alias_target(fcu, inner, target, depth + 1, visited)
+            }
+            semantic_pool::TermData::TraitObject { .. }
+            | semantic_pool::TermData::Closure { .. }
+            | semantic_pool::TermData::ContextualClosure { .. }
+            | semantic_pool::TermData::Primitive(
+                semantic_pool::Primitive::MemoryView
+                | semantic_pool::Primitive::Object
+                | semantic_pool::Primitive::Continuation,
+            ) => true,
             semantic_pool::TermData::Optional(inner)
-            | semantic_pool::TermData::Pointer(inner)
             | semantic_pool::TermData::Lift(inner)
             | semantic_pool::TermData::Computation { result: inner, .. }
             | semantic_pool::TermData::TypeCore { body: inner, .. }
             | semantic_pool::TermData::RefinedTrait { base: inner, .. } => {
-                contains_target(fcu, inner, target, depth + 1, visited)
+                may_alias_target(fcu, inner, target, depth + 1, visited)
             }
             semantic_pool::TermData::Tuple(elems) => elems
                 .iter()
-                .any(|&e| contains_target(fcu, e, target, depth + 1, visited)),
+                .any(|&e| may_alias_target(fcu, e, target, depth + 1, visited)),
             semantic_pool::TermData::Record(fields) => fields
                 .iter()
-                .any(|&(_, fty)| contains_target(fcu, fty, target, depth + 1, visited)),
+                .any(|&(_, fty)| may_alias_target(fcu, fty, target, depth + 1, visited)),
             semantic_pool::TermData::Nominal { decl, args } => {
                 if args
                     .iter()
-                    .any(|&a| contains_target(fcu, a, target, depth + 1, visited))
+                    .any(|&a| may_alias_target(fcu, a, target, depth + 1, visited))
                 {
                     return true;
                 }
@@ -14054,7 +14180,7 @@ fn slot_owns_self_typed_container(fcu: &fcu::Fcu, slot: TermId) -> bool {
                     let words = fcu.pool.extra_slice(hdr.fields);
                     for pair in words.chunks_exact(2) {
                         let fty = TermId(pair[1]);
-                        if contains_target(fcu, fty, target, depth + 1, visited) {
+                        if may_alias_target(fcu, fty, target, depth + 1, visited) {
                             return true;
                         }
                     }
@@ -14068,9 +14194,14 @@ fn slot_owns_self_typed_container(fcu: &fcu::Fcu, slot: TermId) -> bool {
     let mut visited = SmallVec::<[TermId; 16]>::new();
     match fcu.pool.view(slot) {
         semantic_pool::TermData::Nominal { decl, args } => {
+            if fcu.protocols.async_handle_type == Some(decl)
+                || nominal_implements_memory_view_protocol(fcu, decl, view_traits)
+            {
+                return true;
+            }
             if args
                 .iter()
-                .any(|&a| contains_target(fcu, a, slot, 0, &mut visited))
+                .any(|&a| may_alias_target(fcu, a, slot, 0, &mut visited))
             {
                 return true;
             }
@@ -14081,7 +14212,7 @@ fn slot_owns_self_typed_container(fcu: &fcu::Fcu, slot: TermId) -> bool {
                 let words = fcu.pool.extra_slice(hdr.fields);
                 for pair in words.chunks_exact(2) {
                     let fty = TermId(pair[1]);
-                    if contains_target(fcu, fty, slot, 0, &mut visited) {
+                    if may_alias_target(fcu, fty, slot, 0, &mut visited) {
                         return true;
                     }
                 }
@@ -14090,10 +14221,10 @@ fn slot_owns_self_typed_container(fcu: &fcu::Fcu, slot: TermId) -> bool {
         }
         semantic_pool::TermData::Tuple(elems) => elems
             .iter()
-            .any(|&e| contains_target(fcu, e, slot, 0, &mut visited)),
+            .any(|&e| may_alias_target(fcu, e, slot, 0, &mut visited)),
         semantic_pool::TermData::Record(fields) => fields
             .iter()
-            .any(|&(_, fty)| contains_target(fcu, fty, slot, 0, &mut visited)),
+            .any(|&(_, fty)| may_alias_target(fcu, fty, slot, 0, &mut visited)),
         _ => false,
     }
 }

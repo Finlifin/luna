@@ -1400,3 +1400,232 @@ fn bad_alias(p: *PairPtr, value: u32) {
         "Issue 0389 aliased pointer fields must still emit E7302, got:\n{diag}"
     );
 }
+
+#[test]
+fn issue_0390_0391_0392_nested_guard_condvar_sibling_and_ptr_column() {
+    let dir = fresh_temp_dir("issue-0390-0392");
+    let sysroot = repo_root().join("library");
+    let fresh_cache = dir.join("cache");
+    fs::create_dir_all(&fresh_cache).unwrap();
+
+    // 1. Issue 0390 positive (cold + warm): both `self.lanes[i].lock()` and
+    //    `self.lanes.get_ref(i).unwrap().lock()` followed by `guard.as_ptr().push(value)`.
+    let repro_0390 = r#"use std.prelude.*;
+use std.sync.Mutex;
+
+struct Queue {
+    lanes: Vec<Mutex<Vec<u32>>>,
+}
+
+impl Queue {
+    fn push_index(*self, i: usize, value: u32) {
+        let guard = self.lanes[i].lock();
+        guard.as_ptr().push(value);
+    }
+
+    fn push_get_ref(*self, i: usize, value: u32) {
+        let guard = self.lanes.get_ref(i).unwrap().lock();
+        guard.as_ptr().push(value);
+    }
+}
+"#;
+    let p_0390 = dir.join("repro_0390.fl");
+    fs::write(&p_0390, repro_0390).unwrap();
+    for label in ["cold", "warm"] {
+        let rep = check_path_fcu(&p_0390, &sysroot, &fresh_cache, 1).expect("0390 check");
+        assert_eq!(
+            rep.error_count,
+            0,
+            "Issue 0390 ({label}) must allow pushing to inner Vec through outer-Vec element lock, got:\n{}",
+            rep.diagnostics.join("\n")
+        );
+    }
+
+    // 2. Issue 0390 negative A: slice into the INNER Vec across `guard.as_ptr().push(value)` MUST fail `E7302`.
+    let bad_0390_inner = r#"use std.prelude.*;
+use std.sync.Mutex;
+
+struct Queue {
+    lanes: Vec<Mutex<Vec<u32>>>,
+}
+
+impl Queue {
+    fn bad_inner_slice(*self, i: usize, value: u32) -> usize {
+        let guard = self.lanes[i].lock();
+        let s = guard.as_ptr().as_slice();
+        guard.as_ptr().push(value);
+        s.len()
+    }
+}
+"#;
+    let p_bad_0390_i = dir.join("bad_0390_inner.fl");
+    fs::write(&p_bad_0390_i, bad_0390_inner).unwrap();
+    let rep = check_path_fcu(&p_bad_0390_i, &sysroot, &fresh_cache, 1).expect("bad 0390 inner");
+    let diag = rep.diagnostics.join("\n");
+    assert!(
+        rep.error_count > 0 && diag.contains("E7302"),
+        "Issue 0390 inner Vec slice across push must still emit E7302, got:\n{diag}"
+    );
+
+    // 3. Issue 0390 negative B: pushing to OUTER `self.lanes` while holding `guard` MUST fail `E7302`.
+    let bad_0390_outer = r#"use std.prelude.*;
+use std.sync.Mutex;
+
+struct Queue {
+    lanes: Vec<Mutex<Vec<u32>>>,
+}
+
+impl Queue {
+    fn bad_outer_push(*self, i: usize, extra: Mutex<Vec<u32>>) {
+        let guard = self.lanes[i].lock();
+        self.lanes.push(extra);
+    }
+}
+"#;
+    let p_bad_0390_o = dir.join("bad_0390_outer.fl");
+    fs::write(&p_bad_0390_o, bad_0390_outer).unwrap();
+    let rep = check_path_fcu(&p_bad_0390_o, &sysroot, &fresh_cache, 1).expect("bad 0390 outer");
+    let diag = rep.diagnostics.join("\n");
+    assert!(
+        rep.error_count > 0 && diag.contains("E7302"),
+        "Issue 0390 outer Vec push while holding element guard must still emit E7302, got:\n{diag}"
+    );
+
+    // 4. Issue 0391 positive: `ready.wait_while(self.lock.lock(), ...)` followed by `self.items.push(1u32)`.
+    let repro_0391 = r#"use std.prelude.*;
+use std.sync.{Condvar, Mutex}
+
+struct Queue {
+    lock: Mutex<u32>,
+    items: Vec<u32>,
+}
+
+impl Queue {
+    fn append(*self, ready: *Condvar) {
+        let held = ready.wait_while(self.lock.lock(), |_state| false);
+        self.items.push(1u32);
+    }
+}
+"#;
+    let p_0391 = dir.join("repro_0391.fl");
+    fs::write(&p_0391, repro_0391).unwrap();
+    let rep = check_path_fcu(&p_0391, &sysroot, &fresh_cache, 1).expect("0391 check");
+    assert_eq!(
+        rep.error_count,
+        0,
+        "Issue 0391 must accept sibling Vec.push after Condvar.wait_while, got:\n{}",
+        rep.diagnostics.join("\n")
+    );
+
+    // 5. Issue 0391 negative: view acquired BEFORE `wait_while` MUST still fail `E7302`.
+    let bad_0391 = r#"use std.prelude.*;
+use std.sync.{Condvar, Mutex}
+
+struct Queue {
+    lock: Mutex<u32>,
+    items: Vec<u32>,
+}
+
+impl Queue {
+    fn bad_stale(*self, ready: *Condvar) -> u32 {
+        let g0 = self.lock.lock();
+        let old = g0.as_ptr();
+        let _held = ready.wait_while(g0, |_state| false);
+        old.*
+    }
+}
+"#;
+    let p_bad_0391 = dir.join("bad_0391.fl");
+    fs::write(&p_bad_0391, bad_0391).unwrap();
+    let rep = check_path_fcu(&p_bad_0391, &sysroot, &fresh_cache, 1).expect("bad 0391 check");
+    let diag = rep.diagnostics.join("\n");
+    assert!(
+        rep.error_count > 0 && diag.contains("E7302"),
+        "Issue 0391 pre-wait_while pointer must still emit E7302, got:\n{diag}"
+    );
+
+    // 6. Issue 0392 positive: `RwLock<Rows>` with unrelated `other: Vec<*u32>` column.
+    let repro_0392 = r#"use std.prelude.*;
+use std.sync.{RwLock, Send, Sync}
+
+struct Rows {
+    other: Vec<*u32>,
+    items: Vec<u32>,
+}
+
+impl Send for Rows {}
+impl Sync for Rows {}
+
+impl Rows {
+    fn append(*self, value: u32)
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.items.buffer(), .heap) and system(),
+    {
+        self.items.push(value);
+    }
+}
+
+struct Store {
+    data: RwLock<Rows>,
+}
+
+impl Store {
+    fn append(*self, n: u32) {
+        let guard = self.data.write();
+        guard.as_ptr().append(n);
+    }
+}
+"#;
+    let p_0392 = dir.join("repro_0392.fl");
+    fs::write(&p_0392, repro_0392).unwrap();
+    let rep = check_path_fcu(&p_0392, &sysroot, &fresh_cache, 1).expect("0392 check");
+    assert_eq!(
+        rep.error_count,
+        0,
+        "Issue 0392 must accept RwLock<Rows> with unrelated Vec<*u32> field, got:\n{}",
+        rep.diagnostics.join("\n")
+    );
+
+    // 7. Issue 0392 negative: slice into `guard.as_ptr().items` across `append(n)` MUST still fail `E7302`.
+    let bad_0392 = r#"use std.prelude.*;
+use std.sync.{RwLock, Send, Sync}
+
+struct Rows {
+    other: Vec<*u32>,
+    items: Vec<u32>,
+}
+
+impl Send for Rows {}
+impl Sync for Rows {}
+
+impl Rows {
+    fn append(*self, value: u32)
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.items.buffer(), .heap) and system(),
+    {
+        self.items.push(value);
+    }
+}
+
+struct Store {
+    data: RwLock<Rows>,
+}
+
+impl Store {
+    fn bad_slice(*self, n: u32) -> usize {
+        let guard = self.data.write();
+        let s = guard.as_ptr().items.as_slice();
+        guard.as_ptr().append(n);
+        s.len()
+    }
+}
+"#;
+    let p_bad_0392 = dir.join("bad_0392.fl");
+    fs::write(&p_bad_0392, bad_0392).unwrap();
+    let rep = check_path_fcu(&p_bad_0392, &sysroot, &fresh_cache, 1).expect("bad 0392 check");
+    let diag = rep.diagnostics.join("\n");
+    assert!(
+        rep.error_count > 0 && diag.contains("E7302"),
+        "Issue 0392 slice across guarded append must still emit E7302, got:\n{diag}"
+    );
+}
