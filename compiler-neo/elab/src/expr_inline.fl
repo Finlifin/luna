@@ -44,6 +44,9 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
 
     fn take_view(*self, n: HirNode) -> !ElabErr ExprId {
         let view = n.view.ok_or(ElabErr.InvalidExpression)!;
+        if view.kind == .builtin_sym {
+            return error ElabErr.InvalidDeclaration;
+        }
         return error ElabErr.InvalidExpression while view.kind != .type_of;
         let t = self.observe_type(self.child(n, 0usize)!, null)!;
         self.emit(n, RawOp.TYPE_VALUE, pack2(t.core.raw_u32(), t.env.raw_u32()), ty(TermId.TY_TYPE))

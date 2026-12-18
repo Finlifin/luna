@@ -1,0 +1,85 @@
+{-
+    Resolve an intrinsic through its defining declaration. A direct call
+    emits only the operation and its inputs, so dependency discovery never
+    sees an executable function body for a compiler-provided binding.
+-}
+use exprs.{Expressions, ty}
+use luna_base.DeclId;
+use luna_body_ir.{BodyOperand, ExprId, IntrinsicOperation, RawOp}
+use luna_fcu.Fcu;
+use luna_hir.{HirNode, HirNodeId}
+use luna_pool.{RawTermTag, TermId, TypeRef}
+use std.prelude.*;
+use unit_elab.ElabErr;
+
+impl:intrinsic_calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
+    fn intrinsic_packet(*self, n: HirNode, decl: DeclId, variant: u32, op: IntrinsicOperation, args: Slice<ExprId>, out: TypeRef) -> !ElabErr ExprId {
+        var packet = Vec<BodyOperand>.new();
+        packet.push(.decl(decl));
+        packet.push(.word(variant));
+        packet.push(.word(args.len().as(u32)));
+        for i in 0usize..args.len() {
+            packet.push(.expr(args[i].*));
+        }
+        self.packet(n, RawOp.INTRINSIC, .word(op.code()), packet.as_slice(), out)
+    }
+
+    fn direct_target(*self, id: HirNodeId) -> ?DeclId {
+        let kind = self.kind(id);
+        return self.input.*.resolved(id) while kind == .projection;
+        return null while kind != .resolved_def and kind != .path;
+        let name = self.node(id).name?;
+        return null while self.local(name).is_some();
+        sigs.reference(fc, self.input.*, id, name)
+    }
+
+    fn plain_call(*self, n: HirNode, want: ?TypeRef) -> !ElabErr ExprId {
+        let head = self.child(n, 0usize)!;
+        let d? = self.direct_target(head) else { return self.call(n, want, null); }
+        let key? = ingest.compiler_symbol(self.input.*, d) else { return self.call(n, want, null); }
+        let name = fc.strings.get(key).ok_or(ElabErr.InvalidDeclaration)!;
+        let op? = IntrinsicOperation.from_names("builtin", name) else { return self.call(n, want, null); }
+        let declared = self.signature(d)!;
+        let unqualified = if fc.pool.tag_of(declared) == RawTermTag.PURE_FUNCTION {
+            TermId.from_raw(fc.pool.data_of(declared)).ok_or(ElabErr.InvalidDeclaration)!
+        } else {
+            declared
+        }
+        let ct = fc.pool.tag_of(unqualified) == RawTermTag.COMPTIME_FUNCTION;
+        return error ElabErr.InvalidCall while self.phase() == .comptime_phase and not ct;
+        let core = sigs.function_core(fc, declared).ok_or(ElabErr.InvalidCall)!;
+        let schema = sigs.function_core(fc, operation_signatures.schema(fc, name)!).ok_or(ElabErr.InvalidDeclaration)!;
+        let count = op.arity();
+        return error ElabErr.InvalidCall while n.children.len_usize() != count + 1usize;
+        return error ElabErr.TypeMismatch while fc.pool.extra_word(core, 1usize) != count.as(u32)
+            or self.signature_term(core, 0usize)! != self.signature_term(schema, 0usize)!;
+        let mark = self.unit.*.body.checkpoint();
+        var args = Vec<ExprId>.new();
+        for i in 0usize..count {
+            let formal = self.signature_term(core, i + 2usize)!;
+            return error ElabErr.TypeMismatch while formal != self.signature_term(schema, i + 2usize)!;
+            args.push(self.check(self.child(n, i + 1usize)!, ty(formal))!);
+        }
+        let out = ty(self.signature_term(core, 0usize)!);
+        let value = self.intrinsic_packet(n, d, 0u32, op, args.as_slice(), out)!;
+        if ct and self.phase() == .runtime_phase { self.fold_call(n, value, mark) } else { value }
+    }
+}
+
+test string_operation_uses_the_binding_identity_and_checks_domains {
+    var code = 0u16;
+    let text = "pub const length = .str_byte_length'builtin; fn f(s:str) -> u64 { length(s) }";
+    let body = expr_tests.program(text, code.ref, .builtin_protocols = true).unwrap();
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.INTRINSIC));
+    std.panic.assert(not expr_tests.contains(body.ref, RawOp.FUNCTION));
+    std.panic.assert(expr_tests.program(text, code.ref) matches error ElabErr.InvalidDeclaration);
+    let plain = expr_tests.program("fn str_byte_length(s:str) -> u64 { 0u64 } fn f(s:str) -> u64 { str_byte_length(s) }", code.ref).unwrap();
+    std.panic.assert(not expr_tests.contains(plain.ref, RawOp.INTRINSIC));
+    let slice =
+        expr_tests
+            .program("pub const part = .str_slice'builtin; fn f(s:str) -> ?str { part(s, 0, 1) }", code.ref, .builtin_protocols = true)
+            .unwrap();
+    std.panic.assert(expr_tests.contains(slice.ref, RawOp.INTRINSIC));
+    let bad = "pub const at = .str_byte'builtin; fn f(s:str) -> ?u8 { at(s, false) }";
+    std.panic.assert(expr_tests.program(bad, code.ref, .builtin_protocols = true) matches error ElabErr.TypeMismatch);
+}
