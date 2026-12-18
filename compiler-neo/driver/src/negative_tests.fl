@@ -1100,3 +1100,25 @@ test declaration_equalities_expose_element_sources_without_overriding_explicit_r
             .as_str(),
     );
 }
+
+test tuple_patterns_preserve_input_fields_without_relabelling_reordered_borrows {
+    let path = std.fmt.format("/tmp/luna-tuple-origin-{}.fl", std.process.id());
+    let req = requests.SemanticRequest {
+        path: path.as_str(),
+        sysroot: "compiler-neo/driver/fixtures/wave5/sysroot",
+    }
+    var engine = DriverEngine<>.new(SessionOptions.default_options());
+    let bad = "pub fn leak(x:*u32,y:*u32) -> &x *u32 { let (a,b) = (y,x); a }";
+    engine.set_overlay(req.path, bad).unwrap();
+    let rejected = engine.execute_semantic(.check_cmd, req).unwrap();
+    std.panic.assert_eq(rejected.exit_code, 1i32);
+    std.panic.assert_eq(rejected.diagnostics[0usize].code.number.*, 7304u16);
+    let good =
+        "pub fn middle(pair:Tuple<A,Tuple<B,C>>) -> B where A,B,C { let (a,(b,c)) = pair; b } "
+        "pub fn unzip(v:?T) -> Tuple<?A,?B> where T,A,B, requires T == Tuple<A,B> { "
+        "v match { pair? => { let p:Tuple<A,B> = pair; let (a,b) = p; (a,b) }, null => (null,null), } }";
+    engine.set_overlay(req.path, good).unwrap();
+    let accepted = engine.execute_semantic(.check_cmd, req).unwrap();
+    std.panic.assert_eq(accepted.exit_code, 0i32);
+    std.panic.assert(accepted.diagnostics.is_empty());
+}

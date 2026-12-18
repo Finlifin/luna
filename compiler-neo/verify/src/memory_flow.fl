@@ -107,6 +107,7 @@ impl:origins Analysis {
         source: ExprId,
         depth: usize,
         .payload: ?u32 = null,
+        .component: ?Place = null,
         .carrier: ?TermId = null,
         .borrowed: usize = 0usize,
     ) -> !VerifyErr void {
@@ -150,11 +151,23 @@ impl:origins Analysis {
                 if layers != 0usize {
                     self.optional_origin(graph, source, layers - 1usize, Slot.local(local))!;
                 } else {
-                    graph.transfer(.register(source), .local(local), source)!;
+                    graph
+                        .transfer(
+                            .register(source),
+                            .local(local),
+                            source,
+                            .component = component,
+                            .preserve = payload.is_none(),
+                        )!;
                 }
             }
         }
         for i in 0usize..node.children {
+            var path = component;
+            if node.op == luna_body_ir.RawPatOp.tuple {
+                let base = path.unwrap_or(Place { root: .param, ordinal: 0u32 });
+                path = base.project(i.as(u32), source)!;
+            }
             var field = payload;
             if node.op == luna_body_ir.RawPatOp.variant_op and payload.is_none() {
                 field = i.as(u32);
@@ -166,6 +179,7 @@ impl:origins Analysis {
                     source,
                     depth + 1usize,
                     .payload = field,
+                    .component = path,
                     .carrier = subject,
                     .borrowed = layers,
                 )!;

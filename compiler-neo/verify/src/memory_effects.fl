@@ -287,7 +287,7 @@ impl Analysis {
             .constant(.term(term)) if self.fc.*.pool.sort(term) == .runtime_val => {
                 graph.depend(reg, quote_origins.body_origin(body, self.fc.*.pool, term)!);
             },
-            .local_read(l) => graph.transfer(.local(l), reg, id)!,
+            .local_read(l) => graph.transfer(.local(l), reg, id, .preserve = true)!,
             .capture(.load(idx)) => graph.transfer(.local(self.capture(idx.raw_u32())!), reg, id)!,
             .capture(.store { capture, value }) => {
                 let cell = Slot.local(self.capture(capture.raw_u32())!);
@@ -319,7 +319,7 @@ impl Analysis {
                 self.check_local(graph, id, local, value)!;
                 graph.invalidate(address, id, .layout_only = true);
                 graph.reset(.local(local));
-                graph.transfer(.register(value), .local(local), id)!;
+                graph.transfer(.register(value), .local(local), id, .preserve = true)!;
             },
 
             .memory(.store_field { local, field: _, value })
@@ -426,10 +426,13 @@ impl Analysis {
             or .control_flow(.scope { op: _, child: x })
             or .take_view(x)
             or .error_op(.convert { conversion: _, value: x })
-            or .error_op(.propagate(x))
-            or .control_flow(
+            or .error_op(.propagate(x)) => graph.transfer(.register(x), reg, id)!,
+
+            -- A block returns its final operand unchanged. This includes
+            -- the transparent ascription produced by a proven type equality.
+            .control_flow(
                 .block { op: _, statements: _, result: x? },
-            ) => graph.transfer(.register(x), reg, id)!,
+            ) => graph.transfer(.register(x), reg, id, .preserve = true)!,
             .aggregate(.sequence { op: _, items }) => self.aggregate(graph, id, items, 1usize)!,
             .aggregate(.object { fields }) => self.aggregate(graph, id, fields, 2usize)!,
             .aggregate(.record { decl: _, fields })
@@ -846,7 +849,7 @@ fn initial(ctx: *Analysis, region: Region) -> !VerifyErr DependencyGraph {
         continue while not carries_view(fc, slot.ty, 0u32);
 
         let l = LocalIdx.new(i.as(u32)).unwrap();
-        start.depend(.local(l), Place.local(body, l)!);
+        start.depend(.local(l), Place.local(body, l)!, .structural = true);
     }
     start
 }

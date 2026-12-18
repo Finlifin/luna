@@ -156,6 +156,9 @@ enum Slot {
 derive Clone, Copy, Eq, Debug for Slot;
 
 struct Link {
+    -- A complete formal still has its own field order. A new aggregate
+    -- merely inherits its operands' origins, not their field numbering.
+    structural: bool = false,
     slot: Slot,
     place: Place,
     layout_owner: ?Place = null,
@@ -207,6 +210,7 @@ impl DependencyGraph {
         for i in 0usize..self.edges.len() {
             let existing = self.edges.get(i).unwrap();
             continue while existing.slot != link.slot
+                or existing.structural != link.structural
                 or existing.place != link.place
                 or existing.layout_owner != link.layout_owner;
             var merged = existing;
@@ -254,12 +258,29 @@ impl DependencyGraph {
         }
     }
 
-    fn depend(*self, slot: Slot, place: Place, .layout_owner: ?Place = null, .created: ?ExprId = null) {
+    fn depend(
+        *self,
+        slot: Slot,
+        place: Place,
+        .structural: bool = false,
+        .layout_owner: ?Place = null,
+        .created: ?ExprId = null,
+    ) {
         var origin = created;
         if slot is .register(id) do {
             origin = created.unwrap_or(id);
         }
-        let _ = self.insert(Link { slot: slot, place: place, layout_owner: layout_owner, created: origin });
+        let _ =
+            self
+                .insert(
+                    Link {
+                        slot: slot,
+                        place: place,
+                        structural: structural,
+                        layout_owner: layout_owner,
+                        created: origin,
+                    },
+                );
     }
 
     fn origin(*self, slot: Slot, place: Place) -> ?ExprId {
@@ -275,6 +296,8 @@ impl DependencyGraph {
         source: Slot,
         target: Slot,
         id: ExprId,
+        .preserve: bool = false,
+        .component: ?Place = null,
         .project: ?u32 = null,
         .layout: bool = false,
     ) -> !VerifyErr void {
@@ -282,7 +305,15 @@ impl DependencyGraph {
             let link = self.edges.get(i).unwrap();
             continue while link.slot != source;
             link.validate(id)!;
-            let p = if project is idx? do { link.place.project(idx, id)! } else { link.place }
+            var p = link.place;
+            if project is idx? do {
+                p = p.project(idx, id)!;
+            }
+            if link.structural {
+                if component is path? do {
+                    p = path.rebase(p, id)!;
+                }
+            }
             var region = link.layout_owner;
             if layout {
                 region = link.place;
@@ -292,6 +323,7 @@ impl DependencyGraph {
                 .depend(
                     target,
                     p,
+                    .structural = preserve and link.structural,
                     .layout_owner = region,
                     .created = if fresh { id } else { link.created },
                 );
