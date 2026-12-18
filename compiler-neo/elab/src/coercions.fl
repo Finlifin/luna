@@ -128,3 +128,17 @@ test proven_carrier_equality_precedes_optional_and_error_injection {
     let unrelated = expr_tests.program("fn cast(x:T) -> ?U where T,U { x }", code.ref);
     std.panic.assert(unrelated matches error ElabErr.TypeMismatch);
 }
+
+test a_checked_local_annotation_preserves_the_proven_pattern_domain {
+    var code = 0u16;
+    let optional =
+        expr_tests
+            .program("fn extract(x:T) -> bool where T,U, requires T == ?U { let y:?U = x; y match { _? => true, null => false, } }", code.ref)
+            .unwrap();
+    std.panic.assert(not expr_tests.contains(optional.ref, RawOp.OPTIONAL_PRESENT));
+    let errors =
+        expr_tests
+            .program("fn failed(x:T) -> bool where T,E,U, requires T == !E U { let y:!E U = x; y match { _! => false, error _ => true, } }", code.ref)
+            .unwrap();
+    std.panic.assert(not expr_tests.contains(errors.ref, RawOp.ERROR_CONVERT));
+}
