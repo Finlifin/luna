@@ -199,3 +199,14 @@ test parameter_cell_connections_relocate_value_dependencies {
             "fn good(n:u32) { send(n); }",
         );
 }
+
+test opaque_string_borrows_remain_read_only_through_wrappers {
+    negative_tests
+        .repair(
+            7301u16,
+            "fn consume(p:*u32); "
+            "fn relay(p:*u32) where outcomes read(p) and system() { consume(p); }",
+            "fn consume(path:str) -> usize; fn relay(path:str) -> usize { consume(path) } "
+            "fn run() -> usize { relay(\"abc\") }",
+        );
+}
