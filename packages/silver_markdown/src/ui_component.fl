@@ -17,9 +17,9 @@ use errors.{MarkdownErr, font_to_markdown_err}
 use gpu_layout.{HitRegion, MarkdownScene, layout_markdown_inner}
 use selection.{TextPos, TextSelection, extract_selected_text, hit_test_caret_inner, runs_between, select_all, select_block_at, select_word_at}
 use silver_gui.style.linear_rgb;
-use silver_gui.{AlignItems, Component, LogicalInsets, UiChildren, UiNode, hbox, label, theme_ctx, vbox}
+use silver_gui.{Component, LogicalInsets, ScrollStyle, ScrollView, Size, UiChildren, UiNode, hbox, label, theme_ctx, vbox}
 use silver_i18n.Direction;
-use silver_layout.{Dimension, Rect, Vec2, f32_clamp, f32_max}
+use silver_layout.{Dimension, Rect, Vec2, f32_max}
 use silver_text.TextAnchor;
 use silver_text.{GlyphAtlas, TextShaper, TextStyle}
 use std.collections.Vec;
@@ -59,10 +59,15 @@ pub fn render_scene_ui(
     .selection_rects: Slice<Rect> = Slice<Rect>.empty(),
     .hovered: ?HitRegion = null,
     .draw_scrollbar: bool = true,
+    .scroll_view: ?ScrollView = null,
 ) -> #[theme_ctx] UiNode {
     let w = f32_max(64.0f32, viewport_w);
     let h = f32_max(32.0f32, viewport_h);
-    let clamped_scroll = f32_clamp(scroll_y, 0.0f32, scene.max_scroll_y(h));
+    let scroll = scroll_view match {
+        view? => view,
+        null => ScrollView.new(.vertical, Size.new(w, h), scene.content_height.*, .style = ScrollStyle { auto_hide: false }, .offset = scroll_y),
+    }
+    let clamped_scroll = scroll.state.offset();
     let (first, end) = scene.visible_block_range(clamped_scroll, clamped_scroll + h);
 
     var children = UiChildren.new();
@@ -186,39 +191,7 @@ pub fn render_scene_ui(
         }
     }
 
-    -- 4. Smooth overlay scrollbar thumb when content exceeds viewport height
-    if draw_scrollbar and scene.content_height.* > h + 1.0f32 {
-        let track_h = f32_max(16.0f32, h - 12.0f32);
-        let ratio = f32_clamp(h / scene.content_height.*, 0.08f32, 1.0f32);
-        let thumb_h = f32_max(24.0f32, track_h * ratio);
-        let max_scroll = scene.max_scroll_y(h);
-        let scroll_frac = if max_scroll > 0.0f32 { clamped_scroll / max_scroll } else { 0.0f32 }
-        let thumb_y = 6.0f32 + (track_h - thumb_h) * scroll_frac;
-        let thumb_w = 6.0f32;
-        let thumb_x = w - thumb_w - 4.0f32;
-        children
-            .push(
-                hbox {
-                    width: px(thumb_w),
-                    height: px(thumb_h),
-                    flex_shrink: 0.0f32,
-                    margin: LogicalInsets.new(thumb_x, thumb_y, 0.0f32, 0.0f32 - (thumb_y + thumb_h)),
-                    radius: thumb_w * 0.5f32,
-                    bg: linear_rgb(md_theme.muted).with_alpha(0.45f32),
-                },
-            );
-    }
-
-    vbox {
-        width: px(w),
-        height: px(h),
-        flex_shrink: 0.0f32,
-        align_items: AlignItems.start,
-        bg: linear_rgb(md_theme.surface),
-        clip: true,
-        tag: canvas_tag,
-        children,
-    }
+    scroll.layer(canvas_tag, children, linear_rgb(md_theme.muted), .background = linear_rgb(md_theme.surface), .draw_bar = draw_scrollbar)
 }
 
 fn apply_inks_to_label(node: *UiNode, text: str, inks: *silver_text.InkSpans) {
@@ -287,7 +260,7 @@ pub struct MarkdownView {
     atlas: GlyphAtlas,
     pub width: f32,
     pub height: f32,
-    pub scroll_y: f32,
+    pub scroll: ScrollView,
     pub metrics: MarkdownMetrics,
     pub canvas_tag: ?u32,
     selection: ?TextSelection,
@@ -315,7 +288,7 @@ impl MarkdownView {
             atlas: atlas,
             width: f32_max(120.0f32, width),
             height: f32_max(64.0f32, height),
-            scroll_y: 0.0f32,
+            scroll: ScrollView.new(.vertical, Size.new(width.max(120.0f32), height.max(64.0f32)), 0.0f32),
             metrics: MarkdownMetrics.standard(),
             canvas_tag: null,
             selection: null,
@@ -347,7 +320,7 @@ impl MarkdownView {
         outcomes modify(self) and read(.heap) and write(.heap) and kill(self.doc) and kill(self.sel_rects.buffer()) and kill(.heap) and system(),
     {
         self.doc.* = doc;
-        self.scroll_y.* = 0.0f32;
+        self.scroll.resize(Size.new(self.width.*, self.height.*), 0.0f32);
         self.selection.* = null;
         self.invalidate_selection();
         self.hovered.* = null;
@@ -404,8 +377,8 @@ impl MarkdownView {
     }
 
     pub fn scene(*self) -> &self *MarkdownScene = self.scene;
-    pub fn scroll_y(*self) -> f32 = self.scroll_y.*;
-    pub fn max_scroll_y(*self) -> f32 = self.scene.max_scroll_y(self.height.*);
+    pub fn scroll_y(*self) -> f32 = self.scroll.state.*.offset();
+    pub fn max_scroll_y(*self) -> f32 = self.scroll.state.*.limit();
     pub fn selection(*self) -> ?TextSelection = self.selection.*;
 
     pub fn has_selection(*self) -> bool {
@@ -416,15 +389,15 @@ impl MarkdownView {
     }
 
     pub fn clamp_scroll(*self) {
-        self.scroll_y.* = f32_clamp(self.scroll_y.*, 0.0f32, self.scene.max_scroll_y(self.height.*));
+        self.scroll.resize(Size.new(self.width.*, self.height.*), self.scene.content_height.*);
     }
 
     pub fn scroll_by(*self, delta_px: f32) {
-        self.scroll_y.* = f32_clamp(self.scroll_y.* + delta_px, 0.0f32, self.scene.max_scroll_y(self.height.*));
+        let _ = self.scroll.scroll_by(delta_px);
     }
 
     pub fn scroll_to_y(*self, y: f32) {
-        self.scroll_y.* = f32_clamp(y, 0.0f32, self.scene.max_scroll_y(self.height.*));
+        self.scroll.scroll_to(y);
     }
 
     pub fn scroll_to_slug(*self, slug: str) -> bool {
@@ -439,7 +412,7 @@ impl MarkdownView {
         res
     }
 
-    pub fn hit_test(*self, local_point: Vec2) -> ?HitRegion = self.scene.hit_test(local_point, self.scroll_y.*);
+    pub fn hit_test(*self, local_point: Vec2) -> ?HitRegion = self.scene.hit_test(local_point, self.scroll.state.*.offset());
 
     pub fn begin_selection(*self, local_point: Vec2) -> bool
     where
@@ -453,7 +426,7 @@ impl MarkdownView {
                 and kill(.heap)
                 and system(),
     {
-        let pos? = hit_test_caret_inner(self.scene, local_point, self.scroll_y.*, self.shaper, self.atlas) else {
+        let pos? = hit_test_caret_inner(self.scene, local_point, self.scroll.state.*.offset(), self.shaper, self.atlas) else {
             self.clear_selection();
             return false;
         }
@@ -475,7 +448,7 @@ impl MarkdownView {
                 and system(),
     {
         let cur? = self.selection.* else { return false; }
-        let pos? = hit_test_caret_inner(self.scene, local_point, self.scroll_y.*, self.shaper, self.atlas) else { return false; }
+        let pos? = hit_test_caret_inner(self.scene, local_point, self.scroll.state.*.offset(), self.shaper, self.atlas) else { return false; }
         return false while cur.focus == pos;
         self.selection.* = TextSelection { anchor: cur.anchor, focus: pos }
         self.invalidate_selection();
@@ -494,7 +467,7 @@ impl MarkdownView {
                 and kill(.heap)
                 and system(),
     {
-        let pos? = hit_test_caret_inner(self.scene, local_point, self.scroll_y.*, self.shaper, self.atlas) else { return false; }
+        let pos? = hit_test_caret_inner(self.scene, local_point, self.scroll.state.*.offset(), self.shaper, self.atlas) else { return false; }
         self.selection.* = select_word_at(self.scene, pos);
         self.invalidate_selection();
         true
@@ -512,7 +485,7 @@ impl MarkdownView {
                 and kill(.heap)
                 and system(),
     {
-        let pos? = hit_test_caret_inner(self.scene, local_point, self.scroll_y.*, self.shaper, self.atlas) else { return false; }
+        let pos? = hit_test_caret_inner(self.scene, local_point, self.scroll.state.*.offset(), self.shaper, self.atlas) else { return false; }
         self.selection.* = select_block_at(self.scene, pos);
         self.invalidate_selection();
         true
@@ -565,7 +538,7 @@ impl MarkdownView {
     fn refresh_selection_rects(*self) {
         let sel? = self.selection.* else { return; }
         return while sel.is_empty();
-        let y = self.scroll_y.*;
+        let y = self.scroll.state.*.offset();
         let h = self.height.*;
         return while self.sel_top.* <= y and self.sel_bottom.* >= y + h;
         self.sel_top.* = y - h;
@@ -593,9 +566,10 @@ impl MarkdownView {
             self.scene,
             self.width.*,
             self.height.*,
-            self.scroll_y.*,
+            self.scroll.state.*.offset(),
             md_theme,
             .canvas_tag = self.canvas_tag.*,
+            .scroll_view = self.scroll.*,
             .selection_rects = self.sel_rects.as_slice(),
             .hovered = self.hovered.*,
         )#

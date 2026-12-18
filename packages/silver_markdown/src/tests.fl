@@ -499,3 +499,42 @@ test reading_column_reflows_with_theme_and_width {
     }
     assert(view.selected_text().as_str() == "A paragraph with a link and a final word.");
 }
+
+test thumb_capture_preserves_selection_and_matches_direct_renderer {
+    let doc = parse_markdown("First\n\nSecond\n\nThird\n\nFourth\n\nFifth\n\nSixth\n\nLast")! {
+        _ => builtin.control.runtime_abort(),
+    }
+    let theme = MarkdownTheme.light();
+    var view = MarkdownView.new(doc, 320.0f32, .height = 120.0f32).with_canvas_tag(78u32);
+    view.ensure_layout(theme)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    var gpu = MarkdownGpuRenderer.new_offscreen(448u32, 168u32, .theme = theme, .scale = 1.4f32)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    gpu.prepare(view.doc.ref)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    assert(view.select_all_text());
+    let before = view.selected_text();
+    let g? = view.scroll.geometry() else { builtin.control.runtime_abort(); }
+    let start = g.thumb.center();
+    let end = Vec2.new(-10.0f32, start.y + g.travel + 5.0f32);
+    for event in [silver_gui.ScrollInput.press(start), silver_gui.ScrollInput.drag(end), silver_gui.ScrollInput.release(end)] {
+        assert(view.scroll.input(event));
+        assert(gpu.scroll.input(event));
+    }
+    assert(view.scroll_y() == view.max_scroll_y() and view.scroll_y() == gpu.scroll_y());
+    assert(view.selected_text().as_str() == before.as_str());
+    let _ = gpu.compile_gpu_batch()! {
+        _ => builtin.control.runtime_abort(),
+    }
+    let count = gpu.last_stats().emitted_quads;
+    for _ in 0usize..100usize {
+        let _ = gpu.scroll.tick(0.016f32);
+    }
+    let _ = gpu.compile_gpu_batch()! {
+        _ => builtin.control.runtime_abort(),
+    }
+    assert(gpu.last_stats().emitted_quads + 1usize == count);
+}

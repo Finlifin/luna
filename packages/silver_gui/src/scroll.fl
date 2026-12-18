@@ -1,6 +1,6 @@
 -- All distances, pointer positions and extents stay in logical pixels.
 use dsl.{UiChildren, UiNode, UiNodeKind, hbox, vbox}
-use silver_draw.{LayerFlags, PrimitiveStream, QuadPrimitive}
+use silver_draw.{LayerFlags, QuadPrimitive}
 use silver_layout.{AlignItems, CornerRadii, Dimension, LogicalInsets, Rect, Size, Vec2}
 use silver_raster.FillStyle;
 use silver_window.native.DesktopKey;
@@ -429,27 +429,20 @@ impl ScrollView {
         node
     }
 
-    pub fn emit_bar(self, stream: *PrimitiveStream, origin: Vec2, ink: LinearColor, scale: f32) -> bool
-    where
-        outcomes modify(stream) and read(.heap) and write(.heap) and kill(stream) and kill(.heap) and system(),
-    {
-        let g? = self.geometry() else { return false; }
+    pub fn bar_quad(self, origin: Vec2, ink: LinearColor, scale: f32) -> ?QuadPrimitive {
+        let g? = self.geometry() else { return null; }
         let alpha = self.bar.opacity();
-        return false while alpha <= 0.0f32;
+        return null while alpha <= 0.0f32;
         let t = g.thumb;
-        stream
-            .emit_quad(
-                QuadPrimitive {
-                    bounds: Rect.new((origin.x + t.x) * scale, (origin.y + t.y) * scale, t.width * scale, t.height * scale),
-                    radii: CornerRadii.uniform(t.width.min(t.height) * 0.5f32 * scale),
-                    fill: FillStyle.solid(ink.with_alpha(ink.a * alpha)),
-                    border_width: 0.0f32,
-                    border_color: LinearColor.transparent(),
-                    flags: LayerFlags.standard(),
-                    spring_slot: null,
-                },
-            );
-        true
+        QuadPrimitive {
+            bounds: Rect.new((origin.x + t.x) * scale, (origin.y + t.y) * scale, t.width * scale, t.height * scale),
+            radii: CornerRadii.uniform(t.width.min(t.height) * 0.5f32 * scale),
+            fill: FillStyle.solid(ink.with_alpha(ink.a * alpha)),
+            border_width: 0.0f32,
+            border_color: LinearColor.transparent(),
+            flags: LayerFlags.standard(),
+            spring_slot: null,
+        }
     }
 }
 

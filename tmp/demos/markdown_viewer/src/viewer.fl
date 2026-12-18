@@ -25,6 +25,7 @@ use silver_gui.{
     MountableView,
     MountedState,
     SchemeMode,
+    ScrollInput,
     Theme,
     UiChildren,
     UiNode,
@@ -358,7 +359,18 @@ impl Animator for Viewer {
 
 impl MountableView<Change, Command> for Viewer {
     fn compose(*self, scope: *Scope) -> #[theme_ctx] UiNode = self.build_ui(scope)#;
-    fn tick(*self, _dt: f32) -> bool = false;
+
+    fn tick(*self, dt: f32) -> bool {
+        let _ = self.md.scroll.tick(dt);
+        self.md.scroll.*.needs_frame()
+    }
+
+    fn sample_inputs(*self, dt: f32, scope: *Scope) -> bool {
+        if self.md.scroll.tick(dt) {
+            scope.refresh();
+        }
+        self.md.scroll.*.needs_frame()
+    }
 
     fn receive(*self, event: WidgetEvent, win: *DesktopWindow, scope: *Scope) -> bool {
         event match {
@@ -452,7 +464,7 @@ impl MountableView<Change, Command> for Viewer {
                             scope.set_colors(self.scheme());
                         },
                         .scroll(delta) => {
-                            self.scroll_px(delta);
+                            let _ = self.md.scroll.scroll_by(delta, .animate = true);
                             scope.refresh();
                         },
                         .jump_slug(idx) => {
@@ -484,11 +496,16 @@ impl MountableView<Change, Command> for Viewer {
                     }
                 }
             },
-            .wheel(n) => {
-                -- Smooth pixel scrolling: 56px per wheel notch, zero distortion!
-                self.scroll_px((0i32 - n).as(f32) * 56.0f32);
-                scope.refresh();
+            .scroll(tag, input) if tag == CANVAS_TAG => {
+                if input matches .press(_) {
+                    self.dragging.* = false;
+                    self.click_streak.* = 0u8;
+                }
+                if self.md.scroll.input(input) {
+                    scope.refresh();
+                }
             },
+            .press_tag(null) => self.dragging.* = false,
             .desktop_key(key, mods) => {
                 if mods.ctrl {
                     key match {
@@ -520,31 +537,11 @@ impl MountableView<Change, Command> for Viewer {
                         }
                         return false;
                     },
-                    .down => {
-                        self.scroll_px(48.0f32);
-                        scope.refresh();
+                    _ => {
+                        if self.md.scroll.input(ScrollInput.key(key)) {
+                            scope.refresh();
+                        }
                     },
-                    .up => {
-                        self.scroll_px(-48.0f32);
-                        scope.refresh();
-                    },
-                    .page_down => {
-                        self.scroll_px(VIEWPORT_H * 0.85f32);
-                        scope.refresh();
-                    },
-                    .page_up => {
-                        self.scroll_px(0.0f32 - VIEWPORT_H * 0.85f32);
-                        scope.refresh();
-                    },
-                    .home => {
-                        self.md.scroll_to_y(0.0f32);
-                        scope.refresh();
-                    },
-                    .end => {
-                        self.md.scroll_to_y(self.md.max_scroll_y());
-                        scope.refresh();
-                    },
-                    _ => {},
                 }
             },
             _ => {},
