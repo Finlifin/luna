@@ -20,6 +20,33 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
+    -- A statement-position if without a final else normally yields void.
+    -- After its closing brace a separated .name can start the next
+    -- expression. Follow else-if tails without looking into their bodies.
+    fn starts_symbol_after_if(*self, cp: ParseCheckpoint) -> bool {
+        return false while self.peek() != TokenKind.punct_dot
+            or self.ahead(1usize) != TokenKind.ident
+            or self.pending.len() <= cp.extra_len
+            or self.at(self.pos.* - 1usize).end() == self.at(self.pos.*).start;
+
+        var current = self.last_id();
+        if self.tree.tag(current) == AstTag.expr_inline_stmt {
+            let child? = self.tree.child(current, 0usize) else { return false; }
+            current = child;
+        }
+        while self.tree.tag(current) == AstTag.expr_if {
+            let count = self.tree.child_count(current);
+            return false while count < 2usize;
+            let tail = self.tree.child(current, count - 1usize).unwrap();
+            if self.tree.tag(tail) == AstTag.expr_block {
+                let first = self.tree.first_token(tail).unwrap().index();
+                return first > 0usize and self.at(first - 1usize).kind != TokenKind.kw_else;
+            }
+            current = tail;
+        }
+        false
+    }
+
     fn expr(*self, floor: u8, boundary: ParseBoundary, .control_statement: bool = false) -> !AllocErr void {
         let entered = self.enter()!;
         return while not entered;
@@ -32,7 +59,8 @@ where
         if
             control_statement
                 and self.prev() == TokenKind.punct_rbrace
-                and (self.peek() matches .punct_lparen or .punct_lbracket)
+                and ((self.peek() matches .punct_lparen or .punct_lbracket)
+                    or self.starts_symbol_after_if(cp))
         {
             self.leave();
             return;

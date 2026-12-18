@@ -110,3 +110,18 @@ test loop_statements_end_before_a_symbol_or_case_constructor {
     let conditional = render("fn f() { if ok { x } else { y }.done() }");
     std.panic.assert(conditional.contains("(expr_projection (name \"done\") (expr_if "));
 }
+
+test a_symbol_can_follow_an_if_statement_without_else {
+    let tail = render("fn f() { if x { return .yes; }\n.no }");
+    std.panic.assert(tail.contains("(expr_symbol (name \"no\")"));
+    let chain = render("fn f() { if x { return; } else if y { return; } .next(v) }");
+    std.panic.assert(chain.contains("(expr_symbol (name \"next\")"));
+    let inline_case = render("fn f() { inline if flag { stop(); } .done }");
+    std.panic.assert(inline_case.contains("(expr_symbol (name \"done\")"));
+    let complete = render("fn f() { if x { a } else { b }\n.member() }");
+    std.panic.assert(complete.contains("(expr_projection (name \"member\") (expr_if "));
+    let value = render("fn f() { let a = if x { act(); } .member(); }");
+    std.panic.assert(value.contains("(expr_projection (name \"member\") (expr_if "));
+    let adjacent = render("fn f() { if x { act(); }.member() }");
+    std.panic.assert(adjacent.contains("(expr_projection (name \"member\") (expr_if "));
+}
