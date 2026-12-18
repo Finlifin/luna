@@ -47,12 +47,21 @@ struct VariantPaths {
     names: Vec<String<>> = Vec<String<>>.new(),
 }
 
+-- Keep the original symbols for reflection. A dotted spelling is not
+-- a reversible encoding of an enum path.
+struct PathComponents {
+    groups: bool,
+    stack: Vec<luna_base.SymId> = Vec<luna_base.SymId>.new(),
+    rows: Vec<Vec<luna_base.SymId>> = Vec<Vec<luna_base.SymId>>.new(),
+}
+
 fn leaves(
     file: UnitInput,
     id: HirNodeId,
     out: *Vec<HirNodeId>,
     depth: u32,
     .paths: ?*VariantPaths = null,
+    .components: ?*PathComponents = null,
     .prefix: str = "",
 ) -> !ElabErr void {
     return error ElabErr.BudgetExhausted while depth >= 128u32;
@@ -64,6 +73,16 @@ fn leaves(
         let n = h.node(child).unwrap();
         continue while not (n.element matches .clause(.enum_variant));
 
+        let group = n.flags == 1u16;
+        if components is tree? do {
+            tree.stack.push(n.name.ok_or(ElabErr.InvalidDeclaration)!);
+            if tree.groups.* == group {
+                var row = Vec<luna_base.SymId>.new();
+                row.extend_from_slice(tree.stack.as_slice());
+                tree.rows.push(row);
+            }
+        }
+
         if paths is table? do {
             let name =
                 table
@@ -71,19 +90,29 @@ fn leaves(
                     .*
                     .get(n.name.ok_or(ElabErr.InvalidDeclaration)!)
                     .ok_or(ElabErr.InvalidDeclaration)!;
-            if n.flags == 1u16 {
+            if group {
                 let nested = std.fmt.format("{}{}.", prefix, name);
-                leaves(file, child, out, depth + 1u32, .paths = table, .prefix = nested.as_str())!;
-                continue;
+                leaves(
+                    file,
+                    child,
+                    out,
+                    depth + 1u32,
+                    .paths = table,
+                    .prefix = nested.as_str(),
+                    .components = components,
+                )!;
+            } else {
+                table.names.push(std.fmt.format("{}{}", prefix, name));
             }
-
-            table.names.push(std.fmt.format("{}{}", prefix, name));
-        } else if n.flags == 1u16 {
-            leaves(file, child, out, depth + 1u32)!;
-            continue;
+        } else if group {
+            leaves(file, child, out, depth + 1u32, .components = components)!;
         }
-
-        out.push(child);
+        if components is tree? do {
+            let _ = tree.stack.pop();
+        }
+        if not group {
+            out.push(child);
+        }
     }
 }
 

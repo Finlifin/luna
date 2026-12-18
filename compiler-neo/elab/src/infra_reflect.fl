@@ -244,27 +244,58 @@ fn variant_fields(
     members(fc, part, names, file)
 }
 
-fn variant_groups(
+fn enum_metadata(
     fc: *Fcu<>,
     input: UnitInput,
     owner: DeclId,
     variants: Slice<ComptimeVal>,
-    names: bool,
-) -> ?Vec<Vec<ComptimeVal>> {
+    selector: u32,
+) -> ?HostObserveReply {
     let file = input.for_decl(owner)?;
     let header = file.owner(owner)?;
     return null while header.item_tag != .enum_def;
     var leaves = Vec<luna_hir.HirNodeId>.new();
-    infra_headers.leaves(file, header.node, leaves.ref, 0u32)! {
+    var paths = infra_headers.PathComponents { groups: selector == 0u32 }
+    let components: ?*infra_headers.PathComponents = if selector <= 1u32 { paths.ref } else { null }
+    infra_headers.leaves(file, header.node, leaves.ref, 0u32, .components = components)! {
         _ => return null,
     }
     return null while leaves.len() != variants.len();
     var groups = Vec<Vec<ComptimeVal>>.new();
+    if selector <= 1u32 {
+        for i in 0usize..paths.rows.len() {
+            let parts = paths.rows.get_ref(i)?;
+            var symbols = Vec<ComptimeVal>.new();
+            for j in 0usize..parts.len() {
+                let value = fc.pool.alloc_term(RawTermTag.val_symbol, parts.get(j)?.raw_u32());
+                symbols.push(ComptimeVal.from_term_id(value));
+            }
+            groups.push(symbols);
+        }
+        return HostObserveReply.groups(groups);
+    }
+    var shapes = Vec<ComptimeVal>.new();
     for i in 0usize..leaves.len() {
         let part = variants[i].*.as_term_id()?;
-        groups.push(variant_fields(fc, file, leaves.get(i)?, part, names)?);
+        let leaf = leaves.get(i)?;
+        if selector == 2u32 {
+            let spelling = file.hir.node(leaf)?.flags match {
+                2u16 => "struct",
+                3u16 => "tuple",
+                4u16 if part != TermId.ty_unit => "struct",
+                _ => "unit",
+            }
+            let key = fc.strings.intern(spelling)! {
+                _ => return null,
+            }
+            let value = fc.pool.alloc_term(RawTermTag.val_symbol, key.raw_u32());
+            shapes.push(ComptimeVal.from_term_id(value));
+        } else {
+            groups.push(variant_fields(fc, file, leaf, part, selector == 3u32)?);
+        }
     }
-    groups
+    return HostObserveReply.items(shapes) while selector == 2u32;
+    HostObserveReply.groups(groups)
 }
 
 fn type_id(fc: *Fcu<>, id: TermId) -> ?TermId {
@@ -370,11 +401,11 @@ fn query(
         let variants? = members(fc, t, false, input) else { return failed(); }
         if op == RawOp.enum_structure.code() and variant == u32.MAX {
             let scope? = input else { return failed(); }
-            return failed() while selector != 3u32 and selector != 4u32;
-            let rows? = variant_groups(fc, scope, owner, variants.as_slice(), selector == 3u32) else {
+            return failed() while selector > 4u32;
+            let data? = enum_metadata(fc, scope, owner, variants.as_slice(), selector) else {
                 return failed();
             }
-            return HostObserveReply.groups(rows);
+            return data;
         }
         let selected? = variants.get(variant.as(usize)) else { return failed(); }
         let part? = selected.as_term_id() else { return failed(); }
