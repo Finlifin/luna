@@ -314,6 +314,7 @@ impl:binders Binder {
         named: Slice<TermId>,
         values: *Vec<TypeRef>,
         substitutions: *Vec<TypeRef>,
+        .subject: ?TermId = null,
         .addresses: Slice<AddressArgument> = Slice<AddressArgument>.empty(),
     ) -> !ElabErr void
     where
@@ -330,6 +331,13 @@ impl:binders Binder {
         var used = 0usize;
         return error ElabErr.InvalidCall while names.len() != named.len();
 
+        -- Resolve Self as a rigid declaration reference. Substitute it
+        -- simultaneously with earlier parameters so their indices cannot
+        -- capture a free variable of the caller's receiver.
+        var receiver: ?Tuple<DeclId, TypeRef> = null;
+        if subject is t? do {
+            receiver = (binder.decl.*, TypeRef.pure_core(t));
+        }
         let member = scope.hir.node(formal_owner).unwrap();
         for i in 0usize..member.children.len_usize() {
             let edge = scope.hir.child(formal_owner, i).unwrap();
@@ -356,7 +364,16 @@ impl:binders Binder {
                 chosen = when {
                     has(parameter.flags, 256u16) => {
                         let collection = binder.parameter(edge)!;
-                        let result = fc.pool.subst_term(collection, substitutions.as_slice()).core;
+                        let result =
+                            fc
+                                .pool
+                                .try_instantiate(
+                                    TypeRef.pure_core(collection),
+                                    substitutions.as_slice(),
+                                    .receiver = receiver,
+                                )
+                                .unwrap()
+                                .core;
                         var words = Vec<u32>.new();
                         words.push(result.raw_u32());
                         words.push(u32.MAX);
@@ -379,7 +396,15 @@ impl:binders Binder {
                         let default_node = scope.hir.child(edge, 1usize).unwrap();
                         let value = binder.resolve(default_node)!;
                         address = binder.address_carrier(default_node, value)!;
-                        fc.pool.subst_term(value, substitutions.as_slice()).core
+                        fc
+                            .pool
+                            .try_instantiate(
+                                TypeRef.pure_core(value),
+                                substitutions.as_slice(),
+                                .receiver = receiver,
+                            )
+                            .unwrap()
+                            .core
                     },
                     else => return error ElabErr.InvalidCall,
                 }
@@ -397,7 +422,16 @@ impl:binders Binder {
                 }
 
                 if address is carrier? do {
-                    let formal = fc.pool.subst_term(binder.parameter(edge)!, substitutions.as_slice()).core;
+                    let formal =
+                        fc
+                            .pool
+                            .try_instantiate(
+                                TypeRef.pure_core(binder.parameter(edge)!),
+                                substitutions.as_slice(),
+                                .receiver = receiver,
+                            )
+                            .unwrap()
+                            .core;
                     let raw = if fc.pool.tag_of(formal) == RawTermTag.lift_op {
                         TermId.from_raw(fc.pool.data_of(formal)).unwrap()
                     } else {

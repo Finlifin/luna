@@ -35,7 +35,6 @@ fn trait_head(b: *Binder, id: HirNodeId, args: *Vec<TermId>, .subject: ?TermId =
     -- source argument order. Resolve defaults in its lexical scope.
     if input.for_decl(decl) is scope? do {
         var binder = b.nested(decl)!;
-        binder.trait_subject = subject;
 
         let owner = scope.owner(decl).unwrap();
         return error ElabErr.InvalidType while not (owner.item_tag matches .trait_def or .deriver_def);
@@ -51,6 +50,7 @@ fn trait_head(b: *Binder, id: HirNodeId, args: *Vec<TermId>, .subject: ?TermId =
                 named.as_slice(),
                 values.ref,
                 subst.ref,
+                .subject = subject,
             )!;
         for i in 0usize..values.len() {
             args.push(values.get(i).unwrap().core);

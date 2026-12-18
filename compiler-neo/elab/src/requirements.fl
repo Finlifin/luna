@@ -161,7 +161,7 @@ impl Requirements<fc> where quote fc: *Fcu {
         infra_methods.resolve_projection_ref(self.binder.*, self.u.*, term, self.phase.*)
     }
 
-    fn satisfy(*self, subject: TypeRef, bound: HirNodeId, depth: u32) -> !ElabErr void {
+    fn satisfy(*self, subject: TermId, bound: HirNodeId, depth: u32) -> !ElabErr void {
         return error ElabErr.BudgetExhausted while depth >= 128u32;
         let b = self.binder.*;
         if infra_contracts.op<fc>(b.input.*, bound) == "+" {
@@ -169,7 +169,11 @@ impl Requirements<fc> where quote fc: *Fcu {
             return self.satisfy(subject, b.child(bound, 1usize)!, depth + 1u32);
         }
         var formal = Vec<TermId>.new();
-        let iface = infra_impls.trait_head(b, bound, formal.ref, .subject = subject.core)!;
+
+        -- Resolve Self defaults in the same scope as explicit arguments.
+        -- Both must cross the callee's binder exactly once.
+        let iface = infra_impls.trait_head(b, bound, formal.ref, .subject = subject)!;
+        let actual = self.instantiate(subject)!;
         var args = Vec<TypeRef>.new();
         for i in 0usize..formal.len() {
             args.push(self.instantiate(formal.get(i).unwrap())!);
@@ -177,7 +181,7 @@ impl Requirements<fc> where quote fc: *Fcu {
         var query = TraitQuery<fc> { pt: self.pt.*, u: self.u.*, construction: self.construction.* }
         query
             .check_trait(
-                subject,
+                actual,
                 iface,
                 args.as_slice(),
                 infra_contracts.trait_phase(fc, iface, self.phase.*),
@@ -227,9 +231,9 @@ impl Requirements<fc> where quote fc: *Fcu {
             }
         }
 
-        let x = self.actual(left)!;
         let right = b.child(id, 1usize)!;
-        return self.satisfy(x, right, 0u32) while op == ":-";
+        return self.satisfy(b.resolve(left)!, right, 0u32) while op == ":-";
+        let x = self.actual(left)!;
 
         -- An ordinary argument comparison is a runtime precondition.
         return while fc.pool.sort(x.core) != .ty;
@@ -292,7 +296,8 @@ impl Requirements<fc> where quote fc: *Fcu {
                 continue while has(n.flags, 1u16);
                 if has(n.flags, 1024u16) {
                     return error ElabErr.InvalidCall while index >= self.inputs.len();
-                    self.satisfy(self.inputs[index].*, b.child(edge, 0usize)!, 0u32)!;
+                    let subject = b.formal_term(index.as(u32), b.domain_sort(edge, n))!;
+                    self.satisfy(subject, b.child(edge, 0usize)!, 0u32)!;
                 }
                 index += 1usize;
                 continue;
@@ -616,4 +621,25 @@ test generic_method_constraints_instantiate_the_interface_below_the_method_binde
         "where I :- Stream, requires I.Item == T; } fn run(source:Packet<u32>) -> C where C :- "
         "Gather<bool> { C.as(Gather<bool>).take(source) }";
     std.panic.assert(expr_tests.program(wrong, code.ref) matches error ElabErr.TypeMismatch);
+}
+
+test default_trait_subject_keeps_its_outer_method_frame {
+    var code = 0u16;
+    let inherited =
+        "pure comptime trait Check where .Rhs:Type = Self { comptime fn check(self, rhs:Rhs) -> bool; } "
+        "struct Bag where T { value:T, } impl Bag<T> where T :- Check { "
+        "comptime fn find(self, item:T) -> ?u32 { null } "
+        "comptime fn run(self, item:T) -> bool { self.find(item) match { _? => true, null => false, } } } "
+        "fn main() {}";
+    let _ = expr_tests.program(inherited, code.ref).unwrap();
+}
+
+test earlier_trait_arguments_cannot_capture_the_default_receiver {
+    var code = 0u16;
+    let inherited =
+        "pure comptime trait Check where .A:Type=u8, .Rhs:Type=Self {} "
+        "struct Bag where T { value:T, } impl Bag<T> where T :- Check { "
+        "comptime fn find(self, item:T) -> ?u32 { null } "
+        "comptime fn run(self, item:T) -> ?u32 { self.find(item) } } fn main() {}";
+    let _ = expr_tests.program(inherited, code.ref).unwrap();
 }

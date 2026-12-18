@@ -286,7 +286,6 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         let file? = self.input.*.for_decl(iface) else { return args; }
         let owner = file.owner(iface).unwrap();
         var formal = caller.ref.nested(iface)!;
-        formal.trait_subject = t.core;
 
         var subst = Vec<TypeRef>.new();
         let empty = Slice<TermId>.empty();
@@ -301,6 +300,7 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                 empty,
                 args.ref,
                 subst.ref,
+                .subject = t.core,
             )! {
             .InvalidCall => return null,
             err => return error err,
