@@ -1,0 +1,23 @@
+struct Wrapper where T {
+    item: T,
+}
+
+trait Wrap {
+    fn wrap(self) -> Wrapper<Self>;
+}
+
+struct Item {
+    id: i32,
+}
+
+impl Wrap for Item {
+    fn wrap(self) -> Wrapper<Self> {
+        Wrapper<Self> { item: self }
+    }
+}
+
+pub fn main() -> i32 {
+    let item = Item { id: 42i32 }
+    let wrapper = item.as(Wrap).wrap();
+    wrapper.item.id
+}
