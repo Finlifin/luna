@@ -142,6 +142,7 @@ impl:dynamic Writer {
         let slot = c.slot;
         return error LlvmBackendErr.VerificationFailed while slot > u32.MAX / (m.bits() / 8u32);
         let receiver = self.visit(u.input(c.arguments, 0usize).ok_or(LlvmBackendErr.VerificationFailed)!)!;
+        return null while self.ir.terminated.*;
         let data = self.ir.take(receiver, 0u32, .pointer)!;
         let table = self.ir.take(receiver, m.bits(), .pointer)!;
         let addr = self.ir.at_offset(addr_of(table), slot * (m.bits() / 8u32));
@@ -170,6 +171,7 @@ impl:dynamic Writer {
             supplied.set(target, true);
             let child = u.input(c.arguments, i).ok_or(LlvmBackendErr.VerificationFailed)!;
             let value = if flags % 4u32 == 0u32 { self.visit(child)! } else { self.address(child)! }
+            return null while self.ir.terminated.*;
             if flags % 4u32 == 0u32 {
                 self.consume_local(child);
             }

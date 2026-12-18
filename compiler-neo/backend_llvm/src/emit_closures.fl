@@ -117,11 +117,12 @@ impl:closures Writer {
         let call = self.frame.unit.*.indirect_call(c).ok_or(LlvmBackendErr.VerificationFailed)!;
         if ty == .pointer {
             let code = self.visit(c.callee)!;
+            return null while self.ir.terminated.*;
             let sig = self.frame.signature(core)!;
             let conv = self.frame.signature_cc(sig)!;
             let fixed = self.frame.module.*.pool.*.variadic_arity(sig);
             return error LlvmBackendErr.VerificationFailed while fixed.is_some() and conv != .c_abi;
-            let values = self.arguments(id, call)!;
+            let values? = self.arguments(id, call)! else { return null; }
             var reps = Vec<backend.CAbiParamPlan>.new();
             for i in 0usize..values.len() {
                 reps.push(abi.direct(kind_of(values.get(i).unwrap())));
@@ -158,8 +159,9 @@ impl:closures Writer {
         }
 
         let context = self.address(c.callee)!;
+        return null while self.ir.terminated.*;
         let code = self.ir.take(self.ir.load(ty, addr_of(context)), self.function_offset(core)!, .pointer)!;
-        let values = self.arguments(id, call)!;
+        let values? = self.arguments(id, call)! else { return null; }
         var args = Vec<Operand>.new();
         args.push(context);
         args.extend_from_slice(values.as_slice());

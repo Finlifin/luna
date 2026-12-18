@@ -6,7 +6,9 @@ use luna_pool.RawTermTag;
 use std.prelude.*;
 
 impl:calls Writer {
-    fn arguments(*self, id: IirInstId, call: Invocation) -> !LlvmBackendErr Vec<Operand> {
+    -- A divergent operand aborts argument evaluation. An empty vector
+    -- still represents a normal call with no operands.
+    fn arguments(*self, id: IirInstId, call: Invocation) -> !LlvmBackendErr ?Vec<Operand> {
         let u = self.frame.unit.*;
         let module = self.frame.module.*;
         var values = Vec<Operand>.new();
@@ -21,6 +23,7 @@ impl:calls Writer {
             } else {
                 self.address(arg.value)!
             }
+            return null while self.ir.terminated.*;
             return error LlvmBackendErr.VerificationFailed while arg.parameter.as(usize) >= values.len();
             values.set(arg.parameter.as(usize), value);
             if arg.passing == .value {
@@ -31,6 +34,7 @@ impl:calls Writer {
         for i in 0usize..call.environments.len() {
             let arg = u.input(call.environments, i).ok_or(LlvmBackendErr.VerificationFailed)!;
             values.push(self.visit(arg)!);
+            return null while self.ir.terminated.*;
         }
         if module.pool.*.tag_of(self.frame.core(id)!) == RawTermTag.effect_qualified {
             return error LlvmBackendErr.VerificationFailed while self.rt.active.*.is_none();
@@ -43,7 +47,7 @@ impl:calls Writer {
         let u = self.frame.unit.*;
         let module = self.frame.module.*;
         let call = u.direct_call(c).ok_or(LlvmBackendErr.VerificationFailed)!;
-        let values = self.arguments(id, call)!;
+        let values? = self.arguments(id, call)! else { return null; }
         let key = u.callee_for(id);
 
         var conv = luna_iir.CallConv.c_abi;

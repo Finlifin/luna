@@ -403,6 +403,14 @@ impl Writer {
             self.frame.instruction_location(self.ir, id)!;
         }
         let v = self.emit(id)!;
+
+        -- Calls returning NoReturn have no normal successor. Terminate
+        -- here so a join never tries to store a missing value on this edge.
+        -- Other zero-sized results, including void, still fall through.
+        if not self.ir.terminated.* and self.frame.core(id)! == TermId.ty_noreturn {
+            self.ir.builder.unreachable().unwrap();
+            self.ir.terminated.* = true;
+        }
         self.save_temp(id, v);
         if self.frame.source_range.*.is_some() {
             self.frame.set_source(self.ir, parent);

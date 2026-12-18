@@ -489,3 +489,21 @@ test code_composition_shares_ports_and_freshens_spliced_values {
     native("compose_sequence.fl", 42i32, .fixtures = dir, .sysroot = sys);
     native("compose_optional.fl", 42i32, .fixtures = dir, .sysroot = sys);
 }
+
+test never_returning_calls_have_no_normal_edge_to_branch_joins {
+    native(
+        "never_join.fl",
+        42i32,
+        .fixtures = "compiler-neo/driver/fixtures/wave7",
+        .sysroot = "compiler-neo/driver/fixtures/wave5/sysroot",
+    );
+}
+
+test divergent_arguments_prevent_direct_and_indirect_call_emission {
+    native(
+        "never_argument.fl",
+        42i32,
+        .fixtures = "compiler-neo/driver/fixtures/wave7",
+        .sysroot = "compiler-neo/driver/fixtures/wave5/sysroot",
+    );
+}

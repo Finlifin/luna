@@ -1,0 +1,19 @@
+fn stop() -> NoReturn {
+    stop()
+}
+
+fn identity(n: i32) -> i32 {
+    n
+}
+
+fn direct(flag: bool) -> i32 {
+    if flag { 20i32 } else { identity(stop()) }
+}
+
+fn indirect(f: fn(i32) -> i32, flag: bool) -> i32 {
+    if flag { f(22i32) } else { f(stop()) }
+}
+
+pub fn main() -> i32 {
+    direct(true) + indirect(identity, true)
+}

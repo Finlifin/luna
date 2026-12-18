@@ -1,0 +1,21 @@
+fn stop() -> NoReturn {
+    stop()
+}
+
+fn choose(flag: bool) -> i32 {
+    if flag { 20i32 } else { stop() }
+}
+
+fn generated(flag: bool) -> i32 {
+    const code: < gate: bool |- i32 > = do {
+        let cond: < gate: bool |- bool > = '(gate);
+        let stop_code: < |- NoReturn > = '(stop());
+        let value: < |- i32 > = '(22i32);
+        meta.value_as(meta.branch(cond, stop_code, value), < gate: bool |- i32 >)
+    }
+    ~[gate = flag]<code>
+}
+
+pub fn main() -> i32 {
+    choose(true) + generated(false)
+}
