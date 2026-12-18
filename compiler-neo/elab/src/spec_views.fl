@@ -163,6 +163,60 @@ fn projected_call(b: *sigs.Binder, id: HirNodeId, ty: TermId, path: TermId) -> ?
     call
 }
 
+-- Preserve a free helper's identity and its actual separately. Its
+-- parameter belongs to a different binder. It must not be substituted
+-- into the caller as if it were an equally numbered local parameter.
+fn free_view_call(b: *sigs.Binder, id: HirNodeId, path: TermId) -> ?TermId {
+    let fc = b.fc.*;
+    let pool = fc.pool;
+    let call = b.reach(id)! {
+        _ => return null,
+    }
+    return null while pool.tag_of(call) != RawTermTag.comptime_call
+        or pool.extra_word(call, 1usize) != TermId.ty_memory_view.raw_u32()
+        or pool.extra_word(call, 2usize) != 0u32
+        or pool.extra_word(call, 3usize) != 1u32
+        or pool.extra_word(call, 4usize) != path.raw_u32();
+    let decl = DeclId.new(pool.extra_word(call, 0usize)?)?;
+    let file = b.input.*.for_decl(decl)?;
+    let target = file.owner(decl)?;
+    return null while target.lexical_parent.is_some() or not target.modifiers.is_spec;
+    let sig = sigs.function_core(fc, fc.decls.signature(decl)?.term())?;
+    return null while pool.extra_word(sig, 1usize) != 1u32;
+    let formal = TermId.from_raw(pool.extra_word(sig, 2usize)?)?;
+    return null while pool.tag_of(formal) != RawTermTag.pointer;
+    call
+}
+
+-- An unknown specification and a checked empty view have different
+-- meanings. Follow only closed, argument-free calls through spec
+-- declarations, stopping at the authenticated memory operation.
+fn empty_projection(fc: *Fcu<>, input: UnitInput, expression: HirNodeId) -> ?TermId {
+    var file = input;
+    var id = expression;
+    for _ in 0usize..128usize {
+        let h = file.hir;
+        let node = h.node(id)?;
+        let .expr(e) = node.element else { return null; }
+        return null while h.expr_tag(e) != .call or node.flags != 0u16 or node.children.len != 1u32;
+        let target = file.resolved(h.child(id, 0usize)?)?;
+        if ingest.compiler_symbol(file, target) is symbol? do {
+            let op = spec_bindings.Operation.lookup(fc.strings.get(symbol)?)?;
+            return null while op != .empty_view;
+            let data = [target.raw_u32(), TermId.ty_memory_view.raw_u32(), 0u32, 0u32];
+            return fc.pool.intern(RawTermTag.comptime_call, 0u32, data.as_slice());
+        }
+        file = input.for_decl(target)?;
+        let owner = file.owner(target)?;
+        return null while not owner.modifiers.is_spec;
+        let sig = sigs.function_core(fc, fc.decls.signature(target)?.term())?;
+        return null while fc.pool.extra_word(sig, 1usize) != 0u32
+            or fc.pool.extra_word(sig, 0usize) != TermId.ty_memory_view.raw_u32();
+        id = single_expression(file, owner.body?)?;
+    }
+    null
+}
+
 fn forwarded_view(
     pt: *luna_fcu.PerThread<fc>,
     input: UnitInput,
@@ -178,6 +232,9 @@ fn forwarded_view(
     let head = h.child(id, 0usize)?;
     let .expr(e)? = h.element(head) else { return null; }
 
+    if not cell and call.children.len == 1u32 and h.expr_tag(e) == .resolved_def {
+        return empty_projection(fc, input, id);
+    }
     if not cell and call.children.len == 1u32 and h.expr_tag(e) == .projection {
         let member = h.node(head)?;
         let name = member.name?;
@@ -210,6 +267,18 @@ fn forwarded_view(
     if not cell and h.expr_tag(e) == .projection {
         if projected_call(binder, id, ty, path) is projection? do {
             return projection;
+        }
+    }
+    if not cell and fc.pool.tag_of(ty) == RawTermTag.pointer {
+        if h.expr_tag(e) == .projection {
+            if projected_call(binder, id, ty, path) is projection? do {
+                return projection;
+            }
+        } else if free_view_call(binder, id, path) is alias? do {
+            let decl = DeclId.new(fc.pool.extra_word(alias, 0usize)?)?;
+            let child = transparent_path(pt, input.for_decl(decl)?, decl, fuel)?;
+            return alias while fc.pool.tag_of(child) == RawTermTag.comptime_call;
+            return on_receiver(fc, child, path, 0u32);
         }
     }
     var route = Path { steps: Vec<Step>.new() }
@@ -1065,4 +1134,27 @@ test direct_and_inherited_nominal_selectors_keep_the_same_cell_recipe {
     let direct = direct_view_root(pt.ref, input, method).unwrap();
     std.panic.assert_eq(fc.ref.pool.tag_of(direct), RawTermTag.comptime_call);
     std.panic.assert_eq(roots.get(0usize).unwrap(), direct);
+}
+
+test only_a_trusted_closed_empty_view_chain_proves_no_inputs {
+    var fc = Fcu<>.new(luna_base.TargetSpec.host_x86_64_linux());
+    let source =
+        "pub const nothing = .mem_empty_view'builtin; "
+        "spec fn wrapped() -> MemoryView { nothing() } "
+        "spec fn empty_view() -> MemoryView; "
+        "spec fn known(p:*u32) -> MemoryView { wrapped() } "
+        "spec fn unknown(p:*u32) -> MemoryView { empty_view() }";
+    let file = expr_tests.frontend(source, fc.ref.strings);
+    var input = UnitInput.new(file.ref, ingest.ingest_file(fc.ref, file.ref)).unwrap();
+    input.builtin_root = file.module;
+    var pt = luna_fcu.PerThread<fc.ref>.new(0u8);
+    infra_tests.register(input, pt.ref);
+    let known = infra_tests.find(fc.ref, input, "known");
+    let unknown = infra_tests.find(fc.ref, input, "unknown");
+    let found = transparent_view_roots(pt.ref, input, known);
+    std.panic.assert_eq(found.len(), 1usize);
+    let proof = found.get(0usize).unwrap();
+    std.panic.assert_eq(fc.ref.pool.tag_of(proof), RawTermTag.comptime_call);
+    std.panic.assert_eq(fc.ref.pool.extra_word(proof, 3usize).unwrap(), 0u32);
+    std.panic.assert(transparent_view_roots(pt.ref, input, unknown).is_empty());
 }

@@ -19,6 +19,7 @@ struct Signature {
     errors: ErrorRowId = ErrorRowId.EMPTY,
     effects: EffectRowId = EffectRowId.EMPTY,
     declares_reach: bool = false,
+    proved_empty: bool = false,
     transports_elements: bool = false,
     views: Vec<TermId> = Vec<TermId>.new(),
     returns: Vec<Place>,
@@ -86,6 +87,50 @@ fn projection(
     result
 }
 
+-- Follow the checked single-parameter helpers after all contracts
+-- have been published. Only an actual projection ends the proof.
+fn selected_projection(fc: *Fcu<>, recipe: TermId) -> !VerifyErr ?Place {
+    let pool = fc.pool;
+    let site = luna_body_ir.ExprId.new(0u32).unwrap();
+    var receiver: ?Place = null;
+    var call = recipe;
+    for _ in 0usize..128usize {
+        if (projection(pool, call, .selected = true)!) is p? do {
+            let parent? = receiver else { return p; }
+            return null while p.ordinal != 0u32;
+            return p.rebase(parent, site)!;
+        }
+        return null while pool.tag_of(call) != RawTermTag.comptime_call
+            or pool.extra_word(call, 1usize) != TermId.ty_memory_view.raw_u32()
+            or pool.extra_word(call, 2usize) != 0u32
+            or pool.extra_word(call, 3usize) != 1u32;
+        let arg = term(pool, call, 4usize)!;
+        let path? = return_root(pool, arg)! else { return null; }
+        if receiver is base? do {
+            return null while path.ordinal != 0u32;
+            receiver = path.rebase(base, site)!;
+        } else {
+            receiver = path;
+        }
+        let raw = pool.extra_word(call, 0usize).ok_or(VerifyErr.CfgMalformed)!;
+        let decl = DeclId.new(raw).ok_or(VerifyErr.CfgMalformed)!;
+        let next? = fc.decls.forwarded_view(decl) else { return null; }
+        call = next;
+    }
+    error VerifyErr.MemoryBudgetExceeded(site)
+}
+
+-- Only the declaration barrier can publish a zero-argument
+-- forwarding recipe, after resolving the trusted empty operation.
+-- A raw call in a user signature is never evidence of emptiness.
+fn empty_projection(pool: *SemanticPool<>, recipe: TermId) -> bool {
+    pool.tag_of(recipe) == RawTermTag.comptime_call
+        and pool.extra_slice(recipe).len == 4u32
+        and pool.extra_word(recipe, 1usize) == TermId.ty_memory_view.raw_u32()
+        and pool.extra_word(recipe, 2usize) == 0u32
+        and pool.extra_word(recipe, 3usize) == 0u32
+}
+
 pub fn append_view_root(pool: *SemanticPool<>, path: TermId, words: *Vec<u32>) -> !VerifyErr void {
     let place? = return_root(pool, path)! else { return; }
     let fact = places.Fact { action: .returned, place: place }
@@ -145,7 +190,12 @@ impl Signature {
         let source? = fc.decls.source(member) else { return; }
         return while source.owner.modifiers.is_spec;
         if fc.decls.forwarded_view(member) is call? do {
-            let projected? = projection(fc.pool, call, .selected = true)! else { return; }
+            if empty_projection(fc.pool, call) {
+                self.proved_empty.* = true;
+                self.views.clear();
+                return;
+            }
+            let projected? = selected_projection(fc, call)! else { return; }
             return while projected.ordinal != 0u32;
             self.returns.push(projected);
             self.views.clear();
@@ -193,7 +243,12 @@ impl Signature {
             }
 
             if fc.decls.forwarded_view(selected) is recipe? do {
-                let p? = projection(pool, recipe, .selected = true)! else { continue; }
+                if empty_projection(pool, recipe) {
+                    self.proved_empty.* = true;
+                    let _ = unresolved.pop();
+                    continue;
+                }
+                let p? = selected_projection(fc, recipe)! else { continue; }
                 continue while count != 1usize or p.ordinal != 0u32;
                 let actual = term(pool, call, 4usize + types)!;
                 let base? = return_root(pool, actual)! else { continue; }

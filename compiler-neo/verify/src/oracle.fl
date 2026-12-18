@@ -66,6 +66,7 @@ struct Draft {
     facts: Vec<Fact> = Vec<Fact>.new(),
     default_bound: bool = false,
     parametric_returns: bool = false,
+    empty_result: bool = false,
     transports_elements: bool = false,
     required_callbacks: Vec<u32> = Vec<u32>.new(),
 }
@@ -100,6 +101,27 @@ impl Draft {
             -- It is not a runtime borrow of the spec result itself.
             continue while spec_projection and fact.action == .returned;
             self.facts.push(fact);
+        }
+    }
+
+    -- Summary words retain physical paths without local declaration
+    -- identities. A checked private declaration can restore the exact
+    -- projection only when it is the sole permitted result dependency.
+    -- Unresolved, ambiguous and imported evidence remains conservative.
+    fn restore_projection(*self, fc: *Fcu<>, id: DeclId) -> !VerifyErr void {
+        let source? = fc.decls.source(id) else { return; }
+        return while source.owner.body.is_none();
+        let sig = Signature.read(fc, id)!;
+        return while not sig.declares_reach or not sig.views.is_empty() or sig.returns.len() != 1usize;
+        let exact = sig.returns.get(0usize).unwrap();
+        return while exact.projection.is_none();
+        var physical = exact;
+        physical.projection = null;
+        for i in 0usize..self.facts.len() {
+            var f = self.facts.get(i).unwrap();
+            continue while f.action != .returned or f.place != physical;
+            f.place = exact;
+            self.facts.set(i, f);
         }
     }
 
@@ -161,6 +183,7 @@ impl Draft {
     }
 
     fn add_returns(*self, sig: *Signature) {
+        self.empty_result.* = sig.proved_empty.* and sig.views.is_empty() and sig.returns.is_empty();
         self.transports_elements.* = sig.transports_elements.*;
         self.parametric_returns.* =
             not sig.declares_reach.* and not sig.transports_elements.* and not sig.returns.is_empty();
@@ -197,6 +220,9 @@ impl Oracle {
                     var d = Draft { behavior: Behavior { purity: s.purity, flags: s.flags, stack: bytes } }
                     d.decode(s.words(value.words.as_slice(), 0usize).ok_or(VerifyErr.CfgMalformed)!)!;
                     d.decode(s.words(value.words.as_slice(), 1usize).ok_or(VerifyErr.CfgMalformed)!)!;
+                    if s.contract_boundary == 0u8 and s.reachability.len != 0u32 {
+                        d.restore_projection(fc, id)!;
+                    }
                     return d;
                 }
             }

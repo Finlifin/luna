@@ -679,7 +679,7 @@ impl Analysis {
             -- excluding inputs the signature does not borrow from.
             -- A closed set of element source slots follows directly
             -- from the type. A closure may carry additional captures.
-            var infer_result = true;
+            var infer_result = not d.empty_result;
             for i in 0usize..d.facts.len() {
                 if not d.parametric_returns and d.facts.get(i).unwrap().action == .returned {
                     infer_result = false;

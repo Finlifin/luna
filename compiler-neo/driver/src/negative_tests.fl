@@ -770,6 +770,20 @@ test private_callback_checks_do_not_depend_on_module_order_or_previous_success {
     callback_modules("z", "a");
 }
 
+test free_view_forwarders_rebase_their_own_parameter_on_the_actual_field {
+    let api =
+        "trait Access { spec fn view(*self) -> MemoryView; "
+        "fn get(*self) -> &Self.as(Access).view(self) ?*u32; } "
+        "spec fn area(p:*T) -> MemoryView where T :- Access { T.as(Access).view(p) } "
+        "fn fetch(p:*T) -> &area(p) ?*u32 where T :- Access { T.as(Access).get(p) } "
+        "struct Wrap where T :- Access { a:T,b:T, } "
+        "impl Access for Wrap<T> where T :- Access { "
+        "spec fn view(*self) -> MemoryView { area(self.b) } fn get(*self) -> ?*u32 ";
+    let bad = std.fmt.format("{}{{ fetch(self.a) }} }}", api);
+    let ok = std.fmt.format("{}{{ fetch(self.b) }} }}", api);
+    repair(7304u16, bad.as_str(), ok.as_str());
+}
+
 test inherited_view_accepts_only_the_exact_abstract_projection {
     let interface =
         "trait Access { spec fn view(*self) -> MemoryView; spec fn other(*self) -> MemoryView; "

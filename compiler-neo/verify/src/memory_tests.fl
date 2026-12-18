@@ -918,3 +918,42 @@ test vector_memory_intrinsics_observe_external_storage_even_with_integer_address
         std.panic.assert(not proof.flags.is_pure);
     }
 }
+
+fn result_from_view(proved: bool) -> !VerifyErr void {
+    var unit = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let fc = unit.ref;
+    let pool = fc.pool;
+    let owner = fc.decls.add(.exported = true);
+    let method = fc.decls.add(.exported = true);
+    let view = fc.decls.add(.exported = true);
+    let symbol = fc.decls.add(.exported = true);
+    let ptr = TypeRef.pure_core(pool.alloc_term(RawTermTag.pointer, TermId.ty_u32.raw_u32()));
+    let receiver = pool.try_bound(0u32, 0u32, 2u32).unwrap();
+    let memory = TermId.ty_memory_view.raw_u32();
+    let app = [view.raw_u32(), memory, 0u32, 1u32, receiver.raw_u32()];
+    let call = pool.intern(RawTermTag.comptime_call, 0u32, app.as_slice());
+    let bounds = [ptr.core.raw_u32(), TermId.ty_reachability.raw_u32(), call.raw_u32()];
+    let result = pool.intern(RawTermTag.refinement, 0u32, bounds.as_slice());
+    let words = [result.raw_u32(), 1u32, ptr.core.raw_u32()];
+    let sig = pool.intern(RawTermTag.function, 0u32, words.as_slice());
+    std.panic.assert(fc.decls.set_signature(method, luna_pool.TypeId.from_term(pool, sig).unwrap()));
+    if proved {
+        let closed = [symbol.raw_u32(), memory, 0u32, 0u32];
+        let proof = pool.intern(RawTermTag.comptime_call, 0u32, closed.as_slice());
+        std.panic.assert(fc.decls.set_contract(view, Slice<u32>.empty(), .forwarding = proof));
+    }
+    var b = BodyIrBuilder<>.new(owner);
+    let formal = b.push_local(param(ptr)).unwrap();
+    let arg = b.local_read(formal).unwrap();
+    let callee = b.push_expr(RawOp.function, method.raw_u32().as(u64), TypeRef.pure_core(sig));
+    let root = b.call(callee, [arg].as_slice(), ptr).unwrap();
+    let body = b.finish(root).unwrap();
+    let cfg = build_cfg(body.ref).unwrap();
+    let checked = verify_memory_effects(fc, body.ref, cfg.ref, Slice<CleanupSite>.empty())!;
+    std.panic.assert(checked.fact_count() > 0usize);
+}
+
+test an_empty_result_projection_does_not_erase_opaque_call_effects {
+    std.panic.assert(result_from_view(false) matches error VerifyErr.UndeclaredReachability(_));
+    result_from_view(true).unwrap();
+}
