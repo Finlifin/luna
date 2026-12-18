@@ -286,7 +286,7 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         self.emit(n, RawOp.type_value, term.raw_u32().as(u64), ty(TermId.ty_type))
     }
 
-    fn check(*self, id: HirNodeId, expected: ?TypeRef) -> !ElabErr ExprId {
+    fn check(*self, id: HirNodeId, expected: ?TypeRef, .initializer: bool = false) -> !ElabErr ExprId {
         -- Any supplies no concrete context for a comptime literal or call.
         -- Keep the synthesized carrier and its evidence. A later use still
         -- has to satisfy its own expected type.
@@ -300,6 +300,20 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         self.depth.* -= 1usize;
         let value = result!;
         self.site.* = id;
+
+        -- A binding takes the value yielded by its initializer. Preserve
+        -- an explicitly requested computation and never run a handler's
+        -- input before the handler has installed its own operation slots.
+        let value = if
+            initializer and fc.pool.tag_of(self.value_type(value).core) == RawTermTag.effect_qualified
+        {
+            if want is t? do {
+                return value while t == self.value_type(value);
+            }
+            self.run_computation(self.node(id), value)!
+        } else {
+            value
+        }
         let required? = want else { return value; }
         self.coerce(self.node(id), value, required)
     }

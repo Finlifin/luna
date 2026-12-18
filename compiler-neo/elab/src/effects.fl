@@ -286,7 +286,10 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         if self.called_operation(source)! is op? do {
             return self.request(n, self.node(source), op, self.slot_for(op)!);
         }
-        let value = self.check(source, null)!;
+        self.run_computation(n, self.check(source, null)!)
+    }
+
+    fn run_computation(*self, n: HirNode, value: ExprId) -> !ElabErr ExprId {
         let row = self.value_type(value);
         let slots = self.operations(row)!;
         var words = Vec<BodyOperand>.new();

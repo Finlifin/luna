@@ -1441,3 +1441,28 @@ test bare_return_injects_void_into_the_success_arm {
     let rejected = program("enum ReadErr { Empty, } fn value() -> !ReadErr u32 { return; }", code.ref);
     std.panic.assert(rejected matches error ElabErr.TypeMismatch);
 }
+
+test binding_routes_an_effectful_initializer_to_the_ambient_slots {
+    var code = 0u16;
+    let b =
+        program(
+            "effect ask() -> u32; fn read() -> #ask u32 { ask()# } "
+            "fn run() -> #ask u32 { let x = read(); let y:u32 = read(); x + y }",
+            code.ref,
+        )
+            .unwrap();
+    var runs = 0usize;
+    for i in 0usize..b.expr_count() {
+        if b.ops_slice()[i].* == RawOp.effect_run {
+            runs += 1usize;
+        }
+    }
+    std.panic.assert_eq(runs, 2usize);
+    let rejected =
+        program(
+            "effect ask() -> u32; fn read() -> #ask u32 { ask()# } "
+            "fn run() -> u32 { let x = read(); x }",
+            code.ref,
+        );
+    std.panic.assert(rejected matches error ElabErr.InvalidCall);
+}
