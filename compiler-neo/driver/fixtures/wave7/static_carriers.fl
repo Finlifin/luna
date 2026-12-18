@@ -1,0 +1,28 @@
+trait Show {}
+
+impl Show for str {}
+
+pure comptime fn Domain(s: str) -> Type {
+    Tuple<refines { Itself :- Show } Any>
+}
+
+fn take(idx: i32, comptime s: str, ...args: defer Domain(s)) -> i32 {
+    idx
+}
+
+struct Data where T {
+    v: T,
+}
+
+impl Data<T> where T {
+    fn choose(self, comptime first: bool, other: T) -> T {
+        if first { self.v } else { other }
+    }
+}
+
+pub fn main() -> i32 {
+    let left = Data<i32> { v: 41i32 }
+    let right = Data<i32> { v: 20i32 }
+    let value = left.choose(true, 3i32) + right.choose(false, 1i32);
+    take(value, "{}", "x")
+}

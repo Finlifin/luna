@@ -95,6 +95,7 @@ where
     pub uninitialized: Vec<LocalIdx, .A = A, .allocator = allocator>,
     type_tests: Vec<TypeTest> = Vec<TypeTest>.new(),
     pub normalized_instance: bool = false,
+    static_formals: Vec<Tuple<LocalIdx, TermId>> = Vec<Tuple<LocalIdx, TermId>>.new(),
     pub subst: Vec<TypeRef, .A = A, .allocator = allocator>,
     pub expected: ?TermId,
     pub result: ?TypeRef,

@@ -77,6 +77,49 @@ impl:calls Lower {
         runtime
     }
 
+    -- Copy only static positions. Do not keep a declaration guard while
+    -- visiting operands, which may contain a recursive call.
+    fn static_positions(*self, decl: DeclId, positions: *Vec<u32>) {
+        let guard? = self.fc.*.decls.body(decl) else { return; }
+        let locals = guard.view().locals_slice();
+        var at = 0u32;
+        for i in 0usize..locals.len() {
+            let local = locals[i].*;
+            continue while not local.is_param or local.is_env_param;
+            if local.is_comptime {
+                positions.push(at);
+            }
+            at += 1u32;
+        }
+    }
+
+    fn runtime_inputs(
+        *self,
+        p: *Packet,
+        args: ExtraSlice,
+        named: bool,
+        omit: Slice<u32>,
+    ) -> !IirVerifyErr void {
+        let step = named.select(2usize, 1usize);
+        var skipped = 0usize;
+        for i in 0usize..args.len_usize() / step {
+            let at = args.start_usize() + i * step;
+            let word = if named { self.read(at)! } else { i.as(u32) * 256u32 }
+            let slot = word / 256u32;
+            var shift = 0usize;
+            while shift < omit.len() and omit[shift].* < slot {
+                shift += 1usize;
+            }
+            if shift < omit.len() and omit[shift].* == slot {
+                skipped += 1usize;
+                continue;
+            }
+            p.word(word - shift.as(u32) * 256u32);
+            p.push(self.visit(self.edge(at + step - 1usize)!)!);
+        }
+        return error IirVerifyErr.MalformedTypeRef while skipped != omit.len();
+    }
+
     fn invoke(
         *self,
         f: Frame,
@@ -120,19 +163,15 @@ impl:calls Lower {
             }
         }
 
-        p.word(n);
+        var omit = Vec<u32>.new();
+        if reference is .call(.function { decl, ... }) do {
+            self.static_positions(decl, omit.ref);
+        }
+        return error IirVerifyErr.MalformedTypeRef while omit.len() > n.as(usize);
+        p.word(n - omit.len().as(u32));
         p.word((delivered.len() + carried.len()).as(u32));
         p.word(bindings.len);
-
-        if named {
-            self.arguments(p.ref, args)!;
-        } else {
-            self.inputs(p.ref, args)!;
-
-            for i in 0usize..args.len_usize() {
-                p.word(i.as(u32) * 256u32);
-            }
-        }
+        self.runtime_inputs(p.ref, args, named, omit.as_slice())!;
 
         for i in 0usize..carried.len() {
             p.push(self.carry(f, carried.get(i).unwrap())!);

@@ -131,3 +131,23 @@ test empty_product_literal_respects_the_context_without_aliasing_void {
     std.panic.assert(program(wrong.as_str(), code.ref, .builtin_protocols = true).is_err());
     std.panic.assert(contains(program("fn unit() { () }", code.ref).unwrap().ref, RawOp.unit));
 }
+
+test runtime_functions_require_a_static_value_for_each_comptime_formal {
+    var code = 0u16;
+    let prefix = "fn add(x:i32, comptime by:i32) -> i32 { x + by } ";
+    let valid = std.fmt.format("{}{}", prefix, "fn run() -> i32 { add(7i32, 5i32 * 7i32) }");
+    let body = program(valid.as_str(), code.ref).unwrap();
+    std.panic.assert(contains(body.ref, RawOp.function_instance));
+    let invalid = std.fmt.format("{}{}", prefix, "fn run(by:i32) -> i32 { add(7i32, by) }");
+    std.panic.assert(program(invalid.as_str(), code.ref).is_err());
+}
+
+test static_actuals_are_not_evaluated_in_an_open_inline_trial {
+    var code = 0u16;
+    let source =
+        "fn add(x:i32, comptime by:i32) -> i32 { x + by } "
+        "fn run(comptime flag:bool) -> i32 { const n = 4i32; "
+        "inline if flag { add(38i32, n) } else { 0i32 } }";
+    let body = program(source, code.ref).unwrap();
+    std.panic.assert(contains(body.ref, RawOp.inline_control));
+}

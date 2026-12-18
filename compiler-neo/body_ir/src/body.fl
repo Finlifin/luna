@@ -353,6 +353,35 @@ where
         }
     }
 
+    -- The receiver prefix and the method suffix have different lexical
+    -- depths. Both replay and lowering must discharge them in this order.
+    pub fn instance_type(
+        *self,
+        pool: *luna_pool.SemanticPool<>,
+        ty: TypeRef,
+        args: Slice<TypeRef>,
+        .receiver: ?Tuple<DeclId, TypeRef> = null,
+    ) -> ?TypeRef
+    where
+        outcomes
+            modify(pool, DefaultAllocator.as(Allocator).alloc_state_view(DefaultAllocator.default))
+                and read(self, args, .heap, .external)
+                and write(.heap, .external)
+                and kill(pool.bindings_view(), .heap, .external)
+                and system(),
+    {
+        if self.impl_frame.* is frame? do {
+            let n = frame.prefix();
+            if frame.nested and n != 0usize and not args.is_empty() {
+                let prefix = args.slice(0usize, n)?;
+                let suffix = args.slice(n, args.len())?;
+                let inner = pool.try_instantiate(ty, prefix, .under = 1u32).unwrap();
+                return pool.try_instantiate(inner, suffix, .receiver = receiver).unwrap();
+            }
+        }
+        pool.try_instantiate(ty, args, .receiver = receiver).unwrap()
+    }
+
     pub fn expr_count(*self) -> usize = self.hot.len();
 
     pub fn ops_slice(*self) -> &self.hot_view() Slice<RawOp> = self.hot.col(.op);

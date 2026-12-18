@@ -139,7 +139,14 @@ fn expand(
 -- Release the declaration read guard before instantiating a new body.
 fn deferred(fc: *Fcu<>, id: DeclId) -> bool {
     let guard? = fc.decls.body(id) else { return false; }
-    guard.view().flags.*.has_inline_control
+    let body = guard.view();
+    return true while body.flags.*.has_inline_control or body.flags.*.has_residual_comptime;
+    let locals = body.locals_slice();
+    for i in 0usize..locals.len() {
+        let param = locals[i].*;
+        return true while param.is_param and param.is_comptime and not param.is_env_param;
+    }
+    false
 }
 
 fn needs_sources(fc: *Fcu<>) -> bool {

@@ -21,16 +21,7 @@ fn instantiate(
     args: Slice<TypeRef>,
     receiver: ?Tuple<DeclId, TypeRef>,
 ) -> ?TypeRef {
-    if body.impl_frame.* is frame? do {
-        let n = frame.prefix();
-        if frame.nested and n != 0usize {
-            let prefix = args.slice(0usize, n)?;
-            let suffix = args.slice(n, args.len())?;
-            let inner = pool.try_instantiate(ty, prefix, .under = 1u32).unwrap();
-            return pool.try_instantiate(inner, suffix, .receiver = receiver).unwrap();
-        }
-    }
-    pool.try_instantiate(ty, args, .receiver = receiver).unwrap()
+    body.instance_type(pool, ty, args, .receiver = receiver)
 }
 
 -- One transient index per expression, followed by one per cleanup

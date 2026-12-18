@@ -28,6 +28,7 @@ struct Argument {
     by_ref: bool = false,
     via_protocol: bool = false,
     c_argument: bool = false,
+    static_input: bool = false,
     value: ?ExprId = null,
     semantic: ?TermId = null,
 }
@@ -876,6 +877,64 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         product
     }
 
+    -- Positional comptime formals follow the ordinary where arguments.
+    -- The pack's physical carrier follows this frame and never supplies
+    -- an argument to a logical binder.
+    fn positional_actuals(
+        *self,
+        source: UnitInput,
+        decl: DeclId,
+        params: Slice<HirNodeId>,
+        args: Slice<Argument>,
+        actuals: *Vec<TypeRef>,
+    ) -> !ElabErr void {
+        -- An inline trial only checks the branch's type. Its rows are
+        -- rolled back before the selected branch requests any values.
+        return while self.checking_inline.*;
+        let owner? = source.owner(decl) else { return; }
+        return while owner.modifiers.is_comptime or owner.modifiers.is_quote;
+        for i in 0usize..params.len() {
+            let param = source.hir.node(params[i].*).unwrap();
+            continue while not has(param.flags, 2u16);
+            for j in 0usize..args.len() {
+                let a = args[j].*;
+                continue while a.index != i;
+                let expr = a.value.ok_or(ElabErr.InvalidCall)!;
+                let domain = self.value_type(expr);
+                return error ElabErr.InvalidCall while domain.has_runtime_env();
+                let body = self.unit.*.body.body;
+                let view = BodyExprView<.body = body> { id: expr }
+                let term = if a.semantic is bound? do {
+                    bound
+                } else {
+                    view match {
+                        .constant(.comptime_value(t)) or .constant(.type_value(t)) => t.core,
+                        .residual(_) if not self.unit.*.normalized_instance.* => {
+                            -- No physical key exists yet. The caller is replayed
+                            -- under its own instance before call discovery.
+                            actuals.truncate(0usize);
+                            return;
+                        },
+                        _ => return error ElabErr.ComptimeFailed,
+                    }
+                }
+                return error ElabErr.InvalidCall while fc.pool.sort(term) == .runtime_val;
+                actuals.push(ty(term));
+                break;
+            }
+        }
+        return while actuals.is_empty();
+        for i in 0usize..params.len() {
+            continue while not has(source.hir.node(params[i].*).unwrap().flags, 256u16);
+            for j in 0usize..args.len() {
+                let a = args[j].*;
+                continue while a.index != i;
+                actuals.push(self.value_type(a.value.ok_or(ElabErr.InvalidCall)!));
+                break;
+            }
+        }
+    }
+
     fn instance_callee(
         *self,
         n: HirNode,
@@ -883,6 +942,7 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         decl: DeclId,
         metas: Slice<InferTermId>,
         env: RuntimeEnvId,
+        positional: Slice<TypeRef>,
     ) -> !ElabErr ExprId {
         var words = Vec<BodyOperand>.new();
 
@@ -894,7 +954,7 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             .call(.function { arguments, ... }) => expr_methods.type_arguments(body, arguments.types)!,
             _ => Vec<TypeRef>.new(),
         }
-        words.push(.word((inherited.len() + metas.len()).as(u32)));
+        words.push(.word((inherited.len() + metas.len() + positional.len()).as(u32)));
         words.push(.env(env));
         for i in 0usize..inherited.len() {
             words.push(.ty(inherited.get(i).unwrap()));
@@ -912,6 +972,9 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 _ => return error ElabErr.UnresolvedMandatoryObligation,
             }
             words.push(.ty(actual));
+        }
+        for i in 0usize..positional.len() {
+            words.push(.ty(positional[i].*));
         }
         self.packet(n, RawOp.function_instance, .decl(decl), words.as_slice(), self.value_type(callee))
     }
@@ -1039,6 +1102,21 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 self.issues.push(d);
                 return error err;
             },
+        }
+
+        if invoke.witness.is_none() and self.phase() == .runtime_phase {
+            if target_decl is d? do {
+                if clauses.input.owner(d) is owner? do {
+                    if not owner.modifiers.is_comptime and not owner.modifiers.is_quote {
+                        for j in 0usize..args.len() {
+                            let a = args.get(j).unwrap();
+                            continue while a.index >= params.len();
+                            let param = clauses.input.hir.node(params[a.index].*).unwrap();
+                            args[j].static_input.* = has(param.flags, 2u16);
+                        }
+                    }
+                }
+            }
         }
 
         if target_decl is decl? do {
@@ -1212,9 +1290,19 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         }
 
         var selected = invoke;
-        if invoke.witness.is_none() and (not metas.is_empty() or clauses.env != RuntimeEnvId.empty) {
+        var positional = Vec<TypeRef>.new();
+        if invoke.witness.is_none() and self.phase() == .runtime_phase {
+            if target_decl is d? do {
+                self.positional_actuals(clauses.input, d, params, args.as_slice(), positional.ref)!;
+            }
+        }
+        if
+            invoke.witness.is_none()
+                and (not metas.is_empty() or clauses.env != RuntimeEnvId.empty or not positional.is_empty())
+        {
             let decl = target_decl.ok_or(ElabErr.InvalidCall)!;
-            selected.callee = self.instance_callee(n, callee, decl, metas, clauses.env)!;
+            selected.callee =
+                self.instance_callee(n, callee, decl, metas, clauses.env, positional.as_slice())!;
         }
 
         let call =
@@ -1239,16 +1327,20 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     }
 
     fn check_argument(*self, arg: Argument, expected: ?TypeRef, source: UnitInput) -> !ElabErr ExprId {
-        return self.check(arg.source, expected) while not arg.defaulted;
+        return self.check(arg.source, expected) while not arg.defaulted and not arg.static_input;
         let previous = self.input.*;
+        let site = self.site.*;
         let mark = self.scope_start.*;
-        self.input.* = source;
-        self.scope_start.* = self.unit.*.slots.len();
+        let checkpoint = self.unit.*.body.checkpoint();
+        if arg.defaulted {
+            self.input.* = source;
+            self.scope_start.* = self.unit.*.slots.len();
+        }
 
         -- The failure site belongs to the callee. Keep its file selected
         -- until the enclosing checker has resolved the diagnostic span.
         let result = self.check(arg.source, expected)!;
-        if self.value_type(result).core == TermId.ty_noreturn {
+        if arg.defaulted and self.value_type(result).core == TermId.ty_noreturn {
             return error self
                 .reject(
                     .InvalidCall,
@@ -1257,9 +1349,15 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                     .hint = "supply the argument explicitly or make the default return a value",
                 );
         }
+        let value = if arg.static_input and arg.semantic.is_none() {
+            self.fold_call(self.node(arg.source), result, checkpoint, .at = self.input.*.span(arg.source))!
+        } else {
+            result
+        }
         self.input.* = previous;
+        self.site.* = site;
         self.scope_start.* = mark;
-        result
+        value
     }
 }
 

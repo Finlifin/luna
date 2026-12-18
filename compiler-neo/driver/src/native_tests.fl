@@ -507,3 +507,14 @@ test divergent_arguments_prevent_direct_and_indirect_call_emission {
         .sysroot = "compiler-neo/driver/fixtures/wave5/sysroot",
     );
 }
+
+test static_arguments_specialize_callees_and_preserve_runtime_operand_order {
+    let dir = "compiler-neo/driver/fixtures/wave7";
+    native("positional_static.fl", 42i32, .fixtures = dir);
+    native(
+        "static_carriers.fl",
+        42i32,
+        .fixtures = dir,
+        .sysroot = "compiler-neo/driver/fixtures/wave5/sysroot",
+    );
+}

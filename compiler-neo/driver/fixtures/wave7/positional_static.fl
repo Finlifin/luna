@@ -1,0 +1,31 @@
+fn pick(x: i32, comptime first: bool, y: i32) -> i32 {
+    if first { x } else { y }
+}
+
+fn select(comptime inverted: bool, x: i32) -> i32 {
+    pick(x, not inverted, 41i32)
+}
+
+fn combine(.a: i32 = 2i32, comptime .first: bool = false, .b: i32 = 4i32) -> i32 {
+    inline if first { 10i32 * a + b } else { 10i32 * b + a }
+}
+
+pub fn main() -> i32 {
+    var x = 0i32;
+    let ordered =
+        combine(
+            .b = do {
+                x = x + 2i32;
+                x
+            },
+            .first = true,
+            .a = do {
+                x = x + 2i32;
+                x
+            },
+        );
+    if ordered != 42i32 or combine() != 42i32 {
+        return 1i32;
+    }
+    select(false, 1i32) + select(true, 32i32)
+}

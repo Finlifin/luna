@@ -228,6 +228,15 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         }
 
         if self.local(name) is slot? do {
+            let bindings = self.unit.*.static_formals.as_slice();
+            for i in 0usize..bindings.len() {
+                let (param, value) = bindings[i].*;
+                if param == slot {
+                    let t = self.unit.*.body.body.locals_slice()[slot.index()].ty.*;
+                    return self.emit(n, RawOp.comptime_value, value.raw_u32().as(u64), t);
+                }
+            }
+
             for i in 0usize..self.indices.len() {
                 let bound = self.indices.get(i).unwrap();
 
