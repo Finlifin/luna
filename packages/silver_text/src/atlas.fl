@@ -294,6 +294,7 @@ where
             _ => return error FontErr.OutOfMemory,
         }
         return bytes while len == 0usize;
+
         -- The entire reserved range is writable and zero is a valid u8.
         -- Publish the length only after initializing all bytes.
         unsafe {
@@ -395,8 +396,12 @@ where
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap) and write(.heap) and kill(.heap)
-                and kill(self.entries.buffer()) and kill(self.buckets.buffer())
+                and read(.heap)
+                and write(.heap)
+                and kill(.heap)
+                and kill(self.entries.buffer())
+                and kill(self.buckets.buffer())
+                and kill(self.fallback.data.buffer())
                 and system(),
     {
         let phase = subpixel_phase % 4u8;
@@ -436,7 +441,9 @@ where
             _ => return error FontErr.OutOfMemory,
         }
         for _ in 0usize..capacity {
-            buckets.try_push(null)! { _ => return error FontErr.OutOfMemory, }
+            buckets.try_push(null)! {
+                _ => return error FontErr.OutOfMemory,
+            }
         }
         self.buckets.* = buckets;
         for i in 0usize..self.entries.len() {
@@ -450,18 +457,27 @@ where
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap) and write(.heap) and kill(.heap)
-                and kill(self.entries.buffer()) and kill(self.buckets.buffer())
+                and read(.heap)
+                and write(.heap)
+                and kill(.heap)
+                and kill(self.entries.buffer())
+                and kill(self.buckets.buffer())
+                and kill(self.fallback.data.buffer())
                 and system(),
     {
         let index = self.entries.len();
         if index >= self.buckets.len() / 2usize {
             self.grow_index()!;
         }
+
         -- Reserve before touching either shelf. AtlasFull publishes no key.
-        self.entries.ensure_spare(1usize)! { _ => return error FontErr.OutOfMemory, }
+        self.entries.ensure_spare(1usize)! {
+            _ => return error FontErr.OutOfMemory,
+        }
         let entry = self.rasterize(codepoint, font_px, eff_phase, color)!;
-        self.entries.try_push(entry)! { _ => return error FontErr.OutOfMemory, }
+        self.entries.try_push(entry)! {
+            _ => return error FontErr.OutOfMemory,
+        }
         self.index_entry(hash, index);
         entry
     }
@@ -470,8 +486,10 @@ where
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap) and write(.heap) and kill(.heap)
-                and kill(self.entries.buffer())
+                and read(.heap)
+                and write(.heap)
+                and kill(.heap)
+                and kill(self.fallback.data.buffer())
                 and system(),
     {
         let px_f = f32_max(6.0f32, font_px.as(f32));

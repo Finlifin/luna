@@ -342,6 +342,7 @@ test silver_text_atlas_rehash_preserves_keys_and_coordinates {
     let first = atlas.get_or_rasterize(65u32, 12u16, 0u8)! {
         _ => builtin.control.runtime_abort(),
     }
+
     -- Revisit every key in reverse order after several index expansions.
     for pass in 0usize..2usize {
         for i in 0usize..512usize {
@@ -397,4 +398,24 @@ test silver_text_atlas_failed_insert_keeps_existing_hits {
         _ => builtin.control.runtime_abort(),
     }
     check(next.codepoint == 0x1F681u32 and atlas.entry_count() == 1usize);
+}
+
+test fallback_and_index_growth_keep_atlas_pixel_views_live {
+    var atlas = GlyphAtlas.new(512u32, 512u32, 32u32, 32u32)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    let mask = atlas.mask_bytes();
+    let color = atlas.color_bytes();
+    let wide = atlas.get_or_rasterize(0x4E2Du32, 16u16, 0u8)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    for cp in 33u32..127u32 {
+        let _ = atlas.get_or_rasterize(cp, 16u16, 0u8)! {
+            _ => builtin.control.runtime_abort(),
+        }
+    }
+    check(atlas.entry_count() == 95usize);
+    let row = wide.atlas_y.as(usize) * atlas.r8_width().as(usize);
+    check(mask[row + wide.atlas_x.as(usize)].* == atlas.sample_r8(wide.atlas_x, wide.atlas_y));
+    check(color[0usize].* == 0u8);
 }

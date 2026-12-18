@@ -342,7 +342,7 @@ impl UiNode {
         }
     }
 
-    fn decorate(*self) -> &self *Decoration {
+    fn decorate(*self) -> &self.decoration *Decoration {
         if self.decoration matches null {
             self.decoration.* = Box<Decoration>.new(Decoration { identity: Identity.position, animation: null, inks: InkSpans.new() });
         }

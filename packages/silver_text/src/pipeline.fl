@@ -417,7 +417,8 @@ where
                 and system()
                 and modify(atlas)
                 and kill(atlas.entries.buffer())
-                and kill(atlas.buckets.buffer()),
+                and kill(atlas.buckets.buffer())
+                and kill(atlas.fallback.data.buffer()),
     {
         let base_level: u8 = if style.base_direction.is_rtl() { 1u8 } else { 0u8 }
         let lh = style.line_height();
