@@ -192,13 +192,55 @@ fn requirements(b: *Binder, id: HirNodeId, obligations: *Vec<ImplRequirement>, .
     }
 }
 
+-- A function declaration used as a value keeps its declaration identity
+-- even when its signature has already been published. Bind only its
+-- clause arguments here. Its positional arguments belong to the caller.
+fn associated_function(b: *Binder, member: DeclId, body: HirNodeId, applied: bool) -> !ElabErr ?TermId {
+    let input = b.input.*;
+    let fc = b.fc.*;
+    let site = if applied { b.child(body, 0usize)! } else { body }
+    let name = input.hir.node(site).unwrap().name.unwrap_or(SymId.EMPTY);
+    let target? = reference(fc, input, site, name) else { return null; }
+    let scope? = input.for_decl(target) else { return null; }
+    let owner = scope.owner(target).ok_or(ElabErr.InvalidDeclaration)!;
+    return null while not (owner.item_tag matches .fn_def or .fn_decl);
+    var binding = b.nested(member)!;
+    let annotation = binding.expression(binding.owner.node, 0usize).ok_or(ElabErr.InvalidType)!;
+    let expected = binding.resolve(annotation)!;
+    return error ElabErr.TypeMismatch while sigs.function_core(fc, expected).is_none();
+    let value = if applied { b.apply(body)! } else { b.apply_terms(target, Slice<TermId>.empty(), Slice<SymId>.empty(), Slice<TermId>.empty())! }
+    let kind = fc.pool.tag_of(value);
+    return error ElabErr.TypeMismatch while kind != RawTermTag.VAL_FN and kind != RawTermTag.VAL_FN_NULLARY;
+    var fn_scope = b.nested(target)!;
+    var captures = Vec<TypeRef>.new();
+    if kind == RawTermTag.VAL_FN {
+        for i in 0usize..fc.pool.extra_word(value, 1usize).unwrap().as(usize) {
+            let t = TermId.from_raw(fc.pool.extra_word(value, i + 2usize).unwrap()).unwrap();
+            captures.push(TypeRef.pure_core(t));
+        }
+        fn_scope.alias_args = captures.as_slice();
+    }
+    let attrs = infra_attrs.read(fn_scope.ref)!;
+    let tail = if owner.item_tag == .fn_decl { fn_scope.c_tail(owner.node, attrs.abi)! } else { null }
+    let actual = fn_scope.function(owner.node, owner.modifiers, false, .abi = attrs.abi, .c_tail = tail)!;
+
+    return error ElabErr.TypeMismatch while actual != expected;
+    value
+}
+
 -- An associated lambda is a function value. Its binder binds the closure
 -- parameters, while outer implementation arguments remain separate captures.
 -- In particular the closure body is not a type expression to resolve here.
 fn associated_value(b: *Binder, decl: DeclId, body: HirNodeId) -> !ElabErr TermId {
     let h = b.input.hir.*;
     let .expr(e) = h.element(body).unwrap() else { return error ElabErr.InvalidDeclaration; }
-    return b.resolve(body) while h.expr_tag(e) != .closure;
+    let kind = h.expr_tag(e).unwrap();
+    if kind matches .resolved_def or .path or .projection or .nf_call {
+        if associated_function(b, decl, body, kind == .nf_call)! is value? do {
+            return value;
+        }
+    }
+    return b.resolve(body) while kind != .closure;
     let fc = b.fc.*;
     var nested = b.nested(decl)!;
     let annotation = nested.expression(nested.owner.node, 0usize).ok_or(ElabErr.InvalidDeclaration)!;
