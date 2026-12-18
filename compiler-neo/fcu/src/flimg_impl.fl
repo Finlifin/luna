@@ -75,6 +75,7 @@ fn encode_impls(index: *FrozenImplIndex, source: TermPlan) -> !FlimgErr Tuple<Te
         let (kind, left, right) = index.requirement(i).unwrap() match {
             .equal(a, b) => (0u32, plan.term(a)!, plan.term(b)!),
             .unequal(a, b) => (1u32, plan.term(a)!, plan.term(b)!),
+            .applied(a, head) => (3u32, plan.term(a)!, plan.term(head)!),
             .satisfies(a, t) => (2u32, plan.term(a)!, plan.decl(t.raw_u32())!),
         }
         slab.word(kind);
@@ -206,6 +207,12 @@ impl:impl_access MappedFlimg {
         get(data, 0usize) match {
             0u32 => .equal(left, decode_term(pool, lane, right)!),
             1u32 => .unequal(left, decode_term(pool, lane, right)!),
+            3u32 => {
+                let head = decode_term(pool, lane, right)!;
+                return error FlimgErr.InvalidRecord while pool.tag_of(head) != luna_pool.RawTermTag.NOMINAL
+                    or pool.extra_word(head, 1usize).unwrap_or(0u32) == 0u32;
+                .applied(left, head)
+            },
             2u32 => .satisfies(left, pool.mapped_decl(lane, right).ok_or(FlimgErr.InvalidHandle)!),
             _ => return error FlimgErr.InvalidRecord,
         }

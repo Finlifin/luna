@@ -40,6 +40,9 @@ pub enum ImplRequirement {
     equal(TermId, TermId),
     unequal(TermId, TermId),
     satisfies(TermId, DeclId),
+
+    -- The second term is the nominal trait head with its ordered arguments.
+    applied(TermId, TermId),
 }
 
 derive Clone, Copy, Eq, Debug for ImplRequirement;

@@ -370,3 +370,48 @@ test closure_fields_preserve_only_owned_environment_dependencies {
     }
     std.panic.assert(resource_fields(unit.ref, ty(TermId.VAL_EMPTY_CLOSURE_CTX)).unwrap().is_empty());
 }
+
+test parameterized_obligations_substitute_under_a_reversible_trial {
+    var unit = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let pool = unit.ref.pool;
+    let t = pool.try_bound(0u32, 0u32, 0u32).unwrap();
+    let iface = id(2u32);
+    let required = id(3u32);
+    let actuals = [t];
+    let bound = pool.application(RawTermTag.NOMINAL, required, actuals.as_slice());
+    let clauses = [ImplRequirement.applied(TermId.TY_U8, bound)];
+    var index = ImplIndexBuilder.new();
+    let narrow = ImplEntry {
+        impl_decl: id(4u32),
+        trait_decl: iface,
+        subject: app(pool, t),
+        phase: .runtime,
+        params: 1u32,
+        constraints: index.requirements(clauses.as_slice()),
+    }
+    std.panic.assert(index.add_for(pool, narrow));
+    let concrete = [TermId.TY_U64];
+    let instance = ImplEntry {
+        impl_decl: id(5u32),
+        trait_decl: required,
+        subject: TermId.TY_U8,
+        phase: .runtime,
+        args: index.terms(concrete.as_slice()),
+    }
+    std.panic.assert(index.add_for(pool, instance));
+    let yes = ty(app(pool, TermId.TY_U64));
+    let no = ty(app(pool, TermId.TY_U32));
+    unit.ref.impl_index.* = index.freeze();
+    var pt = PerThread<unit.ref>.new(0u8);
+    var overlay = ImplOverlay<>.new();
+    var inf = InferenceArena<>.new();
+    var ptc = PtcSolver<>.new();
+    let empty = Vec<TypeRef>.new();
+    let before = ptc.checkpoint();
+    let hit = select_trait_impl(pt.ref, yes, iface, empty.as_slice(), .runtime_phase, overlay.ref, inf.ref, ptc.ref);
+    std.panic.assert_eq(witness(hit), narrow.impl_decl);
+    let rejected = select_trait_impl(pt.ref, no, iface, empty.as_slice(), .runtime_phase, overlay.ref, inf.ref, ptc.ref);
+    std.panic.assert(rejected matches .no_matching_impl);
+    std.panic.assert_eq(ptc.checkpoint().prop_len, before.prop_len);
+    std.panic.assert_eq(ptc.checkpoint().arg_len, before.arg_len);
+}

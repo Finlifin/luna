@@ -20,6 +20,8 @@ use std.prelude.*;
 use verify_summary.{FnVerificationSummary, VerifyFlags}
 
 fn save(pool: *SemanticPool<>, images: Slice<MappedFlimg>, root: TermId, path: str) -> !FlimgErr u32 {
+    let arguments = [root];
+    let head_term = pool.application(RawTermTag.NOMINAL, DeclId.new(0u32).unwrap(), arguments.as_slice());
     let start = TermPlan.make(pool, 0u32)!;
     let (plan, terms) = start.encode(pool)!;
     let disk = plan.term(root)!;
@@ -50,7 +52,7 @@ fn save(pool: *SemanticPool<>, images: Slice<MappedFlimg>, root: TermId, path: s
     let trait_id = DeclId.new(0u32).unwrap();
     let item = DeclId.new(1u32).unwrap();
     let values = [TermId.TY_I32, root];
-    let constraints = [ImplRequirement.satisfies(root, trait_id)];
+    let constraints = [ImplRequirement.satisfies(root, trait_id), ImplRequirement.applied(root, head_term)];
     let args = builder2.terms(values.as_slice());
     let obligations = builder2.requirements(constraints.as_slice());
     let e = ImplEntry {
@@ -137,6 +139,11 @@ fn exercise(a: str, b: str, other: str) -> !FlimgErr void {
         let entry = img.impl_entry(pool.ref, bucket.start_usize())!;
         let req = img.impl_requirement(pool.ref, entry.constraints.start_usize())!;
         std.panic.assert_eq(req, ImplRequirement.satisfies(entry.subject, trait_id));
+        let applied = img.impl_requirement(pool.ref, entry.constraints.start_usize() + 1usize)!;
+        let .applied(subject, head) = applied else { return error FlimgErr.InvalidRecord; }
+        std.panic.assert_eq(subject, entry.subject);
+        std.panic.assert_eq(pool.extra_word(head, 0usize), trait_id.raw_u32());
+        std.panic.assert_eq(pool.extra_word(head, 2usize), entry.subject.raw_u32());
         let assoc_ty = img.impl_term(pool.ref, entry.assoc_types.start_usize() + 1usize)!;
         std.panic.assert_eq(entry.subject, assoc_ty);
         std.panic.assert_eq(entry.precision, 2u32);

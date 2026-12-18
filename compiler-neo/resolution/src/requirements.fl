@@ -3,7 +3,7 @@
     facts are visible to later clauses in this trial only. A requirement
     waiting for evidence cannot silently eliminate the specialization.
 -}
-use luna_base.{ExtraSlice, StagePhase}
+use luna_base.{DeclId, ExtraSlice, StagePhase}
 use luna_fcu.ImplRequirement;
 use luna_pool.{TermId, TypeRef}
 use ptc.{Evidence, PtcProp}
@@ -71,11 +71,33 @@ where
                 self.discharge(check)!;
                 check
             },
-            .satisfies(a, id) => {
+            .satisfies(a, _) or .applied(a, _) => {
                 let subject = pool.subst_term(a, inputs);
-                let empty = Vec<TypeRef>.new();
-                let query = Query { subject: subject, trait_decl: id, args: empty.as_slice(), phase: phase }
-                let proof = PtcProp.trait_sat { subject: subject, trait_decl: id, args: ExtraSlice.EMPTY, phase: phase }
+                var arguments = Vec<TypeRef>.new();
+                let id = clause match {
+                    .satisfies(_, iface) => iface,
+                    .applied(_, head) => {
+                        return error TrialErr.InvalidImage(.InvalidRecord) while pool.tag_of(head) != luna_pool.RawTermTag.NOMINAL;
+                        let n = pool.extra_word(head, 1usize).ok_or(TrialErr.InvalidImage(.InvalidRecord))!;
+                        return error TrialErr.InvalidImage(.InvalidRecord) while n == 0u32;
+                        for i in 0usize..n.as(usize) {
+                            let raw = pool.extra_word(head, 2usize + i).ok_or(TrialErr.InvalidImage(.InvalidRecord))!;
+                            let term = TermId.from_raw(raw).ok_or(TrialErr.InvalidImage(.InvalidRecord))!;
+                            arguments.push(pool.subst_term(term, inputs));
+                        }
+                        DeclId.new(pool.extra_word(head, 0usize).unwrap()).ok_or(TrialErr.InvalidImage(.InvalidRecord))!
+                    },
+                    _ => return error TrialErr.InvalidImage(.InvalidRecord),
+                }
+                let query = Query { subject: subject, trait_decl: id, args: arguments.as_slice(), phase: phase }
+                let range = if arguments.is_empty() {
+                    ExtraSlice.EMPTY
+                } else {
+                    self.ptc.*.arguments(arguments.as_slice())! {
+                        _ => return error TrialErr.Allocation,
+                    }
+                }
+                let proof = PtcProp.trait_sat { subject: subject, trait_decl: id, args: range, phase: phase }
                 let oracle = self.prove(proof).outcome;
                 oracle match {
                     .proved(_) => return,
