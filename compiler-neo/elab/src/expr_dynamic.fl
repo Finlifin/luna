@@ -1,0 +1,149 @@
+{-
+    Erasure commits the witness exactly once. A dynamic call looks up the
+    declared method on the stored interface and never repeats selection
+    against the caller's overlay. A borrowed object cannot move its Self.
+-}
+use calls.Argument;
+use expr_runtime.Clauses;
+use exprs.{Expressions, ty}
+use luna_base.DeclId;
+use luna_body_ir.{BodyOperand, ExprId, RawOp}
+use luna_fcu.Fcu;
+use luna_hir.{HirNode, HirNodeId}
+use luna_pool.{RawTermTag, TermId, TypeRef, data_is_term}
+use std.prelude.*;
+use unit_elab.ElabErr;
+
+impl:dynamic_dispatch Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
+    fn is_dynamic(*self, t: TypeRef) -> bool {
+        let value = self.pointee(t).unwrap_or(t);
+        let tag = fc.pool.tag_of(value.core);
+        tag == RawTermTag.TRAIT_OBJECT_NULLARY or tag == RawTermTag.TRAIT_OBJECT
+    }
+
+    fn dynamic_cast(*self, n: HirNode) -> !ElabErr ExprId {
+        return error ElabErr.InvalidCall while self.phase() != .runtime_phase;
+        let value = self.check(self.child(n, 0usize)!, null)!;
+        let source = self.value_type(value);
+        let borrowed = self.pointee(source);
+        let subject = borrowed.unwrap_or(source);
+        return error ElabErr.InvalidType while subject.has_runtime_env() or self.is_dynamic(source);
+        let mut_args = self.child(n, 1usize)!;
+        var binder = sigs.Binder.open(fc, self.input.*, self.source_owner())!;
+        binder.evidence = self.unit.*;
+        var terms = Vec<TermId>.new();
+        let iface = infra_impls.trait_head(binder.ref, mut_args, terms.ref, .subject = subject.core)!;
+        let trait_row = fc.decls.source(iface).ok_or(ElabErr.InvalidType)!;
+        return error ElabErr.InvalidType while trait_row.owner.item_tag != .trait_def or trait_row.owner.modifiers.is_comptime;
+        var arguments = Vec<TypeRef>.new();
+        for i in 0usize..terms.len() {
+            arguments.push(ty(terms.get(i).unwrap()));
+        }
+        let slot = self.unit.*.body.body.witnesses_slice().len().as(u32);
+        let record = self.trial_method(subject, iface, arguments.as_slice(), true)!.ok_or(ElabErr.InvalidCall)!;
+        return error ElabErr.InvalidType while not record.env_deliveries.is_empty();
+        let erased = ty(fc.pool.application(RawTermTag.TRAIT_OBJECT, iface, terms.as_slice()));
+        let out = if borrowed.is_some() { self.pointer_to(erased) } else { erased }
+        let words =
+            [
+                BodyOperand.decl(iface),
+                BodyOperand.word(slot + 1u32),
+                BodyOperand.ty(subject),
+                BodyOperand.word(borrowed.is_some().select(1u32, 0u32)),
+                BodyOperand.word(0u32),
+            ];
+        self.packet(n, RawOp.DYN_CAST, .expr(value), words.as_slice(), out)
+    }
+
+    fn exposed_domain(*self, t: TermId, hidden: TermId, depth: u32) -> !ElabErr void {
+        self.unit.*.budgets.spend(1u64)!;
+        return error ElabErr.BudgetExhausted while depth >= 128u32;
+        return error ElabErr.InvalidType while t == hidden;
+        let tag = fc.pool.tag_of(t);
+        if data_is_term(tag) {
+            let child = TermId.from_raw(fc.pool.data_of(t)).ok_or(ElabErr.InvalidType)!;
+            self.exposed_domain(child, hidden, depth + 1u32)!;
+        }
+        for j in 0usize..fc.pool.extra_slice(t).len_usize() {
+            if fc.pool.extra_is_term(t, j) {
+                self.exposed_domain(self.signature_term(t, j)!, hidden, depth + 1u32)!;
+            }
+        }
+    }
+
+    fn dynamic_call(*self, n: HirNode, head: HirNode, receiver: ExprId) -> !ElabErr ExprId {
+        return error ElabErr.InvalidCall while self.phase() != .runtime_phase;
+        let original = self.value_type(receiver);
+        let borrowed = self.pointee(original);
+        let object = borrowed.unwrap_or(original);
+        let core = object.core;
+        let generic = fc.pool.tag_of(core) == RawTermTag.TRAIT_OBJECT;
+        let index = if generic { fc.pool.extra_word(core, 0usize).unwrap() } else { fc.pool.data_of(core) }
+        let iface = DeclId.new(index).ok_or(ElabErr.InvalidType)!;
+        let member = self.method_id(iface, head.name.ok_or(ElabErr.InvalidCall)!).ok_or(ElabErr.UnknownName)!;
+        let info = fc.decls.source(member).ok_or(ElabErr.InvalidDeclaration)!;
+        return error ElabErr.InvalidCall while info.owner.modifiers.is_comptime or self.member_binder(member)!;
+        var inputs = Vec<TypeRef>.new();
+        if generic {
+            for j in 2usize..fc.pool.extra_slice(core).len_usize() {
+                inputs.push(self.component(object, self.signature_term(core, j)!));
+            }
+        }
+        let sig = self.callable(self.signature(member)!).ok_or(ElabErr.InvalidCall)!;
+        let count = fc.pool.extra_word(sig, 1usize).unwrap().as(usize);
+        return error ElabErr.InvalidCall while count == 0usize;
+        let first = self.signature_term(sig, 2usize)!;
+        let hidden = fc.pool.alloc_term(RawTermTag.RIGID_TYPE, iface.raw_u32());
+        let by_value = first == hidden;
+        return error ElabErr.InvalidCall while by_value and borrowed.is_some();
+        return error ElabErr.InvalidCall while not by_value and self.pointee(ty(first)) != ty(hidden);
+        let result = self.signature_term(sig, 0usize)!;
+        self.exposed_domain(result, hidden, 0u32)!;
+        let out = fc.pool.try_instantiate(ty(result), inputs.as_slice()).unwrap();
+        var clauses = Clauses.new(self.input.*);
+        self.call_parameters(member, null, clauses.ref)!;
+        var args = Vec<Argument>.new();
+        var items = Vec<HirNodeId>.new();
+        args.push(Argument { source: self.child(head, 0usize)!, index: 0usize, value: receiver });
+        self.order_args(n, count, clauses.input, clauses.params.as_slice(), args.ref, items.ref)!;
+        var words = Vec<BodyOperand>.new();
+        words.push(.decl(iface));
+        words.push(.word(inputs.len().as(u32)));
+        words.push(.decl(member));
+        words.push(.word(by_value.select(1u32, 0u32)));
+        words.push(.word((count - 1usize).as(u32)));
+        words.push(.word(0u32));
+        for i in 1usize..args.len() {
+            let arg = args.get(i).unwrap();
+            return error ElabErr.InvalidCall while arg.via_protocol or arg.index == 0usize;
+            let formal = self.signature_term(sig, arg.index + 2usize)!;
+            self.exposed_domain(formal, hidden, 0u32)!;
+            let target = fc.pool.try_instantiate(ty(formal), inputs.as_slice()).unwrap();
+            let actual = self.check_argument(arg, target, clauses.input)!;
+            words.push(.word((arg.index - 1usize).as(u32) * 256u32 + arg.defaulted.select(4u32, 0u32)));
+            words.push(.expr(actual));
+        }
+        self.packet(n, RawOp.DYN_CALL, .expr(receiver), words.as_slice(), out)
+    }
+}
+
+test dynamic_borrow_selects_once_and_dispatches_by_the_declared_interface {
+    var code = 0u16;
+    let cast =
+        expr_tests
+            .program(
+                "trait Reading { fn read(*self) -> u32; } struct Gauge { value:u32, } impl Reading for Gauge { fn read(*self) -> u32 { self.value.* } } fn run(x:*Gauge) -> *dyn Reading { x.dyn(Reading) }",
+                code.ref,
+            )
+            .unwrap();
+    std.panic.assert(expr_tests.contains(cast.ref, RawOp.DYN_CAST));
+    std.panic.assert_eq(cast.witnesses_slice().len(), 1usize);
+    let call =
+        expr_tests.program("trait Reading { fn read(*self, n:u32) -> u32; } fn run(x:*dyn Reading) -> u32 { x.read(3u32) }", code.ref).unwrap();
+    std.panic.assert(expr_tests.contains(call.ref, RawOp.DYN_CALL));
+    std.panic.assert(call.witnesses_slice().is_empty());
+    let consume = expr_tests.program("trait Reading { fn read(self) -> u32; } fn run(x:*dyn Reading) -> u32 { x.read() }", code.ref);
+    std.panic.assert(consume matches error ElabErr.InvalidCall);
+    let absent = expr_tests.program("trait Reading { fn read(*self) -> u32; } struct X {} fn run(x:*X) -> *dyn Reading { x.dyn(Reading) }", code.ref);
+    std.panic.assert(absent matches error ElabErr.InvalidCall);
+}

@@ -53,6 +53,7 @@ struct Expressions where quote fc: *Fcu, OwnerPhase: Type {
     impl use @expr_iteration.iteration;
     impl use @expr_intrinsics.intrinsic_calls;
     impl use @expr_bits.bits;
+    impl use @expr_dynamic.dynamic_dispatch;
     impl use @expr_runtime.runtime;
     impl use @expr_sequences.sequences;
     impl use @expr_type_app.type_app;
@@ -278,6 +279,7 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             .resume_expr or .return_expr or .continue_expr or .break_expr => self.jump(n, tag)!,
             .binary or .unary or .cast_expr or .refer or .deref => self.operator(n, tag, want)!,
             .match_expr or .matches_expr or .opt_handle => self.match_node(n, tag, want)!,
+            .dyn_cast => self.dynamic_cast(n)!,
             .opt_prop => self.optional_exit(n)!,
             .error_new => self.failure_value(n, want)!,
             .error_prop => self.propagate(n)!,

@@ -24,6 +24,7 @@ struct Invocation {
     contract: ?DeclId = null,
     subject: ?TypeRef = null,
     by_ref: bool = false,
+    dynamic: bool = false,
 }
 
 derive Copy, Clone for Invocation;
@@ -379,6 +380,9 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         let qualified = self.qualifier(base)!;
         let origin = if qualified.is_some() { self.child(self.node(base), 0usize)! } else { base }
         let source = self.check(origin, null)!;
+        if qualified.is_none() and self.is_dynamic(self.value_type(source)) {
+            return Invocation { callee: source, receiver: source, dynamic: true }
+        }
         let static_call = self.value_type(source).core == TermId.TY_TYPE;
         var t = if static_call { ty(self.type_at(origin)!) } else { self.value_type(source) }
         let receiver: ?ExprId = if static_call { null } else { source }
