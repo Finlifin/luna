@@ -224,17 +224,47 @@ impl AssocScope {
     }
 }
 
+-- Verify any type-valued family applications in the current signature
+-- with the implementation's own supplied function. A function type nested
+-- in this signature introduces a distinct scope for its argument slots.
+fn collect_family_calls(b: *Binder, unit: *UnitElab<>, out: *Vec<AssocEquation>, term: TermId, depth: u32) -> !ElabErr void {
+    return error ElabErr.BudgetExhausted while depth >= 128u32;
+    unit.budgets.spend(1u64)!;
+    let pool = b.fc.*.pool;
+    let tag = pool.tag_of(term);
+    return while tag == luna_pool.RawTermTag.FUNCTION;
+    if tag == luna_pool.RawTermTag.ASSOCIATED_TYPE_CALL {
+        if infra_impls.family_result(b, term)! is result? do {
+            out.push(AssocEquation { projection: term, value: result });
+        }
+    }
+    if luna_pool.data_is_term(tag) {
+        let child = TermId.from_raw(pool.data_of(term)).ok_or(ElabErr.InvalidType)!;
+        return collect_family_calls(b, unit, out, child, depth + 1u32);
+    }
+    for i in 0usize..pool.extra_slice(term).len_usize() {
+        continue while not pool.extra_is_term(term, i);
+        let child = TermId.from_raw(pool.extra_word(term, i).unwrap()).ok_or(ElabErr.InvalidType)!;
+        collect_family_calls(b, unit, out, child, depth + 1u32)!;
+    }
+}
+
 fn bind_associated(b: *Binder, unit: *UnitElab<>) -> !ElabErr void {
     let hir = b.input.hir.*;
     let fc = b.fc.*;
     let root = b.owner.node.*;
     var scope = AssocScope { equations: HashMap<DeclId, AssocEquation>.new(), finished: HashMap<DeclId, bool>.new() }
     var ordered = Vec<AssocEquation>.new();
+    var families = false;
     for i in 0usize..hir.node(root).unwrap().children.len_usize() {
         let .item(child) = hir.element(b.child(root, i)!).unwrap() else { continue; }
         let item = hir.owner(child).unwrap();
         continue while item.item_tag != .assoc_decl;
         let projection? = b.self_projection(item.name)! else { continue; }
+        if fc.pool.tag_of(projection) == luna_pool.RawTermTag.ASSOCIATED_VALUE {
+            families = true;
+            continue;
+        }
         continue while fc.pool.tag_of(projection) != luna_pool.RawTermTag.ASSOCIATED_TYPE;
         let value = infra_impls.implementation_value(b, item.name)!.ok_or(ElabErr.InvalidDeclaration)!;
         return error ElabErr.InvalidType while fc.pool.sort(value) != .ty;
@@ -245,6 +275,18 @@ fn bind_associated(b: *Binder, unit: *UnitElab<>) -> !ElabErr void {
     }
     for i in 0usize..ordered.len() {
         scope.ref.visit(fc, unit, ordered.get(i).unwrap().projection, 0u32, 0u32)!;
+    }
+    if families {
+        if fc.decls.signature(unit.owner.*) is published? do {
+            if sigs.function_core(fc, published.term()) is sig? do {
+                let count = fc.pool.extra_word(sig, 1usize).unwrap().as(usize);
+                for i in 0usize..count + 2usize {
+                    continue while i == 1usize;
+                    let item = TermId.from_raw(fc.pool.extra_word(sig, i).unwrap()).ok_or(ElabErr.InvalidType)!;
+                    collect_family_calls(b, unit, ordered.ref, item, 0u32)!;
+                }
+            }
+        }
     }
     for i in 0usize..ordered.len() {
         let equation = ordered.get(i).unwrap();
@@ -678,4 +720,16 @@ test associated_definitions_prove_method_rows_only_for_their_own_trait_instance 
     let cycle =
         "pure comptime trait Pair { assoc A:Type; assoc B:Type; comptime fn touch(self); } struct Box {} comptime impl Pair for Box { assoc A:Type = ?B; assoc B:Type = A; pure comptime fn touch(self) {} } fn run() {}";
     std.panic.assert(expr_tests.program(cycle, code.ref) matches error ElabErr.InvalidDeclaration);
+}
+
+test ordinary_associated_type_functions_reduce_only_proven_result_equations {
+    var code = 0u16;
+    let good =
+        "pure comptime fn Payload(key:Symbol) -> Type where V { V } pure comptime trait View { assoc Get: pure comptime fn(Symbol) -> Type; pure comptime fn field(self,key:Symbol) -> ?Get(key); } struct Item where T { data:T, } comptime impl View for Item<T> where T { assoc Get: pure comptime fn(Symbol) -> Type = Payload<T>; pure comptime fn field(self,key:Symbol) -> ?Get(key) { self.data } } fn run() {}";
+    let _ = expr_tests.program(good, code.ref)! {
+        _ => std.panic.panic("an open ordinary associated family should preserve the captured type {}", code),
+    }
+    let bad =
+        "pure comptime fn Payload(key:Symbol) -> Type where V { V } pure comptime trait View { assoc Get: pure comptime fn(Symbol) -> Type; pure comptime fn field(self,key:Symbol) -> ?Get(key); } struct Item where T { data:T, } comptime impl View for Item<T> where T { assoc Get: pure comptime fn(Symbol) -> Type = Payload<bool>; pure comptime fn field(self,key:Symbol) -> ?Get(key) { self.data } } fn run() {}";
+    std.panic.assert(expr_tests.program(bad, code.ref) matches error ElabErr.TypeMismatch);
 }

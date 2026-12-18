@@ -83,22 +83,6 @@ fn predicate_call(b: *Binder, id: HirNodeId, obligations: *Vec<ImplRequirement>,
     return error ElabErr.TypeMismatch while pool.extra_word(call, 1usize) != TermId.TY_BOOL.raw_u32();
     let decl = DeclId.new(pool.extra_word(call, 0usize).unwrap()).ok_or(ElabErr.InvalidCall)!;
     var callee = b.nested(decl)!;
-    let owner = callee.owner;
-    return error ElabErr.Unsupported while owner.item_tag != .fn_def or not owner.modifiers.is_comptime or not owner.modifiers.is_pure;
-    let hir = callee.input.hir;
-    var body = owner.body.ok_or(ElabErr.Unsupported)!;
-    let .expr(wrapper) = hir.element(body).unwrap() else { return error ElabErr.Unsupported; }
-    if hir.expr_tag(wrapper) == .block_expr {
-        let block = hir.node(body).unwrap();
-        return error ElabErr.Unsupported while block.children.len != 1u32;
-        body = callee.ref.child(body, 0usize)!;
-        let .expr(tail) = hir.element(body).unwrap() else { return error ElabErr.Unsupported; }
-        if hir.expr_tag(tail) == .return_expr {
-            body = callee.ref.child(body, 0usize)!;
-        } else {
-            return error ElabErr.InvalidType while block.flags != 0u16;
-        }
-    }
     var args = Vec<TypeRef>.new();
     for i in 4usize..pool.extra_slice(call).len_usize() {
         let term = TermId.from_raw(pool.extra_word(call, i).unwrap()).ok_or(ElabErr.InvalidCall)!;
@@ -107,6 +91,32 @@ fn predicate_call(b: *Binder, id: HirNodeId, obligations: *Vec<ImplRequirement>,
         args.push(TypeRef.pure_core(term));
     }
     let n = pool.extra_word(call, 2usize).unwrap().as(usize);
+    let body = pure_expression(callee.ref, args.as_slice(), n)!;
+    callee.alias_args = args.as_slice();
+    requirements(callee.ref, body, obligations, .depth = depth + 1u32, .negated = negated)
+}
+
+-- Predicates and type-valued associated functions use the same
+-- restricted symbolic reduction. Never unfold a normal-form head,
+-- execute arbitrary statements or silently drop a precondition.
+fn pure_expression(callee: *Binder, args: Slice<TypeRef>, n: usize) -> !ElabErr HirNodeId {
+    let pool = callee.fc.*.pool;
+    let owner = callee.owner.*;
+    return error ElabErr.Unsupported while owner.item_tag != .fn_def or not owner.modifiers.is_comptime or not owner.modifiers.is_pure;
+    let hir = callee.input.hir.*;
+    var body = owner.body.ok_or(ElabErr.Unsupported)!;
+    let .expr(wrapper) = hir.element(body).unwrap() else { return error ElabErr.Unsupported; }
+    if hir.expr_tag(wrapper) == .block_expr {
+        let block = hir.node(body).unwrap();
+        return error ElabErr.Unsupported while block.children.len != 1u32;
+        body = callee.child(body, 0usize)!;
+        let .expr(tail) = hir.element(body).unwrap() else { return error ElabErr.Unsupported; }
+        if hir.expr_tag(tail) == .return_expr {
+            body = callee.child(body, 0usize)!;
+        } else {
+            return error ElabErr.InvalidType while block.flags != 0u16;
+        }
+    }
     var where_at = 0usize;
     var pos = n;
     for i in 0usize..hir.node(owner.node).unwrap().children.len_usize() {
@@ -126,12 +136,63 @@ fn predicate_call(b: *Binder, id: HirNodeId, obligations: *Vec<ImplRequirement>,
             _ => continue,
         }
         let actual = args.get(at).ok_or(ElabErr.InvalidCall)!;
-        let sort = callee.ref.domain_sort(edge, node);
+        let sort = callee.domain_sort(edge, node);
         return error ElabErr.TypeMismatch while sort == 0u32 != (pool.sort(actual.core) == .ty);
     }
     return error ElabErr.InvalidCall while where_at != n or pos != args.len();
+    body
+}
+
+-- Only an ordinary function whose result is Type can justify a lexical
+-- type equation. Preserve an opaque call whenever no reduction is known.
+fn family_result(b: *Binder, call: TermId) -> !ElabErr ?TermId {
+    let fc = b.fc.*;
+    let pool = fc.pool;
+    let member = DeclId.new(pool.extra_word(call, 1usize).unwrap()).ok_or(ElabErr.InvalidType)!;
+    let file? = b.input.*.for_decl(member) else { return null; }
+    let name = file.owner(member).ok_or(ElabErr.InvalidDeclaration)!.name;
+    let source? = b.self_projection(name)! else { return null; }
+    return null while pool.tag_of(source) != RawTermTag.ASSOCIATED_VALUE;
+
+    -- The family arguments are appended after a separate arity field.
+    -- Match the whole interface, not just its member or its receiver.
+    for i in 0usize..pool.extra_slice(source).len_usize() {
+        let j = if i < 4usize { i } else { i + 1usize }
+        return null while pool.extra_word(source, i) != pool.extra_word(call, j);
+    }
+    var signature = b.nested(member)!;
+    let annotation = signature.expression(signature.owner.node, 0usize).ok_or(ElabErr.InvalidType)!;
+    let .expr(kind) = signature.input.hir.element(annotation).unwrap() else { return null; }
+    return null while signature.input.hir.expr_tag(kind) != .ty_fn;
+    let value? = implementation_value(b, name)! else { return null; }
+    let tag = pool.tag_of(value);
+    return null while tag != RawTermTag.VAL_FN and tag != RawTermTag.VAL_FN_NULLARY;
+    let head = if tag == RawTermTag.VAL_FN { pool.extra_word(value, 0usize).unwrap() } else { pool.data_of(value) }
+    let decl = DeclId.new(head).ok_or(ElabErr.InvalidDeclaration)!;
+    var callee = b.nested(decl)!;
+    return null while callee.owner.item_tag != .fn_def;
+    var args = Vec<TypeRef>.new();
+    for i in 2usize..pool.extra_slice(value).len_usize() {
+        let arg = TermId.from_raw(pool.extra_word(value, i).unwrap()).ok_or(ElabErr.InvalidType)!;
+        args.push(TypeRef.pure_core(arg));
+    }
+    let n = args.len();
+    for i in 5usize + pool.extra_word(call, 3usize).unwrap().as(usize)..pool.extra_slice(call).len_usize() {
+        let arg = TermId.from_raw(pool.extra_word(call, i).unwrap()).ok_or(ElabErr.InvalidType)!;
+        return null while pool.sort(arg) == .runtime_val or pool.tag_of(arg) == RawTermTag.COMPTIME_CALL;
+        args.push(TypeRef.pure_core(arg));
+    }
+    let body = pure_expression(callee.ref, args.as_slice(), n)! {
+        .Unsupported => return null,
+        e => return error e,
+    }
     callee.alias_args = args.as_slice();
-    requirements(callee.ref, body, obligations, .depth = depth + 1u32, .negated = negated)
+    let result = callee.ref.resolve(body)! {
+        .Unsupported or .InvalidExpression or .InvalidCall => return null,
+        e => return error e,
+    }
+    return null while pool.sort(result) != .ty;
+    result
 }
 
 -- Adjacent requirements form a conjunction. Each disjunction records
