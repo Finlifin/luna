@@ -995,6 +995,96 @@ fn check_trait_branch(
     checked
 }
 
+-- During ordinary checking a strategy can already be attached to a
+-- concrete impl. Rebind only the formals whose declarations depend on
+-- Self. A distinct parameter with the same concrete type stays unchanged.
+fn probe_parameter(
+    state: *Expressions<fc, OwnerPhase>,
+    subject: TermId,
+    slot: usize,
+) -> !ElabErr ?TermId where quote fc: *Fcu, OwnerPhase: Type {
+    let input = state.input.*;
+    var binder = Binder.open(fc, input, state.source_owner())!;
+    binder.evidence = state.unit.*;
+    if not state.unit.*.subst.is_empty() {
+        binder.alias_args = state.unit.*.subst.as_slice();
+    }
+    let root = binder.owner.node;
+    var index = 0usize;
+    for i in 0usize..input.hir.node(root).unwrap().children.len_usize() {
+        let id = binder.ref.child(root, i)!;
+        let node = input.hir.node(id).unwrap();
+        continue while not (node.element matches .clause(.parameter));
+        if index == slot {
+            -- Use the normal binder for both views, including nested
+            -- nominal types. Only a change caused by Self is relevant.
+            let original = binder.ref.parameter(id)!;
+            binder.trait_subject = subject;
+            let refined = binder.ref.parameter(id)!;
+            return null while original == refined;
+            return refined;
+        }
+        index += 1usize;
+    }
+    null
+}
+
+fn receiver_guard(
+    state: *Expressions<fc, OwnerPhase>,
+    left: TermId,
+    right: TermId,
+) -> ?TermId where quote fc: *Fcu, OwnerPhase: Type {
+    -- Only an observation whose entire BodyIr will be rolled back may
+    -- use a hypothetical receiver. Deferred branches can be frozen.
+    return null while not state.observing_inline.* or left == right;
+    let hir = state.input.hir.*;
+    var condition = state.site.*;
+    while state.kind(condition) == .unary {
+        condition = hir.child(condition, 0usize)?;
+    }
+    return null while state.kind(condition) != .binary;
+    if state.kind(hir.child(condition, 0usize)?) == .ty_self {
+        return right;
+    }
+    if state.kind(hir.child(condition, 1usize)?) == .ty_self {
+        return left;
+    }
+    null
+}
+
+-- Keep counterfactual receiver refinements out of the congruence
+-- closure. A contradiction between constructors cannot establish
+-- arbitrary equalities, even in an unselected inline arm.
+fn check_receiver_branch(
+    state: *Expressions<fc, OwnerPhase>,
+    subject: TermId,
+    item: HirNodeId,
+    want: ?TypeRef,
+) -> !ElabErr ExprId where quote fc: *Fcu, OwnerPhase: Type {
+    var binder = Binder.open(fc, state.input.*, state.source_owner())!;
+    let previous = state.probe_receiver.*;
+    let returns = state.returns.*;
+    var expected = want;
+    if binder.ref.expression(binder.owner.node, 0usize) is result? do {
+        if state.kind(result) == .ty_self {
+            state.returns.* = ty(subject);
+            if state.result_context.* and want.is_some() and want == returns {
+                expected = ty(subject);
+            }
+        }
+    }
+
+    state.probe_receiver.* = subject;
+    let checked = state.check(item, expected);
+    state.probe_receiver.* = previous;
+    state.returns.* = returns;
+    let value = checked!;
+    return value while expected == want or state.value_type(value).core == TermId.ty_noreturn;
+    state.unit.*.body.block(Slice<ExprId>.empty(), value, want.unwrap(), .span = state.node(item).span)! {
+        _ => return error ElabErr.InvalidExpression,
+    }
+}
+
 fn check_branch(
     state: *Expressions<fc, OwnerPhase>,
     condition: ExprId,
@@ -1031,6 +1121,13 @@ fn check_branch(
     return state.check(item, want) while op != RawOp.type_equal;
     let a? = compared_type(state, left) else { return state.check(item, want); }
     let b? = compared_type(state, right) else { return state.check(item, want); }
+    if truth {
+        if receiver_guard(state, a, b) is subject? do {
+            if state.unit.*.ptc.prove(.ty_eq(a, b), .pool = fc.pool) matches .refuted(_) {
+                return check_receiver_branch(state, subject, item, want);
+            }
+        }
+    }
     let mark = state.unit.*.ptc.checkpoint();
 
     if truth {

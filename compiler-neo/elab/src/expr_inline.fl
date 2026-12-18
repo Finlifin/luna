@@ -314,7 +314,9 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
         }
 
         let parent = self.checking_inline.*;
+        let outer = self.observing_inline.*;
         self.checking_inline.* = true;
+        self.observing_inline.* = true;
         let indices = self.indices.len();
         let checked = if empty_iteration is probe? do {
             self.empty_tuple_type(probe)
@@ -323,6 +325,7 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
         }
 
         self.indices.truncate(indices);
+        self.observing_inline.* = outer;
         self.checking_inline.* = parent;
         self.unit.*.rollback_trial(mark);
         self.unreachable.truncate(warnings);

@@ -455,3 +455,31 @@ test strategy_members_check_fields_and_results_under_each_generated_owner {
     std.panic.assert_eq(rejected.diagnostics.len(), 1usize);
     std.panic.assert_eq(rejected.diagnostics[0usize].code.*.number, luna_base.diag_codes.E2201.number);
 }
+
+test inline_receiver_refinement_is_local_to_the_strategy_branch {
+    let path = std.fmt.format("/tmp/derive-receiver-{}.fl", std.process.id());
+    let req = SemanticRequest { path: path.as_str() }
+    var engine = DriverEngine<>.new(SessionOptions.default_options());
+    let strategy =
+        "trait Bits { fn test_bit(*self,x:u32) -> bool; } derive fn report for Bits { "
+        "fn test_bit(*self,x:u32) -> bool { inline when { Self == bool => if ";
+    let cases = ["self.*", "x", "1u32", "1u8"];
+    for i in 0usize..cases.len() {
+        let source =
+            std
+                .fmt
+                .format(
+                    "{}{} {{ true }} else {{ false }}, else => true, }} }} }} derive Bits.use(report) for u32;",
+                    strategy,
+                    cases[i].*,
+                );
+        engine.set_overlay(req.path, source.as_str()).unwrap();
+        let checked = engine.execute_semantic(.check_cmd, req).unwrap();
+        std.panic.assert_eq(checked.exit_code, (i == 0usize).select(0i32, 1i32));
+        if i != 0usize {
+            std
+                .panic
+                .assert_eq(checked.diagnostics[0usize].code.*.number, luna_base.diag_codes.E2202.number);
+        }
+    }
+}

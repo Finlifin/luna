@@ -60,6 +60,8 @@ struct Expressions where quote fc: *Fcu, OwnerPhase: Type {
     staging: bool = false,
     const_initializer: bool = false,
     checking_inline: bool = false,
+    observing_inline: bool = false,
+    probe_receiver: ?TermId = null,
     checking_contract: bool = false,
     spec_call: ?spec_views.Invocation = null,
     spec_depth: u32 = 0u32,
@@ -115,6 +117,7 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         let unit = self.unit.*;
         var binder = sigs.Binder.open(fc, self.input.*, self.source_owner())!;
         binder.evidence = unit;
+        binder.trait_subject = self.probe_receiver.*;
         let args = self.field_arguments()!;
         if not args.is_empty() {
             binder.alias_args = args.as_slice();
@@ -231,8 +234,16 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 return self.emit(n, RawOp.capture_read, index.as(u64), t);
             }
 
-            return self.unit.*.body.local_read(slot, .span = n.span)! {
+            let read = self.unit.*.body.local_read(slot, .span = n.span)! {
                 _ => return error ElabErr.UnknownName,
+            }
+            let subject? = self.probe_receiver.* else { return read; }
+            let local = self.unit.*.body.body.locals_slice()[slot.index()].*;
+            return read while not local.is_param or local.ty.has_runtime_env();
+            let view = infra_contracts.probe_parameter(self, subject, slot.index())!;
+            let narrowed? = view else { return read; }
+            return self.unit.*.body.block(Slice<ExprId>.empty(), read, ty(narrowed), .span = n.span)! {
+                _ => return error ElabErr.InvalidExpression,
             }
         }
 
