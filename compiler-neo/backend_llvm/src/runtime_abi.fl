@@ -1,0 +1,193 @@
+{-
+    Runtime records use natural LLVM struct layout. The same record views
+    serve generated code and runtime definitions. A field GEP retains the
+    element type for loads and stores, including embedded records.
+-}
+use llvm_kit.{Builder, Context, LlvmErr, StackSlot, Type as Ty, Value}
+use std.prelude.*;
+
+const CLEANUP_DROP: u64 = 0u64;
+const CLEANUP_BOUNDARY: u64 = 1u64;
+const CLEANUP_BARRIER: u64 = 2u64;
+
+const RUNNING: u64 = 0u64;
+const SUSPENDED: u64 = 1u64;
+const COMPLETED: u64 = 2u64;
+const ABORTED: u64 = 3u64;
+const PREPARED: u64 = 4u64;
+
+const CANCEL_MASK: u64 = 2u64;
+const KEEP_NON_CANCEL: u64 = u64.MAX - CANCEL_MASK;
+const ABORT_MASK: u64 = 4u64;
+
+struct RuntimeTypes {
+    i1: Ty,
+    i8: Ty,
+    i32: Ty,
+    i64: Ty,
+    ptr: Ty,
+    pool: Ty,
+    receipt: Ty,
+    ctx: Ty,
+    node: Ty,
+    binding: Ty,
+    cont: Ty,
+}
+
+derive Clone, Copy for RuntimeTypes;
+
+impl RuntimeTypes {
+    fn new(ctx: *Context) -> &ctx !LlvmErr Self {
+        let ptr = ctx.pointer();
+        let word = ctx.integer(32u32)!;
+        let wide = ctx.integer(64u32)!;
+        let pool_ty = ctx.structure([ptr, ptr, ptr].as_slice())!;
+        let receipt_ty = ctx.structure([wide, wide, wide].as_slice())!;
+        let ctx_ty = ctx.structure([ptr, ptr, ptr, word, word, ptr, wide, ptr, ptr].as_slice())!;
+        let node_ty = ctx.structure([ptr, ptr, ptr, word, word].as_slice())!;
+        let binding_ty = ctx.structure([ptr, wide, ptr, ptr, ptr, ptr].as_slice())!;
+        let cont_ty =
+            ctx.structure([ptr, ptr, ptr, ptr, ptr, wide, ptr, wide, pool_ty, ctx_ty, word, ptr, ptr, wide, wide, ptr, receipt_ty, wide].as_slice())!;
+        Self {
+            i1: ctx.integer(1u32)!,
+            i8: ctx.integer(8u32)!,
+            i32: word,
+            i64: wide,
+            ptr: ptr,
+            pool: pool_ty,
+            receipt: receipt_ty,
+            ctx: ctx_ty,
+            node: node_ty,
+            binding: binding_ty,
+            cont: cont_ty,
+        }
+    }
+
+    fn stack_pool(self, b: *Builder, p: Value) -> &(b, p) !LlvmErr StackPoolVtable {
+        StackPoolVtable { b: b, base: unsafe { b.indirect(p, self.pool) }! }
+    }
+
+    fn receipt_at(self, b: *Builder, p: Value) -> &(b, p) !LlvmErr Receipt {
+        Receipt { b: b, base: unsafe { b.indirect(p, self.receipt) }! }
+    }
+
+    fn exec_ctx(self, b: *Builder, p: Value) -> &(b, p) !LlvmErr ExecCtx {
+        ExecCtx { b: b, base: unsafe { b.indirect(p, self.ctx) }! }
+    }
+
+    fn cleanup_node(self, b: *Builder, p: Value) -> &(b, p) !LlvmErr CleanupNode {
+        CleanupNode { b: b, base: unsafe { b.indirect(p, self.node) }! }
+    }
+
+    fn evidence(self, b: *Builder, p: Value) -> &(b, p) !LlvmErr EvidenceBinding {
+        EvidenceBinding { b: b, base: unsafe { b.indirect(p, self.binding) }! }
+    }
+
+    fn cont_frame(self, b: *Builder, p: Value) -> &(b, p) !LlvmErr ContFrame {
+        ContFrame { b: b, base: unsafe { b.indirect(p, self.cont) }! }
+    }
+}
+
+struct StackPoolVtable {
+    b: *Builder,
+    base: StackSlot,
+}
+
+derive Clone, Copy for StackPoolVtable;
+
+impl StackPoolVtable {
+    fn acquire(self) -> &self !LlvmErr StackSlot = self.b.field_address(self.base, 0u32);
+    fn release(self) -> &self !LlvmErr StackSlot = self.b.field_address(self.base, 1u32);
+    fn owner(self) -> &self !LlvmErr StackSlot = self.b.field_address(self.base, 2u32);
+}
+
+struct Receipt {
+    b: *Builder,
+    base: StackSlot,
+}
+
+derive Clone, Copy for Receipt;
+
+impl Receipt {
+    fn top(self) -> &self !LlvmErr StackSlot = self.b.field_address(self.base, 0u32);
+    fn owner(self) -> &self !LlvmErr StackSlot = self.b.field_address(self.base, 1u32);
+    fn token(self) -> &self !LlvmErr StackSlot = self.b.field_address(self.base, 2u32);
+}
+
+struct ExecCtx {
+    b: *Builder,
+    base: StackSlot,
+}
+
+derive Clone, Copy for ExecCtx;
+
+impl ExecCtx {
+    fn cleanup_head(self) -> &self !LlvmErr StackSlot = self.b.field_address(self.base, 0u32);
+    fn active_cont(self) -> &self !LlvmErr StackSlot = self.b.field_address(self.base, 1u32);
+    fn pool(self) -> &self !LlvmErr StackSlot = self.b.field_address(self.base, 2u32);
+    fn state_flags(self) -> &self !LlvmErr StackSlot = self.b.field_address(self.base, 3u32);
+    fn generation(self) -> &self !LlvmErr StackSlot = self.b.field_address(self.base, 4u32);
+    fn abort_payload(self) -> &self !LlvmErr StackSlot = self.b.field_address(self.base, 5u32);
+    fn task_id(self) -> &self !LlvmErr StackSlot = self.b.field_address(self.base, 6u32);
+    fn evidence_head(self) -> &self !LlvmErr StackSlot = self.b.field_address(self.base, 7u32);
+    fn ancestor(self) -> &self !LlvmErr StackSlot = self.b.field_address(self.base, 8u32);
+}
+
+struct CleanupNode {
+    b: *Builder,
+    base: StackSlot,
+}
+
+derive Clone, Copy for CleanupNode;
+
+impl CleanupNode {
+    fn prev(self) -> &self !LlvmErr StackSlot = self.b.field_address(self.base, 0u32);
+    fn thunk(self) -> &self !LlvmErr StackSlot = self.b.field_address(self.base, 1u32);
+    fn frame(self) -> &self !LlvmErr StackSlot = self.b.field_address(self.base, 2u32);
+    fn live_mask(self) -> &self !LlvmErr StackSlot = self.b.field_address(self.base, 3u32);
+    fn kind(self) -> &self !LlvmErr StackSlot = self.b.field_address(self.base, 4u32);
+}
+
+struct EvidenceBinding {
+    b: *Builder,
+    base: StackSlot,
+}
+
+derive Clone, Copy for EvidenceBinding;
+
+impl EvidenceBinding {
+    fn next(self) -> &self !LlvmErr StackSlot = self.b.field_address(self.base, 0u32);
+    fn key(self) -> &self !LlvmErr StackSlot = self.b.field_address(self.base, 1u32);
+    fn entry(self) -> &self !LlvmErr StackSlot = self.b.field_address(self.base, 2u32);
+    fn env(self) -> &self !LlvmErr StackSlot = self.b.field_address(self.base, 3u32);
+    fn prev(self) -> &self !LlvmErr StackSlot = self.b.field_address(self.base, 4u32);
+    fn owner(self) -> &self !LlvmErr StackSlot = self.b.field_address(self.base, 5u32);
+}
+
+struct ContFrame {
+    b: *Builder,
+    base: StackSlot,
+}
+
+derive Clone, Copy for ContFrame;
+
+impl ContFrame {
+    fn saved_sp(self) -> &self !LlvmErr StackSlot = self.b.field_address(self.base, 0u32);
+    fn parent_sp(self) -> &self !LlvmErr StackSlot = self.b.field_address(self.base, 1u32);
+    fn entry(self) -> &self !LlvmErr StackSlot = self.b.field_address(self.base, 2u32);
+    fn env(self) -> &self !LlvmErr StackSlot = self.b.field_address(self.base, 3u32);
+    fn output(self) -> &self !LlvmErr StackSlot = self.b.field_address(self.base, 4u32);
+    fn output_bytes(self) -> &self !LlvmErr StackSlot = self.b.field_address(self.base, 5u32);
+    fn stack_base(self) -> &self !LlvmErr StackSlot = self.b.field_address(self.base, 6u32);
+    fn stack_bytes(self) -> &self !LlvmErr StackSlot = self.b.field_address(self.base, 7u32);
+    fn pool(self) -> &self !LlvmErr StackSlot = self.b.field_address(self.base, 8u32);
+    fn inner(self) -> &self !LlvmErr StackSlot = self.b.field_address(self.base, 9u32);
+    fn state(self) -> &self !LlvmErr StackSlot = self.b.field_address(self.base, 10u32);
+    fn args(self) -> &self !LlvmErr StackSlot = self.b.field_address(self.base, 11u32);
+    fn answer(self) -> &self !LlvmErr StackSlot = self.b.field_address(self.base, 12u32);
+    fn answer_bytes(self) -> &self !LlvmErr StackSlot = self.b.field_address(self.base, 13u32);
+    fn operation(self) -> &self !LlvmErr StackSlot = self.b.field_address(self.base, 14u32);
+    fn child(self) -> &self !LlvmErr StackSlot = self.b.field_address(self.base, 15u32);
+    fn receipt(self) -> &self !LlvmErr StackSlot = self.b.field_address(self.base, 16u32);
+    fn origin_thread(self) -> &self !LlvmErr StackSlot = self.b.field_address(self.base, 17u32);
+}

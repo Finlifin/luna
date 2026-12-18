@@ -1,0 +1,124 @@
+-- GNU assembler entry points paired with the switch frame sizes below.
+use std.prelude.*;
+
+const AMD64_BYTES: u64 = 64u64;
+const AARCH64_BYTES: u64 = 176u64;
+
+fn switch_amd64() -> str {
+@builtin.str.raw {
+    .text
+    .p2align 4
+    .globl flurry_ctx_switch
+    .hidden flurry_ctx_switch
+    .type flurry_ctx_switch,@function
+    flurry_ctx_switch:
+    pushq %rbp
+    pushq %rbx
+    pushq %r12
+    pushq %r13
+    pushq %r14
+    pushq %r15
+    subq $8,%rsp
+    stmxcsr (%rsp)
+    fnstcw 4(%rsp)
+    movq %rsp,(%rdi)
+    movq %rsi,%rsp
+    ldmxcsr (%rsp)
+    fldcw 4(%rsp)
+    addq $8,%rsp
+    popq %r15
+    popq %r14
+    popq %r13
+    popq %r12
+    popq %rbx
+    popq %rbp
+    retq
+    .size flurry_ctx_switch,.-flurry_ctx_switch
+    .p2align 4
+    .globl flurry_ctx_seed
+    .hidden flurry_ctx_seed
+    .type flurry_ctx_seed,@function
+    flurry_ctx_seed:
+    stmxcsr (%rdi)
+    fnstcw 4(%rdi)
+    movq %rsi,24(%rdi)
+    movq %rdx,32(%rdi)
+    leaq flurry_ctx_trampoline(%rip),%rax
+    movq %rax,56(%rdi)
+    retq
+    .size flurry_ctx_seed,.-flurry_ctx_seed
+    .p2align 4
+    .hidden flurry_ctx_trampoline
+    .type flurry_ctx_trampoline,@function
+    flurry_ctx_trampoline:
+    movq %r13,%rdi
+    callq *%r12
+    ud2
+    .size flurry_ctx_trampoline,.-flurry_ctx_trampoline
+    }
+}
+
+fn switch_aarch64() -> str {
+@builtin.str.raw {
+    .text
+    .p2align 4
+    .globl flurry_ctx_switch
+    .hidden flurry_ctx_switch
+    .type flurry_ctx_switch,%function
+    flurry_ctx_switch:
+    sub sp,sp,#176
+    stp x19,x20,[sp,#0]
+    stp x21,x22,[sp,#16]
+    stp x23,x24,[sp,#32]
+    stp x25,x26,[sp,#48]
+    stp x27,x28,[sp,#64]
+    stp x29,x30,[sp,#80]
+    stp d8,d9,[sp,#96]
+    stp d10,d11,[sp,#112]
+    stp d12,d13,[sp,#128]
+    stp d14,d15,[sp,#144]
+    mrs x9,fpcr
+    mrs x10,fpsr
+    stp x9,x10,[sp,#160]
+    mov x9,sp
+    str x9,[x0]
+    mov sp,x1
+    ldp x9,x10,[sp,#160]
+    msr fpcr,x9
+    msr fpsr,x10
+    ldp d14,d15,[sp,#144]
+    ldp d12,d13,[sp,#128]
+    ldp d10,d11,[sp,#112]
+    ldp d8,d9,[sp,#96]
+    ldp x29,x30,[sp,#80]
+    ldp x27,x28,[sp,#64]
+    ldp x25,x26,[sp,#48]
+    ldp x23,x24,[sp,#32]
+    ldp x21,x22,[sp,#16]
+    ldp x19,x20,[sp,#0]
+    add sp,sp,#176
+    ret
+    .size flurry_ctx_switch,.-flurry_ctx_switch
+    .p2align 4
+    .globl flurry_ctx_seed
+    .hidden flurry_ctx_seed
+    .type flurry_ctx_seed,%function
+    flurry_ctx_seed:
+    stp x1,x2,[x0,#0]
+    adr x9,flurry_ctx_trampoline
+    str x9,[x0,#88]
+    mrs x9,fpcr
+    mrs x10,fpsr
+    stp x9,x10,[x0,#160]
+    ret
+    .size flurry_ctx_seed,.-flurry_ctx_seed
+    .p2align 4
+    .hidden flurry_ctx_trampoline
+    .type flurry_ctx_trampoline,%function
+    flurry_ctx_trampoline:
+    mov x0,x19
+    blr x20
+    brk #0
+    .size flurry_ctx_trampoline,.-flurry_ctx_trampoline
+    }
+}

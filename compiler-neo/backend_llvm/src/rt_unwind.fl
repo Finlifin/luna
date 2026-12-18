@@ -1,0 +1,107 @@
+use llvm_kit.{Function, LlvmErr}
+use runtime_abi.RuntimeTypes;
+use std.prelude.*;
+
+fn build_flurry_c_barrier_push(t: RuntimeTypes, f: Function) -> !LlvmErr void {
+    let v_ctx = f.parameter(0u32)!;
+    let v_node = f.parameter(1u32)!;
+
+    let bb_entry = f.entry();
+
+    let b_entry = bb_entry.builder();
+    let v_prev = b_entry.load(t.exec_ctx(b_entry.ref, v_ctx)!.cleanup_head()!)!;
+    b_entry.store(unsafe { b_entry.indirect(v_node, t.node) }!, f.zero(t.node)!)!;
+    b_entry.store(t.cleanup_node(b_entry.ref, v_node)!.prev()!, v_prev)!;
+    let v_kind = t.cleanup_node(b_entry.ref, v_node)!.kind()!;
+    b_entry.store(v_kind, f.constant_of(t.i32, runtime_abi.CLEANUP_BARRIER)!)!;
+    b_entry.store(t.exec_ctx(b_entry.ref, v_ctx)!.cleanup_head()!, v_node)!;
+    b_entry.ret_void()!;
+}
+
+fn build_flurry_c_barrier_pop(t: RuntimeTypes, f: Function, trap_fn: Function) -> !LlvmErr void {
+    let v_ctx = f.parameter(0u32)!;
+    let v_node = f.parameter(1u32)!;
+
+    let bb_entry = f.entry();
+    let bb_pop = f.block();
+    let bb_bad = f.block();
+
+    let b_entry = bb_entry.builder();
+    let v_head = b_entry.load(t.exec_ctx(b_entry.ref, v_ctx)!.cleanup_head()!)!;
+    let v_agree = b_entry.compare(.eq, v_head, v_node)!;
+    b_entry.cond_branch(v_agree, bb_pop, bb_bad)!;
+
+    let b_pop = bb_pop.builder();
+    let v_prev = b_pop.load(t.cleanup_node(b_pop.ref, v_node)!.prev()!)!;
+    b_pop.store(t.exec_ctx(b_pop.ref, v_ctx)!.cleanup_head()!, v_prev)!;
+    b_pop.ret_void()!;
+
+    let b_bad = bb_bad.builder();
+    b_bad.call_void(trap_fn, Slice<llvm_kit.Value>.empty())!;
+    b_bad.unreachable()!;
+}
+
+fn build_flurry_osdc_unwind(t: RuntimeTypes, f: Function, drop_cc: llvm_kit.CallingConvention, trap_fn: Function) -> !LlvmErr void {
+    let v_ctx = f.parameter(0u32)!;
+    let v_head = f.parameter(1u32)!;
+    let v_stop = f.parameter(2u32)!;
+
+    let bb_entry = f.entry();
+    let bb_step = f.block();
+    let bb_validate = f.block();
+    let bb_read = f.block();
+    let bb_normal = f.block();
+    let bb_invoke = f.block();
+    let bb_next = f.block();
+    let bb_barrier = f.block();
+    let bb_finish = f.block();
+
+    let b_entry = bb_entry.builder();
+    b_entry.branch(bb_step)!;
+
+    let b_step = bb_step.builder();
+    let args_args_node = [v_head];
+    let args_node = [bb_entry];
+    let v_node = b_step.phi(args_args_node.as_slice(), args_node.as_slice())!;
+    let v_last = b_step.compare(.eq, v_node, v_stop)!;
+    b_step.cond_branch(v_last, bb_finish, bb_validate)!;
+
+    let b_validate = bb_validate.builder();
+    let v_missing = b_validate.compare(.eq, v_node, f.zero(t.ptr)!)!;
+    b_validate.cond_branch(v_missing, bb_barrier, bb_read)!;
+
+    let b_read = bb_read.builder();
+    let v_prev = b_read.load(t.cleanup_node(b_read.ref, v_node)!.prev()!)!;
+    let v_kp = t.cleanup_node(b_read.ref, v_node)!.kind()!;
+    let v_kind = b_read.load(v_kp)!;
+    let cases = [f.constant_of(t.i32, runtime_abi.CLEANUP_DROP)!, f.constant_of(t.i32, runtime_abi.CLEANUP_BOUNDARY)!];
+    let targets = [bb_normal, bb_finish];
+    b_read.switch(v_kind, bb_barrier, cases.as_slice(), targets.as_slice())!;
+
+    let b_normal = bb_normal.builder();
+    let v_mp = t.cleanup_node(b_normal.ref, v_node)!.live_mask()!;
+    let v_mask = b_normal.load(v_mp)!;
+    b_normal.store(v_mp, f.constant_of(t.i32, 0u64)!)!;
+    let v_live = b_normal.compare(.ne, v_mask, f.constant_of(t.i32, 0u64)!)!;
+    b_normal.cond_branch(v_live, bb_invoke, bb_next)!;
+
+    let b_invoke = bb_invoke.builder();
+    let v_tp = t.cleanup_node(b_invoke.ref, v_node)!.thunk()!;
+    let v_fp = t.cleanup_node(b_invoke.ref, v_node)!.frame()!;
+    let v_thunk = b_invoke.load(v_tp)!;
+    let v_frame = b_invoke.load(v_fp)!;
+    let targets = [v_frame, v_mask, v_ctx];
+    unsafe { b_invoke.call_indirect_void(v_thunk, targets.as_slice(), drop_cc) }!;
+    b_invoke.branch(bb_next)!;
+
+    let b_next = bb_next.builder();
+    b_next.branch(bb_step)!;
+
+    let b_barrier = bb_barrier.builder();
+    b_barrier.call_void(trap_fn, Slice<llvm_kit.Value>.empty())!;
+    b_barrier.unreachable()!;
+
+    let b_finish = bb_finish.builder();
+    b_finish.ret_void()!;
+    b_step.incoming(v_node, bb_next, v_prev)!;
+}

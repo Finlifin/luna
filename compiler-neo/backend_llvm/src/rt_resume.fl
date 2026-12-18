@@ -1,0 +1,237 @@
+use llvm_kit.{Function, LlvmErr}
+use runtime_abi.RuntimeTypes;
+use std.prelude.*;
+
+fn build_drive(
+    t: RuntimeTypes,
+    f: Function,
+    fn_ctx_switch: Function,
+    copy_bytes: Function,
+    fn_retire: Function,
+    fn_cancel: Function,
+    fn_abort_enter: Function,
+    trap_fn: Function,
+) -> !LlvmErr void {
+    let v_k = f.parameter(0u32)!;
+    let v_out = f.parameter(1u32)!;
+    let v_ctx = f.parameter(2u32)!;
+
+    let bb_entry = f.entry();
+    let bb_pending = f.block();
+    let bb_done = f.block();
+    let bb_abort = f.block();
+    let bb_relay = f.block();
+    let bb_unwind = f.block();
+    let bb_propagate = f.block();
+    let bb_trap = f.block();
+
+    let b_entry = bb_entry.builder();
+    let v_sp = b_entry.load(t.cont_frame(b_entry.ref, v_k)!.saved_sp()!)!;
+    let v_rp = t.cont_frame(b_entry.ref, v_k)!.parent_sp()!.address();
+    let ctx_switch_args = [v_rp, v_sp];
+    b_entry.call_void(fn_ctx_switch, ctx_switch_args.as_slice())!;
+    b_entry.store(unsafe { b_entry.indirect(v_rp, t.ptr) }!, f.zero(t.ptr)!)!;
+    let v_state = t.cont_frame(b_entry.ref, v_k)!.state()!;
+    let v_s = b_entry.load_with(v_state, llvm_kit.Access { alignment: 4u32, order: .acquire })!;
+    let cases =
+        [f.constant_of(t.i32, runtime_abi.SUSPENDED)!, f.constant_of(t.i32, runtime_abi.COMPLETED)!, f.constant_of(t.i32, runtime_abi.ABORTED)!];
+    let targets = [bb_pending, bb_done, bb_abort];
+    b_entry.switch(v_s, bb_trap, cases.as_slice(), targets.as_slice())!;
+
+    let b_pending = bb_pending.builder();
+    b_pending.ret(v_k)!;
+
+    let b_done = bb_done.builder();
+    let v_bp = t.cont_frame(b_done.ref, v_k)!.output()!;
+    let v_np = t.cont_frame(b_done.ref, v_k)!.output_bytes()!;
+    let v_b = b_done.load(v_bp)!;
+    let v_n = b_done.load(v_np)!;
+    let copy_bytes_args = [v_out, v_b, v_n, f.boolean(false)];
+    b_done.call_void(copy_bytes, copy_bytes_args.as_slice())!;
+    let retire_args = [v_k];
+    b_done.call_void(fn_retire, retire_args.as_slice())!;
+    b_done.ret(f.zero(t.ptr)!)!;
+
+    let b_abort = bb_abort.builder();
+    let v_payload = abort_payload(t, b_abort.ref, v_k)!;
+    let v_active = t.exec_ctx(b_abort.ref, v_ctx)!.active_cont()!;
+    let v_parent = b_abort.load(v_active)!;
+    let v_outer = b_abort.compare(.eq, v_parent, f.zero(t.ptr)!)!;
+    b_abort.cond_branch(v_outer, bb_unwind, bb_relay)!;
+
+    let b_relay = bb_relay.builder();
+    let v_child = t.cont_frame(b_relay.ref, v_parent)!.child()!;
+    b_relay.store(v_child, v_k)!;
+    b_relay.branch(bb_propagate)!;
+
+    let b_unwind = bb_unwind.builder();
+    let cancel_args = [v_k, v_ctx];
+    b_unwind.call_void(fn_cancel, cancel_args.as_slice())!;
+    b_unwind.branch(bb_propagate)!;
+
+    let b_propagate = bb_propagate.builder();
+    let abort_enter_args = [v_ctx, v_payload];
+    b_propagate.call_void(fn_abort_enter, abort_enter_args.as_slice())!;
+    b_propagate.unreachable()!;
+
+    let b_trap = bb_trap.builder();
+    b_trap.call_void(trap_fn, Slice<llvm_kit.Value>.empty())!;
+    b_trap.unreachable()!;
+}
+
+fn build_flurry_cont_forward(
+    t: RuntimeTypes,
+    f: Function,
+    trap_fn: Function,
+    fn_claim: Function,
+    fn_cont_args: Function,
+    fn_cont_operation: Function,
+    fn_cont_yield: Function,
+) -> !LlvmErr void {
+    let v_ctx = f.parameter(0u32)!;
+    let v_k = f.parameter(1u32)!;
+
+    let bb_entry = f.entry();
+    let bb_trap = f.block();
+    let bb_handoff = f.block();
+
+    let b_entry = bb_entry.builder();
+    let v_active = t.exec_ctx(b_entry.ref, v_ctx)!.active_cont()!;
+    let v_parent = b_entry.load(v_active)!;
+    let v_valid = b_entry.compare(.ne, v_parent, f.zero(t.ptr)!)!;
+    b_entry.cond_branch(v_valid, bb_handoff, bb_trap)!;
+
+    let b_trap = bb_trap.builder();
+    b_trap.call_void(trap_fn, Slice<llvm_kit.Value>.empty())!;
+    b_trap.unreachable()!;
+
+    let b_handoff = bb_handoff.builder();
+    let claim_args = [v_k];
+    b_handoff.call_void(fn_claim, claim_args.as_slice())!;
+    let v_child = t.cont_frame(b_handoff.ref, v_parent)!.child()!;
+    b_handoff.store(v_child, v_k)!;
+    let v_yp = t.cont_frame(b_handoff.ref, v_k)!.answer()!;
+    let v_np = t.cont_frame(b_handoff.ref, v_k)!.answer_bytes()!;
+    let v_y = b_handoff.load(v_yp)!;
+    let v_n = b_handoff.load(v_np)!;
+    let args_args = [v_k];
+    let v_args = b_handoff.call(fn_cont_args, args_args.as_slice())!;
+    let args_op = [v_k];
+    let v_op = b_handoff.call(fn_cont_operation, args_op.as_slice())!;
+    let cont_yield_args = [v_ctx, v_args, v_y, v_n, v_op];
+    b_handoff.call_void(fn_cont_yield, cont_yield_args.as_slice())!;
+    b_handoff.store(v_child, f.zero(t.ptr)!)!;
+    let v_state = t.cont_frame(b_handoff.ref, v_k)!.state()!;
+    b_handoff.store_with(v_state, f.constant_of(t.i32, runtime_abi.PREPARED)!, llvm_kit.Access { alignment: 4u32, order: .release })!;
+    b_handoff.ret_void()!;
+}
+
+fn build_flurry_cont_prepare(t: RuntimeTypes, f: Function, fn_claim: Function, trap_fn: Function, copy_bytes: Function) -> !LlvmErr void {
+    let v_k = f.parameter(0u32)!;
+    let v_value = f.parameter(1u32)!;
+    let v_size = f.parameter(2u32)!;
+
+    let bb_entry = f.entry();
+    let bb_trap = f.block();
+    let bb_send = f.block();
+
+    let b_entry = bb_entry.builder();
+    let next_claim_args = [v_k];
+    b_entry.call_void(fn_claim, next_claim_args.as_slice())!;
+    let v_yp = t.cont_frame(b_entry.ref, v_k)!.answer()!;
+    let v_np = t.cont_frame(b_entry.ref, v_k)!.answer_bytes()!;
+    let v_y = b_entry.load(v_yp)!;
+    let v_n = b_entry.load(v_np)!;
+    let v_ok = b_entry.compare(.eq, v_n, v_size)!;
+    b_entry.cond_branch(v_ok, bb_send, bb_trap)!;
+
+    let b_trap = bb_trap.builder();
+    b_trap.call_void(trap_fn, Slice<llvm_kit.Value>.empty())!;
+    b_trap.unreachable()!;
+
+    let b_send = bb_send.builder();
+    let next_copy_bytes_args = [v_y, v_value, v_n, f.boolean(false)];
+    b_send.call_void(copy_bytes, next_copy_bytes_args.as_slice())!;
+    let v_state = t.cont_frame(b_send.ref, v_k)!.state()!;
+    b_send.store_with(v_state, f.constant_of(t.i32, runtime_abi.PREPARED)!, llvm_kit.Access { alignment: 4u32, order: .release })!;
+    b_send.ret_void()!;
+}
+
+fn build_flurry_cont_continue(t: RuntimeTypes, f: Function, fn_check_owner: Function, trap_fn: Function, fn_drive: Function) -> !LlvmErr void {
+    let v_k = f.parameter(0u32)!;
+    let v_out = f.parameter(1u32)!;
+    let v_ctx = f.parameter(2u32)!;
+
+    let bb_entry = f.entry();
+    let bb_trap = f.block();
+    let bb_run = f.block();
+
+    let b_entry = bb_entry.builder();
+    let check_owner_args = [v_k];
+    b_entry.call_void(fn_check_owner, check_owner_args.as_slice())!;
+    let v_state = t.cont_frame(b_entry.ref, v_k)!.state()!;
+    let v_pair =
+        b_entry.cmpxchg(v_state, f.constant_of(t.i32, runtime_abi.PREPARED)!, f.constant_of(t.i32, runtime_abi.RUNNING)!, .acq_rel, .acquire)!;
+    let v_won = b_entry.extract(v_pair, 1u32)!;
+    b_entry.cond_branch(v_won, bb_run, bb_trap)!;
+
+    let b_trap = bb_trap.builder();
+    b_trap.call_void(trap_fn, Slice<llvm_kit.Value>.empty())!;
+    b_trap.unreachable()!;
+
+    let b_run = bb_run.builder();
+    let args_next = [v_k, v_out, v_ctx];
+    let v_next = b_run.call(fn_drive, args_next.as_slice())!;
+    b_run.ret(v_next)!;
+}
+
+fn build_flurry_cont_resume(t: RuntimeTypes, f: Function, fn_cont_prepare: Function, fn_cont_continue: Function) -> !LlvmErr void {
+    let v_k = f.parameter(0u32)!;
+    let v_value = f.parameter(1u32)!;
+    let v_out = f.parameter(2u32)!;
+    let v_ctx = f.parameter(3u32)!;
+
+    let bb_entry = f.entry();
+
+    let b_entry = bb_entry.builder();
+    let v_np = t.cont_frame(b_entry.ref, v_k)!.answer_bytes()!;
+    let v_n = b_entry.load(v_np)!;
+    let cont_prepare_args = [v_k, v_value, v_n];
+    b_entry.call_void(fn_cont_prepare, cont_prepare_args.as_slice())!;
+    let args_next = [v_k, v_out, v_ctx];
+    let v_next = b_entry.call(fn_cont_continue, args_next.as_slice())!;
+    b_entry.ret(v_next)!;
+}
+
+-- The assembly switch saves SP at the front of the frame. abort_enter
+-- publishes the payload inside this frame's execution context instead.
+fn abort_payload(t: RuntimeTypes, b: *llvm_kit.Builder, frame: llvm_kit.Value) -> &(b, frame) !LlvmErr llvm_kit.Value {
+    let inner = t.cont_frame(b, frame)!.inner()!.address();
+    b.load(t.exec_ctx(b, inner)!.abort_payload()!)
+}
+
+test aborted_frames_relay_the_inner_payload_and_preserve_the_saved_stack_pointer {
+    let runtime = backend.LlvmBackend.open().unwrap();
+    let api = runtime.api().unwrap();
+    let context = llvm_kit.Context.new(api.ref);
+    let module = context.module("abort_payload").unwrap();
+    let t = RuntimeTypes.new(context.ref).unwrap();
+    let main = module.declare("main", t.i32, Slice<llvm_kit.Type>.empty()).unwrap();
+    let b = main.entry().builder();
+    let address = main.stack_slot(t.cont).unwrap().address();
+    let frame = t.cont_frame(b.ref, address).unwrap();
+    let inner = t.exec_ctx(b.ref, frame.inner().unwrap().address()).unwrap();
+    let saved = frame.saved_sp().unwrap();
+    b.store(saved, main.zero(t.ptr).unwrap()).unwrap();
+    b.store(inner.abort_payload().unwrap(), address).unwrap();
+
+    let payload = abort_payload(t, b.ref, address).unwrap();
+    let ok = b.compare(.eq, payload, address).unwrap();
+    let unchanged = b.compare(.eq, b.load(saved).unwrap(), main.zero(t.ptr).unwrap()).unwrap();
+    let pass = b.arithmetic(.bit_and, ok, unchanged).unwrap();
+    let failure = main.constant_of(t.i32, 1u64).unwrap();
+    b.ret(b.select(pass, main.zero(t.i32).unwrap(), failure).unwrap()).unwrap();
+    let cfg = tests.config(2u8, .native_object);
+    let object = session.compile(api.ref, module, cfg.ref).unwrap();
+    std.panic.assert_eq(tests.run(object.as_slice()), 0i32);
+}

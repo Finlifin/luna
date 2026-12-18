@@ -1,0 +1,197 @@
+use llvm_kit.{Function, LlvmErr}
+use runtime_abi.RuntimeTypes;
+use std.prelude.*;
+
+const CACHE_SLOTS: u64 = 16u64;
+const DEFAULT_BYTES: u64 = 262144u64;
+const MAP_PRIVATE_ANONYMOUS: u64 = 34u64;
+const READ_WRITE: u64 = 3u64;
+
+fn build_flurry_cont_swap_pool(t: RuntimeTypes, f: Function) -> !LlvmErr void {
+    let v_ctx = f.parameter(0u32)!;
+    let v_pool = f.parameter(1u32)!;
+
+    let bb_entry = f.entry();
+
+    let b_entry = bb_entry.builder();
+    let v_p = t.exec_ctx(b_entry.ref, v_ctx)!.pool()!;
+    let v_old = b_entry.load(v_p)!;
+    b_entry.store(v_p, v_pool)!;
+    b_entry.ret(v_old)!;
+}
+
+fn build_flurry_stack_acquire(
+    t: RuntimeTypes,
+    f: Function,
+    fn_getpagesize: Function,
+    g_slots: llvm_kit.Global,
+    fn_mmap: Function,
+    fn_mprotect: Function,
+    fn_munmap: Function,
+) -> !LlvmErr void {
+    let v_table = f.parameter(0u32)!;
+    let v_request = f.parameter(1u32)!;
+    let v_out_n = f.parameter(2u32)!;
+    let v_receipt = f.parameter(3u32)!;
+
+    let bb_entry = f.entry();
+    let bb_invoke = f.block();
+    let bb_system = f.block();
+    let bb_round = f.block();
+    let bb_probe = f.block();
+    let bb_hit = f.block();
+    let bb_next = f.block();
+    let bb_new = f.block();
+    let bb_protect = f.block();
+    let bb_ready = f.block();
+    let bb_undo = f.block();
+    let bb_failed = f.block();
+
+    let b_entry = bb_entry.builder();
+    let v_zero = b_entry.compare(.eq, v_request, f.constant_of(t.i64, 0u64)!)!;
+    let v_n = b_entry.select(v_zero, f.constant_of(t.i64, DEFAULT_BYTES)!, v_request)!;
+    let v_custom = b_entry.compare(.ne, v_table, f.zero(t.ptr)!)!;
+    b_entry.cond_branch(v_custom, bb_invoke, bb_system)!;
+
+    let b_invoke = bb_invoke.builder();
+    let v_alloc = b_invoke.load(t.stack_pool(b_invoke.ref, v_table)!.acquire()!)!;
+    let v_p = t.stack_pool(b_invoke.ref, v_table)!.owner()!;
+    let v_owner = b_invoke.load(v_p)!;
+    let args_mem = [v_owner, v_request, v_out_n, v_receipt];
+    let v_mem = unsafe { b_invoke.call_indirect(v_alloc, args_mem.as_slice(), t.ptr, .c) }!;
+    b_invoke.ret(v_mem)!;
+
+    let b_system = bb_system.builder();
+    let v_huge = b_system.compare(.ugt, v_n, f.constant_of(t.i64, i64.MAX.as(u64))!)!;
+    b_system.cond_branch(v_huge, bb_failed, bb_round)!;
+
+    let b_round = bb_round.builder();
+    let v_ps = b_round.call(fn_getpagesize, Slice<llvm_kit.Value>.empty())!;
+    let v_page = b_round.cast(.zext, v_ps, t.i64)!;
+    let v_mask = b_round.arithmetic(.sub, f.constant_of(t.i64, 0u64)!, v_page)!;
+    let v_end = b_round.arithmetic(.add, v_n, v_page)!;
+    let v_last = b_round.arithmetic(.sub, v_end, f.constant_of(t.i64, 1u64)!)!;
+    let v_size = b_round.arithmetic(.bit_and, v_last, v_mask)!;
+    b_round.store(unsafe { b_round.indirect(v_out_n, t.i64) }!, v_size)!;
+    let v_cache = b_round.compare(.eq, v_size, f.constant_of(t.i64, DEFAULT_BYTES)!)!;
+    b_round.cond_branch(v_cache, bb_probe, bb_new)!;
+
+    let b_probe = bb_probe.builder();
+    let args_args_i = [f.constant_of(t.i64, 0u64)!];
+    let args_i = [bb_round];
+    let v_i = b_probe.phi(args_args_i.as_slice(), args_i.as_slice())!;
+    let v_slot = b_probe.gep(unsafe { b_probe.indirect(f.global_address(g_slots)!, t.ptr) }!, v_i)!.address();
+    let v_old = b_probe.atomic_rmw(.exchange, unsafe { b_probe.indirect(v_slot, t.ptr) }!, f.zero(t.ptr)!, .acquire)!;
+    let v_found = b_probe.compare(.ne, v_old, f.zero(t.ptr)!)!;
+    b_probe.cond_branch(v_found, bb_hit, bb_next)!;
+
+    let b_hit = bb_hit.builder();
+    b_hit.ret(v_old)!;
+
+    let b_next = bb_next.builder();
+    let v_j = b_next.arithmetic(.add, v_i, f.constant_of(t.i64, 1u64)!)!;
+    let v_more = b_next.compare(.ult, v_j, f.constant_of(t.i64, CACHE_SLOTS)!)!;
+    b_next.cond_branch(v_more, bb_probe, bb_new)!;
+
+    let b_new = bb_new.builder();
+    let v_guards = b_new.arithmetic(.shl, v_page, f.constant_of(t.i64, 1u64)!)!;
+    let v_len = b_new.arithmetic(.add, v_size, v_guards)!;
+    let args_base =
+        [
+            f.zero(t.ptr)!,
+            v_len,
+            f.constant_of(t.i32, 0u64)!,
+            f.constant_of(t.i32, MAP_PRIVATE_ANONYMOUS)!,
+            f.constant_of(t.i32, u64.MAX)!,
+            f.constant_of(t.i64, 0u64)!,
+        ];
+    let v_base = b_new.call(fn_mmap, args_base.as_slice())!;
+    let v_bad = b_new.compare(.eq, v_base, b_new.cast(.inttoptr, f.constant_of(t.i64, u64.MAX)!, t.ptr)!)!;
+    b_new.cond_branch(v_bad, bb_failed, bb_protect)!;
+
+    let b_protect = bb_protect.builder();
+    let v_lo = b_protect.gep(unsafe { b_protect.indirect(v_base, t.i8) }!, v_page)!.address();
+    let args_status = [v_lo, v_size, f.constant_of(t.i32, READ_WRITE)!];
+    let v_status = b_protect.call(fn_mprotect, args_status.as_slice())!;
+    let v_ok = b_protect.compare(.eq, v_status, f.constant_of(t.i32, 0u64)!)!;
+    b_protect.cond_branch(v_ok, bb_ready, bb_undo)!;
+
+    let b_ready = bb_ready.builder();
+    b_ready.ret(v_lo)!;
+
+    let b_undo = bb_undo.builder();
+    let args_ignored = [v_base, v_len];
+    let v_ignored = b_undo.call(fn_munmap, args_ignored.as_slice())!;
+    b_undo.branch(bb_failed)!;
+
+    let b_failed = bb_failed.builder();
+    b_failed.ret(f.zero(t.ptr)!)!;
+    b_probe.incoming(v_i, bb_next, v_j)!;
+}
+
+fn build_flurry_stack_release(
+    t: RuntimeTypes,
+    f: Function,
+    g_slots: llvm_kit.Global,
+    fn_getpagesize: Function,
+    fn_munmap: Function,
+) -> !LlvmErr void {
+    let v_table = f.parameter(0u32)!;
+    let v_stack = f.parameter(1u32)!;
+    let v_size = f.parameter(2u32)!;
+    let v_receipt = f.parameter(3u32)!;
+
+    let bb_entry = f.entry();
+    let bb_invoke = f.block();
+    let bb_system = f.block();
+    let bb_probe = f.block();
+    let bb_next = f.block();
+    let bb_drop = f.block();
+    let bb_done = f.block();
+
+    let b_entry = bb_entry.builder();
+    let v_custom = b_entry.compare(.ne, v_table, f.zero(t.ptr)!)!;
+    b_entry.cond_branch(v_custom, bb_invoke, bb_system)!;
+
+    let b_invoke = bb_invoke.builder();
+    let v_p = t.stack_pool(b_invoke.ref, v_table)!.release()!;
+    let v_q = t.stack_pool(b_invoke.ref, v_table)!.owner()!;
+    let v_release = b_invoke.load(v_p)!;
+    let v_owner = b_invoke.load(v_q)!;
+    let targets = [v_owner, v_stack, v_size, v_receipt];
+    unsafe { b_invoke.call_indirect_void(v_release, targets.as_slice(), .c) }!;
+    b_invoke.ret_void()!;
+
+    let b_system = bb_system.builder();
+    let v_cache = b_system.compare(.eq, v_size, f.constant_of(t.i64, DEFAULT_BYTES)!)!;
+    b_system.cond_branch(v_cache, bb_probe, bb_drop)!;
+
+    let b_probe = bb_probe.builder();
+    let args_args_i = [f.constant_of(t.i64, 0u64)!];
+    let args_i = [bb_system];
+    let v_i = b_probe.phi(args_args_i.as_slice(), args_i.as_slice())!;
+    let v_slot = b_probe.gep(unsafe { b_probe.indirect(f.global_address(g_slots)!, t.ptr) }!, v_i)!.address();
+    let v_pair = b_probe.cmpxchg(unsafe { b_probe.indirect(v_slot, t.ptr) }!, f.zero(t.ptr)!, v_stack, .release, .monotonic)!;
+    let v_ok = b_probe.extract(v_pair, 1u32)!;
+    b_probe.cond_branch(v_ok, bb_done, bb_next)!;
+
+    let b_next = bb_next.builder();
+    let v_j = b_next.arithmetic(.add, v_i, f.constant_of(t.i64, 1u64)!)!;
+    let v_more = b_next.compare(.ult, v_j, f.constant_of(t.i64, CACHE_SLOTS)!)!;
+    b_next.cond_branch(v_more, bb_probe, bb_drop)!;
+
+    let b_drop = bb_drop.builder();
+    let v_ps = b_drop.call(fn_getpagesize, Slice<llvm_kit.Value>.empty())!;
+    let v_page = b_drop.cast(.zext, v_ps, t.i64)!;
+    let v_neg = b_drop.arithmetic(.sub, f.constant_of(t.i64, 0u64)!, v_page)!;
+    let v_base = b_drop.gep(unsafe { b_drop.indirect(v_stack, t.i8) }!, v_neg)!.address();
+    let v_guards = b_drop.arithmetic(.shl, v_page, f.constant_of(t.i64, 1u64)!)!;
+    let v_len = b_drop.arithmetic(.add, v_size, v_guards)!;
+    let args_ignored = [v_base, v_len];
+    let v_ignored = b_drop.call(fn_munmap, args_ignored.as_slice())!;
+    b_drop.branch(bb_done)!;
+
+    let b_done = bb_done.builder();
+    b_done.ret_void()!;
+    b_probe.incoming(v_i, bb_next, v_j)!;
+}

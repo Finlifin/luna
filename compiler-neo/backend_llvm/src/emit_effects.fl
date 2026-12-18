@@ -15,6 +15,26 @@ use types.LlvmTypeKind;
 fn key(operation: u32, args: u32) -> u64 = (operation'bitvec ++ args'bitvec).as(u64);
 
 impl:effects Writer {
+    fn context(*self, id: u32) -> &self runtime_abi.ExecCtx {
+        self.rt.*.exec_ctx(self.builder, self.get(id)).unwrap()
+    }
+
+    fn allocate_record(*self, ty: llvm_kit.Type) -> u32 {
+        let slot = self.f.*.aligned_slot(ty, 16u32).unwrap();
+        self.builder.store(slot, self.f.*.zero(ty).unwrap()).unwrap();
+        self.keep(.pointer, slot.address()).id
+    }
+
+    fn field_pointer(*self, slot: llvm_kit.StackSlot) -> u32 = self.keep(.pointer, slot.address()).id;
+
+    fn read_pointer(*self, slot: llvm_kit.StackSlot) -> Value {
+        self.keep(.pointer, self.builder.load(slot).unwrap())
+    }
+
+    fn write_field(*self, slot: llvm_kit.StackSlot, val: Value) {
+        self.builder.store(slot, self.get(val.id)).unwrap();
+    }
+
     fn at_offset(*self, base: u32, index: u32) -> u32 {
         self.gep(base, self.number(.integer(64u32), index.as(u64))).id
     }
@@ -27,7 +47,7 @@ impl:effects Writer {
     fn lookup(*self, ctx: u32, op: Value) -> !LlvmBackendErr Value {
         let m = self.module.*;
         if not m.lookup_ready.* {
-            let _ = cont_rt.lookup(m.ctx.*, m.ir.*)! {
+            let _ = rt_evidence.lookup(m.ctx.*, m.ir.*)! {
                 _ => return error LlvmBackendErr.EmitFailed,
             }
             m.lookup_ready.* = true;
@@ -93,17 +113,18 @@ impl:effects Writer {
             return self.load(result, answer);
         }
         let binding = self.lookup(self.ctx.*, self.number(.integer(64u32), tag))!;
-        let entry = self.load(.pointer, self.at_offset(binding.id, 16u32));
+        let record = self.rt.*.evidence(self.builder, self.get(binding.id)).unwrap();
+        let entry = self.read_pointer(record.entry().unwrap());
         return self.load(result, entry.id) while req.abi == .direct_passing;
-        let env = self.load(.pointer, self.at_offset(binding.id, 24u32));
-        let prev = self.load(.pointer, self.at_offset(binding.id, 32u32));
+        let env = self.read_pointer(record.env().unwrap());
+        let prev = self.read_pointer(record.prev().unwrap());
         let values = [env, pointer(self.ctx.*), pointer(args), self.number(.pointer, 0u64)];
         self.call_arm(result, entry, values.as_slice(), self.ctx.*, prev)
     }
 
     -- An arm sees the outer evidence but the actual active stack and C barriers.
     fn call_arm(*self, result: LlvmTypeKind, entry: Value, args: Slice<Value>, ctx: u32, prev: Value) -> !LlvmBackendErr Value {
-        let head = self.at_offset(ctx, 48u32);
+        let head = self.field_pointer(self.context(ctx).evidence_head().unwrap());
         let saved = self.load(.pointer, head);
         self.store(head, prev);
         let v = self.call_ptr(result, entry, args, .c)!;
@@ -271,11 +292,12 @@ impl:effects Writer {
         let single = [k];
         let tag = self.simple(.integer(64u32), "flurry_cont_operation", single.as_slice(), .c)!;
         let binding = self.lookup(ctx, tag)!;
+        let record = self.rt.*.evidence(self.builder, self.get(binding.id)).unwrap();
 
         -- The arm must execute on the stack that owns its boundary.
         -- Forwarding preserves the innermost Y slot, and links all
         -- intervening stacks for cancellation by the outer owner.
-        let owner = self.load(.pointer, self.at_offset(binding.id, 40u32));
+        let owner = self.read_pointer(record.owner().unwrap());
         let here = self.cmp(.eq, owner, pointer(ctx));
         let local = self.fresh();
         let forward = self.fresh();
@@ -285,9 +307,9 @@ impl:effects Writer {
         let _ = self.simple(.unit_type, "flurry_cont_forward", pair.as_slice(), .c)!;
         self.jump(again);
         self.mark(local);
-        let entry = self.load(.pointer, self.at_offset(binding.id, 16u32));
-        let env = self.load(.pointer, self.at_offset(binding.id, 24u32));
-        let prev = self.load(.pointer, self.at_offset(binding.id, 32u32));
+        let entry = self.read_pointer(record.entry().unwrap());
+        let env = self.read_pointer(record.env().unwrap());
+        let prev = self.read_pointer(record.prev().unwrap());
         let args = self.simple(.pointer, "flurry_cont_args", single.as_slice(), .c)!;
         let request = [env, pointer(ctx), args, pointer(token)];
         let val = self.call_arm(result, entry, request.as_slice(), ctx, prev)!;
@@ -309,9 +331,7 @@ impl:effects Writer {
     }
 
     fn root_context(*self) -> u32 {
-        let ctx = self.effect_array(8usize);
-        self.store(ctx, self.number(.aggregate(512u32), 0u64));
-        ctx
+        self.allocate_record(self.rt.ctx.*)
     }
 
     fn restore_handler(*self, scope: HandlerScope) {
@@ -364,7 +384,7 @@ impl:effects Writer {
         self.store(self.at_offset(table, 16u32), owner);
         let saved = self.ctx.*;
         let ctx = if saved == 0u32 { self.root_context() } else { saved }
-        let head = self.at_offset(ctx, 16u32);
+        let head = self.field_pointer(self.context(ctx).pool().unwrap());
         let outer = self.load(.pointer, head);
         self.store(head, pointer(table));
         self.handlers.push(HandlerScope { depth: self.cleanup_frames.len(), head: head, outer: outer, installation: .stack_pool });
@@ -382,16 +402,16 @@ impl:effects Writer {
         let parent = if saved == 0u32 { self.root_context() } else { saved }
         let ctx = parent;
         let frame = self.capture_frame();
-        let head = self.at_offset(ctx, 48u32);
+        let head = self.field_pointer(self.context(ctx).evidence_head().unwrap());
         let outer = self.load(.pointer, head);
-        let flags = self.at_offset(ctx, 24u32);
+        let flags = self.field_pointer(self.context(ctx).state_flags().unwrap());
 
         -- Only the cancellation bit is scoped. The active continuation,
         -- unwind chain, C barriers and other runtime flags stay live.
         let word = LlvmTypeKind.integer(32u32);
-        let clear = self.signed_number(word, -3i64);
+        let clear = self.number(word, runtime_abi.KEEP_NON_CANCEL);
         let state = self.keep(word, self.builder.atomic_rmw(.bit_and, self.storage(flags, word), self.get(clear.id), .monotonic).unwrap());
-        let busy = self.math(.bit_and, state, self.number(word, 2u64));
+        let busy = self.math(.bit_and, state, self.number(word, runtime_abi.CANCEL_MASK));
         var installed = outer;
         var capturing = false;
         let output = self.kind(id)!;
@@ -414,14 +434,15 @@ impl:effects Writer {
             } else {
                 name
             }
-            let binding = self.effect_array(6usize);
-            self.store(binding, installed);
+            let binding = self.allocate_record(self.rt.binding.*);
+            let record = self.rt.*.evidence(self.builder, self.get(binding)).unwrap();
+            self.write_field(record.next().unwrap(), installed);
             let tag = key(slot.operation.raw_u32(), slot.operation_arguments);
-            self.store(self.at_offset(binding, 8u32), self.number(.integer(64u32), tag));
-            self.store(self.at_offset(binding, 16u32), Value { ty: .pointer, id: code });
-            self.store(self.at_offset(binding, 24u32), Value { ty: .pointer, id: frame });
-            self.store(self.at_offset(binding, 32u32), outer);
-            self.store(self.at_offset(binding, 40u32), Value { ty: .pointer, id: ctx });
+            self.write_field(record.key().unwrap(), self.number(.integer(64u32), tag));
+            self.write_field(record.entry().unwrap(), Value { ty: .pointer, id: code });
+            self.write_field(record.env().unwrap(), Value { ty: .pointer, id: frame });
+            self.write_field(record.prev().unwrap(), outer);
+            self.write_field(record.owner().unwrap(), Value { ty: .pointer, id: ctx });
             installed = pointer(binding);
         }
         self.store(head, installed);

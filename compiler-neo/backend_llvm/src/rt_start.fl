@@ -1,0 +1,147 @@
+use llvm_kit.{Function, LlvmErr}
+use runtime_abi.RuntimeTypes;
+use std.prelude.*;
+
+-- Keep the aligned frame and switch trampoline above usable stack space.
+const FRAME_RESERVE: u64 = 256u64;
+const STACK_MARGIN: u64 = 512u64;
+const ALIGN_DOWN_16: u64 = 0xfffffffffffffff0u64;
+
+fn build_flurry_cap_start(
+    t: RuntimeTypes,
+    f: Function,
+    fn_stack_acquire: Function,
+    g_switch_frame_bytes: llvm_kit.Global,
+    fn_stack_release: Function,
+    fill_bytes: Function,
+    fn_ctx_seed: Function,
+    fn_cont_entry: Function,
+    fn_pthread_self: Function,
+    fn_drive: Function,
+) -> !LlvmErr void {
+    let v_entry_fn = f.parameter(0u32)!;
+    let v_env = f.parameter(1u32)!;
+    let v_out = f.parameter(2u32)!;
+    let v_ctx = f.parameter(3u32)!;
+    let v_need = f.parameter(4u32)!;
+    let v_bn = f.parameter(5u32)!;
+
+    let bb_entry = f.entry();
+    let bb_check = f.block();
+    let bb_release = f.block();
+    let bb_oom = f.block();
+    let bb_build = f.block();
+    let bb_copy = f.block();
+    let bb_run = f.block();
+
+    let b_entry = bb_entry.builder();
+    let v_poolslot = t.exec_ctx(b_entry.ref, v_ctx)!.pool()!;
+    let v_pool = b_entry.load(v_poolslot)!;
+    let v_capacity = f.aligned_slot(t.i64, 8u32)!.address();
+    b_entry.store(unsafe { b_entry.indirect(v_capacity, t.i64) }!, f.constant_of(t.i64, 0u64)!)!;
+    let v_receipt = f.stack_slot(t.receipt)!.address();
+    b_entry.store(unsafe { b_entry.indirect(v_receipt, t.receipt) }!, f.zero(t.receipt)!)!;
+    let args_base = [v_pool, v_need, v_capacity, v_receipt];
+    let v_base = b_entry.call(fn_stack_acquire, args_base.as_slice())!;
+    let v_null = b_entry.compare(.eq, v_base, f.zero(t.ptr)!)!;
+    b_entry.cond_branch(v_null, bb_oom, bb_check)!;
+
+    let b_check = bb_check.builder();
+    let v_len = b_check.load(unsafe { b_check.indirect(v_capacity, t.i64) }!)!;
+    let v_frame = b_check.load(unsafe { b_check.indirect(f.global_address(g_switch_frame_bytes)!, t.i64) }!)!;
+    let v_custom = b_check.compare(.ne, v_pool, f.zero(t.ptr)!)!;
+    let (v_bad, v_high) = check_capacity(t, f, b_check.ref, v_len, v_need, v_frame, v_base, v_bn, v_custom, v_receipt)!;
+    b_check.cond_branch(v_bad, bb_release, bb_build)!;
+
+    let b_release = bb_release.builder();
+    let stack_release_args = [v_pool, v_base, v_len, v_receipt];
+    b_release.call_void(fn_stack_release, stack_release_args.as_slice())!;
+    b_release.branch(bb_oom)!;
+
+    let b_oom = bb_oom.builder();
+    b_oom.ret(b_oom.cast(.inttoptr, f.constant_of(t.i64, 1u64)!, t.ptr)!)!;
+
+    let b_build = bb_build.builder();
+    let v_aligned = b_build.arithmetic(.bit_and, v_high, f.constant_of(t.i64, ALIGN_DOWN_16)!)!;
+    let v_record = b_build.arithmetic(.sub, v_aligned, f.constant_of(t.i64, FRAME_RESERVE)!)!;
+    let v_k = b_build.cast(.inttoptr, v_record, t.ptr)!;
+    let v_buf = b_build.arithmetic(.sub, v_record, v_bn)!;
+    let v_top = b_build.arithmetic(.bit_and, v_buf, f.constant_of(t.i64, ALIGN_DOWN_16)!)!;
+    let v_b = b_build.cast(.inttoptr, v_top, t.ptr)!;
+    let v_below = b_build.arithmetic(.sub, f.constant_of(t.i64, 0u64)!, v_frame)!;
+    let v_sp = b_build.gep(unsafe { b_build.indirect(v_b, t.i8) }!, v_below)!.address();
+    let fill_bytes_args = [v_sp, f.constant_of(t.i8, 0u64)!, v_frame, f.boolean(false)];
+    b_build.call_void(fill_bytes, fill_bytes_args.as_slice())!;
+    let ctx_seed_args = [v_sp, v_k, f.function_address(fn_cont_entry)!];
+    b_build.call_void(fn_ctx_seed, ctx_seed_args.as_slice())!;
+    let frame = t.cont_frame(b_build.ref, v_k)!;
+    b_build.store(frame.base, f.zero(t.cont)!)!;
+    b_build.store(frame.saved_sp()!, v_sp)!;
+    b_build.store(frame.entry()!, v_entry_fn)!;
+    b_build.store(frame.env()!, v_env)!;
+    b_build.store(frame.output()!, v_b)!;
+    b_build.store(frame.output_bytes()!, v_bn)!;
+    b_build.store(frame.stack_base()!, v_base)!;
+    b_build.store(frame.stack_bytes()!, v_len)!;
+    let thread = b_build.call(fn_pthread_self, Slice<llvm_kit.Value>.empty())!;
+    b_build.store(frame.origin_thread()!, thread)!;
+    inherit_context(t, b_build.ref, v_k, v_ctx)!;
+    b_build.cond_branch(v_custom, bb_copy, bb_run)!;
+
+    let b_copy = bb_copy.builder();
+    let owner = t.cont_frame(b_copy.ref, v_k)!;
+    let table = owner.pool()!;
+    let inner = t.exec_ctx(b_copy.ref, owner.inner()!.address())!;
+    let ticket = t.receipt_at(b_copy.ref, v_receipt)!;
+    b_copy.store(owner.receipt()!, b_copy.load(ticket.base)!)!;
+    b_copy.store(table, b_copy.load(t.stack_pool(b_copy.ref, v_pool)!.base)!)!;
+    b_copy.store(inner.pool()!, table.address())!;
+    b_copy.branch(bb_run)!;
+
+    let b_run = bb_run.builder();
+    let args_result = [v_k, v_out, v_ctx];
+    let v_result = b_run.call(fn_drive, args_result.as_slice())!;
+    b_run.ret(v_result)!;
+}
+
+fn inherit_context(t: RuntimeTypes, b: *llvm_kit.Builder, frame: llvm_kit.Value, parent: llvm_kit.Value) -> !LlvmErr void {
+    let outer = t.exec_ctx(b, parent)!;
+    let addr = t.cont_frame(b, frame)!.inner()!.address();
+    let inner = t.exec_ctx(b, addr)!;
+    b.store(inner.active_cont()!, frame)!;
+    b.store(inner.task_id()!, b.load(outer.task_id()!)!)!;
+    b.store(inner.evidence_head()!, b.load(outer.evidence_head()!)!)!;
+}
+
+-- Validate both the mapping and the pool receipt before computing any
+-- in-frame address. A rejected custom lease is returned to its owner.
+fn check_capacity(
+    t: RuntimeTypes,
+    f: Function,
+    b: *llvm_kit.Builder,
+    v_len: llvm_kit.Value,
+    v_need: llvm_kit.Value,
+    v_frame: llvm_kit.Value,
+    v_base: llvm_kit.Value,
+    v_bn: llvm_kit.Value,
+    v_custom: llvm_kit.Value,
+    v_receipt: llvm_kit.Value,
+) -> &(f, v_len, v_base) !LlvmErr Tuple<llvm_kit.Value, llvm_kit.Value> {
+    let v_small = b.compare(.ult, v_len, v_need)!;
+
+    let v_header = b.arithmetic(.add, v_frame, f.constant_of(t.i64, FRAME_RESERVE + STACK_MARGIN)!)!;
+    let v_minimum = b.compare(.ult, v_len, v_header)!;
+    let v_end = b.arithmetic(.sub, v_len, v_header)!;
+    let v_outside = b.compare(.ugt, v_bn, v_end)!;
+    let v_low = b.cast(.ptrtoint, v_base, t.i64)!;
+    let v_high = b.arithmetic(.add, v_low, v_len)!;
+    let v_wraps = b.compare(.ult, v_high, v_low)!;
+    let v_bad_a = b.arithmetic(.bit_or, v_small, v_minimum)!;
+    let v_bad_b = b.arithmetic(.bit_or, v_outside, v_wraps)!;
+    let v_bad_c = b.arithmetic(.bit_or, v_bad_a, v_bad_b)!;
+    let v_top_slot = b.load(t.receipt_at(b, v_receipt)!.top()!)!;
+    let v_wrong = b.compare(.ne, v_top_slot, v_high)!;
+    let v_wrong_top = b.arithmetic(.bit_and, v_custom, v_wrong)!;
+    let v_bad = b.arithmetic(.bit_or, v_bad_c, v_wrong_top)!;
+    (v_bad, v_high)
+}

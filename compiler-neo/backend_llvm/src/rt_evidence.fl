@@ -1,0 +1,53 @@
+use llvm_kit.{Context, Function, LlvmErr, Module, Type as Ty}
+use runtime_abi.RuntimeTypes;
+use std.prelude.*;
+
+fn lookup(ctx: *Context, m: *Module) -> &(ctx, m) !LlvmErr Function {
+    let t = RuntimeTypes.new(ctx)!;
+    let trap_fn = cont_rt.declare(m, "llvm.trap", null, Slice<Ty>.empty(), .cold = true, .noreturn = true)!;
+    let fn_find_operation = cont_rt.declare(m, "flurry_find_operation", t.ptr, [t.ptr, t.i64].as_slice(), .visibility = .local)!;
+    build_flurry_find_operation(t, fn_find_operation, trap_fn)!;
+    fn_find_operation
+}
+
+fn build_flurry_find_operation(t: RuntimeTypes, f: Function, trap_fn: Function) -> !LlvmErr void {
+    let v_ctx = f.parameter(0u32)!;
+    let v_key = f.parameter(1u32)!;
+
+    let bb_entry = f.entry();
+    let bb_test = f.block();
+    let bb_compare = f.block();
+    let bb_next = f.block();
+    let bb_found = f.block();
+    let bb_fail = f.block();
+
+    let b_entry = bb_entry.builder();
+    let v_slot = t.exec_ctx(b_entry.ref, v_ctx)!.evidence_head()!;
+    let v_first = b_entry.load(v_slot)!;
+    b_entry.branch(bb_test)!;
+
+    let b_test = bb_test.builder();
+    let args_args_p = [v_first];
+    let args_p = [bb_entry];
+    let v_p = b_test.phi(args_args_p.as_slice(), args_p.as_slice())!;
+    let v_empty = b_test.compare(.eq, v_p, f.zero(t.ptr)!)!;
+    b_test.cond_branch(v_empty, bb_fail, bb_compare)!;
+
+    let b_compare = bb_compare.builder();
+    let v_kp = t.evidence(b_compare.ref, v_p)!.key()!;
+    let v_candidate = b_compare.load(v_kp)!;
+    let v_ok = b_compare.compare(.eq, v_key, v_candidate)!;
+    b_compare.cond_branch(v_ok, bb_found, bb_next)!;
+
+    let b_next = bb_next.builder();
+    let v_prev = b_next.load(t.evidence(b_next.ref, v_p)!.next()!)!;
+    b_next.branch(bb_test)!;
+
+    let b_found = bb_found.builder();
+    b_found.ret(v_p)!;
+
+    let b_fail = bb_fail.builder();
+    b_fail.call_void(trap_fn, Slice<llvm_kit.Value>.empty())!;
+    b_fail.unreachable()!;
+    b_test.incoming(v_p, bb_next, v_prev)!;
+}

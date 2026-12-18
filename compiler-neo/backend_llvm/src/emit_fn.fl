@@ -50,6 +50,7 @@ struct Writer {
     module: *Program,
     f: llvm_kit.Function,
     builder: llvm_kit.Builder,
+    rt: runtime_abi.RuntimeTypes,
     values: Vec<llvm_kit.Value> = Vec<llvm_kit.Value>.new(),
     blocks: Vec<llvm_kit.BasicBlock> = Vec<llvm_kit.BasicBlock>.new(),
     locals: Vec<u32> = Vec<u32>.new(),
@@ -100,7 +101,8 @@ struct Writer {
 
 impl Writer {
     fn new(unit: *IirUnit<>, module: *Program, f: llvm_kit.Function) -> &(unit, module, f) Self {
-        var w = Self { unit: unit, module: module, f: f, builder: f.entry().builder() }
+        let rt = runtime_abi.RuntimeTypes.new(module.ctx.*).unwrap();
+        var w = Self { unit: unit, module: module, f: f, builder: f.entry().builder(), rt: rt }
         w
     }
 

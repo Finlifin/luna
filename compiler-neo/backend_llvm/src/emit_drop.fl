@@ -44,18 +44,36 @@ impl:drops Writer {
         let u = self.unit.*;
         for i in 0usize..u.c_barriers.len() {
             continue while u.c_barriers.get(i) != id;
-            let node = self.effect_array(4usize);
-            self.store(node, self.load(.pointer, self.ctx.*));
-            self.store(self.at_offset(node, 28u32), self.number(.integer(32u32), 2u64));
-            self.store(self.ctx.*, Value { ty: .pointer, id: node });
-            return node;
+            return self.link_node(self.ctx.*, runtime_abi.CLEANUP_BARRIER, null);
         }
         0u32
     }
 
+    fn link_node(*self, ctx: u32, kind: u64, callback: ?Tuple<u32, u32>) -> u32 {
+        let node = self.allocate_record(self.rt.node.*);
+        let head = self.context(ctx).cleanup_head().unwrap();
+        let record = self.rt.*.cleanup_node(self.builder, self.get(node)).unwrap();
+        self.write_field(record.prev().unwrap(), self.read_pointer(head));
+        self.write_field(record.kind().unwrap(), self.number(.integer(32u32), kind));
+        if callback is pair? do {
+            let (entry, frame) = pair;
+            self.write_field(record.thunk().unwrap(), pointer(entry));
+            self.write_field(record.frame().unwrap(), pointer(frame));
+            self.write_field(record.live_mask().unwrap(), self.number(.integer(32u32), 1u64));
+        }
+        self.write_field(head, pointer(node));
+        node
+    }
+
+    fn unlink_node(*self, ctx: u32, node: u32) {
+        let record = self.rt.*.cleanup_node(self.builder, self.get(node)).unwrap();
+        let head = self.context(ctx).cleanup_head().unwrap();
+        self.write_field(head, self.read_pointer(record.prev().unwrap()));
+    }
+
     fn pop_barrier(*self, node: u32) {
         if node != 0u32 {
-            self.store(self.ctx.*, self.load(.pointer, node));
+            self.unlink_node(self.ctx.*, node);
         }
     }
 
@@ -279,7 +297,7 @@ impl:drops Writer {
             n -= 1usize;
             let frame = self.cleanup_frames.get(n).unwrap();
             if frame.node != 0u32 {
-                self.store(frame.ctx, self.load(.pointer, frame.node));
+                self.unlink_node(frame.ctx, frame.node);
             }
             if frame.replace.is_none() and (not frame.unwind or leaving) {
                 self.invoke_drop(frame);
@@ -496,13 +514,7 @@ impl:drops Writer {
         let ctx = if self.ctx.* != 0u32 { self.ctx.* } else { self.root_context() }
         var node = 0u32;
         if unwind and self.ctx.* != 0u32 {
-            node = self.effect_array(4usize);
-            self.store(node, self.load(.pointer, ctx));
-            let fnptr = pointer(callback);
-            self.store(self.at_offset(node, 8u32), fnptr);
-            self.store(self.at_offset(node, 16u32), Value { ty: .pointer, id: frame });
-            self.store(self.at_offset(node, 24u32), self.number(.integer(64u32), 1u64));
-            self.store(ctx, Value { ty: .pointer, id: node });
+            node = self.link_node(ctx, runtime_abi.CLEANUP_DROP, (callback, frame));
         }
         self.cleanup_frames.push(CleanupFrame { callback: callback, data: frame, ctx: ctx, node: node, replace: null, unwind: unwind });
         Value.EMPTY
