@@ -12,6 +12,33 @@ use luna_pool.{RawTermTag, TermId, TypeRef}
 use std.prelude.*;
 use unit_elab.ElabErr;
 
+-- A qualified selector names exactly one leaf, even when siblings
+-- in different groups have the same name. Groups have no ordinal.
+fn qualified_leaf(
+    file: input.UnitInput,
+    root: HirNodeId,
+    path: Slice<luna_base.SymId>,
+) -> !ElabErr HirNodeId {
+    var parent = root;
+    var end = path.len();
+    while end > 0usize {
+        end -= 1usize;
+        let n = file.hir.node(parent).ok_or(ElabErr.InvalidDeclaration)!;
+        var found: ?HirNodeId = null;
+        for i in 0usize..n.children.len_usize() {
+            let id = file.hir.child(parent, i).ok_or(ElabErr.InvalidDeclaration)!;
+            let member = file.hir.node(id).ok_or(ElabErr.InvalidDeclaration)!;
+            continue while not (member.element matches .clause(.enum_variant))
+                or member.name != path[end].*;
+            return error ElabErr.Ambiguous while found.is_some();
+            return error ElabErr.InvalidPattern while member.flags == 1u16 != (end > 0usize);
+            found = id;
+        }
+        parent = found.ok_or(ElabErr.InvalidPattern)!;
+    }
+    parent
+}
+
 impl:intrinsic_calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     fn intrinsic_packet(
         *self,
@@ -46,8 +73,26 @@ impl:intrinsic_calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
 
         let member = self.node(selector);
         let key = member.name.ok_or(ElabErr.InvalidCall)!;
-        let family = self.type_at(self.child(member, 0usize)!)!;
-        let (decl, ordinal, variant, _) = self.variant(ty(family), key)!;
+
+        -- Stop at the resolved type, including a module-qualified owner.
+        -- The remaining projections are groups, not independent types.
+        var base = self.child(member, 0usize)!;
+        var path = Vec<luna_base.SymId>.new();
+        path.push(key);
+        while self.kind(base) == .projection {
+            return error ElabErr.BudgetExhausted while path.len() >= 128usize;
+            let group = self.node(base);
+            let parent = self.child(group, 0usize)!;
+            break while self.kind(parent) == .resolved_module;
+            path.push(group.name.ok_or(ElabErr.InvalidCall)!);
+            base = parent;
+        }
+        let family = self.type_at(base)!;
+        let nominal = self.nominal(family).ok_or(ElabErr.InvalidPattern)!;
+        let defining = scope.for_decl(nominal).ok_or(ElabErr.InvalidDeclaration)!;
+        let root = defining.owner(nominal).ok_or(ElabErr.InvalidDeclaration)!;
+        let leaf = qualified_leaf(defining, root.node, path.as_slice())!;
+        let (decl, ordinal, variant, _) = self.variant(ty(family), key, .target = leaf)!;
         let file = scope.for_decl(decl).ok_or(ElabErr.InvalidDeclaration)!;
         let row = fc.metadata(decl)! {
             _ => return error ElabErr.InvalidDeclaration,
@@ -57,8 +102,16 @@ impl:intrinsic_calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
             or not ingest.trusted(scope, file.hir.pkg.*)
             or not variant.children.is_empty();
         let name = fc.strings.get(row.name).ok_or(ElabErr.InvalidCall)!;
-        let label = fc.strings.get(key).ok_or(ElabErr.InvalidCall)!;
-        let op = IntrinsicOperation.from_names(name, label);
+        var label = String<>.new();
+        var left = path.len();
+        while left > 0usize {
+            left -= 1usize;
+            label.push_str(fc.strings.get(path.get(left).unwrap()).ok_or(ElabErr.InvalidCall)!);
+            if left > 0usize {
+                label.push_str(".");
+            }
+        }
+        let op = IntrinsicOperation.from_names(name, label.as_str());
         return error ElabErr.InvalidCall while name == "meta" or name == "object" or name == "text";
 
         var end = n.children.len_usize();
@@ -623,6 +676,38 @@ test string_operation_uses_the_binding_identity_and_checks_domains {
         .panic
         .assert(
             expr_tests.program(bad, code.ref, .builtin_protocols = true) matches error ElabErr.TypeMismatch,
+        );
+}
+
+test grouped_intrinsics_preserve_the_leaf_path_and_flat_ordinal {
+    var code = 0u16;
+    let prefix =
+        "pub const mark = { __flurry_intrinsic_enum: true } ^attrs.compilation.mark enum Scalar { "
+        "left.{ctpop}, right.{nested.{ctpop}}, } unsafe fn run(x:u32) -> u32 { ";
+    let source = std.fmt.format("{}Scalar.right.nested.ctpop'intrinsic(x).as(u32) }}", prefix);
+    let body =
+        expr_tests
+            .program(source.as_str(), code.ref, .builtin_protocols = true, .attrs_protocols = true)
+            .unwrap();
+    let view = luna_body_ir.BodyExprView<.body = body.ref> { id: ExprId.new(1u32).unwrap() }
+    let .call(.intrinsic { variant, checked_op, ... }) = view else {
+        std.panic.panic("missing grouped intrinsic");
+    }
+    std.panic.assert_eq(variant, 1u32);
+    std.panic.assert(checked_op.is_none());
+    let wrong = std.fmt.format("{}Scalar.left.nested.ctpop'intrinsic(x).as(u32) }}", prefix);
+    std
+        .panic
+        .assert(
+            expr_tests.program(wrong.as_str(), code.ref, .builtin_protocols = true, .attrs_protocols = true)
+                matches error ElabErr.InvalidPattern,
+        );
+    let group = std.fmt.format("{}Scalar.right.nested'intrinsic(x).as(u32) }}", prefix);
+    std
+        .panic
+        .assert(
+            expr_tests.program(group.as_str(), code.ref, .builtin_protocols = true, .attrs_protocols = true)
+                matches error ElabErr.InvalidPattern,
         );
 }
 

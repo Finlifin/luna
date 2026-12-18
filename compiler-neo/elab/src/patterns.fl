@@ -120,7 +120,12 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         null
     }
 
-    fn variant(*self, value: TypeRef, name: SymId) -> !ElabErr Tuple<DeclId, u32, HirNode, u32> {
+    fn variant(
+        *self,
+        value: TypeRef,
+        name: SymId,
+        .target: ?HirNodeId = null,
+    ) -> !ElabErr Tuple<DeclId, u32, HirNode, u32> {
         let decl? = self.nominal(value.core) else { return error ElabErr.InvalidPattern; }
         let scope? = self.input.*.for_decl(decl) else { return error ElabErr.UnknownName; }
         let owner = scope.owner(decl).unwrap();
@@ -131,7 +136,7 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         for i in 0usize..variants.len() {
             let id = variants.get(i).unwrap();
             var entry = scope.hir.node(id).unwrap();
-            continue while entry.name != name;
+            continue while entry.name != name or (target.is_some() and target != id);
             return error ElabErr.Ambiguous while found.is_some();
             index = i.as(u32);
             if entry.flags == 5u16 {
