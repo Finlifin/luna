@@ -101,10 +101,27 @@ impl:types Binder {
     fn resolve_node(*self, id: HirNodeId) -> !ElabErr TermId {
         let input = self.input.*;
         let node? = input.hir.node(id) else { return error ElabErr.InvalidType; }
-        let .expr(e) = node.element else { return error ElabErr.InvalidType; }
+
+        -- The owner in E<T>.variant is parsed as a pattern head. It
+        -- denotes a type, and T here is a use, never a new binding.
+        let ty: luna_hir.HirExprTag = node.element match {
+            .expr(e) => input.hir.expr_tag(e).unwrap(),
+            .pattern(p)
+                if self
+                    .pattern_owner
+                    .* =>
+                input.hir.pat_tag(p).unwrap() match {
+                    .binding => .path,
+                    .nf_pat => .nf_call,
+                    .projection => .projection,
+                    .symbol => .symbol,
+                    .const_pat => .lit,
+                    _ => return error ElabErr.InvalidPattern,
+                },
+            _ => return error ElabErr.InvalidType,
+        }
         let fc = self.fc.*;
         let pool = fc.pool;
-        let ty = input.hir.expr_tag(e).unwrap();
 
         if self.runtime_scope.* is scope? do {
             if ty matches .resolved_local or .resolved_param or .path {

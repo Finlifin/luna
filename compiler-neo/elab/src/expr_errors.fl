@@ -268,20 +268,38 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         self.emit(n, RawOp.error_convert, pack_sub(1u8, value.raw_u32()), result)
     }
 
-    fn error_head(*self, id: HirNodeId) -> !ElabErr ?DeclId {
+    -- Retain the actual row key, including its arguments. A bare
+    -- enum owner may infer its arguments only from a unique member.
+    fn error_head(*self, id: HirNodeId, row: TypeRef) -> !ElabErr ?TermId {
         let n = self.node(id);
         let .pattern(p) = n.element else { return error ElabErr.InvalidPattern; }
         let kind = self.input.hir.*.pat_tag(p).unwrap();
-        kind match {
-            .app_tuple or .app_struct or .guard_pat => self.error_head(self.child(n, 0usize)!)!,
-            .projection => {
-                let path = self.node(self.child(n, 0usize)!);
-                let name? = path.name else { return error ElabErr.InvalidPattern; }
-                let d? = sigs.lookup(fc, self.input.*, name) else { return error ElabErr.UnknownName; }
-                return d;
-            },
-            _ => null,
+        if kind matches .app_tuple or .app_struct or .guard_pat {
+            return self.error_head(self.child(n, 0usize)!, row);
         }
+        return null while kind != .projection;
+        let path = self.child(n, 0usize)!;
+        let owner = self.node(path);
+        let .pattern(head) = owner.element else { return error ElabErr.InvalidPattern; }
+        if self.input.hir.*.pat_tag(head) == .binding {
+            let name = owner.name.ok_or(ElabErr.InvalidPattern)!;
+            let decl = sigs.reference(fc, self.input.*, path, name).ok_or(ElabErr.UnknownName)!;
+            var unique: ?TermId = null;
+            for i in 2usize..fc.pool.extra_slice(row.core).len_usize() {
+                let key = self.signature_term(row.core, i)!;
+                continue while self.nominal(key) != decl;
+                return error ElabErr.Ambiguous while unique.is_some();
+                unique = key;
+            }
+            return unique while unique.is_some();
+        }
+
+        let applied = self.local_type(path, .pattern_owner = true)!;
+        for i in 2usize..fc.pool.extra_slice(row.core).len_usize() {
+            let key = self.signature_term(row.core, i)!;
+            return key while self.component(row, key) == applied;
+        }
+        error ElabErr.InvalidPattern
     }
 
     fn catch_arm(
@@ -310,7 +328,7 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         -- A directly handled operation has a singleton effect row, even
         -- when the enclosing function does not declare that operation.
         let value = self.handled_computation(self.child(n, 0usize)!)!;
-        let row = self.value_type(value);
+        let row = self.value_operand(self.value_type(value)).ok_or(ElabErr.InvalidType)!;
 
         if fc.pool.tag_of(row.core) == RawTermTag.effect_qualified {
             return error self
@@ -333,7 +351,7 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         var before: ?HirNodeId = null;
         var post: ?HirNodeId = null;
         var indices = Vec<HirNodeId>.new();
-        var predicates = Vec<?DeclId>.new();
+        var predicates = Vec<?TermId>.new();
 
         for i in 1usize..end {
             let arm_id = self.child(n, i)!;
@@ -349,13 +367,9 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 continue;
             }
 
-            let filter_decl = self.error_head(self.child(arm, 0usize)!)!;
-            if filter_decl is d? do {
-                return error ElabErr.InvalidPattern while not self.accepts_error(row, self.signature(d)!);
-            }
-
+            let key = self.error_head(self.child(arm, 0usize)!, row)!;
             indices.push(arm_id);
-            predicates.push(filter_decl);
+            predicates.push(key);
         }
 
         var packet = Vec<BodyOperand>.new();
@@ -366,17 +380,17 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         packet.push(.word((count - 2usize).as(u32)));
         for i in 2usize..count {
             let error_type = self.signature_term(row.core, i)!;
-            let decl = self.nominal(error_type);
+            let member = self.component(row, error_type);
             let mark = self.unit.*.slots.len();
             var domains = Vec<VariantDomain>.new();
             var branches = Vec<MatchArm>.new();
 
             for j in 0usize..indices.len() {
                 let named = predicates.get(j).unwrap();
-                continue while named.is_some() and named != decl;
+                continue while named.is_some() and named != error_type;
 
                 let arm = self.node(indices.get(j).unwrap());
-                let p = self.pattern(self.child(arm, 0usize)!, ty(error_type), domains.ref)!;
+                let p = self.pattern(self.child(arm, 0usize)!, member, domains.ref)!;
                 let body = self.check(self.child(arm, 1usize)!, out)!;
                 branches.push(MatchArm { pattern: p, body: body });
                 self.unit.*.slots.truncate(mark);
@@ -391,7 +405,7 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                     .unit
                     .*
                     .body
-                    .compile_match(ty(error_type), branches.as_slice(), .domains = domains.as_slice())! {
+                    .compile_match(member, branches.as_slice(), .domains = domains.as_slice())! {
                     _ => return error ElabErr.InvalidPattern,
                 }
 
@@ -563,4 +577,44 @@ test named_handler_cannot_discard_a_postponed_error {
                 .builtin_protocols = true,
             );
     std.panic.assert(bad matches error ElabErr.TypeMismatch);
+}
+
+test error_pattern_owners_select_applied_members_of_the_actual_row {
+    var code = 0u16;
+    let defs = "enum SendErr where T { Failed(T), } enum OtherErr { Empty, } ";
+    let generic =
+        "fn run(x:![SendErr<T>,OtherErr] T, backup:T) -> T where T { "
+        "x match { v! => v, error SendErr<T>.Failed(v) => v, error OtherErr.Empty => backup, } }";
+    let body = expr_tests.program(std.fmt.format("{}{}", defs, generic).as_str(), code.ref).unwrap();
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.match_op));
+    let borrowed =
+        "fn read(p:*i32) -> &p !SendErr<u8> u8; "
+        "fn run(x:*i32) -> u8 { read(x) match { v! => v, error SendErr<u8>.Failed(v) => v, } }";
+    std
+        .panic
+        .assert(expr_tests.program(std.fmt.format("{}{}", defs, borrowed).as_str(), code.ref) matches _!);
+    let bad =
+        "fn run(x:!SendErr<u8> u8) -> u8 { x match { "
+        "v! => v, error SendErr<bool>.Failed(v) => v, } }";
+    std
+        .panic
+        .assert(
+            expr_tests.program(std.fmt.format("{}{}", defs, bad).as_str(), code.ref)
+                matches error ElabErr.InvalidPattern,
+        );
+}
+
+test error_pattern_owners_also_filter_handlers_by_the_full_member {
+    var code = 0u16;
+    let defs = "enum SendErr where T { Failed(T), } ";
+    let handler = "fn run(x:!SendErr<u8> u8) -> u8 { x! { SendErr<u8>.Failed(v) => v, } }";
+    let body = expr_tests.program(std.fmt.format("{}{}", defs, handler).as_str(), code.ref).unwrap();
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.error_elim));
+    let bad = "fn run(x:!SendErr<u8> u8) -> u8 { x! { SendErr<bool>.Failed(_) => 0, } }";
+    std
+        .panic
+        .assert(
+            expr_tests.program(std.fmt.format("{}{}", defs, bad).as_str(), code.ref)
+                matches error ElabErr.InvalidPattern,
+        );
 }

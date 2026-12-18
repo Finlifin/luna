@@ -82,7 +82,7 @@ impl Clauses {
 }
 
 impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
-    fn local_type(*self, id: HirNodeId) -> !ElabErr TypeRef {
+    fn local_type(*self, id: HirNodeId, .pattern_owner: bool = false) -> !ElabErr TypeRef {
         let slots = self.unit.*.slots.as_slice();
         let body = self.unit.*.body.body;
         var scope = RuntimeScope {
@@ -106,6 +106,7 @@ impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
 
         var binder = sigs.Binder.open(fc, self.input.*, self.source_owner())!;
         binder.runtime_scope = scope.ref;
+        binder.pattern_owner = pattern_owner;
         binder.evidence = self.unit.*;
 
         let args = self.field_arguments()!;

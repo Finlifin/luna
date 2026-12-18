@@ -206,6 +206,7 @@ struct Binder {
     depth: u32,
     failure: ?*?TypeFailure = null,
     trait_subject: ?TermId = null,
+    pattern_owner: bool = false,
     frames: u32 = 0u32,
     params: Vec<CallableParam>,
     alias_args: ?Slice<TypeRef> = null,

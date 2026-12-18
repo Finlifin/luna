@@ -299,10 +299,11 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
     fn error_pattern(
         *self,
         n: HirNode,
-        subject: TypeRef,
+        input_type: TypeRef,
         success: bool,
         domains: *Vec<VariantDomain>,
     ) -> !ElabErr PatId {
+        let subject = self.value_operand(input_type).ok_or(ElabErr.InvalidType)!;
         return error ElabErr.InvalidPattern while fc.pool.tag_of(subject.core)
             != RawTermTag.error_qualified;
         let child = self.child(n, 0usize)!;
@@ -318,14 +319,14 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                 .push_pattern(RawPatOp.error_result, pack2(inner.raw_u32(), u32.MAX), .span = n.span);
         }
 
-        let head = self.error_head(child)!;
+        let head = self.error_head(child, subject)!;
         let .pattern(payload) = self.node(child).element else { return error ElabErr.InvalidPattern; }
         let any = self.input.hir.*.pat_tag(payload) == .wild;
         var alternatives = Vec<PatId>.new();
 
         for i in 2usize..fc.pool.extra_slice(subject.core).len_usize() {
             let label = self.signature_term(subject.core, i)!;
-            continue while head.is_some() and self.nominal(label) != head;
+            continue while head.is_some() and head != label;
 
             -- A named binding has one static payload type. A wildcard can
             -- cover multiple unrelated error types without binding them.
@@ -967,7 +968,8 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         out: TypeRef,
         warn: bool,
     ) -> !ElabErr ExprId {
-        let t = self.value_type(value);
+        let actual = self.value_type(value);
+        let t = self.value_operand(actual).ok_or(ElabErr.InvalidType)!;
         var errors = Vec<TermId>.new();
         if fc.pool.tag_of(t.core) == RawTermTag.error_qualified {
             for i in 2usize..fc.pool.extra_slice(t.core).len_usize() {
@@ -979,7 +981,7 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
             .unit
             .*
             .body
-            .compile_match(t, arms, .domains = domains, .errors = errors.as_slice())! {
+            .compile_match(actual, arms, .domains = domains, .errors = errors.as_slice())! {
             _ => return error ElabErr.InvalidPattern,
         }
 
