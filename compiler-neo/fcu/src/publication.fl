@@ -45,7 +45,12 @@ fn relocate(s: FnVerificationSummary, cursor: *u32) -> ?FnVerificationSummary {
 
 fn commit_discard_body(cols: *decl_columns.DeclColumns, id: DeclId) -> bool
 where
-    outcomes modify(cols) and read(.heap, .external) and write(.heap, .external) and kill(cols.bodies.buffer(), .heap, .external) and system(),
+    outcomes
+        modify(cols)
+            and read(.heap, .external)
+            and write(.heap, .external)
+            and kill(cols.bodies.buffer(), .heap, .external)
+            and system(),
 {
     let i? = cols.local_index(id) else { return false; }
     let slot? = cols.body_indices.get(i).unwrap() else { return false; }
@@ -70,7 +75,9 @@ where
 {
     let i? = cols.local_index(id) else { return false; }
     return false while cols.contracts.get(i).unwrap().is_some() or words.len() > u32.MAX.as(usize);
-    let span? = ExtraSlice.new(cols.contract_extra.len().as(u32), words.len().as(u32)) else { return false; }
+    let span? = ExtraSlice.new(cols.contract_extra.len().as(u32), words.len().as(u32)) else {
+        return false;
+    }
     cols.contract_extra.extend_from_slice(words);
     cols.contracts[i].* = span;
     true
@@ -108,7 +115,12 @@ where
 impl:verified_products DenseDeclTable {
     pub fn discard_body(*self, id: DeclId) -> bool
     where
-        outcomes modify(self) and read(.heap, .external) and write(.heap, .external) and kill(self.storage, .heap, .external) and system(),
+        outcomes
+            modify(self)
+                and read(.heap, .external)
+                and write(.heap, .external)
+                and kill(self.storage, .heap, .external)
+                and system(),
     {
         let guard = self.storage.write();
         commit_discard_body(guard.as_ptr(), id)
@@ -116,7 +128,12 @@ impl:verified_products DenseDeclTable {
 
     pub fn set_contract(*self, id: DeclId, words: Slice<u32>) -> bool
     where
-        outcomes modify(self) and read(words, .heap, .external) and write(.heap, .external) and kill(self.storage, .heap, .external) and system(),
+        outcomes
+            modify(self)
+                and read(words, .heap, .external)
+                and write(.heap, .external)
+                and kill(self.storage, .heap, .external)
+                and system(),
     {
         let guard = self.storage.write();
         commit_set_contract(guard.as_ptr(), id, words)
@@ -128,13 +145,19 @@ impl:verified_products DenseDeclTable {
         let i = cols.local_index(id)?;
         let span = cols.contracts.get(i).unwrap()?;
         var result = Vec<u32>.new();
-        result.extend_from_slice(cols.contract_extra.as_slice().slice(span.start_usize(), span.end_usize())?);
+        result
+            .extend_from_slice(cols.contract_extra.as_slice().slice(span.start_usize(), span.end_usize())?);
         result
     }
 
     pub fn publish_verified(*self, pool: *SemanticPool<>, records: Slice<VerificationRecord>) -> bool
     where
-        outcomes modify(self) and read(records, .heap, .external) and write(.heap, .external) and kill(self.storage, .heap, .external) and system(),
+        outcomes
+            modify(self)
+                and read(records, .heap, .external)
+                and write(.heap, .external)
+                and kill(self.storage, .heap, .external)
+                and system(),
     {
         var seen = std.collections.HashSet<DeclId>.new();
         for i in 0usize..records.len() {
@@ -157,29 +180,44 @@ impl:verified_queries Fcu<.A = A, .allocator = alloc> where A :- Allocator, quot
     -- before admitting any jobs. Unaffected signatures remain available.
     pub fn refresh_source(*self, id: DeclId, next: decl_table.DeclSource) -> bool
     where
-        outcomes modify(self) and read(.heap, .external) and write(.heap, .external) and kill(self.decls.storage, .heap, .external) and system(),
+        outcomes
+            modify(self)
+                and read(.heap, .external)
+                and write(.heap, .external)
+                and kill(self.decls.storage, .heap, .external)
+                and system(),
     {
         let guard = self.decls.storage.write();
         let cols = guard.as_ptr();
         let i? = cols.local_index(id) else { return false; }
         let old? = cols.source(id) else { return false; }
-        return false while old.file != next.file or old.owner.decl_id != next.owner.decl_id or old.owner.item_tag != next.owner.item_tag;
+        return false while old.file != next.file
+            or old.owner.decl_id != next.owner.decl_id
+            or old.owner.item_tag != next.owner.item_tag;
         let header = old.owner.header_hash != next.owner.header_hash;
         return false while header and next.owner.item_tag != .fn_def;
         cols.sources[i].* = next;
+
         if header {
             if self.units.lookup(anal_unit.AnalUnit.of(.decl_sig, id.raw_u32())) is slot? do {
                 return false while not slot.reset();
             }
+
             cols.signatures[i].* = null;
         }
-        return true while not (next.owner.item_tag matches .fn_def or .fn_decl or .test_def or .case_def or .predicate_def);
-        let units = [anal_unit.AnalUnit.of(.fn_body, id.raw_u32()), anal_unit.AnalUnit.of(.fn_verify, id.raw_u32())];
+        return true while not (next.owner.item_tag
+            matches .fn_def or .fn_decl or .test_def or .case_def or .predicate_def);
+        let units =
+            [
+                anal_unit.AnalUnit.of(.fn_body, id.raw_u32()),
+                anal_unit.AnalUnit.of(.fn_verify, id.raw_u32()),
+            ];
         for unit in units {
             if self.units.lookup(unit) is slot? do {
                 return false while not slot.reset();
             }
         }
+
         cols.contracts[i].* = null;
         cols.summaries[i].* = null;
         cols.body_indices.get(i).unwrap().is_none() or commit_discard_body(cols, id)

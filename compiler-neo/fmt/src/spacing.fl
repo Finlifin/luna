@@ -40,9 +40,19 @@ derive Clone, Copy for Edge;
 impl Edge {
     pure fn binds_left(self) -> bool {
         self.token match {
-            .punct_rbracket or .punct_rparen or .punct_semi or .punct_comma or .punct_colon or .punct_gt => true,
+            .punct_rbracket
+            or .punct_rparen
+            or .punct_semi
+            or .punct_comma
+            or .punct_colon
+            or .punct_gt => true,
             .interp_start or .interp_end or .interp_ident or .lit_str_end or .lit_str_part => true,
-            .punct_bang or .punct_hash or .punct_question or .punct_quote or .punct_dot or .punct_lt => not self.prefix,
+            .punct_bang
+            or .punct_hash
+            or .punct_question
+            or .punct_quote
+            or .punct_dot
+            or .punct_lt => not self.prefix,
             _ => false,
         }
     }
@@ -83,7 +93,8 @@ impl Edge {
             l == TokenKind.punct_lbrace and r == TokenKind.punct_rbrace => .tight,
             r == TokenKind.punct_lparen or r == TokenKind.punct_lbracket => self.before_delimiter(next),
             joined and self.has_suffix() and r == TokenKind.ident => .tight,
-            l == TokenKind.punct_pipe or r == TokenKind.punct_pipe => if joined { Gap.tight } else { Gap.space },
+            l == TokenKind.punct_pipe
+                or r == TokenKind.punct_pipe => if joined { Gap.tight } else { Gap.space },
             else => .space,
         }
     }

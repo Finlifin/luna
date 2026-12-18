@@ -43,7 +43,9 @@ fn target(body: *BodyIr<>, id: ExprId) -> !MonoErr ?Target {
             }
             t
         },
-        .call(.method { member, iface: _, subject: _, interface_arguments: _, method_arguments: _ }) => Target { decl: member },
+        .call(
+            .method { member, iface: _, subject: _, interface_arguments: _, method_arguments: _ },
+        ) => Target { decl: member },
         .invalid or .other(_) => error MonoErr.InvalidArgument,
         _ => null,
     }
@@ -64,7 +66,11 @@ fn local_origin(body: *BodyIr<>, local: luna_body_ir.LocalIdx) -> !MonoErr Runti
     let params = body.env_params_slice();
     for j in 0usize..params.len() {
         continue while params[j].local.* != local;
-        return RuntimeAtom { kind: .rigid_param, payload_a: body.owner.*.raw_u32(), payload_b: params[j].hole_index.*.as(u32) }
+        return RuntimeAtom {
+            kind: .rigid_param,
+            payload_a: body.owner.*.raw_u32(),
+            payload_b: params[j].hole_index.*.as(u32),
+        }
     }
     error MonoErr.DanglingEnvironment
 }
@@ -72,11 +78,19 @@ fn local_origin(body: *BodyIr<>, local: luna_body_ir.LocalIdx) -> !MonoErr Runti
 -- Raw environment arguments are evaluated in caller scope. A frozen
 -- instance also contains global identities, which need no delivery value.
 -- Require both records to agree before projecting through the caller.
-fn actual_env(pool: *SemanticPool<>, body: *BodyIr<>, site: ExprId, env: ExtraSlice, frozen: RuntimeEnvId) -> !MonoErr RuntimeEnvId {
-    return error MonoErr.DanglingEnvironment while not pool.has_env(frozen) or env.end_usize() > body.extra_slice().len();
+fn actual_env(
+    pool: *SemanticPool<>,
+    body: *BodyIr<>,
+    site: ExprId,
+    env: ExtraSlice,
+    frozen: RuntimeEnvId,
+) -> !MonoErr RuntimeEnvId {
+    return error MonoErr.DanglingEnvironment while not pool.has_env(frozen)
+        or env.end_usize() > body.extra_slice().len();
     var atoms = Vec<RuntimeAtom>.new();
     var cursor = env.start_usize();
     let count = if frozen.is_empty() { env.len_usize() } else { pool.env_len(frozen) }
+
     for i in 0usize..count {
         let expected = pool.env_atom(frozen, i);
         if expected is atom? do {
@@ -85,10 +99,12 @@ fn actual_env(pool: *SemanticPool<>, body: *BodyIr<>, site: ExprId, env: ExtraSl
                 continue;
             }
         }
+
         return error MonoErr.DanglingEnvironment while cursor >= env.end_usize();
         let id = ExprId.new(body.extra_slice()[cursor].*).ok_or(MonoErr.DanglingEnvironment)!;
         cursor += 1usize;
-        return error MonoErr.DanglingEnvironment while id.index() >= site.index() or body.ty_of(id).is_none();
+        return error MonoErr.DanglingEnvironment while id.index() >= site.index()
+            or body.ty_of(id).is_none();
         let view = BodyExprView<.body = body> { id: id }
         let actual = view match {
             .local_read(local) => local_origin(body, local)!,
@@ -99,16 +115,19 @@ fn actual_env(pool: *SemanticPool<>, body: *BodyIr<>, site: ExprId, env: ExtraSl
                 return error MonoErr.DanglingEnvironment while mut.kind != .local_slot;
                 RuntimeAtom { kind: .local_slot, payload_a: local.raw_u32(), payload_b: 1u32 }
             },
+
             .aggregate(.field { value, index, ... }) => {
                 let base = BodyExprView<.body = body> { id: value }
                 let .local_read(local) = base else { return error MonoErr.DanglingEnvironment; }
                 RuntimeAtom { kind: .field_proj, payload_a: local.raw_u32(), payload_b: index }
             },
+
             _ => return error MonoErr.DanglingEnvironment,
         }
         return error MonoErr.DanglingEnvironment while expected.is_some() and expected != actual;
         atoms.push(actual);
     }
+
     return error MonoErr.DanglingEnvironment while cursor != env.end_usize();
     pool.intern_env(atoms.as_slice())
 }
@@ -123,16 +142,21 @@ fn call(pool: *SemanticPool<>, body: *BodyIr<>, id: ExprId) -> !MonoErr ?Target 
             candidate.runtime = actual_env(pool, body, id, environments, candidate.runtime)!;
             candidate
         },
+
         .call(.planned { decl, has_plan: _, arguments: _ }) => Target { decl: decl },
         .call_witness(w) => {
             let r = body.witness_of(w.witness).ok_or(MonoErr.InvalidWitness)!;
             return null while w.arguments.is_empty();
-            let first = ExprId.new(body.extra_slice()[w.arguments.start_usize()].*).ok_or(MonoErr.InvalidWitness)!;
+
+            let first =
+                ExprId.new(body.extra_slice()[w.arguments.start_usize()].*).ok_or(MonoErr.InvalidWitness)!;
             let t? = target(body, first)! else { return null; }
             var candidate = from_witness(body, t.decl, r)!;
+
             if not w.runtime.is_empty() or not w.environments.is_empty() {
                 candidate.runtime = actual_env(pool, body, id, w.environments, w.runtime)!;
             }
+
             candidate
         },
         .invalid or .other(_) => error MonoErr.InvalidArgument,
@@ -154,7 +178,13 @@ fn rename(env: RuntimeEnvId, parent: Instance) -> !MonoErr RuntimeEnvId where qu
 }
 
 impl:expansion MonoQueue<fc> where quote fc: *Fcu {
-    fn add_call(*self, parent: Instance, body: *BodyIr<>, t: *Target, out: *Vec<PhysicalCodegenKey>) -> !MonoErr void {
+    fn add_call(
+        *self,
+        parent: Instance,
+        body: *BodyIr<>,
+        t: *Target,
+        out: *Vec<PhysicalCodegenKey>,
+    ) -> !MonoErr void {
         let types = self.arguments(parent.key).ok_or(MonoErr.InvalidArgument)!;
         var args = Vec<TypeRef>.new();
         for j in 0usize..t.args.len() {
@@ -176,7 +206,13 @@ impl:expansion MonoQueue<fc> where quote fc: *Fcu {
     -- Raw generic heads can be superseded during elaboration. Schedule
     -- only the function values actually emitted, after lowering releases
     -- its borrows of the queue's argument and runtime carrier storage.
-    pub fn discover_references(*self, parent: Instance, body: *BodyIr<>, ir: *unit.IirUnit<>, edges: *Discovered) -> !MonoErr void
+    pub fn discover_references(
+        *self,
+        parent: Instance,
+        body: *BodyIr<>,
+        ir: *unit.IirUnit<>,
+        edges: *Discovered,
+    ) -> !MonoErr void
     where
         outcomes
             modify(self, ir)
@@ -204,7 +240,13 @@ impl:expansion MonoQueue<fc> where quote fc: *Fcu {
             modify(self, unit)
                 and read(body, .heap, .external)
                 and write(.heap, .external)
-                and kill(self.storage(), unit.callees.buffer(), unit.callee_sites.buffer(), .heap, .external)
+                and kill(
+                    self.storage(),
+                    unit.callees.buffer(),
+                    unit.callee_sites.buffer(),
+                    .heap,
+                    .external,
+                )
                 and system(),
     {
         for i in 0usize..unit.instance_drops.len() {
@@ -212,8 +254,15 @@ impl:expansion MonoQueue<fc> where quote fc: *Fcu {
             let guard = fc.decls.body(edge.method).ok_or(MonoErr.MissingBody)!;
             let child = guard.view();
             let args = unit.drop_types.as_slice();
-            let types = args.slice(edge.type_args.start_usize(), edge.type_args.end_usize()).ok_or(MonoErr.InvalidArgument)!;
-            let env = if child.env_params_slice().is_empty() { RuntimeEnvId.EMPTY } else { edge.subject.env }
+            let types =
+                args
+                    .slice(edge.type_args.start_usize(), edge.type_args.end_usize())
+                    .ok_or(MonoErr.InvalidArgument)!;
+            let env = if child.env_params_slice().is_empty() {
+                RuntimeEnvId.EMPTY
+            } else {
+                edge.subject.env
+            }
             let instance = self.enqueue(child, types, env, .caller = body)!;
             unit.bind_callee(edge.instruction.ok_or(MonoErr.InvalidWitness)!, instance.physical);
         }
@@ -222,19 +271,26 @@ impl:expansion MonoQueue<fc> where quote fc: *Fcu {
     pub fn discover(*self, parent: Instance, body: *BodyIr<>, cert: *Certificate) -> !MonoErr Discovered
     where
         outcomes
-            modify(self) and read(body, cert, .heap, .external) and write(.heap, .external) and kill(self.storage(), .heap, .external) and system(),
+            modify(self)
+                and read(body, cert, .heap, .external)
+                and write(.heap, .external)
+                and kill(self.storage(), .heap, .external)
+                and system(),
     {
         return error MonoErr.InvalidArgument while parent.key.decl != body.owner.*;
         var out = Discovered { keys: Vec<PhysicalCodegenKey>.new(), indices: Vec<u32>.new() }
         for i in 0usize..body.expr_count() {
             let before = out.keys.len();
+
             if call(fc.pool, body, ExprId.new(i.as(u32)).unwrap())! is target? do {
                 self.add_call(parent, body, target.ref, out.ref.keys)!;
             }
+
             out.record(before);
         }
         let words = cert.summary.*.words(cert.words.as_slice(), 3usize).ok_or(MonoErr.InvalidWitness)!;
         let count = luna_verify.cleanup_count(words).ok_or(MonoErr.InvalidWitness)!;
+
         for i in 0usize..count {
             out.indices.push(u32.MAX);
             let site = cleanup_site(words, i).ok_or(MonoErr.InvalidWitness)!;
@@ -245,9 +301,11 @@ impl:expansion MonoQueue<fc> where quote fc: *Fcu {
             } else {
                 continue;
             }
+
             let t = from_witness(body, d, w)!;
             let before = out.keys.len();
             self.add_call(parent, body, t.ref, out.ref.keys)!;
+
             if out.keys.len() > before {
                 out.indices.set(body.expr_count() + i, before.as(u32));
             }

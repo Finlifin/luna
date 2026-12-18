@@ -179,7 +179,10 @@ impl FnVerificationSummary {
     }
 
     fn attributes(self) -> u32 {
-        self.safety.as(u32) + self.purity.as(u32) * 256u32 + self.memory_effect.as(u32) * 65536u32 + self.contract_boundary.as(u32) * 16777216u32
+        self.safety.as(u32)
+            + self.purity.as(u32) * 256u32
+            + self.memory_effect.as(u32) * 65536u32
+            + self.contract_boundary.as(u32) * 16777216u32
     }
 
     -- Fingerprint semantic row contents and the seven delimited payloads.
@@ -189,7 +192,8 @@ impl FnVerificationSummary {
         pool: *SemanticPool<.A = A, .allocator = alloc>,
         extra: Slice<u32>,
     ) -> !SummaryErr Self where A :- Allocator, quote alloc: lift *A {
-        return error SummaryErr.InvalidRow while not pool.contains(self.error_row.term()) or not pool.contains(self.effect_row.term());
+        return error SummaryErr.InvalidRow while not pool.contains(self.error_row.term())
+            or not pool.contains(self.effect_row.term());
         return error SummaryErr.InvalidRow while pool.tag_of(self.error_row.term()) != RawTermTag.ERROR_ROW
             or pool.tag_of(self.effect_row.term()) != RawTermTag.EFFECT_ROW;
         var hash = Blake3Hasher.new();

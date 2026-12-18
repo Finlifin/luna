@@ -22,6 +22,7 @@ use std.prelude.*;
 use std.sync.Mutex;
 
 const EMPTY_SLOT: u32 = u32.MAX;
+
 const INITIAL_BUCKETS: usize = 64usize;
 
 pub fn str_as_bytes(text: str) -> &text Slice<u8> {
@@ -130,7 +131,9 @@ where
 
     fn entry_matches(*self, sym_idx: u32, needle: Slice<u8>) -> bool {
         if sym_idx.as(usize) >= self.entries.len() {
-            let text? = self.generated.get_ref(sym_idx.as(usize) - self.entries.len()) else { return false; }
+            let text? = self.generated.get_ref(sym_idx.as(usize) - self.entries.len()) else {
+                return false;
+            }
             let bytes = str_as_bytes(text.as_str());
             return false while bytes.len() != needle.len();
             for i in 0usize..needle.len() {
@@ -174,18 +177,26 @@ where
         for _ in 0usize..new_cap {
             next.try_push(EMPTY_SLOT)!;
         }
+
         let n = self.count();
         for i in 0usize..n {
             let id? = SymId.new(i.as(u32)) else { continue; }
-            let s = if i < self.entries.len() { self.get(id).unwrap() } else { self.generated.get_ref(i - self.entries.len()).unwrap().as_str() }
+            let s = if i < self.entries.len() {
+                self.get(id).unwrap()
+            } else {
+                self.generated.get_ref(i - self.entries.len()).unwrap().as_str()
+            }
+
             let h = stable_hash64_str(s);
             var pos = h.as(usize) % new_cap;
             while true {
                 let cur? = next.get(pos) else { break; }
+
                 if cur == EMPTY_SLOT {
                     next.set(pos, i.as(u32));
                     break;
                 }
+
                 pos = (pos + 1usize) % new_cap;
             }
         }
@@ -256,9 +267,11 @@ where
         if self.find(text) is existing? do {
             return existing;
         }
+
         if (self.entries.len() + 1usize) * 10usize >= self.buckets.len() * 6usize {
             self.try_grow_buckets()!;
         }
+
         let next_idx = self.entries.len();
         return error BaseErr.SymbolTableOverflow while next_idx >= u32.MAX.as(usize);
         let raw = str_as_bytes(text);
@@ -269,15 +282,19 @@ where
         let sym? = SymId.new(next_idx.as(u32)) else { return error BaseErr.SymbolTableOverflow; }
         let prev_byte_len = self.bytes.len();
         self.bytes.try_reserve(raw.len())!;
+
         for i in 0usize..raw.len() {
             self.bytes.try_push(raw[i].*)!;
         }
+
         self.entries.try_push(SymEntry { offset: prev_byte_len.as(u32), len: raw.len().as(u32) })! {
             _ as e => {
                 self.bytes.truncate(prev_byte_len);
+
                 return error e;
             },
         }
+
         self.add_slot(sym, text);
         sym
     }

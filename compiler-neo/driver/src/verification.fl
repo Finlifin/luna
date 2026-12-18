@@ -17,7 +17,8 @@ fn register(pt: *PerThread<fc>, input: UnitInput, id: DeclId) -> !DriverErr void
     let h = input.hir;
     for i in 0usize..h.node(owner.node).unwrap().children.len_usize() {
         let child = h.child(owner.node, i).unwrap();
-        continue while not (h.node(child).unwrap().element matches .clause(.outcomes_clause) or .clause(.requires_clause));
+        continue while not (h.node(child).unwrap().element
+            matches .clause(.outcomes_clause) or .clause(.requires_clause));
         var unit = UnitElab<>.new(id);
         var reported = false;
         let checked = luna_elab.elaborate_contract(pt, input, unit.ref)# {
@@ -25,27 +26,34 @@ fn register(pt: *PerThread<fc>, input: UnitInput, id: DeclId) -> !DriverErr void
                 if d.severity == .error_sev {
                     reported = true;
                 }
+
                 fc.report(d);
             },
         }
+
         checked! {
             err => {
                 if not reported {
                     fc.report(err.diagnostic(input.span(child)));
                 }
+
                 return error DriverErr.CompilationFailed;
             },
         }
+
         var diagnostics = Vec<luna_base.CompilerDiag<>>.new();
         let encoded = luna_verify.checked_public_contract<fc>(unit.ref.body.body)# {
             emit_diag(d) => frontend.record(diagnostics.ref, d),
         }
+
         while diagnostics.pop() is d? do {
             fc.report(d);
         }
+
         let words = encoded! {
             _ => return error DriverErr.CompilationFailed,
         }
+
         return error DriverErr.CompilationFailed while not fc.decls.set_contract(id, words.as_slice());
         break;
     }
@@ -65,18 +73,23 @@ fn certify(
         let _ = providers.ensure_fn_body(pt, inputs[job.source.*].*, id)!;
         guards.push(fc.decls.body(id).ok_or(QueryErr.Failed)!);
     }
+
     var bodies = Vec<*BodyIr<>>.new();
     for i in 0usize..guards.len() {
         bodies.push(guards[i].view());
     }
+
     var overlay = luna_elab.protocol_overlay<fc>(inputs[batch[0usize].source.*].*);
     if private_group {
         let checked = luna_verify.verify_group(pt, bodies.as_slice(), overlay.ref)#;
+
         return checked! {
             _ => return error QueryErr.Failed,
         }
     }
-    let checked = luna_verify.verify_fn_unit(pt, batch[0usize].decl.*, bodies.get(0usize).unwrap(), overlay.ref)#;
+
+    let checked =
+        luna_verify.verify_fn_unit(pt, batch[0usize].decl.*, bodies.get(0usize).unwrap(), overlay.ref)#;
     var outputs = Vec<VerifyOutput<>>.new();
     outputs
         .push(
@@ -87,7 +100,12 @@ fn certify(
     outputs
 }
 
-fn provide(pt: *PerThread<fc>, inputs: Slice<UnitInput>, batch: Slice<Pending>, private_group: bool) -> !QueryErr UnitResult where quote fc: *Fcu {
+fn provide(
+    pt: *PerThread<fc>,
+    inputs: Slice<UnitInput>,
+    batch: Slice<Pending>,
+    private_group: bool,
+) -> !QueryErr UnitResult where quote fc: *Fcu {
     let candidate = certify(pt, inputs, batch, private_group)# {
         emit_diag(d) => fc.report(d),
     }
@@ -95,7 +113,14 @@ fn provide(pt: *PerThread<fc>, inputs: Slice<UnitInput>, batch: Slice<Pending>, 
     var records = Vec<VerificationRecord>.new();
     for i in 0usize..results.len() {
         let result = results.get_ref(i).unwrap();
-        records.push(VerificationRecord { decl: batch[i].decl.*, summary: result.summary.*, words: result.extra_words.as_slice() });
+        records
+            .push(
+                VerificationRecord {
+                    decl: batch[i].decl.*,
+                    summary: result.summary.*,
+                    words: result.extra_words.as_slice(),
+                },
+            );
     }
     return error QueryErr.Failed while not fc.decls.publish_verified(fc.pool, records.as_slice());
     UnitResult { handle: batch[0usize].decl.*.raw_u32(), digest: results[0usize].summary.summary_hash.* }
@@ -113,6 +138,7 @@ fn publish(
     let _ = pt.ensure_unit(leader, |worker, key| provide(worker, inputs, batch, private_group))! {
         _ => return error DriverErr.CompilationFailed,
     }
+
     for i in 1usize..batch.len() {
         let id = batch[i].decl.*;
         let _ = pt
@@ -128,6 +154,7 @@ fn publish(
             _ => return error DriverErr.CompilationFailed,
         }
     }
+
     if discard {
         for i in 0usize..batch.len() {
             let id = batch[i].decl.*;
@@ -141,10 +168,14 @@ test independent_contract_failures_retain_their_declaration_spans {
     let path = std.fmt.format("/tmp/contract-failures-{}.fl", std.process.id());
     let req = requests.SemanticRequest { path: path.as_str() }
     var compiler = engine.DriverEngine<>.new(requests.SessionOptions.default_options());
-    let source = "fn a(p:*u32) where outcomes connect(p'cell,.external) {}\nfn b(p:*u32) where outcomes connect(p'cell,.external) {}";
+    let source =
+        "fn a(p:*u32) where outcomes connect(p'cell,.external) {}\n"
+        "fn b(p:*u32) where outcomes connect(p'cell,.external) {}";
     compiler.set_overlay(req.path, source).unwrap();
     let failed = compiler.execute_semantic(.check_cmd, req).unwrap();
     std.panic.assert_eq(failed.exit_code, 1i32);
     std.panic.assert_eq(failed.diagnostics.len(), 2usize);
-    std.panic.assert(failed.diagnostics[0usize].primary.start.* < failed.diagnostics[1usize].primary.start.*);
+    std
+        .panic
+        .assert(failed.diagnostics[0usize].primary.start.* < failed.diagnostics[1usize].primary.start.*);
 }

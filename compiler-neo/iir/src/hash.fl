@@ -51,19 +51,24 @@ fn role(op: RawIirOp, words: Slice<u32>, j: usize) -> Role {
         op == RawIirOp.CALL_DIRECT or op == RawIirOp.CALL_INDIRECT => {
             let base = (op == RawIirOp.CALL_DIRECT).select(1usize, 0usize);
             return .plain while words.len() < base + 3usize;
+
             let head = base + 3usize + words[base].*.as(usize) + words[base + 2usize].*.as(usize);
             return .plain while head >= words.len() or j <= head;
             let end = head + 1usize + words[head].*.as(usize) * 2usize;
             return .env while j == end;
             return .plain while j > end;
+
             if (j - head) % 2usize == 1usize { .term } else { .env }
         },
         op == RawIirOp.DYN_CAST and j >= 6usize => {
             let end = 6usize + words[5usize].*.as(usize) * 2usize;
             return .term while j >= end;
+
             if j % 2usize == 0usize { .term } else { .env }
         },
-        op == RawIirOp.BIT_ASSIGN or op == RawIirOp.BIT_UPDATE or op == RawIirOp.DYN_CAST => term_pair(1usize, j),
+        op == RawIirOp.BIT_ASSIGN
+            or op == RawIirOp.BIT_UPDATE
+            or op == RawIirOp.DYN_CAST => term_pair(1usize, j),
         op == RawIirOp.EFFECT_COMPUTATION and j % 2usize == 1usize and words[j].* != 0u32 => .term,
         op == RawIirOp.EFFECT_REQUEST and j == 3usize and words[j].* != 0u32 => .term,
         op == RawIirOp.EFFECT_REQUEST => term_pair(4usize, j),
@@ -72,22 +77,27 @@ fn role(op: RawIirOp, words: Slice<u32>, j: usize) -> Role {
             return .plain while j < start;
             term_pair(1usize, (j - start) % 4usize)
         },
+
         op == RawIirOp.EFFECT_HANDLE and words.len() >= 2usize => {
             var at = 2usize;
             for _ in 0usize..words[0usize].*.as(usize) {
                 break while at + 7usize > words.len();
+
                 let next = at + 7usize + 3usize * words[at + 6usize].*.as(usize);
                 return .term while j == at + 1usize and words[j].* != 0u32;
                 return term_pair(at + 4usize, j) while j < next;
                 at = next;
             }
+
             return .term while j >= at and (j - at) % 2usize == 1usize and words[j].* != 0u32;
             .plain
         },
+
         op == RawIirOp.ERROR_ELIM and words.len() >= 4usize => {
             var at = 4usize;
             for _ in 0usize..words[3usize].*.as(usize) {
                 break while at + 3usize > words.len();
+
                 let next = at + 3usize + words[at + 2usize].*.as(usize);
                 return term_pair(at, j) while j < next;
                 at = next;
@@ -137,6 +147,7 @@ impl:hashes IirUnit<.A = A, .allocator = alloc> where A :- Allocator, quote allo
         var hash = Blake3Hasher.new();
         hash.write_str("luna.iir.abi.v2");
         dependency(hash.ref, self.physical_key.*);
+
         let link = self.link_attrs.*;
         hash.write_str(link.call_conv'tag_name);
         hash.write_u32(link.is_variadic.select(1u32, 0u32));
@@ -144,6 +155,7 @@ impl:hashes IirUnit<.A = A, .allocator = alloc> where A :- Allocator, quote allo
         ty(hash.ref, pool, self.error_row.*.term(), self.error_row_env.*);
         ty(hash.ref, pool, self.effect_row.*.term(), self.effect_row_env.*);
         hash.write_u64(self.params.len().as(u64));
+
         for i in 0usize..self.params.len() {
             let p = self.params.get(i).unwrap();
             ty(hash.ref, pool, p.ty.term(), p.env);
@@ -151,6 +163,7 @@ impl:hashes IirUnit<.A = A, .allocator = alloc> where A :- Allocator, quote allo
             hash.write_u32(if p.local is slot? do { slot.raw_u32() } else { u32.MAX });
             hash.write_u32(p.by_move.select(1u32, 0u32));
         }
+
         hash.write_u64(self.env_params.len().as(u64));
         for i in 0usize..self.env_params.len() {
             let p = self.env_params.get(i).unwrap();
@@ -163,6 +176,7 @@ impl:hashes IirUnit<.A = A, .allocator = alloc> where A :- Allocator, quote allo
         h.write_str("luna.iir.unit.v2");
         let abi = self.abi_sig_hash.*.bytes;
         h.write_bytes(abi.as_slice());
+
         let summary = self.verified_hash.*.bytes;
         h.write_bytes(summary.as_slice());
         h.write_u32(self.owner_pkg.*.raw_u16().as(u32));
@@ -176,58 +190,70 @@ impl:hashes IirUnit<.A = A, .allocator = alloc> where A :- Allocator, quote allo
         h.write_u32(link.is_weak.select(1u32, 0u32));
         h.write_u32(if self.root.* is root? do { root.raw_u32() } else { u32.MAX });
         h.write_u64(self.locals.len().as(u64));
+
         for i in 0usize..self.locals.len() {
             let local = self.locals.get(i).unwrap();
             ty(h.ref, pool, local.core, local.env);
         }
+
         h.write_u64(self.instance_drops.len().as(u64));
         for i in 0usize..self.instance_drops.len() {
             let task = self.instance_drops.get(i).unwrap();
             h.write_u32(task.method.raw_u32());
             ty(h.ref, pool, task.subject.core, task.subject.env);
             h.write_u32(task.type_args.len);
+
             for j in task.type_args.start_usize()..task.type_args.end_usize() {
                 let arg = self.drop_types.get(j).unwrap();
                 ty(h.ref, pool, arg.core, arg.env);
             }
         }
+
         h.write_u64(self.c_barriers.len().as(u64));
         for i in 0usize..self.c_barriers.len() {
             h.write_u32(self.c_barriers.get(i).unwrap().raw_u32());
         }
+
         h.write_u64(self.deliveries.len().as(u64));
         for i in 0usize..self.deliveries.len() {
             let item = self.deliveries.get(i).unwrap();
             h.write_u32(item.target_hole.as(u32));
             h.write_str(item.source'tag_name);
+
             let source = item.source match {
                 .omitted_default_global => 0u32,
                 .from_local_addr(x) or .from_local_value(x) => x,
                 .from_env_param(x) => x.as(u32),
                 .from_global_static(x) => x.raw_u32(),
             }
+
             h.write_u32(source);
         }
         h.write_u64(self.inst_count().as(u64));
+
         for i in 0usize..self.inst_count() {
             let id = IirInstId.new(i.as(u32)).unwrap();
             let op = self.op_of(id).unwrap();
             h.write_u32(op.raw.as(u32));
             ty(h.ref, pool, self.ty_of(id).unwrap().term(), self.env_of(id).unwrap());
+
             let span = self.span_of(id).unwrap();
             h.write_u32(span.rel_start);
             h.write_u32(span.rel_len);
+
             if self.operands(id) is packet? do {
                 h.write_u64(packet.inputs.len().as(u64));
                 for j in 0usize..packet.inputs.len() {
                     h.write_u32(self.input(packet.inputs, j).unwrap().raw_u32());
                 }
+
                 h.write_u32(packet.aux.len);
                 for j in 0usize..packet.aux.len_usize() {
                     h.write_u64(self.aux_value(pool, op, packet.aux, j));
                 }
             } else {
                 let data = self.raw_data_of(id).unwrap();
+
                 if op == RawIirOp.LIT_TERM {
                     h.write_u64(pool.content_hash(TermId.from_raw(data.as(u32)).unwrap()));
                 } else {
@@ -235,6 +261,7 @@ impl:hashes IirUnit<.A = A, .allocator = alloc> where A :- Allocator, quote allo
                 }
             }
         }
+
         h.write_u64(self.patterns.hot.len().as(u64));
         for i in 0usize..self.patterns.hot.len() {
             let op = self.patterns.hot.col_get(.op, i).unwrap();
@@ -245,10 +272,12 @@ impl:hashes IirUnit<.A = A, .allocator = alloc> where A :- Allocator, quote allo
             h.write_u64(if op == RawPatOp.LIT_TERM { stable_term(pool, lo) } else { lo.as(u64) });
             h.write_u64(if op == RawPatOp.ERROR_RESULT { stable_term(pool, hi) } else { hi.as(u64) });
         }
+
         h.write_u64(self.patterns.extra.len().as(u64));
         for i in 0usize..self.patterns.extra.len() {
             h.write_u32(self.patterns.extra.get(i).unwrap());
         }
+
         h.write_u64(self.callees.len().as(u64));
         for i in 0usize..self.callees.len() {
             h.write_u32(self.callee_sites.get(i).unwrap().raw_u32());

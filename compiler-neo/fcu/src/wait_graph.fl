@@ -116,12 +116,26 @@ impl WaitGraph {
     ) -> !QueryErr bool {
         let waiting = self.subscribe(units, tid, stack, target, slot, word)!;
         return false while not waiting;
-        let held = slot.ready.wait_while(self.lock.lock(), |_lock| slot.status() == .in_progress and not scheduler.has_work());
+        let held =
+            slot
+                .ready
+                .wait_while(
+                    self.lock.lock(),
+                    |_lock| slot.status() == .in_progress and not scheduler.has_work(),
+                );
         let _ = self.blocked.swap_remove(self.locate(tid).unwrap());
         slot.status() == .in_progress
     }
 
-    fn subscribe(*self, units: *UnitTable, tid: u8, stack: Slice<AnalUnit>, target: AnalUnit, slot: *UnitSlot, word: u64) -> !QueryErr bool {
+    fn subscribe(
+        *self,
+        units: *UnitTable,
+        tid: u8,
+        stack: Slice<AnalUnit>,
+        target: AnalUnit,
+        slot: *UnitSlot,
+        word: u64,
+    ) -> !QueryErr bool {
         let guard = self.lock.lock();
         return error QueryErr.InvalidUnit while self.locate(tid) matches _?;
 
@@ -166,8 +180,14 @@ impl WaitGraph {
         for i in self.emitted.*..self.cycles.len() {
             let path = self.cycles[i];
             let key = path.get(0usize).unwrap();
-            let span = DiagSpan { file: FileId.from_raw(0u32).unwrap(), start: key.id, len: 0u32, expansion: null }
-            var diag = CompilerDiag<>.new(DiagCode.new(4201u16), .error_sev, span, "cyclic analysis dependency");
+            let span = DiagSpan {
+                file: FileId.from_raw(0u32).unwrap(),
+                start: key.id,
+                len: 0u32,
+                expansion: null,
+            }
+            var diag =
+                CompilerDiag<>.new(DiagCode.new(4201u16), .error_sev, span, "cyclic analysis dependency");
             for j in 0usize..path.len() {
                 let elem = path.get(j).unwrap();
                 let note = std.fmt.format("unit {}.{}.{}", elem.kind, elem.sub, elem.id);

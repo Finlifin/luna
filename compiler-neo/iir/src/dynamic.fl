@@ -11,7 +11,8 @@ use std.prelude.*;
 
 pub fn runtime_signature(fc: *Fcu<>, id: DeclId) -> !IirVerifyErr ?TermId {
     if fc.decls.source(id) is src? do {
-        return null while not (src.owner.item_tag matches .fn_decl or .fn_def) or src.owner.modifiers.is_comptime;
+        return null while not (src.owner.item_tag matches .fn_decl or .fn_def)
+            or src.owner.modifiers.is_comptime;
     }
     let sig = fc.signature(id)! {
         _ => return error IirVerifyErr.InvalidControlTarget,

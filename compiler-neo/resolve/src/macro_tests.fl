@@ -9,7 +9,12 @@ use source_map.FileId;
 use std.prelude.*;
 
 fn site(kind: MacroCallKind, item: bool) -> MacroCallSite {
-    MacroCallSite { name: SymId.EMPTY, kind: kind, span: DiagSpan.new(FileId.from_raw(0u32).unwrap(), 0u32, 0u32), in_item_position: item }
+    MacroCallSite {
+        name: SymId.EMPTY,
+        kind: kind,
+        span: DiagSpan.new(FileId.from_raw(0u32).unwrap(), 0u32, 0u32),
+        in_item_position: item,
+    }
 }
 
 test builtin_includes_track_identity_and_containment {
@@ -32,9 +37,24 @@ test builtin_includes_track_identity_and_containment {
     std.panic.assert(not a.expansion_id.is_direct() and b.expansion_id != a.expansion_id);
     std.panic.assert(a.ref.tracked_files[0usize].ends_with(caller));
     std.panic.assert(a.ref.tracked_files[0usize].as_str() == b.ref.tracked_files[0usize].as_str());
-    std.panic.assert(session.expand(text, "\"../package.fl\"", .caller_path = caller) matches error MacroErr.IncludePathEscape);
-    std.panic.assert(session.expand(text, "\"/pkg.fl\"", .caller_path = caller) matches error MacroErr.IncludePathEscape);
-    std.panic.assert(session.expand(text, "\"missing.fl\"", .caller_path = caller) matches error MacroErr.IncludeFileMissing);
+    std
+        .panic
+        .assert(
+            session.expand(text, "\"../package.fl\"", .caller_path = caller)
+                matches error MacroErr.IncludePathEscape,
+        );
+    std
+        .panic
+        .assert(
+            session.expand(text, "\"/pkg.fl\"", .caller_path = caller)
+                matches error MacroErr.IncludePathEscape,
+        );
+    std
+        .panic
+        .assert(
+            session.expand(text, "\"missing.fl\"", .caller_path = caller)
+                matches error MacroErr.IncludeFileMissing,
+        );
     let binary = [0u8, 9u8, 127u8, 255u8];
     std.panic.assert_eq(byte_array(binary.as_slice()).as_str(), "[0u8, 9u8, 127u8, 255u8]");
     let literal = "a\n\t\r\0\\\"\$x水";
@@ -49,7 +69,12 @@ test template_capture_and_enclosure {
     let item = site(.template_define, true);
     let expr = site(.template_define, false);
     let unknown = "define wrapper(x) { \$missing \$x }";
-    std.panic.assert(session.expand(expr, "\$wrapper(y)", .definition = unknown, .context = unknown) matches error MacroErr.InvalidMacroArgument);
+    std
+        .panic
+        .assert(
+            session.expand(expr, "\$wrapper(y)", .definition = unknown, .context = unknown)
+                matches error MacroErr.InvalidMacroArgument,
+        );
     let named = "define pair(a, b) { (\$b, \$a, \$b) }";
     let pair = session.expand(expr, "\$pair(f(1, 2), 3 + 4)", .definition = named)! {
         _ => std.panic.panic("named"),
@@ -66,9 +91,34 @@ test template_capture_and_enclosure {
         _ => std.panic.panic("fixed"),
     }
     std.panic.assert_eq(one.ref.expanded_source.as_str().trim(), "fn one() -> i32 { 1 }");
-    std.panic.assert(session.expand(item, "\$constants A \$", .definition = many) matches error MacroErr.InvalidMacroArgument);
-    std.panic.assert(session.expand(expr, "\$pair(a, b)", .definition = "define pair(a, b) { } { }") matches error MacroErr.UnbalancedDelimiters);
-    std.panic.assert(session.expand(expr, "\$pair(a, [x))", .definition = named) matches error MacroErr.UnbalancedDelimiters);
-    std.panic.assert(session.expand(item, "\$bad x", .definition = "define bad 1 { \$0 + 1 }") matches error MacroErr.InvalidItemExpansion);
-    std.panic.assert(session.expand(expr, "\$pair(a, b)", .definition = named, .depth = 128usize) matches error MacroErr.ExpansionDepthExceeded);
+    std
+        .panic
+        .assert(
+            session.expand(item, "\$constants A \$", .definition = many)
+                matches error MacroErr.InvalidMacroArgument,
+        );
+    std
+        .panic
+        .assert(
+            session.expand(expr, "\$pair(a, b)", .definition = "define pair(a, b) { } { }")
+                matches error MacroErr.UnbalancedDelimiters,
+        );
+    std
+        .panic
+        .assert(
+            session.expand(expr, "\$pair(a, [x))", .definition = named)
+                matches error MacroErr.UnbalancedDelimiters,
+        );
+    std
+        .panic
+        .assert(
+            session.expand(item, "\$bad x", .definition = "define bad 1 { \$0 + 1 }")
+                matches error MacroErr.InvalidItemExpansion,
+        );
+    std
+        .panic
+        .assert(
+            session.expand(expr, "\$pair(a, b)", .definition = named, .depth = 128usize)
+                matches error MacroErr.ExpansionDepthExceeded,
+        );
 }

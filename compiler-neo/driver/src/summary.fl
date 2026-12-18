@@ -10,7 +10,10 @@ fn cleanup(out: *String<>, words: Slice<u32>) -> !DriverErr void {
         std.fmt.format_into(out, "\n    ({} (site {})", site.kind'tag_name, site.site_expr.raw_u32());
         site.kind match {
             .drop_local(x) or .drop_trait_object(x) => std.fmt.format_into(out, " (local {})", x.raw_u32()),
-            .drop_field { local, field_idx } => std.fmt.format_into(out, " (local {}) (field {})", local.raw_u32(), field_idx),
+            .drop_field {
+                local,
+                field_idx,
+            } => std.fmt.format_into(out, " (local {}) (field {})", local.raw_u32(), field_idx),
             .drop_temporary(expr) => std.fmt.format_into(out, " (expr {})", expr.raw_u32()),
         }
         if not site.path.is_empty() {
@@ -27,70 +30,87 @@ fn cleanup(out: *String<>, words: Slice<u32>) -> !DriverErr void {
     }
 }
 
+fn render_flags(out: *String<>, flags: luna_fcu.VerifyFlags) {
+    std
+        .fmt
+        .format_into(
+            out,
+            "\n  (flags {} (terminates {}) (no-free {}) (no-sync {}) (no-trap-or-unwind {})",
+            flags.bits(),
+            flags.terminates,
+            flags.no_free,
+            flags.no_sync,
+            flags.no_trap_or_unwind,
+        );
+    std
+        .fmt
+        .format_into(
+            out,
+            " (may-abort-oom {}) (has-non-direct-effect {}) (has-text-provenance {}) "
+            "(drop-across-unwind {}))",
+            flags.may_abort_oom,
+            flags.has_non_direct_effect,
+            flags.has_text_provenance,
+            flags.has_drop_across_unwind,
+        );
+}
+
 fn render(fc: *Fcu<>, decl: DeclId) -> !DriverErr String<> {
     let loaded = fc.certificate(decl)! {
         _ => return error DriverErr.CacheCorrupted,
     }
+
     let cert? = loaded else { return error DriverErr.InvalidRequest; }
     let s = cert.summary;
     let bytes = s.summary_hash.bytes;
     let digest = crypto_hash.to_hex(bytes.as_slice());
     var text =
-        std.fmt.format("(summary (decl {}) (bytes {}) (hash \"{}\")", decl.raw_u32(), Type.size_of(luna_fcu.FnVerificationSummary), digest.as_str());
-    let flags = s.flags;
-    text
-        .push_str(
-            std
-                .fmt
-                .format(
-                    "\n  (flags {} (terminates {}) (no-free {}) (no-sync {}) (no-trap-or-unwind {})",
-                    flags.bits(),
-                    flags.terminates,
-                    flags.no_free,
-                    flags.no_sync,
-                    flags.no_trap_or_unwind,
-                )
-                .as_str(),
+        std
+            .fmt
+            .format(
+                "(summary (decl {}) (bytes {}) (hash \"{}\")",
+                decl.raw_u32(),
+                Type.size_of(luna_fcu.FnVerificationSummary),
+                digest.as_str(),
+            );
+    render_flags(text.ref, s.flags);
+
+    std
+        .fmt
+        .format_into(
+            text.ref,
+            "\n  (safety {}) (purity P{}) (memory-effect {}) (boundary {}) (stack (kind {}) "
+            "(bytes {}))",
+            s.safety,
+            s.purity,
+            s.memory_effect,
+            s.contract_boundary,
+            s.stack_bound_kind,
+            s.stack_bytes,
         );
-    text
-        .push_str(
-            std
-                .fmt
-                .format(
-                    " (may-abort-oom {}) (has-non-direct-effect {}) (has-text-provenance {}) (drop-across-unwind {}))",
-                    flags.may_abort_oom,
-                    flags.has_non_direct_effect,
-                    flags.has_text_provenance,
-                    flags.has_drop_across_unwind,
-                )
-                .as_str(),
+    std
+        .fmt
+        .format_into(
+            text.ref,
+            "\n  (error-row {}) (effect-row {})",
+            fc.pool.content_hash(s.error_row.term()),
+            fc.pool.content_hash(s.effect_row.term()),
         );
-    text
-        .push_str(
-            std
-                .fmt
-                .format(
-                    "\n  (safety {}) (purity P{}) (memory-effect {}) (boundary {}) (stack (kind {}) (bytes {}))",
-                    s.safety,
-                    s.purity,
-                    s.memory_effect,
-                    s.contract_boundary,
-                    s.stack_bound_kind,
-                    s.stack_bytes,
-                )
-                .as_str(),
-        );
-    text
-        .push_str(
-            std
-                .fmt
-                .format("\n  (error-row {}) (effect-row {})", fc.pool.content_hash(s.error_row.term()), fc.pool.content_hash(s.effect_row.term()))
-                .as_str(),
-        );
-    let labels = ["footprint", "reachability", "param-contracts", "cleanup-sites", "flow-elisions", "text-regions", "callsite-behaviors"];
+
+    let labels =
+        [
+            "footprint",
+            "reachability",
+            "param-contracts",
+            "cleanup-sites",
+            "flow-elisions",
+            "text-regions",
+            "callsite-behaviors",
+        ];
     for i in 0usize..7usize {
         let words = s.words(cert.words.as_slice(), i).ok_or(DriverErr.CacheCorrupted)!;
         std.fmt.format_into(text.ref, "\n  ({}", labels[i].*);
+
         if i == 3usize {
             cleanup(text.ref, words)!;
         } else {
@@ -98,6 +118,7 @@ fn render(fc: *Fcu<>, decl: DeclId) -> !DriverErr String<> {
                 std.fmt.format_into(text.ref, " {}", words[j].*);
             }
         }
+
         text.push_str(")");
     }
     text.push_str(")\n");

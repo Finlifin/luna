@@ -4,11 +4,27 @@
     Traversal order never contributes to symbol IDs or the cache key.
 -}
 use frontend.{has_errors, parse, record, scan}
-use luna_base.{Blake3Hasher, CompilerDiag, DeclId, DiagCode, DiagSpan, Digest256, PackageId, StringPool, emit_diag}
+use luna_base.{
+    Blake3Hasher,
+    CompilerDiag,
+    DeclId,
+    DiagCode,
+    DiagSpan,
+    Digest256,
+    PackageId,
+    StringPool,
+    emit_diag,
+}
 use luna_elab.UnitInput;
 use luna_fcu.compiler_abi_hash;
 use luna_hir.FileHir;
-use luna_resolve.{PackageSources, ResolvedPackage, ResolvedPackageSet, build_package_set_base, resolve_workspace_graph}
+use luna_resolve.{
+    PackageSources,
+    ResolvedPackage,
+    ResolvedPackageSet,
+    build_package_set_base,
+    resolve_workspace_graph,
+}
 use requests.{DriverErr, SemanticRequest, SessionOptions}
 use source_map.{FileId, SourceMap}
 use std.path.{Path, join_paths}
@@ -38,7 +54,12 @@ fn absolute(path: str) -> !DriverErr String<> {
     cwd.join(path).normalize().into_string()
 }
 
-fn directory(root: str, paths: *Vec<String<>>, depth: usize, .include_manifests: bool = false) -> !DriverErr void {
+fn directory(
+    root: str,
+    paths: *Vec<String<>>,
+    depth: usize,
+    .include_manifests: bool = false,
+) -> !DriverErr void {
     return error DriverErr.ManifestError while depth > 128usize;
     let entries = std.fs.read_dir(root)! {
         _ => return error DriverErr.IoFailed,
@@ -51,7 +72,12 @@ fn directory(root: str, paths: *Vec<String<>>, depth: usize, .include_manifests:
         if entry.is_dir() {
             directory(path.as_str(), paths, depth + 1usize, .include_manifests = include_manifests)!;
         } else {
-            if name.ends_with(".fl") and (include_manifests or depth > 0usize or (name != "package.fl" and name != "umbrella.fl")) {
+            if
+                name.ends_with(".fl")
+                    and (include_manifests
+                        or depth > 0usize
+                        or (name != "package.fl" and name != "umbrella.fl"))
+            {
                 paths.push(path.into_string());
             }
         }
@@ -99,9 +125,11 @@ fn load_package(
     var disk = Vfs<>.new();
     let base = vfs.unwrap_or(disk.ref);
     let entry = String<>.from_str(pkg.entry_file.as_str());
+
     if not eval.is_empty() {
         overlay(scratch.ref, base, entry.as_str(), eval, eval_name)!;
     }
+
     var owned = Vec<String<>>.new();
     if single {
         owned.push(String<>.from_str(entry.as_str()));
@@ -110,6 +138,7 @@ fn load_package(
         directory(root.as_str(), owned.ref, 0usize)!;
         owned.as_slice().sort_unstable_by(|a, b| a.cmp_ref(b));
     }
+
     var files = Vec<str>.new();
     for i in 0usize..owned.len() {
         files.push(owned[i].as_str());
@@ -121,31 +150,38 @@ fn load_package(
         for i in 0usize..files.len() {
             let path = files.get(i).unwrap();
             continue while path == entry.as_str();
+
             let text = base.read_text(path)! {
                 _ => return error DriverErr.IoFailed,
             }
+
             scratch.set_text(path, text.as_str())! {
                 _ => return error DriverErr.IoFailed,
             }
         }
     }
+
     let fs = if eval.is_empty() { base } else { scratch.ref }
     let snap = fs.snapshot(files.as_slice())! {
         _ => return error DriverErr.IoFailed,
     }
+
     feed(hash, pkg.name.as_str());
     feed(hash, entry.as_str());
     hash.write_u32(pkg.auto_prelude.*.select(1u32, 0u32));
     hash.write_u64(pkg.dep_ids.len().as(u64));
+
     for i in 0usize..pkg.dep_ids.len() {
         hash.write_u32(pkg.dep_ids[i].*.raw_u16().as(u32));
         feed(hash, pkg.dep_aliases[i].as_str());
     }
+
     hash.write_u64(snap.len().as(u64));
     for i in 0usize..snap.len() {
         let path? = snap.path(i) else { return error DriverErr.IoFailed; }
         feed(hash, path);
     }
+
     PackageSources.from_package(pkg, snap.ref, map, strings)! {
         _ => return error DriverErr.ManifestError,
     }
@@ -160,8 +196,14 @@ fn read_project(
     .tests: bool = false,
 ) -> !DriverErr Project {
     let leaf = Path.new(req.path).file_name().unwrap_or("");
-    let single = req.path.is_empty() or (leaf.ends_with(".fl") and leaf != "package.fl" and leaf != "umbrella.fl");
-    let resolved = if single and not req.path.is_empty() { absolute(req.path)! } else { String<>.from_str(req.path) }
+    let single =
+        req.path.is_empty() or (leaf.ends_with(".fl") and leaf != "package.fl" and leaf != "umbrella.fl");
+    let resolved = if single and not req.path.is_empty() {
+        absolute(req.path)!
+    } else {
+        String<>.from_str(req.path)
+    }
+
     let path = if req.path.is_empty() { "<eval>" } else { resolved.as_str() }
     let sysroot: ?str = if opts.no_sysroot or req.sysroot.is_empty() { null } else { req.sysroot }
     let member: ?str = if req.member.is_empty() { null } else { req.member }
@@ -174,7 +216,10 @@ fn read_project(
         .include_dev = tests,
     )! {
         .MissingSysroot => {
-            return error DriverErr.SysrootNotFound while opts.no_sysroot or sysroot.is_some() or not std.fs.path_exists("library/builtin/lib.fl");
+            return error DriverErr.SysrootNotFound while opts.no_sysroot
+                or sysroot.is_some()
+                or not std.fs.path_exists("library/builtin/lib.fl");
+
             resolve_workspace_graph(
                 path,
                 "library",
@@ -187,10 +232,12 @@ fn read_project(
                 _ => return error DriverErr.ManifestError,
             }
         },
+
         _ => return error DriverErr.ManifestError,
     }
     var hash = Blake3Hasher.new();
     hash.write_str("semantic-input/v2");
+
     let abi = compiler_abi_hash(opts.target).bytes;
     hash.write_bytes(abi.as_slice());
     hash.write_u64(graph.primary_index.as(u64));
@@ -198,24 +245,30 @@ fn read_project(
     hash.write_u64(graph.packages.len().as(u64));
     hash.write_u64(req.fuel);
     feed(hash.ref, opts.build_mode'tag_name);
+
     var roots = Vec<PackageId>.new();
     var inputs = Vec<PackageSources>.new();
     var name = String<>.new();
+
     for i in 0usize..graph.packages.len() {
         let selected = i == graph.primary_index;
         let expr = if selected { req.expression } else { "" }
         let pkg = graph.packages.get_ref(i).unwrap();
+
         if pkg.selected_root.* {
             roots.push(pkg.id.*);
         }
+
         hash.write_u32(pkg.selected_root.*.select(1u32, 0u32));
         var input = load_package(pkg, single and selected, expr, name.ref, map, strings, hash.ref, vfs)!;
         for j in 0usize..graph.sysroot_count {
             let dep = graph.packages.get_ref(j).unwrap();
             continue while i == j or (dep.name.as_str() == "std" and not pkg.is_sysroot.* and not single);
+
             let alias = strings.intern(dep.name.as_str())! {
                 _ => return error DriverErr.CompilationFailed,
             }
+
             input.add_dependency(alias, dep.id.*, .fallback = true);
         }
         inputs.push(input);
@@ -224,9 +277,11 @@ fn read_project(
     -- A file revision changes the image key while preserving the
     -- configuration, package order and file-id namespace.
     let configuration = hash.finish_256();
+
     for i in 0usize..map.len() {
         feed(hash.ref, map.text(FileId.from_raw(i.as(u32)).unwrap()).unwrap());
     }
+
     Project {
         build_mode: opts.build_mode,
         configuration: configuration,
@@ -255,7 +310,16 @@ fn resolve_inputs(
             if not has_errors(diags) {
                 let primary = project.packages[project.primary.*.index()].entry.*;
                 let message = std.fmt.format("package resolution failed ({})", err'tag_name);
-                diags.push(CompilerDiag<>.new(DiagCode.new(4001u16), .error_sev, DiagSpan.new(primary, 0u32, 0u32), message.as_str()));
+                diags
+                    .push(
+                        CompilerDiag<>
+                            .new(
+                                DiagCode.new(4001u16),
+                                .error_sev,
+                                DiagSpan.new(primary, 0u32, 0u32),
+                                message.as_str(),
+                            ),
+                    );
             }
             return error DriverErr.CompilationFailed;
         },
@@ -305,14 +369,23 @@ test evaluation_overlay_is_in_memory_and_part_of_the_key {
     var pool = StringPool<>.new();
     var diags = Vec<CompilerDiag<>>.new();
     let opts = SessionOptions.default_options();
-    var input = read_project(SemanticRequest { path: "", expression: "2u32 + 4u32" }, opts, map.ref, pool.ref).unwrap();
+    var input =
+        read_project(SemanticRequest { path: "", expression: "2u32 + 4u32" }, opts, map.ref, pool.ref)
+            .unwrap();
     var scope = resolve_inputs(input.ref, map.ref, pool.ref, diags.ref).unwrap();
     var files = lower_inputs(input.ref, scope.ref, map.ref, pool.ref, diags.ref).unwrap();
     std.panic.assert_eq(files.len(), 1usize);
     std.panic.assert_eq(files[0usize].owner_count(), 1usize);
-    std.panic.assert_eq(files[0usize].owners_slice()[0usize].name.*, pool.lookup(input.eval_name.as_str()).unwrap());
+    std
+        .panic
+        .assert_eq(
+            files[0usize].owners_slice()[0usize].name.*,
+            pool.lookup(input.eval_name.as_str()).unwrap(),
+        );
     var more = SourceMap<>.new();
-    let changed = read_project(SemanticRequest { path: "", expression: "3u32 + 4u32" }, opts, more.ref, pool.ref).unwrap();
+    let changed =
+        read_project(SemanticRequest { path: "", expression: "3u32 + 4u32" }, opts, more.ref, pool.ref)
+            .unwrap();
     std.panic.assert(changed.key != input.key);
 }
 
@@ -321,6 +394,7 @@ fn package_fixture() -> !std.io.IoErr String<> {
     std.fs.create_dir(root.as_str())!;
     std.fs.create_dir_all(std.fmt.format("{}/dep/src", root.as_str()).as_str())!;
     std.fs.create_dir_all(std.fmt.format("{}/app/src", root.as_str()).as_str())!;
+
     std
         .fs
         .write_str(
@@ -328,14 +402,26 @@ fn package_fixture() -> !std.io.IoErr String<> {
             "pub const PACKAGE = { name: \"numbers\", version: \"1.0.0\", entry: \"src/lib.fl\" }",
         )!;
     std.fs.write_str(std.fmt.format("{}/dep/src/lib.fl", root.as_str()).as_str(), "pub mod nested;")!;
-    std.fs.write_str(std.fmt.format("{}/dep/src/nested.fl", root.as_str()).as_str(), "pub const size = 31u32; pub fn count() -> u32 { size }")!;
+    std
+        .fs
+        .write_str(
+            std.fmt.format("{}/dep/src/nested.fl", root.as_str()).as_str(),
+            "pub const size = 31u32; pub fn count() -> u32 { size }",
+        )!;
+
     std
         .fs
         .write_str(
             std.fmt.format("{}/app/package.fl", root.as_str()).as_str(),
-            "pub const PACKAGE = { name: \"app\", version: \"1.0.0\", entry: \"src/lib.fl\", dependencies: { numbers: { path: \"../dep\" } } }",
+            "pub const PACKAGE = { name: \"app\", version: \"1.0.0\", entry: \"src/lib.fl\", "
+            "dependencies: { numbers: { path: \"../dep\" } } }",
         )!;
-    std.fs.write_str(std.fmt.format("{}/app/src/lib.fl", root.as_str()).as_str(), "use numbers.nested.size; pub fn get() -> u32 { size }")!;
+    std
+        .fs
+        .write_str(
+            std.fmt.format("{}/app/src/lib.fl", root.as_str()).as_str(),
+            "use numbers.nested.size; pub fn get() -> u32 { size }",
+        )!;
     root
 }
 
@@ -387,13 +473,22 @@ test project_walks_source_directories_and_links_packages_before_lowering {
     std.panic.assert_eq(checked.exit_code, 0i32);
     let selected =
         semantic
-            .cached(config, SemanticRequest { path: app.as_str(), cache_dir: cache.as_str(), entry: "get" }, input.key, .inspect_cmd(.verify_insp))
+            .cached(
+                config,
+                SemanticRequest { path: app.as_str(), cache_dir: cache.as_str(), entry: "get" },
+                input.key,
+                .inspect_cmd(.verify_insp),
+            )
             .unwrap()
             .unwrap();
     std.panic.assert(selected.as_str().contains("(bytes 96)"));
     let missing =
         semantic
-            .process(.inspect_cmd(.verify_insp), SemanticRequest { path: app.as_str(), cache_dir: cache.as_str(), entry: "count" }, config)
+            .process(
+                .inspect_cmd(.verify_insp),
+                SemanticRequest { path: app.as_str(), cache_dir: cache.as_str(), entry: "count" },
+                config,
+            )
             .unwrap();
     std.panic.assert_eq(missing.exit_code, 1i32);
     std.panic.assert_eq(missing.diagnostics[0usize].code.*.number, 5231u16);
@@ -403,7 +498,8 @@ test project_walks_source_directories_and_links_packages_before_lowering {
         std.fs.remove_file(path.as_str()).unwrap();
     }
     std.fs.remove_dir(cache.as_str()).unwrap();
-    let paths = ["dep/package.fl", "dep/src/lib.fl", "dep/src/nested.fl", "app/package.fl", "app/src/lib.fl"];
+    let paths =
+        ["dep/package.fl", "dep/src/lib.fl", "dep/src/nested.fl", "app/package.fl", "app/src/lib.fl"];
     for i in 0usize..paths.as_slice().len() {
         std.fs.remove_file(std.fmt.format("{}/{}", root.as_str(), paths[i].*).as_str()).unwrap();
     }

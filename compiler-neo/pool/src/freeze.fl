@@ -17,7 +17,8 @@ impl:freeze InferenceArena<.A = A, .allocator = alloc> where A :- Allocator, quo
         ty: TypeRef,
         allowed_scope: u32,
     ) -> !FreezeErr void where P :- Allocator, quote pa: lift *P {
-        return error FreezeErr.InvalidReference while not pool.contains(ty.core) or not pool.has_env(ty.env);
+        return error FreezeErr.InvalidReference while not pool.contains(ty.core)
+            or not pool.has_env(ty.env);
         for i in 0usize..pool.env_len(ty.env) {
             let atom = pool.env_atom(ty.env, i).unwrap();
             if atom.kind == RuntimeAtomKind.local_slot or atom.kind == RuntimeAtomKind.field_proj {
@@ -36,7 +37,12 @@ impl:freeze InferenceArena<.A = A, .allocator = alloc> where A :- Allocator, quo
         P :- Allocator,
         quote pa: lift *P,
         outcomes
-            modify(self, pool, A.as(Allocator).alloc_state_view(alloc), P.as(Allocator).alloc_state_view(pa))
+            modify(
+                self,
+                pool,
+                A.as(Allocator).alloc_state_view(alloc),
+                P.as(Allocator).alloc_state_view(pa),
+            )
                 and read(.heap, .external)
                 and write(.heap, .external)
                 and kill(pool.bindings_view(), .heap, .external)
@@ -59,7 +65,12 @@ impl:freeze InferenceArena<.A = A, .allocator = alloc> where A :- Allocator, quo
         P :- Allocator,
         quote pa: lift *P,
         outcomes
-            modify(self, pool, A.as(Allocator).alloc_state_view(alloc), P.as(Allocator).alloc_state_view(pa))
+            modify(
+                self,
+                pool,
+                A.as(Allocator).alloc_state_view(alloc),
+                P.as(Allocator).alloc_state_view(pa),
+            )
                 and read(.heap, .external)
                 and write(.heap, .external)
                 and kill(pool.bindings_view(), .heap, .external)
@@ -70,34 +81,47 @@ impl:freeze InferenceArena<.A = A, .allocator = alloc> where A :- Allocator, quo
             let id = order.get(i).unwrap();
             self.term(id).unwrap() match {
                 .frozen(ty) => self.check_scope(pool, ty, allowed_scope)!,
-                .instantiate { core_template, env, args: _ } => self.check_scope(pool, TypeRef.with_env(core_template, env), allowed_scope)!,
+                .instantiate {
+                    core_template,
+                    env,
+                    args: _,
+                } => self.check_scope(pool, TypeRef.with_env(core_template, env), allowed_scope)!,
                 .meta(_) => {},
             }
         }
+
         var result = Vec<?TypeRef, .A = A, .allocator = alloc>.try_with_capacity(self.terms.len())!;
         for _ in 0usize..self.terms.len() {
             result.try_push(null)!;
         }
+
         var inputs = Vec<TypeRef, .A = A, .allocator = alloc>.new();
         for i in 0usize..order.len() {
             let id = order.get(i).unwrap();
             inputs.clear();
+
             let ty = self.term(id).unwrap() match {
-                .frozen(t) => if t.has_runtime_env() { pool.try_instantiate(t, inputs.as_slice())! } else { t },
+                .frozen(
+                    t,
+                ) => if t.has_runtime_env() { pool.try_instantiate(t, inputs.as_slice())! } else { t },
                 .meta(m) => {
                     let solved = self.solution(m).unwrap();
                     let ty = result.get(solved.index()).unwrap().unwrap();
-                    return error FreezeErr.SortMismatch while pool.sort(ty.core) != self.metas.get(m.index()).unwrap().sort;
+                    return error FreezeErr.SortMismatch while pool.sort(ty.core)
+                        != self.metas.get(m.index()).unwrap().sort;
                     ty
                 },
+
                 .instantiate { core_template, env, args } => {
                     for j in 0usize..args.len_usize() {
                         let arg = self.arg(args, j).unwrap();
                         inputs.try_push(result.get(arg.index()).unwrap().unwrap())!;
                     }
+
                     pool.try_instantiate(TypeRef.with_env(core_template, env), inputs.as_slice())!
                 },
             }
+
             result.set(id.index(), ty);
         }
         result.get(root.index()).unwrap().unwrap()

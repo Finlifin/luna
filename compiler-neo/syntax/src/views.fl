@@ -146,6 +146,7 @@ where
             .expr_take_view => .take_view,
             .expr_call or .expr_nf_call or .expr_ext_call or .expr_index_call => .call,
             .pat_paren => .paren_pat,
+
             .item_fn
             or .item_nf_head
             or .item_effect
@@ -161,8 +162,9 @@ where
             or .item_extend_trait
             or .item_derive
             or .item_deriver
-            or .item_case
-            or .item_typealias
+            or .item_case => .item,
+
+            .item_typealias
             or .item_newtype
             or .item_const
             or .item_static
@@ -180,6 +182,7 @@ where
             or .item_macro_define
             or .item_macro_use
             or .item_macro_call => .item,
+
             .pat_wild
             or .pat_ident
             or .pat_self_cap
@@ -192,8 +195,9 @@ where
             or .pat_struct_rest
             or .pat_app
             or .pat_ext_app
-            or .pat_nf_app
-            or .pat_opt_some
+            or .pat_nf_app => .pattern,
+
+            .pat_opt_some
             or .pat_opt_null
             or .pat_err_ok
             or .pat_err_err
@@ -213,6 +217,7 @@ where
             or .pat_expr_as
             or .pat_projection
             or .pat_property => .pattern,
+
             .expr_lit
             or .expr_str_interp
             or .expr_str_concat
@@ -223,8 +228,9 @@ where
             or .expr_itself
             or .expr_null
             or .expr_undef
-            or .expr_unit
-            or .expr_block
+            or .expr_unit => .expr,
+
+            .expr_block
             or .expr_do_block
             or .expr_unsafe_block
             or .expr_comptime_block
@@ -237,8 +243,9 @@ where
             or .expr_unary
             or .expr_range
             or .expr_assign
-            or .expr_assign_op
-            or .expr_projection
+            or .expr_assign_op => .expr,
+
+            .expr_projection
             or .expr_deref
             or .expr_refer
             or .expr_await
@@ -253,8 +260,9 @@ where
             or .expr_effect_elim
             or .expr_error_elim
             or .expr_opt_elim
-            or .expr_error_new
-            or .expr_if
+            or .expr_error_new => .expr,
+
+            .expr_if
             or .expr_when
             or .expr_while
             or .expr_for
@@ -265,8 +273,9 @@ where
             or .expr_let
             or .expr_var
             or .expr_const_stmt
-            or .expr_inline_stmt
-            or .expr_ty_opt
+            or .expr_inline_stmt => .expr,
+
+            .expr_ty_opt
             or .expr_ty_ptr
             or .expr_ty_err
             or .expr_ty_eff
@@ -280,8 +289,9 @@ where
             or .expr_ty_refined
             or .expr_ty_defer
             or .expr_ty_ctx_expr
-            or .expr_ty_ctx_pat
-            or .expr_quote_expr
+            or .expr_ty_ctx_pat => .expr,
+
+            .expr_quote_expr
             or .expr_quote_pat
             or .expr_splice_expr
             or .expr_splice_pat
@@ -300,7 +310,8 @@ where
         inline when {
             tag == .invalid => (),
             tag == .ident => SymId.new(bits'bitvec[0..32].as(u32)).unwrap_or(SymId.EMPTY),
-            tag == .paren_expr or tag == .paren_pat => AstId.new(bits'bitvec[0..32].as(u32)).unwrap_or(self.id.*),
+            tag == .paren_expr
+                or tag == .paren_pat => AstId.new(bits'bitvec[0..32].as(u32)).unwrap_or(self.id.*),
             tag
                 == .binary =>
                 do {
@@ -316,6 +327,7 @@ where
                     visibility: tree.visibility(self.id.*),
                     body: tree.body(self.id.*),
                 },
+
             tag == .expr
                 or tag == .pattern
                 or tag == .take_view

@@ -30,7 +30,9 @@ fn compare(a: *IirUnit<>, b: *IirUnit<>) -> Order {
     when {
         ax.is_test != bx.is_test => if ax.is_test { .greater } else { .less },
         a.owner_pkg.* != b.owner_pkg.* => a.owner_pkg.*.index().cmp(b.owner_pkg.*.index().ref),
-        not ax.is_test and a.owner_module.* != b.owner_module.* => a.owner_module.*.index().cmp(b.owner_module.*.index().ref),
+        not ax.is_test
+            and a.owner_module.*
+                != b.owner_module.* => a.owner_module.*.index().cmp(b.owner_module.*.index().ref),
         x.decl != y.decl => x.decl.raw_u32().cmp(y.decl.raw_u32().ref),
         x.erased_abi_args != y.erased_abi_args => x.erased_abi_args.cmp(y.erased_abi_args.ref),
         x.env_abi_kind != y.env_abi_kind => x.env_abi_kind.cmp(y.env_abi_kind.ref),
@@ -39,11 +41,17 @@ fn compare(a: *IirUnit<>, b: *IirUnit<>) -> Order {
     }
 }
 
-fn digest(group: *CguUnit<>, cfg: CodegenConfig, pool: *luna_pool.SemanticPool<>, backend: Digest128) -> Digest256 {
+fn digest(
+    group: *CguUnit<>,
+    cfg: CodegenConfig,
+    pool: *luna_pool.SemanticPool<>,
+    backend: Digest128,
+) -> Digest256 {
     var hash = Blake3Hasher.new();
     hash.write_str("luna.cgu.v3");
     let abi = backend.bytes;
     hash.write_bytes(abi.as_slice());
+
     let target = cfg.target;
     hash.write_str(target.arch'tag_name);
     hash.write_str(target.os'tag_name);
@@ -53,16 +61,19 @@ fn digest(group: *CguUnit<>, cfg: CodegenConfig, pool: *luna_pool.SemanticPool<>
     hash.write_u32(target.pointer_bits.as(u32));
     hash.write_u32(cfg.opt_level.as(u32));
     hash.write_u32(cfg.opt_size.as(u32));
+
     if cfg.info is data? do {
         let stamp = data.digest.*.bytes;
         hash.write_bytes(stamp.as_slice());
         hash.write_u64(data.option_cases.len().as(u64));
+
         for i in 0usize..data.option_cases.len() {
             let entry = data.option_cases.get(i).unwrap();
             hash.write_u64(pool.content_hash(entry.subject));
             dependency(hash.ref, entry.is_some);
             dependency(hash.ref, entry.make_null);
         }
+
         hash.write_u64(data.methods.len().as(u64));
         for i in 0usize..data.methods.len() {
             let row = data.methods.get(i).unwrap();
@@ -75,11 +86,13 @@ fn digest(group: *CguUnit<>, cfg: CodegenConfig, pool: *luna_pool.SemanticPool<>
             hash.write_u64(pool.content_hash(row.signature));
             hash.write_u32(row.target.decl.raw_u32());
             hash.write_str(row.target.env_abi_kind'tag_name);
+
             let args = row.target.erased_abi_args.bytes;
             let dispatch = row.target.dispatch_hash.bytes;
             hash.write_bytes(args.as_slice());
             hash.write_bytes(dispatch.as_slice());
         }
+
         hash.write_u64(data.intrinsics.len().as(u64));
         for i in 0usize..data.intrinsics.len() {
             let row = data.intrinsics.get(i).unwrap();
@@ -88,11 +101,13 @@ fn digest(group: *CguUnit<>, cfg: CodegenConfig, pool: *luna_pool.SemanticPool<>
             hash.write_str(row.operation'tag_name);
         }
     }
+
     hash.write_str(cfg.lto'tag_name);
     hash.write_str(cfg.debug'tag_name);
     hash.write_str(cfg.artifact'tag_name);
     hash.write_u32(cfg.separate_debug.select(1u32, 0u32));
     hash.write_u32(cfg.include_runtime.select(1u32, 0u32));
+
     let key = group.kind.*;
     hash.write_str(key'tag_name);
     key match {
@@ -101,17 +116,21 @@ fn digest(group: *CguUnit<>, cfg: CodegenConfig, pool: *luna_pool.SemanticPool<>
             hash.write_u32(module.raw_u32());
             hash.write_u32(shard.as(u32));
         },
+
         .test_shard { pkg, shard } => {
             hash.write_u32(pkg.index().as(u32));
             hash.write_u32(shard.as(u32));
         },
+
         .continuation_runtime => {},
     }
     hash.write_u32(group.uses_capturing_continuations.*.select(1u32, 0u32));
     hash.write_u64(group.units.len().as(u64));
+
     for i in 0usize..group.units.len() {
         let unit = group.units.get_ref(i).unwrap();
         hash.write_u32((cfg.entry == unit.key.decl.*).select(1u32, 0u32));
+
         let body = unit.content_hash.*.bytes;
         let signature = unit.abi_sig_hash.*.bytes;
         let proof = unit.verified_hash.*.bytes;
@@ -123,7 +142,12 @@ fn digest(group: *CguUnit<>, cfg: CodegenConfig, pool: *luna_pool.SemanticPool<>
 }
 
 fn empty(key: CguKind) -> CguUnit<> {
-    CguUnit<> { kind: key, cache_key: Digest256.ZERO, uses_capturing_continuations: false, units: Vec<IirUnit<>>.new() }
+    CguUnit<> {
+        kind: key,
+        cache_key: Digest256.ZERO,
+        uses_capturing_continuations: false,
+        units: Vec<IirUnit<>>.new(),
+    }
 }
 
 impl CguPlan {
@@ -138,25 +162,31 @@ impl CguPlan {
         sorted.as_slice().sort_unstable_by(|a, b| compare(b, a));
         var groups = Vec<CguUnit<>>.new();
         var continuation = false;
+
         while not sorted.is_empty() {
             let key = kind(sorted[sorted.len() - 1usize]);
             var group = empty(key);
+
             while not sorted.is_empty() and (single_module or kind(sorted[sorted.len() - 1usize]) == key) {
                 let unit = sorted.pop().unwrap();
                 let n = group.units.len();
                 continue while n > 0usize and group.units[n - 1usize].physical_key.* == unit.physical_key;
+
                 let flags = unit.behavior;
                 if flags.has_capturing_effect {
                     continuation = true;
                     group.uses_capturing_continuations = true;
                 }
+
                 group.units.push(unit);
             }
             groups.push(group);
         }
+
         if continuation and not cfg.include_runtime {
             groups.push(empty(.continuation_runtime));
         }
+
         for i in 0usize..groups.len() {
             let value = digest(groups[i], cfg, pool, backend);
             groups[i].cache_key.* = value;

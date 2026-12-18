@@ -35,7 +35,9 @@ fn invocation(body: *BodyIr<>, id: ExprId) -> ?Invocation {
     }
     let callee = BodyExprView<.body = body> { id: target }
     let decl = callee match {
-        .constant(.function(d)) or .call(.function { decl: d, ... }) or .call(.method { member: d, ... }) => d,
+        .constant(.function(d))
+        or .call(.function { decl: d, ... })
+        or .call(.method { member: d, ... }) => d,
         _ => return null,
     }
     Invocation { func: decl, args: args, indexed: indexed }
@@ -103,12 +105,15 @@ fn trace(fc: *Fcu<>, file: UnitInput, owner: HirOwnerRecord, id: HirNodeId, path
             return null while n.view?.kind != .take_ref_cell;
             path.steps.push(.cell);
         },
+
         .call => {
             var head = h.child(id, 0usize)?;
             let .expr(f)? = h.element(head) else { return null; }
+
             if h.expr_tag(f) == .nf_call {
                 head = h.child(head, 0usize)?;
             }
+
             let d = file.resolved(head)?;
             var slot = 0usize;
             if ingest.compiler_symbol(file, d) is symbol? do {
@@ -124,24 +129,32 @@ fn trace(fc: *Fcu<>, file: UnitInput, owner: HirOwnerRecord, id: HirNodeId, path
                 return null while not inner.modifiers.is_spec;
                 slot = trace(fc, scope, inner, inner.body?, path)?;
             }
+
             return trace(fc, file, owner, h.child(id, slot + 1usize)?, path);
         },
         _ => return null,
     }
+
     return null while n.children.len != 1u32;
     trace(fc, file, owner, h.child(id, 0usize)?, path)
 }
 
-fn referent(state: *Expressions<fc, OwnerPhase>, n: HirNode, value: ExprId) -> !ElabErr ExprId where quote fc: *Fcu, OwnerPhase: Type {
+fn referent(
+    state: *Expressions<fc, OwnerPhase>,
+    n: HirNode,
+    value: ExprId,
+) -> !ElabErr ExprId where quote fc: *Fcu, OwnerPhase: Type {
     let call? = invocation(state.unit.*.body.body, value) else { return value; }
     let file? = state.input.*.for_decl(call.func) else { return value; }
     let owner = file.owner(call.func).ok_or(ElabErr.InvalidDeclaration)!;
     return value while not owner.modifiers.is_spec;
+
     let root? = owner.body else { return value; }
     var path = Path { steps: Vec<Step>.new() }
     let slot? = trace(fc, file, owner, root, path.ref) else { return value; }
     var result = argument(state.unit.*.body.body, call, slot).ok_or(ElabErr.InvalidCall)!;
     let output = state.value_type(value);
+
     while path.steps.pop() is step? do {
         let actual = state.value_type(result);
         step match {
@@ -153,32 +166,53 @@ fn referent(state: *Expressions<fc, OwnerPhase>, n: HirNode, value: ExprId) -> !
                 } else {
                     if field.decl.is_some() { RawOp.FIELD } else { RawOp.ANON_FIELD }
                 }
+
                 let kind = if inner.is_some() { state.pointer_to(field.t) } else { field.t }
                 result = state.emit(n, op, pack2(result.raw_u32(), field.index.as(u32)), kind);
             },
+
             .deref => {
                 let inner = state.pointee(actual).ok_or(ElabErr.InvalidType)!;
                 result = state.emit(n, RawOp.READ_PTR, result.raw_u32().as(u64), inner);
             },
+
             .text => {
                 return error ElabErr.InvalidType while actual.core != TermId.TY_STR;
-                result = state.emit(n, RawOp.MEM_SPEC_UNARY, pack_sub(2u8, result.raw_u32()), ty(TermId.TY_MEMORY_VIEW));
+                result =
+                    state
+                        .emit(
+                            n,
+                            RawOp.MEM_SPEC_UNARY,
+                            pack_sub(2u8, result.raw_u32()),
+                            ty(TermId.TY_MEMORY_VIEW),
+                        );
             },
+
             .address => {
                 -- A cast changes the pointee type, never its storage root.
                 if output.core == TermId.TY_MEMORY_VIEW {
                     let .cell? = path.steps.pop() else { return error ElabErr.Unsupported; }
                 } else {
-                    return error ElabErr.InvalidType while fc.pool.tag_of(output.core) != RawTermTag.POINTER;
+                    return error ElabErr.InvalidType while fc.pool.tag_of(output.core)
+                        != RawTermTag.POINTER;
                 }
+
                 result = state.emit(n, RawOp.MEM_SPEC_UNARY, pack_sub(1u8, result.raw_u32()), output);
             },
             .cell => {
                 return error ElabErr.InvalidType while state.pointee(actual).is_none();
-                result = state.emit(n, RawOp.MEM_REF_CELL_VIEW, pack2(result.raw_u32(), u32.MAX), ty(TermId.TY_MEMORY_VIEW));
+                result =
+                    state
+                        .emit(
+                            n,
+                            RawOp.MEM_REF_CELL_VIEW,
+                            pack2(result.raw_u32(), u32.MAX),
+                            ty(TermId.TY_MEMORY_VIEW),
+                        );
             },
         }
     }
+
     return error ElabErr.TypeMismatch while state.value_type(result) != output;
     result
 }

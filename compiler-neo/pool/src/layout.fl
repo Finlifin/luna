@@ -109,7 +109,13 @@ impl PoolLayoutWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and read(.heap, .external)
                 and write(.heap, .external)
-                and kill(self.option_cases.buffer(), self.cache.buffer(), self.widths.buffer(), .heap, .external)
+                and kill(
+                    self.option_cases.buffer(),
+                    self.cache.buffer(),
+                    self.widths.buffer(),
+                    .heap,
+                    .external,
+                )
                 and system(),
     {
         let _ = self.option_cases.insert(core, true)!;
@@ -124,7 +130,13 @@ impl PoolLayoutWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
         self.offsets.get(layout.fields.start_usize() + index)
     }
 
-    pub fn register(*self, decl: DeclId, kind: NominalKind, fields: Slice<TermId>, .niche: NicheKind = .none) -> !DecideAllocErr(alloc) void
+    pub fn register(
+        *self,
+        decl: DeclId,
+        kind: NominalKind,
+        fields: Slice<TermId>,
+        .niche: NicheKind = .none,
+    ) -> !DecideAllocErr(alloc) void
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
@@ -136,7 +148,13 @@ impl PoolLayoutWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
         deliver_alloc<alloc>(self.try_register(decl, kind, fields, .niche = niche))
     }
 
-    pub fn try_register(*self, decl: DeclId, kind: NominalKind, fields: Slice<TermId>, .niche: NicheKind = .none) -> !AllocErr void
+    pub fn try_register(
+        *self,
+        decl: DeclId,
+        kind: NominalKind,
+        fields: Slice<TermId>,
+        .niche: NicheKind = .none,
+    ) -> !AllocErr void
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
@@ -188,31 +206,43 @@ impl PoolLayoutWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
         TermId.from_raw(raw).ok_or(LayoutErr.UnsupportedIncompleteType)
     }
 
-    fn aggregate(*self, fields: Slice<TermId>, kind: NominalKind, niche: NicheKind) -> ![AllocErr, LayoutErr] TypeLayout {
+    fn aggregate(
+        *self,
+        fields: Slice<TermId>,
+        kind: NominalKind,
+        niche: NicheKind,
+    ) -> ![AllocErr, LayoutErr] TypeLayout {
         var size = 0u64;
         var align = 1u32;
         var offsets = Vec<u64, .A = A, .allocator = alloc>.new();
+
         for i in 0usize..fields.len() {
             let field = self.compute(fields[i].*)!;
             let alignment = (kind == .packed_byte).select(1u32, field.align);
             align = align.max(alignment);
+
             if kind == .enumeration or kind == .shared_storage {
                 if kind == .shared_storage {
                     offsets.try_push(0u64)!;
                 }
+
                 size = size.max(field.size);
                 continue;
             }
+
             let start = pad(size, alignment)!;
             offsets.try_push(start)!;
             size = start.checked_add(field.size).ok_or(LayoutErr.LayoutOverflow)!;
         }
+
         if kind == .enumeration {
             var result = tagged(size, align, fields.len())!;
             result.niche = niche;
+
             return result;
         }
         return error LayoutErr.LayoutOverflow while offsets.len() > u32.MAX.as(usize) - self.offsets.len();
+
         var result = scalar(pad(size, align)!, align, .niche = niche);
         result.fields = ExtraSlice { start: self.offsets.len().as(u32), len: offsets.len().as(u32) }
         self.offsets.try_extend_from_slice(offsets.as_slice())!;
@@ -247,37 +277,56 @@ impl PoolLayoutWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
     fn nominal(*self, id: TermId, tag: RawTermTag) -> ![AllocErr, LayoutErr] TypeLayout {
         let p = self.pool.*;
         let zero = tag == RawTermTag.NOMINAL_NULLARY;
-        let head = if zero { p.data_of(id) } else { p.extra_word(id, 0usize).ok_or(LayoutErr.UnsupportedIncompleteType)! }
-        let def? = self.defs.get(Idx<DeclId>.new(head.as(usize)).unwrap()) else { return error LayoutErr.UnsupportedIncompleteType; }
+        let head = if zero {
+            p.data_of(id)
+        } else {
+            p.extra_word(id, 0usize).ok_or(LayoutErr.UnsupportedIncompleteType)!
+        }
+
+        let def? = self.defs.get(Idx<DeclId>.new(head.as(usize)).unwrap()) else {
+            return error LayoutErr.UnsupportedIncompleteType;
+        }
+
         return self.array_layout(id) while def.kind == .array;
         var fields = Vec<TermId, .A = A, .allocator = alloc>.new();
         var args = Vec<TypeRef, .A = A, .allocator = alloc>.new();
         let n = p.extra_slice(id).len_usize();
+
         for i in 2usize..n.max(2usize) {
             let arg = self.extra(id, i)!;
             args.try_push(TypeRef.pure_core(arg))!;
             continue while def.kind != .product;
             p.collect_product(arg, fields.ref, 0usize)!;
         }
+
         for i in def.fields.start_usize()..def.fields.end_usize() {
             let member = self.members.get(i).unwrap();
-            let applied = if args.is_empty() { member } else { p.try_instantiate(TypeRef.pure_core(member), args.as_slice())!.core }
+            let applied = if args.is_empty() {
+                member
+            } else {
+                p.try_instantiate(TypeRef.pure_core(member), args.as_slice())!.core
+            }
+
             fields.try_push(applied)!;
         }
         if def.kind == .transparent {
             return error LayoutErr.UnsupportedIncompleteType while fields.len() != 1usize;
+
             let raw = fields.get(0usize).unwrap();
             var shape = self.compute(raw)!;
             if shape.niche == .option_case_custom or def.niche != .none {
                 shape.niche = def.niche;
             }
+
             let width = self.try_bit_width(raw)! {
                 .UnsizedType => return shape,
                 e => return error e,
             }
+
             let _ = self.widths.try_insert(id, width)!;
             return shape;
         }
+
         return self.bit_fields(id, fields.as_slice()) while def.kind == .packed_bit;
         self.aggregate(fields.as_slice(), def.kind, def.niche)
     }
@@ -289,7 +338,16 @@ impl PoolLayoutWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
             continue while not self.pool.*.extra_is_term(id, i);
             members.try_push(self.extra(id, i)!)!;
         }
-        self.aggregate(members.as_slice(), if tag == RawTermTag.ERROR_QUALIFIED { NominalKind.enumeration } else { NominalKind.structure }, .none)
+        self
+            .aggregate(
+                members.as_slice(),
+                if tag == RawTermTag.ERROR_QUALIFIED {
+                    NominalKind.enumeration
+                } else {
+                    NominalKind.structure
+                },
+                .none,
+            )
     }
 
     fn shape(*self, id: TermId) -> ![AllocErr, LayoutErr] TypeLayout {
@@ -304,12 +362,15 @@ impl PoolLayoutWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
             3u8 => {
                 let child = TermId.from_raw(d).ok_or(LayoutErr.UnsupportedIncompleteType)!;
                 var inner = self.compute(child)!;
+
                 if inner.niche == NicheKind.none {
                     return tagged(inner.size, inner.align, 2usize);
                 }
+
                 inner.niche = NicheKind.none;
                 inner
             },
+
             4u8 => {
                 -- A borrowed interface carries its own data and table addresses.
                 -- A pointer to that pair still points to ordinary storage.
@@ -317,6 +378,7 @@ impl PoolLayoutWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
                 return error LayoutErr.UnsupportedIncompleteType while not p.contains(child);
                 scalar(p.is_thin_pointer(id).select(1u64, 2u64) * word.as(u64), word, .niche = .non_zero)
             },
+
             6u8..=10u8 or 18u8 => scalar(word.as(u64), word, .niche = .non_zero),
             5u8 => self.compute(TermId.from_raw(d).ok_or(LayoutErr.UnsupportedIncompleteType)!),
             11u8 or 12u8 or 15u8 => self.nominal(id, tag),
@@ -349,15 +411,26 @@ impl PoolLayoutWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
 
     pub fn try_layout_of(*self, core: TermId) -> ![AllocErr, LayoutErr] TypeLayout
     where
-        outcomes modify(self) and read(.heap, .external) and write(.heap, .external) and kill(self.cache_view(), .heap, .external) and system(),
+        outcomes
+            modify(self)
+                and read(.heap, .external)
+                and write(.heap, .external)
+                and kill(self.cache_view(), .heap, .external)
+                and system(),
     {
-        return error LayoutErr.UnsupportedIncompleteType while self.pointer_bytes.* != 4u32 and self.pointer_bytes.* != 8u32;
+        return error LayoutErr.UnsupportedIncompleteType while self.pointer_bytes.* != 4u32
+            and self.pointer_bytes.* != 8u32;
         self.compute(core)
     }
 
     pub fn layout_of(*self, core: TermId) -> !DecideAllocErr(alloc) !LayoutErr TypeLayout
     where
-        outcomes modify(self) and read(.heap, .external) and write(.heap, .external) and kill(self.cache_view(), .heap, .external) and system(),
+        outcomes
+            modify(self)
+                and read(.heap, .external)
+                and write(.heap, .external)
+                and kill(self.cache_view(), .heap, .external)
+                and system(),
     {
         deliver_domain_alloc<alloc>(LayoutErr, self.try_layout_of(core))
     }
@@ -366,7 +439,12 @@ impl PoolLayoutWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
 impl LayoutWorld for PoolLayoutWorld<> {
     fn layout_of(*self, core: TermId) -> !LayoutErr TypeLayout
     where
-        outcomes modify(self) and read(.heap, .external) and write(.heap, .external) and kill(self.cache_view(), .heap, .external) and system(),
+        outcomes
+            modify(self)
+                and read(.heap, .external)
+                and write(.heap, .external)
+                and kill(self.cache_view(), .heap, .external)
+                and system(),
     {
         deliver_domain_alloc<DefaultAllocator.default>(LayoutErr, self.try_layout_of(core))
     }
@@ -377,7 +455,12 @@ impl LayoutWorld for PoolLayoutWorld<> {
 -- parts are collections or individual elements, never storage fields
 -- merely because they occur in a list's extra column.
 impl:products SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
-    fn collect_product(*self, arg: TermId, out: *Vec<TermId, .A = A, .allocator = alloc>, depth: usize) -> ![AllocErr, LayoutErr] void {
+    fn collect_product(
+        *self,
+        arg: TermId,
+        out: *Vec<TermId, .A = A, .allocator = alloc>,
+        depth: usize,
+    ) -> ![AllocErr, LayoutErr] void {
         return error LayoutErr.UnsupportedIncompleteType while depth >= 512usize or not self.contains(arg);
         let tag = self.tag_of(arg);
         let start = when {
@@ -389,23 +472,31 @@ impl:products SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quo
                 return;
             },
         }
+
         let n = self.extra_slice(arg).len_usize();
-        return error LayoutErr.UnsupportedIncompleteType while n < start or self.extra_word(arg, start - 1usize) != (n - start).as(u32);
+        return error LayoutErr.UnsupportedIncompleteType while n < start
+            or self.extra_word(arg, start - 1usize) != (n - start).as(u32);
         for i in start..n {
             let raw = self.extra_word(arg, i).ok_or(LayoutErr.UnsupportedIncompleteType)!;
             let child = TermId.from_raw(raw).ok_or(LayoutErr.UnsupportedIncompleteType)!;
+
             if tag == RawTermTag.VAL_LIST_CONCAT {
                 self.collect_product(child, out, depth + 1usize)!;
                 continue;
             }
-            return error LayoutErr.UnsupportedIncompleteType while not self.contains(child) or self.sort(child) != Sort.ty;
+
+            return error LayoutErr.UnsupportedIncompleteType while not self.contains(child)
+                or self.sort(child) != Sort.ty;
             out.try_push(child)!;
         }
     }
 
     -- Resource analysis projects each returned core through the original
     -- argument's environment. Layout consumes only these same cores.
-    pub fn product_items(*self, arg: TermId) -> !DecideAllocErr(alloc) !LayoutErr Vec<TermId, .A = A, .allocator = alloc> {
+    pub fn product_items(
+        *self,
+        arg: TermId,
+    ) -> !DecideAllocErr(alloc) !LayoutErr Vec<TermId, .A = A, .allocator = alloc> {
         var items = Vec<TermId, .A = A, .allocator = alloc>.new();
         deliver_domain_alloc<alloc>(LayoutErr, self.collect_product(arg, items.ref, 0usize))!;
         items

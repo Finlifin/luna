@@ -24,22 +24,27 @@ fn from_fact(b: *Binder, fact: HirNodeId, ty: TermId, symbol: ?SymId) -> !ElabEr
     let .expr(e) = node.element else { return null; }
     let tag = hir.expr_tag(e).unwrap();
     let fc = b.fc.*;
+
     if tag == .binary and fc.strings.get(node.token.unwrap_or(SymId.EMPTY)) == "==" {
         let left = b.child(fact, 0usize)!;
         return null while symbol.is_some() and hir.node(left).unwrap().name != symbol;
+
         let .expr(lhs) = hir.element(left).unwrap() else { return null; }
         return null while hir.expr_tag(lhs) != .resolved_clause_param or b.resolve(left)! != ty;
         let right = b.child(fact, 1usize)!;
         let .expr(rhs) = hir.element(right).unwrap() else { return null; }
         return null while not (hir.expr_tag(rhs).unwrap() matches .nf_call or .resolved_def or .path);
+
         let known = b.resolve(right)!;
         return null while infra_reflect.head(fc, known).is_none();
         return Evidence.known(known);
     }
+
     return null while tag != .call or node.children.len != 2u32;
     let op = b.child(fact, 0usize)!;
     let .test_type(axis)? = type_members.resolve(b, op)! else { return null; }
     return null while axis != type_members.PRODUCT;
+
     let subject = b.child(fact, 1usize)!;
     return null while symbol.is_some() and hir.node(subject).unwrap().name != symbol;
     let .expr(argument) = hir.element(subject).unwrap() else { return null; }
@@ -78,6 +83,7 @@ fn applicable(b: *Binder, proven: Evidence, candidate: TermId) -> bool {
             return true while ty == candidate;
             return false while infra_reflect.head(fc, ty) != head;
         },
+
         .category(kind) => {
             let symbol? = ingest.compiler_symbol(b.input.*, head) else { return false; }
             return false while infra_eval.builtin_kind(fc.strings.get(symbol).unwrap_or("")) != kind;
@@ -87,15 +93,19 @@ fn applicable(b: *Binder, proven: Evidence, candidate: TermId) -> bool {
     -- A constructor-only fact cannot justify an argument specialization.
     let words = fc.pool.extra_slice(candidate);
     return false while words.len < 2u32;
+
     var bound = Vec<TermId>.new();
     for i in 2usize..words.len_usize() {
         let raw? = fc.pool.extra_word(candidate, i) else { return false; }
         let formal? = TermId.from_raw(raw) else { return false; }
         let tag = fc.pool.tag_of(formal);
-        return false while tag != RawTermTag.BOUND and tag != RawTermTag.BOUND_LARGE and tag != RawTermTag.HOLE;
+        return false while tag != RawTermTag.BOUND
+            and tag != RawTermTag.BOUND_LARGE
+            and tag != RawTermTag.HOLE;
         for j in 0usize..bound.len() {
             return false while bound[j].* == formal;
         }
+
         bound.push(formal);
     }
     true
@@ -107,6 +117,7 @@ fn lookup(b: *Binder, receiver: TermId, key: SymId, view: bool, .symbol: ?SymId 
     while view and fc.pool.tag_of(ty) == RawTermTag.POINTER {
         ty = TermId.from_raw(fc.pool.data_of(ty)).ok_or(ElabErr.InvalidType)!;
     }
+
     let proven = evidence(b, ty, symbol)!.ok_or(ElabErr.UnknownName)!;
     if proven is .known(known) do {
         if infra_reflect.head(fc, known) is nominal? do {
@@ -115,13 +126,16 @@ fn lookup(b: *Binder, receiver: TermId, key: SymId, view: bool, .symbol: ?SymId 
             }
         }
     }
+
     var found: ?DeclId = null;
     let input = b.input.*;
     let count = if input.files is files? do { files.len() } else { 1usize }
+
     for i in 0usize..count {
         let file = if input.files is files? do { files[i] } else { input.hir }
         let range = if input.ranges is ranges? do { ranges[i].* } else { input.range }
         let owners = file.owners_slice();
+
         for j in 0usize..owners.len() {
             let row = owners[j].*;
             continue while row.name != key;
@@ -133,6 +147,7 @@ fn lookup(b: *Binder, receiver: TermId, key: SymId, view: bool, .symbol: ?SymId 
             let parent? = source.relocate(local) else { continue; }
             let item? = source.owner(parent) else { continue; }
             continue while item.item_tag != .impl_def;
+
             var binder = b.nested(parent)!;
             let subject = binder.subject()!;
             continue while not applicable(b, proven, subject);
@@ -162,10 +177,12 @@ fn receiver_inputs(b: *Binder, t: luna_pool.TypeRef) -> !ElabErr Vec<luna_pool.T
     var arena = luna_pool.InferenceArena<>.new();
     var formals = Vec<luna_pool.InferTermId>.new();
     var origins = Vec<luna_pool.InferTermId>.new();
+
     for j in 0usize..hir.node(row.node).unwrap().children.len_usize() {
         let node = b.child(row.node, j)!;
         let item = hir.node(node).unwrap();
         continue while not (item.element matches .clause(.clause_parameter));
+
         let sort = b.domain_sort(node, item);
         if sort == 2u32 {
             if row.item_tag matches .impl_def or .impl_trait_def {
@@ -174,10 +191,12 @@ fn receiver_inputs(b: *Binder, t: luna_pool.TypeRef) -> !ElabErr Vec<luna_pool.T
             }
             continue;
         }
+
         let kind: luna_pool.Sort = if sort == 0u32 { .ty } else { .comptime_val }
         let m = arena.ref.fresh_meta(kind, item.span);
         formals.push(arena.ref.try_intern_term(.meta(m)).unwrap());
     }
+
     formals.extend_from_slice(origins.as_slice());
     return inputs while formals.is_empty();
     let formal = b.receiver()!;
@@ -186,6 +205,7 @@ fn receiver_inputs(b: *Binder, t: luna_pool.TypeRef) -> !ElabErr Vec<luna_pool.T
     let ok = arena.ref.unify_in(fc.pool, receiver_pattern, actual)! {
         _ => return error ElabErr.TypeMismatch,
     }
+
     return error ElabErr.TypeMismatch while not ok;
     for i in 0usize..formals.len() {
         inputs
@@ -202,7 +222,9 @@ test impl_quote_binders_select_global {
     var code = 0u16;
     let direct = expr_tests
         .program(
-            "static g: u32 = 1u32; struct Cell where T, quote .p: lift u32 = g {} trait Tag {} impl Tag for Cell<T, .p = a> where T, quote a: lift u32 {} fn accept(x: T) -> T where T :- Tag { x } fn run(x: Cell<u8>) -> Cell<u8> { accept(x) }",
+            "static g: u32 = 1u32; struct Cell where T, quote .p: lift u32 = g {} trait Tag {} impl "
+            "Tag for Cell<T, .p = a> where T, quote a: lift u32 {} fn accept(x: T) -> T where T :- "
+            "Tag { x } fn run(x: Cell<u8>) -> Cell<u8> { accept(x) }",
             code.ref,
         )! {
         e => std.panic.panic("elab failed {} {}", e'tag_name, code),
@@ -214,7 +236,9 @@ test impl_quote_binders_via_method {
     var code = 0u16;
     let via_method = expr_tests
         .program(
-            "static g: u32 = 1u32; struct Cell where T, quote .p: lift u32 = g {} trait Keep { fn keep(self) -> Self; } impl Keep for Cell<T, .p = a> where quote a: lift u32, T { fn keep(self) -> Self { self } } fn run(x: Cell<u8>) -> Cell<u8> { x.keep() }",
+            "static g: u32 = 1u32; struct Cell where T, quote .p: lift u32 = g {} trait Keep { fn "
+            "keep(self) -> Self; } impl Keep for Cell<T, .p = a> where quote a: lift u32, T { fn "
+            "keep(self) -> Self { self } } fn run(x: Cell<u8>) -> Cell<u8> { x.keep() }",
             code.ref,
         )! {
         e => std.panic.panic("elab failed {} {}", e'tag_name, code),
@@ -227,19 +251,28 @@ test impl_quote_binders_via_local {
     var code = 0u16;
     let via_local = expr_tests
         .program(
-            "struct Cell where T, quote .p: lift u32 = default {} impl Cell<T, .p = a> where quote a: lift u32, T { fn keep(self) -> Self { self } } fn run(x: Cell<u8, .p = p>) -> Cell<u8, .p = p> where quote p: lift u32 { x.keep() }",
+            "struct Cell where T, quote .p: lift u32 = default {} impl Cell<T, .p = a> where quote a: "
+            "lift u32, T { fn keep(self) -> Self { self } } fn run(x: Cell<u8, .p = p>) -> Cell<u8, "
+            ".p = p> where quote p: lift u32 { x.keep() }",
             code.ref,
         )! {
         e => std.panic.panic("elab failed {} {}", e'tag_name, code),
     }
-    std.panic.assert_eq(via_local.ty_of(via_local.root.unwrap()).unwrap(), via_local.locals_slice()[0usize].ty.*);
+    std
+        .panic
+        .assert_eq(
+            via_local.ty_of(via_local.root.unwrap()).unwrap(),
+            via_local.locals_slice()[0usize].ty.*,
+        );
 }
 
 test impl_quote_binders_require_matching_repeated_origins {
     var code = 0u16;
     let good = expr_tests
         .program(
-            "static g: u32 = 1u32; struct Pair where quote a: lift u32, quote b: lift u32 {} trait Tag {} impl Tag for Pair<q, q> where quote q: lift u32 {} fn accept(x: T) -> T where T :- Tag { x } fn run(x: Pair<g,g>) -> Pair<g,g> { accept(x) }",
+            "static g: u32 = 1u32; struct Pair where quote a: lift u32, quote b: lift u32 {} trait "
+            "Tag {} impl Tag for Pair<q, q> where quote q: lift u32 {} fn accept(x: T) -> T where T "
+            ":- Tag { x } fn run(x: Pair<g,g>) -> Pair<g,g> { accept(x) }",
             code.ref,
         )! {
         e => std.panic.panic("elab failed {} {}", e'tag_name, code),
@@ -248,7 +281,10 @@ test impl_quote_binders_require_matching_repeated_origins {
     let other =
         expr_tests
             .program(
-                "static g: u32 = 1u32; static h: u32 = 1u32; struct Pair where quote a: lift u32, quote b: lift u32 {} trait Tag {} impl Tag for Pair<q, q> where quote q: lift u32 {} fn accept(x: T) -> T where T :- Tag { x } fn run(x: Pair<g,h>) -> Pair<g,h> { accept(x) }",
+                "static g: u32 = 1u32; static h: u32 = 1u32; struct Pair where quote a: lift u32, "
+                "quote b: lift u32 {} trait Tag {} impl Tag for Pair<q, q> where quote q: lift u32 {} "
+                "fn accept(x: T) -> T where T :- Tag { x } fn run(x: Pair<g,h>) -> Pair<g,h> { "
+                "accept(x) }",
                 code.ref,
             );
     std.panic.assert(other matches error ElabErr.TypeMismatch);
@@ -258,7 +294,10 @@ test impl_quote_binders_compose_receiver_and_method_environments {
     var code = 0u16;
     let result = expr_tests
         .program(
-            "struct Token where quote .a: lift u32 = default {} impl Token<.a = t> where quote t: lift u32 { fn choose(self, other: Token<.a = q>) -> Token<.a = q> where quote q: lift u32 { other } } fn run(x: Token<.a = p>, y: Token<.a = q>) -> Token<.a = q> where quote p: lift u32, quote q: lift u32 { x.choose<q>(y) }",
+            "struct Token where quote .a: lift u32 = default {} impl Token<.a = t> where quote t: "
+            "lift u32 { fn choose(self, other: Token<.a = q>) -> Token<.a = q> where quote q: lift "
+            "u32 { other } } fn run(x: Token<.a = p>, y: Token<.a = q>) -> Token<.a = q> where quote "
+            "p: lift u32, quote q: lift u32 { x.choose<q>(y) }",
             code.ref,
         )! {
         e => std.panic.panic("mixed quote origins failed {} {}", e'tag_name, code),
@@ -273,7 +312,9 @@ test impl_quote_binders_preserve_witness_environment {
     var code = 0u16;
     let result = expr_tests
         .program(
-            "struct Token where quote .a: lift u32 = default {} trait Keep { fn keep(self) -> Self; } impl Keep for Token<.a = t> where quote t: lift u32 { fn keep(self) -> Self { self } } fn run(x: Token<.a = p>) -> Token<.a = p> where quote p: lift u32 { x.keep() }",
+            "struct Token where quote .a: lift u32 = default {} trait Keep { fn keep(self) -> Self; } "
+            "impl Keep for Token<.a = t> where quote t: lift u32 { fn keep(self) -> Self { self } } "
+            "fn run(x: Token<.a = p>) -> Token<.a = p> where quote p: lift u32 { x.keep() }",
             code.ref,
         )! {
         e => std.panic.panic("witness quote failed {} {}", e'tag_name, code),
@@ -287,7 +328,8 @@ test impl_quote_binders_preserve_witness_environment {
 test impl_quote_binders_resolve_reachability_paths_against_the_declared_carrier {
     var fc = luna_fcu.Fcu<>.new(luna_base.TargetSpec.host_x86_64_linux());
     let text =
-        "struct Store { data: u32, } struct Ticket where quote x: lift *Store {} impl Ticket<x> where quote x: lift *Store { fn read() -> &x.data *u32; }";
+        "struct Store { data: u32, } struct Ticket where quote x: lift *Store {} impl Ticket<x> where "
+        "quote x: lift *Store { fn read() -> &x.data *u32; }";
     let hir = expr_tests.frontend(text, fc.ref.strings);
     let input = input.UnitInput.new(hir.ref, ingest.ingest_file(fc.ref, hir.ref)).unwrap();
     var pt = luna_fcu.PerThread<fc.ref>.new(0u8);

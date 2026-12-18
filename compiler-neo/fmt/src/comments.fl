@@ -18,27 +18,33 @@ impl:render_trivia Layout<A, alloc> where A :- Allocator, quote alloc: lift *A {
         for i in 0usize..pieces.len() {
             let p = pieces[i].*;
             let text = self.slice(p.start.as(u64), p.end().as(u64));
+
             if p.kind == TriviaKind.newline {
                 breaks += 1usize;
                 at_line = true;
                 continue;
             }
+
             if p.kind == TriviaKind.whitespace {
                 if p.start == 0u32 and text.starts_with("\x{FEFF}") {
                     self.lines.raw("\x{FEFF}")!;
                 }
                 continue;
             }
+
             if breaks > 1usize and not self.scope.off.* {
                 self.lines.paragraph()!;
             }
+
             breaks = 0usize;
             when {
-                p.kind == TriviaKind.fmt_directive and (at_line or self.after_opener()) => self.directive(p, text)!,
+                p.kind == TriviaKind.fmt_directive
+                    and (at_line or self.after_opener()) => self.directive(p, text)!,
                 self.scope.off.* => {},
                 p.kind == TriviaKind.block_comment => self.block_comment(text, at_line)!,
                 else => self.comment(text, p, at_line)!,
             }
+
             self.after_comment.* = at_line or p.kind == TriviaKind.block_comment;
             at_line = false;
         }
@@ -61,9 +67,11 @@ impl:render_trivia Layout<A, alloc> where A :- Allocator, quote alloc: lift *A {
             self.lines.finish("")!;
             self.lines.indent.* = self.indent.*;
         }
+
         self.lines.style.* = next.style;
         self.lines.text(text, .tight)!;
         self.lines.finish("")!;
+
         if next.off {
             let end = p.end().as(u64);
             let src = self.source.*;
@@ -73,9 +81,11 @@ impl:render_trivia Layout<A, alloc> where A :- Allocator, quote alloc: lift *A {
                 rest.starts_with("\n") or rest.starts_with("\r") => 1u64,
                 else => 0u64,
             }
+
             self.off_depth.* = self.stack.len();
             self.off_start.* = end + step;
         }
+
         self.scope.* = next;
         self.lines.style.* = next.style;
     }
@@ -96,18 +106,26 @@ impl:render_trivia Layout<A, alloc> where A :- Allocator, quote alloc: lift *A {
         let prefix = if kind == TriviaKind.doc_comment { "---" } else { "--" }
         let body = text.strip_prefix(prefix).unwrap_or(text);
         var normalized = String<.A = A, .allocator = alloc>.new();
-        if self.scope.style.normalize_comments.* and kind == TriviaKind.line_comment and not body.starts_with(" ") {
+        if
+            self.scope.style.normalize_comments.*
+                and kind == TriviaKind.line_comment
+                and not body.starts_with(" ")
+        {
             normalized.try_push_str(prefix)!;
+
             if not body.trim().is_empty() {
                 normalized.try_push_str(" ")!;
             }
+
             normalized.try_push_str(body.trim())!;
         }
         let content = if normalized.is_empty() { text } else { normalized.as_str() }
+
         if not standalone and self.lines.current.*.is_some() {
             let before = self.slice(0u64, piece.start.as(u64));
             let (_, row) = before.rsplit_once("\n").unwrap_or(("", before));
             self.lines.comment_column.* = unicode_kit.display_width(row);
+
             return self.lines.finish(content);
         }
         self.lines.finish("")!;
@@ -124,7 +142,8 @@ impl:render_trivia Layout<A, alloc> where A :- Allocator, quote alloc: lift *A {
         let (_, tail) = before.rsplit_once("\n").unwrap_or(("", before));
         let base = unicode_kit.display_width(tail);
         let (first, rest) = raw.split_once("\n").unwrap();
-        var kept = String<.A = A, .allocator = alloc>.try_from_str(first.strip_suffix("\r").unwrap_or(first))!;
+        var kept =
+            String<.A = A, .allocator = alloc>.try_from_str(first.strip_suffix("\r").unwrap_or(first))!;
         for line in rest.lines() {
             kept.try_push_str(self.lines.newline())!;
             let content = line.trim_start();

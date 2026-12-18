@@ -35,9 +35,17 @@ struct Bound {
 
 derive Clone, Copy for Bound;
 
-fn resume_bound(pt: *PerThread<fc>, u: *UnitElab<>, goal: Bound, wait: WaitKey, seen: u64) -> #await_fact GoalStep where quote fc: *Fcu {
+fn resume_bound(
+    pt: *PerThread<fc>,
+    u: *UnitElab<>,
+    goal: Bound,
+    wait: WaitKey,
+    seen: u64,
+) -> #await_fact GoalStep where quote fc: *Fcu {
     let .changed(_) = await_fact(wait, seen)# else { return .aborted; }
-    let subject = u.inf.freeze_to_type_ref(fc.pool, goal.subject, u.body.body.locals_slice().len().as(u32))! {
+    let subject = u
+        .inf
+        .freeze_to_type_ref(fc.pool, goal.subject, u.body.body.locals_slice().len().as(u32))! {
         _ => return .rejected(.UnresolvedMandatoryObligation),
     }
     var query = requirements.TraitQuery<fc> { pt: pt, u: u }
@@ -48,11 +56,18 @@ fn resume_bound(pt: *PerThread<fc>, u: *UnitElab<>, goal: Bound, wait: WaitKey, 
 }
 
 impl:goals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
-    fn wait_for_bound(*self, b: *Binder, metas: Slice<InferTermId>, subject: TermId, request: HirNodeId) -> !ElabErr void {
+    fn wait_for_bound(
+        *self,
+        b: *Binder,
+        metas: Slice<InferTermId>,
+        subject: TermId,
+        request: HirNodeId,
+    ) -> !ElabErr void {
         let tag = fc.pool.tag_of(subject);
         return while tag != RawTermTag.BOUND and tag != RawTermTag.BOUND_LARGE;
         let (level, index, _) = fc.pool.bound_parts(subject);
         return while level != 0u32 or index.as(usize) >= metas.len();
+
         let open = metas[index.as(usize)].*;
         let u = self.unit.*;
         let .meta(m) = u.inf.term(open).unwrap() else { return; }
@@ -61,14 +76,23 @@ impl:goals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         -- Compound and parameterized predicates are discharged as a whole
         -- once their complete substitution is available.
         return while not b.input.hir.*.node(request).unwrap().children.is_empty();
+
         var args = Vec<TermId>.new();
         let iface = infra_impls.trait_head(b, request, args.ref)!;
         let pt = self.pt.*;
-        let phase: StagePhase = if b.owner.modifiers.is_comptime.* { .comptime_phase } else { .runtime_phase }
+        let phase: StagePhase = if b.owner.modifiers.is_comptime.* {
+            .comptime_phase
+        } else {
+            .runtime_phase
+        }
+
         let query = Bound { subject: open, iface: iface, phase: phase }
-        let answer = select_infer_impl(pt, open, iface, Slice<TypeRef>.empty(), phase, u.overlay, u.inf, u.ptc);
+        let answer =
+            select_infer_impl(pt, open, iface, Slice<TypeRef>.empty(), phase, u.overlay, u.inf, u.ptc);
         let .blocked { wait_key, observed_gen, ... } = answer else { return; }
-        u.scheduler.submit(|| -> #await_fact GoalStep { resume_bound(pt, u, query, wait_key, observed_gen)# })! {
+        u
+            .scheduler
+            .submit(|| -> #await_fact GoalStep { resume_bound(pt, u, query, wait_key, observed_gen)# })! {
             e => return error failed(e),
         }
     }
@@ -85,7 +109,8 @@ impl:goals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             let node = hir.node(edge).unwrap();
             if node.element matches .clause(.clause_parameter) {
                 continue while not has(node.flags, 1024u16);
-                let subject = b.ref.binding(node.name.ok_or(ElabErr.InvalidType)!)!.ok_or(ElabErr.InvalidType)!;
+                let subject =
+                    b.ref.binding(node.name.ok_or(ElabErr.InvalidType)!)!.ok_or(ElabErr.InvalidType)!;
                 self.wait_for_bound(b.ref, metas, subject, b.child(edge, 0usize)!)!;
                 continue;
             }
@@ -101,7 +126,12 @@ impl:goals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
 
     -- The callable signature is an input to lambda checking. The capture
     -- context is an output, so it cannot itself be a reason to suspend.
-    fn closure_input(*self, formal: TermId, metas: Slice<InferTermId>, env: RuntimeEnvId) -> ![luna_pool.FreezeErr, std.mem.AllocErr] TypeRef {
+    fn closure_input(
+        *self,
+        formal: TermId,
+        metas: Slice<InferTermId>,
+        env: RuntimeEnvId,
+    ) -> ![luna_pool.FreezeErr, std.mem.AllocErr] TypeRef {
         let subject = if fc.pool.tag_of(formal) == RawTermTag.CONTEXTUAL_CLOSURE {
             let raw = fc.pool.extra_word(formal, 1usize).ok_or(luna_pool.FreezeErr.InvalidReference)!;
             TermId.from_raw(raw).ok_or(luna_pool.FreezeErr.InvalidReference)!
@@ -112,7 +142,14 @@ impl:goals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         self.unit.*.inf.try_freeze_application(fc.pool, TypeRef.with_env(subject, env), metas, limit)
     }
 
-    fn closure_argument(*self, arg: Argument, formal: TermId, metas: Slice<InferTermId>, env: RuntimeEnvId, target: TypeRef) -> !ElabErr ExprId {
+    fn closure_argument(
+        *self,
+        arg: Argument,
+        formal: TermId,
+        metas: Slice<InferTermId>,
+        env: RuntimeEnvId,
+        target: TypeRef,
+    ) -> !ElabErr ExprId {
         return self.check(arg.source, target) while fc.pool.tag_of(formal) != RawTermTag.CONTEXTUAL_CLOSURE;
         self.site.* = arg.source;
         self.unit.*.budgets.spend(1u64)!;
@@ -131,7 +168,14 @@ impl:goals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         value
     }
 
-    fn resume_closure(*self, arg: Argument, position: usize, formal: TermId, metas: Slice<InferTermId>, env: RuntimeEnvId) -> #await_fact GoalStep {
+    fn resume_closure(
+        *self,
+        arg: Argument,
+        position: usize,
+        formal: TermId,
+        metas: Slice<InferTermId>,
+        env: RuntimeEnvId,
+    ) -> #await_fact GoalStep {
         while true {
             let target = self.closure_input(formal, metas, env)! {
                 luna_pool.FreezeErr.UnresolvedMeta(m) => {
@@ -162,6 +206,7 @@ impl:goals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         let u = self.unit.*;
         let schedule = u.scheduler;
         let first = schedule.answers.len();
+
         if target is d? do {
             self.schedule_bounds(source, d, metas)!;
         }
@@ -171,10 +216,12 @@ impl:goals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         -- have supplied their types. No expression is evaluated twice.
         var numbers = Vec<usize>.new();
         var cursor = 0usize;
+
         while cursor < args.len() + numbers.len() {
             let retry = cursor >= args.len();
             let i = if retry { numbers.get(cursor - args.len()).unwrap() } else { cursor }
             cursor += 1usize;
+
             let a = args.get(i).unwrap();
             continue while a.value.is_some() or a.via_protocol;
             if a.c_argument {
@@ -183,10 +230,13 @@ impl:goals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 let promoted = when {
                     input == TermId.TY_F32 => TermId.TY_F64,
                     input == TermId.TY_I8 or input == TermId.TY_I16 => TermId.TY_I32,
-                    input == TermId.TY_BOOL or input == TermId.TY_U8 or input == TermId.TY_U16 => TermId.TY_I32,
+                    input == TermId.TY_BOOL
+                        or input == TermId.TY_U8
+                        or input == TermId.TY_U16 => TermId.TY_I32,
                     input == TermId.TY_VOID or input == TermId.TY_UNIT => return error ElabErr.InvalidCall,
                     else => input,
                 }
+
                 args[i].value.* = if promoted == input {
                     v
                 } else {
@@ -200,40 +250,53 @@ impl:goals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 }
                 continue;
             }
+
             let formal = self.signature_term(sig, 2usize + a.index)!;
             var expected = self.apply_type(formal, metas, env);
             if expected is domain? do {
                 expected = self.reduce_type_call(domain)!;
             }
+
             if expected.is_none() and not a.defaulted {
                 if self.numeric_default(a.source) is fallback? do {
                     if not retry {
                         numbers.push(i);
                         continue;
                     }
-                    let inner = self.operand_type(TypeRef.with_env(formal, env)).ok_or(ElabErr.InvalidType)!;
+
+                    let inner =
+                        self.operand_type(TypeRef.with_env(formal, env)).ok_or(ElabErr.InvalidType)!;
                     self.infer_argument(inner.core, TypeRef.pure_core(fallback), metas, inner.env)!;
                     expected = self.apply_type(formal, metas, env);
                     return error ElabErr.UnresolvedMandatoryObligation while expected.is_none();
                 }
             }
+
             if expected.is_none() and not a.defaulted and self.kind(a.source) == .closure {
                 let target = self.closure_input(formal, metas, env)! {
                     luna_pool.FreezeErr.UnresolvedMeta(_) => {
-                        schedule.submit(|| -> #await_fact GoalStep { self.resume_closure(a, i, formal, metas, env)# })! {
+                        schedule
+                            .submit(
+                                || -> #await_fact GoalStep {
+                                    self.resume_closure(a, i, formal, metas, env)#
+                                },
+                            )! {
                             err => return error failed(err),
                         }
                         continue;
                     },
+
                     _ => return error ElabErr.InvalidType,
                 }
                 args[i].value.* = self.closure_argument(a, formal, metas, env, target)!;
                 continue;
             }
+
             let value = self.check_argument(a, expected, source)!;
             if expected.is_none() {
                 self.infer_argument(formal, self.value_type(value), metas, env)!;
             }
+
             args[i].value.* = value;
         }
 
@@ -242,17 +305,21 @@ impl:goals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         while true {
             var pending: ?WaitKey = null;
             var published = false;
+
             for j in 0usize..metas.len() {
                 let .meta(m) = u.inf.term(metas[j].*).unwrap() else { continue; }
                 let key = WaitKey.meta_var(m);
+
                 if u.inf.solution(m).is_none() {
                     pending = key;
                     continue;
                 }
+
                 continue while not schedule.waiting_for(key);
                 schedule.publish(key)! {
                     err => return error failed(err),
                 }
+
                 published = true;
             }
             let key? = pending else { break; }
@@ -260,11 +327,13 @@ impl:goals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             schedule.producer_failed(key)! {
                 err => return error failed(err),
             }
+
             return error ElabErr.UnresolvedMandatoryObligation;
         }
         schedule.drain()! {
             err => return error failed(err),
         }
+
         while schedule.answers.len() > first {
             let result = schedule.answers.pop().unwrap();
             args[result.index].value.* = result.value;
@@ -274,7 +343,9 @@ impl:goals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
 
 test numeric_arguments_wait_for_independent_evidence_before_defaulting {
     var code = 0u16;
-    let supplied = "fn same(x:T,y:T) where T {} fn run(x:u128,y:f32,z:i8) { same(0,x); same(1.0,y); same(-128,z); same(0x7e,1u8); }";
+    let supplied =
+        "fn same(x:T,y:T) where T {} fn run(x:u128,y:f32,z:i8) { same(0,x); same(1.0,y); "
+        "same(-128,z); same(0x7e,1u8); }";
     let body = expr_tests.program(supplied, code.ref)! {
         _ => std.panic.panic("a generic argument was defaulted too early {}", code),
     }
@@ -292,7 +363,10 @@ test numeric_arguments_wait_for_independent_evidence_before_defaulting {
         }
         std.panic.assert(found);
     }
-    let defaults = expr_tests.program("fn pair(x:T,y:T) where T {} fn run() { pair(1,2); pair(2.5,3.0); }", code.ref).unwrap();
+    let defaults =
+        expr_tests
+            .program("fn pair(x:T,y:T) where T {} fn run() { pair(1,2); pair(2.5,3.0); }", code.ref)
+            .unwrap();
     var ints = 0u32;
     var floats = 0u32;
     for i in 0usize..defaults.expr_count() {
@@ -302,8 +376,10 @@ test numeric_arguments_wait_for_independent_evidence_before_defaulting {
     }
     std.panic.assert_eq(ints, 2u32);
     std.panic.assert_eq(floats, 2u32);
-    let overflow = expr_tests.program("fn same(x:T,y:T) where T {} fn run(x:u8) { same(256,x); }", code.ref);
+    let overflow =
+        expr_tests.program("fn same(x:T,y:T) where T {} fn run(x:u8) { same(256,x); }", code.ref);
     std.panic.assert(overflow matches error ElabErr.TypeMismatch);
-    let explicit = expr_tests.program("fn same(x:T,y:T) where T {} fn run(x:u8) { same(1i32,x); }", code.ref);
+    let explicit =
+        expr_tests.program("fn same(x:T,y:T) where T {} fn run(x:u8) { same(1i32,x); }", code.ref);
     std.panic.assert(explicit matches error ElabErr.TypeMismatch);
 }

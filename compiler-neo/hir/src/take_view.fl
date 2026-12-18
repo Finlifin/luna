@@ -62,7 +62,9 @@ where
         let text = ast.token_text(ast.focus_token(view)?)?;
         let kind = kind_of(text)?;
         return null while cast and kind != HirTakeViewKind.take_intrinsic;
-        return null while called and kind != HirTakeViewKind.take_intrinsic and kind != HirTakeViewKind.take_ref_cell;
+        return null while called
+            and kind != HirTakeViewKind.take_intrinsic
+            and kind != HirTakeViewKind.take_ref_cell;
         ViewPlan {
             kind: kind,
             operand: ast.child(view, 0usize)?,

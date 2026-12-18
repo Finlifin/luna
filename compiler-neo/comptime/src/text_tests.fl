@@ -24,7 +24,12 @@ fn text_host(strings: *StringPool<>, request: HostObserveReq) -> HostObserveRepl
     }
 }
 
-fn evaluate(strings: *StringPool<>, pool: *SemanticPool<>, body: *BodyIr<>, bytecode: bool) -> !ComptimeErr TermId {
+fn evaluate(
+    strings: *StringPool<>,
+    pool: *SemanticPool<>,
+    body: *BodyIr<>,
+    bytecode: bool,
+) -> !ComptimeErr TermId {
     var budget = VmBudget.default_budget();
     let args = Slice<TermId>.empty();
     if bytecode {

@@ -29,14 +29,35 @@ test comptime_val_64bit_and_bc_inst_32bit_layouts {
 }
 
 test exact_immediate_codecs {
-    for bits in [0u64, 0x8000000000000000u64, 0x7ff0000000000000u64, 0xfff0000000000000u64, 0x7ff0000000000123u64, 0xfff800000000cafeu64] {
+    for
+        bits in [
+            0u64,
+            0x8000000000000000u64,
+            0x7ff0000000000000u64,
+            0xfff0000000000000u64,
+            0x7ff0000000000123u64,
+            0xfff800000000cafeu64,
+        ]
+    {
         std.panic.assert_eq(ComptimeVal.from_f64_bits(bits).unwrap().as_f64_bits().unwrap(), bits);
     }
     std.panic.assert(ComptimeVal.from_f64_bits(1u64).is_none());
-    std.panic.assert_eq(ComptimeVal.from_i64(-72057594037927936i64).unwrap().as_i64(), -72057594037927936i64);
+    std
+        .panic
+        .assert_eq(ComptimeVal.from_i64(-72057594037927936i64).unwrap().as_i64(), -72057594037927936i64);
     std.panic.assert(ComptimeVal.from_u64(144115188075855872u64).is_none());
-    std.panic.assert_eq(ComptimeVal.from_u64(8u64, .size = true).unwrap().imm_subtag().unwrap().as(u8), ComptimeVal.IMM_USIZE_SMALL.as(u8));
-    std.panic.assert_eq(ComptimeVal.from_i64(-1i64, .size = true).unwrap().imm_subtag().unwrap().as(u8), ComptimeVal.IMM_ISIZE_SMALL.as(u8));
+    std
+        .panic
+        .assert_eq(
+            ComptimeVal.from_u64(8u64, .size = true).unwrap().imm_subtag().unwrap().as(u8),
+            ComptimeVal.IMM_USIZE_SMALL.as(u8),
+        );
+    std
+        .panic
+        .assert_eq(
+            ComptimeVal.from_i64(-1i64, .size = true).unwrap().imm_subtag().unwrap().as(u8),
+            ComptimeVal.IMM_ISIZE_SMALL.as(u8),
+        );
     std.panic.assert_eq(ComptimeVal.from_narrow(3u8, u32.MAX).unwrap().raw32(), u32.MAX);
     std.panic.assert_eq(ComptimeVal.from_char(0x10FFFFu32).unwrap().as_char(), 0x10FFFFu32);
     std.panic.assert(ComptimeVal.from_char(0xd800u32).is_none());

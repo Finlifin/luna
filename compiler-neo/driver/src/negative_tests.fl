@@ -27,7 +27,11 @@ fn repair(code: u16, invalid: str, valid: str) {
 }
 
 test pointer_read_requires_a_declared_footprint {
-    repair(7301u16, "pub fn peek(p:*u32) -> u32 where outcomes empty() { p.* }", "pub fn peek(p:*u32) -> u32 where outcomes read(p) { p.* }");
+    repair(
+        7301u16,
+        "pub fn peek(p:*u32) -> u32 where outcomes empty() { p.* }",
+        "pub fn peek(p:*u32) -> u32 where outcomes read(p) { p.* }",
+    );
 }
 
 test immediate_handler_arm_requests_use_the_outer_row {
@@ -41,8 +45,10 @@ test immediate_handler_arm_requests_use_the_outer_row {
 test possible_kill_across_a_join_invalidates_only_overlapping_views {
     repair(
         7302u16,
-        "pub fn destroy(p:*u32) where outcomes kill(p) {} fn invalid(n:u32,t:bool) -> u32 { let p = n.ref; if t { destroy(n.ref); } p.* }",
-        "pub fn destroy(p:*u32) where outcomes kill(p) {} fn valid(n:u32,m:u32,t:bool) -> u32 { let p = n.ref; if t { destroy(m.ref); } p.* }",
+        "pub fn destroy(p:*u32) where outcomes kill(p) {} fn invalid(n:u32,t:bool) -> u32 { let p = "
+        "n.ref; if t { destroy(n.ref); } p.* }",
+        "pub fn destroy(p:*u32) where outcomes kill(p) {} fn valid(n:u32,m:u32,t:bool) -> u32 { let p "
+        "= n.ref; if t { destroy(m.ref); } p.* }",
     );
 }
 
@@ -51,22 +57,30 @@ test private_borrow_inference_does_not_cross_a_public_boundary {
 }
 
 test stack_escape_through_an_alias {
-    repair(7306u16, "fn alias(n:u32) -> *u32 { let p = n.ref; p }", "fn alias(n:u32) -> u32 { let p = n.ref; p.* }");
+    repair(
+        7306u16,
+        "fn alias(n:u32) -> *u32 { let p = n.ref; p }",
+        "fn alias(n:u32) -> u32 { let p = n.ref; p.* }",
+    );
 }
 
 test caller_proves_separation_even_without_an_outcomes_clause {
     repair(
         7307u16,
-        "pub fn disjoint(a:*u32,b:*u32) where requires separated(a,b) {} fn alias(n:u32) { disjoint(n.ref,n.ref); }",
-        "pub fn disjoint(a:*u32,b:*u32) where requires separated(a,b) {} fn distinct(n:u32,m:u32) { disjoint(n.ref,m.ref); }",
+        "pub fn disjoint(a:*u32,b:*u32) where requires separated(a,b) {} fn alias(n:u32) { "
+        "disjoint(n.ref,n.ref); }",
+        "pub fn disjoint(a:*u32,b:*u32) where requires separated(a,b) {} fn distinct(n:u32,m:u32) { "
+        "disjoint(n.ref,m.ref); }",
     );
 }
 
 test trait_method_implementation_respects_the_interface_bound {
     repair(
         7308u16,
-        "struct Pt {} trait Read { fn value(self,p:*u32) -> u32 where outcomes empty(); } impl Read for Pt { fn value(self,p:*u32) -> u32 { p.* } }",
-        "struct Pt {} trait Read { fn value(self,p:*u32) -> u32 where outcomes read(p); } impl Read for Pt { fn value(self,p:*u32) -> u32 { p.* } }",
+        "struct Pt {} trait Read { fn value(self,p:*u32) -> u32 where outcomes empty(); } impl Read "
+        "for Pt { fn value(self,p:*u32) -> u32 { p.* } }",
+        "struct Pt {} trait Read { fn value(self,p:*u32) -> u32 where outcomes read(p); } impl Read "
+        "for Pt { fn value(self,p:*u32) -> u32 { p.* } }",
     );
 }
 
@@ -110,14 +124,24 @@ test pointer_cell_and_pointee_have_distinct_footprints {
 test connect_cannot_publish_local_storage_to_the_caller {
     repair(
         7306u16,
-        "pub fn save(a:*u32,b:**u32) where outcomes connect(a,b) {} fn bad(n:u32,b:**u32) { save(n.ref,b); }",
-        "pub fn save(a:*u32,b:**u32) where outcomes connect(a,b) {} fn good(a:*u32,p:*u32) { save(a,p.ref); }",
+        "pub fn save(a:*u32,b:**u32) where outcomes connect(a,b) {} fn bad(n:u32,b:**u32) { "
+        "save(n.ref,b); }",
+        "pub fn save(a:*u32,b:**u32) where outcomes connect(a,b) {} fn good(a:*u32,p:*u32) { "
+        "save(a,p.ref); }",
     );
 }
 
 test explicit_return_roots_are_checked_after_operand_typing {
-    repair(7304u16, "pub fn borrow(p:*u32,q:*u32) -> &p *u32 { q }", "pub fn borrow(p:*u32,q:*u32) -> &q *u32 { q }");
-    repair(7304u16, "fn borrow(p:*u32,q:*u32) -> &p *u32 { q }", "fn borrow(p:*u32,q:*u32,b:bool) -> &p &q *u32 { if b { p } else { q } }");
+    repair(
+        7304u16,
+        "pub fn borrow(p:*u32,q:*u32) -> &p *u32 { q }",
+        "pub fn borrow(p:*u32,q:*u32) -> &q *u32 { q }",
+    );
+    repair(
+        7304u16,
+        "fn borrow(p:*u32,q:*u32) -> &p *u32 { q }",
+        "fn borrow(p:*u32,q:*u32,b:bool) -> &p &q *u32 { if b { p } else { q } }",
+    );
 }
 
 test declared_reachability_keeps_field_ordinals {
@@ -139,14 +163,19 @@ test only_direct_observation_inherits_a_value_receiver_contract {
     var options = SessionOptions.default_options();
     options.no_cache = true;
     var engine = DriverEngine<>.new(options);
-    let req = requests.SemanticRequest { path: path.as_str(), sysroot: "compiler-neo/driver/fixtures/wave5/sysroot" }
+    let req = requests.SemanticRequest {
+        path: path.as_str(),
+        sysroot: "compiler-neo/driver/fixtures/wave5/sysroot",
+    }
     let methods = "trait Inspect { ^attrs.purity.value_receiver pure fn tag(*self) -> u32; } ";
     let cases =
         [
-            "struct Header { kind: *u32 } impl Inspect for Header { pure fn tag(*self) -> u32 { self.*.kind.* } }",
+            "struct Header { kind: *u32 } impl Inspect for Header { pure fn tag(*self) -> u32 { "
+            "self.*.kind.* } }",
             "struct Header { kind: u32 } impl Inspect for Header { fn tag(*self) -> u32 { self.*.kind } }",
             "^attrs.purity.value_receiver pure fn invalid(p: *u32) -> u32 { p.* }",
-            "struct Header { kind: u32 } impl Inspect for Header { pure fn tag(*self) -> u32 { self.*.kind } }",
+            "struct Header { kind: u32 } impl Inspect for Header { pure fn tag(*self) -> u32 { "
+            "self.*.kind } }",
         ];
     let errors = [7501u16, 7308u16, 5200u16, 0u16];
     for i in 0usize..cases.len() {
@@ -167,7 +196,8 @@ test projected_constant_orders_dependencies_and_rejects_member_cycles {
     repair(
         5230u16,
         "struct Clock { pub const BASE:u32 = Clock.BASE; } pub const BASE:u32 = Clock.BASE;",
-        "struct Clock { pub const BASE:u32 = 42u32; } pub const BASE:u32 = Clock.BASE; pub fn read() -> u32 { BASE }",
+        "struct Clock { pub const BASE:u32 = 42u32; } pub const BASE:u32 = Clock.BASE; pub fn read() "
+        "-> u32 { BASE }",
     );
 }
 
@@ -182,6 +212,8 @@ test initializers_collect_independent_cycles_without_cascading_into_the_reader {
     for i in 0usize..2usize {
         std.panic.assert_eq(broken.diagnostics[i].code.*.number, 5230u16);
     }
-    engine.set_overlay(req.path, "const A:u32 = 1u32; const B:u32 = 2u32; pub const C:u32 = A + B;").unwrap();
+    engine
+        .set_overlay(req.path, "const A:u32 = 1u32; const B:u32 = 2u32; pub const C:u32 = A + B;")
+        .unwrap();
     std.panic.assert_eq(engine.execute_semantic(.check_cmd, req).unwrap().exit_code, 0i32);
 }

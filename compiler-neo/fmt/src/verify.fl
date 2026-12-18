@@ -54,11 +54,16 @@ fn comment_count(trivia: Slice<TriviaPiece>) -> usize {
     count
 }
 
-fn fingerprint(tree: *AstTree<map, file>, tokens: *TokenStream<map, file>) -> Fingerprint where quote map: *SourceMap, quote file: FileId {
+fn fingerprint(
+    tree: *AstTree<map, file>,
+    tokens: *TokenStream<map, file>,
+) -> Fingerprint where quote map: *SourceMap, quote file: FileId {
     var hash = Blake3Hasher.new();
     var comments = 0usize;
     for i in 0usize..tokens.len() {
-        comments += comment_count(tokens.leading_trivia(token(i))) + comment_count(tokens.trailing_trivia(token(i)));
+        comments +=
+            comment_count(tokens.leading_trivia(token(i)))
+                + comment_count(tokens.trailing_trivia(token(i)));
     }
     var imports = Vec<Key>.new();
     let items = tree.top_levels();
@@ -102,16 +107,24 @@ fn analyze_snapshot(layout: bool) -> !FormatErr Snapshot where quote map: *Sourc
             failed = failed or d.severity == .error_sev;
         },
     }
+
     var stream = lexed! {
         _ => return error FormatErr.ParseFailed,
     }
+
     var tree = parse_file<map, file>(stream.ref, strings.ref)# {
         emit_diag(d) => {
             failed = failed or d.severity == .error_sev;
         },
     }
+
     return error FormatErr.ParseFailed while failed;
-    var snapshot = Snapshot { marks: Vec<Mark>.new(), trivia: Vec<TriviaPiece>.new(), fingerprint: fingerprint(tree.ref, stream.ref) }
+    var snapshot = Snapshot {
+        marks: Vec<Mark>.new(),
+        trivia: Vec<TriviaPiece>.new(),
+        fingerprint: fingerprint(tree.ref, stream.ref),
+    }
+
     if layout {
         plan.plan(tree.ref, stream.ref, snapshot.marks.ref, snapshot.trivia.ref);
     }

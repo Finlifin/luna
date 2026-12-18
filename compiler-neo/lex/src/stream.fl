@@ -80,6 +80,7 @@ where
     }
 
     pub fn len(*self) -> usize = self.hot.len();
+
     pub fn is_empty(*self) -> bool = self.hot.is_empty();
 
     pub fn kinds_slice(*self) -> &self.hot_view() Slice<TokenKind> {
@@ -115,13 +116,17 @@ where
     }
 
     pub fn leading_trivia(*self, id: TokenId) -> &self.trivia_view() Slice<TriviaPiece> {
-        let range? = self.trivia_ranges.col_get(.leading, id.index()) else { return Slice<TriviaPiece>.empty(); }
+        let range? = self.trivia_ranges.col_get(.leading, id.index()) else {
+            return Slice<TriviaPiece>.empty();
+        }
         let full = self.trivia.as_slice();
         full.slice(range.start_usize(), range.end_usize()).unwrap_or(Slice<TriviaPiece>.empty())
     }
 
     pub fn trailing_trivia(*self, id: TokenId) -> &self.trivia_view() Slice<TriviaPiece> {
-        let range? = self.trivia_ranges.col_get(.trailing, id.index()) else { return Slice<TriviaPiece>.empty(); }
+        let range? = self.trivia_ranges.col_get(.trailing, id.index()) else {
+            return Slice<TriviaPiece>.empty();
+        }
         let full = self.trivia.as_slice();
         full.slice(range.start_usize(), range.end_usize()).unwrap_or(Slice<TriviaPiece>.empty())
     }
@@ -157,7 +162,11 @@ where
     requires SA :- Allocator,
     quote salloc: lift *SA,
     outcomes
-        modify(strings, A.as(Allocator).alloc_state_view(allocator), SA.as(Allocator).alloc_state_view(salloc))
+        modify(
+            strings,
+            A.as(Allocator).alloc_state_view(allocator),
+            SA.as(Allocator).alloc_state_view(salloc),
+        )
             and read(map.buffer(), .external)
             and write(.external)
             and kill(strings.buffer(), strings.meta_view(), .heap)

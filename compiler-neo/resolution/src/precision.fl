@@ -24,25 +24,31 @@ impl Shape {
         return false while fuel.* == 0u32 or level >= 128u32 or not pool.contains(id);
         fuel.* -= 1u32;
         let tag = pool.tag_of(id);
+
         if tag == RawTermTag.BOUND or tag == RawTermTag.BOUND_LARGE {
             let (d, i, _) = pool.bound_parts(id);
             if d == binders {
                 self.variable.* = level.min(self.variable.*.unwrap_or(level));
                 self.slots.* = self.slots.*.max(i.saturating_add(1u32));
+
                 return true;
             }
         }
+
         let refine = tag == RawTermTag.REFINED and pool.extra_slice(id).len == 2u32;
         let next = level + refine.select(0u32, 1u32);
         self.concrete.* = self.concrete.*.max(next);
+
         if data_is_term(tag) {
             let sub = TermId.from_raw(pool.data_of(id)).unwrap();
             return self.count(pool, sub, next, binders, fuel);
         }
+
         let inner = binders + (tag == RawTermTag.FUNCTION).select(1u32, 0u32);
         let n = if refine { 1usize } else { pool.extra_slice(id).len_usize() }
         for i in 0usize..n {
             continue while not pool.extra_is_term(id, i);
+
             let child = TermId.from_raw(pool.extra_word(id, i).unwrap()).unwrap();
             return false while not self.count(pool, child, next, inner, fuel);
         }

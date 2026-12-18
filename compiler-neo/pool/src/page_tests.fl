@@ -66,7 +66,8 @@ impl Task for LaneJob {
         for i in 0u32..257u32 {
             let head = self.group * 257u32 + i;
             let payload = [head, 2u32, TermId.TY_U8.raw_u32(), TermId.TY_U64.raw_u32()];
-            let own = self.target.intern(RawTermTag.NORMAL_FORM_TYPE, 0u32, payload.as_slice(), .local = local);
+            let own =
+                self.target.intern(RawTermTag.NORMAL_FORM_TYPE, 0u32, payload.as_slice(), .local = local);
             std.panic.assert_eq(self.target.extra_word(own, 0usize), head);
             let limit = self.target.lane_len(7u8);
             let last = TermId.pack(7u8, (limit - 1usize).as(u32)).unwrap();
@@ -114,25 +115,45 @@ impl Task for MountJob {
         let symbol = SymId.new(18u32).unwrap();
         let tag = RawTermTag.VAL_SYMBOL;
         let fields = [1u32, symbol.raw_u32(), TermId.TY_I32.raw_u32()];
+
         if self.lane < 128u8 {
             let local = PoolLocal.new(self.lane).unwrap();
             for _ in 0usize..64usize {
                 let record = pool.intern(RawTermTag.RECORD, 0u32, fields.as_slice(), .local = local);
                 std.panic.assert_eq(pool.extra_word(record, 1usize), symbol.raw_u32());
+
                 let value = pool.alloc_term(tag, symbol.raw_u32());
                 std.panic.assert_eq(pool.data_of(value), symbol.raw_u32());
             }
+
             return Control.proceed;
         }
         var table = Vec<SymId>.new();
         table.push(SymId.EMPTY);
         table.push(symbol);
-        let image = ReadonlyLane.new(symbol_image(tag), 66usize, 3usize, Vec<TermId>.new(), .indexed_prefix = 66u32, .symbol_remap = table).unwrap();
+
+        let image =
+            ReadonlyLane
+                .new(
+                    symbol_image(tag),
+                    66usize,
+                    3usize,
+                    Vec<TermId>.new(),
+                    .indexed_prefix = 66u32,
+                    .symbol_remap = table,
+                )
+                .unwrap();
         pool.mount_readonly_lane(self.lane, image)! {
             _ => std.panic.panic("mount lane"),
         }
+
         std.panic.assert_eq(pool.mapped_term(self.lane, 64u32), pool.alloc_term(tag, symbol.raw_u32()));
-        std.panic.assert_eq(pool.mapped_term(self.lane, 65u32), pool.intern(RawTermTag.RECORD, 0u32, fields.as_slice()));
+        std
+            .panic
+            .assert_eq(
+                pool.mapped_term(self.lane, 65u32),
+                pool.intern(RawTermTag.RECORD, 0u32, fields.as_slice()),
+            );
         Control.proceed
     }
 }

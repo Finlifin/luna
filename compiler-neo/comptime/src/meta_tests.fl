@@ -1,4 +1,12 @@
-use engine.{ComptimeErr, VmBudget, compile_body_to_bc, comptime_host_observe, comptime_side_effect, eval_bytecode, eval_tier0}
+use engine.{
+    ComptimeErr,
+    VmBudget,
+    compile_body_to_bc,
+    comptime_host_observe,
+    comptime_side_effect,
+    eval_bytecode,
+    eval_tier0,
+}
 use execution_tests.{builder, ty}
 use luna_base.{DeclId, SymId}
 use luna_body_ir.{BodyIr, BodyIrBuilder, BodyOperand, ExprId, IntrinsicOperation, LocalMeta, RawOp}
@@ -7,7 +15,13 @@ use meta_session.{FrozenFunction, IirParameter, MetaSession, PatternConstant}
 use std.prelude.*;
 use val.ComptimeVal;
 
-fn evaluate(pool: *SemanticPool<>, body: *BodyIr<>, session: *MetaSession, compiled: bool, .allow: bool = false) -> !ComptimeErr TermId {
+fn evaluate(
+    pool: *SemanticPool<>,
+    body: *BodyIr<>,
+    session: *MetaSession,
+    compiled: bool,
+    .allow: bool = false,
+) -> !ComptimeErr TermId {
     var budget = VmBudget.default_budget();
     let args = Slice<TermId>.empty();
     if compiled {
@@ -70,7 +84,11 @@ test iir_snapshots_check_identity_and_materialize_each_query_in_both_tiers {
             6usize or 7usize => TermId.TY_OBJECT,
             _ => TermId.TY_STR,
         }
-        let t = if j == 0usize { TermId.TY_BOOL } else { pool.alloc_term(RawTermTag.OPTIONAL, inner.raw_u32()) }
+        let t = if j == 0usize {
+            TermId.TY_BOOL
+        } else {
+            pool.alloc_term(RawTermTag.OPTIONAL, inner.raw_u32())
+        }
         var b = builder();
         let handle = b.push_expr(RawOp.LIT_U64, active.id(), ty(TermId.TY_USIZE));
         let root = call(b.ref, ops[j].*, [handle].as_slice(), t);
@@ -86,7 +104,11 @@ test iir_snapshots_check_identity_and_materialize_each_query_in_both_tiers {
             std.panic.assert_eq(pool.tag_of(value), RawTermTag.VAL_OPT_SOME);
             std.panic.assert_eq(pool.tag_of(stale), RawTermTag.VAL_OPT_NONE);
             let child = TermId.from_raw(pool.extra_word(value, 1usize).unwrap()).unwrap();
-            let payload = if j >= 6usize { TermId.from_raw(pool.extra_word(child, 3usize).unwrap()).unwrap() } else { child }
+            let payload = if j >= 6usize {
+                TermId.from_raw(pool.extra_word(child, 3usize).unwrap()).unwrap()
+            } else {
+                child
+            }
             std.panic.assert_eq(pool.data_of(payload), expected[j].*);
         }
     }
@@ -114,10 +136,22 @@ test staged_artifact_needs_permission_and_successful_evaluation {
         var active = snapshot(pool.ref);
         let good = artifact(active.id(), false);
         let bad = artifact(active.id(), true);
-        std.panic.assert_eq(evaluate(pool.ref, good.ref, active.ref, i != 0usize).unwrap(), TermId.VAL_FALSE);
-        std.panic.assert(evaluate(pool.ref, bad.ref, active.ref, i != 0usize, .allow = true) matches error ComptimeErr.DivideByZero);
+        std
+            .panic
+            .assert_eq(evaluate(pool.ref, good.ref, active.ref, i != 0usize).unwrap(), TermId.VAL_FALSE);
+        std
+            .panic
+            .assert(
+                evaluate(pool.ref, bad.ref, active.ref, i != 0usize, .allow = true)
+                    matches error ComptimeErr.DivideByZero,
+            );
         std.panic.assert(active.emitted().is_empty());
-        std.panic.assert_eq(evaluate(pool.ref, good.ref, active.ref, i != 0usize, .allow = true).unwrap(), TermId.VAL_TRUE);
+        std
+            .panic
+            .assert_eq(
+                evaluate(pool.ref, good.ref, active.ref, i != 0usize, .allow = true).unwrap(),
+                TermId.VAL_TRUE,
+            );
         std.panic.assert_eq(active.emitted().len(), 1usize);
         std.panic.assert_eq(active.emitted()[0usize].content.*.raw_u32(), 9u32);
     }
@@ -130,7 +164,14 @@ test checked_fragments_preserve_unbound_ports_and_isolate_substitutions {
     let layout = [t.raw_u32(), 1u32, name.raw_u32(), t.raw_u32()];
     let code = pool.intern(RawTermTag.CONTEXTUAL_CODE, 0u32, layout.as_slice());
     var b = builder();
-    let data = LocalMeta { name: name, ty: ty(t), is_mutable: false, is_comptime: false, is_param: false, is_env_param: false }
+    let data = LocalMeta {
+        name: name,
+        ty: ty(t),
+        is_mutable: false,
+        is_comptime: false,
+        is_param: false,
+        is_env_param: false,
+    }
     let port = b.push_local(data).unwrap();
     let value = b.local_read(port).unwrap();
     let items = [BodyOperand.word(1u32), .symbol(name), .local(port)];
@@ -144,16 +185,22 @@ test checked_fragments_preserve_unbound_ports_and_isolate_substitutions {
         let token = evaluate(pool.ref, body.ref, session.ref, tier != 0usize).unwrap();
         let raw = TermId.from_raw(pool.extra_word(token, 4usize).unwrap()).unwrap();
         let expr = pool.data_of(raw);
-        std.panic.assert(session.prepare(pool.ref, expr, true, false) matches error ComptimeErr.InvalidQuote);
+        std
+            .panic
+            .assert(session.prepare(pool.ref, expr, true, false) matches error ComptimeErr.InvalidQuote);
         std.panic.assert(session.attach(expr, name, wrong) matches error ComptimeErr.InvalidQuote);
         let ready = session.attach(expr, name, a).unwrap();
         std.panic.assert(session.attach(ready, name, a) matches error ComptimeErr.InvalidQuote);
-        std.panic.assert(session.prepare(pool.ref, ready, false, true) matches error ComptimeErr.InvalidQuote);
+        std
+            .panic
+            .assert(session.prepare(pool.ref, ready, false, true) matches error ComptimeErr.InvalidQuote);
         let (index, output) = session.prepare(pool.ref, ready, true, false).unwrap();
         std.panic.assert_eq(index, 0u32);
         std.panic.assert(output.is_none());
         std.panic.assert_eq(session.preparations()[0usize].*, meta_session.Preparation.check(ready));
-        std.panic.assert(session.prepare(pool.ref, expr, true, false) matches error ComptimeErr.InvalidQuote);
+        std
+            .panic
+            .assert(session.prepare(pool.ref, expr, true, false) matches error ComptimeErr.InvalidQuote);
     }
 }
 
@@ -174,8 +221,18 @@ test pattern_constant_checks_session_shape_and_integer_range {
         let body = b.finish(root).unwrap();
         for tier in 0usize..2usize {
             let term = evaluate(pool.ref, body.ref, session.ref, tier != 0usize).unwrap();
-            std.panic.assert_eq(pool.tag_of(term), if i == 0usize { RawTermTag.VAL_OPT_SOME } else { RawTermTag.VAL_OPT_NONE });
-            std.panic.assert(evaluate(pool.ref, body.ref, wrong.ref, tier != 0usize) matches error ComptimeErr.InvalidQuote);
+            std
+                .panic
+                .assert_eq(
+                    pool.tag_of(term),
+                    if i == 0usize { RawTermTag.VAL_OPT_SOME } else { RawTermTag.VAL_OPT_NONE },
+                );
+            std
+                .panic
+                .assert(
+                    evaluate(pool.ref, body.ref, wrong.ref, tier != 0usize)
+                        matches error ComptimeErr.InvalidQuote,
+                );
         }
     }
 }

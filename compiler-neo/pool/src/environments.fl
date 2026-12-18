@@ -107,7 +107,11 @@ impl:environments SemanticPool<.A = A, .allocator = alloc> where A :- Allocator,
         self.try_intern_env(result.as_slice())
     }
 
-    pub fn compose_env(*self, sigma: RuntimeEnvId, theta: RuntimeEnvId) -> !DecideAllocErr(alloc) RuntimeEnvId
+    pub fn compose_env(
+        *self,
+        sigma: RuntimeEnvId,
+        theta: RuntimeEnvId,
+    ) -> !DecideAllocErr(alloc) RuntimeEnvId
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))

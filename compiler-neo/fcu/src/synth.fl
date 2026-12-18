@@ -68,7 +68,9 @@ fn entry(pool: *SemanticPool<>, term: TermId, pos: usize) -> ?TermId {
 }
 
 fn count(pool: *SemanticPool<>, term: TermId) -> ?usize {
-    return null while not pool.contains(term) or pool.tag_of(term) != RawTermTag.VAL_NOMINAL or pool.extra_word(term, 1usize) != u32.MAX;
+    return null while not pool.contains(term)
+        or pool.tag_of(term) != RawTermTag.VAL_NOMINAL
+        or pool.extra_word(term, 1usize) != u32.MAX;
     let n = pool.extra_word(term, 2usize)?.as(usize);
     return null while pool.extra_slice(term).len_usize() != n + 3usize;
     n
@@ -92,28 +94,42 @@ impl SynthDefinition {
         let types = entry(pool, packet, 2usize)?;
         let n = count(pool, names)?;
         return null while count(pool, types) != n;
+
         let a = entry(pool, packet, 3usize)?;
         let alignment = when {
             pool.tag_of(a) == RawTermTag.VAL_INT and pool.data_of(a) <= i32.MAX.as(u32) => pool.data_of(a),
-            pool.tag_of(a) == RawTermTag.VAL_INT_BIG and pool.extra_word(a, 0usize) == 1u32 => pool.extra_word(a, 1usize)?,
+            pool.tag_of(a) == RawTermTag.VAL_INT_BIG
+                and pool.extra_word(a, 0usize) == 1u32 => pool.extra_word(a, 1usize)?,
             else => return null,
         }
+
         let packed = entry(pool, packet, 4usize)?;
         return null while packed != TermId.VAL_TRUE and packed != TermId.VAL_FALSE;
-        return null while alignment != 0u32 and (packed == TermId.VAL_TRUE or not alignment.is_power_of_two());
+        return null while alignment != 0u32
+            and (packed == TermId.VAL_TRUE or not alignment.is_power_of_two());
         var seen = std.collections.HashSet<SymId>.new();
         var fields = Vec<TermId>.new();
+
         for i in 0usize..n {
             let field = symbol(pool, entry(pool, names, i)?)?;
             return null while seen.contains(field);
+
             let _ = seen.try_insert(field)! {
                 _ => return null,
             }
+
             let ty = entry(pool, types, i)?;
             return null while pool.sort(ty) != .ty;
             fields.push(ty);
         }
-        Structure { name: name, names: names, fields: fields, alignment: alignment, byte_packed: packed == TermId.VAL_TRUE }
+
+        Structure {
+            name: name,
+            names: names,
+            fields: fields,
+            alignment: alignment,
+            byte_packed: packed == TermId.VAL_TRUE,
+        }
     }
 }
 
@@ -126,7 +142,8 @@ fn identities(keys: Slice<SynthDeclKey>) -> Vec<SynthDefinition> {
 }
 
 impl SynthDeclKey {
-    fn same_site(self, other: Self) -> bool = self.owner_unit_id == other.owner_unit_id and self.site_seq == other.site_seq;
+    fn same_site(self, other: Self) -> bool =
+        self.owner_unit_id == other.owner_unit_id and self.site_seq == other.site_seq;
 
     fn kind_code(self) -> u32 {
         self.kind match {
@@ -141,32 +158,43 @@ impl SynthDeclKey {
 
 fn publish(cols: *DeclColumns, owner: ?DeclId, keys: Slice<SynthDefinition>) -> bool
 where
-    outcomes modify(cols) and read(keys, .heap) and write(.heap) and kill(cols.synth.buffer(), .heap) and system(),
+    outcomes
+        modify(cols)
+            and read(keys, .heap)
+            and write(.heap)
+            and kill(cols.synth.buffer(), .heap)
+            and system(),
 {
     let mark = cols.synth.len();
     for i in 0usize..keys.len() {
         let entry = keys[i].*;
         let key = entry.key;
         let id = DeclId.new(key.owner_unit_id);
+
         if id.is_none() or (owner.is_some() and id != owner) or cols.local_index(id.unwrap()).is_none() {
             cols.synth.truncate(mark);
             return false;
         }
+
         var replay = false;
         for j in 0usize..cols.synth.len() {
             let prior = cols.synth[j].*;
             continue while not key.same_site(prior.key);
+
             if entry != prior {
                 cols.synth.truncate(mark);
                 return false;
             }
+
             replay = true;
             break;
         }
+
         if not replay {
             cols.synth.push(entry);
         }
     }
+
     if mark != cols.synth.len() {
         cols
             .synth
@@ -186,7 +214,13 @@ where
     true
 }
 
-fn freeze(cols: *DeclColumns, id: DeclId, body: BodyIr<>, keys: Slice<SynthDefinition>, transparent: bool) -> bool
+fn freeze(
+    cols: *DeclColumns,
+    id: DeclId,
+    body: BodyIr<>,
+    keys: Slice<SynthDefinition>,
+    transparent: bool,
+) -> bool
 where
     outcomes
         modify(cols, body'cell)
@@ -216,7 +250,15 @@ where
         modify(cols, pool)
             and read(keys, offsets, .heap, .external)
             and write(.heap, .external)
-            and kill(cols.synth.buffer(), cols.columns(), cols.fields.buffer(), cols.generated.buffer(), cols.offsets.buffer(), .heap, .external)
+            and kill(
+                cols.synth.buffer(),
+                cols.columns(),
+                cols.fields.buffer(),
+                cols.generated.buffer(),
+                cols.offsets.buffer(),
+                .heap,
+                .external,
+            )
             and system(),
 {
     let module = cols.metadata(owner)?.module;
@@ -224,20 +266,32 @@ where
         let g = cols.generated.get(i).unwrap();
         continue while g.key != key;
         return null while not publish(cols, owner, keys);
+
         return cols.signature(g.decl)?.term();
     }
     let _ = ExtraSlice.new(cols.fields.len().as(u32), descriptor.fields.len().as(u32))?;
     let _ = ExtraSlice.new(cols.offsets.len().as(u32), offsets.len().as(u32))?;
     let next = DeclId.new(cols.first_local().checked_add(cols.len().as(u32))?)?;
     return null while not publish(cols, owner, keys);
+
     let id = cols.add(.name = descriptor.name, .module = module);
     std.panic.assert_eq(id, next);
     let ty = pool.alloc_term(RawTermTag.NOMINAL_NULLARY, id.raw_u32());
     std.panic.assert(cols.set_signature(id, luna_pool.TypeId.from_term(pool, ty).unwrap()));
-    std.panic.assert(cols.set_fields(id, descriptor.fields.as_slice(), .kind = if descriptor.byte_packed { .packed_byte } else { .structure }));
+    std
+        .panic
+        .assert(
+            cols
+                .set_fields(
+                    id,
+                    descriptor.fields.as_slice(),
+                    .kind = if descriptor.byte_packed { .packed_byte } else { .structure },
+                ),
+        );
     if layout is info? do {
         std.panic.assert(cols.set_layout(id, info, offsets));
     }
+
     cols.generated.push(Generated { key: key, decl: id, names: descriptor.names });
     ty
 }
@@ -260,7 +314,12 @@ impl:synth_products DenseDeclTable {
 
     pub fn publish_synth(*self, keys: Slice<SynthDeclKey>) -> bool
     where
-        outcomes modify(self) and read(keys, .heap, .external) and write(.heap, .external) and kill(self.storage, .heap, .external) and system(),
+        outcomes
+            modify(self)
+                and read(keys, .heap, .external)
+                and write(.heap, .external)
+                and kill(self.storage, .heap, .external)
+                and system(),
     {
         let records = identities(keys);
         self.publish_definitions(records.as_slice())
@@ -268,7 +327,12 @@ impl:synth_products DenseDeclTable {
 
     pub fn publish_definitions(*self, keys: Slice<SynthDefinition>) -> bool
     where
-        outcomes modify(self) and read(keys, .heap, .external) and write(.heap, .external) and kill(self.storage, .heap, .external) and system(),
+        outcomes
+            modify(self)
+                and read(keys, .heap, .external)
+                and write(.heap, .external)
+                and kill(self.storage, .heap, .external)
+                and system(),
     {
         let guard = self.storage.write();
         publish(guard.as_ptr(), null, keys)
@@ -305,7 +369,9 @@ impl:synth_products DenseDeclTable {
         let descriptor = def.structure(pool)?;
         let alignment = descriptor.alignment;
         if layout is info? do {
-            return null while info.align < alignment or offsets.len() != info.fields.len_usize() or offsets.len() != descriptor.fields.len();
+            return null while info.align < alignment
+                or offsets.len() != info.fields.len_usize()
+                or offsets.len() != descriptor.fields.len();
         } else {
             return null while alignment != 0u32;
         }
@@ -315,7 +381,13 @@ impl:synth_products DenseDeclTable {
         materialize(guard.as_ptr(), pool, keys, owner, key, descriptor, layout, offsets)
     }
 
-    pub fn set_frozen_body(*self, id: DeclId, body: BodyIr<>, keys: Slice<SynthDeclKey>, .transparent: bool = false) -> bool
+    pub fn set_frozen_body(
+        *self,
+        id: DeclId,
+        body: BodyIr<>,
+        keys: Slice<SynthDeclKey>,
+        .transparent: bool = false,
+    ) -> bool
     where
         outcomes
             modify(self, body'cell)
@@ -329,7 +401,13 @@ impl:synth_products DenseDeclTable {
         self.set_frozen_definitions(id, body, records.as_slice(), .transparent = transparent)
     }
 
-    pub fn set_frozen_definitions(*self, id: DeclId, body: BodyIr<>, keys: Slice<SynthDefinition>, .transparent: bool = false) -> bool
+    pub fn set_frozen_definitions(
+        *self,
+        id: DeclId,
+        body: BodyIr<>,
+        keys: Slice<SynthDefinition>,
+        .transparent: bool = false,
+    ) -> bool
     where
         outcomes
             modify(self, body'cell)
@@ -375,7 +453,8 @@ impl:read_synth MappedFlimg {
         let section = self.section(.cold_meta);
         let bytes = section.entry_count.checked_mul(32u64).ok_or(FlimgErr.InvalidRecord)!;
         let start = bytes.checked_add(4u64).ok_or(FlimgErr.InvalidRecord)!;
-        return error FlimgErr.InvalidRecord while section.byte_len < start or (section.byte_len - start) % width != 0u64;
+        return error FlimgErr.InvalidRecord while section.byte_len < start
+            or (section.byte_len - start) % width != 0u64;
         ((section.byte_len - start) / width).as(usize)
     }
 
@@ -412,7 +491,12 @@ test synth_conflicts_do_not_publish_partial_keys_or_a_body {
     let target = luna_base.TargetSpec.host_x86_64_linux();
     var fc = fcu.Fcu<>.new(target);
     let d = fc.ref.decls.add();
-    let k = SynthDeclKey { owner_unit_id: d.raw_u32(), site_seq: 1u32, kind: .structure, canonical_hash: Digest128.hash_str("first") }
+    let k = SynthDeclKey {
+        owner_unit_id: d.raw_u32(),
+        site_seq: 1u32,
+        kind: .structure,
+        canonical_hash: Digest128.hash_str("first"),
+    }
     var earlier = k;
     earlier.site_seq = 0u32;
     var conflicting = k;
@@ -425,8 +509,21 @@ test synth_conflicts_do_not_publish_partial_keys_or_a_body {
     std.panic.assert_eq(fc.ref.decls.synth_count(), 1usize);
     let good = [earlier, k];
     var build = luna_body_ir.BodyIrBuilder<>.new(d);
-    let root = build.push_expr(luna_body_ir.RawOp.UNIT, 0u64, luna_pool.TypeRef.pure_core(luna_pool.TermId.TY_VOID));
-    std.panic.assert(fc.ref.decls.set_frozen_body(d, build.finish(root).unwrap(), good.as_slice(), .transparent = true));
+    let root =
+        build
+            .push_expr(
+                luna_body_ir.RawOp.UNIT,
+                0u64,
+                luna_pool.TypeRef.pure_core(luna_pool.TermId.TY_VOID),
+            );
+    std
+        .panic
+        .assert(
+            fc
+                .ref
+                .decls
+                .set_frozen_body(d, build.finish(root).unwrap(), good.as_slice(), .transparent = true),
+        );
     std.panic.assert_eq(fc.ref.decls.synth_key(0usize), earlier);
     let id = fc.export_flimg(luna_base.PackageId.new(0u16).unwrap(), path.as_str()).unwrap();
     var hot = fcu.Fcu<>.new(target);
@@ -446,7 +543,12 @@ test synth_packet_follows_relocated_fields_and_rejects_conflicting_replay {
     let name = fc.ref.strings.intern("size").unwrap();
     let words = [1u32, name.raw_u32(), TermId.TY_U64.raw_u32()];
     let packet = fc.ref.pool.intern(luna_pool.RawTermTag.VAL_RECORD, 0u32, words.as_slice());
-    let key = SynthDeclKey { owner_unit_id: d.raw_u32(), site_seq: 2u32, kind: .structure, canonical_hash: Digest128.hash_str("size: u64") }
+    let key = SynthDeclKey {
+        owner_unit_id: d.raw_u32(),
+        site_seq: 2u32,
+        kind: .structure,
+        canonical_hash: Digest128.hash_str("size: u64"),
+    }
     let defs = [SynthDefinition { key: key, packet: packet }];
     std.panic.assert(fc.ref.decls.publish_definitions(defs.as_slice()));
     std.panic.assert(fc.ref.decls.publish_definitions(defs.as_slice()));

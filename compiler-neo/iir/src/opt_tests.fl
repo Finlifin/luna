@@ -16,7 +16,13 @@ use unit.{IirInstId, IirUnit, RawIirOp}
 use verify_iir.verify_iir_unit;
 use views.IirInstView;
 
-fn emit(ir: *IirUnit<>, op: RawIirOp, args: Slice<IirInstId>, metadata: Slice<u32>, ty: TypeId) -> IirInstId {
+fn emit(
+    ir: *IirUnit<>,
+    op: RawIirOp,
+    args: Slice<IirInstId>,
+    metadata: Slice<u32>,
+    ty: TypeId,
+) -> IirInstId {
     let data = ir.encode(args, metadata);
     ir.append(op, data, ty, RuntimeEnvId.EMPTY, origin())
 }

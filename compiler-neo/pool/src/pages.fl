@@ -37,16 +37,31 @@ impl Pages<T, A, alloc> where T, A :- Allocator, quote alloc: lift *A {
         let (level, width, index) = address(page);
         if self.table.is_empty() {
             self.table.try_reserve(25usize)!;
+
             for _ in 0usize..25usize {
-                self.table.try_push(Block<T, A, alloc> { cells: Vec<Vec<T, .A = A, .allocator = alloc>, .A = A, .allocator = alloc>.new() })!;
+                self
+                    .table
+                    .try_push(
+                        Block<
+                            T,
+                            A,
+                            alloc> {
+                            cells: Vec<Vec<T, .A = A, .allocator = alloc>, .A = A, .allocator = alloc>
+                                .new(),
+                        },
+                    )!;
             }
         }
+
         let block = self.table.get_ref(level).unwrap();
         if block.cells.is_empty() {
-            var cells = Vec<Vec<T, .A = A, .allocator = alloc>, .A = A, .allocator = alloc>.try_with_capacity(width)!;
+            var cells =
+                Vec<Vec<T, .A = A, .allocator = alloc>, .A = A, .allocator = alloc>
+                    .try_with_capacity(width)!;
             for _ in 0usize..width {
                 cells.try_push(Vec<T, .A = A, .allocator = alloc>.new())!;
             }
+
             block.cells.* = cells;
         }
         self.table.get_ref(level).unwrap().cells.get_ref(index).unwrap()

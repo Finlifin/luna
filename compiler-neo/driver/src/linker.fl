@@ -62,40 +62,63 @@ fn driver_name(req: SemanticRequest, thin: bool) -> !DriverErr String<> {
     error DriverErr.LinkFailed
 }
 
-fn link(req: SemanticRequest, objects: *Vec<Vec<u8>>, target: luna_base.TargetSpec, thin: bool, folder: str, log: *String<>) -> !DriverErr String<> {
+fn link(
+    req: SemanticRequest,
+    objects: *Vec<Vec<u8>>,
+    target: luna_base.TargetSpec,
+    thin: bool,
+    folder: str,
+    log: *String<>,
+) -> !DriverErr String<> {
     let program = driver_name(req, thin)! {
         _ => {
             log.push_str("luna: no compiler driver for native linking\n");
+
             return error DriverErr.LinkFailed;
         },
     }
+
     var command = Command<>.new(program.as_str());
     let result = join_paths(folder, "program");
     let _ = command.arg("-o").arg(result.as_str());
+
     if thin {
         let _ = command.arg("-flto=thin").arg("-fuse-ld=lld");
     }
+
     for i in 0usize..objects.len() {
         let path = std.fmt.format("{}/{}.{}", folder, i, if thin { "bc" } else { "o" });
         std.fs.write_slice(path.as_str(), objects[i].as_slice())! {
             _ => return error DriverErr.IoFailed,
         }
+
         let _ = command.arg(path.as_str());
     }
     if target.os matches .linux or .freebsd {
         let _ = command.arg("-lm");
     }
+
     if req.link_args is flags? do {
         let _ = command.args(flags);
     }
+
     let report = command.output()! {
         _ => {
             std.fmt.format_into(log, "luna: unable to start {}\n", program.as_str());
+
             return error DriverErr.LinkFailed;
         },
     }
+
     if not report.status.success() {
-        std.fmt.format_into(log, "luna: {} failed to link (exit {})\n", program.as_str(), exit_code(report.status));
+        std
+            .fmt
+            .format_into(
+                log,
+                "luna: {} failed to link (exit {})\n",
+                program.as_str(),
+                exit_code(report.status),
+            );
         log
             .push_str(
                 report.stderr_str()! {
@@ -107,7 +130,14 @@ fn link(req: SemanticRequest, objects: *Vec<Vec<u8>>, target: luna_base.TargetSp
     result.into_string()
 }
 
-fn publish(req: SemanticRequest, objects: *Vec<Vec<u8>>, target: luna_base.TargetSpec, thin: bool, output: str, log: *String<>) -> !DriverErr void {
+fn publish(
+    req: SemanticRequest,
+    objects: *Vec<Vec<u8>>,
+    target: luna_base.TargetSpec,
+    thin: bool,
+    output: str,
+    log: *String<>,
+) -> !DriverErr void {
     let parent = Path.new(output).parent().unwrap_or(Path.new("."));
     let scratch = Scratch.create(if parent.is_empty() { "." } else { parent.as_str() })!;
     let path = link(req, objects, target, thin, scratch.path.as_str(), log)!;
@@ -116,7 +146,13 @@ fn publish(req: SemanticRequest, objects: *Vec<Vec<u8>>, target: luna_base.Targe
     }
 }
 
-fn execute(req: SemanticRequest, objects: *Vec<Vec<u8>>, target: luna_base.TargetSpec, thin: bool, log: *String<>) -> !DriverErr i32 {
+fn execute(
+    req: SemanticRequest,
+    objects: *Vec<Vec<u8>>,
+    target: luna_base.TargetSpec,
+    thin: bool,
+    log: *String<>,
+) -> !DriverErr i32 {
     let base = std.env.temp_dir();
     let scratch = Scratch.create(base.as_str())!;
     let path = link(req, objects, target, thin, scratch.path.as_str(), log)!;

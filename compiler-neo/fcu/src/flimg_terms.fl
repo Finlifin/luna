@@ -39,7 +39,10 @@ fn push_child(stack: *Vec<Pending>, raw: u32) -> !FlimgErr void {
 }
 
 impl TermPlan {
-    fn make(pool: *SemanticPool<.A = A, .allocator = alloc>, local_base: u32) -> !FlimgErr Self where A :- Allocator, quote alloc: lift *A {
+    fn make(
+        pool: *SemanticPool<.A = A, .allocator = alloc>,
+        local_base: u32,
+    ) -> !FlimgErr Self where A :- Allocator, quote alloc: lift *A {
         var plan = Self {
             order: Vec<TermId>.new(),
             anchored: Vec<TermId>.new(),
@@ -49,19 +52,24 @@ impl TermPlan {
             symbols: OrderedMap<u32, u32>.new(),
             local_base: local_base,
         }
+
         let _ = plan.symbol(0u32)!;
         for i in 0u32..64u32 {
             plan.ref.order.push(TermId.from_raw(i).unwrap());
         }
+
         var roots = Vec<TermId>.new();
         for lane in 0u8..128u8 {
             let start = (lane == 0u8).select(64usize, 0usize);
+
             for i in start..pool.lane_len(lane) {
                 let id = TermId.pack(lane, i.as(u32)).unwrap();
-                return error FlimgErr.NonPersistentTerm while pool.tag_of(id) == RawTermTag.VAL_STORE_HANDLE;
+                return error FlimgErr.NonPersistentTerm while pool.tag_of(id)
+                    == RawTermTag.VAL_STORE_HANDLE;
                 roots.push(id);
             }
         }
+
         return error FlimgErr.ImageTooLarge while roots.len() > 16_777_216usize - 64usize;
         var sorted = roots.as_slice();
         sorted
@@ -74,18 +82,21 @@ impl TermPlan {
                     },
             );
         var stack = Vec<Pending>.new();
+
         for i in 0usize..sorted.len() {
             stack.push(Pending { id: sorted[i].*, expanded: false });
             while stack.pop() is visit? do {
                 plan.visit(pool, stack.ref, visit)!;
             }
         }
+
         plan.structural_end = plan.order.len().as(u32);
         for i in 0usize..plan.anchored.len() {
             let id = plan.anchored.get(i).unwrap();
             plan.index(id, plan.order.len().as(u32));
             plan.ref.order.push(id);
         }
+
         plan.ref.anchored.clear();
         plan
     }
@@ -98,7 +109,11 @@ impl TermPlan {
         self.positions.get(child).unwrap() >= 0x8000_0000u32
     }
 
-    fn has_anchor(*self, pool: *SemanticPool<.A = A, .allocator = alloc>, id: TermId) -> bool where A :- Allocator, quote alloc: lift *A {
+    fn has_anchor(
+        *self,
+        pool: *SemanticPool<.A = A, .allocator = alloc>,
+        id: TermId,
+    ) -> bool where A :- Allocator, quote alloc: lift *A {
         let tag = pool.tag_of(id);
         if data_is_decl(tag) {
             return pool.data_of(id) >= self.local_base.*;
@@ -116,12 +131,22 @@ impl TermPlan {
 
     fn index(*self, id: TermId, pos: u32)
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.positions.buffer(), .heap) and system(),
+        outcomes
+            modify(self)
+                and read(.heap)
+                and write(.heap)
+                and kill(self.positions.buffer(), .heap)
+                and system(),
     {
         let _ = self.positions.insert(id, pos);
     }
 
-    fn visit(*self, pool: *SemanticPool<.A = A, .allocator = alloc>, stack: *Vec<Pending>, visit: Pending) -> !FlimgErr void
+    fn visit(
+        *self,
+        pool: *SemanticPool<.A = A, .allocator = alloc>,
+        stack: *Vec<Pending>,
+        visit: Pending,
+    ) -> !FlimgErr void
     where
         A :- Allocator,
         quote alloc: lift *A,
@@ -129,7 +154,14 @@ impl TermPlan {
             modify(self, pool, stack)
                 and read(.heap, .external)
                 and write(.heap, .external)
-                and kill(self.positions.buffer(), self.order.buffer(), self.anchored.buffer(), stack.buffer(), .heap, .external)
+                and kill(
+                    self.positions.buffer(),
+                    self.order.buffer(),
+                    self.anchored.buffer(),
+                    stack.buffer(),
+                    .heap,
+                    .external,
+                )
                 and system(),
     {
         let id = visit.id;
@@ -141,17 +173,20 @@ impl TermPlan {
                 self.index(id, self.order.len().as(u32));
                 self.order.push(id);
             }
+
             return;
         }
         if self.positions.get(id) is index? do {
             return error FlimgErr.InvalidTerm while index == u32.MAX;
             return;
         }
+
         return error FlimgErr.InvalidTerm while not pool.contains(id);
         stack.push(Pending { id: id, expanded: true });
         if data_is_term(pool.tag_of(id)) {
             push_child(stack, pool.data_of(id))!;
         }
+
         for i in 0usize..pool.extra_slice(id).len.as(usize) {
             if pool.extra_is_term(id, i) {
                 push_child(stack, pool.extra_word(id, i).unwrap())!;
@@ -162,7 +197,12 @@ impl TermPlan {
 
     fn term(*self, id: TermId) -> !FlimgErr u32
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.external.buffer(), .heap) and system(),
+        outcomes
+            modify(self)
+                and read(.heap)
+                and write(.heap)
+                and kill(self.external.buffer(), .heap)
+                and system(),
     {
         return id.raw_u32() while id.is_preinterned();
         if not id.is_mmap_lane() {
@@ -171,7 +211,9 @@ impl TermPlan {
         if self.external.get(id) is saved? do {
             return saved;
         }
-        let handle? = DiskHandle.imported_at(self.external.len().as(u32)) else { return error FlimgErr.ImageTooLarge; }
+        let handle? = DiskHandle.imported_at(self.external.len().as(u32)) else {
+            return error FlimgErr.ImageTooLarge;
+        }
         let _ = self.external.insert(id, handle.to_u32());
         handle.to_u32()
     }
@@ -180,7 +222,12 @@ impl TermPlan {
     -- this package. Unrelated imported strings never enter the new image.
     fn symbol(*self, raw: u32) -> !FlimgErr u32
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.symbols.buffer(), .heap) and system(),
+        outcomes
+            modify(self)
+                and read(.heap)
+                and write(.heap)
+                and kill(self.symbols.buffer(), .heap)
+                and system(),
     {
         return error FlimgErr.InvalidHandle while SymId.new(raw).is_none();
         if self.symbols.get(raw) is slot? do {
@@ -193,30 +240,41 @@ impl TermPlan {
 
     fn decl(*self, raw: u32) -> !FlimgErr u32
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.decls.buffer(), .heap) and system(),
+        outcomes
+            modify(self) and read(.heap) and write(.heap) and kill(self.decls.buffer(), .heap) and system(),
     {
         if raw >= self.local_base.* {
-            let handle? = DiskHandle.local_at(raw - self.local_base.*) else { return error FlimgErr.InvalidHandle; }
+            let handle? = DiskHandle.local_at(raw - self.local_base.*) else {
+                return error FlimgErr.InvalidHandle;
+            }
             return handle.to_u32();
         }
         if self.decls.get(raw) is saved? do {
             return saved;
         }
-        let handle? = DiskHandle.imported_at(self.decls.len().as(u32)) else { return error FlimgErr.ImageTooLarge; }
+        let handle? = DiskHandle.imported_at(self.decls.len().as(u32)) else {
+            return error FlimgErr.ImageTooLarge;
+        }
         let _ = self.decls.insert(raw, handle.to_u32());
         handle.to_u32()
     }
 
-    fn encode(self, pool: *SemanticPool<.A = A, .allocator = alloc>) -> !FlimgErr Tuple<Self, Section> where A :- Allocator, quote alloc: lift *A {
+    fn encode(
+        self,
+        pool: *SemanticPool<.A = A, .allocator = alloc>,
+    ) -> !FlimgErr Tuple<Self, Section> where A :- Allocator, quote alloc: lift *A {
         var plan = self;
         let n = plan.order.len();
         var result = Section.new(.term_section, n);
+
         for i in 0usize..n {
             result.ref.bytes.push(pool.tag_of(plan.order[i].*).raw);
         }
+
         while result.bytes.len() % 4usize != 0usize {
             result.ref.bytes.push(0u8);
         }
+
         var table = TermTable.new(n);
         var offset = 0u32;
         for i in 0usize..n {
@@ -231,36 +289,48 @@ impl TermPlan {
                 data_is_symbol(tag) => plan.symbol(raw)!,
                 else => raw,
             }
+
             if i >= 64usize and len == 0u32 {
                 var key = TermProbe.new(tag, len, plan.structural_end);
                 key.push_disk(data);
                 table.insert(key.finish(), i);
             }
+
             result.word(data);
             offset = offset.checked_add(len).ok_or(FlimgErr.ImageTooLarge)!;
         }
+
         for i in 0usize..n {
             result.word(pool.extra_slice(plan.order[i].*).len);
         }
+
         for i in 0usize..n {
             result.wide(pool.content_hash(plan.order[i].*));
         }
+
         for i in 0usize..n {
             let id = plan.order[i].*;
             let size = pool.extra_slice(id).len;
             continue while size == 0u32;
+
             var key = TermProbe.new(pool.tag_of(id), size, plan.structural_end);
             for j in 0usize..size.as(usize) {
                 let raw = pool.extra_word(id, j).unwrap();
                 let word = when {
-                    pool.extra_is_term(id, j) => plan.term(TermId.from_raw(raw).ok_or(FlimgErr.InvalidHandle)!)!,
+                    pool
+                        .extra_is_term(
+                            id,
+                            j,
+                        ) => plan.term(TermId.from_raw(raw).ok_or(FlimgErr.InvalidHandle)!)!,
                     pool.extra_is_decl(id, j) => plan.decl(raw)!,
                     pool.extra_is_symbol(id, j) => plan.symbol(raw)!,
                     else => raw,
                 }
+
                 key.push_disk(word);
                 result.word(word);
             }
+
             table.insert(key.finish(), i);
         }
         table.emit(result.ref, plan.structural_end);
@@ -271,24 +341,30 @@ impl TermPlan {
         var result = Section.new(.import_table, self.external.len() + self.decls.len());
         result.word(self.external.len().as(u32));
         result.word(self.decls.len().as(u32));
+
         for i in 0usize..self.external.len() {
             let id = self.external.key_at(i).unwrap();
             let idx = id.lane().as(usize) - 128usize;
             return error FlimgErr.MissingImport while idx >= images.len();
+
             let image = images[idx];
-            return error FlimgErr.InvalidHandle while id.local_idx().as(u64) >= image.section(.term_section).entry_count;
+            return error FlimgErr.InvalidHandle while id.local_idx().as(u64)
+                >= image.section(.term_section).entry_count;
             let header = image.header.*;
             let identity = header.package_merkle;
             var key = identity.bytes;
             result.ref.bytes.extend_from_slice(key.as_slice());
             result.word(id.local_idx());
         }
+
         for i in 0usize..self.decls.len() {
             let raw = self.decls.key_at(i).unwrap();
             let mut_pos = result.bytes.len();
+
             for j in 0usize..images.len() {
                 let image = images[j];
                 continue while raw < image.decl_base.*;
+
                 let index = raw - image.decl_base.*;
                 continue while index.as(u64) >= image.section(.decl_table).entry_count;
                 let header = image.header.*;
@@ -298,6 +374,7 @@ impl TermPlan {
                 result.word(index);
                 break;
             }
+
             return error FlimgErr.MissingImport while result.bytes.len() == mut_pos;
         }
         result
@@ -315,43 +392,58 @@ fn resolve_import(data: mmap_kit.ReadView, offset: usize, images: Slice<MappedFl
     error FlimgErr.MissingImport
 }
 
-fn mapped_lane(image: *MappedFlimg, images: Slice<MappedFlimg>, decl_base: u32, strings: *StringPool<>) -> !FlimgErr ReadonlyLane {
+fn mapped_lane(
+    image: *MappedFlimg,
+    images: Slice<MappedFlimg>,
+    decl_base: u32,
+    strings: *StringPool<>,
+) -> !FlimgErr ReadonlyLane {
     let record = image.section(.import_table);
     let data = image.view(.import_table, 0usize, record.byte_len.as(usize))!;
     return error FlimgErr.InvalidRecord while data.len() < 8usize;
+
     let terms = image.word(.import_table, 0usize)!.as(usize);
     let declarations = image.word(.import_table, 4usize)!.as(usize);
     let count = terms + declarations;
-    return error FlimgErr.InvalidRecord while count.as(u64) != record.entry_count or 8usize + count * 36usize != data.len();
+    return error FlimgErr.InvalidRecord while count.as(u64) != record.entry_count
+        or 8usize + count * 36usize != data.len();
     var imports = Vec<TermId>.new();
     var decl_imports = Vec<DeclId>.new();
+
     for i in 0usize..count {
         let offset = 8usize + 36usize * i;
         let source = resolve_import(data, offset, images)!;
         let target = images[source];
         let index = image.word(.import_table, offset + 32usize)!;
+
         if i < terms {
-            return error FlimgErr.InvalidHandle while index < 64u32 or index.as(u64) >= target.section(.term_section).entry_count;
+            return error FlimgErr.InvalidHandle while index < 64u32
+                or index.as(u64) >= target.section(.term_section).entry_count;
             let id? = TermId.pack(target.lane.*, index) else { return error FlimgErr.InvalidHandle; }
             imports.push(id);
         } else {
-            return error FlimgErr.InvalidHandle while index.as(u64) >= target.section(.decl_table).entry_count;
+            return error FlimgErr.InvalidHandle while index.as(u64)
+                >= target.section(.decl_table).entry_count;
             let raw? = target.decl_base.*.checked_add(index) else { return error FlimgErr.InvalidHandle; }
             decl_imports.push(DeclId.new(raw).ok_or(FlimgErr.InvalidHandle)!);
         }
     }
+
     let d = image.section(.term_section);
     let n = d.entry_count.as(usize);
     let size = d.byte_len.as(usize);
     return error FlimgErr.InvalidTerm while n < 64usize or n > 16_777_216usize;
+
     let extra = (n + 3usize) / 4usize * 4usize + 16usize * n;
     return error FlimgErr.InvalidTerm while size < extra or (size - extra) % 4usize != 0usize;
     let tail = 16usize + term_capacity(n - 64usize) * 5usize + 4usize;
     return error FlimgErr.InvalidTerm while size < extra + tail;
+
     let boundary = image.word(.term_section, size - 4usize)!;
     let mapped = image.mapping.window(d.offset.as(usize), size)! {
         _ => return error FlimgErr.SectionOutOfBounds,
     }
+
     let symbols = image.map_symbols(strings)!;
     ReadonlyLane
         .from_window(
@@ -370,7 +462,11 @@ fn mapped_lane(image: *MappedFlimg, images: Slice<MappedFlimg>, decl_base: u32, 
     }
 }
 
-fn decode_term(pool: *SemanticPool<.A = A, .allocator = a>, lane: u8, raw: u32) -> !FlimgErr TermId where A :- Allocator, quote a: lift *A {
+fn decode_term(
+    pool: *SemanticPool<.A = A, .allocator = a>,
+    lane: u8,
+    raw: u32,
+) -> !FlimgErr TermId where A :- Allocator, quote a: lift *A {
     pool.try_mapped_term(lane, raw)! {
         .ChunkChecksumMismatch => return error FlimgErr.ChunkChecksumMismatch,
         .InvalidLane or .InvalidReference => return error FlimgErr.InvalidHandle,

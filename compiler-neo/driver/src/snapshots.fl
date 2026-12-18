@@ -89,7 +89,11 @@ test format_snapshot {
 }
 
 test recover_diagnostics_and_later_items {
-    let result = dump("errors.fl", "fn bad() { let x = ; }\nconst next = 0xAa;\nconst last = 4;", DumpStage.ast)! {
+    let result = dump(
+        "errors.fl",
+        "fn bad() { let x = ; }\nconst next = 0xAa;\nconst last = 4;",
+        DumpStage.ast,
+    )! {
         _ => std.panic.panic("recovery failed"),
     }
     std.panic.assert_eq(result.exit_code, 1i32);

@@ -25,11 +25,13 @@ impl:decisions Walk<A, a> where A :- Allocator, quote a: lift *A {
         if not payload {
             self.visit(i.x)#!;
         }
+
         return false while self.flow.* != 0u8;
         let b = self.body.*;
         let id? = MatchPlanIdx.new(i.y) else { return error ComptimeErr.InvalidBody; }
         let plan? = b.plan_of(id) else { return error ComptimeErr.InvalidBody; }
         return error ComptimeErr.InvalidBody while not b.validate_plan(plan);
+
         let nodes = b.decisions_slice();
         let begin = plan.nodes.start_usize();
         let end = plan.nodes.end_usize();
@@ -38,20 +40,23 @@ impl:decisions Walk<A, a> where A :- Allocator, quote a: lift *A {
         var exits = Vec<u32>.new();
         var root = 0u32;
         var cur = plan.root_decision.as(usize);
+
         if not direct {
             root = self.jump(JUMP, 0u32, 0u32)!;
             cur = begin;
         }
+
         while cur < end {
             if not direct {
                 entries.push(self.pos());
+
                 if cur == plan.root_decision.as(usize) {
                     self.patch(root)!;
                 }
             }
+
             let node = nodes[cur].*;
             let raw = node.value'bitvec[0..32].as(u32);
-            let hi = node.value'bitvec[32..64].as(u32);
             var next = end;
             node.kind match {
                 .fail => {
@@ -65,14 +70,17 @@ impl:decisions Walk<A, a> where A :- Allocator, quote a: lift *A {
                         }
                     } else {
                         return error ComptimeErr.NonExhaustiveMatch while direct;
+
                         let _ = self.jump(FAIL, 0u32, 0u32)!;
                     }
                 },
+
                 .leaf_arm => {
                     let reg = b.arms_slice()[raw.as(usize)].body.*.raw_u32();
                     self.visit(reg)#!;
                     self.copy(i.dst, reg)!;
                     return true while direct;
+
                     let pos = self.jump(JUMP, 0u32, 0u32)!;
                     if accepted is outer? do {
                         outer.push(pos);
@@ -80,9 +88,11 @@ impl:decisions Walk<A, a> where A :- Allocator, quote a: lift *A {
                         exits.push(pos);
                     }
                 },
+
                 .guard => {
                     self.visit(raw)#!;
                     return false while self.flow.* != 0u8;
+
                     let yes = node.yes.unwrap().index();
                     if self.vm.* is vm? do {
                         if (vm.truth(self.frame.*, raw)!) {
@@ -95,80 +105,113 @@ impl:decisions Walk<A, a> where A :- Allocator, quote a: lift *A {
                         next = node.no.unwrap().index();
                     }
                 },
-                .switch_tag or .bind_and_jump or .test_literal => {
-                    let pat = node.pattern.unwrap();
-                    let op = b.pat_op(pat).unwrap();
-                    var operands = Vec<u32>.new();
-                    operands.push(op.raw.as(u32));
-                    operands.push(raw);
-                    operands.push(hi);
-                    if payload {
-                        operands.push(0u32);
-                    }
-                    var offset = 0usize;
-                    var subject = i.x;
-                    while offset < node.path.len_usize() {
-                        let p = b.projection(node.path, offset).unwrap();
-                        offset += p.width();
-                        if p.op == RawPatOp.THEN {
-                            subject = p.owner;
-                            operands.truncate(3usize);
-                        } else {
-                            operands.push(p.field);
-                        }
-                    }
-                    if node.kind == .bind_and_jump {
-                        if op == RawPatOp.THEN {
-                            self.visit(raw)#!;
-                        } else {
-                            self.issue(Inst { op: MATCH_BIND, dst: i.dst, x: subject }, operands.as_slice())#!;
-                        }
-                        next = node.yes.unwrap().index();
-                    } else {
-                        if node.no is no? do {
-                            next = no.index();
-                        }
-                        let cases = if node.kind == .switch_tag { hi.as(usize) / 2usize } else { 1usize }
-                        for j in 0usize..cases {
-                            var label = 0u32;
-                            var yes = 0usize;
-                            if node.kind == .switch_tag {
-                                let first = raw.as(usize) + j * 2usize;
-                                label = self.extra(first)!;
-                                yes = self.extra(first + 1usize)!.as(usize);
-                            } else {
-                                yes = node.yes.unwrap().index();
-                            }
-                            self.issue(Inst { op: MATCH_TEST, dst: i.dst, x: subject, y: label }, operands.as_slice())#!;
-                            if self.vm.* is vm? do {
-                                if (vm.truth(self.frame.*, i.dst)!) {
-                                    next = yes;
-                                    break;
-                                }
-                            } else {
-                                let _ = self.jump(TRUE_JUMP, i.dst, entries.get(yes - begin).unwrap())!;
-                            }
-                        }
-                        if next == end {
-                            return error ComptimeErr.NonExhaustiveMatch while direct;
-                            let _ = self.jump(FAIL, 0u32, 0u32)!;
-                        }
-                    }
-                },
+
+                .switch_tag
+                or .bind_and_jump
+                or .test_literal => next = self.pattern_target(i, node, entries.ref, begin, end)#!,
             }
+
             if direct {
                 cur = next;
             } else {
                 if next != end {
                     let _ = self.jump(JUMP, 0u32, entries.get(next - begin).unwrap())!;
                 }
+
                 cur += 1usize;
             }
         }
+
         for j in 0usize..exits.len() {
             self.patch(exits.get(j).unwrap())!;
         }
         false
+    }
+
+    fn pattern_target(
+        *self,
+        i: Inst,
+        node: DecisionNode,
+        entries: *Vec<u32>,
+        begin: usize,
+        end: usize,
+    ) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr usize {
+        let b = self.body.*;
+        let raw = node.value'bitvec[0..32].as(u32);
+        let hi = node.value'bitvec[32..64].as(u32);
+        var next = end;
+        let pat = node.pattern.unwrap();
+        let op = b.pat_op(pat).unwrap();
+        var operands = Vec<u32>.new();
+        operands.push(op.raw.as(u32));
+        operands.push(raw);
+        operands.push(hi);
+
+        if i.op == 162u8 {
+            operands.push(0u32);
+        }
+
+        var offset = 0usize;
+        var subject = i.x;
+        while offset < node.path.len_usize() {
+            let p = b.projection(node.path, offset).unwrap();
+            offset += p.width();
+
+            if p.op == RawPatOp.THEN {
+                subject = p.owner;
+                operands.truncate(3usize);
+            } else {
+                operands.push(p.field);
+            }
+        }
+
+        if node.kind == .bind_and_jump {
+            if op == RawPatOp.THEN {
+                self.visit(raw)#!;
+            } else {
+                self.issue(Inst { op: MATCH_BIND, dst: i.dst, x: subject }, operands.as_slice())#!;
+            }
+
+            next = node.yes.unwrap().index();
+        } else {
+            if node.no is no? do {
+                next = no.index();
+            }
+
+            let cases = if node.kind == .switch_tag { hi.as(usize) / 2usize } else { 1usize }
+            for j in 0usize..cases {
+                var label = 0u32;
+                var yes = 0usize;
+
+                if node.kind == .switch_tag {
+                    let first = raw.as(usize) + j * 2usize;
+                    label = self.extra(first)!;
+                    yes = self.extra(first + 1usize)!.as(usize);
+                } else {
+                    yes = node.yes.unwrap().index();
+                }
+
+                self
+                    .issue(
+                        Inst { op: MATCH_TEST, dst: i.dst, x: subject, y: label },
+                        operands.as_slice(),
+                    )#!;
+                if self.vm.* is vm? do {
+                    if (vm.truth(self.frame.*, i.dst)!) {
+                        next = yes;
+                        break;
+                    }
+                } else {
+                    let _ = self.jump(TRUE_JUMP, i.dst, entries.get(yes - begin).unwrap())!;
+                }
+            }
+
+            if next == end {
+                return error ComptimeErr.NonExhaustiveMatch while self.vm.is_some();
+                let _ = self.jump(FAIL, 0u32, 0u32)!;
+            }
+        }
+        next
     }
 }
 
@@ -180,40 +223,53 @@ impl:tests Vm {
             let obj = self.object(v)!;
             v = self.arena.field(obj, tail[j].*.as(usize))!;
         }
+
         let op = RawPatOp { raw: tail[0usize].*.as(u8) }
         let raw = tail[1usize].*;
         let hi = tail[2usize].*;
+
         if i.op == MATCH_BIND {
             return error ComptimeErr.UnsupportedOp while op != RawPatOp.BINDING and op != RawPatOp.OBSERVE;
             let slot = f.base + raw.as(usize);
             let cell? = self.slots.cells.get(slot) else { return error ComptimeErr.InvalidBody; }
             let val = self.unpack(v, cell.ty)!;
             self.slots.assign(slot, val)!;
+
             return ComptimeVal.UNIT;
         }
         let value = self.unpack(v, TermId.TY_ANY)!;
+
         if op == RawPatOp.LIT_INLINE {
             return ComptimeVal.from_bool(value.as_bool() == (hi == 1u32)) while raw == 0u32;
             return ComptimeVal.from_bool(value.as_char() == hi) while raw == 1u32;
+
             let n? = self.arena.int_value(value) else { return ComptimeVal.FALSE; }
             return ComptimeVal.from_bool(n == hi.as(i128));
         }
+
         if op == RawPatOp.LIT_TERM {
             let term? = TermId.from_raw(raw) else { return error ComptimeErr.InvalidBody; }
             let rhs = self.unpack(ComptimeVal.from_term_id(term), TermId.TY_ANY)!;
+
             return self.binary(81u8, value, rhs, TermId.TY_BOOL);
         }
         if op == RawPatOp.NOMINAL_TYPE or op == RawPatOp.NORMAL_FORM {
             let term? = value.as_term_id() else { return ComptimeVal.FALSE; }
             let tag = self.pool.*.tag_of(term);
-            return ComptimeVal.from_bool(self.pool.*.data_of(term) == raw) while tag == RawTermTag.NOMINAL_NULLARY;
+
             return ComptimeVal
-                .from_bool(self.pool.*.extra_word(term, 0usize) == raw) while tag == RawTermTag.NOMINAL or tag == RawTermTag.NORMAL_FORM_TYPE;
+                .from_bool(self.pool.*.data_of(term) == raw) while tag == RawTermTag.NOMINAL_NULLARY;
+            return ComptimeVal
+                .from_bool(
+                    self.pool.*.extra_word(term, 0usize) == raw,
+                ) while tag == RawTermTag.NOMINAL or tag == RawTermTag.NORMAL_FORM_TYPE;
             return ComptimeVal.FALSE;
         }
+
         return ComptimeVal.from_bool(i.y == 0u32) while value.imm_subtag() == ComptimeVal.IMM_NULL;
         let obj = self.object(value)!;
         let row = self.arena.row(obj)!;
+
         if row.kind == ArenaObjKind.OPTIONAL {
             return ComptimeVal.from_bool(i.y == 1u32);
         }

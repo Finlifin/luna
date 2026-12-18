@@ -31,6 +31,7 @@ fn operation_shape(fc: *Fcu<>, input: UnitInput, id: DeclId) -> !ElabErr Tuple<u
     var abi = item.modifiers.is_async.select(3u32, 0u32);
     var count = 0usize;
     var continuation: ?usize = null;
+
     for i in 0usize..node.children.len_usize() {
         let child = input.hir.node(input.hir.child(item.node, i).unwrap()).unwrap();
         child.element match {
@@ -40,10 +41,15 @@ fn operation_shape(fc: *Fcu<>, input: UnitInput, id: DeclId) -> !ElabErr Tuple<u
                     continuation = count;
                     abi = abi.max(2u32);
                 }
+
                 count += 1usize;
             },
             .clause(.attribute) => {
-                let attr = input.hir.node(input.hir.edge(child.children, 0usize).ok_or(ElabErr.InvalidDeclaration)!).unwrap();
+                let attr =
+                    input
+                        .hir
+                        .node(input.hir.edge(child.children, 0usize).ok_or(ElabErr.InvalidDeclaration)!)
+                        .unwrap();
                 if attr.name is key? do {
                     if fc.strings.get(key) == "direct_passing" {
                         return error ElabErr.InvalidDeclaration while abi != 0u32;
@@ -51,9 +57,11 @@ fn operation_shape(fc: *Fcu<>, input: UnitInput, id: DeclId) -> !ElabErr Tuple<u
                     }
                 }
             },
+
             _ => {},
         }
     }
+
     return error ElabErr.InvalidDeclaration while count != 0usize and abi == 1u32;
     (abi, count, continuation)
 }
@@ -63,20 +71,42 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         let input = self.input.*.for_decl(id).ok_or(ElabErr.InvalidDeclaration)!;
         let item = input.owner(id).ok_or(ElabErr.InvalidDeclaration)!;
         return error ElabErr.InvalidCall while item.item_tag != .effect_def;
+
         let sig? = self.callable(self.signature(id)!) else { return error ElabErr.InvalidType; }
         let (abi, count, continuation) = operation_shape(fc, input, id)!;
         var caller = sigs.Binder.open(fc, self.input.*, self.source_owner())!;
         var formal = sigs.Binder.open(fc, input, id)!;
         var actual = Vec<TypeRef>.new();
         var subst = Vec<TypeRef>.new();
-        caller.bind_arguments(formal.ref, item.node, false, args, Slice<SymId>.empty(), Slice<TermId>.empty(), actual.ref, subst.ref)!;
+        caller
+            .bind_arguments(
+                formal.ref,
+                item.node,
+                false,
+                args,
+                Slice<SymId>.empty(),
+                Slice<TermId>.empty(),
+                actual.ref,
+                subst.ref,
+            )!;
         return error ElabErr.InvalidType while actual.len() != subst.len();
+
         var terms = Vec<TermId>.new();
         for i in 0usize..actual.len() {
             terms.push(actual.get(i).unwrap().core);
         }
-        let key = if terms.is_empty() { 0u32 } else { fc.pool.effect_result(TermId.TY_VOID, id, terms.as_slice()).raw_u32() }
-        let specialized = if terms.is_empty() { sig } else { self.member_signature(sig, id, ty(TermId.TY_VOID), subst.as_slice())! }
+
+        let key = if terms.is_empty() {
+            0u32
+        } else {
+            fc.pool.effect_result(TermId.TY_VOID, id, terms.as_slice()).raw_u32()
+        }
+
+        let specialized = if terms.is_empty() {
+            sig
+        } else {
+            self.member_signature(sig, id, ty(TermId.TY_VOID), subst.as_slice())!
+        }
         Operation { id: id, key: key, sig: specialized, abi: abi, count: count, catch_index: continuation }
     }
 
@@ -85,18 +115,29 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         let count = fc.pool.extra_word(row.core, 1usize).unwrap().as(usize);
         var entries = Vec<Operation>.new();
         var at = 2usize;
+
         for i in 0usize..count {
-            let op? = DeclId.new(fc.pool.extra_word(row.core, at).unwrap()) else { return error ElabErr.InvalidType; }
+            let op? = DeclId.new(fc.pool.extra_word(row.core, at).unwrap()) else {
+                return error ElabErr.InvalidType;
+            }
+
             let size = fc.pool.extra_word(row.core, at + 1usize).unwrap().as(usize);
             var args = Vec<TermId>.new();
             for j in 0usize..size {
-                args.push(TermId.from_raw(fc.pool.extra_word(row.core, at + 2usize + j).unwrap()).ok_or(ElabErr.InvalidType)!);
+                args
+                    .push(
+                        TermId
+                            .from_raw(fc.pool.extra_word(row.core, at + 2usize + j).unwrap())
+                            .ok_or(ElabErr.InvalidType)!,
+                    );
             }
+
             let entry = self.operation(op, args.as_slice())!;
             for j in 0usize..entries.len() {
                 let prior = entries.get(j).unwrap();
                 return error ElabErr.InvalidType while prior.id == op and prior.key == entry.key;
             }
+
             entries.push(entry);
             at += 2usize + size;
         }
@@ -113,7 +154,14 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         error ElabErr.InvalidCall
     }
 
-    fn packet(*self, n: HirNode, op: RawOp, head: BodyOperand, words: Slice<BodyOperand>, out: TypeRef) -> !ElabErr ExprId {
+    fn packet(
+        *self,
+        n: HirNode,
+        op: RawOp,
+        head: BodyOperand,
+        words: Slice<BodyOperand>,
+        out: TypeRef,
+    ) -> !ElabErr ExprId {
         self.unit.*.body.packet_expr(op, head, words, out, .span = n.span)! {
             _ => return error ElabErr.InvalidExpression,
         }
@@ -132,7 +180,14 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                     packet.push(.decl(slots.get(i).unwrap().id));
                     packet.push(.word(slots.get(i).unwrap().key));
                 }
-                return self.packet(self.node(id), RawOp.EFFECT_COMPUTATION, .expr(value), packet.as_slice(), result);
+                return self
+                    .packet(
+                        self.node(id),
+                        RawOp.EFFECT_COMPUTATION,
+                        .expr(value),
+                        packet.as_slice(),
+                        result,
+                    );
             }
         }
         self.check(id, required)
@@ -166,13 +221,16 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         let head = if explicit { self.child(self.node(target), 0usize)! } else { target }
         let name = self.node(head).name.unwrap_or(SymId.EMPTY);
         return null while self.local(name).is_some();
+
         let d? = sigs.reference(fc, self.input.*, head, name) else { return null; }
         let scope? = self.input.*.for_decl(d) else { return null; }
         let owner? = scope.owner(d) else { return null; }
         return null while owner.item_tag != .effect_def;
+
         var args = Vec<TermId>.new();
         if explicit {
             let app = self.node(target);
+
             for i in 1usize..app.children.len_usize() {
                 let arg = self.local_type(self.child(app, i)!)!;
                 return error ElabErr.InvalidType while arg.has_runtime_env();
@@ -181,12 +239,14 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         } else if self.ambient.* is row? do {
             let entries = self.operations(row)!;
             var found: ?Operation = null;
+
             for i in 0usize..entries.len() {
                 let entry = entries.get(i).unwrap();
                 continue while entry.id != d;
                 return error ElabErr.Ambiguous while found.is_some();
                 found = entry;
             }
+
             return found while found.is_some();
         }
         self.operation(d, args.as_slice())!
@@ -214,7 +274,13 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         sigs.lookup(fc, self.input.*, head.name.ok_or(ElabErr.InvalidPattern)!).ok_or(ElabErr.UnknownName)
     }
 
-    fn handle_arm(*self, arm: HirNode, op: Operation, result: TypeRef, words: *Vec<BodyOperand>) -> !ElabErr void {
+    fn handle_arm(
+        *self,
+        arm: HirNode,
+        op: Operation,
+        result: TypeRef,
+        words: *Vec<BodyOperand>,
+    ) -> !ElabErr void {
         let mark = self.unit.*.slots.len();
         let app = self.node(self.child(arm, 0usize)!);
         return error ElabErr.InvalidPattern while app.children.len_usize() != op.count + 1usize;
@@ -255,7 +321,10 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                 args.push(TermId.from_raw(fc.pool.extra_word(key, i).unwrap()).unwrap());
             }
         }
-        let row = TypeRef { core: fc.pool.effect_result(result.core, op.id, args.as_slice()), env: result.env }
+        let row = TypeRef {
+            core: fc.pool.effect_result(result.core, op.id, args.as_slice()),
+            env: result.env,
+        }
         let packet = [BodyOperand.word(1u32), BodyOperand.decl(op.id), BodyOperand.word(op.key)];
         self.packet(call, RawOp.EFFECT_COMPUTATION, .expr(value), packet.as_slice(), row)
     }
@@ -269,13 +338,19 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         for i in 0usize..count {
             let file = if input.files is files? do { files[i] } else { input.hir }
             continue while file.pkg.*.index() >= input.sysroot_count;
-            let pkg = if input.package_names is names? do { names.get(file.pkg.*.index()) } else { input.package_name }
+            let pkg = if input.package_names is names? do {
+                names.get(file.pkg.*.index())
+            } else {
+                input.package_name
+            }
             continue while pkg.is_none() or fc.strings.get(pkg.unwrap()) != "std";
             let entries = file.owners_slice();
             let range = if input.ranges is ranges? do { ranges[i].* } else { input.range }
             for j in 0usize..entries.len() {
                 let entry = entries[j].*;
-                continue while entry.lexical_parent.is_some() or entry.visibility != .public or fc.strings.get(entry.name) != name;
+                continue while entry.lexical_parent.is_some()
+                    or entry.visibility != .public
+                    or fc.strings.get(entry.name) != name;
                 return error ElabErr.Ambiguous while found.is_some();
                 found = DeclId.new(range.start + j.as(u32));
             }
@@ -283,14 +358,22 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         found.ok_or(ElabErr.InvalidCall)
     }
 
-    fn pool_bridge(*self, n: HirNode, subject: TypeRef, receipt: TypeRef, acquiring: bool) -> !ElabErr ExprId {
+    fn pool_bridge(
+        *self,
+        n: HirNode,
+        subject: TypeRef,
+        receipt: TypeRef,
+        acquiring: bool,
+    ) -> !ElabErr ExprId {
         let name = if acquiring { "stack_pool_vtable_acquire" } else { "stack_pool_vtable_release" }
         let decl = self.runtime_export(name)!;
         let item = self.input.*.for_decl(decl).ok_or(ElabErr.InvalidDeclaration)!.owner(decl).unwrap();
-        return error ElabErr.InvalidDeclaration while not item.modifiers.is_unsafe or item.modifiers.is_comptime;
+        return error ElabErr.InvalidDeclaration while not item.modifiers.is_unsafe
+            or item.modifiers.is_comptime;
         let attrs = fc.decls.metadata(decl).ok_or(ElabErr.InvalidDeclaration)!;
         let abi = attrs.abi.ok_or(ElabErr.InvalidDeclaration)!;
         return error ElabErr.InvalidDeclaration while fc.strings.get(abi) != "c";
+
         let args = [subject];
         let sig = self.member_signature(self.signature(decl)!, decl, subject, args.as_slice())!;
         let target = self.callable(sig).ok_or(ElabErr.InvalidCall)!;
@@ -310,8 +393,16 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             let param = inputs[i].*;
             return error ElabErr.InvalidType while self.signature_term(target, i + 2usize)! != param.core;
         }
+
         let words = [BodyOperand.word(1u32), BodyOperand.env(subject.env), BodyOperand.ty(subject)];
-        self.packet(n, RawOp.FUNCTION_INSTANCE, .decl(decl), words.as_slice(), TypeRef.with_env(sig, subject.env))
+        self
+            .packet(
+                n,
+                RawOp.FUNCTION_INSTANCE,
+                .decl(decl),
+                words.as_slice(),
+                TypeRef.with_env(sig, subject.env),
+            )
     }
 
     fn handler_application(*self, n: HirNode, want: ?TypeRef) -> !ElabErr ExprId {
@@ -324,21 +415,31 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         var place = root.value;
         var subject = self.value_type(place);
         var depth = 0usize;
+
         while self.trial_method(subject, protocol, Slice<TypeRef>.empty(), false)!.is_none() {
             subject = self.pointee(subject).ok_or(ElabErr.InvalidCall)!;
             depth += 1usize;
             return error ElabErr.BudgetExhausted while depth > 128usize;
+
             if depth > 1usize {
                 place = self.emit(n, RawOp.READ_PTR, place.raw_u32().as(u64), self.pointer_to(subject));
             }
         }
-        let _ = self.trial_method(subject, protocol, Slice<TypeRef>.empty(), true)!.ok_or(ElabErr.InvalidCall)!;
-        let pointer = if depth == 0usize { self.emit(n, RawOp.ADDRESS_OF, place.raw_u32().as(u64), self.pointer_to(subject)) } else { place }
+
+        let _ =
+            self.trial_method(subject, protocol, Slice<TypeRef>.empty(), true)!.ok_or(ElabErr.InvalidCall)!;
+        let pointer = if depth == 0usize {
+            self.emit(n, RawOp.ADDRESS_OF, place.raw_u32().as(u64), self.pointer_to(subject))
+        } else {
+            place
+        }
+
         let acquire = self.pool_bridge(n, subject, receipt, true)!;
         let release = self.pool_bridge(n, subject, receipt, false)!;
         let work = self.check(self.child(n, 0usize)!, want)!;
         let words = [BodyOperand.expr(pointer), BodyOperand.expr(acquire), BodyOperand.expr(release)];
-        let installed = self.packet(n, RawOp.EFFECT_USING, .expr(work), words.as_slice(), self.value_type(work))!;
+        let installed =
+            self.packet(n, RawOp.EFFECT_USING, .expr(work), words.as_slice(), self.value_type(work))!;
         let setup = [root.binding];
         self.finish_steps(n, setup.as_slice(), installed)
     }
@@ -352,22 +453,26 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         var forwarded = Vec<BodyOperand>.new();
         var matches_count = 0usize;
         var count = 0u32;
+
         for i in 0usize..slots.len() {
             let op = slots.get(i).unwrap();
             let id = op.id;
             var arms = Vec<HirNodeId>.new();
+
             for j in 1usize..n.children.len_usize() {
                 let arm = self.child(n, j)!;
                 if self.arm_operation(self.node(arm))! == id {
                     arms.push(arm);
                 }
             }
+
             if arms.is_empty() {
                 let _ = self.slot_for(op)!;
                 forwarded.push(.decl(id));
                 forwarded.push(.word(op.key));
                 continue;
             }
+
             count += 1u32;
             matches_count += arms.len();
             handled.push(.decl(id));
@@ -376,10 +481,12 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             handled.push(.absent);
             handled.push(.ty(ty(op.sig)));
             handled.push(.word(arms.len().as(u32)));
+
             for j in 0usize..arms.len() {
                 self.handle_arm(self.node(arms.get(j).unwrap()), op, result, handled.ref)!;
             }
         }
+
         return error ElabErr.InvalidPattern while matches_count + 1usize != n.children.len_usize();
         var packet = Vec<BodyOperand>.new();
         packet.push(.word(count));
@@ -394,36 +501,69 @@ test operation_arguments_distinguish_slots_and_specialize_signatures {
     var code = 0u16;
     let body =
         expr_tests
-            .program("inline effect deliver(value:T) where T; fn run(x:u32) -> #[deliver<bool>,deliver<u32>] void { deliver<u32>(x)#; }", code.ref)
+            .program(
+                "inline effect deliver(value:T) where T; fn run(x:u32) -> "
+                "#[deliver<bool>,deliver<u32>] void { deliver<u32>(x)#; }",
+                code.ref,
+            )
             .unwrap();
     var found = false;
     for i in 0usize..body.expr_count() {
         let view = luna_body_ir.BodyExprView<.body = body.ref> { id: ExprId.new(i.as(u32)).unwrap() }
-        if view is .effect_op(.request { abi: _, allowed_index, operation: _, operation_arguments, signature: _, arguments: _ }) do {
+        if
+            view is .effect_op(
+                .request {
+                    abi: _,
+                    allowed_index,
+                    operation: _,
+                    operation_arguments,
+                    signature: _,
+                    arguments: _,
+                },
+            ) do
+        {
             std.panic.assert_eq(allowed_index, 1u32);
             std.panic.assert(operation_arguments != 0u32);
             found = true;
         }
     }
     std.panic.assert(found);
-    let _ = expr_tests.program("inline effect deliver(value:T) where T; fn run(x:u32) -> #deliver<u32> void { deliver(x)#; }", code.ref).unwrap();
     let _ =
         expr_tests
             .program(
-                "inline effect deliver(value:T) where T; fn run(x:u32) -> #deliver<u32> void { deliver(x)#; } fn call() { run(5u32)# { deliver(y) => {let copy:u32=y;} } }",
+                "inline effect deliver(value:T) where T; fn run(x:u32) -> #deliver<u32> void { "
+                "deliver(x)#; }",
+                code.ref,
+            )
+            .unwrap();
+    let _ =
+        expr_tests
+            .program(
+                "inline effect deliver(value:T) where T; fn run(x:u32) -> #deliver<u32> void { "
+                "deliver(x)#; } fn call() { run(5u32)# { deliver(y) => {let copy:u32=y;} } }",
                 code.ref,
             )
             .unwrap();
     std
         .panic
         .assert(
-            expr_tests.program("inline effect deliver(value:T) where T; fn run(x:u32) -> #deliver<bool> void { deliver(x)#; }", code.ref)
+            expr_tests
+                .program(
+                    "inline effect deliver(value:T) where T; fn run(x:u32) -> #deliver<bool> void { "
+                    "deliver(x)#; }",
+                    code.ref,
+                )
                 matches error _,
         );
     std
         .panic
         .assert(
-            expr_tests.program("inline effect deliver(value:T) where T; fn run(x:u32) -> #deliver<u32> void { deliver<bool>(false)#; }", code.ref)
+            expr_tests
+                .program(
+                    "inline effect deliver(value:T) where T; fn run(x:u32) -> #deliver<u32> void { "
+                    "deliver<bool>(false)#; }",
+                    code.ref,
+                )
                 matches error _,
         );
 }
@@ -431,8 +571,14 @@ test operation_arguments_distinguish_slots_and_specialize_signatures {
 test explicit_stack_pool_requires_trusted_bridges_and_evidence {
     var code = 0u16;
     let text =
-        "pub pure comptime fn convention(name: Symbol) -> Object { { __flurry_abi: name } } pub trait StackPool {} pub struct StackPoolReceipt { top:usize, owner:u64, token:usize, } ^attrs.convention(.c) pub unsafe fn stack_pool_vtable_acquire(ctx:*P,n:usize,size:*usize,receipt:*StackPoolReceipt) -> *u8 where P, requires P :- StackPool; ^attrs.convention(.c) pub unsafe fn stack_pool_vtable_release(ctx:*P,base:*u8,n:usize,receipt:*StackPoolReceipt) where P, requires P :- StackPool; fn run(p:*P) -> u32 where P :- StackPool { (42u32).use(p) }";
-    let body = expr_tests.program(text, code.ref, .attrs_protocols = true, .standard_runtime = true).unwrap();
+        "pub pure comptime fn convention(name: Symbol) -> Object { { __flurry_abi: name } } pub trait "
+        "StackPool {} pub struct StackPoolReceipt { top:usize, owner:u64, token:usize, } "
+        "^attrs.convention(.c) pub unsafe fn stack_pool_vtable_acquire(ctx:*P,n:usize,size:*usize,"
+        "receipt:*StackPoolReceipt) -> *u8 where P, requires P :- StackPool; ^attrs.convention(.c) "
+        "pub unsafe fn stack_pool_vtable_release(ctx:*P,base:*u8,n:usize,receipt:*StackPoolReceipt) "
+        "where P, requires P :- StackPool; fn run(p:*P) -> u32 where P :- StackPool { (42u32).use(p) }";
+    let body =
+        expr_tests.program(text, code.ref, .attrs_protocols = true, .standard_runtime = true).unwrap();
     std.panic.assert(expr_tests.contains(body.ref, RawOp.EFFECT_USING));
     std.panic.assert_eq(body.ref.witnesses_slice().len(), 1usize);
     var bridges = 0usize;
@@ -442,5 +588,9 @@ test explicit_stack_pool_requires_trusted_bridges_and_evidence {
         }
     }
     std.panic.assert_eq(bridges, 2usize);
-    std.panic.assert(expr_tests.program(text, code.ref, .attrs_protocols = true) matches error ElabErr.InvalidCall);
+    std
+        .panic
+        .assert(
+            expr_tests.program(text, code.ref, .attrs_protocols = true) matches error ElabErr.InvalidCall,
+        );
 }

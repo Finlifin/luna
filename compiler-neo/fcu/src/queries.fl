@@ -100,7 +100,9 @@ impl:decl_queries Fcu<.A = A, .allocator = alloc> where A :- Allocator, quote al
     pub fn const_value(*self, id: DeclId) -> !FlimgErr ?luna_pool.FrozenConstant {
         let img? = self.upstream(id) else {
             let term? = self.decls.const_term(id) else { return null; }
-            let value? = luna_pool.FrozenConstant.from_term(self.pool, term) else { return error FlimgErr.InvalidRecord; }
+            let value? = luna_pool.FrozenConstant.from_term(self.pool, term) else {
+                return error FlimgErr.InvalidRecord;
+            }
             return value;
         }
         img.const_value(self.pool, id.raw_u32() - img.decl_base.*)

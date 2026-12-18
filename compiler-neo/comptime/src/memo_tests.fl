@@ -18,7 +18,15 @@ fn evaluate(
     let edges = [dep];
     var cap = budget;
     let args = Vec<TermId>.new();
-    let outcome = eval_memoized(cache, pt, body, args.as_slice(), cap.ref, Digest128.hash_str("call"), edges.as_slice())# {
+    let outcome = eval_memoized(
+        cache,
+        pt,
+        body,
+        args.as_slice(),
+        cap.ref,
+        Digest128.hash_str("call"),
+        edges.as_slice(),
+    )# {
         comptime_host_observe(_req, _k) => std.panic.panic("unexpected host observation"),
         comptime_side_effect(_op) => {
             count.* += 1u32;
@@ -42,7 +50,12 @@ test memo_hit_replays_budget_and_hidden_observations {
     std.panic.assert_eq(remaining, 0u64);
     std.panic.assert_eq(table.len(), 1usize);
     budget.max_steps = 2u64;
-    std.panic.assert(evaluate(table.ref, pt.ref, body.ref, budget, dep, events.ref) matches error ComptimeErr.StepBudgetExhausted);
+    std
+        .panic
+        .assert(
+            evaluate(table.ref, pt.ref, body.ref, budget, dep, events.ref)
+                matches error ComptimeErr.StepBudgetExhausted,
+        );
     let cache = table.ref;
     let counter = events.ref;
     let src = body.ref;
@@ -72,7 +85,8 @@ test memo_never_swallows_diagnostics {
     var table = ComptimeMemo.new();
     var b = execution_tests.builder();
     let message = b.push_expr(RawOp.LIT_STR, 0u64, execution_tests.ty(TermId.TY_STR));
-    let root = b.push_expr(RawOp.EMIT_DIAGNOSTIC, message.raw_u32().as(u64), execution_tests.ty(TermId.TY_UNIT));
+    let root =
+        b.push_expr(RawOp.EMIT_DIAGNOSTIC, message.raw_u32().as(u64), execution_tests.ty(TermId.TY_UNIT));
     let body = b.finish(root).unwrap();
     var events = 0u32;
     var budget = VmBudget.default_budget();

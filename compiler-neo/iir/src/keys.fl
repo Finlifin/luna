@@ -21,6 +21,7 @@ impl Sync for RuntimeEnvShapeId {}
 
 unsafe impl OptionCase for RuntimeEnvShapeId {
     pure fn option_case_is_some(*self) -> bool = self.raw.* != u32.MAX;
+
     unsafe fn option_case_null() -> Self = RuntimeEnvShapeId { raw: u32.MAX }
 }
 

@@ -53,7 +53,9 @@ fn contained(root: str, target: str) -> bool {
 }
 
 fn check_relative(root: str, rel: str) -> !ManifestErr void {
-    return error ManifestErr.InvalidPathEscape while rel.trim().is_empty() or Path.new(rel).is_absolute() or rel.contains("\0");
+    return error ManifestErr.InvalidPathEscape while rel.trim().is_empty()
+        or Path.new(rel).is_absolute()
+        or rel.contains("\0");
     var prefix = PathBuf.from_str(root);
     for part in rel.split("/") {
         return error ManifestErr.InvalidPathEscape while part == "..";
@@ -92,6 +94,10 @@ test package_paths {
 
     -- The procfs cwd link always points outside this process metadata root.
     if std.fs.path_exists("/proc/self/cwd") {
-        std.panic.assert(check_relative("/proc/self", "cwd/package.fl") matches error ManifestErr.InvalidPathEscape);
+        std
+            .panic
+            .assert(
+                check_relative("/proc/self", "cwd/package.fl") matches error ManifestErr.InvalidPathEscape,
+            );
     }
 }

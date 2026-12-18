@@ -7,7 +7,8 @@ use std.prelude.*;
 
 fn response(text: String<>, ok: bool, json: bool) -> DriverResponse<> {
     let payload = if json {
-        var out = String<>.from_str(if ok { "{\"ok\":true,\"message\":" } else { "{\"ok\":false,\"error\":" });
+        var out =
+            String<>.from_str(if ok { "{\"ok\":true,\"message\":" } else { "{\"ok\":false,\"error\":" });
         json_output.json_quote(out.ref, text.as_str());
         out.push_str("}\n");
         out
@@ -36,6 +37,7 @@ fn process(kind: PkgOpKind, req: SemanticRequest, opts: SessionOptions) -> !Driv
             return failure;
         }
     }
+
     let text = kind match {
         .init_pkg or .new_pkg => pkg_edit.initialize(req.path, req.package, kind == .new_pkg)!,
         .add_dep => pkg_edit.add(req.path, req.package)!,
@@ -43,14 +45,17 @@ fn process(kind: PkgOpKind, req: SemanticRequest, opts: SessionOptions) -> !Driv
             let p = Project.load(req.path, opts.workspace_all, req.member, true)!;
             pkg_tree.render(p.ref, req.package)
         },
+
         .metadata_view => {
             let p = Project.load(req.path, true, "", true)!;
             return response(metadata.json(p.ref), true, false) while json;
             metadata.text(p.ref)
         },
+
         .lock_file => {
             let p = Project.load(req.path, true, "", true)!;
             let (ok, report) = lockfile.run(p.ref, req.package.check or opts.locked)!;
+
             return response(report, ok, json);
         },
         .clean_cache => pkg_clean.run(req.cache_dir)!,

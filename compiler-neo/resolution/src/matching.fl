@@ -27,26 +27,33 @@ where
         while slots.len() <= index {
             slots.push(null);
         }
+
         let arena = self.inf.*;
         let pool = self.unit.*.pool;
         let ty = self.projected(value)!;
+
         if slots.get(index).unwrap() is meta? do {
             let old = self.bound_value(meta)!;
             return self.equivalent(old, ty);
         }
+
         let meta = arena.try_fresh_meta(pool.sort(ty.core), ItemRelSpan.SYNTHETIC)! {
             _ => return error TrialErr.Allocation,
         }
+
         let lhs = arena.try_intern_term(.meta(meta))! {
             _ => return error TrialErr.Allocation,
         }
+
         let rhs = arena.try_intern_term(.frozen(ty))! {
             _ => return error TrialErr.Allocation,
         }
+
         let solved = arena.try_unify_in(pool, lhs, rhs)! {
             AllocErr.OutOfMemory => return error TrialErr.Allocation,
             _ => return error TrialErr.Rejected,
         }
+
         return error TrialErr.Rejected while not solved;
         slots.set(index, meta);
     }
@@ -70,7 +77,8 @@ where
         let pattern = self.projected(a)!;
         let value = self.projected(b)!;
         return while pattern == value;
-        return error TrialErr.Rejected while self.unit.*.pool.sort(pattern.core) != self.unit.*.pool.sort(value.core);
+        return error TrialErr.Rejected while self.unit.*.pool.sort(pattern.core)
+            != self.unit.*.pool.sort(value.core);
         return error TrialErr.Rejected while pattern.env != value.env;
         let prop: PtcProp = self.unit.*.pool.sort(pattern.core) match {
             .ty => .ty_eq(pattern.core, value.core),
@@ -80,44 +88,67 @@ where
         self.discharge(prop, .matching = true)
     }
 
-    fn visit(*self, slots: *Vec<?MetaId>, pattern: TypeRef, value: TypeRef, binders: u32, depth: u32) -> !TrialErr void {
+    fn visit(
+        *self,
+        slots: *Vec<?MetaId>,
+        pattern: TypeRef,
+        value: TypeRef,
+        binders: u32,
+        depth: u32,
+    ) -> !TrialErr void {
         self.spend()!;
         return error TrialErr.Budget while depth >= 128u32;
         let pool = self.unit.*.pool;
         let a = pattern.core;
         let b = value.core;
         let tag = pool.tag_of(a);
+
         if tag == RawTermTag.BOUND or tag == RawTermTag.BOUND_LARGE {
             let (level, index, _) = pool.bound_parts(a);
             return error TrialErr.Rejected while pool.sort(a) != pool.sort(b);
             return self.capture(slots, index, value) while level == binders;
         }
+
         if abstract_head(pool.tag_of(b)) and not abstract_head(tag) {
             if self.constructor_of(b)! is rep? do {
                 let child = self.projected(TypeRef.with_env(rep, value.env))!;
+
                 return self.visit(slots, pattern, child, binders, depth + 1u32);
             }
         }
+
         return self.equivalent(pattern, value) while tag != pool.tag_of(b);
         let next = depth + 1u32;
         if data_is_term(tag) {
             let x = TermId.from_raw(pool.data_of(a)).unwrap();
             let y = TermId.from_raw(pool.data_of(b)).unwrap();
-            return self.visit(slots, TypeRef.with_env(x, pattern.env), TypeRef.with_env(y, value.env), binders, next);
+
+            return self
+                .visit(
+                    slots,
+                    TypeRef.with_env(x, pattern.env),
+                    TypeRef.with_env(y, value.env),
+                    binders,
+                    next,
+                );
         }
+
         let n = pool.extra_slice(a).len_usize();
         return self.equivalent(pattern, value) while n == 0usize;
         return error TrialErr.Rejected while n != pool.extra_slice(b).len_usize();
+
         let inner = binders + (tag == RawTermTag.FUNCTION).select(1u32, 0u32);
         for i in 0usize..n {
             let x = pool.extra_word(a, i).unwrap();
             let y = pool.extra_word(b, i).unwrap();
             let term = pool.extra_is_term(a, i);
             return error TrialErr.Rejected while term != pool.extra_is_term(b, i);
+
             if not term {
                 return error TrialErr.Rejected while x != y;
                 continue;
             }
+
             let left = TypeRef.with_env(TermId.from_raw(x).unwrap(), pattern.env);
             let right = TypeRef.with_env(TermId.from_raw(y).unwrap(), value.env);
             self.visit(slots, left, right, inner, next)!;
@@ -130,24 +161,32 @@ where
             -- A caller's T is a rigid fact, never a fresh impl binder.
             -- Equality checks share the existing rollback-aware PTC.
             self.equivalent(TypeRef.with_env(e.subject, cand.env), q.subject)!;
+
             for i in 0usize..args.len_usize() {
                 self.spend()!;
                 let arg = self.world.*.arguments.get(args.start_usize() + i).ok_or(TrialErr.Rejected)!;
                 self.equivalent(arg, q.args[i].*)!;
             }
+
             return Vec<TypeRef>.new();
         }
         var slots = Vec<?MetaId>.new();
         self.visit(slots.ref, TypeRef.with_env(e.subject, cand.env), q.subject, 0u32, 0u32)!;
+
         for i in 0usize..q.args.len() {
             let a = self.unit.*.impl_term(e.lane, e.args.start_usize() + i)! {
                 err => return error TrialErr.InvalidImage(err),
             }
+
             self.visit(slots.ref, TypeRef.with_env(a, cand.env), q.args[i].*, 0u32, 0u32)!;
         }
         var inputs = Vec<TypeRef>.new();
+
         for i in 0usize..slots.len().max(shape.slots.as(usize)) {
-            let meta? = slots.get(i).unwrap_or(null) else { return error TrialErr.Pending(.candidate_set(e.impl_decl.raw_u32()), 0u64); }
+            let meta? = slots.get(i).unwrap_or(null) else {
+                return error TrialErr.Pending(.candidate_set(e.impl_decl.raw_u32()), 0u64);
+            }
+
             inputs.push(self.bound_value(meta)!);
         }
 
@@ -165,7 +204,16 @@ where
                 .two_phase => q.phase,
             }
         }
-        self.conjunction(e.lane, e.constraints.start_usize(), e.constraints.end_usize(), inputs.as_slice(), evidence, depth)!;
+
+        self
+            .conjunction(
+                e.lane,
+                e.constraints.start_usize(),
+                e.constraints.end_usize(),
+                inputs.as_slice(),
+                evidence,
+                depth,
+            )!;
         inputs
     }
 }

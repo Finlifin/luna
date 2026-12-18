@@ -255,25 +255,31 @@ impl Scanner {
                 data = tape.store(self.quoted()?);
                 .text
             },
+
             45u8 or 48u8..=57u8 => {
                 data = tape.store(self.numeric()?);
                 .number
             },
+
             110u8 if self.word("null") => .nil,
             116u8 if self.word("true") => .yes,
             102u8 if self.word("false") => .no,
             _ => return null,
         }
+
         tape.tokens.push(Token { kind: kind, key: key, value: data, end: i + 1usize });
         return i while kind != .object and kind != .array;
         self.at.* += 1usize;
         self.space();
+
         let close = if kind == .object { 125u8 } else { 93u8 }
         return i while self.eat(close);
         var names = HashSet<String<>>.new();
+
         while true {
             self.space();
             var name: ?usize = null;
+
             if kind == .object {
                 let text = self.quoted()?;
                 return null while not names.insert(String<>.from_str(text.as_str()));
@@ -281,11 +287,13 @@ impl Scanner {
                 self.space();
                 return null while not self.eat(58u8);
             }
+
             let _ = self.value(tape, name, depth + 1usize)?;
             self.space();
             break while self.eat(close);
             return null while not self.eat(44u8);
         }
+
         let end = tape.tokens.len();
         tape.tokens[i].end.* = end;
         i
@@ -297,21 +305,32 @@ test rpc_json_requires_unambiguous_values_and_unicode_scalars {
     let array = json.field(0usize, "a").unwrap();
     std.panic.assert_eq(json.string(json.next(array, json.first(array).unwrap()).unwrap()), "😃");
     std.panic.assert_eq(json.number(json.field(0usize, "n").unwrap()), "-12.3e+4");
-    let bad = ["01", "1e", "null x", "[1,]", "{\"x\":1,\"\\u0078\":2}", "\"\\uD800\"", "\"\\udc00\"", "[]]"];
+    let bad =
+        ["01", "1e", "null x", "[1,]", "{\"x\":1,\"\\u0078\":2}", "\"\\uD800\"", "\"\\udc00\"", "[]]"];
     for i in 0usize..bad.len() {
         std.panic.assert(Json.parse(bad[i].*).is_none());
     }
 }
 
 test overlay_shapes_share_the_same_validation {
-    let raw = ["{\"p.fl\":\"body\"}", "[{\"path\":\"p.fl\",\"content\":\"body\"}]", "[{\"path\":\"p.fl\",\"text\":\"body\"}]"];
+    let raw =
+        [
+            "{\"p.fl\":\"body\"}",
+            "[{\"path\":\"p.fl\",\"content\":\"body\"}]",
+            "[{\"path\":\"p.fl\",\"text\":\"body\"}]",
+        ];
     for i in 0usize..raw.len() {
         let entries = Json.parse(raw[i].*).unwrap().overlays(0usize).unwrap();
         std.panic.assert_eq(entries.len(), 1usize);
         std.panic.assert_eq(entries[0usize].path.as_str(), "p.fl");
         std.panic.assert_eq(entries[0usize].text.as_str(), "body");
     }
-    let invalid = ["[{\"path\":\"x\",\"text\":\"\",\"content\":\"x\"}]", "{\"\":\"x\"}", "[{\"path\":\"x\",\"text\":1}]"];
+    let invalid =
+        [
+            "[{\"path\":\"x\",\"text\":\"\",\"content\":\"x\"}]",
+            "{\"\":\"x\"}",
+            "[{\"path\":\"x\",\"text\":1}]",
+        ];
     for i in 0usize..invalid.len() {
         std.panic.assert(Json.parse(invalid[i].*).unwrap().overlays(0usize).is_none());
     }

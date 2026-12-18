@@ -115,10 +115,19 @@ fn project(program: str) {
     let messages = run(program, "lsp", stream.ref);
     std.panic.assert_eq(messages.len(), 6usize);
     std.panic.assert(messages[1usize].contains("\"value\":\"fn(u32) -> u32\""));
-    std.panic.assert(messages[2usize].contains("/api.fl\"") and messages[2usize].contains("\"line\":0,\"character\":7"));
+    std
+        .panic
+        .assert(
+            messages[2usize].contains("/api.fl\"")
+                and messages[2usize].contains("\"line\":0,\"character\":7"),
+        );
     std.panic.assert(messages[3usize].contains("/lib.fl\"") and messages[3usize].contains("/api.fl\""));
     let edits = messages[4usize].as_str();
-    std.panic.assert(edits.contains("\"changes\":") and edits.contains("/api.fl\"") and edits.contains("/lib.fl\""));
+    std
+        .panic
+        .assert(
+            edits.contains("\"changes\":") and edits.contains("/api.fl\"") and edits.contains("/lib.fl\""),
+        );
     var rest = edits;
     for _ in 0usize..3usize {
         let (_, tail) = rest.split_once("\"newText\":\"fetch\"").unwrap();
@@ -148,15 +157,22 @@ fn tools(program: str) {
         .push_str(
             "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"flurry_explain\",\"arguments\":{\"code\":\"E1001\"}}}\n",
         );
-    stream.push_str("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"absent\"}}\n");
+    stream
+        .push_str(
+            "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"absent\"}}\n",
+        );
     stream.push_str("{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"shutdown\"}\n");
     let messages = run(program, "mcp", stream.ref);
     std.panic.assert_eq(messages.len(), 9usize);
     std.panic.assert(messages[0usize].contains("-32700"));
     std.panic.assert(messages[1usize].contains("protocolVersion"));
-    std.panic.assert(messages[2usize].contains("flurry_query") and messages[2usize].contains("flurry_check"));
+    std
+        .panic
+        .assert(messages[2usize].contains("flurry_query") and messages[2usize].contains("flurry_check"));
     std.panic.assert(messages[3usize].contains("E2003") and messages[3usize].contains("\"isError\":true"));
-    std.panic.assert(messages[4usize].contains("\"isError\":true") and not messages[4usize].contains("E2003"));
+    std
+        .panic
+        .assert(messages[4usize].contains("\"isError\":true") and not messages[4usize].contains("E2003"));
     std.panic.assert(messages[5usize].contains("\"text\":\"7\\n\""));
     std.panic.assert(messages[6usize].contains("\"code\":\"E1001\""));
     std.panic.assert(messages[7usize].contains("-32602"));
@@ -164,11 +180,19 @@ fn tools(program: str) {
 }
 
 fn direct(program: str) {
-    var input = String<>.from_str("{\"jsonrpc\":\"2.0\",\"id\":\"🍐\",\"method\":\"compiler/eval\",\"params\":{\"expr\":\"3u32 + 4u32\"}}\n");
+    var input =
+        String<>
+            .from_str(
+                "{\"jsonrpc\":\"2.0\",\"id\":\"🍐\",\"method\":\"compiler/eval\",\"params\":{\"expr\":\"3u32 + 4u32\"}}\n",
+            );
     input.push_str("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"shutdown\"}\n");
     let messages = run(program, "serve", input.ref);
     std.panic.assert_eq(messages.len(), 2usize);
-    std.panic.assert(messages[0usize].contains("\"id\":\"🍐\"") and messages[0usize].contains("\"text\":\"7\\n\""));
+    std
+        .panic
+        .assert(
+            messages[0usize].contains("\"id\":\"🍐\"") and messages[0usize].contains("\"text\":\"7\\n\""),
+        );
 }
 
 pub fn main() -> i32 {

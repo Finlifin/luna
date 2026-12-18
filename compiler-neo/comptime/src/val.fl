@@ -54,8 +54,11 @@ impl ComptimeVal {
     pub const TRUE: Self = Self { bits: 0x99u64 }     -- (1 << 7) | (IMM_BOOL << 3) | TAG_IMM
 
     pub pure fn tag(self) -> u3 = self.bits'bitvec[0..3].as(u3);
+
     pub pure fn is_arena_handle(self) -> bool = self.tag() == Self.TAG_ARENA;
+
     pub pure fn is_immediate(self) -> bool = self.tag() == Self.TAG_IMM;
+
     pub pure fn is_rotated_f64(self) -> bool = self.tag().as(u8) >= 2u8;
 
     pub pure fn imm_subtag(self) -> ?u4 {

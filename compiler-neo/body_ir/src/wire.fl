@@ -29,8 +29,11 @@ pub trait BodyWordSink {
     assoc Err: Type;
 
     fn put(*self, word: u32) -> !Err void;
+
     fn put_term(*self, term: TermId) -> !Err void;
+
     fn put_env(*self, env: RuntimeEnvId) -> !Err void;
+
     fn put_decl(*self, decl: DeclId) -> !Err void;
 
     -- By default the image stores the producing StringPool in order.
@@ -43,6 +46,7 @@ fn expr_id(id: ?ExprId) -> u32 =
         x? => x.raw_u32(),
         null => u32.MAX,
     }
+
 fn decision_id(id: ?DecisionIdx) -> u32 =
     id match {
         x? => x.index().as(u32),
@@ -54,7 +58,11 @@ fn put_pair(out: *W, r: ExtraSlice) -> !W.as(BodyWordSink).Err void where W :- B
     out.put(r.len)
 }
 
-fn emit_word(out: *W, value: u32, kind: Word) -> !W.as(BodyWordSink).Err !BodyErr void where W :- BodyWordSink {
+fn emit_word(
+    out: *W,
+    value: u32,
+    kind: Word,
+) -> !W.as(BodyWordSink).Err !BodyErr void where W :- BodyWordSink {
     kind match {
         .raw => out.put(value)!,
         .symbol => {
@@ -80,7 +88,18 @@ fn direct(op: u8) -> Word {
     op match {
         9u8 or 10u8 => .symbol,
         11u8 or 15u8..=17u8 => .term,
-        14u8 or 48u8 or 51u8 or 52u8 or 57u8..=61u8 or 101u8 or 102u8 or 108u8 or 112u8 or 114u8 or 115u8 or 143u8 => .decl,
+        14u8
+        or 48u8
+        or 51u8
+        or 52u8
+        or 57u8..=61u8
+        or 101u8
+        or 102u8
+        or 108u8
+        or 112u8
+        or 114u8
+        or 115u8
+        or 143u8 => .decl,
         _ => .raw,
     }
 }
@@ -102,7 +121,10 @@ fn pat_direct(op: RawPatOp) -> Word {
     }
 }
 
-fn emit_delivery(out: *W, delivery: RuntimeDelivery) -> !W.as(BodyWordSink).Err void where W :- BodyWordSink {
+fn emit_delivery(
+    out: *W,
+    delivery: RuntimeDelivery,
+) -> !W.as(BodyWordSink).Err void where W :- BodyWordSink {
     out.put(delivery.target_hole.as(u32))!;
     delivery.source match {
         .omitted_default_global => {
@@ -134,22 +156,27 @@ fn emit_kind(out: *W, kind: WitnessKind) -> !W.as(BodyWordSink).Err void where W
             out.put(0u32)!;
             out.put_decl(d)!;
         },
+
         .local_impl(i) => {
             out.put(1u32)!;
             out.put(i)!;
         },
+
         .mounted_named_impl(d) => {
             out.put(2u32)!;
             out.put_decl(d)!;
         },
+
         .caller_assumption(i) => {
             out.put(3u32)!;
             out.put(i)!;
         },
+
         .dependent_member(d) => {
             out.put(5u32)!;
             out.put_decl(d)!;
         },
+
         .builtin_canonical(i) => {
             out.put(4u32)!;
             out.put(i.as(u32))!;
@@ -197,6 +224,7 @@ impl:write_body BodyIr<.A = A, .allocator = alloc> where A :- Allocator, quote a
         put_pair(out, self.contracts.ensures_exprs.*)!;
         put_pair(out, self.contracts.outcomes_exprs.*)!;
         out.put(expr_id(self.contracts.decreases_expr.*))!;
+
         for i in 25usize..32usize {
             out.put(0u32)!;
         }
@@ -216,6 +244,7 @@ impl:write_body BodyIr<.A = A, .allocator = alloc> where A :- Allocator, quote a
                         + local.is_env_param.select(8u32, 0u32),
                 )!;
         }
+
         for i in 0usize..self.env_params.len() {
             let param = self.env_params.get(i).unwrap();
             out.put(param.local.raw_u32())!;
@@ -223,9 +252,11 @@ impl:write_body BodyIr<.A = A, .allocator = alloc> where A :- Allocator, quote a
             out.put(param.by_pointer.select(1u32, 0u32))!;
             out.put_term(param.ty)!;
         }
+
         for i in 0usize..self.deliveries.len() {
             emit_delivery(out, self.deliveries.get(i).unwrap())!;
         }
+
         for i in 0usize..self.witnesses.len() {
             let w = self.witnesses.get(i).unwrap();
             emit_kind(out, w.kind)!;
@@ -236,6 +267,7 @@ impl:write_body BodyIr<.A = A, .allocator = alloc> where A :- Allocator, quote a
             put_pair(out, w.impl_subst)!;
             put_pair(out, w.env_deliveries)!;
         }
+
         for i in 0usize..self.match_plans.len() {
             let plan = self.match_plans.get(i).unwrap();
             out.put_term(plan.scrutinee_ty.core)!;
@@ -269,17 +301,24 @@ impl:write_body BodyIr<.A = A, .allocator = alloc> where A :- Allocator, quote a
                     },
                 )!;
             put_pair(out, d.path)!;
+
             var kind = Word.raw;
             if d.kind == DecisionKind.test_literal and d.pattern.is_some() {
                 kind = pat_direct(self.pat_op(d.pattern.unwrap()).unwrap());
             }
+
             emit_word(out, d.value'bitvec[0..32].as(u32), kind)!;
             let high = d.value'bitvec[32..64].as(u32);
-            if d.kind == DecisionKind.test_literal and d.pattern.is_some() and self.pat_op(d.pattern.unwrap()) == RawPatOp.LIT_PENDING {
+            if
+                d.kind == DecisionKind.test_literal
+                    and d.pattern.is_some()
+                    and self.pat_op(d.pattern.unwrap()) == RawPatOp.LIT_PENDING
+            {
                 emit_word(out, high, .symbol)!;
             } else {
                 out.put(high)!;
             }
+
             out.put(decision_id(d.yes))!;
             out.put(decision_id(d.no))!;
             out
@@ -290,6 +329,7 @@ impl:write_body BodyIr<.A = A, .allocator = alloc> where A :- Allocator, quote a
                     },
                 )!;
         }
+
         for i in 0usize..self.arms.len() {
             let arm = self.arms.get(i).unwrap();
             out.put(arm.pattern.raw_u32())!;
@@ -299,14 +339,19 @@ impl:write_body BodyIr<.A = A, .allocator = alloc> where A :- Allocator, quote a
         }
     }
 
-    pub fn write_words(*self, out: *W) -> !DecideAllocErr(alloc) !W.as(BodyWordSink).Err !BodyErr void where W :- BodyWordSink {
+    pub fn write_words(
+        *self,
+        out: *W,
+    ) -> !DecideAllocErr(alloc) !W.as(BodyWordSink).Err !BodyErr void where W :- BodyWordSink {
         let tags = deliver_domain_alloc<alloc>(BodyErr, self.extra_tags())!;
         self.write_header(out)!;
         let n = self.expr_count();
         let p = self.pat_count();
+
         for i in 0usize..n {
             out.put(self.hot.col_get(.op, i).unwrap().raw.as(u32))!;
         }
+
         for i in 0usize..n {
             let op = self.hot.col_get(.op, i).unwrap();
             let data = self.hot.col_get(.data, i).unwrap();
@@ -314,17 +359,21 @@ impl:write_body BodyIr<.A = A, .allocator = alloc> where A :- Allocator, quote a
             emit_word(out, low, direct(op.raw))!;
             emit_word(out, data'bitvec[32..64].as(u32), upper(op, low))!;
         }
+
         for i in 0usize..n {
             out.put_term(self.hot.col_get(.core_ty, i).unwrap())!;
         }
+
         for i in 0usize..self.envs.len() {
             out.put_env(self.envs.get(i).unwrap())!;
         }
+
         for i in 0usize..n {
             let span = self.spans.get(i).unwrap();
             out.put(span.rel_start)!;
             out.put(span.rel_len)!;
         }
+
         for i in 0usize..self.extra.len() {
             let word = self.extra.get(i).unwrap();
             if word == u32.MAX {
@@ -333,13 +382,16 @@ impl:write_body BodyIr<.A = A, .allocator = alloc> where A :- Allocator, quote a
                 emit_word(out, word, tags.get(i).unwrap())!;
             }
         }
+
         for i in 0usize..p {
             out.put(self.patterns.hot.col_get(.op, i).unwrap().raw.as(u32))!;
         }
+
         for i in 0usize..p {
             let op = self.patterns.hot.col_get(.op, i).unwrap();
             let data = self.patterns.hot.col_get(.data, i).unwrap();
             emit_word(out, data'bitvec[0..32].as(u32), pat_direct(op))!;
+
             let high = data'bitvec[32..64].as(u32);
             when {
                 op == RawPatOp.ERROR_RESULT and high != u32.MAX => emit_word(out, high, .term)!,
@@ -347,14 +399,17 @@ impl:write_body BodyIr<.A = A, .allocator = alloc> where A :- Allocator, quote a
                 else => out.put(high)!,
             }
         }
+
         for i in 0usize..p {
             let span = self.patterns.spans.get(i).unwrap();
             out.put(span.rel_start)!;
             out.put(span.rel_len)!;
         }
+
         for i in 0usize..self.patterns.extra.len() {
             emit_word(out, self.patterns.extra.get(i).unwrap(), tags.get(self.extra.len() + i).unwrap())!;
         }
+
         self.write_metadata(out)!;
         self.write_decisions(out)!
     }

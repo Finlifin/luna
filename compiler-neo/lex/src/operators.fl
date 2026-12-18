@@ -27,7 +27,12 @@ impl:punctuation_scan Cursor {
         kind
     }
 
-    fn operator(*self, spaced: TokenKind, plain: TokenKind, assignment: TokenKind) -> !LexicalErr TokenKind {
+    fn operator(
+        *self,
+        spaced: TokenKind,
+        plain: TokenKind,
+        assignment: TokenKind,
+    ) -> !LexicalErr TokenKind {
         let op = self.separated(spaced)!;
         if op is found? do {
             return found;
@@ -42,16 +47,21 @@ impl:punctuation_scan Cursor {
             '-' if self.following() == '>' => {
                 let start = self.pos.*;
                 let separated = self.separated(.sep_minus)!;
+
                 if separated.is_some() {
-                    return (self.pos.* - start == 2usize).select(TokenKind.punct_arrow, TokenKind.sep_minus);
+                    return (self.pos.* - start == 2usize)
+                        .select(TokenKind.punct_arrow, TokenKind.sep_minus);
                 }
+
                 self.pos.* += 2usize;
                 return .punct_arrow;
             },
+
             '<' if self.following() == ':' => {
                 self.pos.* += 2usize;
                 return .punct_subtype;
             },
+
             '+' => return self.operator(.sep_plus, .punct_plus, .punct_plus_eq),
             '-' => return self.operator(.sep_minus, .punct_minus, .punct_minus_eq),
             '*' => return self.operator(.sep_star, .punct_star, .punct_star_eq),
@@ -61,6 +71,7 @@ impl:punctuation_scan Cursor {
             '>' => return self.operator(.sep_gt, .punct_gt, .punct_gt_eq),
             _ => {},
         }
+
         self.advance();
         ch match {
             '=' if self.eat('=') => self.eat('>').select(TokenKind.punct_implies, TokenKind.punct_eq_eq),

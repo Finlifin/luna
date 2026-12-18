@@ -20,11 +20,13 @@ pure fn expression_kind(tag: AstTag) -> HirExprTag {
         .expr_null => .null_val,
         .expr_undef => .undef_val,
         .expr_unit => .unit_val,
+
         .expr_block or .expr_do_block => .block_expr,
         .expr_unsafe_block => .unsafe_block,
         .expr_comptime_block => .comptime_block,
         .expr_async_block => .async_block,
         .expr_atomic_block => .atomic_block,
+
         .expr_tuple => .tuple_expr,
         .expr_list => .list_expr,
         .expr_object => .object_expr,
@@ -34,6 +36,7 @@ pure fn expression_kind(tag: AstTag) -> HirExprTag {
         .expr_range => .range_expr,
         .expr_assign => .assign,
         .expr_assign_op => .assign_op,
+
         .expr_projection => .projection,
         .expr_deref => .deref,
         .expr_refer => .refer,
@@ -47,6 +50,7 @@ pure fn expression_kind(tag: AstTag) -> HirExprTag {
         .expr_nf_call => .nf_call,
         .expr_post_match => .match_expr,
         .expr_post_lambda => .post_lambda,
+
         .expr_effect_prop => .effect_req,
         .expr_error_prop => .error_prop,
         .expr_opt_prop => .opt_prop,
@@ -54,6 +58,7 @@ pure fn expression_kind(tag: AstTag) -> HirExprTag {
         .expr_error_elim => .error_handle,
         .expr_opt_elim => .opt_handle,
         .expr_error_new => .error_new,
+
         .expr_if => .if_expr,
         .expr_when => .when_expr,
         .expr_while => .loop_expr,
@@ -66,6 +71,7 @@ pure fn expression_kind(tag: AstTag) -> HirExprTag {
         .expr_var => .var_stmt,
         .expr_const_stmt => .const_stmt,
         .expr_inline_stmt => .inline_control,
+
         .expr_ty_opt => .ty_opt,
         .expr_ty_ptr => .ty_ptr,
         .expr_ty_err => .ty_err,
@@ -81,6 +87,7 @@ pure fn expression_kind(tag: AstTag) -> HirExprTag {
         .expr_ty_defer => .defer_expr,
         .expr_ty_ctx_expr => .ctx_expr_ty,
         .expr_ty_ctx_pat => .ctx_pat_ty,
+
         .expr_quote_expr => .code_quote,
         .expr_quote_pat => .code_pat_quote,
         .expr_splice_expr or .expr_splice_pat => .code_splice,

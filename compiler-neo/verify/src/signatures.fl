@@ -75,18 +75,22 @@ impl Signature {
         var t = ty;
         for _ in 0usize..128usize {
             let tag = pool.tag_of(t);
+
             if tag == RawTermTag.FUNCTION {
                 info.read_result(pool, term(pool, t, 0usize)!)!;
                 return info;
             }
+
             if tag == RawTermTag.CONTEXTUAL_CLOSURE {
                 t = term(pool, t, 1usize)!;
                 continue;
             }
+
             if tag == RawTermTag.NF_FUNCTION_COLLECTED or tag == RawTermTag.CLOSURE_QUALIFIED {
                 t = term(pool, t, 0usize)!;
                 continue;
             }
+
             return info while tag != RawTermTag.UNSAFE_FUNCTION
                 and tag != RawTermTag.PURE_FUNCTION
                 and tag != RawTermTag.COMPTIME_FUNCTION
@@ -104,6 +108,7 @@ impl Signature {
         var effects = Vec<u32>.new();
         errors.push(0u32);
         effects.push(0u32);
+
         var t = result;
         for _ in 0usize..128usize {
             let tag = pool.tag_of(t);
@@ -113,21 +118,26 @@ impl Signature {
                         errors.push(term(pool, t, i)!.raw_u32());
                     }
                 },
+
                 tag == RawTermTag.DEFERRED_ERROR_RESULT => {
                     errors.push(term(pool, t, 0usize)!.raw_u32());
                     t = term(pool, t, 1usize)!;
                     continue;
                 },
+
                 tag == RawTermTag.EFFECT_QUALIFIED => {
                     var at = 2usize;
                     let end = pool.extra_slice(t).len_usize();
+
                     while at < end {
                         let n = pool.extra_word(t, at + 1usize).ok_or(VerifyErr.CfgMalformed)!.as(usize);
                         return error VerifyErr.CfgMalformed while n + 2usize > end - at;
+
                         var operation = Vec<u32>.new();
                         for j in at..at + 2usize + n {
                             operation.push(pool.extra_word(t, j).unwrap());
                         }
+
                         effects.push(pool.intern(RawTermTag.NOMINAL, 0u32, operation.as_slice()).raw_u32());
                         at += n + 2usize;
                     }
@@ -136,23 +146,28 @@ impl Signature {
                     and pool.extra_slice(t).len == 3u32
                     and pool.extra_word(t, 1usize) == TermId.TY_REACHABILITY.raw_u32() => {
                     let root = return_root(pool, term(pool, t, 2usize)!)!;
+
                     if root is p? do {
                         self.returns.push(p);
                     }
                 },
                 else => {
                     self.result.* = t;
+
                     if errors.len() > 1usize {
                         let row = make_row(pool, RawTermTag.ERROR_ROW, errors.ref);
                         self.errors.* = ErrorRowId.from_term(pool, row).ok_or(VerifyErr.CfgMalformed)!;
                     }
+
                     if effects.len() > 1usize {
                         let row = make_row(pool, RawTermTag.EFFECT_ROW, effects.ref);
                         self.effects.* = EffectRowId.from_term(pool, row).ok_or(VerifyErr.CfgMalformed)!;
                     }
+
                     return;
                 },
             }
+
             t = term(pool, t, 0usize)!;
         }
         error VerifyErr.CfgMalformed

@@ -19,6 +19,7 @@ pure fn item_kind(tag: AstTag, body: bool) -> ?HirItemTag {
         .item_union => .union_def,
         .item_trait => .trait_def,
         .item_assoc => .assoc_decl,
+
         .item_impl => .impl_def,
         .item_impl_trait => .impl_trait_def,
         .item_extend => .extend_def,
@@ -26,6 +27,7 @@ pure fn item_kind(tag: AstTag, body: bool) -> ?HirItemTag {
         .item_derive => .derive_def,
         .item_deriver => .deriver_def,
         .item_case => .case_def,
+
         .item_typealias => .typealias_def,
         .item_newtype => .newtype_def,
         .item_const => .const_def,
@@ -34,6 +36,7 @@ pure fn item_kind(tag: AstTag, body: bool) -> ?HirItemTag {
         .item_mod_stmt => .mod_decl,
         .item_use => .use_stmt,
         .item_impl_use => .impl_use_stmt,
+
         .item_test => .test_def,
         .item_fn_template => .fn_template,
         .item_test_template => .test_template,
@@ -113,24 +116,38 @@ where
         null
     }
 
-    fn add_owner(*self, frame: Frame, kind: HirItemTag, id: HirNodeId, children: ExtraSlice) -> !AllocErr HirItemId {
+    fn add_owner(
+        *self,
+        frame: Frame,
+        kind: HirItemTag,
+        id: HirNodeId,
+        children: ExtraSlice,
+    ) -> !AllocErr HirItemId {
         let ast = self.ast.*;
-        let item? = HirItemId.new(self.hir.*.owners.len().as(u32)) else { return error AllocErr.OutOfMemory; }
+        let item? = HirItemId.new(self.hir.*.owners.len().as(u32)) else {
+            return error AllocErr.OutOfMemory;
+        }
+
         let key = ast.symbol(frame.node);
         let named = kind match {
             .impl_def or .impl_trait_def or .derive_def => key,
             _ => null,
         }
+
         let flags = ast.fn_modifiers(frame.node);
         let vis = ast.visibility(frame.node);
         let body = self.owner_body(frame.node, children);
         let transparent = kind match {
             .fn_def
             or .test_def
-            or .case_def => flags.is_transparent_body() or frame.generic or (vis != Visibility.public and self.infers_signature(frame.node)),
+            or .case_def =>
+                flags.is_transparent_body()
+                    or frame.generic
+                    or (vis != Visibility.public and self.infers_signature(frame.node)),
             .fn_decl => flags.is_transparent_body() or frame.generic,
             _ => body.is_some(),
         }
+
         let attrs = self.owner_edges(children, .attribute)!;
         let configs = self.owner_edges(children, .configuration)!;
         self

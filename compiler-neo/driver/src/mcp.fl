@@ -16,7 +16,9 @@ fn initialize(json: *Json, params: ?usize, protocol: str) -> String<> {
     if protocol == "rpc" {
         return String<>
             .from_str(
-                "{\"name\":\"luna\",\"version\":\"0.1.0\",\"capabilities\":{\"check\":true,\"outline\":true,\"query\":true,\"inspect\":true,\"eval\":true,\"format\":true,\"explain\":true,\"overlays\":true}}",
+                "{\"name\":\"luna\",\"version\":\"0.1.0\",\"capabilities\":{\"check\":true,"
+                "\"outline\":true,\"query\":true,\"inspect\":true,\"eval\":true,\"format\":true,"
+                "\"explain\":true,\"overlays\":true}}",
             );
     }
     var version = "2024-11-05";
@@ -27,7 +29,11 @@ fn initialize(json: *Json, params: ?usize, protocol: str) -> String<> {
     }
     var out = String<>.from_str("{\"protocolVersion\":");
     json_quote(out.ref, version);
-    out.push_str(",\"capabilities\":{\"tools\":{\"listChanged\":false}},\"serverInfo\":{\"name\":\"luna\",\"version\":\"0.1.0\"}}");
+    out
+        .push_str(
+            ",\"capabilities\":{\"tools\":{\"listChanged\":false}},\"serverInfo\":{\"name\":\"luna\","
+            "\"version\":\"0.1.0\"}}",
+        );
     out
 }
 
@@ -41,7 +47,10 @@ fn tool(out: *String<>, name: str, description: str, extra: str) {
     json_quote(out, description);
     out
         .push_str(
-            ",\"annotations\":{\"readOnlyHint\":true},\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"file\":{\"type\":\"string\"},\"overlays\":{\"type\":[\"array\",\"object\"],\"description\":\"Path to source map or entries with path and text (content alias).\"}",
+            ",\"annotations\":{\"readOnlyHint\":true},\"inputSchema\":{\"type\":\"object\","
+            "\"properties\":{\"path\":{\"type\":\"string\"},\"file\":{\"type\":\"string\"},"
+            "\"overlays\":{\"type\":[\"array\",\"object\"],\"description\":\"Path to source map or "
+            "entries with path and text (content alias).\"}",
         );
     out.push_str(extra);
     out.push_str("}}}");
@@ -49,22 +58,50 @@ fn tool(out: *String<>, name: str, description: str, extra: str) {
 
 fn tools() -> String<> {
     let query =
-        ",\"kind\":{\"enum\":[\"def\",\"refs\",\"symbol\",\"type\",\"impls\"]},\"pattern\":{\"type\":\"string\"},\"target\":{\"type\":\"string\"},\"line\":{\"type\":\"integer\",\"minimum\":1},\"col\":{\"type\":\"integer\",\"minimum\":1,\"description\":\"One-based UTF-16 code unit column.\"},\"offset\":{\"type\":\"integer\",\"minimum\":0}";
+        ",\"kind\":{\"enum\":[\"def\",\"refs\",\"symbol\",\"type\",\"impls\"]},"
+        "\"pattern\":{\"type\":\"string\"},\"target\":{\"type\":\"string\"},"
+        "\"line\":{\"type\":\"integer\",\"minimum\":1},\"col\":{\"type\":\"integer\",\"minimum\":1,"
+        "\"description\":\"One-based UTF-16 code unit column.\"},\"offset\":{\"type\":\"integer\","
+        "\"minimum\":0}";
     let inspect = ",\"item\":{\"type\":\"string\"},\"kind\":{\"enum\":[\"item\",\"verify\"]}";
+
     var out = String<>.from_str("{\"tools\":[");
-    tool(out.ref, "flurry_check", "Check a file or project and report diagnostics.", ",\"max_diagnostics\":{\"type\":\"integer\",\"minimum\":0}");
-    tool(out.ref, "flurry_outline", "List declarations.", ",\"max_items\":{\"type\":\"integer\",\"minimum\":0}");
-    tool(out.ref, "flurry_query", "Query symbols, definitions, references, types or implementations.", query);
+    tool(
+        out.ref,
+        "flurry_check",
+        "Check a file or project and report diagnostics.",
+        ",\"max_diagnostics\":{\"type\":\"integer\",\"minimum\":0}",
+    );
+    tool(
+        out.ref,
+        "flurry_outline",
+        "List declarations.",
+        ",\"max_items\":{\"type\":\"integer\",\"minimum\":0}",
+    );
+
+    tool(
+        out.ref,
+        "flurry_query",
+        "Query symbols, definitions, references, types or implementations.",
+        query,
+    );
     tool(out.ref, "flurry_query_def", "Locate a definition at a one-based line and UTF-16 column.", query);
     tool(out.ref, "flurry_query_refs", "List references to a declaration.", query);
     tool(out.ref, "flurry_query_impls", "List implementations of a declaration.", query);
     tool(out.ref, "flurry_query_type", "Get an expression type.", query);
     tool(out.ref, "flurry_query_symbol", "Search declarations by name.", query);
+
     tool(out.ref, "flurry_inspect", "Inspect an item or its verification summary.", inspect);
     tool(out.ref, "flurry_inspect_item", "Inspect a declaration.", inspect);
     tool(out.ref, "flurry_inspect_verify", "Read verification evidence for a function.", inspect);
-    tool(out.ref, "flurry_explain", "Look up a compiler diagnostic.", ",\"code\":{\"type\":\"string\"},\"list\":{\"type\":\"boolean\"}");
+    tool(
+        out.ref,
+        "flurry_explain",
+        "Look up a compiler diagnostic.",
+        ",\"code\":{\"type\":\"string\"},\"list\":{\"type\":\"boolean\"}",
+    );
     tool(out.ref, "flurry_expand", "Inspect macro expansion.", inspect);
+
     tool(
         out.ref,
         "flurry_eval",
@@ -124,14 +161,17 @@ fn report(reply: *DriverResponse<>, structured: bool, limit: usize) -> String<> 
     out.push_str(if reply.exit_code.* == 0i32 { "true" } else { "false" });
     let ds = diagnostics(reply, null, limit);
     var errors = 0usize;
+
     for i in 0usize..reply.diagnostics.len() {
         if reply.diagnostics[i].severity.* == .error_sev {
             errors += 1usize;
         }
     }
+
     std.fmt.format_into(out.ref, ",\"error_count\":{},\"diagnostics\":", errors);
     out.push_str(ds.as_str());
     let text = reply.payload.as_str();
+
     if not text.is_empty() {
         if structured and Json.parse(text).is_some() {
             out.push_str(",\"result\":");
@@ -147,65 +187,121 @@ fn report(reply: *DriverResponse<>, structured: bool, limit: usize) -> String<> 
             json_quote(out.ref, text);
         }
     }
+
     out.push_str("}");
     out
 }
 
-fn invoke(session: *Session, engine: *DriverEngine<>, json: *Json, args: usize, cmd: DriverCommand) -> !RpcErr String<> {
-    let keys = ["path", "file", "target", "pattern", "entry", "item", "code", "expr", "pkg", "new_name", "stage", "kind"];
+fn invoke(
+    session: *Session,
+    engine: *DriverEngine<>,
+    json: *Json,
+    args: usize,
+    cmd: DriverCommand,
+) -> !RpcErr String<> {
+    let keys =
+        [
+            "path",
+            "file",
+            "target",
+            "pattern",
+            "entry",
+            "item",
+            "code",
+            "expr",
+            "pkg",
+            "new_name",
+            "stage",
+            "kind",
+        ];
     for i in 0usize..keys.len() {
         let key = keys[i].*;
-        return error RpcErr.InvalidParams while json.field(args, key).is_some() and json.text(args, key).is_none();
+        return error RpcErr.InvalidParams while json.field(args, key).is_some()
+            and json.text(args, key).is_none();
     }
+
     let nums = ["max_diagnostics", "offset", "line", "col", "fuel", "max_results", "max_items"];
     for i in 0usize..nums.len() {
         let key = nums[i].*;
-        return error RpcErr.InvalidParams while json.field(args, key).is_some() and json.natural(args, key).is_none();
+        return error RpcErr.InvalidParams while json.field(args, key).is_some()
+            and json.natural(args, key).is_none();
     }
+
     let file = json.text(args, "file").unwrap_or("");
     let selected = json.text(args, "path").unwrap_or(file);
     let root = if selected.is_empty() { "." } else { selected }
     return error RpcErr.InvalidParams while root.contains("\0") or file.contains("\0");
-    var req = SemanticRequest { path: root, file: file, sysroot: session.sysroot.as_str(), cache_dir: session.cache_dir.as_str() }
+
+    var req = SemanticRequest {
+        path: root,
+        file: file,
+        sysroot: session.sysroot.as_str(),
+        cache_dir: session.cache_dir.as_str(),
+    }
+
     req.entry =
         json
             .text(args, "item")
-            .unwrap_or(json.text(args, "target").unwrap_or(json.text(args, "entry").unwrap_or(json.text(args, "pattern").unwrap_or(""))));
-    req.limit = json.natural(args, "max_results").unwrap_or(json.natural(args, "max_items").unwrap_or(usize.MAX));
+            .unwrap_or(
+                json
+                    .text(args, "target")
+                    .unwrap_or(
+                        json.text(args, "entry").unwrap_or(json.text(args, "pattern").unwrap_or("")),
+                    ),
+            );
+    req.limit =
+        json.natural(args, "max_results").unwrap_or(json.natural(args, "max_items").unwrap_or(usize.MAX));
     req.offset = json.natural(args, "offset");
     req.replacement = json.text(args, "new_name").unwrap_or("");
+
     let row = json.natural(args, "line");
     let column = json.natural(args, "col");
-    return error RpcErr.InvalidParams while row.is_some() != column.is_some() or (row.is_some() and req.offset.is_some());
+    return error RpcErr.InvalidParams while row.is_some() != column.is_some()
+        or (row.is_some() and req.offset.is_some());
     if row is line? do {
         let col = column.unwrap();
         return error RpcErr.InvalidParams while line == 0usize or col == 0usize;
+
         let text = engine.read_text(if file.is_empty() { selected } else { file })! {
             _ => return error RpcErr.RequestFailed,
         }
+
         req.offset = query_offset(text.as_str(), line, col).ok_or(RpcErr.InvalidParams)!;
     }
     cmd match {
         .explain_cmd => {
-            req.entry = if json.boolean(args, "list") == true { "--list" } else { json.text(args, "code").ok_or(RpcErr.InvalidParams)! }
+            req.entry = if json.boolean(args, "list") == true {
+                "--list"
+            } else {
+                json.text(args, "code").ok_or(RpcErr.InvalidParams)!
+            }
+
             req.filter = json.text(args, "stage").unwrap_or("");
         },
         .eval_cmd(_) => {
-            return error RpcErr.InvalidParams while json.text(args, "mode").unwrap_or("comptime") != "comptime";
+            return error RpcErr.InvalidParams while json.text(args, "mode").unwrap_or("comptime")
+                != "comptime";
             req.path = json.text(args, "pkg").unwrap_or(selected);
             req.expression = json.text(args, "expr").ok_or(RpcErr.InvalidParams)!;
             req.fuel = json.natural(args, "fuel").unwrap_or(1000000usize).min(10000000usize).as(u64);
-            return error RpcErr.InvalidParams while req.expression.is_empty() or req.fuel == 0u64 or req.path.contains("\0");
+            return error RpcErr.InvalidParams while req.expression.is_empty()
+                or req.fuel == 0u64
+                or req.path.contains("\0");
         },
+
         .rename_cmd => {
-            return error RpcErr.InvalidParams while req.replacement.is_empty() or json.boolean(args, "dry_run") == false;
+            return error RpcErr.InvalidParams while req.replacement.is_empty()
+                or json.boolean(args, "dry_run") == false;
         },
+
         .inspect_cmd(_) => {
             return error RpcErr.InvalidParams while req.entry.is_empty();
         },
+
         .format_cmd or .outline_cmd or .expand_cmd => {
             return error RpcErr.InvalidParams while selected.is_empty();
         },
+
         _ => {},
     }
     let result = engine.execute_semantic(cmd, req)! {
@@ -213,17 +309,30 @@ fn invoke(session: *Session, engine: *DriverEngine<>, json: *Json, args: usize, 
             var failed = String<>.from_str("{\"ok\":false,\"error\":");
             json_quote(failed.ref, e'tag_name);
             failed.push_str("}");
+
             return failed;
         },
     }
-    let structured = cmd matches .query_cmd(_) or .outline_cmd or .explain_cmd or .rename_cmd or .expand_cmd;
+
+    let structured =
+        cmd matches .query_cmd(_) or .outline_cmd or .explain_cmd or .rename_cmd or .expand_cmd;
     report(result.ref, structured, json.natural(args, "max_diagnostics").unwrap_or(usize.MAX))
 }
 
-fn call(session: *Session, engine: *DriverEngine<>, json: *Json, args: usize, cmd: DriverCommand) -> !RpcErr String<> {
+fn call(
+    session: *Session,
+    engine: *DriverEngine<>,
+    json: *Json,
+    args: usize,
+    cmd: DriverCommand,
+) -> !RpcErr String<> {
     -- The read-only server has no persistent editor overlays. Revert each
     -- temporary buffer on every exit, including an invalid later argument.
-    let changes = if json.field(args, "overlays") is root? do { json.overlays(root).ok_or(RpcErr.InvalidParams)! } else { Vec<Overlay>.new() }
+    let changes = if json.field(args, "overlays") is root? do {
+        json.overlays(root).ok_or(RpcErr.InvalidParams)!
+    } else {
+        Vec<Overlay>.new()
+    }
     var applied = 0usize;
     for i in 0usize..changes.len() {
         let overlay = changes.get_ref(i).unwrap();
@@ -232,7 +341,11 @@ fn call(session: *Session, engine: *DriverEngine<>, json: *Json, args: usize, cm
         }
         applied += 1usize;
     }
-    let response = if applied == changes.len() { invoke(session, engine, json, args, cmd) } else { error RpcErr.InvalidParams }
+    let response = if applied == changes.len() {
+        invoke(session, engine, json, args, cmd)
+    } else {
+        error RpcErr.InvalidParams
+    }
     for i in 0usize..applied {
         let _ = engine.clear_overlay(changes[i].path.as_str());
     }
@@ -250,7 +363,13 @@ fn wrap(value: str) -> String<> {
     result
 }
 
-fn route(session: *Session, engine: *DriverEngine<>, json: *Json, method: str, params: ?usize) -> !RpcErr String<> {
+fn route(
+    session: *Session,
+    engine: *DriverEngine<>,
+    json: *Json,
+    method: str,
+    params: ?usize,
+) -> !RpcErr String<> {
     return String<>.from_str("{}") while method == "ping";
     if session.protocol.as_str() == "rpc" {
         let name = method.strip_prefix("compiler/").unwrap_or(method);

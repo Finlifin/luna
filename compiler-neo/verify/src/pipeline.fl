@@ -37,7 +37,11 @@ struct Certified {
     memory: MemoryEffects,
 }
 
-fn prepare(pt: *PerThread<fc>, body: *BodyIr<>, overlay: *ImplOverlay<>) -> !VerifyErr LocalEvidence where quote fc: *Fcu {
+fn prepare(
+    pt: *PerThread<fc>,
+    body: *BodyIr<>,
+    overlay: *ImplOverlay<>,
+) -> !VerifyErr LocalEvidence where quote fc: *Fcu {
     let sig = Signature.read(fc, body.owner.*)!;
     let graph = build_cfg(body)!;
     let scalar = verify_scalar_flow(fc.pool, body, graph.ref)!;
@@ -46,8 +50,23 @@ fn prepare(pt: *PerThread<fc>, body: *BodyIr<>, overlay: *ImplOverlay<>) -> !Ver
     LocalEvidence { cfg: graph, scalar: scalar, text: text, cleanup: cleanup, sig: sig }
 }
 
-fn solve(fc: *Fcu<>, body: *BodyIr<>, proof: *LocalEvidence, oracle: *Oracle, cyclic: bool) -> !VerifyErr Certified {
-    let memory = analyze(fc, body, proof.cfg, oracle, proof.cleanup.sites.as_slice(), proof.cleanup.paths.as_slice(), proof.sig)!;
+fn solve(
+    fc: *Fcu<>,
+    body: *BodyIr<>,
+    proof: *LocalEvidence,
+    oracle: *Oracle,
+    cyclic: bool,
+) -> !VerifyErr Certified {
+    let memory =
+        analyze(
+            fc,
+            body,
+            proof.cfg,
+            oracle,
+            proof.cleanup.sites.as_slice(),
+            proof.cleanup.paths.as_slice(),
+            proof.sig,
+        )!;
     var cert = certify(fc, body, proof.cfg, proof.scalar, memory.ref, proof.sig, cyclic)!;
     var flags = cert.flags;
     flags.has_text_provenance = flags.has_text_provenance or proof.text.has_provenance.*;
@@ -86,9 +105,11 @@ fn params(body: *BodyIr<>, facts: Slice<Fact>, unknown_escape: bool) -> Vec<u32>
             words.push(unknown_escape.select(15u32, 0u32));
         }
     }
+
     for i in 0usize..facts.len() {
         let f = facts[i].*;
         let n = f.place.ordinal.as(usize);
+
         if f.place.root == .param and n < words.len() {
             let mask = f.action match {
                 .read => 1u32,
@@ -97,9 +118,11 @@ fn params(body: *BodyIr<>, facts: Slice<Fact>, unknown_escape: bool) -> Vec<u32>
                 .connect => 12u32,
                 _ => 0u32,
             }
+
             words.set(n, builtin.math.bit_or(words.get(n).unwrap(), mask));
         }
         let m = f.target.ordinal.as(usize);
+
         if f.action == .connect and f.target.root == .param and m < words.len() {
             words.set(m, builtin.math.bit_or(words.get(m).unwrap(), 8u32));
         }
@@ -115,7 +138,12 @@ fn contract_kind(fc: *Fcu<>, id: DeclId) -> u8 {
     boundary(fc, id).select(1u8, 0u8)
 }
 
-fn publish(fc: *Fcu<>, body: *BodyIr<>, proof: *LocalEvidence, result: *Certified) -> !VerifyErr VerifyOutput<> {
+fn publish(
+    fc: *Fcu<>,
+    body: *BodyIr<>,
+    proof: *LocalEvidence,
+    result: *Certified,
+) -> !VerifyErr VerifyOutput<> {
     let c = result.certification.*;
     let f = c.flags;
     var header = FnVerificationSummary.new(proof.sig.errors.*, proof.sig.effects.*);
@@ -126,35 +154,47 @@ fn publish(fc: *Fcu<>, body: *BodyIr<>, proof: *LocalEvidence, result: *Certifie
     header.stack_bound_kind = c.stack_kind.tag();
     header.memory_effect = result.memory.memory_kind();
     header.contract_boundary = contract_kind(fc, body.owner.*);
+
     let facts = result.memory.resources.facts.as_slice();
     var words = Vec<u32>.new();
     header.footprint = encoded_facts(words.ref, facts, false)!;
     header.reachability = encoded_facts(words.ref, facts, true)!;
+
     let parameters = params(body, facts, f.has_dynamic_call or f.conservative_fallback);
     header.param_contracts = append_words(words.ref, parameters.as_slice())!;
     var sites = Vec<CleanupSite>.new();
     let start = words.len();
+
     if not proof.cleanup.paths.is_empty() {
         words.push(u32.MAX);
         words.push(proof.cleanup.paths.len().as(u32));
         words.extend_from_slice(proof.cleanup.paths.as_slice());
     }
+
     for i in 0usize..proof.cleanup.sites.len() {
         var item = proof.cleanup.sites.get(i).unwrap();
         item.encode(words.ref);
+
         if not item.path.is_empty() {
-            item.path = ExtraSlice.new((start + 2usize + item.path.start_usize()).as(u32), item.path.len).ok_or(VerifyErr.CfgMalformed)!;
+            item.path =
+                ExtraSlice
+                    .new((start + 2usize + item.path.start_usize()).as(u32), item.path.len)
+                    .ok_or(VerifyErr.CfgMalformed)!;
         }
+
         sites.push(item);
     }
     return error VerifyErr.CfgMalformed while words.len() > u32.MAX.as(usize);
-    header.cleanup_sites = ExtraSlice.new(start.as(u32), (words.len() - start).as(u32)).ok_or(VerifyErr.CfgMalformed)!;
+    header.cleanup_sites =
+        ExtraSlice.new(start.as(u32), (words.len() - start).as(u32)).ok_or(VerifyErr.CfgMalformed)!;
     header.flow_elisions = append_words(words.ref, proof.scalar.elisions.as_slice())!;
     header.text_regions = append_words(words.ref, proof.text.regions.as_slice())!;
     header.callsite_behaviors = append_words(words.ref, result.memory.callsite_behaviors.as_slice())!;
+
     let sealed = header.seal(fc.pool, words.as_slice())! {
         _ => return error VerifyErr.CfgMalformed,
     }
+
     var roots = Vec<TermId>.new();
     roots.extend_from_slice(proof.cleanup.drop_glue_roots.as_slice());
     VerifyOutput<> { summary: sealed, extra_words: words, cleanup_sites: sites, drop_glue_roots: roots }
@@ -177,7 +217,13 @@ pub fn verify_fn_unit(
     publish(fc, body, proof.ref, solved.ref)
 }
 
-fn round(fc: *Fcu<>, bodies: Slice<*BodyIr<>>, proofs: *Vec<LocalEvidence>, component: *Component, oracle: *Oracle) -> #emit_diag !VerifyErr bool {
+fn round(
+    fc: *Fcu<>,
+    bodies: Slice<*BodyIr<>>,
+    proofs: *Vec<LocalEvidence>,
+    component: *Component,
+    oracle: *Oracle,
+) -> #emit_diag !VerifyErr bool {
     var next = Vec<Draft>.new();
     for i in 0usize..component.members.len() {
         let index = component.members.get(i).unwrap();
@@ -226,27 +272,33 @@ pub fn verify_group(
         let evidence = prepare(pt, body, overlay)! {
             e => return error diagnostic(fc, body, e)#,
         }
+
         proofs.push(evidence);
         recursive.push(false);
     }
+
     var graphs = Vec<*Cfg>.new();
     for i in 0usize..proofs.len() {
         graphs.push(proofs[i].cfg);
     }
+
     let groups = private_group(fc, bodies, graphs.as_slice())!;
     var oracle = Oracle { indices: groups.indices, final_round: false }
     for _ in 0usize..bodies.len() {
         oracle.table.push(Draft.seed());
     }
+
     for i in 0usize..groups.order.len() {
         let component = groups.order.get_ref(i).unwrap();
         stabilize(fc, bodies, proofs.ref, component, oracle.ref)#!;
+
         if component.cyclic.* {
             for j in 0usize..component.members.len() {
                 recursive.set(component.members.get(j).unwrap(), true);
             }
         }
     }
+
     oracle.final_round = true;
     var outputs = Vec<VerifyOutput<>>.new();
     for i in 0usize..bodies.len() {
@@ -255,6 +307,7 @@ pub fn verify_group(
         let solved = solve(fc, body, proof, oracle.ref, recursive.get(i).unwrap())! {
             e => return error diagnostic(fc, body, e)#,
         }
+
         outputs.push(publish(fc, body, proof, solved.ref)!);
     }
     outputs

@@ -28,6 +28,7 @@ impl Sync for TermId {}
 
 unsafe impl OptionCase for TermId {
     pure fn option_case_is_some(*self) -> bool = self.raw.* != u32.MAX;
+
     unsafe fn option_case_null() -> Self = TermId { raw: u32.MAX }
 }
 
@@ -105,9 +106,14 @@ impl TermId {
     }
 
     pub pure fn lane(self) -> u8 = self.raw'bitvec[24..32].as(u8);
+
     pub pure fn local_idx(self) -> u32 = self.raw'bitvec[0..24].as(u32);
+
     pub pure fn is_preinterned(self) -> bool = self.raw < Self.PREINTERNED_COUNT;
-    pub pure fn is_mmap_lane(self) -> bool = self.lane() >= Self.FIRST_MMAP_LANE and self.lane() < Self.SENTINEL_LANE;
+
+    pub pure fn is_mmap_lane(self) -> bool =
+        self.lane() >= Self.FIRST_MMAP_LANE and self.lane() < Self.SENTINEL_LANE;
+
     pub pure fn raw_u32(self) -> u32 = self.raw;
 }
 
@@ -123,6 +129,7 @@ impl Sync for RuntimeEnvId {}
 
 unsafe impl OptionCase for RuntimeEnvId {
     pure fn option_case_is_some(*self) -> bool = self.raw.* != u32.MAX;
+
     unsafe fn option_case_null() -> Self = RuntimeEnvId { raw: u32.MAX }
 }
 
@@ -135,6 +142,7 @@ impl RuntimeEnvId {
     }
 
     pub pure fn is_empty(self) -> bool = self.raw == 0u32;
+
     pub pure fn raw_u32(self) -> u32 = self.raw;
 }
 

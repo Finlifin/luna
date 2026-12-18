@@ -79,7 +79,11 @@ impl:scan Cursor {
 
 -- A frame represents one suspended string. On entering its expression
 -- the same frame changes role to count unmatched ordinary braces.
-fn update_modes(stack: *Vec<LexMode, .A = A, .allocator = alloc>, kind: TokenKind, limit: usize) -> ![AllocErr, LexErr] void
+fn update_modes(
+    stack: *Vec<LexMode, .A = A, .allocator = alloc>,
+    kind: TokenKind,
+    limit: usize,
+) -> ![AllocErr, LexErr] void
 where
     A: Type,
     requires A :- Allocator,
@@ -90,6 +94,7 @@ where
         stack.try_push(.in_string)!;
         return;
     }
+
     let top? = stack.last() else { return; }
     let last = stack.len() - 1usize;
     top match {
@@ -97,24 +102,30 @@ where
             if kind == TokenKind.interp_start {
                 stack.set(last, LexMode.in_interp { brace_depth: 0u32 });
             }
+
             if kind == TokenKind.lit_str_end or kind == TokenKind.invalid {
                 stack.pop();
             }
         },
+
         .in_interp { brace_depth } => {
             kind match {
                 .interp_end => {
                     stack.set(last, LexMode.in_string);
                 },
+
                 .punct_lbrace => {
                     stack.set(last, LexMode.in_interp { brace_depth: brace_depth + 1u32 });
                 },
+
                 .punct_rbrace => {
                     stack.set(last, LexMode.in_interp { brace_depth: brace_depth - 1u32 });
                 },
+
                 _ => {},
             }
         },
+
         .normal => {},
     }
 }

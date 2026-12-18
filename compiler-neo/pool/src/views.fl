@@ -72,7 +72,12 @@ impl Clone
     for TermView<
         .pool = pool,
         .A = A,
-        .allocator = alloc> where A :- Allocator, quote alloc: lift *A, quote pool: *SemanticPool<.A = A, .allocator = alloc> {
+        .allocator = alloc>
+where
+    A :- Allocator,
+    quote alloc: lift *A,
+    quote pool: *SemanticPool<.A = A, .allocator = alloc>,
+{
     fn clone(*self) -> Self = self.*;
 }
 
@@ -80,13 +85,23 @@ impl Copy
     for TermView<
         .pool = pool,
         .A = A,
-        .allocator = alloc> where A :- Allocator, quote alloc: lift *A, quote pool: *SemanticPool<.A = A, .allocator = alloc> {}
+        .allocator = alloc>
+where
+    A :- Allocator,
+    quote alloc: lift *A,
+    quote pool: *SemanticPool<.A = A, .allocator = alloc>,
+{}
 
 impl VariantPatternView
     for TermView<
         .pool = pool,
         .A = A,
-        .allocator = alloc> where A :- Allocator, quote alloc: lift *A, quote pool: *SemanticPool<.A = A, .allocator = alloc> {
+        .allocator = alloc>
+where
+    A :- Allocator,
+    quote alloc: lift *A,
+    quote pool: *SemanticPool<.A = A, .allocator = alloc>,
+{
     assoc Tag: Type = TermViewTag;
     assoc View: pure comptime fn(Symbol) -> Type = TermViewPayload;
 
@@ -129,10 +144,21 @@ impl VariantPatternView
     fn variant_pattern_view_payload(*self, comptime tag: Symbol) -> View(tag) {
         let id = self.id.*;
         inline when {
-            tag == .primitive or tag == .bitvec or tag == .domain or tag == .hole or tag == .runtime_global => pool.data_of(id),
-            tag == .optional or tag == .pointer or tag == .lifted => TermId.from_raw(pool.data_of(id)).unwrap(),
-            tag == .normal_form or tag == .function or tag == .error_row or tag == .effect_row or tag == .nominal_value => pool.extra_slice(id),
-            else => TermPayload { tag: pool.tag_of(id), data: pool.data_of(id), words: pool.extra_slice(id) },
+            tag == .primitive
+                or tag == .bitvec
+                or tag == .domain
+                or tag == .hole
+                or tag == .runtime_global => pool.data_of(id),
+            tag == .optional
+                or tag == .pointer
+                or tag == .lifted => TermId.from_raw(pool.data_of(id)).unwrap(),
+            tag == .normal_form
+                or tag == .function
+                or tag == .error_row
+                or tag == .effect_row
+                or tag == .nominal_value => pool.extra_slice(id),
+            else =>
+                TermPayload { tag: pool.tag_of(id), data: pool.data_of(id), words: pool.extra_slice(id) },
         }
     }
 }
@@ -141,4 +167,9 @@ unsafe impl StableVariantPatternView
     for TermView<
         .pool = pool,
         .A = A,
-        .allocator = alloc> where A :- Allocator, quote alloc: lift *A, quote pool: *SemanticPool<.A = A, .allocator = alloc> {}
+        .allocator = alloc>
+where
+    A :- Allocator,
+    quote alloc: lift *A,
+    quote pool: *SemanticPool<.A = A, .allocator = alloc>,
+{}

@@ -4,8 +4,14 @@ use requests.{DriverErr, PkgOpKind, SemanticRequest, SessionOptions}
 use std.path.join_paths;
 use std.prelude.*;
 
-fn command(engine: *DriverEngine<>, kind: PkgOpKind, path: str, opts: PackageOptions) -> !DriverErr String<> {
-    let response = engine.execute_semantic(.pkg_op_cmd(kind), SemanticRequest { path: path, package: opts })!;
+fn command(
+    engine: *DriverEngine<>,
+    kind: PkgOpKind,
+    path: str,
+    opts: PackageOptions,
+) -> !DriverErr String<> {
+    let response =
+        engine.execute_semantic(.pkg_op_cmd(kind), SemanticRequest { path: path, package: opts })!;
     return error DriverErr.LockDriftDetected while response.exit_code != 0i32;
     response.payload
 }
@@ -36,11 +42,17 @@ test package_workspace_edits_and_lock_v1 {
     let _ = command(d.ref, .new_pkg, lib.as_str(), plain).unwrap();
     let _ = command(d.ref, .init_pkg, app.as_str(), PackageOptions { kind: .binary }).unwrap();
     std.panic.assert(command(d.ref, .new_pkg, lib.as_str(), plain) matches error DriverErr.InvalidRequest);
-    write(root, "package.fl", "pub const UMBRELLA = { name: \"sample\", members: [\"app\", \"wire-protocol\"], default_members: [\"app\"] }");
+    write(
+        root,
+        "package.fl",
+        "pub const UMBRELLA = { name: \"sample\", members: [\"app\", \"wire-protocol\"], "
+        "default_members: [\"app\"] }",
+    );
     write(
         app.as_str(),
         "package.fl",
-        "const INFO = { name: \"app\", version: \"1.0.0\", authors: [\"Ada\"] }\npub const PACKAGE = { ...INFO, entry: \"src/main.fl\", dependencies: { -- keep this\n} }",
+        "const INFO = { name: \"app\", version: \"1.0.0\", authors: [\"Ada\"] }\n"
+        "pub const PACKAGE = { ...INFO, entry: \"src/main.fl\", dependencies: { -- keep this\n} }",
     );
     let dep = PackageOptions { dependency: "wire_protocol", alias: "wire", version: "^0.1" }
     let _ = command(d.ref, .add_dep, app.as_str(), dep).unwrap();
@@ -101,7 +113,12 @@ test package_single_manifest_and_clean_preserve_unrelated_files {
     std.panic.assert(report.payload.as_str().contains("1 files (3 bytes)"));
     std.panic.assert(not std.fs.path_exists(join_paths(root, name).as_str()));
     write(root, "luna.lock", "lock_version = 2\n");
-    std.panic.assert(command(d.ref, .lock_file, root, PackageOptions { check: true }) matches error DriverErr.LockDriftDetected);
+    std
+        .panic
+        .assert(
+            command(d.ref, .lock_file, root, PackageOptions { check: true })
+                matches error DriverErr.LockDriftDetected,
+        );
     remove(root, "my.flobj.sum");
     remove(root, "luna.lock");
     remove_package(root, "src/lib.fl");

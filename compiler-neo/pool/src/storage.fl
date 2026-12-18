@@ -13,6 +13,7 @@ use std.sync.{AtomicUsize, Mutex}
 use term_ids.{RawTermTag, TermId}
 
 const ROWS: usize = 128usize;
+
 const WORDS: usize = 256usize;
 
 struct RowPage {
@@ -54,7 +55,11 @@ impl Shard<A, alloc> where A :- Allocator, quote alloc: lift *A {
         let _ = self.heads.try_insert(hash, id)!;
     }
 
-    fn new() -> Self = Self { lock: Mutex<usize>.new(0usize), heads: HashMap<u64, TermId, .A = A, .allocator = alloc>.new() }
+    fn new() -> Self =
+        Self {
+            lock: Mutex<usize>.new(0usize),
+            heads: HashMap<u64, TermId, .A = A, .allocator = alloc>.new(),
+        }
 }
 
 impl Lane<A, alloc> where A :- Allocator, quote alloc: lift *A {
@@ -104,7 +109,8 @@ impl Lane<A, alloc> where A :- Allocator, quote alloc: lift *A {
         if room < words.len() and room != WORDS {
             start = start.checked_add(room).ok_or(AllocErr.OutOfMemory)!;
         }
-        return error AllocErr.OutOfMemory while start > u32.MAX.as(usize) or words.len() > u32.MAX.as(usize) - start;
+        return error AllocErr.OutOfMemory while start > u32.MAX.as(usize)
+            or words.len() > u32.MAX.as(usize) - start;
         let width = WORDS.max(words.len());
         let data = self.extra.slot(start / WORDS)!;
         if data.is_empty() {
@@ -124,7 +130,15 @@ impl Lane<A, alloc> where A :- Allocator, quote alloc: lift *A {
         start.as(u32)
     }
 
-    fn append(*self, lane: u8, tag: RawTermTag, data: u32, words: Slice<u32>, hash: u64, prev: ?TermId) -> !AllocErr TermId {
+    fn append(
+        *self,
+        lane: u8,
+        tag: RawTermTag,
+        data: u32,
+        words: Slice<u32>,
+        hash: u64,
+        prev: ?TermId,
+    ) -> !AllocErr TermId {
         let guard = self.tail.lock();
         let index = self.published.load(.relaxed);
         let idx = index + (lane == 0u8).select(64usize, 0usize);

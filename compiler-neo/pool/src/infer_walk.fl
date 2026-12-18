@@ -29,23 +29,32 @@ impl:walk InferenceArena<.A = A, .allocator = alloc> where A :- Allocator, quote
         error FreezeErr.CycleDetected
     }
 
-    fn order(*self, root: InferTermId, required: bool, exclude: ?MetaId) -> ![AllocErr, FreezeErr] Vec<InferTermId, .A = A, .allocator = alloc> {
+    fn order(
+        *self,
+        root: InferTermId,
+        required: bool,
+        exclude: ?MetaId,
+    ) -> ![AllocErr, FreezeErr] Vec<InferTermId, .A = A, .allocator = alloc> {
         var state = Vec<u8, .A = A, .allocator = alloc>.try_with_capacity(self.terms.len())!;
         for _ in 0usize..self.terms.len() {
             state.try_push(0u8)!;
         }
+
         var stack = Vec<Visit, .A = A, .allocator = alloc>.new();
         var sorted = Vec<InferTermId, .A = A, .allocator = alloc>.new();
         stack.try_push(Visit { id: root })!;
+
         while stack.pop() is visit? do {
             let id = visit.id;
             let i = id.index();
             let t? = self.term(id) else { return error FreezeErr.InvalidReference; }
+
             if visit.exiting {
                 state.set(i, 2u8);
                 sorted.try_push(id)!;
                 continue;
             }
+
             let seen = state.get(i).unwrap();
             continue while seen == 2u8;
             return error FreezeErr.CycleDetected while seen == 1u8;
@@ -55,6 +64,7 @@ impl:walk InferenceArena<.A = A, .allocator = alloc> where A :- Allocator, quote
                 .frozen(_) => {},
                 .meta(m) => {
                     return error FreezeErr.CycleDetected while exclude == m;
+
                     let slot? = self.metas.get(m.index()) else { return error FreezeErr.InvalidReference; }
                     if slot.solution is next? do {
                         stack.try_push(Visit { id: next })!;
@@ -62,10 +72,12 @@ impl:walk InferenceArena<.A = A, .allocator = alloc> where A :- Allocator, quote
                         return error FreezeErr.UnresolvedMeta(m) while required;
                     }
                 },
+
                 .instantiate { args, ... } => {
                     var j = args.len_usize();
                     while j > 0usize {
                         j -= 1usize;
+
                         let child? = self.arg(args, j) else { return error FreezeErr.InvalidReference; }
                         stack.try_push(Visit { id: child })!;
                     }
@@ -101,6 +113,7 @@ impl:walk InferenceArena<.A = A, .allocator = alloc> where A :- Allocator, quote
         for i in 0usize..self.terms.len() {
             done.try_push(InferTermId.new(i.as(u32)).unwrap())!;
         }
+
         var values = Vec<InferTermId, .A = A, .allocator = alloc>.new();
         for i in 0usize..ids.len() {
             let id = ids.get(i).unwrap();
@@ -111,19 +124,23 @@ impl:walk InferenceArena<.A = A, .allocator = alloc> where A :- Allocator, quote
                         done.set(id.index(), done.get(next.index()).unwrap());
                     }
                 },
+
                 .instantiate { core_template, env, args } => {
                     var changed = false;
                     values.clear();
+
                     for j in 0usize..args.len_usize() {
                         let old = self.arg(args, j).unwrap();
                         let sub = done.get(old.index()).unwrap();
                         changed = changed or sub != old;
                         values.try_push(sub)!;
                     }
+
                     if changed {
                         done.set(id.index(), self.try_instantiate(core_template, env, values.as_slice())!);
                     }
                 },
+
                 _ => {},
             }
         }
@@ -174,38 +191,74 @@ impl:walk InferenceArena<.A = A, .allocator = alloc> where A :- Allocator, quote
         self.check_root(right)!;
         var todo = Vec<Tuple<InferTermId, InferTermId>, .A = A, .allocator = alloc>.new();
         todo.try_push((left, right))!;
+
         while todo.pop() is (l, r)? do {
             let a = self.resolve_shallow(l)!;
             let b = self.resolve_shallow(r)!;
             continue while a == b;
+
             let x = if context is pool? do { self.operand(pool, a)! } else { self.term(a).unwrap() }
             let y = if context is pool? do { self.operand(pool, b)! } else { self.term(b).unwrap() }
             continue while x == y;
+
             if context is pool? do {
-                if x is .instantiate { core_template: ca, env: ea, args: aa } and y is .instantiate { core_template: cb, env: eb, args: ab } do {
-                    return false while not (self.decompose(pool, TypeRef.with_env(ca, ea), aa, TypeRef.with_env(cb, eb), ab, todo.ref)!);
+                if
+                    x is .instantiate { core_template: ca, env: ea, args: aa }
+                        and y is .instantiate { core_template: cb, env: eb, args: ab } do
+                {
+                    return false while not (self
+                        .decompose(
+                            pool,
+                            TypeRef.with_env(ca, ea),
+                            aa,
+                            TypeRef.with_env(cb, eb),
+                            ab,
+                            todo.ref,
+                        )!);
                     continue;
                 }
+
                 if x is .instantiate { core_template, env, args } and y is .frozen(t) do {
-                    return false while not (self.decompose(pool, TypeRef.with_env(core_template, env), args, t, ExtraSlice.EMPTY, todo.ref)!);
+                    return false while not (self
+                        .decompose(
+                            pool,
+                            TypeRef.with_env(core_template, env),
+                            args,
+                            t,
+                            ExtraSlice.EMPTY,
+                            todo.ref,
+                        )!);
                     continue;
                 }
+
                 if y is .instantiate { core_template, env, args } and x is .frozen(t) do {
-                    return false while not (self.decompose(pool, TypeRef.with_env(core_template, env), args, t, ExtraSlice.EMPTY, todo.ref)!);
+                    return false while not (self
+                        .decompose(
+                            pool,
+                            TypeRef.with_env(core_template, env),
+                            args,
+                            t,
+                            ExtraSlice.EMPTY,
+                            todo.ref,
+                        )!);
                     continue;
                 }
             }
+
             if x is .meta(m) do {
                 return false while not (self.bind(m, b, context)!);
                 continue;
             }
+
             if y is .meta(m) do {
                 return false while not (self.bind(m, a, context)!);
                 continue;
             }
+
             let .instantiate { core_template: head, env: ae, args: lhs } = x else { return false; }
             let .instantiate { core_template: other, env: be, args: rhs } = y else { return false; }
             return false while head != other or ae != be or lhs.len != rhs.len;
+
             for i in 0usize..lhs.len_usize() {
                 let first? = self.arg(lhs, i) else { return error FreezeErr.InvalidReference; }
                 let second? = self.arg(rhs, i) else { return error FreezeErr.InvalidReference; }
@@ -227,7 +280,12 @@ impl:walk InferenceArena<.A = A, .allocator = alloc> where A :- Allocator, quote
         P :- Allocator,
         quote pa: lift *P,
         outcomes
-            modify(self, pool, A.as(Allocator).alloc_state_view(alloc), P.as(Allocator).alloc_state_view(pa))
+            modify(
+                self,
+                pool,
+                A.as(Allocator).alloc_state_view(alloc),
+                P.as(Allocator).alloc_state_view(pa),
+            )
                 and read(.heap, .external)
                 and write(.heap, .external)
                 and kill(self.state_view(), pool.bindings_view(), .heap, .external)
@@ -240,12 +298,22 @@ impl:walk InferenceArena<.A = A, .allocator = alloc> where A :- Allocator, quote
         }
     }
 
-    pub fn try_unify_in(*self, pool: *SemanticPool<.A = P, .allocator = pa>, left: InferTermId, right: InferTermId) -> ![AllocErr, FreezeErr] bool
+    pub fn try_unify_in(
+        *self,
+        pool: *SemanticPool<.A = P, .allocator = pa>,
+        left: InferTermId,
+        right: InferTermId,
+    ) -> ![AllocErr, FreezeErr] bool
     where
         P :- Allocator,
         quote pa: lift *P,
         outcomes
-            modify(self, pool, A.as(Allocator).alloc_state_view(alloc), P.as(Allocator).alloc_state_view(pa))
+            modify(
+                self,
+                pool,
+                A.as(Allocator).alloc_state_view(alloc),
+                P.as(Allocator).alloc_state_view(pa),
+            )
                 and read(.heap, .external)
                 and write(.heap, .external)
                 and kill(self.state_view(), pool.bindings_view(), .heap, .external)

@@ -30,6 +30,7 @@ impl Sync for AstId {}
 
 unsafe impl OptionCase for AstId {
     pure fn option_case_is_some(*self) -> bool = self.raw.* != u32.MAX;
+
     unsafe fn option_case_null() -> Self = AstId { raw: u32.MAX }
 }
 
@@ -40,6 +41,7 @@ impl AstId {
     }
 
     pub pure fn raw_u32(self) -> u32 = self.raw;
+
     pub pure fn index(self) -> usize = self.raw.as(usize);
 }
 
@@ -289,7 +291,14 @@ pub struct AstLinks {
 derive Clone, Copy, Eq, Debug for AstLinks;
 
 impl AstLinks {
-    pub const EMPTY: Self = Self { children: ExtraSlice.EMPTY, name: null, header: null, focus: null, parent: null, ordinal: 0u32 }
+    pub const EMPTY: Self = Self {
+        children: ExtraSlice.EMPTY,
+        name: null,
+        header: null,
+        focus: null,
+        parent: null,
+        ordinal: 0u32,
+    }
 }
 
 struct Header {
@@ -376,7 +385,9 @@ where
     pub fn new() -> Self = empty_tree<map, file, A, alloc>();
 
     pub fn len(*self) -> usize = self.hot.len();
+
     pub fn reused_count(*self) -> usize = self.reused.*;
+
     pub fn root_id(*self) -> ?AstId = self.root.*;
 
     pub fn set_root(*self, id: AstId) {
@@ -384,8 +395,11 @@ where
     }
 
     pub fn tags_slice(*self) -> &self.hot_view() Slice<AstTag> = self.hot.col(.tag);
+
     pub fn tag(*self, id: AstId) -> ?AstTag = self.hot.col_get(.tag, id.index());
+
     pub fn raw_data(*self, id: AstId) -> ?u64 = self.hot.col_get(.data, id.index());
+
     pub fn rel_span(*self, id: AstId) -> ?ItemRelSpan = self.cold.col_get(.rel_span, id.index());
 
     pub fn extra_slice(*self, range: ExtraSlice) -> &self.extra_view() Slice<u32> {
@@ -407,7 +421,8 @@ where
         TokenId.new(bits'bitvec[32..64].as(u32))
     }
 
-    fn links(*self, id: AstId) -> AstLinks = self.cold.col_get(.links, id.index()).unwrap_or(AstLinks.EMPTY);
+    fn links(*self, id: AstId) -> AstLinks =
+        self.cold.col_get(.links, id.index()).unwrap_or(AstLinks.EMPTY);
 
     pub fn focus_token(*self, id: AstId) -> ?TokenId = self.links(id).focus;
 
@@ -475,7 +490,14 @@ where
         info.body
     }
 
-    pub fn try_push_node(*self, tag: AstTag, data: u64, span: ItemRelSpan, first_tok: TokenId, last_tok: TokenId) -> !AllocErr AstId
+    pub fn try_push_node(
+        *self,
+        tag: AstTag,
+        data: u64,
+        span: ItemRelSpan,
+        first_tok: TokenId,
+        last_tok: TokenId,
+    ) -> !AllocErr AstId
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
@@ -489,7 +511,9 @@ where
         let id? = AstId.new(idx.as(u32)) else { return error AllocErr.OutOfMemory; }
         let packed_toks = (last_tok.raw_u32()'bitvec ++ first_tok.raw_u32()'bitvec).as(u64);
         self.hot.try_push(AstHotRow { tag: tag, data: data })!;
-        self.cold.try_push(AstColdRow { rel_span: span, token_bounds: packed_toks, links: AstLinks.EMPTY })! {
+        self
+            .cold
+            .try_push(AstColdRow { rel_span: span, token_bounds: packed_toks, links: AstLinks.EMPTY })! {
             _ as e => {
                 self.hot.truncate(idx);
                 return error e;
@@ -498,7 +522,14 @@ where
         id
     }
 
-    pub fn push_node(*self, tag: AstTag, data: u64, span: ItemRelSpan, first_tok: TokenId, last_tok: TokenId) -> !DecideAllocErr(alloc) AstId
+    pub fn push_node(
+        *self,
+        tag: AstTag,
+        data: u64,
+        span: ItemRelSpan,
+        first_tok: TokenId,
+        last_tok: TokenId,
+    ) -> !DecideAllocErr(alloc) AstId
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))

@@ -7,7 +7,11 @@ test array_and_product_use_the_declared_normal_form_binding {
     var code = 0u16;
     let b =
         program(
-            "struct List where T {} pub const Array: pure comptime fn<T: Type, N: usize> -> Type = .Array'builtin; pub const Tuple: pure comptime fn<...Es: List<Type>> -> Type = .Tuple'builtin; fn run() -> u32 { let a: Array<u32, 2> = [1,2]; let b = [0u32,...a,3u32]; let c: Tuple<u32,bool> = (12,true); let d = (...c,1u32); a[1] + b[3] + d[2] }",
+            "struct List where T {} pub const Array: pure comptime fn<T: Type, N: usize> -> Type = "
+            ".Array'builtin; pub const Tuple: pure comptime fn<...Es: List<Type>> -> Type = "
+            ".Tuple'builtin; fn run() -> u32 { let a: Array<u32, 2> = [1,2]; let b = "
+            "[0u32,...a,3u32]; let c: Tuple<u32,bool> = (12,true); let d = (...c,1u32); a[1] + b[3] + "
+            "d[2] }",
             code.ref,
             .builtin_protocols = true,
         )
@@ -19,18 +23,25 @@ test array_and_product_use_the_declared_normal_form_binding {
 
 test literal_head_and_bounds_are_checked {
     var code = 0u16;
-    let shadow = program("struct Array where T {} fn run() -> u32 { let a = [0u32]; a[0] }", code.ref, .builtin_protocols = true);
+    let shadow =
+        program(
+            "struct Array where T {} fn run() -> u32 { let a = [0u32]; a[0] }",
+            code.ref,
+            .builtin_protocols = true,
+        );
     std.panic.assert(shadow matches error ElabErr.UnknownName);
     let outside =
         program(
-            "pub const Array: pure comptime fn<T: Type, N: usize> -> Type = .Array'builtin; fn run() -> u32 { let a = [0u32]; a[1] }",
+            "pub const Array: pure comptime fn<T: Type, N: usize> -> Type = .Array'builtin; fn run() "
+            "-> u32 { let a = [0u32]; a[1] }",
             code.ref,
             .builtin_protocols = true,
         );
     std.panic.assert(outside matches error ElabErr.InvalidExpression);
     let wrong =
         program(
-            "pub const Array: pure comptime fn<T: Type, N: usize> -> Type = .Array'builtin; fn run() -> Array<u32, 2> { [1] }",
+            "pub const Array: pure comptime fn<T: Type, N: usize> -> Type = .Array'builtin; fn run() "
+            "-> Array<u32, 2> { [1] }",
             code.ref,
             .builtin_protocols = true,
         );
@@ -41,7 +52,9 @@ test named_and_anonymous_spread_respect_field_identity {
     var code = 0u16;
     let b =
         program(
-            "struct Pair { x:u32, y:u32, } fn run() -> u32 { let base = { x: 1u32 }; let object = { ...base, y: 2u32 }; let pair = Pair { y: object.y, ...base }; let expanded = { ...pair, z: 4u32 }; expanded.z + pair.x }",
+            "struct Pair { x:u32, y:u32, } fn run() -> u32 { let base = { x: 1u32 }; let object = { "
+            "...base, y: 2u32 }; let pair = Pair { y: object.y, ...base }; let expanded = { ...pair, "
+            "z: 4u32 }; expanded.z + pair.x }",
             code.ref,
         )
             .unwrap();
@@ -56,7 +69,8 @@ test index_store_preserves_mutability_and_single_evaluation {
     var code = 0u16;
     let b =
         program(
-            "pub const Array: pure comptime fn<T: Type, N: usize> -> Type = .Array'builtin; fn next() -> usize { 0 } fn run() -> u32 { var a=[1u32,2u32]; a[next()] += 2; a[1] = a[0]; a[1] }",
+            "pub const Array: pure comptime fn<T: Type, N: usize> -> Type = .Array'builtin; fn next() "
+            "-> usize { 0 } fn run() -> u32 { var a=[1u32,2u32]; a[next()] += 2; a[1] = a[0]; a[1] }",
             code.ref,
             .builtin_protocols = true,
         )
@@ -72,7 +86,8 @@ test index_store_preserves_mutability_and_single_evaluation {
     std.panic.assert_eq(count, 1usize);
     let bad =
         program(
-            "pub const Array: pure comptime fn<T: Type, N: usize> -> Type = .Array'builtin; fn run() -> u32 { let a=[1u32]; a[0] = 3; a[0] }",
+            "pub const Array: pure comptime fn<T: Type, N: usize> -> Type = .Array'builtin; fn run() "
+            "-> u32 { let a=[1u32]; a[0] = 3; a[0] }",
             code.ref,
             .builtin_protocols = true,
         );

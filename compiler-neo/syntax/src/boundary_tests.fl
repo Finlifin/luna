@@ -24,7 +24,11 @@ fn render(source: str) -> String<> {
 }
 
 test declaration_and_iteration_patterns {
-    let tree = render("impl Point { fn f(self) { let Self { x } = self; for Point { x, y } in pts { visit(x, y) } } }");
+    let tree =
+        render(
+            "impl Point { fn f(self) { let Self { x } = self; for Point { x, y } in pts { visit(x, y) "
+            "} } }",
+        );
     std.panic.assert(tree.contains("(expr_let (pat_ext_app (token \"{\") (pat_self_cap (token \"Self\"))"));
     std.panic.assert(tree.contains("(expr_for (pat_ext_app (token \"{\") (pat_ident (name \"Point\"))"));
     std.panic.assert(tree.contains("(expr_ident (name \"pts\")) (expr_block"));
@@ -33,7 +37,8 @@ test declaration_and_iteration_patterns {
 test generic_closers_and_longer_operators {
     let tags = [AstTag.item_nf_head, AstTag.expr_nf_call, AstTag.pat_nf_app, AstTag.expr_sep_binary];
     check_tags(
-        "pure comptime fn Head<\nT: Type\n> -> Type = Wrap<\nT\n> ; fn f(x: T) { let Foo<\nt\n> = x; let v = Foo<a >> b\n> ; }",
+        "pure comptime fn Head<\nT: Type\n> -> Type = Wrap<\nT\n> ; fn f(x: T) { let Foo<\nt\n"
+        "> = x; let v = Foo<a >> b\n> ; }",
         tags.as_slice(),
     );
 }
@@ -47,7 +52,12 @@ test postfix_belongs_to_the_whole_conditional {
     std.panic.assert(c.contains("(expr_ty_defer (token \"defer\") (expr_sep_binary"));
     let ordinary = render("fn f() { return x; }");
     let guarded = render("fn f() { return while x; }");
-    std.panic.assert(guarded.contains("(expr_return (token \"while\")") and not ordinary.contains("(token \"while\")"));
+    std
+        .panic
+        .assert(
+            guarded.contains("(expr_return (token \"while\")")
+                and not ordinary.contains("(token \"while\")"),
+        );
 }
 
 test reparse_rechecks_the_first_token_after_an_item {

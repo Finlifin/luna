@@ -22,16 +22,23 @@ fn op(file: UnitInput, node: HirNodeId) -> str where quote fc: *Fcu {
     fc.strings.get(token).unwrap_or("")
 }
 
-fn is_proposition(file: UnitInput, id: HirNodeId, owner: DeclId, .depth: u32 = 0u32) -> bool where quote fc: *Fcu {
+fn is_proposition(
+    file: UnitInput,
+    id: HirNodeId,
+    owner: DeclId,
+    .depth: u32 = 0u32,
+) -> bool where quote fc: *Fcu {
     return false while depth >= 128u32;
     let hir = file.hir;
     let .expr(e) = hir.element(id).unwrap() else { return false; }
     return false while hir.expr_tag(e) != .binary;
+
     let text = op<fc>(file, id);
     if text == "or" or text == "and" {
         return is_proposition<fc>(file, hir.child(id, 0usize).unwrap(), owner, .depth = depth + 1u32)
             and is_proposition<fc>(file, hir.child(id, 1usize).unwrap(), owner, .depth = depth + 1u32);
     }
+
     return true while text == ":-";
     return false while text != "==" and text != "!=";
 
@@ -39,29 +46,49 @@ fn is_proposition(file: UnitInput, id: HirNodeId, owner: DeclId, .depth: u32 = 0
     -- Peel its receiver path, keeping projections of ordinary value
     -- parameters in the program contract.
     var left = hir.child(id, 0usize).unwrap();
+
     while true {
         let .expr(sub) = hir.element(left).unwrap() else { return false; }
         let kind = hir.expr_tag(sub).unwrap();
+
         if kind == .path {
             let name? = hir.node(left).unwrap().name else { return false; }
             var scope = Binder.open(fc, file, owner)! {
                 _ => return false,
             }
+
             let term = scope.ref.binding(name)! {
                 _ => return false,
             }
+
             let value? = term else { return false; }
             return fc.pool.sort(value) == .ty;
         }
+
         if kind != .projection {
-            return kind matches .resolved_clause_param or .ty_ptr or .ty_opt or .ty_fn or .ty_lift or .ty_self or .ty_dyn or .ty_nf_fn;
+            return kind
+                matches .resolved_clause_param
+                or .ty_ptr
+                or .ty_opt
+                or .ty_fn
+                or .ty_lift
+                or .ty_self
+                or .ty_dyn
+                or .ty_nf_fn;
         }
+
         left = hir.child(left, 0usize).unwrap();
     }
     false
 }
 
-fn assumption(b: *Binder, unit: *UnitElab<>, subject: TermId, request: HirNodeId, phase: StagePhase) -> !ElabErr void {
+fn assumption(
+    b: *Binder,
+    unit: *UnitElab<>,
+    subject: TermId,
+    request: HirNodeId,
+    phase: StagePhase,
+) -> !ElabErr void {
     let fc = b.fc.*;
     let bounds = conjuncts<fc>(b.input.*, request, .join = "+")!;
     var binder = Binder.open(fc, b.input.*, b.decl.*)!;
@@ -79,7 +106,13 @@ fn assumption(b: *Binder, unit: *UnitElab<>, subject: TermId, request: HirNodeId
     }
 }
 
-fn assume_trait(b: *Binder, unit: *UnitElab<>, subject: TermId, request: HirNodeId, phase: StagePhase) -> !ElabErr void {
+fn assume_trait(
+    b: *Binder,
+    unit: *UnitElab<>,
+    subject: TermId,
+    request: HirNodeId,
+    phase: StagePhase,
+) -> !ElabErr void {
     var args = Vec<TermId>.new();
     let iface = trait_head(b, request, args.ref, .subject = subject)!;
     let fc = b.fc.*;
@@ -101,11 +134,15 @@ fn provide_trait(
     let phase = trait_phase(fc, iface, requested);
     let t = TypeRef.pure_core(subject);
     var actual = Vec<TypeRef>.new();
+
     for i in 0usize..args.len() {
         actual.push(TypeRef.pure_core(args[i].*));
     }
+
     let range = unit.ptc.arguments(actual.as_slice());
-    let prop = luna_resolution.PtcProp.trait_sat { subject: t, trait_decl: iface, args: range, phase: phase }
+    let prop = luna_resolution
+        .PtcProp
+        .trait_sat { subject: t, trait_decl: iface, args: range, phase: phase }
     return while unit.ptc.prove(prop, .pool = fc.pool) matches .proved(_);
     unit.ptc.assume(prop);
 
@@ -113,7 +150,13 @@ fn provide_trait(
     unit
         .overlay
         .push_assumption(
-            luna_resolution.CallerAssumption { assumption_id: n, subject: t, trait_decl: iface, phase: phase },
+            luna_resolution.CallerAssumption {
+                assumption_id: n,
+                subject: t,
+                trait_decl: iface,
+                phase: phase,
+            },
+
             .args = actual.as_slice(),
         );
     let file? = source.for_decl(iface) else { return; }
@@ -122,6 +165,7 @@ fn provide_trait(
     outer.depth = depth + 1u32;
     outer.alias_args = actual.as_slice();
     outer.trait_subject = subject;
+
     let node = outer.owner.node;
     for i in 0usize..file.hir.node(node).unwrap().children.len_usize() {
         let edge = outer.child(node, i)!;
@@ -135,7 +179,11 @@ fn trait_phase(fc: *Fcu<>, iface: DeclId, requested: StagePhase) -> StagePhase {
     if item.owner.modifiers.is_comptime { .comptime_phase } else { requested }
 }
 
-fn conjuncts(file: UnitInput, id: HirNodeId, .join: str = "and") -> !ElabErr Vec<HirNodeId> where quote fc: *Fcu {
+fn conjuncts(
+    file: UnitInput,
+    id: HirNodeId,
+    .join: str = "and",
+) -> !ElabErr Vec<HirNodeId> where quote fc: *Fcu {
     var parts = Vec<HirNodeId>.new();
     var work = Vec<HirNodeId>.new();
     work.push(id);
@@ -151,7 +199,13 @@ fn conjuncts(file: UnitInput, id: HirNodeId, .join: str = "and") -> !ElabErr Vec
     parts
 }
 
-fn bind_fact(b: *Binder, unit: *UnitElab<>, file: UnitInput, id: HirNodeId, phase: StagePhase) -> !ElabErr void where quote fc: *Fcu {
+fn bind_fact(
+    b: *Binder,
+    unit: *UnitElab<>,
+    file: UnitInput,
+    id: HirNodeId,
+    phase: StagePhase,
+) -> !ElabErr void where quote fc: *Fcu {
     let text = op<fc>(file, id);
 
     -- A disjunction does not entitle the body to either individual fact.
@@ -196,6 +250,7 @@ impl AssocScope {
         unit.budgets.spend(1u64)!;
         let pool = fc.pool;
         let tag = pool.tag_of(term);
+
         if tag == luna_pool.RawTermTag.ASSOCIATED_TYPE {
             let id = DeclId.new(pool.extra_word(term, 1usize).unwrap()).ok_or(ElabErr.InvalidDeclaration)!;
             if self.equations.get(id) is equation? do {
@@ -204,6 +259,7 @@ impl AssocScope {
                         return error ElabErr.InvalidDeclaration while not done;
                         return;
                     }
+
                     let _ = self.finished.insert(id, false);
                     self.visit(fc, unit, equation.value, 0u32, depth + 1u32)!;
                     let _ = self.finished.insert(id, true);
@@ -211,13 +267,16 @@ impl AssocScope {
                 }
             }
         }
+
         if luna_pool.data_is_term(tag) {
             let child = TermId.from_raw(pool.data_of(term)).ok_or(ElabErr.InvalidType)!;
             return self.visit(fc, unit, child, frames, depth + 1u32);
         }
+
         let level = frames + (tag == luna_pool.RawTermTag.FUNCTION).select(1u32, 0u32);
         for i in 0usize..pool.extra_slice(term).len_usize() {
             continue while not pool.extra_is_term(term, i);
+
             let child = TermId.from_raw(pool.extra_word(term, i).unwrap()).ok_or(ElabErr.InvalidType)!;
             self.visit(fc, unit, child, level, depth + 1u32)!;
         }
@@ -227,7 +286,13 @@ impl AssocScope {
 -- Verify any type-valued family applications in the current signature
 -- with the implementation's own supplied function. A function type nested
 -- in this signature introduces a distinct scope for its argument slots.
-fn collect_family_calls(b: *Binder, unit: *UnitElab<>, out: *Vec<AssocEquation>, term: TermId, depth: u32) -> !ElabErr void {
+fn collect_family_calls(
+    b: *Binder,
+    unit: *UnitElab<>,
+    out: *Vec<AssocEquation>,
+    term: TermId,
+    depth: u32,
+) -> !ElabErr void {
     return error ElabErr.BudgetExhausted while depth >= 128u32;
     unit.budgets.spend(1u64)!;
     let pool = b.fc.*.pool;
@@ -253,7 +318,11 @@ fn bind_associated(b: *Binder, unit: *UnitElab<>) -> !ElabErr void {
     let hir = b.input.hir.*;
     let fc = b.fc.*;
     let root = b.owner.node.*;
-    var scope = AssocScope { equations: HashMap<DeclId, AssocEquation>.new(), finished: HashMap<DeclId, bool>.new() }
+    var scope = AssocScope {
+        equations: HashMap<DeclId, AssocEquation>.new(),
+        finished: HashMap<DeclId, bool>.new(),
+    }
+
     var ordered = Vec<AssocEquation>.new();
     var families = false;
     for i in 0usize..hir.node(root).unwrap().children.len_usize() {
@@ -261,82 +330,122 @@ fn bind_associated(b: *Binder, unit: *UnitElab<>) -> !ElabErr void {
         let item = hir.owner(child).unwrap();
         continue while item.item_tag != .assoc_decl;
         let projection? = b.self_projection(item.name)! else { continue; }
+
         if fc.pool.tag_of(projection) == luna_pool.RawTermTag.ASSOCIATED_VALUE {
             families = true;
             continue;
         }
+
         continue while fc.pool.tag_of(projection) != luna_pool.RawTermTag.ASSOCIATED_TYPE;
         let value = infra_impls.implementation_value(b, item.name)!.ok_or(ElabErr.InvalidDeclaration)!;
         return error ElabErr.InvalidType while fc.pool.sort(value) != .ty;
-        let member = DeclId.new(fc.pool.extra_word(projection, 1usize).unwrap()).ok_or(ElabErr.InvalidDeclaration)!;
+
+        let member =
+            DeclId.new(fc.pool.extra_word(projection, 1usize).unwrap()).ok_or(ElabErr.InvalidDeclaration)!;
         let equation = AssocEquation { projection: projection, value: value }
-        return error ElabErr.InvalidDeclaration while scope.ref.equations.insert(member, equation).is_some();
+        return error ElabErr.InvalidDeclaration while scope
+            .ref
+            .equations
+            .insert(member, equation)
+            .is_some();
         ordered.push(equation);
     }
+
     for i in 0usize..ordered.len() {
         scope.ref.visit(fc, unit, ordered.get(i).unwrap().projection, 0u32, 0u32)!;
     }
+
     if families {
         if fc.decls.signature(unit.owner.*) is published? do {
             if sigs.function_core(fc, published.term()) is sig? do {
                 let count = fc.pool.extra_word(sig, 1usize).unwrap().as(usize);
+
                 for i in 0usize..count + 2usize {
                     continue while i == 1usize;
-                    let item = TermId.from_raw(fc.pool.extra_word(sig, i).unwrap()).ok_or(ElabErr.InvalidType)!;
+                    let item =
+                        TermId.from_raw(fc.pool.extra_word(sig, i).unwrap()).ok_or(ElabErr.InvalidType)!;
                     collect_family_calls(b, unit, ordered.ref, item, 0u32)!;
                 }
             }
         }
     }
+
     for i in 0usize..ordered.len() {
         let equation = ordered.get(i).unwrap();
         unit.ptc.assume(.ty_eq(equation.projection, equation.value));
     }
 }
 
-fn bind(unit: *UnitElab<>, file: UnitInput, decl: DeclId, .frames: u32 = 0u32, .depth: u32 = 0u32) -> !ElabErr void where quote fc: *Fcu {
+fn bind(
+    unit: *UnitElab<>,
+    file: UnitInput,
+    decl: DeclId,
+    .frames: u32 = 0u32,
+    .depth: u32 = 0u32,
+) -> !ElabErr void where quote fc: *Fcu {
     return error ElabErr.BudgetExhausted while depth >= 128u32;
     var b = Binder.open(fc, file, decl)!;
     b.evidence = unit;
     b.frames = frames;
+
     if b.parent() is parent? do {
         let scope = file.for_decl(parent).ok_or(ElabErr.InvalidDeclaration)!;
         let enclosing = scope.owner(parent).ok_or(ElabErr.InvalidDeclaration)!;
-        if enclosing.item_tag matches .impl_def or .impl_trait_def or .trait_def or .struct_def or .enum_def or .newtype_def or .union_def {
+        if
+            enclosing.item_tag
+                matches .impl_def
+                or .impl_trait_def
+                or .trait_def
+                or .struct_def
+                or .enum_def
+                or .newtype_def
+                or .union_def
+        {
             bind<fc>(unit, scope, parent, .frames = b.ref.outer_frames(), .depth = depth + 1u32)!;
         }
     }
+
     let row = b.owner;
     let hir = file.hir;
     let phase: StagePhase = if row.modifiers.is_comptime { .comptime_phase } else { .runtime_phase }
+
     if row.item_tag == .trait_def {
         let subject = b.ref.receiver()!;
         let head = b.ref.nominal(decl)!;
         var args = Vec<TermId>.new();
+
         for i in 2usize..fc.pool.extra_slice(head).len_usize() {
             args.push(TermId.from_raw(fc.pool.extra_word(head, i).unwrap()).ok_or(ElabErr.InvalidType)!);
         }
+
         provide_trait<fc>(file, unit, subject, decl, args.as_slice(), phase, 0u32)!;
     }
     for i in 0usize..hir.node(row.node).unwrap().children.len_usize() {
         let child = b.child(row.node, i)!;
         let node = hir.node(child).unwrap();
+
         if node.element matches .clause(.clause_parameter) {
             continue while not has(node.flags, 1024u16);
-            let subject? = b.binding(node.name.ok_or(ElabErr.InvalidType)!)! else { return error ElabErr.InvalidType; }
+            let subject? = b.binding(node.name.ok_or(ElabErr.InvalidType)!)! else {
+                return error ElabErr.InvalidType;
+            }
+
             let iface = b.child(child, 0usize)!;
             assumption(b.ref, unit, subject, iface, phase)!;
             continue;
         }
+
         continue while not (node.element matches .clause(.requires_clause));
         for j in 0usize..node.children.len_usize() {
             let id = b.child(child, j)!;
             let parts = conjuncts<fc>(file, id)!;
+
             for k in 0usize..parts.len() {
                 bind_fact<fc>(b.ref, unit, file, parts[k].*, phase)!;
             }
         }
     }
+
     if depth > 0u32 and row.item_tag == .impl_trait_def {
         bind_associated(b.ref, unit)!;
     }
@@ -344,7 +453,10 @@ fn bind(unit: *UnitElab<>, file: UnitInput, decl: DeclId, .frames: u32 = 0u32, .
 
 -- A shadowing declaration always remains an ordinary call. In a full
 -- workspace only the prelude's spec bindings supply these primitives.
-fn memory_protocol(state: *Expressions<fc, OwnerPhase>, head: HirNodeId) -> ?str where quote fc: *Fcu, OwnerPhase: Type {
+fn memory_protocol(
+    state: *Expressions<fc, OwnerPhase>,
+    head: HirNodeId,
+) -> ?str where quote fc: *Fcu, OwnerPhase: Type {
     let key = state.node(head).name?;
     let input = state.input.*;
     let kind = state.kind(head);
@@ -368,7 +480,10 @@ fn memory_protocol(state: *Expressions<fc, OwnerPhase>, head: HirNodeId) -> ?str
     null
 }
 
-fn static_cell(state: *Expressions<fc, OwnerPhase>, target: HirNodeId) -> ?DeclId where quote fc: *Fcu, OwnerPhase: Type {
+fn static_cell(
+    state: *Expressions<fc, OwnerPhase>,
+    target: HirNodeId,
+) -> ?DeclId where quote fc: *Fcu, OwnerPhase: Type {
     return null while not (state.kind(target) matches .path or .resolved_def);
     let name = state.node(target).name?;
     return null while state.local(name).is_some();
@@ -378,12 +493,16 @@ fn static_cell(state: *Expressions<fc, OwnerPhase>, target: HirNodeId) -> ?DeclI
     null
 }
 
-fn explicit_cell(state: *Expressions<fc, OwnerPhase>, id: HirNodeId) -> !ElabErr ExprId where quote fc: *Fcu, OwnerPhase: Type {
+fn explicit_cell(
+    state: *Expressions<fc, OwnerPhase>,
+    id: HirNodeId,
+) -> !ElabErr ExprId where quote fc: *Fcu, OwnerPhase: Type {
     let row = state.node(id);
     let take = row.view.ok_or(ElabErr.InvalidExpression)!;
     let target = state.child(row, 0usize)!;
     let role = state.kind(target);
     let m = ty(TermId.TY_MEMORY_VIEW);
+
     if take.kind == .take_cell {
         return error ElabErr.InvalidExpression while not (role
             matches .resolved_def
@@ -400,29 +519,40 @@ fn explicit_cell(state: *Expressions<fc, OwnerPhase>, id: HirNodeId) -> !ElabErr
         -- pointee here would move a possibly affine value into the spec.
         if role == .deref {
             let pointer = state.check(state.child(state.node(target), 0usize)!, null)!;
-            return error ElabErr.TypeMismatch while fc.pool.tag_of(state.value_type(pointer).core) != luna_pool.RawTermTag.POINTER;
+            return error ElabErr.TypeMismatch while fc.pool.tag_of(state.value_type(pointer).core)
+                != luna_pool.RawTermTag.POINTER;
             return state.emit(row, RawOp.MEM_REF_CELL_VIEW, pack2(pointer.raw_u32(), u32.MAX), m);
         }
+
         if static_cell(state, target) is decl? do {
             let value = state.signature(decl)!;
             let pointer = fc.pool.alloc_term(luna_pool.RawTermTag.POINTER, value.raw_u32());
-            let storage = state.emit(state.node(target), RawOp.STATIC_ADDRESS, decl.raw_u32().as(u64), ty(pointer));
+            let storage =
+                state.emit(state.node(target), RawOp.STATIC_ADDRESS, decl.raw_u32().as(u64), ty(pointer));
             return state.emit(row, RawOp.MEM_SPEC_UNARY, pack_sub(0u8, storage.raw_u32()), m);
         }
+
         let place = state.check(target, null)!;
         return state.emit(row, RawOp.MEM_SPEC_UNARY, pack_sub(0u8, place.raw_u32()), m);
     }
+
     return error ElabErr.InvalidType while take.kind != .take_ref_cell;
     let p = spec_views.referent(state, row, state.check(target, null)!)!;
-    return error ElabErr.InvalidType while fc.pool.tag_of(state.value_type(p).core) != luna_pool.RawTermTag.POINTER;
+    return error ElabErr.InvalidType while fc.pool.tag_of(state.value_type(p).core)
+        != luna_pool.RawTermTag.POINTER;
     var at = u32.MAX;
+
     if row.children.len == 2u32 {
         at = state.check(state.child(row, 1usize)!, ty(TermId.TY_USIZE))!.raw_u32();
     }
     state.emit(row, RawOp.MEM_REF_CELL_VIEW, pack2(p.raw_u32(), at), m)
 }
 
-fn predicate_view(state: *Expressions<fc, OwnerPhase>, id: HirNodeId, depth: u32) -> !ElabErr ExprId where quote fc: *Fcu, OwnerPhase: Type {
+fn predicate_view(
+    state: *Expressions<fc, OwnerPhase>,
+    id: HirNodeId,
+    depth: u32,
+) -> !ElabErr ExprId where quote fc: *Fcu, OwnerPhase: Type {
     return error ElabErr.BudgetExhausted while depth >= 128u32;
     let n = state.node(id);
     let expected = ty(TermId.TY_BOOL);
@@ -440,7 +570,10 @@ fn predicate_view(state: *Expressions<fc, OwnerPhase>, id: HirNodeId, depth: u32
     state.emit(n, RawOp.MEM_SEPARATED, pack2(left.raw_u32(), right.raw_u32()), expected)
 }
 
-fn view(state: *Expressions<fc, OwnerPhase>, id: HirNodeId) -> !ElabErr ExprId where quote fc: *Fcu, OwnerPhase: Type {
+fn view(
+    state: *Expressions<fc, OwnerPhase>,
+    id: HirNodeId,
+) -> !ElabErr ExprId where quote fc: *Fcu, OwnerPhase: Type {
     let row = state.node(id);
     let m = ty(TermId.TY_MEMORY_VIEW);
     return explicit_cell(state, id) while state.kind(id) == .take_view;
@@ -472,21 +605,34 @@ fn atomic_effect(
         .unit
         .*
         .body
-        .packet_expr(RawOp.MEM_EFFECT_ATOMIC, .word(kind), operands.as_slice(), ty(TermId.TY_MEMORY_EFFECT), .span = state.node(id).span)! {
+        .packet_expr(
+            RawOp.MEM_EFFECT_ATOMIC,
+            .word(kind),
+            operands.as_slice(),
+            ty(TermId.TY_MEMORY_EFFECT),
+            .span = state.node(id).span,
+        )! {
         _ => return error ElabErr.InvalidExpression,
     }
 }
 
-fn effect_word(state: *Expressions<fc, OwnerPhase>, id: HirNodeId, depth: u32) -> !ElabErr ExprId where quote fc: *Fcu, OwnerPhase: Type {
+fn effect_word(
+    state: *Expressions<fc, OwnerPhase>,
+    id: HirNodeId,
+    depth: u32,
+) -> !ElabErr ExprId where quote fc: *Fcu, OwnerPhase: Type {
     return error ElabErr.BudgetExhausted while depth >= 128u32;
     let n = state.node(id);
     let result = ty(TermId.TY_MEMORY_EFFECT);
+
     if state.kind(id) == .binary and op<fc>(state.input.*, id) == "and" {
         let a = effect_word(state, state.child(n, 0usize)!, depth + 1u32)!;
         let b = effect_word(state, state.child(n, 1usize)!, depth + 1u32)!;
+
         return state.emit(n, RawOp.MEM_EFFECT_JOIN, pack2(a.raw_u32(), b.raw_u32()), result);
     }
     return state.check(id, result) while state.kind(id) != .call;
+
     let head = state.child(n, 0usize)!;
     let name? = memory_protocol(state, head) else { return state.check(id, result); }
     let kind = name match {
@@ -499,48 +645,70 @@ fn effect_word(state: *Expressions<fc, OwnerPhase>, id: HirNodeId, depth: u32) -
         "empty" or "empty_effect" => 6u32,
         _ => return state.check(id, result),
     }
+
     let count = n.children.len_usize() - 1usize;
     if kind >= 5u32 {
         return error ElabErr.InvalidCall while count != 0usize;
+
         return atomic_effect(state, id, kind, u32.MAX, u32.MAX);
     }
     return error ElabErr.InvalidCall while count == 0usize;
+
     if kind == 4u32 {
         return error ElabErr.InvalidCall while count != 2usize;
         let x = view(state, state.child(n, 1usize)!)!;
         let y = view(state, state.child(n, 2usize)!)!;
+
         return atomic_effect(state, id, kind, x.raw_u32(), y.raw_u32());
     }
     var views = Vec<BodyOperand>.new();
+
     for i in 0usize..count {
         views.push(.expr(view(state, state.child(n, i + 1usize)!)!));
     }
+
     let merged = if count == 1usize {
         let .expr(x) = views.get(0usize).unwrap() else { return error ElabErr.InvalidType; }
         x
     } else {
-        state.unit.*.body.packet_expr(RawOp.MEM_VIEW_UNION, .word(count.as(u32)), views.as_slice(), ty(TermId.TY_MEMORY_VIEW), .span = n.span)! {
+        state
+            .unit
+            .*
+            .body
+            .packet_expr(
+                RawOp.MEM_VIEW_UNION,
+                .word(count.as(u32)),
+                views.as_slice(),
+                ty(TermId.TY_MEMORY_VIEW),
+                .span = n.span,
+            )! {
             _ => return error ElabErr.InvalidExpression,
         }
     }
+
     let start = atomic_effect(state, id, kind, merged.raw_u32(), u32.MAX)!;
     return start while name != "modify";
     let write = atomic_effect(state, id, 1u32, merged.raw_u32(), u32.MAX)!;
     state.emit(n, RawOp.MEM_EFFECT_JOIN, pack2(start.raw_u32(), write.raw_u32()), result)
 }
 
-fn lower(state: *Expressions<fc, OwnerPhase>, owner: HirOwnerRecord) -> !ElabErr void where quote fc: *Fcu, OwnerPhase: Type {
+fn lower(
+    state: *Expressions<fc, OwnerPhase>,
+    owner: HirOwnerRecord,
+) -> !ElabErr void where quote fc: *Fcu, OwnerPhase: Type {
     let file = state.input.*;
     let h = file.hir;
     var pre = Vec<ExprId>.new();
     var post = Vec<ExprId>.new();
     var effects = Vec<ExprId>.new();
     let root = h.node(owner.node).unwrap();
+
     for i in 0usize..root.children.len_usize() {
         let child = h.child(owner.node, i).unwrap();
         let n = h.node(child).unwrap();
         let .clause(role) = n.element else { continue; }
         continue while not (role matches .requires_clause or .ensures_clause or .outcomes_clause);
+
         if role == .outcomes_clause and n.children.len != 0u32 {
             let first = h.child(child, 0usize).unwrap();
             if h.element(first) matches .clause(.outcome_case)? {
@@ -548,12 +716,14 @@ fn lower(state: *Expressions<fc, OwnerPhase>, owner: HirOwnerRecord) -> !ElabErr
                 continue;
             }
         }
+
         for j in 0usize..n.children.len_usize() {
             let item = h.child(child, j).unwrap();
             if role == .outcomes_clause {
                 effects.push(effect_word(state, item, 0u32)!);
                 continue;
             }
+
             if role == .requires_clause {
                 let parts = conjuncts<fc>(file, item)!;
                 for k in 0usize..parts.len() {
@@ -566,24 +736,29 @@ fn lower(state: *Expressions<fc, OwnerPhase>, owner: HirOwnerRecord) -> !ElabErr
             }
         }
     }
+
     return while pre.is_empty() and post.is_empty() and effects.is_empty();
     let body = state.unit.*.body;
     var contracts = BodyContracts.EMPTY;
+
     if not pre.is_empty() {
         contracts.requires_exprs = body.push_exprs(pre.as_slice())! {
             _ => return error ElabErr.InvalidExpression,
         }
     }
+
     if not post.is_empty() {
         contracts.ensures_exprs = body.push_exprs(post.as_slice())! {
             _ => return error ElabErr.InvalidExpression,
         }
     }
+
     if not effects.is_empty() {
         contracts.outcomes_exprs = body.push_exprs(effects.as_slice())! {
             _ => return error ElabErr.InvalidExpression,
         }
     }
+
     body.set_contracts(contracts)! {
         _ => return error ElabErr.InvalidExpression,
     }
@@ -591,7 +766,10 @@ fn lower(state: *Expressions<fc, OwnerPhase>, owner: HirOwnerRecord) -> !ElabErr
 
 test pointee_cell_only_observes_the_address {
     var code = 0u16;
-    let body = expr_tests.program("struct Slot {} fn replace(p:*Slot) where outcomes kill(p.*'cell) {}", code.ref).unwrap();
+    let body =
+        expr_tests
+            .program("struct Slot {} fn replace(p:*Slot) where outcomes kill(p.*'cell) {}", code.ref)
+            .unwrap();
     std.panic.assert(expr_tests.contains(body.ref, RawOp.MEM_REF_CELL_VIEW));
     std.panic.assert(not expr_tests.contains(body.ref, RawOp.READ_PTR));
     let bad = expr_tests.program("fn invalid(p:u32) where outcomes kill(p.*'cell) {}", code.ref);
@@ -602,7 +780,11 @@ test memory_contracts_preserve_explicit_cells_and_separation {
     var code = 0u16;
     let body =
         expr_tests
-            .program("fn write_ptr(p:*u32,q:*u32) where requires separated(p,q'refcell), outcomes write(p) and read(q'cell) {}", code.ref)
+            .program(
+                "fn write_ptr(p:*u32,q:*u32) where requires separated(p,q'refcell), outcomes write(p) "
+                "and read(q'cell) {}",
+                code.ref,
+            )
             .unwrap();
     std.panic.assert_eq(body.contracts.requires_exprs.len, 1u32);
     std.panic.assert_eq(body.contracts.outcomes_exprs.len, 1u32);
@@ -616,25 +798,52 @@ test memory_contracts_preserve_explicit_cells_and_separation {
 test user_function_named_separated_remains_an_ordinary_call {
     var code = 0u16;
     let body =
-        expr_tests.program("fn separated(a:u32,b:u32) -> bool { a != b } fn f(x:u32,y:u32) where requires separated(x,y) {}", code.ref).unwrap();
+        expr_tests
+            .program(
+                "fn separated(a:u32,b:u32) -> bool { a != b } fn f(x:u32,y:u32) where requires "
+                "separated(x,y) {}",
+                code.ref,
+            )
+            .unwrap();
     std.panic.assert(not expr_tests.contains(body.ref, RawOp.MEM_SEPARATED));
     std.panic.assert(expr_tests.contains(body.ref, RawOp.CALL_SIMPLE));
 }
 
 test static_cell_retains_declaration_identity_and_respects_shadowing {
     var code = 0u16;
-    let body = expr_tests.program("static storage: u32 = 1u32; fn observe() where outcomes read(storage'cell) {}", code.ref).unwrap();
+    let body =
+        expr_tests
+            .program(
+                "static storage: u32 = 1u32; fn observe() where outcomes read(storage'cell) {}",
+                code.ref,
+            )
+            .unwrap();
     std.panic.assert(expr_tests.contains(body.ref, RawOp.STATIC_ADDRESS));
-    let shadow = expr_tests.program("static storage: u32 = 1u32; fn observe(storage:u32) where outcomes read(storage'cell) {}", code.ref).unwrap();
+    let shadow =
+        expr_tests
+            .program(
+                "static storage: u32 = 1u32; fn observe(storage:u32) where outcomes read(storage'cell) {}",
+                code.ref,
+            )
+            .unwrap();
     std.panic.assert(not expr_tests.contains(shadow.ref, RawOp.STATIC_ADDRESS));
 }
 
 test associated_equalities_are_not_runtime_field_predicates {
     var code = 0u16;
     let algebra =
-        expr_tests.program("trait Stream { assoc Item:Type; } fn same(a:J.Item) where J :- Stream, T, requires J.Item == T {}", code.ref).unwrap();
+        expr_tests
+            .program(
+                "trait Stream { assoc Item:Type; } fn same(a:J.Item) where J :- Stream, T, requires "
+                "J.Item == T {}",
+                code.ref,
+            )
+            .unwrap();
     std.panic.assert_eq(algebra.contracts.requires_exprs.len, 0u32);
-    let runtime = expr_tests.program("struct Point { x:u32, } fn bounded(p:Point) where requires p.x == 4u32 {}", code.ref).unwrap();
+    let runtime =
+        expr_tests
+            .program("struct Point { x:u32, } fn bounded(p:Point) where requires p.x == 4u32 {}", code.ref)
+            .unwrap();
     std.panic.assert_eq(runtime.contracts.requires_exprs.len, 1u32);
 }
 
@@ -643,7 +852,9 @@ test bare_trait_item_evidence_discharges_an_applied_projection {
     let file =
         expr_tests
             .frontend(
-                "trait Stream { assoc Element:Type; fn copy(self) -> Copied<Self, Inner> where Inner, requires Element == *Inner; } struct Copied where I :- Stream, Inner, requires I.Element == *Inner { iter:I, }",
+                "trait Stream { assoc Element:Type; fn copy(self) -> Copied<Self, Inner> where Inner, "
+                "requires Element == *Inner; } struct Copied where I :- Stream, Inner, requires "
+                "I.Element == *Inner { iter:I, }",
                 fc.ref.strings,
             );
     let input = UnitInput.new(file.ref, ingest.ingest_file(fc.ref, file.ref)).unwrap();
@@ -654,7 +865,10 @@ test bare_trait_item_evidence_discharges_an_applied_projection {
 -- Only identity tests on type values can add branch facts. A comparison
 -- through an overloaded Eq, or a mutable local shadowing a type parameter,
 -- is an ordinary program condition.
-fn compared_type(state: *Expressions<fc, OwnerPhase>, id: ExprId) -> ?TermId where quote fc: *Fcu, OwnerPhase: Type {
+fn compared_type(
+    state: *Expressions<fc, OwnerPhase>,
+    id: ExprId,
+) -> ?TermId where quote fc: *Fcu, OwnerPhase: Type {
     let body = state.unit.*.body.body;
     let view = luna_body_ir.BodyExprView<.body = body> { id: id }
     if view is .constant(.type_value(t)) do {
@@ -663,7 +877,10 @@ fn compared_type(state: *Expressions<fc, OwnerPhase>, id: ExprId) -> ?TermId whe
     }
     let .local_read(slot) = view else { return null; }
     let local = body.locals_slice()[slot.index()].*;
-    return null while not local.is_param or local.is_mutable or not local.is_comptime or local.ty != ty(TermId.TY_TYPE);
+    return null while not local.is_param
+        or local.is_mutable
+        or not local.is_comptime
+        or local.ty != ty(TermId.TY_TYPE);
     var binder = Binder.open(fc, state.input.*, state.source_owner())! {
         _ => return null,
     }
@@ -686,26 +903,31 @@ fn check_branch(
             return check_branch(state, value, not truth, item, want);
         }
     }
+
     if view is .reflection(.query { op, selector, operand }) do {
         if truth and op == RawOp.TYPE_KIND and selector.as(u32) + 16u32 == type_members.PRODUCT {
             let t? = compared_type(state, operand) else { return state.check(item, want); }
             let depth = state.tuple_domains.len();
             state.tuple_domains.push(t);
+
             let branch = state.check(item, want);
             state.tuple_domains.truncate(depth);
             return branch;
         }
     }
+
     let .type_op(.binary { op, left, right }) = view else { return state.check(item, want); }
     return state.check(item, want) while op != RawOp.TYPE_EQUAL;
     let a? = compared_type(state, left) else { return state.check(item, want); }
     let b? = compared_type(state, right) else { return state.check(item, want); }
     let mark = state.unit.*.ptc.checkpoint();
+
     if truth {
         state.unit.*.ptc.assume(.ty_eq(a, b));
     } else {
         state.unit.*.ptc.assume(.ty_neq(a, b));
     }
+
     let result = state.check(item, want);
     state.unit.*.ptc.rollback(mark);
     result
@@ -715,7 +937,9 @@ test branches_refine_only_the_guarded_type_equality {
     var code = 0u16;
     let yes = "comptime fn pick(comptime T:Type, x:T) -> T { if T == u32 { return 7u32; } x }";
     let no = "comptime fn pick(comptime T:Type, x:T) -> T { if T != u32 { x } else { 7u32 } }";
-    let arms = "comptime fn pick(comptime T:Type, x:T) -> T { when { T == bool => return false, T == u32 => return 7u32, else => return x, } }";
+    let arms =
+        "comptime fn pick(comptime T:Type, x:T) -> T { when { T == bool => return false, T == u32 => "
+        "return 7u32, else => return x, } }";
     let leak = "comptime fn pick(comptime T:Type, x:T) -> T { if T == u32 { return 7u32; } 8u32 }";
     let wrong = "comptime fn pick(comptime T:Type, x:T) -> T { if T != u32 { return 7u32; } x }";
     let _ = expr_tests.program(yes, code.ref)! {
@@ -734,7 +958,11 @@ test branches_refine_only_the_guarded_type_equality {
 test associated_definitions_prove_method_rows_only_for_their_own_trait_instance {
     var code = 0u16;
     let source =
-        "pure comptime trait Read where S { assoc Err:Type; pure comptime fn read(s:S) -> !Err Self; } pure comptime trait Write where T { assoc Err:Type; pure comptime fn write(self) -> !Err T; } comptime impl Write<T> for S where S,T, requires T :- Read<S> { assoc Err:Type = T.as(Read<S>).Err; pure comptime fn write(self) -> !Err T { T.as(Read<S>).read(self) } } fn run() {}";
+        "pure comptime trait Read where S { assoc Err:Type; pure comptime fn read(s:S) -> !Err Self; "
+        "} pure comptime trait Write where T { assoc Err:Type; pure comptime fn write(self) -> !Err "
+        "T; } comptime impl Write<T> for S where S,T, requires T :- Read<S> { assoc Err:Type = "
+        "T.as(Read<S>).Err; pure comptime fn write(self) -> !Err T { T.as(Read<S>).read(self) } } fn "
+        "run() {}";
     let _ = expr_tests.program(source, code.ref)! {
         _ => std.panic.panic("missing local assoc equality for an error row {}", code),
     }
@@ -742,22 +970,39 @@ test associated_definitions_prove_method_rows_only_for_their_own_trait_instance 
     -- Reversing receiver and argument changes the projection even though
     -- both complete interface instances are available in the same scope.
     let wrong =
-        "pure comptime trait Read where S { assoc Err:Type; pure comptime fn read(s:S) -> !Err Self; } pure comptime trait Write where T { assoc Err:Type; pure comptime fn write(self) -> !Err T; } comptime impl Write<T> for S where S,T, requires T :- Read<S>, requires S :- Read<T> { assoc Err:Type = S.as(Read<T>).Err; pure comptime fn write(self) -> !Err T { T.as(Read<S>).read(self) } } fn run() {}";
+        "pure comptime trait Read where S { assoc Err:Type; pure comptime fn read(s:S) -> !Err Self; "
+        "} pure comptime trait Write where T { assoc Err:Type; pure comptime fn write(self) -> !Err "
+        "T; } comptime impl Write<T> for S where S,T, requires T :- Read<S>, requires S :- Read<T> { "
+        "assoc Err:Type = S.as(Read<T>).Err; pure comptime fn write(self) -> !Err T { "
+        "T.as(Read<S>).read(self) } } fn run() {}";
     std.panic.assert(expr_tests.program(wrong, code.ref) matches error ElabErr.TypeMismatch);
     let cycle =
-        "pure comptime trait Pair { assoc A:Type; assoc B:Type; comptime fn touch(self); } struct Box {} comptime impl Pair for Box { assoc A:Type = ?B; assoc B:Type = A; pure comptime fn touch(self) {} } fn run() {}";
+        "pure comptime trait Pair { assoc A:Type; assoc B:Type; comptime fn touch(self); } struct Box "
+        "{} comptime impl Pair for Box { assoc A:Type = ?B; assoc B:Type = A; pure comptime fn "
+        "touch(self) {} } fn run() {}";
     std.panic.assert(expr_tests.program(cycle, code.ref) matches error ElabErr.InvalidDeclaration);
 }
 
 test ordinary_associated_type_functions_reduce_only_proven_result_equations {
     var code = 0u16;
     let good =
-        "pure comptime fn Payload(key:Symbol) -> Type where V { V } pure comptime trait View { assoc Get: pure comptime fn(Symbol) -> Type; pure comptime fn field(self,key:Symbol) -> ?Get(key); } struct Item where T { data:T, } comptime impl View for Item<T> where T { assoc Get: pure comptime fn(Symbol) -> Type = Payload<T>; pure comptime fn field(self,key:Symbol) -> ?Get(key) { self.data } } fn run() {}";
+        "pure comptime fn Payload(key:Symbol) -> Type where V { V } pure comptime trait View { assoc "
+        "Get: pure comptime fn(Symbol) -> Type; pure comptime fn field(self,key:Symbol) -> ?Get(key); "
+        "} struct Item where T { data:T, } comptime impl View for Item<T> where T { assoc Get: pure "
+        "comptime fn(Symbol) -> Type = Payload<T>; pure comptime fn field(self,key:Symbol) -> "
+        "?Get(key) { self.data } } fn run() {}";
     let _ = expr_tests.program(good, code.ref)! {
-        _ => std.panic.panic("an open ordinary associated family should preserve the captured type {}", code),
+        _ =>
+            std
+                .panic
+                .panic("an open ordinary associated family should preserve the captured type {}", code),
     }
     let bad =
-        "pure comptime fn Payload(key:Symbol) -> Type where V { V } pure comptime trait View { assoc Get: pure comptime fn(Symbol) -> Type; pure comptime fn field(self,key:Symbol) -> ?Get(key); } struct Item where T { data:T, } comptime impl View for Item<T> where T { assoc Get: pure comptime fn(Symbol) -> Type = Payload<bool>; pure comptime fn field(self,key:Symbol) -> ?Get(key) { self.data } } fn run() {}";
+        "pure comptime fn Payload(key:Symbol) -> Type where V { V } pure comptime trait View { assoc "
+        "Get: pure comptime fn(Symbol) -> Type; pure comptime fn field(self,key:Symbol) -> ?Get(key); "
+        "} struct Item where T { data:T, } comptime impl View for Item<T> where T { assoc Get: pure "
+        "comptime fn(Symbol) -> Type = Payload<bool>; pure comptime fn field(self,key:Symbol) -> "
+        "?Get(key) { self.data } } fn run() {}";
     std.panic.assert(expr_tests.program(bad, code.ref) matches error ElabErr.TypeMismatch);
 }
 
@@ -766,7 +1011,8 @@ test memory_protocol_uses_the_resolved_definition_through_import_aliases {
     let source =
         "pub trait AsCell { spec fn as_cell(self) -> MemoryView; } "
         "impl AsCell for *T where T { spec fn as_cell(self) -> MemoryView { self'refcell } } "
-        "mod storage { pub spec fn read(...views: MemoryView) -> MemoryEffect; pub spec fn separated(x:MemoryView,y:MemoryView) -> bool; } "
+        "mod storage { pub spec fn read(...views: MemoryView) -> MemoryEffect; pub spec fn "
+        "separated(x:MemoryView,y:MemoryView) -> bool; } "
         "use storage.{read as observe, separated as distinct} "
         "fn inspect(x:*u32,y:*u32) where requires distinct(x,y), outcomes observe(x,y) {}";
     let body = expr_tests.program(source, code.ref, .builtin_protocols = true)! {

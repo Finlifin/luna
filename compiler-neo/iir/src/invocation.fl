@@ -61,17 +61,21 @@ impl:invocations IirUnit<.A = A, .allocator = alloc> where A :- Allocator, quote
         let start = aux.start_usize() + bias;
         let end = aux.end_usize();
         return null while end < start + 5usize;
+
         let ordinary = self.extra.get(start)?;
         let environment = self.extra.get(start + 1usize)?;
         let bound = self.extra.get(start + 2usize)?;
         return null while ordinary.as(usize) + environment.as(usize) != inputs.len();
+
         let flags = ExtraSlice.new((start + 3usize).as(u32), ordinary)?;
         let bindings = ExtraSlice.new(flags.end_usize().as(u32), bound)?;
         let pivot = bindings.end_usize();
         return null while pivot + 2usize > end;
+
         let n = self.extra.get(pivot)?.as(usize);
         let last = pivot + 1usize + n * 2usize;
         return null while last + 1usize != end and last + 3usize != end;
+
         let runtime = RuntimeEnvId.new(self.extra.get(last)?)?;
         let types = ExtraSlice.new((pivot + 1usize).as(u32), (n * 2usize).as(u32))?;
         let deliveries = if last + 3usize == end {
@@ -79,6 +83,7 @@ impl:invocations IirUnit<.A = A, .allocator = alloc> where A :- Allocator, quote
         } else {
             ExtraSlice.EMPTY
         }
+
         let args = ExtraSlice.new(inputs.range.start, ordinary)?;
         let env = ExtraSlice.new(args.end_usize().as(u32), environment)?;
         Invocation {
@@ -103,7 +108,12 @@ impl:invocations IirUnit<.A = A, .allocator = alloc> where A :- Allocator, quote
             2u32 => Passing.reference_no_rebind,
             _ => return null,
         }
-        Argument { value: self.input(call.arguments, index)?, parameter: ordinal, defaulted: flags % 256u32 >= 4u32, passing: passing }
+        Argument {
+            value: self.input(call.arguments, index)?,
+            parameter: ordinal,
+            defaulted: flags % 256u32 >= 4u32,
+            passing: passing,
+        }
     }
 
     pub fn capture_slot(*self, c: Closure, index: usize) -> ?ClosureSlot {

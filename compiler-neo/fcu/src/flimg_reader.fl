@@ -118,8 +118,11 @@ fn parse_directory(data: ReadView) -> !FlimgErr Vec<FlimgSectionDesc> {
         let entries = uint(data, p + 16usize, 8usize);
         return error FlimgErr.UnalignedSection while offset % align_for(i).as(u64) != 0u64;
         let expected = align(previous, align_for(i))!;
-        return error FlimgErr.SectionOutOfBounds while offset != expected.as(u64) or expected > data.len() or len > (data.len() - expected).as(u64);
-        return error FlimgErr.SectionOutOfBounds while i == 0usize and (len != FLIMG_PAGE_BYTES.as(u64) or entries != 1u64);
+        return error FlimgErr.SectionOutOfBounds while offset != expected.as(u64)
+            or expected > data.len()
+            or len > (data.len() - expected).as(u64);
+        return error FlimgErr.SectionOutOfBounds while i == 0usize
+            and (len != FLIMG_PAGE_BYTES.as(u64) or entries != 1u64);
         return error FlimgErr.InvalidRecord while entries > u32.MAX.as(u64);
         directory.push(FlimgSectionDesc { offset: offset, byte_len: len, entry_count: entries });
         previous = expected + len.as(usize).max(1usize);
@@ -129,14 +132,20 @@ fn parse_directory(data: ReadView) -> !FlimgErr Vec<FlimgSectionDesc> {
     directory
 }
 
-fn verify_table(data: ReadView, header: FlimgHeader, directory: Slice<FlimgSectionDesc>) -> !FlimgErr usize {
+fn verify_table(
+    data: ReadView,
+    header: FlimgHeader,
+    directory: Slice<FlimgSectionDesc>,
+) -> !FlimgErr usize {
     let first = directory[2usize].offset.*.as(usize);
     let count = align(data.len() - first, FLIMG_VERIFY_CHUNK_BYTES)! / FLIMG_VERIFY_CHUNK_BYTES;
     let desc = directory[1usize].*;
-    return error FlimgErr.SectionOutOfBounds while desc.entry_count != count.as(u64) or desc.byte_len != count.as(u64) * 16u64;
+    return error FlimgErr.SectionOutOfBounds while desc.entry_count != count.as(u64)
+        or desc.byte_len != count.as(u64) * 16u64;
     let offset = desc.offset.as(usize);
     let table = data.slice(offset, offset + desc.byte_len.as(usize)).unwrap();
-    return error FlimgErr.ChunkTableChecksumMismatch while checksum(table, false) != header.chunk_table_checksum;
+    return error FlimgErr.ChunkTableChecksumMismatch while checksum(table, false)
+        != header.chunk_table_checksum;
     var merkle = Blake3Hasher.new();
     var abi = header.compiler_abi_hash.bytes;
     merkle.write_bytes(abi.as_slice());

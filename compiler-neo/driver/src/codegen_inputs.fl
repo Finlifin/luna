@@ -4,7 +4,16 @@
 -}
 use luna_base.{Blake3Hasher, DeclId, ExtraSlice}
 use luna_fcu.Fcu;
-use luna_iir.{CodegenDecl, CodegenInfo, CodegenIntrinsic, IirInstId, IirInstView, IirUnit, IntrinsicOperation, RawIirOp}
+use luna_iir.{
+    CodegenDecl,
+    CodegenInfo,
+    CodegenIntrinsic,
+    IirInstId,
+    IirInstView,
+    IirUnit,
+    IntrinsicOperation,
+    RawIirOp,
+}
 use luna_pool.{NicheKind, TermId}
 use requests.DriverErr;
 use std.prelude.*;
@@ -21,50 +30,74 @@ fn snapshot(
     var fields = Vec<TermId>.new();
     var hash = Blake3Hasher.new();
     hash.write_str("luna.codegen.inputs.v3");
+
     for i in 0usize..fc.decls.first_local().as(usize) + fc.decls.len() {
         let id = DeclId.new(i.as(u32)).ok_or(DriverErr.CompilationFailed)!;
         let meta = fc.metadata(id)! {
             _ => return error DriverErr.CacheCorrupted,
         }
+
         let layout = fc.layout(id)! {
             _ => return error DriverErr.CacheCorrupted,
         }
+
         let signature = fc.signature(id)! {
             _ => return error DriverErr.CacheCorrupted,
         }
+
         let value = fc.const_value(id)! {
             _ => return error DriverErr.CacheCorrupted,
         }
+
         let niche = if layout is l? do { l.niche } else { NicheKind.none }
         let name = fc.strings.get(meta.name).unwrap_or("");
         hash.write_u64(name.byte_length());
         hash.write_str(name);
         hash.write_str(meta.kind'tag_name);
         hash.write_str(niche'tag_name);
+
         let count = fc.field_count(id);
         let range = ExtraSlice.new(fields.len().as(u32), count.as(u32)).ok_or(DriverErr.CompilationFailed)!;
         hash.write_u64(count.as(u64));
+
         for j in 0usize..count {
             let field = fc.field_type(id, j).ok_or(DriverErr.CacheCorrupted)!;
             fields.push(field);
             hash.write_u64(fc.pool.content_hash(field));
         }
-        var row = CodegenDecl { name: meta.name, kind: meta.kind, niche: niche, fields: range, value: null, signature: null }
+
+        var row = CodegenDecl {
+            name: meta.name,
+            kind: meta.kind,
+            niche: niche,
+            fields: range,
+            value: null,
+            signature: null,
+        }
+
         row.owner_module = meta.module;
         hash.write_u32(meta.module);
         if fc.decls.source(id) is src? do {
             row.owner_pkg = src.pkg;
+
             if sources is map? do {
                 let path = map.name(src.file).ok_or(DriverErr.CompilationFailed)!;
                 row.source_path = fc.strings.intern(path)! {
                     _ => return error DriverErr.CompilationFailed,
                 }
-                row.source_line = map.byte_line_index(src.file, src.byte_origin.as(usize)).ok_or(DriverErr.CompilationFailed)!.as(u32) + 1u32;
+
+                row.source_line =
+                    map
+                        .byte_line_index(src.file, src.byte_origin.as(usize))
+                        .ok_or(DriverErr.CompilationFailed)!
+                        .as(u32)
+                        + 1u32;
                 hash.write_u64(path.byte_length());
                 hash.write_str(path);
                 hash.write_u32(row.source_line);
             }
         }
+
         hash.write_u32(if row.owner_pkg is pkg? do { pkg.raw_u16().as(u32) } else { 65536u32 });
         if meta.abi is convention? do {
             let abi = fc.strings.get(convention).ok_or(DriverErr.CacheCorrupted)!;
@@ -74,28 +107,34 @@ fn snapshot(
             link.is_variadic = meta.c_variadic;
             row.link = link;
         }
+
         hash.write_u32(signature.is_some().select(1u32, 0u32));
         if signature is sig? do {
             row.signature = sig.term();
             hash.write_u64(fc.pool.content_hash(sig.term()));
         }
+
         hash.write_u32(value.is_some().select(1u32, 0u32));
         if value is v? do {
             row.value = v.term();
             hash.write_u64(fc.pool.content_hash(v.term()));
         }
+
         decls.push(row);
     }
     var intrinsics = Vec<CodegenIntrinsic>.new();
     var debug = DebugTable {}
+
     for i in 0usize..units.len() {
         collect_intrinsics(units[i], intrinsics.ref)!;
         if sources is map? do {
             collect_debug(fc, units[i], map, debug.ref, hash.ref, full_debug)!;
         }
+
         let decl = units[i].key.decl.*.index();
         decls[decl].link.* = units[i].link_attrs.*;
     }
+
     for i in 0usize..decls.len() {
         let link? = decls[i].link.* else { continue; }
         continue while link == luna_iir.FunctionLinkAttrs.default_internal();
@@ -108,11 +147,13 @@ fn snapshot(
         hash.write_u32(link.is_variadic.select(1u32, 0u32));
         hash.write_u32(link.is_test.select(1u32, 0u32));
     }
+
     for i in 0usize..cases.len() {
         let row = cases.get(i).unwrap();
         option_cases.check_targets(fc, units, row)!;
         hash.write_u64(fc.pool.content_hash(row.subject));
     }
+
     CodegenInfo {
         debug: debug,
         methods: methods,
@@ -149,26 +190,32 @@ fn collect_intrinsics(unit: *IirUnit<>, out: *Vec<CodegenIntrinsic>) -> !DriverE
     for i in 0usize..unit.inst_count() {
         let id = IirInstId.new(i.as(u32)).unwrap();
         continue while unit.op_of(id) != RawIirOp.INTRINSIC;
+
         let view = IirInstView<.unit = unit> { id: id }
         let .intrinsic(call) = view else { return error DriverErr.CompilationFailed; }
         return error DriverErr.CompilationFailed while call.bindings.len != 4u32;
+
         let start = call.bindings.start_usize();
         let variant = unit.extra_slice()[start + 1usize].*;
         let code = unit.extra_slice()[start + 2usize].*;
         let operation = IntrinsicOperation.from_code(code).ok_or(DriverErr.CompilationFailed)!;
         let row = CodegenIntrinsic { family: call.target, variant: variant, operation: operation }
         var at = 0usize;
+
         while at < out.len() {
             let item = out.get(at).unwrap();
-            break while item.family > call.target or (item.family == call.target and item.variant >= variant);
+            break while item.family > call.target
+                or (item.family == call.target and item.variant >= variant);
             at += 1usize;
         }
+
         if out.get(at) is item? do {
             if item.family == call.target and item.variant == variant {
                 return error DriverErr.CompilationFailed while item.operation != operation;
                 continue;
             }
         }
+
         return error DriverErr.CompilationFailed while not out.insert(at, row);
     }
 }
@@ -176,7 +223,11 @@ fn collect_intrinsics(unit: *IirUnit<>, out: *Vec<CodegenIntrinsic>) -> !DriverE
 test resolved_intrinsics_collapse_duplicates_and_reject_conflicting_bindings {
     var pool = luna_pool.SemanticPool<>.new();
     let id = DeclId.new(0u32).unwrap();
-    let key = luna_iir.MonoKey { decl: id, type_args: ExtraSlice.EMPTY, env_shape: luna_iir.RuntimeEnvShapeId.EMPTY }
+    let key = luna_iir.MonoKey {
+        decl: id,
+        type_args: ExtraSlice.EMPTY,
+        env_shape: luna_iir.RuntimeEnvShapeId.EMPTY,
+    }
     let physical = luna_iir.PhysicalCodegenKey {
         decl: id,
         erased_abi_args: luna_base.Digest128.ZERO,
@@ -190,7 +241,11 @@ test resolved_intrinsics_collapse_duplicates_and_reject_conflicting_bindings {
     let values = [unit.append(RawIirOp.LIT_U64, 47u64, ty, env, span)];
     let variants = [5u32, 2u32, 5u32, 5u32];
     for i in 0usize..variants.len() {
-        let op = if i == 0usize or i == 2usize { IntrinsicOperation.count_ones } else { IntrinsicOperation.leading_zeros }
+        let op = if i == 0usize or i == 2usize {
+            IntrinsicOperation.count_ones
+        } else {
+            IntrinsicOperation.leading_zeros
+        }
         let packet = [7u32, variants[i].*, op.code(), 0u32];
         let data = unit.encode(values.as_slice(), packet.as_slice());
         unit.root = unit.append(RawIirOp.INTRINSIC, data, ty, env, span);
@@ -217,20 +272,32 @@ fn position(map: *SourceMap<>, src: DeclSource, span: ItemRelSpan) -> !DriverErr
     let index = map.byte_line_index(src.file, offset).ok_or(DriverErr.CompilationFailed)!;
     let row = map.line(src.file, index).ok_or(DriverErr.CompilationFailed)!;
     let column = offset - row.byte_start + 1usize;
-    DebugPosition { line: index.as(u32) + 1u32, column: if column <= u16.MAX.as(usize) { column.as(u32) } else { 0u32 } }
+    DebugPosition {
+        line: index.as(u32) + 1u32,
+        column: if column <= u16.MAX.as(usize) { column.as(u32) } else { 0u32 },
+    }
 }
 
-fn collect_debug(fc: *Fcu<>, unit: *IirUnit<>, map: *SourceMap<>, table: *DebugTable, hash: *Blake3Hasher, full: bool) -> !DriverErr void {
+fn collect_debug(
+    fc: *Fcu<>,
+    unit: *IirUnit<>,
+    map: *SourceMap<>,
+    table: *DebugTable,
+    hash: *Blake3Hasher,
+    full: bool,
+) -> !DriverErr void {
     let key = unit.physical_key.*;
     return while table.ranges.get(key).is_some();
     let src? = fc.decls.source(key.decl) else { return; }
     let start = table.positions.len();
     let first = table.locals.len();
     let anchor = position(map, src, ItemRelSpan.SYNTHETIC)!;
+
     if full {
         let guard = fc.decls.body(key.decl).ok_or(DriverErr.CacheCorrupted)!;
         collect_locals(guard.view(), src, map, table, anchor)!;
     }
+
     hash.write_u64(unit.inst_count().as(u64));
     for i in 0usize..unit.inst_count() {
         let id = IirInstId.new(i.as(u32)).unwrap();
@@ -239,13 +306,16 @@ fn collect_debug(fc: *Fcu<>, unit: *IirUnit<>, map: *SourceMap<>, table: *DebugT
         hash.write_u32(at.column);
         table.positions.push(at);
         continue while not full or unit.op_of(id) != RawIirOp.LET_LOCAL;
+
         let view = IirInstView<.unit = unit> { id: id }
         let .let_local(store) = view else { return error DriverErr.CompilationFailed; }
         let pos = first + store.target.index();
+
         if pos < table.locals.len() {
             table.locals[pos].position.* = at;
         }
     }
+
     hash.write_u64((table.locals.len() - first).as(u64));
     for i in first..table.locals.len() {
         let local = table.locals.get(i).unwrap();
@@ -256,23 +326,45 @@ fn collect_debug(fc: *Fcu<>, unit: *IirUnit<>, map: *SourceMap<>, table: *DebugT
         hash.write_u32(local.position.column);
         hash.write_u32(local.argument.unwrap_or(0u32));
     }
-    let positions = ExtraSlice.new(start.as(u32), unit.inst_count().as(u32)).ok_or(DriverErr.CompilationFailed)!;
-    let locals = ExtraSlice.new(first.as(u32), (table.locals.len() - first).as(u32)).ok_or(DriverErr.CompilationFailed)!;
+
+    let positions =
+        ExtraSlice.new(start.as(u32), unit.inst_count().as(u32)).ok_or(DriverErr.CompilationFailed)!;
+    let locals =
+        ExtraSlice
+            .new(first.as(u32), (table.locals.len() - first).as(u32))
+            .ok_or(DriverErr.CompilationFailed)!;
     let _ = table.ranges.insert(key, DebugRange { positions: positions, locals: locals });
 }
 
-fn collect_locals(body: *luna_body_ir.BodyIr<>, src: DeclSource, map: *SourceMap<>, table: *DebugTable, anchor: DebugPosition) -> !DriverErr void {
+fn collect_locals(
+    body: *luna_body_ir.BodyIr<>,
+    src: DeclSource,
+    map: *SourceMap<>,
+    table: *DebugTable,
+    anchor: DebugPosition,
+) -> !DriverErr void {
     let first = table.locals.len();
     var ordinal = 0u32;
     for i in 0usize..body.locals_slice().len() {
         let local = body.locals_slice()[i].*;
         let argument = local.is_param and not local.is_comptime and not local.is_env_param;
+
         if argument {
             ordinal += 1u32;
         }
+
         let name = if local.is_comptime or local.is_env_param { SymId.EMPTY } else { local.name }
-        table.locals.push(DebugLocal { name: name, position: anchor, argument: if argument { ordinal } else { null } });
+        table
+            .locals
+            .push(
+                DebugLocal {
+                    name: name,
+                    position: anchor,
+                    argument: if argument { ordinal } else { null },
+                },
+            );
     }
+
     for i in 0usize..body.pat_count() {
         let pat = luna_body_ir.PatId.new(i.as(u32)).unwrap();
         let local? = body.binding_local(pat) else { continue; }

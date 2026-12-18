@@ -30,15 +30,29 @@ impl:target_ops Vm {
     fn layout_integer(*self, dest: TermId) -> #[comptime_host_observe] !ComptimeErr TermId {
         return dest while dest != TermId.TY_USIZE and dest != TermId.TY_ISIZE;
         self.replayable.* = false;
-        let .ready(size) = comptime_host_observe(.type_layout(dest))# else { return error ComptimeErr.HostFailed; }
+        let .ready(size) = comptime_host_observe(.type_layout(dest))# else {
+            return error ComptimeErr.HostFailed;
+        }
         let bytes = self.arena.int_value(size).ok_or(ComptimeErr.HostFailed)!;
         return error ComptimeErr.HostFailed while bytes <= 0i128 or bytes > 16i128;
-        return self.pool.*.integer_type(bytes.as(u16) * 8u16, dest == TermId.TY_ISIZE).ok_or(ComptimeErr.InvalidValue)!;
+        return self
+            .pool
+            .*
+            .integer_type(bytes.as(u16) * 8u16, dest == TermId.TY_ISIZE)
+            .ok_or(ComptimeErr.InvalidValue)!;
     }
 
-    fn convert_integer(*self, input: ComptimeVal, out: TermId) -> #[comptime_host_observe] !ComptimeErr ComptimeVal {
+    fn convert_integer(
+        *self,
+        input: ComptimeVal,
+        out: TermId,
+    ) -> #[comptime_host_observe] !ComptimeErr ComptimeVal {
         return error ComptimeErr.InvalidBody while self.pool.*.tag_of(out) != RawTermTag.OPTIONAL;
-        let dest = self.layout_integer(TermId.from_raw(self.pool.*.data_of(out)).ok_or(ComptimeErr.InvalidBody)!)#!;
+        let dest =
+            self
+                .layout_integer(
+                    TermId.from_raw(self.pool.*.data_of(out)).ok_or(ComptimeErr.InvalidBody)!,
+                )#!;
         let n = self.big(input)!;
         let none = ComptimeVal.null_of(out);
         let value = if dest == TermId.TY_CHAR {
@@ -57,64 +71,97 @@ impl:target_ops Vm {
 
     fn read_text(*self, input: ComptimeVal, symbol: bool) -> #comptime_host_observe !ComptimeErr String<> {
         let id = self.name_id(input, symbol)!;
-        let .text(text) = comptime_host_observe(.read_text(id))# else { return error ComptimeErr.HostFailed; }
+        let .text(text) = comptime_host_observe(.read_text(id))# else {
+            return error ComptimeErr.HostFailed;
+        }
         return error ComptimeErr.ArenaBudgetExhausted while text.len() > self.budget.max_arena_bytes.*;
         text
     }
 
     fn publish_text(*self, text: str) -> #comptime_host_observe !ComptimeErr ComptimeVal {
         return error ComptimeErr.ArenaBudgetExhausted while text.len() > self.budget.max_arena_bytes.*;
-        let .symbol(id) = comptime_host_observe(.intern_text(text))# else { return error ComptimeErr.HostFailed; }
+        let .symbol(id) = comptime_host_observe(.intern_text(text))# else {
+            return error ComptimeErr.HostFailed;
+        }
         self.string_id(id)
     }
 
-    fn text_operation(*self, op: IntrinsicOperation, ty: TermId, args: Slice<ComptimeVal>) -> #comptime_host_observe !ComptimeErr ComptimeVal {
+    fn text_operation(
+        *self,
+        op: IntrinsicOperation,
+        ty: TermId,
+        args: Slice<ComptimeVal>,
+    ) -> #comptime_host_observe !ComptimeErr ComptimeVal {
         let first = args[0usize].*;
         let optional = op == .str_slice or op == .str_byte or op == .symbol_byte;
         let length = op == .str_byte_length or op == .symbol_byte_length;
         let dest = when {
             optional => {
                 return error ComptimeErr.InvalidBody while self.pool.*.tag_of(ty) != RawTermTag.OPTIONAL;
+
                 let inner = if op == .str_slice { TermId.TY_STR } else { TermId.TY_U8 }
                 return error ComptimeErr.InvalidBody while self.pool.*.data_of(ty) != inner.raw_u32();
                 ty
             },
+
             length => TermId.TY_U64,
             op == .str_to_symbol => TermId.TY_SYMBOL,
             else => TermId.TY_STR,
         }
+
         return error ComptimeErr.InvalidBody while ty != dest;
         op match {
-            .str_to_symbol => return self.arena.allocate(ArenaObjKind.SYMBOL, ty, self.name_id(first, false)!.raw_u32(), 0usize, 0usize),
+            .str_to_symbol =>
+                return self
+                    .arena
+                    .allocate(
+                        ArenaObjKind.SYMBOL,
+                        ty,
+                        self.name_id(first, false)!.raw_u32(),
+                        0usize,
+                        0usize,
+                    ),
             .symbol_to_str => return self.string_id(self.name_id(first, true)!),
             .int_to_str => {
                 let n = self.big(first)!;
                 let text = n.to_dec_str()! {
                     _ => return error ComptimeErr.AllocationFailed,
                 }
+
                 return self.publish_text(text.as_str())#;
             },
             .str_from_char => {
-                let c = char.from_u32(first.as_char().ok_or(ComptimeErr.InvalidValue)!).ok_or(ComptimeErr.InvalidValue)!;
+                let c =
+                    char
+                        .from_u32(first.as_char().ok_or(ComptimeErr.InvalidValue)!)
+                        .ok_or(ComptimeErr.InvalidValue)!;
                 var text = String<>.new();
                 text.push_char(c);
+
                 return self.publish_text(text.as_str())#;
             },
             _ => {},
         }
+
         var source = self.read_text(first, op == .symbol_byte or op == .symbol_byte_length)#!;
         return self.arena.unsigned(source.len().as(u64), ty) while length;
         if op == .str_concat {
             let suffix = self.read_text(args[1usize].*, false)#!;
-            return error ComptimeErr.ArenaBudgetExhausted while suffix.len() > self.budget.max_arena_bytes.* - source.len();
+            return error ComptimeErr.ArenaBudgetExhausted while suffix.len()
+                > self.budget.max_arena_bytes.* - source.len();
             source.push_str(suffix.as_str());
+
             return self.publish_text(source.as_str())#;
         }
         let start = self.identity(args[1usize].*)!;
         let item = if op == .str_slice {
             let end = self.identity(args[2usize].*)!;
             let bytes = source.as_str();
-            return ComptimeVal.null_of(ty) while start > end or not bytes.is_char_boundary(start) or not bytes.is_char_boundary(end);
+
+            return ComptimeVal
+                .null_of(
+                    ty,
+                ) while start > end or not bytes.is_char_boundary(start) or not bytes.is_char_boundary(end);
             let part? = bytes.slice(start, end) else { return ComptimeVal.null_of(ty); }
             self.publish_text(part)#!
         } else {
@@ -124,27 +171,38 @@ impl:target_ops Vm {
         self.arena.aggregate(ArenaObjKind.OPTIONAL, ty, u32.MAX, [item].as_slice())
     }
 
-    fn intrinsic(*self, f: Frame, i: Inst, tail: Slice<u32>) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr ComptimeVal {
+    fn intrinsic(
+        *self,
+        f: Frame,
+        i: Inst,
+        tail: Slice<u32>,
+    ) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr ComptimeVal {
         let op = IntrinsicOperation.from_code(i.x).ok_or(ComptimeErr.UnsupportedOp)!;
         if op.family() == "text" or op == .str_byte or op == .str_byte_length or op == .str_slice {
             return error ComptimeErr.InvalidBody while tail.len() != op.arity();
+
             let args = self.arguments(f, tail)!;
             return self.text_operation(op, i.ty, args.as_slice())#;
         }
+
         if op.family() == "object" {
             return error ComptimeErr.InvalidBody while tail.len() != op.arity();
             let args = self.arguments(f, tail)!;
+
             return self.object_op(op, i.ty, args.as_slice());
         }
         if op.family() == "meta" {
             self.replayable.* = false;
             return error ComptimeErr.InvalidBody while tail.len() != op.arity();
+
             let args = self.arguments(f, tail)!;
             return self.session_op(op, i.ty, args.as_slice())#;
         }
+
         return error ComptimeErr.PhaseMismatch while op.family() == "Atomic" or op.family() == "Memory";
         if op == .try_integer_convert {
             return error ComptimeErr.InvalidBody while tail.len() != 1usize;
+
             return self.convert_integer(self.get(f, tail[0usize].*)!, i.ty)#;
         }
         let arity = op match {
@@ -160,19 +218,25 @@ impl:target_ops Vm {
             or .wrapping_sub
             or .wrapping_shl
             or .wrapping_shr => 2usize,
-            .copy_memory or .move_memory or .fill_memory or .abort => return error ComptimeErr.PhaseMismatch,
+            .copy_memory
+            or .move_memory
+            or .fill_memory
+            or .abort => return error ComptimeErr.PhaseMismatch,
             _ => return error ComptimeErr.UnsupportedOp,
         }
+
         return error ComptimeErr.InvalidBody while tail.len() != arity;
         let source = TermId.from_raw(i.y).ok_or(ComptimeErr.InvalidBody)!;
         let repr = self.layout_integer(source)#!;
         let shape = self.pool.*.integer_shape(repr).ok_or(ComptimeErr.InvalidValue)!;
         let width = shape.width.as(usize);
         let a = self.fixed_integer(self.get(f, tail[0usize].*)!, width)!;
+
         if op == .count_ones or op == .leading_zeros or op == .trailing_zeros {
             var count = 0usize;
             for j in 0usize..width {
                 let bit = a.bit(if op == .leading_zeros { width - 1usize - j } else { j }).unwrap();
+
                 if op == .count_ones {
                     count += bit.select(1usize, 0usize);
                 } else {
@@ -180,35 +244,50 @@ impl:target_ops Vm {
                     count += 1usize;
                 }
             }
+
             return self.arena.unsigned(count.as(u64), i.ty);
         }
         return error ComptimeErr.InvalidBody while source != i.ty;
+
         if op == .reverse_bits or op == .swap_bytes {
             return error ComptimeErr.InvalidValue while op == .swap_bytes and width % 8usize != 0usize;
             var words = Vec<u32>.new();
+
             for j in 0usize..width {
                 if j % 32usize == 0usize {
                     words.push(0u32);
                 }
-                let idx = if op == .reverse_bits { width - j - 1usize } else { width - 8usize - j / 8usize * 8usize + j % 8usize }
+
+                let idx = if op == .reverse_bits {
+                    width - j - 1usize
+                } else {
+                    width - 8usize - j / 8usize * 8usize + j % 8usize
+                }
+
                 if a.bit(idx).unwrap() {
                     words[j / 32usize].* += 1u32.wrapping_shl((j % 32usize).as(u32));
                 }
             }
+
             let n = num_big.BigInt<>.from_words(words.as_slice())! {
                 _ => return error ComptimeErr.AllocationFailed,
             }
+
             let result = APInt<>.from_int(width, n.ref)! {
                 _ => return error ComptimeErr.InvalidValue,
             }
+
             return self.fixed_result(result.ref, i.ty, shape.signed);
         }
         let wrapping = op == .wrapping_shl or op == .wrapping_shr;
+
         if wrapping or op == .bit_left or op == .bit_right or op == .bit_signed_right {
             let n = self.bit_operand(f, tail[1usize].*)!;
             return error ComptimeErr.IntegerOverflow while not wrapping and n >= width;
+
             let right = op != .bit_left and op != .wrapping_shl;
-            let inverse = (op == .bit_signed_right or (op == .wrapping_shr and shape.signed)) and a.sign_bit();
+            let inverse =
+                (op == .bit_signed_right or (op == .wrapping_shr and shape.signed)) and a.sign_bit();
             let shift = n % width;
             let magnitude = if inverse {
                 let negative = a.bit_not();
@@ -224,16 +303,20 @@ impl:target_ops Vm {
                     _ => return error ComptimeErr.AllocationFailed,
                 }
             }
+
             let result = APInt<>.from_int(width, magnitude.ref)! {
                 _ => return error ComptimeErr.InvalidValue,
             }
+
             if inverse {
                 let complemented = result.bit_not();
                 return self.fixed_result(complemented.ref, i.ty, shape.signed);
             }
+
             return self.fixed_result(result.ref, i.ty, shape.signed);
         }
         let b = self.fixed_integer(self.get(f, tail[1usize].*)!, width)!;
+
         if op == .wrapping_add or op == .wrapping_sub or op == .wrapping_mul {
             let n = (op match {
                 .wrapping_add => a.unsigned().add(b.unsigned()),
@@ -242,9 +325,11 @@ impl:target_ops Vm {
             })! {
                 _ => return error ComptimeErr.AllocationFailed,
             }
+
             let result = APInt<>.from_int(width, n.ref)! {
                 _ => return error ComptimeErr.InvalidValue,
             }
+
             return self.fixed_result(result.ref, i.ty, shape.signed);
         }
         let kind: apint.Logic = op match {
@@ -252,6 +337,7 @@ impl:target_ops Vm {
             .bit_or => .bit_or,
             _ => .bit_xor,
         }
+
         let result = a.logic(kind, b.ref)! {
             _ => return error ComptimeErr.InvalidValue,
         }

@@ -24,7 +24,9 @@ impl BodyIrBudget {
     }
 
     pub fn capacity(*self) -> usize = self.cap_bytes.*;
+
     pub fn in_flight_bytes(*self) -> usize = self.in_flight.load(AtomicOrdering.acquire);
+
     pub fn peak_bytes(*self) -> usize = self.peak.load(AtomicOrdering.acquire);
 
     pub fn should_spill(*self, .incoming: usize = 0usize) -> bool {
@@ -37,7 +39,9 @@ impl BodyIrBudget {
     fn record_peak(*self, bytes: usize) {
         var old = self.peak_bytes();
         while old < bytes {
-            self.peak.compare_exchange_weak(old, bytes, AtomicOrdering.acq_rel, AtomicOrdering.acquire) match {
+            self
+                .peak
+                .compare_exchange_weak(old, bytes, AtomicOrdering.acq_rel, AtomicOrdering.acquire) match {
                 _! => return,
                 error e => old = e.current(),
             }
@@ -49,7 +53,9 @@ impl BodyIrBudget {
         while true {
             return false while bytes > self.cap_bytes.* - old;
             let next = old + bytes;
-            self.in_flight.compare_exchange_weak(old, next, AtomicOrdering.acq_rel, AtomicOrdering.acquire) match {
+            self
+                .in_flight
+                .compare_exchange_weak(old, next, AtomicOrdering.acq_rel, AtomicOrdering.acquire) match {
                 _! => {
                     self.record_peak(next);
                     return true;
@@ -64,7 +70,14 @@ impl BodyIrBudget {
         var old = self.in_flight_bytes();
         while true {
             return false while old < bytes;
-            self.in_flight.compare_exchange_weak(old, old - bytes, AtomicOrdering.acq_rel, AtomicOrdering.acquire) match {
+            self
+                .in_flight
+                .compare_exchange_weak(
+                    old,
+                    old - bytes,
+                    AtomicOrdering.acq_rel,
+                    AtomicOrdering.acquire,
+                ) match {
                 _! => return true,
                 error e => old = e.current(),
             }

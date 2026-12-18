@@ -9,12 +9,69 @@ use luna_pool.{RawTermTag, TermId, data_is_term}
 use requests.{DriverCommand, DriverErr, SemanticRequest}
 use std.prelude.*;
 
+-- Keep this table indexed by the preinterned TermId values.
+static BASIC_NAMES: Array<str, 47> =
+    [
+        "Type",
+        "Object",
+        "bool",
+        "char",
+        "str",
+        "Symbol",
+        "Integer",
+        "Float",
+        "unit",
+        "void",
+        "noreturn",
+        "Continuation",
+        "MemoryView",
+        "MemoryEffect",
+
+        "i8",
+        "i16",
+        "i32",
+        "i64",
+        "i128",
+        "u8",
+        "u16",
+        "u32",
+        "u64",
+        "u128",
+        "isize",
+        "usize",
+        "f16",
+        "bf16",
+        "f32",
+        "f64",
+
+        "ClosureContext",
+        "EffectRow",
+        "ErrorRow",
+        "Reachability",
+        "Any",
+
+        "bv1",
+        "bv8",
+        "bv16",
+        "bv32",
+        "bv64",
+
+        "()",
+        "false",
+        "true",
+        "0",
+        "1",
+        "-1",
+        "\"\"",
+    ];
+
 fn wide(fc: *Fcu<>, value: TermId, out: *String<>) {
     let header = fc.pool.extra_word(value, 0usize).unwrap();
     let count = header'bitvec[0..31].as(u32).as(usize);
     if header >= 0x80000000u32 {
         out.push_str("-");
     }
+
     var digits = Vec<u32>.new();
     digits.push(0u32);
     var i = count;
@@ -31,6 +88,7 @@ fn wide(fc: *Fcu<>, value: TermId, out: *String<>) {
         }
         i -= 1usize;
     }
+
     while digits.pop() is digit? do {
         out.push_char(char.from_digit(digit, 10u32).unwrap());
     }
@@ -38,74 +96,27 @@ fn wide(fc: *Fcu<>, value: TermId, out: *String<>) {
 
 fn render(fc: *Fcu<>, value: TermId, out: *String<>, depth: usize) -> !DriverErr void {
     return error DriverErr.CompilationFailed while depth > 256usize;
-    let names =
-        [
-            "Type",
-            "Object",
-            "bool",
-            "char",
-            "str",
-            "Symbol",
-            "Integer",
-            "Float",
-            "unit",
-            "void",
-            "noreturn",
-            "Continuation",
-            "MemoryView",
-            "MemoryEffect",
-            "i8",
-            "i16",
-            "i32",
-            "i64",
-            "i128",
-            "u8",
-            "u16",
-            "u32",
-            "u64",
-            "u128",
-            "isize",
-            "usize",
-            "f16",
-            "bf16",
-            "f32",
-            "f64",
-            "ClosureContext",
-            "EffectRow",
-            "ErrorRow",
-            "Reachability",
-            "Any",
-            "bv1",
-            "bv8",
-            "bv16",
-            "bv32",
-            "bv64",
-            "()",
-            "false",
-            "true",
-            "0",
-            "1",
-            "-1",
-            "\"\"",
-        ];
-    if value.raw_u32().as(usize) < names.as_slice().len() {
-        out.push_str(names[value.raw_u32().as(usize)].*);
+    let index = value.raw_u32().as(usize);
+    if index < BASIC_NAMES.len().as(usize) {
+        out.push_str(BASIC_NAMES[index].*);
         return;
     }
+
     let tag = fc.pool.tag_of(value);
     let data = fc.pool.data_of(value);
     when {
-        tag == RawTermTag.VAL_INT => out.push_str(std.fmt.format("{}", data'bitvec.as(i32)).as_str()),
+        tag == RawTermTag.VAL_INT => std.fmt.format_into(out, "{}", data'bitvec.as(i32)),
         tag == RawTermTag.VAL_INT_BIG => wide(fc, value, out),
         tag == RawTermTag.VAL_BOOL => out.push_str(if data == 0u32 { "false" } else { "true" }),
         tag == RawTermTag.VAL_UNIT => out.push_str("()"),
-        tag == RawTermTag.VAL_F32 => out.push_str(std.fmt.format("{}", data'bitvec.as(f32)).as_str()),
+        tag == RawTermTag.VAL_F32 => std.fmt.format_into(out, "{}", data'bitvec.as(f32)),
         tag == RawTermTag.VAL_F64 => {
             let lo = fc.pool.extra_word(value, 0usize).unwrap().as(u64);
             let hi = fc.pool.extra_word(value, 1usize).unwrap().as(u64);
             let bits = hi.wrapping_shl(32u32) + lo;
-            out.push_str(std.fmt.format("{}", bits'bitvec.as(f64)).as_str());
+            std.fmt.format_into(out, "{}", bits'bitvec.as(f64));
         },
+
         tag == RawTermTag.VAL_STR or tag == RawTermTag.VAL_SYMBOL => {
             let sym = SymId.new(data).ok_or(DriverErr.CompilationFailed)!;
             let text = fc.strings.get(sym).ok_or(DriverErr.CompilationFailed)!;
@@ -114,25 +125,29 @@ fn render(fc: *Fcu<>, value: TermId, out: *String<>, depth: usize) -> !DriverErr
             }
         },
         else => {
-            out.push_str(std.fmt.format("(term {}", tag.raw).as_str());
+            std.fmt.format_into(out, "(term {}", tag.raw);
+
             if data_is_term(tag) {
                 out.push_str(" ");
                 render(fc, TermId.from_raw(data).unwrap(), out, depth + 1usize)!;
             } else {
                 if fc.pool.extra_slice(value).len == 0u32 {
-                    out.push_str(std.fmt.format(" {}", data).as_str());
+                    std.fmt.format_into(out, " {}", data);
                 }
             }
+
             let extra = fc.pool.extra_slice(value);
             for i in 0usize..extra.len_usize() {
                 let word = fc.pool.extra_word(value, i).unwrap();
+
                 if fc.pool.extra_is_term(value, i) {
                     out.push_str(" ");
                     render(fc, TermId.from_raw(word).unwrap(), out, depth + 1usize)!;
                 } else {
-                    out.push_str(std.fmt.format(" {}", word).as_str());
+                    std.fmt.format_into(out, " {}", word);
                 }
             }
+
             out.push_str(")");
         },
     }
@@ -170,6 +185,7 @@ fn present(fc: *Fcu<>, cmd: DriverCommand, req: SemanticRequest, id: DeclId) -> 
     cmd match {
         .inspect_cmd(.item_insp) => {
             out.push_str(std.fmt.format("(item {} (signature ", req.entry).as_str());
+
             let sig = fc.decls.signature(id).ok_or(DriverErr.InvalidRequest)!;
             render(fc, sig.term(), out.ref, 0usize)!;
             out.push_str(")");
@@ -182,18 +198,21 @@ fn present(fc: *Fcu<>, cmd: DriverCommand, req: SemanticRequest, id: DeclId) -> 
                 render(fc, value.term(), out.ref, 0usize)!;
                 out.push_str(")");
             }
+
             if fc.decls.body(id) is stored? do {
                 out.push_str("\n");
                 luna_body_ir.dump_body_ir(stored.view(), fc.pool, out.ref)! {
                     _ => return error DriverErr.CompilationFailed,
                 }
             }
+
             out.push_str(")");
         },
         .eval_cmd(.comptime_eval) or .comptime_cmd => {
             let value = invoke(fc, id, req.fuel)!;
             render(fc, value, out.ref, 0usize)!;
         },
+
         _ => return error DriverErr.InvalidRequest,
     }
     out.push_str("\n");

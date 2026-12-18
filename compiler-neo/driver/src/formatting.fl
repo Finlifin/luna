@@ -20,7 +20,8 @@ fn configuration(path: str) -> !DriverErr ?FormatConfig {
             let settings = FormatSettings<>.parse(text.as_str())! {
                 _ => return error DriverErr.ManifestError,
             }
-            let relative = full.as_str().strip_prefix(dir.as_str()).unwrap().trim_start_matches(|ch| ch == '/');
+            let relative =
+                full.as_str().strip_prefix(dir.as_str()).unwrap().trim_start_matches(|ch| ch == '/');
             return null while settings.is_ignored(relative);
             return settings.style;
         }
@@ -30,7 +31,12 @@ fn configuration(path: str) -> !DriverErr ?FormatConfig {
 }
 
 fn response(text: String<>, code: i32) -> DriverResponse<> {
-    DriverResponse<> { exit_code: code, payload: text, sources: source_map.SourceMap<>.new(), diagnostics: Vec<CompilerDiag<>>.new() }
+    DriverResponse<> {
+        exit_code: code,
+        payload: text,
+        sources: source_map.SourceMap<>.new(),
+        diagnostics: Vec<CompilerDiag<>>.new(),
+    }
 }
 
 fn format_file(path: str, source: str, mode: FormatMode) -> !DriverErr DriverResponse<> {
@@ -87,7 +93,9 @@ test directory_check_reads_sorted_overlays_without_mutating_files {
     fs.set_text(a.as_str(), "fn foo(){}").unwrap();
     let result = frontend.process_file(.format_cmd, dir.as_str(), .list, .vfs = fs.ref).unwrap();
     std.panic.assert_eq(result.exit_code, 1i32);
-    std.panic.assert_eq(result.payload.as_str(), std.fmt.format("{}\n{}\n", a.as_str(), b.as_str()).as_str());
+    std
+        .panic
+        .assert_eq(result.payload.as_str(), std.fmt.format("{}\n{}\n", a.as_str(), b.as_str()).as_str());
     std
         .panic
         .assert_eq(

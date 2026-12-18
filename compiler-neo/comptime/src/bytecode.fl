@@ -10,17 +10,29 @@ use luna_pool.TermId;
 use std.prelude.*;
 
 const CHARGE: u8 = 240u8;
+
 const COPY: u8 = 241u8;
+
 const JUMP: u8 = 242u8;
+
 const FALSE_JUMP: u8 = 243u8;
+
 const TRUE_JUMP: u8 = 244u8;
+
 const RET: u8 = 245u8;
+
 const CHECK: u8 = 246u8;
+
 const HALT: u8 = 247u8;
+
 const MATCH_TEST: u8 = 248u8;
+
 const MATCH_BIND: u8 = 249u8;
+
 const FAIL: u8 = 250u8;
+
 const REF_ARG: u8 = 251u8;
+
 const PHASE: u8 = 252u8;
 
 struct Inst {
@@ -33,7 +45,12 @@ struct Inst {
 
 derive Clone, Copy for Inst;
 
-fn word(bits: u32) -> BcInst = BcInst { op: bits'bitvec[24..32].as(u8), mode: bits'bitvec[22..24].as(u2), payload: bits'bitvec[0..22].as(u22) }
+fn word(bits: u32) -> BcInst =
+    BcInst {
+        op: bits'bitvec[24..32].as(u8),
+        mode: bits'bitvec[22..24].as(u2),
+        payload: bits'bitvec[0..22].as(u22),
+    }
 
 fn raw(w: BcInst) -> u32 = (w.op'bitvec ++ w.mode'bitvec ++ w.payload'bitvec).as(u32);
 
@@ -49,7 +66,8 @@ fn create(owner: DeclId) -> ComptimeBc<> {
 }
 
 fn emit(bc: *ComptimeBc<>, op: Inst, tail: Slice<u32>) -> !ComptimeErr void {
-    return error ComptimeErr.InvalidBody while op.dst >= 4194304u32 or bc.code.len() + tail.len() + 5usize >= u32.MAX.as(usize);
+    return error ComptimeErr.InvalidBody while op.dst >= 4194304u32
+        or bc.code.len() + tail.len() + 5usize >= u32.MAX.as(usize);
     bc.code.push(BcInst { op: op.op, mode: 0u2, payload: op.dst.as(u22) });
     bc.code.push(word(op.x));
     bc.code.push(word(op.y));

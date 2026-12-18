@@ -17,7 +17,8 @@ fn phase_of(stage: StagePhase) -> ImplPhase {
     }
 }
 
-fn available(phase: ImplPhase, stage: StagePhase) -> bool = phase == ImplPhase.two_phase or phase == phase_of(stage);
+fn available(phase: ImplPhase, stage: StagePhase) -> bool =
+    phase == ImplPhase.two_phase or phase == phase_of(stage);
 
 -- The corresponding constraints of two interfaces can refer to distinct
 -- declaration identities. Only explicit pairs in this overlay are aliases
@@ -34,17 +35,28 @@ fn paired_requirement(
             let .satisfies(other, parallel) = staged else { return false; }
             subject == other and world.lookup(.comptime_trait(iface)) == parallel
         },
+
         .applied(subject, left) => {
             let .applied(other, right) = staged else { return false; }
             return false while subject != other;
+
             let pool = unit.pool;
-            return error FlimgErr.InvalidRecord while pool.tag_of(left) != RawTermTag.NOMINAL or pool.tag_of(right) != RawTermTag.NOMINAL;
-            let a = DeclId.new(pool.extra_word(left, 0usize).ok_or(FlimgErr.InvalidRecord)!).ok_or(FlimgErr.InvalidRecord)!;
-            let b = DeclId.new(pool.extra_word(right, 0usize).ok_or(FlimgErr.InvalidRecord)!).ok_or(FlimgErr.InvalidRecord)!;
-            return false while world.lookup(.comptime_trait(a)) != b or pool.extra_slice(left).len != pool.extra_slice(right).len;
+            return error FlimgErr.InvalidRecord while pool.tag_of(left) != RawTermTag.NOMINAL
+                or pool.tag_of(right) != RawTermTag.NOMINAL;
+            let a =
+                DeclId
+                    .new(pool.extra_word(left, 0usize).ok_or(FlimgErr.InvalidRecord)!)
+                    .ok_or(FlimgErr.InvalidRecord)!;
+            let b =
+                DeclId
+                    .new(pool.extra_word(right, 0usize).ok_or(FlimgErr.InvalidRecord)!)
+                    .ok_or(FlimgErr.InvalidRecord)!;
+            return false while world.lookup(.comptime_trait(a)) != b
+                or pool.extra_slice(left).len != pool.extra_slice(right).len;
             for i in 1usize..pool.extra_slice(left).len_usize() {
                 return false while pool.extra_word(left, i) != pool.extra_word(right, i);
             }
+
             true
         },
         _ => false,
@@ -65,15 +77,22 @@ fn complementary(
         or x.track.unwrap_or(a.trait_decl) != y.track.unwrap_or(b.trait_decl)
         or a.params != b.params;
     return false while a.args.len != b.args.len or a.constraints.len != b.constraints.len;
+
     for i in 0usize..a.args.len_usize() {
         let l = unit.impl_term(a.lane, a.args.start_usize() + i)!;
         let r = unit.impl_term(b.lane, b.args.start_usize() + i)!;
         return false while l != r;
     }
+
     for i in 0usize..a.constraints.len_usize() {
         let l = unit.impl_requirement(a.lane, a.constraints.start_usize() + i)!;
         let r = unit.impl_requirement(b.lane, b.constraints.start_usize() + i)!;
-        let aligned = if a.phase == .runtime { paired_requirement(unit, world, l, r)! } else { paired_requirement(unit, world, r, l)! }
+        let aligned = if a.phase == .runtime {
+            paired_requirement(unit, world, l, r)!
+        } else {
+            paired_requirement(unit, world, r, l)!
+        }
+
         return false while not aligned;
     }
     for i in 0usize..a.assoc_types.len_usize().min(b.assoc_types.len_usize()) {
@@ -103,7 +122,9 @@ test applied_phase_constraints_keep_their_argument_identity {
     overlay.register(.comptime_trait(runtime), staged);
     std.panic.assert(paired_requirement(fc.ref, overlay.ref, left, right).unwrap());
     std.panic.assert(not paired_requirement(fc.ref, overlay.ref, left, .applied(subject, c)).unwrap());
-    std.panic.assert(not paired_requirement(fc.ref, overlay.ref, left, .applied(TermId.TY_BOOL, b)).unwrap());
+    std
+        .panic
+        .assert(not paired_requirement(fc.ref, overlay.ref, left, .applied(TermId.TY_BOOL, b)).unwrap());
     overlay.rollback(mark);
     std.panic.assert(not paired_requirement(fc.ref, overlay.ref, left, right).unwrap());
 }

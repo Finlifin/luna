@@ -28,7 +28,8 @@ test object_duplicate_lookup_observes_the_last_domain_after_freeze {
         let domain = if j == 0usize or j >= 3usize { TermId.TY_U32 } else { TermId.TY_U64 }
         let t = b.push_expr(RawOp.TYPE_VALUE, domain.raw_u32().as(u64), ty(TermId.TY_TYPE));
         let key = b.push_expr(RawOp.LIT_SYM, if j == 2usize { 8u64 } else { 7u64 }, ty(TermId.TY_SYMBOL));
-        let index = b.push_expr(RawOp.LIT_U64, if j == 4usize { 2u64 } else { 0u64 }, ty(TermId.TY_INTEGER));
+        let index =
+            b.push_expr(RawOp.LIT_U64, if j == 4usize { 2u64 } else { 0u64 }, ty(TermId.TY_INTEGER));
         let option = pool.alloc_term(RawTermTag.OPTIONAL, domain.raw_u32());
         let root = if j < 3usize {
             call(b.ref, .object_get, [t, o, key].as_slice(), option)

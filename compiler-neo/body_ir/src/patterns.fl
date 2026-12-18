@@ -45,7 +45,8 @@ impl:pat_builder BodyIrBuilder<.A = A, .allocator = alloc> where A :- Allocator,
                 and write(.heap)
                 and system(),
     {
-        return error BodyErr.InvalidPattern while first.index() >= self.body.pat_count() or next.index() >= self.body.pat_count();
+        return error BodyErr.InvalidPattern while first.index() >= self.body.pat_count()
+            or next.index() >= self.body.pat_count();
         return error BodyErr.InvalidExpression while value.index() >= self.body.expr_count();
         let words = self.body.patterns.extra;
         let pair = room(words.len(), 2usize)!;
@@ -77,7 +78,11 @@ impl:pat_builder BodyIrBuilder<.A = A, .allocator = alloc> where A :- Allocator,
         self.pattern_list(RawPatOp.VARIANT, decl.raw_u32(), tag, fields, span)
     }
 
-    pub fn tuple_pattern(*self, fields: Slice<PatId>, .span: ItemRelSpan = ItemRelSpan.SYNTHETIC) -> !DecideAllocErr(alloc) !BodyErr PatId
+    pub fn tuple_pattern(
+        *self,
+        fields: Slice<PatId>,
+        .span: ItemRelSpan = ItemRelSpan.SYNTHETIC,
+    ) -> !DecideAllocErr(alloc) !BodyErr PatId
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
@@ -109,7 +114,11 @@ impl:pat_builder BodyIrBuilder<.A = A, .allocator = alloc> where A :- Allocator,
         self.pattern_list(RawPatOp.ANON_RECORD, fields.len().as(u32), null, fields, span)
     }
 
-    pub fn or_pattern(*self, choices: Slice<PatId>, .span: ItemRelSpan = ItemRelSpan.SYNTHETIC) -> !DecideAllocErr(alloc) !BodyErr PatId
+    pub fn or_pattern(
+        *self,
+        choices: Slice<PatId>,
+        .span: ItemRelSpan = ItemRelSpan.SYNTHETIC,
+    ) -> !DecideAllocErr(alloc) !BodyErr PatId
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
@@ -122,28 +131,41 @@ impl:pat_builder BodyIrBuilder<.A = A, .allocator = alloc> where A :- Allocator,
         self.pattern_list(RawPatOp.OR, choices.len().as(u32), null, choices, span)
     }
 
-    fn pattern_list(*self, op: RawPatOp, head: u32, tag: ?u32, fields: Slice<PatId>, span: ItemRelSpan) -> !DecideAllocErr(alloc) !BodyErr PatId {
+    fn pattern_list(
+        *self,
+        op: RawPatOp,
+        head: u32,
+        tag: ?u32,
+        fields: Slice<PatId>,
+        span: ItemRelSpan,
+    ) -> !DecideAllocErr(alloc) !BodyErr PatId {
         let words = self.body.patterns.extra;
         let record = op == RawPatOp.RECORD;
         let anonymous = op == RawPatOp.ANON_RECORD;
         let prefix = tag.is_some().select(2usize, record.select(1usize, 0usize));
-        let count = fields.len().saturating_add(anonymous.select(fields.len(), 0usize)).saturating_add(prefix);
+        let count =
+            fields.len().saturating_add(anonymous.select(fields.len(), 0usize)).saturating_add(prefix);
         let range = room(words.len(), count)!;
+
         for i in 0usize..fields.len() {
             return error BodyErr.InvalidPattern while fields[i].*.index() >= self.body.pat_count();
         }
+
         words.reserve(count)!;
         let id = self.push_pattern(op, pack2(head, range.start), .span = span)!;
         if tag is index? do {
             words.push(index)!;
         }
+
         if record or tag.is_some() {
             words.push(fields.len().as(u32))!;
         }
+
         for i in 0usize..fields.len() {
             if anonymous {
                 words.push(i.as(u32))!;
             }
+
             words.push(fields[i].*.raw_u32())!;
         }
         id

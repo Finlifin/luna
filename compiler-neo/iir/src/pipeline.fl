@@ -1,5 +1,5 @@
 {-
-    `luna_iir.pipeline` — IIR 7 项入口校验门禁、独立 IIR-to-IIR 优化管线、CGU 规划与后端无关 `CodegenBackend` 协议。
+    `luna_iir.pipeline` — IIR 校验、独立优化管线、CGU 规划与 `CodegenBackend` 协议。
 
     核心架构隔离（根除 Stage-0 将 8,246 行优化器嵌入 `llvm_emit.rs` 的债务）：
     - `opt_inline_effects` / `opt_bitvec` / `opt_scan` 全部作为独立可 dump、可单测的 IIR-to-IIR pass 运行，
@@ -155,7 +155,12 @@ pub trait CodegenBackend {
 
     fn backend_abi_id(*self) -> Digest128;
 
-    fn compile_cgu(*self, cgu: *CguUnit<>, pool: *SemanticPool<>, cfg: *CodegenConfig) -> !Self.as(CodegenBackend).Err Vec<u8>;
+    fn compile_cgu(
+        *self,
+        cgu: *CguUnit<>,
+        pool: *SemanticPool<>,
+        cfg: *CodegenConfig,
+    ) -> !Self.as(CodegenBackend).Err Vec<u8>;
 
     fn compile_cont_runtime(*self, cfg: *CodegenConfig) -> !Self.as(CodegenBackend).Err Vec<u8>;
 }

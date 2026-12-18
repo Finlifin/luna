@@ -33,7 +33,9 @@ where
                 .kw_inline => flags.is_inline = true,
                 .kw_async => flags.is_async = true,
                 .kw_quote => flags.is_quote = true,
-                .ident if self.text() == "open" and self.ahead(1usize) == TokenKind.kw_fn => flags.is_open = true,
+                .ident
+                    if self.text() == "open"
+                        and self.ahead(1usize) == TokenKind.kw_fn => flags.is_open = true,
                 _ => break,
             }
             self.bump();
@@ -49,7 +51,8 @@ where
             .kw_unsafe or .kw_spec or .kw_verified => offset + 1usize,
             _ => offset,
         }
-        self.ahead(start) == TokenKind.kw_fn and (self.ahead(start + 1usize) matches .punct_lparen or .punct_lt)
+        self.ahead(start) == TokenKind.kw_fn
+            and (self.ahead(start + 1usize) matches .punct_lparen or .punct_lt)
     }
 
     fn is_item(*self) -> bool {
@@ -65,6 +68,7 @@ where
                 or .kw_atomic
                 or .kw_async
                 or .kw_quote => look += 1usize,
+
                 .kw_typealias
                 or .kw_newtype
                 or .kw_test
@@ -87,10 +91,12 @@ where
                 or .kw_axiom
                 or .kw_define => return true,
                 .kw_fn => return not self.anonymous_signature(look),
+
                 .ident =>
                     return self.ahead(look + 1usize) == TokenKind.kw_fn
                         and self.at(self.pos.* + look).sym.is_some()
-                        and self.tree.token_text(luna_lex.TokenId.new((self.pos.* + look).as(u32)).unwrap()) == "open",
+                        and self.tree.token_text(luna_lex.TokenId.new((self.pos.* + look).as(u32)).unwrap())
+                            == "open",
                 _ => return false,
             }
         }
@@ -103,7 +109,9 @@ where
         let flags = self.modifiers();
         let op = self.peek();
         self.bump();
+
         let header = Header.new(vis, flags);
+
         op match {
             .kw_derive if self.eat(.kw_fn) => self.callable(cp, header, .item_deriver)!,
             .kw_derive or .kw_impl or .kw_extend => self.implementation(cp, header, op)!,
@@ -115,13 +123,26 @@ where
             .kw_enum => self.container(cp, header, .item_enum)!,
             .kw_trait => self.container(cp, header, .item_trait)!,
             .kw_mod => self.container(cp, header, .item_mod)!,
-            .kw_fn => self.callable(cp, header, template_head.select(AstTag.item_fn_template, AstTag.item_fn))!,
-            .kw_test => self.callable(cp, header, template_head.select(AstTag.item_test_template, AstTag.item_test))!,
+
+            .kw_fn =>
+                self.callable(cp, header, template_head.select(AstTag.item_fn_template, AstTag.item_fn))!,
+            .kw_test =>
+                self
+                    .callable(
+                        cp,
+                        header,
+                        template_head.select(AstTag.item_test_template, AstTag.item_test),
+                    )!,
             .kw_effect => self.callable(cp, header, .item_effect)!,
             .kw_case => self.callable(cp, header, .item_case)!,
             .kw_predicate => self.callable(cp, header, .item_predicate)!,
             .kw_axiom => self.callable(cp, header, .item_axiom)!,
-            .kw_typealias or .kw_newtype or .kw_const or .kw_static or .kw_assoc => self.binding_item(cp, header, op)!,
+
+            .kw_typealias
+            or .kw_newtype
+            or .kw_const
+            or .kw_static
+            or .kw_assoc => self.binding_item(cp, header, op)!,
             _ => self.invalid_node("expected a declaration")!,
         }
         self.leave();
@@ -137,12 +158,15 @@ where
             .kw_static => AstTag.item_static,
             _ => AstTag.item_const,
         }
+
         if self.eat(.punct_lt) {
             self.parameters(.punct_gt, false)!;
         }
+
         if self.eat(.punct_colon) {
             self.expr(0u8, .unrestricted)!;
         }
+
         var info = header;
         if self.eat(.punct_eq) {
             self.expr(0u8, .unrestricted)!;
@@ -150,9 +174,11 @@ where
         } else if op != TokenKind.kw_assoc and op != TokenKind.kw_static {
             self.complain("expected initializer")!;
         }
+
         if op == TokenKind.kw_assoc {
             self.clauses()!;
         }
+
         self.semi()!;
         self.finish(cp, tag, .name = key, .focus = focus, .header = info)
     }
@@ -168,14 +194,17 @@ where
                 tag = AstTag.item_nf_head;
                 self.parameters(.punct_gt, false)!;
             },
+
             testing or family == AstTag.item_deriver or self.peek() == TokenKind.kw_use => {},
             else => self.complain("expected a parameter list")!,
         }
+
         if family == AstTag.item_deriver {
             self.require(.kw_for)!;
             self.expr(0u8, .stop_before_outer_block)!;
             self.clauses()!;
             self.members(.item_deriver)!;
+
             return self.finish(cp, tag, .name = key, .focus = focus, .header = header);
         }
         if self.eat(.kw_use) {
@@ -184,12 +213,14 @@ where
         } else {
             self.result_and_clauses()!;
         }
+
         var info = header;
         when {
             self.peek() == TokenKind.punct_lbrace => {
                 self.block()!;
                 info.body = self.last_id();
             },
+
             self.eat(.punct_eq) => {
                 self.expr(0u8, .unrestricted)!;
                 info.body = self.last_id();
@@ -197,9 +228,15 @@ where
             },
             else => self.require(.punct_semi)!,
         }
+
         if info.body is body? do {
             let first = self.tree.first_token(body).unwrap().index();
-            let start = if first > 0usize and self.at(first - 1usize).kind == TokenKind.punct_eq { first - 1usize } else { first }
+            let start = if first > 0usize and self.at(first - 1usize).kind == TokenKind.punct_eq {
+                first - 1usize
+            } else {
+                first
+            }
+
             for idx in start..self.pos.* {
                 self.tree.atoms[idx].in_body.* = true;
             }
@@ -211,6 +248,7 @@ where
         if op == TokenKind.kw_impl and self.eat(.kw_use) {
             return self.import_item(cp, header, .item_impl_use);
         }
+
         let key = if self.eat(.punct_colon) { self.name()! } else { null }
         self.expr(0u8, .stop_before_outer_block)!;
         if op == TokenKind.kw_derive {
@@ -219,20 +257,24 @@ where
                 self.expr(0u8, .stop_before_outer_block)!;
             }
         }
+
         let has_trait = self.eat(.kw_for);
         if has_trait {
             self.expr(0u8, .stop_before_outer_block)!;
         }
+
         self.clauses()!;
         let tag = op match {
             .kw_derive => AstTag.item_derive,
             .kw_impl => has_trait.select(AstTag.item_impl_trait, AstTag.item_impl),
             _ => has_trait.select(AstTag.item_extend_trait, AstTag.item_extend),
         }
+
         if tag == AstTag.item_derive {
             if not has_trait {
                 self.complain("expected a derive target")!;
             }
+
             self.semi()!;
         } else {
             self.members(tag)!;

@@ -174,7 +174,9 @@ where
 
     fn intern(*self, text: str) -> !AllocErr SymId {
         self.strings.*.try_intern(text)! {
-            BaseErr.SymbolTableOverflow or BaseErr.InvalidUtf8Slice or BaseErr.BufferOverflow => return error AllocErr.OutOfMemory,
+            BaseErr.SymbolTableOverflow
+            or BaseErr.InvalidUtf8Slice
+            or BaseErr.BufferOverflow => return error AllocErr.OutOfMemory,
         }
     }
 
@@ -211,28 +213,44 @@ where
         var scope = module;
         var decl: ?DeclId = null;
         var generic = inherited;
+
         if item_kind(tag, ast.body(node).is_some()).is_some() {
             decl = self.resolved.*.tree.decl_for_item(file, ast.first_token(node).unwrap());
             if decl.is_none() {
                 self.complain(node, "declaration absent from the resolved source snapshot")!;
             }
+
             if tag == AstTag.item_mod {
                 scope = self.inner_module(node, module);
             }
         }
+
         if view is plan? do {
             self.check_view(plan, node)!;
         }
+
         if tag == AstTag.expr_take_view and view.is_none() {
             self.complain(node, "unknown take view")!;
         }
-        if tag matches .item_struct or .item_union or .item_enum or .item_newtype or .item_impl or .item_impl_trait or .item_trait {
+
+        if
+            tag
+                matches .item_struct
+                or .item_union
+                or .item_enum
+                or .item_newtype
+                or .item_impl
+                or .item_impl_trait
+                or .item_trait
+        {
             self.bind_storage(node)!;
         }
+
         if decl.is_some() or tag == AstTag.expr_lambda or tag == AstTag.expr_ty_fn {
             let polymorphic = self.bind_parameters(node)!;
             generic = generic or polymorphic;
         }
+
         self
             .stack
             .try_push(

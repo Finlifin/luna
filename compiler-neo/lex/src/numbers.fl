@@ -53,6 +53,7 @@ impl:numeric_scan Cursor {
                 _ => {},
             }
         }
+
         self.digits(10u32)!;
         var kind = TokenKind.lit_int_dec;
         if self.here() == '.' and self.following().is_some_and(|c| c.is_ascii_digit()) {
@@ -60,13 +61,16 @@ impl:numeric_scan Cursor {
             self.digits(10u32)!;
             kind = .lit_real;
         }
+
         return kind while not (self.here() matches 'e'? or 'E'?);
         let ch? = self.following() else { return kind; }
         return kind while not ch.is_ascii_digit() and ch != '+' and ch != '-' and ch != '_';
         self.advance();
+
         if ch == '+' or ch == '-' {
             self.advance();
         }
+
         self.digits(10u32)!;
         return error LexicalErr.MissingDecimalPoint while kind == TokenKind.lit_int_dec;
         .lit_real_sci

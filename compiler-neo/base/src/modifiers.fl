@@ -185,6 +185,7 @@ impl OpPostfix {
     }
 
     pub pure fn is_empty(self) -> bool = self.len == 0u8;
+
     pub pure fn len_usize(self) -> usize = self.len.as(usize);
 
     pub fn byte_at(self, idx: usize) -> ?u8 {

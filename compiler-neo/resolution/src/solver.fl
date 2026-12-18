@@ -129,7 +129,13 @@ where
     PA :- Allocator,
     quote pa: lift *PA,
 {
-    var search = Search<OA, oa, IA, ia, PA, pa> { unit: fcu, world: overlay, inf: inf, ptc: ptc, fuel: fuel }
+    var search = Search<
+        OA,
+        oa,
+        IA,
+        ia,
+        PA,
+        pa> { unit: fcu, world: overlay, inf: inf, ptc: ptc, fuel: fuel }
 
     let query = Query { subject: subject, trait_decl: trait_decl, args: trait_args, phase: phase }
     search.select(query, builder, delivery)
@@ -157,7 +163,13 @@ where
     PA :- Allocator,
     quote pa: lift *PA,
 {
-    var search = Search<OA, oa, IA, ia, PA, pa> { unit: fcu, world: overlay, inf: inf, ptc: ptc, fuel: fuel }
+    var search = Search<
+        OA,
+        oa,
+        IA,
+        ia,
+        PA,
+        pa> { unit: fcu, world: overlay, inf: inf, ptc: ptc, fuel: fuel }
 
     return .budget_exceeded while fuel == 0u32;
     let ty = inf.try_freeze_to_type_ref(fcu.pool, subject, u32.MAX)! {
@@ -198,9 +210,27 @@ where
     quote pa: lift *PA,
 {
     return .rejected while not entry.inherent or not entry.args.is_empty();
-    var searcher = Search<OA, oa, IA, ia, PA, pa> { unit: fcu, world: world, inf: inf, ptc: ptc, fuel: fuel }
-    let candidate = overlay.Candidate { entry: entry, kind: .frozen_impl(entry.impl_decl), env: luna_pool.RuntimeEnvId.EMPTY, layer: 0u8 }
-    let q = Query { subject: subject, trait_decl: entry.impl_decl, args: Slice<TypeRef>.empty(), phase: phase }
+    var searcher = Search<
+        OA,
+        oa,
+        IA,
+        ia,
+        PA,
+        pa> { unit: fcu, world: world, inf: inf, ptc: ptc, fuel: fuel }
+    let candidate = overlay.Candidate {
+        entry: entry,
+        kind: .frozen_impl(entry.impl_decl),
+        env: luna_pool.RuntimeEnvId.EMPTY,
+        layer: 0u8,
+    }
+
+    let q = Query {
+        subject: subject,
+        trait_decl: entry.impl_decl,
+        args: Slice<TypeRef>.empty(),
+        phase: phase,
+    }
+
     var rank = search.Ranking { inputs: Vec<TypeRef>.new() }
     searcher.ref.observe(q, candidate, rank.ref, 0u32)! {
         .InvalidImage(e) => return .failed(.invalid_image(e)),
@@ -211,6 +241,7 @@ where
     -- The phase of an inherent member follows its own declaration.
     -- Only the constraints on the enclosing head are checked here.
     return .applicable(rank.inputs) while rank.best.is_some();
+
     let failure = rank.finish(q).outcome;
     return .rejected while failure matches .no_matching_impl;
     InherentMatch.failed(failure)
@@ -225,7 +256,11 @@ pub enum MemberInstances {
     failed(SelectOutcome),
 }
 
-fn probe_instance(probe: *Search<OA, oa, IA, ia, PA, pa>, subject: TypeRef, candidate: overlay.Candidate) -> !search.TrialErr Vec<TypeRef>
+fn probe_instance(
+    probe: *Search<OA, oa, IA, ia, PA, pa>,
+    subject: TypeRef,
+    candidate: overlay.Candidate,
+) -> !search.TrialErr Vec<TypeRef>
 where
     OA :- Allocator,
     quote oa: lift *OA,
@@ -242,7 +277,11 @@ where
     attempt
 }
 
-fn instance_arguments(probe: *Search<OA, oa, IA, ia, PA, pa>, subject: TypeRef, candidate: overlay.Candidate) -> !search.TrialErr Vec<TypeRef>
+fn instance_arguments(
+    probe: *Search<OA, oa, IA, ia, PA, pa>,
+    subject: TypeRef,
+    candidate: overlay.Candidate,
+) -> !search.TrialErr Vec<TypeRef>
 where
     OA :- Allocator,
     quote oa: lift *OA,
@@ -254,11 +293,14 @@ where
     let entry = candidate.entry;
     let source = TypeRef.with_env(entry.subject, candidate.env);
     var arguments = Vec<TypeRef>.new();
+
     if candidate.assumed is range? do {
         probe.equivalent(source, subject)!;
         let storage = probe.world.*.arguments.as_slice();
-        let supplied = storage.slice(range.start_usize(), range.end_usize()).ok_or(search.TrialErr.Rejected)!;
+        let supplied =
+            storage.slice(range.start_usize(), range.end_usize()).ok_or(search.TrialErr.Rejected)!;
         arguments.extend_from_slice(supplied);
+
         return arguments;
     }
 
@@ -266,16 +308,22 @@ where
     probe.visit(slots.ref, source, subject, 0u32, 0u32)!;
     let shape = probe.precision(entry)!;
     return error search.TrialErr.Budget while shape.slots > probe.fuel.*;
+
     var inputs = Vec<TypeRef>.new();
     for i in 0usize..shape.slots.as(usize) {
-        let meta? = slots.get(i).unwrap_or(null) else { return error search.TrialErr.Pending(.candidate_set(entry.impl_decl.raw_u32()), 0u64); }
+        let meta? = slots.get(i).unwrap_or(null) else {
+            return error search.TrialErr.Pending(.candidate_set(entry.impl_decl.raw_u32()), 0u64);
+        }
+
         inputs.push(probe.bound_value(meta)!);
     }
     let fc = probe.unit.*;
+
     for i in entry.args.start_usize()..entry.args.end_usize() {
         let formal = fc.impl_term(entry.lane, i)! {
             err => return error search.TrialErr.InvalidImage(err),
         }
+
         arguments.push(fc.pool.subst_term(formal, inputs.as_slice()));
     }
     arguments
@@ -318,7 +366,13 @@ where
             .Allocation => return .failed(.allocation_failed),
             .InvalidImage(err) => return .failed(.invalid_image(err)),
             .Failed(outcome) => return .failed(outcome),
-            .Pending(wait, seen) => return .failed(.blocked { wait_key: wait, observed_gen: seen, higher_precision_pending: true }),
+            .Pending(
+                wait,
+                seen,
+            ) =>
+                return .failed(
+                    .blocked { wait_key: wait, observed_gen: seen, higher_precision_pending: true },
+                ),
         }
         instances.push(arguments);
     }

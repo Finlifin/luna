@@ -9,7 +9,17 @@ use calls.Call;
 use cfg.{Cfg, build_cfg}
 use dataflow.Worklist;
 use luna_base.{DeclId, SymId}
-use luna_body_ir.{BodyExprView, BodyIr, BodyIrBuilder, BodyOperand, ExprId, LocalIdx, LocalMeta, RawOp, pack2}
+use luna_body_ir.{
+    BodyExprView,
+    BodyIr,
+    BodyIrBuilder,
+    BodyOperand,
+    ExprId,
+    LocalIdx,
+    LocalMeta,
+    RawOp,
+    pack2,
+}
 use luna_pool.{RawTermTag, SemanticPool, TermId, TypeRef}
 use passes.VerifyErr;
 use places.Place;
@@ -85,7 +95,11 @@ fn text_type(pool: *SemanticPool<>, core: TermId) -> bool {
             t = TermId.from_raw(pool.data_of(t)).unwrap();
             continue;
         }
-        if tag == RawTermTag.ERROR_QUALIFIED or tag == RawTermTag.EFFECT_QUALIFIED or tag == RawTermTag.REACHABILITY_QUALIFIED {
+        if
+            tag == RawTermTag.ERROR_QUALIFIED
+                or tag == RawTermTag.EFFECT_QUALIFIED
+                or tag == RawTermTag.REACHABILITY_QUALIFIED
+        {
             t = TermId.from_raw(pool.extra_word(t, 0usize).unwrap()).unwrap();
             continue;
         }
@@ -115,34 +129,60 @@ impl Trace {
         }
     }
 
-    fn local(*self, body: *BodyIr<>, graph: *Cfg, at: ExprId, local: LocalIdx, derived: bool) -> !VerifyErr void {
+    fn local(
+        *self,
+        body: *BodyIr<>,
+        graph: *Cfg,
+        at: ExprId,
+        local: LocalIdx,
+        derived: bool,
+    ) -> !VerifyErr void {
         self.stamp.* += 1usize;
         self.marks[at.index()].* = self.stamp.*;
         let _ = self.slots.schedule(at.index()).unwrap();
+
         while self.slots.pop() is i? do {
             let id = ExprId.new(i.as(u32)).unwrap();
             let v = BodyExprView<.body = body> { id: id }
+
             if v is .local_write(write) do {
                 write match {
-                    .bind { local: target, value } or .assign { local: target, value } if target == local => {
+                    .bind { local: target, value } or .assign { local: target, value }
+                        if target == local => {
                         self.schedule(value, derived);
                         continue;
                     },
-                    .place { local: target, fields: _, value } if target == local => self.schedule(value, true),
+
+                    .place { local: target, fields: _, value }
+                        if target == local => self.schedule(value, true),
                     _ => {},
                 }
             }
+
             if id == graph.entry.* {
                 let source = Place.local(body, local)!;
                 if source.root == .param or source.root == .env_param {
-                    self.out.record(if derived { Source.derived } else { Source.parameter }, source.ordinal, true);
+                    self
+                        .out
+                        .record(
+                            if derived { Source.derived } else { Source.parameter },
+                            source.ordinal,
+                            true,
+                        );
                 }
             }
+
             self.predecessors(id);
         }
     }
 
-    fn invoke(*self, pool: *SemanticPool<>, body: *BodyIr<>, id: ExprId, callee: ExprId) -> !VerifyErr void {
+    fn invoke(
+        *self,
+        pool: *SemanticPool<>,
+        body: *BodyIr<>,
+        id: ExprId,
+        callee: ExprId,
+    ) -> !VerifyErr void {
         let sig = Signature.decode(pool, body.ty_of(callee).unwrap().core)!;
         let site = Call.read(body, id)!.ok_or(VerifyErr.CfgMalformed)!;
         if sig.returns.is_empty() {
@@ -157,18 +197,30 @@ impl Trace {
         }
     }
 
-    fn trace(*self, pool: *SemanticPool<>, body: *BodyIr<>, graph: *Cfg, id: ExprId, derived: bool) -> !VerifyErr void {
+    fn trace(
+        *self,
+        pool: *SemanticPool<>,
+        body: *BodyIr<>,
+        graph: *Cfg,
+        id: ExprId,
+        derived: bool,
+    ) -> !VerifyErr void {
         let v = BodyExprView<.body = body> { id: id }
         v match {
-            .constant(.text(_)) or .memory(.constant { ... }) or .memory(.address(_)) => self.out.record(.literal, 0u32, true),
-            .constant(.term(term)) if pool.tag_of(term) == RawTermTag.VAL_STR => self.out.record(.literal, 0u32, true),
+            .constant(.text(_))
+            or .memory(.constant { ... })
+            or .memory(.address(_)) => self.out.record(.literal, 0u32, true),
+            .constant(.term(term))
+                if pool.tag_of(term) == RawTermTag.VAL_STR => self.out.record(.literal, 0u32, true),
             .local_read(slot) => self.local(body, graph, id, slot, derived)!,
             .closure(c) => {
                 let words = body.extra_slice();
                 var pos = c.captures.start_usize();
+
                 while pos < c.captures.end_usize() {
                     let slot = LocalIdx.new(words[pos].*).ok_or(VerifyErr.CfgMalformed)!;
                     let ty = body.locals_slice()[slot.index()].ty.*;
+
                     if text_type(pool, ty.core) {
                         if ExprId.new(words[pos + 3usize].*) is value? do {
                             self.schedule(value, derived);
@@ -176,9 +228,11 @@ impl Trace {
                             self.local(body, graph, id, slot, derived)!;
                         }
                     }
+
                     pos += 4usize;
                 }
             },
+
             .control_flow(.block { result: x?, ... })
             or .control_flow(.scope { child: x, ... })
             or .constant(.present(x))
@@ -187,19 +241,23 @@ impl Trace {
             or .residual(x) => self.schedule(x, derived),
             .control_flow(.branch { yes, no, ... }) => {
                 self.schedule(yes, derived);
+
                 if no is n? do {
                     self.schedule(n, derived);
                 }
             },
+
             .control_flow(.select_arm { plan, ... }) => {
                 let range = body.plan_of(plan).ok_or(VerifyErr.CfgMalformed)!.arms;
                 for i in range.start_usize()..range.end_usize() {
                     let arm = body.arms_slice()[i].*;
+
                     if arm.reachable {
                         self.schedule(arm.body, derived);
                     }
                 }
             },
+
             .aggregate(.field { value: x, ... })
             or .aggregate(.named { value: x, ... })
             or .memory(.index { value: x, ... })
@@ -208,6 +266,7 @@ impl Trace {
             or .arithmetic(.convert { value: x, ... }) => self.schedule(x, true),
             .memory(.unary { op, value }) => {
                 let inner = BodyExprView<.body = body> { id: value }
+
                 if op == RawOp.ADDRESS_OF {
                     if inner is .memory(.unary { op: load, value: ptr }) do {
                         if load == RawOp.READ_PTR {
@@ -215,6 +274,7 @@ impl Trace {
                             return;
                         }
                     }
+
                     return error VerifyErr.InvalidTextRegion(id);
                 }
                 if inner is .memory(.unary { op: address, value: x }) do {
@@ -223,11 +283,14 @@ impl Trace {
                         return;
                     }
                 }
+
                 self.schedule(value, true);
             },
-            .call(.simple { callee, ... }) or .call(.general { callee, ... }) => self.invoke(pool, body, id, callee)!,
+            .call(.simple { callee, ... })
+            or .call(.general { callee, ... }) => self.invoke(pool, body, id, callee)!,
             .aggregate(.sequence { ... }) if derived => return error VerifyErr.InvalidTextRegion(id),
-            .aggregate(.record { ... }) or .aggregate(.object { ... }) if derived => return error VerifyErr.InvalidTextRegion(id),
+            .aggregate(.record { ... }) or .aggregate(.object { ... })
+                if derived => return error VerifyErr.InvalidTextRegion(id),
             _ => {},
         }
     }
@@ -238,15 +301,18 @@ pub fn verify_text_regions(pool: *SemanticPool<>, body: *BodyIr<>, graph: *Cfg) 
     return TextFlow {} while not flags.mentions_str;
     let n = body.expr_count();
     var state = Trace { pending: Worklist<>.new(2usize * n), slots: Worklist<>.new(n) }
+
     for i in 0usize..n {
         state.heads.push(null);
         state.seen.push(false);
         state.seen.push(false);
         state.marks.push(0usize);
     }
+
     for i in 0usize..n {
         let id = ExprId.new(i.as(u32)).unwrap();
         continue while not graph.reachable_including_closures(id);
+
         let list = graph.outgoing(id);
         for j in 0usize..list.len() {
             let k = list[j].to.*.index();
@@ -261,9 +327,11 @@ pub fn verify_text_regions(pool: *SemanticPool<>, body: *BodyIr<>, graph: *Cfg) 
     for group in 0usize..2usize {
         let main = group == 1usize;
         continue while not main and graph.regions.len() == 1usize;
+
         for i in 0usize..n {
             let id = ExprId.new(i.as(u32)).unwrap();
             continue while not graph.reachable_including_closures(id) or main != graph.reachable(id);
+
             let v = BodyExprView<.body = body> { id: id }
             v match {
                 .constant(.text(_)) => state.out.record(.literal, 0u32, false),
@@ -272,20 +340,25 @@ pub fn verify_text_regions(pool: *SemanticPool<>, body: *BodyIr<>, graph: *Cfg) 
                         state.schedule(value, false);
                     }
                 },
+
                 _ => {},
             }
         }
+
         for i in 0usize..graph.regions.len() {
             continue while main != (i == 0usize);
             let id = graph.regions[i].root.*;
+
             if graph.reachable_including_closures(id) and text_type(pool, body.ty_of(id).unwrap().core) {
                 state.schedule(id, false);
             }
         }
+
         while state.pending.pop() is key? do {
             let id = ExprId.new((key / 2usize).as(u32)).unwrap();
             state.trace(pool, body, graph, id, key % 2usize == 1usize)!;
         }
+
         if not main {
             state.out = TextFlow {}
         }
@@ -297,9 +370,26 @@ test text_regions_follow_reaching_definitions_and_overwrite {
     var b = BodyIrBuilder<>.new(DeclId.new(1u32).unwrap());
     let ty = TypeRef.pure_core(TermId.TY_STR);
     let input =
-        b.push_local(LocalMeta { name: SymId.EMPTY, ty: ty, is_mutable: true, is_comptime: false, is_param: true, is_env_param: false }).unwrap();
+        b
+            .push_local(
+                LocalMeta {
+                    name: SymId.EMPTY,
+                    ty: ty,
+                    is_mutable: true,
+                    is_comptime: false,
+                    is_param: true,
+                    is_env_param: false,
+                },
+            )
+            .unwrap();
     let value = b.push_expr(RawOp.LIT_STR, 1u64, ty);
-    let set = b.push_expr(RawOp.ASSIGN_LOCAL, pack2(input.raw_u32(), value.raw_u32()), TypeRef.pure_core(TermId.TY_VOID));
+    let set =
+        b
+            .push_expr(
+                RawOp.ASSIGN_LOCAL,
+                pack2(input.raw_u32(), value.raw_u32()),
+                TypeRef.pure_core(TermId.TY_VOID),
+            );
     let read = b.local_read(input).unwrap();
     let statements = [set];
     let root = b.block(statements.as_slice(), read, ty).unwrap();
@@ -320,11 +410,21 @@ test text_regions_distinguish_parameter_and_local_owner {
         var b = BodyIrBuilder<>.new(DeclId.new(1u32).unwrap());
         let local =
             b
-                .push_local(LocalMeta { name: SymId.EMPTY, ty: ty, is_mutable: false, is_comptime: false, is_param: true, is_env_param: false })
+                .push_local(
+                    LocalMeta {
+                        name: SymId.EMPTY,
+                        ty: ty,
+                        is_mutable: false,
+                        is_comptime: false,
+                        is_param: true,
+                        is_env_param: false,
+                    },
+                )
                 .unwrap();
         let read = b.local_read(local).unwrap();
         let mut_root = if i == 2usize {
-            let ptr = b.push_expr(RawOp.ADDRESS_OF, read.raw_u32().as(u64), TypeRef.pure_core(TermId.TY_PTR_U8));
+            let ptr =
+                b.push_expr(RawOp.ADDRESS_OF, read.raw_u32().as(u64), TypeRef.pure_core(TermId.TY_PTR_U8));
             b.push_expr(RawOp.TAKE_VIEW, ptr.raw_u32().as(u64), ty)
         } else {
             read
@@ -332,7 +432,12 @@ test text_regions_distinguish_parameter_and_local_owner {
         let body = b.finish(mut_root).unwrap();
         let graph = build_cfg(body.ref).unwrap();
         if i == 2usize {
-            std.panic.assert(verify_text_regions(pool.ref, body.ref, graph.ref) matches error VerifyErr.InvalidTextRegion(_));
+            std
+                .panic
+                .assert(
+                    verify_text_regions(pool.ref, body.ref, graph.ref)
+                        matches error VerifyErr.InvalidTextRegion(_),
+                );
             continue;
         }
         let out = verify_text_regions(pool.ref, body.ref, graph.ref).unwrap();
@@ -354,16 +459,27 @@ test escaping_closure_retains_text_origin_but_not_its_body_literals {
         var b = BodyIrBuilder<>.new(DeclId.new(1u32).unwrap());
         let slot =
             b
-                .push_local(LocalMeta { name: SymId.EMPTY, ty: ty, is_mutable: false, is_comptime: false, is_param: true, is_env_param: false })
+                .push_local(
+                    LocalMeta {
+                        name: SymId.EMPTY,
+                        ty: ty,
+                        is_mutable: false,
+                        is_comptime: false,
+                        is_param: true,
+                        is_env_param: false,
+                    },
+                )
                 .unwrap();
         let literal = b.push_expr(RawOp.LIT_STR, 1u64, ty);
         let read = b.push_expr(RawOp.CAPTURE_READ, 0u64, ty);
-        let borrowed = b.push_expr(RawOp.ADDRESS_OF, read.raw_u32().as(u64), TypeRef.pure_core(TermId.TY_PTR_U8));
+        let borrowed =
+            b.push_expr(RawOp.ADDRESS_OF, read.raw_u32().as(u64), TypeRef.pure_core(TermId.TY_PTR_U8));
         let inner = b.push_expr(RawOp.TAKE_VIEW, borrowed.raw_u32().as(u64), ty);
         let body_result = if k == 1usize { inner } else { read }
         let value = b.block([literal].as_slice(), body_result, ty).unwrap();
         let input = b.local_read(slot).unwrap();
-        let base = b.push_expr(RawOp.ADDRESS_OF, input.raw_u32().as(u64), TypeRef.pure_core(TermId.TY_PTR_U8));
+        let base =
+            b.push_expr(RawOp.ADDRESS_OF, input.raw_u32().as(u64), TypeRef.pure_core(TermId.TY_PTR_U8));
         let outer = b.push_expr(RawOp.TAKE_VIEW, base.raw_u32().as(u64), ty);
         let init = if k == 2usize { BodyOperand.expr(outer) } else { BodyOperand.absent }
         let packet = [BodyOperand.word(0u32), .word(1u32), .local(slot), .ty(ty), init];
@@ -378,7 +494,9 @@ test escaping_closure_retains_text_origin_but_not_its_body_literals {
             continue;
         }
         let good = outcome match {
-            error VerifyErr.InvalidTextRegion(at) => (k == 1usize and at == borrowed) or (k == 2usize and at == base),
+            error VerifyErr.InvalidTextRegion(
+                at,
+            ) => (k == 1usize and at == borrowed) or (k == 2usize and at == base),
             _ => false,
         }
         std.panic.assert(good);

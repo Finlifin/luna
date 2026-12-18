@@ -55,26 +55,31 @@ impl FormatSettings<.A = A, .allocator = alloc> where A :- Allocator, quote allo
 
     fn read(source: str) -> ![AllocErr, FormatErr] Self {
         var parsed = decode(source)!;
-        var settings = Self { style: parsed.style, ignore: Vec<IgnoreRule<A, alloc>, .A = A, .allocator = alloc>.new() }
+        var settings = Self {
+            style: parsed.style,
+            ignore: Vec<IgnoreRule<A, alloc>, .A = A, .allocator = alloc>.new(),
+        }
+
         for i in 0usize..parsed.patterns.len() {
             let pattern = parsed.patterns.get_ref(i).unwrap().as_str().trim();
             let relative = pattern.strip_prefix("./").unwrap_or(pattern);
             continue while relative.is_empty();
+
             let glob = relative.strip_suffix("/").unwrap_or(relative);
             let compiled = Glob<.A = A, .allocator = alloc>.compile_raw(glob)! {
                 AllocErr.OutOfMemory => return error AllocErr.OutOfMemory,
                 AllocErr.InvalidLayout => return error AllocErr.InvalidLayout,
                 _ => return error FormatErr.ConfigInvalid,
             }
+
             settings
                 .ignore
                 .try_push(
-                    IgnoreRule<
-                        A,
-                        alloc> {
+                    IgnoreRule<A, alloc> {
                         pattern: compiled,
                         component: not relative.contains("/"),
-                        directory: relative.ends_with("/") or not (glob.contains("*") or glob.contains("?")),
+                        directory: relative.ends_with("/")
+                            or not (glob.contains("*") or glob.contains("?")),
                     },
                 )!;
         }
@@ -99,7 +104,10 @@ struct Parsed {
     patterns: Vec<String<>>,
 }
 
-fn scan(strings: *StringPool<>, errors: *bool) -> !LexErr TokenStream<map, file> where quote map: *SourceMap, quote file: FileId {
+fn scan(
+    strings: *StringPool<>,
+    errors: *bool,
+) -> !LexErr TokenStream<map, file> where quote map: *SourceMap, quote file: FileId {
     tokenize_file<map, file>(strings)# {
         emit_diag(d) => {
             errors.* = errors.* or d.severity == .error_sev;
@@ -124,24 +132,30 @@ fn decode(source: str) -> !FormatErr Parsed {
     let file = map.add("flurryfmt.fl", source)! {
         _ => return error FormatErr.ConfigInvalid,
     }
+
     var pool = StringPool<>.new();
     var failed = false;
     var tokens = scan<map.ref, file>(pool.ref, failed.ref)! {
         _ => return error FormatErr.ConfigInvalid,
     }
+
     var tree = parse(tokens.ref, pool.ref, failed.ref);
     return error FormatErr.ConfigInvalid while failed;
     var parsed = Parsed { style: FormatConfig.default_config(), patterns: Vec<String<>>.new() }
     let items = tree.top_levels();
+
     for i in 0usize..items.len() {
         let item = items[i].*.node;
-        return error FormatErr.ConfigInvalid while tree.tag(item) != AstTag.aux_configuration or tree.child_count(item) != 1usize;
+        return error FormatErr.ConfigInvalid while tree.tag(item) != AstTag.aux_configuration
+            or tree.child_count(item) != 1usize;
         let key = pool.get(tree.symbol(item).unwrap()).unwrap();
         let value = tree.child(item, 0usize).unwrap();
+
         if key == "ignore" {
             parsed.patterns = read_patterns(tree.ref, value)!;
             continue;
         }
+
         let first = tree.first_token(value).unwrap();
         let last = tree.last_token(value).unwrap();
         let start = tokens.span(first).unwrap().start_offset();
@@ -152,13 +166,17 @@ fn decode(source: str) -> !FormatErr Parsed {
     parsed
 }
 
-fn read_patterns(tree: *AstTree<map, file>, list: AstId) -> !FormatErr Vec<String<>> where quote map: *SourceMap, quote file: FileId {
+fn read_patterns(
+    tree: *AstTree<map, file>,
+    list: AstId,
+) -> !FormatErr Vec<String<>> where quote map: *SourceMap, quote file: FileId {
     return error FormatErr.ConfigInvalid while tree.tag(list) != AstTag.expr_list;
     var patterns = Vec<String<>>.new();
     for i in 0usize..tree.child_count(list) {
         let node = tree.child(list, i).unwrap();
         let tok = tree.first_token(node).unwrap();
-        return error FormatErr.ConfigInvalid while tree.token_kind(tok) != TokenKind.lit_str_plain or tree.last_token(node) != tok;
+        return error FormatErr.ConfigInvalid while tree.token_kind(tok) != TokenKind.lit_str_plain
+            or tree.last_token(node) != tok;
         let text = decode_string_literal(tree.token_text(tok).unwrap())! {
             _ => return error FormatErr.ConfigInvalid,
         }
@@ -169,7 +187,10 @@ fn read_patterns(tree: *AstTree<map, file>, list: AstId) -> !FormatErr Vec<Strin
 
 test file_settings_and_ignore_rules {
     let config = FormatSettings<>
-        .parse("-- defaults\n.max_width 150, .use_small_heuristics .max, .ignore [\"*.gen.fl\", \"build/tmp/\", \"deps/**/mod.fl\"],")! {
+        .parse(
+            "-- defaults\n.max_width 150, .use_small_heuristics .max, .ignore [\"*.gen.fl\", "
+            "\"build/tmp/\", \"deps/**/mod.fl\"],",
+        )! {
         _ => std.panic.panic("valid config"),
     }
     std.panic.assert_eq(config.style.max_width, 150u32);

@@ -34,7 +34,11 @@ impl:epoch_queries Fcu<.A = A, .allocator = a> where A :- Allocator, quote a: li
     pub fn emit_diagnostic(*self, code: DiagCode, span: DiagSpan, message: str)
     where
         outcomes
-            modify(self) and read(message, .heap, .external) and write(.heap, .external) and kill(self.diags.buffer(), .heap, .external) and system(),
+            modify(self)
+                and read(message, .heap, .external)
+                and write(.heap, .external)
+                and kill(self.diags.buffer(), .heap, .external)
+                and system(),
     {
         let diag = CompilerDiag<>.new(code, .error_sev, span, message);
         self.report(diag);
@@ -56,7 +60,12 @@ impl:epoch_queries Fcu<.A = A, .allocator = a> where A :- Allocator, quote a: li
 
     pub fn take_diagnostics(*self) -> DiagnosticBatch
     where
-        outcomes modify(self) and read(.heap, .external) and write(.heap, .external) and kill(self.diags.buffer(), .heap, .external) and system(),
+        outcomes
+            modify(self)
+                and read(.heap, .external)
+                and write(.heap, .external)
+                and kill(self.diags.buffer(), .heap, .external)
+                and system(),
     {
         let guard = self.diag_lock.lock();
         var result = self.wait_graph.diagnostics();
@@ -108,14 +117,25 @@ impl:queries PerThread<fcu> where quote fcu: *Fcu {
 
     pub fn observe(*self, input: Observation)
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.observed.buffer(), .heap) and system(),
+        outcomes
+            modify(self)
+                and read(.heap)
+                and write(.heap)
+                and kill(self.observed.buffer(), .heap)
+                and system(),
     {
         if self.active_unit.* matches _? {
             self.observed.push(input);
         }
     }
 
-    fn finish(*self, unit: AnalUnit, mark: usize, guard: InFlightGuard<fcu>, answer: !QueryErr UnitResult) -> !QueryErr UnitResult {
+    fn finish(
+        *self,
+        unit: AnalUnit,
+        mark: usize,
+        guard: InFlightGuard<fcu>,
+        answer: !QueryErr UnitResult,
+    ) -> !QueryErr UnitResult {
         let _ = self.stack.pop();
         self.active_unit.* = self.stack.get(self.stack.len().wrapping_sub(1usize));
         answer match {
@@ -125,20 +145,25 @@ impl:queries PerThread<fcu> where quote fcu: *Fcu {
                 if fcu.units.status(unit) != .in_progress {
                     let _ = guard.publish_failed();
                     self.observed.truncate(mark);
+
                     return error QueryErr.Cycle;
                 }
                 let all = self.observed.as_slice();
                 let inputs = all.subslice_from(mark).unwrap();
+
                 if not fcu.deps.publish(unit, inputs, value.digest) {
                     let _ = guard.publish_failed();
                     self.observed.truncate(mark);
+
                     return error QueryErr.Failed;
                 }
                 self.observed.truncate(mark);
+
                 let ok = guard.publish_done(value.handle, .digest = value.digest);
                 return error QueryErr.Cycle while not ok;
                 value
             },
+
             error e => {
                 self.observed.truncate(mark);
                 let _ = e match {
@@ -146,6 +171,7 @@ impl:queries PerThread<fcu> where quote fcu: *Fcu {
                     .Poisoned => guard.poison(),
                     _ => guard.transitive_fail(),
                 }
+
                 error e
             },
         }
@@ -168,28 +194,52 @@ impl:queries PerThread<fcu> where quote fcu: *Fcu {
                     let mark = self.observed.len();
                     self.stack.push(unit);
                     self.active_unit.* = unit;
+
                     let result = compute(self, unit);
                     return self.finish(unit, mark, guard, result);
                 },
+
                 .done if fcu.deps.maybe_dirty(unit) => {
                     let _ = slot.reset_if(observed);
                 },
+
                 .in_progress if claim_only => return error QueryErr.Busy,
                 .in_progress => {
-                    if (fcu.wait_graph.wait(fcu.units, self.tid.*, self.stack.as_slice(), unit, slot, observed, fcu.scheduler)!) {
+                    if
+                        (fcu
+                            .wait_graph
+                            .wait(
+                                fcu.units,
+                                self.tid.*,
+                                self.stack.as_slice(),
+                                unit,
+                                slot,
+                                observed,
+                                fcu.scheduler,
+                            )!)
+                    {
                         let _ = self.run_ready();
                     }
                 },
+
                 _ => return slot.result(observed),
             }
         }
     }
 
-    pub fn ensure_unit(*self, unit: AnalUnit, compute: %c fn(*PerThread<fcu>, AnalUnit) -> !QueryErr UnitResult) -> !QueryErr UnitResult
+    pub fn ensure_unit(
+        *self,
+        unit: AnalUnit,
+        compute: %c fn(*PerThread<fcu>, AnalUnit) -> !QueryErr UnitResult,
+    ) -> !QueryErr UnitResult
     where
         c: Type.vars.Closure,
         outcomes
-            modify(self, compute'cell) and read(.heap, .external) and write(.heap, .external) and kill(self.scratch(), .heap, .external) and system(),
+            modify(self, compute'cell)
+                and read(.heap, .external)
+                and write(.heap, .external)
+                and kill(self.scratch(), .heap, .external)
+                and system(),
     {
         let result = self.dispatch(unit, compute)! {
             .Failed if self.active_unit.* matches _? => return error QueryErr.TransitiveFail,
@@ -202,32 +252,55 @@ impl:queries PerThread<fcu> where quote fcu: *Fcu {
     fn provide(*self, unit: AnalUnit) -> !QueryErr UnitResult {
         let decl? = DeclId.new(unit.id) else { return error QueryErr.InvalidUnit; }
         if fcu.decls.source(decl) is src? do {
-            let hash = if unit.kind == AnalUnitKind.decl_sig.code() { src.owner.header_hash } else { src.owner.body_hash }
+            let hash = if unit.kind == AnalUnitKind.decl_sig.code() {
+                src.owner.header_hash
+            } else {
+                src.owner.body_hash
+            }
+
             self
                 .observe(
-                    Observation.new(if unit.kind == AnalUnitKind.decl_sig.code() { .src_header_hash } else { .src_body_hash }, unit.id.as(u64), hash),
+                    Observation
+                        .new(
+                            if unit.kind == AnalUnitKind.decl_sig.code() {
+                                .src_header_hash
+                            } else {
+                                .src_body_hash
+                            },
+                            unit.id.as(u64),
+                            hash,
+                        ),
                 );
         }
+
         if unit.kind == AnalUnitKind.decl_sig.code() {
             let sig = fcu.signature(decl)! {
                 _ => return error QueryErr.Failed,
             }
+
             let ty? = sig else { return error QueryErr.Failed; }
             let core = ty.term();
             var h = Blake3Hasher.new();
             h.write_u64(fcu.pool.content_hash(core));
+
             return UnitResult { handle: core.raw_u32(), digest: h.finish_128() }
         }
         let summary = fcu.summary(decl)! {
             _ => return error QueryErr.Failed,
         }
+
         let value? = summary else { return error QueryErr.Failed; }
         UnitResult { handle: unit.id, digest: value.summary_hash }
     }
 
     pub fn ensure_decl_sig(*self, decl: DeclId) -> ?TermId
     where
-        outcomes modify(self) and read(.heap, .external) and write(.heap, .external) and kill(self.scratch(), .heap, .external) and system(),
+        outcomes
+            modify(self)
+                and read(.heap, .external)
+                and write(.heap, .external)
+                and kill(self.scratch(), .heap, .external)
+                and system(),
     {
         let key = AnalUnit.of(.decl_sig, decl.raw_u32());
         let result = self.ensure_unit(key, |pt, u| pt.provide(u))! {
@@ -238,7 +311,12 @@ impl:queries PerThread<fcu> where quote fcu: *Fcu {
 
     pub fn ensure_fn_verify(*self, decl: DeclId) -> ?FnVerificationSummary
     where
-        outcomes modify(self) and read(.heap, .external) and write(.heap, .external) and kill(self.scratch(), .heap, .external) and system(),
+        outcomes
+            modify(self)
+                and read(.heap, .external)
+                and write(.heap, .external)
+                and kill(self.scratch(), .heap, .external)
+                and system(),
     {
         let key = AnalUnit.of(.fn_verify, decl.raw_u32());
         let _ = self.ensure_unit(key, |pt, u| pt.provide(u))! {

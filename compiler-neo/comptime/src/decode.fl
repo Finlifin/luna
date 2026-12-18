@@ -15,128 +15,98 @@ impl:operands Walk<A, a> where A :- Allocator, quote a: lift *A {
         var current = id;
         var chain = Vec<Inst>.new();
         var inst = Inst { op: REF_ARG, dst: reg, ty: ty.core }
+
         while true {
             let node = lower.lower(self.body.*, current)!.instruction;
             if node.op == RawOp.LOCAL.raw {
                 inst.x = node.x;
+
                 let meta = self.body.*.locals_slice().get(node.x.as(usize)).ok_or(ComptimeErr.InvalidBody)!;
                 if chain.is_empty() and not meta.is_mutable {
                     inst.y = receivers.FIXED_BINDING;
                 }
                 break;
             }
+
             if node.op == RawOp.CAPTURE_READ.raw {
                 inst.y = 1u32;
                 chain.push(Inst { op: RawOp.FIELD.raw, dst: reg, y: node.x });
                 break;
             }
+
             return error ComptimeErr.InvalidBody while not (node.op matches 53u8 or 54u8 or 55u8 or 158u8);
             return error ComptimeErr.InvalidBody while node.x >= current.raw_u32();
             chain.push(node);
             current = ExprId.new(node.x).ok_or(ComptimeErr.InvalidBody)!;
         }
+
         var path = Vec<u32>.new();
         while chain.pop() is node? do {
             if node.op == RawOp.INDEX.raw {
                 self.visit(node.y)#!;
             }
+
             path.push(node.op.as(u32));
             path.push(node.y);
         }
         self.issue(inst, path.as_slice())#
     }
 
-    fn operands(*self, inst: Inst, inputs: luna_base.ExtraSlice, other: u32) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr void {
+    fn operands(
+        *self,
+        inst: Inst,
+        inputs: luna_base.ExtraSlice,
+        other: u32,
+    ) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr void {
         var i = inst;
         let op = i.op;
         let x = i.x;
         let y = i.y;
         var tail = Vec<u32>.new();
-        var start = inputs.start_usize();
+        let start = inputs.start_usize();
         var count = 0usize;
         op match {
             144u8 => self.visit(x)#!,
-            18u8 or 135u8 or 164u8 or 38u8 or 39u8 or 53u8..=55u8 or 63u8 or 75u8 or 88u8 or 165u8 or 166u8 => self.visit(x)#!,
+            18u8
+            or 135u8
+            or 164u8
+            or 38u8
+            or 39u8
+            or 53u8..=55u8
+            or 63u8
+            or 75u8
+            or 88u8
+            or 165u8
+            or 166u8 => self.visit(x)#!,
             20u8 => {
                 self.visit(y)#!;
+
                 let child? = ExprId.new(y) else { return error ComptimeErr.InvalidBody; }
                 let ty? = self.body.*.ty_of(child) else { return error ComptimeErr.InvalidBody; }
                 tail.push(ty.core.raw_u32());
             },
+
             118u8 if x == RawOp.DECL_ATTRIBUTES => {},
             28u8 or 30u8 or 91u8 or 118u8..=126u8 or 142u8 or 157u8 => self.visit(y)#!,
             159u8 or 160u8 => {
                 if op == 159u8 {
                     self.visit(other)#!;
                 }
+
                 self.visit(y)#!;
                 tail.push(other);
             },
+
             31u8 => {
                 self.visit(x)#!;
                 let n = inputs.len_usize() / 2usize;
+
                 for j in 0usize..n {
                     tail.push(self.extra(start + 1usize + 2usize * j)!);
                 }
             },
-            40u8 or 41u8 or 48u8 or 155u8 => {
-                let indexed = op == 40u8 or (op == 155u8 and y == 1u32);
-                var size = inputs.len_usize();
-                if op == 155u8 {
-                    let slot? = WitnessIdx.new(x) else { return error ComptimeErr.InvalidBody; }
-                    let record? = self.body.*.witness_of(slot) else { return error ComptimeErr.InvalidBody; }
-                    return error ComptimeErr.InvalidBody while size == 0usize;
-                    let child? = ExprId.new(self.extra(start)!) else { return error ComptimeErr.InvalidBody; }
-                    return error ComptimeErr.InvalidBody while self.body.*.op_of(child) != RawOp.TRAIT_METHOD;
-                    let method = lower.lower(self.body.*, child)!;
-                    record.kind match {
-                        .frozen_impl(_) or .mounted_named_impl(_) or .local_impl(_) => i.x = method.instruction.x,
-                        .dependent_member(member) => {
-                            return error ComptimeErr.PhaseMismatch while record.phase != .comptime_phase or record.subject.has_runtime_env();
-                            return error ComptimeErr.InvalidBody while child.raw_u32() >= inst.dst
-                                or method.instruction.x != member.raw_u32()
-                                or method.instruction.y != record.trait_decl.raw_u32()
-                                or method.other != record.subject.core.raw_u32();
 
-                            -- A callable projection is resolved before evaluating arguments.
-                            -- The ordinary call machinery still owns receiver loans.
-                            var callee = method.instruction;
-                            callee.op = RawOp.ASSOCIATED_VALUE.raw;
-                            self.operands(callee, method.inputs, method.other)#!;
-                            i.op = if indexed { RawOp.CALL.raw } else { RawOp.CALL_SIMPLE.raw }
-                            i.x = child.raw_u32();
-                            i.y = 0u32;
-                        },
-                        _ => return error ComptimeErr.PhaseMismatch,
-                    }
-                    size -= 1usize;
-                    start += 1usize;
-                } else if op != 48u8 {
-                    self.visit(x)#!;
-                }
-                if indexed {
-                    return error ComptimeErr.InvalidBody while size % 2usize != 0usize;
-                    let n = size / 2usize;
-                    return error ComptimeErr.InvalidBody while n > self.body.*.extra_slice().len();
-                    for _ in 0usize..n {
-                        tail.push(u32.MAX);
-                    }
-                    for j in 0usize..n {
-                        let flags = self.extra(start + 2usize * j)!;
-                        let reg = self.extra(start + 1usize + 2usize * j)!;
-                        let index = (flags / 256u32).as(usize);
-                        return error ComptimeErr.InvalidBody while index >= n or tail.get(index).unwrap() != u32.MAX;
-                        if flags % 4u32 == 1u32 {
-                            self.reference(reg)#!;
-                        } else {
-                            self.visit(reg)#!;
-                        }
-                        tail[index].* = reg;
-                    }
-                } else {
-                    count = size;
-                }
-            },
+            40u8 or 41u8 or 48u8 or 155u8 => return self.call_operands(inst, inputs)#,
             57u8 => {
                 return error ComptimeErr.InvalidBody while inputs.len_usize() % 2usize != 0usize;
                 for j in 0usize..inputs.len_usize() / 2usize {
@@ -145,6 +115,7 @@ impl:operands Walk<A, a> where A :- Allocator, quote a: lift *A {
                     tail.push(self.extra(pos)!);
                 }
             },
+
             42u8 => {
                 count = inputs.len_usize();
                 if count > 0usize {
@@ -153,59 +124,20 @@ impl:operands Walk<A, a> where A :- Allocator, quote a: lift *A {
                     i.y = ty.core.raw_u32();
                 }
             },
-            45u8..=47u8 or 49u8 => count = x.as(usize),
-            50u8 => {
-                for j in 0usize..x.as(usize) {
-                    let pos = start + j * 2usize;
-                    tail.push(self.extra(pos)!);
-                    let child = self.extra(pos + 1usize)!;
-                    self.visit(child)#!;
-                    tail.push(child);
-                    let id = ExprId.new(child).ok_or(ComptimeErr.InvalidBody)!;
-                    let ty = self.body.*.ty_of(id).ok_or(ComptimeErr.InvalidBody)!;
-                    return error ComptimeErr.EscapingReference while ty.has_runtime_env();
-                    tail.push(ty.core.raw_u32());
-                }
-            },
-            112u8 or 115u8 or 116u8 => {
-                if op == RawOp.APPLY_NORMAL_FORM.raw {
-                    self.visit(x)#!;
-                }
 
-                -- Resolved arguments are values in source evaluation order.
-                -- Keep their domains so freezing preserves non-type arguments.
-                var cursor = start;
-                while cursor < inputs.end_usize() {
-                    return error ComptimeErr.UnsupportedOp while self.extra(cursor)! != 0u32;
-                    let reg = self.extra(cursor + 1usize)!;
-                    let child = ExprId.new(reg).ok_or(ComptimeErr.InvalidBody)!;
-                    let domain = self.body.*.ty_of(child).ok_or(ComptimeErr.InvalidBody)!;
-                    return error ComptimeErr.EscapingReference while domain.has_runtime_env();
-                    self.visit(reg)#!;
-                    tail.push(reg);
-                    tail.push(domain.core.raw_u32());
-                    cursor += 2usize;
-                }
-            },
-            59u8 => {
-                tail.push(y);
-                tail.push(x);
-                tail.push(other);
-                let n = inputs.len_usize() / 2usize;
-                tail.push(n.as(u32));
-                for j in 0usize..n {
-                    let at = start + j * 2usize;
-                    return error ComptimeErr.PhaseMismatch while self.extra(at + 1usize)! != 0u32;
-                    tail.push(self.extra(at)!);
-                }
-            },
+            45u8..=47u8 or 49u8 => count = x.as(usize),
+            50u8 => self.object_operands(x, start, tail.ref)#!,
+            112u8 or 115u8 or 116u8 => self.type_operands(op, x, inputs, tail.ref)#!,
+            59u8 => self.quote_operands(x, y, other, inputs, tail.ref)#!,
             62u8 => {
                 self.visit(x)#!;
                 tail.push(other);
+
                 for j in start..inputs.end_usize() {
                     tail.push(self.extra(j)!);
                 }
             },
+
             137u8 or 138u8 => {
                 self.visit(x)#!;
                 self.visit(y)#!;
@@ -213,12 +145,14 @@ impl:operands Walk<A, a> where A :- Allocator, quote a: lift *A {
                 tail.push(y);
                 tail.push(other);
             },
+
             140u8 or 141u8 => {
                 self.visit(x)#!;
                 let span = self.body.*.spans_slice()[i.dst.as(usize)].*;
                 tail.push(span.rel_start);
                 tail.push(span.rel_len);
             },
+
             143u8 => {
                 let n = inputs.len_usize() / 2usize;
                 for j in 0usize..n {
@@ -227,22 +161,213 @@ impl:operands Walk<A, a> where A :- Allocator, quote a: lift *A {
                     tail.push(child);
                 }
             },
+
             52u8 => count = inputs.len_usize(),
             94u8..=96u8 => {
                 self.visit(x)#!;
+
                 if op == 96u8 {
                     self.visit(y)#!;
                     self.visit(other)#!;
                 }
+
                 tail.push(other);
             },
-            92u8 or 93u8 or 64u8..=74u8 or 76u8..=87u8 or 117u8 or 127u8..=132u8 or 134u8 or 136u8 or 158u8 or 169u8 => {
+            92u8
+            or 93u8
+            or 64u8..=74u8
+            or 76u8..=87u8
+            or 117u8
+            or 127u8..=132u8
+            or 134u8
+            or 136u8
+            or 158u8
+            or 169u8 => {
                 self.visit(x)#!;
                 self.visit(y)#!;
             },
+
             99u8..=106u8 or 133u8 or 139u8 => i.op = PHASE,
             _ => {},
         }
+
+        self.issue_children(i, tail.ref, start, count)#
+    }
+
+    fn witness_callee(
+        *self,
+        inst: Inst,
+        start: usize,
+        size: usize,
+        indexed: bool,
+    ) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr Inst {
+        var i = inst;
+        let x = i.x;
+        let slot? = WitnessIdx.new(x) else { return error ComptimeErr.InvalidBody; }
+        let record? = self.body.*.witness_of(slot) else { return error ComptimeErr.InvalidBody; }
+
+        return error ComptimeErr.InvalidBody while size == 0usize;
+        let child? = ExprId.new(self.extra(start)!) else { return error ComptimeErr.InvalidBody; }
+
+        return error ComptimeErr.InvalidBody while self.body.*.op_of(child) != RawOp.TRAIT_METHOD;
+        let method = lower.lower(self.body.*, child)!;
+        record.kind match {
+            .frozen_impl(_) or .mounted_named_impl(_) or .local_impl(_) => i.x = method.instruction.x,
+            .dependent_member(member) => {
+                return error ComptimeErr.PhaseMismatch while record.phase != .comptime_phase
+                    or record.subject.has_runtime_env();
+                return error ComptimeErr.InvalidBody while child.raw_u32() >= inst.dst
+                    or method.instruction.x != member.raw_u32()
+                    or method.instruction.y != record.trait_decl.raw_u32()
+                    or method.other != record.subject.core.raw_u32();
+
+                -- A callable projection is resolved before evaluating arguments.
+                -- The ordinary call machinery still owns receiver loans.
+                var callee = method.instruction;
+                callee.op = RawOp.ASSOCIATED_VALUE.raw;
+                self.operands(callee, method.inputs, method.other)#!;
+                i.op = if indexed { RawOp.CALL.raw } else { RawOp.CALL_SIMPLE.raw }
+                i.x = child.raw_u32();
+                i.y = 0u32;
+            },
+
+            _ => return error ComptimeErr.PhaseMismatch,
+        }
+        i
+    }
+
+    fn call_operands(
+        *self,
+        inst: Inst,
+        inputs: luna_base.ExtraSlice,
+    ) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr void {
+        var i = inst;
+        let op = i.op;
+        let x = i.x;
+        let y = i.y;
+        var tail = Vec<u32>.new();
+        var start = inputs.start_usize();
+        var count = 0usize;
+        let indexed = op == 40u8 or (op == 155u8 and y == 1u32);
+        var size = inputs.len_usize();
+
+        if op == 155u8 {
+            i = self.witness_callee(inst, start, size, indexed)#!;
+            size -= 1usize;
+            start += 1usize;
+        } else if op != 48u8 {
+            self.visit(x)#!;
+        }
+
+        if indexed {
+            return error ComptimeErr.InvalidBody while size % 2usize != 0usize;
+            let n = size / 2usize;
+            return error ComptimeErr.InvalidBody while n > self.body.*.extra_slice().len();
+
+            for _ in 0usize..n {
+                tail.push(u32.MAX);
+            }
+
+            for j in 0usize..n {
+                let flags = self.extra(start + 2usize * j)!;
+                let reg = self.extra(start + 1usize + 2usize * j)!;
+                let index = (flags / 256u32).as(usize);
+                return error ComptimeErr.InvalidBody while index >= n
+                    or tail.get(index).unwrap() != u32.MAX;
+                if flags % 4u32 == 1u32 {
+                    self.reference(reg)#!;
+                } else {
+                    self.visit(reg)#!;
+                }
+
+                tail[index].* = reg;
+            }
+        } else {
+            count = size;
+        }
+
+        self.issue_children(i, tail.ref, start, count)#
+    }
+
+    fn object_operands(
+        *self,
+        x: u32,
+        start: usize,
+        tail: *Vec<u32>,
+    ) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr void {
+        for j in 0usize..x.as(usize) {
+            let pos = start + j * 2usize;
+            tail.push(self.extra(pos)!);
+
+            let child = self.extra(pos + 1usize)!;
+            self.visit(child)#!;
+            tail.push(child);
+
+            let id = ExprId.new(child).ok_or(ComptimeErr.InvalidBody)!;
+            let ty = self.body.*.ty_of(id).ok_or(ComptimeErr.InvalidBody)!;
+            return error ComptimeErr.EscapingReference while ty.has_runtime_env();
+            tail.push(ty.core.raw_u32());
+        }
+    }
+
+    fn type_operands(
+        *self,
+        op: u8,
+        x: u32,
+        inputs: luna_base.ExtraSlice,
+        tail: *Vec<u32>,
+    ) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr void {
+        let start = inputs.start_usize();
+        if op == RawOp.APPLY_NORMAL_FORM.raw {
+            self.visit(x)#!;
+        }
+
+        -- Resolved arguments are values in source evaluation order.
+        -- Keep their domains so freezing preserves non-type arguments.
+        var cursor = start;
+
+        while cursor < inputs.end_usize() {
+            return error ComptimeErr.UnsupportedOp while self.extra(cursor)! != 0u32;
+            let reg = self.extra(cursor + 1usize)!;
+            let child = ExprId.new(reg).ok_or(ComptimeErr.InvalidBody)!;
+            let domain = self.body.*.ty_of(child).ok_or(ComptimeErr.InvalidBody)!;
+            return error ComptimeErr.EscapingReference while domain.has_runtime_env();
+            self.visit(reg)#!;
+            tail.push(reg);
+            tail.push(domain.core.raw_u32());
+            cursor += 2usize;
+        }
+    }
+
+    fn quote_operands(
+        *self,
+        x: u32,
+        y: u32,
+        other: u32,
+        inputs: luna_base.ExtraSlice,
+        tail: *Vec<u32>,
+    ) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr void {
+        let start = inputs.start_usize();
+        tail.push(y);
+        tail.push(x);
+        tail.push(other);
+
+        let n = inputs.len_usize() / 2usize;
+        tail.push(n.as(u32));
+        for j in 0usize..n {
+            let at = start + j * 2usize;
+            return error ComptimeErr.PhaseMismatch while self.extra(at + 1usize)! != 0u32;
+            tail.push(self.extra(at)!);
+        }
+    }
+
+    fn issue_children(
+        *self,
+        i: Inst,
+        tail: *Vec<u32>,
+        start: usize,
+        count: usize,
+    ) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr void {
         for j in 0usize..count {
             let child = self.extra(start + j)!;
             self.visit(child)#!;
@@ -263,6 +388,7 @@ fn exercise_loan(mutable: bool) {
     let unit = execution_tests.ty(TermId.TY_UNIT);
     var b = execution_tests.builder();
     let iface = luna_base.DeclId.new(4u32).unwrap();
+
     let slot =
         b
             .push_witness(
@@ -276,6 +402,7 @@ fn exercise_loan(mutable: bool) {
                 },
             )
             .unwrap();
+
     let local =
         b
             .push_local(
@@ -290,19 +417,41 @@ fn exercise_loan(mutable: bool) {
             )
             .unwrap();
     let forty = b.push_expr(RawOp.LIT_U64, 40u64, t);
+
     let init = b.push_expr(RawOp.LET, luna_body_ir.pack2(local.raw_u32(), forty.raw_u32()), unit);
     let read = b.local_read(local).unwrap();
     let words = [luna_body_ir.BodyOperand.decl(iface), .word(0u32), .word(0u32), .ty(t)];
-    let fun = b.packet_expr(RawOp.TRAIT_METHOD, .decl(method.owner), words.as_slice(), execution_tests.ty(TermId.TY_ANY)).unwrap();
-    let args = [luna_body_ir.BodyOperand.absent, .word(1u32), .word(0u32), .env(luna_pool.RuntimeEnvId.EMPTY), .expr(fun), .word(1u32), .expr(read)];
+    let fun =
+        b
+            .packet_expr(
+                RawOp.TRAIT_METHOD,
+                .decl(method.owner),
+                words.as_slice(),
+                execution_tests.ty(TermId.TY_ANY),
+            )
+            .unwrap();
+
+    let args =
+        [
+            luna_body_ir.BodyOperand.absent,
+            .word(1u32),
+            .word(0u32),
+            .env(luna_pool.RuntimeEnvId.EMPTY),
+            .expr(fun),
+            .word(1u32),
+            .expr(read),
+        ];
     let call = b.packet_expr(RawOp.CALL_TRAIT_WITNESS, .witness(slot), args.as_slice(), unit).unwrap();
     let stmts = [init, call, call];
     let root = b.block(stmts.as_slice(), read, t).unwrap();
     let body = b.finish(root).unwrap();
+
     var pool = luna_pool.SemanticPool<>.new();
+
     for j in 0usize..2usize {
         let budget = engine.VmBudget.default_budget();
         let result = execution_tests.invoke_projection(pool.ref, body.ref, method.ref, j != 0usize, budget);
+
         if mutable {
             std.panic.assert_eq(pool.data_of(result.unwrap()), 42u32);
         } else {

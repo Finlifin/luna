@@ -83,7 +83,9 @@ impl Reader {
 
     fn span(*self, offset: usize, n: usize) -> ?ExtraSlice {
         let start = self.at.* + offset;
-        return null while start > u32.MAX.as(usize) or n > u32.MAX.as(usize) or start + n > self.extra.*.len();
+        return null while start > u32.MAX.as(usize)
+            or n > u32.MAX.as(usize)
+            or start + n > self.extra.*.len();
         ExtraSlice.new(start.as(u32), n.as(u32))
     }
 
@@ -131,10 +133,22 @@ impl Reader {
                 let other = self.word(2usize)?;
                 return null while g != u32.MAX and self.expr(g).is_none();
                 return null while other != u32.MAX and self.expr(other).is_none();
-                .pattern { pattern: self.pat(x)?, value: self.expr(self.word(0usize)?)?, guard: self.expr(g), otherwise: self.expr(other) }
+                .pattern {
+                    pattern: self.pat(x)?,
+                    value: self.expr(self.word(0usize)?)?,
+                    guard: self.expr(g),
+                    otherwise: self.expr(other),
+                }
             },
+
             30u8 => .assign { local: self.local(x)?, value: self.expr(y)? },
-            31u8 => .place { local: self.local(self.word(0usize)?)?, fields: self.span(2usize, 2usize * self.count(1usize)?)?, value: self.expr(x)? },
+            31u8 =>
+                .place {
+                    local: self.local(self.word(0usize)?)?,
+                    fields: self.span(2usize, 2usize * self.count(1usize)?)?,
+                    value: self.expr(x)?,
+                },
+
             _ => null,
         }
     }
@@ -153,37 +167,49 @@ impl Reader {
         op.raw match {
             26u8 or 27u8 => {
                 return null while x != u32.MAX and self.expr(x).is_none();
-                .block { op: op, statements: self.series(1usize, self.count(0usize)?)?, result: self.expr(x) }
+                .block {
+                    op: op,
+                    statements: self.series(1usize, self.count(0usize)?)?,
+                    result: self.expr(x),
+                }
             },
+
             32u8 => {
                 let no = self.word(1usize)?;
                 return null while no != u32.MAX and self.expr(no).is_none();
                 .branch { condition: self.expr(x)?, yes: self.expr(self.word(0usize)?)?, no: self.expr(no) }
             },
+
             33u8 => {
                 let p = MatchPlanIdx.new(self.word(0usize)?)?;
                 return null while p.index() >= self.plans.*;
+
                 let arms = self.span(2usize, 3usize * self.count(1usize)?)?;
                 .select_arm { scrutinee: self.expr(x)?, plan: p, arms: arms }
             },
+
             34u8 => .cycle { label: self.local(x)?, body: self.expr(y)? },
             35u8 => {
                 var value: ?ExprId = null;
+
                 if y != 0u32 {
                     value = self.expr(y - 1u32)?;
                 }
                 .leave { label: self.local(x)?, value: value }
             },
+
             36u8 => .repeat(self.local(x)?),
             37u8 => {
                 return null while x != u32.MAX and self.expr(x).is_none();
                 .ret(self.expr(x))
             },
+
             38u8 or 39u8 or 166u8 => .scope { op: op, child: self.expr(x)? },
             _ => null,
         }
     }
 
     fn take_view(*self) -> ?ExprId = self.expr(self.x.*);
+
     fn residual(*self) -> ?ExprId = self.expr(self.x.*);
 }

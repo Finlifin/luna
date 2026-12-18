@@ -22,23 +22,32 @@ fn closure_fields(fc: *Fcu<>, subject: TypeRef) -> !ResourceErr Representation {
     let pool = fc.pool;
     var context = subject.core;
     let tag = pool.tag_of(context);
+
     if tag == RawTermTag.CONTEXTUAL_CLOSURE {
         let raw = pool.extra_word(context, 0usize).ok_or(ResourceErr.MissingLayout)!;
         context = TermId.from_raw(raw).ok_or(ResourceErr.MissingLayout)!;
+
         if pool.tag_of(context) != RawTermTag.CLOSURE_CONTEXT_VALUE {
             return Representation { kind: .structure, unresolved: true, owned: Vec<TypeRef>.new() }
         }
     }
+
     var owned = Vec<TypeRef>.new();
     if context != TermId.VAL_EMPTY_CLOSURE_CTX {
         let first = (tag == RawTermTag.CLOSURE_QUALIFIED).select(2usize, 1usize);
         let n = pool.extra_slice(context).len_usize();
         let count = pool.extra_word(context, first - 1usize).ok_or(ResourceErr.MissingLayout)!;
         return error ResourceErr.MissingLayout while n != first + count.as(usize);
+
         for i in first..n {
             let raw = pool.extra_word(context, i).ok_or(ResourceErr.MissingLayout)!;
             let item = TermId.from_raw(raw).ok_or(ResourceErr.MissingLayout)!;
-            owned.push(pool.try_instantiate(TypeRef.with_env(item, subject.env), Slice<TypeRef>.empty()).unwrap());
+            owned
+                .push(
+                    pool
+                        .try_instantiate(TypeRef.with_env(item, subject.env), Slice<TypeRef>.empty())
+                        .unwrap(),
+                );
         }
     }
     Representation { kind: .structure, unresolved: false, owned: owned }
@@ -47,45 +56,65 @@ fn closure_fields(fc: *Fcu<>, subject: TypeRef) -> !ResourceErr Representation {
 fn representation(fc: *Fcu<>, subject: TypeRef) -> !ResourceErr Representation {
     let pool = fc.pool;
     let tag = pool.tag_of(subject.core);
-    if tag == RawTermTag.CONTEXTUAL_CLOSURE or tag == RawTermTag.CLOSURE_QUALIFIED or tag == RawTermTag.CLOSURE_CONTEXT_VALUE {
+    if
+        tag == RawTermTag.CONTEXTUAL_CLOSURE
+            or tag == RawTermTag.CLOSURE_QUALIFIED
+            or tag == RawTermTag.CLOSURE_CONTEXT_VALUE
+    {
         return closure_fields(fc, subject);
     }
+
     let n = pool.extra_slice(subject.core).len_usize();
     let raw = if tag == RawTermTag.NOMINAL_NULLARY {
         pool.data_of(subject.core)
     } else {
         pool.extra_word(subject.core, 0usize).ok_or(ResourceErr.MissingLayout)!
     }
+
     let decl = DeclId.new(raw).ok_or(ResourceErr.MissingLayout)!;
     let meta = fc.metadata(decl)! {
         _ => return error ResourceErr.MissingLayout,
     }
+
     var inputs = Vec<TypeRef>.new();
     var owned = Vec<TypeRef>.new();
     let empty = Vec<TypeRef>.new();
+
     for i in 2usize..n.max(2usize) {
-        let core = TermId.from_raw(pool.extra_word(subject.core, i).unwrap()).ok_or(ResourceErr.MissingLayout)!;
+        let core =
+            TermId.from_raw(pool.extra_word(subject.core, i).unwrap()).ok_or(ResourceErr.MissingLayout)!;
         let arg = pool.try_instantiate(TypeRef.with_env(core, subject.env), empty.as_slice()).unwrap();
         inputs.push(arg);
         continue while meta.kind != .product;
+
         let items = pool.product_items(arg.core)! {
             _ => return error ResourceErr.MissingLayout,
         }
+
         for j in 0usize..items.len() {
             let item = TypeRef.with_env(items.get(j).unwrap(), arg.env);
             owned.push(pool.try_instantiate(item, empty.as_slice()).unwrap());
         }
     }
-    if tag == RawTermTag.NORMAL_FORM_TYPE and meta.fields.is_empty() and meta.kind != .product and meta.kind != .array {
+
+    if
+        tag == RawTermTag.NORMAL_FORM_TYPE
+            and meta.fields.is_empty()
+            and meta.kind != .product
+            and meta.kind != .array
+    {
         return Representation { kind: meta.kind, unresolved: true, owned: inputs }
     }
+
     if meta.kind == .array {
         let element = inputs.get(0usize).ok_or(ResourceErr.MissingLayout)!;
         let size = inputs.get(1usize).ok_or(ResourceErr.MissingLayout)!;
+
         if pool.tag_of(size.core) != RawTermTag.VAL_INT or pool.data_of(size.core) != 0u32 {
             owned.push(element);
         }
     }
+
     for i in 0usize..meta.fields.len_usize() {
         let field = fc.field_type(decl, i).ok_or(ResourceErr.MissingLayout)!;
         owned.push(pool.subst_term(field, inputs.as_slice()));
@@ -97,7 +126,12 @@ fn representation(fc: *Fcu<>, subject: TypeRef) -> !ResourceErr Representation {
 -- Cleanup traversal must only visit the alternative selected at runtime.
 pub fn resource_fields(fc: *Fcu<>, ty: TypeRef, .all_layouts: bool = false) -> !ResourceErr Vec<TypeRef>
 where
-    outcomes modify(fc) and kill(fc.pool.bindings_view(), .heap, .external) and read(.heap, .external) and write(.heap, .external) and system(),
+    outcomes
+        modify(fc)
+            and kill(fc.pool.bindings_view(), .heap, .external)
+            and read(.heap, .external)
+            and write(.heap, .external)
+            and system(),
 {
     let tag = fc.pool.tag_of(ty.core);
     if
@@ -111,6 +145,8 @@ where
         return Vec<TypeRef>.new();
     }
     let rep = representation(fc, ty)!;
-    return Vec<TypeRef>.new() while rep.unresolved or (not all_layouts and (rep.kind matches .enumeration or .array or .shared_storage));
+    return Vec<TypeRef>
+        .new() while rep.unresolved
+        or (not all_layouts and (rep.kind matches .enumeration or .array or .shared_storage));
     rep.owned
 }

@@ -2,7 +2,8 @@
     `luna_resolve.manifest` — `package.fl` / `umbrella.fl` 声明式清单模型与工作区拓扑解析契约。
 
     核心规范（严格对齐 Stage-0 `compiler/pkg_manifest` 与 `AGENTS.md` §5）：
-    - 基于 `luna_syntax` 真实 AST + 纯常量求值器解析 `pub const PACKAGE = { ... }` / `pub const UMBRELLA = { ... }`。
+    - 基于 `luna_syntax` 真实 AST + 纯常量求值器解析 `pub const PACKAGE = { ... }`
+      或 `pub const UMBRELLA = { ... }`。
     - 严格白名单校验（21 个 `PACKAGE` 字段、5 个 `UMBRELLA` 字段、8 个依赖字段）：
       1. 硬拒绝任何位置的 `tier` 字段；
       2. 硬拒绝显式声明 5 个隐式内置包（`builtin`、`meta`、`build`、`attrs`、`verification`）；

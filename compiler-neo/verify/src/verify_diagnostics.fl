@@ -13,7 +13,9 @@ fn describe(e: VerifyErr) -> Tuple<u16, ?ExprId, str> {
         .FootprintExceeded(id) => (7301u16, id, "memory operation exceeds the declared outcomes"),
         .UseAfterKill(id) => (7302u16, id, "view refers to a resource invalidated on this path"),
         .LayoutInvalidated(id) => (7303u16, id, "layout changed after the interior view was created"),
-        .UndeclaredReachability(id) => (7304u16, id, "returned view has an undeclared parameter dependency"),
+        .UndeclaredReachability(
+            id,
+        ) => (7304u16, id, "returned view has an undeclared parameter dependency"),
         .ReadOnlyWrite(id) => (7305u16, id, "cannot write through a constant storage view"),
         .StackEscape(id) => (7306u16, id, "address of local storage escapes its lifetime"),
         .SeparationUnproven(id) => (7307u16, id, "argument views are not proven separated"),
@@ -24,9 +26,13 @@ fn describe(e: VerifyErr) -> Tuple<u16, ?ExprId, str> {
         .MissingWitness => (7407u16, null, "cleanup requires a frozen Drop witness"),
         .UseAfterMove(id) => (7402u16, id, "use of moved or partially moved value"),
         .UnconsumedLinear(id) => (7409u16, id, "linear value must be consumed exactly once on every path"),
-        .LinearAcrossEffect(id) => (7409u16, id, "live linear value crosses a possibly non-returning effect"),
+        .LinearAcrossEffect(
+            id,
+        ) => (7409u16, id, "live linear value crosses a possibly non-returning effect"),
         .PurityViolation(id) => (7501u16, id, "body does not satisfy its declared purity"),
-        .UnprovedAssertion(id) => (7504u16, id, "assertion could not be established on every incoming path"),
+        .UnprovedAssertion(
+            id,
+        ) => (7504u16, id, "assertion could not be established on every incoming path"),
         .InvalidArithmetic(id) => (7503u16, id, "arithmetic or bounds check is known to fail"),
         .InvalidTextRegion(id) => (7505u16, id, "text view outlives its backing region"),
     }

@@ -14,7 +14,8 @@ struct Rewrite where A :- Allocator, quote alloc: lift *A {
 }
 
 impl Rewrite<A, alloc> where A :- Allocator, quote alloc: lift *A {
-    fn new(open: bool) -> Self = Self { atoms: Vec<RuntimeAtom, .A = A, .allocator = alloc>.new(), abstract_rigid: open }
+    fn new(open: bool) -> Self =
+        Self { atoms: Vec<RuntimeAtom, .A = A, .allocator = alloc>.new(), abstract_rigid: open }
 
     fn atom(*self, pool: *SemanticPool<.A = A, .allocator = alloc>, a: RuntimeAtom) -> !AllocErr TermId {
         if a.kind == RuntimeAtomKind.global_singleton {
@@ -41,10 +42,12 @@ impl Rewrite<A, alloc> where A :- Allocator, quote alloc: lift *A {
         let id = ty.core;
         let tag = pool.tag_of(id);
         let data = pool.data_of(id);
+
         if tag == RawTermTag.HOLE and data / 65_536u32 == 2u32 {
             let a? = pool.env_atom(ty.env, data'bitvec[0..16].as(usize)) else { return id; }
             return self.atom(pool, a);
         }
+
         if tag == RawTermTag.RIGID_RUNTIME and self.abstract_rigid.* {
             return self.atom(pool, RuntimeAtom { kind: .rigid_param, payload_a: data, payload_b: 0u32 });
         }
@@ -54,49 +57,69 @@ impl Rewrite<A, alloc> where A :- Allocator, quote alloc: lift *A {
         if tag == RawTermTag.RIGID_TYPE {
             let (owner, replacement)? = receiver else { return id; }
             return id while data != owner.raw_u32();
+
             let shifted = pool.shift_bound(replacement.core, depth, 0u32)!;
             return self.run(pool, TypeRef.with_env(shifted, replacement.env), Slice<TypeRef>.empty(), 0u32);
         }
+
         if tag == RawTermTag.BOUND or tag == RawTermTag.BOUND_LARGE {
             let (level, index, sort) = pool.bound_parts(id);
             return id while args.is_empty() or level < depth;
+
             if level == depth {
                 return id while index.as(usize) >= args.len();
                 let replacement = args[index.as(usize)].*;
                 let empty = args.slice(0usize, 0usize).unwrap();
                 let shifted = pool.shift_bound(replacement.core, depth, 0u32)!;
+
                 return self.run(pool, TypeRef.with_env(shifted, replacement.env), empty, 0u32);
             }
             return pool.try_bound(level - 1u32, index, sort);
         }
+
         if data_is_term(tag) {
             let sub = TypeRef.with_env(TermId.from_raw(data).unwrap(), ty.env);
             let inner = self.run(pool, sub, args, depth, .receiver = receiver)!;
             return id while inner.raw_u32() == data;
+
             return pool.try_alloc_term(tag, inner.raw_u32());
         }
         let n = pool.extra_slice(id).len_usize();
         return id while n == 0usize;
-        let inner_depth = if tag == RawTermTag.FUNCTION and not open_function { depth + 1u32 } else { depth }
+
+        let inner_depth = if tag == RawTermTag.FUNCTION and not open_function {
+            depth + 1u32
+        } else {
+            depth
+        }
+
         var words = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(n)!;
         var fields = Roles { tag: tag }
         var changed = false;
+
         for i in 0usize..n {
             let raw = pool.extra_word(id, i).unwrap();
             var w = raw;
+
             if fields.step(i, raw) == .term {
                 let sub = TypeRef.with_env(TermId.from_raw(raw).unwrap(), ty.env);
                 w = self.run(pool, sub, args, inner_depth, .receiver = receiver)!.raw_u32();
             }
+
             changed = changed or w != raw;
             words.try_push(w)!;
         }
 
         -- The empty context is the identity of environment qualification.
         -- This must also hold inside a result type or another callable.
-        if tag == RawTermTag.CONTEXTUAL_CLOSURE and n == 2usize and words.get(0usize) == TermId.VAL_EMPTY_CLOSURE_CTX.raw_u32() {
+        if
+            tag == RawTermTag.CONTEXTUAL_CLOSURE
+                and n == 2usize
+                and words.get(0usize) == TermId.VAL_EMPTY_CLOSURE_CTX.raw_u32()
+        {
             return TermId.from_raw(words.get(1usize).unwrap()).unwrap();
         }
+
         return id while not changed;
         pool.try_intern(tag, 0u32, words.as_slice())
     }
@@ -113,7 +136,11 @@ impl:substitutions SemanticPool<.A = A, .allocator = alloc> where A :- Allocator
 
     pub fn bound_parts(*self, id: TermId) -> Tuple<u32, u32, u32> {
         if self.tag_of(id) == RawTermTag.BOUND_LARGE {
-            return (self.extra_word(id, 0usize).unwrap(), self.extra_word(id, 1usize).unwrap(), self.extra_word(id, 2usize).unwrap());
+            return (
+                self.extra_word(id, 0usize).unwrap(),
+                self.extra_word(id, 1usize).unwrap(),
+                self.extra_word(id, 2usize).unwrap(),
+            );
         }
         let d = self.data_of(id);
         (d'bitvec[14..30].as(u32), d'bitvec[0..14].as(u32), d'bitvec[30..32].as(u32))
@@ -121,7 +148,8 @@ impl:substitutions SemanticPool<.A = A, .allocator = alloc> where A :- Allocator
 
     pub fn try_bound(*self, depth: u32, index: u32, sort: u32) -> !AllocErr TermId {
         if depth < 65_536u32 and index < 16_384u32 {
-            return self.try_alloc_term(RawTermTag.BOUND, sort * 1_073_741_824u32 + depth * 16_384u32 + index);
+            return self
+                .try_alloc_term(RawTermTag.BOUND, sort * 1_073_741_824u32 + depth * 16_384u32 + index);
         }
         let words = [depth, index, sort];
         self.try_intern(RawTermTag.BOUND_LARGE, 0u32, words.as_slice())
@@ -257,9 +285,11 @@ impl:substitutions SemanticPool<.A = A, .allocator = alloc> where A :- Allocator
         var map = Rewrite<A, alloc>.new(true);
         let empty = decl.slice(0usize, 0usize).unwrap();
         var words = Vec<u32, .A = A, .allocator = alloc>.new();
+
         for i in 0usize..decl.len() {
             words.try_push(map.run(self, decl[i].*, empty, 0u32)!.raw_u32())!;
         }
+
         let inputs = self.key_slice(words.as_slice())!;
         words.clear();
         for i in 0usize..ordinary.len() {
@@ -267,16 +297,25 @@ impl:substitutions SemanticPool<.A = A, .allocator = alloc> where A :- Allocator
                 value? => map.run(self, value, empty, 0u32)!.raw_u32(),
                 null => u32.MAX,
             }
+
             words.try_push(word)!;
         }
         let staged = self.key_slice(words.as_slice())!;
         let sig = map.run(self, signature, empty, 0u32)!;
         words.clear();
+
         for i in 0usize..domains.len() {
             words.try_push(map.run(self, domains[i].*, empty, 0u32)!.raw_u32())!;
         }
+
         let holes = self.key_slice(words.as_slice())!;
-        let key = OpenInstanceKey { owner: owner, decl_inputs: inputs, ordinary_inputs: staged, signature: sig, hole_domains: holes }
+        let key = OpenInstanceKey {
+            owner: owner,
+            decl_inputs: inputs,
+            ordinary_inputs: staged,
+            signature: sig,
+            hole_domains: holes,
+        }
         return (key, self.try_intern_env(map.atoms.as_slice())!);
     }
 
@@ -309,12 +348,18 @@ test receiver_substitution_lifts_under_function_binders_without_reentering_input
     let words = [rigid.raw_u32(), 2u32, local.raw_u32(), other.raw_u32()];
     let input = TypeRef.pure_core(pool.intern(RawTermTag.FUNCTION, 0u32, words.as_slice()));
     let args = [TypeRef.pure_core(TermId.TY_BOOL)];
-    let sig = pool.try_instantiate(input, args.as_slice(), .receiver = (iface, TypeRef.pure_core(local))).unwrap();
+    let sig =
+        pool
+            .try_instantiate(input, args.as_slice(), .receiver = (iface, TypeRef.pure_core(local)))
+            .unwrap();
     let lifted = pool.try_bound(1u32, 0u32, 0u32).unwrap();
     std.panic.assert_eq(pool.extra_word(sig.core, 0usize).unwrap(), lifted.raw_u32());
     std.panic.assert_eq(pool.extra_word(sig.core, 2usize).unwrap(), local.raw_u32());
     std.panic.assert_eq(pool.extra_word(sig.core, 3usize).unwrap(), other.raw_u32());
-    let same = pool.try_instantiate(input, args.as_slice(), .receiver = (iface, TypeRef.pure_core(rigid))).unwrap();
+    let same =
+        pool
+            .try_instantiate(input, args.as_slice(), .receiver = (iface, TypeRef.pure_core(rigid)))
+            .unwrap();
     std.panic.assert_eq(same, input);
 }
 

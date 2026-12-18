@@ -107,12 +107,24 @@ where
     }
 
     pub spec fn state_view(*self) -> MemoryView {
-        union_view(self.bindings.buffer(), self.local_impls.buffer(), self.mounted_named.buffer(), self.assumptions.buffer(), self.arguments.buffer())
+        union_view(
+            self.bindings.buffer(),
+            self.local_impls.buffer(),
+            self.mounted_named.buffer(),
+            self.assumptions.buffer(),
+            self.arguments.buffer(),
+        )
     }
 
     pub fn rollback(*self, mark: OverlayMark)
     where
-        outcomes modify(self) and kill(self.state_view()) and read(.heap) and write(.heap) and kill(.heap) and system(),
+        outcomes
+            modify(self)
+                and kill(self.state_view())
+                and read(.heap)
+                and write(.heap)
+                and kill(.heap)
+                and system(),
     {
         self.bindings.truncate(mark.binding_len);
         self.local_impls.truncate(mark.local_len);
@@ -122,13 +134,19 @@ where
     }
 
     pub fn local_count(*self) -> usize = self.local_impls.len();
+
     pub fn mounted_count(*self) -> usize = self.mounted_named.len();
+
     pub fn assumption_count(*self) -> usize = self.assumptions.len();
 
     pub fn push_local_impl(*self, value: LocalImplEntry) -> !DecideAllocErr(alloc) void
     where
         outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc)) and read(.heap) and write(.heap) and kill(self.state_view(), .heap) and system(),
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.state_view(), .heap)
+                and system(),
     {
         self.local_impls.push(value)
     }
@@ -136,14 +154,22 @@ where
     pub fn mount_named_impl(*self, value: DeclId) -> !DecideAllocErr(alloc) void
     where
         outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc)) and read(.heap) and write(.heap) and kill(self.state_view(), .heap) and system(),
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.state_view(), .heap)
+                and system(),
     {
         self.mounted_named.push(value)
     }
 
     -- Keep the rigid argument vector under the same lexical mark as
     -- its evidence. Candidate probes have separate, shorter PTC scopes.
-    pub fn push_assumption(*self, value: CallerAssumption, .args: Slice<TypeRef> = Slice<TypeRef>.empty()) -> !DecideAllocErr(alloc) void
+    pub fn push_assumption(
+        *self,
+        value: CallerAssumption,
+        .args: Slice<TypeRef> = Slice<TypeRef>.empty(),
+    ) -> !DecideAllocErr(alloc) void
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
@@ -162,7 +188,11 @@ where
     pub fn register(*self, key: Protocol, decl: DeclId) -> !DecideAllocErr(alloc) void
     where
         outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc)) and read(.heap) and write(.heap) and kill(self.state_view(), .heap) and system(),
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.state_view(), .heap)
+                and system(),
     {
         self.bindings.push(Registration { key: key, decl: decl })
     }
@@ -207,10 +237,30 @@ where
         for i in 0usize..self.local_count() {
             let e = self.local_impls.get(self.local_count() - i - 1usize).unwrap();
             continue while e.trait_decl != id;
+
             let decl? = DeclId.new(e.local_id) else { return error FlimgErr.InvalidHandle; }
-            let header = e.header.unwrap_or(ImplEntry { impl_decl: decl, trait_decl: id, subject: e.subject.core, phase: phase_of(e.phase) });
-            output.push(Candidate { entry: header, kind: .local_impl(e.local_id), env: e.subject.env, layer: 0u8 });
+            let header =
+                e
+                    .header
+                    .unwrap_or(
+                        ImplEntry {
+                            impl_decl: decl,
+                            trait_decl: id,
+                            subject: e.subject.core,
+                            phase: phase_of(e.phase),
+                        },
+                    );
+            output
+                .push(
+                    Candidate {
+                        entry: header,
+                        kind: .local_impl(e.local_id),
+                        env: e.subject.env,
+                        layer: 0u8,
+                    },
+                );
         }
+
         for i in 0usize..self.mounted_count() {
             let name = self.mounted_named.get(i).unwrap();
             for j in 0usize..=fcu.mounted_image_count() {
@@ -218,21 +268,44 @@ where
                 add_range(output.ref, fcu, lane(j), id, name, r)!;
             }
         }
+
         for i in 0usize..self.assumption_count() {
             let assumption = self.assumptions.get(i).unwrap();
             let a = assumption.fact;
             continue while a.trait_decl != id;
+
             let decl? = DeclId.new(a.assumption_id) else { return error FlimgErr.InvalidHandle; }
-            let header = a.header.unwrap_or(ImplEntry { impl_decl: decl, trait_decl: id, subject: a.subject.core, phase: phase_of(a.phase) });
+            let header =
+                a
+                    .header
+                    .unwrap_or(
+                        ImplEntry {
+                            impl_decl: decl,
+                            trait_decl: id,
+                            subject: a.subject.core,
+                            phase: phase_of(a.phase),
+                        },
+                    );
             let rigid = if a.header.is_some() { null } else { assumption.arguments }
-            output.push(Candidate { entry: header, kind: .caller_assumption(a.assumption_id), env: a.subject.env, layer: 2u8, assumed: rigid });
+            output
+                .push(
+                    Candidate {
+                        entry: header,
+                        kind: .caller_assumption(a.assumption_id),
+                        env: a.subject.env,
+                        layer: 2u8,
+                        assumed: rigid,
+                    },
+                );
         }
+
         for j in 0usize..=fcu.mounted_image_count() {
             let source = lane(j);
             if head is core? do {
                 if not abstract_head(fcu.pool.tag_of(core)) {
                     let exact = fcu.impl_bucket_for(source, id, core)!;
                     add_range(output.ref, fcu, source, id, null, exact)!;
+
                     let blanket = fcu.impl_bucket(source, id, BLANKET)!;
                     add_range(output.ref, fcu, source, id, null, blanket)!;
                     continue;
@@ -270,13 +343,32 @@ fn abstract_head(tag: RawTermTag) -> bool {
         or tag == RawTermTag.BOUND_LARGE
 }
 
-fn add_range(out: *Vec<Candidate>, fcu: *Fcu<>, source: u8, trait_decl: DeclId, name: ?DeclId, range: ExtraSlice) -> !FlimgErr void {
+fn add_range(
+    out: *Vec<Candidate>,
+    fcu: *Fcu<>,
+    source: u8,
+    trait_decl: DeclId,
+    name: ?DeclId,
+    range: ExtraSlice,
+) -> !FlimgErr void {
     for i in range.start_usize()..range.end_usize() {
         let entry = fcu.impl_entry(source, i)!;
         continue while entry.trait_decl != trait_decl or entry.inherent;
         let named = name.is_some();
         continue while named != entry.name.is_some() or (named and name != entry.impl_decl);
-        let kind: WitnessKind = if named { .mounted_named_impl(entry.impl_decl) } else { .frozen_impl(entry.impl_decl) }
-        out.push(Candidate { entry: entry, kind: kind, env: RuntimeEnvId.EMPTY, layer: named.select(1u8, 3u8) });
+        let kind: WitnessKind = if named {
+            .mounted_named_impl(entry.impl_decl)
+        } else {
+            .frozen_impl(entry.impl_decl)
+        }
+        out
+            .push(
+                Candidate {
+                    entry: entry,
+                    kind: kind,
+                    env: RuntimeEnvId.EMPTY,
+                    layer: named.select(1u8, 3u8),
+                },
+            );
     }
 }

@@ -35,6 +35,7 @@ impl Sync for ScopeId {}
 
 unsafe impl OptionCase for ScopeId {
     pure fn option_case_is_some(*self) -> bool = self.raw.* != u32.MAX;
+
     unsafe fn option_case_null() -> Self = ScopeId { raw: u32.MAX }
 }
 
@@ -45,6 +46,7 @@ impl ScopeId {
     }
 
     pub pure fn raw_u32(self) -> u32 = self.raw;
+
     pub pure fn index(self) -> usize = self.raw.as(usize);
 }
 
@@ -259,7 +261,11 @@ impl ModuleTree<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: l
         let range? = self.item_range(file) else { return null; }
         let table = self.items.as_slice();
         let entries? = table.slice(range.start_usize(), range.end_usize()) else { return null; }
-        let .found(index) = entries.binary_search_by_key(first_token.ref, |entry| entry.first_token.*) else { return null; }
+        let .found(
+            index,
+        ) = entries.binary_search_by_key(first_token.ref, |entry| entry.first_token.*) else {
+            return null;
+        }
         DeclId.new((range.start_usize() + index).as(u32))
     }
 
@@ -325,7 +331,8 @@ impl ModuleTree<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: l
     }
 
     fn visible(*self, caller: ModuleId, scope: ModuleId, slot: Slot) -> bool {
-        self.accessible(caller, scope, slot.entry.entry_vis) and self.accessible(caller, slot.owner, slot.entry.decl_vis)
+        self.accessible(caller, scope, slot.entry.entry_vis)
+            and self.accessible(caller, slot.owner, slot.entry.decl_vis)
     }
 
     fn install(*self, module: ModuleId, name: SymId, slot: Slot) -> ![AllocErr, ResolveErr] void {
@@ -337,13 +344,25 @@ impl ModuleTree<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: l
         let _ = self.slots.try_insert(key, slot)!;
     }
 
-    fn declare(*self, module: ModuleId, name: SymId, target: BindingTarget, vis: Visibility) -> ![AllocErr, ResolveErr] void {
+    fn declare(
+        *self,
+        module: ModuleId,
+        name: SymId,
+        target: BindingTarget,
+        vis: Visibility,
+    ) -> ![AllocErr, ResolveErr] void {
         let scope? = self.scope_id(module) else { return error ResolveErr.UnknownModule; }
         let entry = ExportEntry { target: target, decl_vis: vis, entry_vis: vis, entry_scope: scope }
         self.install(module, name, Slot { entry: entry, owner: module })
     }
 
-    fn add_module(*self, pkg: PackageId, parent: ?ModuleId, name: SymId, vis: Visibility) -> ![AllocErr, ResolveErr] ModuleId {
+    fn add_module(
+        *self,
+        pkg: PackageId,
+        parent: ?ModuleId,
+        name: SymId,
+        vis: Visibility,
+    ) -> ![AllocErr, ResolveErr] ModuleId {
         return error ResolveErr.TooManyDeclarations while self.modules.len() >= u32.MAX.as(usize);
         let id = ModuleId.new(self.modules.len().as(u32)).unwrap();
         let meta = ModuleMeta {
@@ -378,23 +397,32 @@ impl ModuleTree<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: l
             return error ResolveErr.PrivateImport while not self.visible(caller, scope, hit);
             return hit;
         }
+
         var result: ?Slot = null;
         for i in 0usize..self.globs.len() {
             let edge = self.globs[i].*;
             continue while edge.module != scope;
+
             let key = ExportSlotKey { module: edge.source, name: name }
             let candidate = self.slots.get(key);
             if not candidate.is_some_and(|entry| self.visible(scope, edge.source, entry)) {
-                let watch = NegativeExportDep { subscriber: caller, watched: edge.source, absent_name: name }
+                let watch = NegativeExportDep {
+                    subscriber: caller,
+                    watched: edge.source,
+                    absent_name: name,
+                }
+
                 if not self.negative_deps.contains(watch) {
                     let _ = self.negative_deps.try_insert(watch, true)!;
                 }
                 continue;
             }
+
             let slot = candidate.unwrap();
             if result is other? do {
                 return error ResolveErr.AmbiguousName while other.entry.target != slot.entry.target;
             }
+
             result = slot;
         }
         result
@@ -451,6 +479,14 @@ impl ModuleTree<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: l
     }
 
     pub fn invalidated(*self, subscriber: ModuleId, changed: ExportSlotKey) -> bool {
-        self.negative_deps.contains(NegativeExportDep { subscriber: subscriber, watched: changed.module, absent_name: changed.name })
+        self
+            .negative_deps
+            .contains(
+                NegativeExportDep {
+                    subscriber: subscriber,
+                    watched: changed.module,
+                    absent_name: changed.name,
+                },
+            )
     }
 }

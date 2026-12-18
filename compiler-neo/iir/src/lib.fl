@@ -21,7 +21,17 @@ pub use pipeline.{
     LtoMode,
     run_iir_opt_passes,
 }
-pub use unit.{BehaviorAttributes, CallConv, FunctionLinkAttrs, IirHotRow, IirInstId, IirParam, IirUnit, PointerParamAttrs, RawIirOp}
+pub use unit.{
+    BehaviorAttributes,
+    CallConv,
+    FunctionLinkAttrs,
+    IirHotRow,
+    IirInstId,
+    IirParam,
+    IirUnit,
+    PointerParamAttrs,
+    RawIirOp,
+}
 
 use tests;
 pub use opt_bitvec.fold_bitvec;

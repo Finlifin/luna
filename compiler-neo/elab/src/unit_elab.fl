@@ -167,7 +167,13 @@ where
     -- provisional proof hypotheses may never become caller assumptions.
     pub fn commit_trial(*self, tx: TrialTx)
     where
-        outcomes modify(self) and kill(self.ptc.state_view()) and read(.heap) and write(.heap) and kill(.heap) and system(),
+        outcomes
+            modify(self)
+                and kill(self.ptc.state_view())
+                and read(.heap)
+                and write(.heap)
+                and kill(.heap)
+                and system(),
     {
         let TrialTx { infer_mark: _, ptc_mark, body_mark: _, overlay_mark: _, locals } = tx;
         std.panic.assert_eq(self.trial_depth.*, locals.depth);

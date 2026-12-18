@@ -19,8 +19,21 @@ struct Bindings {
 
 fn failure(fc: *Fcu<>, id: DeclId, stage: str, reason: str) -> DriverErr {
     if fc.decls.source(id) is source? do {
-        let message = std.fmt.format("{} failed for {} ({})", stage, fc.strings.get(source.owner.name).unwrap_or(""), reason);
-        fc.emit_diagnostic(DiagCode.new(7601u16), DiagSpan.new(source.file, source.byte_origin, 0u32), message.as_str());
+        let message =
+            std
+                .fmt
+                .format(
+                    "{} failed for {} ({})",
+                    stage,
+                    fc.strings.get(source.owner.name).unwrap_or(""),
+                    reason,
+                );
+        fc
+            .emit_diagnostic(
+                DiagCode.new(7601u16),
+                DiagSpan.new(source.file, source.byte_origin, 0u32),
+                message.as_str(),
+            );
     }
     DriverErr.CompilationFailed
 }
@@ -31,17 +44,23 @@ fn root(queue: *MonoQueue<fc>, id: DeclId) -> !DriverErr void where quote fc: *F
     }
 }
 
-fn expand(queue: *MonoQueue<fc>, item: Instance, bindings: *Bindings) -> !DriverErr IirUnit<> where quote fc: *Fcu {
+fn expand(
+    queue: *MonoQueue<fc>,
+    item: Instance,
+    bindings: *Bindings,
+) -> !DriverErr IirUnit<> where quote fc: *Fcu {
     let id = item.key.decl;
     let saved = fc.certificate(id)! {
         _ => return error DriverErr.CacheCorrupted,
     }
+
     let cert? = saved else { return error failure(fc, id, "lowering", "missing certificate"); }
     let guard = fc.decls.body(id).ok_or(DriverErr.CompilationFailed)!;
     let body = guard.view();
     let edges = queue.discover(item, body, cert.ref)! {
         e => return error failure(fc, id, "discovery", e'tag_name),
     }
+
     let actuals = queue.arguments(item.key).ok_or(DriverErr.CompilationFailed)!;
     var unit = luna_iir
         .lower_body(
@@ -60,14 +79,17 @@ fn expand(queue: *MonoQueue<fc>, item: Instance, bindings: *Bindings) -> !Driver
         )! {
         e => return error failure(fc, id, "lowering", e'tag_name),
     }
+
     let referenced = fc.decls.body(id).ok_or(DriverErr.CompilationFailed)!;
     queue.discover_references(item, referenced.view(), unit.ref, edges.ref)! {
         e => return error failure(fc, id, "function reference discovery", e'tag_name),
     }
+
     let source = fc.decls.source(id).ok_or(DriverErr.CompilationFailed)!;
     unit.owner_pkg = source.pkg;
     unit.link_attrs.is_test = source.owner.item_tag == .test_def;
     return unit while unit.instance_drops.is_empty();
+
     let frozen = fc.decls.body(id).ok_or(DriverErr.CompilationFailed)!;
     queue.discover_drops(frozen.view(), unit.ref)! {
         e => return error failure(fc, id, "drop discovery", e'tag_name),
@@ -97,12 +119,17 @@ fn instances(
         for i in 0usize..fc.decls.len() {
             let id = DeclId.new(fc.decls.first_local() + i.as(u32)).unwrap();
             let source? = fc.decls.source(id) else { continue; }
-            continue while source.pkg != pkg or source.owner.modifiers.is_comptime or source.owner.lexical_parent.is_some();
+            continue while source.pkg != pkg
+                or source.owner.modifiers.is_comptime
+                or source.owner.lexical_parent.is_some();
             let is_test = source.owner.item_tag == .test_def;
             continue while not is_test and source.owner.item_tag != .fn_def;
             continue while bindings.pipeline.needs_arguments(id);
+
             let meta = fc.decls.metadata(id).unwrap();
-            continue while not is_test and not meta.exported and fc.strings.get(meta.name).unwrap_or("") != "main";
+            continue while not is_test
+                and not meta.exported
+                and fc.strings.get(meta.name).unwrap_or("") != "main";
             root(queue.ref, id)!;
         }
     }
@@ -112,12 +139,14 @@ fn instances(
     for i in 0usize..bindings.pipeline.jobs.len() {
         let job = bindings.pipeline.jobs[i];
         continue while not job.standalone.*;
+
         let id = job.target.*;
         let source = fc.decls.source(id).ok_or(DriverErr.CompilationFailed)!;
         if source.pkg == pkg {
             root(queue.ref, id)!;
         }
     }
+
     return error DriverErr.InvalidRequest while queue.len() == 0usize;
     var units = Vec<IirUnit<>>.new();
 
@@ -126,20 +155,24 @@ fn instances(
     while queue.next() is item? do {
         var unit = expand(queue.ref, item, bindings)!;
         gate(fc, unit.ref, "IIR verification")!;
+
         if dump is text? do {
             text.push_str("\n (before ");
             text.push_str(luna_iir.dump_iir(unit.ref, fc.pool).as_str());
             text.push_str(")");
         }
+
         luna_iir.run_iir_opt_passes(unit.ref, fc.pool, opts.opt_level);
         gate(fc, unit.ref, "optimized IIR verification")!;
         dispatch.discover(queue.ref, unit.ref)!;
+
         if bindings.world.lookup(.option_case) is iface? do {
             let subjects = options.subjects<fc>(unit.ref)!;
             for i in 0usize..subjects.len() {
                 options.bind(queue.ref, bindings.world, iface, item.key.decl, subjects.get(i).unwrap())!;
             }
         }
+
         unit.refresh_hash(fc.pool);
         bindings.pipeline.dispatch<fc, unit.ref>()!;
         if dump is text? do {
@@ -147,6 +180,7 @@ fn instances(
             text.push_str(luna_iir.dump_iir(unit.ref, fc.pool).as_str());
             text.push_str(")");
         }
+
         units.push(unit);
     }
     if methods is entries? do {
@@ -154,6 +188,7 @@ fn instances(
             entries.push(dispatch.entries.get(i).unwrap());
         }
     }
+
     if cases is table? do {
         for i in 0usize..options.entries.len() {
             table.push(options.entries.get(i).unwrap());
@@ -162,7 +197,12 @@ fn instances(
     units
 }
 
-fn render(pkg: PackageId, selected: ?DeclId, opts: SessionOptions, bindings: *Bindings) -> !DriverErr String<> where quote fc: *Fcu {
+fn render(
+    pkg: PackageId,
+    selected: ?DeclId,
+    opts: SessionOptions,
+    bindings: *Bindings,
+) -> !DriverErr String<> where quote fc: *Fcu {
     var text = std.fmt.format("(iir-program (opt-level {})", opts.opt_level);
     let units = instances<fc>(pkg, selected, opts, bindings, text.ref)!;
     let config = CodegenConfig {

@@ -51,21 +51,29 @@ impl Revision {
                 owners.push(i);
             }
         }
+
         for i in 0usize..inputs.len() {
             let source = inputs[i].*;
             var refs = Vec<usize>.new();
             var seen = std.collections.HashSet<usize>.new();
+
             for j in 0usize..source.hir.node_count() {
                 let node = HirNodeId.new(j).unwrap();
                 let row = source.hir.node(node).unwrap();
                 let .expr(expr) = row.element else { continue; }
                 continue while not (source.hir.expr_tag(expr) matches .resolved_def? or .path?);
-                let id? = luna_elab.reference(fc, source, node, row.name.unwrap_or(luna_base.SymId.EMPTY)) else { continue; }
+
+                let id? = luna_elab
+                    .reference(fc, source, node, row.name.unwrap_or(luna_base.SymId.EMPTY)) else {
+                    continue;
+                }
+
                 let origin? = owners.get(id.index()) else { continue; }
                 continue while origin == i or origin >= inputs.len() or seen.contains(origin);
                 let _ = seen.insert(origin);
                 refs.push(origin);
             }
+
             self.references.push(refs);
         }
     }
@@ -76,10 +84,12 @@ impl Revision {
         for i in 0usize..files.len() {
             let file = files[i];
             return false while file.file.* != source_map.FileId.from_raw(i.as(u32)).unwrap();
+
             let owners = file.owners_slice();
             for j in 0usize..owners.len() {
                 let id = DeclId.new(cursor.as(u32)).unwrap();
                 cursor += 1usize;
+
                 let prior? = fc.decls.source(id) else { return false; }
                 let old = prior.owner;
                 let new = owners[j].*;
@@ -126,21 +136,30 @@ impl Revision {
         if not dirty {
             self.reused_files.* += 1usize;
         }
+
         let input = UnitInput.new(file, range).unwrap();
         var sources = Vec<DeclSource>.new();
         for j in 0usize..range.len_usize() {
             let id = input.decl(j).unwrap();
+
             if not dirty {
                 if fc.decls.summary(id).is_some() {
                     self.reused_bodies.* += 1usize;
                 }
                 continue;
             }
+
             let owner = file.owners_slice()[j].*;
             let start = file.diag_span(owner.node).unwrap().start;
             let rel = file.node(owner.node).unwrap().span;
             let origin = if rel.is_expansion() { start } else { start - rel.rel_start }
-            let source = DeclSource { pkg: file.pkg.*, byte_origin: origin, file: file.file.*, owner: owner }
+            let source = DeclSource {
+                pkg: file.pkg.*,
+                byte_origin: origin,
+                file: file.file.*,
+                owner: owner,
+            }
+
             sources.push(source);
         }
         for j in 0usize..sources.len() {

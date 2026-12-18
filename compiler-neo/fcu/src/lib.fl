@@ -28,7 +28,15 @@ use flimg_terms;
 use image_tests;
 use term_tests;
 pub use flimg_body.MappedBody;
-pub use impl_index.{BLANKET, FrozenImplIndex, ImplEntry, ImplIndexBuilder, ImplPhase, ImplRequirement, NAMED}
+pub use impl_index.{
+    BLANKET,
+    FrozenImplIndex,
+    ImplEntry,
+    ImplIndexBuilder,
+    ImplPhase,
+    ImplRequirement,
+    NAMED,
+}
 use concurrency_tests;
 use relocation_tests;
 pub use ready.ReadyRoot;

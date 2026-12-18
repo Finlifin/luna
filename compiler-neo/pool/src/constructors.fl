@@ -71,7 +71,8 @@ impl:constructors SemanticPool<.A = A, .allocator = alloc> where A :- Allocator,
         tag.raw match {
             16u8 or 24u8 or 25u8 or 29u8 or 31u8 or 40u8 or 45u8..=57u8 or 59u8..=71u8 => .comptime_val,
             17u8 or 41u8..=43u8 => .runtime_val,
-            33u8 => if self.extra_word(id, 1usize) == TermId.TY_TYPE.raw_u32() { .ty } else { .comptime_val },
+            33u8 =>
+                if self.extra_word(id, 1usize) == TermId.TY_TYPE.raw_u32() { .ty } else { .comptime_val },
             36u8 => decoded_sort(self.data_of(id) / 65536u32),
             37u8 or 38u8 => {
                 let (_, _, code) = self.bound_parts(id);
@@ -125,7 +126,8 @@ impl:constructors SemanticPool<.A = A, .allocator = alloc> where A :- Allocator,
                 return error PoolErr.InvalidReference while DeclId.new(raw).is_none();
             }
         }
-        return error PoolErr.InvalidPayload while tag == RawTermTag.EFFECT_QUALIFIED and (cursor.next_op != words.len() or cursor.second != ops);
+        return error PoolErr.InvalidPayload while tag == RawTermTag.EFFECT_QUALIFIED
+            and (cursor.next_op != words.len() or cursor.second != ops);
         self.insert_term(tag, data, words, local)
     }
 
@@ -144,14 +146,17 @@ impl:constructors SemanticPool<.A = A, .allocator = alloc> where A :- Allocator,
         var words = Vec<u32, .A = A, .allocator = alloc>.new();
         words.try_push(result.raw_u32())!;
         words.try_push(0u32)!;
+
         var core = result;
         while self.tag_of(core) == RawTermTag.ERROR_QUALIFIED {
             for i in 2usize..self.extra_slice(core).len_usize() {
                 words.try_push(self.extra_word(core, i).unwrap())!;
             }
+
             core = TermId.from_raw(self.extra_word(core, 0usize).unwrap()).unwrap();
         }
         words.set(0usize, core.raw_u32());
+
         for i in 0usize..errors.len() {
             words.try_push(errors[i].*.raw_u32())!;
         }
@@ -163,25 +168,30 @@ impl:constructors SemanticPool<.A = A, .allocator = alloc> where A :- Allocator,
             let h = self.content_hash(TermId.from_raw(word).unwrap());
             var j = end;
             var duplicate = false;
+
             while j > 2usize {
                 let prev = words.get(j - 1usize).unwrap();
                 if prev == word {
                     duplicate = true;
                     break;
                 }
+
                 let ph = self.content_hash(TermId.from_raw(prev).unwrap());
                 break while ph < h or (ph == h and prev < word);
                 j -= 1usize;
             }
+
             continue while duplicate;
             var pos = end;
             while pos > j {
                 words.set(pos, words.get(pos - 1usize).unwrap());
                 pos -= 1usize;
             }
+
             words.set(j, word);
             end += 1usize;
         }
+
         words.truncate(end);
         words.set(1usize, (end - 2usize).as(u32));
         self.try_intern(RawTermTag.ERROR_QUALIFIED, 0u32, words.as_slice())
@@ -203,7 +213,12 @@ impl:constructors SemanticPool<.A = A, .allocator = alloc> where A :- Allocator,
         self.try_intern(RawTermTag.EFFECT_QUALIFIED, 0u32, words.as_slice())
     }
 
-    pub fn effect_result(*self, result: TermId, op: DeclId, args: Slice<TermId>) -> !DecideAllocErr(alloc) TermId {
+    pub fn effect_result(
+        *self,
+        result: TermId,
+        op: DeclId,
+        args: Slice<TermId>,
+    ) -> !DecideAllocErr(alloc) TermId {
         deliver_alloc<alloc>(self.try_effect_result(result, op, args))
     }
 }

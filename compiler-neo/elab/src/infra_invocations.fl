@@ -61,37 +61,57 @@ impl Invocations {
         error ElabErr.UnresolvedMandatoryObligation
     }
 
-    fn evaluate(*self, pt: *PerThread<fc>, source: UnitInput) -> #emit_diag !ElabErr void where quote fc: *Fcu {
+    fn evaluate(
+        *self,
+        pt: *PerThread<fc>,
+        source: UnitInput,
+    ) -> #emit_diag !ElabErr void where quote fc: *Fcu {
         let site = self.pending.*.ok_or(ElabErr.InvalidDeclaration)!;
         let d = site.callee;
         let input = source.for_decl(d).ok_or(ElabErr.InvalidDeclaration)!;
         let owner = input.owner(d).ok_or(ElabErr.InvalidDeclaration)!;
         return error ElabErr.InvalidCall while owner.body.is_none();
         pt.observe(Observation.new(.src_body_hash, d.raw_u32().as(u64), owner.body_hash));
+
         var unit = UnitElab<>.new(d);
         unit.ref.subst.extend_from_slice(self.substitutions.as_slice());
         sigs.bind_parameters<fc>(input, unit.ref)!;
+
         let result = TypeRef.pure_core(site.domain);
         unit.result = result;
         unit.expected = site.domain;
+
         let value = exprs.elaborate_body(pt, input, unit.ref)#! {
             err => {
                 self.diagnosed.* = true;
+
                 return error err;
             },
         }
+
         infra_eval.flush_source_diags(unit.ref)#!;
         let freeze.Frozen { body, keys } = freeze.freeze<fc>(unit, value)!;
         return error ElabErr.FreezeFailed while not keys.is_empty();
+
         var budget = VmBudget.default_budget();
         budget.max_steps = self.remaining.*;
         let term = infra_eval
-            .eval_frozen(pt, body.ref, self.args.as_slice(), budget.ref, .input = input, .caller = site.caller, .next_site = self.next_site)#! {
+            .eval_frozen(
+                pt,
+                body.ref,
+                self.args.as_slice(),
+                budget.ref,
+                .input = input,
+                .caller = site.caller,
+                .next_site = self.next_site,
+            )#! {
             err => {
                 self.diagnosed.* = err == ElabErr.ComptimeFailed;
+
                 return error err;
             },
         }
+
         return error ElabErr.InvalidType while site.domain == TermId.TY_TYPE and fc.pool.sort(term) != .ty;
         self.remaining.* = budget.max_steps.saturating_sub(1u64);
         self.done.push(Answer { site: site, value: term });

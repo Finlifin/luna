@@ -61,7 +61,9 @@ use stream.tokenize_file;
 use errors.LexErr;
 use source_map.FileId;
 
-fn read_tokens(strings: *StringPool<>) -> !LexErr TokenStream<map, file> where quote map: *SourceMap, quote file: FileId {
+fn read_tokens(
+    strings: *StringPool<>,
+) -> !LexErr TokenStream<map, file> where quote map: *SourceMap, quote file: FileId {
     tokenize_file<map, file>(strings)# {
         emit_diag(_) => std.panic.panic("unexpected lexical error"),
     }

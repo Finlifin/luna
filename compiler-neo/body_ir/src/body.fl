@@ -32,17 +32,25 @@ where
     quote alloc: lift *A,
 {
     pub fn new() -> Self {
-        Self { cores: Vec<TermId, .A = A, .allocator = alloc>.new(), envs: Vec<RuntimeEnvId, .A = A, .allocator = alloc>.new() }
+        Self {
+            cores: Vec<TermId, .A = A, .allocator = alloc>.new(),
+            envs: Vec<RuntimeEnvId, .A = A, .allocator = alloc>.new(),
+        }
     }
 
     pub fn len(*self) -> usize = self.cores.len();
+
     pub fn has_envs_allocated(*self) -> bool = self.envs.capacity() != 0usize;
 
     pub fn env_bytes(*self) -> usize = self.envs.len() * Type.size_of(RuntimeEnvId);
 
     pub fn get(*self, idx: usize) -> ?TypeRef {
         let core? = self.cores.get(idx) else { return null; }
-        let env = if self.envs.len() > idx { self.envs.get(idx).unwrap_or(RuntimeEnvId.EMPTY) } else { RuntimeEnvId.EMPTY }
+        let env = if self.envs.len() > idx {
+            self.envs.get(idx).unwrap_or(RuntimeEnvId.EMPTY)
+        } else {
+            RuntimeEnvId.EMPTY
+        }
         TypeRef.with_env(core, env)
     }
 
@@ -83,7 +91,13 @@ where
 
     pub fn truncate(*self, n: usize)
     where
-        outcomes modify(self) and kill(self.cores.buffer(), self.envs.buffer()) and read(.heap) and write(.heap) and kill(.heap) and system(),
+        outcomes
+            modify(self)
+                and kill(self.cores.buffer(), self.envs.buffer())
+                and read(.heap)
+                and write(.heap)
+                and kill(.heap)
+                and system(),
     {
         self.cores.truncate(n);
         self.envs.truncate(n);
@@ -312,14 +326,21 @@ where
     }
 
     pub fn expr_count(*self) -> usize = self.hot.len();
+
     pub fn ops_slice(*self) -> &self.hot_view() Slice<RawOp> = self.hot.col(.op);
+
     pub fn op_of(*self, id: ExprId) -> ?RawOp = self.hot.col_get(.op, id.index());
+
     pub fn raw_data_of(*self, id: ExprId) -> ?u64 = self.hot.col_get(.data, id.index());
 
     pub fn ty_of(*self, id: ExprId) -> ?TypeRef {
         let idx = id.index();
         let core? = self.hot.col_get(.core_ty, idx) else { return null; }
-        let env = if self.envs.len() > idx { self.envs.get(idx).unwrap_or(RuntimeEnvId.EMPTY) } else { RuntimeEnvId.EMPTY }
+        let env = if self.envs.len() > idx {
+            self.envs.get(idx).unwrap_or(RuntimeEnvId.EMPTY)
+        } else {
+            RuntimeEnvId.EMPTY
+        }
         TypeRef.with_env(core, env)
     }
 
@@ -339,15 +360,18 @@ where
         let dense = ty.has_runtime_env() or not self.envs.is_empty();
         self.spans.try_reserve(1usize)!;
         self.hot.try_reserve(1usize)!;
+
         if dense {
             self.envs.try_reserve(idx + 1usize - self.envs.len())!;
             while self.envs.len() < idx {
                 self.envs.try_push(RuntimeEnvId.EMPTY)!;
             }
+
             self.envs.try_push(ty.env)!;
         }
         self.hot.try_push(BodyHotRow { op: op, data: data, core_ty: ty.core })!;
         self.spans.try_push(span)!;
+
         var flags = self.flags.*;
         flags.has_runtime_envs = dense;
         flags.mentions_str = flags.mentions_str or ty.core == TermId.TY_STR or op == RawOp.LIT_STR;
@@ -357,14 +381,22 @@ where
             op == RawOp.RESIDUAL_COMPTIME => flags.has_residual_comptime = true,
             op == RawOp.INLINE_CONTROL => flags.has_inline_control = true,
             op == RawOp.ASYNC_EFFECT => flags.has_async_effect = true,
-            op == RawOp.EFFECT_REQUEST and data'bitvec[0..8].as(u8) >= 2u8 => flags.has_capturing_effect = true,
+            op == RawOp.EFFECT_REQUEST
+                and data'bitvec[0..8].as(u8) >= 2u8 => flags.has_capturing_effect = true,
             else => {},
         }
+
         self.flags.* = flags;
         ExprId.new(idx.as(u32)).unwrap()
     }
 
-    pub fn push_expr(*self, op: RawOp, data: u64, ty: TypeRef, span: ItemRelSpan) -> !DecideAllocErr(alloc) ExprId
+    pub fn push_expr(
+        *self,
+        op: RawOp,
+        data: u64,
+        ty: TypeRef,
+        span: ItemRelSpan,
+    ) -> !DecideAllocErr(alloc) ExprId
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))

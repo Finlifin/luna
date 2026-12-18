@@ -26,6 +26,7 @@ fn trait_head(b: *Binder, id: HirNodeId, args: *Vec<TermId>, .subject: ?TermId =
     var positional = Vec<TermId>.new();
     var names = Vec<SymId>.new();
     var named = Vec<TermId>.new();
+
     if call {
         b.actuals(id, positional.ref, names.ref, named.ref)!;
     }
@@ -35,11 +36,22 @@ fn trait_head(b: *Binder, id: HirNodeId, args: *Vec<TermId>, .subject: ?TermId =
     if input.for_decl(decl) is scope? do {
         var binder = b.nested(decl)!;
         binder.trait_subject = subject;
+
         let owner = scope.owner(decl).unwrap();
         return error ElabErr.InvalidType while not (owner.item_tag matches .trait_def or .deriver_def);
         var values = Vec<TypeRef>.new();
         var subst = Vec<TypeRef>.new();
-        b.bind_arguments(binder.ref, owner.node, false, positional.as_slice(), names.as_slice(), named.as_slice(), values.ref, subst.ref)!;
+        b
+            .bind_arguments(
+                binder.ref,
+                owner.node,
+                false,
+                positional.as_slice(),
+                names.as_slice(),
+                named.as_slice(),
+                values.ref,
+                subst.ref,
+            )!;
         for i in 0usize..values.len() {
             args.push(values.get(i).unwrap().core);
         }
@@ -50,7 +62,12 @@ fn trait_head(b: *Binder, id: HirNodeId, args: *Vec<TermId>, .subject: ?TermId =
     decl
 }
 
-fn trait_requirements(b: *Binder, x: TermId, request: HirNodeId, obligations: *Vec<ImplRequirement>) -> !ElabErr void {
+fn trait_requirements(
+    b: *Binder,
+    x: TermId,
+    request: HirNodeId,
+    obligations: *Vec<ImplRequirement>,
+) -> !ElabErr void {
     let fc = b.fc.*;
     let bounds = infra_contracts.conjuncts<fc>(b.input.*, request, .join = "+")!;
     for i in 0usize..bounds.len() {
@@ -68,28 +85,40 @@ fn trait_requirements(b: *Binder, x: TermId, request: HirNodeId, obligations: *V
 -- Beta-reduce pure proposition calls into the same constraint tree as the
 -- caller. Only a complete expression body is eligible. Dropping a sibling
 -- statement or an unproved precondition would change candidate validity.
-fn predicate_call(b: *Binder, id: HirNodeId, obligations: *Vec<ImplRequirement>, depth: u32, negated: bool) -> !ElabErr void {
+fn predicate_call(
+    b: *Binder,
+    id: HirNodeId,
+    obligations: *Vec<ImplRequirement>,
+    depth: u32,
+    negated: bool,
+) -> !ElabErr void {
     let input = b.input.*;
     let head = b.child(id, 0usize)!;
     let .expr(expr) = input.hir.element(head).unwrap() else { return error ElabErr.InvalidCall; }
     let kind = input.hir.expr_tag(expr).unwrap();
+
     if kind == .projection and input.resolved(head).is_none() {
         return error ElabErr.Unsupported;
     }
-    return error ElabErr.Unsupported while not (kind matches .path or .resolved_def or .projection or .nf_call);
+
+    return error ElabErr.Unsupported while not (kind
+        matches .path or .resolved_def or .projection or .nf_call);
     let pool = b.fc.*.pool;
     let call = b.recipe(id, false, .deferred = true)!;
     return error ElabErr.Unsupported while pool.tag_of(call) != RawTermTag.COMPTIME_CALL;
     return error ElabErr.TypeMismatch while pool.extra_word(call, 1usize) != TermId.TY_BOOL.raw_u32();
+
     let decl = DeclId.new(pool.extra_word(call, 0usize).unwrap()).ok_or(ElabErr.InvalidCall)!;
     var callee = b.nested(decl)!;
     var args = Vec<TypeRef>.new();
+
     for i in 4usize..pool.extra_slice(call).len_usize() {
         let term = TermId.from_raw(pool.extra_word(call, i).unwrap()).ok_or(ElabErr.InvalidCall)!;
         return error ElabErr.InvalidType while pool.sort(term) == .runtime_val;
         return error ElabErr.Unsupported while pool.tag_of(term) == RawTermTag.COMPTIME_CALL;
         args.push(TypeRef.pure_core(term));
     }
+
     let n = pool.extra_word(call, 2usize).unwrap().as(usize);
     let body = pure_expression(callee.ref, args.as_slice(), n)!;
     callee.alias_args = args.as_slice();
@@ -102,14 +131,18 @@ fn predicate_call(b: *Binder, id: HirNodeId, obligations: *Vec<ImplRequirement>,
 fn pure_expression(callee: *Binder, args: Slice<TypeRef>, n: usize) -> !ElabErr HirNodeId {
     let pool = callee.fc.*.pool;
     let owner = callee.owner.*;
-    return error ElabErr.Unsupported while owner.item_tag != .fn_def or not owner.modifiers.is_comptime or not owner.modifiers.is_pure;
+    return error ElabErr.Unsupported while owner.item_tag != .fn_def
+        or not owner.modifiers.is_comptime
+        or not owner.modifiers.is_pure;
     let hir = callee.input.hir.*;
     var body = owner.body.ok_or(ElabErr.Unsupported)!;
     let .expr(wrapper) = hir.element(body).unwrap() else { return error ElabErr.Unsupported; }
+
     if hir.expr_tag(wrapper) == .block_expr {
         let block = hir.node(body).unwrap();
         return error ElabErr.Unsupported while block.children.len != 1u32;
         body = callee.child(body, 0usize)!;
+
         let .expr(tail) = hir.element(body).unwrap() else { return error ElabErr.Unsupported; }
         if hir.expr_tag(tail) == .return_expr {
             body = callee.child(body, 0usize)!;
@@ -117,6 +150,7 @@ fn pure_expression(callee: *Binder, args: Slice<TypeRef>, n: usize) -> !ElabErr 
             return error ElabErr.InvalidType while block.flags != 0u16;
         }
     }
+
     var where_at = 0usize;
     var pos = n;
     for i in 0usize..hir.node(owner.node).unwrap().children.len_usize() {
@@ -128,17 +162,21 @@ fn pure_expression(callee: *Binder, args: Slice<TypeRef>, n: usize) -> !ElabErr 
                 where_at += 1usize;
                 where_at - 1usize
             },
+
             .clause(.parameter) => {
                 pos += 1usize;
                 pos - 1usize
             },
+
             .clause(_) => return error ElabErr.Unsupported,
             _ => continue,
         }
+
         let actual = args.get(at).ok_or(ElabErr.InvalidCall)!;
         let sort = callee.domain_sort(edge, node);
         return error ElabErr.TypeMismatch while sort == 0u32 != (pool.sort(actual.core) == .ty);
     }
+
     return error ElabErr.InvalidCall while where_at != n or pos != args.len();
     body
 }
@@ -160,37 +198,50 @@ fn family_result(b: *Binder, call: TermId) -> !ElabErr ?TermId {
         let j = if i < 4usize { i } else { i + 1usize }
         return null while pool.extra_word(source, i) != pool.extra_word(call, j);
     }
+
     var signature = b.nested(member)!;
     let annotation = signature.expression(signature.owner.node, 0usize).ok_or(ElabErr.InvalidType)!;
     let .expr(kind) = signature.input.hir.element(annotation).unwrap() else { return null; }
     return null while signature.input.hir.expr_tag(kind) != .ty_fn;
+
     let value? = implementation_value(b, name)! else { return null; }
     let tag = pool.tag_of(value);
     return null while tag != RawTermTag.VAL_FN and tag != RawTermTag.VAL_FN_NULLARY;
-    let head = if tag == RawTermTag.VAL_FN { pool.extra_word(value, 0usize).unwrap() } else { pool.data_of(value) }
+
+    let head = if tag == RawTermTag.VAL_FN {
+        pool.extra_word(value, 0usize).unwrap()
+    } else {
+        pool.data_of(value)
+    }
+
     let decl = DeclId.new(head).ok_or(ElabErr.InvalidDeclaration)!;
     var callee = b.nested(decl)!;
     return null while callee.owner.item_tag != .fn_def;
+
     var args = Vec<TypeRef>.new();
     for i in 2usize..pool.extra_slice(value).len_usize() {
         let arg = TermId.from_raw(pool.extra_word(value, i).unwrap()).ok_or(ElabErr.InvalidType)!;
         args.push(TypeRef.pure_core(arg));
     }
+
     let n = args.len();
     for i in 5usize + pool.extra_word(call, 3usize).unwrap().as(usize)..pool.extra_slice(call).len_usize() {
         let arg = TermId.from_raw(pool.extra_word(call, i).unwrap()).ok_or(ElabErr.InvalidType)!;
         return null while pool.sort(arg) == .runtime_val or pool.tag_of(arg) == RawTermTag.COMPTIME_CALL;
         args.push(TypeRef.pure_core(arg));
     }
+
     let body = pure_expression(callee.ref, args.as_slice(), n)! {
         .Unsupported => return null,
         e => return error e,
     }
+
     callee.alias_args = args.as_slice();
     let result = callee.ref.resolve(body)! {
         .Unsupported or .InvalidExpression or .InvalidCall => return null,
         e => return error e,
     }
+
     return null while pool.sort(result) != .ty;
     result
 }
@@ -198,56 +249,88 @@ fn family_result(b: *Binder, call: TermId) -> !ElabErr ?TermId {
 -- Adjacent requirements form a conjunction. Each disjunction records
 -- both subtree sizes, so a rejected branch can roll back all of its facts
 -- before trying the other branch in the same candidate transaction.
-fn requirements(b: *Binder, id: HirNodeId, obligations: *Vec<ImplRequirement>, .depth: u32 = 0u32, .negated: bool = false) -> !ElabErr void {
+fn requirements(
+    b: *Binder,
+    id: HirNodeId,
+    obligations: *Vec<ImplRequirement>,
+    .depth: u32 = 0u32,
+    .negated: bool = false,
+) -> !ElabErr void {
     return error ElabErr.BudgetExhausted while depth >= 256u32 or obligations.len() >= 65536usize;
     let fc = b.fc.*;
     let input = b.input.*;
     let .expr(expr) = input.hir.element(id).unwrap() else { return error ElabErr.InvalidType; }
     let tag = input.hir.expr_tag(expr).unwrap();
     let op = infra_contracts.op<fc>(input, id);
+
     if tag == .lit {
         let value = b.resolve(id)!;
         return error ElabErr.TypeMismatch while fc.pool.tag_of(value) != RawTermTag.VAL_BOOL;
         obligations.push(.equal(value, if negated { TermId.VAL_FALSE } else { TermId.VAL_TRUE }));
         return;
     }
+
     if tag == .unary and op == "not" {
-        return requirements(b, b.child(id, 0usize)!, obligations, .depth = depth + 1u32, .negated = not negated);
+        return requirements(
+            b,
+            b.child(id, 0usize)!,
+            obligations,
+            .depth = depth + 1u32,
+            .negated = not negated,
+        );
     }
+
     if tag == .call {
         let head = b.child(id, 0usize)!;
-        let .test_type(axis)? = type_members.resolve(b, head)! else { return predicate_call(b, id, obligations, depth, negated); }
+        let .test_type(axis)? = type_members.resolve(b, head)! else {
+            return predicate_call(b, id, obligations, depth, negated);
+        }
+
         return error ElabErr.InvalidCall while input.hir.node(id).unwrap().children.len != 2u32;
         let x = b.resolve(b.child(id, 1usize)!)!;
         return error ElabErr.InvalidType while fc.pool.sort(x) != .ty;
         obligations.push(.test_type(x, axis + negated.select(0x80000000u32, 0u32)));
         return;
     }
+
     return error ElabErr.Unsupported while tag != .binary;
     let left = b.child(id, 0usize)!;
     let right = b.child(id, 1usize)!;
+
     if op == "and" or op == "or" {
         let either = op == "or" != negated;
         let at = obligations.len();
+
         if either {
             obligations.push(.either(0u32, 0u32));
         }
+
         requirements(b, left, obligations, .depth = depth + 1u32, .negated = negated)!;
         let mid = obligations.len();
         requirements(b, right, obligations, .depth = depth + 1u32, .negated = negated)!;
+
         if either {
             let n = obligations.len();
             return error ElabErr.BudgetExhausted while n > u32.MAX.as(usize);
             obligations.set(at, .either((mid - at - 1usize).as(u32), (n - mid).as(u32)));
         }
+
         return;
     }
     let x = b.resolve(left)!;
     op match {
         "==" or "!=" => {
             let y = b.resolve(right)!;
-            obligations.push(if op == "==" != negated { ImplRequirement.equal(x, y) } else { ImplRequirement.unequal(x, y) });
+            obligations
+                .push(
+                    if op == "==" != negated {
+                        ImplRequirement.equal(x, y)
+                    } else {
+                        ImplRequirement.unequal(x, y)
+                    },
+                );
         },
+
         ":-" if not negated => trait_requirements(b, x, right, obligations)!,
         _ => return error ElabErr.Unsupported,
     }
@@ -265,20 +348,29 @@ fn associated_function(b: *Binder, member: DeclId, body: HirNodeId, applied: boo
     let scope? = input.for_decl(target) else { return null; }
     let owner = scope.owner(target).ok_or(ElabErr.InvalidDeclaration)!;
     return null while not (owner.item_tag matches .fn_def or .fn_decl);
+
     var binding = b.nested(member)!;
     let annotation = binding.expression(binding.owner.node, 0usize).ok_or(ElabErr.InvalidType)!;
     let expected = binding.resolve(annotation)!;
     return error ElabErr.TypeMismatch while sigs.function_core(fc, expected).is_none();
-    let value = if applied { b.apply(body)! } else { b.apply_terms(target, Slice<TermId>.empty(), Slice<SymId>.empty(), Slice<TermId>.empty())! }
+
+    let value = if applied {
+        b.apply(body)!
+    } else {
+        b.apply_terms(target, Slice<TermId>.empty(), Slice<SymId>.empty(), Slice<TermId>.empty())!
+    }
+
     let kind = fc.pool.tag_of(value);
     return error ElabErr.TypeMismatch while kind != RawTermTag.VAL_FN and kind != RawTermTag.VAL_FN_NULLARY;
     var fn_scope = b.nested(target)!;
     var captures = Vec<TypeRef>.new();
+
     if kind == RawTermTag.VAL_FN {
         for i in 0usize..fc.pool.extra_word(value, 1usize).unwrap().as(usize) {
             let t = TermId.from_raw(fc.pool.extra_word(value, i + 2usize).unwrap()).unwrap();
             captures.push(TypeRef.pure_core(t));
         }
+
         fn_scope.alias_args = captures.as_slice();
     }
     let attrs = infra_attrs.read(fn_scope.ref)!;
@@ -296,11 +388,13 @@ fn associated_value(b: *Binder, decl: DeclId, body: HirNodeId) -> !ElabErr TermI
     let h = b.input.hir.*;
     let .expr(e) = h.element(body).unwrap() else { return error ElabErr.InvalidDeclaration; }
     let kind = h.expr_tag(e).unwrap();
+
     if kind matches .resolved_def or .path or .projection or .nf_call {
         if associated_function(b, decl, body, kind == .nf_call)! is value? do {
             return value;
         }
     }
+
     return b.resolve(body) while kind != .closure;
     let fc = b.fc.*;
     var nested = b.nested(decl)!;
@@ -311,20 +405,27 @@ fn associated_value(b: *Binder, decl: DeclId, body: HirNodeId) -> !ElabErr TermI
     let count = h.node(body).unwrap().children.len_usize();
     return error ElabErr.TypeMismatch while count < arity + 1usize or count > arity + 2usize;
     nested.frames += 1u32;
+
     for i in 0usize..arity {
         let child = nested.child(body, i)!;
         let param = h.node(child).unwrap();
         return error ElabErr.TypeMismatch while not (param.element matches .clause(.parameter));
+
         let ty = TermId.from_raw(fc.pool.extra_word(sig, i + 2usize).unwrap()).unwrap();
-        return error ElabErr.TypeMismatch while not param.children.is_empty() and nested.parameter(child)! != ty;
+        return error ElabErr.TypeMismatch while not param.children.is_empty()
+            and nested.parameter(child)! != ty;
         let name = param.name.ok_or(ElabErr.InvalidDeclaration)!;
         let sort = if ty == TermId.TY_TYPE { 0u32 } else { 1u32 }
-        nested.params.push(sigs.CallableParam { name: name, frame: nested.frames, index: i.as(u32), sort: sort });
+        nested
+            .params
+            .push(sigs.CallableParam { name: name, frame: nested.frames, index: i.as(u32), sort: sort });
     }
+
     if count == arity + 2usize {
         let result = nested.result_type(nested.child(body, arity)!)!;
         return error ElabErr.TypeMismatch while fc.pool.extra_word(sig, 0usize) != result.raw_u32();
     }
+
     var captures = Vec<TermId>.new();
     let owner = b.owner.node.*;
     for i in 0usize..h.node(owner).unwrap().children.len_usize() {
@@ -334,11 +435,13 @@ fn associated_value(b: *Binder, decl: DeclId, body: HirNodeId) -> !ElabErr TermI
         -- Quote parameters live in the receiver runtime substitution. They
         -- neither allocate comptime argument slots nor shift bound indices.
         continue while has(clause.flags, 1u16);
+
         let name = clause.name.ok_or(ElabErr.InvalidDeclaration)!;
         let argument = b.binding(name)!.ok_or(ElabErr.InvalidDeclaration)!;
         return error ElabErr.InvalidDeclaration while fc.pool.sort(argument) == .runtime_val;
         captures.push(argument);
     }
+
     return fc.pool.alloc_term(RawTermTag.VAL_FN_NULLARY, decl.raw_u32()) while captures.is_empty();
     fc.pool.application(RawTermTag.VAL_FN, decl, captures.as_slice())
 }
@@ -375,7 +478,8 @@ fn method_for_impl(b: *Binder, name: SymId) -> !ElabErr ?DeclId {
         let .item(item) = h.element(id).unwrap() else { continue; }
         let method = h.owner(item).unwrap();
         continue while method.name != name;
-        return error ElabErr.InvalidDeclaration while found.is_some() or not (method.item_tag matches .fn_def or .fn_decl);
+        return error ElabErr.InvalidDeclaration while found.is_some()
+            or not (method.item_tag matches .fn_def or .fn_decl);
         found = b.input.*.decl(item.index()).ok_or(ElabErr.InvalidDeclaration)!;
     }
     found
@@ -400,37 +504,46 @@ fn associated_slots(
         let meta = fc.metadata(iface)! {
             _ => return error ElabErr.InvalidDeclaration,
         }
+
         for i in 0usize..meta.associated.len_usize() {
             let member = fc.associated(iface, i)! {
                 _ => return error ElabErr.InvalidDeclaration,
             }
+
             let data = fc.metadata(member)! {
                 _ => return error ElabErr.InvalidDeclaration,
             }
+
             let value? = implementation_value(b, data.name)! else {
                 skipped.push(member);
                 continue;
             }
+
             for j in 0usize..skipped.len() {
                 out.push(projection(b, iface, skipped.get(j).unwrap(), subject, args));
             }
+
             skipped.clear();
             out.push(value);
             filled += 1usize;
         }
+
         return filled;
     }
     var scope = b.nested(iface)!;
     scope.trait_subject = subject;
+
     var actuals = Vec<TypeRef>.new();
     for i in 0usize..args.len() {
         let term = args[i].*;
         continue while fc.pool.sort(term) == .runtime_val;
         actuals.push(TypeRef.pure_core(term));
     }
+
     scope.alias_args = actuals.as_slice();
     let parent = file.owner(iface).unwrap();
     let hir = file.hir;
+
     for i in 0usize..hir.node(parent.node).unwrap().children.len_usize() {
         let node = hir.child(parent.node, i).unwrap();
         let .item(item) = hir.element(node).unwrap() else { continue; }
@@ -438,25 +551,34 @@ fn associated_slots(
         let member = file.decl(item.index()).unwrap();
         var child = scope.nested(member)!;
         let phase = parent.modifiers.is_comptime or infra_attrs.read(child.ref)!.phase;
+
         if phase != b.owner.modifiers.is_comptime.* {
             skipped.push(member);
             continue;
         }
+
         if declaration.item_tag != .assoc_decl {
             if declaration.item_tag matches .fn_def or .fn_decl {
                 let method = method_for_impl(b, declaration.name)!;
+
                 if method is implementation? do {
-                    methods.push(infra_methods.MethodPair { contract: member, implementation: implementation });
+                    methods
+                        .push(
+                            infra_methods.MethodPair { contract: member, implementation: implementation },
+                        );
                 } else {
                     return error ElabErr.InvalidDeclaration while declaration.body.is_none();
                 }
             }
+
             skipped.push(member);
             continue;
         }
+
         for j in 0usize..skipped.len() {
             out.push(projection(b, iface, skipped.get(j).unwrap(), subject, args));
         }
+
         skipped.clear();
         if implementation_value(b, declaration.name)! is value? do {
             out.push(value);
@@ -466,6 +588,7 @@ fn associated_slots(
             out.push(associated_value(scope.ref, member, body)!);
         }
     }
+
     for i in 0usize..methods.len() {
         let pair = methods.get(i).unwrap();
         if pending is queue? do {
@@ -477,7 +600,11 @@ fn associated_slots(
     filled
 }
 
-fn entry_for(b: *Binder, builder: *ImplIndexBuilder, .pending: ?*Vec<infra_methods.SignatureObligation> = null) -> !ElabErr ImplEntry {
+fn entry_for(
+    b: *Binder,
+    builder: *ImplIndexBuilder,
+    .pending: ?*Vec<infra_methods.SignatureObligation> = null,
+) -> !ElabErr ImplEntry {
     let row = b.owner.*;
     let hir = b.input.hir.*;
     let inherent = row.item_tag == .impl_def;
@@ -489,15 +616,18 @@ fn entry_for(b: *Binder, builder: *ImplIndexBuilder, .pending: ?*Vec<infra_metho
         let edge? = b.expression(row.node, 0usize) else { return error ElabErr.InvalidDeclaration; }
         trait_head(b, edge, arguments.ref, .subject = subject)!
     }
+
     if not inherent and not row.modifiers.is_unsafe {
         if b.fc.*.decls.source(trait_id) is iface? do {
             return error ElabErr.InvalidDeclaration while iface.owner.modifiers.is_unsafe;
         }
     }
+
     var params = 0u32;
     var supplied = 0usize;
     var types = Vec<TermId>.new();
     var obligations = Vec<ImplRequirement>.new();
+
     for i in 0usize..hir.node(row.node).unwrap().children.len_usize() {
         let id = b.child(row.node, i)!;
         let node = hir.node(id).unwrap();
@@ -507,37 +637,46 @@ fn entry_for(b: *Binder, builder: *ImplIndexBuilder, .pending: ?*Vec<infra_metho
                     let bound = b.fc.*.pool.try_bound(0u32, params, 0u32).unwrap();
                     trait_requirements(b, bound, b.child(id, 0usize)!, obligations.ref)!;
                 }
+
                 if not has(node.flags, 1u16) {
                     params += 1u32;
                 }
             },
+
             .clause(.derivation_guard) => {
                 let queue = pending.ok_or(ElabErr.UnresolvedMandatoryObligation)!;
                 queue.push(infra_methods.SignatureObligation { owner: b.decl.*, goal: .derivation(id) });
             },
+
             .clause(.requires_clause) => {
                 for j in 0usize..node.children.len_usize() {
                     requirements(b, b.child(id, j)!, obligations.ref)!;
                 }
             },
+
             .item(item) => {
                 let nested = hir.owner(item).unwrap();
                 continue while nested.item_tag != .typealias_def and nested.item_tag != .assoc_decl;
+
                 if not inherent {
                     supplied += 1usize;
                     continue;
                 }
+
                 let body? = nested.body else { continue; }
                 let member = b.input.*.decl(item.index()).ok_or(ElabErr.InvalidDeclaration)!;
                 types.push(associated_value(b, member, body)!);
             },
+
             _ => {},
         }
     }
+
     if not inherent {
         let consumed = associated_slots(b, trait_id, subject, arguments.as_slice(), types.ref, pending)!;
         return error ElabErr.InvalidDeclaration while consumed != supplied;
     }
+
     let depth = structural_precision(b.fc.*.pool, subject).ok_or(ElabErr.InvalidType)!;
     ImplEntry {
         impl_decl: b.decl.*,
@@ -572,6 +711,7 @@ where
     for i in 0usize..input.range.len_usize() {
         let owner = input.hir.owners_slice()[i].*;
         continue while not (owner.item_tag matches .impl_def or .impl_trait_def);
+
         if owner.lexical_parent is parent? do {
             if input.relocate(parent) is decl? do {
                 if input.owner(decl) is enclosing? do {
@@ -579,28 +719,39 @@ where
                 }
             }
         }
+
         var binder = Binder.open(fc, input, input.decl(i).unwrap())!;
         var failure: ?sigs.TypeFailure = null;
         binder.failure = failure.ref;
         binder.obligations = pending;
+
         if pending.is_some() {
             infra_headers.members(fc, input, binder.decl)!;
         }
+
         let candidate = entry_for(binder.ref, builder, .pending = pending)! {
             err => {
                 if failure is at? do {
                     let file = input.for_decl(at.decl).unwrap();
-                    let detail = std.fmt.format("cannot resolve {} in implementation header", file.hir.kind_name(at.node));
+                    let detail =
+                        std
+                            .fmt
+                            .format(
+                                "cannot resolve {} in implementation header",
+                                file.hir.kind_name(at.node),
+                            );
                     diagnostic(file, at.node, 5201u16, detail.as_str())#;
                 } else {
                     diagnostic(input, owner.node, 5201u16, "invalid implementation head or constraint")#;
                 }
+
                 if first.is_none() {
                     first = err;
                 }
                 continue;
             },
         }
+
         if not builder.add_for(fc.pool, candidate) {
             diagnostic(input, owner.node, 5202u16, "implementation cannot be indexed by this subject")#;
             if first.is_none() {
@@ -608,6 +759,7 @@ where
             }
         }
     }
+
     if first is reason? do {
         return error reason;
     }

@@ -26,10 +26,51 @@ test concrete_impl_is_visible_through_assumed_type_equalities {
     let iface = id(8u32);
     let concrete = app(p, TermId.TY_I32);
     var index = ImplIndexBuilder.new();
-    std.panic.assert(index.add_for(p, ImplEntry { impl_decl: id(21u32), trait_decl: iface, subject: concrete, phase: .runtime }));
-    std.panic.assert(index.add(BLANKET, ImplEntry { impl_decl: id(22u32), trait_decl: iface, subject: bound, phase: .runtime, params: 1u32 }));
+    std
+        .panic
+        .assert(
+            index
+                .add_for(
+                    p,
+                    ImplEntry {
+                        impl_decl: id(21u32),
+                        trait_decl: iface,
+                        subject: concrete,
+                        phase: .runtime,
+                    },
+                ),
+        );
+    std
+        .panic
+        .assert(
+            index
+                .add(
+                    BLANKET,
+                    ImplEntry {
+                        impl_decl: id(22u32),
+                        trait_decl: iface,
+                        subject: bound,
+                        phase: .runtime,
+                        params: 1u32,
+                    },
+                ),
+        );
     let generic = app(p, bound);
-    std.panic.assert(index.add_for(p, ImplEntry { impl_decl: id(31u32), trait_decl: id(9u32), subject: generic, phase: .runtime, params: 1u32 }));
+    std
+        .panic
+        .assert(
+            index
+                .add_for(
+                    p,
+                    ImplEntry {
+                        impl_decl: id(31u32),
+                        trait_decl: id(9u32),
+                        subject: generic,
+                        phase: .runtime,
+                        params: 1u32,
+                    },
+                ),
+        );
     unit.ref.impl_index.* = index.freeze();
     var pt = PerThread<unit.ref>.new(0u8);
     var overlay = ImplOverlay<>.new();
@@ -40,14 +81,44 @@ test concrete_impl_is_visible_through_assumed_type_equalities {
         let value = abstract_types[i].*;
         let mark = ptc.checkpoint();
         ptc.assume(.ty_eq(value, concrete));
-        let answer = select_trait_impl(pt.ref, ty(value), iface, empty.as_slice(), .runtime_phase, overlay.ref, inf.ref, ptc.ref);
+        let answer =
+            select_trait_impl(
+                pt.ref,
+                ty(value),
+                iface,
+                empty.as_slice(),
+                .runtime_phase,
+                overlay.ref,
+                inf.ref,
+                ptc.ref,
+            );
         std.panic.assert_eq(witness(answer), id(21u32));
         let .selected(proof) = answer else { std.panic.panic("abstract witness"); }
         std.panic.assert_eq(proof.subject, ty(value));
-        let structural = select_trait_impl(pt.ref, ty(value), id(9u32), empty.as_slice(), .runtime_phase, overlay.ref, inf.ref, ptc.ref);
+        let structural =
+            select_trait_impl(
+                pt.ref,
+                ty(value),
+                id(9u32),
+                empty.as_slice(),
+                .runtime_phase,
+                overlay.ref,
+                inf.ref,
+                ptc.ref,
+            );
         std.panic.assert_eq(witness(structural), id(31u32));
         ptc.rollback(mark);
-        let absent = select_trait_impl(pt.ref, ty(value), iface, empty.as_slice(), .runtime_phase, overlay.ref, inf.ref, ptc.ref);
+        let absent =
+            select_trait_impl(
+                pt.ref,
+                ty(value),
+                iface,
+                empty.as_slice(),
+                .runtime_phase,
+                overlay.ref,
+                inf.ref,
+                ptc.ref,
+            );
         std.panic.assert_eq(witness(absent), id(22u32));
     }
 }
@@ -63,7 +134,20 @@ test pending_match_respects_rigid_sibling_equality {
     let precise = p.application(RawTermTag.NOMINAL, id(1u32), specialized.as_slice());
     let iface = id(8u32);
     var index = ImplIndexBuilder.new();
-    std.panic.assert(index.add_for(p, ImplEntry { impl_decl: id(21u32), trait_decl: iface, subject: precise, phase: .runtime }));
+    std
+        .panic
+        .assert(
+            index
+                .add_for(
+                    p,
+                    ImplEntry {
+                        impl_decl: id(21u32),
+                        trait_decl: iface,
+                        subject: precise,
+                        phase: .runtime,
+                    },
+                ),
+        );
     unit.ref.impl_index.* = index.freeze();
     var pt = PerThread<unit.ref>.new(0u8);
     var overlay = ImplOverlay<>.new();
@@ -75,7 +159,17 @@ test pending_match_respects_rigid_sibling_equality {
     let args = [term];
     let root = inf.try_instantiate(actual, RuntimeEnvId.EMPTY, args.as_slice()).unwrap();
     ptc.assume(.ty_eq(rigid, TermId.TY_I32));
-    let result = select_infer_impl(pt.ref, root, iface, empty.as_slice(), .runtime_phase, overlay.ref, inf.ref, ptc.ref);
+    let result =
+        select_infer_impl(
+            pt.ref,
+            root,
+            iface,
+            empty.as_slice(),
+            .runtime_phase,
+            overlay.ref,
+            inf.ref,
+            ptc.ref,
+        );
     std.panic.assert(result matches .blocked { higher_precision_pending: true, ... });
 }
 
@@ -90,7 +184,21 @@ test sibling_runtime_holes_do_not_pollute_ptc_comparisons {
     let precise = p.application(RawTermTag.NOMINAL, id(1u32), specialized.as_slice());
     let iface = id(8u32);
     var index = ImplIndexBuilder.new();
-    std.panic.assert(index.add_for(p, ImplEntry { impl_decl: id(21u32), trait_decl: iface, subject: precise, phase: .runtime, params: 1u32 }));
+    std
+        .panic
+        .assert(
+            index
+                .add_for(
+                    p,
+                    ImplEntry {
+                        impl_decl: id(21u32),
+                        trait_decl: iface,
+                        subject: precise,
+                        phase: .runtime,
+                        params: 1u32,
+                    },
+                ),
+        );
     unit.ref.impl_index.* = index.freeze();
     var pt = PerThread<unit.ref>.new(0u8);
     var overlay = ImplOverlay<>.new();
@@ -101,10 +209,30 @@ test sibling_runtime_holes_do_not_pollute_ptc_comparisons {
     let subject = TypeRef.with_env(actual, p.intern_env(origins.as_slice()));
     let mark = ptc.checkpoint();
     ptc.assume(.ty_eq(rigid, TermId.TY_I32));
-    let answer = select_trait_impl(pt.ref, subject, iface, empty.as_slice(), .runtime_phase, overlay.ref, inf.ref, ptc.ref);
+    let answer =
+        select_trait_impl(
+            pt.ref,
+            subject,
+            iface,
+            empty.as_slice(),
+            .runtime_phase,
+            overlay.ref,
+            inf.ref,
+            ptc.ref,
+        );
     std.panic.assert_eq(witness(answer), id(21u32));
     ptc.rollback(mark);
-    let miss = select_trait_impl(pt.ref, subject, iface, empty.as_slice(), .runtime_phase, overlay.ref, inf.ref, ptc.ref);
+    let miss =
+        select_trait_impl(
+            pt.ref,
+            subject,
+            iface,
+            empty.as_slice(),
+            .runtime_phase,
+            overlay.ref,
+            inf.ref,
+            ptc.ref,
+        );
     std.panic.assert_eq(miss, SelectOutcome.no_matching_impl);
 }
 
@@ -123,10 +251,24 @@ test protocol_entry_points_share_the_callers_proof_scope {
     let before = inf.checkpoint();
     let mark = ptc.checkpoint();
     ptc.assume(.ty_eq(rigid, TermId.TY_I32));
-    let view = observe_pattern_view(pt.ref, ty(rigid), .variant_view, .runtime_phase, overlay.ref, inf.ref, ptc.ref);
+    let view =
+        observe_pattern_view(
+            pt.ref,
+            ty(rigid),
+            .variant_view,
+            .runtime_phase,
+            overlay.ref,
+            inf.ref,
+            ptc.ref,
+        );
     let .resolved(v) = view else { std.panic.panic("missing pattern view"); }
     std.panic.assert(v.is_stable);
-    std.panic.assert(resolve_capability(pt.ref, ty(rigid), .await_cap, .runtime_phase, overlay.ref, inf.ref, ptc.ref) matches .selected(_));
+    std
+        .panic
+        .assert(
+            resolve_capability(pt.ref, ty(rigid), .await_cap, .runtime_phase, overlay.ref, inf.ref, ptc.ref)
+                matches .selected(_),
+        );
     let traits = classify_resource_traits(pt.ref, ty(rigid), overlay.ref, inf.ref, ptc.ref).unwrap();
     std.panic.assert(traits.is_send and not traits.is_sync);
     std.panic.assert_eq(inf.checkpoint(), before);
@@ -135,10 +277,23 @@ test protocol_entry_points_share_the_callers_proof_scope {
     std
         .panic
         .assert(
-            observe_pattern_view(pt.ref, ty(rigid), .variant_view, .runtime_phase, overlay.ref, inf.ref, ptc.ref)
+            observe_pattern_view(
+                pt.ref,
+                ty(rigid),
+                .variant_view,
+                .runtime_phase,
+                overlay.ref,
+                inf.ref,
+                ptc.ref,
+            )
                 matches .rejected(.no_matching_impl),
         );
-    std.panic.assert(resolve_capability(pt.ref, ty(rigid), .await_cap, .runtime_phase, overlay.ref, inf.ref, ptc.ref) matches .no_matching_impl);
+    std
+        .panic
+        .assert(
+            resolve_capability(pt.ref, ty(rigid), .await_cap, .runtime_phase, overlay.ref, inf.ref, ptc.ref)
+                matches .no_matching_impl,
+        );
     let unresolved = classify_resource_traits(pt.ref, ty(rigid), overlay.ref, inf.ref, ptc.ref).unwrap();
     std.panic.assert(not unresolved.is_send and unresolved.needs_drop);
 }
@@ -181,13 +336,17 @@ test resource_classification_preserves_opaque_and_captured_obligations {
     bind(overlay.ref, .resource(.linear), id(33u32), ty(token));
     let carriers = [nf, closure, tuple];
     for i in 0usize..carriers.as_slice().len() {
-        let traits = classify_resource_traits(pt.ref, ty(carriers[i].*), overlay.ref, inf.ref, ptc.ref).unwrap();
-        std.panic.assert(traits.is_linear and not traits.is_once and not traits.is_send and not traits.is_sync);
+        let traits =
+            classify_resource_traits(pt.ref, ty(carriers[i].*), overlay.ref, inf.ref, ptc.ref).unwrap();
+        std
+            .panic
+            .assert(traits.is_linear and not traits.is_once and not traits.is_send and not traits.is_sync);
     }
     overlay.rollback(track);
     bind(overlay.ref, .resource(.drop), id(34u32), ty(token));
     for i in 0usize..carriers.as_slice().len() {
-        let traits = classify_resource_traits(pt.ref, ty(carriers[i].*), overlay.ref, inf.ref, ptc.ref).unwrap();
+        let traits =
+            classify_resource_traits(pt.ref, ty(carriers[i].*), overlay.ref, inf.ref, ptc.ref).unwrap();
         std.panic.assert(traits.needs_drop and not traits.has_custom_drop);
     }
     let erased = p.alloc_term(RawTermTag.TRAIT_OBJECT_NULLARY, op.raw_u32());
@@ -229,5 +388,9 @@ test inherent_heads_match_structurally_and_rollback_rejected_requirements {
     std.panic.assert_eq(mark, inf.checkpoint());
     std
         .panic
-        .assert(solver.match_inherent(pt.ref, yes, row, .runtime_phase, world.ref, inf.ref, ptc.ref, .fuel = 0u32) matches .failed(.budget_exceeded));
+        .assert(
+            solver
+                .match_inherent(pt.ref, yes, row, .runtime_phase, world.ref, inf.ref, ptc.ref, .fuel = 0u32)
+                matches .failed(.budget_exceeded),
+        );
 }

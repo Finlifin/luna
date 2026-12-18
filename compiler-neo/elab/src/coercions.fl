@@ -56,6 +56,7 @@ impl:coercions Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         if pointer and self.input.builtin_root.*.is_none() {
             return self.pointer_cell(n, value);
         }
+
         let iface = ingest.builtin_trait(fc, self.input.*, "AsCell").ok_or(ElabErr.TypeMismatch)!;
         let name = fc.strings.lookup("as_cell").ok_or(ElabErr.InvalidDeclaration)!;
         let body = self.unit.*.body;
@@ -64,19 +65,25 @@ impl:coercions Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
             .InvalidCall => return error ElabErr.TypeMismatch,
             err => return error err,
         }
+
         let contract = invoke.contract.ok_or(ElabErr.InvalidDeclaration)!;
-        let member = calls.static_target(body.body, invoke.callee, true)!.ok_or(ElabErr.InvalidDeclaration)!;
-        return error ElabErr.InvalidDeclaration while not spec_member(fc, contract)! or not spec_member(fc, member)!;
+        let member =
+            calls.static_target(body.body, invoke.callee, true)!.ok_or(ElabErr.InvalidDeclaration)!;
+        return error ElabErr.InvalidDeclaration while not spec_member(fc, contract)!
+            or not spec_member(fc, member)!;
         let signature = self.value_type(invoke.callee);
         let sig = self.callable(signature.core).ok_or(ElabErr.InvalidCall)!;
         return error ElabErr.InvalidCall while fc.pool.extra_word(sig, 1usize) != 1u32;
+
         let receiver = self.component(signature, self.signature_term(sig, 2usize)!);
         let out = self.component(signature, self.signature_term(sig, 0usize)!);
         return error ElabErr.TypeMismatch while receiver != t or out != ty(TermId.TY_MEMORY_VIEW);
+
         if pointer and direct_referent(self.input.*, member) {
             body.rollback(mark);
             return self.pointer_cell(n, value);
         }
+
         let args = [calls.Argument { source: self.site.*, index: 0usize, value: value }];
         self.emit_call(n, invoke, args.as_slice(), Slice<ExprId>.empty(), out, luna_pool.RuntimeEnvId.EMPTY)
     }
@@ -91,7 +98,8 @@ impl:coercions Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
 
             -- REFINED shares the physical tag. Its predicate is part of
             -- the checked type and must never be erased by this view.
-            return item while fc.pool.extra_slice(item.core).len != 3u32 or fc.pool.extra_word(item.core, 1usize) != TermId.TY_REACHABILITY.raw_u32();
+            return item while fc.pool.extra_slice(item.core).len != 3u32
+                or fc.pool.extra_word(item.core, 1usize) != TermId.TY_REACHABILITY.raw_u32();
             let base = TermId.from_raw(fc.pool.extra_word(item.core, 0usize)?)?;
             item = TypeRef.with_env(base, item.env);
         }
@@ -131,7 +139,8 @@ impl:coercions Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
             return error ElabErr.BudgetExhausted while depth > 128usize;
         }
         let unit = self.unit.*;
-        let traits = luna_resolution.classify_resource_traits(self.pt.*, target, unit.overlay, unit.inf, unit.ptc)! {
+        let traits = luna_resolution
+            .classify_resource_traits(self.pt.*, target, unit.overlay, unit.inf, unit.ptc)! {
             _ => return error ElabErr.TypeMismatch,
         }
         return error ElabErr.TypeMismatch while not traits.is_copy;
@@ -145,9 +154,11 @@ impl:coercions Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
     }
 
     fn prove_refinement(*self, target: TypeRef, subject: TypeRef) -> !ElabErr void {
-        let raw = TermId.from_raw(fc.pool.extra_word(target.core, 1usize).unwrap()).ok_or(ElabErr.InvalidType)!;
+        let raw =
+            TermId.from_raw(fc.pool.extra_word(target.core, 1usize).unwrap()).ok_or(ElabErr.InvalidType)!;
         let condition = self.component(target, raw);
         let tag = fc.pool.tag_of(condition.core);
+
         if tag == RawTermTag.VAL_INT {
             let axis = fc.pool.data_of(condition.core);
             let shape = fc.pool.tag_of(subject.core);
@@ -160,24 +171,46 @@ impl:coercions Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
             } else {
                 luna_resolution.type_kind(fc, subject.core, axis - 16u32)
             }
-            return error ElabErr.TypeMismatch while not result.ok_or(ElabErr.UnresolvedMandatoryObligation)!;
+
+            return error ElabErr.TypeMismatch while not result
+                .ok_or(ElabErr.UnresolvedMandatoryObligation)!;
             return;
         }
-        return error ElabErr.InvalidType while tag != RawTermTag.NOMINAL and tag != RawTermTag.NOMINAL_NULLARY;
+
+        return error ElabErr.InvalidType while tag != RawTermTag.NOMINAL
+            and tag != RawTermTag.NOMINAL_NULLARY;
         let iface = luna_resolution.nominal_head(fc, condition.core).ok_or(ElabErr.InvalidType)!;
         var args = Vec<TypeRef>.new();
+
         if tag == RawTermTag.NOMINAL {
             for i in 2usize..fc.pool.extra_slice(condition.core).len_usize() {
-                let arg = TermId.from_raw(fc.pool.extra_word(condition.core, i).unwrap()).ok_or(ElabErr.InvalidType)!;
+                let arg =
+                    TermId
+                        .from_raw(fc.pool.extra_word(condition.core, i).unwrap())
+                        .ok_or(ElabErr.InvalidType)!;
                 args.push(self.component(condition, arg));
             }
         }
+
         var query = requirements.TraitQuery<fc> { pt: self.pt.*, u: self.unit.* }
-        query.check_trait(subject, iface, args.as_slice(), infra_contracts.trait_phase(fc, iface, self.phase()))
+        query
+            .check_trait(
+                subject,
+                iface,
+                args.as_slice(),
+                infra_contracts.trait_phase(fc, iface, self.phase()),
+            )
     }
 
     fn refine_value(*self, n: HirNode, e: ExprId, target: TypeRef) -> !ElabErr ExprId {
-        let base = self.component(target, TermId.from_raw(fc.pool.extra_word(target.core, 0usize).unwrap()).ok_or(ElabErr.InvalidType)!);
+        let base =
+            self
+                .component(
+                    target,
+                    TermId
+                        .from_raw(fc.pool.extra_word(target.core, 0usize).unwrap())
+                        .ok_or(ElabErr.InvalidType)!,
+                );
         let v = if base.core == TermId.TY_ANY { e } else { self.coerce(n, e, base)! }
         self.prove_refinement(target, self.value_type(v))!;
 
@@ -193,39 +226,54 @@ impl:coercions Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
 
         -- Equality of the complete carriers takes precedence over
         -- wrapping a payload. The proof never erases a runtime origin.
-        if target.env == actual.env and self.unit.*.ptc.prove(.ty_eq(actual.core, target.core), .pool = fc.pool) matches .proved(_) {
+        if
+            target.env == actual.env
+                and self.unit.*.ptc.prove(.ty_eq(actual.core, target.core), .pool = fc.pool)
+                    matches .proved(_)
+        {
             -- Preserve the proven type on the result even after the
             -- supporting branch assumption has left scope.
             return self.unit.*.body.block(Slice<ExprId>.empty(), e, target, .span = n.span)! {
                 _ => return error ElabErr.InvalidExpression,
             }
         }
+
         if target == ty(TermId.TY_MEMORY_VIEW) and self.in_spec_context() {
             return self.adapt_memory_view(n, e, actual);
         }
+
         if fc.pool.tag_of(actual.core) == RawTermTag.POINTER and self.phase() == .runtime_phase {
             if self.read_target(n, e, actual, target)! is value? do {
                 return value;
             }
         }
+
         let head = fc.pool.tag_of(target.core);
         if head == RawTermTag.REFINED and fc.pool.extra_slice(target.core).len == 2u32 {
             return self.refine_value(n, e, target);
         }
+
         if head == RawTermTag.OPTIONAL or head == RawTermTag.ERROR_QUALIFIED {
             let child? = self.operand_type(target) else { return error ElabErr.InvalidType; }
-            if head == RawTermTag.ERROR_QUALIFIED and fc.pool.tag_of(actual.core) == RawTermTag.ERROR_QUALIFIED {
+            if
+                head == RawTermTag.ERROR_QUALIFIED
+                    and fc.pool.tag_of(actual.core) == RawTermTag.ERROR_QUALIFIED
+            {
                 self.accepts_row(target, actual)!;
                 return error ElabErr.TypeMismatch while self.operand_type(actual) != child;
+
                 return self.emit(n, RawOp.ERROR_CONVERT, pack_sub(2u8, e.raw_u32()), target);
             }
             let inner = self.coerce(n, e, child)!;
+
             if head == RawTermTag.REFINED and fc.pool.extra_slice(target.core).len == 2u32 {
                 return self.refine_value(n, e, target);
             }
+
             if head == RawTermTag.OPTIONAL {
                 return self.emit(n, RawOp.OPTIONAL_PRESENT, inner.raw_u32().as(u64), target);
             }
+
             return self.emit(n, RawOp.ERROR_CONVERT, pack_sub(0u8, inner.raw_u32()), target);
         }
         error ElabErr.TypeMismatch
@@ -243,16 +291,24 @@ impl:coercions Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
 test return_origin_qualification_checks_the_underlying_value {
     var code = 0u16;
     let _ = expr_tests.program("pub fn borrow(p:*u32) -> &p *u32 { p }", code.ref).unwrap();
-    let _ = expr_tests.program("pub fn borrow(p:*u32, q:*u32, b:bool) -> &p &q *u32 { if b { p } else { q } }", code.ref).unwrap();
+    let _ =
+        expr_tests
+            .program(
+                "pub fn borrow(p:*u32, q:*u32, b:bool) -> &p &q *u32 { if b { p } else { q } }",
+                code.ref,
+            )
+            .unwrap();
     let wrong = expr_tests.program("pub fn wrong(p:*u32) -> &p *u64 { p }", code.ref);
     std.panic.assert(wrong matches error ElabErr.TypeMismatch);
 }
 
 test proven_carrier_equality_precedes_optional_and_error_injection {
     var code = 0u16;
-    let optional = expr_tests.program("fn cast(x:T) -> ?U where T, U, requires T == ?U { x }", code.ref).unwrap();
+    let optional =
+        expr_tests.program("fn cast(x:T) -> ?U where T, U, requires T == ?U { x }", code.ref).unwrap();
     std.panic.assert(not expr_tests.contains(optional.ref, RawOp.OPTIONAL_PRESENT));
-    let fallible = expr_tests.program("fn cast(x:T) -> !E U where T,E,U, requires T == !E U { x }", code.ref).unwrap();
+    let fallible =
+        expr_tests.program("fn cast(x:T) -> !E U where T,E,U, requires T == !E U { x }", code.ref).unwrap();
     std.panic.assert(not expr_tests.contains(fallible.ref, RawOp.ERROR_CONVERT));
     let unrelated = expr_tests.program("fn cast(x:T) -> ?U where T,U { x }", code.ref);
     std.panic.assert(unrelated matches error ElabErr.TypeMismatch);
@@ -262,42 +318,74 @@ test a_checked_local_annotation_preserves_the_proven_pattern_domain {
     var code = 0u16;
     let optional =
         expr_tests
-            .program("fn extract(x:T) -> bool where T,U, requires T == ?U { let y:?U = x; y match { _? => true, null => false, } }", code.ref)
+            .program(
+                "fn extract(x:T) -> bool where T,U, requires T == ?U { let y:?U = x; y match { _? => "
+                "true, null => false, } }",
+                code.ref,
+            )
             .unwrap();
     std.panic.assert(not expr_tests.contains(optional.ref, RawOp.OPTIONAL_PRESENT));
     let errors =
         expr_tests
-            .program("fn failed(x:T) -> bool where T,E,U, requires T == !E U { let y:!E U = x; y match { _! => false, error _ => true, } }", code.ref)
+            .program(
+                "fn failed(x:T) -> bool where T,E,U, requires T == !E U { let y:!E U = x; y match { "
+                "_! => false, error _ => true, } }",
+                code.ref,
+            )
             .unwrap();
     std.panic.assert(not expr_tests.contains(errors.ref, RawOp.ERROR_CONVERT));
 }
 
 test refined_domain_preserves_the_requirement_and_proves_each_call {
     var code = 0u16;
-    let text = "pub typealias Any = .Any'builtin; trait Display {} comptime fn domain() -> Type {let field = refines {Itself :- Display} Any; field}";
+    let text =
+        "pub typealias Any = .Any'builtin; trait Display {} comptime fn domain() -> Type {let field = "
+        "refines {Itself :- Display} Any; field}";
     let domain = expr_tests.program(text, code.ref, .builtin_protocols = true).unwrap();
     std.panic.assert(expr_tests.contains(domain.ref, RawOp.TYPE_VALUE));
     let good =
-        "pub typealias Any = .Any'builtin; trait Ref where T {} impl Ref<bool> for u32 {} fn accept(v: refines {Itself :- Ref<bool> and Type.predicates.is_integer(Itself)} Any) {} fn run(v:u32) {accept(v)}";
+        "pub typealias Any = .Any'builtin; trait Ref where T {} impl Ref<bool> for u32 {} fn "
+        "accept(v: refines {Itself :- Ref<bool> and Type.predicates.is_integer(Itself)} Any) {} fn "
+        "run(v:u32) {accept(v)}";
     let _ = expr_tests.program(good, code.ref, .builtin_protocols = true).unwrap();
     let wrong =
-        "pub typealias Any = .Any'builtin; trait Ref where T {} impl Ref<u32> for u32 {} fn accept(v: refines {Itself :- Ref<bool>} Any) {} fn run(v:u32) {accept(v)}";
-    std.panic.assert(expr_tests.program(wrong, code.ref, .builtin_protocols = true) matches error ElabErr.TypeMismatch);
-    let mismatch = "pub typealias Any = .Any'builtin; fn accept(v: refines {Type.predicates.is_integer(Itself)} Any) {} fn run(v:bool) {accept(v)}";
-    std.panic.assert(expr_tests.program(mismatch, code.ref, .builtin_protocols = true) matches error ElabErr.TypeMismatch);
+        "pub typealias Any = .Any'builtin; trait Ref where T {} impl Ref<u32> for u32 {} fn accept(v: "
+        "refines {Itself :- Ref<bool>} Any) {} fn run(v:u32) {accept(v)}";
+    std
+        .panic
+        .assert(
+            expr_tests.program(wrong, code.ref, .builtin_protocols = true)
+                matches error ElabErr.TypeMismatch,
+        );
+    let mismatch =
+        "pub typealias Any = .Any'builtin; fn accept(v: refines {Type.predicates.is_integer(Itself)} "
+        "Any) {} fn run(v:bool) {accept(v)}";
+    std
+        .panic
+        .assert(
+            expr_tests.program(mismatch, code.ref, .builtin_protocols = true)
+                matches error ElabErr.TypeMismatch,
+        );
 }
 
 test comptime_any_preserves_the_actual_value_without_creating_type_equality {
     var code = 0u16;
-    let accepted = "pub typealias Any = .Any'builtin; struct Payload {} comptime fn read(x:Payload) -> Any { x }";
+    let accepted =
+        "pub typealias Any = .Any'builtin; struct Payload {} comptime fn read(x:Payload) -> Any { x }";
     let body = expr_tests.program(accepted, code.ref, .builtin_protocols = true).unwrap();
     let input = body.locals_slice()[0usize].ty.*;
     std.panic.assert(input.core != TermId.TY_ANY);
     std.panic.assert_eq(body.ty_of(body.root.unwrap()).unwrap(), input);
-    let argument = "pub typealias Any = .Any'builtin; comptime fn take(x:Any) {} comptime fn run() { take(42) }";
+    let argument =
+        "pub typealias Any = .Any'builtin; comptime fn take(x:Any) {} comptime fn run() { take(42) }";
     let _ = expr_tests.program(argument, code.ref, .builtin_protocols = true).unwrap();
     let invalid = "pub typealias Any = .Any'builtin; comptime fn bad(x:Any) -> bool { x }";
-    std.panic.assert(expr_tests.program(invalid, code.ref, .builtin_protocols = true) matches error ElabErr.TypeMismatch);
+    std
+        .panic
+        .assert(
+            expr_tests.program(invalid, code.ref, .builtin_protocols = true)
+                matches error ElabErr.TypeMismatch,
+        );
 }
 
 test as_cell_observes_only_the_explicit_receiver_layer {
@@ -334,7 +422,9 @@ test as_cell_observes_only_the_explicit_receiver_layer {
             if body.op_of(target) == RawOp.FIELD {
                 projected += 1usize;
                 let field = luna_body_ir.BodyExprView<.body = body.ref> { id: target }
-                let .aggregate(.field { value, index: 0u32, ... }) = field else { std.panic.panic("missing data"); }
+                let .aggregate(.field { value, index: 0u32, ... }) = field else {
+                    std.panic.panic("missing data");
+                }
                 std.panic.assert_eq(body.op_of(value), RawOp.READ_PTR);
             }
         }
@@ -365,13 +455,23 @@ test as_cell_requires_the_builtin_protocol_and_a_spec_target {
         "pub trait AsCell { spec fn as_cell(self) -> MemoryView; } struct Slot { p:*u8, } "
         "impl AsCell for Slot { spec fn as_cell(self) -> MemoryView { self.p'refcell } } "
         "fn inspect(s:Slot) -> MemoryView { s }";
-    std.panic.assert(expr_tests.program(runtime, code.ref, .builtin_protocols = true) matches error ElabErr.TypeMismatch);
+    std
+        .panic
+        .assert(
+            expr_tests.program(runtime, code.ref, .builtin_protocols = true)
+                matches error ElabErr.TypeMismatch,
+        );
     let missing =
         "pub trait AsCell { spec fn as_cell(self) -> MemoryView; } "
         "struct Slot { p:*u8, } "
         "impl AsCell for Slot { spec fn as_cell(self) -> MemoryView { self.p'refcell } } "
         "spec fn inspect(s:*Slot) -> MemoryView { s }";
-    std.panic.assert(expr_tests.program(missing, code.ref, .builtin_protocols = true) matches error ElabErr.TypeMismatch);
+    std
+        .panic
+        .assert(
+            expr_tests.program(missing, code.ref, .builtin_protocols = true)
+                matches error ElabErr.TypeMismatch,
+        );
     let ready = expr_tests.program("spec fn identity(x:MemoryView) -> MemoryView { x }", code.ref).unwrap();
     std.panic.assert(ready.witnesses_slice().is_empty());
 }

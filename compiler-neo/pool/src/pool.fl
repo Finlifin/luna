@@ -59,8 +59,11 @@ where
 }
 
 impl SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
-    pub spec fn bindings_view(*self) -> MemoryView = union_view(self.environments.buffer(), self.keys.buffer());
+    pub spec fn bindings_view(*self) -> MemoryView =
+        union_view(self.environments.buffer(), self.keys.buffer());
+
     pub spec fn extra_view(*self) -> MemoryView = self.lanes.buffer();
+
     pub fn session_id(*self) -> u64 = self.session.*;
 
     pub fn try_new() -> !AllocErr Self {
@@ -73,7 +76,9 @@ impl SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quote alloc:
             shards.try_push(Shard<A, alloc>.new())!;
         }
         Self {
-            session: next_pool.fetch_update(.relaxed, .relaxed, |id| id.checked_add(1u64)).expect("pool identity space exhausted"),
+            session: next_pool
+                .fetch_update(.relaxed, .relaxed, |id| id.checked_add(1u64))
+                .expect("pool identity space exhausted"),
             lanes: lanes,
             shards: shards,
             mounted: Vec<ReadonlyLane, .A = A, .allocator = alloc>.new(),
@@ -163,7 +168,13 @@ impl SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quote alloc:
         }
     }
 
-    fn existing_term(*self, tag: RawTermTag, data: u32, words: Slice<u32>, current: u8) -> !PoolErr ?TermId {
+    fn existing_term(
+        *self,
+        tag: RawTermTag,
+        data: u32,
+        words: Slice<u32>,
+        current: u8,
+    ) -> !PoolErr ?TermId {
         if words.is_empty() {
             if reserved_id(tag, data) is known? do {
                 return known;
@@ -205,9 +216,13 @@ impl SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quote alloc:
     }
 
     pub fn contains(*self, id: TermId) -> bool = self.lookup(id).is_some();
+
     pub fn tag_of(*self, id: TermId) -> RawTermTag = self.lookup(id).unwrap().tag;
+
     pub fn data_of(*self, id: TermId) -> u32 = self.lookup(id).unwrap().data;
+
     pub fn content_hash(*self, id: TermId) -> u64 = self.lookup(id).unwrap().hash;
+
     pub fn extra_slice(*self, id: TermId) -> ExtraSlice = self.lookup(id).unwrap().range();
 
     fn read_word(*self, id: TermId, r: Info, index: usize, kind: Word) -> ?u32 {
@@ -224,7 +239,12 @@ impl SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quote alloc:
     fn word_role(*self, id: TermId, r: Info, index: usize) -> Word {
         return .scalar while index >= r.len.as(usize);
         if r.tag == RawTermTag.VAL_RECORD {
-            return encoding.record_role(index, self.read_word(id, r, 0usize, .scalar).unwrap(), self.read_word(id, r, index, .scalar).unwrap());
+            return encoding
+                .record_role(
+                    index,
+                    self.read_word(id, r, 0usize, .scalar).unwrap(),
+                    self.read_word(id, r, index, .scalar).unwrap(),
+                );
         }
         if r.tag == RawTermTag.EFFECT_QUALIFIED {
             var fields = Roles { tag: r.tag }
@@ -353,7 +373,13 @@ impl SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quote alloc:
 
     -- Trusted construction requires a healthy session. Input-facing
     -- paths use intern_checked to recover the original mapping error.
-    pub fn try_intern(*self, tag: RawTermTag, data: u32, words: Slice<u32>, .local: PoolLocal = PoolLocal { lane: 0u8 }) -> !AllocErr TermId {
+    pub fn try_intern(
+        *self,
+        tag: RawTermTag,
+        data: u32,
+        words: Slice<u32>,
+        .local: PoolLocal = PoolLocal { lane: 0u8 },
+    ) -> !AllocErr TermId {
         self.insert_term(tag, data, words, local)! {
             AllocErr.OutOfMemory => return error AllocErr.OutOfMemory,
             AllocErr.InvalidLayout => return error AllocErr.InvalidLayout,
@@ -361,7 +387,13 @@ impl SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quote alloc:
         }
     }
 
-    fn insert_term(*self, tag: RawTermTag, data: u32, words: Slice<u32>, local: PoolLocal) -> ![AllocErr, PoolErr] TermId {
+    fn insert_term(
+        *self,
+        tag: RawTermTag,
+        data: u32,
+        words: Slice<u32>,
+        local: PoolLocal,
+    ) -> ![AllocErr, PoolErr] TermId {
         if words.is_empty() {
             if reserved_id(tag, data) is found? do {
                 return found;
@@ -423,7 +455,12 @@ impl SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quote alloc:
         self.try_intern(tag, 0u32, mut_words.as_slice())
     }
 
-    pub fn application(*self, tag: RawTermTag, head: DeclId, args: Slice<TermId>) -> !DecideAllocErr(alloc) TermId {
+    pub fn application(
+        *self,
+        tag: RawTermTag,
+        head: DeclId,
+        args: Slice<TermId>,
+    ) -> !DecideAllocErr(alloc) TermId {
         deliver_alloc<alloc>(self.try_application(tag, head, args))
     }
 }

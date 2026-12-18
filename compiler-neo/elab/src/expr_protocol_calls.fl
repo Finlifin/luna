@@ -22,23 +22,50 @@ struct ProtocolCall {
 derive Clone, Copy for ProtocolCall;
 
 impl:protocol_calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
-    fn protocol_call(*self, t: TypeRef, cap: CapabilityKind, phase: StagePhase, params: Slice<TypeRef>) -> !ElabErr ProtocolCall {
+    fn protocol_call(
+        *self,
+        t: TypeRef,
+        cap: CapabilityKind,
+        phase: StagePhase,
+        params: Slice<TypeRef>,
+    ) -> !ElabErr ProtocolCall {
         let u = self.unit.*;
         let plans = self.delivery(t)!;
         let index = u.body.body.witnesses_slice().len();
         let slot = WitnessIdx.new(index.as(u32)).unwrap();
         let result =
-            resolve_capability(self.pt.*, t, cap, phase, u.overlay, u.inf, u.ptc, .args = params, .builder = u.body, .delivery = plans.as_slice());
+            resolve_capability(
+                self.pt.*,
+                t,
+                cap,
+                phase,
+                u.overlay,
+                u.inf,
+                u.ptc,
+                .args = params,
+                .builder = u.body,
+                .delivery = plans.as_slice(),
+            );
         result match {
             .selected(w) => ProtocolCall { slot: slot, record: w },
             .budget_exceeded => error ElabErr.BudgetExhausted,
             .ambiguous { candidate_count: _ } => error ElabErr.Ambiguous,
-            .blocked { wait_key: _, observed_gen: _, higher_precision_pending: _ } => error ElabErr.UnresolvedMandatoryObligation,
+            .blocked {
+                wait_key: _,
+                observed_gen: _,
+                higher_precision_pending: _,
+            } => error ElabErr.UnresolvedMandatoryObligation,
             _ => error ElabErr.InvalidCall,
         }
     }
 
-    fn protocol_member(*self, n: HirNode, call: ProtocolCall, name: str, extra: ?TypeRef) -> !ElabErr ExprId {
+    fn protocol_member(
+        *self,
+        n: HirNode,
+        call: ProtocolCall,
+        name: str,
+        extra: ?TypeRef,
+    ) -> !ElabErr ExprId {
         let record = call.record;
         let owner = record.kind match {
             .frozen_impl(d) or .mounted_named_impl(d) => d,
@@ -53,11 +80,23 @@ impl:protocol_calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase
             inputs.push(param);
         }
         let sig = self.member_signature(original, record.trait_decl, record.subject, inputs.as_slice())!;
-        let words = [BodyOperand.decl(record.trait_decl), BodyOperand.word(0u32), BodyOperand.word(0u32), BodyOperand.ty(record.subject)];
+        let words =
+            [
+                BodyOperand.decl(record.trait_decl),
+                BodyOperand.word(0u32),
+                BodyOperand.word(0u32),
+                BodyOperand.ty(record.subject),
+            ];
         self.packet(n, RawOp.TRAIT_METHOD, .decl(d), words.as_slice(), ty(sig))
     }
 
-    fn protocol_apply(*self, n: HirNode, call: ProtocolCall, method: ExprId, args: Slice<ExprId>) -> !ElabErr ExprId {
+    fn protocol_apply(
+        *self,
+        n: HirNode,
+        call: ProtocolCall,
+        method: ExprId,
+        args: Slice<ExprId>,
+    ) -> !ElabErr ExprId {
         let sig = self.callable(self.value_type(method).core).ok_or(ElabErr.InvalidCall)!;
         return error ElabErr.InvalidCall while fc.pool.extra_word(sig, 1usize) != args.len().as(u32);
         var values = Vec<ExprId>.new();
@@ -107,7 +146,8 @@ impl:protocol_calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase
         let scratch = self.materialize(n, tmp, .mutable = true)!.append(steps.ref);
         let base = self.value_type(scratch);
         let ptr = fc.pool.alloc_term(RawTermTag.POINTER, base.core.raw_u32());
-        let address = self.emit(n, RawOp.ADDRESS_OF, scratch.raw_u32().as(u64), TypeRef.with_env(ptr, base.env));
+        let address =
+            self.emit(n, RawOp.ADDRESS_OF, scratch.raw_u32().as(u64), TypeRef.with_env(ptr, base.env));
         let actuals = [address, source];
         let result = self.protocol_apply(n, call, mutator, actuals.as_slice())!;
         let collected = self.coerce(n, result, t)!;
@@ -151,7 +191,9 @@ impl:protocol_calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase
         let code = self.protocol_apply(n, call, member, actuals.as_slice())!;
         let proof = self.generator(code)!;
         self.unit.*.body.rollback(mark);
-        return error ElabErr.TypeMismatch while proof.is_pattern or not proof.ports.is_empty() or ty(proof.result) != t;
+        return error ElabErr.TypeMismatch while proof.is_pattern
+            or not proof.ports.is_empty()
+            or ty(proof.result) != t;
         let ports = Vec<CodePort>.new();
         self.expand(n, proof.ref, ports.as_slice())
     }

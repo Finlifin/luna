@@ -97,7 +97,8 @@ impl Lines<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *
 
     fn aligned_pair(*self, i: usize) -> bool {
         i + 1usize < self.pending.len()
-            and self.pending.get_ref(i).unwrap().source_column.* == self.pending.get_ref(i + 1usize).unwrap().source_column.*
+            and self.pending.get_ref(i).unwrap().source_column.*
+                == self.pending.get_ref(i + 1usize).unwrap().source_column.*
     }
 
     -- Preserve the boundary of an aligned run. Unaligned neighbours can
@@ -156,19 +157,27 @@ impl Lines<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *
         if gap == Gap.line {
             self.finish("")!;
         }
+
         if gap == Gap.paragraph {
             self.paragraph()!;
         }
+
         if self.current.*.is_none() {
-            if self.region_width.* != self.style.max_width.*.as(usize) or self.region_crlf.* != (self.newline() == "\r\n") {
+            if
+                self.region_width.* != self.style.max_width.*.as(usize)
+                    or self.region_crlf.* != (self.newline() == "\r\n")
+            {
                 self.flush_region()!;
             }
+
             self.column.* = self.indent.*;
         } else {
             let step = self.style.tab_spaces.*.as(usize);
+
             if gap == Gap.space or gap == Gap.soft or gap == Gap.path_comma {
                 self.column.* = self.column.*.saturating_add(1usize);
             }
+
             gap match {
                 .continuation(expr) => {
                     let left = self.operand(expr)!;
@@ -181,6 +190,7 @@ impl Lines<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *
                     self.infix.try_push(InfixGroup { expr: expr, before: before })!;
                     self.column.* = self.column.*.saturating_add(1usize);
                 },
+
                 .space => self.append(self.docs.try_text(" ")!)!,
                 .soft or .path_comma => self.append(self.docs.nest(step, self.docs.line()!)!)!,
                 .path_open => self.append(self.docs.nest(step, self.docs.soft_line()!)!)!,
@@ -189,9 +199,11 @@ impl Lines<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *
                     self.append(self.docs.nest(step, self.docs.soft_line()!)!)!;
                     self.has_chain.* = true;
                 },
+
                 _ => {},
             }
         }
+
         self.column.* = self.column.*.saturating_add(display_width(value));
         self.append(self.docs.try_text(value)!)!;
     }
@@ -200,34 +212,47 @@ impl Lines<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *
     -- in a left-associative chain share a group. A comparison inside a
     -- disjunction, for example, can still fit when the disjunction breaks.
     fn operand(*self, next: ?Binary) -> !AllocErr Doc {
-        let base = if self.lists.is_empty() { 0usize } else { self.lists.get(self.lists.len() - 1usize).unwrap().base }
+        let base = if self.lists.is_empty() {
+            0usize
+        } else {
+            self.lists.get(self.lists.len() - 1usize).unwrap().base
+        }
+
         var body = self.current.*.unwrap();
         self.current.* = null;
         if self.has_chain.* {
             body = self.docs.group(body)!;
             self.has_chain.* = false;
+
             if self.infix.len() > base {
                 body = self.docs.nest(self.style.tab_spaces.*.as(usize), body)!;
             }
         }
+
         while self.infix.len() > base {
             let top = self.infix.get(self.infix.len() - 1usize).unwrap();
             var chain = false;
+
             if next is op? do {
                 break while top.expr.first <= op.first and op.last <= top.expr.last;
                 chain = top.expr.first == op.first and top.expr.kind == op.kind;
             }
+
             self.infix.pop();
             body = self.docs.concat(top.before, body)!;
             if not chain {
                 body = self.docs.group(body)!;
+
                 if self.infix.len() > base {
                     -- If the next operator encloses this left operand and
                     -- is itself nested, it owns the continuation indent.
                     if next is outer? do {
                         let parent = self.infix.get(self.infix.len() - 1usize).unwrap().expr;
-                        continue while parent.first < outer.first and outer.last <= parent.last and outer.first <= top.expr.first;
+                        continue while parent.first < outer.first
+                            and outer.last <= parent.last
+                            and outer.first <= top.expr.first;
                     }
+
                     body = self.docs.nest(self.style.tab_spaces.*.as(usize), body)!;
                 }
             }
@@ -235,7 +260,14 @@ impl Lines<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *
         body
     }
 
-    fn start_list(*self, depth: usize, end: usize, padded: bool, clause: bool, forced: bool) -> !AllocErr void {
+    fn start_list(
+        *self,
+        depth: usize,
+        end: usize,
+        padded: bool,
+        clause: bool,
+        forced: bool,
+    ) -> !AllocErr void {
         let prefix = self.current.*.unwrap();
         self
             .lists
@@ -370,7 +402,11 @@ impl Lines<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *
         self.write_line(self.render()!, comment)
     }
 
-    fn write_line(*self, line: String<.A = A, .allocator = alloc>, comment: str) -> ![AllocErr, FormatErr] void {
+    fn write_line(
+        *self,
+        line: String<.A = A, .allocator = alloc>,
+        comment: str,
+    ) -> ![AllocErr, FormatErr] void {
         let newline = self.newline();
         let code = line.as_str();
         var parts = code.rsplit("\n");

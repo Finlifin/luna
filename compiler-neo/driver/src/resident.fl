@@ -62,22 +62,35 @@ fn copy_diagnostics(from: *Vec<CompilerDiag<>>, to: *Vec<CompilerDiag<>>) {
     for i in 0usize..from.len() {
         let d = from[i];
         var item = CompilerDiag<>.new(d.code.*, d.severity.*, d.primary.*, d.message.as_str());
+
         for j in 0usize..d.labels.len() {
             let l = d.labels[j];
-            std.mem.deliver_alloc<std.mem.DefaultAllocator.default>(item.try_add_label(l.span.*, l.message.as_str(), .is_primary = l.is_primary.*));
+            std
+                .mem
+                .deliver_alloc<
+                    std
+                        .mem
+                        .DefaultAllocator
+                        .default>(
+                    item.try_add_label(l.span.*, l.message.as_str(), .is_primary = l.is_primary.*),
+                );
         }
+
         for j in 0usize..d.notes.len() {
             std.mem.deliver_alloc<std.mem.DefaultAllocator.default>(item.try_add_note(d.notes[j].as_str()));
         }
+
         for j in 0usize..d.helps.len() {
             std.mem.deliver_alloc<std.mem.DefaultAllocator.default>(item.try_add_help(d.helps[j].as_str()));
         }
+
         to.push(item);
     }
 }
 
 -- File inputs occupy a disjoint namespace from dense declaration IDs.
-fn source(i: usize, digest: Digest128) -> Observation = Observation.new(.src_body_hash, 0x1_0000_0000u64 + i.as(u64), digest);
+fn source(i: usize, digest: Digest128) -> Observation =
+    Observation.new(.src_body_hash, 0x1_0000_0000u64 + i.as(u64), digest);
 
 fn module(i: usize) -> AnalUnit = AnalUnit.of(.module_exports, i.as(u32), .sub = 1u16);
 
@@ -91,9 +104,20 @@ fn dependencies(key: Digest256, map: *SourceMap<>) -> Vec<Observation> {
     observations
 }
 
-fn publish(world: *Fcu<>, root: AnalUnit, inputs: Slice<Observation>, code: i32, digest: Digest128) -> !DriverErr void
+fn publish(
+    world: *Fcu<>,
+    root: AnalUnit,
+    inputs: Slice<Observation>,
+    code: i32,
+    digest: Digest128,
+) -> !DriverErr void
 where
-    outcomes modify(world) and read(inputs, .heap, .external) and write(.heap, .external) and kill(.heap, .external) and system(),
+    outcomes
+        modify(world)
+            and read(inputs, .heap, .external)
+            and write(.heap, .external)
+            and kill(.heap, .external)
+            and system(),
 {
     var pt = PerThread<world>.new(0u8);
     let _ = pt
@@ -111,7 +135,14 @@ where
     }
 }
 
-fn register(world: *Fcu<>, root: AnalUnit, inputs: Slice<Observation>, code: i32, key: Digest256, references: Vec<Vec<usize>>) -> !DriverErr void {
+fn register(
+    world: *Fcu<>,
+    root: AnalUnit,
+    inputs: Slice<Observation>,
+    code: i32,
+    key: Digest256,
+    references: Vec<Vec<usize>>,
+) -> !DriverErr void {
     var outputs = Vec<Observation>.new();
     outputs.push(inputs[0usize].*);
     for i in 0usize..inputs.len() - 1usize {
@@ -140,7 +171,8 @@ fn adopt(epoch: Epoch, project: *Project, map: *SourceMap<>, fc: *Fcu<>, rev: *R
 
 fn compatible(prev: *Epoch, project: *Project, fc: *Fcu<>) -> bool {
     return false while prev.expanded.* or prev.code.* != 0i32 or not prev.messages.is_empty();
-    return false while prev.configuration.* != project.configuration.* or prev.world.mounted_image_count() != 0usize;
+    return false while prev.configuration.* != project.configuration.*
+        or prev.world.mounted_image_count() != 0usize;
 
     -- read_project has interned the package names and import aliases.
     -- Only reuse the interner if those symbols have identical IDs.
@@ -193,12 +225,20 @@ impl Session {
 
     -- Move an older world into the private compilation transaction.
     -- No partially refreshed products are visible to another request.
-    fn begin_revision(*self, req: SemanticRequest, project: *Project, map: *SourceMap<>, need: Product) -> ?Epoch {
+    fn begin_revision(
+        *self,
+        req: SemanticRequest,
+        project: *Project,
+        map: *SourceMap<>,
+        need: Product,
+    ) -> ?Epoch {
         var next = self.epochs.len();
         while next != 0usize {
             next -= 1usize;
             let prev = self.epochs[next];
-            continue while prev.path.as_str() != req.path or prev.dir.as_str() != req.cache_dir or prev.key.* == project.key.*;
+            continue while prev.path.as_str() != req.path
+                or prev.dir.as_str() != req.cache_dir
+                or prev.key.* == project.key.*;
             continue while prev.product.* != need;
             let epoch = self.epochs.remove(next).unwrap();
             self.stats.invalidations.* += 1usize;
@@ -209,13 +249,21 @@ impl Session {
         null
     }
 
-    fn lookup(*self, req: SemanticRequest, cmd: DriverCommand, project: *Project, map: *SourceMap<>) -> !DriverErr ?Hit {
+    fn lookup(
+        *self,
+        req: SemanticRequest,
+        cmd: DriverCommand,
+        project: *Project,
+        map: *SourceMap<>,
+    ) -> !DriverErr ?Hit {
         let primary = project.primary.*;
         let epoch? = self.take(req, project, map, .checked) else { return null; }
         var payload = String<>.new();
+
         if cmd == .inspect_cmd(.verify_insp) {
             if epoch.code != 0i32 {
                 self.epochs.push(epoch);
+
                 return null;
             }
             if epoch.world.mounted_image_count() > 0usize {
@@ -225,11 +273,13 @@ impl Session {
             } else {
                 let shown? = local_summary(epoch.ref.world, primary, req.entry)! else {
                     self.epochs.push(epoch);
+
                     return null;
                 }
                 payload = shown;
             }
         }
+
         var diagnostics = Vec<CompilerDiag<>>.new();
         copy_diagnostics(epoch.ref.messages, diagnostics.ref);
         let status = epoch.code;
@@ -271,11 +321,13 @@ impl Session {
         self.stats.reused_files.* += revision.reused_files;
         self.stats.reused_bodies.* += revision.reused_bodies;
         self.stats.reused_indices.* += revision.reused_indices;
+
         var messages = Vec<CompilerDiag<>>.new();
         copy_diagnostics(diags, messages.ref);
         if self.epochs.len() >= 4usize {
             let _ = self.epochs.remove(0usize);
         }
+
         self
             .epochs
             .push(

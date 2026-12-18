@@ -28,14 +28,20 @@ where
         -- A closed control statement supplies its own separator. A following
         -- group or collection starts the next statement. Expression contexts
         -- and unambiguous continuations such as member access keep postfixes.
-        if control_statement and self.prev() == TokenKind.punct_rbrace and (self.peek() matches .punct_lparen or .punct_lbracket) {
+        if
+            control_statement
+                and self.prev() == TokenKind.punct_rbrace
+                and (self.peek() matches .punct_lparen or .punct_lbracket)
+        {
             self.leave();
             return;
         }
+
         while true {
             let op = self.peek();
             let bp = self.precedence(op, boundary);
             break while bp == 0u8 or bp < floor;
+
             if bp >= 100u8 {
                 self.postfix(cp, boundary)!;
             } else {
@@ -59,6 +65,7 @@ where
             or .punct_colon_minus
             or .punct_subtype
             or .kw_matches => 40u8,
+
             .punct_arrow => 50u8,
             .sep_gt if b == ParseBoundary.stop_before_angle and self.at_kind(.punct_gt) => 0u8,
             .sep_lt or .sep_gt => (self.at(self.pos.*).len == 1u32).select(40u8, 55u8),
@@ -67,17 +74,29 @@ where
             .sep_star or .sep_slash or .sep_percent => 70u8,
             .punct_pipe => (b == ParseBoundary.stop_before_pipe).select(0u8, 80u8),
             .punct_lbrace =>
-                (b == ParseBoundary.unrestricted or b == ParseBoundary.stop_before_do or b == ParseBoundary.stop_before_angle).select(100u8, 0u8),
+                (b == ParseBoundary.unrestricted
+                    or b == ParseBoundary.stop_before_do
+                    or b == ParseBoundary.stop_before_angle)
+                    .select(100u8, 0u8),
+
             .kw_do if b == ParseBoundary.stop_before_do => 0u8,
             .punct_bang or .punct_question or .punct_hash if b == ParseBoundary.qualifier_operand => 0u8,
-            .punct_lparen or .punct_lbracket or .punct_lt or .kw_match or .kw_do or .punct_bang or .punct_question or .punct_hash => 100u8,
+            .punct_lparen
+            or .punct_lbracket
+            or .punct_lt
+            or .kw_match
+            or .kw_do
+            or .punct_bang
+            or .punct_question
+            or .punct_hash => 100u8,
             .punct_dot
                 if b == ParseBoundary.attribute_operand
                     and self.ahead(1usize) == TokenKind.ident
                     and self.ahead(2usize) == TokenKind.punct_colon => 0u8,
             .punct_dot if self.ahead(1usize) == TokenKind.punct_dot => 38u8,
             .punct_dot or .punct_quote => 110u8,
-            .lit_str_plain or .lit_str_start if self.prev() == TokenKind.lit_str_plain or self.prev() == TokenKind.lit_str_end => 100u8,
+            .lit_str_plain or .lit_str_start
+                if self.prev() == TokenKind.lit_str_plain or self.prev() == TokenKind.lit_str_end => 100u8,
             _ => 0u8,
         }
     }
@@ -86,20 +105,26 @@ where
         let focus = self.tok();
         if op == TokenKind.punct_lt_eq or op == TokenKind.punct_gt_eq {
             let current = self.at(self.pos.*);
-            if self.at(self.pos.* - 1usize).end() == current.start or self.at(self.pos.* + 1usize).start == current.end() {
+            if
+                self.at(self.pos.* - 1usize).end() == current.start
+                    or self.at(self.pos.* + 1usize).start == current.end()
+            {
                 self.complain("comparison operator needs whitespace on both sides", .code = 2005u16)!;
             }
         }
+
         self.bump();
         op match {
             .kw_matches => {
                 self.pattern(0u8, b)!;
                 self.finish(cp, .expr_matches, .focus = focus)
             },
+
             .punct_dot => self.range_tail(cp, focus, b),
             _ => {
                 let next = (op == TokenKind.punct_arrow).select(bp, bp + 1u8);
                 self.expr(next, b)!;
+
                 let tag = op.is_separated_op().select(AstTag.expr_sep_binary, AstTag.expr_binary);
                 self.finish(cp, tag, .focus = focus)
             },
@@ -110,7 +135,13 @@ where
         self.require(.punct_dot)!;
         let inclusive = self.eat(.punct_eq);
         let open_end = self.peek() match {
-            .punct_comma or .punct_semi or .punct_rparen or .punct_rbracket or .punct_rbrace or .punct_fat_arrow or .eof => true,
+            .punct_comma
+            or .punct_semi
+            or .punct_rparen
+            or .punct_rbracket
+            or .punct_rbrace
+            or .punct_fat_arrow
+            or .eof => true,
             .punct_lbrace if b == ParseBoundary.stop_before_outer_block => true,
             .kw_do if b == ParseBoundary.stop_before_do => true,
             _ => false,
@@ -130,12 +161,14 @@ where
                 self.expr(50u8, b)!;
                 self.finish(cp, .expr_attributed)
             },
+
             .wildcard => self.leaf(.expr_wildcard),
             .kw_self_cap => self.leaf(.expr_self_cap),
             .kw_self_lower => self.leaf(.expr_self_lower),
             .kw_itself => self.leaf(.expr_itself),
             .kw_null => self.leaf(.expr_null),
             .kw_undefined => self.leaf(.expr_undef),
+
             .kw_true or .kw_false => self.leaf(.expr_lit),
             .lit_char
             or .lit_int_dec
@@ -151,28 +184,41 @@ where
                 return self.range_tail(cp, cp.first_token, b) while self.peek() == TokenKind.punct_dot;
                 self.member(cp, .expr_symbol)
             },
+
             .punct_minus or .kw_not or .kw_error or .kw_defer => {
                 let tag = self.peek() match {
                     .kw_error => AstTag.expr_error_new,
                     .kw_defer => AstTag.expr_ty_defer,
                     _ => AstTag.expr_unary,
                 }
+
                 self.bump();
                 let floor = (tag == AstTag.expr_ty_defer).select(0u8, 90u8);
                 self.expr(floor, b)!;
                 self.finish(cp, tag, .focus = cp.first_token)
             },
+
             .punct_lparen or .punct_lbracket => self.collection(),
             .punct_lbrace if self.double_brace(.punct_lbrace) => self.token_buffer(),
             .punct_lbrace => self.collection(),
             .punct_pipe => self.closure(b),
             .punct_at or .punct_dollar => self.macro_call(cp, .expr_macro_call),
             .punct_tilde or .punct_quote => self.code_quote(false),
+
             .kw_async or .kw_do or .kw_atomic => self.block_prefix(),
-            .kw_unsafe or .kw_comptime if self.ahead(1usize) == TokenKind.punct_lbrace => self.block_prefix(),
+            .kw_unsafe or .kw_comptime
+                if self.ahead(1usize) == TokenKind.punct_lbrace => self.block_prefix(),
             .kw_for if self.ahead(1usize) == TokenKind.punct_lt => self.type_prefix(b),
             .kw_inline if not self.anonymous_signature(1usize) => self.control(b),
-            .kw_if or .kw_while or .kw_when or .kw_for or .kw_return or .kw_resume or .kw_break or .kw_continue => self.control(b),
+            .kw_if
+            or .kw_while
+            or .kw_when
+            or .kw_for
+            or .kw_return
+            or .kw_resume
+            or .kw_break
+            or .kw_continue => self.control(b),
+
             .punct_star
             or .punct_hash
             or .punct_amp

@@ -28,21 +28,26 @@ impl:closures Walk<A, a> where A :- Allocator, quote a: lift *A {
         let mutables = caps.start_usize();
         var tail = Vec<u32>.new();
         tail.push(self.body.*.owner.*.raw_u32());
+
         for i in 0usize..params.as(usize) {
             tail.push(self.extra(start + i)!);
         }
+
         for i in 0usize..captures.as(usize) {
             let at = mutables + 4usize * i;
             tail.push(self.extra(at)!);
+
             let reg = self.extra(at + 3usize)!;
             self.visit(reg)#!;
             tail.push(reg);
         }
+
         var code = inst;
         code.y = params;
         if self.vm.*.is_none() {
             let skip = self.jump(JUMP, 0u32, 0u32)!;
             code.x = self.pos();
+
             var sub = Walk<A, a> {
                 body: self.body.*,
                 vm: null,
@@ -53,11 +58,13 @@ impl:closures Walk<A, a> where A :- Allocator, quote a: lift *A {
                 returns: Vec<u32>.new(),
                 depth: self.depth.*,
             }
+
             sub.visit(inst.x)#!;
             sub.finish(inst.x)!;
             for j in 0usize..sub.returns.len() {
                 sub.patch(sub.returns.get(j).unwrap())!;
             }
+
             let _ = sub.jump(HALT, 0u32, 0u32)!;
             self.patch(skip)!;
         }
@@ -74,13 +81,16 @@ impl:closures Walk<A, a> where A :- Allocator, quote a: lift *A {
         if owner != self.body.*.owner.* {
             return vm.foreign_closure(owner, closure, args)#;
         }
+
         let reg = vm.arena.row(closure)!.aux;
         let locals = self.body.*.locals_slice();
         var f = vm.enter(self.frame.count.*)!;
         f.closure = closure;
+
         for i in 0usize..locals.len() {
             vm.local(locals[i].ty.core.*, ComptimeVal.UNINIT)!;
         }
+
         let _ = vm.bind(f, args)!;
         var sub = Walk<A, a> {
             body: self.body.*,
@@ -92,10 +102,12 @@ impl:closures Walk<A, a> where A :- Allocator, quote a: lift *A {
             returns: Vec<u32>.new(),
             depth: self.depth.*,
         }
+
         sub.visit(reg)#!;
         if sub.flow == 0u8 {
             sub.finish(reg)!;
         }
+
         return error ComptimeErr.InvalidBody while sub.flow != RET;
         vm.leave(f);
         sub.result
@@ -117,7 +129,8 @@ impl:environment Vm {
 
     fn capture(*self, f: Frame, inst: Inst, tail: Slice<u32>) -> !ComptimeErr ComptimeVal {
         let fixed = inst.y.as(usize) + 1usize;
-        return error ComptimeErr.InvalidBody while tail.len() < fixed or (tail.len() - fixed) % 2usize != 0usize;
+        return error ComptimeErr.InvalidBody while tail.len() < fixed
+            or (tail.len() - fixed) % 2usize != 0usize;
         let n = (tail.len() - fixed) / 2usize;
         let v = self.arena.allocate(ArenaObjKind.CLOSURE, inst.ty, inst.x, n, fixed + 1usize + n)!;
         let r = self.arena.row(v)!;
@@ -144,8 +157,11 @@ impl:environment Vm {
 
     fn closure_owner(*self, v: ComptimeVal) -> !ComptimeErr DeclId {
         let r = self.arena.row(v)!;
-        return error ComptimeErr.InvalidValue while r.kind != ArenaObjKind.CLOSURE or r.width < 2usize + r.count;
-        let id? = DeclId.new(self.arena.data.get(r.words + 1usize).unwrap()) else { return error ComptimeErr.InvalidBody; }
+        return error ComptimeErr.InvalidValue while r.kind != ArenaObjKind.CLOSURE
+            or r.width < 2usize + r.count;
+        let id? = DeclId.new(self.arena.data.get(r.words + 1usize).unwrap()) else {
+            return error ComptimeErr.InvalidBody;
+        }
         id
     }
 

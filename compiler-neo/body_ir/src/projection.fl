@@ -27,17 +27,26 @@ impl Projection {
     pub fn width(self) -> usize = (self.op == RawPatOp.TUPLE).select(1usize, Self.WIDTH);
 
     fn has_decl(self) -> bool =
-        self.op == RawPatOp.VARIANT or self.op == RawPatOp.RECORD or self.op == RawPatOp.NOMINAL_TYPE or self.op == RawPatOp.NORMAL_FORM;
+        self.op == RawPatOp.VARIANT
+            or self.op == RawPatOp.RECORD
+            or self.op == RawPatOp.NOMINAL_TYPE
+            or self.op == RawPatOp.NORMAL_FORM;
 
     fn valid(self, expressions: usize) -> bool {
         return false while self.field == Self.ESCAPE;
         when {
-            self.has_decl() => DeclId.new(self.owner).is_some() and (self.op == RawPatOp.VARIANT or self.tag == 0u32),
-            self.op == RawPatOp.THEN => self.owner.as(usize) < expressions and self.tag == 0u32 and self.field == 0u32,
+            self
+                .has_decl() =>
+                DeclId.new(self.owner).is_some() and (self.op == RawPatOp.VARIANT or self.tag == 0u32),
+            self.op
+                == RawPatOp.THEN =>
+                self.owner.as(usize) < expressions and self.tag == 0u32 and self.field == 0u32,
             self.owner != 0u32 => false,
             self.op == RawPatOp.ANON_RECORD => self.tag == 0u32,
             self.op == RawPatOp.OPTIONAL_PRESENT => self.tag == 1u32 and self.field == 0u32,
-            self.op == RawPatOp.ERROR_RESULT => self.field == 0u32 and (self.tag == u32.MAX or TermId.from_raw(self.tag).is_some()),
+            self.op
+                == RawPatOp.ERROR_RESULT =>
+                self.field == 0u32 and (self.tag == u32.MAX or TermId.from_raw(self.tag).is_some()),
             self.op == RawPatOp.TYPE_TUPLE or self.op == RawPatOp.TUPLE => self.tag == 0u32,
             else => false,
         }

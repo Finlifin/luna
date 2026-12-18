@@ -30,10 +30,14 @@ fn method(fc: *Fcu<>, selected: DeclId, name: SymId) -> !DriverErr DeclId {
             _ => return error DriverErr.CacheCorrupted,
         }
         continue while meta.name != name or runtime_signature(fc, item)!.is_none();
-        return error codegen.failure(fc, item, "dynamic dispatch", "duplicate method") while target.is_some();
+        return error codegen
+            .failure(fc, item, "dynamic dispatch", "duplicate method") while target.is_some();
         target = item;
     }
-    let id? = target else { return error codegen.failure(fc, selected, "missing dynamic method", fc.strings.get(name).unwrap_or("")); }
+    let id? = target else {
+        return error codegen
+            .failure(fc, selected, "missing dynamic method", fc.strings.get(name).unwrap_or(""));
+    }
     id
 }
 
@@ -54,40 +58,73 @@ impl Discovery {
         let tag = fc.pool.tag_of(erased);
         var params = Vec<TypeRef>.new();
         if tag == RawTermTag.TRAIT_OBJECT {
-            return error DriverErr.CompilationFailed while fc.pool.extra_word(erased, 0usize) != iface.raw_u32();
+            return error DriverErr.CompilationFailed while fc.pool.extra_word(erased, 0usize)
+                != iface.raw_u32();
             for j in 2usize..fc.pool.extra_slice(erased).len_usize() {
                 let raw = fc.pool.extra_word(erased, j).ok_or(DriverErr.CompilationFailed)!;
                 params.push(TypeRef.pure_core(TermId.from_raw(raw).ok_or(DriverErr.CompilationFailed)!));
             }
         } else {
-            return error DriverErr.CompilationFailed while tag != RawTermTag.TRAIT_OBJECT_NULLARY or fc.pool.data_of(erased) != iface.raw_u32();
+            return error DriverErr.CompilationFailed while tag != RawTermTag.TRAIT_OBJECT_NULLARY
+                or fc.pool.data_of(erased) != iface.raw_u32();
         }
+
         let methods = luna_iir.interface_methods(fc, iface)! {
             _ => return error DriverErr.CacheCorrupted,
         }
+
         for i in 0usize..methods.len() {
             let member = methods.get(i).unwrap();
             let declaration = fc.metadata(member)! {
                 _ => return error DriverErr.CacheCorrupted,
             }
+
             let id = method(fc, selected, declaration.name)!;
             let sig = runtime_signature(fc, id)!.ok_or(DriverErr.CompilationFailed)!;
             let signature = fc.pool.try_instantiate(TypeRef.pure_core(sig), args).unwrap();
-            return error codegen.failure(fc, id, "dynamic dispatch", "undelivered method environment") while signature.has_runtime_env();
+
+            return error codegen
+                .failure(
+                    fc,
+                    id,
+                    "dynamic dispatch",
+                    "undelivered method environment",
+                ) while signature.has_runtime_env();
             let declared = runtime_signature(fc, member)!.ok_or(DriverErr.CompilationFailed)!;
             let formal =
-                fc.pool.try_instantiate(TypeRef.pure_core(declared), params.as_slice(), .receiver = (iface, TypeRef.pure_core(subject))).unwrap();
+                fc
+                    .pool
+                    .try_instantiate(
+                        TypeRef.pure_core(declared),
+                        params.as_slice(),
+                        .receiver = (iface, TypeRef.pure_core(subject)),
+                    )
+                    .unwrap();
             let count = fc.pool.extra_word(formal.core, 1usize).ok_or(DriverErr.CompilationFailed)!;
+
             return error codegen
-                .failure(fc, id, "dynamic dispatch", "invalid method arity") while fc.pool.extra_word(signature.core, 1usize) != count;
+                .failure(
+                    fc,
+                    id,
+                    "dynamic dispatch",
+                    "invalid method arity",
+                ) while fc.pool.extra_word(signature.core, 1usize) != count;
             for j in 0usize..count.as(usize) + 2usize {
                 let expected = fc.pool.extra_word(formal.core, j).ok_or(DriverErr.CompilationFailed)!;
+
                 return error codegen
-                    .failure(fc, id, "dynamic dispatch", "incompatible method signature") while fc.pool.extra_word(signature.core, j) != expected;
+                    .failure(
+                        fc,
+                        id,
+                        "dynamic dispatch",
+                        "incompatible method signature",
+                    ) while fc.pool.extra_word(signature.core, j) != expected;
             }
+
             let target = queue.root(id, .arguments = args)! {
                 e => return error codegen.failure(fc, id, "dynamic dispatch", e'tag_name),
             }
+
             let slot = i.as(u32) + 1u32;
             let row = CodegenMethod {
                 iface: iface,
@@ -99,14 +136,20 @@ impl Discovery {
                 target: target.physical,
                 signature: signature.core,
             }
+
             var found = false;
             for j in 0usize..self.entries.len() {
                 let prev = self.entries.get(j).unwrap();
-                continue while prev.interface_type != erased or prev.subject != subject or prev.impl_decl != selected or prev.slot != slot;
-                return error codegen.failure(fc, id, "dynamic dispatch", "inconsistent specialization") while prev != row;
+                continue while prev.interface_type != erased
+                    or prev.subject != subject
+                    or prev.impl_decl != selected
+                    or prev.slot != slot;
+                return error codegen
+                    .failure(fc, id, "dynamic dispatch", "inconsistent specialization") while prev != row;
                 found = true;
                 break;
             }
+
             if not found {
                 self.entries.push(row);
             }
@@ -117,6 +160,7 @@ impl Discovery {
         for i in 0usize..unit.inst_count() {
             let id = IirInstId.new(i.as(u32)).unwrap();
             continue while unit.op_of(id) != RawIirOp.DYN_CAST;
+
             let view = IirInstView<.unit = unit> { id: id }
             let .dyn_cast(cast) = view else { return error DriverErr.CompilationFailed; }
             return error codegen
@@ -130,11 +174,18 @@ impl Discovery {
             let subst = cast.subst;
             let count = subst.len();
             var args = Vec<TypeRef>.new();
+
             for j in 0usize..count {
                 args.push(subst.get(words, j).ok_or(DriverErr.CompilationFailed)!);
             }
+
             let typed = unit.ty_of(id).ok_or(DriverErr.CompilationFailed)!.term();
-            let erased = if cast.by_pointer { TermId.from_raw(fc.pool.data_of(typed)).ok_or(DriverErr.CompilationFailed)! } else { typed }
+            let erased = if cast.by_pointer {
+                TermId.from_raw(fc.pool.data_of(typed)).ok_or(DriverErr.CompilationFailed)!
+            } else {
+                typed
+            }
+
             self.bind(queue, cast.iface, cast.subject.core, erased, cast.selected, args.as_slice())!;
         }
     }
@@ -148,8 +199,10 @@ test dynamic_view_borrow_cannot_escape_its_stack_frame {
     negative_tests
         .repair(
             7306u16,
-            "trait Reader { fn read(*self) -> u32; } impl Reader for u32 { fn read(*self) -> u32 = self.*; } fn bad(x:u32) -> *dyn Reader = x.ref.dyn(Reader);",
-            "trait Reader { fn read(*self) -> u32; } impl Reader for u32 { fn read(*self) -> u32 = self.*; } fn good(x:*u32) -> *dyn Reader = x.dyn(Reader);",
+            "trait Reader { fn read(*self) -> u32; } impl Reader for u32 { fn read(*self) -> u32 = "
+            "self.*; } fn bad(x:u32) -> *dyn Reader = x.ref.dyn(Reader);",
+            "trait Reader { fn read(*self) -> u32; } impl Reader for u32 { fn read(*self) -> u32 = "
+            "self.*; } fn good(x:*u32) -> *dyn Reader = x.dyn(Reader);",
         );
 }
 
@@ -157,8 +210,10 @@ test dynamic_in_place_storage_cannot_escape_its_stack_frame {
     negative_tests
         .repair(
             7306u16,
-            "trait Reader { fn read(*self) -> u32; } impl Reader for u32 { fn read(*self) -> u32 = self.*; } fn bad(x:u32) -> dyn Reader = x.dyn(Reader);",
-            "trait Reader { fn read(*self) -> u32; } impl Reader for u32 { fn read(*self) -> u32 = self.*; } fn good(x:u32) -> u32 = x.dyn(Reader).read();",
+            "trait Reader { fn read(*self) -> u32; } impl Reader for u32 { fn read(*self) -> u32 = "
+            "self.*; } fn bad(x:u32) -> dyn Reader = x.dyn(Reader);",
+            "trait Reader { fn read(*self) -> u32; } impl Reader for u32 { fn read(*self) -> u32 = "
+            "self.*; } fn good(x:u32) -> u32 = x.dyn(Reader).read();",
         );
     native_tests.native("dynamic_storage.fl", 42i32, .fixtures = "compiler-neo/driver/fixtures/wave7");
 }

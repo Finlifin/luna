@@ -15,7 +15,13 @@ use places.{Fact, Place}
 use std.prelude.*;
 
 impl:origins Analysis {
-    fn address(*self, graph: *DependencyGraph, source: ExprId, target: ExprId, depth: u32) -> !VerifyErr void {
+    fn address(
+        *self,
+        graph: *DependencyGraph,
+        source: ExprId,
+        target: ExprId,
+        depth: u32,
+    ) -> !VerifyErr void {
         return error VerifyErr.MemoryBudgetExceeded(target) while depth >= 128u32;
         let body = self.body.*;
         let inner = BodyExprView<.body = body> { id: source }
@@ -26,27 +32,38 @@ impl:origins Analysis {
                 self.address(graph, value, target, depth + 1u32)!;
                 graph.project(slot, index, target)!;
             },
-            .memory(.unary { op, value }) if op == RawOp.READ_PTR => graph.transfer(.register(value), slot, target)!,
+
+            .memory(.unary { op, value })
+                if op == RawOp.READ_PTR => graph.transfer(.register(value), slot, target)!,
             .memory(.index { value, index }) => {
                 let ty = body.ty_of(value).ok_or(VerifyErr.CfgMalformed)!;
+
                 if self.fc.*.pool.tag_of(ty.core) == RawTermTag.POINTER {
                     graph.transfer(.register(value), slot, target)!;
                 } else {
                     self.address(graph, value, target, depth + 1u32)!;
                 }
+
                 if field_index(body, index) is n? do {
                     if n < 256u32 {
                         graph.project(slot, n, target)!;
                     }
                 }
             },
+
             .memory(.constant { ... }) => graph.depend(slot, Place { root: .constant, ordinal: 0u32 }),
             .memory(.address(d)) => graph.depend(slot, Place { root: .global, ordinal: d.raw_u32() }),
             _ => graph.depend(slot, Place { root: .temporary, ordinal: source.raw_u32() }),
         }
     }
 
-    fn bind(*self, graph: *DependencyGraph, pattern: PatId, source: ExprId, depth: usize) -> !VerifyErr void {
+    fn bind(
+        *self,
+        graph: *DependencyGraph,
+        pattern: PatId,
+        source: ExprId,
+        depth: usize,
+    ) -> !VerifyErr void {
         return error VerifyErr.MemoryBudgetExceeded(source) while depth >= 256usize;
         let body = self.body.*;
         let node = pattern_tree.Node.read(body, pattern)!;
@@ -62,7 +79,13 @@ impl:origins Analysis {
         }
     }
 
-    fn match_edges(*self, graph: *DependencyGraph, plan: MatchPlanIdx, source: ExprId, target: ?ExprId) -> !VerifyErr void {
+    fn match_edges(
+        *self,
+        graph: *DependencyGraph,
+        plan: MatchPlanIdx,
+        source: ExprId,
+        target: ?ExprId,
+    ) -> !VerifyErr void {
         let body = self.body.*;
         let p = body.plan_of(plan).ok_or(VerifyErr.CfgMalformed)!;
         for i in p.arms.start_usize()..p.arms.end_usize() {
@@ -76,22 +99,41 @@ impl:origins Analysis {
         }
     }
 
-    fn errors(*self, graph: *DependencyGraph, handlers: ExtraSlice, source: ExprId, target: ?ExprId) -> !VerifyErr void {
+    fn errors(
+        *self,
+        graph: *DependencyGraph,
+        handlers: ExtraSlice,
+        source: ExprId,
+        target: ?ExprId,
+    ) -> !VerifyErr void {
         for i in 0usize..handlers.len_usize() / 2usize {
-            let plan? = MatchPlanIdx.new(self.body.*.extra_slice()[handlers.start_usize() + i * 2usize + 1usize].*) else { continue; }
+            let plan? = MatchPlanIdx
+                .new(self.body.*.extra_slice()[handlers.start_usize() + i * 2usize + 1usize].*) else {
+                continue;
+            }
             self.match_edges(graph, plan, source, target)!;
         }
     }
 
-    fn effects(*self, graph: *DependencyGraph, handlers: ExtraSlice, source: ExprId, target: ?ExprId) -> !VerifyErr void {
+    fn effects(
+        *self,
+        graph: *DependencyGraph,
+        handlers: ExtraSlice,
+        source: ExprId,
+        target: ?ExprId,
+    ) -> !VerifyErr void {
         var pos = handlers.start_usize();
         while pos < handlers.end_usize() {
-            let count = self.body.*.extra_slice().get(pos + 6usize).ok_or(VerifyErr.CfgMalformed)!.as(usize);
+            let count =
+                self.body.*.extra_slice().get(pos + 6usize).ok_or(VerifyErr.CfgMalformed)!.as(usize);
             pos += 7usize;
             return error VerifyErr.CfgMalformed while pos + 3usize * count > handlers.end_usize();
             for i in 0usize..count {
                 if target is id? do {
-                    let arm = ExprId.new(self.body.*.extra_slice()[pos + 2usize].*).ok_or(VerifyErr.CfgMalformed)!;
+                    let arm =
+                        ExprId
+                            .new(self.body.*.extra_slice()[pos + 2usize].*)
+                            .ok_or(VerifyErr.CfgMalformed)!;
                     graph.transfer(.register(arm), .register(id), id)!;
                 } else {
                     let pat = PatId.new(self.body.*.extra_slice()[pos].*).ok_or(VerifyErr.CfgMalformed)!;
@@ -107,8 +149,10 @@ impl:origins Analysis {
         let parent? = cfg.parent(id) else { return; }
         let v = BodyExprView<.body = body> { id: parent }
         v match {
-            .local_write(.pattern { value, pattern, ... }) if id == value => self.bind(graph, pattern, id, 0usize)!,
-            .control_flow(.select_arm { scrutinee, plan, ... }) if id == scrutinee => self.match_edges(graph, plan, id, null)!,
+            .local_write(.pattern { value, pattern, ... })
+                if id == value => self.bind(graph, pattern, id, 0usize)!,
+            .control_flow(.select_arm { scrutinee, plan, ... })
+                if id == scrutinee => self.match_edges(graph, plan, id, null)!,
             .error_op(.handle { value, handlers, pre, post, ... }) if id == value => {
                 if pre is p? do {
                     self.bind(graph, p, id, 0usize)!;
@@ -118,7 +162,8 @@ impl:origins Analysis {
                 }
                 self.errors(graph, handlers, id, null)!;
             },
-            .effect_op(.handle { computation, handlers, ... }) if id == computation => self.effects(graph, handlers, id, null)!,
+            .effect_op(.handle { computation, handlers, ... })
+                if id == computation => self.effects(graph, handlers, id, null)!,
             _ => {},
         }
     }
@@ -138,18 +183,28 @@ impl:origins Analysis {
         -- A direct pointer is a borrowed formal under the signature
         -- default. By-value aggregates can transport embedded views.
         let may_escape =
-            unknown_contract or (not receiver and self.fc.*.pool.tag_of(t.core) != RawTermTag.POINTER and t.core != luna_pool.TermId.TY_STR);
+            unknown_contract
+                or (not receiver
+                    and self.fc.*.pool.tag_of(t.core) != RawTermTag.POINTER
+                    and t.core != luna_pool.TermId.TY_STR);
         let paths = graph.origins(.register(actual), id)!;
+
         for i in 0usize..paths.len() {
             let p = paths.get(i).unwrap();
             self.output.resources.record(Fact { action: .read, place: p }, id)!;
+
             if p.root != .constant or self.fc.*.pool.tag_of(t.core) == RawTermTag.POINTER {
                 self.output.resources.record(Fact { action: .write, place: p }, id)!;
                 graph.invalidate(p, .layout_only = true);
             }
+
             if may_escape {
-                self.output.resources.record(Fact { action: .connect, place: p, target: Place.EXTERNAL }, id)!;
+                self
+                    .output
+                    .resources
+                    .record(Fact { action: .connect, place: p, target: Place.EXTERNAL }, id)!;
             }
+
             if carries_view(self.fc.*, body.ty_of(id).unwrap(), 0u32) {
                 graph.depend(.register(id), p);
             }
@@ -164,6 +219,7 @@ impl:origins Analysis {
         let views = carries_view(self.fc.*, TypeRef.with_env(core, ty.env), 0u32);
         let sources = graph.origins(.register(source), id)!;
         var snapshot = Vec<Link>.new();
+
         for i in 0usize..sources.len() {
             let p = sources.get(i).unwrap();
             let slot = p.root match {
@@ -178,6 +234,7 @@ impl:origins Analysis {
                     continue;
                 },
             }
+
             for j in 0usize..graph.edges.len() {
                 let link = graph.edges.get(j).unwrap();
                 continue while link.slot != slot;
@@ -193,29 +250,37 @@ impl:origins Analysis {
         -- Memory operands follow destination, source-or-byte, length.
         let body = self.body.*;
         return while inputs.is_empty();
+
         let destination = extra_expr(body, inputs, 0usize)!;
         let ty = body.ty_of(destination).ok_or(VerifyErr.CfgMalformed)!;
         let writes = self.fc.*.pool.tag_of(ty.core) == RawTermTag.POINTER;
         let n = inputs.len_usize();
         var snapshot = Vec<Link>.new();
+
         for i in 1usize..n {
             let actual = extra_expr(body, inputs, i)!;
             let arg = body.ty_of(actual).ok_or(VerifyErr.CfgMalformed)!;
             continue while self.fc.*.pool.tag_of(arg.core) != RawTermTag.POINTER;
             self.pointers(graph, id, actual, null, false)!;
+
             if writes and i == 1usize and n == 3usize {
                 snapshot = self.copy_links(graph, id, actual)!;
             }
         }
+
         return while not writes;
         let targets = graph.origins(.register(destination), id)!;
         self.pointers(graph, id, destination, null, true)!;
         return while snapshot.is_empty();
+
         for i in 0usize..targets.len() {
             let target = targets.get(i).unwrap();
             for j in 0usize..snapshot.len() {
                 let link = snapshot.get(j).unwrap();
-                self.output.resources.record(Fact { action: .connect, place: link.place, target: target }, id)!;
+                self
+                    .output
+                    .resources
+                    .record(Fact { action: .connect, place: link.place, target: target }, id)!;
                 if target.root == .stack {
                     let local = LocalIdx.new(target.ordinal).ok_or(VerifyErr.CfgMalformed)!;
                     graph.depend(.local(local), link.place, .layout = link.layout_dependent);

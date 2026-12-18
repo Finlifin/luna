@@ -31,6 +31,7 @@ impl Sync for PackageId {}
 
 unsafe impl OptionCase for PackageId {
     pure fn option_case_is_some(*self) -> bool = self.raw.* != u16.MAX;
+
     unsafe fn option_case_null() -> Self = PackageId { raw: u16.MAX }
 }
 
@@ -41,6 +42,7 @@ impl PackageId {
     }
 
     pub pure fn raw_u16(self) -> u16 = self.raw;
+
     pub pure fn index(self) -> usize = self.raw.as(usize);
 }
 
@@ -56,6 +58,7 @@ impl Sync for ModuleId {}
 
 unsafe impl OptionCase for ModuleId {
     pure fn option_case_is_some(*self) -> bool = self.raw.* != u32.MAX;
+
     unsafe fn option_case_null() -> Self = ModuleId { raw: u32.MAX }
 }
 
@@ -66,6 +69,7 @@ impl ModuleId {
     }
 
     pub pure fn raw_u32(self) -> u32 = self.raw;
+
     pub pure fn index(self) -> usize = self.raw.as(usize);
 }
 
@@ -81,6 +85,7 @@ impl Sync for DeclId {}
 
 unsafe impl OptionCase for DeclId {
     pure fn option_case_is_some(*self) -> bool = self.raw.* != u32.MAX;
+
     unsafe fn option_case_null() -> Self = DeclId { raw: u32.MAX }
 }
 
@@ -91,6 +96,7 @@ impl DeclId {
     }
 
     pub pure fn raw_u32(self) -> u32 = self.raw;
+
     pub pure fn index(self) -> usize = self.raw.as(usize);
 }
 
@@ -106,6 +112,7 @@ impl Sync for SymId {}
 
 unsafe impl OptionCase for SymId {
     pure fn option_case_is_some(*self) -> bool = self.raw.* != u32.MAX;
+
     unsafe fn option_case_null() -> Self = SymId { raw: u32.MAX }
 }
 
@@ -118,7 +125,9 @@ impl SymId {
     }
 
     pub pure fn is_empty_sym(self) -> bool = self.raw == 0u32;
+
     pub pure fn raw_u32(self) -> u32 = self.raw;
+
     pub pure fn index(self) -> usize = self.raw.as(usize);
 }
 
@@ -134,6 +143,7 @@ impl Sync for GlobalRuntimeId {}
 
 unsafe impl OptionCase for GlobalRuntimeId {
     pure fn option_case_is_some(*self) -> bool = self.raw.* != u32.MAX;
+
     unsafe fn option_case_null() -> Self = GlobalRuntimeId { raw: u32.MAX }
 }
 
@@ -144,6 +154,7 @@ impl GlobalRuntimeId {
     }
 
     pub pure fn raw_u32(self) -> u32 = self.raw;
+
     pub pure fn index(self) -> usize = self.raw.as(usize);
 }
 
@@ -159,6 +170,7 @@ impl Sync for OpenInstanceId {}
 
 unsafe impl OptionCase for OpenInstanceId {
     pure fn option_case_is_some(*self) -> bool = self.raw.* != u32.MAX;
+
     unsafe fn option_case_null() -> Self = OpenInstanceId { raw: u32.MAX }
 }
 
@@ -169,6 +181,7 @@ impl OpenInstanceId {
     }
 
     pub pure fn raw_u32(self) -> u32 = self.raw;
+
     pub pure fn index(self) -> usize = self.raw.as(usize);
 }
 
@@ -184,6 +197,7 @@ impl Sync for ExpansionId {}
 
 unsafe impl OptionCase for ExpansionId {
     pure fn option_case_is_some(*self) -> bool = self.raw.* != u32.MAX;
+
     unsafe fn option_case_null() -> Self = ExpansionId { raw: u32.MAX }
 }
 
@@ -196,7 +210,9 @@ impl ExpansionId {
     }
 
     pub pure fn is_direct(self) -> bool = self.raw == 0u32;
+
     pub pure fn raw_u32(self) -> u32 = self.raw;
+
     pub pure fn index(self) -> usize = self.raw.as(usize);
 }
 

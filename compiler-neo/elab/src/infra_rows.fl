@@ -26,25 +26,34 @@ impl ArgumentScope {
         return false while depth >= 128u32;
         let key = luna_body_ir.pack2(id.raw_u32(), frames);
         return true while self.seen.contains(key);
+
         let tag = pool.tag_of(id);
         if tag == RawTermTag.BOUND or tag == RawTermTag.BOUND_LARGE {
             let (level, _, _) = pool.bound_parts(id);
+
             return level < frames;
         }
-        return false while tag == RawTermTag.HOLE or tag == RawTermTag.RIGID_RUNTIME or tag == RawTermTag.RIGID_TYPE or tag == RawTermTag.RIGID_VALUE;
+        return false while tag == RawTermTag.HOLE
+            or tag == RawTermTag.RIGID_RUNTIME
+            or tag == RawTermTag.RIGID_TYPE
+            or tag == RawTermTag.RIGID_VALUE;
         return false while tag == RawTermTag.COMPTIME_CALL
             or tag == RawTermTag.ASSOCIATED_TYPE
             or tag == RawTermTag.ASSOCIATED_VALUE
             or tag == RawTermTag.ASSOCIATED_TYPE_CALL;
         if data_is_term(tag) {
-            return false while not self.closed(TermId.from_raw(pool.data_of(id)).unwrap(), frames, depth + 1u32);
+            return false while not self
+                .closed(TermId.from_raw(pool.data_of(id)).unwrap(), frames, depth + 1u32);
         }
+
         let inner = frames + (tag == RawTermTag.FUNCTION).select(1u32, 0u32);
         for i in 0usize..pool.extra_slice(id).len_usize() {
             continue while not pool.extra_is_term(id, i);
+
             let term = TermId.from_raw(pool.extra_word(id, i).unwrap()).unwrap();
             return false while not self.closed(term, inner, depth + 1u32);
         }
+
         let _ = self.seen.insert(key);
         true
     }
@@ -53,7 +62,8 @@ impl ArgumentScope {
 fn all_closed(pool: *SemanticPool<>, terms: Slice<TermId>) -> bool {
     var scope = ArgumentScope { pool: pool, seen: HashSet<u64>.new() }
     for i in 0usize..terms.len() {
-        return false while pool.sort(terms[i].*) == .runtime_val or not scope.ref.closed(terms[i].*, 0u32, 0u32);
+        return false while pool.sort(terms[i].*) == .runtime_val
+            or not scope.ref.closed(terms[i].*, 0u32, 0u32);
     }
     true
 }
@@ -89,24 +99,30 @@ impl:rows Binder {
     -- Use the body's physical slot, never a name or a VM storage address.
     fn local_term(*self, name: SymId) -> !ElabErr TermId {
         let owner = self.owner.*;
-        return error ElabErr.InvalidType while not owner.modifiers.is_comptime and owner.item_tag != .const_def;
+        return error ElabErr.InvalidType while not owner.modifiers.is_comptime
+            and owner.item_tag != .const_def;
         let unit = self.evidence.*.ok_or(ElabErr.InvalidType)!;
         return error ElabErr.InvalidType while unit.owner.* != self.decl.*;
+
         var pos = unit.slots.len();
         while pos > 0usize {
             pos -= 1usize;
+
             let idx = unit.slots.get(pos).unwrap();
             let local = unit.body.body.locals_slice()[idx.index()].*;
             continue while local.name != name;
             return error ElabErr.InvalidType while local.is_mutable or local.ty.has_runtime_env();
+
             var slot = idx.raw_u32();
             let hir = self.input.hir.*;
             for i in 0usize..hir.node(owner.node).unwrap().children.len_usize() {
                 let param = hir.node(self.child(owner.node, i)!).unwrap();
+
                 if (param.element matches .clause(.clause_parameter)) and not has(param.flags, 1u16) {
                     slot += 1u32;
                 }
             }
+
             let sort = (local.ty.core == TermId.TY_TYPE).select(0u32, 1u32);
             return self.fc.*.pool.try_bound(self.frames.*, slot, sort)! {
                 _ => return error ElabErr.BudgetExhausted,
@@ -133,7 +149,9 @@ impl:rows Binder {
             let edge = self.child(owner.node, i)!;
             let node = hir.node(edge).unwrap();
             continue while not (node.element matches .clause(.parameter));
-            continue while owner.item_tag != .typealias_def and not owner.modifiers.is_comptime and not has(node.flags, 3u16);
+            continue while owner.item_tag != .typealias_def
+                and not owner.modifiers.is_comptime
+                and not has(node.flags, 3u16);
             if node.name == name {
                 return self.formal_term(index, self.domain_sort(edge, node));
             }
@@ -174,24 +192,36 @@ impl:rows Binder {
         var types = Vec<TermId>.new();
         var decl = input.resolved(head);
         let call = hir.node(id).unwrap();
+
         if callee.element is .expr(e) do {
             if hir.expr_tag(e) == .projection {
                 let base = self.child(head, 0usize)!;
                 let .expr(receiver) = hir.element(base).unwrap() else { return error ElabErr.InvalidCall; }
                 let recv_tag = hir.expr_tag(receiver).unwrap();
+
                 if is_view {
                     if recv_tag == .cast_expr {
                         let subject = self.resolve(self.child(base, 0usize)!)!;
                         types.push(subject);
-                        let iface = infra_impls.trait_head(self, self.child(base, 1usize)!, types.ref, .subject = subject)!;
+
+                        let iface =
+                            infra_impls
+                                .trait_head(
+                                    self,
+                                    self.child(base, 1usize)!,
+                                    types.ref,
+                                    .subject = subject,
+                                )!;
                         decl = self.member(iface, name).ok_or(ElabErr.UnknownName)!;
                     } else if recv_tag != .resolved_module {
                         let (path, declared) = self.reach_path(base, 0u32)!;
+
                         if recv_tag == .self_value {
                             if self.parent() is parent? do {
                                 decl = self.member(parent, name);
                             }
                         }
+
                         if decl.is_none() {
                             let inherent = infra_inherent.lookup(self, declared, name, true);
                             if inherent matches error ElabErr.UnknownName {
@@ -200,57 +230,88 @@ impl:rows Binder {
                                 -- its applied arguments separately from the
                                 -- path of the actual borrowed input.
                                 var subject = declared;
+
                                 while fc.pool.tag_of(subject) == RawTermTag.POINTER {
-                                    subject = TermId.from_raw(fc.pool.data_of(subject)).ok_or(ElabErr.InvalidType)!;
+                                    subject =
+                                        TermId
+                                            .from_raw(fc.pool.data_of(subject))
+                                            .ok_or(ElabErr.InvalidType)!;
                                 }
+
                                 let projection = self.associated(subject, name, .spec_method = true)!;
                                 decl = DeclId.new(fc.pool.extra_word(projection, 1usize).unwrap());
                                 types.push(subject);
+
                                 let count = fc.pool.extra_word(projection, 3usize).unwrap().as(usize);
                                 for index in 0usize..count {
-                                    types.push(TermId.from_raw(fc.pool.extra_word(projection, 4usize + index).unwrap()).unwrap());
+                                    types
+                                        .push(
+                                            TermId
+                                                .from_raw(
+                                                    fc.pool.extra_word(projection, 4usize + index).unwrap(),
+                                                )
+                                                .unwrap(),
+                                        );
                                 }
                             } else {
                                 decl = inherent!;
                             }
                         }
+
                         args.push(path);
                     }
                 } else if recv_tag != .resolved_module and not applied and call.children.len == 2u32 {
                     if type_members.resolve(self, head)! is .layout(op)? do {
                         let requested = self.resolve(self.child(id, 1usize)!)!;
-                        let result = infra_reflect.layout(fc, requested, op, 0u32).ok_or(ElabErr.InvalidType)!;
-                        return literals.wide_integer(fc, result.as(u128), false) while result > i32.MAX.as(u64);
+                        let result =
+                            infra_reflect.layout(fc, requested, op, 0u32).ok_or(ElabErr.InvalidType)!;
+                        return literals
+                            .wide_integer(fc, result.as(u128), false) while result > i32.MAX.as(u64);
                         return fc.pool.alloc_term(RawTermTag.VAL_INT, result.as(u32));
                     }
                 }
+
                 if not is_view and recv_tag != .resolved_module {
                     let receiver_type = self.resolve(base)!;
-                    decl = infra_inherent.lookup(self, receiver_type, name, false, .symbol = hir.node(base).unwrap().name)!;
+                    decl =
+                        infra_inherent
+                            .lookup(
+                                self,
+                                receiver_type,
+                                name,
+                                false,
+                                .symbol = hir.node(base).unwrap().name,
+                            )!;
                     types.push(receiver_type);
                 }
             }
         }
+
         for i in 1usize..call.children.len_usize() {
             let child = self.child(id, i)!;
             args.push(if is_view { self.reach(child)! } else { self.resolve(child)! });
         }
+
         if not is_view {
             if self.family_call(head, args.as_slice(), false)! is family? do {
                 return family;
             }
         }
+
         if decl.is_none() {
             decl = reference(fc, input, head, name);
         }
+
         let d? = decl else { return error ElabErr.UnknownName; }
         var binder = self.nested(d)!;
         let row = binder.owner;
+
         if is_view {
             return error ElabErr.InvalidCall while not row.modifiers.is_spec;
         } else {
             return error ElabErr.InvalidCall while not row.modifiers.is_comptime;
         }
+
         var substitutions = Vec<TypeRef>.new();
         var invoke = not is_view and not deferred and not row.modifiers.is_pure;
         if applied or invoke {
@@ -258,9 +319,11 @@ impl:rows Binder {
             var names = Vec<SymId>.new();
             var named = Vec<TermId>.new();
             var values = Vec<TypeRef>.new();
+
             if applied {
                 self.actuals(raw_head, positional.ref, names.ref, named.ref)!;
             }
+
             self
                 .bind_arguments(
                     binder.ref,
@@ -276,40 +339,65 @@ impl:rows Binder {
                 types.push(values.get(i).unwrap().core);
             }
         }
-        if row.modifiers.is_pure and not is_view and not deferred and row.body.is_some() and self.invocations.*.is_some() {
+
+        if
+            row.modifiers.is_pure
+                and not is_view
+                and not deferred
+                and row.body.is_some()
+                and self.invocations.*.is_some()
+        {
             invoke = all_closed(fc.pool, types.as_slice()) and all_closed(fc.pool, args.as_slice());
         }
+
         let scope = binder.input.hir;
         var count = 0usize;
         for j in 0usize..scope.node(row.node).unwrap().children.len_usize() {
             let child = binder.child(row.node, j)!;
             let item = scope.node(child).unwrap();
             continue while not (item.element matches .clause(.parameter));
+
             if is_view and has(item.flags, 256u16) {
                 count = args.len();
                 continue;
             }
+
             let arg? = args.get(count) else { return error ElabErr.InvalidCall; }
             if not is_view {
                 let sort = binder.domain_sort(child, item);
                 let actual = fc.pool.sort(arg);
-                return error ElabErr.InvalidType while (sort == 0u32 and actual != .ty) or (sort == 2u32 and actual != .runtime_val);
+                return error ElabErr.InvalidType while (sort == 0u32 and actual != .ty)
+                    or (sort == 2u32 and actual != .runtime_val);
                 if invoke {
                     return error ElabErr.InvalidType while actual == .runtime_val;
                     substitutions.push(TypeRef.pure_core(arg));
                 }
             }
+
             count += 1usize;
         }
         return error ElabErr.InvalidCall while args.len() != count;
+
         let expression? = binder.expression(row.node, 0usize) else { return error ElabErr.InvalidType; }
         let raw_domain = binder.result_type(expression)!;
-        let domain = if substitutions.is_empty() { raw_domain } else { fc.pool.subst_term(raw_domain, substitutions.as_slice()).core }
+        let domain = if substitutions.is_empty() {
+            raw_domain
+        } else {
+            fc.pool.subst_term(raw_domain, substitutions.as_slice()).core
+        }
+
         return error ElabErr.InvalidType while is_view and domain != TermId.TY_MEMORY_VIEW;
         if invoke {
             requirements.application(self, binder.ref, row.node, substitutions.as_slice())!;
+
             let calls = self.invocations.*.ok_or(ElabErr.InvalidCall)!;
-            let site = infra_invocations.Site { caller: self.decl.*, expression: id, callee: d, domain: domain }
+            let site = infra_invocations.Site {
+                caller: self.decl.*,
+                expression: id,
+                callee: d,
+                domain: domain,
+            }
+
             return calls.demand(site, substitutions.as_slice(), args.as_slice());
         }
         var words = Vec<u32>.new();
@@ -317,9 +405,11 @@ impl:rows Binder {
         words.push(domain.raw_u32());
         words.push(types.len().as(u32));
         words.push(args.len().as(u32));
+
         for j in 0usize..types.len() {
             words.push(types.get(j).unwrap().raw_u32());
         }
+
         for j in 0usize..args.len() {
             words.push(args.get(j).unwrap().raw_u32());
         }
@@ -332,7 +422,9 @@ test rigid_error_computations_lift_known_members_into_the_outer_row {
     let file =
         expr_tests
             .frontend(
-                "pub struct Group where T {} pub pure comptime fn choices(quote token: lift Type.vars.Any) -> Group<Type> { [] } pub fn read(comptime E: Type, v: T) -> !choices(token) !E T where quote token: lift *u32, T: Type { v }",
+                "pub struct Group where T {} pub pure comptime fn choices(quote token: lift "
+                "Type.vars.Any) -> Group<Type> { [] } pub fn read(comptime E: Type, v: T) -> "
+                "!choices(token) !E T where quote token: lift *u32, T: Type { v }",
                 fc.ref.strings,
             );
     let input = input.UnitInput.new(file.ref, ingest.ingest_file(fc.ref, file.ref)).unwrap();
@@ -349,7 +441,9 @@ test rigid_error_computations_lift_known_members_into_the_outer_row {
     std.panic.assert_eq(pool.tag_of(deferred), RawTermTag.DEFERRED_ERROR_RESULT);
     let call = TermId.from_raw(pool.extra_word(deferred, 0usize).unwrap()).unwrap();
     std.panic.assert_eq(pool.tag_of(call), RawTermTag.COMPTIME_CALL);
-    std.panic.assert_eq(pool.extra_word(call, 0usize), infra_tests.find(fc.ref, input, "choices").raw_u32());
+    std
+        .panic
+        .assert_eq(pool.extra_word(call, 0usize), infra_tests.find(fc.ref, input, "choices").raw_u32());
     std.panic.assert_eq(pool.extra_word(call, 4usize), pool.runtime_hole(0u16).raw_u32());
     let output = TermId.from_raw(pool.extra_word(deferred, 1usize).unwrap()).unwrap();
     std.panic.assert(pool.bound_parts(output) matches (0u32, 0u32, 0u32));
@@ -360,7 +454,8 @@ test explicit_value_domain_and_receiver_view_are_recorded_in_the_header {
     let file =
         expr_tests
             .frontend(
-                "pub struct Bag where T, N: usize { pub spec fn data(*self) -> MemoryView { .heap } pub fn val(*self) -> &self.data() *T; }",
+                "pub struct Bag where T, N: usize { pub spec fn data(*self) -> MemoryView { .heap } "
+                "pub fn val(*self) -> &self.data() *T; }",
                 fc.ref.strings,
             );
     let input = input.UnitInput.new(file.ref, ingest.ingest_file(fc.ref, file.ref)).unwrap();
@@ -385,7 +480,8 @@ test explicit_value_domain_and_receiver_view_are_recorded_in_the_header {
 test signature_views_follow_generic_bounds_and_supertraits {
     var fc = luna_fcu.Fcu<>.new(luna_base.TargetSpec.host_x86_64_linux());
     let text =
-        "trait Store { spec fn region(*self) -> MemoryView; } trait Reader :- Store { fn load(*self) -> &self.region() ?*u32; } fn read(x:*T) -> &x.region() ?*u32 where T :- Store;";
+        "trait Store { spec fn region(*self) -> MemoryView; } trait Reader :- Store { fn load(*self) "
+        "-> &self.region() ?*u32; } fn read(x:*T) -> &x.region() ?*u32 where T :- Store;";
     let file = expr_tests.frontend(text, fc.ref.strings);
     let input = input.UnitInput.new(file.ref, ingest.ingest_file(fc.ref, file.ref)).unwrap();
     var pt = luna_fcu.PerThread<fc.ref>.new(0u8);
@@ -412,8 +508,11 @@ test signature_views_follow_generic_bounds_and_supertraits {
 test signature_views_reject_unrelated_and_ambiguous_providers {
     let fixtures =
         [
-            "trait Store { fn region(*self) -> MemoryView; } fn read(x:*T) -> &x.region() ?*u32 where T :- Store;",
-            "trait First { spec fn region(*self) -> MemoryView; } trait Second { spec fn region(*self) -> MemoryView; } fn read(x:*T) -> &x.region() ?*u32 where T :- First, requires T :- Second;",
+            "trait Store { fn region(*self) -> MemoryView; } fn read(x:*T) -> &x.region() ?*u32 where "
+            "T :- Store;",
+            "trait First { spec fn region(*self) -> MemoryView; } trait Second { spec fn "
+            "region(*self) -> MemoryView; } fn read(x:*T) -> &x.region() ?*u32 where T :- First, "
+            "requires T :- Second;",
         ];
     for i in 0usize..fixtures.len() {
         var fc = luna_fcu.Fcu<>.new(luna_base.TargetSpec.host_x86_64_linux());

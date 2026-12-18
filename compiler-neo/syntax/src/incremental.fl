@@ -65,19 +65,27 @@ where
         self.origin.* = self.at(first.index()).start;
         let offset = entry.token_start.index();
         let new_base = self.tree.len();
+
         for idx in offset..entry.token_end.index() + 1usize {
             let atom = old.atoms.get(idx).unwrap();
             self.tree.atoms[first.index() + (idx - offset)].in_body.* = atom.in_body;
         }
+
         for idx in node_base..entry.node.index() + 1usize {
             let id = AstId.new(idx.as(u32)).unwrap();
             let start = relocate(old.first_token(id).unwrap(), offset, first.index());
             let last = relocate(old.last_token(id).unwrap(), offset, first.index());
-            let cp = ParseCheckpoint { first_token: start, node_count: self.tree.len(), extra_len: self.pending.len() - old.child_count(id) }
+            let cp = ParseCheckpoint {
+                first_token: start,
+                node_count: self.tree.len(),
+                extra_len: self.pending.len() - old.child_count(id),
+            }
+
             var focus: ?TokenId = null;
             if old.focus_token(id) is tok? do {
                 focus = relocate(tok, offset, first.index());
             }
+
             var header = old.header(id);
             if header is info? do {
                 if info.body is body? do {
@@ -85,9 +93,18 @@ where
                     header = Header { vis: info.vis, flags: info.flags, body: new_body }
                 }
             }
+
             self.pos.* = last.index() + 1usize;
-            self.finish(cp, old.tag(id).unwrap(), .name = old.symbol(id), .focus = focus, .header = header)!;
+            self
+                .finish(
+                    cp,
+                    old.tag(id).unwrap(),
+                    .name = old.symbol(id),
+                    .focus = focus,
+                    .header = header,
+                )!;
         }
+
         self.pos.* = relocate(entry.token_end, offset, first.index()).index() + 1usize;
         self.record_item(first, .header = entry.header_hash, .body = entry.body_hash)!;
         self.tree.reused.* += 1usize;

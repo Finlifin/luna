@@ -25,7 +25,13 @@ fn constrained(file: UnitInput, owner: HirNodeId) -> bool {
     false
 }
 
-fn bind_branch(scope: *Binder, unit: *UnitElab<>, file: UnitInput, terms: Slice<HirNodeId>, phase: StagePhase) -> !ElabErr void where quote fc: *Fcu {
+fn bind_branch(
+    scope: *Binder,
+    unit: *UnitElab<>,
+    file: UnitInput,
+    terms: Slice<HirNodeId>,
+    phase: StagePhase,
+) -> !ElabErr void where quote fc: *Fcu {
     for pos in 0usize..terms.len() {
         infra_contracts.bind_fact<fc>(scope, unit, file, terms[pos].*, phase)!;
     }
@@ -48,43 +54,63 @@ fn by_cases(
         var scope = Binder.open(fc, file, owner)!;
         scope.evidence = unit;
         scope.frames = level;
+
         let root = scope.owner.node;
-        let phase: StagePhase = if scope.owner.modifiers.is_comptime { .comptime_phase } else { .runtime_phase }
+        let phase: StagePhase = if scope.owner.modifiers.is_comptime {
+            .comptime_phase
+        } else {
+            .runtime_phase
+        }
+
         for i in 0usize..hir.node(root).unwrap().children.len_usize() {
             let edge = hir.child(root, i).unwrap();
             let clause = hir.node(edge).unwrap();
             continue while not (clause.element matches .clause(.requires_clause));
+
             for j in 0usize..clause.children.len_usize() {
                 let item = hir.child(edge, j).unwrap();
                 let goals = infra_contracts.conjuncts<fc>(file, item)!;
+
                 for k in 0usize..goals.len() {
                     let goal = goals.get(k).unwrap();
-                    continue while infra_contracts.op<fc>(file, goal) != "or" or not infra_contracts.is_proposition<fc>(file, goal, owner);
+                    continue while infra_contracts.op<fc>(file, goal) != "or"
+                        or not infra_contracts.is_proposition<fc>(file, goal, owner);
                     let branches = infra_contracts.conjuncts<fc>(file, goal, .join = "or")!;
                     var all = true;
+
                     for index in 0usize..branches.len() {
                         unit.budgets.spend(1u64)!;
                         let terms = infra_contracts.conjuncts<fc>(file, branches.get(index).unwrap())!;
                         let tx = unit.begin_trial();
                         let bound = bind_branch<fc>(scope.ref, unit, file, terms.as_slice(), phase);
                         var verdict: !ElabErr bool = false;
+
                         if bound matches _! {
                             verdict = prove();
                         }
+
                         unit.rollback_trial(tx);
                         bound!;
                         all = verdict!;
                         break while not all;
                     }
+
                     return true while all;
                 }
             }
         }
+
         let parent? = scope.ref.parent() else { return false; }
         let parent_file = file.for_decl(parent).ok_or(ElabErr.InvalidDeclaration)!;
         let outer = parent_file.owner(parent).ok_or(ElabErr.InvalidDeclaration)!;
         return false while not (outer.item_tag
-            matches .impl_def or .impl_trait_def or .trait_def or .struct_def or .enum_def or .newtype_def or .union_def);
+            matches .impl_def
+            or .impl_trait_def
+            or .trait_def
+            or .struct_def
+            or .enum_def
+            or .newtype_def
+            or .union_def);
         level = scope.ref.outer_frames();
         owner = parent;
     }
@@ -114,7 +140,14 @@ impl Requirements<fc> where quote fc: *Fcu {
         let parent? = b.parent() else { return pool.subst_term(term, self.inputs.*); }
         let level = b.has_method_frame().select(1u32, 0u32);
         let outer =
-            pool.try_instantiate(TypeRef.with_env(term, subject.env), self.parent_inputs.*, .receiver = (parent, subject), .under = level).unwrap();
+            pool
+                .try_instantiate(
+                    TypeRef.with_env(term, subject.env),
+                    self.parent_inputs.*,
+                    .receiver = (parent, subject),
+                    .under = level,
+                )
+                .unwrap();
         return outer while level == 0u32;
         pool.try_instantiate(outer, self.inputs.*).unwrap()
     }
@@ -142,7 +175,13 @@ impl Requirements<fc> where quote fc: *Fcu {
             args.push(self.instantiate(formal.get(i).unwrap())!);
         }
         var query = TraitQuery<fc> { pt: self.pt.*, u: self.u.*, construction: self.construction.* }
-        query.check_trait(subject, iface, args.as_slice(), infra_contracts.trait_phase(fc, iface, self.phase.*))
+        query
+            .check_trait(
+                subject,
+                iface,
+                args.as_slice(),
+                infra_contracts.trait_phase(fc, iface, self.phase.*),
+            )
     }
 
     fn clause(*self, id: HirNodeId, depth: u32) -> !ElabErr void {
@@ -150,10 +189,12 @@ impl Requirements<fc> where quote fc: *Fcu {
         let b = self.binder.*;
         let file = b.input.*;
         let op = infra_contracts.op<fc>(file, id);
+
         if op == "and" {
             self.clause(b.child(id, 0usize)!, depth + 1u32)!;
             return self.clause(b.child(id, 1usize)!, depth + 1u32);
         }
+
         if op == "or" {
             let first = b.child(id, 0usize)!;
             let second = b.child(id, 1usize)!;
@@ -161,23 +202,31 @@ impl Requirements<fc> where quote fc: *Fcu {
                 .TypeMismatch => return self.clause(second, depth + 1u32),
                 e => return error e,
             }
+
             return;
         }
         return while op != ":-" and op != "==" and op != "!=";
+
         let left = b.child(id, 0usize)!;
         if not infra_contracts.is_proposition<fc>(file, id, b.decl.*) {
             let .expr(lhs) = file.hir.element(left).unwrap() else { return; }
             let k = file.hir.expr_tag(lhs).unwrap();
             return while not (k matches .resolved_param or .path or .nf_call or .resolved_def);
-            if k == .resolved_param and not b.owner.modifiers.is_comptime.* and b.owner.item_tag.* != .nf_head {
+            if
+                k == .resolved_param
+                    and not b.owner.modifiers.is_comptime.*
+                    and b.owner.item_tag.* != .nf_head
+            {
                 let name = file.hir.node(left).unwrap().name.ok_or(ElabErr.InvalidType)!;
                 let t = b.formal(name)! {
                     .InvalidType => return,
                     e => return error e,
                 }
+
                 return while fc.pool.sort(t) != .ty;
             }
         }
+
         let x = self.actual(left)!;
         let right = b.child(id, 1usize)!;
         return self.satisfy(x, right, 0u32) while op == ":-";
@@ -186,6 +235,7 @@ impl Requirements<fc> where quote fc: *Fcu {
         return while fc.pool.sort(x.core) != .ty;
         let y = self.actual(right)!;
         return error ElabErr.TypeMismatch while fc.pool.sort(y.core) != .ty;
+
         if x.env == y.env {
             return while self.proved(op, x.core, y.core)!;
         }
@@ -194,10 +244,12 @@ impl Requirements<fc> where quote fc: *Fcu {
         -- raw equality first so rigid and explicitly assumed facts survive.
         let a = self.normalize(x)!;
         let z = self.normalize(y)!;
+
         if a.env != z.env {
             return while op == "!=";
             return error ElabErr.TypeMismatch;
         }
+
         return error ElabErr.TypeMismatch while a == x and z == y;
         return error ElabErr.TypeMismatch while not self.proved(op, a.core, z.core)!;
     }
@@ -215,7 +267,8 @@ impl Requirements<fc> where quote fc: *Fcu {
     fn discharge(*self, goal: HirNodeId) -> !ElabErr void {
         self.clause(goal, 0u32)! {
             .TypeMismatch => {
-                let forwarded = by_cases<fc>(self.binder.*.input.*, self.u.*, self.caller_frames.*) do || -> !ElabErr bool {
+                let forwarded = by_cases<
+                    fc>(self.binder.*.input.*, self.u.*, self.caller_frames.*) do || -> !ElabErr bool {
                     self.clause(goal, 0u32)! {
                         .TypeMismatch => return false,
                         e => return error e,
@@ -259,7 +312,13 @@ struct TraitQuery where quote fc: *Fcu {
 }
 
 impl TraitQuery<fc> where quote fc: *Fcu {
-    fn check_trait(*self, subject: TypeRef, iface: DeclId, args: Slice<TypeRef>, phase: StagePhase) -> !ElabErr void {
+    fn check_trait(
+        *self,
+        subject: TypeRef,
+        iface: DeclId,
+        args: Slice<TypeRef>,
+        phase: StagePhase,
+    ) -> !ElabErr void {
         let u = self.u.*;
         let mark = u.ptc.checkpoint();
         let range = u.ptc.arguments(args);
@@ -273,6 +332,7 @@ impl TraitQuery<fc> where quote fc: *Fcu {
             .unknown(.budget_exhausted) => return error ElabErr.BudgetExhausted,
             _ => return error ElabErr.TypeMismatch,
         }
+
         let answer = select_trait_impl(self.pt.*, subject, iface, args, phase, u.overlay, u.inf, u.ptc);
         answer match {
             .selected(record) => {
@@ -282,6 +342,7 @@ impl TraitQuery<fc> where quote fc: *Fcu {
                     }
                 }
             },
+
             .blocked { ... } => return error ElabErr.UnresolvedMandatoryObligation,
             .ambiguous { ... } => return error ElabErr.Ambiguous,
             .budget_exceeded => return error ElabErr.BudgetExhausted,
@@ -290,19 +351,37 @@ impl TraitQuery<fc> where quote fc: *Fcu {
     }
 }
 
-fn check(pt: *PerThread<fc>, u: *UnitElab<>, b: *Binder, owner: HirNodeId, args: Slice<TypeRef>, .frames: u32 = 0u32) -> !ElabErr void
+fn check(
+    pt: *PerThread<fc>,
+    u: *UnitElab<>,
+    b: *Binder,
+    owner: HirNodeId,
+    args: Slice<TypeRef>,
+    .frames: u32 = 0u32,
+) -> !ElabErr void
 where
     quote fc: *Fcu,
-    outcomes modify(pt, u, b, fc) and read(args, .heap, .external) and write(.heap, .external) and kill(.heap, .external) and system(),
+    outcomes
+        modify(pt, u, b, fc)
+            and read(args, .heap, .external)
+            and write(.heap, .external)
+            and kill(.heap, .external)
+            and system(),
 {
     let phase: StagePhase = if b.owner.modifiers.is_comptime.* { .comptime_phase } else { .runtime_phase }
-    var req = Requirements<fc> { pt: pt, u: u, binder: b, inputs: args, phase: phase, caller_frames: frames }
+    var req = Requirements<
+        fc> { pt: pt, u: u, binder: b, inputs: args, phase: phase, caller_frames: frames }
     req.check(owner)
 }
 
 fn application(caller: *Binder, callee: *Binder, owner: HirNodeId, args: Slice<TypeRef>) -> !ElabErr void
 where
-    outcomes modify(caller, callee) and read(args, .heap, .external) and write(.heap, .external) and kill(.heap, .external) and system(),
+    outcomes
+        modify(caller, callee)
+            and read(args, .heap, .external)
+            and write(.heap, .external)
+            and kill(.heap, .external)
+            and system(),
 {
     return while not constrained(callee.input.*, owner);
     let fc = caller.fc.*;
@@ -315,11 +394,21 @@ where
     check(pt.ref, unit.ref, callee, owner, args, .frames = caller.frames.*)
 }
 
-fn dynamic(pt: *PerThread<fc>, unit: *UnitElab<>, file: UnitInput, id: DeclId, term: TermId) -> !ElabErr void where quote fc: *Fcu {
+fn dynamic(
+    pt: *PerThread<fc>,
+    unit: *UnitElab<>,
+    file: UnitInput,
+    id: DeclId,
+    term: TermId,
+) -> !ElabErr void where quote fc: *Fcu {
     let scope = file.for_decl(id).ok_or(ElabErr.InvalidDeclaration)!;
     var b = Binder.open(fc, scope, id)!;
     let row = b.owner;
-    let owner = if row.item_tag == .const_def { b.ref.expression(row.node, 0usize).ok_or(ElabErr.InvalidType)! } else { row.node }
+    let owner = if row.item_tag == .const_def {
+        b.ref.expression(row.node, 0usize).ok_or(ElabErr.InvalidType)!
+    } else {
+        row.node
+    }
     var args = Vec<TypeRef>.new();
     let count = fc.pool.extra_word(term, 1usize).ok_or(ElabErr.InvalidType)!.as(usize);
     for j in 0usize..count {
@@ -331,13 +420,19 @@ fn dynamic(pt: *PerThread<fc>, unit: *UnitElab<>, file: UnitInput, id: DeclId, t
 
 -- Trait clauses refer to the selected interface, while implementation
 -- clauses refer to the substitution retained by its committed witness.
-fn parent_arguments(b: *Binder, body: *luna_body_ir.BodyIr<>, invoke: expr_methods.Invocation) -> !ElabErr Vec<TypeRef> {
+fn parent_arguments(
+    b: *Binder,
+    body: *luna_body_ir.BodyIr<>,
+    invoke: expr_methods.Invocation,
+) -> !ElabErr Vec<TypeRef> {
     let subject? = invoke.subject else { return Vec<TypeRef>.new(); }
     let parent? = b.parent() else { return Vec<TypeRef>.new(); }
     var outer = b.nested(parent)!;
     if outer.owner.item_tag == .trait_def {
         let view = luna_body_ir.BodyExprView<.body = body> { id: invoke.callee }
-        let .call(.method { iface, interface_arguments, ... }) = view else { return error ElabErr.InvalidCall; }
+        let .call(.method { iface, interface_arguments, ... }) = view else {
+            return error ElabErr.InvalidCall;
+        }
         return error ElabErr.InvalidCall while iface != parent;
         return expr_methods.type_arguments(body, interface_arguments);
     }
@@ -359,31 +454,42 @@ fn call(
 ) -> !ElabErr void
 where
     quote fc: *Fcu,
-    outcomes modify(pt, u, fc) and read(metas, args, .heap, .external) and write(.heap, .external) and kill(.heap, .external) and system(),
+    outcomes
+        modify(pt, u, fc)
+            and read(metas, args, .heap, .external)
+            and write(.heap, .external)
+            and kill(.heap, .external)
+            and system(),
 {
     -- Check both halves of witness dispatch. An implementation cannot
     -- erase a type requirement declared by the trait method.
     let targets = [d, invoke.contract.unwrap_or(d)];
+
     for index in 0usize..2usize {
         let id = targets[index].*;
         continue while index > 0usize and id == d;
         let file? = input.for_decl(id) else { continue; }
         let owner? = file.owner(id) else { continue; }
         continue while not constrained(file, owner.node);
+
         var binder = Binder.open(fc, file, id)!;
         binder.evidence = u;
         var inputs = Vec<TypeRef>.new();
+
         for i in 0usize..metas.len() {
-            let t = u.inf.freeze_to_type_ref(fc.pool, metas[i].*, u.body.body.locals_slice().len().as(u32))! {
+            let t = u
+                .inf
+                .freeze_to_type_ref(fc.pool, metas[i].*, u.body.body.locals_slice().len().as(u32))! {
                 _ => return error ElabErr.UnresolvedMandatoryObligation,
             }
+
             inputs.push(t);
         }
         append_formals(binder.ref, u.body.body, args, inputs.ref)!;
+
         let phase: StagePhase = if owner.modifiers.is_comptime { .comptime_phase } else { .runtime_phase }
         let parent = parent_arguments(binder.ref, u.body.body, invoke)!;
-        var req = Requirements<
-            fc> {
+        var req = Requirements<fc> {
             pt: pt,
             u: u,
             binder: binder.ref,
@@ -392,32 +498,43 @@ where
             inputs: inputs.as_slice(),
             phase: phase,
         }
+
         req.check(owner.node)!;
     }
 }
 
 -- Mirror Binder.formal's numbering. A value parameter still occupies a
 -- slot even when only later type arguments occur in a proposition.
-fn append_formals(b: *Binder, body: *luna_body_ir.BodyIr<>, args: Slice<calls.Argument>, inputs: *Vec<TypeRef>) -> !ElabErr void {
+fn append_formals(
+    b: *Binder,
+    body: *luna_body_ir.BodyIr<>,
+    args: Slice<calls.Argument>,
+    inputs: *Vec<TypeRef>,
+) -> !ElabErr void {
     let row = b.owner.*;
     let h = b.input.hir.*;
     var position = 0usize;
+
     for i in 0usize..h.node(row.node).unwrap().children.len_usize() {
         let id = b.child(row.node, i)!;
         let param = h.node(id).unwrap();
         continue while not (param.element matches .clause(.parameter));
+
         let slot = position;
         position += 1usize;
         continue while not row.modifiers.is_comptime and not has(param.flags, 3u16);
+
         let sort = b.domain_sort(id, param);
         var actual = TypeRef.pure_core(b.formal_term(inputs.len().as(u32), sort)!);
         if sort == 0u32 and param.name.is_some() {
             for j in 0usize..args.len() {
                 continue while args[j].index.* != slot;
+
                 if args[j].semantic.* is term? do {
                     actual = TypeRef.pure_core(term);
                     break;
                 }
+
                 let value = args[j].value.*.ok_or(ElabErr.InvalidCall)!;
                 let view = luna_body_ir.BodyExprView<.body = body> { id: value }
                 view match {
@@ -427,6 +544,7 @@ fn append_formals(b: *Binder, body: *luna_body_ir.BodyIr<>, args: Slice<calls.Ar
                 break;
             }
         }
+
         inputs.push(actual);
     }
 }
@@ -434,28 +552,42 @@ fn append_formals(b: *Binder, body: *luna_body_ir.BodyIr<>, args: Slice<calls.Ar
 test generic_methods_forward_their_enclosing_disjunction_to_inherent_heads {
     var code = 0u16;
     let inherited =
-        "struct Wrap where T { value:T, } impl Wrap<T> where T, requires T == u32 or T == bool { comptime fn read(self) -> T { self.value } } impl Wrap<V> where V, requires V == bool or V == u32 { comptime fn forward(self) -> V { self.read() } } fn run() {}";
+        "struct Wrap where T { value:T, } impl Wrap<T> where T, requires T == u32 or T == bool { "
+        "comptime fn read(self) -> T { self.value } } impl Wrap<V> where V, requires V == bool or V "
+        "== u32 { comptime fn forward(self) -> V { self.read() } } fn run() {}";
     let _ = expr_tests.program(inherited, code.ref)! {
         _ => std.panic.panic("a default method could not forward its enclosing requirement {}", code),
     }
     let partial =
-        "struct Wrap where T { value:T, } impl Wrap<T> where T, requires T == u32 or T == bool { comptime fn read(self) -> T { self.value } } impl Wrap<V> where V, requires V == bool or V == u64 { comptime fn forward(self) -> V { self.read() } } fn run() {}";
-    std.panic.assert(expr_tests.program(partial, code.ref) matches error ElabErr.UnresolvedMandatoryObligation);
+        "struct Wrap where T { value:T, } impl Wrap<T> where T, requires T == u32 or T == bool { "
+        "comptime fn read(self) -> T { self.value } } impl Wrap<V> where V, requires V == bool or V "
+        "== u64 { comptime fn forward(self) -> V { self.read() } } fn run() {}";
+    std
+        .panic
+        .assert(expr_tests.program(partial, code.ref) matches error ElabErr.UnresolvedMandatoryObligation);
 }
 
 test generic_method_constraints_instantiate_the_interface_below_the_method_binder {
     var code = 0u16;
     let inherited =
-        "trait Stream { assoc Item:Type; } trait Gather where T { fn take(source:I) -> Self where I :- Stream, requires I.Item == T; } fn run(source:S) -> C where S :- Stream, C, requires C :- Gather<S.Item> { C.as(Gather<S.Item>).take(source) }";
+        "trait Stream { assoc Item:Type; } trait Gather where T { fn take(source:I) -> Self where I "
+        ":- Stream, requires I.Item == T; } fn run(source:S) -> C where S :- Stream, C, requires C :- "
+        "Gather<S.Item> { C.as(Gather<S.Item>).take(source) }";
     let _ = expr_tests.program(inherited, code.ref)! {
         _ => std.panic.panic("failed to preserve the inherited projection {}", code),
     }
     let concrete =
-        "trait Stream { assoc Item:Type; } struct Packet where U { data:U, } impl Stream for Packet<U> where U { assoc Item:Type = U; } trait Gather where T { fn take(source:I) -> Self where I :- Stream, requires I.Item == T; } fn run(source:Packet<bool>) -> C where C :- Gather<bool> { C.as(Gather<bool>).take(source) }";
+        "trait Stream { assoc Item:Type; } struct Packet where U { data:U, } impl Stream for "
+        "Packet<U> where U { assoc Item:Type = U; } trait Gather where T { fn take(source:I) -> Self "
+        "where I :- Stream, requires I.Item == T; } fn run(source:Packet<bool>) -> C where C :- "
+        "Gather<bool> { C.as(Gather<bool>).take(source) }";
     let _ = expr_tests.program(concrete, code.ref)! {
         _ => std.panic.panic("failed to normalize the concrete associated type {}", code),
     }
     let wrong =
-        "trait Stream { assoc Item:Type; } struct Packet where U { data:U, } impl Stream for Packet<U> where U { assoc Item:Type = U; } trait Gather where T { fn take(source:I) -> Self where I :- Stream, requires I.Item == T; } fn run(source:Packet<u32>) -> C where C :- Gather<bool> { C.as(Gather<bool>).take(source) }";
+        "trait Stream { assoc Item:Type; } struct Packet where U { data:U, } impl Stream for "
+        "Packet<U> where U { assoc Item:Type = U; } trait Gather where T { fn take(source:I) -> Self "
+        "where I :- Stream, requires I.Item == T; } fn run(source:Packet<u32>) -> C where C :- "
+        "Gather<bool> { C.as(Gather<bool>).take(source) }";
     std.panic.assert(expr_tests.program(wrong, code.ref) matches error ElabErr.TypeMismatch);
 }

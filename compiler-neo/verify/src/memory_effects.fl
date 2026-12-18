@@ -63,40 +63,62 @@ fn borrowed(pool: *SemanticPool<>, ty: TermId) -> bool {
 -- Retain its root until the actual projection chooses a field.
 fn carries_view(fc: *Fcu<>, ty: luna_pool.TypeRef, depth: u32) -> bool
 where
-    outcomes modify(fc) and kill(fc.pool.bindings_view(), .heap, .external) and read(.heap, .external) and write(.heap, .external) and system(),
+    outcomes
+        modify(fc)
+            and kill(fc.pool.bindings_view(), .heap, .external)
+            and read(.heap, .external)
+            and write(.heap, .external)
+            and system(),
 {
     return true while borrowed(fc.pool, ty.core) or depth >= 64u32;
     let tag = fc.pool.tag_of(ty.core);
     if tag == RawTermTag.OPTIONAL or tag == RawTermTag.LIFT {
         let child = TermId.from_raw(fc.pool.data_of(ty.core)).unwrap();
+
         return carries_view(fc, luna_pool.TypeRef.with_env(child, ty.env), depth + 1u32);
     }
-    if tag == RawTermTag.ERROR_QUALIFIED or tag == RawTermTag.EFFECT_QUALIFIED or tag == RawTermTag.REACHABILITY_QUALIFIED {
+    if
+        tag == RawTermTag.ERROR_QUALIFIED
+            or tag == RawTermTag.EFFECT_QUALIFIED
+            or tag == RawTermTag.REACHABILITY_QUALIFIED
+    {
         for i in 0usize..fc.pool.extra_slice(ty.core).len_usize() {
             continue while not fc.pool.extra_is_term(ty.core, i);
+
             let item = TermId.from_raw(fc.pool.extra_word(ty.core, i).unwrap()).unwrap();
             return true while carries_view(fc, luna_pool.TypeRef.with_env(item, ty.env), depth + 1u32);
         }
+
         return false;
     }
     if tag == RawTermTag.RECORD {
         for i in 0usize..fc.pool.extra_word(ty.core, 0usize).unwrap().as(usize) {
-            let member = TermId.from_raw(fc.pool.extra_word(ty.core, i * 2usize + 2usize).unwrap()).unwrap();
+            let member =
+                TermId.from_raw(fc.pool.extra_word(ty.core, i * 2usize + 2usize).unwrap()).unwrap();
             return true while carries_view(fc, luna_pool.TypeRef.with_env(member, ty.env), depth + 1u32);
         }
+
         return false;
     }
-    return false while tag != RawTermTag.NOMINAL and tag != RawTermTag.NOMINAL_NULLARY and tag != RawTermTag.NORMAL_FORM_TYPE;
+    return false while tag != RawTermTag.NOMINAL
+        and tag != RawTermTag.NOMINAL_NULLARY
+        and tag != RawTermTag.NORMAL_FORM_TYPE;
     let fields = luna_resolution.resource_fields(fc, ty, .all_layouts = true)! {
         _ => return true,
     }
+
     for i in 0usize..fields.len() {
         return true while carries_view(fc, fields.get(i).unwrap(), depth + 1u32);
     }
     false
 }
 
-fn returned(resources: *ResourceGraph, graph: *DependencyGraph, value: ExprId, at: ExprId) -> !VerifyErr void {
+fn returned(
+    resources: *ResourceGraph,
+    graph: *DependencyGraph,
+    value: ExprId,
+    at: ExprId,
+) -> !VerifyErr void {
     let origins = graph.origins(.register(value), at)!;
     for i in 0usize..origins.len() {
         resources.record(Fact { action: .returned, place: origins.get(i).unwrap() }, at)!;
@@ -148,21 +170,34 @@ impl Analysis {
         while pos < packet.end_usize() {
             return error VerifyErr.CfgMalformed while packet.end_usize() - pos < 4usize;
             let local = LocalIdx.new(words[pos].*).ok_or(VerifyErr.CfgMalformed)!;
-            let source = if ExprId.new(words[pos + 3usize].*) is init? do { Slot.register(init) } else { Slot.local(local) }
+            let source = if ExprId.new(words[pos + 3usize].*) is init? do {
+                Slot.register(init)
+            } else {
+                Slot.local(local)
+            }
             graph.transfer(source, .register(id), id)!;
             pos += 4usize;
         }
     }
 
-    fn pointers(*self, graph: *DependencyGraph, id: ExprId, pointer: ExprId, source: ?ExprId, write: bool) -> !VerifyErr void {
+    fn pointers(
+        *self,
+        graph: *DependencyGraph,
+        id: ExprId,
+        pointer: ExprId,
+        source: ?ExprId,
+        write: bool,
+    ) -> !VerifyErr void {
         let body = self.body.*;
         let targets = graph.origins(.register(pointer), id)!;
         let read_view = not write and carries_view(self.fc.*, body.ty_of(id).unwrap(), 0u32);
+
         for i in 0usize..targets.len() {
             let p = targets.get(i).unwrap();
             let action = if write { Action.write } else { Action.read }
             let direct = not write and p.root == .param and direct_receiver(body, pointer);
             self.output.resources.record(Fact { action: action, place: p }, id, .receiver_read = direct)!;
+
             if read_view {
                 if p.root == .stack {
                     let local = LocalIdx.new(p.ordinal).ok_or(VerifyErr.CfgMalformed)!;
@@ -171,25 +206,35 @@ impl Analysis {
                     graph.depend(.register(id), p);
                 }
             }
+
             continue while not write;
             graph.invalidate(p, .layout_only = true);
             let val? = source else { continue; }
             let origins = graph.origins(.register(val), id)!;
+
             for j in 0usize..origins.len() {
                 let origin = origins.get(j).unwrap();
                 self.output.resources.record(Fact { action: .connect, place: origin, target: p }, id)!;
             }
+
             if p.root == .stack {
                 let local = LocalIdx.new(p.ordinal).ok_or(VerifyErr.CfgMalformed)!;
                 if p.depth == 0u32 {
                     graph.reset(.local(local));
                 }
+
                 graph.transfer(.register(val), .local(local), id)!;
             }
         }
     }
 
-    fn aggregate(*self, graph: *DependencyGraph, id: ExprId, items: ExtraSlice, stride: usize) -> !VerifyErr void {
+    fn aggregate(
+        *self,
+        graph: *DependencyGraph,
+        id: ExprId,
+        items: ExtraSlice,
+        stride: usize,
+    ) -> !VerifyErr void {
         let body = self.body.*;
         for i in 0usize..items.len_usize() / stride {
             let x = extra_expr(body, items, (i + 1usize) * stride - 1usize)!;
@@ -203,6 +248,7 @@ impl Analysis {
         if body.op_of(id) != RawOp.LOOP {
             graph.reset(reg);
         }
+
         let v = BodyExprView<.body = body> { id: id }
         v match {
             .local_read(l) => graph.transfer(.local(l), reg, id)!,
@@ -210,25 +256,36 @@ impl Analysis {
             .capture(.store { capture, value }) => {
                 let cell = Slot.local(self.capture(capture.index)!);
                 let origins = graph.origins(.register(value), id)!;
+
                 for i in 0usize..origins.len() {
                     let target = Place { root: .env_param, ordinal: capture.index }
-                    self.output.resources.record(Fact { action: .connect, place: origins.get(i).unwrap(), target: target }, id)!;
+                    self
+                        .output
+                        .resources
+                        .record(
+                            Fact { action: .connect, place: origins.get(i).unwrap(), target: target },
+                            id,
+                        )!;
                 }
+
                 graph.reset(cell);
                 graph.transfer(.register(value), cell, id)!;
             },
+
             .closure(c) => self.closure(graph, id, c.captures)!,
             .local_write(.bind { local, value }) or .local_write(.assign { local, value }) => {
                 graph.invalidate(Place { root: .stack, ordinal: local.raw_u32() }, .layout_only = true);
                 graph.reset(.local(local));
                 graph.transfer(.register(value), .local(local), id)!;
             },
+
             .memory(.store_field { local, field: _, value })
             or .memory(.store_index { local, index: _, value })
             or .local_write(.place { local, fields: _, value }) => {
                 var storage = Place { root: .stack, ordinal: local.raw_u32() }
                 v match {
-                    .memory(.store_field { field, ... }) if field <= 255u32 => storage = storage.project(field, id)!,
+                    .memory(.store_field { field, ... })
+                        if field <= 255u32 => storage = storage.project(field, id)!,
                     .memory(.store_index { index, ... }) => {
                         if field_index(body, index) is n? do {
                             if n <= 255u32 {
@@ -236,6 +293,7 @@ impl Analysis {
                             }
                         }
                     },
+
                     .local_write(.place { fields, ... }) => {
                         for i in 0usize..fields.len_usize() / 2usize {
                             let n = body.extra_slice()[fields.start_usize() + 2usize * i + 1usize].*;
@@ -243,35 +301,57 @@ impl Analysis {
                             storage = storage.project(n, id)!;
                         }
                     },
+
                     _ => {},
                 }
                 graph.invalidate(storage, .layout_only = true);
                 graph.transfer(.register(value), .local(local), id)!;
             },
+
             .arithmetic(.convert { value, ... }) => {
                 if carries_view(self.fc.*, body.ty_of(id).ok_or(VerifyErr.CfgMalformed)!, 0u32) {
                     graph.transfer(.register(value), reg, id)!;
                 }
             },
-            .memory(.unary { op, value }) if op == RawOp.ADDRESS_OF => self.address(graph, value, id, 0u32)!,
+
+            .memory(.unary { op, value })
+                if op == RawOp.ADDRESS_OF => self.address(graph, value, id, 0u32)!,
             .memory(.unary { op: _, value }) => self.pointers(graph, id, value, null, false)!,
-            .memory(.field { op: _, pointer, index }) => graph.transfer(.register(pointer), reg, id, .project = index)!,
-            .reflection(.projection { op, subject, variant: _, field }) if op == RawOp.ENUM_VARIANT_FIELD_PTR => {
-                graph.transfer(.register(subject), reg, id, .project = field_index(body, field), .layout = true)!;
+            .memory(
+                .field { op: _, pointer, index },
+            ) => graph.transfer(.register(pointer), reg, id, .project = index)!,
+            .reflection(.projection { op, subject, variant: _, field })
+                if op == RawOp.ENUM_VARIANT_FIELD_PTR => {
+                graph
+                    .transfer(
+                        .register(subject),
+                        reg,
+                        id,
+                        .project = field_index(body, field),
+                        .layout = true,
+                    )!;
             },
+
             .reflection(.binary { op, left, right }) if op == RawOp.FIELD_PTR => {
                 graph.transfer(.register(left), reg, id, .project = field_index(body, right))!;
             },
+
             .memory(.write { pointer, value }) => self.pointers(graph, id, pointer, value, true)!,
-            .arithmetic(.write_pointer { pointer, value: _, selections: _ }) => self.pointers(graph, id, pointer, null, true)!,
+            .arithmetic(
+                .write_pointer { pointer, value: _, selections: _ },
+            ) => self.pointers(graph, id, pointer, null, true)!,
             .memory(.address(d)) => graph.depend(reg, Place { root: .global, ordinal: d.raw_u32() }),
-            .constant(.text(_)) or .memory(.constant { decl: _, value: _ }) => graph.depend(reg, Place { root: .constant, ordinal: 0u32 }),
+            .constant(.text(_))
+            or .memory(
+                .constant { decl: _, value: _ },
+            ) => graph.depend(reg, Place { root: .constant, ordinal: 0u32 }),
             .memory(.index { value, index: _ }) => self.pointers(graph, id, value, null, false)!,
             .aggregate(.field { op: _, value, index }) => {
                 if carries_view(self.fc.*, body.ty_of(id).unwrap(), 0u32) {
                     graph.transfer(.register(value), reg, id, .project = index)!;
                 }
             },
+
             .effect_op(.computation { body: x, ... })
             or .effect_op(.run { computation: x, ... })
             or .effect_op(.using_pool { computation: x, ... })
@@ -283,32 +363,43 @@ impl Analysis {
             or .take_view(x)
             or .error_op(.convert { conversion: _, value: x })
             or .error_op(.propagate(x))
-            or .control_flow(.block { op: _, statements: _, result: x? }) => graph.transfer(.register(x), reg, id)!,
+            or .control_flow(
+                .block { op: _, statements: _, result: x? },
+            ) => graph.transfer(.register(x), reg, id)!,
             .aggregate(.sequence { op: _, items }) => self.aggregate(graph, id, items, 1usize)!,
             .aggregate(.object { fields }) => self.aggregate(graph, id, fields, 2usize)!,
             .aggregate(.record { decl: _, fields })
-            or .aggregate(.variant { decl: _, index: _, fields }) => self.aggregate(graph, id, fields, 1usize)!,
+            or .aggregate(
+                .variant { decl: _, index: _, fields },
+            ) => self.aggregate(graph, id, fields, 1usize)!,
             .control_flow(.ret(x?)) => returned(self.output.resources, graph, x, id)!,
             .control_flow(.branch { condition: _, yes, no }) => {
                 graph.transfer(.register(yes), reg, id)!;
+
                 if no is other? do {
                     graph.transfer(.register(other), reg, id)!;
                 }
             },
-            .control_flow(.select_arm { scrutinee, plan, ... }) => self.match_edges(graph, plan, scrutinee, id)!,
+
+            .control_flow(
+                .select_arm { scrutinee, plan, ... },
+            ) => self.match_edges(graph, plan, scrutinee, id)!,
             .control_flow(.leave { value: x?, ... }) => {
                 let edges = cfg.outgoing(id);
                 return error VerifyErr.CfgMalformed while edges.len() != 1usize;
                 graph.transfer(.register(x), .register(edges[0usize].to.*), id)!;
             },
+
             .error_op(.handle { value, before, after, handlers, ... }) => {
                 graph.transfer(.register(value), reg, id)!;
                 if before is x? do {
                     graph.transfer(.register(x), reg, id)!;
                 }
+
                 if after is x? do {
                     graph.transfer(.register(x), reg, id)!;
                 }
+
                 self.errors(graph, handlers, value, id)!;
             },
             .effect_op(.request { arguments, ... }) => self.aggregate(graph, id, arguments, 1usize)!,
@@ -316,25 +407,31 @@ impl Analysis {
                 graph.transfer(.register(computation), reg, id)!;
                 self.effects(graph, handlers, computation, id)!;
             },
+
             .call(.intrinsic { inputs, ... }) => self.intrinsic(graph, id, inputs)!,
             .call(.dyn_cast { value, env_args, by_pointer, ... }) => {
                 graph.transfer(.register(value), reg, id)!;
+
                 if not by_pointer {
                     -- The erased value has an additional address dependency
                     -- on its in-place storage, including for scalar values.
                     graph.depend(reg, Place { root: .temporary, ordinal: id.raw_u32() });
                 }
+
                 self.aggregate(graph, id, env_args, 1usize)!;
             },
             .call(_) or .call_witness(_) => {
                 let call = Call.read(body, id)!;
+
                 if call is site? do {
                     self.invoke(graph, id, site)!;
                 }
             },
+
             .invalid or .other(_) => return error VerifyErr.CfgMalformed,
             _ => {},
         }
+
         self.bind_source(graph, cfg, id)!;
         if self.root.* == id {
             returned(self.output.resources, graph, id, id)!;
@@ -348,17 +445,21 @@ impl Analysis {
         var out = Vec<Place>.new();
         if not (p.root matches .param or .env_param) {
             out.push(p);
+
             return out;
         }
         var k = p.ordinal.as(usize);
+
         if p.root == .env_param and not site.runtime.is_empty() {
             -- Global atoms keep their formal position but use no slot
             -- in the compact runtime argument vector.
             let pool = self.fc.*.pool;
             let atom = pool.env_atom(site.runtime, k).ok_or(VerifyErr.CfgMalformed)!;
+
             if atom.kind == .global_singleton {
                 let global = Place { root: .global, ordinal: atom.payload_a }
                 out.push(p.rebase(global, id)!);
+
                 return out;
             }
             for i in 0usize..p.ordinal.as(usize) {
@@ -367,17 +468,25 @@ impl Analysis {
                 }
             }
         }
+
         if p.root == .env_param and k >= site.environments.len_usize() {
             let wi = site.witness.ok_or(VerifyErr.MissingWitness)!;
             let plan = witness_env(body, body.witnesses_slice()[wi.index()].*, p.ordinal)!;
             let source = plan.ok_or(VerifyErr.MissingWitness)!;
             let base = delivery_origin(body, source)!;
+
             if base is mapped? do {
                 out.push(p.rebase(mapped, id)!);
             }
+
             return out;
         }
-        let actual = if p.root == .param { site.argument(body, k)! } else { extra_expr(body, site.environments, k)! }
+        let actual = if p.root == .param {
+            site.argument(body, k)!
+        } else {
+            extra_expr(body, site.environments, k)!
+        }
+
         let paths = graph.origins(.register(actual), id)!;
         for i in 0usize..paths.len() {
             out.push(p.rebase(paths.get(i).unwrap(), id)!);
@@ -395,23 +504,29 @@ impl Analysis {
         if f.action == .separated and (from.is_empty() or to.is_empty()) and self.oracle.*.final_round.* {
             return error VerifyErr.SeparationUnproven(id);
         }
+
         for i in 0usize..from.len() {
             let p = from.get(i).unwrap();
             if f.action == .returned {
                 graph.depend(.register(id), p);
                 continue;
             }
+
             for j in 0usize..to.len() {
                 let t = to.get(j).unwrap();
                 if f.action == .separated {
                     self.output.resources.require_separation(p, t, id)!;
                     continue;
                 }
+
                 let direct =
                     f.action == .read
                         and p.root == .param
                         and f.place.root == .param
-                        and direct_receiver(self.body.*, site.argument(self.body.*, f.place.ordinal.as(usize))!);
+                        and direct_receiver(
+                            self.body.*,
+                            site.argument(self.body.*, f.place.ordinal.as(usize))!,
+                        );
                 let relocated = Fact { action: f.action, place: p, target: t }
                 self.output.resources.record(relocated, id, .receiver_read = direct)!;
                 graph.apply(relocated)!;
@@ -427,6 +542,7 @@ impl Analysis {
         } else {
             Draft { behavior: Behavior { purity: 0u8, stack: null }, default_bound: true }
         }
+
         var behavior = d.behavior;
         var flags = behavior.flags;
         flags.has_dynamic_call = flags.has_dynamic_call or site.dynamic or site.callee.is_none();
@@ -434,15 +550,25 @@ impl Analysis {
         behavior.flags = flags;
         self.output.calls.absorb(behavior);
         self.output.callsite_behaviors.set(id.index(), flags.bits());
+
         if d.default_bound {
             self.output.resources.record(Fact { action: .system_event, place: Place.EXTERNAL }, id)!;
 
             -- A dispatched interface method still has a declared signature.
             -- An indirect call with no declaration has no such upper bound.
             let unknown_contract = site.callee.is_none();
+
             for i in 0usize..site.count() {
-                self.opaque_operand(graph, id, site.argument(body, i)!, unknown_contract, .receiver = site.dynamic and i == 0usize)!;
+                self
+                    .opaque_operand(
+                        graph,
+                        id,
+                        site.argument(body, i)!,
+                        unknown_contract,
+                        .receiver = site.dynamic and i == 0usize,
+                    )!;
             }
+
             for i in 0usize..site.environments.len_usize() {
                 self.opaque_operand(graph, id, extra_expr(body, site.environments, i)!, unknown_contract)!;
             }
@@ -467,30 +593,40 @@ fn initial(ctx: *Analysis, region: Region) -> !VerifyErr DependencyGraph {
     var start = DependencyGraph {}
     ctx.root.* = region.root;
     ctx.captures.* = ExtraSlice.EMPTY;
+
     if region.closure is expr? do {
         let v = BodyExprView<.body = body> { id: expr }
         let .closure(c) = v else { return error VerifyErr.CfgMalformed; }
         ctx.captures.* = c.captures;
+
         for i in 0usize..c.parameters.len_usize() {
-            let slot = LocalIdx.new(body.extra_slice()[c.parameters.start_usize() + i].*).ok_or(VerifyErr.CfgMalformed)!;
+            let slot =
+                LocalIdx
+                    .new(body.extra_slice()[c.parameters.start_usize() + i].*)
+                    .ok_or(VerifyErr.CfgMalformed)!;
             return error VerifyErr.CfgMalformed while slot.index() >= body.locals_slice().len();
+
             if carries_view(fc, body.locals_slice()[slot.index()].ty.*, 0u32) {
                 start.depend(.local(slot), Place { root: .param, ordinal: i.as(u32) });
             }
         }
+
         for i in 0usize..c.captures.len_usize() / 4usize {
             let slot = ctx.capture(i.as(u32))!;
             return error VerifyErr.CfgMalformed while slot.index() >= body.locals_slice().len();
+
             if carries_view(fc, body.locals_slice()[slot.index()].ty.*, 0u32) {
                 start.depend(.local(slot), Place { root: .env_param, ordinal: i.as(u32) });
             }
         }
+
         return start;
     }
     for i in 0usize..locals.len() {
         let slot = body.locals_slice()[i].*;
         continue while not slot.is_param and not slot.is_env_param;
         continue while not slot.is_env_param and not carries_view(fc, slot.ty, 0u32);
+
         let l = LocalIdx.new(i.as(u32)).unwrap();
         start.depend(.local(l), Place.local(body, l)!);
     }
@@ -515,9 +651,11 @@ impl FlowTable {
             table.degree.push(0u8);
             table.first.push(null);
         }
+
         for i in 0usize..cfg.regions.len() {
             table.degree.set(cfg.regions[i].entry.*.index(), 1u8);
         }
+
         for i in 0usize..count {
             let list = cfg.outgoing(ExprId.new(i.as(u32)).unwrap());
             for j in 0usize..list.len() {
@@ -525,12 +663,15 @@ impl FlowTable {
                 table.degree.set(target, table.degree.get(target).unwrap().saturating_add(1u8));
             }
         }
+
         for _ in 0usize..sites.len() {
             table.next.push(null);
         }
+
         var i = sites.len();
         while i > 0usize {
             i -= 1usize;
+
             let p = sites[i].site_expr.*.index();
             return error VerifyErr.CfgMalformed while p >= count;
             table.next.set(i, table.first.get(p).unwrap());
@@ -586,31 +727,49 @@ fn run_region(
     let fc = ctx.fc.*;
     let count = body.expr_count();
     var bounds = outcome_cases.Bounds {}
+
     if region.closure.is_none() {
         bounds.ref.prepare(body, ctx.output.resources.obligations.as_slice())!;
     }
+
     let entry = region.entry.index();
     let budget = 64usize * count + 1024usize;
     var visits = 0usize;
     table.incoming.set(entry, initial(ctx, region)!);
+
     let _ = work.schedule(entry).unwrap();
     while work.pop() is i? do {
         let id = ExprId.new(i.as(u32)).unwrap();
         visits += 1usize;
         return error VerifyErr.MemoryBudgetExceeded(id) while visits > budget;
+
         var state = table.take_state(i)!;
         bounds.ref.install(body, cfg, id, ctx.output.resources.obligations)!;
         ctx.step(state.ref, id, cfg)!;
+
         var cleanup = table.first.get(i).unwrap();
         while cleanup is j? do {
             let site = sites[j].*;
             cleanup = table.next.get(j).unwrap();
+
             let wi? = site.witness else {
                 drop_effects.opaque_drop(ctx.output.resources, ctx.output.calls, id, true)!;
                 continue;
             }
-            implicit_drop(fc, body, ctx.oracle.*, ctx.output.resources, state.ref, ctx.output.calls, site, wi, paths)!;
+
+            implicit_drop(
+                fc,
+                body,
+                ctx.oracle.*,
+                ctx.output.resources,
+                state.ref,
+                ctx.output.calls,
+                site,
+                wi,
+                paths,
+            )!;
         }
+
         table.dispatch(work, cfg.outgoing(id), state);
     }
     bounds.ref.restore(ctx.output.resources.obligations);
@@ -629,9 +788,11 @@ fn analyze(
     let id = body.owner.*;
     let source = fc.decls.source(id);
     var trait_method = false;
+
     if source is s? do {
         trait_method = s.owner.lexical_parent.is_some();
     }
+
     var resources = ResourceGraph {
         obligations: bounds,
         explicit: not body.contracts.outcomes_exprs.*.is_empty(),
@@ -645,18 +806,27 @@ fn analyze(
     -- Copy the formal facts into the draft before joining SCC rounds.
     for i in 0usize..resources.obligations.len() {
         let f = resources.obligations.get(i).unwrap();
+
         if f.action == .separated {
             resources.facts.push(f);
         }
     }
+
     for i in 0usize..sig.returns.len() {
         resources.obligations.push(Fact { action: .returned, place: sig.returns.get(i).unwrap() });
     }
-    let output = MemoryEffects { resources: ResourceGraph {}, calls: Behavior.identity(), callsite_behaviors: Vec<u32>.new() }
+
+    let output = MemoryEffects {
+        resources: ResourceGraph {},
+        calls: Behavior.identity(),
+        callsite_behaviors: Vec<u32>.new(),
+    }
+
     var ctx = Analysis { fc: fc, body: body, oracle: oracle, output: output, root: cfg.entry.* }
     let count = body.expr_count();
     var table = FlowTable.new(cfg, count, sites)!;
     var work = Worklist<>.new(count);
+
     for _ in 0usize..count {
         ctx.output.callsite_behaviors.push(0u32);
     }
@@ -668,13 +838,19 @@ fn analyze(
         ctx.output.resources = ResourceGraph {}
         ctx.output.calls = Behavior.identity();
     }
+
     ctx.output.resources = resources;
     run_region(ctx.ref, cfg, sites, paths, cfg.regions[0usize].*, table.ref, work.ref)!;
     conformance.check_method(fc, id, body.root.*.ok_or(VerifyErr.CfgMalformed)!, ctx.ref.output.resources)!;
     ctx.output
 }
 
-pub fn verify_memory_effects(fc: *Fcu<>, body: *BodyIr<>, cfg: *Cfg, sites: Slice<CleanupSite>) -> !VerifyErr MemoryEffects {
+pub fn verify_memory_effects(
+    fc: *Fcu<>,
+    body: *BodyIr<>,
+    cfg: *Cfg,
+    sites: Slice<CleanupSite>,
+) -> !VerifyErr MemoryEffects {
     var oracle = Oracle {}
     let sig = Signature.read(fc, body.owner.*)!;
     analyze(fc, body, cfg, oracle.ref, sites, Slice<u32>.empty(), sig.ref)
@@ -682,5 +858,6 @@ pub fn verify_memory_effects(fc: *Fcu<>, body: *BodyIr<>, cfg: *Cfg, sites: Slic
 
 impl MemoryEffects {
     pub fn memory_kind(*self) -> u8 = self.resources.kind();
+
     pub fn fact_count(*self) -> usize = self.resources.facts.len();
 }

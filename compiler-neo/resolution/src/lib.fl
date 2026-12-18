@@ -20,7 +20,14 @@ pub use solver.{
 
 pub use associated.normalize_assoc_type;
 pub use precision.structural_precision;
-pub use protocols.{PatternOutcome, Protocol, ResourceKind, observe_pattern_view, resolve_capability, resolve_pattern_view}
+pub use protocols.{
+    PatternOutcome,
+    Protocol,
+    ResourceKind,
+    observe_pattern_view,
+    resolve_capability,
+    resolve_pattern_view,
+}
 pub use resources.{ResourceErr, classify_resource_traits}
 
 use obligations_tests;

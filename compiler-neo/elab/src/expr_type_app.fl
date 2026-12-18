@@ -21,7 +21,14 @@ impl:type_app Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         let n = self.node(id);
         if n.element is .expr(_) do {
             let k = self.kind(id);
-            return true while k matches .resolved_local or .resolved_param or .index_expr or .call or .if_expr or .when_expr or .block_expr;
+            return true while k
+                matches .resolved_local
+                or .resolved_param
+                or .index_expr
+                or .call
+                or .if_expr
+                or .when_expr
+                or .block_expr;
         }
         for i in 0usize..n.children.len_usize() {
             let child = self.child(n, i)!;
@@ -34,6 +41,7 @@ impl:type_app Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         let result = ty(TermId.TY_TYPE);
         if self.phase() != .comptime_phase or not (self.computed_input(id, 0u32)!) {
             let term = self.type_at(id)!;
+
             return self.emit(n, RawOp.TYPE_VALUE, term.raw_u32().as(u64), result);
         }
         let head = self.child(n, 0usize)!;
@@ -41,10 +49,12 @@ impl:type_app Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         let decl = reference(fc, self.input.*, head, name).ok_or(ElabErr.UnknownName)!;
         var source = self.input.*.for_decl(decl).ok_or(ElabErr.InvalidDeclaration)!;
         source.default_owner = decl;
+
         var binder = Binder.open(fc, source, decl)!;
         let row = binder.owner;
         let nominal = row.item_tag matches .struct_def or .union_def or .enum_def or .newtype_def;
         var owner = row.node;
+
         if row.item_tag == .const_def {
             owner = binder.ref.expression(row.node, 0usize).ok_or(ElabErr.InvalidCall)!;
             let .expr(e) = source.hir.element(owner).unwrap() else { return error ElabErr.InvalidCall; }
@@ -52,6 +62,7 @@ impl:type_app Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         } else {
             return error ElabErr.Unsupported while not nominal and row.item_tag != .nf_head;
         }
+
         var params = Vec<HirNodeId>.new();
         for i in 0usize..source.hir.node(owner).unwrap().children.len_usize() {
             let edge = binder.ref.child(owner, i)!;
@@ -60,37 +71,54 @@ impl:type_app Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
             return error ElabErr.Unsupported while has(formal.flags, 1u16);
             params.push(edge);
         }
+
         var args = Vec<Argument>.new();
         var collected = Vec<HirNodeId>.new();
         self.order_args(n, params.len(), source, params.as_slice(), args.ref, collected.ref)!;
         return error ElabErr.Unsupported while not collected.is_empty();
+
         var slots = Vec<?ExprId>.new();
         var steps = Vec<ExprId>.new();
         for i in 0usize..params.len() {
             slots.push(null);
         }
+
         for i in 0usize..args.len() {
             let arg = args.get(i).unwrap();
             return error ElabErr.Unsupported while arg.via_protocol;
+
             let edge = params.get(arg.index).unwrap();
             let formal = source.hir.node(edge).unwrap();
-            let domain = if binder.ref.domain_sort(edge, formal) == 0u32 { TermId.TY_TYPE } else { binder.ref.parameter(edge)! }
+            let domain = if binder.ref.domain_sort(edge, formal) == 0u32 {
+                TermId.TY_TYPE
+            } else {
+                binder.ref.parameter(edge)!
+            }
+
             let value = self.check_argument(arg, ty(domain), source)!;
-            let mapped = if args.len() == 1usize { value } else { self.materialize(n, value)!.append(steps.ref) }
+            let mapped = if args.len() == 1usize {
+                value
+            } else {
+                self.materialize(n, value)!.append(steps.ref)
+            }
+
             slots.set(arg.index, mapped);
         }
         var words = Vec<BodyOperand>.new();
         words.push(.word(requirements.constrained(source, owner).select(1u32, 0u32)));
+
         if nominal {
             words.push(.word(0u32));
             words.push(.word(0u32));
             words.push(.word(0u32));
         }
+
         words.push(.word(slots.len().as(u32)));
         for i in 0usize..slots.len() {
             words.push(.word(0u32));
             words.push(.expr(slots.get(i).unwrap().ok_or(ElabErr.InvalidCall)!));
         }
+
         let op = if nominal { RawOp.NOMINAL_TYPE } else { RawOp.NORMAL_FORM_TYPE }
         let expr = self.packet(n, op, .decl(decl), words.as_slice(), result)!;
         self.finish_steps(n, steps.as_slice(), expr)

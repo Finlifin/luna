@@ -3,6 +3,7 @@ use requests.{DriverErr, SemanticRequest, SessionOptions}
 use std.prelude.*;
 
 const FIXTURES: str = "compiler-neo/driver/fixtures/wave5";
+
 const REGRESSIONS: str = "compiler-neo/driver/fixtures/wave65";
 
 -- Capture the native process separately so a missing, repeated or out-of-order
@@ -167,7 +168,11 @@ test failed_link_keeps_prior_executable_and_input {
     options.no_cache = true;
     var engine = DriverEngine<>.new(options);
     let out = std.fmt.format("/tmp/luna-retain-{}", std.process.id());
-    var req = SemanticRequest { path: "compiler-neo/driver/fixtures/wave5/main.fl", output: out.as_str(), linker: "/nonexistent-luna-linker" }
+    var req = SemanticRequest {
+        path: "compiler-neo/driver/fixtures/wave5/main.fl",
+        output: out.as_str(),
+        linker: "/nonexistent-luna-linker",
+    }
     std.fs.write_str(req.output, "previous output").unwrap();
     let report = engine.execute_semantic(.build_cmd(.native_object), req).unwrap();
     std.panic.assert_eq(report.exit_code, 1i32);
@@ -209,7 +214,10 @@ test quote_storage_uses_exactly_the_non_global_parameters {
 
 test external_declarations_share_the_definition_calling_convention {
     var engine = DriverEngine<>.new(SessionOptions.default_options());
-    let request = SemanticRequest { path: "compiler-neo/driver/fixtures/wave5/callconv.fl", sysroot: "compiler-neo/driver/fixtures/wave5/sysroot" }
+    let request = SemanticRequest {
+        path: "compiler-neo/driver/fixtures/wave5/callconv.fl",
+        sysroot: "compiler-neo/driver/fixtures/wave5/sysroot",
+    }
     let dump = engine.execute_semantic(.dump_cmd(.llvm), request).unwrap();
     std.panic.assert_eq(dump.exit_code, 0i32);
     std.panic.assert(dump.payload.as_str().contains("declare win64cc i32 @calculate"));
@@ -222,7 +230,10 @@ test optional_witnesses_preserve_outer_null_and_specialization {
     native("option_generic.fl", 42i32, .sysroot = sysroot);
     native("option_specialized.fl", 42i32, .sysroot = sysroot);
     var engine = DriverEngine<>.new(SessionOptions.default_options());
-    let req = SemanticRequest { path: "compiler-neo/driver/fixtures/wave5/option_specialized.fl", sysroot: sysroot }
+    let req = SemanticRequest {
+        path: "compiler-neo/driver/fixtures/wave5/option_specialized.fl",
+        sysroot: sysroot,
+    }
     let dump = engine.execute_semantic(.dump_cmd(.llvm), req).unwrap();
     std.panic.assert_eq(dump.exit_code, 0i32);
     let ir = dump.payload.as_str();
@@ -240,11 +251,18 @@ test optional_witnesses_preserve_outer_null_and_specialization {
 
 test invalid_optional_witnesses_cannot_reach_llvm {
     let path = std.fmt.format("/tmp/luna-invalid-witness-{}.fl", std.process.id());
-    let request = SemanticRequest { path: path.as_str(), sysroot: "compiler-neo/driver/fixtures/wave5/sysroot" }
+    let request = SemanticRequest {
+        path: path.as_str(),
+        sysroot: "compiler-neo/driver/fixtures/wave5/sysroot",
+    }
     let cases =
         [
-            "use builtin.OptionCase; newtype X = u32; impl OptionCase for X { pure fn option_case_is_some(*self) -> bool { self.*.as(u32) != 7u32 } unsafe fn option_case_null() -> Self { 7u32.as(X) } }",
-            "use builtin.OptionCase; newtype X = u32; unsafe impl OptionCase for X { pure fn option_case_is_some(*self) -> bool { self.*.as(u32) != 7u32 } unsafe fn option_case_null() -> u32 { 7u32 } }",
+            "use builtin.OptionCase; newtype X = u32; impl OptionCase for X { pure fn "
+            "option_case_is_some(*self) -> bool { self.*.as(u32) != 7u32 } unsafe fn "
+            "option_case_null() -> Self { 7u32.as(X) } }",
+            "use builtin.OptionCase; newtype X = u32; unsafe impl OptionCase for X { pure fn "
+            "option_case_is_some(*self) -> bool { self.*.as(u32) != 7u32 } unsafe fn "
+            "option_case_null() -> u32 { 7u32 } }",
         ];
 
     -- A malformed trait declaration must fail before optional lowering,
@@ -270,9 +288,20 @@ test invalid_optional_witnesses_cannot_reach_llvm {
 test workspace_runs_each_selected_root_and_excludes_transitive_only_tests {
     let root = project.package_fixture().unwrap();
     let path = root.as_str();
-    pkg_tests.write(path, "umbrella.fl", "pub const UMBRELLA = { name: \"check_members\", members: [\"dep\",\"app\"], default_members: [\"app\"] }");
+    pkg_tests
+        .write(
+            path,
+            "umbrella.fl",
+            "pub const UMBRELLA = { name: \"check_members\", members: [\"dep\",\"app\"], "
+            "default_members: [\"app\"] }",
+        );
     pkg_tests.write(path, "app/src/lib.fl", "test app_ok {}");
-    pkg_tests.write(path, "dep/src/lib.fl", "pub mod nested; ^attrs.abi(.c) fn exit(code:i32); test dep_fails { exit(7i32); }");
+    pkg_tests
+        .write(
+            path,
+            "dep/src/lib.fl",
+            "pub mod nested; ^attrs.abi(.c) fn exit(code:i32); test dep_fails { exit(7i32); }",
+        );
     let request = SemanticRequest { path: path }
     var opts = SessionOptions.default_options();
     opts.no_cache = true;
@@ -294,11 +323,20 @@ test workspace_runs_each_selected_root_and_excludes_transitive_only_tests {
 }
 
 test native_c_variadic_declaration_promotes_narrow_scalars {
-    native("varargs.fl", 15i32, .fixtures = REGRESSIONS, .sysroot = "compiler-neo/driver/fixtures/wave5/sysroot", .trace = "-7 2.565535 1.5");
+    native(
+        "varargs.fl",
+        15i32,
+        .fixtures = REGRESSIONS,
+        .sysroot = "compiler-neo/driver/fixtures/wave5/sysroot",
+        .trace = "-7 2.565535 1.5",
+    );
 }
 
 test native_c_variadic_calls_preserve_the_fixed_prefix {
-    let req = SemanticRequest { path: "compiler-neo/driver/fixtures/wave65/varargs.fl", sysroot: "compiler-neo/driver/fixtures/wave5/sysroot" }
+    let req = SemanticRequest {
+        path: "compiler-neo/driver/fixtures/wave65/varargs.fl",
+        sysroot: "compiler-neo/driver/fixtures/wave5/sysroot",
+    }
     var engine = DriverEngine<>.new(SessionOptions.default_options());
     let invalid =
         [
@@ -312,12 +350,22 @@ test native_c_variadic_calls_preserve_the_fixed_prefix {
         std.panic.assert_eq(bad.exit_code, 1i32);
         std.panic.assert(not bad.diagnostics.is_empty());
     }
-    engine.set_overlay(req.path, "use builtin.Any; ^attrs.abi(.c) fn send(n:i32, ...xs:Any); fn run() { send(1i32); }").unwrap();
+    engine
+        .set_overlay(
+            req.path,
+            "use builtin.Any; ^attrs.abi(.c) fn send(n:i32, ...xs:Any); fn run() { send(1i32); }",
+        )
+        .unwrap();
     std.panic.assert_eq(engine.execute_semantic(.check_cmd, req).unwrap().exit_code, 0i32);
 }
 
 test checked_conversions_execute_at_both_optimization_levels {
-    native("checked.fl", 42i32, .fixtures = "compiler-neo/driver/fixtures/wave7", .sysroot = "compiler-neo/driver/fixtures/wave5/sysroot");
+    native(
+        "checked.fl",
+        42i32,
+        .fixtures = "compiler-neo/driver/fixtures/wave7",
+        .sysroot = "compiler-neo/driver/fixtures/wave5/sysroot",
+    );
 }
 
 test native_then_patterns_evaluate_each_new_subject_once_after_left_success {

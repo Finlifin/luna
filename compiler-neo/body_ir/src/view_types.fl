@@ -77,10 +77,31 @@ pub enum CallExpr {
     simple { callee: ExprId, arguments: ExtraSlice },
     general { callee: ExprId, arguments: ExtraSlice, environments: ExtraSlice, bindings: ExtraSlice },
     intrinsic { family: DeclId, variant: u32, checked_op: ?u32, inputs: ExtraSlice },
-    dyn_cast { value: ExprId, iface: DeclId, witness: WitnessIdx, subject: TypeRef, by_pointer: bool, env_args: ExtraSlice, env_terms: ExtraSlice },
-    dyn_call { receiver: ExprId, iface: DeclId, member: DeclId, by_value: bool, arguments: ExtraSlice, bindings: ExtraSlice },
+    dyn_cast {
+        value: ExprId,
+        iface: DeclId,
+        witness: WitnessIdx,
+        subject: TypeRef,
+        by_pointer: bool,
+        env_args: ExtraSlice,
+        env_terms: ExtraSlice,
+    },
+    dyn_call {
+        receiver: ExprId,
+        iface: DeclId,
+        member: DeclId,
+        by_value: bool,
+        arguments: ExtraSlice,
+        bindings: ExtraSlice,
+    },
     function { decl: DeclId, arguments: InstanceArgs },
-    method { member: DeclId, iface: DeclId, subject: TypeRef, interface_arguments: ExtraSlice, method_arguments: ?ExtraSlice },
+    method {
+        member: DeclId,
+        iface: DeclId,
+        subject: TypeRef,
+        interface_arguments: ExtraSlice,
+        method_arguments: ?ExtraSlice,
+    },
     comptime_call { decl: DeclId, statements: ExtraSlice, arguments: ExtraSlice, observations: ExtraSlice },
     planned { decl: DeclId, has_plan: bool, arguments: ExtraSlice },
 }
@@ -88,14 +109,28 @@ pub enum CallExpr {
 pub enum ErrorExpr {
     convert { conversion: u8, value: ExprId },
     propagate(ExprId),
-    handle { value: ExprId, pre: ?PatId, before: ?ExprId, post: ?PatId, after: ?ExprId, handlers: ExtraSlice },
+    handle {
+        value: ExprId,
+        pre: ?PatId,
+        before: ?ExprId,
+        post: ?PatId,
+        after: ?ExprId,
+        handlers: ExtraSlice,
+    },
 }
 
 pub enum EffectExpr {
     resume_with(ExprId),
     computation { body: ExprId, effects: ExtraSlice },
     run { computation: ExprId, slots: ExtraSlice },
-    request { abi: u8, allowed_index: u32, operation: DeclId, operation_arguments: u32, signature: TypeRef, arguments: ExtraSlice },
+    request {
+        abi: u8,
+        allowed_index: u32,
+        operation: DeclId,
+        operation_arguments: u32,
+        signature: TypeRef,
+        arguments: ExtraSlice,
+    },
     handle { computation: ExprId, handlers: ExtraSlice, outer: ExtraSlice },
     propagate(ExprId),
     async_op(ExprId),
@@ -124,8 +159,21 @@ pub enum ArithmeticExpr {
     convert { conversion: u8, value: ExprId },
     window { value: ExprId, start: ExprId, end: ExprId },
     slice_bits { op: RawOp, value: ExprId, start: u32, end: u32 },
-    store_bits { value: ExprId, storage: TypeRef, local: LocalIdx, fields: ExtraSlice, start: u32, end: u32 },
-    update_bits { value: ExprId, storage: TypeRef, local: LocalIdx, fields: ExtraSlice, selections: ExtraSlice },
+    store_bits {
+        value: ExprId,
+        storage: TypeRef,
+        local: LocalIdx,
+        fields: ExtraSlice,
+        start: u32,
+        end: u32,
+    },
+    update_bits {
+        value: ExprId,
+        storage: TypeRef,
+        local: LocalIdx,
+        fields: ExtraSlice,
+        selections: ExtraSlice,
+    },
     write_pointer { pointer: ExprId, value: ExprId, selections: ExtraSlice },
 }
 
@@ -155,8 +203,22 @@ pub enum TypeExpr {
     closure { signature: ExprId, environment: ExtraSlice },
     signature { is_comptime: bool, flags: ExtraSlice, parameters: ExtraSlice },
     binary { op: RawOp, left: ExprId, right: ExprId },
-    nominal { decl: DeclId, flags: u32, preparations: ExtraSlice, bindings: ExtraSlice, order: ExtraSlice, arguments: ExtraSlice, body: ?ExprId },
-    inputs { body: ExprId, projections: ExtraSlice, preparations: ExtraSlice, parameters: ExtraSlice, arguments: ExtraSlice },
+    nominal {
+        decl: DeclId,
+        flags: u32,
+        preparations: ExtraSlice,
+        bindings: ExtraSlice,
+        order: ExtraSlice,
+        arguments: ExtraSlice,
+        body: ?ExprId,
+    },
+    inputs {
+        body: ExprId,
+        projections: ExtraSlice,
+        preparations: ExtraSlice,
+        parameters: ExtraSlice,
+        arguments: ExtraSlice,
+    },
     normal_form { head: DeclId, has_plan: bool, arguments: ExtraSlice },
     apply { callee: ExprId, has_plan: bool, inputs: ExtraSlice, arguments: ExtraSlice },
 }
@@ -219,28 +281,48 @@ pub enum SpecExpr {
 }
 
 derive Clone, Copy, Eq, Debug for ConstantExpr;
+
 derive Clone, Copy, Eq, Debug for LocalWriteExpr;
+
 derive Clone, Copy, Eq, Debug for CaptureIdx;
+
 derive Clone, Copy, Eq, Debug for CaptureExpr;
+
 derive Clone, Copy, Eq, Debug for ControlExpr;
+
 derive Clone, Copy, Eq, Debug for WitnessCall;
+
 derive Clone, Copy, Eq, Debug for CallExpr;
+
 derive Clone, Copy, Eq, Debug for ErrorExpr;
+
 derive Clone, Copy, Eq, Debug for EffectExpr;
+
 derive Clone, Copy, Eq, Debug for ClosureExpr;
+
 derive Clone, Copy, Eq, Debug for QuoteExpr;
+
 derive Clone, Copy, Eq, Debug for SpliceExpr;
+
 derive Clone, Copy, Eq, Debug for ArithmeticExpr;
+
 derive Clone, Copy, Eq, Debug for AggregateExpr;
+
 derive Clone, Copy, Eq, Debug for MemoryExpr;
+
 derive Clone, Copy, Eq, Debug for TypeExpr;
+
 derive Clone, Copy, Eq, Debug for ReflectionExpr;
+
 derive Clone, Copy, Eq, Debug for SpecExpr;
 
 impl ConstantExpr {
     -- The pool determines semantic role. Keep environments in the view
     -- until the caller explicitly asks for a closed constant.
-    pub fn frozen(self, pool: *SemanticPool<.A = A, .allocator = alloc>) -> ?FrozenConstant where A :- Allocator, quote alloc: lift *A {
+    pub fn frozen(
+        self,
+        pool: *SemanticPool<.A = A, .allocator = alloc>,
+    ) -> ?FrozenConstant where A :- Allocator, quote alloc: lift *A {
         self match {
             .type_value(t) => {
                 return null while t.has_runtime_env();

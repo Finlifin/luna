@@ -96,6 +96,7 @@ fn commands(tree: *Tree) -> !AllocErr void {
     entry(tree, run)!;
     let suite = project(tree, "test", "Run tests", .test_cmd)!;
     tree.option(suite, "filter", "NAME", "Only run matching tests")!;
+
     let nodes = [build, run, suite];
     for i in 0usize..3usize {
         optimize(tree, nodes[i].*)!;
@@ -144,11 +145,13 @@ fn codegen(args: *Arguments, plan: *Request) -> bool {
     let count =
         args.parsed.count("optimization") + args.parsed.count("opt-level") + args.parsed.count("release");
     return false while count > 1usize;
+
     if args.has("opt-level") {
         let level? = args.number("opt-level") else { return false; }
         return false while level > 3u64;
         plan.opts.opt_level = level.as(u8);
     }
+
     if args.has("optimization") or args.has("release") {
         let level = args.text("optimization", .fallback = "2");
         plan.opts.opt_level = level match {
@@ -158,6 +161,7 @@ fn codegen(args: *Arguments, plan: *Request) -> bool {
             "3" => 3u8,
             _ => return false,
         }
+
         plan.opts.opt_size = if level == "s" { 1u8 } else { (level == "z").select(2u8, 0u8) }
         plan.opts.build_mode = if plan.opts.opt_size.* > 0u8 { .release_small } else { .release_safe }
     }
@@ -197,6 +201,7 @@ fn parse(args: *Arguments, start: Request) -> &(args, start) ?Request {
     plan.req.filter = args.text("filter");
     plan.req.output = args.text("output");
     plan.req.linker = args.text("linker");
+
     if args.has("fuel") {
         plan.req.fuel = args.number("fuel")?;
     }
@@ -207,15 +212,18 @@ fn parse(args: *Arguments, start: Request) -> &(args, start) ?Request {
             plan.req.path = args.text("pkg");
             plan.req.expression = args.value("expr")?;
         },
+
         .build_cmd(_) if args.has("emit") => {
             plan.command = .build_cmd(artifact(args.text("emit"))?);
             plan.req.emit_only = true;
         },
+
         .dump_cmd(_) => {
             if args.value("emit") is stage? do {
                 return null while args.parsed.depth() != 2usize;
                 plan.command = .dump_cmd(dump_stage(stage)?);
             }
+
             return null while not args.has("path");
         },
         _ => {},
@@ -227,6 +235,7 @@ fn parse(args: *Arguments, start: Request) -> &(args, start) ?Request {
         return null while not plan.link_args.is_empty() or not plan.req.linker.is_empty();
         return null while plan.opts.thin_lto and plan.command == .build_cmd(.native_object);
     }
+
     for i in 0usize..args.tail.len() {
         plan.run_args.push(args.tail[i].as_str());
     }

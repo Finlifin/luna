@@ -14,7 +14,14 @@ use overlay.{ImplOverlay, LocalImplEntry}
 use protocols.{Protocol, resolve_capability, resolve_pattern_view}
 use ptc.PtcSolver;
 use resources.{ResourceErr, classify_resource_traits}
-use solver.{AssocOutcome, CapabilityKind, PatternProtoKind, SelectOutcome, select_infer_impl, select_trait_impl}
+use solver.{
+    AssocOutcome,
+    CapabilityKind,
+    PatternProtoKind,
+    SelectOutcome,
+    select_infer_impl,
+    select_trait_impl,
+}
 use std.prelude.*;
 use tests.{app, id, ty, witness}
 
@@ -29,8 +36,30 @@ test blocked_distinguishes_blanket_and_wrong_head {
     let other = pool.application(RawTermTag.NOMINAL, id(3u32), specialized.as_slice());
     let iface = id(2u32);
     var index = ImplIndexBuilder.new();
-    std.panic.assert(index.add_for(pool, ImplEntry { impl_decl: id(9u32), trait_decl: iface, subject: other, phase: .runtime }));
-    std.panic.assert(index.add(BLANKET, ImplEntry { impl_decl: id(10u32), trait_decl: id(4u32), subject: t, phase: .runtime, params: 1u32 }));
+    std
+        .panic
+        .assert(
+            index
+                .add_for(
+                    pool,
+                    ImplEntry { impl_decl: id(9u32), trait_decl: iface, subject: other, phase: .runtime },
+                ),
+        );
+    std
+        .panic
+        .assert(
+            index
+                .add(
+                    BLANKET,
+                    ImplEntry {
+                        impl_decl: id(10u32),
+                        trait_decl: id(4u32),
+                        subject: t,
+                        phase: .runtime,
+                        params: 1u32,
+                    },
+                ),
+        );
     unit.ref.impl_index.* = index.freeze();
     var overlay = ImplOverlay<>.new();
     var inf = InferenceArena<>.new();
@@ -43,13 +72,53 @@ test blocked_distinguishes_blanket_and_wrong_head {
     let root = inf.try_instantiate(generic, RuntimeEnvId.EMPTY, args.as_slice()).unwrap();
     let pair_root = inf.try_instantiate(actual, RuntimeEnvId.EMPTY, args.as_slice()).unwrap();
     let before = inf.checkpoint();
-    let miss = select_infer_impl(pt.ref, root, iface, empty.as_slice(), .runtime_phase, overlay.ref, inf.ref, ptc.ref);
+    let miss =
+        select_infer_impl(
+            pt.ref,
+            root,
+            iface,
+            empty.as_slice(),
+            .runtime_phase,
+            overlay.ref,
+            inf.ref,
+            ptc.ref,
+        );
     std.panic.assert_eq(miss, SelectOutcome.no_matching_impl);
-    let excluded = select_infer_impl(pt.ref, pair_root, iface, empty.as_slice(), .runtime_phase, overlay.ref, inf.ref, ptc.ref);
+    let excluded =
+        select_infer_impl(
+            pt.ref,
+            pair_root,
+            iface,
+            empty.as_slice(),
+            .runtime_phase,
+            overlay.ref,
+            inf.ref,
+            ptc.ref,
+        );
     std.panic.assert_eq(excluded, SelectOutcome.no_matching_impl);
-    let wait = select_infer_impl(pt.ref, root, id(4u32), empty.as_slice(), .runtime_phase, overlay.ref, inf.ref, ptc.ref);
+    let wait =
+        select_infer_impl(
+            pt.ref,
+            root,
+            id(4u32),
+            empty.as_slice(),
+            .runtime_phase,
+            overlay.ref,
+            inf.ref,
+            ptc.ref,
+        );
     std.panic.assert(wait matches .blocked { higher_precision_pending: false, ... });
-    let unknown = select_infer_impl(pt.ref, arg, id(4u32), empty.as_slice(), .runtime_phase, overlay.ref, inf.ref, ptc.ref);
+    let unknown =
+        select_infer_impl(
+            pt.ref,
+            arg,
+            id(4u32),
+            empty.as_slice(),
+            .runtime_phase,
+            overlay.ref,
+            inf.ref,
+            ptc.ref,
+        );
     std.panic.assert(unknown matches .blocked { higher_precision_pending: false, ... });
     std.panic.assert_eq(inf.checkpoint(), before);
 }
@@ -73,7 +142,13 @@ test associated_chains_and_rigid_projection {
     for i in 0usize..3usize {
         let args = [values[i].*];
         let assoc_types = index.terms(args.as_slice());
-        let entry = ImplEntry { impl_decl: decls.add(), trait_decl: iface, subject: subjects[i].*, phase: .runtime, assoc_types: assoc_types }
+        let entry = ImplEntry {
+            impl_decl: decls.add(),
+            trait_decl: iface,
+            subject: subjects[i].*,
+            phase: .runtime,
+            assoc_types: assoc_types,
+        }
         std.panic.assert(index.add(RawTermTag.PRIMITIVE.raw.as(u32), entry));
     }
     unit.ref.impl_index.* = index.freeze();
@@ -81,24 +156,65 @@ test associated_chains_and_rigid_projection {
     var overlay = ImplOverlay<>.new();
     var inf = InferenceArena<>.new();
     var ptc = PtcSolver<>.new();
-    let reduced = normalize_assoc_type(pt.ref, ty(TermId.TY_I32), iface, 0u16, .runtime_phase, overlay.ref, inf.ref, ptc.ref);
+    let reduced =
+        normalize_assoc_type(
+            pt.ref,
+            ty(TermId.TY_I32),
+            iface,
+            0u16,
+            .runtime_phase,
+            overlay.ref,
+            inf.ref,
+            ptc.ref,
+        );
     std.panic.assert_eq(reduced, AssocOutcome.normalized(ty(TermId.TY_U64)));
-    let unknown = normalize_assoc_type(pt.ref, ty(rigid), iface, 0u16, .runtime_phase, overlay.ref, inf.ref, ptc.ref);
+    let unknown =
+        normalize_assoc_type(pt.ref, ty(rigid), iface, 0u16, .runtime_phase, overlay.ref, inf.ref, ptc.ref);
     let .rigid_projection(proj) = unknown else { std.panic.panic("rigid subject"); }
     std.panic.assert_eq(pool.extra_word(proj.core, 2usize), rigid.raw_u32());
     std.panic.assert_eq(pool.extra_word(proj.core, 1usize), member.raw_u32());
-    let repeat = normalize_assoc_type(pt.ref, ty(TermId.TY_BOOL), iface, 0u16, .runtime_phase, overlay.ref, inf.ref, ptc.ref);
+    let repeat =
+        normalize_assoc_type(
+            pt.ref,
+            ty(TermId.TY_BOOL),
+            iface,
+            0u16,
+            .runtime_phase,
+            overlay.ref,
+            inf.ref,
+            ptc.ref,
+        );
     std.panic.assert_eq(repeat, AssocOutcome.cycle);
-    let exhausted = normalize_assoc_type(pt.ref, ty(TermId.TY_U8), iface, 0u16, .runtime_phase, overlay.ref, inf.ref, ptc.ref, .fuel = 0u32);
+    let exhausted =
+        normalize_assoc_type(
+            pt.ref,
+            ty(TermId.TY_U8),
+            iface,
+            0u16,
+            .runtime_phase,
+            overlay.ref,
+            inf.ref,
+            ptc.ref,
+            .fuel = 0u32,
+        );
     std.panic.assert_eq(exhausted, AssocOutcome.budget_exceeded);
 }
 
 fn bind(overlay: *ImplOverlay<>, key: Protocol, iface: DeclId, subject: TypeRef)
 where
-    outcomes modify(overlay) and read(.heap) and write(.heap) and kill(overlay.state_view(), .heap) and system(),
+    outcomes
+        modify(overlay) and read(.heap) and write(.heap) and kill(overlay.state_view(), .heap) and system(),
 {
     overlay.register(key, iface);
-    overlay.push_local_impl(LocalImplEntry { local_id: iface.raw_u32(), trait_decl: iface, subject: subject, phase: .runtime_phase });
+    overlay
+        .push_local_impl(
+            LocalImplEntry {
+                local_id: iface.raw_u32(),
+                trait_decl: iface,
+                subject: subject,
+                phase: .runtime_phase,
+            },
+        );
 }
 
 test protocols_follow_the_same_overlay {
@@ -122,14 +238,32 @@ test protocols_follow_the_same_overlay {
         let kind = patterns[i].*;
         bind(overlay.ref, .pattern(kind), id(i.as(u32)), subject);
         let marker = overlay.checkpoint();
-        let original = resolve_pattern_view(pt.ref, subject, kind, .runtime_phase, overlay.ref, inf.ref, ptc.ref).unwrap();
+        let original =
+            resolve_pattern_view(pt.ref, subject, kind, .runtime_phase, overlay.ref, inf.ref, ptc.ref)
+                .unwrap();
         std.panic.assert(not original.is_stable);
         bind(overlay.ref, .stable(kind), id(20u32 + i.as(u32)), subject);
-        let stable = resolve_pattern_view(pt.ref, subject, kind, .runtime_phase, overlay.ref, inf.ref, ptc.ref).unwrap();
+        let stable =
+            resolve_pattern_view(pt.ref, subject, kind, .runtime_phase, overlay.ref, inf.ref, ptc.ref)
+                .unwrap();
         std.panic.assert(stable.is_stable);
         std.panic.assert_eq(stable.witness, original.witness);
         overlay.rollback(marker);
-        std.panic.assert(not resolve_pattern_view(pt.ref, subject, kind, .runtime_phase, overlay.ref, inf.ref, ptc.ref).unwrap().is_stable);
+        std
+            .panic
+            .assert(
+                not resolve_pattern_view(
+                    pt.ref,
+                    subject,
+                    kind,
+                    .runtime_phase,
+                    overlay.ref,
+                    inf.ref,
+                    ptc.ref,
+                )
+                    .unwrap()
+                    .is_stable,
+            );
     }
     let caps =
         [
@@ -146,7 +280,8 @@ test protocols_follow_the_same_overlay {
         let kind = caps[i].*;
         let iface = id(60u32 + i.as(u32));
         bind(overlay.ref, .capability(kind), iface, subject);
-        let result = resolve_capability(pt.ref, subject, kind, .runtime_phase, overlay.ref, inf.ref, ptc.ref);
+        let result =
+            resolve_capability(pt.ref, subject, kind, .runtime_phase, overlay.ref, inf.ref, ptc.ref);
         let .selected(w) = result else { std.panic.panic("expected capability"); }
         std.panic.assert_eq(w.trait_decl, iface);
     }
@@ -177,7 +312,21 @@ test resource_evidence_propagates_through_owned_fields {
     let bound = pool.try_bound(0u32, 0u32, 0u32).unwrap();
     var index = ImplIndexBuilder.new();
     let once = id(5u32);
-    std.panic.assert(index.add(BLANKET, ImplEntry { impl_decl: id(6u32), trait_decl: once, subject: bound, phase: .runtime, params: 1u32 }));
+    std
+        .panic
+        .assert(
+            index
+                .add(
+                    BLANKET,
+                    ImplEntry {
+                        impl_decl: id(6u32),
+                        trait_decl: once,
+                        subject: bound,
+                        phase: .runtime,
+                        params: 1u32,
+                    },
+                ),
+        );
     unit.ref.impl_index.* = index.freeze();
     var pt = PerThread<unit.ref>.new(0u8);
     var overlay = ImplOverlay<>.new();
@@ -189,7 +338,16 @@ test resource_evidence_propagates_through_owned_fields {
     let base = overlay.checkpoint();
     bind(overlay.ref, .resource(.drop), id(9u32), ty(file));
     var drops = Vec<TypeRef>.new();
-    let _ = classify_resource_traits(pt.ref, ty(wrapper), overlay.ref, inf.ref, ptc.ref, .custom_drops = drops.ref).unwrap();
+    let _ =
+        classify_resource_traits(
+            pt.ref,
+            ty(wrapper),
+            overlay.ref,
+            inf.ref,
+            ptc.ref,
+            .custom_drops = drops.ref,
+        )
+            .unwrap();
     std.panic.assert_eq(drops.get(0usize), ty(file));
     std.panic.assert_eq(resource_fields(unit.ref, ty(tuple)).unwrap().get(0usize), ty(wrapper));
     let direct = classify_resource_traits(pt.ref, ty(file), overlay.ref, inf.ref, ptc.ref).unwrap();
@@ -199,7 +357,12 @@ test resource_evidence_propagates_through_owned_fields {
     let ptr = classify_resource_traits(pt.ref, ty(pointer), overlay.ref, inf.ref, ptc.ref).unwrap();
     std.panic.assert(not ptr.needs_drop and not ptr.is_send and not ptr.is_sync);
     bind(overlay.ref, .resource(.linear), id(10u32), ty(file));
-    std.panic.assert(classify_resource_traits(pt.ref, ty(file), overlay.ref, inf.ref, ptc.ref) matches error ResourceErr.LinearConflict);
+    std
+        .panic
+        .assert(
+            classify_resource_traits(pt.ref, ty(file), overlay.ref, inf.ref, ptc.ref)
+                matches error ResourceErr.LinearConflict,
+        );
     overlay.rollback(base);
     bind(overlay.ref, .resource(.linear), id(10u32), ty(file));
     let obligation = classify_resource_traits(pt.ref, ty(optional), overlay.ref, inf.ref, ptc.ref).unwrap();
@@ -224,7 +387,13 @@ test witness_delivery_is_explicit_and_transactional {
     let t = pool.try_bound(0u32, 0u32, 2u32).unwrap();
     let iface = id(5u32);
     var index = ImplIndexBuilder.new();
-    let entry = ImplEntry { impl_decl: id(88u32), trait_decl: iface, subject: app(pool, t), phase: .two_phase, params: 1u32 }
+    let entry = ImplEntry {
+        impl_decl: id(88u32),
+        trait_decl: iface,
+        subject: app(pool, t),
+        phase: .two_phase,
+        params: 1u32,
+    }
     std.panic.assert(index.add_for(pool, entry));
     unit.ref.impl_index.* = index.freeze();
     var arena = ArenaAllocator<>.new();
@@ -233,10 +402,28 @@ test witness_delivery_is_explicit_and_transactional {
     var inf = InferenceArena<.A = ArenaAllocator<>, .allocator = arena.ref>.new();
     var ptc = PtcSolver<.A = ArenaAllocator<>, .allocator = arena.ref>.new();
     var builder = BodyIrBuilder<>.new(id(20u32));
-    let local = LocalMeta { name: SymId.EMPTY, ty: ty(TermId.TY_I32), is_mutable: false, is_comptime: false, is_param: true, is_env_param: false }
+    let local = LocalMeta {
+        name: SymId.EMPTY,
+        ty: ty(TermId.TY_I32),
+        is_mutable: false,
+        is_comptime: false,
+        is_param: true,
+        is_env_param: false,
+    }
     let _ = builder.push_local(local).unwrap();
     let empty = Vec<TypeRef>.new();
-    let no_plan = select_trait_impl(pt.ref, open, iface, empty.as_slice(), .runtime_phase, overlay.ref, inf.ref, ptc.ref, .builder = builder.ref);
+    let no_plan =
+        select_trait_impl(
+            pt.ref,
+            open,
+            iface,
+            empty.as_slice(),
+            .runtime_phase,
+            overlay.ref,
+            inf.ref,
+            ptc.ref,
+            .builder = builder.ref,
+        );
     std.panic.assert(no_plan matches .invalid_witness(.InvalidDelivery));
     std.panic.assert_eq(builder.ref.body.witnesses_slice().len(), 0usize);
     let deliveries = [RuntimeDelivery { target_hole: 0u16, source: .from_local_value(0u32) }];
@@ -266,7 +453,13 @@ test recursive_requirements_have_shared_budget {
     var index = ImplIndexBuilder.new();
     let recursive = [ImplRequirement.satisfies(element, iface)];
     let constraints = index.requirements(recursive.as_slice());
-    let e = ImplEntry { impl_decl: id(8u32), trait_decl: iface, subject: element, phase: .runtime, constraints: constraints }
+    let e = ImplEntry {
+        impl_decl: id(8u32),
+        trait_decl: iface,
+        subject: element,
+        phase: .runtime,
+        constraints: constraints,
+    }
     std.panic.assert(index.add(0u32, e));
     unit.ref.impl_index.* = index.freeze();
     var pt = PerThread<unit.ref>.new(0u8);
@@ -274,7 +467,18 @@ test recursive_requirements_have_shared_budget {
     var inf = InferenceArena<>.new();
     var ptc = PtcSolver<>.new();
     let empty = Vec<TypeRef>.new();
-    let hit = select_trait_impl(pt.ref, ty(element), iface, empty.as_slice(), .runtime_phase, overlay.ref, inf.ref, ptc.ref, .fuel = 12u32);
+    let hit =
+        select_trait_impl(
+            pt.ref,
+            ty(element),
+            iface,
+            empty.as_slice(),
+            .runtime_phase,
+            overlay.ref,
+            inf.ref,
+            ptc.ref,
+            .fuel = 12u32,
+        );
     std.panic.assert_eq(hit, SelectOutcome.budget_exceeded);
     std.panic.assert_eq(ptc.scope_depth(), 0u32);
     std.panic.assert_eq(inf.meta_count(), 0usize);
@@ -289,8 +493,20 @@ test guarded_obligation_cannot_promote_a_blanket {
     var index = ImplIndexBuilder.new();
     let clauses = [ImplRequirement.equal(element, element), ImplRequirement.satisfies(element, required)];
     let constraints = index.requirements(clauses.as_slice());
-    let narrow = ImplEntry { impl_decl: id(8u32), trait_decl: iface, subject: element, phase: .runtime, constraints: constraints }
-    let wide = ImplEntry { impl_decl: id(9u32), trait_decl: iface, subject: t, phase: .runtime, params: 1u32 }
+    let narrow = ImplEntry {
+        impl_decl: id(8u32),
+        trait_decl: iface,
+        subject: element,
+        phase: .runtime,
+        constraints: constraints,
+    }
+    let wide = ImplEntry {
+        impl_decl: id(9u32),
+        trait_decl: iface,
+        subject: t,
+        phase: .runtime,
+        params: 1u32,
+    }
     std.panic.assert(index.add(0u32, narrow));
     std.panic.assert(index.add(BLANKET, wide));
     unit.ref.impl_index.* = index.freeze();
@@ -302,15 +518,49 @@ test guarded_obligation_cannot_promote_a_blanket {
     let before = ptc.checkpoint();
     ptc
         .assume(
-            .trait_sat { subject: ty(element), trait_decl: required, args: luna_base.ExtraSlice.EMPTY, phase: .runtime_phase },
+            .trait_sat {
+                subject: ty(element),
+                trait_decl: required,
+                args: luna_base.ExtraSlice.EMPTY,
+                phase: .runtime_phase,
+            },
             .wait = .candidate_set(6u32),
             .generation = 17u64,
         );
-    let hit = select_trait_impl(pt.ref, ty(element), iface, empty.as_slice(), .runtime_phase, overlay.ref, inf.ref, ptc.ref);
-    std.panic.assert(hit matches .blocked { wait_key: .candidate_set(6u32), observed_gen: 17u64, higher_precision_pending: true });
+    let hit =
+        select_trait_impl(
+            pt.ref,
+            ty(element),
+            iface,
+            empty.as_slice(),
+            .runtime_phase,
+            overlay.ref,
+            inf.ref,
+            ptc.ref,
+        );
+    std
+        .panic
+        .assert(
+            hit
+                matches .blocked {
+                    wait_key: .candidate_set(6u32),
+                    observed_gen: 17u64,
+                    higher_precision_pending: true,
+                },
+        );
     std.panic.assert_eq(ptc.checkpoint().prop_len, 1usize);
     ptc.rollback(before);
-    let fallback = select_trait_impl(pt.ref, ty(element), iface, empty.as_slice(), .runtime_phase, overlay.ref, inf.ref, ptc.ref);
+    let fallback =
+        select_trait_impl(
+            pt.ref,
+            ty(element),
+            iface,
+            empty.as_slice(),
+            .runtime_phase,
+            overlay.ref,
+            inf.ref,
+            ptc.ref,
+        );
     std.panic.assert_eq(witness(fallback), wide.impl_decl);
     std.panic.assert_eq(inf.meta_count(), 0usize);
 }
@@ -322,12 +572,16 @@ test standalone_resource_contracts_respect_explicit_protocols {
     var inf = InferenceArena<>.new();
     var ptc = PtcSolver<>.new();
     let x = ty(TermId.TY_U32);
-    std.panic.assert(not classify_resource_traits(pt.ref, x, overlay.ref, inf.ref, ptc.ref).unwrap().is_copy);
+    std
+        .panic
+        .assert(not classify_resource_traits(pt.ref, x, overlay.ref, inf.ref, ptc.ref).unwrap().is_copy);
     overlay.use_standalone_primitives();
     let primitive = classify_resource_traits(pt.ref, x, overlay.ref, inf.ref, ptc.ref).unwrap();
     std.panic.assert(primitive.is_copy and primitive.is_clone);
     overlay.register(.resource(.copy), id(4u32));
-    std.panic.assert(not classify_resource_traits(pt.ref, x, overlay.ref, inf.ref, ptc.ref).unwrap().is_copy);
+    std
+        .panic
+        .assert(not classify_resource_traits(pt.ref, x, overlay.ref, inf.ref, ptc.ref).unwrap().is_copy);
 }
 
 test closure_fields_preserve_only_owned_environment_dependencies {
@@ -362,7 +616,16 @@ test closure_fields_preserve_only_owned_environment_dependencies {
         std.panic.assert_eq(fields.get(1usize), two);
         std.panic.assert_eq(fields.get(2usize), one);
         var selected = Vec<TypeRef>.new();
-        let traits = classify_resource_traits(pt.ref, subject, overlay.ref, inf.ref, ptc.ref, .custom_drops = selected.ref).unwrap();
+        let traits =
+            classify_resource_traits(
+                pt.ref,
+                subject,
+                overlay.ref,
+                inf.ref,
+                ptc.ref,
+                .custom_drops = selected.ref,
+            )
+                .unwrap();
         std.panic.assert(traits.is_send and traits.is_sync);
         std.panic.assert(traits.needs_drop and not traits.has_custom_drop);
         std.panic.assert_eq(selected.len(), 1usize);
@@ -408,9 +671,29 @@ test parameterized_obligations_substitute_under_a_reversible_trial {
     var ptc = PtcSolver<>.new();
     let empty = Vec<TypeRef>.new();
     let before = ptc.checkpoint();
-    let hit = select_trait_impl(pt.ref, yes, iface, empty.as_slice(), .runtime_phase, overlay.ref, inf.ref, ptc.ref);
+    let hit =
+        select_trait_impl(
+            pt.ref,
+            yes,
+            iface,
+            empty.as_slice(),
+            .runtime_phase,
+            overlay.ref,
+            inf.ref,
+            ptc.ref,
+        );
     std.panic.assert_eq(witness(hit), narrow.impl_decl);
-    let rejected = select_trait_impl(pt.ref, no, iface, empty.as_slice(), .runtime_phase, overlay.ref, inf.ref, ptc.ref);
+    let rejected =
+        select_trait_impl(
+            pt.ref,
+            no,
+            iface,
+            empty.as_slice(),
+            .runtime_phase,
+            overlay.ref,
+            inf.ref,
+            ptc.ref,
+        );
     std.panic.assert(rejected matches .no_matching_impl);
     std.panic.assert_eq(ptc.checkpoint().prop_len, before.prop_len);
     std.panic.assert_eq(ptc.checkpoint().arg_len, before.arg_len);
@@ -434,7 +717,14 @@ test nested_constraint_disjunctions_do_not_assume_a_failed_branch {
             ImplRequirement.test_type(t, 0u32),
         ];
     let constraints = index.requirements(parts.as_slice());
-    let e = ImplEntry { impl_decl: id(11u32), trait_decl: iface, subject: t, params: 1u32, phase: .runtime, constraints: constraints }
+    let e = ImplEntry {
+        impl_decl: id(11u32),
+        trait_decl: iface,
+        subject: t,
+        params: 1u32,
+        phase: .runtime,
+        constraints: constraints,
+    }
     std.panic.assert(index.add_for(pool, e));
     let opt = pool.alloc_term(RawTermTag.OPTIONAL, TermId.TY_I32.raw_u32());
     let subjects = [TermId.TY_I32, TermId.TY_BOOL, TermId.TY_U32, opt];
@@ -445,7 +735,17 @@ test nested_constraint_disjunctions_do_not_assume_a_failed_branch {
     var ptc = PtcSolver<>.new();
     let empty = Vec<TypeRef>.new();
     for i in 0usize..subjects.len() {
-        let hit = select_trait_impl(pt.ref, ty(subjects[i].*), iface, empty.as_slice(), .runtime_phase, overlay.ref, inf.ref, ptc.ref);
+        let hit =
+            select_trait_impl(
+                pt.ref,
+                ty(subjects[i].*),
+                iface,
+                empty.as_slice(),
+                .runtime_phase,
+                overlay.ref,
+                inf.ref,
+                ptc.ref,
+            );
         if i < 2usize {
             std.panic.assert(hit matches .no_matching_impl);
         } else {
@@ -462,7 +762,12 @@ test comptime_only_cloning_grants_no_runtime_duplication {
     let staged = id(2u32);
     let subject = ty(TermId.TY_TYPE);
     var index = ImplIndexBuilder.new();
-    let entry = ImplEntry { impl_decl: id(3u32), trait_decl: staged, subject: subject.core, phase: .compile_time }
+    let entry = ImplEntry {
+        impl_decl: id(3u32),
+        trait_decl: staged,
+        subject: subject.core,
+        phase: .compile_time,
+    }
     std.panic.assert(index.add_for(unit.ref.pool, entry));
     unit.ref.impl_index.* = index.freeze();
     var pt = PerThread<unit.ref>.new(0u8);
@@ -474,8 +779,15 @@ test comptime_only_cloning_grants_no_runtime_duplication {
     let flags = classify_resource_traits(pt.ref, subject, overlay.ref, inf.ref, ptc.ref).unwrap();
     std.panic.assert(not flags.is_clone and not flags.is_copy);
     let args = Slice<TypeRef>.empty();
-    let attempt = select_trait_impl(pt.ref, subject, ordinary, args, .runtime_phase, overlay.ref, inf.ref, ptc.ref);
-    std.panic.assert_eq(attempt, SelectOutcome.missing_phase { expected: .runtime_phase, impl_decl: entry.impl_decl });
-    let allowed = select_trait_impl(pt.ref, subject, ordinary, args, .comptime_phase, overlay.ref, inf.ref, ptc.ref);
+    let attempt =
+        select_trait_impl(pt.ref, subject, ordinary, args, .runtime_phase, overlay.ref, inf.ref, ptc.ref);
+    std
+        .panic
+        .assert_eq(
+            attempt,
+            SelectOutcome.missing_phase { expected: .runtime_phase, impl_decl: entry.impl_decl },
+        );
+    let allowed =
+        select_trait_impl(pt.ref, subject, ordinary, args, .comptime_phase, overlay.ref, inf.ref, ptc.ref);
     std.panic.assert_eq(witness(allowed), entry.impl_decl);
 }

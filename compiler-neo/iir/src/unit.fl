@@ -32,6 +32,7 @@ impl Sync for IirInstId {}
 
 unsafe impl OptionCase for IirInstId {
     pure fn option_case_is_some(*self) -> bool = self.raw.* != u32.MAX;
+
     unsafe fn option_case_null() -> Self = IirInstId { raw: u32.MAX }
 }
 
@@ -42,6 +43,7 @@ impl IirInstId {
     }
 
     pub pure fn raw_u32(self) -> u32 = self.raw;
+
     pub pure fn index(self) -> usize = self.raw.as(usize);
 }
 
@@ -321,7 +323,15 @@ derive Clone, Copy, Eq, Debug for FunctionLinkAttrs;
 
 impl FunctionLinkAttrs {
     pub pure fn default_internal() -> Self {
-        Self { call_conv: .flurry_fast, is_cold: false, no_mangle: false, export_c: false, is_test: false, is_variadic: false, is_weak: false }
+        Self {
+            call_conv: .flurry_fast,
+            is_cold: false,
+            no_mangle: false,
+            export_c: false,
+            is_test: false,
+            is_variadic: false,
+            is_weak: false,
+        }
     }
 }
 
@@ -413,12 +423,19 @@ where
     }
 
     pub fn inst_count(*self) -> usize = self.hot.len();
+
     pub fn ops_slice(*self) -> &self.hot_view() Slice<RawIirOp> = self.hot.col(.op);
+
     pub fn pattern_op(*self, id: PatId) -> ?RawPatOp = self.patterns.hot.col_get(.op, id.index());
+
     pub fn pattern_data(*self, id: PatId) -> ?u64 = self.patterns.hot.col_get(.data, id.index());
+
     pub fn pattern_word(*self, i: usize) -> ?u32 = self.patterns.extra.get(i);
+
     pub fn op_of(*self, id: IirInstId) -> ?RawIirOp = self.hot.col_get(.op, id.index());
+
     pub fn raw_data_of(*self, id: IirInstId) -> ?u64 = self.hot.col_get(.data, id.index());
+
     pub fn ty_of(*self, id: IirInstId) -> ?TypeId = self.hot.col_get(.ty, id.index());
 
     pub fn new(key: MonoKey, physical: PhysicalCodegenKey, ret: TypeId) -> Self {
@@ -503,7 +520,14 @@ where
 
     pub fn extra_slice(*self) -> &self.extra.buffer() Slice<u32> = self.extra.as_slice();
 
-    pub fn try_append(*self, op: RawIirOp, data: u64, ty: TypeId, env: RuntimeEnvId, span: ItemRelSpan) -> !AllocErr IirInstId
+    pub fn try_append(
+        *self,
+        op: RawIirOp,
+        data: u64,
+        ty: TypeId,
+        env: RuntimeEnvId,
+        span: ItemRelSpan,
+    ) -> !AllocErr IirInstId
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
@@ -528,7 +552,14 @@ where
         IirInstId.new(i.as(u32)).unwrap()
     }
 
-    pub fn append(*self, op: RawIirOp, data: u64, ty: TypeId, env: RuntimeEnvId, span: ItemRelSpan) -> !DecideAllocErr(alloc) IirInstId
+    pub fn append(
+        *self,
+        op: RawIirOp,
+        data: u64,
+        ty: TypeId,
+        env: RuntimeEnvId,
+        span: ItemRelSpan,
+    ) -> !DecideAllocErr(alloc) IirInstId
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))

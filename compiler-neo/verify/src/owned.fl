@@ -29,53 +29,89 @@ impl Members {
             let item = TermId.from_raw(p.data_of(t.core)).ok_or(VerifyErr.MissingWitness)!;
             var fields = Vec<TypeRef>.new();
             fields.push(p.try_instantiate(TypeRef.with_env(item, t.env), Slice<TypeRef>.empty()).unwrap());
+
             return Self { fields: fields }
         }
-        if tag == RawTermTag.ERROR_QUALIFIED or tag == RawTermTag.EFFECT_QUALIFIED or tag == RawTermTag.REFINED {
+        if
+            tag == RawTermTag.ERROR_QUALIFIED
+                or tag == RawTermTag.EFFECT_QUALIFIED
+                or tag == RawTermTag.REFINED
+        {
             -- Error result index zero is the success payload. Effect
             -- and refinement wrappers keep only the underlying value.
-            let count = if tag == RawTermTag.ERROR_QUALIFIED { p.extra_slice(t.core).len_usize() } else { 1usize }
+            let count = if tag == RawTermTag.ERROR_QUALIFIED {
+                p.extra_slice(t.core).len_usize()
+            } else {
+                1usize
+            }
+
             var fields = Vec<TypeRef>.new();
             for i in 0usize..count {
                 continue while i == 1usize;
+
                 let raw = p.extra_word(t.core, i).ok_or(VerifyErr.MissingWitness)!;
                 let item = TermId.from_raw(raw).ok_or(VerifyErr.MissingWitness)!;
-                fields.push(p.try_instantiate(TypeRef.with_env(item, t.env), Slice<TypeRef>.empty()).unwrap());
+                fields
+                    .push(
+                        p.try_instantiate(TypeRef.with_env(item, t.env), Slice<TypeRef>.empty()).unwrap(),
+                    );
             }
+
             return Self { fields: fields }
         }
         if tag == RawTermTag.RECORD {
             var fields = Vec<TypeRef>.new();
             let n = p.extra_word(t.core, 0usize).ok_or(VerifyErr.MissingWitness)!;
+
             for i in 0usize..n.as(usize) {
                 let raw = p.extra_word(t.core, 2usize + 2usize * i).ok_or(VerifyErr.MissingWitness)!;
                 let item = TermId.from_raw(raw).ok_or(VerifyErr.MissingWitness)!;
-                fields.push(p.try_instantiate(TypeRef.with_env(item, t.env), Slice<TypeRef>.empty()).unwrap());
+                fields
+                    .push(
+                        p.try_instantiate(TypeRef.with_env(item, t.env), Slice<TypeRef>.empty()).unwrap(),
+                    );
             }
+
             return Self { fields: fields }
         }
         let fields = luna_resolution.resource_fields(fc, t, .all_layouts = true)! {
             _ => return error VerifyErr.MissingWitness,
         }
-        if tag == RawTermTag.NOMINAL or tag == RawTermTag.NOMINAL_NULLARY or tag == RawTermTag.NORMAL_FORM_TYPE {
-            let d = if tag == RawTermTag.NOMINAL_NULLARY { p.data_of(t.core) } else { p.extra_word(t.core, 0usize).ok_or(VerifyErr.MissingWitness)! }
+
+        if
+            tag == RawTermTag.NOMINAL
+                or tag == RawTermTag.NOMINAL_NULLARY
+                or tag == RawTermTag.NORMAL_FORM_TYPE
+        {
+            let d = if tag == RawTermTag.NOMINAL_NULLARY {
+                p.data_of(t.core)
+            } else {
+                p.extra_word(t.core, 0usize).ok_or(VerifyErr.MissingWitness)!
+            }
+
             let meta = fc.metadata(DeclId.new(d).ok_or(VerifyErr.MissingWitness)!)! {
                 _ => return error VerifyErr.MissingWitness,
             }
+
             if meta.kind == .shared_storage {
                 return Self { fields: Vec<TypeRef>.new() }
             }
+
             if meta.kind == .enumeration {
                 return Self { fields: fields, variant: true }
             }
+
             if meta.kind == .array and not fields.is_empty() {
                 let raw = p.extra_word(t.core, 3usize).ok_or(VerifyErr.MissingWitness)!;
                 let count = TermId.from_raw(raw).ok_or(VerifyErr.MissingWitness)!;
                 let n = p.tag_of(count).raw match {
                     52u8 => p.data_of(count),
-                    53u8 if p.extra_word(count, 0usize) == 1u32 => p.extra_word(count, 1usize).ok_or(VerifyErr.MissingWitness)!,
+                    53u8
+                        if p.extra_word(count, 0usize)
+                            == 1u32 => p.extra_word(count, 1usize).ok_or(VerifyErr.MissingWitness)!,
                     _ => return error VerifyErr.MissingWitness,
                 }
+
                 return Self { fields: fields, repeat: n.as(usize) }
             }
         }

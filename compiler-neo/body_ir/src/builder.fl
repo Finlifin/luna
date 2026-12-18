@@ -3,7 +3,16 @@
     rows. All writes involving multiple cold columns reserve storage first.
     A builder owns exactly one body. No parallel graph or solver cache.
 -}
-use body.{BodyContracts, BodyIr, BodyMark, BodyWitnessRecord, LocalMeta, PatHotRow, RuntimeDelivery, RuntimeEnvParam}
+use body.{
+    BodyContracts,
+    BodyIr,
+    BodyMark,
+    BodyWitnessRecord,
+    LocalMeta,
+    PatHotRow,
+    RuntimeDelivery,
+    RuntimeEnvParam,
+}
 use body_ids.{ExprId, LocalIdx, PatId, RawOp, RawPatOp, WitnessIdx}
 use luna_base.{DeclId, ExtraSlice, ItemRelSpan, deliver_domain_alloc}
 use luna_pool.{TermId, TypeRef}
@@ -26,6 +35,7 @@ pub enum BodyErr {
 derive Clone, Copy, Eq, Debug for BodyErr;
 
 pub pure fn pack2(low: u32, high: u32) -> u64 = (high'bitvec ++ low'bitvec).as(u64);
+
 pub pure fn pack_sub(sub: u8, payload: u32) -> u64 = pack2(sub.as(u32), payload);
 
 pub pure fn pack_flags24(flags: u8, code: u24, high: u32) -> u64 {
@@ -60,7 +70,13 @@ impl BodyIrBuilder<.A = A, .allocator = alloc> where A :- Allocator, quote alloc
 
     pub fn rollback(*self, mark: BodyMark)
     where
-        outcomes modify(self) and kill(self.body.state_view()) and read(.heap) and write(.heap) and kill(.heap) and system(),
+        outcomes
+            modify(self)
+                and kill(self.body.state_view())
+                and read(.heap)
+                and write(.heap)
+                and kill(.heap)
+                and system(),
     {
         self.body.rollback(mark)
     }
@@ -75,7 +91,13 @@ impl BodyIrBuilder<.A = A, .allocator = alloc> where A :- Allocator, quote alloc
         self.body.root.* = id;
     }
 
-    pub fn push_expr(*self, op: RawOp, data: u64, ty: TypeRef, .span: ItemRelSpan = ItemRelSpan.SYNTHETIC) -> !DecideAllocErr(alloc) ExprId
+    pub fn push_expr(
+        *self,
+        op: RawOp,
+        data: u64,
+        ty: TypeRef,
+        .span: ItemRelSpan = ItemRelSpan.SYNTHETIC,
+    ) -> !DecideAllocErr(alloc) ExprId
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
@@ -106,7 +128,12 @@ impl BodyIrBuilder<.A = A, .allocator = alloc> where A :- Allocator, quote alloc
         PatId.new(idx.as(u32)).unwrap()
     }
 
-    pub fn push_pattern(*self, op: RawPatOp, data: u64, .span: ItemRelSpan = ItemRelSpan.SYNTHETIC) -> !DecideAllocErr(alloc) PatId
+    pub fn push_pattern(
+        *self,
+        op: RawPatOp,
+        data: u64,
+        .span: ItemRelSpan = ItemRelSpan.SYNTHETIC,
+    ) -> !DecideAllocErr(alloc) PatId
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
@@ -128,7 +155,8 @@ impl BodyIrBuilder<.A = A, .allocator = alloc> where A :- Allocator, quote alloc
                 and system(),
     {
         let idx = self.body.locals.len();
-        return error BodyErr.IndexOverflow while idx >= u32.MAX.as(usize) or (local.is_param and self.body.param_count.* == u16.MAX);
+        return error BodyErr.IndexOverflow while idx >= u32.MAX.as(usize)
+            or (local.is_param and self.body.param_count.* == u16.MAX);
         self.body.locals.push(local)!;
         if local.ty.core == TermId.TY_STR {
             var flags = self.body.flags.*;
@@ -155,7 +183,8 @@ impl BodyIrBuilder<.A = A, .allocator = alloc> where A :- Allocator, quote alloc
         return error BodyErr.IndexOverflow while self.body.env_param_count.* == u16.MAX;
         for i in 0usize..self.body.env_params.len() {
             let old = self.body.env_params.get(i).unwrap();
-            return error BodyErr.InvalidDelivery while old.hole_index == param.hole_index or old.local == param.local;
+            return error BodyErr.InvalidDelivery while old.hole_index == param.hole_index
+                or old.local == param.local;
         }
         self.body.env_params.push(param)!;
         self.body.env_param_count.* += 1u16;
@@ -223,24 +252,30 @@ impl BodyIrBuilder<.A = A, .allocator = alloc> where A :- Allocator, quote alloc
         let words? = inputs.len().checked_mul(2usize) else { return error BodyErr.IndexOverflow; }
         copy.impl_subst = room(self.body.extra.len(), words)!;
         copy.env_deliveries = room(self.body.deliveries.len(), deliveries.len())!;
+
         for i in 0usize..deliveries.len() {
             let entry = deliveries[i].*;
             return error BodyErr.InvalidDelivery while not self.valid_source(entry);
+
             for j in 0usize..i {
                 return error BodyErr.InvalidDelivery while deliveries[j].target_hole.* == entry.target_hole;
             }
         }
+
         self.body.witnesses.reserve(1usize)!;
         self.body.deliveries.reserve(deliveries.len())!;
         self.body.extra.reserve(words)!;
+
         for i in 0usize..inputs.len() {
             let ty = inputs[i].*;
             self.body.extra.push(ty.core.raw_u32())!;
             self.body.extra.push(ty.env.raw_u32())!;
         }
+
         for i in 0usize..deliveries.len() {
             self.body.deliveries.push(deliveries[i].*)!;
         }
+
         self.body.witnesses.push(copy)!;
         WitnessIdx.new(slot.start).unwrap()
     }

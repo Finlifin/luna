@@ -16,22 +16,38 @@ fn image_data(abi: Digest128) -> !FlimgErr Vec<u8> {
     archive.add(Section.new(.import_table, 0usize))!;
     var strings = StringPool<>.new();
     var exports = Swiss.new(40usize)!;
+
     for i in 0u32..40u32 {
         let text = std.fmt.format("x字段{}", i);
-        let saved = if i < 20u32 { strings.intern(text.as_str()) } else { strings.intern_generated(text.as_str()) }
+        let saved = if i < 20u32 {
+            strings.intern(text.as_str())
+        } else {
+            strings.intern_generated(text.as_str())
+        }
+
         let key = saved! {
             _ => return error FlimgErr.ImageTooLarge,
         }
-        exports.insert(export_hash(1u32, text.as_str()), 1u32, key.raw_u32(), ExtraSlice.new(i, 1u32).unwrap())!;
+
+        exports
+            .insert(
+                export_hash(1u32, text.as_str()),
+                1u32,
+                key.raw_u32(),
+                ExtraSlice.new(i, 1u32).unwrap(),
+            )!;
     }
+
     archive.add(encode_strings(strings.ref)!)!;
     var terms = Section.new(.term_section, 1usize);
     terms.word(42u32);
     archive.add(terms)!;
+
     var decl = Section.new(.decl_table, 40usize);
     for i in 0u32..40u32 {
         decl.word(i);
     }
+
     archive.add(decl)!;
     archive.add(exports.encode(.export_swiss_table))!;
     var impls = Swiss.new(1usize)!;
@@ -39,10 +55,12 @@ fn image_data(abi: Digest128) -> !FlimgErr Vec<u8> {
     archive.add(impls.encode(.impl_swiss_table))!;
     archive.add(Section.new(.fn_summary_section, 0usize))!;
     archive.add(Section.new(.dep_graph_csr, 0usize))!;
+
     var body = Section.new(.body_index_and_ir, 2usize);
     for i in 0u32..16385u32 {
         body.word(i);
     }
+
     archive.add(body)!;
     var meta = Section.new(.cold_meta, 1usize);
     meta.word(100u32);
@@ -65,28 +83,36 @@ fn check_image(path: str) -> !FlimgErr void {
     std.panic.assert_eq(first.verified_chunks(), 0usize);
     std.panic.assert_eq(first.word(.term_section, 0usize)!, 42u32);
     std.panic.assert_eq(first.verified_chunks(), 1usize);
+
     for i in 0u32..40u32 {
         let text = std.fmt.format("x字段{}", i);
         let decl? = first.lookup_export(1u32, text.as_str())! else { return error FlimgErr.InvalidRecord; }
         std.panic.assert_eq(decl.raw_u32(), i);
     }
+
     std.panic.assert((first.lookup_export(2u32, "x字段2")!).is_none());
     std.panic.assert_eq((first.impl_bucket(3u32, 11u32)!).unwrap().len, 4u32);
     std.panic.assert((first.impl_bucket(3u32, 1u32)!).is_none());
+
     let section = first.section(.body_index_and_ir);
     std.panic.assert_eq(section.offset % 65536u64, 0u64);
     let at = section.offset.as(usize) + 65536usize;
     let original = data[at].*;
     data[at].* = 255u8;
+
     let second = reopen(path, data.ref, abi)!;
     std.panic.assert_eq(second.word(.body_index_and_ir, 0usize)!, 0u32);
     std.panic.assert_eq(second.verified_chunks(), 1usize);
-    std.panic.assert(second.word(.body_index_and_ir, 65536usize) matches error FlimgErr.ChunkChecksumMismatch);
+    std
+        .panic
+        .assert(second.word(.body_index_and_ir, 65536usize) matches error FlimgErr.ChunkChecksumMismatch);
     std.panic.assert_eq(second.verified_chunks(), 1usize);
     std.panic.assert_eq(first.word(.body_index_and_ir, 65536usize)!, 16384u32);
     std.panic.assert(second.view(.cold_meta, usize.MAX, 1usize) matches error FlimgErr.SectionOutOfBounds);
     data[at].* = original;
-    std.panic.assert(reopen(path, data.ref, Digest128.hash_str("other")) matches error FlimgErr.AbiHashMismatch);
+    std
+        .panic
+        .assert(reopen(path, data.ref, Digest128.hash_str("other")) matches error FlimgErr.AbiHashMismatch);
     data[0usize].* = 0u8;
     std.panic.assert(reopen(path, data.ref, abi) matches error FlimgErr.InvalidMagic);
     data[0usize].* = 70u8;

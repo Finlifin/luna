@@ -52,13 +52,28 @@ impl:forms Reader {
         let op = self.op.*;
         op.raw match {
             107u8 => .unary { kind: self.sub()?, value: self.expr(y)? },
-            108u8 => .trait_object { iface: DeclId.new(x)?, arguments: self.series(1usize, self.count(0usize)?)? },
-            109u8 => .closure { signature: self.expr(x)?, environment: self.series(1usize, self.count(0usize)?)? },
+            108u8 =>
+                .trait_object {
+                    iface: DeclId.new(x)?,
+                    arguments: self.series(1usize, self.count(0usize)?)?,
+                },
+
+            109u8 =>
+                .closure {
+                    signature: self.expr(x)?,
+                    environment: self.series(1usize, self.count(0usize)?)?,
+                },
+
             110u8 => {
                 let n = x'bitvec[8..32].as(usize);
                 let words = (n + 31usize) / 32usize;
-                .signature { is_comptime: x'bitvec[0..8].as(u8) != 0u8, flags: self.span(0usize, words)?, parameters: self.series(words, n)? }
+                .signature {
+                    is_comptime: x'bitvec[0..8].as(u8) != 0u8,
+                    flags: self.span(0usize, words)?,
+                    parameters: self.series(words, n)?,
+                }
             },
+
             111u8 or 117u8 => .binary { op: op, left: self.expr(x)?, right: self.expr(y)? },
             112u8 or 114u8 => {
                 let first = if op.raw == 112u8 { 0usize } else { 1usize }
@@ -67,6 +82,7 @@ impl:forms Reader {
                 let order = self.count(first + 3usize)?;
                 let start = first + 5usize;
                 var body: ?ExprId = null;
+
                 if first != 0usize {
                     let id = self.word(0usize)?;
                     if id != u32.MAX {
@@ -83,11 +99,13 @@ impl:forms Reader {
                     body: body,
                 }
             },
+
             113u8 => {
                 let n = self.count(0usize)?;
                 let prep = self.count(1usize)? * 2usize;
                 let params = self.count(2usize)?;
                 var cursor = 4usize;
+
                 for j in 0usize..n {
                     cursor += 2usize + self.count(cursor + 1usize)?;
                 }
@@ -99,8 +117,14 @@ impl:forms Reader {
                     arguments: self.nf_args(cursor + prep + params, self.count(3usize)?)?,
                 }
             },
+
             115u8 =>
-                .normal_form { head: DeclId.new(x)?, has_plan: self.word(0usize)? != 0u32, arguments: self.nf_args(2usize, self.count(1usize)?)? },
+                .normal_form {
+                    head: DeclId.new(x)?,
+                    has_plan: self.word(0usize)? != 0u32,
+                    arguments: self.nf_args(2usize, self.count(1usize)?)?,
+                },
+
             116u8 => {
                 let n = self.count(1usize)?;
                 .apply {
@@ -110,6 +134,7 @@ impl:forms Reader {
                     arguments: self.nf_args(3usize + n, self.count(2usize)?)?,
                 }
             },
+
             _ => null,
         }
     }
@@ -119,13 +144,15 @@ impl:forms Reader {
         let y = self.y.*;
         let op = self.op.*;
         op.raw match {
-            144u8 => .condition_check { role: PredicateRole.decode(self.sub()?)?, condition: self.expr(y)? },
+            144u8 =>
+                .condition_check { role: PredicateRole.decode(self.sub()?)?, condition: self.expr(y)? },
             145u8 => .root { empty: x != 0u32, kind: y },
             146u8 => .unary { kind: self.sub()?, operand: self.expr(y)? },
             147u8 => {
                 return null while y != u32.MAX and self.expr(y).is_none();
                 .cell { target: self.expr(x)?, range: self.expr(y) }
             },
+
             148u8 => .union_views(self.series(0usize, x.as(usize))?),
             149u8 => {
                 let src = self.word(0usize)?;
@@ -134,8 +161,10 @@ impl:forms Reader {
                 return null while target != u32.MAX and self.expr(target).is_none();
                 .atomic_effect { kind: self.sub()?, view: self.expr(src), target: self.expr(target) }
             },
+
             150u8 or 151u8 => .binary { op: op, left: self.expr(x)?, right: self.expr(y)? },
-            152u8 => .reachable { value: self.expr(x)?, targets: self.series(1usize, self.count(0usize)?)? },
+            152u8 =>
+                .reachable { value: self.expr(x)?, targets: self.series(1usize, self.count(0usize)?)? },
             _ => null,
         }
     }

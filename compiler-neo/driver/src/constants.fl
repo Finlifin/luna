@@ -35,6 +35,7 @@ fn initializers(fc: *Fcu<>, inputs: Slice<UnitInput>, fuel: u64) -> !DriverErr v
     var failed = false;
     var files = Vec<usize>.new();
     var stack = Vec<Work>.new();
+
     for i in 0usize..inputs.len() {
         let input = inputs[i].*;
 
@@ -47,68 +48,89 @@ fn initializers(fc: *Fcu<>, inputs: Slice<UnitInput>, fuel: u64) -> !DriverErr v
                 .pattern(p) => input.hir.pat_tag(p) == .code_splice,
                 _ => false,
             }
+
             continue while not splice or node.children.len_usize() == 0usize;
             let last = input.hir.edge(node.children, node.children.len_usize() - 1usize).unwrap();
             let refs = initializer_dependencies(pt.ref, input, last);
+
             for j in 0usize..refs.len() {
                 stack.push(Work { id: refs.get(j).unwrap() });
             }
         }
+
         for j in 0usize..input.range.len_usize() {
             state.push(.unseen);
             files.push(i);
+
             let row = input.hir.owners_slice()[j].*;
-            let method = row.item_tag == .fn_def and row.lexical_parent.is_some() and row.modifiers.is_comptime;
+            let method =
+                row.item_tag == .fn_def and row.lexical_parent.is_some() and row.modifiers.is_comptime;
             if method or (row.item_tag matches .const_def or .static_def) {
                 stack.push(Work { id: input.decl(j).unwrap() });
             }
         }
     }
+
     while stack.pop() is job? do {
         let id = job.id;
         continue while id.index() < base;
+
         let index = id.index() - base;
         let status = state.get(index).unwrap();
         continue while status == .ready;
+
         if status == .failed {
             if job.caller is caller? do {
                 state[caller].* = .failed;
             }
             continue;
         }
+
         let input = inputs[files.get(index).unwrap()].*;
         let owner = input.owner(id).unwrap();
         let constant = owner.item_tag matches .const_def or .static_def;
         continue while not constant and not (owner.item_tag matches .fn_def or .predicate_def);
         let root? = owner.body else { continue; }
+
         if job.finish {
-            let outcome = if constant { ensure_const_val(pt.ref, input, id, fuel) } else { ensure_fn_body(pt.ref, input, id) }
+            let outcome = if constant {
+                ensure_const_val(pt.ref, input, id, fuel)
+            } else {
+                ensure_fn_body(pt.ref, input, id)
+            }
+
             let _ = outcome! {
                 _ => {
                     failed = true;
                     state[index].* = .failed;
+
                     if job.caller is caller? do {
                         state[caller].* = .failed;
                     }
                     continue;
                 },
             }
+
             state[index].* = .ready;
             continue;
         }
+
         if status == .active {
             continue while not constant;
             fc.emit_diagnostic(DiagCode.new(5230u16), input.span(root), "cyclic constant initializer");
             failed = true;
             state[index].* = .failed;
+
             if job.caller is caller? do {
                 state[caller].* = .failed;
             }
             continue;
         }
+
         state[index].* = .active;
         stack.push(Work { id: id, caller: job.caller, finish: true });
         let deps = initializer_dependencies(pt.ref, input, root, .owner = id);
+
         for k in 0usize..deps.len() {
             stack.push(Work { id: deps.get(k).unwrap(), caller: index });
         }
@@ -121,16 +143,25 @@ test lexical_storage_relocations_follow_siblings_and_respect_scope {
     var engine = engine.DriverEngine<>.new(requests.SessionOptions.default_options());
     let req = requests.SemanticRequest { path: path.as_str() }
     let valid =
-        "const STORE: u32 = 7u32; struct A { private const STORE: A = A {} pub const handle: *A = STORE.ref; } struct B { pub const handle: *B = STORE.ref; private const STORE: B = B {} } fn outer() -> u32 { STORE }";
+        "const STORE: u32 = 7u32; struct A { private const STORE: A = A {} pub const handle: *A = "
+        "STORE.ref; } struct B { pub const handle: *B = STORE.ref; private const STORE: B = B {} } fn "
+        "outer() -> u32 { STORE }";
     engine.set_overlay(req.path, valid).unwrap();
     let ok = engine.execute_semantic(.check_cmd, req).unwrap();
     std.panic.assert_eq(ok.exit_code, 0i32);
     std.panic.assert(ok.diagnostics.is_empty());
-    engine.set_overlay(req.path, "struct Named { private const ONLY_HERE: u32 = 1u32; } fn outside() -> u32 { ONLY_HERE }").unwrap();
+    engine
+        .set_overlay(
+            req.path,
+            "struct Named { private const ONLY_HERE: u32 = 1u32; } fn outside() -> u32 { ONLY_HERE }",
+        )
+        .unwrap();
     let outside = engine.execute_semantic(.check_cmd, req).unwrap();
     std.panic.assert_eq(outside.exit_code, 1i32);
     std.panic.assert(not outside.diagnostics.is_empty());
-    engine.set_overlay(req.path, "struct Ring { const FIRST: u32 = NEXT; const NEXT: u32 = FIRST; }").unwrap();
+    engine
+        .set_overlay(req.path, "struct Ring { const FIRST: u32 = NEXT; const NEXT: u32 = FIRST; }")
+        .unwrap();
     let cycle = engine.execute_semantic(.check_cmd, req).unwrap();
     std.panic.assert_eq(cycle.exit_code, 1i32);
     std.panic.assert_eq(cycle.diagnostics.len(), 1usize);
@@ -142,7 +173,8 @@ test initializer_members_follow_self_and_selected_inherent_impls {
     var driver = engine.DriverEngine<>.new(requests.SessionOptions.default_options());
     let req = requests.SemanticRequest { path: path.as_str() }
     let valid =
-        "struct Item { n: u32, pub const FIRST: Self = Self { n: 1u32 } pub const ALIAS: Self = Self.FIRST; } "
+        "struct Item { n: u32, pub const FIRST: Self = Self { n: 1u32 } pub const ALIAS: Self = "
+        "Self.FIRST; } "
         "impl Item { pub const SECOND: Item = Item.ALIAS; } "
         "struct Other { pub const SECOND: Item = COPY; } "
         "typealias Wrapped = Item; const COPY: Wrapped = Wrapped.SECOND;";
@@ -150,7 +182,9 @@ test initializer_members_follow_self_and_selected_inherent_impls {
     let ok = driver.execute_semantic(.check_cmd, req).unwrap();
     std.panic.assert_eq(ok.exit_code, 0i32);
     std.panic.assert(ok.diagnostics.is_empty());
-    let cycle = "struct Cell { pub const FIRST:u32 = Self.SECOND; } impl Cell { pub const SECOND:u32 = Cell.FIRST; }";
+    let cycle =
+        "struct Cell { pub const FIRST:u32 = Self.SECOND; } impl Cell { pub const SECOND:u32 = "
+        "Cell.FIRST; }";
     driver.set_overlay(req.path, cycle).unwrap();
     let failed = driver.execute_semantic(.check_cmd, req).unwrap();
     std.panic.assert_eq(failed.exit_code, 1i32);

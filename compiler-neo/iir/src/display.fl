@@ -47,21 +47,49 @@ pub fn dump_iir(unit: *IirUnit<>, pool: *SemanticPool<>) -> String<> {
     if unit.root.* is id? do {
         std.fmt.format_into(out.ref, " (root {})", id.raw_u32());
     }
+
     for i in 0usize..unit.params.len() {
         let param = unit.params[i].*;
-        std.fmt.format_into(out.ref, "\n  (param {} (ty {}) (move {}))", i, pool.content_hash(param.ty.term()), param.by_move);
+        std
+            .fmt
+            .format_into(
+                out.ref,
+                "\n  (param {} (ty {}) (move {}))",
+                i,
+                pool.content_hash(param.ty.term()),
+                param.by_move,
+            );
     }
+
     for i in 0usize..unit.inst_count() {
         let id = IirInstId.new(i.as(u32)).unwrap();
         let op = unit.op_of(id).unwrap();
-        std.fmt.format_into(out.ref, "\n  ({} {} (ty {})", op.name(), i, pool.content_hash(unit.ty_of(id).unwrap().term()));
+        std
+            .fmt
+            .format_into(
+                out.ref,
+                "\n  ({} {} (ty {})",
+                op.name(),
+                i,
+                pool.content_hash(unit.ty_of(id).unwrap().term()),
+            );
         let env = unit.env_of(id).unwrap();
+
         if pool.env_len(env) > 0usize {
             out.push_str(" (env");
             for j in 0usize..pool.env_len(env) {
                 let atom = pool.env_atom(env, j).unwrap();
-                std.fmt.format_into(out.ref, " ({} {} {})", atom.kind'tag_name, atom.payload_a, atom.payload_b);
+                std
+                    .fmt
+                    .format_into(
+                        out.ref,
+                        " ({} {} {})",
+                        atom.kind'tag_name,
+                        atom.payload_a,
+                        atom.payload_b,
+                    );
             }
+
             out.push_str(")");
         }
         let view = views.IirInstView<.unit = unit> { id: id }
@@ -70,21 +98,39 @@ pub fn dump_iir(unit: *IirUnit<>, pool: *SemanticPool<>) -> String<> {
             .call_indirect(c) => unit.indirect_call(c),
             _ => null,
         }
+
         if call is site? do {
-            std.fmt.format_into(out.ref, " (type-args {}) (env-args {})", site.instance.len(), site.environments.len());
+            std
+                .fmt
+                .format_into(
+                    out.ref,
+                    " (type-args {}) (env-args {})",
+                    site.instance.len(),
+                    site.environments.len(),
+                );
         }
+
         if unit.operands(id) is args? do {
             out.push_str(" (inputs");
             for j in 0usize..args.inputs.len() {
                 std.fmt.format_into(out.ref, " {}", unit.input(args.inputs, j).unwrap().raw_u32());
             }
+
             out.push_str(") (aux");
             for j in args.aux.start_usize()..args.aux.end_usize() {
-                std.fmt.format_into(out.ref, " {}", unit.aux_value(pool, op, args.aux, j - args.aux.start_usize()));
+                std
+                    .fmt
+                    .format_into(
+                        out.ref,
+                        " {}",
+                        unit.aux_value(pool, op, args.aux, j - args.aux.start_usize()),
+                    );
             }
+
             out.push_str(")");
         } else {
             let data = unit.raw_data_of(id).unwrap();
+
             if op == RawIirOp.LIT_TERM {
                 let term = luna_pool.TermId.from_raw(data.as(u32)).unwrap();
                 std.fmt.format_into(out.ref, " (term {})", pool.content_hash(term));
@@ -92,9 +138,11 @@ pub fn dump_iir(unit: *IirUnit<>, pool: *SemanticPool<>) -> String<> {
                 std.fmt.format_into(out.ref, " (data {})", data);
             }
         }
+
         let span = unit.span_of(id).unwrap();
         std.fmt.format_into(out.ref, " (span {} {}))", span.rel_start, span.rel_len);
     }
+
     out.push_str(")");
     out
 }
@@ -106,7 +154,11 @@ pub fn dump_cgu_plan(plan: *CguPlan) -> String<> {
         let k = group.kind.*;
         std.fmt.format_into(out.ref, "\n  ({}", k'tag_name);
         k match {
-            .library_module { pkg, module, shard } => std.fmt.format_into(out.ref, " {} {} {}", pkg.index(), module.index(), shard),
+            .library_module {
+                pkg,
+                module,
+                shard,
+            } => std.fmt.format_into(out.ref, " {} {} {}", pkg.index(), module.index(), shard),
             .test_shard { pkg, shard } => std.fmt.format_into(out.ref, " {} {}", pkg.index(), shard),
             .continuation_runtime => {},
         }

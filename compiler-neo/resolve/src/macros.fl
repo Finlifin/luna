@@ -90,7 +90,11 @@ impl MacroExpander {
     ) -> !MacroErr MacroExpansion<>
     where
         outcomes
-            modify(self) and read(input, definition, context, caller_path, .heap, .external) and write(.heap, .external) and kill(.heap) and system(),
+            modify(self)
+                and read(input, definition, context, caller_path, .heap, .external)
+                and write(.heap, .external)
+                and kill(.heap)
+                and system(),
     {
         return error MacroErr.ExpansionDepthExceeded while depth >= 128usize;
         let id? = ExpansionId.new(self.next.*) else { return error MacroErr.TooManyExpansions; }
@@ -106,6 +110,7 @@ impl MacroExpander {
             },
             .construct_macro => return error MacroErr.UnknownMacro,
         }
+
         self.next.* += 1u32;
         MacroExpansion<> { expansion_id: id, expanded_source: result, tracked_files: files }
     }

@@ -29,7 +29,12 @@ fn kind_for(tag: HirItemTag) -> ?AnalUnitKind {
     }
 }
 
-fn header(pt: *PerThread<fc>, input: UnitInput, id: DeclId, kind: AnalUnitKind) -> #emit_diag !ElabErr TermId where quote fc: *Fcu {
+fn header(
+    pt: *PerThread<fc>,
+    input: UnitInput,
+    id: DeclId,
+    kind: AnalUnitKind,
+) -> #emit_diag !ElabErr TermId where quote fc: *Fcu {
     kind match {
         .nominal_header => luna_elab.elaborate_nominal_header(pt, input, id)#,
         .trait_header => luna_elab.elaborate_trait_header(pt, input, id)#,
@@ -44,35 +49,49 @@ fn product(fc: *Fcu<>, term: TermId) -> UnitResult {
     UnitResult { handle: term.raw_u32(), digest: digest }
 }
 
-fn provide_header(pt: *PerThread<fc>, input: UnitInput, id: DeclId, kind: AnalUnitKind) -> !QueryErr UnitResult where quote fc: *Fcu {
+fn provide_header(
+    pt: *PerThread<fc>,
+    input: UnitInput,
+    id: DeclId,
+    kind: AnalUnitKind,
+) -> !QueryErr UnitResult where quote fc: *Fcu {
     let owner = input.owner(id).unwrap();
     pt.observe(Observation.new(.src_header_hash, id.raw_u32().as(u64), owner.header_hash));
     if owner.item_tag matches .const_def or .static_def {
         pt.observe(Observation.new(.src_body_hash, id.raw_u32().as(u64), owner.body_hash));
     }
+
     var reported = false;
     let result = header(pt, input, id, kind)# {
         emit_diag(d) => {
             if d.severity == .error_sev {
                 reported = true;
             }
+
             fc.report(d);
         },
     }
+
     let sig = result! {
         err => {
             if not reported {
                 fc.report(err.diagnostic(input.span(owner.node)));
             }
+
             return error QueryErr.Failed;
         },
     }
+
     let signature? = luna_pool.TypeId.from_term(fc.pool, sig) else { return error QueryErr.Failed; }
     return error QueryErr.Failed while not fc.decls.set_signature(id, signature);
     product(fc, sig)
 }
 
-fn ensure_decl_sig(pt: *PerThread<fc>, input: UnitInput, id: DeclId) -> !QueryErr UnitResult where quote fc: *Fcu {
+fn ensure_decl_sig(
+    pt: *PerThread<fc>,
+    input: UnitInput,
+    id: DeclId,
+) -> !QueryErr UnitResult where quote fc: *Fcu {
     let kind = kind_for(input.owner(id).unwrap().item_tag).unwrap();
     pt
         .ensure_unit(
@@ -82,12 +101,20 @@ fn ensure_decl_sig(pt: *PerThread<fc>, input: UnitInput, id: DeclId) -> !QueryEr
                     if kind == .decl_sig {
                         return provide_header(worker, input, id, kind);
                     }
-                    worker.ensure_unit(AnalUnit.of(kind, id.raw_u32()), |inner, _key| provide_header(inner, input, id, kind))
+                    worker
+                        .ensure_unit(
+                            AnalUnit.of(kind, id.raw_u32()),
+                            |inner, _key| provide_header(inner, input, id, kind),
+                        )
                 },
         )
 }
 
-fn ensure_fn_body(pt: *PerThread<fc>, input: UnitInput, id: DeclId) -> !QueryErr UnitResult where quote fc: *Fcu {
+fn ensure_fn_body(
+    pt: *PerThread<fc>,
+    input: UnitInput,
+    id: DeclId,
+) -> !QueryErr UnitResult where quote fc: *Fcu {
     let owner = input.owner(id).unwrap();
     pt
         .ensure_unit(
@@ -96,23 +123,28 @@ fn ensure_fn_body(pt: *PerThread<fc>, input: UnitInput, id: DeclId) -> !QueryErr
                 do {
                     let _ = ensure_decl_sig(worker, input, id)!;
                     worker.observe(Observation.new(.src_body_hash, key.id.as(u64), owner.body_hash));
+
                     var reported = false;
                     let result = luna_elab.elaborate_and_publish_body(worker, input, id)# {
                         emit_diag(d) => {
                             if d.severity == .error_sev {
                                 reported = true;
                             }
+
                             fc.report(d);
                         },
                     }
+
                     result! {
                         err => {
                             if not reported {
                                 fc.report(err.diagnostic(input.span(owner.body.unwrap_or(owner.node))));
                             }
+
                             return error QueryErr.Failed;
                         },
                     }
+
                     UnitResult { handle: key.id, digest: owner.body_hash }
                 },
         )
@@ -130,6 +162,7 @@ fn ensure_impl_bucket(
             |worker, key|
                 do {
                     var hash = luna_base.Blake3Hasher.new();
+
                     for i in 0usize..input.range.len_usize() {
                         let owner = input.hir.owners_slice()[i].*;
                         continue while not (owner.item_tag matches .impl_def or .impl_trait_def);
@@ -138,17 +171,25 @@ fn ensure_impl_bucket(
                         -- Record source dependencies now, then let the normal
                         -- signature query run against the completed index.
                         let id = input.decl(i).unwrap();
-                        worker.observe(Observation.new(.src_header_hash, id.raw_u32().as(u64), owner.header_hash));
+                        worker
+                            .observe(
+                                Observation.new(.src_header_hash, id.raw_u32().as(u64), owner.header_hash),
+                            );
                         let bytes = owner.header_hash.bytes;
                         hash.write_bytes(bytes.as_slice());
                     }
+
                     add_impls<fc>(input, builder, pending)!;
                     UnitResult { handle: key.id, digest: hash.finish_128() }
                 },
         )
 }
 
-fn add_impls(input: UnitInput, builder: *ImplIndexBuilder, pending: *Vec<luna_elab.SignatureObligation>) -> !QueryErr void where quote fc: *Fcu {
+fn add_impls(
+    input: UnitInput,
+    builder: *ImplIndexBuilder,
+    pending: *Vec<luna_elab.SignatureObligation>,
+) -> !QueryErr void where quote fc: *Fcu {
     var diags = Vec<luna_base.CompilerDiag<>>.new();
     let attempt = luna_elab.collect_impls(fc, input, builder, .pending = pending)# {
         emit_diag(d) => frontend.record(diags.ref, d),
@@ -161,7 +202,12 @@ fn add_impls(input: UnitInput, builder: *ImplIndexBuilder, pending: *Vec<luna_el
     }
 }
 
-fn ensure_const_val(pt: *PerThread<fc>, input: UnitInput, id: DeclId, fuel: u64) -> !QueryErr UnitResult where quote fc: *Fcu {
+fn ensure_const_val(
+    pt: *PerThread<fc>,
+    input: UnitInput,
+    id: DeclId,
+    fuel: u64,
+) -> !QueryErr UnitResult where quote fc: *Fcu {
     let owner = input.owner(id).unwrap();
     pt
         .ensure_unit(
@@ -170,31 +216,43 @@ fn ensure_const_val(pt: *PerThread<fc>, input: UnitInput, id: DeclId, fuel: u64)
                 do {
                     let _ = ensure_decl_sig(worker, input, id)!;
                     worker.observe(Observation.new(.src_body_hash, key.id.as(u64), owner.body_hash));
+
                     var reported = false;
                     let result = luna_elab.elaborate_const_val(worker, input, id, .fuel = fuel)# {
                         emit_diag(d) => {
                             if d.severity == .error_sev {
                                 reported = true;
                             }
+
                             fc.report(d);
                         },
                     }
+
                     let value = result! {
                         err => {
                             if not reported {
                                 fc.report(err.diagnostic(input.span(owner.body.unwrap_or(owner.node))));
                             }
+
                             return error QueryErr.Failed;
                         },
                     }
-                    let frozen? = luna_pool.FrozenConstant.from_term(fc.pool, value) else { return error QueryErr.Failed; }
+
+                    let frozen? = luna_pool.FrozenConstant.from_term(fc.pool, value) else {
+                        return error QueryErr.Failed;
+                    }
+
                     return error QueryErr.Failed while not fc.decls.set_const_value(id, frozen);
                     product(fc, value)
                 },
         )
 }
 
-fn validate_signatures(fc: *Fcu<>, inputs: Slice<UnitInput>, pending: Slice<luna_elab.SignatureObligation>) -> !QueryErr void {
+fn validate_signatures(
+    fc: *Fcu<>,
+    inputs: Slice<UnitInput>,
+    pending: Slice<luna_elab.SignatureObligation>,
+) -> !QueryErr void {
     var diags = Vec<luna_base.CompilerDiag<>>.new();
     let attempt = luna_elab.validate_methods(fc, inputs, pending)# {
         emit_diag(d) => frontend.record(diags.ref, d),

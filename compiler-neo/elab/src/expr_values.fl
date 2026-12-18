@@ -37,7 +37,10 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             let empty = Vec<TypeRef>.new();
             for i in 0usize..count {
                 let child = self.signature_term(core, i + 2usize)!;
-                args.push(fc.pool.try_instantiate(TypeRef.with_env(child, t.env), empty.as_slice()).unwrap());
+                args
+                    .push(
+                        fc.pool.try_instantiate(TypeRef.with_env(child, t.env), empty.as_slice()).unwrap(),
+                    );
             }
         }
         args
@@ -48,9 +51,14 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             let count = fc.pool.extra_word(t.core, 0usize).unwrap().as(usize);
             for i in 0usize..count {
                 if fc.pool.extra_word(t.core, i * 2usize + 1usize) == name.raw_u32() {
-                    return Field { index: i, decl: null, t: self.component(t, self.signature_term(t.core, i * 2usize + 2usize)!) }
+                    return Field {
+                        index: i,
+                        decl: null,
+                        t: self.component(t, self.signature_term(t.core, i * 2usize + 2usize)!),
+                    }
                 }
             }
+
             return error ElabErr.UnknownName;
         }
         let decl? = self.nominal(t.core) else { return error ElabErr.InvalidType; }
@@ -58,10 +66,12 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         let owner = input.owner(decl).unwrap();
         let root = input.hir.node(owner.node).unwrap();
         var index = 0usize;
+
         for i in 0usize..root.children.len_usize() {
             let edge = input.hir.child(owner.node, i).unwrap();
             let entry = input.hir.node(edge).unwrap();
             continue while not (entry.element matches .clause(.field));
+
             if entry.name == name {
                 -- A signature may invoke a constructor before its record header
                 -- is published. Resolve in the defining binder without exposing
@@ -72,10 +82,13 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                     var binder = Binder.open(fc, input, decl)!;
                     binder.resolve(binder.child(edge, 0usize)!)!
                 }
+
                 let args = self.nominal_arguments(t)!;
-                let kind = fc.pool.try_instantiate(TypeRef.with_env(field_type, t.env), args.as_slice()).unwrap();
+                let kind =
+                    fc.pool.try_instantiate(TypeRef.with_env(field_type, t.env), args.as_slice()).unwrap();
                 return Field { index: index, decl: decl, t: kind }
             }
+
             index += 1usize;
         }
         error ElabErr.UnknownName
@@ -90,38 +103,51 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         if found.is_none() {
             let parent = self.child(n, 0usize)!;
             return error ElabErr.UnknownName while self.kind(parent) != .resolved_module;
+
             let .expr(module) = self.node(parent).element else { return error ElabErr.UnknownName; }
             let key = input.hir.expr_raw_data(module).ok_or(ElabErr.UnknownName)!.as(u32);
             let name = n.name.ok_or(ElabErr.UnknownName)!;
             let first = fc.decls.first_local().as(usize);
+
             for i in first..first + fc.decls.len() {
                 let d = DeclId.new(i.as(u32)).unwrap();
                 let source? = fc.decls.source(d) else { continue; }
                 let o = source.owner;
                 continue while o.module.raw_u32() != key or o.name != name;
+
                 if o.lexical_parent is local? do {
                     let origin = input.for_decl(d).ok_or(ElabErr.UnknownName)!;
-                    let parent = origin.owner(origin.relocate(local).ok_or(ElabErr.UnknownName)!).ok_or(ElabErr.UnknownName)!;
+                    let parent =
+                        origin
+                            .owner(origin.relocate(local).ok_or(ElabErr.UnknownName)!)
+                            .ok_or(ElabErr.UnknownName)!;
                     continue while parent.item_tag != .mod_def;
                 }
+
                 continue while o.visibility != .public and source.pkg != input.hir.pkg.*;
                 continue while o.visibility == .private_vis and o.module != input.hir.module.*;
                 return error ElabErr.Ambiguous while found.is_some();
                 found = d;
             }
         }
+
         let d = found.ok_or(ElabErr.UnknownName)!;
         if input.for_decl(d) is file? do {
             let item = file.owner(d).unwrap();
-            if item.item_tag matches .struct_def or .enum_def or .union_def or .newtype_def or .typealias_def {
+            if
+                item.item_tag
+                    matches .struct_def or .enum_def or .union_def or .newtype_def or .typealias_def
+            {
                 -- A header can demand this type before its layout is published.
                 -- Resolve the linked declaration without a second name lookup.
                 var binder = Binder.open(fc, input, self.source_owner())!;
                 binder.evidence = self.unit.*;
+
                 let term = binder.ref.named(d)!;
                 return self.emit(n, RawOp.TYPE_VALUE, term.raw_u32().as(u64), ty(TermId.TY_TYPE));
             }
         }
+
         let sig = self.signature(d)!;
         if sigs.function_core(fc, sig).is_some() {
             return self.emit(n, RawOp.FUNCTION, d.raw_u32().as(u64), ty(sig));
@@ -140,7 +166,9 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         if t.core == TermId.TY_TYPE {
             let item = ty(self.type_at(id)!);
             if self.inherent_member(item, name, true)! is member? do {
-                return self.constant_value(n, member.id, self.signature(member.id)!)!.ok_or(ElabErr.InvalidDeclaration)!;
+                return self
+                    .constant_value(n, member.id, self.signature(member.id)!)!
+                    .ok_or(ElabErr.InvalidDeclaration)!;
             }
             return self.constructor(n, item, name, null);
         }
@@ -185,17 +213,24 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         return null while self.kind(head) != .projection;
         let member = self.node(head);
         let origin = self.child(member, 0usize)!;
-        let base = if self.kind(origin) == .nf_call { self.child(self.node(origin), 0usize)! } else { origin }
+        let base = if self.kind(origin) == .nf_call {
+            self.child(self.node(origin), 0usize)!
+        } else {
+            origin
+        }
+
         if self.kind(base) != .ty_self {
             let decl? = self.direct_target(base) else { return null; }
             let row? = fc.decls.source(decl) else { return null; }
             return null while row.owner.item_tag != .enum_def and row.owner.item_tag != .typealias_def;
         }
+
         let t = self.local_type(origin)!;
         let decl? = self.nominal(t.core) else { return null; }
         let file? = self.input.*.for_decl(decl) else { return null; }
         let owner = file.owner(decl).ok_or(ElabErr.InvalidDeclaration)!;
         return null while owner.item_tag != .enum_def;
+
         let name = member.name.ok_or(ElabErr.InvalidExpression)!;
         let _ = self.variant(t, name)! {
             .InvalidPattern => return null,
@@ -214,7 +249,13 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     fn product(*self, n: HirNode, want: ?TypeRef) -> !ElabErr ExprId {
         let head = self.child(n, 0usize)!;
         if self.kind(head) == .symbol {
-            return self.constructor(n, want.ok_or(ElabErr.InvalidType)!, self.node(head).name.ok_or(ElabErr.InvalidCall)!, n);
+            return self
+                .constructor(
+                    n,
+                    want.ok_or(ElabErr.InvalidType)!,
+                    self.node(head).name.ok_or(ElabErr.InvalidCall)!,
+                    n,
+                );
         }
         if self.explicit_variant(n)! is result? do {
             return result;
@@ -250,15 +291,18 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         let caller = self.input.*;
         var file = caller.for_decl(decl).ok_or(ElabErr.InvalidDeclaration)!;
         let owner = file.owner(decl).ok_or(ElabErr.InvalidDeclaration)!;
+
         for i in 0usize..file.hir.node(owner.node).unwrap().children.len_usize() {
             let edge = file.hir.child(owner.node, i).unwrap();
             let field = file.hir.node(edge).unwrap();
             continue while not (field.element matches .clause(.field)) or field.name != key;
+
             let source? = file.hir.child(edge, 1usize) else { return null; }
             for j in 0usize..self.field_defaults.len() {
                 let (instance, name) = self.field_defaults.get(j).unwrap();
                 return error ElabErr.InvalidExpression while instance == t and name == key;
             }
+
             let site = self.site.*;
             let previous = self.scope_start.*;
             let mark = self.unit.*.slots.len();
@@ -267,12 +311,14 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             self.scope_start.* = mark;
             self.site.* = edge;
             self.field_defaults.push((t, key));
+
             let result = self.check_field_default(t, key, source);
             let _ = self.field_defaults.pop();
             self.unit.*.slots.truncate(mark);
             self.scope_start.* = previous;
             self.input.* = caller;
             self.site.* = site;
+
             return result!;
         }
         null
@@ -290,31 +336,37 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         let decl = self.nominal(t.core);
         let names = self.field_names(t)!;
         var slots = Vec<?Initializer>.new();
+
         for i in 0usize..names.len() {
             slots.push(null);
         }
+
         var spreads = Vec<?ExprId>.new();
         var steps = Vec<ExprId>.new();
         for i in start..n.children.len_usize() {
             let at = self.child(n, i)!;
             let entry = self.node(at);
             let source = self.child(entry, 0usize)!;
+
             if entry.element matches .clause(.expand_argument) {
                 let value = self.check(source, null)!;
                 let origin = self.value_type(value);
                 let fields = self.field_names(origin)!;
                 let temp = self.materialize(entry, value)!;
+
                 if fields.is_empty() {
                     steps.push(temp.binding);
                     continue;
                 }
+
                 let group = spreads.len();
                 spreads.push(temp.binding);
                 for j in 0usize..fields.len() {
                     let key = fields.get(j).unwrap();
                     let from = self.field(origin, key)!;
                     let op = if from.decl.is_some() { RawOp.FIELD } else { RawOp.ANON_FIELD }
-                    let projected = self.emit(entry, op, pack2(temp.value.raw_u32(), from.index.as(u32)), from.t);
+                    let projected =
+                        self.emit(entry, op, pack2(temp.value.raw_u32(), from.index.as(u32)), from.t);
                     self.route_field(slots.ref, at, t, key, .projected(projected, group))!;
                 }
             } else {
@@ -322,6 +374,7 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 self.route_field(slots.ref, at, t, key, .explicit(source))!;
             }
         }
+
         var packet = Vec<BodyOperand>.new();
         if decl.is_some() {
             packet.push(.word(names.len().as(u32)));
@@ -330,6 +383,7 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         for i in 0usize..names.len() {
             let key = names.get(i).unwrap();
             self.site.* = site;
+
             let initialized: ?ExprId = if slots.get(i).unwrap() is supplied? do {
                 let f = self.field(t, key)!;
                 supplied match {
@@ -339,14 +393,21 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                             steps.push(init);
                             spreads.set(group, null);
                         }
+
                         self.coerce(n, value, f.t)!
                     },
                 }
             } else {
                 self.field_default(t, key)!
             }
+
             let value = initialized.ok_or(ElabErr.InvalidExpression)!;
-            let operand = if spreads.is_empty() { value } else { self.materialize(n, value)!.append(steps.ref) }
+            let operand = if spreads.is_empty() {
+                value
+            } else {
+                self.materialize(n, value)!.append(steps.ref)
+            }
+
             packet.push(.expr(operand));
         }
         let value = if decl is d? do {
@@ -357,7 +418,14 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         self.finish_steps(n, steps.as_slice(), value)
     }
 
-    fn route_field(*self, slots: *Vec<?Initializer>, at: HirNodeId, t: TypeRef, key: SymId, source: Initializer) -> !ElabErr void {
+    fn route_field(
+        *self,
+        slots: *Vec<?Initializer>,
+        at: HirNodeId,
+        t: TypeRef,
+        key: SymId,
+        source: Initializer,
+    ) -> !ElabErr void {
         self.site.* = at;
         let f = self.field(t, key)!;
         return error ElabErr.InvalidExpression while slots.get(f.index).unwrap().is_some();
@@ -376,18 +444,22 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         -- a unique name for every field.
         let dynamic_object = self.phase() == .comptime_phase;
         return error ElabErr.InvalidType while not dynamic_object and target == ty(TermId.TY_OBJECT);
+
         var keys = Vec<?SymId>.new();
         var values = Vec<ExprId>.new();
         var steps = Vec<ExprId>.new();
         let spread = self.has_spread(n)!;
+
         for i in start..n.children.len_usize() {
             let item = self.child(n, i)!;
             let child = self.node(item);
+
             if child.element matches .clause(.expand_argument) {
                 let source = self.check(self.child(child, 0usize)!, null)!;
                 let t = self.value_type(source);
                 let names = self.field_names(t)!;
                 let temp = self.materialize(child, source)!.append(steps.ref);
+
                 for j in 0usize..names.len() {
                     let name = names.get(j).unwrap();
                     let field = self.field(t, name)!;
@@ -398,23 +470,28 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 }
                 continue;
             }
+
             let named = child.element matches .clause(.property);
             return error ElabErr.InvalidExpression while not named and not dynamic_object;
             let key: ?SymId = if named { child.name.ok_or(ElabErr.InvalidExpression)! } else { null }
             let expression = if named { self.child(child, 0usize)! } else { item }
             var value = self.check(expression, null)!;
+
             if spread {
                 value = self.materialize(child, value)!.append(steps.ref);
             }
+
             values.push(value);
             keys.push(key);
         }
+
         for i in 0usize..keys.len() {
             break while dynamic_object;
             for j in 0usize..i {
                 return error ElabErr.InvalidExpression while keys.get(i) == keys.get(j);
             }
         }
+
         let count = values.len();
         var packet = Vec<BodyOperand>.new();
         let value = if dynamic_object {
@@ -424,26 +501,38 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 } else {
                     packet.push(.absent);
                 }
+
                 packet.push(.expr(values.get(i).unwrap()));
             }
             self.packet(n, RawOp.OBJECT, .word(count.as(u32)), packet.as_slice(), ty(TermId.TY_OBJECT))!
         } else {
             var types = Vec<TypeRef>.new();
+
             for i in 0usize..count {
                 let v = values.get(i).unwrap();
                 types.push(self.value_type(v));
                 packet.push(.expr(v));
             }
+
             var cores = Vec<TermId>.new();
             let env = self.share_environment(types.as_slice(), cores.ref);
             var words = Vec<u32>.new();
             words.push(count.as(u32));
+
             for i in 0usize..count {
                 words.push(keys.get(i).unwrap().unwrap().raw_u32());
                 words.push(cores.get(i).unwrap().raw_u32());
             }
+
             let core = fc.pool.intern(RawTermTag.RECORD, 0u32, words.as_slice());
-            self.packet(n, RawOp.ANON_RECORD, .word(count.as(u32)), packet.as_slice(), TypeRef.with_env(core, env))!
+            self
+                .packet(
+                    n,
+                    RawOp.ANON_RECORD,
+                    .word(count.as(u32)),
+                    packet.as_slice(),
+                    TypeRef.with_env(core, env),
+                )!
         }
         self.finish_steps(n, steps.as_slice(), value)
     }
@@ -462,13 +551,23 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     fn writable_local(*self, id: HirNodeId, .part: bool = false) -> !ElabErr Tuple<LocalIdx, TypeRef> {
         let node = self.node(id);
         let is_self = self.kind(id) == .self_value;
-        let name = if is_self { fc.strings.lookup("self").ok_or(ElabErr.InvalidDeclaration)! } else { node.name.ok_or(ElabErr.InvalidExpression)! }
+        let name = if is_self {
+            fc.strings.lookup("self").ok_or(ElabErr.InvalidDeclaration)!
+        } else {
+            node.name.ok_or(ElabErr.InvalidExpression)!
+        }
         let root? = self.local(name) else { return error ElabErr.UnknownName; }
         let meta = self.unit.*.body.body.locals_slice()[root.index()].*;
 
         -- A let binding forbids rebinding. Object and access contracts
         -- still decide writes to a field of a runtime local.
-        if not meta.is_mutable and not (part and not meta.is_param and not meta.is_comptime and self.phase() == .runtime_phase) {
+        if
+            not meta.is_mutable
+                and not (part
+                    and not meta.is_param
+                    and not meta.is_comptime
+                    and self.phase() == .runtime_phase)
+        {
             let owner = self.input.*.owner(self.source_owner()).ok_or(ElabErr.InvalidDeclaration)!;
             return error ElabErr.InvalidExpression while not is_self or not owner.modifiers.is_comptime;
         }
@@ -503,7 +602,13 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
 test qualified_declaration_is_not_shadowed_by_a_local_with_the_same_leaf {
     var code = 0u16;
     let body =
-        expr_tests.program("mod inner { pub fn answer() -> u32 { 42u32 } } fn run() -> u32 { let answer = 1u32; inner.answer() }", code.ref).unwrap();
+        expr_tests
+            .program(
+                "mod inner { pub fn answer() -> u32 { 42u32 } } fn run() -> u32 { let answer = 1u32; "
+                "inner.answer() }",
+                code.ref,
+            )
+            .unwrap();
     std.panic.assert(expr_tests.contains(body.ref, RawOp.FUNCTION));
     std.panic.assert(expr_tests.contains(body.ref, RawOp.CALL_SIMPLE));
 }
@@ -513,7 +618,8 @@ test qualified_enum_variants_bind_payloads_without_hiding_associated_calls {
     let body =
         expr_tests
             .program(
-                "enum Entry { empty, some(u32), } impl Entry { fn from_id(i:u32) -> Entry {Entry.some(i)} } fn run(v:u32) -> Entry { let a = Entry.some(v); Entry.from_id(v) }",
+                "enum Entry { empty, some(u32), } impl Entry { fn from_id(i:u32) -> Entry "
+                "{Entry.some(i)} } fn run(v:u32) -> Entry { let a = Entry.some(v); Entry.from_id(v) }",
                 code.ref,
             )
             .unwrap();
@@ -521,15 +627,27 @@ test qualified_enum_variants_bind_payloads_without_hiding_associated_calls {
     std.panic.assert(expr_tests.contains(body.ref, RawOp.CALL_SIMPLE));
     std
         .panic
-        .assert(expr_tests.program("enum Entry {some(u32),} fn run() -> Entry { Entry.some(true) }", code.ref) matches error ElabErr.TypeMismatch);
-    std.panic.assert(expr_tests.program("enum Entry {some(u32),} fn run() -> Entry { Entry.some() }", code.ref) matches error ElabErr.InvalidCall);
+        .assert(
+            expr_tests.program("enum Entry {some(u32),} fn run() -> Entry { Entry.some(true) }", code.ref)
+                matches error ElabErr.TypeMismatch,
+        );
+    std
+        .panic
+        .assert(
+            expr_tests.program("enum Entry {some(u32),} fn run() -> Entry { Entry.some() }", code.ref)
+                matches error ElabErr.InvalidCall,
+        );
 }
 
 test record_initializers_follow_the_declaration_and_cover_only_missing_fields {
     var code = 0u16;
     let body =
         expr_tests
-            .program("struct Config { low:u32, mid:u32 = 20u32, high:u32, } fn make() -> Config { Config { high: 30u32, low: 10u32 } }", code.ref)
+            .program(
+                "struct Config { low:u32, mid:u32 = 20u32, high:u32, } fn make() -> Config { Config { "
+                "high: 30u32, low: 10u32 } }",
+                code.ref,
+            )
             .unwrap();
     var next = 10u64;
     for i in 0usize..body.expr_count() {
@@ -540,13 +658,21 @@ test record_initializers_follow_the_declaration_and_cover_only_missing_fields {
     std.panic.assert_eq(next, 40u64);
     let replaced =
         expr_tests
-            .program("fn fallback() -> u32 { 8u32 } struct Widget { n:u32 = fallback(), } fn make() -> Widget { Widget { n: 3u32 } }", code.ref)
+            .program(
+                "fn fallback() -> u32 { 8u32 } struct Widget { n:u32 = fallback(), } fn make() -> "
+                "Widget { Widget { n: 3u32 } }",
+                code.ref,
+            )
             .unwrap();
     std.panic.assert(not expr_tests.contains(replaced.ref, RawOp.CALL_SIMPLE));
     std.panic.assert(not expr_tests.contains(replaced.ref, RawOp.CALL));
     let omitted =
         expr_tests
-            .program("fn fallback() -> u32 { 8u32 } struct Widget { n:u32 = fallback(), } fn make(fallback:bool) -> Widget { Widget {} }", code.ref)
+            .program(
+                "fn fallback() -> u32 { 8u32 } struct Widget { n:u32 = fallback(), } fn "
+                "make(fallback:bool) -> Widget { Widget {} }",
+                code.ref,
+            )
             .unwrap();
     var calls = 0usize;
     for i in 0usize..omitted.expr_count() {
@@ -562,21 +688,30 @@ test generic_field_defaults_use_the_constructed_instance {
     var code = 0u16;
     let body =
         expr_tests
-            .program("struct Flag where enabled:bool { value:bool = enabled, } fn make(enabled:u32) -> Flag<true> { Flag<true> {} }", code.ref)
+            .program(
+                "struct Flag where enabled:bool { value:bool = enabled, } fn make(enabled:u32) -> "
+                "Flag<true> { Flag<true> {} }",
+                code.ref,
+            )
             .unwrap();
     std.panic.assert(expr_tests.contains(body.ref, RawOp.COMPTIME_VALUE));
     std.panic.assert(not expr_tests.contains(body.ref, RawOp.LOCAL));
-    let wrong = expr_tests.program("struct Boxed { v:u32 = true, } fn bad() -> Boxed { Boxed {} }", code.ref);
+    let wrong =
+        expr_tests.program("struct Boxed { v:u32 = true, } fn bad() -> Boxed { Boxed {} }", code.ref);
     std.panic.assert(wrong matches error ElabErr.TypeMismatch);
-    let missing = expr_tests.program("struct Two { a:u8 = 0u8, b:u8, } fn bad() -> Two { Two {} }", code.ref);
+    let missing =
+        expr_tests.program("struct Two { a:u8 = 0u8, b:u8, } fn bad() -> Two { Two {} }", code.ref);
     std.panic.assert(missing matches error ElabErr.InvalidExpression);
-    let cycle = expr_tests.program("struct Nested { n:u32 = Nested {}.n, } fn bad() -> Nested { Nested {} }", code.ref);
+    let cycle =
+        expr_tests
+            .program("struct Nested { n:u32 = Nested {}.n, } fn bad() -> Nested { Nested {} }", code.ref);
     std.panic.assert(cycle matches error ElabErr.InvalidExpression);
 }
 
 test comptime_object_entries_keep_their_order_names_and_types {
     var fc = Fcu<>.new(luna_base.TargetSpec.host_x86_64_linux());
-    let file = expr_tests.frontend("pub const sample = { k:true, 8u32, k:{ nested:.tag } }", fc.ref.strings);
+    let file =
+        expr_tests.frontend("pub const sample = { k:true, 8u32, k:{ nested:.tag } }", fc.ref.strings);
     let input = UnitInput.new(file.ref, ingest.ingest_file(fc.ref, file.ref)).unwrap();
     literals.prepare_literals(fc.ref, input);
     var pt = luna_fcu.PerThread<fc.ref>.new(0u8);

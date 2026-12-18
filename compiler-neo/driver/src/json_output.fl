@@ -3,7 +3,13 @@ use std.prelude.*;
 -- Escape the JSON control range, retaining Unicode scalar values.
 pub fn json_quote(out: *String<>, value: str)
 where
-    outcomes modify(out) and kill(out.buffer()) and builtin.read(value, .heap) and write(.heap) and kill(.heap) and system(),
+    outcomes
+        modify(out)
+            and kill(out.buffer())
+            and builtin.read(value, .heap)
+            and write(.heap)
+            and kill(.heap)
+            and system(),
 {
     out.push_char('"');
     for c in value.chars() {
@@ -53,25 +59,38 @@ pub fn diagnostic_details(map: *source_map.SourceMap<>, d: *luna_base.CompilerDi
     var result = String<>.new();
     do {
         let out = result.ref;
+
         if d.primary.expansion.* is id? do {
             std.fmt.format_into(out, ",\"expansion\":{}", id.raw_u32());
         }
+
         out.push_str(",\"labels\":[");
         for i in 0usize..d.labels.len() {
             if i != 0usize {
                 out.push_char(',');
             }
+
             let span = d.labels[i].span.*;
             out.push_str("{\"path\":");
             json_quote(out, map.name(span.file).unwrap_or(""));
-            std.fmt.format_into(out, ",\"start\":{},\"length\":{},\"primary\":{}", span.start, span.len, d.labels[i].is_primary.*);
+            std
+                .fmt
+                .format_into(
+                    out,
+                    ",\"start\":{},\"length\":{},\"primary\":{}",
+                    span.start,
+                    span.len,
+                    d.labels[i].is_primary.*,
+                );
             if span.expansion is id? do {
                 std.fmt.format_into(out, ",\"expansion\":{}", id.raw_u32());
             }
+
             out.push_str(",\"message\":");
             json_quote(out, d.labels[i].message.as_str());
             out.push_char('}');
         }
+
         out.push_str("],\"notes\":");
         strings(out, d.notes);
         out.push_str(",\"helps\":");

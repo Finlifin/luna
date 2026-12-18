@@ -84,7 +84,11 @@ impl BodySection {
         self.directory.wide(0u64);
     }
 
-    fn append(*self, body: *BodyIr<.A = A, .allocator = a>, pool: *SemanticPool<.A = P, .allocator = p>) -> !FlimgErr void
+    fn append(
+        *self,
+        body: *BodyIr<.A = A, .allocator = a>,
+        pool: *SemanticPool<.A = P, .allocator = p>,
+    ) -> !FlimgErr void
     where
         A :- Allocator,
         quote a: lift *A,
@@ -95,30 +99,37 @@ impl BodySection {
         body.write_words(self)! {
             _ => return error FlimgErr.InvalidRecord,
         }
+
         let stream = self.data.bytes.len() - start;
         let n = self.envs.len();
         var atoms = Vec<RuntimeAtom>.new();
+
         for i in 0usize..n {
             let env = self.envs.get(i).unwrap();
             let len = pool.env_len(env);
             return error FlimgErr.InvalidRecord while len == 0usize;
+
             let offset = n * 2usize + atoms.len() * 3usize;
             return error FlimgErr.ImageTooLarge while offset + len * 3usize > u32.MAX.as(usize) / 4usize;
             self.data.word(offset.as(u32));
             self.data.word(len.as(u32));
+
             for j in 0usize..len {
                 atoms.push(pool.env_atom(env, j).unwrap());
             }
         }
+
         for i in 0usize..atoms.len() {
             let atom = atoms.get(i).unwrap();
             self.data.word(atom_code(atom.kind));
+
             if atom.kind == RuntimeAtomKind.rigid_param {
                 let owner? = DeclId.new(atom.payload_a) else { return error FlimgErr.InvalidHandle; }
                 self.put_decl(owner)!;
             } else {
                 self.data.word(atom.payload_a);
             }
+
             self.data.word(atom.payload_b);
         }
         let len = self.data.bytes.len() - start;
@@ -157,11 +168,19 @@ impl MappedBody {
         n.as(usize)
     }
 
-    pub fn symbol(self, pool: *SemanticPool<.A = A, .allocator = a>, index: usize) -> !FlimgErr SymId where A :- Allocator, quote a: lift *A {
+    pub fn symbol(
+        self,
+        pool: *SemanticPool<.A = A, .allocator = a>,
+        index: usize,
+    ) -> !FlimgErr SymId where A :- Allocator, quote a: lift *A {
         pool.mapped_symbol(self.lane, self.word(index)!).ok_or(FlimgErr.InvalidHandle)
     }
 
-    pub fn local_name(self, pool: *SemanticPool<.A = A, .allocator = a>, index: usize) -> !FlimgErr SymId where A :- Allocator, quote a: lift *A {
+    pub fn local_name(
+        self,
+        pool: *SemanticPool<.A = A, .allocator = a>,
+        index: usize,
+    ) -> !FlimgErr SymId where A :- Allocator, quote a: lift *A {
         let count = self.word(11usize)!.as(usize);
         return error FlimgErr.InvalidHandle while index >= count;
         let n = self.expr_count()!;
@@ -189,11 +208,15 @@ impl MappedBody {
         return RuntimeEnvId.EMPTY while id == 0u32;
         let bytes = self.dictionary.len();
         return error FlimgErr.InvalidRecord while id.as(usize) > bytes / 8usize;
+
         let dir = 8usize * (id.as(usize) - 1usize);
         let start = uint(self.dictionary, dir, 4usize).as(usize) * 4usize;
         let n = uint(self.dictionary, dir + 4usize, 4usize).as(usize);
-        return error FlimgErr.InvalidRecord while start < dir + 8usize or start + 12usize * n > bytes or n == 0usize;
+        return error FlimgErr.InvalidRecord while start < dir + 8usize
+            or start + 12usize * n > bytes
+            or n == 0usize;
         var atoms = Vec<RuntimeAtom>.new();
+
         for i in 0usize..n {
             let offset = start + 12usize * i;
             let kind: RuntimeAtomKind = uint(self.dictionary, offset, 4usize) match {
@@ -204,6 +227,7 @@ impl MappedBody {
                 4u64 => .field_proj,
                 _ => return error FlimgErr.InvalidRecord,
             }
+
             let x = uint(self.dictionary, offset + 4usize, 4usize).as(u32);
             let y = uint(self.dictionary, offset + 8usize, 4usize).as(u32);
             let payload = if kind == RuntimeAtomKind.rigid_param {
@@ -211,6 +235,7 @@ impl MappedBody {
             } else {
                 x
             }
+
             atoms.push(RuntimeAtom { kind: kind, payload_a: payload, payload_b: y });
         }
         pool.intern_env(atoms.as_slice())! {

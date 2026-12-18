@@ -78,10 +78,12 @@ fn measure(marks: *Vec<Mark>, input: str) {
     var barriers = 0usize;
     var previous: ?Edge = null;
     var end = 0u32;
+
     for i in 0usize..marks.len() {
         let mark = marks.get(i).unwrap();
         let dot = previous.is_some() and previous.unwrap().token == TokenKind.punct_dot;
         let edge = mark.edge(dot);
+
         if previous is left? do {
             let range_end =
                 left.token == TokenKind.punct_eq
@@ -92,61 +94,83 @@ fn measure(marks: *Vec<Mark>, input: str) {
                 column = column.saturating_add(1usize);
             }
         }
+
         if mark.kind == TokenKind.kw_where {
             start_where(marks, i, barriers);
         }
+
         if
             mark.leading_comment
                 or mark.verbatim
-                or (mark.kind == TokenKind.lit_str_plain and previous.is_some() and previous.unwrap().token == TokenKind.lit_str_plain)
+                or (mark.kind == TokenKind.lit_str_plain
+                    and previous.is_some()
+                    and previous.unwrap().token == TokenKind.lit_str_plain)
         {
             barriers += 1usize;
         }
+
         if mark.context_open or is_open(mark.kind) {
             stack.push(Group { start: i, column: column, barriers: barriers, commas: 0usize });
             if dot and mark.kind == TokenKind.punct_lbrace {
                 marks.get_ref(i).unwrap().path.* = true;
             }
         }
+
         end = mark.end_byte;
         let spelling = input.slice(mark.start_byte.as(u64), end.as(u64)).unwrap();
         column = column.saturating_add(display_width(spelling));
+
         if mark.kind == TokenKind.punct_comma and not stack.is_empty() {
             stack.get_ref(stack.len() - 1usize).unwrap().commas.* += 1usize;
         }
+
         if (mark.context_close or is_close(mark.kind)) and not stack.is_empty() {
             let open = stack.pop().unwrap();
             let head = marks.get_ref(open.start).unwrap();
             head.width.* = column - open.column;
             head.list_end.* = i;
             head.list.* = open.commas != 0usize;
-            head.multiline.* = barriers != open.barriers or (previous.is_some() and previous.unwrap().token == TokenKind.punct_comma);
+            head.multiline.* =
+                barriers != open.barriers
+                    or (previous.is_some() and previous.unwrap().token == TokenKind.punct_comma);
             if head.wrapper.* and head.multiline.* {
                 head.chain_split.* = true;
             }
+
             if head.multiline.* {
                 if head.chain.* is first? do {
                     marks.get_ref(first).unwrap().chain_split.* = true;
                 }
             }
+
             if head.then_open.* is first? do {
                 let other = marks.get_ref(first).unwrap();
                 other.width.* = other.width.*.saturating_add(6usize).saturating_add(head.width.*);
                 other.multiline.* = other.multiline.* or head.multiline.*;
             }
+
             let body = head.kind.* == TokenKind.punct_lbrace and not head.compact.* and not head.path.*;
-            if head.multiline.* or (body and head.then_open.*.is_none() and head.else_open.*.is_none() and not head.short_block.*) {
+            if
+                head.multiline.*
+                    or (body
+                        and head.then_open.*.is_none()
+                        and head.else_open.*.is_none()
+                        and not head.short_block.*)
+            {
                 barriers += 1usize;
             }
         }
+
         if mark.commented and not mark.leading_comment {
             barriers += 1usize;
         }
+
         if mark.where_start is first? do {
             let head = marks.get_ref(first).unwrap();
             head.multiline.* = head.width.* != barriers;
             head.width.* = 0usize;
         }
+
         marks.get_ref(i).unwrap().flat.* = column;
         marks.get_ref(i).unwrap().barriers.* = barriers;
         previous = edge;
@@ -158,7 +182,9 @@ fn frame(mark: Mark, style: FormatConfig, column: usize) -> Frame {
     let width = style.max_width.as(usize);
     return .wrapper while mark.wrapper;
     if brace and not mark.compact and not mark.path {
-        return .short_block while mark.short_block and not mark.multiline and mark.width < width.saturating_sub(column);
+        return .short_block while mark.short_block
+            and not mark.multiline
+            and mark.width < width.saturating_sub(column);
         return .block;
     }
     when {

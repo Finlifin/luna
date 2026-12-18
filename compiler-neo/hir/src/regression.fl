@@ -13,19 +13,28 @@ use luna_syntax.{AstTree, parse_file}
 use source_map.{FileId, SourceMap}
 use std.prelude.*;
 
-fn scan(strings: *StringPool<>) -> !LexErr TokenStream<map, file> where quote map: *SourceMap, quote file: FileId {
+fn scan(
+    strings: *StringPool<>,
+) -> !LexErr TokenStream<map, file> where quote map: *SourceMap, quote file: FileId {
     tokenize_file<map, file>(strings)# {
         emit_diag(_) => std.panic.panic("unexpected lexical error"),
     }
 }
 
-fn parse(tokens: *TokenStream<map, file>, strings: *StringPool<>) -> AstTree<map, file> where quote map: *SourceMap, quote file: FileId {
+fn parse(
+    tokens: *TokenStream<map, file>,
+    strings: *StringPool<>,
+) -> AstTree<map, file> where quote map: *SourceMap, quote file: FileId {
     parse_file(tokens, strings)# {
         emit_diag(_) => std.panic.panic("unexpected syntax error"),
     }
 }
 
-fn resolve(ast: *AstTree<map, file>, strings: *StringPool<>, pkg: PackageId) -> ResolvedPackageSet<> where quote map: *SourceMap, quote file: FileId {
+fn resolve(
+    ast: *AstTree<map, file>,
+    strings: *StringPool<>,
+    pkg: PackageId,
+) -> ResolvedPackageSet<> where quote map: *SourceMap, quote file: FileId {
     let root = strings.intern("dump")! {
         _ => std.panic.panic("package"),
     }
@@ -37,7 +46,10 @@ fn resolve(ast: *AstTree<map, file>, strings: *StringPool<>, pkg: PackageId) -> 
     }
 }
 
-fn reduce_file(ast: *AstTree<map, file>, strings: *StringPool<>) -> Tuple<FileHir<>, usize> where quote map: *SourceMap, quote file: FileId {
+fn reduce_file(
+    ast: *AstTree<map, file>,
+    strings: *StringPool<>,
+) -> Tuple<FileHir<>, usize> where quote map: *SourceMap, quote file: FileId {
     let pkg = PackageId.new(0u16).unwrap();
     var scope = resolve(ast, strings, pkg);
     let module = scope.tree.module_for_file(file).unwrap();
@@ -177,9 +189,24 @@ fn owner_for(text: str, name: str) -> HirOwnerRecord {
 }
 
 test stable_definition_identity {
-    let a = owner_for("mod values { pub struct A {} pub struct B {} } use values.A as First; pub fn f(x: First) -> First { x }", "f");
-    let b = owner_for("use values.A as Second; mod values { pub struct B {} pub struct A {} } pub fn f(x: Second) -> Second { (x) }", "f");
-    let c = owner_for("mod values { pub struct A {} pub struct B {} } use values.B as First; pub fn f(x: First) -> First { x }", "f");
+    let a =
+        owner_for(
+            "mod values { pub struct A {} pub struct B {} } use values.A as First; pub fn f(x: First) "
+            "-> First { x }",
+            "f",
+        );
+    let b =
+        owner_for(
+            "use values.A as Second; mod values { pub struct B {} pub struct A {} } pub fn f(x: "
+            "Second) -> Second { (x) }",
+            "f",
+        );
+    let c =
+        owner_for(
+            "mod values { pub struct A {} pub struct B {} } use values.B as First; pub fn f(x: First) "
+            "-> First { x }",
+            "f",
+        );
     std.panic.assert_eq(a.header_hash, b.header_hash);
     std.panic.assert_eq(a.body_hash, b.body_hash);
     std.panic.assert(a.header_hash != c.header_hash);
@@ -199,7 +226,12 @@ test early_cutoff {
 
 test owner_metadata {
     var pool = StringPool<>.new();
-    let hir = build("^attrs.compilation.cold pub impl:show X { .field true, pub fn f(x: T) -> T { x } } derive:copy Clone for X;", pool.ref);
+    let hir =
+        build(
+            "^attrs.compilation.cold pub impl:show X { .field true, pub fn f(x: T) -> T { x } } "
+            "derive:copy Clone for X;",
+            pool.ref,
+        );
     std.panic.assert_eq(hir.owner_count(), 3usize);
     let method = hir.owners_slice()[0usize].*;
     let container = hir.owners_slice()[1usize].*;
@@ -261,7 +293,15 @@ fn in_arena(
     strings: *StringPool<>,
 ) -> !DecideAllocErr(
     alloc,
-) FileHir<.A = A, .allocator = alloc> where quote map: *SourceMap, quote file: FileId, A :- Allocator, quote alloc: lift *A {
+) FileHir<
+    .A = A,
+    .allocator = alloc>
+where
+    quote map: *SourceMap,
+    quote file: FileId,
+    A :- Allocator,
+    quote alloc: lift *A,
+{
     let pkg = PackageId.new(0u16).unwrap();
     var scope = resolve(tree, strings, pkg);
     let module = scope.tree.module_for_file(file).unwrap();
@@ -349,8 +389,16 @@ test semantic_hash_boundaries {
     let inclusive = owner_for("pub fn f() -> T { 1..=2 }", "f");
     std.panic.assert(upper.body_hash != lower.body_hash);
     std.panic.assert(full.body_hash != inclusive.body_hash);
-    let module = owner_for("mod values { pub struct A {} } use values as left; pub fn f(x: left.A) -> left.A { x }", "f");
-    let alias = owner_for("mod values { pub struct A {} } use values as right; pub fn f(x: right.A) -> right.A { x }", "f");
+    let module =
+        owner_for(
+            "mod values { pub struct A {} } use values as left; pub fn f(x: left.A) -> left.A { x }",
+            "f",
+        );
+    let alias =
+        owner_for(
+            "mod values { pub struct A {} } use values as right; pub fn f(x: right.A) -> right.A { x }",
+            "f",
+        );
     std.panic.assert_eq(module.header_hash, alias.header_hash);
     let a = owner_for("mod m { pub fn a() {} pub fn b() {} }", "m");
     let b = owner_for("mod m { pub fn b() {} pub fn a() {} }", "m");
@@ -362,11 +410,16 @@ test semantic_hash_boundaries {
 }
 
 test qualified_references {
-    let alias = owner_for("mod values { pub struct A {} } use values.A as Value; pub fn f(x: Value) -> Value { x }", "f");
+    let alias =
+        owner_for(
+            "mod values { pub struct A {} } use values.A as Value; pub fn f(x: Value) -> Value { x }",
+            "f",
+        );
     let path = owner_for("mod values { pub struct A {} } pub fn f(x: values.A) -> values.A { x }", "f");
     std.panic.assert_eq(alias.header_hash, path.header_hash);
     var pool = StringPool<>.new();
-    let rejected = build("mod values { private struct A {} } pub fn f() { values.A }", pool.ref, .expected = 1usize);
+    let rejected =
+        build("mod values { private struct A {} } pub fn f() { values.A }", pool.ref, .expected = 1usize);
     let out = dump(rejected.ref, pool.ref);
     std.panic.assert(out.as_str().contains("(invalid "));
 }
@@ -540,5 +593,7 @@ test diagnostics_recover_byte_offsets_across_postorder_item_ranges {
     let node = hir.diag_span(second.node).unwrap();
     std.panic.assert_eq(node.start, prefix.len().as(u32));
     let block = hir.diag_span(second.body.unwrap()).unwrap();
-    std.panic.assert_eq(source.as_str().slice(block.start.as(u64), block.end().as(u64)).unwrap(), "{ 2u32 }");
+    std
+        .panic
+        .assert_eq(source.as_str().slice(block.start.as(u64), block.end().as(u64)).unwrap(), "{ 2u32 }");
 }

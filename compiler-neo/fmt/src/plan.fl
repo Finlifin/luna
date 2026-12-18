@@ -84,9 +84,11 @@ impl Mark {
         if end > self.end.* {
             self.end.* = end;
         }
+
         if tag >= AstTag.item_fn and tag <= AstTag.item_macro_call {
             self.member.* = true;
         }
+
         tag match {
             .expr_ty_err
             or .expr_ty_eff
@@ -112,8 +114,12 @@ impl Mark {
             or .clause_param
             or .aux_opt_arg
             or .aux_expand_arg => self.prefix.* = true,
+
             .expr_object or .pat_struct => self.compact.* = true,
-            .item_macro_define or .item_macro_call or .expr_macro_call or .expr_token_buffer => self.verbatim.* = true,
+            .item_macro_define
+            or .item_macro_call
+            or .expr_macro_call
+            or .expr_token_buffer => self.verbatim.* = true,
             .item_use => self.import.* = true,
             .item_const or .item_static => self.constant.* = true,
             _ => {},
@@ -141,6 +147,7 @@ fn plan(
         let span = tokens.span(id).unwrap();
         let leading = trivia.len();
         trivia.extend_from_slice(tokens.leading_trivia(id));
+
         let trailing = trivia.len();
         trivia.extend_from_slice(tokens.trailing_trivia(id));
         marks
@@ -158,199 +165,22 @@ fn plan(
                 },
             );
     }
+
     for i in 0usize..tree.len() {
         let id = AstId.new(i.as(u32)).unwrap();
-        let tag = tree.tag(id).unwrap();
-        continue while tag == AstTag.file_scope;
-        let start? = tree.first_token(id) else { continue; }
-        let end? = tree.last_token(id) else { continue; }
-        let mark? = marks.get_ref(start.index()) else { continue; }
-        mark.note(tag, end.index());
-
-        -- Contextual types can start and end with separated angle tokens.
-        -- Delimiter ownership comes from the node, independently of spacing.
-        if tag == AstTag.expr_ty_ctx_expr or tag == AstTag.expr_ty_ctx_pat {
-            mark.context_open.* = true;
-            if tag == AstTag.expr_ty_ctx_expr and tree.child_count(id) > 0usize {
-                let tail = tree.child(id, tree.child_count(id) - 1usize).unwrap();
-                let first = tree.first_token(tail).unwrap();
-                marks.get_ref(first.index()).unwrap().after_turnstile.* = true;
-            }
-            marks.get_ref(end.index()).unwrap().context_close.* = true;
-        }
-        if tag == AstTag.expr_quote_pat or tag == AstTag.expr_splice_expr or tag == AstTag.pat_splice {
-            marks.get_ref(end.index()).unwrap().context_close.* = true;
-        }
-        if tag == AstTag.aux_attribute {
-            marks.get_ref(end.index()).unwrap().attribute_end.* = true;
-        }
-        if tag == AstTag.expr_paren or tag == AstTag.pat_paren {
-            mark.wrapper.* = mark.kind.* == TokenKind.punct_lparen;
-        }
-        if tag matches .item_impl or .item_impl_trait or .item_extend or .item_extend_trait {
-            impl_header(tree, id, tag, marks);
-        }
-        if tag == AstTag.expr_binary or tag == AstTag.expr_sep_binary or tag == AstTag.expr_matches {
-            if tree.focus_token(id) is op? do {
-                let operator = marks.get_ref(op.index()).unwrap();
-                operator.binary.* = Binary { first: start.index(), last: end.index(), kind: operator.kind.* }
-            }
-        }
-        if tag >= AstTag.expr_projection and tag <= AstTag.expr_nf_call {
-            mark.chain_end.* = mark.chain_end.*.max(end.index());
-            if tag == AstTag.expr_call or tag == AstTag.expr_index_call or tag == AstTag.expr_nf_call {
-                if tree.focus_token(id) is open? do {
-                    marks.get_ref(open.index()).unwrap().chain.* = start.index();
-                }
-            }
-        }
-        if
-            tag == AstTag.expr_projection
-                or tag == AstTag.expr_deref
-                or tag == AstTag.expr_refer
-                or tag == AstTag.expr_await
-                or tag == AstTag.expr_type_cast
-                or tag == AstTag.expr_handler_use
-                or tag == AstTag.expr_dyn_cast
-        {
-            let receiver? = tree.child(id, 0usize) else { continue; }
-            let last? = tree.last_token(receiver) else { continue; }
-            let dot? = marks.get_ref(last.index() + 1usize) else { continue; }
-            dot.projection.* = dot.kind.* == TokenKind.punct_dot;
-            dot.chain.* = start.index();
-        }
-        mark.clause.* = tag >= AstTag.clause_requires and tag <= AstTag.clause_param;
-        if
-            tag
-                matches .expr_let
-                or .expr_var
-                or .expr_const_stmt
-                or .expr_assign
-                or .expr_assign_op
-                or .item_const
-                or .item_static
-                or .item_typealias
-                or .item_fn
-                or .aux_match_arm
-                or .aux_cond_arm
-                or .aux_catch_arm
-                or .expr_lambda
-                or .clause_outcomes
-        {
-            continuation_plan(tree, id, tag, marks);
-        }
-        if tag == AstTag.pat_or {
-            if tree.focus_token(id) is op? do {
-                marks.get_ref(op.index()).unwrap().pattern_start.* = start.index();
-            }
-        }
-        if tag == AstTag.aux_match_arm or tag == AstTag.aux_catch_arm or tag == AstTag.aux_cond_arm {
-            let count = tree.child_count(id);
-            if count > 1usize and tag == AstTag.aux_cond_arm {
-                let condition = tree.child(id, 0usize).unwrap();
-                mark.condition_end.* = tree.last_token(condition).unwrap().index();
-            }
-            if count > 0usize {
-                let body = tree.child(id, count - 1usize).unwrap();
-                mark.arm_end.* = if tree.tag(body) == .expr_block { tree.first_token(body).unwrap().index() } else { end.index() }
-            }
-        }
-        if tag == AstTag.aux_match_arm and tree.child_count(id) > 1usize {
-            let pattern = tree.child(id, 0usize).unwrap();
-            if tree.tag(pattern) == .pat_guard {
-                let at = tree.focus_token(pattern).unwrap().index();
-                let last = tree.last_token(pattern).unwrap().index();
-                let guard = marks.get_ref(at).unwrap();
-                guard.guarded.* = true;
-                guard.hang_end.* = last;
-                guard.suffix_end.* = mark.arm_end.*;
-                mark.arm_end.* = at - 1usize;
-            }
-        }
-        if tag == AstTag.aux_enum_variant or tag == AstTag.aux_union_variant or tag == AstTag.aux_field_def {
-            mark.field.* = true;
-            if tag == AstTag.aux_enum_variant {
-                let name? = tree.focus_token(id) else { continue; }
-                if marks.get_ref(name.index() + 1usize) is next? do {
-                    if next.kind.* == TokenKind.punct_lbrace {
-                        next.compact.* = true;
-                    }
-                }
-            }
-        }
-        if tag == AstTag.expr_lambda {
-            for j in 1usize..tree.child_count(id) {
-                let token = tree.first_token(tree.child(id, j).unwrap()).unwrap().index();
-                if token > 0usize {
-                    let prev = marks.get_ref(token - 1usize).unwrap();
-                    if prev.kind.* == TokenKind.punct_comma {
-                        prev.parameter_comma.* = true;
-                    }
-                }
-            }
-        }
-        if tag == AstTag.expr_return and tree.child_count(id) == 2usize {
-            let expr = tree.child(id, 0usize).unwrap();
-            let value = if tree.tag(expr) == .expr_error_new { tree.child(expr, 0usize).unwrap() } else { expr }
-            let root = tree.first_token(value).unwrap().index();
-            let end_value = tree.last_token(value).unwrap().index();
-            let right = marks.get_ref(root).unwrap();
-            if right.chain_end.* == end_value {
-                right.suffix_end.* = end.index();
-            }
-        }
-        if tag == AstTag.expr_if {
-            conditional_plan(tree, id, start.index(), marks);
-        }
-        if mark.member.* {
-            mark.inline_item.* = tag match {
-                .item_effect
-                or .item_impl_use
-                or .item_derive
-                or .item_typealias
-                or .item_newtype
-                or .item_const
-                or .item_static
-                or .item_mod_stmt
-                or .item_assoc => true,
-                .item_fn
-                or .item_nf_head => tree.child_count(id) == 0usize or tree.tag(tree.child(id, tree.child_count(id) - 1usize).unwrap()) != .expr_block,
-                _ => false,
-            }
-        }
-        if tag >= AstTag.expr_block and tag <= AstTag.expr_async_block {
-            block_plan(tree, id, tag, start.index(), marks);
-        }
-        if tag == AstTag.expr_let or tag == AstTag.expr_var or tag == AstTag.expr_const_stmt {
-            guard_plan(tree, id, marks);
-        }
-        if tag == AstTag.clause_outcomes and tree.child_count(id) > 0usize {
-            let clause = tree.child(id, 0usize).unwrap();
-            let token = tree.first_token(clause).unwrap();
-            marks.get_ref(token.index()).unwrap().outcome.* = true;
-        }
-        if tag == AstTag.expr_ext_call or tag == AstTag.pat_ext_app {
-            if tree.child(id, 0usize) is callee? do {
-                if tree.tag(callee) == .expr_nf_call {
-                    if tree.focus_token(callee) is bracket? do {
-                        marks.get_ref(bracket.index()).unwrap().suffix_end.* = end.index();
-                    }
-                }
-                let after? = tree.last_token(callee) else { continue; }
-                let open? = marks.get_ref(after.index() + 1usize) else { continue; }
-                open.compact.* = true;
-            }
-        }
+        plan_node(tree, id, marks);
     }
 
     -- A single separated angle may close an NF head, pattern or
     -- application. Keep its original spacing class in the fingerprint.
     for i in 0usize..marks.len() {
         let m = marks.get_ref(i).unwrap();
+
         if m.kind.* == TokenKind.sep_gt and m.binary.*.is_none() and m.end_byte.* - m.start_byte.* == 1u32 {
             m.context_close.* = true;
         }
     }
+
     let items = tree.top_levels();
     for i in 0usize..items.len() {
         let item = items[i].*;
@@ -360,7 +190,273 @@ fn plan(
     }
 }
 
-fn block_plan(tree: *AstTree<map, file>, id: AstId, tag: AstTag, first: usize, marks: *Vec<Mark>) where quote map: *SourceMap, quote file: FileId {
+fn plan_node(
+    tree: *AstTree<map, file>,
+    id: AstId,
+    marks: *Vec<Mark>,
+) where quote map: *SourceMap, quote file: FileId {
+    let tag = tree.tag(id).unwrap();
+    return while tag == AstTag.file_scope;
+    let start? = tree.first_token(id) else { return; }
+    let end? = tree.last_token(id) else { return; }
+    let mark? = marks.get_ref(start.index()) else { return; }
+    mark.note(tag, end.index());
+
+    delimiter_plan(tree, id, tag, start, end, marks);
+
+    if tag >= AstTag.expr_projection and tag <= AstTag.expr_nf_call {
+        mark.chain_end.* = mark.chain_end.*.max(end.index());
+        if tag == AstTag.expr_call or tag == AstTag.expr_index_call or tag == AstTag.expr_nf_call {
+            if tree.focus_token(id) is open? do {
+                marks.get_ref(open.index()).unwrap().chain.* = start.index();
+            }
+        }
+    }
+
+    if
+        tag == AstTag.expr_projection
+            or tag == AstTag.expr_deref
+            or tag == AstTag.expr_refer
+            or tag == AstTag.expr_await
+            or tag == AstTag.expr_type_cast
+            or tag == AstTag.expr_handler_use
+            or tag == AstTag.expr_dyn_cast
+    {
+        let receiver? = tree.child(id, 0usize) else { return; }
+        let last? = tree.last_token(receiver) else { return; }
+        let dot? = marks.get_ref(last.index() + 1usize) else { return; }
+        dot.projection.* = dot.kind.* == TokenKind.punct_dot;
+        dot.chain.* = start.index();
+    }
+
+    mark.clause.* = tag >= AstTag.clause_requires and tag <= AstTag.clause_param;
+    if
+        tag
+            matches .expr_let
+            or .expr_var
+            or .expr_const_stmt
+            or .expr_assign
+            or .expr_assign_op
+            or .item_const
+            or .item_static
+            or .item_typealias
+            or .item_fn
+            or .aux_match_arm
+            or .aux_cond_arm
+            or .aux_catch_arm
+            or .expr_lambda
+            or .clause_outcomes
+    {
+        continuation_plan(tree, id, tag, marks);
+    }
+
+    arm_plan(tree, id, tag, start, end, marks);
+
+    if tag == AstTag.aux_enum_variant or tag == AstTag.aux_union_variant or tag == AstTag.aux_field_def {
+        mark.field.* = true;
+
+        if tag == AstTag.aux_enum_variant {
+            let name? = tree.focus_token(id) else { return; }
+            if marks.get_ref(name.index() + 1usize) is next? do {
+                if next.kind.* == TokenKind.punct_lbrace {
+                    next.compact.* = true;
+                }
+            }
+        }
+    }
+
+    suffix_plan(tree, id, tag, start, end, marks);
+}
+
+fn delimiter_plan(
+    tree: *AstTree<map, file>,
+    id: AstId,
+    tag: AstTag,
+    start: TokenId,
+    end: TokenId,
+    marks: *Vec<Mark>,
+) where quote map: *SourceMap, quote file: FileId {
+    let mark = marks.get_ref(start.index()).unwrap();
+
+    -- Contextual types can start and end with separated angle tokens.
+    -- Delimiter ownership comes from the node, independently of spacing.
+    if tag == AstTag.expr_ty_ctx_expr or tag == AstTag.expr_ty_ctx_pat {
+        mark.context_open.* = true;
+
+        if tag == AstTag.expr_ty_ctx_expr and tree.child_count(id) > 0usize {
+            let tail = tree.child(id, tree.child_count(id) - 1usize).unwrap();
+            let first = tree.first_token(tail).unwrap();
+            marks.get_ref(first.index()).unwrap().after_turnstile.* = true;
+        }
+
+        marks.get_ref(end.index()).unwrap().context_close.* = true;
+    }
+    if tag == AstTag.expr_quote_pat or tag == AstTag.expr_splice_expr or tag == AstTag.pat_splice {
+        marks.get_ref(end.index()).unwrap().context_close.* = true;
+    }
+
+    if tag == AstTag.aux_attribute {
+        marks.get_ref(end.index()).unwrap().attribute_end.* = true;
+    }
+
+    if tag == AstTag.expr_paren or tag == AstTag.pat_paren {
+        mark.wrapper.* = mark.kind.* == TokenKind.punct_lparen;
+    }
+
+    if tag matches .item_impl or .item_impl_trait or .item_extend or .item_extend_trait {
+        impl_header(tree, id, tag, marks);
+    }
+
+    if tag == AstTag.expr_binary or tag == AstTag.expr_sep_binary or tag == AstTag.expr_matches {
+        if tree.focus_token(id) is op? do {
+            let operator = marks.get_ref(op.index()).unwrap();
+            operator.binary.* = Binary { first: start.index(), last: end.index(), kind: operator.kind.* }
+        }
+    }
+}
+
+fn arm_plan(
+    tree: *AstTree<map, file>,
+    id: AstId,
+    tag: AstTag,
+    start: TokenId,
+    end: TokenId,
+    marks: *Vec<Mark>,
+) where quote map: *SourceMap, quote file: FileId {
+    let mark = marks.get_ref(start.index()).unwrap();
+    if tag == AstTag.pat_or {
+        if tree.focus_token(id) is op? do {
+            marks.get_ref(op.index()).unwrap().pattern_start.* = start.index();
+        }
+    }
+
+    if tag == AstTag.aux_match_arm or tag == AstTag.aux_catch_arm or tag == AstTag.aux_cond_arm {
+        let count = tree.child_count(id);
+        if count > 1usize and tag == AstTag.aux_cond_arm {
+            let condition = tree.child(id, 0usize).unwrap();
+            mark.condition_end.* = tree.last_token(condition).unwrap().index();
+        }
+
+        if count > 0usize {
+            let body = tree.child(id, count - 1usize).unwrap();
+            mark
+                .arm_end
+                .* = if tree.tag(body) == .expr_block {
+                tree.first_token(body).unwrap().index()
+            } else {
+                end.index()
+            }
+        }
+    }
+
+    if tag == AstTag.aux_match_arm and tree.child_count(id) > 1usize {
+        let pattern = tree.child(id, 0usize).unwrap();
+        if tree.tag(pattern) == .pat_guard {
+            let at = tree.focus_token(pattern).unwrap().index();
+            let last = tree.last_token(pattern).unwrap().index();
+            let guard = marks.get_ref(at).unwrap();
+            guard.guarded.* = true;
+            guard.hang_end.* = last;
+            guard.suffix_end.* = mark.arm_end.*;
+            mark.arm_end.* = at - 1usize;
+        }
+    }
+}
+
+fn suffix_plan(
+    tree: *AstTree<map, file>,
+    id: AstId,
+    tag: AstTag,
+    start: TokenId,
+    end: TokenId,
+    marks: *Vec<Mark>,
+) where quote map: *SourceMap, quote file: FileId {
+    let mark = marks.get_ref(start.index()).unwrap();
+    if tag == AstTag.expr_lambda {
+        for j in 1usize..tree.child_count(id) {
+            let token = tree.first_token(tree.child(id, j).unwrap()).unwrap().index();
+
+            if token > 0usize {
+                let prev = marks.get_ref(token - 1usize).unwrap();
+                if prev.kind.* == TokenKind.punct_comma {
+                    prev.parameter_comma.* = true;
+                }
+            }
+        }
+    }
+
+    if tag == AstTag.expr_return and tree.child_count(id) == 2usize {
+        let expr = tree.child(id, 0usize).unwrap();
+        let value = if tree.tag(expr) == .expr_error_new { tree.child(expr, 0usize).unwrap() } else { expr }
+
+        let root = tree.first_token(value).unwrap().index();
+        let end_value = tree.last_token(value).unwrap().index();
+        let right = marks.get_ref(root).unwrap();
+
+        if right.chain_end.* == end_value {
+            right.suffix_end.* = end.index();
+        }
+    }
+
+    if tag == AstTag.expr_if {
+        conditional_plan(tree, id, start.index(), marks);
+    }
+
+    if mark.member.* {
+        mark.inline_item.* = tag match {
+            .item_effect
+            or .item_impl_use
+            or .item_derive
+            or .item_typealias
+            or .item_newtype
+            or .item_const
+            or .item_static
+            or .item_mod_stmt
+            or .item_assoc => true,
+            .item_fn
+            or .item_nf_head =>
+                tree.child_count(id) == 0usize
+                    or tree.tag(tree.child(id, tree.child_count(id) - 1usize).unwrap()) != .expr_block,
+            _ => false,
+        }
+    }
+
+    if tag >= AstTag.expr_block and tag <= AstTag.expr_async_block {
+        block_plan(tree, id, tag, start.index(), marks);
+    }
+
+    if tag == AstTag.expr_let or tag == AstTag.expr_var or tag == AstTag.expr_const_stmt {
+        guard_plan(tree, id, marks);
+    }
+
+    if tag == AstTag.clause_outcomes and tree.child_count(id) > 0usize {
+        let clause = tree.child(id, 0usize).unwrap();
+        let token = tree.first_token(clause).unwrap();
+        marks.get_ref(token.index()).unwrap().outcome.* = true;
+    }
+
+    if tag == AstTag.expr_ext_call or tag == AstTag.pat_ext_app {
+        if tree.child(id, 0usize) is callee? do {
+            if tree.tag(callee) == .expr_nf_call {
+                if tree.focus_token(callee) is bracket? do {
+                    marks.get_ref(bracket.index()).unwrap().suffix_end.* = end.index();
+                }
+            }
+
+            let after? = tree.last_token(callee) else { return; }
+            let open? = marks.get_ref(after.index() + 1usize) else { return; }
+            open.compact.* = true;
+        }
+    }
+}
+
+fn block_plan(
+    tree: *AstTree<map, file>,
+    id: AstId,
+    tag: AstTag,
+    first: usize,
+    marks: *Vec<Mark>,
+) where quote map: *SourceMap, quote file: FileId {
     for i in 0usize..tree.child_count(id) {
         let child = tree.child(id, i).unwrap();
         let token = tree.first_token(child).unwrap();
@@ -382,7 +478,11 @@ fn block_plan(tree: *AstTree<map, file>, id: AstId, tag: AstTag, first: usize, m
 
 -- Only a binding's own fallback block may be flattened here. An ordinary
 -- if/else chain must choose its layout consistently across both branches.
-fn guard_plan(tree: *AstTree<map, file>, id: AstId, marks: *Vec<Mark>) where quote map: *SourceMap, quote file: FileId {
+fn guard_plan(
+    tree: *AstTree<map, file>,
+    id: AstId,
+    marks: *Vec<Mark>,
+) where quote map: *SourceMap, quote file: FileId {
     let count = tree.child_count(id);
     return while count < 2usize;
     let fallback = tree.child(id, count - 1usize).unwrap();
@@ -404,7 +504,11 @@ fn guard_plan(tree: *AstTree<map, file>, id: AstId, marks: *Vec<Mark>) where quo
 
 -- Couple the two braces of a value conditional. Never shorten a nested
 -- else-if, a statement block or a block with an explicit semicolon.
-fn branch(tree: *AstTree<map, file>, block: AstId, marks: *Vec<Mark>) -> ?usize where quote map: *SourceMap, quote file: FileId {
+fn branch(
+    tree: *AstTree<map, file>,
+    block: AstId,
+    marks: *Vec<Mark>,
+) -> ?usize where quote map: *SourceMap, quote file: FileId {
     return null while tree.tag(block) != .expr_block or tree.child_count(block) != 1usize;
     let end = tree.last_token(block)?.index();
     return null while end == 0usize or marks.get(end - 1usize)?.kind == TokenKind.punct_semi;
@@ -417,7 +521,12 @@ fn branch(tree: *AstTree<map, file>, block: AstId, marks: *Vec<Mark>) -> ?usize 
     tree.first_token(block)?.index()
 }
 
-fn conditional_plan(tree: *AstTree<map, file>, id: AstId, start: usize, marks: *Vec<Mark>) where quote map: *SourceMap, quote file: FileId {
+fn conditional_plan(
+    tree: *AstTree<map, file>,
+    id: AstId,
+    start: usize,
+    marks: *Vec<Mark>,
+) where quote map: *SourceMap, quote file: FileId {
     let n = tree.child_count(id);
     for k in 1usize..n {
         let item = tree.child(id, k).unwrap();
@@ -427,20 +536,27 @@ fn conditional_plan(tree: *AstTree<map, file>, id: AstId, start: usize, marks: *
             break;
         }
     }
-    return while n < 3usize or (start > 0usize and marks.get(start - 1usize).unwrap().kind == TokenKind.kw_else);
+    return while n < 3usize
+        or (start > 0usize and marks.get(start - 1usize).unwrap().kind == TokenKind.kw_else);
     let left? = branch(tree, tree.child(id, n - 2usize).unwrap(), marks) else { return; }
     let right? = branch(tree, tree.child(id, n - 1usize).unwrap(), marks) else { return; }
     marks.get_ref(left).unwrap().else_open.* = right;
     marks.get_ref(right).unwrap().then_open.* = left;
 }
 
-fn continuation_plan(tree: *AstTree<map, file>, id: AstId, tag: AstTag, marks: *Vec<Mark>) where quote map: *SourceMap, quote file: FileId {
+fn continuation_plan(
+    tree: *AstTree<map, file>,
+    id: AstId,
+    tag: AstTag,
+    marks: *Vec<Mark>,
+) where quote map: *SourceMap, quote file: FileId {
     let n = tree.child_count(id);
     return while n == 0usize;
     let value = tree.child(id, n - 1usize).unwrap();
     let first = tree.first_token(value).unwrap().index();
     let last = tree.last_token(value).unwrap().index();
     return while first == 0usize;
+
     let prior = marks.get(first - 1usize).unwrap().kind;
     let target = marks.get_ref(first).unwrap();
     if tag == AstTag.item_typealias and target.kind.* == TokenKind.punct_caret {
@@ -448,16 +564,19 @@ fn continuation_plan(tree: *AstTree<map, file>, id: AstId, tag: AstTag, marks: *
         target.hang_end.* = last;
         return;
     }
+
     if tag == AstTag.expr_lambda and tree.tag(value) == .expr_block {
         if branch(tree, value, marks).is_some() {
             target.short_block.* = true;
         }
+
         return;
     }
     if tag == AstTag.clause_outcomes {
         target.hang_end.* = last;
         return;
     }
+
     if prior == TokenKind.punct_fat_arrow {
         return while tree.tag(value) == .expr_block;
     } else if tag != AstTag.expr_lambda {
@@ -471,16 +590,23 @@ fn continuation_plan(tree: *AstTree<map, file>, id: AstId, tag: AstTag, marks: *
 
 -- An impl header, its target generics and the following where group each
 -- get to test the complete suffix before choosing their own break.
-fn impl_header(tree: *AstTree<map, file>, id: AstId, tag: AstTag, marks: *Vec<Mark>) where quote map: *SourceMap, quote file: FileId {
+fn impl_header(
+    tree: *AstTree<map, file>,
+    id: AstId,
+    tag: AstTag,
+    marks: *Vec<Mark>,
+) where quote map: *SourceMap, quote file: FileId {
     let trait_impl = tag == AstTag.item_impl_trait or tag == AstTag.item_extend_trait;
     let pos = if trait_impl { 1usize } else { 0usize }
     let target? = tree.child(id, pos) else { return; }
     let last = tree.last_token(target).unwrap().index();
     let suffix = last + 1usize;
     return while suffix >= marks.len() or marks.get(suffix).unwrap().kind != TokenKind.kw_where;
+
     let count = tree.child_count(id);
     var open = suffix + 1usize;
     var bounded = false;
+
     for j in (pos + 1usize)..count {
         let clause = tree.child(id, j).unwrap();
         let kind = tree.tag(clause).unwrap();
@@ -496,11 +622,13 @@ fn impl_header(tree: *AstTree<map, file>, id: AstId, tag: AstTag, marks: *Vec<Ma
                 }
             }
         }
+
         open = tree.last_token(clause).unwrap().index() + 1usize;
     }
     if open < marks.len() and marks.get(open).unwrap().kind == TokenKind.punct_comma {
         open += 1usize;
     }
+
     return while open >= marks.len() or marks.get(open).unwrap().kind != TokenKind.punct_lbrace;
     if trait_impl {
         let first = tree.first_token(target).unwrap().index();
@@ -508,6 +636,7 @@ fn impl_header(tree: *AstTree<map, file>, id: AstId, tag: AstTag, marks: *Vec<Ma
         op.hang_end.* = last;
         op.suffix_end.* = open;
     }
+
     if tree.tag(target) == .expr_nf_call {
         if tree.focus_token(target) is token? do {
             marks.get_ref(token.index()).unwrap().suffix_end.* = open;

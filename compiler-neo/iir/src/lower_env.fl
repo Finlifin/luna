@@ -40,16 +40,25 @@ impl:carriers Lower {
                         .*
                         .owner
                         .*
-                        .raw_u32() => unit.env_params.get(atom.payload_b.as(usize)).ok_or(IirVerifyErr.DanglingRuntimeEnv)!.local.raw_u32(),
+                        .raw_u32() =>
+                unit
+                    .env_params
+                    .get(atom.payload_b.as(usize))
+                    .ok_or(IirVerifyErr.DanglingRuntimeEnv)!
+                    .local
+                    .raw_u32(),
             .local_slot or .field_proj => atom.payload_a,
             _ => return error IirVerifyErr.DanglingRuntimeEnv,
         }
+
         let owner = unit.locals.get(slot.as(usize)).ok_or(IirVerifyErr.DanglingRuntimeEnv)!;
         let ty = TypeId.from_term(pool, owner.core).ok_or(IirVerifyErr.MalformedTypeRef)!;
         let read = unit.append(RawIirOp.LOCAL, slot.as(u64), ty, owner.env, frame.span);
-        return read while atom.kind == .rigid_param or (atom.kind == .local_slot and atom.payload_b == 0u32);
+        return read while atom.kind == .rigid_param
+            or (atom.kind == .local_slot and atom.payload_b == 0u32);
         var p = Packet.new();
         p.push(read);
+
         let field = atom.kind == .field_proj;
         let item = if field {
             p.word(atom.payload_b);
@@ -58,9 +67,11 @@ impl:carriers Lower {
             return error IirVerifyErr.DanglingRuntimeEnv while atom.payload_b != 1u32;
             TypeRef.with_env(pool.alloc_term(RawTermTag.POINTER, owner.core.raw_u32()), owner.env)
         }
+
         var f = frame;
         f.ty = TypeId.from_term(pool, item.core).ok_or(IirVerifyErr.MalformedTypeRef)!;
         f.env = item.env;
+
         let op = when {
             not field => RawIirOp.ADDRESS_OF,
             pool.tag_of(owner.core) == RawTermTag.RECORD => RawIirOp.ANON_FIELD,

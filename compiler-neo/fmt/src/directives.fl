@@ -94,10 +94,12 @@ impl Scope {
         let tail? = entry.strip_prefix(".") else { return error FormatErr.ConfigInvalid; }
         let body = tail.trim();
         var end = 0u64;
+
         for byte in body.bytes() {
             break while luna_lex.is_ascii_ws(byte) or byte == 0x3Du8;
             end += 1u64;
         }
+
         let (key, rest)? = body.split_at(end) else { return error FormatErr.ConfigInvalid; }
         let raw = rest.trim();
         let value = raw.strip_prefix("=").unwrap_or(raw).trim();
@@ -108,17 +110,21 @@ impl Scope {
                     self.off.* = true;
                 }
             },
+
             "on" => {
                 if (flag(arg)!) {
                     self.off.* = false;
                 }
             },
+
             "skip" => {
                 self.keep_next.* = if (flag(arg)!) { Keep.skip } else { Keep.format }
             },
+
             "preserve" => {
                 self.keep_next.* = if (flag(arg)!) { Keep.preserve } else { Keep.format }
             },
+
             _ => override_style(self.style, option(key, arg)!),
         }
     }

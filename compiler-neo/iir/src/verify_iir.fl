@@ -5,7 +5,17 @@
 -}
 use luna_base.{DeclId, ItemRelSpan}
 use luna_body_ir.{LocalIdx, RuntimeEnvParam}
-use luna_pool.{EffectRowId, ErrorRowId, RawTermTag, RuntimeEnvId, SemanticPool, TermId, TypeId, TypeRef, data_is_term}
+use luna_pool.{
+    EffectRowId,
+    ErrorRowId,
+    RawTermTag,
+    RuntimeEnvId,
+    SemanticPool,
+    TermId,
+    TypeId,
+    TypeRef,
+    data_is_term,
+}
 use pipeline.IirVerifyErr;
 use std.collections.HashSet;
 use std.mem.Allocator;
@@ -29,7 +39,9 @@ impl Types {
             let atom = pool.env_atom(env, i).ok_or(IirVerifyErr.DanglingRuntimeEnv)!;
             let live = atom.kind match {
                 .local_slot or .field_proj => atom.payload_a.as(usize) < self.locals.*,
-                .rigid_param => atom.payload_a == self.owner.*.raw_u32() and atom.payload_b.as(usize) < self.env_params.len(),
+                .rigid_param =>
+                    atom.payload_a == self.owner.*.raw_u32()
+                        and atom.payload_b.as(usize) < self.env_params.len(),
                 .global_singleton => global,
                 .bound_var => false,
             }
@@ -50,6 +62,7 @@ impl Types {
         let id = ty.core;
         return while binders == 0u32 and self.seen.contains(ty);
         return error IirVerifyErr.MalformedTypeRef while depth >= 256usize or not pool.contains(id);
+
         let tag = pool.tag_of(id);
         let data = pool.data_of(id);
         when {
@@ -66,27 +79,33 @@ impl Types {
                 or tag == RawTermTag.RIGID_VALUE => return error IirVerifyErr.UnresolvedMetaOrEvidence,
             tag == RawTermTag.HOLE => {
                 return error IirVerifyErr.UnresolvedMetaOrEvidence while data / 65536u32 != 2u32;
+
                 let slot = data'bitvec[0..16].as(usize);
                 return error IirVerifyErr.DanglingRuntimeEnv while slot >= pool.env_len(ty.env);
             },
+
             tag == RawTermTag.RIGID_RUNTIME => return error IirVerifyErr.DanglingRuntimeEnv,
             tag == RawTermTag.BOUND or tag == RawTermTag.BOUND_LARGE => {
                 let (level, _, _) = pool.bound_parts(id);
                 return error IirVerifyErr.UnresolvedMetaOrEvidence while level >= binders;
             },
+
             data_is_term(tag) => {
                 let child = TermId.from_raw(data).ok_or(IirVerifyErr.MalformedTypeRef)!;
                 self.term(TypeRef.with_env(child, ty.env), depth + 1usize, binders)!;
             },
             else => {},
         }
+
         let nested = if tag == RawTermTag.FUNCTION { binders + 1u32 } else { binders }
         for j in 0usize..pool.extra_slice(id).len_usize() {
             continue while not pool.extra_is_term(id, j);
+
             let raw = pool.extra_word(id, j).ok_or(IirVerifyErr.MalformedTypeRef)!;
             let child = TermId.from_raw(raw).ok_or(IirVerifyErr.MalformedTypeRef)!;
             self.term(TypeRef.with_env(child, ty.env), depth + 1usize, nested)!;
         }
+
         if binders == 0u32 {
             let _ = self.seen.insert(ty);
         }
@@ -102,7 +121,11 @@ fn origin_required(op: RawIirOp) -> bool {
 
 fn check_origin(op: RawIirOp, span: ItemRelSpan) -> !IirVerifyErr void {
     return while not origin_required(op);
-    let valid = if span.is_expansion() { span.expansion_id().is_some() } else { span.rel_len > 0u32 and span.to_file_range(0u32).is_some() }
+    let valid = if span.is_expansion() {
+        span.expansion_id().is_some()
+    } else {
+        span.rel_len > 0u32 and span.to_file_range(0u32).is_some()
+    }
     return error IirVerifyErr.MissingDiagnosticSpan while not valid;
 }
 
@@ -114,17 +137,25 @@ fn pool_function(pool: *SemanticPool<>, core: TermId) -> !IirVerifyErr TermId {
             return error IirVerifyErr.ErrorEffectAbiMismatch while pool.extra_word(t, 1usize) != 4u32;
             return t;
         }
-        return error IirVerifyErr.ErrorEffectAbiMismatch while tag != RawTermTag.UNSAFE_FUNCTION and tag != RawTermTag.PURE_FUNCTION;
+        return error IirVerifyErr.ErrorEffectAbiMismatch while tag != RawTermTag.UNSAFE_FUNCTION
+            and tag != RawTermTag.PURE_FUNCTION;
         t = TermId.from_raw(pool.data_of(t)).ok_or(IirVerifyErr.MalformedTypeRef)!;
     }
     error IirVerifyErr.MalformedTypeRef
 }
 
 fn pool_formal(pool: *SemanticPool<>, f: TermId, i: usize) -> !IirVerifyErr TermId {
-    TermId.from_raw(pool.extra_word(f, i).ok_or(IirVerifyErr.MalformedTypeRef)!).ok_or(IirVerifyErr.MalformedTypeRef)
+    TermId
+        .from_raw(pool.extra_word(f, i).ok_or(IirVerifyErr.MalformedTypeRef)!)
+        .ok_or(IirVerifyErr.MalformedTypeRef)
 }
 
-fn pool_callbacks(pool: *SemanticPool<>, provider: TermId, acquire: TermId, release: TermId) -> !IirVerifyErr void {
+fn pool_callbacks(
+    pool: *SemanticPool<>,
+    provider: TermId,
+    acquire: TermId,
+    release: TermId,
+) -> !IirVerifyErr void {
     let a = pool_function(pool, acquire)!;
     let b = pool_function(pool, release)!;
     let bytes = pool_formal(pool, a, 0usize)!;
@@ -158,6 +189,7 @@ pub fn verify_iir_unit(
         env_params: unit.env_params.as_slice(),
         seen: HashSet<TypeRef>.new(),
     }
+
     types.check(TypeRef.with_env(unit.return_ty.*.term(), unit.return_env.*))!;
     let errors = unit.error_row.*.term();
     let effects = unit.effect_row.*.term();
@@ -168,54 +200,77 @@ pub fn verify_iir_unit(
     types.term(TypeRef.with_env(errors, unit.error_row_env.*), 0usize, 0u32)!;
     types.environment(unit.effect_row_env.*)!;
     types.term(TypeRef.with_env(effects, unit.effect_row_env.*), 0usize, 0u32)!;
+
     for i in 0usize..unit.locals.len() {
         types.check(unit.locals.get(i).unwrap())!;
     }
+
     for i in 0usize..unit.params.len() {
         let param = unit.params.get(i).unwrap();
         let formal = TypeRef.with_env(param.ty.term(), param.env);
         types.check(formal)!;
+
         if param.local is slot? do {
             return error IirVerifyErr.MalformedTypeRef while unit.locals.get(slot.index()) != formal;
         }
     }
+
     for i in 0usize..unit.env_params.len() {
         let param = unit.env_params.get(i).unwrap();
-        return error IirVerifyErr.DanglingRuntimeEnv while param.hole_index.as(usize) != i or param.local.index() >= unit.locals.len();
+        return error IirVerifyErr.DanglingRuntimeEnv while param.hole_index.as(usize) != i
+            or param.local.index() >= unit.locals.len();
         types.check(TypeRef.pure_core(param.ty))!;
     }
+
     for i in 0usize..unit.deliveries.len() {
         let valid = unit.deliveries.get(i).unwrap().source match {
             .from_env_param(slot) => slot.as(usize) < unit.env_params.len(),
             .from_local_addr(local) or .from_local_value(local) => local.as(usize) < unit.locals.len(),
             _ => true,
         }
+
         return error IirVerifyErr.DanglingRuntimeEnv while not valid;
     }
     for i in 0usize..unit.instance_drops.len() {
         let task = unit.instance_drops.get(i).unwrap();
         types.check(task.subject)!;
-        return error IirVerifyErr.UnresolvedMetaOrEvidence while task.type_args.end_usize() > unit.drop_types.len();
+        return error IirVerifyErr.UnresolvedMetaOrEvidence while task.type_args.end_usize()
+            > unit.drop_types.len();
         for j in task.type_args.start_usize()..task.type_args.end_usize() {
             let arg = unit.drop_types.get(j).unwrap();
             types.environment(arg.env)!;
             types.term(arg, 0usize, 0u32)!;
         }
     }
+
     for i in 0usize..unit.c_barriers.len() {
         let call = unit.c_barriers.get(i).unwrap();
         let op = unit.op_of(call);
-        return error IirVerifyErr.InvalidControlTarget while op != RawIirOp.CALL_DIRECT and op != RawIirOp.CALL_INDIRECT;
+        return error IirVerifyErr.InvalidControlTarget while op != RawIirOp.CALL_DIRECT
+            and op != RawIirOp.CALL_INDIRECT;
     }
+
+    check_instructions(unit, types)!;
+    check_callees(unit)
+}
+
+fn check_instructions(
+    unit: *IirUnit<.A = A, .allocator = alloc>,
+    cache: Types,
+) -> !IirVerifyErr void where A :- Allocator, quote alloc: lift *A {
+    var types = cache;
+    let pool = types.pool;
     for i in 0usize..unit.inst_count() {
         let id = IirInstId.new(i.as(u32)).unwrap();
         let op = unit.op_of(id).unwrap();
         let ty = unit.ty_of(id).unwrap().term();
         let env = unit.env_of(id).unwrap();
         types.check(TypeRef.with_env(ty, env))!;
+
         let view = IirInstView<.unit = unit, .A = A, .allocator = alloc> { id: id }
         if view matches .invalid {
             return error IirVerifyErr.ErrorEffectAbiMismatch while op.raw >= 67u8 and op.raw <= 73u8;
+
             return error IirVerifyErr.InvalidControlTarget;
         }
         if unit.operands(id) is packet? do {
@@ -224,187 +279,311 @@ pub fn verify_iir_unit(
                 return error IirVerifyErr.InvalidControlTarget while child.index() >= i;
             }
         }
+
         let tag = pool.tag_of(ty);
         view match {
             .local(slot) => {
                 return error IirVerifyErr.InvalidControlTarget while slot.index() >= unit.locals.len();
-                return error IirVerifyErr.MalformedTypeRef while unit.locals.get(slot.index()) != TypeRef.with_env(ty, env);
+                return error IirVerifyErr.MalformedTypeRef while unit.locals.get(slot.index())
+                    != TypeRef.with_env(ty, env);
             },
+
             .let_local(store)
             or .assign_local(store)
-            or .assign_place(store) => return error IirVerifyErr.InvalidControlTarget while store.target.index() >= unit.locals.len(),
+            or .assign_place(
+                store,
+            ) =>
+                return error IirVerifyErr.InvalidControlTarget while store.target.index()
+                    >= unit.locals.len(),
             .call_direct(_) or .call_indirect(_) => {
                 let site = view match {
                     .call_direct(call) => unit.direct_call(call),
                     .call_indirect(call) => unit.indirect_call(call),
                     _ => null,
                 }
+
                 let details = site.ok_or(IirVerifyErr.InvalidControlTarget)!;
-                let instance = details.instance;
-                types.environment(instance.runtime, .global = true)!;
-                var distinct = HashSet<luna_pool.RuntimeAtom>.new();
-                if details.deliveries.is_empty() {
-                    for j in 0usize..pool.env_len(instance.runtime) {
-                        let atom = pool.env_atom(instance.runtime, j).unwrap();
-                        continue while atom.kind == .global_singleton;
-                        let _ = distinct.insert(atom);
-                    }
-                }
-                for i in 0usize..instance.len() {
-                    let arg = instance.get(unit.extra_slice(), i).ok_or(IirVerifyErr.MalformedTypeRef)!;
-                    types.environment(arg.env)!;
-                    types.term(arg, 0usize, 0u32)!;
-                    for j in 0usize..pool.env_len(arg.env) {
-                        let _ = distinct.insert(pool.env_atom(arg.env, j).unwrap());
-                    }
-                }
-                return error IirVerifyErr.DanglingRuntimeEnv while details.deliveries.is_empty()
-                    and not distinct.is_empty()
-                    and distinct.len() != details.environments.len();
-                return error IirVerifyErr.DanglingRuntimeEnv while details.deliveries.end_usize() > unit.deliveries.len();
-                for j in details.bindings.start_usize()..details.bindings.end_usize() {
-                    let local = unit.extra.get(j).unwrap();
-                    return error IirVerifyErr.InvalidControlTarget while local != u32.MAX and local.as(usize) >= unit.locals.len();
-                }
-                var seen = HashSet<u32>.new();
-                for i in 0usize..details.arguments.len() {
-                    let entry = unit.argument(details, i).ok_or(IirVerifyErr.InvalidControlTarget)!;
-                    return error IirVerifyErr.InvalidControlTarget while seen.contains(entry.parameter);
-                    let _ = seen.insert(entry.parameter);
-                }
+                check_invocation(unit, details, types.ref)!;
             },
-            .closure(closure) => {
-                let words = closure.parameters;
-                return error IirVerifyErr.InvalidControlTarget while words.len < 2u32;
-                let base = words.start_usize();
-                let n = unit.extra.get(base).unwrap().as(usize);
-                let count = base + 1usize + n;
-                return error IirVerifyErr.InvalidControlTarget while count >= words.end_usize();
-                for j in base + 1usize..count {
-                    return error IirVerifyErr.InvalidControlTarget while unit.extra.get(j).unwrap().as(usize) >= unit.locals.len();
-                }
-                let total = unit.extra.get(count).unwrap().as(usize);
-                return error IirVerifyErr.InvalidControlTarget while count + 1usize + total * 4usize != words.end_usize();
-                for j in 0usize..total {
-                    let cap = unit.capture_slot(closure, j).ok_or(IirVerifyErr.InvalidControlTarget)!;
-                    return error IirVerifyErr.InvalidControlTarget while cap.local.index() >= unit.locals.len();
-                    types.check(cap.ty)!;
-                    if cap.initial is init? do {
-                        return error IirVerifyErr.MalformedTypeRef while unit.ty_of(init).unwrap().term() != cap.ty.core
-                            or unit.env_of(init) != cap.ty.env;
-                    }
-                }
-            },
-            .if_op(branch) => return error IirVerifyErr.InvalidControlTarget while unit.ty_of(branch.condition).unwrap().term() != TermId.TY_BOOL,
-            .match_op(dispatch) => return error IirVerifyErr.InvalidControlTarget while not unit.valid_switch(dispatch),
+
+            .closure(closure) => check_closure(unit, closure, types.ref)!,
+            .if_op(
+                branch,
+            ) =>
+                return error IirVerifyErr.InvalidControlTarget while unit
+                    .ty_of(branch.condition)
+                    .unwrap()
+                    .term()
+                    != TermId.TY_BOOL,
+            .match_op(
+                dispatch,
+            ) => return error IirVerifyErr.InvalidControlTarget while not unit.valid_switch(dispatch),
             .break_op(leave) => check_label(unit, leave.label, id)!,
             .continue_op(label) => check_label(unit, label, id)!,
             .lit_term(value) => types.term(TypeRef.with_env(value, env), 0usize, 0u32)!,
-            .error_wrap(transfer) => {
-                let source = pool.tag_of(unit.ty_of(transfer.source).unwrap().term());
-                return error IirVerifyErr.ErrorEffectAbiMismatch while source == RawTermTag.EFFECT_QUALIFIED or tag == RawTermTag.EFFECT_QUALIFIED;
-                let compatible = transfer.kind match {
-                    .error_check => source == RawTermTag.ERROR_QUALIFIED and ty == TermId.TY_BOOL and env.is_empty(),
-                    .error_payload => {
-                        let target = unit.ty_of(transfer.source).unwrap().term();
-                        source == RawTermTag.ERROR_QUALIFIED
-                            and pool.extra_word(target, 0usize) == ty.raw_u32()
-                            and unit.env_of(transfer.source) == env
-                    },
-                    .error_new => tag == RawTermTag.ERROR_QUALIFIED and transfer.conversion == 1u32,
-                    .error_coerce =>
-                        tag == RawTermTag.ERROR_QUALIFIED
-                            and ((transfer.conversion == 0u32
-                                and pool.extra_word(ty, 0usize) == unit.ty_of(transfer.source).unwrap().term().raw_u32())
-                                or (transfer.conversion == 2u32 and source == RawTermTag.ERROR_QUALIFIED)),
-                }
-                return error IirVerifyErr.ErrorEffectAbiMismatch while not compatible;
-            },
-            .error_elim(site) => {
-                let source = unit.ty_of(site.source).unwrap().term();
-                return error IirVerifyErr.ErrorEffectAbiMismatch while pool.tag_of(source) != RawTermTag.ERROR_QUALIFIED;
-                let check = IirInstView<.unit = unit, .A = A, .allocator = alloc> { id: site.checked }
-                let success = IirInstView<.unit = unit, .A = A, .allocator = alloc> { id: site.success }
-                let .error_wrap(a) = check else { return error IirVerifyErr.ErrorEffectAbiMismatch; }
-                let .error_wrap(b) = success else { return error IirVerifyErr.ErrorEffectAbiMismatch; }
-                return error IirVerifyErr.ErrorEffectAbiMismatch while a.source != site.source
-                    or b.source != site.source
-                    or a.kind != .error_check
-                    or b.kind != .error_payload;
-                return error IirVerifyErr.ErrorEffectAbiMismatch while site.propagates and unit.ty_of(site.success).unwrap().term() != ty;
-            },
-            .effect_request(req) => {
-                types.check(req.signature)!;
-                let signature = req.signature.core;
-                return error IirVerifyErr.ErrorEffectAbiMismatch while tag == RawTermTag.EFFECT_QUALIFIED
-                    or pool.tag_of(signature) != RawTermTag.FUNCTION
-                    or pool.extra_word(signature, 0usize) != ty.raw_u32()
-                    or (req.abi == .direct_passing and not req.arguments.is_empty());
-            },
-            .effect_run(handler) => {
-                if handler.stack_pool is scope? do {
-                    return error IirVerifyErr.ErrorEffectAbiMismatch while unit.op_of(scope.acquire) != RawIirOp.FN_REF
-                        or unit.op_of(scope.release) != RawIirOp.FN_REF
-                        or unit.ty_of(handler.computation).unwrap().term() != ty
-                        or unit.env_of(handler.computation).unwrap() != env;
-                    pool_callbacks(
-                        pool,
-                        unit.ty_of(scope.pool).unwrap().term(),
-                        unit.ty_of(scope.acquire).unwrap().term(),
-                        unit.ty_of(scope.release).unwrap().term(),
-                    )!;
-                }
-            },
-            .effect_handle(handler) => {
-                let first = handler.slots.start_usize();
-                let n = unit.extra.get(first).unwrap().as(usize);
-                let outer = unit.extra.get(first + 1usize).unwrap().as(usize);
-                return error IirVerifyErr.ErrorEffectAbiMismatch while n == 0usize and 2usize + outer * 2usize != handler.slots.len_usize();
-                for k in 0usize..n {
-                    let slot = unit.handler_slot(handler, k).ok_or(IirVerifyErr.ErrorEffectAbiMismatch)!;
-                    types.check(slot.signature)!;
-                    return error IirVerifyErr.ErrorEffectAbiMismatch while pool.tag_of(slot.signature.core) != RawTermTag.FUNCTION;
-                    for j in 0usize..slot.arms.len_usize() / 3usize {
-                        let arm = unit.handler_arm(handler, slot, j).ok_or(IirVerifyErr.InvalidControlTarget)!;
-                        if arm.guard is cond? do {
-                            return error IirVerifyErr.InvalidControlTarget while unit.ty_of(cond).unwrap().term() != TermId.TY_BOOL;
-                        }
-                    }
-                }
-            },
+            .error_wrap(transfer) => check_transfer(unit, transfer, ty, env, tag, pool)!,
+            .error_elim(site) => check_catch_site(unit, site, ty, id, pool)!,
+            .effect_request(req) => check_request(unit, req, types.ref, ty, tag)!,
+            .effect_run(handler) => check_computation(unit, handler, ty, env, pool)!,
+            .effect_handle(handler) => check_handler(unit, handler, types.ref)!,
             .drop_call(site) or .drop_trait_object(site) => {
-                return error IirVerifyErr.InvalidControlTarget while site.local.index() >= unit.locals.len();
-                return error IirVerifyErr.DanglingRuntimeEnv while site.deliveries.end_usize() > unit.deliveries.len();
+                return error IirVerifyErr.InvalidControlTarget while site.local.index()
+                    >= unit.locals.len();
+                return error IirVerifyErr.DanglingRuntimeEnv while site.deliveries.end_usize()
+                    > unit.deliveries.len();
             },
+
             .drop_call_ptr(temp) => {
                 return error IirVerifyErr.InvalidControlTarget while temp.value.index() >= id.index();
-                return error IirVerifyErr.DanglingRuntimeEnv while temp.deliveries.end_usize() > unit.deliveries.len();
+                return error IirVerifyErr.DanglingRuntimeEnv while temp.deliveries.end_usize()
+                    > unit.deliveries.len();
             },
-            .cleanup_scope(scope) => {
-                var live = 0usize;
-                for j in 0usize..scope.drops.len() {
-                    let drop = unit.input(scope.drops, j).unwrap();
-                    let action = IirInstView<.unit = unit, .A = A, .allocator = alloc> { id: drop }
-                    let on_unwind = action match {
-                        .drop_call(d) or .drop_trait_object(d) => d.unwind,
-                        .drop_call_ptr(d) => d.unwind,
-                        _ => return error IirVerifyErr.InvalidControlTarget,
-                    }
-                    continue while not on_unwind;
-                    return error IirVerifyErr.InvalidControlTarget while unit.input(scope.unwind, live) != drop;
-                    live += 1usize;
-                }
-                return error IirVerifyErr.InvalidControlTarget while live != scope.unwind.len();
-            },
+
+            .cleanup_scope(scope) => check_cleanup(unit, scope)!,
             _ => {},
         }
+
         check_origin(op, unit.span_of(id).ok_or(IirVerifyErr.MissingDiagnosticSpan)!)!;
     }
+}
+
+fn check_invocation(
+    unit: *IirUnit<.A = A, .allocator = alloc>,
+    details: invocation.Invocation,
+    types: *Types,
+) -> !IirVerifyErr void
+where
+    A :- Allocator,
+    quote alloc: lift *A,
+    requires separated(unit, types),
+{
+    let pool = types.pool.*;
+    let instance = details.instance;
+    types.environment(instance.runtime, .global = true)!;
+
+    var distinct = HashSet<luna_pool.RuntimeAtom>.new();
+    if details.deliveries.is_empty() {
+        for j in 0usize..pool.env_len(instance.runtime) {
+            let atom = pool.env_atom(instance.runtime, j).unwrap();
+            continue while atom.kind == .global_singleton;
+
+            let _ = distinct.insert(atom);
+        }
+    }
+
+    for i in 0usize..instance.len() {
+        let arg = instance.get(unit.extra_slice(), i).ok_or(IirVerifyErr.MalformedTypeRef)!;
+        types.environment(arg.env)!;
+        types.term(arg, 0usize, 0u32)!;
+
+        for j in 0usize..pool.env_len(arg.env) {
+            let _ = distinct.insert(pool.env_atom(arg.env, j).unwrap());
+        }
+    }
+
+    return error IirVerifyErr.DanglingRuntimeEnv while details.deliveries.is_empty()
+        and not distinct.is_empty()
+        and distinct.len() != details.environments.len();
+    return error IirVerifyErr.DanglingRuntimeEnv while details.deliveries.end_usize()
+        > unit.deliveries.len();
+    for j in details.bindings.start_usize()..details.bindings.end_usize() {
+        let local = unit.extra.get(j).unwrap();
+        return error IirVerifyErr.InvalidControlTarget while local != u32.MAX
+            and local.as(usize) >= unit.locals.len();
+    }
+
+    var seen = HashSet<u32>.new();
+    for i in 0usize..details.arguments.len() {
+        let entry = unit.argument(details, i).ok_or(IirVerifyErr.InvalidControlTarget)!;
+        return error IirVerifyErr.InvalidControlTarget while seen.contains(entry.parameter);
+
+        let _ = seen.insert(entry.parameter);
+    }
+}
+
+fn check_closure(
+    unit: *IirUnit<.A = A, .allocator = alloc>,
+    closure: payloads.Closure,
+    types: *Types,
+) -> !IirVerifyErr void
+where
+    A :- Allocator,
+    quote alloc: lift *A,
+    requires separated(unit, types),
+{
+    let words = closure.parameters;
+    return error IirVerifyErr.InvalidControlTarget while words.len < 2u32;
+    let base = words.start_usize();
+    let n = unit.extra.get(base).unwrap().as(usize);
+    let count = base + 1usize + n;
+    return error IirVerifyErr.InvalidControlTarget while count >= words.end_usize();
+    for j in base + 1usize..count {
+        return error IirVerifyErr.InvalidControlTarget while unit.extra.get(j).unwrap().as(usize)
+            >= unit.locals.len();
+    }
+    let total = unit.extra.get(count).unwrap().as(usize);
+    return error IirVerifyErr.InvalidControlTarget while count + 1usize + total * 4usize
+        != words.end_usize();
+    for j in 0usize..total {
+        let cap = unit.capture_slot(closure, j).ok_or(IirVerifyErr.InvalidControlTarget)!;
+        return error IirVerifyErr.InvalidControlTarget while cap.local.index() >= unit.locals.len();
+        types.check(cap.ty)!;
+        if cap.initial is init? do {
+            return error IirVerifyErr.MalformedTypeRef while unit.ty_of(init).unwrap().term() != cap.ty.core
+                or unit.env_of(init) != cap.ty.env;
+        }
+    }
+}
+
+fn check_transfer(
+    unit: *IirUnit<.A = A, .allocator = alloc>,
+    transfer: payloads.ErrorTransfer,
+    ty: TermId,
+    env: RuntimeEnvId,
+    tag: RawTermTag,
+    pool: *SemanticPool<>,
+) -> !IirVerifyErr void where A :- Allocator, quote alloc: lift *A {
+    let source = pool.tag_of(unit.ty_of(transfer.source).unwrap().term());
+    return error IirVerifyErr.ErrorEffectAbiMismatch while source == RawTermTag.EFFECT_QUALIFIED
+        or tag == RawTermTag.EFFECT_QUALIFIED;
+    let compatible = transfer.kind match {
+        .error_check => source == RawTermTag.ERROR_QUALIFIED and ty == TermId.TY_BOOL and env.is_empty(),
+        .error_payload => {
+            let target = unit.ty_of(transfer.source).unwrap().term();
+            source == RawTermTag.ERROR_QUALIFIED
+                and pool.extra_word(target, 0usize) == ty.raw_u32()
+                and unit.env_of(transfer.source) == env
+        },
+        .error_new => tag == RawTermTag.ERROR_QUALIFIED and transfer.conversion == 1u32,
+        .error_coerce =>
+            tag == RawTermTag.ERROR_QUALIFIED
+                and ((transfer.conversion == 0u32
+                    and pool.extra_word(ty, 0usize)
+                        == unit.ty_of(transfer.source).unwrap().term().raw_u32())
+                    or (transfer.conversion == 2u32 and source == RawTermTag.ERROR_QUALIFIED)),
+    }
+    return error IirVerifyErr.ErrorEffectAbiMismatch while not compatible;
+}
+
+fn check_catch_site(
+    unit: *IirUnit<.A = A, .allocator = alloc>,
+    site: payloads.Catch,
+    ty: TermId,
+    id: IirInstId,
+    pool: *SemanticPool<>,
+) -> !IirVerifyErr void where A :- Allocator, quote alloc: lift *A {
+    let source = unit.ty_of(site.source).unwrap().term();
+    return error IirVerifyErr.ErrorEffectAbiMismatch while pool.tag_of(source)
+        != RawTermTag.ERROR_QUALIFIED;
+    let check = IirInstView<.unit = unit, .A = A, .allocator = alloc> { id: site.checked }
+    let success = IirInstView<.unit = unit, .A = A, .allocator = alloc> { id: site.success }
+    let .error_wrap(a) = check else { return error IirVerifyErr.ErrorEffectAbiMismatch; }
+    let .error_wrap(b) = success else { return error IirVerifyErr.ErrorEffectAbiMismatch; }
+    return error IirVerifyErr.ErrorEffectAbiMismatch while a.source != site.source
+        or b.source != site.source
+        or a.kind != .error_check
+        or b.kind != .error_payload;
+    return error IirVerifyErr.ErrorEffectAbiMismatch while site.propagates
+        and unit.ty_of(site.success).unwrap().term() != ty;
+}
+
+fn check_request(
+    unit: *IirUnit<.A = A, .allocator = alloc>,
+    req: payloads.EffectRequest,
+    types: *Types,
+    ty: TermId,
+    tag: RawTermTag,
+) -> !IirVerifyErr void where A :- Allocator, quote alloc: lift *A {
+    let pool = types.pool.*;
+    types.check(req.signature)!;
+    let signature = req.signature.core;
+    return error IirVerifyErr.ErrorEffectAbiMismatch while tag == RawTermTag.EFFECT_QUALIFIED
+        or pool.tag_of(signature) != RawTermTag.FUNCTION
+        or pool.extra_word(signature, 0usize) != ty.raw_u32()
+        or (req.abi == .direct_passing and not req.arguments.is_empty());
+}
+
+fn check_computation(
+    unit: *IirUnit<.A = A, .allocator = alloc>,
+    handler: payloads.Handler,
+    ty: TermId,
+    env: RuntimeEnvId,
+    pool: *SemanticPool<>,
+) -> !IirVerifyErr void where A :- Allocator, quote alloc: lift *A {
+    if handler.stack_pool is scope? do {
+        return error IirVerifyErr.ErrorEffectAbiMismatch while unit.op_of(scope.acquire) != RawIirOp.FN_REF
+            or unit.op_of(scope.release) != RawIirOp.FN_REF
+            or unit.ty_of(handler.computation).unwrap().term() != ty
+            or unit.env_of(handler.computation).unwrap() != env;
+        pool_callbacks(
+            pool,
+            unit.ty_of(scope.pool).unwrap().term(),
+            unit.ty_of(scope.acquire).unwrap().term(),
+            unit.ty_of(scope.release).unwrap().term(),
+        )!;
+    }
+}
+
+fn check_handler(
+    unit: *IirUnit<.A = A, .allocator = alloc>,
+    handler: payloads.Handler,
+    types: *Types,
+) -> !IirVerifyErr void
+where
+    A :- Allocator,
+    quote alloc: lift *A,
+    requires separated(unit, types),
+{
+    let pool = types.pool.*;
+    let first = handler.slots.start_usize();
+    let n = unit.extra.get(first).unwrap().as(usize);
+    let outer = unit.extra.get(first + 1usize).unwrap().as(usize);
+    return error IirVerifyErr.ErrorEffectAbiMismatch while n == 0usize
+        and 2usize + outer * 2usize != handler.slots.len_usize();
+    for k in 0usize..n {
+        let slot = unit.handler_slot(handler, k).ok_or(IirVerifyErr.ErrorEffectAbiMismatch)!;
+        types.check(slot.signature)!;
+        return error IirVerifyErr.ErrorEffectAbiMismatch while pool.tag_of(slot.signature.core)
+            != RawTermTag.FUNCTION;
+        for j in 0usize..slot.arms.len_usize() / 3usize {
+            let arm = unit.handler_arm(handler, slot, j).ok_or(IirVerifyErr.InvalidControlTarget)!;
+            if arm.guard is cond? do {
+                return error IirVerifyErr.InvalidControlTarget while unit.ty_of(cond).unwrap().term()
+                    != TermId.TY_BOOL;
+            }
+        }
+    }
+}
+
+fn check_cleanup(
+    unit: *IirUnit<.A = A, .allocator = alloc>,
+    scope: payloads.Cleanup,
+) -> !IirVerifyErr void where A :- Allocator, quote alloc: lift *A {
+    var live = 0usize;
+    for j in 0usize..scope.drops.len() {
+        let drop = unit.input(scope.drops, j).unwrap();
+        let action = IirInstView<.unit = unit, .A = A, .allocator = alloc> { id: drop }
+        let on_unwind = action match {
+            .drop_call(d) or .drop_trait_object(d) => d.unwind,
+            .drop_call_ptr(d) => d.unwind,
+            _ => return error IirVerifyErr.InvalidControlTarget,
+        }
+        continue while not on_unwind;
+        return error IirVerifyErr.InvalidControlTarget while unit.input(scope.unwind, live) != drop;
+        live += 1usize;
+    }
+    return error IirVerifyErr.InvalidControlTarget while live != scope.unwind.len();
+}
+
+fn check_callees(
+    unit: *IirUnit<.A = A, .allocator = alloc>,
+) -> !IirVerifyErr void where A :- Allocator, quote alloc: lift *A {
     return error IirVerifyErr.InvalidControlTarget while unit.callee_sites.len() != unit.callees.len();
     var seen = HashSet<IirInstId>.new();
     for i in 0usize..unit.callees.len() {
         let id = unit.callee_sites.get(i).unwrap();
-        return error IirVerifyErr.InvalidControlTarget while id.index() >= unit.inst_count() or seen.contains(id);
+        return error IirVerifyErr.InvalidControlTarget while id.index() >= unit.inst_count()
+            or seen.contains(id);
         let _ = seen.insert(id);
         let view = IirInstView<.unit = unit, .A = A, .allocator = alloc> { id: id }
         let target: ?DeclId = view match {

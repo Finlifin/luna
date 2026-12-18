@@ -86,6 +86,7 @@ fn index_impls(fc: *Fcu<>, inputs: Slice<UnitInput>) -> !DriverErr void {
         -- Register all member ordinals before asking it to walk those chains.
         for i in 0usize..inputs.len() {
             let file = inputs[i].*;
+
             for j in 0usize..file.range.len_usize() {
                 continue while file.hir.owners_slice()[j].item_tag.* != .trait_def;
                 let _ = ensure_decl_sig(pt.ref, file, file.decl(j).unwrap())! {
@@ -96,11 +97,13 @@ fn index_impls(fc: *Fcu<>, inputs: Slice<UnitInput>) -> !DriverErr void {
                 }
             }
         }
+
         for i in 0usize..inputs.len() {
             let input = inputs[i].*;
             for j in 0usize..input.range.len_usize() {
                 let tag = input.hir.owners_slice()[j].item_tag.*;
                 continue while not (tag matches .impl_def or .impl_trait_def);
+
                 let _ = ensure_impl_bucket(pt.ref, input, builder.ref, pending.ref)! {
                     _ => {
                         failed = true;
@@ -123,13 +126,21 @@ fn index_impls(fc: *Fcu<>, inputs: Slice<UnitInput>) -> !DriverErr void {
         providers.validate_signatures(fc, inputs, pending.as_slice())! {
             _ => {
                 fc.impl_index.* = luna_fcu.FrozenImplIndex.new();
+
                 return error DriverErr.CompilationFailed;
             },
         }
     }
 }
 
-fn analyze(fc: *Fcu<>, inputs: Slice<UnitInput>, jobs: u16, fuel: u64, discard: bool, .revision: ?*revisions.Revision = null) -> !DriverErr void {
+fn analyze(
+    fc: *Fcu<>,
+    inputs: Slice<UnitInput>,
+    jobs: u16,
+    fuel: u64,
+    discard: bool,
+    .revision: ?*revisions.Revision = null,
+) -> !DriverErr void {
     let workers = (jobs == 0u16).select(1usize, jobs.as(usize));
     return error DriverErr.InvalidRequest while workers > 128usize;
     var threads = ThreadPool<Job>.new(workers)! {
@@ -141,6 +152,7 @@ fn analyze(fc: *Fcu<>, inputs: Slice<UnitInput>, jobs: u16, fuel: u64, discard: 
     -- Even when an index fails, visit independent declarations for their
     -- diagnostics. No partially built index or body is published.
     let refreshing = if revision is edit? do { edit.incremental.* } else { false }
+
     if refreshing {
         -- The revision barrier verified all impl and initializer inputs.
         signatures(fc, inputs, threads.ref)!;
@@ -153,25 +165,31 @@ fn analyze(fc: *Fcu<>, inputs: Slice<UnitInput>, jobs: u16, fuel: u64, discard: 
     -- A dirty file may also contain unchanged generator bodies. Demand
     -- them before submitting their consumers, reusing clean FCU slots.
     constants.initializers(fc, inputs, fuel)!;
+
     var pt = PerThread<fc>.new(0u8);
     var local = Vec<Pending>.new();
     var interfaces = Vec<Pending>.new();
     var invalid_contract = false;
+
     for i in 0usize..inputs.len() {
         continue while refreshing and not revision.unwrap().changed[i].*;
         let input = inputs[i].*;
+
         for j in 0usize..input.range.len_usize() {
             let owner = input.hir.owners_slice()[j].*;
-            continue while not (owner.item_tag matches .fn_def or .fn_decl or .test_def or .case_def or .predicate_def);
+            continue while not (owner.item_tag
+                matches .fn_def or .fn_decl or .test_def or .case_def or .predicate_def);
             let id = input.decl(j).unwrap();
             verification.register(pt.ref, input, id)! {
                 .CompilationFailed => {
                     invalid_contract = true;
                     continue;
                 },
+
                 err => return error err,
             }
             continue while owner.body.is_none() or owner.item_tag == .fn_decl;
+
             let job = Pending { source: i, module: input.hir.module.*.index(), decl: id }
             if luna_verify.boundary(fc, id) {
                 interfaces.push(job);
@@ -191,35 +209,52 @@ fn analyze(fc: *Fcu<>, inputs: Slice<UnitInput>, jobs: u16, fuel: u64, discard: 
                 do {
                     let left = a.module.*;
                     let right = b.module.*;
-                    if left == right { a.decl.*.raw_u32().cmp(b.decl.*.raw_u32().ref) } else { left.cmp(right.ref) }
+
+                    if left == right {
+                        a.decl.*.raw_u32().cmp(b.decl.*.raw_u32().ref)
+                    } else {
+                        left.cmp(right.ref)
+                    }
                 },
         );
     let locals = local.as_slice();
     let public_jobs = interfaces.as_slice();
     var start = 0usize;
+
     while start < local.len() {
         let module = local[start].module.*;
         var end = start + 1usize;
+
         while end < local.len() and local[end].module.* == module {
             end += 1usize;
         }
+
         let batch = locals.slice(start, end).unwrap();
         elaborate(fc, inputs, threads.ref, batch)!;
         verification.publish(pt.ref, inputs, batch, true, discard)!;
         start = end;
     }
+
     start = 0usize;
     while start < interfaces.len() {
         let end = (start + workers).min(interfaces.len());
         elaborate(fc, inputs, threads.ref, public_jobs.slice(start, end).unwrap())!;
+
         for i in start..end {
-            verification.publish(pt.ref, inputs, public_jobs.slice(i, i + 1usize).unwrap(), false, discard)!;
+            verification
+                .publish(pt.ref, inputs, public_jobs.slice(i, i + 1usize).unwrap(), false, discard)!;
         }
+
         start = end;
     }
 }
 
-fn elaborate(fc: *Fcu<>, inputs: Slice<UnitInput>, threads: *ThreadPool<Job>, batch: Slice<Pending>) -> !DriverErr void {
+fn elaborate(
+    fc: *Fcu<>,
+    inputs: Slice<UnitInput>,
+    threads: *ThreadPool<Job>,
+    batch: Slice<Pending>,
+) -> !DriverErr void {
     var group = TaskGroup<Job>.new();
     for i in 0usize..batch.len() {
         let item = batch[i].*;

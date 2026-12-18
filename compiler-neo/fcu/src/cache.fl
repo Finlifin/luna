@@ -57,6 +57,7 @@ where
         .InvalidRecord => {
             -- Never follow a digest from a reference that failed its seal.
             remove(index.as_str())!;
+
             return error FlimgErr.InvalidRecord;
         },
         e => return error e,
@@ -66,17 +67,20 @@ where
     -- Registering imports after local declarations is a caller error,
     -- independent of the integrity of this cache entry.
     return error FlimgErr.InvalidRecord while fc.decls.len() != 0usize;
+
     let path = flimg_path(dir, target);
     fc.mount_upstream_flimg(path.as_str(), target)! {
         .IoFailed => {
             return error FlimgErr.IoFailed while std.fs.path_exists(path.as_str());
             remove(index.as_str())!;
+
             return null;
         },
         .LaneExhausted => return error FlimgErr.LaneExhausted,
         .MissingImport => return error FlimgErr.MissingImport,
         e => {
             evict(dir, inputs, target)!;
+
             return error e;
         },
     }
@@ -145,7 +149,17 @@ test cache_requires_the_exact_input_key_and_checked_reference {
     let machine = luna_base.TargetSpec.host_x86_64_linux();
     var first = Fcu<>.new(machine);
     let id = first.ref.decls.add();
-    std.panic.assert(first.ref.decls.set_signature(id, luna_pool.TypeId.from_term(first.ref.pool, luna_pool.TermId.TY_U32).unwrap()));
+    std
+        .panic
+        .assert(
+            first
+                .ref
+                .decls
+                .set_signature(
+                    id,
+                    luna_pool.TypeId.from_term(first.ref.pool, luna_pool.TermId.TY_U32).unwrap(),
+                ),
+        );
     let input = Digest256.ZERO;
     let image = publish_cache_entry(first.ref, PackageId.new(0u16).unwrap(), dir.as_str(), input).unwrap();
     var hot = Fcu<>.new(machine);
@@ -157,7 +171,9 @@ test cache_requires_the_exact_input_key_and_checked_reference {
     bad[12usize].* = bad[12usize].*.wrapping_add(1u8);
     publish_image(path.as_str(), bad.ref).unwrap();
     var rejected = Fcu<>.new(machine);
-    std.panic.assert(mount_cache_entry(rejected.ref, dir.as_str(), input) matches error FlimgErr.InvalidRecord);
+    std
+        .panic
+        .assert(mount_cache_entry(rejected.ref, dir.as_str(), input) matches error FlimgErr.InvalidRecord);
     std.panic.assert_eq(rejected.mounted_image_count(), 0usize);
     std.panic.assert(not std.fs.path_exists(path.as_str()));
     std.fs.remove_file(flimg_path(dir.as_str(), image).as_str()).unwrap();

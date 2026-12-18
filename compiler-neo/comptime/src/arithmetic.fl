@@ -31,8 +31,13 @@ impl:arithmetic Vm {
         var key = 0u32;
         if v.as_term_id() is id? do {
             let tag = self.pool.*.tag_of(id);
-            return null while tag != luna_pool.RawTermTag.VAL_STR and tag != luna_pool.RawTermTag.VAL_SYMBOL;
-            kind = if tag == luna_pool.RawTermTag.VAL_STR { ArenaObjKind.STR.raw } else { ArenaObjKind.SYMBOL.raw }
+            return null while tag != luna_pool.RawTermTag.VAL_STR
+                and tag != luna_pool.RawTermTag.VAL_SYMBOL;
+            kind = if tag == luna_pool.RawTermTag.VAL_STR {
+                ArenaObjKind.STR.raw
+            } else {
+                ArenaObjKind.SYMBOL.raw
+            }
             key = self.pool.*.data_of(id);
         } else {
             return null while kind != ArenaObjKind.STR.raw and kind != ArenaObjKind.SYMBOL.raw;
@@ -45,6 +50,7 @@ impl:arithmetic Vm {
         if floating.kind(a) is k? do {
             return self.floating(k, op, a, b);
         }
+
         if
             wide.is_wide(a)
                 or wide.is_wide(b)
@@ -56,14 +62,17 @@ impl:arithmetic Vm {
         {
             return self.big_op(op, a, b, ty);
         }
+
         let x? = self.arena.int_value(a) else {
             if op == 81u8 or op == 82u8 or op == 87u8 or op == 117u8 or op == 69u8 or op == 70u8 {
                 let key = self.text_key(a)!;
                 let equal = if key.is_some() { key == self.text_key(b)! } else { a == b }
+
                 return ComptimeVal.from_bool(equal != (op == 70u8));
             }
             return error ComptimeErr.InvalidValue;
         }
+
         let y? = self.arena.int_value(b) else { return error ComptimeErr.InvalidValue; }
         return error ComptimeErr.DivideByZero while (op == 67u8 or op == 68u8) and y == 0i128;
         let n = op match {
@@ -81,6 +90,7 @@ impl:arithmetic Vm {
             74u8 or 86u8 => return ComptimeVal.from_bool(x >= y),
             _ => return error ComptimeErr.InvalidBody,
         }
+
         let result? = n else { return error ComptimeErr.IntegerOverflow; }
         self.integer(result, ty)
     }

@@ -41,7 +41,10 @@ pub enum GoalStep {
     aborted,
 }
 
-fn resume_goal_raw(cont: TypedContinuation<WakeOutcome, GoalStep>, wake: WakeOutcome) -> #await_fact GoalStep {
+fn resume_goal_raw(
+    cont: TypedContinuation<WakeOutcome, GoalStep>,
+    wake: WakeOutcome,
+) -> #await_fact GoalStep {
     var input = wake;
     var output = unsafe { MaybeUninit<GoalStep>.uninit() }
     let raw = cont.into_linear_raw();
@@ -65,12 +68,21 @@ where
             key,
             observed_gen,
             k,
-        ) => GoalStep.parked { key: key, observed_gen: observed_gen, cont: unsafe { TypedContinuation<WakeOutcome, GoalStep>.from_raw(k) } },
+        ) =>
+            GoalStep.parked {
+                key: key,
+                observed_gen: observed_gen,
+                cont: unsafe { TypedContinuation<WakeOutcome, GoalStep>.from_raw(k) },
+            },
     })
         .use(pool)
 }
 
-pub fn resume_goal_step(pool: *P, cont: TypedContinuation<WakeOutcome, GoalStep>, wake: WakeOutcome) -> &pool &cont GoalStep
+pub fn resume_goal_step(
+    pool: *P,
+    cont: TypedContinuation<WakeOutcome, GoalStep>,
+    wake: WakeOutcome,
+) -> &pool &cont GoalStep
 where
     P: Type,
     requires P :- StackPool,
@@ -80,7 +92,12 @@ where
             key,
             observed_gen,
             k,
-        ) => GoalStep.parked { key: key, observed_gen: observed_gen, cont: unsafe { TypedContinuation<WakeOutcome, GoalStep>.from_raw(k) } },
+        ) =>
+            GoalStep.parked {
+                key: key,
+                observed_gen: observed_gen,
+                cont: unsafe { TypedContinuation<WakeOutcome, GoalStep>.from_raw(k) },
+            },
     })
         .use(pool)
 }
@@ -226,7 +243,10 @@ impl LocalScheduler {
     }
 
     pub spec fn state_view(*self) -> MemoryView {
-        union_view(self.answers.buffer(), union_view(self.waiters.buffer(), union_view(self.pools.buffer(), self.publications.buffer())))
+        union_view(
+            self.answers.buffer(),
+            union_view(self.waiters.buffer(), union_view(self.pools.buffer(), self.publications.buffer())),
+        )
     }
 
     pub fn submit(*self, entry: %c fn() -> #await_fact GoalStep) -> !ScheduleErr void
@@ -262,16 +282,32 @@ impl LocalScheduler {
 
     pub fn publish(*self, key: WaitKey) -> !ScheduleErr void
     where
-        outcomes modify(self) and kill(self.state_view(), .heap) and read(.heap, .external) and write(.heap, .external) and system() =
+        outcomes
+            modify(self)
+                and kill(self.state_view(), .heap)
+                and read(.heap, .external)
+                and write(.heap, .external)
+                and system() =
         self.notify(key, false);
+
     pub fn producer_failed(*self, key: WaitKey) -> !ScheduleErr void
     where
-        outcomes modify(self) and kill(self.state_view(), .heap) and read(.heap, .external) and write(.heap, .external) and system() =
+        outcomes
+            modify(self)
+                and kill(self.state_view(), .heap)
+                and read(.heap, .external)
+                and write(.heap, .external)
+                and system() =
         self.notify(key, true);
 
     pub fn drain(*self) -> !ScheduleErr void
     where
-        outcomes modify(self) and kill(self.state_view(), .heap) and read(.heap, .external) and write(.heap, .external) and system(),
+        outcomes
+            modify(self)
+                and kill(self.state_view(), .heap)
+                and read(.heap, .external)
+                and write(.heap, .external)
+                and system(),
     {
         self.progress()! {
             err => {
@@ -287,7 +323,12 @@ impl LocalScheduler {
 
     pub fn cancel(*self) -> void
     where
-        outcomes modify(self) and kill(self.state_view(), .heap) and read(.heap, .external) and write(.heap, .external) and system(),
+        outcomes
+            modify(self)
+                and kill(self.state_view(), .heap)
+                and read(.heap, .external)
+                and write(.heap, .external)
+                and system(),
     {
         self.waiters.truncate(self.floor.*);
     }

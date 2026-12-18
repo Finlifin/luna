@@ -17,30 +17,37 @@ fn member_for(fc: *Fcu<>, implementation: DeclId, iface: DeclId, member: DeclId)
     let owner = fc.metadata(implementation)! {
         _ => return error VerifyErr.CfgMalformed,
     }
+
     var belongs = false;
     for j in 0usize..owner.associated.len_usize() {
         let current = fc.associated(implementation, j)! {
             _ => return error VerifyErr.CfgMalformed,
         }
+
         if current == member {
             belongs = true;
             break;
         }
     }
+
     return null while not belongs;
     let target = fc.metadata(member)! {
         _ => return error VerifyErr.CfgMalformed,
     }
+
     let declaration = fc.metadata(iface)! {
         _ => return error VerifyErr.CfgMalformed,
     }
+
     for i in 0usize..declaration.associated.len_usize() {
         let id = fc.associated(iface, i)! {
             _ => return error VerifyErr.CfgMalformed,
         }
+
         let required = fc.metadata(id)! {
             _ => return error VerifyErr.CfgMalformed,
         }
+
         return id while target.name == required.name;
     }
     null
@@ -88,9 +95,12 @@ fn check_bounds(resources: *ResourceGraph, contract: *Draft, root: ExprId) -> !V
     for i in 0usize..resources.obligations.len() {
         let obligation = resources.obligations.get(i).unwrap();
         continue while obligation.action != .separated;
+
         let reverse = Fact { action: .separated, place: obligation.target, target: obligation.place }
-        return error VerifyErr.TraitContract(root) while not obligation.permits(required) and not reverse.permits(required);
+        return error VerifyErr
+            .TraitContract(root) while not obligation.permits(required) and not reverse.permits(required);
     }
+
     for i in 0usize..resources.facts.len() {
         let access = resources.facts.get(i).unwrap();
         if access.action == .returned {
@@ -99,7 +109,9 @@ fn check_bounds(resources: *ResourceGraph, contract: *Draft, root: ExprId) -> !V
             -- The signature default permits a read or mutation of the
             -- borrowed input. Retaining its address needs an explicit edge.
             continue while contract.default_bound.*
-                and not (access.action == .connect and (access.place.root matches .param or .env_param) and access.place.indirect == 0u32);
+                and not (access.action == .connect
+                    and (access.place.root matches .param or .env_param)
+                    and access.place.indirect == 0u32);
         }
         return error VerifyErr.TraitContract(root) while not access.permits(required);
     }
@@ -123,7 +135,12 @@ test trait_method_cannot_strengthen_separation_or_add_writes {
     std.panic.assert(fc.decls.set_associated(implementation, methods.as_slice()));
     std.panic.assert(fc.decls.set_associated(iface, requirements.as_slice()));
     var builder = ImplIndexBuilder.new();
-    let impl_entry = ImplEntry { impl_decl: implementation, trait_decl: iface, subject: TermId.TY_U8, phase: .runtime }
+    let impl_entry = ImplEntry {
+        impl_decl: implementation,
+        trait_decl: iface,
+        subject: TermId.TY_U8,
+        phase: .runtime,
+    }
     std.panic.assert(builder.add_for(fc.pool, impl_entry));
     fc.impl_index.* = builder.freeze();
     let p = Place { root: .param, ordinal: 0u32 }

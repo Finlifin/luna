@@ -110,6 +110,7 @@ impl PoolTypeIdWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
         h.write_str("luna.abi.term.v4");
         h.write_u32(tag.raw.as(u32));
         h.write_u32(info.len);
+
         if info.len == 0u32 {
             when {
                 data_is_term(tag) => feed(h.ref, self.child(d)!),
@@ -119,6 +120,7 @@ impl PoolTypeIdWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
                 else => h.write_u32(d),
             }
         }
+
         for i in 0usize..info.len.as(usize) {
             let word = p.extra_word(id, i).unwrap();
             p.word_role(id, info, i) match {
@@ -149,11 +151,14 @@ impl PoolTypeIdWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
         let p = self.pool.*;
         var todo = Vec<Visit, .A = A, .allocator = alloc>.new();
         todo.try_push(Visit { id: ty.core })!;
+
         while todo.pop() is visit? do {
             let id = visit.id;
             continue while self.cache.get(id).is_some();
+
             let r = p.lookup(id).ok_or(TypeIdErr.IncompleteType)!;
-            return error TypeIdErr.NonGlobalRuntimeOrigin while r.tag == RawTermTag.HOLE or r.tag == RawTermTag.RIGID_RUNTIME;
+            return error TypeIdErr.NonGlobalRuntimeOrigin while r.tag == RawTermTag.HOLE
+                or r.tag == RawTermTag.RIGID_RUNTIME;
             return error TypeIdErr.IncompleteType while r.tag == RawTermTag.VAL_STORE_HANDLE
                 or r.tag == RawTermTag.RIGID_TYPE
                 or r.tag == RawTermTag.RIGID_VALUE;
@@ -162,11 +167,13 @@ impl PoolTypeIdWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
                 let _ = self.cache.try_insert(id, value)!;
                 continue;
             }
+
             todo.try_push(Visit { id: id, exiting: true })!;
             if data_is_term(r.tag) {
                 let inner = TermId.from_raw(r.data).ok_or(TypeIdErr.IncompleteType)!;
                 todo.try_push(Visit { id: inner })!;
             }
+
             for i in 0usize..r.len.as(usize) {
                 continue while not p.extra_is_term(id, i);
                 let inner = TermId.from_raw(p.extra_word(id, i).unwrap()).ok_or(TypeIdErr.IncompleteType)!;
@@ -192,7 +199,12 @@ impl PoolTypeIdWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
 impl TypeIdWorld for PoolTypeIdWorld<> {
     fn abi_type_id(*self, ty: TypeRef) -> !TypeIdErr Digest128
     where
-        outcomes modify(self) and read(.heap, .external) and write(.heap, .external) and kill(self.cache.buffer(), .heap, .external) and system(),
+        outcomes
+            modify(self)
+                and read(.heap, .external)
+                and write(.heap, .external)
+                and kill(self.cache.buffer(), .heap, .external)
+                and system(),
     {
         deliver_domain_alloc<DefaultAllocator.default>(TypeIdErr, self.try_abi_type_id(ty))
     }

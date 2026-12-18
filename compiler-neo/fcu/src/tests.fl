@@ -85,13 +85,29 @@ fn publish_declarations(dir: str) -> !FlimgErr void {
         let name = original.ref.strings.intern("Payload")! {
             _ => return error FlimgErr.InvalidRecord,
         }
+
         let owner = original.ref.decls.add(.name = name, .exported = true);
         let item = original.ref.decls.add();
-        std.panic.assert(original.ref.decls.set_signature(owner, luna_pool.TypeId.from_term(original.ref.pool, sig).unwrap()));
+        std
+            .panic
+            .assert(
+                original
+                    .ref
+                    .decls
+                    .set_signature(owner, luna_pool.TypeId.from_term(original.ref.pool, sig).unwrap()),
+            );
         std.panic.assert(original.ref.decls.set_fields(owner, fields.as_slice()));
+
         let items = [item];
         std.panic.assert(original.ref.decls.set_associated(owner, items.as_slice()));
-        let layout = TypeLayout { size: 8u64, align: 4u32, niche: .none, fields: ExtraSlice.new(0u32, 2u32).unwrap(), is_zst: false }
+        let layout = TypeLayout {
+            size: 8u64,
+            align: 4u32,
+            niche: .none,
+            fields: ExtraSlice.new(0u32, 2u32).unwrap(),
+            is_zst: false,
+        }
+
         std.panic.assert(original.ref.decls.set_layout(owner, layout, offsets.as_slice()));
         let mut_ref = original.ref;
         var pt = PerThread<mut_ref>.new(0u8);
@@ -108,25 +124,35 @@ fn publish_declarations(dir: str) -> !FlimgErr void {
                 .unwrap();
         original.export_flimg(PackageId.new(0u16).unwrap(), dir)!
     }
+
     let path = flimg_path(dir, key);
     var current = Fcu<>.new(target);
-    std.panic.assert(current.mount_upstream_flimg(path.as_str(), Digest256.blake3_str("other")) matches error FlimgErr.PackageMerkleMismatch);
+    std
+        .panic
+        .assert(
+            current.mount_upstream_flimg(path.as_str(), Digest256.blake3_str("other"))
+                matches error FlimgErr.PackageMerkleMismatch,
+        );
     std.panic.assert_eq(current.mounted_image_count(), 0usize);
     current.mount_upstream_flimg(path.as_str(), key)!;
     current.mount_upstream_flimg(path.as_str(), key)!;
     std.panic.assert_eq(current.mounted_image_count(), 1usize);
+
     let img = current.image(128u8).unwrap();
     let owner? = img.lookup_export(0u32, "Payload")! else { return error FlimgErr.InvalidHandle; }
     let child = current.associated(owner, 0usize)!;
     std.panic.assert_eq(child, DeclId.new(1u32).unwrap());
+
     let core = current.signature(owner)!;
     std.panic.assert_eq(core.unwrap().term(), sig);
     std.panic.assert_eq(current.field_count(owner), 2usize);
     std.panic.assert_eq(current.field_type(owner, 1usize), sig);
+
     let layout? = current.layout(owner)! else { return error FlimgErr.InvalidRecord; }
     std.panic.assert_eq(layout.size, 8u64);
     let offset = img.layout_offset(0u32, 1usize)!;
     std.panic.assert_eq(offset, 4u64);
+
     let range? = img.dependency_range(caller)! else { return error FlimgErr.InvalidRecord; }
     std.panic.assert_eq(range.len, 1u32);
     let dep = img.dependency(range.start_usize())!;
@@ -161,7 +187,12 @@ use std.mem.ArenaAllocator;
 test bucket_partitions_and_freeze_order {
     var index = ImplIndexBuilder.new();
     let id = DeclId.new(1u32).unwrap();
-    var e = ImplEntry { impl_decl: DeclId.new(2u32).unwrap(), trait_decl: id, subject: TermId.TY_U8, phase: .runtime }
+    var e = ImplEntry {
+        impl_decl: DeclId.new(2u32).unwrap(),
+        trait_decl: id,
+        subject: TermId.TY_U8,
+        phase: .runtime,
+    }
     std.panic.assert(index.add(BLANKET, e));
     for i in 3u32..6u32 {
         e.impl_decl = DeclId.new(i).unwrap();
@@ -194,7 +225,17 @@ test arena_backed_mounted_pool {
     let digest = do {
         var producer = Fcu<.A = ArenaAllocator<>, .allocator = arena.ref>.new(target).unwrap();
         let decl = producer.ref.decls.add();
-        std.panic.assert(producer.ref.decls.set_signature(decl, luna_pool.TypeId.from_term(producer.ref.pool, TermId.TY_BOOL).unwrap()));
+        std
+            .panic
+            .assert(
+                producer
+                    .ref
+                    .decls
+                    .set_signature(
+                        decl,
+                        luna_pool.TypeId.from_term(producer.ref.pool, TermId.TY_BOOL).unwrap(),
+                    ),
+            );
         producer.export_flimg(PackageId.new(1u16).unwrap(), path.as_str()).unwrap()
     }
     var consumer = Fcu<.A = ArenaAllocator<>, .allocator = arena.ref>.new(target).unwrap();

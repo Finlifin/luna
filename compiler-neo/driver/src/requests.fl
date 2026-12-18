@@ -161,7 +161,10 @@ where
     pub payload: String<.A = A, .allocator = allocator>,
     pub sources: SourceMap<>,
     pub diagnostics: Vec<CompilerDiag<>, .A = A, .allocator = allocator>,
-    pub artifacts: Vec<ProjectionArtifact, .A = A, .allocator = allocator> = Vec<ProjectionArtifact, .A = A, .allocator = allocator>.new(),
+    pub artifacts: Vec<
+        ProjectionArtifact,
+        .A = A,
+        .allocator = allocator> = Vec<ProjectionArtifact, .A = A, .allocator = allocator>.new(),
 }
 
 -- Borrow CLI strings for the duration of one request. SessionOptions

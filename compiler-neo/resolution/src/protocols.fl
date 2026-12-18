@@ -78,6 +78,7 @@ where
     let empty = Vec<TypeRef>.new();
     let inputs = args.unwrap_or(empty.as_slice());
     var stable = false;
+
     if overlay.lookup(.stable(proto)) is marker? do {
         let status = select_trait_impl(pt, scrutinee, marker, inputs, phase, overlay, inf, ptc);
         status match {
@@ -86,7 +87,20 @@ where
             _ => return .rejected(status),
         }
     }
-    let hit = select_trait_impl(pt, scrutinee, iface, inputs, phase, overlay, inf, ptc, .builder = builder, .delivery = delivery);
+
+    let hit =
+        select_trait_impl(
+            pt,
+            scrutinee,
+            iface,
+            inputs,
+            phase,
+            overlay,
+            inf,
+            ptc,
+            .builder = builder,
+            .delivery = delivery,
+        );
     let .selected(w) = hit else { return .rejected(hit); }
     PatternOutcome.resolved(PatternViewWitness { witness: w, is_stable: stable })
 }
@@ -112,7 +126,19 @@ where
     PA :- Allocator,
     quote pa: lift *PA,
 {
-    let result = observe_pattern_view(pt, scrutinee, proto, phase, overlay, inf, ptc, .args = args, .builder = builder, .delivery = delivery);
+    let result =
+        observe_pattern_view(
+            pt,
+            scrutinee,
+            proto,
+            phase,
+            overlay,
+            inf,
+            ptc,
+            .args = args,
+            .builder = builder,
+            .delivery = delivery,
+        );
     let .resolved(w) = result else { return null; }
     w
 }
@@ -140,5 +166,16 @@ where
 {
     let iface? = overlay.lookup(.capability(cap)) else { return .no_matching_impl; }
     let empty = Vec<TypeRef>.new();
-    select_trait_impl(pt, subject, iface, args.unwrap_or(empty.as_slice()), phase, overlay, inf, ptc, .builder = builder, .delivery = delivery)
+    select_trait_impl(
+        pt,
+        subject,
+        iface,
+        args.unwrap_or(empty.as_slice()),
+        phase,
+        overlay,
+        inf,
+        ptc,
+        .builder = builder,
+        .delivery = delivery,
+    )
 }

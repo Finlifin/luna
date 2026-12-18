@@ -34,7 +34,14 @@ impl Tokens {
         for i in 0usize..tokens.len() {
             let id = TokenId.new(i.as(u32)).ok_or(DriverErr.ManifestError)!;
             let span = tokens.span(id).ok_or(DriverErr.ManifestError)!;
-            words.push(Word { start: span.start_offset(), end: span.end_offset(), kind: tokens.kind(id).unwrap() });
+            words
+                .push(
+                    Word {
+                        start: span.start_offset(),
+                        end: span.end_offset(),
+                        kind: tokens.kind(id).unwrap(),
+                    },
+                );
         }
         Self { text: src, words: words }
     }

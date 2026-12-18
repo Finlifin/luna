@@ -82,7 +82,8 @@ impl ComptimeSlots<.A = A, .allocator = alloc> where A :- Allocator, quote alloc
 
     pub fn release(*self, token: ComptimeVal) -> !ComptimeErr void {
         let i? = token.as_slot_ref() else { return error ComptimeErr.InvalidValue; }
-        return error ComptimeErr.BorrowConflict while i.as(usize) >= self.cells.len() or not self.cells[i.as(usize)].locked.*;
+        return error ComptimeErr.BorrowConflict while i.as(usize) >= self.cells.len()
+            or not self.cells[i.as(usize)].locked.*;
         self.cells[i.as(usize)].locked.* = false;
         self.cells[i.as(usize)].fixed.* = false;
     }

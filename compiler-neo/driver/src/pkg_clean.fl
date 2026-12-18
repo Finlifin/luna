@@ -35,20 +35,24 @@ impl Count {
             .Os(2i64) => return,
             _ => return error DriverErr.IoFailed,
         }
+
         return error DriverErr.InvalidRequest while not meta.is_dir() or meta.is_symlink();
         let listing = std.fs.read_dir(dir)! {
             _ => return error DriverErr.IoFailed,
         }
+
         for i in 0usize..listing.len() {
             let name = listing[i].file_name();
             let tree = depth > 0usize or partition(name);
             continue while not tree and not artifact(name);
+
             let location = join_paths(dir, name);
             let path = location.as_str();
             let info = std.fs.symlink_metadata(path)! {
                 .Os(2i64) => continue,
                 _ => return error DriverErr.IoFailed,
             }
+
             if info.is_dir() {
                 continue while not tree;
                 self.visit(path, depth + 1usize)!;
@@ -60,6 +64,7 @@ impl Count {
                 std.fs.remove_file(path)! {
                     _ => return error DriverErr.IoFailed,
                 }
+
                 self.files.* += 1u64;
                 if info.is_file() {
                     self.bytes.* += info.len();

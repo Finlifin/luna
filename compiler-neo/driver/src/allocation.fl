@@ -42,21 +42,25 @@ fn bound_policy(fc: *Fcu<>, pkg: PackageId, files: Slice<UnitInput>) -> ?Allocat
     for i in 0usize..files.len() {
         let input = files[i].*;
         continue while input.hir.pkg.* != pkg;
+
         let path = fc.strings.get(input.module_name?)?;
         continue while path != "std.mem.allocator";
         var policy: ?DeclId = null;
         var allocator: ?DeclId = null;
         var failure: ?DeclId = null;
+
         for j in 0usize..input.range.len_usize() {
             let owner = input.hir.owners_slice()[j].*;
             continue while owner.lexical_parent.is_some();
             fc.strings.get(owner.name).unwrap_or("") match {
-                "DecideAllocErr" if owner.item_tag == .fn_def and owner.modifiers.is_comptime => policy = input.decl(j),
+                "DecideAllocErr"
+                    if owner.item_tag == .fn_def and owner.modifiers.is_comptime => policy = input.decl(j),
                 "DefaultAllocator" if owner.item_tag == .typealias_def => allocator = input.decl(j),
                 "AllocErr" if owner.item_tag == .enum_def => failure = input.decl(j),
                 _ => {},
             }
         }
+
         return AllocationContract {
             decider: policy?,
             default_allocator: singleton(fc, input, allocator?)?,

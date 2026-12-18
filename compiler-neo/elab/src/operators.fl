@@ -18,7 +18,12 @@ fn operation(fc: *Fcu<>, symbol: str, t: TermId) -> !ElabErr RawOp {
         "/" or "/=" if numeric => if fp { RawOp.FLOAT_DIV } else { RawOp.INT_DIV_TRUNC },
         "%" or "%=" if numeric => if fp { RawOp.FLOAT_REM } else { RawOp.INT_REM_TRUNC },
         "==" or "!=" if integral => if symbol == "==" { RawOp.INT_EQ } else { RawOp.INT_NE },
-        "==" or "!=" if fp or t == TermId.TY_BOOL or t == TermId.TY_CHAR or t == TermId.TY_STR or t == TermId.TY_SYMBOL => RawOp.SCALAR_EQ,
+        "==" or "!="
+            if fp
+                or t == TermId.TY_BOOL
+                or t == TermId.TY_CHAR
+                or t == TermId.TY_STR
+                or t == TermId.TY_SYMBOL => RawOp.SCALAR_EQ,
         "==" or "!=" if t == TermId.TY_TYPE => RawOp.TYPE_EQUAL,
         "<" if numeric or t == TermId.TY_CHAR => if integral { RawOp.INT_LT } else { RawOp.SCALAR_LT },
         ">" if numeric or t == TermId.TY_CHAR => if integral { RawOp.INT_GT } else { RawOp.SCALAR_GT },
@@ -52,7 +57,11 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         var arms = Vec<MatchArm>.new();
         for i in 0u32..domain.tag_count {
             self.unit.*.budgets.spend(1u64)!;
-            let tag = self.unit.*.body.variant_pattern(domain.decl, i, Slice<PatId>.empty(), .span = n.span)! {
+            let tag = self
+                .unit
+                .*
+                .body
+                .variant_pattern(domain.decl, i, Slice<PatId>.empty(), .span = n.span)! {
                 _ => return error ElabErr.InvalidPattern,
             }
             let ordinal = self.emit(n, RawOp.LIT_U64, i.as(u64), out);
@@ -90,14 +99,17 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         if self.bit_vector(t) and (symbol matches "++" or "and" or "or" or "==" or "!=") {
             return self.bit_binary(n, a, b, symbol);
         }
+
         if (symbol matches "==" or "!=") and t == self.value_type(b) {
             if self.compare_tags(n, a, b, symbol == "==")! is result? do {
                 return result;
             }
         }
+
         let primitive = operation(fc, symbol, t.core);
         if t != self.value_type(b) or primitive matches error _ {
             let protocol = expr_overloads.binary_operation(symbol).ok_or(ElabErr.TypeMismatch)!;
+
             return self.protocol_operator(n, protocol, a, b);
         }
         let op = primitive!;
@@ -105,6 +117,7 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
             "==" or "!=" or ">" or "<" or "<=" or ">=" => ty(TermId.TY_BOOL),
             _ => t,
         }
+
         let e = self.emit(n, op, pack2(a.raw_u32(), b.raw_u32()), out);
         if symbol == "!=" and op != RawOp.INT_NE {
             return self.emit(n, RawOp.NOT, e.raw_u32().as(u64), out);
@@ -141,15 +154,18 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         if tag == .binary {
             let b = self.child(n, 1usize)!;
             let sign = fc.strings.get(n.token.unwrap_or(SymId.EMPTY)).unwrap_or("");
+
             if sign matches "==" or "!=" {
                 return self.compare_null(n, b, sign == "==") while self.kind(a) == .null_val;
                 return self.compare_null(n, a, sign == "==") while self.kind(b) == .null_val;
             }
+
             let context: ?TypeRef = sign match {
                 ">" or "<" or "<=" or ">=" or "==" or "!=" => null,
                 "++" => null,
                 _ => self.operand_type(want),
             }
+
             let infer_left = self.contextual_literal(a);
             let infer_right = self.contextual_literal(b);
             if infer_left and not infer_right {
@@ -157,58 +173,90 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
                 let t = self.value_type(right);
                 let numeric = int_info(fc, t.core).is_some() or is_float(t.core) or self.bit_vector(t);
                 let left = self.check(a, if numeric { t } else { null })!;
+
                 return self.apply_binary(n, left, right);
             }
             let left = self.check(a, if infer_left { context } else { null })!;
             let t = self.value_type(left);
             let hint: ?TypeRef = when {
                 self.kind(b) matches .null_val or .symbol => t,
-                infer_right and (self.bit_vector(t) or int_info(fc, t.core).is_some() or is_float(t.core)) => t,
+                infer_right
+                    and (self.bit_vector(t) or int_info(fc, t.core).is_some() or is_float(t.core)) => t,
                 else => null,
             }
+
             let right = self.check(b, hint)!;
             return self.apply_binary(n, left, right);
         }
+
         if tag == .cast_expr {
             let value = self.check(a, null)!;
             let t = self.type_at(self.child(n, 1usize)!)!;
             let src = self.value_type(value).core;
+
             if self.bit_vector(self.value_type(value)) {
                 return self.convert_bits(n, value, t);
             }
-            let allow_from = int_info(fc, src).is_some() or is_float(src) or src == TermId.TY_CHAR or src == TermId.TY_BOOL;
+
+            let allow_from =
+                int_info(fc, src).is_some()
+                    or is_float(src)
+                    or src == TermId.TY_CHAR
+                    or src == TermId.TY_BOOL;
             let allow_to = int_info(fc, t).is_some() or is_float(t) or t == TermId.TY_CHAR;
             return value while src == t;
+
             if not allow_from or not allow_to {
                 let source = self.value_type(value);
                 let dest = TypeRef.with_env(t, source.env);
-                return error ElabErr.TypeMismatch while self.representation(source)! != dest and self.representation(dest)! != source;
+                return error ElabErr.TypeMismatch while self.representation(source)! != dest
+                    and self.representation(dest)! != source;
                 return self.emit(n, RawOp.UNARY_CONV, pack_sub(6u8, value.raw_u32()), dest);
             }
+
             return self.emit(n, RawOp.UNARY_CONV, pack_sub(6u8, value.raw_u32()), ty(t));
         }
         if tag == .refer or tag == .deref {
             let value = self.check(a, null)!;
             let source = self.value_type(value);
+
             if tag == .refer {
                 return self.emit(n, RawOp.ADDRESS_OF, value.raw_u32().as(u64), self.pointer_to(source));
             }
+
             let child = self.pointee(source).ok_or(ElabErr.TypeMismatch)!;
             return self.emit(n, RawOp.READ_PTR, value.raw_u32().as(u64), child);
         }
+
         let negative = fc.strings.get(n.token.unwrap_or(SymId.EMPTY)) == "-";
         if negative and (self.kind(a) == .lit or self.kind(a) == .lit_conv) {
             return self.number(self.node(a), want, true);
         }
+
         let value = self.check(a, null)!;
         let t = self.value_type(value);
         let op = when {
             negative and is_float(t.core) => RawOp.FLOAT_NEG,
             negative and int_info(fc, t.core).is_some() => RawOp.INT_NEG,
-            (t.core == TermId.TY_BOOL or self.bit_vector(t)) and fc.strings.get(n.token.unwrap_or(SymId.EMPTY)) == "not" => RawOp.NOT,
-            negative => return self.protocol_operator(n, expr_overloads.Operation { protocol: "Neg", member: "neg" }, value, null),
+            (t.core == TermId.TY_BOOL or self.bit_vector(t))
+                and fc.strings.get(n.token.unwrap_or(SymId.EMPTY)) == "not" => RawOp.NOT,
+            negative =>
+                return self
+                    .protocol_operator(
+                        n,
+                        expr_overloads.Operation { protocol: "Neg", member: "neg" },
+                        value,
+                        null,
+                    ),
             fc.strings.get(n.token.unwrap_or(SymId.EMPTY))
-                == "not" => return self.protocol_operator(n, expr_overloads.Operation { protocol: "Not", member: "invert" }, value, null),
+                == "not" =>
+                return self
+                    .protocol_operator(
+                        n,
+                        expr_overloads.Operation { protocol: "Not", member: "invert" },
+                        value,
+                        null,
+                    ),
             else => return error ElabErr.TypeMismatch,
         }
         self.emit(n, op, value.raw_u32().as(u64), t)
@@ -221,24 +269,31 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         let shape = self.shape(t)!;
         let item = shape.element.ok_or(ElabErr.InvalidType)!;
         var at = self.check(self.child(place, 1usize)!, ty(TermId.TY_USIZE))!;
+
         if literals.literal_index(self.unit.*.body.body, at) is offset? do {
             return error ElabErr.InvalidExpression while offset >= shape.len.as(u64);
         }
+
         var steps = Vec<ExprId>.new();
         var prior: ?ExprId = null;
         if tag == .assign_op {
             at = self.materialize(place, at)!.append(steps.ref);
+
             let base = self.unit.*.body.local_read(slot, .span = place.span)! {
                 _ => return error ElabErr.InvalidExpression,
             }
+
             prior = self.emit(place, RawOp.INDEX, pack2(base.raw_u32(), at.raw_u32()), item);
         }
         var value = self.check(self.child(n, 1usize)!, item)!;
+
         if prior is prev? do {
             value = self.apply_binary(n, prev, value)!;
         }
+
         let operands = [BodyOperand.expr(at), BodyOperand.expr(value)];
-        let store = self.packet(n, RawOp.ASSIGN_INDEX, .local(slot), operands.as_slice(), ty(TermId.TY_VOID))!;
+        let store =
+            self.packet(n, RawOp.ASSIGN_INDEX, .local(slot), operands.as_slice(), ty(TermId.TY_VOID))!;
         self.finish_steps(n, steps.as_slice(), store)
     }
 
@@ -253,13 +308,27 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         } else {
             let item = self.check(id, null)!;
             let op = self.unit.*.body.body.op_of(item);
-            return error ElabErr.InvalidExpression while op != RawOp.FIELD and op != RawOp.ANON_FIELD and op != RawOp.INDEX;
-            self.emit(place, RawOp.ADDRESS_OF, item.raw_u32().as(u64), self.pointer_to(self.value_type(item)))
+            return error ElabErr.InvalidExpression while op != RawOp.FIELD
+                and op != RawOp.ANON_FIELD
+                and op != RawOp.INDEX;
+            self
+                .emit(
+                    place,
+                    RawOp.ADDRESS_OF,
+                    item.raw_u32().as(u64),
+                    self.pointer_to(self.value_type(item)),
+                )
         }
         self.store_address(n, tag, place, address)
     }
 
-    fn store_address(*self, n: HirNode, tag: HirExprTag, place: HirNode, source: ExprId) -> !ElabErr ExprId {
+    fn store_address(
+        *self,
+        n: HirNode,
+        tag: HirExprTag,
+        place: HirNode,
+        source: ExprId,
+    ) -> !ElabErr ExprId {
         var address = source;
         let target = self.pointee(self.value_type(address)).ok_or(ElabErr.TypeMismatch)!;
         var steps = Vec<ExprId>.new();
@@ -272,7 +341,8 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         if prior is read? do {
             value = self.apply_binary(n, read, value)!;
         }
-        let store = self.emit(n, RawOp.WRITE_PTR, pack2(address.raw_u32(), value.raw_u32()), ty(TermId.TY_VOID));
+        let store =
+            self.emit(n, RawOp.WRITE_PTR, pack2(address.raw_u32(), value.raw_u32()), ty(TermId.TY_VOID));
         self.finish_steps(n, steps.as_slice(), store)
     }
 
@@ -282,23 +352,29 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
             let access = self.node(id);
             let base = self.child(access, 0usize)!;
             let operand = self.node(base);
+
             if operand.view is view? do {
                 if view.kind == .take_bitvec {
                     return error ElabErr.InvalidExpression while tag == .assign_op;
+
                     return self.bit_store(n, access, self.child(operand, 0usize)!);
                 }
             }
+
             let carrier = self.observe_type(base, null)!;
             if self.bit_vector(carrier) {
                 return error ElabErr.InvalidExpression while tag == .assign_op;
+
                 return self.bit_store(n, access, base);
             }
             if self.shape(carrier) matches error .InvalidType {
                 let value = self.check(base, null)!;
                 let address = self.indexing_protocol(access, value, true)!;
+
                 return self.store_address(n, tag, access, address);
             }
         }
+
         var root = id;
         var indexed = false;
         while self.kind(root) matches .index_expr or .projection {
@@ -306,26 +382,33 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
             indexed = indexed or self.kind(root) == .index_expr;
             root = self.child(self.node(root), 0usize)!;
         }
+
         if self.kind(root) == .deref {
             return self.assign_address(n, tag);
         }
+
         if indexed {
             if self.child(self.node(id), 0usize)! == root {
                 return self.assign_index(n, tag);
             }
+
             let _ = self.writable_local(root)!;
             return self.assign_address(n, tag);
         }
+
         if self.kind(id) == .projection {
             return self.assign_place(n, tag);
         }
+
         let (local, target) = self.writable_local(id)!;
         let capture = self.capture(local);
         var value = self.check(self.child(n, 1usize)!, target)!;
+
         if tag == .assign_op {
             let read = self.reference(id, self.node(id))!;
             value = self.apply_binary(n, read, value)!;
         }
+
         let op = if capture.is_some() { RawOp.ASSIGN_CAPTURE } else { RawOp.ASSIGN_LOCAL }
         self.emit(n, op, pack2(capture.unwrap_or(local.raw_u32()), value.raw_u32()), ty(TermId.TY_VOID))
     }
@@ -339,8 +422,18 @@ test negative_literals_use_the_other_operand_without_erasing_suffixes {
     let body = expr_tests.program(source, code.ref).unwrap();
     std.panic.assert(expr_tests.contains(body.ref, RawOp.INT_EQ));
     std.panic.assert(expr_tests.contains(body.ref, RawOp.INT_LT));
-    std.panic.assert(expr_tests.program("fn f(x:i8) -> bool { x == -129 }", code.ref) matches error ElabErr.TypeMismatch);
-    std.panic.assert(expr_tests.program("fn f(x:u8) -> bool { -1 < x }", code.ref) matches error ElabErr.TypeMismatch);
+    std
+        .panic
+        .assert(
+            expr_tests.program("fn f(x:i8) -> bool { x == -129 }", code.ref)
+                matches error ElabErr.TypeMismatch,
+        );
+    std
+        .panic
+        .assert(
+            expr_tests.program("fn f(x:u8) -> bool { -1 < x }", code.ref)
+                matches error ElabErr.TypeMismatch,
+        );
     let mismatch = expr_tests.program("fn f(x:i8) -> bool { x == -1i16 }", code.ref);
     std.panic.assert(mismatch matches error _);
 }
@@ -352,7 +445,9 @@ test equality_on_unit_variants_compares_values_and_preserves_user_evidence {
     std.panic.assert(expr_tests.contains(body.ref, RawOp.MATCH));
     std.panic.assert(expr_tests.contains(body.ref, RawOp.INT_EQ));
     let custom =
-        "trait Eq where .Rhs: Type = Self { fn eq(*self, other:*Rhs) -> bool; } enum State { idle, busy, } impl Eq for State { fn eq(*self, other:*State) -> bool { false } } fn same(a:State,b:State) -> bool { a == b }";
+        "trait Eq where .Rhs: Type = Self { fn eq(*self, other:*Rhs) -> bool; } enum State { idle, "
+        "busy, } impl Eq for State { fn eq(*self, other:*State) -> bool { false } } fn "
+        "same(a:State,b:State) -> bool { a == b }";
     let by_user = expr_tests.program(custom, code.ref, .builtin_protocols = true).unwrap();
     std.panic.assert(expr_tests.contains(by_user.ref, RawOp.CALL_TRAIT_WITNESS));
     std.panic.assert_eq(by_user.witnesses_slice().len(), 1usize);
@@ -366,13 +461,16 @@ test equality_on_unit_variants_compares_values_and_preserves_user_evidence {
 test equality_observations_execute_once_in_comptime {
     var code = 0u16;
     let tags =
-        "enum State { idle, busy, done, } fn check() -> u32 { inline if comptime { var n = 0u32; let same = do {n += 1u32; State.idle} == do {n += 1u32; State.idle}; same and n == 2u32 and State.busy != State.done } { 42u32 } else { 1u32 / 2u32 } }";
+        "enum State { idle, busy, done, } fn check() -> u32 { inline if comptime { var n = 0u32; let "
+        "same = do {n += 1u32; State.idle} == do {n += 1u32; State.idle}; same and n == 2u32 and "
+        "State.busy != State.done } { 42u32 } else { 1u32 / 2u32 } }";
     let tags_result = expr_tests.program(tags, code.ref)! {
         _ => std.panic.panic("enum comparison {}", code),
     }
     std.panic.assert(not expr_tests.contains(tags_result.ref, RawOp.INT_DIV_TRUNC));
     let option =
-        "fn check() -> u32 { inline if comptime { var n = 0u32; let x: ?u8 = null; let y: ?u8 = 1u8; (null == do { n += 1u32; x }) and y != null and n == 1u32 } { 42u32 } else { 1u32 / 2u32 } }";
+        "fn check() -> u32 { inline if comptime { var n = 0u32; let x: ?u8 = null; let y: ?u8 = 1u8; "
+        "(null == do { n += 1u32; x }) and y != null and n == 1u32 } { 42u32 } else { 1u32 / 2u32 } }";
     let option_result = expr_tests.program(option, code.ref)! {
         _ => std.panic.panic("optional comparison {}", code),
     }
@@ -383,8 +481,19 @@ test equality_to_null_needs_only_the_optional_tag {
     var code = 0u16;
     let body = expr_tests.program("pure comptime fn has(x:?Type) -> bool { x != null }", code.ref).unwrap();
     std.panic.assert(expr_tests.contains(body.ref, RawOp.MATCH));
-    let other = expr_tests.program("struct NoEq {} fn empty(x:?NoEq) -> bool { null == x }", code.ref).unwrap();
+    let other =
+        expr_tests.program("struct NoEq {} fn empty(x:?NoEq) -> bool { null == x }", code.ref).unwrap();
     std.panic.assert(expr_tests.contains(other.ref, RawOp.MATCH));
-    std.panic.assert(expr_tests.program("fn bad(x:u32) -> bool { x != null }", code.ref) matches error ElabErr.TypeMismatch);
-    std.panic.assert(expr_tests.program("fn bad(x:?u32,y:?u32) -> bool { x == y }", code.ref) matches error ElabErr.TypeMismatch);
+    std
+        .panic
+        .assert(
+            expr_tests.program("fn bad(x:u32) -> bool { x != null }", code.ref)
+                matches error ElabErr.TypeMismatch,
+        );
+    std
+        .panic
+        .assert(
+            expr_tests.program("fn bad(x:?u32,y:?u32) -> bool { x == y }", code.ref)
+                matches error ElabErr.TypeMismatch,
+        );
 }

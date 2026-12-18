@@ -18,26 +18,32 @@ fn register(fc: *Fcu<>, source: str) -> DeclId {
     let file = map.add("advance.fl", source)! {
         _ => std.panic.panic("add source"),
     }
+
     var diagnostics = Vec<CompilerDiag<>>.new();
     var tokens = scan<map.ref, file>(fc.strings, diagnostics.ref)! {
         _ => std.panic.panic("scan"),
     }
+
     var tree = parse(tokens.ref, fc.strings, diagnostics.ref);
     let package = PackageId.new(0u16).unwrap();
     let name = fc.strings.intern("steps").unwrap();
     var resolved = resolve(tree.ref, fc.strings, package, name, diagnostics.ref)! {
         _ => std.panic.panic("resolve"),
     }
+
     let module = resolved.tree.module_for_file(file).unwrap();
     let hir = lower(tree.ref, resolved.ref, fc.strings, package, module, diagnostics.ref);
     std.panic.assert(diagnostics.is_empty());
+
     let prior = fc.decls.add();
     let range = fc.decls.register_hir(hir.ref);
     let input = UnitInput.new(hir.ref, range).unwrap();
     std.panic.assert_eq(input.range.len, 1u32);
+
     let id = input.decl(0usize).unwrap();
     std.panic.assert(input.decl(1usize).is_none());
     std.panic.assert(input.owner(prior).is_none());
+
     let owner = input.owner(id).unwrap();
     std.panic.assert_eq(input.relocate(owner.decl_id), id);
     let source_info = fc.decls.source(id).unwrap();

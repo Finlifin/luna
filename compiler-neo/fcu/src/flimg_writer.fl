@@ -79,11 +79,18 @@ fn bytes(cursor: *Cursor, data: Slice<u8>) -> !FlimgErr void {
     }
 }
 
-fn set_header(buf: Slice<u8>, sections: Slice<FlimgSectionDesc>, abi: Digest128, merkle: Digest256, table_hash: Digest128) -> !FlimgErr void {
+fn set_header(
+    buf: Slice<u8>,
+    sections: Slice<FlimgSectionDesc>,
+    abi: Digest128,
+    merkle: Digest256,
+    table_hash: Digest128,
+) -> !FlimgErr void {
     let page = buf.slice(0usize, FLIMG_PAGE_BYTES).unwrap();
     var writer = Cursor.new(page);
     put(writer.ref, 4usize, 0x4D49_4C46u64)!;
     put(writer.ref, 4usize, FLIMG_FORMAT_VERSION.as(u64))!;
+
     var code = abi.bytes;
     var key = merkle.bytes;
     var check = table_hash.bytes;
@@ -92,6 +99,7 @@ fn set_header(buf: Slice<u8>, sections: Slice<FlimgSectionDesc>, abi: Digest128,
     writer.seek(72usize)! {
         _ => return error FlimgErr.InvalidRecord,
     }
+
     bytes(writer.ref, check.as_slice())!;
     put(writer.ref, 8usize, buf.len().as(u64))!;
     for i in 0usize..sections.len() {
@@ -100,6 +108,7 @@ fn set_header(buf: Slice<u8>, sections: Slice<FlimgSectionDesc>, abi: Digest128,
         put(writer.ref, 8usize, d.byte_len)!;
         put(writer.ref, 8usize, d.entry_count)!;
     }
+
     var digest = Digest128.hash_bytes(page).bytes;
     writer.seek(56usize)! {
         _ => return error FlimgErr.InvalidRecord,
@@ -154,7 +163,13 @@ impl Archive {
     }
 }
 
-fn fill_integrity(buf: Slice<u8>, dirs: Slice<FlimgSectionDesc>, first: usize, chunks: usize, abi: Digest128) -> !FlimgErr void {
+fn fill_integrity(
+    buf: Slice<u8>,
+    dirs: Slice<FlimgSectionDesc>,
+    first: usize,
+    chunks: usize,
+    abi: Digest128,
+) -> !FlimgErr void {
     let hashes = buf.slice(FLIMG_PAGE_BYTES, FLIMG_PAGE_BYTES + chunks * 16usize).unwrap();
     var cursor = Cursor.new(hashes);
     for i in 0usize..chunks {

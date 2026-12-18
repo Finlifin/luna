@@ -47,6 +47,7 @@ fn dispatch(args: *Arguments) -> i32 {
     if args.action.* is .run_serve(protocol) do {
         let opts? = common.options(args) else { return usage(); }
         return usage() while opts.format != .json or not args.json.is_empty();
+
         var server = DriverEngine<>.new(opts);
         return serve.dispatch(protocol, args, server.ref);
     }
@@ -54,6 +55,7 @@ fn dispatch(args: *Arguments) -> i32 {
     let plan? = common.request(args) else { return usage(); }
     var engine = DriverEngine<>.new(plan.opts);
     return usage() while not common.overlays(args, engine.ref);
+
     if plan.command == .demangle_cmd {
         return query_args.decode(engine.ref, plan.ref, args);
     }
@@ -63,6 +65,7 @@ fn dispatch(args: *Arguments) -> i32 {
             eprintln("luna: {}: {}", plan.req.path, err'tag_name)! {
                 _ => return EXIT_FAIL,
             }
+
             return EXIT_FAIL;
         },
     }
@@ -72,6 +75,7 @@ fn dispatch(args: *Arguments) -> i32 {
         eprint("{}", result.payload.as_str())! {
             _ => return EXIT_FAIL,
         }
+
         return result.exit_code;
     }
     let envelope =

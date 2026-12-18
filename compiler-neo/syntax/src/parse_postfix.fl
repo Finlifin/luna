@@ -27,38 +27,46 @@ where
             .punct_quote => self.member(cp, .expr_take_view),
             .punct_lbrace or .punct_lparen or .punct_lbracket or .punct_lt => {
                 self.arguments(op)!;
+
                 let tag = op match {
                     .punct_lbrace => AstTag.expr_ext_call,
                     .punct_lparen => AstTag.expr_call,
                     .punct_lbracket => AstTag.expr_index_call,
                     _ => AstTag.expr_nf_call,
                 }
+
                 self.finish(cp, tag, .focus = focus)
             },
             .kw_match => {
                 self.arms(.aux_match_arm)!;
                 self.finish(cp, .expr_post_match, .focus = focus)
             },
+
             .kw_do => {
                 if self.starts_body_block() {
                     self.block()!;
                 } else {
                     self.expr(0u8, b)!;
                 }
+
                 self.finish(cp, .expr_post_lambda, .focus = focus)
             },
             .punct_bang or .punct_hash or .punct_question => {
                 -- A question mark ending a control condition still belongs
                 -- to the operand. Its following block is the control body.
-                let elim = self.peek() == TokenKind.punct_lbrace and (op != TokenKind.punct_question or b != ParseBoundary.stop_before_outer_block);
+                let elim =
+                    self.peek() == TokenKind.punct_lbrace
+                        and (op != TokenKind.punct_question or b != ParseBoundary.stop_before_outer_block);
                 if elim {
                     self.arms(.aux_match_arm)!;
                 }
+
                 let tag = op match {
                     .punct_bang => elim.select(AstTag.expr_error_elim, AstTag.expr_error_prop),
                     .punct_hash => elim.select(AstTag.expr_effect_elim, AstTag.expr_effect_prop),
                     _ => elim.select(AstTag.expr_opt_elim, AstTag.expr_opt_prop),
                 }
+
                 self.finish(cp, tag, .focus = focus)
             },
             .lit_str_plain or .lit_str_start => {
@@ -66,6 +74,7 @@ where
                 self.prefix(b)!;
                 self.finish(cp, .expr_str_concat)
             },
+
             _ => self.complain("expected postfix operator"),
         }
     }
@@ -107,7 +116,9 @@ where
     }
 
     fn dots(*self) -> bool {
-        self.peek() == TokenKind.punct_dot and self.ahead(1usize) == TokenKind.punct_dot and self.ahead(2usize) == TokenKind.punct_dot
+        self.peek() == TokenKind.punct_dot
+            and self.ahead(1usize) == TokenKind.punct_dot
+            and self.ahead(2usize) == TokenKind.punct_dot
     }
 
     fn collection(*self) -> !AllocErr void {
@@ -153,21 +164,27 @@ where
 
     fn argument(*self, op: TokenKind) -> !AllocErr void {
         let cp = self.mark();
-        let b = (op == TokenKind.punct_lt).select(ParseBoundary.stop_before_angle, ParseBoundary.unrestricted);
+        let b =
+            (op == TokenKind.punct_lt).select(ParseBoundary.stop_before_angle, ParseBoundary.unrestricted);
         when {
             self.dots() => {
                 self.pos.* += 3usize;
                 self.expr(0u8, b)!;
                 self.finish(cp, .aux_expand_arg)
             },
-            op == TokenKind.punct_lbrace and self.peek() == TokenKind.ident and self.ahead(1usize) == TokenKind.punct_colon => {
+            op == TokenKind.punct_lbrace
+                and self.peek() == TokenKind.ident
+                and self.ahead(1usize) == TokenKind.punct_colon => {
                 let key = self.sym();
                 self.pos.* += 2usize;
                 self.expr(0u8, b)!;
                 self.finish(cp, .aux_property, .name = key, .focus = cp.first_token)
             },
-            self.peek() == TokenKind.punct_dot and self.ahead(1usize) == TokenKind.ident and self.ahead(2usize) == TokenKind.punct_eq => {
+            self.peek() == TokenKind.punct_dot
+                and self.ahead(1usize) == TokenKind.ident
+                and self.ahead(2usize) == TokenKind.punct_eq => {
                 self.bump();
+
                 let key = self.sym();
                 let focus = self.tok();
                 self.pos.* += 2usize;

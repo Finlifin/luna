@@ -120,18 +120,26 @@ impl:scopes Binder {
         let file = self.input.*;
         let root = self.child(id, 0usize)!;
         let .expr(expr) = file.hir.element(root).unwrap() else { return error ElabErr.InvalidType; }
+
         if file.hir.expr_tag(expr) == .cast_expr {
             let base = self.resolve(self.child(root, 0usize)!)!;
-            return self.constraint_member(self.child(root, 1usize)!, base, name)!.ok_or(ElabErr.UnknownName);
+            return self
+                .constraint_member(self.child(root, 1usize)!, base, name)!
+                .ok_or(ElabErr.UnknownName);
         }
+
         if file.hir.expr_tag(expr) == .resolved_module {
             let target? = reference(self.fc.*, file, id, name) else { return error ElabErr.UnknownName; }
             return self.named(target);
         }
+
         if file.hir.expr_tag(expr) == .projection {
             let group = file.hir.node(root).unwrap().name.ok_or(ElabErr.InvalidType)!;
             let fc = self.fc.*;
-            if fc.strings.get(group) == "vars" and self.resolve(self.child(root, 0usize)!)! == TermId.TY_TYPE {
+            if
+                fc.strings.get(group) == "vars"
+                    and self.resolve(self.child(root, 0usize)!)! == TermId.TY_TYPE
+            {
                 return fc.strings.get(name).unwrap_or("") match {
                     "Closure" => TermId.TY_CLOSURE_CONTEXT,
                     "EffectRow" => TermId.TY_EFFECT_ROW,
@@ -142,9 +150,11 @@ impl:scopes Binder {
                 }
             }
         }
+
         let base = self.resolve(root)!;
         if infra_reflect.head(self.fc.*, base) is owner? do {
             let target? = self.member(owner, name) else { return error ElabErr.UnknownName; }
+
             return self.named(target);
         }
         self.associated(base, name)
@@ -158,6 +168,7 @@ impl:scopes Binder {
         let pool = self.fc.*.pool;
         let row = h.node(id).unwrap();
         let .expr(e) = row.element else { return error ElabErr.InvalidType; }
+
         if h.expr_tag(e) == .deref {
             let (parent, ty) = self.reach_path(self.child(id, 0usize)!, depth + 1u32)!;
             return error ElabErr.InvalidType while pool.tag_of(ty) != RawTermTag.POINTER;
@@ -167,86 +178,125 @@ impl:scopes Binder {
             let pair = [parent.raw_u32(), u32.MAX];
             return (pool.intern(RawTermTag.RUNTIME_FIELD, 0u32, pair.as_slice()), pointee);
         }
+
         if h.expr_tag(e) != .projection {
             let root = self.reach(id)!;
             let tag = pool.tag_of(root);
-            if tag == RawTermTag.HOLE or (h.expr_tag(e) == .resolved_clause_param and pool.sort(root) == .runtime_val) {
+            if
+                tag == RawTermTag.HOLE
+                    or (h.expr_tag(e) == .resolved_clause_param and pool.sort(root) == .runtime_val)
+            {
                 let name = row.name.ok_or(ElabErr.InvalidType)!;
                 var binder = self.nested(self.decl.*)!;
+
                 while true {
                     let node = binder.owner.node;
                     let file = binder.input.hir;
+
                     for i in 0usize..file.node(node).unwrap().children.len_usize() {
                         let arg = binder.child(node, i)!;
                         let item = file.node(arg).unwrap();
-                        continue while not (item.element matches .clause(.clause_parameter)) or item.name != name;
+                        continue while not (item.element matches .clause(.clause_parameter))
+                            or item.name != name;
                         continue while not infra_binders.has(item.flags, 1u16);
+
                         let carrier = binder.parameter(arg)!;
                         if pool.tag_of(carrier) == RawTermTag.LIFT {
-                            return (root, TermId.from_raw(pool.data_of(carrier)).ok_or(ElabErr.InvalidType)!);
+                            return (
+                                root,
+                                TermId.from_raw(pool.data_of(carrier)).ok_or(ElabErr.InvalidType)!,
+                            );
                         }
+
                         return (root, carrier);
                     }
                     let parent? = binder.parent() else { return error ElabErr.UnknownName; }
                     binder = binder.nested(parent)!;
                 }
             }
-            return error ElabErr.InvalidType while tag != RawTermTag.BOUND and tag != RawTermTag.BOUND_LARGE;
+
+            return error ElabErr.InvalidType while tag != RawTermTag.BOUND
+                and tag != RawTermTag.BOUND_LARGE;
             let (_, slot, _) = pool.bound_parts(root);
             let item = self.owner.node.*;
             var index = 0u32;
+
             for i in 0usize..h.node(item).unwrap().children.len_usize() {
                 let child = self.child(item, i)!;
                 continue while not (h.element(child).unwrap() matches .clause(.parameter));
                 return (root, self.parameter(child)!) while index == slot;
                 index += 1u32;
             }
+
             return error ElabErr.InvalidType;
         }
         let (base, declared) = self.reach_path(self.child(id, 0usize)!, depth + 1u32)!;
         let key = row.name.ok_or(ElabErr.InvalidType)!;
         var ty = declared;
         let indirect = pool.tag_of(ty) == RawTermTag.POINTER;
+
         if indirect {
             ty = TermId.from_raw(pool.data_of(ty)).ok_or(ElabErr.InvalidType)!;
         }
+
         let tag = pool.tag_of(ty);
         if tag == RawTermTag.RECORD {
             for i in 0usize..pool.extra_word(ty, 0usize).unwrap().as(usize) {
                 continue while pool.extra_word(ty, i * 2usize + 1usize) != key.raw_u32();
-                let field = TermId.from_raw(pool.extra_word(ty, i * 2usize + 2usize).unwrap()).ok_or(ElabErr.InvalidType)!;
+
+                let field =
+                    TermId
+                        .from_raw(pool.extra_word(ty, i * 2usize + 2usize).unwrap())
+                        .ok_or(ElabErr.InvalidType)!;
                 let pair = [base.raw_u32(), i.as(u32)];
+
                 return (
                     pool.intern(RawTermTag.RUNTIME_FIELD, 0u32, pair.as_slice()),
                     if indirect { pool.alloc_term(RawTermTag.POINTER, field.raw_u32()) } else { field },
                 );
             }
+
             return error ElabErr.UnknownName;
         }
-        return error ElabErr.InvalidType while tag != RawTermTag.NOMINAL and tag != RawTermTag.NOMINAL_NULLARY;
-        let head = if tag == RawTermTag.NOMINAL { pool.extra_word(ty, 0usize).unwrap() } else { pool.data_of(ty) }
+        return error ElabErr.InvalidType while tag != RawTermTag.NOMINAL
+            and tag != RawTermTag.NOMINAL_NULLARY;
+        let head = if tag == RawTermTag.NOMINAL {
+            pool.extra_word(ty, 0usize).unwrap()
+        } else {
+            pool.data_of(ty)
+        }
+
         var inner = self.nested(DeclId.new(head).ok_or(ElabErr.InvalidType)!)!;
         let node = inner.owner.node;
         let scope = inner.input.hir;
         var position = 0u32;
+
         for i in 0usize..scope.node(node).unwrap().children.len_usize() {
             let child = inner.child(node, i)!;
             let entry = scope.node(child).unwrap();
             continue while not (entry.element matches .clause(.field));
+
             if entry.name == key {
                 let field = inner.resolve(inner.child(child, 0usize)!)!;
                 let pair = [base.raw_u32(), position];
                 let path = pool.intern(RawTermTag.RUNTIME_FIELD, 0u32, pair.as_slice());
                 var args = Vec<luna_pool.TypeRef>.new();
+
                 if tag == RawTermTag.NOMINAL {
                     for j in 2usize..pool.extra_slice(ty).len_usize() {
-                        let t = TermId.from_raw(pool.extra_word(ty, j).unwrap()).ok_or(ElabErr.InvalidType)!;
+                        let t =
+                            TermId.from_raw(pool.extra_word(ty, j).unwrap()).ok_or(ElabErr.InvalidType)!;
                         args.push(luna_pool.TypeRef.pure_core(t));
                     }
                 }
+
                 let actual = pool.subst_term(field, args.as_slice()).core;
-                return (path, if indirect { pool.alloc_term(RawTermTag.POINTER, actual.raw_u32()) } else { actual });
+                return (
+                    path,
+                    if indirect { pool.alloc_term(RawTermTag.POINTER, actual.raw_u32()) } else { actual },
+                );
             }
+
             position += 1u32;
         }
         error ElabErr.UnknownName
@@ -282,26 +332,34 @@ impl:scopes Binder {
         let kind = h.expr_tag(e).unwrap();
         let fc = self.fc.*;
         return self.recipe(id, true) while kind == .call;
+
         if kind == .take_view and row.view.unwrap().kind == .take_cell {
             let (parent, _) = self.reach_path(self.child(id, 0usize)!, 0u32)!;
             let pair = [parent.raw_u32(), u32.MAX - 1u32];
+
             return fc.pool.intern(RawTermTag.RUNTIME_FIELD, 0u32, pair.as_slice());
         }
         if kind == .projection or kind == .deref {
             let (path, _) = self.reach_path(id, 0u32)!;
+
             return path;
         }
         if kind == .resolved_param or kind == .self_value or kind == .path {
             let item = self.owner.node.*;
             var index = 0u32;
+
             for i in 0usize..h.node(item).unwrap().children.len_usize() {
                 let param = h.node(self.child(item, i)!).unwrap();
                 continue while not (param.element matches .clause(.parameter));
-                if (row.name.is_some() and param.name == row.name) or (kind == .self_value and param.name.is_none()) {
+                if
+                    (row.name.is_some() and param.name == row.name)
+                        or (kind == .self_value and param.name.is_none())
+                {
                     return fc.pool.try_bound(self.frames.*, index, 2u32)! {
                         _ => return error ElabErr.BudgetExhausted,
                     }
                 }
+
                 index += 1u32;
             }
         }

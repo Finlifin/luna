@@ -14,7 +14,12 @@ use unit_elab.UnitElab;
 
 pub fn ingest_file(fc: *Fcu<>, hir: *FileHir<>) -> ExtraSlice
 where
-    outcomes modify(fc, hir) and read(.heap, .external) and write(.heap, .external) and kill(fc.decls, .heap, .external) and system(),
+    outcomes
+        modify(fc, hir)
+            and read(.heap, .external)
+            and write(.heap, .external)
+            and kill(fc.decls, .heap, .external)
+            and system(),
 {
     fc.decls.register_hir(hir)
 }
@@ -37,7 +42,8 @@ fn trusted(input: UnitInput, pkg: PackageId) -> bool {
 }
 
 fn symbol_of(hir: *FileHir<>, owner: luna_hir.HirOwnerRecord) -> ?SymId {
-    return null while owner.lexical_parent.is_some() or not (owner.item_tag matches .const_def or .typealias_def);
+    return null while owner.lexical_parent.is_some()
+        or not (owner.item_tag matches .const_def or .typealias_def);
     let body = owner.body?;
     let view = hir.node(body)?.view?;
     return null while view.kind != .builtin_sym;
@@ -86,34 +92,46 @@ fn record(table: *HashMap<SymId, ?DeclId>, key: SymId, decl: DeclId) {
 
 impl LanguageItems {
     pub fn new() -> Self {
-        Self { runtime: HashMap<SymId, ?DeclId>.new(), symbols: HashMap<SymId, ?DeclId>.new(), protocols: Vec<Entry>.new(), standalone: true }
+        Self {
+            runtime: HashMap<SymId, ?DeclId>.new(),
+            symbols: HashMap<SymId, ?DeclId>.new(),
+            protocols: Vec<Entry>.new(),
+            standalone: true,
+        }
     }
 
     pub fn collect(fc: *Fcu<>, input: UnitInput) -> Self {
         var result = Self.new();
         let pkg? = builtin_package(input) else { return result; }
         result.standalone = false;
+
         var order = Vec<SymId>.new();
         var pairs = HashMap<SymId, ?DeclId>.new();
         let count = if input.files is files? do { files.len() } else { 1usize }
+
         for i in 0usize..count {
             let file = if input.files is files? do { files[i] } else { input.hir }
             let primary = file.pkg.* == pkg;
             continue while not primary and not trusted(input, file.pkg.*);
+
             let range = if input.ranges is ranges? do { ranges[i].* } else { input.range }
             let owners = file.owners_slice();
             for j in 0usize..owners.len() {
                 let owner = owners[j].*;
+
                 if symbol_of(file, owner) is symbol? do {
                     record(result.ref.symbols, symbol, DeclId.new(range.start + j.as(u32)).unwrap());
                 }
+
                 continue while owner.item_tag != .trait_def or owner.lexical_parent.is_some();
                 continue while owner.visibility != .public and input.builtin_root != file.module.*;
                 let id = DeclId.new(range.start + j.as(u32)).unwrap();
+
                 if primary {
                     record(result.ref.runtime, owner.name, id);
                     order.push(owner.name);
                 }
+
                 continue while not owner.modifiers.is_comptime or not owner.modifiers.is_pure;
                 let text? = fc.strings.get(owner.name) else { continue; }
                 let ordinary? = text.strip_prefix("Comptime") else { continue; }
@@ -121,12 +139,15 @@ impl LanguageItems {
                 record(pairs.ref, symbol, id);
             }
         }
+
         for i in 0usize..order.len() {
             let symbol = order.get(i).unwrap();
             let id? = result.runtime.get(symbol).unwrap() else { continue; }
+
             if protocol(fc.strings.get(symbol).unwrap()) is key? do {
                 result.protocols.push(Entry { key: key, decl: id });
             }
+
             if pairs.get(symbol).unwrap_or(null) is dual? do {
                 result.protocols.push(Entry { key: .comptime_trait(id), decl: dual });
             }
@@ -211,7 +232,12 @@ fn bind_protocols(input: UnitInput, overlay: *ImplOverlay<>) where quote fc: *Fc
 test language_item_identity_uses_the_rooted_binding_not_a_same_named_declaration {
     var fc = Fcu<>.new(luna_base.TargetSpec.host_x86_64_linux());
     let file =
-        expr_tests.frontend("pub const Constructor: pure comptime fn<T: Type> -> Type = .Sequence'builtin; pub struct Sequence {}", fc.ref.strings);
+        expr_tests
+            .frontend(
+                "pub const Constructor: pure comptime fn<T: Type> -> Type = .Sequence'builtin; pub "
+                "struct Sequence {}",
+                fc.ref.strings,
+            );
     var input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
     std.panic.assert(builtin_binding(fc.ref, input, "Sequence").is_none());
     input.builtin_root = file.module;
@@ -223,7 +249,11 @@ test protocol_catalog_uses_the_rooted_pair_and_ignores_nested_names {
     var fc = Fcu<>.new(luna_base.TargetSpec.host_x86_64_linux());
     let file =
         expr_tests
-            .frontend("pub trait Eq {} pub pure comptime trait ComptimeEq {} pub trait Copy {} mod shadow { pub trait Copy {} }", fc.ref.strings);
+            .frontend(
+                "pub trait Eq {} pub pure comptime trait ComptimeEq {} pub trait Copy {} mod shadow { "
+                "pub trait Copy {} }",
+                fc.ref.strings,
+            );
     var input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
     std.panic.assert(builtin_trait(fc.ref, input, "Eq").is_none());
     input.builtin_root = file.module;

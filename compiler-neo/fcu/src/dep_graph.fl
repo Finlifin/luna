@@ -140,16 +140,20 @@ impl DepGraph {
         var pending = queue;
         let suspect = self.dirty_inputs.contains_key(key);
         var edge = self.users.get(key);
+
         while edge is i? do {
             var row = self.edges.get(i).unwrap();
             edge = row.next_user;
+
             if digest is value? do {
                 row.mismatch = value != row.value.digest;
                 self.edges[i].mismatch.* = row.mismatch;
             }
+
             let stale = suspect or row.mismatch;
             continue while stale == row.stale;
             self.edges[i].stale.* = stale;
+
             let caller = Dependee.of(row.caller);
             let count = self.dirty_inputs.get(caller).unwrap_or(0usize);
             if stale {
@@ -160,6 +164,7 @@ impl DepGraph {
                     let _ = self.dirty_inputs.insert(caller, count - 1usize);
                     continue;
                 }
+
                 let _ = self.dirty_inputs.remove(caller);
             }
             pending.push(caller);
@@ -211,7 +216,11 @@ impl DepGraph {
     pub fn verify_or_invalidate(*self, unit: AnalUnit, changed_inputs: Slice<Observation>) -> bool
     where
         outcomes
-            modify(self) and read(.heap, .external) and write(.heap, .external) and kill(self.dirty_inputs.buffer(), .heap, .external) and system(),
+            modify(self)
+                and read(.heap, .external)
+                and write(.heap, .external)
+                and kill(self.dirty_inputs.buffer(), .heap, .external)
+                and system(),
     {
         let guard = self.lock.write();
         for i in 0usize..changed_inputs.len() {
@@ -258,25 +267,31 @@ impl DepGraph {
         for i in 0usize..self.heads.len() {
             callers.push(self.heads.key_at(i).unwrap());
         }
+
         callers.as_slice().sort_by(|a, b| a.cmp(b));
         var inputs = Vec<Dependee>.new();
         for i in 0usize..self.users.bucket_count() {
             let key? = self.users.key_ptr_at(i) else { continue; }
             inputs.push(key.*);
         }
+
         inputs.as_slice().sort_by(|a, b| a.cmp(b));
         var indices = HashMap<Dependee, usize>.new();
         var digests = Vec<Digest128>.new();
         var graph = Graph<usize, u8>.new();
+
         for i in 0usize..callers.len() {
             let _ = graph.add_node(i);
         }
+
         for i in 0usize..inputs.len() {
             let _ = indices.insert(inputs.get(i).unwrap(), graph.add_node(callers.len() + i));
         }
+
         for i in 0usize..callers.len() {
             let unit = callers.get(i).unwrap();
             let values = self.ordered(unit);
+
             for j in 0usize..values.len() {
                 let row = values.get(j).unwrap();
                 let target = row.dependee;

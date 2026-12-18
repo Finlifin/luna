@@ -36,6 +36,7 @@ fn layout(fc: *Fcu<>, id: TermId, selector: u32, key: u32) -> ?u64 {
         let cached = fc.layout(head)! {
             _ => return null,
         }
+
         if cached is value? do {
             if selector == 4u32 {
                 if fc.upstream(head) is image? do {
@@ -43,17 +44,20 @@ fn layout(fc: *Fcu<>, id: TermId, selector: u32, key: u32) -> ?u64 {
                         _ => return null,
                     }
                 }
+
                 return fc.decls.layout_offset(value, key.as(usize));
             }
             return measure(fc, id, selector, value);
         }
     }
+
     let target = fc.target.*;
     var world = PoolLayoutWorld<>.new(fc.pool, .pointer_bytes = target.pointer_bytes().as(u32));
     if tag == RawTermTag.PRIMITIVE or tag == RawTermTag.PRIMITIVE_BITVEC or tag == RawTermTag.POINTER {
         let simple = world.try_layout_of(id)! {
             _ => return null,
         }
+
         return measure(fc, id, selector, simple);
     }
     for i in 0usize..fc.decls.first_local().as(usize) + fc.decls.len() {
@@ -61,10 +65,12 @@ fn layout(fc: *Fcu<>, id: TermId, selector: u32, key: u32) -> ?u64 {
         let md = fc.metadata(decl)! {
             _ => return null,
         }
+
         var fields = Vec<TermId>.new();
         for j in 0usize..md.fields.len_usize() {
             fields.push(fc.field_type(decl, j)?);
         }
+
         world.register(decl, md.kind, fields.as_slice());
     }
     if selector == 3u32 {
@@ -72,17 +78,21 @@ fn layout(fc: *Fcu<>, id: TermId, selector: u32, key: u32) -> ?u64 {
             let info = fc.metadata(d)! {
                 _ => return null,
             }
+
             if info.kind == .packed_bit {
                 let bits = world.try_bit_width(id)! {
                     _ => return null,
                 }
+
                 return bits.as(u64);
             }
         }
     }
+
     let answer = world.try_layout_of(id)! {
         _ => return null,
     }
+
     return world.field_offset(answer, key.as(usize)) while selector == 4u32;
     measure(fc, id, selector, answer)
 }
@@ -124,56 +134,73 @@ fn members(fc: *Fcu<>, t: TermId, names: bool, input: ?UnitInput) -> ?Vec<Compti
     var fields = Vec<ComptimeVal>.new();
     let pool = fc.pool;
     let tag = pool.tag_of(t);
+
     if tag == RawTermTag.RECORD {
         let count = pool.extra_word(t, 0usize)?.as(usize);
         for i in 0usize..count {
             let raw = pool.extra_word(t, 2usize * i + names.select(1usize, 2usize))?;
-            let term = if names { pool.alloc_term(RawTermTag.VAL_SYMBOL, raw) } else { TermId.from_raw(raw)? }
+            let term = if names {
+                pool.alloc_term(RawTermTag.VAL_SYMBOL, raw)
+            } else {
+                TermId.from_raw(raw)?
+            }
+
             fields.push(ComptimeVal.from_term_id(term));
         }
         return fields;
     }
+
     let d = head(fc, t)?;
     let count = fc.field_count(d);
     if names {
         if fc.decls.generated_names(d) is values? do {
             return null while pool.extra_word(values, 2usize) != count.as(u32);
+
             for i in 0usize..count {
                 let name = TermId.from_raw(pool.extra_word(values, i + 3usize)?)?;
                 fields.push(ComptimeVal.from_term_id(name));
             }
+
             return fields;
         }
         let scope? = input else { return null; }
         let file = scope.for_decl(d)?;
         let id = file.owner(d)?.node;
+
         if file.owner(d)?.item_tag == .enum_def {
             var variants = Vec<luna_hir.HirNodeId>.new();
             infra_headers.leaves(file, id, variants.ref, 0u32)! {
                 _ => return null,
             }
+
             return null while variants.len() != count;
             for i in 0usize..count {
                 let name = file.hir.node(variants.get(i)?)?.name?;
-                fields.push(ComptimeVal.from_term_id(pool.alloc_term(RawTermTag.VAL_SYMBOL, name.raw_u32())));
+                fields
+                    .push(ComptimeVal.from_term_id(pool.alloc_term(RawTermTag.VAL_SYMBOL, name.raw_u32())));
             }
+
             return fields;
         }
         for i in 0usize..file.hir.node(id)?.children.len_usize() {
             let field = file.hir.node(file.hir.child(id, i)?)?;
-            continue while not (field.element matches .clause(.field) or .clause(.enum_variant) or .clause(.union_variant));
+            continue while not (field.element
+                matches .clause(.field) or .clause(.enum_variant) or .clause(.union_variant));
             let sym = field.name?;
             fields.push(ComptimeVal.from_term_id(pool.alloc_term(RawTermTag.VAL_SYMBOL, sym.raw_u32())));
         }
+
         return null while fields.len() != count;
         return fields;
     }
+
     var args = Vec<TypeRef>.new();
     if tag == RawTermTag.NOMINAL {
         for j in 2usize..pool.extra_slice(t).len_usize() {
             args.push(TypeRef.pure_core(TermId.from_raw(pool.extra_word(t, j)?)?));
         }
     }
+
     for i in 0usize..count {
         let ty = pool.subst_term(fc.field_type(d, i)?, args.as_slice());
         fields.push(ComptimeVal.from_term_id(ty.core));
@@ -207,27 +234,44 @@ fn type_id(fc: *Fcu<>, id: TermId) -> ?TermId {
     fc.pool.intern(RawTermTag.VAL_INT_BIG, 0u32, words.as_slice())
 }
 
-fn query(pt: *PerThread<fc>, op: u8, selector: u32, t: TermId, key: u32, variant: u32, input: ?UnitInput) -> HostObserveReply where quote fc: *Fcu {
+fn query(
+    pt: *PerThread<fc>,
+    op: u8,
+    selector: u32,
+    t: TermId,
+    key: u32,
+    variant: u32,
+    input: ?UnitInput,
+) -> HostObserveReply where quote fc: *Fcu {
     return failed() while not fc.pool.contains(t);
     if op == RawOp.REFLECT_UNARY.raw and selector == RawOp.TYPE_ATTRIBUTES {
         return infra_attrs.observe(pt, input, .type_term(t));
     }
+
     let d = head(fc, t);
     if d is owner? do {
         if fc.decls.source(owner) is src? do {
             pt.observe(Observation.new(.src_header_hash, owner.raw_u32().as(u64), src.owner.header_hash));
         }
     }
+
     if op == RawOp.TYPE_LAYOUT.raw {
         let size? = layout(fc, t, selector, key) else { return failed(); }
         let result? = ComptimeVal.from_u64(size, .size = true) else { return failed(); }
+
         return HostObserveReply.ready(result);
     }
     if op == RawOp.TYPE_KIND.raw or op == RawOp.TYPE_QUALIFIED.raw {
-        let b = if op == RawOp.TYPE_KIND.raw { kind(fc, t, selector) } else { qualified(fc.pool.tag_of(t), selector) }
+        let b = if op == RawOp.TYPE_KIND.raw {
+            kind(fc, t, selector)
+        } else {
+            qualified(fc.pool.tag_of(t), selector)
+        }
+
         return failed() while b.is_none();
         return HostObserveReply.ready(ComptimeVal.from_bool(b.unwrap()));
     }
+
     if
         op == RawOp.TYPE_HAS_FIELD.raw
             or op == RawOp.TYPE_FIELD_TYPE.raw
@@ -236,47 +280,60 @@ fn query(pt: *PerThread<fc>, op: u8, selector: u32, t: TermId, key: u32, variant
             or op == RawOp.FIELD_VALUE.raw
     {
         let names? = members(fc, t, true, input) else { return failed(); }
+
         for i in 0usize..names.len() {
             let sym = names.get(i).unwrap().as_term_id().unwrap();
             continue while fc.pool.data_of(sym) != key;
+
             if op == RawOp.FIELD_VALUE.raw {
                 let value? = ComptimeVal.from_u64(i.as(u64), .size = true) else { return failed(); }
                 return HostObserveReply.ready(value);
             }
+
             if op == RawOp.FIELD_OFFSET_OF.raw {
                 let offset? = layout(fc, t, 4u32, i.as(u32)) else { return failed(); }
                 let value? = ComptimeVal.from_u64(offset, .size = true) else { return failed(); }
+
                 return HostObserveReply.ready(value);
             }
             return HostObserveReply.ready(ComptimeVal.TRUE) while op == RawOp.TYPE_HAS_FIELD.raw;
+
             let fields? = members(fc, t, false, input) else { return failed(); }
             return HostObserveReply.ready(fields.get(i).unwrap());
         }
+
         return HostObserveReply.ready(ComptimeVal.FALSE) while op == RawOp.TYPE_HAS_FIELD.raw;
         return failed();
     }
+
     if op == RawOp.ENUM_STRUCTURE.raw or op == RawOp.VARIANT_FIELD_TYPE.raw {
         let owner? = d else { return failed(); }
         let variants? = members(fc, t, false, input) else { return failed(); }
         let selected? = variants.get(variant.as(usize)) else { return failed(); }
         let part? = selected.as_term_id() else { return failed(); }
+
         if op == RawOp.VARIANT_FIELD_TYPE.raw {
             return failed() while part == TermId.TY_UNIT;
             if fc.pool.tag_of(part) != RawTermTag.RECORD {
                 return failed() while key != 0u32;
+
                 return HostObserveReply.ready(selected);
             }
             let fields? = members(fc, part, false, input) else { return failed(); }
             let value? = fields.get(key.as(usize)) else { return failed(); }
+
             return HostObserveReply.ready(value);
         }
         return failed() while selector != 3u32 and selector != 4u32;
+
         if part == TermId.TY_UNIT {
             return HostObserveReply.items(Vec<ComptimeVal>.new());
         }
+
         let fields? = members(fc, part, selector == 3u32, input) else { return failed(); }
         return HostObserveReply.items(fields);
     }
+
     return failed() while op != RawOp.REFLECT_UNARY.raw;
     selector match {
         4u32 => {
@@ -284,28 +341,37 @@ fn query(pt: *PerThread<fc>, op: u8, selector: u32, t: TermId, key: u32, variant
             let first? = fc.field_type(owner, 0usize) else { return failed(); }
             .ready(ComptimeVal.from_term_id(first))
         },
+
         6u32..=9u32 => {
-            let fields? = members(fc, t, selector == 7u32 or selector == 9u32, input) else { return failed(); }
+            let fields? = members(fc, t, selector == 7u32 or selector == 9u32, input) else {
+                return failed();
+            }
             .items(fields)
         },
+
         11u32 => {
             let result? = type_id(fc, t) else { return failed(); }
             .ready(ComptimeVal.from_term_id(result))
         },
+
         12u32 or 25u32 => {
             let owner? = d else { return failed(); }
             let md = fc.metadata(owner)! {
                 _ => return failed(),
             }
+
             let word = fc.pool.alloc_term(RawTermTag.VAL_STR, md.name.raw_u32());
             .ready(ComptimeVal.from_term_id(word))
         },
+
         23u32 => .ready(ComptimeVal.from_bool(layout(fc, t, 0u32, u32.MAX).is_none())),
         24u32 => {
             return failed() while fc.pool.tag_of(t) != RawTermTag.VAL_SYMBOL;
+
             let text = fc.pool.alloc_term(RawTermTag.VAL_STR, fc.pool.data_of(t));
             .ready(ComptimeVal.from_term_id(text))
         },
+
         _ => failed(),
     }
 }
@@ -315,7 +381,12 @@ test local_symbol_arguments_force_dependent_field_results_in_the_current_frame {
     let file =
         expr_tests
             .frontend(
-                "struct Data { flag:bool, code:u32, } pure comptime fn Field(S:Type,k:Symbol) -> Type { .struct_field_type'builtin(S,k) } pure comptime fn read(v:S,k:Symbol) -> Field(S,k) where S { .field_value'builtin(v,k) } pure comptime fn inspect(v:S) -> Object where S { const a:Symbol = .code; const b:Symbol = .flag; let x = read(v,a); let y = read(v,b); { left:x, right:y } } const result = inspect(Data {flag:true,code:19u32});",
+                "struct Data { flag:bool, code:u32, } pure comptime fn Field(S:Type,k:Symbol) -> Type "
+                "{ .struct_field_type'builtin(S,k) } pure comptime fn read(v:S,k:Symbol) -> "
+                "Field(S,k) where S { .field_value'builtin(v,k) } pure comptime fn inspect(v:S) -> "
+                "Object where S { const a:Symbol = .code; const b:Symbol = .flag; let x = read(v,a); "
+                "let y = read(v,b); { left:x, right:y } } const result = inspect(Data "
+                "{flag:true,code:19u32});",
                 fc.ref.strings,
             );
     var input = UnitInput.new(file.ref, ingest.ingest_file(fc.ref, file.ref)).unwrap();
@@ -333,7 +404,9 @@ test local_symbol_arguments_force_dependent_field_results_in_the_current_frame {
     }
     let target = infra_tests.find(fc.ref, input, "result");
     let evaluated = infra_eval.elaborate_const_val(pt.ref, input, target)# {
-        luna_base.emit_diag(d) => std.panic.panic("dependent field call {} {}", d.code.number, d.message.as_str()),
+        luna_base.emit_diag(
+            d,
+        ) => std.panic.panic("dependent field call {} {}", d.code.number, d.message.as_str()),
     }
     let pool = fc.ref.pool;
     let value = evaluated.unwrap();

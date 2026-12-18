@@ -42,7 +42,14 @@ fn uri(file: str) -> String<> {
     for i in 0usize..bytes.len() {
         let b = bytes[i].*;
         b match {
-            65u8..=90u8 or 97u8..=122u8 or 48u8..=57u8 or 45u8 or 46u8 or 47u8 or 95u8 or 126u8 => out.push_char(char.from_u32(b.as(u32)).unwrap()),
+            65u8..=90u8
+            or 97u8..=122u8
+            or 48u8..=57u8
+            or 45u8
+            or 46u8
+            or 47u8
+            or 95u8
+            or 126u8 => out.push_char(char.from_u32(b.as(u32)).unwrap()),
             _ => {
                 out.push_char('%');
                 out.push_char(char.from_digit(b.as(u32) / 16u32, 16u32).unwrap().to_ascii_uppercase());
@@ -119,27 +126,37 @@ fn edits(json: *Json, changes: usize, original: String<>) -> !RpcErr String<> {
     return error RpcErr.InvalidParams while json.kind(changes) != .array or json.first(changes).is_none();
     var current = original;
     var item = json.first(changes);
+
     while item is i? do {
         let insert = json.text(i, "text").ok_or(RpcErr.InvalidParams)!;
         item = json.next(changes, i);
+
         let range? = json.field(i, "range") else {
             current = String<>.from_str(insert);
             continue;
         }
-        let begin = position(json, json.field(range, "start").ok_or(RpcErr.InvalidParams)!).ok_or(RpcErr.InvalidParams)!;
-        let end = position(json, json.field(range, "end").ok_or(RpcErr.InvalidParams)!).ok_or(RpcErr.InvalidParams)!;
+
+        let begin =
+            position(json, json.field(range, "start").ok_or(RpcErr.InvalidParams)!)
+                .ok_or(RpcErr.InvalidParams)!;
+        let end =
+            position(json, json.field(range, "end").ok_or(RpcErr.InvalidParams)!)
+                .ok_or(RpcErr.InvalidParams)!;
         var map = SourceMap<>.new(.line_breaks = .editor);
         let file = map.add("editor", current.as_str());
         let left = utf16_to_byte(map.ref, file, begin).ok_or(RpcErr.InvalidParams)!;
         let right = utf16_to_byte(map.ref, file, end).ok_or(RpcErr.InvalidParams)!;
         return error RpcErr.InvalidParams while left > right;
+
         let s = current.as_str();
         if json.field(i, "rangeLength").is_some() {
             let n = json.natural(i, "rangeLength").ok_or(RpcErr.InvalidParams)!;
             var count = 0usize;
+
             for ch in s.slice(left.as(u64), right.as(u64)).unwrap().chars() {
                 count += if ch.as_u32() > 0xffffu32 { 2usize } else { 1usize }
             }
+
             return error RpcErr.InvalidParams while count != n;
         }
         var next = String<>.from_str(s.slice(0u64, left.as(u64)).unwrap());
@@ -172,12 +189,14 @@ fn diagnostics(reply: *DriverResponse<>, only_file: ?str, limit: usize) -> Strin
     var out = String<>.from_str("[");
     var count = 0usize;
     let map = reply.sources;
+
     for i in 0usize..reply.diagnostics.len() {
         break while count == limit;
         let d = reply.diagnostics[i];
         let span = d.primary.*;
         let name = map.name(span.file).unwrap_or("");
         continue while only_file.is_some() and only_file != name;
+
         let start = byte_to_utf16(map, span.file, span.start.as(usize)).unwrap_or(origin());
         let end = byte_to_utf16(map, span.file, span.start.as(usize) + span.len.as(usize)).unwrap_or(start);
         let level = d.severity.* match {
@@ -186,38 +205,58 @@ fn diagnostics(reply: *DriverResponse<>, only_file: ?str, limit: usize) -> Strin
             .note => 3u8,
             .help => 4u8,
         }
+
         if count != 0usize {
             out.push_str(",");
         }
+
         out.push_str("{\"range\":");
         range(out.ref, start, end);
         if only_file.is_none() {
             out.push_str(",\"file\":");
             json_quote(out.ref, name);
         }
-        std.fmt.format_into(out.ref, ",\"source\":\"luna\",\"severity\":{},\"code\":\"E{}\",\"message\":", level, d.code.number.*);
+
+        std
+            .fmt
+            .format_into(
+                out.ref,
+                ",\"source\":\"luna\",\"severity\":{},\"code\":\"E{}\",\"message\":",
+                level,
+                d.code.number.*,
+            );
         json_quote(out.ref, d.message.as_str());
+
         if only_file.is_none() {
             out.push_str(json_output.diagnostic_details(map, d).as_str());
         } else {
-            if d.notes.len() != 0usize or d.helps.len() != 0usize or d.labels.len() != 0usize or span.expansion.is_some() {
+            if
+                d.notes.len() != 0usize
+                    or d.helps.len() != 0usize
+                    or d.labels.len() != 0usize
+                    or span.expansion.is_some()
+            {
                 out.push_str(",\"data\":{\"start\":");
                 std.fmt.format_into(out.ref, "{},\"length\":{}", span.start, span.len);
                 out.push_str(json_output.diagnostic_details(map, d).as_str());
                 out.push_char('}');
             }
+
             if not d.labels.is_empty() {
                 out.push_str(",\"relatedInformation\":[");
                 var written = false;
+
                 for j in 0usize..d.labels.len() {
                     let label = d.labels[j];
                     let pos = label.span.*;
                     let file? = map.name(pos.file) else { continue; }
                     let from? = byte_to_utf16(map, pos.file, pos.start.as(usize)) else { continue; }
                     let to? = byte_to_utf16(map, pos.file, pos.end().as(usize)) else { continue; }
+
                     if written {
                         out.push_char(',');
                     }
+
                     written = true;
                     out.push_str("{\"location\":{\"uri\":");
                     json_quote(out.ref, uri(file).as_str());
@@ -227,12 +266,15 @@ fn diagnostics(reply: *DriverResponse<>, only_file: ?str, limit: usize) -> Strin
                     json_quote(out.ref, label.message.as_str());
                     out.push_char('}');
                 }
+
                 out.push_char(']');
             }
         }
+
         out.push_str("}");
         count += 1usize;
     }
+
     out.push_str("]");
     out
 }
@@ -241,7 +283,9 @@ test rpc_edits_are_sequential_and_respect_utf16 {
     let changed =
         Json
             .parse(
-                "[{\"range\":{\"start\":{\"line\":0,\"character\":1},\"end\":{\"line\":0,\"character\":3}},\"text\":\"hi\"},{\"range\":{\"start\":{\"line\":0,\"character\":3},\"end\":{\"line\":0,\"character\":3}},\"text\":\"!\"}]",
+                "[{\"range\":{\"start\":{\"line\":0,\"character\":1},\"end\":{\"line\":0,"
+                "\"character\":3}},\"text\":\"hi\"},{\"range\":{\"start\":{\"line\":0,"
+                "\"character\":3},\"end\":{\"line\":0,\"character\":3}},\"text\":\"!\"}]",
             )
             .unwrap();
     let s = edits(changed.ref, 0usize, String<>.from_str("a😃\r\nb")).unwrap();
@@ -266,7 +310,11 @@ test diagnostics_keep_secondary_files_byte_offsets_and_utf16_ranges {
     let reply = DriverResponse<> { exit_code: 1i32, sources: map, diagnostics: ds, payload: String<>.new() }
     let wire = diagnostics(reply.ref, "/a.fl", 1usize);
     std.panic.assert(Json.parse(wire.as_str()).is_some());
-    std.panic.assert(wire.as_str().contains("\"relatedInformation\":[{\"location\":{\"uri\":\"file:///b%20B.fl\""));
+    std
+        .panic
+        .assert(
+            wire.as_str().contains("\"relatedInformation\":[{\"location\":{\"uri\":\"file:///b%20B.fl\""),
+        );
     std.panic.assert(wire.as_str().contains("\"start\":{\"line\":0,\"character\":3}"));
     std.panic.assert(wire.as_str().contains("\"notes\":[\"a\\nb\"]"));
     let agent = diagnostics(reply.ref, null, 1usize);

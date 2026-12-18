@@ -28,7 +28,10 @@ fn find_main(fc: *Fcu<>, pkg: PackageId) -> !DriverErr ?DeclId {
     for i in 0usize..fc.decls.len() {
         let id = DeclId.new(fc.decls.first_local() + i.as(u32)).unwrap();
         let src? = fc.decls.source(id) else { continue; }
-        continue while src.pkg != pkg or src.owner.item_tag != .fn_def or src.owner.lexical_parent.is_some() or src.owner.modifiers.is_comptime;
+        continue while src.pkg != pkg
+            or src.owner.item_tag != .fn_def
+            or src.owner.lexical_parent.is_some()
+            or src.owner.modifiers.is_comptime;
         continue while fc.strings.get(src.owner.name) != "main";
         return error codegen.failure(fc, id, "entry selection", "ambiguous main") while result.is_some();
         result = id;
@@ -37,11 +40,29 @@ fn find_main(fc: *Fcu<>, pkg: PackageId) -> !DriverErr ?DeclId {
 }
 
 impl Native {
-    fn products(*self, selected: ?DeclId, entry: ?DeclId, kind: ArtifactKind, single: bool) -> !DriverErr Vec<Vec<u8>> where quote fc: *Fcu {
+    fn products(
+        *self,
+        selected: ?DeclId,
+        entry: ?DeclId,
+        kind: ArtifactKind,
+        single: bool,
+    ) -> !DriverErr Vec<Vec<u8>> where quote fc: *Fcu {
         let opts = self.options.*;
         var cases = Vec<luna_iir.CodegenOptionCase>.new();
         var methods = Vec<luna_iir.CodegenMethod>.new();
-        let units = codegen.instances<fc>(self.pkg.*, selected, opts, self.bindings.*, null, .cases = cases.ref, .methods = methods.ref)!;
+        let units =
+            codegen
+                .instances<
+                    fc>(
+                    self.pkg.*,
+                    selected,
+                    opts,
+                    self.bindings.*,
+                    null,
+                    .cases = cases.ref,
+                    .methods = methods.ref,
+                )!;
+
         let info =
             codegen_inputs
                 .snapshot(
@@ -52,6 +73,7 @@ impl Native {
                     .full_debug = opts.debug == .full,
                     .sources = if opts.debug == .none { null } else { self.sources.* },
                 )!;
+
         let cfg = CodegenConfig {
             target: opts.target,
             opt_level: opts.opt_level,
@@ -64,12 +86,24 @@ impl Native {
             entry: entry,
             info: info.ref,
         }
+
         let plan = CguPlan.build(units, cfg, fc.pool, .backend = self.abi.*, .single_module = single);
-        native_jobs.compile_all(self.host.*, fc, plan.ref, cfg.ref, self.cache.*, opts.jobs, not self.req.cache_dir.is_empty())
+        native_jobs
+            .compile_all(
+                self.host.*,
+                fc,
+                plan.ref,
+                cfg.ref,
+                self.cache.*,
+                opts.jobs,
+                not self.req.cache_dir.is_empty(),
+            )
     }
 
     fn objects(*self, id: DeclId) -> !DriverErr Vec<Vec<u8>> where quote fc: *Fcu {
-        self.products<fc>(id, id, if self.options.thin_lto.* { .thinlto_bitcode } else { .native_object }, false)
+        self
+            .products<
+                fc>(id, id, if self.options.thin_lto.* { .thinlto_bitcode } else { .native_object }, false)
     }
 }
 
@@ -82,7 +116,8 @@ fn destination(req: SemanticRequest, suffix: str) -> !DriverErr String<> {
         }
         name.push_str(suffix);
     }
-    return error DriverErr.InvalidRequest while name.as_str() == req.path or same_file(req.path, name.as_str());
+    return error DriverErr.InvalidRequest while name.as_str() == req.path
+        or same_file(req.path, name.as_str());
     name
 }
 
@@ -120,21 +155,41 @@ fn execute(
     let abi = host.backend_abi_id();
     if abi == Digest128.ZERO {
         log.push_str("luna: failed to initialize the native backend\n");
+
         return error DriverErr.CompilationFailed;
     }
     let cache = codegen_cache.directory(req.cache_dir, opts.no_cache or (cmd matches .dump_cmd(_)))!;
-    let build = Native { sources: sources, host: host, pkg: pkg, req: req, options: opts, bindings: bindings, cache: cache.as_str(), abi: abi }
+    let build = Native {
+        sources: sources,
+        host: host,
+        pkg: pkg,
+        req: req,
+        options: opts,
+        bindings: bindings,
+        cache: cache.as_str(),
+        abi: abi,
+    }
+
     return test_runner.run<fc>(build.ref, log) while cmd == .test_cmd;
     let main = find_main(fc, pkg)!;
-    if req.emit_only or (cmd matches .dump_cmd(_) or .build_cmd(.thinlto_bitcode) or .build_cmd(.llvm_ir_text) or .build_cmd(.target_asm)) {
+    if
+        req.emit_only
+            or (cmd
+                matches .dump_cmd(_)
+                or .build_cmd(.thinlto_bitcode)
+                or .build_cmd(.llvm_ir_text)
+                or .build_cmd(.target_asm))
+    {
         let (kind, suffix) = file_kind(cmd)!;
         let wrapper = if selected.is_none() or main == selected { main } else { null }
         let bytes = build.products<fc>(selected, wrapper, kind, true)!;
+
         if cmd matches .dump_cmd(_) {
             for i in 0usize..bytes.len() {
                 let text = String<>.from_utf8(bytes[i].as_slice())! {
                     _ => return error DriverErr.CompilationFailed,
                 }
+
                 log.push_str(text.as_str());
             }
         } else {
@@ -143,17 +198,21 @@ fn execute(
                 _ => return error DriverErr.IoFailed,
             }
         }
+
         return 0i32;
     }
     let entry = if selected.is_some() { selected } else { main }
     let id? = entry else {
         log.push_str("luna: executable requires a main function or --entry NAME\n");
+
         return error DriverErr.CompilationFailed;
     }
     let bytes = build.objects<fc>(id)!;
+
     if cmd == .run_cmd {
         return linker.execute(req, bytes.ref, opts.target, opts.thin_lto, log);
     }
+
     let output = destination(req, "")!;
     linker.publish(req, bytes.ref, opts.target, opts.thin_lto, output.as_str(), log)!;
     0i32
@@ -169,5 +228,7 @@ test debug_subprograms_use_source_map_coordinates {
     std.panic.assert_eq(dump.exit_code, 0i32);
     let text = dump.payload.as_str();
     std.panic.assert(text.contains("error.fl") and text.contains("!DISubprogram"));
-    std.panic.assert(text.contains("line: 5,") and text.contains("line: 9,") and text.contains("line: 13,"));
+    std
+        .panic
+        .assert(text.contains("line: 5,") and text.contains("line: 9,") and text.contains("line: 13,"));
 }

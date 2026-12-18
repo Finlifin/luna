@@ -163,8 +163,13 @@ pub fn eval_tier0(
     .workspace: ?*memo.ComptimeMemo = null,
     .session: ?*meta_session.MetaSession = null,
     .generated: ?*?luna_fcu.SynthDefinition = null,
-) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr TermId where A :- Allocator, quote a: lift *A {
-    let root? = (if expression.is_some() { expression } else { body.root.* }) else { return error ComptimeErr.InvalidBody; }
+) -> #[
+    comptime_host_observe,
+    comptime_side_effect,
+] !ComptimeErr TermId where A :- Allocator, quote a: lift *A {
+    let root? = (if expression.is_some() { expression } else { body.root.* }) else {
+        return error ComptimeErr.InvalidBody;
+    }
     let ty? = body.ty_of(root) else { return error ComptimeErr.InvalidBody; }
     let mut_args = values(args);
     var vm = kernel.Vm.new(pool, budget.*, .workspace = workspace);
@@ -201,16 +206,37 @@ pub fn eval_body_comptime(
     .workspace: ?*memo.ComptimeMemo = null,
     .session: ?*meta_session.MetaSession = null,
     .generated: ?*?luna_fcu.SynthDefinition = null,
-) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr TermId where A :- Allocator, quote a: lift *A {
+) -> #[
+    comptime_host_observe,
+    comptime_side_effect,
+] !ComptimeErr TermId where A :- Allocator, quote a: lift *A {
     let flags = body.flags.*;
     if flags.has_loops or body.expr_count() > 64usize {
         let bc = compile_body_to_bc(body)!;
-        return eval_bytecode(pool, bc.ref, args, budget, .workspace = workspace, .session = session, .generated = generated)#;
+        return eval_bytecode(
+            pool,
+            bc.ref,
+            args,
+            budget,
+            .workspace = workspace,
+            .session = session,
+            .generated = generated,
+        )#;
     }
-    eval_tier0(pool, body, args, budget, .workspace = workspace, .session = session, .generated = generated)#
+    eval_tier0(
+        pool,
+        body,
+        args,
+        budget,
+        .workspace = workspace,
+        .session = session,
+        .generated = generated,
+    )#
 }
 
-pub fn compile_body_to_bc(body: *BodyIr<.A = A, .allocator = a>) -> !ComptimeErr ComptimeBc<> where A :- Allocator, quote a: lift *A {
+pub fn compile_body_to_bc(
+    body: *BodyIr<.A = A, .allocator = a>,
+) -> !ComptimeErr ComptimeBc<> where A :- Allocator, quote a: lift *A {
     var code = bytecode.create(body.owner.*);
     let args = Vec<ComptimeVal>.new();
     let _ =

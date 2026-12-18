@@ -54,7 +54,13 @@ fn formatted(source: str) -> String<> {
 test parentheses_and_aligned_comments {
     let input = "fn f(x:u32)->u32{let a=x; -- one\nlet abc=a; -- two\n(abc + 1u32)}";
     let result = formatted(input);
-    std.panic.assert_eq(result.as_str(), "fn f(x: u32) -> u32 {\n    let a = x;   -- one\n    let abc = a; -- two\n    (abc + 1u32)\n}\n");
+    std
+        .panic
+        .assert_eq(
+            result.as_str(),
+            "fn f(x: u32) -> u32 {\n    let a = x;   -- one\n    let abc = a; -- two\n"
+            "    (abc + 1u32)\n}\n",
+        );
 }
 
 test disabled_and_skipped_items {
@@ -79,14 +85,18 @@ test comments_at_both_file_boundaries {
 }
 
 test directives_restore_outer_style {
-    let source = "fn c(){\n--% .tab_spaces 2, .normalize_comments true\nif true {\n--inside\n1u32}}\nfn d(){\n--outside\n2u32}";
+    let source =
+        "fn c(){\n--% .tab_spaces 2, .normalize_comments true\nif true {\n--inside\n1u32}}\nfn d(){\n"
+        "--outside\n2u32}";
     let text = formatted(source);
     std.panic.assert(text.contains("    if true {\n      -- inside\n      1u32\n    }"));
     std.panic.assert(text.contains("fn d() {\n    --outside\n    2u32\n}"));
 }
 
 test disabled_bytes_and_preserved_alignment {
-    let source = "--% .off\r\nfn \t raw ( ) {  --bytes\r\n\t(1)  }\r\n--% .on\r\n--% .skip\r\nfn  verbatim()  {\r\n  2\r\n}\r\n";
+    let source =
+        "--% .off\r\nfn \t raw ( ) {  --bytes\r\n\t(1)  }\r\n--% .on\r\n--% .skip\r\n"
+        "fn  verbatim()  {\r\n  2\r\n}\r\n";
     let text = formatted(source);
     std.panic.assert_eq(text.as_str(), source);
     let kept = formatted("fn f(){\n--% .preserve\n  if true {\n      let    v=3;\n      v\n  }\n}");
@@ -98,7 +108,12 @@ test width_newline_and_where {
     let text = formatted(source);
     std.panic.assert(text.contains("    call(\r\n        1,\r\n        2,\r\n        3\r\n    )\r\n}"));
     let clauses = formatted("fn f(x:T)->T where T,requires T :- Eq, { (x) }");
-    std.panic.assert_eq(clauses.as_str(), "fn f(x: T) -> T\nwhere\n    T,\n    requires T :- Eq,\n{\n    (x)\n}\n");
+    std
+        .panic
+        .assert_eq(
+            clauses.as_str(),
+            "fn f(x: T) -> T\nwhere\n    T,\n    requires T :- Eq,\n{\n    (x)\n}\n",
+        );
 }
 
 test import_barriers_and_directives {
@@ -132,15 +147,16 @@ test arena_and_unified_diff {
 }
 
 {-
-    These repository files are checked by Stage-0 luna fmt with the
-    root flurryfmt.fl. Compare full output, including comments and
+    These repository files are checked by Stage-0 luna fmt with their
+    nearest flurryfmt.fl. Compare full output, including comments and
     final LF, against that checked-in spelling.
 -}
 fn stage_zero(path: str) {
     let source = std.fs.read_to_string(path)! {
         _ => std.panic.panic("source"),
     }
-    let config = std.fs.read_to_string("flurryfmt.fl")! {
+    let style = if path.starts_with("compiler-neo/") { "compiler-neo/flurryfmt.fl" } else { "flurryfmt.fl" }
+    let config = std.fs.read_to_string(style)! {
         _ => std.panic.panic("config"),
     }
     let settings = FormatSettings<>.parse(config.as_str())! {
@@ -181,7 +197,12 @@ test stage_zero_repository_formatting {
 
 test pattern_parentheses_and_statement_boundary {
     let result = formatted("fn h(v:T){let (x)=v; if true {(x)} x}");
-    std.panic.assert_eq(result.as_str(), "fn h(v: T) {\n    let (x) = v;\n    if true {\n        (x)\n    }\n    x\n}\n");
+    std
+        .panic
+        .assert_eq(
+            result.as_str(),
+            "fn h(v: T) {\n    let (x) = v;\n    if true {\n        (x)\n    }\n    x\n}\n",
+        );
 }
 
 test import_order_ignores_whitespace_and_respects_eof_comment {
@@ -211,7 +232,9 @@ test clause_groups_and_boolean_continuations {
 }
 
 test compound_initializer_and_statement_arm {
-    let source = "fn f(x:?bool){var state=0;let y?=unsafe {let v=x; v} else{return;} y match { false=>{state=1;},true=>{state}, }}";
+    let source =
+        "fn f(x:?bool){var state=0;let y?=unsafe {let v=x; v} else{return;} y match { "
+        "false=>{state=1;},true=>{state}, }}";
     let text = formatted(source);
     std.panic.assert(text.contains("} else {\n        return;\n    }"));
     std.panic.assert(text.contains("false => {\n            state = 1;\n        },"));
@@ -228,7 +251,8 @@ test comments_keep_statement_and_item_boundaries {
 }
 
 test disabled_region_ends_at_its_own_brace {
-    let t = formatted("fn f() { --% .off\n let   x = 1;\n if true { call(  x ); }\n  }\nfn g(a:u32)->u32{a}");
+    let t =
+        formatted("fn f() { --% .off\n let   x = 1;\n if true { call(  x ); }\n  }\nfn g(a:u32)->u32{a}");
     std.panic.assert(t.contains("\n let   x = 1;\n if true { call(  x ); }\n}\n\nfn g(a: u32) -> u32 {"));
     let r = formatted("fn f(){\n--% .off\n if true {\n--% .on\nlet y=2;\n}\nlet z=3;}");
     std.panic.assert(r.contains(" if true {\n--% .on\n        let y = 2;\n    }\n    let z = 3;"));
@@ -250,7 +274,11 @@ test expression_groups_use_the_remaining_width {
 
 test import_group_breaks_include_both_braces {
     let paths = formatted("--% .max_width 36\npub use effects.{AmbientBuild, AmbientIO, AmbientType};");
-    std.panic.assert(paths.contains("pub use effects.{\n    AmbientBuild,\n    AmbientIO,\n    AmbientType\n};"));
+    std
+        .panic
+        .assert(
+            paths.contains("pub use effects.{\n    AmbientBuild,\n    AmbientIO,\n    AmbientType\n};"),
+        );
     let short = formatted("--% .max_width 36\npub use effects.{A, B};");
     std.panic.assert(short.contains("pub use effects.{A, B};"));
 }
@@ -258,7 +286,8 @@ test import_group_breaks_include_both_braces {
 test argument_groups_isolate_infix_and_nested_lists {
     let call = formatted("--% .max_width 20, .use_small_heuristics .max\nfn f(){foo(a + b, c + d)}");
     std.panic.assert(call.contains("    foo(\n        a + b,\n        c + d\n    )"));
-    let nested = formatted("--% .max_width 24, .use_small_heuristics .max\nfn f(){outer(inner(one, two), x + y)}");
+    let nested =
+        formatted("--% .max_width 24, .use_small_heuristics .max\nfn f(){outer(inner(one, two), x + y)}");
     std.panic.assert(nested.contains("    outer(\n        inner(one, two),\n        x + y\n    )"));
     let signature = formatted("--% .max_width 28\nfn f(x:T)->T where T,requires T :- Eq { x }");
     std.panic.assert(signature.contains("-> T\nwhere\n    T,\n    requires T :- Eq\n{"));
@@ -267,7 +296,9 @@ test argument_groups_isolate_infix_and_nested_lists {
 test collection_and_parameter_groups_align_their_own_closers {
     let code =
         formatted(
-            "--% .max_width 25, .use_small_heuristics .max\nfn sample(alpha: Alpha,beta:Beta) {let a=(alpha + b,c + d);let b=[alpha + b,c + d];let c=Point {x: alpha + b, y: c + d};}",
+            "--% .max_width 25, .use_small_heuristics .max\n"
+            "fn sample(alpha: Alpha,beta:Beta) {let a=(alpha + b,c + d);let b=[alpha + b,c + d];let "
+            "c=Point {x: alpha + b, y: c + d};}",
         );
     std.panic.assert(code.contains("fn sample(\n    alpha: Alpha,\n    beta: Beta\n) {"));
     std.panic.assert(code.contains("let a = (\n        alpha + b,\n        c + d\n    );"));
@@ -276,52 +307,95 @@ test collection_and_parameter_groups_align_their_own_closers {
 }
 
 test two_branches_share_the_fit_decision {
-    let short = formatted("--% .max_width 44, .use_small_heuristics .max\nfn choose(p:bool){let x=if p {1} else {2} x}");
+    let short =
+        formatted(
+            "--% .max_width 44, .use_small_heuristics .max\nfn choose(p:bool){let x=if p {1} else {2} x}",
+        );
     std.panic.assert(short.contains("    let x = if p { 1 } else { 2 }\n    x\n"));
-    let long = formatted("--% .max_width 44, .use_small_heuristics .max\nfn choose(p:bool){if p { 1 } else { a_long_name_for_a_large_alternative }}");
-    std.panic.assert(long.contains("    if p {\n        1\n    } else {\n        a_long_name_for_a_large_alternative\n    }"));
-    let nested = formatted("--% .use_small_heuristics .max\nfn f(){if x {first} else if y {second} else {third}}");
+    let long =
+        formatted(
+            "--% .max_width 44, .use_small_heuristics .max\n"
+            "fn choose(p:bool){if p { 1 } else { a_long_name_for_a_large_alternative }}",
+        );
+    std
+        .panic
+        .assert(
+            long
+                .contains(
+                    "    if p {\n        1\n    } else {\n"
+                    "        a_long_name_for_a_large_alternative\n    }",
+                ),
+        );
+    let nested =
+        formatted("--% .use_small_heuristics .max\nfn f(){if x {first} else if y {second} else {third}}");
     std.panic.assert(nested.contains("} else if y {\n        second\n    } else {\n        third"));
 }
 
 test expanded_chain_restores_the_surrounding_indent {
     let code =
         formatted(
-            "--% .max_width 44, .use_small_heuristics .max\nimpl:writer W {fn call(*self){let x=self.stream.write(argument_number_one,argument_number_two,); next(x);}}",
+            "--% .max_width 44, .use_small_heuristics .max\n"
+            "impl:writer W {fn call(*self){let x=self.stream.write(argument_number_one,"
+            "argument_number_two,); next(x);}}",
         );
     std.panic.assert(code.contains("impl:writer W {"));
     std
         .panic
         .assert(
-            code.contains("let x =\n            self\n                .stream\n                .write(\n                    argument_number_one,"),
+            code
+                .contains(
+                    "let x =\n            self\n                .stream\n                .write(\n"
+                    "                    argument_number_one,",
+                ),
         );
     std.panic.assert(code.contains("                );\n        next(x);"));
 }
 
 test wide_headers_and_pattern_alternatives_have_distinct_indents {
     let header =
-        formatted("--% .max_width 44, .use_small_heuristics .max\nfn flag(x:u32){if first(x) or second(x) or third(x) or last(x){accept(x);}}");
+        formatted(
+            "--% .max_width 44, .use_small_heuristics .max\n"
+            "fn flag(x:u32){if first(x) or second(x) or third(x) or last(x){accept(x);}}",
+        );
     std.panic.assert(header.contains("    if\n        first(x)\n            or second(x)"));
     std.panic.assert(header.contains("or last(x)\n    {\n        accept(x);"));
-    let alt = formatted("--% .max_width 44\nfn on(v:u32){v match {1u32 or 2u32 or 3u32 or 4u32 or 5u32=>123u32,6u32..=8u32=>0u32,}}");
+    let alt =
+        formatted(
+            "--% .max_width 44\nfn on(v:u32){v match {1u32 or 2u32 or 3u32 or 4u32 or "
+            "5u32=>123u32,6u32..=8u32=>0u32,}}",
+        );
     std.panic.assert(alt.contains("        1u32\n        or 2u32\n        or 3u32"));
     std.panic.assert(alt.contains("6u32..=8u32 => 0u32"));
 }
 
 test generic_impl_pressure_stops_at_hard_where_boundaries {
     let code =
-        formatted("--% .max_width 74, .use_small_heuristics .max\nimpl Convert for Value<.A=A,.allocator=a> where A:-Allocator,quote a:lift *A {}");
+        formatted(
+            "--% .max_width 74, .use_small_heuristics .max\n"
+            "impl Convert for Value<.A=A,.allocator=a> where A:-Allocator,quote a:lift *A {}",
+        );
     std
         .panic
-        .assert(code.contains("impl Convert\n    for Value<\n        .A = A,\n        .allocator = a> where A :- Allocator, quote a: lift *A {}"));
-    let bounds = formatted("--% .max_width 52, .use_small_heuristics .max\nimpl Try<A,B> where A :- First,B :- Second, {}");
+        .assert(
+            code
+                .contains(
+                    "impl Convert\n    for Value<\n        .A = A,\n"
+                    "        .allocator = a> where A :- Allocator, quote a: lift *A {}",
+                ),
+        );
+    let bounds =
+        formatted(
+            "--% .max_width 52, .use_small_heuristics .max\nimpl Try<A,B> where A :- First,B :- Second, {}",
+        );
     std.panic.assert(bounds.contains("impl Try<A, B>\nwhere\n    A :- First,\n    B :- Second,\n{}"));
 }
 
 test nested_delimiters_keep_their_own_separators {
     let code =
         formatted(
-            "--% .max_width 74, .use_small_heuristics .max\nfn f(){a.b().sort_by(|left,right| left.cmp_ref(right));}\nfn p(x:*Slice<u32>){x.*[0usize].*}",
+            "--% .max_width 74, .use_small_heuristics .max\n"
+            "fn f(){a.b().sort_by(|left,right| left.cmp_ref(right));}\n"
+            "fn p(x:*Slice<u32>){x.*[0usize].*}",
         );
     std.panic.assert(code.contains("a.b().sort_by(|left, right| left.cmp_ref(right));"));
     std.panic.assert(code.contains("x.*[0usize].*"));
@@ -330,32 +404,65 @@ test nested_delimiters_keep_their_own_separators {
 test guarded_arms_count_the_tail_and_terminator {
     let code =
         formatted(
-            "--% .max_width 74, .use_small_heuristics .max\nfn guard(v:u32){v match {1u32 if yes(v) and yes(v) and yes(v)=>choose(v,one,two,three),_=>0u32,}}",
+            "--% .max_width 74, .use_small_heuristics .max\n"
+            "fn guard(v:u32){v match {1u32 if yes(v) and yes(v) and "
+            "yes(v)=>choose(v,one,two,three),_=>0u32,}}",
         );
-    std.panic.assert(code.contains("1u32\n            if yes(v) and yes(v) and yes(v) => choose(v, one, two, three),"));
+    std
+        .panic
+        .assert(
+            code
+                .contains(
+                    "1u32\n            if yes(v) and yes(v) and yes(v) => choose(v, one, two, three),",
+                ),
+        );
 }
 
 test nested_left_operand_uses_the_parent_indentation_once {
     let code =
         formatted(
-            "--% .max_width 52, .use_small_heuristics .max\nfn conditional(){first_check and ((very_long_left_value and very_long_right_value) or (other_left and other_right))}",
+            "--% .max_width 52, .use_small_heuristics .max\n"
+            "fn conditional(){first_check and ((very_long_left_value and very_long_right_value) or "
+            "(other_left and other_right))}",
         );
     std
         .panic
-        .assert(code.contains("and ((very_long_left_value\n            and very_long_right_value)\n            or (other_left and other_right))"));
+        .assert(
+            code
+                .contains(
+                    "and ((very_long_left_value\n            and very_long_right_value)\n"
+                    "            or (other_left and other_right))",
+                ),
+        );
 }
 
 test outcomes_keep_their_continuation_through_expanded_calls {
     let code =
         formatted(
-            "--% .max_width 52, .use_small_heuristics .max\nfn check(v:u32) where outcomes modify(v) and kill(first_state(),second_state(),third_state(),) and system(), {}",
+            "--% .max_width 52, .use_small_heuristics .max\n"
+            "fn check(v:u32) where outcomes modify(v) and "
+            "kill(first_state(),second_state(),third_state(),) and system(), {}",
         );
-    std.panic.assert(code.contains("    outcomes\n        modify(v)\n            and kill(\n                first_state(),"));
-    std.panic.assert(code.contains("                third_state(),\n            )\n            and system(),\n{}"));
+    std
+        .panic
+        .assert(
+            code
+                .contains(
+                    "    outcomes\n        modify(v)\n            and kill(\n"
+                    "                first_state(),",
+                ),
+        );
+    std
+        .panic
+        .assert(
+            code.contains("                third_state(),\n            )\n            and system(),\n{}"),
+        );
 }
 
 test aligned_run_is_independent_of_the_preceding_comment {
-    let source = "fn comments() {\n    let x = 1; -- independent\n    let wide = 2; -- first\n    let a = 3;    -- second\n}\n";
+    let source =
+        "fn comments() {\n    let x = 1; -- independent\n    let wide = 2; -- first\n"
+        "    let a = 3;    -- second\n}\n";
     let code = formatted(source);
     std.panic.assert_eq(code.as_str(), source);
 }

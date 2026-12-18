@@ -96,10 +96,15 @@ where
     }
 
     fn tok(*self) -> TokenId = TokenId.new(self.pos.*.as(u32)).unwrap();
+
     fn peek(*self) -> TokenKind = self.at(self.pos.*).kind;
+
     fn ahead(*self, n: usize) -> TokenKind = self.at(self.pos.* + n).kind;
+
     fn prev(*self) -> TokenKind = self.at(self.pos.*.saturating_sub(1usize)).kind;
+
     fn sym(*self) -> ?SymId = self.at(self.pos.*).sym;
+
     fn text(*self) -> &map.buffer() str = self.tree.token_text(self.tok()).unwrap_or("");
 
     fn bump(*self) {
@@ -111,7 +116,10 @@ where
     -- Only an exact separated ">" can close a delimited type list.
     -- Longer operators retain their full suffix in expression position.
     fn at_kind(*self, kind: TokenKind) -> bool {
-        self.peek() == kind or (kind == TokenKind.punct_gt and self.peek() == TokenKind.sep_gt and self.at(self.pos.*).len == 1u32)
+        self.peek() == kind
+            or (kind == TokenKind.punct_gt
+                and self.peek() == TokenKind.sep_gt
+                and self.at(self.pos.*).len == 1u32)
     }
 
     fn eat(*self, kind: TokenKind) -> bool {
@@ -121,7 +129,11 @@ where
     }
 
     fn mark(*self) -> ParseCheckpoint {
-        ParseCheckpoint { first_token: self.tok(), node_count: self.tree.len(), extra_len: self.pending.len() }
+        ParseCheckpoint {
+            first_token: self.tok(),
+            node_count: self.tree.len(),
+            extra_len: self.pending.len(),
+        }
     }
 
     fn last_id(*self) -> AstId = self.pending.get(self.pending.len() - 1usize).unwrap();
@@ -149,21 +161,38 @@ where
         (range.len'bitvec ++ range.start'bitvec).as(u64)
     }
 
-    fn finish(*self, cp: ParseCheckpoint, tag: AstTag, .name: ?SymId = null, .focus: ?TokenId = null, .header: ?Header = null) -> !AllocErr void {
+    fn finish(
+        *self,
+        cp: ParseCheckpoint,
+        tag: AstTag,
+        .name: ?SymId = null,
+        .focus: ?TokenId = null,
+        .header: ?Header = null,
+    ) -> !AllocErr void {
         let first = cp.first_token;
         let end = self.pos.*.saturating_sub(1usize);
         let last = TokenId.new(end.max(first.index()).as(u32)).unwrap();
         let lo = self.at(first.index()).start;
         let hi = self.at(last.index()).end();
         let span = ItemRelSpan.direct(lo - self.origin.*, hi - lo).unwrap();
-        var links = AstLinks { name: name, focus: focus, parent: null, ordinal: 0u32, children: ExtraSlice.EMPTY, header: null }
+        var links = AstLinks {
+            name: name,
+            focus: focus,
+            parent: null,
+            ordinal: 0u32,
+            children: ExtraSlice.EMPTY,
+            header: null,
+        }
+
         if header is info? do {
             links.header = self.tree.modifiers.len().as(u32);
             self.tree.modifiers.try_push(info)!;
         }
+
         let data = self.pack_children(tag, cp.extra_len, links.ref)!;
         let id = self.tree.try_push_node(tag, data, span, first, last)!;
         self.tree.cold.col_set(.links, id.index(), links);
+
         for idx in cp.extra_len..self.pending.len() {
             let child = self.pending.get(idx).unwrap();
             var edge = self.tree.links(child);
@@ -171,6 +200,7 @@ where
             edge.ordinal = (idx - cp.extra_len).as(u32);
             self.tree.cold.col_set(.links, child.index(), edge);
         }
+
         self.pending.truncate(cp.extra_len);
         self.pending.try_push(id)
     }
@@ -196,13 +226,22 @@ where
             self.parse_top()!;
         }
         self.origin.* = 0u32;
-        let cp = ParseCheckpoint { first_token: TokenId.new(0u32).unwrap(), node_count: 0usize, extra_len: 0usize }
+        let cp = ParseCheckpoint {
+            first_token: TokenId.new(0u32).unwrap(),
+            node_count: 0usize,
+            extra_len: 0usize,
+        }
         self.finish(cp, .file_scope)!;
         self.tree.set_root(self.last_id());
         self.tree.had_errors.* = not self.issues.is_empty();
     }
 
-    fn record_item(*self, start: TokenId, .header: Digest128 = Digest128.ZERO, .body: Digest128 = Digest128.ZERO) -> !AllocErr void {
+    fn record_item(
+        *self,
+        start: TokenId,
+        .header: Digest128 = Digest128.ZERO,
+        .body: Digest128 = Digest128.ZERO,
+    ) -> !AllocErr void {
         let node = self.last_id();
 
         -- Top-level statements consume their separator outside the expression.

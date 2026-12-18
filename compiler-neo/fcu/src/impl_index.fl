@@ -53,6 +53,7 @@ pub enum ImplRequirement {
 derive Clone, Copy, Eq, Debug for ImplRequirement;
 
 pub const BLANKET: u32 = u32.MAX;
+
 pub const NAMED: u32 = 0xFFFF_FFFEu32;
 
 -- Keep the complete declaration handle and its namespace separate.
@@ -73,11 +74,15 @@ struct Head {
 derive Clone, Copy for Head;
 
 impl Head {
-    fn of(pool: *SemanticPool<.A = A, .allocator = a>, core: TermId) -> ?Self where A :- Allocator, quote a: lift *A {
+    fn of(
+        pool: *SemanticPool<.A = A, .allocator = a>,
+        core: TermId,
+    ) -> ?Self where A :- Allocator, quote a: lift *A {
         return null while not pool.contains(core);
         let tag = pool.tag_of(core);
         let raw = when {
-            tag == RawTermTag.NOMINAL_NULLARY or tag == RawTermTag.TRAIT_OBJECT_NULLARY => pool.data_of(core),
+            tag == RawTermTag.NOMINAL_NULLARY
+                or tag == RawTermTag.TRAIT_OBJECT_NULLARY => pool.data_of(core),
             tag == RawTermTag.NOMINAL
                 or tag == RawTermTag.TRAIT_OBJECT
                 or tag == RawTermTag.NORMAL_FORM_TYPE
@@ -129,12 +134,17 @@ pub struct FrozenImplIndex {
 
 impl ImplIndexBuilder {
     pub fn new() -> Self {
-        Self { candidates: Vec<Candidate>.new(), terms: Vec<TermId>.new(), obligations: Vec<ImplRequirement>.new() }
+        Self {
+            candidates: Vec<Candidate>.new(),
+            terms: Vec<TermId>.new(),
+            obligations: Vec<ImplRequirement>.new(),
+        }
     }
 
     pub fn terms(*self, values: Slice<TermId>) -> ExtraSlice
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.terms.buffer(), .heap) and system(),
+        outcomes
+            modify(self) and read(.heap) and write(.heap) and kill(self.terms.buffer(), .heap) and system(),
     {
         let r = ExtraSlice.new(self.terms.len().as(u32), values.len().as(u32)).unwrap();
         self.terms.extend_from_slice(values);
@@ -143,7 +153,12 @@ impl ImplIndexBuilder {
 
     pub fn requirements(*self, values: Slice<ImplRequirement>) -> ExtraSlice
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.obligations.buffer(), .heap) and system(),
+        outcomes
+            modify(self)
+                and read(.heap)
+                and write(.heap)
+                and kill(self.obligations.buffer(), .heap)
+                and system(),
     {
         let r = ExtraSlice.new(self.obligations.len().as(u32), values.len().as(u32)).unwrap();
         self.obligations.extend_from_slice(values);
@@ -152,7 +167,12 @@ impl ImplIndexBuilder {
 
     pub fn add(*self, head: u32, e: ImplEntry) -> bool
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.candidates.buffer(), .heap) and system(),
+        outcomes
+            modify(self)
+                and read(.heap)
+                and write(.heap)
+                and kill(self.candidates.buffer(), .heap)
+                and system(),
     {
         return false while head > 255u32 and head != BLANKET;
 
@@ -178,7 +198,12 @@ impl ImplIndexBuilder {
 
     fn insert(*self, head: Head, e: ImplEntry) -> bool
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.candidates.buffer(), .heap) and system(),
+        outcomes
+            modify(self)
+                and read(.heap)
+                and write(.heap)
+                and kill(self.candidates.buffer(), .heap)
+                and system(),
     {
         return false while e.lane != 0u8 or (e.inherent and head.tag == BLANKET);
         return false while e.args.end_usize() > self.terms.len()
@@ -202,20 +227,25 @@ impl ImplIndexBuilder {
                         let l = b.key();
                         when {
                             k != l => k.cmp(l.ref),
-                            a.entry.precision != b.entry.precision => b.entry.precision.cmp(a.entry.precision.ref),
-                            a.entry.priority != b.entry.priority => b.entry.priority.cmp(a.entry.priority.ref),
+                            a.entry.precision
+                                != b.entry.precision => b.entry.precision.cmp(a.entry.precision.ref),
+                            a.entry.priority
+                                != b.entry.priority => b.entry.priority.cmp(a.entry.priority.ref),
                             else => a.entry.impl_decl.cmp(b.entry.impl_decl.ref),
                         }
                     },
             );
         var buckets = OrderedMap<Bucket, ExtraSlice>.new();
         var i = 0usize;
+
         while i < rows.len() {
             let key = rows.get(i).unwrap().key();
             let start = i;
+
             while i < rows.len() and rows.get(i).unwrap().key() == key {
                 i += 1usize;
             }
+
             let _ = buckets.insert(key, ExtraSlice.new(start.as(u32), (i - start).as(u32)).unwrap());
         }
         FrozenImplIndex { buckets: buckets, rows: rows, terms: terms, obligations: obligations }
@@ -224,6 +254,7 @@ impl ImplIndexBuilder {
 
 impl FrozenImplIndex {
     pub fn new() -> Self = ImplIndexBuilder.new().freeze();
+
     pub fn len(*self) -> usize = self.rows.len();
 
     pub fn bucket(*self, trait_decl: DeclId, head: u32) -> ExtraSlice {
@@ -243,7 +274,10 @@ impl FrozenImplIndex {
     }
 
     pub fn named(*self, decl: DeclId) -> ExtraSlice {
-        self.buckets.get(Bucket { owner: decl.raw_u32(), family: 0u32, head: NAMED }).unwrap_or(ExtraSlice.EMPTY)
+        self
+            .buckets
+            .get(Bucket { owner: decl.raw_u32(), family: 0u32, head: NAMED })
+            .unwrap_or(ExtraSlice.EMPTY)
     }
 
     pub fn entry(*self, index: usize) -> ?ImplEntry {
@@ -252,5 +286,6 @@ impl FrozenImplIndex {
     }
 
     pub fn term(*self, index: usize) -> ?TermId = self.terms.get(index);
+
     pub fn requirement(*self, index: usize) -> ?ImplRequirement = self.obligations.get(index);
 }

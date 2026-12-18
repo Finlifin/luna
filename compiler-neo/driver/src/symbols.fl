@@ -12,7 +12,8 @@ struct Cursor {
     at: usize = 0usize,
 }
 
-fn direct(b: u8) -> bool = (b >= 48u8 and b <= 57u8) or (b >= 65u8 and b <= 90u8) or (b >= 97u8 and b <= 122u8) or b == 95u8;
+fn direct(b: u8) -> bool =
+    (b >= 48u8 and b <= 57u8) or (b >= 65u8 and b <= 90u8) or (b >= 97u8 and b <= 122u8) or b == 95u8;
 
 fn hex(b: u8) -> ?u8 {
     return b - 48u8 while b >= 48u8 and b <= 57u8;
@@ -52,6 +53,7 @@ impl Cursor {
         let escaped = self.eat(120u8);
         let n? = self.number(true) else { return false; }
         return false while n > self.bytes.*.len() - self.at.*;
+
         var data = Vec<u8>.new();
         var plain = true;
         for _ in 0usize..n {
@@ -64,14 +66,17 @@ impl Cursor {
             } else {
                 first
             }
+
             return false while b == 0u8;
             plain = plain and direct(b);
             data.push(b);
         }
+
         return false while escaped == plain;
         let text = String<>.from_utf8(data.as_slice())! {
             _ => return false,
         }
+
         out.push_str(text.as_str());
         true
     }
@@ -94,10 +99,12 @@ impl Cursor {
         return false while n > self.bytes.*.len() - self.at.*;
         return true while n == 0usize;
         out.push_str("<");
+
         for i in 0usize..n {
             if i != 0usize {
                 out.push_str(", ");
             }
+
             let arg? = self.take() else { return false; }
             arg match {
                 107u8 => out.push_str("‹value›"),
@@ -105,10 +112,12 @@ impl Cursor {
                 116u8 => {
                     while true {
                         let k? = self.take() else { return false; }
+
                         if k == 112u8 or k == 113u8 {
                             out.push_str(if k == 112u8 { "*" } else { "?" });
                             continue;
                         }
+
                         k match {
                             117u8 or 105u8 or 102u8 => {
                                 let n? = self.number(true) else { return false; }
@@ -119,6 +128,7 @@ impl Cursor {
                                 } else {
                                     "f"
                                 }
+
                                 std.fmt.format_into(out, "{}{}", prefix, n);
                             },
                             98u8 => out.push_str("bool"),
@@ -130,14 +140,17 @@ impl Cursor {
                             100u8 => {
                                 return false while not self.path(out) or not self.args(out, depth + 1usize);
                             },
+
                             _ => return false,
                         }
                         break;
                     }
                 },
+
                 _ => return false,
             }
         }
+
         out.push_str(">");
         true
     }
@@ -172,6 +185,7 @@ fn decode(name: str) -> ?Symbol {
     let bytes = str_as_bytes(name);
     let end = bytes.len() - 33usize;
     return null while bytes[end].* != 72u8;
+
     let kind = bytes[4usize].* match {
         70u8 => "fn",
         77u8 => "method",
@@ -184,14 +198,20 @@ fn decode(name: str) -> ?Symbol {
         87u8 => "wrapper",
         _ => return null,
     }
+
     for i in end + 1usize..bytes.len() {
         let b = bytes[i].*;
         return null while not ((b >= 97u8 and b <= 122u8) or (b >= 50u8 and b <= 55u8));
     }
+
     var cursor = Cursor { bytes: bytes.slice(5usize, end)? }
     var display = String<>.new();
     return null while not cursor.read_view(display.ref) or cursor.at != end - 5usize;
-    Symbol { display: display, kind: kind, digest: String<>.from_str(name.slice((end + 1usize).as(u64), bytes.len().as(u64))?) }
+    Symbol {
+        display: display,
+        kind: kind,
+        digest: String<>.from_str(name.slice((end + 1usize).as(u64), bytes.len().as(u64))?),
+    }
 }
 
 fn demangle(name: str, verbose: bool, format: OutputFormat) -> String<> {
@@ -200,8 +220,12 @@ fn demangle(name: str, verbose: bool, format: OutputFormat) -> String<> {
         name.starts_with("_FL") => "UnknownVersion",
         else => "Foreign",
     }
-    let symbol = decode(name).unwrap_or(Symbol { display: String<>.from_str(name), kind: fallback, digest: String<>.new() });
+
+    let symbol =
+        decode(name)
+            .unwrap_or(Symbol { display: String<>.from_str(name), kind: fallback, digest: String<>.new() });
     var out = String<>.new();
+
     if format matches .json or .jsonl {
         out.push_str("{\"symbol\":");
         json_quote(out.ref, name);
@@ -214,14 +238,17 @@ fn demangle(name: str, verbose: bool, format: OutputFormat) -> String<> {
         out.push_str("}");
     } else {
         out.push_str(symbol.display.as_str());
+
         if verbose {
             std.fmt.format_into(out.ref, " [{}", symbol.kind);
             if not symbol.digest.is_empty() {
                 std.fmt.format_into(out.ref, ", {}", symbol.digest.as_str());
             }
+
             out.push_str("]");
         }
     }
+
     out.push_str("\n");
     out
 }
@@ -234,5 +261,9 @@ test fl3_exact_views_and_passthrough {
     std.panic.assert_eq(demangle("_FL3F", true, .text).as_str(), "_FL3F [Malformed]\n");
     std.panic.assert_eq(demangle("main", false, .text).as_str(), "main\n");
     std.panic.assert(decode("_FL3FP4_demoN4_bumpG000_Hu2lg3vc4ejhe5isyhjcos5aap6ocasxb").is_none());
-    std.panic.assert(decode("_FL3FP4_demoN4_bumpG18446744073709551616_Hu2lg3vc4ejhe5isyhjcos5aap6ocasxb").is_none());
+    std
+        .panic
+        .assert(
+            decode("_FL3FP4_demoN4_bumpG18446744073709551616_Hu2lg3vc4ejhe5isyhjcos5aap6ocasxb").is_none(),
+        );
 }

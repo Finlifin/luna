@@ -62,6 +62,7 @@ impl DeclColumns {
     }
 
     fn first_local(*self) -> u32 = self.base.*;
+
     fn len(*self) -> usize = self.meta.len();
 
     fn local_index(*self, id: DeclId) -> ?usize {
@@ -84,12 +85,20 @@ impl DeclColumns {
         )
     }
 
-    fn add(*self, .name: SymId = SymId.EMPTY, .module: u32 = 0u32, .exported: bool = false, .transparent: bool = false) -> DeclId
+    fn add(
+        *self,
+        .name: SymId = SymId.EMPTY,
+        .module: u32 = 0u32,
+        .exported: bool = false,
+        .transparent: bool = false,
+    ) -> DeclId
     where
         outcomes modify(self) and read(.heap) and write(.heap) and kill(self.columns(), .heap) and system(),
     {
         let id = DeclId.new(self.base.* + self.len().as(u32)).unwrap();
-        self.meta.push(DeclMeta { name: name, module: module, exported: exported, transparent: transparent });
+        self
+            .meta
+            .push(DeclMeta { name: name, module: module, exported: exported, transparent: transparent });
         self.sources.push(null);
         self.signatures.push(null);
         self.values.push(null);
@@ -104,11 +113,13 @@ impl DeclColumns {
     where
         A :- Allocator,
         quote a: lift *A,
-        outcomes modify(self, hir) and read(.heap) and write(.heap) and kill(self.columns(), .heap) and system(),
+        outcomes
+            modify(self, hir) and read(.heap) and write(.heap) and kill(self.columns(), .heap) and system(),
     {
         let start = self.base.* + self.len().as(u32);
         let file = hir.file.*;
         let owners = hir.owners_slice();
+
         for i in 0usize..owners.len() {
             let owner = owners[i].*;
 
@@ -117,11 +128,22 @@ impl DeclColumns {
             -- publish a transparent BodyIr. Nested members are indexed
             -- through their owners, outside the module export namespace.
             let member = owner.lexical_parent.is_some() or owner.name == SymId.EMPTY;
-            let id = self.add(.name = owner.name, .module = owner.module.raw_u32(), .exported = owner.visibility == Visibility.public and not member);
+            let id =
+                self
+                    .add(
+                        .name = owner.name,
+                        .module = owner.module.raw_u32(),
+                        .exported = owner.visibility == Visibility.public and not member,
+                    );
             let start = hir.diag_span(owner.node).unwrap().start;
             let rel = hir.node(owner.node).unwrap().span;
             let origin = if rel.is_expansion() { start } else { start - rel.rel_start }
-            self.sources.set(self.local_index(id).unwrap(), DeclSource { pkg: hir.pkg.*, byte_origin: origin, file: file, owner: owner });
+            self
+                .sources
+                .set(
+                    self.local_index(id).unwrap(),
+                    DeclSource { pkg: hir.pkg.*, byte_origin: origin, file: file, owner: owner },
+                );
         }
         ExtraSlice.new(start, owners.len().as(u32)).unwrap()
     }
@@ -149,7 +171,12 @@ impl DeclColumns {
 
     fn set_fields(*self, id: DeclId, fields: Slice<TermId>, .kind: NominalKind = .structure) -> bool
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.fields.buffer(), .heap) and system(),
+        outcomes
+            modify(self)
+                and read(.heap)
+                and write(.heap)
+                and kill(self.fields.buffer(), .heap)
+                and system(),
     {
         let i? = self.local_index(id) else { return false; }
         let r? = ExtraSlice.new(self.fields.len().as(u32), fields.len().as(u32)) else { return false; }
@@ -161,7 +188,12 @@ impl DeclColumns {
 
     fn set_associated(*self, id: DeclId, items: Slice<DeclId>) -> bool
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.associated.buffer(), .heap) and system(),
+        outcomes
+            modify(self)
+                and read(.heap)
+                and write(.heap)
+                and kill(self.associated.buffer(), .heap)
+                and system(),
     {
         let i? = self.local_index(id) else { return false; }
         let r? = ExtraSlice.new(self.associated.len().as(u32), items.len().as(u32)) else { return false; }
@@ -172,7 +204,12 @@ impl DeclColumns {
 
     fn set_layout(*self, id: DeclId, value: TypeLayout, offsets: Slice<u64>) -> bool
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.offsets.buffer(), .heap) and system(),
+        outcomes
+            modify(self)
+                and read(.heap)
+                and write(.heap)
+                and kill(self.offsets.buffer(), .heap)
+                and system(),
     {
         let i? = self.local_index(id) else { return false; }
         return false while offsets.len() != value.fields.len_usize();
@@ -201,7 +238,12 @@ impl DeclColumns {
 
     fn append_extra(*self, words: Slice<u32>) -> ExtraSlice
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.summary_extra.buffer(), .heap) and system(),
+        outcomes
+            modify(self)
+                and read(.heap)
+                and write(.heap)
+                and kill(self.summary_extra.buffer(), .heap)
+                and system(),
     {
         let r = ExtraSlice.new(self.summary_extra.len().as(u32), words.len().as(u32)).unwrap();
         self.summary_extra.extend_from_slice(words);

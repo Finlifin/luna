@@ -16,17 +16,20 @@ fn field_type(fc: *Fcu<>, owner: TypeRef, index: u32) -> ?TypeRef {
     if fc.pool.tag_of(owner.core) == RawTermTag.RECORD {
         return null while index >= fc.pool.extra_word(owner.core, 0usize)?;
         let child = TermId.from_raw(fc.pool.extra_word(owner.core, 2usize + index.as(usize) * 2usize)?)?;
+
         return fc.pool.try_instantiate(TypeRef.with_env(child, owner.env), Slice<TypeRef>.empty()).unwrap();
     }
     let fields = luna_resolution.resource_fields(fc, owner, .all_layouts = true)! {
         _ => return null,
     }
+
     let tag = fc.pool.tag_of(owner.core);
     if tag == RawTermTag.NORMAL_FORM_TYPE or tag == RawTermTag.NOMINAL {
         let decl = DeclId.new(fc.pool.extra_word(owner.core, 0usize)?)?;
         let meta = fc.metadata(decl)! {
             _ => return null,
         }
+
         if meta.kind == .array {
             let n = TermId.from_raw(fc.pool.extra_word(owner.core, 3usize)?)?;
             let bound = fc.pool.tag_of(n).raw match {
@@ -34,6 +37,7 @@ fn field_type(fc: *Fcu<>, owner: TypeRef, index: u32) -> ?TypeRef {
                 53u8 if fc.pool.extra_word(n, 0usize) == 1u32 => fc.pool.extra_word(n, 1usize)?,
                 _ => return null,
             }
+
             return null while index >= bound;
             return fields.get(0usize);
         }
@@ -65,15 +69,24 @@ impl:projections Lower {
         error IirVerifyErr.InvalidControlTarget
     }
 
-    fn reflected_pointer(*self, frame: Frame, pointer: ExprId, selector: ExprId, variant: ?ExprId) -> !IirVerifyErr IirInstId {
+    fn reflected_pointer(
+        *self,
+        frame: Frame,
+        pointer: ExprId,
+        selector: ExprId,
+        variant: ?ExprId,
+    ) -> !IirVerifyErr IirInstId {
         let fc = self.fc.*;
         let base = self.visit(pointer)!;
         let ptr = self.out.*.ty_of(base).ok_or(IirVerifyErr.MalformedTypeRef)!.term();
         return error IirVerifyErr.MalformedTypeRef while fc.pool.tag_of(ptr) != RawTermTag.POINTER;
+
         let owner = TermId.from_raw(fc.pool.data_of(ptr)).ok_or(IirVerifyErr.MalformedTypeRef)!;
-        let receiver = TypeRef.with_env(owner, self.out.*.env_of(base).ok_or(IirVerifyErr.DanglingRuntimeEnv)!);
+        let receiver =
+            TypeRef.with_env(owner, self.out.*.env_of(base).ok_or(IirVerifyErr.DanglingRuntimeEnv)!);
         var p = Packet.new();
         p.push(base);
+
         var result_ty = frame.ty.term();
         if variant is v? do {
             let tag = self.selector(v, owner)!;
@@ -85,15 +98,19 @@ impl:projections Lower {
                 return error IirVerifyErr.InvalidControlTarget while index != 0u32;
                 payload
             }
+
             p.word(index);
             p.word(tag);
-            return error IirVerifyErr.MalformedTypeRef while fc.pool.tag_of(result_ty) != RawTermTag.OPTIONAL;
+            return error IirVerifyErr.MalformedTypeRef while fc.pool.tag_of(result_ty)
+                != RawTermTag.OPTIONAL;
             result_ty = TermId.from_raw(fc.pool.data_of(result_ty)).ok_or(IirVerifyErr.MalformedTypeRef)!;
-            return error IirVerifyErr.MalformedTypeRef while result_ty != fc.pool.alloc_term(RawTermTag.POINTER, item.core.raw_u32());
+            return error IirVerifyErr.MalformedTypeRef while result_ty
+                != fc.pool.alloc_term(RawTermTag.POINTER, item.core.raw_u32());
         } else {
             let index = self.selector(selector, owner)!;
             let item = field_type(fc, receiver, index).ok_or(IirVerifyErr.InvalidControlTarget)!;
-            return error IirVerifyErr.MalformedTypeRef while result_ty != fc.pool.alloc_term(RawTermTag.POINTER, item.core.raw_u32());
+            return error IirVerifyErr.MalformedTypeRef while result_ty
+                != fc.pool.alloc_term(RawTermTag.POINTER, item.core.raw_u32());
             p.word(index);
         }
         self.emit(frame, RawIirOp.PTR_FIELD, p.ref)

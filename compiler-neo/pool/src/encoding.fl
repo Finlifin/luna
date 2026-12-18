@@ -51,6 +51,7 @@ fn reserved(i: u32) -> Info {
         52u32..=54u32 => RawTermTag.OPTIONAL,
         _ => RawTermTag.DOMAIN_MARKER,
     }
+
     let data = i match {
         0u32..=29u32 => i,
         30u32..=34u32 => i - 30u32,
@@ -84,6 +85,7 @@ fn reserved_id(tag: RawTermTag, d: u32) -> ?TermId {
                 64u32 => 39u32,
                 _ => return null,
             },
+
         45u8 if d == 0u32 => 40u32,
         46u8 if d < 2u32 => 41u32 + d,
         52u8 if d < 2u32 => 43u32 + d,
@@ -153,13 +155,16 @@ fn role(tag: RawTermTag, i: usize, second: u32) -> Word {
                 i >= 2usize => .term,
                 else => .scalar,
             },
+
         18u8 or 44u8 => {
             -- An attributed function carries an optional ABI symbol after
             -- the unchanged return, parameters, and sort bitmap.
             let count = second.as(usize);
+
             if tag.raw == 18u8 and i == count + 2usize + (count + 15usize) / 16usize {
                 return .symbol;
             }
+
             i == 0usize or (i >= 2usize and i - 2usize < count)
         },
         19u8 or 23u8 or 61u8 => i != 1usize,
@@ -171,16 +176,19 @@ fn role(tag: RawTermTag, i: usize, second: u32) -> Word {
                 i % 2usize == 1usize => .symbol,
                 else => .term,
             },
+
         30u8 or 31u8 or 32u8 or 68u8 => {
             if i < 2usize {
                 return .decl;
             }
+
             i == 2usize or i >= (if tag.raw < 32u8 { 4usize } else { 5usize })
         },
         33u8 => {
             if i == 0usize {
                 return .decl;
             }
+
             i == 1usize or i >= 4usize
         },
         34u8
@@ -190,11 +198,13 @@ fn role(tag: RawTermTag, i: usize, second: u32) -> Word {
                 i == 0usize or i % 2usize == 1usize => .term,
                 else => .symbol,
             },
+
         54u8 if i == 0usize => return .symbol,
         60u8 or 70u8 => {
             if i == 1usize and tag.raw == 70u8 {
                 return .symbol;
             }
+
             i == 0usize or i >= 3usize
         },
         _ => false,
@@ -246,8 +256,10 @@ fn valid_shape(tag: RawTermTag, n: usize, a: u32, b: u32, c: u32, d: u32, e: u32
 
             -- An optional scalar after the ABI symbol marks a C ellipsis.
             -- The fixed arity and sort bitmap do not include that marker.
-            return n == size or (tag.raw == 18u8 and (n == size + 1usize or (n == size + 2usize and last == 1u32)));
+            return n == size
+                or (tag.raw == 18u8 and (n == size + 1usize or (n == size + 2usize and last == 1u32)));
         },
+
         21u8 => return n >= 2usize and second <= (n - 2usize) / 2usize,
         24u8 or 25u8 or 29u8 => return n == 0usize or n == first + 1usize,
         26u8 => 1usize + first * 2usize,

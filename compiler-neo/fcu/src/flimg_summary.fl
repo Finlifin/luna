@@ -14,7 +14,12 @@ use std.mem.Allocator;
 use std.prelude.*;
 use verify_summary.{FnVerificationSummary, VerifyFlags}
 
-fn append_summary(input: Section, plan: *TermPlan, summary: ?FnVerificationSummary, .base: u32 = 0u32) -> !FlimgErr Section {
+fn append_summary(
+    input: Section,
+    plan: *TermPlan,
+    summary: ?FnVerificationSummary,
+    .base: u32 = 0u32,
+) -> !FlimgErr Section {
     var out = input;
     let s? = summary else {
         for _ in 0usize..24usize {
@@ -70,11 +75,13 @@ impl:summary_access MappedFlimg {
         let desc = self.section(.fn_summary_section);
         let slab = desc.entry_count * 96u64;
         return error FlimgErr.InvalidRecord while slab > desc.byte_len or desc.byte_len % 4u64 != 0u64;
+
         let n = (desc.byte_len - slab).as(usize) / 4usize;
         let data = self.summary_view(index)!;
         let errors = uint(data, 32usize, 4usize).as(u32);
         let effects = uint(data, 36usize, 4usize).as(u32);
         return null while errors == u32.MAX and effects == u32.MAX;
+
         let er = decode_term(pool, self.lane.*, errors)!;
         let ef = decode_term(pool, self.lane.*, effects)!;
         let err_row? = ErrorRowId.from_term(pool, er) else { return error FlimgErr.InvalidRecord; }

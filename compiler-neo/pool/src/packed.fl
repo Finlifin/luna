@@ -30,7 +30,8 @@ impl:packed_layout PoolLayoutWorld<.A = A, .allocator = alloc> where A :- Alloca
                 else => error LayoutErr.UnsizedType,
             }
         }
-        return error LayoutErr.UnsizedType while tag != RawTermTag.NOMINAL and tag != RawTermTag.NOMINAL_NULLARY;
+        return error LayoutErr.UnsizedType while tag != RawTermTag.NOMINAL
+            and tag != RawTermTag.NOMINAL_NULLARY;
         let _ = self.compute(core)!;
         self.widths.get(core).ok_or(LayoutErr.UnsizedType)
     }

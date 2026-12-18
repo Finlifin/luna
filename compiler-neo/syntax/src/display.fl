@@ -43,23 +43,28 @@ where
     let root? = tree.root_id() else { return out.write_str("(file_scope)"); }
     var id = root;
     var index = 0usize;
+
     while true {
         if index == 0usize {
             let tag = tree.tag(id).unwrap_or(AstTag.invalid);
             out.write_str("(")!;
             out.write_str(tag'tag_name)!;
+
             if tree.symbol(id) is name? do {
                 write_label(out, "name", strings.get(name).unwrap_or(""))!;
             }
+
             if tree.header(id) is info? do {
                 write_label(out, "visibility", info.vis'tag_name)!;
                 let modifiers = info.flags.to_u16();
+
                 if modifiers != 0u16 {
                     out.write_str(" (modifiers ")!;
                     modifiers.write_debug(out)!;
                     out.write_str(")")!;
                 }
             }
+
             if tree.focus_token(id) is tok? do {
                 if tree.symbol(id).is_none() or tag == AstTag.expr_lit or tag == AstTag.pat_lit {
                     let text = tree.token_text(tok).unwrap_or("");
@@ -67,12 +72,14 @@ where
                 }
             }
         }
+
         if tree.child(id, index) is child? do {
             out.write_str(" ")!;
             id = child;
             index = 0usize;
             continue;
         }
+
         out.write_str(")")!;
         let links = tree.links(id);
         let parent? = links.parent else { break; }

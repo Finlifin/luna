@@ -33,7 +33,8 @@ fn type_arguments(body: *luna_body_ir.BodyIr<>, span: luna_base.ExtraSlice) -> !
     let words = body.extra_slice();
     var out = Vec<TypeRef>.new();
     let at = span.start_usize();
-    return error ElabErr.InvalidType while span.len_usize() % 2usize != 0usize or span.end_usize() > words.len();
+    return error ElabErr.InvalidType while span.len_usize() % 2usize != 0usize
+        or span.end_usize() > words.len();
     for i in 0usize..span.len_usize() / 2usize {
         let core = TermId.from_raw(words[at + i * 2usize].*).ok_or(ElabErr.InvalidType)!;
         let env = RuntimeEnvId.new(words[at + i * 2usize + 1usize].*).ok_or(ElabErr.InvalidType)!;
@@ -54,20 +55,29 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         let input = self.input.*;
         let row = input.hir.owner(item).unwrap();
         return false while row.item_tag != .impl_trait_def;
+
         let decl = input.decl(item.index()).ok_or(ElabErr.InvalidDeclaration)!;
         var binder = Binder.open(fc, input, decl)!;
         var aux = ImplIndexBuilder.new();
         let entry = infra_impls.entry_for(binder.ref, aux.ref)!;
 
         -- Global header slices cannot name this transient builder's storage.
-        return error ElabErr.Unsupported while not entry.args.is_empty() or not entry.constraints.is_empty() or not entry.assoc_types.is_empty();
+        return error ElabErr.Unsupported while not entry.args.is_empty()
+            or not entry.constraints.is_empty()
+            or not entry.assoc_types.is_empty();
         let stage: StagePhase = if row.modifiers.is_comptime { .comptime_phase } else { .runtime_phase }
         self
             .unit
             .*
             .overlay
             .push_local_impl(
-                LocalImplEntry { local_id: decl.raw_u32(), trait_decl: entry.trait_decl, subject: ty(entry.subject), phase: stage, header: entry },
+                LocalImplEntry {
+                    local_id: decl.raw_u32(),
+                    trait_decl: entry.trait_decl,
+                    subject: ty(entry.subject),
+                    phase: stage,
+                    header: entry,
+                },
             );
         true
     }
@@ -86,29 +96,36 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             let meta = fc.metadata(d)! {
                 _ => return null,
             }
+
             for j in 0usize..meta.associated.len_usize() {
                 let member = fc.associated(d, j)! {
                     _ => return null,
                 }
+
                 let row = fc.metadata(member)! {
                     _ => return null,
                 }
+
                 continue while row.name != name;
                 let sig = fc.signature(member)! {
                     _ => return null,
                 }
+
                 let callable = self.callable(sig?.term()).is_some();
                 return member while callable != constant;
             }
+
             return null;
         }
         let owner = input.owner(d)?;
         let root = input.hir.node(owner.node)?;
+
         for i in 0usize..root.children.len_usize() {
             let id = input.hir.edge(root.children, i)?;
             let .item(item) = input.hir.element(id)? else { continue; }
             let member = input.hir.owner(item)?;
             continue while member.name != name;
+
             if constant {
                 return input.decl(item.index()) while member.item_tag == .const_def;
             } else if member.item_tag matches .fn_def or .fn_decl {
@@ -137,26 +154,44 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         plans
     }
 
-    fn trial_method(*self, t: TypeRef, iface: DeclId, arguments: Slice<TypeRef>, commit: bool) -> !ElabErr ?BodyWitnessRecord {
+    fn trial_method(
+        *self,
+        t: TypeRef,
+        iface: DeclId,
+        arguments: Slice<TypeRef>,
+        commit: bool,
+    ) -> !ElabErr ?BodyWitnessRecord {
         let stage = self.phase();
         let pt = self.pt.*;
         let u = self.unit.*;
         let plans = self.delivery(t)!;
         let items = plans.as_slice();
-        let trial = u
-            .probe(
-                commit,
-            ) do || -> #[
-            emit_diag,
-            comptime_side_effect,
-        ] ?SelectOutcome { select_trait_impl(pt, t, iface, arguments, stage, u.overlay, u.inf, u.ptc, .builder = u.body, .delivery = items) }
+        let trial = u.probe(commit) do || -> #[emit_diag, comptime_side_effect] ?SelectOutcome {
+            select_trait_impl(
+                pt,
+                t,
+                iface,
+                arguments,
+                stage,
+                u.overlay,
+                u.inf,
+                u.ptc,
+                .builder = u.body,
+                .delivery = items,
+            )
+        }
+
         let .succeeded(result) = trial! else { return error ElabErr.UnresolvedMandatoryObligation; }
         result match {
             .selected(w) => w,
             .no_matching_impl => null,
             .budget_exceeded => error ElabErr.BudgetExhausted,
             .ambiguous { candidate_count: _ } => error ElabErr.Ambiguous,
-            .blocked { wait_key: _, observed_gen: _, higher_precision_pending: _ } => error ElabErr.UnresolvedMandatoryObligation,
+            .blocked {
+                wait_key: _,
+                observed_gen: _,
+                higher_precision_pending: _,
+            } => error ElabErr.UnresolvedMandatoryObligation,
             _ => error ElabErr.InvalidCall,
         }
     }
@@ -171,13 +206,26 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         signature.ref.has_method_frame()
     }
 
-    fn member_signature(*self, original: TermId, iface: DeclId, t: TypeRef, args: Slice<TypeRef>) -> !ElabErr TermId {
+    fn member_signature(
+        *self,
+        original: TermId,
+        iface: DeclId,
+        t: TypeRef,
+        args: Slice<TypeRef>,
+    ) -> !ElabErr TermId {
         infra_methods.specialize(fc, original, iface, t, args, false)
     }
 
     -- Method quote slots are bound at the call. Receiver origins, in
     -- contrast, have already been fixed by the selected implementation.
-    fn instance_signature(*self, original: TermId, iface: DeclId, t: TypeRef, args: Slice<TypeRef>, member: DeclId) -> !ElabErr TypeRef {
+    fn instance_signature(
+        *self,
+        original: TermId,
+        iface: DeclId,
+        t: TypeRef,
+        args: Slice<TypeRef>,
+        member: DeclId,
+    ) -> !ElabErr TypeRef {
         let nested = self.member_binder(member)!;
         var formals = Vec<luna_pool.RuntimeAtom>.new();
         if self.input.*.for_decl(member) is source? do {
@@ -185,8 +233,16 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             let root = source.hir.node(id).unwrap();
             for i in 0usize..root.children.len_usize() {
                 let n = source.hir.node(source.hir.child(id, i).unwrap()).unwrap();
-                continue while not (n.element matches .clause(.clause_parameter)) or not infra_binders.has(n.flags, 1u16);
-                formals.push(luna_pool.RuntimeAtom { kind: .bound_var, payload_a: formals.len().as(u32), payload_b: 0u32 });
+                continue while not (n.element matches .clause(.clause_parameter))
+                    or not infra_binders.has(n.flags, 1u16);
+                formals
+                    .push(
+                        luna_pool.RuntimeAtom {
+                            kind: .bound_var,
+                            payload_a: formals.len().as(u32),
+                            payload_b: 0u32,
+                        },
+                    );
             }
         }
         let signature = TypeRef.with_env(original, fc.pool.intern_env(formals.as_slice()));
@@ -213,26 +269,42 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         if self.input.default_owner.*.is_none() and not self.unit.*.subst.is_empty() {
             caller.alias_args = self.unit.*.subst.as_slice();
         }
+
         var args = Vec<TypeRef>.new();
         if explicit is id? do {
             var values = Vec<TermId>.new();
             let head = infra_impls.trait_head(caller.ref, id, values.ref, .subject = t.core)!;
             return error ElabErr.InvalidCall while head != iface;
+
             for i in 0usize..values.len() {
                 args.push(self.component(t, values.get(i).unwrap()));
             }
+
             return args;
         }
         let file? = self.input.*.for_decl(iface) else { return args; }
         let owner = file.owner(iface).unwrap();
         var formal = caller.ref.nested(iface)!;
         formal.trait_subject = t.core;
+
         var subst = Vec<TypeRef>.new();
         let empty = Slice<TermId>.empty();
-        caller.ref.bind_arguments(formal.ref, owner.node, false, empty, Slice<SymId>.empty(), empty, args.ref, subst.ref)! {
+        caller
+            .ref
+            .bind_arguments(
+                formal.ref,
+                owner.node,
+                false,
+                empty,
+                Slice<SymId>.empty(),
+                empty,
+                args.ref,
+                subst.ref,
+            )! {
             .InvalidCall => return null,
             err => return error err,
         }
+
         for i in 0usize..args.len() {
             args.set(i, self.component(t, args.get(i).unwrap().core));
         }
@@ -258,14 +330,27 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         }
     }
 
-    fn trait_layer(*self, t: TypeRef, name: SymId, staged: bool, chosen: *Vec<TypeRef>) -> !ElabErr ?DeclId {
+    fn trait_layer(
+        *self,
+        t: TypeRef,
+        name: SymId,
+        staged: bool,
+        chosen: *Vec<TypeRef>,
+    ) -> !ElabErr ?DeclId {
         var selected: ?DeclId = null;
         var concrete: ?DeclId = null;
         let boundary = fc.decls.first_local().as(usize);
+
         for i in 0usize..boundary + fc.decls.len() {
             let iface = DeclId.new(i.as(u32)).unwrap();
             continue while self.method_id(iface, name).is_none() or not self.visible_trait(iface);
-            let comptime_source = if fc.decls.source(iface) is row? do { row.owner.modifiers.is_comptime } else { false }
+
+            let comptime_source = if fc.decls.source(iface) is row? do {
+                row.owner.modifiers.is_comptime
+            } else {
+                false
+            }
+
             continue while comptime_source != staged;
             let instances = self.method_instances(iface, t)!;
             for j in 0usize..instances.len() {
@@ -275,13 +360,16 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                 -- Two heads can produce one interface instance. Different
                 -- arguments of the same trait remain distinct sources.
                 if concrete.is_some() {
-                    return error ElabErr.Ambiguous while concrete != record.trait_decl or chosen.as_slice() != args;
+                    return error ElabErr.Ambiguous while concrete != record.trait_decl
+                        or chosen.as_slice() != args;
                 } else {
                     chosen.extend_from_slice(args);
                 }
+
                 if selected.is_none() or iface != record.trait_decl {
                     selected = iface;
                 }
+
                 concrete = record.trait_decl;
             }
         }
@@ -304,26 +392,38 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         self.unit.*.budgets.spend(1u64)!;
         let pool = fc.pool;
         let tag = pool.tag_of(term);
+
         if tag == RawTermTag.BOUND or tag == RawTermTag.BOUND_LARGE {
             let (level, index, sort) = pool.bound_parts(term);
             return false while level != 0u32 or sort > 1u32;
+
             let owner = self.input.*.owner(self.source_owner()).ok_or(ElabErr.InvalidDeclaration)!;
             let hir = self.input.hir.*;
             var base = 0u32;
+
             for i in 0usize..hir.node(owner.node).unwrap().children.len_usize() {
                 let param = hir.node(hir.child(owner.node, i).unwrap()).unwrap();
-                if (param.element matches .clause(.clause_parameter)) and not infra_binders.has(param.flags, 1u16) {
+                if
+                    (param.element matches .clause(.clause_parameter))
+                        and not infra_binders.has(param.flags, 1u16)
+                {
                     base += 1u32;
                 }
             }
+
             return false while index < base;
-            let slot? = self.unit.*.body.body.locals_slice().get((index - base).as(usize)) else { return false; }
+            let slot? = self.unit.*.body.body.locals_slice().get((index - base).as(usize)) else {
+                return false;
+            }
+
             return not slot.is_mutable and not slot.is_param;
         }
         return false while tag == RawTermTag.FUNCTION;
+
         if luna_pool.data_is_term(tag) {
             return self.frame_dependent(TermId.from_raw(pool.data_of(term)).unwrap(), depth + 1u32);
         }
+
         for i in 0usize..pool.extra_slice(term).len_usize() {
             continue while not pool.extra_is_term(term, i);
             let arg = TermId.from_raw(pool.extra_word(term, i).unwrap()).unwrap();
@@ -332,16 +432,28 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         false
     }
 
-    fn commit_method(*self, n: HirNode, t: TypeRef, name: SymId, receiver: ?ExprId, iface: DeclId, arguments: Slice<TypeRef>) -> !ElabErr Invocation {
+    fn commit_method(
+        *self,
+        n: HirNode,
+        t: TypeRef,
+        name: SymId,
+        receiver: ?ExprId,
+        iface: DeclId,
+        arguments: Slice<TypeRef>,
+    ) -> !ElabErr Invocation {
         let index = self.unit.*.body.body.witnesses_slice().len().as(u32);
         let slot = WitnessIdx.new(index).unwrap();
-        let record? = self.trial_method(t, iface, arguments, true)! else { return error ElabErr.InvalidCall; }
+        let record? = self.trial_method(t, iface, arguments, true)! else {
+            return error ElabErr.InvalidCall;
+        }
+
         let interface = record.trait_decl;
         let owner = record.kind match {
             .frozen_impl(d) or .mounted_named_impl(d) => d,
             .local_impl(i) => DeclId.new(i).unwrap(),
             _ => interface,
         }
+
         let contract = self.method_id(interface, name);
         let provided = self.method_id(owner, name);
         let d = if provided is method? do {
@@ -355,6 +467,7 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             return error ElabErr.UnknownName while item.body.is_none();
             member
         }
+
         let original = self.signature(d)!;
         let inputs = self.witness_inputs(record)!;
         let subst = if contract == d { arguments } else { inputs.as_slice() }
@@ -396,12 +509,18 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
 
     -- Matching a receiver with a disjunctive caller bound must succeed
     -- under every alternative with the same complete substitution.
-    fn inherent_cases(*self, t: TypeRef, entry: luna_fcu.ImplEntry, inputs: *Vec<TypeRef>) -> !ElabErr void {
+    fn inherent_cases(
+        *self,
+        t: TypeRef,
+        entry: luna_fcu.ImplEntry,
+        inputs: *Vec<TypeRef>,
+    ) -> !ElabErr void {
         let unit = self.unit.*;
         let worker = self.pt.*;
         let phase = self.phase();
         let universal = requirements.by_cases<fc>(self.input.*, unit, 0u32) do || -> !ElabErr bool {
-            let result = luna_resolution.match_inherent(worker, t, entry, phase, unit.overlay, unit.inf, unit.ptc);
+            let result =
+                luna_resolution.match_inherent(worker, t, entry, phase, unit.overlay, unit.inf, unit.ptc);
             result match {
                 .applicable(values) => {
                     if inputs.is_empty() {
@@ -426,30 +545,45 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         var picked: ?Inherent = null;
         var depth: ?u32 = null;
         var tied = false;
+
         if self.nominal(t.core) is d? do {
             if self.method_id(d, name, .constant = constant) is item? do {
                 picked = Inherent { id: item, parent: d, inputs: self.nominal_arguments(t)! }
                 depth = 0u32;
             }
         }
+
         let unit = self.unit.*;
         for k in 0usize..fc.mounted_image_count() + 1usize {
             let lane = if k == 0usize { 0u8 } else { (127usize + k).as(u8) }
             let group = fc.inherent_bucket_for(lane, t.core)! {
                 _ => return error ElabErr.InvalidCall,
             }
+
             for i in group.start_usize()..group.end_usize() {
                 let entry = fc.impl_entry(lane, i)! {
                     _ => return error ElabErr.InvalidCall,
                 }
+
                 let id? = self.method_id(entry.impl_decl, name, .constant = constant) else { continue; }
                 if lane != 0u8 {
                     let row = fc.metadata(id)! {
                         _ => return error ElabErr.InvalidDeclaration,
                     }
+
                     continue while not row.exported;
                 }
-                let result = luna_resolution.match_inherent(self.pt.*, t, entry, self.phase(), unit.overlay, unit.inf, unit.ptc);
+                let result =
+                    luna_resolution
+                        .match_inherent(
+                            self.pt.*,
+                            t,
+                            entry,
+                            self.phase(),
+                            unit.overlay,
+                            unit.inf,
+                            unit.ptc,
+                        );
                 let inputs = result match {
                     .applicable(args) => args,
                     .rejected => continue,
@@ -458,9 +592,11 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                         self.inherent_cases(t, entry, values.ref)!;
                         values
                     },
+
                     .failed(.budget_exceeded) => return error ElabErr.BudgetExhausted,
                     .failed(_) => return error ElabErr.UnresolvedMandatoryObligation,
                 }
+
                 let precision = entry.precision;
                 continue while precision < depth.unwrap_or(0u32);
                 tied = depth == precision;
@@ -468,6 +604,7 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                 picked = Inherent { id: id, parent: entry.impl_decl, inputs: inputs }
             }
         }
+
         return error ElabErr.Ambiguous while tied;
         picked
     }
@@ -489,7 +626,11 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
     fn qualifier(*self, id: HirNodeId) -> !ElabErr ?DeclId {
         return null while self.kind(id) != .cast_expr;
         let target = self.child(self.node(id), 1usize)!;
-        let head = if self.kind(target) == .nf_call { self.child(self.node(target), 0usize)! } else { target }
+        let head = if self.kind(target) == .nf_call {
+            self.child(self.node(target), 0usize)!
+        } else {
+            target
+        }
         let name? = self.node(head).name else { return null; }
         let iface? = sigs.reference(fc, self.input.*, head, name) else { return null; }
         let declaration? = fc.decls.source(iface) else { return null; }
@@ -503,6 +644,7 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         if self.kind(base) == .resolved_module {
             return Invocation { callee: self.module_reference(id, n)! }
         }
+
         let qualified = self.qualifier(base)!;
         let origin = if qualified.is_some() { self.child(self.node(base), 0usize)! } else { base }
 
@@ -511,15 +653,18 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         -- only carries the frozen core.
         if self.phase() == .runtime_phase and self.kind(origin) == .nf_call {
             let local = self.local_type(origin)!;
+
             if fc.pool.sort(local.core) == .ty {
                 let key = n.name.ok_or(ElabErr.InvalidCall)!;
                 return self.lookup_method(id, base, qualified, key, local, null);
             }
         }
+
         let source = self.check(origin, null)!;
         if qualified.is_none() and self.is_dynamic(self.value_type(source)) {
             return Invocation { callee: source, receiver: source, dynamic: true }
         }
+
         let name = n.name.ok_or(ElabErr.InvalidCall)!;
         let static_call = self.value_type(source).core == TermId.TY_TYPE;
 
@@ -529,14 +674,17 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         if static_call and qualified.is_none() {
             let body = self.unit.*.body.body;
             let view = luna_body_ir.BodyExprView<.body = body> { id: source }
+
             if not (view matches .constant(.type_value(_))) {
                 let domain = self.value_type(source);
                 let args = Slice<TypeRef>.empty();
+
                 if self.method_at(n, domain, name, source, null, args)! is invocation? do {
                     return self.adapt_receiver(n, invocation, domain);
                 }
             }
         }
+
         let t = if static_call { ty(self.type_at(origin)!) } else { self.value_type(source) }
         let receiver: ?ExprId = if static_call { null } else { source }
         self.lookup_method(id, base, qualified, name, t, receiver)
@@ -581,11 +729,16 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         arguments: Slice<TypeRef>,
     ) -> !ElabErr ?Invocation {
         if qualified is iface? do {
-            if self.phase() == .comptime_phase and not t.has_runtime_env() and (self.frame_dependent(t.core, 0u32)!) {
+            if
+                self.phase() == .comptime_phase
+                    and not t.has_runtime_env()
+                    and (self.frame_dependent(t.core, 0u32)!)
+            {
                 let member = self.method_id(iface, name).ok_or(ElabErr.UnknownName)!;
                 let file = self.input.*.for_decl(member).ok_or(ElabErr.UnknownName)!;
                 let declared = file.owner(member).ok_or(ElabErr.InvalidDeclaration)!;
                 return error ElabErr.InvalidCall while not declared.modifiers.is_comptime;
+
                 let sig = self.instance_signature(self.signature(member)!, iface, t, arguments, member)!;
                 let pending = BodyWitnessRecord {
                     kind: .dependent_member(member),
@@ -595,16 +748,20 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                     impl_subst: luna_base.ExtraSlice.EMPTY,
                     env_deliveries: luna_base.ExtraSlice.EMPTY,
                 }
+
                 let slot = self.unit.*.body.push_witness(pending)! {
                     _ => return error ElabErr.InvalidCall,
                 }
+
                 return self.method_packet(n, pending, slot, member, sig, receiver, member, arguments)!;
             }
             return error ElabErr.UnknownName while self.method_id(iface, name).is_none();
             return null while self.trial_method(t, iface, arguments, false)!.is_none();
+
             return self.commit_method(n, t, name, receiver, iface, arguments)!;
         }
         let picked = self.inherent_member(t, name, false)!;
+
         if picked is member? do {
             let sig = self.inherent_signature(member.ref, t)!;
             let method = self.emit(n, RawOp.FUNCTION, member.id.raw_u32().as(u64), sig);
@@ -613,23 +770,31 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             } else {
                 fc.pool.tag_of(sig.core) == RawTermTag.COMPTIME_FUNCTION
             }
+
             return Invocation { callee: method, receiver: receiver, by_ref: by_ref, subject: t }
         }
         if self.phase() == .comptime_phase {
             var binder = Binder.open(fc, self.input.*, self.source_owner())!;
+
             if infra_inherent.tentative(binder.ref, t.core, name)! is id? do {
                 let file = self.input.*.for_decl(id).ok_or(ElabErr.InvalidDeclaration)!;
                 let row = file.owner(id).unwrap();
-                let parent = file.relocate(row.lexical_parent.ok_or(ElabErr.InvalidDeclaration)!).ok_or(ElabErr.InvalidDeclaration)!;
+                let parent =
+                    file
+                        .relocate(row.lexical_parent.ok_or(ElabErr.InvalidDeclaration)!)
+                        .ok_or(ElabErr.InvalidDeclaration)!;
                 var head = Binder.open(fc, file, parent)!;
                 head.evidence = self.unit.*;
+
                 let inputs = infra_inherent.receiver_inputs(head.ref, t)!;
                 let member = Inherent { id: id, parent: parent, inputs: inputs }
                 let sig = self.inherent_signature(member.ref, t)!;
                 let method = self.emit(n, RawOp.FUNCTION, id.raw_u32().as(u64), sig);
+
                 return Invocation { callee: method, receiver: receiver, by_ref: true, subject: t }
             }
         }
+
         var inferred = Vec<TypeRef>.new();
         let iface? = self.trait_member(t, name, inferred.ref)! else { return null; }
         self.commit_method(n, t, name, receiver, iface, inferred.as_slice())!
@@ -645,7 +810,9 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         let first = self.signature_term(sig, 2usize)!;
         let actual = self.value_type(receiver);
         var call = invocation;
-        if fc.pool.tag_of(first) == RawTermTag.POINTER and fc.pool.data_of(first) == subject.core.raw_u32() {
+        if
+            fc.pool.tag_of(first) == RawTermTag.POINTER and fc.pool.data_of(first) == subject.core.raw_u32()
+        {
             let target = self.pointer_to(subject);
             call.receiver = if actual == subject {
                 self.emit(n, RawOp.ADDRESS_OF, receiver.raw_u32().as(u64), target)
@@ -664,7 +831,9 @@ test method_qualification_binds_trait_defaults_to_the_actual_receiver {
     let body =
         expr_tests
             .program(
-                "struct X {} trait Pair where .Rhs: Type = Self { fn pair(self, other:Rhs) -> bool; } impl Pair for X { fn pair(self, other:X) -> bool { true } } fn run(x:X) -> bool { x.as(Pair).pair(x) and x.pair(x) }",
+                "struct X {} trait Pair where .Rhs: Type = Self { fn pair(self, other:Rhs) -> bool; } "
+                "impl Pair for X { fn pair(self, other:X) -> bool { true } } fn run(x:X) -> bool { "
+                "x.as(Pair).pair(x) and x.pair(x) }",
                 code.ref,
             )
             .unwrap();
@@ -672,7 +841,9 @@ test method_qualification_binds_trait_defaults_to_the_actual_receiver {
     let bad =
         expr_tests
             .program(
-                "struct X {} trait Pair where .Rhs: Type = Self { fn pair(self, other:Rhs) -> bool; } impl Pair for X { fn pair(self, other:X) -> bool { true } } fn run(x:X) -> bool { x.as(Pair<.Rhs = bool>).pair(true) }",
+                "struct X {} trait Pair where .Rhs: Type = Self { fn pair(self, other:Rhs) -> bool; } "
+                "impl Pair for X { fn pair(self, other:X) -> bool { true } } fn run(x:X) -> bool { "
+                "x.as(Pair<.Rhs = bool>).pair(true) }",
                 code.ref,
             );
     std.panic.assert(bad matches error ElabErr.InvalidCall);
@@ -683,7 +854,9 @@ test assumed_trait_receivers_substitute_nested_associated_projections {
     let body =
         expr_tests
             .program(
-                "pure comptime trait Stream { assoc Item: Type; comptime fn next(self) -> ?Item; } comptime fn pull(x:J) -> ?J.Item where J :- Stream { var rhs = x; rhs.as(Stream).next() }",
+                "pure comptime trait Stream { assoc Item: Type; comptime fn next(self) -> ?Item; } "
+                "comptime fn pull(x:J) -> ?J.Item where J :- Stream { var rhs = x; "
+                "rhs.as(Stream).next() }",
                 code.ref,
             )
             .unwrap();
@@ -695,7 +868,9 @@ test assumed_trait_receivers_reject_different_owners {
     let bad =
         expr_tests
             .program(
-                "pure comptime trait Stream { assoc Item: Type; comptime fn next(self) -> ?Item; } comptime fn pull(x:J, y:U) -> ?U.Item where J :- Stream, U :- Stream { var rhs = x; rhs.as(Stream).next() }",
+                "pure comptime trait Stream { assoc Item: Type; comptime fn next(self) -> ?Item; } "
+                "comptime fn pull(x:J, y:U) -> ?U.Item where J :- Stream, U :- Stream { var rhs = x; "
+                "rhs.as(Stream).next() }",
                 code.ref,
             );
     std.panic.assert(bad matches error ElabErr.TypeMismatch);
@@ -706,7 +881,8 @@ test default_trait_methods_use_interface_binders_and_the_selected_witness {
     let body =
         expr_tests
             .program(
-                "trait Source where T { fn keep(self, x:T) -> T { x } } struct Reader {} impl Source<u32> for Reader {} fn read(r:Reader) -> u32 { r.as(Source<u32>).keep(42u32) }",
+                "trait Source where T { fn keep(self, x:T) -> T { x } } struct Reader {} impl "
+                "Source<u32> for Reader {} fn read(r:Reader) -> u32 { r.as(Source<u32>).keep(42u32) }",
                 code.ref,
             )
             .unwrap();
@@ -724,23 +900,31 @@ test default_trait_methods_use_interface_binders_and_the_selected_witness {
 test a_type_parameter_dispatches_on_its_value_domain {
     var code = 0u16;
     let src =
-        "impl Type { pure comptime fn measured(self) -> usize { Type.size_of(self) } } comptime fn f(subject:Type) -> usize { subject.measured() }";
+        "impl Type { pure comptime fn measured(self) -> usize { Type.size_of(self) } } comptime fn "
+        "f(subject:Type) -> usize { subject.measured() }";
     let body = expr_tests.program(src, code.ref, .builtin_protocols = true).unwrap();
     std.panic.assert(expr_tests.contains(body.ref, RawOp.CALL));
-    let item = "struct S {} impl S { pure comptime fn measured() -> usize { 3usize } } comptime fn f() -> usize { S.measured() }";
+    let item =
+        "struct S {} impl S { pure comptime fn measured() -> usize { 3usize } } comptime fn f() -> "
+        "usize { S.measured() }";
     let _ = expr_tests.program(item, code.ref).unwrap();
 }
 
 test unqualified_generic_methods_retain_the_receivers_complete_instance {
     var code = 0u16;
-    let assumed = "trait Source where T { fn read(self) -> T; } fn sample(x:S, y:R) -> bool where S :- Source<bool>, R :- Source<u32> { x.read() }";
+    let assumed =
+        "trait Source where T { fn read(self) -> T; } fn sample(x:S, y:R) -> bool where S :- "
+        "Source<bool>, R :- Source<u32> { x.read() }";
     let body = expr_tests.program(assumed, code.ref).unwrap();
     std.panic.assert_eq(body.witnesses_slice().len(), 1usize);
     std.panic.assert(body.witnesses_slice()[0usize].kind.* matches .caller_assumption(_));
-    let wrong = "trait Source where T { fn read(self) -> T; } fn sample(x:S, y:R) -> u32 where S :- Source<bool>, R :- Source<u32> { x.read() }";
+    let wrong =
+        "trait Source where T { fn read(self) -> T; } fn sample(x:S, y:R) -> u32 where S :- "
+        "Source<bool>, R :- Source<u32> { x.read() }";
     std.panic.assert(expr_tests.program(wrong, code.ref) matches error ElabErr.TypeMismatch);
     let staged =
-        "pure comptime trait Bounds where T { comptime fn start(self) -> T; comptime fn first(self) -> T { self.start() } } comptime fn sample(x:R) -> u32 where R :- Bounds<u32> { x.first() }";
+        "pure comptime trait Bounds where T { comptime fn start(self) -> T; comptime fn first(self) "
+        "-> T { self.start() } } comptime fn sample(x:R) -> u32 where R :- Bounds<u32> { x.first() }";
     let checked = expr_tests.program(staged, code.ref).unwrap();
     std.panic.assert_eq(checked.witnesses_slice().len(), 1usize);
 }
@@ -748,14 +932,18 @@ test unqualified_generic_methods_retain_the_receivers_complete_instance {
 test receiver_patterns_infer_interface_arguments_without_guessing_between_instances {
     var code = 0u16;
     let source =
-        "trait Read where T { fn read(self, fallback:T) -> T; } impl Read<T> for ?T where T { fn read(self, fallback:T) -> T { fallback } } fn run(x:?u32) -> u32 { x.read(42u32) }";
+        "trait Read where T { fn read(self, fallback:T) -> T; } impl Read<T> for ?T where T { fn "
+        "read(self, fallback:T) -> T { fallback } } fn run(x:?u32) -> u32 { x.read(42u32) }";
     let body = expr_tests.program(source, code.ref).unwrap();
     std.panic.assert_eq(body.witnesses_slice().len(), 1usize);
     std.panic.assert(body.witnesses_slice()[0usize].kind.* matches .frozen_impl(_));
-    let ambiguous = "trait Marker where T { fn tag(self) -> u32; } fn run(x:S) -> u32 where S, requires S :- Marker<u32> + Marker<bool> { x.tag() }";
+    let ambiguous =
+        "trait Marker where T { fn tag(self) -> u32; } fn run(x:S) -> u32 where S, requires S :- "
+        "Marker<u32> + Marker<bool> { x.tag() }";
     std.panic.assert(expr_tests.program(ambiguous, code.ref) matches error ElabErr.Ambiguous);
     let explicit =
-        "trait Marker where T { fn tag(self) -> u32; } fn run(x:S) -> u32 where S, requires S :- Marker<u32> + Marker<bool> { x.as(Marker<bool>).tag() }";
+        "trait Marker where T { fn tag(self) -> u32; } fn run(x:S) -> u32 where S, requires S :- "
+        "Marker<u32> + Marker<bool> { x.as(Marker<bool>).tag() }";
     let exact = expr_tests.program(explicit, code.ref).unwrap();
     std.panic.assert_eq(exact.witnesses_slice().len(), 1usize);
 }

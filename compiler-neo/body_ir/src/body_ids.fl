@@ -30,9 +30,13 @@ pub struct WitnessIdx {
 }
 
 derive Clone, Copy, Eq, Ord, Hash, Debug for ExprId;
+
 derive Clone, Copy, Eq, Ord, Hash, Debug for PatId;
+
 derive Clone, Copy, Eq, Ord, Hash, Debug for LocalIdx;
+
 derive Clone, Copy, Eq, Ord, Hash, Debug for MatchPlanIdx;
+
 derive Clone, Copy, Eq, Ord, Hash, Debug for WitnessIdx;
 
 impl Send for ExprId {}
@@ -57,26 +61,31 @@ impl Sync for WitnessIdx {}
 
 unsafe impl OptionCase for ExprId {
     pure fn option_case_is_some(*self) -> bool = self.raw.* != u32.MAX;
+
     unsafe fn option_case_null() -> Self = ExprId { raw: u32.MAX }
 }
 
 unsafe impl OptionCase for PatId {
     pure fn option_case_is_some(*self) -> bool = self.raw.* != u32.MAX;
+
     unsafe fn option_case_null() -> Self = PatId { raw: u32.MAX }
 }
 
 unsafe impl OptionCase for LocalIdx {
     pure fn option_case_is_some(*self) -> bool = self.raw.* != u32.MAX;
+
     unsafe fn option_case_null() -> Self = LocalIdx { raw: u32.MAX }
 }
 
 unsafe impl OptionCase for MatchPlanIdx {
     pure fn option_case_is_some(*self) -> bool = self.raw.* != u32.MAX;
+
     unsafe fn option_case_null() -> Self = MatchPlanIdx { raw: u32.MAX }
 }
 
 unsafe impl OptionCase for WitnessIdx {
     pure fn option_case_is_some(*self) -> bool = self.raw.* != u32.MAX;
+
     unsafe fn option_case_null() -> Self = WitnessIdx { raw: u32.MAX }
 }
 
@@ -87,6 +96,7 @@ impl ExprId {
     }
 
     pub pure fn raw_u32(self) -> u32 = self.raw;
+
     pub pure fn index(self) -> usize = self.raw.as(usize);
 }
 
@@ -97,6 +107,7 @@ impl PatId {
     }
 
     pub pure fn raw_u32(self) -> u32 = self.raw;
+
     pub pure fn index(self) -> usize = self.raw.as(usize);
 }
 
@@ -107,6 +118,7 @@ impl LocalIdx {
     }
 
     pub pure fn raw_u32(self) -> u32 = self.raw;
+
     pub pure fn index(self) -> usize = self.raw.as(usize);
 }
 
@@ -117,6 +129,7 @@ impl MatchPlanIdx {
     }
 
     pub pure fn raw_u32(self) -> u32 = self.raw;
+
     pub pure fn index(self) -> usize = self.raw.as(usize);
 }
 
@@ -127,6 +140,7 @@ impl WitnessIdx {
     }
 
     pub pure fn raw_u32(self) -> u32 = self.raw;
+
     pub pure fn index(self) -> usize = self.raw.as(usize);
 }
 
@@ -139,6 +153,7 @@ pub struct RawPatOp {
 }
 
 derive Clone, Copy, Eq, Ord, Hash, Debug for RawOp;
+
 derive Clone, Copy, Eq, Ord, Hash, Debug for RawPatOp;
 
 impl RawOp {

@@ -27,6 +27,7 @@ fn edits(hits: *Vec<Hit>, target: Target, pool: *StringPool<>, replacement: str)
     var out = Vec<Hit>.new();
     let next = pool.lookup(replacement);
     var declaration: ?Hit = null;
+
     for i in 0usize..hits.len() {
         let row = hits.get(i).unwrap();
         if row.target == target and row.definition {
@@ -34,20 +35,26 @@ fn edits(hits: *Vec<Hit>, target: Target, pool: *StringPool<>, replacement: str)
             break;
         }
     }
+
     let owner = declaration.ok_or(DriverErr.InvalidRequest)!;
     return error DriverErr.InvalidRequest while next == owner.spelling or not owner.primary;
     for i in 0usize..hits.len() {
         let row = hits.get(i).unwrap();
+
         if row.target != target {
             if next == row.spelling {
                 let same = owner.span.file == row.span.file;
                 let local = owner.target matches .lexical(_, _);
-                if not local or (same and row.span.start >= owner.body.start and row.span.start < owner.end) {
+                if
+                    not local
+                        or (same and row.span.start >= owner.body.start and row.span.start < owner.end)
+                {
                     return error DriverErr.InvalidRequest;
                 }
             }
             continue;
         }
+
         return error DriverErr.InvalidRequest while row.generated or row.spelling != owner.spelling;
         out.push(row);
     }
@@ -59,24 +66,31 @@ fn patch(map: *SourceMap<>, changes: *Vec<Hit>, replacement: str) -> !DriverErr 
     for k in 0usize..map.len() {
         let file = FileId.from_raw(k.as(u32)).unwrap();
         var rows = Vec<Hit>.new();
+
         for i in 0usize..changes.len() {
             let h = changes.get(i).unwrap();
             if h.span.file == file {
                 rows.push(h);
             }
         }
+
         continue while rows.is_empty();
         rows.as_slice().sort_unstable_by(|a, b| a.span.start.*.cmp(b.span.start));
         let path = map.name(file).unwrap();
         std.fmt.format_into(out.ref, "--- {}\n+++ {}\n", path, path);
+
         var j = 0usize;
         while j < rows.len() {
-            let line = map.byte_line_index(file, rows[j].span.start.*.as(usize)).ok_or(DriverErr.InvalidRequest)!;
+            let line =
+                map.byte_line_index(file, rows[j].span.start.*.as(usize)).ok_or(DriverErr.InvalidRequest)!;
             let rec = map.line(file, line).ok_or(DriverErr.InvalidRequest)!;
             return error DriverErr.InvalidRequest while rows[j].span.start.*.as(usize) >= rec.byte_end;
-            let before = map.slice_bytes(file, rec.byte_start, rec.byte_end).ok_or(DriverErr.InvalidRequest)!;
+
+            let before =
+                map.slice_bytes(file, rec.byte_start, rec.byte_end).ok_or(DriverErr.InvalidRequest)!;
             let mut_after = String<>.new();
             var at = rec.byte_start;
+
             while j < rows.len() {
                 let h = rows.get(j).unwrap().span;
                 let offset = h.start.as(usize);
@@ -86,11 +100,13 @@ fn patch(map: *SourceMap<>, changes: *Vec<Hit>, replacement: str) -> !DriverErr 
                 at = offset + h.len.as(usize);
                 j += 1usize;
             }
+
             mut_after.push_str(map.slice_bytes(file, at, rec.byte_end).ok_or(DriverErr.InvalidRequest)!);
             std.fmt.format_into(out.ref, "@@ -{},1 +{},1 @@\n-{}", line + 1usize, line + 1usize, before);
             if not before.ends_with("\n") {
                 out.push_str("\n");
             }
+
             out.push_str("+");
             out.push_str(mut_after.as_str());
             if not mut_after.as_str().ends_with("\n") {

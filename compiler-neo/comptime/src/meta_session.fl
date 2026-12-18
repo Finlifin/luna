@@ -88,7 +88,10 @@ pub struct MetaSession {
 }
 
 impl MetaSession {
-    fn fresh() -> u64 = next_session.fetch_update(.relaxed, .relaxed, |id| id.checked_add(1u64)).expect("meta session identity space exhausted");
+    fn fresh() -> u64 =
+        next_session
+            .fetch_update(.relaxed, .relaxed, |id| id.checked_add(1u64))
+            .expect("meta session identity space exhausted");
 
     pub fn pipeline(pool: *SemanticPool<>, function: FrozenFunction) -> Self {
         Self { serial: Self.fresh(), pool: pool.session_id(), function: function }
@@ -99,14 +102,25 @@ impl MetaSession {
     }
 
     pub fn id(*self) -> u64 = self.serial.*;
+
     pub fn is_pipeline(*self) -> bool = self.function matches _?;
+
     pub fn emitted(*self) -> &self.artifacts.buffer() Slice<PipelineArtifact> = self.artifacts.as_slice();
+
     pub fn preparations(*self) -> &self.steps.buffer() Slice<Preparation> = self.steps.as_slice();
-    pub fn fragment(*self, id: u32) -> &self.fragments.buffer() ?*BoundFragment = self.fragments.get_ref(id.as(usize));
+
+    pub fn fragment(*self, id: u32) -> &self.fragments.buffer() ?*BoundFragment =
+        self.fragments.get_ref(id.as(usize));
+
     pub fn binding(*self, id: u32) -> ?TypeRef = self.bindings.get(id.as(usize));
 
     fn mark(*self) -> Mark {
-        Mark { artifacts: self.artifacts.len(), fragments: self.fragments.len(), bindings: self.bindings.len(), steps: self.steps.len() }
+        Mark {
+            artifacts: self.artifacts.len(),
+            fragments: self.fragments.len(),
+            bindings: self.bindings.len(),
+            steps: self.steps.len(),
+        }
     }
 
     fn rollback(*self, mark: Mark) {
@@ -123,7 +137,12 @@ impl MetaSession {
 
     pub fn add_input(*self, value: ?PatternConstant) -> !ComptimeErr u32
     where
-        outcomes modify(self) and read(.heap, .external) and write(.heap, .external) and kill(self.inputs.buffer(), .heap, .external) and system(),
+        outcomes
+            modify(self)
+                and read(.heap, .external)
+                and write(.heap, .external)
+                and kill(self.inputs.buffer(), .heap, .external)
+                and system(),
     {
         let id = self.index(self.inputs.len())!;
         self.inputs.push(value);
@@ -132,7 +151,12 @@ impl MetaSession {
 
     pub fn add_binding(*self, t: TypeRef) -> !ComptimeErr u32
     where
-        outcomes modify(self) and read(.heap, .external) and write(.heap, .external) and kill(self.bindings.buffer(), .heap, .external) and system(),
+        outcomes
+            modify(self)
+                and read(.heap, .external)
+                and write(.heap, .external)
+                and kill(self.bindings.buffer(), .heap, .external)
+                and system(),
     {
         let id = self.index(self.bindings.len())!;
         self.bindings.push(t);
@@ -147,7 +171,12 @@ impl MetaSession {
 
     pub fn wrap(*self, code: CodeWitness) -> !ComptimeErr u32
     where
-        outcomes modify(self) and read(.heap, .external) and write(.heap, .external) and kill(self.fragments.buffer(), .heap, .external) and system(),
+        outcomes
+            modify(self)
+                and read(.heap, .external)
+                and write(.heap, .external)
+                and kill(self.fragments.buffer(), .heap, .external)
+                and system(),
     {
         return error ComptimeErr.InvalidQuote while code.is_pattern;
         let result = TypeRef.pure_core(code.result);
@@ -176,7 +205,8 @@ impl MetaSession {
     fn attach(*self, expr: u32, name: SymId, binding: u32) -> !ComptimeErr u32 {
         let ty = self.binding(binding).ok_or(ComptimeErr.InvalidQuote)!;
         let expected = self.port(expr, name)!;
-        return error ComptimeErr.InvalidQuote while expected != ty and expected != TypeRef.pure_core(TermId.TY_ANY);
+        return error ComptimeErr.InvalidQuote while expected != ty
+            and expected != TypeRef.pure_core(TermId.TY_ANY);
         let row = self.fragment(expr).unwrap();
         let value = row.result.*;
         let missing = row.unbound.*;
@@ -190,7 +220,10 @@ impl MetaSession {
         return error ComptimeErr.InvalidQuote while pool.tag_of(t.core) != RawTermTag.NORMAL_FORM_TYPE
             or pool.extra_word(t.core, 0usize) != head.raw_u32()
             or pool.extra_word(t.core, 1usize) != 1u32;
-        let arg = TermId.from_raw(pool.extra_word(t.core, 2usize).ok_or(ComptimeErr.InvalidQuote)!).ok_or(ComptimeErr.InvalidQuote)!;
+        let arg =
+            TermId
+                .from_raw(pool.extra_word(t.core, 2usize).ok_or(ComptimeErr.InvalidQuote)!)
+                .ok_or(ComptimeErr.InvalidQuote)!;
         let fields = pool.product_items(arg)! {
             _ => return error ComptimeErr.InvalidQuote,
         }
@@ -199,7 +232,13 @@ impl MetaSession {
         self.append(.field { binding: binding, index: index }, result, 0usize)
     }
 
-    fn prepare(*self, pool: *SemanticPool<>, expr: u32, test_only: bool, optional: bool) -> !ComptimeErr Tuple<u32, ?u32> {
+    fn prepare(
+        *self,
+        pool: *SemanticPool<>,
+        expr: u32,
+        test_only: bool,
+        optional: bool,
+    ) -> !ComptimeErr Tuple<u32, ?u32> {
         let row = self.fragment(expr).ok_or(ComptimeErr.InvalidQuote)!;
         return error ComptimeErr.InvalidQuote while row.unbound.* != 0usize;
         let result = row.result.*;

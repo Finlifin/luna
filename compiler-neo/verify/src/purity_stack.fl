@@ -115,6 +115,7 @@ fn controls(body: *BodyIr<>, graph: *Cfg, scalar: *ScalarFlow, behavior: *Behavi
     for i in 0usize..body.expr_count() {
         let id = ExprId.new(i.as(u32)).unwrap();
         continue while not graph.reachable(id);
+
         let op = body.op_of(id).unwrap();
         if
             (op.raw >= RawOp.INT_NEG.raw and op.raw <= RawOp.INT_REM_TRUNC.raw)
@@ -126,21 +127,26 @@ fn controls(body: *BodyIr<>, graph: *Cfg, scalar: *ScalarFlow, behavior: *Behavi
                 flags.no_trap_or_unwind = false;
             }
         }
+
         let v = BodyExprView<.body = body> { id: id }
         v match {
             .control_flow(.cycle { label: _, body: _ }) => flags.terminates = false,
             .effect_op(.handle { handlers, ... }) => {
                 var at = handlers.start_usize();
+
                 while at < handlers.end_usize() {
                     return error VerifyErr.CfgMalformed while at + 7usize > handlers.end_usize();
                     let words = body.extra_slice();
+
                     if words[at + 2usize].* >= 2u32 {
                         flags.has_non_direct_effect = true;
                         behavior.purity.* = 0u8;
                     }
+
                     at += 7usize + words[at + 6usize].*.as(usize) * 3usize;
                 }
             },
+
             .effect_op(.request { abi, ... }) => {
                 behavior.purity.* = 0u8;
                 if abi != 1u8 {
@@ -149,6 +155,7 @@ fn controls(body: *BodyIr<>, graph: *Cfg, scalar: *ScalarFlow, behavior: *Behavi
                     flags.no_trap_or_unwind = false;
                 }
             },
+
             .effect_op(.using_pool { ... }) => {
                 behavior.purity.* = 0u8;
                 flags.has_non_direct_effect = true;
@@ -156,12 +163,14 @@ fn controls(body: *BodyIr<>, graph: *Cfg, scalar: *ScalarFlow, behavior: *Behavi
                 flags.no_free = false;
                 flags.no_trap_or_unwind = false;
             },
+
             .effect_op(.async_op(_)) or .effect_op(.resume_with(_)) => {
                 behavior.purity.* = 0u8;
                 flags.has_non_direct_effect = true;
                 flags.terminates = false;
                 flags.no_trap_or_unwind = false;
             },
+
             .call(.dyn_call { ... }) => flags.has_dynamic_call = true,
             .call(.intrinsic { ... }) => {
                 flags.no_sync = false;
@@ -172,10 +181,12 @@ fn controls(body: *BodyIr<>, graph: *Cfg, scalar: *ScalarFlow, behavior: *Behavi
                 behavior.purity.* = 0u8;
                 behavior.stack.* = null;
             },
+
             .invalid or .other(_) => return error VerifyErr.CfgMalformed,
             _ => {},
         }
     }
+
     let body_flags = body.flags.*;
     if flags.has_non_direct_effect or body_flags.has_capturing_effect or body_flags.has_async_effect {
         -- A capturing handler can allocate and retire stack segments
@@ -204,16 +215,24 @@ fn classify(memory: *MemoryEffects, behavior: *Behavior) {
                 f.may_abort_oom = true;
                 behavior.purity.* = 0u8;
             },
+
             .move or .kill => f.no_free = false,
             _ => {},
         }
     }
+
     behavior.flags.* = f;
     let limit = kind match {
         0u8 => 5u8,
         -- Preserve argmem(read) in the certificate for every caller.
         -- Only the declared receiver observation counts as a value input.
-        1u8 => if memory.resources.value_receiver.* and not memory.resources.indirect_read.* { 4u8 } else { 3u8 },
+        1u8 =>
+            if memory.resources.value_receiver.* and not memory.resources.indirect_read.* {
+                4u8
+            } else {
+                3u8
+            },
+
         3u8 => 2u8,
         _ => 1u8,
     }
@@ -233,15 +252,19 @@ fn certify(
     var behavior = memory.calls.*;
     classify(memory, behavior.ref);
     controls(body, graph, scalar, behavior.ref)!;
+
     if recursive {
         behavior.recurse();
     }
+
     var flags = behavior.flags;
     flags.is_unsafe = sig.is_unsafe.*;
     flags.is_spec = false;
+
     if fc.decls.source(body.owner.*) is src? do {
         flags.is_spec = src.owner.modifiers.is_spec;
     }
+
     if nonreturning(fc, sig.effects.*) {
         flags.has_non_direct_effect = true;
         flags.no_free = false;
@@ -250,29 +273,46 @@ fn certify(
         flags.no_trap_or_unwind = false;
         behavior.purity = 0u8;
     }
+
     if not flags.terminates or not flags.no_trap_or_unwind {
         behavior.purity = behavior.purity.min(4u8);
     }
+
     flags.is_pure = behavior.purity >= 4u8;
     return error VerifyErr
         .PurityViolation(
             root,
-        ) while (not sig.comptime_phase.* and sig.pure_call.* and not flags.is_pure) or (flags.is_spec and behavior.purity < 3u8);
+        ) while (not sig.comptime_phase.* and sig.pure_call.* and not flags.is_pure)
+        or (flags.is_spec and behavior.purity < 3u8);
     var bytes: ?u32 = null;
+
     if behavior.stack is callee? do {
         if frame_bytes(fc, body) is own? do {
             bytes = own.checked_add(callee);
         }
     }
+
     let bound = when {
         bytes.is_none() => StackBoundKind.unbounded,
         behavior.stack == 0u32 => StackBoundKind.exact_bounded,
         else => StackBoundKind.upper_bounded,
     }
-    Certification { tier: tier(behavior.purity), flags: flags, stack_kind: bound, bounded_stack_bytes: bytes }
+
+    Certification {
+        tier: tier(behavior.purity),
+        flags: flags,
+        stack_kind: bound,
+        bounded_stack_bytes: bytes,
+    }
 }
 
-pub fn verify_purity_and_stack(fc: *Fcu<>, body: *BodyIr<>, graph: *Cfg, scalar: *ScalarFlow, memory: *MemoryEffects) -> !VerifyErr Certification {
+pub fn verify_purity_and_stack(
+    fc: *Fcu<>,
+    body: *BodyIr<>,
+    graph: *Cfg,
+    scalar: *ScalarFlow,
+    memory: *MemoryEffects,
+) -> !VerifyErr Certification {
     let sig = Signature.read(fc, body.owner.*)!;
     certify(fc, body, graph, scalar, memory, sig.ref, false)
 }

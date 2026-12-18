@@ -64,7 +64,13 @@ struct Document {
 }
 
 impl Document {
-    fn new() -> Self = Self { strings: StringPool<>.new(), entries: Vec<Member>.new(), root: ExtraSlice.EMPTY, is_package: false }
+    fn new() -> Self =
+        Self {
+            strings: StringPool<>.new(),
+            entries: Vec<Member>.new(),
+            root: ExtraSlice.EMPTY,
+            is_package: false,
+        }
 
     fn intern(*self, text: str) -> !ManifestErr SymId {
         self.strings.intern(text)! {
@@ -74,7 +80,11 @@ impl Document {
 
     fn text(*self, sym: SymId) -> &self.strings.buffer() str = self.strings.get(sym).unwrap();
 
-    fn string(*self, value: Value, .symbol_allowed: bool = false) -> &self.strings.buffer() !ManifestErr str {
+    fn string(
+        *self,
+        value: Value,
+        .symbol_allowed: bool = false,
+    ) -> &self.strings.buffer() !ManifestErr str {
         value match {
             .text(sym) => self.text(sym),
             .symbol(sym) if symbol_allowed => self.text(sym),
@@ -95,7 +105,12 @@ impl Document {
         self.find(obj, key)
     }
 
-    fn optional_string(*self, obj: ExtraSlice, key: str, .symbol_allowed: bool = false) -> &self.strings.buffer() !ManifestErr ?str {
+    fn optional_string(
+        *self,
+        obj: ExtraSlice,
+        key: str,
+        .symbol_allowed: bool = false,
+    ) -> &self.strings.buffer() !ManifestErr ?str {
         let val? = self.field(obj, key) else { return null; }
         self.string(val, .symbol_allowed = symbol_allowed)!
     }

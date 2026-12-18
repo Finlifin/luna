@@ -151,7 +151,13 @@ impl CleanupPlan {
             return error VerifyErr.UnconsumedLinear(item.id) while piece.info.traits.is_linear;
             continue while not piece.drops();
             let slot = witness(body, overlay, piece.ty, piece.info.traits.has_custom_drop)!;
-            let site = CleanupSite { site_expr: at, kind: .drop_temporary(item.id), path: piece.path, runs_on_unwind: unwind, witness: slot }
+            let site = CleanupSite {
+                site_expr: at,
+                kind: .drop_temporary(item.id),
+                path: piece.path,
+                runs_on_unwind: unwind,
+                witness: slot,
+            }
             self.save(site, piece.ty.core);
         }
     }
@@ -161,7 +167,9 @@ impl CleanupPlan {
         -- its value ends the old lifetime inside this invocation.
         return while not slot.drop or (slot.life.capture and not replacement);
         let kind = when {
-            slot.field.is_some() => CleanupKind.drop_field { local: slot.local, field_idx: slot.field.unwrap() },
+            slot
+                .field
+                .is_some() => CleanupKind.drop_field { local: slot.local, field_idx: slot.field.unwrap() },
             slot.dynamic => CleanupKind.drop_trait_object(slot.local),
             else => CleanupKind.drop_local(slot.local),
         }
@@ -181,23 +189,28 @@ impl CleanupPlan {
         let action = slot.action(event);
         if action == Transfer.move or action == Transfer.borrow {
             return error VerifyErr.UseAfterMove(id) while state != State.live;
+
             if action == Transfer.move {
                 state = slot.moved(event);
             }
         }
+
         if action == Transfer.install or slot.life.pattern_at == id {
             if state != State.absent {
                 return error VerifyErr.UnconsumedLinear(id) while slot.linear;
                 self.append(slot, id, state, false, .replacement = true);
             }
+
             state = State.live;
         }
         return state while state == State.absent;
+
         if event.barrier or event.error_exit {
             return error VerifyErr.LinearAcrossEffect(id) while slot.linear and event.barrier;
             return error VerifyErr.UnconsumedLinear(id) while slot.linear;
             self.append(slot, id, state, true);
         }
+
         if slot.closes(id, event) {
             return error VerifyErr.UnconsumedLinear(id) while slot.linear;
             self.append(slot, id, state, false);
@@ -246,7 +259,10 @@ impl Machine {
         return event while event.local != slot.local or event.field.is_none() or slot.field.is_none();
         let n = event.path.len_usize().min(slot.path.len_usize());
         for j in 0usize..n {
-            if self.plan.paths[slot.path.start_usize() + j].* != program.paths[event.path.start_usize() + j].* {
+            if
+                self.plan.paths[slot.path.start_usize() + j].*
+                    != program.paths[event.path.start_usize() + j].*
+            {
                 event.action = .none;
                 return event;
             }
@@ -266,6 +282,7 @@ impl Machine {
             self.states[i].* = State.unseen;
             self.detached[i].* = false;
         }
+
         self.states[entry].* = if slot.param { State.live } else { State.absent }
         let _ = self.work.schedule(entry).unwrap();
         while self.work.pop() is i? do {
@@ -281,28 +298,35 @@ impl Machine {
                 slot.action(event) == Transfer.install => false,
                 else => self.detached[i].*,
             }
+
             let edges = graph.outgoing(id);
             for j in 0usize..edges.len() {
                 let edge = edges[j].*;
                 let k = edge.to.index();
                 var incoming = outgoing;
+
                 if slot.life.guard == id and edge.kind != .yes {
                     incoming = State.absent;
                 }
+
                 edge.kind match {
                     .arm(index) or .guard_miss(index) if slot.life.arm == index => incoming = State.live,
                     .handler(offset) if slot.life.handler == offset => incoming = State.live,
                     _ => {},
                 }
+
                 let previous = self.states[k].*;
                 let newly_missing = missing and incoming == outgoing and not self.detached[k].*;
-                continue while not newly_missing and (previous == State.conditional or previous == incoming);
+                continue while not newly_missing
+                    and (previous == State.conditional or previous == incoming);
                 if newly_missing {
                     self.detached[k].* = true;
                 }
+
                 if previous != incoming {
                     self.states[k].* = if previous == State.unseen { incoming } else { State.conditional }
                 }
+
                 let _ = self.work.schedule(k).unwrap();
             }
         }
@@ -314,13 +338,16 @@ impl Machine {
         for i in 0usize..self.states.len() {
             let before = self.states[i].*;
             continue while before == State.unseen;
+
             let id = ExprId.new(i.as(u32)).unwrap();
             let event = self.event(program, i, slot);
             let left = self.plan.check(slot, id, event, before)!;
+
             if slot.life.capture and slot.closes(id, event) {
                 if retained == State.unseen {
                     retained = left;
                 }
+
                 if retained != left {
                     retained = State.conditional;
                 }
@@ -329,7 +356,15 @@ impl Machine {
         if retained == State.unseen { State.absent } else { retained }
     }
 
-    fn check_destructor(*self, fc: *Fcu<>, body: *BodyIr<>, index: WitnessIdx, field: u16, start: usize, end: usize) -> !VerifyErr void {
+    fn check_destructor(
+        *self,
+        fc: *Fcu<>,
+        body: *BodyIr<>,
+        index: WitnessIdx,
+        field: u16,
+        start: usize,
+        end: usize,
+    ) -> !VerifyErr void {
         for i in start..end {
             let at = self.plan.sites[i].site_expr.*;
             continue while not self.detached[at.index()].*;
@@ -342,7 +377,8 @@ impl Machine {
             for j in 0usize..draft.facts.len() {
                 let access = draft.facts.get(j).unwrap();
                 continue while access.action matches .empty or .system_event;
-                return error VerifyErr.UseAfterMove(at) while needed.overlaps(access.place) or needed.overlaps(access.target);
+                return error VerifyErr
+                    .UseAfterMove(at) while needed.overlaps(access.place) or needed.overlaps(access.target);
             }
             return;
         }
@@ -376,24 +412,29 @@ impl Machine {
         for i in 0usize..self.states.len() {
             self.states[i].* = State.unseen;
         }
+
         let _ = self.work.schedule(item.id.index()).unwrap();
         self.states[item.id.index()].* = State.live;
         while self.work.pop() is i? do {
             let id = ExprId.new(i.as(u32)).unwrap();
+
             if id != item.id {
                 let event = program.events[i].*;
                 if event.barrier or event.error_exit or event.returns or event.loop_exit.is_some() {
-                    return error VerifyErr.LinearAcrossEffect(id) while item.traits.is_linear and event.barrier;
+                    return error VerifyErr
+                        .LinearAcrossEffect(id) while item.traits.is_linear and event.barrier;
                     return error VerifyErr.UnconsumedLinear(id) while item.traits.is_linear;
                     self.plan.temporary(body, overlay, item, id, event.barrier or event.error_exit, shape)!;
                     continue while event.returns or event.loop_exit.is_some();
                 }
             }
+
             let edges = graph.outgoing(id);
             for j in 0usize..edges.len() {
                 let target = edges[j].to.*;
                 continue while target == consume or self.states[target.index()].* != State.unseen;
                 self.states[target.index()].* = State.live;
+
                 let _ = self.work.schedule(target.index()).unwrap();
             }
         }
@@ -431,12 +472,24 @@ struct Evidence {
 }
 
 impl Evidence {
-    fn get(*self, pt: *PerThread<fc>, overlay: *ImplOverlay<>, ty: TypeRef) -> !VerifyErr Classification where quote fc: *Fcu {
+    fn get(
+        *self,
+        pt: *PerThread<fc>,
+        overlay: *ImplOverlay<>,
+        ty: TypeRef,
+    ) -> !VerifyErr Classification where quote fc: *Fcu {
         if self.known.get(ty) is prior? do {
             return prior;
         }
         var declared = false;
-        let traits = classify_resource_traits(pt, ty, overlay, self.inf, self.ptc, .declared_linear = declared.ref)! {
+        let traits = classify_resource_traits(
+            pt,
+            ty,
+            overlay,
+            self.inf,
+            self.ptc,
+            .declared_linear = declared.ref,
+        )! {
             _ => return error VerifyErr.MissingWitness,
         }
         let r = Classification { traits: traits, declared_linear: declared }
@@ -478,7 +531,8 @@ struct Piece {
 derive Clone, Copy for Piece;
 
 impl Piece {
-    fn drops(self) -> bool = self.info.traits.has_custom_drop or (self.leaf and self.info.traits.needs_drop);
+    fn drops(self) -> bool =
+        self.info.traits.has_custom_drop or (self.leaf and self.info.traits.needs_drop);
 }
 
 struct Shape {
@@ -496,24 +550,35 @@ struct Pending {
 derive Clone, Copy for Pending;
 
 impl Shape {
-    fn expand(pt: *PerThread<fc>, overlay: *ImplOverlay<>, t: TypeRef, offset: usize) -> !VerifyErr Self where quote fc: *Fcu {
+    fn expand(
+        pt: *PerThread<fc>,
+        overlay: *ImplOverlay<>,
+        t: TypeRef,
+        offset: usize,
+    ) -> !VerifyErr Self where quote fc: *Fcu {
         var result = Self {}
         var evidence = Evidence {}
         var pending = Vec<Pending>.new();
         pending.push(Pending { ty: t });
+
         while pending.pop() is next? do {
             let info = evidence.get(pt, overlay, next.ty)!;
             let members = owned.Members.of(fc, next.ty)!;
             let first = result.stack.len();
+
             if next.parent is p? do {
                 let prev = result.nodes.get(p).unwrap().path;
                 for i in prev.start_usize()..prev.end_usize() {
                     let idx = result.stack.get(i - offset).unwrap();
                     result.stack.push(idx);
                 }
+
                 result.stack.push(next.field.as(u32));
             }
-            let range = ExtraSlice.new((first + offset).as(u32), (result.stack.len() - first).as(u32)).ok_or(VerifyErr.CfgMalformed)!;
+            let range =
+                ExtraSlice
+                    .new((first + offset).as(u32), (result.stack.len() - first).as(u32))
+                    .ok_or(VerifyErr.CfgMalformed)!;
             let owner = result.nodes.len();
             result
                 .nodes
@@ -529,10 +594,21 @@ impl Shape {
                     },
                 );
             continue while info.traits.is_copy;
-            continue while members.repeat.is_some() and not info.traits.is_linear and not info.traits.needs_drop;
+            continue while members.repeat.is_some()
+                and not info.traits.is_linear
+                and not info.traits.needs_drop;
             return error VerifyErr.CfgMalformed while members.len() > u16.MAX.as(usize) + 1usize;
+
             for i in 0usize..members.len() {
-                pending.push(Pending { ty: members.get(i), parent: owner, field: i.as(u16), variant: members.variant });
+                pending
+                    .push(
+                        Pending {
+                            ty: members.get(i),
+                            parent: owner,
+                            field: i.as(u16),
+                            variant: members.variant,
+                        },
+                    );
             }
         }
         result
@@ -553,7 +629,8 @@ impl Shape {
             return false while node.local.is_some();
             let item = self.nodes.get(i).unwrap();
             if item.variant {
-                return false while node.op != RawPatOp.VARIANT or body.pat_extra_slice().get(node.first - 2usize) != item.field.as(u32);
+                return false while node.op != RawPatOp.VARIANT
+                    or body.pat_extra_slice().get(node.first - 2usize) != item.field.as(u32);
                 continue;
             }
             return false while item.field.as(usize) >= node.children;
@@ -584,6 +661,7 @@ pub fn verify_affine_cleanup(
     let locals = body.locals_slice();
     var evidence = Evidence {}
     var m = Machine { states: Vec<State>.new(), detached: Vec<bool>.new(), work: Worklist<>.new(n) }
+
     for i in 0usize..n {
         m.states.push(State.unseen);
         m.detached.push(false);
@@ -593,12 +671,14 @@ pub fn verify_affine_cleanup(
     -- outlives one call; its owner performs the final cleanup.
     var ownership = Captures {}
     var index = graph.regions.len();
+
     while index != 0usize {
         index -= 1usize;
         let region = graph.regions[index].*;
         let program = Program.new(fc, body, graph, region)!;
         let context = ownership.begin(program.ref);
         var cursor = n;
+
         while cursor > 0usize {
             cursor -= 1usize;
             let id = ExprId.new(cursor.as(u32)).unwrap();
@@ -606,55 +686,92 @@ pub fn verify_affine_cleanup(
             let consumer? = graph.parent(id) else { continue; }
             let unused = discarded(body, graph, id);
             continue while not unused and not holds_operands(body, consumer);
+
             let ty = body.ty_of(id).ok_or(VerifyErr.CfgMalformed)!;
             let info = evidence.get(pt, overlay, ty)!;
             let r = info.traits;
             continue while not r.is_linear and not r.needs_drop;
+
             let item = Temporary { id: id, ty: ty, traits: r }
             var shape = Shape.expand(pt, overlay, ty, m.plan.paths.len())!;
             m.plan.paths.extend_from_slice(shape.stack.as_slice());
+
             if unused {
                 let view = BodyExprView<.body = body> { id: consumer }
                 view match {
                     .local_write(.pattern { pattern, value, ... })
-                        if value == id => m.plan.temporary(body, overlay, item, consumer, false, shape.ref, .pattern = pattern)!,
+                        if value
+                            == id =>
+                        m
+                            .plan
+                            .temporary(
+                                body,
+                                overlay,
+                                item,
+                                consumer,
+                                false,
+                                shape.ref,
+                                .pattern = pattern,
+                            )!,
                     .control_flow(.select_arm { plan, scrutinee, ... }) => {
                         continue while id != scrutinee;
+
                         let p = body.plan_of(plan).ok_or(VerifyErr.CfgMalformed)!;
                         for j in p.arms.start_usize()..p.arms.end_usize() {
                             let arm = body.arms_slice()[j].*;
                             continue while not arm.reachable;
-                            m.plan.temporary(body, overlay, item, arm.body, false, shape.ref, .pattern = arm.pattern)!;
+                            m
+                                .plan
+                                .temporary(
+                                    body,
+                                    overlay,
+                                    item,
+                                    arm.body,
+                                    false,
+                                    shape.ref,
+                                    .pattern = arm.pattern,
+                                )!;
                         }
                     },
+
                     _ => m.plan.temporary(body, overlay, item, id, false, shape.ref)!,
                 }
             } else {
                 m.awaiting(body, graph, program.ref, overlay, item, consumer, shape.ref)!;
             }
         }
+
         var i = locals.len();
         while i > 0usize {
             i -= 1usize;
+
             let meta = locals[i].*;
             let life = program.locals.get(i).unwrap();
             continue while meta.is_comptime or meta.is_env_param or life.observed or not life.active;
+
             let info = evidence.get(pt, overlay, meta.ty)!;
             let r = info.traits;
             continue while r.is_copy;
+
             let local = LocalIdx.new(i.as(u32)).unwrap();
             var shape = Shape.expand(pt, overlay, meta.ty, m.plan.paths.len())!;
             m.plan.paths.extend_from_slice(shape.stack.as_slice());
+
             let tag = fc.pool.tag_of(meta.ty.core);
             let contextual = tag == RawTermTag.CONTEXTUAL_CLOSURE or tag == RawTermTag.CLOSURE_QUALIFIED;
             var reusable = not contextual or shape.nodes.len() > 1usize or not r.needs_drop;
+
             if contextual {
                 for k in 1usize..shape.nodes.len() {
                     let cap = shape.nodes.get(k).unwrap();
                     continue while cap.path.len != 1u32;
-                    reusable = reusable and ownership.after(life, cap.field.as(usize), cap.info.traits.is_copy) == State.live;
+                    reusable =
+                        reusable
+                            and ownership.after(life, cap.field.as(usize), cap.info.traits.is_copy)
+                                == State.live;
                 }
             }
+
             var retained = State.unseen;
             for j in 0usize..shape.nodes.len() {
                 var part = shape.nodes.get(j).unwrap();
@@ -662,6 +779,7 @@ pub fn verify_affine_cleanup(
                 let root = part.path.is_empty();
                 let outer = if root { 0u32 } else { m.plan.paths[part.path.start_usize()].* }
                 part.witness = witness(body, overlay, part.ty, member.has_custom_drop)!;
+
                 let slot = Slot {
                     local: local,
                     ty: part.ty,
@@ -680,30 +798,38 @@ pub fn verify_affine_cleanup(
                     drop: part.drops(),
                     witness: part.witness,
                 }
+
                 part.start = m.plan.sites.len();
                 let left = m.run(slot, graph, program.ref)!;
                 part.end = m.plan.sites.len();
                 shape.nodes.set(j, part);
+
                 var child = part;
+
                 while child.parent is parent? do {
                     let ancestor = shape.nodes.get(parent).unwrap();
+
                     if ancestor.witness is idx? do {
                         m.check_destructor(fc, body, idx, child.field, ancestor.start, ancestor.end)!;
                     }
+
                     child = ancestor;
                 }
                 if root {
                     retained = left;
                 }
+
                 if life.capture and retained != left {
                     retained = State.conditional;
                 }
             }
+
             if life.capture {
                 ownership.slots[context + life.capture_index].* = retained;
             }
         }
     }
+
     m.plan.compact_paths();
     m.plan
 }

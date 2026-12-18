@@ -77,8 +77,11 @@ impl ExtraSlice {
     }
 
     pub pure fn is_empty(self) -> bool = self.len == 0u32;
+
     pub pure fn start_usize(self) -> usize = self.start.as(usize);
+
     pub pure fn len_usize(self) -> usize = self.len.as(usize);
+
     pub pure fn end_usize(self) -> usize = self.start.as(usize) + self.len.as(usize);
 }
 

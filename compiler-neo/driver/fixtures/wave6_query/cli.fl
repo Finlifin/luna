@@ -31,13 +31,27 @@ pub fn main() -> i32 {
     let definition = run(program, ["query", "def", source, "--format=concise"]);
     std.panic.assert(definition.contains("src/api.fl:1:8"));
     let references = run(program, ["query", "refs", "load", root, "--format", "jsonl"]);
-    std.panic.assert(references.contains("\"kind\":\"path\"") and references.contains("\"kind\":\"resolved_def\""));
+    std
+        .panic
+        .assert(
+            references.contains("\"kind\":\"path\"") and references.contains("\"kind\":\"resolved_def\""),
+        );
     let ty = run(program, ["query", "type", source, "--format=json"]);
     std.panic.assert(ty.contains("\"detail\":\"fn(u32) -> u32\""));
-    let literal = run(program, ["query", "type", "compiler-neo/driver/fixtures/wave6_query/src/lib.fl:6:11", "--format=json"]);
+    let literal =
+        run(
+            program,
+            ["query", "type", "compiler-neo/driver/fixtures/wave6_query/src/lib.fl:6:11", "--format=json"],
+        );
     std.panic.assert(literal.contains("\"detail\":\"u32\""));
     let patch = run(program, ["refactor", "rename", "load", "fetch", root]);
-    std.panic.assert(patch.contains("+pub fn fetch") and patch.contains("+use api.fetch;") and patch.contains("+    fetch(42u32)"));
+    std
+        .panic
+        .assert(
+            patch.contains("+pub fn fetch")
+                and patch.contains("+use api.fetch;")
+                and patch.contains("+    fetch(42u32)"),
+        );
     let expanded =
         run(
             program,
@@ -53,7 +67,8 @@ pub fn main() -> i32 {
     std.panic.assert(expanded.contains("\"value\":\"42\""));
     let explain = run(program, ["explain", "E1001", "--format=json"]);
     std.panic.assert(explain.contains("\"stage\":\"lex\""));
-    let symbol = run(program, ["demangle", "_FL3FP4_demoM4_mathN4_bumpG0_Hu2lg3vc4ejhe5isyhjcos5aap6ocasxb"]);
+    let symbol =
+        run(program, ["demangle", "_FL3FP4_demoM4_mathN4_bumpG0_Hu2lg3vc4ejhe5isyhjcos5aap6ocasxb"]);
     std.panic.assert_eq(symbol.as_str(), "demo.math.bump\n");
     let image = run(program, ["symbolize", "--object", program, "--lookup", "main", "--format", "json"]);
     std.panic.assert(image.contains("\"symbol\":\"main\"") and image.contains("\"address\":"));

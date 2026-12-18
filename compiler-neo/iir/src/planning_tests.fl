@@ -22,6 +22,7 @@ fn plan(reverse: bool, level: u8, .entry: ?DeclId = null, .size: u8 = 0u8) -> St
     let order = [1u32, 2u32, 257u32, 2u32, 300u32, 3u32];
     var pool = luna_pool.SemanticPool<>.new();
     let ty = TypeId.from_term(pool.ref, luna_pool.TermId.TY_U32).unwrap();
+
     for i in 0usize..6usize {
         let raw = order[if reverse { 5usize - i } else { i }].*;
         var unit = tests.empty(ty);
@@ -31,15 +32,18 @@ fn plan(reverse: bool, level: u8, .entry: ?DeclId = null, .size: u8 = 0u8) -> St
         unit.physical_key.dispatch_hash = Digest128.hash_bytes(raw.to_le_bytes().as_slice());
         unit.owner_module = ModuleId.new(raw % 2u32).unwrap();
         unit.link_attrs.is_test = raw == 300u32;
+
         var behavior = unit.behavior;
         behavior.has_capturing_effect = raw == 257u32;
         unit.behavior = behavior;
         unit.refresh_hash(pool.ref);
         units.push(unit);
     }
+
     var config = configured(level);
     config.entry = entry;
     config.opt_size = size;
+
     let result = CguPlan.build(units, config, pool.ref);
     std.panic.assert_eq(result.groups.len(), 5usize);
     std.panic.assert(result.groups[3usize].kind.* matches .test_shard { pkg: _, shard: _ });
@@ -84,11 +88,18 @@ fn method_key(reverse: bool, child: TermId) -> Digest256 {
     if reverse {
         let _ = pool.alloc_term(RawTermTag.POINTER, TermId.TY_U8.raw_u32());
     }
+
     let subject = pool.alloc_term(RawTermTag.POINTER, child.raw_u32());
     let words = [child.raw_u32(), 1u32, subject.raw_u32(), 2u32];
     let sig = pool.intern(RawTermTag.FUNCTION, 0u32, words.as_slice());
     var strings = StringPool<>.new();
-    var info = CodegenInfo { strings: strings.ref, declarations: Vec<CodegenDecl>.new(), fields: Vec<TermId>.new(), digest: Digest256.ZERO }
+    var info = CodegenInfo {
+        strings: strings.ref,
+        declarations: Vec<CodegenDecl>.new(),
+        fields: Vec<TermId>.new(),
+        digest: Digest256.ZERO,
+    }
+
     var u = tests.empty(TypeId.from_term(pool.ref, subject).unwrap());
     u.refresh_hash(pool.ref);
     let iface = DeclId.new(1u32).unwrap();
@@ -108,6 +119,7 @@ fn method_key(reverse: bool, child: TermId) -> Digest256 {
         );
     var config = configured(2u8);
     config.info = info.ref;
+
     var units = Vec<IirUnit<>>.new();
     units.push(u);
     let plan = CguPlan.build(units, config, pool.ref);

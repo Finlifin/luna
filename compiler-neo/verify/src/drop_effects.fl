@@ -64,9 +64,11 @@ impl DropTarget {
             -- invalidate the enclosing storage conservatively. External
             -- allocator origins still retain their own full contract.
             return self.slot while self.slot.private_storage() and self.slot.depth + p.depth > 4u32;
+
             return p.rebase(self.slot, self.at)!;
         }
         return p while p.root != .env_param;
+
         let plan = witness_env(body, self.witness, p.ordinal)!;
         if plan is source? do {
             -- The delivery plan names a retrievable value. Its identity
@@ -75,10 +77,12 @@ impl DropTarget {
                 if pool.env_atom(self.env, p.ordinal.as(usize)) is atom? do {
                     if atom.kind == .field_proj and slot == atom.payload_a {
                         let projected = atom_origin(body, atom, self.at)!;
+
                         return p.rebase(projected.ok_or(VerifyErr.MissingWitness)!, self.at)!;
                     }
                 }
             }
+
             let mapped = delivery_origin(body, source)!;
             let base? = mapped else { return null; }
             return p.rebase(base, self.at)!;
@@ -87,29 +91,43 @@ impl DropTarget {
         -- Closed singleton defaults have no substitution vector. A static
         -- identity with observable state is supplied by from_global_static.
         return null while self.env.is_empty();
+
         let atom = pool.env_atom(self.env, p.ordinal.as(usize)).ok_or(VerifyErr.MissingWitness)!;
         let base = atom_origin(body, atom, self.at)!;
         let x? = base else { return null; }
         p.rebase(x, self.at)!
     }
 
-    fn paths(self, body: *BodyIr<>, pool: *SemanticPool<>, deps: *DependencyGraph, p: Place) -> !VerifyErr Vec<Place> {
+    fn paths(
+        self,
+        body: *BodyIr<>,
+        pool: *SemanticPool<>,
+        deps: *DependencyGraph,
+        p: Place,
+    ) -> !VerifyErr Vec<Place> {
         var result = Vec<Place>.new();
         if p.root == .env_param {
             let atom = pool.env_atom(self.env, p.ordinal.as(usize));
             let delivery = witness_env(body, self.witness, p.ordinal)!;
             var local: ?u32 = null;
+
             if delivery is .from_local_value(i)? do {
                 local = i;
             }
+
             if atom is a? do {
-                if delivery.is_none() and (a.kind == .field_proj or (a.kind == .local_slot and a.payload_b == 0u32)) {
+                if
+                    delivery.is_none()
+                        and (a.kind == .field_proj or (a.kind == .local_slot and a.payload_b == 0u32))
+                {
                     local = a.payload_a;
                 }
             }
+
             if local is i? do {
                 let slot = LocalIdx.new(i).ok_or(VerifyErr.CfgMalformed)!;
                 let origins = deps.origins(.local(slot), self.at)!;
+
                 for j in 0usize..origins.len() {
                     var base = origins.get(j).unwrap();
                     if atom is a? do {
@@ -117,18 +135,27 @@ impl DropTarget {
                             base = base.project(a.payload_b, self.at)!;
                         }
                     }
+
                     result.push(p.rebase(base, self.at)!);
                 }
                 return result while not result.is_empty();
             }
         }
+
         if self.relocate(body, pool, p)! is mapped? do {
             result.push(mapped);
         }
         result
     }
 
-    fn apply(self, body: *BodyIr<>, pool: *SemanticPool<>, resources: *ResourceGraph, deps: *DependencyGraph, fact: Fact) -> !VerifyErr void {
+    fn apply(
+        self,
+        body: *BodyIr<>,
+        pool: *SemanticPool<>,
+        resources: *ResourceGraph,
+        deps: *DependencyGraph,
+        fact: Fact,
+    ) -> !VerifyErr void {
         let source = self.paths(body, pool, deps, fact.place)!;
         let destinations = self.paths(body, pool, deps, fact.target)!;
         for i in 0usize..source.len() {
@@ -153,26 +180,33 @@ pub fn drop_method(fc: *Fcu<>, w: BodyWitnessRecord) -> !VerifyErr ?DeclId {
         .builtin_canonical(_) => return null,
         _ => w.trait_decl,
     }
+
     let meta = fc.metadata(impl_id)! {
         _ => return error VerifyErr.MissingWitness,
     }
+
     let iface = fc.metadata(w.trait_decl)! {
         _ => return error VerifyErr.MissingWitness,
     }
+
     return error VerifyErr.MissingWitness while iface.associated.is_empty();
     let member = fc.associated(w.trait_decl, 0usize)! {
         _ => return error VerifyErr.MissingWitness,
     }
+
     let required = fc.metadata(member)! {
         _ => return error VerifyErr.MissingWitness,
     }
+
     for i in 0usize..meta.associated.len_usize() {
         let decl = fc.associated(impl_id, i)! {
             _ => return error VerifyErr.MissingWitness,
         }
+
         let item = fc.metadata(decl)! {
             _ => return error VerifyErr.MissingWitness,
         }
+
         return decl while item.name == required.name;
     }
     error VerifyErr.MissingWitness
@@ -181,7 +215,12 @@ pub fn drop_method(fc: *Fcu<>, w: BodyWitnessRecord) -> !VerifyErr ?DeclId {
 -- Destruction is an implicit call. The receiver may be private
 -- storage while the selected implementation still performs external
 -- I/O, changes a delivered allocator, or dispatches dynamically.
-fn opaque_drop(resources: *ResourceGraph, behavior: *Behavior, at: ExprId, dynamic: bool) -> !VerifyErr void {
+fn opaque_drop(
+    resources: *ResourceGraph,
+    behavior: *Behavior,
+    at: ExprId,
+    dynamic: bool,
+) -> !VerifyErr void {
     var unknown = Behavior { purity: 0u8, stack: null }
     unknown.flags.conservative_fallback = true;
     unknown.flags.has_dynamic_call = dynamic;
@@ -210,11 +249,20 @@ fn implicit_drop(
             return error VerifyErr.CfgMalformed while x.index() >= body.locals_slice().len();
             (Place { root: .stack, ordinal: x.raw_u32() }, body.locals_slice()[x.index()].ty.env.*)
         },
-        .drop_temporary(id) => (Place { root: .temporary, ordinal: id.raw_u32() }, body.ty_of(id).ok_or(VerifyErr.CfgMalformed)!.env),
+
+        .drop_temporary(
+            id,
+        ) =>
+            (
+                Place { root: .temporary, ordinal: id.raw_u32() },
+                body.ty_of(id).ok_or(VerifyErr.CfgMalformed)!.env,
+            ),
     }
+
     var address = base;
     if not site.path.is_empty() {
         return error VerifyErr.CfgMalformed while site.path.end_usize() > paths.len();
+
         for i in site.path.start_usize()..site.path.end_usize() {
             break while address.depth >= 4u32 or paths[i].* > 255u32;
             address = address.project(paths[i].*, site.site_expr)!;
@@ -224,13 +272,16 @@ fn implicit_drop(
             address = address.project(field_idx.as(u32), site.site_expr)!;
         }
     }
+
     let env = if w.subject.env.is_empty() { env_source } else { w.subject.env }
     let binding = DropTarget { slot: address, witness: w, env: env, at: site.site_expr }
     let result = oracle.resolve(fc, body.owner.*, decl)!;
     behavior.absorb(result.behavior);
+
     if result.default_bound {
         opaque_drop(resources, behavior, site.site_expr, false)!;
     }
+
     for i in 0usize..result.facts.len() {
         binding.apply(body, fc.pool, resources, deps, result.facts.get(i).unwrap())!;
     }
@@ -257,7 +308,12 @@ test implicit_drop_relocates_env_not_receiver {
     meta.is_param = false;
     let local = b.push_local(meta).unwrap();
     let expr = b.local_read(a).unwrap();
-    let delivery = b.push_delivery(RuntimeDelivery { target_hole: 0u16, source: .from_local_value(local.raw_u32()) }).unwrap();
+    let delivery =
+        b
+            .push_delivery(
+                RuntimeDelivery { target_hole: 0u16, source: .from_local_value(local.raw_u32()) },
+            )
+            .unwrap();
     let body = b.finish(expr).unwrap();
     var pool = SemanticPool<>.new();
     let w = BodyWitnessRecord {
@@ -283,21 +339,38 @@ test implicit_drop_relocates_env_not_receiver {
     std.panic.assert(g.facts.is_empty());
     deps.depend(.local(local), Place { root: .param, ordinal: 0u32 });
     dropper.witness.env_deliveries = ExtraSlice.new(delivery, 1u32).unwrap();
-    std.panic.assert(dropper.apply(body.ref, pool.ref, g.ref, deps.ref, write) matches error VerifyErr.FootprintExceeded(_));
+    std
+        .panic
+        .assert(
+            dropper.apply(body.ref, pool.ref, g.ref, deps.ref, write)
+                matches error VerifyErr.FootprintExceeded(_),
+        );
     dropper.witness.env_deliveries = ExtraSlice.EMPTY;
     let fields = [RuntimeAtom { kind: .field_proj, payload_a: 1u32, payload_b: 3u32 }];
     dropper.env = pool.intern_env(fields.as_slice());
-    std.panic.assert(dropper.apply(body.ref, pool.ref, g.ref, deps.ref, write) matches error VerifyErr.FootprintExceeded(_));
+    std
+        .panic
+        .assert(
+            dropper.apply(body.ref, pool.ref, g.ref, deps.ref, write)
+                matches error VerifyErr.FootprintExceeded(_),
+        );
     let mapped = Place { root: .param, ordinal: 1u32 }
     g.obligations.push(Fact { action: .write, place: mapped });
     dropper.apply(body.ref, pool.ref, g.ref, deps.ref, write).unwrap();
     std.panic.assert_eq(g.facts.get(0usize).unwrap().place, mapped.project(3u32, expr).unwrap());
     let env = [RuntimeAtom { kind: .rigid_param, payload_a: decl.raw_u32(), payload_b: 4u32 }];
     dropper.env = pool.intern_env(env.as_slice());
-    std.panic.assert_eq(dropper.relocate(body.ref, pool.ref, via).unwrap().unwrap(), Place { root: .env_param, ordinal: 4u32 });
+    std
+        .panic
+        .assert_eq(
+            dropper.relocate(body.ref, pool.ref, via).unwrap().unwrap(),
+            Place { root: .env_param, ordinal: 4u32 },
+        );
     std.panic.assert(delivery_origin(body.ref, .omitted_default_global).unwrap().is_none());
     let gid = GlobalRuntimeId.new(9u32).unwrap();
-    std.panic.assert_eq(delivery_origin(body.ref, .from_global_static(gid)).unwrap().unwrap().root, .global);
+    std
+        .panic
+        .assert_eq(delivery_origin(body.ref, .from_global_static(gid)).unwrap().unwrap().root, .global);
 }
 
 use cfg.build_cfg;
@@ -328,7 +401,19 @@ test frozen_drop_maps_self_to_temporary_and_environment_to_parameter_field {
     let env = fc.pool.intern_env(atoms.as_slice());
     let t = TypeRef.with_env(TermId.TY_U32, env);
     var b = BodyIrBuilder<>.new(owner);
-    let a = b.push_local(LocalMeta { name: SymId.EMPTY, ty: t, is_mutable: false, is_param: true, is_env_param: false, is_comptime: false }).unwrap();
+    let a =
+        b
+            .push_local(
+                LocalMeta {
+                    name: SymId.EMPTY,
+                    ty: t,
+                    is_mutable: false,
+                    is_param: true,
+                    is_env_param: false,
+                    is_comptime: false,
+                },
+            )
+            .unwrap();
     let actual = b.local_read(a).unwrap();
     let w = BodyWitnessRecord {
         kind: .frozen_impl(implementation),
@@ -342,7 +427,15 @@ test frozen_drop_maps_self_to_temporary_and_environment_to_parameter_field {
     let wi = b.install_witness(w, Slice<TypeRef>.empty(), entries.as_slice()).unwrap();
     let body = b.finish(actual).unwrap();
     let graph = build_cfg(body.ref).unwrap();
-    let sites = [CleanupSite { site_expr: actual, kind: .drop_temporary(actual), witness: wi, runs_on_unwind: false }];
+    let sites =
+        [
+            CleanupSite {
+                site_expr: actual,
+                kind: .drop_temporary(actual),
+                witness: wi,
+                runs_on_unwind: false,
+            },
+        ];
     let result = verify_memory_effects(fc, body.ref, graph.ref, sites.as_slice()).unwrap();
     std.panic.assert_eq(result.fact_count(), 1usize);
     let write = result.resources.facts.get(0usize).unwrap();

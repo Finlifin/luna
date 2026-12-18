@@ -69,7 +69,12 @@ impl Clone
     for HirExprView<
         .hir = hir,
         .A = A,
-        .allocator = alloc> where A :- Allocator, quote alloc: lift *A, quote hir: *FileHir<.A = A, .allocator = alloc> {
+        .allocator = alloc>
+where
+    A :- Allocator,
+    quote alloc: lift *A,
+    quote hir: *FileHir<.A = A, .allocator = alloc>,
+{
     fn clone(*self) -> Self = self.*;
 }
 
@@ -77,13 +82,23 @@ impl Copy
     for HirExprView<
         .hir = hir,
         .A = A,
-        .allocator = alloc> where A :- Allocator, quote alloc: lift *A, quote hir: *FileHir<.A = A, .allocator = alloc> {}
+        .allocator = alloc>
+where
+    A :- Allocator,
+    quote alloc: lift *A,
+    quote hir: *FileHir<.A = A, .allocator = alloc>,
+{}
 
 impl VariantPatternView
     for HirExprView<
         .hir = hir,
         .A = A,
-        .allocator = alloc> where A :- Allocator, quote alloc: lift *A, quote hir: *FileHir<.A = A, .allocator = alloc> {
+        .allocator = alloc>
+where
+    A :- Allocator,
+    quote alloc: lift *A,
+    quote hir: *FileHir<.A = A, .allocator = alloc>,
+{
     assoc Tag: Type = HirExprViewTag;
     assoc View: pure comptime fn(Symbol) -> Type = HirExprViewPayload;
 
@@ -110,7 +125,11 @@ impl VariantPatternView
             tag == .resolved_def => DeclId.new(bits'bitvec[0..32].as(u32)).unwrap(),
             tag
                 == .take_view =>
-                HirTakeViewData { kind_raw: bits'bitvec[0..8].as(u8), operand: HirExprId.new(bits'bitvec[32..64].as(u32)).unwrap_or(self.id.*) },
+                HirTakeViewData {
+                    kind_raw: bits'bitvec[0..8].as(u8),
+                    operand: HirExprId.new(bits'bitvec[32..64].as(u32)).unwrap_or(self.id.*),
+                },
+
             tag == .path => SymId.new(bits.as(u32)).unwrap(),
             tag == .local => HirLocalRef { kind: hir.expr_tag(self.id.*).unwrap(), slot: bits.as(u32) },
             tag == .call
@@ -120,7 +139,9 @@ impl VariantPatternView
                     == .block =>
                 HirExprFamily {
                     kind: hir.expr_tag(self.id.*).unwrap(),
-                    children: ExtraSlice.new(bits'bitvec[0..32].as(u32), bits'bitvec[32..64].as(u32)).unwrap(),
+                    children: ExtraSlice
+                        .new(bits'bitvec[0..32].as(u32), bits'bitvec[32..64].as(u32))
+                        .unwrap(),
                 },
             else => hir.expr_tag(self.id.*).unwrap_or(HirExprTag.invalid),
         }
@@ -131,4 +152,9 @@ unsafe impl StableVariantPatternView
     for HirExprView<
         .hir = hir,
         .A = A,
-        .allocator = alloc> where A :- Allocator, quote alloc: lift *A, quote hir: *FileHir<.A = A, .allocator = alloc> {}
+        .allocator = alloc>
+where
+    A :- Allocator,
+    quote alloc: lift *A,
+    quote hir: *FileHir<.A = A, .allocator = alloc>,
+{}

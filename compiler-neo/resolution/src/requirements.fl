@@ -54,7 +54,15 @@ where
 
     -- Neither speculative branch may publish its private conclusions
     -- into the enclosing conjunction. Both share the original fuel.
-    fn branch(*self, lane: u8, start: usize, end: usize, inputs: Slice<TypeRef>, phase: StagePhase, depth: u32) -> !TrialErr void {
+    fn branch(
+        *self,
+        lane: u8,
+        start: usize,
+        end: usize,
+        inputs: Slice<TypeRef>,
+        phase: StagePhase,
+        depth: u32,
+    ) -> !TrialErr void {
         let mark = self.inf.*.checkpoint();
         let scope = self.ptc.*.checkpoint();
         let answer = self.conjunction(lane, start, end, inputs, phase, depth);
@@ -63,30 +71,46 @@ where
         answer
     }
 
-    fn conjunction(*self, lane: u8, start: usize, end: usize, inputs: Slice<TypeRef>, phase: StagePhase, depth: u32) -> !TrialErr void {
+    fn conjunction(
+        *self,
+        lane: u8,
+        start: usize,
+        end: usize,
+        inputs: Slice<TypeRef>,
+        phase: StagePhase,
+        depth: u32,
+    ) -> !TrialErr void {
         return error TrialErr.Budget while depth >= 64u32;
         var i = start;
         while i < end {
             self.spend()!;
+
             let clause = self.unit.*.impl_requirement(lane, i)! {
                 err => return error TrialErr.InvalidImage(err),
             }
+
             i += 1usize;
             if clause is .either(left, right) do {
-                return error TrialErr.InvalidImage(.InvalidRecord) while left == 0u32 or right == 0u32 or left.as(usize) > end - i;
+                return error TrialErr
+                    .InvalidImage(
+                        .InvalidRecord,
+                    ) while left == 0u32 or right == 0u32 or left.as(usize) > end - i;
                 let mid = i + left.as(usize);
                 return error TrialErr.InvalidImage(.InvalidRecord) while right.as(usize) > end - mid;
+
                 let stop = mid + right.as(usize);
                 self.branch(lane, i, mid, inputs, phase, depth + 1u32)! {
                     .Rejected => self.branch(lane, mid, stop, inputs, phase, depth + 1u32)!,
                     pending => {
-                        return error pending while not (pending matches .Pending(_, _) or .Failed(.unresolved_requirement(.unprovable)));
+                        return error pending while not (pending
+                            matches .Pending(_, _) or .Failed(.unresolved_requirement(.unprovable)));
                         self.branch(lane, mid, stop, inputs, phase, depth + 1u32)! {
                             .Rejected => return error pending,
                             other => return error other,
                         }
                     },
                 }
+
                 i = stop;
             } else {
                 self.requirement(clause, inputs, phase, depth)!;
@@ -94,58 +118,88 @@ where
         }
     }
 
-    fn requirement(*self, clause: ImplRequirement, inputs: Slice<TypeRef>, phase: StagePhase, depth: u32) -> !TrialErr void {
+    fn requirement(
+        *self,
+        clause: ImplRequirement,
+        inputs: Slice<TypeRef>,
+        phase: StagePhase,
+        depth: u32,
+    ) -> !TrialErr void {
         let pool = self.unit.*.pool;
         let fact: PtcProp = clause match {
             .either(_, _) => return error TrialErr.InvalidImage(.InvalidRecord),
             .test_type(t, code) => {
                 let subject = pool.subst_term(t, inputs).core;
-                let raw = if overlay.abstract_head(pool.tag_of(subject)) { self.constructor_of(subject)!.unwrap_or(subject) } else { subject }
+                let raw = if overlay.abstract_head(pool.tag_of(subject)) {
+                    self.constructor_of(subject)!.unwrap_or(subject)
+                } else {
+                    subject
+                }
+
                 let tag = pool.tag_of(raw);
                 return error TrialErr
-                    .Failed(.unresolved_requirement(.unprovable)) while overlay.abstract_head(tag) or tag == luna_pool.RawTermTag.COMPTIME_CALL;
+                    .Failed(
+                        .unresolved_requirement(.unprovable),
+                    ) while overlay.abstract_head(tag) or tag == luna_pool.RawTermTag.COMPTIME_CALL;
                 let axis = code % 0x80000000u32;
                 let verdict = if axis < 16u32 {
                     type_predicates.type_qualifier(tag, axis)
                 } else {
                     type_predicates.type_kind(self.unit.*, raw, axis - 16u32)
                 }
+
                 let yes = verdict.ok_or(TrialErr.Failed(.unresolved_requirement(.unsupported_fragment)))!;
                 return error TrialErr.Rejected while yes == (code >= 0x80000000u32);
                 return;
             },
+
             .equal(a, b) or .unequal(a, b) => {
                 let x = pool.subst_term(a, inputs);
                 let y = pool.subst_term(b, inputs);
                 let unequal = clause matches .unequal(_, _);
+
                 if x.env != y.env {
                     return while unequal;
                     return error TrialErr.Rejected;
                 }
+
                 let check: PtcProp = when {
                     unequal => .ty_neq(x.core, y.core),
                     pool.sort(x.core) == .comptime_val => .val_eq(x.core, y.core),
                     else => .ty_eq(x.core, y.core),
                 }
+
                 self.discharge(check)!;
                 check
             },
+
             .satisfies(a, _) or .applied(a, _) => {
                 let subject = pool.subst_term(a, inputs);
                 var arguments = Vec<TypeRef>.new();
                 let id = clause match {
                     .satisfies(_, iface) => iface,
                     .applied(_, head) => {
-                        return error TrialErr.InvalidImage(.InvalidRecord) while pool.tag_of(head) != luna_pool.RawTermTag.NOMINAL;
+                        return error TrialErr
+                            .InvalidImage(
+                                .InvalidRecord,
+                            ) while pool.tag_of(head) != luna_pool.RawTermTag.NOMINAL;
                         let n = pool.extra_word(head, 1usize).ok_or(TrialErr.InvalidImage(.InvalidRecord))!;
                         return error TrialErr.InvalidImage(.InvalidRecord) while n == 0u32;
+
                         for i in 0usize..n.as(usize) {
-                            let raw = pool.extra_word(head, 2usize + i).ok_or(TrialErr.InvalidImage(.InvalidRecord))!;
+                            let raw =
+                                pool
+                                    .extra_word(head, 2usize + i)
+                                    .ok_or(TrialErr.InvalidImage(.InvalidRecord))!;
                             let term = TermId.from_raw(raw).ok_or(TrialErr.InvalidImage(.InvalidRecord))!;
                             arguments.push(pool.subst_term(term, inputs));
                         }
-                        DeclId.new(pool.extra_word(head, 0usize).unwrap()).ok_or(TrialErr.InvalidImage(.InvalidRecord))!
+
+                        DeclId
+                            .new(pool.extra_word(head, 0usize).unwrap())
+                            .ok_or(TrialErr.InvalidImage(.InvalidRecord))!
                     },
+
                     _ => return error TrialErr.InvalidImage(.InvalidRecord),
                 }
 
@@ -153,12 +207,20 @@ where
                 -- when required by a runtime implementation. Use the very
                 -- same phase for lookup, caller facts and learned evidence.
                 var required = phase;
+
                 if self.unit.*.decls.source(id) is source? do {
                     if source.owner.modifiers.is_comptime {
                         required = .comptime_phase;
                     }
                 }
-                let query = Query { subject: subject, trait_decl: id, args: arguments.as_slice(), phase: required }
+
+                let query = Query {
+                    subject: subject,
+                    trait_decl: id,
+                    args: arguments.as_slice(),
+                    phase: required,
+                }
+
                 let range = if arguments.is_empty() {
                     ExtraSlice.EMPTY
                 } else {
@@ -166,30 +228,47 @@ where
                         _ => return error TrialErr.Allocation,
                     }
                 }
-                let proof = PtcProp.trait_sat { subject: subject, trait_decl: id, args: range, phase: required }
+
+                let proof = PtcProp.trait_sat {
+                    subject: subject,
+                    trait_decl: id,
+                    args: range,
+                    phase: required,
+                }
+
                 let oracle = self.prove(proof).outcome;
                 oracle match {
                     .proved(_) => return,
-                    .blocked { wait_key, observed_gen } => return error TrialErr.Pending(wait_key, observed_gen),
+                    .blocked {
+                        wait_key,
+                        observed_gen,
+                    } => return error TrialErr.Pending(wait_key, observed_gen),
                     .unknown(.budget_exhausted) => return error TrialErr.Budget,
                     .unknown(.unprovable) => {},
                     .unknown(.allocation_failed) => return error TrialErr.Allocation,
                     .unknown(reason) => return error TrialErr.Failed(.unresolved_requirement(reason)),
                     .refuted(_) => return error TrialErr.Rejected,
                 }
+
                 let result = self.choose(query, depth + 1u32);
                 result.outcome match {
                     .selected(_) => {},
                     .budget_exceeded => return error TrialErr.Budget,
-                    .blocked { wait_key, observed_gen, ... } => return error TrialErr.Pending(wait_key, observed_gen),
+                    .blocked {
+                        wait_key,
+                        observed_gen,
+                        ...,
+                    } => return error TrialErr.Pending(wait_key, observed_gen),
                     .invalid_image(err) => return error TrialErr.InvalidImage(err),
                     .allocation_failed => return error TrialErr.Allocation,
                     .no_matching_impl => return error TrialErr.Rejected,
                     failure => return error TrialErr.Failed(failure),
                 }
+
                 proof
             },
         }
+
         self.ptc.*.assume(fact)! {
             _ => return error TrialErr.Allocation,
         }

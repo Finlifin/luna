@@ -41,10 +41,13 @@ impl LexicalErr {
             .UnterminatedComment => (1003u16, "Unterminated block comment, expected '-}'"),
             .DeprecatedMacro => (1004u16, "Deprecated macro form, use @path { ... }"),
             .InvalidEscape => (1005u16, "Invalid escape or Unicode scalar"),
-            .InvalidNumber => (1006u16, "Expected digits in the selected radix, with separators only between digits"),
-            .MixedHexCase => (1006u16, "Hexadecimal digits must use uniformly lowercase or uppercase letters"),
+            .InvalidNumber =>
+                (1006u16, "Expected digits in the selected radix, with separators only between digits"),
+            .MixedHexCase =>
+                (1006u16, "Hexadecimal digits must use uniformly lowercase or uppercase letters"),
             .UppercasePrefix => (1006u16, "Radix prefixes must be lowercase"),
-            .MissingDecimalPoint => (1006u16, "Scientific notation requires a complete decimal before the exponent"),
+            .MissingDecimalPoint =>
+                (1006u16, "Scientific notation requires a complete decimal before the exponent"),
             .UnexpectedChar => (1007u16, "Unexpected character"),
             .EmptyChar => (1008u16, "Empty character literal"),
             .InvalidChar => (1009u16, "Character literal must contain exactly one Unicode scalar"),

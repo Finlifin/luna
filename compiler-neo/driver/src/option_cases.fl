@@ -12,7 +12,12 @@ use requests.DriverErr;
 use std.collections.HashSet;
 use std.prelude.*;
 
-fn member(queue: *MonoQueue<fc>, owner: DeclId, name: str, args: Slice<TypeRef>) -> !DriverErr PhysicalCodegenKey where quote fc: *Fcu {
+fn member(
+    queue: *MonoQueue<fc>,
+    owner: DeclId,
+    name: str,
+    args: Slice<TypeRef>,
+) -> !DriverErr PhysicalCodegenKey where quote fc: *Fcu {
     let impl_meta = fc.metadata(owner)! {
         _ => return error DriverErr.CacheCorrupted,
     }
@@ -38,7 +43,14 @@ struct Discovery {
 }
 
 impl Discovery {
-    fn bind(*self, queue: *MonoQueue<fc>, overlay: *ImplOverlay<>, iface: DeclId, owner: DeclId, t: TermId) -> !DriverErr void where quote fc: *Fcu {
+    fn bind(
+        *self,
+        queue: *MonoQueue<fc>,
+        overlay: *ImplOverlay<>,
+        iface: DeclId,
+        owner: DeclId,
+        t: TermId,
+    ) -> !DriverErr void where quote fc: *Fcu {
         var pt = PerThread<fc>.new(0u8);
         var inf = InferenceArena<>.new();
         var ptc = PtcSolver<>.new();
@@ -57,13 +69,19 @@ impl Discovery {
                 .builder = builder.ref,
             );
         return while hit matches .no_matching_impl;
-        let .selected(w) = hit else { return error codegen.failure(fc, owner, "optional representation", hit'tag_name); }
+
+        let .selected(w) = hit else {
+            return error codegen.failure(fc, owner, "optional representation", hit'tag_name);
+        }
+
         let .frozen_impl(implementation) = w.kind else { return error DriverErr.CompilationFailed; }
         let args = InstanceArgs { types: w.impl_subst, runtime: RuntimeEnvId.EMPTY }
         var actuals = Vec<TypeRef>.new();
+
         for i in 0usize..args.len() {
             actuals.push(args.get(builder.body.extra_slice(), i).ok_or(DriverErr.CompilationFailed)!);
         }
+
         let presence = member(queue, implementation, "option_case_is_some", actuals.as_slice())!;
         let absent = member(queue, implementation, "option_case_null", actuals.as_slice())!;
         self.entries.push(CodegenOptionCase { subject: t, is_some: presence, make_null: absent });
@@ -74,35 +92,52 @@ impl Discovery {
         let pool = fc.pool;
         var pending = Vec<TermId>.new();
         pending.push(unit.return_ty.*.term());
+
         for i in 0usize..unit.params.len() {
             pending.push(unit.params.get(i).unwrap().ty.term());
         }
+
         for i in 0usize..unit.locals.len() {
             pending.push(unit.locals.get(i).unwrap().core);
         }
+
         for i in 0usize..unit.inst_count() {
             pending.push(unit.ty_of(IirInstId.new(i.as(u32)).unwrap()).unwrap().term());
         }
+
         while pending.pop() is core? do {
             continue while self.seen.contains(core);
             return error DriverErr.CompilationFailed while self.seen.len() >= 1048576usize;
+
             let _ = self.seen.insert(core);
             let tag = pool.tag_of(core);
             if luna_pool.data_is_term(tag) {
                 let child = TermId.from_raw(pool.data_of(core)).ok_or(DriverErr.CompilationFailed)!;
+
                 if tag == RawTermTag.OPTIONAL {
                     result.push(child);
                 }
+
                 pending.push(child);
             }
             for i in 0usize..pool.extra_slice(core).len_usize() {
                 continue while not pool.extra_is_term(core, i);
-                pending.push(TermId.from_raw(pool.extra_word(core, i).unwrap()).ok_or(DriverErr.CompilationFailed)!);
+                pending
+                    .push(
+                        TermId
+                            .from_raw(pool.extra_word(core, i).unwrap())
+                            .ok_or(DriverErr.CompilationFailed)!,
+                    );
             }
-            continue while tag != RawTermTag.NOMINAL and tag != RawTermTag.NOMINAL_NULLARY and tag != RawTermTag.NORMAL_FORM_TYPE;
-            let fields = luna_resolution.resource_fields(fc, TypeRef.pure_core(core), .all_layouts = true)! {
+
+            continue while tag != RawTermTag.NOMINAL
+                and tag != RawTermTag.NOMINAL_NULLARY
+                and tag != RawTermTag.NORMAL_FORM_TYPE;
+            let fields = luna_resolution
+                .resource_fields(fc, TypeRef.pure_core(core), .all_layouts = true)! {
                 _ => return error DriverErr.CompilationFailed,
             }
+
             for i in 0usize..fields.len() {
                 pending.push(fields.get(i).unwrap().core);
             }
@@ -120,6 +155,7 @@ fn check_targets(fc: *Fcu<>, units: Slice<IirUnit<>>, row: CodegenOptionCase) ->
         let u = units[i];
         let key = u.physical_key.*;
         continue while key != row.is_some and key != row.make_null;
+
         let decl = key.decl;
         let result = u.return_ty.*.term();
         return error codegen
@@ -134,19 +170,31 @@ fn check_targets(fc: *Fcu<>, units: Slice<IirUnit<>>, row: CodegenOptionCase) ->
             or u.effect_row.*.term() != TermId.VAL_EMPTY_EFFECT_ROW;
         if key == row.make_null {
             return error codegen
-                .failure(fc, decl, "optional method", "invalid null constructor") while not u.params.is_empty() or result != row.subject;
+                .failure(
+                    fc,
+                    decl,
+                    "optional method",
+                    "invalid null constructor",
+                ) while not u.params.is_empty() or result != row.subject;
             seen_absent = true;
         } else {
             return error codegen
-                .failure(fc, decl, "optional method", "invalid presence predicate") while u.params.len() != 1usize or result != TermId.TY_BOOL;
+                .failure(
+                    fc,
+                    decl,
+                    "optional method",
+                    "invalid presence predicate",
+                ) while u.params.len() != 1usize or result != TermId.TY_BOOL;
             let param = u.params.get(0usize).unwrap().ty.term();
+
             return error codegen
                 .failure(
                     fc,
                     decl,
                     "optional method",
                     "invalid receiver",
-                ) while fc.pool.tag_of(param) != RawTermTag.POINTER or fc.pool.data_of(param) != row.subject.raw_u32();
+                ) while fc.pool.tag_of(param) != RawTermTag.POINTER
+                or fc.pool.data_of(param) != row.subject.raw_u32();
             seen_test = true;
         }
     }

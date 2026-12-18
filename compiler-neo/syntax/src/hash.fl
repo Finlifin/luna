@@ -24,7 +24,10 @@ fn write_shape(h: *Blake3Hasher, tag: str, count: usize) {
     h.write_u32(count.as(u32));
 }
 
-pub fn compute_top_level_hashes(tree: *AstTree<map, file, .A = A, .allocator = alloc>, strings: *StringPool<.A = SA, .allocator = salloc>)
+pub fn compute_top_level_hashes(
+    tree: *AstTree<map, file, .A = A, .allocator = alloc>,
+    strings: *StringPool<.A = SA, .allocator = salloc>,
+)
 where
     quote map: *SourceMap,
     quote file: FileId,
@@ -48,33 +51,43 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    let first_node = if i == 0usize { 0usize } else { tree.top_levels.get(i - 1usize).unwrap().node.index() + 1usize }
+    let first_node = if i == 0usize {
+        0usize
+    } else {
+        tree.top_levels.get(i - 1usize).unwrap().node.index() + 1usize
+    }
+
     var entry = tree.top_levels.get(i).unwrap();
     var header = Blake3Hasher.new();
     var body = Blake3Hasher.new();
     header.write_str("luna.ast.header");
     body.write_str("luna.ast.body");
+
     for idx in entry.token_start.index()..entry.token_end.index() + 1usize {
         let tok = TokenId.new(idx.as(u32)).unwrap();
         let atom? = tree.atoms.get(idx) else { continue; }
         let text = tree.token_text(tok).unwrap_or("");
         let kind = atom.kind'tag_name;
+
         if atom.in_body {
             write_atom(body.ref, kind, text);
         } else {
             write_atom(header.ref, kind, text);
         }
     }
+
     for idx in first_node..entry.node.index() + 1usize {
         let id = AstId.new(idx.as(u32)).unwrap();
         let tag = tree.tag(id).unwrap();
         let atom? = tree.atoms.get(tree.first_token(id).unwrap().index()) else { continue; }
+
         if atom.in_body {
             write_shape(body.ref, tag'tag_name, tree.child_count(id));
         } else {
             write_shape(header.ref, tag'tag_name, tree.child_count(id));
         }
     }
+
     entry.header_hash = header.finish_128();
     entry.body_hash = body.finish_128();
     tree.top_levels[i].* = entry;

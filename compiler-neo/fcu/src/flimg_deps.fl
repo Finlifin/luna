@@ -15,24 +15,30 @@ fn encode_deps(deps: *FrozenDeps) -> !FlimgErr Section {
     let n = deps.callers.len();
     let m = deps.inputs.len();
     let k = deps.digests.len();
-    return error FlimgErr.ImageTooLarge while n > u32.MAX.as(usize) or m > u32.MAX.as(usize) or k > u32.MAX.as(usize);
+    return error FlimgErr.ImageTooLarge while n > u32.MAX.as(usize)
+        or m > u32.MAX.as(usize)
+        or k > u32.MAX.as(usize);
     var out = Section.new(.dep_graph_csr, n);
     out.word(m.as(u32));
     out.word(k.as(u32));
+
     for i in 0usize..n {
         out.wide(deps.callers.get(i).unwrap().word());
     }
+
     var count = 0usize;
     out.word(0u32);
     for i in 0usize..n {
         count += deps.csr.degree(i).unwrap();
         out.word(count.as(u32));
     }
+
     for i in 0usize..m {
         let d = deps.inputs.get(i).unwrap();
         out.word(d.kind.code());
         out.wide(d.key);
     }
+
     var edge = 0usize;
     for i in 0usize..n {
         for j in 0usize..deps.csr.degree(i).unwrap() {
@@ -47,10 +53,12 @@ fn encode_deps(deps: *FrozenDeps) -> !FlimgErr Section {
     -- CSR. No duplicate digest or reconstructed edge map is needed.
     count = 0usize;
     out.word(0u32);
+
     for i in 0usize..m {
         count += deps.csr.degree(n + i, .reverse = true).unwrap();
         out.word(count.as(u32));
     }
+
     for i in 0usize..m {
         for j in 0usize..deps.csr.degree(n + i, .reverse = true).unwrap() {
             out.word(deps.csr.neighbor(n + i, j, .reverse = true).unwrap().as(u32));
@@ -76,16 +84,21 @@ impl:dep_access MappedFlimg {
         let inputs = 12usize + 12usize * n;
         var low = 0usize;
         var high = m;
+
         while low < high {
             let mid = low + (high - low) / 2usize;
             let row = self.view(.dep_graph_csr, inputs + mid * 12usize, 12usize)!;
-            let kind? = DependeeKind.from_code(uint(row, 0usize, 4usize).as(u32)) else { return error FlimgErr.InvalidRecord; }
+            let kind? = DependeeKind.from_code(uint(row, 0usize, 4usize).as(u32)) else {
+                return error FlimgErr.InvalidRecord;
+            }
+
             let found = Dependee { kind: kind, key: uint(row, 4usize, 8usize) }
             if found == key {
                 let base = inputs + m * 12usize + k * 20usize + mid * 4usize;
                 let a = self.word(.dep_graph_csr, base)!;
                 let b = self.word(.dep_graph_csr, base + 4usize)!;
                 return error FlimgErr.InvalidRecord while a > b or b.as(usize) > k;
+
                 return ExtraSlice.new(a, b - a).ok_or(FlimgErr.InvalidRecord)!;
             }
             if found < key {
@@ -140,7 +153,9 @@ impl:dep_access MappedFlimg {
         let target = uint(edge, 0usize, 4usize).as(usize);
         return error FlimgErr.InvalidRecord while target >= m;
         let input = self.view(.dep_graph_csr, start + target * 12usize, 12usize)!;
-        let kind? = DependeeKind.from_code(uint(input, 0usize, 4usize).as(u32)) else { return error FlimgErr.InvalidRecord; }
+        let kind? = DependeeKind.from_code(uint(input, 0usize, 4usize).as(u32)) else {
+            return error FlimgErr.InvalidRecord;
+        }
         Observation.new(kind, uint(input, 4usize, 8usize), digest(edge, 4usize))
     }
 }

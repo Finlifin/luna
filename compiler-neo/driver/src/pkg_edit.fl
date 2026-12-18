@@ -25,7 +25,10 @@ fn path_present(path: str) -> !DriverErr bool {
 }
 
 fn create(path: str, text: *String<>) -> !DriverErr void {
-    var file = std.fs.File.open_with_flags(path, linux.write_only + linux.create + linux.exclusive, 420u32)! {
+    var file = std
+        .fs
+        .File
+        .open_with_flags(path, linux.write_only + linux.create + linux.exclusive, 420u32)! {
         _ => return error DriverErr.IoFailed,
     }
     file.write_string(text)! {
@@ -55,24 +58,29 @@ fn manifest_template(name: str, opts: PackageOptions) -> String<> {
     }
     out
         .push_str(
-            "\n    description: \"\",\n    dependencies: {\n        std: {\n            namespace: \"lang.flurry\",\n        },\n    },\n    dev_dependencies: {},\n}\n",
+            "\n    description: \"\",\n    dependencies: {\n        std: {\n"
+            "            namespace: \"lang.flurry\",\n        },\n    },\n    dev_dependencies: {},\n"
+            "}\n",
         );
     out
 }
 
 fn starter(name: str, bin: bool) -> String<> {
     if bin {
-        var out = String<>.from_str("use std.prelude.*;\n\npub fn main() -> i32 {\n    println(\"Hello from ");
+        var out =
+            String<>.from_str("use std.prelude.*;\n\npub fn main() -> i32 {\n    println(\"Hello from ");
         out.push_str(name);
         out
             .push_str(
-                "!\")! {\n        _ => return 1i32,\n    }\n    0i32\n}\n\ntest main_succeeds {\n    let code = main();\n    assumes code == 0i32;\n}\n",
+                "!\")! {\n        _ => return 1i32,\n    }\n    0i32\n}\n\ntest main_succeeds {\n"
+                "    let code = main();\n    assumes code == 0i32;\n}\n",
             );
         return out;
     }
     String<>
         .from_str(
-            "use builtin.u64;\n\npub pure fn add(a: u64, b: u64) -> u64 {\n    a + b\n}\n\ntest add_works {\n    assumes add(2u64, 2u64) == 4u64;\n}\n",
+            "use builtin.u64;\n\npub pure fn add(a: u64, b: u64) -> u64 {\n    a + b\n}\n\n"
+            "test add_works {\n    assumes add(2u64, 2u64) == 4u64;\n}\n",
         )
 }
 
@@ -80,22 +88,27 @@ fn initialize(dir: str, opts: PackageOptions, exclusive: bool) -> !DriverErr Str
     let present = path_present(dir)!;
     return error DriverErr.InvalidRequest while present and exclusive;
     var name = String<>.from_str(opts.name);
+
     if name.is_empty() {
         let base = if present { canonical(dir)! } else { String<>.from_str(dir) }
         let raw = Path.new(base.as_str()).file_name().unwrap_or("flurry_pkg");
+
         for c in raw.chars() {
             name.push_char(if c == '-' { '_' } else { c });
         }
     }
+
     return error DriverErr.InvalidRequest while not valid(name.as_str()) or name.as_str() == "std";
     let pkg = join_paths(dir, "package.fl");
     let ws = join_paths(dir, "umbrella.fl");
     return error DriverErr.InvalidRequest while path_present(pkg.as_str())! or path_present(ws.as_str())!;
+
     if not present {
         if exclusive {
             std.fs.create_dir_all(parent(dir))! {
                 _ => return error DriverErr.IoFailed,
             }
+
             std.fs.create_dir(dir)! {
                 _ => return error DriverErr.IoFailed,
             }
@@ -105,6 +118,7 @@ fn initialize(dir: str, opts: PackageOptions, exclusive: bool) -> !DriverErr Str
             }
         }
     }
+
     let manifest = manifest_template(name.as_str(), opts);
     let description = if opts.kind == .umbrella {
         create(pkg.as_str(), manifest.ref)!;
@@ -112,20 +126,24 @@ fn initialize(dir: str, opts: PackageOptions, exclusive: bool) -> !DriverErr Str
     } else {
         let bin = opts.kind == .binary;
         let src = join_paths(dir, "src");
+
         if not (path_present(src.as_str())!) {
             std.fs.create_dir(src.as_str())! {
                 _ => return error DriverErr.IoFailed,
             }
         }
+
         let info = std.fs.symlink_metadata(src.as_str())! {
             _ => return error DriverErr.IoFailed,
         }
+
         return error DriverErr.InvalidRequest while not info.is_dir();
         let entry = src.join(if bin { "main.fl" } else { "lib.fl" });
         if not (path_present(entry.as_str())!) {
             let text = starter(name.as_str(), bin);
             create(entry.as_str(), text.ref)!;
         }
+
         create(pkg.as_str(), manifest.ref)!;
         if bin { "binary package" } else { "library package" }
     }
@@ -134,7 +152,8 @@ fn initialize(dir: str, opts: PackageOptions, exclusive: bool) -> !DriverErr Str
 
 fn manifest(path: str) -> bool {
     let file = join_paths(path, "package.fl");
-    std.fs.path_exists(file.as_str()) or (Path.new(path).file_name() == "package.fl" and std.fs.path_exists(path))
+    std.fs.path_exists(file.as_str())
+        or (Path.new(path).file_name() == "package.fl" and std.fs.path_exists(path))
 }
 
 fn dependency(root: str, requested: str) -> !DriverErr Project {
@@ -165,41 +184,52 @@ struct Addition {
 impl Addition {
     fn build(root: str, opts: PackageOptions) -> !DriverErr Self {
         let requested = opts.dependency;
-        return error DriverErr.InvalidRequest while requested.is_empty() or luna_resolve.is_implicit_prelude_sysroot_pkg(requested);
+        return error DriverErr.InvalidRequest while requested.is_empty()
+            or luna_resolve.is_implicit_prelude_sysroot_pkg(requested);
         var alias = String<>.from_str(opts.alias);
         var body = String<>.new();
+
         if not opts.version.is_empty() {
             let _ = VersionReq.parse(opts.version)! {
                 _ => return error DriverErr.InvalidRequest,
             }
         }
+
         if requested == "std" and not manifest(requested) {
             if alias.is_empty() {
                 alias.push_str("std");
             }
+
             if alias.as_str() != "std" {
                 field(body.ref, "package", "std");
             }
+
             field(body.ref, "namespace", "lang.flurry");
             return Self { alias: alias, body: body, detail: String<>.from_str("std (sysroot)") }
         }
+
         let dep = dependency(root, requested)!;
         for j in 0usize..dep.graph.packages.len() {
             return error DriverErr.InvalidRequest while dep.graph.packages[j].root_dir.as_str() == root;
         }
+
         let i = dep.graph.primary_index;
         let pkg = dep.graph.packages[i];
         let m = dep.manifests[i];
         let name = pkg.name.as_str();
+
         if alias.is_empty() {
             alias.push_str(name);
         }
+
         if copy_text(m.namespace) is ns? do {
             field(body.ref, "namespace", ns.as_str());
         }
+
         if alias.as_str() != name {
             field(body.ref, "package", name);
         }
+
         let supplied = copy_text(m.version).is_some();
         let ver = version(m);
         if not opts.version.is_empty() {
@@ -207,15 +237,18 @@ impl Addition {
                 let req = VersionReq.parse(opts.version)! {
                     _ => return error DriverErr.InvalidRequest,
                 }
+
                 let actual = VersionRef.parse(ver.as_str())! {
                     _ => return error DriverErr.ManifestError,
                 }
+
                 return error DriverErr.InvalidRequest while not req.matches_ref(actual);
             }
             field(body.ref, "version", opts.version);
         } else if supplied {
             field(body.ref, "version", ver.as_str());
         }
+
         field(body.ref, "path", relative(root, pkg.root_dir.as_str()).as_str());
         Self { alias: alias, body: body, detail: std.fmt.format("{} v{}", name, ver.as_str()) }
     }
@@ -228,19 +261,29 @@ fn insertion(t: *Tokens, section: str) -> ?Tuple<usize, bool> {
     var inside = false;
     for i in 0usize..t.words.len() {
         let word = t.word(i);
+
         if depth == 0usize {
-            if word == "{" and i >= 3usize and t.word(i - 1usize) == "=" and t.word(i - 2usize) == "PACKAGE" and t.word(i - 3usize) == "const" {
+            if
+                word == "{"
+                    and i >= 3usize
+                    and t.word(i - 1usize) == "="
+                    and t.word(i - 2usize) == "PACKAGE"
+                    and t.word(i - 3usize) == "const"
+            {
                 depth = 1usize;
             }
             continue;
         }
+
         if depth == 1usize and word == section and t.word(i + 1usize) == ":" {
             return null while t.word(i + 2usize) != "{";
             inside = true;
         }
+
         if word == "{" {
             depth += 1usize;
         }
+
         if word == "}" {
             depth -= 1usize;
             return (i, inside) while depth == 0usize or (depth == 1usize and inside);
@@ -253,28 +296,39 @@ fn splice(path: str, source: str, section: str, entry: *Addition, empty: bool) -
     let t = Tokens.scan(path, source)!;
     let (close, inside)? = insertion(t.ref, section) else { return error DriverErr.ManifestError; }
     return error DriverErr.ManifestError while not inside and not empty;
+
     let at = t.words[close].start.*;
     let prev = close - 1usize;
     let end = t.words[prev].end.*;
     var text = String<>.from_str(source.slice(0u64, end).unwrap());
+
     if not (t.word(prev) matches "{" or ",") {
         text.push_str(",");
     }
-    let gap = source.slice(end, at).unwrap().trim_end_matches(|c| c == ' ' or c == '\t' or c == '\n' or c == '\r');
+
+    let gap =
+        source
+            .slice(end, at)
+            .unwrap()
+            .trim_end_matches(|c| c == ' ' or c == '\t' or c == '\n' or c == '\r');
     text.push_str(gap);
+
     if not inside {
         text.push_str("\n    ");
         text.push_str(section);
         text.push_str(": {");
     }
+
     text.push_str("\n        ");
     text.push_str(entry.alias.as_str());
     text.push_str(": {");
     text.push_str(entry.body.as_str());
     text.push_str("\n        },\n    ");
+
     if not inside {
         text.push_str("},\n");
     }
+
     text.push_str(source.slice(at, source.byte_length()).unwrap());
     text
 }
@@ -288,29 +342,35 @@ fn add(path: str, opts: PackageOptions) -> !DriverErr String<> {
     let info = std.fs.symlink_metadata(file.as_str())! {
         _ => return error DriverErr.IoFailed,
     }
+
     return error DriverErr.InvalidRequest while not info.is_file();
     let entry = Addition.build(root, opts)!;
     let alias = entry.alias.as_str();
     return error DriverErr.InvalidRequest while not valid(alias);
+
     let doc = target.manifests[idx];
     let before = if opts.dev { doc.dev_dependencies } else { doc.dependencies }
     for i in 0usize..before.len() {
         return error DriverErr.InvalidRequest while before[i].alias.as_str() == alias;
     }
+
     let source = read_text(file.as_str())!;
     let section = if opts.dev { "dev_dependencies" } else { "dependencies" }
     let text = splice(file.as_str(), source.as_str(), section, entry.ref, before.is_empty())!;
     let parsed = luna_resolve.parse_package_manifest(text.as_str(), file.as_str())! {
         _ => return error DriverErr.ManifestError,
     }
+
     let after = if opts.dev { parsed.ref.dev_dependencies } else { parsed.ref.dependencies }
     return error DriverErr.ManifestError while after.len() != before.len() + 1usize;
     var seen = false;
+
     for i in 0usize..after.len() {
         if after[i].alias.as_str() == alias {
             seen = true;
         }
     }
+
     return error DriverErr.ManifestError while not seen;
     publish(file.as_str(), text.as_str())!;
     let role = if opts.dev { "dev-dependency" } else { "dependency" }

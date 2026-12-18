@@ -37,28 +37,40 @@ fn targets(out: *String<>, values: *Vec<NamedTarget<>>) {
     out.push_str("}");
 }
 
-fn dependencies(project: *Project, package: usize, deps: *Vec<DepSpec<>>, dev: bool, json: bool) -> String<> {
+fn dependencies(
+    project: *Project,
+    package: usize,
+    deps: *Vec<DepSpec<>>,
+    dev: bool,
+    json: bool,
+) -> String<> {
     var buffer = String<>.new();
     do {
         let out = buffer.ref;
         var aliases = Vec<str>.new();
+
         for j in 0usize..deps.len() {
             aliases.push(deps[j].alias.as_str());
         }
+
         aliases.as_slice().sort_unstable_by(|a, b| pkg_model.compare(a.*, b.*));
         if json {
             out.push_str("[");
         }
+
         for j in 0usize..aliases.len() {
             comma(out, j);
             let name = aliases[j].*;
+
             if not json {
                 out.push_str(name);
                 continue;
             }
+
             for k in 0usize..deps.len() {
                 let d = deps[k];
                 continue while d.alias.as_str() != name;
+
                 let e = project.effective(d);
                 out.push_str("{\"alias\": ");
                 json_quote(out, name);
@@ -71,17 +83,27 @@ fn dependencies(project: *Project, package: usize, deps: *Vec<DepSpec<>>, dev: b
                 out.push_str(", \"path\": ");
                 string(out, d.path);
                 out.push_str(", \"resolved_path\": ");
+
                 if project.target(package, name, dev) is idx? do {
                     json_quote(out, project.graph.packages[idx].root_dir.as_str());
                 } else {
                     out.push_str("null");
                 }
-                std.fmt.format_into(out, ", \"workspace\": {}, \"optional\": {}, \"features\": ", d.from_workspace.*, d.optional.*);
+
+                std
+                    .fmt
+                    .format_into(
+                        out,
+                        ", \"workspace\": {}, \"optional\": {}, \"features\": ",
+                        d.from_workspace.*,
+                        d.optional.*,
+                    );
                 list(out, e.features);
                 out.push_str("}");
                 break;
             }
         }
+
         if json {
             out.push_str("]");
         }
@@ -120,23 +142,27 @@ fn package_json(p: *Project, i: usize) -> String<> {
         out.push_str(", \"examples\": ");
         targets(out, m.examples);
         out.push_str(", \"implicit_prelude\": ");
+
         if m.explicit_prelude.* {
             std.fmt.format_into(out, "{}", m.implicit_prelude.*);
         } else {
             out.push_str("null");
         }
+
         out.push_str(", \"build_mode\": ");
         if m.build_mode.* is mode? do {
             json_quote(out, mode'tag_name);
         } else {
             out.push_str("null");
         }
+
         out.push_str(", \"opt_level\": ");
         if m.opt_level.* is level? do {
             std.fmt.format_into(out, "{}", level);
         } else {
             out.push_str("null");
         }
+
         out.push_str(", \"default_features\": ");
         list(out, m.default_features);
         out.push_str(", \"dependencies\": ");
@@ -199,17 +225,28 @@ fn text(p: *Project) -> String<> {
     if not p.name.is_empty() {
         std.fmt.format_into(out.ref, "workspace_name: {}\n", p.name.as_str());
     }
+
     std.fmt.format_into(out.ref, "is_umbrella: {}\nworkspace_members: ", p.umbrella.*);
     out.push_str(members(p, false, false).as_str());
     out.push_str("\n");
+
     for j in 0usize..p.order.len() {
         let i = p.order[j].*;
         let m = p.manifests[i];
         std.fmt.format_into(out.ref, "\npackage {} v{}\n", m.name.as_str(), version(m).as_str());
+
         if copy_text(m.namespace) is ns? do {
             std.fmt.format_into(out.ref, "  namespace: {}\n", ns.as_str());
         }
-        std.fmt.format_into(out.ref, "  manifest: {}/package.fl\n  entry: {}\n", p.graph.packages[i].root_dir.as_str(), m.entry.as_str());
+
+        std
+            .fmt
+            .format_into(
+                out.ref,
+                "  manifest: {}/package.fl\n  entry: {}\n",
+                p.graph.packages[i].root_dir.as_str(),
+                m.entry.as_str(),
+            );
         for phase in 0usize..2usize {
             let dev = phase == 1usize;
             let deps = if dev { m.dev_dependencies } else { m.dependencies }

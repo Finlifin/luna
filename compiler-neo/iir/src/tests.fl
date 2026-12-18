@@ -20,7 +20,12 @@ fn empty(ty: TypeId) -> IirUnit<> {
     IirUnit<>
         .new(
             MonoKey { decl: owner, type_args: ExtraSlice.EMPTY, env_shape: RuntimeEnvShapeId.EMPTY },
-            PhysicalCodegenKey { decl: owner, erased_abi_args: Digest128.ZERO, env_abi_kind: .zero_default_alloc, dispatch_hash: Digest128.ZERO },
+            PhysicalCodegenKey {
+                decl: owner,
+                erased_abi_args: Digest128.ZERO,
+                env_abi_kind: .zero_default_alloc,
+                dispatch_hash: Digest128.ZERO,
+            },
             ty,
         )
 }
@@ -140,12 +145,31 @@ test stack_pool_callbacks_have_an_ordered_abi {
     let base = pool.alloc_term(RawTermTag.POINTER, TermId.TY_U8.raw_u32());
     let size = pool.alloc_term(RawTermTag.POINTER, TermId.TY_USIZE.raw_u32());
     let receipt = pool.alloc_term(RawTermTag.POINTER, TermId.TY_U64.raw_u32());
-    let a = [base.raw_u32(), 4u32, owner.raw_u32(), TermId.TY_USIZE.raw_u32(), size.raw_u32(), receipt.raw_u32(), 10u32];
-    let b = [TermId.TY_VOID.raw_u32(), 4u32, owner.raw_u32(), base.raw_u32(), TermId.TY_USIZE.raw_u32(), receipt.raw_u32(), 10u32];
+    let a =
+        [
+            base.raw_u32(),
+            4u32,
+            owner.raw_u32(),
+            TermId.TY_USIZE.raw_u32(),
+            size.raw_u32(),
+            receipt.raw_u32(),
+            10u32,
+        ];
+    let b =
+        [
+            TermId.TY_VOID.raw_u32(),
+            4u32,
+            owner.raw_u32(),
+            base.raw_u32(),
+            TermId.TY_USIZE.raw_u32(),
+            receipt.raw_u32(),
+            10u32,
+        ];
     let acquire = TypeId.from_term(pool.ref, pool.intern(RawTermTag.FUNCTION, 0u32, a.as_slice())).unwrap();
     let release = TypeId.from_term(pool.ref, pool.intern(RawTermTag.FUNCTION, 0u32, b.as_slice())).unwrap();
     let env = RuntimeEnvId.EMPTY;
-    let source = ir.append(RawIirOp.STATIC_ADDR, 0u64, TypeId.from_term(pool.ref, owner).unwrap(), env, origin());
+    let source =
+        ir.append(RawIirOp.STATIC_ADDR, 0u64, TypeId.from_term(pool.ref, owner).unwrap(), env, origin());
     let get = ir.append(RawIirOp.FN_REF, 1u64, acquire, env, origin());
     let put = ir.append(RawIirOp.FN_REF, 2u64, release, env, origin());
     let result = ir.append(RawIirOp.LIT_U64, 42u64, ty, env, origin());

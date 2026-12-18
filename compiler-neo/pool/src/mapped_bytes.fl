@@ -72,7 +72,9 @@ impl MappedBytes {
 
     pub fn new(mapping: Mapping, table_offset: usize, first: usize, chunk_size: usize) -> !PoolErr Self {
         let len = mapping.len();
-        return error PoolErr.InvalidMapping while first > len or table_offset > first or chunk_size == 0usize;
+        return error PoolErr.InvalidMapping while first > len
+            or table_offset > first
+            or chunk_size == 0usize;
         let n = len - first;
         let chunks = n / chunk_size + (n % chunk_size != 0usize).select(1usize, 0usize);
         return error PoolErr.InvalidMapping while chunks > (first - table_offset) / 16usize;
@@ -80,7 +82,14 @@ impl MappedBytes {
         for _ in 0usize..(chunks + 63usize) / 64usize {
             checked.push(AtomicU64.new(0u64));
         }
-        let image = Image { bytes: mapping, table: table_offset, first: first, width: chunk_size, count: chunks, checked: checked }
+        let image = Image {
+            bytes: mapping,
+            table: table_offset,
+            first: first,
+            width: chunk_size,
+            count: chunks,
+            checked: checked,
+        }
         Self { image: Arc<Image>.new(image), start: 0usize, length: len }
     }
 

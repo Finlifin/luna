@@ -197,7 +197,8 @@ impl DependeeKind {
 }
 
 impl AnalUnit {
-    pub pure fn of(kind: AnalUnitKind, id: u32, .sub: u16 = 0u16) -> Self = Self.new(kind.code(), id, .sub = sub);
+    pub pure fn of(kind: AnalUnitKind, id: u32, .sub: u16 = 0u16) -> Self =
+        Self.new(kind.code(), id, .sub = sub);
 
     pub pure fn word(self) -> u64 = (self.kind'bitvec ++ self.sub'bitvec ++ self.id'bitvec).as(u64);
 

@@ -20,7 +20,9 @@ where
 {
     fn complain(*self, message: str, .code: u16 = 2002u16) -> !AllocErr void {
         let tok = self.at(self.pos.*);
-        self.issues.try_push(Issue { code: code, span: DiagSpan.new(file, tok.start, tok.len), message: message })
+        self
+            .issues
+            .try_push(Issue { code: code, span: DiagSpan.new(file, tok.start, tok.len), message: message })
     }
 
     fn require(*self, kind: TokenKind) -> !AllocErr void {
@@ -68,8 +70,22 @@ where
     fn synchronize(*self) {
         while true {
             self.peek() match {
-                .eof or .punct_semi or .punct_rbrace or .punct_rparen or .punct_rbracket or .punct_comma => return,
-                .kw_pub or .kw_private or .kw_fn or .kw_struct or .kw_enum or .kw_mod or .kw_const or .kw_impl or .kw_trait or .kw_use => return,
+                .eof
+                or .punct_semi
+                or .punct_rbrace
+                or .punct_rparen
+                or .punct_rbracket
+                or .punct_comma => return,
+                .kw_pub
+                or .kw_private
+                or .kw_fn
+                or .kw_struct
+                or .kw_enum
+                or .kw_mod
+                or .kw_const
+                or .kw_impl
+                or .kw_trait
+                or .kw_use => return,
                 _ => self.bump(),
             }
         }
@@ -88,7 +104,14 @@ where
         return true while self.at_kind(close);
         self.peek() match {
             .eof or .punct_semi or .punct_rparen or .punct_rbrace or .punct_rbracket => true,
-            .kw_pub or .kw_private or .kw_struct or .kw_enum or .kw_mod or .kw_const or .kw_impl or .kw_trait => true,
+            .kw_pub
+            or .kw_private
+            or .kw_struct
+            or .kw_enum
+            or .kw_mod
+            or .kw_const
+            or .kw_impl
+            or .kw_trait => true,
             _ => false,
         }
     }
@@ -110,7 +133,8 @@ where
             or .punct_minus
             or .punct_star
             or .punct_slash
-            or .punct_percent => self.complain("binary operator needs whitespace on both sides", .code = 2005u16),
+            or .punct_percent =>
+                self.complain("binary operator needs whitespace on both sides", .code = 2005u16),
             _ => self.require(.punct_semi),
         }
     }

@@ -9,10 +9,16 @@ use tier0.Walk;
 use val.ComptimeVal;
 
 const LABEL: u8 = 233u8;
+
 const PAYLOAD: u8 = 234u8;
 
 impl:errors Walk<A, a> where A :- Allocator, quote a: lift *A {
-    fn catch_body(*self, i: Inst, at: usize, save: bool) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr void {
+    fn catch_body(
+        *self,
+        i: Inst,
+        at: usize,
+        save: bool,
+    ) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr void {
         let raw = self.extra(at)!;
         let reg = self.extra(at + 1usize)!;
         return while reg == u32.MAX or self.flow.* != 0u8;
@@ -36,6 +42,7 @@ impl:errors Walk<A, a> where A :- Allocator, quote a: lift *A {
         let start = i.y.as(usize);
         let query = Inst { op: LABEL, dst: i.dst, x: i.x, y: u32.MAX }
         self.issue(query, empty.as_slice())#!;
+
         let unwrapped = Inst { op: PAYLOAD, dst: i.dst, x: i.x, ty: i.ty }
         var exits = Vec<u32>.new();
         if self.vm.* is machine? do {
@@ -48,11 +55,13 @@ impl:errors Walk<A, a> where A :- Allocator, quote a: lift *A {
             exits.push(self.jump(JUMP, 0u32, 0u32)!);
             self.patch(failed)!;
         }
+
         if i.op == 161u8 {
             self.finish(i.x)!;
         } else {
             self.catch_body(i, start, false)#!;
             return while self.flow.* != 0u8;
+
             let fallback = self.extra(start + 3usize)! != u32.MAX;
             let n = self.extra(start + 4usize)!.as(usize);
             var finished = false;
@@ -62,6 +71,7 @@ impl:errors Walk<A, a> where A :- Allocator, quote a: lift *A {
                 let tag = self.extra(p)!;
                 continue while self.extra(p + 1usize)! == u32.MAX;
                 self.issue(Inst { op: LABEL, dst: i.dst, x: i.x, y: tag }, empty.as_slice())#!;
+
                 var skip = 0u32;
                 if self.vm.* is vm? do {
                     let matched = vm.truth(self.frame.*, i.dst)!;
@@ -69,6 +79,7 @@ impl:errors Walk<A, a> where A :- Allocator, quote a: lift *A {
                 } else {
                     skip = self.jump(FALSE_JUMP, i.dst, 0u32)!;
                 }
+
                 finished =
                     self
                         .dispatch(
@@ -79,15 +90,18 @@ impl:errors Walk<A, a> where A :- Allocator, quote a: lift *A {
                 if self.vm.is_some() {
                     break;
                 }
+
                 self.patch(skip)!;
             }
             if not fallback and not finished {
                 self.finish(i.x)!;
             }
+
             if fallback and not finished {
                 self.catch_body(i, start + 2usize, true)#!;
             }
         }
+
         for j in 0usize..exits.len() {
             self.patch(exits.get(j).unwrap())!;
         }

@@ -8,7 +8,17 @@ use lower_rows.AllocationContract;
 use luna_base.{DeclId, ExtraSlice, ItemRelSpan, ModuleId}
 use luna_body_ir.{BodyExprView, BodyIr, ExprId, LocalIdx, PatHotRow, RawOp, RuntimeEnvParam}
 use luna_fcu.{Fcu, FnVerificationSummary}
-use luna_pool.{EffectRowId, ErrorRowId, RawTermTag, RuntimeAtom, RuntimeEnvId, SemanticPool, TermId, TypeId, TypeRef}
+use luna_pool.{
+    EffectRowId,
+    ErrorRowId,
+    RawTermTag,
+    RuntimeAtom,
+    RuntimeEnvId,
+    SemanticPool,
+    TermId,
+    TypeId,
+    TypeRef,
+}
 use luna_resolution.ImplOverlay;
 use luna_verify.{CleanupSite, cleanup_site}
 use pipeline.IirVerifyErr;
@@ -34,7 +44,9 @@ struct Packet {
 
 impl Packet {
     fn new() -> Self = Self { inputs: Vec<IirInstId>.new(), aux: Vec<u32>.new() }
+
     fn push(*self, id: IirInstId) = self.inputs.push(id);
+
     fn word(*self, x: u32) = self.aux.push(x);
 
     fn ty(*self, t: TypeRef) {
@@ -111,7 +123,14 @@ impl Lower {
         self.push(frame, op, data)
     }
 
-    fn binary(*self, frame: Frame, op: RawIirOp, code: RawOp, x: ExprId, y: ExprId) -> !IirVerifyErr IirInstId {
+    fn binary(
+        *self,
+        frame: Frame,
+        op: RawIirOp,
+        code: RawOp,
+        x: ExprId,
+        y: ExprId,
+    ) -> !IirVerifyErr IirInstId {
         let left = self.visit(x)!;
         let right = self.visit(y)!;
         let inputs = [left, right];
@@ -130,10 +149,12 @@ impl Lower {
 
     fn visit(*self, id: ExprId) -> !IirVerifyErr IirInstId {
         let body = self.body.*;
-        return error IirVerifyErr.InvalidControlTarget while id.index() >= body.expr_count() or self.depth.* >= 512usize;
+        return error IirVerifyErr.InvalidControlTarget while id.index() >= body.expr_count()
+            or self.depth.* >= 512usize;
         if self.emitted.get(id.index()).unwrap() is known? do {
             return known;
         }
+
         let original = body.ty_of(id).ok_or(IirVerifyErr.MalformedTypeRef)!;
         let ready = self.resolve_type(original)!;
         let t = ready.ty;
@@ -146,9 +167,11 @@ impl Lower {
             env: t.env,
             elided: builtin.math.bit_and(proof, 1u32.wrapping_shl(id.raw_u32() % 32u32)) != 0u32,
         }
+
         self.depth.* += 1usize;
         let raw = self.lower_expr(frame)!;
         self.depth.* -= 1usize;
+
         if self.out.*.op_of(raw) == RawIirOp.FN_REF {
             if self.edges.* is table? do {
                 table.refs.push((id, raw));
@@ -156,6 +179,7 @@ impl Lower {
         } else {
             self.bind_target(id.index(), raw)!;
         }
+
         let result = self.cleanup(frame, raw)!;
         self.emitted.set(id.index(), result);
         result
@@ -179,22 +203,28 @@ impl Lower {
             .arithmetic(a) => self.arithmetic(frame, a),
             .aggregate(agg) => self.aggregate(frame, agg),
             .memory(mem) => self.memory(frame, mem),
-            .reflection(.binary { op, left, right }) if op == RawOp.FIELD_PTR => self.reflected_pointer(frame, left, right, null),
+            .reflection(.binary { op, left, right })
+                if op == RawOp.FIELD_PTR => self.reflected_pointer(frame, left, right, null),
             .reflection(.projection { op, subject, variant, field })
-                if op == RawOp.ENUM_VARIANT_FIELD_PTR => self.reflected_pointer(frame, subject, field, variant),
+                if op
+                    == RawOp.ENUM_VARIANT_FIELD_PTR =>
+                self.reflected_pointer(frame, subject, field, variant),
             .take_view(target) => {
                 if self.fc.*.pool.tag_of(frame.ty.term()) == RawTermTag.PRIMITIVE_BITVEC {
                     return self.arithmetic(frame, .convert { conversion: 3u8, value: target });
                 }
+
                 self.visit(target)
             },
             .spec_op(.condition_check { role, condition }) => {
                 var p = Packet.new();
                 p.push(self.visit(condition)!);
                 p.word(role.code().as(u32));
+
                 let op = if frame.elided { RawIirOp.DISCARD } else { RawIirOp.RUNTIME_CHECK }
                 self.emit(frame, op, p.ref)
             },
+
             .other(_) or .invalid => error IirVerifyErr.InvalidControlTarget,
             _ => error IirVerifyErr.PendingComptimeType,
         }
@@ -205,12 +235,15 @@ impl Lower {
         let meta = self.fc.*.metadata(body.owner.*)! {
             _ => return error IirVerifyErr.MalformedTypeRef,
         }
+
         self.out.*.owner_module.* = ModuleId.new(meta.module).ok_or(IirVerifyErr.MalformedTypeRef)!;
         self.out.*.symbol.* = meta.name;
         if meta.abi is key? do {
             let name = self.fc.*.strings.get(key).ok_or(IirVerifyErr.MalformedTypeRef)!;
-            self.out.*.link_attrs.call_conv.* = unit.CallConv.from_abi(name).ok_or(IirVerifyErr.MalformedTypeRef)!;
+            self.out.*.link_attrs.call_conv.* =
+                unit.CallConv.from_abi(name).ok_or(IirVerifyErr.MalformedTypeRef)!;
         }
+
         let flags = summary.flags;
         let body_flags = body.flags.*;
         self.out.*.verified_hash.* = summary.summary_hash;
@@ -224,15 +257,23 @@ impl Lower {
             has_capturing_effect: body_flags.has_capturing_effect or body_flags.has_async_effect,
             _pad: 0u1,
         }
+
         self.parameters(summary.words(self.words.*, 2usize).ok_or(IirVerifyErr.MalformedTypeRef)!)!;
         self.result(summary)!;
         for i in 0usize..body.pat_count() {
-            self.out.*.patterns.hot.push(PatHotRow { op: body.pat_ops_slice()[i].*, data: body.pat_data_slice()[i].* });
+            self
+                .out
+                .*
+                .patterns
+                .hot
+                .push(PatHotRow { op: body.pat_ops_slice()[i].*, data: body.pat_data_slice()[i].* });
             self.out.*.patterns.spans.push(body.pat_spans_slice()[i].*);
         }
+
         self.out.*.patterns.extra.extend_from_slice(body.pat_extra_slice());
         let cleanup = summary.words(self.words.*, 3usize).ok_or(IirVerifyErr.InvalidControlTarget)!;
         let count = luna_verify.cleanup_count(cleanup).ok_or(IirVerifyErr.InvalidControlTarget)!;
+
         for i in 0usize..body.expr_count() {
             self.emitted.push(null);
             self.cleanup_heads.push(null);
@@ -242,10 +283,15 @@ impl Lower {
         var i = count;
         while i > 0usize {
             i -= 1usize;
+
             var site = cleanup_site(cleanup, i).ok_or(IirVerifyErr.InvalidControlTarget)!;
             if not site.path.is_empty() {
-                site.path = ExtraSlice.new(summary.cleanup_sites.start + site.path.start, site.path.len).ok_or(IirVerifyErr.InvalidControlTarget)!;
+                site.path =
+                    ExtraSlice
+                        .new(summary.cleanup_sites.start + site.path.start, site.path.len)
+                        .ok_or(IirVerifyErr.InvalidControlTarget)!;
             }
+
             let at = site.site_expr.index();
             return error IirVerifyErr.InvalidControlTarget while at >= body.expr_count();
             self.cleanup_next.push(self.cleanup_heads.get(at).unwrap());
@@ -277,12 +323,27 @@ where
             and write(.heap, .external)
             and system(),
 {
-    return error IirVerifyErr.InvalidControlTarget while key.decl != body.owner.* or key.decl != physical.decl;
+    return error IirVerifyErr.InvalidControlTarget while key.decl != body.owner.*
+        or key.decl != physical.decl;
     return error IirVerifyErr.DanglingRuntimeEnv while not fc.pool.has_env(runtime);
     let root = body.root.*.ok_or(IirVerifyErr.InvalidControlTarget)!;
     let ty = TypeId.from_term(fc.pool, TermId.TY_UNIT).unwrap();
     var ir = IirUnit<>.new(key, physical, ty);
-    ir.root = materialize(ir.ref, fc, body, summary, words, type_args, runtime, carried, allocation, overlay, edges, root)!;
+    ir.root =
+        materialize(
+            ir.ref,
+            fc,
+            body,
+            summary,
+            words,
+            type_args,
+            runtime,
+            carried,
+            allocation,
+            overlay,
+            edges,
+            root,
+        )!;
     verify_iir_unit(ir.ref, fc.pool)!;
     ir.refresh_hash(fc.pool);
     ir

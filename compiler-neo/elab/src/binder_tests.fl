@@ -10,7 +10,11 @@ use std.prelude.*;
 
 test family_sugar_has_the_same_binder_and_sort_as_explicit_nf {
     var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
-    let file = frontend("typealias Short = for<S: Type> S; typealias Long = pure comptime fn<S: Type> -> S;", fc.ref.strings);
+    let file =
+        frontend(
+            "typealias Short = for<S: Type> S; typealias Long = pure comptime fn<S: Type> -> S;",
+            fc.ref.strings,
+        );
     let input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
     let sig = registered_signature(fc.ref, input, "Short");
     std.panic.assert_eq(sig, registered_signature(fc.ref, input, "Long"));
@@ -24,7 +28,9 @@ test nested_signatures_inherit_receiver_supertraits_and_outer_bounds {
     var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
     let file =
         frontend(
-            "trait Base {} trait Next :- Base { fn adapt(self) -> Wrapped<Self>; } struct Wrapped where T :- Base {} struct Holder where U {} impl Holder<U> where U :- Next { fn item(*self, f:fn(Wrapped<U>)) -> Wrapped<U>; }",
+            "trait Base {} trait Next :- Base { fn adapt(self) -> Wrapped<Self>; } struct Wrapped "
+            "where T :- Base {} struct Holder where U {} impl Holder<U> where U :- Next { fn "
+            "item(*self, f:fn(Wrapped<U>)) -> Wrapped<U>; }",
             fc.ref.strings,
         );
     let input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
@@ -35,8 +41,10 @@ test nested_signatures_inherit_receiver_supertraits_and_outer_bounds {
 test method_argument_cannot_borrow_the_receivers_trait_evidence {
     let examples =
         [
-            "trait Bound {} struct Checked where X :- Bound {} struct Cell where T {} impl Cell<T> where T :- Bound { fn extract(self,x:U) -> Checked<U> where U; }",
-            "trait Bound {} struct Checked where X :- Bound {} struct Cell where T {} impl Cell<T> where T :- Bound { fn extract(self,x:U) -> Checked<T> where U; }",
+            "trait Bound {} struct Checked where X :- Bound {} struct Cell where T {} impl Cell<T> "
+            "where T :- Bound { fn extract(self,x:U) -> Checked<U> where U; }",
+            "trait Bound {} struct Checked where X :- Bound {} struct Cell where T {} impl Cell<T> "
+            "where T :- Bound { fn extract(self,x:U) -> Checked<T> where U; }",
         ];
     for i in 0usize..examples.len() {
         var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
@@ -69,7 +77,9 @@ test associated_value_specializes_a_function_without_binding_its_ordinary_argume
     var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
     let file =
         frontend(
-            "trait Read { assoc Get: pure comptime fn(Symbol) -> Type; } struct Boxed where A {} pure comptime fn choose(key:Symbol) -> Type where T { T } impl Read for Boxed<A> where A { assoc Get: pure comptime fn(Symbol) -> Type = choose<A>; }",
+            "trait Read { assoc Get: pure comptime fn(Symbol) -> Type; } struct Boxed where A {} pure "
+            "comptime fn choose(key:Symbol) -> Type where T { T } impl Read for Boxed<A> where A { "
+            "assoc Get: pure comptime fn(Symbol) -> Type = choose<A>; }",
             fc.ref.strings,
         );
     let input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
@@ -94,7 +104,9 @@ test builtin_overloads_keep_decl_identity_and_type_constants_keep_their_sort {
     var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
     let file =
         frontend(
-            "pub const Opaque: Type = .Any'builtin; const narrow: pure fn(u32) -> ?u8 = .try_integer_convert'builtin; const wide: pure fn(i32) -> ?i64 = .try_integer_convert'builtin;",
+            "pub const Opaque: Type = .Any'builtin; const narrow: pure fn(u32) -> ?u8 = "
+            ".try_integer_convert'builtin; const wide: pure fn(i32) -> ?i64 = "
+            ".try_integer_convert'builtin;",
             fc.ref.strings,
         );
     var input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
@@ -124,14 +136,32 @@ test inferred_compiler_signatures_use_bound_symbols_and_preserve_optional_result
     var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
     let file =
         frontend(
-            "const at = .str_byte'builtin; const length = .str_byte_length'builtin; const link = .mem_connect'builtin; const missing = .not_defined'builtin; typealias ByteOp = pure fn(str,u64) -> ?u8; typealias LenOp = pure fn(str) -> u64; typealias Connect = fn(MemoryView,MemoryView) -> MemoryEffect;",
+            "const at = .str_byte'builtin; const length = .str_byte_length'builtin; const link = "
+            ".mem_connect'builtin; const missing = .not_defined'builtin; typealias ByteOp = pure "
+            "fn(str,u64) -> ?u8; typealias LenOp = pure fn(str) -> u64; typealias Connect = "
+            "fn(MemoryView,MemoryView) -> MemoryEffect;",
             fc.ref.strings,
         );
     var input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
     input.builtin_root = file.module;
-    std.panic.assert_eq(registered_signature(fc.ref, input, "at"), registered_signature(fc.ref, input, "ByteOp"));
-    std.panic.assert_eq(registered_signature(fc.ref, input, "length"), registered_signature(fc.ref, input, "LenOp"));
-    std.panic.assert_eq(registered_signature(fc.ref, input, "link"), registered_signature(fc.ref, input, "Connect"));
+    std
+        .panic
+        .assert_eq(
+            registered_signature(fc.ref, input, "at"),
+            registered_signature(fc.ref, input, "ByteOp"),
+        );
+    std
+        .panic
+        .assert_eq(
+            registered_signature(fc.ref, input, "length"),
+            registered_signature(fc.ref, input, "LenOp"),
+        );
+    std
+        .panic
+        .assert_eq(
+            registered_signature(fc.ref, input, "link"),
+            registered_signature(fc.ref, input, "Connect"),
+        );
     var pt = luna_fcu.PerThread<fc.ref>.new(0u8);
     let unknown = infra_headers.elaborate_decl_sig(pt.ref, input, input.decl(3usize).unwrap())# {
         emit_diag(_) => {},
@@ -159,13 +189,20 @@ test dense_name_index_matches_lexical_and_export_lookup {
         let key = fc.ref.strings.intern(names[i].*).unwrap();
         std.panic.assert_eq(sigs.lookup(fc.ref, input, key), sigs.lookup(fc.ref, fast, key));
     }
-    std.panic.assert_eq(sigs.lookup(fc.ref, fast, fc.ref.strings.lookup("Local").unwrap()), input.decl(0usize));
+    std
+        .panic
+        .assert_eq(sigs.lookup(fc.ref, fast, fc.ref.strings.lookup("Local").unwrap()), input.decl(0usize));
     std.panic.assert(sigs.lookup(fc.ref, fast, fc.ref.strings.lookup("hidden").unwrap()).is_none());
 }
 
 test nominal_and_alias_bindings_shadow_primitive_spellings {
     var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
-    let file = frontend("struct Float { bits:f64, } typealias Integer = u32; typealias Wrapped = Float; typealias Count = Integer;", fc.ref.strings);
+    let file =
+        frontend(
+            "struct Float { bits:f64, } typealias Integer = u32; typealias Wrapped = Float; typealias "
+            "Count = Integer;",
+            fc.ref.strings,
+        );
     let input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
     let wrapped = registered_signature(fc.ref, input, "Wrapped");
     std.panic.assert_eq(wrapped, registered_signature(fc.ref, input, "Float"));

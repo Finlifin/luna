@@ -27,7 +27,10 @@ struct Evaluator where quote map: *SourceMap, quote file: FileId {
     states: OrderedMap<AstId, State>,
 }
 
-fn scan(strings: *StringPool<>, errors: *bool) -> !LexErr TokenStream<map, file> where quote map: *SourceMap, quote file: FileId {
+fn scan(
+    strings: *StringPool<>,
+    errors: *bool,
+) -> !LexErr TokenStream<map, file> where quote map: *SourceMap, quote file: FileId {
     tokenize_file<map, file>(strings)# {
         emit_diag(d) => {
             errors.* = errors.* or d.severity == .error_sev;
@@ -65,9 +68,12 @@ fn evaluate_into(source: str, path: str, doc: *Document) -> !ManifestErr void {
     }
     var ast = parse(tokens.ref, doc.strings, errors.ref);
     return error ManifestErr.ParseFailed while errors;
-    var evaluator = Evaluator<
-        map.ref,
-        file> { doc: doc, ast: ast.ref, constants: OrderedMap<SymId, AstId>.new(), states: OrderedMap<AstId, State>.new() }
+    var evaluator = Evaluator<map.ref, file> {
+        doc: doc,
+        ast: ast.ref,
+        constants: OrderedMap<SymId, AstId>.new(),
+        states: OrderedMap<AstId, State>.new(),
+    }
     evaluator.run()!;
 }
 
@@ -84,7 +90,8 @@ impl Evaluator<map, file> where quote map: *SourceMap, quote file: FileId {
             return error ManifestErr.ParseFailed while old.is_some();
             let name = self.doc.*.text(key);
             continue while name != "PACKAGE" and name != "UMBRELLA";
-            return error ManifestErr.ParseFailed while root.is_some() or self.ast.*.visibility(node) != .public;
+            return error ManifestErr.ParseFailed while root.is_some()
+                or self.ast.*.visibility(node) != .public;
             root = key;
             self.doc.*.is_package.* = name == "PACKAGE";
         }
@@ -109,22 +116,26 @@ impl Evaluator<map, file> where quote map: *SourceMap, quote file: FileId {
         stack.push((root, false));
         while not stack.is_empty() {
             let (node, closing) = stack.pop().unwrap();
+
             if closing {
                 let result = self.eval(node)!;
                 let _ = self.states.insert(node, State.computed(result));
                 continue;
             }
+
             self.states.get(node) match {
                 .computed(_)? => continue,
                 .visiting? => return error ManifestErr.CyclicConstant,
                 null => {},
             }
+
             let _ = self.states.insert(node, State.visiting);
             stack.push((node, true));
             if self.ast.*.tag(node) == AstTag.expr_ident {
                 stack.push((self.referenced(node)!, false));
                 continue;
             }
+
             let count = self.ast.*.child_count(node);
             for i in 0usize..count {
                 stack.push((self.child(node, count - i - 1usize)!, false));
@@ -133,8 +144,11 @@ impl Evaluator<map, file> where quote map: *SourceMap, quote file: FileId {
         self.value(root)
     }
 
-    fn name(*self, node: AstId) -> !ManifestErr SymId = self.ast.*.symbol(node).ok_or(ManifestErr.ParseFailed);
-    fn child(*self, node: AstId, idx: usize) -> !ManifestErr AstId = self.ast.*.child(node, idx).ok_or(ManifestErr.ParseFailed);
+    fn name(*self, node: AstId) -> !ManifestErr SymId =
+        self.ast.*.symbol(node).ok_or(ManifestErr.ParseFailed);
+
+    fn child(*self, node: AstId, idx: usize) -> !ManifestErr AstId =
+        self.ast.*.child(node, idx).ok_or(ManifestErr.ParseFailed);
 
     fn spelling(*self, id: TokenId) -> &map.buffer() !ManifestErr str {
         self.ast.*.token_text(id).ok_or(ManifestErr.ParseFailed)
@@ -240,7 +254,8 @@ impl Evaluator<map, file> where quote map: *SourceMap, quote file: FileId {
         let arg = self.value(self.child(node, 0usize)!)!;
         let op? = self.ast.*.first_token(node) else { return error ManifestErr.ParseFailed; }
         self.ast.*.token_kind(op) match {
-            .punct_minus? => Value.integer(arg.integer_value()!.checked_neg().ok_or(ManifestErr.ParseFailed)!),
+            .punct_minus? =>
+                Value.integer(arg.integer_value()!.checked_neg().ok_or(ManifestErr.ParseFailed)!),
             .kw_not? => Value.boolean(not arg.boolean_value()!),
             _ => error ManifestErr.ParseFailed,
         }

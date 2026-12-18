@@ -46,7 +46,13 @@ impl:specialize Matrix<A, alloc> where A :- Allocator, quote alloc: lift *A {
         true
     }
 
-    fn branch(*self, rows: Slice<Row>, column: Probe, key: ?u64, depth: usize) -> ![AllocErr, BodyErr] DecisionIdx {
+    fn branch(
+        *self,
+        rows: Slice<Row>,
+        column: Probe,
+        key: ?u64,
+        depth: usize,
+    ) -> ![AllocErr, BodyErr] DecisionIdx {
         var selected = Vec<Row, .A = A, .allocator = alloc>.new();
         for i in 0usize..rows.len() {
             var row = rows[i].*;
@@ -81,7 +87,12 @@ impl:specialize Matrix<A, alloc> where A :- Allocator, quote alloc: lift *A {
     -- The row heads form the live frontier of the probe DAG. Look past
     -- intervening columns and choices to include deferred keys exactly
     -- once, pruning siblings eliminated by earlier observations.
-    fn live_cases(*self, rows: Slice<Row>, column: Probe, depth: usize) -> ![AllocErr, BodyErr] Vec<Probe, .A = A, .allocator = alloc> {
+    fn live_cases(
+        *self,
+        rows: Slice<Row>,
+        column: Probe,
+        depth: usize,
+    ) -> ![AllocErr, BodyErr] Vec<Probe, .A = A, .allocator = alloc> {
         var cases = Vec<Probe, .A = A, .allocator = alloc>.new();
         cases.try_push(column)!;
         return cases while not column.stable;
@@ -90,16 +101,20 @@ impl:specialize Matrix<A, alloc> where A :- Allocator, quote alloc: lift *A {
         -- Each dispatch follows a fresh burn. No nested dispatch occurs
         -- while exploring the frontier, so the remaining fuel is unique.
         let stamp = self.fuel.*;
+
         for i in 0usize..rows.len() {
             let head? = rows[i].head.* else { break; }
             pending.try_push(head)!;
+
             while not pending.is_empty() {
                 self.burn(depth)!;
                 let index = pending.pop().unwrap();
                 let probe = self.probes.get(index).unwrap();
+
                 if probe.visit == stamp {
                     continue;
                 }
+
                 self.probes.get_ref(index).unwrap().visit.* = stamp;
                 if probe.choice {
                     if probe.alternative is alt? do {
@@ -111,6 +126,7 @@ impl:specialize Matrix<A, alloc> where A :- Allocator, quote alloc: lift *A {
                             continue;
                         }
                     }
+
                     if self.same_column(column, probe) {
                         var duplicate = false;
                         for j in 0usize..cases.len() {
@@ -119,12 +135,14 @@ impl:specialize Matrix<A, alloc> where A :- Allocator, quote alloc: lift *A {
                                 break;
                             }
                         }
+
                         if not duplicate {
                             cases.try_push(probe)!;
                         }
                         continue;
                     }
                 }
+
                 if probe.next is child? do {
                     pending.try_push(child)!;
                 }
@@ -137,24 +155,29 @@ impl:specialize Matrix<A, alloc> where A :- Allocator, quote alloc: lift *A {
         if self.observed(column) is prior? do {
             return self.branch(rows, column, prior.key, depth);
         }
+
         let cases = self.live_cases(rows, column, depth)!;
         var targets = Vec<DecisionIdx, .A = A, .allocator = alloc>.new();
         for i in 0usize..cases.len() {
             let target = self.branch(rows, column, cases.get(i).unwrap().value, depth)!;
             targets.try_push(target)!;
         }
+
         var fallback: ?DecisionIdx = null;
         if column.count == 0u32 or cases.len() != column.count.as(usize) {
             fallback = self.branch(rows, column, null, depth)!;
         }
+
         if column.kind == DecisionKind.switch_tag {
             let words = self.body.*.extra;
             let table = room(words.len() + 1usize, cases.len() * 2usize)!;
             words.try_push(column.count)!;
+
             for i in 0usize..cases.len() {
                 words.try_push(cases.get(i).unwrap().value.as(u32))!;
                 words.try_push(targets.get(i).unwrap().index().as(u32))!;
             }
+
             return self
                 .emit(
                     DecisionNode {
@@ -175,6 +198,7 @@ impl:specialize Matrix<A, alloc> where A :- Allocator, quote alloc: lift *A {
             n -= 1usize;
             fallback = targets.get(n).unwrap();
         }
+
         while n > 0usize {
             n -= 1usize;
             let probe = cases.get(n).unwrap();
@@ -198,12 +222,14 @@ impl:specialize Matrix<A, alloc> where A :- Allocator, quote alloc: lift *A {
         self.burn(depth)!;
         if rows.is_empty() {
             self.exhaustive.* = false;
+
             return self.emit(DecisionNode { kind: .fail });
         }
         let first = rows[0usize].*;
         let index? = first.head else {
             let arm = self.body.*.arms.get_ref(first.arm.as(usize)).unwrap();
             arm.reachable.* = true;
+
             return self.emit(DecisionNode { kind: .leaf_arm, value: first.arm.as(u64) });
         }
 
@@ -211,10 +237,12 @@ impl:specialize Matrix<A, alloc> where A :- Allocator, quote alloc: lift *A {
         for i in 0usize..rows.len() {
             let cell? = rows[i].head.* else { break; }
             let p = self.probes.get(cell).unwrap();
+
             if p.choice {
                 var expanded = Vec<Row, .A = A, .allocator = alloc>.new();
                 for j in 0usize..rows.len() {
                     let row = rows[j].*;
+
                     if j == i {
                         expanded.try_push(Row { arm: row.arm, head: p.next })!;
                         expanded.try_push(Row { arm: row.arm, head: p.alternative })!;
@@ -222,18 +250,22 @@ impl:specialize Matrix<A, alloc> where A :- Allocator, quote alloc: lift *A {
                         expanded.try_push(row)!;
                     }
                 }
+
                 return self.compile(expanded.as_slice(), depth + 1usize);
             }
         }
+
         let probe = self.probes.get(index).unwrap();
         if probe.kind == DecisionKind.switch_tag or probe.kind == DecisionKind.test_literal {
             return self.dispatch(rows, probe, depth);
         }
+
         var next = Vec<Row, .A = A, .allocator = alloc>.new();
         next.try_push(Row { arm: first.arm, head: probe.next })!;
         for i in 1usize..rows.len() {
             next.try_push(rows[i].*)!;
         }
+
         let yes = self.compile(next.as_slice(), depth + 1usize)!;
         var no: ?DecisionIdx = null;
         if probe.kind == DecisionKind.guard {
@@ -245,8 +277,19 @@ impl:specialize Matrix<A, alloc> where A :- Allocator, quote alloc: lift *A {
                     start += 1usize;
                 }
             }
+
             no = self.compile(rows.subslice_from(start).unwrap(), depth + 1usize)!;
         }
-        self.emit(DecisionNode { kind: probe.kind, pattern: probe.pattern, path: probe.path, value: probe.value, yes: yes, no: no })
+        self
+            .emit(
+                DecisionNode {
+                    kind: probe.kind,
+                    pattern: probe.pattern,
+                    path: probe.path,
+                    value: probe.value,
+                    yes: yes,
+                    no: no,
+                },
+            )
     }
 }

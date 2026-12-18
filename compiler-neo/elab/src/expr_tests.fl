@@ -68,7 +68,9 @@ fn contains(body: *BodyIr<>, op: RawOp) -> bool {
 
 test typed_loop_edges_and_conditionals_from_real_hir {
     var code = 0u16;
-    let example = "fn f() -> u32 { var n = 8u32; var a = 0u32; while n > 0u32 { a += n; n -= 1u32; } if a > 0 { a } else { 0 } }";
+    let example =
+        "fn f() -> u32 { var n = 8u32; var a = 0u32; while n > 0u32 { a += n; n -= 1u32; } if a > 0 { "
+        "a } else { 0 } }";
     let body = generate(example, TermId.TY_U32, code.ref).unwrap();
     std.panic.assert_eq(code, 0u16);
     std.panic.assert(contains(body.ref, RawOp.INT_ADD));
@@ -83,7 +85,13 @@ test typed_matrix_rejects_missing_arms_and_warns_about_shadowing {
     let invalid = generate("fn f() -> u32 { true match { true => 3, } }", TermId.TY_U32, code.ref);
     std.panic.assert(invalid matches error ElabErr.NotExhaustive);
     std.panic.assert_eq(code, 5104u16);
-    let good = generate("fn f() -> u32 { false match { true => 1, false => 2, _ => 3, } }", TermId.TY_U32, code.ref).unwrap();
+    let good =
+        generate(
+            "fn f() -> u32 { false match { true => 1, false => 2, _ => 3, } }",
+            TermId.TY_U32,
+            code.ref,
+        )
+            .unwrap();
     std.panic.assert_eq(code, 5109u16);
     std.panic.assert_eq(good.match_plans_slice().len(), 1usize);
     std.panic.assert(good.match_plans_slice()[0usize].is_exhaustive.*);
@@ -114,67 +122,90 @@ fn program(
     let hir = frontend(text, fc.ref.strings);
     let range = fc.ref.decls.register_hir(hir.ref);
     var input = UnitInput.new(hir.ref, range).unwrap();
+
     if builtin_protocols {
         input.builtin_root = hir.module;
     }
+
     if attrs_protocols {
         input.attrs_root = hir.module;
     }
+
     if standard_runtime {
         input.package_name = fc.ref.strings.intern("std").unwrap();
         input.sysroot_count = 1usize;
     }
+
     literals.prepare_literals(fc.ref, input);
     do {
         var pt = PerThread<fc.ref>.new(0u8);
+
         for i in 0usize..range.len_usize() {
             let decl = input.decl(i).unwrap();
 
             -- Namespaces and imports have no declaration signature to elaborate.
-            continue while input.owner(decl).unwrap().item_tag matches .mod_def or .use_stmt or .impl_use_stmt;
+            continue while input.owner(decl).unwrap().item_tag
+                matches .mod_def or .use_stmt or .impl_use_stmt;
             let sig = infra_headers.elaborate_decl_sig(pt.ref, input, decl)# {
                 emit_diag(d) => {
                     code.* = d.code.number;
                 },
             }
-            std.panic.assert(fc.ref.decls.set_signature(decl, luna_pool.TypeId.from_term(fc.ref.pool, sig!).unwrap()));
+
+            std
+                .panic
+                .assert(
+                    fc
+                        .ref
+                        .decls
+                        .set_signature(decl, luna_pool.TypeId.from_term(fc.ref.pool, sig!).unwrap()),
+                );
         }
     }
+
     if load_bindings {
         for i in 0usize..range.len_usize() {
             let decl = input.decl(i).unwrap();
             let row = input.owner(decl).unwrap();
             continue while row.item_tag != .const_def or ingest.compiler_symbol(input, decl).is_none();
+
             let term = infra_eval.builtin_value(fc.ref, input, decl, row.body.unwrap())!;
             let value = luna_pool.FrozenConstant.from_term(fc.ref.pool, term).ok_or(ElabErr.InvalidType)!;
             std.panic.assert(fc.ref.decls.set_const_value(decl, value));
         }
     }
+
     var candidates = ImplIndexBuilder.new();
     let built = infra_impls.collect_impls(fc.ref, input, candidates.ref)# {
         emit_diag(d) => {
             code.* = d.code.number;
         },
     }
+
     built!;
     fc.ref.impl_index.* = candidates.freeze();
     var pt = PerThread<fc.ref>.new(0u8);
+
     for i in 0usize..range.len_usize() - 1usize {
         let decl = input.decl(i).unwrap();
         let row = input.owner(decl).unwrap();
+
         if row.modifiers.is_comptime and row.body.is_some() {
             let published = freeze.elaborate_and_publish_body(pt.ref, input, decl)# {
                 emit_diag(d) => {
                     code.* = d.code.number;
                 },
             }
+
             published!;
         }
     }
+
     var target = range.len_usize() - 1usize;
     while target > 0usize and hir.owners_slice()[target].lexical_parent.*.is_some() {
         target -= 1usize;
     }
+
     var unit = UnitElab<>.new(input.decl(target).unwrap());
     sigs.bind_parameters<fc.ref>(input, unit.ref)!;
     let expr = elaborate_body(pt.ref, input, unit.ref)# {
@@ -182,43 +213,75 @@ fn program(
             code.* = d.code.number;
         },
     }
+
     if resumed is count? do {
         count.* = unit.ref.scheduler.resumed.*;
     }
+
     std.panic.assert_eq(unit.ref.scheduler.pending(), 0usize);
     std.panic.assert(unit.ref.scheduler.answers.is_empty());
     std.panic.assert_eq(unit.ref.scheduler.active_slots(), 0usize);
+
     let root = expr!;
     unit.body.finish(root).unwrap()
 }
 
 test closure_captures_and_parameter_remapping {
     var code = 0u16;
-    let b = program("fn run(x: u32) -> u32 { let cb = |y: u32| -> u32 { x + y }; cb(3) }", code.ref).unwrap();
+    let b =
+        program("fn run(x: u32) -> u32 { let cb = |y: u32| -> u32 { x + y }; cb(3) }", code.ref).unwrap();
     std.panic.assert(contains(b.ref, RawOp.CLOSURE));
     std.panic.assert(contains(b.ref, RawOp.CAPTURE_READ));
-    let d = program("fn sum(a: u32, b: u32 = 1u32) -> u32 { a + b } fn run() -> u32 { sum(4u32) + sum(.b = 2u32, .a = 1u32) }", code.ref).unwrap();
+    let d =
+        program(
+            "fn sum(a: u32, b: u32 = 1u32) -> u32 { a + b } fn run() -> u32 { sum(4u32) + sum(.b = "
+            "2u32, .a = 1u32) }",
+            code.ref,
+        )
+            .unwrap();
     std.panic.assert(contains(d.ref, RawOp.CALL));
 }
 
 test sibling_lambda_waits_for_generic_argument {
     var code = 0u16;
-    let b = program("fn apply(cb: fn(T) -> T, x: T) -> T where T { cb(x) } fn run() -> i32 { let n = apply(|x| x + 1, 2i32); n }", code.ref).unwrap();
+    let b =
+        program(
+            "fn apply(cb: fn(T) -> T, x: T) -> T where T { cb(x) } fn run() -> i32 { let n = "
+            "apply(|x| x + 1, 2i32); n }",
+            code.ref,
+        )
+            .unwrap();
     std.panic.assert_eq(b.ty_of(b.root.unwrap()).unwrap().core, TermId.TY_I32);
     std.panic.assert(contains(b.ref, RawOp.CLOSURE));
-    let invalid = program("fn apply(cb: fn(T) -> T, x: T) -> T where T { cb(x) } fn run() -> i32 { let n = apply(|x| x + 1, unknown); n }", code.ref);
+    let invalid =
+        program(
+            "fn apply(cb: fn(T) -> T, x: T) -> T where T { cb(x) } fn run() -> i32 { let n = "
+            "apply(|x| x + 1, unknown); n }",
+            code.ref,
+        );
     std.panic.assert(invalid matches error ElabErr.UnknownName);
 }
 
 test direct_request_handler_and_unavailable_effect {
     var code = 0u16;
-    let raw = program("effect ask(x: u32) -> u32; fn run(x: u32) -> #ask u32 { ask(x)# }", code.ref).unwrap();
+    let raw =
+        program("effect ask(x: u32) -> u32; fn run(x: u32) -> #ask u32 { ask(x)# }", code.ref).unwrap();
     std.panic.assert(contains(raw.ref, RawOp.EFFECT_REQUEST));
     std.panic.assert(contains(raw.ref, RawOp.EFFECT_COMPUTATION));
-    let forwarded = program("effect ask() -> u32; fn run() -> #ask u32 { ask()# } fn use_ask() -> #ask u32 { run()# }", code.ref).unwrap();
+    let forwarded =
+        program(
+            "effect ask() -> u32; fn run() -> #ask u32 { ask()# } fn use_ask() -> #ask u32 { run()# }",
+            code.ref,
+        )
+            .unwrap();
     std.panic.assert(contains(forwarded.ref, RawOp.EFFECT_RUN));
     let handled =
-        program("effect ask(x: u32) -> u32; fn run() -> #ask u32 { ask(0)# } fn answer() -> u32 { run()# { ask(x) => x + 1, } }", code.ref).unwrap();
+        program(
+            "effect ask(x: u32) -> u32; fn run() -> #ask u32 { ask(0)# } fn answer() -> u32 { run()# "
+            "{ ask(x) => x + 1, } }",
+            code.ref,
+        )
+            .unwrap();
     std.panic.assert(contains(handled.ref, RawOp.EFFECT_HANDLE));
     let missing = program("effect ask() -> u32; fn missing() -> u32 { ask()# }", code.ref);
     std.panic.assert(missing matches error ElabErr.InvalidCall);
@@ -226,25 +289,45 @@ test direct_request_handler_and_unavailable_effect {
 
 test error_conversion_propagation_and_two_catches {
     var code = 0u16;
-    let raised = program("enum ReadErr { Empty, } fn run() -> !ReadErr u32 { error ReadErr.Empty }", code.ref).unwrap();
+    let raised =
+        program("enum ReadErr { Empty, } fn run() -> !ReadErr u32 { error ReadErr.Empty }", code.ref)
+            .unwrap();
     std.panic.assert(contains(raised.ref, RawOp.ERROR_CONVERT));
-    let propagated = program("enum ReadErr { Empty, } fn run() -> !ReadErr u32 { 1 } fn forward() -> !ReadErr u32 { run()! }", code.ref).unwrap();
+    let propagated =
+        program(
+            "enum ReadErr { Empty, } fn run() -> !ReadErr u32 { 1 } fn forward() -> !ReadErr u32 { "
+            "run()! }",
+            code.ref,
+        )
+            .unwrap();
     std.panic.assert(contains(propagated.ref, RawOp.ERROR_PROPAGATE));
     let handled =
         program(
-            "enum ReadErr { Empty, } enum ParseErr { Bad(u32), } fn run() -> ![ReadErr, ParseErr] u32 { 1 } fn use_value() -> u32 { run()! { catch _ => 7u32, ReadErr.Empty => 0, ParseErr.Bad(x) => x, catch _ => 1, } }",
+            "enum ReadErr { Empty, } enum ParseErr { Bad(u32), } fn run() -> ![ReadErr, ParseErr] u32 "
+            "{ 1 } fn use_value() -> u32 { run()! { catch _ => 7u32, ReadErr.Empty => 0, "
+            "ParseErr.Bad(x) => x, catch _ => 1, } }",
             code.ref,
         )
             .unwrap();
     std.panic.assert(contains(handled.ref, RawOp.ERROR_ELIM));
     std.panic.assert_eq(handled.match_plans_slice().len(), 2usize);
-    let leaked = program("enum ReadErr { Empty, } fn run() -> !ReadErr u32 { 1 } fn forward() -> u32 { run()! }", code.ref);
+    let leaked =
+        program(
+            "enum ReadErr { Empty, } fn run() -> !ReadErr u32 { 1 } fn forward() -> u32 { run()! }",
+            code.ref,
+        );
     std.panic.assert(leaked matches error ElabErr.TypeMismatch);
 }
 
 test installed_effect_uses_direct_passing_slot {
     var code = 0u16;
-    let body = program("^attrs.effects.direct_passing effect current() -> u32; fn read() -> #current u32 { current()# }", code.ref).unwrap();
+    let body =
+        program(
+            "^attrs.effects.direct_passing effect current() -> u32; fn read() -> #current u32 { "
+            "current()# }",
+            code.ref,
+        )
+            .unwrap();
     let ops = body.ops_slice();
     var count = 0usize;
     for i in 0usize..ops.len() {
@@ -259,7 +342,12 @@ test installed_effect_uses_direct_passing_slot {
 
 test field_paths_and_constructor_order {
     var code = 0u16;
-    let body = program("struct Pt { x:u32, y:u32, } fn run() -> u32 { var p = Pt { y: 1, x: 2 }; p.x += p.y; p.x }", code.ref).unwrap();
+    let body =
+        program(
+            "struct Pt { x:u32, y:u32, } fn run() -> u32 { var p = Pt { y: 1, x: 2 }; p.x += p.y; p.x }",
+            code.ref,
+        )
+            .unwrap();
     std.panic.assert(contains(body.ref, RawOp.RECORD));
     std.panic.assert(contains(body.ref, RawOp.ASSIGN_PLACE));
     std.panic.assert(contains(body.ref, RawOp.FIELD));
@@ -271,7 +359,9 @@ test inherent_and_trait_methods_store_only_the_winning_witness {
     var code = 0u16;
     let body =
         program(
-            "struct Pt { x:u32, y:u32, } trait Score { fn score(self) -> u32; } impl Score for Pt { fn score(self) -> u32 { self.x + self.y } } impl Pt { fn dot(self,n:u32) -> u32 { self.x * n } } fn run() -> u32 { let p = Pt { x: 2, y: 4 }; p.dot(p.score()) }",
+            "struct Pt { x:u32, y:u32, } trait Score { fn score(self) -> u32; } impl Score for Pt { "
+            "fn score(self) -> u32 { self.x + self.y } } impl Pt { fn dot(self,n:u32) -> u32 { self.x "
+            "* n } } fn run() -> u32 { let p = Pt { x: 2, y: 4 }; p.dot(p.score()) }",
             code.ref,
         )
             .unwrap();
@@ -296,11 +386,22 @@ test quote_ports_and_runtime_binding_substitution {
     let quoted = program("comptime fn variable() -> <u32 -| y: u32> { '<y> }", code.ref).unwrap();
     std.panic.assert(contains(quoted.ref, RawOp.QUOTE_EXPR));
     std.panic.assert(quoted.pat_count() > 0usize);
-    let spliced = program("comptime fn twice() -> <x: u32 |- u32> { '(x + x) } fn run(n:u32) -> u32 { ~[x = n]<twice()> }", code.ref).unwrap();
+    let spliced =
+        program(
+            "comptime fn twice() -> <x: u32 |- u32> { '(x + x) } fn run(n:u32) -> u32 { ~[x = "
+            "n]<twice()> }",
+            code.ref,
+        )
+            .unwrap();
     std.panic.assert(not contains(spliced.ref, RawOp.SPLICE_EXPR));
     std.panic.assert(not contains(spliced.ref, RawOp.CALL_SIMPLE));
     std.panic.assert(contains(spliced.ref, RawOp.INT_ADD));
-    let missing = program("comptime fn twice() -> <x: u32 |- u32> { '(x + x) } fn run(n:bool) -> u32 { ~[x = n]<twice()> }", code.ref);
+    let missing =
+        program(
+            "comptime fn twice() -> <x: u32 |- u32> { '(x + x) } fn run(n:bool) -> u32 { ~[x = "
+            "n]<twice()> }",
+            code.ref,
+        );
     std.panic.assert(missing matches error ElabErr.TypeMismatch);
     let bad = program("fn runtime() -> <|- u32> { '(0u32) }", code.ref);
     std.panic.assert(bad matches error ElabErr.InvalidExpression);
@@ -308,7 +409,13 @@ test quote_ports_and_runtime_binding_substitution {
 
 test quote_template_materializes_actual_once {
     var code = 0u16;
-    let b = program("quote fn twice(x:u32) -> u32 { x + x } fn input() -> u32 { 21u32 } fn run() -> u32 { twice(input()) }", code.ref).unwrap();
+    let b =
+        program(
+            "quote fn twice(x:u32) -> u32 { x + x } fn input() -> u32 { 21u32 } fn run() -> u32 { "
+            "twice(input()) }",
+            code.ref,
+        )
+            .unwrap();
     let ops = b.ops_slice();
     var count = 0usize;
     for i in 0usize..ops.len() {
@@ -332,7 +439,11 @@ test opening_callback_rebases_its_outer_type_binder {
 test pattern_splice_installs_fresh_output_binding {
     var code = 0u16;
     let body =
-        program("comptime fn variable() -> <u32 -| y: u32> { '<y> } fn run(x:u32) -> u32 { x match { ~[y = n]<variable()> => n, } }", code.ref)
+        program(
+            "comptime fn variable() -> <u32 -| y: u32> { '<y> } fn run(x:u32) -> u32 { x match { ~[y "
+            "= n]<variable()> => n, } }",
+            code.ref,
+        )
             .unwrap();
     std.panic.assert_eq(body.match_plans_slice().len(), 1usize);
     std.panic.assert(body.match_plans_slice()[0usize].is_exhaustive.*);
@@ -343,7 +454,9 @@ test quote_arguments_keep_identity_and_delivery_separate {
     var code = 0u16;
     let body =
         program(
-            "struct Cell where T, quote .q: lift *T = default { value:T, } fn relay(x:Cell<u32,.q=q>) -> Cell<u32,.q=q> where quote .q:lift *u32 = default { x } fn run(x:Cell<u32,.q=p>) -> Cell<u32,.q=p> where quote .p:lift *u32=default { relay<.q=p>(x) }",
+            "struct Cell where T, quote .q: lift *T = default { value:T, } fn relay(x:Cell<u32,.q=q>) "
+            "-> Cell<u32,.q=q> where quote .q:lift *u32 = default { x } fn run(x:Cell<u32,.q=p>) -> "
+            "Cell<u32,.q=p> where quote .p:lift *u32=default { relay<.q=p>(x) }",
             code.ref,
         )
             .unwrap();
@@ -360,7 +473,9 @@ test default_global_and_distinct_quote_arguments {
     var code = 0u16;
     let global =
         program(
-            "static origin: u32 = 1u32; struct Scalar where quote .s:lift u32 = origin {} fn relay(x:Scalar<.s=s>)->Scalar<.s=s> where quote .s:lift u32 = origin { x } fn run(x:Scalar<.s=origin>)->Scalar<.s=origin> { relay(x) }",
+            "static origin: u32 = 1u32; struct Scalar where quote .s:lift u32 = origin {} fn "
+            "relay(x:Scalar<.s=s>)->Scalar<.s=s> where quote .s:lift u32 = origin { x } fn "
+            "run(x:Scalar<.s=origin>)->Scalar<.s=origin> { relay(x) }",
             code.ref,
         )
             .unwrap();
@@ -369,7 +484,10 @@ test default_global_and_distinct_quote_arguments {
     std.panic.assert(contains(global.ref, RawOp.CALL_SIMPLE));
     let mixed =
         program(
-            "struct Scalar where quote .s:lift u32 = default {} fn relay(x:Scalar<.s=s>)->Scalar<.s=s> where quote .s:lift u32 = default { x } fn run(x:Scalar<.s=a>)->Scalar<.s=b> where quote .a:lift u32 = default, quote .b:lift u32 = default { relay<.s=b>(x) }",
+            "struct Scalar where quote .s:lift u32 = default {} fn "
+            "relay(x:Scalar<.s=s>)->Scalar<.s=s> where quote .s:lift u32 = default { x } fn "
+            "run(x:Scalar<.s=a>)->Scalar<.s=b> where quote .a:lift u32 = default, quote .b:lift u32 = "
+            "default { relay<.s=b>(x) }",
             code.ref,
         );
     std.panic.assert(mixed matches error ElabErr.TypeMismatch);
@@ -379,7 +497,9 @@ test trait_call_specializes_blanket_receiver_and_selects_concrete_impl {
     var code = 0u16;
     let b =
         program(
-            "trait Mark { fn score(self)->u32; } impl Mark for T where T { fn score(self)->u32 { 0 } } impl Mark for i32 { fn score(self)->u32 { 1 } } fn run(a: u64,b:i32)->u32 { a.score() + b.score() }",
+            "trait Mark { fn score(self)->u32; } impl Mark for T where T { fn score(self)->u32 { 0 } "
+            "} impl Mark for i32 { fn score(self)->u32 { 1 } } fn run(a: u64,b:i32)->u32 { a.score() "
+            "+ b.score() }",
             code.ref,
         )
             .unwrap();
@@ -396,7 +516,9 @@ test late_block_local_overrides_only_its_lexical_scope {
     var code = 0u16;
     let b =
         program(
-            "trait Mark { fn score(self)->u32; } impl Mark for i32 { fn score(self)->u32 { 1 } } fn run(x:i32,b:bool)->u32 { if b { impl Mark for i32 { fn score(self)->u32 { 2 } } x.score() } else { x.score() } }",
+            "trait Mark { fn score(self)->u32; } impl Mark for i32 { fn score(self)->u32 { 1 } } fn "
+            "run(x:i32,b:bool)->u32 { if b { impl Mark for i32 { fn score(self)->u32 { 2 } } "
+            "x.score() } else { x.score() } }",
             code.ref,
         )
             .unwrap();
@@ -408,16 +530,26 @@ test late_block_local_overrides_only_its_lexical_scope {
 
 test enum_and_stable_variant_view_domains_are_reused {
     var code = 0u16;
-    let direct = program("enum Flag { on, off, } fn is_on(x:Flag) -> bool { x match { .on => true, .off => false, } }", code.ref).unwrap();
+    let direct =
+        program(
+            "enum Flag { on, off, } fn is_on(x:Flag) -> bool { x match { .on => true, .off => false, } }",
+            code.ref,
+        )
+            .unwrap();
     std.panic.assert_eq(direct.witnesses_slice().len(), 0usize);
     std.panic.assert(direct.match_plans_slice()[0usize].is_exhaustive.*);
     let text =
-        "enum Flag { on, off, } struct Handle {} trait VariantPatternView { assoc Tag: Type; } unsafe trait StableVariantPatternView {} impl VariantPatternView for Handle { typealias Tag = Flag; } unsafe impl StableVariantPatternView for Handle {} fn is_on(x:Handle) -> bool { x match { .on => true, .off => false, } }";
+        "enum Flag { on, off, } struct Handle {} trait VariantPatternView { assoc Tag: Type; } unsafe "
+        "trait StableVariantPatternView {} impl VariantPatternView for Handle { typealias Tag = Flag; "
+        "} unsafe impl StableVariantPatternView for Handle {} fn is_on(x:Handle) -> bool { x match { "
+        ".on => true, .off => false, } }";
     let viewed = program(text, code.ref, .builtin_protocols = true).unwrap();
     std.panic.assert_eq(viewed.witnesses_slice().len(), 1usize);
     std.panic.assert(viewed.match_plans_slice()[0usize].is_exhaustive.*);
     let partial =
-        "enum Flag { on, off, } struct Handle {} trait VariantPatternView { assoc Tag: Type; } impl VariantPatternView for Handle { typealias Tag = Flag; } fn is_on(x:Handle) -> bool { x match { .on => true, .off => false, } }";
+        "enum Flag { on, off, } struct Handle {} trait VariantPatternView { assoc Tag: Type; } impl "
+        "VariantPatternView for Handle { typealias Tag = Flag; } fn is_on(x:Handle) -> bool { x match "
+        "{ .on => true, .off => false, } }";
     let unstable = program(partial, code.ref, .builtin_protocols = true);
     std.panic.assert(unstable matches error ElabErr.NotExhaustive);
 }
@@ -426,7 +558,8 @@ test spliced_branch_relocates_its_blocks_and_typed_children {
     var code = 0u16;
     let body =
         program(
-            "comptime fn choose() -> <x: u32 |- u32> { '(if x > 1u32 { x + 1u32 } else { x }) } fn run(n:u32) -> u32 { ~[x = n]<choose()> }",
+            "comptime fn choose() -> <x: u32 |- u32> { '(if x > 1u32 { x + 1u32 } else { x }) } fn "
+            "run(n:u32) -> u32 { ~[x = n]<choose()> }",
             code.ref,
         )
             .unwrap();
@@ -442,7 +575,8 @@ test spliced_branch_relocates_its_blocks_and_typed_children {
 
 test generic_instance_retains_the_inferred_argument_after_freeze {
     var code = 0u16;
-    let b = program("fn identity(x:T)->T where T { x } fn run()->u64 { identity(42u64) }", code.ref).unwrap();
+    let b =
+        program("fn identity(x:T)->T where T { x } fn run()->u64 { identity(42u64) }", code.ref).unwrap();
     var found = false;
     for i in 0usize..b.expr_count() {
         let v = luna_body_ir.BodyExprView<.body = b.ref> { id: luna_body_ir.ExprId.new(i.as(u32)).unwrap() }
@@ -458,12 +592,17 @@ test resume_is_scoped_to_the_operation_and_its_result {
     var code = 0u16;
     let body =
         program(
-            "effect ask(x: u32, catch k: Continuation) -> u32; fn run() -> #ask u32 { ask(1)# } fn answer() -> u32 { run()# { ask(x, k) => do { resume x; }, } }",
+            "effect ask(x: u32, catch k: Continuation) -> u32; fn run() -> #ask u32 { ask(1)# } fn "
+            "answer() -> u32 { run()# { ask(x, k) => do { resume x; }, } }",
             code.ref,
         )
             .unwrap();
     std.panic.assert(contains(body.ref, RawOp.EFFECT_RESUME));
-    let invalid = program("effect ask() -> u32; fn answer() -> u32 { ask()# { ask() => do { resume false; }, } }", code.ref);
+    let invalid =
+        program(
+            "effect ask() -> u32; fn answer() -> u32 { ask()# { ask() => do { resume false; }, } }",
+            code.ref,
+        );
     std.panic.assert(invalid matches error ElabErr.TypeMismatch);
     let stray = program("fn run() -> u32 { resume 0u32; }", code.ref);
     std.panic.assert(stray matches error ElabErr.InvalidControlFlow);
@@ -473,7 +612,9 @@ test explicit_trait_method_selects_only_the_qualified_interface {
     var code = 0u16;
     let b =
         program(
-            "struct X {} trait A { fn read(self) -> bool; } trait B { fn read(self) -> u32; } impl A for X { fn read(self) -> bool { false } } impl B for X { fn read(self) -> u32 { 12 } } impl X { fn read(self) -> u8 { 0 } } fn run(x: X) -> u32 { x.as(B).read() }",
+            "struct X {} trait A { fn read(self) -> bool; } trait B { fn read(self) -> u32; } impl A "
+            "for X { fn read(self) -> bool { false } } impl B for X { fn read(self) -> u32 { 12 } } "
+            "impl X { fn read(self) -> u8 { 0 } } fn run(x: X) -> u32 { x.as(B).read() }",
             code.ref,
         )
             .unwrap();
@@ -481,7 +622,8 @@ test explicit_trait_method_selects_only_the_qualified_interface {
     std.panic.assert(contains(b.ref, RawOp.CALL_TRAIT_WITNESS));
     let missing =
         program(
-            "struct X {} trait A { fn read(self) -> u32; } impl X { fn read(self) -> u32 { 0 } } fn run(x: X) -> u32 { x.as(A).read() }",
+            "struct X {} trait A { fn read(self) -> u32; } impl X { fn read(self) -> u32 { 0 } } fn "
+            "run(x: X) -> u32 { x.as(A).read() }",
             code.ref,
         );
     std.panic.assert(missing matches error ElabErr.InvalidCall);
@@ -491,7 +633,9 @@ test qualified_method_passes_interface_arguments_to_selection {
     var code = 0u16;
     let b =
         program(
-            "struct X {} trait Read where T { fn read(self) -> T; } impl Read<bool> for X { fn read(self) -> bool { false } } impl Read<u32> for X { fn read(self) -> u32 { 42 } } fn run(x: X) -> u32 { x.as(Read<u32>).read() }",
+            "struct X {} trait Read where T { fn read(self) -> T; } impl Read<bool> for X { fn "
+            "read(self) -> bool { false } } impl Read<u32> for X { fn read(self) -> u32 { 42 } } fn "
+            "run(x: X) -> u32 { x.as(Read<u32>).read() }",
             code.ref,
         )
             .unwrap();
@@ -503,18 +647,30 @@ test alternative_slots_payload_names_and_diverging_let_else {
     var code = 0u16;
     let good =
         program(
-            "enum Choice where T { one(T), two(T), } fn run() -> i32 { let a: Choice<i32> = .two(5); a match { .one(x) or .two(x) => x, } }",
+            "enum Choice where T { one(T), two(T), } fn run() -> i32 { let a: Choice<i32> = .two(5); "
+            "a match { .one(x) or .two(x) => x, } }",
             code.ref,
         )
             .unwrap();
     std.panic.assert_eq(good.locals_slice().len(), 2usize);
-    let missing = program("enum Choice { one(u32), two(u32), } fn run(a: Choice) -> u32 { a match { .one(x) or .two(y) => x, } }", code.ref);
+    let missing =
+        program(
+            "enum Choice { one(u32), two(u32), } fn run(a: Choice) -> u32 { a match { .one(x) or "
+            ".two(y) => x, } }",
+            code.ref,
+        );
     std.panic.assert(missing matches error ElabErr.InvalidPattern);
-    let wrong = program("enum Choice { one(u32), two(bool), } fn run(a: Choice) -> u32 { a match { .one(x) or .two(x) => x, } }", code.ref);
+    let wrong =
+        program(
+            "enum Choice { one(u32), two(bool), } fn run(a: Choice) -> u32 { a match { .one(x) or "
+            ".two(x) => x, } }",
+            code.ref,
+        );
     std.panic.assert(wrong matches error ElabErr.TypeMismatch);
     let named =
         program(
-            "enum Choice where T { pair { x: bool, y: T, z: i32, }, } fn run() -> u32 { let a: Choice<u32> = .pair { y: 5, z: 3, x: true }; a match { .pair { z: _, y: n } => n, } }",
+            "enum Choice where T { pair { x: bool, y: T, z: i32, }, } fn run() -> u32 { let a: "
+            "Choice<u32> = .pair { y: 5, z: 3, x: true }; a match { .pair { z: _, y: n } => n, } }",
             code.ref,
         )
             .unwrap();
@@ -525,7 +681,12 @@ test alternative_slots_payload_names_and_diverging_let_else {
 
 test capture_writes_use_the_closure_slot {
     var code = 0u16;
-    let body = program("fn run() -> u32 { var x = 3u32; let add = |y: u32| -> u32 { x += y; x }; add(1u32) }", code.ref).unwrap();
+    let body =
+        program(
+            "fn run() -> u32 { var x = 3u32; let add = |y: u32| -> u32 { x += y; x }; add(1u32) }",
+            code.ref,
+        )
+            .unwrap();
     std.panic.assert(contains(body.ref, RawOp.CAPTURE_READ));
     std.panic.assert(contains(body.ref, RawOp.ASSIGN_CAPTURE));
     std.panic.assert(not contains(body.ref, RawOp.ASSIGN_LOCAL));
@@ -535,31 +696,37 @@ test comptime_receiver_rebinding_requires_a_mutable_root_but_field_updates_do_no
     var code = 0u16;
     let fields =
         program(
-            "struct Counter { n: u32, } impl Counter { comptime fn tick(self) { self.n += 1; } } comptime fn run() { let c = Counter { n: 0 }; c.tick(); }",
+            "struct Counter { n: u32, } impl Counter { comptime fn tick(self) { self.n += 1; } } "
+            "comptime fn run() { let c = Counter { n: 0 }; c.tick(); }",
             code.ref,
         );
     let _ = fields.unwrap();
     let direct =
         program(
-            "struct Counter { n: u32, } impl Counter { comptime fn reset(self) { self = Counter { n: 0u32 }; } } comptime fn run() { let c = Counter { n: 1u32 }; c.reset(); }",
+            "struct Counter { n: u32, } impl Counter { comptime fn reset(self) { self = Counter { n: "
+            "0u32 }; } } comptime fn run() { let c = Counter { n: 1u32 }; c.reset(); }",
             code.ref,
         );
     std.panic.assert(direct matches error ElabErr.InvalidExpression);
     let nested =
         program(
-            "struct Counter { n: u32, } impl Counter { comptime fn reset(self) { self = Counter { n: 0u32 }; } comptime fn clear(self) { self.reset(); } } comptime fn run() { let c = Counter { n: 1u32 }; c.clear(); }",
+            "struct Counter { n: u32, } impl Counter { comptime fn reset(self) { self = Counter { n: "
+            "0u32 }; } comptime fn clear(self) { self.reset(); } } comptime fn run() { let c = "
+            "Counter { n: 1u32 }; c.clear(); }",
             code.ref,
         );
     std.panic.assert(nested matches error ElabErr.InvalidExpression);
     let applied =
         program(
-            "pure comptime trait Compare { comptime fn eq(self, other:Self) -> bool; } comptime fn run(x:T, y:T) -> bool where T :- Compare { x.as(Compare).eq(y) }",
+            "pure comptime trait Compare { comptime fn eq(self, other:Self) -> bool; } comptime fn "
+            "run(x:T, y:T) -> bool where T :- Compare { x.as(Compare).eq(y) }",
             code.ref,
         );
     std.panic.assert_eq(applied.unwrap().witnesses_slice().len(), 1usize);
     let good =
         program(
-            "struct Counter { n: u32, } impl Counter { comptime fn read(self) -> u32 { self.n } } comptime fn run() -> u32 { let c = Counter { n: 4 }; c.read() }",
+            "struct Counter { n: u32, } impl Counter { comptime fn read(self) -> u32 { self.n } } "
+            "comptime fn run() -> u32 { let c = Counter { n: 4 }; c.read() }",
             code.ref,
         )
             .unwrap();
@@ -570,7 +737,8 @@ test prefix_catch_does_not_supply_a_fallback {
     var code = 0u16;
     let missing =
         program(
-            "enum ReadErr { Empty, Bad, } fn read() -> !ReadErr u32 { 1 } fn run() -> u32 { read()! { catch _ => 7u32, ReadErr.Empty => 0, } }",
+            "enum ReadErr { Empty, Bad, } fn read() -> !ReadErr u32 { 1 } fn run() -> u32 { read()! { "
+            "catch _ => 7u32, ReadErr.Empty => 0, } }",
             code.ref,
         );
     std.panic.assert(missing matches error ElabErr.NotExhaustive);
@@ -580,36 +748,58 @@ test generic_calls_discharge_constraints_in_the_callers_world {
     var code = 0u16;
     let ok =
         program(
-            "trait Mark {} impl Mark for u32 {} fn only(x:T) -> T where T :- Mark, requires T != bool { x } fn run() -> u32 { only(2u32) }",
+            "trait Mark {} impl Mark for u32 {} fn only(x:T) -> T where T :- Mark, requires T != bool "
+            "{ x } fn run() -> u32 { only(2u32) }",
             code.ref,
         )
             .unwrap();
     std.panic.assert(contains(ok.ref, RawOp.FUNCTION_INSTANCE));
     let bad =
-        program("trait Mark {} impl Mark for u32 {} fn only(x:T) -> T where T, requires T :- Mark { x } fn run() -> bool { only(true) }", code.ref);
+        program(
+            "trait Mark {} impl Mark for u32 {} fn only(x:T) -> T where T, requires T :- Mark { x } "
+            "fn run() -> bool { only(true) }",
+            code.ref,
+        );
     std.panic.assert(bad matches error ElabErr.TypeMismatch);
-    let mismatch = program("fn only(x:T) -> T where T, requires T == u32 { x } fn run() -> bool { only(true) }", code.ref);
+    let mismatch =
+        program(
+            "fn only(x:T) -> T where T, requires T == u32 { x } fn run() -> bool { only(true) }",
+            code.ref,
+        );
     std.panic.assert(mismatch matches error ElabErr.TypeMismatch);
-    let same = program("fn only(x:T) -> T where T, requires T != u32 { x } fn run() -> u32 { only(1u32) }", code.ref);
+    let same =
+        program(
+            "fn only(x:T) -> T where T, requires T != u32 { x } fn run() -> u32 { only(1u32) }",
+            code.ref,
+        );
     std.panic.assert(same matches error ElabErr.TypeMismatch);
-    let generic = program("trait Mark {} fn only(x:T) -> T where T :- Mark { x } fn run(x:U) -> U where U :- Mark { only(x) }", code.ref).unwrap();
+    let generic =
+        program(
+            "trait Mark {} fn only(x:T) -> T where T :- Mark { x } fn run(x:U) -> U where U :- Mark { "
+            "only(x) }",
+            code.ref,
+        )
+            .unwrap();
     std.panic.assert(contains(generic.ref, RawOp.FUNCTION_INSTANCE));
     let method =
         program(
-            "struct Point {} impl Point { fn pick(self, n:T) -> T where T, requires T == bool { n } } fn run(p:Point) -> u32 { p.pick(1u32) }",
+            "struct Point {} impl Point { fn pick(self, n:T) -> T where T, requires T == bool { n } } "
+            "fn run(p:Point) -> u32 { p.pick(1u32) }",
             code.ref,
         );
     std.panic.assert(method matches error ElabErr.TypeMismatch);
     let accepted =
         program(
-            "struct Box where T {} impl Box<T> where T, requires T == u32 { fn pick(self, n:T) -> T { n } } fn run(p:Box<u32>) -> u32 { p.pick(1u32) }",
+            "struct Box where T {} impl Box<T> where T, requires T == u32 { fn pick(self, n:T) -> T { "
+            "n } } fn run(p:Box<u32>) -> u32 { p.pick(1u32) }",
             code.ref,
         )
             .unwrap();
     std.panic.assert(contains(accepted.ref, RawOp.CALL_SIMPLE));
     let denied =
         program(
-            "struct Box where T {} impl Box<T> where T, requires T == u32 { fn pick(self, n:T) -> T { n } } fn run(p:Box<bool>) -> bool { p.pick(true) }",
+            "struct Box where T {} impl Box<T> where T, requires T == u32 { fn pick(self, n:T) -> T { "
+            "n } } fn run(p:Box<bool>) -> bool { p.pick(true) }",
             code.ref,
         );
     std.panic.assert(denied matches error _);
@@ -617,10 +807,19 @@ test generic_calls_discharge_constraints_in_the_callers_world {
 
 test nominal_application_discharges_constraints_even_without_a_call {
     var code = 0u16;
-    let rejected = program("struct Box where T, requires T != bool { x:T, } fn run() { let a = Box<bool> { x:true }; }", code.ref);
+    let rejected =
+        program(
+            "struct Box where T, requires T != bool { x:T, } fn run() { let a = Box<bool> { x:true }; }",
+            code.ref,
+        );
     std.panic.assert(rejected matches error ElabErr.TypeMismatch);
     let accepted =
-        program("trait Mark {} struct Box where T :- Mark { x:T, } fn run(n:U) where U :- Mark { let a = Box<U> { x:n }; }", code.ref).unwrap();
+        program(
+            "trait Mark {} struct Box where T :- Mark { x:T, } fn run(n:U) where U :- Mark { let a = "
+            "Box<U> { x:n }; }",
+            code.ref,
+        )
+            .unwrap();
     std.panic.assert(contains(accepted.ref, RawOp.RECORD));
 }
 
@@ -629,7 +828,8 @@ test open_trait_goals_and_contextual_closures_resume_after_inference {
     var code = 0u16;
     let accepted =
         program(
-            "trait Mark {} impl Mark for i32 {} fn use_it(f:fn(T) -> T, v:T) -> T where T :- Mark { f(v) } fn run() -> i32 { let n = use_it(|x| x + 1, 2i32); n }",
+            "trait Mark {} impl Mark for i32 {} fn use_it(f:fn(T) -> T, v:T) -> T where T :- Mark { "
+            "f(v) } fn run() -> i32 { let n = use_it(|x| x + 1, 2i32); n }",
             code.ref,
             .resumed = count.ref,
         )
@@ -638,14 +838,20 @@ test open_trait_goals_and_contextual_closures_resume_after_inference {
     std.panic.assert_eq(count, 2u64);
     let no =
         program(
-            "trait Mark {} impl Mark for i32 {} fn use_it(v:T) -> T where T, requires T :- Mark { v } fn run() { let n = use_it(true); }",
+            "trait Mark {} impl Mark for i32 {} fn use_it(v:T) -> T where T, requires T :- Mark { v } "
+            "fn run() { let n = use_it(true); }",
             code.ref,
             .resumed = count.ref,
         );
     std.panic.assert(no matches error ElabErr.TypeMismatch);
     std.panic.assert_eq(count, 1u64);
     let invalid =
-        program("fn use_it(f:fn(T) -> T, v:T) -> T where T { f(v) } fn run() { let n = use_it(|x| bogus, 2i32); }", code.ref, .resumed = count.ref);
+        program(
+            "fn use_it(f:fn(T) -> T, v:T) -> T where T { f(v) } fn run() { let n = use_it(|x| bogus, "
+            "2i32); }",
+            code.ref,
+            .resumed = count.ref,
+        );
     std.panic.assert(invalid matches error ElabErr.UnknownName);
     std.panic.assert_eq(count, 1u64);
 }
@@ -655,7 +861,8 @@ test nested_closure_goals_use_their_own_answers_and_cancel_failed_producers {
     var code = 0u16;
     let nested =
         program(
-            "fn pass(f:fn(T) -> T, v:T) -> T where T { f(v) } fn run() -> i32 { let n = pass(|x| { let y = pass(|z| z, x); y }, 2i32); n }",
+            "fn pass(f:fn(T) -> T, v:T) -> T where T { f(v) } fn run() -> i32 { let n = pass(|x| { "
+            "let y = pass(|z| z, x); y }, 2i32); n }",
             code.ref,
             .resumed = count.ref,
         )
@@ -663,12 +870,17 @@ test nested_closure_goals_use_their_own_answers_and_cancel_failed_producers {
     std.panic.assert(contains(nested.ref, RawOp.CLOSURE));
     std.panic.assert_eq(count, 2u64);
     let invalid =
-        program("fn pass(f:fn(T) -> T, v:T) -> T where T { f(v) } fn run() { let n = pass(|x| x, bogus); }", code.ref, .resumed = count.ref);
+        program(
+            "fn pass(f:fn(T) -> T, v:T) -> T where T { f(v) } fn run() { let n = pass(|x| x, bogus); }",
+            code.ref,
+            .resumed = count.ref,
+        );
     std.panic.assert(invalid matches error ElabErr.UnknownName);
     std.panic.assert_eq(count, 0u64);
     let evidence =
         program(
-            "trait Mark {} impl Mark for i32 {} fn id(v:T) -> T where T :- Mark { v } fn run(u:U) -> U where U :- Mark { let n = id(u); n }",
+            "trait Mark {} impl Mark for i32 {} fn id(v:T) -> T where T :- Mark { v } fn run(u:U) -> "
+            "U where U :- Mark { let n = id(u); n }",
             code.ref,
             .resumed = count.ref,
         )
@@ -695,7 +907,11 @@ fn guarded(body: *BodyIr<>, kind: RawOp) -> luna_body_ir.ExprId {
 test return_guard_owns_the_error_payload_and_keeps_the_fallthrough {
     var code = 0u16;
     let body =
-        program("enum ReadErr { Missing, } fn read(code:u32)->!ReadErr u32 { return error ReadErr.Missing while code == 0u32; code }", code.ref)
+        program(
+            "enum ReadErr { Missing, } fn read(code:u32)->!ReadErr u32 { return error ReadErr.Missing "
+            "while code == 0u32; code }",
+            code.ref,
+        )
             .unwrap();
     let ret = luna_body_ir.BodyExprView<.body = body.ref> { id: guarded(body.ref, RawOp.RETURN) }
     let .control_flow(.ret(value)) = ret else { std.panic.panic("missing return"); }
@@ -704,25 +920,43 @@ test return_guard_owns_the_error_payload_and_keeps_the_fallthrough {
     let bare = program("fn stop(b:bool){ return while b; }", code.ref).unwrap();
     let empty = luna_body_ir.BodyExprView<.body = bare.ref> { id: guarded(bare.ref, RawOp.RETURN) }
     std.panic.assert(empty matches .control_flow(.ret(null)));
-    std.panic.assert(program("fn reject()->u32 { return 7u32 while 1u32; 2u32 }", code.ref) matches error ElabErr.TypeMismatch);
-    std.panic.assert(program("fn reject(b:bool)->bool { return while b; false }", code.ref) matches error ElabErr.TypeMismatch);
-    std.panic.assert(program("fn missing(b:bool)->u32 { return 7u32 while b; }", code.ref) matches error ElabErr.TypeMismatch);
+    std
+        .panic
+        .assert(
+            program("fn reject()->u32 { return 7u32 while 1u32; 2u32 }", code.ref)
+                matches error ElabErr.TypeMismatch,
+        );
+    std
+        .panic
+        .assert(
+            program("fn reject(b:bool)->bool { return while b; false }", code.ref)
+                matches error ElabErr.TypeMismatch,
+        );
+    std
+        .panic
+        .assert(
+            program("fn missing(b:bool)->u32 { return 7u32 while b; }", code.ref)
+                matches error ElabErr.TypeMismatch,
+        );
 }
 
 test guarded_resumptions_use_the_operations_result_type {
     var code = 0u16;
     let body =
         program(
-            "effect ask(x:u32, catch k:Continuation) -> u32; fn answer()->u32 { ask(1)# { ask(x,k) => do { resume x while x > 0; resume 7; }, } }",
+            "effect ask(x:u32, catch k:Continuation) -> u32; fn answer()->u32 { ask(1)# { ask(x,k) => "
+            "do { resume x while x > 0; resume 7; }, } }",
             code.ref,
         )
             .unwrap();
-    let resuming = luna_body_ir.BodyExprView<.body = body.ref> { id: guarded(body.ref, RawOp.EFFECT_RESUME) }
+    let resuming = luna_body_ir
+        .BodyExprView<.body = body.ref> { id: guarded(body.ref, RawOp.EFFECT_RESUME) }
     let .effect_op(.resume_with(v)) = resuming else { std.panic.panic("missing resume"); }
     std.panic.assert_eq(body.ref.ty_of(v).unwrap().core, TermId.TY_U32);
     let bare =
         program(
-            "effect tick(x:bool, catch k:Continuation) -> void; fn answer() { tick(true)# { tick(x,k) => do { resume while x; resume; }, } }",
+            "effect tick(x:bool, catch k:Continuation) -> void; fn answer() { tick(true)# { tick(x,k) "
+            "=> do { resume while x; resume; }, } }",
             code.ref,
         )
             .unwrap();
@@ -733,7 +967,13 @@ test guarded_resumptions_use_the_operations_result_type {
 
 test guarded_loop_transfers_resolve_targets_and_respect_binder_boundaries {
     var code = 0u16;
-    let body = program("fn run(b:bool){ while:outer true { while true { continue outer while b; break outer while not b; } } }", code.ref).unwrap();
+    let body =
+        program(
+            "fn run(b:bool){ while:outer true { while true { continue outer while b; break outer "
+            "while not b; } } }",
+            code.ref,
+        )
+            .unwrap();
     let stop = luna_body_ir.BodyExprView<.body = body.ref> { id: guarded(body.ref, RawOp.BREAK) }
     let next = luna_body_ir.BodyExprView<.body = body.ref> { id: guarded(body.ref, RawOp.CONTINUE) }
     let .control_flow(.leave { label, value: null }) = stop else { std.panic.panic("expected break"); }
@@ -741,35 +981,63 @@ test guarded_loop_transfers_resolve_targets_and_respect_binder_boundaries {
     std.panic.assert_eq(target, label);
     var cycles = 0usize;
     for i in 0usize..body.expr_count() {
-        let view = luna_body_ir.BodyExprView<.body = body.ref> { id: luna_body_ir.ExprId.new(i.as(u32)).unwrap() }
+        let view = luna_body_ir
+            .BodyExprView<.body = body.ref> { id: luna_body_ir.ExprId.new(i.as(u32)).unwrap() }
         let .control_flow(.cycle { label: here, ... }) = view else { continue; }
         std.panic.assert_eq(here == label, cycles == 1usize);
         cycles += 1usize;
     }
     std.panic.assert_eq(cycles, 2usize);
-    let bare = program("fn run(b:bool) { while true { continue while b; break while not b; } }", code.ref).unwrap();
+    let bare =
+        program("fn run(b:bool) { while true { continue while b; break while not b; } }", code.ref)
+            .unwrap();
     let _ = guarded(bare.ref, RawOp.CONTINUE);
     let _ = guarded(bare.ref, RawOp.BREAK);
-    std.panic.assert(program("fn reject() { while true { break missing while true; } }", code.ref) matches error ElabErr.InvalidControlFlow);
     std
         .panic
         .assert(
-            program("fn reject() { while:outer true { let f = || { continue outer while true; }; } }", code.ref)
+            program("fn reject() { while true { break missing while true; } }", code.ref)
+                matches error ElabErr.InvalidControlFlow,
+        );
+    std
+        .panic
+        .assert(
+            program(
+                "fn reject() { while:outer true { let f = || { continue outer while true; }; } }",
+                code.ref,
+            )
                 matches error ElabErr.InvalidControlFlow,
         );
 }
 
 test compound_requirements_constrain_calls_and_type_applications {
     var code = 0u16;
-    let bad = program("fn choose(x:T)->T where T, requires T == u32 or T == f32 { x } fn run()->bool { choose(true) }", code.ref);
+    let bad =
+        program(
+            "fn choose(x:T)->T where T, requires T == u32 or T == f32 { x } fn run()->bool { "
+            "choose(true) }",
+            code.ref,
+        );
     std.panic.assert(bad matches error ElabErr.TypeMismatch);
-    let ok = program("fn choose(x:T)->T where T, requires T == bool or T == u32 { x } fn run()->u32 { choose(3u32) }", code.ref).unwrap();
+    let ok =
+        program(
+            "fn choose(x:T)->T where T, requires T == bool or T == u32 { x } fn run()->u32 { "
+            "choose(3u32) }",
+            code.ref,
+        )
+            .unwrap();
     std.panic.assert(contains(ok.ref, RawOp.FUNCTION_INSTANCE));
-    let nested = program("struct Box where T, requires T != bool and T != u32 { value:T, } fn run() { let n = Box<u32> {value:1}; }", code.ref);
+    let nested =
+        program(
+            "struct Box where T, requires T != bool and T != u32 { value:T, } fn run() { let n = "
+            "Box<u32> {value:1}; }",
+            code.ref,
+        );
     std.panic.assert(nested matches error ElabErr.TypeMismatch);
     let evidence =
         program(
-            "trait Mark {} fn id(x:T)->T where T :- Mark, requires T != bool { x } fn run(x:T)->T where T, requires T :- Mark and T != bool { id(x) }",
+            "trait Mark {} fn id(x:T)->T where T :- Mark, requires T != bool { x } fn run(x:T)->T "
+            "where T, requires T :- Mark and T != bool { id(x) }",
             code.ref,
         )
             .unwrap();
@@ -779,9 +1047,19 @@ test compound_requirements_constrain_calls_and_type_applications {
 test ordinary_type_parameters_participate_in_closed_call_checks {
     var code = 0u16;
     let ok =
-        program("pure comptime fn check_type(T:Type)->u32 where requires T == u32 { 7u32 } fn run()->u32 { check_type(u32) }", code.ref).unwrap();
+        program(
+            "pure comptime fn check_type(T:Type)->u32 where requires T == u32 { 7u32 } fn run()->u32 "
+            "{ check_type(u32) }",
+            code.ref,
+        )
+            .unwrap();
     std.panic.assert(contains(ok.ref, RawOp.COMPTIME_VALUE));
-    let bad = program("pure comptime fn check_type(T:Type)->u32 where requires T == u32 { 7u32 } fn run()->u32 { check_type(bool) }", code.ref);
+    let bad =
+        program(
+            "pure comptime fn check_type(T:Type)->u32 where requires T == u32 { 7u32 } fn run()->u32 "
+            "{ check_type(bool) }",
+            code.ref,
+        );
     std.panic.assert(bad matches error ElabErr.TypeMismatch);
 }
 
@@ -789,13 +1067,15 @@ test witness_dispatch_checks_the_declared_method_contract {
     var code = 0u16;
     let bad =
         program(
-            "struct X {} trait Read { fn read(self)->bool where requires Self != X; } impl Read for X { fn read(self)->bool { true } } fn run(x:X)->bool { x.read() }",
+            "struct X {} trait Read { fn read(self)->bool where requires Self != X; } impl Read for X "
+            "{ fn read(self)->bool { true } } fn run(x:X)->bool { x.read() }",
             code.ref,
         );
     std.panic.assert(bad matches error ElabErr.TypeMismatch);
     let ok =
         program(
-            "struct X {} trait Read { fn read(self)->bool where requires Self == X; } impl Read for X { fn read(self)->bool { true } } fn run(x:X)->bool { x.read() }",
+            "struct X {} trait Read { fn read(self)->bool where requires Self == X; } impl Read for X "
+            "{ fn read(self)->bool { true } } fn run(x:X)->bool { x.read() }",
             code.ref,
         )
             .unwrap();
@@ -806,13 +1086,18 @@ test caller_alternatives_are_proved_in_isolated_scopes {
     var code = 0u16;
     let ok =
         program(
-            "fn choose(x:T)->T where T, requires T == u32 or T == f32 { x } fn run(x:U)->U where U, requires U == f32 or U == u32 { choose(x) }",
+            "fn choose(x:T)->T where T, requires T == u32 or T == f32 { x } fn run(x:U)->U where U, "
+            "requires U == f32 or U == u32 { choose(x) }",
             code.ref,
         )
             .unwrap();
     std.panic.assert(contains(ok.ref, RawOp.FUNCTION_INSTANCE));
     let bad =
-        program("fn choose(x:T)->T where T, requires T == u32 { x } fn run(x:U)->U where U, requires U == u32 or U == f32 { choose(x) }", code.ref);
+        program(
+            "fn choose(x:T)->T where T, requires T == u32 { x } fn run(x:U)->U where U, requires U == "
+            "u32 or U == f32 { choose(x) }",
+            code.ref,
+        );
     std.panic.assert(bad matches error ElabErr.TypeMismatch);
 }
 
@@ -820,30 +1105,50 @@ test methods_check_receiver_binders_and_explicit_comptime_inputs {
     var code = 0u16;
     let valid =
         program(
-            "struct Box where T {} impl Box<T> where T { fn only(self)->bool where requires T == u32 { true } } fn run(x:Box<u32>)->bool { x.only() }",
+            "struct Box where T {} impl Box<T> where T { fn only(self)->bool where requires T == u32 "
+            "{ true } } fn run(x:Box<u32>)->bool { x.only() }",
             code.ref,
         )
             .unwrap();
     std.panic.assert(contains(valid.ref, RawOp.CALL_SIMPLE));
     let invalid =
         program(
-            "struct Box where T {} impl Box<T> where T { fn only(self)->bool where requires T == u32 { true } } fn run(x:Box<bool>)->bool { x.only() }",
+            "struct Box where T {} impl Box<T> where T { fn only(self)->bool where requires T == u32 "
+            "{ true } } fn run(x:Box<bool>)->bool { x.only() }",
             code.ref,
         );
     std.panic.assert(invalid matches error ElabErr.TypeMismatch);
-    let bad = program("fn choose(comptime T:Type)->u32 where requires T == u32 { 1u32 } fn run()->u32 { choose(bool) }", code.ref);
+    let bad =
+        program(
+            "fn choose(comptime T:Type)->u32 where requires T == u32 { 1u32 } fn run()->u32 { "
+            "choose(bool) }",
+            code.ref,
+        );
     std.panic.assert(bad matches error ElabErr.TypeMismatch);
 }
 
 test every_trait_in_a_positive_bound_is_required_and_assumed {
     var code = 0u16;
-    let ok = program("trait A {} trait B {} fn take(x:T)->T where T :- A + B { x } fn run(x:U)->U where U :- A + B { take(x) }", code.ref).unwrap();
+    let ok =
+        program(
+            "trait A {} trait B {} fn take(x:T)->T where T :- A + B { x } fn run(x:U)->U where U :- A "
+            "+ B { take(x) }",
+            code.ref,
+        )
+            .unwrap();
     std.panic.assert(contains(ok.ref, RawOp.FUNCTION_INSTANCE));
-    let bad = program("trait A {} trait B {} impl A for u32 {} fn take(x:T)->T where T :- A + B { x } fn run()->u32 { take(2u32) }", code.ref);
+    let bad =
+        program(
+            "trait A {} trait B {} impl A for u32 {} fn take(x:T)->T where T :- A + B { x } fn "
+            "run()->u32 { take(2u32) }",
+            code.ref,
+        );
     std.panic.assert(bad matches error ElabErr.TypeMismatch);
     let valid =
         program(
-            "trait A {} trait B {} impl A for u32 {} impl B for u32 {} struct Box where T {} impl Box<T> where T :- A + B { fn ready(self)->bool { true } } fn run(x:Box<u32>)->bool { x.ready() }",
+            "trait A {} trait B {} impl A for u32 {} impl B for u32 {} struct Box where T {} impl "
+            "Box<T> where T :- A + B { fn ready(self)->bool { true } } fn run(x:Box<u32>)->bool { "
+            "x.ready() }",
             code.ref,
         )
             .unwrap();
@@ -854,14 +1159,17 @@ test projected_pointer_writes_and_target_directed_reads {
     var code = 0u16;
     let b =
         program(
-            "struct Cell { count:u32, } fn run(p:*Cell) -> u32 { let first = p.count; first.* = 0u32; p.count.* += 2u32; p.*.count = 4u32; let n: u32 = p.count; n }",
+            "struct Cell { count:u32, } fn run(p:*Cell) -> u32 { let first = p.count; first.* = 0u32; "
+            "p.count.* += 2u32; p.*.count = 4u32; let n: u32 = p.count; n }",
             code.ref,
         )
             .unwrap();
     std.panic.assert(contains(b.ref, RawOp.PTR_FIELD));
     std.panic.assert(contains(b.ref, RawOp.WRITE_PTR));
     std.panic.assert(contains(b.ref, RawOp.READ_PTR));
-    let a = program("fn run() -> u32 { let x = { n: 3u32 }; let p = x.ref; p.n.* = 2u32; p.n }", code.ref).unwrap();
+    let a =
+        program("fn run() -> u32 { let x = { n: 3u32 }; let p = x.ref; p.n.* = 2u32; p.n }", code.ref)
+            .unwrap();
     std.panic.assert(contains(a.ref, RawOp.PTR_ANON_FIELD));
     let bad = program("struct Token { a:u32, } fn run(p:*Token) -> Token { p }", code.ref);
     std.panic.assert(bad matches error ElabErr.TypeMismatch);
@@ -873,7 +1181,9 @@ test projected_index_assignment_materializes_the_address_once {
     var code = 0u16;
     let b =
         program(
-            "pub const Array: pure comptime fn<T: Type, N: usize> -> Type = .Array'builtin; struct Pair { a:Array<u32, 2>, } fn at() -> usize { 1usize } fn run(p:*Pair) { p.*.a[at()] += 7u32; }",
+            "pub const Array: pure comptime fn<T: Type, N: usize> -> Type = .Array'builtin; struct "
+            "Pair { a:Array<u32, 2>, } fn at() -> usize { 1usize } fn run(p:*Pair) { p.*.a[at()] += "
+            "7u32; }",
             code.ref,
             .builtin_protocols = true,
         )
@@ -892,14 +1202,29 @@ test projected_index_assignment_materializes_the_address_once {
 
 test pointer_receiver_adaptation_reuses_the_original_place {
     var code = 0u16;
-    let direct = program("struct Cell { x:u32, } impl Cell { fn bump(*self) { self.x.* += 1; } } fn run(p:*Cell) { p.bump(); }", code.ref).unwrap();
+    let direct =
+        program(
+            "struct Cell { x:u32, } impl Cell { fn bump(*self) { self.x.* += 1; } } fn run(p:*Cell) { "
+            "p.bump(); }",
+            code.ref,
+        )
+            .unwrap();
     std.panic.assert(not contains(direct.ref, RawOp.ADDRESS_OF));
     std.panic.assert(not contains(direct.ref, RawOp.READ_PTR));
     let local =
-        program("struct Cell { x:u32, } impl Cell { fn bump(*self) { self.x.* += 1; } } fn run() { let v = Cell { x: 42 }; v.bump(); }", code.ref)
+        program(
+            "struct Cell { x:u32, } impl Cell { fn bump(*self) { self.x.* += 1; } } fn run() { let v "
+            "= Cell { x: 42 }; v.bump(); }",
+            code.ref,
+        )
             .unwrap();
     std.panic.assert(contains(local.ref, RawOp.ADDRESS_OF));
-    let by_value = program("struct Cell { x:u32, } impl Cell { fn take(self) -> u32 { self.x } } fn run(p:*Cell) -> u32 { p.take() }", code.ref);
+    let by_value =
+        program(
+            "struct Cell { x:u32, } impl Cell { fn take(self) -> u32 { self.x } } fn run(p:*Cell) -> "
+            "u32 { p.take() }",
+            code.ref,
+        );
     std.panic.assert(by_value matches error ElabErr.TypeMismatch);
 }
 
@@ -907,14 +1232,16 @@ test pointer_receiver_adaptation_checks_generic_and_trait_heads {
     var code = 0u16;
     let generic =
         program(
-            "struct Cell where T { x:T, } impl Cell<T> where T { fn peek(*self) -> T { self.x.* } } fn run(p:**Cell<u32>) -> u32 { p.peek() }",
+            "struct Cell where T { x:T, } impl Cell<T> where T { fn peek(*self) -> T { self.x.* } } "
+            "fn run(p:**Cell<u32>) -> u32 { p.peek() }",
             code.ref,
         )
             .unwrap();
     std.panic.assert(contains(generic.ref, RawOp.READ_PTR));
     let via_trait =
         program(
-            "struct Cell { x:u32, } trait Get { fn get(*self) -> u32; } impl Get for Cell { fn get(*self) -> u32 { self.x.* } } fn run(p:*Cell) -> u32 { p.get() }",
+            "struct Cell { x:u32, } trait Get { fn get(*self) -> u32; } impl Get for Cell { fn "
+            "get(*self) -> u32 { self.x.* } } fn run(p:*Cell) -> u32 { p.get() }",
             code.ref,
         )
             .unwrap();
@@ -926,7 +1253,8 @@ test method_binder_keeps_the_receiver_argument_distinct {
     var code = 0u16;
     let b =
         program(
-            "struct Wrap where T { x:T, } impl Wrap<X> where X { fn map(self, other:Y) -> Y where Y { other } } fn run(v:Wrap<bool>) -> u32 { v.map(42u32) }",
+            "struct Wrap where T { x:T, } impl Wrap<X> where X { fn map(self, other:Y) -> Y where Y { "
+            "other } } fn run(v:Wrap<bool>) -> u32 { v.map(42u32) }",
             code.ref,
         )
             .unwrap();
@@ -935,18 +1263,44 @@ test method_binder_keeps_the_receiver_argument_distinct {
 
 test inline_selectors_check_both_branches_and_freeze_only_the_chosen_residual {
     var code = 0u16;
-    let a = program("fn f() -> u32 { inline if 2u32 == 2u32 { 42u32 } else { 1u32 / 0u32 } }", code.ref).unwrap();
+    let a =
+        program("fn f() -> u32 { inline if 2u32 == 2u32 { 42u32 } else { 1u32 / 0u32 } }", code.ref)
+            .unwrap();
     std.panic.assert(not contains(a.ref, RawOp.IF));
     std.panic.assert(not contains(a.ref, RawOp.INT_DIV_TRUNC));
-    std.panic.assert(program("fn f() -> u32 { inline if true { 42u32 } else { false } }", code.ref) matches error ElabErr.TypeMismatch);
+    std
+        .panic
+        .assert(
+            program("fn f() -> u32 { inline if true { 42u32 } else { false } }", code.ref)
+                matches error ElabErr.TypeMismatch,
+        );
     let chosen =
-        program("comptime fn choose(flag: bool) -> u32 { inline if flag { 42u32 } else { 1u32 } } fn run() -> u32 { choose(true) }", code.ref)
+        program(
+            "comptime fn choose(flag: bool) -> u32 { inline if flag { 42u32 } else { 1u32 } } fn "
+            "run() -> u32 { choose(true) }",
+            code.ref,
+        )
             .unwrap();
     std.panic.assert(contains(chosen.ref, RawOp.COMPTIME_VALUE));
-    let b = program("fn f() -> u32 { inline when { false => 1u32, true => 42u32, 1u32 / 0u32 == 1u32 => 3u32, else => 4u32 } }", code.ref).unwrap();
+    let b =
+        program(
+            "fn f() -> u32 { inline when { false => 1u32, true => 42u32, 1u32 / 0u32 == 1u32 => 3u32, "
+            "else => 4u32 } }",
+            code.ref,
+        )
+            .unwrap();
     std.panic.assert(not contains(b.ref, RawOp.IF));
-    std.panic.assert(program("fn f(x: bool) -> u32 { inline if x { 0u32 } else { 1u32 } }", code.ref) matches error _);
-    std.panic.assert(program("fn f() -> u32 { inline if false { 42u32 } else { false } }", code.ref) matches error _);
+    std
+        .panic
+        .assert(
+            program("fn f(x: bool) -> u32 { inline if x { 0u32 } else { 1u32 } }", code.ref)
+                matches error _,
+        );
+    std
+        .panic
+        .assert(
+            program("fn f() -> u32 { inline if false { 42u32 } else { false } }", code.ref) matches error _,
+        );
 }
 
 test staged_block_runs_locals_and_arithmetic_before_freezing_the_residual {
@@ -961,14 +1315,25 @@ test staged_block_runs_locals_and_arithmetic_before_freezing_the_residual {
 
 test taking_a_type_does_not_retain_the_call_or_read_its_runtime_operand {
     var code = 0u16;
-    let body = program("fn side() -> u32 { 1u32 } fn run(x:u32) -> u32 { inline if side()'type == x'type { x } else { 1u32 } }", code.ref).unwrap();
+    let body =
+        program(
+            "fn side() -> u32 { 1u32 } fn run(x:u32) -> u32 { inline if side()'type == x'type { x } "
+            "else { 1u32 } }",
+            code.ref,
+        )
+            .unwrap();
     std.panic.assert(not contains(body.ref, RawOp.FUNCTION));
     std.panic.assert(not contains(body.ref, RawOp.IF));
 }
 
 test inline_for_guards_only_emit_selected_iterations_and_check_empty_bodies {
     var code = 0u16;
-    let body = program("fn run() -> u32 { var n = 0u32; inline for i if i != 1u32 in 0u32..=2u32 { n += i; } n }", code.ref).unwrap();
+    let body =
+        program(
+            "fn run() -> u32 { var n = 0u32; inline for i if i != 1u32 in 0u32..=2u32 { n += i; } n }",
+            code.ref,
+        )
+            .unwrap();
     var count = 0usize;
     for i in 0usize..body.ref.ops_slice().len() {
         if body.ref.ops_slice()[i].* == RawOp.INT_ADD {
@@ -978,28 +1343,47 @@ test inline_for_guards_only_emit_selected_iterations_and_check_empty_bodies {
     std.panic.assert_eq(count, 2usize);
     std.panic.assert(not contains(body.ref, RawOp.LOOP));
     std.panic.assert(not contains(body.ref, RawOp.IF));
-    std.panic.assert(program("fn f() { inline for i in 0u32..0u32 { let bad: bool = i; } }", code.ref) matches error ElabErr.TypeMismatch);
-    std.panic.assert(program("fn f(n:u32) { inline for i in 0u32..n { let _ = i; } }", code.ref) matches error _);
+    std
+        .panic
+        .assert(
+            program("fn f() { inline for i in 0u32..0u32 { let bad: bool = i; } }", code.ref)
+                matches error ElabErr.TypeMismatch,
+        );
+    std
+        .panic
+        .assert(
+            program("fn f(n:u32) { inline for i in 0u32..n { let _ = i; } }", code.ref) matches error _,
+        );
 }
 
 test inline_for_vm_uses_invocation_arguments_and_advances_after_continue {
     var code = 0u16;
     let body =
         program(
-            "comptime fn sum(end:u32) -> u32 { var n = 0u32; inline for i in 0u32..end { if i == 2u32 { continue; } n += i; } n } fn run() -> u32 { inline if sum(4u32) == 4u32 { 42u32 } else { 0u32 } }",
+            "comptime fn sum(end:u32) -> u32 { var n = 0u32; inline for i in 0u32..end { if i == 2u32 "
+            "{ continue; } n += i; } n } fn run() -> u32 { inline if sum(4u32) == 4u32 { 42u32 } else "
+            "{ 0u32 } }",
             code.ref,
         )
             .unwrap();
     std.panic.assert(not contains(body.ref, RawOp.LOOP));
     std.panic.assert(not contains(body.ref, RawOp.IF));
-    std.panic.assert_eq(literals.literal_index(body.ref, luna_body_ir.ExprId.new(0u32).unwrap()).unwrap(), 42u64);
+    std
+        .panic
+        .assert_eq(
+            literals.literal_index(body.ref, luna_body_ir.ExprId.new(0u32).unwrap()).unwrap(),
+            42u64,
+        );
 }
 
 test dual_trait_lookup_counts_the_actual_witness_once {
     var code = 0u16;
     let body =
         program(
-            "struct X {} pub trait Read { fn read(self) -> bool; } pub pure comptime trait ComptimeRead { pure comptime fn read(self) -> u32; } impl Read for X { fn read(self) -> bool { false } } comptime impl ComptimeRead for X { pure comptime fn read(self) -> u32 { 1u32 } } comptime fn run(x:X) -> u32 { x.read() }",
+            "struct X {} pub trait Read { fn read(self) -> bool; } pub pure comptime trait "
+            "ComptimeRead { pure comptime fn read(self) -> u32; } impl Read for X { fn read(self) -> "
+            "bool { false } } comptime impl ComptimeRead for X { pure comptime fn read(self) -> u32 { "
+            "1u32 } } comptime fn run(x:X) -> u32 { x.read() }",
             code.ref,
             .builtin_protocols = true,
         )
@@ -1009,15 +1393,22 @@ test dual_trait_lookup_counts_the_actual_witness_once {
     std.panic.assert(witness.phase == .comptime_phase);
     var observed = false;
     for i in 0usize..body.ref.expr_count() {
-        let view = luna_body_ir.BodyExprView<.body = body.ref> { id: luna_body_ir.ExprId.new(i.as(u32)).unwrap() }
-        let .call(.method { member: _, iface, subject: _, interface_arguments: _, method_arguments: _ }) = view else { continue; }
+        let view = luna_body_ir
+            .BodyExprView<.body = body.ref> { id: luna_body_ir.ExprId.new(i.as(u32)).unwrap() }
+        let .call(
+            .method { member: _, iface, subject: _, interface_arguments: _, method_arguments: _ },
+        ) = view else {
+            continue;
+        }
         std.panic.assert_eq(iface, witness.trait_decl);
         observed = true;
     }
     std.panic.assert(observed);
     let ambiguous =
         program(
-            "struct X {} trait A { fn read(self) -> u32; } trait B { fn read(self) -> u32; } impl A for X { fn read(self) -> u32 { 0u32 } } impl B for X { fn read(self) -> u32 { 1u32 } } fn run(x:X) -> u32 { x.read() }",
+            "struct X {} trait A { fn read(self) -> u32; } trait B { fn read(self) -> u32; } impl A "
+            "for X { fn read(self) -> u32 { 0u32 } } impl B for X { fn read(self) -> u32 { 1u32 } } "
+            "fn run(x:X) -> u32 { x.read() }",
             code.ref,
         );
     std.panic.assert(ambiguous matches error ElabErr.Ambiguous);
@@ -1026,7 +1417,8 @@ test dual_trait_lookup_counts_the_actual_witness_once {
 test trusted_runtime_uses_the_sysroot_range_without_builtin_prelude_identity {
     var code = 0u16;
     let source =
-        "pub const mark = { __flurry_intrinsic_enum: true } ^attrs.mark enum Scalar { ctpop, } fn count(x:u32) -> u32 { unsafe { Scalar.ctpop'intrinsic(x).as(u32) } }";
+        "pub const mark = { __flurry_intrinsic_enum: true } ^attrs.mark enum Scalar { ctpop, } fn "
+        "count(x:u32) -> u32 { unsafe { Scalar.ctpop'intrinsic(x).as(u32) } }";
     let checked = program(source, code.ref, .standard_runtime = true, .attrs_protocols = true).unwrap();
     std.panic.assert(contains(checked.ref, RawOp.INTRINSIC));
     std.panic.assert(program(source, code.ref, .attrs_protocols = true) matches error ElabErr.InvalidCall);

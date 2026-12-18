@@ -15,33 +15,50 @@ fn duplicates(p: *Project) -> String<> {
         let pkg = p.graph.packages[i];
         var many = false;
         var parents = Vec<String<>>.new();
+
         for j in 0usize..p.graph.packages.len() {
             let other = p.graph.packages[j];
             if j != i and other.name.as_str() == pkg.name.as_str() {
                 many = true;
             }
+
             for k in 0usize..other.dep_ids.len() {
                 continue while other.dep_ids[k].*.index() != i;
                 var text = label(p, j);
+
                 if other.dep_dev[k].* {
                     text.push_str(" [dev]");
                 }
+
                 parents.push(text);
             }
         }
+
         parents.as_slice().sort_unstable_by(|a, b| a.cmp_ref(b));
-        continue while not many and (parents.len() < 2usize or parents[0usize].as_str() == parents[parents.len() - 1usize].as_str());
+        continue while not many
+            and (parents.len() < 2usize
+                or parents[0usize].as_str() == parents[parents.len() - 1usize].as_str());
         if not out.is_empty() {
             out.push_str("\n");
         }
+
         let reason = if many { "multiple instances" } else { "shared dependency" }
-        std.fmt.format_into(out.ref, "{} ({}) ({}) (*)\n", label(p, i).as_str(), pkg.root_dir.as_str(), reason);
+        std
+            .fmt
+            .format_into(
+                out.ref,
+                "{} ({}) ({}) (*)\n",
+                label(p, i).as_str(),
+                pkg.root_dir.as_str(),
+                reason,
+            );
         for k in 0usize..parents.len() {
             let last = k + 1usize == parents.len();
             continue while not last and parents[k].as_str() == parents[k + 1usize].as_str();
             std.fmt.format_into(out.ref, "{}required by {}\n", connector(last), parents[k].as_str());
         }
     }
+
     if out.is_empty() {
         out.push_str("(no duplicate dependencies)\n");
     }
@@ -58,7 +75,9 @@ impl Display {
     fn node(*self, p: *Project, i: usize, dev: bool) -> bool {
         let visited = self.seen[i].*;
         self.seen[i].* = true;
-        std.fmt.format_into(self.text, "{} ({})", label(p, i).as_str(), p.graph.packages[i].root_dir.as_str());
+        std
+            .fmt
+            .format_into(self.text, "{} ({})", label(p, i).as_str(), p.graph.packages[i].root_dir.as_str());
         if dev {
             self.text.push_str(" [dev]");
         }

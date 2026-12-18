@@ -53,9 +53,14 @@ impl Changes {
 
 fn offset(id: TokenId, delta: u32) -> TokenId = TokenId.new(id.raw_u32() + delta).unwrap();
 
-fn builtin_kind(ast: *AstTree<map, file>, first: TokenId, last: TokenId) -> ?MacroCallKind where quote map: *SourceMap, quote file: FileId {
+fn builtin_kind(
+    ast: *AstTree<map, file>,
+    first: TokenId,
+    last: TokenId,
+) -> ?MacroCallKind where quote map: *SourceMap, quote file: FileId {
     return null while last.index() < first.index() + 3usize or ast.token_kind(first) != TokenKind.punct_at;
-    return null while ast.token_text(offset(first, 1u32)) != "builtin" or ast.token_kind(offset(first, 2u32)) != TokenKind.punct_dot;
+    return null while ast.token_text(offset(first, 1u32)) != "builtin"
+        or ast.token_kind(offset(first, 2u32)) != TokenKind.punct_dot;
     let name? = ast.token_text(offset(first, 3u32)) else { return null; }
     name match {
         "include_str" => MacroCallKind.builtin_include_str,
@@ -78,19 +83,27 @@ fn expand_file(
     var replacements = Vec<Replacement>.new();
     var output = String.new();
     var cursor = 0u64;
+
     for i in 0usize..ast.len() {
         let node = AstId.new(i.as(u32)).unwrap();
         let tag = ast.tag(node).unwrap();
         continue while tag != .item_macro_define and tag != .item_macro_call and tag != .expr_macro_call;
+
         let name? = ast.symbol(node) else { return error MacroErr.InvalidMacroArgument; }
         let first = ast.first_token(node).unwrap();
         var last = ast.last_token(node).unwrap();
-        if tag == AstTag.item_macro_call and ast.token_kind(last) == TokenKind.punct_semi and last.index() > first.index() {
+        if
+            tag == AstTag.item_macro_call
+                and ast.token_kind(last) == TokenKind.punct_semi
+                and last.index() > first.index()
+        {
             last = TokenId.new(last.raw_u32() - 1u32).unwrap();
         }
+
         let start = tokens.span(first).unwrap().start_offset();
         let end = tokens.span(last).unwrap().end_offset();
         let span = DiagSpan.new(file, start.as(u32), (end - start).as(u32));
+
         if tag == AstTag.item_macro_define {
             let _ = definitions.insert(name, span);
             context.push_str(source.slice(start, end).unwrap());
@@ -103,6 +116,7 @@ fn expand_file(
         var definition = "";
         var input = source.slice(start, end).unwrap();
         var kind = MacroCallKind.template_define;
+
         if ast.token_kind(first) == TokenKind.punct_dollar {
             let declared? = definitions.get(name) else { return error MacroErr.UnknownMacro; }
             return error MacroErr.UnknownMacro while declared.end() > span.start;
@@ -115,25 +129,55 @@ fn expand_file(
                 or ast.token_kind(last) != TokenKind.punct_rparen;
             input = ast.token_text(offset(first, 5u32)).unwrap();
         }
-        let call = MacroCallSite { kind: kind, name: name, span: span, in_item_position: tag == AstTag.item_macro_call }
+
+        let call = MacroCallSite {
+            kind: kind,
+            name: name,
+            span: span,
+            in_item_position: tag == AstTag.item_macro_call,
+        }
+
         let expanded = request_expansion(call)# {
             expand_macro(
                 request,
-            ) => expander.expand(request, input, .definition = definition, .context = context.as_str(), .caller_path = path, .depth = depth),
+            ) =>
+                expander
+                    .expand(
+                        request,
+                        input,
+                        .definition = definition,
+                        .context = context.as_str(),
+                        .caller_path = path,
+                        .depth = depth,
+                    ),
         }
+
         var replacement = expanded!;
         output.push_str(source.slice(cursor, start).unwrap());
-        let target = DiagSpan.new(file, output.len().as(u32), replacement.ref.expanded_source.len().as(u32), .expansion = replacement.expansion_id);
+        let target =
+            DiagSpan
+                .new(
+                    file,
+                    output.len().as(u32),
+                    replacement.ref.expanded_source.len().as(u32),
+                    .expansion = replacement.expansion_id,
+                );
         output.push_str(replacement.ref.expanded_source.as_str());
         replacements
             .push(
                 Replacement {
-                    record: ExpansionRecord { id: replacement.expansion_id, call: span, output: target, included_path: null },
+                    record: ExpansionRecord {
+                        id: replacement.expansion_id,
+                        call: span,
+                        output: target,
+                        included_path: null,
+                    },
                     path: replacement.tracked_files.pop(),
                 },
             );
         cursor = tokens.span(ast.last_token(node).unwrap()).unwrap().end_offset();
     }
+
     return null while replacements.is_empty();
     output.push_str(source.slice(cursor, source.len().as(u64)).unwrap());
     Changes { path: String.from_str(path), source: output, replacements: replacements }

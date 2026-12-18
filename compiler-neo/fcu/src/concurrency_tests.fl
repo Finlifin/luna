@@ -163,7 +163,15 @@ test opaque_body_early_cutoff {
                                     signature,
                                     |q, _k|
                                         do {
-                                            q.observe(Observation.new(.src_header_hash, 2u64, Digest128.hash_str("header")));
+                                            q
+                                                .observe(
+                                                    Observation
+                                                        .new(
+                                                            .src_header_hash,
+                                                            2u64,
+                                                            Digest128.hash_str("header"),
+                                                        ),
+                                                );
                                             UnitResult { handle: 18u32, digest: stable }
                                         },
                                 )!;
@@ -173,7 +181,15 @@ test opaque_body_early_cutoff {
                                     verify,
                                     |q, _k|
                                         do {
-                                            q.observe(Observation.new(.src_body_hash, 2u64, Digest128.hash_str("old body")));
+                                            q
+                                                .observe(
+                                                    Observation
+                                                        .new(
+                                                            .src_body_hash,
+                                                            2u64,
+                                                            Digest128.hash_str("old body"),
+                                                        ),
+                                                );
                                             UnitResult { handle: 23u32, digest: summary }
                                         },
                                 )!;
@@ -197,7 +213,12 @@ test opaque_body_early_cutoff {
                     },
             )
             .unwrap();
-    let changed = [changed_body[0usize].*, Observation.new(.decl_sig, 2u64, stable), Observation.new(.fn_summary, 2u64, summary)];
+    let changed =
+        [
+            changed_body[0usize].*,
+            Observation.new(.decl_sig, 2u64, stable),
+            Observation.new(.fn_summary, 2u64, summary),
+        ];
     std.panic.assert(fc.verify_or_invalidate(caller, changed.as_slice()));
     let reuse = pt.ensure_unit(caller, |_p, _u| value(0u32)).unwrap();
     std.panic.assert_eq(reuse, original);
@@ -361,31 +382,49 @@ impl Task for Rendezvous {
         let fc = self.target;
         let tid = worker.as(u8);
         let first = AnalUnit.of(.decl_sig, 1u32);
+
         if self.holder {
             let guard = InFlightGuard<fc>.begin(first, tid)! {
                 _ => std.panic.panic("holder claim"),
             }
+
             let _ = self.gate.wait();
             var inputs = Vec<Observation>.new();
             inputs.push(Observation.new(.src_body_hash, 0u64, Digest128.ZERO));
-            fc.schedule_root(tid, ReadyRoot { unit: key(0u32), inputs: inputs, compute: leaf_job }).unwrap();
+            fc
+                .schedule_root(tid, ReadyRoot { unit: key(0u32), inputs: inputs, compute: leaf_job })
+                .unwrap();
             var complete = false;
+
             for _ in 0usize..200000usize {
                 if fc.units.status(key(0u32)) == .done {
                     complete = true;
                     break;
                 }
+
                 std.sync.thread.yield_now();
             }
             let _ = guard.publish_done(7u32);
             std.panic.assert(complete);
+
             return Control.proceed;
         }
         let _ = self.gate.wait();
         var pt = PerThread<fc>.new(tid);
-        let result = pt.ensure_unit(key(9u32), |worker_pt, _unit| do { worker_pt.ensure_unit(first, |_p, _u| value(99u32)) }).unwrap();
+        let result =
+            pt
+                .ensure_unit(
+                    key(9u32),
+                    |worker_pt, _unit| do { worker_pt.ensure_unit(first, |_p, _u| value(99u32)) },
+                )
+                .unwrap();
         std.panic.assert_eq(result.handle, 7u32);
-        std.panic.assert_eq(pt.ensure_unit(key(0u32), |_p, _u| value(99u32)).unwrap(), value(luna_pool.TermId.TY_U32.raw_u32()));
+        std
+            .panic
+            .assert_eq(
+                pt.ensure_unit(key(0u32), |_p, _u| value(99u32)).unwrap(),
+                value(luna_pool.TermId.TY_U32.raw_u32()),
+            );
         Control.proceed
     }
 }
@@ -393,7 +432,17 @@ impl Task for Rendezvous {
 test parked_worker_steals_without_leaking_observations {
     var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
     let id = fc.ref.decls.add();
-    std.panic.assert(fc.ref.decls.set_signature(id, luna_pool.TypeId.from_term(fc.ref.pool, luna_pool.TermId.TY_U32).unwrap()));
+    std
+        .panic
+        .assert(
+            fc
+                .ref
+                .decls
+                .set_signature(
+                    id,
+                    luna_pool.TypeId.from_term(fc.ref.pool, luna_pool.TermId.TY_U32).unwrap(),
+                ),
+        );
     let gate = Barrier.new(2usize);
     var threads = ThreadPool<Rendezvous>.new(2usize)! {
         _ => std.panic.panic("worker startup"),
@@ -414,8 +463,14 @@ test serial_root_drain_rejects_non_roots_and_reuses_completed_slots {
     var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
     let decl = fc.ref.decls.add();
     let mut_ty = luna_pool.TermId.TY_U8;
-    std.panic.assert(fc.ref.decls.set_signature(decl, luna_pool.TypeId.from_term(fc.ref.pool, mut_ty).unwrap()));
-    let header = ReadyRoot { unit: AnalUnit.of(.decl_sig, 0u32), inputs: Vec<Observation>.new(), compute: leaf_job }
+    std
+        .panic
+        .assert(fc.ref.decls.set_signature(decl, luna_pool.TypeId.from_term(fc.ref.pool, mut_ty).unwrap()));
+    let header = ReadyRoot {
+        unit: AnalUnit.of(.decl_sig, 0u32),
+        inputs: Vec<Observation>.new(),
+        compute: leaf_job,
+    }
     std.panic.assert(fc.schedule_root(0u8, header) matches error QueryErr.InvalidUnit);
     var pt = PerThread<fc.ref>.new(0u8);
     for _ in 0usize..2usize {
@@ -423,7 +478,17 @@ test serial_root_drain_rejects_non_roots_and_reuses_completed_slots {
         fc.schedule_root(0u8, job).unwrap();
     }
     std.panic.assert(pt.run_ready());
-    std.panic.assert(fc.ref.decls.set_signature(decl, luna_pool.TypeId.from_term(fc.ref.pool, luna_pool.TermId.TY_U64).unwrap()));
+    std
+        .panic
+        .assert(
+            fc
+                .ref
+                .decls
+                .set_signature(
+                    decl,
+                    luna_pool.TypeId.from_term(fc.ref.pool, luna_pool.TermId.TY_U64).unwrap(),
+                ),
+        );
     std.panic.assert(pt.run_ready());
     std.panic.assert(not pt.run_ready());
     std.panic.assert_eq(pt.ensure_unit(key(0u32), |_p, _u| value(99u32)).unwrap(), value(mut_ty.raw_u32()));

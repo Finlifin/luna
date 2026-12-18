@@ -19,32 +19,60 @@ impl:aggregate Vm {
         if op == 55u8 {
             let found = self.named(self.get(f, i.x)!, i.y)!;
             let field? = found else { return error ComptimeErr.IndexOutOfBounds; }
+
             return self.unpack(field, i.ty);
         }
         if op == 159u8 or op == 160u8 {
             return error ComptimeErr.InvalidBody while tail.len() != 1usize;
+
             var field = tail[0usize].*;
             if op == 159u8 {
                 field = self.bit_operand(f, field)!.as(u32);
             }
+
             let path = [field];
             let rhs = self.get(f, i.y)!;
-            self.slots.write_path(self.arena, self.pool.*, f.base + i.x.as(usize), path.as_slice(), rhs, self.budget.max_ref_path_depth.*)!;
+            self
+                .slots
+                .write_path(
+                    self.arena,
+                    self.pool.*,
+                    f.base + i.x.as(usize),
+                    path.as_slice(),
+                    rhs,
+                    self.budget.max_ref_path_depth.*,
+                )!;
             return ComptimeVal.UNIT;
         }
+
         if op == 31u8 {
             let rhs = self.get(f, i.x)!;
-            self.slots.write_path(self.arena, self.pool.*, f.base + i.y.as(usize), tail, rhs, self.budget.max_ref_path_depth.*)!;
+            self
+                .slots
+                .write_path(
+                    self.arena,
+                    self.pool.*,
+                    f.base + i.y.as(usize),
+                    tail,
+                    rhs,
+                    self.budget.max_ref_path_depth.*,
+                )!;
             return ComptimeVal.UNIT;
         }
+
         if op == 53u8 or op == 54u8 or op == 127u8 or op == 158u8 {
             let v = self.object(self.get(f, i.x)!)!;
             var index = i.y.as(usize);
+
             if op == 127u8 or op == 158u8 {
-                let num? = self.arena.int_value(self.get(f, i.y)!) else { return error ComptimeErr.InvalidValue; }
+                let num? = self.arena.int_value(self.get(f, i.y)!) else {
+                    return error ComptimeErr.InvalidValue;
+                }
+
                 return error ComptimeErr.IndexOutOfBounds while num < 0i128 or num > usize.MAX.as(i128);
                 index = num.as(usize);
             }
+
             return self.unpack(self.arena.field(v, index)!, i.ty);
         }
         if op == 128u8 or op == 129u8 {
@@ -52,23 +80,28 @@ impl:aggregate Vm {
             let right = self.get(f, i.y)!;
             let l = self.arena.row(left)!;
             var values = Vec<ComptimeVal>.new();
+
             for j in 0usize..l.count {
                 values.push(self.arena.field(left, j)!);
             }
+
             if op == 129u8 {
                 values.push(right);
             } else {
                 let other = self.object(right)!;
                 let r = self.arena.row(other)!;
+
                 for j in 0usize..r.count {
                     values.push(self.arena.field(other, j)!);
                 }
             }
+
             return self.arena.aggregate(l.kind, i.ty, u32.MAX, values.as_slice());
         }
         if op == 18u8 {
             let value = self.get(f, i.x)!;
             let fields = [value];
+
             return self.arena.aggregate(ArenaObjKind.OPTIONAL, i.ty, u32.MAX, fields.as_slice());
         }
         let kind = op match {
@@ -78,6 +111,7 @@ impl:aggregate Vm {
             51u8 or 52u8 => ArenaObjKind.ENUM,
             _ => return error ComptimeErr.UnsupportedOp,
         }
+
         let values = self.arguments(f, tail)!;
         let variant = if kind == ArenaObjKind.ENUM { i.y } else { u32.MAX }
         self.arena.aggregate(kind, i.ty, variant, values.as_slice())
@@ -93,7 +127,16 @@ impl:construction Vm {
         return error ComptimeErr.InvalidValue while row.kind != ArenaObjKind.LIST
             and row.kind != ArenaObjKind.TUPLE
             and row.kind != ArenaObjKind.STRUCT;
-        let result = self.arena.allocate(if is_enum { ArenaObjKind.ENUM } else { ArenaObjKind.STRUCT }, i.ty, tag, row.count, 0usize)!;
+        let result =
+            self
+                .arena
+                .allocate(
+                    if is_enum { ArenaObjKind.ENUM } else { ArenaObjKind.STRUCT },
+                    i.ty,
+                    tag,
+                    row.count,
+                    0usize,
+                )!;
         for j in 0usize..row.count {
             let value = self.arena.field(fields, j)!;
             self.arena.replace(result, j, value)!;
@@ -139,24 +182,31 @@ impl:construction Vm {
         return error ComptimeErr.InvalidValue while row.kind != ArenaObjKind.BIT_VEC;
         let width = row.aux.as(usize);
         let pool = self.pool.*;
+
         if pool.integer_shape(target) is shape? do {
             return error ComptimeErr.InvalidValue while width != shape.width.as(usize);
             let bits = self.fixed_integer(source, width)!;
+
             return self.fixed_result(bits.ref, target, shape.signed);
         }
         if pool.tag_of(target) == luna_pool.RawTermTag.PRIMITIVE_BITVEC {
             return error ComptimeErr.InvalidValue while width != pool.data_of(target).as(usize);
+
             return source;
         }
         let n = self.big(source)!;
         let lo = n.magnitude_word(0usize);
         when {
             target == TermId.TY_BOOL and width == 1usize => ComptimeVal.from_bool(lo != 0u32),
-            target == TermId.TY_CHAR and width == 32usize => ComptimeVal.from_char(lo).ok_or(ComptimeErr.InvalidValue),
+            target == TermId.TY_CHAR
+                and width == 32usize => ComptimeVal.from_char(lo).ok_or(ComptimeErr.InvalidValue),
             target == TermId.TY_F64 and width == 64usize => self.arena.float64(wide.low(n.ref)),
-            target == TermId.TY_F32 and width == 32usize => ComptimeVal.from_narrow(6u8, lo).ok_or(ComptimeErr.InvalidValue),
-            target == TermId.TY_F16 and width == 16usize => ComptimeVal.from_narrow(7u8, lo).ok_or(ComptimeErr.InvalidValue),
-            target == TermId.TY_BF16 and width == 16usize => ComptimeVal.from_narrow(8u8, lo).ok_or(ComptimeErr.InvalidValue),
+            target == TermId.TY_F32
+                and width == 32usize => ComptimeVal.from_narrow(6u8, lo).ok_or(ComptimeErr.InvalidValue),
+            target == TermId.TY_F16
+                and width == 16usize => ComptimeVal.from_narrow(7u8, lo).ok_or(ComptimeErr.InvalidValue),
+            target == TermId.TY_BF16
+                and width == 16usize => ComptimeVal.from_narrow(8u8, lo).ok_or(ComptimeErr.InvalidValue),
             else => error ComptimeErr.InvalidValue,
         }
     }
@@ -166,21 +216,27 @@ impl:construction Vm {
         let from = TermId.from_raw(i.y).ok_or(ComptimeErr.InvalidBody)!;
         let pool = self.pool.*;
         return v while i.ty == from;
-        return error ComptimeErr.PhaseMismatch while pool.tag_of(i.ty) != luna_pool.RawTermTag.PRIMITIVE_BITVEC;
+        return error ComptimeErr.PhaseMismatch while pool.tag_of(i.ty)
+            != luna_pool.RawTermTag.PRIMITIVE_BITVEC;
         let width = pool.data_of(i.ty).as(usize);
+
         if pool.integer_shape(from) is shape? do {
             return error ComptimeErr.InvalidValue while width != shape.width.as(usize);
             let n = self.big(v)!;
+
             return self.bits(n.ref, i.ty, width);
         }
         let raw = when {
-            from == TermId.TY_BOOL and width == 1usize => v.as_bool().ok_or(ComptimeErr.InvalidValue)!.select(1u64, 0u64),
-            from == TermId.TY_CHAR and width == 32usize => v.as_char().ok_or(ComptimeErr.InvalidValue)!.as(u64),
+            from == TermId.TY_BOOL
+                and width == 1usize => v.as_bool().ok_or(ComptimeErr.InvalidValue)!.select(1u64, 0u64),
+            from == TermId.TY_CHAR
+                and width == 32usize => v.as_char().ok_or(ComptimeErr.InvalidValue)!.as(u64),
             from == TermId.TY_F64 and width == 64usize => self.float_bits(v)!,
             from == TermId.TY_F32 and width == 32usize => v.raw32().as(u64),
             (from == TermId.TY_F16 or from == TermId.TY_BF16) and width == 16usize => v.raw32().as(u64),
             else => return error ComptimeErr.InvalidValue,
         }
+
         let n = num_big.BigInt<>.from_u64(raw)! {
             _ => return error ComptimeErr.AllocationFailed,
         }

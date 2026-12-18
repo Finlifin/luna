@@ -55,23 +55,39 @@ fn pieces(source: str, check_items: bool) -> !MacroErr Vec<Piece> {
     var stream = scan<sources.ref, file>(strings.ref, errors.ref)! {
         _ => return error MacroErr.InvalidMacroArgument,
     }
+
     return error MacroErr.InvalidMacroArgument while errors;
     var stack = Vec<TokenKind>.new();
     var result = Vec<Piece>.new();
+
     for i in 0usize..stream.len() {
         let id = TokenId.new(i.as(u32)).unwrap();
         let kind = stream.kind(id).unwrap();
         break while kind == .eof;
+
         let span = stream.span(id).unwrap();
-        result.push(Piece { kind: kind, start: span.start_offset(), end: span.end_offset(), depth: stack.len() });
+        result
+            .push(
+                Piece {
+                    kind: kind,
+                    start: span.start_offset(),
+                    end: span.end_offset(),
+                    depth: stack.len(),
+                },
+            );
         delimiter(stack.ref, kind)!;
     }
+
     return error MacroErr.UnbalancedDelimiters while not stack.is_empty();
     if check_items {
         let parsed = parse(stream.ref, strings.ref, errors.ref);
-        return error MacroErr.InvalidItemExpansion while errors or (not result.is_empty() and parsed.top_levels().is_empty());
+        return error MacroErr.InvalidItemExpansion while errors
+            or (not result.is_empty() and parsed.top_levels().is_empty());
         for i in 0usize..parsed.top_levels().len() {
-            let view = AstNodeView<sources.ref, file, .tree = parsed.ref> { id: parsed.top_levels()[i].node.* }
+            let view = AstNodeView<
+                sources.ref,
+                file,
+                .tree = parsed.ref> { id: parsed.top_levels()[i].node.* }
             let .item(_) = view else { return error MacroErr.InvalidItemExpansion; }
         }
     }
@@ -118,33 +134,43 @@ impl Pattern {
         var names = Vec<Piece>.new();
         var repeated = false;
         var pos = 3usize;
+
         if named {
             while pos < tokens.len() and tokens[pos].kind.* != .punct_rparen {
                 let name = tokens[pos].*;
                 return error MacroErr.InvalidMacroArgument while name.kind != .ident;
+
                 for j in 0usize..names.len() {
-                    return error MacroErr.InvalidMacroArgument while name.text(source) == names[j].*.text(source);
+                    return error MacroErr.InvalidMacroArgument while name.text(source)
+                        == names[j].*.text(source);
                 }
+
                 names.push(name);
                 pos += 1usize;
                 if pos < tokens.len() and tokens[pos].kind.* == .punct_comma {
                     pos += 1usize;
                 }
             }
+
             arity = names.len();
             pos += 1usize;
         } else {
             arity = tokens[2usize].*.index(source)!;
+
             if tokens[pos].kind.* == .punct_dot {
-                return error MacroErr.InvalidMacroArgument while arity == 0usize or pos + 3usize >= tokens.len();
+                return error MacroErr.InvalidMacroArgument while arity == 0usize
+                    or pos + 3usize >= tokens.len();
                 return error MacroErr.InvalidMacroArgument while tokens[pos + 1usize].kind.* != .punct_dot
                     or tokens[pos + 2usize].kind.* != .punct_dot;
                 repeated = true;
                 pos += 3usize;
             }
         }
-        return error MacroErr.InvalidMacroArgument while pos + 1usize >= tokens.len() or tokens[pos].kind.* != .punct_lbrace;
-        return error MacroErr.UnbalancedDelimiters while tokens[tokens.len() - 1usize].kind.* != .punct_rbrace;
+
+        return error MacroErr.InvalidMacroArgument while pos + 1usize >= tokens.len()
+            or tokens[pos].kind.* != .punct_lbrace;
+        return error MacroErr.UnbalancedDelimiters while tokens[tokens.len() - 1usize].kind.*
+            != .punct_rbrace;
         for i in pos + 1usize..tokens.len() {
             return error MacroErr.UnbalancedDelimiters while tokens[i].depth.* == 0usize;
         }
@@ -172,28 +198,35 @@ impl Pattern {
         var refs = Vec<Reference>.new();
         var repeated = false;
         var i = self.body.* + 1usize;
+
         while i < last {
             let piece = def[i].*;
             i += 1usize;
             continue while piece.kind != .punct_dollar;
+
             let key = def[i].*;
             if (self.parameter(definition, key)!) is index? do {
                 refs.push(Reference { start: piece.start, end: key.end, index: index });
                 i += 1usize;
                 continue;
             }
+
             if repeated {
                 repeated = false;
                 continue;
             }
+
             return error MacroErr.InvalidMacroArgument while key.kind != .ident;
             if context.is_empty() {
-                return error MacroErr.InvalidMacroArgument while i + 1usize >= last or def[i + 1usize].kind.* != .punct_lparen;
+                return error MacroErr.InvalidMacroArgument while i + 1usize >= last
+                    or def[i + 1usize].kind.* != .punct_lparen;
                 continue;
             }
+
             if scope.is_empty() {
                 scope = pieces(context, false)!;
             }
+
             repeated = nested_repeats(context, scope.as_slice(), key.text(definition))!;
         }
         return error MacroErr.InvalidMacroArgument while repeated;
@@ -208,10 +241,12 @@ impl Pattern {
                 or input[2usize].kind.* != .punct_lparen
                 or input[n - 1usize].kind.* != .punct_rparen;
             var start = 3usize;
+
             for i in 3usize..n {
                 let token = input[i].*;
                 return error MacroErr.UnbalancedDelimiters while token.depth == 0usize;
                 continue while i + 1usize != n and (token.kind != .punct_comma or token.depth != 1usize);
+
                 if i > start {
                     var arg = input[start].*;
                     arg.end = input[i - 1usize].end.*;
@@ -219,18 +254,23 @@ impl Pattern {
                 } else if i + 1usize != n {
                     return error MacroErr.InvalidMacroArgument;
                 }
+
                 start = i + 1usize;
             }
         } else {
             var end = n;
+
             if self.repeated.* {
-                return error MacroErr.InvalidMacroArgument while n < 3usize or input[n - 1usize].kind.* != .punct_dollar;
+                return error MacroErr.InvalidMacroArgument while n < 3usize
+                    or input[n - 1usize].kind.* != .punct_dollar;
                 end -= 1usize;
             }
+
             for i in 2usize..end {
                 args.push(input[i].*);
             }
         }
+
         if self.repeated.* {
             return error MacroErr.InvalidMacroArgument while args.len() % self.count.* != 0usize;
         } else {
@@ -244,17 +284,21 @@ fn substitute(definition: str, input: str, item: bool, context: str) -> !MacroEr
     let def = pieces(definition, false)!;
     let pattern = Pattern.parse_header(definition, def.as_slice())!;
     let tokens = pieces(input, false)!;
-    return error MacroErr.InvalidMacroArgument while tokens.len() < 2usize or tokens[0usize].kind.* != .punct_dollar;
+    return error MacroErr.InvalidMacroArgument while tokens.len() < 2usize
+        or tokens[0usize].kind.* != .punct_dollar;
     return error MacroErr.UnknownMacro while def[1usize].*.text(definition) != tokens[1usize].*.text(input);
+
     let args = pattern.capture(tokens.as_slice())!;
     let groups = if pattern.repeated { args.len() / pattern.count } else { 1usize }
     let last = def.len() - 1usize;
     let refs = pattern.references(definition, def.as_slice(), context)!;
     var output = String.new();
+
     for group in 0usize..groups {
         if group > 0usize {
             output.push_char('\n');
         }
+
         var cursor = def[pattern.body].end.*;
         for i in 0usize..refs.len() {
             let slot = refs[i].*;
@@ -262,12 +306,14 @@ fn substitute(definition: str, input: str, item: bool, context: str) -> !MacroEr
             output.push_str(args[group * pattern.count + slot.index].*.text(input));
             cursor = slot.end;
         }
+
         output.push_str(definition.slice(cursor, def[last].start.*).unwrap());
     }
     if item and not context.is_empty() and output.contains("\$") {
         let _ = pieces(output.as_str(), false)!;
         var scoped = String.from_str(context);
         scoped.push_str(output.as_str());
+
         let _ = pieces(scoped.as_str(), true)!;
     } else {
         let _ = pieces(output.as_str(), item)!;

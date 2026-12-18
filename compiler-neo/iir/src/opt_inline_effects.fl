@@ -35,41 +35,56 @@ where
                     -- The proof supplies the unique remaining expression:
                     -- either the nullary arm or its single transferred value.
                     let target? = only_handler(unit, h) else { continue; }
-                    continue while unit.ty_of(target) != unit.ty_of(id) or unit.env_of(id) != unit.env_of(target);
+                    continue while unit.ty_of(target) != unit.ty_of(id)
+                        or unit.env_of(id) != unit.env_of(target);
                     let arm = IirInstView<.unit = unit, .A = A, .allocator = alloc> { id: target }
-                    continue while not (arm matches .local(_) or .field(_) or .anon_field(_) or .lit_term(_) or .static_addr(_) or .fn_ref(_));
+                    continue while not (arm
+                        matches .local(_)
+                        or .field(_)
+                        or .anon_field(_)
+                        or .lit_term(_)
+                        or .static_addr(_)
+                        or .fn_ref(_));
                     let inputs = [target];
                     let meta = [1u32];
                     let packet = unit.try_encode(inputs.as_slice(), meta.as_slice())! {
                         _ => continue,
                     }
+
                     unit.rewrite(id, RawIirOp.BLOCK, packet);
                 }
                 changed += 1usize;
             },
+
             .call_indirect(call) => {
                 let callee = IirInstView<.unit = unit, .A = A, .allocator = alloc> { id: call.callee }
                 let .fn_ref(decl) = callee else { continue; }
                 var args = Vec<IirInstId>.new();
                 var aux = Vec<u32>.new();
+
                 for j in 0usize..call.arguments.len() {
                     args.push(unit.input(call.arguments, j).unwrap());
                 }
+
                 aux.push(decl.raw_u32());
                 for j in call.bindings.start_usize()..call.bindings.end_usize() {
                     aux.push(unit.extra.get(j).unwrap());
                 }
+
                 let packet = unit.try_encode(args.as_slice(), aux.as_slice())! {
                     _ => continue,
                 }
+
                 if unit.callee_for(call.callee) is target? do {
                     unit.try_bind_callee(id, target)! {
                         _ => continue,
                     }
                 }
+
                 unit.rewrite(id, RawIirOp.CALL_DIRECT, packet);
                 changed += 1usize;
             },
+
             _ => {},
         }
     }

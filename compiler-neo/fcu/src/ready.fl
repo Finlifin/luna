@@ -83,7 +83,12 @@ impl:stealing PerThread<fcu> where quote fcu: *Fcu {
     -- without recording the root as a dependency of its host.
     pub fn run_ready(*self) -> bool
     where
-        outcomes modify(self) and read(.heap, .external) and write(.heap, .external) and kill(self.scratch(), .heap, .external) and system(),
+        outcomes
+            modify(self)
+                and read(.heap, .external)
+                and write(.heap, .external)
+                and kill(self.scratch(), .heap, .external)
+                and system(),
     {
         return false while self.tid.* >= 128u8;
         let job? = fcu.scheduler.take(self.tid.*) else { return false; }

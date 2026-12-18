@@ -134,34 +134,42 @@ impl:literal_scan Cursor {
         if self.operand.* and self.previous.* != TokenKind.punct_rbrace {
             return .punct_quote;
         }
+
         if self.eat('\\') {
             self.escaped()!;
             return .lit_char while self.eat('\'');
+
             return self.bad_character();
         }
         if not self.line_end() and self.here() != '\'' and self.following() == '\'' {
             self.advance();
             self.advance();
+
             return .lit_char;
         }
         return .punct_quote while self.operand.*;
         return error LexicalErr.EmptyChar while self.eat('\'');
+
         while not self.line_end() and self.at_space() {
             self.advance();
         }
+
         if self.eat('{') {
             return error LexicalErr.DeprecatedMacro;
         }
+
         if self.starts_identifier() {
             self.identifier();
             while not self.line_end() and self.at_space() {
                 self.advance();
             }
+
             return error LexicalErr.InvalidChar while self.eat('\'');
             return self.bad_character() while self.requires_character();
         } else {
             return self.bad_character() while not (self.here() matches '('? or '['? or '<'? or null);
         }
+
         self.pos.* = start + 1usize;
         .punct_quote
     }
@@ -203,7 +211,9 @@ where
 }
 
 -- Decode exactly one lit_str_plain token including its two quotes.
-pub fn decode_string_literal(text: str) -> !DecideAllocErr(allocator) !LiteralErr String<.A = A, .allocator = allocator>
+pub fn decode_string_literal(
+    text: str,
+) -> !DecideAllocErr(allocator) !LiteralErr String<.A = A, .allocator = allocator>
 where
     .A: Type = DefaultAllocator,
     requires A :- Allocator,

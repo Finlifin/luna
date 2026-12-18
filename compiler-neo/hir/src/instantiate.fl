@@ -62,7 +62,14 @@ impl Expansion {
         id
     }
 
-    fn member(*self, original: HirOwnerRecord, key: DeclId, parent: ?DeclId, body: ?HirNodeId, children: Slice<HirNodeId>) -> !DeriveErr HirNodeId {
+    fn member(
+        *self,
+        original: HirOwnerRecord,
+        key: DeclId,
+        parent: ?DeclId,
+        body: ?HirNodeId,
+        children: Slice<HirNodeId>,
+    ) -> !DeriveErr HirNodeId {
         var owner = original;
         owner.item_id = HirItemId.new(self.out.owner_count().as(u32)).ok_or(DeriveErr.LimitExceeded)!;
         owner.decl_id = key;
@@ -73,6 +80,7 @@ impl Expansion {
         owner.configs = self.edges(children, .only = .configuration);
         owner.header_hash = combine(self.seed.*, original.header_hash, owner.item_id.raw_u32());
         owner.body_hash = combine(self.seed.*, original.body_hash, owner.item_id.raw_u32());
+
         let range = self.edges(children);
         let id =
             self
@@ -93,55 +101,87 @@ impl Expansion {
     }
 
     fn operand(*self, range: ExtraSlice, i: usize) -> !DeriveErr HirExprId {
-        let .expr(e)? = self.out.element(self.out.edge(range, i).ok_or(DeriveErr.InvalidTemplate)!) else { return error DeriveErr.InvalidTemplate; }
+        let .expr(e)? = self.out.element(self.out.edge(range, i).ok_or(DeriveErr.InvalidTemplate)!) else {
+            return error DeriveErr.InvalidTemplate;
+        }
         e
     }
 
-    fn copy_node(*self, src: *FileHir<>, id: HirNodeId, parent: DeclId, depth: u32) -> !DeriveErr HirNodeId {
+    fn copy_node(
+        *self,
+        src: *FileHir<>,
+        id: HirNodeId,
+        parent: DeclId,
+        depth: u32,
+    ) -> !DeriveErr HirNodeId {
         return error DeriveErr.LimitExceeded while depth >= 256u32;
         var node = src.node(id).ok_or(DeriveErr.InvalidTemplate)!;
         var children = Vec<HirNodeId>.new();
         var key = parent;
         var body: ?HirNodeId = null;
         var owner: ?HirOwnerRecord = null;
+
         if node.element is .item(i) do {
             key = self.fresh()!;
             owner = src.owner(i);
         }
+
         for i in 0usize..node.children.len_usize() {
             let child = src.child(id, i).unwrap();
             let mapped = self.copy_node(src, child, key, depth + 1u32)!;
+
             if owner is original? do {
                 if original.body == child {
                     body = mapped;
                 }
             }
+
             children.push(mapped);
         }
         if owner is original? do {
             return self.member(original, key, parent, body, children.as_slice());
         }
+
         let range = self.edges(children.as_slice());
         node.children = range;
         node.span = self.span.*;
+
         let encoded = (range.len'bitvec ++ range.start'bitvec).as(u64);
         node.element match {
             .expr(e) => {
                 let tag = src.expr_tag(e).unwrap();
                 var bits = encoded;
+
                 if node.view is view? do {
                     let operand = self.operand(range, 0usize)!;
                     var output: ?HirExprId = null;
+
                     if view.output.is_some() {
                         output = self.operand(range, range.len_usize() - 1usize)!;
                     }
-                    node.view = HirTakeView { kind: view.kind, operand: operand, called: view.called, output: output }
+
+                    node.view = HirTakeView {
+                        kind: view.kind,
+                        operand: operand,
+                        called: view.called,
+                        output: output,
+                    }
+
                     bits = (operand.raw_u32()'bitvec ++ view.kind.code().as(u32)'bitvec).as(u64);
                 } else {
-                    if tag matches .path or .resolved_def or .resolved_module or .resolved_param or .resolved_clause_param or .resolved_local {
+                    if
+                        tag
+                            matches .path
+                            or .resolved_def
+                            or .resolved_module
+                            or .resolved_param
+                            or .resolved_clause_param
+                            or .resolved_local
+                    {
                         bits = src.expr_raw_data(e).unwrap();
                     }
                 }
+
                 node.element = .expr(self.out.push_expr(tag, bits, node.span));
             },
             .pattern(p) => {
@@ -150,6 +190,7 @@ impl Expansion {
                 self.out.pat_spans.push(node.span);
                 node.element = .pattern(slot);
             },
+
             .clause(_) => {},
             _ => return error DeriveErr.InvalidTemplate,
         }
@@ -168,11 +209,17 @@ pub struct Derivation {
 derive Clone, Copy for Derivation;
 
 impl Derivation {
-    pub fn instantiate(self, site: *FileHir<>, strategy_source: *FileHir<>, start: u32) -> !DeriveErr FileHir<> {
+    pub fn instantiate(
+        self,
+        site: *FileHir<>,
+        strategy_source: *FileHir<>,
+        start: u32,
+    ) -> !DeriveErr FileHir<> {
         let origin = site.diag_span(self.trait_head).ok_or(DeriveErr.InvalidTemplate)!;
         let span = ItemRelSpan.direct(origin.start, origin.len).ok_or(DeriveErr.InvalidTemplate)!;
         var owner = self.application;
-        return error DeriveErr.InvalidTemplate while owner.item_tag != .derive_def or self.strategy.item_tag != .deriver_def;
+        return error DeriveErr.InvalidTemplate while owner.item_tag != .derive_def
+            or self.strategy.item_tag != .deriver_def;
         let strategy_hash = combine(self.strategy.header_hash, self.strategy.body_hash, self.ordinal);
         var instance = Expansion {
             out: FileHir<>.new(site.pkg.*, site.file.*, owner.module),
@@ -180,15 +227,18 @@ impl Derivation {
             span: span,
             seed: combine(owner.header_hash, strategy_hash, self.ordinal),
         }
+
         let key = instance.ref.fresh()!;
         var children = Vec<HirNodeId>.new();
         children.push(instance.ref.copy_node(site, self.trait_head, key, 0u32)!);
         children.push(instance.ref.copy_node(site, self.subject, key, 0u32)!);
+
         for i in 0usize..site.node(owner.node).unwrap().children.len_usize() {
             let child = site.child(owner.node, i).unwrap();
             continue while not (site.element(child) matches .clause(_)?);
             children.push(instance.ref.copy_node(site, child, key, 0u32)!);
         }
+
         let original = self.strategy.node;
         var found_interface = false;
         for i in 0usize..strategy_source.node(original).unwrap().children.len_usize() {
@@ -201,26 +251,52 @@ impl Derivation {
                     return error DeriveErr.InvalidTemplate while found_interface;
                     found_interface = true;
                 },
+
                 .clause(.requires_clause) => {
                     var checks = Vec<HirNodeId>.new();
                     for j in 0usize..source.children.len_usize() {
-                        checks.push(instance.ref.copy_node(strategy_source, strategy_source.child(child, j).unwrap(), key, 0u32)!);
+                        checks
+                            .push(
+                                instance
+                                    .ref
+                                    .copy_node(
+                                        strategy_source,
+                                        strategy_source.child(child, j).unwrap(),
+                                        key,
+                                        0u32,
+                                    )!,
+                            );
                     }
+
                     var guard = source;
                     guard.children = instance.ref.edges(checks.as_slice());
                     guard.span = span;
                     guard.element = .clause(.derivation_guard);
                     children.push(instance.ref.add(guard)!);
                 },
+
                 _ => return error DeriveErr.InvalidTemplate,
             }
         }
+
         return error DeriveErr.InvalidTemplate while not found_interface;
         owner.item_tag = .impl_trait_def;
         let root = instance.ref.member(owner, key, owner.lexical_parent, null, children.as_slice())!;
         let range = instance.ref.edges([root].as_slice());
         let scope =
-            instance.ref.add(HirNode { element: .file_scope, children: range, name: null, token: null, flags: 0u16, view: null, span: span })!;
+            instance
+                .ref
+                .add(
+                    HirNode {
+                        element: .file_scope,
+                        children: range,
+                        name: null,
+                        token: null,
+                        flags: 0u16,
+                        view: null,
+                        span: span,
+                    },
+                )!;
         instance.out.root = scope;
         instance.out
     }
@@ -231,7 +307,9 @@ test derive_instantiation_relocates_owners_and_typed_edges {
     let file =
         regression
             .build(
-                "trait Bits { fn read(value:u8) -> u8; } derive fn produce for Bits { fn read(value:u8) -> u8 { let x = value; x'bitvec.as(u8) } } struct Key {} derive Bits.use(produce) for Key;",
+                "trait Bits { fn read(value:u8) -> u8; } derive fn produce for Bits { fn "
+                "read(value:u8) -> u8 { let x = value; x'bitvec.as(u8) } } struct Key {} derive "
+                "Bits.use(produce) for Key;",
                 strings.ref,
             );
     var original: ?HirOwnerRecord = null;

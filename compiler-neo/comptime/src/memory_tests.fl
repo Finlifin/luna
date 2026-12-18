@@ -24,7 +24,12 @@ test slot_cow_and_budget {
     let changed = arena.freeze_to_term(pool.ref, slots.read(0usize).unwrap(), TermId.TY_ANY).unwrap();
     std.panic.assert_eq(pool.extra_word(changed, 3usize).unwrap(), TermId.VAL_UNIT.raw_u32());
     std.panic.assert_eq(pool.extra_word(original, 3usize).unwrap(), TermId.VAL_TRUE.raw_u32());
-    std.panic.assert(arena.freeze_to_term(pool.ref, token, TermId.TY_ANY) matches error ComptimeErr.EscapingReference);
+    std
+        .panic
+        .assert(
+            arena.freeze_to_term(pool.ref, token, TermId.TY_ANY)
+                matches error ComptimeErr.EscapingReference,
+        );
     arena.reset();
     std.panic.assert_eq(arena.live_bytes, 0usize);
     var tiny = ComptimeArena<>.new(.limit = 0usize);
@@ -54,16 +59,31 @@ test boundary_rejects_nested_handles_before_any_child_is_interned {
     let packet = [TermId.TY_ANY.raw_u32(), u32.MAX, 1u32, handle.raw_u32()];
     let hidden = pool.intern(RawTermTag.VAL_NOMINAL, 0u32, packet.as_slice());
     let unsafe_values =
-        [ComptimeVal.from_slot_ref(3u32), ComptimeVal.from_code(2u32), ComptimeVal.from_term_id(hidden), ComptimeVal.from_abstract_param(0u32)];
+        [
+            ComptimeVal.from_slot_ref(3u32),
+            ComptimeVal.from_code(2u32),
+            ComptimeVal.from_term_id(hidden),
+            ComptimeVal.from_abstract_param(0u32),
+        ];
     let before = pool.local_term_count();
     let first = arena.signed(71171i64, TermId.TY_I32).unwrap();
     for j in 0usize..unsafe_values.len() {
         let kids = [first, unsafe_values[j].*];
         let root = arena.aggregate(ArenaObjKind.STRUCT, TermId.TY_ANY, u32.MAX, kids.as_slice()).unwrap();
-        std.panic.assert(arena.freeze_to_term(pool.ref, root, TermId.TY_ANY) matches error ComptimeErr.EscapingReference);
+        std
+            .panic
+            .assert(
+                arena.freeze_to_term(pool.ref, root, TermId.TY_ANY)
+                    matches error ComptimeErr.EscapingReference,
+            );
         std.panic.assert_eq(before, pool.local_term_count());
     }
-    std.panic.assert(arena.thaw_from_term(pool.ref, hidden, TermId.TY_ANY) matches error ComptimeErr.EscapingReference);
+    std
+        .panic
+        .assert(
+            arena.thaw_from_term(pool.ref, hidden, TermId.TY_ANY)
+                matches error ComptimeErr.EscapingReference,
+        );
 }
 
 test reborrow_releases_only_the_forwarding_slot {

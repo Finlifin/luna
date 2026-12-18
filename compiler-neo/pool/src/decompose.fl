@@ -36,26 +36,32 @@ fn project(
         let (level, index, sort) = pool.bound_parts(value);
         return value while level < depth;
         return null while level - depth < amount;
+
         if open and level - depth == amount {
             for i in 0usize..slots.len() {
                 return pool.try_bound(depth, i.as(u32), sort)! while slots.get(i) == index;
             }
+
             slots.try_push(index)!;
             return pool.try_bound(depth, (slots.len() - 1usize).as(u32), sort)!;
         }
+
         return pool.try_bound(level - amount, index, sort)!;
     }
     if data_is_term(tag) {
         let child = TermId.from_raw(pool.data_of(value)).unwrap();
         let lowered? = project(pool, child, amount, depth, open, slots)! else { return null; }
         return value while child == lowered;
+
         return pool.try_alloc_term(tag, lowered.raw_u32())!;
     }
     let n = pool.extra_slice(value).len_usize();
     return value while n == 0usize;
+
     let inner = depth + (tag == RawTermTag.FUNCTION).select(1u32, 0u32);
     var data = Vec<u32, .A = P, .allocator = pa>.try_with_capacity(n)!;
     var changed = false;
+
     for i in 0usize..n {
         let raw = pool.extra_word(value, i).unwrap();
         if pool.extra_is_term(value, i) {
@@ -67,6 +73,7 @@ fn project(
             data.try_push(raw)!;
         }
     }
+
     return value while not changed;
     pool.try_intern(tag, 0u32, data.as_slice())!
 }
@@ -86,15 +93,23 @@ impl:decomposition InferenceArena<.A = A, .allocator = alloc> where A :- Allocat
         P :- Allocator,
         quote pa: lift *P,
         outcomes
-            modify(self, pool, A.as(Allocator).alloc_state_view(alloc), P.as(Allocator).alloc_state_view(pa))
+            modify(
+                self,
+                pool,
+                A.as(Allocator).alloc_state_view(alloc),
+                P.as(Allocator).alloc_state_view(pa),
+            )
                 and read(args, .heap, .external)
                 and write(.heap, .external)
                 and kill(pool.bindings_view(), .heap, .external)
                 and system(),
     {
-        return error FreezeErr.InvalidReference while not pool.contains(formal.core) or not pool.has_env(formal.env);
+        return error FreezeErr.InvalidReference while not pool.contains(formal.core)
+            or not pool.has_env(formal.env);
         var used = Vec<u32, .A = P, .allocator = pa>.new();
-        let lowered = project(pool, formal.core, 0u32, 0u32, not args.is_empty(), used.ref)!.ok_or(FreezeErr.InvalidReference)!;
+        let lowered =
+            project(pool, formal.core, 0u32, 0u32, not args.is_empty(), used.ref)!
+                .ok_or(FreezeErr.InvalidReference)!;
         var core = lowered;
         if not args.is_empty() and used.is_empty() {
             core = project(pool, lowered, 1u32, 0u32, false, used.ref)!.ok_or(FreezeErr.InvalidReference)!;
@@ -176,10 +191,13 @@ impl:decomposition InferenceArena<.A = A, .allocator = alloc> where A :- Allocat
         other: ExtraSlice,
         equations: *Vec<Tuple<InferTermId, InferTermId>, .A = A, .allocator = alloc>,
     ) -> ![AllocErr, FreezeErr] bool where P :- Allocator, quote pa: lift *P {
-        return error FreezeErr.InvalidReference while not pool.contains(pattern.core) or not pool.contains(actual.core);
-        return error FreezeErr.InvalidReference while not pool.has_env(pattern.env) or not pool.has_env(actual.env);
+        return error FreezeErr.InvalidReference while not pool.contains(pattern.core)
+            or not pool.contains(actual.core);
+        return error FreezeErr.InvalidReference while not pool.has_env(pattern.env)
+            or not pool.has_env(actual.env);
         var stack = Vec<Pair, .A = A, .allocator = alloc>.new();
         stack.try_push(Pair { pattern: pattern.core, value: actual.core })!;
+
         let empty = Vec<TypeRef, .A = A, .allocator = alloc>.new();
         while stack.pop() is pair? do {
             let a = pair.pattern;
@@ -187,20 +205,33 @@ impl:decomposition InferenceArena<.A = A, .allocator = alloc> where A :- Allocat
             let tag = pool.tag_of(a);
             let left_arg = self.parameter(pool, a, args, pair.depth)!;
             let right_arg = self.parameter(pool, b, other, pair.depth)!;
+
             if left_arg.is_some() or right_arg.is_some() {
                 return false while pool.sort(a) != pool.sort(b);
-                let x? = if left_arg.is_some() { left_arg } else { self.capture(pool, TypeRef.with_env(a, pattern.env), args, pair.depth)! } else {
+                let x? = if left_arg.is_some() {
+                    left_arg
+                } else {
+                    self.capture(pool, TypeRef.with_env(a, pattern.env), args, pair.depth)!
+                } else {
                     return false;
                 }
-                let y? = if right_arg.is_some() { right_arg } else { self.capture(pool, TypeRef.with_env(b, actual.env), other, pair.depth)! } else {
+
+                let y? = if right_arg.is_some() {
+                    right_arg
+                } else {
+                    self.capture(pool, TypeRef.with_env(b, actual.env), other, pair.depth)!
+                } else {
                     return false;
                 }
+
                 equations.try_push((x, y))!;
                 continue;
             }
+
             if tag == RawTermTag.BOUND or tag == RawTermTag.BOUND_LARGE {
                 let rhs = pool.tag_of(b);
                 return false while rhs != RawTermTag.BOUND and rhs != RawTermTag.BOUND_LARGE;
+
                 let (level, index, sort) = pool.bound_parts(a);
                 let (rlevel, rindex, rsort) = pool.bound_parts(b);
                 let l = level - (level > pair.depth and not args.is_empty()).select(1u32, 0u32);
@@ -208,12 +239,14 @@ impl:decomposition InferenceArena<.A = A, .allocator = alloc> where A :- Allocat
                 return false while index != rindex or sort != rsort or l != r;
                 continue;
             }
+
             if tag == RawTermTag.HOLE or pool.tag_of(b) == RawTermTag.HOLE {
                 let left = pool.try_instantiate(TypeRef.with_env(a, pattern.env), empty.as_slice())!;
                 let right = pool.try_instantiate(TypeRef.with_env(b, actual.env), empty.as_slice())!;
                 return false while left != right;
                 continue;
             }
+
             return false while tag != pool.tag_of(b);
             if data_is_term(tag) {
                 let x = TermId.from_raw(pool.data_of(a)).unwrap();
@@ -221,16 +254,26 @@ impl:decomposition InferenceArena<.A = A, .allocator = alloc> where A :- Allocat
                 stack.try_push(Pair { pattern: x, value: y, depth: pair.depth })!;
                 continue;
             }
+
             let n = pool.extra_slice(a).len_usize();
             return false while n != pool.extra_slice(b).len_usize();
             return false while n == 0usize and a != b;
+
             let depth = pair.depth + (tag == RawTermTag.FUNCTION).select(1u32, 0u32);
             for i in 0usize..n {
                 let x = pool.extra_word(a, i).unwrap();
                 let y = pool.extra_word(b, i).unwrap();
+
                 if pool.extra_is_term(a, i) {
                     return false while not pool.extra_is_term(b, i);
-                    stack.try_push(Pair { pattern: TermId.from_raw(x).unwrap(), value: TermId.from_raw(y).unwrap(), depth: depth })!;
+                    stack
+                        .try_push(
+                            Pair {
+                                pattern: TermId.from_raw(x).unwrap(),
+                                value: TermId.from_raw(y).unwrap(),
+                                depth: depth,
+                            },
+                        )!;
                 } else {
                     return false while x != y or pool.extra_is_term(b, i);
                 }
@@ -261,7 +304,8 @@ test a_projected_signature_does_not_freeze_the_context_it_will_infer {
     std.panic.assert(failed matches error FreezeErr.UnresolvedMeta(_));
     let empty = inf.try_intern_term(.frozen(TypeRef.pure_core(TermId.VAL_EMPTY_CLOSURE_CTX))).unwrap();
     inf.try_assign(m, empty).unwrap();
-    let closed = inf.try_freeze_application(pool.ref, TypeRef.pure_core(qualified), args.as_slice(), 0u32)! {
+    let closed = inf
+        .try_freeze_application(pool.ref, TypeRef.pure_core(qualified), args.as_slice(), 0u32)! {
         _ => std.panic.panic("cannot freeze projected application"),
     }
     std.panic.assert_eq(closed, actual);

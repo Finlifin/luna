@@ -82,7 +82,12 @@ impl Graph<A, alloc> where A :- Allocator, quote alloc: lift *A {
         }
         prop match {
             .ty_eq(a, b) or .ty_neq(a, b) or .val_eq(a, b) => self.add(a) and self.add(b),
-            .trait_sat { subject, args: r, trait_decl: _, phase: _ } => self.add(subject.core) and self.add_args(args, r),
+            .trait_sat {
+                subject,
+                args: r,
+                trait_decl: _,
+                phase: _,
+            } => self.add(subject.core) and self.add_args(args, r),
             .predicate_app(_, r) => self.add_args(args, r),
             .unsupported_fragment => self.unsupported(),
         }
@@ -121,14 +126,21 @@ impl Graph<A, alloc> where A :- Allocator, quote alloc: lift *A {
         uf.connected(self.index(a), self.index(b)).unwrap()
     }
 
-    fn congruent(*self, p: *SemanticPool<>, uf: *RollbackUnionFind<.A = A, .allocator = alloc>, a: TermId, b: TermId) -> bool {
+    fn congruent(
+        *self,
+        p: *SemanticPool<>,
+        uf: *RollbackUnionFind<.A = A, .allocator = alloc>,
+        a: TermId,
+        b: TermId,
+    ) -> bool {
         let tag = p.tag_of(a);
         return false while tag != p.tag_of(b);
         let n = p.extra_slice(a).len_usize();
         return false while n != p.extra_slice(b).len_usize();
         if n == 0usize {
             return p.data_of(a) == p.data_of(b) while not data_is_term(tag);
-            return self.same(uf, TermId.from_raw(p.data_of(a)).unwrap(), TermId.from_raw(p.data_of(b)).unwrap());
+            return self
+                .same(uf, TermId.from_raw(p.data_of(a)).unwrap(), TermId.from_raw(p.data_of(b)).unwrap());
         }
         for j in 0usize..n {
             let term = p.extra_is_term(a, j);
@@ -142,7 +154,13 @@ impl Graph<A, alloc> where A :- Allocator, quote alloc: lift *A {
         true
     }
 
-    fn same_args(*self, uf: *RollbackUnionFind<.A = A, .allocator = alloc>, args: Slice<TypeRef>, x: ExtraSlice, y: ExtraSlice) -> bool {
+    fn same_args(
+        *self,
+        uf: *RollbackUnionFind<.A = A, .allocator = alloc>,
+        args: Slice<TypeRef>,
+        x: ExtraSlice,
+        y: ExtraSlice,
+    ) -> bool {
         return false while x.len != y.len;
         for i in 0usize..x.len_usize() {
             let a = args[x.start_usize() + i].*;
@@ -152,15 +170,31 @@ impl Graph<A, alloc> where A :- Allocator, quote alloc: lift *A {
         true
     }
 
-    fn equivalent(*self, uf: *RollbackUnionFind<.A = A, .allocator = alloc>, args: Slice<TypeRef>, a: PtcProp, b: PtcProp) -> bool {
+    fn equivalent(
+        *self,
+        uf: *RollbackUnionFind<.A = A, .allocator = alloc>,
+        args: Slice<TypeRef>,
+        a: PtcProp,
+        b: PtcProp,
+    ) -> bool {
         (a, b) match {
             (
                 .trait_sat { subject: x, trait_decl: t, args: u, phase: p },
                 .trait_sat { subject: y, trait_decl: s, args: v, phase: q },
-            ) => t == s and p == q and x.env == y.env and self.same(uf, x.core, y.core) and self.same_args(uf, args, u, v),
+            ) =>
+                t == s
+                    and p == q
+                    and x.env == y.env
+                    and self.same(uf, x.core, y.core)
+                    and self.same_args(uf, args, u, v),
             (.ty_eq(x, y), .ty_eq(u, v))
             or (.ty_neq(x, y), .ty_neq(u, v))
-            or (.val_eq(x, y), .val_eq(u, v)) => (self.same(uf, x, u) and self.same(uf, y, v)) or (self.same(uf, x, v) and self.same(uf, y, u)),
+            or (
+                .val_eq(x, y),
+                .val_eq(u, v),
+            ) =>
+                (self.same(uf, x, u) and self.same(uf, y, v))
+                    or (self.same(uf, x, v) and self.same(uf, y, u)),
             (.predicate_app(t, u), .predicate_app(s, v)) => t == s and self.same_args(uf, args, u, v),
             _ => a == b,
         }
@@ -198,9 +232,7 @@ struct Active where A :- Allocator, quote alloc: lift *A {
 impl Active<A, alloc> where A :- Allocator, quote alloc: lift *A {
     fn new() -> Self {
         Self {
-            graph: Graph<
-                A,
-                alloc> {
+            graph: Graph<A, alloc> {
                 terms: Vec<TermId, .A = A, .allocator = alloc>.new(),
                 ids: HashMap<TermId, usize, .A = A, .allocator = alloc>.new(),
                 fuel: 0u32,
@@ -229,19 +261,23 @@ impl Active<A, alloc> where A :- Allocator, quote alloc: lift *A {
         let other = p.tag_of(b);
         return true while not constructor(tag) or not constructor(other);
         return self.clash() while tag != other;
+
         let n = p.extra_slice(a).len_usize();
         return self.clash() while n != p.extra_slice(b).len_usize();
         if n == 0usize {
             let x = p.data_of(a);
             let y = p.data_of(b);
             return x == y or self.clash() while not data_is_term(tag);
+
             return self.equate(TermId.from_raw(x).unwrap(), TermId.from_raw(y).unwrap());
         }
         for j in 0usize..n {
             return false while not self.graph.tick();
+
             let p = context.unwrap();
             let child = p.extra_is_term(a, j);
             return self.clash() while child != p.extra_is_term(b, j);
+
             let x = p.extra_word(a, j).unwrap();
             let y = p.extra_word(b, j).unwrap();
             continue while x == y;
@@ -257,13 +293,16 @@ impl Active<A, alloc> where A :- Allocator, quote alloc: lift *A {
         let p? = context else { return true; }
         self.changed.* = true;
         var first = start;
+
         while self.changed.* and not self.conflict.* {
             self.changed.* = false;
             for i in first..self.graph.terms.len() {
                 let x = self.graph.terms.get(i).unwrap();
+
                 for j in 0usize..i {
                     return false while not self.graph.tick();
                     let y = self.graph.terms.get(j).unwrap();
+
                     if self.uf.connected(i, j).unwrap() {
                         return false while not self.decompose(context, x, y);
                         return true while self.conflict.*;
@@ -309,7 +348,11 @@ impl Active<A, alloc> where A :- Allocator, quote alloc: lift *A {
                 return null;
             },
         }
-        let answer: ?bool = if self.equate(a, b) { self.conflict_after_merge(pool, facts, 0usize) } else { null }
+        let answer: ?bool = if self.equate(a, b) {
+            self.conflict_after_merge(pool, facts, 0usize)
+        } else {
+            null
+        }
         self.uf.rollback().unwrap();
         answer
     }
@@ -326,36 +369,52 @@ impl Active<A, alloc> where A :- Allocator, quote alloc: lift *A {
         false
     }
 
-    fn answer(*self, pool: ?*SemanticPool<>, facts: Slice<Assertion>, args: Slice<TypeRef>, prop: PtcProp) -> PtcOutcome {
+    fn answer(
+        *self,
+        pool: ?*SemanticPool<>,
+        facts: Slice<Assertion>,
+        args: Slice<TypeRef>,
+        prop: PtcProp,
+    ) -> PtcOutcome {
         prop match {
             .ty_eq(a, b) or .ty_neq(a, b) or .val_eq(a, b) => {
                 let negative = prop matches .ty_neq(_, _);
+
                 if self.graph.same(self.uf, a, b) {
                     -- Expose a proven constructor for structural matching,
                     -- while the supporting assumptions are still active.
                     if a == b and pool.is_some() {
                         let context = pool.unwrap();
+
                         for i in 0usize..self.graph.terms.len() {
                             let t = self.graph.terms.get(i).unwrap();
-                            continue while not constructor(context.tag_of(t)) or not self.graph.same(self.uf, a, t);
+                            continue while not constructor(context.tag_of(t))
+                                or not self.graph.same(self.uf, a, t);
                             self.representative.* = t;
                             break;
                         }
                     }
+
                     return if negative { .refuted(0u32) } else { .proved(0u32) }
                 }
-                let contradiction? = self.refutes(pool, facts, a, b) else { return .unknown(self.graph.reason.*); }
+                let contradiction? = self.refutes(pool, facts, a, b) else {
+                    return .unknown(self.graph.reason.*);
+                }
+
                 if contradiction {
                     return if negative { .proved(0u32) } else { .refuted(0u32) }
                 }
             },
+
             _ => {},
         }
         var result = PtcOutcome.unknown(.unprovable);
+
         for i in 0usize..self.facts.len() {
             let n = self.facts.get(i).unwrap();
             let assertion = facts[n].*;
             continue while not self.graph.equivalent(self.uf, args, assertion.prop, prop);
+
             let key? = assertion.wait else { return .proved(n.as(u32)); }
             result = .blocked { wait_key: key, observed_gen: assertion.generation }
         }
@@ -400,7 +459,13 @@ impl Active<A, alloc> where A :- Allocator, quote alloc: lift *A {
         true
     }
 
-    fn prepare(*self, facts: Slice<Assertion>, args: Slice<TypeRef>, depth: u32, pool: ?*SemanticPool<>) -> bool {
+    fn prepare(
+        *self,
+        facts: Slice<Assertion>,
+        args: Slice<TypeRef>,
+        depth: u32,
+        pool: ?*SemanticPool<>,
+    ) -> bool {
         let session = if pool is p? do { p.session_id() } else { 0u64 }
         if self.base.* is prefix? do {
             if prefix.session == session and prefix.assertions == facts.len() {
@@ -408,12 +473,15 @@ impl Active<A, alloc> where A :- Allocator, quote alloc: lift *A {
                 -- able to select a witness that a cold solver cannot.
                 if self.graph.fuel.* < prefix.cost {
                     self.graph.fuel.* = 0u32;
+
                     return false;
                 }
                 self.graph.fuel.* -= prefix.cost;
+
                 return true;
             }
         }
+
         self.invalidate();
         let initial = self.graph.fuel.*;
         for i in 0usize..facts.len() {
@@ -421,27 +489,52 @@ impl Active<A, alloc> where A :- Allocator, quote alloc: lift *A {
             continue while assertion.depth > depth or assertion.prop matches .unsupported_fragment;
             return false while not self.graph.tick() or not self.graph.include(pool, args, assertion.prop);
         }
+
         return false while not self.graph.expand(pool, 0usize) or not self.reserve(0usize);
         self.uf.try_checkpoint()! {
             _ => return self.graph.failed(),
         }
+
         self.facts.try_checkpoint()! {
             _ => {
                 self.uf.rollback().unwrap();
+
                 return self.graph.failed();
             },
         }
-        let result = if self.activate(facts, depth) { self.conflict_after_merge(pool, facts, 0usize) } else { null }
+
+        let result = if self.activate(facts, depth) {
+            self.conflict_after_merge(pool, facts, 0usize)
+        } else {
+            null
+        }
+
         let inconsistent? = result else {
             self.facts.rollback().unwrap();
             self.uf.rollback().unwrap();
+
             return false;
         }
-        self.base.* = Activation { session: session, assertions: facts.len(), cost: initial - self.graph.fuel.*, inconsistent: inconsistent }
+        self
+            .base
+            .* = Activation {
+            session: session,
+            assertions: facts.len(),
+            cost: initial - self.graph.fuel.*,
+            inconsistent: inconsistent,
+        }
         true
     }
 
-    fn prove(*self, facts: Slice<Assertion>, args: Slice<TypeRef>, depth: u32, prop: PtcProp, pool: ?*SemanticPool<>, fuel: u32) -> Evidence {
+    fn prove(
+        *self,
+        facts: Slice<Assertion>,
+        args: Slice<TypeRef>,
+        depth: u32,
+        prop: PtcProp,
+        pool: ?*SemanticPool<>,
+        fuel: u32,
+    ) -> Evidence {
         self.graph.fuel.* = fuel;
         self.graph.reason.* = .budget_exhausted;
         self.conflict.* = false;
@@ -451,7 +544,14 @@ impl Active<A, alloc> where A :- Allocator, quote alloc: lift *A {
         Evidence { outcome: outcome, remaining: self.graph.fuel.*, representative: head }
     }
 
-    fn trial(*self, facts: Slice<Assertion>, args: Slice<TypeRef>, depth: u32, prop: PtcProp, pool: ?*SemanticPool<>) -> PtcOutcome {
+    fn trial(
+        *self,
+        facts: Slice<Assertion>,
+        args: Slice<TypeRef>,
+        depth: u32,
+        prop: PtcProp,
+        pool: ?*SemanticPool<>,
+    ) -> PtcOutcome {
         return .unknown(.unsupported_fragment) while prop matches .unsupported_fragment;
         if not self.prepare(facts, args, depth, pool) {
             if self.base.is_none() {
@@ -465,8 +565,17 @@ impl Active<A, alloc> where A :- Allocator, quote alloc: lift *A {
         outcome
     }
 
-    fn query(*self, facts: Slice<Assertion>, args: Slice<TypeRef>, prop: PtcProp, pool: ?*SemanticPool<>, prefix: usize) -> PtcOutcome {
-        return .unknown(self.graph.reason.*) while not self.graph.include(pool, args, prop) or not self.graph.expand(pool, prefix);
+    fn query(
+        *self,
+        facts: Slice<Assertion>,
+        args: Slice<TypeRef>,
+        prop: PtcProp,
+        pool: ?*SemanticPool<>,
+        prefix: usize,
+    ) -> PtcOutcome {
+        return .unknown(
+            self.graph.reason.*,
+        ) while not self.graph.include(pool, args, prop) or not self.graph.expand(pool, prefix);
         return .refuted(0u32) while self.base.*.unwrap().inconsistent;
         return self.answer(pool, facts, args, prop) while prefix == self.graph.terms.len();
         return .unknown(self.graph.reason.*) while not self.reserve(prefix);

@@ -40,11 +40,15 @@ fn schema(fc: *Fcu<>, name: str) -> !ElabErr TermId {
             let byte = fc.pool.alloc_term(RawTermTag.OPTIONAL, TermId.TY_U8.raw_u32());
             callable(fc, byte, [text, offset].as_slice(), .pure_value = true)
         },
+
         "str_slice" => {
             let slice = fc.pool.alloc_term(RawTermTag.OPTIONAL, text.raw_u32());
             callable(fc, slice, [text, offset, offset].as_slice(), .pure_value = true)
         },
-        "mem_read" or "mem_write" or "mem_move" or "mem_kill" => callable(fc, mem_effect, [view].as_slice()),
+        "mem_read"
+        or "mem_write"
+        or "mem_move"
+        or "mem_kill" => callable(fc, mem_effect, [view].as_slice()),
         "mem_connect" => callable(fc, mem_effect, [view, view].as_slice()),
         "mem_separated" => callable(fc, TermId.TY_BOOL, [view, view].as_slice()),
         "mem_system" or "mem_empty_effect" => callable(fc, mem_effect, empty),
@@ -57,10 +61,17 @@ fn schema(fc: *Fcu<>, name: str) -> !ElabErr TermId {
             let first = fc.pool.try_bound(0u32, 0u32, 0u32).unwrap();
             let second = fc.pool.try_bound(0u32, 1u32, 0u32).unwrap();
             return callable(fc, TermId.TY_BOOL, [first].as_slice()) while name == "mem_reach_static";
-            return callable(fc, TermId.TY_BOOL, [first, second].as_slice()) while name == "mem_reach_subset";
+
+            return callable(
+                fc,
+                TermId.TY_BOOL,
+                [first, second].as_slice(),
+            ) while name == "mem_reach_subset";
+
             let pointer = fc.pool.alloc_term(RawTermTag.POINTER, second.raw_u32());
             callable(fc, pointer, [first].as_slice())
         },
+
         _ => error ElabErr.UnknownName,
     }
 }

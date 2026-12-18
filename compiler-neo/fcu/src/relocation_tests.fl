@@ -22,11 +22,30 @@ fn save(path: str, field: str) -> !FlimgErr Digest256 {
     let name = source.ref.strings.intern(field).unwrap();
     let owner = source.ref.decls.add(.name = name, .exported = true);
     let core = record(source.ref, name);
-    let values = [source.ref.pool.alloc_term(RawTermTag.VAL_STR, name.raw_u32()), source.ref.pool.alloc_term(RawTermTag.VAL_SYMBOL, name.raw_u32())];
-    std.panic.assert(source.ref.decls.set_signature(owner, luna_pool.TypeId.from_term(source.ref.pool, core).unwrap()));
+    let values =
+        [
+            source.ref.pool.alloc_term(RawTermTag.VAL_STR, name.raw_u32()),
+            source.ref.pool.alloc_term(RawTermTag.VAL_SYMBOL, name.raw_u32()),
+        ];
+    std
+        .panic
+        .assert(
+            source
+                .ref
+                .decls
+                .set_signature(owner, luna_pool.TypeId.from_term(source.ref.pool, core).unwrap()),
+        );
     std.panic.assert(source.ref.decls.set_fields(owner, values.as_slice()));
+
     var index = ImplIndexBuilder.new();
-    let entry = ImplEntry { impl_decl: owner, trait_decl: owner, name: name, subject: core, phase: .runtime }
+    let entry = ImplEntry {
+        impl_decl: owner,
+        trait_decl: owner,
+        name: name,
+        subject: core,
+        phase: .runtime,
+    }
+
     std.panic.assert(index.add_for(source.ref.pool, entry));
     source.impl_index = index.freeze();
     source.export_flimg(PackageId.new(0u16).unwrap(), path)
@@ -74,7 +93,14 @@ test scoped_symbols_are_interned_by_utf8_content {
     std.fs.remove_file(b.as_str()).unwrap();
 }
 
-fn check_heads(fc: *Fcu<>, lane: u8, iface: DeclId, first: TermId, second: TermId, nf: TermId) -> !FlimgErr void {
+fn check_heads(
+    fc: *Fcu<>,
+    lane: u8,
+    iface: DeclId,
+    first: TermId,
+    second: TermId,
+    nf: TermId,
+) -> !FlimgErr void {
     let heads = [first, second, nf];
     std.panic.assert_eq(fc.impl_count(lane)!, 6usize);
     for i in 0usize..heads.as_slice().len() {
@@ -104,13 +130,21 @@ fn extend_image(path: str, key: Digest256, output: str) -> !FlimgErr Digest256 {
     let nf = fc.ref.pool.application(RawTermTag.NORMAL_FORM_TYPE, local, arg.as_slice());
     let heads = [first, second, nf];
     var index = ImplIndexBuilder.new();
+
     for i in 0usize..heads.as_slice().len() {
-        let mut_entry = ImplEntry { impl_decl: entry, trait_decl: iface, subject: heads[i].*, phase: .two_phase }
+        let mut_entry = ImplEntry {
+            impl_decl: entry,
+            trait_decl: iface,
+            subject: heads[i].*,
+            phase: .two_phase,
+        }
+
         std.panic.assert(index.add_for(fc.ref.pool, mut_entry));
         var own = mut_entry;
         own.inherent = true;
         std.panic.assert(index.add_for(fc.ref.pool, own));
     }
+
     fc.impl_index = index.freeze();
     check_heads(fc.ref, 0u8, iface, first, second, nf)!;
     std.panic.assert(fc.ref.decls.set_fields(iface, heads.as_slice()));
@@ -125,7 +159,18 @@ fn extend_image(path: str, key: Digest256, output: str) -> !FlimgErr Digest256 {
     let name = fc.ref.strings.intern("arg").unwrap();
     var builder = BodyIrBuilder<>.new(entry);
     let param =
-        builder.push_local(LocalMeta { name: name, ty: ty, is_mutable: false, is_comptime: false, is_param: true, is_env_param: false }).unwrap();
+        builder
+            .push_local(
+                LocalMeta {
+                    name: name,
+                    ty: ty,
+                    is_mutable: false,
+                    is_comptime: false,
+                    is_param: true,
+                    is_env_param: false,
+                },
+            )
+            .unwrap();
     let root = builder.local_read(param).unwrap();
     std.panic.assert(fc.ref.decls.set_body(entry, builder.finish(root).unwrap(), .transparent = true));
     fc.export_flimg(PackageId.new(7u16).unwrap(), output)
@@ -148,7 +193,9 @@ test nominal_keys_and_environment_imports_survive_lane_changes {
     let nf = fc.field_type(iface, 2usize).unwrap();
     check_heads(fc.ref, 130u8, iface, first, second, nf).unwrap();
     let body = fc.image(130u8).unwrap().body(2u32).unwrap().unwrap();
-    std.panic.assert_eq(body.local_name(fc.ref.pool, 0usize).unwrap(), fc.ref.strings.lookup("arg").unwrap());
+    std
+        .panic
+        .assert_eq(body.local_name(fc.ref.pool, 0usize).unwrap(), fc.ref.strings.lookup("arg").unwrap());
     std.panic.assert(body.local_name(fc.ref.pool, 1usize) matches error FlimgErr.InvalidHandle);
     let ty = body.expr_type(fc.ref.pool, 0usize).unwrap();
     std.panic.assert_eq(ty.core, second);
@@ -185,14 +232,23 @@ impl Task for Publish {
         let fields = [core];
         let assoc_items = [item];
         let offsets = [self.i.as(u64)];
-        let layout = TypeLayout { size: 128u64, align: 1u32, niche: .none, fields: ExtraSlice.new(0u32, 1u32).unwrap(), is_zst: false }
+        let layout = TypeLayout {
+            size: 128u64,
+            align: 1u32,
+            niche: .none,
+            fields: ExtraSlice.new(0u32, 1u32).unwrap(),
+            is_zst: false,
+        }
+
         std.panic.assert(table.set_signature(id, luna_pool.TypeId.from_term(self.fc.pool, core).unwrap()));
         std.panic.assert(table.set_fields(id, fields.as_slice()));
         std.panic.assert(table.set_layout(id, layout, offsets.as_slice()));
         std.panic.assert(table.set_associated(id, assoc_items.as_slice()));
+
         let words = [self.i, item.raw_u32()];
         var cert = FnVerificationSummary.new(luna_pool.ErrorRowId.EMPTY, luna_pool.EffectRowId.EMPTY);
         cert.cleanup_sites = table.append_extra(words.as_slice());
+
         let sealed = table.seal_summary(self.fc.pool, cert).unwrap();
         std.panic.assert(table.set_summary(id, sealed));
         std.panic.assert_eq(table.summary_word(sealed.cleanup_sites, 0usize), self.i);

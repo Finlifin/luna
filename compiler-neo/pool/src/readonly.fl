@@ -105,38 +105,51 @@ impl ReadonlyLane {
         .decl_imports: Vec<DeclId> = Vec<DeclId>.new(),
         .symbol_remap: Vec<SymId> = Vec<SymId>.new(),
     ) -> !PoolErr Self {
-        return error PoolErr.InvalidMapping while count < 64usize or count > 16_777_216usize or extra_count > u32.MAX.as(usize);
+        return error PoolErr.InvalidMapping while count < 64usize
+            or count > 16_777_216usize
+            or extra_count > u32.MAX.as(usize);
         let data = (count + 3usize) / 4usize * 4usize;
         let len = data + count * 4usize;
         let hashes = len + count * 4usize;
         let extra = hashes + count * 8usize;
-        return error PoolErr.InvalidMapping while extra > bytes.len() or extra_count > (bytes.len() - extra) / 4usize;
+        return error PoolErr.InvalidMapping while extra > bytes.len()
+            or extra_count > (bytes.len() - extra) / 4usize;
         let controls = extra + extra_count * 4usize;
         let cap = if indexed_prefix.is_some() { term_capacity(count - 64usize) } else { 0usize }
+
         if indexed_prefix is boundary? do {
             return error PoolErr.InvalidMapping while boundary < 64u32 or boundary.as(usize) > count;
-            return error PoolErr.InvalidMapping while bytes.len() - controls != 16usize + cap * 5usize + 4usize;
+            return error PoolErr.InvalidMapping while bytes.len() - controls
+                != 16usize + cap * 5usize + 4usize;
         }
-        return error PoolErr.InvalidMapping while decl_imports.len() > 0x8000_0000usize or symbol_remap.len() > u32.MAX.as(usize);
+
+        return error PoolErr.InvalidMapping while decl_imports.len() > 0x8000_0000usize
+            or symbol_remap.len() > u32.MAX.as(usize);
         var import_slots = HashMap<u32, u32>.new();
+
         for i in 0usize..decl_imports.len() {
             let live = decl_imports.get(i).unwrap().raw_u32();
             return error PoolErr.InvalidMapping while import_slots
                 .insert(live, DiskHandle.imported_at(i.as(u32)).ok_or(PoolErr.InvalidMapping)!.to_u32())
                 .is_some();
         }
+
         var symbol_slots = HashMap<u32, u32>.new();
         for i in 0usize..symbol_remap.len() {
             let sym = symbol_remap.get(i).unwrap();
             return error PoolErr.InvalidMapping while sym.is_empty_sym() != (i == 0usize);
-            return error PoolErr.InvalidMapping while symbol_slots.insert(sym.raw_u32(), i.as(u32)).is_some();
+            return error PoolErr.InvalidMapping while symbol_slots
+                .insert(sym.raw_u32(), i.as(u32))
+                .is_some();
         }
+
         var valid_rows = Vec<AtomicU64>.new();
         if deferred {
             for _ in 0usize..(count + 63usize) / 64usize {
                 valid_rows.push(AtomicU64.new(0u64));
             }
         }
+
         var lane = Self {
             valid_rows: valid_rows,
             controls: controls,
@@ -158,18 +171,22 @@ impl ReadonlyLane {
             symbol_remap: symbol_remap,
             symbol_slots: symbol_slots,
         }
+
         if cap != 0usize {
             let boundary = lane.checked_word(lane.bytes.len() - 4usize)!;
             return error PoolErr.InvalidMapping while boundary != lane.structural_end;
         }
+
         if deferred {
             for i in 64usize..lane.structural_end.as(usize) {
                 lane.ensure_row(i)!;
             }
+
             return lane;
         }
         for i in 64usize..count {
             lane.validate(i)!;
+
             let anchor = lane.anchored(i);
             if indexed_prefix is boundary? do {
                 return error PoolErr.InvalidMapping while anchor != (i >= boundary.as(usize));
@@ -179,6 +196,7 @@ impl ReadonlyLane {
                 }
             }
         }
+
         if cap != 0usize {
             lane.check_index()!;
         }
@@ -280,9 +298,11 @@ impl ReadonlyLane {
         let r = self.raw(index);
         return error PoolErr.InvalidTerm while not r.tag.valid();
         return error PoolErr.LocalHandle while r.tag == RawTermTag.VAL_STORE_HANDLE;
-        return error PoolErr.InvalidReference while data_is_term(r.tag) and not self.valid_ref(r.data, index);
+        return error PoolErr.InvalidReference while data_is_term(r.tag)
+            and not self.valid_ref(r.data, index);
         return error PoolErr.InvalidReference while data_is_decl(r.tag) and self.decl(r.data).is_none();
         return error PoolErr.InvalidReference while data_is_symbol(r.tag) and self.symbol(r.data).is_none();
+
         let n = r.len.as(usize);
         return error PoolErr.InvalidPayload while n > 0usize and r.data.as(usize) + n > self.extra_count.*;
         return error PoolErr.InvalidPayload while not valid_shape(
@@ -295,6 +315,7 @@ impl ReadonlyLane {
             self.raw_extra(r, 4usize),
             if n == 0usize { 0u32 } else { self.raw_extra(r, n - 1usize) },
         );
+
         var roles = Roles { tag: r.tag }
         var ops = 0u32;
         for i in 0usize..n {
@@ -302,12 +323,15 @@ impl ReadonlyLane {
             let kind = roles.step(i, w);
             return error PoolErr.InvalidReference while kind == .term and not self.valid_ref(w, index);
             return error PoolErr.InvalidReference while kind == .symbol and self.symbol(w).is_none();
+
             if kind == .decl {
                 ops += 1u32;
                 return error PoolErr.InvalidReference while self.decl(w).is_none();
             }
         }
-        return error PoolErr.InvalidPayload while r.tag == RawTermTag.EFFECT_QUALIFIED and (roles.next_op != n or roles.second != ops);
+
+        return error PoolErr.InvalidPayload while r.tag == RawTermTag.EFFECT_QUALIFIED
+            and (roles.next_op != n or roles.second != ops);
     }
 
     fn remap(*self, lane: u8, word: u32) -> u32 {

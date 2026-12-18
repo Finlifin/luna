@@ -23,7 +23,11 @@ use std.prelude.*;
 
 pub fn compiler_abi_hash(target: TargetSpec) -> Digest128 {
     var h = Blake3Hasher.new();
-    h.write_str("luna.flimg.v4/8-24/1-31/term72-int2/decl80-const1-attrs3-contract2-owner1/summary96-verified2-paths/bir6/impl20/dual-csr1/synth1");
+    h
+        .write_str(
+            "luna.flimg.v4/8-24/1-31/term72-int2/decl80-const1-attrs3-contract2-owner1/"
+            "summary96-verified2-paths/bir6/impl20/dual-csr1/synth1",
+        );
     h
         .write_u32(
             target.arch match {
@@ -108,25 +112,31 @@ impl:image_access Fcu<.A = A, .allocator = alloc> where A :- Allocator, quote al
         var plan = input;
         var out = Section.new(.fn_summary_section, table.len());
         var cursor = 0u32;
+
         for i in 0usize..table.len() {
             let summary = table.summaries.get(i).unwrap();
             let base = cursor;
+
             if summary is cert? do {
                 let fresh = cert.seal(self.pool, table.summary_words())! {
                     _ => return error FlimgErr.InvalidRecord,
                 }
+
                 return error FlimgErr.InvalidRecord while fresh.summary_hash != cert.summary_hash;
                 for j in 0usize..7usize {
                     cursor = cursor.checked_add(cert.range(j).unwrap().len).ok_or(FlimgErr.ImageTooLarge)!;
                 }
             }
+
             out = append_summary(out, plan.ref, summary, .base = base)!;
         }
         let extra = table.summary_words();
+
         for i in 0usize..table.len() {
             let cert? = table.summaries.get(i).unwrap() else { continue; }
             for j in 0usize..7usize {
                 let r = cert.range(j).unwrap();
+
                 for k in r.start_usize()..r.end_usize() {
                     out.word(extra[k].*);
                 }
@@ -189,16 +199,21 @@ impl:image_access Fcu<.A = A, .allocator = alloc> where A :- Allocator, quote al
         let file = File.open_str(path)! {
             _ => return error FlimgErr.IoFailed,
         }
-        var img = MappedFlimg.open(file.ref, compiler_abi_hash(self.target.*), .expected = expected_merkle)!;
+
+        var img =
+            MappedFlimg.open(file.ref, compiler_abi_hash(self.target.*), .expected = expected_merkle)!;
         let registration = self.decls.storage.write();
+
         for i in 0usize..self.mounted_images.len() {
             let h = self.mounted_images[i].header.*;
             return while h.package_merkle == expected_merkle;
         }
+
         return error FlimgErr.InvalidRecord while registration.as_ptr().len() != 0usize;
         return error FlimgErr.LaneExhausted while self.mounted_images.len() >= 127usize;
         let count = img.section(.decl_table).entry_count;
-        return error FlimgErr.InvalidRecord while count > 0x8000_0000u64 or img.section(.decl_table).byte_len < count * 80u64;
+        return error FlimgErr.InvalidRecord while count > 0x8000_0000u64
+            or img.section(.decl_table).byte_len < count * 80u64;
         return error FlimgErr.InvalidRecord while img.section(.fn_summary_section).byte_len < count * 96u64;
         return error FlimgErr.InvalidRecord while img.section(.body_index_and_ir).byte_len < count * 16u64;
         return error FlimgErr.InvalidRecord while img.section(.fn_summary_section).entry_count != count
@@ -207,14 +222,17 @@ impl:image_access Fcu<.A = A, .allocator = alloc> where A :- Allocator, quote al
         let end = base.checked_add(count.as(u32)).ok_or(FlimgErr.ImageTooLarge)!;
         img.lane = 128u8 + self.mounted_images.len().as(u8);
         img.decl_base = base;
+
         let lane = mapped_lane(img.ref, self.mounted_images.as_slice(), base, self.strings)!;
         self.mounted_images.try_reserve(1usize)! {
             _ => return error FlimgErr.ImageTooLarge,
         }
+
         self.pool.mount_readonly_lane(img.lane, lane)! {
             .ChunkChecksumMismatch => return error FlimgErr.ChunkChecksumMismatch,
             _ => return error FlimgErr.InvalidTerm,
         }
+
         self.mounted_images.try_push(img)! {
             _ => return error FlimgErr.ImageTooLarge,
         }

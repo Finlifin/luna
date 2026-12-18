@@ -51,7 +51,8 @@ struct Image {
 derive Clone, Copy for Image;
 
 fn open(data: Slice<u8>) -> &data ?Image {
-    return null while word(data, 0usize, 4usize)? != 0x464c457fu64 or word(data, 4usize, 3usize)? != 0x010102u64;
+    return null while word(data, 0usize, 4usize)? != 0x464c457fu64
+        or word(data, 4usize, 3usize)? != 0x010102u64;
     let kind = word(data, 16usize, 2usize)?;
     return null while kind < 1u64 or kind > 3u64 or word(data, 20usize, 4usize)? != 1u64;
     return null while word(data, 52usize, 2usize)? != 64u64 or word(data, 58usize, 2usize)? != 64u64;
@@ -119,32 +120,40 @@ fn lookup(image: Image, pc: ?u64, want: str) -> ?Vec<Symbol> {
     var found = Vec<Symbol>.new();
     let has_symbols = image.section(".symtab").is_some();
     let kind = if has_symbols { 2u64 } else { 11u64 }
+
     for i in 0usize..image.table.len() / 64usize {
         let h = image.header(i)?;
         continue while word(h, 4usize, 4usize)? != kind;
+
         let table = image.data_at(i)?;
         return null while index(h, 56usize, 8usize)? != 24usize or table.len() % 24usize != 0usize;
         let names = image.data_at(index(h, 40usize, 4usize)?)?;
+
         for slot in 0usize..table.len() / 24usize {
             let row = table.slice(slot * 24usize, (slot + 1usize) * 24usize)?;
             continue while word(row, 6usize, 2usize)? == 0u64;
+
             let ty = word(row, 4usize, 1usize)? % 16u64;
             continue while ty != 1u64 and ty != 2u64 and ty != 0u64 and ty != 10u64;
             let start = word(row, 8usize, 8usize)?;
             let size = word(row, 16usize, 8usize)?;
+
             if pc is addr? do {
                 continue while addr < start or (addr != start and addr - start >= size);
             }
+
             let raw = cstring(names, index(row, 0usize, 4usize)?)?;
             continue while raw.is_empty();
             let text = symbols.decode(raw.as_str()) match {
                 decoded? => decoded.display,
                 null => String<>.from_str(raw.as_str()),
             }
+
             continue while pc.is_none() and raw.as_str() != want and text.as_str() != want;
             found.push(Symbol { name: raw, display: text, start: start, size: size });
         }
     }
+
     found.as_slice().sort_unstable_by(|a, b| a.start.*.cmp(b.start));
     found
 }
@@ -165,25 +174,40 @@ fn show(out: *String<>, image: Image, item: *Symbol, pc: u64, format: OutputForm
         json_quote(out, item.name.as_str());
         out.push_str(",\"display\":");
         json_quote(out, item.display.as_str());
-        std.fmt.format_into(out, ",\"address\":{},\"start\":{},\"offset\":{},\"size\":{}", pc, item.start.*, pc - item.start.*, item.size.*);
+        std
+            .fmt
+            .format_into(
+                out,
+                ",\"address\":{},\"start\":{},\"offset\":{},\"size\":{}",
+                pc,
+                item.start.*,
+                pc - item.start.*,
+                item.size.*,
+            );
         if site is location? do {
             out.push_str(",\"file\":");
             json_quote(out, location.file.as_str());
-            std.fmt.format_into(out, ",\"line\":{},\"column\":{}", location.row.number, location.row.column);
+            std
+                .fmt
+                .format_into(out, ",\"line\":{},\"column\":{}", location.row.number, location.row.column);
         }
+
         out.push_str("}");
     } else {
         out.push_str("0x");
         hex_into(out, pc);
         out.push_str("  ");
         out.push_str(item.display.as_str());
+
         if pc != item.start.* {
             out.push_str("+0x");
             hex_into(out, pc - item.start.*);
         }
+
         if site is location? do {
             std.fmt.format_into(out, "  {}:{}:{}", location.file, location.row.number, location.row.column);
         }
+
         if item.name.as_str() != item.display.as_str() and format == .text {
             std.fmt.format_into(out, "  {}", item.name.as_str());
         }
@@ -195,32 +219,48 @@ fn render(req: SemanticRequest, format: OutputFormat, fs: *Vfs<>) -> !DriverErr 
     if req.filter != "--lookup" {
         pc = address(req.entry).ok_or(DriverErr.InvalidRequest)!;
     }
+
     let path = project.absolute(req.path)!;
     let bytes = fs.read(path.as_str())! {
         _ => return error DriverErr.IoFailed,
     }
+
     let data = bytes.as_slice();
     let image = open(data).ok_or(DriverErr.InvalidRequest)!;
     var hits = lookup(image, pc, req.entry).ok_or(DriverErr.InvalidRequest)!;
+
     if hits.is_empty() {
         let addr = pc.ok_or(DriverErr.InvalidRequest)!;
-        hits.push(Symbol { name: String<>.new(), display: String<>.from_str("(unknown)"), start: addr, size: 0u64 });
+        hits
+            .push(
+                Symbol {
+                    name: String<>.new(),
+                    display: String<>.from_str("(unknown)"),
+                    start: addr,
+                    size: 0u64,
+                },
+            );
     }
+
     var out = String<>.new();
     if format == .json {
         out.push_str("{\"items\":[");
     }
+
     for i in 0usize..hits.len() {
         break while i >= req.limit;
         if i != 0usize {
             out.push_str(if format == .json { "," } else { "\n" });
         }
+
         let item = hits.get_ref(i).unwrap();
         show(out.ref, image, item, pc.unwrap_or(item.start.*), format);
     }
+
     if format == .json {
         out.push_str("]}");
     }
+
     out.push_str("\n");
     out
 }

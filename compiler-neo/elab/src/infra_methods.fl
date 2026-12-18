@@ -15,19 +15,43 @@ use std.prelude.*;
 use unit_elab.ElabErr;
 use unit_elab.UnitElab;
 
-fn specialize(fc: *Fcu<>, original: TermId, iface: DeclId, t: TypeRef, args: Slice<TypeRef>, nested: bool) -> !ElabErr TermId {
+fn specialize(
+    fc: *Fcu<>,
+    original: TermId,
+    iface: DeclId,
+    t: TypeRef,
+    args: Slice<TypeRef>,
+    nested: bool,
+) -> !ElabErr TermId {
     specialize_ref(fc, TypeRef.with_env(original, t.env), iface, t, args, nested)!.core
 }
 
 -- A single substitution for the complete function gives all argument and
 -- result holes the same numbering, even if they occur in different orders.
-fn specialize_ref(fc: *Fcu<>, original: TypeRef, iface: DeclId, t: TypeRef, args: Slice<TypeRef>, nested: bool) -> !ElabErr TypeRef {
+fn specialize_ref(
+    fc: *Fcu<>,
+    original: TypeRef,
+    iface: DeclId,
+    t: TypeRef,
+    args: Slice<TypeRef>,
+    nested: bool,
+) -> !ElabErr TypeRef {
     let raw = sigs.function_core(fc, original.core).ok_or(ElabErr.InvalidCall)!;
-    let actual = fc.pool.try_instantiate(TypeRef.with_env(raw, original.env), args, .receiver = (iface, t), .open_function = not nested).unwrap();
+    let actual =
+        fc
+            .pool
+            .try_instantiate(
+                TypeRef.with_env(raw, original.env),
+                args,
+                .receiver = (iface, t),
+                .open_function = not nested,
+            )
+            .unwrap();
     let sig = actual.core;
     let count = fc.pool.extra_word(sig, 1usize).unwrap().as(usize);
     var words = Vec<u32>.new();
     var changed = false;
+
     for i in 0usize..fc.pool.extra_slice(sig).len_usize() {
         words.push(fc.pool.extra_word(sig, i).unwrap());
     }
@@ -36,6 +60,7 @@ fn specialize_ref(fc: *Fcu<>, original: TypeRef, iface: DeclId, t: TypeRef, args
     -- Its sort then follows the same rule as a freshly bound signature.
     for j in 0usize..count {
         continue while words.get(2usize + j) != TermId.TY_TYPE.raw_u32();
+
         let i = 2usize + count + j / 16usize;
         let prior? = words.get(i) else { continue; }
         let mask = 3u32.wrapping_shl((j % 16usize * 2usize).as(u32));
@@ -43,6 +68,7 @@ fn specialize_ref(fc: *Fcu<>, original: TypeRef, iface: DeclId, t: TypeRef, args
         words.set(i, value);
         changed = changed or value != prior;
     }
+
     let rebuilt = if changed { fc.pool.intern(RawTermTag.FUNCTION, 0u32, words.as_slice()) } else { sig }
     TypeRef.with_env(wrap_signature(fc, original.core, rebuilt)!, actual.env)
 }
@@ -57,7 +83,8 @@ fn wrap_signature(fc: *Fcu<>, original: TermId, sig: TermId) -> !ElabErr TermId 
         let wrapper = [wrap_signature(fc, child, sig)!.raw_u32(), slot];
         return fc.pool.intern(tag, 0u32, wrapper.as_slice());
     }
-    return error ElabErr.InvalidType while tag.raw < RawTermTag.COMPTIME_FUNCTION.raw or tag.raw > RawTermTag.NF_FUNCTION.raw;
+    return error ElabErr.InvalidType while tag.raw < RawTermTag.COMPTIME_FUNCTION.raw
+        or tag.raw > RawTermTag.NF_FUNCTION.raw;
     let child = TermId.from_raw(fc.pool.data_of(original)).ok_or(ElabErr.InvalidType)!;
     let wrapped = wrap_signature(fc, child, sig)!;
     fc.pool.alloc_term(tag, wrapped.raw_u32())
@@ -139,39 +166,49 @@ impl Interface {
         return error ElabErr.BudgetExhausted while depth >= 128u32;
         let pool = self.scope.*.fc.*.pool;
         let tag = pool.tag_of(term);
+
         if tag == RawTermTag.ASSOCIATED_TYPE or tag == RawTermTag.ASSOCIATED_VALUE {
             if self.evidence.* is facts? do {
                 let value = resolve_projection(self.scope.*, facts, term, self.phase.*)!;
                 return term while value == term;
+
                 return self.normalized(value, frames, depth + 1u32);
             }
             if self.slot(term, frames) is value? do {
                 return error ElabErr.InvalidDeclaration while value == term;
+
                 return self.normalized(value, frames, depth + 1u32);
             }
             self.delayed.* = true;
         }
+
         if data_is_term(tag) {
             let child = TermId.from_raw(pool.data_of(term)).ok_or(ElabErr.InvalidType)!;
             let inner = self.normalized(child, frames, depth + 1u32)!;
             return term while child == inner;
+
             return pool.alloc_term(tag, inner.raw_u32());
         }
         let n = pool.extra_slice(term).len_usize();
         return term while n == 0usize;
+
         let level = frames + (tag == RawTermTag.FUNCTION).select(1u32, 0u32);
         var words = Vec<u32>.new();
         var changed = false;
+
         for i in 0usize..n {
             let raw = pool.extra_word(term, i).unwrap();
             var word = raw;
+
             if pool.extra_is_term(term, i) {
                 let child = TermId.from_raw(raw).ok_or(ElabErr.InvalidType)!;
                 word = self.normalized(child, level, depth + 1u32)!.raw_u32();
             }
+
             changed = changed or word != raw;
             words.push(word);
         }
+
         return term while not changed;
         pool.intern(tag, 0u32, words.as_slice())
     }
@@ -183,12 +220,23 @@ fn row_contains(fc: *Fcu<>, declared: TermId, given: TermId, is_effect: bool) ->
     let pool = fc.pool;
     let limit = pool.extra_slice(declared).len_usize();
     var offset = 2usize;
+
     while offset < pool.extra_slice(given).len_usize() {
-        let width = if is_effect { 2usize + pool.extra_word(given, offset + 1usize).unwrap().as(usize) } else { 1usize }
+        let width = if is_effect {
+            2usize + pool.extra_word(given, offset + 1usize).unwrap().as(usize)
+        } else {
+            1usize
+        }
+
         var found = false;
         var at = 2usize;
         while at < limit {
-            let count = if is_effect { 2usize + pool.extra_word(declared, at + 1usize).unwrap().as(usize) } else { 1usize }
+            let count = if is_effect {
+                2usize + pool.extra_word(declared, at + 1usize).unwrap().as(usize)
+            } else {
+                1usize
+            }
+
             if count == width {
                 found = true;
                 for j in 0usize..count {
@@ -197,10 +245,12 @@ fn row_contains(fc: *Fcu<>, declared: TermId, given: TermId, is_effect: bool) ->
                         break;
                     }
                 }
+
                 break while found;
             }
             at += count;
         }
+
         return false while not found;
         offset += width;
     }
@@ -267,31 +317,40 @@ where
 
     -- Purity, receiver observations and view contracts are checked
     -- together by verify.conformance against the actual method body.
-    return error ElabErr.InvalidDeclaration while a.is_unsafe != z.is_unsafe or a.is_comptime != z.is_comptime;
+    return error ElabErr.InvalidDeclaration while a.is_unsafe != z.is_unsafe
+        or a.is_comptime != z.is_comptime;
     let nested = declared.ref.has_method_frame();
     return error ElabErr.InvalidDeclaration while nested != provided.ref.has_method_frame();
-    let instantiated = specialize(fc, signature(declared.ref)!, iface, TypeRef.pure_core(subject), args, nested)!;
+
+    let instantiated =
+        specialize(fc, signature(declared.ref)!, iface, TypeRef.pure_core(subject), args, nested)!;
     let expected = sigs.function_core(fc, instantiated).ok_or(ElabErr.InvalidDeclaration)!;
     let given = sigs.function_core(fc, signature(provided.ref)!).ok_or(ElabErr.InvalidDeclaration)!;
     return while expected == given;
+
     let count = pool.extra_word(expected, 1usize).unwrap().as(usize);
     let width = pool.extra_slice(expected).len_usize();
     return error ElabErr.TypeMismatch while pool.extra_word(given, 1usize).unwrap().as(usize) != count
         or pool.extra_slice(given).len_usize() != width;
     var scope = b.nested(iface)!;
     var instance = Interface { scope: scope.ref, subject: subject, args: args, slots: slots }
+
     for i in 0usize..width {
         let left = pool.extra_word(expected, i).unwrap();
         let right = pool.extra_word(given, i).unwrap();
         continue while left == right;
         return error ElabErr.TypeMismatch while i == 1usize or i >= count + 2usize;
         instance.delayed = false;
+
         let frames = nested.select(1u32, 0u32);
-        let want = instance.ref.normalized(TermId.from_raw(left).ok_or(ElabErr.InvalidType)!, frames, 0u32)!;
-        let actual = instance.ref.normalized(TermId.from_raw(right).ok_or(ElabErr.InvalidType)!, frames, 0u32)!;
+        let want =
+            instance.ref.normalized(TermId.from_raw(left).ok_or(ElabErr.InvalidType)!, frames, 0u32)!;
+        let actual =
+            instance.ref.normalized(TermId.from_raw(right).ok_or(ElabErr.InvalidType)!, frames, 0u32)!;
         continue while want == actual;
         continue while i == 0usize and compatible_result(fc, want, actual);
         return error ElabErr.TypeMismatch while not instance.delayed;
+
         let queue = pending.ok_or(ElabErr.UnresolvedMandatoryObligation)!;
         queue
             .push(
@@ -348,7 +407,12 @@ fn projection_input(fc: *Fcu<>, projection: TypeRef, i: usize) -> !ElabErr TypeR
     fc.pool.try_instantiate(TypeRef.with_env(core, projection.env), Slice<TypeRef>.empty()).unwrap()
 }
 
-fn resolve_projection_ref(b: *Binder, facts: *UnitElab<>, projection: TypeRef, phase: StagePhase) -> !ElabErr TypeRef {
+fn resolve_projection_ref(
+    b: *Binder,
+    facts: *UnitElab<>,
+    projection: TypeRef,
+    phase: StagePhase,
+) -> !ElabErr TypeRef {
     let term = projection.core;
     let fc = b.fc.*;
     let pool = fc.pool;
@@ -357,14 +421,26 @@ fn resolve_projection_ref(b: *Binder, facts: *UnitElab<>, projection: TypeRef, p
     let receiver = projection_input(fc, projection, 2usize)!;
     let i = member_index(b, iface, member).ok_or(ElabErr.InvalidDeclaration)!;
     return error ElabErr.InvalidDeclaration while i > u16.MAX.as(usize);
+
     var args = Vec<TypeRef>.new();
     for j in 4usize..pool.extra_slice(term).len_usize() {
         args.push(projection_input(fc, projection, j)!);
     }
+
     var pt = PerThread<fc>.new(0u8);
     let outcome =
         luna_resolution
-            .normalize_assoc_type(pt.ref, receiver, iface, i.as(u16), phase, facts.overlay, facts.inf, facts.ptc, .trait_args = args.as_slice());
+            .normalize_assoc_type(
+                pt.ref,
+                receiver,
+                iface,
+                i.as(u16),
+                phase,
+                facts.overlay,
+                facts.inf,
+                facts.ptc,
+                .trait_args = args.as_slice(),
+            );
     return outcome match {
         .normalized(t) or .rigid_projection(t) => t,
         .budget_exceeded => error ElabErr.BudgetExhausted,
@@ -405,7 +481,15 @@ fn validate_pair(fc: *Fcu<>, file: UnitInput, row: luna_fcu.ImplEntry, pair: Met
         slots.push(fc.impl_index.term(i).ok_or(ElabErr.InvalidDeclaration)!);
     }
     var projections = Vec<ProjectionObligation>.new();
-    check(binding.ref, row.trait_decl, row.subject, args.as_slice(), slots.as_slice(), pair, projections.ref)!;
+    check(
+        binding.ref,
+        row.trait_decl,
+        row.subject,
+        args.as_slice(),
+        slots.as_slice(),
+        pair,
+        projections.ref,
+    )!;
     for i in 0usize..projections.len() {
         discharge(fc, file, projections.get(i).unwrap())!;
     }
@@ -413,60 +497,92 @@ fn validate_pair(fc: *Fcu<>, file: UnitInput, row: luna_fcu.ImplEntry, pair: Met
 
 -- A method can reference a constrained nominal whose evidence is supplied
 -- by a later file. Never ask an incomplete candidate index for that proof.
-pub fn validate_methods(fc: *Fcu<>, inputs: Slice<UnitInput>, pending: Slice<SignatureObligation>) -> #emit_diag !ElabErr void {
+pub fn validate_methods(
+    fc: *Fcu<>,
+    inputs: Slice<UnitInput>,
+    pending: Slice<SignatureObligation>,
+) -> #emit_diag !ElabErr void {
     var failed = false;
     var rows = HashMap<DeclId, usize>.new();
     for i in 0usize..fc.impl_index.len() {
         let row = fc.impl_index.entry(i).unwrap();
         let _ = rows.insert(row.impl_decl, i);
     }
+
     for i in 0usize..pending.len() {
         let entry = pending[i];
         let owner = entry.owner.*;
         let .method(pair) = entry.goal.* else {
             var origin: ?UnitInput = null;
+
             for j in 0usize..inputs.len() {
                 continue while inputs[j].*.owner(owner).is_none();
                 origin = inputs[j].*;
                 break;
             }
+
             let file = origin.ok_or(ElabErr.InvalidDeclaration)!;
             if entry.goal.* is .derivation(node) do {
                 derivation.check(fc, file, owner, node)! {
                     _ => {
-                        infra_headers.diagnostic(file, node, 5201u16, "derivation strategy requirement is not satisfied")#;
+                        infra_headers
+                            .diagnostic(
+                                file,
+                                node,
+                                5201u16,
+                                "derivation strategy requirement is not satisfied",
+                            )#;
                         failed = true;
                     },
                 }
                 continue;
             }
-            let .application(callee, formal, frames) = entry.goal.* else { return error ElabErr.InvalidDeclaration; }
+
+            let .application(callee, formal, frames) = entry.goal.* else {
+                return error ElabErr.InvalidDeclaration;
+            }
+
             var caller = Binder.open(fc, file, owner)!;
             caller.frames = frames;
             var target = caller.nested(callee)!;
             requirements.application(caller.ref, target.ref, formal, entry.inputs.as_slice())! {
                 _ => {
-                    infra_headers.diagnostic(file, caller.owner.node, 5201u16, "implementation does not satisfy the applied type's constraints")#;
+                    infra_headers
+                        .diagnostic(
+                            file,
+                            caller.owner.node,
+                            5201u16,
+                            "implementation does not satisfy the applied type's constraints",
+                        )#;
                     failed = true;
                 },
             }
             continue;
         }
+
         let index = rows.get(owner).ok_or(ElabErr.InvalidDeclaration)!;
         let row = fc.impl_index.entry(index).unwrap();
         var found = false;
+
         for j in 0usize..inputs.len() {
             let file = inputs[j].*;
             let method? = file.owner(pair.implementation) else { continue; }
             found = true;
             validate_pair(fc, file, row, pair)! {
                 _ => {
-                    infra_headers.diagnostic(file, method.node, 5201u16, "method signature does not implement the selected interface")#;
+                    infra_headers
+                        .diagnostic(
+                            file,
+                            method.node,
+                            5201u16,
+                            "method signature does not implement the selected interface",
+                        )#;
                     failed = true;
                 },
             }
             break;
         }
+
         return error ElabErr.InvalidDeclaration while not found;
     }
     return error ElabErr.TypeMismatch while failed;

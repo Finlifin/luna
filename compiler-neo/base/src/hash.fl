@@ -31,7 +31,9 @@ impl Send for Digest128 {}
 impl Sync for Digest128 {}
 
 impl Digest128 {
-    pub const ZERO: Self = Self { bytes: [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8] }
+    pub const ZERO: Self = Self {
+        bytes: [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8],
+    }
 
     pub fn from_blake3_256(full: Array<u8, 32usize>) -> Self {
         var out = Array<u8, 16usize>.from_repeat(0u8);

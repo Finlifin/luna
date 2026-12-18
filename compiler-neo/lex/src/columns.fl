@@ -23,14 +23,23 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    fn payload_for(*self, kind: TokenKind, text: str, strings: *StringPool<.A = SA, .allocator = salloc>) -> ![AllocErr, LexErr] u32
+    fn payload_for(
+        *self,
+        kind: TokenKind,
+        text: str,
+        strings: *StringPool<.A = SA, .allocator = salloc>,
+    ) -> ![AllocErr, LexErr] u32
     where
         SA: Type,
         requires SA :- Allocator,
         quote salloc: lift *SA,
     {
         if kind == TokenKind.ident or kind == TokenKind.interp_ident {
-            let name = if kind == TokenKind.interp_ident { text.slice(1u64, text.byte_length()).unwrap() } else { text }
+            let name = if kind == TokenKind.interp_ident {
+                text.slice(1u64, text.byte_length()).unwrap()
+            } else {
+                text
+            }
             let sym = strings.try_intern(name)! {
                 BaseErr.SymbolTableOverflow => return error LexErr.TokenLimitExceeded,
                 BaseErr.BufferOverflow or BaseErr.InvalidUtf8Slice => return error LexErr.SpanOverflow,
@@ -64,7 +73,12 @@ where
 
     -- The stream is private until EOF, so an allocation failure drops all
     -- partial tables and never publishes misaligned rows to a caller.
-    fn scan(*self, text: str, strings: *StringPool<.A = SA, .allocator = salloc>, limit: usize) -> #emit_diag ![AllocErr, LexErr] void
+    fn scan(
+        *self,
+        text: str,
+        strings: *StringPool<.A = SA, .allocator = salloc>,
+        limit: usize,
+    ) -> #emit_diag ![AllocErr, LexErr] void
     where
         SA: Type,
         requires SA :- Allocator,
@@ -75,27 +89,43 @@ where
         var modes = Vec<LexMode, .A = A, .allocator = alloc>.new();
         var gap = 0u32;
         var newline: ?u32 = null;
+
         while true {
             let start = cur.pos;
             let mode = modes.last().unwrap_or(LexMode.normal);
             let step = cur.read_step(mode, file)#;
             let size = cur.pos - start;
+
             if step is .trivia(piece) do {
                 if piece == TriviaKind.newline and newline.is_none() {
                     newline = self.trivia.len().as(u32);
                 }
+
                 self.trivia.try_push(TriviaPiece { kind: piece, start: start.as(u32), len: size.as(u32) })!;
                 continue;
             }
+
             let .token(kind) = step else { continue; }
             return error LexErr.TokenLimitExceeded while self.hot.len() >= u32.MAX.as(usize);
             return error LexErr.SpanOverflow while SourceSpan<map, file>.from_raw(start, size).is_none();
             update_modes(modes.ref, kind, limit)!;
+
             if kind == TokenKind.invalid and cur.at_end() {
                 modes.clear();
             }
+
             let payload = self.payload_for(kind, cur.since(start), strings)!;
-            self.append(TokenHotRow { kind: kind, payload: payload, byte_start: start.as(u32), byte_len: size.as(u32) }, gap, newline)!;
+            self
+                .append(
+                    TokenHotRow {
+                        kind: kind,
+                        payload: payload,
+                        byte_start: start.as(u32),
+                        byte_len: size.as(u32),
+                    },
+                    gap,
+                    newline,
+                )!;
             break while kind.is_eof();
             cur.remember(kind);
             gap = self.trivia.len().as(u32);

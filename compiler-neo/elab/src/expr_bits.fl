@@ -13,7 +13,9 @@ use unit_elab.ElabErr;
 
 impl:bits Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     fn bit_vector(*self, t: TypeRef) -> bool = fc.pool.tag_of(t.core) == RawTermTag.PRIMITIVE_BITVEC;
-    fn bit_domain(*self, width: u32) -> TypeRef = ty(fc.pool.alloc_term(RawTermTag.PRIMITIVE_BITVEC, width));
+
+    fn bit_domain(*self, width: u32) -> TypeRef =
+        ty(fc.pool.alloc_term(RawTermTag.PRIMITIVE_BITVEC, width));
 
     fn bit_width(*self, t: TypeRef) -> !ElabErr u32 {
         if self.nominal(t.core) is d? do {
@@ -43,10 +45,14 @@ impl:bits Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         let domain = ty(target);
         let input = self.value_type(source);
         return source while input == domain;
+
         let old = fc.pool.data_of(input.core);
         let width = self.bit_width(domain)!;
         let integer = fc.pool.integer_shape(target);
-        let widen = self.bit_vector(domain) or target == TermId.TY_USIZE or (integer.is_some() and not integer.unwrap().signed);
+        let widen =
+            self.bit_vector(domain)
+                or target == TermId.TY_USIZE
+                or (integer.is_some() and not integer.unwrap().signed);
         return error ElabErr.TypeMismatch while old > width or (old < width and not widen);
 
         -- A character and a nominal layout may carry validity constraints.
@@ -61,6 +67,7 @@ impl:bits Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         -- widening as a zero prefix so both the VM and native consumers
         -- see which high bits are known zero.
         var bits = source;
+
         if old < width {
             let high = self.bit_value(n, self.bit_domain(width - old), 0u128)!;
             let full = self.bit_domain(width);
@@ -98,7 +105,8 @@ impl:bits Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         return error ElabErr.TypeMismatch while not self.bit_vector(rhs);
         let inputs = pack2(a.raw_u32(), b.raw_u32());
         if symbol == "++" {
-            let width = fc.pool.data_of(t.core).checked_add(fc.pool.data_of(rhs.core)).ok_or(ElabErr.InvalidType)!;
+            let width =
+                fc.pool.data_of(t.core).checked_add(fc.pool.data_of(rhs.core)).ok_or(ElabErr.InvalidType)!;
             return self.emit(n, RawOp.BIT_CONCAT, inputs, self.bit_domain(width));
         }
         return error ElabErr.TypeMismatch while t != rhs;
@@ -133,7 +141,11 @@ impl:bits Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         let explicit = range.flags % 2u16 != 0u16;
         let lo = if explicit { self.bit_endpoint(self.child(range, 0usize)!, width)! } else { 0u32 }
         let index = explicit.select(1usize, 0usize);
-        var hi = if index < range.children.len_usize() { self.bit_endpoint(self.child(range, index)!, width)! } else { width }
+        var hi = if index < range.children.len_usize() {
+            self.bit_endpoint(self.child(range, index)!, width)!
+        } else {
+            width
+        }
         if range.flags >= 2u16 {
             return error ElabErr.InvalidExpression while hi >= width;
             hi += 1u32;
@@ -155,23 +167,34 @@ impl:bits Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             pointer = value;
             self.pointee(self.value_type(value)).ok_or(ElabErr.InvalidExpression)!
         } else {
-            let (slot, t) = if self.kind(root) == .projection { self.place_root(root, fields.ref)! } else { self.writable_local(root)! }
+            let (
+                slot,
+                t,
+            ) = if self.kind(root) == .projection {
+                self.place_root(root, fields.ref)!
+            } else {
+                self.writable_local(root)!
+            }
+
             return error ElabErr.InvalidExpression while self.capture(slot).is_some();
             local = slot;
             t
         }
+
         return error ElabErr.InvalidType while storage.core == TermId.TY_CHAR or storage.has_runtime_env();
         if self.nominal(storage.core).is_some() {
             let owner = self.input.*.owner(self.source_owner()).ok_or(ElabErr.InvalidDeclaration)!;
             return error ElabErr.InvalidExpression while self.unsafe_scope.* != self.frames.len()
                 and not (owner.modifiers.is_unsafe and self.frames.is_empty());
         }
+
         let width = self.bit_width(storage)!;
         var dynamic: ?ExprId = null;
         let (lo, hi) = if self.kind(index) == .range_expr {
             self.bit_slice(self.node(index), width)!
         } else {
             let offset = self.check(index, ty(TermId.TY_USIZE))!;
+
             if literals.literal_index(self.unit.*.body.body, offset) is i? do {
                 return error ElabErr.InvalidExpression while i >= width.as(u64);
                 (i.as(u32), i.as(u32) + 1u32)
@@ -180,20 +203,24 @@ impl:bits Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 (0u32, 1u32)
             }
         }
+
         let rhs = self.check(self.child(n, 1usize)!, self.bit_domain(hi - lo))!;
         var words = Vec<BodyOperand>.new();
         let out = ty(TermId.TY_VOID);
+
         if local is slot? do {
             words.push(.ty(storage));
             if dynamic.is_none() {
                 words.push(.word(lo));
                 words.push(.word(hi));
             }
+
             words.push(.local(slot));
             words.push(.word(fields.len().as(u32)));
             if dynamic.is_some() {
                 words.push(.word(1u32));
             }
+
             for i in 0usize..fields.len() {
                 let field = fields.get(i).unwrap();
                 if field.decl is d? do {
@@ -201,6 +228,7 @@ impl:bits Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 } else {
                     words.push(.absent);
                 }
+
                 words.push(.word(field.index.as(u32)));
             }
             if dynamic.is_none() {
@@ -210,6 +238,7 @@ impl:bits Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             words.push(.expr(rhs));
             words.push(.word(1u32));
         }
+
         if dynamic is offset? do {
             words.push(.word(1u32));
             words.push(.expr(offset));
@@ -218,6 +247,7 @@ impl:bits Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             words.push(.word(lo));
             words.push(.word(hi));
         }
+
         if pointer is p? do {
             return self.packet(n, RawOp.BIT_WRITE_PTR, .expr(p), words.as_slice(), out);
         }
@@ -232,7 +262,8 @@ impl:bits Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             if literals.literal_index(self.unit.*.body.body, offset) is i? do {
                 return error ElabErr.InvalidExpression while i >= width.as(u64);
             }
-            return self.emit(n, RawOp.BIT_INDEX, pack2(base.raw_u32(), offset.raw_u32()), self.bit_domain(1u32));
+            return self
+                .emit(n, RawOp.BIT_INDEX, pack2(base.raw_u32(), offset.raw_u32()), self.bit_domain(1u32));
         }
         let (lo, hi) = self.bit_slice(self.node(position), width)!;
         let out = self.bit_domain(hi - lo);
@@ -247,20 +278,54 @@ impl:bits Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
 
 test bitvec_reads_have_logical_width_and_reject_implicit_truncation {
     var code = 0u16;
-    let body = expr_tests.program("fn run(v:u8) -> u32 { let b = v'bitvec; let m = b and not b; (m[0..4] ++ b[4..8]).as(u32) }", code.ref).unwrap();
+    let body =
+        expr_tests
+            .program(
+                "fn run(v:u8) -> u32 { let b = v'bitvec; let m = b and not b; (m[0..4] ++ "
+                "b[4..8]).as(u32) }",
+                code.ref,
+            )
+            .unwrap();
     std.panic.assert(expr_tests.contains(body.ref, RawOp.BIT_SLICE));
     std.panic.assert(expr_tests.contains(body.ref, RawOp.BIT_CONCAT));
     std.panic.assert(expr_tests.contains(body.ref, RawOp.TAKE_VIEW));
     std.panic.assert(expr_tests.contains(body.ref, RawOp.UNARY_CONV));
-    std.panic.assert(expr_tests.program("fn f(x:u32) -> u8 { x'bitvec.as(u8) }", code.ref) matches error ElabErr.TypeMismatch);
-    std.panic.assert(expr_tests.program("fn f(x:u8) -> u16 { x'bitvec[0..9].as(u16) }", code.ref) matches error ElabErr.InvalidExpression);
-    std.panic.assert(expr_tests.program("fn f(x:u8) -> bool { x'bitvec == 256 }", code.ref) matches error ElabErr.TypeMismatch);
-    std.panic.assert(expr_tests.program("fn f(x:u32) -> char { x'bitvec.as(char) }", code.ref) matches error ElabErr.InvalidExpression);
+    std
+        .panic
+        .assert(
+            expr_tests.program("fn f(x:u32) -> u8 { x'bitvec.as(u8) }", code.ref)
+                matches error ElabErr.TypeMismatch,
+        );
+    std
+        .panic
+        .assert(
+            expr_tests.program("fn f(x:u8) -> u16 { x'bitvec[0..9].as(u16) }", code.ref)
+                matches error ElabErr.InvalidExpression,
+        );
+    std
+        .panic
+        .assert(
+            expr_tests.program("fn f(x:u8) -> bool { x'bitvec == 256 }", code.ref)
+                matches error ElabErr.TypeMismatch,
+        );
+    std
+        .panic
+        .assert(
+            expr_tests.program("fn f(x:u32) -> char { x'bitvec.as(char) }", code.ref)
+                matches error ElabErr.InvalidExpression,
+        );
 }
 
 test bitvec_zero_extension_and_reinterpretation_reach_the_vm {
     var code = 0u16;
-    let body = expr_tests.program("fn run() -> u32 { inline if 0xFAu8'bitvec[0..4].as(u16) == 10u16 { 42u32 } else { 0u32 } }", code.ref).unwrap();
+    let body =
+        expr_tests
+            .program(
+                "fn run() -> u32 { inline if 0xFAu8'bitvec[0..4].as(u16) == 10u16 { 42u32 } else { "
+                "0u32 } }",
+                code.ref,
+            )
+            .unwrap();
     std.panic.assert_eq(literals.literal_index(body.ref, ExprId.new(0u32).unwrap()).unwrap(), 42u64);
 }
 
@@ -269,15 +334,37 @@ test bitvec_writes_preserve_snapshots_and_check_place_authority {
     let body =
         expr_tests
             .program(
-                "fn run() -> u32 { inline if comptime { var x = 0x1234u16; x'bitvec[4..12] = x'bitvec[0..8]; x } == 0x1344u16 {42u32} else {0u32} }",
+                "fn run() -> u32 { inline if comptime { var x = 0x1234u16; x'bitvec[4..12] = "
+                "x'bitvec[0..8]; x } == 0x1344u16 {42u32} else {0u32} }",
                 code.ref,
             )
             .unwrap();
     std.panic.assert_eq(literals.literal_index(body.ref, ExprId.new(0u32).unwrap()).unwrap(), 42u64);
-    let write = expr_tests.program("fn set(p:*u16, i:usize) { p.*'bitvec[1..5] = 3; var bits = p.*'bitvec; bits[i] = 1; }", code.ref).unwrap();
+    let write =
+        expr_tests
+            .program(
+                "fn set(p:*u16, i:usize) { p.*'bitvec[1..5] = 3; var bits = p.*'bitvec; bits[i] = 1; }",
+                code.ref,
+            )
+            .unwrap();
     std.panic.assert(expr_tests.contains(write.ref, RawOp.BIT_WRITE_PTR));
     std.panic.assert(expr_tests.contains(write.ref, RawOp.BIT_UPDATE));
-    std.panic.assert(expr_tests.program("fn bad() { let n = 1u8; n'bitvec[0] = 1; }", code.ref) matches error ElabErr.InvalidExpression);
-    std.panic.assert(expr_tests.program("fn bad() { var n = 1u8; n'bitvec[0] = 2; }", code.ref) matches error ElabErr.TypeMismatch);
-    std.panic.assert(expr_tests.program("fn bad(c:*char) { c.*'bitvec[0] = 1; }", code.ref) matches error ElabErr.InvalidType);
+    std
+        .panic
+        .assert(
+            expr_tests.program("fn bad() { let n = 1u8; n'bitvec[0] = 1; }", code.ref)
+                matches error ElabErr.InvalidExpression,
+        );
+    std
+        .panic
+        .assert(
+            expr_tests.program("fn bad() { var n = 1u8; n'bitvec[0] = 2; }", code.ref)
+                matches error ElabErr.TypeMismatch,
+        );
+    std
+        .panic
+        .assert(
+            expr_tests.program("fn bad(c:*char) { c.*'bitvec[0] = 1; }", code.ref)
+                matches error ElabErr.InvalidType,
+        );
 }

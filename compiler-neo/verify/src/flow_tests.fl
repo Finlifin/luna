@@ -9,8 +9,18 @@ use passes.{CleanupKind, VerifyErr}
 use std.prelude.*;
 
 fn id(n: u32) -> DeclId = DeclId.new(n).unwrap();
+
 fn typed(t: TermId) -> TypeRef = TypeRef.pure_core(t);
-fn param(t: TypeRef) -> LocalMeta = LocalMeta { name: SymId.EMPTY, ty: t, is_param: true, is_mutable: true, is_env_param: false, is_comptime: false }
+
+fn param(t: TypeRef) -> LocalMeta =
+    LocalMeta {
+        name: SymId.EMPTY,
+        ty: t,
+        is_param: true,
+        is_mutable: true,
+        is_env_param: false,
+        is_comptime: false,
+    }
 
 fn record(subject: TypeRef, iface: DeclId) -> BodyWitnessRecord =
     BodyWitnessRecord {
@@ -109,14 +119,29 @@ test destructor_precedes_fields_and_requires_frozen_witness {
         let body = b.finish(root).unwrap();
         let graph = build_cfg(body.ref).unwrap();
         if i == 0usize {
-            std.panic.assert(verify_affine_cleanup(pt.ref, body.ref, graph.ref, ov.ref) matches error VerifyErr.MissingWitness);
+            std
+                .panic
+                .assert(
+                    verify_affine_cleanup(pt.ref, body.ref, graph.ref, ov.ref)
+                        matches error VerifyErr.MissingWitness,
+                );
             continue;
         }
         let plan = verify_affine_cleanup(pt.ref, body.ref, graph.ref, ov.ref).unwrap();
         std.panic.assert_eq(plan.sites.len(), 3usize);
         std.panic.assert_eq(plan.sites.get(0usize).unwrap().kind, CleanupKind.drop_local(slot));
-        std.panic.assert_eq(plan.sites.get(1usize).unwrap().kind, CleanupKind.drop_field { local: slot, field_idx: 1u16 });
-        std.panic.assert_eq(plan.sites.get(2usize).unwrap().kind, CleanupKind.drop_field { local: slot, field_idx: 0u16 });
+        std
+            .panic
+            .assert_eq(
+                plan.sites.get(1usize).unwrap().kind,
+                CleanupKind.drop_field { local: slot, field_idx: 1u16 },
+            );
+        std
+            .panic
+            .assert_eq(
+                plan.sites.get(2usize).unwrap().kind,
+                CleanupKind.drop_field { local: slot, field_idx: 0u16 },
+            );
         std.panic.assert_eq(plan.sites.get(1usize).unwrap().witness, inner_w);
         std.panic.assert_eq(plan.drop_glue_roots.len(), 2usize);
     }
@@ -304,7 +329,11 @@ test guard_failure_transfers_to_the_second_arms_distinct_binding {
     let guard = b.push_expr(RawOp.LIT_BOOL, 0u64, typed(TermId.TY_BOOL));
     let x = b.local_read(arm1).unwrap();
     let y = b.local_read(arm2).unwrap();
-    let arms = [luna_body_ir.MatchArm { pattern: a, guard: guard, body: x }, luna_body_ir.MatchArm { pattern: c, body: y }];
+    let arms =
+        [
+            luna_body_ir.MatchArm { pattern: a, guard: guard, body: x },
+            luna_body_ir.MatchArm { pattern: c, body: y },
+        ];
     let pi = b.compile_match(token, arms.as_slice()).unwrap();
     let root = b.match_expr(value, pi, token).unwrap();
     let body = b.finish(root).unwrap();
@@ -342,7 +371,17 @@ test repeated_observation_retains_noncopy_captures_for_reverse_cleanup {
     let observe_y = b.push_expr(RawOp.ADDRESS_OF, y.raw_u32().as(u64), addr);
     let value = b.push_expr(RawOp.LIT_U64, 0u64, num);
     let result = b.block([observe_x, observe_y].as_slice(), value, num).unwrap();
-    let packet = [BodyOperand.word(0u32), .word(2u32), .local(first), .ty(token), .absent, .local(second), .ty(token), .absent];
+    let packet =
+        [
+            BodyOperand.word(0u32),
+            .word(2u32),
+            .local(first),
+            .ty(token),
+            .absent,
+            .local(second),
+            .ty(token),
+            .absent,
+        ];
     let closure = b.packet_expr(RawOp.CLOSURE, .expr(result), packet.as_slice(), ty).unwrap();
     let bind = b.push_expr(RawOp.LET, pack2(cb.raw_u32(), closure.raw_u32()), typed(TermId.TY_VOID));
     let callee = b.local_read(cb).unwrap();
@@ -437,7 +476,12 @@ test inherited_linear_responsibility_ends_when_its_field_is_transferred {
     let plan = verify_affine_cleanup(pt.ref, body.ref, graph.ref, ov.ref).unwrap();
     std.panic.assert(plan.sites.is_empty());
     ov.push_local_impl(local_impl(wrapped, iface));
-    std.panic.assert(verify_affine_cleanup(pt.ref, body.ref, graph.ref, ov.ref) matches error VerifyErr.UnconsumedLinear(_));
+    std
+        .panic
+        .assert(
+            verify_affine_cleanup(pt.ref, body.ref, graph.ref, ov.ref)
+                matches error VerifyErr.UnconsumedLinear(_),
+        );
 }
 
 test partial_move_depends_on_the_destructor_receiver_footprint {
@@ -505,7 +549,9 @@ test nested_enum_array_payloads_drop_in_reverse_order {
     let tagged = fc.pool.alloc_term(RawTermTag.NOMINAL_NULLARY, variant.raw_u32());
     let held = typed(fc.pool.alloc_term(RawTermTag.NOMINAL_NULLARY, outer.raw_u32()));
     std.panic.assert(fc.decls.set_fields(list, Slice<TermId>.empty(), .kind = .array));
-    std.panic.assert(fc.decls.set_fields(variant, [TermId.TY_UNIT, array].as_slice(), .kind = .enumeration));
+    std
+        .panic
+        .assert(fc.decls.set_fields(variant, [TermId.TY_UNIT, array].as_slice(), .kind = .enumeration));
     std.panic.assert(fc.decls.set_fields(outer, [tagged].as_slice()));
     var pt = PerThread<unit.ref>.new(0u8);
     var ov = ImplOverlay<>.new();
@@ -551,10 +597,18 @@ test nested_store_cannot_reinstall_a_moved_parent {
         let replacement = b.push_local(param(token)).unwrap();
         let x = b.local_read(slot).unwrap();
         let inner = b.push_expr(RawOp.FIELD, pack2(x.raw_u32(), 0u32), pair);
-        let moved = if n == 0u32 { inner } else { b.push_expr(RawOp.FIELD, pack2(inner.raw_u32(), 0u32), token) }
+        let moved = if n == 0u32 {
+            inner
+        } else {
+            b.push_expr(RawOp.FIELD, pack2(inner.raw_u32(), 0u32), token)
+        }
         let fresh = b.local_read(replacement).unwrap();
-        let packet = [BodyOperand.local(slot), .word(2u32), .decl(outer), .word(0u32), .decl(sub), .word(n % 2u32)];
-        let assign = b.packet_expr(RawOp.ASSIGN_PLACE, .expr(fresh), packet.as_slice(), typed(TermId.TY_VOID)).unwrap();
+        let packet =
+            [BodyOperand.local(slot), .word(2u32), .decl(outer), .word(0u32), .decl(sub), .word(n % 2u32)];
+        let assign =
+            b
+                .packet_expr(RawOp.ASSIGN_PLACE, .expr(fresh), packet.as_slice(), typed(TermId.TY_VOID))
+                .unwrap();
         let later = b.local_read(slot).unwrap();
         let root = b.block([moved, assign].as_slice(), later, held).unwrap();
         let body = b.finish(root).unwrap();
@@ -607,7 +661,12 @@ test ignored_match_and_destructured_temporaries_require_consumption {
         var linear = ImplOverlay<>.new();
         linear.register(.resource(.linear), iface);
         linear.push_local_impl(local_impl(token, iface));
-        std.panic.assert(verify_affine_cleanup(pt.ref, body.ref, cfg.ref, linear.ref) matches error VerifyErr.UnconsumedLinear(_));
+        std
+            .panic
+            .assert(
+                verify_affine_cleanup(pt.ref, body.ref, cfg.ref, linear.ref)
+                    matches error VerifyErr.UnconsumedLinear(_),
+            );
         var dropping = ImplOverlay<>.new();
         dropping.register(.resource(.drop), iface);
         dropping.push_local_impl(local_impl(token, iface));
@@ -673,7 +732,8 @@ test captured_replacement_destroys_the_old_value_and_retains_the_new_one {
     let slot = b.push_local(param(token)).unwrap();
     let cb = b.push_local(local(ty)).unwrap();
     let wi = b.push_witness(record(token, iface)).unwrap();
-    let value = b.packet_expr(RawOp.RECORD, .decl(item), [BodyOperand.word(0u32)].as_slice(), token).unwrap();
+    let value =
+        b.packet_expr(RawOp.RECORD, .decl(item), [BodyOperand.word(0u32)].as_slice(), token).unwrap();
     let assign = b.push_expr(RawOp.ASSIGN_CAPTURE, pack2(0u32, value.raw_u32()), ret);
     let packet = [BodyOperand.word(0u32), .word(1u32), .local(slot), .ty(token), .absent];
     let closure = b.packet_expr(RawOp.CLOSURE, .expr(assign), packet.as_slice(), ty).unwrap();

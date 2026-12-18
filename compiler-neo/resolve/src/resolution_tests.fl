@@ -7,7 +7,15 @@ use luna_base.{DeclId, ModuleId, PackageId, StringPool, SymId, emit_diag}
 use luna_lex.TokenId;
 use luna_syntax.{AstId, AstNodeView, AstTag}
 use ordered_map.OrderedSet;
-use scopes.{BindingTarget, ExportSlotKey, ModuleTree, PackageSetBase, PathAnchor, ResolveErr, ResolvedPackageSet}
+use scopes.{
+    BindingTarget,
+    ExportSlotKey,
+    ModuleTree,
+    PackageSetBase,
+    PathAnchor,
+    ResolveErr,
+    ResolvedPackageSet,
+}
 use source_map.SourceMap;
 use sources.PackageSources;
 use std.prelude.*;
@@ -19,7 +27,11 @@ fn sym(pool: *StringPool<>, text: str) -> SymId {
     }
 }
 
-fn build(packages: Slice<PackageSources>, sources: *SourceMap<>, strings: *StringPool<>) -> !ResolveErr PackageSetBase<> {
+fn build(
+    packages: Slice<PackageSources>,
+    sources: *SourceMap<>,
+    strings: *StringPool<>,
+) -> !ResolveErr PackageSetBase<> {
     build_package_set_base(packages, sources, strings)# {
         emit_diag(_) => {},
     }
@@ -62,7 +74,8 @@ test modules_use_vfs_and_exact_negative_dependencies {
         _ => std.panic.panic("snapshot"),
     }
     let pkg = PackageId.new(0u16).unwrap();
-    let input = PackageSources.from_snapshot(pkg, sym(strings.ref, "app"), snap.ref, "src/lib.fl", sources.ref)! {
+    let input = PackageSources
+        .from_snapshot(pkg, sym(strings.ref, "app"), snap.ref, "src/lib.fl", sources.ref)! {
         _ => std.panic.panic("map files"),
     }
     let packages = [input];
@@ -85,7 +98,13 @@ test modules_use_vfs_and_exact_negative_dependencies {
     }
     std.panic.assert(lookup.unwrap() == target);
     std.panic.assert(base.tree.invalidated(user, ExportSlotKey { module: provider, name: value }));
-    std.panic.assert(not base.tree.invalidated(user, ExportSlotKey { module: provider, name: sym(strings.ref, "other") }));
+    std
+        .panic
+        .assert(
+            not base
+                .tree
+                .invalidated(user, ExportSlotKey { module: provider, name: sym(strings.ref, "other") }),
+        );
     let path = [sym(strings.ref, "api"), value];
     let found = base.tree.resolve_path(user, .package_anchor, path.as_slice())! {
         _ => std.panic.panic("rooted path"),
@@ -98,7 +117,11 @@ test forbid_public_glob {
     var strings = StringPool<>.new();
     let entry = sources.add("lib.fl", "pub mod api {} pub use api.*;");
     let packages = [PackageSources.new(PackageId.new(0u16).unwrap(), sym(strings.ref, "app"), entry)];
-    std.panic.assert(build(packages.as_slice(), sources.ref, strings.ref) matches error ResolveErr.PublicGlobImport);
+    std
+        .panic
+        .assert(
+            build(packages.as_slice(), sources.ref, strings.ref) matches error ResolveErr.PublicGlobImport,
+        );
 }
 
 test implicit_preludes_skip_self_and_std {
@@ -112,10 +135,23 @@ test implicit_preludes_skip_self_and_std {
         text.push_str(fields[i].*);
         text.push_str(" = 1; }");
         let file = sources.add(names[i].*, text.as_str());
-        inputs.push(PackageSources.new(PackageId.new(i.as(u16)).unwrap(), sym(strings.ref, names[i].*), file, .is_sysroot = true));
+        inputs
+            .push(
+                PackageSources
+                    .new(
+                        PackageId.new(i.as(u16)).unwrap(),
+                        sym(strings.ref, names[i].*),
+                        file,
+                        .is_sysroot = true,
+                    ),
+            );
     }
     let client = sources.add("app/lib.fl", "pub mod inner {}");
-    inputs.push(PackageSources.new(PackageId.new(6u16).unwrap(), sym(strings.ref, "app"), client, .auto_prelude = false));
+    inputs
+        .push(
+            PackageSources
+                .new(PackageId.new(6u16).unwrap(), sym(strings.ref, "app"), client, .auto_prelude = false),
+        );
     std.panic.assert(not inputs[6usize].auto_prelude.*);
     var base = build(inputs.as_slice(), sources.ref, strings.ref)! {
         _ => std.panic.panic("register preludes"),
@@ -149,7 +185,12 @@ test hot_extension_preserves_decl_and_scope_ids {
     let cold = build(inputs.as_slice(), sources.ref, strings.ref)! {
         _ => std.panic.panic("cold"),
     }
-    let hot = build_hot(frozen.ref, inputs.as_slice().slice(1usize, 2usize).unwrap(), sources.ref, strings.ref)! {
+    let hot = build_hot(
+        frozen.ref,
+        inputs.as_slice().slice(1usize, 2usize).unwrap(),
+        sources.ref,
+        strings.ref,
+    )! {
         _ => std.panic.panic("hot"),
     }
     let root = hot.tree.package_root(app).unwrap();
@@ -178,7 +219,9 @@ test hot_extension_preserves_decl_and_scope_ids {
 test expand_before_registering_items {
     var sources = SourceMap<>.new();
     var strings = StringPool<>.new();
-    let content = "define one 1 { pub const \$0 = 1; } \$one generated const text = @builtin.include_str(\"package.fl\");";
+    let content =
+        "define one 1 { pub const \$0 = 1; } \$one generated const text = "
+        "@builtin.include_str(\"package.fl\");";
     let file = sources.add("compiler-neo/resolve/virtual.fl", content);
     let inputs = [PackageSources.new(PackageId.new(0u16).unwrap(), sym(strings.ref, "virtual"), file)];
     let resolved = build(inputs.as_slice(), sources.ref, strings.ref)! {
@@ -202,7 +245,11 @@ test expanded_public_glob_is_still_forbidden {
     var strings = StringPool<>.new();
     let file = sources.add("lib.fl", "define exports 1 { pub use \$0.*; } pub mod api {} \$exports api");
     let inputs = [PackageSources.new(PackageId.new(0u16).unwrap(), sym(strings.ref, "demo"), file)];
-    std.panic.assert(build(inputs.as_slice(), sources.ref, strings.ref) matches error ResolveErr.PublicGlobImport);
+    std
+        .panic
+        .assert(
+            build(inputs.as_slice(), sources.ref, strings.ref) matches error ResolveErr.PublicGlobImport,
+        );
 }
 
 use assemble.resolve_file;
@@ -229,10 +276,16 @@ test package_requires_the_declared_module_and_parent {
     let name = sym(strings.ref, "example");
     let file = sources.add("lib.fl", "pub mod absent;");
     let declaration = [PackageSources.new(pkg, name, file)];
-    std.panic.assert(build(declaration.as_slice(), sources.ref, strings.ref) matches error ResolveErr.UnknownModule);
+    std
+        .panic
+        .assert(
+            build(declaration.as_slice(), sources.ref, strings.ref) matches error ResolveErr.UnknownModule,
+        );
     let source = sources.add("main.fl", "use .absent.Item;");
     let parent = [PackageSources.new(pkg, name, source)];
-    std.panic.assert(build(parent.as_slice(), sources.ref, strings.ref) matches error ResolveErr.InvalidPath);
+    std
+        .panic
+        .assert(build(parent.as_slice(), sources.ref, strings.ref) matches error ResolveErr.InvalidPath);
 }
 
 test single_file_recovers_missing_imports {
@@ -240,9 +293,17 @@ test single_file_recovers_missing_imports {
     var strings = StringPool<>.new();
     let pkg = PackageId.new(0u16).unwrap();
     let name = sym(strings.ref, "example");
-    let file = sources.add("lib.fl", "use unavailable.X; pub mod inner { pub const v = 1; } pub use inner.v as alias; pub fn own() -> u32 { 1u32 }");
+    let file =
+        sources
+            .add(
+                "lib.fl",
+                "use unavailable.X; pub mod inner { pub const v = 1; } pub use inner.v as alias; pub "
+                "fn own() -> u32 { 1u32 }",
+            );
     let inputs = [PackageSources.new(pkg, name, file)];
-    std.panic.assert(build(inputs.as_slice(), sources.ref, strings.ref) matches error ResolveErr.MissingImport);
+    std
+        .panic
+        .assert(build(inputs.as_slice(), sources.ref, strings.ref) matches error ResolveErr.MissingImport);
     var errors = false;
     var tokens = scan<sources.ref, file>(strings.ref, errors.ref)! {
         _ => std.panic.panic("lex"),
@@ -271,7 +332,9 @@ test visibility_and_glob_identity {
     let pkg = PackageId.new(0u16).unwrap();
     let name = sym(strings.ref, "test_pkg");
     let source =
-        "pub mod a { pub const value = 1; private const hidden = 2; const internal = 3; } mod b { pub use .a.value; } mod c { pub const value = 4; } mod diamond { use .a.*; use .b.*; } mod conflict { use .a.*; use .c.*; }";
+        "pub mod a { pub const value = 1; private const hidden = 2; const internal = 3; } mod b { pub "
+        "use .a.value; } mod c { pub const value = 4; } mod diamond { use .a.*; use .b.*; } mod "
+        "conflict { use .a.*; use .c.*; }";
     let file = sources.add("lib.fl", source);
     let inputs = [PackageSources.new(pkg, name, file)];
     var result = build(inputs.as_slice(), sources.ref, strings.ref)! {
@@ -288,10 +351,20 @@ test visibility_and_glob_identity {
     std.panic.assert(lookup.unwrap() == result.tree.local(a, value).unwrap().target);
     std.panic.assert(result.tree.lookup(conflict, value) matches error ResolveErr.AmbiguousName);
     let hidden = [sym(strings.ref, "a"), sym(strings.ref, "hidden")];
-    std.panic.assert(result.tree.resolve_path(diamond, PathAnchor.super_anchor(1u16), hidden.as_slice()) matches error ResolveErr.PrivateImport);
+    std
+        .panic
+        .assert(
+            result.tree.resolve_path(diamond, PathAnchor.super_anchor(1u16), hidden.as_slice())
+                matches error ResolveErr.PrivateImport,
+        );
     let invalid = sources.add("bad.fl", "mod a { const internal = 3; } pub use a.internal;");
     let invalid_inputs = [PackageSources.new(pkg, name, invalid)];
-    std.panic.assert(build(invalid_inputs.as_slice(), sources.ref, strings.ref) matches error ResolveErr.PrivateReexport);
+    std
+        .panic
+        .assert(
+            build(invalid_inputs.as_slice(), sources.ref, strings.ref)
+                matches error ResolveErr.PrivateReexport,
+        );
 }
 
 test malformed_file_stops_package_assembly {
@@ -299,7 +372,9 @@ test malformed_file_stops_package_assembly {
     var strings = StringPool<>.new();
     let file = sources.add("lib.fl", "pub fn broken( {");
     let inputs = [PackageSources.new(PackageId.new(0u16).unwrap(), sym(strings.ref, "demo"), file)];
-    std.panic.assert(build(inputs.as_slice(), sources.ref, strings.ref) matches error ResolveErr.ParseFailed);
+    std
+        .panic
+        .assert(build(inputs.as_slice(), sources.ref, strings.ref) matches error ResolveErr.ParseFailed);
 }
 
 test nested_items_have_distinct_owners_without_extra_bindings {
@@ -308,7 +383,8 @@ test nested_items_have_distinct_owners_without_extra_bindings {
     let pkg = PackageId.new(0u16).unwrap();
     let name = sym(strings.ref, "example");
     let input =
-        "pub mod nested { pub struct Entry {} impl Entry { pub fn read(*self) -> u32 = 1u32; } pub trait Read { fn read(*self) -> u32; } } pub use nested.Entry as Alias; test {}";
+        "pub mod nested { pub struct Entry {} impl Entry { pub fn read(*self) -> u32 = 1u32; } pub "
+        "trait Read { fn read(*self) -> u32; } } pub use nested.Entry as Alias; test {}";
     let file = sources.add("lib.fl", input);
     var errors = false;
     var tokens = scan<sources.ref, file>(strings.ref, errors.ref)! {
@@ -336,13 +412,17 @@ test nested_items_have_distinct_owners_without_extra_bindings {
             .item_struct or .item_trait => {
                 let (scope, symbol) = resolved.tree.canonical_decl(id).unwrap();
                 std.panic.assert(scope == nested and item.name == symbol);
-                std.panic.assert(resolved.tree.local(nested, symbol).unwrap().target == BindingTarget.decl(id));
+                std
+                    .panic
+                    .assert(resolved.tree.local(nested, symbol).unwrap().target == BindingTarget.decl(id));
             },
             .item_fn => {
                 methods += 1usize;
                 std.panic.assert(resolved.tree.canonical_decl(id).is_none());
             },
-            .item_use or .item_impl or .item_test => std.panic.assert(resolved.tree.canonical_decl(id).is_none()),
+            .item_use
+            or .item_impl
+            or .item_test => std.panic.assert(resolved.tree.canonical_decl(id).is_none()),
             _ => {},
         }
     }
@@ -358,7 +438,14 @@ test nested_items_have_distinct_owners_without_extra_bindings {
     let (scope, symbol) = resolved.tree.canonical_decl(target).unwrap();
     std.panic.assert(scope == nested and symbol == sym(strings.ref, "Entry"));
     std.panic.assert(resolved.tree.decl_for_item(file, TokenId.new(1u32).unwrap()).is_none());
-    std.panic.assert(resolved.tree.decl_for_item(FileId.from_raw(100u32).unwrap(), TokenId.new(0u32).unwrap()).is_none());
+    std
+        .panic
+        .assert(
+            resolved
+                .tree
+                .decl_for_item(FileId.from_raw(100u32).unwrap(), TokenId.new(0u32).unwrap())
+                .is_none(),
+        );
 }
 
 test aliases_and_item_order_never_replace_the_original_path {
@@ -377,8 +464,12 @@ test aliases_and_item_order_never_replace_the_original_path {
         _ => std.panic.panic("after"),
     }
     let root = old.tree.package_root(pkg).unwrap();
-    let .decl(original) = old.tree.local(root, sym(strings.ref, "old_name")).unwrap().target else { std.panic.panic("original"); }
-    let .decl(moved) = updated.tree.local(root, sym(strings.ref, "new_name")).unwrap().target else { std.panic.panic("moved"); }
+    let .decl(original) = old.tree.local(root, sym(strings.ref, "old_name")).unwrap().target else {
+        std.panic.panic("original");
+    }
+    let .decl(moved) = updated.tree.local(root, sym(strings.ref, "new_name")).unwrap().target else {
+        std.panic.panic("moved");
+    }
     let (module, symbol) = old.tree.canonical_decl(original).unwrap();
     let (other_module, other_symbol) = updated.tree.canonical_decl(moved).unwrap();
     std.panic.assert(module == other_module and symbol == other_symbol);
@@ -502,7 +593,15 @@ test real_attrs_package_links_across_files {
         _ => std.panic.panic("snapshot"),
     }
     let pkg = PackageId.new(0u16).unwrap();
-    let source = PackageSources.from_snapshot(pkg, sym(pool.ref, "attrs"), snap.ref, "library/attrs/lib.fl", map.ref, .is_sysroot = true)! {
+    let source = PackageSources
+        .from_snapshot(
+            pkg,
+            sym(pool.ref, "attrs"),
+            snap.ref,
+            "library/attrs/lib.fl",
+            map.ref,
+            .is_sysroot = true,
+        )! {
         _ => std.panic.panic("package"),
     }
     let inputs = [source];
@@ -521,7 +620,12 @@ test real_attrs_package_links_across_files {
 test own_package_is_a_qualified_anchor_when_no_lexical_binding_shadows_it {
     var map = SourceMap<>.new();
     var pool = StringPool<>.new();
-    let file = map.add("lib.fl", "pub mod service { pub const symbol = 1; } mod user { use provider.service.symbol; }");
+    let file =
+        map
+            .add(
+                "lib.fl",
+                "pub mod service { pub const symbol = 1; } mod user { use provider.service.symbol; }",
+            );
     let pkg = PackageId.new(0u16).unwrap();
     let inputs = [PackageSources.new(pkg, sym(pool.ref, "provider"), file)];
     var base = build(inputs.as_slice(), map.ref, pool.ref).unwrap();
@@ -529,7 +633,12 @@ test own_package_is_a_qualified_anchor_when_no_lexical_binding_shadows_it {
     let service = child(base.ref.tree, root, sym(pool.ref, "service"));
     let user = child(base.ref.tree, root, sym(pool.ref, "user"));
     let symbol = sym(pool.ref, "symbol");
-    std.panic.assert_eq(base.tree.local(service, symbol).unwrap().target, base.tree.local(user, symbol).unwrap().target);
+    std
+        .panic
+        .assert_eq(
+            base.tree.local(service, symbol).unwrap().target,
+            base.tree.local(user, symbol).unwrap().target,
+        );
 }
 
 test local_module_shadows_implicit_package_without_changing_qualified_exports {
@@ -538,7 +647,12 @@ test local_module_shadows_implicit_package_without_changing_qualified_exports {
     let dep = PackageId.new(0u16).unwrap();
     let app = PackageId.new(1u16).unwrap();
     let up = sources.add("up/lib.fl", "pub const remote = 1;");
-    let down = sources.add("app/lib.fl", "pub mod config { pub const local = 2; } use config.local; use other.remote;");
+    let down =
+        sources
+            .add(
+                "app/lib.fl",
+                "pub mod config { pub const local = 2; } use config.local; use other.remote;",
+            );
     var inputs = Vec<PackageSources>.new();
     inputs.push(PackageSources.new(dep, sym(strings.ref, "up"), up));
     let config = sym(strings.ref, "config");
@@ -560,7 +674,8 @@ test inherited_prelude_does_not_hide_a_module_at_the_package_root {
     let dep = PackageId.new(0u16).unwrap();
     let app = PackageId.new(1u16).unwrap();
     let up = sources.add("dep/lib.fl", "pub mod prelude { pub const codec = 5; }");
-    let down = sources.add("app/lib.fl", "pub mod codec { pub const word = 7; } pub mod user { use codec.word; }");
+    let down =
+        sources.add("app/lib.fl", "pub mod codec { pub const word = 7; } pub mod user { use codec.word; }");
     var inputs = Vec<PackageSources>.new();
     inputs.push(PackageSources.new(dep, sym(strings.ref, "attrs"), up, .is_sysroot = true));
     inputs.push(PackageSources.new(app, sym(strings.ref, "app"), down));

@@ -73,19 +73,25 @@ where
         if frame.tag == AstTag.expr_ty_fn or frame.decl.is_some() {
             return ast.fn_modifiers(frame.node).to_u16();
         }
+
         frame.tag match {
-            .expr_return or .expr_resume or .expr_continue or .expr_break => ast.focus_token(frame.node).is_some().select(1u16, 0u16),
+            .expr_return
+            or .expr_resume
+            or .expr_continue
+            or .expr_break => ast.focus_token(frame.node).is_some().select(1u16, 0u16),
             -- Parentheses normally disappear during lowering. On a call
             -- they distinguish a projected function value from a method.
             .expr_call => {
                 let callee? = ast.child(frame.node, 0usize) else { return 0u16; }
                 (ast.tag(callee) == AstTag.expr_paren).select(1u16, 0u16)
             },
+
             .expr_range or .pat_range => self.range_flags(frame.node),
             .param_node or .clause_param => {
                 let mode = self.parameter_mode(frame.node);
                 mode'bitvec.as(u16)
             },
+
             .aux_field_def
             or .aux_union_variant =>
                 ast.visibility(frame.node) match {
@@ -93,6 +99,7 @@ where
                     .private_vis => 2u16,
                     .package => 0u16,
                 },
+
             .aux_enum_variant => self.variant_shape(frame.node),
             .expr_block
             or .expr_do_block
@@ -153,9 +160,11 @@ where
             trait_bound: false,
             reserved: 0u5,
         }
+
         let focus? = ast.focus_token(id) else { return mode; }
         let after? = TokenId.new(focus.raw_u32() + 1u32) else { return mode; }
         mode.trait_bound = ast.token_kind(after) == TokenKind.punct_colon_minus;
+
         let first = ast.first_token(id).unwrap().index();
         for n in 0usize..focus.index() - first {
             let token = TokenId.new((focus.index() - 1usize - n).as(u32)).unwrap();
@@ -171,6 +180,7 @@ where
                     mode.is_variadic = mode.is_optional or mode.is_variadic;
                     mode.is_optional = not mode.is_variadic;
                 },
+
                 .punct_star? => mode.by_pointer = true,
                 _ => break,
             }

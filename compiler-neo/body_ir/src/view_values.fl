@@ -46,9 +46,29 @@ impl:values Reader {
         op.raw match {
             63u8 or 75u8 or 88u8 => .unary { op: op, value: self.expr(x)? },
             91u8 => .convert { conversion: self.sub()?, value: self.expr(y)? },
-            94u8 => .slice_bits { op: op, value: self.expr(x)?, start: y'bitvec[0..16].as(u32), end: y'bitvec[16..32].as(u32) },
-            96u8 => .window { value: self.expr(x)?, start: self.expr(self.word(0usize)?)?, end: self.expr(self.word(1usize)?)? },
-            95u8 => .slice_bits { op: op, value: self.expr(x)?, start: self.word(0usize)?, end: self.word(1usize)? },
+            94u8 =>
+                .slice_bits {
+                    op: op,
+                    value: self.expr(x)?,
+                    start: y'bitvec[0..16].as(u32),
+                    end: y'bitvec[16..32].as(u32),
+                },
+
+            96u8 =>
+                .window {
+                    value: self.expr(x)?,
+                    start: self.expr(self.word(0usize)?)?,
+                    end: self.expr(self.word(1usize)?)?,
+                },
+
+            95u8 =>
+                .slice_bits {
+                    op: op,
+                    value: self.expr(x)?,
+                    start: self.word(0usize)?,
+                    end: self.word(1usize)?,
+                },
+
             97u8 =>
                 .store_bits {
                     value: self.expr(x)?,
@@ -58,6 +78,7 @@ impl:values Reader {
                     start: self.word(2usize)?,
                     end: self.word(3usize)?,
                 },
+
             98u8 => {
                 let n = self.count(3usize)? * 2usize;
                 .update_bits {
@@ -68,12 +89,14 @@ impl:values Reader {
                     selections: self.selections(5usize + n, self.count(4usize)?)?,
                 }
             },
+
             99u8 =>
                 .write_pointer {
                     pointer: self.expr(x)?,
                     value: self.expr(self.word(0usize)?)?,
                     selections: self.selections(2usize, self.count(1usize)?)?,
                 },
+
             _ => .binary { op: op, left: self.expr(x)?, right: self.expr(y)? },
         }
     }
@@ -93,7 +116,12 @@ impl:values Reader {
                 .object { fields: fields }
             },
             51u8 => .variant { decl: DeclId.new(x)?, index: y, fields: ExtraSlice.EMPTY },
-            52u8 => .variant { decl: DeclId.new(x)?, index: self.word(0usize)?, fields: self.series(2usize, self.count(1usize)?)? },
+            52u8 =>
+                .variant {
+                    decl: DeclId.new(x)?,
+                    index: self.word(0usize)?,
+                    fields: self.series(2usize, self.count(1usize)?)?,
+                },
             53u8 or 54u8 => .field { op: op, value: self.expr(x)?, index: y },
             55u8 => .named { value: self.expr(x)?, name: SymId.new(y)? },
             _ => null,
@@ -111,8 +139,18 @@ impl:values Reader {
             104u8 => .write { pointer: self.expr(x)?, value: self.expr(y)? },
             105u8 or 106u8 => .field { op: op, pointer: self.expr(x)?, index: y },
             158u8 => .index { value: self.expr(x)?, index: self.expr(y)? },
-            159u8 => .store_index { local: self.local(x)?, index: self.expr(self.word(0usize)?)?, value: self.expr(self.word(1usize)?)? },
-            160u8 => .store_field { local: self.local(x)?, field: self.word(0usize)?, value: self.expr(self.word(1usize)?)? },
+            159u8 =>
+                .store_index {
+                    local: self.local(x)?,
+                    index: self.expr(self.word(0usize)?)?,
+                    value: self.expr(self.word(1usize)?)?,
+                },
+            160u8 =>
+                .store_field {
+                    local: self.local(x)?,
+                    field: self.word(0usize)?,
+                    value: self.expr(self.word(1usize)?)?,
+                },
             _ => null,
         }
     }
@@ -121,9 +159,11 @@ impl:values Reader {
         let x = self.x.*;
         let y = self.y.*;
         let op = self.op.*;
+
         if op == RawOp.REFLECT_UNARY and x == RawOp.DECL_ATTRIBUTES {
             return ReflectionExpr.decl_attributes(DeclId.new(y)?);
         }
+
         op.raw match {
             62u8 => {
                 let a = self.word(0usize)?;
@@ -134,13 +174,31 @@ impl:values Reader {
                     entries: self.span(3usize, 4usize * self.count(2usize)?)?,
                 }
             },
+
             118u8..=126u8 or 142u8 => .query { op: op, selector: self.sub()?, operand: self.expr(y)? },
             135u8 or 140u8 or 141u8 => .unary { op: op, value: self.expr(x)? },
             137u8
             or 139u8 =>
-                .projection { op: op, subject: self.expr(x)?, variant: self.expr(self.word(0usize)?)?, field: self.expr(self.word(1usize)?)? },
-            138u8 => .entry { value: self.expr(x)?, field: self.expr(self.word(0usize)?)?, ty: self.expr(self.word(1usize)?)? },
-            143u8 => .publish { declaration: DeclId.new(x)?, captures: self.span(1usize, 2usize * self.count(0usize)?)? },
+                .projection {
+                    op: op,
+                    subject: self.expr(x)?,
+                    variant: self.expr(self.word(0usize)?)?,
+                    field: self.expr(self.word(1usize)?)?,
+                },
+
+            138u8 =>
+                .entry {
+                    value: self.expr(x)?,
+                    field: self.expr(self.word(0usize)?)?,
+                    ty: self.expr(self.word(1usize)?)?,
+                },
+
+            143u8 =>
+                .publish {
+                    declaration: DeclId.new(x)?,
+                    captures: self.span(1usize, 2usize * self.count(0usize)?)?,
+                },
+
             _ => .binary { op: op, left: self.expr(x)?, right: self.expr(y)? },
         }
     }

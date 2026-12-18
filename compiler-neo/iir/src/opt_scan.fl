@@ -34,24 +34,35 @@ fn induction(
     Induction { local: old, stride: stride }
 }
 
-fn recognizes(unit: *IirUnit<.A = A, .allocator = alloc>, pool: *SemanticPool<>, cycle: Loop) -> bool where A :- Allocator, quote alloc: lift *A {
+fn recognizes(
+    unit: *IirUnit<.A = A, .allocator = alloc>,
+    pool: *SemanticPool<>,
+    cycle: Loop,
+) -> bool where A :- Allocator, quote alloc: lift *A {
     let body = IirInstView<.unit = unit, .A = A, .allocator = alloc> { id: cycle.body }
     let .block(seq) = body else { return false; }
     return false while seq.statements.len() != 2usize;
+
     let step? = induction(unit, pool, unit.input(seq.statements, 1usize).unwrap()) else { return false; }
     let idx = step.local;
     let stride = step.stride;
-    let branch = IirInstView<.unit = unit, .A = A, .allocator = alloc> { id: unit.input(seq.statements, 0usize).unwrap() }
+    let branch = IirInstView<
+        .unit = unit,
+        .A = A,
+        .allocator = alloc> { id: unit.input(seq.statements, 0usize).unwrap() }
     let .if_op(cond) = branch else { return false; }
     return false while cond.no.is_some();
+
     let exit = IirInstView<.unit = unit, .A = A, .allocator = alloc> { id: cond.yes }
     let .break_op(stop) = exit else { return false; }
     return false while stop.label != cycle.label or stop.result.is_some();
+
     let pred = IirInstView<.unit = unit, .A = A, .allocator = alloc> { id: cond.condition }
     let cmp = pred match {
         .scalar_cmp(info) or .bit_eq(info) => info,
         _ => return false,
     }
+
     let rhs? = evaluate(unit, pool, cmp.right) else { return false; }
     return false while rhs.width != 8u32;
     let element = IirInstView<.unit = unit, .A = A, .allocator = alloc> { id: cmp.left }
@@ -60,12 +71,14 @@ fn recognizes(unit: *IirUnit<.A = A, .allocator = alloc>, pool: *SemanticPool<>,
             return false while stride != 1u64 or unit.ty_of(cmp.left).unwrap().term() != TermId.TY_U8;
             (pointer.left, pointer.right)
         },
+
         .bit_window(part) => {
             -- A window advances one byte either by stepping the bit
             -- position by eight or by scaling a byte index by eight.
             let end = IirInstView<.unit = unit, .A = A, .allocator = alloc> { id: part.end }
             let .int_binary(sum) = end else { return false; }
             return false while sum.code != RawOp.INT_ADD.raw.as(u32) or sum.left != part.start;
+
             let span? = evaluate(unit, pool, sum.right) else { return false; }
             return false while span.value != 8u64;
             let start = IirInstView<.unit = unit, .A = A, .allocator = alloc> { id: part.start }
@@ -76,9 +89,11 @@ fn recognizes(unit: *IirUnit<.A = A, .allocator = alloc>, pool: *SemanticPool<>,
                     return false while factor.value != 8u64;
                     (part.source, scale.left)
                 },
+
                 _ => return false,
             }
         },
+
         _ => return false,
     }
     let source = IirInstView<.unit = unit, .A = A, .allocator = alloc> { id: base }

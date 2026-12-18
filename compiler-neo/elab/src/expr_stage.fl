@@ -6,8 +6,29 @@
 -}
 use exprs.{Expressions, ty}
 use luna_base.{DeclId, ExtraSlice, ItemRelSpan, SymId}
-use luna_body_ir.{BodyExprView, BodyIr, BodyIrBuilder, BodyOperand, ExprId, LocalIdx, PatId, RawOp, RawPatOp, pack2, pack_sub}
-use luna_comptime.{CodePort, CodeWitness, ComptimeErr, SplicePlan, VmBudget, comptime_host_observe, comptime_side_effect, eval_code}
+use luna_body_ir.{
+    BodyExprView,
+    BodyIr,
+    BodyIrBuilder,
+    BodyOperand,
+    ExprId,
+    LocalIdx,
+    PatId,
+    RawOp,
+    RawPatOp,
+    pack2,
+    pack_sub,
+}
+use luna_comptime.{
+    CodePort,
+    CodeWitness,
+    ComptimeErr,
+    SplicePlan,
+    VmBudget,
+    comptime_host_observe,
+    comptime_side_effect,
+    eval_code,
+}
 use luna_fcu.{Fcu, PerThread}
 use luna_hir.HirNode;
 use luna_pool.{RawTermTag, TermId, TypeRef}
@@ -20,7 +41,13 @@ fn evaluate(
     budget: *VmBudget,
     events: *Vec<host.Event>,
     input: UnitInput,
-) -> !ComptimeErr CodeWitness where quote fc: *Fcu, quote pt: *PerThread<fc>, quote unit: *UnitElab<>, quote body: *BodyIr<> {
+) -> !ComptimeErr CodeWitness
+where
+    quote fc: *Fcu,
+    quote pt: *PerThread<fc>,
+    quote unit: *UnitElab<>,
+    quote body: *BodyIr<>,
+{
     let limit = budget.max_synth_defs.*;
     eval_code(fc.pool, body, args, budget, .root = root)# {
         comptime_host_observe(req, k) => {
@@ -42,7 +69,13 @@ impl:staged Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             let msg = fc.strings.get(row.msg).unwrap_or("comptime diagnostic");
             let pos = infra_eval.event_span(origin, site, row.span);
             let code = luna_base.DiagCode.new(row.warn.select(5221u16, 5222u16));
-            u.deferred_diags.push(luna_base.CompilerDiag<>.new(code, if row.warn { .warning } else { .error_sev }, pos, msg));
+            u
+                .deferred_diags
+                .push(
+                    luna_base
+                        .CompilerDiag<>
+                        .new(code, if row.warn { .warning } else { .error_sev }, pos, msg),
+                );
             failed = failed or not row.warn;
         }
         return error ElabErr.ComptimeFailed while failed;
@@ -84,7 +117,8 @@ impl:staged Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         let unit = self.unit.*;
         let body = unit.body.body;
         var events = Vec<host.Event>.new();
-        let answer = evaluate<fc, pt, unit, body>(root, args.as_slice(), budget.ref, events.ref, self.input.*);
+        let answer =
+            evaluate<fc, pt, unit, body>(root, args.as_slice(), budget.ref, events.ref, self.input.*);
         self.record_events(events.ref)!;
         self.unit.*.budgets.steps.* = budget.max_steps;
         answer! {
@@ -98,32 +132,48 @@ impl:staged Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         let origin = self.child(n, n.children.len_usize() - 1usize)!;
         let before = self.staging.*;
         self.staging.* = true;
+
         let code = self.check(origin, null)!;
         self.staging.* = before;
         let t = self.value_type(code);
         return error ElabErr.TypeMismatch while fc.pool.tag_of(t.core) != RawTermTag.CODE_PATTERN;
+
         let proof = self.generator(code)!;
         self.unit.*.body.rollback(mark);
-        return error ElabErr.TypeMismatch while not proof.is_pattern or proof.ty != t.core or ty(proof.result) != subject;
+        return error ElabErr.TypeMismatch while not proof.is_pattern
+            or proof.ty != t.core
+            or ty(proof.result) != subject;
         let outputs = self.substitutions(n, t.core)!;
         var ports = Vec<CodePort>.new();
+
         for i in 0usize..outputs.len() {
             let name = outputs.get(i).unwrap();
             for j in 0usize..i {
                 return error ElabErr.InvalidPattern while outputs.get(j) == name;
             }
+
             let out = self.runtime_port(self.signature_term(t.core, 3usize + i * 2usize)!)!;
             let slot = self.declare(name, out, false, false)!;
             ports.push(CodePort { name: self.port_name(t.core, i)!, local: slot, ty: out });
         }
+
         let dest = self.unit.*.body;
         let base = dest.body.locals_slice().len().as(u32);
         let plan = proof.ref.bind(dest.body, ports.as_slice(), base)! {
             _ => return error ElabErr.InvalidPattern,
         }
+
         let frozen? = fc.decls.body(proof.owner) else { return error ElabErr.InvalidDeclaration; }
         let src = frozen.view();
-        var remap = Remap { source: src, witness: proof.ref, dest: dest, plan: plan.ref, span: n.span, cache: Vec<?ExprId>.new() }
+        var remap = Remap {
+            source: src,
+            witness: proof.ref,
+            dest: dest,
+            plan: plan.ref,
+            span: n.span,
+            cache: Vec<?ExprId>.new(),
+        }
+
         for i in 0usize..src.expr_count() {
             remap.cache.push(null);
         }
@@ -139,7 +189,14 @@ impl:staged Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         }
         let frozen? = fc.decls.body(w.owner.*) else { return error ElabErr.InvalidDeclaration; }
         let src = frozen.view();
-        var remap = Remap { source: src, witness: w, dest: dest, plan: plan.ref, span: n.span, cache: Vec<?ExprId>.new() }
+        var remap = Remap {
+            source: src,
+            witness: w,
+            dest: dest,
+            plan: plan.ref,
+            span: n.span,
+            cache: Vec<?ExprId>.new(),
+        }
         for i in 0usize..src.expr_count() {
             remap.cache.push(null);
         }
@@ -243,18 +300,26 @@ impl Remap {
                     .text(s) or .symbol(s) => s.raw_u32().as(u64),
                     .term(term) => term.raw_u32().as(u64),
                     .function(d) => d.raw_u32().as(u64),
-                    .type_value(v) or .comptime_value(v) or .staged_value(v) => pack2(v.core.raw_u32(), v.env.raw_u32()),
+                    .type_value(v)
+                    or .comptime_value(v)
+                    or .staged_value(v) => pack2(v.core.raw_u32(), v.env.raw_u32()),
                     .present(child) => self.moved(child)!.as(u64),
                     .absent => 0u64,
                     .pending { flags: _, spelling: _ } => return error ElabErr.InvalidExpression,
                 },
+
             .local_read(slot) => {
                 let snapshot = self.witness.*.snapshot(slot, t)! {
                     _ => return error ElabErr.TypeMismatch,
                 }
+
                 if snapshot is term? do {
-                    return self.dest.*.push_expr(RawOp.COMPTIME_VALUE, term.raw_u32().as(u64), t, .span = self.span.*);
+                    return self
+                        .dest
+                        .*
+                        .push_expr(RawOp.COMPTIME_VALUE, term.raw_u32().as(u64), t, .span = self.span.*);
                 }
+
                 self.local(slot.raw_u32())!.as(u64)
             },
             .spec_op(.condition_check { role, condition }) => pack_sub(role.code(), self.moved(condition)!),
@@ -262,9 +327,11 @@ impl Remap {
                 change,
             ) =>
                 change match {
-                    .bind { local, value } or .assign { local, value } => pack2(self.local(local.raw_u32())!, self.moved(value)!),
+                    .bind { local, value }
+                    or .assign { local, value } => pack2(self.local(local.raw_u32())!, self.moved(value)!),
                     _ => return error ElabErr.Unsupported,
                 },
+
             .control_flow(
                 flow,
             ) =>
@@ -273,23 +340,31 @@ impl Remap {
                         var fields = Vec<BodyOperand>.new();
                         fields.push(.word(statements.len));
                         self.append_children(statements, fields.ref)!;
+
                         return self.packet(op, .word(self.maybe(result)!), fields.as_slice(), t);
                     },
                     .branch { condition, yes, no } => {
                         let check = self.copy_node(condition.raw_u32())!;
-                        let fields = [BodyOperand.expr(self.copy_node(yes.raw_u32())!), BodyOperand.word(self.maybe(no)!)];
+                        let fields =
+                            [
+                                BodyOperand.expr(self.copy_node(yes.raw_u32())!),
+                                BodyOperand.word(self.maybe(no)!),
+                            ];
                         return self.packet(op, .expr(check), fields.as_slice(), t);
                     },
+
                     .cycle { label, body } => pack2(self.local(label.raw_u32())!, self.moved(body)!),
                     .leave { label, value } => {
                         let high = if value is e? do { self.moved(e)! + 1u32 } else { 0u32 }
                         pack2(self.local(label.raw_u32())!, high)
                     },
+
                     .repeat(label) => self.local(label.raw_u32())!.as(u64),
                     .ret(value) => self.maybe(value)!.as(u64),
                     .scope { op: _, child } => self.moved(child)!.as(u64),
                     _ => return error ElabErr.Unsupported,
                 },
+
             .arithmetic(
                 a,
             ) =>
@@ -299,6 +374,7 @@ impl Remap {
                     .convert { conversion, value } => pack_sub(conversion, self.moved(value)!),
                     _ => return error ElabErr.Unsupported,
                 },
+
             .aggregate(
                 a,
             ) =>
@@ -308,31 +384,40 @@ impl Remap {
                     .sequence { op: _, items } => {
                         var words = Vec<BodyOperand>.new();
                         self.append_children(items, words.ref)!;
+
                         return self.packet(op, .word(items.len), words.as_slice(), t);
                     },
                     .record { decl, fields } => {
                         var words = Vec<BodyOperand>.new();
                         words.push(.word(fields.len));
                         self.append_children(fields, words.ref)!;
+
                         return self.packet(op, .decl(decl), words.as_slice(), t);
                     },
                     .variant { decl, index, fields } => {
                         if op == RawOp.VARIANT_UNIT {
-                            return self.dest.*.push_expr(op, pack2(decl.raw_u32(), index), t, .span = self.span.*);
+                            return self
+                                .dest
+                                .*
+                                .push_expr(op, pack2(decl.raw_u32(), index), t, .span = self.span.*);
                         }
+
                         var words = Vec<BodyOperand>.new();
                         words.push(.word(index));
                         words.push(.word(fields.len));
                         self.append_children(fields, words.ref)!;
+
                         return self.packet(op, .decl(decl), words.as_slice(), t);
                     },
                     _ => return error ElabErr.Unsupported,
                 },
+
             .call(.simple { callee, arguments }) => {
                 let target = self.copy_node(callee.raw_u32())!;
                 var words = Vec<BodyOperand>.new();
                 words.push(.word(arguments.len));
                 self.append_children(arguments, words.ref)!;
+
                 return self.packet(op, .expr(target), words.as_slice(), t);
             },
             .memory(.unary { op: _, value }) => self.moved(value)!.as(u64),
@@ -351,7 +436,13 @@ impl Remap {
         }
     }
 
-    fn packet(*self, op: RawOp, key: BodyOperand, fields: Slice<BodyOperand>, t: TypeRef) -> !ElabErr ExprId {
+    fn packet(
+        *self,
+        op: RawOp,
+        key: BodyOperand,
+        fields: Slice<BodyOperand>,
+        t: TypeRef,
+    ) -> !ElabErr ExprId {
         self.dest.*.packet_expr(op, key, fields, t, .span = self.span.*)! {
             _ => return error ElabErr.InvalidExpression,
         }
@@ -380,19 +471,24 @@ impl Remap {
                 or op == RawPatOp.LIT_INLINE
                 or op == RawPatOp.LIT_TERM
                 or op == RawPatOp.VARIANT_UNIT => data,
-            op == RawPatOp.BINDING or op == RawPatOp.OBSERVE => pack2(self.local(lo)!, self.copy_pattern(hi, next)!.raw_u32()),
-            op == RawPatOp.OPTIONAL_PRESENT or op == RawPatOp.ERROR_RESULT => pack2(self.copy_pattern(lo, next)!.raw_u32(), hi),
-            op == RawPatOp.GUARD or op == RawPatOp.THEN => pack2(self.copy_pattern(lo, next)!.raw_u32(), self.child(hi)!),
+            op == RawPatOp.BINDING
+                or op == RawPatOp.OBSERVE => pack2(self.local(lo)!, self.copy_pattern(hi, next)!.raw_u32()),
+            op == RawPatOp.OPTIONAL_PRESENT
+                or op == RawPatOp.ERROR_RESULT => pack2(self.copy_pattern(lo, next)!.raw_u32(), hi),
+            op == RawPatOp.GUARD
+                or op == RawPatOp.THEN => pack2(self.copy_pattern(lo, next)!.raw_u32(), self.child(hi)!),
             op == RawPatOp.OR or op == RawPatOp.TUPLE or op == RawPatOp.VARIANT => {
                 let at = hi.as(usize);
                 let variant = op == RawPatOp.VARIANT;
                 let start = at + variant.select(2usize, 0usize);
                 let count = if variant { self.pat_word(at + 1usize)! } else { lo }
                 var children = Vec<PatId>.new();
+
                 for j in 0usize..count.as(usize) {
                     let p = self.copy_pattern(self.pat_word(start + j)!, next)!;
                     children.push(p);
                 }
+
                 let out = when {
                     variant =>
                         self
@@ -407,6 +503,7 @@ impl Remap {
                     op == RawPatOp.OR => self.dest.*.or_pattern(children.as_slice(), .span = self.span.*),
                     else => self.dest.*.tuple_pattern(children.as_slice(), .span = self.span.*),
                 }
+
                 return out! {
                     _ => return error ElabErr.InvalidPattern,
                 }

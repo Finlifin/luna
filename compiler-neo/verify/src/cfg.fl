@@ -6,7 +6,19 @@
 -}
 use dataflow.Worklist;
 use luna_base.{DeclId, ExtraSlice}
-use luna_body_ir.{BodyExprView, BodyIr, BodyIrBuilder, BodyOperand, ControlExpr, ExprId, LocalIdx, MatchPlanIdx, PatId, RawOp, RawPatOp}
+use luna_body_ir.{
+    BodyExprView,
+    BodyIr,
+    BodyIrBuilder,
+    BodyOperand,
+    ControlExpr,
+    ExprId,
+    LocalIdx,
+    MatchPlanIdx,
+    PatId,
+    RawOp,
+    RawPatOp,
+}
 use luna_pool.{TermId, TypeRef}
 use passes.VerifyErr;
 use std.prelude.*;
@@ -74,26 +86,32 @@ impl Cfg {
             let entry = region.entry.index();
             return error VerifyErr.CfgMalformed while self.owner[entry].*.is_some();
             self.owner[entry].* = r;
+
             let _ = work.schedule(entry).unwrap();
             while work.pop() is i? do {
                 let id = ExprId.new(i.as(u32)).unwrap();
+
                 if body.op_of(id) == RawOp.CLOSURE {
                     let v = BodyExprView<.body = body> { id: id }
                     let .closure(c) = v else { return error VerifyErr.CfgMalformed; }
                     return error VerifyErr.CfgMalformed while c.body.index() >= i;
                     self.regions.push(Region { root: c.body, entry: first[c.body.index()].*, closure: id });
                 }
+
                 let list = self.outgoing(id);
                 for j in 0usize..list.len() {
                     let to = list[j].to.*.index();
+
                     if self.owner[to].* is prior? do {
                         return error VerifyErr.CfgMalformed while prior != r;
                         continue;
                     }
+
                     self.owner[to].* = r;
                     let _ = work.schedule(to).unwrap();
                 }
             }
+
             r += 1usize;
         }
     }
@@ -200,56 +218,86 @@ impl Builder {
     -- Literal and constructor decisions have no ExprId of their own.
     -- Keep all possible entry points of an OR so one alternative never
     -- requires evaluation of another alternative's successful branch.
-    fn pattern_entries(*self, body: *BodyIr<>, id: PatId, starts: *Vec<ExprId>, misses: *Vec<ExprId>, depth: usize) -> !VerifyErr void {
+    fn pattern_entries(
+        *self,
+        body: *BodyIr<>,
+        id: PatId,
+        starts: *Vec<ExprId>,
+        misses: *Vec<ExprId>,
+        depth: usize,
+    ) -> !VerifyErr void {
         return error VerifyErr.CfgMalformed while depth > 256usize;
         let node = pattern_tree.Node.read(body, id)!;
         if node.op == RawPatOp.OR {
             var choices = Vec<ExprId>.new();
             var later = Vec<ExprId>.new();
+
             for i in 0usize..node.children {
                 var entries = Vec<ExprId>.new();
                 for j in 0usize..starts.len() {
                     entries.push(starts[j].*);
                 }
+
                 let begin = misses.len();
-                self.pattern_entries(body, node.child(body, node.children - i - 1usize)!, entries.ref, misses, depth + 1usize)!;
+                self
+                    .pattern_entries(
+                        body,
+                        node.child(body, node.children - i - 1usize)!,
+                        entries.ref,
+                        misses,
+                        depth + 1usize,
+                    )!;
                 for j in begin..misses.len() {
                     for k in 0usize..later.len() {
                         self.link(misses[j].*, later[k].*, .normal);
                     }
                 }
+
                 for j in 0usize..entries.len() {
                     let entry = entries[j].*;
                     var found = false;
+
                     for k in 0usize..choices.len() {
                         found = found or entry == choices[k].*;
                     }
+
                     if not found {
                         choices.push(entry);
                     }
                 }
+
                 later = entries;
             }
             starts.truncate(0usize);
+
             for j in 0usize..choices.len() {
                 starts.push(choices[j].*);
             }
+
             return;
         }
         for i in 0usize..node.children {
             let ordinal = node.children - i - 1usize;
+
             if ordinal == 0usize and (node.op == RawPatOp.GUARD or node.op == RawPatOp.THEN) {
                 let guarded = node.op == RawPatOp.GUARD;
-                let raw = if guarded { node.first.as(u32) } else { body.pat_extra_slice().get(node.first).ok_or(VerifyErr.CfgMalformed)! }
+                let raw = if guarded {
+                    node.first.as(u32)
+                } else {
+                    body.pat_extra_slice().get(node.first).ok_or(VerifyErr.CfgMalformed)!
+                }
+
                 let value = ExprId.new(raw).ok_or(VerifyErr.CfgMalformed)!;
                 let entry = self.child(value)!;
                 for j in 0usize..starts.len() {
                     self.link(value, starts[j].*, if guarded { EdgeKind.yes } else { EdgeKind.normal });
                 }
+
                 misses.push(value);
                 starts.truncate(0usize);
                 starts.push(entry);
             }
+
             self.pattern_entries(body, node.child(body, ordinal)!, starts, misses, depth + 1usize)!;
         }
     }
@@ -259,31 +307,38 @@ impl Builder {
         return error VerifyErr.CfgMalformed while plan.arms.end_usize() > body.arms_slice().len();
         var guards = Vec<ExprId>.new();
         var starts = Vec<ExprId>.new();
+
         for i in plan.arms.start_usize()..plan.arms.end_usize() {
             let arm = body.arms_slice()[i].*;
             continue while not arm.reachable;
+
             let entry = self.child(arm.body)!;
             var first = entry;
             if arm.guard is g? do {
                 first = self.child(g)!;
                 self.link(g, entry, .yes);
             }
+
             let previous = guards.len();
             starts.truncate(0usize);
             starts.push(first);
             self.pattern_entries(body, arm.pattern, starts.ref, guards.ref, 0usize)!;
+
             for k in 0usize..starts.len() {
                 let target = starts[k].*;
                 self.link(source, target, .arm(i.as(u32)));
+
                 for j in 0usize..previous {
                     self.link(guards[j].*, target, .guard_miss(i.as(u32)));
                 }
             }
+
             self.link(arm.body, self.current.*, .normal);
             if arm.guard is g? do {
                 guards.push(g);
             }
         }
+
         if not plan.is_exhaustive {
             self.link(source, self.current.*, .no);
             for j in 0usize..guards.len() {
@@ -325,42 +380,51 @@ impl Builder {
         flow match {
             .block { op: _, statements, result } => {
                 self.series(body, statements, 1usize)!;
+
                 if result is last? do {
                     self.append(last)!;
                 }
             },
+
             .branch { condition, yes, no } => {
                 self.append(condition)!;
                 self.fork(condition, yes, .yes)!;
                 self.fork(condition, no, .no)!;
                 self.tail.* = null;
             },
+
             .select_arm { scrutinee, plan, arms: _ } => {
                 self.append(scrutinee)!;
                 self.alternatives(body, scrutinee, plan)!;
                 self.tail.* = null;
             },
+
             .cycle { label, body: inner } => {
                 self.loops[id.index()].* = label;
                 self.append(inner)!;
                 self.link(inner, self.first[id.index()].*, .back);
                 self.tail.* = null;
             },
+
             .leave { label, value } => {
                 if value is v? do {
                     self.append(v)!;
                 }
+
                 self.terminal[id.index()].* = true;
                 self.pending.push(Jump { at: id, label: label, repeat: false });
             },
+
             .repeat(label) => {
                 self.terminal[id.index()].* = true;
                 self.pending.push(Jump { at: id, label: label, repeat: true });
             },
+
             .ret(value) => {
                 if value is v? do {
                     self.append(v)!;
                 }
+
                 self.terminal[id.index()].* = true;
             },
             .scope { op: _, child } => self.append(child)!,
@@ -374,88 +438,28 @@ impl Builder {
         self.terminal.push(false);
         self.loops.push(null);
         self.tail.* = null;
+
         let view = BodyExprView<.body = body> { id: id }
         view match {
             .invalid or .other(_) => return error VerifyErr.CfgMalformed,
             .control_flow(flow) => self.control(body, flow)!,
             .constant(.present(value)) or .residual(value) or .take_view(value) => self.append(value)!,
-            .local_write(
-                write,
-            ) =>
-                write match {
-                    .bind { local: _, value } or .assign { local: _, value } or .place { local: _, fields: _, value } => self.append(value)!,
-                    .pattern { pattern: _, value, guard, otherwise } => {
-                        self.append(value)!;
-                        if guard is g? do {
-                            self.append(g)!;
-                        }
-                        if otherwise is e? do {
-                            self.fork(guard.unwrap_or(value), e, .no)!;
-                        }
-                    },
-                },
-            .arithmetic(
-                op,
-            ) =>
-                op match {
-                    .binary { op, left, right } => {
-                        self.append(left)!;
-                        if (op == RawOp.AND or op == RawOp.OR) and body.ty_of(id).ok_or(VerifyErr.CfgMalformed)!.core == TermId.TY_BOOL {
-                            self.fork(left, right, if op == RawOp.AND { EdgeKind.yes } else { EdgeKind.no })!;
-                            self.link(left, id, if op == RawOp.AND { EdgeKind.no } else { EdgeKind.yes });
-                            self.tail.* = null;
-                        } else {
-                            self.append(right)!;
-                        }
-                    },
-                    .unary { op: _, value }
-                    or .convert { conversion: _, value }
-                    or .slice_bits { value, start: _, end: _ }
-                    or .store_bits { value, storage: _, local: _, fields: _, start: _, end: _ } => self.append(value)!,
-                    .update_bits { value, storage: _, local: _, fields: _, selections } => {
-                        self.selections(body, selections)!;
-                        self.append(value)!;
-                    },
-                    .window { value, start, end } => {
-                        self.append(value)!;
-                        self.append(start)!;
-                        self.append(end)!;
-                    },
-                    .write_pointer { pointer, value, selections } => {
-                        self.append(pointer)!;
-                        self.selections(body, selections)!;
-                        self.append(value)!;
-                    },
-                },
+            .local_write(write) => self.visit_local_write(write)!,
+
+            .arithmetic(op) => self.visit_arithmetic(body, id, op)!,
+
             .aggregate(
                 agg,
             ) =>
                 agg match {
                     .sequence { op: _, items } => self.series(body, items, 1usize)!,
-                    .record { decl: _, fields } or .variant { decl: _, index: _, fields } => self.series(body, fields, 1usize)!,
+                    .record { decl: _, fields }
+                    or .variant { decl: _, index: _, fields } => self.series(body, fields, 1usize)!,
                     .object { fields } => self.series(body, fields, 2usize)!,
                     .field { op: _, value, index: _ } or .named { value, name: _ } => self.append(value)!,
                 },
-            .memory(
-                mem,
-            ) =>
-                mem match {
-                    .unary { op: _, value } or .constant { decl: _, value } or .store_field { local: _, field: _, value } => self.append(value)!,
-                    .field { op: _, pointer, index: _ } => self.append(pointer)!,
-                    .write { pointer, value } => {
-                        self.append(pointer)!;
-                        self.append(value)!;
-                    },
-                    .index { value, index } => {
-                        self.append(value)!;
-                        self.append(index)!;
-                    },
-                    .store_index { local: _, index, value } => {
-                        self.append(index)!;
-                        self.append(value)!;
-                    },
-                    .address(_) => {},
-                },
+
+            .memory(mem) => self.visit_memory(mem)!,
             .call_witness(c) => {
                 let args = c.actuals().ok_or(VerifyErr.CfgMalformed)!;
                 let callee = body.extra_slice()[c.arguments.start_usize()].*;
@@ -463,93 +467,24 @@ impl Builder {
                 self.series(body, args, c.indexed.select(2usize, 1usize))!;
                 self.series(body, c.environments, 1usize)!;
             },
-            .call(
-                c,
-            ) =>
-                c match {
-                    .simple { callee, arguments } => {
-                        self.append(callee)!;
-                        self.series(body, arguments, 1usize)!;
-                    },
-                    .general { callee, arguments, environments, bindings: _ } => {
-                        self.append(callee)!;
-                        self.series(body, arguments, 2usize)!;
-                        self.series(body, environments, 1usize)!;
-                    },
-                    .intrinsic { family: _, variant: _, checked_op: _, inputs } => self.series(body, inputs, 1usize)!,
-                    .dyn_cast { value, env_args, ... } => {
-                        self.append(value)!;
-                        self.series(body, env_args, 1usize)!;
-                    },
-                    .dyn_call { receiver, iface: _, member: _, by_value: _, arguments, bindings: _ } => {
-                        self.append(receiver)!;
-                        self.series(body, arguments, 2usize)!;
-                    },
-                    .comptime_call { decl: _, statements, arguments, observations: _ } => {
-                        self.series(body, statements, 1usize)!;
-                        self.series(body, arguments, 1usize)!;
-                    },
-                    _ => {},
-                },
-            .error_op(
-                e,
-            ) =>
-                e match {
-                    .convert { conversion: _, value } or .propagate(value) => self.append(value)!,
-                    .handle { value, pre: _, before, post: _, after, handlers } => {
-                        self.append(value)!;
-                        if before is e? do {
-                            self.fork(value, e, .no)!;
-                        }
-                        if after is e? do {
-                            self.fork(value, e, .no)!;
-                        }
-                        var off = handlers.start_usize() + 1usize;
-                        while off < handlers.end_usize() {
-                            if MatchPlanIdx.new(body.extra_slice()[off].*) is pi? do {
-                                self.alternatives(body, value, pi)!;
-                            }
-                            off += 2usize;
-                        }
-                    },
-                },
-            .effect_op(
-                e,
-            ) =>
-                e match {
-                    .request {
-                        abi: _,
-                        allowed_index: _,
-                        operation: _,
-                        operation_arguments: _,
-                        signature: _,
-                        arguments,
-                    } => self.series(body, arguments, 1usize)!,
-                    .using_pool { computation, pool, acquire, release } => {
-                        self.append(pool)!;
-                        self.append(acquire)!;
-                        self.append(release)!;
-                        self.append(computation)!;
-                    },
-                    .handle { computation: inner, handlers, outer: _ } => {
-                        self.append(inner)!;
-                        self.handlers(body, inner, handlers)!;
-                    },
-                    .computation { body: inner, effects: _ }
-                    or .run { computation: inner, slots: _ }
-                    or .propagate(inner)
-                    or .async_op(inner)
-                    or .resume_with(inner) => self.append(inner)!,
-                },
-            .reflection(.projection { op, subject, variant, field }) if op == RawOp.ENUM_VARIANT_FIELD_PTR => {
+
+            .call(c) => self.visit_call(body, c)!,
+            .error_op(e) => self.visit_error_op(body, e)!,
+
+            .effect_op(e) => self.visit_effect_op(body, e)!,
+
+            .reflection(.projection { op, subject, variant, field })
+                if op == RawOp.ENUM_VARIANT_FIELD_PTR => {
                 self.append(subject)!;
                 self.append(variant)!;
                 self.append(field)!;
             },
+
             .reflection(.binary { op, left, right }) if op == RawOp.FIELD_PTR => {
                 self.append(left)!;
                 self.append(right)!;
             },
+
             .closure(c) => self.series(body, c.captures, 4usize)!,
             .capture(.store { capture: _, value }) => self.append(value)!,
             .splice(s) => self.append(s.code)!,
@@ -557,8 +492,198 @@ impl Builder {
             .spec_op(.reachable { value, targets: _ }) => self.append(value)!,
             _ => {},
         }
+
         if self.tail.* is last? do {
             self.link(last, id, .normal);
+        }
+    }
+
+    fn visit_local_write(*self, write: luna_body_ir.LocalWriteExpr) -> !VerifyErr void {
+        write match {
+            .bind { local: _, value }
+            or .assign { local: _, value }
+            or .place { local: _, fields: _, value } => self.append(value)!,
+            .pattern { pattern: _, value, guard, otherwise } => {
+                self.append(value)!;
+
+                if guard is g? do {
+                    self.append(g)!;
+                }
+
+                if otherwise is e? do {
+                    self.fork(guard.unwrap_or(value), e, .no)!;
+                }
+            },
+        }
+    }
+
+    fn visit_arithmetic(
+        *self,
+        body: *BodyIr<>,
+        id: ExprId,
+        op: luna_body_ir.ArithmeticExpr,
+    ) -> !VerifyErr void {
+        op match {
+            .binary { op, left, right } => {
+                self.append(left)!;
+                if
+                    (op == RawOp.AND or op == RawOp.OR)
+                        and body.ty_of(id).ok_or(VerifyErr.CfgMalformed)!.core == TermId.TY_BOOL
+                {
+                    self.fork(left, right, if op == RawOp.AND { EdgeKind.yes } else { EdgeKind.no })!;
+                    self.link(left, id, if op == RawOp.AND { EdgeKind.no } else { EdgeKind.yes });
+                    self.tail.* = null;
+                } else {
+                    self.append(right)!;
+                }
+            },
+
+            .unary { op: _, value }
+            or .convert { conversion: _, value }
+            or .slice_bits { value, start: _, end: _ }
+            or .store_bits {
+                value,
+                storage: _,
+                local: _,
+                fields: _,
+                start: _,
+                end: _,
+            } => self.append(value)!,
+            .update_bits { value, storage: _, local: _, fields: _, selections } => {
+                self.selections(body, selections)!;
+                self.append(value)!;
+            },
+
+            .window { value, start, end } => {
+                self.append(value)!;
+                self.append(start)!;
+                self.append(end)!;
+            },
+
+            .write_pointer { pointer, value, selections } => {
+                self.append(pointer)!;
+                self.selections(body, selections)!;
+                self.append(value)!;
+            },
+        }
+    }
+
+    fn visit_memory(*self, mem: luna_body_ir.MemoryExpr) -> !VerifyErr void {
+        mem match {
+            .unary { op: _, value }
+            or .constant { decl: _, value }
+            or .store_field { local: _, field: _, value } => self.append(value)!,
+            .field { op: _, pointer, index: _ } => self.append(pointer)!,
+            .write { pointer, value } => {
+                self.append(pointer)!;
+                self.append(value)!;
+            },
+
+            .index { value, index } => {
+                self.append(value)!;
+                self.append(index)!;
+            },
+
+            .store_index { local: _, index, value } => {
+                self.append(index)!;
+                self.append(value)!;
+            },
+
+            .address(_) => {},
+        }
+    }
+
+    fn visit_call(*self, body: *BodyIr<>, c: luna_body_ir.CallExpr) -> !VerifyErr void {
+        c match {
+            .simple { callee, arguments } => {
+                self.append(callee)!;
+                self.series(body, arguments, 1usize)!;
+            },
+
+            .general { callee, arguments, environments, bindings: _ } => {
+                self.append(callee)!;
+                self.series(body, arguments, 2usize)!;
+                self.series(body, environments, 1usize)!;
+            },
+
+            .intrinsic {
+                family: _,
+                variant: _,
+                checked_op: _,
+                inputs,
+            } => self.series(body, inputs, 1usize)!,
+            .dyn_cast { value, env_args, ... } => {
+                self.append(value)!;
+                self.series(body, env_args, 1usize)!;
+            },
+
+            .dyn_call { receiver, iface: _, member: _, by_value: _, arguments, bindings: _ } => {
+                self.append(receiver)!;
+                self.series(body, arguments, 2usize)!;
+            },
+
+            .comptime_call { decl: _, statements, arguments, observations: _ } => {
+                self.series(body, statements, 1usize)!;
+                self.series(body, arguments, 1usize)!;
+            },
+
+            _ => {},
+        }
+    }
+
+    fn visit_error_op(*self, body: *BodyIr<>, e: luna_body_ir.ErrorExpr) -> !VerifyErr void {
+        e match {
+            .convert { conversion: _, value } or .propagate(value) => self.append(value)!,
+            .handle { value, pre: _, before, post: _, after, handlers } => {
+                self.append(value)!;
+
+                if before is e? do {
+                    self.fork(value, e, .no)!;
+                }
+
+                if after is e? do {
+                    self.fork(value, e, .no)!;
+                }
+
+                var off = handlers.start_usize() + 1usize;
+                while off < handlers.end_usize() {
+                    if MatchPlanIdx.new(body.extra_slice()[off].*) is pi? do {
+                        self.alternatives(body, value, pi)!;
+                    }
+
+                    off += 2usize;
+                }
+            },
+        }
+    }
+
+    fn visit_effect_op(*self, body: *BodyIr<>, e: luna_body_ir.EffectExpr) -> !VerifyErr void {
+        e match {
+            .request {
+                abi: _,
+                allowed_index: _,
+                operation: _,
+                operation_arguments: _,
+                signature: _,
+                arguments,
+            } => self.series(body, arguments, 1usize)!,
+            .using_pool { computation, pool, acquire, release } => {
+                self.append(pool)!;
+                self.append(acquire)!;
+                self.append(release)!;
+                self.append(computation)!;
+            },
+
+            .handle { computation: inner, handlers, outer: _ } => {
+                self.append(inner)!;
+                self.handlers(body, inner, handlers)!;
+            },
+
+            .computation { body: inner, effects: _ }
+            or .run { computation: inner, slots: _ }
+            or .propagate(inner)
+            or .async_op(inner)
+            or .resume_with(inner) => self.append(inner)!,
         }
     }
 
@@ -580,6 +705,7 @@ pub fn build_cfg(body: *BodyIr<>) -> !VerifyErr Cfg {
     let root = body.root.*.ok_or(VerifyErr.CfgMalformed)!;
     let n = body.expr_count();
     return error VerifyErr.CfgMalformed while root.index() >= n;
+
     var b = Builder {
         current: root,
         first: Vec<ExprId>.new(),
@@ -589,14 +715,17 @@ pub fn build_cfg(body: *BodyIr<>) -> !VerifyErr Cfg {
         pending: Vec<Jump>.new(),
         loops: Vec<?LocalIdx>.new(),
     }
+
     var offsets = Vec<usize>.new();
     var owner = Vec<?usize>.new();
     offsets.push(0usize);
+
     for i in 0usize..n {
         b.instruction(body, ExprId.new(i.as(u32)).unwrap())!;
         offsets.push(0usize);
         owner.push(null);
     }
+
     b.resolve_jumps()!;
     var edges = Vec<Edge>.new();
     for i in 0usize..b.links.len() {
@@ -604,25 +733,39 @@ pub fn build_cfg(body: *BodyIr<>) -> !VerifyErr Cfg {
         offsets[arc.from.index() + 1usize].* += 1usize;
         edges.push(arc.edge);
     }
+
     for i in 1usize..offsets.len() {
         offsets[i].* += offsets[i - 1usize].*;
     }
+
     var j = b.links.len();
     while j != 0usize {
         j -= 1usize;
+
         let arc = b.links[j].*;
         let index = arc.from.index() + 1usize;
         offsets[index].* -= 1usize;
         edges[offsets[index].*].* = arc.edge;
     }
+
     for i in 0usize..n {
         offsets[i].* = offsets[i + 1usize].*;
     }
+
     offsets[n].* = edges.len();
     let entry = b.first[root.index()].*;
     var regions = Vec<Region>.new();
     regions.push(Region { root: root, entry: entry });
-    var result = Cfg { entry: entry, offsets: offsets, edges: edges, parents: b.parent, owner: owner, regions: regions }
+
+    var result = Cfg {
+        entry: entry,
+        offsets: offsets,
+        edges: edges,
+        parents: b.parent,
+        owner: owner,
+        regions: regions,
+    }
+
     result.visit(body, b.first.as_slice())!;
     result
 }
@@ -656,8 +799,22 @@ test cfg_bit_operations_evaluate_both_values_and_dynamic_selectors {
     let left = b.push_expr(RawOp.LIT_U64, 0u64, bit);
     let right = b.push_expr(RawOp.LIT_U64, 1u64, bit);
     let logical = b.push_expr(RawOp.AND, luna_body_ir.pack2(left.raw_u32(), right.raw_u32()), bit);
-    let operands = [BodyOperand.expr(logical), BodyOperand.word(1u32), BodyOperand.word(1u32), BodyOperand.expr(index)];
-    let store = b.packet_expr(RawOp.BIT_WRITE_PTR, .expr(pointer), operands.as_slice(), TypeRef.pure_core(TermId.TY_VOID)).unwrap();
+    let operands =
+        [
+            BodyOperand.expr(logical),
+            BodyOperand.word(1u32),
+            BodyOperand.word(1u32),
+            BodyOperand.expr(index),
+        ];
+    let store =
+        b
+            .packet_expr(
+                RawOp.BIT_WRITE_PTR,
+                .expr(pointer),
+                operands.as_slice(),
+                TypeRef.pure_core(TermId.TY_VOID),
+            )
+            .unwrap();
     let body = b.finish(store).unwrap();
     let graph = build_cfg(body.ref).unwrap();
     let order = [pointer, index, left, right, logical, store];
@@ -680,7 +837,11 @@ test cfg_enters_then_subject_after_left_guard_before_matching_the_right {
     let left = b.push_pattern(RawPatOp.GUARD, luna_body_ir.pack2(wild.raw_u32(), guard.raw_u32()));
     let right = b.push_pattern(RawPatOp.LIT_INLINE, 0u64);
     let pair = b.then_pattern(left, subject, right).unwrap();
-    let arms = [luna_body_ir.MatchArm { pattern: pair, body: yes }, luna_body_ir.MatchArm { pattern: wild, body: no }];
+    let arms =
+        [
+            luna_body_ir.MatchArm { pattern: pair, body: yes },
+            luna_body_ir.MatchArm { pattern: wild, body: no },
+        ];
     let plan = b.compile_match(t, arms.as_slice()).unwrap();
     let root = b.match_expr(input, plan, t).unwrap();
     let body = b.finish(root).unwrap();

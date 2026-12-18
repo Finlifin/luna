@@ -21,7 +21,10 @@ struct Import {
     alias: ?SymId,
 }
 
-fn path_anchor(ast: *AstTree<map, file>, node: AstId) -> !ResolveErr PathAnchor where quote map: *SourceMap, quote file: FileId {
+fn path_anchor(
+    ast: *AstTree<map, file>,
+    node: AstId,
+) -> !ResolveErr PathAnchor where quote map: *SourceMap, quote file: FileId {
     let start? = ast.first_token(node) else { return error ResolveErr.InvalidPath; }
     return PathAnchor.package_anchor while ast.token_kind(start) == TokenKind.punct_at;
     var count = 0u16;
@@ -50,20 +53,24 @@ fn collect_import(
     let vis = ast.visibility(item);
     let count = ast.child_count(item);
     return error ResolveErr.InvalidPath while count == 0usize;
+
     let path? = ast.child(item, count - 1usize) else { return error ResolveErr.InvalidPath; }
     let anchor = path_anchor(ast, path)!;
     let item_span? = ast.rel_span(item) else { return error ResolveErr.InvalidPath; }
     let origin = span.start.checked_sub(item_span.rel_start);
     var pending = Vec<PathPart>.new();
     pending.push(PathPart { node: path, prefix: Vec<SymId>.new() });
+
     while not pending.is_empty() {
         let part = pending.pop().unwrap();
         let node = part.node;
         var route = part.prefix;
         let name? = ast.symbol(node) else { return error ResolveErr.InvalidPath; }
         route.push(name);
+
         var alias: ?SymId = null;
         var group = false;
+
         for i in 0usize..ast.child_count(node) {
             let child = ast.child(node, i).unwrap();
             ast.tag(child) match {
@@ -73,6 +80,7 @@ fn collect_import(
                 _ => return error ResolveErr.InvalidPath,
             }
         }
+
         if group {
             -- Stack order must yield leaves and their diagnostics in source order.
             for i in 0usize..ast.child_count(node) {
@@ -82,23 +90,39 @@ fn collect_import(
             }
             continue;
         }
+
         let last = ast.last_token(node).unwrap();
         let glob = ast.token_kind(last) == TokenKind.punct_star;
         return error ResolveErr.PublicGlobImport while glob and vis == .public;
+
         let kind = when {
             glob => ImportKind.glob,
             alias.is_some() => ImportKind.alias,
             node != path => ImportKind.multi,
             else => ImportKind.single,
         }
+
         var site = span;
         if origin is base? do {
             let local = ast.rel_span(node).unwrap();
+
             if local.to_file_range(base) is (start, len)? do {
                 site = DiagSpan.new(file, start, len, .expansion = span.expansion);
             }
         }
-        out.push(Import { span: site, scope: scope, vis: vis, anchor: anchor, names: route, kind: kind, alias: alias });
+
+        out
+            .push(
+                Import {
+                    span: site,
+                    scope: scope,
+                    vis: vis,
+                    anchor: anchor,
+                    names: route,
+                    kind: kind,
+                    alias: alias,
+                },
+            );
     }
 }
 
@@ -111,7 +135,9 @@ impl:resolve_imports ModuleTree<.A = A, .allocator = alloc> where A :- Allocator
             .super_anchor(count) => {
                 var current = module;
                 for _ in 0usize..count.as(usize) {
-                    let parent? = self.modules[current.index()].parent.* else { return error ResolveErr.InvalidPath; }
+                    let parent? = self.modules[current.index()].parent.* else {
+                        return error ResolveErr.InvalidPath;
+                    }
                     current = parent;
                 }
                 current
@@ -127,10 +153,19 @@ impl:resolve_imports ModuleTree<.A = A, .allocator = alloc> where A :- Allocator
         }
     }
 
-    fn walk(*self, caller: ModuleId, anchor: PathAnchor, names: Slice<SymId>) -> ![AllocErr, ResolveErr] ?Slot {
+    fn walk(
+        *self,
+        caller: ModuleId,
+        anchor: PathAnchor,
+        names: Slice<SymId>,
+    ) -> ![AllocErr, ResolveErr] ?Slot {
         let head? = names.get(0usize) else { return error ResolveErr.InvalidPath; }
         let start = self.anchor_scope(caller, anchor)!;
-        var cursor = if anchor == PathAnchor.local_anchor { self.lexical(caller, head)! } else { self.member(caller, start, head)! }
+        var cursor = if anchor == PathAnchor.local_anchor {
+            self.lexical(caller, head)!
+        } else {
+            self.member(caller, start, head)!
+        }
         for i in 1usize..names.len() {
             let at? = cursor else { return null; }
             let scope = self.as_module(at.entry.target)!;
@@ -147,13 +182,23 @@ impl:resolve_imports ModuleTree<.A = A, .allocator = alloc> where A :- Allocator
 
     -- Qualified access has no lexical fallback. Non-reexporting globs
     -- and implicit preludes are visible to code inside the provider only.
-    pub fn try_member(*self, caller: ModuleId, scope: ModuleId, name: SymId) -> ![AllocErr, ResolveErr] ?BindingTarget {
+    pub fn try_member(
+        *self,
+        caller: ModuleId,
+        scope: ModuleId,
+        name: SymId,
+    ) -> ![AllocErr, ResolveErr] ?BindingTarget {
         return error ResolveErr.UnknownModule while self.get(caller).is_none() or self.get(scope).is_none();
         let slot? = self.member(caller, scope, name)! else { return null; }
         slot.entry.target
     }
 
-    pub fn resolve_path(*self, module: ModuleId, anchor: PathAnchor, names: Slice<SymId>) -> !std.mem.DecideAllocErr(alloc) !ResolveErr ?BindingTarget
+    pub fn resolve_path(
+        *self,
+        module: ModuleId,
+        anchor: PathAnchor,
+        names: Slice<SymId>,
+    ) -> !std.mem.DecideAllocErr(alloc) !ResolveErr ?BindingTarget
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
@@ -162,7 +207,10 @@ impl:resolve_imports ModuleTree<.A = A, .allocator = alloc> where A :- Allocator
                 and kill(self.negative_deps.buffer(), .heap)
                 and system(),
     {
-        let slot? = luna_base.deliver_domain_alloc<alloc>(ResolveErr, self.walk(module, anchor, names))! else { return null; }
+        let slot? = luna_base
+            .deliver_domain_alloc<alloc>(ResolveErr, self.walk(module, anchor, names))! else {
+            return null;
+        }
         slot.entry.target
     }
 }
@@ -174,10 +222,15 @@ fn apply_import(tree: *ModuleTree<>, item: *Import) -> !ResolveErr bool {
     let names = item.names.as_slice();
     let last = names[names.len() - 1usize].*;
     let name = item.alias.*.unwrap_or(last);
-    let found? = luna_base.deliver_domain_alloc<DefaultAllocator.default>(ResolveErr, tree.walk(scope, item.anchor.*, names))! else { return false; }
+    let found? = luna_base
+        .deliver_domain_alloc<
+            DefaultAllocator.default>(ResolveErr, tree.walk(scope, item.anchor.*, names))! else {
+        return false;
+    }
     if kind == ImportKind.glob {
         let source = tree.as_module(found.entry.target)!;
-        luna_base.deliver_domain_alloc<DefaultAllocator.default>(ResolveErr, tree.add_glob(scope, source, vis))!;
+        luna_base
+            .deliver_domain_alloc<DefaultAllocator.default>(ResolveErr, tree.add_glob(scope, source, vis))!;
         return true;
     }
     return error ResolveErr.PrivateReexport while vis == .public and found.entry.decl_vis != .public;
@@ -188,41 +241,72 @@ fn apply_import(tree: *ModuleTree<>, item: *Import) -> !ResolveErr bool {
     true
 }
 
-fn link_imports(tree: *ModuleTree<>, pending: Vec<Import>, .standalone: bool = false) -> #emit_diag !ResolveErr void {
+fn link_imports(
+    tree: *ModuleTree<>,
+    pending: Vec<Import>,
+    .standalone: bool = false,
+) -> #emit_diag !ResolveErr void {
     -- Keep ownership of each path in one table across resolution rounds.
     -- Only the indices of unresolved paths need to move between queues.
     var work = Vec<usize>.new();
+
     for i in 0usize..pending.len() {
         work.push(i);
     }
+
     while not work.is_empty() {
         let count = work.len();
         var waiting = Vec<usize>.new();
+
         for k in 0usize..count {
             let index = work.get(k).unwrap();
             let item = pending[index];
             let resolved = apply_import(tree, item)! {
                 .DuplicateName => {
-                    emit_diag(CompilerDiag<>.new(DiagCode.new(4001u16), .error_sev, item.span.*, "import conflicts with an existing binding"))#;
+                    emit_diag(
+                        CompilerDiag<>
+                            .new(
+                                DiagCode.new(4001u16),
+                                .error_sev,
+                                item.span.*,
+                                "import conflicts with an existing binding",
+                            ),
+                    )#;
+
                     return error ResolveErr.DuplicateName;
                 },
                 .InvalidPath => {
-                    emit_diag(CompilerDiag<>.new(DiagCode.new(4002u16), .error_sev, item.span.*, "unavailable module in import path"))#;
+                    emit_diag(
+                        CompilerDiag<>
+                            .new(
+                                DiagCode.new(4002u16),
+                                .error_sev,
+                                item.span.*,
+                                "unavailable module in import path",
+                            ),
+                    )#;
                     return error ResolveErr.InvalidPath while not standalone;
                     continue;
                 },
             }
+
             if not resolved {
                 waiting.push(index);
             }
         }
+
         if waiting.len() == count {
             for k in 0usize..waiting.len() {
                 let unresolved = pending[waiting.get(k).unwrap()];
-                emit_diag(CompilerDiag<>.new(DiagCode.new(4005u16), .error_sev, unresolved.span.*, "unresolved import"))#;
+                emit_diag(
+                    CompilerDiag<>
+                        .new(DiagCode.new(4005u16), .error_sev, unresolved.span.*, "unresolved import"),
+                )#;
             }
+
             return error ResolveErr.MissingImport;
         }
+
         work = waiting;
     }
 }

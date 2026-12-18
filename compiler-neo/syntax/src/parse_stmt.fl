@@ -81,11 +81,13 @@ where
         if self.eat(.punct_colon) {
             self.expr(0u8, .unrestricted)!;
         }
+
         self.require(.punct_eq)!;
         self.expr(0u8, .unrestricted)!;
         if self.eat(.kw_else) {
             self.block()!;
         }
+
         let tag = op match {
             .kw_let => AstTag.expr_let,
             .kw_var => AstTag.expr_var,
@@ -100,20 +102,29 @@ where
 
         -- A loop is a complete statement. The next token can begin an
         -- expression, including a leading dot. A for<...> binder is a type.
-        if head == TokenKind.kw_while or (head == TokenKind.kw_for and self.ahead(offset + 1usize) != TokenKind.punct_lt) {
+        if
+            head == TokenKind.kw_while
+                or (head == TokenKind.kw_for and self.ahead(offset + 1usize) != TokenKind.punct_lt)
+        {
             let entered = self.enter()!;
             return while not entered;
             self.control(.unrestricted)!;
             self.leave();
             return;
         }
+
         let control = head matches .kw_if or .kw_when;
         self.expr(0u8, .unrestricted, .control_statement = control)!;
         let tag = self.peek() match {
             .punct_eq => AstTag.expr_assign,
-            .punct_plus_eq or .punct_minus_eq or .punct_star_eq or .punct_slash_eq or .punct_percent_eq => AstTag.expr_assign_op,
+            .punct_plus_eq
+            or .punct_minus_eq
+            or .punct_star_eq
+            or .punct_slash_eq
+            or .punct_percent_eq => AstTag.expr_assign_op,
             _ => return,
         }
+
         let focus = self.tok();
         self.bump();
         self.expr(0u8, .unrestricted)!;
@@ -157,20 +168,24 @@ where
             .kw_if => AstTag.expr_if,
             _ => AstTag.expr_while,
         }
+
         let label = if op != TokenKind.kw_if and self.eat(.punct_colon) { self.name()! } else { null }
         if op == TokenKind.kw_for {
             self.pattern(0u8, .unrestricted)!;
             self.require(.kw_in)!;
         }
+
         self.expr(0u8, .stop_before_outer_block)!;
         if self.eat(.kw_is) {
             if self.eat(.kw_do) {
                 self.arms(.aux_match_arm)!;
+
                 return self.finish(cp, tag, .name = label);
             }
             self.pattern(0u8, .stop_before_do)!;
             self.require(.kw_do)!;
         }
+
         self.block()!;
         if op == TokenKind.kw_if and self.eat(.kw_else) {
             if self.peek() == TokenKind.kw_if {

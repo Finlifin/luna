@@ -27,7 +27,13 @@ pub struct PackageSources {
 }
 
 impl PackageSources {
-    pub fn new(pkg: PackageId, name: SymId, entry: FileId, .is_sysroot: bool = false, .auto_prelude: bool = true) -> Self {
+    pub fn new(
+        pkg: PackageId,
+        name: SymId,
+        entry: FileId,
+        .is_sysroot: bool = false,
+        .auto_prelude: bool = true,
+    ) -> Self {
         Self {
             pkg: pkg,
             name: name,
@@ -41,7 +47,12 @@ impl PackageSources {
 
     pub fn add_file(*self, relative: str, file: FileId) -> !ResolveErr void
     where
-        outcomes modify(self) and read(relative, .heap) and write(.heap) and kill(self.files.buffer(), .heap) and system(),
+        outcomes
+            modify(self)
+                and read(relative, .heap)
+                and write(.heap)
+                and kill(self.files.buffer(), .heap)
+                and system(),
     {
         return error ResolveErr.InvalidPath while not relative.ends_with(".fl") or relative.contains("\0");
         for part in relative.split("/") {
@@ -52,14 +63,24 @@ impl PackageSources {
 
     pub fn add_dependency(*self, alias: SymId, target: PackageId, .fallback: bool = false)
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.dependencies.buffer(), .heap) and system(),
+        outcomes
+            modify(self)
+                and read(.heap)
+                and write(.heap)
+                and kill(self.dependencies.buffer(), .heap)
+                and system(),
     {
         self.dependencies.push((alias, target, fallback));
     }
 
     -- The graph owns package identity and alias order. A snapshot only
     -- selects source files for this package, keyed by canonical paths.
-    pub fn from_package(package: *ResolvedPackage<>, snapshot: *Snapshot<>, sources: *SourceMap<>, strings: *StringPool<>) -> !ResolveErr Self
+    pub fn from_package(
+        package: *ResolvedPackage<>,
+        snapshot: *Snapshot<>,
+        sources: *SourceMap<>,
+        strings: *StringPool<>,
+    ) -> !ResolveErr Self
     where
         outcomes
             modify(sources, snapshot, package, strings)
@@ -157,26 +178,38 @@ impl Plan {
             let path = source.files[i].relative.as_str();
             let dir = Path.new(path).parent().unwrap_or(Path.new(""));
             var segments = Vec<SymId>.new();
+
             for segment in dir.as_str().split("/") {
                 continue while segment.is_empty();
                 let key = strings.intern(segment)! {
                     _ => return error ResolveErr.TooManyDeclarations,
                 }
+
                 segments.push(key);
             }
             let stem? = Path.new(path).file_stem() else { return error ResolveErr.InvalidPath; }
             var leaf: ?SymId = null;
+
             if stem != "mod" {
                 leaf = strings.intern(stem)! {
                     _ => return error ResolveErr.TooManyDeclarations,
                 }
             }
+
             files.push(Route { dirs: segments, leaf: leaf, file: source.files[i].file.* });
         }
         var deps = Vec<Tuple<SymId, PackageId, bool>>.new();
+
         for i in 0usize..source.dependencies.len() {
             deps.push(source.dependencies[i].*);
         }
-        Self { pkg: source.pkg.*, name: source.name.*, entry: source.entry.*, files: files, dependencies: deps }
+
+        Self {
+            pkg: source.pkg.*,
+            name: source.name.*,
+            entry: source.entry.*,
+            files: files,
+            dependencies: deps,
+        }
     }
 }

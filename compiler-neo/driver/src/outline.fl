@@ -43,7 +43,9 @@ struct Word {
 
 derive Clone, Copy for Word;
 
-fn identifiers(pool: *StringPool<>) -> !DriverErr Vec<Word> where quote map: *SourceMap, quote file: FileId {
+fn identifiers(
+    pool: *StringPool<>,
+) -> !DriverErr Vec<Word> where quote map: *SourceMap, quote file: FileId {
     var diagnostics = Vec<CompilerDiag<>>.new();
     let tokens = frontend.scan<map, file>(pool, diagnostics.ref)! {
         _ => return error DriverErr.CompilationFailed,
@@ -105,7 +107,10 @@ fn scope_of(h: *FileHir<>, links: *Vec<?HirNodeId>, id: HirNodeId, hit: *Hit) {
         if kind matches "let_stmt" or "var_stmt" or "const_stmt" {
             hit.begin.* = span.start + span.len;
         }
-        if (h.element(parent) matches .item(_)?) or (kind matches "block_expr" or "match_arm" or "catch_arm" or "lambda") {
+        if
+            (h.element(parent) matches .item(_)?)
+                or (kind matches "block_expr" or "match_arm" or "catch_arm" or "lambda")
+        {
             hit.end.* = span.start + span.len;
             return;
         }
@@ -119,7 +124,9 @@ fn lookup_local(hits: *Vec<Hit>, name: SymId, here: DiagSpan) -> ?Target {
         i -= 1usize;
         let row = hits.get(i).unwrap();
         break while row.span.file != here.file;
-        continue while not row.definition or row.spelling != name or not (row.target matches .lexical(_, _));
+        continue while not row.definition
+            or row.spelling != name
+            or not (row.target matches .lexical(_, _));
         return row.target while row.begin <= here.start and here.start < row.end;
     }
     null
@@ -173,6 +180,7 @@ fn collect(
             generated: generated,
             primary: primary,
         }
+
         node.element match {
             .item(index) => {
                 let item = h.owner(index).unwrap();
@@ -180,6 +188,7 @@ fn collect(
                 hit.definition = true;
                 hit.target = .declared(item.decl_id);
                 hit.exported = item.visibility == .public;
+
                 if item.body is expr? do {
                     let start = h.diag_span(expr).unwrap().start;
                     if span.start + span.len <= start {
@@ -187,17 +196,20 @@ fn collect(
                     }
                 }
             },
+
             .expr(e) if kind == "resolved_def" => {
                 let d? = DeclId.new(h.expr_raw_data(e).unwrap().as(u32)) else { continue; }
                 hit.target = .declared(d);
                 hit.implementation = impl_head(h, links.ref, id);
             },
+
             .expr(_) if kind == "path" => {
                 let parent? = links.get(i).unwrap() else { continue; }
                 continue while h.kind_name(parent) != "import_path";
                 let key? = import_target(scope, h.module.*, name) else { continue; }
                 hit.target = key;
             },
+
             .clause(.parameter) or .clause(.clause_parameter) or .pattern(_)
                 if kind matches "parameter" or "clause_parameter" or "binding" or "as_bind" => {
                 hit.definition = true;
@@ -205,10 +217,12 @@ fn collect(
                 hit.end = u32.MAX;
                 scope_of(h, links.ref, id, hit.ref);
             },
+
             .expr(_) if kind matches "resolved_local" or "resolved_param" or "resolved_clause_param" => {
                 let key? = lookup_local(hits, name, span) else { continue; }
                 hit.target = key;
             },
+
             _ => continue,
         }
         hits.push(hit);
@@ -257,21 +271,33 @@ fn index(
     for i in 0usize..files.len() {
         let h = files[i];
         let id = h.file.*;
+
         if revision is edit? do {
             let key = index_key(h, scope);
             edit.keys.push(key);
+
             let start = cursor;
             while cursor < edit.previous.len() and edit.previous[cursor].span.file.* == id {
                 cursor += 1usize;
             }
+
             if original == map.len() and edit.changed.get(i) == false and edit.previous_keys.get(i) == key {
                 hits.extend_from_slice(edit.previous.as_slice().slice(start, cursor).unwrap());
                 edit.reused_indices.* += 1usize;
                 continue;
             }
         }
+
         let words = identifiers<map, id>(strings)!;
-        collect(strings, h, scope, hits.ref, words.ref, i >= original or FileId.from_raw(i.as(u32)) != id, h.pkg.* == primary)!;
+        collect(
+            strings,
+            h,
+            scope,
+            hits.ref,
+            words.ref,
+            i >= original or FileId.from_raw(i.as(u32)) != id,
+            h.pkg.* == primary,
+        )!;
     }
     hits
 }

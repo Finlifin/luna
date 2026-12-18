@@ -48,6 +48,7 @@ impl Input {
                     "overlay" => self.json.push(key == "--overlay-json"),
                     _ => {},
                 }
+
                 return key == token;
             }
             return false;
@@ -57,11 +58,13 @@ impl Input {
         -- For example, in -gLlib only -Llib goes to the linker.
         for pos in 1usize..token.len() {
             let byte = token.byte(pos.as(u64));
+
             for i in 0usize..tree.fields.len() {
                 let field = tree.fields[i];
                 continue while field.node.* != self.node.*;
                 let ch? = field.short.* else { continue; }
                 continue while byte != ch.as(u8);
+
                 let separate = pos + 1usize == token.len();
                 if field.key.as_str() == "link-arg" {
                     if separate {
@@ -72,6 +75,7 @@ impl Input {
                         self.links.push(.joined(self.attached.len() - 1usize));
                     }
                 }
+
                 return separate;
             }
         }
@@ -91,6 +95,7 @@ impl Input {
                 input.tail.push(String<>.from_str(token));
                 continue;
             }
+
             if literal or operand {
                 operand = false;
                 input.argv.push(token)!;
@@ -102,6 +107,7 @@ impl Input {
                 input.argv.push(token)!;
                 break;
             }
+
             if token == "--" {
                 literal = true;
                 forward = action == .run_driver(.run_cmd);
@@ -120,6 +126,7 @@ impl Input {
                 positional = true;
                 input.stray_prefix = input.stray_prefix or action == .group;
             }
+
             input.argv.push(token)!;
         }
         input
@@ -209,11 +216,13 @@ fn parse(tree: *Tree, args: *Vec<String<>>) -> !AllocErr Outcome {
     return .help(0usize) while args.len() <= 1usize;
     let input = Input.collect(tree, args)!;
     return .invalid while input.stray_prefix;
+
     let matched = parse_argv(tree.schema, input.argv.ref)! {
         .HelpRequested => return .help(input.node),
         .VersionRequested => return .version,
         _ => return .invalid,
     }
+
     let id = matched.active_node_idx();
     let route = tree.routes[id];
     return .invalid while id == 0usize or matched.active_positionals_len() > route.capacity.*;
@@ -221,10 +230,12 @@ fn parse(tree: *Tree, args: *Vec<String<>>) -> !AllocErr Outcome {
     if route.action.* == .show_help {
         let path = matched.get_many("topic")!;
         var topic = 0usize;
+
         for i in 0usize..path.len() {
             let child? = tree.schema.find_subcommand(topic, path[i].as_str()) else { return .invalid; }
             topic = child;
         }
+
         return .help(topic);
     }
 
@@ -238,6 +249,7 @@ fn parse(tree: *Tree, args: *Vec<String<>>) -> !AllocErr Outcome {
         links: input.links,
         json: input.json,
     }
+
     return .invalid while not result.ref.collect_values(tree)!;
     .command(result)
 }

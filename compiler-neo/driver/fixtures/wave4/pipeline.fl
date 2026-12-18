@@ -4,11 +4,15 @@ struct Buffer where T, quote .allocator: lift *Arena = default {
     value: T,
 }
 
-fn forward(x: Buffer<u32, .allocator = allocator>) -> Buffer<u32, .allocator = allocator> where quote .allocator: lift *Arena = default {
+fn forward(
+    x: Buffer<u32, .allocator = allocator>,
+) -> Buffer<u32, .allocator = allocator> where quote .allocator: lift *Arena = default {
     x
 }
 
-pub fn relay(x: Buffer<u32, .allocator = source>) -> Buffer<u32, .allocator = source> where quote .source: lift *Arena = default {
+pub fn relay(
+    x: Buffer<u32, .allocator = source>,
+) -> Buffer<u32, .allocator = source> where quote .source: lift *Arena = default {
     forward<.allocator = source>(x)
 }
 

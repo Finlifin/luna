@@ -83,17 +83,21 @@ where
                 return self.digests.try_push(hash.finish_128());
             }
         }
+
         if node.token is key? do {
             atom(hash.ref, self.strings.*.get(key).unwrap());
         }
+
         hash.write_u32(node.flags.as(u32));
         if node.view is v? do {
             hash.write_u32(v.called.select(1u32, 0u32));
             hash.write_u32(v.output.is_some().select(1u32, 0u32));
         }
+
         if node.element is .item(item) do {
             return self.hash_owner(item, node, hash.ref);
         }
+
         if node.element == HirElement.clause(.import_path) {
             self.hash_import(hash.ref, node)!;
         } else {
@@ -141,15 +145,19 @@ where
         var owner = self.hir.*.owner(item).unwrap();
         self.path_hash(hash, owner.module);
         atom(hash, owner.visibility'tag_name);
+
         var members = Vec<Digest128, .A = A, .allocator = alloc>.new();
         var bodies = Vec<Digest128, .A = A, .allocator = alloc>.new();
         for index in 0usize..node.children.len_usize() {
             let child = self.hir.*.edge(node.children, index).unwrap();
             let digest = self.digests.get(child.index()).unwrap();
+
             if owner.body == child {
                 owner.body_hash = digest;
-                continue while owner.item_tag != HirItemTag.typealias_def and owner.item_tag != HirItemTag.newtype_def;
+                continue while owner.item_tag != HirItemTag.typealias_def
+                    and owner.item_tag != HirItemTag.newtype_def;
             }
+
             if self.hir.*.element(child) is .item(member)? do {
                 members.try_push(digest)!;
 
@@ -157,6 +165,7 @@ where
                 -- Pair each body with its header before sorting so exchanging
                 -- the bodies of two methods still invalidates their caller.
                 let child_body = self.hir.*.owner(member).unwrap().body_hash;
+
                 if child_body != Digest128.ZERO {
                     var pair = Blake3Hasher.new();
                     feed(pair.ref, digest);
@@ -167,6 +176,7 @@ where
                 feed(hash, digest);
             }
         }
+
         if not bodies.is_empty() {
             var aggregate = Blake3Hasher.new();
             atom(aggregate.ref, "member-bodies");
@@ -174,6 +184,7 @@ where
             feed_sorted(aggregate.ref, bodies.as_slice());
             owner.body_hash = aggregate.finish_128();
         }
+
         feed_sorted(hash, members.as_slice());
         owner.header_hash = hash.finish_128();
         self.hir.*.owners[item.index()].* = owner;

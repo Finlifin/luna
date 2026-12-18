@@ -1,7 +1,19 @@
 use exprs.{Expressions, encoded, ty}
 use literals.{character, int_info, integer}
 use luna_base.{DeclId, SymId}
-use luna_body_ir.{BodyOperand, ExprId, LocalIdx, MatchArm, PatId, RawOp, RawPatOp, VariantDomain, WitnessIdx, pack2, pack_sub}
+use luna_body_ir.{
+    BodyOperand,
+    ExprId,
+    LocalIdx,
+    MatchArm,
+    PatId,
+    RawOp,
+    RawPatOp,
+    VariantDomain,
+    WitnessIdx,
+    pack2,
+    pack_sub,
+}
 use luna_fcu.Fcu;
 use luna_hir.{HirExprTag, HirNode, HirNodeId, HirPatTag}
 use luna_pool.{RawTermTag, TermId, TypeRef}
@@ -47,20 +59,29 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         error ElabErr.InvalidPattern
     }
 
-    fn alternatives_pattern(*self, n: HirNode, subject: TypeRef, domains: *Vec<VariantDomain>) -> !ElabErr PatId {
+    fn alternatives_pattern(
+        *self,
+        n: HirNode,
+        subject: TypeRef,
+        domains: *Vec<VariantDomain>,
+    ) -> !ElabErr PatId {
         let u = self.unit.*;
         let outer = self.alternatives.*;
         let start = u.slots.len();
         var parts = Vec<PatId>.new();
         parts.push(self.pattern(self.child(n, 0usize)!, subject, domains)!);
+
         let end = u.slots.len();
         let locals = u.body.body.locals_slice();
         for i in start..end {
             let name = locals[u.slots.get(i).unwrap().index()].name.*;
+
             for j in start..i {
-                return error ElabErr.InvalidPattern while locals[u.slots.get(j).unwrap().index()].name.* == name;
+                return error ElabErr.InvalidPattern while locals[u.slots.get(j).unwrap().index()].name.*
+                    == name;
             }
         }
+
         self.alternatives.* = Alternatives { start: start, end: end }
         for i in 1usize..n.children.len_usize() {
             let part = self.pattern(self.child(n, i)!, subject, domains)!;
@@ -68,6 +89,7 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
             u.slots.truncate(end);
             parts.push(part);
         }
+
         self.alternatives.* = outer;
         u.body.or_pattern(parts.as_slice(), .span = n.span)! {
             _ => return error ElabErr.InvalidPattern,
@@ -134,13 +156,26 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         let root = scope.hir.node(owner.node).unwrap();
         let name = if self.phase() == .comptime_phase { "TagComptime" } else { "Tag" }
         var index = 0u16;
+
         for i in 0usize..root.children.len_usize() {
             let id = scope.hir.child(owner.node, i).unwrap();
             let .item(item) = scope.hir.element(id).unwrap() else { continue; }
             let entry = scope.hir.owner(item).unwrap();
+
             if entry.item_tag == .assoc_decl and fc.strings.get(entry.name) == name {
-                let resolved = normalize_assoc_type(self.pt.*, subject, iface, index, self.phase(), u.overlay, u.inf, u.ptc);
+                let resolved =
+                    normalize_assoc_type(
+                        self.pt.*,
+                        subject,
+                        iface,
+                        index,
+                        self.phase(),
+                        u.overlay,
+                        u.inf,
+                        u.ptc,
+                    );
                 let .normalized(t) = resolved else { return error ElabErr.InvalidPattern; }
+
                 return t;
             }
             index += 1u16;
@@ -148,7 +183,11 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         error ElabErr.InvalidPattern
     }
 
-    fn variant_domain(*self, subject: TypeRef, domains: *Vec<VariantDomain>) -> !ElabErr Tuple<TypeRef, ?WitnessIdx, bool> {
+    fn variant_domain(
+        *self,
+        subject: TypeRef,
+        domains: *Vec<VariantDomain>,
+    ) -> !ElabErr Tuple<TypeRef, ?WitnessIdx, bool> {
         if self.nominal(subject.core) is decl? do {
             if self.input.*.for_decl(decl) is source? do {
                 if source.owner(decl).unwrap().item_tag == .enum_def {
@@ -156,15 +195,18 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                 }
             }
         }
+
         let u = self.unit.*;
         for i in 0usize..domains.len() {
             let d = domains.get(i).unwrap();
             let slot? = d.witness else { continue; }
             let w = u.body.body.witness_of(slot).unwrap();
+
             if w.subject == subject {
                 return (self.pattern_tag_type(subject, w.trait_decl)!, d.witness, d.stable);
             }
         }
+
         let plans = self.delivery(subject)!;
         let index = u.body.body.witnesses_slice().len().as(u32);
         let outcome =
@@ -184,44 +226,60 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         (tags, WitnessIdx.new(index), view.is_stable)
     }
 
-    fn variant_pattern(*self, n: HirNode, kind: HirPatTag, subject: TypeRef, domains: *Vec<VariantDomain>) -> !ElabErr PatId {
+    fn variant_pattern(
+        *self,
+        n: HirNode,
+        kind: HirPatTag,
+        subject: TypeRef,
+        domains: *Vec<VariantDomain>,
+    ) -> !ElabErr PatId {
         let head = if kind == .symbol { n } else { self.node(self.child(n, 0usize)!) }
         let name? = head.name else { return error ElabErr.InvalidPattern; }
         let (tags, witness, stable) = self.variant_domain(subject, domains)!;
         let (decl, index, v, count) = self.variant(tags, name)!;
         var found = false;
+
         for i in 0usize..domains.len() {
             let domain = domains.get(i).unwrap();
             continue while domain.decl != decl;
             return error ElabErr.InvalidPattern while domain.witness != witness;
             found = true;
         }
+
         if not found {
             domains.push(VariantDomain { decl: decl, tag_count: count, witness: witness, stable: stable });
         }
+
         let named = kind == .app_struct;
         return error ElabErr.InvalidPattern while named != (v.flags == 2u16);
         var fields = Vec<?PatId>.new();
+
         for i in 0usize..v.children.len_usize() {
             fields.push(null);
         }
+
         for i in 1usize..n.children.len_usize() {
             var child = self.child(n, i)!;
             var at = i - 1usize;
+
             if named {
                 let property = self.node(child);
                 let .pattern(p) = property.element else { return error ElabErr.InvalidPattern; }
                 let tag = self.input.hir.*.pat_tag(p).unwrap();
                 continue while (tag matches .struct_rest or .range_pat) and property.children.is_empty();
                 at = self.payload_index(decl, v, property.name.ok_or(ElabErr.InvalidPattern)!)!;
+
                 if tag == .property {
                     child = self.child(property, 0usize)!;
                 }
             }
-            return error ElabErr.InvalidPattern while at >= fields.len() or fields.get(at).unwrap().is_some();
+
+            return error ElabErr.InvalidPattern while at >= fields.len()
+                or fields.get(at).unwrap().is_some();
             let t = self.payload_field(tags, decl, v, at)!;
             fields[at].* = self.pattern(child, t, domains)!;
         }
+
         var args = Vec<PatId>.new();
         for i in 0usize..fields.len() {
             if fields.get(i).unwrap() is item? do {
@@ -231,23 +289,39 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                 args.push(self.unit.*.body.push_pattern(RawPatOp.WILD, 0u64, .span = n.span));
             }
         }
+
         self.unit.*.body.variant_pattern(decl, index, args.as_slice(), .span = n.span)! {
             _ => return error ElabErr.InvalidPattern,
         }
     }
 
-    fn error_pattern(*self, n: HirNode, subject: TypeRef, success: bool, domains: *Vec<VariantDomain>) -> !ElabErr PatId {
-        return error ElabErr.InvalidPattern while fc.pool.tag_of(subject.core) != RawTermTag.ERROR_QUALIFIED;
+    fn error_pattern(
+        *self,
+        n: HirNode,
+        subject: TypeRef,
+        success: bool,
+        domains: *Vec<VariantDomain>,
+    ) -> !ElabErr PatId {
+        return error ElabErr.InvalidPattern while fc.pool.tag_of(subject.core)
+            != RawTermTag.ERROR_QUALIFIED;
         let child = self.child(n, 0usize)!;
+
         if success {
             let value = self.component(subject, self.signature_term(subject.core, 0usize)!);
             let inner = self.pattern(child, value, domains)!;
-            return self.unit.*.body.push_pattern(RawPatOp.ERROR_RESULT, pack2(inner.raw_u32(), u32.MAX), .span = n.span);
+
+            return self
+                .unit
+                .*
+                .body
+                .push_pattern(RawPatOp.ERROR_RESULT, pack2(inner.raw_u32(), u32.MAX), .span = n.span);
         }
+
         let head = self.error_head(child)!;
         let .pattern(payload) = self.node(child).element else { return error ElabErr.InvalidPattern; }
         let any = self.input.hir.*.pat_tag(payload) == .wild;
         var alternatives = Vec<PatId>.new();
+
         for i in 2usize..fc.pool.extra_slice(subject.core).len_usize() {
             let label = self.signature_term(subject.core, i)!;
             continue while head.is_some() and self.nominal(label) != head;
@@ -255,9 +329,22 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
             -- A named binding has one static payload type. A wildcard can
             -- cover multiple unrelated error types without binding them.
             return error ElabErr.InvalidPattern while not any and not alternatives.is_empty();
+
             let inner = self.pattern(child, self.component(subject, label), domains)!;
-            alternatives.push(self.unit.*.body.push_pattern(RawPatOp.ERROR_RESULT, pack2(inner.raw_u32(), label.raw_u32()), .span = n.span));
+            alternatives
+                .push(
+                    self
+                        .unit
+                        .*
+                        .body
+                        .push_pattern(
+                            RawPatOp.ERROR_RESULT,
+                            pack2(inner.raw_u32(), label.raw_u32()),
+                            .span = n.span,
+                        ),
+                );
         }
+
         return error ElabErr.InvalidPattern while alternatives.is_empty();
         return alternatives.get(0usize).unwrap() while alternatives.len() == 1usize;
         self.unit.*.body.or_pattern(alternatives.as_slice(), .span = n.span)! {
@@ -265,9 +352,15 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         }
     }
 
-    fn tuple_pattern(*self, node: HirNode, subject: TypeRef, domains: *Vec<VariantDomain>) -> !ElabErr PatId {
+    fn tuple_pattern(
+        *self,
+        node: HirNode,
+        subject: TypeRef,
+        domains: *Vec<VariantDomain>,
+    ) -> !ElabErr PatId {
         let shape = self.shape(subject)!;
-        return error ElabErr.InvalidPattern while shape.element.is_some() or shape.len != node.children.len_usize();
+        return error ElabErr.InvalidPattern while shape.element.is_some()
+            or shape.len != node.children.len_usize();
         var parts = Vec<PatId>.new();
         for i in 0usize..shape.len {
             let child = self.child(node, i)!;
@@ -280,7 +373,13 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
 
     -- Resolve bindings in source order, then arrange the projected children
     -- by physical field ordinal. A field name is never a layout index.
-    fn record_pattern(*self, node: HirNode, subject: TypeRef, named: bool, domains: *Vec<VariantDomain>) -> !ElabErr PatId {
+    fn record_pattern(
+        *self,
+        node: HirNode,
+        subject: TypeRef,
+        named: bool,
+        domains: *Vec<VariantDomain>,
+    ) -> !ElabErr PatId {
         let decl = self.nominal(subject.core);
         if named {
             let head = self.child(node, 0usize)!;
@@ -288,11 +387,13 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
             let requested = sigs.reference(fc, self.input.*, head, name).ok_or(ElabErr.UnknownName)!;
             return error ElabErr.TypeMismatch while decl != requested;
         }
+
         let keys = self.field_names(subject)!;
         var parts = Vec<?PatId>.new();
         for _ in 0usize..keys.len() {
             parts.push(null);
         }
+
         var rest = false;
         let start = named.select(1usize, 0usize);
         for i in start..node.children.len_usize() {
@@ -300,17 +401,21 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
             let item = self.node(child);
             let .pattern(p) = item.element else { return error ElabErr.InvalidPattern; }
             let tag = self.input.hir.*.pat_tag(p).unwrap();
+
             if (tag matches .struct_rest or .range_pat) and item.children.is_empty() {
                 return error ElabErr.InvalidPattern while rest;
                 rest = true;
                 continue;
             }
+
             return error ElabErr.InvalidPattern while not (tag matches .binding or .property);
             let field = self.field(subject, item.name.ok_or(ElabErr.InvalidPattern)!)!;
-            return error ElabErr.InvalidPattern while field.index >= keys.len() or parts.get(field.index).unwrap().is_some();
+            return error ElabErr.InvalidPattern while field.index >= keys.len()
+                or parts.get(field.index).unwrap().is_some();
             let value = if tag == .property { self.child(item, 0usize)! } else { child }
             parts.set(field.index, self.pattern(value, field.t, domains)!);
         }
+
         var fields = Vec<PatId>.new();
         for i in 0usize..parts.len() {
             if parts.get(i).unwrap() is pat? do {
@@ -319,6 +424,7 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                 fields.push(self.unit.*.body.push_pattern(RawPatOp.WILD, 0u64, .span = node.span));
             }
         }
+
         self.unit.*.body.record_pattern(decl, fields.as_slice(), .span = node.span)! {
             _ => return error ElabErr.InvalidPattern,
         }
@@ -331,28 +437,34 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
     fn constant_pattern(*self, n: HirNode, subject: TypeRef) -> !ElabErr PatId {
         let negative = fc.strings.get(n.token.ok_or(ElabErr.InvalidPattern)!) == "-";
         let literal = if negative { self.node(self.child(n, 0usize)!) } else { n }
-        let text = fc.strings.get(literal.token.ok_or(ElabErr.InvalidPattern)!).ok_or(ElabErr.InvalidPattern)!;
+        let text =
+            fc.strings.get(literal.token.ok_or(ElabErr.InvalidPattern)!).ok_or(ElabErr.InvalidPattern)!;
         if literal.name is name? do {
             let suffix = sigs.primitive(fc.strings.get(name).unwrap()).ok_or(ElabErr.InvalidPattern)!;
             return error ElabErr.TypeMismatch while suffix != subject.core;
         }
+
         let payload = when {
             text == "true" or text == "false" => {
                 return error ElabErr.InvalidPattern while negative or subject.core != TermId.TY_BOOL;
                 pack_sub(0u8, (text == "true").select(1u32, 0u32))
             },
+
             text.starts_with("'") => {
                 return error ElabErr.InvalidPattern while negative or subject.core != TermId.TY_CHAR;
                 pack_sub(1u8, character(text)!)
             },
+
             text.starts_with("\"") => {
                 return error ElabErr.InvalidPattern while negative or subject.core != TermId.TY_STR;
                 let decoded = luna_lex.decode_string_literal(text)! {
                     _ => return error ElabErr.InvalidPattern,
                 }
+
                 let key = fc.strings.lookup(decoded.as_str()).ok_or(ElabErr.InvalidPattern)!;
                 return self.literal_term(n, fc.pool.alloc_term(RawTermTag.VAL_STR, key.raw_u32()));
             },
+
             literals.is_float(subject.core) => {
                 let (op, bits) = if negative {
                     let signed = std.fmt.format("-{}", text);
@@ -360,6 +472,7 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                 } else {
                     literals.float_bits(text, subject.core)!
                 }
+
                 let term = when {
                     op == RawOp.LIT_F16 => fc.pool.alloc_term(RawTermTag.VAL_F16, bits.as(u32)),
                     op == RawOp.LIT_BF16 => fc.pool.alloc_term(RawTermTag.VAL_BF16, bits.as(u32)),
@@ -369,23 +482,31 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                         fc.pool.intern(RawTermTag.VAL_F64, 0u32, words.as_slice())
                     },
                 }
+
                 return self.literal_term(n, term);
             },
             else => {
-                let (width, signed)? = int_info(fc, subject.core) else { return error ElabErr.InvalidPattern; }
+                let (width, signed)? = int_info(fc, subject.core) else {
+                    return error ElabErr.InvalidPattern;
+                }
+
                 let mag = integer(text)!;
                 let bits = width - signed.select(1u32, 0u32);
                 return error ElabErr.InvalidPattern while negative and not signed;
+
                 if bits < 128u32 {
                     let bound = 1u128.wrapping_shl(bits);
-                    return error ElabErr.InvalidPattern while mag > bound or (mag == bound and not negative);
+                    return error ElabErr.InvalidPattern while mag > bound
+                        or (mag == bound and not negative);
                 }
+
                 if negative or mag > u32.MAX.as(u128) {
                     let value = if negative and mag <= 0x80000000u128 {
                         fc.pool.alloc_term(RawTermTag.VAL_INT, 0u32.wrapping_sub(mag.as(u32)))
                     } else {
                         literals.wide_integer(fc, mag, negative)
                     }
+
                     return self.literal_term(n, value);
                 }
                 pack_sub(signed.select(5u8, 6u8), mag.as(u32))
@@ -423,7 +544,11 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         let tag = self.input.hir.*.pat_tag(p).unwrap();
         return error ElabErr.InvalidPattern while tag != .const_pat;
         let sign = fc.strings.get(n.token.ok_or(ElabErr.InvalidPattern)!) == "-";
-        let value = if sign { self.number(self.node(self.child(n, 0usize)!), t, true)! } else { self.literal(n, .lit, t)! }
+        let value = if sign {
+            self.number(self.node(self.child(n, 0usize)!), t, true)!
+        } else {
+            self.literal(n, .lit, t)!
+        }
         return error ElabErr.TypeMismatch while self.value_type(value) != t;
         value
     }
@@ -432,28 +557,38 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         let lower = infra_binders.has(n.flags, 1u16);
         let closed = infra_binders.has(n.flags, 2u16);
         let upper = n.children.len_usize() > lower.select(1usize, 0usize);
-        return error ElabErr.InvalidPattern while n.children.is_empty() or n.children.len > 2u32 or (closed and not upper);
+        return error ElabErr.InvalidPattern while n.children.is_empty()
+            or n.children.len > 2u32
+            or (closed and not upper);
         let (binding, value) = self.observed_input(n, t)!;
         let boolean = ty(TermId.TY_BOOL);
         var check: ?ExprId = null;
+
         if lower {
             let endpoint = self.range_endpoint(self.child(n, 0usize)!, t)!;
             let op = operators.operation(fc, "<=", t.core)!;
             check = self.emit(n, op, pack2(endpoint.raw_u32(), value.raw_u32()), boolean);
         }
+
         if upper {
             let index = lower.select(1usize, 0usize);
             let endpoint = self.range_endpoint(self.child(n, index)!, t)!;
             let op = operators.operation(fc, closed.select("<=", "<"), t.core)!;
             let last = self.emit(n, op, pack2(value.raw_u32(), endpoint.raw_u32()), boolean);
+
             if check is first? do {
                 check = self.emit(n, RawOp.AND, pack2(first.raw_u32(), last.raw_u32()), boolean);
             } else {
                 check = last;
             }
         }
+
         let condition = check.ok_or(ElabErr.InvalidPattern)!;
-        self.unit.*.body.push_pattern(RawPatOp.GUARD, pack2(binding.raw_u32(), condition.raw_u32()), .span = n.span)
+        self
+            .unit
+            .*
+            .body
+            .push_pattern(RawPatOp.GUARD, pack2(binding.raw_u32(), condition.raw_u32()), .span = n.span)
     }
 
     fn negated_pattern(*self, n: HirNode, t: TypeRef) -> !ElabErr PatId {
@@ -472,7 +607,11 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         let no = self.emit(n, RawOp.LIT_BOOL, 1u64, boolean);
         let arms = [MatchArm { pattern: probe, body: yes }, MatchArm { pattern: wild, body: no }];
         let condition = self.finish_match(n, value, arms.as_slice(), domains.as_slice(), boolean, false)!;
-        self.unit.*.body.push_pattern(RawPatOp.GUARD, pack2(binding.raw_u32(), condition.raw_u32()), .span = n.span)
+        self
+            .unit
+            .*
+            .body
+            .push_pattern(RawPatOp.GUARD, pack2(binding.raw_u32(), condition.raw_u32()), .span = n.span)
     }
 
     fn pattern(*self, id: HirNodeId, subject: TypeRef, domains: *Vec<VariantDomain>) -> !ElabErr PatId {
@@ -490,19 +629,29 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                 } else {
                     self.pattern(self.child(n, 0usize)!, subject, domains)!
                 }
+
                 self.unit.*.body.bind_pattern(slot, inner, .span = n.span)! {
                     _ => return error ElabErr.InvalidPattern,
                 }
             },
+
             .err_ok or .err_err => self.error_pattern(n, subject, kind == .err_ok, domains)!,
             .opt_some or .opt_null => {
-                return error ElabErr.InvalidPattern while fc.pool.tag_of(subject.core) != RawTermTag.OPTIONAL;
+                return error ElabErr.InvalidPattern while fc.pool.tag_of(subject.core)
+                    != RawTermTag.OPTIONAL;
                 if kind == .opt_null {
                     return self.unit.*.body.push_pattern(RawPatOp.OPTIONAL_ABSENT, 0u64, .span = n.span);
                 }
-                let inner = self.pattern(self.child(n, 0usize)!, self.operand_type(subject).unwrap(), domains)!;
-                self.unit.*.body.push_pattern(RawPatOp.OPTIONAL_PRESENT, inner.raw_u32().as(u64), .span = n.span)
+
+                let inner =
+                    self.pattern(self.child(n, 0usize)!, self.operand_type(subject).unwrap(), domains)!;
+                self
+                    .unit
+                    .*
+                    .body
+                    .push_pattern(RawPatOp.OPTIONAL_PRESENT, inner.raw_u32().as(u64), .span = n.span)
             },
+
             .code_splice => self.splice_pattern(n, subject)!,
             .const_pat => self.constant_pattern(n, subject)!,
             .projection => { self.variant_pattern(n, .symbol, subject, domains)! },
@@ -511,15 +660,18 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
             .app_struct => {
                 let head = self.node(self.child(n, 0usize)!);
                 let .pattern(p) = head.element else { return error ElabErr.InvalidPattern; }
+
                 if self.input.hir.*.pat_tag(p) == .binding {
                     return self.record_pattern(n, subject, true, domains);
                 }
+
                 self.variant_pattern(n, kind, subject, domains)!
             },
             .symbol if subject.core == TermId.TY_SYMBOL => {
                 let name = n.name.ok_or(ElabErr.InvalidPattern)!;
                 self.literal_term(n, fc.pool.alloc_term(RawTermTag.VAL_SYMBOL, name.raw_u32()))
             },
+
             .symbol or .app_tuple => self.variant_pattern(n, kind, subject, domains)!,
             .range_pat => self.range_pattern(n, subject)!,
             .not_pat => self.negated_pattern(n, subject)!,
@@ -534,26 +686,49 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                     _ => return error ElabErr.InvalidPattern,
                 }
             },
+
             .or_pat => self.alternatives_pattern(n, subject, domains)!,
             .guard_pat => {
                 let inner = self.pattern(self.child(n, 0usize)!, subject, domains)!;
                 let guard = self.check(self.child(n, 1usize)!, ty(TermId.TY_BOOL))!;
-                self.unit.*.body.push_pattern(RawPatOp.GUARD, pack2(inner.raw_u32(), guard.raw_u32()), .span = n.span)
+                self
+                    .unit
+                    .*
+                    .body
+                    .push_pattern(RawPatOp.GUARD, pack2(inner.raw_u32(), guard.raw_u32()), .span = n.span)
             },
+
             .typed_pat => {
                 let declared = self.type_at(self.child(n, 1usize)!)!;
                 return error ElabErr.TypeMismatch while subject.core != declared;
                 self.pattern(self.child(n, 0usize)!, subject, domains)!
             },
+
             _ => error ElabErr.InvalidPattern,
         }
     }
 
-    fn bind_pattern(*self, n: HirNode, pattern: HirNodeId, value: ExprId, otherwise: ?ExprId) -> !ElabErr ExprId {
+    fn bind_pattern(
+        *self,
+        n: HirNode,
+        pattern: HirNodeId,
+        value: ExprId,
+        otherwise: ?ExprId,
+    ) -> !ElabErr ExprId {
         var domains = Vec<VariantDomain>.new();
         let p = self.pattern(pattern, self.value_type(value), domains.ref)!;
         let items = [BodyOperand.expr(value), BodyOperand.absent, BodyOperand.word(encoded(otherwise))];
-        self.unit.*.body.packet_expr(RawOp.LET_PATTERN, .pat(p), items.as_slice(), ty(TermId.TY_VOID), .span = n.span)! {
+        self
+            .unit
+            .*
+            .body
+            .packet_expr(
+                RawOp.LET_PATTERN,
+                .pat(p),
+                items.as_slice(),
+                ty(TermId.TY_VOID),
+                .span = n.span,
+            )! {
             _ => return error ElabErr.InvalidPattern,
         }
     }
@@ -574,21 +749,30 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                 errors.push(self.signature_term(t.core, i)!);
             }
         }
-        let idx = self.unit.*.body.compile_match(t, arms, .domains = domains, .errors = errors.as_slice())! {
+
+        let idx = self
+            .unit
+            .*
+            .body
+            .compile_match(t, arms, .domains = domains, .errors = errors.as_slice())! {
             _ => return error ElabErr.InvalidPattern,
         }
+
         let plan = self.unit.*.body.body.plan_of(idx).unwrap();
         self.site.* = self.child(n, 0usize)!;
         return error ElabErr.NotExhaustive while not plan.is_exhaustive;
+
         if warn {
             for i in 0usize..plan.arms.len_usize() {
                 let arm = self.unit.*.body.body.arms_slice()[plan.arms.start_usize() + i].*;
+
                 if not arm.reachable {
                     let source = self.child(n, i + 1usize)!;
                     self.unreachable.push(self.input.*.span(source));
                 }
             }
         }
+
         self.unit.*.body.match_expr(value, idx, out, .span = n.span)! {
             _ => return error ElabErr.InvalidPattern,
         }
@@ -601,7 +785,11 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         let p = self.pattern(self.child(n, 1usize)!, self.value_type(value), domains.ref)!;
         let yes = self.check(self.child(n, 2usize)!, want)!;
         self.unit.*.slots.truncate(mark);
-        let no = if n.children.len == 4u32 { self.check(self.child(n, 3usize)!, want)! } else { self.emit(n, RawOp.UNIT, 0u64, ty(TermId.TY_VOID)) }
+        let no = if n.children.len == 4u32 {
+            self.check(self.child(n, 3usize)!, want)!
+        } else {
+            self.emit(n, RawOp.UNIT, 0u64, ty(TermId.TY_VOID))
+        }
         let out = self.joined(yes, no)!;
         let wild = self.unit.*.body.push_pattern(RawPatOp.WILD, 0u64, .span = n.span);
         let arms = [MatchArm { pattern: p, body: yes }, MatchArm { pattern: wild, body: no }];
@@ -611,33 +799,50 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
     fn match_node(*self, n: HirNode, tag: HirExprTag, want: ?TypeRef) -> !ElabErr ExprId {
         let value = self.check(self.child(n, 0usize)!, null)!;
         let subject = self.value_type(value);
-        return error ElabErr.TypeMismatch while tag == .opt_handle and fc.pool.tag_of(subject.core) != RawTermTag.OPTIONAL;
+        return error ElabErr.TypeMismatch while tag == .opt_handle
+            and fc.pool.tag_of(subject.core) != RawTermTag.OPTIONAL;
         let mark = self.unit.*.slots.len();
         var arms = Vec<MatchArm>.new();
         var domains = Vec<VariantDomain>.new();
+
         if tag == .matches_expr {
             let p = self.pattern(self.child(n, 1usize)!, subject, domains.ref)!;
             self.unit.*.slots.truncate(mark);
+
             let wild = self.unit.*.body.push_pattern(RawPatOp.WILD, 0u64, .span = n.span);
             let yes = self.emit(n, RawOp.LIT_BOOL, 1u64, ty(TermId.TY_BOOL));
             let no = self.emit(n, RawOp.LIT_BOOL, 0u64, ty(TermId.TY_BOOL));
             arms.push(MatchArm { pattern: p, body: yes });
             arms.push(MatchArm { pattern: wild, body: no });
-            return self.finish_match(n, value, arms.as_slice(), domains.as_slice(), ty(TermId.TY_BOOL), false);
+
+            return self
+                .finish_match(n, value, arms.as_slice(), domains.as_slice(), ty(TermId.TY_BOOL), false);
         }
+
         var result = want;
         for i in 1usize..n.children.len_usize() {
             let arm = self.node(self.child(n, i)!);
             let p = self.pattern(self.child(arm, 0usize)!, subject, domains.ref)!;
             let body = self.check(self.child(arm, 1usize)!, result)!;
             let t = self.value_type(body);
+
             if result.is_none() and t.core != TermId.TY_NORETURN {
                 result = t;
             }
+
             arms.push(MatchArm { pattern: p, body: body });
             self.unit.*.slots.truncate(mark);
         }
-        self.finish_match(n, value, arms.as_slice(), domains.as_slice(), result.unwrap_or(ty(TermId.TY_NORETURN)), true)
+
+        self
+            .finish_match(
+                n,
+                value,
+                arms.as_slice(),
+                domains.as_slice(),
+                result.unwrap_or(ty(TermId.TY_NORETURN)),
+                true,
+            )
     }
 }
 
@@ -646,7 +851,8 @@ test record_patterns_bind_typed_fields_in_source_order_and_project_in_layout_ord
     let body =
         expr_tests
             .program(
-                "struct Pair where T { a: T, b: u8, c: bool, } fn run(p: Pair<i32>) -> i32 { let Pair { b, a: value, .. } = p; value }",
+                "struct Pair where T { a: T, b: u8, c: bool, } fn run(p: Pair<i32>) -> i32 { let Pair "
+                "{ b, a: value, .. } = p; value }",
                 code.ref,
             )
             .unwrap();
@@ -655,9 +861,20 @@ test record_patterns_bind_typed_fields_in_source_order_and_project_in_layout_ord
     std.panic.assert_eq(words.len(), 4usize);
     std.panic.assert_eq(words[0usize].*, 3u32);
     std.panic.assert(words[1usize].* > words[2usize].*);
-    let bad = expr_tests.program("struct Left { x: i32, } struct Right { x: i32, } fn run(p: Left) -> i32 { let Right { x } = p; x }", code.ref);
+    let bad =
+        expr_tests
+            .program(
+                "struct Left { x: i32, } struct Right { x: i32, } fn run(p: Left) -> i32 { let Right "
+                "{ x } = p; x }",
+                code.ref,
+            );
     std.panic.assert(bad matches error _);
-    let duplicate = expr_tests.program("struct Pair { x: i32, } fn run(p: Pair) -> i32 { let Pair { x, x: y } = p; y }", code.ref);
+    let duplicate =
+        expr_tests
+            .program(
+                "struct Pair { x: i32, } fn run(p: Pair) -> i32 { let Pair { x, x: y } = p; y }",
+                code.ref,
+            );
     std.panic.assert(duplicate matches error _);
 }
 
@@ -666,7 +883,9 @@ test tuple_patterns_require_the_exact_product_shape {
     let body =
         expr_tests
             .program(
-                "struct List where T {} pub const Tuple: pure comptime fn<...Es: List<Type>> -> Type = .Tuple'builtin; fn run() -> u32 { let (x, b) = (1u32, true); if b { x } else { 0 } }",
+                "struct List where T {} pub const Tuple: pure comptime fn<...Es: List<Type>> -> Type "
+                "= .Tuple'builtin; fn run() -> u32 { let (x, b) = (1u32, true); if b { x } else { 0 } "
+                "}",
                 code.ref,
                 .builtin_protocols = true,
             )
@@ -676,7 +895,8 @@ test tuple_patterns_require_the_exact_product_shape {
     let short =
         expr_tests
             .program(
-                "struct List where T {} pub const Tuple: pure comptime fn<...Es: List<Type>> -> Type = .Tuple'builtin; fn run() -> u32 { let (x, b, c) = (1u32, true); x }",
+                "struct List where T {} pub const Tuple: pure comptime fn<...Es: List<Type>> -> Type "
+                "= .Tuple'builtin; fn run() -> u32 { let (x, b, c) = (1u32, true); x }",
                 code.ref,
                 .builtin_protocols = true,
             );
@@ -686,7 +906,13 @@ test tuple_patterns_require_the_exact_product_shape {
 test anonymous_record_patterns_use_field_ordinals {
     var code = 0u16;
     let body =
-        expr_tests.program("fn run() -> u32 { let obj = { x: 1u32, b: true }; let { b, x: n } = obj; if b { n } else { 0 } }", code.ref).unwrap();
+        expr_tests
+            .program(
+                "fn run() -> u32 { let obj = { x: 1u32, b: true }; let { b, x: n } = obj; if b { n } "
+                "else { 0 } }",
+                code.ref,
+            )
+            .unwrap();
     let words = body.pat_extra_slice();
     std.panic.assert_eq(words.len(), 4usize);
     std.panic.assert_eq(words[0usize].*, 0u32);
@@ -698,7 +924,10 @@ test constant_patterns_preserve_signed_width_text_float_and_symbol_domains {
     let body =
         expr_tests
             .program(
-                "fn run(i:i8, f:f32, d:f64, key:Symbol, s:str) -> u32 { let a = i match { -128i8 => 1u32, _ => 0u32, } let b = f match { 0.5f32 => 2u32, _ => 0u32, } let c = d match { -1.25f64 => 4u32, _ => 0u32, } let k = key match { .right => 8u32, _ => 0u32, } let t = s match { \"a\\nb\" => 16u32, _ => 0u32, } a + b + c + k + t }",
+                "fn run(i:i8, f:f32, d:f64, key:Symbol, s:str) -> u32 { let a = i match { -128i8 => "
+                "1u32, _ => 0u32, } let b = f match { 0.5f32 => 2u32, _ => 0u32, } let c = d match { "
+                "-1.25f64 => 4u32, _ => 0u32, } let k = key match { .right => 8u32, _ => 0u32, } let "
+                "t = s match { \"a\\nb\" => 16u32, _ => 0u32, } a + b + c + k + t }",
                 code.ref,
             )
             .unwrap();
@@ -709,11 +938,14 @@ test constant_patterns_preserve_signed_width_text_float_and_symbol_domains {
         }
     }
     std.panic.assert_eq(count, 5u32);
-    let unsigned = expr_tests.program("fn run(x:u8) -> bool { x match { -1 => false, _ => true, } }", code.ref);
+    let unsigned =
+        expr_tests.program("fn run(x:u8) -> bool { x match { -1 => false, _ => true, } }", code.ref);
     std.panic.assert(unsigned matches error _);
-    let overflow = expr_tests.program("fn run(x:i8) -> bool { x match { -129 => false, _ => true, } }", code.ref);
+    let overflow =
+        expr_tests.program("fn run(x:i8) -> bool { x match { -129 => false, _ => true, } }", code.ref);
     std.panic.assert(overflow matches error _);
-    let mismatch = expr_tests.program("fn run(x:u8) -> bool { x match { 42i16 => true, _ => false, } }", code.ref);
+    let mismatch =
+        expr_tests.program("fn run(x:u8) -> bool { x match { 42i16 => true, _ => false, } }", code.ref);
     std.panic.assert(mismatch matches error _);
 }
 
@@ -722,7 +954,8 @@ test error_patterns_check_both_payload_domains_and_exhaustiveness {
     let body =
         expr_tests
             .program(
-                "enum ReadErr { Empty, Bad(i32), } fn run(x: !ReadErr i32) -> i32 { x match { n! => n, error ReadErr.Empty => 0, error ReadErr.Bad(n) => n, } }",
+                "enum ReadErr { Empty, Bad(i32), } fn run(x: !ReadErr i32) -> i32 { x match { n! => "
+                "n, error ReadErr.Empty => 0, error ReadErr.Bad(n) => n, } }",
                 code.ref,
             )
             .unwrap();
@@ -731,12 +964,18 @@ test error_patterns_check_both_payload_domains_and_exhaustiveness {
     let many =
         expr_tests
             .program(
-                "enum ReadErr { Empty, } enum WriteErr { Full, } fn run(x: ![ReadErr, WriteErr] i32) -> i32 { x match { n! => n, error _ => 0, } }",
+                "enum ReadErr { Empty, } enum WriteErr { Full, } fn run(x: ![ReadErr, WriteErr] i32) "
+                "-> i32 { x match { n! => n, error _ => 0, } }",
                 code.ref,
             )
             .unwrap();
     std.panic.assert(many.match_plans_slice()[0usize].is_exhaustive.*);
-    let missing = expr_tests.program("enum ReadErr { Empty, } fn run(x: !ReadErr i32) -> i32 { x match { n! => n, } }", code.ref);
+    let missing =
+        expr_tests
+            .program(
+                "enum ReadErr { Empty, } fn run(x: !ReadErr i32) -> i32 { x match { n! => n, } }",
+                code.ref,
+            );
     std.panic.assert(missing matches error ElabErr.NotExhaustive);
     let invalid = expr_tests.program("fn run(x: i32) -> bool { x matches _! }", code.ref);
     std.panic.assert(invalid matches error _);
@@ -751,12 +990,18 @@ test range_patterns_use_ordered_bounds_and_compare_each_endpoint_once {
     let clipped =
         expr_tests
             .program(
-                "fn run() -> u32 { inline if comptime { (-3i8 matches -4i8..= -3i8) and (9u8 matches 0u8..=9u8) and (4u8 matches (3u8..)) and (2u8 matches ..4u8) } {42u32} else {0u32} }",
+                "fn run() -> u32 { inline if comptime { (-3i8 matches -4i8..= -3i8) and (9u8 matches "
+                "0u8..=9u8) and (4u8 matches (3u8..)) and (2u8 matches ..4u8) } {42u32} else {0u32} }",
                 code.ref,
             )
             .unwrap();
     std.panic.assert_eq(literals.literal_index(clipped.ref, ExprId.new(0u32).unwrap()).unwrap(), 42u64);
-    std.panic.assert(expr_tests.program("fn run(x:u8) -> bool { x matches 1u8..9u32 }", code.ref) matches error ElabErr.TypeMismatch);
+    std
+        .panic
+        .assert(
+            expr_tests.program("fn run(x:u8) -> bool { x matches 1u8..9u32 }", code.ref)
+                matches error ElabErr.TypeMismatch,
+        );
 }
 
 test negation_and_then_patterns_execute_inner_matches_with_lexical_subjects {
@@ -764,7 +1009,8 @@ test negation_and_then_patterns_execute_inner_matches_with_lexical_subjects {
     let body =
         expr_tests
             .program(
-                "fn run() -> u32 { inline if comptime { (9u8 matches not (2u8..9u8)) and (3u8 matches not (not 3u8)) and (6u8 matches x and x + 1u8 is 7u8) } {42u32} else {0u32} }",
+                "fn run() -> u32 { inline if comptime { (9u8 matches not (2u8..9u8)) and (3u8 matches "
+                "not (not 3u8)) and (6u8 matches x and x + 1u8 is 7u8) } {42u32} else {0u32} }",
                 code.ref,
             )
             .unwrap();

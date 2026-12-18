@@ -48,8 +48,11 @@ fn state(tag: u3, gen: u32, data: u32) -> u64 {
 }
 
 fn epoch(word: u64) -> u32 = word'bitvec[32..60].as(u32);
+
 fn waiter(word: u64) -> bool = word'bitvec[60..61].as(u1) == 1u1;
+
 fn payload(word: u64) -> u32 = word'bitvec[0..32].as(u32);
+
 fn owner(word: u64) -> u8 = word'bitvec[0..8].as(u8);
 
 fn decode(word: u64) -> UnitState {
@@ -71,8 +74,11 @@ pub struct UnitSlot {
 
 impl UnitSlot {
     fn new() -> Self = Self { ready: Condvar.new(), word: AtomicU64.new(0u64), digest: Digest128.ZERO }
+
     fn load(*self) -> u64 = self.word.load(.acquire);
+
     pub fn status(*self) -> UnitState = decode(self.load());
+
     pub fn generation(*self) -> u32 = epoch(self.load());
 
     fn claim(*self, old: u64, tid: u8) -> ?u64 {
@@ -194,8 +200,13 @@ impl InFlightGuard<fcu> where quote fcu: *Fcu {
         }
     }
 
-    pub fn publish_done(self, handle: u32, .digest: Digest128 = Digest128.ZERO) -> bool = self.close(2u3, handle, digest);
-    pub fn publish_failed(self, .diagnostic: u32 = 0u32) -> bool = self.close(3u3, diagnostic, Digest128.ZERO);
+    pub fn publish_done(self, handle: u32, .digest: Digest128 = Digest128.ZERO) -> bool =
+        self.close(2u3, handle, digest);
+
+    pub fn publish_failed(self, .diagnostic: u32 = 0u32) -> bool =
+        self.close(3u3, diagnostic, Digest128.ZERO);
+
     pub fn transitive_fail(self) -> bool = self.close(4u3, 0u32, Digest128.ZERO);
+
     pub fn poison(self) -> bool = self.close(5u3, 0u32, Digest128.ZERO);
 }

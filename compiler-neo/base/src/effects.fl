@@ -34,7 +34,14 @@ derive Clone, Copy, Eq, Debug for TargetSpec;
 
 impl TargetSpec {
     pub pure fn host_x86_64_linux() -> Self {
-        Self { arch: .x86_64, os: .linux, env: .gnu, object_format: .elf, endian: .little, pointer_bits: 64u8 }
+        Self {
+            arch: .x86_64,
+            os: .linux,
+            env: .gnu,
+            object_format: .elf,
+            endian: .little,
+            pointer_bits: 64u8,
+        }
     }
 
     pub pure fn pointer_bytes(self) -> u8 = self.pointer_bits / 8u8;

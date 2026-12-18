@@ -37,6 +37,7 @@ where
             .sep_lt or .punct_lt => return self.contextual(cp),
             _ => return self.fn_type(cp, b),
         }
+
         self.bump();
         let floor = op match {
             .punct_percent if self.peek() == TokenKind.punct_lbrace => {
@@ -46,21 +47,25 @@ where
                 self.finish(ctx, .expr_object)!;
                 50u8
             },
+
             .punct_amp or .punct_hash or .punct_bang or .punct_percent => {
                 self.expr(90u8, .qualifier_operand)!;
                 50u8
             },
+
             .kw_for => {
                 self.require(.punct_lt)!;
                 self.parameters(.punct_gt, true)!;
                 50u8
             },
+
             .kw_refines => {
                 self.require(.punct_lbrace)!;
                 self.expr(0u8, .unrestricted)!;
                 self.require(.punct_rbrace)!;
                 50u8
             },
+
             _ => 90u8,
         }
         self.expr(floor, b)!;
@@ -114,20 +119,25 @@ where
         let empty_context = self.text() == "<|-";
         self.bump();
         let bindings = self.peek() == TokenKind.ident and self.ahead(1usize) == TokenKind.punct_colon;
+
         if empty_context or bindings or self.peek() == TokenKind.punct_pipe {
             if not empty_context {
                 self.parameters(.punct_pipe, false)!;
+
                 if not self.eat(.punct_minus) {
                     self.require(.sep_minus)!;
                 }
             }
+
             self.expr(0u8, .stop_before_angle)!;
             self.angle_end()!;
             return self.finish(cp, .expr_ty_ctx_expr);
         }
+
         self.expr(0u8, .stop_before_turnstile)!;
         if self.text() == "-|>" {
             self.bump();
+
             return self.finish(cp, .expr_ty_ctx_pat);
         }
         if self.text() == "-|" {
@@ -136,6 +146,7 @@ where
             self.require(.punct_minus)!;
             self.require(.punct_pipe)!;
         }
+
         while not self.at_kind(.punct_gt) and self.peek() != TokenKind.eof {
             let binding = self.mark();
             let key = self.name()!;
@@ -144,6 +155,7 @@ where
             self.finish(binding, .param_node, .name = key)!;
             break while not self.eat(.punct_comma);
         }
+
         self.angle_end()!;
         self.finish(cp, .expr_ty_ctx_pat)
     }
@@ -152,6 +164,7 @@ where
         let cp = self.mark();
         let quote_code = self.peek() == TokenKind.punct_quote;
         self.bump();
+
         if self.eat(.punct_lbracket) {
             while self.peek() == TokenKind.ident {
                 let binding = self.mark();
@@ -161,19 +174,23 @@ where
                 self.finish(binding, .expr_code_subst, .name = key)!;
                 break while not self.eat(.punct_comma);
             }
+
             self.require(.punct_rbracket)!;
         }
         if quote_code and self.eat(.punct_lparen) {
             self.expr(0u8, .unrestricted)!;
             self.require(.punct_rparen)!;
+
             return self.finish(cp, .expr_quote_expr);
         }
         self.require(.punct_lt)!;
+
         if quote_code {
             self.pattern(0u8, .unrestricted)!;
         } else {
             self.expr(0u8, .stop_before_angle)!;
         }
+
         self.angle_end()!;
         let tag = when {
             quote_code => AstTag.expr_quote_pat,

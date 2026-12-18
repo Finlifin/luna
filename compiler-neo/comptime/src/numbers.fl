@@ -48,7 +48,12 @@ impl:numbers ComptimeArena<.A = A, .allocator = alloc> where A :- Allocator, quo
         if ComptimeVal.from_i64(n, .size = size) is v? do {
             return v;
         }
-        self.boxed(if size { ArenaObjKind.BOXED_ISIZE } else { ArenaObjKind.BOXED_I64 }, ty, n'bitvec.as(u64))
+        self
+            .boxed(
+                if size { ArenaObjKind.BOXED_ISIZE } else { ArenaObjKind.BOXED_I64 },
+                ty,
+                n'bitvec.as(u64),
+            )
     }
 
     fn unsigned(*self, n: u64, ty: TermId) -> !ComptimeErr ComptimeVal {

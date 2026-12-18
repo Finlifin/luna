@@ -57,9 +57,11 @@ fn parse(args: *Arguments, start: Request, kind: PkgOpKind) -> &(args, start) ?R
     if args.has("bin") {
         plan.req.package.kind = .binary;
     }
+
     if args.has("lib") {
         plan.req.package.kind = .library;
     }
+
     if args.has("umbrella") {
         plan.req.package.kind = .umbrella;
     }
@@ -67,9 +69,11 @@ fn parse(args: *Arguments, start: Request, kind: PkgOpKind) -> &(args, start) ?R
     if args.value("namespace") is ns? do {
         plan.req.package.namespace = ns;
     }
+
     if args.value("manifest-path") is path? do {
         plan.req.path = path;
     }
+
     if args.has("depth") {
         plan.req.package.depth = args.number("depth")?.as(usize);
     }

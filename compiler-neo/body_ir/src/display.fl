@@ -48,6 +48,7 @@ fn expr_id(id: ?ExprId) -> u32 =
         x? => x.raw_u32(),
         null => u32.MAX,
     }
+
 fn decision_id(id: ?DecisionIdx) -> u32 =
     id match {
         x? => x.index().as(u32),
@@ -149,50 +150,75 @@ impl Print<A, alloc> where A :- Allocator, quote alloc: lift *A {
             let core = self.number(l.ty.core.raw_u32(), .term)!;
             let env = self.number(l.ty.env.raw_u32(), .env)!;
             format_into(self.line, "(local {} (name {}) (type {} {})", i, l.name.raw_u32(), core, env)!;
+
             if l.is_mutable {
                 self.line.push_str(" mutable")!;
             }
+
             if l.is_comptime {
                 self.line.push_str(" comptime")!;
             }
+
             if l.is_param {
                 self.line.push_str(" param")!;
             }
+
             if l.is_env_param {
                 self.line.push_str(" env-param")!;
             }
+
             self.flush()!;
         }
         self.finish()!;
         self.begin("env-params")!;
+
         for i in 0usize..body.env_params.len() {
             let p = body.env_params.get(i).unwrap();
             let core = self.number(p.ty.raw_u32(), .term)!;
-            format_into(self.line, "(param {} (local {}) (hole {}) (type {})", i, p.local.raw_u32(), p.hole_index, core)!;
+            format_into(
+                self.line,
+                "(param {} (local {}) (hole {}) (type {})",
+                i,
+                p.local.raw_u32(),
+                p.hole_index,
+                core,
+            )!;
+
             if p.by_pointer {
                 self.line.push_str(" by-pointer")!;
             }
+
             self.flush()!;
         }
         self.finish()!;
         self.begin("deliveries")!;
+
         for i in 0usize..body.deliveries.len() {
             let d = body.deliveries.get(i).unwrap();
             format_into(self.line, "(delivery {} (hole {})", i, d.target_hole)!;
             self.source(d)!;
             self.flush()!;
         }
+
         self.finish()!;
         self.begin("witnesses")!;
         for i in 0usize..body.witnesses.len() {
             let w = body.witnesses.get(i).unwrap();
-            format_into(self.line, "(witness {} (trait {}) {}", i, w.trait_decl.raw_u32(), w.phase'tag_name)!;
+            format_into(
+                self.line,
+                "(witness {} (trait {}) {}",
+                i,
+                w.trait_decl.raw_u32(),
+                w.phase'tag_name,
+            )!;
+
             let kind = w.kind;
             let id = kind match {
                 .frozen_impl(d) or .mounted_named_impl(d) or .dependent_member(d) => d.raw_u32(),
                 .caller_assumption(j) or .local_impl(j) => j,
                 .builtin_canonical(j) => j.as(u32),
             }
+
             let core = self.number(w.subject.core.raw_u32(), .term)!;
             let env = self.number(w.subject.env.raw_u32(), .env)!;
             format_into(self.line, " ({} {}) (subject {} {})", kind'tag_name, id, core, env)!;
@@ -209,6 +235,7 @@ impl Print<A, alloc> where A :- Allocator, quote alloc: lift *A {
         if op == RawOp.REFLECT_UNARY and lo == RawOp.DECL_ATTRIBUTES {
             return format_into(self.line, " (declaration {})", hi);
         }
+
         op.raw match {
             13u8 => format_into(self.line, " (local {})", lo)!,
             168u8 =>
@@ -232,28 +259,50 @@ impl Print<A, alloc> where A :- Allocator, quote alloc: lift *A {
             or 100u8
             or 103u8
             or 154u8 => format_into(self.line, " (child {})", lo)!,
-            20u8 or 91u8 or 101u8 or 107u8 or 118u8..=121u8 or 142u8 or 144u8 or 146u8 => format_into(self.line, " (child {})", hi)!,
+            20u8
+            or 91u8
+            or 101u8
+            or 107u8
+            or 118u8..=121u8
+            or 142u8
+            or 144u8
+            or 146u8 => format_into(self.line, " (child {})", hi)!,
             28u8 or 30u8 or 34u8 => format_into(self.line, " (local {}) (child {})", lo, hi)!,
             32u8 => {
                 let yes = words.get(start).unwrap_or(u32.MAX);
                 let no = words.get(start + 1usize).unwrap_or(u32.MAX);
                 format_into(self.line, " (condition {}) (then {}) (else {})", lo, yes, no)!;
             },
-            33u8 => format_into(self.line, " (scrutinee {}) (plan {})", lo, words.get(start).unwrap_or(u32.MAX))!,
+
+            33u8 =>
+                format_into(
+                    self.line,
+                    " (scrutinee {}) (plan {})",
+                    lo,
+                    words.get(start).unwrap_or(u32.MAX),
+                )!,
             26u8 or 27u8 or 40u8 or 41u8 or 155u8 => {
                 when {
                     op == RawOp.CALL_TRAIT_WITNESS => format_into(self.line, " (witness {})", lo)!,
-                    op == RawOp.CALL_SIMPLE or op == RawOp.CALL => format_into(self.line, " (callee {})", lo)!,
+                    op == RawOp.CALL_SIMPLE
+                        or op == RawOp.CALL => format_into(self.line, " (callee {})", lo)!,
                     lo != u32.MAX => format_into(self.line, " (result {})", lo)!,
                     else => {},
                 }
+
                 let count = words.get(start).unwrap_or(0u32).as(usize);
                 self.line.push_str(" (children")!;
                 for j in 0usize..count {
-                    let pos = if op == RawOp.CALL { start + 4usize + j * 2usize } else { start + 1usize + j }
+                    let pos = if op == RawOp.CALL {
+                        start + 4usize + j * 2usize
+                    } else {
+                        start + 1usize + j
+                    }
+
                     let child? = words.get(pos) else { break; }
                     format_into(self.line, " {}", child)!;
                 }
+
                 self.line.push_str(")")!;
             },
             64u8..=74u8
@@ -275,7 +324,10 @@ impl Print<A, alloc> where A :- Allocator, quote alloc: lift *A {
         }
     }
 
-    fn expressions(*self, pool: *SemanticPool<.A = P, .allocator = pa>) -> !DecideAllocErr(alloc) void where P :- Allocator, quote pa: lift *P {
+    fn expressions(
+        *self,
+        pool: *SemanticPool<.A = P, .allocator = pa>,
+    ) -> !DecideAllocErr(alloc) void where P :- Allocator, quote pa: lift *P {
         let body = self.body.*;
         self.begin("exprs")!;
         for i in 0usize..body.expr_count() {
@@ -308,12 +360,14 @@ impl Print<A, alloc> where A :- Allocator, quote alloc: lift *A {
             let data = body.patterns.hot.col_get(.data, i).unwrap();
             let span = body.patterns.spans.get(i).unwrap();
             format_into(self.line, "({} {} (span {} {})", op.name(), i, span.rel_start, span.rel_len)!;
+
             let lo = self.number(data'bitvec[0..32].as(u32), wire.pat_direct(op))!;
             let kind: Word = if op == RawPatOp.ERROR_RESULT { .term } else { .raw }
             let hi = self.number(data'bitvec[32..64].as(u32), kind)!;
             format_into(self.line, " (data {} {})", lo, hi)!;
             self.flush()!;
         }
+
         self.finish()!;
         self.begin("match-plans")!;
         for i in 0usize..body.match_plans.len() {
@@ -326,58 +380,88 @@ impl Print<A, alloc> where A :- Allocator, quote alloc: lift *A {
             self.interval("arms", p.arms)!;
             self.flush()!;
         }
+
         self.finish()!;
         self.begin("arms")!;
         for i in 0usize..body.arms.len() {
             let arm = body.arms.get(i).unwrap();
-            format_into(self.line, "(arm {} (pattern {}) (body {})", i, arm.pattern.raw_u32(), arm.body.raw_u32())!;
+            format_into(
+                self.line,
+                "(arm {} (pattern {}) (body {})",
+                i,
+                arm.pattern.raw_u32(),
+                arm.body.raw_u32(),
+            )!;
+
             if arm.guard is g? do {
                 format_into(self.line, " (guard {})", g.raw_u32())!;
             }
+
             if arm.reachable {
                 self.line.push_str(" reachable")!;
             }
+
             self.flush()!;
         }
         self.finish()!;
         self.begin("decisions")!;
+
         for i in 0usize..body.decisions.len() {
             let node = body.decisions.get(i).unwrap();
             var value = node.value;
+
             if node.kind == DecisionKind.test_literal and node.pattern.is_some() {
                 let kind = wire.pat_direct(body.pat_op(node.pattern.unwrap()).unwrap());
                 let lo = self.number(value'bitvec[0..32].as(u32), kind)!;
                 value = builder.pack2(lo, value'bitvec[32..64].as(u32));
             }
+
             format_into(self.line, "({} {} (value {})", node.kind'tag_name, i, value)!;
             self.interval("path", node.path)!;
             if node.pattern is p? do {
                 format_into(self.line, " (pattern {})", p.raw_u32())!;
             }
+
             if node.witness is w? do {
                 format_into(self.line, " (witness {})", w.raw_u32())!;
             }
+
             if node.yes.is_some() {
                 format_into(self.line, " (yes {})", decision_id(node.yes))!;
             }
+
             if node.no.is_some() {
                 format_into(self.line, " (no {})", decision_id(node.no))!;
             }
+
             if node.kind == DecisionKind.switch_tag {
                 let offset = node.value'bitvec[0..32].as(usize);
                 let count = node.value'bitvec[32..64].as(usize) / 2usize;
                 format_into(self.line, " (tag-count {})", body.extra.get(offset - 1usize).unwrap())!;
+
                 for j in 0usize..count {
                     let pos = offset + j * 2usize;
-                    format_into(self.line, " (case {} {})", body.extra.get(pos).unwrap(), body.extra.get(pos + 1usize).unwrap())!;
+                    format_into(
+                        self.line,
+                        " (case {} {})",
+                        body.extra.get(pos).unwrap(),
+                        body.extra.get(pos + 1usize).unwrap(),
+                    )!;
                 }
             }
+
             self.flush()!;
         }
         self.finish()
     }
 
-    fn words(*self, name: str, data: Slice<u32>, tags: Slice<Word>, offset: usize) -> !DecideAllocErr(alloc) void {
+    fn words(
+        *self,
+        name: str,
+        data: Slice<u32>,
+        tags: Slice<Word>,
+        offset: usize,
+    ) -> !DecideAllocErr(alloc) void {
         self.begin(name)!;
         for i in 0usize..data.len() {
             let word = self.number(data[i].*, tags[offset + i].*)!;

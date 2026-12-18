@@ -32,23 +32,37 @@ where
     fn parameter(*self, cp: ParseCheckpoint, close: TokenKind, type_only: bool) -> !AllocErr void {
         while true {
             self.peek() match {
-                .kw_quote or .kw_catch or .kw_lambda or .kw_implicit or .kw_error or .kw_assoc => self.bump(),
+                .kw_quote
+                or .kw_catch
+                or .kw_lambda
+                or .kw_implicit
+                or .kw_error
+                or .kw_assoc => self.bump(),
                 .kw_comptime if not type_only or self.ahead(1usize) != TokenKind.kw_fn => self.bump(),
                 _ => break,
             }
         }
+
         if self.eat(.kw_case) {
             self.pattern(0u8, .unrestricted)!;
             return self.finish(cp, .param_node);
         }
+
         let b = close match {
             .punct_pipe => ParseBoundary.stop_before_pipe,
             .punct_gt => ParseBoundary.stop_before_angle,
             _ => ParseBoundary.unrestricted,
         }
-        if type_only and not self.dots() and self.peek() != TokenKind.punct_dot and self.ahead(1usize) != TokenKind.punct_colon {
+
+        if
+            type_only
+                and not self.dots()
+                and self.peek() != TokenKind.punct_dot
+                and self.ahead(1usize) != TokenKind.punct_colon
+        {
             let start = self.tok();
             self.expr(0u8, b)!;
+
             return self.finish(cp, .param_node, .focus = start);
         }
         if self.dots() {
@@ -56,18 +70,22 @@ where
         } else {
             self.eat(.punct_dot);
         }
+
         if self.peek() == TokenKind.punct_star and self.ahead(1usize) == TokenKind.kw_self_lower {
             self.bump();
         }
+
         let focus = self.tok();
         let key = self.sym();
         self.peek() match {
             .ident or .kw_self_lower or .kw_itself or .wildcard => self.bump(),
             _ => self.complain("expected a parameter name")!,
         }
+
         if self.eat(.punct_colon) or self.eat(.punct_colon_minus) {
             self.expr(0u8, b)!;
         }
+
         if self.eat(.punct_eq) {
             self.expr(0u8, b)!;
         }
@@ -86,6 +104,7 @@ where
         while true {
             let cp = self.mark();
             self.attrs()!;
+
             let tag = self.peek() match {
                 .kw_requires => AstTag.clause_requires,
                 .kw_ensures => AstTag.clause_ensures,
@@ -93,16 +112,24 @@ where
                 .kw_outcomes => AstTag.clause_outcomes,
                 _ => AstTag.clause_param,
             }
+
             if tag == AstTag.clause_param {
                 self.decl_clause(cp)!;
             } else {
                 self.bump();
-                let label = if tag != AstTag.clause_outcomes and self.eat(.punct_colon) { self.name()! } else { null }
+
+                let label = if tag != AstTag.clause_outcomes and self.eat(.punct_colon) {
+                    self.name()!
+                } else {
+                    null
+                }
+
                 if tag == AstTag.clause_outcomes and self.peek() == TokenKind.kw_case {
                     self.outcome_cases()!;
                 } else {
                     self.expr(0u8, .stop_before_outer_block)!;
                 }
+
                 self.finish(cp, tag, .name = label)!;
             }
             break while not self.eat(.punct_comma);

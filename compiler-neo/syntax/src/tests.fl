@@ -43,13 +43,18 @@ use luna_lex.{LexErr, TokenStream, tokenize_file}
 use parser.parse_file;
 use source_map.FileId;
 
-fn scan(strings: *StringPool<>) -> !LexErr TokenStream<map, file> where quote map: *SourceMap, quote file: FileId {
+fn scan(
+    strings: *StringPool<>,
+) -> !LexErr TokenStream<map, file> where quote map: *SourceMap, quote file: FileId {
     tokenize_file<map, file>(strings)# {
         emit_diag(_) => std.panic.panic("unexpected lexical diagnostic"),
     }
 }
 
-fn parse(tokens: *TokenStream<map, file>, strings: *StringPool<>) -> AstTree<map, file> where quote map: *SourceMap, quote file: FileId {
+fn parse(
+    tokens: *TokenStream<map, file>,
+    strings: *StringPool<>,
+) -> AstTree<map, file> where quote map: *SourceMap, quote file: FileId {
     parse_file(tokens, strings)# {
         emit_diag(_) => std.panic.panic("unexpected syntax diagnostic"),
     }

@@ -43,7 +43,8 @@ impl AllocationContract {
         let data = pool.data_of(arg);
         let tag = pool.tag_of(arg);
         return data == self.default_allocator.raw_u32() while tag == RawTermTag.RUNTIME_GLOBAL;
-        return error IirVerifyErr.PendingComptimeType while tag != RawTermTag.HOLE or data / 65536u32 != 2u32;
+        return error IirVerifyErr.PendingComptimeType while tag != RawTermTag.HOLE
+            or data / 65536u32 != 2u32;
         let slot = data'bitvec[0..16].as(usize);
         let atom = pool.env_atom(env, slot).ok_or(IirVerifyErr.DanglingRuntimeEnv)!;
         atom.kind == .global_singleton and atom.payload_a == self.default_allocator.raw_u32()
@@ -52,14 +53,20 @@ impl AllocationContract {
     fn resolve(self, pool: *SemanticPool<>, ty: TypeRef) -> !IirVerifyErr Resolved {
         let outer = pool.tag_of(ty.core);
         let row = outer == RawTermTag.ERROR_ROW;
-        return Resolved { ty: ty } while not row and outer != RawTermTag.ERROR_QUALIFIED and outer != RawTermTag.DEFERRED_ERROR_RESULT;
+        return Resolved {
+            ty: ty,
+        } while not row
+            and outer != RawTermTag.ERROR_QUALIFIED
+            and outer != RawTermTag.DEFERRED_ERROR_RESULT;
         let alloc = self.allocation_error.term();
         return error IirVerifyErr.MalformedTypeRef while TypeId.from_term(pool, alloc).is_none();
+
         var members = Vec<TermId>.new();
         var base = ty.core;
         var removed = false;
         var required = false;
         var changed = false;
+
         for _ in 0usize..128usize {
             let tag = pool.tag_of(base);
             if tag == RawTermTag.DEFERRED_ERROR_RESULT {
@@ -71,10 +78,12 @@ impl AllocationContract {
                 base = item(pool, base, 1usize)!;
                 continue;
             }
+
             break while tag != RawTermTag.ERROR_QUALIFIED and tag != RawTermTag.ERROR_ROW;
             let start = if row { 1usize } else { 2usize }
             for i in start..pool.extra_slice(base).len_usize() {
                 let t = item(pool, base, i)!;
+
                 if row and pool.tag_of(t) == RawTermTag.COMPTIME_CALL {
                     let singleton = self.defaulted(pool, t, ty.env)!;
                     required = required or not singleton;
@@ -88,20 +97,25 @@ impl AllocationContract {
                     }
                 }
             }
+
             break while row;
             base = item(pool, base, 0usize)!;
         }
+
         return Resolved { ty: ty } while not changed;
         if required {
             members.push(alloc);
         }
+
         if row {
             return Resolved { ty: TypeRef.pure_core(TermId.VAL_EMPTY_ERROR_ROW) } while members.is_empty();
             var words = Vec<u32>.new();
             words.push(members.len().as(u32));
+
             for i in 0usize..members.len() {
                 words.push(members.get(i).unwrap().raw_u32());
             }
+
             base = pool.intern(RawTermTag.ERROR_ROW, 0u32, words.as_slice());
         } else {
             base = pool.error_result(base, members.as_slice());
@@ -118,7 +132,11 @@ impl:rows Lower {
         let pool = self.fc.*.pool;
         return error IirVerifyErr.MalformedTypeRef while not pool.contains(t.core);
         let env = self.renamed(t.env)!;
-        let ty = if env.is_empty() and self.args.*.is_empty() { t } else { pool.try_instantiate(TypeRef.with_env(t.core, env), self.args.*).unwrap() }
+        let ty = if env.is_empty() and self.args.*.is_empty() {
+            t
+        } else {
+            pool.try_instantiate(TypeRef.with_env(t.core, env), self.args.*).unwrap()
+        }
         if self.allocation.* is policy? do {
             return policy.resolve(pool, ty);
         }

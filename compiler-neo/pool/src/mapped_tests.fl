@@ -14,10 +14,15 @@ use term_ids.{RawTermTag, TermId}
 use tests.{indexed_image, put_word}
 
 const WIDTH: usize = 65536usize;
+
 const FIRST: usize = 48usize;
+
 const WORDS: usize = 33000usize;
+
 const PAYLOAD: usize = 1124usize + WIDTH;
+
 const TAIL: usize = 1124usize + WORDS * 4usize;
+
 const SIZE: usize = TAIL + 100usize;
 
 fn seal(data: Slice<u8>) {
@@ -36,22 +41,27 @@ fn mapped(.corrupt: bool = false, .child: u32 = 64u32, .record: u32 = 65u32) -> 
     let mapping = Mapping.anonymous(FIRST + SIZE).unwrap();
     let data = mapping.writable().unwrap();
     let section = data.slice(FIRST, FIRST + SIZE).unwrap();
+
     for i in 0usize..1124usize {
         section[i].* = source.get(i).unwrap();
     }
+
     put_word(section, 68usize + 260usize, (WIDTH / 4usize).as(u32));
     put_word(section, PAYLOAD, 3u32);
     put_word(section, PAYLOAD + 4usize, 1u32);
     put_word(section, PAYLOAD + 8usize, child);
+
     for i in 0usize..100usize {
         section[TAIL + i].* = source.get(1136usize + i).unwrap();
     }
+
     for i in 0usize..16usize {
         let at = 1168usize + 4usize * i;
         if source.get(at) == 65u8 {
             put_word(section, TAIL + 32usize + 4usize * i, record);
         }
     }
+
     seal(data);
     if corrupt {
         section[PAYLOAD].* = 12u8;
@@ -61,7 +71,10 @@ fn mapped(.corrupt: bool = false, .child: u32 = 64u32, .record: u32 = 65u32) -> 
 
 fn mount(pool: *SemanticPool<>, owner: *MappedBytes) {
     let window = owner.window(FIRST, SIZE).unwrap();
-    let lane = ReadonlyLane.from_window(window, 66usize, WORDS, Vec<TermId>.new(), .indexed_prefix = 65u32).unwrap();
+    let lane =
+        ReadonlyLane
+            .from_window(window, 66usize, WORDS, Vec<TermId>.new(), .indexed_prefix = 65u32)
+            .unwrap();
     pool.mount_readonly_lane(128u8, lane)! {
         _ => std.panic.panic("verified lane"),
     }
@@ -91,7 +104,12 @@ test mapped_windows_share_verification_and_validate_anchor_payloads_on_demand {
         std.panic.assert_eq(anchor.checked(0usize, 4usize).unwrap().get(0usize), 3u8);
         std.panic.assert_eq(pool.extra_word(term, 2usize), child.raw_u32());
         let payload = [3u32, 1u32, child.raw_u32()];
-        std.panic.assert_eq(pool.intern_checked(RawTermTag.NORMAL_FORM_TYPE, 0u32, payload.as_slice()).unwrap(), term);
+        std
+            .panic
+            .assert_eq(
+                pool.intern_checked(RawTermTag.NORMAL_FORM_TYPE, 0u32, payload.as_slice()).unwrap(),
+                term,
+            );
         std.panic.assert_eq(pool.local_term_count(), 64usize);
     }
 }
@@ -103,12 +121,21 @@ test corrupt_anchor_is_not_a_miss_or_a_published_handle {
         mount(pool.ref, owner.ref);
         let child = pool.try_mapped_term(128u8, 64u32).unwrap();
         let payload = [3u32, 1u32, child.raw_u32()];
-        std.panic.assert(pool.intern_checked(RawTermTag.NORMAL_FORM_TYPE, 0u32, payload.as_slice()) matches error PoolErr.ChunkChecksumMismatch);
+        std
+            .panic
+            .assert(
+                pool.intern_checked(RawTermTag.NORMAL_FORM_TYPE, 0u32, payload.as_slice())
+                    matches error PoolErr.ChunkChecksumMismatch,
+            );
         std.panic.assert_eq(pool.local_term_count(), 64usize);
         std.panic.assert(pool.try_mapped_term(128u8, 65u32) matches error PoolErr.ChunkChecksumMismatch);
         std.panic.assert(pool.mapped_term(128u8, 65u32).is_none());
         std.panic.assert(not owner.is_verified(1usize));
-        std.panic.assert(owner.checked(FIRST + WIDTH - 1usize, 2usize) matches error PoolErr.ChunkChecksumMismatch);
+        std
+            .panic
+            .assert(
+                owner.checked(FIRST + WIDTH - 1usize, 2usize) matches error PoolErr.ChunkChecksumMismatch,
+            );
         std.panic.assert(not owner.is_verified(1usize));
     }
 }
@@ -121,8 +148,18 @@ test mapped_terms_reject_cycles_even_with_matching_page_digests {
         std.panic.assert(pool.try_mapped_term(128u8, 65u32) matches error PoolErr.InvalidReference);
         std.panic.assert(owner.is_verified(1usize));
         std.panic.assert(pool.try_mapped_term(128u8, 65u32) matches error PoolErr.InvalidReference);
-        std.panic.assert(MappedBytes.new(Mapping.anonymous(32usize).unwrap(), 0usize, 0usize, WIDTH) matches error PoolErr.InvalidMapping);
-        std.panic.assert(MappedBytes.new(Mapping.anonymous(32usize).unwrap(), 0usize, 32usize, 0usize) matches error PoolErr.InvalidMapping);
+        std
+            .panic
+            .assert(
+                MappedBytes.new(Mapping.anonymous(32usize).unwrap(), 0usize, 0usize, WIDTH)
+                    matches error PoolErr.InvalidMapping,
+            );
+        std
+            .panic
+            .assert(
+                MappedBytes.new(Mapping.anonymous(32usize).unwrap(), 0usize, 32usize, 0usize)
+                    matches error PoolErr.InvalidMapping,
+            );
     }
 }
 
@@ -142,7 +179,12 @@ test mounted_lane_pins_the_image_and_checks_candidate_indices {
         mount(other.ref, owner.ref);
         let child = other.try_mapped_term(128u8, 64u32).unwrap();
         let payload = [3u32, 1u32, child.raw_u32()];
-        std.panic.assert(other.intern_checked(RawTermTag.NORMAL_FORM_TYPE, 0u32, payload.as_slice()) matches error PoolErr.InvalidMapping);
+        std
+            .panic
+            .assert(
+                other.intern_checked(RawTermTag.NORMAL_FORM_TYPE, 0u32, payload.as_slice())
+                    matches error PoolErr.InvalidMapping,
+            );
         std.panic.assert_eq(other.local_term_count(), 64usize);
         std.panic.assert(other.try_mapped_term(128u8, 65u32) matches error PoolErr.InvalidMapping);
     }

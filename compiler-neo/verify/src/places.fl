@@ -74,7 +74,10 @@ impl Place {
         if locals[idx.index()].is_env_param.* {
             let list = body.env_params_slice();
             for i in 0usize..list.len() {
-                return Self { root: .env_param, ordinal: list[i].hole_index.*.as(u32) } while list[i].local.* == idx;
+                return Self {
+                    root: .env_param,
+                    ordinal: list[i].hole_index.*.as(u32),
+                } while list[i].local.* == idx;
             }
             return error VerifyErr.CfgMalformed;
         }
@@ -116,7 +119,9 @@ impl Place {
     }
 
     fn covers(self, other: Self) -> bool {
-        return false while self.root != other.root or self.ordinal != other.ordinal or self.depth > other.depth;
+        return false while self.root != other.root
+            or self.ordinal != other.ordinal
+            or self.depth > other.depth;
         self.depth == 0u32
             or (other.path.wrapping_shr((other.depth - self.depth) * 8u32) == self.path
                 and other.indirect.wrapping_shr(other.depth - self.depth) == self.indirect)

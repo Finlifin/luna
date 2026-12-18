@@ -4,7 +4,14 @@
     before any dependency lookup. Dependency paths may cross package roots.
 -}
 use luna_base.{BuildMode, ExtraSlice}
-use manifest.{DepSpec, ManifestErr, NamedTarget, PackageManifest, UmbrellaManifest, is_implicit_prelude_sysroot_pkg}
+use manifest.{
+    DepSpec,
+    ManifestErr,
+    NamedTarget,
+    PackageManifest,
+    UmbrellaManifest,
+    is_implicit_prelude_sysroot_pkg,
+}
 use paths.{check_relative, default_entry}
 use semver_kit.{VersionRef, VersionReq}
 use std.mem.{AllocErr, Allocator}
@@ -48,14 +55,23 @@ impl Schema {
                     or "default_members" => true,
                     _ => false,
                 },
+
             .umbrella =>
                 key match {
                     "name" or "members" or "exclude" or "default_members" or "dependencies" => true,
                     _ => false,
                 },
+
             .dependency =>
                 key match {
-                    "package" or "namespace" or "version" or "path" or "workspace" or "optional" or "features" or "default_features" => true,
+                    "package"
+                    or "namespace"
+                    or "version"
+                    or "path"
+                    or "workspace"
+                    or "optional"
+                    or "features"
+                    or "default_features" => true,
                     _ => false,
                 },
         }
@@ -93,7 +109,11 @@ impl Decoder<A, alloc> where A :- Allocator, quote alloc: lift *A {
         String<.A = A, .allocator = alloc>.try_from_str(s)!
     }
 
-    fn strings(*self, obj: ExtraSlice, key: str) -> ![AllocErr, ManifestErr] Vec<String<.A = A, .allocator = alloc>, .A = A, .allocator = alloc> {
+    fn strings(
+        *self,
+        obj: ExtraSlice,
+        key: str,
+    ) -> ![AllocErr, ManifestErr] Vec<String<.A = A, .allocator = alloc>, .A = A, .allocator = alloc> {
         var result = Vec<String<.A = A, .allocator = alloc>, .A = A, .allocator = alloc>.new();
         let field? = self.doc.*.field(obj, key) else { return result; }
         let range = field.list_range()!;
@@ -104,7 +124,10 @@ impl Decoder<A, alloc> where A :- Allocator, quote alloc: lift *A {
         result
     }
 
-    fn targets(*self, key: str) -> ![AllocErr, ManifestErr] Vec<NamedTarget<.A = A, .allocator = alloc>, .A = A, .allocator = alloc> {
+    fn targets(
+        *self,
+        key: str,
+    ) -> ![AllocErr, ManifestErr] Vec<NamedTarget<.A = A, .allocator = alloc>, .A = A, .allocator = alloc> {
         let range = self.doc.*.optional_object(self.doc.*.root.*, key)!;
         var result = Vec<NamedTarget<.A = A, .allocator = alloc>, .A = A, .allocator = alloc>.new();
         for i in range.start_usize()..range.end_usize() {
@@ -114,9 +137,7 @@ impl Decoder<A, alloc> where A :- Allocator, quote alloc: lift *A {
             let name = self.doc.*.text(item.key.unwrap());
             result
                 .try_push(
-                    NamedTarget<
-                        .A = A,
-                        .allocator = alloc> {
+                    NamedTarget<.A = A, .allocator = alloc> {
                         name: String<.A = A, .allocator = alloc>.try_from_str(name)!,
                         rel_path: String<.A = A, .allocator = alloc>.try_from_str(rel)!,
                     },
@@ -125,20 +146,28 @@ impl Decoder<A, alloc> where A :- Allocator, quote alloc: lift *A {
         result
     }
 
-    fn dependency(*self, alias: str, obj: ExtraSlice) -> ![AllocErr, ManifestErr] DepSpec<.A = A, .allocator = alloc> {
+    fn dependency(
+        *self,
+        alias: str,
+        obj: ExtraSlice,
+    ) -> ![AllocErr, ManifestErr] DepSpec<.A = A, .allocator = alloc> {
         self.validate(obj, Schema.dependency)!;
         let doc = self.doc.*;
         let name = doc.optional_string(obj, "package")!.unwrap_or(alias);
-        return error ManifestErr.ForbiddenImplicitBuiltinDep while is_implicit_prelude_sysroot_pkg(alias) or is_implicit_prelude_sysroot_pkg(name);
+        return error ManifestErr.ForbiddenImplicitBuiltinDep while is_implicit_prelude_sysroot_pkg(alias)
+            or is_implicit_prelude_sysroot_pkg(name);
         let path = doc.optional_string(obj, "path")!;
         let inherited = doc.optional_bool(obj, "workspace", false)!;
-        return error ManifestErr.ParseFailed while path.is_some() and (inherited or name == "std" or alias == "std");
+        return error ManifestErr.ParseFailed while path.is_some()
+            and (inherited or name == "std" or alias == "std");
         let version = doc.optional_string(obj, "version")!;
+
         if version is requirement? do {
             let _ = VersionReq.parse(requirement)! {
                 _ => return error ManifestErr.InvalidSemver,
             }
         }
+
         DepSpec<.A = A, .allocator = alloc> {
             alias: String<.A = A, .allocator = alloc>.try_from_str(alias)!,
             package_name: String<.A = A, .allocator = alloc>.try_from_str(name)!,
@@ -153,7 +182,10 @@ impl Decoder<A, alloc> where A :- Allocator, quote alloc: lift *A {
         }
     }
 
-    fn dependencies(*self, key: str) -> ![AllocErr, ManifestErr] Vec<DepSpec<.A = A, .allocator = alloc>, .A = A, .allocator = alloc> {
+    fn dependencies(
+        *self,
+        key: str,
+    ) -> ![AllocErr, ManifestErr] Vec<DepSpec<.A = A, .allocator = alloc>, .A = A, .allocator = alloc> {
         let range = self.doc.*.optional_object(self.doc.*.root.*, key)!;
         var deps = Vec<DepSpec<.A = A, .allocator = alloc>, .A = A, .allocator = alloc>.new();
         for i in range.start_usize()..range.end_usize() {
@@ -203,19 +235,23 @@ impl Decoder<A, alloc> where A :- Allocator, quote alloc: lift *A {
         return error ManifestErr.ParseFailed while not doc.is_package.*;
         self.validate(obj, Schema.package)!;
         self.check_metadata()!;
+
         let fallback = Path.new(self.root.*).file_name().unwrap_or("package");
         let name = doc.optional_string(obj, "name")!.unwrap_or(fallback);
         return error ManifestErr.ParseFailed while name.is_empty();
+
         let version = doc.optional_string(obj, "version")!;
         if version is v? do {
             let _ = VersionRef.parse(v)! {
                 _ => return error ManifestErr.InvalidSemver,
             }
         }
+
         let bin = doc.optional_string(obj, "bin")!;
         if bin is rel? do {
             check_relative(self.root.*, rel)!;
         }
+
         let entry = doc.optional_string(obj, "entry")!.unwrap_or(default_entry(self.root.*, bin));
         check_relative(self.root.*, entry)!;
         PackageManifest<.A = A, .allocator = alloc> {

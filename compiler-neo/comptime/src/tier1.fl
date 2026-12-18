@@ -28,50 +28,74 @@ fn run(
     value
 }
 
-fn execute(vm: *Vm, bc: *ComptimeBc<>, f: Frame, start: usize) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr ComptimeVal {
+fn read_instruction(bc: *ComptimeBc<>, cursor: *usize, tail: *Vec<u32>) -> !ComptimeErr Inst {
+    var pc = cursor.*;
+    let header = bc.code.get(pc).unwrap();
+    pc += 1usize;
+    let op = header.op;
+    let x = take(bc, pc.ref)!;
+    let y = take(bc, pc.ref)!;
+    let ty? = TermId.from_raw(take(bc, pc.ref)!) else { return error ComptimeErr.InvalidBody; }
+    let dst = header.payload.as(u32);
+    let count = take(bc, pc.ref)!.as(usize);
+    return error ComptimeErr.InvalidBody while count > bc.code.len() - pc;
+    tail.clear();
+
+    for _ in 0usize..count {
+        tail.push(take(bc, pc.ref)!);
+    }
+
+    cursor.* = pc;
+    Inst { op: op, dst: dst, x: x, y: y, ty: ty }
+}
+
+fn execute(
+    vm: *Vm,
+    bc: *ComptimeBc<>,
+    f: Frame,
+    start: usize,
+) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr ComptimeVal {
     var pc = start;
     var result = ComptimeVal.UNINIT;
     var tail = Vec<u32>.new();
     var fuel = vm.budget.max_steps.*.saturating_mul(64u64).saturating_add(64u64);
+
     while pc < bc.code.len() {
         return error ComptimeErr.StepBudgetExhausted while fuel == 0u64;
         fuel -= 1u64;
-        let header = bc.code.get(pc).unwrap();
-        pc += 1usize;
-        let op = header.op;
-        let x = take(bc, pc.ref)!;
-        let y = take(bc, pc.ref)!;
-        let ty? = TermId.from_raw(take(bc, pc.ref)!) else { return error ComptimeErr.InvalidBody; }
-        let dst = header.payload.as(u32);
-        let count = take(bc, pc.ref)!.as(usize);
-        return error ComptimeErr.InvalidBody while count > bc.code.len() - pc;
-        tail.clear();
-        for _ in 0usize..count {
-            tail.push(take(bc, pc.ref)!);
-        }
-        let inst = Inst { op: op, dst: dst, x: x, y: y, ty: ty }
+
+        let inst = read_instruction(bc, pc.ref, tail.ref)!;
+        let op = inst.op;
+        let x = inst.x;
+        let y = inst.y;
         when {
             op == CHARGE => {
                 vm.tick()!;
+
                 let lhs? = TermId.from_raw(x) else { return error ComptimeErr.InvalidBody; }
                 let rhs? = TermId.from_raw(y) else { return error ComptimeErr.InvalidBody; }
                 vm.check_phase(vm.specialize(f, lhs)!, vm.specialize(f, rhs)!)!;
             },
+
             op == CHECK => {
                 let ok = vm.truth(f, x)!;
                 return error ComptimeErr.ContractViolation while not ok;
             },
+
             op == JUMP => pc = y.as(usize),
             op == FALSE_JUMP or op == TRUE_JUMP => {
                 let flag = vm.truth(f, x)!;
+
                 if flag == (op == TRUE_JUMP) {
                     pc = y.as(usize);
                 }
             },
+
             op == RET => {
                 result = vm.get(f, x)!;
                 pc = y.as(usize);
             },
+
             op == HALT => return result,
             op == 40u8 or op == 41u8 or op == 155u8 => {
                 let closure = vm.is_closure(f, inst)!;
@@ -81,19 +105,22 @@ fn execute(vm: *Vm, bc: *ComptimeBc<>, f: Frame, start: usize) -> #[comptime_hos
                 } else {
                     let target = vm.callable(f, inst)!;
                     let bound = vm.instance_of(f, inst)!;
+
                     if target == bc.owner.* and bound == f.instance {
                         run(vm, bc, argv.as_slice(), .instance = bound)#!
                     } else {
                         vm.external(target, argv.as_slice(), .instance = bound)#!
                     }
                 }
+
                 for i in 0usize..argv.len() {
                     let arg = argv.get(i).unwrap();
                     if arg.as_slot_ref().is_some() {
                         vm.release_receiver(arg)!;
                     }
                 }
-                vm.put(f, dst, ret)!;
+
+                vm.put(f, inst.dst, ret)!;
             },
             else => vm.apply(f, inst, tail.as_slice())#!,
         }

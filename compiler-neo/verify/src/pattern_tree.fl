@@ -17,7 +17,8 @@ struct Node {
 
 derive Clone, Copy for Node;
 
-fn word(body: *BodyIr<>, index: usize) -> !VerifyErr u32 = body.pat_extra_slice().get(index).ok_or(VerifyErr.CfgMalformed);
+fn word(body: *BodyIr<>, index: usize) -> !VerifyErr u32 =
+    body.pat_extra_slice().get(index).ok_or(VerifyErr.CfgMalformed);
 
 impl Node {
     fn read(body: *BodyIr<>, id: PatId) -> !VerifyErr Self {
@@ -33,19 +34,28 @@ impl Node {
                 node.direct = y.as(u32);
                 node.children = 1usize;
             },
-            op == RawPatOp.OPTIONAL_PRESENT or op == RawPatOp.ERROR_RESULT or op == RawPatOp.GUARD or op == RawPatOp.REMAP or op == RawPatOp.THEN => {
+            op == RawPatOp.OPTIONAL_PRESENT
+                or op == RawPatOp.ERROR_RESULT
+                or op == RawPatOp.GUARD
+                or op == RawPatOp.REMAP
+                or op == RawPatOp.THEN => {
                 node.direct = x;
                 node.children = (op == RawPatOp.THEN).select(2usize, 1usize);
             },
+
             op == RawPatOp.VARIANT => {
                 node.children = word(body, y + 1usize)!.as(usize);
                 node.first += 2usize;
             },
+
             op == RawPatOp.RECORD or op == RawPatOp.NOMINAL_TYPE or op == RawPatOp.NORMAL_FORM => {
                 node.children = word(body, y)!.as(usize);
                 node.first += 1usize;
             },
-            op == RawPatOp.TUPLE or op == RawPatOp.OR or op == RawPatOp.ANON_RECORD or op == RawPatOp.TYPE_TUPLE => node.children = x.as(usize),
+            op == RawPatOp.TUPLE
+                or op == RawPatOp.OR
+                or op == RawPatOp.ANON_RECORD
+                or op == RawPatOp.TYPE_TUPLE => node.children = x.as(usize),
             else => {},
         }
         node

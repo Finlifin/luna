@@ -14,15 +14,21 @@ use unit_elab.ElabErr;
 pub fn prepare_literals(fc: *Fcu<>, input: UnitInput)
 where
     outcomes
-        modify(fc) and kill(fc.strings.buffer(), fc.strings.meta_view(), .heap) and read(.heap, .external) and write(.heap, .external) and system(),
+        modify(fc)
+            and kill(fc.strings.buffer(), fc.strings.meta_view(), .heap)
+            and read(.heap, .external)
+            and write(.heap, .external)
+            and system(),
 {
     let _ = fc.strings.intern("self")! {
         _ => return,
     }
+
     for i in 0usize..input.hir.node_count() {
         let node = input.hir.node(HirNodeId.new(i).unwrap()).unwrap();
         let token? = node.token else { continue; }
         let text? = fc.strings.get(token) else { continue; }
+
         if node.element is .expr(expr) do {
             if input.hir.expr_tag(expr) == .binary {
                 if expr_overloads.binary_operation(text) is op? do {
@@ -30,6 +36,7 @@ where
                         -- Interning can grow the source string pool. Own the
                         -- suffix before passing it back into that pool.
                         continue while fc.strings.lookup(suffix).is_some();
+
                         var saved = String<>.new();
                         saved.push_str(suffix);
                         let _ = fc.strings.intern(saved.as_str())! {
@@ -40,10 +47,12 @@ where
                 continue;
             }
         }
+
         continue while not text.starts_with("\"");
         let decoded = decode_string_literal(text)! {
             _ => continue,
         }
+
         let _ = fc.strings.intern(decoded.as_str())! {
             _ => return,
         }
@@ -58,33 +67,39 @@ fn integer(text: str) -> !ElabErr u128 {
             radix = 16u128;
             i = 2u64;
         },
+
         text.starts_with("0o") or text.starts_with("0O") => {
             radix = 8u128;
             i = 2u64;
         },
+
         text.starts_with("0b") or text.starts_with("0B") => {
             radix = 2u128;
             i = 2u64;
         },
         else => {},
     }
+
     var value = 0u128;
     var digits = 0usize;
     while i < text.len().as(u64) {
         let b = text.byte(i).unwrap();
         i += 1u64;
         continue while b == 95u8;
+
         let digit = b match {
             48u8..=57u8 => b - 48u8,
             65u8..=70u8 => b - 55u8,
             97u8..=102u8 => b - 87u8,
             _ => return error ElabErr.InvalidExpression,
         }
+
         return error ElabErr.InvalidExpression while digit.as(u128) >= radix;
         let product? = value.checked_mul(radix) else { return error ElabErr.InvalidExpression; }
         value = product.checked_add(digit.as(u128)).ok_or(ElabErr.InvalidExpression)!;
         digits += 1usize;
     }
+
     return error ElabErr.InvalidExpression while digits == 0usize;
     value
 }
@@ -129,34 +144,40 @@ fn float_bits(raw: str, t: TermId) -> !ElabErr Tuple<RawOp, u64> {
     var cleaned = String<>.new();
     for i in 0u64..raw.len().as(u64) {
         let b = raw.byte(i).unwrap();
+
         if b != 95u8 {
             cleaned.push_char(char.from_u32(b.as(u32)).unwrap());
         }
     }
+
     let text = cleaned.as_str();
     t.raw_u32() match {
         26u32 => {
             let f = parse_f16(text)! {
                 _ => return error ElabErr.InvalidExpression,
             }
+
             return (RawOp.LIT_F16, f.to_bits().as(u64));
         },
         27u32 => {
             let f = parse_bf16(text)! {
                 _ => return error ElabErr.InvalidExpression,
             }
+
             return (RawOp.LIT_BF16, f.to_bits().as(u64));
         },
         28u32 => {
             let f = parse_f32(text)! {
                 _ => return error ElabErr.InvalidExpression,
             }
+
             return (RawOp.LIT_F32, f.to_bits().as(u64));
         },
         29u32 or 7u32 => {
             let f = parse_f64(text)! {
                 _ => return error ElabErr.InvalidExpression,
             }
+
             return (RawOp.LIT_F64, f.to_bits());
         },
         _ => return error ElabErr.TypeMismatch,
@@ -180,7 +201,10 @@ fn character(raw: str) -> !ElabErr u32 {
 }
 
 fn float_spelling(raw: str) -> bool {
-    raw.contains(".") or (not raw.starts_with("0x") and not raw.starts_with("0X") and (raw.contains("e") or raw.contains("E")))
+    raw.contains(".")
+        or (not raw.starts_with("0x")
+            and not raw.starts_with("0X")
+            and (raw.contains("e") or raw.contains("E")))
 }
 
 impl:literals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
@@ -208,30 +232,44 @@ impl:literals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         let raw = fc.strings.get(sym).unwrap();
         let float = float_spelling(raw);
         var target = if float { TermId.TY_FLOAT } else { TermId.TY_INTEGER }
+
         if n.name is name? do {
-            target = infra_scopes.integer_or_primitive(fc, fc.strings.get(name).unwrap()).ok_or(ElabErr.InvalidType)!;
+            target =
+                infra_scopes
+                    .integer_or_primitive(fc, fc.strings.get(name).unwrap())
+                    .ok_or(ElabErr.InvalidType)!;
         } else {
             if self.operand_type(self.literal_context(want)) is t? do {
                 target = t.core;
             }
         }
+
         if float or is_float(target) {
             let (op, bits) = float_bits(raw, target)!;
             let e = self.emit(n, op, bits, ty(target));
             return self.emit(n, RawOp.FLOAT_NEG, e.raw_u32().as(u64), ty(target)) while negative;
+
             return e;
         }
         let (width, signed)? = int_info(fc, target) else { return error ElabErr.TypeMismatch; }
         let magnitude = integer(raw)!;
         return error ElabErr.TypeMismatch while not signed and negative;
+
         if signed and width <= 128u32 {
             let limit = 1u128.wrapping_shl(width - 1u32);
-            return error ElabErr.TypeMismatch while magnitude > limit or (magnitude == limit and not negative);
+            return error ElabErr.TypeMismatch while magnitude > limit
+                or (magnitude == limit and not negative);
         } else {
-            return error ElabErr.TypeMismatch while width < 128u32 and magnitude >= 1u128.wrapping_shl(width);
+            return error ElabErr.TypeMismatch while width < 128u32
+                and magnitude >= 1u128.wrapping_shl(width);
         }
-        if (signed and magnitude > i64.MAX.as(u128) + negative.select(1u128, 0u128)) or magnitude > u64.MAX.as(u128) {
+
+        if
+            (signed and magnitude > i64.MAX.as(u128) + negative.select(1u128, 0u128))
+                or magnitude > u64.MAX.as(u128)
+        {
             let term = wide_integer(fc, magnitude, negative);
+
             return self.emit(n, RawOp.LIT_TERM, term.raw_u32().as(u64), ty(target));
         }
         let bits = if negative { 0u64.wrapping_sub(magnitude.as(u64)) } else { magnitude.as(u64) }
@@ -253,30 +291,37 @@ impl:literals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         if tag == .null_val {
             let t? = context else { return error ElabErr.TypeMismatch; }
             return error ElabErr.TypeMismatch while fc.pool.tag_of(t.core) != RawTermTag.OPTIONAL;
+
             return self.emit(n, RawOp.OPTIONAL_ABSENT, 0u64, t);
         }
         if tag == .symbol {
             let sym? = n.name else { return error ElabErr.InvalidExpression; }
+
             if self.operand_type(context) is t? do {
                 if self.nominal(t.core).is_some() {
                     return self.constructor(n, t, sym, null);
                 }
             }
+
             return self.emit(n, RawOp.LIT_SYM, sym.raw_u32().as(u64), ty(TermId.TY_SYMBOL));
         }
         let sym? = n.token else { return error ElabErr.InvalidExpression; }
         let raw = fc.strings.get(sym).unwrap();
+
         if raw == "false" or raw == "true" {
             return self.emit(n, RawOp.LIT_BOOL, (raw == "true").select(1u64, 0u64), ty(TermId.TY_BOOL));
         }
+
         if raw.starts_with("'") {
             let scalar = character(raw)!;
             return self.emit(n, RawOp.LIT_CHAR, scalar.as(u64), ty(TermId.TY_CHAR));
         }
+
         if raw.starts_with("\"") {
             let decoded = decode_string_literal(raw)! {
                 _ => return error ElabErr.InvalidExpression,
             }
+
             let key? = fc.strings.lookup(decoded.as_str()) else { return error ElabErr.InvalidExpression; }
             return self.emit(n, RawOp.LIT_STR, key.raw_u32().as(u64), ty(TermId.TY_STR));
         }
@@ -288,7 +333,11 @@ test fallible_literals_preserve_the_optional_success_carrier {
     var code = 0u16;
     let returned =
         expr_tests
-            .program("fn run(x:?T) -> !E ?T where T,E { var saved = x match { first? => first, null => return null, } saved }", code.ref)
+            .program(
+                "fn run(x:?T) -> !E ?T where T,E { var saved = x match { first? => first, null => "
+                "return null, } saved }",
+                code.ref,
+            )
             .unwrap();
     std.panic.assert(expr_tests.contains(returned.ref, RawOp.OPTIONAL_ABSENT));
     std.panic.assert(expr_tests.contains(returned.ref, RawOp.ERROR_CONVERT));
@@ -297,16 +346,38 @@ test fallible_literals_preserve_the_optional_success_carrier {
     std.panic.assert(not expr_tests.contains(nested.ref, RawOp.OPTIONAL_PRESENT));
     let present = expr_tests.program("fn run() -> !E ?u8 where E { 42 }", code.ref).unwrap();
     std.panic.assert(expr_tests.contains(present.ref, RawOp.OPTIONAL_PRESENT));
-    let named = expr_tests.program("enum Flag { yes, no, } fn run() -> !E ?Flag where E { .yes }", code.ref).unwrap();
+    let named =
+        expr_tests
+            .program("enum Flag { yes, no, } fn run() -> !E ?Flag where E { .yes }", code.ref)
+            .unwrap();
     std.panic.assert(expr_tests.contains(named.ref, RawOp.OPTIONAL_PRESENT));
-    std.panic.assert(expr_tests.program("fn run() -> !E u8 where E { null }", code.ref) matches error ElabErr.TypeMismatch);
+    std
+        .panic
+        .assert(
+            expr_tests.program("fn run() -> !E u8 where E { null }", code.ref)
+                matches error ElabErr.TypeMismatch,
+        );
 }
 
 test fixed_width_literal_suffixes_use_the_declared_primitive_shape {
     var code = 0u16;
-    let narrow = expr_tests.program("typealias Small = .u3'builtin; fn run() -> Small { 3u3 + 4u3 }", code.ref, .builtin_protocols = true).unwrap();
+    let narrow =
+        expr_tests
+            .program(
+                "typealias Small = .u3'builtin; fn run() -> Small { 3u3 + 4u3 }",
+                code.ref,
+                .builtin_protocols = true,
+            )
+            .unwrap();
     std.panic.assert(expr_tests.contains(narrow.ref, RawOp.LIT_U64));
-    let negative = expr_tests.program("typealias Signed = .i5'builtin; fn run() -> Signed { -16i5 }", code.ref, .builtin_protocols = true).unwrap();
+    let negative =
+        expr_tests
+            .program(
+                "typealias Signed = .i5'builtin; fn run() -> Signed { -16i5 }",
+                code.ref,
+                .builtin_protocols = true,
+            )
+            .unwrap();
     std.panic.assert(expr_tests.contains(negative.ref, RawOp.LIT_I64));
     let overflow = expr_tests.program("fn run() { let n = 8u3; }", code.ref);
     std.panic.assert(overflow matches error ElabErr.TypeMismatch);

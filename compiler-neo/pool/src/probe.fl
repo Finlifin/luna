@@ -13,6 +13,7 @@ use std.simd.Simd;
 use term_ids.{RawTermTag, TermId}
 
 typealias Group = Simd<u8, 16>;
+
 const EMPTY: u8 = 0x80u8;
 
 pub struct TermProbe {
@@ -28,7 +29,12 @@ impl TermProbe {
         var h = StableHasher.new();
         h.write_u8(tag.raw);
         h.write_u32(len);
-        Self { state: h, fields: Roles { tag: tag }, inline_data: len == 0u32, structural_end: structural_end }
+        Self {
+            state: h,
+            fields: Roles { tag: tag },
+            inline_data: len == 0u32,
+            structural_end: structural_end,
+        }
     }
 
     fn kind(*self, word: u32) -> Word {
@@ -102,7 +108,8 @@ impl:probe ReadonlyLane {
         let first = self.controls.*;
         let ctrl = self.byte(first + slot)!;
         return error PoolErr.InvalidMapping while ctrl > EMPTY;
-        return error PoolErr.InvalidMapping while slot < 16usize and (self.byte(first + self.capacity.* + slot)!) != ctrl;
+        return error PoolErr.InvalidMapping while slot < 16usize
+            and (self.byte(first + self.capacity.* + slot)!) != ctrl;
         ctrl
     }
 
@@ -161,40 +168,51 @@ impl:probe ReadonlyLane {
         if words.is_empty() {
             key.push_live(lane, self, data);
         }
+
         for i in 0usize..words.len() {
             key.push_live(lane, self, words[i].*);
         }
+
         let hash = key.finish();
         let ctrl = hash'bitvec[57..64].as(u8);
         let cap = self.capacity.*;
         let first = self.controls.*;
         var pos = hash.as(usize) % cap;
+
         for _ in 0usize..cap / 16usize {
             var bytes = Array<u8, 16usize>.from_repeat(0u8);
             let view = self.bytes.checked(first + pos, 16usize)!;
+
             for i in 0usize..16usize {
                 let observed = view.get(i).unwrap();
                 return error PoolErr.InvalidMapping while observed > EMPTY;
+
                 if pos + i >= cap {
-                    return error PoolErr.InvalidMapping while (self.byte(first + (pos + i - cap))!) != observed;
+                    return error PoolErr.InvalidMapping while (self.byte(first + (pos + i - cap))!)
+                        != observed;
                 }
+
                 bytes[i].* = observed;
             }
             let group = Group.from_slice(bytes.as_slice()).unwrap();
             let end = group.eq(Group.splat(EMPTY)).first_set().unwrap_or(16usize);
             let start = group.eq(Group.splat(ctrl)).first_set().unwrap_or(16usize);
+
             for j in start.min(end)..end {
                 continue while bytes[j].* != ctrl;
                 let slot = (pos + j) % cap;
                 let i = self.occupant(slot)!;
                 self.ensure_row(i)!;
+
                 if not self.valid_rows.is_empty() {
                     self.checked_slot(slot)!;
                 }
+
                 if self.candidate(lane, i.as(u32), tag, data, words) is id? do {
                     return id;
                 }
             }
+
             return null while end < 16usize;
             pos = (pos + 16usize) % cap;
         }

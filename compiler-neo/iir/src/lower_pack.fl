@@ -37,7 +37,8 @@ impl Bits {
     fn append(*self, value: KnownBits) -> bool {
         let bits = value.value;
         return self.push(bits'bitvec[0..32].as(u32), value.width) while value.width <= 32u32;
-        self.push(bits'bitvec[0..32].as(u32), 32u32) and self.push(bits'bitvec[32..64].as(u32), value.width - 32u32)
+        self.push(bits'bitvec[0..32].as(u32), 32u32)
+            and self.push(bits'bitvec[32..64].as(u32), value.width - 32u32)
     }
 }
 
@@ -48,8 +49,11 @@ impl:packing Lower {
         let part = view match {
             .record_value(c) => c.packed,
             .unary_conv(c) => c.packed,
-            .lit_f16(x) or .lit_bf16(x) => return bits.append(KnownBits { value: x, width: 16u32 }) and x <= 65535u64,
-            .lit_f32(x) => return bits.append(KnownBits { value: x, width: 32u32 }) and x <= u32.MAX.as(u64),
+            .lit_f16(x)
+            or .lit_bf16(x) => return bits.append(KnownBits { value: x, width: 16u32 }) and x <= 65535u64,
+            .lit_f32(
+                x,
+            ) => return bits.append(KnownBits { value: x, width: 32u32 }) and x <= u32.MAX.as(u64),
             .lit_f64(x) => return bits.append(KnownBits { value: x, width: 64u32 }),
             .lit_char(x) => return bits.push(x, 32u32),
             _ => {

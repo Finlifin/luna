@@ -87,7 +87,9 @@ fn relation(body: *BodyIr<>, id: ExprId, depth: u32) -> ?Predicate {
             op == RawOp.INT_GT => 4u8,
             op == RawOp.INT_NE => 5u8,
             op == RawOp.INT_GE => 6u8,
-            op == RawOp.SCALAR_EQ and body.ty_of(left)?.core == TermId.TY_BOOL and body.ty_of(right)?.core == TermId.TY_BOOL => 2u8,
+            op == RawOp.SCALAR_EQ
+                and body.ty_of(left)?.core == TermId.TY_BOOL
+                and body.ty_of(right)?.core == TermId.TY_BOOL => 2u8,
             else => return null,
         }
         return Predicate { left: operand(body, left)?, right: operand(body, right)?, allowed: bits }
@@ -153,12 +155,20 @@ impl Entry {
         }
     }
 
-    fn append(*self, body: *BodyIr<>, id: ExprId, out: *Vec<Fact>, depth: u32, .implementation: bool = false) -> !VerifyErr void {
+    fn append(
+        *self,
+        body: *BodyIr<>,
+        id: ExprId,
+        out: *Vec<Fact>,
+        depth: u32,
+        .implementation: bool = false,
+    ) -> !VerifyErr void {
         let mark = self.facts.len();
         let start = out.len();
         var restrict = false;
         var cursor = id;
         var level = depth;
+
         while true {
             return error VerifyErr.MemoryBudgetExceeded(cursor) while level >= 128u32;
             let v = BodyExprView<.body = body> { id: cursor }
@@ -166,6 +176,7 @@ impl Entry {
                 alternative(body, cursor, out, level, start, restrict)!;
                 break;
             }
+
             level += 1u32;
             let selected = truth(body, condition, self.facts.as_slice(), 0u32);
             if selected != false {
@@ -196,7 +207,14 @@ fn intersection(a: Place, b: Place) -> ?Place {
 
 -- A caller must account for every possible effect. To allow an operation
 -- in the implementation we must prove that every applicable case permits it.
-fn alternative(body: *BodyIr<>, id: ExprId, out: *Vec<Fact>, depth: u32, start: usize, restrict: bool) -> !VerifyErr void {
+fn alternative(
+    body: *BodyIr<>,
+    id: ExprId,
+    out: *Vec<Fact>,
+    depth: u32,
+    start: usize,
+    restrict: bool,
+) -> !VerifyErr void {
     return contracts.collect(body, id, out, depth, false) while not restrict;
     var other = Vec<Fact>.new();
     contracts.collect(body, id, other.ref, depth, false)!;
@@ -283,7 +301,13 @@ fn conditional_write(when_true: ?bool, required: ?bool) -> !VerifyErr void {
     let p = b.push_local(memory_tests.param(ptr)).unwrap();
     let flag = b.push_local(memory_tests.param(bit)).unwrap();
     let source = b.local_read(p).unwrap();
-    let cell = b.push_expr(RawOp.MEM_REF_CELL_VIEW, pack2(source.raw_u32(), u32.MAX), TypeRef.pure_core(TermId.TY_MEMORY_VIEW));
+    let cell =
+        b
+            .push_expr(
+                RawOp.MEM_REF_CELL_VIEW,
+                pack2(source.raw_u32(), u32.MAX),
+                TypeRef.pure_core(TermId.TY_MEMORY_VIEW),
+            );
     let args = [BodyOperand.expr(cell), .word(u32.MAX)];
     let read_op = b.packet_expr(RawOp.MEM_EFFECT_ATOMIC, .word(0u32), args.as_slice(), effects).unwrap();
     let write_op = b.packet_expr(RawOp.MEM_EFFECT_ATOMIC, .word(1u32), args.as_slice(), effects).unwrap();
@@ -297,11 +321,13 @@ fn conditional_write(when_true: ?bool, required: ?bool) -> !VerifyErr void {
     let cases = [b.packet_expr(RawOp.IF, .expr(early), pair.as_slice(), effects).unwrap()];
     var contract = BodyContracts.EMPTY;
     contract.outcomes_exprs = b.push_exprs(cases.as_slice()).unwrap();
+
     if required is yes? do {
         let x = b.local_read(flag).unwrap();
         let pre = [if yes { x } else { b.push_expr(RawOp.NOT, x.raw_u32().as(u64), bit) }];
         contract.requires_exprs = b.push_exprs(pre.as_slice()).unwrap();
     }
+
     b.set_contracts(contract).unwrap();
     let arg = b.local_read(flag).unwrap();
     let location = b.local_read(p).unwrap();
@@ -309,20 +335,27 @@ fn conditional_write(when_true: ?bool, required: ?bool) -> !VerifyErr void {
     let store = b.push_expr(RawOp.WRITE_PTR, pack2(location.raw_u32(), n.raw_u32()), void_ty);
     let root = if when_true is yes? do {
         let other_arm = b.push_expr(RawOp.UNIT, 0u64, void_ty);
-        let branches = [BodyOperand.expr(yes.select(store, other_arm)), BodyOperand.expr(yes.select(other_arm, store))];
+        let branches =
+            [
+                BodyOperand.expr(yes.select(store, other_arm)),
+                BodyOperand.expr(yes.select(other_arm, store)),
+            ];
         b.packet_expr(RawOp.IF, .expr(arg), branches.as_slice(), void_ty).unwrap()
     } else {
         store
     }
+
     let body = b.finish(root).unwrap();
     let published = contracts.declared(body.ref)!;
     var writes = false;
     var reads = false;
+
     for f in published {
         std.panic.assert(f.action != .kill);
         writes = writes or f.action == .write;
         reads = reads or f.action == .read;
     }
+
     std.panic.assert_eq(writes, required != false);
     std.panic.assert_eq(reads, required != true);
     let graph = cfg.build_cfg(body.ref)!;

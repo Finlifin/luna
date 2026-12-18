@@ -39,13 +39,18 @@ test resident_checks_replay_diagnostics_and_invalidate_on_input_changes {
     engine.set_overlay(file, bad).unwrap();
     let second = engine.execute_semantic(.check_cmd, req).unwrap();
     std.panic.assert_eq(first.diagnostics.len(), second.diagnostics.len());
-    std.panic.assert_eq(first.diagnostics[0usize].message.as_str(), second.diagnostics[0usize].message.as_str());
+    std
+        .panic
+        .assert_eq(first.diagnostics[0usize].message.as_str(), second.diagnostics[0usize].message.as_str());
     std.panic.assert_eq(engine.check_stats().hits, 1usize);
     engine.set_overlay(file, "pub fn answer()->u32{11u32}").unwrap();
     let clean = engine.execute_semantic(.check_cmd, req).unwrap();
     std.panic.assert_eq(clean.exit_code, 0i32);
     std.panic.assert_eq(engine.check_stats().invalidations, 1usize);
-    let report = engine.execute_semantic(.inspect_cmd(.verify_insp), SemanticRequest { path: file, entry: "answer" }).unwrap();
+    let report =
+        engine
+            .execute_semantic(.inspect_cmd(.verify_insp), SemanticRequest { path: file, entry: "answer" })
+            .unwrap();
     std.panic.assert(report.payload.as_str().contains("(bytes 96)"));
     std.panic.assert_eq(engine.check_stats().hits, 2usize);
     std.panic.assert_eq(engine.check_stats().checks, 2usize);
@@ -76,7 +81,12 @@ test mounted_epoch_reuses_summary_until_overlay_changes {
         std.fs.remove_file(entry.as_str()).unwrap();
     }
     let report =
-        reader.execute_semantic(.inspect_cmd(.verify_insp), SemanticRequest { path: file, entry: "answer", cache_dir: dir.as_str() }).unwrap();
+        reader
+            .execute_semantic(
+                .inspect_cmd(.verify_insp),
+                SemanticRequest { path: file, entry: "answer", cache_dir: dir.as_str() },
+            )
+            .unwrap();
     std.panic.assert(report.payload.as_str().contains("(bytes 96)"));
     std.panic.assert_eq(reader.check_stats().hits, 1usize);
     std.panic.assert_eq(reader.check_stats().checks, 0usize);
@@ -108,7 +118,11 @@ test document_index_serves_multiple_views_without_confusing_checks_with_syntax {
     std.panic.assert_eq(engine.check_stats().index_hits, 2usize);
     engine.set_overlay(file, "pub fn other() -> u32 { 7u32 }").unwrap();
     let updated = engine.execute_semantic(.outline_cmd, req).unwrap();
-    std.panic.assert(updated.payload.as_str().contains("other") and not updated.payload.as_str().contains("fetch"));
+    std
+        .panic
+        .assert(
+            updated.payload.as_str().contains("other") and not updated.payload.as_str().contains("fetch"),
+        );
     std.panic.assert(engine.check_stats().invalidations > 0usize);
 }
 
@@ -116,7 +130,10 @@ test signature_evaluation_can_observe_a_later_trait_impl {
     let path = std.fmt.format("/tmp/luna-qualified-{}.fl", std.process.id());
     let req = SemanticRequest { path: path.as_str() }
     let source =
-        "typealias Chosen = Choose(); struct Token {} pure comptime trait Domain { pure comptime fn Item(self) -> Type; } pure comptime fn Choose() -> Type { let x = Token {}; x.as(Domain).Item() } comptime impl Domain for Token { pure comptime fn Item(self) -> Type { u32 } } pub fn answer() -> Chosen { 42u32 }";
+        "typealias Chosen = Choose(); struct Token {} pure comptime trait Domain { pure comptime fn "
+        "Item(self) -> Type; } pure comptime fn Choose() -> Type { let x = Token {}; "
+        "x.as(Domain).Item() } comptime impl Domain for Token { pure comptime fn Item(self) -> Type { "
+        "u32 } } pub fn answer() -> Chosen { 42u32 }";
     let jobs = [1u16, 4u16];
     for i in 0usize..2usize {
         var opts = SessionOptions.default_options();
@@ -133,7 +150,8 @@ test invalid_impl_preserves_independent_signature_diagnostics {
     let path = std.fmt.format("/tmp/luna-invalid-index-{}.fl", std.process.id());
     let req = SemanticRequest { path: path.as_str() }
     var engine = DriverEngine<>.new(SessionOptions.default_options());
-    let source = "trait A { assoc E: Type; } struct B {} impl A for B { typealias E = Missing; } fn f() -> Other;";
+    let source =
+        "trait A { assoc E: Type; } struct B {} impl A for B { typealias E = Missing; } fn f() -> Other;";
     engine.set_overlay(req.path, source).unwrap();
     let checked = engine.execute_semantic(.check_cmd, req).unwrap();
     std.panic.assert_eq(checked.exit_code, 1i32);
@@ -215,7 +233,13 @@ test typed_edits_refresh_expression_spans_and_do_not_reuse_stale_types {
     request.offset = 8usize;
     engine.set_overlay(file, "pub fn other() -> bool { true } pub fn unfinished(").unwrap();
     let partial = engine.execute_semantic(.query_cmd(.type_q), request).unwrap();
-    std.panic.assert(partial.exit_code != 0i32 and partial.payload.contains("bool") and not partial.payload.contains("u32"));
+    std
+        .panic
+        .assert(
+            partial.exit_code != 0i32
+                and partial.payload.contains("bool")
+                and not partial.payload.contains("u32"),
+        );
 }
 
 test independent_invalid_impls_in_different_modules_are_reported_and_recover {
@@ -224,9 +248,18 @@ test independent_invalid_impls_in_different_modules_are_reported_and_recover {
     let req = SemanticRequest { path: "compiler-neo/driver/fixtures/wave65_edit" }
     var engine = DriverEngine<>.new(SessionOptions.default_options());
     engine
-        .set_overlay(api, "pub fn load(n:u32) -> u32 { n } trait A { assoc E: Type; } struct P {} impl A for P { typealias E = UnknownP; }")
+        .set_overlay(
+            api,
+            "pub fn load(n:u32) -> u32 { n } trait A { assoc E: Type; } struct P {} impl A for P { "
+            "typealias E = UnknownP; }",
+        )
         .unwrap();
-    engine.set_overlay(unrelated, "trait B { assoc F: Type; } struct Q {} impl B for Q { typealias F = UnknownQ; }").unwrap();
+    engine
+        .set_overlay(
+            unrelated,
+            "trait B { assoc F: Type; } struct Q {} impl B for Q { typealias F = UnknownQ; }",
+        )
+        .unwrap();
     let rejected = engine.execute_semantic(.check_cmd, req).unwrap();
     std.panic.assert_eq(rejected.exit_code, 1i32);
     var missing = 0usize;
@@ -244,8 +277,11 @@ test independent_invalid_impls_in_different_modules_are_reported_and_recover {
 }
 
 test constrained_impl_heads_are_checked_after_candidate_collection {
-    let good = "trait Allowed {} struct Boxed where T :- Allowed {} impl Boxed<u32> {} impl Allowed for u32 {} fn run(v:Boxed<u32>) {}";
-    let bad = "trait Allowed {} struct Boxed where T :- Allowed {} impl Boxed<u32> {} impl Allowed for bool {}";
+    let good =
+        "trait Allowed {} struct Boxed where T :- Allowed {} impl Boxed<u32> {} impl Allowed for u32 "
+        "{} fn run(v:Boxed<u32>) {}";
+    let bad =
+        "trait Allowed {} struct Boxed where T :- Allowed {} impl Boxed<u32> {} impl Allowed for bool {}";
     let path = std.fmt.format("/tmp/luna-bound-index-{}.fl", std.process.id());
     let req = SemanticRequest { path: path.as_str() }
     let jobs = [1u16, 4u16];
@@ -269,8 +305,11 @@ test selected_derivation_produces_checked_members {
     let path = std.fmt.format("/tmp/luna-derive-{}.fl", std.process.id());
     let req = SemanticRequest { path: path.as_str() }
     var engine = DriverEngine<>.new(SessionOptions.default_options());
-    let defs = "trait Flag { fn enabled(self) -> bool; } derive fn yes for Flag { fn enabled(self) -> bool { true } } struct S {} ";
-    let source = std.fmt.format("{}derive Flag.use(yes) for S; fn run(x:S)->bool {{ x.as(Flag).enabled() }}", defs);
+    let defs =
+        "trait Flag { fn enabled(self) -> bool; } derive fn yes for Flag { fn enabled(self) -> bool { "
+        "true } } struct S {} ";
+    let source =
+        std.fmt.format("{}derive Flag.use(yes) for S; fn run(x:S)->bool {{ x.as(Flag).enabled() }}", defs);
     engine.set_overlay(req.path, source.as_str()).unwrap();
     let valid = engine.execute_semantic(.check_cmd, req).unwrap();
     std.panic.assert_eq(valid.exit_code, 0i32);
@@ -284,7 +323,9 @@ test selected_derivation_guards {
     let req = SemanticRequest { path: path.as_str() }
     var engine = DriverEngine<>.new(SessionOptions.default_options());
     let defs =
-        "trait Flag {} trait Ready {} const choose = { __flurry_derivation_default: true } ^choose derive fn yes for Flag {} ^choose derive fn need for Ready where requires Self :- Flag {} struct S {} ";
+        "trait Flag {} trait Ready {} const choose = { __flurry_derivation_default: true } ^choose "
+        "derive fn yes for Flag {} ^choose derive fn need for Ready where requires Self :- Flag {} "
+        "struct S {} ";
     let source = std.fmt.format("{}derive Flag, Ready for S;", defs);
     engine.set_overlay(req.path, source.as_str()).unwrap();
     let valid = engine.execute_semantic(.check_cmd, req).unwrap();
@@ -293,7 +334,12 @@ test selected_derivation_guards {
     engine.set_overlay(req.path, missing.as_str()).unwrap();
     let bad = engine.execute_semantic(.check_cmd, req).unwrap();
     std.panic.assert_eq(bad.exit_code, 1i32);
-    std.panic.assert_eq(bad.diagnostics[0usize].message.as_str(), "derivation strategy requirement is not satisfied");
+    std
+        .panic
+        .assert_eq(
+            bad.diagnostics[0usize].message.as_str(),
+            "derivation strategy requirement is not satisfied",
+        );
 }
 
 test selected_derivation_rejects_wrong_interface_and_invalid_method {
@@ -303,10 +349,14 @@ test selected_derivation_rejects_wrong_interface_and_invalid_method {
     let cases =
         [
             "trait A {} trait B {} derive fn local for B {} struct S {} derive A.use(local) for S;",
-            "trait A { fn val(self) -> bool; } derive fn local for A {} struct S {} derive A.use(local) for S;",
-            "trait A { fn val(self) -> bool; } derive fn local for A { fn val(self) -> u32 { 3u32 } } struct S {} derive A.use(local) for S;",
-            "trait A { fn val() -> bool; } derive fn local for A { fn val() -> bool { true } } struct S {} derive A.use(local) for S; fn bad(x:S) -> bool { x.as(A).val() }",
-            "trait A {} const choose = { __flurry_derivation_default: true } ^choose derive fn x for A {} ^choose derive fn y for A {} struct S {} derive A for S;",
+            "trait A { fn val(self) -> bool; } derive fn local for A {} struct S {} derive "
+            "A.use(local) for S;",
+            "trait A { fn val(self) -> bool; } derive fn local for A { fn val(self) -> u32 { 3u32 } } "
+            "struct S {} derive A.use(local) for S;",
+            "trait A { fn val() -> bool; } derive fn local for A { fn val() -> bool { true } } struct "
+            "S {} derive A.use(local) for S; fn bad(x:S) -> bool { x.as(A).val() }",
+            "trait A {} const choose = { __flurry_derivation_default: true } ^choose derive fn x for "
+            "A {} ^choose derive fn y for A {} struct S {} derive A for S;",
         ];
     for i in 0usize..cases.len() {
         engine.set_overlay(req.path, cases[i].*).unwrap();
@@ -323,26 +373,43 @@ test selected_derivation_checks_shape_at_the_application {
     let path = std.fmt.format("/tmp/luna-derive-shape-{}.fl", std.process.id());
     let req = SemanticRequest { path: path.as_str() }
     var engine = DriverEngine<>.new(SessionOptions.default_options());
-    let defs = "trait A {} derive fn make for A where requires Type.predicates.is_struct(Self) or Type.predicates.is_enum(Self) {} ";
-    let ok = std.fmt.format("{}struct S {{}} enum E {{ red, blue, }} derive A.use(make) for S; derive A.use(make) for E;", defs);
+    let defs =
+        "trait A {} derive fn make for A where requires Type.predicates.is_struct(Self) or "
+        "Type.predicates.is_enum(Self) {} ";
+    let ok =
+        std
+            .fmt
+            .format(
+                "{}struct S {{}} enum E {{ red, blue, }} derive A.use(make) for S; derive A.use(make) "
+                "for E;",
+                defs,
+            );
     engine.set_overlay(req.path, ok.as_str()).unwrap();
     std.panic.assert_eq(engine.execute_semantic(.check_cmd, req).unwrap().exit_code, 0i32);
     let bad = std.fmt.format("{}derive A.use(make) for u64;", defs);
     engine.set_overlay(req.path, bad.as_str()).unwrap();
     let rejected = engine.execute_semantic(.check_cmd, req).unwrap();
     std.panic.assert_eq(rejected.exit_code, 1i32);
-    std.panic.assert_eq(rejected.diagnostics[0usize].message.as_str(), "derivation strategy requirement is not satisfied");
+    std
+        .panic
+        .assert_eq(
+            rejected.diagnostics[0usize].message.as_str(),
+            "derivation strategy requirement is not satisfied",
+        );
 }
 
 test derivation_guards_cannot_use_their_own_conclusions {
     let path = std.fmt.format("/tmp/luna-derive-cycle-{}.fl", std.process.id());
     let req = SemanticRequest { path: path.as_str() }
     var engine = DriverEngine<>.new(SessionOptions.default_options());
-    let direct = "trait A {} struct S {} derive fn x for A where requires Self :- A {} derive A.use(x) for S;";
+    let direct =
+        "trait A {} struct S {} derive fn x for A where requires Self :- A {} derive A.use(x) for S;";
     let cycle =
-        "trait A {} trait B {} struct S {} derive fn x for A where requires Self :- B {} derive fn y for B where requires Self :- A {} derive B.use(y), A.use(x) for S;";
+        "trait A {} trait B {} struct S {} derive fn x for A where requires Self :- B {} derive fn y "
+        "for B where requires Self :- A {} derive B.use(y), A.use(x) for S;";
     let acyclic =
-        "trait A {} trait B {} struct S {} derive fn x for A where requires Self :- B {} derive fn y for B {} derive A.use(x), B.use(y) for S;";
+        "trait A {} trait B {} struct S {} derive fn x for A where requires Self :- B {} derive fn y "
+        "for B {} derive A.use(x), B.use(y) for S;";
     let cases = [direct, cycle, acyclic];
     for i in 0usize..cases.len() {
         engine.set_overlay(req.path, cases[i].*).unwrap();
@@ -363,5 +430,10 @@ test derivation_proofs_relocate_the_enclosing_module {
     engine.set_overlay(req.path, bad.as_str()).unwrap();
     let rejected = engine.execute_semantic(.check_cmd, req).unwrap();
     std.panic.assert_eq(rejected.exit_code, 1i32);
-    std.panic.assert_eq(rejected.diagnostics[0usize].message.as_str(), "derivation strategy requirement is not satisfied");
+    std
+        .panic
+        .assert_eq(
+            rejected.diagnostics[0usize].message.as_str(),
+            "derivation strategy requirement is not satisfied",
+        );
 }

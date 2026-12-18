@@ -40,7 +40,8 @@ where
         }
     }
 
-    spec fn buffer(*self) -> MemoryView = union_view(self.values.buffer(), self.ranges.buffer(), self.heads.buffer());
+    spec fn buffer(*self) -> MemoryView =
+        union_view(self.values.buffer(), self.ranges.buffer(), self.heads.buffer());
 
     fn range(*self, ordinal: u32) -> ?ExtraSlice {
         return ExtraSlice.EMPTY while ordinal == 0u32;

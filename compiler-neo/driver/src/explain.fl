@@ -17,7 +17,8 @@ struct Entry {
 derive Clone, Copy for Entry;
 
 impl AsCell for Entry {
-    spec fn as_cell(self) -> builtin.MemoryView = builtin.union_view(self.code, self.stage, self.title, self.summary);
+    spec fn as_cell(self) -> builtin.MemoryView =
+        builtin.union_view(self.code, self.stage, self.title, self.summary);
 }
 
 static ENTRIES: Array<Entry, 207> =
@@ -26,1178 +27,1518 @@ static ENTRIES: Array<Entry, 207> =
             code: "E1000",
             stage: "lex",
             title: "Lexing stage diagnostic range (E1000..E1999)",
-            summary: "Errors produced while tokenizing Flurry source files before macro expansion and parsing.",
+            summary: "Errors produced while tokenizing Flurry source files before macro expansion and "
+            "parsing.",
         },
+
         Entry {
             code: "E1001",
             stage: "lex",
             title: "Unterminated string literal",
-            summary: "A double-quoted string literal reached end-of-line or end-of-file without a closing `\"`.",
+            summary: "A double-quoted string literal reached end-of-line or end-of-file without a closing "
+            "`\"`.",
         },
+
         Entry {
             code: "E1002",
             stage: "lex",
             title: "Unterminated character literal",
             summary: "A character literal starting with `'` is missing its closing `'`.",
         },
+
         Entry {
             code: "E1003",
             stage: "lex",
             title: "Unterminated block comment",
             summary: "A block comment `/* ...` reached EOF without a matching `*/`.",
         },
+
         Entry {
             code: "E1004",
             stage: "lex",
             title: "Unterminated macro content delimiter",
             summary: "A raw macro block `'{ ... }` reached EOF without its matching closing delimiter.",
         },
+
         Entry {
             code: "E1005",
             stage: "lex",
             title: "Invalid escape sequence in literal",
             summary: "Unrecognized or malformed `\\` escape sequence inside a string or character literal.",
         },
+
         Entry {
             code: "E1006",
             stage: "lex",
             title: "Malformed numeric literal",
-            summary: "An integer or floating-point literal violates Flurry's radix, digit-separator, or exponent rules.",
+            summary: "An integer or floating-point literal violates Flurry's radix, digit-separator, or "
+            "exponent rules.",
         },
+
         Entry {
             code: "E1007",
             stage: "lex",
             title: "Unexpected character in source",
-            summary: "Encountered a character that is not valid in Flurry source code outside literals/comments.",
+            summary: "Encountered a character that is not valid in Flurry source code outside "
+            "literals/comments.",
         },
-        Entry { code: "E1008", stage: "lex", title: "Empty character literal", summary: "`''` contains zero characters." },
+
+        Entry {
+            code: "E1008",
+            stage: "lex",
+            title: "Empty character literal",
+            summary: "`''` contains zero characters.",
+        },
+
         Entry {
             code: "E1009",
             stage: "lex",
             title: "Character literal contains multiple scalars",
             summary: "A `'...'` literal contained more than one Unicode scalar value.",
         },
+
         Entry {
             code: "E1010",
             stage: "lex",
             title: "Invalid separated binary operator postfix",
             summary: "A separated operator carried an invalid or overly long (> 4 char) postfix.",
         },
+
         Entry {
             code: "E2000",
             stage: "parse",
             title: "Parsing stage diagnostic range (E2000..E2099, W2901..W2903)",
             summary: "Syntax and grammar errors emitted while constructing the Flurry AST.",
         },
-        Entry { code: "E2001", stage: "parse", title: "Unexpected token", summary: "The parser expected a different token at this position." },
+
+        Entry {
+            code: "E2001",
+            stage: "parse",
+            title: "Unexpected token",
+            summary: "The parser expected a different token at this position.",
+        },
+
         Entry {
             code: "E2002",
             stage: "parse",
             title: "Invalid syntax construct",
-            summary: "The token sequence does not form a valid Flurry item, statement, pattern, or expression.",
+            summary: "The token sequence does not form a valid Flurry item, statement, pattern, or "
+            "expression.",
         },
+
         Entry {
             code: "E2003",
             stage: "parse",
             title: "Unclosed delimiter",
             summary: "An opening `(`, `[`, or `{` has no matching closing delimiter.",
         },
+
         Entry {
             code: "E2004",
             stage: "parse",
             title: "Missing or wrong separator (`;` vs `,`)",
-            summary: "Statements use `;`, whereas struct fields, enum variants, and parameter lists use `,`.",
+            summary: "Statements use `;`, whereas struct fields, enum variants, and parameter lists use "
+            "`,`.",
         },
+
         Entry {
             code: "E2005",
             stage: "parse",
             title: "Separated binary operator requires surrounding spaces",
-            summary: "Shift and separated operators such as `<<` and `>>` must be separated by whitespace from their operands.",
+            summary: "Shift and separated operators such as `<<` and `>>` must be separated by whitespace "
+            "from their operands.",
         },
+
         Entry {
             code: "E2006",
             stage: "parse",
             title: "Non-Flurry syntax habit (C/Rust/TypeScript syntax)",
-            summary: "Recognized syntax from another language that has a distinct idiomatic form in Flurry.",
+            summary: "Recognized syntax from another language that has a distinct idiomatic form in "
+            "Flurry.",
         },
+
         Entry {
             code: "E2007",
             stage: "parse",
             title: "Ambiguous brace in control-flow or extended call",
-            summary: "A `{` could be parsed either as a struct/extended-call argument or as the block body of `if`/`while`/`for`.",
+            summary: "A `{` could be parsed either as a struct/extended-call argument or as the block "
+            "body of `if`/`while`/`for`.",
         },
+
         Entry {
             code: "E2101",
             stage: "elab",
             title: "Invalid bit-packed struct layout",
-            summary: "A bit-packed struct field layout violated width, alignment, or backing-integer rules.",
+            summary: "A bit-packed struct field layout violated width, alignment, or backing-integer "
+            "rules.",
         },
+
         Entry {
             code: "E2102",
             stage: "elab",
             title: "Recursive type has infinite size",
             summary: "A struct or enum contains itself directly by value without indirection.",
         },
-        Entry { code: "E2103", stage: "elab", title: "Duplicate field in struct", summary: "A struct declared two fields with the same name." },
-        Entry { code: "E2104", stage: "elab", title: "Duplicate variant in enum", summary: "An enum declared two variants with the same name." },
+
+        Entry {
+            code: "E2103",
+            stage: "elab",
+            title: "Duplicate field in struct",
+            summary: "A struct declared two fields with the same name.",
+        },
+
+        Entry {
+            code: "E2104",
+            stage: "elab",
+            title: "Duplicate variant in enum",
+            summary: "An enum declared two variants with the same name.",
+        },
+
         Entry {
             code: "E2105",
             stage: "elab",
             title: "Duplicate symbol or discriminant encoding in enum",
             summary: "Two variants share the same explicit discriminant or `.symbol` encoding.",
         },
+
         Entry {
             code: "E2201",
             stage: "elab",
             title: "Unresolved declaration or pattern target during elaboration",
-            summary: "A referenced field, variant, method, or declaration could not be resolved during elaboration.",
+            summary: "A referenced field, variant, method, or declaration could not be resolved during "
+            "elaboration.",
         },
+
         Entry {
             code: "E2202",
             stage: "elab",
             title: "Type mismatch",
-            summary: "An expression, argument, return value, or error value has a different type than expected.",
+            summary: "An expression, argument, return value, or error value has a different type than "
+            "expected.",
         },
+
         Entry {
             code: "E2210",
             stage: "elab",
             title: "Pointer operations cannot execute at comptime",
-            summary: "Attempted to take an address (`.ref`), dereference (`.*`), or manipulate a raw pointer in comptime.",
+            summary: "Attempted to take an address (`.ref`), dereference (`.*`), or manipulate a raw "
+            "pointer in comptime.",
         },
+
         Entry {
             code: "E2211",
             stage: "elab",
             title: "Cannot take aligned pointer to packed struct field",
-            summary: "Fields of a packed struct may be unaligned, so forming a regular aligned `*T` pointer to them is disallowed.",
+            summary: "Fields of a packed struct may be unaligned, so forming a regular aligned `*T` "
+            "pointer to them is disallowed.",
         },
+
         Entry {
             code: "E2220",
             stage: "elab",
             title: "`.use(...)` requires an error-qualified expression",
             summary: "Called `.use(handler)` on a value whose type is not an error-qualified `!E T`.",
         },
+
         Entry {
             code: "E2221",
             stage: "elab",
             title: "Handler does not implement `HandleError`",
             summary: "The error handler passed to `.use(...)` does not cover the expression's error row.",
         },
+
         Entry {
             code: "E2222",
             stage: "elab",
             title: "`else` arm in `when` must be last",
             summary: "Found additional arms after an `else` fallback arm inside a `when` expression.",
         },
+
         Entry {
             code: "E2223",
             stage: "elab",
             title: "`inline if` / `inline when` condition must be comptime-known",
             summary: "An `inline` branch condition depended on a runtime value.",
         },
+
         Entry {
             code: "E2224",
             stage: "elab",
             title: "`'dst_deref` requires a pointer operand",
             summary: "Applied `'dst_deref` to a non-pointer expression.",
         },
+
         Entry {
             code: "E2225",
             stage: "elab",
             title: "Cannot move non-`Copy` value out of a pointer via `.*`",
-            summary: "Dereferencing `*T` by value would move a non-`Copy` value out of borrowed/pointed memory.",
+            summary: "Dereferencing `*T` by value would move a non-`Copy` value out of borrowed/pointed "
+            "memory.",
         },
+
         Entry {
             code: "E2226",
             stage: "elab",
             title: "`ref` pattern requires a pointer scrutinee",
             summary: "Used a `ref` destructuring pattern on a non-pointer value.",
         },
+
         Entry {
             code: "E2227",
             stage: "elab",
             title: "`ref` pattern cannot move non-`Copy` pointee",
             summary: "Destructuring through a pointer would move a non-`Copy` sub-value.",
         },
-        Entry { code: "E2228", stage: "elab", title: "Async patterns are not supported", summary: "Used an unsupported async pattern form." },
+
+        Entry {
+            code: "E2228",
+            stage: "elab",
+            title: "Async patterns are not supported",
+            summary: "Used an unsupported async pattern form.",
+        },
+
         Entry {
             code: "E2229",
             stage: "elab",
             title: "`'tuple_indexed` / `'tuple_enumerate` require `inline for` or `comptime` `for`",
             summary: "Heterogeneous tuple iteration must be unrolled at compile time.",
         },
+
         Entry {
             code: "E2231",
             stage: "elab",
             title: "`inline if` / `inline when` / `inline for` is redundant in `comptime`",
-            summary: "Inside a `comptime` context, regular `if`, `when`, and `for` already execute at compile time.",
+            summary: "Inside a `comptime` context, regular `if`, `when`, and `for` already execute at "
+            "compile time.",
         },
+
         Entry {
             code: "E2236",
             stage: "elab",
             title: "Cannot partially move non-`Copy` field",
-            summary: "A pattern attempted to move a non-`Copy` field out of a place that cannot be partially moved (e.g. a type with `Drop` or through a pointer).",
+            summary: "A pattern attempted to move a non-`Copy` field out of a place that cannot be "
+            "partially moved (e.g. a type with `Drop` or through a pointer).",
         },
+
         Entry {
             code: "E2237",
             stage: "elab",
             title: "Cannot cast value to `dyn Trait`",
             summary: "The source type does not implement the target trait or the trait is not object-safe.",
         },
+
         Entry {
             code: "E2238",
             stage: "elab",
             title: "Integer literal out of range for target type",
-            summary: "The numeric value does not fit within the minimum/maximum bounds of the target integer type.",
+            summary: "The numeric value does not fit within the minimum/maximum bounds of the target "
+            "integer type.",
         },
+
         Entry {
             code: "E2239",
             stage: "elab",
             title: "Unknown literal suffix",
             summary: "No `LiteralInto<.<suffix>, _>` implementation was found for this literal suffix.",
         },
+
         Entry {
             code: "E2240",
             stage: "elab",
             title: "Effect handler `# { ... }` cannot handle an error-qualified value",
-            summary: "Flurry strictly separates error-result transport (`!E T`) from algebraic effect handlers (`#Eff T`).",
+            summary: "Flurry strictly separates error-result transport (`!E T`) from algebraic effect "
+            "handlers (`#Eff T`).",
         },
+
         Entry {
             code: "E2241",
             stage: "elab",
             title: "Cannot propagate error `!` or optional `?` into enclosing return type",
-            summary: "The enclosing function's return type does not accept the propagated error row or optional `?T`.",
+            summary: "The enclosing function's return type does not accept the propagated error row or "
+            "optional `?T`.",
         },
+
         Entry {
             code: "E2242",
             stage: "elab",
             title: "Error handler `! { ... }` cannot handle an algebraic effect computation",
-            summary: "Applied `! { ... }` to an effect computation instead of an error-qualified `!E T` value.",
+            summary: "Applied `! { ... }` to an effect computation instead of an error-qualified `!E T` "
+            "value.",
         },
+
         Entry {
             code: "E2243",
             stage: "elab",
             title: "Unhandled algebraic effect",
-            summary: "An expression performs an effect not declared in the enclosing function's `#Eff` row or handled by an enclosing `# { ... }`.",
+            summary: "An expression performs an effect not declared in the enclosing function's `#Eff` "
+            "row or handled by an enclosing `# { ... }`.",
         },
+
         Entry {
             code: "E2244",
             stage: "elab",
             title: "`resume` used outside an effect handler arm",
             summary: "`resume` is only valid inside a `# { ... }` algebraic effect handler arm.",
         },
+
         Entry {
             code: "E2245",
             stage: "elab",
             title: "Unused error-qualified result",
             summary: "An error-qualified `!E T` result cannot be silently discarded.",
         },
+
         Entry {
             code: "E2246",
             stage: "elab",
             title: "Async effect operation requires an `async` handler arm",
             summary: "Handled an `async effect` operation without marking the handler arm `async`.",
         },
+
         Entry {
             code: "E2247",
             stage: "elab",
             title: "`async` handler arm used for non-async effect",
             summary: "Marked a handler arm `async` for a synchronous/direct effect operation.",
         },
+
         Entry {
             code: "E2250",
             stage: "elab",
             title: "`'cell` requires a place expression",
             summary: "`'cell` cannot be applied to a temporary rvalue.",
         },
+
         Entry {
             code: "E2251",
             stage: "elab",
             title: "`'refcell` requires a pointer operand",
             summary: "`'refcell` was applied to a non-pointer value.",
         },
+
         Entry {
             code: "E2252",
             stage: "elab",
             title: "`MemoryEffect` values compose with `and`, not `or`",
             summary: "Combined memory-effect footprints using `or` instead of `and`.",
         },
+
         Entry {
             code: "E2253",
             stage: "elab",
             title: "Cannot call `spec` function from runtime code",
-            summary: "Ghost/specification functions are erased before codegen and cannot be invoked at runtime.",
+            summary: "Ghost/specification functions are erased before codegen and cannot be invoked at "
+            "runtime.",
         },
+
         Entry {
             code: "E2254",
             stage: "elab",
             title: "Default argument supplier may diverge",
-            summary: "A function supplying a default parameter value must be proven to terminate (`decreases`).",
+            summary: "A function supplying a default parameter value must be proven to terminate "
+            "(`decreases`).",
         },
+
         Entry {
             code: "E2260",
             stage: "elab",
             title: "Capturing closure cannot coerce to plain `fn(...)`",
             summary: "Plain `fn(...)` function pointers carry no capture environment.",
         },
+
         Entry {
             code: "E2261",
             stage: "elab",
             title: "Cannot assign to immutable `let` binding",
             summary: "Attempted to reassign a binding declared with `let`.",
         },
+
         Entry {
             code: "E2262",
             stage: "elab",
             title: "Calling `unsafe` function pointer outside `unsafe` context",
-            summary: "Invoking an `unsafe fn(...)` requires an `unsafe` function or `unsafe { ... }` block.",
+            summary: "Invoking an `unsafe fn(...)` requires an `unsafe` function or `unsafe { ... }` "
+            "block.",
         },
+
         Entry {
             code: "E2263",
             stage: "elab",
             title: "Pointer cast requires an `unsafe` context",
             summary: "Casting between pointer types via `.as(...)` can violate type/alignment safety.",
         },
-        Entry { code: "E2265", stage: "elab", title: "Expected a trait in `.dyn(...)`", summary: "The target of `.dyn(Target)` is not a trait." },
+
+        Entry {
+            code: "E2265",
+            stage: "elab",
+            title: "Expected a trait in `.dyn(...)`",
+            summary: "The target of `.dyn(Target)` is not a trait.",
+        },
+
         Entry {
             code: "E2266",
             stage: "elab",
             title: "Trait has no method with this name",
             summary: "Called or referenced a method that is not declared on the trait.",
         },
+
         Entry {
             code: "E2267",
             stage: "elab",
             title: "Wrong number of call arguments",
             summary: "Passed too few or too many positional/named arguments to a callable.",
         },
+
         Entry {
             code: "E2268",
             stage: "elab",
             title: "Comptime-only type, value, or closure cannot escape to runtime",
-            summary: "A comptime-only type (such as `Type` or a `const` comptime closure) appeared in a runtime parameter or return position, or a `const` depended on a runtime local.",
+            summary: "A comptime-only type (such as `Type` or a `const` comptime closure) appeared in a "
+            "runtime parameter or return position, or a `const` depended on a runtime local.",
         },
+
         Entry {
             code: "E2269",
             stage: "elab",
             title: "Invalid operand type for operator",
             summary: "Applied an operator (e.g. unary `-` on an unsigned integer) to an incompatible type.",
         },
+
         Entry {
             code: "E2270",
             stage: "elab",
             title: "Invalid struct or union construction",
             summary: "The supplied fields or arguments do not match the struct or union constructor.",
         },
+
         Entry {
             code: "E2271",
             stage: "elab",
             title: "Field is outside its visibility scope",
-            summary: "A public type can have fields that are inaccessible during construction, projection or pattern matching.",
+            summary: "A public type can have fields that are inaccessible during construction, projection "
+            "or pattern matching.",
         },
+
         Entry {
             code: "E2272",
             stage: "elab",
             title: "Union field access requires an unsafe context",
             summary: "The compiler cannot establish which union field has a valid value.",
         },
+
         Entry {
             code: "E2290",
             stage: "elab",
             title: "Expression nesting depth exceeded limit",
             summary: "An expression exceeded the elaborator's maximum nesting depth (512).",
         },
+
         Entry {
             code: "E2291",
             stage: "elab",
             title: "Declaration evaluation recursion depth exceeded",
-            summary: "Recursive type/comptime declaration evaluation exceeded the compiler's active depth limit.",
+            summary: "Recursive type/comptime declaration evaluation exceeded the compiler's active depth "
+            "limit.",
         },
+
         Entry {
             code: "E2301",
             stage: "elab",
             title: "Non-exhaustive pattern match",
             summary: "A `match` / `when` expression does not cover all possible values of the scrutinee.",
         },
+
         Entry {
             code: "E2401",
             stage: "elab",
             title: "Invalid CMTT quote runtime interface",
             summary: "A contextual modal quote (`quote`) referenced an invalid runtime context interface.",
         },
+
         Entry {
             code: "E2402",
             stage: "elab",
             title: "Missing required CMTT splice port binding",
             summary: "A code splice omitted a required context variable declared by the quoted code value.",
         },
+
         Entry {
             code: "E2403",
             stage: "elab",
             title: "Undeclared CMTT splice context binding",
-            summary: "A splice supplied a context binding that is not declared in the quoted code's context.",
+            summary: "A splice supplied a context binding that is not declared in the quoted code's "
+            "context.",
         },
+
         Entry {
             code: "E2404",
             stage: "elab",
             title: "CMTT pattern code output binder mismatch",
             summary: "A quoted pattern's exported binder name did not match the expected splice binder.",
         },
+
         Entry {
             code: "E2405",
             stage: "elab",
             title: "Runtime pattern code spliced inside `comptime`",
             summary: "Attempted to splice a runtime pattern quote inside a comptime-only context.",
         },
+
         Entry {
             code: "E2501",
             stage: "elab",
             title: "Comptime evaluation failed",
             summary: "Evaluating a comptime expression raised a VM error or assertion failure.",
         },
+
         Entry {
             code: "E2502",
             stage: "elab",
             title: "Comptime function call failed",
             summary: "Invoking a `comptime fn` or `pure comptime fn` failed during elaboration.",
         },
+
         Entry {
             code: "E2503",
             stage: "elab",
             title: "Constant evaluation failed",
             summary: "Evaluating a `const` initializer or comptime loop unroll failed.",
         },
+
         Entry {
             code: "E2504",
             stage: "elab",
             title: "Comptime block evaluation failed",
             summary: "A `comptime { ... }` block failed during elaboration.",
         },
+
         Entry {
             code: "E2505",
             stage: "elab",
             title: "`ImplicitPassing` evaluation failed",
             summary: "Synthesizing an implicit argument via `ImplicitPassing<.<param>>.pass` failed.",
         },
+
         Entry {
             code: "E2510",
             stage: "elab",
             title: "Derive/synthesized method failed to lex or parse",
             summary: "Code synthesized by a derive or attribute macro contained invalid tokens.",
         },
+
         Entry {
             code: "E2511",
             stage: "elab",
             title: "Comptime contract or attribute validation failed",
             summary: "A declaration violated a comptime validation hook or structural contract.",
         },
+
         Entry {
             code: "E2601",
             stage: "elab",
             title: "Conflicting or overlapping trait implementation",
             summary: "Two `impl` blocks overlap or violate coherence/orphan rules.",
         },
+
         Entry {
             code: "E2602",
             stage: "elab",
             title: "Associated type missing or mismatched",
             summary: "A trait `impl` omitted a required associated type or supplied an incompatible type.",
         },
+
         Entry {
             code: "E2901",
             stage: "elab",
             title: "Function body elaboration failed",
             summary: "Elaboration of a declaration body terminated with errors.",
         },
+
         Entry {
             code: "E2902",
             stage: "elab",
             title: "Generic/open instance elaboration failed",
             summary: "Elaborating a specialized generic instance failed.",
         },
+
         Entry {
             code: "E3000",
             stage: "macro",
             title: "Macro expansion stage diagnostic range (E3000..E3999)",
             summary: "Errors during template macro, construction macro, and PEG macro expansion.",
         },
+
         Entry {
             code: "E3001",
             stage: "macro",
             title: "Invalid template macro definition",
             summary: "A template macro declaration has a malformed signature or parameter specification.",
         },
+
         Entry {
             code: "E3002",
             stage: "macro",
             title: "Invalid template macro body",
             summary: "A template macro body contains invalid metavariable references or splice syntax.",
         },
+
         Entry {
             code: "E3003",
             stage: "macro",
             title: "Invalid template macro invocation",
             summary: "Arguments passed to a template macro do not match its declared pattern.",
         },
-        Entry { code: "E3004", stage: "macro", title: "Unknown template macro", summary: "Referenced template macro was not found in scope." },
+
+        Entry {
+            code: "E3004",
+            stage: "macro",
+            title: "Unknown template macro",
+            summary: "Referenced template macro was not found in scope.",
+        },
+
         Entry {
             code: "E3005",
             stage: "macro",
             title: "Macro expansion recursion depth exceeded",
             summary: "Nested macro expansion exceeded the maximum depth budget (default 64).",
         },
+
         Entry {
             code: "E3006",
             stage: "macro",
             title: "Macro expansion token or step budget exhausted",
             summary: "Macro expansion produced too many tokens or took too many steps.",
         },
+
         Entry {
             code: "E3007",
             stage: "macro",
             title: "Invalid macro import",
             summary: "A macro import path is malformed or does not refer to a macro definition.",
         },
-        Entry { code: "E3008", stage: "macro", title: "Unknown macro", summary: "No macro with this name is visible in the current scope." },
-        Entry { code: "E3009", stage: "macro", title: "Ambiguous macro name", summary: "Multiple macros in scope match the same unqualified name." },
+
+        Entry {
+            code: "E3008",
+            stage: "macro",
+            title: "Unknown macro",
+            summary: "No macro with this name is visible in the current scope.",
+        },
+
+        Entry {
+            code: "E3009",
+            stage: "macro",
+            title: "Ambiguous macro name",
+            summary: "Multiple macros in scope match the same unqualified name.",
+        },
+
         Entry {
             code: "E3010",
             stage: "macro",
             title: "Macro is not accessible from this module",
             summary: "The target macro is private or restricted to another package/module.",
         },
+
         Entry {
             code: "E3011",
             stage: "macro",
             title: "Mismatched delimiter in macro input or output",
             summary: "Macro tokens contained unbalanced or mismatched `()`, `[]`, or `{}` delimiters.",
         },
+
         Entry {
             code: "E3012",
             stage: "macro",
             title: "Failed to parse AST macro argument",
             summary: "An argument to an AST-input macro did not parse as the expected syntax node kind.",
         },
+
         Entry {
             code: "E3013",
             stage: "macro",
             title: "Invalid PEG macro grammar",
             summary: "A custom PEG macro grammar definition contains an invalid rule or left recursion.",
         },
+
         Entry {
             code: "E3014",
             stage: "macro",
             title: "Macro input did not match PEG grammar",
             summary: "The raw token payload passed to a PEG macro failed to match its grammar.",
         },
+
         Entry {
             code: "E3015",
             stage: "macro",
             title: "Macro handler execution failed",
             summary: "A construction macro handler aborted or raised an error while running.",
         },
+
         Entry {
             code: "E3016",
             stage: "macro",
             title: "Invalid macro expansion output",
             summary: "A macro produced tokens that are invalid in the surrounding syntactic context.",
         },
+
         Entry {
             code: "E3017",
             stage: "macro",
             title: "Cyclic macro dependency",
             summary: "Two or more macro definitions depend on each other during preparation/expansion.",
         },
+
         Entry {
             code: "E3018",
             stage: "macro",
             title: "Unterminated macro input",
             summary: "Macro invocation input reached EOF before its closing delimiter.",
         },
+
         Entry {
             code: "E4000",
             stage: "resolve",
             title: "Name resolution stage diagnostic range (E4000..E4999)",
             summary: "Module, import, visibility, and lexical/path resolution diagnostics.",
         },
+
         Entry {
             code: "E4001",
             stage: "resolve",
             title: "Failed to create module or lexical scope",
             summary: "A module or scope could not be created (for example, duplicate module declaration).",
         },
+
         Entry {
             code: "E4002",
             stage: "resolve",
             title: "Module not found",
             summary: "A module referenced in a `use` or qualified dot-path does not exist.",
         },
+
         Entry {
             code: "E4003",
             stage: "resolve",
             title: "Unexpected AST node during resolution",
             summary: "An AST node appeared in a position where resolution expected a declaration or path.",
         },
+
         Entry {
             code: "E4004",
             stage: "resolve",
             title: "Failed to load or parse module file",
             summary: "A referenced module source file could not be read, lexed, or parsed.",
         },
+
         Entry {
             code: "E4005",
             stage: "resolve",
             title: "Unresolved identifier",
             summary: "Cannot find the referenced name in the current scope chain.",
         },
-        Entry { code: "E4006", stage: "resolve", title: "Cyclic import detected", summary: "Two or more `use` declarations form a re-export cycle." },
+
+        Entry {
+            code: "E4006",
+            stage: "resolve",
+            title: "Cyclic import detected",
+            summary: "Two or more `use` declarations form a re-export cycle.",
+        },
+
         Entry {
             code: "E4007",
             stage: "resolve",
             title: "Duplicate definition in the same scope",
             summary: "Two items or bindings in the same namespace share the same name.",
         },
+
         Entry {
             code: "E4008",
             stage: "resolve",
             title: "Cannot resolve import path segment",
             summary: "A segment inside a `use a.b.c;` import path does not exist in its parent module.",
         },
+
         Entry {
             code: "E4009",
             stage: "resolve",
             title: "Internal name-resolver error",
             summary: "An unexpected internal invariant failed during resolution.",
         },
+
         Entry {
             code: "E4010",
             stage: "resolve",
             title: "Invalid package dependency graph",
-            summary: "Package identities or dependency edges in `package.fl` / workspace manifests are invalid or cyclic.",
+            summary: "Package identities or dependency edges in `package.fl` / workspace manifests are "
+            "invalid or cyclic.",
         },
+
         Entry {
             code: "E4011",
             stage: "resolve",
             title: "Ambiguous name from multiple glob imports",
             summary: "A name is brought into scope by more than one `use ...*;` wildcard import.",
         },
+
         Entry {
             code: "E4012",
             stage: "resolve",
             title: "Item is not accessible due to visibility",
-            summary: "Attempted to access a private or package-internal declaration from outside its permitted scope.",
+            summary: "Attempted to access a private or package-internal declaration from outside its "
+            "permitted scope.",
         },
+
         Entry {
             code: "E4013",
             stage: "resolve",
             title: "Ambiguous import candidate",
             summary: "An import or re-export matches multiple distinct declarations.",
         },
+
         Entry {
             code: "E4014",
             stage: "resolve",
             title: "Path segment is not a module or container",
-            summary: "Tried to traverse `.member` through an item that cannot act as a namespace container.",
+            summary: "Tried to traverse `.member` through an item that cannot act as a namespace "
+            "container.",
         },
+
         Entry {
             code: "E4015",
             stage: "resolve",
             title: "Public wildcard re-export is forbidden",
             summary: "Export names explicitly so incremental compilation can track each dependency.",
         },
+
         Entry {
             code: "E4201",
             stage: "resolve",
             title: "Cyclic analysis dependency",
-            summary: "Follow the reported dependency path and remove the edge that requires its own result.",
+            summary: "Follow the reported dependency path and remove the edge that requires its own "
+            "result.",
         },
+
         Entry {
             code: "E5000",
             stage: "lowering",
             title: "AST-to-HIR lowering diagnostic range (E5000..E5999)",
             summary: "Structural validation errors while lowering resolved AST into per-file HIR.",
         },
+
         Entry {
             code: "E5001",
             stage: "lowering",
             title: "Unsupported AST construct during HIR lowering",
-            summary: "Encountered a syntax construct that is not valid or not supported in this HIR position.",
+            summary: "Encountered a syntax construct that is not valid or not supported in this HIR "
+            "position.",
         },
+
         Entry {
             code: "E5002",
             stage: "lowering",
             title: "Malformed AST structure during lowering",
             summary: "An AST structural invariant failed while building HIR.",
         },
+
         Entry {
             code: "E5003",
             stage: "lowering",
             title: "Unsupported `where` or `requires` clause",
             summary: "A clause in a signature or impl header uses a form that cannot be lowered.",
         },
+
         Entry {
             code: "E5004",
             stage: "lowering",
             title: "Invalid function parameter",
-            summary: "A function or closure parameter has an invalid modifier, pattern, or default specification.",
+            summary: "A function or closure parameter has an invalid modifier, pattern, or default "
+            "specification.",
         },
+
         Entry {
             code: "E5005",
             stage: "lowering",
             title: "Invalid pattern form",
             summary: "A `let`, parameter, or `match`/`when` pattern cannot be lowered to HIR.",
         },
+
         Entry {
             code: "E5006",
             stage: "lowering",
             title: "Item not allowed in this context",
-            summary: "A declaration kind appeared inside a trait, impl, module, or block where it is disallowed.",
+            summary: "A declaration kind appeared inside a trait, impl, module, or block where it is "
+            "disallowed.",
         },
+
         Entry {
             code: "E5007",
             stage: "lowering",
             title: "Invalid enum variant",
             summary: "An enum or error-enum variant has a malformed payload or discriminant.",
         },
+
         Entry {
             code: "E5008",
             stage: "lowering",
             title: "Invalid struct field",
-            summary: "A struct field declaration is missing a valid name, type, or bit-width specification.",
+            summary: "A struct field declaration is missing a valid name, type, or bit-width "
+            "specification.",
         },
+
         Entry {
             code: "E5009",
             stage: "lowering",
             title: "Missing identifier",
             summary: "Expected an identifier name for a declaration, field, label, or binding.",
         },
+
         Entry {
             code: "E5010",
             stage: "lowering",
             title: "Invalid type expression",
             summary: "A type annotation contains an expression form that cannot be lowered as a type.",
         },
+
         Entry {
             code: "E5011",
             stage: "lowering",
             title: "Duplicate parameter or pattern binding",
             summary: "The same binding name appears more than once in a parameter list or single pattern.",
         },
+
         Entry {
             code: "E5100",
             stage: "elab",
             title: "Expression elaboration failed",
-            summary: "Check the expected type, the names in scope and the required evidence for this expression.",
+            summary: "Check the expected type, the names in scope and the required evidence for this "
+            "expression.",
         },
+
         Entry {
             code: "E5101",
             stage: "elab",
             title: "Type mismatch",
-            summary: "Make the expression and expected type agree, including runtime origins and error and effect rows.",
+            summary: "Make the expression and expected type agree, including runtime origins and error "
+            "and effect rows.",
         },
+
         Entry {
             code: "E5102",
             stage: "elab",
             title: "Invalid call",
-            summary: "Check the argument types, the implicit and named clauses, and the callable signature.",
+            summary: "Check the argument types, the implicit and named clauses, and the callable "
+            "signature.",
         },
+
         Entry {
             code: "E5103",
             stage: "elab",
             title: "Pattern mismatch",
             summary: "Use a pattern and projection protocol supported by the scrutinee type.",
         },
+
         Entry {
             code: "E5104",
             stage: "elab",
             title: "Non-exhaustive match",
             summary: "Add cases for uncovered values. A guarded arm may reject its input.",
         },
+
         Entry {
             code: "E5105",
             stage: "elab",
             title: "Invalid control flow",
             summary: "Check the scope and result type of the enclosing function, loop, or handler.",
         },
+
         Entry {
             code: "E5200",
             stage: "elab",
             title: "Invalid declaration signature",
             summary: "Check unresolved names, generic parameter scope and the declared type of this item.",
         },
+
         Entry {
             code: "E5201",
             stage: "elab",
             title: "Invalid implementation head or constraint",
-            summary: "Resolve the target and trait arguments and check whether the trait requires an unsafe implementation.",
+            summary: "Resolve the target and trait arguments and check whether the trait requires an "
+            "unsafe implementation.",
         },
+
         Entry {
             code: "E5202",
             stage: "elab",
             title: "Cannot index this implementation",
-            summary: "Check that the subject has a legal implementation head and all mandatory parameters can be determined.",
+            summary: "Check that the subject has a legal implementation head and all mandatory parameters "
+            "can be determined.",
         },
+
         Entry {
             code: "E5210",
             stage: "elab",
             title: "Cannot freeze function body",
-            summary: "Resolve the outstanding inference and runtime dependency obligations before publishing the body.",
+            summary: "Resolve the outstanding inference and runtime dependency obligations before "
+            "publishing the body.",
         },
+
         Entry {
             code: "E5211",
             stage: "elab",
             title: "Publication conflict",
             summary: "Check for conflicting synthesized declarations or previously published bodies.",
         },
+
         Entry {
             code: "E5212",
             stage: "elab",
             title: "Missing destruction evidence",
             summary: "Review the owned fields and the available Drop implementations.",
         },
+
         Entry {
             code: "E5220",
             stage: "elab",
             title: "Host observation failed",
             summary: "Inspect the requested compile-time input and the host observation policy.",
         },
-        Entry { code: "E5222", stage: "elab", title: "Compile-time error", summary: "Inspect the user diagnostic at the compile-time call site." },
+
+        Entry {
+            code: "E5222",
+            stage: "elab",
+            title: "Compile-time error",
+            summary: "Inspect the user diagnostic at the compile-time call site.",
+        },
+
         Entry {
             code: "E5223",
             stage: "elab",
             title: "Compile-time evaluation failed",
             summary: "Inspect the operation, its input values and the evaluation budget.",
         },
-        Entry { code: "E5231", stage: "elab", title: "Missing entry point", summary: "Select a declared entry in the primary package." },
+
+        Entry {
+            code: "E5231",
+            stage: "elab",
+            title: "Missing entry point",
+            summary: "Select a declared entry in the primary package.",
+        },
+
         Entry {
             code: "E6000",
             stage: "elab",
             title: "Elaboration & type-checking diagnostic range (E6000..E6999, FCU E2101..E2602)",
-            summary: "Type checking, comptime evaluation, error/effect row checking, trait resolution, and pattern elaboration.",
+            summary: "Type checking, comptime evaluation, error/effect row checking, trait resolution, "
+            "and pattern elaboration.",
         },
+
         Entry {
             code: "E6001",
             stage: "elab",
             title: "Type mismatch / normal-form head identity",
-            summary: "Expected and actual types do not unify, or a normal-form head type was assumed equal to its body.",
+            summary: "Expected and actual types do not unify, or a normal-form head type was assumed "
+            "equal to its body.",
         },
+
         Entry {
             code: "E6002",
             stage: "elab",
             title: "Error-qualified (`!E T`) and optional (`?T`) type rules",
-            summary: "Flurry has NO `Option` or `Result` enums; use native `?T` optionals and `!E T` error rows.",
+            summary: "Flurry has NO `Option` or `Result` enums; use native `?T` optionals and `!E T` "
+            "error rows.",
         },
+
         Entry {
             code: "E6003",
             stage: "elab",
             title: "Comptime value-reference semantics (no comptime pointers)",
             summary: "Comptime code cannot construct or dereference pointers (`*T`, `.ref`, `.*`).",
         },
+
         Entry {
             code: "E6004",
             stage: "elab",
             title: "Runtime-dependent allocator identity mismatch",
-            summary: "Containers parameterized by a runtime-dependent allocator (`quote .allocator`) have distinct types per allocator identity.",
+            summary: "Containers parameterized by a runtime-dependent allocator (`quote .allocator`) have "
+            "distinct types per allocator identity.",
         },
+
         Entry {
             code: "E6005",
             stage: "elab",
             title: "Two-phase comptime/runtime trait protocol error",
-            summary: "A trait implementation violated Flurry's two-phase (`^attrs.comptime_phase` + `comptime impl`) or `pure comptime trait` rules.",
+            summary: "A trait implementation violated Flurry's two-phase (`^attrs.comptime_phase` + "
+            "`comptime impl`) or `pure comptime trait` rules.",
         },
+
         Entry {
             code: "E6006",
             stage: "elab",
             title: "Algebraic effect row mismatch",
-            summary: "A call requires an algebraic effect that is neither handled by `# { ... }` nor declared in the enclosing function's `#Eff` row.",
+            summary: "A call requires an algebraic effect that is neither handled by `# { ... }` nor "
+            "declared in the enclosing function's `#Eff` row.",
         },
+
         Entry {
             code: "E6007",
             stage: "elab",
             title: "Implicit parameter or clause resolution failure",
             summary: "Could not synthesize a required `where` / `requires` / `ImplicitPassing` argument.",
         },
+
         Entry {
             code: "E6008",
             stage: "elab",
             title: "Comptime expression did not reduce to a concrete value or type",
-            summary: "A comptime type or constant still contained unresolved holes or deferred calls at a boundary requiring a concrete term.",
+            summary: "A comptime type or constant still contained unresolved holes or deferred calls at a "
+            "boundary requiring a concrete term.",
         },
+
         Entry {
             code: "E7000",
             stage: "verify",
             title: "Verification & resource-checking diagnostic range (E7000..E7999)",
-            summary: "Two-graph memory effects & reachability (E73xx), affine `Once` move/borrow/cleanup checking (E74xx), and purity/safety/predicate verification (E75xx).",
+            summary: "Two-graph memory effects & reachability (E73xx), affine `Once` move/borrow/cleanup "
+            "checking (E74xx), and purity/safety/predicate verification (E75xx).",
         },
+
         Entry {
             code: "E7301",
             stage: "verify",
             title: "Memory effect footprint exceeded declared contract",
-            summary: "A function read, wrote, moved, or killed memory outside its declared memory-effect footprint.",
+            summary: "A function read, wrote, moved, or killed memory outside its declared memory-effect "
+            "footprint.",
         },
+
         Entry {
             code: "E7302",
             stage: "verify",
             title: "Use after memory kill / deallocation",
             summary: "Accessed a pointer or place after the backing memory was killed or freed.",
         },
+
         Entry {
             code: "E7303",
             stage: "verify",
             title: "Pointer invalidated by layout/tag change",
-            summary: "A pointer into an enum variant or reallocating container was used after its backing layout changed.",
+            summary: "A pointer into an enum variant or reallocating container was used after its backing "
+            "layout changed.",
         },
+
         Entry {
             code: "E7304",
             stage: "verify",
             title: "Undeclared return reachability",
-            summary: "Returned a pointer or value reaching memory not declared in the return reachability contract.",
+            summary: "Returned a pointer or value reaching memory not declared in the return reachability "
+            "contract.",
         },
+
         Entry {
             code: "E7305",
             stage: "verify",
             title: "Local reachability violation",
             summary: "A pointer stored into an output or escaping location could reach a stack local.",
         },
+
         Entry {
             code: "E7306",
             stage: "verify",
             title: "Address of stack local escapes function",
-            summary: "Returned or stored a pointer (`.ref`) to a local variable that is destroyed when the function returns.",
+            summary: "Returned or stored a pointer (`.ref`) to a local variable that is destroyed when "
+            "the function returns.",
         },
+
         Entry {
             code: "E7307",
             stage: "verify",
             title: "Pointer separation requirement unproven",
-            summary: "Could not prove two pointers are disjoint (`separated`) as required by a callee or mutation.",
+            summary: "Could not prove two pointers are disjoint (`separated`) as required by a callee or "
+            "mutation.",
         },
+
         Entry {
             code: "E7308",
             stage: "verify",
             title: "Trait method memory-effect or reachability contract violated",
-            summary: "A trait `impl` method has a wider memory-effect footprint or reachability than declared on the trait.",
+            summary: "A trait `impl` method has a wider memory-effect footprint or reachability than "
+            "declared on the trait.",
         },
+
         Entry {
             code: "E7309",
             stage: "verify",
             title: "Memory-effect verification analysis budget exceeded",
             summary: "Fixed-point analysis for this function exceeded its iteration or graph size budget.",
         },
+
         Entry {
             code: "E7401",
             stage: "verify",
             title: "Use of moved value (`Once` affine resource)",
             summary: "Used a non-`Copy` value after ownership was already moved elsewhere.",
         },
+
         Entry {
             code: "E7402",
             stage: "verify",
             title: "Value moved more than once",
             summary: "A non-`Copy` binding was moved twice along the same execution path.",
         },
+
         Entry {
             code: "E7403",
             stage: "verify",
             title: "Cannot move value while borrowed",
             summary: "Attempted to move a local variable while a live pointer (`.ref`) still borrows it.",
         },
+
         Entry {
             code: "E7404",
             stage: "verify",
             title: "Use of possibly uninitialized binding",
             summary: "Read a binding on a control-flow path where it has not yet been initialized.",
         },
+
         Entry {
             code: "E7405",
             stage: "verify",
             title: "Conflicting mutable borrow",
             summary: "Attempted to create or use overlapping mutable accesses to the same place.",
         },
+
         Entry {
             code: "E7406",
             stage: "verify",
             title: "Value moved inside loop would be reused on next iteration",
-            summary: "A non-`Copy` variable declared outside a loop is moved inside the loop body without being re-initialized.",
+            summary: "A non-`Copy` variable declared outside a loop is moved inside the loop body without "
+            "being re-initialized.",
         },
+
         Entry {
             code: "E7407",
             stage: "verify",
             title: "Resource value missing cleanup / `Drop`",
-            summary: "A non-droppable resource went out of scope without being explicitly consumed or cleaned up.",
+            summary: "A non-droppable resource went out of scope without being explicitly consumed or "
+            "cleaned up.",
         },
+
         Entry {
             code: "E7408",
             stage: "verify",
             title: "Use of aggregate after partial field move",
             summary: "Used a struct or tuple as a whole after one of its non-`Copy` fields was moved out.",
         },
+
         Entry {
             code: "E7409",
             stage: "verify",
             title: "Linear resource was not consumed",
             summary: "A linear (must-use-exactly-once) value reached scope exit without being consumed.",
         },
+
         Entry {
             code: "E7501",
             stage: "verify",
             title: "Impure operation in `pure` function",
-            summary: "A `pure` function mutated external state, performed I/O, or called a non-pure function.",
+            summary: "A `pure` function mutated external state, performed I/O, or called a non-pure "
+            "function.",
         },
+
         Entry {
             code: "E7502",
             stage: "verify",
             title: "Unsafe operation in safe context",
-            summary: "Performed a raw-pointer or unsafe intrinsic operation outside an `unsafe` block or function.",
+            summary: "Performed a raw-pointer or unsafe intrinsic operation outside an `unsafe` block or "
+            "function.",
         },
+
         Entry {
             code: "E7503",
             stage: "verify",
             title: "Potential division or remainder by zero",
             summary: "Could not statically prove the divisor is non-zero.",
         },
+
         Entry {
             code: "E7504",
             stage: "verify",
             title: "Unproven verification predicate or precondition",
-            summary: "A `requires`, `ensures`, or assertion predicate could not be discharged by the verifier.",
+            summary: "A `requires`, `ensures`, or assertion predicate could not be discharged by the "
+            "verifier.",
         },
+
         Entry {
             code: "E7505",
             stage: "verify",
             title: "Text/region provenance escape",
             summary: "A slice or handle tied to a scoped text/arena region escaped its owning region.",
         },
+
         Entry {
             code: "E7601",
             stage: "backend",
             title: "Native lowering failed",
-            summary: "Inspect the reported instance, its runtime environment and the failing compiler stage.",
+            summary: "Inspect the reported instance, its runtime environment and the failing compiler "
+            "stage.",
         },
+
         Entry {
             code: "E8000",
             stage: "backend",
             title: "IIR verification & codegen diagnostic range (E8000..E8999)",
-            summary: "IIR completion invariants (E8100..E8112), monomorphization/IIR lowering (E8200), and LLVM backend errors.",
+            summary: "IIR completion invariants (E8100..E8112), monomorphization/IIR lowering (E8200), "
+            "and LLVM backend errors.",
         },
+
         Entry {
             code: "E8100",
             stage: "backend",
             title: "IIR columnar integrity or malformed instruction",
-            summary: "An IIR unit's instruction arrays had mismatched lengths or an invalid opcode payload.",
+            summary: "An IIR unit's instruction arrays had mismatched lengths or an invalid opcode "
+            "payload.",
         },
+
         Entry {
             code: "E8101",
             stage: "backend",
             title: "Unresolved inference hole survived into concrete IIR",
-            summary: "An inference variable (`TermData::Hole`) was not solved before monomorphization/IIR lowering.",
+            summary: "An inference variable (`TermData::Hole`) was not solved before monomorphization/IIR "
+            "lowering.",
         },
+
         Entry {
             code: "E8102",
             stage: "backend",
             title: "Free de Bruijn binder escaped into concrete IIR",
             summary: "An unbound type/value variable escaped its enclosing binder into codegen.",
         },
+
         Entry {
             code: "E8103",
             stage: "backend",
             title: "Unsubstituted generic rigid parameter in concrete IIR",
             summary: "A generic parameter was not instantiated with a concrete argument before codegen.",
         },
+
         Entry {
             code: "E8104",
             stage: "backend",
             title: "Pending comptime computation survived into IIR",
-            summary: "A comptime call, deferred error result, or associated type did not reduce before IIR completion.",
+            summary: "A comptime call, deferred error result, or associated type did not reduce before "
+            "IIR completion.",
         },
+
         Entry {
             code: "E8105",
             stage: "backend",
             title: "Dangling runtime-dependent environment atom in IIR",
-            summary: "A `RuntimeEnvId` (e.g. a runtime-dependent allocator parameter) referenced an identity not delivered by `env_params`, locals, or globals.",
+            summary: "A `RuntimeEnvId` (e.g. a runtime-dependent allocator parameter) referenced an "
+            "identity not delivered by `env_params`, locals, or globals.",
         },
+
         Entry {
             code: "E8106",
             stage: "backend",
             title: "Out-of-bounds local index in IIR",
             summary: "An IIR instruction referenced a `LocalIdx` beyond `unit.locals`.",
         },
+
         Entry {
             code: "E8107",
             stage: "backend",
             title: "Out-of-bounds instruction reference in IIR",
             summary: "An IIR operand referenced a non-existent instruction ID.",
         },
+
         Entry {
             code: "E8108",
             stage: "backend",
             title: "Invalid `break` / `continue` loop target in IIR",
             summary: "A `Break` or `Continue` targeted a label that is not an active enclosing `Loop`.",
         },
+
         Entry {
             code: "E8109",
             stage: "backend",
             title: "Out-of-bounds IIR auxiliary table index",
-            summary: "An IIR instruction referenced an invalid callee, vtable, drop-glue, match-plan, or pattern index.",
+            summary: "An IIR instruction referenced an invalid callee, vtable, drop-glue, match-plan, or "
+            "pattern index.",
         },
+
         Entry {
             code: "E8110",
             stage: "backend",
             title: "Error-result and algebraic-effect ABIs cross-contaminated in IIR",
-            summary: "An `ErrorWrap`/`ErrorElim` touched an effect computation, or an effect op touched an `ErrorResult`.",
+            summary: "An `ErrorWrap`/`ErrorElim` touched an effect computation, or an effect op touched "
+            "an `ErrorResult`.",
         },
+
         Entry {
             code: "E8111",
             stage: "backend",
             title: "Unverified safety or intrinsic obligation reached codegen",
-            summary: "A raw-pointer or unsafe intrinsic reached IIR verification without passing safety verification.",
+            summary: "A raw-pointer or unsafe intrinsic reached IIR verification without passing safety "
+            "verification.",
         },
+
         Entry {
             code: "E8112",
             stage: "backend",
             title: "Unverified algebraic effect obligation in IIR",
-            summary: "A non-direct capturing/async effect or stray `resume` was not certified by the function's verification summary.",
+            summary: "A non-direct capturing/async effect or stray `resume` was not certified by the "
+            "function's verification summary.",
         },
+
         Entry {
             code: "E8200",
             stage: "backend",
             title: "Monomorphization / IIR lowering error",
             summary: "Failed to lower an elaborated function or drop glue into concrete IIR.",
         },
+
         Entry {
             code: "E9000",
             stage: "general",
             title: "General & dependency-graph diagnostic range (E9000..E9999)",
             summary: "Cross-stage compiler graph diagnostics such as cyclic declaration dependencies.",
         },
+
         Entry {
             code: "E9001",
             stage: "general",
             title: "Cyclic declaration dependency in FCU",
-            summary: "Two or more declarations depend on each other's signatures, `const` values, or types in a cycle.",
+            summary: "Two or more declarations depend on each other's signatures, `const` values, or "
+            "types in a cycle.",
         },
+
         Entry {
             code: "W2302",
             stage: "elab",
             title: "Unreachable match arm",
             summary: "A match arm is completely subsumed by earlier arms and can never execute.",
         },
+
         Entry {
             code: "W2901",
             stage: "parse",
             title: "Unnecessary parentheses",
             summary: "Redundant parentheses around a condition, return expression, or subexpression.",
         },
+
         Entry {
             code: "W2902",
             stage: "parse",
             title: "Suspicious pointer dereference assignment",
-            summary: "Assignment through a dereferenced pointer expression has an idiomatic or clearer form.",
+            summary: "Assignment through a dereferenced pointer expression has an idiomatic or clearer "
+            "form.",
         },
+
         Entry {
             code: "W2903",
             stage: "parse",
             title: "Potential brace ambiguity",
             summary: "A `{` near a call or constructor may be confusing to read alongside block syntax.",
         },
+
         Entry {
             code: "W5221",
             stage: "elab",
@@ -1231,38 +1572,50 @@ fn render(req: SemanticRequest, format: OutputFormat) -> !DriverErr String<> {
         if format == .json {
             out.push_str("[");
         }
+
         var shown = 0usize;
         for i in 0usize..ENTRIES.len().as(usize) {
             let e = ENTRIES[i].*;
             continue while not req.filter.is_empty() and req.filter != e.stage;
             break while shown == req.limit;
+
             if shown != 0usize {
                 out.push_str(if format == .json { "," } else { "\n" });
             }
+
             show(out.ref, e, format);
             shown += 1usize;
         }
+
         if format == .json {
             out.push_str("]");
         }
     } else {
         let text = req.entry;
         let prefix = if text.starts_with("w") or text.starts_with("W") { "W" } else { "E" }
-        let start = if text.starts_with("e") or text.starts_with("E") or prefix == "W" { 1u64 } else { 0u64 }
+        let start = if text.starts_with("e") or text.starts_with("E") or prefix == "W" {
+            1u64
+        } else {
+            0u64
+        }
+
         let digits = text.slice(start, text.byte_length()).ok_or(DriverErr.InvalidRequest)!;
         let code = std.fmt.format("{}{}", prefix, digits);
         var found: ?Entry = null;
         var overview: ?Entry = null;
+
         for i in 0usize..ENTRIES.len().as(usize) {
             let e = ENTRIES[i].*;
             if e.code == code.as_str() or (text == e.stage and e.code.ends_with("000")) {
                 found = e;
                 break;
             }
+
             if e.code.ends_with("000") and e.code.slice(1u64, 2u64) == digits.slice(0u64, 1u64) {
                 overview = e;
             }
         }
+
         if found is e? do {
             show(out.ref, e, format);
         } else {
@@ -1270,14 +1623,23 @@ fn render(req: SemanticRequest, format: OutputFormat) -> !DriverErr String<> {
             let number = u32.from_str(digits)! {
                 _ => return error DriverErr.InvalidRequest,
             }
-            return error DriverErr.InvalidRequest while digits.len() != 4usize or number < 1000u32 or number > 9999u32;
+
+            return error DriverErr.InvalidRequest while digits.len() != 4usize
+                or number < 1000u32
+                or number > 9999u32;
             show(
                 out.ref,
-                Entry { code: code.as_str(), stage: stage.stage, title: "Stage overview (no individual entry)", summary: stage.summary },
+                Entry {
+                    code: code.as_str(),
+                    stage: stage.stage,
+                    title: "Stage overview (no individual entry)",
+                    summary: stage.summary,
+                },
                 format,
             );
         }
     }
+
     out.push_str("\n");
     out
 }
@@ -1287,5 +1649,10 @@ test code_lookup_distinguishes_a_stage_overview {
     std.panic.assert(exact.as_str().contains("E6001"));
     let family = render(SemanticRequest { path: "", entry: "E9999" }, .text).unwrap();
     std.panic.assert(family.as_str().contains("Stage overview"));
-    std.panic.assert(render(SemanticRequest { path: "", entry: "E-1" }, .text) matches error DriverErr.InvalidRequest);
+    std
+        .panic
+        .assert(
+            render(SemanticRequest { path: "", entry: "E-1" }, .text)
+                matches error DriverErr.InvalidRequest,
+        );
 }

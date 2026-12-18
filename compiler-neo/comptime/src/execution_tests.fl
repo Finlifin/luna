@@ -1,4 +1,12 @@
-use engine.{ComptimeErr, VmBudget, compile_body_to_bc, comptime_host_observe, comptime_side_effect, eval_bytecode, eval_tier0}
+use engine.{
+    ComptimeErr,
+    VmBudget,
+    compile_body_to_bc,
+    comptime_host_observe,
+    comptime_side_effect,
+    eval_bytecode,
+    eval_tier0,
+}
 use luna_base.{DeclId, SymId}
 use luna_body_ir.{BodyIr, BodyIrBuilder, BodyOperand, ExprId, LocalMeta, RawOp, pack2}
 use luna_pool.{SemanticPool, TermId, TypeRef}
@@ -20,6 +28,7 @@ fn eval(pool: *SemanticPool<>, body: *BodyIr<>, bc: bool, budget: VmBudget) -> !
 }
 
 fn builder() -> BodyIrBuilder<> = BodyIrBuilder<>.new(DeclId.new(3u32).unwrap());
+
 fn ty(t: TermId) -> TypeRef = TypeRef.pure_core(t);
 
 fn binary(op: RawOp, x: u64, y: u64) -> BodyIr<> {
@@ -40,8 +49,16 @@ test scalar_equivalence {
     for i in 0usize..2usize {
         let result = eval(pool.ref, sum.ref, i == 1usize, budget).unwrap();
         std.panic.assert_eq(pool.data_of(result), 42u32);
-        std.panic.assert(eval(pool.ref, quotient.ref, i == 1usize, budget) matches error ComptimeErr.DivideByZero);
-        std.panic.assert(eval(pool.ref, overflow.ref, i == 1usize, budget) matches error ComptimeErr.IntegerOverflow);
+        std
+            .panic
+            .assert(
+                eval(pool.ref, quotient.ref, i == 1usize, budget) matches error ComptimeErr.DivideByZero,
+            );
+        std
+            .panic
+            .assert(
+                eval(pool.ref, overflow.ref, i == 1usize, budget) matches error ComptimeErr.IntegerOverflow,
+            );
     }
 }
 
@@ -61,7 +78,20 @@ fn counter(limit: u64) -> BodyIr<> {
     var b = builder();
     let t = ty(TermId.TY_U32);
     let void = ty(TermId.TY_UNIT);
-    let x = b.push_local(LocalMeta { name: SymId.EMPTY, ty: t, is_mutable: true, is_comptime: true, is_param: false, is_env_param: false }).unwrap();
+    let x =
+        b
+            .push_local(
+                LocalMeta {
+                    name: SymId.EMPTY,
+                    ty: t,
+                    is_mutable: true,
+                    is_comptime: true,
+                    is_param: false,
+                    is_env_param: false,
+                },
+            )
+            .unwrap();
+
     let zero = b.push_expr(RawOp.LIT_U64, 0u64, t);
     let one = b.push_expr(RawOp.LIT_U64, 1u64, t);
     let stop = b.push_expr(RawOp.LIT_U64, limit, t);
@@ -70,6 +100,7 @@ fn counter(limit: u64) -> BodyIr<> {
     let cond = b.binary(RawOp.INT_LT, v, stop, ty(TermId.TY_BOOL)).unwrap();
     let next = b.binary(RawOp.INT_ADD, v, one, t).unwrap();
     let inc = b.push_expr(RawOp.ASSIGN_LOCAL, pack2(x.raw_u32(), next.raw_u32()), void);
+
     let done = b.push_expr(RawOp.BREAK, pack2(0u32, v.raw_u32() + 1u32), t);
     let arms = [BodyOperand.expr(inc), BodyOperand.expr(done)];
     let branch = b.packet_expr(RawOp.IF, .expr(cond), arms.as_slice(), void).unwrap();
@@ -97,7 +128,19 @@ test loop_no_pool_pollution {
 test recursive_call_respects_depth {
     var b = builder();
     let t = ty(TermId.TY_U32);
-    let x = b.push_local(LocalMeta { name: SymId.EMPTY, ty: t, is_mutable: false, is_comptime: true, is_param: true, is_env_param: false }).unwrap();
+    let x =
+        b
+            .push_local(
+                LocalMeta {
+                    name: SymId.EMPTY,
+                    ty: t,
+                    is_mutable: false,
+                    is_comptime: true,
+                    is_param: true,
+                    is_env_param: false,
+                },
+            )
+            .unwrap();
     let n = b.local_read(x).unwrap();
     let one = b.push_expr(RawOp.LIT_U64, 1u64, t);
     let base = b.binary(RawOp.INT_LE, n, one, ty(TermId.TY_BOOL)).unwrap();
@@ -144,7 +187,9 @@ test bytecode_owns_the_contract_and_literal_data {
         c.ensures_exprs = b.push_exprs(ends.as_slice()).unwrap();
         b.set_contracts(c).unwrap();
         let body = b.finish(root).unwrap();
-        std.panic.assert(eval(pool.ref, body.ref, false, budget) matches error ComptimeErr.ContractViolation);
+        std
+            .panic
+            .assert(eval(pool.ref, body.ref, false, budget) matches error ComptimeErr.ContractViolation);
         compile_body_to_bc(body.ref).unwrap()
     }
     let args = Vec<TermId>.new();
@@ -153,14 +198,24 @@ test bytecode_owns_the_contract_and_literal_data {
     std.panic.assert(result matches error ComptimeErr.ContractViolation);
 }
 
-fn run_tier0(pool: *SemanticPool<>, body: *BodyIr<>, input: Slice<TermId>, budget: *VmBudget) -> !ComptimeErr TermId {
+fn run_tier0(
+    pool: *SemanticPool<>,
+    body: *BodyIr<>,
+    input: Slice<TermId>,
+    budget: *VmBudget,
+) -> !ComptimeErr TermId {
     eval_tier0(pool, body, input, budget)# {
         comptime_host_observe(_req, _k) => error ComptimeErr.HostFailed,
         comptime_side_effect(_op) => error ComptimeErr.HostFailed,
     }
 }
 
-fn run_bytecode(pool: *SemanticPool<>, body: *engine.ComptimeBc<>, input: Slice<TermId>, budget: *VmBudget) -> !ComptimeErr TermId {
+fn run_bytecode(
+    pool: *SemanticPool<>,
+    body: *engine.ComptimeBc<>,
+    input: Slice<TermId>,
+    budget: *VmBudget,
+) -> !ComptimeErr TermId {
     eval_bytecode(pool, body, input, budget)# {
         comptime_host_observe(_req, _k) => error ComptimeErr.HostFailed,
         comptime_side_effect(_op) => error ComptimeErr.HostFailed,
@@ -172,7 +227,18 @@ test compact_plan_checks_guards_and_binds_projected_fields {
     let t = ty(TermId.TY_U32);
     let flag = ty(TermId.TY_BOOL);
     let local =
-        b.push_local(LocalMeta { name: SymId.EMPTY, ty: t, is_mutable: false, is_comptime: true, is_param: false, is_env_param: false }).unwrap();
+        b
+            .push_local(
+                LocalMeta {
+                    name: SymId.EMPTY,
+                    ty: t,
+                    is_mutable: false,
+                    is_comptime: true,
+                    is_param: false,
+                    is_env_param: false,
+                },
+            )
+            .unwrap();
     let owner = DeclId.new(7u32).unwrap();
     let num = b.push_expr(RawOp.LIT_U64, 37u64, t);
     let args = [BodyOperand.word(1u32), BodyOperand.word(1u32), BodyOperand.expr(num)];
@@ -205,7 +271,14 @@ test both_tiers_mutate_closure_environment {
     let t = ty(TermId.TY_U32);
     let unit = ty(TermId.TY_UNIT);
     let fn_type = ty(TermId.TY_ANY);
-    var meta = LocalMeta { name: SymId.EMPTY, ty: t, is_mutable: true, is_comptime: true, is_param: false, is_env_param: false }
+    var meta = LocalMeta {
+        name: SymId.EMPTY,
+        ty: t,
+        is_mutable: true,
+        is_comptime: true,
+        is_param: false,
+        is_env_param: false,
+    }
     let outer = b.push_local(meta).unwrap();
     let arg = b.push_local(meta).unwrap();
     meta.ty = fn_type;
@@ -244,7 +317,14 @@ fn observe_method(method: *BodyIr<>, req: engine.HostObserveReq) -> engine.HostO
 test host_resume_preserves_effect_order_and_self_mutation {
     let t = ty(TermId.TY_U32);
     let unit = ty(TermId.TY_UNIT);
-    let mut_local = LocalMeta { name: SymId.EMPTY, ty: t, is_mutable: true, is_comptime: true, is_param: false, is_env_param: false }
+    let mut_local = LocalMeta {
+        name: SymId.EMPTY,
+        ty: t,
+        is_mutable: true,
+        is_comptime: true,
+        is_param: false,
+        is_env_param: false,
+    }
     let method = do {
         var b = BodyIrBuilder<>.new(DeclId.new(5u32).unwrap());
         var meta = mut_local;
@@ -330,7 +410,9 @@ test precise_numerics_across_both_tiers {
         std.panic.assert_eq(pool.tag_of(big), luna_pool.RawTermTag.VAL_INT_BIG);
         std.panic.assert_eq(pool.extra_word(big, 0usize).unwrap(), 6u32);
         std.panic.assert_eq(pool.extra_word(big, 6usize).unwrap(), 0x20000000u32);
-        std.panic.assert(eval(pool.ref, fixed.ref, compiled, budget) matches error ComptimeErr.IntegerOverflow);
+        std
+            .panic
+            .assert(eval(pool.ref, fixed.ref, compiled, budget) matches error ComptimeErr.IntegerOverflow);
         let truncated = eval(pool.ref, bits.ref, compiled, budget).unwrap();
         std.panic.assert_eq(pool.tag_of(truncated), luna_pool.RawTermTag.VAL_BITVEC);
         std.panic.assert_eq(pool.extra_word(truncated, 0usize).unwrap(), 147u32);
@@ -362,9 +444,18 @@ test error_rows_dispatch_and_preserve_label_identity {
         let guard: ?ExprId = if mode == 4usize { negative } else { null }
         let arms = [luna_body_ir.MatchArm { pattern: wild, body: remedy, guard: guard }];
         let plan = b.compile_match(ty(label), arms.as_slice()).unwrap();
-        let mut_result = if mode == 2usize or mode == 4usize { BodyOperand.pat(wild) } else { BodyOperand.absent }
-        let suffix = if mode == 2usize or mode == 4usize { BodyOperand.expr(val) } else { BodyOperand.absent }
-        let words = [BodyOperand.absent, .absent, mut_result, suffix, .word(1u32), .term(label), .plan(plan)];
+        let mut_result = if mode == 2usize or mode == 4usize {
+            BodyOperand.pat(wild)
+        } else {
+            BodyOperand.absent
+        }
+        let suffix = if mode == 2usize or mode == 4usize {
+            BodyOperand.expr(val)
+        } else {
+            BodyOperand.absent
+        }
+        let words =
+            [BodyOperand.absent, .absent, mut_result, suffix, .word(1u32), .term(label), .plan(plan)];
         let root = if mode == 3usize {
             b.push_expr(RawOp.ERROR_PROPAGATE, result.raw_u32().as(u64), t)
         } else {
@@ -377,7 +468,12 @@ test error_rows_dispatch_and_preserve_label_identity {
             std.panic.assert_eq(pool.tag_of(value), luna_pool.RawTermTag.VAL_ERR_LABEL);
             std.panic.assert_eq(pool.extra_word(value, 1usize).unwrap(), label.raw_u32());
         } else {
-            std.panic.assert_eq(pool.data_of(value), if mode == 0usize or mode == 4usize { 13u32 } else { 37u32 });
+            std
+                .panic
+                .assert_eq(
+                    pool.data_of(value),
+                    if mode == 0usize or mode == 4usize { 13u32 } else { 37u32 },
+                );
         }
     }
 }
@@ -415,7 +511,9 @@ test arbitrary_integer_width_and_sign_are_checked_before_freezing {
         std.panic.assert_eq(pool.data_of(m), 16u32);
         std.panic.assert(eval(pool.ref, beyond.ref, bc, budget) matches error ComptimeErr.IntegerOverflow);
         std.panic.assert(eval(pool.ref, carry.ref, bc, budget) matches error ComptimeErr.IntegerOverflow);
-        std.panic.assert(eval(pool.ref, negative.ref, bc, budget) matches error ComptimeErr.IntegerOverflow);
+        std
+            .panic
+            .assert(eval(pool.ref, negative.ref, bc, budget) matches error ComptimeErr.IntegerOverflow);
         std.panic.assert(eval(pool.ref, high.ref, bc, budget) matches error ComptimeErr.IntegerOverflow);
         let exact = eval(pool.ref, wide.ref, bc, budget).unwrap();
         std.panic.assert_eq(exact, eval(pool.ref, cap.ref, bc, budget).unwrap());
@@ -454,7 +552,12 @@ test bitvectors_have_checked_windows_and_empty_identity {
         let val = eval(pool.ref, body.ref, compiled, budget).unwrap();
         std.panic.assert_eq(pool.extra_word(val, 0usize).unwrap(), 8u32);
         std.panic.assert_eq(pool.extra_word(val, 1usize).unwrap(), 12u32);
-        std.panic.assert(eval(pool.ref, out_of_bounds.ref, compiled, budget) matches error ComptimeErr.IndexOutOfBounds);
+        std
+            .panic
+            .assert(
+                eval(pool.ref, out_of_bounds.ref, compiled, budget)
+                    matches error ComptimeErr.IndexOutOfBounds,
+            );
     }
 }
 
@@ -464,7 +567,18 @@ test nested_windows_write_the_checked_location {
     let t = ty(TermId.TY_I16);
     let unit = ty(TermId.TY_UNIT);
     let slot =
-        b.push_local(LocalMeta { name: SymId.EMPTY, ty: t, is_mutable: true, is_comptime: true, is_param: false, is_env_param: false }).unwrap();
+        b
+            .push_local(
+                LocalMeta {
+                    name: SymId.EMPTY,
+                    ty: t,
+                    is_mutable: true,
+                    is_comptime: true,
+                    is_param: false,
+                    is_env_param: false,
+                },
+            )
+            .unwrap();
     let read = b.local_read(slot).unwrap();
     let initial = b.push_expr(RawOp.LIT_I64, 1u64, t);
     let init = b.push_expr(RawOp.LET, pack2(slot.raw_u32(), initial.raw_u32()), unit);
@@ -473,7 +587,18 @@ test nested_windows_write_the_checked_location {
     let assign = b.packet_expr(RawOp.BIT_ASSIGN, .expr(byte), set.as_slice(), unit).unwrap();
     let pos = b.push_expr(RawOp.LIT_U64, 2u64, ty(TermId.TY_USIZE));
     let bit = b.push_expr(RawOp.LIT_U64, 1u64, ty(TermId.TY_BV1));
-    let selections = [BodyOperand.ty(t), .local(slot), .word(0u32), .word(2u32), .word(0u32), .word(4u32), .word(8u32), .word(1u32), .expr(pos)];
+    let selections =
+        [
+            BodyOperand.ty(t),
+            .local(slot),
+            .word(0u32),
+            .word(2u32),
+            .word(0u32),
+            .word(4u32),
+            .word(8u32),
+            .word(1u32),
+            .expr(pos),
+        ];
     let update = b.packet_expr(RawOp.BIT_UPDATE, .expr(bit), selections.as_slice(), unit).unwrap();
     let items = [init, assign, update];
     let root = b.block(items.as_slice(), read, t).unwrap();
@@ -495,7 +620,16 @@ test assign_index_updates_the_owner_and_checks_bounds {
         let storage = ty(TermId.TY_ANY);
         let owner =
             b
-                .push_local(LocalMeta { name: SymId.EMPTY, ty: storage, is_mutable: true, is_comptime: true, is_param: false, is_env_param: false })
+                .push_local(
+                    LocalMeta {
+                        name: SymId.EMPTY,
+                        ty: storage,
+                        is_mutable: true,
+                        is_comptime: true,
+                        is_param: false,
+                        is_env_param: false,
+                    },
+                )
                 .unwrap();
         let read = b.local_read(owner).unwrap();
         let zero = b.push_expr(RawOp.LIT_U64, 0u64, t);
@@ -537,13 +671,21 @@ test direct_and_bytecode_debit_the_shared_budget_on_success_and_error {
     std.panic.assert_eq(a.max_steps, b.max_steps);
     let left = a.max_steps;
     std.panic.assert(run_tier0(pool.ref, bad.ref, input, a.ref) matches error ComptimeErr.DivideByZero);
-    std.panic.assert(run_bytecode(pool.ref, fault.ref, input, b.ref) matches error ComptimeErr.DivideByZero);
+    std
+        .panic
+        .assert(run_bytecode(pool.ref, fault.ref, input, b.ref) matches error ComptimeErr.DivideByZero);
     std.panic.assert(a.max_steps < left);
     std.panic.assert_eq(a.max_steps, b.max_steps);
     a.max_steps = 1u64;
     b.max_steps = 1u64;
-    std.panic.assert(run_tier0(pool.ref, good.ref, input, a.ref) matches error ComptimeErr.StepBudgetExhausted);
-    std.panic.assert(run_bytecode(pool.ref, code.ref, input, b.ref) matches error ComptimeErr.StepBudgetExhausted);
+    std
+        .panic
+        .assert(run_tier0(pool.ref, good.ref, input, a.ref) matches error ComptimeErr.StepBudgetExhausted);
+    std
+        .panic
+        .assert(
+            run_bytecode(pool.ref, code.ref, input, b.ref) matches error ComptimeErr.StepBudgetExhausted,
+        );
     std.panic.assert_eq(a.max_steps, 0u64);
     std.panic.assert_eq(b.max_steps, 0u64);
 }
@@ -556,24 +698,29 @@ fn application_body(op: RawOp, head: DeclId) -> BodyIr<> {
     let direct_head = BodyOperand.decl(head);
     var extra = Vec<BodyOperand>.new();
     extra.push(.word(0u32));
+
     if op == RawOp.NOMINAL_TYPE {
         extra.push(.word(0u32));
         extra.push(.word(0u32));
         extra.push(.word(0u32));
     }
+
     if op == RawOp.APPLY_NORMAL_FORM {
         extra.push(.word(0u32));
     }
+
     extra.push(.word(2u32));
     extra.push(.word(0u32));
     extra.push(.expr(element));
     extra.push(.word(0u32));
     extra.push(.expr(value));
+
     let operand = if op == RawOp.APPLY_NORMAL_FORM {
         BodyOperand.expr(b.push_expr(RawOp.FUNCTION, head.raw_u32().as(u64), ty(TermId.TY_ANY)))
     } else {
         direct_head
     }
+
     let root = b.packet_expr(op, operand, extra.as_slice(), t).unwrap();
     b.finish(root).unwrap()
 }
@@ -608,7 +755,9 @@ test application_rejects_values_masquerading_as_types {
     let root = b.packet_expr(RawOp.NORMAL_FORM_TYPE, head, fields.as_slice(), t).unwrap();
     let bad = b.finish(root).unwrap();
     for i in 0usize..2usize {
-        std.panic.assert(eval(pool.ref, bad.ref, i == 1usize, budget) matches error ComptimeErr.InvalidValue);
+        std
+            .panic
+            .assert(eval(pool.ref, bad.ref, i == 1usize, budget) matches error ComptimeErr.InvalidValue);
     }
 }
 
@@ -616,15 +765,33 @@ fn projected_method() -> BodyIr<> {
     let t = ty(TermId.TY_U32);
     var b = BodyIrBuilder<>.new(DeclId.new(5u32).unwrap());
     let receiver =
-        b.push_local(LocalMeta { name: SymId.EMPTY, ty: t, is_mutable: true, is_comptime: true, is_param: true, is_env_param: false }).unwrap();
+        b
+            .push_local(
+                LocalMeta {
+                    name: SymId.EMPTY,
+                    ty: t,
+                    is_mutable: true,
+                    is_comptime: true,
+                    is_param: true,
+                    is_env_param: false,
+                },
+            )
+            .unwrap();
     let before = b.local_read(receiver).unwrap();
     let one = b.push_expr(RawOp.LIT_U64, 1u64, t);
     let rhs = b.binary(RawOp.INT_ADD, before, one, t).unwrap();
-    let root = b.push_expr(RawOp.ASSIGN_LOCAL, pack2(receiver.raw_u32(), rhs.raw_u32()), ty(TermId.TY_UNIT));
+    let root =
+        b.push_expr(RawOp.ASSIGN_LOCAL, pack2(receiver.raw_u32(), rhs.raw_u32()), ty(TermId.TY_UNIT));
     b.finish(root).unwrap()
 }
 
-fn invoke_projection(pool: *SemanticPool<>, body: *BodyIr<>, method: *BodyIr<>, bc: bool, budget: VmBudget) -> !ComptimeErr TermId {
+fn invoke_projection(
+    pool: *SemanticPool<>,
+    body: *BodyIr<>,
+    method: *BodyIr<>,
+    bc: bool,
+    budget: VmBudget,
+) -> !ComptimeErr TermId {
     let input = Slice<TermId>.empty();
     if bc {
         let code = compile_body_to_bc(body)!;
@@ -652,7 +819,18 @@ test projected_receivers_commit_nested_field_changes_before_the_next_call {
     let unit = ty(TermId.TY_UNIT);
     var b = builder();
     let local =
-        b.push_local(LocalMeta { name: SymId.EMPTY, ty: any, is_mutable: true, is_comptime: true, is_param: false, is_env_param: false }).unwrap();
+        b
+            .push_local(
+                LocalMeta {
+                    name: SymId.EMPTY,
+                    ty: any,
+                    is_mutable: true,
+                    is_comptime: true,
+                    is_param: false,
+                    is_env_param: false,
+                },
+            )
+            .unwrap();
     let forty = b.push_expr(RawOp.LIT_U64, 40u64, t);
     let inner = [BodyOperand.expr(forty)];
     let tuple = b.packet_expr(RawOp.TUPLE, .word(1u32), inner.as_slice(), any).unwrap();
@@ -675,7 +853,12 @@ test projected_receivers_commit_nested_field_changes_before_the_next_call {
         let v = invoke_projection(pool.ref, body.ref, method.ref, j != 0usize, budget).unwrap();
         std.panic.assert_eq(pool.data_of(v), 42u32);
         budget.max_ref_path_depth = 1u32;
-        std.panic.assert(invoke_projection(pool.ref, body.ref, method.ref, j != 0usize, budget) matches error ComptimeErr.RefPathDepthExceeded);
+        std
+            .panic
+            .assert(
+                invoke_projection(pool.ref, body.ref, method.ref, j != 0usize, budget)
+                    matches error ComptimeErr.RefPathDepthExceeded,
+            );
     }
 }
 
@@ -715,14 +898,29 @@ test destructure_projects_only_selected_alternatives_and_runs_guard_once {
         let t = ty(TermId.TY_U32);
         let unit = ty(TermId.TY_VOID);
         let local =
-            b.push_local(LocalMeta { name: SymId.EMPTY, ty: t, is_mutable: false, is_comptime: true, is_param: false, is_env_param: false }).unwrap();
+            b
+                .push_local(
+                    LocalMeta {
+                        name: SymId.EMPTY,
+                        ty: t,
+                        is_mutable: false,
+                        is_comptime: true,
+                        is_param: false,
+                        is_env_param: false,
+                    },
+                )
+                .unwrap();
         let owner = DeclId.new(7u32).unwrap();
         let n = b.push_expr(RawOp.LIT_U64, 42u64, t);
         let fields = [BodyOperand.word(present), .word(1u32), .expr(n)];
         let source = b.packet_expr(RawOp.VARIANT, .decl(owner), fields.as_slice(), t).unwrap();
         let any = b.push_pattern(luna_body_ir.RawPatOp.WILD, 0u64);
         let field = [b.bind_pattern(local, any).unwrap()];
-        let choices = [b.variant_pattern(owner, 1u32, field.as_slice()).unwrap(), b.variant_pattern(owner, 0u32, field.as_slice()).unwrap()];
+        let choices =
+            [
+                b.variant_pattern(owner, 1u32, field.as_slice()).unwrap(),
+                b.variant_pattern(owner, 0u32, field.as_slice()).unwrap(),
+            ];
         let pattern = b.or_pattern(choices.as_slice()).unwrap();
         let guard = b.push_expr(RawOp.LIT_BOOL, (present != 0u32).select(1u64, 0u64), ty(TermId.TY_BOOL));
         let fallback = b.push_expr(RawOp.LIT_U64, 7u64, t);
@@ -742,7 +940,15 @@ test destructure_projects_only_selected_alternatives_and_runs_guard_once {
 }
 
 test checked_intrinsics_keep_width_and_wrap_only_when_requested {
-    let operations = [luna_body_ir.IntrinsicOperation.count_ones, .wrapping_add, .bit_xor, .wrapping_shl, .bit_left, .reverse_bits];
+    let operations =
+        [
+            luna_body_ir.IntrinsicOperation.count_ones,
+            .wrapping_add,
+            .bit_xor,
+            .wrapping_shl,
+            .bit_left,
+            .reverse_bits,
+        ];
     let expected = [7u32, 7u32, 247u32, 252u32, 0u32, 127u32];
     var pool = SemanticPool<>.new();
     for j in 0usize..operations.len() {
@@ -751,7 +957,14 @@ test checked_intrinsics_keep_width_and_wrap_only_when_requested {
         let a = b.push_expr(RawOp.LIT_U64, 254u64, t);
         let rhs = b.push_expr(RawOp.LIT_U64, 9u64, t);
         let unary = j == 0usize or j == 5usize;
-        let items = [BodyOperand.word(3u32), .word(j.as(u32)), .word(unary.select(1u32, 2u32)), .expr(a), .expr(rhs)];
+        let items =
+            [
+                BodyOperand.word(3u32),
+                .word(j.as(u32)),
+                .word(unary.select(1u32, 2u32)),
+                .expr(a),
+                .expr(rhs),
+            ];
         let all = items.as_slice();
         let args = all.slice(0usize, unary.select(4usize, 5usize)).unwrap();
         let op = operations[j].*;
@@ -796,7 +1009,12 @@ test reflected_constructors_materialize_nested_list_parts_in_both_tiers {
             std.panic.assert_eq(pool.extra_word(term, 7usize), TermId.VAL_INT_0.raw_u32());
             var small = VmBudget.default_budget();
             small.max_arena_bytes = 16usize;
-            std.panic.assert(eval(pool.ref, body.ref, k != 0usize, small) matches error ComptimeErr.ArenaBudgetExhausted);
+            std
+                .panic
+                .assert(
+                    eval(pool.ref, body.ref, k != 0usize, small)
+                        matches error ComptimeErr.ArenaBudgetExhausted,
+                );
         }
     }
 }
@@ -820,12 +1038,18 @@ test resolved_build_entries_and_named_field_objects_keep_selected_values {
             .word(0u32),
             .term(TermId.VAL_TRUE),
         ];
-    let value = b.packet_expr(RawOp.BUILD_METADATA, .expr(name), packet_words.as_slice(), ty(TermId.TY_BOOL)).unwrap();
+    let value =
+        b
+            .packet_expr(RawOp.BUILD_METADATA, .expr(name), packet_words.as_slice(), ty(TermId.TY_BOOL))
+            .unwrap();
     let record = [BodyOperand.symbol(key), .expr(value)];
     let obj = b.packet_expr(RawOp.OBJECT, .word(1u32), record.as_slice(), ty(TermId.TY_OBJECT)).unwrap();
     let expected = b.push_expr(RawOp.TYPE_VALUE, TermId.TY_BOOL.raw_u32().as(u64), ty(TermId.TY_TYPE));
     let inputs = [BodyOperand.expr(name), .expr(expected)];
-    let entry = b.packet_expr(RawOp.COMPTIME_FIELD_ENTRY, .expr(obj), inputs.as_slice(), ty(TermId.TY_OBJECT)).unwrap();
+    let entry =
+        b
+            .packet_expr(RawOp.COMPTIME_FIELD_ENTRY, .expr(obj), inputs.as_slice(), ty(TermId.TY_OBJECT))
+            .unwrap();
     let body = b.finish(entry).unwrap();
     for j in 0usize..2usize {
         let term = eval(pool.ref, body.ref, j == 0usize, VmBudget.default_budget()).unwrap();
@@ -858,7 +1082,10 @@ test association_preserves_decl_ids_and_ordinary_type_arguments {
     let request = engine.HostObserveReq.associated_value(id);
     var b = builder();
     let fields = [BodyOperand.decl(iface), .word(1u32), .ty(ty(TermId.TY_U8)), .ty(ty(TermId.TY_U16))];
-    let root = b.packet_expr(RawOp.ASSOCIATED_VALUE, .decl(member), fields.as_slice(), ty(TermId.TY_BOOL)).unwrap();
+    let root =
+        b
+            .packet_expr(RawOp.ASSOCIATED_VALUE, .decl(member), fields.as_slice(), ty(TermId.TY_BOOL))
+            .unwrap();
     let body = b.finish(root).unwrap();
     let bc = compile_body_to_bc(body.ref).unwrap();
     let empty = Slice<TermId>.empty();
@@ -887,7 +1114,8 @@ test bit_views_reinterpret_float_negative_zero_and_preserve_twos_complement {
     var b = builder();
     let value = b.push_expr(RawOp.LIT_F32, 0x80000000u64, ty(TermId.TY_F32));
     let view = b.push_expr(RawOp.TAKE_VIEW, value.raw_u32().as(u64), ty(bits));
-    let converted = b.push_expr(RawOp.UNARY_CONV, luna_body_ir.pack_sub(0u8, view.raw_u32()), ty(TermId.TY_I32));
+    let converted =
+        b.push_expr(RawOp.UNARY_CONV, luna_body_ir.pack_sub(0u8, view.raw_u32()), ty(TermId.TY_I32));
     let body = b.finish(converted).unwrap();
     for j in 0usize..2usize {
         let term = eval(pool.ref, body.ref, j != 0usize, VmBudget.default_budget()).unwrap();

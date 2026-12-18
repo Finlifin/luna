@@ -137,22 +137,26 @@ fn diagnostic(result: *DriverResponse<>, i: usize, concise: bool) -> String<> {
     let (line, col) = luna_driver.coordinate(result.sources, span.file, span.start.as(usize))! {
         _ => (0usize, 0usize),
     }
+
     let code = diag.code.number.*;
     if concise {
         return std
             .fmt
             .format("{}:{}:{}: E{}: {}", path, line + 1usize, col + 1usize, code, diag.message.as_str());
     }
+
     var out = String<>.from_str("{\"code\":\"E");
     std.fmt.format_into(out.ref, "{}\",\"path\":", code);
     json_quote(out.ref, path);
     out.push_str(",\"severity\":");
+
     let severity = diag.severity.* match {
         .error_sev => "error",
         .warning => "warning",
         .note => "note",
         .help => "help",
     }
+
     json_quote(out.ref, severity);
     std
         .fmt
@@ -186,6 +190,7 @@ fn show_report(result: DriverResponse<>, opts: SessionOptions) -> i32 {
     let structured = opts.format == .json or opts.format == .jsonl;
     var out = String<>.new();
     var stderr = std.io.stderr();
+
     if structured and opts.format == .json {
         out.push_str("{\"diagnostics\":[");
     }
@@ -195,18 +200,21 @@ fn show_report(result: DriverResponse<>, opts: SessionOptions) -> i32 {
             if i != 0usize and opts.format == .json {
                 out.push_char(',');
             }
+
             out.push_str(diagnostic(result.ref, i, false).as_str());
             if opts.format == .jsonl {
                 out.push_char('\n');
             }
             continue;
         }
+
         if opts.format == .concise {
             eprintln("{}", diagnostic(result.ref, i, true))! {
                 _ => return EXIT_FAIL,
             }
             continue;
         }
+
         let diag = result.diagnostics.get_ref(i).unwrap();
         luna_base
             .render_diag_to_writer(
@@ -226,6 +234,7 @@ fn show_report(result: DriverResponse<>, opts: SessionOptions) -> i32 {
         } else {
             out.push_char('{');
         }
+
         std
             .fmt
             .format_into(
@@ -239,6 +248,7 @@ fn show_report(result: DriverResponse<>, opts: SessionOptions) -> i32 {
     } else {
         out.push_str(payload);
     }
+
     print("{}", out.as_str())! {
         _ => return EXIT_FAIL,
     }

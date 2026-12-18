@@ -25,6 +25,7 @@ impl Sync for TokenId {}
 
 unsafe impl OptionCase for TokenId {
     pure fn option_case_is_some(*self) -> bool = self.raw.* != u32.MAX;
+
     unsafe fn option_case_null() -> Self = TokenId { raw: u32.MAX }
 }
 
@@ -35,6 +36,7 @@ impl TokenId {
     }
 
     pub pure fn raw_u32(self) -> u32 = self.raw;
+
     pub pure fn index(self) -> usize = self.raw.as(usize);
 }
 
@@ -254,6 +256,7 @@ pub pure fn lookup_keyword(text: str) -> ?TokenKind {
         "typealias" => TokenKind.kw_typealias,
         "union" => TokenKind.kw_union,
         "use" => TokenKind.kw_use,
+
         "catch" => TokenKind.kw_catch,
         "implicit" => TokenKind.kw_implicit,
         "itself" => TokenKind.kw_itself,
@@ -263,6 +266,7 @@ pub pure fn lookup_keyword(text: str) -> ?TokenKind {
         "self" => TokenKind.kw_self_lower,
         "Self" => TokenKind.kw_self_cap,
         "var" => TokenKind.kw_var,
+
         "as" => TokenKind.kw_as,
         "async" => TokenKind.kw_async,
         "await" => TokenKind.kw_await,
@@ -283,6 +287,7 @@ pub pure fn lookup_keyword(text: str) -> ?TokenKind {
         "return" => TokenKind.kw_return,
         "when" => TokenKind.kw_when,
         "while" => TokenKind.kw_while,
+
         "atomic" => TokenKind.kw_atomic,
         "comptime" => TokenKind.kw_comptime,
         "defer" => TokenKind.kw_defer,
@@ -291,6 +296,7 @@ pub pure fn lookup_keyword(text: str) -> ?TokenKind {
         "spec" => TokenKind.kw_spec,
         "unsafe" => TokenKind.kw_unsafe,
         "verified" => TokenKind.kw_verified,
+
         "asserts" => TokenKind.kw_asserts,
         "assumes" => TokenKind.kw_assumes,
         "decreases" => TokenKind.kw_decreases,
@@ -305,6 +311,7 @@ pub pure fn lookup_keyword(text: str) -> ?TokenKind {
         "refines" => TokenKind.kw_refines,
         "requires" => TokenKind.kw_requires,
         "where" => TokenKind.kw_where,
+
         "and" => TokenKind.kw_and,
         "false" => TokenKind.kw_false,
         "not" => TokenKind.kw_not,
@@ -312,6 +319,7 @@ pub pure fn lookup_keyword(text: str) -> ?TokenKind {
         "or" => TokenKind.kw_or,
         "true" => TokenKind.kw_true,
         "undefined" => TokenKind.kw_undefined,
+
         "Fn" => TokenKind.kw_fn_cap,
         "axiom" => TokenKind.kw_axiom,
         "extend" => TokenKind.kw_extend,
@@ -327,7 +335,13 @@ pub pure fn lookup_keyword(text: str) -> ?TokenKind {
 impl TokenKind {
     pub pure fn is_separated_op(self) -> bool {
         self match {
-            .sep_plus or .sep_minus or .sep_star or .sep_slash or .sep_percent or .sep_lt or .sep_gt => true,
+            .sep_plus
+            or .sep_minus
+            or .sep_star
+            or .sep_slash
+            or .sep_percent
+            or .sep_lt
+            or .sep_gt => true,
             _ => false,
         }
     }
@@ -356,6 +370,7 @@ pub fn token_symbol_name(kind: TokenKind) -> str {
         .lit_str_start => "str_start",
         .lit_str_part => "str_part",
         .lit_str_end => "str_end",
+
         .sep_plus => "separated_plus",
         .sep_minus => "separated_minus",
         .sep_star => "separated_star",
@@ -363,7 +378,9 @@ pub fn token_symbol_name(kind: TokenKind) -> str {
         .sep_percent => "separated_percent",
         .sep_lt => "separated_lt",
         .sep_gt => "separated_gt",
+
         .punct_plus => "plus",
+
         .punct_plus_eq => "plus_eq",
         .punct_minus => "minus",
         .punct_minus_eq => "minus_eq",
@@ -383,12 +400,14 @@ pub fn token_symbol_name(kind: TokenKind) -> str {
         .punct_subtype => "subtype",
         .punct_bang => "bang",
         .punct_bang_eq => "bang_eq",
+
         .punct_arrow => "arrow",
         .punct_fat_arrow => "fat_arrow",
         .punct_tilde => "tilde",
         .punct_tilde_gt => "tilde_gt",
         .punct_pipe => "pipe",
         .punct_pipe_gt => "pipe_gt",
+
         .punct_dot => "dot",
         .punct_colon => "colon",
         .punct_colon_colon => "colon_colon",
@@ -402,6 +421,7 @@ pub fn token_symbol_name(kind: TokenKind) -> str {
         .punct_at => "at",
         .punct_dollar => "dollar",
         .punct_backslash => "backslash",
+
         .punct_lparen => "l_paren",
         .punct_rparen => "r_paren",
         .punct_lbracket => "l_bracket",

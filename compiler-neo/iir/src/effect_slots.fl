@@ -37,20 +37,24 @@ impl:slots IirUnit<.A = A, .allocator = alloc> where A :- Allocator, quote alloc
         let start = words.start_usize();
         let count = self.extra.get(start)?.as(usize);
         let forwarded = self.extra.get(start + 1usize)?.as(usize);
-        return null while index >= count or count * 7usize + forwarded * 2usize + 2usize > words.len_usize();
+        return null while index >= count
+            or count * 7usize + forwarded * 2usize + 2usize > words.len_usize();
         let end = words.end_usize() - forwarded * 2usize;
         var at = start + 2usize;
+
         for j in 0usize..count {
             return null while at + 7usize > end;
             let n = self.extra.get(at + 6usize)?.as(usize);
             let next = at + 7usize + n * 3usize;
             return null while next > end or (j + 1usize == count and next != end);
+
             if index == j {
                 let decl = DeclId.new(self.extra.get(at)?)?;
                 let abi = EffectAbi.decode(self.extra.get(at + 2usize)?)?;
                 let fallback = self.extra.get(at + 3usize)?;
                 let core = TermId.from_raw(self.extra.get(at + 4usize)?)?;
                 let env = RuntimeEnvId.new(self.extra.get(at + 5usize)?)?;
+
                 return EffectSlot {
                     operation: decl,
                     operation_arguments: self.extra.get(at + 1usize)?,
@@ -60,6 +64,7 @@ impl:slots IirUnit<.A = A, .allocator = alloc> where A :- Allocator, quote alloc
                     arms: ExtraSlice.new((at + 7usize).as(u32), (3usize * n).as(u32))?,
                 }
             }
+
             at = next;
         }
         null
@@ -78,7 +83,11 @@ impl:slots IirUnit<.A = A, .allocator = alloc> where A :- Allocator, quote alloc
         if check_index != u32.MAX {
             condition = self.input(handler.handlers, check_index.as(usize) - 1usize)?;
         }
-        EffectArm { pattern: pat, guard: condition, body: self.input(handler.handlers, branch.as(usize) - 1usize)? }
+        EffectArm {
+            pattern: pat,
+            guard: condition,
+            body: self.input(handler.handlers, branch.as(usize) - 1usize)?,
+        }
     }
 
     -- Only an irrefutable, consuming binding can stand in for the

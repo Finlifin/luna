@@ -27,7 +27,8 @@ fn type_receiver(b: *Binder, root: HirNodeId) -> !ElabErr bool {
     if input.resolved(root) is d? do {
         return b.named(d)! == TermId.TY_TYPE;
     }
-    return false while not (input.hir.expr_tag(e).unwrap() matches .path or .projection or .ty_self or .resolved_clause_param);
+    return false while not (input.hir.expr_tag(e).unwrap()
+        matches .path or .projection or .ty_self or .resolved_clause_param);
     b.resolve(root)! == TermId.TY_TYPE
 }
 
@@ -63,22 +64,27 @@ fn resolve(b: *Binder, head: HirNodeId) -> !ElabErr ?TypeMember {
     let h = input.hir;
     let .expr(e) = h.element(head).unwrap() else { return null; }
     return null while h.expr_tag(e) != .projection;
+
     let fc = b.fc.*;
     let name = h.node(head).unwrap().name.unwrap_or(SymId.EMPTY);
     let text = fc.strings.get(name).unwrap_or("");
     let group = b.child(head, 0usize)!;
     let axis = predicate_axis(text);
+
     if text == "has_field" or axis.is_some() {
         let .expr(tag) = h.element(group).unwrap() else { return null; }
         return null while h.expr_tag(tag) != .projection;
+
         let key? = h.node(group).unwrap().name else { return null; }
         return null while fc.strings.get(key) != "predicates";
         return null while not type_receiver(b, b.child(group, 0usize)!)!;
         return TypeMember.has_field while text == "has_field";
+
         return TypeMember.test_type(axis.unwrap());
     }
     if text == "field_offset_of" {
         return null while not type_receiver(b, group)!;
+
         return TypeMember.field_offset;
     }
     let op = text match {
@@ -88,6 +94,7 @@ fn resolve(b: *Binder, head: HirNodeId) -> !ElabErr ?TypeMember {
         "bit_width_of" => 3u32,
         _ => return null,
     }
+
     return null while not type_receiver(b, group)!;
     TypeMember.layout(op)
 }

@@ -14,6 +14,7 @@ use std.prelude.*;
 use unit_elab.{ElabErr, UnitElab}
 
 fn ty(core: TermId) -> TypeRef = TypeRef.pure_core(core);
+
 fn encoded(value: ?ExprId) -> u32 =
     value match {
         e? => e.raw_u32(),
@@ -84,7 +85,9 @@ struct Expressions where quote fc: *Fcu, OwnerPhase: Type {
 
 impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     fn node(*self, id: HirNodeId) -> HirNode = self.input.hir.*.node(id).unwrap();
-    fn child(*self, n: HirNode, i: usize) -> !ElabErr HirNodeId = self.input.hir.*.edge(n.children, i).ok_or(ElabErr.InvalidExpression);
+
+    fn child(*self, n: HirNode, i: usize) -> !ElabErr HirNodeId =
+        self.input.hir.*.edge(n.children, i).ok_or(ElabErr.InvalidExpression);
 
     fn kind(*self, id: HirNodeId) -> HirExprTag {
         let .expr(e) = self.node(id).element else { return .invalid; }
@@ -124,7 +127,14 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     }
 
     fn declare(*self, name: SymId, t: TypeRef, mutable: bool, is_ct: bool) -> !ElabErr LocalIdx {
-        let meta = LocalMeta { name: name, ty: t, is_mutable: mutable, is_comptime: is_ct, is_param: false, is_env_param: false }
+        let meta = LocalMeta {
+            name: name,
+            ty: t,
+            is_mutable: mutable,
+            is_comptime: is_ct,
+            is_param: false,
+            is_env_param: false,
+        }
         let id = self.unit.*.body.push_local(meta)! {
             _ => return error ElabErr.InvalidDeclaration,
         }
@@ -151,7 +161,8 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             let annotation = binder.ref.expression(row.node, 0usize).ok_or(ElabErr.UnknownName)!;
             return binder.ref.resolve(annotation);
         }
-        return error ElabErr.UnknownName while not row.modifiers.is_comptime or not (row.item_tag matches .fn_def or .fn_decl);
+        return error ElabErr.UnknownName while not row.modifiers.is_comptime
+            or not (row.item_tag matches .fn_def or .fn_decl);
         binder.ref.function(row.node, row.modifiers, false)
     }
 
@@ -169,64 +180,86 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     }
 
     fn reference(*self, id: HirNodeId, n: HirNode, .want: ?TypeRef = null) -> !ElabErr ExprId {
-        if self.kind(id) == .resolved_def and not n.children.is_empty() and self.kind(self.child(n, 0usize)!) == .resolved_module {
+        if
+            self.kind(id) == .resolved_def
+                and not n.children.is_empty()
+                and self.kind(self.child(n, 0usize)!) == .resolved_module
+        {
             return self.module_reference(id, n);
         }
+
         let name = if self.kind(id) == .self_value {
             fc.strings.lookup("self").ok_or(ElabErr.InvalidDeclaration)!
         } else {
             n.name.unwrap_or(SymId.EMPTY)
         }
+
         if self.local(name) is slot? do {
             for i in 0usize..self.indices.len() {
                 let bound = self.indices.get(i).unwrap();
+
                 if bound.slot == slot {
                     return self.inline_integer(n, bound, want);
                 }
             }
+
             if self.capture(slot) is index? do {
                 let t = self.unit.*.body.body.locals_slice()[slot.index()].ty.*;
                 return self.emit(n, RawOp.CAPTURE_READ, index.as(u64), t);
             }
+
             return self.unit.*.body.local_read(slot, .span = n.span)! {
                 _ => return error ElabErr.UnknownName,
             }
         }
+
         if self.quote_snapshot(name, n)! is captured? do {
             return captured;
         }
+
         if self.kind(id) == .resolved_clause_param {
             var binder = sigs.Binder.open(fc, self.input.*, self.source_owner())!;
             binder.evidence = self.unit.*;
+
             let args = self.field_arguments()!;
             if not args.is_empty() {
                 binder.alias_args = args.as_slice();
             } else if self.input.default_owner.*.is_none() and not self.unit.*.subst.is_empty() {
                 binder.alias_args = self.unit.*.subst.as_slice();
             }
+
             let value = binder.ref.resolve(id)!;
             if fc.pool.sort(value) == .ty {
                 return self.emit(n, RawOp.TYPE_VALUE, value.raw_u32().as(u64), ty(TermId.TY_TYPE));
             }
+
             let domain = binder.ref.clause_domain(name)!;
             return self.emit(n, RawOp.COMPTIME_VALUE, value.raw_u32().as(u64), ty(domain));
         }
+
         if sigs.reference(fc, self.input.*, id, name) is d? do {
             if self.input.*.for_decl(d) is source? do {
                 let row = source.owner(d).unwrap();
-                if row.item_tag matches .struct_def or .enum_def or .union_def or .newtype_def or .typealias_def {
+                if
+                    row.item_tag
+                        matches .struct_def or .enum_def or .union_def or .newtype_def or .typealias_def
+                {
                     let term = self.type_at(id)!;
+
                     return self.emit(n, RawOp.TYPE_VALUE, term.raw_u32().as(u64), ty(TermId.TY_TYPE));
                 }
             }
+
             let sig = self.signature(d)!;
             if sigs.function_core(fc, sig).is_some() {
                 return self.emit(n, RawOp.FUNCTION, d.raw_u32().as(u64), ty(sig));
             }
+
             if self.constant_value(n, d, sig)! is value? do {
                 return value;
             }
         }
+
         let term = self.type_at(id)! {
             _ => return error ElabErr.UnknownName,
         }
@@ -269,6 +302,7 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                         return self.bit_literal(n, target);
                     }
                 }
+
                 self.literal(n, tag, want)!
             },
             .lit_conv or .symbol or .null_val => self.literal(n, tag, want)!,
@@ -282,13 +316,18 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             .unsafe_block => {
                 let previous = self.unsafe_scope.*;
                 self.unsafe_scope.* = self.frames.len();
+
                 let checked = self.block(n, tag, want);
                 self.unsafe_scope.* = previous;
                 checked!
             },
+
             .block_expr => self.block(n, tag, want)!,
             .var_stmt or .let_stmt or .const_stmt => self.bind(n, tag)!,
-            .assumes_stmt or .asserts_stmt or .invariant_stmt or .decreases_stmt => self.predicate_stmt(n, tag)!,
+            .assumes_stmt
+            or .asserts_stmt
+            or .invariant_stmt
+            or .decreases_stmt => self.predicate_stmt(n, tag)!,
             .assign or .assign_op => self.assign(n, tag)!,
             .if_expr => self.conditional(n, want)!,
             .when_expr => self.when_node(n, want)!,
@@ -325,6 +364,7 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 let term = self.type_at(id)!;
                 self.emit(n, RawOp.TYPE_VALUE, term.raw_u32().as(u64), ty(TermId.TY_TYPE))
             },
+
             _ => error ElabErr.Unsupported,
         }
     }
@@ -350,7 +390,11 @@ fn failure(err: ElabErr) -> Tuple<u16, str> {
     }
 }
 
-fn elaborate_body(pt: *PerThread<fc>, input: UnitInput, unit: *UnitElab<>) -> #emit_diag !ElabErr ExprId where quote fc: *Fcu {
+fn elaborate_body(
+    pt: *PerThread<fc>,
+    input: UnitInput,
+    unit: *UnitElab<>,
+) -> #emit_diag !ElabErr ExprId where quote fc: *Fcu {
     let owner? = input.owner(unit.owner.*) else { return error ElabErr.InvalidDeclaration; }
     if owner.modifiers.is_comptime or owner.item_tag == .const_def {
         return check_in_phase<fc, ComptimeOwner>(pt, input, unit, owner)#;
@@ -361,15 +405,22 @@ fn elaborate_body(pt: *PerThread<fc>, input: UnitInput, unit: *UnitElab<>) -> #e
 -- The driver schedules storage before entering the VM. A lexical lookup
 -- alone misses Self and constants declared in an inherent impl. Probe each
 -- static receiver in its own inference scope with the caller's worker.
-pub fn initializer_dependencies(pt: *PerThread<fc>, input: UnitInput, root: HirNodeId, .owner: ?DeclId = null) -> Vec<DeclId> where quote fc: *Fcu {
+pub fn initializer_dependencies(
+    pt: *PerThread<fc>,
+    input: UnitInput,
+    root: HirNodeId,
+    .owner: ?DeclId = null,
+) -> Vec<DeclId> where quote fc: *Fcu {
     var nodes = Vec<HirNodeId>.new();
     var refs = Vec<DeclId>.new();
     nodes.push(root);
+
     while nodes.pop() is id? do {
         let node = input.hir.node(id).unwrap();
         for j in 0usize..node.children.len_usize() {
             nodes.push(input.hir.edge(node.children, j).unwrap());
         }
+
         let .expr(expr) = node.element else { continue; }
         if input.hir.expr_tag(expr) == .projection and owner.is_some() {
             let current = owner.unwrap();
@@ -379,11 +430,13 @@ pub fn initializer_dependencies(pt: *PerThread<fc>, input: UnitInput, root: HirN
             } else {
                 initializer_member<fc, RuntimeOwner>(pt, input, current, node)
             }
+
             if target is member? do {
                 refs.push(member);
                 continue;
             }
         }
+
         if sigs.initializer_reference(fc, input, id) is target? do {
             refs.push(target);
         }
@@ -391,16 +444,20 @@ pub fn initializer_dependencies(pt: *PerThread<fc>, input: UnitInput, root: HirN
     refs
 }
 
-fn initializer_member(pt: *PerThread<fc>, input: UnitInput, owner: DeclId, node: HirNode) -> ?DeclId where quote fc: *Fcu, OwnerPhase: Type {
+fn initializer_member(
+    pt: *PerThread<fc>,
+    input: UnitInput,
+    owner: DeclId,
+    node: HirNode,
+) -> ?DeclId where quote fc: *Fcu, OwnerPhase: Type {
     let name = node.name?;
     let base = input.hir.edge(node.children, 0usize)?;
     let .expr(receiver) = input.hir.element(base)? else { return null; }
     let kind = input.hir.expr_tag(receiver)?;
     return null while not (kind matches .ty_self or .resolved_def or .path or .nf_call);
+
     var unit = UnitElab<>.new(owner);
-    var state = Expressions<
-        fc,
-        OwnerPhase> {
+    var state = Expressions<fc, OwnerPhase> {
         pt: pt,
         input: input,
         unit: unit.ref,
@@ -415,6 +472,7 @@ fn initializer_member(pt: *PerThread<fc>, input: UnitInput, owner: DeclId, node:
     let core = state.ref.type_at(base)! {
         _ => return null,
     }
+
     let member = state.ref.inherent_member(ty(core), name, true)! {
         _ => return null,
     }
@@ -436,9 +494,8 @@ fn check_in_phase(
                 null => null,
             },
     }
-    var state = Expressions<
-        fc,
-        OwnerPhase> {
+
+    var state = Expressions<fc, OwnerPhase> {
         pt: pt,
         input: input,
         unit: unit,
@@ -447,14 +504,17 @@ fn check_in_phase(
         unreachable: Vec<luna_base.DiagSpan>.new(),
         frames: Vec<Frame>.new(),
     }
+
     let value = state.check_owner(owner, id, result)! {
         err => {
             let (code, message) = failure(err);
             let span = state.input.span(state.site);
             emit_diag(CompilerDiag<>.new(DiagCode.new(code), .error_sev, span, message))#;
+
             return error err;
         },
     }
+
     for i in 0usize..state.unreachable.len() {
         let span = state.unreachable.get(i).unwrap();
         emit_diag(CompilerDiag<>.new(DiagCode.new(5109u16), .warning, span, "unreachable pattern"))#;
@@ -464,12 +524,14 @@ fn check_in_phase(
 
 -- The declaration barrier must be usable for abstract methods too.
 -- Never visit an implementation just to answer a caller's footprint query.
-pub fn elaborate_contract(pt: *PerThread<fc>, input: UnitInput, unit: *UnitElab<>) -> #emit_diag !ElabErr void where quote fc: *Fcu {
+pub fn elaborate_contract(
+    pt: *PerThread<fc>,
+    input: UnitInput,
+    unit: *UnitElab<>,
+) -> #emit_diag !ElabErr void where quote fc: *Fcu {
     let owner = input.owner(unit.owner.*).ok_or(ElabErr.InvalidDeclaration)!;
     sigs.bind_parameters<fc>(input, unit)!;
-    var state = Expressions<
-        fc,
-        RuntimeOwner> {
+    var state = Expressions<fc, RuntimeOwner> {
         pt: pt,
         input: input,
         unit: unit,
@@ -482,7 +544,9 @@ pub fn elaborate_contract(pt: *PerThread<fc>, input: UnitInput, unit: *UnitElab<
     infra_contracts.lower(state.ref, owner)! {
         err => {
             let (code, message) = failure(err);
-            emit_diag(CompilerDiag<>.new(DiagCode.new(code), .error_sev, state.input.span(state.site), message))#;
+            emit_diag(
+                CompilerDiag<>.new(DiagCode.new(code), .error_sev, state.input.span(state.site), message),
+            )#;
             return error err;
         },
     }

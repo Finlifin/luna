@@ -64,7 +64,12 @@ struct Choice {
 impl Choice {
     fn failure(outcome: SelectOutcome) -> Self = Self { outcome: outcome, inputs: Vec<TypeRef>.new() }
 
-    fn install(*self, body: *BodyIrBuilder<>, sources: ?Slice<RuntimeDelivery>, required: usize) -> SelectOutcome {
+    fn install(
+        *self,
+        body: *BodyIrBuilder<>,
+        sources: ?Slice<RuntimeDelivery>,
+        required: usize,
+    ) -> SelectOutcome {
         let .selected(record) = self.outcome.* else { return self.outcome.*; }
         let none = Vec<RuntimeDelivery>.new();
         let plans = sources.unwrap_or(none.as_slice());
@@ -105,6 +110,7 @@ impl Ranking {
         let current = self.best.*;
         if current is old? do {
             return while depth < self.depth.*;
+
             if depth == self.depth.* {
                 let pair =
                     not self.paired.*
@@ -114,17 +120,21 @@ impl Ranking {
                 if pair {
                     self.paired.* = true;
                 }
+
                 if not pair and old.kind != choice.kind {
                     self.count.* = self.count.*.saturating_add(1u16);
                     return;
                 }
+
                 return while available(old.entry.phase, phase);
             }
         }
+
         if self.depth.* < depth or current matches null {
             self.count.* = 1u16;
             self.paired.* = false;
         }
+
         self.best.* = choice;
         self.depth.* = depth;
         self.inputs.* = args;
@@ -139,8 +149,12 @@ impl Ranking {
 
     fn finish(self, q: Query) -> Choice {
         if self.issue is failure? do {
-            return Choice.failure(failure) while self.issue_depth >= self.depth and self.issue_depth >= self.pending_depth;
+            return Choice
+                .failure(
+                    failure,
+                ) while self.issue_depth >= self.depth and self.issue_depth >= self.pending_depth;
         }
+
         if self.pending is wait? do {
             if self.best.is_none() or self.pending_depth >= self.depth {
                 let blocked = SelectOutcome.blocked {
@@ -148,14 +162,17 @@ impl Ranking {
                     observed_gen: self.generation,
                     higher_precision_pending: self.pending_depth > self.depth,
                 }
+
                 return Choice.failure(blocked);
             }
         }
+
         let best? = self.best else { return Choice.failure(.no_matching_impl); }
         return Choice.failure(.ambiguous { candidate_count: self.count }) while self.count > 1u16;
         if not available(best.entry.phase, q.phase) {
             return Choice.failure(.missing_phase { impl_decl: best.entry.impl_decl, expected: q.phase });
         }
+
         let record = BodyWitnessRecord {
             kind: best.kind,
             trait_decl: best.entry.trait_decl,
@@ -184,12 +201,14 @@ where
 
     fn precision(*self, entry: ImplEntry) -> !TrialErr Shape {
         var shape = Shape { slots: entry.params, constraints: entry.constraints.len }
-        return error TrialErr.Budget while not shape.count(self.unit.*.pool, entry.subject, 0u32, 0u32, self.fuel);
+        return error TrialErr.Budget while not shape
+            .count(self.unit.*.pool, entry.subject, 0u32, 0u32, self.fuel);
         for i in entry.args.start_usize()..entry.args.end_usize() {
             let arg = self.unit.*.impl_term(entry.lane, i)! {
                 e => return error TrialErr.InvalidImage(e),
             }
-            return error TrialErr.Budget while not shape.count(self.unit.*.pool, arg, 0u32, 0u32, self.fuel);
+            return error TrialErr.Budget while not shape
+                .count(self.unit.*.pool, arg, 0u32, 0u32, self.fuel);
         }
         shape
     }
@@ -198,6 +217,7 @@ where
         let entry = cand.entry;
         let count = cand.assumed.unwrap_or(entry.args).len_usize();
         return while count != query.args.len();
+
         let shape = if cand.assumed.is_some() { Shape {} } else { self.precision(entry)! }
         return error TrialErr.Budget while shape.slots > self.fuel.*;
         let mark = self.inf.*.checkpoint();
@@ -205,6 +225,7 @@ where
         let result = self.try_match(query, cand, shape, depth);
         self.ptc.*.rollback(scope);
         self.inf.*.rollback(mark);
+
         let args = result! {
             .Rejected => return,
             .Failed(outcome) => {
@@ -212,12 +233,14 @@ where
                     rank.issue.* = outcome;
                     rank.issue_depth.* = shape.depth();
                 }
+
                 return;
             },
             .Pending(wait, generation) => {
                 rank.suspend(wait, generation, shape.depth());
                 return;
             },
+
             .Budget => return error TrialErr.Budget,
             .InvalidImage(e) => return error TrialErr.InvalidImage(e),
             .Allocation => return error TrialErr.Allocation,
@@ -235,20 +258,30 @@ where
                 .Budget => return Choice.failure(.budget_exceeded),
                 .Allocation => return Choice.failure(.allocation_failed),
                 .Failed(outcome) => return Choice.failure(outcome),
-                .Pending(wait, gen) => return Choice.failure(.blocked { wait_key: wait, observed_gen: gen, higher_precision_pending: true }),
+                .Pending(
+                    wait,
+                    gen,
+                ) =>
+                    return Choice
+                        .failure(
+                            .blocked { wait_key: wait, observed_gen: gen, higher_precision_pending: true },
+                        ),
                 .InvalidImage(e) => return Choice.failure(.invalid_image(e)),
                 .Rejected => return Choice.failure(.no_matching_impl),
             }
+
             head = resolved.unwrap_or(head);
         }
         let choices = self.world.*.collect(self.unit.*, query.trait_decl, head)! {
             e => return Choice.failure(.invalid_image(e)),
         }
+
         var rank = Ranking { inputs: Vec<TypeRef>.new() }
         var layer = 0u8;
         for i in 0usize..choices.len() {
             let c = choices.get(i).unwrap();
-            break while layer != c.layer and (rank.best.is_some() or rank.pending.is_some() or rank.issue.is_some());
+            break while layer != c.layer
+                and (rank.best.is_some() or rank.pending.is_some() or rank.issue.is_some());
             layer = c.layer;
             self.observe(query, c, rank.ref, depth)! {
                 .InvalidImage(e) => return Choice.failure(.invalid_image(e)),
@@ -259,7 +292,12 @@ where
         rank.finish(query)
     }
 
-    fn select(*self, query: Query, body: ?*BodyIrBuilder<>, sources: ?Slice<RuntimeDelivery>) -> SelectOutcome {
+    fn select(
+        *self,
+        query: Query,
+        body: ?*BodyIrBuilder<>,
+        sources: ?Slice<RuntimeDelivery>,
+    ) -> SelectOutcome {
         var choice = self.choose(query, 0u32);
         let sink? = body else { return choice.outcome; }
         return choice.outcome while not (choice.outcome matches .selected(_));
@@ -269,7 +307,15 @@ where
         let pool = self.unit.*.pool;
         let ordinary = Vec<?TypeRef>.new();
         let domains = Vec<TypeRef>.new();
-        let (_, env) = pool.canonicalize_open_key(query.trait_decl, query.args, ordinary.as_slice(), query.subject, domains.as_slice());
+        let (_, env) =
+            pool
+                .canonicalize_open_key(
+                    query.trait_decl,
+                    query.args,
+                    ordinary.as_slice(),
+                    query.subject,
+                    domains.as_slice(),
+                );
         let n = pool.env_len(env);
         choice.install(sink, sources, n)
     }

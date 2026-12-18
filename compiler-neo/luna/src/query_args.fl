@@ -90,6 +90,7 @@ fn commands(tree: *Tree) -> !AllocErr void {
             "Inspect the type",
         ];
     let kinds: Array<QueryKind, 6usize> = [.symbol_q, .def_q, .refs_q, .impls_q, .impls_q, .type_q];
+
     for i in 0usize..names.as_slice().len() {
         let action = cli.CliAction.run_driver(.query_cmd(kinds[i].*));
         let node = tree.command(names[i].*, about[i].*, action, .parent = query)!;
@@ -136,11 +137,13 @@ fn parse(args: *Arguments, start: Request) -> &(args, start) ?Request {
                 plan.req.filter = "verbose";
             }
         },
+
         .explain_cmd => {
             return null while args.has("list") == args.has("code");
             plan.req.entry = args.text("code", .fallback = "--list");
             plan.req.filter = args.text("stage");
         },
+
         .query_cmd(_) or .rename_cmd => {
             let target = args.value("target")?;
             if position(target) is pos? do {
@@ -150,9 +153,11 @@ fn parse(args: *Arguments, start: Request) -> &(args, start) ?Request {
                 return null while plan.command matches .query_cmd(.def_q) or .query_cmd(.type_q);
                 plan.req.entry = target;
             }
+
             if args.has("dry-run") {
                 plan.req.write = false;
             }
+
             plan.req.replacement = args.text("replacement");
         },
         .symbolize_cmd => {
@@ -168,6 +173,7 @@ fn parse(args: *Arguments, start: Request) -> &(args, start) ?Request {
                 plan.req.filter = if args.has("lookup") { "--lookup" } else { "--address" }
             }
         },
+
         .outline_cmd => plan.req.filter = if args.has("private") { "private" } else { "public" },
         .expand_cmd => plan.req.entry = args.text("item"),
         _ => return null,
@@ -183,6 +189,7 @@ fn decode(engine: *DriverEngine<>, c: *Request, args: *Arguments) -> i32 {
         let _ = stdin.read_to_string(input.ref)! {
             _ => return EXIT_FAIL,
         }
+
         for line in input.as_str().split("\n") {
             if not line.is_empty() {
                 names.push(String<>.from_str(line));
@@ -199,15 +206,19 @@ fn decode(engine: *DriverEngine<>, c: *Request, args: *Arguments) -> i32 {
     if json {
         out.push_str("[");
     }
+
     for i in 0usize..names.len() {
         var req = c.req.*;
         req.entry = names.get_ref(i).unwrap().as_str();
+
         let result = engine.execute_semantic(.demangle_cmd, req)! {
             _ => return EXIT_FAIL,
         }
+
         if json and i != 0usize {
             out.push_str(",");
         }
+
         out.push_str(result.payload.as_str());
     }
     if json {

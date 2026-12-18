@@ -50,24 +50,29 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
         let text = ty(TermId.TY_STR);
         if self.kind(id) == .symbol {
             let name = self.node(id).name.ok_or(ElabErr.InvalidExpression)!;
+
             return self.emit(n, RawOp.LIT_STR, name.raw_u32().as(u64), text);
         }
         let source = self.check(id, null)!;
         let t = self.value_type(source);
         return source while t.core == TermId.TY_NORETURN;
+
         if t.core == TermId.TY_SYMBOL {
             if self.phase() == .runtime_phase {
                 return self.emit(n, RawOp.UNARY_CONV, luna_body_ir.pack_sub(0u8, source.raw_u32()), text);
             }
+
             return self.emit(n, RawOp.REFLECT_UNARY, pack2(24u32, source.raw_u32()), text);
         }
         let decl = self.nominal(t.core).ok_or(ElabErr.InvalidType)!;
         let file = self.input.*.for_decl(decl).ok_or(ElabErr.UnknownName)!;
         let owner = file.owner(decl).ok_or(ElabErr.InvalidDeclaration)!;
         return error ElabErr.InvalidType while owner.item_tag != .enum_def;
+
         var variants = Vec<HirNodeId>.new();
         infra_headers.leaves(file, owner.node, variants.ref, 0u32)!;
         return error ElabErr.InvalidType while variants.is_empty();
+
         var arms = Vec<luna_body_ir.MatchArm>.new();
         for i in 0usize..variants.len() {
             let key = variants.get(i).unwrap();
@@ -75,21 +80,44 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
             let symbol = item.name.ok_or(ElabErr.InvalidDeclaration)!;
             let arity = item.flags match {
                 5u16 => 0usize,
-                4u16 => file.hir.node(file.hir.child(key, 0usize).ok_or(ElabErr.InvalidDeclaration)!).unwrap().children.len_usize(),
+                4u16 =>
+                    file
+                        .hir
+                        .node(file.hir.child(key, 0usize).ok_or(ElabErr.InvalidDeclaration)!)
+                        .unwrap()
+                        .children
+                        .len_usize(),
                 _ => item.children.len_usize(),
             }
+
             self.unit.*.budgets.spend(1u64 + arity.as(u64))!;
             var fields = Vec<luna_body_ir.PatId>.new();
             for j in 0usize..arity {
-                fields.push(self.unit.*.body.push_pattern(luna_body_ir.RawPatOp.WILD, 0u64, .span = n.span));
+                fields
+                    .push(self.unit.*.body.push_pattern(luna_body_ir.RawPatOp.WILD, 0u64, .span = n.span));
             }
-            let pat = self.unit.*.body.variant_pattern(decl, i.as(u32), fields.as_slice(), .span = n.span)! {
+
+            let pat = self
+                .unit
+                .*
+                .body
+                .variant_pattern(decl, i.as(u32), fields.as_slice(), .span = n.span)! {
                 _ => return error ElabErr.InvalidPattern,
             }
+
             let name = self.emit(n, RawOp.LIT_STR, symbol.raw_u32().as(u64), text);
             arms.push(luna_body_ir.MatchArm { pattern: pat, body: name });
         }
-        let domains = [luna_body_ir.VariantDomain { decl: decl, tag_count: variants.len().as(u32), stable: true, witness: null }];
+
+        let domains =
+            [
+                luna_body_ir.VariantDomain {
+                    decl: decl,
+                    tag_count: variants.len().as(u32),
+                    stable: true,
+                    witness: null,
+                },
+            ];
         self.finish_match(n, source, arms.as_slice(), domains.as_slice(), text, false)
     }
 
@@ -101,18 +129,29 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
         return error ElabErr.InvalidExpression while self.phase() != .comptime_phase;
         let id = self.child(n, 0usize)!;
         let object = ty(TermId.TY_OBJECT);
+
         if self.direct_target(id) is d? do {
             let file = self.input.*.for_decl(d).ok_or(ElabErr.UnknownName)!;
             let owner = file.owner(d).ok_or(ElabErr.InvalidDeclaration)!;
-            if owner.item_tag != .typealias_def or not (owner.attrs.is_empty() and owner.configs.is_empty()) {
+            if
+                owner.item_tag != .typealias_def
+                    or not (owner.attrs.is_empty() and owner.configs.is_empty())
+            {
                 return self.emit(n, RawOp.REFLECT_UNARY, pack2(RawOp.DECL_ATTRIBUTES, d.raw_u32()), object);
             }
         }
+
         let value = self.observe_type(id, null)!;
         let subject = if value.core == TermId.TY_TYPE {
             self.check(id, ty(TermId.TY_TYPE))!
         } else {
-            self.emit(n, RawOp.TYPE_VALUE, pack2(value.core.raw_u32(), value.env.raw_u32()), ty(TermId.TY_TYPE))
+            self
+                .emit(
+                    n,
+                    RawOp.TYPE_VALUE,
+                    pack2(value.core.raw_u32(), value.env.raw_u32()),
+                    ty(TermId.TY_TYPE),
+                )
         }
         self.emit(n, RawOp.REFLECT_UNARY, pack2(RawOp.TYPE_ATTRIBUTES, subject.raw_u32()), object)
     }
@@ -146,29 +185,44 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
 
     -- Ordinary normalization checks every branch. Its typed rows are
     -- provisional: no nested selector or comptime callee may run here.
-    fn observe_type(*self, id: HirNodeId, want: ?TypeRef, .empty_iteration: ?expr_iteration.EmptyIteration = null) -> !ElabErr TypeRef {
+    fn observe_type(
+        *self,
+        id: HirNodeId,
+        want: ?TypeRef,
+        .empty_iteration: ?expr_iteration.EmptyIteration = null,
+    ) -> !ElabErr TypeRef {
         let mark = self.unit.*.begin_trial();
         let warnings = self.unreachable.len();
         var exits = Vec<control.LoopScope>.new();
+
         for i in 0usize..self.loops.len() {
             exits.push(self.loops.get(i).unwrap());
         }
+
         var captures = Vec<usize>.new();
         for i in 0usize..self.frames.len() {
             captures.push(self.frames.get_ref(i).unwrap().captures.len());
         }
+
         let parent = self.checking_inline.*;
         self.checking_inline.* = true;
         let indices = self.indices.len();
-        let checked = if empty_iteration is probe? do { self.empty_tuple_type(probe) } else { self.checked_type(id, want) }
+        let checked = if empty_iteration is probe? do {
+            self.empty_tuple_type(probe)
+        } else {
+            self.checked_type(id, want)
+        }
+
         self.indices.truncate(indices);
         self.checking_inline.* = parent;
         self.unit.*.rollback_trial(mark);
         self.unreachable.truncate(warnings);
         self.loops.truncate(exits.len());
+
         for i in 0usize..exits.len() {
             self.loops.set(i, exits.get(i).unwrap());
         }
+
         self.frames.truncate(captures.len());
         for i in 0usize..captures.len() {
             self.frames.get_ref(i).unwrap().captures.truncate(captures.get(i).unwrap());
@@ -184,9 +238,11 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
             if self.tuple_view(iteration)! is indexed? do {
                 return self.tuple_iteration(iteration, indexed);
             }
+
             if self.checking_inline.* or self.phase() == .comptime_phase {
                 return self.checked_iteration(iteration);
             }
+
             let _ = self.observe_type(self.site.*, want)!;
             return self.expand_iteration(iteration);
         }
@@ -197,33 +253,41 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
         if self.checking_inline.* or self.phase() == .comptime_phase {
             return self.check(id, want);
         }
+
         let _ = self.observe_type(id, want)!;
         let control = self.node(id);
         self.kind(id) match {
             .if_expr => {
                 let yes = self.child(control, 1usize)!;
                 return error ElabErr.InvalidPattern while self.node(yes).element matches .pattern(_);
+
                 let active = self.inline_condition(self.child(control, 0usize)!)!;
                 if active {
                     return self.check(yes, want);
                 }
+
                 if control.children.len == 3u32 {
                     return self.check(self.child(control, 2usize)!, want);
                 }
             },
+
             .when_expr => {
                 for i in 0usize..control.children.len_usize() {
                     let arm = self.node(self.child(control, i)!);
+
                     if arm.children.len == 1u32 {
-                        return error ElabErr.InvalidControlFlow while i + 1usize != control.children.len_usize();
+                        return error ElabErr.InvalidControlFlow while i + 1usize
+                            != control.children.len_usize();
                         return self.check(self.child(arm, 0usize)!, want);
                     }
+
                     let active = self.inline_condition(self.child(arm, 0usize)!)!;
                     if active {
                         return self.check(self.child(arm, 1usize)!, want);
                     }
                 }
             },
+
             _ => return error ElabErr.InvalidControlFlow,
         }
         self.emit(n, RawOp.UNIT, 0u64, ty(TermId.TY_VOID))
@@ -236,23 +300,42 @@ test cell_views_are_spec_only_and_validate_their_place {
     std.panic.assert(expr_tests.contains(place.ref, RawOp.MEM_SPEC_UNARY));
     let address = expr_tests.program("spec fn spot(p:*u32) -> MemoryView { p'refcell }", code.ref).unwrap();
     std.panic.assert(expr_tests.contains(address.ref, RawOp.MEM_REF_CELL_VIEW));
-    std.panic.assert(expr_tests.program("spec fn bad(n:u32) -> MemoryView { n'refcell }", code.ref) matches error ElabErr.InvalidType);
-    std.panic.assert(expr_tests.program("fn bad(n:u32) -> MemoryView { n'cell }", code.ref) matches error ElabErr.InvalidExpression);
+    std
+        .panic
+        .assert(
+            expr_tests.program("spec fn bad(n:u32) -> MemoryView { n'refcell }", code.ref)
+                matches error ElabErr.InvalidType,
+        );
+    std
+        .panic
+        .assert(
+            expr_tests.program("fn bad(n:u32) -> MemoryView { n'cell }", code.ref)
+                matches error ElabErr.InvalidExpression,
+        );
 }
 
 test enum_tag_names_preserve_payload_evaluation_and_declaration_identity {
     var code = 0u16;
-    let body = expr_tests.program("enum Event { empty, number(u32), } fn name(x:Event) -> str { x'tag_name }", code.ref).unwrap();
+    let body =
+        expr_tests
+            .program("enum Event { empty, number(u32), } fn name(x:Event) -> str { x'tag_name }", code.ref)
+            .unwrap();
     std.panic.assert(expr_tests.contains(body.ref, RawOp.MATCH));
     let checked =
         expr_tests
             .program(
-                "enum Event { empty, number(u32), } fn run() -> u32 { inline if Event.number(4u32)'tag_name == \"number\" {42u32} else {0u32} }",
+                "enum Event { empty, number(u32), } fn run() -> u32 { inline if "
+                "Event.number(4u32)'tag_name == \"number\" {42u32} else {0u32} }",
                 code.ref,
             )
             .unwrap();
     std.panic.assert_eq(literals.literal_index(checked.ref, ExprId.new(0u32).unwrap()).unwrap(), 42u64);
-    std.panic.assert(expr_tests.program("fn bad(n:u32) -> str { n'tag_name }", code.ref) matches error ElabErr.InvalidType);
+    std
+        .panic
+        .assert(
+            expr_tests.program("fn bad(n:u32) -> str { n'tag_name }", code.ref)
+                matches error ElabErr.InvalidType,
+        );
 }
 
 test symbol_tag_name_is_text_for_a_comptime_parameter {
@@ -262,7 +345,8 @@ test symbol_tag_name_is_text_for_a_comptime_parameter {
     let converted =
         expr_tests
             .program(
-                "comptime fn as_text(s:Symbol) -> str { s'tag_name } fn run() -> u32 { inline if as_text(.ready) == \"ready\" {42u32} else {0u32} }",
+                "comptime fn as_text(s:Symbol) -> str { s'tag_name } fn run() -> u32 { inline if "
+                "as_text(.ready) == \"ready\" {42u32} else {0u32} }",
                 code.ref,
             )
             .unwrap();

@@ -4,7 +4,15 @@
     dependency-first order, with a closed sysroot prefix.
 -}
 use luna_base.{PackageId, StringPool, SymId, str_as_bytes}
-use manifest.{DepSpec, ManifestErr, PackageManifest, ResolvedPackage, WorkspaceGraph, is_implicit_prelude_sysroot_pkg, parse_package_manifest}
+use manifest.{
+    DepSpec,
+    ManifestErr,
+    PackageManifest,
+    ResolvedPackage,
+    WorkspaceGraph,
+    is_implicit_prelude_sysroot_pkg,
+    parse_package_manifest,
+}
 use ordered_map.OrderedMap;
 use paths.{canonical, check_relative, parent}
 use semver_kit.{VersionRef, VersionReq}
@@ -136,7 +144,13 @@ impl Graph {
             }
             let entry = join_paths(root.as_str(), "lib.fl");
             return error ManifestErr.MissingSysroot while not std.fs.path_exists(entry.as_str());
-            var node = Node.new(self.intern(names[i].*)!, self.intern(root.as_str())!, self.intern(entry.as_str())!);
+            var node =
+                Node
+                    .new(
+                        self.intern(names[i].*)!,
+                        self.intern(root.as_str())!,
+                        self.intern(entry.as_str())!,
+                    );
             node.sysroot = true;
             node.selected = true;
             let _ = self.insert(node)!;
@@ -197,12 +211,16 @@ impl Graph {
         var req = request;
         var root = dir;
         if request.inherited {
-            let shared? = self.shared.get(request.name).or_opt(self.shared.get(request.alias)) else { return error ManifestErr.MissingMember; }
+            let shared? = self.shared.get(request.name).or_opt(self.shared.get(request.alias)) else {
+                return error ManifestErr.MissingMember;
+            }
+
             return error ManifestErr.ParseFailed while shared.inherited;
             req = shared;
             if request.name != request.alias {
                 req.name = request.name;
             }
+
             if req.path.is_some() {
                 root = self.umbrella.ok_or(ManifestErr.MissingMember)!;
             }
@@ -211,19 +229,25 @@ impl Graph {
         -- std is recorded as a symbolic edge in project metadata and locks.
         -- Compilation still requires a real sysroot package and ID.
         return null while self.manifest_only.* and self.text(req.name) == "std" and req.path.is_none();
+
         let target = self.target(root, req)!;
         let found = self.nodes[target];
-        return error ManifestErr.ForbiddenImplicitBuiltinDep while is_implicit_prelude_sysroot_pkg(self.text(found.name.*));
+        return error ManifestErr.ForbiddenImplicitBuiltinDep while is_implicit_prelude_sysroot_pkg(
+            self.text(found.name.*),
+        );
         return error ManifestErr.ParseFailed while req.path.is_some() and self.text(found.name.*) == "std";
         return error ManifestErr.MissingMember while found.name.* != req.name and req.alias != req.name;
+
         let requirement? = req.requirement else { return target; }
         let version? = found.version.* else { return target; }
         let constraint = VersionReq.parse(self.text(requirement))! {
             _ => return error ManifestErr.InvalidSemver,
         }
+
         let actual = VersionRef.parse(self.text(version))! {
             _ => return error ManifestErr.InvalidSemver,
         }
+
         return error ManifestErr.InvalidSemver while not constraint.matches_ref(actual);
         target
     }
@@ -289,32 +313,39 @@ impl Graph {
         for i in self.sysroot_count.*..self.nodes.len() {
             self.nodes[i].id.* = null;
         }
+
         for i in 0usize..self.sysroot_count.* {
             self.nodes[i].id.* = PackageId.new(i.as(u16));
             sorted.push(i);
         }
+
         while true {
             var best: ?usize = null;
             var blocked: ?usize = null;
+
             for i in self.sysroot_count.*..self.nodes.len() {
                 continue while not self.nodes[i].selected.* or self.nodes[i].id.*.is_some();
                 if self.blocked_by(i).is_some() {
                     blocked = i;
                     continue;
                 }
+
                 if best.is_none() or self.precedes(i, best.unwrap()) {
                     best = i;
                 }
             }
+
             if best is idx? do {
                 self.nodes[idx].id.* = PackageId.new(sorted.len().as(u16));
                 sorted.push(idx);
                 continue;
             }
+
             let start? = blocked else { break; }
             if cycle_path is report? do {
                 self.cycle(start, report);
             }
+
             return error ManifestErr.CyclicDependency;
         }
         sorted
@@ -324,7 +355,10 @@ impl Graph {
         *self,
         primary: usize,
         cycle_path: ?*String,
-    ) -> ![ManifestErr, AllocErr] WorkspaceGraph<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    ) -> ![
+        ManifestErr,
+        AllocErr,
+    ] WorkspaceGraph<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
         let order = self.order(cycle_path)!;
         var packages = Vec<ResolvedPackage<.A = A, .allocator = alloc>, .A = A, .allocator = alloc>.new();
         for i in 0usize..order.len() {
@@ -332,19 +366,22 @@ impl Graph {
             var ids = Vec<PackageId, .A = A, .allocator = alloc>.new();
             var dev = Vec<bool, .A = A, .allocator = alloc>.new();
             var aliases = Vec<String<.A = A, .allocator = alloc>, .A = A, .allocator = alloc>.new();
+
             for j in 0usize..src.edges.len() {
                 let edge = src.edges[j].*;
                 ids.try_push(self.nodes[edge.to].id.*.unwrap())!;
                 dev.try_push(edge.dev)!;
                 aliases.try_push(String<.A = A, .allocator = alloc>.try_from_str(self.text(edge.alias))!)!;
             }
+
             packages
                 .try_push(
                     ResolvedPackage<.A = A, .allocator = alloc> {
                         id: src.id.*.unwrap(),
                         name: String<.A = A, .allocator = alloc>.try_from_str(self.text(src.name.*))!,
                         root_dir: String<.A = A, .allocator = alloc>.try_from_str(self.text(src.root.*))!,
-                        entry_file: String<.A = A, .allocator = alloc>.try_from_str(self.text(src.entry.*))!,
+                        entry_file: String<.A = A, .allocator = alloc>
+                            .try_from_str(self.text(src.entry.*))!,
                         is_sysroot: src.sysroot.*,
                         selected_root: src.selected_root.*,
                         default_member: src.default_member.*,
@@ -356,13 +393,20 @@ impl Graph {
                     },
                 )!;
         }
+
         var file: ?String<.A = A, .allocator = alloc> = null;
         if self.umbrella_file.* is path? do {
             file = String<.A = A, .allocator = alloc>.try_from_str(self.text(path))!;
         }
+
         let index = if packages.is_empty() { 0usize } else { self.nodes[primary].id.*.unwrap().index() }
         WorkspaceGraph<
             .A = A,
-            .allocator = alloc> { packages: packages, primary_index: index, sysroot_count: self.sysroot_count.*, umbrella_file: file }
+            .allocator = alloc> {
+            packages: packages,
+            primary_index: index,
+            sysroot_count: self.sysroot_count.*,
+            umbrella_file: file,
+        }
     }
 }

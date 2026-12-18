@@ -71,6 +71,7 @@ impl:compound Reader {
                     bindings: self.span(start + env, self.count(2usize)?)?,
                 }
             },
+
             41u8 => .simple { callee: self.expr(x)?, arguments: self.series(1usize, self.count(0usize)?)? },
             42u8 => {
                 let flag: ?u32 = if x == u32.MAX { null } else { x }
@@ -81,10 +82,12 @@ impl:compound Reader {
                     inputs: self.series(3usize, self.count(2usize)?)?,
                 }
             },
+
             43u8 => {
                 let n = self.count(5usize)?;
                 let evidence = self.word(1usize)?;
                 return null while evidence == 0u32;
+
                 let slot = WitnessIdx.new(evidence - 1u32)?;
                 return null while slot.index() >= self.witnesses.*;
                 .dyn_cast {
@@ -97,6 +100,7 @@ impl:compound Reader {
                     env_terms: self.span(6usize + n, n)?,
                 }
             },
+
             44u8 => {
                 let n = self.count(4usize)?;
                 .dyn_call {
@@ -108,21 +112,29 @@ impl:compound Reader {
                     bindings: self.span(6usize + 2usize * n, self.count(5usize)?)?,
                 }
             },
+
             57u8 => {
                 let n = self.count(0usize)?;
                 let env = RuntimeEnvId.new(self.word(1usize)?)?;
                 let types = self.span(2usize, 2usize * n)?;
+
                 for i in 0usize..n {
                     let _ = self.ty(2usize + i * 2usize)?;
                 }
                 .function { decl: DeclId.new(x)?, arguments: InstanceArgs { types: types, runtime: env } }
             },
+
             58u8 or 59u8 => {
                 let method = self.op.raw.* == 58u8;
                 let offset = if method { 5usize } else { 4usize }
                 let n = self.count(1usize)?;
                 let args = self.span(offset, 2usize * n)?;
-                let m: ?ExtraSlice = if method { self.span(offset + 2usize * n, 2usize * self.count(2usize)?)? } else { null }
+                let m: ?ExtraSlice = if method {
+                    self.span(offset + 2usize * n, 2usize * self.count(2usize)?)?
+                } else {
+                    null
+                }
+
                 CallExpr.method {
                     member: DeclId.new(x)?,
                     iface: DeclId.new(self.word(0usize)?)?,
@@ -131,6 +143,7 @@ impl:compound Reader {
                     method_arguments: m,
                 }
             },
+
             60u8 => {
                 let before = self.count(0usize)?;
                 let n = self.count(1usize)?;
@@ -141,25 +154,38 @@ impl:compound Reader {
                     observations: self.span(3usize + before + n, 2usize * self.count(2usize)?)?,
                 }
             },
-            61u8 => .planned { decl: DeclId.new(x)?, has_plan: self.word(0usize)? != 0u32, arguments: self.nf_args(2usize, self.count(1usize)?)? },
+
+            61u8 =>
+                .planned {
+                    decl: DeclId.new(x)?,
+                    has_plan: self.word(0usize)? != 0u32,
+                    arguments: self.nf_args(2usize, self.count(1usize)?)?,
+                },
+
             _ => null,
         }
     }
 
     fn error_op(*self) -> ?ErrorExpr {
         let x = self.x.*;
-        return .convert { conversion: self.sub()?, value: self.expr(self.y.*)? } while self.op.raw.* == 20u8;
+        return .convert {
+            conversion: self.sub()?,
+            value: self.expr(self.y.*)?,
+        } while self.op.raw.* == 20u8;
         return .propagate(self.expr(x)?) while self.op.raw.* == 161u8;
+
         for j in 0usize..2usize {
             let index = 2usize * j;
             let p = self.word(index)?;
             let e = self.word(index + 1usize)?;
             return null while p == u32.MAX != (e == u32.MAX);
+
             if p != u32.MAX {
                 let _ = self.pat(p)?;
                 let _ = self.expr(e)?;
             }
         }
+
         let n = self.count(4usize)?;
         let range = self.span(5usize, n * 2usize)?;
         for j in 0usize..n {
@@ -181,7 +207,12 @@ impl:compound Reader {
         let x = self.x.*;
         self.op.raw.* match {
             21u8 => .resume_with(self.expr(x)?),
-            22u8 => .computation { body: self.expr(x)?, effects: self.span(1usize, 2usize * self.count(0usize)?)? },
+            22u8 =>
+                .computation {
+                    body: self.expr(x)?,
+                    effects: self.span(1usize, 2usize * self.count(0usize)?)?,
+                },
+
             23u8 => .run { computation: self.expr(x)?, slots: self.span(1usize, self.count(0usize)?)? },
             24u8 =>
                 .request {
@@ -192,9 +223,11 @@ impl:compound Reader {
                     signature: self.ty(2usize)?,
                     arguments: self.series(5usize, self.count(4usize)?)?,
                 },
+
             25u8 => {
                 let n = self.count(0usize)?;
                 var offset = 2usize;
+
                 for j in 0usize..n {
                     let _ = DeclId.new(self.word(offset)?)?;
                     let _ = self.ty(offset + 4usize)?;
@@ -206,6 +239,7 @@ impl:compound Reader {
                     outer: self.span(offset, self.count(1usize)? * 2usize)?,
                 }
             },
+
             163u8 => .propagate(self.expr(x)?),
             167u8 => .async_op(self.expr(x)?),
             168u8 =>
@@ -215,6 +249,7 @@ impl:compound Reader {
                     acquire: self.expr(self.word(1usize)?)?,
                     release: self.expr(self.word(2usize)?)?,
                 },
+
             _ => null,
         }
     }

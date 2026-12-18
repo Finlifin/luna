@@ -49,7 +49,13 @@ impl Temporary {
 }
 
 impl:sequences Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
-    fn materialize(*self, n: HirNode, v: ExprId, .mutable: bool = false, .is_comptime: bool = false) -> !ElabErr Temporary {
+    fn materialize(
+        *self,
+        n: HirNode,
+        v: ExprId,
+        .mutable: bool = false,
+        .is_comptime: bool = false,
+    ) -> !ElabErr Temporary {
         let temp = self.declare(SymId.EMPTY, self.value_type(v), mutable, is_comptime)!;
         let _ = self.unit.*.slots.pop();
         let binding = self.emit(n, RawOp.LET, pack2(temp.raw_u32(), v.raw_u32()), ty(TermId.TY_VOID));
@@ -86,25 +92,30 @@ impl:sequences Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         let decl = DeclId.new(fc.pool.extra_word(core, 0usize).unwrap()).ok_or(ElabErr.InvalidType)!;
         let mut_fields = Vec<TypeRef>.new();
         var shape = Sequence { len: 0usize, fields: mut_fields }
+
         if builtin_binding(fc, self.input.*, "Array") == decl {
             return error ElabErr.InvalidType while fc.pool.extra_word(core, 1usize) != 2u32;
             let n = self.signature_term(core, 3usize)!;
             return error ElabErr.InvalidType while fc.pool.tag_of(n) != RawTermTag.VAL_INT;
             shape.len = fc.pool.data_of(n).as(usize);
             shape.element = self.component(t, self.signature_term(core, 2usize)!);
+
             return shape;
         }
         return error ElabErr.InvalidType while builtin_binding(fc, self.input.*, "Tuple") != decl;
+
         for i in 2usize..fc.pool.extra_slice(core).len_usize() {
             let arg = self.signature_term(core, i)!;
             let fields = fc.pool.product_items(arg)! {
                 _ => return error ElabErr.InvalidType,
             }
+
             for j in 0usize..fields.len() {
                 let field = self.component(t, fields.get(j).unwrap());
                 shape.fields.push(field);
             }
         }
+
         shape.len = shape.fields.len();
         shape
     }
@@ -114,15 +125,26 @@ impl:sequences Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         for i in 0usize..types.len() {
             pure_values = pure_values and not types[i].*.has_runtime_env();
         }
+
         if pure_values {
             for i in 0usize..types.len() {
                 cores.push(types[i].core.*);
             }
+
             return RuntimeEnvId.EMPTY;
         }
         let ordinary = Vec<?TypeRef>.new();
         let empty = Vec<TypeRef>.new();
-        let (key, env) = fc.pool.canonicalize_open_key(self.unit.*.owner.*, types, ordinary.as_slice(), ty(TermId.TY_VOID), empty.as_slice());
+        let (key, env) =
+            fc
+                .pool
+                .canonicalize_open_key(
+                    self.unit.*.owner.*,
+                    types,
+                    ordinary.as_slice(),
+                    ty(TermId.TY_VOID),
+                    empty.as_slice(),
+                );
         for i in 0usize..types.len() {
             cores.push(fc.pool.key_term(key.decl_inputs, i).unwrap());
         }
@@ -143,7 +165,8 @@ impl:sequences Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
     -- This is independent of its public name and the element may be any
     -- legal comptime type, including another collection.
     fn list_element(*self, t: TypeRef) -> ?TypeRef {
-        return null while self.phase() != .comptime_phase or fc.pool.tag_of(t.core) != RawTermTag.NORMAL_FORM_TYPE;
+        return null while self.phase() != .comptime_phase
+            or fc.pool.tag_of(t.core) != RawTermTag.NORMAL_FORM_TYPE;
         let head = infra_reflect.head(fc, t.core)?;
         let symbol = ingest.compiler_symbol(self.input.*, head)?;
         return null while fc.strings.get(symbol) != "List" or fc.pool.extra_word(t.core, 1usize) != 1u32;
@@ -154,29 +177,43 @@ impl:sequences Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
     -- Only the defining compiler symbol authorizes the intrinsic. Instantiate
     -- its declared domains with the checked type argument before giving any
     -- collection literal a contextual type.
-    fn collection_call(*self, n: HirNode, decl: DeclId, sig: TermId, args: Slice<calls.Argument>) -> !ElabErr ?ExprId {
+    fn collection_call(
+        *self,
+        n: HirNode,
+        decl: DeclId,
+        sig: TermId,
+        args: Slice<calls.Argument>,
+    ) -> !ElabErr ?ExprId {
         let symbol? = ingest.compiler_symbol(self.input.*, decl) else { return null; }
         let name = fc.strings.get(symbol).unwrap_or("");
         let length = name == "list_length";
         return null while not length and name != "list_concat";
-        return error ElabErr.InvalidCall while self.phase() != .comptime_phase or args.len() != length.select(2usize, 3usize);
+        return error ElabErr.InvalidCall while self.phase() != .comptime_phase
+            or args.len() != length.select(2usize, 3usize);
         return error ElabErr.InvalidType while self.signature_term(sig, 2usize)! != TermId.TY_TYPE;
+
         for i in 0usize..args.len() {
-            return error ElabErr.InvalidCall while args[i].index.* != i or args[i].defaulted.* or args[i].via_protocol.*;
+            return error ElabErr.InvalidCall while args[i].index.* != i
+                or args[i].defaulted.*
+                or args[i].via_protocol.*;
         }
+
         let domain = self.check(args[0usize].source.*, ty(TermId.TY_TYPE))!;
         let t = type_argument(self.unit.*.body.body, domain)!;
         let subst = [t];
         let seq = fc.pool.subst_term(self.signature_term(sig, 3usize)!, subst.as_slice());
         return error ElabErr.InvalidType while self.list_element(seq) != t;
+
         let result = fc.pool.subst_term(self.signature_term(sig, 0usize)!, subst.as_slice());
         let left = self.check(args[1usize].source.*, seq)!;
         if length {
             return error ElabErr.InvalidType while result != ty(TermId.TY_INTEGER);
+
             return self.emit(n, RawOp.REFLECT_UNARY, pack2(0u32, left.raw_u32()), result);
         }
         let second = fc.pool.subst_term(self.signature_term(sig, 4usize)!, subst.as_slice());
         return error ElabErr.InvalidType while seq != result or seq != second;
+
         let right = self.check(args[2usize].source.*, second)!;
         self.emit(n, RawOp.LIST_CONCAT, pack2(left.raw_u32(), right.raw_u32()), result)
     }
@@ -218,31 +255,38 @@ impl:sequences Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         var expected = Sequence { len: 0usize, fields: Vec<TypeRef>.new() }
         let target = self.operand_type(want);
         var list: ?TypeRef = null;
+
         if target is t? do {
             if array {
                 list = self.list_element(t);
             }
+
             if list.is_none() {
                 expected = self.shape(t)!;
                 return error ElabErr.TypeMismatch while expected.element.is_some() != array;
             }
         }
+
         let expanded = self.has_spread(n)!;
         var steps = Vec<ExprId>.new();
         var values = Vec<ExprId>.new();
+
         for i in 0usize..n.children.len_usize() {
             let id = self.child(n, i)!;
             let v = self.node(id);
+
             if v.element matches .clause(.expand_argument) {
                 let arg = self.check(self.child(v, 0usize)!, null)!;
                 let temp = self.materialize(v, arg)!.append(steps.ref);
                 self.expand_sequence(v, temp, values.ref)!;
                 continue;
             }
+
             var hint = if list.is_some() { list } else { expected.ref.at(values.len()) }
             if hint.is_none() and array and not values.is_empty() {
                 hint = self.value_type(values.get(0usize).unwrap());
             }
+
             let value = self.check(id, hint)!;
             if expanded {
                 values.push(self.materialize(v, value)!.append(steps.ref));
@@ -250,35 +294,53 @@ impl:sequences Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
                 values.push(value);
             }
         }
-        return error ElabErr.TypeMismatch while list.is_none() and target.is_some() and values.len() != expected.len;
+
+        return error ElabErr.TypeMismatch while list.is_none()
+            and target.is_some()
+            and values.len() != expected.len;
         var terms = Vec<TypeRef>.new();
         var fields = Vec<BodyOperand>.new();
+
         for i in 0usize..values.len() {
             let value = values.get(i).unwrap();
             let t = self.value_type(value);
+
             if expected.ref.at(i) is known? do {
                 return error ElabErr.TypeMismatch while known != t;
             }
+
             if array and i != 0usize {
                 return error ElabErr.TypeMismatch while terms.get(0usize) != t;
             } else {
                 terms.push(t);
             }
+
             fields.push(.expr(value));
         }
         if list.is_some() {
-            let v = self.packet(n, RawOp.TYPE_LIST, .word(fields.len().as(u32)), fields.as_slice(), target.unwrap())!;
+            let v =
+                self
+                    .packet(
+                        n,
+                        RawOp.TYPE_LIST,
+                        .word(fields.len().as(u32)),
+                        fields.as_slice(),
+                        target.unwrap(),
+                    )!;
             return self.finish_steps(n, steps.as_slice(), v);
         }
+
         let binding = if array { "Array" } else { "Tuple" }
         let head = builtin_binding(fc, self.input.*, binding).ok_or(ElabErr.UnknownName)!;
         if array {
             if terms.is_empty() {
                 terms.push(expected.element.ok_or(ElabErr.UnresolvedMandatoryObligation)!);
             }
+
             let n = fc.pool.alloc_term(RawTermTag.VAL_INT, values.len().as(u32));
             terms.push(ty(n));
         }
+
         let t = self.literal_instance(head, terms.as_slice())!;
         let op = if array { RawOp.ARRAY } else { RawOp.TUPLE }
         let value = self.packet(n, op, .word(fields.len().as(u32)), fields.as_slice(), t)!;

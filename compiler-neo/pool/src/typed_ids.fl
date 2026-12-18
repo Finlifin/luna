@@ -24,8 +24,11 @@ pub struct TermHandle where Domain {
 }
 
 pub typealias TypeId = TermHandle<TypeDomain>;
+
 pub typealias ValId = TermHandle<ValueDomain>;
+
 pub typealias ErrorRowId = TermHandle<ErrorDomain>;
+
 pub typealias EffectRowId = TermHandle<EffectDomain>;
 
 derive Clone, Copy, Eq, Ord, Hash, Debug for TermHandle<Domain> where Domain;
@@ -36,13 +39,17 @@ impl Sync for TermHandle<Domain> where Domain {}
 
 unsafe impl OptionCase for TermHandle<Domain> where Domain {
     pure fn option_case_is_some(*self) -> bool = self.raw.*.raw_u32() != u32.MAX;
+
     unsafe fn option_case_null() -> Self = TermHandle<Domain> { raw: TermId { raw: u32.MAX } }
 }
 
 impl TermHandle<Domain> where Domain {
     pub pure fn term(self) -> TermId = self.raw;
 
-    pub fn from_term(pool: *SemanticPool<.A = A, .allocator = alloc>, id: TermId) -> ?Self where A :- Allocator, quote alloc: lift *A {
+    pub fn from_term(
+        pool: *SemanticPool<.A = A, .allocator = alloc>,
+        id: TermId,
+    ) -> ?Self where A :- Allocator, quote alloc: lift *A {
         return null while not pool.contains(id);
         let tag = pool.tag_of(id);
         inline when {
@@ -112,13 +119,18 @@ pub enum FrozenConstant {
 derive Clone, Copy, Eq, Debug for FrozenConstant;
 
 impl FrozenConstant {
-    pub fn from_term(pool: *SemanticPool<.A = A, .allocator = alloc>, id: TermId) -> ?Self where A :- Allocator, quote alloc: lift *A {
+    pub fn from_term(
+        pool: *SemanticPool<.A = A, .allocator = alloc>,
+        id: TermId,
+    ) -> ?Self where A :- Allocator, quote alloc: lift *A {
         return null while not pool.contains(id);
         let tag = pool.tag_of(id);
         when {
             tag == RawTermTag.ERROR_ROW => Self.errors(ErrorRowId.from_term(pool, id)?),
             tag == RawTermTag.EFFECT_ROW => Self.effects(EffectRowId.from_term(pool, id)?),
-            tag == RawTermTag.RUNTIME_GLOBAL => Self.static_address(TermHandle<GlobalAddressDomain>.from_term(pool, id)?),
+            tag
+                == RawTermTag.RUNTIME_GLOBAL =>
+                Self.static_address(TermHandle<GlobalAddressDomain>.from_term(pool, id)?),
             pool.sort(id) == Sort.ty => Self.type_value(TypeId.from_term(pool, id)?),
             else => Self.value(ValId.from_term(pool, id)?),
         }

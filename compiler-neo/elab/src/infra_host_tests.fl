@@ -13,7 +13,11 @@ use unit_elab.ElabErr;
 
 test host_uses_published_bytecode_and_infers_constant_types {
     var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
-    let hir = frontend("pub pure comptime fn twice(x: u32) -> u32 { x + x } pub const answer = twice(21u32);", fc.ref.strings);
+    let hir =
+        frontend(
+            "pub pure comptime fn twice(x: u32) -> u32 { x + x } pub const answer = twice(21u32);",
+            fc.ref.strings,
+        );
     let input = UnitInput.new(hir.ref, ingest_file(fc.ref, hir.ref)).unwrap();
     var pt = PerThread<fc.ref>.new(0u8);
     register(input, pt.ref);
@@ -32,7 +36,8 @@ test host_uses_published_bytecode_and_infers_constant_types {
 
 test host_memo_is_pure_and_checks_budget {
     var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
-    let hir = frontend("struct Header {} pub pure comptime fn twice(x: u32) -> u32 { x + x }", fc.ref.strings);
+    let hir =
+        frontend("struct Header {} pub pure comptime fn twice(x: u32) -> u32 { x + x }", fc.ref.strings);
     let input = UnitInput.new(hir.ref, ingest_file(fc.ref, hir.ref)).unwrap();
     var pt = PerThread<fc.ref>.new(0u8);
     register(input, pt.ref);
@@ -53,7 +58,14 @@ test host_memo_is_pure_and_checks_budget {
     var code = 0u16;
     let span = input.span(input.owner(id).unwrap().body.unwrap());
     std.panic.assert(span.start > 0u32);
-    let exhausted = eval_frozen(pt.ref, body.ref, args.as_slice(), cap.ref, .memo = memo.ref, .input = input)# {
+    let exhausted = eval_frozen(
+        pt.ref,
+        body.ref,
+        args.as_slice(),
+        cap.ref,
+        .memo = memo.ref,
+        .input = input,
+    )# {
         emit_diag(d) => {
             code = d.code.number;
             std.panic.assert_eq(d.primary, span);
@@ -68,7 +80,12 @@ test vm_events_use_item_offsets_and_preserve_expansion_identity {
     let origin = luna_base.DiagSpan.new(file, 90u32, 0u32);
     let fallback = luna_base.DiagSpan.new(file, 114u32, 28u32);
     let rel = luna_base.ItemRelSpan.direct(30u32, 4u32).unwrap();
-    std.panic.assert_eq(infra_eval.event_span(origin, fallback, rel), luna_base.DiagSpan.new(file, 120u32, 4u32));
+    std
+        .panic
+        .assert_eq(
+            infra_eval.event_span(origin, fallback, rel),
+            luna_base.DiagSpan.new(file, 120u32, 4u32),
+        );
     let expansion = luna_base.ExpansionId.new(17u32).unwrap();
     let event = infra_eval.event_span(origin, fallback, luna_base.ItemRelSpan.from_expansion(expansion));
     std.panic.assert_eq(event.start, origin.start);
@@ -83,14 +100,22 @@ test type_member_calls_use_the_vm_and_the_selected_target {
     var fc = Fcu<>.new(target);
     let file =
         frontend(
-            "struct Data { value:u16, } const width:usize = Type.size_of(usize); const yes:bool = Type.predicates.is_integer(u8); const has:bool = Type.predicates.has_field(Data, .value); const absent:bool = Type.predicates.has_field(Data, .absent);",
+            "struct Data { value:u16, } const width:usize = Type.size_of(usize); const yes:bool = "
+            "Type.predicates.is_integer(u8); const has:bool = Type.predicates.has_field(Data, "
+            ".value); const absent:bool = Type.predicates.has_field(Data, .absent);",
             fc.ref.strings,
         );
     let input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
     var pt = PerThread<fc.ref>.new(0u8);
     register(input, pt.ref);
     let names = ["width", "yes", "has", "absent"];
-    let expected = [fc.ref.pool.alloc_term(RawTermTag.VAL_INT, 4u32), TermId.VAL_TRUE, TermId.VAL_TRUE, TermId.VAL_FALSE];
+    let expected =
+        [
+            fc.ref.pool.alloc_term(RawTermTag.VAL_INT, 4u32),
+            TermId.VAL_TRUE,
+            TermId.VAL_TRUE,
+            TermId.VAL_FALSE,
+        ];
     for i in 0usize..names.len() {
         let id = infra_tests.find(fc.ref, input, names[i].*);
         let result = elaborate_const_val(pt.ref, input, id)# {
@@ -106,7 +131,12 @@ test checked_conversions_freeze_scalars_and_reject_invalid_ranges {
     var fc = Fcu<>.new(target);
     let file =
         frontend(
-            "const scalar: comptime fn(u32) -> ?char = .try_integer_convert'builtin; const signed: comptime fn(u32) -> ?i8 = .try_integer_convert'builtin; const offset: comptime fn(u64) -> ?usize = .try_integer_convert'builtin; const max = scalar(1114111u32); const surrogate = scalar(55296u32); const limit = scalar(1114112u32); const valid = signed(127u32); const invalid = signed(128u32); const fits = offset(4294967295u64); const over = offset(4294967296u64);",
+            "const scalar: comptime fn(u32) -> ?char = .try_integer_convert'builtin; const signed: "
+            "comptime fn(u32) -> ?i8 = .try_integer_convert'builtin; const offset: comptime fn(u64) "
+            "-> ?usize = .try_integer_convert'builtin; const max = scalar(1114111u32); const "
+            "surrogate = scalar(55296u32); const limit = scalar(1114112u32); const valid = "
+            "signed(127u32); const invalid = signed(128u32); const fits = offset(4294967295u64); "
+            "const over = offset(4294967296u64);",
             fc.ref.strings,
         );
     var input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
@@ -121,7 +151,12 @@ test checked_conversions_freeze_scalars_and_reject_invalid_ranges {
         }
         let value = result.unwrap();
         let some = i == 0usize or i == 3usize or i == 5usize;
-        std.panic.assert_eq(fc.ref.pool.tag_of(value), if some { RawTermTag.VAL_OPT_SOME } else { RawTermTag.VAL_OPT_NONE });
+        std
+            .panic
+            .assert_eq(
+                fc.ref.pool.tag_of(value),
+                if some { RawTermTag.VAL_OPT_SOME } else { RawTermTag.VAL_OPT_NONE },
+            );
         if i == 0usize {
             let child = TermId.from_raw(fc.ref.pool.extra_word(value, 1usize).unwrap()).unwrap();
             std.panic.assert_eq(child, fc.ref.pool.alloc_term(RawTermTag.VAL_CHAR, 1114111u32));
@@ -135,7 +170,9 @@ test wrapping_intrinsics_use_the_observed_target_pointer_width {
     var fc = Fcu<>.new(target);
     let file =
         frontend(
-            "pub const mark = { __flurry_intrinsic_enum: true } ^attrs.compilation.mark enum Scalar { wrapping_sub, } const high:usize = unsafe { Scalar.wrapping_sub'intrinsic(0usize,1usize).as(usize) };",
+            "pub const mark = { __flurry_intrinsic_enum: true } ^attrs.compilation.mark enum Scalar { "
+            "wrapping_sub, } const high:usize = unsafe { "
+            "Scalar.wrapping_sub'intrinsic(0usize,1usize).as(usize) };",
             fc.ref.strings,
         );
     var input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
@@ -156,7 +193,10 @@ test centralized_field_bindings_query_nominal_shapes_through_the_vm {
     var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
     let file =
         frontend(
-            "struct Data { value:u16, } enum Tag { first, second(u64), } pure comptime fn Field(t:Type,k:Symbol) -> Type { .struct_field_type'builtin(t,k) } pure comptime fn Payload(t:Type,v:usize,k:usize) -> Type { .variant_field_type'builtin(t,v,k) } const item = Field(Data,.value); const payload = Payload(Tag,1usize,0usize);",
+            "struct Data { value:u16, } enum Tag { first, second(u64), } pure comptime fn "
+            "Field(t:Type,k:Symbol) -> Type { .struct_field_type'builtin(t,k) } pure comptime fn "
+            "Payload(t:Type,v:usize,k:usize) -> Type { .variant_field_type'builtin(t,v,k) } const "
+            "item = Field(Data,.value); const payload = Payload(Tag,1usize,0usize);",
             fc.ref.strings,
         );
     var input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
@@ -186,7 +226,11 @@ test generic_calls_keep_distinct_arguments_on_reused_bytecode {
     var fc = Fcu<>.new(target);
     let file =
         frontend(
-            "pub const mark = { __flurry_intrinsic_enum: true } ^attrs.compilation.mark enum Scalar { wrapping_sub, } pure comptime fn difference(a:T,b:T) -> T where T { unsafe { Scalar.wrapping_sub'intrinsic(a,b).as(T) } } pure comptime fn forward(x:T,y:T) -> T where T { difference(x,y) } const small = forward(0u8,1u8); const large = forward(0usize,1usize);",
+            "pub const mark = { __flurry_intrinsic_enum: true } ^attrs.compilation.mark enum Scalar { "
+            "wrapping_sub, } pure comptime fn difference(a:T,b:T) -> T where T { unsafe { "
+            "Scalar.wrapping_sub'intrinsic(a,b).as(T) } } pure comptime fn forward(x:T,y:T) -> T "
+            "where T { difference(x,y) } const small = forward(0u8,1u8); const large = "
+            "forward(0usize,1usize);",
             fc.ref.strings,
         );
     var input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
@@ -222,7 +266,10 @@ test field_offsets_resolve_symbols_before_reading_target_layouts {
     var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
     let file =
         frontend(
-            "struct Packet { lead:u8, payload:u64, tail:u8, } const pos:usize = Type.field_offset_of(Packet,.payload); const last:usize = Type.field_offset_of(Packet,.tail); const missing:usize = Type.field_offset_of(Packet,.other);",
+            "struct Packet { lead:u8, payload:u64, tail:u8, } const pos:usize = "
+            "Type.field_offset_of(Packet,.payload); const last:usize = "
+            "Type.field_offset_of(Packet,.tail); const missing:usize = "
+            "Type.field_offset_of(Packet,.other);",
             fc.ref.strings,
         );
     let input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
@@ -237,7 +284,12 @@ test field_offsets_resolve_symbols_before_reading_target_layouts {
         if i == 2usize {
             std.panic.assert(result matches error _);
         } else {
-            std.panic.assert_eq(result.unwrap(), fc.ref.pool.alloc_term(RawTermTag.VAL_INT, (1u32 + i.as(u32)) * 8u32));
+            std
+                .panic
+                .assert_eq(
+                    result.unwrap(),
+                    fc.ref.pool.alloc_term(RawTermTag.VAL_INT, (1u32 + i.as(u32)) * 8u32),
+                );
         }
     }
 }

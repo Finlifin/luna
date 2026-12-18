@@ -29,7 +29,8 @@ where
     requires A :- Allocator,
     quote .allocator: lift *A = DefaultAllocator.default,
 {
-    luna_base.deliver_domain_alloc<allocator>(FormatErr, format_alloc<A, allocator>(source, config.*, verify))
+    luna_base
+        .deliver_domain_alloc<allocator>(FormatErr, format_alloc<A, allocator>(source, config.*, verify))
 }
 
 use layout.Layout;
@@ -41,12 +42,16 @@ fn format_alloc(
     source: str,
     style: FormatConfig,
     check: bool,
-) -> ![AllocErr, FormatErr] FormatOutput<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+) -> ![
+    AllocErr,
+    FormatErr,
+] FormatOutput<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
     return error FormatErr.ConfigInvalid while style.max_width == 0u32 or style.tab_spaces == 0u32;
     var snapshot = analyze(source, true)!;
     let (first, _) = source.split_once("\n").unwrap_or((source, ""));
     let lines = Lines<.A = A, .allocator = alloc>.new(style, first.ends_with("\r"));
-    var layout = Layout<A, alloc>.new(source, snapshot.marks.as_slice(), snapshot.trivia.as_slice(), lines, style);
+    var layout =
+        Layout<A, alloc>.new(source, snapshot.marks.as_slice(), snapshot.trivia.as_slice(), lines, style);
     layout.run()!;
     let text = layout.lines.output;
     if check {
@@ -60,7 +65,14 @@ fn format_alloc(
 }
 
 impl FormatOutput<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
-    pub fn unified(*self, original: str, path: str) -> !DecideAllocErr(alloc) String<.A = A, .allocator = alloc> {
-        diff_kit.unified_diff<.A = A, .allocator = alloc>(original, self.text.as_str(), .old_label = path, .new_label = path)
+    pub fn unified(
+        *self,
+        original: str,
+        path: str,
+    ) -> !DecideAllocErr(alloc) String<.A = A, .allocator = alloc> {
+        diff_kit
+            .unified_diff<
+                .A = A,
+                .allocator = alloc>(original, self.text.as_str(), .old_label = path, .new_label = path)
     }
 }

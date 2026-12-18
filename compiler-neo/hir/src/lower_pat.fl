@@ -22,10 +22,12 @@ pure fn pattern_kind(tag: AstTag) -> ?HirPatTag {
         .pat_app => .app_tuple,
         .pat_ext_app => .app_struct,
         .pat_nf_app => .nf_pat,
+
         .pat_opt_some => .opt_some,
         .pat_opt_null => .opt_null,
         .pat_err_ok => .err_ok,
         .pat_err_err => .err_err,
+
         .pat_or => .or_pat,
         .pat_concat => .concat_pat,
         .pat_range => .range_pat,
@@ -33,6 +35,7 @@ pure fn pattern_kind(tag: AstTag) -> ?HirPatTag {
         .pat_and_is => .then_pat,
         .pat_as_bind => .as_bind,
         .pat_handler_bind => .handler_bind,
+
         .pat_ref => .ref_pat,
         .pat_not => .not_pat,
         .pat_bitvec => .bitvec_pat,

@@ -32,11 +32,13 @@ impl:validate_lane ReadonlyLane {
         let start = row.data.as(usize);
         let n = row.len.as(usize);
         if n > 0usize {
-            return error PoolErr.InvalidPayload while start > self.extra_count.* or n > self.extra_count.* - start;
+            return error PoolErr.InvalidPayload while start > self.extra_count.*
+                or n > self.extra_count.* - start;
             let _ = self.bytes.checked(self.extra.* + start * 4usize, n * 4usize)!;
         }
         self.validate(index)!;
-        return error PoolErr.InvalidMapping while self.anchored(index) != (index >= self.structural_end.*.as(usize));
+        return error PoolErr.InvalidMapping while self.anchored(index)
+            != (index >= self.structural_end.*.as(usize));
         self.require_slot(index)!;
         Frame { index: index, row: row, roles: Roles { tag: row.tag } }
     }

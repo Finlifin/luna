@@ -92,12 +92,34 @@ impl ComptimeArena<.A = A, .allocator = alloc> where A :- Allocator, quote alloc
         self.live_bytes.* = 0usize;
     }
 
-    pub spec fn storage(*self) -> MemoryView = union_view(self.rows.buffer(), self.fields.buffer(), self.data.buffer());
+    pub spec fn storage(*self) -> MemoryView =
+        union_view(self.rows.buffer(), self.fields.buffer(), self.data.buffer());
 
-    fn allocate(*self, kind: ArenaObjKind, ty: TermId, aux: u32, count: usize, width: usize) -> !ComptimeErr ComptimeVal {
-        let bytes = Type.size_of(Object).saturating_add(count.saturating_mul(8usize)).saturating_add(width.saturating_mul(4usize));
-        return error ComptimeErr.ArenaBudgetExhausted while self.objects.* >= u32.MAX.as(usize) or bytes > self.limit.* - self.live_bytes.*;
-        let row = Object { kind: kind, ty: ty, aux: aux, fields: self.values.*, count: count, words: self.words.*, width: width }
+    fn allocate(
+        *self,
+        kind: ArenaObjKind,
+        ty: TermId,
+        aux: u32,
+        count: usize,
+        width: usize,
+    ) -> !ComptimeErr ComptimeVal {
+        let bytes =
+            Type
+                .size_of(Object)
+                .saturating_add(count.saturating_mul(8usize))
+                .saturating_add(width.saturating_mul(4usize));
+        return error ComptimeErr.ArenaBudgetExhausted while self.objects.* >= u32.MAX.as(usize)
+            or bytes > self.limit.* - self.live_bytes.*;
+        let row = Object {
+            kind: kind,
+            ty: ty,
+            aux: aux,
+            fields: self.values.*,
+            count: count,
+            words: self.words.*,
+            width: width,
+        }
+
         let nf = row.fields + count;
         let nw = row.words + width;
         if nf > self.fields.len() {
@@ -105,11 +127,13 @@ impl ComptimeArena<.A = A, .allocator = alloc> where A :- Allocator, quote alloc
                 _ => return error ComptimeErr.AllocationFailed,
             }
         }
+
         if nw > self.data.len() {
             self.data.try_reserve(nw - self.data.len())! {
                 _ => return error ComptimeErr.AllocationFailed,
             }
         }
+
         let idx = self.objects.*;
         if idx < self.rows.len() {
             self.rows[idx].* = row;
@@ -118,6 +142,7 @@ impl ComptimeArena<.A = A, .allocator = alloc> where A :- Allocator, quote alloc
                 _ => return error ComptimeErr.AllocationFailed,
             }
         }
+
         for i in row.fields..nf {
             if i < self.fields.len() {
                 self.fields[i].* = ComptimeVal.UNINIT;
@@ -127,6 +152,7 @@ impl ComptimeArena<.A = A, .allocator = alloc> where A :- Allocator, quote alloc
                 }
             }
         }
+
         for i in row.words..nw {
             if i < self.data.len() {
                 self.data[i].* = 0u32;
@@ -136,6 +162,7 @@ impl ComptimeArena<.A = A, .allocator = alloc> where A :- Allocator, quote alloc
                 }
             }
         }
+
         self.live_bytes.* += bytes;
         self.values.* = nf;
         self.words.* = nw;
@@ -151,7 +178,13 @@ impl ComptimeArena<.A = A, .allocator = alloc> where A :- Allocator, quote alloc
         row
     }
 
-    pub fn aggregate(*self, kind: ArenaObjKind, ty: TermId, aux: u32, fields: Slice<ComptimeVal>) -> !ComptimeErr ComptimeVal
+    pub fn aggregate(
+        *self,
+        kind: ArenaObjKind,
+        ty: TermId,
+        aux: u32,
+        fields: Slice<ComptimeVal>,
+    ) -> !ComptimeErr ComptimeVal
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))

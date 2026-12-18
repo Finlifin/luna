@@ -32,7 +32,8 @@ test algebraic_effect_local_suspend_and_resume_on_bounded_stack_pool {
     let obs_ptr = observed.ref;
     let wait_key = WaitKey.meta_var(MetaId.new(0u32).unwrap());
 
-    let step1 = run_goal_step(pool.ref, || -> #await_fact GoalStep { sample_wait_goal(wait_key, obs_ptr)# });
+    let step1 =
+        run_goal_step(pool.ref, || -> #await_fact GoalStep { sample_wait_goal(wait_key, obs_ptr)# });
 
     let step2 = step1 match {
         .parked {
@@ -53,7 +54,9 @@ test algebraic_effect_local_suspend_and_resume_on_bounded_stack_pool {
 }
 
 fn sample_non_replayable_trial() -> #[emit_diag, comptime_side_effect] ?u32 {
-    let _ = comptime_side_effect(ComptimeSideEffect.emit_compile_err { span: ItemRelSpan.SYNTHETIC, msg: SymId.EMPTY })#! {
+    let _ = comptime_side_effect(
+        ComptimeSideEffect.emit_compile_err { span: ItemRelSpan.SYNTHETIC, msg: SymId.EMPTY },
+    )#! {
         _ => return null,
     }
     1u32
@@ -65,7 +68,10 @@ test candidate_probe_blocks_non_replayable_comptime_and_rolls_back_linear_tx {
     let _m = unit.inf.fresh_meta(Sort.ty, ItemRelSpan.SYNTHETIC);
     std.panic.assert_eq(unit.inf.meta_count(), 1usize);
 
-    let outcome = probe_candidate() do || -> #[emit_diag, comptime_side_effect] ?u32 { sample_non_replayable_trial()# }
+    let outcome = probe_candidate() do || -> #[
+        emit_diag,
+        comptime_side_effect,
+    ] ?u32 { sample_non_replayable_trial()# }
     std.panic.assert(outcome matches .blocked_non_replayable(_));
 
     unit.rollback_trial(tx);
@@ -128,7 +134,8 @@ test nested_trials_rollback_state_and_capture_diagnostics_without_refunding_work
         let _ = u.body.push_expr(RawOp.UNIT, 0u64, TypeRef.pure_core(TermId.TY_UNIT));
         u.slots.push(LocalIdx.new(0u32).unwrap());
         u.uninitialized.push(LocalIdx.new(0u32).unwrap());
-        let nested = u.probe(true) do || -> #[emit_diag, comptime_side_effect] ?u32 { sample_non_replayable_trial()# }
+        let nested = u
+            .probe(true) do || -> #[emit_diag, comptime_side_effect] ?u32 { sample_non_replayable_trial()# }
         std.panic.assert(nested.unwrap() matches .blocked_non_replayable(_));
         reject_with_diag(DiagSpan.new(file, 0u32, 1u32))#;
         8u32
@@ -160,7 +167,12 @@ test local_region_deadlock_and_fuel_are_finite {
     std.panic.assert(tasks.drain() matches error ScheduleErr.Deadlock);
     std.panic.assert_eq(tasks.active_slots(), 0usize);
     tasks.fuel = 0u64;
-    std.panic.assert(tasks.submit(|| -> #await_fact GoalStep { sample_wait_goal(key, cell)# }) matches error ScheduleErr.BudgetExhausted);
+    std
+        .panic
+        .assert(
+            tasks.submit(|| -> #await_fact GoalStep { sample_wait_goal(key, cell)# })
+                matches error ScheduleErr.BudgetExhausted,
+        );
     std.panic.assert_eq(tasks.active_slots(), 0usize);
 }
 
@@ -201,7 +213,12 @@ test vm_callback_inside_a_probe_rolls_back_before_publication {
     let blocked = unit.probe(true) do || -> #[emit_diag, comptime_side_effect] ?u32 {
         var events = Vec<host.Event>.new();
         u.deferred_diags.push(CompilerDiag<>.new(DiagCode.new(5101u16), .error_sev, span, "provisional"));
-        std.panic.assert(host.side_effect(u, events.ref, 5u32, op) matches error luna_comptime.ComptimeErr.UnsupportedOp);
+        std
+            .panic
+            .assert(
+                host.side_effect(u, events.ref, 5u32, op)
+                    matches error luna_comptime.ComptimeErr.UnsupportedOp,
+            );
         std.panic.assert(events.is_empty());
         1u32
     }

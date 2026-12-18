@@ -19,7 +19,8 @@ fn deliveries(fc: *Fcu<>, ty: TypeRef) -> !ElabErr Vec<RuntimeDelivery> {
         let source: EnvDeliverySource = a.kind match {
             .rigid_param => .from_env_param(a.payload_b.as(u16)),
             .local_slot or .field_proj => .from_local_value(a.payload_a),
-            .global_singleton => .from_global_static(GlobalRuntimeId.new(a.payload_a).ok_or(ElabErr.InvalidType)!),
+            .global_singleton =>
+                .from_global_static(GlobalRuntimeId.new(a.payload_a).ok_or(ElabErr.InvalidType)!),
             .bound_var => return error ElabErr.InvalidType,
         }
         result.push(RuntimeDelivery { target_hole: i.as(u16), source: source });
@@ -32,8 +33,14 @@ fn collect(pt: *PerThread<fc>, u: *UnitElab<>) -> !ElabErr void where quote fc: 
     var seen = HashSet<TypeRef>.new();
     var subjects = Vec<TypeRef>.new();
     let count = u.body.body.locals_slice().len();
+
     for i in 0usize..count + u.body.body.expr_count() {
-        let t = if i < count { u.body.body.locals_slice()[i].ty.* } else { u.body.body.ty_of(ExprId.new((i - count).as(u32)).unwrap()).unwrap() }
+        let t = if i < count {
+            u.body.body.locals_slice()[i].ty.*
+        } else {
+            u.body.body.ty_of(ExprId.new((i - count).as(u32)).unwrap()).unwrap()
+        }
+
         continue while seen.contains(t);
         let _ = seen.insert(t);
         let _ = classify_resource_traits(pt, t, u.overlay, u.inf, u.ptc, .custom_drops = subjects.ref)! {
@@ -41,17 +48,21 @@ fn collect(pt: *PerThread<fc>, u: *UnitElab<>) -> !ElabErr void where quote fc: 
             _ => return error ElabErr.InvalidType,
         }
     }
+
     var installed = HashSet<TypeRef>.new();
     for i in 0usize..u.body.body.witnesses_slice().len() {
         let w = u.body.body.witnesses_slice()[i].*;
+
         if w.trait_decl == iface and w.phase == .runtime_phase {
             let _ = installed.insert(w.subject);
         }
     }
+
     let empty = Vec<TypeRef>.new();
     for i in 0usize..subjects.len() {
         let subject = subjects.get(i).unwrap();
         continue while installed.contains(subject);
+
         let plans = deliveries(fc, subject)!;
         let choice =
             select_trait_impl(
@@ -73,7 +84,9 @@ fn collect(pt: *PerThread<fc>, u: *UnitElab<>) -> !ElabErr void where quote fc: 
 
 test nested_drop_obligations_share_one_frozen_witness {
     var fc = Fcu<>.new(luna_base.TargetSpec.host_x86_64_linux());
-    let code = "trait Drop { fn drop(*self); } struct A {} impl Drop for A { fn drop(*self) {} } struct Pair { a: A, b: A, } fn run(x: Pair) {}";
+    let code =
+        "trait Drop { fn drop(*self); } struct A {} impl Drop for A { fn drop(*self) {} } struct Pair "
+        "{ a: A, b: A, } fn run(x: Pair) {}";
     let hir = expr_tests.frontend(code, fc.ref.strings);
     var input = input.UnitInput.new(hir.ref, ingest.ingest_file(fc.ref, hir.ref)).unwrap();
     input.builtin_root = hir.module;
@@ -94,5 +107,7 @@ test nested_drop_obligations_share_one_frozen_witness {
     }
     let body = result.unwrap();
     std.panic.assert_eq(body.witnesses_slice().len(), 1usize);
-    std.panic.assert_eq(body.witnesses_slice()[0usize].trait_decl.*, infra_tests.find(fc.ref, input, "Drop"));
+    std
+        .panic
+        .assert_eq(body.witnesses_slice()[0usize].trait_decl.*, infra_tests.find(fc.ref, input, "Drop"));
 }

@@ -46,11 +46,17 @@ fn load_body(
             let bc = compile_body_to_bc(read.view())! {
                 _ => return failed(),
             }
+
             if source_meta is src? do {
                 if src.owner.modifiers.is_pure {
-                    return .observed_body { code: bc, header: src.owner.header_hash, body: src.owner.body_hash }
+                    return .observed_body {
+                        code: bc,
+                        header: src.owner.header_hash,
+                        body: src.owner.body_hash,
+                    }
                 }
             }
+
             return HostObserveReply.bytecode(bc);
         }
         return failed() while instance.is_none();
@@ -67,27 +73,32 @@ fn load_body(
     -- Keep private instantiations out of the declaration's published
     -- slot. Different argument lists may require different loop bodies.
     var substitutions = Vec<TypeRef>.new();
+
     if instance is term? do {
         let pool = fc.pool;
         return failed() while not pool.contains(term)
             or pool.tag_of(term) != luna_pool.RawTermTag.VAL_FN
             or pool.extra_word(term, 0usize) != id.raw_u32();
         let n = pool.extra_word(term, 1usize).unwrap().as(usize);
+
         for i in 0usize..n {
             let arg? = TermId.from_raw(pool.extra_word(term, 2usize + i).unwrap()) else { return failed(); }
             substitutions.push(TypeRef.pure_core(arg));
         }
     }
+
     let body = freeze.elaborate_fn_body(pt, file, id, .actuals = substitutions.as_slice())# {
         luna_base.emit_diag(d) => {
             code = d.code;
             capture(captured.ref, d);
         },
     }
+
     unit.deferred_diags.append(captured.ref);
     let local = body! {
         _ => return HostObserveReply.failed(code),
     }
+
     let bc = compile_body_to_bc(local.ref)! {
         _ => return failed(),
     }
@@ -108,30 +119,50 @@ fn project_method(
     let contract? = file.owner(member) else { return failed(); }
     let parent? = contract.lexical_parent else { return failed(); }
     return failed() while file.relocate(parent) != iface or not contract.modifiers.is_comptime;
+
     var scratch = luna_body_ir.BodyIrBuilder<>.new(member);
-    let outcome = select_trait_impl(pt, subject, iface, arguments, .comptime_phase, unit.overlay, unit.inf, unit.ptc, .builder = scratch.ref);
+    let outcome =
+        select_trait_impl(
+            pt,
+            subject,
+            iface,
+            arguments,
+            .comptime_phase,
+            unit.overlay,
+            unit.inf,
+            unit.ptc,
+            .builder = scratch.ref,
+        );
     let .selected(record) = outcome else { return failed(); }
     let owner = record.kind match {
         .frozen_impl(d) or .mounted_named_impl(d) => d,
         .local_impl(index) => DeclId.new(index).unwrap(),
         _ => return failed(),
     }
+
     let source? = file.for_decl(owner) else { return failed(); }
     let target = infra_scopes.child_named(source, owner, contract.name).unwrap_or(member);
     let scope? = file.for_decl(target) else { return failed(); }
     let decl? = scope.owner(target) else { return failed(); }
     return failed() while not decl.modifiers.is_comptime or decl.body.is_none();
+
     let actuals = expr_methods.type_arguments(scratch.body.ref, record.impl_subst)! {
         _ => return failed(),
     }
+
     let inputs = if target == member { arguments } else { actuals.as_slice() }
     let pool = fc.pool;
     if inputs.is_empty() {
-        return .ready(ComptimeVal.from_term_id(pool.alloc_term(luna_pool.RawTermTag.VAL_FN_NULLARY, target.raw_u32())));
+        return .ready(
+            ComptimeVal
+                .from_term_id(pool.alloc_term(luna_pool.RawTermTag.VAL_FN_NULLARY, target.raw_u32())),
+        );
     }
+
     var words = Vec<u32>.new();
     words.push(target.raw_u32());
     words.push(inputs.len().as(u32));
+
     for i in 0usize..inputs.len() {
         return failed() while inputs[i].*.has_runtime_env();
         words.push(inputs[i].core.*.raw_u32());
@@ -139,32 +170,52 @@ fn project_method(
     .ready(ComptimeVal.from_term_id(pool.intern(luna_pool.RawTermTag.VAL_FN, 0u32, words.as_slice())))
 }
 
-fn project_value(pt: *PerThread<fc>, unit: *UnitElab<>, input: ?UnitInput, projection: TermId) -> HostObserveReply where quote fc: *Fcu {
+fn project_value(
+    pt: *PerThread<fc>,
+    unit: *UnitElab<>,
+    input: ?UnitInput,
+    projection: TermId,
+) -> HostObserveReply where quote fc: *Fcu {
     let pool = fc.pool;
-    return failed() while not pool.contains(projection) or pool.tag_of(projection) != luna_pool.RawTermTag.ASSOCIATED_VALUE;
+    return failed() while not pool.contains(projection)
+        or pool.tag_of(projection) != luna_pool.RawTermTag.ASSOCIATED_VALUE;
     let iface? = DeclId.new(pool.extra_word(projection, 0usize).unwrap()) else { return failed(); }
     let member? = DeclId.new(pool.extra_word(projection, 1usize).unwrap()) else { return failed(); }
     let core? = TermId.from_raw(pool.extra_word(projection, 2usize).unwrap()) else { return failed(); }
     var args = Vec<TypeRef>.new();
+
     for j in 4usize..pool.extra_slice(projection).len_usize() {
         let arg? = TermId.from_raw(pool.extra_word(projection, j).unwrap()) else { return failed(); }
         args.push(TypeRef.pure_core(arg));
     }
+
     if input is source? do {
         if source.for_decl(member) is file? do {
             let owner? = file.owner(member) else { return failed(); }
+
             if owner.item_tag matches .fn_decl or .fn_def {
-                return project_method(pt, unit, file, iface, member, TypeRef.pure_core(core), args.as_slice());
+                return project_method(
+                    pt,
+                    unit,
+                    file,
+                    iface,
+                    member,
+                    TypeRef.pure_core(core),
+                    args.as_slice(),
+                );
             }
         }
     }
+
     let meta = fc.metadata(iface)! {
         _ => return failed(),
     }
+
     for i in 0usize..meta.associated.len_usize() {
         let candidate = fc.associated(iface, i)! {
             _ => return failed(),
         }
+
         continue while candidate != member;
         return failed() while i > u16.MAX.as(usize);
         let outcome =
@@ -181,7 +232,8 @@ fn project_value(pt: *PerThread<fc>, unit: *UnitElab<>, input: ?UnitInput, proje
                     .trait_args = args.as_slice(),
                 );
         let .normalized(v) = outcome else { return failed(); }
-        return failed() while v.has_runtime_env() or pool.tag_of(v.core) == luna_pool.RawTermTag.ASSOCIATED_VALUE;
+        return failed() while v.has_runtime_env()
+            or pool.tag_of(v.core) == luna_pool.RawTermTag.ASSOCIATED_VALUE;
         return .ready(ComptimeVal.from_term_id(v.core));
     }
     failed()
@@ -190,16 +242,24 @@ fn project_value(pt: *PerThread<fc>, unit: *UnitElab<>, input: ?UnitInput, proje
 fn observe(
     req: HostObserveReq,
     input: ?UnitInput,
-) -> HostObserveReply where quote fc: *Fcu, quote pt: *PerThread<fc>, quote unit: *UnitElab<>, quote body: *BodyIr<> {
+) -> HostObserveReply
+where
+    quote fc: *Fcu,
+    quote pt: *PerThread<fc>,
+    quote unit: *UnitElab<>,
+    quote body: *BodyIr<>,
+{
     req match {
         .read_text(id) => {
             let s? = fc.strings.get(id) else { return failed(); }
             HostObserveReply.text(String<>.from_str(s))
         },
+
         .intern_text(s) => {
             let id = fc.strings.intern_generated(s)! {
                 _ => return failed(),
             }
+
             HostObserveReply.symbol(id)
         },
         .check_application { head, term } => {
@@ -207,11 +267,13 @@ fn observe(
             requirements.dynamic(pt, unit, file, head, term)! {
                 _ => return failed(),
             }
+
             HostObserveReply.ready(ComptimeVal.from_term_id(term))
         },
         .associated_value(term) => project_value(pt, unit, input, term),
         .validate_dependency(edge) => {
             return failed() while edge.dependee.key > u32.MAX.as(u64);
+
             let decl? = DeclId.new(edge.dependee.key.as(u32)) else { return failed(); }
             let src? = fc.decls.source(decl) else { return failed(); }
             let current = edge.dependee.kind match {
@@ -225,10 +287,14 @@ fn observe(
         .ensure_instance { declaration, instance } => {
             let src? = fc.decls.source(declaration) else { return failed(); }
             return failed() while not src.owner.modifiers.is_comptime;
-            pt.observe(Observation.new(.src_header_hash, declaration.raw_u32().as(u64), src.owner.header_hash));
+            pt
+                .observe(
+                    Observation.new(.src_header_hash, declaration.raw_u32().as(u64), src.owner.header_hash),
+                );
             pt.observe(Observation.new(.src_body_hash, declaration.raw_u32().as(u64), src.owner.body_hash));
             load_body(pt, declaration, input, unit, .instance = instance)
         },
+
         .ensure_body(id) => {
             let src? = fc.decls.source(id) else { return failed(); }
             return failed() while not src.owner.modifiers.is_comptime;
@@ -236,31 +302,53 @@ fn observe(
             pt.observe(Observation.new(.src_body_hash, id.raw_u32().as(u64), src.owner.body_hash));
             load_body(pt, id, input, unit)
         },
+
         .decl_attributes(id) => infra_attrs.observe(pt, input, .declaration(id)),
         .decl_sig(id) => {
             let t? = pt.ensure_decl_sig(id) else { return failed(); }
             .ready(ComptimeVal.from_term_id(t))
         },
-        .reflect { op, selector, subject, key, variant } => infra_reflect.query(pt, op, selector, subject, key, variant, input),
+
+        .reflect {
+            op,
+            selector,
+            subject,
+            key,
+            variant,
+        } => infra_reflect.query(pt, op, selector, subject, key, variant, input),
         .reflect_type(t) => {
             return failed() while not fc.pool.contains(t);
             .ready(ComptimeVal.from_term_id(t))
         },
+
         .type_layout(t) => {
             let size? = infra_reflect.layout(fc, t, 0u32, u32.MAX) else { return failed(); }
             let n? = ComptimeVal.from_u64(size, .size = true) else { return failed(); }
             .ready(n)
         },
+
         .trait_check { subject, trait_decl, args } => {
             let cold = body.extra_slice();
             return failed() while args.end_usize() > cold.len();
+
             var types = Vec<TypeRef>.new();
             for j in args.start.as(usize)..args.end_usize() {
                 let t? = TermId.from_raw(cold[j].*) else { return failed(); }
                 return failed() while not fc.pool.contains(t);
                 types.push(TypeRef.pure_core(t));
             }
-            let sel = select_trait_impl(pt, subject, trait_decl, types.as_slice(), .comptime_phase, unit.overlay, unit.inf, unit.ptc);
+
+            let sel =
+                select_trait_impl(
+                    pt,
+                    subject,
+                    trait_decl,
+                    types.as_slice(),
+                    .comptime_phase,
+                    unit.overlay,
+                    unit.inf,
+                    unit.ptc,
+                );
             sel match {
                 .selected(_) => .ready(ComptimeVal.TRUE),
                 .no_matching_impl => .ready(ComptimeVal.FALSE),
@@ -278,9 +366,19 @@ struct Event {
 
 derive Clone, Copy for Event;
 
-fn side_effect(unit: *UnitElab<>, events: *Vec<Event>, limit: u32, op: ComptimeSideEffect) -> !ComptimeErr ComptimeVal
+fn side_effect(
+    unit: *UnitElab<>,
+    events: *Vec<Event>,
+    limit: u32,
+    op: ComptimeSideEffect,
+) -> !ComptimeErr ComptimeVal
 where
-    outcomes modify(unit, events) and read(.heap) and write(.heap) and kill(unit.staged.state_view(), events.buffer(), .heap) and system(),
+    outcomes
+        modify(unit, events)
+            and read(.heap)
+            and write(.heap)
+            and kill(unit.staged.state_view(), events.buffer(), .heap)
+            and system(),
 {
     if unit.trial_depth.* != 0u32 {
         -- The VM callback is synchronous. Relay the original operation to
@@ -288,6 +386,7 @@ where
         if unit.pending_effect.*.is_none() {
             unit.pending_effect.* = op;
         }
+
         return error ComptimeErr.UnsupportedOp;
     }
     op match {
@@ -295,14 +394,17 @@ where
         .emit_compile_warn { span, msg } => events.push(Event { span: span, msg: msg, warn: true }),
         .stage_synth_struct { owner_unit_id, site_seq: _, canonical_hash: _ } => {
             return error ComptimeErr.InvalidValue while owner_unit_id != unit.owner.*.raw_u32();
+
             return ComptimeVal.from_abstract_param(unit.staged.stage(op, limit)!);
         },
         .stage_definition(record) => {
             return error ComptimeErr.InvalidValue while record.key.owner_unit_id != unit.owner.*.raw_u32();
+
             return ComptimeVal.from_abstract_param(unit.staged.stage(op, limit)!);
         },
         .stage_synth_def(k) => {
             return error ComptimeErr.InvalidValue while k.owner_unit_id != unit.owner.*.raw_u32();
+
             return ComptimeVal.from_abstract_param(unit.staged.stage(op, limit)!);
         },
         -- Authorization only. The VM journals the artifact transactionally
@@ -326,7 +428,8 @@ fn execute(
     let id = body.owner.*;
     if fc.decls.source(id) is src? do {
         let flags = src.owner.modifiers;
-        return error ComptimeErr.PhaseMismatch while src.owner.item_tag == .fn_def and not flags.is_comptime;
+        return error ComptimeErr.PhaseMismatch while src.owner.item_tag == .fn_def
+            and not flags.is_comptime;
         let deps =
             [
                 Observation.new(.src_body_hash, id.raw_u32().as(u64), src.owner.body_hash),
@@ -337,10 +440,20 @@ fn execute(
                 return eval_memoized(cache, pt, body, args, cap, src.owner.body_hash, deps.as_slice())#;
             }
         }
+
         pt.observe(deps[0usize].*);
         pt.observe(deps[1usize].*);
     }
-    eval_body_comptime(fc.pool, body, args, cap, .workspace = memo, .session = session, .generated = generated)#
+
+    eval_body_comptime(
+        fc.pool,
+        body,
+        args,
+        cap,
+        .workspace = memo,
+        .session = session,
+        .generated = generated,
+    )#
 }
 
 fn failure(err: ComptimeErr) -> str {
@@ -389,10 +502,25 @@ fn fold(
     expression: luna_body_ir.ExprId,
     events: *Vec<Event>,
     budget: *VmBudget,
-) -> !ComptimeErr TermId where quote fc: *Fcu, quote pt: *PerThread<fc>, quote unit: *UnitElab<>, quote body: *BodyIr<> {
+) -> !ComptimeErr TermId
+where
+    quote fc: *Fcu,
+    quote pt: *PerThread<fc>,
+    quote unit: *UnitElab<>,
+    quote body: *BodyIr<>,
+{
     let limit = budget.max_synth_defs.*;
     let scope = active_session(input, unit.trial_depth.* != 0u32);
-    luna_comptime.eval_tier0(fc.pool, body, Slice<TermId>.empty(), budget, .expression = expression, .workspace = input.memo, .session = scope)# {
+    luna_comptime
+        .eval_tier0(
+            fc.pool,
+            body,
+            Slice<TermId>.empty(),
+            budget,
+            .expression = expression,
+            .workspace = input.memo,
+            .session = scope,
+        )# {
         comptime_host_observe(req, k) => {
             let response = observe<fc, pt, unit, body>(req, input);
             resume response;
@@ -407,7 +535,14 @@ fn run(
     events: *Vec<Event>,
     input: ?UnitInput,
     generated: *?luna_fcu.SynthDefinition,
-) -> !ComptimeErr TermId where quote fc: *Fcu, quote pt: *PerThread<fc>, quote unit: *UnitElab<>, quote body: *BodyIr<>, quote budget: *VmBudget {
+) -> !ComptimeErr TermId
+where
+    quote fc: *Fcu,
+    quote pt: *PerThread<fc>,
+    quote unit: *UnitElab<>,
+    quote body: *BodyIr<>,
+    quote budget: *VmBudget,
+{
     var cap = budget.*;
     let limit = cap.max_synth_defs;
     var active = memo;
@@ -433,7 +568,15 @@ test dependent_methods_require_real_evidence_for_the_current_field {
     let file =
         expr_tests
             .frontend(
-                "struct Data { flag:bool, code:u32, } pure comptime trait Check { pure comptime fn ok(self) -> bool; } comptime impl Check for u32 { pure comptime fn ok(self) -> bool { self == 19u32 } } pure comptime fn Field(S:Type,k:Symbol) -> Type { .struct_field_type'builtin(S,k) } pure comptime fn read(v:S,k:Symbol) -> Field(S,k) where S { .field_value'builtin(v,k) } pure comptime fn inspect(v:S, name:Symbol) -> bool where S { const k:Symbol = name; const fty = Field(S,k); let raw = read(v,k); let elem:fty = raw; elem.as(Check).ok() and read(v,k).as(Check).ok() } const hit = inspect(Data {flag:true,code:19u32},.code); const miss = inspect(Data {flag:true,code:19u32},.flag);",
+                "struct Data { flag:bool, code:u32, } pure comptime trait Check { pure comptime fn "
+                "ok(self) -> bool; } comptime impl Check for u32 { pure comptime fn ok(self) -> bool "
+                "{ self == 19u32 } } pure comptime fn Field(S:Type,k:Symbol) -> Type { "
+                ".struct_field_type'builtin(S,k) } pure comptime fn read(v:S,k:Symbol) -> Field(S,k) "
+                "where S { .field_value'builtin(v,k) } pure comptime fn inspect(v:S, name:Symbol) -> "
+                "bool where S { const k:Symbol = name; const fty = Field(S,k); let raw = read(v,k); "
+                "let elem:fty = raw; elem.as(Check).ok() and read(v,k).as(Check).ok() } const hit = "
+                "inspect(Data {flag:true,code:19u32},.code); const miss = inspect(Data "
+                "{flag:true,code:19u32},.flag);",
                 fc.ref.strings,
             );
     var input = UnitInput.new(file.ref, ingest.ingest_file(fc.ref, file.ref)).unwrap();
@@ -461,7 +604,9 @@ test dependent_methods_require_real_evidence_for_the_current_field {
     let hit = infra_tests.find(fc.ref, input, "hit");
     let miss = infra_tests.find(fc.ref, input, "miss");
     let evaluated = infra_eval.elaborate_const_val(pt.ref, input, hit)# {
-        luna_base.emit_diag(d) => std.panic.panic("dependent method call {} {}", d.code.number, d.message.as_str()),
+        luna_base.emit_diag(
+            d,
+        ) => std.panic.panic("dependent method call {} {}", d.code.number, d.message.as_str()),
     }
     std.panic.assert_eq(evaluated.unwrap(), TermId.VAL_TRUE);
     let rejected = infra_eval.elaborate_const_val(pt.ref, input, miss)# {

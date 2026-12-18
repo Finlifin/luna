@@ -12,8 +12,11 @@ use luna_base.{Digest128, Digest256}
 use std.prelude.*;
 
 pub const FLIMG_MAGIC: Array<u8, 4usize> = [0x46u8, 0x4Cu8, 0x49u8, 0x4Du8]; -- "FLIM"
+
 pub const FLIMG_FORMAT_VERSION: u32 = 4u32;
+
 pub const FLIMG_PAGE_BYTES: usize = 4096usize;
+
 pub const FLIMG_VERIFY_CHUNK_BYTES: usize = 65536usize;
 
 pub enum FlimgSectionId {
@@ -127,6 +130,7 @@ impl FlimgSectionId {
 }
 
 pub const DIR_START: usize = 96usize;
+
 pub const DIR_COUNT: usize = 12usize;
 
 fn align(n: usize, step: usize) -> !FlimgErr usize {

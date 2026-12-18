@@ -18,39 +18,57 @@ fn run(build: *Native, log: *String<>) -> !DriverErr i32 where quote fc: *Fcu {
     let start = Instant.now();
     let request = build.req.*;
     let base = std.env.temp_dir();
+
     for i in 0usize..fc.decls.len() {
         let id = DeclId.new(fc.decls.first_local() + i.as(u32)).unwrap();
         let src? = fc.decls.source(id) else { continue; }
         continue while src.pkg != build.pkg.* or src.owner.item_tag != .test_def;
+
         let name = fc.strings.get(src.owner.name).unwrap_or("");
         if not request.filter.is_empty() and not name.contains(request.filter) {
             filtered += 1usize;
             continue;
         }
+
         let objects = build.objects<fc>(id)!;
         let work = Scratch.create(base.as_str())!;
-        let path = linker.link(request, objects.ref, build.options.target.*, build.options.thin_lto.*, work.path.as_str(), log)!;
+        let path =
+            linker
+                .link(
+                    request,
+                    objects.ref,
+                    build.options.target.*,
+                    build.options.thin_lto.*,
+                    work.path.as_str(),
+                    log,
+                )!;
         var command = Command<>.new(path.as_str());
         let then = Instant.now();
         let report = command.output()! {
             _ => return error DriverErr.IoFailed,
         }
+
         let micros = then.elapsed().as_micros().as(u64);
         let ok = report.status.success();
-        std.fmt.format_into(log, "test {} ... {} ({} us)\n", name, if ok { "ok" } else { "FAILED" }, micros);
+        std
+            .fmt
+            .format_into(log, "test {} ... {} ({} us)\n", name, if ok { "ok" } else { "FAILED" }, micros);
         if ok {
             passed += 1usize;
         } else {
             failed += 1usize;
+
             if report.status.signal() is signal? do {
                 std.fmt.format_into(log, "  terminated by signal {}\n", signal);
             } else {
                 std.fmt.format_into(log, "  exit code {}\n", linker.exit_code(report.status));
             }
+
             log.push_str(String<>.from_utf8_lossy(report.stdout_bytes()).as_str());
             log.push_str(String<>.from_utf8_lossy(report.stderr_bytes()).as_str());
         }
     }
+
     std
         .fmt
         .format_into(

@@ -14,17 +14,26 @@ pub fn boundary(fc: *Fcu<>, decl: DeclId) -> bool {
     let meta? = fc.decls.metadata(decl) else { return true; }
     return true while meta.exported;
     let source? = fc.decls.source(decl) else { return false; }
-    source.owner.lexical_parent.is_some() or source.owner.item_tag == .case_def or source.owner.modifiers.is_open
+    source.owner.lexical_parent.is_some()
+        or source.owner.item_tag == .case_def
+        or source.owner.modifiers.is_open
 }
 
 fn extra_expr(body: *BodyIr<>, range: ExtraSlice, i: usize) -> !VerifyErr ExprId {
-    return error VerifyErr.CfgMalformed while i >= range.len_usize() or range.end_usize() > body.extra_slice().len();
+    return error VerifyErr.CfgMalformed while i >= range.len_usize()
+        or range.end_usize() > body.extra_slice().len();
     let id = ExprId.new(body.extra_slice()[range.start_usize() + i].*).ok_or(VerifyErr.CfgMalformed)!;
     return error VerifyErr.CfgMalformed while id.index() >= body.expr_count();
     id
 }
 
-fn views(body: *BodyIr<>, id: ExprId, out: *Vec<Place>, depth: u32, .slot: bool = false) -> !VerifyErr void {
+fn views(
+    body: *BodyIr<>,
+    id: ExprId,
+    out: *Vec<Place>,
+    depth: u32,
+    .slot: bool = false,
+) -> !VerifyErr void {
     return error VerifyErr.MemoryBudgetExceeded(id) while depth >= 128u32 or out.len() >= 65536usize;
     let v = BodyExprView<.body = body> { id: id }
     v match {
@@ -37,16 +46,19 @@ fn views(body: *BodyIr<>, id: ExprId, out: *Vec<Place>, depth: u32, .slot: bool 
                 out.push(Place.local(body, local)!);
             }
         },
+
         .spec_op(.root { empty, kind }) => {
             return while empty;
             let root = Root.decode(kind).ok_or(VerifyErr.CfgMalformed)!;
             out.push(Place { root: root, ordinal: 0u32 });
         },
+
         .spec_op(.union_views(xs)) => {
             for i in 0usize..xs.len_usize() {
                 views(body, extra_expr(body, xs, i)!, out, depth + 1u32)!;
             }
         },
+
         .spec_op(.unary { kind: 0u8, operand: x }) => views(body, x, out, depth + 1u32, .slot = true)!,
         .spec_op(.unary { kind: _, operand: x })
         or .spec_op(.cell { target: x, range: _ })
@@ -56,15 +68,24 @@ fn views(body: *BodyIr<>, id: ExprId, out: *Vec<Place>, depth: u32, .slot: bool 
         .aggregate(.field { op: _, value: x, index }) or .memory(.field { op: _, pointer: x, index }) => {
             let first = out.len();
             views(body, x, out, depth + 1u32, .slot = slot)!;
+
             for i in first..out.len() {
                 out.set(i, out.get(i).unwrap().project(index, id)!);
             }
         },
+
         _ => return error VerifyErr.CfgMalformed,
     }
 }
 
-fn action(body: *BodyIr<>, id: ExprId, kind: Action, a: ?ExprId, b: ?ExprId, out: *Vec<Fact>) -> !VerifyErr void {
+fn action(
+    body: *BodyIr<>,
+    id: ExprId,
+    kind: Action,
+    a: ?ExprId,
+    b: ?ExprId,
+    out: *Vec<Fact>,
+) -> !VerifyErr void {
     var sources = Vec<Place>.new();
     var targets = Vec<Place>.new();
     if a is value? do {
@@ -73,20 +94,34 @@ fn action(body: *BodyIr<>, id: ExprId, kind: Action, a: ?ExprId, b: ?ExprId, out
         return error VerifyErr.CfgMalformed while not (kind matches .system_event or .empty);
         sources.push(Place.EXTERNAL);
     }
+
     if b is value? do {
         views(body, value, targets.ref, 0u32)!;
     } else {
         targets.push(Place.EXTERNAL);
     }
+
     for i in 0usize..sources.len() {
         for j in 0usize..targets.len() {
             return error VerifyErr.MemoryBudgetExceeded(id) while out.len() >= 65536usize;
-            let fact = Fact { action: kind, place: sources.get(i).unwrap(), target: targets.get(j).unwrap() }
+
+            let fact = Fact {
+                action: kind,
+                place: sources.get(i).unwrap(),
+                target: targets.get(j).unwrap(),
+            }
+
             if kind == .separated and (fact.place.private_storage() or fact.target.private_storage()) {
                 return error VerifyErr.SeparationUnproven(id) while not fact.place.disjoint(fact.target);
                 continue;
             }
-            return error VerifyErr.StackEscape(id) while kind == .connect and fact.place.private_storage() and not fact.target.private_storage();
+
+            return error VerifyErr
+                .StackEscape(
+                    id,
+                ) while kind == .connect
+                and fact.place.private_storage()
+                and not fact.target.private_storage();
             continue while fact.place.private_storage() or fact.target.private_storage();
             out.push(fact);
         }
@@ -99,18 +134,31 @@ fn collect(body: *BodyIr<>, id: ExprId, out: *Vec<Fact>, depth: u32, requirement
     v match {
         .control_flow(.branch { ... }) if not requirement => outcome_cases.collect(body, id, out, depth)!,
         .spec_op(.atomic_effect { kind, view, target }) if not requirement => {
-            action(body, id, Action.decode(kind.as(u32)).ok_or(VerifyErr.CfgMalformed)!, view, target, out)!;
+            action(
+                body,
+                id,
+                Action.decode(kind.as(u32)).ok_or(VerifyErr.CfgMalformed)!,
+                view,
+                target,
+                out,
+            )!;
         },
+
         .arithmetic(.binary { op, left, right }) if op == RawOp.AND and requirement => {
             collect(body, left, out, depth + 1u32, true)!;
             collect(body, right, out, depth + 1u32, true)!;
         },
-        .spec_op(.condition_check { role: _, condition }) => collect(body, condition, out, depth + 1u32, requirement)!,
-        .spec_op(.binary { op, left, right }) if op == RawOp.MEM_SEPARATED and requirement => action(body, id, .separated, left, right, out)!,
+
+        .spec_op(
+            .condition_check { role: _, condition },
+        ) => collect(body, condition, out, depth + 1u32, requirement)!,
+        .spec_op(.binary { op, left, right })
+            if op == RawOp.MEM_SEPARATED and requirement => action(body, id, .separated, left, right, out)!,
         .spec_op(.binary { op, left, right }) if op == RawOp.MEM_EFFECT_JOIN => {
             collect(body, left, out, depth + 1u32, requirement)!;
             collect(body, right, out, depth + 1u32, requirement)!;
         },
+
         _ if requirement => {},
         _ => return error VerifyErr.CfgMalformed,
     }
@@ -168,11 +216,37 @@ test explicit_write_contract_decodes_formal_and_separation {
     let right = b.push_local(parameter).unwrap();
     let a = b.local_read(left).unwrap();
     let c = b.local_read(right).unwrap();
-    let cell = b.push_expr(RawOp.MEM_REF_CELL_VIEW, pack2(a.raw_u32(), u32.MAX), TypeRef.pure_core(TermId.TY_MEMORY_VIEW));
-    let other = b.push_expr(RawOp.MEM_REF_CELL_VIEW, pack2(c.raw_u32(), u32.MAX), TypeRef.pure_core(TermId.TY_MEMORY_VIEW));
-    let separated = b.push_expr(RawOp.MEM_SEPARATED, pack2(cell.raw_u32(), other.raw_u32()), TypeRef.pure_core(TermId.TY_BOOL));
+    let cell =
+        b
+            .push_expr(
+                RawOp.MEM_REF_CELL_VIEW,
+                pack2(a.raw_u32(), u32.MAX),
+                TypeRef.pure_core(TermId.TY_MEMORY_VIEW),
+            );
+    let other =
+        b
+            .push_expr(
+                RawOp.MEM_REF_CELL_VIEW,
+                pack2(c.raw_u32(), u32.MAX),
+                TypeRef.pure_core(TermId.TY_MEMORY_VIEW),
+            );
+    let separated =
+        b
+            .push_expr(
+                RawOp.MEM_SEPARATED,
+                pack2(cell.raw_u32(), other.raw_u32()),
+                TypeRef.pure_core(TermId.TY_BOOL),
+            );
     let words = [BodyOperand.expr(cell), .word(u32.MAX)];
-    let write = b.packet_expr(RawOp.MEM_EFFECT_ATOMIC, .word(1u32), words.as_slice(), TypeRef.pure_core(TermId.TY_MEMORY_EFFECT)).unwrap();
+    let write =
+        b
+            .packet_expr(
+                RawOp.MEM_EFFECT_ATOMIC,
+                .word(1u32),
+                words.as_slice(),
+                TypeRef.pure_core(TermId.TY_MEMORY_EFFECT),
+            )
+            .unwrap();
     let mutates = [write];
     let condition = [separated];
     var contract = BodyContracts.EMPTY;
@@ -184,6 +258,13 @@ test explicit_write_contract_decodes_formal_and_separation {
     std.panic.assert_eq(result.len(), 2usize * Fact.WIDTH);
     let p = Place { root: .param, ordinal: 0u32 }
     let q = Place { root: .param, ordinal: 1u32 }
-    std.panic.assert_eq(Fact.decode(result.as_slice(), 0usize).unwrap(), Fact { action: .separated, place: p, target: q });
-    std.panic.assert_eq(Fact.decode(result.as_slice(), Fact.WIDTH).unwrap(), Fact { action: .write, place: p });
+    std
+        .panic
+        .assert_eq(
+            Fact.decode(result.as_slice(), 0usize).unwrap(),
+            Fact { action: .separated, place: p, target: q },
+        );
+    std
+        .panic
+        .assert_eq(Fact.decode(result.as_slice(), Fact.WIDTH).unwrap(), Fact { action: .write, place: p });
 }

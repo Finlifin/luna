@@ -28,70 +28,112 @@ fn describe(fc: *Fcu<>, core: TermId, out: *String<>, depth: usize) -> !DriverEr
         tag == RawTermTag.COMPTIME_FUNCTION => "comptime ",
         else => "",
     }
+
     if not prefix.is_empty() {
         out.push_str(prefix);
         return describe(fc, TermId.from_raw(word).ok_or(DriverErr.CompilationFailed)!, out, depth + 1usize);
     }
-    if tag == RawTermTag.FUNCTION or tag == RawTermTag.ERROR_QUALIFIED or tag == RawTermTag.EFFECT_QUALIFIED {
-        let function = tag == RawTermTag.FUNCTION;
-        let effects = tag == RawTermTag.EFFECT_QUALIFIED;
-        let count = pool.extra_word(core, 1usize).ok_or(DriverErr.CompilationFailed)!.as(usize);
-        out
-            .push_str(
-                when {
-                    function => "fn(",
-                    effects => "#[",
-                    else => "![",
-                },
-            );
-        var position = 2usize;
-        for i in 0usize..count {
-            if i != 0usize {
-                out.push_str(", ");
-            }
-            if effects {
-                let raw = pool.extra_word(core, position).ok_or(DriverErr.CompilationFailed)!;
-                let decl = DeclId.new(raw).ok_or(DriverErr.CompilationFailed)!;
-                let item = fc.decls.metadata(decl).ok_or(DriverErr.CompilationFailed)!;
-                out.push_str(fc.strings.get(item.name).unwrap_or(""));
-                let args = pool.extra_word(core, position + 1usize).ok_or(DriverErr.CompilationFailed)!.as(usize);
-                position += 2usize;
-                if args != 0usize {
-                    out.push_str("<");
-                    for j in 0usize..args {
-                        if j != 0usize {
-                            out.push_str(", ");
-                        }
-                        child(fc, core, position, out, depth)!;
-                        position += 1usize;
-                    }
-                    out.push_str(">");
-                }
-            } else {
-                child(fc, core, position, out, depth)!;
-                position += 1usize;
-            }
-        }
-        out.push_str(if function { ") -> " } else { "] " });
-        return child(fc, core, 0usize, out, depth);
+
+    if
+        tag == RawTermTag.FUNCTION
+            or tag == RawTermTag.ERROR_QUALIFIED
+            or tag == RawTermTag.EFFECT_QUALIFIED
+    {
+        return describe_signature(fc, core, out, depth);
     }
-    if tag == RawTermTag.NOMINAL or tag == RawTermTag.NOMINAL_NULLARY or tag == RawTermTag.NORMAL_FORM_TYPE {
-        let raw = if tag == RawTermTag.NOMINAL_NULLARY { word } else { pool.extra_word(core, 0usize).unwrap() }
+
+    if
+        tag == RawTermTag.NOMINAL or tag == RawTermTag.NOMINAL_NULLARY or tag == RawTermTag.NORMAL_FORM_TYPE
+    {
+        let raw = if tag == RawTermTag.NOMINAL_NULLARY {
+            word
+        } else {
+            pool.extra_word(core, 0usize).unwrap()
+        }
+
         let head = DeclId.new(raw).ok_or(DriverErr.CompilationFailed)!;
         let meta = fc.decls.metadata(head).ok_or(DriverErr.CompilationFailed)!;
         out.push_str(fc.strings.get(meta.name).unwrap_or(""));
         return while tag == RawTermTag.NOMINAL_NULLARY;
         out.push_str("<");
+
         for i in 2usize..pool.extra_slice(core).len_usize() {
             if i != 2usize {
                 out.push_str(", ");
             }
+
             describe(fc, TermId.from_raw(pool.extra_word(core, i).unwrap()).unwrap(), out, depth + 1usize)!;
         }
         out.push_str(">");
         return;
     }
     presentation.render(fc, core, out, depth)
+}
+
+fn describe_effect(
+    fc: *Fcu<>,
+    core: TermId,
+    index: usize,
+    out: *String<>,
+    depth: usize,
+) -> !DriverErr usize {
+    let pool = fc.pool;
+    var position = index;
+    let raw = pool.extra_word(core, position).ok_or(DriverErr.CompilationFailed)!;
+    let decl = DeclId.new(raw).ok_or(DriverErr.CompilationFailed)!;
+    let item = fc.decls.metadata(decl).ok_or(DriverErr.CompilationFailed)!;
+    out.push_str(fc.strings.get(item.name).unwrap_or(""));
+
+    let args = pool.extra_word(core, position + 1usize).ok_or(DriverErr.CompilationFailed)!.as(usize);
+    position += 2usize;
+
+    if args != 0usize {
+        out.push_str("<");
+        for j in 0usize..args {
+            if j != 0usize {
+                out.push_str(", ");
+            }
+
+            child(fc, core, position, out, depth)!;
+            position += 1usize;
+        }
+
+        out.push_str(">");
+    }
+    position
+}
+
+fn describe_signature(fc: *Fcu<>, core: TermId, out: *String<>, depth: usize) -> !DriverErr void {
+    let pool = fc.pool;
+    let tag = pool.tag_of(core);
+    let function = tag == RawTermTag.FUNCTION;
+    let effects = tag == RawTermTag.EFFECT_QUALIFIED;
+    let count = pool.extra_word(core, 1usize).ok_or(DriverErr.CompilationFailed)!.as(usize);
+    out
+        .push_str(
+            when {
+                function => "fn(",
+                effects => "#[",
+                else => "![",
+            },
+        );
+    var position = 2usize;
+
+    for i in 0usize..count {
+        if i != 0usize {
+            out.push_str(", ");
+        }
+
+        if effects {
+            position = describe_effect(fc, core, position, out, depth)!;
+        } else {
+            child(fc, core, position, out, depth)!;
+            position += 1usize;
+        }
+    }
+
+    out.push_str(if function { ") -> " } else { "] " });
+    return child(fc, core, 0usize, out, depth);
 }
 
 fn infer(fc: *Fcu<>, file: FileId, pos: usize, binding: ?SymId) -> !DriverErr ?String<> {
@@ -104,12 +146,17 @@ fn infer(fc: *Fcu<>, file: FileId, pos: usize, binding: ?SymId) -> !DriverErr ?S
         let guard? = fc.decls.body(id) else { continue; }
         let body = guard.view();
         let spans = body.spans_slice();
+
         for j in 0usize..spans.len() {
             let (start, n)? = spans[j].*.to_file_range(src.byte_origin) else { continue; }
-            continue while n == 0u32 or pos < start.as(usize) or pos >= (start + n).as(usize) or n.as(usize) >= size;
+            continue while n == 0u32
+                or pos < start.as(usize)
+                or pos >= (start + n).as(usize)
+                or n.as(usize) >= size;
             best = body.ty_of(ExprId.new(j.as(u32)).unwrap());
             size = n.as(usize);
         }
+
         if binding is name? do {
             let slots = body.locals_slice();
             for j in 0usize..slots.len() {
@@ -119,9 +166,11 @@ fn infer(fc: *Fcu<>, file: FileId, pos: usize, binding: ?SymId) -> !DriverErr ?S
             }
         }
     }
+
     let ty? = best else { return null; }
     var out = String<>.new();
     describe(fc, ty.core, out.ref, 0usize)!;
+
     if ty.has_runtime_env() {
         std.fmt.format_into(out.ref, " (runtime origins {})", fc.pool.env_len(ty.env));
     }

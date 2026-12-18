@@ -29,6 +29,7 @@ fn encode_impls(index: *FrozenImplIndex, source: TermPlan) -> !FlimgErr Tuple<Te
     slab.word(index.len().as(u32));
     slab.word(index.terms.len().as(u32));
     slab.word(index.obligations.len().as(u32));
+
     for i in 0usize..index.len() {
         let row = index.rows.get(i).unwrap();
         let e = row.entry;
@@ -36,15 +37,29 @@ fn encode_impls(index: *FrozenImplIndex, source: TermPlan) -> !FlimgErr Tuple<Te
         let trait_id = plan.decl(e.trait_decl.raw_u32())!;
         let span = index.buckets.get(row.key()).unwrap();
         let bucket = row.key();
-        let head = if e.name.is_none() and row.head.decl.is_some() { plan.decl(bucket.head)! } else { bucket.head }
+        let head = if e.name.is_none() and row.head.decl.is_some() {
+            plan.decl(bucket.head)!
+        } else {
+            bucket.head
+        }
+
         if span.start_usize() == i {
             let key = when {
                 e.name.is_some() => impl_id,
                 e.inherent => 0u32,
                 else => trait_id,
             }
-            table.insert(impl_hash(key, head, .family = bucket.family), key, head, span, .family = bucket.family)!;
+
+            table
+                .insert(
+                    impl_hash(key, head, .family = bucket.family),
+                    key,
+                    head,
+                    span,
+                    .family = bucket.family,
+                )!;
         }
+
         slab.word(impl_id);
         slab.word(trait_id);
         slab.word(plan.term(e.subject)!);
@@ -68,9 +83,11 @@ fn encode_impls(index: *FrozenImplIndex, source: TermPlan) -> !FlimgErr Tuple<Te
         slab.word(e.inherent.select(1u32, 0u32));
         slab.word(row.head.tag);
     }
+
     for i in 0usize..index.terms.len() {
         slab.word(plan.term(index.term(i).unwrap())!);
     }
+
     for i in 0usize..index.obligations.len() {
         let (kind, left, right) = index.requirement(i).unwrap() match {
             .equal(a, b) => (0u32, plan.term(a)!, plan.term(b)!),
@@ -80,10 +97,12 @@ fn encode_impls(index: *FrozenImplIndex, source: TermPlan) -> !FlimgErr Tuple<Te
             .applied(a, head) => (3u32, plan.term(a)!, plan.term(head)!),
             .satisfies(a, t) => (2u32, plan.term(a)!, plan.decl(t.raw_u32())!),
         }
+
         slab.word(kind);
         slab.word(left);
         slab.word(right);
     }
+
     var output = table.encode(.impl_swiss_table);
     output.ref.bytes.extend_from_slice(slab.bytes.as_slice());
     (plan, output)
@@ -101,7 +120,9 @@ struct Slabs {
 fn get(view: ReadView, index: usize) -> u32 = uint(view, index * 4usize, 4usize).as(u32);
 
 fn bounds(view: ReadView, index: usize, max_len: usize) -> !FlimgErr ExtraSlice {
-    let range? = ExtraSlice.new(get(view, index), get(view, index + 1usize)) else { return error FlimgErr.InvalidRecord; }
+    let range? = ExtraSlice.new(get(view, index), get(view, index + 1usize)) else {
+        return error FlimgErr.InvalidRecord;
+    }
     return error FlimgErr.InvalidRecord while range.end_usize() > max_len;
     range
 }
@@ -116,7 +137,8 @@ impl:impl_access MappedFlimg {
         let first = start + 12usize;
         let second = first + n * 64usize;
         let third = second + m * 4usize;
-        return error FlimgErr.InvalidRecord while third + k * 12usize != self.section(.impl_swiss_table).byte_len.as(usize);
+        return error FlimgErr.InvalidRecord while third + k * 12usize
+            != self.section(.impl_swiss_table).byte_len.as(usize);
         Slabs { rows: first, terms: second, reqs: third, entries: n, params: m, constraints: k }
     }
 
@@ -133,7 +155,9 @@ impl:impl_access MappedFlimg {
             let disk? = pool.disk_decl(self.lane.*, decl) else { return ExtraSlice.EMPTY; }
             word = disk;
         }
-        let range? = self.impl_bucket(key.owner, word, .family = key.family)! else { return ExtraSlice.EMPTY; }
+        let range? = self.impl_bucket(key.owner, word, .family = key.family)! else {
+            return ExtraSlice.EMPTY;
+        }
         return error FlimgErr.InvalidRecord while range.end_usize() > self.slabs()!.entries;
         range
     }
@@ -171,6 +195,7 @@ impl:impl_access MappedFlimg {
             2u32 => .two_phase,
             _ => return error FlimgErr.InvalidRecord,
         }
+
         ImplEntry {
             impl_decl: pool.mapped_decl(lane, get(data, 0usize)).ok_or(FlimgErr.InvalidHandle)!,
             trait_decl: pool.mapped_decl(lane, get(data, 1usize)).ok_or(FlimgErr.InvalidHandle)!,
@@ -182,13 +207,21 @@ impl:impl_access MappedFlimg {
             args: bounds(data, 7usize, layout.params)!,
             assoc_types: bounds(data, 9usize, layout.params)!,
             constraints: bounds(data, 11usize, layout.constraints)!,
-            name: if get(data, 13usize) == u32.MAX { null } else { pool.mapped_symbol(lane, get(data, 13usize)).ok_or(FlimgErr.InvalidHandle)! },
+            name: if get(data, 13usize) == u32.MAX {
+                null
+            } else {
+                pool.mapped_symbol(lane, get(data, 13usize)).ok_or(FlimgErr.InvalidHandle)!
+            },
             inherent: get(data, 14usize) == 1u32,
             lane: lane,
         }
     }
 
-    pub fn impl_term(*self, pool: *SemanticPool<.A = A, .allocator = a>, index: usize) -> !FlimgErr TermId where A :- Allocator, quote a: lift *A {
+    pub fn impl_term(
+        *self,
+        pool: *SemanticPool<.A = A, .allocator = a>,
+        index: usize,
+    ) -> !FlimgErr TermId where A :- Allocator, quote a: lift *A {
         let layout = self.slabs()!;
         return error FlimgErr.InvalidHandle while index >= layout.params;
         let value = self.word(.impl_swiss_table, layout.terms + 4usize * index)!;
@@ -205,6 +238,7 @@ impl:impl_access MappedFlimg {
         let data = self.view(.impl_swiss_table, layout.reqs + 12usize * index, 12usize)!;
         let lane = self.lane.*;
         let right = get(data, 2usize);
+
         if get(data, 0usize) == 4u32 {
             let count = get(data, 1usize);
             let rest = layout.constraints - index - 1usize;
@@ -214,6 +248,7 @@ impl:impl_access MappedFlimg {
                 or right.as(usize) > rest - count.as(usize);
             return ImplRequirement.either(count, right);
         }
+
         let left = decode_term(pool, lane, get(data, 1usize))!;
         get(data, 0usize) match {
             0u32 => .equal(left, decode_term(pool, lane, right)!),
@@ -225,6 +260,7 @@ impl:impl_access MappedFlimg {
                     or pool.extra_word(head, 1usize).unwrap_or(0u32) == 0u32;
                 .applied(left, head)
             },
+
             2u32 => .satisfies(left, pool.mapped_decl(lane, right).ok_or(FlimgErr.InvalidHandle)!),
             _ => return error FlimgErr.InvalidRecord,
         }

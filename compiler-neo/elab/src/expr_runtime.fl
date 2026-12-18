@@ -28,7 +28,12 @@ impl RuntimeScope {
     -- The address of a slot is stable for the slot's lifetime, even if
     -- the value stored there can change. Use the same address marker as
     -- call argument delivery, and retain its pointer carrier for checking.
-    fn origin(*self, pool: *luna_pool.SemanticPool<>, name: SymId, .address: bool = false) -> !ElabErr ?TermId {
+    fn origin(
+        *self,
+        pool: *luna_pool.SemanticPool<>,
+        name: SymId,
+        .address: bool = false,
+    ) -> !ElabErr ?TermId {
         var i = self.slots.len();
         while i != 0usize {
             i -= 1usize;
@@ -39,7 +44,8 @@ impl RuntimeScope {
                 return error ElabErr.InvalidType while address;
                 return null;
             }
-            return error ElabErr.InvalidType while (entry.is_mutable and not address) or self.atoms.len() > u16.MAX.as(usize);
+            return error ElabErr.InvalidType while (entry.is_mutable and not address)
+                or self.atoms.len() > u16.MAX.as(usize);
             let hole = pool.runtime_hole(self.atoms.len().as(u16));
             var atom = RuntimeAtom.local_slot(slot.raw_u32());
             var carrier = entry.ty.core;
@@ -65,7 +71,12 @@ struct Clauses {
 
 impl Clauses {
     fn new(input: UnitInput) -> Self {
-        Self { params: Vec<HirNodeId>.new(), metas: Vec<InferTermId>.new(), values: Vec<ExprId>.new(), input: input }
+        Self {
+            params: Vec<HirNodeId>.new(),
+            metas: Vec<InferTermId>.new(),
+            values: Vec<ExprId>.new(),
+            input: input,
+        }
     }
 }
 
@@ -73,21 +84,36 @@ impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
     fn local_type(*self, id: HirNodeId) -> !ElabErr TypeRef {
         let slots = self.unit.*.slots.as_slice();
         let body = self.unit.*.body.body;
-        var scope = RuntimeScope { slots: slots.slice(self.scope_start.*, slots.len()).unwrap(), locals: body.locals_slice() }
+        var scope = RuntimeScope {
+            slots: slots.slice(self.scope_start.*, slots.len()).unwrap(),
+            locals: body.locals_slice(),
+        }
+
         let formals = body.env_params_slice();
         for i in 0usize..formals.len() {
-            scope.atoms.push(RuntimeAtom { kind: .rigid_param, payload_a: self.unit.*.owner.*.raw_u32(), payload_b: i.as(u32) });
+            scope
+                .atoms
+                .push(
+                    RuntimeAtom {
+                        kind: .rigid_param,
+                        payload_a: self.unit.*.owner.*.raw_u32(),
+                        payload_b: i.as(u32),
+                    },
+                );
             scope.carriers.push(formals[i].ty.*);
         }
+
         var binder = sigs.Binder.open(fc, self.input.*, self.source_owner())!;
         binder.runtime_scope = scope.ref;
         binder.evidence = self.unit.*;
+
         let args = self.field_arguments()!;
         if not args.is_empty() {
             binder.alias_args = args.as_slice();
         } else if self.input.default_owner.*.is_none() and not self.unit.*.subst.is_empty() {
             binder.alias_args = self.unit.*.subst.as_slice();
         }
+
         let core = binder.resolve(id)!;
         let env = fc.pool.intern_env(scope.atoms.as_slice());
         fc.pool.try_instantiate(TypeRef.with_env(core, env), Slice<TypeRef>.empty()).unwrap()
@@ -107,56 +133,92 @@ impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         let formal = sigs.resolve_type(fc, input, decl, id)!;
         let lifted = fc.pool.tag_of(formal) == RawTermTag.LIFT;
         let inner = if lifted { TermId.from_raw(fc.pool.data_of(formal)).unwrap() } else { formal }
+
         if not defaulted {
             let n = self.node(source);
             let form = self.kind(source);
-            let owner = if form == .refer or form == .projection { self.node(self.child(n, 0usize)!) } else { n }
+            let owner = if form == .refer or form == .projection {
+                self.node(self.child(n, 0usize)!)
+            } else {
+                n
+            }
+
             if owner.name is key? do {
                 if self.local(key) is local? do {
                     let info = self.unit.*.body.body.locals_slice()[local.index()].*;
-                    return error ElabErr.InvalidCall while info.is_comptime or (info.is_mutable and form != .refer);
+                    return error ElabErr.InvalidCall while info.is_comptime
+                        or (info.is_mutable and form != .refer);
                     let read = self.unit.*.body.local_read(local, .span = owner.span)! {
                         _ => return error ElabErr.InvalidCall,
                     }
+
                     var atom = self.quote_local(local, info.is_env_param)!;
                     var delivery: EnvDeliverySource = if info.is_env_param {
                         .from_env_param(atom.payload_b.as(u16))
                     } else {
                         .from_local_value(local.raw_u32())
                     }
+
                     let value = form match {
                         .refer => {
                             return error ElabErr.InvalidCall while info.is_env_param;
                             delivery = .from_local_addr(local.raw_u32());
                             atom.payload_b = 1u32;
+
                             let ptr = fc.pool.alloc_term(RawTermTag.POINTER, info.ty.core.raw_u32());
-                            self.emit(n, RawOp.ADDRESS_OF, read.raw_u32().as(u64), TypeRef.with_env(ptr, info.ty.env))
+                            self
+                                .emit(
+                                    n,
+                                    RawOp.ADDRESS_OF,
+                                    read.raw_u32().as(u64),
+                                    TypeRef.with_env(ptr, info.ty.env),
+                                )
                         },
+
                         .projection => {
                             let field = self.field(info.ty, n.name.ok_or(ElabErr.InvalidCall)!)!;
                             let index = field.index.as(u32);
-                            atom = RuntimeAtom { kind: .field_proj, payload_a: local.raw_u32(), payload_b: index }
+                            atom = RuntimeAtom {
+                                kind: .field_proj,
+                                payload_a: local.raw_u32(),
+                                payload_b: index,
+                            }
+
                             let op = if field.decl.is_some() { RawOp.FIELD } else { RawOp.ANON_FIELD }
                             self.emit(n, op, pack2(read.raw_u32(), index), field.t)
                         },
+
                         _ => read,
                     }
                     let actual = self.value_type(value);
                     return error ElabErr.TypeMismatch while actual.core != formal and actual.core != inner;
-                    let _ = self.unit.*.body.push_delivery(RuntimeDelivery { target_hole: hole, source: delivery })! {
+
+                    let _ = self
+                        .unit
+                        .*
+                        .body
+                        .push_delivery(RuntimeDelivery { target_hole: hole, source: delivery })! {
                         _ => return error ElabErr.InvalidCall,
                     }
+
                     clauses.values.push(value);
                     return atom;
                 }
             }
         }
-        let core = if defaulted { sigs.resolve_type(fc, input, decl, source)! } else { self.type_at(source)! }
+
+        let core = if defaulted {
+            sigs.resolve_type(fc, input, decl, source)!
+        } else {
+            self.type_at(source)!
+        }
+
         return error ElabErr.InvalidType while fc.pool.tag_of(core) != RawTermTag.RUNTIME_GLOBAL;
         let global = GlobalRuntimeId.new(fc.pool.data_of(core)).ok_or(ElabErr.InvalidType)!;
         let storage = DeclId.new(global.raw_u32()).ok_or(ElabErr.InvalidType)!;
         let carrier = self.signature(storage)!;
-        return error ElabErr.TypeMismatch while inner != carrier and inner != fc.pool.alloc_term(RawTermTag.POINTER, carrier.raw_u32());
+        return error ElabErr.TypeMismatch while inner != carrier
+            and inner != fc.pool.alloc_term(RawTermTag.POINTER, carrier.raw_u32());
         RuntimeAtom.global(global)
     }
 
@@ -165,7 +227,11 @@ impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         let env = self.unit.*.body.body.env_params_slice();
         for i in 0usize..env.len() {
             if env[i].local.* == local {
-                return RuntimeAtom { kind: .rigid_param, payload_a: self.unit.*.owner.*.raw_u32(), payload_b: env[i].hole_index.*.as(u32) }
+                return RuntimeAtom {
+                    kind: .rigid_param,
+                    payload_a: self.unit.*.owner.*.raw_u32(),
+                    payload_b: env[i].hole_index.*.as(u32),
+                }
             }
         }
         error ElabErr.InvalidCall
@@ -175,10 +241,12 @@ impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         let input? = self.input.*.for_decl(d) else { return; }
         clauses.input.* = input;
         clauses.input.default_owner.* = d;
+
         let owner? = input.owner(d) else { return error ElabErr.InvalidDeclaration; }
         let root = input.hir.node(owner.node).unwrap();
         var items = Vec<HirNodeId>.new();
         var given = Vec<?HirNodeId>.new();
+
         for i in 0usize..root.children.len_usize() {
             let id = input.hir.child(owner.node, i).unwrap();
             let node = input.hir.node(id).unwrap();
@@ -188,15 +256,18 @@ impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                     items.push(id);
                     given.push(null);
                 },
+
                 _ => {},
             }
         }
+
         if explicit is head? do {
             var next = 0usize;
             for i in 1usize..head.children.len_usize() {
                 var edge = self.child(head, i)!;
                 let node = self.node(edge);
                 var at = next;
+
                 if node.element matches .clause(.named_argument) {
                     at = items.len();
                     for j in 0usize..items.len() {
@@ -205,17 +276,21 @@ impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                             break;
                         }
                     }
+
                     edge = self.child(node, 0usize)!;
                 } else {
                     while at < items.len() and given.get(at).unwrap().is_some() {
                         at += 1usize;
                     }
+
                     next = at + 1usize;
                 }
-                return error ElabErr.InvalidCall while at >= items.len() or given.get(at).unwrap().is_some();
+                return error ElabErr.InvalidCall while at >= items.len()
+                    or given.get(at).unwrap().is_some();
                 given.set(at, edge);
             }
         }
+
         var atoms = Vec<RuntimeAtom>.new();
         var binder = sigs.Binder.open(fc, input, d)!;
         for i in 0usize..items.len() {
@@ -223,24 +298,38 @@ impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             let node = input.hir.node(id).unwrap();
             var value = given.get(i).unwrap();
             let defaulted = value.is_none();
+
             if defaulted and has(node.flags, 128u16) {
                 value = input.hir.child(id, 1usize);
             }
+
             if has(node.flags, 1u16) {
                 let src? = value else { return error ElabErr.InvalidCall; }
                 let a = self.runtime_identity(d, clauses, id, src, defaulted, atoms.len().as(u16))!;
                 atoms.push(a);
                 continue;
             }
-            let sort: luna_pool.Sort = if binder.ref.domain_sort(id, node) == 0u32 { .ty } else { .comptime_val }
+
+            let sort: luna_pool.Sort = if binder.ref.domain_sort(id, node) == 0u32 {
+                .ty
+            } else {
+                .comptime_val
+            }
+
             let meta = self.unit.*.inf.fresh_meta(sort, node.span);
             let t = self.unit.*.inf.try_intern_term(.meta(meta)).unwrap();
             if value is src? do {
-                let term = if defaulted { sigs.resolve_type(fc, input, d, src)! } else { self.type_at(src)! }
+                let term = if defaulted {
+                    sigs.resolve_type(fc, input, d, src)!
+                } else {
+                    self.type_at(src)!
+                }
+
                 let actual = self.unit.*.inf.try_intern_term(.frozen(ty(term))).unwrap();
                 let ok = self.unit.*.inf.unify_in(fc.pool, t, actual)! {
                     _ => return error ElabErr.InvalidType,
                 }
+
                 return error ElabErr.InvalidType while not ok;
             }
             clauses.metas.push(t);
@@ -253,14 +342,19 @@ test quote_arguments_accept_address_and_field_delivery {
     var code = 0u16;
     let a =
         expr_tests
-            .program("fn relay() -> u32 where quote .p: lift *u32 = default { 1u32 } fn run(n:u32) -> u32 { relay<.p=n.ref>() }", code.ref)
+            .program(
+                "fn relay() -> u32 where quote .p: lift *u32 = default { 1u32 } fn run(n:u32) -> u32 "
+                "{ relay<.p=n.ref>() }",
+                code.ref,
+            )
             .unwrap();
     std.panic.assert(expr_tests.contains(a.ref, RawOp.ADDRESS_OF));
     std.panic.assert(a.deliveries_slice()[0usize].source.* matches .from_local_addr(0u32));
     let b =
         expr_tests
             .program(
-                "struct S { alloc:*u32, } fn relay() -> u32 where quote .p: lift *u32 = default { 1u32 } fn run(s:S) -> u32 { relay<.p=s.alloc>() }",
+                "struct S { alloc:*u32, } fn relay() -> u32 where quote .p: lift *u32 = default { "
+                "1u32 } fn run(s:S) -> u32 { relay<.p=s.alloc>() }",
                 code.ref,
             )
             .unwrap();
@@ -273,7 +367,8 @@ test local_address_identity_binds_the_slot_and_pointer_carrier {
     let b =
         expr_tests
             .program(
-                "struct Token where quote .tag: lift *u32 = default {} fn f() { var n = 0u32; let t: Token<.tag = n.ref> = Token<.tag = n.ref> {}; }",
+                "struct Token where quote .tag: lift *u32 = default {} fn f() { var n = 0u32; let t: "
+                "Token<.tag = n.ref> = Token<.tag = n.ref> {}; }",
                 code.ref,
             )
             .unwrap();
@@ -285,7 +380,8 @@ test local_address_identity_rejects_mismatched_pointees {
     let b =
         expr_tests
             .program(
-                "struct Token where quote .tag: lift *u32 = default {} fn f() { var n = 0u16; let t: Token<.tag = n.ref> = Token<.tag = n.ref> {}; }",
+                "struct Token where quote .tag: lift *u32 = default {} fn f() { var n = 0u16; let t: "
+                "Token<.tag = n.ref> = Token<.tag = n.ref> {}; }",
                 code.ref,
             );
     std.panic.assert(b matches error ElabErr.TypeMismatch);
@@ -296,7 +392,8 @@ test local_address_identity_rejects_distinct_origins {
     let b =
         expr_tests
             .program(
-                "struct Token where quote .tag: lift *u32 = default {} fn f() { var n = 0u32; var m = 0u32; let t: Token<.tag = n.ref> = Token<.tag = m.ref> {}; }",
+                "struct Token where quote .tag: lift *u32 = default {} fn f() { var n = 0u32; var m = "
+                "0u32; let t: Token<.tag = n.ref> = Token<.tag = m.ref> {}; }",
                 code.ref,
             );
     std.panic.assert(b matches error ElabErr.TypeMismatch);
@@ -307,7 +404,8 @@ test local_address_identity_uses_a_global_for_static_storage {
     let b =
         expr_tests
             .program(
-                "static origin: u32 = 5u32; struct Token where quote .tag: lift *u32 = origin.ref {} fn f() { let t: Token<.tag = origin.ref> = Token<> {}; }",
+                "static origin: u32 = 5u32; struct Token where quote .tag: lift *u32 = origin.ref {} "
+                "fn f() { let t: Token<.tag = origin.ref> = Token<> {}; }",
                 code.ref,
             )
             .unwrap();
@@ -318,7 +416,11 @@ test local_address_identity_reaches_static_and_trait_dispatch {
     var code = 0u16;
     let b = expr_tests
         .program(
-            "struct Token where quote .tag:lift *u32 = default {} trait Read { fn read(*self) -> bool; } impl Read for Token<.tag = p> where quote p:lift *u32 { fn read(*self) -> bool { true } } impl Token<.tag = p> where quote p:lift *u32 { fn make() -> Self { Self {} } } fn f() -> bool { var n = 0u32; let t: Token<.tag=n.ref> = Token<.tag=n.ref>.make(); t.as(Read).read() }",
+            "struct Token where quote .tag:lift *u32 = default {} trait Read { fn read(*self) -> "
+            "bool; } impl Read for Token<.tag = p> where quote p:lift *u32 { fn read(*self) -> bool { "
+            "true } } impl Token<.tag = p> where quote p:lift *u32 { fn make() -> Self { Self {} } } "
+            "fn f() -> bool { var n = 0u32; let t: Token<.tag=n.ref> = Token<.tag=n.ref>.make(); "
+            "t.as(Read).read() }",
             code.ref,
         )! {
         reason => std.panic.panic("method dispatch {} {format: .debug}", code, reason),
@@ -332,9 +434,18 @@ test local_address_identity_checks_global_carriers_before_erasing_addresses {
     var code = 0u16;
     let mismatch =
         expr_tests
-            .program("static origin: u16 = 5u16; struct Token where quote .tag: lift *u32 = origin.ref {} fn f() { let t = Token<> {}; }", code.ref);
+            .program(
+                "static origin: u16 = 5u16; struct Token where quote .tag: lift *u32 = origin.ref {} "
+                "fn f() { let t = Token<> {}; }",
+                code.ref,
+            );
     std.panic.assert(mismatch matches error ElabErr.TypeMismatch);
     let value =
-        expr_tests.program("static origin: u32 = 5u32; struct Token where quote tag: lift u32 {} fn f() { let t = Token<origin.ref> {}; }", code.ref);
+        expr_tests
+            .program(
+                "static origin: u32 = 5u32; struct Token where quote tag: lift u32 {} fn f() { let t "
+                "= Token<origin.ref> {}; }",
+                code.ref,
+            );
     std.panic.assert(value matches error ElabErr.TypeMismatch);
 }

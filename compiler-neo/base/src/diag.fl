@@ -83,23 +83,40 @@ where
         }
     }
 
-    pub fn new(code: DiagCode, severity: Severity, primary: DiagSpan, message: str) -> !DecideAllocErr(alloc) Self {
+    pub fn new(
+        code: DiagCode,
+        severity: Severity,
+        primary: DiagSpan,
+        message: str,
+    ) -> !DecideAllocErr(alloc) Self {
         deliver_alloc<alloc>(Self.try_new(code, severity, primary, message))
     }
 
     pub fn try_add_label(*self, span: DiagSpan, message: str, .is_primary: bool = false) -> !AllocErr void
     where
         outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc)) and read(.heap) and write(.heap) and kill(self.labels.buffer(), .heap) and system(),
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.labels.buffer(), .heap)
+                and system(),
     {
         let msg = String<.A = A, .allocator = alloc>.try_from_str(message)!;
-        self.labels.try_push(DiagLabel<.A = A, .allocator = alloc> { span: span, message: msg, is_primary: is_primary })
+        self
+            .labels
+            .try_push(
+                DiagLabel<.A = A, .allocator = alloc> { span: span, message: msg, is_primary: is_primary },
+            )
     }
 
     pub fn try_add_note(*self, note: str) -> !AllocErr void
     where
         outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc)) and read(.heap) and write(.heap) and kill(self.notes.buffer(), .heap) and system(),
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.notes.buffer(), .heap)
+                and system(),
     {
         let text = String<.A = A, .allocator = alloc>.try_from_str(note)!;
         self.notes.try_push(text)
@@ -108,7 +125,11 @@ where
     pub fn try_add_help(*self, help: str) -> !AllocErr void
     where
         outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc)) and read(.heap) and write(.heap) and kill(self.helps.buffer(), .heap) and system(),
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.helps.buffer(), .heap)
+                and system(),
     {
         let text = String<.A = A, .allocator = alloc>.try_from_str(help)!;
         self.helps.try_push(text)
@@ -149,19 +170,33 @@ private fn report_label(
 ) -> &message ?Label where A :- Allocator, quote alloc: lift *A {
     let end = span.start.checked_add(span.len)?;
     let label =
-        Label.half_open(span.file, span.start.as(usize), end.as(usize), .message = message, .color = color, .priority = primary.select(1i32, 0i32))?;
+        Label
+            .half_open(
+                span.file,
+                span.start.as(usize),
+                end.as(usize),
+                .message = message,
+                .color = color,
+                .priority = primary.select(1i32, 0i32),
+            )?;
     return null while not label.is_valid(sources, .byte);
     label
 }
 
 -- SourceMap assigns disjoint increasing ranges even to empty files.
 -- This orders opaque file identities without reading their representation.
-fn file_order(sources: *SourceMap<.A = A, .allocator = alloc>, span: DiagSpan) -> u64 where A :- Allocator, quote alloc: lift *A {
+fn file_order(
+    sources: *SourceMap<.A = A, .allocator = alloc>,
+    span: DiagSpan,
+) -> u64 where A :- Allocator, quote alloc: lift *A {
     let (start, _)? = sources.global_range_for(span.file, 0usize, 0usize) else { return u64.MAX; }
     start
 }
 
-pub fn sort_diagnostics(items: Slice<CompilerDiag<.A = D, .allocator = diag_alloc>>, sources: *SourceMap<.A = A, .allocator = alloc>)
+pub fn sort_diagnostics(
+    items: Slice<CompilerDiag<.A = D, .allocator = diag_alloc>>,
+    sources: *SourceMap<.A = A, .allocator = alloc>,
+)
 where
     A :- Allocator,
     quote alloc: lift *A,
@@ -205,25 +240,31 @@ where
     var notes = Vec<str, .A = A, .allocator = alloc>.new();
     var helps = Vec<str, .A = A, .allocator = alloc>.new();
     var has_primary = false;
+
     for i in 0usize..diag.labels.len() {
         let item = diag.labels.get_ref(i).unwrap();
         let ink = item.is_primary.*.select(severity.primary_color(), Color.cyan);
+
         if report_label(sources, item.span.*, item.message.as_str(), ink, item.is_primary.*) is label? do {
             labels.push(label)!;
             has_primary = has_primary or (item.is_primary.* and item.span.* == primary);
         }
     }
+
     if not has_primary {
         if report_label(sources, primary, null, severity.primary_color(), true) is label? do {
             labels.push(label)!;
         }
     }
+
     for i in 0usize..diag.notes.len() {
         notes.push(diag.notes.get_ref(i).unwrap().as_str())!;
     }
+
     for i in 0usize..diag.helps.len() {
         helps.push(diag.helps.get_ref(i).unwrap().as_str())!;
     }
+
     let code = std.fmt.format<.A = A, .allocator = alloc>("E{}", diag.code.number.*)!;
     let report = Report {
         kind: severity.report_kind(),
@@ -279,7 +320,8 @@ test arena_diagnostics_and_order {
         _ => std.panic.panic("last"),
     }
     let primary = DiagSpan.new(first, 2u32, 2u32);
-    var diag = CompilerDiag<.A = ArenaAllocator<>, .allocator = arena.ref>.new(DiagCode.new(2002u16), .error_sev, primary, "primary")! {
+    var diag = CompilerDiag<.A = ArenaAllocator<>, .allocator = arena.ref>
+        .new(DiagCode.new(2002u16), .error_sev, primary, "primary")! {
         _ => std.panic.panic("diagnostic"),
     }
     diag.try_add_label(primary, "secondary")! {
@@ -292,7 +334,13 @@ test arena_diagnostics_and_order {
     render_diag_to_writer(diag.ref, sources.ref, output.ref, .color = .never)! {
         _ => std.panic.panic("render"),
     }
-    std.panic.assert(output.contains("a.fl:1:2") and output.contains("secondary") and output.contains("use a binding"));
+    std
+        .panic
+        .assert(
+            output.contains("a.fl:1:2")
+                and output.contains("secondary")
+                and output.contains("use a binding"),
+        );
     var items = Vec<CompilerDiag<>>.new();
     items.push(CompilerDiag<>.new(DiagCode.new(1000u16), .note, DiagSpan.new(last, 0u32, 0u32), "last"));
     items.push(CompilerDiag<>.new(DiagCode.new(1004u16), .note, primary, "fourth"));

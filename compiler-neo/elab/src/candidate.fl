@@ -50,7 +50,9 @@ pub enum CandidateOutcome where T: Type {
     blocked_non_replayable(ComptimeSideEffect),
 }
 
-pub fn probe_candidate(lambda trial: %c fn() -> #[emit_diag, comptime_side_effect] ?T) -> CandidateOutcome<T> where T: Type, c: Type.vars.Closure {
+pub fn probe_candidate(
+    lambda trial: %c fn() -> #[emit_diag, comptime_side_effect] ?T,
+) -> CandidateOutcome<T> where T: Type, c: Type.vars.Closure {
     var diag_count: usize = 0usize;
     var blocked_op: ?ComptimeSideEffect = null;
     let res = trial()# {

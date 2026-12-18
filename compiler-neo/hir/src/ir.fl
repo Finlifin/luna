@@ -11,7 +11,18 @@
     - 分离 Stage-5 `header_hash` 与 `body_hash` 并在 `is_transparent_body` 标记不透明/透明体分流。
 -}
 use graph.{HirNodeId, HirTakeView, Link}
-use luna_base.{DeclId, DiagSpan, Digest128, ExtraSlice, FnModifiers, ItemRelSpan, ModuleId, PackageId, SymId, Visibility}
+use luna_base.{
+    DeclId,
+    DiagSpan,
+    Digest128,
+    ExtraSlice,
+    FnModifiers,
+    ItemRelSpan,
+    ModuleId,
+    PackageId,
+    SymId,
+    Visibility,
+}
 use soa_kit.{SoaRecord, SoaVec}
 use source_map.FileId;
 use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
@@ -31,7 +42,9 @@ pub struct HirItemId {
 }
 
 derive Clone, Copy, Eq, Ord, Hash, Debug for HirExprId;
+
 derive Clone, Copy, Eq, Ord, Hash, Debug for HirPatId;
+
 derive Clone, Copy, Eq, Ord, Hash, Debug for HirItemId;
 
 impl Send for HirExprId {}
@@ -48,16 +61,19 @@ impl Sync for HirItemId {}
 
 unsafe impl OptionCase for HirExprId {
     pure fn option_case_is_some(*self) -> bool = self.raw.* != u32.MAX;
+
     unsafe fn option_case_null() -> Self = HirExprId { raw: u32.MAX }
 }
 
 unsafe impl OptionCase for HirPatId {
     pure fn option_case_is_some(*self) -> bool = self.raw.* != u32.MAX;
+
     unsafe fn option_case_null() -> Self = HirPatId { raw: u32.MAX }
 }
 
 unsafe impl OptionCase for HirItemId {
     pure fn option_case_is_some(*self) -> bool = self.raw.* != u32.MAX;
+
     unsafe fn option_case_null() -> Self = HirItemId { raw: u32.MAX }
 }
 
@@ -68,6 +84,7 @@ impl HirExprId {
     }
 
     pub pure fn raw_u32(self) -> u32 = self.raw;
+
     pub pure fn index(self) -> usize = self.raw.as(usize);
 }
 
@@ -78,6 +95,7 @@ impl HirPatId {
     }
 
     pub pure fn raw_u32(self) -> u32 = self.raw;
+
     pub pure fn index(self) -> usize = self.raw.as(usize);
 }
 
@@ -88,6 +106,7 @@ impl HirItemId {
     }
 
     pub pure fn raw_u32(self) -> u32 = self.raw;
+
     pub pure fn index(self) -> usize = self.raw.as(usize);
 }
 
@@ -425,10 +444,15 @@ where
     }
 
     pub fn owner_count(*self) -> usize = self.owners.len();
+
     pub fn expr_count(*self) -> usize = self.exprs.len();
+
     pub fn expr_tags_slice(*self) -> &self.exprs_view() Slice<HirExprTag> = self.exprs.col(.tag);
+
     pub fn expr_tag(*self, id: HirExprId) -> ?HirExprTag = self.exprs.col_get(.tag, id.index());
+
     pub fn expr_raw_data(*self, id: HirExprId) -> ?u64 = self.exprs.col_get(.data, id.index());
+
     pub fn owners_slice(*self) -> &self.owners_view() Slice<HirOwnerRecord> = self.owners.as_slice();
 
     pub fn try_push_expr(*self, tag: HirExprTag, data: u64, span: ItemRelSpan) -> !AllocErr HirExprId
@@ -452,7 +476,12 @@ where
         id
     }
 
-    pub fn push_expr(*self, tag: HirExprTag, data: u64, span: ItemRelSpan) -> !DecideAllocErr(alloc) HirExprId
+    pub fn push_expr(
+        *self,
+        tag: HirExprTag,
+        data: u64,
+        span: ItemRelSpan,
+    ) -> !DecideAllocErr(alloc) HirExprId
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))

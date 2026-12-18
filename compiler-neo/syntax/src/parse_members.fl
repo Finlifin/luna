@@ -45,32 +45,39 @@ where
             self.eat(.kw_private) => Visibility.private_vis,
             else => Visibility.package,
         }
+
         if self.peek() == TokenKind.punct_caret {
             self.attrs()!;
         }
+
         let block = scope == AstTag.expr_block;
         if self.is_item() and not (block and self.peek() == TokenKind.kw_const) {
             return self.item(cp, vis);
         }
+
         if self.peek() == TokenKind.punct_at and self.ahead(1usize) == TokenKind.kw_use {
             self.pos.* += 2usize;
             return self.import_item(cp, Header.plain(vis), .item_macro_use);
         }
+
         if not block and (self.peek() == TokenKind.punct_at or self.peek() == TokenKind.punct_dollar) {
             return self.macro_call(cp, .item_macro_call);
         }
+
         if not block and self.peek() == TokenKind.punct_dot and self.ahead(1usize) == TokenKind.ident {
             self.bump();
             let key = self.name()!;
             self.expr(0u8, .unrestricted)!;
             self.eat(.punct_comma);
+
             return self.finish(cp, .aux_configuration, .name = key);
         }
         scope match {
             .item_enum => self.variant(cp)!,
             .item_effect_enum => self.effect_variant(cp)!,
             .item_struct or .item_union
-                if self.peek() == TokenKind.ident and self.ahead(1usize) == TokenKind.punct_colon => self.field(cp, vis, scope)!,
+                if self.peek() == TokenKind.ident
+                    and self.ahead(1usize) == TokenKind.punct_colon => self.field(cp, vis, scope)!,
             _ => return self.statement(cp, false),
         }
         self.comma(cp.first_token.index(), .punct_rbrace)

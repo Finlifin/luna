@@ -23,19 +23,37 @@ struct ResourceGraph {
 impl ResourceGraph {
     fn record(*self, fact: Fact, id: ExprId, .receiver_read: bool = false) -> !VerifyErr void {
         let p = fact.place;
-        return error VerifyErr.ReadOnlyWrite(id) while p.root == .constant and (fact.action matches .write or .move or .kill);
+        return error VerifyErr
+            .ReadOnlyWrite(id) while p.root == .constant and (fact.action matches .write or .move or .kill);
         return error VerifyErr.StackEscape(id) while fact.action == .returned and p.private_storage();
-        return error VerifyErr.StackEscape(id) while fact.action == .connect and p.private_storage() and not fact.target.private_storage();
+
+        return error VerifyErr
+            .StackEscape(
+                id,
+            ) while fact.action == .connect and p.private_storage() and not fact.target.private_storage();
         return while fact.action == .connect and fact.target.private_storage();
         return while p.private_storage() or (p.root == .constant and fact.action == .read);
+
         if fact.action == .read and (not receiver_read or p.root != .param or p.ordinal != 0u32) {
             self.indirect_read.* = true;
         }
-        if fact.action == .returned and (self.interface.* or self.explicit_return.*) and (p.root matches .param or .env_param) {
-            return error VerifyErr.UndeclaredReachability(id) while not fact.permits(self.obligations.as_slice());
+
+        if
+            fact.action == .returned
+                and (self.interface.* or self.explicit_return.*)
+                and (p.root matches .param or .env_param)
+        {
+            return error VerifyErr
+                .UndeclaredReachability(id) while not fact.permits(self.obligations.as_slice());
         }
-        if self.explicit.* and not (fact.action matches .returned or .separated or .empty) and not fact.permits(self.obligations.as_slice()) {
+
+        if
+            self.explicit.*
+                and not (fact.action matches .returned or .separated or .empty)
+                and not fact.permits(self.obligations.as_slice())
+        {
             return error VerifyErr.TraitContract(id) while self.trait_method.*;
+
             return error VerifyErr.FootprintExceeded(id);
         }
         if self.interface.* and not self.explicit.* and not self.pure_call.* {
@@ -43,6 +61,7 @@ impl ResourceGraph {
                 return error VerifyErr.FootprintExceeded(id) while fact.action != .returned;
             }
         }
+
         return while fact.permits(self.facts.as_slice());
         return error VerifyErr.MemoryBudgetExceeded(id) while self.facts.len() >= 65536usize;
         self.facts.push(fact);
@@ -116,6 +135,7 @@ impl DependencyGraph {
             self.edges.set(i, merged);
             return true;
         }
+
         self.edges.push(link);
         true
     }
@@ -142,7 +162,14 @@ impl DependencyGraph {
         let _ = self.insert(Link { slot: slot, place: place, layout_dependent: layout });
     }
 
-    fn transfer(*self, source: Slot, target: Slot, id: ExprId, .project: ?u32 = null, .layout: bool = false) -> !VerifyErr void {
+    fn transfer(
+        *self,
+        source: Slot,
+        target: Slot,
+        id: ExprId,
+        .project: ?u32 = null,
+        .layout: bool = false,
+    ) -> !VerifyErr void {
         for i in 0usize..self.edges.len() {
             let link = self.edges.get(i).unwrap();
             continue while link.slot != source;
@@ -210,16 +237,40 @@ test two_graph_contract_diagnostics_distinguish_footprint_escape_and_alias {
     std.panic.assert(graph.record(write, id) matches error VerifyErr.FootprintExceeded(_));
     graph.obligations.push(write);
     graph.record(write, id).unwrap();
-    std.panic.assert(graph.record(Fact { action: .returned, place: x }, id) matches error VerifyErr.UndeclaredReachability(_));
-    std.panic.assert(graph.record(Fact { action: .write, place: immutable }, id) matches error VerifyErr.ReadOnlyWrite(_));
-    std.panic.assert(graph.record(Fact { action: .returned, place: local }, id) matches error VerifyErr.StackEscape(_));
-    std.panic.assert(graph.record(Fact { action: .connect, place: local, target: x }, id) matches error VerifyErr.StackEscape(_));
+    std
+        .panic
+        .assert(
+            graph.record(Fact { action: .returned, place: x }, id)
+                matches error VerifyErr.UndeclaredReachability(_),
+        );
+    std
+        .panic
+        .assert(
+            graph.record(Fact { action: .write, place: immutable }, id)
+                matches error VerifyErr.ReadOnlyWrite(_),
+        );
+    std
+        .panic
+        .assert(
+            graph.record(Fact { action: .returned, place: local }, id)
+                matches error VerifyErr.StackEscape(_),
+        );
+    std
+        .panic
+        .assert(
+            graph.record(Fact { action: .connect, place: local, target: x }, id)
+                matches error VerifyErr.StackEscape(_),
+        );
     graph.record(Fact { action: .connect, place: x, target: local }, id).unwrap();
     std.panic.assert(graph.require_separation(x, y, id) matches error VerifyErr.SeparationUnproven(_));
     graph.obligations.push(Fact { action: .separated, place: x, target: y });
     graph.require_separation(y, x, id).unwrap();
     graph.trait_method = true;
-    std.panic.assert(graph.record(Fact { action: .kill, place: x }, id) matches error VerifyErr.TraitContract(_));
+    std
+        .panic
+        .assert(
+            graph.record(Fact { action: .kill, place: x }, id) matches error VerifyErr.TraitContract(_),
+        );
 }
 
 test join_preserves_kill_and_layout_dependencies_without_invalidating_siblings {

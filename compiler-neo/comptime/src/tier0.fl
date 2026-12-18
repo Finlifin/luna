@@ -4,7 +4,22 @@
     writing register operations and patching branch destinations. No
     BodyIr pointer or expression dispatch survives in the bytecode VM.
 -}
-use bytecode.{CHARGE, CHECK, COPY, FALSE_JUMP, HALT, Inst, JUMP, PHASE, REF_ARG, RET, TRUE_JUMP, create, emit, word}
+use bytecode.{
+    CHARGE,
+    CHECK,
+    COPY,
+    FALSE_JUMP,
+    HALT,
+    Inst,
+    JUMP,
+    PHASE,
+    REF_ARG,
+    RET,
+    TRUE_JUMP,
+    create,
+    emit,
+    word,
+}
 use engine.{ComptimeBc, ComptimeErr, VmBudget, comptime_host_observe, comptime_side_effect}
 use kernel.{Frame, Vm}
 use luna_base.{DeclId, ExtraSlice, ItemRelSpan}
@@ -52,20 +67,29 @@ fn run(
     args: Slice<ComptimeVal>,
     .expression: ?ExprId = null,
     .instance: ?TermId = null,
-) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr ComptimeVal where A :- Allocator, quote a: lift *A {
+) -> #[
+    comptime_host_observe,
+    comptime_side_effect,
+] !ComptimeErr ComptimeVal where A :- Allocator, quote a: lift *A {
     -- Open inline loops carry a checked element scope, not executable
     -- bytecode. The host re-elaborates with the concrete type arguments.
     return error ComptimeErr.UnsupportedOp while expression.is_none() and body.flags.*.has_inline_control;
-    let root? = (if expression.is_some() { expression } else { body.root.* }) else { return error ComptimeErr.InvalidBody; }
+
+    let root? = (if expression.is_some() { expression } else { body.root.* }) else {
+        return error ComptimeErr.InvalidBody;
+    }
+
     let n = body.expr_count();
     return error ComptimeErr.InvalidBody while n > 65790usize or root.index() >= n;
     var f = Frame { base: 0usize, first: 0usize, count: n }
+
     if vm is machine? do {
         return error ComptimeErr.InvalidBody while args.len() > body.param_count.*.as(usize)
             or (expression.is_none() and args.len() != body.param_count.*.as(usize));
         if machine.depth.* == 0u32 {
             machine.owner.* = body.owner.*.raw_u32();
         }
+
         f = machine.enter(n)!;
         f.instance = instance;
     } else {
@@ -74,31 +98,51 @@ fn run(
         bc.consts.push(body.ty_of(root).unwrap().core);
         bc.code.push(word(body.param_count.*.as(u32)));
     }
+
     let locals = body.locals_slice();
     for i in 0usize..locals.len() {
         let ty = locals[i].ty.core.*;
+
         if vm is machine? do {
-            machine.local(machine.specialize(f, ty)!, if i < args.len() { args[i].* } else { ComptimeVal.UNINIT })!;
+            machine
+                .local(
+                    machine.specialize(f, ty)!,
+                    if i < args.len() { args[i].* } else { ComptimeVal.UNINIT },
+                )!;
         } else {
             bc.consts.push(ty);
         }
     }
-    var walk = Walk<A, a> { body: body, vm: vm, bc: bc, frame: f, loops: Vec<Loop>.new(), exits: Vec<Tuple<u32, u32>>.new(), returns: Vec<u32>.new() }
+
+    var walk = Walk<A, a> {
+        body: body,
+        vm: vm,
+        bc: bc,
+        frame: f,
+        loops: Vec<Loop>.new(),
+        exits: Vec<Tuple<u32, u32>>.new(),
+        returns: Vec<u32>.new(),
+    }
+
     if expression.is_none() {
         walk.contracts(body.contracts.requires_exprs.*)#!;
     }
+
     walk.visit(root.raw_u32())#!;
     if walk.flow == 0u8 {
         walk.finish(root.raw_u32())!;
     }
+
     return error ComptimeErr.InvalidBody while walk.flow != RET and vm.is_some();
     for i in 0usize..walk.returns.len() {
         walk.patch(walk.returns.get(i).unwrap())!;
     }
+
     walk.flow = 0u8;
     if expression.is_none() {
         walk.contracts(body.contracts.ensures_exprs.*)#!;
     }
+
     if vm is machine? do {
         machine.leave(f);
     } else {
@@ -138,7 +182,10 @@ impl Walk<A, a> where A :- Allocator, quote a: lift *A {
         }
     }
 
-    fn contracts(*self, range: ExtraSlice) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr void {
+    fn contracts(
+        *self,
+        range: ExtraSlice,
+    ) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr void {
         for j in range.start_usize()..range.end_usize() {
             let reg = self.extra(j)!;
             self.visit(reg)#!;
@@ -162,7 +209,11 @@ impl Walk<A, a> where A :- Allocator, quote a: lift *A {
         }
     }
 
-    fn issue(*self, inst: Inst, tail: Slice<u32>) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr void {
+    fn issue(
+        *self,
+        inst: Inst,
+        tail: Slice<u32>,
+    ) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr void {
         return while self.flow.* != 0u8;
         let machine? = self.vm.* else { return emit(self.bc.*, inst, tail); }
         if inst.op == 40u8 or inst.op == 41u8 or inst.op == 155u8 {
@@ -173,18 +224,21 @@ impl Walk<A, a> where A :- Allocator, quote a: lift *A {
             } else {
                 let target = machine.callable(self.frame.*, inst)!;
                 let bound = machine.instance_of(self.frame.*, inst)!;
+
                 if target == self.body.*.owner.* and bound == self.frame.*.instance {
                     run(machine, self.body.*, self.bc.*, argv.as_slice(), .instance = bound)#!
                 } else {
                     machine.external(target, argv.as_slice(), .instance = bound)#!
                 }
             }
+
             for i in 0usize..argv.len() {
                 let arg = argv.get(i).unwrap();
                 if arg.as_slot_ref().is_some() {
                     machine.release_receiver(arg)!;
                 }
             }
+
             return machine.put(self.frame.*, inst.dst, ret);
         }
         machine.apply(self.frame.*, inst, tail)#
@@ -201,19 +255,29 @@ impl Walk<A, a> where A :- Allocator, quote a: lift *A {
         let i = projection.instruction;
         let ty = i.ty;
         var source = ty;
+
         if i.op == RawOp.UNARY_CONV.raw or (i.op >= 63u8 and i.op <= 74u8) {
-            let index? = ExprId.new(if i.op == RawOp.UNARY_CONV.raw { i.y } else { i.x }) else { return error ComptimeErr.InvalidBody; }
+            let index? = ExprId.new(if i.op == RawOp.UNARY_CONV.raw { i.y } else { i.x }) else {
+                return error ComptimeErr.InvalidBody;
+            }
+
             let original? = b.ty_of(index) else { return error ComptimeErr.InvalidBody; }
             source = original.core;
         }
+
         if self.vm.* is machine? do {
             machine.tick()!;
-            machine.check_phase(machine.specialize(self.frame.*, ty)!, machine.specialize(self.frame.*, source)!)!;
+            machine
+                .check_phase(
+                    machine.specialize(self.frame.*, ty)!,
+                    machine.specialize(self.frame.*, source)!,
+                )!;
         } else {
             let _ = self.jump(CHARGE, ty.raw_u32(), source.raw_u32())!;
             self.bc.*.cold_spans.push(b.spans_slice()[id.index()].*);
             return error ComptimeErr.InvalidBody while self.bc.*.code.len() >= 16777216usize;
         }
+
         i.op match {
             97u8 or 98u8 => self.write_bits(i, projection.inputs, projection.update.unwrap())#!,
             161u8 or 162u8 => self.error_control(i)#!,
@@ -223,7 +287,12 @@ impl Walk<A, a> where A :- Allocator, quote a: lift *A {
             33u8 => {
                 let _ = self.dispatch(i)#!;
             },
-            26u8 or 27u8 or 32u8 or 34u8..=37u8 or 89u8 or 90u8 => self.control_op(i, projection.inputs, projection.other)#!,
+            26u8
+            or 27u8
+            or 32u8
+            or 34u8..=37u8
+            or 89u8
+            or 90u8 => self.control_op(i, projection.inputs, projection.other)#!,
             _ => self.operands(i, projection.inputs, projection.other)#!,
         }
         self.depth.* -= 1u32;

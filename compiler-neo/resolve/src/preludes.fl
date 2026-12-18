@@ -16,7 +16,11 @@ struct Provider {
 
 derive Clone, Copy, Eq for Provider;
 
-fn register_preludes(tree: *ModuleTree<>, packages: Slice<PackageSources>, strings: *StringPool<>) -> !ResolveErr void {
+fn register_preludes(
+    tree: *ModuleTree<>,
+    packages: Slice<PackageSources>,
+    strings: *StringPool<>,
+) -> !ResolveErr void {
     var providers = Vec<Provider>.new();
     for i in 0usize..packages.len() {
         let pkg = packages[i];
@@ -40,6 +44,7 @@ fn inject_preludes(tree: *ModuleTree<>, pkg: PackageId) -> !ResolveErr void {
     for j in 0usize..tree.providers.len() {
         let provider = tree.providers[j].*;
         continue while provider.pkg == pkg;
-        deliver_domain_alloc<DefaultAllocator.default>(ResolveErr, tree.add_glob(root, provider.module, .private_vis))!;
+        deliver_domain_alloc<
+            DefaultAllocator.default>(ResolveErr, tree.add_glob(root, provider.module, .private_vis))!;
     }
 }

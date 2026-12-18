@@ -22,7 +22,9 @@ const STRIDE: usize = 80usize;
 -- Word four has an eight-bit nominal role and independent declaration
 -- flags. Keep the ABI symbol index in word two at its original width.
 const PACKAGE_SOURCE: u32 = 256u32;
+
 const C_VARIADIC: u32 = 512u32;
+
 const INTRINSIC_ENUM: u32 = 1024u32;
 
 fn role(kind: NominalKind) -> u32 {
@@ -80,7 +82,11 @@ fn exports(table: *DeclColumns, strings: *StringPool<>, plan: *TermPlan) -> !Fli
     swiss.encode(.export_swiss_table)
 }
 
-fn declarations(table: *DeclColumns, input: TermPlan, pkg: luna_base.PackageId) -> !FlimgErr Tuple<TermPlan, Section> {
+fn declarations(
+    table: *DeclColumns,
+    input: TermPlan,
+    pkg: luna_base.PackageId,
+) -> !FlimgErr Tuple<TermPlan, Section> {
     var plan = input;
     var out = Section.new(.decl_table, table.len());
 
@@ -89,18 +95,22 @@ fn declarations(table: *DeclColumns, input: TermPlan, pkg: luna_base.PackageId) 
     var field_end = 0u32;
     var assoc_len = 0u32;
     var offset_end = 0u32;
+
     for i in 0usize..table.len() {
         let row = table.meta.get(i).unwrap();
         field_end = field_end.checked_add(row.fields.len).ok_or(FlimgErr.ImageTooLarge)!;
         assoc_len = assoc_len.checked_add(row.associated.len).ok_or(FlimgErr.ImageTooLarge)!;
+
         if table.layouts.get(i).unwrap() is layout? do {
             offset_end = offset_end.checked_add(layout.fields.len).ok_or(FlimgErr.ImageTooLarge)!;
         }
     }
+
     let assoc_end = field_end.checked_add(assoc_len).ok_or(FlimgErr.ImageTooLarge)!;
     var fields = 0u32;
     var items = 0u32;
     var offsets = 0u32;
+
     for i in 0usize..table.len() {
         let row = table.meta.get(i).unwrap();
         out.word(plan.symbol(row.name.raw_u32())!);
@@ -108,7 +118,10 @@ fn declarations(table: *DeclColumns, input: TermPlan, pkg: luna_base.PackageId) 
 
         -- Retain the low flags and the v4 stride. The high bits carry
         -- the optional ABI symbol as one plus its image-local index.
-        var flags = row.exported.select(1u32, 0u32) + row.transparent.select(2u32, 0u32) + row.comptime_phase.select(4u32, 0u32);
+        var flags =
+            row.exported.select(1u32, 0u32)
+                + row.transparent.select(2u32, 0u32)
+                + row.comptime_phase.select(4u32, 0u32);
 
         -- Operation ABI and trait receiver contracts are disjoint.
         if row.value_receiver {
@@ -117,11 +130,13 @@ fn declarations(table: *DeclColumns, input: TermPlan, pkg: luna_base.PackageId) 
         } else if row.operation_abi is op? do {
             flags += (op.as(u32) + 1u32) * 8u32;
         }
+
         if row.abi is sym? do {
             let ix = plan.symbol(sym.raw_u32())!;
             return error FlimgErr.ImageTooLarge while ix >= u32.MAX / 64u32;
             flags += (ix + 1u32) * 64u32;
         }
+
         out.word(flags);
         let sig = table.signatures.get(i).unwrap();
         out
@@ -135,19 +150,23 @@ fn declarations(table: *DeclColumns, input: TermPlan, pkg: luna_base.PackageId) 
         -- A project image can contain the entire dependency closure.
         -- Preserve source ownership without persisting session PackageIds.
         var kind = role(row.kind);
+
         if row.intrinsic_enum {
             return error FlimgErr.InvalidRecord while row.kind != .enumeration or row.c_variadic;
             kind += INTRINSIC_ENUM;
         }
+
         if row.c_variadic {
             return error FlimgErr.InvalidRecord while row.abi.is_none();
             kind += C_VARIADIC;
         }
+
         if table.sources.get(i).unwrap() is src? do {
             if src.pkg == pkg {
                 kind += PACKAGE_SOURCE;
             }
         }
+
         out.word(kind);
         out.word(fields);
         fields += row.fields.len;
@@ -170,22 +189,26 @@ fn declarations(table: *DeclColumns, input: TermPlan, pkg: luna_base.PackageId) 
         } else {
             append_layout(out.ref, null);
         }
+
         out.word(field_end);
         out.word(assoc_end);
         out.word(offset_end);
     }
+
     for i in 0usize..table.len() {
         let span = table.meta.get(i).unwrap().fields;
         for j in span.start_usize()..span.end_usize() {
             out.word(plan.term(table.fields.get(j).unwrap())!);
         }
     }
+
     for i in 0usize..table.len() {
         let span = table.meta.get(i).unwrap().associated;
         for j in span.start_usize()..span.end_usize() {
             out.word(plan.decl(table.associated.get(j).unwrap().raw_u32())!);
         }
     }
+
     for i in 0usize..table.len() {
         let layout? = table.layouts.get(i).unwrap() else { continue; }
         for j in layout.fields.start_usize()..layout.fields.end_usize() {
@@ -196,10 +219,12 @@ fn declarations(table: *DeclColumns, input: TermPlan, pkg: luna_base.PackageId) 
     -- Public outcomes are declaration facts. Their index follows the
     -- layout offsets and never requires touching a summary or body.
     var size = 0u32;
+
     for i in 0usize..table.len() {
         let r? = table.contracts.get(i).unwrap() else { continue; }
         size = size.checked_add(r.len).ok_or(FlimgErr.ImageTooLarge)!;
     }
+
     out.word(size);
     var base = 0u32;
     for i in 0usize..table.len() {
@@ -212,6 +237,7 @@ fn declarations(table: *DeclColumns, input: TermPlan, pkg: luna_base.PackageId) 
             out.word(0u32);
         }
     }
+
     for i in 0usize..table.len() {
         let range? = table.contracts.get(i).unwrap() else { continue; }
         for j in range.start_usize()..range.end_usize() {
@@ -225,12 +251,14 @@ fn cold_meta(table: *DeclColumns, pkg: u32, input: TermPlan) -> !FlimgErr Tuple<
     var plan = input;
     var out = Section.new(.cold_meta, table.len());
     var extended = false;
+
     for i in 0usize..table.synth.len() {
         if table.synth[i].packet.*.is_some() {
             extended = true;
             break;
         }
     }
+
     out.word(if extended { pkg + 0x80000000u32 } else { pkg });
     for i in 0usize..table.len() {
         let src = table.sources.get(i).unwrap();
@@ -238,9 +266,11 @@ fn cold_meta(table: *DeclColumns, pkg: u32, input: TermPlan) -> !FlimgErr Tuple<
             s? => (s.owner.header_hash, s.owner.body_hash),
             null => (Digest128.ZERO, Digest128.ZERO),
         }
+
         out.digest(header);
         out.digest(body);
     }
+
     for i in 0usize..table.synth.len() {
         let def = table.synth[i].*;
         let key = def.key;
@@ -248,11 +278,13 @@ fn cold_meta(table: *DeclColumns, pkg: u32, input: TermPlan) -> !FlimgErr Tuple<
         out.word(key.site_seq);
         out.word(key.kind_code());
         out.digest(key.canonical_hash);
+
         if extended {
             let word = def.packet match {
                 t? => plan.term(t)!,
                 null => u32.MAX,
             }
+
             out.word(word);
         }
     }
@@ -275,11 +307,15 @@ impl:decl_access MappedFlimg {
         let attributes = col(v, 4usize);
         return error FlimgErr.InvalidRecord while attributes >= 2u32 * INTRINSIC_ENUM;
         if attributes >= INTRINSIC_ENUM {
-            return error FlimgErr.InvalidRecord while attributes % PACKAGE_SOURCE != role(.enumeration) or attributes % INTRINSIC_ENUM >= C_VARIADIC;
+            return error FlimgErr.InvalidRecord while attributes % PACKAGE_SOURCE != role(.enumeration)
+                or attributes % INTRINSIC_ENUM >= C_VARIADIC;
         } else {
             return error FlimgErr.InvalidRecord while attributes >= C_VARIADIC and col(v, 2usize) < 64u32;
         }
-        let end = d.entry_count * STRIDE.as(u64) + 4u64 * col(v, 18usize).as(u64) + 8u64 * col(v, 19usize).as(u64);
+        let end =
+            d.entry_count * STRIDE.as(u64)
+                + 4u64 * col(v, 18usize).as(u64)
+                + 8u64 * col(v, 19usize).as(u64);
         let minimum = end + 4u64 + d.entry_count * 8u64;
         return error FlimgErr.InvalidRecord while minimum > d.byte_len or col(v, 17usize) > col(v, 18usize);
         let count = self.word(.decl_table, end.as(usize))!;
@@ -296,13 +332,23 @@ impl:decl_access MappedFlimg {
     pub fn contract_words(*self, index: u32) -> !FlimgErr ?Vec<u32> {
         let v = self.decl_view(index)!;
         let count = self.section(.decl_table).entry_count.as(usize);
-        let base = 4usize + count * STRIDE + col(v, 18usize).as(usize) * 4usize + col(v, 19usize).as(usize) * 8usize;
+        let base =
+            4usize
+                + count * STRIDE
+                + col(v, 18usize).as(usize) * 4usize
+                + col(v, 19usize).as(usize) * 8usize;
         let entry = self.view(.decl_table, base + 8usize * index.as(usize), 8usize)!;
         let start = col(entry, 0usize);
         let len = col(entry, 1usize);
         return null while start == u32.MAX and len == 0u32;
         let range = ExtraSlice.new(start, len).ok_or(FlimgErr.InvalidRecord)!;
-        let data = self.view(.decl_table, base + 8usize * count + range.start_usize() * 4usize, range.len_usize() * 4usize)!;
+        let data =
+            self
+                .view(
+                    .decl_table,
+                    base + 8usize * count + range.start_usize() * 4usize,
+                    range.len_usize() * 4usize,
+                )!;
         var result = Vec<u32>.new();
         for i in 0usize..range.len_usize() {
             result.push(col(data, i));
@@ -310,15 +356,21 @@ impl:decl_access MappedFlimg {
         result
     }
 
-    pub fn metadata(*self, pool: *SemanticPool<.A = A, .allocator = a>, index: u32) -> !FlimgErr DeclMeta where A :- Allocator, quote a: lift *A {
+    pub fn metadata(
+        *self,
+        pool: *SemanticPool<.A = A, .allocator = a>,
+        index: u32,
+    ) -> !FlimgErr DeclMeta where A :- Allocator, quote a: lift *A {
         let v = self.decl_view(index)!;
         let flags = col(v, 2usize);
         var abi: ?SymId = null;
         let op = flags'bitvec[3..6].as(u8);
         return error FlimgErr.InvalidRecord while op > 5u8;
+
         if flags >= 64u32 {
             abi = pool.mapped_symbol(self.lane.*, flags / 64u32 - 1u32).ok_or(FlimgErr.InvalidHandle)!;
         }
+
         let kind: NominalKind = (col(v, 4usize) % PACKAGE_SOURCE) match {
             0u32 => .structure,
             1u32 => .enumeration,
@@ -330,6 +382,7 @@ impl:decl_access MappedFlimg {
             7u32 => .transparent,
             _ => return error FlimgErr.InvalidRecord,
         }
+
         DeclMeta {
             name: pool.mapped_symbol(self.lane.*, col(v, 0usize)).ok_or(FlimgErr.InvalidHandle)!,
             module: col(v, 1usize),
@@ -355,7 +408,9 @@ impl:decl_access MappedFlimg {
         let raw = col(self.decl_view(index)!, 9usize);
         return null while raw == u32.MAX;
         let term = decode_term(pool, self.lane.*, raw)!;
-        let valid? = luna_pool.FrozenConstant.from_term(pool, term) else { return error FlimgErr.InvalidRecord; }
+        let valid? = luna_pool.FrozenConstant.from_term(pool, term) else {
+            return error FlimgErr.InvalidRecord;
+        }
         valid
     }
 
@@ -394,7 +449,8 @@ impl:decl_access MappedFlimg {
         let r = self.metadata(pool, index)!.associated;
         return error FlimgErr.InvalidHandle while i >= r.len_usize();
         let v = self.decl_view(index)!;
-        let start = self.section(.decl_table).entry_count.as(usize) * STRIDE + col(v, 17usize).as(usize) * 4usize;
+        let start =
+            self.section(.decl_table).entry_count.as(usize) * STRIDE + col(v, 17usize).as(usize) * 4usize;
         let raw = self.word(.decl_table, start + (r.start_usize() + i) * 4usize)!;
         pool.mapped_decl(self.lane.*, raw).ok_or(FlimgErr.InvalidHandle)
     }
@@ -424,7 +480,8 @@ impl:decl_access MappedFlimg {
         let l? = self.layout(index)! else { return error FlimgErr.InvalidHandle; }
         return error FlimgErr.InvalidHandle while i >= l.fields.len_usize();
         let v = self.decl_view(index)!;
-        let start = self.section(.decl_table).entry_count.as(usize) * STRIDE + col(v, 18usize).as(usize) * 4usize;
+        let start =
+            self.section(.decl_table).entry_count.as(usize) * STRIDE + col(v, 18usize).as(usize) * 4usize;
         let data = self.view(.decl_table, start + (l.fields.start_usize() + i) * 8usize, 8usize)!;
         uint(data, 0usize, 8usize)
     }
@@ -446,17 +503,25 @@ test v4_keeps_layout_role_and_relocates_abi_names_without_changing_flags {
         std.panic.assert(upstream.ref.decls.set_fields(compact, fields.as_slice(), .kind = .packed_bit));
         let shared = upstream.ref.decls.add();
         let observer = upstream.ref.decls.add();
-        std.panic.assert(upstream.ref.decls.set_call_attributes(observer, null, false, .value_receiver = true));
+        std
+            .panic
+            .assert(upstream.ref.decls.set_call_attributes(observer, null, false, .value_receiver = true));
         let c = upstream.ref.strings.intern("c").unwrap();
         std.panic.assert(upstream.ref.decls.set_call_attributes(shared, c, false));
         std.panic.assert(upstream.ref.decls.set_fields(shared, fields.as_slice(), .kind = .shared_storage));
-        let foreign = upstream.ref.decls.add(.name = upstream.ref.strings.intern("foreign").unwrap(), .exported = true);
+        let foreign =
+            upstream
+                .ref
+                .decls
+                .add(.name = upstream.ref.strings.intern("foreign").unwrap(), .exported = true);
         std.panic.assert(upstream.ref.decls.set_call_attributes(foreign, c, false));
         std.panic.assert(upstream.ref.decls.set_c_variadic(foreign));
         std.panic.assert(upstream.metadata(foreign).unwrap().c_variadic);
         let family = upstream.ref.decls.add();
         std.panic.assert(not upstream.ref.decls.mark_intrinsic_enum(family));
-        std.panic.assert(upstream.ref.decls.set_fields(family, Slice<TermId>.empty(), .kind = .enumeration));
+        std
+            .panic
+            .assert(upstream.ref.decls.set_fields(family, Slice<TermId>.empty(), .kind = .enumeration));
         std.panic.assert(upstream.ref.decls.mark_intrinsic_enum(family));
         upstream.export_flimg(luna_base.PackageId.new(0u16).unwrap(), path.as_str()).unwrap()
     }

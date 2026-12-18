@@ -360,10 +360,18 @@ impl IntrinsicOperation {
             .code_bind_port => 5usize,
             .iir_emit_artifact => 4usize,
             .code_binding_tuple_elem or .pattern_input_constant_as => 3usize,
-            .code_from_binding or .code_binding_type or .tuple_pat_prep_bind or .tuple_pat_prep_try_bind or .tuple_pat_prep_test => 2usize,
+            .code_from_binding
+            or .code_binding_type
+            or .tuple_pat_prep_bind
+            or .tuple_pat_prep_try_bind
+            or .tuple_pat_prep_test => 2usize,
             .mem_zeroed or .mem_uninit or .abort => 0usize,
             .mem_compare_bytes or .mem_borrow_str => 3usize,
-            .mem_raw_write or .mem_ptr_write or .mem_volatile_write or .mem_write_unaligned or .mem_representation_byte => 2usize,
+            .mem_raw_write
+            or .mem_ptr_write
+            or .mem_volatile_write
+            or .mem_write_unaligned
+            or .mem_representation_byte => 2usize,
             .atomic_cmpxchg or .atomic_cmpxchg_weak => 5usize,
             .atomic_store
             or .atomic_swap
@@ -375,7 +383,13 @@ impl IntrinsicOperation {
             or .atomic_fetch_max
             or .atomic_fetch_min => 3usize,
             .atomic_load => 2usize,
-            .scalar_fshl or .scalar_fshr or .str_slice or .float_fma or .copy_memory or .move_memory or .fill_memory => 3usize,
+            .scalar_fshl
+            or .scalar_fshr
+            or .str_slice
+            or .float_fma
+            or .copy_memory
+            or .move_memory
+            or .fill_memory => 3usize,
             .str_concat or .symbol_byte => 2usize,
             .str_byte
             or .scalar_powi

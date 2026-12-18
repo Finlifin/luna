@@ -60,12 +60,15 @@ impl:wire_tags BodyIr<.A = A, .allocator = alloc> where A :- Allocator, quote al
         let n = self.extra.len();
         let size = n + self.patterns.extra.len();
         var storage = Vec<Word, .A = A, .allocator = alloc>.try_with_capacity(size)!;
+
         for i in 0usize..size {
             storage.try_push(Word.raw)!;
         }
+
         let slice = storage.as_slice();
         let tags = slice.slice(0usize, n).unwrap();
         let pat = slice.subslice_from(n).unwrap();
+
         for i in 0usize..self.expr_count() {
             let op = self.hot.col_get(.op, i).unwrap();
             let data = self.hot.col_get(.data, i).unwrap();
@@ -78,21 +81,25 @@ impl:wire_tags BodyIr<.A = A, .allocator = alloc> where A :- Allocator, quote al
                     } else {
                         mark(tags, at, .decl)!;
                     }
+
                     mark(tags, at + 2usize, .ty)!;
                     if op.raw == 43u8 {
                         let env = self.number(at + 5usize)!;
                         series(tags, at + 6usize + env, env, 1usize, .term)!;
                     }
                 },
+
                 25u8 => {
                     let handlers = self.number(at)!;
                     let outer = self.number(at + 1usize)!;
                     var pos = at + 2usize;
+
                     for j in 0usize..handlers {
                         self.operation_keys(tags, pos, 1usize)!;
                         mark(tags, pos + 4usize, .ty)!;
                         pos += 7usize + 3usize * self.number(pos + 6usize)!;
                     }
+
                     self.operation_keys(tags, pos, outer)!;
                 },
                 31u8 => series(tags, at + 2usize, self.number(at + 1usize)!, 2usize, .decl)!,
@@ -101,36 +108,57 @@ impl:wire_tags BodyIr<.A = A, .allocator = alloc> where A :- Allocator, quote al
                     mark(tags, at, .decl)!;
                     mark(tags, at + 2usize, .decl)!;
                 },
+
                 50u8 => series(tags, at, data'bitvec[0..32].as(usize), 2usize, .symbol)!,
-                56u8 => series(tags, at + 3usize + self.number(at)!, self.number(at + 1usize)!, 4usize, .ty)!,
+                56u8 =>
+                    series(tags, at + 3usize + self.number(at)!, self.number(at + 1usize)!, 4usize, .ty)!,
                 57u8 => {
                     mark(tags, at + 1usize, .env)!;
                     series(tags, at + 2usize, self.number(at)!, 2usize, .ty)!;
                 },
+
                 58u8 => {
                     mark(tags, at, .decl)!;
                     mark(tags, at + 3usize, .ty)!;
-                    series(tags, at + 5usize, self.number(at + 1usize)! + self.number(at + 2usize)!, 2usize, .ty)!;
+                    series(
+                        tags,
+                        at + 5usize,
+                        self.number(at + 1usize)! + self.number(at + 2usize)!,
+                        2usize,
+                        .ty,
+                    )!;
                 },
+
                 155u8 => {
                     if self.number(at)! == u32.MAX.as(usize) {
                         mark(tags, at + 3usize, .env)!;
                     }
                 },
-                60u8 => series(tags, at + 4usize + self.number(at)! + self.number(at + 1usize)!, self.number(at + 2usize)!, 2usize, .term)!,
+
+                60u8 =>
+                    series(
+                        tags,
+                        at + 4usize + self.number(at)! + self.number(at + 1usize)!,
+                        self.number(at + 2usize)!,
+                        2usize,
+                        .term,
+                    )!,
                 62u8 => {
                     let entries = self.number(at + 2usize)!;
                     series(tags, at + 3usize, entries, 4usize, .symbol)!;
                     series(tags, at + 6usize, entries, 4usize, .term)!;
                 },
+
                 97u8 => {
                     mark(tags, at, .ty)!;
                     series(tags, at + 6usize, self.number(at + 5usize)!, 2usize, .decl)!;
                 },
+
                 98u8 => {
                     mark(tags, at, .ty)!;
                     series(tags, at + 5usize, self.number(at + 3usize)!, 2usize, .decl)!;
                 },
+
                 113u8 => {
                     -- Projections encode [slot, path_len, components...].
                     -- Each preparation is a (before, expression) pair.
@@ -138,9 +166,11 @@ impl:wire_tags BodyIr<.A = A, .allocator = alloc> where A :- Allocator, quote al
                     let prep = self.number(at + 1usize)!;
                     let params = self.number(at + 2usize)!;
                     var cursor = at + 4usize;
+
                     for j in 0usize..projections {
                         cursor += 2usize + self.number(cursor + 1usize)!;
                     }
+
                     series(tags, cursor + 2usize * prep, params, 1usize, .decl)!;
                 },
                 116u8 => series(tags, at + 3usize, self.number(at + 1usize)!, 1usize, .decl)!,
@@ -148,6 +178,7 @@ impl:wire_tags BodyIr<.A = A, .allocator = alloc> where A :- Allocator, quote al
                 _ => {},
             }
         }
+
         for i in 0usize..self.pat_count() {
             let op = self.patterns.hot.col_get(.op, i).unwrap();
             let data = self.patterns.hot.col_get(.data, i).unwrap();
@@ -158,26 +189,39 @@ impl:wire_tags BodyIr<.A = A, .allocator = alloc> where A :- Allocator, quote al
                 else => {},
             }
         }
+
         for i in 0usize..self.witnesses.len() {
             let subst = self.witnesses.get(i).unwrap().impl_subst;
             series(tags, subst.start_usize(), subst.len_usize() / 2usize, 2usize, .ty)!;
         }
+
         for i in 0usize..self.decisions.len() {
             let node = self.decisions.get(i).unwrap();
             var offset = 0usize;
+
             while offset < node.path.len_usize() {
-                let step? = self.projection(node.path, offset) else { return error BodyErr.InvalidWireData; }
+                let step? = self.projection(node.path, offset) else {
+                    return error BodyErr.InvalidWireData;
+                }
+
                 let pos = node.path.start_usize() + offset;
                 when {
                     step.has_decl() => mark(tags, pos + 2usize, .decl)!,
                     step.op == RawPatOp.ERROR_RESULT => mark(tags, pos + 3usize, .term)!,
                     else => {},
                 }
+
                 offset += step.width();
             }
             if node.kind == DecisionKind.switch_tag and node.pattern.is_some() {
                 if self.pat_op(node.pattern.unwrap()) == RawPatOp.ERROR_RESULT {
-                    series(tags, node.value'bitvec[0..32].as(usize), node.value'bitvec[32..64].as(usize) / 2usize, 2usize, .term)!;
+                    series(
+                        tags,
+                        node.value'bitvec[0..32].as(usize),
+                        node.value'bitvec[32..64].as(usize) / 2usize,
+                        2usize,
+                        .term,
+                    )!;
                 }
             }
         }

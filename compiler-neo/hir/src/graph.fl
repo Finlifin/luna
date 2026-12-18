@@ -17,6 +17,7 @@ derive Clone, Copy, Eq, Ord, Hash, Debug for HirNodeId;
 
 unsafe impl OptionCase for HirNodeId {
     pure fn option_case_is_some(*self) -> bool = self.raw.* != u32.MAX;
+
     unsafe fn option_case_null() -> Self = HirNodeId { raw: u32.MAX }
 }
 
@@ -27,6 +28,7 @@ impl HirNodeId {
     }
 
     pub pure fn index(self) -> usize = self.raw.as(usize);
+
     pub pure fn raw_u32(self) -> u32 = self.raw;
 }
 
@@ -105,6 +107,7 @@ derive Clone, Copy, SoaRecord for Link;
 
 impl:node_access FileHir<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
     pub fn root_id(*self) -> ?HirNodeId = self.root.*;
+
     pub fn node_count(*self) -> usize = self.nodes.len();
 
     fn push_link(*self, node: HirNode) -> !AllocErr void {
@@ -121,9 +124,19 @@ impl:node_access FileHir<.A = A, .allocator = alloc> where A :- Allocator, quote
                 },
             }
         }
+
         self
             .nodes
-            .try_push(Link { element: node.element, children: node.children, name: node.name, token: node.token, flags: node.flags, cold: cold })
+            .try_push(
+                Link {
+                    element: node.element,
+                    children: node.children,
+                    name: node.name,
+                    token: node.token,
+                    flags: node.flags,
+                    cold: cold,
+                },
+            )
     }
 
     pub fn element(*self, id: HirNodeId) -> ?HirElement = self.nodes.col_get(.element, id.index());
@@ -141,13 +154,25 @@ impl:node_access FileHir<.A = A, .allocator = alloc> where A :- Allocator, quote
             .pattern(p) => self.pat_span(p)?,
             _ => self.other_spans.get(link.cold.as(usize))?,
         }
-        HirNode { element: link.element, children: link.children, name: link.name, token: link.token, flags: link.flags, view: view, span: span }
+        HirNode {
+            element: link.element,
+            children: link.children,
+            name: link.name,
+            token: link.token,
+            flags: link.flags,
+            view: view,
+            span: span,
+        }
     }
 
     pub fn owner(*self, id: HirItemId) -> ?HirOwnerRecord = self.owners.get(id.index());
+
     pub fn pat_count(*self) -> usize = self.pats.len();
+
     pub fn pat_tag(*self, id: HirPatId) -> ?HirPatTag = self.pats.col_get(.tag, id.index());
+
     pub fn pat_span(*self, id: HirPatId) -> ?ItemRelSpan = self.pat_spans.get(id.index());
+
     pub fn expr_span(*self, id: HirExprId) -> ?ItemRelSpan = self.expr_spans.get(id.index());
 
     pub fn child(*self, id: HirNodeId, index: usize) -> ?HirNodeId {

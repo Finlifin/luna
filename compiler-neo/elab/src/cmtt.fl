@@ -53,8 +53,12 @@ derive Copy, Clone for QuoteScope;
 impl:code Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     fn runtime_port(*self, t: TermId) -> !ElabErr TypeRef {
         let k = fc.pool.tag_of(t);
-        return error ElabErr.InvalidType while k == RawTermTag.CONTEXTUAL_CODE or k == RawTermTag.CODE_PATTERN or k == RawTermTag.COMPTIME_FUNCTION;
-        return error ElabErr.InvalidType while t == TermId.TY_TYPE or t == TermId.TY_INTEGER or t == TermId.TY_FLOAT;
+        return error ElabErr.InvalidType while k == RawTermTag.CONTEXTUAL_CODE
+            or k == RawTermTag.CODE_PATTERN
+            or k == RawTermTag.COMPTIME_FUNCTION;
+        return error ElabErr.InvalidType while t == TermId.TY_TYPE
+            or t == TermId.TY_INTEGER
+            or t == TermId.TY_FLOAT;
         ty(t)
     }
 
@@ -97,22 +101,27 @@ impl:code Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         inline if OwnerPhase != exprs.ComptimeOwner {
             return null;
         }
+
         let unit = self.unit.*;
         var i = scope.end;
         while i > scope.start {
             i -= 1usize;
+
             let slot = unit.slots.get(i).unwrap();
             let meta = unit.body.body.locals_slice()[slot.index()].*;
             continue while name != meta.name;
             return error ElabErr.InvalidType while meta.ty.has_runtime_env() or meta.is_env_param;
+
             let _ = self.runtime_port(meta.ty.core)!;
             var captured = false;
             for j in scope.captures..self.quote_captures.len() {
                 captured = captured or self.quote_captures.get(j) == slot;
             }
+
             if not captured {
                 self.quote_captures.push(slot);
             }
+
             return unit.body.local_read(slot, .span = n.span)! {
                 _ => return error ElabErr.InvalidExpression,
             }
@@ -125,7 +134,11 @@ impl:code Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         let outer = self.quote_scope.*;
         let holes = self.holes.*;
         let stage = self.staging.*;
-        let scope = QuoteScope { start: self.scope_start.*, end: self.unit.*.slots.len(), captures: self.quote_captures.len() }
+        let scope = QuoteScope {
+            start: self.scope_start.*,
+            end: self.unit.*.slots.len(),
+            captures: self.quote_captures.len(),
+        }
         self.quote_scope.* = scope;
         self.scope_start.* = scope.end;
         self.holes.* = 0u8;
@@ -140,22 +153,31 @@ impl:code Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         result
     }
 
-    fn quote_fragment(*self, n: HirNode, pattern: bool, want: ?TypeRef, scope: QuoteScope) -> !ElabErr ExprId {
+    fn quote_fragment(
+        *self,
+        n: HirNode,
+        pattern: bool,
+        want: ?TypeRef,
+        scope: QuoteScope,
+    ) -> !ElabErr ExprId {
         let tag = if pattern { RawTermTag.CODE_PATTERN } else { RawTermTag.CONTEXTUAL_CODE }
         let source = self.child(n, n.children.len_usize() - 1usize)!;
         var words = Vec<BodyOperand>.new();
         var target: ?TypeRef = null;
         var ports = Vec<SymId>.new();
+
         if want is expected? do {
             let core = expected.core;
             return error ElabErr.TypeMismatch while fc.pool.tag_of(core) != tag;
             ports = self.substitutions(n, core)!;
             target = self.runtime_port(self.signature_term(core, 0usize)!)!;
             words.push(.word(ports.len().as(u32)));
+
             if not pattern {
                 for i in 0usize..ports.len() {
                     let name = ports.get(i).unwrap();
                     return error ElabErr.InvalidExpression while self.local(name).is_some();
+
                     let t = self.runtime_port(self.signature_term(core, 3usize + i * 2usize)!)!;
                     let local = self.declare(name, t, false, false)!;
                     words.push(.symbol(self.port_name(core, i)!));
@@ -166,26 +188,42 @@ impl:code Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             return error ElabErr.InvalidType while n.children.len != 1u32 or pattern;
             words.push(.word(0u32));
         }
+
         var context = want;
         let head: BodyOperand = if pattern {
             var domains = Vec<VariantDomain>.new();
             let p = self.pattern(source, target.unwrap(), domains.ref)!;
             let core = want.unwrap().core;
+
             for i in 0usize..ports.len() {
-                let binding? = self.local(ports.get(i).unwrap()) else { return error ElabErr.InvalidPattern; }
+                let binding? = self.local(ports.get(i).unwrap()) else {
+                    return error ElabErr.InvalidPattern;
+                }
+
                 let t = self.runtime_port(self.signature_term(core, 3usize + i * 2usize)!)!;
-                return error ElabErr.TypeMismatch while self.unit.*.body.body.locals_slice()[binding.index()].ty.* != t;
+                return error ElabErr.TypeMismatch while self
+                    .unit
+                    .*
+                    .body
+                    .body
+                    .locals_slice()[binding.index()]
+                    .ty
+                    .*
+                    != t;
                 words.push(.symbol(self.port_name(core, i)!));
                 words.push(.local(binding));
             }
+
             BodyOperand.pat(p)
         } else {
             let value = self.check(source, target)!;
+
             if want.is_none() {
                 let t = self.runtime_port(self.value_type(value).core)!;
                 let data = [t.core.raw_u32(), 0u32];
                 context = ty(fc.pool.intern(tag, 0u32, data.as_slice()));
             }
+
             BodyOperand.expr(value)
         }
 
@@ -195,6 +233,7 @@ impl:code Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             words.push(.symbol(SymId.EMPTY));
             words.push(.local(self.quote_captures.get(j).unwrap()));
         }
+
         words.set(0usize, .word(((words.len() - 1usize) / 2usize).as(u32)));
         self.packet(n, RawOp.QUOTE_EXPR, head, words.as_slice(), context.unwrap())
     }
@@ -231,12 +270,20 @@ impl:code Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         self.expand(n, proof.ref, actuals.as_slice())
     }
 
-    fn instantiate_quote(*self, n: HirNode, decl: DeclId, params: Slice<HirNodeId>, args: Slice<Argument>, result: TypeRef) -> !ElabErr ExprId {
+    fn instantiate_quote(
+        *self,
+        n: HirNode,
+        decl: DeclId,
+        params: Slice<HirNodeId>,
+        args: Slice<Argument>,
+        result: TypeRef,
+    ) -> !ElabErr ExprId {
         self.hole()!;
         let previous = self.input.*;
         var scope = previous.for_decl(decl).ok_or(ElabErr.InvalidDeclaration)!;
         scope.default_owner = decl;
         self.input.* = scope;
+
         let entry = scope.owner(decl).unwrap();
         let source? = entry.body else { return error ElabErr.InvalidDeclaration; }
         let mark = self.unit.*.slots.len();
@@ -249,21 +296,27 @@ impl:code Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         self.returns.* = result;
         self.loop_floor.* = self.loops.len();
         self.holes.* = 0u8;
+
         let exit = self.declare(SymId.EMPTY, ty(TermId.TY_VOID), false, false)!;
         self.template_exit.* = exit;
         var steps = Vec<ExprId>.new();
+
         for i in 0usize..args.len() {
             let arg = args[i].*;
             let value = arg.value.unwrap();
             return error ElabErr.InvalidCall while arg.index >= params.len();
+
             let param = self.node(params[arg.index].*);
             let name = param.name.unwrap_or(SymId.EMPTY);
             let local = self.declare(name, self.value_type(value), false, false)!;
-            steps.push(self.emit(n, RawOp.LET, pack2(local.raw_u32(), value.raw_u32()), ty(TermId.TY_VOID)));
+            steps
+                .push(self.emit(n, RawOp.LET, pack2(local.raw_u32(), value.raw_u32()), ty(TermId.TY_VOID)));
         }
+
         let body = self.check(source, result)!;
         self.input.* = previous;
-        let jump = self.emit(n, RawOp.BREAK, pack2(exit.raw_u32(), body.raw_u32() + 1u32), ty(TermId.TY_NORETURN));
+        let jump =
+            self.emit(n, RawOp.BREAK, pack2(exit.raw_u32(), body.raw_u32() + 1u32), ty(TermId.TY_NORETURN));
         let joined = self.emit(n, RawOp.LOOP, pack2(exit.raw_u32(), jump.raw_u32()), result);
         self.returns.* = old_return;
         self.scope_start.* = old_scope;
@@ -282,7 +335,8 @@ test quoted_generator_data_is_frozen_and_runtime_ports_take_precedence {
     let captured =
         expr_tests
             .program(
-                "comptime fn emit(seed:bool) -> <|-bool> { let value = not seed; '(value) } fn run(value:bool) -> bool { ~<emit(false)> }",
+                "comptime fn emit(seed:bool) -> <|-bool> { let value = not seed; '(value) } fn "
+                "run(value:bool) -> bool { ~<emit(false)> }",
                 code.ref,
             )
             .unwrap();
@@ -299,7 +353,13 @@ test quoted_generator_data_is_frozen_and_runtime_ports_take_precedence {
     }
     std.panic.assert_eq(constants, 1usize);
     let shadowed =
-        expr_tests.program("comptime fn emit(n:u32) -> <n:u32 |- u32> { '(n) } fn run(x:u32) -> u32 { ~[n = x]<emit(3u32)> }", code.ref).unwrap();
+        expr_tests
+            .program(
+                "comptime fn emit(n:u32) -> <n:u32 |- u32> { '(n) } fn run(x:u32) -> u32 { ~[n = "
+                "x]<emit(3u32)> }",
+                code.ref,
+            )
+            .unwrap();
     std.panic.assert(expr_tests.contains(shadowed.ref, RawOp.LOCAL));
     std.panic.assert(not expr_tests.contains(shadowed.ref, RawOp.COMPTIME_VALUE));
     std.panic.assert_eq(shadowed.locals_slice().len(), 1usize);

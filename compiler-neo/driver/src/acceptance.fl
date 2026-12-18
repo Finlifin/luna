@@ -62,7 +62,14 @@ test semantic_schedule_is_reproducible_across_dispatch_and_cache {
 test evaluate_initializer_dependencies_and_reject_cycles {
     var engine = DriverEngine<>.new(SessionOptions.default_options());
     let path = std.fmt.format("/tmp/luna-neo-initializers-{}.fl", std.process.id());
-    std.fs.write_str(path.as_str(), "pub const answer = twice(n); pub pure comptime fn twice(x: u32) -> u32 { x + x } pub const n = 21u32;").unwrap();
+    std
+        .fs
+        .write_str(
+            path.as_str(),
+            "pub const answer = twice(n); pub pure comptime fn twice(x: u32) -> u32 { x + x } pub "
+            "const n = 21u32;",
+        )
+        .unwrap();
     let cmd = SemanticRequest { path: path.as_str(), entry: "answer" }
     let eval = engine.execute_semantic(.comptime_cmd, cmd).unwrap();
     std.panic.assert_eq(eval.payload.as_str(), "42\n");
@@ -104,14 +111,34 @@ test verified_codegen_is_demand_driven_and_stable_across_workers {
     std.panic.assert_eq(one.as_str(), four.as_str());
     let text = one.as_str();
     std.panic.assert(text.contains("(before (iir") and text.contains("(after (iir"));
-    std.panic.assert(text.contains("(env-abi pointer_slots) (env-slots 1)") and text.contains("(env-abi zero_default_alloc) (env-slots 0)"));
-    std.panic.assert(text.contains("(match ") and text.contains("(effect_request ") and text.contains("(effect_handle "));
+    std
+        .panic
+        .assert(
+            text.contains("(env-abi pointer_slots) (env-slots 1)")
+                and text.contains("(env-abi zero_default_alloc) (env-slots 0)"),
+        );
+    std
+        .panic
+        .assert(
+            text.contains("(match ")
+                and text.contains("(effect_request ")
+                and text.contains("(effect_handle "),
+        );
     std.panic.assert(text.contains("(cgu-plan") and text.contains("(cache-key \""));
     let relay = dump_instances(4u16, "relay", 0u8);
-    std.panic.assert(relay.as_str().contains("(call_direct ") and not relay.as_str().contains("(effect_request "));
+    std
+        .panic
+        .assert(
+            relay.as_str().contains("(call_direct ") and not relay.as_str().contains("(effect_request "),
+        );
     let entry = dump_instances(1u16, "entry", 3u8);
     std.panic.assert(not entry.as_str().contains("(drop_call "));
-    std.panic.assert(entry.as_str().contains("(effect_request ") and not entry.as_str().contains("(env-abi pointer_slots)"));
+    std
+        .panic
+        .assert(
+            entry.as_str().contains("(effect_request ")
+                and not entry.as_str().contains("(env-abi pointer_slots)"),
+        );
 }
 
 test an_immediate_request_reaches_the_iir_inliner {
@@ -119,7 +146,8 @@ test an_immediate_request_reaches_the_iir_inliner {
         var opts = SessionOptions.default_options();
         opts.opt_level = level;
         var engine = DriverEngine<>.new(opts);
-        let dump = engine.execute(.dump_cmd(.iir), "compiler-neo/driver/fixtures/wave4/handler.fl").unwrap();
+        let dump =
+            engine.execute(.dump_cmd(.iir), "compiler-neo/driver/fixtures/wave4/handler.fl").unwrap();
         std.panic.assert_eq(dump.exit_code, 0i32);
         let (before, after) = dump.payload.as_str().split_once("(after ").unwrap();
         std.panic.assert(before.contains("(effect_request ") and before.contains("(effect_handle "));
@@ -137,9 +165,19 @@ test mounted_certificate_matches_cold_cleanup_and_scalar_facts {
     var engine = DriverEngine<>.new(SessionOptions.default_options());
     let check = engine.execute_semantic(.check_cmd, cache_request).unwrap();
     std.panic.assert_eq(check.exit_code, 0i32);
-    let cold = engine.execute_semantic(.inspect_cmd(.verify_insp), SemanticRequest { path: PIPELINE, entry: "choose" }).unwrap();
+    let cold =
+        engine
+            .execute_semantic(
+                .inspect_cmd(.verify_insp),
+                SemanticRequest { path: PIPELINE, entry: "choose" },
+            )
+            .unwrap();
     std.panic.assert_eq(cold.exit_code, 0i32);
-    std.panic.assert(cold.payload.as_str().contains("(bytes 96)") and cold.payload.as_str().contains("(drop_local "));
+    std
+        .panic
+        .assert(
+            cold.payload.as_str().contains("(bytes 96)") and cold.payload.as_str().contains("(drop_local "),
+        );
     let hot =
         semantic
             .cached(
@@ -162,7 +200,8 @@ test mounted_certificate_matches_cold_cleanup_and_scalar_facts {
 fn cache_key(req: SemanticRequest) -> luna_base.Digest256 {
     var sources = source_map.SourceMap<>.new();
     var strings = luna_base.StringPool<>.new();
-    let project = project.read_project(req, SessionOptions.default_options(), sources.ref, strings.ref).unwrap();
+    let project =
+        project.read_project(req, SessionOptions.default_options(), sources.ref, strings.ref).unwrap();
     project.key
 }
 
@@ -205,9 +244,17 @@ test damaged_semantic_cache_is_rebuilt_and_remounted {
             std.panic.assert_eq(remounted.as_str(), baseline.payload.as_str());
         }
         std.fs.remove_file(path.as_str()).unwrap();
-        let restored = semantic.process(.check_cmd, SemanticRequest { path: PIPELINE, cache_dir: dir.as_str() }, opts).unwrap();
+        let restored =
+            semantic
+                .process(.check_cmd, SemanticRequest { path: PIPELINE, cache_dir: dir.as_str() }, opts)
+                .unwrap();
         std.panic.assert_eq(restored.exit_code, 0i32);
-        std.panic.assert_eq(semantic.cached(opts, req, key, cmd).unwrap().unwrap().as_str(), baseline.payload.as_str());
+        std
+            .panic
+            .assert_eq(
+                semantic.cached(opts, req, key, cmd).unwrap().unwrap().as_str(),
+                baseline.payload.as_str(),
+            );
     }
     for i in 0usize..entries.len() {
         std.fs.remove_file(join_paths(dir.as_str(), entries[i].file_name()).as_str()).unwrap();

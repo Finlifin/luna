@@ -23,7 +23,8 @@ impl Run {
         self match {
             .horizontal => b == 0x20u8 or b == 0x09u8,
             .ident => is_ascii_ident_continue(b),
-            .string_text => b < 0x80u8 and b != 0x22u8 and b != 0x24u8 and b != 0x5Cu8 and b != 0x0Au8 and b != 0x0Du8,
+            .string_text =>
+                b < 0x80u8 and b != 0x22u8 and b != 0x24u8 and b != 0x5Cu8 and b != 0x0Au8 and b != 0x0Du8,
         }
     }
 
@@ -37,7 +38,11 @@ impl Run {
                 alpha.bit_or(digit).bit_or(v.eq(Block.splat(0x5Fu8)))
             },
             .string_text => {
-                let quotes = v.eq(Block.splat(0x22u8)).bit_or(v.eq(Block.splat(0x5Cu8))).bit_or(v.eq(Block.splat(0x24u8)));
+                let quotes =
+                    v
+                        .eq(Block.splat(0x22u8))
+                        .bit_or(v.eq(Block.splat(0x5Cu8)))
+                        .bit_or(v.eq(Block.splat(0x24u8)));
                 let lines = v.eq(Block.splat(0x0Au8)).bit_or(v.eq(Block.splat(0x0Du8)));
                 quotes.bit_or(lines).bit_or(v.msb_mask()).invert()
             },

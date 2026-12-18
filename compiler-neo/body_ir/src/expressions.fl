@@ -11,7 +11,11 @@ use std.mem.{Allocator, DecideAllocErr}
 use std.prelude.*;
 
 impl:expr_builder BodyIrBuilder<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
-    pub fn local_read(*self, local: LocalIdx, .span: ItemRelSpan = ItemRelSpan.SYNTHETIC) -> !DecideAllocErr(alloc) !BodyErr ExprId
+    pub fn local_read(
+        *self,
+        local: LocalIdx,
+        .span: ItemRelSpan = ItemRelSpan.SYNTHETIC,
+    ) -> !DecideAllocErr(alloc) !BodyErr ExprId
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
@@ -58,11 +62,20 @@ impl:expr_builder BodyIrBuilder<.A = A, .allocator = alloc> where A :- Allocator
             or 158u8 => true,
             _ => false,
         }
-        return error BodyErr.InvalidExpression while not allowed or left.index() >= self.body.expr_count() or right.index() >= self.body.expr_count();
+        return error BodyErr.InvalidExpression while not allowed
+            or left.index() >= self.body.expr_count()
+            or right.index() >= self.body.expr_count();
         self.body.push_expr(op, pack2(left.raw_u32(), right.raw_u32()), ty, span)!
     }
 
-    fn expr_list(*self, op: RawOp, key: u32, args: Slice<ExprId>, ty: TypeRef, span: ItemRelSpan) -> !DecideAllocErr(alloc) !BodyErr ExprId {
+    fn expr_list(
+        *self,
+        op: RawOp,
+        key: u32,
+        args: Slice<ExprId>,
+        ty: TypeRef,
+        span: ItemRelSpan,
+    ) -> !DecideAllocErr(alloc) !BodyErr ExprId {
         let range = room(self.body.extra.len(), args.len().saturating_add(1usize))!;
         for i in 0usize..args.len() {
             return error BodyErr.InvalidExpression while args[i].*.index() >= self.body.expr_count();

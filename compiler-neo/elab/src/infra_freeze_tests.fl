@@ -33,7 +33,8 @@ test freeze_commits_a_checked_body_and_rejects_unresolved_or_local_terms {
     let data = [1u32, 0u32, 2u32, 0u32];
     let handle = fc.ref.pool.intern(RawTermTag.VAL_STORE_HANDLE, 1u32, data.as_slice());
     var invalid = UnitElab<>.new(next);
-    let bad = invalid.body.push_expr(RawOp.LIT_TERM, handle.raw_u32().as(u64), TypeRef.pure_core(TermId.TY_UNIT));
+    let bad =
+        invalid.body.push_expr(RawOp.LIT_TERM, handle.raw_u32().as(u64), TypeRef.pure_core(TermId.TY_UNIT));
     std.panic.assert(freeze.freeze<fc.ref>(invalid, bad) matches error ElabErr.FreezeFailed);
     std.panic.assert(fc.ref.decls.body(next).is_none());
 }
@@ -42,7 +43,12 @@ test synth_trial_keys_are_private_until_freeze {
     var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
     let id = fc.ref.decls.add();
     var unit = UnitElab<>.new(id);
-    let key = luna_fcu.SynthDeclKey { owner_unit_id: id.raw_u32(), site_seq: 4u32, kind: .structure, canonical_hash: Digest128.hash_str("unit") }
+    let key = luna_fcu.SynthDeclKey {
+        owner_unit_id: id.raw_u32(),
+        site_seq: 4u32,
+        kind: .structure,
+        canonical_hash: Digest128.hash_str("unit"),
+    }
     let words = [0u32];
     let packet = fc.ref.pool.intern(RawTermTag.VAL_RECORD, 0u32, words.as_slice());
     let op = ComptimeSideEffect.stage_definition(luna_fcu.SynthDefinition { key: key, packet: packet });
@@ -87,7 +93,9 @@ test runtime_functions_retain_only_closed_comptime_results {
     var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
     let hir =
         frontend(
-            "pure comptime fn fib_ct(n:i32) -> i32 { if n < 2 { n } else { fib_ct(n - 1) + fib_ct(n - 2) } } fn runtime(n:i32) -> i32 { let x = fib_ct(10i32); n + x } fn invalid(n:i32) -> i32 { fib_ct(n) }",
+            "pure comptime fn fib_ct(n:i32) -> i32 { if n < 2 { n } else { fib_ct(n - 1) + fib_ct(n - "
+            "2) } } fn runtime(n:i32) -> i32 { let x = fib_ct(10i32); n + x } fn invalid(n:i32) -> "
+            "i32 { fib_ct(n) }",
             fc.ref.strings,
         );
     let input = UnitInput.new(hir.ref, ingest_file(fc.ref, hir.ref)).unwrap();
@@ -116,7 +124,9 @@ test guarded_transfers_only_evaluate_the_taken_payload {
     var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
     let hir =
         frontend(
-            "pure comptime fn first(n:u32) -> u32 { return 20u32 / n while n > 0u32; var i = 0u32; while:outer true { i += 1u32; continue outer while i < 4u32; break outer while i == 4u32; return 90u32; } i } fn runtime() -> u32 { first(0u32) + first(5u32) }",
+            "pure comptime fn first(n:u32) -> u32 { return 20u32 / n while n > 0u32; var i = 0u32; "
+            "while:outer true { i += 1u32; continue outer while i < 4u32; break outer while i == "
+            "4u32; return 90u32; } i } fn runtime() -> u32 { first(0u32) + first(5u32) }",
             fc.ref.strings,
         );
     let input = UnitInput.new(hir.ref, ingest_file(fc.ref, hir.ref)).unwrap();

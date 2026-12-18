@@ -41,43 +41,53 @@ where
         out.write_str(hir.kind_name(id))!;
         out.write_str(" ")!;
         i.write_debug(out)!;
+
         if node.name is name? do {
             field(out, "name", strings.get(name).unwrap_or(""))!;
         }
+
         if node.token is key? do {
             field(out, "token", strings.get(key).unwrap_or(""))!;
         }
+
         if node.flags != 0u16 {
             out.write_str(" (flags ")!;
             node.flags.write_debug(out)!;
             out.write_str(")")!;
         }
+
         if node.element is .item(item) do {
             let owner = hir.owner(item).unwrap();
             field(out, "visibility", owner.visibility'tag_name)!;
+
             if owner.is_transparent_body {
                 out.write_str(" (transparent)")!;
             }
+
             if owner.body is body? do {
                 out.write_str(" (body ")!;
                 body.index().write_debug(out)!;
                 out.write_str(")")!;
             }
         }
+
         if node.view is view? do {
             if view.called {
                 out.write_str(" (called)")!;
             }
+
             if view.output.is_some() {
                 out.write_str(" (explicit-output)")!;
             }
         }
+
         if not node.children.is_empty() {
             out.write_str(" (children")!;
             for j in 0usize..node.children.len_usize() {
                 out.write_str(" ")!;
                 hir.edge(node.children, j).unwrap().index().write_debug(out)!;
             }
+
             out.write_str(")")!;
         }
         out.write_str(")")!;

@@ -65,9 +65,13 @@ impl BodyRead {
     pub fn view(*self) -> &self *BodyIr<> = self.guard.as_ptr().bodies.get_ref(self.slot.*).unwrap();
 
     pub fn expr_count(*self) -> usize = self.view().expr_count();
+
     pub fn root(*self) -> ?ExprId = self.view().root.*;
+
     pub fn op_of(*self, id: ExprId) -> ?RawOp = self.view().op_of(id);
+
     pub fn ty_of(*self, id: ExprId) -> ?TypeRef = self.view().ty_of(id);
+
     pub fn raw_data_of(*self, id: ExprId) -> ?u64 = self.view().raw_data_of(id);
 }
 
@@ -89,9 +93,20 @@ impl DenseDeclTable {
         guard.as_ptr().local_index(id)
     }
 
-    pub fn add(*self, .name: SymId = SymId.EMPTY, .module: u32 = 0u32, .exported: bool = false, .transparent: bool = false) -> DeclId
+    pub fn add(
+        *self,
+        .name: SymId = SymId.EMPTY,
+        .module: u32 = 0u32,
+        .exported: bool = false,
+        .transparent: bool = false,
+    ) -> DeclId
     where
-        outcomes modify(self) and read(.heap, .external) and write(.heap, .external) and kill(self.storage, .heap, .external) and system(),
+        outcomes
+            modify(self)
+                and read(.heap, .external)
+                and write(.heap, .external)
+                and kill(self.storage, .heap, .external)
+                and system(),
     {
         let guard = self.storage.write();
         guard.as_ptr().add(.name = name, .module = module, .exported = exported, .transparent = transparent)
@@ -101,7 +116,12 @@ impl DenseDeclTable {
     where
         A :- Allocator,
         quote a: lift *A,
-        outcomes modify(self, hir) and read(.heap, .external) and write(.heap, .external) and kill(self.storage, .heap, .external) and system(),
+        outcomes
+            modify(self, hir)
+                and read(.heap, .external)
+                and write(.heap, .external)
+                and kill(self.storage, .heap, .external)
+                and system(),
     {
         let guard = self.storage.write();
         guard.as_ptr().register_hir(hir)
@@ -153,7 +173,13 @@ impl DenseDeclTable {
         true
     }
 
-    pub fn set_call_attributes(*self, id: DeclId, abi: ?SymId, comptime_phase: bool, .value_receiver: bool = false) -> bool {
+    pub fn set_call_attributes(
+        *self,
+        id: DeclId,
+        abi: ?SymId,
+        comptime_phase: bool,
+        .value_receiver: bool = false,
+    ) -> bool {
         let guard = self.storage.write();
         let cols = guard.as_ptr();
         let i? = cols.local_index(id) else { return false; }
@@ -184,7 +210,12 @@ impl DenseDeclTable {
 
     pub fn set_fields(*self, id: DeclId, fields: Slice<TermId>, .kind: NominalKind = .structure) -> bool
     where
-        outcomes modify(self) and read(.heap, .external) and write(.heap, .external) and kill(self.storage, .heap, .external) and system(),
+        outcomes
+            modify(self)
+                and read(.heap, .external)
+                and write(.heap, .external)
+                and kill(self.storage, .heap, .external)
+                and system(),
     {
         let guard = self.storage.write();
         guard.as_ptr().set_fields(id, fields, .kind = kind)
@@ -200,7 +231,12 @@ impl DenseDeclTable {
 
     pub fn set_associated(*self, id: DeclId, items: Slice<DeclId>) -> bool
     where
-        outcomes modify(self) and read(.heap, .external) and write(.heap, .external) and kill(self.storage, .heap, .external) and system(),
+        outcomes
+            modify(self)
+                and read(.heap, .external)
+                and write(.heap, .external)
+                and kill(self.storage, .heap, .external)
+                and system(),
     {
         let guard = self.storage.write();
         guard.as_ptr().set_associated(id, items)
@@ -216,7 +252,12 @@ impl DenseDeclTable {
 
     pub fn set_layout(*self, id: DeclId, value: TypeLayout, offsets: Slice<u64>) -> bool
     where
-        outcomes modify(self) and read(.heap, .external) and write(.heap, .external) and kill(self.storage, .heap, .external) and system(),
+        outcomes
+            modify(self)
+                and read(.heap, .external)
+                and write(.heap, .external)
+                and kill(self.storage, .heap, .external)
+                and system(),
     {
         let guard = self.storage.write();
         guard.as_ptr().set_layout(id, value, offsets)
@@ -239,7 +280,12 @@ impl DenseDeclTable {
 
     pub fn append_extra(*self, words: Slice<u32>) -> ExtraSlice
     where
-        outcomes modify(self) and read(.heap, .external) and write(.heap, .external) and kill(self.storage, .heap, .external) and system(),
+        outcomes
+            modify(self)
+                and read(.heap, .external)
+                and write(.heap, .external)
+                and kill(self.storage, .heap, .external)
+                and system(),
     {
         let guard = self.storage.write();
         guard.as_ptr().append_extra(words)

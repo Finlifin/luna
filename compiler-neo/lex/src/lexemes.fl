@@ -35,15 +35,37 @@ fn check_kinds(source: str, expected: Array<TokenKind, N>) where N: usize {
 }
 
 test operator_boundaries {
-    check_kinds("a ->> b ->+ c ->* d -> e", [K.ident, K.sep_minus, K.ident, K.sep_minus, K.ident, K.sep_minus, K.ident, K.punct_arrow, K.ident]);
-    check_kinds("Vec<Vec<usize>>", [K.ident, K.punct_lt, K.ident, K.punct_lt, K.ident, K.punct_gt, K.punct_gt]);
-    check_kinds("-23 *self a+b", [K.punct_minus, K.lit_int_dec, K.punct_star, K.kw_self_lower, K.ident, K.punct_plus, K.ident]);
+    check_kinds(
+        "a ->> b ->+ c ->* d -> e",
+        [K.ident, K.sep_minus, K.ident, K.sep_minus, K.ident, K.sep_minus, K.ident, K.punct_arrow, K.ident],
+    );
+    check_kinds(
+        "Vec<Vec<usize>>",
+        [K.ident, K.punct_lt, K.ident, K.punct_lt, K.ident, K.punct_gt, K.punct_gt],
+    );
+    check_kinds(
+        "-23 *self a+b",
+        [K.punct_minus, K.lit_int_dec, K.punct_star, K.kw_self_lower, K.ident, K.punct_plus, K.ident],
+    );
     check_kinds(
         "a +<>-+ -/*%^ *&!#. /|<>- %+*/! << >>> b",
-        [K.ident, K.sep_plus, K.sep_minus, K.sep_star, K.sep_slash, K.sep_percent, K.sep_lt, K.sep_gt, K.ident],
+        [
+            K.ident,
+            K.sep_plus,
+            K.sep_minus,
+            K.sep_star,
+            K.sep_slash,
+            K.sep_percent,
+            K.sep_lt,
+            K.sep_gt,
+            K.ident,
+        ],
     );
     check_kinds("a\t+\rb\x{2003}<\x{A0}c", [K.ident, K.sep_plus, K.ident, K.sep_lt, K.ident]);
-    check_kinds("a -> b --> end\n c <: T ==> d", [K.ident, K.punct_arrow, K.ident, K.ident, K.punct_subtype, K.ident, K.punct_implies, K.ident]);
+    check_kinds(
+        "a -> b --> end\n c <: T ==> d",
+        [K.ident, K.punct_arrow, K.ident, K.ident, K.punct_subtype, K.ident, K.punct_implies, K.ident],
+    );
     check_kinds(
         "+= -= *= /= %= <= >= == != =>",
         [
@@ -63,20 +85,45 @@ test operator_boundaries {
 
 test numeric_boundaries {
     check_kinds("0b 0o 0x", [K.lit_bit_bin_prefix, K.lit_bit_oct_prefix, K.lit_bit_hex_prefix]);
-    check_kinds("1__2 0b10_01u8 0o77 0xa_b 0xA__B", [K.lit_int_dec, K.lit_int_bin, K.ident, K.lit_int_oct, K.lit_int_hex, K.lit_int_hex]);
-    check_kinds("1.0 1.0e+6f64 1__2.3___4E-5__6 1egg", [K.lit_real, K.lit_real_sci, K.ident, K.lit_real_sci, K.lit_int_dec, K.ident]);
-    check_kinds("1.foo 1..2", [K.lit_int_dec, K.punct_dot, K.ident, K.lit_int_dec, K.punct_dot, K.punct_dot, K.lit_int_dec]);
+    check_kinds(
+        "1__2 0b10_01u8 0o77 0xa_b 0xA__B",
+        [K.lit_int_dec, K.lit_int_bin, K.ident, K.lit_int_oct, K.lit_int_hex, K.lit_int_hex],
+    );
+    check_kinds(
+        "1.0 1.0e+6f64 1__2.3___4E-5__6 1egg",
+        [K.lit_real, K.lit_real_sci, K.ident, K.lit_real_sci, K.lit_int_dec, K.ident],
+    );
+    check_kinds(
+        "1.foo 1..2",
+        [K.lit_int_dec, K.punct_dot, K.ident, K.lit_int_dec, K.punct_dot, K.punct_dot, K.lit_int_dec],
+    );
 }
 
 test quotes_and_views {
     check_kinds("值 {- middle -}'a'b", [K.ident, K.punct_quote, K.ident, K.punct_quote, K.ident]);
     check_kinds("ptr.*'old", [K.ident, K.punct_dot, K.punct_star, K.punct_quote, K.ident]);
-    check_kinds("F<'T> 'bitvec", [K.ident, K.punct_lt, K.punct_quote, K.ident, K.punct_gt, K.punct_quote, K.ident]);
-    check_kinds("if true {} '}'tag", [K.kw_if, K.kw_true, K.punct_lbrace, K.punct_rbrace, K.lit_char, K.ident]);
+    check_kinds(
+        "F<'T> 'bitvec",
+        [K.ident, K.punct_lt, K.punct_quote, K.ident, K.punct_gt, K.punct_quote, K.ident],
+    );
+    check_kinds(
+        "if true {} '}'tag",
+        [K.kw_if, K.kw_true, K.punct_lbrace, K.punct_rbrace, K.lit_char, K.ident],
+    );
     check_kinds("{} '\\x{1F326}'", [K.punct_lbrace, K.punct_rbrace, K.lit_char]);
     check_kinds(
         "' '; '🦀'; '\\n'; '\\''; '\\\\'",
-        [K.lit_char, K.punct_semi, K.lit_char, K.punct_semi, K.lit_char, K.punct_semi, K.lit_char, K.punct_semi, K.lit_char],
+        [
+            K.lit_char,
+            K.punct_semi,
+            K.lit_char,
+            K.punct_semi,
+            K.lit_char,
+            K.punct_semi,
+            K.lit_char,
+            K.punct_semi,
+            K.lit_char,
+        ],
     );
     check_kinds("'<value>", [K.punct_quote, K.punct_lt, K.ident, K.punct_gt]);
 }
@@ -104,7 +151,18 @@ test nested_string_modes {
             K.lit_str_end,
         ],
     );
-    check_kinds("\"\$a\$b\${c} d\"", [K.lit_str_start, K.interp_ident, K.interp_ident, K.interp_start, K.ident, K.interp_end, K.lit_str_end]);
+    check_kinds(
+        "\"\$a\$b\${c} d\"",
+        [
+            K.lit_str_start,
+            K.interp_ident,
+            K.interp_ident,
+            K.interp_start,
+            K.ident,
+            K.interp_end,
+            K.lit_str_end,
+        ],
+    );
 }
 
 test meta_token_symbols {
@@ -131,6 +189,12 @@ fn check_ascii(run: Run, text: str) {
 
 test simd_and_scalar_stop_at_the_same_lane {
     check_ascii(.ident, "abcdefghijklmnopqrstuvwxyz0123456789_ABC界same_next_block_abcdefgh0123456789!");
-    check_ascii(.horizontal, "                              \t                      \n                                 ");
-    check_ascii(.string_text, "0123456789abcdef0123456789abcdef\\abcdefghijklmnop\$1234567890abcdef\"abcdefghijklmnop中");
+    check_ascii(
+        .horizontal,
+        "                              \t                      \n                                 ",
+    );
+    check_ascii(
+        .string_text,
+        "0123456789abcdef0123456789abcdef\\abcdefghijklmnop\$1234567890abcdef\"abcdefghijklmnop中",
+    );
 }

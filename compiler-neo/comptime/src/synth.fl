@@ -14,43 +14,61 @@ pub struct StagedSynthDefs {
 
 impl StagedSynthDefs {
     pub fn new() -> Self = Self { entries: Vec<SynthDefinition>.new() }
+
     pub fn len(*self) -> usize = self.entries.len();
+
     pub fn get(*self, index: usize) -> ?SynthDeclKey = self.entries.get(index)?.key;
+
     pub fn definition(*self, index: usize) -> ?SynthDefinition = self.entries.get(index);
+
     pub fn checkpoint(*self) -> usize = self.entries.len();
+
     pub spec fn state_view(*self) -> MemoryView = self.entries.buffer();
 
     pub fn rollback(*self, mark: usize)
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.state_view(), .heap) and system(),
+        outcomes
+            modify(self) and read(.heap) and write(.heap) and kill(self.state_view(), .heap) and system(),
     {
         self.entries.truncate(mark);
     }
 
     pub fn stage(*self, op: ComptimeSideEffect, limit: u32) -> !ComptimeErr u32
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.state_view(), .heap) and system(),
+        outcomes
+            modify(self) and read(.heap) and write(.heap) and kill(self.state_view(), .heap) and system(),
     {
         let key = op match {
             .stage_synth_struct {
                 owner_unit_id,
                 site_seq,
                 canonical_hash,
-            } => SynthDeclKey { owner_unit_id: owner_unit_id, site_seq: site_seq, kind: .structure, canonical_hash: canonical_hash },
+            } =>
+                SynthDeclKey {
+                    owner_unit_id: owner_unit_id,
+                    site_seq: site_seq,
+                    kind: .structure,
+                    canonical_hash: canonical_hash,
+                },
+
             .stage_synth_def(entry) => entry,
             .stage_definition(def) => def.key,
             _ => return error ComptimeErr.InvalidValue,
         }
+
         let record = op match {
             .stage_definition(def) => def,
             _ => SynthDefinition { key: key },
         }
+
         let index = self.len();
         for i in 0usize..index {
             let saved = self.entries.get(i).unwrap();
             return i.as(u32) while saved == record;
-            return error ComptimeErr.InvalidValue while saved.key.owner_unit_id == key.owner_unit_id and saved.key.site_seq == key.site_seq;
+            return error ComptimeErr.InvalidValue while saved.key.owner_unit_id == key.owner_unit_id
+                and saved.key.site_seq == key.site_seq;
         }
+
         return error ComptimeErr.SynthDefLimitExceeded while index >= limit.as(usize);
         self.entries.push(record);
         index.as(u32)
@@ -60,11 +78,19 @@ impl StagedSynthDefs {
 test stage_rollback_and_replay {
     var defs = StagedSynthDefs.new();
     let digest = Digest128.hash_str("key");
-    let op = ComptimeSideEffect.stage_synth_struct { owner_unit_id: 10u32, site_seq: 0u32, canonical_hash: digest }
+    let op = ComptimeSideEffect.stage_synth_struct {
+        owner_unit_id: 10u32,
+        site_seq: 0u32,
+        canonical_hash: digest,
+    }
     let mark = defs.checkpoint();
     std.panic.assert_eq(defs.stage(op, 1u32).unwrap(), 0u32);
     std.panic.assert_eq(defs.stage(op, 1u32).unwrap(), 0u32);
-    let next = ComptimeSideEffect.stage_synth_struct { owner_unit_id: 10u32, site_seq: 1u32, canonical_hash: digest }
+    let next = ComptimeSideEffect.stage_synth_struct {
+        owner_unit_id: 10u32,
+        site_seq: 1u32,
+        canonical_hash: digest,
+    }
     std.panic.assert(defs.stage(next, 1u32) matches error ComptimeErr.SynthDefLimitExceeded);
     defs.rollback(mark);
     std.panic.assert_eq(defs.len(), 0usize);

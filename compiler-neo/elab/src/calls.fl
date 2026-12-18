@@ -38,7 +38,8 @@ fn static_target(body: *BodyIr<>, id: ExprId, witness: bool) -> !ElabErr ?DeclId
     let view = BodyExprView<.body = body> { id: id }
     view match {
         .constant(.function(d)) if not witness => return d,
-        .call(.method { member, iface: _, subject: _, interface_arguments: _, method_arguments: _ }) if witness => return member,
+        .call(.method { member, iface: _, subject: _, interface_arguments: _, method_arguments: _ })
+            if witness => return member,
         .invalid or .other(_) => return error ElabErr.InvalidCall,
         _ => {},
     }
@@ -90,20 +91,33 @@ fn parameter_at(items: Slice<Argument>, index: usize) -> bool {
 }
 
 impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
-    fn mutates_receiver(*self, file: UnitInput, id: HirNodeId, parent: ?DeclId, seen: *Vec<DeclId>, depth: u32) -> !ElabErr bool {
+    fn mutates_receiver(
+        *self,
+        file: UnitInput,
+        id: HirNodeId,
+        parent: ?DeclId,
+        seen: *Vec<DeclId>,
+        depth: u32,
+    ) -> !ElabErr bool {
         self.unit.*.budgets.spend(1u64)!;
         return error ElabErr.BudgetExhausted while depth >= 256u32;
         let n = file.hir.node(id).ok_or(ElabErr.InvalidDeclaration)!;
+
         if n.element is .expr(e) do {
             let tag = file.hir.expr_tag(e).unwrap();
             if tag == .assign or tag == .assign_op {
                 return true while receiver_place(file, file.hir.child(id, 0usize).unwrap());
             }
+
             if tag == .call and parent.is_some() {
                 let head = file.hir.child(id, 0usize).unwrap();
                 if file.hir.element(head) is .expr(p)? do {
-                    if file.hir.expr_tag(p) == .projection and receiver_place(file, file.hir.child(head, 0usize).unwrap()) {
+                    if
+                        file.hir.expr_tag(p) == .projection
+                            and receiver_place(file, file.hir.child(head, 0usize).unwrap())
+                    {
                         let name = file.hir.node(head).unwrap().name.ok_or(ElabErr.InvalidCall)!;
+
                         if self.method_id(parent.unwrap(), name) is method? do {
                             return true while self.writes_self(method, seen, depth + 1u32)!;
                         }
@@ -111,6 +125,7 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 }
             }
         }
+
         for i in 0usize..n.children.len_usize() {
             let child = file.hir.child(id, i).ok_or(ElabErr.InvalidDeclaration)!;
             return true while self.mutates_receiver(file, child, parent, seen, depth + 1u32)!;
@@ -141,7 +156,8 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         let view = BodyExprView<.body = body> { id: receiver }
         let .local_read(local) = view else { return; }
         let meta = body.locals_slice()[local.index()].*;
-        return while meta.is_mutable or (meta.is_param and meta.is_comptime and fc.strings.get(meta.name) == "self");
+        return while meta.is_mutable
+            or (meta.is_param and meta.is_comptime and fc.strings.get(meta.name) == "self");
         var seen = Vec<DeclId>.new();
         return error ElabErr.InvalidExpression while self.writes_self(id, seen.ref, 0u32)!;
     }
@@ -167,38 +183,64 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         if tag == RawTermTag.BOUND or tag == RawTermTag.BOUND_LARGE {
             let (level, index, sort) = fc.pool.bound_parts(t);
             return t while level < depth;
+
             if consume and level > depth {
                 return fc.pool.try_bound(level - 1u32, index, sort).unwrap();
             }
+
             if positions is bindings? do {
                 return t while level != depth or sort > 1u32 or index.as(usize) < first;
                 let pos = index.as(usize) - first;
                 return t while pos >= bindings.len();
+
                 let bound? = bindings[pos].* else { return error ElabErr.UnresolvedMandatoryObligation; }
                 return error ElabErr.TypeMismatch while fc.pool.sort(bound) == .ty != (sort == 0u32);
                 return fc.pool.try_lift_under_binders(bound, depth + (first > 0usize).select(1u32, 0u32))! {
                     _ => return error ElabErr.BudgetExhausted,
                 }
             }
+
             return error ElabErr.UnresolvedMandatoryObligation while level == depth;
             return fc.pool.try_bound(level - 1u32, index, sort).unwrap();
         }
+
         if data_is_term(tag) {
             let raw = fc.pool.data_of(t);
-            let sub = self.open_slot(TermId.from_raw(raw).unwrap(), depth, .positions = positions, .first = first, .consume = consume)!;
+            let sub =
+                self
+                    .open_slot(
+                        TermId.from_raw(raw).unwrap(),
+                        depth,
+                        .positions = positions,
+                        .first = first,
+                        .consume = consume,
+                    )!;
             return t while sub.raw_u32() == raw;
+
             return fc.pool.alloc_term(tag, sub.raw_u32());
         }
         let next = if tag == RawTermTag.FUNCTION { depth + 1u32 } else { depth }
         var words = Vec<u32>.new();
         var changed = false;
+
         for i in 0usize..fc.pool.extra_slice(t).len_usize() {
             let old = fc.pool.extra_word(t, i).unwrap();
             var word = old;
+
             if fc.pool.extra_is_term(t, i) {
-                word = self.open_slot(TermId.from_raw(old).unwrap(), next, .positions = positions, .first = first, .consume = consume)!.raw_u32();
+                word =
+                    self
+                        .open_slot(
+                            TermId.from_raw(old).unwrap(),
+                            next,
+                            .positions = positions,
+                            .first = first,
+                            .consume = consume,
+                        )!
+                        .raw_u32();
                 changed = changed or word != old;
             }
+
             words.push(word);
         }
         return t while not changed;
@@ -231,7 +273,14 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         }
     }
 
-    fn positional_signature(*self, sig: TermId, source: UnitInput, args: Slice<Argument>, params: Slice<HirNodeId>, first: usize) -> !ElabErr TermId {
+    fn positional_signature(
+        *self,
+        sig: TermId,
+        source: UnitInput,
+        args: Slice<Argument>,
+        params: Slice<HirNodeId>,
+        first: usize,
+    ) -> !ElabErr TermId {
         let decl = source.default_owner;
         let owner = if decl is target? do { source.owner(target) } else { null }
 
@@ -243,9 +292,11 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         var any = false;
         let count = fc.pool.extra_word(sig, 1usize).ok_or(ElabErr.InvalidCall)!.as(usize);
         var values = Vec<bool>.new();
+
         for _ in 0usize..count {
             values.push(false);
         }
+
         if declared {
             self.value_positions(self.signature_term(sig, 0usize)!, first, 0u32, values.ref)!;
             for i in 0usize..count {
@@ -258,33 +309,42 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         for i in 0usize..count {
             if declared {
                 return error ElabErr.InvalidCall while i >= params.len() or owner.is_none();
+
                 let p = source.hir.node(params[i].*).unwrap();
                 continue while not owner.unwrap().modifiers.is_comptime and not has(p.flags, 3u16);
             }
+
             var actual: ?TermId = null;
             let is_type = self.signature_term(sig, 2usize + i)! == TermId.TY_TYPE;
             if is_type or values.get(positions.len()).unwrap_or(false) {
                 any = true;
+
                 for j in 0usize..args.len() {
                     let a = args[j].*;
                     continue while a.index != i or a.via_protocol;
+
                     let resolved = if a.defaulted {
                         sigs.resolve_type(fc, source, decl.ok_or(ElabErr.InvalidCall)!, a.source)
                     } else {
                         self.type_at(a.source)
                     }
+
                     let t = resolved! {
                         _ => break,
                     }
-                    break while fc.pool.sort(t) != (if is_type { luna_pool.Sort.ty } else { luna_pool.Sort.comptime_val });
+
+                    break while fc.pool.sort(t)
+                        != (if is_type { luna_pool.Sort.ty } else { luna_pool.Sort.comptime_val });
                     actual = t;
                     args[j].semantic.* = t;
                     break;
                 }
             }
+
             positions.push(actual);
         }
         return sig while not any and declared;
+
         let substitutions: ?Slice<?TermId> = if any { positions.as_slice() } else { null }
         self.rewrite_signature(sig, count, substitutions, first, .consume = not declared)
     }
@@ -295,14 +355,30 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         self.rewrite_signature(sig, count, null, 0usize)
     }
 
-    fn rewrite_signature(*self, sig: TermId, count: usize, positions: ?Slice<?TermId>, first: usize, .consume: bool = false) -> !ElabErr TermId {
+    fn rewrite_signature(
+        *self,
+        sig: TermId,
+        count: usize,
+        positions: ?Slice<?TermId>,
+        first: usize,
+        .consume: bool = false,
+    ) -> !ElabErr TermId {
         var words = Vec<u32>.new();
         var changed = false;
         for i in 0usize..fc.pool.extra_slice(sig).len_usize() {
             let old = fc.pool.extra_word(sig, i).unwrap();
             var raw = old;
             if i == 0usize or (i >= 2usize and i < count + 2usize) {
-                raw = self.open_slot(TermId.from_raw(old).unwrap(), 0u32, .positions = positions, .first = first, .consume = consume)!.raw_u32();
+                raw =
+                    self
+                        .open_slot(
+                            TermId.from_raw(old).unwrap(),
+                            0u32,
+                            .positions = positions,
+                            .first = first,
+                            .consume = consume,
+                        )!
+                        .raw_u32();
                 changed = changed or raw != old;
             }
             words.push(raw);
@@ -317,30 +393,40 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     fn type_calls(*self, term: TermId, depth: u32, probe: bool) -> !ElabErr ?TermId {
         let pool = fc.pool;
         let tag = pool.tag_of(term);
-        return null while tag == RawTermTag.PRIMITIVE or tag == RawTermTag.FUNCTION or pool.sort(term) != .ty;
+        return null while tag == RawTermTag.PRIMITIVE
+            or tag == RawTermTag.FUNCTION
+            or pool.sort(term) != .ty;
         return error ElabErr.BudgetExhausted while depth >= 128u32;
         self.unit.*.budgets.spend(1u64)!;
         return term while probe and tag == RawTermTag.COMPTIME_CALL;
+
         if data_is_term(tag) {
             let raw = pool.data_of(term);
-            let changed? = self.type_calls(TermId.from_raw(raw).unwrap(), depth + 1u32, probe)! else { return null; }
+            let changed? = self.type_calls(TermId.from_raw(raw).unwrap(), depth + 1u32, probe)! else {
+                return null;
+            }
+
             return term while probe or changed.raw_u32() == raw;
             return pool.alloc_term(tag, changed.raw_u32());
         }
+
         let n = pool.extra_slice(term).len_usize();
         return null while n == 0usize;
         var words = Vec<u32>.new();
+
         for i in 0usize..n {
             continue while not pool.extra_is_term(term, i);
             let child = TermId.from_raw(pool.extra_word(term, i).unwrap()).unwrap();
             let changed? = self.type_calls(child, depth + 1u32, probe)! else { continue; }
             return term while probe;
             continue while child == changed;
+
             if words.is_empty() {
                 for j in 0usize..n {
                     words.push(pool.extra_word(term, j).unwrap());
                 }
             }
+
             words.set(i, changed.raw_u32());
         }
         let updated = if words.is_empty() { term } else { pool.intern(tag, 0u32, words.as_slice()) }
@@ -364,41 +450,57 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         let n = pool.extra_word(t, 2usize).unwrap().as(usize);
         let count = pool.extra_word(t, 3usize).unwrap().as(usize);
         return error ElabErr.InvalidCall while pool.extra_slice(t).len_usize() != 4usize + n + count;
+
         let file? = self.input.*.for_decl(d) else { return t; }
         let target = file.owner(d).ok_or(ElabErr.InvalidDeclaration)!;
-        return t while not target.modifiers.is_comptime or not target.modifiers.is_pure or target.body.is_none();
+        return t while not target.modifiers.is_comptime
+            or not target.modifiers.is_pure
+            or target.body.is_none();
         let u = self.unit.*;
         var invocation = infra_invocations.Invocations.new();
         var terms = Vec<TermId>.new();
+
         for i in 0usize..n + count {
-            let actual = TermId.from_raw(pool.extra_word(t, 4usize + i).unwrap()).ok_or(ElabErr.InvalidCall)!;
+            let actual =
+                TermId.from_raw(pool.extra_word(t, 4usize + i).unwrap()).ok_or(ElabErr.InvalidCall)!;
             terms.push(actual);
             invocation.substitutions.push(ty(actual));
+
             if i >= n {
                 invocation.args.push(actual);
             }
         }
+
         return t while not infra_rows.all_closed(pool, terms.as_slice());
         var source = self.input.*;
         var previous = source.type_calls;
         var depth = 0u32;
+
         while previous is node? do {
             return error ElabErr.ComptimeFailed while node.term.* == t;
             depth += 1u32;
             return error ElabErr.BudgetExhausted while depth >= u.budgets.depth.*;
             previous = node.parent.*;
         }
+
         let frame = TypeCall { parent: source.type_calls, term: t }
         source.type_calls = frame.ref;
         var b = sigs.Binder.open(fc, source.for_decl(d).unwrap(), d)!;
         b.evidence = u;
         requirements.check(self.pt.*, u, b.ref, target.node, invocation.substitutions.as_slice())!;
         invocation.remaining = u.budgets.steps.*;
-        invocation.pending = infra_invocations.Site { caller: self.source_owner(), expression: self.site.*, callee: d, domain: TermId.TY_TYPE }
+        invocation.pending = infra_invocations.Site {
+            caller: self.source_owner(),
+            expression: self.site.*,
+            callee: d,
+            domain: TermId.TY_TYPE,
+        }
+
         var messages = Vec<luna_base.CompilerDiag<>>.new();
         let result = invocation.ref.evaluate(self.pt.*, source)# {
             luna_base.emit_diag(diag) => host.capture(messages.ref, diag),
         }
+
         u.deferred_diags.append(messages.ref);
         u.budgets.steps.* = invocation.remaining;
         result!;
@@ -411,7 +513,15 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         if head == RawTermTag.BOUND or head == RawTermTag.BOUND_LARGE {
             let (level, index, _) = fc.pool.bound_parts(formal);
             if level == 0u32 and index.as(usize) < metas.len() {
-                return self.unit.*.inf.freeze_to_type_ref(fc.pool, metas[index.as(usize)].*, self.unit.*.body.body.locals_slice().len().as(u32))! {
+                return self
+                    .unit
+                    .*
+                    .inf
+                    .freeze_to_type_ref(
+                        fc.pool,
+                        metas[index.as(usize)].*,
+                        self.unit.*.body.body.locals_slice().len().as(u32),
+                    )! {
                     _ => return null,
                 }
             }
@@ -422,7 +532,13 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         }
     }
 
-    fn infer_argument(*self, t: TermId, actual: TypeRef, metas: Slice<InferTermId>, env: RuntimeEnvId) -> !ElabErr void {
+    fn infer_argument(
+        *self,
+        t: TermId,
+        actual: TypeRef,
+        metas: Slice<InferTermId>,
+        env: RuntimeEnvId,
+    ) -> !ElabErr void {
         let inf = self.unit.*.inf;
         let a = inf.try_instantiate(t, env, metas).unwrap();
         let b = inf.try_intern_term(.frozen(actual)).unwrap();
@@ -447,6 +563,7 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             var source = self.child(n, i)!;
             let arg = self.node(source);
             var index = next;
+
             if arg.element matches .clause(.named_argument) {
                 index = count;
                 for j in 0usize..params.len() {
@@ -455,55 +572,74 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                         break;
                     }
                 }
+
                 source = self.child(arg, 0usize)!;
             } else {
                 while index < count {
                     if index < params.len() {
                         let param = input.hir.node(params[index].*).unwrap();
+
                         if has(param.flags, 4u16) {
                             index += 1usize;
                             continue;
                         }
+
                         if has(param.flags, 256u16) {
                             break;
                         }
                     }
+
                     break while not parameter_at(args.as_slice(), index);
                     index += 1usize;
                 }
+
                 if c_variadic and index >= count {
                     return error ElabErr.InvalidCall while arg.element matches .clause(.expand_argument);
                     args.push(Argument { source: source, index: index, c_argument: true });
                     next = index + 1usize;
                     continue;
                 }
+
                 if index < params.len() and has(input.hir.node(params[index].*).unwrap().flags, 256u16) {
                     if items.is_empty() {
                         return error ElabErr.InvalidCall while parameter_at(args.as_slice(), index);
                         args.push(Argument { source: source, index: index, via_protocol: true });
                     } else {
                         -- A single collector represents one contiguous run of source arguments.
-                        return error ElabErr.InvalidCall while args.get(args.len() - 1usize).unwrap().index != index;
+                        return error ElabErr.InvalidCall while args.get(args.len() - 1usize).unwrap().index
+                            != index;
                     }
+
                     items.push(source);
                     next = index;
                     continue;
                 }
+
                 next = index + 1usize;
             }
             return error ElabErr.InvalidCall while index >= count or parameter_at(args.as_slice(), index);
             args.push(Argument { source: source, index: index });
         }
+
         for i in 0usize..count {
             continue while parameter_at(args.as_slice(), i);
             return error ElabErr.InvalidCall while i >= params.len();
+
             let param = input.hir.node(params[i].*).unwrap();
             if has(param.flags, 4u16) or has(param.flags, 256u16) {
                 args.push(Argument { source: params[i].*, index: i, via_protocol: true });
                 continue;
             }
+
             return error ElabErr.InvalidCall while param.children.len < 2u32;
-            args.push(Argument { source: input.hir.child(params[i].*, 1usize).unwrap(), index: i, defaulted: true });
+            args
+                .push(
+                    Argument {
+                        source: input.hir.child(params[i].*, 1usize).unwrap(),
+                        index: i,
+                        defaulted: true,
+                    },
+                );
         }
     }
 
@@ -519,31 +655,39 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         let callee = invoke.callee;
         var direct = delivery.is_empty() and (invoke.witness.is_none() or runtime.is_empty());
         var ordered = Vec<ExprId>.new();
+
         if invoke.witness.is_some() {
             ordered.push(callee);
         }
+
         for i in 0usize..args.len() {
             let arg = args[i].*;
             direct = direct and not arg.defaulted and not arg.by_ref and arg.index == i;
+
             let value? = arg.value else { return error ElabErr.InvalidCall; }
             ordered.push(value);
         }
+
         if direct {
             if invoke.witness is slot? do {
                 return self.unit.*.body.call_witness(slot, ordered.as_slice(), result, .span = n.span)! {
                     _ => return error ElabErr.InvalidCall,
                 }
             }
+
             return self.unit.*.body.call(callee, ordered.as_slice(), result, .span = n.span)! {
                 _ => return error ElabErr.InvalidCall,
             }
         }
+
         var steps = Vec<ExprId>.new();
         var data = Vec<BodyOperand>.new();
         let witnessed = invoke.witness.is_some();
+
         if witnessed {
             data.push(.absent);
         }
+
         data.push(.word(args.len().as(u32)));
         data.push(.word(delivery.len().as(u32)));
         if witnessed {
@@ -552,35 +696,115 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         } else {
             data.push(.word(0u32));
         }
+
         for i in 0usize..args.len() {
             let a = args[i].*;
-            data.push(.word(a.index.as(u32) * 256u32 + a.defaulted.select(4u32, 0u32) + a.by_ref.select(1u32, 0u32)));
+            data
+                .push(
+                    .word(
+                        a.index.as(u32) * 256u32
+                            + a.defaulted.select(4u32, 0u32)
+                            + a.by_ref.select(1u32, 0u32),
+                    ),
+                );
             let original = a.value.unwrap();
             let value = if a.by_ref and (temporary_receiver(self.unit.*.body.body, original)!) {
                 self.materialize(n, original, .mutable = true, .is_comptime = true)!.append(steps.ref)
             } else {
                 original
             }
+
             data.push(.expr(value));
         }
         for i in 0usize..delivery.len() {
             data.push(.expr(delivery[i].*));
         }
+
         let op = if witnessed { RawOp.CALL_TRAIT_WITNESS } else { RawOp.CALL }
-        let head = if invoke.witness is slot? do { BodyOperand.witness(slot) } else { BodyOperand.expr(callee) }
+        let head = if invoke.witness is slot? do {
+            BodyOperand.witness(slot)
+        } else {
+            BodyOperand.expr(callee)
+        }
+
         let call = self.unit.*.body.packet_expr(op, head, data.as_slice(), result, .span = n.span)! {
             _ => return error ElabErr.InvalidCall,
         }
         self.finish_steps(n, steps.as_slice(), call)
     }
 
+    fn collect_spread(*self, n: HirNode, target_type: TypeRef, items: Slice<HirNodeId>) -> !ElabErr ExprId {
+        let empty = Vec<TypeRef>.new();
+        let collector =
+            self.protocol_call(target_type, .variadic_collector, self.phase(), empty.as_slice())!;
+
+        -- Evaluate each spread once. Bind preceding arguments too so
+        -- flattening a later spread cannot reorder their effects.
+        var steps = Vec<ExprId>.new();
+        var values = Vec<ExprId>.new();
+        let spread = self.has_spread(n)!;
+
+        for j in 0usize..items.len() {
+            let id = items[j].*;
+            let item = self.node(id);
+
+            if item.element matches .clause(.expand_argument) {
+                let value = self.check(self.child(item, 0usize)!, null)!;
+                let one = self.materialize(item, value)!.append(steps.ref);
+                self.expand_sequence(item, one, values.ref)!;
+                continue;
+            }
+
+            let value = self.check(id, null)!;
+            if spread {
+                values.push(self.materialize(item, value)!.append(steps.ref));
+            } else {
+                values.push(value);
+            }
+        }
+
+        let product = self.argument_tuple(n, steps.as_slice(), values.as_slice())!;
+        self.collect_arguments(n, collector, product)!
+    }
+
+    fn instance_callee(
+        *self,
+        n: HirNode,
+        callee: ExprId,
+        decl: DeclId,
+        metas: Slice<InferTermId>,
+        env: RuntimeEnvId,
+    ) -> !ElabErr ExprId {
+        var words = Vec<BodyOperand>.new();
+        words.push(.word(metas.len().as(u32)));
+        words.push(.env(env));
+        for i in 0usize..metas.len() {
+            let actual = self
+                .unit
+                .*
+                .inf
+                .freeze_to_type_ref(
+                    fc.pool,
+                    metas[i].*,
+                    self.unit.*.body.body.locals_slice().len().as(u32),
+                )! {
+                _ => return error ElabErr.UnresolvedMandatoryObligation,
+            }
+            words.push(.ty(actual));
+        }
+        self.packet(n, RawOp.FUNCTION_INSTANCE, .decl(decl), words.as_slice(), self.value_type(callee))
+    }
+
     fn call(*self, n: HirNode, want: ?TypeRef, trailing: ?HirNodeId) -> !ElabErr ExprId {
         let mark = self.unit.*.body.checkpoint();
         let candidate = self.child(n, 0usize)!;
         let head = self.node(candidate);
+
         if self.kind(candidate) == .symbol {
-            return self.constructor(n, want.ok_or(ElabErr.InvalidType)!, head.name.ok_or(ElabErr.InvalidCall)!, n);
+            return self
+                .constructor(n, want.ok_or(ElabErr.InvalidType)!, head.name.ok_or(ElabErr.InvalidCall)!, n);
         }
+
         let explicit = self.kind(candidate) == .nf_call;
         let target = if explicit { self.child(head, 0usize)! } else { candidate }
         let invoke = if self.kind(target) == .projection and not has(n.flags, 1u16) {
@@ -588,10 +812,12 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         } else {
             Invocation { callee: self.check(target, null)! }
         }
+
         if invoke.dynamic {
             return error ElabErr.InvalidCall while explicit or trailing.is_some();
             return self.dynamic_call(n, self.node(target), invoke.callee);
         }
+
         let callee = invoke.callee;
         let core = self.value_type(callee).core;
         let target_decl = static_target(self.unit.*.body.body, callee, invoke.witness.is_some())!;
@@ -599,6 +825,7 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         let count = fc.pool.extra_word(sig, 1usize).unwrap().as(usize);
         var clauses = Clauses.new(self.input.*);
         var args = Vec<Argument>.new();
+
         if target_decl is decl? do {
             let supplied: ?HirNode = if explicit { head } else { null }
 
@@ -614,41 +841,54 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         let env = fc.pool.compose_env(self.value_type(callee).env, clauses.env);
         let metas = clauses.metas.as_slice();
         let params = clauses.params.as_slice();
+
         if invoke.receiver is receiver? do {
             return error ElabErr.InvalidCall while count == 0usize;
             let formal = self.signature_term(sig, 2usize)!;
             self.infer_argument(formal, self.value_type(receiver), metas, env)!;
+
             if invoke.by_ref {
                 self.require_writable_receiver(receiver, target_decl.ok_or(ElabErr.InvalidCall)!)!;
             }
+
             args.push(Argument { source: target, index: 0usize, value: receiver, by_ref: invoke.by_ref });
         }
         if trailing is closure? do {
             return error ElabErr.InvalidCall while count == 0usize;
             args.push(Argument { source: closure, index: count - 1usize });
         }
+
         var items = Vec<HirNodeId>.new();
         let c_variadic = fc.pool.variadic_arity(sig).is_some();
         self.order_args(n, count, clauses.input, params, args.ref, items.ref, .c_variadic = c_variadic)!;
+
         if target_decl is decl? do {
             if self.collection_call(n, decl, sig, args.as_slice())! is value? do {
                 return value;
             }
         }
+
         sig = self.positional_signature(sig, clauses.input, args.as_slice(), params, metas.len())!;
         let result = self.signature_term(sig, 0usize)!;
 
         -- A MemoryView context requests AsCell adaptation. Its source
         -- type comes from the arguments and generic substitutions.
         let adapt = want == ty(TermId.TY_MEMORY_VIEW) and self.in_spec_context();
-        if not adapt and not metas.is_empty() and want.is_some() and self.type_calls(result, 0u32, true)!.is_none() {
+        if
+            not adapt
+                and not metas.is_empty()
+                and want.is_some()
+                and self.type_calls(result, 0u32, true)!.is_none()
+        {
             let expected = want.unwrap();
             self.infer_argument(result, expected, metas, env)!;
         }
+
         let region = self.unit.*.scheduler.checkpoint();
         self.gather(sig, metas, env, clauses.input, target_decl, args.ref)! {
             err => {
                 self.unit.*.scheduler.rollback(region);
+
                 return error err;
             },
         }
@@ -665,69 +905,48 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         for i in 0usize..args.len() {
             let arg = args.get(i).unwrap();
             continue while not arg.via_protocol;
+
             let formal = self.signature_term(sig, 2usize + arg.index)!;
-            let target_type? = self.apply_type(formal, metas, env) else { return error ElabErr.UnresolvedMandatoryObligation; }
+            let target_type? = self.apply_type(formal, metas, env) else {
+                return error ElabErr.UnresolvedMandatoryObligation;
+            }
+
             let param = clauses.input.hir.node(params[arg.index].*).unwrap();
             let value = if has(param.flags, 256u16) {
-                let empty = Vec<TypeRef>.new();
-                let collector = self.protocol_call(target_type, .variadic_collector, self.phase(), empty.as_slice())!;
-
-                -- Evaluate each spread once. Bind preceding arguments too so
-                -- flattening a later spread cannot reorder their effects.
-                var steps = Vec<ExprId>.new();
-                var values = Vec<ExprId>.new();
-                let spread = self.has_spread(n)!;
-                for j in 0usize..items.len() {
-                    let id = items[j].*;
-                    let item = self.node(id);
-                    if item.element matches .clause(.expand_argument) {
-                        let value = self.check(self.child(item, 0usize)!, null)!;
-                        let one = self.materialize(item, value)!.append(steps.ref);
-                        self.expand_sequence(item, one, values.ref)!;
-                        continue;
-                    }
-                    let value = self.check(id, null)!;
-                    if spread {
-                        values.push(self.materialize(item, value)!.append(steps.ref));
-                    } else {
-                        values.push(value);
-                    }
-                }
-                let product = self.argument_tuple(n, steps.as_slice(), values.as_slice())!;
-                self.collect_arguments(n, collector, product)!
+                self.collect_spread(n, target_type, items.as_slice())!
             } else {
                 let d = target_decl.ok_or(ElabErr.InvalidCall)!;
                 self.implicit_argument(n, target_type, param.name.ok_or(ElabErr.InvalidCall)!, d)!
             }
+
             args[i].value.* = value;
         }
-        let applied? = self.apply_type(result, metas, env) else { return error ElabErr.UnresolvedMandatoryObligation; }
+        let applied? = self.apply_type(result, metas, env) else {
+            return error ElabErr.UnresolvedMandatoryObligation;
+        }
+
         let out = self.reduce_type_call(applied)!;
         if target_decl.is_some() and invoke.witness.is_none() {
             let decl = target_decl.unwrap();
+
             if clauses.input.owner(decl) is item? do {
                 if item.modifiers.is_quote {
                     return self.instantiate_quote(n, decl, params, args.as_slice(), out);
                 }
             }
         }
+
         var selected = invoke;
         if invoke.witness.is_none() and (not metas.is_empty() or clauses.env != RuntimeEnvId.EMPTY) {
             let decl = target_decl.ok_or(ElabErr.InvalidCall)!;
-            var words = Vec<BodyOperand>.new();
-            words.push(.word(metas.len().as(u32)));
-            words.push(.env(clauses.env));
-            for i in 0usize..metas.len() {
-                let actual = self.unit.*.inf.freeze_to_type_ref(fc.pool, metas[i].*, self.unit.*.body.body.locals_slice().len().as(u32))! {
-                    _ => return error ElabErr.UnresolvedMandatoryObligation,
-                }
-                words.push(.ty(actual));
-            }
-            selected.callee = self.packet(n, RawOp.FUNCTION_INSTANCE, .decl(decl), words.as_slice(), self.value_type(callee))!;
+            selected.callee = self.instance_callee(n, callee, decl, metas, clauses.env)!;
         }
-        let call = self.emit_call(n, selected, args.as_slice(), clauses.values.as_slice(), out, clauses.env)!;
+
+        let call =
+            self.emit_call(n, selected, args.as_slice(), clauses.values.as_slice(), out, clauses.env)!;
         if self.phase() == .runtime_phase and target_decl.is_some() {
             let decl = target_decl.unwrap();
+
             if clauses.input.owner(decl) is owner? do {
                 if owner.modifiers.is_comptime {
                     return self.fold_call(n, call, mark);
@@ -768,7 +987,9 @@ test witness_arguments_keep_interface_names_defaults_and_source_order {
     let body =
         expr_tests
             .program(
-                "struct Item {} trait Sum { fn sum(self, x:u32, y:u32 = 7u32, z:u32 = 9u32) -> u32; } impl Sum for Item { fn sum(self, a:u32, b:u32, c:u32) -> u32 { a + b + c } } fn run(i:Item) -> u32 { i.sum(.z=5u32, .x=3u32) }",
+                "struct Item {} trait Sum { fn sum(self, x:u32, y:u32 = 7u32, z:u32 = 9u32) -> u32; } "
+                "impl Sum for Item { fn sum(self, a:u32, b:u32, c:u32) -> u32 { a + b + c } } fn "
+                "run(i:Item) -> u32 { i.sum(.z=5u32, .x=3u32) }",
                 code.ref,
             )
             .unwrap();
@@ -787,7 +1008,9 @@ test witness_arguments_retain_quote_delivery_and_reference_flags {
     let body =
         expr_tests
             .program(
-                "struct Item {} trait Read { fn read(self) -> u32 where quote .p: lift *u32 = default; } impl Read for Item { fn read(self) -> u32 where quote .p: lift *u32 = default { 1u32 } } fn run(i:Item,n:u32) -> u32 { i.read<.p=n.ref>() }",
+                "struct Item {} trait Read { fn read(self) -> u32 where quote .p: lift *u32 = "
+                "default; } impl Read for Item { fn read(self) -> u32 where quote .p: lift *u32 = "
+                "default { 1u32 } } fn run(i:Item,n:u32) -> u32 { i.read<.p=n.ref>() }",
                 code.ref,
             )
             .unwrap();
@@ -799,7 +1022,9 @@ test witness_arguments_retain_quote_delivery_and_reference_flags {
     let ref_body =
         expr_tests
             .program(
-                "struct Item {} pure comptime trait Scale { comptime fn scale(self, v:u32) -> u32; } comptime impl Scale for Item { comptime fn scale(self, v:u32) -> u32 { v } } comptime fn run(i:Item) -> u32 { i.scale(3u32) }",
+                "struct Item {} pure comptime trait Scale { comptime fn scale(self, v:u32) -> u32; } "
+                "comptime impl Scale for Item { comptime fn scale(self, v:u32) -> u32 { v } } "
+                "comptime fn run(i:Item) -> u32 { i.scale(3u32) }",
                 code.ref,
             )
             .unwrap();
@@ -810,11 +1035,18 @@ test witness_arguments_retain_quote_delivery_and_reference_flags {
 
 test positional_type_arguments_bind_the_signature_in_declaration_order {
     var code = 0u16;
-    let simple = "pure comptime fn absent(index:usize, comptime T:Type) -> ?T { null } comptime fn select() -> ?bool { absent(0usize,bool) }";
-    let wrapped = "comptime fn wrap(comptime T:Type, value:T) -> ?T { value } comptime fn take() -> ?u16 { wrap(u16, 9u16) }";
+    let simple =
+        "pure comptime fn absent(index:usize, comptime T:Type) -> ?T { null } comptime fn select() -> "
+        "?bool { absent(0usize,bool) }";
+    let wrapped =
+        "comptime fn wrap(comptime T:Type, value:T) -> ?T { value } comptime fn take() -> ?u16 { "
+        "wrap(u16, 9u16) }";
     let method =
-        "struct Data {} impl Data { pure comptime fn absent(self, index:usize, comptime T:Type) -> ?T { null } } comptime fn select(d:Data) -> ?bool { d.absent(0usize,bool) }";
-    let unrelated = "comptime fn wrap(comptime T:Type, value:T) -> ?T { value } comptime fn take() -> ?u16 { wrap(bool, 9u16) }";
+        "struct Data {} impl Data { pure comptime fn absent(self, index:usize, comptime T:Type) -> ?T "
+        "{ null } } comptime fn select(d:Data) -> ?bool { d.absent(0usize,bool) }";
+    let unrelated =
+        "comptime fn wrap(comptime T:Type, value:T) -> ?T { value } comptime fn take() -> ?u16 { "
+        "wrap(bool, 9u16) }";
     let _ = expr_tests.program(simple, code.ref)! {
         _ => std.panic.panic("missing type at position 1, {}", code),
     }
@@ -829,13 +1061,18 @@ test positional_type_arguments_bind_the_signature_in_declaration_order {
 
 test parentheses_preserve_field_invocation_over_a_same_named_method {
     var code = 0u16;
-    let field = "struct Ops { step: fn(u32) -> u32, } impl Ops { fn step(self, n:bool) -> bool { n } } fn invoke(o:Ops) -> u32 { (o.step)(7u32) }";
-    let method = "struct Ops { step: fn(u32) -> u32, } impl Ops { fn step(self, n:bool) -> bool { n } } fn invoke(o:Ops) -> bool { o.step(true) }";
+    let field =
+        "struct Ops { step: fn(u32) -> u32, } impl Ops { fn step(self, n:bool) -> bool { n } } fn "
+        "invoke(o:Ops) -> u32 { (o.step)(7u32) }";
+    let method =
+        "struct Ops { step: fn(u32) -> u32, } impl Ops { fn step(self, n:bool) -> bool { n } } fn "
+        "invoke(o:Ops) -> bool { o.step(true) }";
     let f = expr_tests.program(field, code.ref).unwrap();
     std.panic.assert(expr_tests.contains(f.ref, RawOp.FIELD));
     let m = expr_tests.program(method, code.ref).unwrap();
     std.panic.assert(not expr_tests.contains(m.ref, RawOp.FIELD));
-    let staged = "struct Ops { step: comptime fn(u32) -> u32, } comptime fn invoke(o:Ops) -> u32 { (o.step)(7u32) }";
+    let staged =
+        "struct Ops { step: comptime fn(u32) -> u32, } comptime fn invoke(o:Ops) -> u32 { (o.step)(7u32) }";
     let ct = expr_tests.program(staged, code.ref).unwrap();
     std.panic.assert(expr_tests.contains(ct.ref, RawOp.FIELD));
 }
@@ -844,7 +1081,9 @@ test dependent_function_values_consume_their_own_binder {
     var code = 0u16;
     let indirect = "comptime fn invoke(f:comptime fn(comptime X:Type, X) -> ?X) -> ?u32 { f(u32, 9u32) }";
     let via_const =
-        "pub const lookup: comptime fn(comptime X: Type, Object, Integer) -> ?X = .object_value'builtin; comptime fn run(value:Object, key:Integer, comptime T:Type) -> ?T { lookup(T, value, key) }";
+        "pub const lookup: comptime fn(comptime X: Type, Object, Integer) -> ?X = "
+        ".object_value'builtin; comptime fn run(value:Object, key:Integer, comptime T:Type) -> ?T { "
+        "lookup(T, value, key) }";
     let bad = "comptime fn invoke(f:comptime fn(comptime X:Type, X) -> ?X) -> ?u32 { f(bool, 9u32) }";
     let _ = expr_tests.program(indirect, code.ref)! {
         _ => std.panic.panic("unbound indirect call {}", code),
@@ -860,9 +1099,12 @@ test nullary_members_keep_the_callers_rigid_type_arguments {
     let source = "trait Make { fn make() -> Self; } fn run() -> T where T :- Make { T.as(Make).make() }";
     let body = expr_tests.program(source, code.ref).unwrap();
     std.panic.assert_eq(body.witnesses_slice().len(), 1usize);
-    let mismatch = "trait Make { fn make() -> Self; } fn run() -> U where T :- Make, U { T.as(Make).make() }";
+    let mismatch =
+        "trait Make { fn make() -> Self; } fn run() -> U where T :- Make, U { T.as(Make).make() }";
     std.panic.assert(expr_tests.program(mismatch, code.ref) matches error ElabErr.TypeMismatch);
-    let inherent = "struct Cell where T {} impl Cell<T> where T { fn new() -> Cell<T> { Cell<T> {} } } fn run() -> Cell<T> where T { Cell<T>.new() }";
+    let inherent =
+        "struct Cell where T {} impl Cell<T> where T { fn new() -> Cell<T> { Cell<T> {} } } fn run() "
+        "-> Cell<T> where T { Cell<T>.new() }";
     let made = expr_tests.program(inherent, code.ref).unwrap();
     std.panic.assert(expr_tests.contains(made.ref, RawOp.CALL_SIMPLE));
 }
@@ -870,15 +1112,21 @@ test nullary_members_keep_the_callers_rigid_type_arguments {
 test dependent_results_substitute_value_positions_and_keep_their_identity {
     var code = 0u16;
     let pass =
-        "pure comptime fn Family(S:Type, k:Symbol) -> Type { S } pure comptime fn read(v:S,k:Symbol) -> Family(S,k) where S; pure comptime fn relay(v:T, key:Symbol) -> Family(T,key) where T { read(v,key) }";
+        "pure comptime fn Family(S:Type, k:Symbol) -> Type { S } pure comptime fn read(v:S,k:Symbol) "
+        "-> Family(S,k) where S; pure comptime fn relay(v:T, key:Symbol) -> Family(T,key) where T { "
+        "read(v,key) }";
     let _ = expr_tests.program(pass, code.ref)! {
         err => std.panic.panic("could not forward the value binder {} {}", err'tag_name, code),
     }
     let fail =
-        "pure comptime fn Family(S:Type, k:Symbol) -> Type { S } pure comptime fn read(v:S,k:Symbol) -> Family(S,k) where S; pure comptime fn relay(v:T, key:Symbol, other:Symbol) -> Family(T,key) where T { read(v,other) }";
+        "pure comptime fn Family(S:Type, k:Symbol) -> Type { S } pure comptime fn read(v:S,k:Symbol) "
+        "-> Family(S,k) where S; pure comptime fn relay(v:T, key:Symbol, other:Symbol) -> "
+        "Family(T,key) where T { read(v,other) }";
     std.panic.assert(expr_tests.program(fail, code.ref).is_err());
     let local =
-        "pure comptime fn Family(S:Type, k:Symbol) -> Type { S } pure comptime fn read(v:S,k:Symbol) -> Family(S,k) where S; pure comptime fn relay(v:T) where T { const key:Symbol = .name; let x = read(v,key); }";
+        "pure comptime fn Family(S:Type, k:Symbol) -> Type { S } pure comptime fn read(v:S,k:Symbol) "
+        "-> Family(S,k) where S; pure comptime fn relay(v:T) where T { const key:Symbol = .name; let "
+        "x = read(v,key); }";
     let _ = expr_tests.program(local, code.ref)! {
         err => std.panic.panic("could not reify local binder {} {}", err'tag_name, code),
     }
@@ -887,27 +1135,35 @@ test dependent_results_substitute_value_positions_and_keep_their_identity {
 test closed_type_calls_reduce_after_inference_and_before_argument_checks {
     var code = 0u16;
     let specialized =
-        "pure comptime fn Family(S:Type,k:Symbol) -> Type { S } pure comptime fn read(v:S,k:Symbol) -> Family(S,k) where S; pure comptime fn relay(v:u32) -> u32 { read(v,.code) }";
+        "pure comptime fn Family(S:Type,k:Symbol) -> Type { S } pure comptime fn read(v:S,k:Symbol) "
+        "-> Family(S,k) where S; pure comptime fn relay(v:u32) -> u32 { read(v,.code) }";
     let body = expr_tests.program(specialized, code.ref)! {
         e => std.panic.panic("closed result {} {}", e'tag_name, code),
     }
     std.panic.assert_eq(body.ty_of(body.root.unwrap()).unwrap().core, TermId.TY_U32);
     let nested =
-        "pure comptime fn Family(S:Type,k:Symbol) -> Type { S } pure comptime fn lookup(v:S,k:Symbol) -> ?Family(S,k) where S; pure comptime fn relay(v:u32) -> ?u32 { lookup(v,.code) }";
+        "pure comptime fn Family(S:Type,k:Symbol) -> Type { S } pure comptime fn lookup(v:S,k:Symbol) "
+        "-> ?Family(S,k) where S; pure comptime fn relay(v:u32) -> ?u32 { lookup(v,.code) }";
     let _ = expr_tests.program(nested, code.ref)! {
         e => std.panic.panic("nested result {} {}", e'tag_name, code),
     }
     let field =
-        "struct Data {flag:bool, code:u32,} pure comptime fn Field(S:Type,k:Symbol) -> Type { .struct_field_type'builtin(S,k) } pure comptime fn read(v:S,k:Symbol) -> Field(S,k) where S { .field_value'builtin(v,k) } pure comptime fn get(v:Data) -> u32 { read(v,.code) }";
+        "struct Data {flag:bool, code:u32,} pure comptime fn Field(S:Type,k:Symbol) -> Type { "
+        ".struct_field_type'builtin(S,k) } pure comptime fn read(v:S,k:Symbol) -> Field(S,k) where S "
+        "{ .field_value'builtin(v,k) } pure comptime fn get(v:Data) -> u32 { read(v,.code) }";
     let _ = expr_tests.program(field, code.ref, .builtin_protocols = true)! {
         e => std.panic.panic("concrete field {} {}", e'tag_name, code),
     }
     let positional =
-        "pure comptime fn Family(S:Type,k:Symbol) -> Type { S } pure comptime fn accept(k:Symbol,v:Family(u32,k)) -> bool; pure comptime fn relay() -> bool { accept(.code, 19u32) }";
+        "pure comptime fn Family(S:Type,k:Symbol) -> Type { S } pure comptime fn "
+        "accept(k:Symbol,v:Family(u32,k)) -> bool; pure comptime fn relay() -> bool { accept(.code, "
+        "19u32) }";
     let _ = expr_tests.program(positional, code.ref)! {
         e => std.panic.panic("closed parameter {} {}", e'tag_name, code),
     }
     let invalid =
-        "pure comptime fn Family(S:Type,k:Symbol) -> Type { S } pure comptime fn accept(k:Symbol,v:Family(u32,k)) -> bool; pure comptime fn relay() -> bool { accept(.code, true) }";
+        "pure comptime fn Family(S:Type,k:Symbol) -> Type { S } pure comptime fn "
+        "accept(k:Symbol,v:Family(u32,k)) -> bool; pure comptime fn relay() -> bool { accept(.code, "
+        "true) }";
     std.panic.assert(expr_tests.program(invalid, code.ref).is_err());
 }

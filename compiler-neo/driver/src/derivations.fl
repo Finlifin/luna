@@ -47,7 +47,13 @@ fn same_head(a: *FileHir<>, x: HirNodeId, b: *FileHir<>, y: HirNodeId, depth: u3
     return false while u.name != v.name or u.token != v.token or u.children.len != v.children.len;
     return false while u.children.len == 0u32 and k != .lit;
     for i in 0usize..u.children.len_usize() {
-        return false while not same_head(a, a.child(x, i).unwrap(), b, b.child(y, i).unwrap(), depth + 1u32);
+        return false while not same_head(
+            a,
+            a.child(x, i).unwrap(),
+            b,
+            b.child(y, i).unwrap(),
+            depth + 1u32,
+        );
     }
     true
 }
@@ -88,7 +94,13 @@ fn problem(diags: *Vec<CompilerDiag<>>, file: *FileHir<>, node: HirNodeId, text:
     diags.push(CompilerDiag<>.new(DiagCode.new(5201u16), .error_sev, file.diag_span(node).unwrap(), text));
 }
 
-fn select(files: Slice<FileHir<>>, candidates: Slice<Strategy>, file: *FileHir<>, expr: HirNodeId, head: HirNodeId) -> ?Strategy {
+fn select(
+    files: Slice<FileHir<>>,
+    candidates: Slice<Strategy>,
+    file: *FileHir<>,
+    expr: HirNodeId,
+    head: HirNodeId,
+) -> ?Strategy {
     let key = interface_id(file, head)?;
     let explicit = expr != head;
     var chosen: ?DeclId = null;
@@ -130,41 +142,70 @@ fn expand(fc: *Fcu<>, files: Slice<FileHir<>>, diags: *Vec<CompilerDiag<>>) -> !
     var next = 0u32;
     for i in 0usize..files.len() {
         let file = files[i];
+
         for j in 0usize..file.owner_count() {
             let owner = file.owners_slice()[j].*;
             if owner.decl_id.raw_u32() >= next {
                 next = owner.decl_id.raw_u32() + 1u32;
             }
+
             continue while owner.item_tag != .deriver_def;
             let expressions = heads(file, owner);
             let head? = expressions.get(0usize) else { continue; }
             let key? = interface_id(file, head) else { continue; }
-            strategies.push(Strategy { file: i, owner: owner, trait_id: key, head: head, defaulted: marked(fc, files, file, owner) });
+            strategies
+                .push(
+                    Strategy {
+                        file: i,
+                        owner: owner,
+                        trait_id: key,
+                        head: head,
+                        defaulted: marked(fc, files, file, owner),
+                    },
+                );
         }
     }
+
     var additions = Vec<FileHir<>>.new();
     for i in 0usize..files.len() {
         let file = files[i];
+
         for j in 0usize..file.owner_count() {
             let owner = file.owners_slice()[j].*;
             continue while owner.item_tag != .derive_def;
+
             var expressions = heads(file, owner);
             let subject = expressions.pop().ok_or(DriverErr.CompilationFailed)!;
             return error DriverErr.CompilationFailed while expressions.is_empty();
+
             for k in 0usize..expressions.len() {
                 let expr = expressions.get(k).unwrap();
-                let head = if tag(file, expr) == .handler_use { file.child(expr, 0usize).unwrap() } else { expr }
+                let head = if tag(file, expr) == .handler_use {
+                    file.child(expr, 0usize).unwrap()
+                } else {
+                    expr
+                }
+
                 let selected? = select(files, strategies.as_slice(), file, expr, head) else {
                     problem(diags, file, expr, "expected one visible derivation strategy for this trait");
                     continue;
                 }
-                let request = Derivation { application: owner, trait_head: head, subject: subject, ordinal: k.as(u32), strategy: selected.owner }
+
+                let request = Derivation {
+                    application: owner,
+                    trait_head: head,
+                    subject: subject,
+                    ordinal: k.as(u32),
+                    strategy: selected.owner,
+                }
+
                 let generated = request.instantiate(file, files[selected.file], next)! {
                     _ => {
                         problem(diags, file, expr, "invalid derivation strategy template");
                         continue;
                     },
                 }
+
                 next += generated.owner_count().as(u32);
                 additions.push(generated);
             }

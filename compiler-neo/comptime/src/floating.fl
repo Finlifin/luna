@@ -66,11 +66,13 @@ impl:floating Vm {
         return error ComptimeErr.InvalidValue while kind(b) != k;
         if op == 87u8 {
             return ComptimeVal.from_bool(self.float_bits(a)! == self.float_bits(b)!) while k == 9u8;
+
             return ComptimeVal.from_bool(a.raw32() == b.raw32());
         }
         if op >= 81u8 {
             let x = self.promoted(k, a)!;
             let y = self.promoted(k, b)!;
+
             return ComptimeVal
                 .from_bool(
                     op match {
@@ -82,20 +84,27 @@ impl:floating Vm {
                     },
                 );
         }
+
         if op == 75u8 {
             return self.arena.float64((-self.promoted(k, a)!).to_bits()) while k == 9u8;
             let mask = if k == 6u8 { 0x80000000u32 } else { 0x8000u32 }
-            return ComptimeVal.from_narrow(k, if a.raw32() >= mask { a.raw32() - mask } else { a.raw32() + mask }).unwrap();
+
+            return ComptimeVal
+                .from_narrow(k, if a.raw32() >= mask { a.raw32() - mask } else { a.raw32() + mask })
+                .unwrap();
         }
+
         if op == 80u8 {
             let x = self.promoted(k, a)!;
             let y = self.promoted(k, b)!;
             let val = self.arena.float64((x % y).to_bits())!;
             return val while k == 9u8;
+
             let remainder = self.decoded(9u8, val)!;
             let narrow = remainder.convert(encoding(k))! {
                 _ => return error ComptimeErr.InvalidValue,
             }
+
             return self.store_float(k, narrow.ref);
         }
         let x = self.decoded(k, a)!;
@@ -107,6 +116,7 @@ impl:floating Vm {
             79u8 => .div,
             _ => return error ComptimeErr.InvalidBody,
         }
+
         let result = x.arithmetic(operation, y.ref)! {
             _ => return error ComptimeErr.InvalidValue,
         }
@@ -120,12 +130,14 @@ impl:floating Vm {
                 let converted = x.convert(encoding(k))! {
                     _ => return error ComptimeErr.InvalidValue,
                 }
+
                 return self.store_float(k, converted.ref);
             }
             let n = self.big(v)!;
             let num = APFloat<>.from_int(encoding(k), n.ref)! {
                 _ => return error ComptimeErr.InvalidValue,
             }
+
             return self.store_float(k, num.ref);
         }
         if kind(v) is k? do {
@@ -133,10 +145,12 @@ impl:floating Vm {
             let n = num.to_int()! {
                 _ => return error ComptimeErr.IntegerOverflow,
             }
+
             return self.store_number(n.ref, ty);
         }
         if self.arena.int_value(v).is_some() or wide.is_wide(v) {
             let n = self.big(v)!;
+
             return self.store_number(n.ref, ty);
         }
         v

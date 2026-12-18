@@ -46,7 +46,12 @@ where
     quote alloc: lift *A,
 {
     pub fn new(options: SessionOptions) -> Self {
-        Self { options: options, backend: LlvmBackend.new(), fs: Vfs<>.new(), state: resident.Session.new() }
+        Self {
+            options: options,
+            backend: LlvmBackend.new(),
+            fs: Vfs<>.new(),
+            state: resident.Session.new(),
+        }
     }
 
     pub fn check_stats(*self) -> resident.CheckStats = self.state.stats.*;
@@ -90,7 +95,11 @@ where
         }
     }
 
-    pub fn execute(*self, cmd: DriverCommand, input_path: str) -> !DecideAllocErr(alloc) !DriverErr DriverResponse<.A = A, .allocator = alloc> {
+    pub fn execute(
+        *self,
+        cmd: DriverCommand,
+        input_path: str,
+    ) -> !DecideAllocErr(alloc) !DriverErr DriverResponse<.A = A, .allocator = alloc> {
         cmd match {
             .check_cmd
             or .build_cmd(_)
@@ -100,8 +109,17 @@ where
             or .dump_cmd(.asm)
             or .dump_cmd(.iir)
             or .comptime_cmd =>
-                self.execute_semantic(cmd, SemanticRequest { path: input_path, entry: if cmd == .comptime_cmd { "main" } else { "" } }),
-            .eval_cmd(.comptime_eval) => self.execute_semantic(cmd, SemanticRequest { path: "", expression: input_path }),
+                self
+                    .execute_semantic(
+                        cmd,
+                        SemanticRequest {
+                            path: input_path,
+                            entry: if cmd == .comptime_cmd { "main" } else { "" },
+                        },
+                    ),
+            .eval_cmd(
+                .comptime_eval,
+            ) => self.execute_semantic(cmd, SemanticRequest { path: "", expression: input_path }),
             _ => self.execute_semantic(cmd, SemanticRequest { path: input_path }),
         }
     }
@@ -117,6 +135,7 @@ where
                 return deliver_domain_alloc<alloc>(DriverErr, self.try_response(problem));
             }
         }
+
         let response = cmd match {
             .pkg_op_cmd(kind) => pkg_ops.process(kind, req, self.options.*)!,
             .demangle_cmd
@@ -127,8 +146,19 @@ where
             or .expand_cmd
             or .rename_cmd => query.process(cmd, req, self.options.*, self.fs, .state = self.state)!,
 
-            .format_cmd or .dump_cmd(.ast) or .dump_cmd(.hir) => process_file(cmd, req.path, .stdout, .vfs = self.fs)!,
-            _ => semantic.process(cmd, req, self.options.*, .backend = self.backend, .vfs = self.fs, .state = self.state)!,
+            .format_cmd
+            or .dump_cmd(.ast)
+            or .dump_cmd(.hir) => process_file(cmd, req.path, .stdout, .vfs = self.fs)!,
+            _ =>
+                semantic
+                    .process(
+                        cmd,
+                        req,
+                        self.options.*,
+                        .backend = self.backend,
+                        .vfs = self.fs,
+                        .state = self.state,
+                    )!,
         }
         deliver_domain_alloc<alloc>(DriverErr, self.try_response(response))
     }
@@ -154,7 +184,10 @@ where
         self.try_response(response)
     }
 
-    fn try_response(*self, result: DriverResponse<>) -> ![AllocErr, DriverErr] DriverResponse<.A = A, .allocator = alloc> {
+    fn try_response(
+        *self,
+        result: DriverResponse<>,
+    ) -> ![AllocErr, DriverErr] DriverResponse<.A = A, .allocator = alloc> {
         var diags = Vec<CompilerDiag<>, .A = A, .allocator = alloc>.new();
         diags.try_append(result.ref.diagnostics)!;
         var artifacts = Vec<requests.ProjectionArtifact, .A = A, .allocator = alloc>.new();

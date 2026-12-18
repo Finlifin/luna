@@ -44,36 +44,45 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         let count = entry.children.len_usize();
         if args is call? do {
             return error ElabErr.InvalidCall while call.children.len_usize() != count + 1usize;
+
             var words = Vec<BodyOperand>.new();
             words.push(.word(index));
             words.push(.word(count.as(u32)));
+
             var values = Vec<?ExprId>.new();
             var steps = Vec<ExprId>.new();
             for i in 0usize..count {
                 values.push(null);
             }
+
             for i in 0usize..count {
                 var source = self.child(call, i + 1usize)!;
                 var at = i;
+
                 if entry.flags == 2u16 {
                     let field = self.node(source);
                     at = self.payload_index(id, entry, field.name.ok_or(ElabErr.InvalidCall)!)!;
                     source = self.child(field, 0usize)!;
                 }
+
                 return error ElabErr.InvalidCall while values.get(at).unwrap().is_some();
                 let kind = self.payload_field(t, id, entry, at)!;
                 var value = self.check(source, kind)!;
+
                 if entry.flags == 2u16 {
                     value = self.materialize(n, value)!.append(steps.ref);
                 }
+
                 values[at].* = value;
             }
             for i in 0usize..count {
                 words.push(.expr(values.get(i).unwrap().ok_or(ElabErr.InvalidCall)!));
             }
+
             let value = self.packet(n, RawOp.VARIANT, .decl(id), words.as_slice(), t)!;
             return self.finish_steps(n, steps.as_slice(), value);
         }
+
         return error ElabErr.InvalidCall while count != 0usize;
         self.emit(n, RawOp.VARIANT_UNIT, pack2(id.raw_u32(), index), t)
     }
@@ -91,9 +100,11 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             let name = member.name.ok_or(ElabErr.InvalidCall)!;
             let base = self.child(member, 0usize)!;
             let owner = self.type_at(base);
+
             if owner is core! do {
                 let t = ty(core);
                 let variant = self.variant(t, name);
+
                 if variant matches _! {
                     let args: ?HirNode = if applied { call } else { null }
                     self.constructor(n, t, name, args)!
@@ -106,11 +117,13 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         } else {
             self.check(source, null)!
         }
+
         let err = self.value_type(value);
         var required = want;
         if required.is_none() {
             required = self.returns.*;
         }
+
         let result? = required else { return error ElabErr.TypeMismatch; }
         return error ElabErr.TypeMismatch while not self.accepts_error(result, err.core);
         self.emit(n, RawOp.ERROR_CONVERT, pack_sub(1u8, value.raw_u32()), result)
@@ -132,7 +145,13 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         }
     }
 
-    fn catch_arm(*self, id: ?HirNodeId, row: TypeRef, target: ?TypeRef, words: *Vec<BodyOperand>) -> !ElabErr void {
+    fn catch_arm(
+        *self,
+        id: ?HirNodeId,
+        row: TypeRef,
+        target: ?TypeRef,
+        words: *Vec<BodyOperand>,
+    ) -> !ElabErr void {
         let at? = id else {
             words.push(.absent);
             words.push(.absent);
@@ -152,15 +171,18 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         let value = self.check(self.child(n, 0usize)!, null)!;
         let row = self.value_type(value);
         return error ElabErr.InvalidType while fc.pool.tag_of(row.core) != RawTermTag.ERROR_QUALIFIED;
+
         let out = self.operand_type(row).unwrap();
         let end = n.children.len_usize();
         var before: ?HirNodeId = null;
         var post: ?HirNodeId = null;
         var indices = Vec<HirNodeId>.new();
         var predicates = Vec<?DeclId>.new();
+
         for i in 1usize..end {
             let arm_id = self.child(n, i)!;
             let arm = self.node(arm_id);
+
             if arm.element matches .clause(.catch_arm) {
                 return error ElabErr.InvalidPattern while i != 1usize and i + 1usize != end;
                 if i + 1usize == end {
@@ -170,16 +192,20 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 }
                 continue;
             }
+
             let filter_decl = self.error_head(self.child(arm, 0usize)!)!;
             if filter_decl is d? do {
                 return error ElabErr.InvalidPattern while not self.accepts_error(row, self.signature(d)!);
             }
+
             indices.push(arm_id);
             predicates.push(filter_decl);
         }
+
         var packet = Vec<BodyOperand>.new();
         self.catch_arm(before, row, null, packet.ref)!;
         self.catch_arm(post, row, out, packet.ref)!;
+
         let count = fc.pool.extra_slice(row.core).len_usize();
         packet.push(.word((count - 2usize).as(u32)));
         for i in 2usize..count {
@@ -188,27 +214,38 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             let mark = self.unit.*.slots.len();
             var domains = Vec<VariantDomain>.new();
             var branches = Vec<MatchArm>.new();
+
             for j in 0usize..indices.len() {
                 let named = predicates.get(j).unwrap();
                 continue while named.is_some() and named != decl;
+
                 let arm = self.node(indices.get(j).unwrap());
                 let p = self.pattern(self.child(arm, 0usize)!, ty(error_type), domains.ref)!;
                 let body = self.check(self.child(arm, 1usize)!, out)!;
                 branches.push(MatchArm { pattern: p, body: body });
                 self.unit.*.slots.truncate(mark);
             }
+
             packet.push(.term(error_type));
             var total = false;
             if branches.is_empty() {
                 packet.push(.absent);
             } else {
-                let plan = self.unit.*.body.compile_match(ty(error_type), branches.as_slice(), .domains = domains.as_slice())! {
+                let plan = self
+                    .unit
+                    .*
+                    .body
+                    .compile_match(ty(error_type), branches.as_slice(), .domains = domains.as_slice())! {
                     _ => return error ElabErr.InvalidPattern,
                 }
+
                 total = self.unit.*.body.body.plan_of(plan).unwrap().is_exhaustive;
                 packet.push(.plan(plan));
             }
-            return error ElabErr.NotExhaustive while not total and post.is_none() and not self.accepts_error(self.returns.*, error_type);
+
+            return error ElabErr.NotExhaustive while not total
+                and post.is_none()
+                and not self.accepts_error(self.returns.*, error_type);
         }
         self.packet(n, RawOp.ERROR_ELIM, .expr(value), packet.as_slice(), out)
     }
@@ -219,7 +256,8 @@ test error_value_calls_an_associated_constructor_or_reads_a_field {
     let body =
         expr_tests
             .program(
-                "struct ParseErr { offset: usize, } impl ParseErr { fn new(n:usize) -> ParseErr { ParseErr { offset:n } } } fn run() -> !ParseErr u8 { error ParseErr.new(5usize) }",
+                "struct ParseErr { offset: usize, } impl ParseErr { fn new(n:usize) -> ParseErr { "
+                "ParseErr { offset:n } } } fn run() -> !ParseErr u8 { error ParseErr.new(5usize) }",
                 code.ref,
             )
             .unwrap();
@@ -227,11 +265,19 @@ test error_value_calls_an_associated_constructor_or_reads_a_field {
     std.panic.assert(expr_tests.contains(body.ref, RawOp.ERROR_CONVERT));
     let projection =
         expr_tests
-            .program("enum BadErr { Failed, } struct State { failure:BadErr, } fn run(state:State) -> !BadErr i32 { error state.failure }", code.ref)
+            .program(
+                "enum BadErr { Failed, } struct State { failure:BadErr, } fn run(state:State) -> "
+                "!BadErr i32 { error state.failure }",
+                code.ref,
+            )
             .unwrap();
     std.panic.assert(expr_tests.contains(projection.ref, RawOp.FIELD));
     let mismatch =
         expr_tests
-            .program("enum BadErr { Failed, } struct State { failure:bool, } fn run(state:State) -> !BadErr i32 { error state.failure }", code.ref);
+            .program(
+                "enum BadErr { Failed, } struct State { failure:bool, } fn run(state:State) -> "
+                "!BadErr i32 { error state.failure }",
+                code.ref,
+            );
     std.panic.assert(mismatch matches error _);
 }

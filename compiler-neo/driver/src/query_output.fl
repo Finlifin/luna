@@ -14,12 +14,20 @@ fn text(map: *SourceMap<>, span: DiagSpan) -> &map.buffer() str {
     map.slice_bytes(span.file, span.start.as(usize), (span.start + span.len).as(usize)).unwrap_or("")
 }
 
-fn show(map: *SourceMap<>, strings: *StringPool<>, row: Hit, detail: str, format: OutputFormat, out: *String<>) -> !DriverErr void {
+fn show(
+    map: *SourceMap<>,
+    strings: *StringPool<>,
+    row: Hit,
+    detail: str,
+    format: OutputFormat,
+    out: *String<>,
+) -> !DriverErr void {
     let span = row.span;
     let file = span.file;
     let path = String<>.from_str(map.name(file).ok_or(DriverErr.InvalidRequest)!);
     let (line, column) = coordinate(map, file, span.start.as(usize))!;
     let (end_line, end_column) = coordinate(map, file, (span.start + span.len).as(usize))!;
+
     if format matches .json or .jsonl {
         out.push_str("{\"file\":");
         json_quote(out, path.as_str());
@@ -28,18 +36,37 @@ fn show(map: *SourceMap<>, strings: *StringPool<>, row: Hit, detail: str, format
         out.push_str(",\"name\":");
         json_quote(out, strings.get(row.spelling).unwrap_or(""));
         out.push_str(",\"kind\":");
+
         let kind = if row.kind is id? do { strings.get(id).unwrap() } else { "expression" }
         json_quote(out, kind);
         out.push_str(",\"detail\":");
         json_quote(out, detail);
-        std.fmt.format_into(out, ",\"start\":{},\"len\":{},\"end\":{}", span.start, span.len, span.start + span.len);
-        std.fmt.format_into(out, ",\"line\":{},\"character\":{},\"endLine\":{},\"endCharacter\":{}", line, column, end_line, end_column);
+        std
+            .fmt
+            .format_into(
+                out,
+                ",\"start\":{},\"len\":{},\"end\":{}",
+                span.start,
+                span.len,
+                span.start + span.len,
+            );
+        std
+            .fmt
+            .format_into(
+                out,
+                ",\"line\":{},\"character\":{},\"endLine\":{},\"endCharacter\":{}",
+                line,
+                column,
+                end_line,
+                end_column,
+            );
         std.fmt.format_into(out, ",\"definition\":{},\"generated\":{}", row.definition, row.generated);
         out.push_str("}");
     } else {
         let kind = if row.kind is id? do { strings.get(id).unwrap() } else { "expression" }
         let name = strings.get(row.spelling).unwrap_or("");
         std.fmt.format_into(out, "{}:{}:{} {} {}", path, line + 1usize, column + 1usize, kind, name);
+
         if format == .text and not detail.is_empty() {
             std.fmt.format_into(out, "  {}", detail);
         }

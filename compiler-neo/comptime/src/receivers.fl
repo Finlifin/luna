@@ -45,14 +45,17 @@ impl:receivers Vm {
         let root = f.base + i.x.as(usize);
         if path.is_empty() {
             return error ComptimeErr.InvalidBody while i.y != 0u32 and i.y != FIXED_BINDING;
+
             return self.slots.borrow(root, .fixed = i.y == FIXED_BINDING);
         }
         return error ComptimeErr.InvalidBody while path.len() % 2usize != 0usize or i.y > 1u32;
-        return error ComptimeErr.RefPathDepthExceeded while path.len() / 2usize > self.budget.max_ref_path_depth.*.as(usize);
+        return error ComptimeErr.RefPathDepthExceeded while path.len() / 2usize
+            > self.budget.max_ref_path_depth.*.as(usize);
         let captured = i.y == 1u32;
         var value = if captured { f.closure } else { self.slots.read(root)! }
         var parent = ComptimeVal.UNINIT;
         var index = 0usize;
+
         for j in 0usize..path.len() / 2usize {
             let obj = self.object(value)!;
             if obj != value {
@@ -63,12 +66,16 @@ impl:receivers Vm {
                     self.arena.replace(parent, index, obj)!;
                 }
             }
+
             parent = obj;
             index = self.field_index(f, obj, path[j * 2usize].*, path[j * 2usize + 1usize].*)!;
             for k in 0usize..self.projected.len() {
                 let other = self.projected.get(k).unwrap();
-                return error ComptimeErr.BorrowConflict while other.active and other.parent == obj and other.index == index;
+                return error ComptimeErr.BorrowConflict while other.active
+                    and other.parent == obj
+                    and other.index == index;
             }
+
             value = self.arena.field(obj, index)!;
         }
         let cooked = self.unpack(value, i.ty)!;
