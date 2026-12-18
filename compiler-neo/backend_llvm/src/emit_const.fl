@@ -4,14 +4,15 @@
     width. Aggregate constants share the runtime constructors' offsets.
 -}
 use backend.LlvmBackendErr;
-use emit_fn.{Value, Writer}
+use emit_fn.Writer;
+use ir_helpers.{Operand}
 use luna_base.SymId;
 use luna_pool.{RawTermTag, TermId}
 use std.prelude.*;
 use types.LlvmTypeKind;
 
 impl:constants Writer {
-    fn limbs(*self, t: TermId, k: LlvmTypeKind) -> !LlvmBackendErr Value {
+    fn limbs(*self, t: TermId, k: LlvmTypeKind) -> !LlvmBackendErr Operand {
         let p = self.module.*.pool.*;
         let head = p.extra_word(t, 0usize).ok_or(LlvmBackendErr.VerificationFailed)!;
         let n = p.extra_slice(t).len_usize() - 1usize;
@@ -34,7 +35,7 @@ impl:constants Writer {
         result
     }
 
-    fn frozen(*self, t: TermId, core: TermId, depth: u32) -> !LlvmBackendErr Value {
+    fn frozen(*self, t: TermId, core: TermId, depth: u32) -> !LlvmBackendErr Operand {
         let m = self.module.*;
         let p = m.pool.*;
         return error LlvmBackendErr.VerificationFailed while not p.contains(t) or depth > 512u32;
@@ -43,7 +44,7 @@ impl:constants Writer {
         let data = p.data_of(t);
         tag.raw match {
             42u8 => self.global_ptr(luna_base.GlobalRuntimeId.new(data).ok_or(LlvmBackendErr.VerificationFailed)!)!,
-            45u8 => Value.EMPTY,
+            45u8 => null,
             46u8 or 47u8 => self.number(k, data.as(u64)),
             48u8..=50u8 => self.number(k, data.as(u64)),
             51u8 => {

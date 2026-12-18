@@ -1,0 +1,153 @@
+{-
+    Values live in one function. Only retention allocates an index. Unit
+    expressions and terminated paths have no operand. Pointer alignment is
+    a lower bound on the address, never inferred from a cast's destination.
+-}
+use emit_fn.Writer;
+use std.prelude.*;
+use types.LlvmTypeKind;
+
+struct ValIdx {
+    index: usize,
+}
+
+derive Clone, Copy, Eq for ValIdx;
+
+struct ValRef {
+    ty: LlvmTypeKind,
+    id: ValIdx,
+    alignment: u32 = 1u32,
+}
+
+derive Clone, Copy for ValRef;
+
+typealias Operand = ?ValRef;
+
+struct PtrRef {
+    id: ValIdx,
+    alignment: u32,
+}
+
+derive Clone, Copy for PtrRef;
+
+impl PtrRef {
+    fn value(self) -> ValRef = ValRef { ty: .pointer, id: self.id, alignment: self.alignment }
+}
+
+struct SlotRef {
+    ptr: PtrRef,
+    ty: LlvmTypeKind,
+}
+
+derive Clone, Copy for SlotRef;
+
+fn kind_of(v: Operand) -> LlvmTypeKind = if v is val? do { val.ty } else { .unit_type }
+
+fn addr_of(v: Operand) -> PtrRef {
+    let val = v.unwrap();
+    std.panic.assert(val.ty == .pointer);
+    PtrRef { id: val.id, alignment: val.alignment }
+}
+
+fn retype(v: Operand, ty: LlvmTypeKind) -> ValRef {
+    let src = v.unwrap();
+    ValRef { ty: ty, id: src.id }
+}
+
+struct IrEmit {
+    values: Vec<llvm_kit.Value>,
+}
+
+impl IrEmit {
+    fn new() -> Self = Self { values: Vec<llvm_kit.Value>.new() }
+
+    fn retain(*self, ty: LlvmTypeKind, value: llvm_kit.Value, alignment: u32) -> ValRef {
+        std.panic.assert(ty != .unit_type);
+        let id = ValIdx { index: self.values.len() }
+        self.values.push(value);
+        ValRef { ty: ty, id: id, alignment: alignment }
+    }
+
+    fn resolve(*self, id: ValIdx) -> &self llvm_kit.Value = self.values.get(id.index).unwrap();
+}
+
+impl:ir Writer {
+    fn keep(*self, ty: LlvmTypeKind, v: llvm_kit.Value) -> Operand = self.ir.retain(ty, v, 1u32);
+
+    fn resolve_value(*self, value: Operand) -> &self llvm_kit.Value = self.ir.resolve(value.unwrap().id);
+
+    fn get(*self, p: PtrRef) -> &self llvm_kit.Value = self.ir.resolve(p.id);
+
+    fn storage(*self, ptr: PtrRef, ty: LlvmTypeKind) -> &self llvm_kit.StackSlot {
+        unsafe { self.builder.indirect(self.get(ptr), self.ty(ty)) }.unwrap()
+    }
+
+    fn alloc_slot(*self, ty: LlvmTypeKind) -> SlotRef {
+        let repr = if ty == .unit_type { LlvmTypeKind.integer(8u32) } else { ty }
+        let width = repr.width(self.module.*.bits());
+        var alignment = 1u32;
+        while alignment < 16u32 and alignment * 8u32 < width {
+            alignment *= 2u32;
+        }
+        let slot = self.f.*.aligned_slot(self.ty(repr), alignment).unwrap();
+        let address = self.ir.retain(.pointer, slot.address(), alignment);
+        SlotRef { ptr: addr_of(address), ty: ty }
+    }
+
+    fn result_slot(*self, ty: LlvmTypeKind) -> PtrRef = self.alloc_slot(ty).ptr;
+
+    fn load_slot(*self, slot: SlotRef) -> Operand {
+        return null while self.terminated.* or slot.ty == .unit_type;
+        let access = llvm_kit.Access { alignment: slot.ptr.alignment }
+        let data = self.builder.load_with(self.storage(slot.ptr, slot.ty), access).unwrap();
+        self.keep(slot.ty, data)
+    }
+
+    fn store_slot(*self, slot: SlotRef, value: Operand) {
+        return while self.terminated.* or slot.ty == .unit_type;
+        std.panic.assert(kind_of(value) == slot.ty);
+        let access = llvm_kit.Access { alignment: slot.ptr.alignment }
+        self.builder.store_with(self.storage(slot.ptr, slot.ty), self.resolve_value(value), access).unwrap();
+    }
+
+    fn load(*self, ty: LlvmTypeKind, address: PtrRef) -> Operand {
+        self.load_slot(SlotRef { ptr: address, ty: ty })
+    }
+
+    fn store(*self, address: PtrRef, value: Operand) {
+        self.store_slot(SlotRef { ptr: address, ty: kind_of(value) }, value);
+    }
+}
+
+test typed_slots_keep_the_first_value_and_conservative_alignment {
+    let owner = backend.LlvmBackend.open().unwrap();
+    let api = owner.api().unwrap();
+    let context = llvm_kit.Context.new(api.ref);
+    let module = context.module("typed_slots").unwrap();
+    let cfg = tests.config(2u8, .native_object);
+    emit_slot_probe(context.ref, module.ref, cfg);
+    let image = session.compile(api.ref, module, cfg.ref).unwrap();
+    std.panic.assert_eq(tests.run(image.as_slice()), 42i32);
+}
+
+fn emit_slot_probe(context: *llvm_kit.Context, module: *llvm_kit.Module, cfg: luna_iir.CodegenConfig) {
+    var pool = luna_pool.SemanticPool<>.new();
+    let plan = tests.plan(pool.ref, cfg);
+    var world = luna_pool.PoolLayoutWorld<>.new(pool.ref);
+    do {
+        let group = plan.groups[0usize];
+        let program = emit.Program { ctx: context, ir: module, cgu: group, pool: pool.ref, cfg: cfg.ref, world: world.ref }
+        let f = program.declare("main", .integer(32u32), Slice<LlvmTypeKind>.empty(), .c).unwrap();
+        var w = Writer.new(group.units[0usize], program.ref, f);
+        let word = LlvmTypeKind.integer(32u32);
+        let data = w.alloc_slot(word);
+        std.panic.assert_eq(data.ptr.id.index, 0usize);
+        std.panic.assert_eq(data.ptr.alignment, 4u32);
+        std.panic.assert_eq(w.at_offset(data.ptr, 2u32).alignment, 2u32);
+        std.panic.assert_eq(w.at_offset(data.ptr, 3u32).alignment, 1u32);
+        std.panic.assert(w.load_slot(w.alloc_slot(.unit_type)).is_none());
+        w.store_slot(data, w.number(word, 42u64));
+        w.finish(w.load_slot(data));
+        std.panic.assert(w.load_slot(data).is_none());
+    }
+}

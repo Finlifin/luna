@@ -5,7 +5,8 @@
     or value. Invalid pairs trap before accessing the object.
 -}
 use backend.LlvmBackendErr;
-use emit_fn.{Value, Writer}
+use emit_fn.Writer;
+use ir_helpers.{Operand, addr_of, kind_of}
 use llvm_kit.{Access, Ordering, Rmw}
 use luna_iir.{Call, IntrinsicOperation}
 use std.prelude.*;
@@ -52,16 +53,23 @@ fn storage_kind(k: LlvmTypeKind) -> LlvmTypeKind {
 }
 
 impl:atomic_intrinsics Writer {
-    fn exchange_if_equal(*self, args: Slice<Value>, success: Ordering, failure: Ordering, weak: bool) -> !LlvmBackendErr Value {
+    fn exchange_if_equal(*self, args: Slice<Operand>, success: Ordering, failure: Ordering, weak: bool) -> !LlvmBackendErr Operand {
         let expected = args[1usize].*;
-        return error LlvmBackendErr.VerificationFailed while expected.ty != .pointer;
+        return error LlvmBackendErr.VerificationFailed while kind_of(expected) != .pointer;
         let next = args[2usize].*;
-        let k = storage_kind(next.ty);
+        let k = storage_kind(kind_of(next));
         let desired = self.cast(next, k, false, false)!;
-        let current = self.load(k, expected.id);
+        let current = self.load(k, addr_of(expected));
         let pair = self
             .builder
-            .cmpxchg(self.storage(args[0usize].id.*, k), self.get(current.id), self.get(desired.id), success, failure, .weak = weak)! {
+            .cmpxchg(
+                self.storage(addr_of(args[0usize].*), k),
+                self.resolve_value(current),
+                self.resolve_value(desired),
+                success,
+                failure,
+                .weak = weak,
+            )! {
             _ => return error LlvmBackendErr.VerificationFailed,
         }
         let observed = self.keep(k, self.builder.extract(pair, 0u32).unwrap());
@@ -70,7 +78,7 @@ impl:atomic_intrinsics Writer {
         let update = self.fresh();
         self.branch(ok, done, update);
         self.mark(update);
-        self.store(expected.id, observed);
+        self.store(addr_of(expected), observed);
         self.jump(done);
         self.mark(done);
         ok
@@ -80,19 +88,19 @@ impl:atomic_intrinsics Writer {
         *self,
         op: IntrinsicOperation,
         k: LlvmTypeKind,
-        args: Slice<Value>,
+        args: Slice<Operand>,
         success: Ordering,
         failure: Ordering,
         signed: bool,
-    ) -> !LlvmBackendErr Value {
+    ) -> !LlvmBackendErr Operand {
         if op == .atomic_fence or op == .atomic_compiler_fence {
             self.builder.fence(success, .single_thread = op == .atomic_compiler_fence)! {
                 _ => return error LlvmBackendErr.VerificationFailed,
             }
-            return Value.EMPTY;
+            return null;
         }
         let ptr = args[0usize].*;
-        return error LlvmBackendErr.VerificationFailed while ptr.ty != .pointer;
+        return error LlvmBackendErr.VerificationFailed while kind_of(ptr) != .pointer;
         if op == .atomic_cmpxchg or op == .atomic_cmpxchg_weak {
             return self.exchange_if_equal(args, success, failure, op == .atomic_cmpxchg_weak);
         }
@@ -100,32 +108,32 @@ impl:atomic_intrinsics Writer {
             let cell = storage_kind(k);
             let value = self
                 .builder
-                .load_with(self.storage(ptr.id, cell), Access { order: success, alignment: cell.width(self.module.*.bits()) / 8u32 })! {
+                .load_with(self.storage(addr_of(ptr), cell), Access { order: success, alignment: cell.width(self.module.*.bits()) / 8u32 })! {
                 _ => return error LlvmBackendErr.VerificationFailed,
             }
             return self.cast(self.keep(cell, value), k, false, false);
         }
         let input = args[1usize].*;
-        let cell = storage_kind(input.ty);
+        let cell = storage_kind(kind_of(input));
         let v = self.cast(input, cell, false, false)!;
-        let address = self.storage(ptr.id, cell);
+        let address = self.storage(addr_of(ptr), cell);
         if op == .atomic_store {
-            self.builder.store_with(address, self.get(v.id), Access { order: success, alignment: cell.width(self.module.*.bits()) / 8u32 })! {
+            self.builder.store_with(address, self.resolve_value(v), Access { order: success, alignment: cell.width(self.module.*.bits()) / 8u32 })! {
                 _ => return error LlvmBackendErr.VerificationFailed,
             }
-            return Value.EMPTY;
+            return null;
         }
-        let old = self.builder.atomic_rmw(rmw(op, signed)!, address, self.get(v.id), success)! {
+        let old = self.builder.atomic_rmw(rmw(op, signed)!, address, self.resolve_value(v), success)! {
             _ => return error LlvmBackendErr.VerificationFailed,
         }
         self.cast(self.keep(cell, old), k, false, false)
     }
 
-    fn atomic_operation(*self, op: IntrinsicOperation, k: LlvmTypeKind, c: Call, args: Slice<Value>) -> !LlvmBackendErr Value {
+    fn atomic_operation(*self, op: IntrinsicOperation, k: LlvmTypeKind, c: Call, args: Slice<Operand>) -> !LlvmBackendErr Operand {
         let cas = op == .atomic_cmpxchg or op == .atomic_cmpxchg_weak;
         let order = args[args.len() - cas.select(2usize, 1usize)].*;
         let fail = args[args.len() - 1usize].*;
-        return error LlvmBackendErr.VerificationFailed while order.ty != .integer(8u32) or fail.ty != order.ty;
+        return error LlvmBackendErr.VerificationFailed while kind_of(order) != .integer(8u32) or kind_of(fail) != kind_of(order);
         var signed = false;
         if op != .atomic_fence and op != .atomic_compiler_fence {
             let unit = self.unit.*;
@@ -156,9 +164,9 @@ impl:atomic_intrinsics Writer {
                 continue while not legal(op, i, j);
                 let take = self.fresh();
                 let skip = self.fresh();
-                let selected = self.cmp(.eq, order, self.number(order.ty, i.as(u64)));
+                let selected = self.cmp(.eq, order, self.number(kind_of(order), i.as(u64)));
                 let condition = if cas {
-                    let appropriate = self.cmp(.eq, fail, self.number(fail.ty, j.as(u64)));
+                    let appropriate = self.cmp(.eq, fail, self.number(kind_of(fail), j.as(u64)));
                     self.math(.bit_and, selected, appropriate)
                 } else {
                     selected
@@ -166,7 +174,7 @@ impl:atomic_intrinsics Writer {
                 self.branch(condition, take, skip);
                 self.mark(take);
                 let value = self.ordered_access(op, k, args, ordering(i), ordering(j), signed)!;
-                return error LlvmBackendErr.VerificationFailed while k != value.ty;
+                return error LlvmBackendErr.VerificationFailed while k != kind_of(value);
                 self.store(slot, value);
                 self.jump(done);
                 self.mark(skip);

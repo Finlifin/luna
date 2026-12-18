@@ -4,7 +4,8 @@
     type identity and copy only the corresponding active payload.
 -}
 use backend.LlvmBackendErr;
-use emit_fn.{Value, Writer}
+use emit_fn.Writer;
+use ir_helpers.{Operand, kind_of}
 use luna_base.ExtraSlice;
 use luna_body_ir.{PatId, RawPatOp}
 use luna_iir.{Catch, ErrorTransfer, IirInstId, Switch}
@@ -30,19 +31,19 @@ impl:errors Writer {
         }
     }
 
-    fn pack_error(*self, row: TermId, tag: u32, payload: Value) -> !LlvmBackendErr Value {
+    fn pack_error(*self, row: TermId, tag: u32, payload: Operand) -> !LlvmBackendErr Operand {
         let m = self.module.*;
         let k = m.kind(row)!;
         let offset = m.layout(row)!.align * 8u32;
         self.put(self.number(k, tag.as(u64)), payload, offset, false)
     }
 
-    fn unpack_error(*self, source: Value, row: TermId, payload: TermId) -> !LlvmBackendErr Value {
+    fn unpack_error(*self, source: Operand, row: TermId, payload: TermId) -> !LlvmBackendErr Operand {
         let m = self.module.*;
         self.take(source, m.layout(row)!.align * 8u32, m.kind(payload)!)
     }
 
-    fn error_wrap(*self, id: IirInstId, e: ErrorTransfer) -> !LlvmBackendErr Value {
+    fn error_wrap(*self, id: IirInstId, e: ErrorTransfer) -> !LlvmBackendErr Operand {
         let source = self.visit(e.source)!;
         let t = self.core(id)!;
         let ty = self.core(e.source)!;
@@ -50,7 +51,7 @@ impl:errors Writer {
             .error_new => self.pack_error(t, self.error_tag(t, ty)!, source)!,
             .error_check => {
                 let tag = self.take(source, 0u32, .integer(self.tag_width(ty)))!;
-                self.cmp(.ne, tag, self.number(tag.ty, 0u64))
+                self.cmp(.ne, tag, self.number(kind_of(tag), 0u64))
             },
             .error_payload => self.unpack_error(source, ty, t)!,
             .error_coerce => {
@@ -63,7 +64,7 @@ impl:errors Writer {
         }
     }
 
-    fn retag(*self, source: Value, row: TermId, to: TermId, success: bool) -> !LlvmBackendErr Value {
+    fn retag(*self, source: Operand, row: TermId, to: TermId, success: bool) -> !LlvmBackendErr Operand {
         let m = self.module.*;
         let k = m.kind(to)!;
         let choice = self.take(source, 0u32, .integer(self.tag_width(row)))!;
@@ -76,38 +77,38 @@ impl:errors Writer {
         for i in 2usize..m.pool.*.extra_slice(row).len_usize() {
             let payload = m.child(row, i)!;
             let rebuilt = self.pack_error(to, self.error_tag(to, payload)!, self.unpack_error(source, row, payload)!)!;
-            let yes = self.cmp(.eq, choice, self.number(choice.ty, (i - 1usize).as(u64)));
+            let yes = self.cmp(.eq, choice, self.number(kind_of(choice), (i - 1usize).as(u64)));
             result = self.choose(yes, rebuilt, result);
         }
         result
     }
 
-    fn bind_error(*self, id: u32, source: Value) -> !LlvmBackendErr void {
+    fn bind_error(*self, id: u32, source: Operand) -> !LlvmBackendErr void {
         let u = self.unit.*;
         let pat = PatId.new(id).ok_or(LlvmBackendErr.VerificationFailed)!;
         let op = u.pattern_op(pat).ok_or(LlvmBackendErr.VerificationFailed)!;
         return while op == RawPatOp.WILD;
         return error LlvmBackendErr.UnsupportedIirOp while op != RawPatOp.BINDING;
         let data = u.pattern_data(pat).ok_or(LlvmBackendErr.VerificationFailed)!;
-        self.store(self.slot(data'bitvec[0..32].as(usize))!, source);
+        self.store_slot(self.slot(data'bitvec[0..32].as(usize))!, source);
     }
 
-    fn error_elim(*self, id: IirInstId, e: Catch) -> !LlvmBackendErr Value {
+    fn error_elim(*self, id: IirInstId, e: Catch) -> !LlvmBackendErr Operand {
         let u = self.unit.*;
         let source = self.visit(e.source)!;
         let row = self.core(e.source)!;
         let k = self.kind(id)!;
-        let slot = self.result_slot(k);
+        let slot = self.alloc_slot(k);
         let tag = self.take(source, 0u32, .integer(self.tag_width(row)))!;
         let end = self.fresh();
         let ok = self.fresh();
         let failed = self.fresh();
-        let check = self.cmp(.eq, tag, self.number(tag.ty, 0u64));
+        let check = self.cmp(.eq, tag, self.number(kind_of(tag), 0u64));
         self.branch(check, ok, failed);
         self.mark(ok);
         let success = self.unpack_error(source, row, self.core(e.success)!)!;
-        if slot != 0u32 {
-            self.store(slot, success);
+        if slot.ty != .unit_type {
+            self.store_slot(slot, success);
         }
         self.jump(end);
         self.mark(failed);
@@ -125,10 +126,10 @@ impl:errors Writer {
                 let prefix = self.visit(u.input(e.handlers, 0usize).ok_or(LlvmBackendErr.VerificationFailed)!)!;
                 if self.terminated.* {
                     self.mark(end);
-                    return self.load(k, slot);
+                    return self.load_slot(slot);
                 }
-                if slot != 0u32 and prefix.ty == k {
-                    self.store(slot, prefix);
+                if slot.ty != .unit_type and kind_of(prefix) == k {
+                    self.store_slot(slot, prefix);
                 }
             }
             let suffix = self.fresh();
@@ -141,7 +142,7 @@ impl:errors Writer {
                 let arm = self.fresh();
                 let next = self.fresh();
                 let index = self.error_tag(row, payload)!;
-                let matched = self.cmp(.eq, tag, self.number(tag.ty, index.as(u64)));
+                let matched = self.cmp(.eq, tag, self.number(kind_of(tag), index.as(u64)));
                 self.branch(matched, arm, next);
                 self.mark(arm);
                 let inner = self.unpack_error(source, row, payload)!;
@@ -179,8 +180,8 @@ impl:errors Writer {
                 return error LlvmBackendErr.VerificationFailed while e.handlers.is_empty();
                 let last = u.input(e.handlers, e.handlers.len() - 1usize).ok_or(LlvmBackendErr.VerificationFailed)!;
                 let v = self.visit(last)!;
-                if slot != 0u32 {
-                    self.store(slot, v);
+                if slot.ty != .unit_type {
+                    self.store_slot(slot, v);
                 }
                 self.jump(end);
             } else {
@@ -194,7 +195,7 @@ impl:errors Writer {
                         }
                         let send = self.fresh();
                         let next = self.fresh();
-                        self.branch(self.cmp(.eq, tag, self.number(tag.ty, (j - 1usize).as(u64))), send, next);
+                        self.branch(self.cmp(.eq, tag, self.number(kind_of(tag), (j - 1usize).as(u64))), send, next);
                         self.mark(send);
                         self.finish(self.pack_error(target, tag_index, self.unpack_error(source, row, payload)!)!);
                         self.mark(next);
@@ -206,7 +207,7 @@ impl:errors Writer {
             }
         }
         self.mark(end);
-        self.load(k, slot)
+        self.load_slot(slot)
     }
 }
 

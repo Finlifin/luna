@@ -1,12 +1,13 @@
 use backend.LlvmBackendErr;
-use emit_fn.{Value, Writer}
+use emit_fn.Writer;
+use ir_helpers.{Operand, addr_of, kind_of}
 use luna_iir.{Binary, IirInstId, IirInstView}
 use std.prelude.*;
 use types.LlvmTypeKind;
 
 impl:ops Writer {
-    fn number(*self, k: LlvmTypeKind, bits: u64) -> Value {
-        return Value.EMPTY while k == .unit_type;
+    fn number(*self, k: LlvmTypeKind, bits: u64) -> Operand {
+        return null while k == .unit_type;
         if k == .pointer or k.floating() {
             let raw = self.number(.integer(k.width(self.module.*.bits())), bits);
             return self.convert(if k == .pointer { .inttoptr } else { .bitcast }, raw, k);
@@ -14,7 +15,7 @@ impl:ops Writer {
         self.keep(k, self.f.*.constant_of(self.ty(k), bits).unwrap())
     }
 
-    fn signed_number(*self, k: LlvmTypeKind, x: i64) -> Value {
+    fn signed_number(*self, k: LlvmTypeKind, x: i64) -> Operand {
         let raw = x'bitvec.as(u64);
         if k.width(self.module.*.bits()) > 64u32 {
             return self.convert(.sext, self.number(.integer(64u32), raw), k);
@@ -22,31 +23,31 @@ impl:ops Writer {
         self.number(k, raw)
     }
 
-    fn checked(*self, op: llvm_kit.Intrinsic, a: Value, b: Value) -> !LlvmBackendErr Value {
-        let f = self.module.*.ir.*.intrinsic(op, self.ty(a.ty))! {
+    fn checked(*self, op: llvm_kit.Intrinsic, a: Operand, b: Operand) -> !LlvmBackendErr Operand {
+        let f = self.module.*.ir.*.intrinsic(op, self.ty(kind_of(a)))! {
             _ => return error LlvmBackendErr.UnsupportedIirOp,
         }
-        let args = [self.get(a.id), self.get(b.id)];
+        let args = [self.resolve_value(a), self.resolve_value(b)];
         let pair = self.builder.call(f, args.as_slice())! {
             _ => return error LlvmBackendErr.VerificationFailed,
         }
-        let result = self.keep(a.ty, self.builder.extract(pair, 0u32).unwrap());
+        let result = self.keep(kind_of(a), self.builder.extract(pair, 0u32).unwrap());
         let overflow = self.keep(.integer(1u32), self.builder.extract(pair, 1u32).unwrap());
-        self.emit_cond_trap(self.cmp(.eq, overflow, self.number(overflow.ty, 0u64)));
+        self.emit_cond_trap(self.cmp(.eq, overflow, self.number(kind_of(overflow), 0u64)));
         result
     }
 
-    fn address(*self, id: IirInstId) -> !LlvmBackendErr Value {
+    fn address(*self, id: IirInstId) -> !LlvmBackendErr Operand {
         let unit = self.unit.*;
         let view = IirInstView<.unit = unit> { id: id }
         view match {
-            .local(slot) => Value { ty: .pointer, id: self.slot(slot.index())! },
+            .local(slot) => emit_fn.pointer(self.slot(slot.index())!.ptr),
             .read_ptr(ptr) => self.visit(ptr)!,
             .field(p) or .anon_field(p) => {
                 let base = self.address(p.base)!;
                 let offset = self.field_offset(self.core(p.base)!, p.index.as(usize))!;
                 return error LlvmBackendErr.UnsupportedIirOp while offset % 8u32 != 0u32;
-                emit_fn.pointer(self.at_offset(base.id, offset / 8u32))
+                emit_fn.pointer(self.at_offset(addr_of(base), offset / 8u32))
             },
             .ptr_elem(b) => {
                 let core = self.core(b.left)!;
@@ -57,32 +58,32 @@ impl:ops Writer {
                     let .lit_u64(at) = index else { return error LlvmBackendErr.VerificationFailed; }
                     let offset = self.field_offset(core, at.as(usize))!;
                     return error LlvmBackendErr.UnsupportedIirOp while offset % 8u32 != 0u32;
-                    return emit_fn.pointer(self.at_offset(base.id, offset / 8u32));
+                    return emit_fn.pointer(self.at_offset(addr_of(base), offset / 8u32));
                 }
                 return error LlvmBackendErr.UnsupportedIirOp while desc.kind != .array;
-                emit_fn.pointer(self.element_address(core, base.id, b.right)!)
+                emit_fn.pointer(self.element_address(core, addr_of(base), b.right)!)
             },
             _ => {
                 let value = self.visit(id)!;
-                return error LlvmBackendErr.UnsupportedIirOp while value.ty == .unit_type;
-                let addr = emit_fn.pointer(self.result_slot(value.ty));
-                self.store(addr.id, value);
+                return error LlvmBackendErr.UnsupportedIirOp while kind_of(value) == .unit_type;
+                let addr = emit_fn.pointer(self.result_slot(kind_of(value)));
+                self.store(addr_of(addr), value);
                 addr
             },
         }
     }
 
-    fn negate(*self, id: IirInstId, float_op: bool) -> !LlvmBackendErr Value {
+    fn negate(*self, id: IirInstId, float_op: bool) -> !LlvmBackendErr Operand {
         let a = self.visit(id)!;
         if float_op {
-            return self.keep(a.ty, self.builder.fneg(self.get(a.id)).unwrap());
+            return self.keep(kind_of(a), self.builder.fneg(self.resolve_value(a)).unwrap());
         }
-        self.checked(if self.module.*.signed(self.core(id)!) { .ssub_overflow } else { .usub_overflow }, self.number(a.ty, 0u64), a)
+        self.checked(if self.module.*.signed(self.core(id)!) { .ssub_overflow } else { .usub_overflow }, self.number(kind_of(a), 0u64), a)
     }
 
-    fn cast(*self, v: Value, k: LlvmTypeKind, signed: bool, result_signed: bool) -> !LlvmBackendErr Value {
-        return v while v.ty == k;
-        let f = v.ty;
+    fn cast(*self, v: Operand, k: LlvmTypeKind, signed: bool, result_signed: bool) -> !LlvmBackendErr Operand {
+        return v while kind_of(v) == k;
+        let f = kind_of(v);
         let width = self.module.*.bits();
         let a = f.width(width);
         let b = k.width(width);
@@ -94,7 +95,7 @@ impl:ops Writer {
             f.floating() and k.floating() => if a < b { .fpext } else { .fptrunc },
             f.floating() => if result_signed { .fptosi } else { .fptoui },
             k.floating() => if signed { .sitofp } else { .uitofp },
-            a == b => return Value { id: v.id, ty: k },
+            a == b => return ir_helpers.retype(v, k),
             a > b => .trunc,
             signed => .sext,
             else => .zext,
@@ -102,12 +103,12 @@ impl:ops Writer {
         self.convert(op, v, k)
     }
 
-    fn binary(*self, id: IirInstId, b: Binary) -> !LlvmBackendErr Value {
+    fn binary(*self, id: IirInstId, b: Binary) -> !LlvmBackendErr Operand {
         let a = self.visit(b.left)!;
         let other = self.visit(b.right)!;
         let k = self.kind(id)!;
         let signed = self.module.*.signed(self.core(b.left)!);
-        let floating = a.ty.floating();
+        let floating = kind_of(a).floating();
         if not b.check_elided and b.code >= 64u32 and b.code <= 66u32 {
             let op: llvm_kit.Intrinsic = b.code match {
                 64u32 => if signed { .sadd_overflow } else { .uadd_overflow },
@@ -118,13 +119,13 @@ impl:ops Writer {
         }
         if b.code == 67u32 or b.code == 68u32 {
             if not b.check_elided {
-                self.emit_cond_trap(self.cmp(.ne, other, self.number(other.ty, 0u64)));
+                self.emit_cond_trap(self.cmp(.ne, other, self.number(kind_of(other), 0u64)));
             }
             if signed {
-                let width = a.ty.width(self.module.*.bits());
-                let min = self.math(.shl, self.number(a.ty, 1u64), self.number(a.ty, (width - 1u32).as(u64)));
+                let width = kind_of(a).width(self.module.*.bits());
+                let min = self.math(.shl, self.number(kind_of(a), 1u64), self.number(kind_of(a), (width - 1u32).as(u64)));
                 let safe_left = self.cmp(.ne, a, min);
-                let safe_right = self.cmp(.ne, other, self.signed_number(other.ty, -1i64));
+                let safe_right = self.cmp(.ne, other, self.signed_number(kind_of(other), -1i64));
                 self.emit_cond_trap(self.math(.bit_or, safe_left, safe_right));
             }
         }
@@ -144,8 +145,8 @@ impl:ops Writer {
         self.math(op, a, other)
     }
 
-    fn compare_values(*self, a: Value, b: Value, code: u32, signed: bool, core: luna_pool.TermId) -> !LlvmBackendErr Value {
-        if a.ty.floating() {
+    fn compare_values(*self, a: Operand, b: Operand, code: u32, signed: bool, core: luna_pool.TermId) -> !LlvmBackendErr Operand {
+        if kind_of(a).floating() {
             let pred: llvm_kit.RealPredicate = code match {
                 69u32 or 81u32 or 82u32 or 87u32 => .oeq,
                 70u32 => .une,
@@ -155,7 +156,7 @@ impl:ops Writer {
                 74u32 or 86u32 => .oge,
                 _ => return error LlvmBackendErr.UnsupportedIirOp,
             }
-            return self.keep(.integer(1u32), self.builder.compare_real(pred, self.get(a.id), self.get(b.id)).unwrap());
+            return self.keep(.integer(1u32), self.builder.compare_real(pred, self.resolve_value(a), self.resolve_value(b)).unwrap());
         }
         let pred: llvm_kit.IntPredicate = code match {
             69u32 or 81u32 or 82u32 or 87u32 => .eq,
@@ -173,8 +174,8 @@ impl:ops Writer {
             let x = self.take(a, width, len)!;
             let y = self.take(b, width, len)!;
             let same = self.cmp(.eq, x, y);
-            let slot = self.result_slot(same.ty);
-            self.store(slot, same);
+            let slot = self.alloc_slot(kind_of(same));
+            self.store_slot(slot, same);
             let compare_bytes = self.fresh();
             let done = self.fresh();
             let nonempty = self.cmp(.ne, x, self.number(len, 0u64));
@@ -182,11 +183,11 @@ impl:ops Writer {
             self.mark(compare_bytes);
             let args = [self.take(a, 0u32, .pointer)!, self.take(b, 0u32, .pointer)!, x];
             let order = self.simple(.integer(32u32), "memcmp", args.as_slice(), .c)!;
-            self.store(slot, self.cmp(.eq, order, self.number(order.ty, 0u64)));
+            self.store_slot(slot, self.cmp(.eq, order, self.number(kind_of(order), 0u64)));
             self.jump(done);
             self.mark(done);
-            let eq = self.load(same.ty, slot);
-            return if code == 70u32 { self.math(.bit_xor, eq, self.number(eq.ty, 1u64)) } else { eq }
+            let eq = self.load_slot(slot);
+            return if code == 70u32 { self.math(.bit_xor, eq, self.number(kind_of(eq), 1u64)) } else { eq }
         }
         self.cmp(pred, a, b)
     }

@@ -4,7 +4,8 @@
     by-value receiver is loaded in the per-method adapter.
 -}
 use backend.LlvmBackendErr;
-use emit_fn.{Value, Writer}
+use emit_fn.Writer;
+use ir_helpers.{Operand, addr_of, kind_of}
 use luna_base.DeclId;
 use luna_iir.{CodegenMethod, DynamicCall, DynamicCast, IirInstId}
 use luna_pool.{RawTermTag, TermId}
@@ -42,8 +43,8 @@ impl:dynamic Writer {
         let f = m.declare(adapter.as_str(), out, params.as_slice(), .fast, .local = true)!;
         var thunk = Writer.new(self.unit.*, m, f);
         let addr = thunk.param(.pointer, 0u32);
-        var args = Vec<Value>.new();
-        args.push(if by_value { thunk.load(ty, addr.id) } else { addr });
+        var args = Vec<Operand>.new();
+        args.push(if by_value { thunk.load(ty, addr_of(addr)) } else { addr });
         for i in 1usize..params.len() {
             args.push(thunk.param(params.get(i).unwrap(), i.as(u32)));
         }
@@ -52,7 +53,7 @@ impl:dynamic Writer {
         f
     }
 
-    fn vtable(*self, iface: DeclId, subject: TermId, selected: DeclId, erased: TermId) -> !LlvmBackendErr Value {
+    fn vtable(*self, iface: DeclId, subject: TermId, selected: DeclId, erased: TermId) -> !LlvmBackendErr Operand {
         let m = self.module.*;
         let info = m.cfg.*.info.*.ok_or(LlvmBackendErr.UnsupportedIirOp)!;
         var count = 0usize;
@@ -86,7 +87,7 @@ impl:dynamic Writer {
         self.keep(.pointer, self.f.*.global_address(global).unwrap())
     }
 
-    fn dyn_cast(*self, id: IirInstId, c: DynamicCast) -> !LlvmBackendErr Value {
+    fn dyn_cast(*self, id: IirInstId, c: DynamicCast) -> !LlvmBackendErr Operand {
         let u = self.unit.*;
         let m = self.module.*;
         return error LlvmBackendErr.UnsupportedIirOp while c.arguments.len() != 1usize or c.subject.has_runtime_env();
@@ -97,11 +98,11 @@ impl:dynamic Writer {
             -- Move the value into this cast's storage, never the source
             -- variable's address. A later assignment can reuse that variable.
             let value = self.visit(arg)!;
-            let address = self.result_slot(if value.ty == .unit_type { .integer(8u32) } else { value.ty });
+            let address = self.result_slot(if kind_of(value) == .unit_type { .integer(8u32) } else { kind_of(value) });
             self.store(address, value);
             emit_fn.pointer(address)
         }
-        return error LlvmBackendErr.VerificationFailed while data.ty != .pointer;
+        return error LlvmBackendErr.VerificationFailed while kind_of(data) != .pointer;
         let typed = self.core(id)!;
         let erased = if c.by_pointer { TermId.from_raw(m.pool.*.data_of(typed)).ok_or(LlvmBackendErr.VerificationFailed)! } else { typed }
         let table = self.vtable(c.iface, c.subject.core, c.selected, erased)!;
@@ -109,7 +110,7 @@ impl:dynamic Writer {
         self.put(value, table, m.bits(), false)
     }
 
-    fn dyn_call(*self, id: IirInstId, c: DynamicCall) -> !LlvmBackendErr Value {
+    fn dyn_call(*self, id: IirInstId, c: DynamicCall) -> !LlvmBackendErr Operand {
         let m = self.module.*;
         let u = self.unit.*;
         return error LlvmBackendErr.UnsupportedIirOp while not c.bindings.is_empty();
@@ -118,9 +119,9 @@ impl:dynamic Writer {
         let receiver = self.visit(u.input(c.arguments, 0usize).ok_or(LlvmBackendErr.VerificationFailed)!)!;
         let data = self.take(receiver, 0u32, .pointer)!;
         let table = self.take(receiver, m.bits(), .pointer)!;
-        let addr = self.at_offset(table.id, slot * (m.bits() / 8u32));
+        let addr = self.at_offset(addr_of(table), slot * (m.bits() / 8u32));
         let fnptr = self.load(.pointer, addr);
-        var args = Vec<Value>.new();
+        var args = Vec<Operand>.new();
         args.push(data);
         if c.by_value {
             self.consume_local(u.input(c.arguments, 0usize).unwrap());
@@ -129,7 +130,7 @@ impl:dynamic Writer {
         supplied.push(true);
         for i in 1usize..c.arguments.len() {
             supplied.push(false);
-            args.push(Value.EMPTY);
+            args.push(null);
         }
         for i in 1usize..c.arguments.len() {
             let flags = u.extra_slice()[c.flags.start_usize() + i - 1usize].*;
@@ -150,8 +151,8 @@ impl:dynamic Writer {
             args.set(target, value);
         }
         if m.pool.*.tag_of(self.core(id)!) == RawTermTag.EFFECT_QUALIFIED {
-            return error LlvmBackendErr.VerificationFailed while self.ctx.* == 0u32;
-            args.push(emit_fn.pointer(self.ctx.*));
+            return error LlvmBackendErr.VerificationFailed while self.ctx.*.is_none();
+            args.push(emit_fn.pointer(self.ctx.*.unwrap()));
         }
         self.call_ptr(self.kind(id)!, fnptr, args.as_slice(), .fast)
     }

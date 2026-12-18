@@ -1,4 +1,5 @@
 use backend.LlvmBackend;
+use ir_helpers.{addr_of}
 use std.prelude.*;
 use tests.{config, run}
 
@@ -138,10 +139,10 @@ fn forward_callback(program: *Program, ir: *IirUnit<>, name: str, acquire: bool)
     let f = program.declare(name, ret, args.as_slice(), .c).unwrap();
     var b = Writer.new(ir, program, f);
     let state = b.param(ptr, 0u32);
-    let code = b.load(ptr, b.at_offset(state.id, if acquire { 8u32 } else { 16u32 }));
-    let slot = b.at_offset(state.id, if acquire { 24u32 } else { 32u32 });
+    let code = b.load(ptr, b.at_offset(addr_of(state), if acquire { 8u32 } else { 16u32 }));
+    let slot = b.at_offset(addr_of(state), if acquire { 24u32 } else { 32u32 });
     b.store(slot, b.math(.add, b.load(word, slot), b.number(word, 1u64)));
-    let inputs = [b.load(ptr, state.id), b.param(args[1usize].*, 1u32), b.param(args[2usize].*, 2u32), b.param(ptr, 3u32)];
+    let inputs = [b.load(ptr, addr_of(state)), b.param(args[1usize].*, 1u32), b.param(args[2usize].*, 2u32), b.param(ptr, 3u32)];
     let result = b.call_ptr(ret, code, inputs.as_slice(), .c).unwrap();
     b.finish(result);
 }
@@ -215,12 +216,12 @@ fn compile_scope(program: Program, ir: *IirUnit<>) {
     let word = LlvmTypeKind.integer(64u32);
     w.store(w.at_offset(state, 24u32), w.number(word, 0u64));
     w.store(w.at_offset(state, 32u32), w.number(word, 0u64));
-    let local = w.result_slot(ptr);
-    w.store(local, pointer(state));
+    let local = w.alloc_slot(ptr);
+    w.store_slot(local, pointer(state));
     w.locals.push(local);
     w.ctx = w.root_context();
     let previous = w.effect_array(3usize);
-    let field = w.at_offset(w.ctx, 16u32);
+    let field = w.struct_field_ptr(w.context(w.ctx.unwrap()).pool().unwrap());
     w.store(field, pointer(previous));
     let result = w.visit(ir.root.*.unwrap()).unwrap();
     w.emit_cond_trap(w.cmp(.eq, w.load(ptr, field), pointer(previous)));

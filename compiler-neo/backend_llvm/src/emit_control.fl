@@ -1,6 +1,7 @@
 use backend.LlvmBackendErr;
 use cf_builder.BlockRef;
-use emit_fn.{Value, Writer}
+use emit_fn.Writer;
+use ir_helpers.{Operand, SlotRef, kind_of}
 use luna_body_ir.DecisionIdx;
 use luna_iir.{IirInstId, Switch}
 use std.prelude.*;
@@ -10,12 +11,12 @@ use types.LlvmTypeKind;
 -- entering the DAG so a projection can read a dominating earlier step.
 struct Subject {
     source: IirInstId,
-    slot: u32,
+    slot: SlotRef,
 }
 
 derive Clone, Copy for Subject;
 
-fn subject_slot(items: Slice<Subject>, source: IirInstId) -> ?u32 {
+fn subject_slot(items: Slice<Subject>, source: IirInstId) -> ?SlotRef {
     for i in 0usize..items.len() {
         return items[i].slot.* while items[i].source.* == source;
     }
@@ -23,22 +24,17 @@ fn subject_slot(items: Slice<Subject>, source: IirInstId) -> ?u32 {
 }
 
 impl:control Writer {
-    fn result_slot(*self, k: LlvmTypeKind) -> u32 {
-        return 0u32 while k == .unit_type;
-        self.keep(.pointer, self.f.*.aligned_slot(self.ty(k), 16u32).unwrap().address()).id
-    }
-
-    fn dispatch(*self, id: IirInstId, s: Switch) -> !LlvmBackendErr Value {
+    fn dispatch(*self, id: IirInstId, s: Switch) -> !LlvmBackendErr Operand {
         let input = self.visit(s.scrutinee)!;
         let k = self.kind(id)!;
-        let slot = self.result_slot(k);
+        let slot = self.alloc_slot(k);
         let end = self.fresh();
         self.decision_tree(s, input, self.core(s.scrutinee)!, slot, end, null)!;
         self.join(end);
-        self.load(k, slot)
+        self.load_slot(slot)
     }
 
-    fn decision_tree(*self, s: Switch, source: Value, ty: luna_pool.TermId, slot: u32, end: BlockRef, fail: ?BlockRef) -> !LlvmBackendErr void {
+    fn decision_tree(*self, s: Switch, source: Operand, ty: luna_pool.TermId, slot: SlotRef, end: BlockRef, fail: ?BlockRef) -> !LlvmBackendErr void {
         let unit = self.unit.*;
         let base = self.flow.next();
         var subjects = Vec<Subject>.new();
@@ -46,7 +42,7 @@ impl:control Writer {
             let d = unit.decision(s, DecisionIdx.new(i.as(usize)).unwrap()).ok_or(LlvmBackendErr.VerificationFailed)!;
             if d.action is .new_subject { value, next: _ } do {
                 if subject_slot(subjects.as_slice(), value).is_none() {
-                    let tmp = self.result_slot(self.kind(value)!);
+                    let tmp = self.alloc_slot(self.kind(value)!);
                     subjects.push(Subject { source: value, slot: tmp });
                 }
             }
@@ -66,8 +62,8 @@ impl:control Writer {
                     },
                 .leaf(target) => {
                     let v = self.visit(target)!;
-                    if slot != 0u32 {
-                        self.store(slot, v);
+                    if slot.ty != .unit_type {
+                        self.store_slot(slot, v);
                     }
                     self.jump(end);
                 },
@@ -77,7 +73,7 @@ impl:control Writer {
                     let pattern_kind = unit.pattern_op(pat).ok_or(LlvmBackendErr.VerificationFailed)!;
                     let value = when {
                         -- The low word identifies the literal family, the high word is its payload.
-                        pattern_kind == luna_body_ir.RawPatOp.LIT_INLINE => self.number(input.ty, literal'bitvec[32..64].as(u64)),
+                        pattern_kind == luna_body_ir.RawPatOp.LIT_INLINE => self.number(kind_of(input), literal'bitvec[32..64].as(u64)),
                         pattern_kind == luna_body_ir.RawPatOp.LIT_TERM => {
                             let t = luna_pool.TermId.from_raw(literal.as(u32)).ok_or(LlvmBackendErr.VerificationFailed)!;
                             self.frozen(t, core, 0u32)!
@@ -90,13 +86,13 @@ impl:control Writer {
                 .new_subject { value, next } => {
                     let destination = subject_slot(subjects.as_slice(), value).ok_or(LlvmBackendErr.VerificationFailed)!;
                     let v = self.visit(value)!;
-                    self.store(destination, v);
+                    self.store_slot(destination, v);
                     self.jump(base.offset(next.index()));
                 },
                 .bind { local_pattern, next } => {
                     let data = unit.pattern_data(local_pattern).ok_or(LlvmBackendErr.VerificationFailed)!;
                     let local = data'bitvec[0..32].as(u32).as(usize);
-                    self.store(self.slot(local)!, input);
+                    self.store_slot(self.slot(local)!, input);
                     self.set_live(local, true);
                     self.jump(base.offset(next.index()));
                 },
@@ -113,7 +109,7 @@ impl:control Writer {
                         } else {
                             edge.tag
                         }
-                        cases.push(self.f.*.constant_of(self.ty(tag.ty), label.as(u64)).unwrap());
+                        cases.push(self.f.*.constant_of(self.ty(kind_of(tag)), label.as(u64)).unwrap());
                         blocks.push(base.offset(edge.target.index()));
                     }
                     self.emit_switch_table(tag, miss, cases.as_slice(), blocks.as_slice())!;
@@ -126,7 +122,7 @@ impl:control Writer {
         }
     }
 
-    fn leave(*self, local: usize, result: ?IirInstId, again: bool) -> !LlvmBackendErr Value {
+    fn leave(*self, local: usize, result: ?IirInstId, again: bool) -> !LlvmBackendErr Operand {
         var i = self.loops.len();
         while i > 0usize {
             i -= 1usize;
@@ -135,13 +131,13 @@ impl:control Writer {
             if result is value? do {
                 let v = self.visit(value)!;
                 self.consume_local(value);
-                if target.slot != 0u32 {
-                    self.store(target.slot, v);
+                if target.slot.ty != .unit_type {
+                    self.store_slot(target.slot, v);
                 }
             }
             self.flush(target.depth, .handlers = target.handlers);
             self.jump(again.select(target.repeat, target.end));
-            return Value.EMPTY;
+            return null;
         }
         error LlvmBackendErr.VerificationFailed
     }

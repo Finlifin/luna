@@ -4,7 +4,8 @@
     boundary. A zero-sized read or write has already evaluated its inputs.
 -}
 use backend.LlvmBackendErr;
-use emit_fn.{Value, Writer}
+use emit_fn.Writer;
+use ir_helpers.{Operand, addr_of, kind_of}
 use llvm_kit.Access;
 use luna_iir.{IirInstId, IntrinsicOperation}
 use luna_pool.TermId;
@@ -12,19 +13,19 @@ use std.prelude.*;
 use types.LlvmTypeKind;
 
 impl:memory_intrinsics Writer {
-    fn memory_address(*self, value: Value) -> !LlvmBackendErr Value {
-        return value while value.ty == .pointer;
-        return error LlvmBackendErr.VerificationFailed while value.ty != .integer(self.module.*.bits());
+    fn memory_address(*self, value: Operand) -> !LlvmBackendErr Operand {
+        return value while kind_of(value) == .pointer;
+        return error LlvmBackendErr.VerificationFailed while kind_of(value) != .integer(self.module.*.bits());
         self.cast(value, .pointer, false, false)
     }
 
-    fn memory_operation(*self, id: IirInstId, op: IntrinsicOperation, args: Slice<Value>) -> !LlvmBackendErr Value {
+    fn memory_operation(*self, id: IirInstId, op: IntrinsicOperation, args: Slice<Operand>) -> !LlvmBackendErr Operand {
         let k = self.kind(id)!;
         let bits = self.module.*.bits();
         let word = LlvmTypeKind.integer(bits);
         let byte = LlvmTypeKind.integer(8u32);
         if op == .mem_zeroed or op == .mem_uninit {
-            return Value.EMPTY while k == .unit_type;
+            return null while k == .unit_type;
             let raw = if op == .mem_uninit { self.f.*.uninitialized_storage(self.ty(k)) } else { self.f.*.zero(self.ty(k)) }
             let value = raw! {
                 _ => return error LlvmBackendErr.VerificationFailed,
@@ -33,16 +34,18 @@ impl:memory_intrinsics Writer {
         }
         let first = args[0usize].*;
         if op == .mem_manually_drop_wrap or op == .mem_manually_drop_unwrap {
-            return error LlvmBackendErr.VerificationFailed while first.ty.width(bits) != k.width(bits);
+            return error LlvmBackendErr.VerificationFailed while kind_of(first).width(bits) != k.width(bits);
             return self.reinterpret(first, k);
         }
         if op == .mem_ptr_addr {
-            return error LlvmBackendErr.VerificationFailed while first.ty != .pointer or k != word;
+            return error LlvmBackendErr.VerificationFailed while kind_of(first) != .pointer or k != word;
             return self.cast(first, k, false, false);
         }
         if op == .mem_borrow_str {
             let len = args[2usize].*;
-            return error LlvmBackendErr.VerificationFailed while first.ty != .pointer or len.ty != word or self.core(id)! != TermId.TY_STR;
+            return error LlvmBackendErr.VerificationFailed while kind_of(first) != .pointer
+                or kind_of(len) != word
+                or self.core(id)! != TermId.TY_STR;
             let ptr = self.memory_address(args[1usize].*)!;
             let head = self.put(self.number(k, 0u64), ptr, 0u32, false)!;
             return self.put(head, len, bits, false);
@@ -54,16 +57,16 @@ impl:memory_intrinsics Writer {
         }
         if op == .mem_representation_byte {
             let index = args[1usize].*;
-            return error LlvmBackendErr.VerificationFailed while k != byte or index.ty != word or first.ty != .pointer;
-            return self.load(byte, self.gep(addr.id, index).id);
+            return error LlvmBackendErr.VerificationFailed while k != byte or kind_of(index) != word or kind_of(first) != .pointer;
+            return self.load(byte, addr_of(self.gep(addr_of(addr), index)));
         }
         if op == .mem_ptr_read or op == .mem_ptr_write {
-            return error LlvmBackendErr.VerificationFailed while first.ty != .pointer;
+            return error LlvmBackendErr.VerificationFailed while kind_of(first) != .pointer;
         }
         if op == .mem_raw_read or op == .mem_ptr_read or op == .mem_volatile_read or op == .mem_read_unaligned {
-            return Value.EMPTY while k == .unit_type;
+            return null while k == .unit_type;
             let access = Access { alignment: 1u32, is_volatile: op == .mem_volatile_read }
-            let v = self.builder.load_with(self.storage(addr.id, k), access)! {
+            let v = self.builder.load_with(self.storage(addr_of(addr), k), access)! {
                 _ => return error LlvmBackendErr.VerificationFailed,
             }
             return self.keep(k, v);
@@ -71,15 +74,15 @@ impl:memory_intrinsics Writer {
         let other = args[1usize].*;
         if op == .mem_raw_write or op == .mem_ptr_write or op == .mem_volatile_write or op == .mem_write_unaligned {
             return error LlvmBackendErr.VerificationFailed while k != .unit_type;
-            return Value.EMPTY while other.ty == .unit_type;
+            return null while kind_of(other) == .unit_type;
             let access = Access { alignment: 1u32, is_volatile: op == .mem_volatile_write }
-            self.builder.store_with(self.storage(addr.id, other.ty), self.get(other.id), access)! {
+            self.builder.store_with(self.storage(addr_of(addr), kind_of(other)), self.resolve_value(other), access)! {
                 _ => return error LlvmBackendErr.VerificationFailed,
             }
-            return Value.EMPTY;
+            return null;
         }
         let count = args[2usize].*;
-        return error LlvmBackendErr.VerificationFailed while count.ty != word;
+        return error LlvmBackendErr.VerificationFailed while kind_of(count) != word;
         if op == .mem_compare_bytes {
             return error LlvmBackendErr.VerificationFailed while k != .integer(32u32);
             let src = self.memory_address(other)!;
@@ -96,20 +99,20 @@ impl:memory_intrinsics Writer {
             return self.load(k, result);
         }
         return error LlvmBackendErr.VerificationFailed while k != .unit_type;
-        let dst = self.storage(addr.id, byte);
+        let dst = self.storage(addr_of(addr), byte);
         if op == .fill_memory {
-            return error LlvmBackendErr.VerificationFailed while other.ty != byte;
-            self.builder.fill_bytes(dst, self.get(other.id), self.get(count.id))! {
+            return error LlvmBackendErr.VerificationFailed while kind_of(other) != byte;
+            self.builder.fill_bytes(dst, self.resolve_value(other), self.resolve_value(count))! {
                 _ => return error LlvmBackendErr.VerificationFailed,
             }
         } else {
             return error LlvmBackendErr.UnsupportedIirOp while op != .copy_memory and op != .move_memory;
             let src = self.memory_address(other)!;
-            self.builder.copy_bytes(dst, self.storage(src.id, byte), self.get(count.id), .overlap = op == .move_memory)! {
+            self.builder.copy_bytes(dst, self.storage(addr_of(src), byte), self.resolve_value(count), .overlap = op == .move_memory)! {
                 _ => return error LlvmBackendErr.VerificationFailed,
             }
         }
-        Value.EMPTY
+        null
     }
 }
 

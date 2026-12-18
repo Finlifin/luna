@@ -1,4 +1,5 @@
 use backend.{AbiClass, CAbiParamPlan}
+use ir_helpers.{Operand, kind_of}
 use luna_base.TargetSpec;
 use luna_pool.TypeLayout;
 use std.prelude.*;
@@ -50,7 +51,7 @@ test aggregate_abi_and_register_boundaries {
 
 use backend.LlvmBackendErr;
 use emit.Program;
-use emit_fn.{Value, Writer}
+use emit_fn.Writer;
 use luna_iir.CallConv;
 use luna_pool.{RawTermTag, TermId}
 
@@ -242,24 +243,24 @@ impl:classify Program {
 }
 
 impl:abi_values Writer {
-    fn transfer(*self, v: Value, k: LlvmTypeKind) -> Value {
-        return v while v.ty == k or v.ty == .unit_type;
+    fn transfer(*self, v: Operand, k: LlvmTypeKind) -> Operand {
+        return v while kind_of(v) == k or kind_of(v) == .unit_type;
         let bits = self.module.*.bits();
-        let a = v.ty.width(bits);
+        let a = kind_of(v).width(bits);
         let b = k.width(bits);
-        if (v.ty matches .registers { bytes: _, mask: _, lane: _ }) or (k matches .registers { bytes: _, mask: _, lane: _ }) {
+        if (kind_of(v) matches .registers { bytes: _, mask: _, lane: _ }) or (k matches .registers { bytes: _, mask: _, lane: _ }) {
             let storage = LlvmTypeKind.aggregate(a.max(b));
             let slot = self.result_slot(storage);
             self.store(slot, self.number(storage, 0u64));
             self.store(slot, v);
             return self.load(k, slot);
         }
-        if v.ty == .pointer or k == .pointer {
+        if kind_of(v) == .pointer or k == .pointer {
             return self.convert(if k == .pointer { .inttoptr } else { .ptrtoint }, v, k);
         }
         if a == b {
-            return self.convert(.bitcast, v, k) while v.ty.floating() or k.floating();
-            return Value { ty: k, id: v.id }
+            return self.convert(.bitcast, v, k) while kind_of(v).floating() or k.floating();
+            return ir_helpers.retype(v, k);
         }
         self.convert(if a < b { .zext } else { .trunc }, v, k)
     }

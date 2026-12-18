@@ -1,23 +1,13 @@
 use backend.LlvmBackendErr;
 use emit.Program;
+use ir_helpers.{Operand, PtrRef, SlotRef, addr_of, kind_of}
 use luna_iir.{CallConv, IirInstId, IirInstView, IirUnit}
 use luna_pool.TermId;
 use std.prelude.*;
 use types.LlvmTypeKind;
 
-struct Value {
-    ty: LlvmTypeKind,
-    id: u32,
-}
-
-derive Clone, Copy for Value;
-
-impl Value {
-    const EMPTY: Self = Self { ty: .unit_type, id: 0u32 }
-}
-
 enum Installation {
-    handler { flags: u32, busy: Value },
+    handler { flags: PtrRef, busy: Operand },
     stack_pool,
 }
 
@@ -25,8 +15,8 @@ derive Clone, Copy for Installation;
 
 struct HandlerScope {
     depth: usize,
-    head: u32,
-    outer: Value,
+    head: PtrRef,
+    outer: Operand,
     installation: Installation,
 }
 
@@ -38,12 +28,12 @@ struct LoopTarget {
     local: usize,
     repeat: cf_builder.BlockRef,
     end: cf_builder.BlockRef,
-    slot: u32,
+    slot: SlotRef,
 }
 
 derive Clone, Copy for LoopTarget;
 
-fn pointer(id: u32) -> Value = Value { ty: .pointer, id: id }
+fn pointer(p: PtrRef) -> Operand = p.value();
 
 struct Writer {
     unit: *IirUnit<>,
@@ -51,16 +41,19 @@ struct Writer {
     f: llvm_kit.Function,
     builder: llvm_kit.Builder,
     rt: runtime_abi.RuntimeTypes,
-    values: Vec<llvm_kit.Value> = Vec<llvm_kit.Value>.new(),
+    ir: ir_helpers.IrEmit = ir_helpers.IrEmit.new(),
+
+    impl use @ir_helpers.ir;
+
     flow: cf_builder.BlockTable = cf_builder.BlockTable.new(),
 
     impl use @cf_builder.branches;
 
-    locals: Vec<u32> = Vec<u32>.new(),
+    locals: Vec<SlotRef> = Vec<SlotRef>.new(),
     handlers: Vec<HandlerScope> = Vec<HandlerScope>.new(),
     loops: Vec<LoopTarget> = Vec<LoopTarget>.new(),
-    ctx: u32 = 0u32,
-    cont: u32 = 0u32,
+    ctx: ?PtrRef = null,
+    cont: ?PtrRef = null,
 
     impl use @emit_debug.source_debug;
 
@@ -70,7 +63,7 @@ struct Writer {
     depth: u32 = 0u32,
     returns: LlvmTypeKind = .unit_type,
     result_wire: LlvmTypeKind = .unit_type,
-    result_address: u32 = 0u32,
+    result_address: ?PtrRef = null,
 
     error_return: ?TermId = null,
 
@@ -110,52 +103,30 @@ impl Writer {
     }
 
     fn ty(*self, k: LlvmTypeKind) -> &self llvm_kit.Type = k.lower(self.module.*.ctx.*);
-    fn get(*self, id: u32) -> &self llvm_kit.Value = self.values.get(id.as(usize) - 1usize).unwrap();
+    fn param(*self, k: LlvmTypeKind, i: u32) -> Operand = self.keep(k, self.f.*.parameter(i).unwrap());
+    fn function_ptr(*self, f: llvm_kit.Function) -> Operand = self.keep(.pointer, self.f.*.function_address(f).unwrap());
 
-    fn keep(*self, k: LlvmTypeKind, v: llvm_kit.Value) -> Value {
-        self.values.push(v);
-        Value { ty: k, id: self.values.len().as(u32) }
+    fn gep(*self, base: PtrRef, index: Operand) -> Operand {
+        self.keep(.pointer, self.builder.gep(self.storage(base, .integer(8u32)), self.resolve_value(index)).unwrap().address())
     }
 
-    fn param(*self, k: LlvmTypeKind, i: u32) -> Value = self.keep(k, self.f.*.parameter(i).unwrap());
-    fn function_ptr(*self, f: llvm_kit.Function) -> Value = self.keep(.pointer, self.f.*.function_address(f).unwrap());
-
-    fn storage(*self, ptr: u32, k: LlvmTypeKind) -> &self llvm_kit.StackSlot {
-        -- Addresses are created with their layout or recovered from an ABI slot.
-        unsafe { self.builder.indirect(self.get(ptr), self.ty(k)) }.unwrap()
+    fn convert(*self, op: llvm_kit.Cast, v: Operand, k: LlvmTypeKind) -> Operand {
+        self.keep(k, self.builder.cast(op, self.resolve_value(v), self.ty(k)).unwrap())
     }
 
-    fn load(*self, k: LlvmTypeKind, ptr_id: u32) -> Value {
-        return Value.EMPTY while k == .unit_type or self.terminated.*;
-        self.keep(k, self.builder.load_with(self.storage(ptr_id, k), llvm_kit.Access { alignment: 1u32 }).unwrap())
+    fn math(*self, op: llvm_kit.Arithmetic, a: Operand, b: Operand) -> Operand {
+        self.keep(kind_of(a), self.builder.arithmetic(op, self.resolve_value(a), self.resolve_value(b)).unwrap())
     }
 
-    fn store(*self, ptr_id: u32, v: Value) {
-        return while v.ty == .unit_type or self.terminated.*;
-        self.builder.store_with(self.storage(ptr_id, v.ty), self.get(v.id), llvm_kit.Access { alignment: 1u32 }).unwrap();
+    fn cmp(*self, op: llvm_kit.IntPredicate, a: Operand, b: Operand) -> Operand {
+        self.keep(.integer(1u32), self.builder.compare(op, self.resolve_value(a), self.resolve_value(b)).unwrap())
     }
 
-    fn gep(*self, base: u32, index: Value) -> Value {
-        self.keep(.pointer, self.builder.gep(self.storage(base, .integer(8u32)), self.get(index.id)).unwrap().address())
+    fn choose(*self, condition: Operand, a: Operand, b: Operand) -> Operand {
+        self.keep(kind_of(a), self.builder.select(self.resolve_value(condition), self.resolve_value(a), self.resolve_value(b)).unwrap())
     }
 
-    fn convert(*self, op: llvm_kit.Cast, v: Value, k: LlvmTypeKind) -> Value {
-        self.keep(k, self.builder.cast(op, self.get(v.id), self.ty(k)).unwrap())
-    }
-
-    fn math(*self, op: llvm_kit.Arithmetic, a: Value, b: Value) -> Value {
-        self.keep(a.ty, self.builder.arithmetic(op, self.get(a.id), self.get(b.id)).unwrap())
-    }
-
-    fn cmp(*self, op: llvm_kit.IntPredicate, a: Value, b: Value) -> Value {
-        self.keep(.integer(1u32), self.builder.compare(op, self.get(a.id), self.get(b.id)).unwrap())
-    }
-
-    fn choose(*self, condition: Value, a: Value, b: Value) -> Value {
-        self.keep(a.ty, self.builder.select(self.get(condition.id), self.get(a.id), self.get(b.id)).unwrap())
-    }
-
-    fn slot(*self, local: usize) -> !LlvmBackendErr u32 {
+    fn slot(*self, local: usize) -> !LlvmBackendErr SlotRef {
         self.locals.get(local).ok_or(LlvmBackendErr.VerificationFailed)
     }
 
@@ -173,12 +144,11 @@ impl Writer {
         for i in 0usize..unit.locals.len() {
             let t = unit.locals.get(i).unwrap().core;
             let k = module.kind(t)!;
-            let ty = if k == .unit_type { LlvmTypeKind.integer(8u32) } else { k }
-            let storage = self.f.*.aligned_slot(self.ty(ty), 16u32).unwrap();
-            self.locals.push(self.keep(.pointer, storage.address()).id);
+            let slot = self.alloc_slot(k);
+            self.locals.push(slot);
             if debug is session? do {
                 if k != .unit_type {
-                    self.debug_local(session, i, t, storage)!;
+                    self.debug_local(session, i, t, self.storage(slot.ptr, k))!;
                 }
             }
         }
@@ -244,11 +214,11 @@ fn function(unit: *IirUnit<>, module: *Program, .debug: ?*llvm_kit.DebugInfo = n
         w.error_return = result_type;
     }
     if indirect {
-        w.result_address = w.param(.pointer, 0u32).id;
+        w.result_address = addr_of(w.param(.pointer, 0u32));
         abi.parameter(module.ctx.*, result_plan, target, 0u32, f, null)!;
     }
     if needs_ctx {
-        w.ctx = w.param(.pointer, params.len().as(u32) - 1u32).id;
+        w.ctx = addr_of(w.param(.pointer, params.len().as(u32) - 1u32));
     }
     var at = indirect.select(1u32, 0u32);
     for i in 0usize..unit.params.len() {
@@ -320,8 +290,8 @@ fn function(unit: *IirUnit<>, module: *Program, .debug: ?*llvm_kit.DebugInfo = n
         abi.parameter(module.ctx.*, plan, target, index, f, null)!;
         let arg = w.param(plan.wire_ty, index);
         let ty = types.get(i).unwrap();
-        let value = if plan.class == .indirect_byval { w.load(ty, arg.id) } else { w.transfer(arg, ty) }
-        w.store(w.slot(slots.get(i).unwrap())!, value);
+        let value = if plan.class == .indirect_byval { w.load(ty, addr_of(arg)) } else { w.transfer(arg, ty) }
+        w.store_slot(w.slot(slots.get(i).unwrap())!, value);
     }
     let result = w.visit(root)!;
     if not w.terminated {
@@ -335,12 +305,12 @@ fn function(unit: *IirUnit<>, module: *Program, .debug: ?*llvm_kit.DebugInfo = n
     var main_writer = Writer.new(unit, module, entry);
     let status =
         main_writer
-            .invoke_abi(null, name.as_str(), link.call_conv, null, result_type, Slice<Value>.empty(), Slice<backend.CAbiParamPlan>.empty(), null)!;
+            .invoke_abi(null, name.as_str(), link.call_conv, null, result_type, Slice<Operand>.empty(), Slice<backend.CAbiParamPlan>.empty(), null)!;
     let code = when {
         ret == .unit_type => main_writer.number(status_ty, 0u64),
         errors != TermId.VAL_EMPTY_ERROR_ROW => {
             let tag = main_writer.take(status, 0u32, .integer(main_writer.tag_width(result_type)))!;
-            let failed = main_writer.cmp(.ne, tag, main_writer.number(tag.ty, 0u64));
+            let failed = main_writer.cmp(.ne, tag, main_writer.number(kind_of(tag), 0u64));
             main_writer.cast(failed, status_ty, false, false)!
         },
         ret matches .integer(_) => main_writer.cast(status, status_ty, false, false)!,
@@ -350,8 +320,8 @@ fn function(unit: *IirUnit<>, module: *Program, .debug: ?*llvm_kit.DebugInfo = n
 }
 
 impl Writer {
-    fn visit(*self, id: IirInstId) -> !LlvmBackendErr Value {
-        return Value.EMPTY while self.terminated.*;
+    fn visit(*self, id: IirInstId) -> !LlvmBackendErr Operand {
+        return null while self.terminated.*;
         return error LlvmBackendErr.VerificationFailed while self.depth.* >= 1024u32;
         self.depth.* += 1u32;
         let parent = self.position.*;
@@ -367,12 +337,12 @@ impl Writer {
         v
     }
 
-    fn emit(*self, id: IirInstId) -> !LlvmBackendErr Value {
+    fn emit(*self, id: IirInstId) -> !LlvmBackendErr Operand {
         let unit = self.unit.*;
         let view = IirInstView<.unit = unit> { id: id }
         view match {
             .invalid => error LlvmBackendErr.VerificationFailed,
-            .unit_op => Value.EMPTY,
+            .unit_op => null,
             .lit_bool(x) => self.number(self.kind(id)!, x.select(1u64, 0u64)),
             .lit_char(c) => self.number(self.kind(id)!, c.as(u64)),
             .lit_u64(x) => self.number(self.kind(id)!, x),
@@ -398,25 +368,25 @@ impl Writer {
             },
             .const_addr(c) => self.static_ptr(c.decl, c.value, self.core(c.value)!)!,
             .fn_ref(d) => self.reference(id, d)!,
-            .local(slot) => self.load(self.kind(id)!, self.slot(slot.index())!),
+            .local(slot) => self.load_slot(self.slot(slot.index())!),
             .let_local(s) or .assign_local(s) => {
                 let rhs = self.visit(s.value)!;
                 self.replace_local(s.target.index());
-                self.store(self.slot(s.target.index())!, rhs);
-                Value.EMPTY
+                self.store_slot(self.slot(s.target.index())!, rhs);
+                null
             },
             .discard(value) => {
                 let _ = self.visit(value)!;
-                Value.EMPTY
+                null
             },
             .unsafe_scope(value) => self.visit(value)!,
             .block(b) => {
-                var result = Value.EMPTY;
+                var result: Operand = null;
                 for i in 0usize..b.statements.len() {
                     break while self.terminated.*;
                     result = self.visit(unit.input(b.statements, i).ok_or(LlvmBackendErr.VerificationFailed)!)!;
                 }
-                if b.has_result { result } else { Value.EMPTY }
+                if b.has_result { result } else { null }
             },
             .if_op(b) => self.emit_if_else(id, b)!,
             .match_op(s) => self.dispatch(id, s)!,
@@ -424,12 +394,12 @@ impl Writer {
             .break_op(l) => self.leave(l.label.index(), l.result, false)!,
             .continue_op(l) => self.leave(l.index(), null, true)!,
             .return_op(value) => {
-                let out = if value is expr? do { self.visit(expr)! } else { Value.EMPTY }
+                let out = if value is expr? do { self.visit(expr)! } else { null }
                 if value is expr? do {
                     self.consume_local(expr);
                 }
                 self.finish(out);
-                Value.EMPTY
+                null
             },
             .int_binary(b) or .float_binary(b) or .scalar_cmp(b) or .bit_eq(b) => self.binary(id, b)!,
             .and_op(b) or .or_op(b) => self.emit_short_circuit(b, view matches .and_op(_))!,
@@ -445,12 +415,12 @@ impl Writer {
             .bit_update(x) => self.bit_store(id, x, false)!,
             .bit_write_ptr(x) => self.bit_pointer(id, x)!,
             .address_of(x) => self.address(x)!,
-            .read_ptr(x) => self.load(self.kind(id)!, self.visit(x)!.id),
+            .read_ptr(x) => self.load(self.kind(id)!, addr_of(self.visit(x)!)),
             .write_ptr(b) => {
                 let ptr = self.visit(b.left)!;
                 let value = self.visit(b.right)!;
-                self.store(ptr.id, value);
-                Value.EMPTY
+                self.store(addr_of(ptr), value);
+                null
             },
             .error_wrap(e) => self.error_wrap(id, e)!,
             .error_elim(e) => self.error_elim(id, e)!,
@@ -474,11 +444,11 @@ impl Writer {
             .runtime_check(c) => {
                 let ok = self.visit(c.condition)!;
                 self.emit_cond_trap(ok);
-                Value.EMPTY
+                null
             },
             .abort_oom => {
                 self.trap();
-                Value.EMPTY
+                null
             },
         }
     }

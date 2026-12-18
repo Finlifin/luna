@@ -4,7 +4,8 @@
     widths but distinct exponent and fraction fields.
 -}
 use backend.LlvmBackendErr;
-use emit_fn.{Value, Writer}
+use emit_fn.Writer;
+use ir_helpers.{Operand, kind_of}
 use luna_iir.IntrinsicOperation;
 use std.prelude.*;
 use types.LlvmTypeKind;
@@ -30,46 +31,46 @@ impl FloatMasks {
 }
 
 impl:scalar Writer {
-    fn magnitude(*self, raw: Value, masks: FloatMasks) -> Value {
-        self.math(.bit_and, raw, self.number(raw.ty, masks.sign - 1u64))
+    fn magnitude(*self, raw: Operand, masks: FloatMasks) -> Operand {
+        self.math(.bit_and, raw, self.number(kind_of(raw), masks.sign - 1u64))
     }
 
-    fn classify_float(*self, op: IntrinsicOperation, first: Value) -> !LlvmBackendErr Value {
-        let masks = FloatMasks.for_kind(first.ty)!;
+    fn classify_float(*self, op: IntrinsicOperation, first: Operand) -> !LlvmBackendErr Operand {
+        let masks = FloatMasks.for_kind(kind_of(first))!;
         let raw = self.raw(first)!;
         let magnitude = self.magnitude(raw, masks);
-        let inf = self.number(raw.ty, masks.infinity);
-        let normal = self.number(raw.ty, masks.normal);
+        let inf = self.number(kind_of(raw), masks.infinity);
+        let normal = self.number(kind_of(raw), masks.normal);
         op match {
             .scalar_isnan => self.cmp(.ugt, magnitude, inf),
             .scalar_isinf => self.cmp(.eq, magnitude, inf),
             .scalar_isfinite => self.cmp(.ult, magnitude, inf),
             .scalar_isnormal => self.math(.bit_and, self.cmp(.uge, magnitude, normal), self.cmp(.ult, magnitude, inf)),
-            .scalar_issubnormal => self.math(.bit_and, self.cmp(.ult, magnitude, normal), self.cmp(.ne, magnitude, self.number(raw.ty, 0u64))),
-            .scalar_signbit => self.cmp(.uge, raw, self.number(raw.ty, masks.sign)),
+            .scalar_issubnormal => self.math(.bit_and, self.cmp(.ult, magnitude, normal), self.cmp(.ne, magnitude, self.number(kind_of(raw), 0u64))),
+            .scalar_signbit => self.cmp(.uge, raw, self.number(kind_of(raw), masks.sign)),
             _ => error LlvmBackendErr.VerificationFailed,
         }
     }
 
     -- Flipping the positive sign bit and complementing negative values
     -- gives a monotone unsigned key with -0 immediately before +0.
-    fn ordered_float(*self, raw: Value, sign: Value) -> Value {
-        let flip = self.choose(self.cmp(.uge, raw, sign), self.number(raw.ty, u64.MAX), sign);
+    fn ordered_float(*self, raw: Operand, sign: Operand) -> Operand {
+        let flip = self.choose(self.cmp(.uge, raw, sign), self.number(kind_of(raw), u64.MAX), sign);
         self.math(.bit_xor, raw, flip)
     }
 
-    fn compare_float(*self, op: IntrinsicOperation, first: Value, second: Value) -> !LlvmBackendErr Value {
-        return error LlvmBackendErr.VerificationFailed while first.ty != second.ty;
-        let masks = FloatMasks.for_kind(first.ty)!;
+    fn compare_float(*self, op: IntrinsicOperation, first: Operand, second: Operand) -> !LlvmBackendErr Operand {
+        return error LlvmBackendErr.VerificationFailed while kind_of(first) != kind_of(second);
+        let masks = FloatMasks.for_kind(kind_of(first))!;
         let a = self.raw(first)!;
         let b = self.raw(second)!;
-        let sign = self.number(a.ty, masks.sign);
-        let inf = self.number(a.ty, masks.infinity);
+        let sign = self.number(kind_of(a), masks.sign);
+        let inf = self.number(kind_of(a), masks.infinity);
         let x = self.magnitude(a, masks);
         let y = self.magnitude(b, masks);
         let left_nan = self.cmp(.ugt, x, inf);
         let right_nan = self.cmp(.ugt, y, inf);
-        let quiet = self.number(a.ty, masks.normal / 2u64);
+        let quiet = self.number(kind_of(a), masks.normal / 2u64);
         let left_quiet = self.math(.bit_or, a, quiet);
         let right_quiet = self.math(.bit_or, b, quiet);
         let less = self.cmp(.ult, self.ordered_float(a, sign), self.ordered_float(b, sign));
@@ -78,8 +79,8 @@ impl:scalar Writer {
             result = self.choose(less, b, a);
         }
         if op == .scalar_nextafter {
-            let zero = self.number(a.ty, 0u64);
-            let one = self.number(a.ty, 1u64);
+            let zero = self.number(kind_of(a), 0u64);
+            let one = self.number(kind_of(a), 1u64);
             let inc = self.math(.bit_xor, less, self.cmp(.uge, a, sign));
             let next = self.choose(inc, self.math(.add, a, one), self.math(.sub, a, one));
             let tiny = self.math(.bit_or, self.math(.bit_and, b, sign), one);
@@ -92,25 +93,25 @@ impl:scalar Writer {
         } else {
             result = self.choose(left_nan, left_quiet, self.choose(right_nan, right_quiet, result));
         }
-        self.reinterpret(result, first.ty)
+        self.reinterpret(result, kind_of(first))
     }
 
-    fn mul_high(*self, a: Value, b: Value, signed: bool) -> !LlvmBackendErr Value {
-        return error LlvmBackendErr.VerificationFailed while a.ty != b.ty or not (a.ty matches .integer(_));
-        let width = a.ty.width(self.module.*.bits());
+    fn mul_high(*self, a: Operand, b: Operand, signed: bool) -> !LlvmBackendErr Operand {
+        return error LlvmBackendErr.VerificationFailed while kind_of(a) != kind_of(b) or not (kind_of(a) matches .integer(_));
+        let width = kind_of(a).width(self.module.*.bits());
         return error LlvmBackendErr.VerificationFailed while width > 128u32;
         let wide = LlvmTypeKind.integer(width * 2u32);
         let product = self.math(.mul, self.cast(a, wide, signed, signed)!, self.cast(b, wide, signed, signed)!);
-        self.cast(self.math(.lshr, product, self.number(wide, width.as(u64))), a.ty, false, false)
+        self.cast(self.math(.lshr, product, self.number(wide, width.as(u64))), kind_of(a), false, false)
     }
 
-    fn libm(*self, op: IntrinsicOperation, args: Slice<Value>) -> !LlvmBackendErr Value {
-        let ty = args[0usize].ty.*;
+    fn libm(*self, op: IntrinsicOperation, args: Slice<Operand>) -> !LlvmBackendErr Operand {
+        let ty = kind_of(args[0usize].*);
         return error LlvmBackendErr.VerificationFailed while not ty.floating();
         let k = if ty == .double { LlvmTypeKind.double } else { LlvmTypeKind.single }
-        var values = Vec<Value>.new();
+        var values = Vec<Operand>.new();
         for i in 0usize..args.len() {
-            return error LlvmBackendErr.VerificationFailed while args[i].ty.* != ty;
+            return error LlvmBackendErr.VerificationFailed while kind_of(args[i].*) != ty;
             values.push(self.cast(args[i].*, k, false, false)!);
         }
         let gamma = op == .scalar_lgamma or op == .scalar_lgamma_sign;
@@ -124,7 +125,7 @@ impl:scalar Writer {
         if gamma or remquo {
             let slot = self.result_slot(.integer(32u32));
             self.store(slot, self.number(.integer(32u32), 0u64));
-            values.push(Value { ty: .pointer, id: slot });
+            values.push(emit_fn.pointer(slot));
             let result = self.simple(k, symbol.as_str(), values.as_slice(), .c)!;
             if op == .scalar_lgamma_sign or op == .scalar_remquo_quo {
                 return self.load(.integer(32u32), slot);

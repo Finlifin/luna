@@ -4,7 +4,8 @@
     represented by a plain function pointer.
 -}
 use backend.LlvmBackendErr;
-use emit_fn.{Value, Writer}
+use emit_fn.Writer;
+use ir_helpers.{Operand, PtrRef, SlotRef, addr_of, kind_of}
 use luna_iir.{Closure, IirInstId, Indirect}
 use luna_pool.{RawTermTag, TermId}
 use std.prelude.*;
@@ -29,7 +30,7 @@ impl:closures Writer {
         self.field_offset(m.child(core, 0usize)!, at)
     }
 
-    fn closure(*self, id: IirInstId, c: Closure) -> !LlvmBackendErr Value {
+    fn closure(*self, id: IirInstId, c: Closure) -> !LlvmBackendErr Operand {
         let core = self.core(id)!;
         let k = self.kind(id)!;
         let u = self.unit.*;
@@ -58,27 +59,27 @@ impl:closures Writer {
         var child = Writer.new(u, m, f);
         child.returns = result;
         child.allocate_locals()!;
-        let context = if k == .pointer { 0u32 } else { child.param(.pointer, 0u32).id }
-        let first = (context != 0u32).select(1usize, 0usize);
+        let context: ?PtrRef = if k == .pointer { null } else { addr_of(child.param(.pointer, 0u32)) }
+        let first = context.is_some().select(1usize, 0usize);
         var index = first.as(u32);
         for i in 0usize..n {
             let slot = u.extra_slice()[base + 1usize + i].*.as(usize);
             let ty = params.get(first + i).unwrap();
             continue while ty == .unit_type;
-            child.store(child.slot(slot)!, child.param(ty, index));
+            child.store_slot(child.slot(slot)!, child.param(ty, index));
             index += 1u32;
         }
         if needs_ctx {
-            child.ctx = child.param(.pointer, index).id;
+            child.ctx = addr_of(child.param(.pointer, index));
         }
         for j in 0usize..captures {
             let capture = u.capture_slot(c, j).ok_or(LlvmBackendErr.VerificationFailed)!;
             let local = capture.local.index();
-            let value = if capture.initial is init? do { self.visit(init)! } else { self.load(m.kind(capture.ty.core)!, self.slot(local)!) }
+            let value = if capture.initial is init? do { self.visit(init)! } else { self.load_slot(self.slot(local)!) }
             let offset = self.capture_offset(core, j)!;
             image = self.put(image, value, offset, false)!;
-            let ptr = child.at_offset(context, offset / 8u32);
-            child.locals.set(local, ptr);
+            let ptr = child.at_offset(context.unwrap(), offset / 8u32);
+            child.locals.set(local, SlotRef { ptr: ptr, ty: m.kind(capture.ty.core)! });
             if capture.initial is init? do {
                 self.consume_local(init);
             } else {
@@ -94,7 +95,7 @@ impl:closures Writer {
         image
     }
 
-    fn indirect(*self, id: IirInstId, c: Indirect) -> !LlvmBackendErr Value {
+    fn indirect(*self, id: IirInstId, c: Indirect) -> !LlvmBackendErr Operand {
         let k = self.kind(id)!;
         let core = self.core(c.callee)!;
         let ty = self.kind(c.callee)!;
@@ -108,19 +109,19 @@ impl:closures Writer {
             let values = self.arguments(id, call)!;
             var reps = Vec<backend.CAbiParamPlan>.new();
             for i in 0usize..values.len() {
-                reps.push(abi.direct(values.get(i).unwrap().ty));
+                reps.push(abi.direct(kind_of(values.get(i).unwrap())));
             }
             for i in 0usize..call.arguments.len() {
                 let arg = self.unit.*.argument(call, i).ok_or(LlvmBackendErr.VerificationFailed)!;
                 let j = arg.parameter.as(usize);
-                reps.set(j, self.module.*.abi(self.core(arg.value)!, values.get(j).unwrap().ty, conv, false)!);
+                reps.set(j, self.module.*.abi(self.core(arg.value)!, kind_of(values.get(j).unwrap()), conv, false)!);
             }
             return self.invoke_abi(id, "", conv, code, self.core(id)!, values.as_slice(), reps.as_slice(), fixed);
         }
         let context = self.address(c.callee)!;
-        let code = self.take(self.load(ty, context.id), self.function_offset(core)!, .pointer)!;
+        let code = self.take(self.load(ty, addr_of(context)), self.function_offset(core)!, .pointer)!;
         let values = self.arguments(id, call)!;
-        var args = Vec<Value>.new();
+        var args = Vec<Operand>.new();
         args.push(context);
         args.extend_from_slice(values.as_slice());
         self.call_ptr(k, code, args.as_slice(), .fast)

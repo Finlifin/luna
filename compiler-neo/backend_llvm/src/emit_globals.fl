@@ -4,7 +4,8 @@
     independent of any particular function's stack or execution order.
 -}
 use backend.LlvmBackendErr;
-use emit_fn.{Value, Writer}
+use emit_fn.Writer;
+use ir_helpers.{Operand}
 use luna_base.{DeclId, GlobalRuntimeId}
 use luna_iir.{IirInstId, IirInstView}
 use luna_pool.{RawTermTag, TermId}
@@ -172,7 +173,7 @@ impl:globals Writer {
         }
     }
 
-    fn static_ptr(*self, decl: DeclId, source: ?IirInstId, core: TermId) -> !LlvmBackendErr Value {
+    fn static_ptr(*self, decl: DeclId, source: ?IirInstId, core: TermId) -> !LlvmBackendErr Operand {
         let m = self.module.*;
         for i in 0usize..m.globals.len() {
             let item = m.globals.get(i).unwrap();
@@ -193,7 +194,7 @@ impl:globals Writer {
             let tag = m.pool.*.tag_of(value);
             if tag == RawTermTag.RUNTIME_GLOBAL {
                 let addr = self.global_ptr(GlobalRuntimeId.new(m.pool.*.data_of(value)).ok_or(LlvmBackendErr.VerificationFailed)!)!;
-                initializer = self.get(addr.id);
+                initializer = self.resolve_value(addr);
             } else {
                 self.frozen_image(data.ref, value, core, 0u32, 0u32)!;
             }
@@ -238,7 +239,7 @@ impl:globals Writer {
         return result;
     }
 
-    fn global_ptr(*self, id: GlobalRuntimeId) -> !LlvmBackendErr Value {
+    fn global_ptr(*self, id: GlobalRuntimeId) -> !LlvmBackendErr Operand {
         let decl = DeclId.new(id.raw_u32()).ok_or(LlvmBackendErr.VerificationFailed)!;
         let d = self.module.*.decl(decl).ok_or(LlvmBackendErr.VerificationFailed)!;
         self.static_ptr(decl, null, d.signature.ok_or(LlvmBackendErr.VerificationFailed)!)

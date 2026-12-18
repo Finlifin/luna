@@ -3,14 +3,15 @@
     Failed alternatives transfer to the next alternative, then to else.
 -}
 use backend.LlvmBackendErr;
-use emit_fn.{Value, Writer}
+use emit_fn.Writer;
+use ir_helpers.{Operand, kind_of}
 use luna_body_ir.{PatId, RawPatOp}
 use luna_iir.{IirInstId, PatternBind}
 use luna_pool.{RawTermTag, TermId}
 use std.prelude.*;
 
 impl:patterns Writer {
-    fn test_pattern(*self, condition: Value, fail: cf_builder.BlockRef) {
+    fn test_pattern(*self, condition: Operand, fail: cf_builder.BlockRef) {
         let yes = self.fresh();
         self.branch(condition, yes, fail);
         self.mark(yes);
@@ -22,7 +23,7 @@ impl:patterns Writer {
         id
     }
 
-    fn pattern(*self, id: PatId, v: Value, t: TermId, fail: cf_builder.BlockRef, depth: u32) -> !LlvmBackendErr void {
+    fn pattern(*self, id: PatId, v: Operand, t: TermId, fail: cf_builder.BlockRef, depth: u32) -> !LlvmBackendErr void {
         let u = self.unit.*;
         let m = self.module.*;
         return error LlvmBackendErr.VerificationFailed while depth > 256u32;
@@ -34,12 +35,12 @@ impl:patterns Writer {
             op == RawPatOp.WILD or op == RawPatOp.UNIT => return,
             op == RawPatOp.BINDING or op == RawPatOp.OBSERVE => {
                 self.pattern(self.child_pattern(hi, id)!, v, t, fail, depth + 1u32)!;
-                self.store(self.slot(lo.as(usize))!, v);
+                self.store_slot(self.slot(lo.as(usize))!, v);
                 self.set_live(lo.as(usize), true);
             },
             op == RawPatOp.LIT_INLINE or op == RawPatOp.LIT_TERM => {
                 let expected = if op == RawPatOp.LIT_INLINE {
-                    self.number(v.ty, hi.as(u64))
+                    self.number(kind_of(v), hi.as(u64))
                 } else {
                     self.frozen(TermId.from_raw(lo).ok_or(LlvmBackendErr.VerificationFailed)!, t, 0u32)!
                 }
@@ -50,7 +51,7 @@ impl:patterns Writer {
                 let child = self.pattern_error_payload(t, hi)!;
                 let expected = self.pattern_error_tag(t, hi)!;
                 let tag = self.tag_value(v, t, 0u32)!;
-                self.test_pattern(self.cmp(.eq, tag, self.number(tag.ty, expected.as(u64))), fail);
+                self.test_pattern(self.cmp(.eq, tag, self.number(kind_of(tag), expected.as(u64))), fail);
                 let payload = self.unpack_error(v, t, child)!;
                 self.pattern(self.child_pattern(lo, id)!, payload, child, fail, depth + 1u32)!;
             },
@@ -72,7 +73,7 @@ impl:patterns Writer {
             op == RawPatOp.OPTIONAL_ABSENT or op == RawPatOp.OPTIONAL_PRESENT => {
                 let some = op == RawPatOp.OPTIONAL_PRESENT;
                 let tag = self.tag_value(v, t, 2u32)!;
-                let ok = self.cmp(.eq, tag, self.number(tag.ty, some.select(1u64, 0u64)));
+                let ok = self.cmp(.eq, tag, self.number(kind_of(tag), some.select(1u64, 0u64)));
                 self.test_pattern(ok, fail);
                 if some {
                     let inner = TermId.from_raw(m.pool.*.data_of(t)).ok_or(LlvmBackendErr.VerificationFailed)!;
@@ -92,7 +93,7 @@ impl:patterns Writer {
                     let decl = m.nominal(t).ok_or(LlvmBackendErr.VerificationFailed)!;
                     let tag = self.tag_value(v, t, decl.fields.len)!;
                     let target = if op == RawPatOp.VARIANT_UNIT { hi } else { u.pattern_word(cursor).ok_or(LlvmBackendErr.VerificationFailed)! }
-                    self.test_pattern(self.cmp(.eq, tag, self.number(tag.ty, (target).as(u64))), fail);
+                    self.test_pattern(self.cmp(.eq, tag, self.number(kind_of(tag), (target).as(u64))), fail);
                     return while op == RawPatOp.VARIANT_UNIT;
                     cursor += 1usize;
                     kind = m.member(t, target.as(usize))!;
@@ -121,7 +122,7 @@ impl:patterns Writer {
         }
     }
 
-    fn bind(*self, id: IirInstId, b: PatternBind) -> !LlvmBackendErr Value {
+    fn bind(*self, id: IirInstId, b: PatternBind) -> !LlvmBackendErr Operand {
         let u = self.unit.*;
         let source = u.input(b.inputs, 0usize).ok_or(LlvmBackendErr.VerificationFailed)!;
         let packet = u.operands(id).ok_or(LlvmBackendErr.VerificationFailed)!;
@@ -143,6 +144,6 @@ impl:patterns Writer {
             self.trap();
         }
         self.mark(end);
-        Value.EMPTY
+        null
     }
 }

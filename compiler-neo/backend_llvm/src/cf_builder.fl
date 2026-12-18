@@ -4,7 +4,8 @@
     terminator so later expressions cannot read an uninitialized result.
 -}
 use backend.LlvmBackendErr;
-use emit_fn.{LoopTarget, Value, Writer}
+use emit_fn.{LoopTarget, Writer}
+use ir_helpers.{Operand, kind_of}
 use luna_iir.{Binary, Branch, IirInstId, Loop}
 use std.prelude.*;
 use types.LlvmTypeKind;
@@ -69,25 +70,25 @@ impl:branches Writer {
         self.terminated.* = true;
     }
 
-    fn branch(*self, condition: Value, yes: BlockRef, no: BlockRef) {
+    fn branch(*self, condition: Operand, yes: BlockRef, no: BlockRef) {
         return while self.terminated.*;
-        self.builder.cond_branch(self.get(condition.id), self.flow.block(yes), self.flow.block(no)).unwrap();
+        self.builder.cond_branch(self.resolve_value(condition), self.flow.block(yes), self.flow.block(no)).unwrap();
         self.flow.record(yes);
         self.flow.record(no);
         self.terminated.* = true;
     }
 
-    fn finish(*self, val: Value) {
+    fn finish(*self, val: Operand) {
         return while self.terminated.*;
         self.flush(0usize);
-        if self.result_address.* != 0u32 {
-            self.store(self.result_address.*, val);
+        if self.result_address.*.is_some() {
+            self.store(self.result_address.*.unwrap(), val);
         }
-        if self.result_address.* != 0u32 or val.ty == .unit_type {
+        if self.result_address.*.is_some() or kind_of(val) == .unit_type {
             self.builder.ret_void().unwrap();
         } else {
             let delivered = if self.result_wire.* == .unit_type { val } else { self.transfer(val, self.result_wire.*) }
-            self.builder.ret(self.get(delivered.id)).unwrap();
+            self.builder.ret(self.resolve_value(delivered)).unwrap();
         }
         self.terminated.* = true;
     }
@@ -100,14 +101,14 @@ impl:branches Writer {
         self.terminated.* = true;
     }
 
-    fn emit_switch_table(*self, tag: Value, miss: BlockRef, cases: Slice<llvm_kit.Value>, targets: Slice<BlockRef>) -> !LlvmBackendErr void {
+    fn emit_switch_table(*self, tag: Operand, miss: BlockRef, cases: Slice<llvm_kit.Value>, targets: Slice<BlockRef>) -> !LlvmBackendErr void {
         return while self.terminated.*;
         return error LlvmBackendErr.VerificationFailed while targets.len() != cases.len();
         var blocks = Vec<llvm_kit.BasicBlock>.new();
         for i in 0usize..targets.len() {
             blocks.push(self.flow.block(targets[i].*));
         }
-        self.builder.switch(self.get(tag.id), self.flow.block(miss), cases, blocks.as_slice())! {
+        self.builder.switch(self.resolve_value(tag), self.flow.block(miss), cases, blocks.as_slice())! {
             _ => return error LlvmBackendErr.VerificationFailed,
         }
         self.flow.record(miss);
@@ -117,7 +118,7 @@ impl:branches Writer {
         self.terminated.* = true;
     }
 
-    fn emit_cond_trap(*self, check: Value) {
+    fn emit_cond_trap(*self, check: Operand) {
         return while self.terminated.*;
         let yes = self.fresh();
         let no = self.fresh();
@@ -127,52 +128,52 @@ impl:branches Writer {
         self.mark(yes);
     }
 
-    fn emit_short_circuit(*self, b: Binary, and_op: bool) -> !LlvmBackendErr Value {
+    fn emit_short_circuit(*self, b: Binary, and_op: bool) -> !LlvmBackendErr Operand {
         let a = self.visit(b.left)!;
-        return Value.EMPTY while self.terminated.*;
-        let k = a.ty;
+        return null while self.terminated.*;
+        let k = kind_of(a);
         let right = self.fresh();
         let end = self.fresh();
-        let slot = self.result_slot(k);
-        self.store(slot, a);
+        let slot = self.alloc_slot(k);
+        self.store_slot(slot, a);
         self.branch(a, and_op.select(right, end), and_op.select(end, right));
         self.mark(right);
-        self.store(slot, self.visit(b.right)!);
+        self.store_slot(slot, self.visit(b.right)!);
         self.jump(end);
         self.join(end);
-        self.load(k, slot)
+        self.load_slot(slot)
     }
 
-    fn emit_if_else(*self, id: IirInstId, b: Branch) -> !LlvmBackendErr Value {
+    fn emit_if_else(*self, id: IirInstId, b: Branch) -> !LlvmBackendErr Operand {
         let cond = self.visit(b.condition)!;
-        return Value.EMPTY while self.terminated.*;
+        return null while self.terminated.*;
         let k = self.kind(id)!;
-        let slot = self.result_slot(k);
+        let slot = self.alloc_slot(k);
         let yes = self.fresh();
         let no = self.fresh();
         let end = self.fresh();
         self.branch(cond, yes, no);
         self.mark(yes);
         let a = self.visit(b.yes)!;
-        if slot != 0u32 {
-            self.store(slot, a);
+        if slot.ty != .unit_type {
+            self.store_slot(slot, a);
         }
         self.jump(end);
         self.mark(no);
         if b.no is alt? do {
             let v = self.visit(alt)!;
-            if slot != 0u32 {
-                self.store(slot, v);
+            if slot.ty != .unit_type {
+                self.store_slot(slot, v);
             }
         }
         self.jump(end);
         self.join(end);
-        self.load(k, slot)
+        self.load_slot(slot)
     }
 
-    fn emit_loop_blocks(*self, id: IirInstId, l: Loop) -> !LlvmBackendErr Value {
+    fn emit_loop_blocks(*self, id: IirInstId, l: Loop) -> !LlvmBackendErr Operand {
         let k = self.kind(id)!;
-        let slot = self.result_slot(k);
+        let slot = self.alloc_slot(k);
 
         -- All fixed stack slots belong to the entry block. Backedges reuse them.
         let body = self.fresh();
@@ -195,6 +196,6 @@ impl:branches Writer {
         self.jump(body);
         let _ = self.loops.pop();
         self.join(end);
-        self.load(k, slot)
+        self.load_slot(slot)
     }
 }
