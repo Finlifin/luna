@@ -27,7 +27,17 @@ fn dependencies(fc: *Fcu<>, input: UnitInput, root: HirNodeId) -> Vec<DeclId> {
     refs
 }
 
+enum InitState {
+    unseen,
+    active,
+    ready,
+    failed,
+}
+
+derive Clone, Copy, Eq for InitState;
+
 struct Work {
+    caller: ?usize = null,
     id: DeclId,
     finish: bool = false,
 }
@@ -36,7 +46,8 @@ derive Clone, Copy for Work;
 
 fn initializers(fc: *Fcu<>, inputs: Slice<UnitInput>, fuel: u64) -> !DriverErr void {
     let base = fc.decls.first_local().as(usize);
-    var state = Vec<u8>.new();
+    var state = Vec<InitState>.new();
+    var failed = false;
     var files = Vec<usize>.new();
     var stack = Vec<Work>.new();
     for i in 0usize..inputs.len() {
@@ -59,7 +70,7 @@ fn initializers(fc: *Fcu<>, inputs: Slice<UnitInput>, fuel: u64) -> !DriverErr v
             }
         }
         for j in 0usize..input.range.len_usize() {
-            state.push(0u8);
+            state.push(.unseen);
             files.push(i);
             let row = input.hir.owners_slice()[j].*;
             let method = row.item_tag == .fn_def and row.lexical_parent.is_some() and row.modifiers.is_comptime;
@@ -74,35 +85,49 @@ fn initializers(fc: *Fcu<>, inputs: Slice<UnitInput>, fuel: u64) -> !DriverErr v
         continue while id.index() < base;
         let index = id.index() - base;
         let status = state.get(index).unwrap();
-        continue while status == 2u8;
+        continue while status == .ready;
+        if status == .failed {
+            if job.caller is caller? do {
+                state[caller].* = .failed;
+            }
+            continue;
+        }
         let input = inputs[files.get(index).unwrap()].*;
         let owner = input.owner(id).unwrap();
         let constant = owner.item_tag matches .const_def or .static_def;
         continue while not constant and not (owner.item_tag matches .fn_def or .predicate_def);
         let root? = owner.body else { continue; }
         if job.finish {
-            let _ = if constant {
-                ensure_const_val(pt.ref, input, id, fuel)! {
-                    _ => return error DriverErr.CompilationFailed,
-                }
-            } else {
-                ensure_fn_body(pt.ref, input, id)! {
-                    _ => return error DriverErr.CompilationFailed,
-                }
+            let outcome = if constant { ensure_const_val(pt.ref, input, id, fuel) } else { ensure_fn_body(pt.ref, input, id) }
+            let _ = outcome! {
+                _ => {
+                    failed = true;
+                    state[index].* = .failed;
+                    if job.caller is caller? do {
+                        state[caller].* = .failed;
+                    }
+                    continue;
+                },
             }
-            state[index].* = 2u8;
+            state[index].* = .ready;
             continue;
         }
-        if status == 1u8 {
+        if status == .active {
             continue while not constant;
             fc.emit_diagnostic(DiagCode.new(5230u16), input.span(root), "cyclic constant initializer");
-            return error DriverErr.CompilationFailed;
+            failed = true;
+            state[index].* = .failed;
+            if job.caller is caller? do {
+                state[caller].* = .failed;
+            }
+            continue;
         }
-        state[index].* = 1u8;
-        stack.push(Work { id: id, finish: true });
+        state[index].* = .active;
+        stack.push(Work { id: id, caller: job.caller, finish: true });
         let deps = dependencies(fc, input, root);
         for k in 0usize..deps.len() {
-            stack.push(Work { id: deps.get(k).unwrap() });
+            stack.push(Work { id: deps.get(k).unwrap(), caller: index });
         }
     }
+    return error DriverErr.CompilationFailed while failed;
 }

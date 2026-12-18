@@ -170,3 +170,18 @@ test projected_constant_orders_dependencies_and_rejects_member_cycles {
         "struct Clock { pub const BASE:u32 = 42u32; } pub const BASE:u32 = Clock.BASE; pub fn read() -> u32 { BASE }",
     );
 }
+
+test initializers_collect_independent_cycles_without_cascading_into_the_reader {
+    let path = std.fmt.format("/tmp/luna-const-cycles-{}.fl", std.process.id());
+    var engine = DriverEngine<>.new(SessionOptions.default_options());
+    let req = requests.SemanticRequest { path: path.as_str() }
+    engine.set_overlay(req.path, "const A:u32 = A; const B:u32 = B; pub const C:u32 = A + B;").unwrap();
+    let broken = engine.execute_semantic(.check_cmd, req).unwrap();
+    std.panic.assert_eq(broken.exit_code, 1i32);
+    std.panic.assert_eq(broken.diagnostics.len(), 2usize);
+    for i in 0usize..2usize {
+        std.panic.assert_eq(broken.diagnostics[i].code.*.number, 5230u16);
+    }
+    engine.set_overlay(req.path, "const A:u32 = 1u32; const B:u32 = 2u32; pub const C:u32 = A + B;").unwrap();
+    std.panic.assert_eq(engine.execute_semantic(.check_cmd, req).unwrap().exit_code, 0i32);
+}
