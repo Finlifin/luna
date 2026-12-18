@@ -44,6 +44,18 @@ impl:wire_tags BodyIr<.A = A, .allocator = alloc> where A :- Allocator, quote al
         n.as(usize)
     }
 
+    -- A nonempty operation argument key is the interned singleton
+    -- computation over void. Zero retains the monomorphic wire spelling.
+    fn operation_keys(*self, tags: Slice<Word>, at: usize, count: usize) -> !BodyErr void {
+        for i in 0usize..count {
+            let slot = at + i * 2usize;
+            mark(tags, slot, .decl)!;
+            if self.number(slot + 1usize)! != 0usize {
+                mark(tags, slot + 1usize, .term)!;
+            }
+        }
+    }
+
     fn extra_tags(*self) -> ![AllocErr, BodyErr] Vec<Word, .A = A, .allocator = alloc> {
         let n = self.extra.len();
         let size = n + self.patterns.extra.len();
@@ -59,9 +71,13 @@ impl:wire_tags BodyIr<.A = A, .allocator = alloc> where A :- Allocator, quote al
             let data = self.hot.col_get(.data, i).unwrap();
             let at = data'bitvec[32..64].as(usize);
             op.raw match {
-                22u8 => series(tags, at + 1usize, self.number(at)!, 2usize, .decl)!,
+                22u8 => self.operation_keys(tags, at + 1usize, self.number(at)!)!,
                 24u8 or 43u8 or 59u8 => {
-                    mark(tags, at, .decl)!;
+                    if op.raw == 24u8 {
+                        self.operation_keys(tags, at, 1usize)!;
+                    } else {
+                        mark(tags, at, .decl)!;
+                    }
                     mark(tags, at + 2usize, .ty)!;
                     if op.raw == 43u8 {
                         let env = self.number(at + 5usize)!;
@@ -73,11 +89,11 @@ impl:wire_tags BodyIr<.A = A, .allocator = alloc> where A :- Allocator, quote al
                     let outer = self.number(at + 1usize)!;
                     var pos = at + 2usize;
                     for j in 0usize..handlers {
-                        mark(tags, pos, .decl)!;
+                        self.operation_keys(tags, pos, 1usize)!;
                         mark(tags, pos + 4usize, .ty)!;
                         pos += 7usize + 3usize * self.number(pos + 6usize)!;
                     }
-                    series(tags, pos, outer, 2usize, .decl)!;
+                    self.operation_keys(tags, pos, outer)!;
                 },
                 31u8 => series(tags, at + 2usize, self.number(at + 1usize)!, 2usize, .decl)!,
                 42u8 => mark(tags, at, .decl)!,

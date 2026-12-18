@@ -260,28 +260,39 @@ use opt_inline_effects.inline_effects;
 use verify_iir.verify_iir_unit;
 
 test one_shot_handler_preserves_local_observation {
+    check_handler(false);
+}
+
+test instantiated_operations_share_the_same_handler_key {
+    check_handler(true);
+}
+
+fn check_handler(generic: bool) {
     var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
     let owner = fc.decls.add();
     let op = fc.decls.add();
     let fields = [TermId.TY_U32.raw_u32(), 0u32];
     let signature = TypeRef.pure_core(fc.pool.intern(RawTermTag.FUNCTION, 0u32, fields.as_slice()));
     let ty = TypeRef.pure_core(TermId.TY_U32);
-    let suspended = TypeRef.pure_core(fc.pool.effect_result(ty.core, op, Slice<TermId>.empty()));
+    let params = [fc.pool.try_bound(0u32, 0u32, 0u32).unwrap()];
+    let args = if generic { params.as_slice() } else { Slice<TermId>.empty() }
+    let key = if generic { fc.pool.effect_result(TermId.TY_VOID, op, args).raw_u32() } else { 0u32 }
+    let suspended = TypeRef.pure_core(fc.pool.effect_result(ty.core, op, args));
     var b = BodyIrBuilder<>.new(owner);
     let local =
         b.push_local(LocalMeta { name: SymId.EMPTY, ty: ty, is_mutable: false, is_env_param: false, is_comptime: false, is_param: true }).unwrap();
     let arm = b.local_read(local, .span = origin()).unwrap();
     let pattern = b.tuple_pattern(Slice<PatId>.empty()).unwrap();
-    let request = [BodyOperand.decl(op), BodyOperand.word(0u32), BodyOperand.ty(signature), BodyOperand.word(0u32)];
+    let request = [BodyOperand.decl(op), BodyOperand.word(key), BodyOperand.ty(signature), BodyOperand.word(0u32)];
     let ask = b.packet_expr(RawOp.EFFECT_REQUEST, .word(0u32), request.as_slice(), ty, .span = origin()).unwrap();
-    let effects = [BodyOperand.word(1u32), BodyOperand.decl(op), BodyOperand.word(0u32)];
+    let effects = [BodyOperand.word(1u32), BodyOperand.decl(op), BodyOperand.word(key)];
     let saved = b.packet_expr(RawOp.EFFECT_COMPUTATION, .expr(ask), effects.as_slice(), suspended, .span = origin()).unwrap();
     let slots =
         [
             BodyOperand.word(1u32),
             BodyOperand.word(0u32),
             BodyOperand.decl(op),
-            BodyOperand.word(0u32),
+            BodyOperand.word(key),
             BodyOperand.word(0u32),
             BodyOperand.absent,
             BodyOperand.ty(signature),
@@ -293,7 +304,9 @@ test one_shot_handler_preserves_local_observation {
     let result = b.packet_expr(RawOp.EFFECT_HANDLE, .expr(saved), slots.as_slice(), ty, .span = origin()).unwrap();
     let body = b.finish(result).unwrap();
     let summary = certificate();
-    var ir = lower_body(fc.ref, body.ref, summary.ref, Slice<u32>.empty(), logical(owner), physical(owner), Slice<TypeRef>.empty()).unwrap();
+    let actual = [ty];
+    let subst = if generic { actual.as_slice() } else { Slice<TypeRef>.empty() }
+    var ir = lower_body(fc.ref, body.ref, summary.ref, Slice<u32>.empty(), logical(owner), physical(owner), subst).unwrap();
     let root = ir.root.unwrap();
     let out = IirInstView<.unit = ir.ref> { id: root }
     let .effect_handle(handler) = out else {
@@ -303,6 +316,12 @@ test one_shot_handler_preserves_local_observation {
     let slot = ir.handler_slot(handler, 0usize).unwrap();
     std.panic.assert_eq(slot.abi, .direct);
     std.panic.assert_eq(slot.signature, signature);
+    if generic {
+        let values = [ty.core];
+        let expected = fc.pool.effect_result(TermId.TY_VOID, op, values.as_slice());
+        std.panic.assert_eq(slot.operation_arguments, expected.raw_u32());
+        std.panic.assert(slot.operation_arguments != key);
+    }
     let target = ir.handler_arm(handler, slot, 0usize).unwrap().body;
     std.panic.assert_eq(inline_effects(ir.ref, fc.pool.ref), 1usize);
     verify_iir_unit(ir.ref, fc.pool.ref).unwrap();

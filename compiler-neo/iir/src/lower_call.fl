@@ -364,13 +364,37 @@ impl:calls Lower {
         self.emit(f, kind, p.ref)
     }
 
+    fn operation_key(*self, op: u32, raw: u32) -> !IirVerifyErr u32 {
+        return 0u32 while raw == 0u32;
+        let term = TermId.from_raw(raw).ok_or(IirVerifyErr.MalformedTypeRef)!;
+        let key = self.specialize(TypeRef.pure_core(term))!;
+        let pool = self.fc.*.pool;
+        return error IirVerifyErr.MalformedTypeRef while key.has_runtime_env()
+            or pool.tag_of(key.core) != RawTermTag.EFFECT_QUALIFIED
+            or pool.extra_word(key.core, 0usize) != TermId.TY_VOID.raw_u32()
+            or pool.extra_word(key.core, 1usize) != 1u32
+            or pool.extra_word(key.core, 2usize) != op
+            or pool.extra_word(key.core, 3usize) == 0u32;
+        key.core.raw_u32()
+    }
+
+    fn effect_keys(*self, p: *Packet, keys: ExtraSlice) -> !IirVerifyErr void {
+        return error IirVerifyErr.MalformedTypeRef while keys.len % 2u32 != 0u32;
+        for i in 0usize..keys.len_usize() / 2usize {
+            let at = keys.start_usize() + i * 2usize;
+            let op = self.read(at)!;
+            p.word(op);
+            p.word(self.operation_key(op, self.read(at + 1usize)!)!);
+        }
+    }
+
     fn effect_op(*self, f: Frame, op: EffectExpr) -> !IirVerifyErr IirInstId {
         var p = Packet.new();
         let kind = op match {
             .resume_with(value) => return self.unary(f, RawIirOp.EFFECT_RESUME, value),
             .computation { body, effects } => {
                 p.push(self.visit(body)!);
-                self.fields(p.ref, effects)!;
+                self.effect_keys(p.ref, effects)!;
                 RawIirOp.EFFECT_COMPUTATION
             },
             .run { computation, slots } => {
@@ -393,7 +417,7 @@ impl:calls Lower {
                 p.word(operation.raw_u32());
                 p.word(abi.as(u32));
                 p.word(allowed_index);
-                p.word(operation_arguments);
+                p.word(self.operation_key(operation.raw_u32(), operation_arguments)!);
                 p.ty(self.specialize(signature)!);
                 self.inputs(p.ref, arguments)!;
                 RawIirOp.EFFECT_REQUEST
@@ -411,7 +435,7 @@ impl:calls Lower {
                     count += 1u32;
                 }
                 p.aux.set(index, count);
-                self.fields(p.ref, outer)!;
+                self.effect_keys(p.ref, outer)!;
                 RawIirOp.EFFECT_HANDLE
             },
         }
@@ -426,9 +450,11 @@ impl:calls Lower {
             flags.no_sync = false;
             self.out.*.behavior.* = flags;
         }
-        for i in 0usize..4usize {
-            p.word(self.read(at + i)!);
-        }
+        let op = self.read(at)!;
+        p.word(op);
+        p.word(self.operation_key(op, self.read(at + 1usize)!)!);
+        p.word(self.read(at + 2usize)!);
+        p.word(self.read(at + 3usize)!);
         p.ty(self.type_at(at + 4usize)!);
         let n = self.read(at + 6usize)!;
         p.word(n);
