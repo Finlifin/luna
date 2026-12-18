@@ -293,6 +293,9 @@ fn header(
                 ),
         .typealias_def => binder.resolve(owner.body.ok_or(ElabErr.InvalidType)!),
         .struct_def or .enum_def or .newtype_def or .union_def => {
+            if attrs.discrete and attrs.enum_base != TermId.ty_symbol {
+                let _ = discrete.analyze(binder.ref, attrs.enum_base, attrs.enum_width)!;
+            }
             let nominal = fields(binder.ref, attrs.layout)!;
             return error ElabErr.InvalidDeclaration while attrs.intrinsic_enum
                 and not fc.decls.mark_intrinsic_enum(decl);

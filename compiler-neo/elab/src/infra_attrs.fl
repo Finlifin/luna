@@ -274,6 +274,9 @@ struct Attributes {
     abi: ?SymId = null,
     value_receiver: bool = false,
     intrinsic_enum: bool = false,
+    enum_base: ?TermId = null,
+    enum_width: ?u32 = null,
+    discrete: bool = false,
     phase: bool = false,
 }
 
@@ -351,6 +354,33 @@ fn apply(
         let rhs? = h.child(field, 0usize) else { continue; }
         let raw = h.node(rhs).unwrap();
         fc.strings.get(key).unwrap_or("") match {
+            "__flurry_enum_discrete_tag" => {
+                return error ElabErr.InvalidDeclaration while called
+                    or fn_type
+                    or attributes.discrete.*
+                    or owner.item_tag != .enum_def;
+                return error ElabErr.InvalidType while tag(source, rhs) != .lit
+                    or fc.strings.get(raw.token.ok_or(ElabErr.InvalidType)!) != "true";
+                attributes.discrete.* = true;
+            },
+
+            "__flurry_enum_base_type" or "__flurry_enum_width" => {
+                return error ElabErr.InvalidDeclaration while fn_type or owner.item_tag != .enum_def;
+                return error ElabErr.InvalidCall while not called
+                    or input.hir.node(node).unwrap().children.len != 2u32
+                    or tag(source, rhs) != .resolved_param;
+                let actual = b.child(node, 1usize)!;
+                if fc.strings.get(key) == "__flurry_enum_width" {
+                    return error ElabErr.InvalidDeclaration while attributes.enum_width.*.is_some();
+                    let width = discrete.unsigned(b, actual)!;
+                    return error ElabErr.InvalidType while width == 0u128 or width > u32.MAX.as(u128);
+                    attributes.enum_width.* = width.as(u32);
+                } else {
+                    return error ElabErr.InvalidDeclaration while attributes.enum_base.*.is_some();
+                    attributes.enum_base.* = b.resolve(actual)!;
+                }
+            },
+
             "__flurry_intrinsic_enum" => {
                 return error ElabErr.InvalidDeclaration while called
                     or fn_type

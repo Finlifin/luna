@@ -1,0 +1,102 @@
+{-
+    A leaf denotes a cube in the unsigned representation domain. Masked
+    bits are fixed. All other bits range independently over both values.
+    The declaration must establish pairwise disjointness before counting.
+-}
+use std.prelude.*;
+
+pub struct BitEncoding {
+    pub mask: u128,
+    pub value: u128,
+}
+
+derive Clone, Copy, Eq, Debug for BitEncoding;
+
+fn low_bits(width: u32) -> u128 {
+    if width == 128u32 { u128.MAX } else { 1u128.wrapping_shl(width) - 1u128 }
+}
+
+impl BitEncoding {
+    pub fn fixed(width: u32, value: u128) -> ?Self {
+        return null while width > 128u32;
+        let mask = low_bits(width);
+        return null while value > mask;
+        Self { mask: mask, value: value }
+    }
+
+    pub fn overlaps(self, other: Self) -> bool {
+        let common = builtin.math.bit_and(self.mask, other.mask);
+        let different = builtin.math.bit_xor(self.value, other.value);
+        builtin.math.bit_and(common, different) == 0u128
+    }
+
+    pub fn accepts(self, raw: u128) -> bool = builtin.math.bit_and(raw, self.mask) == self.value;
+
+    fn valid(self, width: u32) -> bool = self.mask <= low_bits(width) and self.accepts(self.value);
+}
+
+-- Accumulate the cardinality as a binary fraction of the entire domain.
+-- A cube with k fixed bits accounts for 2^-k of that domain. Carrying
+-- the last bit separately keeps a complete u128 domain representable.
+pub struct EncodingTable {
+    width: u32,
+    leaves: Vec<BitEncoding> = Vec<BitEncoding>.new(),
+    fraction: u128 = 0u128,
+    complete: bool = false,
+}
+
+impl EncodingTable {
+    pub fn new(width: u32) -> ?Self {
+        return null while width == 0u32 or width > 128u32;
+        Self { width: width }
+    }
+
+    pub fn entries(*self) -> &self Slice<BitEncoding> = self.leaves.as_slice();
+
+    pub fn append(*self, leaf: BitEncoding) -> bool
+    where
+        outcomes
+            modify(self)
+                and read(.heap)
+                and write(.heap)
+                and kill(self.leaves.buffer(), .heap)
+                and system(),
+    {
+        return false while self.complete.* or not leaf.valid(self.width.*);
+        for i in 0usize..self.leaves.len() {
+            return false while leaf.overlaps(self.leaves.get(i).unwrap());
+        }
+        self.leaves.push(leaf);
+        var mask = leaf.mask;
+        var fixed = 0u32;
+        while mask != 0u128 {
+            mask = builtin.math.bit_and(mask, mask - 1u128);
+            fixed += 1u32;
+        }
+        if fixed == 0u32 {
+            self.complete.* = true;
+        } else {
+            let delta = 1u128.wrapping_shl(128u32 - fixed);
+            self.fraction.* = self.fraction.* +% delta;
+            self.complete.* = self.fraction.* == 0u128;
+        }
+        true
+    }
+
+    pub fn exhaustive(*self) -> bool = self.complete.*;
+}
+
+test discrete_masks_reject_overlaps_and_count_the_full_unsigned_domain {
+    let even = BitEncoding { mask: 1u128, value: 0u128 }
+    let high = BitEncoding { mask: 128u128, value: 128u128 }
+    let odd = BitEncoding { mask: 1u128, value: 1u128 }
+    var set = EncodingTable.new(128u32).unwrap();
+    std.panic.assert(set.append(even));
+    std.panic.assert(not set.exhaustive());
+    std.panic.assert(not set.append(high));
+    std.panic.assert(not set.append(BitEncoding.fixed(128u32, 0u128).unwrap()));
+    std.panic.assert(set.append(odd));
+    std.panic.assert(set.exhaustive());
+    std.panic.assert(BitEncoding.fixed(8u32, 256u128).is_none());
+    std.panic.assert(BitEncoding.fixed(128u32, u128.MAX).unwrap().accepts(u128.MAX));
+}

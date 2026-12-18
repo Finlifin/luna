@@ -1,0 +1,161 @@
+{-
+    Discrete integer enums consume their entire base representation.
+    Patterns are written most-significant segment first, including digits
+    that follow a payload. An equality leaf denotes exactly one word.
+-}
+use luna_hir.HirNodeId;
+use luna_pool.{BitEncoding, EncodingTable, RawTermTag, TermId}
+use sigs.Binder;
+use std.prelude.*;
+use unit_elab.ElabErr;
+
+fn unsigned(b: *Binder, id: HirNodeId) -> !ElabErr u128 {
+    let term = b.resolve(id)!;
+    let pool = b.fc.*.pool;
+    return error ElabErr.InvalidType while not (pool.tag_of(term) matches .val_int or .val_int_big);
+    let n = flat_numbers.read(pool, term).ok_or(ElabErr.InvalidType)!;
+    return error ElabErr.InvalidType while n.negative;
+    n.magnitude
+}
+
+fn width_of(b: *Binder, base: TermId) -> !ElabErr u32 {
+    let fc = b.fc.*;
+    return fc.pool.data_of(base) while fc.pool.tag_of(base) == RawTermTag.primitive_bitvec;
+    let (width, signed) = literals.int_info(fc, base).ok_or(ElabErr.InvalidType)!;
+    return error ElabErr.InvalidType while signed;
+    width
+}
+
+struct Pattern {
+    remaining: u32,
+    step: u32,
+    mask: u128 = 0u128,
+    value: u128 = 0u128,
+}
+
+impl Pattern {
+    fn segment(*self, width: u32, value: ?u128) -> !ElabErr void {
+        return error ElabErr.InvalidPattern while width == 0u32 or width > self.remaining.*;
+        self.remaining.* -= width;
+        let raw? = value else { return; }
+        let bits = BitEncoding.fixed(width, raw).ok_or(ElabErr.InvalidPattern)!;
+        self.mask.* += bits.mask.wrapping_shl(self.remaining.*);
+        self.value.* += bits.value.wrapping_shl(self.remaining.*);
+    }
+
+    fn digits(*self, text: str, start: u64) -> !ElabErr void {
+        var at = start;
+        while at < text.byte_length() {
+            let byte = text.byte(at).unwrap();
+            at += 1u64;
+            continue while byte == 95u8;
+            let digit = byte match {
+                48u8..=57u8 => byte - 48u8,
+                65u8..=70u8 => byte - 55u8,
+                97u8..=102u8 => byte - 87u8,
+                _ => return error ElabErr.InvalidPattern,
+            }
+            self.segment(self.step.*, digit.as(u128))!;
+        }
+    }
+}
+
+fn leaf(b: *Binder, id: HirNodeId, width: u32) -> !ElabErr BitEncoding {
+    let h = b.input.hir.*;
+    let variant = h.node(id).unwrap();
+    let root = h.child(id, 0usize).ok_or(ElabErr.InvalidPattern)!;
+    if variant.flags == 5u16 {
+        return BitEncoding.fixed(width, unsigned(b, root)!).ok_or(ElabErr.InvalidPattern);
+    }
+    return error ElabErr.InvalidPattern while variant.flags != 4u16;
+    let node = h.node(root).unwrap();
+    let .pattern(pat) = node.element else { return error ElabErr.InvalidPattern; }
+    return error ElabErr.InvalidPattern while h.pat_tag(pat) != .bitvec_pat;
+    let strings = b.fc.*.strings;
+    let token = strings.get(node.token.ok_or(ElabErr.InvalidPattern)!).ok_or(ElabErr.InvalidPattern)!;
+    let step = token.byte(1u64).ok_or(ElabErr.InvalidPattern)! match {
+        98u8 or 66u8 => 1u32,
+        111u8 or 79u8 => 3u32,
+        120u8 or 88u8 => 4u32,
+        _ => return error ElabErr.InvalidPattern,
+    }
+    var result = Pattern { remaining: width, step: step }
+    result.ref.digits(token, 2u64)!;
+    for i in 0usize..node.children.len_usize() {
+        let edge = h.child(root, i).unwrap();
+        let child = h.node(edge).unwrap();
+        let .pattern(p) = child.element else { return error ElabErr.InvalidPattern; }
+        h.pat_tag(p).ok_or(ElabErr.InvalidPattern)! match {
+            .typed_pat => {
+                let field = b.resolve(b.child(edge, 1usize)!)!;
+                return error ElabErr.InvalidPattern while b.fc.*.pool.tag_of(field) != .primitive_bitvec;
+                result.ref.segment(width_of(b, field)!, null)!;
+            },
+            .const_pat => {
+                let key = child.token.ok_or(ElabErr.InvalidPattern)!;
+                result.ref.digits(strings.get(key).ok_or(ElabErr.InvalidPattern)!, 0u64)!;
+            },
+            _ => return error ElabErr.InvalidPattern,
+        }
+    }
+    return error ElabErr.InvalidPattern while result.remaining != 0u32;
+    BitEncoding { mask: result.mask, value: result.value }
+}
+
+fn analyze(b: *Binder, base_type: ?TermId, declared_width: ?u32) -> !ElabErr EncodingTable {
+    let base = base_type.ok_or(ElabErr.InvalidType)!;
+    let width = width_of(b, base)!;
+    return error ElabErr.InvalidType while declared_width.unwrap_or(width) != width;
+    var table = EncodingTable.new(width).ok_or(ElabErr.InvalidType)!;
+    var variants = Vec<HirNodeId>.new();
+    infra_headers.leaves(b.input.*, b.owner.node.*, variants.ref, 0u32)!;
+    for i in 0usize..variants.len() {
+        let item = leaf(b, variants.get(i).unwrap(), width)!;
+        return error ElabErr.InvalidPattern while not table.append(item);
+    }
+    table
+}
+
+fn inspect(source: str) -> !ElabErr EncodingTable {
+    var fc = luna_fcu.Fcu<>.new(luna_base.TargetSpec.host_x86_64_linux());
+    let prefix =
+        "pub typealias Bits<n: Integer> = .BitVec'builtin<n>; "
+        "pub pure comptime fn storage(t:Type) -> Object = { __flurry_enum_base_type:t } "
+        "pub pure comptime fn bits(n:usize) -> Object = { __flurry_enum_width:n } "
+        "pub const encoded = { __flurry_enum_discrete_tag:true } "
+        "^attrs.storage(u8) ^attrs.bits(8) ^attrs.encoded pub enum Packet { ";
+    let text = std.fmt.format("{}{}{}", prefix, source, " }");
+    let file = expr_tests.frontend(text.as_str(), fc.ref.strings);
+    var input = input.UnitInput.new(file.ref, ingest.ingest_file(fc.ref, file.ref)).unwrap();
+    input.attrs_root = file.module;
+    input.builtin_root = file.module;
+    let id = infra_tests.find(fc.ref, input, "Packet");
+    var b = Binder.open(fc.ref, input, id)!;
+    let attrs = infra_attrs.read(b.ref)!;
+    std.panic.assert(attrs.discrete);
+    analyze(b.ref, attrs.enum_base, attrs.enum_width)
+}
+
+test representation_preserves_segment_order_and_requires_disjoint_coverage {
+    var full = inspect("zero: 0b0 (lo: Bits<7>), one: 0b1 (lo: Bits<7>),").unwrap();
+    std.panic.assert(full.exhaustive());
+    var partial = inspect("none = 0, data: 0b01 (_: Bits<1>) 00101,").unwrap();
+    std.panic.assert(not partial.exhaustive());
+    let data = partial.entries()[1usize].*;
+    std.panic.assert(data.accepts(0x45u128) and data.accepts(0x65u128));
+    std.panic.assert(not data.accepts(0x44u128));
+    let invalid =
+        [
+            "bad = 256,",
+            "bad: 0b0 (x:Bits<6>),",
+            "bad: 0b0 (x:Bits<8>),",
+            "reserved = 0xa5, data: 0xA (x:Bits<4>),",
+            "first: 0b0 (x:Bits<7>), second: 0b (x:Bits<7>) 1,",
+        ];
+    for i in 0usize..invalid.len() {
+        let _ = inspect(invalid[i].*)! {
+            _ => continue,
+        }
+        std.panic.panic("invalid representation accepted");
+    }
+}
