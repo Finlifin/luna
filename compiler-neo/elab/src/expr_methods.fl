@@ -829,9 +829,22 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         let first = self.signature_term(sig, 2usize)!;
         let actual = self.value_type(receiver);
         var call = invocation;
-        if
-            fc.pool.tag_of(first) == RawTermTag.pointer and fc.pool.data_of(first) == subject.core.raw_u32()
-        {
+
+        -- A generic method keeps its own frame until its arguments
+        -- have been inferred. Compare Self in that frame, but take
+        -- the address of the actual receiver in the caller's frame.
+        var expected = subject.core;
+        if fc.pool.tag_of(first) == RawTermTag.pointer {
+            let member =
+                calls
+                    .static_target(self.unit.*.body.body, invocation.callee, invocation.witness.is_some())!;
+            if member is decl? do {
+                if (self.member_binder(decl)!) {
+                    expected = fc.pool.try_lift_under_binders(subject.core, 1u32).unwrap();
+                }
+            }
+        }
+        if fc.pool.tag_of(first) == RawTermTag.pointer and fc.pool.data_of(first) == expected.raw_u32() {
             let target = self.pointer_to(subject);
             call.receiver = if actual == subject {
                 self.emit(n, RawOp.address_of, receiver.raw_u32().as(u64), target)
@@ -965,4 +978,18 @@ test receiver_patterns_infer_interface_arguments_without_guessing_between_instan
         "Marker<u32> + Marker<bool> { x.as(Marker<bool>).tag() }";
     let exact = expr_tests.program(explicit, code.ref).unwrap();
     std.panic.assert_eq(exact.witnesses_slice().len(), 1usize);
+}
+
+test borrowed_caller_parameter_is_lifted_under_generic_method_binders {
+    var code = 0u16;
+    let body =
+        expr_tests
+            .program(
+                "trait Sink { assoc Err: Type; } "
+                "trait Show { fn show(*self, w:*W) -> !W.Err void where W :- Sink; } "
+                "fn run(x:*T, w:*W) -> !W.Err void where T :- Show, W :- Sink { x.show(w) }",
+                code.ref,
+            )
+            .unwrap();
+    std.panic.assert_eq(body.witnesses_slice().len(), 1usize);
 }
