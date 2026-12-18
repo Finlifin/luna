@@ -384,3 +384,9 @@ test native_then_patterns_evaluate_each_new_subject_once_after_left_success {
         .trace = "AB",
     );
 }
+
+test default_methods_specialize_the_receiver_apart_from_trait_parameters {
+    let dir = "compiler-neo/driver/fixtures/wave7";
+    native("default_receiver.fl", 42i32, .fixtures = dir);
+    native("default_wrapper.fl", 42i32, .fixtures = dir);
+}

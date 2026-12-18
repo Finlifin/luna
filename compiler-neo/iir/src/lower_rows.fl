@@ -160,10 +160,11 @@ impl:rows Lower {
         return error IirVerifyErr.MalformedTypeRef while not pool.contains(t.core);
         let core = value_core(pool, t.core)!;
         let env = self.renamed(t.env)!;
-        let ty = if env.is_empty() and self.args.*.is_empty() {
+        let receiver = self.out.*.key.*.self_binding();
+        let ty = if env.is_empty() and self.args.*.is_empty() and receiver.is_none() {
             TypeRef.pure_core(core)
         } else {
-            pool.try_instantiate(TypeRef.with_env(core, env), self.args.*).unwrap()
+            pool.try_instantiate(TypeRef.with_env(core, env), self.args.*, .receiver = receiver).unwrap()
         }
         if self.allocation.* is policy? do {
             return policy.resolve(pool, ty);

@@ -4,7 +4,7 @@
     A physical key erases pointer representation only in code that does
     not observe its pointee. Logical checking always visits every instance.
 -}
-use keys.{EnvAbiKind, MonoKey, PhysicalCodegenKey, RuntimeEnvShapeId}
+use keys.{EnvAbiKind, MethodReceiver, MonoKey, PhysicalCodegenKey, RuntimeEnvShapeId}
 use luna_base.{Blake3Hasher, DeclId, Digest128, ExtraSlice}
 use luna_body_ir.{BodyExprView, BodyIr, ExprId, InstanceArgs, RawOp}
 use luna_fcu.Fcu;
@@ -140,6 +140,7 @@ fn physical(
     shape: *Shape,
     args: Slice<TypeRef>,
     runtime: RuntimeEnvId,
+    receiver: ?MethodReceiver,
 ) -> PhysicalCodegenKey {
     let erase = erases_pointers(body);
     var abi = Blake3Hasher.new();
@@ -159,6 +160,12 @@ fn physical(
 
     env_hash(abi.ref, fc.pool, runtime);
     var dispatch = Blake3Hasher.new();
+    if receiver is r? do {
+        dispatch.write_str("default.receiver");
+        dispatch.write_u32(r.iface.raw_u32());
+        abi_term(dispatch.ref, fc.pool, r.subject.core, false);
+        env_hash(dispatch.ref, fc.pool, r.subject.env);
+    }
     let witnesses = body.witnesses_slice();
 
     for i in 0usize..witnesses.len() {
@@ -270,8 +277,10 @@ impl MonoQueue<fc> where quote fc: *Fcu {
     }
 
     fn carrier(*self, body: *BodyIr<>, parent: ?Instance, a: RuntimeAtom) -> !MonoErr TermId {
+        var receiver: ?Tuple<DeclId, TypeRef> = null;
         var arguments = Slice<TypeRef>.empty();
         if parent is caller? do {
+            receiver = caller.key.self_binding();
             arguments = self.arguments(caller.key).ok_or(MonoErr.InvalidArgument)!;
         }
 
@@ -300,7 +309,7 @@ impl MonoQueue<fc> where quote fc: *Fcu {
         }
 
         let local = body.locals_slice().get(a.payload_a.as(usize)).ok_or(MonoErr.DanglingEnvironment)!;
-        let owner = fc.pool.try_instantiate(local.ty, arguments).unwrap();
+        let owner = fc.pool.try_instantiate(local.ty, arguments, .receiver = receiver).unwrap();
         a.kind match {
             .field_proj =>
                 projection.field_type(fc, owner, a.payload_b).ok_or(MonoErr.DanglingEnvironment)!.core,
@@ -318,6 +327,7 @@ impl MonoQueue<fc> where quote fc: *Fcu {
         env: RuntimeEnvId,
         .caller: ?*BodyIr<> = null,
         .parent: ?Instance = null,
+        .receiver: ?MethodReceiver = null,
     ) -> !MonoErr Instance {
         let decl = body.owner.*;
         var shape = Shape { decl: decl }
@@ -330,6 +340,16 @@ impl MonoQueue<fc> where quote fc: *Fcu {
 
             let e = shape.normalize<fc>(t.env, carriers.as_slice())!;
             args.push(TypeRef.with_env(t.core, e));
+        }
+
+        var normalized: ?MethodReceiver = null;
+        var binding: ?Tuple<DeclId, TypeRef> = null;
+        if receiver is r? do {
+            return error MonoErr.InvalidArgument while not fc.pool.contains(r.subject.core);
+            let e = shape.normalize<fc>(r.subject.env, carriers.as_slice())!;
+            let subject = TypeRef.with_env(r.subject.core, e);
+            normalized = MethodReceiver { iface: r.iface, subject: subject }
+            binding = (r.iface, subject);
         }
 
         for i in 0usize..shape.atoms.len() {
@@ -353,7 +373,9 @@ impl MonoQueue<fc> where quote fc: *Fcu {
         var atoms = Vec<RuntimeAtom>.new();
 
         for i in 0usize..params.len() {
-            carriers.push(fc.pool.subst_term(params[i].ty.*, args.as_slice()).core);
+            let param = TypeRef.pure_core(params[i].ty.*);
+            carriers
+                .push(fc.pool.try_instantiate(param, args.as_slice(), .receiver = binding).unwrap().core);
             atoms.push(RuntimeAtom { kind: .rigid_param, payload_a: decl.raw_u32(), payload_b: i.as(u32) });
         }
 
@@ -362,6 +384,7 @@ impl MonoQueue<fc> where quote fc: *Fcu {
         let runtime = shape.normalize<fc>(actual, carriers.as_slice())!;
         let key = MonoKey {
             decl: decl,
+            receiver: normalized,
             type_args: self.intern_list(args.as_slice())!,
             env_shape: self.shape_id(runtime)!,
         }
@@ -378,7 +401,7 @@ impl MonoQueue<fc> where quote fc: *Fcu {
         let row = Instance {
             carried: carried,
             key: key,
-            physical: physical(fc, body, shape.ref, args.as_slice(), runtime),
+            physical: physical(fc, body, shape.ref, args.as_slice(), runtime, normalized),
             runtime: runtime,
         }
 

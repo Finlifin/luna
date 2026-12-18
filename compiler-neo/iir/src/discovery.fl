@@ -27,6 +27,7 @@ impl Discovered {
 }
 
 struct Target {
+    receiver: ?keys.MethodReceiver = null,
     decl: DeclId,
     args: Vec<TypeRef> = Vec<TypeRef>.new(),
     runtime: RuntimeEnvId = RuntimeEnvId.empty,
@@ -132,7 +133,24 @@ fn actual_env(
     pool.intern_env(atoms.as_slice())
 }
 
-fn call(pool: *SemanticPool<>, body: *BodyIr<>, id: ExprId) -> !MonoErr ?Target {
+-- A selected implementation can inherit a method. In that case the
+-- called body is owned by the interface and uses the interface's
+-- arguments, even when the implementation itself is non-generic.
+fn default_body(fc: *Fcu<>, iface: DeclId, member: DeclId) -> !MonoErr bool {
+    let row = fc.metadata(iface)! {
+        _ => return error MonoErr.InvalidWitness,
+    }
+    for i in 0usize..row.associated.len_usize() {
+        let method = fc.associated(iface, i)! {
+            _ => return error MonoErr.InvalidWitness,
+        }
+        return true while member == method;
+    }
+    false
+}
+
+fn call(fc: *Fcu<>, body: *BodyIr<>, id: ExprId) -> !MonoErr ?Target {
+    let pool = fc.pool;
     let v = BodyExprView<.body = body> { id: id }
     v match {
         .call(.simple { callee, arguments: _ }) => target(body, callee),
@@ -150,8 +168,20 @@ fn call(pool: *SemanticPool<>, body: *BodyIr<>, id: ExprId) -> !MonoErr ?Target 
 
             let first =
                 ExprId.new(body.extra_slice()[w.arguments.start_usize()].*).ok_or(MonoErr.InvalidWitness)!;
-            let t? = target(body, first)! else { return null; }
-            var candidate = from_witness(body, t.decl, r)!;
+            let method = BodyExprView<.body = body> { id: first }
+            let .call(.method { member, iface, subject, interface_arguments, ... }) = method else {
+                return error MonoErr.InvalidWitness;
+            }
+            return error MonoErr.InvalidWitness while iface != r.trait_decl or subject != r.subject;
+            var candidate = from_witness(body, member, r)!;
+            if (default_body(fc, iface, member)!) {
+                candidate.receiver = keys.MethodReceiver { iface: iface, subject: subject }
+                candidate.args.clear();
+                let params = InstanceArgs { types: interface_arguments, runtime: subject.env }
+                for i in 0usize..params.len() {
+                    candidate.args.push(params.get(body.extra_slice(), i).ok_or(MonoErr.InvalidWitness)!);
+                }
+            }
 
             if not w.runtime.is_empty() or not w.environments.is_empty() {
                 candidate.runtime = actual_env(pool, body, id, w.environments, w.runtime)!;
@@ -190,7 +220,20 @@ impl:expansion MonoQueue<fc> where quote fc: *Fcu {
         for j in 0usize..t.args.len() {
             let item = t.args.get(j).unwrap();
             let rewritten = TypeRef.with_env(item.core, rename<fc>(item.env, parent)!);
-            args.push(fc.pool.try_instantiate(rewritten, types).unwrap());
+            args
+                .push(
+                    fc
+                        .pool
+                        .try_instantiate(rewritten, types, .receiver = parent.key.self_binding())
+                        .unwrap(),
+                );
+        }
+        var receiver: ?keys.MethodReceiver = null;
+        if t.receiver.* is r? do {
+            let actual = TypeRef.with_env(r.subject.core, rename<fc>(r.subject.env, parent)!);
+            let subject =
+                fc.pool.try_instantiate(actual, types, .receiver = parent.key.self_binding()).unwrap();
+            receiver = keys.MethodReceiver { iface: r.iface, subject: subject }
         }
         let env = rename<fc>(t.runtime.*, parent)!;
         let guard? = fc.decls.body(t.decl.*) else {
@@ -199,7 +242,16 @@ impl:expansion MonoQueue<fc> where quote fc: *Fcu {
             return error MonoErr.MissingBody;
         }
         let child = guard.view();
-        let next = self.enqueue(child, args.as_slice(), env, .caller = body, .parent = parent)!;
+        let next =
+            self
+                .enqueue(
+                    child,
+                    args.as_slice(),
+                    env,
+                    .caller = body,
+                    .parent = parent,
+                    .receiver = receiver,
+                )!;
         out.push(next.physical);
     }
 
@@ -282,7 +334,7 @@ impl:expansion MonoQueue<fc> where quote fc: *Fcu {
         for i in 0usize..body.expr_count() {
             let before = out.keys.len();
 
-            if call(fc.pool, body, ExprId.new(i.as(u32)).unwrap())! is target? do {
+            if call(fc, body, ExprId.new(i.as(u32)).unwrap())! is target? do {
                 self.add_call(parent, body, target.ref, out.ref.keys)!;
             }
 

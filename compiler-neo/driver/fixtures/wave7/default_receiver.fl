@@ -1,0 +1,30 @@
+trait Pass where T {
+    fn select(self, out: T) -> T {
+        out
+    }
+
+    fn again(self) -> Self {
+        self
+    }
+}
+
+struct X {
+    n: i32,
+}
+
+struct Y {
+    n: i32,
+}
+
+impl Pass<i32> for X {}
+
+impl Pass<i32> for Y {}
+
+pub fn main() -> i32 {
+    let x = X { n: 15i32 }
+    let y = Y { n: 27i32 }
+    let z = X { n: 0i32 }
+    let a = x.as(Pass<i32>).again();
+    let b = y.as(Pass<i32>).again();
+    z.as(Pass<i32>).select(a.n + b.n)
+}

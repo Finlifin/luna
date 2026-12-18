@@ -77,13 +77,30 @@ pub enum EnvAbiKind {
 
 derive Clone, Copy, Eq, Ord, Hash, Debug for EnvAbiKind;
 
+-- A default body binds Self to a receiver independently of the trait's
+-- indexed parameters. The receiver never consumes a positional slot.
+pub struct MethodReceiver {
+    pub iface: DeclId,
+    pub subject: luna_pool.TypeRef,
+}
+
+derive Clone, Copy, Eq, Hash, Debug for MethodReceiver;
+
 pub struct MonoKey {
+    pub receiver: ?MethodReceiver = null,
     pub decl: DeclId,
     pub type_args: ExtraSlice,
     pub env_shape: RuntimeEnvShapeId,
 }
 
 derive Clone, Copy, Eq, Hash, Debug for MonoKey;
+
+impl MonoKey {
+    fn self_binding(self) -> ?Tuple<DeclId, luna_pool.TypeRef> {
+        let r = self.receiver?;
+        (r.iface, r.subject)
+    }
+}
 
 pub struct PhysicalCodegenKey {
     pub decl: DeclId,
