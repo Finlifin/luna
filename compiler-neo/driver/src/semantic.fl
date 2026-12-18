@@ -121,7 +121,6 @@ fn compile_resolved(
     -- Keep the scratch slabs and frozen terms out of revision state.
     var memo = luna_comptime.ComptimeMemo.new();
     var items = luna_elab.LanguageItems.new();
-    var inputs = Vec<UnitInput>.new();
     var cursor = 0u32;
 
     if revision is edit? do {
@@ -157,7 +156,6 @@ fn compile_resolved(
         }
 
         ranges.push(range);
-        inputs.push(input);
     }
 
     let snapshot = luna_elab.BuildInputs.capture(fc, build_mode)! {
@@ -165,47 +163,55 @@ fn compile_resolved(
     }
 
     let source_names = luna_elab.SourceNames.collect(files.as_slice(), ranges.as_slice());
-    for i in 0usize..inputs.len() {
-        inputs[i].build_inputs.* = snapshot;
-        inputs[i].source_names.* = source_names.ref;
-        inputs[i].links.* = links.ref;
-        inputs[i].memo.* = memo.ref;
-        inputs[i].files.* = files.as_slice();
-        inputs[i].ranges.* = ranges.as_slice();
-        inputs[i].sysroot_count.* = sysroot_count;
-        inputs[i].builtin_root.* = builtin_root;
-        inputs[i].attrs_root.* = attrs_root;
-        inputs[i].package_names.* = names.as_slice();
-        inputs[i].module_names.* = paths.as_slice();
-        inputs[i].package_name.* = names.get(files[i].pkg.*.index());
-        inputs[i].module_name.* = paths.get(files[i].module.*.index());
-    }
 
-    -- All HIR and dense intervals are fixed for this revision. Workers
-    -- only borrow the index and keep their local proof overlays private.
-    if inputs.get(0usize) is source? do {
-        items = luna_elab.LanguageItems.collect(fc, source);
+    -- Worker views must expire before their owners can move into
+    -- the deferred pipeline session, including on early returns.
+    let projections = do {
+        var inputs = Vec<UnitInput>.new();
+        for i in 0usize..files.len() {
+            var input = UnitInput.new(files[i], ranges[i].*).unwrap();
+            input.build_inputs = snapshot;
+            input.source_names = source_names.ref;
+            input.links = links.ref;
+            input.memo = memo.ref;
+            input.files = files.as_slice();
+            input.ranges = ranges.as_slice();
+            input.sysroot_count = sysroot_count;
+            input.builtin_root = builtin_root;
+            input.attrs_root = attrs_root;
+            input.package_names = names.as_slice();
+            input.module_names = paths.as_slice();
+            input.package_name = names.get(files[i].pkg.*.index());
+            input.module_name = paths.get(files[i].module.*.index());
 
-        for i in 0usize..inputs.len() {
-            inputs[i].language_items.* = items.ref;
+            -- The first complete view covers every file and dense interval.
+            -- Build the shared index before publishing any borrow of it.
+            if i == 0usize {
+                items = luna_elab.LanguageItems.collect(fc, input);
+            }
+            input.language_items = items.ref;
+            inputs.push(input);
         }
+
+        if revision is edit? do {
+            edit.trace(fc, inputs.as_slice());
+        }
+
+        analyze(fc, inputs.as_slice(), jobs, fuel, discard, .revision = revision)!;
+        let projections = pipeline_session.discover(fc, inputs.as_slice())!;
+        if bindings is output? do {
+            if not inputs.is_empty() {
+                output.world.* = luna_elab.protocol_overlay<fc>(inputs.get(0usize).unwrap());
+            }
+
+            if standard is pkg? do {
+                output.allocation.* = allocation.bound_policy(fc, pkg, inputs.as_slice());
+            }
+        }
+        projections
     }
 
-    if revision is edit? do {
-        edit.trace(fc, inputs.as_slice());
-    }
-
-    analyze(fc, inputs.as_slice(), jobs, fuel, discard, .revision = revision)!;
-    let projections = pipeline_session.discover(fc, inputs.as_slice())!;
     if bindings is output? do {
-        if not inputs.is_empty() {
-            output.world.* = luna_elab.protocol_overlay<fc>(inputs.get(0usize).unwrap());
-        }
-
-        if standard is pkg? do {
-            output.allocation.* = allocation.bound_policy(fc, pkg, inputs.as_slice());
-        }
-
         if not projections.is_empty() {
             output.pipeline.jobs.* = projections;
             output.pipeline.sources.* =
