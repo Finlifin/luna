@@ -263,6 +263,21 @@ fn implementation_value(b: *Binder, name: SymId) -> !ElabErr ?TermId {
     associated_value(b, member, body)!
 }
 
+fn method_for_impl(b: *Binder, name: SymId) -> !ElabErr ?DeclId {
+    let h = b.input.hir.*;
+    let owner = b.owner.node.*;
+    var found: ?DeclId = null;
+    for i in 0usize..h.node(owner).unwrap().children.len_usize() {
+        let id = b.child(owner, i)!;
+        let .item(item) = h.element(id).unwrap() else { continue; }
+        let method = h.owner(item).unwrap();
+        continue while method.name != name;
+        return error ElabErr.InvalidDeclaration while found.is_some() or not (method.item_tag matches .fn_def or .fn_decl);
+        found = b.input.*.decl(item.index()).ok_or(ElabErr.InvalidDeclaration)!;
+    }
+    found
+}
+
 -- Slot numbers are the indexes in Fcu.associated, including methods.
 -- A method-only suffix needs no storage. Never enumerate impl members to
 -- determine slot numbers: they may be reordered and defaults omitted.
@@ -310,13 +325,17 @@ fn associated_slots(b: *Binder, iface: DeclId, subject: TermId, args: Slice<Term
         let .item(item) = hir.element(node).unwrap() else { continue; }
         let declaration = hir.owner(item).unwrap();
         let member = file.decl(item.index()).unwrap();
-        if declaration.item_tag != .assoc_decl {
-            skipped.push(member);
-            continue;
-        }
         var child = scope.nested(member)!;
         let phase = parent.modifiers.is_comptime or infra_attrs.read(child.ref)!.phase;
         if phase != b.owner.modifiers.is_comptime.* {
+            skipped.push(member);
+            continue;
+        }
+        if declaration.item_tag != .assoc_decl {
+            if declaration.item_tag matches .fn_def or .fn_decl {
+                let method = method_for_impl(b, declaration.name)!;
+                return error ElabErr.InvalidDeclaration while method.is_none() and declaration.body.is_none();
+            }
             skipped.push(member);
             continue;
         }

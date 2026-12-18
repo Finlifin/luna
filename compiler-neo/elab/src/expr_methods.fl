@@ -280,10 +280,22 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             .local_impl(i) => DeclId.new(i).unwrap(),
             _ => interface,
         }
-        let d? = self.method_id(owner, name) else { return error ElabErr.UnknownName; }
+        let contract = self.method_id(interface, name);
+        let provided = self.method_id(owner, name);
+        let d = if provided is method? do {
+            method
+        } else {
+            -- A default keeps the selected implementation as evidence.
+            -- Its body and binders belong to the trait declaration.
+            let member = contract.ok_or(ElabErr.UnknownName)!;
+            let file = self.input.*.for_decl(member).ok_or(ElabErr.UnknownName)!;
+            let item = file.owner(member).ok_or(ElabErr.InvalidDeclaration)!;
+            return error ElabErr.UnknownName while item.body.is_none();
+            member
+        }
         let original = self.signature(d)!;
         let inputs = self.witness_inputs(record)!;
-        let subst = if owner == interface { arguments } else { inputs.as_slice() }
+        let subst = if contract == d { arguments } else { inputs.as_slice() }
         let sig = self.member_signature(original, interface, t, subst, .member = d)!;
         var words = Vec<BodyOperand>.new();
         words.push(.decl(interface));
@@ -298,7 +310,7 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             callee: method,
             receiver: receiver,
             witness: slot,
-            contract: self.method_id(interface, name),
+            contract: contract,
             subject: t,
             by_ref: record.phase == .comptime_phase and receiver.is_some(),
         }
@@ -517,4 +529,24 @@ test assumed_trait_receivers_reject_different_owners {
                 code.ref,
             );
     std.panic.assert(bad matches error ElabErr.TypeMismatch);
+}
+
+test default_trait_methods_use_interface_binders_and_the_selected_witness {
+    var code = 0u16;
+    let body =
+        expr_tests
+            .program(
+                "trait Source where T { fn keep(self, x:T) -> T { x } } struct Reader {} impl Source<u32> for Reader {} fn read(r:Reader) -> u32 { r.as(Source<u32>).keep(42u32) }",
+                code.ref,
+            )
+            .unwrap();
+    let record = body.witnesses_slice()[0usize].*;
+    std.panic.assert(record.kind matches .frozen_impl(_));
+    let call = calls.witness_call(body.ref);
+    let id = ExprId.new(body.extra_slice()[call.arguments.start_usize()].*).unwrap();
+    let view = luna_body_ir.BodyExprView<.body = body.ref> { id: id }
+    let .call(.method { member, iface, ... }) = view else { std.panic.panic("missing default method"); }
+    std.panic.assert_eq(iface, record.trait_decl);
+    std.panic.assert(member != iface);
+    std.panic.assert_eq(call.actuals().unwrap().len, 2u32);
 }

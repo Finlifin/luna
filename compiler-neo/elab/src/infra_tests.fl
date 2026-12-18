@@ -1113,3 +1113,16 @@ test caller_evidence_for_an_applied_trait_dispatches_the_declared_method {
             );
     std.panic.assert(wrong matches error _);
 }
+
+test required_trait_methods_must_be_supplied_exactly_once {
+    var code = 0u16;
+    let missing = expr_tests.program("trait Required { fn read(self) -> u8; } struct X {} impl Required for X {} fn run() {}", code.ref);
+    std.panic.assert(missing matches error unit_elab.ElabErr.InvalidDeclaration);
+    let repeated =
+        expr_tests
+            .program(
+                "trait Required { fn read(self) -> u8; } struct X {} impl Required for X { fn read(self) -> u8 { 1u8 } fn read(self) -> u8 { 2u8 } } fn run() {}",
+                code.ref,
+            );
+    std.panic.assert(repeated matches error unit_elab.ElabErr.InvalidDeclaration);
+}
