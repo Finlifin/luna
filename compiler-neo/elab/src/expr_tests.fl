@@ -843,3 +843,35 @@ test projected_index_assignment_materializes_the_address_once {
     }
     std.panic.assert_eq(calls, 1usize);
 }
+
+test pointer_receiver_adaptation_reuses_the_original_place {
+    var code = 0u16;
+    let direct = program("struct Cell { x:u32, } impl Cell { fn bump(*self) { self.x.* += 1; } } fn run(p:*Cell) { p.bump(); }", code.ref).unwrap();
+    std.panic.assert(not contains(direct.ref, RawOp.ADDRESS_OF));
+    std.panic.assert(not contains(direct.ref, RawOp.READ_PTR));
+    let local =
+        program("struct Cell { x:u32, } impl Cell { fn bump(*self) { self.x.* += 1; } } fn run() { let v = Cell { x: 42 }; v.bump(); }", code.ref)
+            .unwrap();
+    std.panic.assert(contains(local.ref, RawOp.ADDRESS_OF));
+    let by_value = program("struct Cell { x:u32, } impl Cell { fn take(self) -> u32 { self.x } } fn run(p:*Cell) -> u32 { p.take() }", code.ref);
+    std.panic.assert(by_value matches error ElabErr.TypeMismatch);
+}
+
+test pointer_receiver_adaptation_checks_generic_and_trait_heads {
+    var code = 0u16;
+    let generic =
+        program(
+            "struct Cell where T { x:T, } impl Cell<T> where T { fn peek(*self) -> T { self.x.* } } fn run(p:**Cell<u32>) -> u32 { p.peek() }",
+            code.ref,
+        )
+            .unwrap();
+    std.panic.assert(contains(generic.ref, RawOp.READ_PTR));
+    let via_trait =
+        program(
+            "struct Cell { x:u32, } trait Get { fn get(*self) -> u32; } impl Get for Cell { fn get(*self) -> u32 { self.x.* } } fn run(p:*Cell) -> u32 { p.get() }",
+            code.ref,
+        )
+            .unwrap();
+    std.panic.assert(contains(via_trait.ref, RawOp.CALL_TRAIT_WITNESS));
+    std.panic.assert_eq(via_trait.witnesses_slice().len(), 1usize);
+}
