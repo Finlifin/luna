@@ -79,8 +79,8 @@ fn run(fc: *Fcu<>, workers: usize, count: usize, cycle: u32, gate: *Barrier) {
 }
 
 fn check_dag(workers: usize) -> Digest128 {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
     let gate = Barrier.new(workers);
+    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
     run(fc.ref, workers, 64usize, 0u32, gate.ref);
     var sources = SourceMap<>.new();
     let diags = fc.take_diagnostics().sorted(sources.ref);
@@ -110,8 +110,8 @@ test parallel_single_flight {
 }
 
 fn cycle_test(n: usize) {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
     let gate = Barrier.new(n);
+    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
     run(fc.ref, n, n, n.as(u32), gate.ref);
     let graph = fc.ref.wait_graph;
     std.panic.assert_eq(graph.cycle_count(), 1usize);
@@ -430,6 +430,7 @@ impl Task for Rendezvous {
 }
 
 test parked_worker_steals_without_leaking_observations {
+    let gate = Barrier.new(2usize);
     var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
     let id = fc.ref.decls.add();
     std
@@ -443,7 +444,6 @@ test parked_worker_steals_without_leaking_observations {
                     luna_pool.TypeId.from_term(fc.ref.pool, luna_pool.TermId.ty_u32).unwrap(),
                 ),
         );
-    let gate = Barrier.new(2usize);
     var threads = ThreadPool<Rendezvous>.new(2usize)! {
         _ => std.panic.panic("worker startup"),
     }

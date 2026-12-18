@@ -196,6 +196,7 @@ fn check_symbol_record(fc: *Fcu<>, lane: u8, text: str) -> !FlimgErr TermId {
 }
 
 fn produce(path: str, workers: usize) -> !FlimgErr Tuple<Digest256, Digest128, Digest128, String<>> {
+    var calls = AtomicU64.new(0u64);
     var producer = Fcu<>.new(TargetSpec.host_x86_64_linux());
     let _ = symbol_record(producer.ref, "x");
     let record_name = producer.ref.strings.intern("Frame").unwrap();
@@ -207,7 +208,6 @@ fn produce(path: str, workers: usize) -> !FlimgErr Tuple<Digest256, Digest128, D
     let member = producer.ref.decls.add(.name = fn_name, .exported = true);
     let hidden = producer.ref.decls.add();
     let functions = [member, hidden];
-    var calls = AtomicU64.new(0u64);
     var sources = SourceMap<>.new();
     let file = sources.add("frames.fl", "fn forward(value: Frame) -> Frame { value }")! {
         _ => std.panic.panic("sources"),
