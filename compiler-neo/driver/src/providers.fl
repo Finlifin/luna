@@ -96,7 +96,12 @@ fn ensure_fn_body(pt: *PerThread<fc>, input: UnitInput, id: DeclId) -> !QueryErr
         )
 }
 
-fn ensure_impl_bucket(pt: *PerThread<fc>, input: UnitInput, builder: *ImplIndexBuilder) -> !QueryErr UnitResult where quote fc: *Fcu {
+fn ensure_impl_bucket(
+    pt: *PerThread<fc>,
+    input: UnitInput,
+    builder: *ImplIndexBuilder,
+    pending: *Vec<luna_elab.SignatureObligation>,
+) -> !QueryErr UnitResult where quote fc: *Fcu {
     pt
         .ensure_unit(
             AnalUnit.of(.impl_bucket, input.range.start),
@@ -110,15 +115,15 @@ fn ensure_impl_bucket(pt: *PerThread<fc>, input: UnitInput, builder: *ImplIndexB
                         let bytes = sig.digest.bytes;
                         hash.write_bytes(bytes.as_slice());
                     }
-                    add_impls<fc>(input, builder)!;
+                    add_impls<fc>(input, builder, pending)!;
                     UnitResult { handle: key.id, digest: hash.finish_128() }
                 },
         )
 }
 
-fn add_impls(input: UnitInput, builder: *ImplIndexBuilder) -> !QueryErr void where quote fc: *Fcu {
+fn add_impls(input: UnitInput, builder: *ImplIndexBuilder, pending: *Vec<luna_elab.SignatureObligation>) -> !QueryErr void where quote fc: *Fcu {
     var diags = Vec<luna_base.CompilerDiag<>>.new();
-    let attempt = luna_elab.collect_impls(fc, input, builder)# {
+    let attempt = luna_elab.collect_impls(fc, input, builder, .pending = pending)# {
         emit_diag(d) => frontend.record(diags.ref, d),
     }
     while diags.pop() is d? do {
@@ -149,4 +154,17 @@ fn ensure_const_val(pt: *PerThread<fc>, input: UnitInput, id: DeclId, fuel: u64)
                     product(fc, value)
                 },
         )
+}
+
+fn validate_signatures(fc: *Fcu<>, inputs: Slice<UnitInput>, pending: Slice<luna_elab.SignatureObligation>) -> !QueryErr void {
+    var diags = Vec<luna_base.CompilerDiag<>>.new();
+    let attempt = luna_elab.validate_methods(fc, inputs, pending)# {
+        emit_diag(d) => frontend.record(diags.ref, d),
+    }
+    while diags.pop() is d? do {
+        fc.report(d);
+    }
+    attempt! {
+        _ => return error QueryErr.Failed,
+    }
 }

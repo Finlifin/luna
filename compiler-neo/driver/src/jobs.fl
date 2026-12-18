@@ -77,15 +77,31 @@ fn signatures(fc: *Fcu<>, inputs: Slice<UnitInput>, threads: *ThreadPool<Job>) -
 
 fn index_impls(fc: *Fcu<>, inputs: Slice<UnitInput>) -> !DriverErr void {
     var builder = ImplIndexBuilder.new();
+    var pending = Vec<luna_elab.SignatureObligation>.new();
     var failed = false;
     do {
         var pt = PerThread<fc>.new(0u8);
+
+        -- The resolver follows projections across interface boundaries.
+        -- Register all member ordinals before asking it to walk those chains.
+        for i in 0usize..inputs.len() {
+            let file = inputs[i].*;
+            for j in 0usize..file.range.len_usize() {
+                continue while file.hir.owners_slice()[j].item_tag.* != .trait_def;
+                let _ = ensure_decl_sig(pt.ref, file, file.decl(j).unwrap())! {
+                    _ => {
+                        failed = true;
+                        continue;
+                    },
+                }
+            }
+        }
         for i in 0usize..inputs.len() {
             let input = inputs[i].*;
             for j in 0usize..input.range.len_usize() {
                 let tag = input.hir.owners_slice()[j].item_tag.*;
                 continue while not (tag matches .impl_def or .impl_trait_def);
-                let _ = ensure_impl_bucket(pt.ref, input, builder.ref)! {
+                let _ = ensure_impl_bucket(pt.ref, input, builder.ref, pending.ref)! {
                     _ => {
                         failed = true;
                         break;
@@ -100,6 +116,17 @@ fn index_impls(fc: *Fcu<>, inputs: Slice<UnitInput>) -> !DriverErr void {
     -- Consumers may never observe a partially collected index.
     return error DriverErr.CompilationFailed while failed;
     fc.impl_index.* = builder.freeze();
+
+    -- Cross-trait projections require the complete candidate set. No
+    -- worker can issue a body query until every signature is discharged.
+    if not pending.is_empty() {
+        providers.validate_signatures(fc, inputs, pending.as_slice())! {
+            _ => {
+                fc.impl_index.* = luna_fcu.FrozenImplIndex.new();
+                return error DriverErr.CompilationFailed;
+            },
+        }
+    }
 }
 
 fn analyze(fc: *Fcu<>, inputs: Slice<UnitInput>, jobs: u16, fuel: u64, discard: bool, .revision: ?*revisions.Revision = null) -> !DriverErr void {

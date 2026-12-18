@@ -1126,3 +1126,133 @@ test required_trait_methods_must_be_supplied_exactly_once {
             );
     std.panic.assert(repeated matches error unit_elab.ElabErr.InvalidDeclaration);
 }
+
+test implementation_signatures_specialize_receivers_and_associated_types {
+    var code = 0u16;
+    let accepted =
+        expr_tests
+            .program(
+                "trait Reading where T { fn fetch(*self, x:T) -> ?Item; assoc Item: Type; } struct Sensor {} impl Reading<u32> for Sensor { fn fetch(*self, x:u32) -> ?u8 { null } assoc Item:Type = u8; } fn main() {}",
+                code.ref,
+            );
+    std.panic.assert(accepted matches _!);
+    let wrong =
+        expr_tests
+            .program(
+                "trait Reading { fn read(*self) -> u32; } struct Gauge {} impl Reading for Gauge { fn read(*self) -> u64 { 3u64 } } fn main() {}",
+                code.ref,
+            );
+    std.panic.assert(wrong matches error unit_elab.ElabErr.TypeMismatch);
+    let wrong_arg =
+        expr_tests
+            .program(
+                "trait Reading { assoc Input: Type; fn read(*self, x:Input); } struct Gauge {} impl Reading for Gauge { assoc Input: Type = u8; fn read(*self, x:u32) {} } fn main() {}",
+                code.ref,
+            );
+    std.panic.assert(wrong_arg matches error unit_elab.ElabErr.TypeMismatch);
+}
+
+test implementation_signatures_can_strengthen_result_guarantees {
+    var code = 0u16;
+    let narrower =
+        expr_tests
+            .program(
+                "enum ReadErr { Missing, } enum IoErr { Failed, } trait Read { fn read(self) -> ![ReadErr, IoErr] u32; } struct Device {} impl Read for Device { fn read(self) -> !IoErr u32 { 3u32 } } fn main() {}",
+                code.ref,
+            );
+    std.panic.assert(narrower matches _!);
+    let wider =
+        expr_tests
+            .program(
+                "enum ReadErr { Missing, } trait Read { fn read(self) -> u32; } struct Device {} impl Read for Device { fn read(self) -> !ReadErr u32 { 3u32 } } fn main() {}",
+                code.ref,
+            );
+    std.panic.assert(wider matches error unit_elab.ElabErr.TypeMismatch);
+}
+
+test implementation_signatures_separate_effects_and_errors {
+    var code = 0u16;
+    let narrow =
+        expr_tests
+            .program(
+                "effect ask() -> u8; effect reply() -> u8; trait Read { fn read(self) -> #[ask, reply] u8; } struct Device {} impl Read for Device { fn read(self) -> #ask u8 { ask()# } } fn main() {}",
+                code.ref,
+            );
+    std.panic.assert(narrow matches _!);
+    let extra =
+        expr_tests
+            .program(
+                "effect ask() -> u8; effect reply() -> u8; trait Read { fn read(self) -> #ask u8; } struct Device {} impl Read for Device { fn read(self) -> #reply u8 { reply()# } } fn main() {}",
+                code.ref,
+            );
+    std.panic.assert(extra matches error unit_elab.ElabErr.TypeMismatch);
+    let changed =
+        expr_tests
+            .program(
+                "effect ask() -> u8; enum IoErr { Bad, } trait Read { fn read(self) -> #ask u8; } struct Device {} impl Read for Device { fn read(self) -> !IoErr u8 { 3u8 } } fn main() {}",
+                code.ref,
+            );
+    std.panic.assert(changed matches error unit_elab.ElabErr.TypeMismatch);
+}
+
+fn inherited_item_result(text: str) -> bool {
+    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let file = frontend(text, fc.ref.strings);
+    let input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
+    do {
+        var pt = PerThread<fc.ref>.new(0u8);
+        register(input, pt.ref);
+    }
+    var builder = ImplIndexBuilder.new();
+    var pending = Vec<infra_methods.SignatureObligation>.new();
+    let accepted = collect_impls(fc.ref, input, builder.ref, .pending = pending.ref)# {
+        emit_diag(_) => std.panic.panic("unexpected early projection diagnostic"),
+    }
+    accepted.unwrap();
+    std.panic.assert_eq(pending.len(), 1usize);
+    fc.ref.impl_index.* = builder.freeze();
+    let files = [input];
+    let done = infra_methods.validate_methods(fc.ref, files.as_slice(), pending.as_slice())# {
+        emit_diag(_) => {},
+    }
+    done matches _!
+}
+
+test implementation_signatures_discharge_supertrait_projections_after_index_freeze {
+    std
+        .panic
+        .assert(
+            inherited_item_result(
+                "trait Stream { assoc Item: Type; } trait Step :- Stream { fn next(*self) -> ?Self.Item; } struct Boxed where T {} impl Step for Boxed<T> where T { fn next(*self) -> ?T { null } } impl Stream for Boxed<T> where T { assoc Item:Type = T; }",
+            ),
+        );
+    std
+        .panic
+        .assert(
+            not inherited_item_result(
+                "trait Stream { assoc Item: Type; } trait Step :- Stream { fn next(*self) -> ?Self.Item; } struct Boxed where T {} impl Step for Boxed<T> where T { fn next(*self) -> ?u64 { null } } impl Stream for Boxed<T> where T { assoc Item:Type = T; }",
+            ),
+        );
+}
+
+test implementation_signatures_prefer_lexical_associated_items_to_package_definitions {
+    var code = 0u16;
+    let result =
+        expr_tests
+            .program(
+                "struct Product {} trait Factory { assoc Product: Type; fn create(self) -> Product; } struct Source {} impl Factory for Source { assoc Product: Type = u32; fn create(self) -> u32 { 42u32 } } fn run(f: Source) -> u32 { f.create() }",
+                code.ref,
+            )
+            .unwrap();
+    std.panic.assert_eq(result.witnesses_slice().len(), 1usize);
+}
+
+test implementation_signatures_preserve_the_last_rigid_supertrait_projection {
+    std
+        .panic
+        .assert(
+            inherited_item_result(
+                "trait Stream { assoc Item: Type; } trait Step :- Stream { fn next(*self) -> ?Self.Item; } struct Boxed where T {} impl Step for Boxed<T> where T :- Step { fn next(*self) -> ?T.Item { null } } impl Stream for Boxed<T> where T :- Stream { assoc Item: Type = T.Item; }",
+            ),
+        );
+}

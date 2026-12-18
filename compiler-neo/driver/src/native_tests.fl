@@ -246,7 +246,9 @@ test invalid_optional_witnesses_cannot_reach_llvm {
             "use builtin.OptionCase; newtype X = u32; impl OptionCase for X { pure fn option_case_is_some(*self) -> bool { self.*.as(u32) != 7u32 } unsafe fn option_case_null() -> Self { 7u32.as(X) } }",
             "use builtin.OptionCase; newtype X = u32; unsafe impl OptionCase for X { pure fn option_case_is_some(*self) -> bool { self.*.as(u32) != 7u32 } unsafe fn option_case_null() -> u32 { 7u32 } }",
         ];
-    let codes = [5201u16, 7601u16];
+
+    -- A malformed trait declaration must fail before optional lowering,
+    -- even when no LLVM generation has been requested.
     var options = SessionOptions.default_options();
     options.no_cache = true;
     var engine = DriverEngine<>.new(options);
@@ -254,10 +256,14 @@ test invalid_optional_witnesses_cannot_reach_llvm {
         var source = String<>.from_str(cases[i].*);
         source.push_str(" pub fn empty() -> ?X { null }");
         std.fs.write_str(request.path, source.as_str()).unwrap();
+        let checked = engine.execute_semantic(.check_cmd, request).unwrap();
+        std.panic.assert_eq(checked.exit_code, 1i32);
+        std.panic.assert_eq(checked.diagnostics[0usize].code.*.number, 5201u16);
         let reply = engine.execute_semantic(.dump_cmd(.llvm), request).unwrap();
         std.fs.remove_file(request.path).unwrap();
         std.panic.assert_eq(reply.exit_code, 1i32);
-        std.panic.assert_eq(reply.diagnostics[0usize].code.*.number, codes[i].*);
+        std.panic.assert_eq(reply.diagnostics[0usize].code.*.number, 5201u16);
+        std.panic.assert(reply.payload.as_str().is_empty());
     }
 }
 

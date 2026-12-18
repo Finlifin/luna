@@ -80,6 +80,11 @@ impl:types Binder {
                 -- A resolved source declaration owns its identity even
                 -- when its spelling also names a primitive in the prelude.
                 if input.resolved(id) is decl? do {
+                    if node.children.is_empty() {
+                        if self.lexical_associate(name)! is projection? do {
+                            return projection;
+                        }
+                    }
                     return self.named(decl);
                 }
                 if ty == .projection {
@@ -211,6 +216,25 @@ impl:types Binder {
         let bound = i32.MAX.as(u128) + negative.select(1u128, 0u128);
         return literals.wide_integer(fc, value, negative) while value > bound;
         pool.alloc_term(RawTermTag.VAL_INT, if negative { 0u32.wrapping_sub(value.as(u32)) } else { value.as(u32) })
+    }
+
+    -- Package name resolution precedes associated-item elaboration.
+    -- A bare name in a member signature first denotes the enclosing
+    -- interface's own associated declaration. A qualified path still
+    -- identifies its resolved module declaration.
+    fn lexical_associate(*self, name: SymId) -> !ElabErr ?TermId {
+        if self.owner.item_tag.* matches .trait_def or .impl_trait_def {
+            let member? = self.member(self.decl.*, name) else { return null; }
+            let item = self.input.*.owner(member).ok_or(ElabErr.InvalidDeclaration)!;
+            return null while item.item_tag != .assoc_decl;
+            return self.self_projection(name);
+        }
+        let parent? = self.parent() else { return null; }
+        let scope = self.input.*.owner(parent).ok_or(ElabErr.InvalidDeclaration)!;
+        return null while scope.item_tag == .mod_def;
+        var outer = self.nested(parent)!;
+        outer.frames = self.outer_frames();
+        outer.lexical_associate(name)
     }
 
     fn binding(*self, name: SymId) -> !ElabErr ?TermId {

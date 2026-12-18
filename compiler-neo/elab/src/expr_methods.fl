@@ -161,40 +161,8 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
     }
 
     fn member_signature(*self, original: TermId, iface: DeclId, t: TypeRef, args: Slice<TypeRef>, .member: ?DeclId = null) -> !ElabErr TermId {
-        -- A method binder protects its own parameters while the outer
-        -- receiver substitution crosses the entire function signature.
         let nested = member.is_some() and self.member_binder(member.unwrap())!;
-        if nested {
-            return fc.pool.try_instantiate(TypeRef.with_env(original, t.env), args, .receiver = (iface, t)).unwrap().core;
-        }
-        let specialized = original;
-        let sig? = self.callable(specialized) else { return error ElabErr.InvalidCall; }
-        let count = fc.pool.extra_word(sig, 1usize).unwrap().as(usize);
-        var words = Vec<u32>.new();
-        var changed = false;
-        for i in 0usize..fc.pool.extra_slice(sig).len_usize() {
-            let raw = fc.pool.extra_word(sig, i).unwrap();
-            var word = raw;
-            if i == 0usize or (i >= 2usize and i < count + 2usize) {
-                let part = TermId.from_raw(raw).ok_or(ElabErr.InvalidType)!;
-                let actual = fc.pool.try_instantiate(TypeRef.with_env(part, t.env), args, .receiver = (iface, t)).unwrap();
-                word = actual.core.raw_u32();
-                changed = changed or raw != word;
-            }
-            words.push(word);
-        }
-        return specialized while not changed;
-        let rebuilt = fc.pool.intern(RawTermTag.FUNCTION, 0u32, words.as_slice());
-        self.wrap_signature(specialized, rebuilt)
-    }
-
-    fn wrap_signature(*self, original: TermId, sig: TermId) -> !ElabErr TermId {
-        let tag = fc.pool.tag_of(original);
-        return sig while tag == RawTermTag.FUNCTION;
-        return error ElabErr.InvalidType while tag.raw < RawTermTag.COMPTIME_FUNCTION.raw or tag.raw > RawTermTag.NF_FUNCTION.raw;
-        let child = TermId.from_raw(fc.pool.data_of(original)).ok_or(ElabErr.InvalidType)!;
-        let wrapped = self.wrap_signature(child, sig)!;
-        fc.pool.alloc_term(tag, wrapped.raw_u32())
+        infra_methods.specialize(fc, original, iface, t, args, nested)
     }
 
     fn visible_trait(*self, iface: DeclId) -> bool {

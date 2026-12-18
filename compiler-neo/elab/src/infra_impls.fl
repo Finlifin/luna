@@ -281,10 +281,18 @@ fn method_for_impl(b: *Binder, name: SymId) -> !ElabErr ?DeclId {
 -- Slot numbers are the indexes in Fcu.associated, including methods.
 -- A method-only suffix needs no storage. Never enumerate impl members to
 -- determine slot numbers: they may be reordered and defaults omitted.
-fn associated_slots(b: *Binder, iface: DeclId, subject: TermId, args: Slice<TermId>, out: *Vec<TermId>) -> !ElabErr usize {
+fn associated_slots(
+    b: *Binder,
+    iface: DeclId,
+    subject: TermId,
+    args: Slice<TermId>,
+    out: *Vec<TermId>,
+    pending: ?*Vec<infra_methods.SignatureObligation>,
+) -> !ElabErr usize {
     let fc = b.fc.*;
     var filled = 0usize;
     var skipped = Vec<DeclId>.new();
+    var methods = Vec<infra_methods.MethodPair>.new();
     let file? = b.input.*.for_decl(iface) else {
         let meta = fc.metadata(iface)! {
             _ => return error ElabErr.InvalidDeclaration,
@@ -334,7 +342,11 @@ fn associated_slots(b: *Binder, iface: DeclId, subject: TermId, args: Slice<Term
         if declaration.item_tag != .assoc_decl {
             if declaration.item_tag matches .fn_def or .fn_decl {
                 let method = method_for_impl(b, declaration.name)!;
-                return error ElabErr.InvalidDeclaration while method.is_none() and declaration.body.is_none();
+                if method is implementation? do {
+                    methods.push(infra_methods.MethodPair { contract: member, implementation: implementation });
+                } else {
+                    return error ElabErr.InvalidDeclaration while declaration.body.is_none();
+                }
             }
             skipped.push(member);
             continue;
@@ -351,10 +363,13 @@ fn associated_slots(b: *Binder, iface: DeclId, subject: TermId, args: Slice<Term
             out.push(associated_value(scope.ref, member, body)!);
         }
     }
+    for i in 0usize..methods.len() {
+        infra_methods.check(b, iface, subject, actuals.as_slice(), out.as_slice(), methods.get(i).unwrap(), pending)!;
+    }
     filled
 }
 
-fn entry_for(b: *Binder, builder: *ImplIndexBuilder) -> !ElabErr ImplEntry {
+fn entry_for(b: *Binder, builder: *ImplIndexBuilder, .pending: ?*Vec<infra_methods.SignatureObligation> = null) -> !ElabErr ImplEntry {
     let row = b.owner.*;
     let hir = b.input.hir.*;
     let inherent = row.item_tag == .impl_def;
@@ -408,7 +423,7 @@ fn entry_for(b: *Binder, builder: *ImplIndexBuilder) -> !ElabErr ImplEntry {
         }
     }
     if not inherent {
-        let consumed = associated_slots(b, trait_id, subject, arguments.as_slice(), types.ref)!;
+        let consumed = associated_slots(b, trait_id, subject, arguments.as_slice(), types.ref, pending)!;
         return error ElabErr.InvalidDeclaration while consumed != supplied;
     }
     let depth = structural_precision(b.fc.*.pool, subject).ok_or(ElabErr.InvalidType)!;
@@ -427,10 +442,15 @@ fn entry_for(b: *Binder, builder: *ImplIndexBuilder) -> !ElabErr ImplEntry {
     }
 }
 
-pub fn collect_impls(fc: *Fcu<>, input: UnitInput, builder: *ImplIndexBuilder) -> #emit_diag !ElabErr void
+pub fn collect_impls(
+    fc: *Fcu<>,
+    input: UnitInput,
+    builder: *ImplIndexBuilder,
+    .pending: ?*Vec<infra_methods.SignatureObligation> = null,
+) -> #emit_diag !ElabErr void
 where
     outcomes
-        modify(fc, builder)
+        modify(fc, builder, pending)
             and read(.heap, .external)
             and write(.heap, .external)
             and kill(fc.pool.bindings_view(), builder, .heap, .external)
@@ -450,7 +470,7 @@ where
         var binder = Binder.open(fc, input, input.decl(i).unwrap())!;
         var failure: ?sigs.TypeFailure = null;
         binder.failure = failure.ref;
-        let candidate = entry_for(binder.ref, builder)! {
+        let candidate = entry_for(binder.ref, builder, .pending = pending)! {
             err => {
                 if failure is at? do {
                     let file = input.for_decl(at.decl).unwrap();
