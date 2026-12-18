@@ -127,6 +127,22 @@ impl:intrinsic_calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
         let type_ty = ty(TermId.TY_TYPE);
         let index_ty = ty(TermId.TY_USIZE);
         let name_ty = ty(TermId.TY_SYMBOL);
+        if symbol == "construct_struct" or symbol == "construct_enum" {
+            let variant = symbol == "construct_enum";
+            return error ElabErr.InvalidCall while count != variant.select(3usize, 2usize);
+
+            -- The type operand is carried by the typed instruction. It must
+            -- denote the same binder as the wrapper's declared result.
+            let target = self.type_at(self.child(n, 1usize)!)!;
+            return error ElabErr.TypeMismatch while target != out.core;
+            if variant {
+                let ordinal = self.check(self.child(n, 2usize)!, index_ty)!;
+                let fields = self.check(self.child(n, 3usize)!, null)!;
+                return self.emit(n, RawOp.CONSTRUCT_ENUM, luna_body_ir.pack2(ordinal.raw_u32(), fields.raw_u32()), out);
+            }
+            let fields = self.check(self.child(n, 2usize)!, null)!;
+            return self.emit(n, RawOp.CONSTRUCT_STRUCT, fields.raw_u32().as(u64), out);
+        }
         if symbol == "struct_field_type" or symbol == "field_value" {
             let query = symbol == "struct_field_type";
             return error ElabErr.InvalidCall while count != 2usize or (query and out != type_ty);
@@ -270,4 +286,18 @@ test raw_reflection_calls_cannot_escape_centralized_bindings {
     std.panic.assert(expr_tests.program(source, code.ref) matches error ElabErr.InvalidDeclaration);
     let indirect = "pure comptime fn Field(t:Type,k:Symbol) -> Type { let x = .struct_field_type'builtin(t,k); x }";
     std.panic.assert(expr_tests.program(indirect, code.ref, .builtin_protocols = true) matches error ElabErr.InvalidDeclaration);
+}
+
+test reflection_constructors_bind_the_target_and_check_the_variant_index {
+    var code = 0u16;
+    let record = "pure comptime fn make(comptime S:Type, fields:F) -> S where F:Type { .construct_struct'builtin(S, fields) }";
+    let tagged = "pure comptime fn make(comptime E:Type, comptime v:usize, fields:F) -> E where F:Type { .construct_enum'builtin(E, v, fields) }";
+    let mismatch = "pure comptime fn make(comptime S:Type, fields:F) -> S where F:Type { .construct_struct'builtin(F, fields) }";
+    let bad = "pure comptime fn make(comptime E:Type, comptime v:bool, fields:F) -> E where F:Type { .construct_enum'builtin(E, v, fields) }";
+    let rec = expr_tests.program(record, code.ref, .builtin_protocols = true).unwrap();
+    let tag = expr_tests.program(tagged, code.ref, .builtin_protocols = true).unwrap();
+    std.panic.assert(expr_tests.contains(rec.ref, RawOp.CONSTRUCT_STRUCT));
+    std.panic.assert(expr_tests.contains(tag.ref, RawOp.CONSTRUCT_ENUM));
+    std.panic.assert(expr_tests.program(mismatch, code.ref, .builtin_protocols = true) matches error ElabErr.TypeMismatch);
+    std.panic.assert(expr_tests.program(bad, code.ref, .builtin_protocols = true) matches error ElabErr.TypeMismatch);
 }
