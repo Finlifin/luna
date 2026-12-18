@@ -221,7 +221,21 @@ where
         acc
     }
 
-    fn walk(*self, subject: TypeRef) -> !ResourceErr ResourceTraits {
+    fn walk(*self, annotated: TypeRef) -> !ResourceErr ResourceTraits {
+        -- A reachability annotation constrains the origins of a value,
+        -- not its ownership protocol. Project the underlying type only
+        -- for evidence lookup. Keep predicate refinements intact.
+        let pool = self.search.unit.*.pool;
+        var subject = annotated;
+        while
+            pool.tag_of(subject.core) == RawTermTag.refinement
+                and pool.extra_slice(subject.core).len == 3u32
+                and pool.extra_word(subject.core, 1usize) == TermId.ty_reachability.raw_u32()
+        {
+            return error ResourceErr.BudgetExceeded while self.search.fuel.* == 0u32;
+            self.search.fuel.* -= 1u32;
+            subject = self.child(subject, 0usize)!;
+        }
         return error ResourceErr.BudgetExceeded while self.path.len() >= 128usize
             or self.search.fuel.* == 0u32;
         self.search.fuel.* -= 1u32;
@@ -498,4 +512,24 @@ test function_address_copy_does_not_extend_to_capture_environments {
     }
     let owned = classify_resource_traits(pt.ref, closure, overlay.ref, inf.ref, ptc.ref).unwrap();
     std.panic.assert(not owned.is_copy and not owned.is_clone);
+}
+
+test reach_annotations_neither_grant_nor_hide_copy_evidence {
+    var unit = Fcu<>.new(luna_base.TargetSpec.host_x86_64_linux());
+    let pool = unit.ref.pool;
+    let ptr = pool.alloc_term(RawTermTag.pointer, TermId.ty_u32.raw_u32());
+    let origin = pool.try_bound(0u32, 0u32, 2u32).unwrap();
+    let words = [ptr.raw_u32(), TermId.ty_reachability.raw_u32(), origin.raw_u32()];
+    let view = TypeRef.pure_core(pool.intern(RawTermTag.refinement, 0u32, words.as_slice()));
+    var pt = PerThread<unit.ref>.new(0u8);
+    var overlay = ImplOverlay<>.new();
+    var inf = InferenceArena<>.new();
+    var ptc = PtcSolver<>.new();
+    let before = classify_resource_traits(pt.ref, view, overlay.ref, inf.ref, ptc.ref).unwrap();
+    std.panic.assert(not before.is_copy);
+    let pointer = TypeRef.pure_core(ptr);
+    protocol_tests.bind(overlay.ref, .resource(.clone), unit.ref.decls.add(), pointer);
+    protocol_tests.bind(overlay.ref, .resource(.copy), unit.ref.decls.add(), pointer);
+    let after = classify_resource_traits(pt.ref, view, overlay.ref, inf.ref, ptc.ref).unwrap();
+    std.panic.assert(after.is_copy and after.is_clone and not after.needs_drop);
 }
