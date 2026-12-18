@@ -26,11 +26,14 @@ pub struct SendErr where T: Type {
 }
 
 impl SendErr<T> where T: Type {
-    pub fn new(value: T) -> Self {
+    pub fn new(value: T) -> &value Self
+    where
+        outcomes move(value'cell),
+    {
         SendErr<T> { value: value }
     }
 
-    pub fn into_inner(self) -> T {
+    pub fn into_inner(self) -> &self T {
         self.value
     }
 }
@@ -51,7 +54,7 @@ pub enum TrySendErr where T: Type {
 }
 
 impl TrySendErr<T> where T: Type {
-    pub fn into_inner(self) -> T {
+    pub fn into_inner(self) -> &self T {
         self match {
             .Full(v) => v,
             .Disconnected(v) => v,
@@ -385,13 +388,13 @@ where
     requires A :- Allocator + Sync,
     quote alloc: lift *A,
 {
-    pub fn try_send(*self, value: T) -> &value'cell ![TrySendErr<T>, AllocErr] void
+    pub fn try_send(*self, value: T) -> &value ![TrySendErr<T>, AllocErr] void
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.external)
-                and write(.external)
-                and kill(.external)
+                and read(.heap, .external)
+                and write(.heap, .external)
+                and kill(.heap, .external)
                 and connect(value'cell, .external)
                 and system(),
     {
@@ -429,13 +432,13 @@ where
         }
     }
 
-    pub fn send(*self, value: T) -> ![SendErr<T>, AllocErr] void
+    pub fn send(*self, value: T) -> &value ![SendErr<T>, AllocErr] void
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.external)
-                and write(.external)
-                and kill(.external)
+                and read(.heap, .external)
+                and write(.heap, .external)
+                and kill(.heap, .external)
                 and connect(value'cell, .external)
                 and system(),
     {
@@ -738,7 +741,7 @@ where
     requires A :- Allocator + Sync,
     quote alloc: lift *A,
 {
-    pub fn try_send(*self, value: T) -> &value'cell !TrySendErr<T> void
+    pub fn try_send(*self, value: T) -> &value !TrySendErr<T> void
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
@@ -773,7 +776,7 @@ where
         }
     }
 
-    pub fn send(*self, value: T) -> !SendErr<T> void
+    pub fn send(*self, value: T) -> &value !SendErr<T> void
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
@@ -1059,7 +1062,7 @@ where
         shared.state_tag.load(AtomicOrdering.acquire) == 3
     }
 
-    pub fn send(self, value: T) -> !SendErr<T> void
+    pub fn send(self, value: T) -> &value !SendErr<T> void
     where
         outcomes modify(self'cell) and read(.external) and write(.external) and kill(.external) and connect(value'cell, .external) and system(),
     {
@@ -1333,7 +1336,7 @@ where
     requires A :- Allocator + Sync,
     quote alloc: lift *A,
 {
-    pub fn send(*self, value: T) -> !SendErr<T> usize
+    pub fn send(*self, value: T) -> &value !SendErr<T> usize
     where
         outcomes modify(self) and read(.external) and write(.external) and kill(.external) and connect(value'cell, .external) and system(),
     {
