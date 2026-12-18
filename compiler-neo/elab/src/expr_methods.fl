@@ -29,6 +29,19 @@ struct Invocation {
 
 derive Copy, Clone for Invocation;
 
+fn type_arguments(body: *luna_body_ir.BodyIr<>, span: luna_base.ExtraSlice) -> !ElabErr Vec<TypeRef> {
+    let words = body.extra_slice();
+    var out = Vec<TypeRef>.new();
+    let at = span.start_usize();
+    return error ElabErr.InvalidType while span.len_usize() % 2usize != 0usize or span.end_usize() > words.len();
+    for i in 0usize..span.len_usize() / 2usize {
+        let core = TermId.from_raw(words[at + i * 2usize].*).ok_or(ElabErr.InvalidType)!;
+        let env = RuntimeEnvId.new(words[at + i * 2usize + 1usize].*).ok_or(ElabErr.InvalidType)!;
+        out.push(TypeRef.with_env(core, env));
+    }
+    out
+}
+
 struct Inherent {
     id: DeclId,
     parent: DeclId,
@@ -144,15 +157,7 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
     }
 
     fn witness_inputs(*self, w: BodyWitnessRecord) -> !ElabErr Vec<TypeRef> {
-        let words = self.unit.*.body.body.extra_slice();
-        var out = Vec<TypeRef>.new();
-        let at = w.impl_subst.start_usize();
-        for i in 0usize..w.impl_subst.len_usize() / 2usize {
-            let core = TermId.from_raw(words[at + i * 2usize].*).ok_or(ElabErr.InvalidType)!;
-            let env = RuntimeEnvId.new(words[at + i * 2usize + 1usize].*).ok_or(ElabErr.InvalidType)!;
-            out.push(TypeRef.with_env(core, env));
-        }
-        out
+        type_arguments(self.unit.*.body.body, w.impl_subst)
     }
 
     fn member_binder(*self, id: DeclId) -> !ElabErr bool {

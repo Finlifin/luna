@@ -96,45 +96,34 @@ struct Requirements where quote fc: *Fcu {
     binder: *Binder,
     inputs: Slice<TypeRef>,
     receiver: ?TypeRef = null,
+    parent_inputs: Slice<TypeRef> = Slice<TypeRef>.empty(),
     phase: StagePhase,
     caller_frames: u32 = 0u32,
 }
 
 impl Requirements<fc> where quote fc: *Fcu {
-    fn actual(*self, id: HirNodeId) -> !ElabErr TypeRef {
-        if self.receiver.* is subject? do {
-            let b = self.binder.*;
-            let file = b.input.*;
-            let hir = file.hir;
-            if hir.element(id) is .expr(e)? do {
-                return subject while hir.expr_tag(e) == .ty_self;
-                if hir.expr_tag(e).unwrap() matches .resolved_clause_param or .path {
-                    let name = hir.node(id).unwrap().name.ok_or(ElabErr.InvalidType)!;
-                    if self.inherited(b, subject, name)! is value? do {
-                        return value;
-                    }
-                }
-            }
-        }
-        let term = self.binder.*.resolve(id)!;
-        fc.pool.subst_term(term, self.inputs.*)
+    -- Instantiate the enclosing binder before the method binder. Lifting
+    -- the caller's arguments through the inner frame prevents capture of
+    -- its indices, including those nested in associated projections.
+    fn instantiate(*self, term: TermId) -> !ElabErr TypeRef {
+        let b = self.binder.*;
+        let pool = fc.pool;
+        let subject? = self.receiver.* else { return pool.subst_term(term, self.inputs.*); }
+        let parent? = b.parent() else { return pool.subst_term(term, self.inputs.*); }
+        let level = b.has_method_frame().select(1u32, 0u32);
+        let outer =
+            pool.try_instantiate(TypeRef.with_env(term, subject.env), self.parent_inputs.*, .receiver = (parent, subject), .under = level).unwrap();
+        return outer while level == 0u32;
+        pool.try_instantiate(outer, self.inputs.*).unwrap()
     }
 
-    -- A method clause can refer to an enclosing impl's parameters. Their
-    -- indices belong to the receiver binder, not the method's own slots.
-    fn inherited(*self, b: *Binder, subject: TypeRef, name: luna_base.SymId) -> !ElabErr ?TypeRef {
-        let parent? = b.parent() else { return null; }
-        let h = b.input.hir.*;
-        let owner = b.owner.node.*;
-        for i in 0usize..h.node(owner).unwrap().children.len_usize() {
-            let node = h.node(b.child(owner, i)!).unwrap();
-            return null while node.name == name and (node.element matches .clause(.clause_parameter) or .clause(.parameter));
-        }
-        var outer = b.nested(parent)!;
-        return null while not (outer.owner.item_tag matches .impl_def or .impl_trait_def or .struct_def or .enum_def or .union_def or .newtype_def);
-        let formal? = outer.ref.binding(name)! else { return null; }
-        let inputs = infra_inherent.receiver_inputs(outer.ref, subject)!;
-        fc.pool.subst_term(formal, inputs.as_slice())
+    fn actual(*self, id: HirNodeId) -> !ElabErr TypeRef {
+        self.instantiate(self.binder.*.resolve(id)!)
+    }
+
+    fn normalize(*self, term: TypeRef) -> !ElabErr TypeRef {
+        return term while fc.pool.tag_of(term.core) != luna_pool.RawTermTag.ASSOCIATED_TYPE;
+        infra_methods.resolve_projection_ref(self.binder.*, self.u.*, term, self.phase.*)
     }
 
     fn satisfy(*self, subject: TypeRef, bound: HirNodeId, depth: u32) -> !ElabErr void {
@@ -148,7 +137,7 @@ impl Requirements<fc> where quote fc: *Fcu {
         let iface = infra_impls.trait_head(b, bound, formal.ref, .subject = subject.core)!;
         var args = Vec<TypeRef>.new();
         for i in 0usize..formal.len() {
-            args.push(fc.pool.subst_term(formal.get(i).unwrap(), self.inputs.*));
+            args.push(self.instantiate(formal.get(i).unwrap())!);
         }
         var query = TraitQuery<fc> { pt: self.pt.*, u: self.u.* }
         query.check_trait(subject, iface, args.as_slice(), infra_contracts.trait_phase(fc, iface, self.phase.*))
@@ -195,16 +184,29 @@ impl Requirements<fc> where quote fc: *Fcu {
         return while fc.pool.sort(x.core) != .ty;
         let y = self.actual(right)!;
         return error ElabErr.TypeMismatch while fc.pool.sort(y.core) != .ty;
-        if x.env != y.env {
+        if x.env == y.env {
+            return while self.proved(op, x.core, y.core)!;
+        }
+
+        -- Only the caller's evidence can normalize a projection. Check
+        -- raw equality first so rigid and explicitly assumed facts survive.
+        let a = self.normalize(x)!;
+        let z = self.normalize(y)!;
+        if a.env != z.env {
             return while op == "!=";
             return error ElabErr.TypeMismatch;
         }
-        let prop: PtcProp = if op == "==" { .ty_eq(x.core, y.core) } else { .ty_neq(x.core, y.core) }
+        return error ElabErr.TypeMismatch while a == x and z == y;
+        return error ElabErr.TypeMismatch while not self.proved(op, a.core, z.core)!;
+    }
+
+    fn proved(*self, op: str, x: TermId, y: TermId) -> !ElabErr bool {
+        let prop: PtcProp = if op == "==" { .ty_eq(x, y) } else { .ty_neq(x, y) }
         self.u.*.ptc.prove(prop, .pool = fc.pool) match {
-            .proved(_) => {},
-            .blocked { ... } => return error ElabErr.UnresolvedMandatoryObligation,
-            .unknown(.budget_exhausted) => return error ElabErr.BudgetExhausted,
-            _ => return error ElabErr.TypeMismatch,
+            .proved(_) => true,
+            .blocked { ... } => error ElabErr.UnresolvedMandatoryObligation,
+            .unknown(.budget_exhausted) => error ElabErr.BudgetExhausted,
+            _ => false,
         }
     }
 
@@ -318,6 +320,25 @@ fn dynamic(pt: *PerThread<fc>, unit: *UnitElab<>, file: UnitInput, id: DeclId, t
     check(pt, unit, b.ref, owner, args.as_slice())
 }
 
+-- Trait clauses refer to the selected interface, while implementation
+-- clauses refer to the substitution retained by its committed witness.
+fn parent_arguments(b: *Binder, body: *luna_body_ir.BodyIr<>, invoke: expr_methods.Invocation) -> !ElabErr Vec<TypeRef> {
+    let subject? = invoke.subject else { return Vec<TypeRef>.new(); }
+    let parent? = b.parent() else { return Vec<TypeRef>.new(); }
+    var outer = b.nested(parent)!;
+    if outer.owner.item_tag == .trait_def {
+        let view = luna_body_ir.BodyExprView<.body = body> { id: invoke.callee }
+        let .call(.method { iface, interface_arguments, ... }) = view else { return error ElabErr.InvalidCall; }
+        return error ElabErr.InvalidCall while iface != parent;
+        return expr_methods.type_arguments(body, interface_arguments);
+    }
+    if invoke.witness is index? do {
+        let witness = body.witnesses_slice()[index.index()].*;
+        return expr_methods.type_arguments(body, witness.impl_subst);
+    }
+    infra_inherent.receiver_inputs(outer.ref, subject)
+}
+
 fn call(
     pt: *PerThread<fc>,
     u: *UnitElab<>,
@@ -351,7 +372,17 @@ where
         }
         append_formals(binder.ref, u.body.body, args, inputs.ref)!;
         let phase: StagePhase = if owner.modifiers.is_comptime { .comptime_phase } else { .runtime_phase }
-        var req = Requirements<fc> { pt: pt, u: u, binder: binder.ref, receiver: invoke.subject, inputs: inputs.as_slice(), phase: phase }
+        let parent = parent_arguments(binder.ref, u.body.body, invoke)!;
+        var req = Requirements<
+            fc> {
+            pt: pt,
+            u: u,
+            binder: binder.ref,
+            receiver: invoke.subject,
+            parent_inputs: parent.as_slice(),
+            inputs: inputs.as_slice(),
+            phase: phase,
+        }
         req.check(owner.node)!;
     }
 }
@@ -397,4 +428,21 @@ test generic_methods_forward_their_enclosing_disjunction_to_inherent_heads {
     let partial =
         "struct Wrap where T { value:T, } impl Wrap<T> where T, requires T == u32 or T == bool { comptime fn read(self) -> T { self.value } } impl Wrap<V> where V, requires V == bool or V == u64 { comptime fn forward(self) -> V { self.read() } } fn run() {}";
     std.panic.assert(expr_tests.program(partial, code.ref) matches error ElabErr.UnresolvedMandatoryObligation);
+}
+
+test generic_method_constraints_instantiate_the_interface_below_the_method_binder {
+    var code = 0u16;
+    let inherited =
+        "trait Stream { assoc Item:Type; } trait Gather where T { fn take(source:I) -> Self where I :- Stream, requires I.Item == T; } fn run(source:S) -> C where S :- Stream, C, requires C :- Gather<S.Item> { C.as(Gather<S.Item>).take(source) }";
+    let _ = expr_tests.program(inherited, code.ref)! {
+        _ => std.panic.panic("failed to preserve the inherited projection {}", code),
+    }
+    let concrete =
+        "trait Stream { assoc Item:Type; } struct Packet where U { data:U, } impl Stream for Packet<U> where U { assoc Item:Type = U; } trait Gather where T { fn take(source:I) -> Self where I :- Stream, requires I.Item == T; } fn run(source:Packet<bool>) -> C where C :- Gather<bool> { C.as(Gather<bool>).take(source) }";
+    let _ = expr_tests.program(concrete, code.ref)! {
+        _ => std.panic.panic("failed to normalize the concrete associated type {}", code),
+    }
+    let wrong =
+        "trait Stream { assoc Item:Type; } struct Packet where U { data:U, } impl Stream for Packet<U> where U { assoc Item:Type = U; } trait Gather where T { fn take(source:I) -> Self where I :- Stream, requires I.Item == T; } fn run(source:Packet<u32>) -> C where C :- Gather<bool> { C.as(Gather<bool>).take(source) }";
+    std.panic.assert(expr_tests.program(wrong, code.ref) matches error ElabErr.TypeMismatch);
 }

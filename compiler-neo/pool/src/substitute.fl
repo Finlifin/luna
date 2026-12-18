@@ -158,7 +158,15 @@ impl:substitutions SemanticPool<.A = A, .allocator = alloc> where A :- Allocator
         self.try_intern(tag, 0u32, words.as_slice())
     }
 
-    pub fn try_instantiate(*self, ty: TypeRef, args: Slice<TypeRef>, .receiver: ?Tuple<DeclId, TypeRef> = null) -> !AllocErr TypeRef
+    -- A standalone constraint of a generic method sits underneath its
+    -- method binder even though it is not wrapped in a FUNCTION node.
+    pub fn try_instantiate(
+        *self,
+        ty: TypeRef,
+        args: Slice<TypeRef>,
+        .receiver: ?Tuple<DeclId, TypeRef> = null,
+        .under: u32 = 0u32,
+    ) -> !AllocErr TypeRef
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
@@ -168,7 +176,7 @@ impl:substitutions SemanticPool<.A = A, .allocator = alloc> where A :- Allocator
                 and system(),
     {
         var map = Rewrite<A, alloc>.new(false);
-        let core = map.run(self, ty, args, 0u32, .receiver = receiver)!;
+        let core = map.run(self, ty, args, under, .receiver = receiver)!;
         TypeRef.with_env(core, self.try_intern_env(map.atoms.as_slice())!)
     }
 
@@ -303,4 +311,23 @@ test receiver_substitution_lifts_under_function_binders_without_reentering_input
     std.panic.assert_eq(pool.extra_word(sig.core, 3usize).unwrap(), other.raw_u32());
     let same = pool.try_instantiate(input, args.as_slice(), .receiver = (iface, TypeRef.pure_core(rigid))).unwrap();
     std.panic.assert_eq(same, input);
+}
+
+test external_method_clauses_preserve_their_local_frame_during_outer_substitution {
+    var pool = SemanticPool<>.new();
+    let inner = pool.try_bound(0u32, 0u32, 0u32).unwrap();
+    let outer = pool.try_bound(1u32, 0u32, 0u32).unwrap();
+    let enclosing = pool.try_bound(2u32, 0u32, 0u32).unwrap();
+    let pattern = [inner, outer, enclosing];
+    let nominal = pool.application(RawTermTag.NOMINAL, DeclId.new(9u32).unwrap(), pattern.as_slice());
+    let args = [TypeRef.pure_core(inner)];
+    let partial = pool.try_instantiate(TypeRef.pure_core(nominal), args.as_slice(), .under = 1u32).unwrap();
+    std.panic.assert_eq(pool.extra_word(partial.core, 2usize).unwrap(), inner.raw_u32());
+    std.panic.assert_eq(pool.extra_word(partial.core, 3usize).unwrap(), outer.raw_u32());
+    std.panic.assert_eq(pool.extra_word(partial.core, 4usize).unwrap(), outer.raw_u32());
+    let local = [TypeRef.pure_core(TermId.TY_BOOL)];
+    let full = pool.try_instantiate(partial, local.as_slice()).unwrap();
+    std.panic.assert_eq(pool.extra_word(full.core, 2usize).unwrap(), TermId.TY_BOOL.raw_u32());
+    std.panic.assert_eq(pool.extra_word(full.core, 3usize).unwrap(), inner.raw_u32());
+    std.panic.assert_eq(pool.extra_word(full.core, 4usize).unwrap(), inner.raw_u32());
 }
