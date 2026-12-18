@@ -236,6 +236,35 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         }
     }
 
+    fn error_pattern(*self, n: HirNode, subject: TypeRef, success: bool, domains: *Vec<VariantDomain>) -> !ElabErr PatId {
+        return error ElabErr.InvalidPattern while fc.pool.tag_of(subject.core) != RawTermTag.ERROR_QUALIFIED;
+        let child = self.child(n, 0usize)!;
+        if success {
+            let value = self.component(subject, self.signature_term(subject.core, 0usize)!);
+            let inner = self.pattern(child, value, domains)!;
+            return self.unit.*.body.push_pattern(RawPatOp.ERROR_RESULT, pack2(inner.raw_u32(), u32.MAX), .span = n.span);
+        }
+        let head = self.error_head(child)!;
+        let .pattern(payload) = self.node(child).element else { return error ElabErr.InvalidPattern; }
+        let any = self.input.hir.*.pat_tag(payload) == .wild;
+        var alternatives = Vec<PatId>.new();
+        for i in 2usize..fc.pool.extra_slice(subject.core).len_usize() {
+            let label = self.signature_term(subject.core, i)!;
+            continue while head.is_some() and self.nominal(label) != head;
+
+            -- A named binding has one static payload type. A wildcard can
+            -- cover multiple unrelated error types without binding them.
+            return error ElabErr.InvalidPattern while not any and not alternatives.is_empty();
+            let inner = self.pattern(child, self.component(subject, label), domains)!;
+            alternatives.push(self.unit.*.body.push_pattern(RawPatOp.ERROR_RESULT, pack2(inner.raw_u32(), label.raw_u32()), .span = n.span));
+        }
+        return error ElabErr.InvalidPattern while alternatives.is_empty();
+        return alternatives.get(0usize).unwrap() while alternatives.len() == 1usize;
+        self.unit.*.body.or_pattern(alternatives.as_slice(), .span = n.span)! {
+            _ => return error ElabErr.InvalidPattern,
+        }
+    }
+
     fn tuple_pattern(*self, node: HirNode, subject: TypeRef, domains: *Vec<VariantDomain>) -> !ElabErr PatId {
         let shape = self.shape(subject)!;
         return error ElabErr.InvalidPattern while shape.element.is_some() or shape.len != node.children.len_usize();
@@ -384,6 +413,7 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                     _ => return error ElabErr.InvalidPattern,
                 }
             },
+            .err_ok or .err_err => self.error_pattern(n, subject, kind == .err_ok, domains)!,
             .opt_some or .opt_null => {
                 return error ElabErr.InvalidPattern while fc.pool.tag_of(subject.core) != RawTermTag.OPTIONAL;
                 if kind == .opt_null {
@@ -444,7 +474,13 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         warn: bool,
     ) -> !ElabErr ExprId {
         let t = self.value_type(value);
-        let idx = self.unit.*.body.compile_match(t, arms, .domains = domains)! {
+        var errors = Vec<TermId>.new();
+        if fc.pool.tag_of(t.core) == RawTermTag.ERROR_QUALIFIED {
+            for i in 2usize..fc.pool.extra_slice(t.core).len_usize() {
+                errors.push(self.signature_term(t.core, i)!);
+            }
+        }
+        let idx = self.unit.*.body.compile_match(t, arms, .domains = domains, .errors = errors.as_slice())! {
             _ => return error ElabErr.InvalidPattern,
         }
         let plan = self.unit.*.body.body.plan_of(idx).unwrap();
@@ -585,4 +621,29 @@ test constant_patterns_preserve_signed_width_text_float_and_symbol_domains {
     std.panic.assert(overflow matches error _);
     let mismatch = expr_tests.program("fn run(x:u8) -> bool { x match { 42i16 => true, _ => false, } }", code.ref);
     std.panic.assert(mismatch matches error _);
+}
+
+test error_patterns_check_both_payload_domains_and_exhaustiveness {
+    var code = 0u16;
+    let body =
+        expr_tests
+            .program(
+                "enum ReadErr { Empty, Bad(i32), } fn run(x: !ReadErr i32) -> i32 { x match { n! => n, error ReadErr.Empty => 0, error ReadErr.Bad(n) => n, } }",
+                code.ref,
+            )
+            .unwrap();
+    let plan = body.match_plans_slice()[0usize].*;
+    std.panic.assert(plan.is_exhaustive and body.validate_plan(plan));
+    let many =
+        expr_tests
+            .program(
+                "enum ReadErr { Empty, } enum WriteErr { Full, } fn run(x: ![ReadErr, WriteErr] i32) -> i32 { x match { n! => n, error _ => 0, } }",
+                code.ref,
+            )
+            .unwrap();
+    std.panic.assert(many.match_plans_slice()[0usize].is_exhaustive.*);
+    let missing = expr_tests.program("enum ReadErr { Empty, } fn run(x: !ReadErr i32) -> i32 { x match { n! => n, } }", code.ref);
+    std.panic.assert(missing matches error ElabErr.NotExhaustive);
+    let invalid = expr_tests.program("fn run(x: i32) -> bool { x matches _! }", code.ref);
+    std.panic.assert(invalid matches error _);
 }

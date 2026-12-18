@@ -8,7 +8,7 @@ use body.{BodyIr, CompactMatchPlan}
 use body_ids.{MatchPlanIdx, PatId, RawPatOp, WitnessIdx}
 use builder.{BodyErr, BodyIrBuilder, pack2, room}
 use luna_base.{DeclId, ExtraSlice, deliver_domain_alloc}
-use luna_pool.TypeRef;
+use luna_pool.{TermId, TypeRef}
 use match_plan.{DecisionIdx, DecisionKind, DecisionNode, MatchArm, VariantDomain}
 use projection.Projection;
 use std.mem.{AllocErr, Allocator, DecideAllocErr}
@@ -60,6 +60,7 @@ struct Matrix where A :- Allocator, quote alloc: lift *A {
     body: *BodyIr<.A = A, .allocator = alloc>,
     probes: Vec<Probe, .A = A, .allocator = alloc>,
     domains: Slice<VariantDomain>,
+    errors: Slice<TermId>,
     known: Vec<Observation, .A = A, .allocator = alloc>,
     base: usize,
     scope: usize = 0usize,
@@ -153,7 +154,20 @@ impl Matrix<A, alloc> where A :- Allocator, quote alloc: lift *A {
             op == RawPatOp.OPTIONAL_ABSENT or op == RawPatOp.OPTIONAL_PRESENT or op == RawPatOp.ERROR_RESULT => {
                 probe.kind = .switch_tag;
                 probe.domain = if op == RawPatOp.ERROR_RESULT { Domain.error_result } else { Domain.optional }
-                probe.count = if op == RawPatOp.ERROR_RESULT { 0u32 } else { 2u32 }
+                probe.count = if op == RawPatOp.ERROR_RESULT {
+                    let labels = self.errors.*;
+                    if path.is_empty() and not labels.is_empty() {
+                        if hi != u32.MAX {
+                            let label = TermId.from_raw(hi).ok_or(BodyErr.InvalidPattern)!;
+                            return error BodyErr.InvalidPattern while not labels.contains(label.ref);
+                        }
+                        labels.len().as(u32) + 1u32
+                    } else {
+                        0u32
+                    }
+                } else {
+                    2u32
+                }
                 probe.value = if op == RawPatOp.ERROR_RESULT { hi.as(u64) } else { (op == RawPatOp.OPTIONAL_PRESENT).select(1u64, 0u64) }
                 if op != RawPatOp.OPTIONAL_ABSENT {
                     let inner = self.descend(path, Projection { op: op, tag: probe.value.as(u32) })!;
@@ -273,7 +287,15 @@ impl Matrix<A, alloc> where A :- Allocator, quote alloc: lift *A {
 }
 
 impl:matrix BodyIrBuilder<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
-    fn try_compile(*self, subject: TypeRef, arms: Slice<MatchArm>, domains: Slice<VariantDomain>, fuel: usize) -> ![AllocErr, BodyErr] MatchPlanIdx {
+    fn try_compile(
+        *self,
+        subject: TypeRef,
+        arms: Slice<MatchArm>,
+        domains: Slice<VariantDomain>,
+        errors: Slice<TermId>,
+        fuel: usize,
+    ) -> ![AllocErr, BodyErr] MatchPlanIdx {
+        return error BodyErr.InvalidPattern while errors.len() >= u32.MAX.as(usize);
         let slot = room(self.body.match_plans.len(), 1usize)!;
         let range = room(self.body.arms.len(), arms.len())!;
         let base = self.body.decisions.len();
@@ -281,6 +303,7 @@ impl:matrix BodyIrBuilder<.A = A, .allocator = alloc> where A :- Allocator, quot
             body: self.body,
             probes: Vec<Probe, .A = A, .allocator = alloc>.new(),
             domains: domains,
+            errors: errors,
             known: Vec<Observation, .A = A, .allocator = alloc>.new(),
             base: base,
             fuel: fuel,
@@ -327,10 +350,11 @@ impl:matrix BodyIrBuilder<.A = A, .allocator = alloc> where A :- Allocator, quot
         subject: TypeRef,
         arms: Slice<MatchArm>,
         domains: Slice<VariantDomain>,
+        errors: Slice<TermId>,
         fuel: usize,
     ) -> ![AllocErr, BodyErr] MatchPlanIdx {
         let mark = self.checkpoint();
-        let result = self.try_compile(subject, arms, domains, fuel);
+        let result = self.try_compile(subject, arms, domains, errors, fuel);
         result match {
             _! => {},
             error _ => self.rollback(mark),
@@ -343,16 +367,17 @@ impl:matrix BodyIrBuilder<.A = A, .allocator = alloc> where A :- Allocator, quot
         subject: TypeRef,
         arms: Slice<MatchArm>,
         .domains: Slice<VariantDomain> = Slice<VariantDomain>.empty(),
+        .errors: Slice<TermId> = Slice<TermId>.empty(),
         .fuel: usize = 1_000_000usize,
     ) -> !DecideAllocErr(alloc) !BodyErr MatchPlanIdx
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and kill(self.body.state_view(), .heap)
-                and read(arms, domains, .heap)
+                and read(arms, domains, errors, .heap)
                 and write(.heap)
                 and system(),
     {
-        deliver_domain_alloc<alloc>(BodyErr, self.try_compile_checked(subject, arms, domains, fuel))
+        deliver_domain_alloc<alloc>(BodyErr, self.try_compile_checked(subject, arms, domains, errors, fuel))
     }
 }

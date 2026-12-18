@@ -44,21 +44,28 @@ impl:plan_check BodyIr<.A = A, .allocator = alloc> where A :- Allocator, quote a
             op == RawPatOp.OPTIONAL_ABSENT or op == RawPatOp.OPTIONAL_PRESENT => {
                 return false while domain != 2u32 or first != (op == RawPatOp.OPTIONAL_PRESENT).select(1u32, 0u32) or node.witness.is_some();
             },
-            op == RawPatOp.ERROR_RESULT => return false while domain != 0u32 or first != high or node.witness.is_some(),
+            op == RawPatOp.ERROR_RESULT => return false while domain == 1u32 or first != high or node.witness.is_some(),
             op == RawPatOp.VARIANT_UNIT => return false while first != high,
             op == RawPatOp.VARIANT => return false while self.patterns.extra.get(high.as(usize)) != first,
             else => return false,
         }
+        var has_success = false;
         for j in 0usize..cases {
             let pos = start + j * 2usize;
             let tag = self.extra.get(pos).unwrap();
             let child = self.extra.get(pos + 1usize).unwrap().as(usize);
-            return false while child < begin or child >= end or (domain != 0u32 and tag >= domain);
+            return false while child < begin or child >= end;
+            if op == RawPatOp.ERROR_RESULT {
+                has_success = has_success or tag == u32.MAX;
+                return false while tag != u32.MAX and luna_pool.TermId.from_raw(tag).is_none();
+            } else {
+                return false while domain != 0u32 and tag >= domain;
+            }
             for k in 0usize..j {
                 return false while self.extra.get(start + k * 2usize) == tag;
             }
         }
-        true
+        not complete or op != RawPatOp.ERROR_RESULT or has_success
     }
 
     pub fn validate_plan(*self, plan: CompactMatchPlan) -> bool {

@@ -5,7 +5,7 @@
 -}
 use lower.{Frame, Lower, Packet}
 use luna_body_ir.{CompactMatchPlan, ControlExpr, DecisionIdx, ExprId, MatchPlanIdx, RawOp, RawPatOp}
-use luna_pool.{RuntimeEnvId, TermId, TypeId}
+use luna_pool.{RawTermTag, RuntimeEnvId, TermId, TypeId, TypeRef}
 
 use pipeline.IirVerifyErr;
 use std.prelude.*;
@@ -74,6 +74,29 @@ impl:control Lower {
         self.emit(f, kind, p.ref)
     }
 
+    fn error_label(*self, raw: u32) -> !IirVerifyErr u32 {
+        return u32.MAX while raw == u32.MAX;
+        let label = TermId.from_raw(raw).ok_or(IirVerifyErr.InvalidControlTarget)!;
+        self.specialize(TypeRef.pure_core(label))!.core.raw_u32()
+    }
+
+    -- BodyIr stores type identities, while a closed runtime error switch
+    -- uses the order of the specialized error row. Success always has tag 0.
+    fn error_case(*self, plan: CompactMatchPlan, domain: u32, raw: u32) -> !IirVerifyErr u32 {
+        let label = self.error_label(raw)!;
+        return label while domain == 0u32;
+        let row = self.specialize(plan.scrutinee_ty)!.core;
+        let pool = self.fc.*.pool;
+        return error IirVerifyErr.InvalidControlTarget while pool.tag_of(row) != RawTermTag.ERROR_QUALIFIED;
+        let n = pool.extra_slice(row).len_usize();
+        return error IirVerifyErr.InvalidControlTarget while n != domain.as(usize) + 1usize;
+        return 0u32 while label == u32.MAX;
+        for i in 2usize..n {
+            return (i - 1usize).as(u32) while pool.extra_word(row, i) == label;
+        }
+        error IirVerifyErr.InvalidControlTarget
+    }
+
     fn decisions(*self, p: *Packet, id: MatchPlanIdx) -> !IirVerifyErr void {
         let body = self.body.*;
         let plan = body.plan_of(id).ok_or(IirVerifyErr.InvalidControlTarget)!;
@@ -109,6 +132,10 @@ impl:control Lower {
                 let part = body.projection(n.path, at).ok_or(IirVerifyErr.InvalidControlTarget)!;
                 for k in 0usize..part.width() {
                     let word = self.read(n.path.start_usize() + at + k)!;
+                    if part.op == RawPatOp.ERROR_RESULT and k == 3usize {
+                        p.word(self.error_label(word)!);
+                        continue;
+                    }
                     if part.op == RawPatOp.THEN and k == 2usize {
                         let source = ExprId.new(word).ok_or(IirVerifyErr.InvalidControlTarget)!;
                         p.word(p.inputs.len().as(u32));
@@ -147,11 +174,15 @@ impl:control Lower {
                             .caller_assumption(_) => return error IirVerifyErr.UnresolvedMetaOrEvidence,
                         }
                     }
+                    let domain = self.read(start - 1usize)!;
+                    let pat = n.pattern.ok_or(IirVerifyErr.InvalidControlTarget)!;
+                    let errors = body.pat_op(pat) == RawPatOp.ERROR_RESULT;
                     p.word(implementation);
-                    p.word(self.read(start - 1usize)!);
+                    p.word(domain);
                     p.word(count.as(u32));
                     for j in 0usize..count {
-                        p.word(self.read(start + 2usize * j)!);
+                        let label = self.read(start + 2usize * j)!;
+                        p.word(if errors { self.error_case(plan, domain, label)! } else { label });
                         p.word(self.read(start + 2usize * j + 1usize)! - plan.nodes.start);
                     }
                 },
@@ -212,4 +243,57 @@ impl:control Lower {
         return raw while scope.inputs.len() == 1usize;
         self.emit(frame, RawIirOp.CLEANUP_SCOPE, scope.ref)
     }
+}
+
+test error_switch_uses_the_row_abi_not_term_indices {
+    var fc = luna_fcu.Fcu<>.new(luna_base.TargetSpec.host_x86_64_linux());
+    let owner = fc.decls.add();
+    let labels = [TermId.TY_U32];
+    let input = TypeRef.pure_core(fc.pool.error_result(TermId.TY_I32, labels.as_slice()));
+    let t = TypeRef.pure_core(TermId.TY_I32);
+    var b = luna_body_ir.BodyIrBuilder<>.new(owner);
+    let local =
+        b
+            .push_local(
+                luna_body_ir.LocalMeta {
+                    name: luna_base.SymId.EMPTY,
+                    ty: input,
+                    is_mutable: false,
+                    is_env_param: false,
+                    is_comptime: false,
+                    is_param: true,
+                },
+            )
+            .unwrap();
+    let read = b.local_read(local).unwrap();
+    let wild = b.push_pattern(RawPatOp.WILD, 0u64);
+    let failed = b.push_pattern(RawPatOp.ERROR_RESULT, luna_body_ir.pack2(wild.raw_u32(), labels[0usize].*.raw_u32()));
+    let success = b.push_pattern(RawPatOp.ERROR_RESULT, luna_body_ir.pack2(wild.raw_u32(), u32.MAX));
+    let x = b.push_expr(RawOp.LIT_I64, 3u64, t);
+    let y = b.push_expr(RawOp.LIT_I64, 5u64, t);
+    let arms = [luna_body_ir.MatchArm { pattern: failed, body: x }, luna_body_ir.MatchArm { pattern: success, body: y }];
+    let plan = b.compile_match(input, arms.as_slice(), .errors = labels.as_slice()).unwrap();
+    let value = b.match_expr(read, plan, t).unwrap();
+    let body = b.finish(value).unwrap();
+    let certificate = lower_tests.certificate();
+    let ir =
+        lower
+            .lower_body(
+                fc.ref,
+                body.ref,
+                certificate.ref,
+                Slice<u32>.empty(),
+                lower_tests.logical(owner),
+                lower_tests.physical(owner),
+                Slice<TypeRef>.empty(),
+            )
+            .unwrap();
+    let root = views.IirInstView<.unit = ir.ref> { id: ir.root.unwrap() }
+    let .match_op(dispatch) = root else { std.panic.panic("missing match"); }
+    let node = ir.decision(dispatch, DecisionIdx.new(dispatch.root.as(usize)).unwrap()).unwrap();
+    let .switch_tag { domain, targets, fallback, ... } = node.action else { std.panic.panic("missing switch"); }
+    std.panic.assert_eq(domain, 2u32);
+    std.panic.assert(fallback.is_none());
+    std.panic.assert_eq(ir.tag_target(targets, 0usize).unwrap().tag, 1u32);
+    std.panic.assert_eq(ir.tag_target(targets, 1usize).unwrap().tag, 0u32);
 }

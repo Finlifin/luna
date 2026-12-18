@@ -46,6 +46,14 @@ impl:patterns Writer {
                 let ok = self.compare_values(v, expected, 69u32, false, t)!;
                 self.test_pattern(ok, fail);
             },
+            op == RawPatOp.ERROR_RESULT => {
+                let child = self.pattern_error_payload(t, hi)!;
+                let expected = self.pattern_error_tag(t, hi)!;
+                let tag = self.tag_value(v, t, 0u32)!;
+                self.test_pattern(self.cmp(.eq, tag, self.number(tag.ty, expected.as(u64))), fail);
+                let payload = self.unpack_error(v, t, child)!;
+                self.pattern(self.child_pattern(lo, id)!, payload, child, fail, depth + 1u32)!;
+            },
             op == RawPatOp.OR => {
                 return error LlvmBackendErr.VerificationFailed while lo == 0u32;
                 let end = self.fresh();

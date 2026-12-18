@@ -118,7 +118,12 @@ impl:control Writer {
                     var blocks = Vec<llvm_kit.BasicBlock>.new();
                     for j in 0usize..targets.len_usize() / 2usize {
                         let edge = unit.tag_target(targets, j).ok_or(LlvmBackendErr.VerificationFailed)!;
-                        cases.push(self.f.*.constant_of(self.ty(tag.ty), edge.tag.as(u64)).unwrap());
+                        let label = if domain == 0u32 and self.module.*.pool.*.tag_of(core) == luna_pool.RawTermTag.ERROR_QUALIFIED {
+                            self.pattern_error_tag(core, edge.tag)!
+                        } else {
+                            edge.tag
+                        }
+                        cases.push(self.f.*.constant_of(self.ty(tag.ty), label.as(u64)).unwrap());
                         blocks.push(self.block(base + edge.target.index().as(u32)));
                     }
                     self.builder.switch(self.get(tag.id), self.block(miss), cases.as_slice(), blocks.as_slice())! {

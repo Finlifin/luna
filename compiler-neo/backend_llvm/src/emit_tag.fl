@@ -61,9 +61,26 @@ impl:tagged Writer {
         self.number(k, sentinel)
     }
 
+    fn pattern_error_payload(*self, row: TermId, raw: u32) -> !LlvmBackendErr TermId {
+        let m = self.module.*;
+        return error LlvmBackendErr.VerificationFailed while m.pool.*.tag_of(row) != RawTermTag.ERROR_QUALIFIED;
+        return m.child(row, 0usize) while raw == u32.MAX;
+        let value = TermId.from_raw(raw).ok_or(LlvmBackendErr.VerificationFailed)!;
+        let _ = self.error_tag(row, value)!;
+        value
+    }
+
+    fn pattern_error_tag(*self, row: TermId, raw: u32) -> !LlvmBackendErr u32 {
+        return 0u32 while raw == u32.MAX;
+        self.error_tag(row, TermId.from_raw(raw).ok_or(LlvmBackendErr.VerificationFailed)!)
+    }
+
     fn tag_value(*self, input: Value, core: TermId, domain: u32) -> !LlvmBackendErr Value {
         let m = self.module.*;
         let tag = m.pool.*.tag_of(core);
+        if tag == RawTermTag.ERROR_QUALIFIED {
+            return self.take(input, 0u32, .integer(self.tag_width(core)));
+        }
         if tag == RawTermTag.OPTIONAL {
             let child = TermId.from_raw(m.pool.*.data_of(core)).ok_or(LlvmBackendErr.VerificationFailed)!;
             let niche = m.layout(child)!.niche;
@@ -104,6 +121,12 @@ impl:tagged Writer {
                 let tag = self.unit.*.extra_slice()[at + 3usize].*;
                 field = self.unit.*.extra_slice()[at + 4usize].*.as(usize);
                 at += Projection.WIDTH;
+                if op == RawPatOp.ERROR_RESULT {
+                    let child = self.pattern_error_payload(t, tag)!;
+                    v = self.unpack_error(v, t, child)!;
+                    t = child;
+                    continue;
+                }
                 if op == RawPatOp.OPTIONAL_PRESENT {
                     let inner = TermId.from_raw(m.pool.*.data_of(t)).ok_or(LlvmBackendErr.VerificationFailed)!;
                     let layout = m.layout(inner)!;
