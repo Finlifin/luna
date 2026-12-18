@@ -330,3 +330,55 @@ test contract_folding_preserves_type_predicates_until_instantiation {
     std.panic.assert_eq(open.contracts.requires_exprs.len, 2u32);
     std.panic.assert_eq(code, 0u16);
 }
+
+test runtime_body_folds_closed_calls_and_retains_open_layout_queries {
+    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let hir =
+        frontend(
+            "fn width(comptime T:Type) -> usize { Type.align_of(T) + Type.size_of(u8) }",
+            fc.ref.strings,
+        );
+    let input = UnitInput.new(hir.ref, ingest_file(fc.ref, hir.ref)).unwrap();
+    var pt = PerThread<fc.ref>.new(0u8);
+    register(input, pt.ref);
+    let checked = elaborate_fn_body(pt.ref, input, input.decl(0usize).unwrap())# {
+        emit_diag(_) => std.panic.panic("unexpected diagnostic for an open type query"),
+    }
+    let body = checked.unwrap();
+    std.panic.assert(expr_tests.contains(body.ref, luna_body_ir.RawOp.type_layout));
+    std.panic.assert(expr_tests.contains(body.ref, luna_body_ir.RawOp.comptime_value));
+
+    -- Evaluate just the retained query, never the runtime function.
+    var unit = unit_elab.UnitElab<>.new(body.owner);
+    var events = Vec<host.Event>.new();
+    let types = [TermId.ty_u8, TermId.ty_u32];
+    for k in 0usize..body.expr_count() {
+        continue while body.ops_slice()[k].* != luna_body_ir.RawOp.type_layout;
+        let query = luna_body_ir.ExprId.from_index(k).unwrap();
+        for i in 0usize..types.len() {
+            let args = [types[i].*];
+            var cap = VmBudget.default_budget();
+            let value =
+                host
+                    .fold<
+                        fc.ref,
+                        pt.ref,
+                        unit.ref,
+                        body.ref>(input, query, events.ref, cap.ref, .args = args.as_slice())
+                    .unwrap();
+            std.panic.assert_eq(fc.ref.pool.data_of(value), if i == 0usize { 1u32 } else { 4u32 });
+        }
+    }
+}
+
+test open_comptime_arguments_do_not_hide_runtime_reads {
+    var code = 0u16;
+    let rejected =
+        expr_tests
+            .program(
+                "pure comptime fn sum(a:u32,b:u32) -> u32 { a + b } "
+                "fn run(comptime x:u32, y:u32) -> u32 { sum(x,y) }",
+                code.ref,
+            );
+    std.panic.assert(rejected matches error ElabErr.ComptimeFailed);
+}

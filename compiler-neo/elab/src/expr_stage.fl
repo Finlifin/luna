@@ -58,11 +58,11 @@ where
     }
 }
 
--- Contract lowering also runs at the declaration barrier, before either
+-- A generic body and its contracts are checked before either
 -- argument slots or generic binders have values. A call owns the postorder
 -- interval since its mark. Inspect only that interval so earlier predicates
 -- cannot inhibit folding an independent, closed call.
-fn open_contract_call(fc: *Fcu<>, body: *BodyIr<>, mark: luna_body_ir.BodyMark) -> bool {
+fn open_comptime_call(fc: *Fcu<>, body: *BodyIr<>, mark: luna_body_ir.BodyMark) -> bool {
     var dependent = false;
     for i in mark.expr_len..body.expr_count() {
         let id = ExprId.new(i.as(u32)).unwrap();
@@ -125,7 +125,7 @@ impl:staged Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         let t = self.value_type(root);
         return error ElabErr.InvalidCall while t.has_runtime_env();
         return root while self.checking_inline.*;
-        return root while self.checking_contract.* and open_contract_call(fc, self.unit.*.body.body, mark);
+        return root while open_comptime_call(fc, self.unit.*.body.body, mark);
         let term = self.fold_term(root)!;
         let u = self.unit.*;
 

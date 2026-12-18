@@ -502,6 +502,7 @@ fn fold(
     expression: luna_body_ir.ExprId,
     events: *Vec<Event>,
     budget: *VmBudget,
+    .args: Slice<TermId> = Slice<TermId>.empty(),
 ) -> !ComptimeErr TermId
 where
     quote fc: *Fcu,
@@ -515,7 +516,7 @@ where
         .eval_tier0(
             fc.pool,
             body,
-            Slice<TermId>.empty(),
+            args,
             budget,
             .expression = expression,
             .workspace = input.memo,
