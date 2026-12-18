@@ -21,6 +21,7 @@ pub struct DeclMeta {
     pub transparent: bool,
     pub kind: NominalKind = .structure,
     pub abi: ?SymId = null,
+    pub c_variadic: bool = false,
     pub comptime_phase: bool = false,
     pub value_receiver: bool = false,
     pub operation_abi: ?u8 = null,
@@ -158,6 +159,16 @@ impl DenseDeclTable {
         cols.meta[i].abi.* = abi;
         cols.meta[i].comptime_phase.* = comptime_phase;
         cols.meta[i].value_receiver.* = value_receiver;
+        true
+    }
+
+    -- Elaboration establishes the C declaration and validates the tail.
+    -- The fixed parameter types alone cannot reconstruct this property.
+    pub fn set_c_variadic(*self, id: DeclId) -> bool {
+        let guard = self.storage.write();
+        let cols = guard.as_ptr();
+        let i? = cols.local_index(id) else { return false; }
+        cols.meta[i].c_variadic.* = true;
         true
     }
 

@@ -18,7 +18,11 @@ use std.mem.Allocator;
 use std.prelude.*;
 
 const STRIDE: usize = 80usize;
+
+-- Word four has an eight-bit nominal role and independent declaration
+-- flags. Keep the ABI symbol index in word two at its original width.
 const PACKAGE_SOURCE: u32 = 256u32;
+const C_VARIADIC: u32 = 512u32;
 
 fn role(kind: NominalKind) -> u32 {
     kind match {
@@ -130,6 +134,10 @@ fn declarations(table: *DeclColumns, input: TermPlan, pkg: luna_base.PackageId) 
         -- A project image can contain the entire dependency closure.
         -- Preserve source ownership without persisting session PackageIds.
         var kind = role(row.kind);
+        if row.c_variadic {
+            return error FlimgErr.InvalidRecord while row.abi.is_none();
+            kind += C_VARIADIC;
+        }
         if table.sources.get(i).unwrap() is src? do {
             if src.pkg == pkg {
                 kind += PACKAGE_SOURCE;
@@ -259,7 +267,8 @@ impl:decl_access MappedFlimg {
         let d = self.section(.decl_table);
         return error FlimgErr.InvalidHandle while index.as(u64) >= d.entry_count;
         let v = self.view(.decl_table, index.as(usize) * STRIDE, STRIDE)!;
-        return error FlimgErr.InvalidRecord while col(v, 4usize) >= 2u32 * PACKAGE_SOURCE;
+        return error FlimgErr.InvalidRecord while col(v, 4usize) >= 2u32 * C_VARIADIC;
+        return error FlimgErr.InvalidRecord while col(v, 4usize) >= C_VARIADIC and col(v, 2usize) < 64u32;
         let end = d.entry_count * STRIDE.as(u64) + 4u64 * col(v, 18usize).as(u64) + 8u64 * col(v, 19usize).as(u64);
         let minimum = end + 4u64 + d.entry_count * 8u64;
         return error FlimgErr.InvalidRecord while minimum > d.byte_len or col(v, 17usize) > col(v, 18usize);
@@ -271,7 +280,7 @@ impl:decl_access MappedFlimg {
     pub fn owns_source(*self, id: DeclId) -> !FlimgErr bool {
         return error FlimgErr.InvalidHandle while id.raw_u32() < self.decl_base.*;
         let record = self.decl_view(id.raw_u32() - self.decl_base.*)!;
-        col(record, 4usize) >= PACKAGE_SOURCE
+        col(record, 4usize) % C_VARIADIC >= PACKAGE_SOURCE
     }
 
     pub fn contract_words(*self, index: u32) -> !FlimgErr ?Vec<u32> {
@@ -317,6 +326,7 @@ impl:decl_access MappedFlimg {
             exported: flags % 2u32 == 1u32,
             transparent: flags % 4u32 >= 2u32,
             abi: abi,
+            c_variadic: col(v, 4usize) >= C_VARIADIC,
             value_receiver: op == 5u8,
             operation_abi: if op == 0u8 or op == 5u8 { null } else { op - 1u8 },
             comptime_phase: flags % 8u32 >= 4u32,
@@ -429,6 +439,10 @@ test v4_keeps_layout_role_and_relocates_abi_names_without_changing_flags {
         let c = upstream.ref.strings.intern("c").unwrap();
         std.panic.assert(upstream.ref.decls.set_call_attributes(shared, c, false));
         std.panic.assert(upstream.ref.decls.set_fields(shared, fields.as_slice(), .kind = .shared_storage));
+        let foreign = upstream.ref.decls.add(.name = upstream.ref.strings.intern("foreign").unwrap(), .exported = true);
+        std.panic.assert(upstream.ref.decls.set_call_attributes(foreign, c, false));
+        std.panic.assert(upstream.ref.decls.set_c_variadic(foreign));
+        std.panic.assert(upstream.metadata(foreign).unwrap().c_variadic);
         upstream.export_flimg(luna_base.PackageId.new(0u16).unwrap(), path.as_str()).unwrap()
     }
     var fc = fcu.Fcu<>.new(luna_base.TargetSpec.host_x86_64_linux());
@@ -449,5 +463,11 @@ test v4_keeps_layout_role_and_relocates_abi_names_without_changing_flags {
     std.panic.assert(observer.value_receiver and observer.operation_abi.is_none());
     std.panic.assert(not row.value_receiver);
     std.panic.assert_eq(fc.ref.strings.get(shared.abi.unwrap()), "c");
+    let imported = DeclId.new(4u32).unwrap();
+    let foreign = fc.metadata(imported).unwrap();
+    std.panic.assert(not shared.c_variadic and foreign.c_variadic and foreign.exported);
+    std.panic.assert_eq(fc.ref.strings.get(foreign.abi.unwrap()), "c");
+    std.panic.assert(not fc.upstream(imported).unwrap().owns_source(imported).unwrap());
+    std.panic.assert(not fc.ref.decls.set_c_variadic(DeclId.new(2u32).unwrap()));
     std.fs.remove_file(path.as_str()).unwrap();
 }

@@ -68,6 +68,8 @@ fn snapshot(
             let abi = fc.strings.get(convention).ok_or(DriverErr.CacheCorrupted)!;
             var link = luna_iir.FunctionLinkAttrs.default_internal();
             link.call_conv = luna_iir.CallConv.from_abi(abi).ok_or(DriverErr.InvalidRequest)!;
+            return error DriverErr.CacheCorrupted while meta.c_variadic and link.call_conv != .c_abi;
+            link.is_variadic = meta.c_variadic;
             row.link = link;
         }
         hash.write_u32(signature.is_some().select(1u32, 0u32));
@@ -104,4 +106,22 @@ fn snapshot(
         hash.write_u64(fc.pool.content_hash(row.subject));
     }
     CodegenInfo { option_cases: cases, strings: fc.strings, declarations: decls, fields: fields, digest: hash.finish_256() }
+}
+
+test variadic_declarations_change_the_codegen_contract {
+    var fc = Fcu<>.new(luna_base.TargetSpec.host_x86_64_linux());
+    let abi = fc.ref.strings.intern("c").unwrap();
+    let id = fc.ref.decls.add();
+    std.panic.assert(fc.ref.decls.set_call_attributes(id, abi, false));
+    let empty = Vec<luna_iir.IirUnit<>>.new();
+    let fixed = do {
+        let info = snapshot(fc.ref, empty.as_slice(), Vec<luna_iir.CodegenOptionCase>.new()).unwrap();
+        std.panic.assert(not info.declarations[id.index()].link.*.unwrap().is_variadic);
+        info.digest
+    }
+    std.panic.assert(fc.ref.decls.set_c_variadic(id));
+    let info = snapshot(fc.ref, empty.as_slice(), Vec<luna_iir.CodegenOptionCase>.new()).unwrap();
+    let link = info.declarations[id.index()].link.*.unwrap();
+    std.panic.assert(link.is_variadic and link.call_conv == .c_abi);
+    std.panic.assert(info.digest != fixed);
 }
