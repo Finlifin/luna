@@ -338,7 +338,7 @@ impl Analysis {
                     .local_write(.place { fields, ... }) => {
                         for i in 0usize..fields.len_usize() / 2usize {
                             let n = body.extra_slice()[fields.start_usize() + 2usize * i + 1usize].*;
-                            break while storage.depth >= 4u32 or n > 255u32;
+                            break while storage.depth >= Place.MAX_DEPTH or n > 255u32;
                             storage = storage.project(n, id)!;
                         }
                     },
@@ -579,7 +579,7 @@ impl Analysis {
                 continue while builtin.math.bit_and(path.indirect.wrapping_shr(suffix), 1u32) == 0u32;
 
                 -- A cell projection describes the slot itself.
-                break while builtin.math.bit_and(path.path.wrapping_shr(suffix * 8u32), 255u32) != 0u32;
+                break while builtin.math.bit_and(path.path.wrapping_shr(suffix * 8u32), 255u64) != 0u64;
 
                 let sources = graph.origins(.local(local), id)!;
                 if sources.is_empty() {

@@ -63,7 +63,8 @@ impl DropTarget {
             -- Private receiver paths that outgrow a footprint word
             -- invalidate the enclosing storage conservatively. External
             -- allocator origins still retain their own full contract.
-            return self.slot while self.slot.private_storage() and self.slot.depth + p.depth > 4u32;
+            return self
+                .slot while self.slot.private_storage() and self.slot.depth + p.depth > Place.MAX_DEPTH;
 
             return p.rebase(self.slot, self.at)!;
         }
@@ -270,7 +271,7 @@ fn implicit_drop(
         return error VerifyErr.CfgMalformed while site.path.end_usize() > paths.len();
 
         for i in site.path.start_usize()..site.path.end_usize() {
-            break while address.depth >= 4u32 or paths[i].* > 255u32;
+            break while address.depth >= Place.MAX_DEPTH or paths[i].* > 255u32;
             address = address.project(paths[i].*, site.site_expr)!;
         }
     } else if site.kind is .drop_field { local: _, field_idx } do {

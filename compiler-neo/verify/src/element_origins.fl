@@ -132,7 +132,7 @@ fn transport(fc: *Fcu<>, result: TermId, function: TermId) -> !VerifyErr Vec<Pla
 
                 -- Reject paths wider than Place only when the omitted
                 -- branch would contribute a real source to the result.
-                if field and (current.path.depth >= 4u32 or j > 255usize) {
+                if field and (current.path.depth >= Place.MAX_DEPTH or j > 255usize) {
                     let nested = parameters(fc, child)!;
                     for k in 0usize..nested.len() {
                         let key = nested.get(k).unwrap();

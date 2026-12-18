@@ -510,7 +510,7 @@ test partial_move_depends_on_the_destructor_receiver_footprint {
     ov.register(.resource(.drop), iface);
     ov.push_local_impl(local_impl(wrapped, iface));
     var words = Vec<u32>.new();
-    let target = places.Place { root: .param, ordinal: 0u32, depth: 1u32, path: 1u32 }
+    let target = places.Place { root: .param, ordinal: 0u32, depth: 1u32, path: 1u64 }
     let read = places.Fact { action: .read, place: target }
     read.encode(words.ref);
     std.panic.assert(fc.decls.set_contract(destructor, words.as_slice()));

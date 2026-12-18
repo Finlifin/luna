@@ -59,7 +59,7 @@ struct Place {
     root: Root,
     ordinal: u32,
     depth: u32 = 0u32,
-    path: u32 = 0u32,
+    path: u64 = 0u64,
 
     -- One bit per step. A dereference and field zero have distinct
     -- provenance even though both use an all - zero ordinal byte.
@@ -74,6 +74,8 @@ struct Place {
 derive Clone, Copy, Eq, Debug for Place;
 
 impl Place {
+    const MAX_DEPTH: u32 = 8u32;
+
     const EXTERNAL: Self = Self { root: .external, ordinal: 0u32 }
 
     fn local(body: *BodyIr<>, idx: LocalIdx) -> !VerifyErr Self {
@@ -104,12 +106,13 @@ impl Place {
     fn private_storage(self) -> bool = self.root matches .stack or .temporary;
 
     fn project(self, field: u32, id: ExprId) -> !VerifyErr Self {
-        return error VerifyErr.MemoryBudgetExceeded(id) while field > 255u32 or self.depth >= 4u32;
+        return error VerifyErr
+            .MemoryBudgetExceeded(id) while field > 255u32 or self.depth >= Self.MAX_DEPTH;
         Self {
             root: self.root,
             ordinal: self.ordinal,
             depth: self.depth + 1u32,
-            path: self.path.wrapping_shl(8u32) + field,
+            path: self.path.wrapping_shl(8u32) + field.as(u64),
             indirect: self.indirect.wrapping_shl(1u32),
         }
     }
@@ -130,17 +133,18 @@ impl Place {
 
     -- Replace the consumed prefix with the origin of a loaded value.
     fn tail(self, count: u32, base: Self, id: ExprId) -> !VerifyErr Self {
-        return error VerifyErr.MemoryBudgetExceeded(id) while count >= self.depth or count >= 4u32;
+        return error VerifyErr
+            .MemoryBudgetExceeded(id) while count >= self.depth or count >= Self.MAX_DEPTH;
         var rest = self;
         rest.depth = count;
-        rest.path = builtin.math.bit_and(self.path, 1u32.wrapping_shl(count * 8u32) - 1u32);
+        rest.path = builtin.math.bit_and(self.path, 1u64.wrapping_shl(count * 8u32) - 1u64);
         rest.indirect = builtin.math.bit_and(self.indirect, 1u32.wrapping_shl(count) - 1u32);
         rest.rebase(base, id)
     }
 
     fn rebase(self, base: Self, id: ExprId) -> !VerifyErr Self {
         let depth = base.depth + self.depth;
-        return error VerifyErr.MemoryBudgetExceeded(id) while depth > 4u32;
+        return error VerifyErr.MemoryBudgetExceeded(id) while depth > Self.MAX_DEPTH;
         Self {
             root: base.root,
             ordinal: base.ordinal,
@@ -176,25 +180,37 @@ impl Place {
     }
 
     fn encode(self, out: *Vec<u32>) {
-        out.push(self.root.tag());
+        -- Reserve eight bits for the dereference mask. The upper
+        -- halves of the root and metadata words carry the high four
+        -- steps, preserving the existing encoding for shorter paths.
+        out.push(self.root.tag() + self.path'bitvec[48..64].as(u32).wrapping_shl(16u32));
         out.push(self.ordinal);
-        out.push(self.depth + self.indirect.wrapping_shl(8u32));
-        out.push(self.path);
+        out
+            .push(
+                self.depth
+                    + self.indirect.wrapping_shl(8u32)
+                    + self.path'bitvec[32..48].as(u32).wrapping_shl(16u32),
+            );
+        out.push(self.path'bitvec[0..32].as(u32));
     }
 
     fn decode(words: Slice<u32>, at: usize) -> ?Self {
         return null while at > words.len() or words.len() - at < 4usize;
-        let root = Root.decode(words[at].*)?;
+        let first = words[at].*;
+        let root = Root.decode(first'bitvec[0..16].as(u32))?;
         let packed = words[at + 2usize].*;
         let depth = packed'bitvec[0..8].as(u32);
-        let indirect = packed.wrapping_shr(8u32);
-        let path = words[at + 3usize].*;
-        return null while depth > 4u32 or indirect.wrapping_shr(depth) != 0u32;
+        let indirect = packed'bitvec[8..16].as(u32);
+        let path =
+            words[at + 3usize].*.as(u64)
+                + packed'bitvec[16..32].as(u64).wrapping_shl(32u32)
+                + first'bitvec[16..32].as(u64).wrapping_shl(48u32);
+        return null while depth > Self.MAX_DEPTH or indirect.wrapping_shr(depth) != 0u32;
         for i in 0u32..depth {
             return null while builtin.math.bit_and(indirect.wrapping_shr(i), 1u32) != 0u32
-                and builtin.math.bit_and(path.wrapping_shr(8u32 * i), 255u32) > 1u32;
+                and builtin.math.bit_and(path.wrapping_shr(8u32 * i), 255u64) > 1u64;
         }
-        return null while (depth < 4u32 and path.wrapping_shr(8u32 * depth) != 0u32);
+        return null while (depth < Self.MAX_DEPTH and path.wrapping_shr(8u32 * depth) != 0u64);
         Self { root: root, ordinal: words[at + 1usize].*, depth: depth, path: path, indirect: indirect }
     }
 }
@@ -320,4 +336,27 @@ test symbolic_view_evidence_does_not_narrow_aliases_or_cross_images {
     var encoded = Vec<u32>.new();
     exact.encode(encoded.ref);
     std.panic.assert_eq(Fact.decode(encoded.as_slice(), 0usize).unwrap(), wider);
+}
+
+test deep_paths_keep_their_prefix_and_dereference_mask_across_summaries {
+    let id = ExprId.new(0u32).unwrap();
+    let base = Place { root: .param, ordinal: 11u32 }
+    let prefix = base.project(231u32, id).unwrap().pointee(id).unwrap();
+    var nested = prefix;
+    for i in 1u32..7u32 {
+        nested = nested.project(10u32 * i, id).unwrap();
+    }
+    std.panic.assert(prefix.covers(nested));
+    std.panic.assert(not base.project(230u32, id).unwrap().overlaps(nested));
+    std.panic.assert_eq(nested.tail(6u32, prefix, id).unwrap(), nested);
+    std.panic.assert(nested.pointee(id) matches error VerifyErr.MemoryBudgetExceeded(_));
+    let legacy = [6u32, 11u32, 258u32, 59136u32];
+    std.panic.assert_eq(Place.decode(legacy.as_slice(), 0usize).unwrap(), prefix);
+    let edge = Fact { action: .connect, place: nested, target: prefix }
+    var words = Vec<u32>.new();
+    edge.encode(words.ref);
+    std.panic.assert_eq(words.len(), Fact.WIDTH);
+    std.panic.assert_eq(Fact.decode(words.as_slice(), 0usize).unwrap(), edge);
+    words.set(3usize, 2u32);
+    std.panic.assert(Fact.decode(words.as_slice(), 0usize).is_none());
 }

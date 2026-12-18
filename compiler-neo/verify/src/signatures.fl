@@ -36,7 +36,7 @@ fn term(pool: *SemanticPool<>, id: TermId, index: usize) -> !VerifyErr TermId {
 fn return_root(pool: *SemanticPool<>, path: TermId) -> !VerifyErr ?Place {
     var current = path;
     var depth = 0u32;
-    var fields = 0u32;
+    var fields = 0u64;
     var indirect = 0u32;
     for _ in 0usize..128usize {
         let tag = pool.tag_of(current);
@@ -46,13 +46,13 @@ fn return_root(pool: *SemanticPool<>, path: TermId) -> !VerifyErr ?Place {
         }
         return null while tag != RawTermTag.runtime_field;
         let ordinal = pool.extra_word(current, 1usize).ok_or(VerifyErr.CfgMalformed)!;
-        return error VerifyErr.CfgMalformed while depth >= 4u32;
+        return error VerifyErr.CfgMalformed while depth >= Place.MAX_DEPTH;
         if ordinal >= u32.MAX - 1u32 {
             indirect += 1u32.wrapping_shl(depth);
-            fields += (u32.MAX - ordinal).wrapping_shl(depth * 8u32);
+            fields += (u32.MAX - ordinal).as(u64).wrapping_shl(depth * 8u32);
         } else {
             return error VerifyErr.CfgMalformed while ordinal > 255u32;
-            fields += ordinal.wrapping_shl(depth * 8u32);
+            fields += ordinal.as(u64).wrapping_shl(depth * 8u32);
         }
         depth += 1u32;
         current = term(pool, current, 0usize)!;
