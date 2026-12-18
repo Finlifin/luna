@@ -1303,6 +1303,7 @@ test frozen_type_bindings_are_erased_but_runtime_reads_still_fail {
             );
         if i == 0usize {
             let ir = lowered.unwrap();
+            std.panic.assert_eq(ir.locals.get(slot.index()).unwrap().core, TermId.ty_void);
             std.panic.assert_eq(ir.op_of(ir.root.unwrap()), RawIirOp.unit);
         } else {
             std.panic.assert(lowered matches error IirVerifyErr.PendingComptimeType);

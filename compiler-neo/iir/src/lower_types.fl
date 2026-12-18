@@ -238,7 +238,11 @@ impl:types Lower {
         for i in 0usize..locals.len() {
             let local = body.locals_slice()[i].*;
             let ty = self.specialize(local.ty)!;
-            self.out.*.locals.push(ty);
+
+            -- Keep slot numbering shared with BodyIr, but do not send
+            -- definition-time types to target layout or stack allocation.
+            let storage = if local.is_comptime { TypeRef.pure_core(TermId.ty_void) } else { ty }
+            self.out.*.locals.push(storage);
             continue while not local.is_param or local.is_env_param;
 
             let attrs = ptr_attrs(pool.is_thin_pointer(ty.core), contracts.get(at));
