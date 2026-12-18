@@ -13,6 +13,22 @@ use luna_pool.{RawTermTag, TermId}
 use std.prelude.*;
 use unit_elab.ElabErr;
 
+-- Contracts are relocated with the impl substitution alone. A generic
+-- method introduces an extra binder in its signature, but contributes
+-- no slots to that substitution. Never shift an unrelated outer term.
+fn contract_origin(b: *sigs.Binder, value: TermId) -> !ElabErr TermId {
+    let pool = b.fc.*.pool;
+    return value while not (pool.tag_of(value) matches .bound or .bound_large);
+    let (level, slot, sort) = pool.bound_parts(value);
+    return value while level == 0u32 or sort != 2u32 or level != b.outer_frames();
+    let parent? = b.parent() else { return value; }
+    let owner = b.input.*.owner(parent).ok_or(ElabErr.InvalidDeclaration)!;
+    return value while not (owner.item_tag matches .impl_def or .impl_trait_def);
+    pool.try_bound(0u32, slot, sort)! {
+        _ => return error ElabErr.BudgetExhausted,
+    }
+}
+
 struct Invocation {
     func: DeclId,
     args: ExtraSlice,
@@ -348,4 +364,33 @@ test recursive_view_forwarding_leaves_the_original_call_opaque {
         }
     }
     std.panic.assert_eq(count, 1usize);
+}
+
+test generic_method_contract_uses_the_impl_quote_slot {
+    var fc = Fcu<>.new(luna_base.TargetSpec.host_x86_64_linux());
+    let source =
+        "static g: u8 = 0u8; struct Owner where T, quote .state: lift *u8 = g.ref {} "
+        "impl Owner<T, .state = p> where T, quote p: lift *u8 { "
+        "fn touch(*self, item:U) where U, outcomes read(p'refcell) {} }";
+    let file = expr_tests.frontend(source, fc.ref.strings);
+    let input = UnitInput.new(file.ref, ingest.ingest_file(fc.ref, file.ref)).unwrap();
+    var pt = luna_fcu.PerThread<fc.ref>.new(0u8);
+    infra_tests.register(input, pt.ref);
+    var member: ?DeclId = null;
+    for i in 0usize..input.range.len_usize() {
+        let d = input.decl(i).unwrap();
+        if fc.ref.strings.get(input.owner(d).unwrap().name) == "touch" {
+            member = d;
+        }
+    }
+    let id? = member else { std.panic.panic("missing member"); }
+    var binder = sigs.Binder.open(fc.ref, input, id).unwrap();
+    let name = fc.ref.strings.lookup("p").unwrap();
+    let value = binder.ref.binding(name).unwrap().unwrap();
+    let pool = fc.ref.pool;
+    std.panic.assert(pool.bound_parts(value) matches (1u32, 1u32, 2u32));
+    let origin = contract_origin(binder.ref, value).unwrap();
+    std.panic.assert(pool.bound_parts(origin) matches (0u32, 1u32, 2u32));
+    let outer = pool.try_bound(2u32, 1u32, 2u32).unwrap();
+    std.panic.assert_eq(contract_origin(binder.ref, outer).unwrap(), outer);
 }
