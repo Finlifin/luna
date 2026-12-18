@@ -1,0 +1,56 @@
+enum ReadErr {
+    Missing,
+    Broken(u32),
+}
+
+fn read(code: u32) -> !ReadErr u32 {
+    if code == 0u32 {
+        return error ReadErr.Missing;
+    }
+    if code == 2u32 {
+        return error ReadErr.Broken(code);
+    }
+    code
+}
+
+fn recover(code: u32) -> u32 {
+    read(code)! {
+        ReadErr.Missing => 7u32,
+        catch _ => 9u32,
+    }
+}
+
+fn partial(code: u32) -> !ReadErr u32 {
+    let value = read(code)! {
+        ReadErr.Missing => 11u32,
+    }
+    value
+}
+
+fn intercept(code: u32) -> u32 {
+    read(code)! {
+        catch _ => return 17u32,
+        ReadErr.Missing => 7u32,
+        catch _ => 9u32,
+    }
+}
+
+pub fn main() -> u32 {
+    let matched = partial(0u32)! {
+        catch _ => 0u32,
+    }
+    let propagated = partial(2u32)! {
+        ReadErr.Broken(code) => code,
+        catch _ => 0u32,
+    }
+    when {
+        recover(0u32) != 7u32 => 1u32,
+        recover(2u32) != 9u32 => 2u32,
+        recover(13u32) != 13u32 => 3u32,
+        intercept(0u32) != 17u32 => 4u32,
+        intercept(13u32) != 13u32 => 5u32,
+        matched != 11u32 => 6u32,
+        propagated != 2u32 => 7u32,
+        else => 42u32,
+    }
+}

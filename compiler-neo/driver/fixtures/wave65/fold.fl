@@ -1,0 +1,8 @@
+pure comptime fn fib_ct(n: i32) -> i32 {
+    if n < 2 { n } else { fib_ct(n - 1) + fib_ct(n - 2) }
+}
+
+pub fn main() -> i32 {
+    let x = fib_ct(10i32);
+    x
+}

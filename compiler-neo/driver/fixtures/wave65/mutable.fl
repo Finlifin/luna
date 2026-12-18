@@ -1,0 +1,9 @@
+pub fn main() -> u32 {
+    var x = 0u32;
+    let add = |n: u32| -> u32 {
+        x += n;
+        x
+    }
+    let _ = add(40u32);
+    add(2u32)
+}

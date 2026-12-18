@@ -3,9 +3,10 @@ use requests.{DriverErr, SemanticRequest, SessionOptions}
 use std.prelude.*;
 
 const FIXTURES: str = "compiler-neo/driver/fixtures/wave5";
+const REGRESSIONS: str = "compiler-neo/driver/fixtures/wave65";
 
-fn native(path: str, expected: i32, .sysroot: str = "") {
-    let full = std.fmt.format("{}/{}", FIXTURES, path);
+fn native(path: str, expected: i32, .sysroot: str = "", .fixtures: str = FIXTURES) {
+    let full = std.fmt.format("{}/{}", fixtures, path);
     let req = SemanticRequest { path: full.as_str(), sysroot: sysroot }
     for j in 0u8..2u8 {
         var options = SessionOptions.default_options();
@@ -17,6 +18,20 @@ fn native(path: str, expected: i32, .sysroot: str = "") {
         std.panic.assert(reply.diagnostics.is_empty());
         std.panic.assert_eq(reply.exit_code, expected);
     }
+}
+
+test native_catch_folding_and_mutable_captures {
+    native("catch.fl", 42i32, .fixtures = REGRESSIONS);
+    native("fold.fl", 55i32, .fixtures = REGRESSIONS);
+    native("mutable.fl", 42i32, .fixtures = REGRESSIONS);
+    var options = SessionOptions.default_options();
+    options.no_cache = true;
+    var engine = DriverEngine<>.new(options);
+    let req = SemanticRequest { path: "compiler-neo/driver/fixtures/wave65/fold.fl" }
+    let dump = engine.execute_semantic(.dump_cmd(.iir), req).unwrap();
+    std.panic.assert_eq(dump.exit_code, 0i32);
+    std.panic.assert(dump.payload.as_str().contains("(lit_term "));
+    std.panic.assert(not dump.payload.as_str().contains("(call_direct "));
 }
 
 test native_control_data_and_cross_package_abi {
@@ -132,7 +147,14 @@ test optional_witnesses_preserve_outer_null_and_specialization {
     let ir = dump.payload.as_str();
     std.panic.assert(ir.contains("call fastcc i1 @_FL3FZN19_option_case_is_some"));
     std.panic.assert(ir.contains("call fastcc i32 @_FL3FZN16_option_case_null"));
-    std.panic.assert(ir.contains("i128 %v1"));
+    var plain = false;
+    for line in ir.split("\n") {
+        if line.starts_with("define fastcc i32 @_FL3FZN5_plain") {
+            std.panic.assert(line.contains("(i128 "));
+            plain = true;
+        }
+    }
+    std.panic.assert(plain);
 }
 
 test invalid_optional_witnesses_cannot_reach_llvm {
