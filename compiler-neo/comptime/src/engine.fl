@@ -109,6 +109,7 @@ pub enum HostObserveReq {
     reflect_type(TermId),
     reflect { op: u8, selector: u32, subject: TermId, key: u32, variant: u32 },
     ensure_body(DeclId),
+    check_application { head: DeclId, term: TermId },
 }
 
 derive Clone, Copy, Eq, Debug for HostObserveReq;

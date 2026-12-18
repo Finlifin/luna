@@ -266,6 +266,7 @@ impl:rows Binder {
         let domain = if substitutions.is_empty() { raw_domain } else { fc.pool.subst_term(raw_domain, substitutions.as_slice()).core }
         return error ElabErr.InvalidType while is_view and domain != TermId.TY_MEMORY_VIEW;
         if invoke {
+            requirements.application(self, binder.ref, row.node, substitutions.as_slice())!;
             let calls = self.invocations.*.ok_or(ElabErr.InvalidCall)!;
             let site = infra_invocations.Site { caller: self.decl.*, expression: id, callee: d, domain: domain }
             return calls.demand(site, substitutions.as_slice(), args.as_slice());

@@ -55,6 +55,7 @@ fn assumption(b: *Binder, unit: *UnitElab<>, subject: TermId, request: HirNodeId
 
 fn bind(unit: *UnitElab<>, file: UnitInput, decl: DeclId) -> !ElabErr void where quote fc: *Fcu {
     var b = Binder.open(fc, file, decl)!;
+    b.evidence = unit;
     let row = b.owner;
     let hir = file.hir;
     let phase: StagePhase = if row.modifiers.is_comptime { .comptime_phase } else { .runtime_phase }

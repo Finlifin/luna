@@ -69,6 +69,13 @@ fn observe(
     input: ?UnitInput,
 ) -> HostObserveReply where quote fc: *Fcu, quote pt: *PerThread<fc>, quote unit: *UnitElab<>, quote body: *BodyIr<> {
     req match {
+        .check_application { head, term } => {
+            let file? = input else { return failed(); }
+            requirements.dynamic(pt, unit, file, head, term)! {
+                _ => return failed(),
+            }
+            HostObserveReply.ready(ComptimeVal.from_term_id(term))
+        },
         .ensure_body(id) => {
             let src? = fc.decls.source(id) else { return failed(); }
             return failed() while not src.owner.modifiers.is_comptime;

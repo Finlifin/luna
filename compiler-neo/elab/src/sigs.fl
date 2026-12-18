@@ -115,6 +115,7 @@ struct Binder {
     frames: u32 = 0u32,
     params: Vec<CallableParam>,
     alias_args: ?Slice<TypeRef> = null,
+    evidence: ?*UnitElab<> = null,
     invocations: ?*infra_invocations.Invocations = null,
     runtime_scope: ?*expr_runtime.RuntimeScope = null,
 
@@ -141,6 +142,7 @@ impl Binder {
         let input? = self.input.*.for_decl(decl) else { return error ElabErr.InvalidDeclaration; }
         var child = Self.open(self.fc.*, input, decl)!;
         child.failure = self.failure.*;
+        child.evidence = self.evidence.*;
         child.invocations = self.invocations.*;
         child.depth = self.depth.* + 1u32;
         return error ElabErr.BudgetExhausted while child.depth >= 128u32;

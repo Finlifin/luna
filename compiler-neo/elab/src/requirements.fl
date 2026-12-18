@@ -1,0 +1,174 @@
+{-
+    Discharge a declaration's type propositions in the caller's lexical
+    world. The callee's formal binder is used only for substitution. Its
+    requires clauses never become proof assumptions at the call site.
+    Runtime preconditions and memory predicates remain BodyContracts.
+-}
+use infra_binders.has;
+use input.UnitInput;
+use luna_base.{DeclId, StagePhase}
+use luna_fcu.{Fcu, PerThread}
+use luna_hir.HirNodeId;
+use luna_pool.{TermId, TypeRef}
+use luna_resolution.{PtcProp, select_trait_impl}
+use sigs.Binder;
+use std.prelude.*;
+use unit_elab.{ElabErr, UnitElab}
+
+fn constrained(file: UnitInput, owner: HirNodeId) -> bool {
+    let hir = file.hir;
+    for i in 0usize..hir.node(owner).unwrap().children.len_usize() {
+        let child = hir.node(hir.child(owner, i).unwrap()).unwrap();
+        return true while child.element matches .clause(.requires_clause);
+        return true while (child.element matches .clause(.clause_parameter)) and has(child.flags, 1024u16);
+    }
+    false
+}
+
+struct Requirements where quote fc: *Fcu {
+    pt: *PerThread<fc>,
+    u: *UnitElab<>,
+    binder: *Binder,
+    inputs: Slice<TypeRef>,
+    phase: StagePhase,
+}
+
+impl Requirements<fc> where quote fc: *Fcu {
+    fn actual(*self, id: HirNodeId) -> !ElabErr TypeRef {
+        let term = self.binder.*.resolve(id)!;
+        fc.pool.subst_term(term, self.inputs.*)
+    }
+
+    fn satisfy(*self, subject: TypeRef, bound: HirNodeId, depth: u32) -> !ElabErr void {
+        return error ElabErr.BudgetExhausted while depth >= 128u32;
+        let b = self.binder.*;
+        if infra_contracts.op<fc>(b.input.*, bound) == "+" {
+            self.satisfy(subject, b.child(bound, 0usize)!, depth + 1u32)!;
+            return self.satisfy(subject, b.child(bound, 1usize)!, depth + 1u32);
+        }
+        var formal = Vec<TermId>.new();
+        let iface = infra_impls.trait_head(b, bound, formal.ref)!;
+        var args = Vec<TypeRef>.new();
+        for i in 0usize..formal.len() {
+            args.push(fc.pool.subst_term(formal.get(i).unwrap(), self.inputs.*));
+        }
+        let u = self.u.*;
+        let mark = u.ptc.checkpoint();
+        let range = u.ptc.arguments(args.as_slice());
+        let prop = PtcProp.trait_sat { subject: subject, trait_decl: iface, args: range, phase: self.phase.* }
+        let proof = u.ptc.prove(prop, .pool = fc.pool);
+        u.ptc.rollback(mark);
+        proof match {
+            .proved(_) => return,
+            .unknown(.unprovable) => {},
+            .blocked { ... } => return error ElabErr.UnresolvedMandatoryObligation,
+            .unknown(.budget_exhausted) => return error ElabErr.BudgetExhausted,
+            _ => return error ElabErr.TypeMismatch,
+        }
+        let answer = select_trait_impl(self.pt.*, subject, iface, args.as_slice(), self.phase.*, u.overlay, u.inf, u.ptc);
+        answer match {
+            .selected(_) => {},
+            .blocked { ... } => return error ElabErr.UnresolvedMandatoryObligation,
+            .ambiguous { ... } => return error ElabErr.Ambiguous,
+            .budget_exceeded => return error ElabErr.BudgetExhausted,
+            _ => return error ElabErr.TypeMismatch,
+        }
+    }
+
+    fn clause(*self, id: HirNodeId) -> !ElabErr void {
+        let b = self.binder.*;
+        let file = b.input.*;
+        let op = infra_contracts.op<fc>(file, id);
+        return while op != ":-" and op != "==" and op != "!=";
+        let left = b.child(id, 0usize)!;
+        if not infra_contracts.is_proposition<fc>(file, id) {
+            let .expr(lhs) = file.hir.element(left).unwrap() else { return; }
+            let k = file.hir.expr_tag(lhs).unwrap();
+            return while not (k matches .resolved_param or .path or .nf_call or .resolved_def);
+            if k == .resolved_param {
+                return while not b.owner.modifiers.is_comptime.* and b.owner.item_tag.* != .nf_head;
+            }
+        }
+        let x = self.actual(left)!;
+        let right = b.child(id, 1usize)!;
+        return self.satisfy(x, right, 0u32) while op == ":-";
+
+        -- An ordinary argument comparison is a runtime precondition.
+        return while fc.pool.sort(x.core) != .ty;
+        let y = self.actual(right)!;
+        return error ElabErr.TypeMismatch while fc.pool.sort(y.core) != .ty;
+        if x.env != y.env {
+            return while op == "!=";
+            return error ElabErr.TypeMismatch;
+        }
+        let prop: PtcProp = if op == "==" { .ty_eq(x.core, y.core) } else { .ty_neq(x.core, y.core) }
+        self.u.*.ptc.prove(prop, .pool = fc.pool) match {
+            .proved(_) => {},
+            .blocked { ... } => return error ElabErr.UnresolvedMandatoryObligation,
+            .unknown(.budget_exhausted) => return error ElabErr.BudgetExhausted,
+            _ => return error ElabErr.TypeMismatch,
+        }
+    }
+
+    fn check(*self, owner: HirNodeId) -> !ElabErr void {
+        let b = self.binder.*;
+        let h = b.input.hir.*;
+        var index = 0usize;
+        for i in 0usize..h.node(owner).unwrap().children.len_usize() {
+            let edge = b.child(owner, i)!;
+            let n = h.node(edge).unwrap();
+            if n.element matches .clause(.clause_parameter) {
+                continue while has(n.flags, 1u16);
+                if has(n.flags, 1024u16) {
+                    return error ElabErr.InvalidCall while index >= self.inputs.len();
+                    self.satisfy(self.inputs[index].*, b.child(edge, 0usize)!, 0u32)!;
+                }
+                index += 1usize;
+                continue;
+            }
+            continue while not (n.element matches .clause(.requires_clause));
+            for j in 0usize..n.children.len_usize() {
+                self.clause(b.child(edge, j)!)!;
+            }
+        }
+    }
+}
+
+fn check(pt: *PerThread<fc>, u: *UnitElab<>, b: *Binder, owner: HirNodeId, args: Slice<TypeRef>) -> !ElabErr void
+where
+    quote fc: *Fcu,
+    outcomes modify(pt, u, b, fc) and read(args, .heap, .external) and write(.heap, .external) and kill(.heap, .external) and system(),
+{
+    let phase: StagePhase = if b.owner.modifiers.is_comptime.* { .comptime_phase } else { .runtime_phase }
+    var req = Requirements<fc> { pt: pt, u: u, binder: b, inputs: args, phase: phase }
+    req.check(owner)
+}
+
+fn application(caller: *Binder, callee: *Binder, owner: HirNodeId, args: Slice<TypeRef>) -> !ElabErr void
+where
+    outcomes modify(caller, callee) and read(args, .heap, .external) and write(.heap, .external) and kill(.heap, .external) and system(),
+{
+    return while not constrained(callee.input.*, owner);
+    let fc = caller.fc.*;
+    var pt = PerThread<fc>.new(0u8);
+    if caller.evidence.* is live? do {
+        return check(pt.ref, live, callee, owner, args);
+    }
+    var unit = UnitElab<>.new(caller.decl.*);
+    infra_contracts.bind<fc>(unit.ref, caller.input.*, caller.decl.*)!;
+    check(pt.ref, unit.ref, callee, owner, args)
+}
+
+fn dynamic(pt: *PerThread<fc>, unit: *UnitElab<>, file: UnitInput, id: DeclId, term: TermId) -> !ElabErr void where quote fc: *Fcu {
+    let scope = file.for_decl(id).ok_or(ElabErr.InvalidDeclaration)!;
+    var b = Binder.open(fc, scope, id)!;
+    let row = b.owner;
+    let owner = if row.item_tag == .const_def { b.ref.expression(row.node, 0usize).ok_or(ElabErr.InvalidType)! } else { row.node }
+    var args = Vec<TypeRef>.new();
+    let count = fc.pool.extra_word(term, 1usize).ok_or(ElabErr.InvalidType)!.as(usize);
+    for j in 0usize..count {
+        let raw = fc.pool.extra_word(term, 2usize + j).ok_or(ElabErr.InvalidType)!;
+        args.push(TypeRef.pure_core(TermId.from_raw(raw).ok_or(ElabErr.InvalidType)!));
+    }
+    check(pt, unit, b.ref, owner, args.as_slice())
+}

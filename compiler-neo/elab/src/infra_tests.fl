@@ -716,3 +716,32 @@ test effect_and_quote_lookup_switch_to_the_defining_file {
     std.panic.assert(expr_tests.contains(ir.ref, luna_body_ir.RawOp.EFFECT_REQUEST));
     std.panic.assert(expr_tests.contains(ir.ref, luna_body_ir.RawOp.INT_ADD));
 }
+
+test constrained_normal_forms_validate_static_and_computed_inputs {
+    let examples =
+        [
+            "pure comptime fn Gate<T: Type> -> Type where requires T == u32 = T; typealias Chosen = Gate<bool>;",
+            "pure comptime fn Gate<T: Type> -> Type where requires T == u32 = T; comptime fn Build() -> Type { let u: Type = bool; Gate<u> } typealias Chosen = Build();",
+            "struct Gate where T, requires T != bool {} comptime fn Build() -> Type { let u: Type = bool; Gate<u> } typealias Chosen = Build();",
+            "pure comptime fn Gate<T: Type> -> Type where requires T == u32 = T; comptime fn Build() -> Type { let u: Type = u32; Gate<u> } typealias Chosen = Build();",
+        ];
+    for i in 0usize..examples.len() {
+        var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+        let file = frontend(examples[i].*, fc.ref.strings);
+        let input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
+        var pt = PerThread<fc.ref>.new(0u8);
+        let root = find(fc.ref, input, "Chosen");
+        var diagnostic = false;
+        let out = elaborate_decl_sig(pt.ref, input, root)# {
+            emit_diag(_) => {
+                diagnostic = true;
+            },
+        }
+        if i == 3usize {
+            std.panic.assert_eq(fc.ref.pool.tag_of(out.unwrap()), RawTermTag.NORMAL_FORM_TYPE);
+        } else {
+            std.panic.assert(diagnostic);
+            std.panic.assert(out matches error _);
+        }
+    }
+}

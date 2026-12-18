@@ -268,6 +268,7 @@ impl:binders Binder {
                 formal_owner = ty;
             }
             self.bind_arguments(binder.ref, formal_owner, not nominal, args, names, named, values.ref, substitutions.ref)!;
+            requirements.application(self, binder.ref, formal_owner, substitutions.as_slice())!;
             if entry.item_tag == .typealias_def {
                 -- Resolve the transparent body with actuals in scope. A constructor
                 -- can then inspect closed arguments before interning the result.

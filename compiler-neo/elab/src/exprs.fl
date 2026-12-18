@@ -81,6 +81,7 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     fn type_at(*self, id: HirNodeId) -> !ElabErr TermId {
         let unit = self.unit.*;
         var binder = sigs.Binder.open(fc, self.input.*, self.source_owner())!;
+        binder.evidence = unit;
         if self.input.default_owner.*.is_none() and not unit.subst.is_empty() {
             binder.alias_args = unit.subst.as_slice();
         }

@@ -525,3 +525,51 @@ test prefix_catch_does_not_supply_a_fallback {
         );
     std.panic.assert(missing matches error ElabErr.NotExhaustive);
 }
+
+test generic_calls_discharge_constraints_in_the_callers_world {
+    var code = 0u16;
+    let ok =
+        program(
+            "trait Mark {} impl Mark for u32 {} fn only(x:T) -> T where T :- Mark, requires T != bool { x } fn run() -> u32 { only(2u32) }",
+            code.ref,
+        )
+            .unwrap();
+    std.panic.assert(contains(ok.ref, RawOp.FUNCTION_INSTANCE));
+    let bad =
+        program("trait Mark {} impl Mark for u32 {} fn only(x:T) -> T where T, requires T :- Mark { x } fn run() -> bool { only(true) }", code.ref);
+    std.panic.assert(bad matches error ElabErr.TypeMismatch);
+    let mismatch = program("fn only(x:T) -> T where T, requires T == u32 { x } fn run() -> bool { only(true) }", code.ref);
+    std.panic.assert(mismatch matches error ElabErr.TypeMismatch);
+    let same = program("fn only(x:T) -> T where T, requires T != u32 { x } fn run() -> u32 { only(1u32) }", code.ref);
+    std.panic.assert(same matches error ElabErr.TypeMismatch);
+    let generic = program("trait Mark {} fn only(x:T) -> T where T :- Mark { x } fn run(x:U) -> U where U :- Mark { only(x) }", code.ref).unwrap();
+    std.panic.assert(contains(generic.ref, RawOp.FUNCTION_INSTANCE));
+    let method =
+        program(
+            "struct Point {} impl Point { fn pick(self, n:T) -> T where T, requires T == bool { n } } fn run(p:Point) -> u32 { p.pick(1u32) }",
+            code.ref,
+        );
+    std.panic.assert(method matches error ElabErr.TypeMismatch);
+    let accepted =
+        program(
+            "struct Box where T {} impl Box<T> where T, requires T == u32 { fn pick(self, n:T) -> T { n } } fn run(p:Box<u32>) -> u32 { p.pick(1u32) }",
+            code.ref,
+        )
+            .unwrap();
+    std.panic.assert(contains(accepted.ref, RawOp.CALL_SIMPLE));
+    let denied =
+        program(
+            "struct Box where T {} impl Box<T> where T, requires T == u32 { fn pick(self, n:T) -> T { n } } fn run(p:Box<bool>) -> bool { p.pick(true) }",
+            code.ref,
+        );
+    std.panic.assert(denied matches error _);
+}
+
+test nominal_application_discharges_constraints_even_without_a_call {
+    var code = 0u16;
+    let rejected = program("struct Box where T, requires T != bool { x:T, } fn run() { let a = Box<bool> { x:true }; }", code.ref);
+    std.panic.assert(rejected matches error ElabErr.TypeMismatch);
+    let accepted =
+        program("trait Mark {} struct Box where T :- Mark { x:T, } fn run(n:U) where U :- Mark { let a = Box<U> { x:n }; }", code.ref).unwrap();
+    std.panic.assert(contains(accepted.ref, RawOp.RECORD));
+}

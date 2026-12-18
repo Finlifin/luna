@@ -68,6 +68,7 @@ impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         }
         var binder = sigs.Binder.open(fc, self.input.*, self.source_owner())!;
         binder.runtime_scope = scope.ref;
+        binder.evidence = self.unit.*;
         let core = binder.resolve(id)!;
         let env = fc.pool.intern_env(scope.atoms.as_slice());
         fc.pool.try_instantiate(TypeRef.with_env(core, env), Slice<TypeRef>.empty()).unwrap()

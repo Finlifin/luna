@@ -129,7 +129,7 @@ impl Vm {
 
     -- The head is part of type identity. Applying a normal form never
     -- loads its executable body. Only the evaluated arguments are frozen.
-    fn application(*self, f: Frame, i: Inst, tail: Slice<u32>) -> !ComptimeErr ComptimeVal {
+    fn application(*self, f: Frame, i: Inst, tail: Slice<u32>) -> #comptime_host_observe !ComptimeErr ComptimeVal {
         return error ComptimeErr.InvalidBody while i.ty != TermId.TY_TYPE or tail.len() % 2usize != 0usize;
         let head = if i.op == RawOp.APPLY_NORMAL_FORM.raw { self.callable(f, i)! } else { DeclId.new(i.x).ok_or(ComptimeErr.InvalidBody)! }
         let pool = self.pool.*;
@@ -142,7 +142,12 @@ impl Vm {
             args.push(value);
         }
         let kind = if i.op == RawOp.NOMINAL_TYPE.raw { RawTermTag.NOMINAL } else { RawTermTag.NORMAL_FORM_TYPE }
-        ComptimeVal.from_term_id(pool.application(kind, head, args.as_slice()))
+        let term = pool.application(kind, head, args.as_slice());
+        if i.y != 0u32 and i.op != RawOp.APPLY_NORMAL_FORM.raw {
+            self.replayable.* = false;
+            let .ready(_) = comptime_host_observe(.check_application { head: head, term: term })# else { return error ComptimeErr.ContractViolation; }
+        }
+        ComptimeVal.from_term_id(term)
     }
 
     fn callable(*self, f: Frame, inst: Inst) -> !ComptimeErr DeclId {
@@ -263,7 +268,7 @@ impl Vm {
             20u8 => self.error_result(f, i, tail),
             233u8 or 234u8 => self.error_test(f, i),
             18u8 or 31u8 or 45u8..=55u8 or 127u8..=129u8 or 158u8..=160u8 => self.collection(f, i, tail),
-            112u8 or 115u8 or 116u8 => self.application(f, i, tail),
+            112u8 or 115u8 or 116u8 => self.application(f, i, tail)#,
             118u8..=126u8 or 130u8..=132u8 or 134u8 or 137u8 => self.reflect(f, i, tail)#,
             140u8 or 141u8 => self.diagnostic(f, i, tail)#,
             142u8 or 143u8 => self.build(f, i, tail)#,

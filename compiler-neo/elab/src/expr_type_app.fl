@@ -80,7 +80,7 @@ impl:type_app Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
             slots.set(arg.index, mapped);
         }
         var words = Vec<BodyOperand>.new();
-        words.push(.word(0u32));
+        words.push(.word(requirements.constrained(source, owner).select(1u32, 0u32)));
         if nominal {
             words.push(.word(0u32));
             words.push(.word(0u32));

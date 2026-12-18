@@ -216,8 +216,21 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             let entry = fc.impl_entry(0u8, i)! {
                 _ => return error ElabErr.InvalidCall,
             }
-            continue while entry.subject != t.core;
+            continue while entry.subject != t.core and entry.params == 0u32;
             let id? = self.method_id(entry.impl_decl, name, .constant = constant) else { continue; }
+            if entry.params != 0u32 {
+                let file = self.input.*.for_decl(entry.impl_decl).ok_or(ElabErr.InvalidDeclaration)!;
+                var owner = Binder.open(fc, file, entry.impl_decl)!;
+                owner.evidence = self.unit.*;
+                let inputs = infra_inherent.receiver_inputs(owner.ref, t)! {
+                    .TypeMismatch => continue,
+                    e => return error e,
+                }
+                requirements.check(self.pt.*, self.unit.*, owner.ref, owner.owner.node, inputs.as_slice())! {
+                    .TypeMismatch => continue,
+                    e => return error e,
+                }
+            }
             return error ElabErr.Ambiguous while picked.is_some();
             picked = id;
         }
@@ -226,12 +239,13 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
 
     fn inherent_signature(*self, d: DeclId, t: TypeRef) -> !ElabErr TermId {
         let sig = self.signature(d)!;
-        return sig while self.phase() != .comptime_phase;
         let scope? = self.input.*.for_decl(d) else { return sig; }
         let row = scope.owner(d).unwrap();
         let parent? = scope.relocate(row.lexical_parent.ok_or(ElabErr.InvalidDeclaration)!) else { return sig; }
         var owner = Binder.open(fc, scope, parent)!;
+        owner.evidence = self.unit.*;
         let inputs = infra_inherent.receiver_inputs(owner.ref, t)!;
+        requirements.check(self.pt.*, self.unit.*, owner.ref, owner.owner.node, inputs.as_slice())!;
         return sig while inputs.is_empty();
         self.member_signature(sig, parent, t, inputs.as_slice())
     }
