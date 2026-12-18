@@ -41,9 +41,14 @@ impl:constants Writer {
         return error LlvmBackendErr.VerificationFailed while not p.contains(t) or depth > 512u32;
         let k = m.kind(core)!;
         let tag = p.tag_of(t);
+
         let data = p.data_of(t);
         tag.raw match {
-            42u8 => self.global_ptr(luna_base.GlobalRuntimeId.new(data).ok_or(LlvmBackendErr.VerificationFailed)!)!,
+            42u8 =>
+                self
+                    .global_ptr(
+                        luna_base.GlobalRuntimeId.new(data).ok_or(LlvmBackendErr.VerificationFailed)!,
+                    )!,
             45u8 => null,
             46u8 or 47u8 => self.ir.number(k, data.as(u64)),
             48u8..=50u8 => self.ir.number(k, data.as(u64)),
@@ -52,13 +57,22 @@ impl:constants Writer {
                 let hi = p.extra_word(t, 1usize).ok_or(LlvmBackendErr.VerificationFailed)!;
                 self.ir.number(k, (hi'bitvec ++ lo'bitvec).as(u64))
             },
+
             52u8 => self.ir.signed_number(k, data'bitvec.as(i32).as(i64)),
             53u8 or 55u8 => self.limbs(t, k)!,
-            56u8 or 57u8 => self.string_image(k, SymId.new(data).ok_or(LlvmBackendErr.VerificationFailed)!)!,
+            56u8
+            or 57u8 => self.string_image(k, SymId.new(data).ok_or(LlvmBackendErr.VerificationFailed)!)!,
             59u8 or 60u8 => {
                 let named = tag == RawTermTag.VAL_RECORD;
-                let count = p.extra_word(t, if named { 0usize } else { 2usize }).ok_or(LlvmBackendErr.VerificationFailed)!;
-                let variant = if named { u32.MAX } else { p.extra_word(t, 1usize).ok_or(LlvmBackendErr.VerificationFailed)! }
+                let count =
+                    p
+                        .extra_word(t, if named { 0usize } else { 2usize })
+                        .ok_or(LlvmBackendErr.VerificationFailed)!;
+                let variant = if named {
+                    u32.MAX
+                } else {
+                    p.extra_word(t, 1usize).ok_or(LlvmBackendErr.VerificationFailed)!
+                }
                 let has_tag = variant != u32.MAX;
                 let mut = if has_tag { self.member(core, variant.as(usize))! } else { core }
                 let direct = has_tag and p.tag_of(mut) != RawTermTag.RECORD;
@@ -74,12 +88,14 @@ impl:constants Writer {
                 }
                 result
             },
+
             62u8 => self.optional_image(core, null)!,
             63u8 => {
                 let ty = TermId.from_raw(p.data_of(core)).ok_or(LlvmBackendErr.VerificationFailed)!;
                 let value = self.frozen(m.child(t, 1usize)!, ty, depth + 1u32)!;
                 self.optional_image(core, value)!
             },
+
             64u8 or 65u8 => {
                 let ok = tag == RawTermTag.VAL_ERR_SUCCESS;
                 let ty = if ok { m.child(core, 0usize)! } else { m.child(t, 1usize)! }

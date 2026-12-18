@@ -95,6 +95,7 @@ impl:scalar IntrinsicCall {
         let quiet = w.ir.number(kind_of(a), masks.normal / 2u64);
         let left_quiet = w.ir.math(.bit_or, a, quiet);
         let right_quiet = w.ir.math(.bit_or, b, quiet);
+
         let less = w.ir.cmp(.ult, self.ordered_float(a, sign), self.ordered_float(b, sign));
         var result = w.ir.choose(less, a, b);
         if op == .scalar_maximum or op == .float_max {
@@ -110,6 +111,7 @@ impl:scalar IntrinsicCall {
             let nonzero = w.ir.choose(w.ir.cmp(.eq, a, b), b, next);
             result = w.ir.choose(w.ir.cmp(.eq, x, zero), from_zero, nonzero);
         }
+
         if op == .float_min or op == .float_max {
             result =
                 w
@@ -141,12 +143,14 @@ fn check_scalar(op: IntrinsicOperation, input: TermId, output: TermId, values: S
         fields: Vec<TermId>.new(),
         digest: Digest256.ZERO,
     }
+
     let family = DeclId.new(1u32).unwrap();
     info.intrinsics.push(CodegenIntrinsic { family: family, variant: 7u32, operation: op });
     var u = emit_data.test_unit(pool.ref);
     let span = ItemRelSpan.direct(1u32, 1u32).unwrap();
     let env = RuntimeEnvId.EMPTY;
     let flag = TypeId.from_term(pool.ref, TermId.TY_BOOL).unwrap();
+
     var inputs = Vec<IirInstId>.new();
     for i in 0usize..values.len() {
         let exponent = i == 1usize and (op == .scalar_powi or op == .scalar_ldexp);
@@ -154,6 +158,7 @@ fn check_scalar(op: IntrinsicOperation, input: TermId, output: TermId, values: S
         let k = if t == TermId.TY_F32 { RawIirOp.LIT_F32 } else { RawIirOp.LIT_U64 }
         inputs.push(u.append(k, values[i].*, TypeId.from_term(pool.ref, t).unwrap(), env, span));
     }
+
     let aux = [family.raw_u32(), 7u32, op.code(), 0u32];
     let data = u.encode(inputs.as_slice(), aux.as_slice());
     let result = u.append(RawIirOp.INTRINSIC, data, TypeId.from_term(pool.ref, output).unwrap(), env, span);
@@ -166,6 +171,7 @@ fn check_scalar(op: IntrinsicOperation, input: TermId, output: TermId, values: S
     let eq = [luna_body_ir.RawOp.INT_EQ.raw.as(u32), 0u32];
     let compare = u.encode(operands.as_slice(), eq.as_slice());
     let equal = u.append(RawIirOp.SCALAR_CMP, compare, flag, env, span);
+
     let condition = [equal];
     let conv = [6u32];
     let widen = u.encode(condition.as_slice(), conv.as_slice());

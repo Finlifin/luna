@@ -28,7 +28,8 @@ impl:data Writer {
             if d.kind == .array {
                 let child = m.child(core, 2usize)!;
                 let size = m.layout(child)!.size;
-                return error LlvmBackendErr.VerificationFailed while size > layout.size or (size != 0u64 and index.as(u64) >= layout.size / size);
+                return error LlvmBackendErr.VerificationFailed while size > layout.size
+                    or (size != 0u64 and index.as(u64) >= layout.size / size);
                 return (size * index.as(u64) * 8u64).as(u32);
             }
         }
@@ -37,11 +38,18 @@ impl:data Writer {
         (raw * scale).as(u32)
     }
 
-    fn member(*self, core: TermId, index: usize) -> !LlvmBackendErr TermId = self.frame.module.*.member(core, index);
+    fn member(*self, core: TermId, index: usize) -> !LlvmBackendErr TermId =
+        self.frame.module.*.member(core, index);
 
-    fn aggregate(*self, id: IirInstId, fields: InstList, .mapping: luna_base.ExtraSlice = luna_base.ExtraSlice.EMPTY) -> !LlvmBackendErr Operand {
+    fn aggregate(
+        *self,
+        id: IirInstId,
+        fields: InstList,
+        .mapping: luna_base.ExtraSlice = luna_base.ExtraSlice.EMPTY,
+    ) -> !LlvmBackendErr Operand {
         let core = self.frame.core(id)!;
         let k = self.frame.kind(id)!;
+
         var result = self.ir.number(k, 0u64);
         for i in 0usize..fields.len() {
             let child = self.frame.unit.*.input(fields, i).ok_or(LlvmBackendErr.VerificationFailed)!;
@@ -49,7 +57,15 @@ impl:data Writer {
             var index = i;
             if mapping.len != 0u32 {
                 return error LlvmBackendErr.VerificationFailed while mapping.len_usize() != fields.len();
-                index = self.frame.unit.*.extra_slice().get(mapping.start_usize() + i).ok_or(LlvmBackendErr.VerificationFailed)!.as(usize);
+                index =
+                    self
+                        .frame
+                        .unit
+                        .*
+                        .extra_slice()
+                        .get(mapping.start_usize() + i)
+                        .ok_or(LlvmBackendErr.VerificationFailed)!
+                        .as(usize);
             }
             let offset = self.field_offset(core, index)!;
             result = self.ir.put(result, val, offset, false)!;
@@ -60,7 +76,14 @@ impl:data Writer {
     fn variant(*self, id: IirInstId, c: Construct) -> !LlvmBackendErr Operand {
         let t = self.frame.core(id)!;
         let k = self.frame.kind(id)!;
-        let code = self.frame.unit.*.extra_slice().get(c.shape.start_usize() + 1usize).ok_or(LlvmBackendErr.VerificationFailed)!;
+        let code =
+            self
+                .frame
+                .unit
+                .*
+                .extra_slice()
+                .get(c.shape.start_usize() + 1usize)
+                .ok_or(LlvmBackendErr.VerificationFailed)!;
         let layout = self.frame.module.*.layout(t)!;
         var result = self.ir.number(k, code.as(u64));
         var offset = layout.align * 8u32;
@@ -80,12 +103,19 @@ impl:data Writer {
         let value = self.visit(p.base)!;
         let core = self.frame.core(p.base)!;
         if pointer {
-            let stored = TermId.from_raw(self.frame.module.*.pool.*.data_of(core)).ok_or(LlvmBackendErr.VerificationFailed)!;
+            let stored =
+                TermId
+                    .from_raw(self.frame.module.*.pool.*.data_of(core))
+                    .ok_or(LlvmBackendErr.VerificationFailed)!;
             if p.variant is variant? do {
                 let m = self.frame.module.*;
                 let payload = self.member(stored, variant.as(usize))!;
                 let layout = m.layout(stored)!;
-                let offset = if m.pool.*.tag_of(payload) == RawTermTag.RECORD { self.field_offset(payload, p.index.as(usize))! } else { 0u32 }
+                let offset = if m.pool.*.tag_of(payload) == RawTermTag.RECORD {
+                    self.field_offset(payload, p.index.as(usize))!
+                } else {
+                    0u32
+                }
                 return error LlvmBackendErr.UnsupportedIirOp while offset % 8u32 != 0u32;
                 let count = m.nominal(stored).ok_or(LlvmBackendErr.VerificationFailed)!.fields.len;
                 let tag = self.tag_value(self.ir.load(m.kind(stored)!, addr_of(value)), stored, count)!;
@@ -117,7 +147,8 @@ impl:data Writer {
         var base = core;
         while at < s.path.end_usize() {
             let where_index = at + (mode == 0u32).select(1usize, 0usize);
-            let index = unit.extra_slice().get(where_index).ok_or(LlvmBackendErr.VerificationFailed)!.as(usize);
+            let index =
+                unit.extra_slice().get(where_index).ok_or(LlvmBackendErr.VerificationFailed)!.as(usize);
             offset += self.field_offset(base, index)!;
             at += if mode == 0u32 { 2usize } else { 1usize }
             if at < s.path.end_usize() {
@@ -151,7 +182,12 @@ fn test_unit(pool: *SemanticPool<>) -> IirUnit<> {
     IirUnit<>
         .new(
             MonoKey { decl: id, type_args: ExtraSlice.EMPTY, env_shape: RuntimeEnvShapeId.EMPTY },
-            PhysicalCodegenKey { decl: id, erased_abi_args: Digest128.ZERO, env_abi_kind: .zero_default_alloc, dispatch_hash: Digest128.ZERO },
+            PhysicalCodegenKey {
+                decl: id,
+                erased_abi_args: Digest128.ZERO,
+                env_abi_kind: .zero_default_alloc,
+                dispatch_hash: Digest128.ZERO,
+            },
             TypeId.from_term(pool, TermId.TY_U32).unwrap(),
         )
 }
@@ -177,7 +213,15 @@ test record_field_uses_padded_offset {
     let mut = TypeId.from_term(pool.ref, row).unwrap();
     let span = ItemRelSpan.direct(1u32, 1u32).unwrap();
     var unit = test_unit(pool.ref);
-    let a = unit.append(RawIirOp.LIT_U64, 91u64, TypeId.from_term(pool.ref, TermId.TY_U8).unwrap(), RuntimeEnvId.EMPTY, span);
+    let a =
+        unit
+            .append(
+                RawIirOp.LIT_U64,
+                91u64,
+                TypeId.from_term(pool.ref, TermId.TY_U8).unwrap(),
+                RuntimeEnvId.EMPTY,
+                span,
+            );
     let b = unit.append(RawIirOp.LIT_U64, 42u64, unit.return_ty, RuntimeEnvId.EMPTY, span);
     let inputs = [a, b];
     let fields_aux = [0u32, 1u32];
@@ -219,13 +263,23 @@ impl:indexing Writer {
             return self.ir.take(source, self.field_offset(core, at.as(usize))!, self.frame.kind(id)!);
         }
         return error LlvmBackendErr.UnsupportedIirOp while desc.kind != .array;
-        let ptr = if kind_of(source) == .unit_type { self.ir.result_slot(.integer(8u32)) } else { self.ir.result_slot(kind_of(source)) }
+        let ptr = if kind_of(source) == .unit_type {
+            self.ir.result_slot(.integer(8u32))
+        } else {
+            self.ir.result_slot(kind_of(source))
+        }
         self.ir.store(ptr, source);
         let place = self.element_address(core, ptr, b.right)!;
         self.ir.load(self.frame.kind(id)!, place)
     }
 
-    fn put_element(*self, id: IirInstId, core: TermId, ptr: PtrRef, value: IirInstId) -> !LlvmBackendErr Operand {
+    fn put_element(
+        *self,
+        id: IirInstId,
+        core: TermId,
+        ptr: PtrRef,
+        value: IirInstId,
+    ) -> !LlvmBackendErr Operand {
         let u = self.frame.unit.*;
         let packet = u.operands(id).ok_or(LlvmBackendErr.VerificationFailed)!;
         let index = u.input(packet.inputs, 0usize).ok_or(LlvmBackendErr.VerificationFailed)!;
@@ -240,8 +294,23 @@ use luna_iir.{CodegenDecl, CodegenInfo}
 
 test indexed_assignment_uses_array_layout_and_runtime_index {
     var strings = StringPool<>.new();
-    var metadata = CodegenInfo { strings: strings.ref, declarations: Vec<CodegenDecl>.new(), fields: Vec<TermId>.new(), digest: Digest256.ZERO }
-    metadata.declarations.push(CodegenDecl { name: SymId.EMPTY, kind: .array, fields: ExtraSlice.EMPTY, signature: null, value: null });
+    var metadata = CodegenInfo {
+        strings: strings.ref,
+        declarations: Vec<CodegenDecl>.new(),
+        fields: Vec<TermId>.new(),
+        digest: Digest256.ZERO,
+    }
+    metadata
+        .declarations
+        .push(
+            CodegenDecl {
+                name: SymId.EMPTY,
+                kind: .array,
+                fields: ExtraSlice.EMPTY,
+                signature: null,
+                value: null,
+            },
+        );
     var pool = SemanticPool<>.new();
     let dims = [TermId.TY_U32, pool.alloc_term(RawTermTag.VAL_INT, 2u32)];
     let core = pool.application(RawTermTag.NORMAL_FORM_TYPE, DeclId.new(0u32).unwrap(), dims.as_slice());

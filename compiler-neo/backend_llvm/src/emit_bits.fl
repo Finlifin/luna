@@ -16,13 +16,21 @@ impl:bits Writer {
         let out = self.frame.kind(id)!;
         if c.kind == 0u32 or c.kind == 3u32 {
             let word = self.frame.module.*.bits();
-            return error LlvmBackendErr.VerificationFailed while kind_of(source).width(word) != out.width(word);
+            return error LlvmBackendErr.VerificationFailed while kind_of(source).width(word)
+                != out.width(word);
             return self.ir.reinterpret(source, out);
         }
         if c.kind == 1u32 {
             return self.ir.reinterpret(source, out);
         }
-        self.ir.cast(source, out, self.frame.module.*.signed(self.frame.core(c.source)!), self.frame.module.*.signed(self.frame.core(id)!))
+        self
+            .ir
+            .cast(
+                source,
+                out,
+                self.frame.module.*.signed(self.frame.core(c.source)!),
+                self.frame.module.*.signed(self.frame.core(id)!),
+            )
     }
 
     fn concat(*self, id: IirInstId, b: Binary) -> !LlvmBackendErr Operand {
@@ -30,7 +38,8 @@ impl:bits Writer {
         let low = self.visit(b.right)!;
         let k = self.frame.kind(id)!;
         let w = self.frame.module.*.bits();
-        return error LlvmBackendErr.VerificationFailed while kind_of(a).width(w) + kind_of(low).width(w) != k.width(w);
+        return error LlvmBackendErr.VerificationFailed while kind_of(a).width(w) + kind_of(low).width(w)
+            != k.width(w);
         let x = self.ir.put(self.ir.number(k, 0u64), low, 0u32, false)!;
         self.ir.put(x, a, kind_of(low).width(w), false)
     }
@@ -48,7 +57,13 @@ impl:bits Writer {
         lo
     }
 
-    fn bit_read(*self, id: IirInstId, x: IirInstId, a: IirInstId, b: ?IirInstId) -> !LlvmBackendErr Operand {
+    fn bit_read(
+        *self,
+        id: IirInstId,
+        x: IirInstId,
+        a: IirInstId,
+        b: ?IirInstId,
+    ) -> !LlvmBackendErr Operand {
         let input = self.ir.raw(self.visit(x)!)!;
         let k = self.frame.kind(id)!;
         let width = self.frame.module.*.bits();
@@ -67,7 +82,8 @@ impl:bits Writer {
     fn bit_slice(*self, id: IirInstId, x: BitSlice) -> !LlvmBackendErr Operand {
         let input = self.visit(x.source)!;
         let k = self.frame.kind(id)!;
-        return error LlvmBackendErr.VerificationFailed while x.end < x.start or x.end - x.start != k.width(self.frame.module.*.bits());
+        return error LlvmBackendErr.VerificationFailed while x.end < x.start
+            or x.end - x.start != k.width(self.frame.module.*.bits());
         self.ir.take(input, x.start, k)
     }
 
@@ -92,6 +108,7 @@ impl:bits Writer {
         let u = self.frame.unit.*;
         let size = self.frame.module.*.bits();
         let k = self.frame.module.*.kind(core)!;
+
         let count = u.extra_slice().get(start).ok_or(LlvmBackendErr.VerificationFailed)!;
         var pos = start + 1usize;
         var n = width;
@@ -126,16 +143,26 @@ impl:bits Writer {
             n = length;
             offset = self.ir.math(.add, offset, index);
         }
+
         return error LlvmBackendErr.VerificationFailed while pos != end;
         let write = self.ir.raw(self.visit(rhs)!)!;
-        return error LlvmBackendErr.VerificationFailed while n != kind_of(write).width(size) or width + base > k.width(size);
+        return error LlvmBackendErr.VerificationFailed while n != kind_of(write).width(size)
+            or width + base > k.width(size);
         return null while n == 0u32;
         let before = self.ir.raw(self.ir.load(k, ptr))!;
+
         let ty = kind_of(before);
         let sh = self.ir.cast(offset, ty, false, false)!;
         let a = self.ir.cast(write, ty, false, false)!;
         let word = self.ir.math(.shl, a, sh);
-        let mask = self.ir.math(.lshr, self.ir.signed_number(ty, -1i64), self.ir.number(ty, (ty.width(size) - n).as(u64)));
+        let mask =
+            self
+                .ir
+                .math(
+                    .lshr,
+                    self.ir.signed_number(ty, -1i64),
+                    self.ir.number(ty, (ty.width(size) - n).as(u64)),
+                );
         let bits = self.ir.math(.shl, mask, sh);
         let keep = self.ir.math(.bit_xor, bits, self.ir.signed_number(ty, -1i64));
         let cleared = self.ir.math(.bit_and, before, keep);
@@ -150,16 +177,19 @@ impl:bits Writer {
         let core = u.locals.get(index).ok_or(LlvmBackendErr.VerificationFailed)!.core;
         let start = x.selections.start_usize();
         let limit = x.selections.end_usize();
+
         let count = u.extra_slice().get(start + 3usize).ok_or(LlvmBackendErr.VerificationFailed)!;
         var pos = start + 4usize;
         var t = core;
         var base = 0u32;
         for i in 0usize..count.as(usize) {
-            let field = u.extra_slice().get(pos + 1usize).ok_or(LlvmBackendErr.VerificationFailed)!.as(usize);
+            let field =
+                u.extra_slice().get(pos + 1usize).ok_or(LlvmBackendErr.VerificationFailed)!.as(usize);
             base += self.field_offset(t, field)!;
             t = self.member(t, field)!;
             pos += 2usize;
         }
+
         let m = self.frame.module.*;
         let width = m.kind(t)!.width(m.bits());
         if not fixed {
@@ -168,8 +198,11 @@ impl:bits Writer {
         return error LlvmBackendErr.VerificationFailed while pos + 2usize != limit;
         let lo = u.extra_slice()[pos].*;
         let hi = u.extra_slice()[pos + 1usize].*;
+
         let value = self.visit(x.source)!;
-        return error LlvmBackendErr.VerificationFailed while hi > width or lo > hi or hi - lo != kind_of(value).width(m.bits());
+        return error LlvmBackendErr.VerificationFailed while hi > width
+            or lo > hi
+            or hi - lo != kind_of(value).width(m.bits());
         let old = self.ir.load(m.kind(core)!, slot);
         self.ir.store(slot, self.ir.put(old, value, base + lo, true)!);
         null
@@ -178,9 +211,22 @@ impl:bits Writer {
     fn bit_pointer(*self, id: IirInstId, x: BitWrite) -> !LlvmBackendErr Operand {
         let m = self.frame.module.*;
         let ptr = self.visit(x.pointer)!;
-        let core = TermId.from_raw(m.pool.*.data_of(self.frame.core(x.pointer)!)).ok_or(LlvmBackendErr.VerificationFailed)!;
+        let core =
+            TermId
+                .from_raw(m.pool.*.data_of(self.frame.core(x.pointer)!))
+                .ok_or(LlvmBackendErr.VerificationFailed)!;
         let width = m.kind(core)!.width(m.bits());
-        self.selected_store(id, addr_of(ptr), core, 0u32, width, x.selections.start_usize(), x.selections.end_usize(), x.source)
+        self
+            .selected_store(
+                id,
+                addr_of(ptr),
+                core,
+                0u32,
+                width,
+                x.selections.start_usize(),
+                x.selections.end_usize(),
+                x.source,
+            )
     }
 }
 
@@ -190,7 +236,12 @@ use luna_pool.{RuntimeEnvId, SemanticPool, TypeId, TypeRef}
 
 test packed_read_modify_write_crosses_a_machine_word {
     var strings = StringPool<>.new();
-    var info = CodegenInfo { strings: strings.ref, declarations: Vec<CodegenDecl>.new(), fields: Vec<TermId>.new(), digest: Digest256.ZERO }
+    var info = CodegenInfo {
+        strings: strings.ref,
+        declarations: Vec<CodegenDecl>.new(),
+        fields: Vec<TermId>.new(),
+        digest: Digest256.ZERO,
+    }
     var pool = SemanticPool<>.new();
     let inside = pool.alloc_term(RawTermTag.NOMINAL_NULLARY, 0u32);
     let outside = pool.alloc_term(RawTermTag.NOMINAL_NULLARY, 1u32);
@@ -203,13 +254,27 @@ test packed_read_modify_write_crosses_a_machine_word {
         info
             .declarations
             .push(
-                CodegenDecl { name: SymId.EMPTY, kind: .packed_bit, fields: ExtraSlice.new(i * 2u32, 2u32).unwrap(), value: null, signature: null },
+                CodegenDecl {
+                    name: SymId.EMPTY,
+                    kind: .packed_bit,
+                    fields: ExtraSlice.new(i * 2u32, 2u32).unwrap(),
+                    value: null,
+                    signature: null,
+                },
             );
     }
     info.fields.push(inside);
     info
         .declarations
-        .push(CodegenDecl { name: SymId.EMPTY, kind: .transparent, fields: ExtraSlice.new(4u32, 1u32).unwrap(), value: null, signature: null });
+        .push(
+            CodegenDecl {
+                name: SymId.EMPTY,
+                kind: .transparent,
+                fields: ExtraSlice.new(4u32, 1u32).unwrap(),
+                value: null,
+                signature: null,
+            },
+        );
     var u = emit_data.test_unit(pool.ref);
     let six = TypeId.from_term(pool.ref, pool.integer_type(6u16, false).unwrap()).unwrap();
     let origin = ItemRelSpan.direct(0u32, 1u32).unwrap();
@@ -220,7 +285,15 @@ test packed_read_modify_write_crosses_a_machine_word {
     u.locals.push(TypeRef.pure_core(outside));
     let yes = u.append(RawIirOp.LIT_BOOL, 1u64, boolean, env, origin);
     let no = u.append(RawIirOp.LIT_BOOL, 0u64, boolean, env, origin);
-    let top = u.append(RawIirOp.LIT_U64, u64.MAX, TypeId.from_term(pool.ref, TermId.TY_U64).unwrap(), env, origin);
+    let top =
+        u
+            .append(
+                RawIirOp.LIT_U64,
+                u64.MAX,
+                TypeId.from_term(pool.ref, TermId.TY_U64).unwrap(),
+                env,
+                origin,
+            );
     let items = [yes, top];
     let packed = [0u32, 65u32, u32.MAX, u32.MAX, 1u32];
     let words = u.encode(items.as_slice(), packed.as_slice());
@@ -228,7 +301,15 @@ test packed_read_modify_write_crosses_a_machine_word {
     let source_bits = [inner];
     let carried = [1u32, 65u32, u32.MAX, u32.MAX, 1u32];
     let conversion = u.encode(source_bits.as_slice(), carried.as_slice());
-    let operand_bits = u.append(RawIirOp.UNARY_CONV, conversion, TypeId.from_term(pool.ref, wrapped).unwrap(), env, origin);
+    let operand_bits =
+        u
+            .append(
+                RawIirOp.UNARY_CONV,
+                conversion,
+                TypeId.from_term(pool.ref, wrapped).unwrap(),
+                env,
+                origin,
+            );
     let values = [operand_bits, yes];
     let aux = [1u32];
     let packet = u.encode(values.as_slice(), aux.as_slice());

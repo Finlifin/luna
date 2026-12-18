@@ -13,15 +13,21 @@ impl:calls Writer {
         for i in 0usize..call.arguments.len() {
             values.push(null);
         }
+
         for i in 0usize..call.arguments.len() {
             let arg = u.argument(call, i).ok_or(LlvmBackendErr.VerificationFailed)!;
-            let value = if arg.passing == .value { self.visit(arg.value)! } else { self.address(arg.value)! }
+            let value = if arg.passing == .value {
+                self.visit(arg.value)!
+            } else {
+                self.address(arg.value)!
+            }
             return error LlvmBackendErr.VerificationFailed while arg.parameter.as(usize) >= values.len();
             values.set(arg.parameter.as(usize), value);
             if arg.passing == .value {
                 self.consume_local(arg.value);
             }
         }
+
         for i in 0usize..call.environments.len() {
             let arg = u.input(call.environments, i).ok_or(LlvmBackendErr.VerificationFailed)!;
             values.push(self.visit(arg)!);
@@ -39,6 +45,7 @@ impl:calls Writer {
         let call = u.direct_call(c).ok_or(LlvmBackendErr.VerificationFailed)!;
         let values = self.arguments(id, call)!;
         let key = u.callee_for(id);
+
         var conv = luna_iir.CallConv.c_abi;
         var name = String<>.new();
         var link = module.decl(c.target);
@@ -50,6 +57,7 @@ impl:calls Writer {
             conv = module.import_convention(c.target);
             name.push_str(module.name(c.target));
         }
+
         return error LlvmBackendErr.UnsupportedIirOp while name.is_empty();
         var reps = Vec<backend.CAbiParamPlan>.new();
         for i in 0usize..values.len() {
@@ -59,19 +67,46 @@ impl:calls Writer {
             for i in 0usize..call.arguments.len() {
                 let arg = u.argument(call, i).ok_or(LlvmBackendErr.VerificationFailed)!;
                 let idx = arg.parameter.as(usize);
-                reps.set(idx, module.abi(self.frame.core(arg.value)!, kind_of(values.get(idx).unwrap()), conv, false)!);
+                reps
+                    .set(
+                        idx,
+                        module
+                            .abi(
+                                self.frame.core(arg.value)!,
+                                kind_of(values.get(idx).unwrap()),
+                                conv,
+                                false,
+                            )!,
+                    );
             }
         }
+
         var fixed: ?u32 = null;
         if link is d? do {
             if d.link is attrs? do {
                 if attrs.is_variadic {
                     let sig = d.signature.ok_or(LlvmBackendErr.VerificationFailed)!;
-                    fixed = module.pool.*.extra_word(self.signature(sig)!, 1usize).ok_or(LlvmBackendErr.VerificationFailed)!;
+                    fixed =
+                        module
+                            .pool
+                            .*
+                            .extra_word(self.signature(sig)!, 1usize)
+                            .ok_or(LlvmBackendErr.VerificationFailed)!;
                 }
             }
         }
-        self.invoke_abi(id, name.as_str(), conv, null, self.frame.core(id)!, values.as_slice(), reps.as_slice(), fixed)
+
+        self
+            .invoke_abi(
+                id,
+                name.as_str(),
+                conv,
+                null,
+                self.frame.core(id)!,
+                values.as_slice(),
+                reps.as_slice(),
+                fixed,
+            )
     }
 
     fn operands(*self, values: Slice<Operand>) -> &self Vec<llvm_kit.Value> {
@@ -90,16 +125,30 @@ impl:calls Writer {
         self.ir.keep(k, call.result().unwrap())
     }
 
-    fn call_ptr(*self, k: LlvmTypeKind, code: Operand, values: Slice<Operand>, cc: llvm_kit.CallingConvention) -> !LlvmBackendErr Operand {
+    fn call_ptr(
+        *self,
+        k: LlvmTypeKind,
+        code: Operand,
+        values: Slice<Operand>,
+        cc: llvm_kit.CallingConvention,
+    ) -> !LlvmBackendErr Operand {
         let args = self.operands(values);
         let result: ?llvm_kit.Type = if k == .unit_type { null } else { self.ir.ty(k) }
-        let call = unsafe { self.ir.builder.indirect_site(self.ir.resolve_value(code), args.as_slice(), result, cc) }! {
+        let call = unsafe {
+            self.ir.builder.indirect_site(self.ir.resolve_value(code), args.as_slice(), result, cc)
+        }! {
             _ => return error LlvmBackendErr.VerificationFailed,
         }
         self.deliver(k, call)
     }
 
-    fn simple(*self, k: LlvmTypeKind, name: str, values: Slice<Operand>, cc: llvm_kit.CallingConvention) -> !LlvmBackendErr Operand {
+    fn simple(
+        *self,
+        k: LlvmTypeKind,
+        name: str,
+        values: Slice<Operand>,
+        cc: llvm_kit.CallingConvention,
+    ) -> !LlvmBackendErr Operand {
         var sig = Vec<LlvmTypeKind>.new();
         for i in 0usize..values.len() {
             sig.push(kind_of(values[i].*));
@@ -126,12 +175,14 @@ impl:calls Writer {
         let m = self.frame.module.*;
         let k = m.kind(core)!;
         let cc = m.call_cc(conv);
+
         let target = abi.target_abi(m.cfg.*.target.*, conv);
         let output = m.abi(core, k, conv, true)!;
         let indirect = output.class == .indirect_sret;
         let wire = if indirect { LlvmTypeKind.unit_type } else { output.wire_ty }
         var sig = Vec<LlvmTypeKind>.new();
         var args = Vec<llvm_kit.Value>.new();
+
         var plans = Vec<backend.CAbiParamPlan>.new();
         var storage: ?SlotRef = null;
         if indirect {
@@ -140,6 +191,7 @@ impl:calls Writer {
             args.push(self.ir.get(storage.unwrap().ptr));
             plans.push(output);
         }
+
         return error LlvmBackendErr.VerificationFailed while fixed.unwrap_or(0u32).as(usize) > values.len();
         for i in 0usize..values.len() {
             let val = values[i].*;
@@ -159,12 +211,18 @@ impl:calls Writer {
             args.push(self.ir.resolve_value(value));
             plans.push(plan);
         }
+
         let barrier = if site is id? do { self.push_barrier(id) } else { null }
         var def: ?llvm_kit.Function = null;
         let call = if code is addr? do {
             let result: ?llvm_kit.Type = if wire == .unit_type { null } else { self.ir.ty(wire) }
             let n: ?u32 = if fixed.is_some() { sig.len().as(u32) } else { null }
-            unsafe { self.ir.builder.indirect_site(self.ir.resolve_value(addr), args.as_slice(), result, cc, .fixed = n) }! {
+            unsafe {
+                self
+                    .ir
+                    .builder
+                    .indirect_site(self.ir.resolve_value(addr), args.as_slice(), result, cc, .fixed = n)
+            }! {
                 _ => return error LlvmBackendErr.VerificationFailed,
             }
         } else {
@@ -174,11 +232,25 @@ impl:calls Writer {
                 _ => return error LlvmBackendErr.VerificationFailed,
             }
         }
+
         for i in 0usize..plans.len() {
-            abi.parameter(m.ctx.*, plans.get(i).unwrap(), target, i.as(u32), if i < sig.len() { def } else { null }, call)!;
+            abi
+                .parameter(
+                    m.ctx.*,
+                    plans.get(i).unwrap(),
+                    target,
+                    i.as(u32),
+                    if i < sig.len() { def } else { null },
+                    call,
+                )!;
         }
+
         self.pop_barrier(barrier);
-        if indirect { self.ir.load_slot(storage.unwrap()) } else { self.ir.transfer(self.deliver(wire, call), k) }
+        if indirect {
+            self.ir.load_slot(storage.unwrap())
+        } else {
+            self.ir.transfer(self.deliver(wire, call), k)
+        }
     }
 }
 
@@ -192,7 +264,8 @@ impl:references Writer {
         for i in 0usize..32usize {
             let tag = p.tag_of(sig);
             return sig while tag == RawTermTag.FUNCTION;
-            return error LlvmBackendErr.UnsupportedIirOp while tag != RawTermTag.PURE_FUNCTION and tag != RawTermTag.UNSAFE_FUNCTION;
+            return error LlvmBackendErr.UnsupportedIirOp while tag != RawTermTag.PURE_FUNCTION
+                and tag != RawTermTag.UNSAFE_FUNCTION;
             sig = luna_pool.TermId.from_raw(p.data_of(sig)).ok_or(LlvmBackendErr.VerificationFailed)!;
         }
         error LlvmBackendErr.VerificationFailed
@@ -213,12 +286,14 @@ impl:references Writer {
         let sig = self.signature(self.frame.core(id)!)!;
         let key = u.callee_for(id);
         let conv = if key is k? do { m.link(k).call_conv } else { m.import_convention(decl) }
+
         let name = if key is k? do { m.symbol(k) } else { String<>.from_str(m.name(decl)) }
         let ret = m.child(sig, 0usize)!;
         let k = m.kind(ret)!;
         let count = m.pool.*.extra_word(sig, 1usize).ok_or(LlvmBackendErr.VerificationFailed)!;
         let ctx = m.pool.*.tag_of(ret) == RawTermTag.EFFECT_QUALIFIED;
         var inputs = Vec<LlvmTypeKind>.new();
+
         var wire = Vec<LlvmTypeKind>.new();
         var plans = Vec<backend.CAbiParamPlan>.new();
         let result = m.abi(ret, k, conv, true)!;
@@ -226,8 +301,13 @@ impl:references Writer {
         if indirect {
             wire.push(.pointer);
         }
+
         for i in 0usize..count.as(usize) + ctx.select(1usize, 0usize) {
-            let formal = if i == count.as(usize) { luna_pool.TermId.TY_PTR_VOID } else { m.child(sig, i + 2usize)! }
+            let formal = if i == count.as(usize) {
+                luna_pool.TermId.TY_PTR_VOID
+            } else {
+                m.child(sig, i + 2usize)!
+            }
             let ty = m.kind(formal)!;
             continue while ty == .unit_type;
             let plan = m.abi(formal, ty, conv, false)!;
@@ -235,18 +315,28 @@ impl:references Writer {
             plans.push(plan);
             wire.push(plan.wire_ty);
         }
+
         var variadic = false;
         if m.decl(decl) is d? do {
             if d.link is link? do {
                 variadic = link.is_variadic;
             }
         }
+
         let requested = self.signature_cc(sig)!;
         if requested == conv {
             let target =
-                m.declare(name.as_str(), if indirect { .unit_type } else { result.wire_ty }, wire.as_slice(), m.call_cc(conv), .variadic = variadic)!;
+                m
+                    .declare(
+                        name.as_str(),
+                        if indirect { .unit_type } else { result.wire_ty },
+                        wire.as_slice(),
+                        m.call_cc(conv),
+                        .variadic = variadic,
+                    )!;
             return self.ir.function_ptr(target);
         }
+
         return error LlvmBackendErr.UnsupportedIirOp while requested != .flurry_fast or variadic;
         let label = std.fmt.format(".adapter{}", m.serial());
         let f = m.declare(label.as_str(), k, inputs.as_slice(), .fast, .local = true)!;
@@ -255,7 +345,10 @@ impl:references Writer {
         for i in 0usize..inputs.len() {
             args.push(thunk.ir.param(inputs.get(i).unwrap(), i.as(u32)));
         }
-        let output = thunk.invoke_abi(null, name.as_str(), conv, null, ret, args.as_slice(), plans.as_slice(), null)!;
+
+        let output =
+            thunk
+                .invoke_abi(null, name.as_str(), conv, null, ret, args.as_slice(), plans.as_slice(), null)!;
         thunk.finish(output);
         self.ir.function_ptr(f)
     }

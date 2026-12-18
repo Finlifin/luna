@@ -40,7 +40,8 @@ impl Image {
     }
 
     fn add(*self, at: u32, width: u32, val: u64) -> !LlvmBackendErr void {
-        return error LlvmBackendErr.VerificationFailed while (at.as(usize) + width.as(usize)) > self.bytes.len() * 8usize;
+        return error LlvmBackendErr.VerificationFailed while (at.as(usize) + width.as(usize))
+            > self.bytes.len() * 8usize;
         var n = val;
         for i in 0u32..width {
             break while n == 0u64;
@@ -66,12 +67,15 @@ impl:globals Writer {
         let info = m.cfg.*.info.*.ok_or(LlvmBackendErr.VerificationFailed)!;
         let word = self.ir.ty(.integer(m.bits()));
         let stride = 2usize * (m.bits().as(usize) / 8usize);
+
         var pieces = Vec<llvm_kit.Value>.new();
         var start = 0usize;
         for i in 0usize..data.texts.len() {
             let entry = data.texts.get(i).unwrap();
             let offset = entry.offset;
-            return error LlvmBackendErr.VerificationFailed while offset < start or offset > bytes.len() or stride > bytes.len() - offset;
+            return error LlvmBackendErr.VerificationFailed while offset < start
+                or offset > bytes.len()
+                or stride > bytes.len() - offset;
             if start < offset {
                 pieces.push(self.ir.f.*.constant_bytes(bytes.slice(start, offset).unwrap()));
             }
@@ -80,6 +84,7 @@ impl:globals Writer {
             pieces.push(self.ir.f.*.constant_of(word, text.len().as(u64)).unwrap());
             start = offset + stride;
         }
+
         if start < bytes.len() {
             pieces.push(self.ir.f.*.constant_bytes(bytes.slice(start, bytes.len()).unwrap()));
         }
@@ -88,10 +93,18 @@ impl:globals Writer {
         }
     }
 
-    fn frozen_image(*self, out: *Image, t: TermId, ty: TermId, at: u32, depth: u32) -> !LlvmBackendErr void {
+    fn frozen_image(
+        *self,
+        out: *Image,
+        t: TermId,
+        ty: TermId,
+        at: u32,
+        depth: u32,
+    ) -> !LlvmBackendErr void {
         let m = self.frame.module.*;
         let p = m.pool.*;
         return error LlvmBackendErr.VerificationFailed while depth > 256u32 or not p.contains(t);
+
         let tag = p.tag_of(t);
         let data = p.data_of(t);
         let width = m.kind(ty)!.width(m.bits());
@@ -102,8 +115,16 @@ impl:globals Writer {
                 let child_ty = if ok { m.child(ty, 0usize)! } else { m.child(t, 1usize)! }
                 let index = if ok { 0u32 } else { self.error_tag(ty, child_ty)! }
                 out.add(at, self.tag_width(ty), index.as(u64))!;
-                self.frozen_image(out, m.child(t, if ok { 1usize } else { 2usize })!, child_ty, at + m.layout(ty)!.align * 8u32, depth + 1u32)!;
+                self
+                    .frozen_image(
+                        out,
+                        m.child(t, if ok { 1usize } else { 2usize })!,
+                        child_ty,
+                        at + m.layout(ty)!.align * 8u32,
+                        depth + 1u32,
+                    )!;
             },
+
             56u8 or 57u8 => out.text(at, SymId.new(data).ok_or(LlvmBackendErr.VerificationFailed)!)!,
             46u8..=50u8 => out.add(at, width, data.as(u64))!,
             51u8 or 53u8 or 55u8 => {
@@ -118,6 +139,7 @@ impl:globals Writer {
                     carry = limb.wrapping_shr(32u32);
                 }
             },
+
             52u8 => {
                 out.add(at, width.min(32u32), data.as(u64))!;
                 if data >= 0x8000_0000u32 {
@@ -128,26 +150,9 @@ impl:globals Writer {
                     }
                 }
             },
+
             59u8 or 60u8 => {
-                let named = tag == RawTermTag.VAL_RECORD;
-                let count = p.extra_word(t, if named { 0usize } else { 2usize }).ok_or(LlvmBackendErr.VerificationFailed)!;
-                let index = if named { u32.MAX } else { p.extra_word(t, 1usize).ok_or(LlvmBackendErr.VerificationFailed)! }
-                var core = ty;
-                var base = at;
-                var direct = false;
-                if index != u32.MAX {
-                    let off = m.layout(ty)!.align * 8u32;
-                    out.add(base, off, index.as(u64))!;
-                    base += off;
-                    core = m.member(ty, index.as(usize))!;
-                    direct = p.tag_of(core) != RawTermTag.RECORD;
-                }
-                for i in 0usize..count.as(usize) {
-                    let child = m.child(t, if named { i * 2usize + 2usize } else { i + 3usize })!;
-                    let field = if direct { core } else { m.member(core, i)! }
-                    let shift = if direct { 0u32 } else { self.field_offset(core, i)! }
-                    self.frozen_image(out, child, field, base + shift, depth + 1u32)!;
-                }
+                self.frozen_fields(out, t, ty, at, depth)!;
             },
             62u8 or 63u8 => {
                 let inner = TermId.from_raw(p.data_of(ty)).ok_or(LlvmBackendErr.VerificationFailed)!;
@@ -173,6 +178,46 @@ impl:globals Writer {
         }
     }
 
+    fn frozen_fields(
+        *self,
+        out: *Image,
+        t: TermId,
+        ty: TermId,
+        at: u32,
+        depth: u32,
+    ) -> !LlvmBackendErr void {
+        let m = self.frame.module.*;
+        let p = m.pool.*;
+
+        let tag = p.tag_of(t);
+        let named = tag == RawTermTag.VAL_RECORD;
+        let count =
+            p.extra_word(t, if named { 0usize } else { 2usize }).ok_or(LlvmBackendErr.VerificationFailed)!;
+        let index = if named {
+            u32.MAX
+        } else {
+            p.extra_word(t, 1usize).ok_or(LlvmBackendErr.VerificationFailed)!
+        }
+
+        var core = ty;
+        var base = at;
+        var direct = false;
+        if index != u32.MAX {
+            let off = m.layout(ty)!.align * 8u32;
+            out.add(base, off, index.as(u64))!;
+            base += off;
+            core = m.member(ty, index.as(usize))!;
+            direct = p.tag_of(core) != RawTermTag.RECORD;
+        }
+
+        for i in 0usize..count.as(usize) {
+            let child = m.child(t, if named { i * 2usize + 2usize } else { i + 3usize })!;
+            let field = if direct { core } else { m.member(core, i)! }
+            let shift = if direct { 0u32 } else { self.field_offset(core, i)! }
+            self.frozen_image(out, child, field, base + shift, depth + 1u32)!;
+        }
+    }
+
     fn static_ptr(*self, decl: DeclId, source: ?IirInstId, core: TermId) -> !LlvmBackendErr Operand {
         let m = self.frame.module.*;
         for i in 0usize..m.globals.len() {
@@ -181,6 +226,7 @@ impl:globals Writer {
                 return self.ir.keep(.pointer, self.ir.f.*.global_address(item.symbol).unwrap());
             }
         }
+
         let meta = m.decl(decl).ok_or(LlvmBackendErr.VerificationFailed)!;
         let size = m.layout(core)!;
         let n = size.size.max(1u64);
@@ -189,11 +235,18 @@ impl:globals Writer {
         for _ in 0u64..n {
             data.bytes.push(0u8);
         }
+
         var initializer: ?llvm_kit.Value = null;
         if meta.value is value? do {
             let tag = m.pool.*.tag_of(value);
             if tag == RawTermTag.RUNTIME_GLOBAL {
-                let addr = self.global_ptr(GlobalRuntimeId.new(m.pool.*.data_of(value)).ok_or(LlvmBackendErr.VerificationFailed)!)!;
+                let addr =
+                    self
+                        .global_ptr(
+                            GlobalRuntimeId
+                                .new(m.pool.*.data_of(value))
+                                .ok_or(LlvmBackendErr.VerificationFailed)!,
+                        )!;
                 initializer = self.ir.resolve_value(addr);
             } else {
                 self.frozen_image(data.ref, value, core, 0u32, 0u32)!;
@@ -212,7 +265,11 @@ impl:globals Writer {
                         data.add(64u32, bits - 64u32, u64.MAX)!;
                     }
                 },
-                .lit_u64(x) or .lit_f16(x) or .lit_bf16(x) or .lit_f32(x) or .lit_f64(x) => data.add(0u32, bits, x)!,
+                .lit_u64(x)
+                or .lit_f16(x)
+                or .lit_bf16(x)
+                or .lit_f32(x)
+                or .lit_f64(x) => data.add(0u32, bits, x)!,
                 .lit_str(s) or .lit_sym(s) => data.text(0u32, s)!,
                 .lit_term(t) => self.frozen_image(data.ref, t, core, 0u32, 0u32)!,
                 _ => return error LlvmBackendErr.UnsupportedIirOp,
@@ -220,6 +277,7 @@ impl:globals Writer {
         } else {
             return error LlvmBackendErr.UnsupportedIirOp while size.size != 0u64;
         }
+
         let (pkg, origin) = m.owner(decl);
         let name = std.fmt.format("_FL3D{}_{}_{}", pkg, origin, decl.raw_u32());
         let value = if initializer is init? do { init } else { self.image_constant(data.ref)! }
@@ -232,6 +290,7 @@ impl:globals Writer {
                 _ => return error LlvmBackendErr.VerificationFailed,
             }
         }
+
         global.symbol(.link_once_odr).unwrap();
         global.alignment(size.align).unwrap();
         let result = self.ir.keep(.pointer, self.ir.f.*.global_address(global).unwrap());
@@ -253,9 +312,24 @@ use luna_pool.{RuntimeEnvId, SemanticPool, TypeId}
 test read_frozen_static_from_two_references {
     var strings = StringPool<>.new();
     var pool = SemanticPool<>.new();
-    var info = CodegenInfo { strings: strings.ref, declarations: Vec<CodegenDecl>.new(), fields: Vec<TermId>.new(), digest: Digest256.ZERO }
+    var info = CodegenInfo {
+        strings: strings.ref,
+        declarations: Vec<CodegenDecl>.new(),
+        fields: Vec<TermId>.new(),
+        digest: Digest256.ZERO,
+    }
     let value = pool.alloc_term(RawTermTag.VAL_INT, 21u32);
-    info.declarations.push(CodegenDecl { name: SymId.EMPTY, kind: .structure, fields: ExtraSlice.EMPTY, value: value, signature: TermId.TY_U32 });
+    info
+        .declarations
+        .push(
+            CodegenDecl {
+                name: SymId.EMPTY,
+                kind: .structure,
+                fields: ExtraSlice.EMPTY,
+                value: value,
+                signature: TermId.TY_U32,
+            },
+        );
     let t = pool.alloc_term(RawTermTag.POINTER, TermId.TY_U32.raw_u32());
     let ty = TypeId.from_term(pool.ref, t).unwrap();
     let origin = ItemRelSpan.direct(1u32, 1u32).unwrap();
@@ -266,7 +340,7 @@ test read_frozen_static_from_two_references {
     let read = u.encode(inputs.as_slice(), Slice<u32>.empty());
     let x = u.append(RawIirOp.READ_PTR, read, u.return_ty, e, origin);
     let args = [x, x];
-    let code = [64u32, 0u32];
+    let code = [luna_body_ir.RawOp.INT_ADD.raw.as(u32), 0u32];
     let sum = u.encode(args.as_slice(), code.as_slice());
     u.root = u.append(RawIirOp.INT_BINARY, sum, u.return_ty, e, origin);
     emit_data.execute(pool.ref, u, 42i32, .info = info.ref);
@@ -283,8 +357,23 @@ test symbol_storage_preserves_text_in_nested_static_images {
     let symbol = pool.alloc_term(RawTermTag.VAL_SYMBOL, key.raw_u32());
     let values = [2u32, 0u32, prefix.raw_u32(), 1u32, symbol.raw_u32()];
     let init = pool.intern(RawTermTag.VAL_RECORD, 0u32, values.as_slice());
-    var info = CodegenInfo { strings: strings.ref, declarations: Vec<CodegenDecl>.new(), fields: Vec<TermId>.new(), digest: Digest256.ZERO }
-    info.declarations.push(CodegenDecl { name: SymId.EMPTY, kind: .structure, fields: ExtraSlice.EMPTY, value: init, signature: record });
+    var info = CodegenInfo {
+        strings: strings.ref,
+        declarations: Vec<CodegenDecl>.new(),
+        fields: Vec<TermId>.new(),
+        digest: Digest256.ZERO,
+    }
+    info
+        .declarations
+        .push(
+            CodegenDecl {
+                name: SymId.EMPTY,
+                kind: .structure,
+                fields: ExtraSlice.EMPTY,
+                value: init,
+                signature: record,
+            },
+        );
     let ptr = pool.alloc_term(RawTermTag.POINTER, record.raw_u32());
     let ty = TypeId.from_term(pool.ref, ptr).unwrap();
     let row = TypeId.from_term(pool.ref, record).unwrap();
@@ -313,11 +402,19 @@ test symbol_storage_preserves_text_in_nested_static_images {
         }
         let wanted = i match {
             0usize => u.append(RawIirOp.LIT_SYM, key.raw_u32().as(u64), sym, e, span),
-            1usize => u.append(RawIirOp.LIT_TERM, pool.alloc_term(RawTermTag.VAL_SYMBOL, other.raw_u32()).raw_u32().as(u64), sym, e, span),
+            1usize =>
+                u
+                    .append(
+                        RawIirOp.LIT_TERM,
+                        pool.alloc_term(RawTermTag.VAL_SYMBOL, other.raw_u32()).raw_u32().as(u64),
+                        sym,
+                        e,
+                        span,
+                    ),
             _ => u.append(RawIirOp.LIT_STR, key.raw_u32().as(u64), text, e, span),
         }
         let pair = [actual, wanted];
-        let eq = [69u32, 0u32];
+        let eq = [luna_body_ir.RawOp.INT_EQ.raw.as(u32), 0u32];
         let cmp = u.encode(pair.as_slice(), eq.as_slice());
         let equal = u.append(RawIirOp.SCALAR_CMP, cmp, flag, e, span);
         let condition = [equal];

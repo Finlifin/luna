@@ -88,7 +88,11 @@ impl LlvmBackend {
     ) -> !LlvmBackendErr Vec<u8> {
         let api = self.api()!;
         let (major, _, _) = api.version();
-        return error LlvmBackendErr.LlvmInitFailed(.Unsupported) while self.llvm_major_version.* != 0u32 and self.llvm_major_version.* != major;
+        return error LlvmBackendErr
+            .LlvmInitFailed(
+                .Unsupported,
+            ) while self.llvm_major_version.* != 0u32 and self.llvm_major_version.* != major;
+
         let context = llvm_kit.Context.new(api.ref);
         let module = context.module("luna")! {
             _ => return error LlvmBackendErr.EmitFailed,
@@ -99,9 +103,18 @@ impl LlvmBackend {
                 _ => return error LlvmBackendErr.EmitFailed,
             }
         }
+
         if cgu is group? do {
-            emit.render(context.ref, module.ref, group, pool.ok_or(LlvmBackendErr.VerificationFailed)!, cfg)!;
+            emit
+                .render(
+                    context.ref,
+                    module.ref,
+                    group,
+                    pool.ok_or(LlvmBackendErr.VerificationFailed)!,
+                    cfg,
+                )!;
         }
+
         session.compile(api.ref, module, cfg)! {
             .Malformed => return error LlvmBackendErr.VerificationFailed,
             .Unsupported or .Target => return error LlvmBackendErr.UnsupportedTarget,
@@ -126,10 +139,22 @@ impl CodegenBackend for LlvmBackend {
         hash.finish_128()
     }
 
-    fn compile_cgu(*self, cgu: *CguUnit<>, pool: *SemanticPool<>, cfg: *CodegenConfig) -> !LlvmBackendErr Vec<u8> {
+    fn compile_cgu(
+        *self,
+        cgu: *CguUnit<>,
+        pool: *SemanticPool<>,
+        cfg: *CodegenConfig,
+    ) -> !LlvmBackendErr Vec<u8> {
         return self.compile_cont_runtime(cfg) while cgu.kind.* == .continuation_runtime;
-        self.compile(cfg, .cgu = cgu, .pool = pool, .runtime = cfg.include_runtime.* and cgu.uses_capturing_continuations.*)
+        self
+            .compile(
+                cfg,
+                .cgu = cgu,
+                .pool = pool,
+                .runtime = cfg.include_runtime.* and cgu.uses_capturing_continuations.*,
+            )
     }
 
-    fn compile_cont_runtime(*self, cfg: *CodegenConfig) -> !LlvmBackendErr Vec<u8> = self.compile(cfg, .runtime = true);
+    fn compile_cont_runtime(*self, cfg: *CodegenConfig) -> !LlvmBackendErr Vec<u8> =
+        self.compile(cfg, .runtime = true);
 }

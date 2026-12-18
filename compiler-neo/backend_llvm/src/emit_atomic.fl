@@ -69,6 +69,7 @@ impl:atomic_intrinsics IntrinsicCall {
         let k = storage_kind(kind_of(next));
         let desired = w.ir.cast(next, k, false, false)!;
         let current = w.ir.load(k, addr_of(expected));
+
         let pair = w
             .ir
             .builder
@@ -82,6 +83,7 @@ impl:atomic_intrinsics IntrinsicCall {
             )! {
             _ => return error LlvmBackendErr.VerificationFailed,
         }
+
         let observed = w.ir.keep(k, w.ir.builder.extract(pair, 0u32).unwrap());
         let ok = w.ir.keep(.integer(1u32), w.ir.builder.extract(pair, 1u32).unwrap());
         let done = w.fresh();
@@ -104,12 +106,14 @@ impl:atomic_intrinsics IntrinsicCall {
         signed: bool,
     ) -> !LlvmBackendErr Operand {
         let w = self.writer.*;
+
         if op == .atomic_fence or op == .atomic_compiler_fence {
             w.ir.builder.fence(success, .single_thread = op == .atomic_compiler_fence)! {
                 _ => return error LlvmBackendErr.VerificationFailed,
             }
             return null;
         }
+
         let ptr = args[0usize].*;
         return error LlvmBackendErr.VerificationFailed while kind_of(ptr) != .pointer;
         if op == .atomic_cmpxchg or op == .atomic_cmpxchg_weak {
@@ -128,6 +132,7 @@ impl:atomic_intrinsics IntrinsicCall {
             }
             return w.ir.cast(w.ir.keep(cell, value), k, false, false);
         }
+
         let input = args[1usize].*;
         let cell = storage_kind(kind_of(input));
         let v = w.ir.cast(input, cell, false, false)!;
@@ -145,6 +150,7 @@ impl:atomic_intrinsics IntrinsicCall {
             }
             return null;
         }
+
         let old = w.ir.builder.atomic_rmw(rmw(op, signed)!, address, w.ir.resolve_value(v), success)! {
             _ => return error LlvmBackendErr.VerificationFailed,
         }
@@ -161,6 +167,7 @@ impl:atomic_intrinsics IntrinsicCall {
         let fail = args[args.len() - 1usize].*;
         return error LlvmBackendErr.VerificationFailed while kind_of(order) != .integer(8u32)
             or kind_of(fail) != kind_of(order);
+
         var signed = false;
         if op != .atomic_fence and op != .atomic_compiler_fence {
             let m = w.frame.module.*;
@@ -185,6 +192,7 @@ impl:atomic_intrinsics IntrinsicCall {
             }
             signed = m.signed(ty);
         }
+
         let slot = w.ir.alloc_slot(k);
         let done = w.fresh();
         for i in 0u32..5u32 {

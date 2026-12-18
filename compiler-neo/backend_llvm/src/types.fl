@@ -97,6 +97,7 @@ impl:types Program {
         if tag == RawTermTag.RECORD {
             return m.child(core, index * 2usize + 2usize);
         }
+
         let d = m.nominal(core).ok_or(LlvmBackendErr.VerificationFailed)!;
         if d.kind == .array {
             return m.child(core, 2usize);
@@ -112,11 +113,14 @@ impl:types Program {
             }
             return error LlvmBackendErr.VerificationFailed;
         }
+
         let info = m.cfg.*.info.*.ok_or(LlvmBackendErr.VerificationFailed)!;
         return error LlvmBackendErr.VerificationFailed while index >= d.fields.len_usize();
-        let input = info.fields.get(d.fields.start_usize() + index).ok_or(LlvmBackendErr.VerificationFailed)!;
+        let input =
+            info.fields.get(d.fields.start_usize() + index).ok_or(LlvmBackendErr.VerificationFailed)!;
         return input while tag == RawTermTag.NOMINAL_NULLARY;
         var args = Vec<TypeRef>.new();
+
         let count = pool.extra_word(core, 1usize).ok_or(LlvmBackendErr.VerificationFailed)!;
         for i in 0usize..count.as(usize) {
             args.push(TypeRef.pure_core(m.child(core, 2usize + i)!));
@@ -140,6 +144,7 @@ impl:types Program {
         if p.integer_shape(t) is integer? do {
             return .integer(integer.width.as(u32));
         }
+
         let data = p.data_of(t);
         p.tag_of(t).raw match {
             0u8 =>
@@ -156,6 +161,7 @@ impl:types Program {
                     29u32 => .double,
                     _ => error LlvmBackendErr.UnsupportedIirOp,
                 },
+
             1u8 => if data == 0u32 { .unit_type } else { .integer(data) },
             3u8 => {
                 let child = TermId.from_raw(data).ok_or(LlvmBackendErr.VerificationFailed)!;
@@ -166,6 +172,7 @@ impl:types Program {
                 }
                 self.storage(t)!
             },
+
             4u8 => if p.is_thin_pointer(t) { .pointer } else { self.storage(t)! },
             6u8..=10u8 or 18u8 => .pointer,
             5u8 => self.kind(TermId.from_raw(data).ok_or(LlvmBackendErr.VerificationFailed)!)!,

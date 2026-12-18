@@ -13,6 +13,16 @@ use luna_pool.{RawTermTag, TermId}
 use std.prelude.*;
 use types.LlvmTypeKind;
 
+struct CatchDispatch {
+    source: Operand,
+    tag: Operand,
+    row: TermId,
+    slot: ir_helpers.SlotRef,
+    end: cf_builder.BlockRef,
+}
+
+derive Clone, Copy for CatchDispatch;
+
 impl:errors Writer {
     fn error_tag(*self, row: TermId, payload: TermId) -> !LlvmBackendErr u32 {
         let m = self.frame.module.*;
@@ -76,7 +86,13 @@ impl:errors Writer {
         }
         for i in 2usize..m.pool.*.extra_slice(row).len_usize() {
             let payload = m.child(row, i)!;
-            let rebuilt = self.pack_error(to, self.error_tag(to, payload)!, self.unpack_error(source, row, payload)!)!;
+            let rebuilt =
+                self
+                    .pack_error(
+                        to,
+                        self.error_tag(to, payload)!,
+                        self.unpack_error(source, row, payload)!,
+                    )!;
             let yes = self.ir.cmp(.eq, choice, self.ir.number(kind_of(choice), (i - 1usize).as(u64)));
             result = self.ir.choose(yes, rebuilt, result);
         }
@@ -94,120 +110,168 @@ impl:errors Writer {
     }
 
     fn error_elim(*self, id: IirInstId, e: Catch) -> !LlvmBackendErr Operand {
-        let u = self.frame.unit.*;
         let source = self.visit(e.source)!;
+        return null while self.ir.terminated.*;
         let row = self.frame.core(e.source)!;
         let k = self.frame.kind(id)!;
         let slot = self.ir.alloc_slot(k);
+
         let tag = self.ir.take(source, 0u32, .integer(self.tag_width(row)))!;
         let end = self.fresh();
         let ok = self.fresh();
         let failed = self.fresh();
         let check = self.ir.cmp(.eq, tag, self.ir.number(kind_of(tag), 0u64));
         self.branch(check, ok, failed);
+
         self.mark(ok);
         let success = self.unpack_error(source, row, self.frame.core(e.success)!)!;
         if slot.ty != .unit_type {
             self.ir.store_slot(slot, success);
         }
         self.jump(end);
+
         self.mark(failed);
         if e.propagates {
             let target = self.frame.error_return.*.ok_or(LlvmBackendErr.VerificationFailed)!;
             let out = if target == row { source } else { self.retag(source, row, target, false)! }
             self.finish(out);
         } else {
-            let base = e.patterns.start_usize();
-            let before = u.extra_slice().get(base + 1usize).ok_or(LlvmBackendErr.VerificationFailed)!;
-            let after = u.extra_slice().get(base + 2usize).ok_or(LlvmBackendErr.VerificationFailed)!;
-            let count = u.extra_slice().get(base + 3usize).ok_or(LlvmBackendErr.VerificationFailed)!;
-            if before != u32.MAX {
-                self.bind_error(before, source)!;
-                let prefix = self.visit(u.input(e.handlers, 0usize).ok_or(LlvmBackendErr.VerificationFailed)!)!;
-                if self.ir.terminated.* {
-                    self.mark(end);
-                    return self.ir.load_slot(slot);
-                }
-                if slot.ty != .unit_type and kind_of(prefix) == k {
-                    self.ir.store_slot(slot, prefix);
-                }
-            }
-            let suffix = self.fresh();
-            var cursor = base + 4usize;
-            for i in 0usize..count.as(usize) {
-                let payload =
-                    TermId.from_raw(u.extra_slice().get(cursor).ok_or(LlvmBackendErr.VerificationFailed)!).ok_or(LlvmBackendErr.VerificationFailed)!;
-                let len = u.extra_slice().get(cursor + 2usize).ok_or(LlvmBackendErr.VerificationFailed)!;
-                cursor += 3usize;
-                let arm = self.fresh();
-                let next = self.fresh();
-                let index = self.error_tag(row, payload)!;
-                let matched = self.ir.cmp(.eq, tag, self.ir.number(kind_of(tag), index.as(u64)));
-                self.branch(matched, arm, next);
-                self.mark(arm);
-                let inner = self.unpack_error(source, row, payload)!;
-                let miss = self.fresh();
-                if len != 0u32 {
-                    let range = ExtraSlice.new(cursor.as(u32), len).ok_or(LlvmBackendErr.VerificationFailed)!;
-                    return error LlvmBackendErr.VerificationFailed while range.end_usize() > e.patterns.end_usize();
-                    let tree = Switch {
-                        scrutinee: e.source,
-                        root: u.extra_slice()[cursor].*,
-                        decisions: range,
-                        branches: u.operands(id).unwrap().inputs,
-                    }
-                    self.decision_tree(tree, inner, payload, slot, end, miss)!;
-                    cursor = range.end_usize();
-                } else {
-                    self.jump(miss);
-                }
-                self.mark(miss);
-                if after != u32.MAX {
-                    self.jump(suffix);
-                } else if len != 0u32 and u.extra_slice()[cursor - len.as(usize) + 2usize].* == 1u32 {
-                    self.trap();
-                } else {
-                    let target = self.frame.error_return.*.ok_or(LlvmBackendErr.VerificationFailed)!;
-                    let out = self.pack_error(target, self.error_tag(target, payload)!, inner)!;
-                    self.finish(out);
-                }
-                self.mark(next);
-            }
-            self.jump(suffix);
-            self.mark(suffix);
-            if after != u32.MAX {
-                self.bind_error(after, source)!;
-                return error LlvmBackendErr.VerificationFailed while e.handlers.is_empty();
-                let last = u.input(e.handlers, e.handlers.len() - 1usize).ok_or(LlvmBackendErr.VerificationFailed)!;
-                let v = self.visit(last)!;
-                if slot.ty != .unit_type {
-                    self.ir.store_slot(slot, v);
-                }
-                self.jump(end);
-            } else {
-                -- Handle remaining row labels even if no named arm was emitted.
-                let m = self.frame.module.*;
-                if self.frame.error_return.* is target? do {
-                    for j in 2usize..m.pool.*.extra_slice(row).len_usize() {
-                        let payload = m.child(row, j)!;
-                        let tag_index = self.error_tag(target, payload)! {
-                            _ => continue,
-                        }
-                        let send = self.fresh();
-                        let next = self.fresh();
-                        self.branch(self.ir.cmp(.eq, tag, self.ir.number(kind_of(tag), (j - 1usize).as(u64))), send, next);
-                        self.mark(send);
-                        self.finish(self.pack_error(target, tag_index, self.unpack_error(source, row, payload)!)!);
-                        self.mark(next);
-                    }
-                }
-
-                -- No valid discriminant reaches this point.
-                self.trap();
-            }
+            let state = CatchDispatch { source: source, tag: tag, row: row, slot: slot, end: end }
+            self.catch_handlers(id, e, state)!;
         }
         self.mark(end);
         self.ir.load_slot(slot)
+    }
+
+    fn catch_handlers(*self, id: IirInstId, e: Catch, state: CatchDispatch) -> !LlvmBackendErr void {
+        let u = self.frame.unit.*;
+        let source = state.source;
+        let slot = state.slot;
+        let end = state.end;
+        let tag = state.tag;
+        let row = state.row;
+
+        let base = e.patterns.start_usize();
+        let before = u.extra_slice().get(base + 1usize).ok_or(LlvmBackendErr.VerificationFailed)!;
+        let after = u.extra_slice().get(base + 2usize).ok_or(LlvmBackendErr.VerificationFailed)!;
+        let count = u.extra_slice().get(base + 3usize).ok_or(LlvmBackendErr.VerificationFailed)!;
+        if before != u32.MAX {
+            self.bind_error(before, source)!;
+            let prefix = self.visit(u.input(e.handlers, 0usize).ok_or(LlvmBackendErr.VerificationFailed)!)!;
+            if self.ir.terminated.* {
+                return;
+            }
+            if slot.ty != .unit_type and kind_of(prefix) == slot.ty {
+                self.ir.store_slot(slot, prefix);
+            }
+        }
+
+        self.catch_arms(id, e, state, count, after)!;
+        if after != u32.MAX {
+            self.bind_error(after, source)!;
+            return error LlvmBackendErr.VerificationFailed while e.handlers.is_empty();
+            let last =
+                u.input(e.handlers, e.handlers.len() - 1usize).ok_or(LlvmBackendErr.VerificationFailed)!;
+            let v = self.visit(last)!;
+            if slot.ty != .unit_type {
+                self.ir.store_slot(slot, v);
+            }
+            self.jump(end);
+        } else {
+            -- Handle remaining row labels even if no named arm was emitted.
+            let m = self.frame.module.*;
+            if self.frame.error_return.* is target? do {
+                for j in 2usize..m.pool.*.extra_slice(row).len_usize() {
+                    let payload = m.child(row, j)!;
+                    let tag_index = self.error_tag(target, payload)! {
+                        _ => continue,
+                    }
+                    let send = self.fresh();
+                    let next = self.fresh();
+                    self
+                        .branch(
+                            self.ir.cmp(.eq, tag, self.ir.number(kind_of(tag), (j - 1usize).as(u64))),
+                            send,
+                            next,
+                        );
+                    self.mark(send);
+                    self
+                        .finish(
+                            self.pack_error(target, tag_index, self.unpack_error(source, row, payload)!)!,
+                        );
+                    self.mark(next);
+                }
+            }
+
+            -- No valid discriminant reaches this point.
+            self.trap();
+        }
+    }
+
+    fn catch_arms(
+        *self,
+        id: IirInstId,
+        e: Catch,
+        state: CatchDispatch,
+        count: u32,
+        after: u32,
+    ) -> !LlvmBackendErr void {
+        let u = self.frame.unit.*;
+
+        let source = state.source;
+        let slot = state.slot;
+        let end = state.end;
+        let tag = state.tag;
+        let row = state.row;
+        let base = e.patterns.start_usize();
+
+        let suffix = self.fresh();
+        var cursor = base + 4usize;
+        for i in 0usize..count.as(usize) {
+            let payload =
+                TermId
+                    .from_raw(u.extra_slice().get(cursor).ok_or(LlvmBackendErr.VerificationFailed)!)
+                    .ok_or(LlvmBackendErr.VerificationFailed)!;
+            let len = u.extra_slice().get(cursor + 2usize).ok_or(LlvmBackendErr.VerificationFailed)!;
+            cursor += 3usize;
+            let arm = self.fresh();
+            let next = self.fresh();
+            let index = self.error_tag(row, payload)!;
+            let matched = self.ir.cmp(.eq, tag, self.ir.number(kind_of(tag), index.as(u64)));
+            self.branch(matched, arm, next);
+            self.mark(arm);
+            let inner = self.unpack_error(source, row, payload)!;
+            let miss = self.fresh();
+            if len != 0u32 {
+                let range = ExtraSlice.new(cursor.as(u32), len).ok_or(LlvmBackendErr.VerificationFailed)!;
+                return error LlvmBackendErr.VerificationFailed while range.end_usize()
+                    > e.patterns.end_usize();
+                let tree = Switch {
+                    scrutinee: e.source,
+                    root: u.extra_slice()[cursor].*,
+                    decisions: range,
+                    branches: u.operands(id).unwrap().inputs,
+                }
+                self.decision_tree(tree, inner, payload, slot, end, miss)!;
+                cursor = range.end_usize();
+            } else {
+                self.jump(miss);
+            }
+
+            self.mark(miss);
+            if after != u32.MAX {
+                self.jump(suffix);
+            } else if len != 0u32 and u.extra_slice()[cursor - len.as(usize) + 2usize].* == 1u32 {
+                self.trap();
+            } else {
+                let target = self.frame.error_return.*.ok_or(LlvmBackendErr.VerificationFailed)!;
+                let out = self.pack_error(target, self.error_tag(target, payload)!, inner)!;
+                self.finish(out);
+            }
+            self.mark(next);
+        }
+        self.jump(suffix);
+        self.mark(suffix);
     }
 }
 

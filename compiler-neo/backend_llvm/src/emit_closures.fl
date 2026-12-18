@@ -39,12 +39,14 @@ impl:closures Writer {
         let n = u.extra_slice()[base].*.as(usize);
         let captures = u.extra_slice()[base + 1usize + n].*.as(usize);
         let serial = m.serial();
+
         let result = self.frame.kind(c.body)!;
         let name = std.fmt.format(".lambda{}", serial);
         var params = Vec<LlvmTypeKind>.new();
         if k != .pointer {
             params.push(.pointer);
         }
+
         for i in 0usize..n {
             let slot = u.extra_slice()[base + 1usize + i].*.as(usize);
             params.push(m.kind(u.locals.get(slot).ok_or(LlvmBackendErr.VerificationFailed)!.core)!);
@@ -53,15 +55,22 @@ impl:closures Writer {
         if needs_ctx {
             params.push(.pointer);
         }
+
         let f = m.declare(name.as_str(), result, params.as_slice(), .fast, .local = true)!;
         let code = self.ir.function_ptr(f);
-        var image = if k == .pointer { code } else { self.ir.put(self.ir.number(k, 0u64), code, self.function_offset(core)!, false)! }
+        var image = if k == .pointer {
+            code
+        } else {
+            self.ir.put(self.ir.number(k, 0u64), code, self.function_offset(core)!, false)!
+        }
+
         var child = Writer.new(u, m, f);
         child.frame.returns = result;
         child.allocate_locals()!;
         let context: ?PtrRef = if k == .pointer { null } else { addr_of(child.ir.param(.pointer, 0u32)) }
         let first = context.is_some().select(1usize, 0usize);
         var index = first.as(u32);
+
         for i in 0usize..n {
             let slot = u.extra_slice()[base + 1usize + i].*.as(usize);
             let ty = params.get(first + i).unwrap();
@@ -69,13 +78,18 @@ impl:closures Writer {
             child.ir.store_slot(child.frame.slot(slot)!, child.ir.param(ty, index));
             index += 1u32;
         }
+
         if needs_ctx {
             child.rt.active = addr_of(child.ir.param(.pointer, index));
         }
         for j in 0usize..captures {
             let capture = u.capture_slot(c, j).ok_or(LlvmBackendErr.VerificationFailed)!;
             let local = capture.local.index();
-            let value = if capture.initial is init? do { self.visit(init)! } else { self.ir.load_slot(self.frame.slot(local)!) }
+            let value = if capture.initial is init? do {
+                self.visit(init)!
+            } else {
+                self.ir.load_slot(self.frame.slot(local)!)
+            }
             let offset = self.capture_offset(core, j)!;
             image = self.ir.put(image, value, offset, false)!;
             let ptr = child.ir.at_offset(context.unwrap(), offset / 8u32);
@@ -86,6 +100,7 @@ impl:closures Writer {
                 self.set_live(local, false);
             }
         }
+
         child.prepare_drops()!;
         for j in 0usize..captures {
             child.set_live(u.capture_slot(c, j).unwrap().local.index(), true);
@@ -114,10 +129,34 @@ impl:closures Writer {
             for i in 0usize..call.arguments.len() {
                 let arg = self.frame.unit.*.argument(call, i).ok_or(LlvmBackendErr.VerificationFailed)!;
                 let j = arg.parameter.as(usize);
-                reps.set(j, self.frame.module.*.abi(self.frame.core(arg.value)!, kind_of(values.get(j).unwrap()), conv, false)!);
+                reps
+                    .set(
+                        j,
+                        self
+                            .frame
+                            .module
+                            .*
+                            .abi(
+                                self.frame.core(arg.value)!,
+                                kind_of(values.get(j).unwrap()),
+                                conv,
+                                false,
+                            )!,
+                    );
             }
-            return self.invoke_abi(id, "", conv, code, self.frame.core(id)!, values.as_slice(), reps.as_slice(), fixed);
+            return self
+                .invoke_abi(
+                    id,
+                    "",
+                    conv,
+                    code,
+                    self.frame.core(id)!,
+                    values.as_slice(),
+                    reps.as_slice(),
+                    fixed,
+                );
         }
+
         let context = self.address(c.callee)!;
         let code = self.ir.take(self.ir.load(ty, addr_of(context)), self.function_offset(core)!, .pointer)!;
         let values = self.arguments(id, call)!;

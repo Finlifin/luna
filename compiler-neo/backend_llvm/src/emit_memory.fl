@@ -29,7 +29,7 @@ impl:memory_intrinsics IntrinsicCall {
         let k = self.ty.*;
         let bits = w.frame.module.*.bits();
         let word = LlvmTypeKind.integer(bits);
-        let byte = LlvmTypeKind.integer(8u32);
+
         if op == .mem_zeroed or op == .mem_uninit {
             return null while k == .unit_type;
             let raw = if op == .mem_uninit {
@@ -42,12 +42,14 @@ impl:memory_intrinsics IntrinsicCall {
             }
             return w.ir.keep(k, value);
         }
+
         let first = args[0usize].*;
         if op == .mem_manually_drop_wrap or op == .mem_manually_drop_unwrap {
             return error LlvmBackendErr.VerificationFailed while kind_of(first).width(bits)
                 != k.width(bits);
             return w.ir.reinterpret(first, k);
         }
+
         if op == .mem_ptr_addr {
             return error LlvmBackendErr.VerificationFailed while kind_of(first) != .pointer or k != word;
             return w.ir.cast(first, k, false, false);
@@ -61,7 +63,18 @@ impl:memory_intrinsics IntrinsicCall {
             let head = w.ir.put(w.ir.number(k, 0u64), ptr, 0u32, false)!;
             return w.ir.put(head, len, bits, false);
         }
+        self.memory_access(first)
+    }
+
+    fn memory_access(*self, first: Operand) -> !LlvmBackendErr Operand {
+        let args = self.arguments.*;
+        let op = self.op.*;
+        let w = self.writer.*;
+        let k = self.ty.*;
+        let word = LlvmTypeKind.integer(w.frame.module.*.bits());
+        let byte = LlvmTypeKind.integer(8u32);
         let addr = self.memory_address(first)!;
+
         if op == .mem_raw_ptr {
             return error LlvmBackendErr.VerificationFailed while k != .pointer;
             return addr;
@@ -73,6 +86,7 @@ impl:memory_intrinsics IntrinsicCall {
                 or kind_of(first) != .pointer;
             return w.ir.load(byte, addr_of(w.ir.gep(addr_of(addr), index)));
         }
+
         if op == .mem_ptr_read or op == .mem_ptr_write {
             return error LlvmBackendErr.VerificationFailed while kind_of(first) != .pointer;
         }
@@ -92,6 +106,7 @@ impl:memory_intrinsics IntrinsicCall {
             }
             return w.ir.keep(k, v);
         }
+
         let other = args[1usize].*;
         if
             op == .mem_raw_write
@@ -127,6 +142,7 @@ impl:memory_intrinsics IntrinsicCall {
         let byte = LlvmTypeKind.integer(8u32);
         let word = LlvmTypeKind.integer(w.frame.module.*.bits());
         return error LlvmBackendErr.VerificationFailed while kind_of(count) != word;
+
         if op == .mem_compare_bytes {
             return error LlvmBackendErr.VerificationFailed while k != .integer(32u32);
             let src = self.memory_address(other)!;
@@ -142,6 +158,7 @@ impl:memory_intrinsics IntrinsicCall {
             w.mark(end);
             return w.ir.load_slot(result);
         }
+
         return error LlvmBackendErr.VerificationFailed while k != .unit_type;
         let dst = w.ir.storage(addr_of(addr), byte);
         if op == .fill_memory {

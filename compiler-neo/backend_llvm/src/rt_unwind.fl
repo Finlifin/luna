@@ -41,7 +41,12 @@ fn build_flurry_c_barrier_pop(t: RuntimeTypes, f: Function, trap_fn: Function) -
     b_bad.unreachable()!;
 }
 
-fn build_flurry_osdc_unwind(t: RuntimeTypes, f: Function, drop_cc: llvm_kit.CallingConvention, trap_fn: Function) -> !LlvmErr void {
+fn build_flurry_osdc_unwind(
+    t: RuntimeTypes,
+    f: Function,
+    drop_cc: llvm_kit.CallingConvention,
+    trap_fn: Function,
+) -> !LlvmErr void {
     let v_ctx = f.parameter(0u32)!;
     let v_head = f.parameter(1u32)!;
     let v_stop = f.parameter(2u32)!;
@@ -74,7 +79,11 @@ fn build_flurry_osdc_unwind(t: RuntimeTypes, f: Function, drop_cc: llvm_kit.Call
     let v_prev = b_read.load(t.cleanup_node(b_read.ref, v_node)!.prev()!)!;
     let v_kp = t.cleanup_node(b_read.ref, v_node)!.kind()!;
     let v_kind = b_read.load(v_kp)!;
-    let cases = [f.constant_of(t.i32, runtime_abi.CLEANUP_DROP)!, f.constant_of(t.i32, runtime_abi.CLEANUP_BOUNDARY)!];
+    let cases =
+        [
+            f.constant_of(t.i32, runtime_abi.CLEANUP_DROP)!,
+            f.constant_of(t.i32, runtime_abi.CLEANUP_BOUNDARY)!,
+        ];
     let targets = [bb_normal, bb_finish];
     b_read.switch(v_kind, bb_barrier, cases.as_slice(), targets.as_slice())!;
 

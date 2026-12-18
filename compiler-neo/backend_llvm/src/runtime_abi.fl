@@ -47,7 +47,30 @@ impl RuntimeTypes {
         let node_ty = ctx.structure([ptr, ptr, ptr, word, word].as_slice())!;
         let binding_ty = ctx.structure([ptr, wide, ptr, ptr, ptr, ptr].as_slice())!;
         let cont_ty =
-            ctx.structure([ptr, ptr, ptr, ptr, ptr, wide, ptr, wide, pool_ty, ctx_ty, word, ptr, ptr, wide, wide, ptr, receipt_ty, wide].as_slice())!;
+            ctx
+                .structure(
+                    [
+                        ptr,
+                        ptr,
+                        ptr,
+                        ptr,
+                        ptr,
+                        wide,
+                        ptr,
+                        wide,
+                        pool_ty,
+                        ctx_ty,
+                        word,
+                        ptr,
+                        ptr,
+                        wide,
+                        wide,
+                        ptr,
+                        receipt_ty,
+                        wide,
+                    ]
+                        .as_slice(),
+                )!;
         Self {
             i1: ctx.integer(1u32)!,
             i8: ctx.integer(8u32)!,

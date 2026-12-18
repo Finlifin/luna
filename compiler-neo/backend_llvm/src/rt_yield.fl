@@ -44,7 +44,12 @@ fn build_flurry_cont_entry(t: RuntimeTypes, f: Function, fn_ctx_switch: Function
     let targets = [v_env, v_out, v_ctx];
     unsafe { b_entry.call_indirect_void(v_fn, targets.as_slice(), .c) }!;
     let v_state = t.cont_frame(b_entry.ref, v_k)!.state()!;
-    b_entry.store_with(v_state, f.constant_of(t.i32, runtime_abi.COMPLETED)!, llvm_kit.Access { alignment: 4u32, order: .release })!;
+    b_entry
+        .store_with(
+            v_state,
+            f.constant_of(t.i32, runtime_abi.COMPLETED)!,
+            llvm_kit.Access { alignment: 4u32, order: .release },
+        )!;
     let v_root = t.cont_frame(b_entry.ref, v_k)!.parent_sp()!;
     let v_sp = b_entry.load(v_root)!;
     let ctx_switch_args = [v_k, v_sp];
@@ -52,7 +57,12 @@ fn build_flurry_cont_entry(t: RuntimeTypes, f: Function, fn_ctx_switch: Function
     b_entry.unreachable()!;
 }
 
-fn build_flurry_cont_yield(t: RuntimeTypes, f: Function, trap_fn: Function, fn_ctx_switch: Function) -> !LlvmErr void {
+fn build_flurry_cont_yield(
+    t: RuntimeTypes,
+    f: Function,
+    trap_fn: Function,
+    fn_ctx_switch: Function,
+) -> !LlvmErr void {
     let v_ctx = f.parameter(0u32)!;
     let v_args = f.parameter(1u32)!;
     let v_slot = f.parameter(2u32)!;
@@ -83,7 +93,12 @@ fn build_flurry_cont_yield(t: RuntimeTypes, f: Function, trap_fn: Function, fn_c
     b_save.store(v_yp, v_slot)!;
     b_save.store(v_np, v_bytes)!;
     b_save.store(v_opid, v_op)!;
-    b_save.store_with(v_state, f.constant_of(t.i32, runtime_abi.SUSPENDED)!, llvm_kit.Access { alignment: 4u32, order: .release })!;
+    b_save
+        .store_with(
+            v_state,
+            f.constant_of(t.i32, runtime_abi.SUSPENDED)!,
+            llvm_kit.Access { alignment: 4u32, order: .release },
+        )!;
     let v_root = t.cont_frame(b_save.ref, v_k)!.parent_sp()!;
     let v_sp = b_save.load(v_root)!;
     let next_ctx_switch_args = [v_k, v_sp];
@@ -157,7 +172,11 @@ fn build_flurry_cont_crosses_c_frame(t: RuntimeTypes, f: Function) -> !LlvmErr v
     let v_tag = t.cleanup_node(b_scan.ref, v_node)!.kind()!;
     let v_kind = b_scan.load(v_tag)!;
     let v_prev = b_scan.load(t.cleanup_node(b_scan.ref, v_node)!.prev()!)!;
-    let cases = [f.constant_of(t.i32, runtime_abi.CLEANUP_DROP)!, f.constant_of(t.i32, runtime_abi.CLEANUP_BOUNDARY)!];
+    let cases =
+        [
+            f.constant_of(t.i32, runtime_abi.CLEANUP_DROP)!,
+            f.constant_of(t.i32, runtime_abi.CLEANUP_BOUNDARY)!,
+        ];
     let targets = [bb_step, bb_next];
     b_scan.switch(v_kind, bb_yes, cases.as_slice(), targets.as_slice())!;
 

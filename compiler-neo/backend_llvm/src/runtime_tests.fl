@@ -25,7 +25,13 @@ test arm64_runtime_preserves_aapcs64_switch_frame {
     std.panic.assert_eq(obj.get(18usize), 183u8);
     cfg.artifact = .llvm_ir_text;
     let text = String<>.from_utf8_vec(backend.compile_cont_runtime(cfg.ref).unwrap()).unwrap();
-    std.panic.assert(text.as_str().contains("stp d14,d15") and text.as_str().contains("ldp x29,x30") and text.as_str().contains("msr fpcr"));
+    std
+        .panic
+        .assert(
+            text.as_str().contains("stp d14,d15")
+                and text.as_str().contains("ldp x29,x30")
+                and text.as_str().contains("msr fpcr"),
+        );
 }
 
 use std.process.Command;
@@ -44,17 +50,30 @@ struct StackPoolReceipt {
 
 ^attrs.abi(.c)
 unsafe fn bounded_acquire(pool: *Pool, wanted: usize, capacity: *usize, receipt: *StackPoolReceipt) -> *u8 {
-    let slot = pool.as(StackPool).acquire_stack(if wanted == 0usize { pool.as(StackPool).slot_capacity_bytes().unwrap() } else { wanted })! {
+    let slot = pool
+        .as(StackPool)
+        .acquire_stack(
+            if wanted == 0usize { pool.as(StackPool).slot_capacity_bytes().unwrap() } else { wanted },
+        )! {
         _ => return builtin.mem.null_ptr(u8),
     }
-    receipt.* = StackPoolReceipt { top: slot.top_addr(), owner: slot.owner_pool_id(), token: slot.raw_token() }
+    receipt
+        .* = StackPoolReceipt { top: slot.top_addr(), owner: slot.owner_pool_id(), token: slot.raw_token() }
     capacity.* = slot.size_bytes();
     builtin.mem.raw_ptr(u8, slot.base_addr())
 }
 
 ^attrs.abi(.c)
 unsafe fn bounded_release(pool: *Pool, base: *u8, capacity: usize, receipt: *StackPoolReceipt) {
-    let restored = StackSlot.from_raw_parts(builtin.mem.ptr_addr(base), receipt.top.*, capacity, receipt.owner.*, receipt.token.*);
+    let restored =
+        StackSlot
+            .from_raw_parts(
+                builtin.mem.ptr_addr(base),
+                receipt.top.*,
+                capacity,
+                receipt.owner.*,
+                receipt.token.*,
+            );
     pool.as(StackPool).release_stack(restored);
 }
 
@@ -83,7 +102,11 @@ fn run_bounded(install: bool) {
     var pool = Pool.new(4usize).unwrap();
     for mode in 0u8..2u8 {
         let cfg = config(2u8 * mode, .native_object);
-        let bytes = if install { scoped_object(backend.ref, cfg) } else { probe_object(backend.ref, cfg.ref, true) }
+        let bytes = if install {
+            scoped_object(backend.ref, cfg)
+        } else {
+            probe_object(backend.ref, cfg.ref, true)
+        }
         let dir = std.fmt.format("/tmp/luna-cont-{}-{}", std.process.id(), mode);
         std.fs.create_dir(dir.as_str()).unwrap();
         let obj = std.fmt.format("{}/probe.o", dir.as_str());
@@ -142,7 +165,13 @@ fn forward_callback(program: *Program, ir: *IirUnit<>, name: str, acquire: bool)
     let code = b.ir.load(ptr, b.ir.at_offset(addr_of(state), if acquire { 8u32 } else { 16u32 }));
     let slot = b.ir.at_offset(addr_of(state), if acquire { 24u32 } else { 32u32 });
     b.ir.store(slot, b.ir.math(.add, b.ir.load(word, slot), b.ir.number(word, 1u64)));
-    let inputs = [b.ir.load(ptr, addr_of(state)), b.ir.param(args[1usize].*, 1u32), b.ir.param(args[2usize].*, 2u32), b.ir.param(ptr, 3u32)];
+    let inputs =
+        [
+            b.ir.load(ptr, addr_of(state)),
+            b.ir.param(args[1usize].*, 1u32),
+            b.ir.param(args[2usize].*, 2u32),
+            b.ir.param(ptr, 3u32),
+        ];
     let result = b.call_ptr(ret, code, inputs.as_slice(), .c).unwrap();
     b.finish(result);
 }
@@ -164,15 +193,64 @@ fn scoped_module(ctx: *llvm_kit.Context, m: *llvm_kit.Module, original: CodegenC
     var pool = SemanticPool<>.new();
     let provider = pool.alloc_term(RawTermTag.POINTER, TermId.TY_U32.raw_u32());
     let base = pool.alloc_term(RawTermTag.POINTER, TermId.TY_U8.raw_u32());
+
     let count = pool.alloc_term(RawTermTag.POINTER, TermId.TY_USIZE.raw_u32());
     let receipt = pool.alloc_term(RawTermTag.POINTER, TermId.TY_U64.raw_u32());
-    let a = [base.raw_u32(), 4u32, provider.raw_u32(), TermId.TY_USIZE.raw_u32(), count.raw_u32(), receipt.raw_u32(), 0u32, convention];
-    let r = [TermId.TY_VOID.raw_u32(), 4u32, provider.raw_u32(), base.raw_u32(), TermId.TY_USIZE.raw_u32(), receipt.raw_u32(), 0u32, convention];
+    let a =
+        [
+            base.raw_u32(),
+            4u32,
+            provider.raw_u32(),
+            TermId.TY_USIZE.raw_u32(),
+            count.raw_u32(),
+            receipt.raw_u32(),
+            0u32,
+            convention,
+        ];
+    let r =
+        [
+            TermId.TY_VOID.raw_u32(),
+            4u32,
+            provider.raw_u32(),
+            base.raw_u32(),
+            TermId.TY_USIZE.raw_u32(),
+            receipt.raw_u32(),
+            0u32,
+            convention,
+        ];
+
     let acquire = pool.intern(RawTermTag.FUNCTION, 0u32, a.as_slice());
     let release = pool.intern(RawTermTag.FUNCTION, 0u32, r.as_slice());
-    var info = CodegenInfo { strings: strings.ref, declarations: Vec<CodegenDecl>.new(), fields: Vec<TermId>.new(), digest: Digest256.ZERO }
-    info.declarations.push(CodegenDecl { name: acq, kind: .structure, fields: ExtraSlice.EMPTY, value: null, signature: acquire });
-    info.declarations.push(CodegenDecl { name: rel, kind: .structure, fields: ExtraSlice.EMPTY, value: null, signature: release });
+    var info = CodegenInfo {
+        strings: strings.ref,
+        declarations: Vec<CodegenDecl>.new(),
+        fields: Vec<TermId>.new(),
+        digest: Digest256.ZERO,
+    }
+
+    info
+        .declarations
+        .push(
+            CodegenDecl {
+                name: acq,
+                kind: .structure,
+                fields: ExtraSlice.EMPTY,
+                value: null,
+                signature: acquire,
+            },
+        );
+    info
+        .declarations
+        .push(
+            CodegenDecl {
+                name: rel,
+                kind: .structure,
+                fields: ExtraSlice.EMPTY,
+                value: null,
+                signature: release,
+            },
+        );
+
     var cfg = original;
     cfg.info = info.ref;
     var u = emit_data.test_unit(pool.ref);
@@ -182,6 +260,7 @@ fn scoped_module(ctx: *llvm_kit.Context, m: *llvm_kit.Module, original: CodegenC
     let owner = u.append(RawIirOp.LOCAL, 0u64, TypeId.from_term(pool.ref, provider).unwrap(), e, s);
     let get = u.append(RawIirOp.FN_REF, 0u64, TypeId.from_term(pool.ref, acquire).unwrap(), e, s);
     let put = u.append(RawIirOp.FN_REF, 1u64, TypeId.from_term(pool.ref, release).unwrap(), e, s);
+
     let value = u.append(RawIirOp.LIT_U64, 42u64, u.return_ty, e, s);
     let args = [TermId.TY_U32.raw_u32(), 0u32];
     let op = pool.intern(RawTermTag.FUNCTION, 0u32, args.as_slice());
@@ -193,13 +272,17 @@ fn scoped_module(ctx: *llvm_kit.Context, m: *llvm_kit.Module, original: CodegenC
     let install = u.encode(scope.as_slice(), Slice<u32>.empty());
     u.root = u.append(RawIirOp.EFFECT_USING, install, u.return_ty, e, s);
     luna_iir.verify_iir_unit(u.ref, pool.ref).unwrap();
+
     var units = Vec<IirUnit<>>.new();
     units.push(u);
     let plan = CguPlan.build(units, cfg, pool.ref);
     let cgu = plan.groups[0usize];
     let ir = cgu.units[0usize];
     var world = PoolLayoutWorld<>.new(pool.ref);
-    compile_scope(Program { ctx: ctx, ir: m, cgu: cgu, pool: pool.ref, cfg: cfg.ref, world: world.ref }, ir);
+    compile_scope(
+        Program { ctx: ctx, ir: m, cgu: cgu, pool: pool.ref, cfg: cfg.ref, world: world.ref },
+        ir,
+    );
 }
 
 fn compile_scope(program: Program, ir: *IirUnit<>) {
@@ -208,6 +291,7 @@ fn compile_scope(program: Program, ir: *IirUnit<>) {
     let ptr = LlvmTypeKind.pointer;
     let parameters = [ptr, ptr, ptr];
     let f = program.declare("flurry_probe", .integer(32u32), parameters.as_slice(), .c).unwrap();
+
     var w = Writer.new(ir, program.ref, f);
     let state = w.effect_array(5usize);
     w.ir.store(state, w.ir.param(ptr, 2u32));
@@ -216,6 +300,7 @@ fn compile_scope(program: Program, ir: *IirUnit<>) {
     let word = LlvmTypeKind.integer(64u32);
     w.ir.store(w.ir.at_offset(state, 24u32), w.ir.number(word, 0u64));
     w.ir.store(w.ir.at_offset(state, 32u32), w.ir.number(word, 0u64));
+
     let local = w.ir.alloc_slot(ptr);
     w.ir.store_slot(local, pointer(state));
     w.frame.locals.push(local);
@@ -223,6 +308,7 @@ fn compile_scope(program: Program, ir: *IirUnit<>) {
     let previous = w.effect_array(3usize);
     let field = w.ir.struct_field_ptr(w.rt.context(w.ir.ref, w.rt.active.unwrap()).pool().unwrap());
     w.ir.store(field, pointer(previous));
+
     let result = w.visit(ir.root.*.unwrap()).unwrap();
     w.emit_cond_trap(w.ir.cmp(.eq, w.ir.load(ptr, field), pointer(previous)));
     w.emit_cond_trap(w.ir.cmp(.eq, w.ir.load(word, w.ir.at_offset(state, 24u32)), w.ir.number(word, 1u64)));

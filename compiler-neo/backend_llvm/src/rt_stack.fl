@@ -76,22 +76,7 @@ fn build_flurry_stack_acquire(
     let v_cache = b_round.compare(.eq, v_size, f.constant_of(t.i64, DEFAULT_BYTES)!)!;
     b_round.cond_branch(v_cache, bb_probe, bb_new)!;
 
-    let b_probe = bb_probe.builder();
-    let args_args_i = [f.constant_of(t.i64, 0u64)!];
-    let args_i = [bb_round];
-    let v_i = b_probe.phi(args_args_i.as_slice(), args_i.as_slice())!;
-    let v_slot = b_probe.gep(unsafe { b_probe.indirect(f.global_address(g_slots)!, t.ptr) }!, v_i)!.address();
-    let v_old = b_probe.atomic_rmw(.exchange, unsafe { b_probe.indirect(v_slot, t.ptr) }!, f.zero(t.ptr)!, .acquire)!;
-    let v_found = b_probe.compare(.ne, v_old, f.zero(t.ptr)!)!;
-    b_probe.cond_branch(v_found, bb_hit, bb_next)!;
-
-    let b_hit = bb_hit.builder();
-    b_hit.ret(v_old)!;
-
-    let b_next = bb_next.builder();
-    let v_j = b_next.arithmetic(.add, v_i, f.constant_of(t.i64, 1u64)!)!;
-    let v_more = b_next.compare(.ult, v_j, f.constant_of(t.i64, CACHE_SLOTS)!)!;
-    b_next.cond_branch(v_more, bb_probe, bb_new)!;
+    probe_cache(t, f, g_slots, bb_round, bb_probe, bb_hit, bb_next, bb_new)!;
 
     let b_new = bb_new.builder();
     let v_guards = b_new.arithmetic(.shl, v_page, f.constant_of(t.i64, 1u64)!)!;
@@ -126,6 +111,38 @@ fn build_flurry_stack_acquire(
 
     let b_failed = bb_failed.builder();
     b_failed.ret(f.zero(t.ptr)!)!;
+}
+
+fn probe_cache(
+    t: RuntimeTypes,
+    f: Function,
+    g_slots: llvm_kit.Global,
+    bb_round: llvm_kit.BasicBlock,
+    bb_probe: llvm_kit.BasicBlock,
+    bb_hit: llvm_kit.BasicBlock,
+    bb_next: llvm_kit.BasicBlock,
+    bb_new: llvm_kit.BasicBlock,
+) -> !LlvmErr void {
+    let b_probe = bb_probe.builder();
+    let args_args_i = [f.constant_of(t.i64, 0u64)!];
+    let args_i = [bb_round];
+    let v_i = b_probe.phi(args_args_i.as_slice(), args_i.as_slice())!;
+    let v_slot =
+        b_probe.gep(unsafe { b_probe.indirect(f.global_address(g_slots)!, t.ptr) }!, v_i)!.address();
+    let v_old =
+        b_probe
+            .atomic_rmw(.exchange, unsafe { b_probe.indirect(v_slot, t.ptr) }!, f.zero(t.ptr)!, .acquire)!;
+    let v_found = b_probe.compare(.ne, v_old, f.zero(t.ptr)!)!;
+    b_probe.cond_branch(v_found, bb_hit, bb_next)!;
+
+    let b_hit = bb_hit.builder();
+    b_hit.ret(v_old)!;
+
+    let b_next = bb_next.builder();
+    let v_j = b_next.arithmetic(.add, v_i, f.constant_of(t.i64, 1u64)!)!;
+    let v_more = b_next.compare(.ult, v_j, f.constant_of(t.i64, CACHE_SLOTS)!)!;
+    b_next.cond_branch(v_more, bb_probe, bb_new)!;
+
     b_probe.incoming(v_i, bb_next, v_j)!;
 }
 
@@ -170,8 +187,17 @@ fn build_flurry_stack_release(
     let args_args_i = [f.constant_of(t.i64, 0u64)!];
     let args_i = [bb_system];
     let v_i = b_probe.phi(args_args_i.as_slice(), args_i.as_slice())!;
-    let v_slot = b_probe.gep(unsafe { b_probe.indirect(f.global_address(g_slots)!, t.ptr) }!, v_i)!.address();
-    let v_pair = b_probe.cmpxchg(unsafe { b_probe.indirect(v_slot, t.ptr) }!, f.zero(t.ptr)!, v_stack, .release, .monotonic)!;
+    let v_slot =
+        b_probe.gep(unsafe { b_probe.indirect(f.global_address(g_slots)!, t.ptr) }!, v_i)!.address();
+    let v_pair =
+        b_probe
+            .cmpxchg(
+                unsafe { b_probe.indirect(v_slot, t.ptr) }!,
+                f.zero(t.ptr)!,
+                v_stack,
+                .release,
+                .monotonic,
+            )!;
     let v_ok = b_probe.extract(v_pair, 1u32)!;
     b_probe.cond_branch(v_ok, bb_done, bb_next)!;
 

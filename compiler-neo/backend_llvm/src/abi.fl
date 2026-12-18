@@ -7,36 +7,68 @@ use types.LlvmTypeKind;
 
 -- Scalar inputs retain their native class. Larger aggregate returns
 -- receive caller-owned storage. Values passed indirectly use byval.
-pub fn plan_abi(target: TargetSpec, kind: LlvmTypeKind, layout: TypeLayout, returning: bool) -> CAbiParamPlan {
+pub fn plan_abi(
+    target: TargetSpec,
+    kind: LlvmTypeKind,
+    layout: TypeLayout,
+    returning: bool,
+) -> CAbiParamPlan {
     let size = layout.size;
     let direct = when {
         not (kind matches .aggregate(_)) => true,
-        target.arch == .x86_64 and target.os == .windows => size == 1u64 or size == 2u64 or size == 4u64 or size == 8u64,
+        target.arch == .x86_64
+            and target.os == .windows => size == 1u64 or size == 2u64 or size == 4u64 or size == 8u64,
         target.arch == .aarch64 or target.arch == .x86_64 => size <= 16u64,
         else => size <= target.pointer_bytes().as(u64),
     }
+
     let class: AbiClass = when {
         size == 0u64 => .ignore_zst,
         direct => .direct_reg,
         returning => .indirect_sret,
         else => .indirect_byval,
     }
+
     let wire: LlvmTypeKind = when {
         class != .direct_reg => .pointer,
-        (kind matches .aggregate(_)) and size > 8u64 and layout.align < 16u32 => .registers { bytes: size.as(u32), mask: 0u8, lane: null },
+        (kind matches .aggregate(_))
+            and size > 8u64
+            and layout.align < 16u32 => .registers { bytes: size.as(u32), mask: 0u8, lane: null },
         else => kind,
     }
     CAbiParamPlan { class: class, byte_size: size, align: layout.align, wire_ty: wire }
 }
 
 test aggregate_abi_and_register_boundaries {
-    let shape = TypeLayout { size: 12u64, align: 4u32, niche: .none, fields: luna_base.ExtraSlice.EMPTY, is_zst: false }
+    let shape = TypeLayout {
+        size: 12u64,
+        align: 4u32,
+        niche: .none,
+        fields: luna_base.ExtraSlice.EMPTY,
+        is_zst: false,
+    }
     var t = TargetSpec.host_x86_64_linux();
     std.panic.assert_eq(plan_abi(t, .aggregate(96u32), shape, true).class, AbiClass.direct_reg);
     for i in 0usize..2usize {
-        let wide = TypeLayout { size: 16u64, align: 8u32, niche: .none, fields: luna_base.ExtraSlice.EMPTY, is_zst: false }
-        std.panic.assert_eq(plan_abi(t, .aggregate(96u32), shape, true).wire_ty, LlvmTypeKind.registers { bytes: 12u32, mask: 0u8, lane: null });
-        std.panic.assert_eq(plan_abi(t, .aggregate(128u32), wide, false).wire_ty, LlvmTypeKind.registers { bytes: 16u32, mask: 0u8, lane: null });
+        let wide = TypeLayout {
+            size: 16u64,
+            align: 8u32,
+            niche: .none,
+            fields: luna_base.ExtraSlice.EMPTY,
+            is_zst: false,
+        }
+        std
+            .panic
+            .assert_eq(
+                plan_abi(t, .aggregate(96u32), shape, true).wire_ty,
+                LlvmTypeKind.registers { bytes: 12u32, mask: 0u8, lane: null },
+            );
+        std
+            .panic
+            .assert_eq(
+                plan_abi(t, .aggregate(128u32), wide, false).wire_ty,
+                LlvmTypeKind.registers { bytes: 16u32, mask: 0u8, lane: null },
+            );
         t.arch = .aarch64;
     }
     t.arch = .x86_64;
@@ -95,12 +127,18 @@ fn parameter(
     site: ?llvm_kit.CallSite,
 ) -> !LlvmBackendErr void {
     return while plan.class != .indirect_sret and plan.class != .indirect_byval;
+
     let storage = ctx.array(ctx.integer(8u32).unwrap(), plan.byte_size).unwrap();
     let attrs =
         [
-            if plan.class == .indirect_sret { llvm_kit.ParameterAttribute.sret(storage) } else { llvm_kit.ParameterAttribute.byval(storage) },
+            if plan.class == .indirect_sret {
+                llvm_kit.ParameterAttribute.sret(storage)
+            } else {
+                llvm_kit.ParameterAttribute.byval(storage)
+            },
             llvm_kit.ParameterAttribute.align(plan.align),
         ];
+
     for i in 0usize..2usize {
         continue while i == 0usize
             and plan.class == .indirect_byval
@@ -141,14 +179,22 @@ impl:classify Program {
         }
     }
 
-    fn classify_fields(*self, core: TermId, offset: u64, parts: *Classification, depth: u32) -> !LlvmBackendErr void {
+    fn classify_fields(
+        *self,
+        core: TermId,
+        offset: u64,
+        parts: *Classification,
+        depth: u32,
+    ) -> !LlvmBackendErr void {
         return error LlvmBackendErr.VerificationFailed while depth > 128u32;
+
         let layout = self.layout(core)!;
         return while layout.is_zst;
         let tag = self.pool.*.tag_of(core);
         let ty = self.kind(core)!;
         let def = self.nominal(core);
         var fields = tag == RawTermTag.RECORD;
+
         var count = layout.fields.len_usize();
         if def is d? do {
             if d.kind == .transparent {
@@ -165,21 +211,28 @@ impl:classify Program {
                 parts.count.* = prior + largest;
                 return;
             }
-            fields = d.kind == .structure or d.kind == .packed_byte or d.kind == .product or d.kind == .array;
+            fields =
+                d.kind == .structure or d.kind == .packed_byte or d.kind == .product or d.kind == .array;
             if d.kind == .array {
                 let elem = self.layout(self.member(core, 0usize)!)!;
                 return while elem.is_zst;
                 count = (layout.size / elem.size).as(usize);
             }
         }
+
         if fields {
             for i in 0usize..count {
                 let child = self.member(core, i)!;
-                let pos = if self.world.*.field_offset(layout, i) is at? do { at } else { i.as(u64) * self.layout(child)!.size }
+                let pos = if self.world.*.field_offset(layout, i) is at? do {
+                    at
+                } else {
+                    i.as(u64) * self.layout(child)!.size
+                }
                 self.classify_fields(child, offset + pos, parts, depth + 1u32)!;
             }
             return;
         }
+
         if offset % layout.align.as(u64) != 0u64 {
             parts.unaligned.* = true;
         }
@@ -187,12 +240,14 @@ impl:classify Program {
         if parts.lane.* != 0u32 and parts.bf.* != (ty == .bfloat) {
             parts.homogeneous.* = false;
         }
+
         parts.bf.* = ty == .bfloat;
         if not fp or (parts.lane.* != 0u32 and parts.lane.* != layout.size.as(u32)) {
             parts.homogeneous.* = false;
         }
         parts.count.* += 1u32;
         parts.lane.* = layout.size.as(u32);
+
         for i in offset / 8u64..((offset + layout.size + 7u64) / 8u64) {
             let bit = 1u8.wrapping_shl(i.as(u32));
             if fp {
@@ -203,14 +258,22 @@ impl:classify Program {
         }
     }
 
-    fn abi(*self, core: TermId, ty: LlvmTypeKind, cc: CallConv, result: bool) -> !LlvmBackendErr CAbiParamPlan {
+    fn abi(
+        *self,
+        core: TermId,
+        ty: LlvmTypeKind,
+        cc: CallConv,
+        result: bool,
+    ) -> !LlvmBackendErr CAbiParamPlan {
         return direct(ty) while not is_foreign(cc) or not (ty matches .aggregate(_));
+
         let target = target_abi(self.cfg.*.target.*, cc);
         let layout = self.layout(core)!;
         var plan = plan_abi(target, ty, layout, result);
         if plan.class == .direct_reg and (plan.wire_ty matches .aggregate(_)) {
             plan.wire_ty = .integer(layout.size.as(u32) * 8u32);
         }
+
         return plan while layout.size == 0u64 or layout.size > 32u64;
         var parts = Classification {}
         self.classify_fields(core, 0u64, parts.ref, 0u32)!;
@@ -228,7 +291,13 @@ impl:classify Program {
                 }
             }
         }
-        if target.arch == .aarch64 and parts.homogeneous and parts.count <= 4u32 and parts.lane * parts.count == size {
+
+        if
+            target.arch == .aarch64
+                and parts.homogeneous
+                and parts.count <= 4u32
+                and parts.lane * parts.count == size
+        {
             plan.class = .direct_reg;
             let lane: llvm_kit.FloatKind = parts.lane match {
                 2u32 => if parts.bf { .bfloat } else { .half },
@@ -248,7 +317,10 @@ impl:abi_values IrEmit {
         let bits = self.bits.*;
         let a = kind_of(v).width(bits);
         let b = k.width(bits);
-        if (kind_of(v) matches .registers { bytes: _, mask: _, lane: _ }) or (k matches .registers { bytes: _, mask: _, lane: _ }) {
+        if
+            (kind_of(v) matches .registers { bytes: _, mask: _, lane: _ })
+                or (k matches .registers { bytes: _, mask: _, lane: _ })
+        {
             let storage = LlvmTypeKind.aggregate(a.max(b));
             let slot = self.result_slot(storage);
             self.store(slot, self.number(storage, 0u64));
@@ -298,9 +370,22 @@ test large_c_aggregate_crosses_both_byval_and_sret_boundaries {
 
 fn check_c_call(obj: Slice<u8>, indirect: bool) {
     var strings = StringPool<>.new();
-    var info = CodegenInfo { strings: strings.ref, declarations: Vec<CodegenDecl>.new(), fields: Vec<TermId>.new(), digest: Digest256.ZERO }
+    var info = CodegenInfo {
+        strings: strings.ref,
+        declarations: Vec<CodegenDecl>.new(),
+        fields: Vec<TermId>.new(),
+        digest: Digest256.ZERO,
+    }
+
     let name = strings.intern("combine").unwrap();
-    let decl = CodegenDecl { name: name, kind: .structure, fields: ExtraSlice.EMPTY, signature: null, value: null }
+    let decl = CodegenDecl {
+        name: name,
+        kind: .structure,
+        fields: ExtraSlice.EMPTY,
+        signature: null,
+        value: null,
+    }
+
     info.declarations.push(decl);
     info.declarations.push(decl);
     var pool = SemanticPool<>.new();
@@ -311,6 +396,7 @@ fn check_c_call(obj: Slice<u8>, indirect: bool) {
     let t64 = TypeId.from_term(pool.ref, TermId.TY_U64).unwrap();
     let mut = RuntimeEnvId.EMPTY;
     let span = ItemRelSpan.direct(1u32, 1u32).unwrap();
+
     var u = emit_data.test_unit(pool.ref);
     let a = u.append(RawIirOp.LIT_U64, 9u64, t64, mut, span);
     let b = u.append(RawIirOp.LIT_U64, 12u64, t64, mut, span);
@@ -318,6 +404,7 @@ fn check_c_call(obj: Slice<u8>, indirect: bool) {
     let terms = [a, b, c];
     let indexes = [0u32, 1u32, 2u32];
     let record = u.encode(terms.as_slice(), indexes.as_slice());
+
     let data = u.append(RawIirOp.ANON_RECORD, record, triple, mut, span);
     let out = if indirect {
         let terms = [t.raw_u32(), 1u32, t.raw_u32(), 2u32];
@@ -333,6 +420,7 @@ fn check_c_call(obj: Slice<u8>, indirect: bool) {
         let call = u.encode(inputs.as_slice(), site.as_slice());
         u.append(RawIirOp.CALL_DIRECT, call, triple, mut, span)
     }
+
     let base = [out];
     let first = [0u32];
     let project = u.encode(base.as_slice(), first.as_slice());
@@ -341,12 +429,14 @@ fn check_c_call(obj: Slice<u8>, indirect: bool) {
     let conv = [6u32];
     let cast = u.encode(values.as_slice(), conv.as_slice());
     u.root = u.append(RawIirOp.UNARY_CONV, cast, u.return_ty, mut, span);
+
     var units = Vec<IirUnit<>>.new();
     units.push(u);
     var cfg = tests.config(0u8, .native_object);
     cfg.info = info.ref;
     let plan = CguPlan.build(units, cfg, pool.ref);
     let backend = LlvmBackend.open().unwrap();
+
     for i in 0u8..2u8 {
         cfg.opt_level = 2u8 * i;
         let caller = backend.compile_cgu(plan.groups[0usize], pool.ref, cfg.ref).unwrap();
@@ -357,9 +447,20 @@ fn check_c_call(obj: Slice<u8>, indirect: bool) {
 test c_register_pair_after_odd_scalar_and_reordered_fields {
     let obj = companion();
     var strings = StringPool<>.new();
-    var info = CodegenInfo { strings: strings.ref, declarations: Vec<CodegenDecl>.new(), fields: Vec<TermId>.new(), digest: Digest256.ZERO }
+    var info = CodegenInfo {
+        strings: strings.ref,
+        declarations: Vec<CodegenDecl>.new(),
+        fields: Vec<TermId>.new(),
+        digest: Digest256.ZERO,
+    }
     let name = strings.intern("combine_pair").unwrap();
-    let decl = CodegenDecl { name: name, kind: .structure, fields: ExtraSlice.EMPTY, signature: null, value: null }
+    let decl = CodegenDecl {
+        name: name,
+        kind: .structure,
+        fields: ExtraSlice.EMPTY,
+        signature: null,
+        value: null,
+    }
     info.declarations.push(decl);
     info.declarations.push(decl);
     var pool = SemanticPool<>.new();
@@ -423,7 +524,12 @@ test homogeneous_half_and_bfloat_unions_share_their_largest_member {
         var world = luna_pool.PoolLayoutWorld<>.new(pool.ref);
         world.register(mut, .shared_storage, fields.as_slice());
         var strings = StringPool<>.new();
-        var info = CodegenInfo { strings: strings.ref, declarations: Vec<CodegenDecl>.new(), fields: Vec<TermId>.new(), digest: Digest256.ZERO }
+        var info = CodegenInfo {
+            strings: strings.ref,
+            declarations: Vec<CodegenDecl>.new(),
+            fields: Vec<TermId>.new(),
+            digest: Digest256.ZERO,
+        }
         info.fields.extend_from_slice(fields.as_slice());
         info
             .declarations
@@ -440,7 +546,14 @@ test homogeneous_half_and_bfloat_unions_share_their_largest_member {
         cfg.info = info.ref;
         cfg.target.arch = .aarch64;
         let plan = tests.plan(pool.ref, cfg);
-        let program = Program { ctx: ctx.ref, ir: ir.ref, cgu: plan.groups[0usize], pool: pool.ref, cfg: cfg.ref, world: world.ref }
+        let program = Program {
+            ctx: ctx.ref,
+            ir: ir.ref,
+            cgu: plan.groups[0usize],
+            pool: pool.ref,
+            cfg: cfg.ref,
+            world: world.ref,
+        }
         let result = program.abi(core, program.kind(core).unwrap(), .c_abi, false).unwrap();
         std.panic.assert_eq(result.wire_ty, LlvmTypeKind.registers { bytes: 4u32, mask: 0u8, lane: lane });
     }

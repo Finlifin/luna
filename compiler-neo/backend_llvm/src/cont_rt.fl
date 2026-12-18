@@ -26,7 +26,12 @@ fn declare(
     .cold: bool = false,
     .noreturn: bool = false,
 ) -> &(m, result) !LlvmErr Function {
-    let f = if result is ty? do { m.declare(name, ty, args, .reuse = true)! } else { m.procedure(name, args, .reuse = true)! }
+    let f = if result is ty? do {
+        m.declare(name, ty, args, .reuse = true)!
+    } else {
+        m.procedure(name, args, .reuse = true)!
+    }
+
     visibility match {
         .hidden => f.symbol(.external_linkage, .visibility = .hidden)!,
         .local => f.symbol(.internal)!,
@@ -35,11 +40,54 @@ fn declare(
     if cold {
         f.attribute(.cold)!;
     }
+
     if noreturn {
         f.attribute(.noreturn)!;
     }
     f.attribute(.nounwind)!;
     f
+}
+
+-- Exported operations are shared with the separately linked runtime probe.
+struct RuntimeApi {
+    cap_start: Function,
+    cont_resume: Function,
+    cont_forward: Function,
+    cont_abort: Function,
+    cont_yield: Function,
+    cont_swap_pool: Function,
+    cont_operation: Function,
+    cont_args: Function,
+    cont_origin_thread_id: Function,
+    cont_crosses_c_frame: Function,
+    c_barrier_push: Function,
+    c_barrier_pop: Function,
+    pthread_self: Function,
+    trap_fn: Function,
+}
+
+fn runtime_api(t: RuntimeTypes, m: *Module) -> &(t, m) !LlvmErr RuntimeApi {
+    RuntimeApi {
+        cap_start: declare(
+            m,
+            "flurry_cap_start",
+            t.ptr,
+            [t.ptr, t.ptr, t.ptr, t.ptr, t.i64, t.i64].as_slice(),
+        )!,
+        cont_resume: declare(m, "flurry_cont_resume", t.ptr, [t.ptr, t.ptr, t.ptr, t.ptr].as_slice())!,
+        cont_forward: declare(m, "flurry_cont_forward", null, [t.ptr, t.ptr].as_slice())!,
+        cont_abort: declare(m, "flurry_cont_abort", null, [t.ptr, t.ptr].as_slice(), .cold = true)!,
+        cont_yield: declare(m, "flurry_cont_yield", null, [t.ptr, t.ptr, t.ptr, t.i64, t.i64].as_slice())!,
+        cont_swap_pool: declare(m, "flurry_cont_swap_pool", t.ptr, [t.ptr, t.ptr].as_slice())!,
+        cont_operation: declare(m, "flurry_cont_operation", t.i64, [t.ptr].as_slice())!,
+        cont_args: declare(m, "flurry_cont_args", t.ptr, [t.ptr].as_slice())!,
+        cont_origin_thread_id: declare(m, "flurry_cont_origin_thread_id", t.i64, [t.ptr].as_slice())!,
+        cont_crosses_c_frame: declare(m, "flurry_cont_crosses_c_frame", t.i1, [t.ptr].as_slice())!,
+        c_barrier_push: declare(m, "flurry_c_barrier_push", null, [t.ptr, t.ptr].as_slice())!,
+        c_barrier_pop: declare(m, "flurry_c_barrier_pop", null, [t.ptr, t.ptr].as_slice())!,
+        pthread_self: declare(m, "pthread_self", t.i64, Slice<Ty>.empty())!,
+        trap_fn: declare(m, "llvm.trap", null, Slice<Ty>.empty(), .cold = true, .noreturn = true)!,
+    }
 }
 
 fn runtime(ctx: *Context, m: *Module, target: TargetSpec) -> !LlvmErr void {
@@ -51,87 +99,127 @@ fn runtime(ctx: *Context, m: *Module, target: TargetSpec) -> !LlvmErr void {
     return error LlvmErr.Unsupported while not amd and target.arch != .aarch64;
     m.set_inline_asm(if amd { rt_switch.switch_amd64() } else { rt_switch.switch_aarch64() });
     let drop_cc = if amd { llvm_kit.CallingConvention.cold } else { llvm_kit.CallingConvention.c }
+
     let t = RuntimeTypes.new(ctx)!;
-    let fn_ctx_switch = declare(m, "flurry_ctx_switch", null, [t.ptr, t.ptr].as_slice(), .visibility = .hidden)!;
-    let fn_ctx_seed = declare(m, "flurry_ctx_seed", null, [t.ptr, t.ptr, t.ptr].as_slice(), .visibility = .hidden)!;
+    let api = runtime_api(t, m)!;
+    let fn_ctx_switch =
+        declare(m, "flurry_ctx_switch", null, [t.ptr, t.ptr].as_slice(), .visibility = .hidden)!;
+    let fn_ctx_seed =
+        declare(m, "flurry_ctx_seed", null, [t.ptr, t.ptr, t.ptr].as_slice(), .visibility = .hidden)!;
 
-    let fn_pthread_self = declare(m, "pthread_self", t.i64, Slice<Ty>.empty())!;
-    let fn_getpagesize = declare(m, "getpagesize", t.i32, Slice<Ty>.empty())!;
-    let fn_mmap = declare(m, "mmap", t.ptr, [t.ptr, t.i64, t.i32, t.i32, t.i32, t.i64].as_slice())!;
-    let fn_mprotect = declare(m, "mprotect", t.i32, [t.ptr, t.i64, t.i32].as_slice())!;
-    let fn_munmap = declare(m, "munmap", t.i32, [t.ptr, t.i64].as_slice())!;
-
-    let trap_fn = declare(m, "llvm.trap", null, Slice<Ty>.empty(), .cold = true, .noreturn = true)!;
     let copy_bytes = declare(m, "llvm.memcpy.p0.p0.i64", null, [t.ptr, t.ptr, t.i64, t.i1].as_slice())!;
     let fill_bytes = declare(m, "llvm.memset.p0.i64", null, [t.ptr, t.i8, t.i64, t.i1].as_slice())!;
 
-    let fn_cont_swap_pool = declare(m, "flurry_cont_swap_pool", t.ptr, [t.ptr, t.ptr].as_slice())!;
-    let fn_stack_acquire = declare(m, "flurry_stack_acquire", t.ptr, [t.ptr, t.i64, t.ptr, t.ptr].as_slice())!;
-    let fn_stack_release = declare(m, "flurry_stack_release", null, [t.ptr, t.ptr, t.i64, t.ptr].as_slice())!;
-    let fn_c_barrier_push = declare(m, "flurry_c_barrier_push", null, [t.ptr, t.ptr].as_slice())!;
-    let fn_c_barrier_pop = declare(m, "flurry_c_barrier_pop", null, [t.ptr, t.ptr].as_slice())!;
-    let fn_osdc_unwind = declare(m, "flurry_osdc_unwind", null, [t.ptr, t.ptr, t.ptr].as_slice(), .cold = true)!;
+    let fn_osdc_unwind =
+        declare(m, "flurry_osdc_unwind", null, [t.ptr, t.ptr, t.ptr].as_slice(), .cold = true)!;
 
     let fn_retire = declare(m, "retire", null, [t.ptr].as_slice(), .visibility = .local)!;
-    let fn_cont_entry = declare(m, "flurry_cont_entry", null, [t.ptr].as_slice(), .visibility = .local, .noreturn = true)!;
-    let fn_cont_yield = declare(m, "flurry_cont_yield", null, [t.ptr, t.ptr, t.ptr, t.i64, t.i64].as_slice())!;
-    let fn_cont_args = declare(m, "flurry_cont_args", t.ptr, [t.ptr].as_slice())!;
-    let fn_cont_operation = declare(m, "flurry_cont_operation", t.i64, [t.ptr].as_slice())!;
-    let fn_cont_origin_thread_id = declare(m, "flurry_cont_origin_thread_id", t.i64, [t.ptr].as_slice())!;
-    let fn_cont_crosses_c_frame = declare(m, "flurry_cont_crosses_c_frame", t.i1, [t.ptr].as_slice())!;
+    let fn_cont_entry =
+        declare(m, "flurry_cont_entry", null, [t.ptr].as_slice(), .visibility = .local, .noreturn = true)!;
 
     let fn_check_owner = declare(m, "check_owner", null, [t.ptr].as_slice(), .visibility = .local)!;
     let fn_claim = declare(m, "claim", null, [t.ptr].as_slice(), .visibility = .local)!;
-    let fn_cancel = declare(m, "cancel", null, [t.ptr, t.ptr].as_slice(), .visibility = .local, .cold = true)!;
-    let fn_cont_abort = declare(m, "flurry_cont_abort", null, [t.ptr, t.ptr].as_slice(), .cold = true)!;
-    let fn_abort_enter = declare(m, "flurry_abort_enter", null, [t.ptr, t.ptr].as_slice(), .cold = true, .noreturn = true)!;
+    let fn_cancel =
+        declare(m, "cancel", null, [t.ptr, t.ptr].as_slice(), .visibility = .local, .cold = true)!;
+    let fn_abort_enter =
+        declare(m, "flurry_abort_enter", null, [t.ptr, t.ptr].as_slice(), .cold = true, .noreturn = true)!;
 
     let fn_drive = declare(m, "drive", t.ptr, [t.ptr, t.ptr, t.ptr].as_slice(), .visibility = .local)!;
-    let fn_cont_forward = declare(m, "flurry_cont_forward", null, [t.ptr, t.ptr].as_slice())!;
     let fn_cont_prepare = declare(m, "flurry_cont_prepare", null, [t.ptr, t.ptr, t.i64].as_slice())!;
     let fn_cont_continue = declare(m, "flurry_cont_continue", t.ptr, [t.ptr, t.ptr, t.ptr].as_slice())!;
-    let fn_cont_resume = declare(m, "flurry_cont_resume", t.ptr, [t.ptr, t.ptr, t.ptr, t.ptr].as_slice())!;
-    let fn_cap_start = declare(m, "flurry_cap_start", t.ptr, [t.ptr, t.ptr, t.ptr, t.ptr, t.i64, t.i64].as_slice())!;
 
-    let g_slots = m.global_variable(fn_stack_acquire.zero(ctx.array(t.ptr, rt_stack.CACHE_SLOTS)!)!)!;
-    g_slots.alignment(64u32)!;
+    let (fn_stack_acquire, fn_stack_release) = stacks(ctx, m, t, api.cont_swap_pool)!;
     let g_switch_frame_bytes =
-        m.global_constant(fn_cap_start.constant_of(t.i64, if amd { rt_switch.AMD64_BYTES } else { rt_switch.AARCH64_BYTES })!)!;
+        m
+            .global_constant(
+                api
+                    .cap_start
+                    .constant_of(t.i64, if amd { rt_switch.AMD64_BYTES } else { rt_switch.AARCH64_BYTES })!,
+            )!;
 
-    rt_stack.build_flurry_cont_swap_pool(t, fn_cont_swap_pool)!;
-    rt_stack.build_flurry_stack_acquire(t, fn_stack_acquire, fn_getpagesize, g_slots, fn_mmap, fn_mprotect, fn_munmap)!;
-    rt_stack.build_flurry_stack_release(t, fn_stack_release, g_slots, fn_getpagesize, fn_munmap)!;
-    rt_unwind.build_flurry_c_barrier_push(t, fn_c_barrier_push)!;
-    rt_unwind.build_flurry_c_barrier_pop(t, fn_c_barrier_pop, trap_fn)!;
-    rt_unwind.build_flurry_osdc_unwind(t, fn_osdc_unwind, drop_cc, trap_fn)!;
+    rt_unwind.build_flurry_c_barrier_push(t, api.c_barrier_push)!;
+    rt_unwind.build_flurry_c_barrier_pop(t, api.c_barrier_pop, api.trap_fn)!;
+    rt_unwind.build_flurry_osdc_unwind(t, fn_osdc_unwind, drop_cc, api.trap_fn)!;
     rt_yield.build_retire(t, fn_retire, fn_stack_release)!;
     rt_yield.build_flurry_cont_entry(t, fn_cont_entry, fn_ctx_switch)!;
-    rt_yield.build_flurry_cont_yield(t, fn_cont_yield, trap_fn, fn_ctx_switch)!;
-    rt_yield.build_flurry_cont_args(t, fn_cont_args)!;
-    rt_yield.build_flurry_cont_operation(t, fn_cont_operation)!;
-    rt_yield.build_flurry_cont_origin_thread_id(t, fn_cont_origin_thread_id)!;
-    rt_yield.build_flurry_cont_crosses_c_frame(t, fn_cont_crosses_c_frame)!;
-    rt_cancel.build_check_owner(t, fn_check_owner, fn_cont_origin_thread_id, fn_pthread_self, trap_fn)!;
-    rt_cancel.build_claim(t, fn_claim, fn_check_owner, trap_fn)!;
+    rt_yield.build_flurry_cont_yield(t, api.cont_yield, api.trap_fn, fn_ctx_switch)!;
+    rt_yield.build_flurry_cont_args(t, api.cont_args)!;
+    rt_yield.build_flurry_cont_operation(t, api.cont_operation)!;
+    rt_yield.build_flurry_cont_origin_thread_id(t, api.cont_origin_thread_id)!;
+    rt_yield.build_flurry_cont_crosses_c_frame(t, api.cont_crosses_c_frame)!;
+    rt_cancel
+        .build_check_owner(t, fn_check_owner, api.cont_origin_thread_id, api.pthread_self, api.trap_fn)!;
+    rt_cancel.build_claim(t, fn_claim, fn_check_owner, api.trap_fn)!;
     rt_cancel.build_cancel(t, fn_cancel, fn_cancel, fn_osdc_unwind, fn_retire)!;
-    rt_cancel.build_flurry_cont_abort(t, fn_cont_abort, fn_claim, fn_cancel)!;
-    rt_cancel.build_flurry_abort_enter(t, fn_abort_enter, fn_ctx_switch, fn_osdc_unwind, trap_fn)!;
-    rt_resume.build_drive(t, fn_drive, fn_ctx_switch, copy_bytes, fn_retire, fn_cancel, fn_abort_enter, trap_fn)!;
-    rt_resume.build_flurry_cont_forward(t, fn_cont_forward, trap_fn, fn_claim, fn_cont_args, fn_cont_operation, fn_cont_yield)!;
-    rt_resume.build_flurry_cont_prepare(t, fn_cont_prepare, fn_claim, trap_fn, copy_bytes)!;
-    rt_resume.build_flurry_cont_continue(t, fn_cont_continue, fn_check_owner, trap_fn, fn_drive)!;
-    rt_resume.build_flurry_cont_resume(t, fn_cont_resume, fn_cont_prepare, fn_cont_continue)!;
+    rt_cancel.build_flurry_cont_abort(t, api.cont_abort, fn_claim, fn_cancel)!;
+    rt_cancel.build_flurry_abort_enter(t, fn_abort_enter, fn_ctx_switch, fn_osdc_unwind, api.trap_fn)!;
+    rt_resume
+        .build_drive(
+            t,
+            fn_drive,
+            fn_ctx_switch,
+            copy_bytes,
+            fn_retire,
+            fn_cancel,
+            fn_abort_enter,
+            api.trap_fn,
+        )!;
+    rt_resume
+        .build_flurry_cont_forward(
+            t,
+            api.cont_forward,
+            api.trap_fn,
+            fn_claim,
+            api.cont_args,
+            api.cont_operation,
+            api.cont_yield,
+        )!;
+    rt_resume.build_flurry_cont_prepare(t, fn_cont_prepare, fn_claim, api.trap_fn, copy_bytes)!;
+    rt_resume.build_flurry_cont_continue(t, fn_cont_continue, fn_check_owner, api.trap_fn, fn_drive)!;
+    rt_resume.build_flurry_cont_resume(t, api.cont_resume, fn_cont_prepare, fn_cont_continue)!;
     rt_start
         .build_flurry_cap_start(
             t,
-            fn_cap_start,
+            api.cap_start,
             fn_stack_acquire,
             g_switch_frame_bytes,
             fn_stack_release,
             fill_bytes,
             fn_ctx_seed,
             fn_cont_entry,
-            fn_pthread_self,
+            api.pthread_self,
             fn_drive,
         )!;
+}
+
+fn stacks(
+    ctx: *Context,
+    m: *Module,
+    t: RuntimeTypes,
+    swap: Function,
+) -> &(ctx, m, t) !LlvmErr Tuple<Function, Function> {
+    let fn_getpagesize = declare(m, "getpagesize", t.i32, Slice<Ty>.empty())!;
+    let fn_mmap = declare(m, "mmap", t.ptr, [t.ptr, t.i64, t.i32, t.i32, t.i32, t.i64].as_slice())!;
+    let fn_mprotect = declare(m, "mprotect", t.i32, [t.ptr, t.i64, t.i32].as_slice())!;
+    let fn_munmap = declare(m, "munmap", t.i32, [t.ptr, t.i64].as_slice())!;
+
+    let fn_stack_acquire =
+        declare(m, "flurry_stack_acquire", t.ptr, [t.ptr, t.i64, t.ptr, t.ptr].as_slice())!;
+    let fn_stack_release =
+        declare(m, "flurry_stack_release", null, [t.ptr, t.ptr, t.i64, t.ptr].as_slice())!;
+    let g_slots = m.global_variable(fn_stack_acquire.zero(ctx.array(t.ptr, rt_stack.CACHE_SLOTS)!)!)!;
+    g_slots.alignment(64u32)!;
+    rt_stack.build_flurry_cont_swap_pool(t, swap)!;
+    rt_stack
+        .build_flurry_stack_acquire(
+            t,
+            fn_stack_acquire,
+            fn_getpagesize,
+            g_slots,
+            fn_mmap,
+            fn_mprotect,
+            fn_munmap,
+        )!;
+    rt_stack.build_flurry_stack_release(t, fn_stack_release, g_slots, fn_getpagesize, fn_munmap)!;
+    (fn_stack_acquire, fn_stack_release)
 }

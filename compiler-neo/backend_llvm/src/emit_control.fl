@@ -34,12 +34,40 @@ impl:control Writer {
         self.ir.load_slot(slot)
     }
 
-    fn decision_tree(*self, s: Switch, source: Operand, ty: luna_pool.TermId, slot: SlotRef, end: BlockRef, fail: ?BlockRef) -> !LlvmBackendErr void {
+    fn literal_test(
+        *self,
+        pat: luna_body_ir.PatId,
+        input: Operand,
+        core: luna_pool.TermId,
+        literal: u64,
+    ) -> !LlvmBackendErr Operand {
         let unit = self.frame.unit.*;
-        let base = self.ir.flow.next();
+        let kind = unit.pattern_op(pat).ok_or(LlvmBackendErr.VerificationFailed)!;
+
+        -- The low word identifies the literal family, the high word carries its payload.
+        let value = when {
+            kind
+                == luna_body_ir
+                    .RawPatOp
+                    .LIT_INLINE => self.ir.number(kind_of(input), literal'bitvec[32..64].as(u64)),
+            kind == luna_body_ir.RawPatOp.LIT_TERM => {
+                let t =
+                    luna_pool.TermId.from_raw(literal.as(u32)).ok_or(LlvmBackendErr.VerificationFailed)!;
+                self.frozen(t, core, 0u32)!
+            },
+            else => return error LlvmBackendErr.VerificationFailed,
+        }
+        self.compare_values(input, value, luna_body_ir.RawOp.INT_EQ.raw.as(u32), false, core)
+    }
+
+    fn decision_slots(*self, s: Switch) -> !LlvmBackendErr Vec<Subject> {
+        let unit = self.frame.unit.*;
         var subjects = Vec<Subject>.new();
         for i in 0u32..s.root + 1u32 {
-            let d = unit.decision(s, DecisionIdx.new(i.as(usize)).unwrap()).ok_or(LlvmBackendErr.VerificationFailed)!;
+            let d =
+                unit
+                    .decision(s, DecisionIdx.new(i.as(usize)).unwrap())
+                    .ok_or(LlvmBackendErr.VerificationFailed)!;
             if d.action is .new_subject { value, next: _ } do {
                 if subject_slot(subjects.as_slice(), value).is_none() {
                     let tmp = self.ir.alloc_slot(self.frame.kind(value)!);
@@ -48,6 +76,22 @@ impl:control Writer {
             }
             let _ = self.fresh();
         }
+        subjects
+    }
+
+    fn decision_tree(
+        *self,
+        s: Switch,
+        source: Operand,
+        ty: luna_pool.TermId,
+        slot: SlotRef,
+        end: BlockRef,
+        fail: ?BlockRef,
+    ) -> !LlvmBackendErr void {
+        let unit = self.frame.unit.*;
+        let base = self.ir.flow.next();
+        let subjects = self.decision_slots(s)!;
+
         self.jump(base.offset(s.root.as(usize)));
         for i in 0usize..(s.root.as(usize) + 1usize) {
             let d = unit.decision(s, DecisionIdx.new(i).unwrap()).ok_or(LlvmBackendErr.VerificationFailed)!;
@@ -67,24 +111,19 @@ impl:control Writer {
                     }
                     self.jump(end);
                 },
-                .guard { condition, yes, no } => self.branch(self.visit(condition)!, base.offset(yes.index()), base.offset(no.index())),
+                .guard {
+                    condition,
+                    yes,
+                    no,
+                } => self.branch(self.visit(condition)!, base.offset(yes.index()), base.offset(no.index())),
                 .test_literal { literal, yes, no } => {
                     let pat = d.pattern.ok_or(LlvmBackendErr.VerificationFailed)!;
-                    let pattern_kind = unit.pattern_op(pat).ok_or(LlvmBackendErr.VerificationFailed)!;
-                    let value = when {
-                        -- The low word identifies the literal family, the high word is its payload.
-                        pattern_kind == luna_body_ir.RawPatOp.LIT_INLINE => self.ir.number(kind_of(input), literal'bitvec[32..64].as(u64)),
-                        pattern_kind == luna_body_ir.RawPatOp.LIT_TERM => {
-                            let t = luna_pool.TermId.from_raw(literal.as(u32)).ok_or(LlvmBackendErr.VerificationFailed)!;
-                            self.frozen(t, core, 0u32)!
-                        },
-                        else => return error LlvmBackendErr.VerificationFailed,
-                    }
-                    let cond = self.compare_values(input, value, luna_body_ir.RawOp.INT_EQ.raw.as(u32), false, core)!;
+                    let cond = self.literal_test(pat, input, core, literal)!;
                     self.branch(cond, base.offset(yes.index()), base.offset(no.index()));
                 },
                 .new_subject { value, next } => {
-                    let destination = subject_slot(subjects.as_slice(), value).ok_or(LlvmBackendErr.VerificationFailed)!;
+                    let destination =
+                        subject_slot(subjects.as_slice(), value).ok_or(LlvmBackendErr.VerificationFailed)!;
                     let v = self.visit(value)!;
                     self.ir.store_slot(destination, v);
                     self.jump(base.offset(next.index()));
@@ -104,12 +143,19 @@ impl:control Writer {
                     var blocks = Vec<BlockRef>.new();
                     for j in 0usize..targets.len_usize() / 2usize {
                         let edge = unit.tag_target(targets, j).ok_or(LlvmBackendErr.VerificationFailed)!;
-                        let label = if domain == 0u32 and self.frame.module.*.pool.*.tag_of(core) == luna_pool.RawTermTag.ERROR_QUALIFIED {
+                        let label = if
+                            domain == 0u32
+                                and self.frame.module.*.pool.*.tag_of(core)
+                                    == luna_pool.RawTermTag.ERROR_QUALIFIED
+                        {
                             self.pattern_error_tag(core, edge.tag)!
                         } else {
                             edge.tag
                         }
-                        cases.push(self.ir.f.*.constant_of(self.ir.ty(kind_of(tag)), label.as(u64)).unwrap());
+                        cases
+                            .push(
+                                self.ir.f.*.constant_of(self.ir.ty(kind_of(tag)), label.as(u64)).unwrap(),
+                            );
                         blocks.push(base.offset(edge.target.index()));
                     }
                     self.emit_switch_table(tag, miss, cases.as_slice(), blocks.as_slice())!;

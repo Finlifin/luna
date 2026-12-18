@@ -34,7 +34,11 @@ fn build_drive(
     let v_state = t.cont_frame(b_entry.ref, v_k)!.state()!;
     let v_s = b_entry.load_with(v_state, llvm_kit.Access { alignment: 4u32, order: .acquire })!;
     let cases =
-        [f.constant_of(t.i32, runtime_abi.SUSPENDED)!, f.constant_of(t.i32, runtime_abi.COMPLETED)!, f.constant_of(t.i32, runtime_abi.ABORTED)!];
+        [
+            f.constant_of(t.i32, runtime_abi.SUSPENDED)!,
+            f.constant_of(t.i32, runtime_abi.COMPLETED)!,
+            f.constant_of(t.i32, runtime_abi.ABORTED)!,
+        ];
     let targets = [bb_pending, bb_done, bb_abort];
     b_entry.switch(v_s, bb_trap, cases.as_slice(), targets.as_slice())!;
 
@@ -122,11 +126,22 @@ fn build_flurry_cont_forward(
     b_handoff.call_void(fn_cont_yield, cont_yield_args.as_slice())!;
     b_handoff.store(v_child, f.zero(t.ptr)!)!;
     let v_state = t.cont_frame(b_handoff.ref, v_k)!.state()!;
-    b_handoff.store_with(v_state, f.constant_of(t.i32, runtime_abi.PREPARED)!, llvm_kit.Access { alignment: 4u32, order: .release })!;
+    b_handoff
+        .store_with(
+            v_state,
+            f.constant_of(t.i32, runtime_abi.PREPARED)!,
+            llvm_kit.Access { alignment: 4u32, order: .release },
+        )!;
     b_handoff.ret_void()!;
 }
 
-fn build_flurry_cont_prepare(t: RuntimeTypes, f: Function, fn_claim: Function, trap_fn: Function, copy_bytes: Function) -> !LlvmErr void {
+fn build_flurry_cont_prepare(
+    t: RuntimeTypes,
+    f: Function,
+    fn_claim: Function,
+    trap_fn: Function,
+    copy_bytes: Function,
+) -> !LlvmErr void {
     let v_k = f.parameter(0u32)!;
     let v_value = f.parameter(1u32)!;
     let v_size = f.parameter(2u32)!;
@@ -153,11 +168,22 @@ fn build_flurry_cont_prepare(t: RuntimeTypes, f: Function, fn_claim: Function, t
     let next_copy_bytes_args = [v_y, v_value, v_n, f.boolean(false)];
     b_send.call_void(copy_bytes, next_copy_bytes_args.as_slice())!;
     let v_state = t.cont_frame(b_send.ref, v_k)!.state()!;
-    b_send.store_with(v_state, f.constant_of(t.i32, runtime_abi.PREPARED)!, llvm_kit.Access { alignment: 4u32, order: .release })!;
+    b_send
+        .store_with(
+            v_state,
+            f.constant_of(t.i32, runtime_abi.PREPARED)!,
+            llvm_kit.Access { alignment: 4u32, order: .release },
+        )!;
     b_send.ret_void()!;
 }
 
-fn build_flurry_cont_continue(t: RuntimeTypes, f: Function, fn_check_owner: Function, trap_fn: Function, fn_drive: Function) -> !LlvmErr void {
+fn build_flurry_cont_continue(
+    t: RuntimeTypes,
+    f: Function,
+    fn_check_owner: Function,
+    trap_fn: Function,
+    fn_drive: Function,
+) -> !LlvmErr void {
     let v_k = f.parameter(0u32)!;
     let v_out = f.parameter(1u32)!;
     let v_ctx = f.parameter(2u32)!;
@@ -171,7 +197,14 @@ fn build_flurry_cont_continue(t: RuntimeTypes, f: Function, fn_check_owner: Func
     b_entry.call_void(fn_check_owner, check_owner_args.as_slice())!;
     let v_state = t.cont_frame(b_entry.ref, v_k)!.state()!;
     let v_pair =
-        b_entry.cmpxchg(v_state, f.constant_of(t.i32, runtime_abi.PREPARED)!, f.constant_of(t.i32, runtime_abi.RUNNING)!, .acq_rel, .acquire)!;
+        b_entry
+            .cmpxchg(
+                v_state,
+                f.constant_of(t.i32, runtime_abi.PREPARED)!,
+                f.constant_of(t.i32, runtime_abi.RUNNING)!,
+                .acq_rel,
+                .acquire,
+            )!;
     let v_won = b_entry.extract(v_pair, 1u32)!;
     b_entry.cond_branch(v_won, bb_run, bb_trap)!;
 
@@ -185,7 +218,12 @@ fn build_flurry_cont_continue(t: RuntimeTypes, f: Function, fn_check_owner: Func
     b_run.ret(v_next)!;
 }
 
-fn build_flurry_cont_resume(t: RuntimeTypes, f: Function, fn_cont_prepare: Function, fn_cont_continue: Function) -> !LlvmErr void {
+fn build_flurry_cont_resume(
+    t: RuntimeTypes,
+    f: Function,
+    fn_cont_prepare: Function,
+    fn_cont_continue: Function,
+) -> !LlvmErr void {
     let v_k = f.parameter(0u32)!;
     let v_value = f.parameter(1u32)!;
     let v_out = f.parameter(2u32)!;
@@ -205,7 +243,11 @@ fn build_flurry_cont_resume(t: RuntimeTypes, f: Function, fn_cont_prepare: Funct
 
 -- The assembly switch saves SP at the front of the frame. abort_enter
 -- publishes the payload inside this frame's execution context instead.
-fn abort_payload(t: RuntimeTypes, b: *llvm_kit.Builder, frame: llvm_kit.Value) -> &(b, frame) !LlvmErr llvm_kit.Value {
+fn abort_payload(
+    t: RuntimeTypes,
+    b: *llvm_kit.Builder,
+    frame: llvm_kit.Value,
+) -> &(b, frame) !LlvmErr llvm_kit.Value {
     let inner = t.cont_frame(b, frame)!.inner()!.address();
     b.load(t.exec_ctx(b, inner)!.abort_payload()!)
 }

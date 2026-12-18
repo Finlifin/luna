@@ -142,16 +142,52 @@ impl Writer {
     }
 }
 
-fn function(
-    unit: *IirUnit<>,
-    module: *Program,
-    .debug: ?*llvm_kit.DebugInfo = null,
-) -> !LlvmBackendErr void {
-    let name = module.symbol(unit.physical_key.*);
+struct ParameterLayout {
+    params: Vec<LlvmTypeKind> = Vec<LlvmTypeKind>.new(),
+    plans: Vec<backend.CAbiParamPlan> = Vec<backend.CAbiParamPlan>.new(),
+    slots: Vec<usize> = Vec<usize>.new(),
+    types: Vec<LlvmTypeKind> = Vec<LlvmTypeKind>.new(),
+    needs_ctx: bool = false,
+    byval: bool = false,
+}
+
+fn parameters(unit: *IirUnit<>, module: *Program, indirect: bool) -> !LlvmBackendErr ParameterLayout {
+    var layout = ParameterLayout {}
     let link = unit.link_attrs.*;
-    let target = abi.target_abi(module.cfg.*.target.*, link.call_conv);
-    let cc = module.call_cc(link.call_conv);
-    let root = unit.root.*.ok_or(LlvmBackendErr.VerificationFailed)!;
+    if indirect {
+        layout.params.push(.pointer);
+    }
+
+    for i in 0usize..unit.params.len() {
+        let p = unit.params.get(i).unwrap();
+        let k = module.kind(p.ty.term())!;
+        continue while k == .unit_type;
+        let plan = module.abi(p.ty.term(), k, link.call_conv, false)!;
+        layout.byval = layout.byval or plan.class == .indirect_byval;
+        layout.plans.push(plan);
+        layout.params.push(plan.wire_ty);
+        layout.slots.push(if p.local is loc? do { loc.index() } else { i });
+        layout.types.push(k);
+    }
+
+    for i in 0usize..unit.env_params.len() {
+        let p = unit.env_params.get(i).unwrap();
+        let k = module.kind(p.ty)!;
+        continue while k == .unit_type;
+        layout.plans.push(abi.direct(k));
+        layout.params.push(k);
+        layout.slots.push(p.local.index());
+        layout.types.push(k);
+    }
+
+    layout.needs_ctx = unit.effect_row.*.term() != TermId.VAL_EMPTY_EFFECT_ROW;
+    if layout.needs_ctx {
+        layout.params.push(.pointer);
+    }
+    layout
+}
+
+fn result_core(unit: *IirUnit<>, module: *Program) -> !LlvmBackendErr TermId {
     var result_type = unit.return_ty.*.term();
     let errors = unit.error_row.*.term();
     if errors != TermId.VAL_EMPTY_ERROR_ROW {
@@ -161,57 +197,87 @@ fn function(
         }
         result_type = module.pool.*.error_result(result_type, labels.as_slice());
     }
+    result_type
+}
+
+fn function(
+    unit: *IirUnit<>,
+    module: *Program,
+    .debug: ?*llvm_kit.DebugInfo = null,
+) -> !LlvmBackendErr void {
+    let name = module.symbol(unit.physical_key.*);
+
+    let link = unit.link_attrs.*;
+    let target = abi.target_abi(module.cfg.*.target.*, link.call_conv);
+    let cc = module.call_cc(link.call_conv);
+    let root = unit.root.*.ok_or(LlvmBackendErr.VerificationFailed)!;
+    let result_type = result_core(unit, module)!;
     let ret = module.kind(result_type)!;
     let result_plan = module.abi(result_type, ret, link.call_conv, true)!;
     let indirect = result_plan.class == .indirect_sret;
+
     let wire = if indirect { LlvmTypeKind.unit_type } else { result_plan.wire_ty }
-    var plans = Vec<backend.CAbiParamPlan>.new();
-    var params = Vec<LlvmTypeKind>.new();
-    var slots = Vec<usize>.new();
-    var types = Vec<LlvmTypeKind>.new();
-    var byval = false;
-    if indirect {
-        params.push(.pointer);
-    }
-    for i in 0usize..unit.params.len() {
-        let p = unit.params.get(i).unwrap();
-        let k = module.kind(p.ty.term())!;
-        continue while k == .unit_type;
-        let plan = module.abi(p.ty.term(), k, link.call_conv, false)!;
-        byval = byval or plan.class == .indirect_byval;
-        plans.push(plan);
-        params.push(plan.wire_ty);
-        slots.push(if p.local is loc? do { loc.index() } else { i });
-        types.push(k);
-    }
-    for i in 0usize..unit.env_params.len() {
-        let p = unit.env_params.get(i).unwrap();
-        let k = module.kind(p.ty)!;
-        continue while k == .unit_type;
-        plans.push(abi.direct(k));
-        params.push(k);
-        slots.push(p.local.index());
-        types.push(k);
-    }
-    let needs_ctx = unit.effect_row.*.term() != TermId.VAL_EMPTY_EFFECT_ROW;
-    if needs_ctx {
-        params.push(.pointer);
-    }
-    let f = module.declare(name.as_str(), wire, params.as_slice(), cc, .variadic = link.is_variadic)!;
+    let layout = parameters(unit, module, indirect)!;
+
+    let f =
+        module.declare(name.as_str(), wire, layout.params.as_slice(), cc, .variadic = link.is_variadic)!;
     var w = Writer.new(unit, module, f);
     w.frame.returns = ret;
     w.frame.result_wire = wire;
-    if errors != TermId.VAL_EMPTY_ERROR_ROW {
+
+    if unit.error_row.*.term() != TermId.VAL_EMPTY_ERROR_ROW {
         w.frame.error_return = result_type;
     }
     if indirect {
         w.frame.result_address = addr_of(w.ir.param(.pointer, 0u32));
         abi.parameter(module.ctx.*, result_plan, target, 0u32, f, null)!;
     }
-    if needs_ctx {
-        w.rt.active = addr_of(w.ir.param(.pointer, params.len().as(u32) - 1u32));
+
+    if layout.needs_ctx {
+        w.rt.active = addr_of(w.ir.param(.pointer, layout.params.len().as(u32) - 1u32));
     }
+
+    pointer_attributes(unit, module, f, indirect)!;
+    function_attributes(unit, module, f, layout.needs_ctx, indirect, layout.byval);
+    if debug is session? do {
+        w.begin_debug(session, name.as_str())!;
+    }
+
+    w.allocate_locals(.debug = debug)!;
+    w.prepare_drops()!;
+    for i in 0usize..layout.plans.len() {
+        let plan = layout.plans.get(i).unwrap();
+        let index = i.as(u32) + indirect.select(1u32, 0u32);
+        abi.parameter(module.ctx.*, plan, target, index, f, null)!;
+        let arg = w.ir.param(plan.wire_ty, index);
+        let ty = layout.types.get(i).unwrap();
+        let value = if plan.class == .indirect_byval {
+            w.ir.load(ty, addr_of(arg))
+        } else {
+            w.ir.transfer(arg, ty)
+        }
+        w.ir.store_slot(w.frame.slot(layout.slots.get(i).unwrap())!, value);
+    }
+
+    let result = w.visit(root)!;
+    if not w.ir.terminated {
+        w.consume_local(root);
+        w.finish(result);
+    }
+    return while module.cfg.*.entry.* != unit.key.decl.*;
+    return error LlvmBackendErr.UnsupportedIirOp while not layout.params.is_empty()
+        and (not indirect or layout.params.len() != 1usize);
+    entry_wrapper(unit, module, name.as_str(), result_type, ret)
+}
+
+fn pointer_attributes(
+    unit: *IirUnit<>,
+    module: *Program,
+    f: llvm_kit.Function,
+    indirect: bool,
+) -> !LlvmBackendErr void {
     var at = indirect.select(1u32, 0u32);
+
     for i in 0usize..unit.params.len() {
         let p = unit.params.get(i).unwrap();
         let k = module.kind(p.ty.term())!;
@@ -236,12 +302,25 @@ fn function(
         }
         at += 1u32;
     }
+}
+
+fn function_attributes(
+    unit: *IirUnit<>,
+    module: *Program,
+    f: llvm_kit.Function,
+    needs_ctx: bool,
+    indirect: bool,
+    byval: bool,
+) {
+    let link = unit.link_attrs.*;
+
     if link.is_weak {
         f.symbol(.weak).unwrap();
     }
     if link.is_cold {
         f.attribute(.cold).unwrap();
     }
+
     let attrs = unit.behavior.*;
     if module.cfg.*.opt_size.* != 0u8 {
         f.attribute(.optsize).unwrap();
@@ -249,6 +328,7 @@ fn function(
     if module.cfg.*.opt_size.* == 2u8 {
         f.attribute(.minsize).unwrap();
     }
+
     if attrs.no_trap_or_unwind {
         f.attribute(.nounwind).unwrap();
     }
@@ -270,50 +350,35 @@ fn function(
             }
         }
     }
-    if debug is session? do {
-        w.begin_debug(session, name.as_str())!;
-    }
-    w.allocate_locals(.debug = debug)!;
-    w.prepare_drops()!;
-    for i in 0usize..plans.len() {
-        let plan = plans.get(i).unwrap();
-        let index = i.as(u32) + indirect.select(1u32, 0u32);
-        abi.parameter(module.ctx.*, plan, target, index, f, null)!;
-        let arg = w.ir.param(plan.wire_ty, index);
-        let ty = types.get(i).unwrap();
-        let value = if plan.class == .indirect_byval {
-            w.ir.load(ty, addr_of(arg))
-        } else {
-            w.ir.transfer(arg, ty)
-        }
-        w.ir.store_slot(w.frame.slot(slots.get(i).unwrap())!, value);
-    }
-    let result = w.visit(root)!;
-    if not w.ir.terminated {
-        w.consume_local(root);
-        w.finish(result);
-    }
-    return while module.cfg.*.entry.* != unit.key.decl.*;
-    return error LlvmBackendErr.UnsupportedIirOp while not params.is_empty()
-        and (not indirect or params.len() != 1usize);
+}
+
+fn entry_wrapper(
+    unit: *IirUnit<>,
+    module: *Program,
+    name: str,
+    result_type: TermId,
+    ret: LlvmTypeKind,
+) -> !LlvmBackendErr void {
     let status_ty = LlvmTypeKind.integer(32u32);
+
     let entry = module.declare("main", status_ty, Slice<LlvmTypeKind>.empty(), .c)!;
     var main_writer = Writer.new(unit, module, entry);
     let status =
         main_writer
             .invoke_abi(
                 null,
-                name.as_str(),
-                link.call_conv,
+                name,
+                unit.link_attrs.call_conv.*,
                 null,
                 result_type,
                 Slice<Operand>.empty(),
                 Slice<backend.CAbiParamPlan>.empty(),
                 null,
             )!;
+
     let code = when {
         ret == .unit_type => main_writer.ir.number(status_ty, 0u64),
-        errors != TermId.VAL_EMPTY_ERROR_ROW => {
+        unit.error_row.*.term() != TermId.VAL_EMPTY_ERROR_ROW => {
             let tag = main_writer.ir.take(status, 0u32, .integer(main_writer.tag_width(result_type)))!;
             let failed = main_writer.ir.cmp(.ne, tag, main_writer.ir.number(kind_of(tag), 0u64));
             main_writer.ir.cast(failed, status_ty, false, false)!
@@ -340,6 +405,53 @@ impl Writer {
         }
         self.frame.depth.* -= 1u32;
         v
+    }
+
+    fn static_address(*self, id: IirInstId, d: luna_base.DeclId) -> !LlvmBackendErr Operand {
+        let p = self.frame.module.*.pool.*;
+        let ty = TermId.from_raw(p.data_of(self.frame.core(id)!)).ok_or(LlvmBackendErr.VerificationFailed)!;
+        self.static_ptr(d, null, ty)!
+    }
+
+    fn set_local(*self, s: luna_iir.Store) -> !LlvmBackendErr Operand {
+        let rhs = self.visit(s.value)!;
+        self.replace_local(s.target.index());
+        self.ir.store_slot(self.frame.slot(s.target.index())!, rhs);
+        null
+    }
+
+    fn block(*self, b: luna_iir.Block) -> !LlvmBackendErr Operand {
+        let unit = self.frame.unit.*;
+        var result: Operand = null;
+        for i in 0usize..b.statements.len() {
+            break while self.ir.terminated.*;
+            result = self.visit(unit.input(b.statements, i).ok_or(LlvmBackendErr.VerificationFailed)!)!;
+        }
+        if b.has_result { result } else { null }
+    }
+
+    fn emit_return(*self, value: ?IirInstId) -> !LlvmBackendErr Operand {
+        let out = if value is expr? do { self.visit(expr)! } else { null }
+        if value is expr? do {
+            self.consume_local(expr);
+        }
+        self.finish(out);
+        null
+    }
+
+    fn write_pointer(*self, b: luna_iir.Binary) -> !LlvmBackendErr Operand {
+        let ptr = self.visit(b.left)!;
+        let value = self.visit(b.right)!;
+        self.ir.store(addr_of(ptr), value);
+        null
+    }
+
+    fn run_effect(*self, h: luna_iir.Handler) -> !LlvmBackendErr Operand {
+        if h.stack_pool is installation? do {
+            self.using_pool(installation, h.computation)
+        } else {
+            self.visit(h.computation)
+        }
     }
 
     fn emit(*self, id: IirInstId) -> !LlvmBackendErr Operand {
@@ -369,50 +481,24 @@ impl Writer {
             .assign_place(s) => self.place(id, s)!,
             .ptr_elem(b) => self.element(id, b)!,
             .let_pattern(b) => self.bind(id, b)!,
-            .static_addr(d) => {
-                let p = self.frame.module.*.pool.*;
-                let ty =
-                    TermId
-                        .from_raw(p.data_of(self.frame.core(id)!))
-                        .ok_or(LlvmBackendErr.VerificationFailed)!;
-                self.static_ptr(d, null, ty)!
-            },
+            .static_addr(d) => self.static_address(id, d)!,
             .const_addr(c) => self.static_ptr(c.decl, c.value, self.frame.core(c.value)!)!,
             .fn_ref(d) => self.reference(id, d)!,
             .local(slot) => self.ir.load_slot(self.frame.slot(slot.index())!),
-            .let_local(s) or .assign_local(s) => {
-                let rhs = self.visit(s.value)!;
-                self.replace_local(s.target.index());
-                self.ir.store_slot(self.frame.slot(s.target.index())!, rhs);
-                null
-            },
+            .let_local(s) or .assign_local(s) => self.set_local(s)!,
             .discard(value) => {
                 let _ = self.visit(value)!;
                 null
             },
+
             .unsafe_scope(value) => self.visit(value)!,
-            .block(b) => {
-                var result: Operand = null;
-                for i in 0usize..b.statements.len() {
-                    break while self.ir.terminated.*;
-                    result =
-                        self.visit(unit.input(b.statements, i).ok_or(LlvmBackendErr.VerificationFailed)!)!;
-                }
-                if b.has_result { result } else { null }
-            },
+            .block(b) => self.block(b)!,
             .if_op(b) => self.emit_if_else(id, b)!,
             .match_op(s) => self.dispatch(id, s)!,
             .loop_op(l) => self.emit_loop_blocks(id, l)!,
             .break_op(l) => self.leave(l.label.index(), l.result, false)!,
             .continue_op(l) => self.leave(l.index(), null, true)!,
-            .return_op(value) => {
-                let out = if value is expr? do { self.visit(expr)! } else { null }
-                if value is expr? do {
-                    self.consume_local(expr);
-                }
-                self.finish(out);
-                null
-            },
+            .return_op(value) => self.emit_return(value)!,
             .int_binary(b) or .float_binary(b) or .scalar_cmp(b) or .bit_eq(b) => self.binary(id, b)!,
             .and_op(b) or .or_op(b) => self.emit_short_circuit(b, view matches .and_op(_))!,
             .logical_not(x) => self.ir.math(.bit_xor, self.visit(x)!, self.ir.number(.integer(1u32), 1u64)),
@@ -428,12 +514,7 @@ impl Writer {
             .bit_write_ptr(x) => self.bit_pointer(id, x)!,
             .address_of(x) => self.address(x)!,
             .read_ptr(x) => self.ir.load(self.frame.kind(id)!, addr_of(self.visit(x)!)),
-            .write_ptr(b) => {
-                let ptr = self.visit(b.left)!;
-                let value = self.visit(b.right)!;
-                self.ir.store(addr_of(ptr), value);
-                null
-            },
+            .write_ptr(b) => self.write_pointer(b)!,
             .error_wrap(e) => self.error_wrap(id, e)!,
             .error_elim(e) => self.error_elim(id, e)!,
             .closure(c) => self.closure(id, c)!,
@@ -447,14 +528,7 @@ impl Writer {
             .dyn_cast(c) => self.dyn_cast(id, c)!,
             .dyn_call(c) => self.dyn_call(id, c)!,
             .effect_handle(h) => self.handle(id, h)!,
-            .effect_run(
-                h,
-            ) =>
-                if h.stack_pool is installation? do {
-                    self.using_pool(installation, h.computation)!
-                } else {
-                    self.visit(h.computation)!
-                },
+            .effect_run(h) => self.run_effect(h)!,
             .effect_request(r) => self.request(id, r)!,
             .effect_resume(t) => self.resume_effect(id, t)!,
             .effect_computation(h) => self.visit(h.computation)!,
@@ -463,6 +537,7 @@ impl Writer {
                 self.emit_cond_trap(ok);
                 null
             },
+
             .abort_oom => {
                 self.trap();
                 null

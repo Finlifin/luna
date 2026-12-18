@@ -36,14 +36,17 @@ fn triple(target: TargetSpec) -> !LlvmErr String<> {
         .wasm64 => "wasm64",
         _ => return error LlvmErr.Unsupported,
     }
+
     let narrow = target.arch == .x86 or target.arch == .wasm32;
-    return error LlvmErr.Unsupported while target.endian != .little or target.pointer_bits != narrow.select(32u8, 64u8);
+    return error LlvmErr.Unsupported while target.endian != .little
+        or target.pointer_bits != narrow.select(32u8, 64u8);
     let abi = target.env match {
         .gnu => "gnu",
         .musl => "musl",
         .msvc => "msvc",
         .unspecified => "",
     }
+
     let os = target.os match {
         .linux if target.object_format == .elf => "unknown-linux",
         .windows if target.object_format == .coff => "pc-windows",
@@ -52,24 +55,42 @@ fn triple(target: TargetSpec) -> !LlvmErr String<> {
         .wasi if target.object_format == .wasm => "unknown-wasi",
         _ => return error LlvmErr.Unsupported,
     }
-    if abi.is_empty() { std.fmt.format("{}-{}", arch, os) } else { std.fmt.format("{}-{}-{}", arch, os, abi) }
+
+    if abi.is_empty() {
+        std.fmt.format("{}-{}", arch, os)
+    } else {
+        std.fmt.format("{}-{}-{}", arch, os, abi)
+    }
 }
 
 fn compile(api: *Llvm, module: llvm_kit.Module, cfg: *CodegenConfig) -> !LlvmErr Vec<u8> {
     let name = triple(cfg.target.*)!;
-    let options = TargetOptions { triple: name.as_str(), opt_level: if cfg.opt_size.* > 0u8 { 2u8 } else { cfg.opt_level.* } }
+    let options = TargetOptions {
+        triple: name.as_str(),
+        opt_level: if cfg.opt_size.* > 0u8 { 2u8 } else { cfg.opt_level.* },
+    }
+
     let machine = TargetMachine.create(api, options)!;
     machine.configure(module.ref)!;
     module.verify()!;
     let (major, _, _) = api.version();
-    let passes = std.fmt.format("{}<{}>", if cfg.lto.* == .thin_lto { "thinlto-pre-link" } else { "default" }, level(cfg, major)!);
+    let passes =
+        std
+            .fmt
+            .format(
+                "{}<{}>",
+                if cfg.lto.* == .thin_lto { "thinlto-pre-link" } else { "default" },
+                level(cfg, major)!,
+            );
     machine.optimize(module.ref, passes.as_str())!;
+
     var bytes = Vec<u8>.new();
     cfg.artifact.* match {
         .llvm_ir_text => {
             let message = module.ir();
             bytes.extend_from_slice(str_as_bytes(message.as_str()!));
         },
+
         .target_asm => {
             let assembly = machine.assembly(module.ref)!;
             bytes.extend_from_slice(assembly.bytes());
@@ -79,6 +100,7 @@ fn compile(api: *Llvm, module: llvm_kit.Module, cfg: *CodegenConfig) -> !LlvmErr
             let bitcode = module.bitcode()!;
             bytes.extend_from_slice(bitcode.bytes());
         },
+
         .native_object => {
             let obj = machine.emit(module.ref)!;
             bytes.extend_from_slice(obj.bytes());

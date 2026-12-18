@@ -22,6 +22,7 @@ fn build_flurry_cap_start(
     let v_entry_fn = f.parameter(0u32)!;
     let v_env = f.parameter(1u32)!;
     let v_out = f.parameter(2u32)!;
+
     let v_ctx = f.parameter(3u32)!;
     let v_need = f.parameter(4u32)!;
     let v_bn = f.parameter(5u32)!;
@@ -31,6 +32,7 @@ fn build_flurry_cap_start(
     let bb_release = f.block();
     let bb_oom = f.block();
     let bb_build = f.block();
+
     let bb_copy = f.block();
     let bb_run = f.block();
 
@@ -41,6 +43,7 @@ fn build_flurry_cap_start(
     b_entry.store(unsafe { b_entry.indirect(v_capacity, t.i64) }!, f.constant_of(t.i64, 0u64)!)!;
     let v_receipt = f.stack_slot(t.receipt)!.address();
     b_entry.store(unsafe { b_entry.indirect(v_receipt, t.receipt) }!, f.zero(t.receipt)!)!;
+
     let args_base = [v_pool, v_need, v_capacity, v_receipt];
     let v_base = b_entry.call(fn_stack_acquire, args_base.as_slice())!;
     let v_null = b_entry.compare(.eq, v_base, f.zero(t.ptr)!)!;
@@ -48,9 +51,11 @@ fn build_flurry_cap_start(
 
     let b_check = bb_check.builder();
     let v_len = b_check.load(unsafe { b_check.indirect(v_capacity, t.i64) }!)!;
-    let v_frame = b_check.load(unsafe { b_check.indirect(f.global_address(g_switch_frame_bytes)!, t.i64) }!)!;
+    let v_frame =
+        b_check.load(unsafe { b_check.indirect(f.global_address(g_switch_frame_bytes)!, t.i64) }!)!;
     let v_custom = b_check.compare(.ne, v_pool, f.zero(t.ptr)!)!;
-    let (v_bad, v_high) = check_capacity(t, f, b_check.ref, v_len, v_need, v_frame, v_base, v_bn, v_custom, v_receipt)!;
+    let (v_bad, v_high) =
+        check_capacity(t, f, b_check.ref, v_len, v_need, v_frame, v_base, v_bn, v_custom, v_receipt)!;
     b_check.cond_branch(v_bad, bb_release, bb_build)!;
 
     let b_release = bb_release.builder();
@@ -83,19 +88,14 @@ fn build_flurry_cap_start(
     b_build.store(frame.output_bytes()!, v_bn)!;
     b_build.store(frame.stack_base()!, v_base)!;
     b_build.store(frame.stack_bytes()!, v_len)!;
+
     let thread = b_build.call(fn_pthread_self, Slice<llvm_kit.Value>.empty())!;
     b_build.store(frame.origin_thread()!, thread)!;
     inherit_context(t, b_build.ref, v_k, v_ctx)!;
     b_build.cond_branch(v_custom, bb_copy, bb_run)!;
 
     let b_copy = bb_copy.builder();
-    let owner = t.cont_frame(b_copy.ref, v_k)!;
-    let table = owner.pool()!;
-    let inner = t.exec_ctx(b_copy.ref, owner.inner()!.address())!;
-    let ticket = t.receipt_at(b_copy.ref, v_receipt)!;
-    b_copy.store(owner.receipt()!, b_copy.load(ticket.base)!)!;
-    b_copy.store(table, b_copy.load(t.stack_pool(b_copy.ref, v_pool)!.base)!)!;
-    b_copy.store(inner.pool()!, table.address())!;
+    capture_pool(t, b_copy.ref, v_k, v_pool, v_receipt)!;
     b_copy.branch(bb_run)!;
 
     let b_run = bb_run.builder();
@@ -104,7 +104,28 @@ fn build_flurry_cap_start(
     b_run.ret(v_result)!;
 }
 
-fn inherit_context(t: RuntimeTypes, b: *llvm_kit.Builder, frame: llvm_kit.Value, parent: llvm_kit.Value) -> !LlvmErr void {
+fn capture_pool(
+    t: RuntimeTypes,
+    b_copy: *llvm_kit.Builder,
+    v_k: llvm_kit.Value,
+    v_pool: llvm_kit.Value,
+    v_receipt: llvm_kit.Value,
+) -> !LlvmErr void {
+    let owner = t.cont_frame(b_copy, v_k)!;
+    let table = owner.pool()!;
+    let inner = t.exec_ctx(b_copy, owner.inner()!.address())!;
+    let ticket = t.receipt_at(b_copy, v_receipt)!;
+    b_copy.store(owner.receipt()!, b_copy.load(ticket.base)!)!;
+    b_copy.store(table, b_copy.load(t.stack_pool(b_copy, v_pool)!.base)!)!;
+    b_copy.store(inner.pool()!, table.address())!;
+}
+
+fn inherit_context(
+    t: RuntimeTypes,
+    b: *llvm_kit.Builder,
+    frame: llvm_kit.Value,
+    parent: llvm_kit.Value,
+) -> !LlvmErr void {
     let outer = t.exec_ctx(b, parent)!;
     let addr = t.cont_frame(b, frame)!.inner()!.address();
     let inner = t.exec_ctx(b, addr)!;

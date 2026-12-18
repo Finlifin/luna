@@ -72,7 +72,11 @@ impl:branches Writer {
 
     fn branch(*self, condition: Operand, yes: BlockRef, no: BlockRef) {
         return while self.ir.terminated.*;
-        self.ir.builder.cond_branch(self.ir.resolve_value(condition), self.ir.flow.block(yes), self.ir.flow.block(no)).unwrap();
+        self
+            .ir
+            .builder
+            .cond_branch(self.ir.resolve_value(condition), self.ir.flow.block(yes), self.ir.flow.block(no))
+            .unwrap();
         self.ir.flow.record(yes);
         self.ir.flow.record(no);
         self.ir.terminated.* = true;
@@ -87,7 +91,11 @@ impl:branches Writer {
         if self.frame.result_address.*.is_some() or kind_of(val) == .unit_type {
             self.ir.builder.ret_void().unwrap();
         } else {
-            let delivered = if self.frame.result_wire.* == .unit_type { val } else { self.ir.transfer(val, self.frame.result_wire.*) }
+            let delivered = if self.frame.result_wire.* == .unit_type {
+                val
+            } else {
+                self.ir.transfer(val, self.frame.result_wire.*)
+            }
             self.ir.builder.ret(self.ir.resolve_value(delivered)).unwrap();
         }
         self.ir.terminated.* = true;
@@ -95,20 +103,30 @@ impl:branches Writer {
 
     fn trap(*self) {
         return while self.ir.terminated.*;
-        let f = self.frame.module.*.declare("llvm.trap", .unit_type, Slice<LlvmTypeKind>.empty(), .c).unwrap();
+        let f =
+            self.frame.module.*.declare("llvm.trap", .unit_type, Slice<LlvmTypeKind>.empty(), .c).unwrap();
         self.ir.builder.call_void(f, Slice<llvm_kit.Value>.empty()).unwrap();
         self.ir.builder.unreachable().unwrap();
         self.ir.terminated.* = true;
     }
 
-    fn emit_switch_table(*self, tag: Operand, miss: BlockRef, cases: Slice<llvm_kit.Value>, targets: Slice<BlockRef>) -> !LlvmBackendErr void {
+    fn emit_switch_table(
+        *self,
+        tag: Operand,
+        miss: BlockRef,
+        cases: Slice<llvm_kit.Value>,
+        targets: Slice<BlockRef>,
+    ) -> !LlvmBackendErr void {
         return while self.ir.terminated.*;
         return error LlvmBackendErr.VerificationFailed while targets.len() != cases.len();
         var blocks = Vec<llvm_kit.BasicBlock>.new();
         for i in 0usize..targets.len() {
             blocks.push(self.ir.flow.block(targets[i].*));
         }
-        self.ir.builder.switch(self.ir.resolve_value(tag), self.ir.flow.block(miss), cases, blocks.as_slice())! {
+        self
+            .ir
+            .builder
+            .switch(self.ir.resolve_value(tag), self.ir.flow.block(miss), cases, blocks.as_slice())! {
             _ => return error LlvmBackendErr.VerificationFailed,
         }
         self.ir.flow.record(miss);

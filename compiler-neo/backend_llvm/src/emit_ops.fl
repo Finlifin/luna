@@ -1,6 +1,7 @@
 use backend.LlvmBackendErr;
 use emit_fn.Writer;
 use ir_helpers.{Operand, addr_of, kind_of}
+use luna_body_ir.RawOp;
 use luna_iir.{Binary, IirInstId, IirInstView}
 use std.prelude.*;
 use types.LlvmTypeKind;
@@ -50,6 +51,7 @@ impl:ops Writer {
                 return error LlvmBackendErr.UnsupportedIirOp while offset % 8u32 != 0u32;
                 emit_fn.pointer(self.ir.at_offset(addr_of(base), offset / 8u32))
             },
+
             .ptr_elem(b) => {
                 let core = self.frame.core(b.left)!;
                 let base = self.address(b.left)!;
@@ -94,50 +96,55 @@ impl:ops Writer {
     fn binary(*self, id: IirInstId, b: Binary) -> !LlvmBackendErr Operand {
         let a = self.visit(b.left)!;
         let other = self.visit(b.right)!;
-        let k = self.frame.kind(id)!;
-        let signed = self.frame.module.*.signed(self.frame.core(b.left)!);
-        let floating = kind_of(a).floating();
-        if not b.check_elided and b.code >= 64u32 and b.code <= 66u32 {
-            let op: llvm_kit.Intrinsic = b.code match {
-                64u32 => if signed { .sadd_overflow } else { .uadd_overflow },
-                65u32 => if signed { .ssub_overflow } else { .usub_overflow },
-                _ => if signed { .smul_overflow } else { .umul_overflow },
+        let core = self.frame.core(b.left)!;
+        let signed = self.frame.module.*.signed(core);
+        let op = b.code;
+
+        if not b.check_elided {
+            if op == RawOp.INT_ADD.raw.as(u32) {
+                return self.checked(if signed { .sadd_overflow } else { .uadd_overflow }, a, other);
             }
-            return self.checked(op, a, other);
-        }
-        if b.code == 67u32 or b.code == 68u32 {
-            if not b.check_elided {
-                self.emit_cond_trap(self.ir.cmp(.ne, other, self.ir.number(kind_of(other), 0u64)));
+            if op == RawOp.INT_SUB.raw.as(u32) {
+                return self.checked(if signed { .ssub_overflow } else { .usub_overflow }, a, other);
             }
-            if signed {
-                let width = kind_of(a).width(self.frame.module.*.bits());
-                let min =
-                    self
-                        .ir
-                        .math(
-                            .shl,
-                            self.ir.number(kind_of(a), 1u64),
-                            self.ir.number(kind_of(a), (width - 1u32).as(u64)),
-                        );
-                let safe_left = self.ir.cmp(.ne, a, min);
-                let safe_right = self.ir.cmp(.ne, other, self.ir.signed_number(kind_of(other), -1i64));
-                self.emit_cond_trap(self.ir.math(.bit_or, safe_left, safe_right));
+            if op == RawOp.INT_MUL.raw.as(u32) {
+                return self.checked(if signed { .smul_overflow } else { .umul_overflow }, a, other);
             }
         }
-        let op: llvm_kit.Arithmetic = b.code match {
-            64u32 => .add,
-            65u32 => .sub,
-            66u32 => .mul,
-            67u32 => if signed { .sdiv } else { .udiv },
-            68u32 => if signed { .srem } else { .urem },
-            76u32 => .fadd,
-            77u32 => .fsub,
-            78u32 => .fmul,
-            79u32 => .fdiv,
-            80u32 => .frem,
-            _ => return self.compare_values(a, other, b.code, signed, self.frame.core(b.left)!),
+        if op == RawOp.INT_DIV_TRUNC.raw.as(u32) or op == RawOp.INT_REM_TRUNC.raw.as(u32) {
+            self.guard_division(a, other, signed, b.check_elided);
         }
-        self.ir.math(op, a, other)
+
+        let which: llvm_kit.Arithmetic = when {
+            op == RawOp.INT_ADD.raw.as(u32) => .add,
+            op == RawOp.INT_SUB.raw.as(u32) => .sub,
+            op == RawOp.INT_MUL.raw.as(u32) => .mul,
+            op == RawOp.INT_DIV_TRUNC.raw.as(u32) => if signed { .sdiv } else { .udiv },
+            op == RawOp.INT_REM_TRUNC.raw.as(u32) => if signed { .srem } else { .urem },
+            op == RawOp.FLOAT_ADD.raw.as(u32) => .fadd,
+            op == RawOp.FLOAT_SUB.raw.as(u32) => .fsub,
+            op == RawOp.FLOAT_MUL.raw.as(u32) => .fmul,
+            op == RawOp.FLOAT_DIV.raw.as(u32) => .fdiv,
+            op == RawOp.FLOAT_REM.raw.as(u32) => .frem,
+            else => return self.compare_values(a, other, op, signed, core),
+        }
+        self.ir.math(which, a, other)
+    }
+
+    fn guard_division(*self, left: Operand, right: Operand, signed: bool, nonzero: bool) {
+        if not nonzero {
+            self.emit_cond_trap(self.ir.cmp(.ne, right, self.ir.number(kind_of(right), 0u64)));
+        }
+
+        -- The nonzero proof does not cover INT_MIN / -1.
+        return while not signed;
+        let k = kind_of(left);
+        let width = k.width(self.frame.module.*.bits());
+        let shift = self.ir.number(k, (width - 1u32).as(u64));
+        let min = self.ir.math(.shl, self.ir.number(k, 1u64), shift);
+        let safe_left = self.ir.cmp(.ne, left, min);
+        let safe_right = self.ir.cmp(.ne, right, self.ir.signed_number(k, -1i64));
+        self.emit_cond_trap(self.ir.math(.bit_or, safe_left, safe_right));
     }
 
     fn compare_values(
@@ -148,36 +155,42 @@ impl:ops Writer {
         signed: bool,
         core: luna_pool.TermId,
     ) -> !LlvmBackendErr Operand {
+        let equal =
+            code == RawOp.INT_EQ.raw.as(u32)
+                or code == RawOp.SCALAR_EQ.raw.as(u32)
+                or code == RawOp.TEMPLATE_EQ.raw.as(u32)
+                or code == RawOp.BIT_EQ.raw.as(u32);
+        let different = code == RawOp.INT_NE.raw.as(u32);
+        let less = code == RawOp.INT_LT.raw.as(u32) or code == RawOp.SCALAR_LT.raw.as(u32);
+        let at_most = code == RawOp.INT_LE.raw.as(u32) or code == RawOp.SCALAR_LE.raw.as(u32);
+        let greater = code == RawOp.INT_GT.raw.as(u32) or code == RawOp.SCALAR_GT.raw.as(u32);
+        let at_least = code == RawOp.INT_GE.raw.as(u32) or code == RawOp.SCALAR_GE.raw.as(u32);
+
         if kind_of(a).floating() {
-            let pred: llvm_kit.RealPredicate = code match {
-                69u32 or 81u32 or 82u32 or 87u32 => .oeq,
-                70u32 => .une,
-                71u32 or 84u32 => .olt,
-                72u32 or 83u32 => .ole,
-                73u32 or 85u32 => .ogt,
-                74u32 or 86u32 => .oge,
-                _ => return error LlvmBackendErr.UnsupportedIirOp,
+            let pred: llvm_kit.RealPredicate = when {
+                equal => .oeq,
+                different => .une,
+                less => .olt,
+                at_most => .ole,
+                greater => .ogt,
+                at_least => .oge,
+                else => return error LlvmBackendErr.UnsupportedIirOp,
             }
-            return self
-                .ir
-                .keep(
-                    .integer(1u32),
-                    self
-                        .ir
-                        .builder
-                        .compare_real(pred, self.ir.resolve_value(a), self.ir.resolve_value(b))
-                        .unwrap(),
-                );
+            let x = self.ir.resolve_value(a);
+            let y = self.ir.resolve_value(b);
+            return self.ir.keep(.integer(1u32), self.ir.builder.compare_real(pred, x, y).unwrap());
         }
-        let pred: llvm_kit.IntPredicate = code match {
-            69u32 or 81u32 or 82u32 or 87u32 => .eq,
-            70u32 => .ne,
-            71u32 or 84u32 => if signed { .slt } else { .ult },
-            72u32 or 83u32 => if signed { .sle } else { .ule },
-            73u32 or 85u32 => if signed { .sgt } else { .ugt },
-            74u32 or 86u32 => if signed { .sge } else { .uge },
-            _ => return error LlvmBackendErr.UnsupportedIirOp,
+
+        let pred: llvm_kit.IntPredicate = when {
+            equal => .eq,
+            different => .ne,
+            less => if signed { .slt } else { .ult },
+            at_most => if signed { .sle } else { .ule },
+            greater => if signed { .sgt } else { .ugt },
+            at_least => if signed { .sge } else { .uge },
+            else => return error LlvmBackendErr.UnsupportedIirOp,
         }
+
         if core == luna_pool.TermId.TY_STR or core == luna_pool.TermId.TY_SYMBOL {
             return error LlvmBackendErr.VerificationFailed while not (pred matches .eq or .ne);
             let width = self.frame.module.*.bits();
@@ -198,7 +211,7 @@ impl:ops Writer {
             self.jump(done);
             self.mark(done);
             let eq = self.ir.load_slot(slot);
-            return if code == 70u32 {
+            return if different {
                 self.ir.math(.bit_xor, eq, self.ir.number(kind_of(eq), 1u64))
             } else {
                 eq

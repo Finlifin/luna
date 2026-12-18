@@ -42,7 +42,14 @@ fn build_claim(t: RuntimeTypes, f: Function, fn_check_owner: Function, trap_fn: 
     b_entry.call_void(fn_check_owner, check_owner_args.as_slice())!;
     let v_state = t.cont_frame(b_entry.ref, v_k)!.state()!;
     let v_pair =
-        b_entry.cmpxchg(v_state, f.constant_of(t.i32, runtime_abi.SUSPENDED)!, f.constant_of(t.i32, runtime_abi.RUNNING)!, .acq_rel, .acquire)!;
+        b_entry
+            .cmpxchg(
+                v_state,
+                f.constant_of(t.i32, runtime_abi.SUSPENDED)!,
+                f.constant_of(t.i32, runtime_abi.RUNNING)!,
+                .acq_rel,
+                .acquire,
+            )!;
     let v_won = b_entry.extract(v_pair, 1u32)!;
     b_entry.cond_branch(v_won, bb_ok, bb_trap)!;
 
@@ -54,7 +61,13 @@ fn build_claim(t: RuntimeTypes, f: Function, fn_check_owner: Function, trap_fn: 
     b_ok.ret_void()!;
 }
 
-fn build_cancel(t: RuntimeTypes, f: Function, fn_cancel: Function, fn_osdc_unwind: Function, fn_retire: Function) -> !LlvmErr void {
+fn build_cancel(
+    t: RuntimeTypes,
+    f: Function,
+    fn_cancel: Function,
+    fn_osdc_unwind: Function,
+    fn_retire: Function,
+) -> !LlvmErr void {
     let v_k = f.parameter(0u32)!;
     let v_ctx = f.parameter(1u32)!;
 
@@ -85,7 +98,12 @@ fn build_cancel(t: RuntimeTypes, f: Function, fn_cancel: Function, fn_osdc_unwin
     b_current.ret_void()!;
 }
 
-fn build_flurry_cont_abort(t: RuntimeTypes, f: Function, fn_claim: Function, fn_cancel: Function) -> !LlvmErr void {
+fn build_flurry_cont_abort(
+    t: RuntimeTypes,
+    f: Function,
+    fn_claim: Function,
+    fn_cancel: Function,
+) -> !LlvmErr void {
     let v_k = f.parameter(0u32)!;
     let v_ctx = f.parameter(1u32)!;
 
@@ -96,7 +114,8 @@ fn build_flurry_cont_abort(t: RuntimeTypes, f: Function, fn_claim: Function, fn_
 
     let b_entry = bb_entry.builder();
     let v_flags = t.exec_ctx(b_entry.ref, v_ctx)!.state_flags()!;
-    let v_old = b_entry.atomic_rmw(.bit_or, v_flags, f.constant_of(t.i32, runtime_abi.CANCEL_MASK)!, .acq_rel)!;
+    let v_old =
+        b_entry.atomic_rmw(.bit_or, v_flags, f.constant_of(t.i32, runtime_abi.CANCEL_MASK)!, .acq_rel)!;
     let v_already = b_entry.arithmetic(.bit_and, v_old, f.constant_of(t.i32, runtime_abi.CANCEL_MASK)!)!;
     let v_busy = b_entry.compare(.ne, v_already, f.constant_of(t.i32, 0u64)!)!;
     b_entry.branch(bb_start)!;
@@ -109,14 +128,22 @@ fn build_flurry_cont_abort(t: RuntimeTypes, f: Function, fn_claim: Function, fn_
     b_start.cond_branch(v_busy, bb_done, bb_clear)!;
 
     let b_clear = bb_clear.builder();
-    let v_ignored = b_clear.atomic_rmw(.bit_and, v_flags, f.constant_of(t.i32, runtime_abi.KEEP_NON_CANCEL)!, .release)!;
+    let v_ignored =
+        b_clear
+            .atomic_rmw(.bit_and, v_flags, f.constant_of(t.i32, runtime_abi.KEEP_NON_CANCEL)!, .release)!;
     b_clear.branch(bb_done)!;
 
     let b_done = bb_done.builder();
     b_done.ret_void()!;
 }
 
-fn build_flurry_abort_enter(t: RuntimeTypes, f: Function, fn_ctx_switch: Function, fn_osdc_unwind: Function, trap_fn: Function) -> !LlvmErr void {
+fn build_flurry_abort_enter(
+    t: RuntimeTypes,
+    f: Function,
+    fn_ctx_switch: Function,
+    fn_osdc_unwind: Function,
+    trap_fn: Function,
+) -> !LlvmErr void {
     let v_ctx = f.parameter(0u32)!;
     let v_payload = f.parameter(1u32)!;
 
@@ -128,7 +155,8 @@ fn build_flurry_abort_enter(t: RuntimeTypes, f: Function, fn_ctx_switch: Functio
 
     let b_entry = bb_entry.builder();
     let v_flags = t.exec_ctx(b_entry.ref, v_ctx)!.state_flags()!;
-    let v_old = b_entry.atomic_rmw(.bit_or, v_flags, f.constant_of(t.i32, runtime_abi.ABORT_MASK)!, .acq_rel)!;
+    let v_old =
+        b_entry.atomic_rmw(.bit_or, v_flags, f.constant_of(t.i32, runtime_abi.ABORT_MASK)!, .acq_rel)!;
     let v_prev = b_entry.arithmetic(.bit_and, v_old, f.constant_of(t.i32, runtime_abi.ABORT_MASK)!)!;
     let v_busy = b_entry.compare(.ne, v_prev, f.constant_of(t.i32, 0u64)!)!;
     b_entry.cond_branch(v_busy, bb_fatal, bb_record)!;
@@ -143,7 +171,12 @@ fn build_flurry_abort_enter(t: RuntimeTypes, f: Function, fn_ctx_switch: Functio
 
     let b_handoff = bb_handoff.builder();
     let v_state = t.cont_frame(b_handoff.ref, v_k)!.state()!;
-    b_handoff.store_with(v_state, f.constant_of(t.i32, runtime_abi.ABORTED)!, llvm_kit.Access { alignment: 4u32, order: .release })!;
+    b_handoff
+        .store_with(
+            v_state,
+            f.constant_of(t.i32, runtime_abi.ABORTED)!,
+            llvm_kit.Access { alignment: 4u32, order: .release },
+        )!;
     let v_rp = t.cont_frame(b_handoff.ref, v_k)!.parent_sp()!;
     let v_sp = b_handoff.load(v_rp)!;
     let ctx_switch_args = [v_k, v_sp];

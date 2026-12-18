@@ -17,7 +17,8 @@ fn key(operation: u32, args: u32) -> u64 = (operation'bitvec ++ args'bitvec).as(
 
 impl:effects Writer {
     fn effect_array(*self, n: usize) -> PtrRef {
-        let ty = self.frame.module.*.ctx.*.array(self.ir.ty(.integer(64u32)), n.max(1usize).as(u64)).unwrap();
+        let ty =
+            self.frame.module.*.ctx.*.array(self.ir.ty(.integer(64u32)), n.max(1usize).as(u64)).unwrap();
         addr_of(self.ir.retain(.pointer, self.ir.f.*.aligned_slot(ty, 16u32).unwrap().address(), 16u32))
     }
 
@@ -69,7 +70,11 @@ impl:effects Writer {
         for i in 0usize..req.arguments.len() {
             let child = self.frame.unit.*.input(req.arguments, i).ok_or(LlvmBackendErr.VerificationFailed)!;
             let val = self.visit(child)!;
-            let ptr = if kind_of(val) == .unit_type { self.effect_array(1usize) } else { self.ir.result_slot(kind_of(val)) }
+            let ptr = if kind_of(val) == .unit_type {
+                self.effect_array(1usize)
+            } else {
+                self.ir.result_slot(kind_of(val))
+            }
             self.ir.store(ptr, val);
             let pos = self.ir.at_offset(args, i.as(u32) * 8u32);
             self.ir.store(pos, emit_fn.pointer(ptr));
@@ -83,7 +88,11 @@ impl:effects Writer {
         let args = self.pack_args(req)!;
         let tag = key(req.operation.raw_u32(), req.operation_arguments);
         if req.abi == .capturing or req.abi == .async_request {
-            let answer = if result == .unit_type { self.effect_array(1usize) } else { self.ir.result_slot(result) }
+            let answer = if result == .unit_type {
+                self.effect_array(1usize)
+            } else {
+                self.ir.result_slot(result)
+            }
             let size = (result.width(self.frame.module.*.bits()) + 7u32) / 8u32;
             let values =
                 [
@@ -96,18 +105,27 @@ impl:effects Writer {
             let _ = self.simple(.unit_type, "flurry_cont_yield", values.as_slice(), .c)!;
             return self.ir.load(result, answer);
         }
+
         let binding = self.lookup(self.rt.active.*.unwrap(), self.ir.number(.integer(64u32), tag))!;
         let record = self.rt.evidence(self.ir, addr_of(binding));
         let entry = self.ir.read_pointer(record.entry().unwrap());
         return self.ir.load(result, addr_of(entry)) while req.abi == .direct_passing;
         let env = self.ir.read_pointer(record.env().unwrap());
         let prev = self.ir.read_pointer(record.prev().unwrap());
-        let values = [env, pointer(self.rt.active.*.unwrap()), pointer(args), self.ir.number(.pointer, 0u64)];
+        let values =
+            [env, pointer(self.rt.active.*.unwrap()), pointer(args), self.ir.number(.pointer, 0u64)];
         self.call_arm(result, entry, values.as_slice(), self.rt.active.*.unwrap(), prev)
     }
 
     -- An arm sees the outer evidence but the actual active stack and C barriers.
-    fn call_arm(*self, result: LlvmTypeKind, entry: Operand, args: Slice<Operand>, ctx: PtrRef, prev: Operand) -> !LlvmBackendErr Operand {
+    fn call_arm(
+        *self,
+        result: LlvmTypeKind,
+        entry: Operand,
+        args: Slice<Operand>,
+        ctx: PtrRef,
+        prev: Operand,
+    ) -> !LlvmBackendErr Operand {
         let head = self.ir.struct_field_ptr(self.rt.context(self.ir, ctx).evidence_head().unwrap());
         let saved = self.ir.load(.pointer, head);
         self.ir.store(head, prev);
@@ -116,8 +134,15 @@ impl:effects Writer {
         v
     }
 
-    fn match_argument(*self, pat: PatId, ty: LlvmTypeKind, address: PtrRef, failed: cf_builder.BlockRef) -> !LlvmBackendErr void {
+    fn match_argument(
+        *self,
+        pat: PatId,
+        ty: LlvmTypeKind,
+        address: PtrRef,
+        failed: cf_builder.BlockRef,
+    ) -> !LlvmBackendErr void {
         let u = self.frame.unit.*;
+
         var p = pat;
         for _ in 0usize..64usize {
             let op = u.pattern_op(p).ok_or(LlvmBackendErr.VerificationFailed)!;
@@ -145,9 +170,16 @@ impl:effects Writer {
         error LlvmBackendErr.VerificationFailed
     }
 
-    fn match_params(*self, p: PatId, slot: EffectSlot, args: PtrRef, failed: cf_builder.BlockRef) -> !LlvmBackendErr void {
+    fn match_params(
+        *self,
+        p: PatId,
+        slot: EffectSlot,
+        args: PtrRef,
+        failed: cf_builder.BlockRef,
+    ) -> !LlvmBackendErr void {
         let u = self.frame.unit.*;
         let raw = u.pattern_data(p).ok_or(LlvmBackendErr.VerificationFailed)!;
+
         let count = raw'bitvec[0..32].as(usize);
         let start = raw'bitvec[32..64].as(usize);
         return error LlvmBackendErr.VerificationFailed while u.pattern_op(p) != RawPatOp.TUPLE;
@@ -171,8 +203,10 @@ impl:effects Writer {
     fn emit_arm(*self, h: Handler, slot: EffectSlot, ret: LlvmTypeKind) -> !LlvmBackendErr PtrRef {
         let m = self.frame.module.*;
         let label = std.fmt.format("flurry_arm_{}", m.serial());
-        let params = [LlvmTypeKind.pointer, LlvmTypeKind.pointer, LlvmTypeKind.pointer, LlvmTypeKind.pointer];
+        let params =
+            [LlvmTypeKind.pointer, LlvmTypeKind.pointer, LlvmTypeKind.pointer, LlvmTypeKind.pointer];
         let f = m.declare(label.as_str(), ret, params.as_slice(), .c, .local = true)!;
+
         var arm = Writer.new(self.frame.unit.*, m, f);
         let frame = arm.ir.param(.pointer, 0u32);
         arm.rt.active = addr_of(arm.ir.param(.pointer, 1u32));
@@ -181,6 +215,7 @@ impl:effects Writer {
         if slot.abi == .capturing or slot.abi == .async_request {
             arm.rt.continuation = addr_of(arm.ir.param(.pointer, 3u32));
         }
+
         arm.recover_frame(addr_of(frame), self);
         for j in 0usize..slot.arms.len_usize() / 3usize {
             let row = self.frame.unit.*.handler_arm(h, slot, j).ok_or(LlvmBackendErr.VerificationFailed)!;
@@ -241,7 +276,8 @@ impl:effects Writer {
         child.rt.active = addr_of(child.ir.param(.pointer, 2u32));
         child.recover_frame(addr_of(frame), self);
         let value = child.visit(h.computation)!;
-        return error LlvmBackendErr.VerificationFailed while not child.ir.terminated and kind_of(value) != result;
+        return error LlvmBackendErr.VerificationFailed while not child.ir.terminated
+            and kind_of(value) != result;
         child.ir.store(addr_of(out), value);
         child.finish(null);
         addr_of(self.ir.function_ptr(f))
@@ -250,9 +286,16 @@ impl:effects Writer {
     -- The runtime stores a stable B buffer on the pooled stack. Normal
     -- completion copies B out. Returning B from an arm without consuming
     -- K instead abandons the pending continuation via OSDCU.
-    fn capture(*self, h: Handler, result: LlvmTypeKind, ctx: PtrRef, frame: PtrRef) -> !LlvmBackendErr Operand {
+    fn capture(
+        *self,
+        h: Handler,
+        result: LlvmTypeKind,
+        ctx: PtrRef,
+        frame: PtrRef,
+    ) -> !LlvmBackendErr Operand {
         let m = self.frame.module.*;
         return error LlvmBackendErr.UnsupportedTarget while m.bits() != 64u32;
+
         let body = self.emit_computation(h, result)!;
         let slot = self.effect_slot(result);
         let token = self.effect_slot(.pointer);
@@ -270,6 +313,7 @@ impl:effects Writer {
         self.emit_cond_trap(self.ir.cmp(.ne, initial, self.ir.number(.pointer, 1u64)));
         self.ir.store(token, initial);
         let check = self.fresh();
+
         let dispatch = self.fresh();
         let again = self.fresh();
         let abandon = self.fresh();
@@ -279,6 +323,7 @@ impl:effects Writer {
         let k = self.ir.load(.pointer, token);
         let ready = self.ir.cmp(.eq, k, self.ir.number(.pointer, 0u64));
         self.branch(ready, complete, dispatch);
+
         self.mark(dispatch);
         let single = [k];
         let tag = self.simple(.integer(64u32), "flurry_cont_operation", single.as_slice(), .c)!;
@@ -290,12 +335,14 @@ impl:effects Writer {
         -- intervening stacks for cancellation by the outer owner.
         let owner = self.ir.read_pointer(record.owner().unwrap());
         let here = self.ir.cmp(.eq, owner, pointer(ctx));
+
         let local = self.fresh();
         let forward = self.fresh();
         self.branch(here, local, forward);
         self.mark(forward);
         let pair = [pointer(ctx), k];
         let _ = self.simple(.unit_type, "flurry_cont_forward", pair.as_slice(), .c)!;
+
         self.jump(again);
         self.mark(local);
         let entry = self.ir.read_pointer(record.entry().unwrap());
@@ -307,6 +354,7 @@ impl:effects Writer {
         let retained = self.ir.load(.pointer, token);
         let resumed = self.ir.cmp(.eq, retained, self.ir.number(.pointer, 0u64));
         self.branch(resumed, again, abandon);
+
         self.mark(again);
         let next_args = [k, pointer(slot), pointer(ctx)];
         let next = self.simple(.pointer, "flurry_cont_continue", next_args.as_slice(), .c)!;
@@ -330,7 +378,8 @@ impl:effects Writer {
         self.ir.store(scope.head, scope.outer);
         if scope.installation is .handler { flags, busy } do {
             let word = self.ir.storage(flags, kind_of(busy));
-            let _ = self.ir.builder.atomic_rmw(.bit_or, word, self.ir.resolve_value(busy), .monotonic).unwrap();
+            let _ =
+                self.ir.builder.atomic_rmw(.bit_or, word, self.ir.resolve_value(busy), .monotonic).unwrap();
         }
     }
 
@@ -374,12 +423,24 @@ impl:effects Writer {
         self.ir.store(self.ir.at_offset(table, 8u32), release);
         self.ir.store(self.ir.at_offset(table, 16u32), owner);
         let saved = self.rt.active.*;
+
         let ctx = if saved is current? do { current } else { self.root_context() }
         let head = self.ir.struct_field_ptr(self.rt.context(self.ir, ctx).pool().unwrap());
         let outer = self.ir.load(.pointer, head);
         self.ir.store(head, pointer(table));
-        self.rt.handlers.push(HandlerScope { depth: self.drops.frames.len(), head: head, outer: outer, installation: .stack_pool });
+        self
+            .rt
+            .handlers
+            .push(
+                HandlerScope {
+                    depth: self.drops.frames.len(),
+                    head: head,
+                    outer: outer,
+                    installation: .stack_pool,
+                },
+            );
         self.rt.active.* = ctx;
+
         let result = self.visit(computation)!;
         self.rt.active.* = saved;
         let scope = self.rt.handlers.pop().unwrap();
@@ -387,13 +448,39 @@ impl:effects Writer {
         result
     }
 
+    fn arm_entry(
+        *self,
+        slot: EffectSlot,
+        name: PtrRef,
+        result: LlvmTypeKind,
+        frame: PtrRef,
+        parent: PtrRef,
+    ) -> !LlvmBackendErr PtrRef {
+        if slot.abi == .direct_passing {
+            let empty = self.ir.number(.pointer, 0u64);
+            let args = [pointer(frame), pointer(parent), empty, empty];
+            let val = self.call_ptr(result, pointer(name), args.as_slice(), .c)!;
+            let addr = if result == .unit_type {
+                self.effect_array(1usize)
+            } else {
+                self.ir.result_slot(result)
+            }
+            self.ir.store(addr, val);
+            addr
+        } else {
+            name
+        }
+    }
+
     fn handle(*self, id: IirInstId, h: Handler) -> !LlvmBackendErr Operand {
-        let size = self.frame.unit.*.extra_slice().get(h.slots.start_usize()).ok_or(LlvmBackendErr.VerificationFailed)!.as(usize);
+        let payload = self.frame.unit.*.extra_slice();
+        let size = payload.get(h.slots.start_usize()).ok_or(LlvmBackendErr.VerificationFailed)!.as(usize);
         let saved = self.rt.active.*;
         let parent = if saved is current? do { current } else { self.root_context() }
         let ctx = parent;
         let frame = self.capture_frame();
         let head = self.ir.struct_field_ptr(self.rt.context(self.ir, ctx).evidence_head().unwrap());
+
         let outer = self.ir.load(.pointer, head);
         let flags = self.ir.struct_field_ptr(self.rt.context(self.ir, ctx).state_flags().unwrap());
 
@@ -402,7 +489,22 @@ impl:effects Writer {
         let word = LlvmTypeKind.integer(32u32);
         let clear = self.ir.number(word, runtime_abi.KEEP_NON_CANCEL);
         let state =
-            self.ir.keep(word, self.ir.builder.atomic_rmw(.bit_and, self.ir.storage(flags, word), self.ir.resolve_value(clear), .monotonic).unwrap());
+            self
+                .ir
+                .keep(
+                    word,
+                    self
+                        .ir
+                        .builder
+                        .atomic_rmw(
+                            .bit_and,
+                            self.ir.storage(flags, word),
+                            self.ir.resolve_value(clear),
+                            .monotonic,
+                        )
+                        .unwrap(),
+                );
+
         let busy = self.ir.math(.bit_and, state, self.ir.number(word, runtime_abi.CANCEL_MASK));
         var installed = outer;
         var capturing = false;
@@ -416,16 +518,7 @@ impl:effects Writer {
                 self.frame.module.*.kind(self.frame.module.*.child(slot.signature.core, 0usize)!)!
             }
             let name = self.emit_arm(h, slot, result)!;
-            let code = if slot.abi == .direct_passing {
-                let empty = self.ir.number(.pointer, 0u64);
-                let args = [pointer(frame), pointer(parent), empty, empty];
-                let val = self.call_ptr(result, pointer(name), args.as_slice(), .c)!;
-                let addr = if result == .unit_type { self.effect_array(1usize) } else { self.ir.result_slot(result) }
-                self.ir.store(addr, val);
-                addr
-            } else {
-                name
-            }
+            let code = self.arm_entry(slot, name, result, frame, parent)!;
             let binding = self.ir.allocate_record(self.rt.types.binding.*);
             let record = self.rt.evidence(self.ir, binding);
             self.ir.write_field(record.next().unwrap(), installed);
@@ -437,17 +530,31 @@ impl:effects Writer {
             self.ir.write_field(record.owner().unwrap(), emit_fn.pointer(ctx));
             installed = pointer(binding);
         }
+
         self.ir.store(head, installed);
         self
             .rt
             .handlers
-            .push(HandlerScope { depth: self.drops.frames.len(), head: head, outer: outer, installation: .handler { flags: flags, busy: busy } });
+            .push(
+                HandlerScope {
+                    depth: self.drops.frames.len(),
+                    head: head,
+                    outer: outer,
+                    installation: .handler { flags: flags, busy: busy },
+                },
+            );
         self.rt.active.* = ctx;
-        let value = if capturing { self.capture(h, output, ctx, frame)! } else { self.visit(h.computation)! }
+
+        let value = if capturing {
+            self.capture(h, output, ctx, frame)!
+        } else {
+            self.visit(h.computation)!
+        }
         self.rt.active.* = saved;
         let scope = self.rt.handlers.pop().unwrap();
         self.restore_handler(scope);
-        return error LlvmBackendErr.VerificationFailed while not self.ir.terminated.* and self.frame.kind(id)! != kind_of(value);
+        return error LlvmBackendErr.VerificationFailed while not self.ir.terminated.*
+            and self.frame.kind(id)! != kind_of(value);
         value
     }
 }

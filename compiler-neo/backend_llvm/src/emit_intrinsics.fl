@@ -77,6 +77,7 @@ impl IntrinsicCall {
                 self.writer.*.trap();
                 null
             },
+
             .str_byte_length or .str_byte or .str_slice => self.string_operation(),
             .atomic_load
             or .atomic_store
@@ -122,6 +123,7 @@ impl IntrinsicCall {
         let args = self.arguments.*;
         return error LlvmBackendErr.VerificationFailed while args.len() == 0usize;
         let first = args[0usize].*;
+
         op match {
             .try_integer_convert => self.convert(first),
             .wrapping_add or .wrapping_sub or .wrapping_mul => self.wrapping(first, args[1usize].*),
@@ -141,6 +143,7 @@ impl IntrinsicCall {
                 return error LlvmBackendErr.VerificationFailed while k != .integer(1u32);
                 self.classify_float(op, first)
             },
+
             .scalar_minimum or .scalar_maximum or .float_min or .float_max or .scalar_nextafter => {
                 return error LlvmBackendErr.VerificationFailed while k != kind_of(first);
                 self.compare_float(op, first, args[1usize].*)
@@ -150,6 +153,7 @@ impl IntrinsicCall {
                 let signed = self.writer.*.frame.module.*.signed(self.input_core(0usize)!);
                 self.mul_high(first, args[1usize].*, signed)
             },
+
             .scalar_add_overflow or .scalar_sub_overflow or .scalar_mul_overflow => self.overflow(first),
             .scalar_tan
             or .scalar_asin
@@ -190,6 +194,7 @@ impl IntrinsicCall {
             .scalar_fshr => .fshr,
             .scalar_abs => .abs,
             .scalar_add_sat => if signed { .sadd_sat } else { .uadd_sat },
+
             .scalar_sub_sat => if signed { .ssub_sat } else { .usub_sat },
             .scalar_min => if signed { .smin } else { .umin },
             .scalar_max => if signed { .smax } else { .umax },

@@ -44,6 +44,7 @@ impl Program {
         .local: bool = false,
     ) -> &(self.ctx.*, self.ir.*) !LlvmBackendErr llvm_kit.Function {
         var params = Vec<llvm_kit.Type>.new();
+
         let ctx = self.ctx.*;
         for i in 0usize..args.len() {
             let k = args[i].*;
@@ -51,15 +52,36 @@ impl Program {
                 params.push(k.lower(ctx));
             }
         }
+
         let f = if result == .unit_type {
-            self.ir.*.procedure(name, params.as_slice(), .convention = cc, .variadic = variadic, .reuse = true)! {
+            self
+                .ir
+                .*
+                .procedure(
+                    name,
+                    params.as_slice(),
+                    .convention = cc,
+                    .variadic = variadic,
+                    .reuse = true,
+                )! {
                 _ => return error LlvmBackendErr.VerificationFailed,
             }
         } else {
-            self.ir.*.declare(name, result.lower(ctx), params.as_slice(), .convention = cc, .variadic = variadic, .reuse = true)! {
+            self
+                .ir
+                .*
+                .declare(
+                    name,
+                    result.lower(ctx),
+                    params.as_slice(),
+                    .convention = cc,
+                    .variadic = variadic,
+                    .reuse = true,
+                )! {
                 _ => return error LlvmBackendErr.VerificationFailed,
             }
         }
+
         if local {
             f.symbol(.internal).unwrap();
         }
@@ -115,15 +137,22 @@ impl Program {
         if link.no_mangle or link.export_c {
             return String<>.from_str(name);
         }
+
         var result = String<>.from_str("_FL3FZ");
         var simple = not name.is_empty() and name.len() <= 190usize;
         let bytes = str_as_bytes(name);
         for i in 0usize..bytes.len() {
             let b = bytes[i].*;
-            if not ((b >= 65u8 and b <= 90u8) or (b >= 97u8 and b <= 122u8) or (b >= 48u8 and b <= 57u8) or b == 95u8) {
+            if
+                not ((b >= 65u8 and b <= 90u8)
+                    or (b >= 97u8 and b <= 122u8)
+                    or (b >= 48u8 and b <= 57u8)
+                    or b == 95u8)
+            {
                 simple = false;
             }
         }
+
         if simple {
             std.fmt.format_into(result.ref, "N{}_{}", name.len(), name);
         }
@@ -132,15 +161,18 @@ impl Program {
         hash.write_str("FL3.function");
         hash.write_str(name);
         let (pkg, origin) = self.owner(key.decl);
-        let stamp = std.fmt.format(".{}.{}.{}.{}", pkg, origin, key.decl.raw_u32(), key.env_abi_kind'tag_name);
+        let stamp =
+            std.fmt.format(".{}.{}.{}.{}", pkg, origin, key.decl.raw_u32(), key.env_abi_kind'tag_name);
         hash.write_str(stamp.as_str());
         let args = key.erased_abi_args.bytes;
+
         let dispatch = key.dispatch_hash.bytes;
         hash.write_bytes(args.as_slice());
         hash.write_bytes(dispatch.as_slice());
         let data = hash.finish_256().bytes;
         let chars = "abcdefghijklmnopqrstuvwxyz234567";
         var acc = 0u32;
+
         var n = 0u32;
         for i in 0usize..20usize {
             acc = acc * 256u32 + data[i].*.as(u32);
@@ -156,8 +188,15 @@ impl Program {
     }
 }
 
-fn render(ctx: *llvm_kit.Context, ir: *llvm_kit.Module, cgu: *CguUnit<>, pool: *SemanticPool<>, cfg: *CodegenConfig) -> !LlvmBackendErr void {
+fn render(
+    ctx: *llvm_kit.Context,
+    ir: *llvm_kit.Module,
+    cgu: *CguUnit<>,
+    pool: *SemanticPool<>,
+    cfg: *CodegenConfig,
+) -> !LlvmBackendErr void {
     return error LlvmBackendErr.UnsupportedTarget while cfg.target.endian.* != .little;
+
     var world = PoolLayoutWorld<>.new(pool, .pointer_bytes = cfg.target.*.pointer_bytes().as(u32));
     if cfg.info.* is info? do {
         for i in 0usize..info.option_cases.len() {
@@ -167,13 +206,27 @@ fn render(ctx: *llvm_kit.Context, ir: *llvm_kit.Module, cgu: *CguUnit<>, pool: *
             let definition = info.declarations.get(j).unwrap();
             let range = definition.fields;
             let all_fields = info.fields.as_slice();
-            let fields = all_fields.slice(range.start_usize(), range.end_usize()).ok_or(LlvmBackendErr.VerificationFailed)!;
-            world.register(DeclId.new(j.as(u32)).unwrap(), definition.kind, fields, .niche = definition.niche);
+            let fields =
+                all_fields
+                    .slice(range.start_usize(), range.end_usize())
+                    .ok_or(LlvmBackendErr.VerificationFailed)!;
+            world
+                .register(
+                    DeclId.new(j.as(u32)).unwrap(),
+                    definition.kind,
+                    fields,
+                    .niche = definition.niche,
+                );
         }
     }
+
     var module = Program { ctx: ctx, ir: ir, cgu: cgu, pool: pool, cfg: cfg, world: world.ref }
     if cfg.debug.* != .none {
-        let detail = if cfg.debug.* == .full { llvm_kit.DebugDetail.full } else { llvm_kit.DebugDetail.lines }
+        let detail = if cfg.debug.* == .full {
+            llvm_kit.DebugDetail.full
+        } else {
+            llvm_kit.DebugDetail.lines
+        }
         var primary: str = "<generated>";
         if cfg.info.* is info? do {
             for i in 0usize..cgu.units.len() {

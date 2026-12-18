@@ -64,7 +64,8 @@ impl:tagged Writer {
 
     fn pattern_error_payload(*self, row: TermId, raw: u32) -> !LlvmBackendErr TermId {
         let m = self.frame.module.*;
-        return error LlvmBackendErr.VerificationFailed while m.pool.*.tag_of(row) != RawTermTag.ERROR_QUALIFIED;
+        return error LlvmBackendErr.VerificationFailed while m.pool.*.tag_of(row)
+            != RawTermTag.ERROR_QUALIFIED;
         return m.child(row, 0usize) while raw == u32.MAX;
         let value = TermId.from_raw(raw).ok_or(LlvmBackendErr.VerificationFailed)!;
         let _ = self.error_tag(row, value)!;
@@ -82,6 +83,7 @@ impl:tagged Writer {
         if tag == RawTermTag.ERROR_QUALIFIED {
             return self.ir.take(input, 0u32, .integer(self.tag_width(core)));
         }
+
         if tag == RawTermTag.OPTIONAL {
             let child = TermId.from_raw(m.pool.*.data_of(core)).ok_or(LlvmBackendErr.VerificationFailed)!;
             let niche = m.layout(child)!.niche;
@@ -97,6 +99,7 @@ impl:tagged Writer {
                 return self.ir.cmp(.ne, raw, self.ir.number(kind_of(raw), (sentinel).as(u64)));
             }
         }
+
         if kind_of(input) matches .integer(_) {
             return input;
         }
@@ -117,6 +120,7 @@ impl:tagged Writer {
         subjects: Slice<emit_control.Subject>,
     ) -> !LlvmBackendErr Tuple<Operand, TermId> {
         let m = self.frame.module.*;
+
         var at = path.start_usize();
         var t = core;
         var v = input;
@@ -124,15 +128,25 @@ impl:tagged Writer {
             let n = self.frame.unit.*.extra_slice()[at].*;
             var field = n.as(usize);
             if n == Projection.ESCAPE {
-                return error LlvmBackendErr.VerificationFailed while at + Projection.WIDTH > path.end_usize();
+                return error LlvmBackendErr.VerificationFailed while at + Projection.WIDTH
+                    > path.end_usize();
                 let op = RawPatOp { raw: self.frame.unit.*.extra_slice()[at + 1usize].*.as(u8) }
                 let tag = self.frame.unit.*.extra_slice()[at + 3usize].*;
                 field = self.frame.unit.*.extra_slice()[at + 4usize].*.as(usize);
                 at += Projection.WIDTH;
                 if op == RawPatOp.THEN {
                     let link = self.frame.unit.*.extra_slice()[at - 3usize].*.as(usize);
-                    let source = self.frame.unit.*.input(dispatch.branches, link).ok_or(LlvmBackendErr.VerificationFailed)!;
-                    let slot = emit_control.subject_slot(subjects, source).ok_or(LlvmBackendErr.VerificationFailed)!;
+                    let source =
+                        self
+                            .frame
+                            .unit
+                            .*
+                            .input(dispatch.branches, link)
+                            .ok_or(LlvmBackendErr.VerificationFailed)!;
+                    let slot =
+                        emit_control
+                            .subject_slot(subjects, source)
+                            .ok_or(LlvmBackendErr.VerificationFailed)!;
                     v = self.ir.load_slot(slot);
                     t = self.frame.core(source)!;
                     continue;
@@ -144,7 +158,8 @@ impl:tagged Writer {
                     continue;
                 }
                 if op == RawPatOp.OPTIONAL_PRESENT {
-                    let inner = TermId.from_raw(m.pool.*.data_of(t)).ok_or(LlvmBackendErr.VerificationFailed)!;
+                    let inner =
+                        TermId.from_raw(m.pool.*.data_of(t)).ok_or(LlvmBackendErr.VerificationFailed)!;
                     let layout = m.layout(inner)!;
                     let offset = if layout.niche == .none { layout.align * 8u32 } else { 0u32 }
                     v = self.ir.take(v, offset, m.kind(inner)!)!;

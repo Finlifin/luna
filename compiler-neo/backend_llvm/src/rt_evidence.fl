@@ -5,7 +5,9 @@ use std.prelude.*;
 fn lookup(ctx: *Context, m: *Module) -> &(ctx, m) !LlvmErr Function {
     let t = RuntimeTypes.new(ctx)!;
     let trap_fn = cont_rt.declare(m, "llvm.trap", null, Slice<Ty>.empty(), .cold = true, .noreturn = true)!;
-    let fn_find_operation = cont_rt.declare(m, "flurry_find_operation", t.ptr, [t.ptr, t.i64].as_slice(), .visibility = .local)!;
+    let fn_find_operation =
+        cont_rt
+            .declare(m, "flurry_find_operation", t.ptr, [t.ptr, t.i64].as_slice(), .visibility = .local)!;
     build_flurry_find_operation(t, fn_find_operation, trap_fn)!;
     fn_find_operation
 }

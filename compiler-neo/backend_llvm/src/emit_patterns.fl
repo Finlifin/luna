@@ -23,10 +23,18 @@ impl:patterns Writer {
         id
     }
 
-    fn pattern(*self, id: PatId, v: Operand, t: TermId, fail: cf_builder.BlockRef, depth: u32) -> !LlvmBackendErr void {
+    fn pattern(
+        *self,
+        id: PatId,
+        v: Operand,
+        t: TermId,
+        fail: cf_builder.BlockRef,
+        depth: u32,
+    ) -> !LlvmBackendErr void {
         let u = self.frame.unit.*;
         let m = self.frame.module.*;
         return error LlvmBackendErr.VerificationFailed while depth > 256u32;
+
         let op = u.pattern_op(id).ok_or(LlvmBackendErr.VerificationFailed)!;
         let data = u.pattern_data(id).ok_or(LlvmBackendErr.VerificationFailed)!;
         let lo = data'bitvec[0..32].as(u32);
@@ -38,6 +46,7 @@ impl:patterns Writer {
                 self.ir.store_slot(self.frame.slot(lo.as(usize))!, v);
                 self.set_live(lo.as(usize), true);
             },
+
             op == RawPatOp.LIT_INLINE or op == RawPatOp.LIT_TERM => {
                 let expected = if op == RawPatOp.LIT_INLINE {
                     self.ir.number(kind_of(v), hi.as(u64))
@@ -47,14 +56,20 @@ impl:patterns Writer {
                 let ok = self.compare_values(v, expected, luna_body_ir.RawOp.INT_EQ.raw.as(u32), false, t)!;
                 self.test_pattern(ok, fail);
             },
+
             op == RawPatOp.ERROR_RESULT => {
                 let child = self.pattern_error_payload(t, hi)!;
                 let expected = self.pattern_error_tag(t, hi)!;
                 let tag = self.tag_value(v, t, 0u32)!;
-                self.test_pattern(self.ir.cmp(.eq, tag, self.ir.number(kind_of(tag), expected.as(u64))), fail);
+                self
+                    .test_pattern(
+                        self.ir.cmp(.eq, tag, self.ir.number(kind_of(tag), expected.as(u64))),
+                        fail,
+                    );
                 let payload = self.unpack_error(v, t, child)!;
                 self.pattern(self.child_pattern(lo, id)!, payload, child, fail, depth + 1u32)!;
             },
+
             op == RawPatOp.OR => {
                 return error LlvmBackendErr.VerificationFailed while lo == 0u32;
                 let end = self.fresh();
@@ -70,55 +85,88 @@ impl:patterns Writer {
                 }
                 self.mark(end);
             },
+
             op == RawPatOp.OPTIONAL_ABSENT or op == RawPatOp.OPTIONAL_PRESENT => {
                 let some = op == RawPatOp.OPTIONAL_PRESENT;
                 let tag = self.tag_value(v, t, 2u32)!;
                 let ok = self.ir.cmp(.eq, tag, self.ir.number(kind_of(tag), some.select(1u64, 0u64)));
                 self.test_pattern(ok, fail);
                 if some {
-                    let inner = TermId.from_raw(m.pool.*.data_of(t)).ok_or(LlvmBackendErr.VerificationFailed)!;
+                    let inner =
+                        TermId.from_raw(m.pool.*.data_of(t)).ok_or(LlvmBackendErr.VerificationFailed)!;
                     let layout = m.layout(inner)!;
                     let offset = if layout.niche == .none { layout.align * 8u32 } else { 0u32 }
                     let payload = self.ir.take(v, offset, m.kind(inner)!)!;
                     self.pattern(self.child_pattern(lo, id)!, payload, inner, fail, depth + 1u32)!;
                 }
             },
-            op == RawPatOp.VARIANT_UNIT or op == RawPatOp.VARIANT or op == RawPatOp.TUPLE or op == RawPatOp.RECORD or op == RawPatOp.ANON_RECORD => {
-                var base = v;
-                var kind = t;
-                var count = lo.as(usize);
-                var cursor = hi.as(usize);
-                var direct = false;
-                if op == RawPatOp.VARIANT_UNIT or op == RawPatOp.VARIANT {
-                    let decl = m.nominal(t).ok_or(LlvmBackendErr.VerificationFailed)!;
-                    let tag = self.tag_value(v, t, decl.fields.len)!;
-                    let target = if op == RawPatOp.VARIANT_UNIT { hi } else { u.pattern_word(cursor).ok_or(LlvmBackendErr.VerificationFailed)! }
-                    self.test_pattern(self.ir.cmp(.eq, tag, self.ir.number(kind_of(tag), (target).as(u64))), fail);
-                    return while op == RawPatOp.VARIANT_UNIT;
-                    cursor += 1usize;
-                    kind = m.member(t, target.as(usize))!;
-                    direct = m.pool.*.tag_of(kind) != RawTermTag.RECORD;
-                    base = self.ir.take(v, m.layout(t)!.align * 8u32, m.kind(kind)!)!;
-                }
-                if op == RawPatOp.RECORD or op == RawPatOp.VARIANT {
-                    count = u.pattern_word(cursor).ok_or(LlvmBackendErr.VerificationFailed)!.as(usize);
-                    cursor += 1usize;
-                }
-                for i in 0usize..count {
-                    var field = i;
-                    if op == RawPatOp.ANON_RECORD {
-                        field = u.pattern_word(cursor).ok_or(LlvmBackendErr.VerificationFailed)!.as(usize);
-                        cursor += 1usize;
-                    }
-                    let raw = u.pattern_word(cursor).ok_or(LlvmBackendErr.VerificationFailed)!;
-                    cursor += 1usize;
-                    let child = self.child_pattern(raw, id)!;
-                    let elem = if direct { kind } else { m.member(kind, field)! }
-                    let value = if direct { base } else { self.ir.take(base, self.field_offset(kind, field)!, m.kind(elem)!)! }
-                    self.pattern(child, value, elem, fail, depth + 1u32)!;
-                }
+
+            op == RawPatOp.VARIANT_UNIT
+                or op == RawPatOp.VARIANT
+                or op == RawPatOp.TUPLE
+                or op == RawPatOp.RECORD
+                or op == RawPatOp.ANON_RECORD => {
+                self.aggregate_pattern(id, op, lo, hi, v, t, fail, depth)!;
             },
             else => return error LlvmBackendErr.UnsupportedIirOp,
+        }
+    }
+
+    fn aggregate_pattern(
+        *self,
+        id: PatId,
+        op: RawPatOp,
+        lo: u32,
+        hi: u32,
+        v: Operand,
+        t: TermId,
+        fail: cf_builder.BlockRef,
+        depth: u32,
+    ) -> !LlvmBackendErr void {
+        let u = self.frame.unit.*;
+        let m = self.frame.module.*;
+
+        var base = v;
+        var kind = t;
+        var count = lo.as(usize);
+        var cursor = hi.as(usize);
+        var direct = false;
+        if op == RawPatOp.VARIANT_UNIT or op == RawPatOp.VARIANT {
+            let decl = m.nominal(t).ok_or(LlvmBackendErr.VerificationFailed)!;
+            let tag = self.tag_value(v, t, decl.fields.len)!;
+            let target = if op == RawPatOp.VARIANT_UNIT {
+                hi
+            } else {
+                u.pattern_word(cursor).ok_or(LlvmBackendErr.VerificationFailed)!
+            }
+            self.test_pattern(self.ir.cmp(.eq, tag, self.ir.number(kind_of(tag), (target).as(u64))), fail);
+            return while op == RawPatOp.VARIANT_UNIT;
+            cursor += 1usize;
+            kind = m.member(t, target.as(usize))!;
+            direct = m.pool.*.tag_of(kind) != RawTermTag.RECORD;
+            base = self.ir.take(v, m.layout(t)!.align * 8u32, m.kind(kind)!)!;
+        }
+
+        if op == RawPatOp.RECORD or op == RawPatOp.VARIANT {
+            count = u.pattern_word(cursor).ok_or(LlvmBackendErr.VerificationFailed)!.as(usize);
+            cursor += 1usize;
+        }
+        for i in 0usize..count {
+            var field = i;
+            if op == RawPatOp.ANON_RECORD {
+                field = u.pattern_word(cursor).ok_or(LlvmBackendErr.VerificationFailed)!.as(usize);
+                cursor += 1usize;
+            }
+            let raw = u.pattern_word(cursor).ok_or(LlvmBackendErr.VerificationFailed)!;
+            cursor += 1usize;
+            let child = self.child_pattern(raw, id)!;
+            let elem = if direct { kind } else { m.member(kind, field)! }
+            let value = if direct {
+                base
+            } else {
+                self.ir.take(base, self.field_offset(kind, field)!, m.kind(elem)!)!
+            }
+            self.pattern(child, value, elem, fail, depth + 1u32)!;
         }
     }
 

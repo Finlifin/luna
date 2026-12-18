@@ -10,7 +10,16 @@ test llvm_backend_abi_identity {
 }
 
 use luna_base.{DeclId, ExtraSlice, ItemRelSpan, TargetSpec}
-use luna_iir.{ArtifactKind, CguPlan, CodegenConfig, IirUnit, MonoKey, PhysicalCodegenKey, RawIirOp, RuntimeEnvShapeId}
+use luna_iir.{
+    ArtifactKind,
+    CguPlan,
+    CodegenConfig,
+    IirUnit,
+    MonoKey,
+    PhysicalCodegenKey,
+    RawIirOp,
+    RuntimeEnvShapeId,
+}
 use luna_pool.{RuntimeEnvId, SemanticPool, TermId, TypeId}
 use std.process.Command;
 
@@ -33,10 +42,23 @@ fn plan(pool: *SemanticPool<>, cfg: CodegenConfig) -> CguPlan {
         IirUnit<>
             .new(
                 MonoKey { decl: owner, type_args: ExtraSlice.EMPTY, env_shape: RuntimeEnvShapeId.EMPTY },
-                PhysicalCodegenKey { decl: owner, erased_abi_args: Digest128.ZERO, env_abi_kind: .zero_default_alloc, dispatch_hash: Digest128.ZERO },
+                PhysicalCodegenKey {
+                    decl: owner,
+                    erased_abi_args: Digest128.ZERO,
+                    env_abi_kind: .zero_default_alloc,
+                    dispatch_hash: Digest128.ZERO,
+                },
                 ty,
             );
-    let id = unit.append(RawIirOp.LIT_U64, 43u64, ty, RuntimeEnvId.EMPTY, ItemRelSpan.direct(3u32, 2u32).unwrap());
+    let id =
+        unit
+            .append(
+                RawIirOp.LIT_U64,
+                43u64,
+                ty,
+                RuntimeEnvId.EMPTY,
+                ItemRelSpan.direct(3u32, 2u32).unwrap(),
+            );
     unit.root = id;
     unit.refresh_hash(pool);
     var units = Vec<IirUnit<>>.new();
@@ -50,6 +72,7 @@ fn run(object: Slice<u8>, .runtime: Slice<u8> = Slice<u8>.empty()) -> i32 {
     let obj = std.fmt.format("{}/mod.o", path.as_str());
     let exe = std.fmt.format("{}/exe", path.as_str());
     std.fs.write_slice(obj.as_str(), object).unwrap();
+
     var cc = Command<>.new("cc");
     let _ = cc.arg(obj.as_str());
     let support = std.fmt.format("{}/rt.o", path.as_str());
@@ -57,6 +80,7 @@ fn run(object: Slice<u8>, .runtime: Slice<u8> = Slice<u8>.empty()) -> i32 {
         std.fs.write_slice(support.as_str(), runtime).unwrap();
         let _ = cc.arg(support.as_str());
     }
+
     let _ = cc.arg("-lm");
     let _ = cc.arg("-o");
     let _ = cc.arg(exe.as_str());
@@ -65,6 +89,7 @@ fn run(object: Slice<u8>, .runtime: Slice<u8> = Slice<u8>.empty()) -> i32 {
     let status = invoke.status().unwrap();
     std.fs.remove_file(exe.as_str()).unwrap();
     std.fs.remove_file(obj.as_str()).unwrap();
+
     if not runtime.is_empty() {
         std.fs.remove_file(support.as_str()).unwrap();
     }
@@ -112,7 +137,9 @@ test debug_metadata_and_cross_target_selection {
     for mode in 0usize..2usize {
         cfg.debug = if mode == 0usize { .lines } else { .full }
         let text = String<>.from_utf8_vec(backend.compile_cgu(cgu, pool.ref, cfg.ref).unwrap()).unwrap();
-        std.panic.assert(text.as_str().contains("!DICompileUnit") and text.as_str().contains("!DISubprogram"));
+        std
+            .panic
+            .assert(text.as_str().contains("!DICompileUnit") and text.as_str().contains("!DISubprogram"));
     }
     cfg.debug = .none;
     cfg.artifact = .native_object;
@@ -147,7 +174,7 @@ fn companion_symbol(
 
 -- LLVM lowers trap to ud2 on the Linux x86-64 target used by this harness.
 -- An unchecked idiv would instead deliver SIGFPE, or turn into poison at O2.
-fn signed_operation(op: u32, x: i64, y: i64, expected: i32) {
+fn signed_operation(op: luna_body_ir.RawOp, x: i64, y: i64, expected: i32) {
     var pool = SemanticPool<>.new();
     var u = emit_data.test_unit(pool.ref);
     u.return_ty = TypeId.from_term(pool.ref, TermId.TY_I32).unwrap();
@@ -156,19 +183,20 @@ fn signed_operation(op: u32, x: i64, y: i64, expected: i32) {
     let a = u.append(RawIirOp.LIT_I64, x'bitvec.as(u64), u.return_ty, RuntimeEnvId.EMPTY, span);
     let b = u.append(RawIirOp.LIT_I64, y'bitvec.as(u64), u.return_ty, RuntimeEnvId.EMPTY, span);
     let args = [a, b];
-    let flags = [op, 0u32];
+    let flags = [op.raw.as(u32), 0u32];
     let data = u.encode(args.as_slice(), flags.as_slice());
     u.root = u.append(RawIirOp.INT_BINARY, data, u.return_ty, RuntimeEnvId.EMPTY, span);
     emit_data.execute(pool.ref, u, expected);
 }
 
 test checked_integers_trap_at_both_optimization_levels {
-    for op in 67u32..69u32 {
+    let division = [luna_body_ir.RawOp.INT_DIV_TRUNC, luna_body_ir.RawOp.INT_REM_TRUNC];
+    for op in division {
         signed_operation(op, 42i64, 0i64, 132i32);
         signed_operation(op, -2147483648i64, -1i64, 132i32);
     }
-    signed_operation(64u32, 2147483647i64, 1i64, 132i32);
-    signed_operation(65u32, -2147483648i64, 1i64, 132i32);
-    signed_operation(66u32, 1073741824i64, 2i64, 132i32);
-    signed_operation(67u32, -84i64, -2i64, 42i32);
+    signed_operation(luna_body_ir.RawOp.INT_ADD, 2147483647i64, 1i64, 132i32);
+    signed_operation(luna_body_ir.RawOp.INT_SUB, -2147483648i64, 1i64, 132i32);
+    signed_operation(luna_body_ir.RawOp.INT_MUL, 1073741824i64, 2i64, 132i32);
+    signed_operation(luna_body_ir.RawOp.INT_DIV_TRUNC, -84i64, -2i64, 42i32);
 }

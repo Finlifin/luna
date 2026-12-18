@@ -33,19 +33,42 @@ impl:source_debug Writer {
         let range? = self.frame.source_range.* else { return; }
         return error LlvmBackendErr.VerificationFailed while id.index() >= range.positions.len_usize();
         let info = self.frame.module.*.cfg.*.info.*.ok_or(LlvmBackendErr.VerificationFailed)!;
-        let at = info.debug.positions.get(range.positions.start_usize() + id.index()).ok_or(LlvmBackendErr.VerificationFailed)!;
+        let at =
+            info
+                .debug
+                .positions
+                .get(range.positions.start_usize() + id.index())
+                .ok_or(LlvmBackendErr.VerificationFailed)!;
         self.set_source(at);
     }
 
-    fn debug_local(*self, session: *llvm_kit.DebugInfo, local: usize, ty: TermId, storage: llvm_kit.StackSlot) -> !LlvmBackendErr void {
+    fn debug_local(
+        *self,
+        session: *llvm_kit.DebugInfo,
+        local: usize,
+        ty: TermId,
+        storage: llvm_kit.StackSlot,
+    ) -> !LlvmBackendErr void {
         let range? = self.frame.source_range.* else { return; }
+
         return while local >= range.locals.len_usize();
         let m = self.frame.module.*;
         let info = m.cfg.*.info.*.ok_or(LlvmBackendErr.VerificationFailed)!;
-        let row = info.debug.locals.get(range.locals.start_usize() + local).ok_or(LlvmBackendErr.VerificationFailed)!;
+        let row =
+            info
+                .debug
+                .locals
+                .get(range.locals.start_usize() + local)
+                .ok_or(LlvmBackendErr.VerificationFailed)!;
+
         let name = info.strings.*.get(row.name).unwrap_or("");
         return while name.is_empty();
-        let signed = if m.pool.*.integer_shape(ty) is shape? do { shape.signed } else { ty == TermId.TY_ISIZE }
+        let signed = if m.pool.*.integer_shape(ty) is shape? do {
+            shape.signed
+        } else {
+            ty == TermId.TY_ISIZE
+        }
+
         session
             .declare_local(
                 self.ir.builder,

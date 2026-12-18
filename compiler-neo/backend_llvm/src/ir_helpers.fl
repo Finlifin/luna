@@ -71,7 +71,13 @@ struct IrEmit {
 
 impl IrEmit {
     fn new(f: llvm_kit.Function, context: *llvm_kit.Context, bits: u32) -> &(f, context) Self {
-        Self { f: f, builder: f.entry().builder(), context: context, bits: bits, values: Vec<llvm_kit.Value>.new() }
+        Self {
+            f: f,
+            builder: f.entry().builder(),
+            context: context,
+            bits: bits,
+            values: Vec<llvm_kit.Value>.new(),
+        }
     }
 
     fn retain(*self, ty: LlvmTypeKind, value: llvm_kit.Value, alignment: u32) -> ValRef {
@@ -120,7 +126,10 @@ impl IrEmit {
         return while self.terminated.* or slot.ty == .unit_type;
         std.panic.assert(kind_of(value) == slot.ty);
         let access = llvm_kit.Access { alignment: slot.ptr.alignment }
-        self.builder.store_with(self.storage(slot.ptr, slot.ty), self.resolve_value(value), access).unwrap();
+        self
+            .builder
+            .store_with(self.storage(slot.ptr, slot.ty), self.resolve_value(value), access)
+            .unwrap();
     }
 
     fn load(*self, ty: LlvmTypeKind, address: PtrRef) -> Operand {
@@ -135,10 +144,19 @@ impl IrEmit {
 impl IrEmit {
     fn ty(*self, k: LlvmTypeKind) -> &self llvm_kit.Type = k.lower(self.context.*);
     fn param(*self, k: LlvmTypeKind, i: u32) -> Operand = self.keep(k, self.f.*.parameter(i).unwrap());
-    fn function_ptr(*self, f: llvm_kit.Function) -> Operand = self.keep(.pointer, self.f.*.function_address(f).unwrap());
+    fn function_ptr(*self, f: llvm_kit.Function) -> Operand =
+        self.keep(.pointer, self.f.*.function_address(f).unwrap());
 
     fn gep(*self, base: PtrRef, index: Operand) -> Operand {
-        self.keep(.pointer, self.builder.gep(self.storage(base, .integer(8u32)), self.resolve_value(index)).unwrap().address())
+        self
+            .keep(
+                .pointer,
+                self
+                    .builder
+                    .gep(self.storage(base, .integer(8u32)), self.resolve_value(index))
+                    .unwrap()
+                    .address(),
+            )
     }
 
     fn convert(*self, op: llvm_kit.Cast, v: Operand, k: LlvmTypeKind) -> Operand {
@@ -146,15 +164,30 @@ impl IrEmit {
     }
 
     fn math(*self, op: llvm_kit.Arithmetic, a: Operand, b: Operand) -> Operand {
-        self.keep(kind_of(a), self.builder.arithmetic(op, self.resolve_value(a), self.resolve_value(b)).unwrap())
+        self
+            .keep(
+                kind_of(a),
+                self.builder.arithmetic(op, self.resolve_value(a), self.resolve_value(b)).unwrap(),
+            )
     }
 
     fn cmp(*self, op: llvm_kit.IntPredicate, a: Operand, b: Operand) -> Operand {
-        self.keep(.integer(1u32), self.builder.compare(op, self.resolve_value(a), self.resolve_value(b)).unwrap())
+        self
+            .keep(
+                .integer(1u32),
+                self.builder.compare(op, self.resolve_value(a), self.resolve_value(b)).unwrap(),
+            )
     }
 
     fn choose(*self, condition: Operand, a: Operand, b: Operand) -> Operand {
-        self.keep(kind_of(a), self.builder.select(self.resolve_value(condition), self.resolve_value(a), self.resolve_value(b)).unwrap())
+        self
+            .keep(
+                kind_of(a),
+                self
+                    .builder
+                    .select(self.resolve_value(condition), self.resolve_value(a), self.resolve_value(b))
+                    .unwrap(),
+            )
     }
 
     fn number(*self, k: LlvmTypeKind, bits: u64) -> Operand {
@@ -174,9 +207,16 @@ impl IrEmit {
         self.number(k, raw)
     }
 
-    fn cast(*self, v: Operand, k: LlvmTypeKind, signed: bool, result_signed: bool) -> !LlvmBackendErr Operand {
+    fn cast(
+        *self,
+        v: Operand,
+        k: LlvmTypeKind,
+        signed: bool,
+        result_signed: bool,
+    ) -> !LlvmBackendErr Operand {
         return v while kind_of(v) == k;
         let f = kind_of(v);
+
         let width = self.bits.*;
         let a = f.width(width);
         let b = k.width(width);
@@ -184,7 +224,9 @@ impl IrEmit {
         let op: llvm_kit.Cast = when {
             f == .pointer => .ptrtoint,
             k == .pointer => .inttoptr,
-            f.floating() and k.floating() and a == b => return self.cast(self.cast(v, .single, false, false)!, k, false, false),
+            f.floating()
+                and k.floating()
+                and a == b => return self.cast(self.cast(v, .single, false, false)!, k, false, false),
             f.floating() and k.floating() => if a < b { .fpext } else { .fptrunc },
             f.floating() => if result_signed { .fptosi } else { .fptoui },
             k.floating() => if signed { .sitofp } else { .uitofp },
@@ -260,7 +302,8 @@ impl IrEmit {
         addr_of(self.retain(.pointer, slot.address(), 16u32))
     }
 
-    fn struct_field_ptr(*self, slot: llvm_kit.StackSlot) -> PtrRef = addr_of(self.keep(.pointer, slot.address()));
+    fn struct_field_ptr(*self, slot: llvm_kit.StackSlot) -> PtrRef =
+        addr_of(self.keep(.pointer, slot.address()));
 
     fn read_pointer(*self, slot: llvm_kit.StackSlot) -> Operand {
         self.keep(.pointer, self.builder.load(slot).unwrap())
@@ -299,7 +342,14 @@ fn emit_slot_probe(context: *llvm_kit.Context, module: *llvm_kit.Module, cfg: lu
     var world = luna_pool.PoolLayoutWorld<>.new(pool.ref);
     do {
         let group = plan.groups[0usize];
-        let program = emit.Program { ctx: context, ir: module, cgu: group, pool: pool.ref, cfg: cfg.ref, world: world.ref }
+        let program = emit.Program {
+            ctx: context,
+            ir: module,
+            cgu: group,
+            pool: pool.ref,
+            cfg: cfg.ref,
+            world: world.ref,
+        }
         let f = program.declare("main", .integer(32u32), Slice<LlvmTypeKind>.empty(), .c).unwrap();
         var w = Writer.new(group.units[0usize], program.ref, f);
         let word = LlvmTypeKind.integer(32u32);
