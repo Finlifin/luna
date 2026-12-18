@@ -162,7 +162,10 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             return self.module_reference(self.site.*, n);
         }
         let base = self.check(id, null)!;
-        let t = self.value_type(base);
+
+        -- Inspect the receiver's shape without rebuilding its expression.
+        -- The original base carries the verified dependency into the field.
+        let t = self.value_operand(self.value_type(base)).ok_or(ElabErr.InvalidType)!;
         if t.core == TermId.ty_type {
             let item = ty(self.type_at(id)!);
             if self.inherent_member(item, name, true)! is member? do {

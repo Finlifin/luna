@@ -134,7 +134,8 @@ impl:coercions Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         TypeRef.with_env(fc.pool.alloc_term(RawTermTag.pointer, target.core.raw_u32()), target.env)
     }
 
-    fn pointee(*self, t: TypeRef) -> ?TypeRef {
+    fn pointee(*self, source: TypeRef) -> ?TypeRef {
+        let t = self.value_operand(source)?;
         return null while fc.pool.tag_of(t.core) != RawTermTag.pointer;
         self.component(t, TermId.from_raw(fc.pool.data_of(t.core))?)
     }
@@ -306,6 +307,28 @@ impl:coercions Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         return x while y.core == TermId.ty_noreturn or x == y;
         error ElabErr.TypeMismatch
     }
+}
+
+test borrowed_field_projections_keep_the_original_base {
+    var code = 0u16;
+    let pointer =
+        expr_tests
+            .program(
+                "struct Cell where T { value:T, } fn keep(p:*Cell<u32>) -> &p *Cell<u32> { p } "
+                "fn run(p:*Cell<u32>) -> u32 { let v=keep(p); v.value.* }",
+                code.ref,
+            )
+            .unwrap();
+    std.panic.assert(expr_tests.contains(pointer.ref, RawOp.ptr_field));
+    let object =
+        expr_tests
+            .program(
+                "struct View { value:*u32, } fn hold(p:*u32) -> &p View { View { value:p } } "
+                "fn run(p:*u32) -> u32 { let v=hold(p); v.value.* }",
+                code.ref,
+            )
+            .unwrap();
+    std.panic.assert(expr_tests.contains(object.ref, RawOp.field));
 }
 
 test return_origin_qualification_checks_the_underlying_value {
