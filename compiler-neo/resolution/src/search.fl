@@ -276,6 +276,11 @@ where
             e => return Choice.failure(.invalid_image(e)),
         }
 
+        -- After constructor lookup, a rigid head without a representative
+        -- cannot match a concrete constructor. A suspended equality may
+        -- still expose one, so retain the full pending-candidate protocol.
+        let rigid = abstract_head(self.unit.*.pool.tag_of(head)) and not self.has_pending_fact();
+
         var rank = Ranking { inputs: Vec<TypeRef>.new() }
         var layer = 0u8;
         for i in 0usize..choices.len() {
@@ -283,6 +288,9 @@ where
             break while layer != c.layer
                 and (rank.best.is_some() or rank.pending.is_some() or rank.issue.is_some());
             layer = c.layer;
+            continue while rigid
+                and self.unit.*.pool.contains(c.entry.subject)
+                and congruence.constructor(self.unit.*.pool.tag_of(c.entry.subject));
             self.observe(query, c, rank.ref, depth)! {
                 .InvalidImage(e) => return Choice.failure(.invalid_image(e)),
                 .Allocation => return Choice.failure(.allocation_failed),

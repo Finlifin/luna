@@ -829,6 +829,9 @@ test affine_caller_evidence_refines_the_linear_transfer_bound {
     -- whose signature contains a spec type outside the PTC fragment.
     let words = [TermId.ty_memory_view.raw_u32(), 0u32];
     let fn_ty = ty(pool.intern(RawTermTag.function, 0u32, words.as_slice()));
+    let args = [1u32, 2u32, t.core.raw_u32(), 0u32];
+    let projection = pool.intern(RawTermTag.associated_type, 0u32, args.as_slice());
+    ptc.assume(.ty_eq(projection, t.core));
     let callable = classify_resource_traits(pt.ref, fn_ty, world.ref, inf.ref, ptc.ref).unwrap();
     std.panic.assert(not callable.is_linear and not callable.is_once);
 
@@ -846,6 +849,22 @@ test affine_caller_evidence_refines_the_linear_transfer_bound {
             ptc.ref,
         );
     std.panic.assert(selected matches .no_matching_impl);
+
+    let mark = ptc.checkpoint();
+    ptc.assume(.ty_eq(t.core, TermId.ty_i32));
+    let proven =
+        select_trait_impl(
+            pt.ref,
+            ty(TermId.ty_i32),
+            clone,
+            Slice<TypeRef>.empty(),
+            .runtime_phase,
+            world.ref,
+            inf.ref,
+            ptc.ref,
+        );
+    std.panic.assert(proven matches .selected(_));
+    ptc.rollback(mark);
     bind(world.ref, .resource(.linear), linear, t);
     let conflict = classify_resource_traits(pt.ref, t, world.ref, inf.ref, ptc.ref);
     std.panic.assert(conflict matches error ResourceErr.LinearConflict);

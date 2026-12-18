@@ -394,3 +394,94 @@ test inherent_heads_match_structurally_and_rollback_rejected_requirements {
                 matches .failed(.budget_exceeded),
         );
 }
+
+test rigid_resource_queries_preserve_pending_equality_and_avoid_unrelated_constructor_trials {
+    var unit = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let pool = unit.ref.pool;
+    let rigid = pool.alloc_term(RawTermTag.rigid_type, 1u32);
+    let iface = id(101u32);
+    let general = id(102u32);
+    let bound = pool.try_bound(0u32, 0u32, 0u32).unwrap();
+    var index = ImplIndexBuilder.new();
+    std
+        .panic
+        .assert(
+            index
+                .add_for(
+                    pool,
+                    ImplEntry {
+                        impl_decl: general,
+                        trait_decl: iface,
+                        subject: bound,
+                        phase: .runtime,
+                        params: 1u32,
+                    },
+                ),
+        );
+    for i in 0u32..64u32 {
+        let head = pool.alloc_term(RawTermTag.nominal_nullary, i + 10u32);
+        std
+            .panic
+            .assert(
+                index
+                    .add_for(
+                        pool,
+                        ImplEntry {
+                            impl_decl: id(120u32 + i),
+                            trait_decl: iface,
+                            subject: head,
+                            phase: .runtime,
+                        },
+                    ),
+            );
+    }
+    unit.ref.impl_index.* = index.freeze();
+    var pt = PerThread<unit.ref>.new(0u8);
+    var overlay = ImplOverlay<>.new();
+    var inf = InferenceArena<>.new();
+    var ptc = PtcSolver<>.new();
+    let empty = Vec<TypeRef>.new();
+    let answer =
+        select_trait_impl(
+            pt.ref,
+            ty(rigid),
+            iface,
+            empty.as_slice(),
+            .runtime_phase,
+            overlay.ref,
+            inf.ref,
+            ptc.ref,
+            .fuel = 32u32,
+        );
+    std.panic.assert_eq(witness(answer), general);
+
+    let target = pool.alloc_term(RawTermTag.nominal_nullary, 17u32);
+    let mark = ptc.checkpoint();
+    ptc.assume(.ty_eq(rigid, target), .wait = .candidate_set(17u32), .generation = 4u64);
+    let waiting =
+        select_trait_impl(
+            pt.ref,
+            ty(rigid),
+            iface,
+            empty.as_slice(),
+            .runtime_phase,
+            overlay.ref,
+            inf.ref,
+            ptc.ref,
+        );
+    std.panic.assert(waiting matches .blocked { higher_precision_pending: true, ... });
+    ptc.rollback(mark);
+    ptc.assume(.ty_eq(rigid, target));
+    let selected =
+        select_trait_impl(
+            pt.ref,
+            ty(rigid),
+            iface,
+            empty.as_slice(),
+            .runtime_phase,
+            overlay.ref,
+            inf.ref,
+            ptc.ref,
+        );
+    std.panic.assert_eq(witness(selected), id(127u32));
+}
