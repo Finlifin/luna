@@ -161,12 +161,24 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         let value = self.check(self.child(n, 0usize)!, null)!;
         return value while self.propagates_remainder(value);
         let row = self.value_type(value);
-        self.accepts_row(self.returns.*, row)!;
+        self.accepts_row(self.returns.*, row)! {
+            err =>
+                return error self
+                    .propagate_failure(err, "cannot propagate `!` into the enclosing return type"),
+        }
         self.emit(n, RawOp.error_propagate, value.raw_u32().as(u64), self.operand_type(row).unwrap())
     }
 
     fn constructor(*self, n: HirNode, t: TypeRef, name: SymId, args: ?HirNode) -> !ElabErr ExprId {
-        let (id, index, entry, _) = self.variant(t, name)!;
+        let (id, index, entry, _) = self.variant(t, name)! {
+            .InvalidPattern => {
+                let _ = self.missing_member(self.site.*, t, name, "variant");
+
+                return error ElabErr.InvalidPattern;
+            },
+            err => return error err,
+        }
+
         let count = entry.children.len_usize();
         if args is call? do {
             return error ElabErr.InvalidCall while call.children.len_usize() != count + 1usize;
@@ -294,10 +306,27 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     }
 
     fn error_handler(*self, n: HirNode) -> !ElabErr ExprId {
-        let value = self.check(self.child(n, 0usize)!, null)!;
+        -- A directly handled operation has a singleton effect row, even
+        -- when the enclosing function does not declare that operation.
+        let value = self.handled_computation(self.child(n, 0usize)!)!;
         let row = self.value_type(value);
-        return error ElabErr.InvalidType while fc.pool.tag_of(row.core) != RawTermTag.error_qualified;
 
+        if fc.pool.tag_of(row.core) == RawTermTag.effect_qualified {
+            return error self
+                .reject(
+                    .InvalidType,
+                    luna_base.diag_codes.E2242,
+                    "an error handler cannot handle an algebraic effect",
+                    .hint = "use an effect handler `# { ... }`",
+                );
+        }
+
+        return error self
+            .reject(
+                .InvalidType,
+                luna_base.diag_codes.E6002,
+                "an error handler requires an error-qualified value",
+            ) while fc.pool.tag_of(row.core) != RawTermTag.error_qualified;
         let out = self.operand_type(row).unwrap();
         let end = n.children.len_usize();
         var before: ?HirNodeId = null;

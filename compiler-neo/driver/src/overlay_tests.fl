@@ -161,8 +161,8 @@ test invalid_impl_preserves_independent_signature_diagnostics {
         let d = checked.diagnostics[i];
         let span = d.primary.*;
         let text = source.slice(span.start.as(u64), span.end().as(u64)).unwrap();
-        impl_error = impl_error or (d.code.number.* == 5201u16 and text == "Missing");
-        sig_error = sig_error or (d.code.number.* == 5200u16 and text == "Other");
+        impl_error = impl_error or (d.code.number.* == 4005u16 and text == "Missing");
+        sig_error = sig_error or (d.code.number.* == 4005u16 and text == "Other");
     }
     std.panic.assert(impl_error and sig_error);
 }
@@ -264,7 +264,7 @@ test independent_invalid_impls_in_different_modules_are_reported_and_recover {
     std.panic.assert_eq(rejected.exit_code, 1i32);
     var missing = 0usize;
     for i in 0usize..rejected.diagnostics.len() {
-        if rejected.diagnostics[i].code.number.* == 5201u16 {
+        if rejected.diagnostics[i].code.number.* == 4005u16 {
             missing += 1usize;
         }
     }
@@ -297,7 +297,7 @@ test constrained_impl_heads_are_checked_after_candidate_collection {
         let invalid = engine.execute_semantic(.check_cmd, req).unwrap();
         std.panic.assert(invalid.exit_code != 0i32);
         std.panic.assert(not invalid.diagnostics.is_empty());
-        std.panic.assert_eq(invalid.diagnostics[0usize].code.number.*, 5201u16);
+        std.panic.assert_eq(invalid.diagnostics[0usize].code.number.*, 2902u16);
     }
 }
 

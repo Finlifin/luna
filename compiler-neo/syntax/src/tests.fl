@@ -87,3 +87,85 @@ test parse_simple_decl {
     }
     std.panic.assert(out.as_str().starts_with("(file_scope (item_fn"));
 }
+
+use luna_base.{CompilerDiag, DiagCode, diag_codes}
+
+fn record(diags: *Vec<CompilerDiag<>>, diag: CompilerDiag<>) {
+    diags.push(diag);
+}
+
+fn issues(source: str) -> Vec<CompilerDiag<>> {
+    var map = SourceMap<>.new();
+    let file = map.add("test.fl", source);
+    var strings = StringPool<>.new();
+    var tokens = scan<map.ref, file>(strings.ref)! {
+        _ => std.panic.panic("lex"),
+    }
+    var found = Vec<CompilerDiag<>>.new();
+    let _ = parse_file(tokens.ref, strings.ref)# {
+        emit_diag(d) => record(found.ref, d),
+    }
+    found
+}
+
+fn check_edit(source: str, code: DiagCode, replace: str) {
+    let found = issues(source);
+    let first = found[0usize];
+    std.panic.assert_eq(first.code.*, code);
+    std.panic.assert(not first.helps.is_empty());
+    let edit = first.suggestions[0usize];
+    std.panic.assert_eq(edit.replacement.as_str(), replace);
+    let span = edit.span.*;
+    var fixed = String<>.from_str(source.slice(0u64, span.start.as(u64)).unwrap());
+    fixed.push_str(replace);
+    fixed.push_str(source.slice(span.end().as(u64), source.len().as(u64)).unwrap());
+    std.panic.assert(issues(fixed.as_str()).is_empty());
+}
+
+test foreign_habits_offer_parseable_edits {
+    check_edit("use std::mem;", diag_codes.E2006, ".");
+    check_edit("fn read() = x::y;", diag_codes.E2006, ".");
+    check_edit("fn all() = x && y;", diag_codes.E2006, "and");
+    check_edit("fn any() = x||y;", diag_codes.E2006, " or ");
+    check_edit("fn a() => 1;", diag_codes.E2006, "=");
+    check_edit("fn id<T>(x: T) -> T { x }", diag_codes.E2006, "(x: T) -> T where T");
+    check_edit("fn read() { match x { _ => x } }", diag_codes.E2006, "x match");
+    check_edit("fn change() { let mut x = 1; }", diag_codes.E2006, "var");
+    std
+        .panic
+        .assert(issues("pure comptime fn Identity<T: Type> -> Type = T; fn diff() = x != y;").is_empty());
+}
+
+test delimiters_and_control_flow_report_precise_spans {
+    let found = issues("fn f() { g((x); }");
+    std.panic.assert_eq(found[0usize].code.*, diag_codes.E2003);
+    std.panic.assert_eq(found[0usize].labels[1usize].span.start.*, 10u32);
+    check_edit("fn f() { if T { field: 1 } { x } }", diag_codes.E2007, "(T { field: 1 })");
+    check_edit("fn f() { if (ready) { x } }", diag_codes.W2901, "ready");
+    check_edit("fn f() { if(ready) { x } }", diag_codes.W2901, " ready");
+    check_edit("fn f() { return(x); }", diag_codes.W2901, " x");
+    check_edit("fn f() { *ptr = x; }", diag_codes.W2902, "ptr.*");
+    check_edit("fn f() { if pred {} { x } }", diag_codes.W2903, "(pred {})");
+    std.panic.assert(issues("fn f() { if (ready()!) { x } }").is_empty());
+    std.panic.assert(issues("fn f() { if pred { work(); } { x } }").is_empty());
+    std.panic.assert(issues("fn f() { if pred {}\n{ x } }").is_empty());
+}
+
+test macro_inputs_preserve_their_own_error_domain {
+    let cases =
+        [
+            ("const tokens = {{ incomplete", diag_codes.E1004),
+            ("define many 0 ... { }", diag_codes.E3001),
+            ("define missing 0", diag_codes.E3002),
+            ("define arg(x) { \$x } \$arg", diag_codes.E3003),
+            ("\$unknown(x)", diag_codes.E3004),
+            ("@call { [ ) }", diag_codes.E3011),
+            ("@call(,)", diag_codes.E3012),
+            ("@call {", diag_codes.E3018),
+        ];
+    for i in 0usize..cases.len() {
+        let (source, expected) = cases[i].*;
+        let found = issues(source);
+        std.panic.assert_eq(found[0usize].code.*, expected);
+    }
+}

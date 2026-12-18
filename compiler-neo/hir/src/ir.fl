@@ -354,6 +354,11 @@ where
     pub module: ModuleId,
     root: ?HirNodeId,
 
+    -- Candidate spellings are cold metadata for unresolved references.
+    -- They never participate in result identity or declaration hashes.
+    spellings: Vec<Tuple<ModuleId, SymId>, .A = A, .allocator = allocator>,
+    unresolved: Vec<Tuple<HirNodeId, ModuleId>, .A = A, .allocator = allocator>,
+
     -- Postorder nodes for one top-level item occupy a contiguous interval.
     origins: Vec<Tuple<usize, u32>, .A = A, .allocator = allocator>,
     nodes: SoaVec<Link, .A = A, .allocator = allocator>,
@@ -387,6 +392,8 @@ where
             file: file,
             module: module,
             root: null,
+            spellings: Vec<Tuple<ModuleId, SymId>, .A = A, .allocator = alloc>.new(),
+            unresolved: Vec<Tuple<HirNodeId, ModuleId>, .A = A, .allocator = alloc>.new(),
             origins: Vec<Tuple<usize, u32>, .A = A, .allocator = alloc>.new(),
             nodes: SoaVec<Link, .A = A, .allocator = alloc>.new(),
             views: Vec<HirTakeView, .A = A, .allocator = alloc>.new(),
@@ -398,6 +405,27 @@ where
             expr_spans: Vec<ItemRelSpan, .A = A, .allocator = alloc>.new(),
             pat_spans: Vec<ItemRelSpan, .A = A, .allocator = alloc>.new(),
         }
+    }
+
+    pub fn closest_name(*self, node: HirNodeId, pool: *luna_base.StringPool<>) -> ?SymId {
+        let name = self.node(node)?.name?;
+        let query = pool.get(name)?;
+        var scope = self.module.*;
+        for i in 0usize..self.unresolved.len() {
+            let (id, module) = self.unresolved[i].*;
+            if id == node {
+                scope = module;
+                break;
+            }
+        }
+        var candidates = Vec<str>.new();
+        for i in 0usize..self.spellings.len() {
+            let (module, symbol) = self.spellings[i].*;
+            continue while module != scope;
+            candidates.push(pool.get(symbol).unwrap_or(""));
+        }
+        let index = luna_base.best_did_you_mean(query, candidates.as_slice())?;
+        pool.lookup(candidates[index].*)
     }
 
     pub fn diag_span(*self, id: HirNodeId) -> ?DiagSpan {

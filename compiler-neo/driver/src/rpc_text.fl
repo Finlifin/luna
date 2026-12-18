@@ -217,21 +217,20 @@ fn diagnostics(reply: *DriverResponse<>, only_file: ?str, limit: usize) -> Strin
             json_quote(out.ref, name);
         }
 
-        std
-            .fmt
-            .format_into(
-                out.ref,
-                ",\"source\":\"luna\",\"severity\":{},\"code\":\"E{}\",\"message\":",
-                level,
-                d.code.number.*,
-            );
-        json_quote(out.ref, d.message.as_str());
+        std.fmt.format_into(out.ref, ",\"source\":\"luna\",\"severity\":{}", level);
+        if d.code.* != luna_base.DiagCode.USER_MESSAGE {
+            out.push_str(",\"code\":");
+            json_quote(out.ref, d.code.*.format_code().as_str());
+        }
 
+        out.push_str(",\"message\":");
+        json_quote(out.ref, d.message.as_str());
         if only_file.is_none() {
             out.push_str(json_output.diagnostic_details(map, d).as_str());
         } else {
             if
-                d.notes.len() != 0usize
+                not d.suggestions.is_empty()
+                    or d.notes.len() != 0usize
                     or d.helps.len() != 0usize
                     or d.labels.len() != 0usize
                     or span.expansion.is_some()
@@ -248,6 +247,8 @@ fn diagnostics(reply: *DriverResponse<>, only_file: ?str, limit: usize) -> Strin
 
                 for j in 0usize..d.labels.len() {
                     let label = d.labels[j];
+                    continue while label.is_primary.*;
+
                     let pos = label.span.*;
                     let file? = map.name(pos.file) else { continue; }
                     let from? = byte_to_utf16(map, pos.file, pos.start.as(usize)) else { continue; }
@@ -301,7 +302,9 @@ test diagnostics_keep_secondary_files_byte_offsets_and_utf16_ranges {
     let b = map.add("/b B.fl", "a😃x");
     let span = luna_base.DiagSpan.new(a, 0u32, 3u32);
     let related = luna_base.DiagSpan.new(b, 5u32, 1u32, .expansion = luna_base.ExpansionId.new(3u32));
-    var d = luna_base.CompilerDiag<>.new(luna_base.DiagCode.new(5210u16), .error_sev, span, "conflict");
+    var d = luna_base.CompilerDiag<>.new(luna_base.diag_codes.E4007, .error_sev, span, "conflict");
+    d.try_add_label(span, "primary", .is_primary = true).unwrap();
+    d.try_add_suggestion(related, "fresh", "rename it").unwrap();
     d.try_add_label(related, "the \"other\" name").unwrap();
     d.try_add_note("a\nb").unwrap();
     d.try_add_help("choose another name").unwrap();
@@ -310,6 +313,8 @@ test diagnostics_keep_secondary_files_byte_offsets_and_utf16_ranges {
     let reply = DriverResponse<> { exit_code: 1i32, sources: map, diagnostics: ds, payload: String<>.new() }
     let wire = diagnostics(reply.ref, "/a.fl", 1usize);
     std.panic.assert(Json.parse(wire.as_str()).is_some());
+    std.panic.assert(wire.as_str().contains("\"replacement\":\"fresh\""));
+    std.panic.assert(not wire.as_str().contains("file:///a.fl"));
     std
         .panic
         .assert(

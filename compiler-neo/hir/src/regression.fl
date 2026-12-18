@@ -39,7 +39,7 @@ fn resolve(
         _ => std.panic.panic("package"),
     }
     let result = resolve_file(ast, strings, pkg, root)# {
-        emit_diag(d) => std.panic.assert_eq(d.code.number, 4005u16),
+        emit_diag(d) => std.panic.assert_eq(d.code.number, 4008u16),
     }
     result! {
         _ => std.panic.panic("unexpected resolution error"),
@@ -596,4 +596,122 @@ test diagnostics_recover_byte_offsets_across_postorder_item_ranges {
     std
         .panic
         .assert_eq(source.as_str().slice(block.start.as(u64), block.end().as(u64)).unwrap(), "{ 2u32 }");
+}
+
+use luna_base.{CompilerDiag, diag_codes}
+
+fn record_diag(diags: *Vec<CompilerDiag<>>, diag: CompilerDiag<>) {
+    diags.push(diag);
+}
+
+fn lower_issues(text: str, .recovered: bool = false) -> Vec<CompilerDiag<>> {
+    var map = SourceMap<>.new();
+    let file = map.add("diagnostic.fl", text);
+    var strings = StringPool<>.new();
+    var tokens = scan<map.ref, file>(strings.ref)! {
+        _ => std.panic.panic("lex"),
+    }
+    var syntax_failure = false;
+    var ast = parse_file(tokens.ref, strings.ref)# {
+        emit_diag(d) => {
+            if d.severity == .error_sev {
+                syntax_failure = true;
+            }
+        },
+    }
+    std.panic.assert_eq(syntax_failure, recovered);
+    let pkg = PackageId.new(0u16).unwrap();
+    var scope = resolve(ast.ref, strings.ref, pkg);
+    let module = scope.tree.module_for_file(file).unwrap();
+    var issues = Vec<CompilerDiag<>>.new();
+    let _ = lower_file_to_hir(ast.ref, scope.ref, strings.ref, pkg, module)# {
+        emit_diag(diag) => record_diag(issues.ref, diag),
+    }
+    issues
+}
+
+test rejected_bindings_point_to_the_first_site {
+    let params = lower_issues("fn f(x: u32, x: bool) {}");
+    std.panic.assert_eq(params.len(), 1usize);
+    let p = params[0usize];
+    std.panic.assert_eq(p.code.*, diag_codes.E5011);
+    std.panic.assert_eq(p.labels[1usize].span.start.*, 5u32);
+    std.panic.assert_eq(p.primary.start.*, 13u32);
+    std.panic.assert_eq(p.suggestions[0usize].replacement.as_str(), "x_2");
+    let pattern = lower_issues("fn f() { let (x, x) = pair; }");
+    std.panic.assert_eq(pattern.len(), 1usize);
+    std.panic.assert_eq(pattern[0usize].code.*, diag_codes.E5011);
+    std.panic.assert(pattern[0usize].labels[1usize].span.start.* < pattern[0usize].primary.start.*);
+    std.panic.assert(lower_issues("fn f(x: u32) { let x = x; let x = x; }").is_empty());
+}
+
+test lowering_classifies_rejected_forms {
+    let cases =
+        [
+            ("fn f() { x'unknown }", diag_codes.E5001),
+            ("fn f() { x'refcell(0, 1) }", diag_codes.E5002),
+            ("fn f() where ...Ts {}", diag_codes.E5003),
+            ("fn f(.limit: u32) {}", diag_codes.E5004),
+            ("fn f() { let [head, ...] = items; }", diag_codes.E5005),
+            ("assoc Output: Type;", diag_codes.E5006),
+            ("enum Token { value(.x = T) }", diag_codes.E5007),
+            ("typealias Bad = fn<T: Type> -> Type;", diag_codes.E5010),
+        ];
+    for i in 0usize..cases.len() {
+        let (source, code) = cases[i].*;
+        let errors = lower_issues(source);
+        std.panic.assert_eq(errors.len(), 1usize);
+        std.panic.assert_eq(errors[0usize].code.*, code);
+        std.panic.assert(not errors[0usize].helps.is_empty());
+    }
+}
+
+test damaged_declarations_keep_specific_lowering_errors {
+    let fields = lower_issues("struct S { x: , }", .recovered = true);
+    std.panic.assert_eq(fields[0usize].code.*, diag_codes.E5008);
+    let names = lower_issues("struct {}", .recovered = true);
+    std.panic.assert_eq(names[0usize].code.*, diag_codes.E5009);
+}
+
+test references_respect_visibility_and_glob_identity {
+    let cases =
+        [
+            "mod api { private fn hidden() {} } use api.*; fn main() { hidden(); }",
+            "mod api { private fn hidden() {} } fn main() { api.hidden(); }",
+        ];
+    for i in 0usize..cases.len() {
+        let errors = lower_issues(cases[i].*);
+        std.panic.assert_eq(errors.len(), 1usize);
+        let issue = errors[0usize];
+        std.panic.assert_eq(issue.code.*, diag_codes.E4012);
+        std
+            .panic
+            .assert(
+                issue.message.contains("hidden")
+                    and issue.message.contains("private to its declaring module"),
+            );
+        std.panic.assert_eq(issue.labels[1usize].span.start.*, 21u32);
+    }
+    let ambiguous =
+        lower_issues("mod a { pub fn f() {} } mod b { pub fn f() {} } use a.*; use b.*; fn g() { f(); }");
+    std.panic.assert_eq(ambiguous.len(), 1usize);
+    std.panic.assert_eq(ambiguous[0usize].code.*, diag_codes.E4011);
+    std.panic.assert_eq(ambiguous[0usize].labels.len(), 3usize);
+    let missing = lower_issues("mod api { pub fn parse() {} } fn g() { api.prse(); }");
+    std.panic.assert_eq(missing[0usize].code.*, diag_codes.E4005);
+    std.panic.assert_eq(missing[0usize].suggestions[0usize].replacement.as_str(), "parse");
+}
+
+test unresolved_lexical_names_keep_visible_import_candidates {
+    var pool = StringPool<>.new();
+    let hir =
+        build("mod values { pub fn found() {} } use values.found as choose; fn f() { chose() }", pool.ref);
+    var checked = false;
+    for i in 0usize..hir.node_count() {
+        let id = HirNodeId.new(i).unwrap();
+        continue while hir.node(id).unwrap().name != pool.lookup("chose");
+        std.panic.assert_eq(hir.closest_name(id, pool.ref), pool.lookup("choose"));
+        checked = true;
+    }
+    std.panic.assert(checked);
 }

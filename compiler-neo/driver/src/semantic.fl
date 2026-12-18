@@ -1,6 +1,6 @@
 use frontend.has_errors;
 use jobs.analyze;
-use luna_base.{CompilerDiag, DeclId, DiagCode, DiagSpan, ModuleId, SymId}
+use luna_base.{CompilerDiag, DeclId, DiagSpan, ModuleId, SymId, diag_codes}
 use luna_elab.{UnitInput, ingest_file}
 use luna_fcu.{Fcu, mount_cache_entry, publish_cache_entry}
 use project.{Project, link_owners, lower_inputs, read_project, resolve_inputs}
@@ -40,9 +40,11 @@ fn compile(
     entry: str,
     discard: bool,
     bindings: ?*codegen.Bindings,
+    origins_out: *Vec<luna_resolve.ExpansionRecord>,
     .revision: ?*Revision = null,
 ) -> !DriverErr ?DeclId {
     let scope = resolve_inputs(project, sources, fc.strings, diags)!;
+    origins_out.extend_from_slice(scope.tree.expansions.as_slice());
     let files = lower_inputs(project, scope.ref, sources, fc.strings, diags)!;
     compile_resolved(
         fc,
@@ -236,6 +238,34 @@ fn compile_resolved(
     selected
 }
 
+fn missing_entry(fc: *Fcu<>, project: *Project, entry: str) -> CompilerDiag<> {
+    let file = project.packages[project.primary.*.index()].entry.*;
+    let msg = std.fmt.format("entry \"{}\" not found", entry);
+    var d = CompilerDiag<>.new(diag_codes.E4005, .error_sev, DiagSpan.new(file, 0u32, 0u32), msg.as_str());
+    var names = Vec<str>.new();
+    var sites = Vec<?DiagSpan>.new();
+
+    for i in 0usize..fc.decls.len() {
+        let id = DeclId.new(fc.decls.first_local() + i.as(u32)).unwrap();
+        let source? = fc.decls.source(id) else { continue; }
+        continue while source.pkg != project.primary.*;
+        let name? = fc.strings.get(source.owner.name) else { continue; }
+        names.push(name);
+        sites.push(source.declaration);
+    }
+
+    if luna_base.best_did_you_mean(entry, names.as_slice()) is i? do {
+        let hint = std.fmt.format("did you mean `--entry {}`?", names[i].*);
+        d.try_add_help(hint.as_str()).unwrap();
+
+        if sites[i].* is at? do {
+            d.try_add_label(at, "similarly named declaration").unwrap();
+        }
+    }
+
+    d
+}
+
 fn test_roots(
     host: *luna_backend_llvm.LlvmBackend,
     project: *Project,
@@ -265,18 +295,27 @@ fn test_roots(
     code
 }
 
-fn finish_analysis(sources: *SourceMap<>, diags: *Vec<CompilerDiag<>>, status: i32, native: bool) -> i32 {
+fn finish_analysis(
+    sources: *SourceMap<>,
+    diags: *Vec<CompilerDiag<>>,
+    expansions: Slice<luna_resolve.ExpansionRecord>,
+    status: i32,
+    native: bool,
+) -> i32 {
     var code = status;
+    luna_resolve.restore_expansion_diagnostics(diags, expansions);
+    frontend.finish_diagnostics(diags, sources);
+
     if has_errors(diags) {
         code = 1i32;
     }
 
-    if code != 0i32 and not native and diags.is_empty() and sources.len() != 0usize {
+    if code != 0i32 and not native and not has_errors(diags) and sources.len() != 0usize {
         let at = DiagSpan.new(source_map.FileId.from_raw(0u32).unwrap(), 0u32, 0u32);
         diags
             .push(
                 CompilerDiag<>
-                    .new(DiagCode.new(5299u16), .error_sev, at, "semantic query failed without a result"),
+                    .new(diag_codes.E2901, .error_sev, at, "semantic query failed without a result"),
             );
     }
 
@@ -294,8 +333,29 @@ fn process(
     var sources = SourceMap<>.new();
     var diags = Vec<CompilerDiag<>>.new();
     var fc = Fcu<>.new(opts.target);
-    let project =
-        read_project(req, opts, sources.ref, fc.ref.strings, .vfs = vfs, .tests = cmd == .test_cmd)!;
+
+    let project = read_project(
+        req,
+        opts,
+        sources.ref,
+        fc.ref.strings,
+        .vfs = vfs,
+        .tests = cmd == .test_cmd,
+        .diagnostics = diags.ref,
+    )! {
+        .CompilationFailed
+            if has_errors(
+                diags.ref,
+            ) =>
+            return DriverResponse<> {
+                exit_code: 1i32,
+                payload: String<>.new(),
+                sources: sources,
+                diagnostics: diags,
+            },
+
+        err => return error err,
+    }
 
     let cache =
         not opts.no_cache
@@ -346,6 +406,8 @@ fn process(
     let entry: str = if req.expression.is_empty() { req.entry } else { project.eval_name.as_str() }
     let native = cmd matches .build_cmd(_) or .run_cmd or .test_cmd or .dump_cmd(.llvm) or .dump_cmd(.asm);
     var bindings = codegen.Bindings {}
+    var expansions = Vec<luna_resolve.ExpansionRecord>.new();
+
     let selected = compile(
         fc.ref,
         project.ref,
@@ -356,6 +418,7 @@ fn process(
         entry,
         cmd == .check_cmd or cmd == .inspect_cmd(.verify_insp),
         if native or cmd == .dump_cmd(.iir) { bindings.ref } else { null },
+        expansions.ref,
         .revision = if checkable and cmd == .check_cmd and state.is_some() { edit.ref } else { null },
     )! {
         .CompilationFailed => {
@@ -405,12 +468,12 @@ fn process(
         }
     } else if code == 0i32 and cmd != .check_cmd {
         let id? = selected else {
-            let file = project.packages[project.primary.index()].entry.*;
-            let msg = std.fmt.format("entry \"{}\" not found", entry);
-            fc.emit_diagnostic(DiagCode.new(5231u16), DiagSpan.new(file, 0u32, 0u32), msg.as_str());
-
             var missing = fc.take_diagnostics().sorted(sources.ref);
+            diags.push(missing_entry(fc.ref, project.ref, entry));
             diags.append(missing.ref);
+            luna_resolve.restore_expansion_diagnostics(diags.ref, expansions.as_slice());
+            frontend.finish_diagnostics(diags.ref, sources.ref);
+
             return DriverResponse<> {
                 exit_code: 1i32,
                 payload: payload,
@@ -436,7 +499,7 @@ fn process(
 
     var batch = fc.take_diagnostics().sorted(sources.ref);
     diags.append(batch.ref);
-    code = finish_analysis(sources.ref, diags.ref, code, native);
+    code = finish_analysis(sources.ref, diags.ref, expansions.as_slice(), code, native);
 
     -- Resident worlds retain old interner entries. Publishing those would
     -- make the image depend on edit history. Only persist a fresh world.

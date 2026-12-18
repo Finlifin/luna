@@ -82,10 +82,18 @@ fn receiver_input(fc: *Fcu<>, member: DeclId) -> !VerifyErr bool {
 fn check_method(fc: *Fcu<>, member: DeclId, root: ExprId, resources: *ResourceGraph) -> !VerifyErr void {
     let required? = requirement(fc, member)! else { return; }
     let contract = Draft.from_declaration(fc, required)!;
+    resources.requirement.* = required;
     check_bounds(resources, contract.ref, root)!;
     if (receiver_input(fc, required)!) {
         let sig = signatures.Signature.read(fc, member)!;
-        return error VerifyErr.TraitContract(root) while not sig.pure_call;
+        return error VerifyErr
+            .TraitContract(
+                passes.MemoryIssue {
+                    id: root,
+                    fact: Fact { action: .empty, place: places.Place.EXTERNAL },
+                    declaration: required,
+                },
+            ) while not sig.pure_call;
         resources.value_receiver.* = true;
     }
 }
@@ -98,7 +106,9 @@ fn check_bounds(resources: *ResourceGraph, contract: *Draft, root: ExprId) -> !V
 
         let reverse = Fact { action: .separated, place: obligation.target, target: obligation.place }
         return error VerifyErr
-            .TraitContract(root) while not obligation.permits(required) and not reverse.permits(required);
+            .TraitContract(
+                passes.MemoryIssue { id: root, fact: obligation, declaration: resources.requirement.* },
+            ) while not obligation.permits(required) and not reverse.permits(required);
     }
 
     for i in 0usize..resources.facts.len() {
@@ -113,7 +123,15 @@ fn check_bounds(resources: *ResourceGraph, contract: *Draft, root: ExprId) -> !V
                     and (access.place.root matches .param or .env_param or .impl_quote)
                     and access.place.indirect == 0u32);
         }
-        return error VerifyErr.TraitContract(root) while not access.permits(required);
+
+        return error VerifyErr
+            .TraitContract(
+                passes.MemoryIssue {
+                    id: resources.sites.get(i).unwrap_or(root),
+                    fact: access,
+                    declaration: resources.requirement.*,
+                },
+            ) while not access.permits(required);
     }
 }
 

@@ -4,32 +4,53 @@
     borrows. Joins retain all incoming origins and invalidations.
 -}
 use luna_body_ir.{ExprId, LocalIdx}
-use passes.VerifyErr;
+use passes.{MemoryIssue, VerifyErr}
 use places.{Action, Fact, Place, Root}
 use std.prelude.*;
 
 struct ResourceGraph {
     facts: Vec<Fact> = Vec<Fact>.new(),
+    sites: Vec<ExprId> = Vec<ExprId>.new(),
     obligations: Vec<Fact> = Vec<Fact>.new(),
     explicit: bool = false,
     interface: bool = false,
     explicit_return: bool = false,
+    missing_return: ?MemoryIssue = null,
+    collect_returns: bool = false,
+    missing: Vec<Place> = Vec<Place>.new(),
     pure_call: bool = false,
-    trait_method: bool = false,
+    requirement: ?luna_base.DeclId = null,
     value_receiver: bool = false,
     indirect_read: bool = false,
 }
 
 impl ResourceGraph {
-    fn record(*self, fact: Fact, id: ExprId, .receiver_read: bool = false) -> !VerifyErr void {
+    fn record(
+        *self,
+        fact: Fact,
+        id: ExprId,
+        .receiver_read: bool = false,
+        .created: ?ExprId = null,
+        .local: ?LocalIdx = null,
+    ) -> !VerifyErr void {
         let p = fact.place;
+        let issue = MemoryIssue {
+            id: id,
+            fact: fact,
+            created: created,
+            declaration: self.requirement.*,
+            local: local,
+        }
+
         return error VerifyErr
-            .ReadOnlyWrite(id) while p.root == .constant and (fact.action matches .write or .move or .kill);
-        return error VerifyErr.StackEscape(id) while fact.action == .returned and p.private_storage();
+            .ReadOnlyWrite(
+                issue,
+            ) while p.root == .constant and (fact.action matches .write or .move or .kill);
+        return error VerifyErr.StackEscape(issue) while fact.action == .returned and p.private_storage();
 
         return error VerifyErr
             .StackEscape(
-                id,
+                issue,
             ) while fact.action == .connect and p.private_storage() and not fact.target.private_storage();
         return while fact.action == .connect and fact.target.private_storage();
         return while p.private_storage() or (p.root == .constant and fact.action == .read);
@@ -43,8 +64,17 @@ impl ResourceGraph {
                 and (self.interface.* or self.explicit_return.*)
                 and (p.root matches .param or .env_param or .impl_quote)
         {
-            return error VerifyErr
-                .UndeclaredReachability(id) while not fact.permits(self.obligations.as_slice());
+            if not fact.permits(self.obligations.as_slice()) {
+                return error VerifyErr.UndeclaredReachability(issue) while not self.collect_returns.*;
+
+                if self.missing_return.*.is_none() {
+                    self.missing_return.* = issue;
+                }
+
+                if not fact.permits(self.facts.as_slice()) {
+                    self.missing.push(p);
+                }
+            }
         }
 
         if
@@ -52,27 +82,39 @@ impl ResourceGraph {
                 and not (fact.action matches .returned or .separated or .empty)
                 and not fact.permits(self.obligations.as_slice())
         {
-            return error VerifyErr.TraitContract(id) while self.trait_method.*;
+            return error VerifyErr.TraitContract(issue) while self.requirement.*.is_some();
 
-            return error VerifyErr.FootprintExceeded(id);
+            return error VerifyErr.FootprintExceeded(issue);
         }
         if self.interface.* and not self.explicit.* and not self.pure_call.* {
+            -- Callers of a public interface only see its contract. An
+            -- implicit upper bound cannot hide parameter invalidation.
+            return error VerifyErr
+                .FootprintExceeded(
+                    issue,
+                ) while fact.action == .kill and (p.root matches .param or .env_param);
             if p.root == .global or p.root == .tls {
-                return error VerifyErr.FootprintExceeded(id) while fact.action != .returned;
+                return error VerifyErr.FootprintExceeded(issue) while fact.action != .returned;
             }
         }
 
         return while fact.permits(self.facts.as_slice());
         return error VerifyErr.MemoryBudgetExceeded(id) while self.facts.len() >= 65536usize;
         self.facts.push(fact);
+        self.sites.push(id);
+    }
+
+    fn separated(*self, a: Place, b: Place) -> bool {
+        return true while a.disjoint(b);
+        let f = Fact { action: .separated, place: a, target: b }
+        let g = Fact { action: .separated, place: b, target: a }
+        f.permits(self.obligations.as_slice()) or g.permits(self.obligations.as_slice())
     }
 
     fn require_separation(*self, a: Place, b: Place, id: ExprId) -> !VerifyErr void {
-        return while a.disjoint(b);
+        return while self.separated(a, b);
         let f = Fact { action: .separated, place: a, target: b }
-        let g = Fact { action: .separated, place: b, target: a }
-        return while f.permits(self.obligations.as_slice()) or g.permits(self.obligations.as_slice());
-        return error VerifyErr.SeparationUnproven(id);
+        return error VerifyErr.SeparationUnproven(MemoryIssue { id: id, fact: f });
     }
 
     fn kind(*self) -> u8 {
@@ -98,6 +140,10 @@ impl ResourceGraph {
 enum Slot {
     register(ExprId),
     local(LocalIdx),
+
+    -- Addresses of in-place pattern bindings depend on the scrutinee.
+    -- Their copied values can have entirely different dependencies.
+    payload(LocalIdx),
 }
 
 derive Clone, Copy, Eq, Debug for Slot;
@@ -105,12 +151,39 @@ derive Clone, Copy, Eq, Debug for Slot;
 struct Link {
     slot: Slot,
     place: Place,
-    layout_dependent: bool = false,
-    killed: bool = false,
-    invalidated: bool = false,
+    layout_owner: ?Place = null,
+    created: ?ExprId = null,
+    killed: ?ExprId = null,
+    alias: ?Place = null,
+    invalidated: ?ExprId = null,
 }
 
 derive Clone, Copy, Eq, Debug for Link;
+
+impl Link {
+    fn validate(self, at: ExprId) -> !VerifyErr void {
+        let access = Fact { action: .read, place: self.place }
+        if self.killed is k? do {
+            return error VerifyErr
+                .UseAfterKill(
+                    MemoryIssue {
+                        id: at,
+                        fact: access,
+                        created: self.created,
+                        invalidated: k,
+                        alias: self.alias,
+                    },
+                );
+        }
+        if self.invalidated is k? do {
+            let region = Fact { action: .read, place: self.layout_owner.unwrap_or(self.place) }
+            return error VerifyErr
+                .LayoutInvalidated(
+                    MemoryIssue { id: at, fact: region, created: self.created, invalidated: k },
+                );
+        }
+    }
+}
 
 struct DependencyGraph {
     edges: Vec<Link> = Vec<Link>.new(),
@@ -126,11 +199,27 @@ impl DependencyGraph {
     fn insert(*self, link: Link) -> bool {
         for i in 0usize..self.edges.len() {
             let existing = self.edges.get(i).unwrap();
-            continue while existing.slot != link.slot or existing.place != link.place;
+            continue while existing.slot != link.slot
+                or existing.place != link.place
+                or existing.layout_owner != link.layout_owner;
             var merged = existing;
-            merged.layout_dependent = existing.layout_dependent or link.layout_dependent;
-            merged.killed = existing.killed or link.killed;
-            merged.invalidated = existing.invalidated or link.invalidated;
+            if
+                existing.killed.is_none()
+                    and (link.killed.is_some()
+                        or (existing.invalidated.is_none() and link.invalidated.is_some()))
+            {
+                merged.created = link.created;
+            }
+
+            if existing.killed.is_none() {
+                merged.killed = link.killed;
+                merged.alias = link.alias;
+            }
+
+            if existing.invalidated.is_none() {
+                merged.invalidated = link.invalidated;
+            }
+
             return false while merged == existing;
             self.edges.set(i, merged);
             return true;
@@ -158,8 +247,20 @@ impl DependencyGraph {
         }
     }
 
-    fn depend(*self, slot: Slot, place: Place, .layout: bool = false) {
-        let _ = self.insert(Link { slot: slot, place: place, layout_dependent: layout });
+    fn depend(*self, slot: Slot, place: Place, .layout_owner: ?Place = null, .created: ?ExprId = null) {
+        var origin = created;
+        if slot is .register(id) do {
+            origin = created.unwrap_or(id);
+        }
+        let _ = self.insert(Link { slot: slot, place: place, layout_owner: layout_owner, created: origin });
+    }
+
+    fn origin(*self, slot: Slot, place: Place) -> ?ExprId {
+        for i in 0usize..self.edges.len() {
+            let link = self.edges.get(i).unwrap();
+            return link.created while link.slot == slot and link.place == place;
+        }
+        null
     }
 
     fn transfer(
@@ -173,10 +274,20 @@ impl DependencyGraph {
         for i in 0usize..self.edges.len() {
             let link = self.edges.get(i).unwrap();
             continue while link.slot != source;
-            return error VerifyErr.UseAfterKill(id) while link.killed;
-            return error VerifyErr.LayoutInvalidated(id) while link.invalidated;
+            link.validate(id)!;
             let p = if project is idx? do { link.place.project(idx, id)! } else { link.place }
-            self.depend(target, p, .layout = link.layout_dependent or layout);
+            var region = link.layout_owner;
+            if layout {
+                region = link.place;
+            }
+            let fresh = layout or (source matches .payload(_));
+            self
+                .depend(
+                    target,
+                    p,
+                    .layout_owner = region,
+                    .created = if fresh { id } else { link.created },
+                );
         }
     }
 
@@ -185,11 +296,28 @@ impl DependencyGraph {
         for i in 0usize..self.edges.len() {
             let link = self.edges.get(i).unwrap();
             continue while link.slot != source;
-            return error VerifyErr.UseAfterKill(id) while link.killed;
-            return error VerifyErr.LayoutInvalidated(id) while link.invalidated;
+            link.validate(id)!;
             list.push(link.place);
         }
         list
+    }
+
+    fn has_origin(*self, slot: Slot) -> bool {
+        for i in 0usize..self.edges.len() {
+            return true while self.edges[i].slot.* == slot;
+        }
+        false
+    }
+
+    -- Writes through a payload pointer leave its enclosing discriminant
+    -- intact. Replacing the enclosing place invalidates the pointer.
+    fn payload_view(*self, slot: Slot, index: u32, at: ExprId) -> !VerifyErr void {
+        for i in 0usize..self.edges.len() {
+            let link = self.edges.get(i).unwrap();
+            continue while link.slot != slot;
+            self.edges[i].layout_owner.* = link.place;
+            self.edges[i].place.* = link.place.project(index, at)!;
+        }
     }
 
     fn project(*self, slot: Slot, index: u32, at: ExprId) -> !VerifyErr void {
@@ -200,27 +328,46 @@ impl DependencyGraph {
         }
     }
 
-    fn invalidate(*self, p: Place, .layout_only: bool = false) {
+    fn invalidate(
+        *self,
+        p: Place,
+        at: ExprId,
+        .layout_only: bool = false,
+        .resources: ?*ResourceGraph = null,
+    ) {
         for i in 0usize..self.edges.len() {
             var link = self.edges.get(i).unwrap();
             continue while p.reached_through(link.place);
-            continue while not p.overlaps(link.place);
+            if not p.overlaps(link.place) {
+                -- Distinct pointer parameters can refer to the same
+                -- storage. A separation precondition rules that out.
+                let proof? = resources else { continue; }
+                continue while link.killed.is_some()
+                    or not (p.root matches .param or .env_param)
+                    or not (link.place.root matches .param or .env_param)
+                    or proof.separated(p, link.place);
+                link.alias = p;
+            }
             if layout_only {
-                link.invalidated = link.invalidated or (link.layout_dependent and p.covers(link.place));
-            } else {
-                link.killed = true;
+                let owner? = link.layout_owner else { continue; }
+                if p.covers(owner) and link.invalidated.is_none() {
+                    link.invalidated = at;
+                }
+            } else if link.killed.is_none() {
+                link.killed = at;
             }
             self.edges.set(i, link);
         }
     }
 
-    fn apply(*self, fact: Fact) -> !VerifyErr void {
+    fn apply(*self, fact: Fact, at: ExprId, resources: *ResourceGraph) -> !VerifyErr void {
         fact.action match {
-            .kill or .move => self.invalidate(fact.place),
-            .write => self.invalidate(fact.place, .layout_only = true),
+            .kill => self.invalidate(fact.place, at, .resources = resources),
+            .move => self.invalidate(fact.place, at),
+            .write => self.invalidate(fact.place, at, .layout_only = true),
             .connect if fact.target.root == .stack => {
                 let slot = LocalIdx.new(fact.target.ordinal).ok_or(VerifyErr.CfgMalformed)!;
-                self.depend(.local(slot), fact.place);
+                self.depend(.local(slot), fact.place, .created = at);
             },
             _ => {},
         }
@@ -266,7 +413,7 @@ test two_graph_contract_diagnostics_distinguish_footprint_escape_and_alias {
     std.panic.assert(graph.require_separation(x, y, id) matches error VerifyErr.SeparationUnproven(_));
     graph.obligations.push(Fact { action: .separated, place: x, target: y });
     graph.require_separation(y, x, id).unwrap();
-    graph.trait_method = true;
+    graph.requirement = luna_base.DeclId.new(1u32);
     std
         .panic
         .assert(
@@ -282,14 +429,14 @@ test join_preserves_kill_and_layout_dependencies_without_invalidating_siblings {
     let left = parent.project(0u32, id).unwrap();
     let right = parent.project(1u32, id).unwrap();
     var flow = DependencyGraph {}
-    flow.depend(a, left, .layout = true);
+    flow.depend(a, left, .layout_owner = left);
     flow.depend(b, right);
     var incoming = flow.copy();
-    incoming.invalidate(left, .layout_only = true);
+    incoming.invalidate(left, id, .layout_only = true);
     std.panic.assert(flow.join(incoming.ref));
     std.panic.assert(not flow.join(incoming.ref));
     std.panic.assert(flow.origins(a, id) matches error VerifyErr.LayoutInvalidated(_));
     std.panic.assert_eq(flow.origins(b, id).unwrap().get(0usize).unwrap(), right);
-    flow.invalidate(parent);
+    flow.invalidate(parent, id);
     std.panic.assert(flow.transfer(b, .register(id), id) matches error VerifyErr.UseAfterKill(_));
 }

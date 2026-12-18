@@ -432,9 +432,7 @@ test one_snapshot_updates_all_and_only_changed_open_diagnostics {
     response
         .diagnostics
         .push(
-            luna_base
-                .CompilerDiag<>
-                .new(luna_base.DiagCode.new(4101u16), .error_sev, span, "unknown function"),
+            luna_base.CompilerDiag<>.new(luna_base.diag_codes.E4005, .error_sev, span, "unknown function"),
         );
     neighbors(session.ref, response.ref, file, root);
     std.panic.assert_eq(session.notifications.len(), 1usize);

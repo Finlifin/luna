@@ -5,7 +5,7 @@
 -}
 use ast.{AstTag, Header}
 use cursor.Cursor;
-use luna_base.{FnModifiers, Visibility}
+use luna_base.{FnModifiers, Visibility, diag_codes}
 use luna_lex.TokenKind;
 use parser.ParseCheckpoint;
 use source_map.{FileId, SourceMap}
@@ -188,11 +188,20 @@ where
         let testing = family == AstTag.item_test or family == AstTag.item_test_template;
         let key = if testing and self.peek() != TokenKind.ident { null } else { self.name()! }
         var tag = family;
+        var misplaced: ?Tuple<usize, usize> = null;
         when {
             self.eat(.punct_lparen) => self.parameters(.punct_rparen, false)!,
             family == AstTag.item_fn and self.eat(.punct_lt) => {
-                tag = AstTag.item_nf_head;
+                let start = self.pos.* - 1usize;
                 self.parameters(.punct_gt, false)!;
+
+                if self.peek() == TokenKind.punct_lparen {
+                    misplaced = (start, self.pos.*);
+                    self.bump();
+                    self.parameters(.punct_rparen, false)!;
+                } else {
+                    tag = AstTag.item_nf_head;
+                }
             },
 
             testing or family == AstTag.item_deriver or self.peek() == TokenKind.kw_use => {},
@@ -214,6 +223,25 @@ where
             self.result_and_clauses()!;
         }
 
+        if misplaced is (open, params)? do {
+            self.misplaced_generic(open, params)!;
+        }
+
+        if self.peek() == TokenKind.punct_fat_arrow {
+            self
+                .advice(
+                    diag_codes.E2006,
+                    self.site(self.pos.*),
+                    "function expression bodies begin with '='",
+                    "Replace '=>' with '='.",
+                    "=",
+                )!;
+            self.bump();
+            self.expr(0u8, .unrestricted)!;
+            self.semi()!;
+
+            return self.finish(cp, tag, .name = key, .focus = focus, .header = header);
+        }
         var info = header;
         when {
             self.peek() == TokenKind.punct_lbrace => {

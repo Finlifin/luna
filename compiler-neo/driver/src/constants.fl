@@ -3,7 +3,7 @@
     recursion only needs the signatures at elaboration time. A cycle
     through an initializer has no such boundary and must be diagnosed.
 -}
-use luna_base.{DeclId, DiagCode}
+use luna_base.{CompilerDiag, DeclId, DiagSpan, diag_codes}
 use luna_elab.{UnitInput, initializer_dependencies}
 use luna_fcu.{Fcu, PerThread}
 use luna_hir.HirNodeId;
@@ -27,6 +27,35 @@ struct Work {
 }
 
 derive Clone, Copy for Work;
+
+-- An unfinished DFS frame represents a declaration on the active path.
+-- Queued siblings must not be included in the cycle.
+fn cycle(fc: *Fcu<>, stack: *Vec<Work>, id: DeclId, at: DiagSpan) {
+    var start = stack.len();
+    while start != 0usize {
+        start -= 1usize;
+        let work = stack.get(start).unwrap();
+        break while work.finish and work.id == id;
+    }
+    var diag = CompilerDiag<>.new(diag_codes.E9001, .error_sev, at, "cyclic constant initializer");
+    var path = String<>.new();
+    for i in start..stack.len() {
+        let frame = stack.get(i).unwrap();
+        continue while not frame.finish;
+        let source? = fc.decls.source(frame.id) else { continue; }
+        let name = fc.strings.get(source.owner.name).unwrap_or("initializer");
+        let text = std.fmt.format("`{}` participates in this dependency cycle", name);
+        diag.try_add_label(source.declaration.unwrap_or(at), text.as_str()).unwrap();
+        path.push_str(name);
+        path.push_str(" -> ");
+    }
+    if fc.decls.source(id) is first? do {
+        path.push_str(fc.strings.get(first.owner.name).unwrap_or("initializer"));
+        diag.try_add_note(path.as_str()).unwrap();
+    }
+    diag.try_add_help("break the cycle by initializing one constant without reading the others").unwrap();
+    fc.report(diag);
+}
 
 fn initializers(fc: *Fcu<>, inputs: Slice<UnitInput>, fuel: u64) -> !DriverErr void {
     let base = fc.decls.first_local().as(usize);
@@ -117,7 +146,7 @@ fn initializers(fc: *Fcu<>, inputs: Slice<UnitInput>, fuel: u64) -> !DriverErr v
 
         if status == .active {
             continue while not constant;
-            fc.emit_diagnostic(DiagCode.new(5230u16), input.span(root), "cyclic constant initializer");
+            cycle(fc, stack.ref, id, input.span(root));
             failed = true;
             state[index].* = .failed;
 
@@ -165,7 +194,7 @@ test lexical_storage_relocations_follow_siblings_and_respect_scope {
     let cycle = engine.execute_semantic(.check_cmd, req).unwrap();
     std.panic.assert_eq(cycle.exit_code, 1i32);
     std.panic.assert_eq(cycle.diagnostics.len(), 1usize);
-    std.panic.assert_eq(cycle.diagnostics[0usize].code.*.number, 5230u16);
+    std.panic.assert_eq(cycle.diagnostics[0usize].code.*.number, 9001u16);
 }
 
 test initializer_members_follow_self_and_selected_inherent_impls {
@@ -189,5 +218,5 @@ test initializer_members_follow_self_and_selected_inherent_impls {
     let failed = driver.execute_semantic(.check_cmd, req).unwrap();
     std.panic.assert_eq(failed.exit_code, 1i32);
     std.panic.assert_eq(failed.diagnostics.len(), 1usize);
-    std.panic.assert_eq(failed.diagnostics[0usize].code.*.number, 5230u16);
+    std.panic.assert_eq(failed.diagnostics[0usize].code.*.number, 9001u16);
 }

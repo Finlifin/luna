@@ -8,7 +8,7 @@ use literals.integer;
 use luna_base.StringPool;
 use luna_lex.{TokenId, TokenKind}
 use luna_syntax.AstNodeView;
-use macros.MacroErr;
+use macros.{MacroBudget, MacroErr}
 use source_map.SourceMap;
 use std.prelude.*;
 
@@ -17,6 +17,7 @@ struct Piece {
     start: u64,
     end: u64,
     depth: usize,
+    count: usize = 1usize,
 }
 
 derive Clone, Copy for Piece;
@@ -250,6 +251,7 @@ impl Pattern {
                 if i > start {
                     var arg = input[start].*;
                     arg.end = input[i - 1usize].end.*;
+                    arg.count = i - start;
                     args.push(arg);
                 } else if i + 1usize != n {
                     return error MacroErr.InvalidMacroArgument;
@@ -280,7 +282,25 @@ impl Pattern {
     }
 }
 
-fn substitute(definition: str, input: str, item: bool, context: str) -> !MacroErr String {
+-- Validate even unused declarations, while the preceding definitions are
+-- still available and before their metavariables can enter a caller.
+fn validate_definition(definition: str, context: str) -> !MacroErr void {
+    let def = pieces(definition, false)!;
+    let pattern = Pattern.parse_header(definition, def.as_slice())! {
+        .InvalidMacroArgument => return error MacroErr.InvalidTemplateDefinition,
+    }
+    let _ = pattern.references(definition, def.as_slice(), context)! {
+        .InvalidMacroArgument => return error MacroErr.InvalidTemplateBody,
+    }
+}
+
+fn substitute(
+    definition: str,
+    input: str,
+    item: bool,
+    context: str,
+    budget: *MacroBudget,
+) -> !MacroErr String {
     let def = pieces(definition, false)!;
     let pattern = Pattern.parse_header(definition, def.as_slice())!;
     let tokens = pieces(input, false)!;
@@ -292,9 +312,13 @@ fn substitute(definition: str, input: str, item: bool, context: str) -> !MacroEr
     let groups = if pattern.repeated { args.len() / pattern.count } else { 1usize }
     let last = def.len() - 1usize;
     let refs = pattern.references(definition, def.as_slice(), context)!;
-    var output = String.new();
+    budget.consume(0usize, def.len() + tokens.len())!;
 
+    let fixed = last - pattern.body - 1usize - refs.len() * 2usize;
+    var output = String.new();
     for group in 0usize..groups {
+        budget.consume(fixed, 1usize)!;
+
         if group > 0usize {
             output.push_char('\n');
         }
@@ -303,7 +327,10 @@ fn substitute(definition: str, input: str, item: bool, context: str) -> !MacroEr
         for i in 0usize..refs.len() {
             let slot = refs[i].*;
             output.push_str(definition.slice(cursor, slot.start).unwrap());
-            output.push_str(args[group * pattern.count + slot.index].*.text(input));
+
+            let capture = args[group * pattern.count + slot.index].*;
+            budget.consume(capture.count, 1usize)!;
+            output.push_str(capture.text(input));
             cursor = slot.end;
         }
 

@@ -541,7 +541,7 @@ test unavailable_member_body_preserves_the_nested_source_diagnostic {
     }
     std.panic.assert(actual matches error .ComptimeFailed);
     std.panic.assert_eq(count, 1usize);
-    std.panic.assert_eq(code, 4101u16);
+    std.panic.assert_eq(code, luna_base.diag_codes.E4005.number);
 }
 
 test generic_inherent_call_specializes_reordered_receiver_arguments {
@@ -1079,7 +1079,7 @@ test invalid_impl_headers_report_each_independent_owner {
     var errors = 0u32;
     let result = collect_impls(fc.ref, input, builder.ref)# {
         emit_diag(d) => {
-            std.panic.assert_eq(d.code.number, 5201u16);
+            std.panic.assert_eq(d.code.number, luna_base.diag_codes.E2602.number);
             errors += 1u32;
         },
     }
@@ -1512,7 +1512,7 @@ test method_domains_wait_for_the_full_index_and_reject_missing_evidence {
         var diagnostics = 0u32;
         let done = infra_methods.validate_methods(fc.ref, files.as_slice(), pending.as_slice())# {
             emit_diag(d) => {
-                std.panic.assert_eq(d.code.number, 5201u16);
+                std.panic.assert_eq(d.code.number, luna_base.diag_codes.E2202.number);
                 diagnostics += 1u32;
             },
         }

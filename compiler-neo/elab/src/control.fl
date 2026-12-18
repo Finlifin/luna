@@ -7,6 +7,17 @@ use luna_pool.{RawTermTag, TermId, TypeRef}
 use std.prelude.*;
 use unit_elab.ElabErr;
 
+-- Failed initializers have names in the HIR but cannot produce BodyIr
+-- locals. Remember the scope until the end of the block, including when a
+-- later initializer depends on this one. Never manufacture an error type.
+struct FailedBinding {
+    name: SymId,
+    owner: luna_base.DeclId,
+    first_new_local: usize,
+}
+
+derive Clone, Copy for FailedBinding;
+
 struct Metric {
     site: HirNodeId,
     domain: TypeRef,
@@ -145,6 +156,155 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             )
     }
 
+    fn depends_on_failure(*self, id: HirNodeId) -> bool {
+        return false while self.kind(id) != .resolved_local;
+        let name? = self.node(id).name else { return false; }
+        var i = self.unavailable.len();
+        while i > 0usize {
+            i -= 1usize;
+            let item = self.unavailable.get(i).unwrap();
+            continue while item.name != name or item.owner != self.source_owner();
+
+            -- A newly declared local shadows the failed binding. An older
+            -- local with that spelling is itself shadowed by the failure.
+            let bound? = self.local(name) else { return true; }
+            return bound.index() < item.first_new_local;
+        }
+        false
+    }
+
+    fn remember_failed_bindings(*self, statement: HirNodeId) {
+        var id = statement;
+        while self.kind(id) == .attributed {
+            let n = self.node(id);
+            return while n.children.is_empty();
+            id = self.input.hir.*.edge(n.children, n.children.len_usize() - 1usize).unwrap();
+        }
+
+        return while not (self.kind(id) matches .let_stmt or .var_stmt or .const_stmt);
+        let pattern? = self.input.hir.*.edge(self.node(id).children, 0usize) else { return; }
+        let count = self.unit.*.body.body.locals_slice().len();
+        var pending = Vec<HirNodeId>.new();
+        pending.push(pattern);
+
+        while pending.pop() is current? do {
+            let node = self.node(current);
+            let .pattern(pat) = node.element else { continue; }
+            let tag = self.input.hir.*.pat_tag(pat).unwrap();
+            continue while tag == .not_pat;
+
+            if tag matches .binding or .as_bind {
+                if node.name is name? do {
+                    self
+                        .unavailable
+                        .push(
+                            FailedBinding {
+                                owner: self.source_owner(),
+                                name: name,
+                                first_new_local: count,
+                            },
+                        );
+                }
+            }
+
+            let first = if tag matches .app_tuple or .app_struct or .nf_pat or .projection {
+                1usize
+            } else {
+                0usize
+            }
+
+            for i in first..node.children.len_usize() {
+                pending.push(self.input.hir.*.edge(node.children, i).unwrap());
+                break while tag == .or_pat;
+            }
+        }
+    }
+
+    -- A statement checkpoint is not a speculative overload trial. Host
+    -- diagnostics stay real and consumed evaluation budgets stay spent.
+    -- Any failure prevents freezing the entire enclosing block.
+    fn statement(*self, id: HirNodeId, expected: ?TypeRef, tail: bool) -> !ElabErr ExprId {
+        let u = self.unit.*;
+        let inference = u.inf.checkpoint();
+        let evidence = u.ptc.checkpoint();
+        let local_impls = u.overlay.checkpoint();
+        let body = u.body.checkpoint();
+        let staged = u.staged.checkpoint();
+        let pending = u.scheduler.checkpoint();
+        let slots = u.slots.len();
+        let uninitialized = u.uninitialized.len();
+        var loops = Vec<LoopScope>.new();
+        loops.extend_from_slice(self.loops.as_slice());
+
+        var captures = Vec<usize>.new();
+        for i in 0usize..self.frames.len() {
+            captures.push(self.frames.get_ref(i).unwrap().captures.len());
+        }
+
+        let ambient = self.ambient.*;
+        let resume_type = self.resume_type.*;
+        let alternatives = self.alternatives.*;
+        let holes = self.holes.*;
+        let template_exit = self.template_exit.*;
+        let indices = self.indices.len();
+        let input = self.input.*;
+        let returns = self.returns.*;
+        let first = self.scope_start.*;
+        let floor = self.loop_floor.*;
+        let unsafe_scope = self.unsafe_scope.*;
+        let staging = self.staging.*;
+        let result = self.check(id, expected)! {
+            err => {
+                u.scheduler.rollback(pending);
+                u.staged.rollback(staged);
+                u.slots.truncate(slots);
+                u.uninitialized.truncate(uninitialized);
+                u.inf.rollback(inference);
+                u.ptc.rollback(evidence);
+                u.overlay.rollback(local_impls);
+                u.body.rollback(body);
+                self.loops.truncate(loops.len());
+
+                for i in 0usize..loops.len() {
+                    self.loops.set(i, loops.get(i).unwrap());
+                }
+
+                self.frames.truncate(captures.len());
+                for i in 0usize..captures.len() {
+                    self.frames.get_ref(i).unwrap().captures.truncate(captures.get(i).unwrap());
+                }
+
+                self.ambient.* = ambient;
+                self.resume_type.* = resume_type;
+                self.alternatives.* = alternatives;
+                self.holes.* = holes;
+                self.template_exit.* = template_exit;
+                self.indices.truncate(indices);
+                self.input.* = input;
+                self.returns.* = returns;
+                self.scope_start.* = first;
+                self.loop_floor.* = floor;
+                self.unsafe_scope.* = unsafe_scope;
+                self.staging.* = staging;
+
+                return error err;
+            },
+        }
+
+        u.scheduler.commit(pending);
+        u.ptc.rollback(evidence);
+        if not tail and fc.pool.tag_of(self.value_type(result).core) == RawTermTag.error_qualified {
+            return error self
+                .reject(
+                    .InvalidExpression,
+                    luna_base.diag_codes.E2245,
+                    "unused error-qualified result",
+                    .hint = "propagate it with `!` or handle the error explicitly",
+                );
+        }
+        result
+    }
+
     fn block(*self, n: HirNode, tag: HirExprTag, want: ?TypeRef) -> !ElabErr ExprId {
         let evidence = self.unit.*.ptc.checkpoint();
         let result = self.block_body(n, tag, want);
@@ -202,6 +362,9 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         var statements = Vec<ExprId>.new();
         var result: ?ExprId = null;
         var out = ty(TermId.ty_void);
+        var failed: ?ElabErr = null;
+        let facts = self.facts.len();
+        let bindings = self.unavailable.len();
 
         for i in 0usize..n.children.len_usize() {
             let id = self.child(n, i)!;
@@ -209,7 +372,22 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
 
             let tail = i + 1usize == n.children.len_usize() and n.flags == 0u16;
             let expected = if tail { want } else { null }
-            let e = self.check(id, expected)!;
+            let previous = self.result_context.*;
+            self.result_context.* = previous and tail;
+
+            let checked = self.statement(id, expected, tail);
+            self.result_context.* = previous;
+            let e = checked! {
+                err => {
+                    if failed.is_none() {
+                        failed = err;
+                    }
+
+                    break while err == ElabErr.BudgetExhausted;
+                    self.remember_failed_bindings(id);
+                    continue;
+                },
+            }
 
             if tail {
                 result = e;
@@ -226,6 +404,13 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
 
         self.unit.*.slots.truncate(mark);
         self.unit.*.overlay.rollback(overlay);
+        self.facts.truncate(facts);
+        self.unavailable.truncate(bindings);
+
+        if failed is err? do {
+            return error err;
+        }
+
         let block = self.unit.*.body.block(statements.as_slice(), result, out, .span = n.span)! {
             _ => return error ElabErr.InvalidExpression,
         }
@@ -285,7 +470,13 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             annotation = self.local_type(self.child(n, 1usize)!)!;
         }
 
-        let value = self.binding_value(self.child(n, end - 1usize)!, annotation, tag)!;
+        let required: ?TypeRef = if annotation is declared? do {
+            self.value_operand(declared)
+        } else {
+            null
+        }
+
+        let value = self.binding_value(self.child(n, end - 1usize)!, required, tag)!;
         let t = annotation.unwrap_or(self.value_type(value));
         let void_ty = ty(TermId.ty_void);
 
@@ -341,22 +532,30 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         if self.node(success).element matches .pattern(_) {
             return self.pattern_if(n, want)!;
         }
+
         let condition = self.check(condition_id, ty(TermId.ty_bool))!;
         let two = n.children.len_usize() == 3usize;
         let expected = if two { want } else { null }
+
         if self.selected_condition(condition) is chosen? do {
             return self.check(success, expected) while chosen;
             return self.check(self.child(n, 2usize)!, want) while two;
+
             return self.emit(n, RawOp.unit, 0u64, ty(TermId.ty_void));
         }
+        self.site.* = condition_id;
+
         let yes = infra_contracts.check_branch(self, condition, true, success, expected)!;
         var no: ?ExprId = null;
         if two {
             var other = want;
             let a = self.value_type(yes);
+
             if other.is_none() and a.core != TermId.ty_noreturn {
                 other = a;
             }
+
+            self.site.* = condition_id;
             no = infra_contracts.check_branch(self, condition, false, self.child(n, 2usize)!, other)!;
         }
         self.branch(n, condition, yes, no)
@@ -369,7 +568,13 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             i -= 1usize;
             let arm = self.node(self.child(n, i)!);
             if arm.children.len == 1u32 {
-                return error ElabErr.InvalidControlFlow while result.is_some();
+                return error self
+                    .reject(
+                        .InvalidControlFlow,
+                        luna_base.diag_codes.E2222,
+                        "the `else` arm must be last in `when`",
+                        .at = self.input.*.span(self.child(n, i)!),
+                    ) while result.is_some();
                 result = self.check(self.child(arm, 0usize)!, want)!;
                 continue;
             }
@@ -387,12 +592,20 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             self
                 .value_operand(self.returns.*.ok_or(ElabErr.InvalidControlFlow)!)
                 .ok_or(ElabErr.InvalidType)!;
-        return error ElabErr.TypeMismatch while fc.pool.tag_of(result.core) != RawTermTag.optional;
-
+        return error self
+            .propagate_failure(
+                .TypeMismatch,
+                "cannot propagate `?` into a non-optional return type",
+            ) while fc.pool.tag_of(result.core) != RawTermTag.optional;
         let value = self.check(self.child(n, 0usize)!, null)!;
         let subject = self.value_operand(self.value_type(value)).ok_or(ElabErr.InvalidType)!;
-        return error ElabErr.TypeMismatch while fc.pool.tag_of(subject.core) != RawTermTag.optional;
 
+        return error self
+            .reject(
+                .TypeMismatch,
+                luna_base.diag_codes.E6002,
+                "`?` requires an optional value",
+            ) while fc.pool.tag_of(subject.core) != RawTermTag.optional;
         let inner = self.operand_type(subject).ok_or(ElabErr.InvalidType)!;
         let slot = self.declare(SymId.empty, inner, false, false)!;
         let _ = self.unit.*.slots.pop();
@@ -439,7 +652,15 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
     fn transfer(*self, n: HirNode, tag: HirExprTag, operand: ?HirNodeId) -> !ElabErr ExprId {
         let never = ty(TermId.ty_noreturn);
         if tag == .resume_expr {
-            let expected? = self.resume_type.* else { return error ElabErr.InvalidControlFlow; }
+            let expected? = self.resume_type.* else {
+                return error self
+                    .reject(
+                        .InvalidControlFlow,
+                        luna_base.diag_codes.E2244,
+                        "`resume` is only valid inside an effect handler arm",
+                    );
+            }
+
             let payload = if operand.is_none() {
                 return error ElabErr.TypeMismatch while expected.core != TermId.ty_void;
                 self.emit(n, RawOp.unit, 0u64, expected)
@@ -453,7 +674,12 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             var value: ?ExprId = null;
 
             if operand is payload? do {
-                value = self.check(payload, self.returns.*)!;
+                let previous = self.result_context.*;
+                self.result_context.* = true;
+
+                let checked = self.check(payload, self.returns.*);
+                self.result_context.* = previous;
+                value = checked!;
             } else {
                 if self.returns.* is required? do {
                     if required.core != TermId.ty_void {

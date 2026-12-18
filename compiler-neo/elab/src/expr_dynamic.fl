@@ -34,7 +34,17 @@ impl:dynamic_dispatch Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPha
         binder.evidence = self.unit.*;
 
         var terms = Vec<TermId>.new();
-        let iface = infra_impls.trait_head(binder.ref, mut_args, terms.ref, .subject = subject.core)!;
+        let iface = infra_impls.trait_head(binder.ref, mut_args, terms.ref, .subject = subject.core)! {
+            err =>
+                return error self
+                    .reject(
+                        err,
+                        luna_base.diag_codes.E2265,
+                        "expected a trait in `.dyn(...)`",
+                        .at = self.input.*.span(mut_args),
+                    ),
+        }
+
         let trait_row = fc.decls.source(iface).ok_or(ElabErr.InvalidType)!;
         return error ElabErr.InvalidType while trait_row.owner.item_tag != .trait_def
             or trait_row.owner.modifiers.is_comptime;
@@ -45,10 +55,17 @@ impl:dynamic_dispatch Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPha
         }
 
         let slot = self.unit.*.body.body.witnesses_slice().len().as(u32);
-        let record =
-            self.trial_method(subject, iface, arguments.as_slice(), true)!.ok_or(ElabErr.InvalidCall)!;
-        return error ElabErr.InvalidType while not record.env_deliveries.is_empty();
+        let record? = self.trial_method(subject, iface, arguments.as_slice(), true)! else {
+            return error self
+                .reject(
+                    .InvalidCall,
+                    luna_base.diag_codes.E2237,
+                    "cannot cast this value to the requested dynamic trait",
+                    .hint = "provide a compatible runtime trait implementation",
+                );
+        }
 
+        return error ElabErr.InvalidType while not record.env_deliveries.is_empty();
         let erased = ty(fc.pool.application(RawTermTag.trait_object, iface, terms.as_slice()));
         let out = if borrowed.is_some() { self.pointer_to(erased) } else { erased }
         let words =
@@ -87,8 +104,18 @@ impl:dynamic_dispatch Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPha
         let generic = fc.pool.tag_of(core) == RawTermTag.trait_object;
         let index = if generic { fc.pool.extra_word(core, 0usize).unwrap() } else { fc.pool.data_of(core) }
         let iface = DeclId.new(index).ok_or(ElabErr.InvalidType)!;
-        let member =
-            self.method_id(iface, head.name.ok_or(ElabErr.InvalidCall)!).ok_or(ElabErr.UnknownName)!;
+        let name = head.name.ok_or(ElabErr.InvalidCall)!;
+        let member? = self.method_id(iface, name) else {
+            return error self
+                .missing_member(
+                    self.child(n, 0usize)!,
+                    self.value_type(receiver),
+                    name,
+                    "method",
+                    .iface = iface,
+                );
+        }
+
         let info = fc.decls.source(member).ok_or(ElabErr.InvalidDeclaration)!;
         return error ElabErr.InvalidCall while info.owner.modifiers.is_comptime
             or self.member_binder(member)!;

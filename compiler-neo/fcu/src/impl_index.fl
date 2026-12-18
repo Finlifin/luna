@@ -165,6 +165,42 @@ impl ImplIndexBuilder {
         r
     }
 
+    -- Exact overlap can be rejected before an implementation is ever
+    -- queried. Different conditions still require the solver at use sites.
+    pub fn duplicate_header(*self, e: ImplEntry) -> ?DeclId {
+        return null while e.inherent or e.name.is_some();
+        for i in 0usize..self.candidates.len() {
+            let prior = self.candidates.get(i).unwrap().entry;
+            continue while prior.inherent
+                or prior.name.is_some()
+                or prior.trait_decl != e.trait_decl
+                or prior.subject != e.subject
+                or prior.params != e.params
+                or prior.priority != e.priority
+                or prior.args.len != e.args.len
+                or prior.constraints.len != e.constraints.len;
+            continue while prior.phase != e.phase and prior.phase != .two_phase and e.phase != .two_phase;
+
+            var equal = true;
+            for j in 0usize..e.args.len_usize() {
+                equal =
+                    equal
+                        and self.terms.get(prior.args.start_usize() + j)
+                            == self.terms.get(e.args.start_usize() + j);
+            }
+
+            for j in 0usize..e.constraints.len_usize() {
+                equal =
+                    equal
+                        and self.obligations.get(prior.constraints.start_usize() + j)
+                            == self.obligations.get(e.constraints.start_usize() + j);
+            }
+
+            return prior.impl_decl while equal;
+        }
+        null
+    }
+
     pub fn add(*self, head: u32, e: ImplEntry) -> bool
     where
         outcomes

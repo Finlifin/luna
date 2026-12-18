@@ -600,6 +600,26 @@ impl:intrinsic_calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
             return self.object_call(n, d, op);
         }
 
+        -- A staged diagnostic is a VM side effect. Keep it in the body
+        -- until the call actually runs, including inside conditional code.
+        if name == "compile_error" {
+            let declared = self.signature(d)!;
+            let core = sigs.function_core(fc, declared).ok_or(ElabErr.InvalidDeclaration)!;
+            return error ElabErr.InvalidDeclaration while fc.pool.tag_of(declared)
+                != RawTermTag.comptime_function
+                or fc.pool.extra_word(core, 1usize) != 1u32
+                or self.signature_term(core, 0usize)! != TermId.ty_noreturn
+                or self.signature_term(core, 2usize)! != TermId.ty_str;
+            return error ElabErr.InvalidCall while n.children.len_usize() != 2usize;
+
+            let mark = self.unit.*.body.checkpoint();
+            let message = self.check(self.child(n, 1usize)!, ty(TermId.ty_str))!;
+            let call =
+                self.emit(n, RawOp.compile_error, message.raw_u32().as(u64), ty(TermId.ty_noreturn))!;
+            return self.fold_call(n, call, mark) while self.phase() == .runtime_phase;
+
+            return call;
+        }
         let op? = IntrinsicOperation.from_names("builtin", name) else { return self.call(n, want, null); }
         let declared = self.signature(d)!;
         let unqualified = if fc.pool.tag_of(declared) == RawTermTag.pure_function {

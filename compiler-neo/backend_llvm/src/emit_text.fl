@@ -100,6 +100,7 @@ test string_intrinsics_guard_utf8_boundaries_and_out_of_range_loads {
     info.intrinsics.push(CodegenIntrinsic { family: family, variant: 3u32, operation: .str_byte_length });
     for i in 0usize..4usize {
         var u = emit_data.test_unit(pool.ref);
+        u.unsafe_function = true;
         let text = u.append(RawIirOp.lit_str, key.raw_u32().as(u64), text_id, env, span);
         let index = u.append(RawIirOp.lit_u64, if i == 0usize { 0u64 } else { 2u64 }, wide, env, span);
         let size_inputs = [text];

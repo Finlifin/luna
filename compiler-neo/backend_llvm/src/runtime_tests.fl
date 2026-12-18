@@ -288,6 +288,7 @@ fn scoped_module(ctx: *llvm_kit.Context, m: *llvm_kit.Module, original: CodegenC
     let scope = [owner, get, put, handled];
     let install = u.encode(scope.as_slice(), Slice<u32>.empty());
     u.root = u.append(RawIirOp.effect_using, install, u.return_ty, e, s);
+    u.non_direct_effect_verified = true;
     luna_iir.verify_iir_unit(u.ref, pool.ref).unwrap();
 
     var units = Vec<IirUnit<>>.new();

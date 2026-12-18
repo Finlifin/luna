@@ -3,11 +3,12 @@
     import paths. Fresh and extended sessions allocate IDs in the same order.
     The frozen prefix stays read-only across downstream edits.
 -}
+use construction.MacroRegistry;
+use diagnostics.{duplicate, report}
 use expansion.{Changes, expand_file}
 use imports.{Import, collect_import, link_imports}
 use luna_base.{
     CompilerDiag,
-    DiagCode,
     DiagSpan,
     ExtraSlice,
     ModuleId,
@@ -16,10 +17,12 @@ use luna_base.{
     SymId,
     Visibility,
     deliver_domain_alloc,
+    diag_codes,
     emit_diag,
 }
 use luna_lex.{TokenId, tokenize_file}
 use luna_syntax.{AstId, AstNodeView, AstTag, AstTree, parse_file}
+use macros.MacroBudget;
 use ordered_map.OrderedSet;
 use preludes.{inject_preludes, register_preludes}
 use scopes.{
@@ -43,11 +46,13 @@ struct AstInput where quote map: *SourceMap, quote file: FileId {
 }
 
 struct Context {
+    macro_limits: MacroBudget,
     strings: *StringPool<>,
     sources: *SourceMap<>,
 }
 
 struct Builder {
+    registry: MacroRegistry = MacroRegistry.new(),
     recover: bool = false,
     tree: ModuleTree<>,
     imports: Vec<Import>,
@@ -257,13 +262,31 @@ impl Builder {
         null
     }
 
+    fn report_error(*self, diag: CompilerDiag<>) -> #emit_diag void {
+        macro_diagnostics.forward(diag, self.tree.expansions.as_slice())#
+    }
+
     fn register_ast(
         *self,
         input: AstInput<map, file>,
         module: ModuleId,
         .standalone: bool = false,
     ) -> #emit_diag !ResolveErr void where quote map: *SourceMap, quote file: FileId {
-        self.index_items(input.tree)!;
+        self.index_items(input.tree)! {
+            .ParseFailed => {
+                self
+                    .report_error(
+                        report(
+                            diag_codes.E4003,
+                            DiagSpan.new(file, 0u32, 0u32),
+                            "malformed declaration while resolving this file",
+                            "Check earlier parse errors and the declaration boundaries.",
+                        ),
+                    )#;
+                return error ResolveErr.ParseFailed;
+            },
+        }
+
         var queue = Vec<Tuple<ModuleId, AstId, u32>>.new();
         for i in 0usize..input.tree.top_levels().len() {
             let entry = input.tree.top_levels()[i].*;
@@ -278,44 +301,56 @@ impl Builder {
             let rel? = input.tree.rel_span(node) else { return error ResolveErr.ParseFailed; }
             let (start, length) = rel.to_file_range(origin).unwrap_or((origin, 0u32));
             let span = DiagSpan.new(file, start, length, .expansion = rel.expansion_id());
+            var name_site = span;
+
+            if input.tree.focus_token(node) is focus? do {
+                name_site = input.tree.token_span(focus).unwrap_or(span);
+            }
+
+            let key = ExportSlotKey { module: scope, name: input.tree.symbol(node).unwrap_or(SymId.empty) }
             let result = self.item(input.tree, scope, node, span)! {
                 .DuplicateName => {
-                    emit_diag(
-                        CompilerDiag<>
-                            .new(
-                                DiagCode.new(4001u16),
-                                .error_sev,
-                                span,
-                                "duplicate declaration in this module",
-                            ),
-                    )#;
+                    self.report_error(duplicate(name_site, self.tree.slots.get(key)))#;
                     continue while self.recover.*;
 
                     return error ResolveErr.DuplicateName;
                 },
                 .UnknownModule => {
-                    emit_diag(
-                        CompilerDiag<>
-                            .new(DiagCode.new(4002u16), .error_sev, span, "missing module source"),
-                    )#;
+                    self
+                        .report_error(
+                            report(
+                                diag_codes.E4002,
+                                name_site,
+                                "missing module source",
+                                "Check the module name and its source file.",
+                            ),
+                        )#;
                     return error ResolveErr.UnknownModule while not standalone and not self.recover.*;
                     continue;
                 },
 
                 .PublicGlobImport => {
-                    emit_diag(
-                        CompilerDiag<>
-                            .new(
-                                DiagCode.new(4015u16),
-                                .error_sev,
+                    self
+                        .report_error(
+                            report(
+                                diag_codes.E4015,
                                 span,
                                 "public glob import is forbidden",
+                                "Re-export specific names or remove the public visibility modifier.",
                             ),
-                    )#;
+                        )#;
                     continue while self.recover.*;
 
                     return error ResolveErr.PublicGlobImport;
                 },
+            }
+
+            if input.tree.symbol(node).is_some() {
+                if self.tree.slots.get_ref(key) is binding? do {
+                    if binding.declaration.*.is_none() {
+                        binding.declaration.* = name_site;
+                    }
+                }
             }
 
             let inner? = result else { continue; }
@@ -330,27 +365,56 @@ impl Builder {
         strings: *StringPool<>,
         module: ModuleId,
         depth: usize,
+        budget: *MacroBudget,
+        source: *PackageSources,
     ) -> #emit_diag !ResolveErr ?Changes where quote map: *SourceMap, quote file: FileId {
         var failed = false;
         let result = tokenize_file<map, file>(strings)# {
             emit_diag(d) => {
                 failed = failed or d.severity == .error_sev;
-                emit_diag(d)#;
+
+                if depth == 0usize or d.severity == .error_sev {
+                    macro_diagnostics.forward(d, self.tree.expansions.as_slice())#;
+                }
             },
         }
 
         var tokens = result! {
-            _ => return error ResolveErr.ParseFailed,
+            _ => {
+                emit_diag(
+                    report(
+                        diag_codes.E4004,
+                        DiagSpan.new(file, 0u32, 0u32),
+                        "cannot read module tokens",
+                        "Check that the source file is available and within lexer limits.",
+                    ),
+                )#;
+
+                return error ResolveErr.ParseFailed;
+            },
         }
 
         var ast = parse_file(tokens.ref, strings)# {
             emit_diag(d) => {
                 failed = failed or d.severity == .error_sev;
-                emit_diag(d)#;
+
+                if depth == 0usize or d.severity == .error_sev {
+                    macro_diagnostics.forward(d, self.tree.expansions.as_slice())#;
+                }
             },
         }
 
         if failed {
+            if depth == 0usize and not self.tree.get(module).unwrap().is_pkg_root {
+                emit_diag(
+                    report(
+                        diag_codes.E4004,
+                        DiagSpan.new(file, 0u32, 0u32),
+                        "failed to parse module file",
+                        "Fix the lexical or syntax errors in this module.",
+                    ),
+                )#;
+            }
             return error ResolveErr.ParseFailed while not self.recover.*;
 
             -- Publish recovered bindings for navigation only. Never execute
@@ -359,7 +423,18 @@ impl Builder {
 
             return null;
         }
-        let changes = expand_file(ast.ref, tokens.ref, self.tree.expansions.len(), depth)! {
+        let changes = expand_file(
+            ast.ref,
+            tokens.ref,
+            self.tree.expansions.as_slice(),
+            module,
+            strings,
+            depth,
+            budget,
+            self.registry,
+            source,
+            self.tree.files[self.tree.get(module).unwrap().files.start_usize()].*,
+        )#! {
             err => return error ResolveErr.MacroFailed(err),
         }
 
@@ -381,13 +456,12 @@ impl Builder {
                 .DuplicateName => {
                     let span = DiagSpan.new(packages[index].entry.*, 0u32, 0u32);
                     emit_diag(
-                        CompilerDiag<>
-                            .new(
-                                DiagCode.new(4001u16),
-                                .error_sev,
-                                span,
-                                "duplicate module or dependency name",
-                            ),
+                        report(
+                            diag_codes.E4001,
+                            span,
+                            "duplicate module or dependency name",
+                            "Check file mappings and package aliases for conflicts.",
+                        ),
                     )#;
 
                     return error ResolveErr.DuplicateName;
@@ -401,13 +475,42 @@ impl Builder {
 
                 var current = self.tree.files[meta.files.start_usize()].*;
                 var depth = 0usize;
+                var budget = ctx.macro_limits;
+
                 while true {
                     let map = ctx.sources;
                     let file = current;
-                    let changes? = self.process<map, file>(ctx.strings, meta.id, depth)#! else { break; }
+                    let changes? = self
+                        .process<
+                            map,
+                            file>(ctx.strings, meta.id, depth, budget.ref, packages[index])#! else {
+                        break;
+                    }
+
                     current = changes.publish(ctx.sources, ctx.strings, self.tree)!;
                     depth += 1usize;
                 }
+            }
+        }
+
+        for i in 0usize..packages.len() {
+            let source = packages[i];
+            for j in 0usize..source.dependencies.len() {
+                let (alias, id, fallback) = source.dependencies[j].*;
+                continue while self.tree.package_root(id).is_some() and (fallback or id != source.pkg.*);
+
+                let message =
+                    std.fmt.format("invalid package dependency '{}'", ctx.strings.get(alias).unwrap_or(""));
+                emit_diag(
+                    report(
+                        diag_codes.E4010,
+                        DiagSpan.new(source.entry.*, 0u32, 0u32),
+                        message.as_str(),
+                        "Check that the dependency graph contains a distinct package for this alias.",
+                    ),
+                )#;
+
+                return error ResolveErr.UnknownModule;
             }
         }
 
@@ -457,6 +560,8 @@ pub fn build_package_set_base(
     sources: *SourceMap<>,
     strings: *StringPool<>,
     .recover: bool = false,
+    .macro_limits: MacroBudget = MacroBudget {},
+    .macro_registry: MacroRegistry = MacroRegistry.new(),
 ) -> #emit_diag !ResolveErr PackageSetBase<>
 where
     outcomes
@@ -468,11 +573,15 @@ where
 {
     var b = Builder.new(ModuleTree<>.new());
     b.recover = recover;
-    b.add_packages(packages, Context { strings: strings, sources: sources })#!;
+    b.registry = macro_registry;
+    b.registry.prepare()#! {
+        err => return error ResolveErr.MacroFailed(err),
+    }
+    b.add_packages(packages, Context { strings: strings, sources: sources, macro_limits: macro_limits })#!;
     let next_scope = b.ref.tree.module_count().as(u32);
     let next_decl = b.ref.tree.items.len().as(u32);
     var tree = b.tree;
-    link_imports(tree.ref, b.imports, .standalone = recover)#! {
+    link_imports(tree.ref, strings, b.imports, .standalone = recover)#! {
         .MissingImport if recover => {},
         err => return error err,
     }
@@ -485,6 +594,8 @@ pub fn extend_package_set(
     packages: Slice<PackageSources>,
     sources: *SourceMap<>,
     strings: *StringPool<>,
+    .macro_limits: MacroBudget = MacroBudget {},
+    .macro_registry: MacroRegistry = MacroRegistry.new(),
 ) -> #emit_diag !ResolveErr ResolvedPackageSet<>
 where
     outcomes
@@ -495,9 +606,13 @@ where
             and system(),
 {
     var b = Builder.new(copy_base(base));
-    b.add_packages(packages, Context { strings: strings, sources: sources })#!;
+    b.registry = macro_registry;
+    b.registry.prepare()#! {
+        err => return error ResolveErr.MacroFailed(err),
+    }
+    b.add_packages(packages, Context { strings: strings, sources: sources, macro_limits: macro_limits })#!;
     var tree = b.tree;
-    link_imports(tree.ref, b.imports)#!;
+    link_imports(tree.ref, strings, b.imports)#!;
     ResolvedPackageSet<> { tree: tree, upstream_decl_end: base.next_decl_raw.* }
 }
 
@@ -526,7 +641,7 @@ where
     builder.attach(root, file)!;
     builder.register_ast(AstInput<map, file> { tree: ast }, root, .standalone = true)#!;
     var tree = builder.tree;
-    link_imports(tree.ref, builder.imports, .standalone = true)#! {
+    link_imports(tree.ref, strings, builder.imports, .standalone = true)#! {
         .MissingImport => {},
     }
     ResolvedPackageSet<> { tree: tree, upstream_decl_end: 0u32 }

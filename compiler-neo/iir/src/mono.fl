@@ -22,6 +22,18 @@ pub enum MonoErr {
 
 derive Clone, Copy, Eq, Debug for MonoErr;
 
+impl MonoErr {
+    pub fn description(self) -> str {
+        self match {
+            .InvalidArgument => "the supplied generic arguments do not form a concrete instance",
+            .MissingBody => "the requested function body is unavailable",
+            .InvalidWitness => "the selected implementation could not be resolved",
+            .DanglingEnvironment => "a runtime dependency has no value in this instance",
+            .InstanceBudgetExceeded => "the function instance limit was exceeded",
+        }
+    }
+}
+
 pub struct Instance {
     pub key: MonoKey,
     pub physical: PhysicalCodegenKey,

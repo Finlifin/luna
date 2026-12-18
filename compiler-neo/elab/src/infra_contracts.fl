@@ -505,7 +505,13 @@ fn explicit_cell(
     let m = ty(TermId.ty_memory_view);
 
     if take.kind == .take_cell {
-        return error ElabErr.InvalidExpression while not (role
+        return error state
+            .reject(
+                .InvalidExpression,
+                luna_base.diag_codes.E2250,
+                "`'cell` requires a place expression",
+                .at = state.input.*.span(id),
+            ) while not (role
             matches .resolved_def
             or .resolved_local
             or .resolved_param
@@ -540,7 +546,12 @@ fn explicit_cell(
     return error ElabErr.InvalidType while take.kind != .take_ref_cell;
     let p = spec_views.referent(state, row, state.check(target, null)!)!;
     let operand = state.value_operand(state.value_type(p)).ok_or(ElabErr.InvalidType)!;
-    return error ElabErr.InvalidType while state.pointee(operand).is_none();
+    return error state
+        .reject(
+            .InvalidType,
+            luna_base.diag_codes.E2251,
+            "`'refcell` requires a pointer operand",
+        ) while state.pointee(operand).is_none();
     var at = u32.MAX;
 
     if row.children.len == 2u32 {
@@ -632,6 +643,17 @@ fn effect_word(
     return error ElabErr.BudgetExhausted while depth >= 128u32;
     let n = state.node(id);
     let result = ty(TermId.ty_memory_effect);
+
+    if state.kind(id) == .binary and op<fc>(state.input.*, id) == "or" {
+        return error state
+            .reject(
+                .InvalidExpression,
+                luna_base.diag_codes.E2252,
+                "MemoryEffect values compose with `and`",
+                .at = state.input.*.span(id),
+                .hint = "replace `or` with `and`",
+            );
+    }
 
     if state.kind(id) == .binary and op<fc>(state.input.*, id) == "and" {
         let a = effect_word(state, state.child(n, 0usize)!, depth + 1u32)!;
@@ -1017,7 +1039,19 @@ fn check_branch(
         state.unit.*.ptc.assume(.ty_neq(a, b));
     }
 
+    let index = state.facts.len();
+    state
+        .facts
+        .push(
+            diagnostics.Refinement {
+                left: a,
+                right: b,
+                equal: truth,
+                condition: state.input.*.span(state.site.*),
+            },
+        );
     let result = state.check(item, want);
+    state.facts[index].active.* = false;
     state.unit.*.ptc.rollback(mark);
     result
 }

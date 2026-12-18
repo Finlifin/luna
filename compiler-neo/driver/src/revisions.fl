@@ -154,6 +154,7 @@ impl Revision {
             let rel = file.node(owner.node).unwrap().span;
             let origin = if rel.is_expansion() { start } else { start - rel.rel_start }
             let source = DeclSource {
+                declaration: file.diag_span(owner.node),
                 pkg: file.pkg.*,
                 byte_origin: origin,
                 file: file.file.*,

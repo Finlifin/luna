@@ -6,9 +6,9 @@
 use bytes.AsciiByte;
 use cursor.Cursor;
 use errors.{LexErr, LexicalErr}
-use luna_base.{CompilerDiag, DiagCode, DiagSpan, emit_diag}
+use luna_base.{CompilerDiag, DiagSpan, emit_diag}
 use source_map.FileId;
-use std.mem.{AllocErr, Allocator}
+use std.mem.{AllocErr, Allocator, DefaultAllocator, deliver_alloc}
 use std.prelude.*;
 use stream.LexMode;
 use token.TokenKind;
@@ -63,14 +63,60 @@ impl:scan Cursor {
         }
     }
 
-    fn read_step(*self, mode: LexMode, file: FileId) -> #emit_diag Step {
+    fn read_step(*self, mode: LexMode, file: FileId, opener: u32) -> #emit_diag Step {
         let start = self.pos.*;
         self.next_step(mode)! {
             _ as fault => {
                 self.recover(fault, start, mode);
-                let (number, msg) = fault.describe();
+
+                let (code, msg) = fault.describe();
                 let span = DiagSpan.new(file, start.as(u32), (self.pos.* - start).as(u32));
-                emit_diag(CompilerDiag<>.new(DiagCode.new(number), .error_sev, span, msg))#;
+                var diag = CompilerDiag<>.new(code, .error_sev, span, msg);
+                deliver_alloc<DefaultAllocator.default>(diag.try_add_help(fault.help()));
+
+                if fault.delimiter() is closer? do {
+                    let begin = if fault == .UnterminatedInterpolation or mode == LexMode.in_string {
+                        opener
+                    } else {
+                        span.start
+                    }
+
+                    let width =
+                        (fault == .UnterminatedComment or fault == .UnterminatedInterpolation)
+                            .select(2u32, 1u32);
+                    deliver_alloc<
+                        DefaultAllocator.default>(
+                        diag.try_add_label(span, "missing closing delimiter", .is_primary = true),
+                    );
+                    deliver_alloc<
+                        DefaultAllocator.default>(
+                        diag.try_add_label(DiagSpan.new(file, begin, width), "opened here"),
+                    );
+
+                    let insertion = DiagSpan.new(file, span.end(), 0u32);
+                    deliver_alloc<
+                        DefaultAllocator.default>(
+                        diag
+                            .try_add_suggestion(
+                                insertion,
+                                closer,
+                                "insert closing delimiter",
+                                .applicability = "maybe-incorrect",
+                            ),
+                    );
+                }
+
+                if fault == .UnterminatedComment {
+                    deliver_alloc<DefaultAllocator.default>(
+                        diag
+                            .try_add_note(
+                                "Block comments nest. Each opening delimiter requires its own closing "
+                                "delimiter.",
+                            ),
+                    );
+                }
+
+                emit_diag(diag)#;
                 Step.token(.invalid)
             },
         }
@@ -79,10 +125,19 @@ impl:scan Cursor {
 
 -- A frame represents one suspended string. On entering its expression
 -- the same frame changes role to count unmatched ordinary braces.
+struct StringFrame {
+    mode: LexMode,
+    start: u32,
+    interpolation: u32,
+}
+
+derive Clone, Copy for StringFrame;
+
 fn update_modes(
-    stack: *Vec<LexMode, .A = A, .allocator = alloc>,
+    stack: *Vec<StringFrame, .A = A, .allocator = alloc>,
     kind: TokenKind,
     limit: usize,
+    start: u32,
 ) -> ![AllocErr, LexErr] void
 where
     A: Type,
@@ -91,16 +146,17 @@ where
 {
     if kind == TokenKind.lit_str_start {
         return error LexErr.InterpolationDepthExceeded while stack.len() >= limit;
-        stack.try_push(.in_string)!;
+        stack.try_push(StringFrame { mode: .in_string, start: start, interpolation: start })!;
         return;
     }
 
     let top? = stack.last() else { return; }
     let last = stack.len() - 1usize;
-    top match {
+    top.mode match {
         .in_string => {
             if kind == TokenKind.interp_start {
-                stack.set(last, LexMode.in_interp { brace_depth: 0u32 });
+                stack[last].mode.* = LexMode.in_interp { brace_depth: 0u32 }
+                stack[last].interpolation.* = start;
             }
 
             if kind == TokenKind.lit_str_end or kind == TokenKind.invalid {
@@ -111,15 +167,15 @@ where
         .in_interp { brace_depth } => {
             kind match {
                 .interp_end => {
-                    stack.set(last, LexMode.in_string);
+                    stack[last].mode.* = LexMode.in_string;
                 },
 
                 .punct_lbrace => {
-                    stack.set(last, LexMode.in_interp { brace_depth: brace_depth + 1u32 });
+                    stack[last].mode.* = LexMode.in_interp { brace_depth: brace_depth + 1u32 }
                 },
 
                 .punct_rbrace => {
-                    stack.set(last, LexMode.in_interp { brace_depth: brace_depth - 1u32 });
+                    stack[last].mode.* = LexMode.in_interp { brace_depth: brace_depth - 1u32 }
                 },
 
                 _ => {},

@@ -291,15 +291,16 @@ impl:reflection Vm {
         i: Inst,
         tail: Slice<u32>,
     ) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr ComptimeVal {
-        return error ComptimeErr.InvalidBody while tail.len() != 2usize;
+        return error ComptimeErr.InvalidBody while tail.len() != 3usize;
+        let owner = luna_base.DeclId.new(tail[2usize].*).ok_or(ComptimeErr.InvalidBody)!;
         let operand = self.get(f, i.x)!;
         let n = self.index_of(operand)!;
         let msg? = SymId.new(n) else { return error ComptimeErr.InvalidValue; }
         let span = ItemRelSpan { rel_start: tail[0usize].*, rel_len: tail[1usize].* }
         let event: ComptimeSideEffect = if i.op == 140u8 {
-            .emit_compile_err { span: span, msg: msg }
+            .emit_compile_err { owner: owner, span: span, msg: msg }
         } else {
-            .emit_compile_warn { span: span, msg: msg }
+            .emit_compile_warn { owner: owner, span: span, msg: msg }
         }
         self.replayable.* = false;
         let result = comptime_side_effect(event)#!;

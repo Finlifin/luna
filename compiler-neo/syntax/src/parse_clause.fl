@@ -5,6 +5,7 @@
 -}
 use ast.AstTag;
 use cursor.Cursor;
+use luna_base.diag_codes;
 use luna_lex.TokenKind;
 use parser.{ParseBoundary, ParseCheckpoint}
 use source_map.{FileId, SourceMap}
@@ -93,7 +94,18 @@ where
     }
 
     fn result_and_clauses(*self) -> !AllocErr void {
-        if self.eat(.punct_arrow) {
+        if self.peek() == TokenKind.punct_colon {
+            self
+                .advice(
+                    diag_codes.E2006,
+                    self.site(self.pos.*),
+                    "return types follow an arrow",
+                    "Replace ':' with '->'.",
+                    " -> ",
+                )!;
+            self.bump();
+            self.expr(0u8, .stop_before_outer_block)!;
+        } else if self.eat(.punct_arrow) {
             self.expr(0u8, .stop_before_outer_block)!;
         }
         self.clauses()

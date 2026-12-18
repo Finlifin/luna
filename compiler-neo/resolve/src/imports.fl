@@ -3,9 +3,11 @@
     The pending list contains only named references and local globs, never
     inferred reexports. A cycle cannot manufacture a new binding.
 -}
-use luna_base.{CompilerDiag, DiagCode, DiagSpan, ModuleId, SymId, Visibility, emit_diag}
+use diagnostics.{duplicate, inaccessible, label, report}
+use luna_base.{CompilerDiag, DiagSpan, ModuleId, StringPool, SymId, Visibility, diag_codes, emit_diag}
 use luna_lex.{TokenId, TokenKind}
 use luna_syntax.{AstId, AstTree}
+use ordered_map.{OrderedMap, OrderedSet}
 use scopes.{BindingTarget, ExportSlotKey, ImportKind, ModuleTree, PathAnchor, ResolveErr, Slot}
 use source_map.{FileId, SourceMap}
 use std.mem.{AllocErr, Allocator, DefaultAllocator}
@@ -17,6 +19,7 @@ struct Import {
     vis: Visibility,
     anchor: PathAnchor,
     names: Vec<SymId>,
+    segments: Vec<DiagSpan>,
     kind: ImportKind,
     alias: ?SymId,
 }
@@ -41,6 +44,7 @@ fn path_anchor(
 struct PathPart {
     node: AstId,
     prefix: Vec<SymId>,
+    sites: Vec<DiagSpan>,
 }
 
 fn collect_import(
@@ -59,7 +63,7 @@ fn collect_import(
     let item_span? = ast.rel_span(item) else { return error ResolveErr.InvalidPath; }
     let origin = span.start.checked_sub(item_span.rel_start);
     var pending = Vec<PathPart>.new();
-    pending.push(PathPart { node: path, prefix: Vec<SymId>.new() });
+    pending.push(PathPart { node: path, prefix: Vec<SymId>.new(), sites: Vec<DiagSpan>.new() });
 
     while not pending.is_empty() {
         let part = pending.pop().unwrap();
@@ -68,6 +72,15 @@ fn collect_import(
         let name? = ast.symbol(node) else { return error ResolveErr.InvalidPath; }
         route.push(name);
 
+        var sites = part.sites;
+        let mut_first? = ast.first_token(node) else { return error ResolveErr.InvalidPath; }
+        var first = mut_first;
+
+        while ast.token_kind(first) matches .punct_dot? or .punct_at? {
+            first = TokenId.new(first.raw_u32() + 1u32).ok_or(ResolveErr.InvalidPath)!;
+        }
+
+        sites.push(ast.token_span(first).unwrap_or(span));
         var alias: ?SymId = null;
         var group = false;
 
@@ -76,7 +89,12 @@ fn collect_import(
             ast.tag(child) match {
                 .aux_path? => group = true,
                 .aux_opt_arg? => alias = ast.symbol(child),
-                .expr_ident? => route.push(ast.symbol(child).unwrap()),
+                .expr_ident? => {
+                    let sym? = ast.symbol(child) else { return error ResolveErr.InvalidPath; }
+                    route.push(sym);
+                    sites.push(ast.token_span(ast.first_token(child).unwrap()).unwrap_or(span));
+                },
+
                 _ => return error ResolveErr.InvalidPath,
             }
         }
@@ -86,7 +104,7 @@ fn collect_import(
             for i in 0usize..ast.child_count(node) {
                 let child = ast.child(node, ast.child_count(node) - 1usize - i).unwrap();
                 continue while ast.tag(child) != .aux_path;
-                pending.push(PathPart { node: child, prefix: route.clone() });
+                pending.push(PathPart { node: child, prefix: route.clone(), sites: sites.clone() });
             }
             continue;
         }
@@ -119,6 +137,7 @@ fn collect_import(
                     vis: vis,
                     anchor: anchor,
                     names: route,
+                    segments: sites,
                     kind: kind,
                     alias: alias,
                 },
@@ -215,41 +234,257 @@ impl:resolve_imports ModuleTree<.A = A, .allocator = alloc> where A :- Allocator
     }
 }
 
-fn apply_import(tree: *ModuleTree<>, item: *Import) -> !ResolveErr bool {
-    let scope = item.scope.*;
-    let vis = item.vis.*;
-    let kind = item.kind.*;
-    let names = item.names.as_slice();
-    let last = names[names.len() - 1usize].*;
-    let name = item.alias.*.unwrap_or(last);
-    let found? = luna_base
-        .deliver_domain_alloc<
-            DefaultAllocator.default>(ResolveErr, tree.walk(scope, item.anchor.*, names))! else {
-        return false;
+fn report_import(tree: *ModuleTree<>, diag: CompilerDiag<>) -> #emit_diag void {
+    macro_diagnostics.forward(diag, tree.expansions.as_slice())#
+}
+
+impl Import {
+    fn binding(*self) -> ExportSlotKey {
+        ExportSlotKey { module: self.scope.*, name: self.alias.*.unwrap_or(self.names.last().unwrap()) }
     }
-    if kind == ImportKind.glob {
-        let source = tree.as_module(found.entry.target)!;
-        luna_base
-            .deliver_domain_alloc<DefaultAllocator.default>(ResolveErr, tree.add_glob(scope, source, vis))!;
-        return true;
+
+    -- Return a dependency only when a specific path segment is missing.
+    -- A partially linked import is retried after the next successful round.
+    fn apply(
+        *self,
+        tree: *ModuleTree<>,
+        strings: *StringPool<>,
+        standalone: bool,
+    ) -> #emit_diag !ResolveErr ?Missing {
+        let caller = self.scope.*;
+        var scope = tree.anchor_scope(caller, self.anchor.*)! {
+            .InvalidPath => {
+                report_import(
+                    tree,
+                    report(
+                        diag_codes.E4002,
+                        self.span.*,
+                        "unavailable parent module in import path",
+                        "Check the number of leading dots in this import.",
+                    ),
+                )#;
+
+                return error ResolveErr.InvalidPath;
+            },
+        }
+
+        var lexical = self.anchor.* == PathAnchor.local_anchor;
+        let glob = self.kind.* == ImportKind.glob;
+        var invalid = false;
+
+        for i in 0usize..self.names.len() {
+            let name = self.names[i].*;
+            let site = self.segments[i].*;
+            let text = strings.get(name).unwrap_or("");
+            let key = ExportSlotKey { module: scope, name: name }
+            let result = if lexical {
+                luna_base
+                    .deliver_domain_alloc<DefaultAllocator.default>(ResolveErr, tree.lexical(caller, name))
+            } else {
+                tree.member(caller, scope, name)
+            }
+
+            let found = result! {
+                .PrivateImport => {
+                    let slot? = tree.slots.get(key) else { return error ResolveErr.PrivateImport; }
+
+                    if not invalid {
+                        report_import(tree, inaccessible(site, text, slot))#;
+                    }
+
+                    invalid = true;
+                    slot
+                },
+
+                .AmbiguousName => {
+                    report_import(
+                        tree,
+                        tree.name_conflict(caller, null, name, site, text, .importing = true),
+                    )#;
+
+                    return error ResolveErr.AmbiguousName;
+                },
+            }
+
+            let slot? = found else { return Missing { key: key, site: site, lexical: lexical } }
+            let last = i + 1usize == self.names.len();
+            if not last or glob {
+                scope = tree.as_module(slot.entry.target)! {
+                    .InvalidPath => {
+                        let message = std.fmt.format("'{}' is not a module or container", text);
+                        var diag =
+                            report(
+                                diag_codes.E4014,
+                                site,
+                                message.as_str(),
+                                "Import the value directly or use a module path.",
+                            );
+                        label(diag.ref, slot.declaration, "value declared here");
+                        report_import(tree, diag)#;
+
+                        return error ResolveErr.InvalidPath;
+                    },
+                }
+
+                lexical = false;
+                continue;
+            }
+
+            let vis = self.vis.*;
+            let reexport = vis == .public and slot.entry.decl_vis != .public;
+            if reexport and not invalid {
+                report_import(tree, inaccessible(site, text, slot))#;
+                return error ResolveErr.PrivateReexport while not standalone;
+                invalid = true;
+            }
+
+            var imported = slot;
+            imported.entry.entry_vis = if invalid { .private_vis } else { vis }
+            imported.entry.entry_scope = tree.scope_id(caller).unwrap();
+            imported.imported = self.span.*;
+            imported.recovered = invalid or slot.recovered;
+
+            let dest = self.binding();
+            luna_base
+                .deliver_domain_alloc<
+                    DefaultAllocator.default>(ResolveErr, tree.install(caller, dest.name, imported))! {
+                .DuplicateName => {
+                    let previous = tree.slots.get(dest);
+
+                    if previous is old? do {
+                        if old.imported.is_some() {
+                            var d =
+                                report(
+                                    diag_codes.E4013,
+                                    self.span.*,
+                                    "different imports introduce the same name",
+                                    "Give one import a distinct alias with 'as'.",
+                                );
+                            label(d.ref, old.imported, "previous import here");
+                            label(d.ref, old.declaration, "first candidate");
+                            label(d.ref, slot.declaration, "second candidate");
+                            report_import(tree, d)#;
+
+                            return error ResolveErr.DuplicateName;
+                        }
+                    }
+
+                    report_import(tree, duplicate(self.span.*, previous))#;
+                    return error ResolveErr.DuplicateName;
+                },
+            }
+
+            return null;
+        }
+        if glob {
+            luna_base
+                .deliver_domain_alloc<
+                    DefaultAllocator.default>(ResolveErr, tree.add_glob(caller, scope, self.vis.*))!;
+        }
+        null
     }
-    return error ResolveErr.PrivateReexport while vis == .public and found.entry.decl_vis != .public;
-    var slot = found;
-    slot.entry.entry_vis = vis;
-    slot.entry.entry_scope = tree.scope_id(scope).unwrap();
-    luna_base.deliver_domain_alloc<DefaultAllocator.default>(ResolveErr, tree.install(scope, name, slot))!;
-    true
+}
+
+struct Missing {
+    key: ExportSlotKey,
+    site: DiagSpan,
+    lexical: bool,
+}
+
+derive Clone, Copy for Missing;
+
+struct ImportSite {
+    scope: ModuleId,
+    start: u32,
+}
+
+derive Clone, Copy, Eq, Hash for ImportSite;
+
+fn unresolved(
+    tree: *ModuleTree<>,
+    strings: *StringPool<>,
+    pending: *Vec<Import>,
+    work: Slice<usize>,
+    missing: Slice<Missing>,
+) -> #emit_diag void {
+    var bindings = OrderedMap<ExportSlotKey, usize>.new();
+    for i in 0usize..work.len() {
+        let item = pending[work[i].*];
+        continue while item.kind.* == ImportKind.glob;
+
+        let _ = bindings.insert(item.binding(), i);
+    }
+
+    -- All branches in a grouped import share the prefix token. Report a
+    -- missing prefix once, while preserving distinct failed leaf sites.
+    var reported = OrderedSet<ImportSite>.new();
+    var finished = OrderedSet<usize>.new();
+
+    for i in 0usize..work.len() {
+        continue while finished.contains(i);
+        var path = Vec<usize>.new();
+        var active = OrderedMap<usize, usize>.new();
+        var current = i;
+
+        while not finished.contains(current) {
+            if active.get(current) is start? do {
+                let site = missing[current].site.*;
+                var diag =
+                    report(
+                        diag_codes.E4006,
+                        site,
+                        "cyclic import detected",
+                        "Import directly from the defining module to break the cycle.",
+                    );
+                for j in start..path.len() {
+                    let edge = pending[work[path[j].*].*];
+                    label(diag.ref, edge.span.*, "this import depends on the next one");
+                }
+
+                report_import(tree, diag)#;
+                break;
+            }
+
+            let _ = active.insert(current, path.len());
+            path.push(current);
+            let need = missing[current].*;
+            let candidate = bindings.get(need.key);
+
+            if candidate.is_none() or (need.lexical and candidate == current) {
+                let item = pending[work[current].*];
+                break while not reported.insert(ImportSite { scope: item.scope.*, start: need.site.start });
+
+                let qualified: ?ModuleId = if need.lexical { null } else { need.key.module }
+                report_import(
+                    tree,
+                    tree
+                        .missing_name(
+                            item.scope.*,
+                            qualified,
+                            need.key.name,
+                            need.site,
+                            strings,
+                            .importing = true,
+                        ),
+                )#;
+                break;
+            }
+
+            current = candidate.unwrap();
+        }
+        for index in path {
+            let _ = finished.insert(index);
+        }
+    }
 }
 
 fn link_imports(
     tree: *ModuleTree<>,
+    strings: *StringPool<>,
     pending: Vec<Import>,
     .standalone: bool = false,
 ) -> #emit_diag !ResolveErr void {
-    -- Keep ownership of each path in one table across resolution rounds.
-    -- Only the indices of unresolved paths need to move between queues.
     var work = Vec<usize>.new();
-
     for i in 0usize..pending.len() {
         work.push(i);
     }
@@ -257,53 +492,23 @@ fn link_imports(
     while not work.is_empty() {
         let count = work.len();
         var waiting = Vec<usize>.new();
+        var missing = Vec<Missing>.new();
 
         for k in 0usize..count {
             let index = work.get(k).unwrap();
-            let item = pending[index];
-            let resolved = apply_import(tree, item)! {
-                .DuplicateName => {
-                    emit_diag(
-                        CompilerDiag<>
-                            .new(
-                                DiagCode.new(4001u16),
-                                .error_sev,
-                                item.span.*,
-                                "import conflicts with an existing binding",
-                            ),
-                    )#;
-
-                    return error ResolveErr.DuplicateName;
-                },
-                .InvalidPath => {
-                    emit_diag(
-                        CompilerDiag<>
-                            .new(
-                                DiagCode.new(4002u16),
-                                .error_sev,
-                                item.span.*,
-                                "unavailable module in import path",
-                            ),
-                    )#;
-                    return error ResolveErr.InvalidPath while not standalone;
-                    continue;
-                },
+            let dependency = pending[index].apply(tree, strings, standalone)#! {
+                .InvalidPath or .AmbiguousName or .DuplicateName if standalone => continue,
+                err => return error err,
             }
 
-            if not resolved {
+            if dependency is unresolved? do {
                 waiting.push(index);
+                missing.push(unresolved);
             }
         }
 
         if waiting.len() == count {
-            for k in 0usize..waiting.len() {
-                let unresolved = pending[waiting.get(k).unwrap()];
-                emit_diag(
-                    CompilerDiag<>
-                        .new(DiagCode.new(4005u16), .error_sev, unresolved.span.*, "unresolved import"),
-                )#;
-            }
-
+            unresolved(tree, strings, pending.ref, waiting.as_slice(), missing.as_slice())#;
             return error ResolveErr.MissingImport;
         }
 

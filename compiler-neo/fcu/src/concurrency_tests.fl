@@ -5,7 +5,7 @@
 use anal_unit.{AnalUnit, AnalUnitKind}
 use dep_graph.Observation;
 use fcu.{Fcu, PerThread}
-use luna_base.{Blake3Hasher, DiagCode, DiagSpan, Digest128, TargetSpec}
+use luna_base.{Blake3Hasher, DiagSpan, Digest128, TargetSpec}
 use parallel_kit.{Control, Task, TaskGroup, ThreadPool}
 use slot.{QueryErr, UnitResult, UnitState}
 use source_map.{FileId, SourceMap}
@@ -23,7 +23,7 @@ fn value(i: u32) -> UnitResult {
 fn dag(pt: *PerThread<fc>, unit: AnalUnit) -> !QueryErr UnitResult where quote fc: *Fcu {
     let i = unit.id;
     let span = DiagSpan { file: FileId.from_raw(0u32).unwrap(), start: i, len: 1u32, expansion: null }
-    fc.emit_diagnostic(DiagCode.new(321u16), span, "visited");
+    fc.emit_diagnostic(luna_base.diag_codes.E2902, span, "visited");
     return value(1u32) while i < 2u32;
     let a = pt.ensure_unit(key(i - 1u32), |p, k| dag(p, k))!;
     let b = pt.ensure_unit(key(i - 2u32), |p, k| dag(p, k))!;
@@ -126,6 +126,8 @@ fn cycle_test(n: usize) {
     let diags = fc.take_diagnostics().sorted(sources.ref);
     std.panic.assert_eq(diags.len(), 1usize);
     std.panic.assert_eq(diags[0usize].notes.len(), n);
+    std.panic.assert_eq(diags[0usize].code.*, luna_base.diag_codes.E9001);
+    std.panic.assert(not diags[0usize].helps.is_empty());
     let empty = fc.take_diagnostics().sorted(sources.ref);
     std.panic.assert_eq(empty.len(), 0usize);
 }

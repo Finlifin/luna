@@ -275,10 +275,17 @@ impl:literals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         var target = if float { TermId.ty_float } else { TermId.ty_integer }
 
         if n.name is name? do {
-            target =
-                infra_scopes
-                    .integer_or_primitive(fc, fc.strings.get(name).unwrap())
-                    .ok_or(ElabErr.InvalidType)!;
+            let suffix = fc.strings.get(name).unwrap();
+            let known? = infra_scopes.integer_or_primitive(fc, suffix) else {
+                return error self
+                    .reject(
+                        .InvalidType,
+                        luna_base.diag_codes.E2239,
+                        std.fmt.format("unknown numeric literal suffix `{}`", suffix).as_str(),
+                    );
+            }
+
+            target = known;
         } else {
             if self.operand_type(self.literal_context(want)) is t? do {
                 target = t.core;
@@ -292,17 +299,38 @@ impl:literals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
 
             return e;
         }
-        let (width, signed)? = int_info(fc, target) else { return error ElabErr.TypeMismatch; }
-        let magnitude = integer(raw)!;
-        return error ElabErr.TypeMismatch while not signed and negative;
+        let (width, signed)? = int_info(fc, target) else {
+            self.mismatch(ty(target), ty(TermId.ty_integer));
 
-        if signed and width <= 128u32 {
+            return error ElabErr.TypeMismatch;
+        }
+        let magnitude = integer(raw)! {
+            err =>
+                return error self
+                    .reject(
+                        err,
+                        luna_base.diag_codes.E2238,
+                        "integer literal exceeds the representable range",
+                        .hint = "reduce the literal magnitude",
+                    ),
+        }
+
+        let overflow = if signed and width <= 128u32 {
             let limit = 1u128.wrapping_shl(width - 1u32);
-            return error ElabErr.TypeMismatch while magnitude > limit
-                or (magnitude == limit and not negative);
+            magnitude > limit or (magnitude == limit and not negative)
         } else {
-            return error ElabErr.TypeMismatch while width < 128u32
-                and magnitude >= 1u128.wrapping_shl(width);
+            (negative and not signed) or (width < 128u32 and magnitude >= 1u128.wrapping_shl(width))
+        }
+
+        if overflow {
+            let name = self.printer().format(ty(target));
+            return error self
+                .reject(
+                    .TypeMismatch,
+                    luna_base.diag_codes.E2238,
+                    std.fmt.format("integer literal is out of range for `{}`", name.as_str()).as_str(),
+                    .hint = "use a wider integer type or a value in range",
+                );
         }
 
         if

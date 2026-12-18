@@ -11,8 +11,8 @@
     - 所有解析错误通过 `#emit_diag` 发射并在同步点恢复，确保返回可供 `fmt`/`lsp` 使用的 `AstTree`。
 -}
 use ast.AstTree;
-use cursor.{Cursor, Issue}
-use luna_base.{CompilerDiag, DiagCode, StringPool, emit_diag}
+use cursor.Cursor;
+use luna_base.{StringPool, emit_diag}
 use luna_lex.{TokenId, TokenStream}
 use source_map.{FileId, SourceMap}
 use std.mem.{Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
@@ -52,13 +52,6 @@ pub struct ParseCheckpoint {
 
 derive Clone, Copy, Eq, Debug for ParseCheckpoint;
 
-fn emit_issues(issues: Slice<Issue>) -> #emit_diag void {
-    for i in 0usize..issues.len() {
-        let issue = issues[i].*;
-        emit_diag(CompilerDiag<>.new(DiagCode.new(issue.code), .error_sev, issue.span, issue.message))#;
-    }
-}
-
 pub fn parse_file(
     tokens: *TokenStream<map, file, .A = TA, .allocator = talloc>,
     strings: *StringPool<.A = SA, .allocator = salloc>,
@@ -80,7 +73,9 @@ where
     var cursor = Cursor<map, file, A, allocator>.new(config);
     deliver_alloc<allocator>(cursor.load(tokens))!;
     deliver_alloc<allocator>(cursor.complete())!;
-    emit_issues(cursor.ref.issues.as_slice())#;
+    for issue in cursor.issues {
+        emit_diag(issue)#;
+    }
     cursor.tree
 }
 
@@ -110,6 +105,73 @@ where
     var cursor = Cursor<map, file, A, alloc>.new(ParseConfig.default_config());
     deliver_alloc<alloc>(cursor.load(new_tokens))!;
     deliver_alloc<alloc>(cursor.incremental(prev, dirty_start, dirty_end))!;
-    emit_issues(cursor.ref.issues.as_slice())#;
+    for issue in cursor.issues {
+        emit_diag(issue)#;
+    }
     cursor.tree
+}
+
+pub enum Fragment {
+    identifier,
+    expression,
+    statement,
+    extended_statement,
+    item,
+    type_expr,
+    pattern,
+}
+
+derive Clone, Copy, Eq for Fragment;
+
+impl Fragment {
+    pub fn from_name(name: str) -> ?Self {
+        name match {
+            "FlurryIdent" => Self.identifier,
+            "FlurryExpr" => Self.expression,
+            "FlurryStatement" => Self.statement,
+            "FlurryExtendedStatement" => Self.extended_statement,
+            "FlurryItem" => Self.item,
+            "FlurryType" => Self.type_expr,
+            "FlurryPattern" => Self.pattern,
+            _ => null,
+        }
+    }
+}
+
+-- PEG nonterminals use the ordinary production and stop exactly where
+-- that production stops. A failed alternative must emit no diagnostic.
+pub fn match_fragment(
+    tokens: *TokenStream<map, file>,
+    start: usize,
+    category: Fragment,
+) -> ?usize where quote map: *SourceMap, quote file: FileId {
+    return null while start >= tokens.len();
+    var parser =
+        Cursor<map, file, DefaultAllocator, DefaultAllocator.default>.new(ParseConfig.default_config());
+    deliver_alloc<DefaultAllocator.default>(parser.load(tokens));
+    parser.pos = start;
+    return null while parser.peek() == luna_lex.TokenKind.eof;
+
+    let cp = parser.mark();
+    category match {
+        .identifier => return if parser.peek() == luna_lex.TokenKind.ident { start + 1usize } else { null },
+        .pattern => deliver_alloc<DefaultAllocator.default>(parser.pattern(0u8, .unrestricted)),
+        .expression
+        or .type_expr => deliver_alloc<DefaultAllocator.default>(parser.expr(0u8, .unrestricted)),
+        .statement => deliver_alloc<DefaultAllocator.default>(parser.statement(cp, false)),
+        .extended_statement => deliver_alloc<DefaultAllocator.default>(parser.element(.expr_block)),
+        .item => {
+            return null while not parser.is_item()
+                and parser.peek() != luna_lex.TokenKind.kw_pub
+                and parser.peek() != luna_lex.TokenKind.punct_caret;
+            deliver_alloc<DefaultAllocator.default>(parser.element(.file_scope));
+        },
+    }
+
+    for diag in parser.issues {
+        return null while diag.severity == .error_sev;
+    }
+
+    return null while parser.pos <= start;
+    parser.pos
 }

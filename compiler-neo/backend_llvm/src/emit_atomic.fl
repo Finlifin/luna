@@ -259,6 +259,7 @@ test atomic_order_dispatch_preserves_fetch_and_compare_exchange_semantics {
             digest: Digest256.ZERO,
         }
         var u = emit_data.test_unit(pool.ref);
+        u.unsafe_function = true;
         let ret = u.return_ty;
         var address = Vec<IirInstId>.new();
         var statements = Vec<IirInstId>.new();

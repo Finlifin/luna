@@ -224,7 +224,8 @@ fn controls(body: *BodyIr<>, graph: *Cfg, scalar: *ScalarFlow, behavior: *Behavi
                 flags.no_trap_or_unwind = false;
             },
             .call(.dyn_call { ... }) => flags.has_dynamic_call = true,
-            .call(.intrinsic { ... }) => {
+            .call(.intrinsic { variant, checked_op, inputs, ... }) => {
+                continue while safe_intrinsic_binding(checked_op, variant, inputs.len_usize());
                 flags.no_sync = false;
                 flags.no_free = false;
                 flags.no_trap_or_unwind = false;
@@ -333,7 +334,7 @@ fn certify(
     flags.is_pure = behavior.purity >= 4u8;
     return error VerifyErr
         .PurityViolation(
-            root,
+            impure_site(body, graph, memory, root),
         ) while (not sig.comptime_phase.* and sig.pure_call.* and not flags.is_pure)
         or (flags.is_spec and behavior.purity < 3u8);
     var bytes: ?u32 = null;
@@ -367,4 +368,86 @@ pub fn verify_purity_and_stack(
 ) -> !VerifyErr Certification {
     let sig = Signature.read(fc, body.owner.*)!;
     certify(fc, body, graph, scalar, memory, sig.ref, false)
+}
+
+-- Only registered direct bindings have a typed, safe call interface.
+-- Raw selectors and unknown operations retain their safety obligation.
+pub fn safe_intrinsic_binding(code: ?u32, variant: u32, inputs: usize) -> bool {
+    let raw? = code else { return false; }
+    let op? = luna_body_ir.IntrinsicOperation.from_code(raw) else { return false; }
+    variant == 0u32 and op.family() == "builtin" and op.arity() == inputs
+}
+
+-- A compiler-supplied meta operation has no runtime ABI. Never authorize
+-- it via safe_intrinsic_binding, which is also used by the IIR verifier.
+fn staged_binding(sig: *Signature, code: ?u32, variant: u32, inputs: usize) -> bool {
+    return false while not sig.comptime_phase.* or variant != 0u32;
+    let raw? = code else { return false; }
+    let op? = luna_body_ir.IntrinsicOperation.from_code(raw) else { return false; }
+    op.permits_meta_call(inputs, sig.pure_call.*)
+}
+
+-- Raw intrinsic calls and unsafe callees require lexical authorization.
+-- An outer unsafe block does not grant permission inside a new closure.
+fn safety(fc: *Fcu<>, body: *BodyIr<>, graph: *Cfg, sig: *Signature) -> !VerifyErr void {
+    for i in 0usize..body.expr_count() {
+        let id = ExprId.new(i.as(u32)).unwrap();
+        continue while not graph.reachable_including_closures(id);
+
+        let v = BodyExprView<.body = body> { id: id }
+        let obligation = v match {
+            .call(
+                .intrinsic { variant, checked_op, inputs, ... },
+            ) =>
+                not safe_intrinsic_binding(checked_op, variant, inputs.len_usize())
+                    and not staged_binding(sig, checked_op, variant, inputs.len_usize()),
+            .call(.simple { callee, ... }) or .call(.general { callee, ... }) => {
+                let t = body.ty_of(callee).ok_or(VerifyErr.CfgMalformed)!;
+                let call = Signature.decode(fc.pool, t.core)!;
+                call.is_unsafe
+            },
+
+            .call(.dyn_call { member, ... }) => {
+                let call = Signature.read(fc, member)!;
+                call.is_unsafe
+            },
+
+            _ => false,
+        }
+        continue while not obligation;
+
+        var allowed = sig.is_unsafe.* and graph.reachable(id);
+        var parent = graph.parent(id);
+        while parent is current? do {
+            let op = body.op_of(current).unwrap();
+            break while op == RawOp.closure;
+
+            if op == RawOp.unsafe_scope {
+                allowed = true;
+                break;
+            }
+
+            parent = graph.parent(current);
+        }
+        return error VerifyErr.UnsafeOperation(id) while not allowed;
+    }
+}
+
+fn impure_site(body: *BodyIr<>, graph: *Cfg, memory: *MemoryEffects, root: ExprId) -> ExprId {
+    for i in 0usize..memory.resources.facts.len() {
+        let fact = memory.resources.facts.get(i).unwrap();
+        continue while fact.action matches .returned or .separated or .empty;
+        return memory.resources.sites.get(i).unwrap_or(root);
+    }
+    for i in 0usize..body.expr_count() {
+        let id = ExprId.new(i.as(u32)).unwrap();
+        continue while not graph.reachable(id);
+        let v = BodyExprView<.body = body> { id: id }
+        return id while v
+            matches .effect_op(.request { ... })
+            or .call(.intrinsic { ... })
+            or .call(.simple { ... })
+            or .call(.general { ... });
+    }
+    root
 }

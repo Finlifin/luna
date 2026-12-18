@@ -217,6 +217,7 @@ pub enum TokenKind {
     punct_semi,
 
     -- Sentinels
+    macro_raw_text,
     invalid,
     eof,
 }
@@ -426,4 +427,105 @@ pub fn token_symbol_name(kind: TokenKind) -> str {
         .punct_semi => "semi",
         _ => kind'tag_name,
     }
+}
+
+-- Inverse of the public token symbols used by meta.ast and PEG terminals.
+-- Keyword symbols other than the self token equal their reserved spelling
+-- prefixed by "kw_".
+pub fn token_named(name: str) -> ?TokenKind {
+    return TokenKind.kw_self_cap while name == "kw_self_cap";
+    if name.starts_with("kw_") {
+        let kind? = lookup_keyword(name.slice(3u64, name.len().as(u64)).unwrap()) else { return null; }
+        return kind while token_symbol_name(kind) == name;
+
+        return null;
+    }
+    let kinds =
+        [
+            TokenKind.ident,
+            TokenKind.wildcard,
+            TokenKind.lit_int_dec,
+            TokenKind.lit_int_bin,
+            TokenKind.lit_int_oct,
+            TokenKind.lit_int_hex,
+            TokenKind.lit_bit_bin_prefix,
+            TokenKind.lit_bit_oct_prefix,
+            TokenKind.lit_bit_hex_prefix,
+            TokenKind.lit_real,
+            TokenKind.lit_real_sci,
+            TokenKind.lit_char,
+            TokenKind.macro_raw_text,
+            TokenKind.lit_str_plain,
+            TokenKind.lit_str_start,
+            TokenKind.lit_str_part,
+            TokenKind.lit_str_end,
+            TokenKind.interp_start,
+            TokenKind.interp_end,
+            TokenKind.interp_ident,
+
+            TokenKind.sep_plus,
+            TokenKind.sep_minus,
+            TokenKind.sep_star,
+            TokenKind.sep_slash,
+            TokenKind.sep_percent,
+            TokenKind.sep_lt,
+            TokenKind.sep_gt,
+
+            TokenKind.punct_plus,
+
+            TokenKind.punct_plus_eq,
+            TokenKind.punct_minus,
+            TokenKind.punct_minus_eq,
+            TokenKind.punct_star,
+            TokenKind.punct_star_eq,
+            TokenKind.punct_slash,
+            TokenKind.punct_slash_eq,
+            TokenKind.punct_percent,
+            TokenKind.punct_percent_eq,
+            TokenKind.punct_lt,
+            TokenKind.punct_lt_eq,
+            TokenKind.punct_gt,
+            TokenKind.punct_gt_eq,
+            TokenKind.punct_eq,
+            TokenKind.punct_eq_eq,
+            TokenKind.punct_implies,
+            TokenKind.punct_subtype,
+            TokenKind.punct_bang,
+            TokenKind.punct_bang_eq,
+
+            TokenKind.punct_arrow,
+            TokenKind.punct_fat_arrow,
+            TokenKind.punct_tilde,
+            TokenKind.punct_tilde_gt,
+            TokenKind.punct_pipe,
+            TokenKind.punct_pipe_gt,
+
+            TokenKind.punct_dot,
+            TokenKind.punct_colon,
+            TokenKind.punct_colon_colon,
+            TokenKind.punct_colon_tilde,
+            TokenKind.punct_colon_minus,
+            TokenKind.punct_hash,
+            TokenKind.punct_question,
+            TokenKind.punct_amp,
+            TokenKind.punct_caret,
+            TokenKind.punct_quote,
+            TokenKind.punct_at,
+            TokenKind.punct_dollar,
+            TokenKind.punct_backslash,
+
+            TokenKind.punct_lparen,
+            TokenKind.punct_rparen,
+            TokenKind.punct_lbracket,
+            TokenKind.punct_rbracket,
+            TokenKind.punct_lbrace,
+            TokenKind.punct_rbrace,
+            TokenKind.punct_comma,
+            TokenKind.punct_semi,
+        ];
+    for i in 0usize..kinds.len() {
+        let kind = kinds[i].*;
+        return kind while token_symbol_name(kind) == name;
+    }
+    null
 }

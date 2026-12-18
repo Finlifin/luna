@@ -142,7 +142,13 @@ impl DeclColumns {
                 .sources
                 .set(
                     self.local_index(id).unwrap(),
-                    DeclSource { pkg: hir.pkg.*, byte_origin: origin, file: file, owner: owner },
+                    DeclSource {
+                        pkg: hir.pkg.*,
+                        byte_origin: origin,
+                        declaration: hir.diag_span(owner.node),
+                        file: file,
+                        owner: owner,
+                    },
                 );
         }
         ExtraSlice.new(start, owners.len().as(u32)).unwrap()

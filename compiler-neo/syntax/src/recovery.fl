@@ -3,8 +3,8 @@
     The owner of a closing delimiter consumes it. On non-progress the
     enclosing list skips to a separator, block end or declaration starter.
 -}
-use cursor.{Cursor, Issue}
-use luna_base.{DiagSpan, SymId}
+use cursor.Cursor;
+use luna_base.{CompilerDiag, DiagCode, DiagSpan, SymId, diag_codes}
 use luna_lex.TokenKind;
 use source_map.{FileId, SourceMap}
 use std.mem.{AllocErr, Allocator}
@@ -18,26 +18,28 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    fn complain(*self, message: str, .code: u16 = 2002u16) -> !AllocErr void {
-        let tok = self.at(self.pos.*);
-        self
-            .issues
-            .try_push(Issue { code: code, span: DiagSpan.new(file, tok.start, tok.len), message: message })
+    fn complain(*self, message: str, .code: DiagCode = diag_codes.E2002) -> !AllocErr void {
+        let span = self.site(self.pos.*);
+        var diag = CompilerDiag<>.new(code, .error_sev, span, message);
+        if code == diag_codes.E2005 {
+            diag.try_add_help("Separate the binary operator from both operands with spaces.")!;
+        }
+        self.issues.try_push(diag)
     }
 
     fn require(*self, kind: TokenKind) -> !AllocErr void {
         return while self.eat(kind);
         kind match {
-            .punct_semi => self.complain("expected a semicolon between statements", .code = 2004u16),
-            .punct_rparen => self.complain("expected closing ')'", .code = 2003u16),
-            .punct_rbrace => self.complain("expected closing '}'", .code = 2003u16),
-            .punct_rbracket => self.complain("expected closing ']'", .code = 2003u16),
-            .punct_gt => self.complain("expected closing '>'", .code = 2003u16),
-            .punct_lbrace => self.complain("expected '{' to open a block", .code = 2001u16),
-            .punct_eq => self.complain("expected '=' before initializer", .code = 2001u16),
-            .punct_fat_arrow => self.complain("expected '=>' after arm", .code = 2001u16),
-            .ident => self.complain("expected an identifier", .code = 2001u16),
-            _ => self.complain("expected a delimiter or keyword", .code = 2001u16),
+            .punct_semi => self.separator("expected a semicolon between statements", ";"),
+            .punct_rparen => self.unclosed(kind),
+            .punct_rbrace => self.unclosed(kind),
+            .punct_rbracket => self.unclosed(kind),
+            .punct_gt => self.unclosed(kind),
+            .punct_lbrace => self.complain("expected '{' to open a block", .code = diag_codes.E2001),
+            .punct_eq => self.complain("expected '=' before initializer", .code = diag_codes.E2001),
+            .punct_fat_arrow => self.complain("expected '=>' after arm", .code = diag_codes.E2001),
+            .ident => self.complain("expected an identifier", .code = diag_codes.E2001),
+            _ => self.complain("expected a delimiter or keyword", .code = diag_codes.E2001),
         }
     }
 
@@ -93,7 +95,7 @@ where
 
     fn progress(*self, before: usize) -> !AllocErr void {
         return while self.pos.* != before or self.peek() == TokenKind.eof;
-        self.complain("unexpected token", .code = 2001u16)!;
+        self.complain("unexpected token", .code = diag_codes.E2001)!;
         self.bump();
     }
 
@@ -118,7 +120,8 @@ where
 
     fn comma(*self, before: usize, closing: TokenKind) -> !AllocErr void {
         return while self.at_kind(closing) or self.eat(.punct_comma);
-        self.complain("expected comma between elements", .code = 2004u16)!;
+        return while self.list_end(closing);
+        self.separator("expected comma between elements", ",")!;
         self.progress(before)
     }
 
@@ -134,7 +137,7 @@ where
             or .punct_star
             or .punct_slash
             or .punct_percent =>
-                self.complain("binary operator needs whitespace on both sides", .code = 2005u16),
+                self.complain("binary operator needs whitespace on both sides", .code = diag_codes.E2005),
             _ => self.require(.punct_semi),
         }
     }

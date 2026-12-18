@@ -188,6 +188,7 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             .no_matching_impl => null,
             .budget_exceeded => error ElabErr.BudgetExhausted,
             .ambiguous { candidate_count: _ } => error ElabErr.Ambiguous,
+            .missing_phase { impl_decl: decl, expected: phase } => error self.missing_phase(decl, phase),
             .blocked {
                 wait_key: _,
                 observed_gen: _,
@@ -706,6 +707,7 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         }
 
         let name = n.name.ok_or(ElabErr.InvalidCall)!;
+        self.site.* = id;
         let static_call = self.value_type(source).core == TermId.ty_type;
 
         -- A value such as a function parameter of type Type may have
@@ -752,9 +754,11 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             if self.method_at(n, t, name, receiver, qualified, arguments.as_slice())! is invocation? do {
                 return self.adapt_receiver(n, invocation, t);
             }
-            let missing = if qualified.is_some() { ElabErr.InvalidCall } else { ElabErr.UnknownName }
-            return error missing while static_call;
-            t = self.pointee(t).ok_or(missing)!;
+            if static_call or self.pointee(t).is_none() {
+                return error ElabErr.InvalidCall while qualified.is_some();
+                return error self.missing_member(id, t, name, "method");
+            }
+            t = self.pointee(t).unwrap();
         }
         error ElabErr.BudgetExhausted
     }
@@ -795,7 +799,14 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
 
                 return self.method_packet(n, pending, slot, member, sig, receiver, member, arguments)!;
             }
-            return error ElabErr.UnknownName while self.method_id(iface, name).is_none();
+            return error self
+                .missing_member(
+                    self.site.*,
+                    t,
+                    name,
+                    "method",
+                    .iface = iface,
+                ) while self.method_id(iface, name).is_none();
             return null while self.trial_method(t, iface, arguments, false)!.is_none();
 
             return self.commit_method(n, t, name, receiver, iface, arguments)!;

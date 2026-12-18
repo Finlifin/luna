@@ -529,7 +529,7 @@ pub fn validate_methods(
                             .diagnostic(
                                 file,
                                 node,
-                                5201u16,
+                                luna_base.diag_codes.E2902,
                                 "derivation strategy requirement is not satisfied",
                             )#;
                         failed = true;
@@ -551,7 +551,7 @@ pub fn validate_methods(
                         .diagnostic(
                             file,
                             caller.owner.node,
-                            5201u16,
+                            luna_base.diag_codes.E2902,
                             "implementation does not satisfy the applied type's constraints",
                         )#;
                     failed = true;
@@ -574,7 +574,7 @@ pub fn validate_methods(
                         .diagnostic(
                             file,
                             method.node,
-                            5201u16,
+                            luna_base.diag_codes.E2202,
                             "method signature does not implement the selected interface",
                         )#;
                     failed = true;

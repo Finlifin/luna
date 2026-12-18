@@ -50,6 +50,7 @@ impl:protocol_calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase
             .selected(w) => ProtocolCall { slot: slot, record: w },
             .budget_exceeded => error ElabErr.BudgetExhausted,
             .ambiguous { candidate_count: _ } => error ElabErr.Ambiguous,
+            .missing_phase { impl_decl: decl, expected: phase } => error self.missing_phase(decl, phase),
             .blocked {
                 wait_key: _,
                 observed_gen: _,
@@ -179,21 +180,57 @@ impl:protocol_calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase
     fn implicit_argument(*self, n: HirNode, t: TypeRef, name: SymId, callee: DeclId) -> !ElabErr ExprId {
         let key = fc.pool.alloc_term(RawTermTag.val_symbol, name.raw_u32());
         let params = [ty(key)];
-        let call = self.protocol_call(t, .implicit_passing, .runtime_phase, params.as_slice())!;
+        let first = self.issues.len();
+        let call = self.protocol_call(t, .implicit_passing, .runtime_phase, params.as_slice())! {
+            err => {
+                return error err while self.issues.len() != first;
+
+                let msg =
+                    std
+                        .fmt
+                        .format(
+                            "cannot resolve implicit argument `{}` of type `{}`",
+                            fc.strings.get(name).unwrap_or("_"),
+                            self.printer().format(t).as_str(),
+                        );
+                return error self
+                    .reject(
+                        err,
+                        luna_base.diag_codes.E6007,
+                        msg.as_str(),
+                        .hint = "pass this argument explicitly or provide an ImplicitPassing "
+                        "implementation",
+                    );
+            },
+        }
+
         let mark = self.unit.*.body.checkpoint();
         let member = self.protocol_member(n, call, "pass", null)!;
         let sig = self.callable(self.value_type(member).core).ok_or(ElabErr.InvalidCall)!;
         return error ElabErr.InvalidCall while fc.pool.extra_word(sig, 1usize) != 3u32;
+
         let caller = self.call_context(n, ty(self.signature_term(sig, 2usize)!), self.unit.*.owner.*)!;
         let target = self.call_context(n, ty(self.signature_term(sig, 3usize)!), callee)!;
         let site = self.call_context(n, ty(self.signature_term(sig, 4usize)!), null)!;
         let actuals = [caller, target, site];
         let code = self.protocol_apply(n, call, member, actuals.as_slice())!;
-        let proof = self.generator(code)!;
+        let proof = self.generator(code)! {
+            err =>
+                return error self
+                    .reject(
+                        err,
+                        luna_base.diag_codes.E2505,
+                        "`ImplicitPassing.pass` failed during comptime evaluation",
+                    ),
+        }
+
         self.unit.*.body.rollback(mark);
-        return error ElabErr.TypeMismatch while proof.is_pattern
-            or not proof.ports.is_empty()
-            or ty(proof.result) != t;
+        return error self
+            .reject(
+                .TypeMismatch,
+                luna_base.diag_codes.E2505,
+                "`ImplicitPassing.pass` must produce closed code of the requested type",
+            ) while proof.is_pattern or not proof.ports.is_empty() or ty(proof.result) != t;
         let ports = Vec<CodePort>.new();
         self.expand(n, proof.ref, ports.as_slice())
     }

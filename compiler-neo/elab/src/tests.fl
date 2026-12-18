@@ -55,7 +55,11 @@ test algebraic_effect_local_suspend_and_resume_on_bounded_stack_pool {
 
 fn sample_non_replayable_trial() -> #[emit_diag, comptime_side_effect] ?u32 {
     let _ = comptime_side_effect(
-        ComptimeSideEffect.emit_compile_err { span: ItemRelSpan.SYNTHETIC, msg: SymId.empty },
+        ComptimeSideEffect.emit_compile_err {
+            owner: DeclId.new(1u32).unwrap(),
+            span: ItemRelSpan.SYNTHETIC,
+            msg: SymId.empty,
+        },
     )#! {
         _ => return null,
     }
@@ -109,13 +113,13 @@ test scheduler_rechecks_generations_and_cancels_owned_stacks {
     std.panic.assert_eq(tasks.active_slots(), 0usize);
 }
 
-use luna_base.{CompilerDiag, DiagCode, DiagSpan}
+use luna_base.{CompilerDiag, DiagSpan}
 use luna_body_ir.{LocalIdx, RawOp}
 use luna_pool.{TermId, TypeRef}
 use source_map.SourceMap;
 
 fn reject_with_diag(span: DiagSpan) -> #emit_diag void {
-    emit_diag(CompilerDiag<>.new(DiagCode.new(5000u16), .error_sev, span, "bad candidate"))#;
+    emit_diag(CompilerDiag<>.new(luna_base.diag_codes.E2902, .error_sev, span, "bad candidate"))#;
 }
 
 test nested_trials_rollback_state_and_capture_diagnostics_without_refunding_work {
@@ -208,11 +212,17 @@ test goal_can_suspend_again_and_trial_rollback_reclaims_the_stack {
 test vm_callback_inside_a_probe_rolls_back_before_publication {
     var unit = UnitElab<>.new(DeclId.new(1u32).unwrap());
     let u = unit.ref;
-    let op = ComptimeSideEffect.emit_compile_warn { span: ItemRelSpan.SYNTHETIC, msg: SymId.empty }
+    let op = ComptimeSideEffect.emit_compile_warn {
+        owner: DeclId.new(1u32).unwrap(),
+        span: ItemRelSpan.SYNTHETIC,
+        msg: SymId.empty,
+    }
     let span = DiagSpan.new(source_map.FileId.from_raw(0u32).unwrap(), 0u32, 1u32);
     let blocked = unit.probe(true) do || -> #[emit_diag, comptime_side_effect] ?u32 {
         var events = Vec<host.Event>.new();
-        u.deferred_diags.push(CompilerDiag<>.new(DiagCode.new(5101u16), .error_sev, span, "provisional"));
+        u
+            .deferred_diags
+            .push(CompilerDiag<>.new(luna_base.diag_codes.E2202, .error_sev, span, "provisional"));
         std
             .panic
             .assert(

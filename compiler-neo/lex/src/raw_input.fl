@@ -1,0 +1,135 @@
+{-
+    A raw-source argument is opaque to the Flurry lexer. Track only the
+    delimiter mode of built-in paths and preceding @use aliases. Visibility,
+    conflicts and the actual macro invocation still belong to resolution.
+-}
+use cursor.Cursor;
+use std.mem.{AllocErr, Allocator}
+use std.prelude.*;
+use token.TokenKind;
+
+enum Prefix {
+    initial,
+    builtin_root,
+    strings,
+    text,
+    other,
+}
+
+derive Clone, Copy, Eq for Prefix;
+
+struct Alias {
+    symbol: u32,
+    path: Prefix,
+}
+
+derive Clone, Copy for Alias;
+
+struct Paths {
+    active: bool = false,
+    imports: bool = false,
+    expect_member: bool = false,
+    renaming: bool = false,
+    path: Prefix = .initial,
+    symbol: u32 = 0u32,
+    glob: bool = false,
+}
+
+impl Paths {
+    fn next(*self, word: str, symbol: u32, names: Slice<Alias>) -> Prefix {
+        if self.path.* == .initial {
+            var i = names.len();
+            while i > 0usize {
+                i -= 1usize;
+                let entry = names.get(i).unwrap();
+                return entry.path while entry.symbol == symbol;
+            }
+            return .builtin_root while word == "builtin";
+            return .other while not self.glob.*;
+        }
+        if self.path.* == .builtin_root {
+            return if word == "str" { Prefix.strings } else { Prefix.other }
+        }
+        return .other while self.path.* != .initial and self.path.* != .strings;
+        return .text while word == "raw" or word == "raw_aligned";
+        .other
+    }
+
+    fn feed(
+        *self,
+        kind: TokenKind,
+        word: str,
+        symbol: u32,
+        names: *Vec<Alias, .A = A, .allocator = alloc>,
+    ) -> !AllocErr bool
+    where
+        A: Type,
+        requires A :- Allocator,
+        quote alloc: lift *A,
+    {
+        if kind == .punct_at {
+            self.active.* = true;
+            self.path.* = .initial;
+            self.expect_member.* = true;
+            self.renaming.* = false;
+            self.imports.* = false;
+
+            return false;
+        }
+        return false while not self.active.*;
+
+        if kind == .kw_use and self.path.* == .initial and not self.imports.* {
+            self.imports.* = true;
+            return false;
+        }
+
+        if self.expect_member.* and kind == .ident {
+            self.symbol.* = symbol;
+            self.expect_member.* = false;
+
+            if not self.renaming.* {
+                self.path.* = self.next(word, symbol, names.as_slice());
+            }
+
+            return false;
+        }
+        if not self.expect_member.* and not self.renaming.* {
+            if kind == .punct_dot or (kind == .kw_as and self.imports.*) {
+                self.expect_member.* = true;
+                self.renaming.* = kind == .kw_as;
+
+                return false;
+            }
+        }
+
+        self.active.* = false;
+        if self.imports.* {
+            if kind == .punct_star and self.expect_member.* and self.path.* == .strings {
+                self.glob.* = true;
+            }
+
+            if kind == .punct_semi and not self.expect_member.* {
+                names.try_push(Alias { symbol: self.symbol.*, path: self.path.* })!;
+            }
+
+            return false;
+        }
+        kind == .punct_lbrace and self.path.* == .text and not self.expect_member.*
+    }
+}
+
+-- Leave the final brace for the ordinary delimiter parser. On EOF the
+-- parser reports the opener and E3018 with the original byte positions.
+fn capture(cur: *Cursor) {
+    var nested = 0usize;
+    while cur.peek() is b? do {
+        if b == 125u8 {
+            return while nested == 0usize;
+            nested -= 1usize;
+        }
+        if b == 123u8 {
+            nested += 1usize;
+        }
+        cur.pos.* += 1usize;
+    }
+}

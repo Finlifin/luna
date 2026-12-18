@@ -72,7 +72,7 @@ test host_memo_is_pure_and_checks_budget {
         },
     }
     std.panic.assert(exhausted matches error ElabErr.ComptimeFailed);
-    std.panic.assert_eq(code, 5223u16);
+    std.panic.assert_eq(code, luna_base.diag_codes.E2501.number);
 }
 
 test vm_events_use_item_offsets_and_preserve_expansion_identity {

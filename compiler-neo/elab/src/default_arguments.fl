@@ -1,0 +1,117 @@
+{-
+    A default runs in its defining scope. Check direct dependencies at
+    declaration time, including defaults which all local callers override.
+    A decreases clause discharges the recursion check for this supplier.
+-}
+use input.UnitInput;
+use luna_base.{CompilerDiag, DeclId, diag_codes, emit_diag}
+use luna_fcu.Fcu;
+use luna_hir.{HirNodeId, HirOwnerRecord}
+use std.prelude.*;
+use unit_elab.ElabErr;
+
+struct Supplier {
+    decl: DeclId,
+    call: HirNodeId,
+}
+
+derive Copy, Clone for Supplier;
+
+fn calls(fc: *Fcu<>, file: UnitInput, start: HirNodeId) -> Vec<Supplier> {
+    let hir = file.hir;
+    var result = Vec<Supplier>.new();
+    var pending = Vec<HirNodeId>.new();
+    pending.push(start);
+
+    while pending.pop() is id? do {
+        let node = hir.node(id).unwrap();
+        continue while node.element matches .item(_);
+
+        if node.element is .expr(expr) do {
+            let kind = hir.expr_tag(expr).unwrap();
+            continue while kind matches .code_quote or .code_pat_quote or .closure;
+
+            if kind == .call {
+                let head? = hir.child(id, 0usize) else { continue; }
+                let .expr(e) = hir.element(head).unwrap() else { continue; }
+                let target = if hir.expr_tag(e) == .nf_call {
+                    hir.child(head, 0usize).unwrap()
+                } else {
+                    head
+                }
+
+                if sigs.initializer_reference(fc, file, target) is decl? do {
+                    result.push(Supplier { decl: decl, call: id });
+                }
+            }
+        }
+
+        for i in 0usize..node.children.len_usize() {
+            pending.push(hir.child(id, i).unwrap());
+        }
+    }
+    result
+}
+
+fn recursive(fc: *Fcu<>, input: UnitInput, id: DeclId, stack: *Vec<DeclId>, done: *Vec<DeclId>) -> bool {
+    return true while stack.as_slice().contains(id.ref);
+    return false while stack.len() >= 128usize or done.as_slice().contains(id.ref);
+    let file? = input.for_decl(id) else { return false; }
+    let owner? = file.owner(id) else { return false; }
+    return false while owner.item_tag != .fn_def or owner.modifiers.is_comptime;
+    let body? = owner.body else { return false; }
+    let hir = file.hir;
+    for i in 0usize..hir.node(owner.node).unwrap().children.len_usize() {
+        let node = hir.child(owner.node, i).unwrap();
+        let .expr(e) = hir.element(node).unwrap() else { continue; }
+        return false while hir.expr_tag(e) == .decreases_stmt;
+    }
+    stack.push(id);
+    let deps = calls(fc, file, body);
+    for i in 0usize..deps.len() {
+        return true while recursive(fc, input, deps.get(i).unwrap().decl, stack, done);
+    }
+    let _ = stack.pop();
+    done.push(id);
+    false
+}
+
+fn validate(fc: *Fcu<>, input: UnitInput, owner: HirOwnerRecord) -> #emit_diag !ElabErr void {
+    return while not (owner.item_tag matches .fn_def or .fn_decl) or owner.modifiers.is_comptime;
+    let hir = input.hir;
+    var stack = Vec<DeclId>.new();
+    var done = Vec<DeclId>.new();
+
+    for i in 0usize..hir.node(owner.node).unwrap().children.len_usize() {
+        let param = hir.child(owner.node, i).unwrap();
+        continue while not (hir.element(param).unwrap() matches .clause(.parameter));
+        let default_value? = hir.child(param, 1usize) else { continue; }
+        let deps = calls(fc, input, default_value);
+
+        for j in 0usize..deps.len() {
+            let dependency = deps.get(j).unwrap();
+            continue while not recursive(fc, input, dependency.decl, stack.ref, done.ref);
+
+            let printer = type_display.TypePrinter { fc: fc }
+            let name = printer.decl_name(dependency.decl.raw_u32());
+            let msg =
+                std.fmt.format("default argument supplier `{}` may diverge without `decreases`", name);
+            var d =
+                CompilerDiag<>.new(diag_codes.E2254, .error_sev, input.span(dependency.call), msg.as_str());
+            for k in 0usize..stack.len() {
+                let decl = stack.get(k).unwrap();
+                let file = input.for_decl(decl).unwrap();
+                diagnostics
+                    .label(
+                        d.ref,
+                        file.span(file.owner(decl).unwrap().node),
+                        "called while evaluating this default",
+                    );
+            }
+
+            diagnostics.help(d.ref, "provide a decreasing measure or use a terminating default expression");
+            emit_diag(d)#;
+            return error ElabErr.InvalidCall;
+        }
+    }
+}

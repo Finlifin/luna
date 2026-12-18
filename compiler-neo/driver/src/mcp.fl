@@ -9,7 +9,7 @@ use requests.{DriverCommand, DriverResponse, QueryKind, SemanticRequest}
 use rpc.Session;
 use rpc_json.{Json, Kind, Overlay}
 use rpc_status.RpcErr;
-use rpc_text.{diagnostics, query_offset}
+use rpc_text.query_offset;
 use std.prelude.*;
 
 fn initialize(json: *Json, params: ?usize, protocol: str) -> String<> {
@@ -159,7 +159,7 @@ fn command(tool: str, json: *Json, args: usize) -> !RpcErr DriverCommand {
 fn report(reply: *DriverResponse<>, structured: bool, limit: usize) -> String<> {
     var out = String<>.from_str("{\"ok\":");
     out.push_str(if reply.exit_code.* == 0i32 { "true" } else { "false" });
-    let ds = diagnostics(reply, null, limit);
+    let ds = rpc_text.diagnostics(reply, null, limit);
     var errors = 0usize;
 
     for i in 0usize..reply.diagnostics.len() {
@@ -304,6 +304,7 @@ fn invoke(
 
         _ => {},
     }
+    let started = std.time.Instant.now();
     let result = engine.execute_semantic(cmd, req)! {
         e => {
             var failed = String<>.from_str("{\"ok\":false,\"error\":");
@@ -312,6 +313,20 @@ fn invoke(
 
             return failed;
         },
+    }
+
+    if cmd == .check_cmd {
+        let limit = json.natural(args, "max_diagnostics").unwrap_or(usize.MAX);
+        let encoded =
+            diagnostics
+                .diagnostic_report(
+                    result.ref,
+                    "check",
+                    .json,
+                    limit,
+                    started.elapsed().as_micros().as(u64),
+                );
+        return String<>.from_str(encoded.as_str().trim_end());
     }
 
     let structured =
@@ -358,7 +373,8 @@ fn wrap(value: str) -> String<> {
     result.push_str("}],\"structuredContent\":");
     result.push_str(value);
     result.push_str(",\"isError\":");
-    result.push_str(if value.starts_with("{\"ok\":true") { "false" } else { "true" });
+    let ok = if Json.parse(value) is reply? do { reply.boolean(0usize, "ok") == true } else { false }
+    result.push_str(if ok { "false" } else { "true" });
     result.push_str("}");
     result
 }

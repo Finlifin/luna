@@ -197,3 +197,52 @@ test recover_to_the_quote_or_physical_line_end {
     }
     std.panic.assert(strings.lookup("next").is_some() and strings.lookup("last").is_some());
 }
+
+test unterminated_interpolated_string_points_back_to_opening_quote {
+    var map = SourceMap<>.new();
+    let file = map.add("quotes.fl", "const x = \"世界 \$name\nconst next = 1;")! {
+        _ => std.panic.panic("source"),
+    }
+    var strings = StringPool<>.new();
+    var diags = Vec<luna_base.CompilerDiag<>>.new();
+    let result = tokenize_file<map.ref, file>(strings.ref)# {
+        emit_diag(d) => save_diag(diags.ref, d),
+    }
+    let tokens = result! {
+        _ => std.panic.panic("scan"),
+    }
+    roundtrip(tokens.ref);
+    std.panic.assert_eq(diags.len(), 1usize);
+    let d = diags[0usize];
+    std.panic.assert_eq(d.code.*, luna_base.diag_codes.E1001);
+    std.panic.assert_eq(d.labels[1usize].span.*, DiagSpan.new(file, 10u32, 1u32));
+    std.panic.assert_eq(d.suggestions[0usize].replacement.as_str(), "\"");
+    std.panic.assert(d.helps[0usize].contains("double quote"));
+    std.panic.assert(strings.lookup("next").is_some());
+}
+
+fn save_diag(diags: *Vec<luna_base.CompilerDiag<>>, d: luna_base.CompilerDiag<>) {
+    diags.push(d);
+}
+
+test raw_macro_arguments_are_lossless_before_string_lexing {
+    let source =
+        "@use builtin.str.raw as literal; @use builtin.str.*; const a = @literal { \" { 中文 } -- }; "
+        "const b = @raw_aligned { \" }; const c = @builtin.str.raw { \" };";
+    var map = SourceMap<>.new();
+    let file = map.add("raw.fl", source);
+    var symbols = StringPool<>.new();
+    let tokens = read_tokens<map.ref, file>(symbols.ref).unwrap();
+    roundtrip(tokens.ref);
+    var count = 0usize;
+    for i in 0usize..tokens.len() {
+        let id = TokenId.new(i.as(u32)).unwrap();
+        if tokens.kind(id) == TokenKind.macro_raw_text {
+            if count == 0usize {
+                std.panic.assert_eq(tokens.span(id).unwrap().text().unwrap(), " \" { 中文 } -- ");
+            }
+            count += 1usize;
+        }
+    }
+    std.panic.assert_eq(count, 3usize);
+}

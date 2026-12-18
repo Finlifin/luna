@@ -18,6 +18,7 @@ struct Signature {
     errors: ErrorRowId = ErrorRowId.EMPTY,
     effects: EffectRowId = EffectRowId.EMPTY,
     returns: Vec<Place>,
+    missing: Vec<Place> = Vec<Place>.new(),
 }
 
 fn term(pool: *SemanticPool<>, id: TermId, index: usize) -> !VerifyErr TermId {

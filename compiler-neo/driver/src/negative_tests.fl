@@ -36,7 +36,7 @@ test pointer_read_requires_a_declared_footprint {
 
 test immediate_handler_arm_requests_use_the_outer_row {
     repair(
-        5102u16,
+        2243u16,
         "effect ask(x: u32) -> u32; pub fn entry(v: u32) -> u32 { ask(v)# { ask(x) => ask(x)#, } }",
         "effect ask(x: u32) -> u32; pub fn entry(v: u32) -> #ask u32 { ask(v)# { ask(x) => ask(x)#, } }",
     );
@@ -193,7 +193,7 @@ test comptime_local_reads_do_not_consume_runtime_ownership {
 
 test grouped_effects_keep_distinct_members_and_slots {
     repair(
-        5102u16,
+        luna_base.diag_codes.E2243.number,
         "effect enum A { ask() -> u32, } effect enum B { ask() -> u32, } "
         "fn report() -> #A u32 { B.ask()# }",
         "effect enum Report { count() -> u32, message(n:u32), } "
@@ -201,12 +201,12 @@ test grouped_effects_keep_distinct_members_and_slots {
         "fn run() -> u32 { report()# { Report.count() => 42u32, Report.message(n) => (), } }",
     );
     repair(
-        5102u16,
+        luna_base.diag_codes.E2243.number,
         "effect enum A { ask() -> u32, other() -> u32, } fn run() -> #A.ask u32 { A.other()# }",
         "effect enum A { ask() -> u32, other() -> u32, } fn run() -> #A.ask u32 { A.ask()# }",
     );
     repair(
-        5101u16,
+        luna_base.diag_codes.E2202.number,
         "effect enum Ask where T { get(x:T) -> T, } fn run() -> #Ask<u32> u32 { Ask.get(true)# }",
         "effect enum Ask where T { get(x:T) -> T, } fn run() -> #Ask<u32> u32 { Ask.get(1u32)# }",
     );
@@ -220,7 +220,7 @@ test specification_calls_preserve_stable_reads_across_a_public_boundary {
         valid,
     );
     repair(
-        7501u16,
+        luna_base.diag_codes.E2253.number,
         "pub spec fn inspect(p:*u32) -> u32 { p.* } pure fn observe(p:*u32) -> u32 { inspect(p) }",
         valid,
     );
@@ -298,7 +298,7 @@ test only_direct_observation_inherits_a_value_receiver_contract {
             "struct Header { kind: u32 } impl Inspect for Header { pure fn tag(*self) -> u32 { "
             "self.*.kind } }",
         ];
-    let errors = [7501u16, 7308u16, 5200u16, 0u16];
+    let errors = [7501u16, 7308u16, 2511u16, 0u16];
     for i in 0usize..cases.len() {
         let code = std.fmt.format("{}{}", methods, cases[i].*);
         std.fs.write_str(path.as_str(), code.as_str()).unwrap();
@@ -315,7 +315,7 @@ test only_direct_observation_inherits_a_value_receiver_contract {
 
 test projected_constant_orders_dependencies_and_rejects_member_cycles {
     repair(
-        5230u16,
+        9001u16,
         "struct Clock { pub const BASE:u32 = Clock.BASE; } pub const BASE:u32 = Clock.BASE;",
         "struct Clock { pub const BASE:u32 = 42u32; } pub const BASE:u32 = Clock.BASE; pub fn read() "
         "-> u32 { BASE }",
@@ -331,10 +331,80 @@ test initializers_collect_independent_cycles_without_cascading_into_the_reader {
     std.panic.assert_eq(broken.exit_code, 1i32);
     std.panic.assert_eq(broken.diagnostics.len(), 2usize);
     for i in 0usize..2usize {
-        std.panic.assert_eq(broken.diagnostics[i].code.*.number, 5230u16);
+        std.panic.assert_eq(broken.diagnostics[i].code.*.number, 9001u16);
     }
     engine
         .set_overlay(req.path, "const A:u32 = 1u32; const B:u32 = 2u32; pub const C:u32 = A + B;")
         .unwrap();
     std.panic.assert_eq(engine.execute_semantic(.check_cmd, req).unwrap().exit_code, 0i32);
+}
+
+fn verification_report(input: str, code: luna_base.DiagCode, name: str) -> requests.DriverResponse<> {
+    let path = std.fmt.format("/tmp/verify-report-{}-{}.fl", std.process.id(), code.number);
+    var engine = DriverEngine<>.new(SessionOptions.default_options());
+    engine.set_overlay(path.as_str(), input).unwrap();
+    let reply = engine.execute(.check_cmd, path.as_str()).unwrap();
+    std.panic.assert_eq(reply.exit_code, 1i32);
+    std.panic.assert_eq(reply.diagnostics.len(), 1usize);
+    do {
+        let diag = reply.diagnostics[0usize];
+        std.panic.assert_eq(diag.code.*, code);
+        std.panic.assert(diag.message.as_str().contains(name));
+        std
+            .panic
+            .assert(not diag.labels.is_empty() and not diag.helps.is_empty() and not diag.notes.is_empty());
+        let rendered = diagnostics.diagnostic_report(reply.ref, "check", .json, 1usize, 0u64);
+        std
+            .panic
+            .assert(
+                not rendered.as_str().contains("local %") and not rendered.as_str().contains("TermId("),
+            );
+    }
+    reply
+}
+
+test verify_reports_source_paths_and_actionable_boundaries {
+    use luna_base.diag_codes;
+    let write =
+        verification_report(
+            "pub fn bad(p:*i32) where outcomes read(p) { p.* = 1i32; }",
+            diag_codes.E7301,
+            "write(p)",
+        );
+    let diag = write.diagnostics[0usize];
+    let at = diag.labels[0usize].span.*;
+    std
+        .panic
+        .assert(
+            write
+                .ref
+                .sources
+                .slice_bytes(at.file, at.start.as(usize), at.end().as(usize))
+                .unwrap()
+                .contains("read(p)"),
+        );
+    let reach = verification_report("pub fn bad(a:*i32) -> *i32 { a }", diag_codes.E7304, "a");
+    std.panic.assert_eq(reach.diagnostics[0usize].suggestions[0usize].replacement.as_str(), "&a ");
+    let kill =
+        verification_report(
+            "pub fn destroy(p:*u32) where outcomes kill(p) {} fn bad(n:u32,t:bool) -> u32 { let p = "
+            "n.ref; if t { destroy(n.ref); } p.* }",
+            diag_codes.E7302,
+            "n",
+        );
+    std.panic.assert(kill.diagnostics[0usize].labels.len() >= 2usize);
+}
+
+test variant_payload_addresses_require_the_enclosing_layout_to_survive {
+    let invalid =
+        "enum Value { a(i32), b(bool) } fn read() -> i32 { var v = Value.a(2i32); let p = v match { "
+        ".a(n) => n.ref, .b(_) => return 0i32, }; v = Value.b(false); p.* }";
+    let report = verification_report(invalid, luna_base.diag_codes.E7303, "local `v`");
+    std.panic.assert(report.diagnostics[0usize].labels.len() >= 2usize);
+    repair(
+        luna_base.diag_codes.E7303.number,
+        invalid,
+        "enum Value { a(i32), b(bool) } fn read() -> i32 { var v = Value.a(2i32); let p = v match { "
+        ".a(n) => n.ref, .b(_) => return 0i32, }; p.* = 4i32; p.* }",
+    );
 }

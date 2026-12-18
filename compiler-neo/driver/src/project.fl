@@ -8,17 +8,18 @@ use luna_base.{
     Blake3Hasher,
     CompilerDiag,
     DeclId,
-    DiagCode,
     DiagSpan,
     Digest256,
     PackageId,
     StringPool,
+    diag_codes,
     emit_diag,
 }
 use luna_elab.UnitInput;
 use luna_fcu.compiler_abi_hash;
 use luna_hir.FileHir;
 use luna_resolve.{
+    ManifestErr,
     PackageSources,
     ResolvedPackage,
     ResolvedPackageSet,
@@ -187,6 +188,73 @@ fn load_package(
     }
 }
 
+fn graph_reason(err: ManifestErr) -> str =
+    err match {
+        .ParseFailed => "invalid manifest or conflicting dependency requirements",
+        .ExpansionLimit => "manifest evaluation exceeded its expansion budget",
+        .CyclicConstant => "a manifest constant depends on itself",
+        .UnknownField => "the manifest contains an unknown field",
+        .ForbiddenTierField => "the manifest cannot set a package tier",
+        .ForbiddenImplicitBuiltinDep => "an implicit prelude package cannot be declared as a dependency",
+        .InvalidSemver => "the version or version constraint is invalid",
+        .InvalidPathEscape => "a path escapes the package root",
+        .CyclicDependency => "the package dependencies form a cycle",
+        .MissingMember => "no matching package or workspace member was found",
+        .DuplicatePackageName => "two packages have the same name",
+        .MissingSysroot => "the required system packages could not be loaded",
+        .IoFailed => "a package manifest could not be read",
+    }
+
+fn graph_error(
+    map: *SourceMap<>,
+    sink: ?*Vec<CompilerDiag<>>,
+    path: str,
+    err: ManifestErr,
+    cycle: str,
+) -> DriverErr {
+    let failure = if err == .MissingSysroot { DriverErr.SysrootNotFound } else { DriverErr.ManifestError }
+    let out? = sink else { return failure; }
+    let leaf = Path.new(path).file_name().unwrap_or("");
+    let manifest = if leaf.ends_with(".fl") {
+        String<>.from_str(path)
+    } else {
+        let workspace = join_paths(path, "umbrella.fl");
+
+        if std.fs.path_exists(workspace.as_str()) {
+            workspace.into_string()
+        } else {
+            join_paths(path, "package.fl").into_string()
+        }
+    }
+
+    let file = map.load(manifest.as_str())! {
+        _ => map.add(manifest.as_str(), ""),
+    }
+
+    let span = DiagSpan.new(file, 0u32, 0u32);
+    let message = std.fmt.format("invalid package dependency graph: {}", graph_reason(err));
+    var diag = CompilerDiag<>.new(diag_codes.E4010, .error_sev, span, message.as_str());
+    diag.try_add_label(span, "dependency resolution started here", .is_primary = true).unwrap();
+
+    if not cycle.is_empty() {
+        diag.try_add_note(cycle).unwrap();
+    }
+
+    let help = err match {
+        .MissingSysroot => "pass --sysroot pointing to a directory containing the system packages",
+        .CyclicDependency =>
+            "remove a dependency edge in the cycle or move shared declarations into a separate package",
+        .ForbiddenTierField => "remove the tier field from the manifest",
+        .MissingMember => "check the selected member name and the workspace members and exclude lists",
+        .InvalidSemver => "use a semantic version and a compatible dependency requirement",
+        _ => "check the package names, manifest fields and relative dependency paths",
+    }
+
+    diag.try_add_help(help).unwrap();
+    out.push(diag);
+    DriverErr.CompilationFailed
+}
+
 fn read_project(
     req: SemanticRequest,
     opts: SessionOptions,
@@ -194,6 +262,7 @@ fn read_project(
     strings: *StringPool<>,
     .vfs: ?*Vfs<> = null,
     .tests: bool = false,
+    .diagnostics: ?*Vec<CompilerDiag<>> = null,
 ) -> !DriverErr Project {
     let leaf = Path.new(req.path).file_name().unwrap_or("");
     let single =
@@ -207,6 +276,8 @@ fn read_project(
     let path = if req.path.is_empty() { "<eval>" } else { resolved.as_str() }
     let sysroot: ?str = if opts.no_sysroot or req.sysroot.is_empty() { null } else { req.sysroot }
     let member: ?str = if req.member.is_empty() { null } else { req.member }
+    var cycle = String<>.new();
+
     let graph = resolve_workspace_graph(
         path,
         sysroot,
@@ -214,9 +285,16 @@ fn read_project(
         .workspace_all = opts.workspace_all,
         .standalone = single,
         .include_dev = tests,
+        .cycle_path = cycle.ref,
     )! {
         .MissingSysroot => {
-            return error DriverErr.SysrootNotFound while opts.no_sysroot
+            return error graph_error(
+                map,
+                diagnostics,
+                path,
+                .MissingSysroot,
+                "",
+            ) while opts.no_sysroot
                 or sysroot.is_some()
                 or not std.fs.path_exists("library/builtin/lib.fl");
 
@@ -227,16 +305,16 @@ fn read_project(
                 .workspace_all = opts.workspace_all,
                 .standalone = single,
                 .include_dev = tests,
+                .cycle_path = cycle.ref,
             )! {
-                .MissingSysroot => return error DriverErr.SysrootNotFound,
-                _ => return error DriverErr.ManifestError,
+                reason => return error graph_error(map, diagnostics, path, reason, cycle.as_str()),
             }
         },
 
-        _ => return error DriverErr.ManifestError,
+        reason => return error graph_error(map, diagnostics, path, reason, cycle.as_str()),
     }
     var hash = Blake3Hasher.new();
-    hash.write_str("semantic-input/v2");
+    hash.write_str("semantic-input/v3");
 
     let abi = compiler_abi_hash(opts.target).bytes;
     hash.write_bytes(abi.as_slice());
@@ -260,7 +338,26 @@ fn read_project(
         }
 
         hash.write_u32(pkg.selected_root.*.select(1u32, 0u32));
-        var input = load_package(pkg, single and selected, expr, name.ref, map, strings, hash.ref, vfs)!;
+        var input = load_package(pkg, single and selected, expr, name.ref, map, strings, hash.ref, vfs)! {
+            .IoFailed or .ManifestError => {
+                let messages? = diagnostics else { return error DriverErr.IoFailed; }
+                let file = map.add(pkg.entry_file.as_str(), "");
+                let span = DiagSpan.new(file, 0u32, 0u32);
+                let message =
+                    std.fmt.format("failed to load module sources for {}", pkg.entry_file.as_str());
+                var diag = CompilerDiag<>.new(diag_codes.E4004, .error_sev, span, message.as_str());
+                diag
+                    .try_add_help(
+                        "check that the entry file exists and all module files are readable UTF-8",
+                    )
+                    .unwrap();
+                messages.push(diag);
+
+                return error DriverErr.CompilationFailed;
+            },
+            e => return error e,
+        }
+
         for j in 0usize..graph.sysroot_count {
             let dep = graph.packages.get_ref(j).unwrap();
             continue while i == j or (dep.name.as_str() == "std" and not pkg.is_sysroot.* and not single);
@@ -309,16 +406,11 @@ fn resolve_inputs(
         err => {
             if not has_errors(diags) {
                 let primary = project.packages[project.primary.*.index()].entry.*;
-                let message = std.fmt.format("package resolution failed ({})", err'tag_name);
+                let message = "could not complete name resolution for this package";
                 diags
                     .push(
                         CompilerDiag<>
-                            .new(
-                                DiagCode.new(4001u16),
-                                .error_sev,
-                                DiagSpan.new(primary, 0u32, 0u32),
-                                message.as_str(),
-                            ),
+                            .new(diag_codes.E4009, .error_sev, DiagSpan.new(primary, 0u32, 0u32), message),
                     );
             }
             return error DriverErr.CompilationFailed;
@@ -341,10 +433,14 @@ fn lower_inputs(
         let file = scope.tree.expanded_file(raw);
         let module? = scope.tree.module_for_file(file) else { return error DriverErr.CompilationFailed; }
         let pkg = scope.tree.get(module).unwrap().pkg;
-        var tokens = scan<sources, file>(pool, diags)! {
+
+        -- Resolution has already published lexer and parser diagnostics for
+        -- this exact immutable snapshot. Reparse for the AST only.
+        var parsed = Vec<CompilerDiag<>>.new();
+        var tokens = scan<sources, file>(pool, parsed.ref)! {
             _ => return error DriverErr.CompilationFailed,
         }
-        var tree = parse(tokens.ref, pool, diags);
+        var tree = parse(tokens.ref, pool, parsed.ref);
         files.push(lowering.lower(tree.ref, scope, pool, pkg, module, diags));
     }
     return error DriverErr.CompilationFailed while not recover and has_errors(diags);
@@ -491,7 +587,7 @@ test project_walks_source_directories_and_links_packages_before_lowering {
             )
             .unwrap();
     std.panic.assert_eq(missing.exit_code, 1i32);
-    std.panic.assert_eq(missing.diagnostics[0usize].code.*.number, 5231u16);
+    std.panic.assert_eq(missing.diagnostics[0usize].code.*.number, 4005u16);
     let entries = std.fs.read_dir(cache.as_str()).unwrap();
     for i in 0usize..entries.len() {
         let path = join_paths(cache.as_str(), entries.get_ref(i).unwrap().file_name());

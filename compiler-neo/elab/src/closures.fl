@@ -179,7 +179,13 @@ impl:closures Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                 let sig = self.component(target, self.signature_term(target.core, 1usize)!);
                 out = contextual(fc.pool, sig, context.as_slice());
             } else if head != RawTermTag.closure_qualified {
-                return error ElabErr.TypeMismatch while not context.is_empty();
+                return error self
+                    .reject(
+                        .TypeMismatch,
+                        luna_base.diag_codes.E2260,
+                        "a capturing closure cannot coerce to a plain function",
+                        .hint = "accept a closure parameter or pass the captured values explicitly",
+                    ) while not context.is_empty();
                 out = target;
             }
         }
@@ -208,7 +214,7 @@ test plain_function_requires_an_empty_capture_context {
                 code.ref,
             );
     std.panic.assert(invalid matches error ElabErr.TypeMismatch);
-    std.panic.assert_eq(code, 5101u16);
+    std.panic.assert_eq(code, luna_base.diag_codes.E2260.number);
 }
 
 test contextual_signature_follows_captures_with_shared_origins {

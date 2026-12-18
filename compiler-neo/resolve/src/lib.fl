@@ -2,8 +2,17 @@
     `luna_resolve` — 清单、模块树、导入解析与宏展开边界显式导出入口。
 -}
 pub use assemble.{build_package_set_base, extend_package_set, resolve_file}
+pub use construction.{MacroInput, MacroProvider, MacroRegistry}
 pub use expansion.ExpansionRecord;
-pub use macros.{MacroCallKind, MacroCallSite, MacroErr, MacroExpander, MacroExpansion, expand_macro}
+pub use macros.{
+    MacroBudget,
+    MacroCallKind,
+    MacroCallSite,
+    MacroErr,
+    MacroExpander,
+    MacroExpansion,
+    expand_macro,
+}
 pub use manifest.{
     DepSpec,
     ManifestErr,
@@ -18,6 +27,7 @@ pub use manifest.{
     parse_umbrella_manifest,
     resolve_workspace_graph,
 }
+pub use origins.restore_expansion_diagnostics;
 pub use scopes.{
     BindingTarget,
     ExportEntry,

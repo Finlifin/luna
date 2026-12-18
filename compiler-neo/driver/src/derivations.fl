@@ -4,7 +4,7 @@
     so that signatures, coherence and method contracts use the same jobs
     as source implementations.
 -}
-use luna_base.{CompilerDiag, DeclId, DiagCode}
+use luna_base.{CompilerDiag, DeclId, diag_codes}
 use luna_fcu.Fcu;
 use luna_hir.{Derivation, FileHir, HirExprTag, HirNodeId, HirOwnerRecord}
 use requests.DriverErr;
@@ -91,7 +91,7 @@ fn marked(fc: *Fcu<>, files: Slice<FileHir<>>, file: *FileHir<>, owner: HirOwner
 }
 
 fn problem(diags: *Vec<CompilerDiag<>>, file: *FileHir<>, node: HirNodeId, text: str) {
-    diags.push(CompilerDiag<>.new(DiagCode.new(5201u16), .error_sev, file.diag_span(node).unwrap(), text));
+    diags.push(CompilerDiag<>.new(diag_codes.E2902, .error_sev, file.diag_span(node).unwrap(), text));
 }
 
 fn select(

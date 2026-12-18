@@ -234,7 +234,12 @@ fn elaborate(
     if not owner.modifiers.is_comptime {
         drop_evidence.collect(pt, unit.ref)! {
             err => {
-                diagnostic(input, owner.node, 5212u16, "cannot establish implicit destruction evidence")#;
+                diagnostic(
+                    input,
+                    owner.node,
+                    luna_base.diag_codes.E6007,
+                    "cannot establish implicit destruction evidence",
+                )#;
 
                 return error err;
             },
@@ -249,7 +254,7 @@ fn elaborate(
                 _ => "body contains invalid or transient semantic data",
             }
 
-            diagnostic(input, owner.node, 5210u16, message)#;
+            diagnostic(input, owner.node, luna_base.diag_codes.E2901, message)#;
             return error err;
         },
     }
@@ -273,12 +278,18 @@ pub fn elaborate_and_publish_body(
 ) -> #emit_diag !ElabErr void where quote fc: *Fcu {
     let owner? = input.owner(decl) else { return error ElabErr.InvalidDeclaration; }
     let Frozen { body, keys } = elaborate(pt, input, decl)#!;
+    synth_methods.validate(fc, keys.as_slice(), input.span(owner.node))#!;
     if
         not fc
             .decls
             .set_frozen_definitions(decl, body, keys.as_slice(), .transparent = owner.is_transparent_body)
     {
-        diagnostic(input, owner.node, 5211u16, "conflicting synthesized declaration or body publication")#;
+        diagnostic(
+            input,
+            owner.node,
+            luna_base.diag_codes.E2902,
+            "conflicting synthesized declaration or body publication",
+        )#;
         return error ElabErr.FreezeFailed;
     }
 }

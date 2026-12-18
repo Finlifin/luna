@@ -122,3 +122,26 @@ test template_capture_and_enclosure {
                 matches error MacroErr.ExpansionDepthExceeded,
         );
 }
+
+test raw_text_preserves_bytes_and_aligned_text_removes_shared_indent {
+    var expander = MacroExpander.new();
+    let raw = site(.builtin_raw, false);
+    let aligned = site(.builtin_raw_aligned, false);
+    let text = "\r\n\t  one \" \\ \$ 中文\r\n\t    two\n    ";
+    let plain = expander.expand(raw, text).unwrap();
+    std.panic.assert_eq(decode_string_literal(plain.ref.expanded_source.as_str()).unwrap().as_str(), text);
+    let trimmed = expander.expand(aligned, text).unwrap();
+    std
+        .panic
+        .assert_eq(
+            decode_string_literal(trimmed.ref.expanded_source.as_str()).unwrap().as_str(),
+            "one \" \\ \$ 中文\r\n  two\n",
+        );
+    std.panic.assert_eq(macros.align_raw("").as_str(), "");
+    std.panic.assert_eq(macros.align_raw("  x\n \ty").as_str(), " x\n\ty");
+    std
+        .panic
+        .assert(
+            expander.expand(site(.builtin_raw, true), text) matches error MacroErr.InvalidItemExpansion,
+        );
+}

@@ -5,7 +5,7 @@
 -}
 use ast.{AstTag, Header}
 use cursor.Cursor;
-use luna_base.SymId;
+use luna_base.{CompilerDiag, DiagSpan, SymId, diag_codes}
 use luna_lex.TokenKind;
 use parser.ParseCheckpoint;
 use source_map.{FileId, SourceMap}
@@ -35,12 +35,12 @@ where
         let key = self.name()!;
         let capture = self.capture_spec()!;
         if key is sym? do {
-            self.templates.try_insert(sym, capture)!;
+            self.templates.try_insert(sym, (capture, focus.index()))!;
         }
         if self.peek() == TokenKind.punct_lbrace {
             self.buffer()!;
         } else {
-            self.invalid_node("expected a template body")!;
+            self.complain("expected a template body in braces", .code = diag_codes.E3002)!;
         }
         self.finish(cp, .item_macro_define, .name = key, .focus = focus, .header = header)
     }
@@ -52,7 +52,7 @@ where
         }
         let count = usize.as(FromStr).from_str(self.text())! {
             _ => {
-                self.complain("expected a template capture count")!;
+                self.complain("expected a template capture count", .code = diag_codes.E3001)!;
                 return .named;
             },
         }
@@ -60,23 +60,38 @@ where
         return Capture.fixed(count) while not self.dots();
         self.pos.* += 3usize;
         if count == 0usize {
-            self.complain("repeating captures need a positive group size")!;
+            self.complain("repeating captures need a positive group size", .code = diag_codes.E3001)!;
             return .named;
         }
         Capture.repeated(count)
     }
 
+    fn invalid_capture(*self, definition: usize, message: str) -> !AllocErr void {
+        var diag = CompilerDiag<>.new(diag_codes.E3003, .error_sev, self.site(self.pos.*), message);
+        diag.try_add_label(self.site(definition), "template defined here")!;
+        diag.try_add_help("Check the argument count and delimiter against the template definition.")!;
+        self.issues.try_push(diag)
+    }
+
     fn capture(*self, name: ?SymId) -> !AllocErr void {
         let key? = name else { return; }
-        let shape? = self.templates.get(key) else {
-            return self.complain("template must be defined before use");
-        }
+        let (shape, definition)? = self.templates.get(key) else {
+            let site = self.site(self.pos.* - 1usize);
+            var diag = CompilerDiag<>.new(diag_codes.E3004, .error_sev, site, "unknown template macro");
+            diag.try_add_help("Define this template before calling it with '$'.")!;
+            self.issues.try_push(diag)!;
 
+            if self.peek() == TokenKind.punct_lparen {
+                self.buffer()!;
+            }
+
+            return;
+        }
         let cp = self.mark();
         shape match {
             .named => {
                 if self.peek() != TokenKind.punct_lparen {
-                    return self.complain("expected parenthesized template arguments");
+                    return self.invalid_capture(definition, "expected parenthesized template arguments");
                 }
 
                 return self.buffer();
@@ -84,7 +99,7 @@ where
             .fixed(n) => {
                 for _ in 0usize..n {
                     if self.peek() == TokenKind.eof {
-                        return self.complain("not enough tokens for template");
+                        return self.invalid_capture(definition, "not enough tokens for template");
                     }
 
                     self.bump();
@@ -97,10 +112,12 @@ where
                 }
 
                 if (self.pos.* - cp.first_token.index()) % size != 0usize {
-                    self.complain("incomplete template capture group")!;
+                    self.invalid_capture(definition, "incomplete template capture group")!;
                 }
 
-                self.require(.punct_dollar)!;
+                if not self.eat(.punct_dollar) {
+                    self.complain("expected '$' to terminate template input", .code = diag_codes.E3018)!;
+                }
             },
         }
 
@@ -125,10 +142,28 @@ where
             self.peek() match {
                 .punct_lbrace => self.buffer()!,
                 .punct_lparen => {
+                    let open = self.pos.*;
+                    let before = self.issues.len();
                     self.bump();
                     self.arguments(.punct_lparen)!;
+
+                    for i in before..self.issues.len() {
+                        let issue = self.issues[i];
+                        continue while issue.severity.* != .error_sev;
+
+                        if issue.code.* == diag_codes.E2003 {
+                            issue.code.* =
+                                (self.peek() == TokenKind.eof).select(diag_codes.E3018, diag_codes.E3011);
+                        } else {
+                            issue.code.* = diag_codes.E3012;
+                        }
+
+                        issue.try_add_label(self.site(open), "macro argument list starts here")!;
+                        self.issues[i].try_add_help("Supply complete expressions separated by commas.")!;
+                    }
                 },
-                _ => self.complain("expected macro arguments or balanced block")!,
+
+                _ => self.complain("expected macro arguments or balanced block", .code = diag_codes.E3012)!,
             }
         }
 
@@ -173,7 +208,14 @@ where
 
             self.leaf(.aux_buffer_token)!;
         }
-        self.complain("expected adjacent closing braces for token buffer", .code = 2003u16)!;
+        let start = cp.first_token.index();
+        let here = self.site(self.pos.*);
+        var diag =
+            CompilerDiag<>.new(diag_codes.E1004, .error_sev, here, "unterminated macro content delimiter");
+        diag.try_add_label(self.region(start, start + 1usize), "token buffer starts here")!;
+        diag.try_add_help("Close the token buffer with two adjacent braces '}}'.")!;
+        diag.try_add_suggestion(here, "}}", "close the token buffer", .applicability = "maybe-incorrect")!;
+        self.issues.try_push(diag)!;
         self.finish(cp, .expr_token_buffer)
     }
 
@@ -218,6 +260,7 @@ where
     fn balanced(*self) -> !AllocErr void {
         let entered = self.enter()!;
         return while not entered;
+        let open = self.site(self.pos.*);
         let close = self.peek() match {
             .punct_lparen => TokenKind.punct_rparen,
             .punct_lbracket => TokenKind.punct_rbracket,
@@ -232,7 +275,32 @@ where
                 _ => self.bump(),
             }
         }
-        self.require(close)!;
+
+        if not self.eat(close) {
+            let (code, message) = if self.peek() == TokenKind.eof {
+                (diag_codes.E3018, "unterminated macro input")
+            } else {
+                (diag_codes.E3011, "mismatched macro input delimiter")
+            }
+
+            var diag = CompilerDiag<>.new(code, .error_sev, self.site(self.pos.*), message);
+            diag.try_add_label(open, "macro delimiter opened here")!;
+            let text = close match {
+                .punct_rparen => ")",
+                .punct_rbracket => "]",
+                _ => "}",
+            }
+
+            diag.try_add_help("Close nested macro delimiters in reverse order.")!;
+            diag
+                .try_add_suggestion(
+                    DiagSpan.new(file, self.at(self.pos.*).start, 0u32),
+                    text,
+                    "close the macro delimiter",
+                    .applicability = "maybe-incorrect",
+                )!;
+            self.issues.try_push(diag)!;
+        }
         self.leave();
     }
 }

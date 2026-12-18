@@ -2,7 +2,15 @@
     `luna_syntax` — 语法树与解析器显式导出入口。
 -}
 pub use ast.{AstColdRow, AstHotRow, AstId, AstLinks, AstTag, AstTree, RawAstTag, TopLevelEntry}
-pub use parser.{ParseBoundary, ParseCheckpoint, ParseConfig, parse_file, reparse_top_level_range}
+pub use parser.{
+    Fragment,
+    ParseBoundary,
+    ParseCheckpoint,
+    ParseConfig,
+    match_fragment,
+    parse_file,
+    reparse_top_level_range,
+}
 pub use views.{AstBinaryView, AstFamilyView, AstItemView, AstNodeView, AstViewPayload, AstViewTag}
 
 pub use display.dump_ast_sexpr;

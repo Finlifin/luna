@@ -60,6 +60,7 @@ fn dispatch(args: *Arguments) -> i32 {
         return query_args.decode(engine.ref, plan.ref, args);
     }
 
+    let started = std.time.Instant.now();
     let result = execute(args, plan.ref, engine.ref)! {
         err => {
             eprintln("luna: {}: {}", plan.req.path, err'tag_name)! {
@@ -89,7 +90,7 @@ fn dispatch(args: *Arguments) -> i32 {
             or .inspect_cmd(_)
             or .dump_cmd(_)
             or .eval_cmd(_);
-    common.show(result, plan.opts, .payload_envelope = envelope)
+    common.show(result, plan.opts, args.name.as_str(), started, .payload_envelope = envelope)
 }
 
 fn execute(args: *Arguments, plan: *Request, engine: *DriverEngine<>) -> !DriverErr DriverResponse<> {

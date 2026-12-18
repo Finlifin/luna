@@ -35,6 +35,7 @@ derive Clone, Copy, Eq, Debug for DeclMeta;
 pub struct DeclSource {
     pub pkg: luna_base.PackageId,
     pub byte_origin: u32,
+    pub declaration: ?luna_base.DiagSpan = null,
     pub file: FileId,
     pub owner: HirOwnerRecord,
 }

@@ -1,6 +1,7 @@
 {-
     `luna_lex.errors` — 词法阶段不可恢复边界错误（常规词法错误一律通过 `#emit_diag` 上报并恢复）。
 -}
+use luna_base.{DiagCode, diag_codes}
 use std.prelude.*;
 
 pub enum LexErr {
@@ -33,25 +34,60 @@ enum LexicalErr {
 derive Clone, Copy, Eq, Debug for LexicalErr;
 
 impl LexicalErr {
-    fn describe(self) -> Tuple<u16, str> {
+    fn describe(self) -> Tuple<DiagCode, str> {
         self match {
-            .UnterminatedString => (1001u16, "Unterminated string literal"),
-            .UnterminatedInterpolation => (1001u16, "Unterminated string interpolation, expected '}'"),
-            .UnterminatedChar => (1002u16, "Unterminated character literal"),
-            .UnterminatedComment => (1003u16, "Unterminated block comment, expected '-}'"),
-            .DeprecatedMacro => (1004u16, "Deprecated macro form, use @path { ... }"),
-            .InvalidEscape => (1005u16, "Invalid escape or Unicode scalar"),
+            .UnterminatedString => (diag_codes.E1001, "Unterminated string literal"),
+            .UnterminatedInterpolation =>
+                (diag_codes.E1001, "Unterminated string interpolation, expected '}'"),
+            .UnterminatedChar => (diag_codes.E1002, "Unterminated character literal"),
+            .UnterminatedComment => (diag_codes.E1003, "Unterminated block comment, expected '-}'"),
+            .DeprecatedMacro => (diag_codes.E1004, "Deprecated macro form, use @path { ... }"),
+            .InvalidEscape => (diag_codes.E1005, "Invalid escape or Unicode scalar"),
             .InvalidNumber =>
-                (1006u16, "Expected digits in the selected radix, with separators only between digits"),
+                (
+                    diag_codes.E1006,
+                    "Expected digits in the selected radix, with separators only between digits",
+                ),
             .MixedHexCase =>
-                (1006u16, "Hexadecimal digits must use uniformly lowercase or uppercase letters"),
-            .UppercasePrefix => (1006u16, "Radix prefixes must be lowercase"),
+                (diag_codes.E1006, "Hexadecimal digits must use uniformly lowercase or uppercase letters"),
+            .UppercasePrefix => (diag_codes.E1006, "Radix prefixes must be lowercase"),
             .MissingDecimalPoint =>
-                (1006u16, "Scientific notation requires a complete decimal before the exponent"),
-            .UnexpectedChar => (1007u16, "Unexpected character"),
-            .EmptyChar => (1008u16, "Empty character literal"),
-            .InvalidChar => (1009u16, "Character literal must contain exactly one Unicode scalar"),
-            .LongOperator => (1010u16, "Operator postfix exceeds four characters"),
+                (diag_codes.E1006, "Scientific notation requires a complete decimal before the exponent"),
+            .UnexpectedChar => (diag_codes.E1007, "Unexpected character"),
+            .EmptyChar => (diag_codes.E1008, "Empty character literal"),
+            .InvalidChar => (diag_codes.E1009, "Character literal must contain exactly one Unicode scalar"),
+            .LongOperator => (diag_codes.E1010, "Operator postfix exceeds four characters"),
+        }
+    }
+}
+
+impl LexicalErr {
+    fn help(self) -> str {
+        self match {
+            .UnterminatedString => "Close the string with a double quote before the end of the line.",
+            .UnterminatedInterpolation => "Close the interpolation with '}' before continuing the string.",
+            .UnterminatedChar => "Close the character with a single quote before the end of the line.",
+            .UnterminatedComment => "Close each nested block comment with '-}'.",
+            .DeprecatedMacro => "Use '@path { ... }' for a macro call or '{{ ... }}' for literal tokens.",
+            .InvalidEscape => "Use a supported escape such as '\\n', '\\\\' or '\\x{1F600}'.",
+            .InvalidNumber => "Use digits valid for the radix and place '_' only between digits.",
+            .MixedHexCase => "Use lowercase or uppercase consistently, for example '0x1a2f'.",
+            .UppercasePrefix => "Use the lowercase prefix '0x', '0b' or '0o'.",
+            .MissingDecimalPoint => "Write a fractional part before the exponent, for example '1.0e6'.",
+            .UnexpectedChar => "Remove the unexpected character or put it inside a literal.",
+            .EmptyChar => "Supply one Unicode scalar, or use \"\" for the empty string.",
+            .InvalidChar => "Use double quotes around text containing several characters.",
+            .LongOperator => "Shorten the operator postfix to at most four characters.",
+        }
+    }
+
+    fn delimiter(self) -> ?str {
+        self match {
+            .UnterminatedString => "\"",
+            .UnterminatedInterpolation => "}",
+            .UnterminatedChar => "'",
+            .UnterminatedComment => "-}",
+            _ => null,
         }
     }
 }

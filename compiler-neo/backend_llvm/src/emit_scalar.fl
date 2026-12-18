@@ -147,6 +147,7 @@ fn check_scalar(op: IntrinsicOperation, input: TermId, output: TermId, values: S
     let family = DeclId.new(1u32).unwrap();
     info.intrinsics.push(CodegenIntrinsic { family: family, variant: 7u32, operation: op });
     var u = emit_data.test_unit(pool.ref);
+    u.unsafe_function = true;
     let span = ItemRelSpan.direct(1u32, 1u32).unwrap();
     let env = RuntimeEnvId.empty;
     let flag = TypeId.from_term(pool.ref, TermId.ty_bool).unwrap();

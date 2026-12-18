@@ -250,6 +250,8 @@ impl Lower {
         let flags = summary.flags;
         let body_flags = body.flags.*;
         self.out.*.verified_hash.* = summary.summary_hash;
+        self.out.*.unsafe_function.* = flags.is_unsafe and summary.safety == 2u8;
+        self.out.*.non_direct_effect_verified.* = flags.has_non_direct_effect;
         self.out.*.behavior.* = BehaviorAttributes {
             terminates: flags.terminates,
             no_trap_or_unwind: flags.no_trap_or_unwind,
@@ -317,10 +319,11 @@ pub fn lower_body(
     .allocation: ?AllocationContract = null,
     .overlay: ?*ImplOverlay<> = null,
     .edges: ?*discovery.Discovered = null,
+    .verification: ?*pipeline.VerificationSite = null,
 ) -> !IirVerifyErr IirUnit<>
 where
     outcomes
-        modify(fc, edges)
+        modify(fc, edges, verification)
             and kill(fc.pool.bindings_view(), .heap, .external)
             and read(body, summary, words, type_args, carried, overlay, edges, .heap, .external)
             and write(.heap, .external)
@@ -347,7 +350,7 @@ where
             edges,
             root,
         )!;
-    verify_iir_unit(ir.ref, fc.pool)!;
+    verify_iir_unit(ir.ref, fc.pool, .site = verification)!;
     ir.refresh_hash(fc.pool);
     ir
 }

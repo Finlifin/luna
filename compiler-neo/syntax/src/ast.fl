@@ -425,6 +425,11 @@ where
         atom.kind
     }
 
+    pub fn token_span(*self, tok: TokenId) -> ?luna_base.DiagSpan {
+        let atom = self.atoms.get(tok.index())?;
+        luna_base.DiagSpan.new(file, atom.start, atom.len)
+    }
+
     pub fn token_text(*self, tok: TokenId) -> &map.buffer() ?str {
         let atom? = self.atoms.get(tok.index()) else { return null; }
         map.slice_bytes(file, atom.start.as(usize), atom.end().as(usize))

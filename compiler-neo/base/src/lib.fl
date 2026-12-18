@@ -1,14 +1,19 @@
 {-
     `luna_base` — Layer-0 公共底座显式导出入口（严禁 `pub use m.*;`）。
 -}
+pub mod diag_codes;
+
 pub use diag.{
     CompilerDiag,
     DiagCode,
     DiagLabel,
+    DiagPrefix,
+    DiagSuggestion,
     Severity,
     default_byte_diagnostic_config,
     render_diag_to_writer,
     sort_diagnostics,
+    stage_for_code,
 }
 pub use effects.{AmbientBuild, BuildMode, TargetSpec, emit_diag, spend_fuel}
 pub use errors.{BaseErr, BudgetErr, deliver_domain_alloc}
@@ -36,5 +41,6 @@ pub use modifiers.{
 }
 pub use span.{DiagSpan, ExtraSlice, ItemRelSpan}
 pub use strings.{StringPool, str_as_bytes}
+pub use suggestions.best_did_you_mean;
 
 use tests;

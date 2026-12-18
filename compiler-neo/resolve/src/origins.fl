@@ -1,0 +1,117 @@
+{-
+    A resolver batch rewrites several non-overlapping regions of the same
+    snapshot. Walk batches backwards, translating both ends of a range.
+    A position inside generated text belongs to the whole macro call.
+-}
+use expansion.ExpansionRecord;
+use luna_base.{CompilerDiag, DiagSpan}
+use std.prelude.*;
+
+fn translate(point: u32, end: bool, batch: Slice<ExpansionRecord>) -> u32 {
+    var old = 0u32;
+    var new_end = 0u32;
+    for i in 0usize..batch.len() {
+        let row = batch[i].*;
+        break while point < row.output.start or (end and point == row.output.start);
+        if point < row.output.end() {
+            return if end { row.call.end() } else { row.call.start }
+        }
+        old = row.call.end();
+        new_end = row.output.end();
+    }
+    old + (point - new_end)
+}
+
+fn original(
+    span: DiagSpan,
+    records: Slice<ExpansionRecord>,
+    .trace: ?*Vec<ExpansionRecord> = null,
+) -> DiagSpan {
+    var current = span;
+    var last = records.len();
+    while last > 0usize {
+        let file = records[last - 1usize].output.file.*;
+        var first = last - 1usize;
+
+        while first > 0usize and records[first - 1usize].output.file.* == file {
+            first -= 1usize;
+        }
+
+        let batch = records.slice(first, last).unwrap();
+        last = first;
+        continue while current.file != file;
+
+        var start = translate(current.start, false, batch);
+        var end = translate(current.end(), true, batch);
+        for i in 0usize..batch.len() {
+            let row = batch[i].*;
+            continue while current.start >= row.output.end()
+                or (current.end() <= row.output.start and current.start != row.output.start);
+            current.expansion = row.id;
+
+            if current.len == 0u32 {
+                start = row.call.start;
+                end = row.call.end();
+            }
+
+            if trace is chain? do {
+                chain.push(row);
+            }
+        }
+
+        current =
+            DiagSpan
+                .new(
+                    batch[0usize].call.file.*,
+                    start,
+                    end.saturating_sub(start),
+                    .expansion = current.expansion,
+                );
+    }
+    current
+}
+
+pub fn restore_expansion_diagnostics(diags: *Vec<CompilerDiag<>>, records: Slice<ExpansionRecord>)
+where
+    outcomes
+        modify(diags)
+            and read(records, .heap)
+            and write(.heap)
+            and kill(diags.buffer(), .heap)
+            and system(),
+{
+    return while records.is_empty();
+    for i in 0usize..diags.len() {
+        var trace = Vec<ExpansionRecord>.new();
+        diags[i].primary.* = original(diags[i].primary.*, records, .trace = trace.ref);
+
+        for j in 0usize..diags[i].labels.len() {
+            diags[i].labels[j].span.* = original(diags[i].labels[j].span.*, records);
+        }
+
+        -- A replacement inside generated text is not a safe edit to the
+        -- invocation. Keep its explanation without exposing a bogus edit.
+        var j = diags[i].suggestions.len();
+
+        while j > 0usize {
+            j -= 1usize;
+            let mapped = original(diags[i].suggestions[j].span.*, records);
+
+            if mapped.expansion.is_some() {
+                let fix = diags[i].suggestions.remove(j).unwrap();
+                diags[i].try_add_help(fix.message.as_str()).unwrap();
+            } else {
+                diags[i].suggestions[j].span.* = mapped;
+            }
+        }
+
+        for k in 0usize..trace.len() {
+            let row = trace[k].*;
+            if row.definition is definition? do {
+                diags[i].try_add_label(original(definition, records), "macro defined here").unwrap();
+            }
+
+            diags[i].try_add_label(original(row.call, records), "expanded at this invocation").unwrap();
+        }
+    }
+}

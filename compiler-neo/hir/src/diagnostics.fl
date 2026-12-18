@@ -1,0 +1,142 @@
+{-
+    Structural checks belong at the transition to HIR. Types, the meaning
+    of expressions and trait obligations remain the elaborator's job.
+-}
+use lower.Builder;
+use luna_base.{DiagCode, diag_codes}
+use luna_syntax.{AstId, AstTag}
+use source_map.{FileId, SourceMap}
+use std.mem.{AllocErr, Allocator}
+use std.prelude.*;
+
+fn guidance(code: DiagCode) -> str {
+    when {
+        code == diag_codes.E5001 => "Check the supported take views and their argument syntax.",
+        code == diag_codes.E5003 => "Supply a typed declaration parameter in the 'where' clause.",
+        code
+            == diag_codes.E5004 =>
+            "Use '.name: Type = default' for an optional parameter and '...name: Type' for a variadic one.",
+        code == diag_codes.E5005 => "Name the remaining elements or ignore them using '..._'.",
+        code == diag_codes.E5006 => "Declare the associated item inside its trait or implementation.",
+        code == diag_codes.E5007 => "Supply positional types or use braces for named variant fields.",
+        code == diag_codes.E5008 => "Declare fields as 'name: Type' and separate them with commas.",
+        code == diag_codes.E5009 => "Provide an identifier for this declaration.",
+        code == diag_codes.E5010 => "Use 'pure comptime fn<...>' for a normal-form function type.",
+        code == diag_codes.E4010 => "Check package dependency names and their root modules.",
+        else => "Check earlier syntax errors and the enclosing declaration.",
+    }
+}
+
+impl:validation Builder<A, alloc, map, file, AA, aalloc, RA, ralloc, SA, salloc>
+where
+    A :- Allocator,
+    quote alloc: lift *A,
+    quote map: *SourceMap,
+    quote file: FileId,
+    AA :- Allocator,
+    quote aalloc: lift *AA,
+    RA :- Allocator,
+    quote ralloc: lift *RA,
+    SA :- Allocator,
+    quote salloc: lift *SA,
+{
+    fn validate(*self, node: AstId, tag: AstTag) -> !AllocErr void {
+        let ast = self.ast.*;
+        tag match {
+            .invalid => self.complain(node, "incomplete syntax in declaration")!,
+            .clause_param or .param_node => self.validate_parameter(node, tag)!,
+            .item_assoc => {
+                let parent = self.stack.last().unwrap();
+                if
+                    not (parent.tag
+                        matches .item_trait or .item_impl_trait or .item_deriver or .item_extend_trait)
+                {
+                    self
+                        .complain(
+                            node,
+                            "associated declaration outside a trait or implementation",
+                            .code = diag_codes.E5006,
+                        )!;
+                }
+            },
+
+            .pat_list_rest
+                if ast.child_count(node)
+                    == 0usize =>
+                self.complain(node, "missing rest binding in list pattern", .code = diag_codes.E5005)!,
+            .aux_enum_variant => {
+                for i in 0usize..ast.child_count(node) {
+                    let child = ast.child(node, i).unwrap();
+
+                    if ast.tag(child) matches .aux_opt_arg? or .aux_expand_arg? {
+                        self
+                            .complain(
+                                child,
+                                "invalid argument in enum variant declaration",
+                                .code = diag_codes.E5007,
+                            )!;
+                    }
+                }
+            },
+
+            .aux_field_def or .aux_union_variant => {
+                let count = ast.child_count(node);
+                if count == 0usize or ast.tag(ast.child(node, count - 1usize).unwrap()) == AstTag.invalid {
+                    self.complain(node, "missing field type or initializer", .code = diag_codes.E5008)!;
+                }
+            },
+
+            .item_fn
+            or .item_nf_head
+            or .item_struct
+            or .item_enum
+            or .item_trait
+            or .item_typealias
+            or .item_const
+                if ast.symbol(node).is_none() => {
+                self.complain(node, "declaration is missing its name", .code = diag_codes.E5009)!;
+            },
+
+            .expr_ty_fn if self.normal_form(node) => {
+                let modifiers = ast.fn_modifiers(node);
+                if not modifiers.is_comptime or not modifiers.is_pure {
+                    self
+                        .complain(
+                            node,
+                            "normal-form function types must be pure and comptime",
+                            .code = diag_codes.E5010,
+                        )!;
+                }
+            },
+
+            _ => {},
+        }
+    }
+
+    fn validate_parameter(*self, node: AstId, tag: AstTag) -> !AllocErr void {
+        let ast = self.ast.*;
+        let flags = self.parameter_mode(node);
+        return while not flags.is_optional and not flags.is_variadic;
+        if tag == AstTag.param_node {
+            let parent = self.stack.last().unwrap();
+            return while parent.tag == AstTag.expr_ty_fn or parent.tag == AstTag.expr_ty_for;
+        }
+        var count = 0usize;
+        for i in 0usize..ast.child_count(node) {
+            let child = ast.child(node, i).unwrap();
+            continue while ast.tag(child) == AstTag.aux_attribute;
+            count += 1usize;
+        }
+        let expected = flags.is_optional.select(2usize, 1usize);
+        return while count == expected;
+        let code = (tag == AstTag.clause_param).select(diag_codes.E5003, diag_codes.E5004);
+        let message =
+            flags
+                .is_optional
+                .select(
+                    "optional parameter needs a type and default",
+                    "variadic parameter requires a type and no default",
+                );
+        self.complain(node, message, .code = code)
+    }
+}

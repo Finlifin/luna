@@ -132,13 +132,15 @@ fn merged(pt: *PerThread<fc>, input: UnitInput, target: Target) -> !ElabErr Term
     }
 
     ingest.register_protocols<fc>(file, unit.ref);
-    var state = exprs.Expressions<fc, exprs.ComptimeOwner> {
+    var state = exprs
+        .Expressions<
+            fc,
+            exprs.ComptimeOwner> {
         pt: pt,
         input: file,
         unit: unit.ref,
         returns: null,
         site: owner.node,
-        unreachable: Vec<luna_base.DiagSpan>.new(),
         frames: Vec<closures.Frame>.new(),
     }
 

@@ -48,6 +48,64 @@ fn scalar_code(fc: *Fcu<>, symbol: str, t: TermId, unary: bool) -> ?RawOp {
 }
 
 impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
+    fn unsafe_access(*self) -> bool {
+        let owner? = self.input.*.owner(self.source_owner()) else { return false; }
+        self.unsafe_scope.* == self.frames.len() or (owner.modifiers.is_unsafe and self.frames.is_empty())
+    }
+
+    fn check_place(*self, id: HirNodeId) -> !ElabErr ExprId {
+        let previous = self.place_site.*;
+        self.place_site.* = id;
+        let value = self.check(id, null);
+        self.place_site.* = previous;
+        value
+    }
+
+    fn needs_move(*self, target: TypeRef) -> bool {
+        let u = self.unit.*;
+        let tag = fc.pool.tag_of(target.core);
+
+        -- A primitive or pointer is an observation when there is no
+        -- registered resource protocol. A declared Copy always wins.
+        if u.overlay.lookup(.resource(.copy)).is_none() {
+            return false while (tag == RawTermTag.primitive and target.core != TermId.ty_continuation)
+                or tag == RawTermTag.pointer
+                or sigs.function_core(fc, target.core).is_some();
+        }
+        let traits = luna_resolution.classify_resource_traits(self.pt.*, target, u.overlay, u.inf, u.ptc)! {
+            _ => return false,
+        }
+        not traits.is_copy
+    }
+
+    fn packed_field(*self, base: TypeRef) -> bool {
+        let decl? = self.nominal(base.core) else { return false; }
+        let row = fc.metadata(decl)! {
+            _ => return false,
+        }
+        row.kind matches .packed_bit or .packed_byte
+    }
+
+    fn packed_address(*self) -> ElabErr {
+        self
+            .reject(
+                .InvalidExpression,
+                luna_base.diag_codes.E2211,
+                "cannot take an aligned pointer to a packed field",
+                .hint = "copy the field to an aligned local before taking its address",
+            )
+    }
+
+    fn pointer_at_comptime(*self) -> ElabErr {
+        self
+            .reject(
+                .InvalidExpression,
+                luna_base.diag_codes.E2210,
+                "pointer operations cannot execute at comptime",
+                .hint = "use the value directly in comptime code",
+            )
+    }
+
     -- Lower through the same match plan used by explicit pattern tests.
     -- The representation can use a niche and the payload need not support
     -- equality. Only the non-literal operand is evaluated.
@@ -153,10 +211,31 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
             }
         }
         if t != self.value_type(b) or primitive matches error _ {
-            let protocol = expr_overloads.binary_operation(symbol).ok_or(ElabErr.TypeMismatch)!;
+            let printer = self.printer();
+            let msg =
+                std
+                    .fmt
+                    .format(
+                        "invalid operands for `{}`: `{}` and `{}`",
+                        symbol,
+                        printer.format(t).as_str(),
+                        printer.format(self.value_type(b)).as_str(),
+                    );
+            let protocol? = expr_overloads.binary_operation(symbol) else {
+                return error self.reject(.TypeMismatch, luna_base.diag_codes.E2269, msg.as_str());
+            }
 
-            return self.protocol_operator(n, protocol, a, b);
+            let first = self.issues.len();
+            return self.protocol_operator(n, protocol, a, b)! {
+                err => {
+                    return error err while self.issues.len() != first
+                        or err == ElabErr.Ambiguous
+                        or err == ElabErr.BudgetExhausted;
+                    return error self.reject(err, luna_base.diag_codes.E2269, msg.as_str());
+                },
+            }
         }
+
         let op = primitive!;
         let out = symbol match {
             "==" or "!=" or ">" or "<" or "<=" or ">=" => ty(TermId.ty_bool),
@@ -239,9 +318,22 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         }
 
         if tag == .cast_expr {
-            let value = self.check(a, null)!;
+            let value = self.check_place(a)!;
             let t = self.type_at(self.child(n, 1usize)!)!;
             let src = self.value_type(value).core;
+
+            if self.kind(a) == .deref and self.needs_move(self.value_type(value)) {
+                let representation = self.representation(self.value_type(value))!;
+                if representation != ty(t) or self.needs_move(ty(t)) {
+                    return error self
+                        .reject(
+                            .InvalidExpression,
+                            luna_base.diag_codes.E2225,
+                            "cannot move a non-`Copy` value out of a pointer",
+                            .at = self.input.*.span(a),
+                        );
+                }
+            }
 
             if self.bit_vector(self.value_type(value)) {
                 return self.convert_bits(n, value, t);
@@ -255,6 +347,17 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
             let allow_to = int_info(fc, t).is_some() or is_float(t) or t == TermId.ty_char;
             return value while src == t;
 
+            if fc.pool.tag_of(src) == RawTermTag.pointer or fc.pool.tag_of(t) == RawTermTag.pointer {
+                return error self.pointer_at_comptime() while self.phase() == .comptime_phase;
+                return error self
+                    .reject(
+                        .InvalidExpression,
+                        luna_base.diag_codes.E2263,
+                        "a pointer cast requires an `unsafe` context",
+                        .hint = "check the target alignment and lifetime before casting",
+                    ) while not self.unsafe_access();
+            }
+
             if not allow_from or not allow_to {
                 let source = self.value_type(value);
                 let dest = TypeRef.with_env(t, source.env);
@@ -266,18 +369,47 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
             return self.emit(n, RawOp.unary_conv, pack_sub(6u8, value.raw_u32()), ty(t));
         }
         if tag == .refer or tag == .deref {
-            let value = self.check(a, null)!;
-            let source = self.value_type(value);
+            return error self.pointer_at_comptime() while self.phase() == .comptime_phase;
 
+            let site = self.site.*;
+            let value = if tag == .refer { self.check_place(a)! } else { self.check(a, null)! }
+            self.site.* = site;
+
+            let source = self.value_type(value);
             if tag == .refer {
+                let body = self.unit.*.body.body;
+
+                if body.op_of(value) == RawOp.field {
+                    let base = ExprId.new(body.raw_data_of(value).unwrap().as(u32)).unwrap();
+                    return error self.packed_address() while self.packed_field(self.value_type(base));
+                }
+
                 return self.emit(n, RawOp.address_of, value.raw_u32().as(u64), self.pointer_to(source));
             }
-
             let child = self.pointee(source).ok_or(ElabErr.TypeMismatch)!;
+            let observe = want == ty(TermId.ty_memory_view) and self.in_spec_context();
+
+            if self.place_site.* != site and not observe and self.needs_move(child) {
+                let msg =
+                    std
+                        .fmt
+                        .format(
+                            "cannot move non-`Copy` value `{}` out of a pointer via `.*`",
+                            self.printer().format(child).as_str(),
+                        );
+                return error self
+                    .reject(
+                        .InvalidExpression,
+                        luna_base.diag_codes.E2225,
+                        msg.as_str(),
+                        .hint = "borrow the pointee instead or explicitly clone it",
+                    );
+            }
+
             return self.emit(n, RawOp.read_ptr, value.raw_u32().as(u64), child);
         }
-
         let negative = fc.strings.get(n.token.unwrap_or(SymId.empty)) == "-";
+
         if negative and (self.kind(a) == .lit or self.kind(a) == .lit_conv) {
             return self.number(self.node(a), want, true);
         }
@@ -356,10 +488,12 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
     fn assign_address(*self, n: HirNode, tag: HirExprTag) -> !ElabErr ExprId {
         let id = self.child(n, 0usize)!;
         let place = self.node(id);
+        return error self
+            .pointer_at_comptime() while self.phase() == .comptime_phase and self.kind(id) == .deref;
         let address = if self.kind(id) == .deref {
             self.check(self.child(place, 0usize)!, null)!
         } else {
-            let item = self.check(id, null)!;
+            let item = self.check_place(id)!;
             let op = self.unit.*.body.body.op_of(item);
             return error ElabErr.InvalidExpression while op != RawOp.field
                 and op != RawOp.anon_field

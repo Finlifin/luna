@@ -41,6 +41,7 @@ test direct_effect_inlining_and_capturing_boundary {
     let sig = pool.intern(RawTermTag.function, 0u32, function.as_slice()).raw_u32();
     let direct = [7u32, 1u32, 0u32, 0u32, sig, 0u32];
     let capturing = [7u32, 2u32, 0u32, 0u32, sig, 0u32];
+    ir.non_direct_effect_verified = true;
     let req = emit(ir.ref, RawIirOp.effect_request, Slice<IirInstId>.empty(), direct.as_slice(), ty);
     let suspend = emit(ir.ref, RawIirOp.effect_request, Slice<IirInstId>.empty(), capturing.as_slice(), ty);
     let arm = literal(ir.ref, RawIirOp.lit_u64, 42u64, ty);
@@ -239,7 +240,7 @@ test devirtualization_preserves_evaluation_order_and_quote_slots {
     std.panic.assert_eq(ir.input(after.environments, 0usize), hidden);
     verify_iir_unit(ir.ref, pool.ref).unwrap();
     ir.extra.set(after.flags.start_usize(), 0u32);
-    must_reject(ir.ref, pool.ref, .InvalidControlTarget);
+    must_reject(ir.ref, pool.ref, .MalformedInstruction);
 }
 
 test unary_handler_returns_the_consumed_argument {
@@ -271,5 +272,27 @@ test unary_handler_returns_the_consumed_argument {
     std.panic.assert_eq(inline_effects(ir.ref, pool.ref), 1usize);
     std.panic.assert_eq(ir.op_of(id), RawIirOp.lit_u64);
     std.panic.assert_eq(evaluate(ir.ref, pool.ref, id).unwrap(), before);
+    verify_iir_unit(ir.ref, pool.ref).unwrap();
+}
+
+test shared_request_requires_a_handler_on_each_path {
+    var pool = SemanticPool<>.new();
+    let ty = TypeId.from_term(pool.ref, TermId.ty_u32).unwrap();
+    var ir = empty(ty);
+    ir.patterns.hot.push(PatHotRow { op: RawPatOp.tuple, data: 0u64 });
+    ir.patterns.spans.push(origin());
+    let function = [ty.term().raw_u32(), 0u32];
+    let sig = pool.intern(RawTermTag.function, 0u32, function.as_slice()).raw_u32();
+    let direct = [7u32, 0u32, 0u32, 0u32, sig, 0u32];
+    let req = emit(ir.ref, RawIirOp.effect_request, Slice<IirInstId>.empty(), direct.as_slice(), ty);
+    let value = literal(ir.ref, RawIirOp.lit_u64, 3u64, ty);
+    let slots = [1u32, 0u32, 7u32, 0u32, 0u32, u32.MAX, sig, 0u32, 1u32, 0u32, u32.MAX, 1u32];
+    ir.root = emit(ir.ref, RawIirOp.effect_handle, [req, value].as_slice(), slots.as_slice(), ty);
+    verify_iir_unit(ir.ref, pool.ref).unwrap();
+    ir.root = emit(ir.ref, RawIirOp.effect_handle, [req, req].as_slice(), slots.as_slice(), ty);
+    std
+        .panic
+        .assert(verify_iir_unit(ir.ref, pool.ref) matches error pipeline.IirVerifyErr.UnverifiedEffect);
+    ir.effect_row = tests.operation_row(pool.ref, 7u32);
     verify_iir_unit(ir.ref, pool.ref).unwrap();
 }

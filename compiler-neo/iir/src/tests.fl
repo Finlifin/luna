@@ -88,11 +88,11 @@ test seven_instance_invariants {
     must_reject(ir.ref, pool.ref, .PendingComptimeType);
     let bound = pool.try_bound(0u32, 0u32, 0u32).unwrap();
     ir.locals.set(0usize, TypeRef.pure_core(bound));
-    must_reject(ir.ref, pool.ref, .UnresolvedMetaOrEvidence);
+    must_reject(ir.ref, pool.ref, .FreeBinder);
     ir.locals.set(0usize, TypeRef.pure_core(TermId.ty_u64));
 
     ir.root = IirInstId.new(42u32);
-    must_reject(ir.ref, pool.ref, .InvalidControlTarget);
+    must_reject(ir.ref, pool.ref, .InvalidInstruction);
     ir.root = x;
     ir.return_env = RuntimeEnvId.new(99u32).unwrap();
     must_reject(ir.ref, pool.ref, .DanglingRuntimeEnv);
@@ -112,12 +112,21 @@ test seven_instance_invariants {
 
 use luna_base.Digest256;
 
+fn operation_row(pool: *SemanticPool<>, raw: u32) -> luna_pool.EffectRowId {
+    let operation = [raw, 0u32];
+    let op = pool.intern(RawTermTag.nominal, 0u32, operation.as_slice());
+    let entries = [1u32, op.raw_u32()];
+    let row = pool.intern(RawTermTag.effect_row, 0u32, entries.as_slice());
+    luna_pool.EffectRowId.from_term(pool, row).unwrap()
+}
+
 fn local_signature_hash(pool: *SemanticPool<>) -> Digest256 {
     let ty = TypeId.from_term(pool, TermId.ty_u64).unwrap();
     let words = [ty.term().raw_u32(), 0u32];
     let sig = pool.intern(RawTermTag.function, 0u32, words.as_slice());
     let req = [1u32, 0u32, 0u32, 0u32, sig.raw_u32(), 0u32];
     var ir = empty(ty);
+    ir.effect_row = operation_row(pool, 1u32);
     let packet = ir.encode(Slice<IirInstId>.empty(), req.as_slice());
     let id = ir.append(RawIirOp.effect_request, packet, ty, RuntimeEnvId.empty, origin());
     ir.root = id;
@@ -181,6 +190,107 @@ test stack_pool_callbacks_have_an_ordered_abi {
     let bad = ir.encode(swapped.as_slice(), Slice<u32>.empty());
     ir.root = ir.append(RawIirOp.effect_using, bad, ty, env, origin());
     must_reject(ir.ref, pool.ref, .ErrorEffectAbiMismatch);
+}
+
+use luna_base.{DiagCode, diag_codes}
+
+fn reject_code(ir: *IirUnit<>, pool: *SemanticPool<>, expected: DiagCode, .located: bool = false) {
+    var site = pipeline.VerificationSite {}
+    verify_iir_unit(ir, pool, .site = site.ref)! {
+        e => {
+            std.panic.assert_eq(e.diagnostic_code(), expected);
+            std.panic.assert(site.started and not e.description().is_empty());
+            std.panic.assert(not located or site.span == origin());
+            return;
+        },
+    }
+    std.panic.panic("invalid IIR passed the code generation gate");
+}
+
+test diagnose_incomplete_types_in_nested_operands {
+    var pool = SemanticPool<>.new();
+    let ty = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
+    var ir = empty(ty);
+    ir.root = ir.append(RawIirOp.lit_u64, 3u64, ty, RuntimeEnvId.empty, origin());
+    let terms =
+        [
+            pool.alloc_term(RawTermTag.hole, 1u32),
+            pool.try_bound(0u32, 0u32, 0u32).unwrap(),
+            pool.alloc_term(RawTermTag.rigid_type, 0u32),
+            pool.alloc_term(RawTermTag.comptime_call, 0u32),
+        ];
+    let codes = [diag_codes.E8101, diag_codes.E8102, diag_codes.E8103, diag_codes.E8104];
+    for i in 0usize..terms.len() {
+        let p = pool.alloc_term(RawTermTag.pointer, terms[i].*.raw_u32());
+        ir.locals.push(TypeRef.pure_core(p));
+        reject_code(ir.ref, pool.ref, codes[i].*);
+        ir.locals.clear();
+    }
+    ir.return_env = RuntimeEnvId.new(444u32).unwrap();
+    reject_code(ir.ref, pool.ref, diag_codes.E8105);
+}
+
+test diagnose_distinct_storage_and_control_failures {
+    var pool = SemanticPool<>.new();
+    let ty = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
+    var ir = empty(ty);
+    let env = RuntimeEnvId.empty;
+    let id = ir.append(RawIirOp.local, 5u64, ty, env, origin());
+    ir.root = id;
+    reject_code(ir.ref, pool.ref, diag_codes.E8106, .located = true);
+    let ref_to_self = [id];
+    let operand = ir.encode(ref_to_self.as_slice(), Slice<u32>.empty());
+    ir.rewrite(id, RawIirOp.discard_op, operand);
+    reject_code(ir.ref, pool.ref, diag_codes.E8107, .located = true);
+    let target = [1u32];
+    let branch = ir.encode(Slice<IirInstId>.empty(), target.as_slice());
+    ir.rewrite(id, RawIirOp.continue_op, branch);
+    reject_code(ir.ref, pool.ref, diag_codes.E8108, .located = true);
+    ir.rewrite(id, RawIirOp.lit_u64, 2u64);
+    ir.callees.push(ir.physical_key);
+    reject_code(ir.ref, pool.ref, diag_codes.E8109);
+    ir.callees.clear();
+    ir.spans.clear();
+    reject_code(ir.ref, pool.ref, diag_codes.E8100);
+}
+
+test reject_uncertified_intrinsics_and_effects_at_their_source {
+    var pool = SemanticPool<>.new();
+    let ty = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
+    var ir = empty(ty);
+    let env = RuntimeEnvId.empty;
+    let first = ir.append(RawIirOp.lit_u64, 5u64, ty, env, origin());
+    let values = [first];
+    let wrap = [0u32, 0u32];
+    let invalid = ir.encode(values.as_slice(), wrap.as_slice());
+    let id = ir.append(RawIirOp.error_wrap, invalid, ty, env, origin());
+    ir.root = id;
+    reject_code(ir.ref, pool.ref, diag_codes.E8110, .located = true);
+    let binding = [1u32, 0u32, luna_body_ir.IntrinsicOperation.leading_zeros.code(), 0u32];
+    let args = ir.encode(values.as_slice(), binding.as_slice());
+    ir.rewrite(id, RawIirOp.intrinsic_op, args);
+    reject_code(ir.ref, pool.ref, diag_codes.E8111, .located = true);
+    let children = [id];
+    let block = ir.encode(children.as_slice(), Slice<u32>.empty());
+    ir.root = ir.append(RawIirOp.unsafe_scope, block, ty, env, origin());
+    verify_iir_unit(ir.ref, pool.ref).unwrap();
+    let unresolved = [1u32, 0u32, u32.MAX, 0u32];
+    let pending = ir.encode(values.as_slice(), unresolved.as_slice());
+    ir.rewrite(id, RawIirOp.intrinsic_op, pending);
+    reject_code(ir.ref, pool.ref, diag_codes.E8111, .located = true);
+    ir.rewrite(id, RawIirOp.effect_resume, args);
+    reject_code(ir.ref, pool.ref, diag_codes.E8112, .located = true);
+    let signature = [ty.term().raw_u32(), 0u32];
+    let sig = pool.intern(RawTermTag.function, 0u32, signature.as_slice());
+    let req = [7u32, 2u32, 0u32, 0u32, sig.raw_u32(), 0u32];
+    let request = ir.encode(Slice<IirInstId>.empty(), req.as_slice());
+    ir.rewrite(id, RawIirOp.effect_request, request);
+    ir.effect_row = operation_row(pool.ref, 7u32);
+    reject_code(ir.ref, pool.ref, diag_codes.E8112, .located = true);
+    ir.non_direct_effect_verified = true;
+    verify_iir_unit(ir.ref, pool.ref).unwrap();
+    ir.effect_row = operation_row(pool.ref, 8u32);
+    reject_code(ir.ref, pool.ref, diag_codes.E8112, .located = true);
 }
 
 test checked_rawiirop_wire_codes {

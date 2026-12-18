@@ -1,0 +1,199 @@
+-- Expansion diagnostics always use physical invocation or definition
+-- spans, never offsets in the scratch buffers used for substitution.
+use diagnostics.{label, report}
+use expansion.ExpansionRecord;
+use luna_base.{CompilerDiag, DiagCode, DiagSpan, diag_codes, emit_diag, stage_for_code}
+use macros.MacroErr;
+use origins.restore_expansion_diagnostics;
+use std.mem.{DefaultAllocator, deliver_alloc}
+use std.prelude.*;
+
+fn describe(err: MacroErr) -> Tuple<DiagCode, str, str> {
+    err match {
+        .InvalidTemplateDefinition =>
+            (
+                diag_codes.E3001,
+                "invalid template macro definition",
+                "Use distinct parameter names or a nonnegative token count.",
+            ),
+
+        .InvalidTemplateBody =>
+            (
+                diag_codes.E3002,
+                "unbound capture in template macro body",
+                "Reference a declared parameter, a valid capture number or a visible template.",
+            ),
+
+        .InvalidMacroArgument =>
+            (
+                diag_codes.E3003,
+                "invalid template macro invocation",
+                "Match the argument count and delimiters in the template definition.",
+            ),
+
+        .ExpansionDepthExceeded =>
+            (
+                diag_codes.E3005,
+                "macro expansion recursion depth exceeded",
+                "Check whether the expanded body calls itself again.",
+            ),
+
+        .TooManyExpansions
+        or .BudgetExhausted =>
+            (
+                diag_codes.E3006,
+                "macro expansion token or step budget exhausted",
+                "Reduce repetition or split the expansion into smaller inputs.",
+            ),
+
+        .InvalidMacroImport =>
+            (
+                diag_codes.E3007,
+                "cannot resolve macro import",
+                "Use '@use' with an exported macro or macro module.",
+            ),
+
+        .UnknownMacro =>
+            (diag_codes.E3008, "unknown macro", "Check the macro path and the preceding '@use' imports."),
+
+        .AmbiguousMacro =>
+            (diag_codes.E3009, "ambiguous macro name", "Give one of the macros a distinct import alias."),
+
+        .InaccessibleMacro =>
+            (
+                diag_codes.E3010,
+                "macro is not visible here",
+                "Use a public macro or export it from the defining package.",
+            ),
+
+        .InvalidGrammar =>
+            (
+                diag_codes.E3013,
+                "invalid PEG grammar for construction macro",
+                "Define Entry, resolve every rule and remove left recursion and empty repetitions.",
+            ),
+
+        .GrammarMismatch =>
+            (
+                diag_codes.E3014,
+                "macro input does not match its PEG grammar",
+                "Check the entire input against the Entry rule in the macro definition.",
+            ),
+
+        .PreparationCycle =>
+            (
+                diag_codes.E3017,
+                "cyclic macro dependency",
+                "Break the dependency cycle between the macro definitions.",
+            ),
+
+        .HandlerFailed =>
+            (
+                diag_codes.E3015,
+                "construction macro handler failed",
+                "Check the handler's input and its error conditions.",
+            ),
+
+        .UnbalancedDelimiters =>
+            (
+                diag_codes.E3011,
+                "mismatched delimiter in macro expansion",
+                "Balance parentheses, brackets and braces within the expansion.",
+            ),
+
+        .InvalidAstInput =>
+            (
+                diag_codes.E3012,
+                "invalid macro arguments",
+                "Use parentheses around AST arguments and braces for token or PEG input. File "
+                "inclusion takes one string literal.",
+            ),
+
+        .IncludePathEscape =>
+            (
+                diag_codes.E3015,
+                "included path leaves the caller's directory",
+                "Use a relative path underneath the caller's directory.",
+            ),
+
+        .IncludeFileMissing =>
+            (
+                diag_codes.E3015,
+                "cannot read the file requested by this macro",
+                "Check the path relative to the source file and its read permissions.",
+            ),
+
+        .InvalidIncludeEncoding =>
+            (diag_codes.E3015, "included file is not UTF-8", "Use 'include_bytes' for binary data."),
+
+        .IncludeTooLarge =>
+            (diag_codes.E3015, "included file exceeds the size limit", "Include a file of at most 16 MiB."),
+
+        .InvalidItemExpansion =>
+            (
+                diag_codes.E3016,
+                "macro output is invalid at this position",
+                "Check that item macros expand to complete declarations.",
+            ),
+    }
+}
+
+fn forward(diag: CompilerDiag<>, trace: Slice<ExpansionRecord>) -> #emit_diag void {
+    if trace.is_empty() {
+        emit_diag(diag)#;
+        return;
+    }
+    var batch = Vec<CompilerDiag<>>.new();
+    batch.push(diag);
+    restore_expansion_diagnostics(batch.ref, trace);
+    var mapped = batch.pop().unwrap();
+    if mapped.primary.expansion.is_some() and mapped.severity == .error_sev {
+        let stage = stage_for_code(mapped.code);
+        if stage == "lex" or stage == "parse" {
+            mapped.code = diag_codes.E3016;
+            deliver_alloc<
+                DefaultAllocator.default>(
+                mapped.try_add_help("Expand to valid syntax for this position in the caller."),
+            );
+        }
+    }
+    emit_diag(mapped)#;
+}
+
+fn failure(
+    err: MacroErr,
+    span: DiagSpan,
+    definition: ?DiagSpan,
+    trace: Slice<ExpansionRecord>,
+    .suggestion: ?Tuple<DiagSpan, str> = null,
+) -> #emit_diag MacroErr {
+    let (code, message, help) = describe(err);
+    var diag = report(code, span, message, help);
+    if err == MacroErr.AmbiguousMacro {
+        label(diag.ref, definition, "previous macro import here");
+    } else if definition.is_some() {
+        label(diag.ref, definition, "macro defined here");
+
+        if err == MacroErr.InvalidMacroArgument {
+            deliver_alloc<
+                DefaultAllocator.default>(
+                diag
+                    .try_add_note(
+                        "The arguments are captured at this call and substituted into the macro body.",
+                    ),
+            );
+        }
+    }
+
+    if suggestion is (site, spelling)? do {
+        let hint = std.fmt.format("did you mean `{}`?", spelling);
+        deliver_alloc<DefaultAllocator.default>(diag.try_add_help(hint.as_str()));
+        deliver_alloc<
+            DefaultAllocator.default>(
+            diag.try_add_suggestion(site, spelling, hint.as_str(), .applicability = "maybe-incorrect"),
+        );
+    }
+
+    forward(diag, trace)#;
+    err
+}

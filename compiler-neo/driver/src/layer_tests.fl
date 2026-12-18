@@ -5,12 +5,12 @@
 -}
 use luna_base.{
     DeclId,
-    DiagCode,
     DiagSpan,
     Digest128,
     Digest256,
     PackageId,
     TargetSpec,
+    diag_codes,
     render_diag_to_writer,
 }
 use luna_body_ir.{BodyIrBuilder, LocalMeta, RawOp, WitnessIdx}
@@ -71,7 +71,7 @@ impl Task for SignatureJob {
                     do {
                         let _ = calls.fetch_add(1u64, .acq_rel);
                         let span = DiagSpan.new(file, key.id, 1u32);
-                        fcu.emit_diagnostic(DiagCode.new(4100u16), span, "checked signature");
+                        fcu.emit_diagnostic(diag_codes.E2902, span, "checked signature");
                         current
                             .observe(
                                 Observation

@@ -181,6 +181,8 @@ impl:hashes IirUnit<.A = A, .allocator = alloc> where A :- Allocator, quote allo
         h.write_u32(self.owner_module.*.raw_u32());
         h.write_u32(self.symbol.*.raw_u32());
         h.write_u32(self.behavior.*'bitvec.as(u32));
+        h.write_u32(self.unsafe_function.*.select(1u32, 0u32));
+        h.write_u32(self.non_direct_effect_verified.*.select(1u32, 0u32));
         h.write_u32(link.is_test.select(1u32, 0u32));
         h.write_u32(link.is_cold.select(1u32, 0u32));
         h.write_u32(link.no_mangle.select(1u32, 0u32));

@@ -95,6 +95,7 @@ pub fn diagnostic_details(map: *source_map.SourceMap<>, d: *luna_base.CompilerDi
         strings(out, d.notes);
         out.push_str(",\"helps\":");
         strings(out, d.helps);
+        diagnostics.fixes(out, map, d);
     }
     result
 }

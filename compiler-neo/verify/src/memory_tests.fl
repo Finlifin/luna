@@ -45,12 +45,13 @@ test caller_checks_declared_kill_without_verifying_public_body {
     let root = b.block(pre.as_slice(), read, num).unwrap();
     let body = b.finish(root).unwrap();
     let graph = build_cfg(body.ref).unwrap();
-    std
-        .panic
-        .assert(
-            verify_memory_effects(fc, body.ref, graph.ref, Slice<CleanupSite>.empty())
-                matches error VerifyErr.UseAfterKill(_),
-        );
+    let rejected = verify_memory_effects(fc, body.ref, graph.ref, Slice<CleanupSite>.empty()) match {
+        error VerifyErr.UseAfterKill(
+            issue,
+        ) => issue.invalidated == call and issue.fact.place.ordinal == 0u32,
+        _ => false,
+    }
+    std.panic.assert(rejected);
     std.panic.assert(fc.decls.summary(external).is_none());
 }
 
@@ -637,5 +638,208 @@ test memory_copies_transfer_stored_origins_across_byte_pointer_conversions {
     for external in [false, true] {
         std.panic.assert(copy_pointer_bytes(external, true) matches error VerifyErr.StackEscape(_));
         copy_pointer_bytes(external, false).unwrap();
+    }
+}
+
+test local_dependency_annotation_checks_the_source_of_the_value {
+    var unit = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let fc = unit.ref;
+    let ptr = TypeRef.pure_core(fc.pool.alloc_term(RawTermTag.pointer, TermId.ty_u32.raw_u32()));
+    let formal = fc.pool.try_bound(0u32, 0u32, 2u32).unwrap();
+    let words = [ptr.core.raw_u32(), TermId.ty_reachability.raw_u32(), formal.raw_u32()];
+    let annot = TypeRef.pure_core(fc.pool.intern(RawTermTag.refinement, 0u32, words.as_slice()));
+    for correct in [false, true] {
+        var b = BodyIrBuilder<>.new(fc.decls.add());
+        let a = b.push_local(param(ptr)).unwrap();
+        let other = b.push_local(param(ptr)).unwrap();
+        var meta = param(annot);
+        meta.is_param = false;
+        let view = b.push_local(meta).unwrap();
+        let source = b.local_read(if correct { a } else { other }).unwrap();
+        let root =
+            b
+                .push_expr(
+                    RawOp.let_op,
+                    pack2(view.raw_u32(), source.raw_u32()),
+                    TypeRef.pure_core(TermId.ty_void),
+                );
+        let body = b.finish(root).unwrap();
+        let graph = build_cfg(body.ref).unwrap();
+        let ok = verify_memory_effects(fc, body.ref, graph.ref, Slice<CleanupSite>.empty()) match {
+            error VerifyErr.LocalReachability(
+                issue,
+            ) =>
+                not correct
+                    and issue.local == view
+                    and issue.created == source
+                    and issue.fact.place.ordinal == 1u32
+                    and issue.fact.target.ordinal == 0u32,
+            error _ => false,
+            _ => correct,
+        }
+        std.panic.assert(ok);
+    }
+}
+
+test handler_only_conflicts_with_captured_mutation_in_async_arms {
+    var unit = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let fc = unit.ref;
+    let num = TypeRef.pure_core(TermId.ty_u32);
+    let ptr = TypeRef.pure_core(fc.pool.alloc_term(RawTermTag.pointer, num.core.raw_u32()));
+    let empty = TypeRef.pure_core(TermId.ty_unit);
+    for abi in [0u32, 3u32] {
+        let owner = fc.decls.add();
+        var b = BodyIrBuilder<>.new(owner);
+        let p = b.push_local(param(ptr)).unwrap();
+        let computation = b.push_expr(RawOp.unit, 0u64, empty);
+        let wild = b.push_pattern(RawPatOp.wild, 0u64);
+        let dest = b.local_read(p).unwrap();
+        let x = b.push_expr(RawOp.lit_u64, 1u64, num);
+        let store = b.push_expr(RawOp.write_ptr, pack2(dest.raw_u32(), x.raw_u32()), empty);
+        let arm = b.block([store].as_slice(), null, empty).unwrap();
+        let packet =
+            [
+                BodyOperand.word(1u32),
+                .word(0u32),
+                .decl(owner),
+                .word(0u32),
+                .word(abi),
+                .absent,
+                .ty(num),
+                .word(1u32),
+                .pat(wild),
+                .absent,
+                .expr(arm),
+            ];
+        let root =
+            b.packet_expr(RawOp.effect_handle, .expr(computation), packet.as_slice(), empty).unwrap();
+        let body = b.finish(root).unwrap();
+        let graph = build_cfg(body.ref).unwrap();
+        let ok = verify_memory_effects(fc, body.ref, graph.ref, Slice<CleanupSite>.empty()) match {
+            error VerifyErr.MutableConflict(
+                issue,
+            ) =>
+                abi == 3u32
+                    and issue.id == store
+                    and issue.created == arm
+                    and issue.fact.place.ordinal == 0u32,
+            error _ => false,
+            _ => abi == 0u32,
+        }
+        std.panic.assert(ok);
+    }
+}
+
+test unsafe_operations_need_a_lexical_grant {
+    var unit = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let fc = unit.ref;
+    let owner = fc.decls.add();
+    let num = TypeRef.pure_core(TermId.ty_u32);
+    for grant in 0u32..3u32 {
+        var b = BodyIrBuilder<>.new(owner);
+        let x = b.push_expr(RawOp.lit_u64, 1u64, num);
+        let packet = [BodyOperand.decl(owner), .word(0u32), .word(1u32), .expr(x)];
+        let op = b.packet_expr(RawOp.intrinsic_op, .absent, packet.as_slice(), num).unwrap();
+        let root = if grant == 1u32 {
+            b.push_expr(RawOp.unsafe_scope, op.raw_u32().as(u64), num)
+        } else {
+            op
+        }
+        let body = b.finish(root).unwrap();
+        let graph = build_cfg(body.ref).unwrap();
+        var sig = signatures.Signature.empty();
+        sig.is_unsafe = grant == 2u32;
+        let ok = purity_stack.safety(fc, body.ref, graph.ref, sig.ref) match {
+            error VerifyErr.UnsafeOperation(issue) => grant == 0u32 and issue == op,
+            error _ => false,
+            _ => grant != 0u32,
+        }
+        std.panic.assert(ok);
+    }
+}
+
+test returned_dependencies_collect_both_branches_for_one_annotation {
+    var unit = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let fc = unit.ref;
+    let ptr = TypeRef.pure_core(fc.pool.alloc_term(RawTermTag.pointer, TermId.ty_u32.raw_u32()));
+    var b = BodyIrBuilder<>.new(fc.decls.add(.exported = true));
+    let a = b.push_local(param(ptr)).unwrap();
+    let other = b.push_local(param(ptr)).unwrap();
+    let flag = b.push_local(param(TypeRef.pure_core(TermId.ty_bool))).unwrap();
+    let cond = b.local_read(flag).unwrap();
+    let first = b.local_read(a).unwrap();
+    let second = b.local_read(other).unwrap();
+    let branches = [BodyOperand.expr(first), .expr(second)];
+    let root = b.packet_expr(RawOp.if_op, .expr(cond), branches.as_slice(), ptr).unwrap();
+    let body = b.finish(root).unwrap();
+    let graph = build_cfg(body.ref).unwrap();
+    var sig = signatures.Signature.empty();
+    var tables = oracle.Oracle {}
+    let result =
+        memory_effects
+            .analyze(
+                fc,
+                body.ref,
+                graph.ref,
+                tables.ref,
+                Slice<CleanupSite>.empty(),
+                Slice<u32>.empty(),
+                sig.ref,
+            );
+    std.panic.assert(result matches error VerifyErr.UndeclaredReachability(_));
+    std.panic.assert_eq(sig.missing.len(), 2usize);
+    std.panic.assert(sig.missing.get(0usize).unwrap() != sig.missing.get(1usize).unwrap());
+}
+
+test parameter_invalidation_crosses_aliases_unless_separation_is_proven {
+    var unit = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let fc = unit.ref;
+    let destroy = fc.decls.add(.exported = true);
+    let scalar = TypeRef.pure_core(TermId.ty_u32);
+    let ptr = TypeRef.pure_core(fc.pool.alloc_term(RawTermTag.pointer, scalar.core.raw_u32()));
+    var words = Vec<u32>.new();
+    let kill = Fact { action: .kill, place: Place { root: .param, ordinal: 0u32 } }
+    kill.encode(words.ref);
+    std.panic.assert(fc.decls.set_contract(destroy, words.as_slice()));
+    for mode in 0u32..3u32 {
+        var b = BodyIrBuilder<>.new(fc.decls.add(.exported = mode == 2u32));
+        let a = b.push_local(param(ptr)).unwrap();
+        let other = b.push_local(param(ptr)).unwrap();
+        if mode == 1u32 {
+            let view = TypeRef.pure_core(TermId.ty_memory_view);
+            let x = b.local_read(a).unwrap();
+            let y = b.local_read(other).unwrap();
+            let left = b.push_expr(RawOp.mem_ref_cell_view, pack2(x.raw_u32(), u32.MAX), view);
+            let right = b.push_expr(RawOp.mem_ref_cell_view, pack2(y.raw_u32(), u32.MAX), view);
+            let proof =
+                b
+                    .push_expr(
+                        RawOp.mem_separated,
+                        pack2(left.raw_u32(), right.raw_u32()),
+                        TypeRef.pure_core(TermId.ty_bool),
+                    );
+            var contract = luna_body_ir.BodyContracts.EMPTY;
+            contract.requires_exprs = b.push_exprs([proof].as_slice()).unwrap();
+            b.set_contracts(contract).unwrap();
+        }
+        let target = b.push_expr(RawOp.function, destroy.raw_u32().as(u64), scalar);
+        let arg = b.local_read(other).unwrap();
+        let call = b.call(target, [arg].as_slice(), TypeRef.pure_core(TermId.ty_unit)).unwrap();
+        let source = b.local_read(a).unwrap();
+        let read = b.push_expr(RawOp.read_ptr, source.raw_u32().as(u64), scalar);
+        let root = b.block([call].as_slice(), read, scalar).unwrap();
+        let body = b.finish(root).unwrap();
+        let graph = build_cfg(body.ref).unwrap();
+        let ok = verify_memory_effects(fc, body.ref, graph.ref, Slice<CleanupSite>.empty()) match {
+            error VerifyErr.UseAfterKill(
+                issue,
+            ) => mode == 0u32 and issue.invalidated == call and issue.alias.unwrap().ordinal == 1u32,
+            error VerifyErr.FootprintExceeded(
+                issue,
+            ) => mode == 2u32 and issue.id == call and issue.fact.action == .kill,
+            error _ => false,
+            _ => mode == 1u32,
+        }
+        std.panic.assert(ok);
     }
 }

@@ -13,7 +13,7 @@
 -}
 use expansion.ExpansionRecord;
 use luna_base.deliver_domain_alloc;
-use luna_base.{DeclId, ExtraSlice, ModuleId, PackageId, SymId, Visibility}
+use luna_base.{DeclId, DiagSpan, ExtraSlice, ModuleId, PackageId, SymId, Visibility}
 use luna_lex.TokenId;
 use macros.MacroErr;
 use ordered_map.OrderedMap;
@@ -132,6 +132,7 @@ where
     quote .allocator: lift *A = DefaultAllocator.default,
 {
     impl use @imports.resolve_imports;
+    impl use @diagnostics.diagnostics;
 
     items: Vec<SourceItem, .A = A, .allocator = allocator>,
     item_ranges: Vec<ItemRange, .A = A, .allocator = allocator>,
@@ -216,6 +217,9 @@ derive Clone, Copy, Eq, Debug for ResolveErr;
 struct Slot {
     entry: ExportEntry,
     owner: ModuleId,
+    declaration: ?DiagSpan = null,
+    imported: ?DiagSpan = null,
+    recovered: bool = false,
 }
 
 derive Clone, Copy, Eq for Slot;
@@ -325,6 +329,7 @@ impl ModuleTree<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: l
     }
 
     fn visible(*self, caller: ModuleId, scope: ModuleId, slot: Slot) -> bool {
+        return self.descendant(caller, scope) while slot.recovered;
         self.accessible(caller, scope, slot.entry.entry_vis)
             and self.accessible(caller, slot.owner, slot.entry.decl_vis)
     }

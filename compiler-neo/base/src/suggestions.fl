@@ -1,0 +1,84 @@
+use std.prelude.*;
+use strings.str_as_bytes;
+
+-- Levenshtein distance in Unicode scalars. Only the diagonal band within
+-- the remaining edit budget can contribute to an acceptable match.
+fn distance(target: Slice<char>, candidate: str, limit: usize, row: *Vec<usize>) -> usize {
+    let n = target.len();
+    let outside = limit + 1usize;
+    row.clear();
+
+    for j in 0usize..(n + 1usize) {
+        row.push(j.min(outside));
+    }
+
+    var i = 0usize;
+    for c in candidate.chars() {
+        i += 1usize;
+        return outside while i > n + limit;
+
+        let lo = i.saturating_sub(limit).max(1usize);
+        let hi = (i + limit).min(n);
+        var prev = row[lo - 1usize].*;
+        var left = if lo == 1usize { i } else { outside }
+        row[lo - 1usize].* = left;
+
+        var best = outside;
+        for j in lo..(hi + 1usize) {
+            let top = row[j].*;
+            let cost = (target[j - 1usize].* == c).select(0usize, 1usize);
+            left = (top.min(left) + 1usize).min(prev + cost);
+            row[j].* = left;
+            prev = top;
+            best = best.min(left);
+        }
+
+        return outside while best > limit;
+    }
+    if i + limit < n { outside } else { row[n].* }
+}
+
+-- Return the index instead of borrowing a string from a temporary scope.
+-- Resolve equal distances lexically so hash iteration cannot affect output.
+pub fn best_did_you_mean(query: str, candidates: Slice<str>) -> ?usize {
+    return null while query.is_empty();
+    var target = Vec<char>.new();
+    for c in query.chars() {
+        target.push(c);
+    }
+
+    let n = target.len();
+    var limit = when {
+        n <= 4usize => 1usize,
+        n <= 8usize => 2usize,
+        else => 3usize,
+    }
+
+    var best: ?usize = null;
+    var row = Vec<usize>.new();
+    for i in 0usize..candidates.len() {
+        let name = candidates[i].*;
+        continue while name.is_empty() or name == query;
+        continue while n <= 2usize and not query.eq_ignore_ascii_case(name);
+
+        let edits = distance(target.as_slice(), name, limit, row.ref);
+        continue while edits > limit;
+        if best is index? do {
+            let old = str_as_bytes(candidates[index].*);
+            continue while edits == limit and str_as_bytes(name).cmp(old.ref) != .less;
+        }
+
+        best = i;
+        limit = edits;
+    }
+    best
+}
+
+test suggestions_use_scalars_and_stable_ties {
+    let names = ["cat", "bat", "X", "节点图", "example"];
+    std.panic.assert_eq(best_did_you_mean("hat", names.as_slice()), 1usize);
+    std.panic.assert_eq(best_did_you_mean("x", names.as_slice()), 2usize);
+    std.panic.assert_eq(best_did_you_mean("节点树", names.as_slice()), 3usize);
+    std.panic.assert_eq(best_did_you_mean("exaple", names.as_slice()), 4usize);
+    std.panic.assert(best_did_you_mean("z", names.as_slice()).is_none());
+}

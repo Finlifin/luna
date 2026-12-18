@@ -829,7 +829,7 @@ test call_targets_follow_emitted_instructions_across_reordering {
     std.panic.assert_eq(ir.callee_for(IirInstId.new(0u32).unwrap()).unwrap(), second);
     std.panic.assert_eq(ir.callee_for(IirInstId.new(1u32).unwrap()).unwrap(), first);
     ir.callees[0usize].decl.* = owner;
-    std.panic.assert(verify_iir_unit(ir.ref, fc.ref.pool) matches error IirVerifyErr.InvalidControlTarget);
+    std.panic.assert(verify_iir_unit(ir.ref, fc.ref.pool) matches error IirVerifyErr.InvalidTableIndex);
 }
 
 test quote_formals_are_separate_from_pointer_contracts_and_both_rows {

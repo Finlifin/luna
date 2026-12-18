@@ -1,0 +1,678 @@
+{-
+    Render through the source binder, never through an IR dump. A core
+    alone cannot name a runtime hole. Its environment and, for local slots,
+    the body identify the actual value supplied at this use site.
+-}
+use input.UnitInput;
+use luna_base.{DeclId, SymId}
+use luna_body_ir.BodyIr;
+use luna_fcu.Fcu;
+use luna_hir.HirNodeId;
+use luna_pool.{RawTermTag, RuntimeEnvId, TermId, TypeRef}
+use std.prelude.*;
+
+pub struct TypePrinter {
+    pub fc: *Fcu<>,
+    pub input: ?UnitInput = null,
+    pub owner: ?DeclId = null,
+    pub body: ?*BodyIr<> = null,
+}
+
+derive Clone, Copy for TypePrinter;
+
+-- Siblings share the remaining output budget and the caller's runtime
+-- environment. Each child starts at the same depth in the type tree.
+struct Children {
+    parent: TermId,
+    env: RuntimeEnvId,
+    depth: usize,
+    budget: *usize,
+    len: usize,
+}
+
+derive Clone, Copy for Children;
+
+enum ParamKind {
+    argument,
+    bound,
+    runtime,
+    clause,
+}
+
+derive Clone, Copy, Eq for ParamKind;
+
+fn param(input: UnitInput, owner: DeclId, kind: ParamKind, slot: usize) -> ?HirNodeId {
+    let item = input.owner(owner)?;
+    let h = input.hir;
+    var index = 0usize;
+    let count = h.node(item.node)?.children.len_usize();
+
+    if kind != .argument {
+        for i in 0usize..count {
+            let edge = h.child(item.node, i)?;
+            let node = h.node(edge)?;
+            continue while not (node.element matches .clause(.clause_parameter));
+            continue while kind != .clause and kind == .runtime != infra_binders.has(node.flags, 1u16);
+            return edge while slot == index;
+            index += 1usize;
+        }
+
+        return null while kind != .bound;
+    }
+    for i in 0usize..count {
+        let edge = h.child(item.node, i)?;
+        let node = h.node(edge)?;
+        continue while not (node.element matches .clause(.parameter));
+        continue while kind == .bound
+            and not item.modifiers.is_comptime
+            and not infra_binders.has(node.flags, 3u16);
+        return edge while slot == index;
+        index += 1usize;
+    }
+    null
+}
+
+impl TypePrinter {
+    pub fn format(self, t: TypeRef) -> String<> {
+        var text = String<>.new();
+        var budget = 512usize;
+        self.write(text.ref, t.core, t.env, 0usize, budget.ref);
+        text
+    }
+
+    fn name(self, key: ?SymId) -> &self.fc str {
+        let id? = key else { return "_"; }
+        return "_" while id == SymId.empty;
+        self.fc.strings.get(id).unwrap_or("_")
+    }
+
+    fn decl_name(self, key: u32) -> &self.fc str {
+        let id? = DeclId.new(key) else { return "_"; }
+        let row = self.fc.metadata(id)! {
+            _ => return "_",
+        }
+        self.name(row.name)
+    }
+
+    fn parameter_name(self, decl: ?DeclId, kind: ParamKind, slot: usize) -> &self.fc str {
+        let owner? = decl else { return "_"; }
+        let input? = self.input else { return "_"; }
+        let file? = input.for_decl(owner) else { return "_"; }
+        let id? = param(file, owner, kind, slot) else { return "_"; }
+        let n = file.hir.node(id).unwrap();
+        return "self" while n.name.is_none() and kind == .argument;
+        self.name(n.name)
+    }
+
+    fn origin(self, env: RuntimeEnvId, slot: usize) -> &self.fc str {
+        let atom? = self.fc.pool.env_atom(env, slot) else {
+            return self.parameter_name(self.owner, .runtime, slot);
+        }
+        atom.kind match {
+            .rigid_param =>
+                self.parameter_name(DeclId.new(atom.payload_a), .runtime, atom.payload_b.as(usize)),
+            .global_singleton => self.decl_name(atom.payload_a),
+            .local_slot => {
+                let b? = self.body else { return "_"; }
+                let index = atom.payload_a.as(usize);
+                return "_" while index >= b.locals_slice().len();
+                self.name(b.locals_slice()[index].name.*)
+            },
+            _ => "_",
+        }
+    }
+
+    -- A reachability path stores ordinals. Only the declaration binder
+    -- can translate them back into source-level field names.
+    fn path_component(self, term: TermId, depth: usize) -> ?Tuple<TermId, ?SymId> {
+        return null while depth >= 48usize;
+        let pool = self.fc.pool;
+        let tag = pool.tag_of(term);
+
+        if (tag matches .bound or .bound_large) {
+            let owner = self.owner?;
+            let (level, slot, sort) = pool.bound_parts(term);
+            return null while level != 0u32 or sort != 2u32;
+
+            let signature = self.fc.decls.signature(owner)?.term();
+            let function = sigs.function_core(self.fc, signature)?;
+            let param = TermId.from_raw(pool.extra_word(function, 2usize + slot.as(usize))?)?;
+
+            return (param, null);
+        }
+        return null while tag != RawTermTag.runtime_field;
+
+        let base = TermId.from_raw(pool.extra_word(term, 0usize)?)?;
+        let (carrier, _) = self.path_component(base, depth + 1usize)?;
+        let ordinal = pool.extra_word(term, 1usize)?;
+        let indirect = pool.tag_of(carrier) == RawTermTag.pointer;
+        let t = if indirect { TermId.from_raw(pool.data_of(carrier))? } else { carrier }
+        return (t, null) while ordinal == u32.MAX;
+
+        let index = ordinal.as(usize);
+        if pool.tag_of(t) == RawTermTag.record {
+            let key = SymId.new(pool.extra_word(t, index * 2usize + 1usize)?)?;
+            let field = TermId.from_raw(pool.extra_word(t, index * 2usize + 2usize)?)?;
+
+            return (field, key);
+        }
+        let head = infra_reflect.head(self.fc, t)?;
+        let file = self.input?.for_decl(head)?;
+        let sites = layouts.fields(file, head)! {
+            _ => return null,
+        }
+
+        let name = file.hir.node(sites.get(index)?)?.name;
+        (self.fc.field_type(head, index)?, name)
+    }
+
+    fn product(self, term: TermId) -> ?Vec<TermId> {
+        let pool = self.fc.pool;
+        let decl = DeclId.new(pool.extra_word(term, 0usize)?)?;
+        let info = self.fc.metadata(decl)! {
+            _ => return null,
+        }
+        return null while info.kind != .product;
+        var types = Vec<TermId>.new();
+        for i in 2usize..pool.extra_slice(term).len_usize() {
+            let arg = TermId.from_raw(pool.extra_word(term, i)?)?;
+            let fields = pool.product_items(arg)! {
+                _ => return null,
+            }
+            types.extend_from_slice(fields.as_slice());
+        }
+        types
+    }
+
+    fn write(self, out: *String<>, term: TermId, env: RuntimeEnvId, depth: usize, budget: *usize) {
+        let pool = self.fc.pool;
+        return out.push_str("…") while depth >= 48usize or budget.* == 0usize;
+        budget.* -= 1usize;
+        return out.push_str("_") while not pool.contains(term);
+
+        let tag = pool.tag_of(term);
+        let data = pool.data_of(term);
+        if (tag matches .primitive or .domain_marker) {
+            return self.primitive(out, term);
+        }
+
+        let children = Children {
+            parent: term,
+            env: env,
+            depth: depth + 1usize,
+            budget: budget,
+            len: pool.extra_slice(term).len_usize(),
+        }
+
+        if luna_pool.data_is_term(tag) {
+            return self.prefixed(out, children, tag, data);
+        }
+
+        when {
+            tag == RawTermTag.primitive_bitvec => out.push_str(std.fmt.format("BitVec<{}>", data).as_str()),
+            (tag matches .bound or .bound_large) => self.bound_name(out, term),
+            tag == RawTermTag.hole => out.push_str(self.origin(env, (data % 65536u32).as(usize))),
+            tag == RawTermTag.rigid_type => out.push_str("Self"),
+            tag == RawTermTag.trait_object_nullary => {
+                out.push_str("dyn ");
+                out.push_str(self.decl_name(data));
+            },
+
+            (tag
+                matches .runtime_global
+                or .nominal_nullary
+                or .val_fn_nullary) => out.push_str(self.decl_name(data)),
+            tag.is_application() => self.application(out, children, tag),
+            tag == RawTermTag.function => self.signature(out, children),
+            tag == RawTermTag.error_qualified
+                or tag
+                    == RawTermTag.effect_qualified =>
+                self.qualified_result(out, children, tag == RawTermTag.effect_qualified),
+            tag == RawTermTag.deferred_error_result => self.deferred_result(out, children),
+            tag == RawTermTag.refinement => self.refined(out, children),
+            tag == RawTermTag.closure_qualified
+                or tag
+                    == RawTermTag.contextual_closure =>
+                self.closure(out, children, tag == RawTermTag.contextual_closure),
+
+            (tag matches .error_row or .effect_row or .closure_context_value or .val_nominal) => {
+                out.push_str("[");
+                self.sequence(out, children, (tag == RawTermTag.val_nominal).select(3usize, 1usize));
+                out.push_str("]");
+            },
+
+            (tag matches .record or .val_record) => self.record(out, children),
+            (tag
+                matches .associated_type
+                or .associated_value
+                or .associated_type_call) => self.associated(out, children),
+            tag == RawTermTag.contextual_code
+                or tag
+                    == RawTermTag.code_pattern =>
+                self.contextual_code(out, children, tag == RawTermTag.code_pattern),
+            tag == RawTermTag.comptime_call => {
+                out.push_str(self.decl_name(pool.extra_word(term, 0usize).unwrap_or(u32.MAX)));
+                out.push_str("(");
+                self.sequence(out, children, 4usize);
+                out.push_str(")");
+            },
+
+            tag == RawTermTag.runtime_field => self.runtime_field(out, children),
+            tag == RawTermTag.val_bool => out.push_str((data == 0u32).select("false", "true")),
+            tag == RawTermTag.val_unit => out.push_str("()"),
+            tag == RawTermTag.val_int => out.push_str(std.fmt.format("{}", data.as(i32)).as_str()),
+            tag == RawTermTag.val_symbol => {
+                out.push_str(".");
+                out.push_str(self.name(SymId.new(data)));
+            },
+            tag
+                == RawTermTag.val_str =>
+                out.push_str(std.fmt.format("\"{}\"", self.name(SymId.new(data))).as_str()),
+            (tag matches .nf_function_collected or .type_core) => self.child(out, children, 0usize),
+            else => out.push_str("_"),
+        }
+    }
+
+    fn child(self, out: *String<>, children: Children, slot: usize) {
+        let raw? = self.fc.pool.extra_word(children.parent, slot) else { return out.push_str("_"); }
+        let t? = TermId.from_raw(raw) else { return out.push_str("_"); }
+        self.write(out, t, children.env, children.depth, children.budget);
+    }
+
+    fn sequence(self, out: *String<>, children: Children, first: usize) {
+        for i in first..children.len {
+            if i > first {
+                out.push_str(", ");
+            }
+
+            self.child(out, children, i);
+            break while children.budget.* == 0usize;
+        }
+    }
+
+    fn primitive(self, out: *String<>, term: TermId) {
+        let pool = self.fc.pool;
+        let names =
+            [
+                "Type",
+                "Object",
+                "bool",
+                "char",
+                "str",
+                "Symbol",
+                "Integer",
+                "Float",
+                "unit",
+                "void",
+                "NoReturn",
+                "Continuation",
+                "MemoryView",
+                "MemoryEffect",
+
+                "i8",
+                "i16",
+                "i32",
+                "i64",
+                "i128",
+                "u8",
+                "u16",
+                "u32",
+                "u64",
+                "u128",
+                "isize",
+                "usize",
+                "f16",
+                "bf16",
+                "f32",
+                "f64",
+
+                "Type.vars.Closure",
+                "Type.vars.EffectRow",
+                "Type.vars.ErrorRow",
+                "Type.vars.ReachSet",
+                "Type.vars.Any",
+            ];
+        if term.raw_u32().as(usize) < names.len() {
+            return out.push_str(names[term.raw_u32().as(usize)].*);
+        }
+
+        if pool.integer_shape(term) is int? do {
+            return out.push_str(std.fmt.format("{}{}", int.signed.select("i", "u"), int.width).as_str());
+        }
+
+        return out.push_str("_");
+    }
+
+    fn prefixed(self, out: *String<>, children: Children, tag: RawTermTag, data: u32) {
+        let prefix = tag match {
+            .pointer => "*",
+            .optional => "?",
+            .lift_op => "lift ",
+            .pure_function => "pure ",
+            .comptime_function => "comptime ",
+            .unsafe_function => "unsafe ",
+            .val_opt_none => return out.push_str("null"),
+            _ => "",
+        }
+
+        out.push_str(prefix);
+        let inner? = TermId.from_raw(data) else { return out.push_str("_"); }
+        return self.write(out, inner, children.env, children.depth, children.budget);
+    }
+
+    fn bound_name(self, out: *String<>, term: TermId) {
+        let pool = self.fc.pool;
+        let (level, index, sort) = pool.bound_parts(term);
+        var decl = self.owner;
+
+        if self.input is input? do {
+            for _ in 0u32..level.min(48u32) {
+                let d? = decl else { break; }
+                let file? = input.for_decl(d) else { break; }
+                decl = file.relocate(file.owner(d).unwrap().lexical_parent.unwrap_or(d));
+            }
+        }
+
+        out
+            .push_str(
+                self.parameter_name(decl, if sort == 2u32 { .argument } else { .bound }, index.as(usize)),
+            );
+    }
+
+    fn named_argument(self, out: *String<>, head: u32, index: usize) {
+        let input? = self.input else { return; }
+        let decl? = DeclId.new(head) else { return; }
+        let file? = input.for_decl(decl) else { return; }
+        let id? = param(file, decl, .clause, index) else { return; }
+        let parameter = file.hir.node(id).unwrap();
+        if infra_binders.has(parameter.flags, 129u16) {
+            out.push_str(".");
+            out.push_str(self.name(parameter.name));
+            out.push_str(" = ");
+        }
+    }
+
+    fn application(self, out: *String<>, children: Children, tag: RawTermTag) {
+        let pool = self.fc.pool;
+        if tag == RawTermTag.trait_object {
+            out.push_str("dyn ");
+        }
+
+        let head = pool.extra_word(children.parent, 0usize).unwrap_or(u32.MAX);
+        out.push_str(self.decl_name(head));
+        return while children.len <= 2usize;
+        out.push_str("<");
+
+        if tag == RawTermTag.normal_form_type {
+            if self.product(children.parent) is fields? do {
+                for i in 0usize..fields.len() {
+                    if i > 0usize {
+                        out.push_str(", ");
+                    }
+
+                    self.write(out, fields.get(i).unwrap(), children.env, children.depth, children.budget);
+                    break while children.budget.* == 0usize;
+                }
+
+                return out.push_str(">");
+            }
+        }
+
+        for i in 2usize..children.len {
+            if i > 2usize {
+                out.push_str(", ");
+            }
+
+            break while children.budget.* == 0usize;
+            self.named_argument(out, head, i - 2usize);
+            self.child(out, children, i);
+        }
+        out.push_str(">");
+    }
+
+    fn argument_label(self, out: *String<>, term: TermId, index: usize) {
+        let id? = self.owner else { return; }
+        let sig? = self.fc.decls.signature(id) else { return; }
+        if sigs.function_core(self.fc, sig.term()) == term {
+            out.push_str(self.parameter_name(id, .argument, index));
+            out.push_str(": ");
+        }
+    }
+
+    fn signature(self, out: *String<>, children: Children) {
+        let pool = self.fc.pool;
+        let count =
+            pool
+                .extra_word(children.parent, 1usize)
+                .unwrap_or(0u32)
+                .as(usize)
+                .min(children.len.saturating_sub(2usize));
+        out.push_str("fn(");
+
+        for i in 0usize..count {
+            if i != 0usize {
+                out.push_str(", ");
+            }
+
+            self.argument_label(out, children.parent, i);
+            self.child(out, children, 2usize + i);
+            break while children.budget.* == 0usize;
+        }
+
+        out.push_str(") -> ");
+        self.child(out, children, 0usize);
+    }
+
+    -- Pool order uses internal IDs. Keep diagnostic text stable when
+    -- unrelated declarations are reordered. Return the first unprinted slot.
+    fn sorted_errors(self, out: *String<>, children: Children) -> usize {
+        let pool = self.fc.pool;
+        var i = 2usize;
+        var errors = Vec<String<>>.new();
+
+        while i < children.len and children.budget.* != 0usize {
+            let member? = TermId.from_raw(pool.extra_word(children.parent, i).unwrap()) else { break; }
+            var text = String<>.new();
+            self.write(text.ref, member, children.env, children.depth, children.budget);
+            errors.push(text);
+            i += 1usize;
+        }
+
+        errors.as_slice().sort_by(|left, right| left.cmp(right));
+        for j in 0usize..errors.len() {
+            if j > 0usize {
+                out.push_str(", ");
+            }
+
+            out.push_str(errors[j].as_str());
+        }
+        i
+    }
+
+    fn effect_member(self, out: *String<>, children: Children, slot: usize) -> usize {
+        let pool = self.fc.pool;
+        var i = slot;
+        out.push_str(self.decl_name(pool.extra_word(children.parent, i).unwrap()));
+        let count = pool.extra_word(children.parent, i + 1usize).unwrap_or(0u32).as(usize);
+        i += 2usize;
+
+        if count > 0usize {
+            out.push_str("<");
+            for j in 0usize..count.min(children.len.saturating_sub(i)) {
+                if j > 0usize {
+                    out.push_str(", ");
+                }
+
+                self.child(out, children, i + j);
+                break while children.budget.* == 0usize;
+            }
+
+            out.push_str(">");
+            i += count;
+        }
+        i
+    }
+
+    fn qualified_result(self, out: *String<>, children: Children, is_effect: bool) {
+        out.push_str(is_effect.select("#", "!"));
+        let many = self.fc.pool.extra_word(children.parent, 1usize) != 1u32;
+        if many {
+            out.push_str("[");
+        }
+
+        var i = 2usize;
+        if not is_effect and many {
+            i = self.sorted_errors(out, children);
+        }
+
+        while i < children.len and children.budget.* != 0usize {
+            if i > 2usize {
+                out.push_str(", ");
+            }
+
+            if is_effect {
+                i = self.effect_member(out, children, i);
+            } else {
+                self.child(out, children, i);
+                i += 1usize;
+            }
+        }
+
+        if many {
+            out.push_str("]");
+        }
+
+        out.push_str(" ");
+        self.child(out, children, 0usize);
+    }
+
+    fn deferred_result(self, out: *String<>, children: Children) {
+        out.push_str("!");
+        self.child(out, children, 0usize);
+        out.push_str(" ");
+        self.child(out, children, 1usize);
+    }
+
+    fn refined(self, out: *String<>, children: Children) {
+        if children.len == 3usize {
+            out.push_str("&");
+            self.child(out, children, 2usize);
+            out.push_str(" ");
+        } else {
+            out.push_str("refines {");
+            self.child(out, children, 1usize);
+            out.push_str("} ");
+        }
+
+        self.child(out, children, 0usize);
+    }
+
+    fn closure(self, out: *String<>, children: Children, contextual: bool) {
+        out.push_str("%");
+        self.child(out, children, contextual.select(0usize, 2usize));
+        out.push_str(" ");
+        self.child(out, children, contextual.select(1usize, 0usize));
+    }
+
+    fn record(self, out: *String<>, children: Children) {
+        let pool = self.fc.pool;
+        out.push_str("{");
+
+        let entries = pool.extra_word(children.parent, 0usize).unwrap_or(0u32).as(usize);
+        for i in 0usize..entries {
+            if i > 0usize {
+                out.push_str(", ");
+            }
+
+            let key = pool.extra_word(children.parent, i * 2usize + 1usize).unwrap();
+            if key != u32.MAX {
+                out.push_str(self.name(SymId.new(key)));
+                out.push_str(": ");
+            }
+
+            self.child(out, children, i * 2usize + 2usize);
+            break while children.budget.* == 0usize;
+        }
+
+        out.push_str("}");
+    }
+
+    fn associated(self, out: *String<>, children: Children) {
+        let pool = self.fc.pool;
+        self.child(out, children, 2usize);
+        out.push_str(".as(");
+        out.push_str(self.decl_name(pool.extra_word(children.parent, 0usize).unwrap_or(u32.MAX)));
+        out.push_str(").");
+        out.push_str(self.decl_name(pool.extra_word(children.parent, 1usize).unwrap_or(u32.MAX)));
+    }
+
+    fn contextual_code(self, out: *String<>, children: Children, pattern: bool) {
+        let pool = self.fc.pool;
+        out.push_str("<");
+
+        if pattern {
+            self.child(out, children, 0usize);
+            out.push_str(" -| ");
+        }
+
+        for i in 0usize..children.len.saturating_sub(2usize) / 2usize {
+            if i > 0usize {
+                out.push_str(", ");
+            }
+
+            out
+                .push_str(
+                    self.name(SymId.new(pool.extra_word(children.parent, i * 2usize + 2usize).unwrap())),
+                );
+            out.push_str(": ");
+            self.child(out, children, i * 2usize + 3usize);
+            break while children.budget.* == 0usize;
+        }
+
+        if not pattern {
+            out.push_str(" |- ");
+            self.child(out, children, 0usize);
+        }
+
+        out.push_str(">");
+    }
+
+    fn runtime_field(self, out: *String<>, children: Children) {
+        let pool = self.fc.pool;
+        self.child(out, children, 0usize);
+
+        let field = pool.extra_word(children.parent, 1usize);
+        when {
+            field == u32.MAX => out.push_str(".*"),
+            field == u32.MAX - 1u32 => out.push_str("'cell"),
+            else => {
+                out.push_str(".");
+
+                if self.path_component(children.parent, 0usize) is (_, key)? do {
+                    out.push_str(self.name(key));
+                } else {
+                    out.push_str("_");
+                }
+            },
+        }
+    }
+}
+
+test object_display_separates_positional_values_from_type_metadata {
+    var fc = Fcu<>.new(luna_base.TargetSpec.host_x86_64_linux());
+    let key = fc.ref.strings.intern("flag").unwrap();
+    let words =
+        [
+            2u32,
+            key.raw_u32(),
+            TermId.val_true.raw_u32(),
+            u32.MAX,
+            TermId.val_int_0.raw_u32(),
+            TermId.ty_bool.raw_u32(),
+            TermId.ty_i32.raw_u32(),
+        ];
+    let value = fc.ref.pool.intern(RawTermTag.val_record, 0u32, words.as_slice());
+    let printer = TypePrinter { fc: fc.ref }
+    let text = printer.format(TypeRef.pure_core(value));
+    std.panic.assert(text.as_str() == "{flag: true, 0}");
+}

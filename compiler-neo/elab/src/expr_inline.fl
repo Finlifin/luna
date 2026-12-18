@@ -62,7 +62,8 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
         self.staging.* = true;
         let checked = self.block(n, .block_expr, want);
         self.staging.* = false;
-        self.fold_call(n, checked!, mark)
+        let value = checked!;
+        self.fold_call(n, value, mark, .failure = luna_base.diag_codes.E2504)
     }
 
     fn inline_condition(*self, id: HirNodeId) -> !ElabErr bool {
@@ -95,7 +96,16 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
         }
         let answer = self.fold_term(expression);
         self.unit.*.body.rollback(mark);
-        let value = answer!;
+        let value = answer! {
+            err =>
+                return error self
+                    .reject(
+                        err,
+                        luna_base.diag_codes.E2223,
+                        "inline condition must be known at comptime",
+                        .hint = "use ordinary control flow for a runtime condition",
+                    ),
+        }
         return true while value == TermId.val_true;
         return false while value == TermId.val_false;
         error ElabErr.TypeMismatch
@@ -229,23 +239,54 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
         if view.kind == .take_attribute {
             return self.attribute_view(n);
         }
+
         if view.kind == .take_tag_name {
             return self.tag_text(n);
         }
+
         if view.kind == .take_cell or view.kind == .take_ref_cell {
             let owner = self.input.*.owner(self.source_owner()).ok_or(ElabErr.InvalidDeclaration)!;
-            return error ElabErr.InvalidExpression while not owner.modifiers.is_spec;
+            return error ElabErr.InvalidExpression while not owner.modifiers.is_spec
+                and not self.checking_contract.*;
             return infra_contracts.explicit_cell(self, self.site.*);
+        }
+
+        if view.kind matches .take_tuple_indexed or .take_tuple_enumerate {
+            return error self
+                .reject(
+                    .InvalidExpression,
+                    luna_base.diag_codes.E2229,
+                    "tuple iteration views require an `inline for` or a comptime loop",
+                );
+        }
+
+        if view.kind == .dst_deref {
+            let value = self.check(self.child(n, 0usize)!, null)!;
+            return error self.pointer_at_comptime() while self.phase() == .comptime_phase;
+
+            if self.pointee(self.value_type(value)).is_none() {
+                return error self
+                    .reject(
+                        .TypeMismatch,
+                        luna_base.diag_codes.E2224,
+                        "`'dst_deref` requires a pointer operand",
+                    );
+            }
+
+            return value;
         }
         if view.kind == .take_bitvec {
             return self.take_bits(n);
         }
+
         if view.kind == .take_intrinsic {
             return self.intrinsic_application(n);
         }
+
         if view.kind == .builtin_sym {
             return error ElabErr.InvalidDeclaration;
         }
+
         return error ElabErr.InvalidExpression while view.kind != .type_of;
         let t = self.observe_type(self.child(n, 0usize)!, null)!;
         self.emit(n, RawOp.type_value, pack2(t.core.raw_u32(), t.env.raw_u32()), ty(TermId.ty_type))
@@ -299,6 +340,30 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
     }
 
     fn inline_control(*self, n: HirNode, want: ?TypeRef) -> !ElabErr ExprId {
+        if self.phase() == .comptime_phase {
+            let span = self.input.*.span(self.site.*);
+            var diag =
+                luna_base
+                    .CompilerDiag<>
+                    .new(
+                        luna_base.diag_codes.E2231,
+                        .error_sev,
+                        span,
+                        "inline control flow is not allowed in `comptime` context",
+                    );
+            if span.len >= 6u32 and span.expansion.is_none() {
+                diagnostics
+                    .suggest(
+                        diag.ref,
+                        luna_base.DiagSpan.new(span.file, span.start, 6u32),
+                        "",
+                        "remove `inline` because the control flow already runs at comptime",
+                    );
+            }
+
+            self.issues.push(diag);
+            return error ElabErr.InvalidControlFlow;
+        }
         let id = self.child(n, 0usize)!;
 
         if self.kind(id) == .for_expr {
@@ -307,7 +372,7 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
                 return self.tuple_iteration(iteration, indexed);
             }
 
-            if self.checking_inline.* or self.phase() == .comptime_phase {
+            if self.checking_inline.* {
                 return self.checked_iteration(iteration);
             }
 
@@ -315,10 +380,7 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
             return self.expand_iteration(iteration);
         }
 
-        -- In a closed comptime body the invocation supplies ordinary
-        -- parameters and mutable locals. A typed VM branch performs the
-        -- selection with those actuals at the point of execution.
-        if self.checking_inline.* or self.phase() == .comptime_phase {
+        if self.checking_inline.* {
             return self.check(id, want);
         }
 

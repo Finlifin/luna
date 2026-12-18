@@ -10,6 +10,7 @@ use contracts.boundary;
 use luna_base.{DeclId, ExtraSlice, emit_diag}
 use luna_body_ir.{BodyIr, ExprId}
 use luna_fcu.{Fcu, FnVerificationSummary, PerThread}
+use luna_hir.FileHir;
 use luna_pool.TermId;
 use luna_resolution.ImplOverlay;
 use memory_effects.{MemoryEffects, analyze}
@@ -44,6 +45,7 @@ fn prepare(
 ) -> !VerifyErr LocalEvidence where quote fc: *Fcu {
     let sig = Signature.read(fc, body.owner.*)!;
     let graph = build_cfg(body)!;
+    purity_stack.safety(fc, body, graph.ref, sig.ref)!;
     let scalar = verify_scalar_flow(fc.pool, body, graph.ref)!;
     let text = verify_text_regions(fc.pool, body, graph.ref)!;
     let cleanup = verify_affine_cleanup(pt, body, graph.ref, overlay)!;
@@ -205,16 +207,19 @@ pub fn verify_fn_unit(
     decl: DeclId,
     body: *BodyIr<>,
     overlay: *ImplOverlay<>,
+    .hir: ?*FileHir<> = null,
 ) -> #emit_diag !VerifyErr VerifyOutput<> where quote fc: *Fcu {
     return error VerifyErr.CfgMalformed while body.owner.* != decl;
     let proof = prepare(pt, body, overlay)! {
-        e => return error diagnostic(fc, body, e)#,
+        e => return error diagnostic(fc, body, e, hir)#,
     }
     var oracle = Oracle {}
     let solved = solve(fc, body, proof.ref, oracle.ref, false)! {
-        e => return error diagnostic(fc, body, e)#,
+        e => return error diagnostic(fc, body, e, hir, .sig = proof.ref.sig)#,
     }
-    publish(fc, body, proof.ref, solved.ref)
+    publish(fc, body, proof.ref, solved.ref)! {
+        e => return error diagnostic(fc, body, e, hir)#,
+    }
 }
 
 fn round(
@@ -223,13 +228,15 @@ fn round(
     proofs: *Vec<LocalEvidence>,
     component: *Component,
     oracle: *Oracle,
+    hir: ?*FileHir<>,
 ) -> #emit_diag !VerifyErr bool {
     var next = Vec<Draft>.new();
     for i in 0usize..component.members.len() {
         let index = component.members.get(i).unwrap();
         let body = bodies[index].*;
-        let result = solve(fc, body, proofs.get_ref(index).unwrap(), oracle, component.cyclic.*)! {
-            e => return error diagnostic(fc, body, e)#,
+        let proof = proofs.get_ref(index).unwrap();
+        let result = solve(fc, body, proof, oracle, component.cyclic.*)! {
+            e => return error diagnostic(fc, body, e, hir, .sig = proof.sig)#,
         }
         let c = result.certification;
         let behavior = Behavior { purity: c.purity_tag(), flags: c.flags, stack: c.bounded_stack_bytes }
@@ -251,26 +258,28 @@ fn stabilize(
     proofs: *Vec<LocalEvidence>,
     component: *Component,
     oracle: *Oracle,
+    hir: ?*FileHir<>,
 ) -> #emit_diag !VerifyErr void {
     for _ in 0u32..MAX_SCC_FIXPOINT_ROUNDS {
-        let changed = round(fc, bodies, proofs, component, oracle)#!;
+        let changed = round(fc, bodies, proofs, component, oracle, hir)#!;
         return while not component.cyclic.* or not changed;
     }
     let first = component.members.get(0usize).unwrap();
-    error diagnostic(fc, bodies[first].*, VerifyErr.SccBudgetExceeded)#
+    error diagnostic(fc, bodies[first].*, VerifyErr.SccBudgetExceeded, hir)#
 }
 
 pub fn verify_group(
     pt: *PerThread<fc>,
     bodies: Slice<*BodyIr<>>,
     overlay: *ImplOverlay<>,
+    .hir: ?*FileHir<> = null,
 ) -> #emit_diag !VerifyErr Vec<VerifyOutput<>> where quote fc: *Fcu {
     var proofs = Vec<LocalEvidence>.new();
     var recursive = Vec<bool>.new();
     for i in 0usize..bodies.len() {
         let body = bodies[i].*;
         let evidence = prepare(pt, body, overlay)! {
-            e => return error diagnostic(fc, body, e)#,
+            e => return error diagnostic(fc, body, e, hir)#,
         }
 
         proofs.push(evidence);
@@ -282,7 +291,14 @@ pub fn verify_group(
         graphs.push(proofs[i].cfg);
     }
 
-    let groups = private_group(fc, bodies, graphs.as_slice())!;
+    let groups = private_group(fc, bodies, graphs.as_slice())! {
+        e => {
+            return error e while bodies.is_empty();
+
+            return error diagnostic(fc, bodies[0usize].*, e, hir)#;
+        },
+    }
+
     var oracle = Oracle { indices: groups.indices, final_round: false }
     for _ in 0usize..bodies.len() {
         oracle.table.push(Draft.seed());
@@ -290,7 +306,7 @@ pub fn verify_group(
 
     for i in 0usize..groups.order.len() {
         let component = groups.order.get_ref(i).unwrap();
-        stabilize(fc, bodies, proofs.ref, component, oracle.ref)#!;
+        stabilize(fc, bodies, proofs.ref, component, oracle.ref, hir)#!;
 
         if component.cyclic.* {
             for j in 0usize..component.members.len() {
@@ -305,10 +321,14 @@ pub fn verify_group(
         let body = bodies[i].*;
         let proof = proofs.get_ref(i).unwrap();
         let solved = solve(fc, body, proof, oracle.ref, recursive.get(i).unwrap())! {
-            e => return error diagnostic(fc, body, e)#,
+            e => return error diagnostic(fc, body, e, hir, .sig = proof.sig)#,
         }
 
-        outputs.push(publish(fc, body, proof, solved.ref)!);
+        let out = publish(fc, body, proof, solved.ref)! {
+            e => return error diagnostic(fc, body, e, hir)#,
+        }
+
+        outputs.push(out);
     }
     outputs
 }

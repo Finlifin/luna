@@ -584,7 +584,13 @@ fn associated_slots(
             out.push(value);
             filled += 1usize;
         } else {
-            let body = declaration.body.ok_or(ElabErr.InvalidDeclaration)!;
+            let body? = declaration.body else {
+                if b.failure.* is failed? do {
+                    failed.* = sigs.TypeFailure { decl: b.decl.*, node: b.owner.node.*, associated: true }
+                }
+
+                return error ElabErr.InvalidDeclaration;
+            }
             out.push(associated_value(scope.ref, member, body)!);
         }
     }
@@ -673,10 +679,20 @@ fn entry_for(
     }
 
     if not inherent {
-        let consumed = associated_slots(b, trait_id, subject, arguments.as_slice(), types.ref, pending)!;
+        let consumed = associated_slots(b, trait_id, subject, arguments.as_slice(), types.ref, pending)! {
+            err => {
+                if b.failure.* is failed? do {
+                    if failed.*.is_none() and supplied != 0usize {
+                        failed.* = sigs.TypeFailure { decl: b.decl.*, node: row.node, associated: true }
+                    }
+                }
+
+                return error err;
+            },
+        }
+
         return error ElabErr.InvalidDeclaration while consumed != supplied;
     }
-
     let depth = structural_precision(b.fc.*.pool, subject).ok_or(ElabErr.InvalidType)!;
     ImplEntry {
         impl_decl: b.decl.*,
@@ -733,16 +749,37 @@ where
             err => {
                 if failure is at? do {
                     let file = input.for_decl(at.decl).unwrap();
-                    let detail =
-                        std
-                            .fmt
-                            .format(
-                                "cannot resolve {} in implementation header",
-                                file.hir.kind_name(at.node),
-                            );
-                    diagnostic(file, at.node, 5201u16, detail.as_str())#;
+
+                    if err == ElabErr.UnknownName {
+                        emit_diag(diagnostics.unknown(fc, file, at.node, Slice<SymId>.empty()))#;
+                    } else {
+                        if at.associated {
+                            diagnostic(
+                                file,
+                                at.node,
+                                luna_base.diag_codes.E2602,
+                                "associated type does not match the trait declaration",
+                            )#;
+                        } else {
+                            emit_diag(
+                                diagnostics
+                                    .signature_issue(
+                                        fc,
+                                        file,
+                                        at,
+                                        luna_base.diag_codes.E2902,
+                                        "cannot resolve type in implementation header",
+                                    ),
+                            )#;
+                        }
+                    }
                 } else {
-                    diagnostic(input, owner.node, 5201u16, "invalid implementation head or constraint")#;
+                    diagnostic(
+                        input,
+                        owner.node,
+                        luna_base.diag_codes.E2902,
+                        "invalid implementation head or constraint",
+                    )#;
                 }
 
                 if first.is_none() {
@@ -752,8 +789,51 @@ where
             },
         }
 
+        if builder.duplicate_header(candidate) is earlier? do {
+            let printer = type_display.TypePrinter { fc: fc, input: input, owner: candidate.impl_decl }
+            let msg =
+                std
+                    .fmt
+                    .format(
+                        "conflicting implementations of `{}` for `{}`",
+                        printer.decl_name(candidate.trait_decl.raw_u32()),
+                        printer.format(TypeRef.pure_core(candidate.subject)).as_str(),
+                    );
+            var d =
+                luna_base
+                    .CompilerDiag<>
+                    .new(luna_base.diag_codes.E2601, .error_sev, input.span(owner.node), msg.as_str());
+            if input.for_decl(earlier) is file? do {
+                diagnostics
+                    .label(
+                        d.ref,
+                        file.span(file.owner(earlier).unwrap().node),
+                        "first implementation here",
+                    );
+            } else if fc.decls.source(earlier) is source? do {
+                if source.declaration is span? do {
+                    diagnostics.label(d.ref, span, "first implementation here");
+                }
+            }
+
+            diagnostics
+                .help(d.ref, "remove the duplicate implementation or make the applicable types disjoint");
+            emit_diag(d)#;
+
+            if first.is_none() {
+                first = ElabErr.Ambiguous;
+            }
+            continue;
+        }
+
         if not builder.add_for(fc.pool, candidate) {
-            diagnostic(input, owner.node, 5202u16, "implementation cannot be indexed by this subject")#;
+            diagnostic(
+                input,
+                owner.node,
+                luna_base.diag_codes.E2902,
+                "implementation cannot be indexed by this subject",
+            )#;
+
             if first.is_none() {
                 first = ElabErr.InvalidDeclaration;
             }

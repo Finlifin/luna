@@ -79,7 +79,7 @@ fn dump(path: str, source: str, stage: DumpStage) -> !DriverErr DriverResponse<>
         out.push_str("\n");
     }
 
-    sort_diagnostics(diagnostics.as_slice(), map.ref);
+    finish_diagnostics(diagnostics.ref, map.ref);
     let code = has_errors(diagnostics.ref).select(1i32, 0i32);
     DriverResponse<> { exit_code: code, payload: out, sources: map, diagnostics: diagnostics }
 }
@@ -108,4 +108,67 @@ fn process_file(
         .format_cmd => formatting.format_file(path, source.as_str(), mode),
         _ => error DriverErr.InvalidRequest,
     }
+}
+
+-- The signature and impl barriers may both demand the same failed
+-- declaration. Coalesce only identical reports, retaining distinct causes
+-- and overload candidates that happen to share the same source position.
+fn same_report(a: *CompilerDiag<>, b: *CompilerDiag<>) -> bool {
+    return false while a.severity.* != b.severity.*
+        or a.primary.* != b.primary.*
+        or a.code.* != b.code.*
+        or a.message.as_str() != b.message.as_str();
+    return false while a.labels.len() != b.labels.len()
+        or a.notes.len() != b.notes.len()
+        or a.helps.len() != b.helps.len()
+        or a.suggestions.len() != b.suggestions.len();
+    for i in 0usize..a.labels.len() {
+        let l = a.labels[i];
+        let r = b.labels[i];
+        return false while l.span.* != r.span.*
+            or l.message.as_str() != r.message.as_str()
+            or l.is_primary.* != r.is_primary.*;
+    }
+
+    for i in 0usize..a.helps.len() {
+        return false while a.helps[i].as_str() != b.helps[i].as_str();
+    }
+
+    for i in 0usize..a.notes.len() {
+        return false while a.notes[i].as_str() != b.notes[i].as_str();
+    }
+
+    for i in 0usize..a.suggestions.len() {
+        let l = a.suggestions[i];
+        let r = b.suggestions[i];
+        return false while l.span.* != r.span.*
+            or l.message.as_str() != r.message.as_str()
+            or l.applicability.as_str() != r.applicability.as_str()
+            or l.replacement.as_str() != r.replacement.as_str();
+    }
+    true
+}
+
+fn finish_diagnostics(items: *Vec<CompilerDiag<>>, sources: *SourceMap<>) {
+    sort_diagnostics(items.as_slice(), sources);
+    var kept = 0usize;
+    for i in 0usize..items.len() {
+        var j = kept;
+        var duplicate = false;
+        while j != 0usize {
+            j -= 1usize;
+            break while items[j].primary.file.* != items[i].primary.file.*
+                or items[j].primary.start.* != items[i].primary.start.*;
+            if same_report(items[j], items[i]) {
+                duplicate = true;
+                break;
+            }
+        }
+        continue while duplicate;
+        if i != kept {
+            items.swap(i, kept);
+        }
+        kept += 1usize;
+    }
+    items.truncate(kept);
 }

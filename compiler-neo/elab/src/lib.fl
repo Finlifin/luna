@@ -37,3 +37,7 @@ use infra_host_tests;
 pub use literals.prepare_literals;
 pub use sigs.{SourceNames, initializer_reference, reference}
 use binder_tests;
+pub use type_display.TypePrinter;
+use diagnostic_tests;
+pub use layouts.validate_layouts;
+pub use synth_methods.{SynthImplDraft, SynthMethod}

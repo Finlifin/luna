@@ -84,6 +84,21 @@ fn copy_diagnostics(from: *Vec<CompilerDiag<>>, to: *Vec<CompilerDiag<>>) {
             std.mem.deliver_alloc<std.mem.DefaultAllocator.default>(item.try_add_help(d.helps[j].as_str()));
         }
 
+        for j in 0usize..d.suggestions.len() {
+            let fix = d.suggestions[j];
+            std
+                .mem
+                .deliver_alloc<std.mem.DefaultAllocator.default>(
+                    item
+                        .try_add_suggestion(
+                            fix.span.*,
+                            fix.replacement.as_str(),
+                            fix.message.as_str(),
+                            .applicability = fix.applicability.as_str(),
+                        ),
+                );
+        }
+
         to.push(item);
     }
 }

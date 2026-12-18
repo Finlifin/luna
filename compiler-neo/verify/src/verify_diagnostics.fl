@@ -1,54 +1,796 @@
 {-
-    Error variants carry exact body sites. Only the outer driver emits,
-    so speculative SCC rounds never duplicate a diagnostic.
+    Read the frozen body and the verifier's rejected transfer only on
+    failure. Keep presentation out of summary hashes and graph joins.
 -}
-use luna_base.{CompilerDiag, DiagCode, DiagSpan, ItemRelSpan, emit_diag}
-use luna_body_ir.{BodyIr, ExprId}
-use luna_fcu.Fcu;
-use passes.VerifyErr;
+use luna_base.diag_codes;
+use luna_base.{CompilerDiag, DeclId, DiagCode, DiagSpan, ItemRelSpan, SymId, emit_diag}
+use luna_body_ir.{BodyExprView, BodyIr, ExprId, LocalIdx, RawOp}
+use luna_fcu.{DeclSource, Fcu}
+use luna_hir.{FileHir, HirNodeId}
+use luna_pool.{RawTermTag, TermId}
+use passes.{MemoryIssue, OwnershipIssue, VerifyErr}
+use places.{Fact, Place}
+use signatures.Signature;
 use std.prelude.*;
 
-fn describe(e: VerifyErr) -> Tuple<u16, ?ExprId, str> {
-    e match {
-        .FootprintExceeded(id) => (7301u16, id, "memory operation exceeds the declared outcomes"),
-        .UseAfterKill(id) => (7302u16, id, "view refers to a resource invalidated on this path"),
-        .LayoutInvalidated(id) => (7303u16, id, "layout changed after the interior view was created"),
-        .UndeclaredReachability(
-            id,
-        ) => (7304u16, id, "returned view has an undeclared parameter dependency"),
-        .ReadOnlyWrite(id) => (7305u16, id, "cannot write through a constant storage view"),
-        .StackEscape(id) => (7306u16, id, "address of local storage escapes its lifetime"),
-        .SeparationUnproven(id) => (7307u16, id, "argument views are not proven separated"),
-        .TraitContract(id) => (7308u16, id, "method effects exceed the interface contract"),
-        .MemoryBudgetExceeded(id) => (7309u16, id, "memory analysis exceeded its work budget"),
-        .SccBudgetExceeded => (7309u16, null, "recursive summaries did not converge within sixteen rounds"),
-        .CfgMalformed => (7309u16, null, "invalid frozen body or control flow"),
-        .MissingWitness => (7407u16, null, "cleanup requires a frozen Drop witness"),
-        .UseAfterMove(id) => (7402u16, id, "use of moved or partially moved value"),
-        .UnconsumedLinear(id) => (7409u16, id, "linear value must be consumed exactly once on every path"),
-        .LinearAcrossEffect(
-            id,
-        ) => (7409u16, id, "live linear value crosses a possibly non-returning effect"),
-        .PurityViolation(id) => (7501u16, id, "body does not satisfy its declared purity"),
-        .UnprovedAssertion(
-            id,
-        ) => (7504u16, id, "assertion could not be established on every incoming path"),
-        .InvalidArithmetic(id) => (7503u16, id, "arithmetic or bounds check is known to fail"),
-        .InvalidTextRegion(id) => (7505u16, id, "text view outlives its backing region"),
+struct Context {
+    fc: *Fcu<>,
+    body: *BodyIr<>,
+    source: DeclSource,
+    hir: ?*FileHir<>,
+    sig: ?*Signature,
+}
+
+derive Clone, Copy for Context;
+
+impl Context {
+    fn span(self, id: ExprId) -> DiagSpan {
+        let rel = self.body.spans_slice().get(id.index()).unwrap_or(ItemRelSpan.SYNTHETIC);
+        return self.declaration(self.source) while rel == ItemRelSpan.SYNTHETIC;
+        let (start, len)? = rel.to_file_range(self.source.byte_origin) else {
+            if rel.is_expansion() {
+                return DiagSpan
+                    .new(self.source.file, self.source.byte_origin, 0u32, .expansion = rel.expansion_id());
+            }
+            return self.declaration(self.source);
+        }
+        DiagSpan.new(self.source.file, start, len, .expansion = rel.expansion_id())
+    }
+
+    fn file(self, source: DeclSource) -> &self ?*FileHir<> {
+        let h = self.hir?;
+        return null while h.file.* != source.file;
+        h
+    }
+
+    fn declaration(self, source: DeclSource) -> DiagSpan {
+        let fallback = source.declaration.unwrap_or(DiagSpan.new(source.file, source.byte_origin, 0u32));
+        let h? = self.file(source) else { return fallback; }
+        let item = source.owner.node;
+        var span = h.diag_span(item).unwrap_or(fallback);
+        if source.owner.body is id? do {
+            if h.diag_span(id) is block? do {
+                if block.start > span.start and block.start <= span.end() {
+                    span.len = block.start - span.start;
+                }
+            }
+        }
+        span
+    }
+
+    fn annotation(self, result: bool) -> ?DiagSpan {
+        let h = self.file(self.source)?;
+        let item = self.source.owner.node;
+        for i in 0usize..h.node(item)?.children.len_usize() {
+            let id = h.child(item, i)?;
+            continue while self.source.owner.body == id;
+            let node = h.node(id)?;
+            if result {
+                continue while not (node.element matches .expr(_));
+                if self.fc.strings.get(node.token.unwrap_or(SymId.empty)) == ":" {
+                    return h.diag_span(h.child(id, 1usize)?);
+                }
+            } else {
+                continue while not (node.element matches .clause(.outcomes_clause));
+            }
+            return h.diag_span(id);
+        }
+        null
+    }
+
+    fn local(self, p: Place) -> ?LocalIdx {
+        let all = self.body.locals_slice();
+        if p.root == .stack {
+            return null while p.ordinal.as(usize) >= all.len();
+            return LocalIdx.new(p.ordinal);
+        }
+        if p.root == .env_param {
+            let env = self.body.env_params_slice();
+            for i in 0usize..env.len() {
+                return env[i].local.* while env[i].hole_index.*.as(u32) == p.ordinal;
+            }
+            return null;
+        }
+        return null while p.root != .param;
+        var k = 0u32;
+        for i in 0usize..all.len() {
+            continue while not all[i].is_param.* or all[i].is_env_param.*;
+            return LocalIdx.new(i.as(u32)) while k == p.ordinal;
+            k += 1u32;
+        }
+        null
+    }
+
+    fn binding(self, local: LocalIdx) -> ?DiagSpan {
+        let meta = self.body.locals_slice().get(local.index())?;
+        if meta.is_param or meta.is_env_param {
+            let h = self.file(self.source)?;
+            let item = self.source.owner.node;
+            for i in 0usize..h.node(item)?.children.len_usize() {
+                let child = h.child(item, i)?;
+                let node = h.node(child)?;
+                return h
+                    .diag_span(
+                        child,
+                    ) while node.name == meta.name
+                    and (node.element matches .clause(.parameter) or .clause(.clause_parameter));
+            }
+        }
+        let body = self.body;
+        for i in 0usize..body.expr_count() {
+            let id = ExprId.new(i.as(u32))?;
+            continue while body.op_of(id) != RawOp.let_op;
+            let v = BodyExprView<.body = body> { id: id }
+            if v is .local_write(.bind { local: slot, ... }) do {
+                return self.span(id) while slot == local;
+            }
+        }
+        null
+    }
+
+    fn name(self, local: LocalIdx) -> String<> {
+        let meta? = self.body.locals_slice().get(local.index()) else { return String<>.new(); }
+        String<>.from_str(self.fc.strings.get(meta.name).unwrap_or(""))
+    }
+
+    fn field(self, ty: TermId, ordinal: usize) -> ?Tuple<SymId, TermId> {
+        let pool = self.fc.pool;
+        var t = ty;
+        if pool.tag_of(t) == RawTermTag.pointer {
+            t = TermId.from_raw(pool.data_of(t))?;
+        }
+
+        if pool.tag_of(t) == RawTermTag.record {
+            let name = SymId.new(pool.extra_word(t, 1usize + ordinal * 2usize)?)?;
+            return (name, TermId.from_raw(pool.extra_word(t, 2usize + ordinal * 2usize)?)?);
+        }
+
+        let tag = pool.tag_of(t);
+        return null while tag != RawTermTag.nominal
+            and tag != RawTermTag.nominal_nullary
+            and tag != RawTermTag.normal_form_type;
+        let raw = if tag == RawTermTag.nominal_nullary {
+            pool.data_of(t)
+        } else {
+            pool.extra_word(t, 0usize)?
+        }
+
+        let decl = DeclId.new(raw)?;
+        let source = self.fc.decls.source(decl)?;
+        let h = self.file(source)?;
+        let item = source.owner.node;
+        var k = 0usize;
+
+        for i in 0usize..h.node(item)?.children.len_usize() {
+            let node = h.node(h.child(item, i)?)?;
+            continue while not (node.element
+                matches .clause(.field) or .clause(.union_variant) or .clause(.enum_variant));
+            return (node.name?, self.fc.field_type(decl, k)?) while k == ordinal;
+            k += 1usize;
+        }
+        null
+    }
+
+    fn path(self, p: Place) -> String<> {
+        let local? = self.local(p) else {
+            if p.root == .global {
+                if DeclId.new(p.ordinal) is d? do {
+                    if self.fc.decls.metadata(d) is m? do {
+                        return String<>.from_str(self.fc.strings.get(m.name).unwrap_or(".global"));
+                    }
+                }
+            }
+
+            return String<>
+                .from_str(
+                    p.root match {
+                        .constant => ".constant",
+                        .global => ".global",
+                        .external => ".external",
+                        .heap => ".heap",
+                        .tls => ".tls",
+                        .temporary => "temporary value",
+                        _ => "borrowed storage",
+                    },
+                );
+        }
+
+        var name = self.name(local);
+        return String<>.from_str("unnamed binding") while name.is_empty();
+        var ty = self.body.locals_slice()[local.index()].ty.core.*;
+        var depth = p.depth;
+
+        while depth != 0u32 {
+            depth -= 1u32;
+            if builtin.math.bit_and(p.indirect.wrapping_shr(depth), 1u32) != 0u32 {
+                name.push_str(".*");
+
+                if self.fc.pool.tag_of(ty) == RawTermTag.pointer {
+                    ty = TermId.from_raw(self.fc.pool.data_of(ty)).unwrap_or(ty);
+                }
+                continue;
+            }
+
+            let k = p.path.wrapping_shr(depth * 8u32)'bitvec[0..8].as(usize);
+            let (field, next)? = self.field(ty, k) else { break; }
+            let symbol? = self.fc.strings.get(field) else { break; }
+            break while symbol.is_empty();
+            name.push_str(".");
+            name.push_str(symbol);
+            ty = next;
+        }
+        name
+    }
+
+    fn dependency(self, p: Place) -> String<> {
+        let path = self.path(p);
+        p.root match {
+            .param or .env_param => std.fmt.format("parameter `{}`", path.as_str()),
+            .stack => std.fmt.format("local `{}`", path.as_str()),
+            _ => path,
+        }
+    }
+
+    fn footprint(self, f: Fact) -> String<> {
+        let name = self.path(f.place);
+        f.action match {
+            .read => std.fmt.format("read({})", name.as_str()),
+            .write => std.fmt.format("write({})", name.as_str()),
+            .move => std.fmt.format("move({})", name.as_str()),
+            .kill => std.fmt.format("kill({})", name.as_str()),
+            .system_event => String<>.from_str("system()"),
+            .connect => std.fmt.format("connect({}, {})", name.as_str(), self.path(f.target).as_str()),
+            .separated => std.fmt.format("separated({}, {})", name.as_str(), self.path(f.target).as_str()),
+            .returned => std.fmt.format("&{}", name.as_str()),
+            .empty => String<>.from_str("empty_effect()"),
+        }
+    }
+
+    fn start(self, code: DiagCode, site: ?ExprId, message: str) -> CompilerDiag<> {
+        let span = if site is id? do { self.span(id) } else { self.declaration(self.source) }
+        CompilerDiag<>.new(code, .error_sev, span, message)
     }
 }
 
-fn diagnostic(fc: *Fcu<>, body: *BodyIr<>, e: VerifyErr) -> #emit_diag VerifyErr {
+fn label(d: *CompilerDiag<>, span: DiagSpan, text: str) {
+    d.try_add_label(span, text).unwrap();
+}
+
+fn help(d: *CompilerDiag<>, text: str) {
+    d.try_add_help(text).unwrap();
+}
+
+fn diagnostic(
+    fc: *Fcu<>,
+    body: *BodyIr<>,
+    e: VerifyErr,
+    hir: ?*FileHir<>,
+    .sig: ?*Signature = null,
+) -> #emit_diag VerifyErr {
     let source? = fc.decls.source(body.owner.*) else { return e; }
-    let (code, site, message) = describe(e);
-    var rel = ItemRelSpan.SYNTHETIC;
-    if site is id? do {
-        if id.index() < body.spans_slice().len() {
-            rel = body.spans_slice()[id.index()].*;
+    let ctx = Context { fc: fc, body: body, source: source, hir: hir, sig: sig }
+    var d = build(ctx, e);
+    let name = fc.strings.get(source.owner.name).unwrap_or("");
+    if not name.is_empty() {
+        let note = std.fmt.format("while verifying `{}`", name);
+        d.try_add_note(note.as_str()).unwrap();
+    }
+    if d.labels.is_empty() {
+        label(d.ref, ctx.declaration(source), "declared here");
+    }
+    emit_diag(d)#;
+    e
+}
+
+fn build(ctx: Context, e: VerifyErr) -> CompilerDiag<> {
+    e match {
+        .FootprintExceeded(issue)
+        or .UseAfterKill(issue)
+        or .LayoutInvalidated(issue)
+        or .UndeclaredReachability(issue)
+        or .LocalReachability(issue)
+        or .ReadOnlyWrite(issue)
+        or .StackEscape(issue)
+        or .SeparationUnproven(issue)
+        or .TraitContract(issue)
+        or .MutableConflict(issue) => memory(ctx, e, issue),
+        .UseAfterMove(issue)
+        or .MissingCleanup(issue)
+        or .UnconsumedLinear(issue)
+        or .LinearAcrossEffect(issue) => ownership(ctx, e, issue),
+        _ => operation(ctx, e),
+    }
+}
+
+fn ownership(ctx: Context, e: VerifyErr, issue: OwnershipIssue) -> CompilerDiag<> {
+    let (code, reason, advice) = e match {
+        .MissingCleanup(
+            _,
+        ) =>
+            (
+                diag_codes.E7407,
+                "no verified Drop implementation is available for",
+                "consume the value or provide a matching Drop implementation",
+            ),
+
+        .UnconsumedLinear(
+            _,
+        ) =>
+            (
+                diag_codes.E7409,
+                "a path exits without consuming",
+                "consume this linear value on every path, including early returns",
+            ),
+
+        .LinearAcrossEffect(
+            _,
+        ) =>
+            (
+                diag_codes.E7409,
+                "a potentially non-returning effect can abandon",
+                "consume this value before requesting the effect",
+            ),
+        _ =>
+            issue.kind match {
+                .uninitialized =>
+                    (
+                        diag_codes.E7404,
+                        "possibly uninitialized",
+                        "initialize the binding on every path before reading it",
+                    ),
+
+                .loop_move =>
+                    (
+                        diag_codes.E7406,
+                        "an earlier loop iteration moved",
+                        "reinitialize the value before continuing the loop or pass a reference",
+                    ),
+
+                .partial_move =>
+                    (
+                        diag_codes.E7408,
+                        "cannot use the whole partially moved",
+                        "restore the moved field first or use only the remaining fields",
+                    ),
+
+                .move_while_borrowed =>
+                    (
+                        diag_codes.E7403,
+                        "cannot move borrowed",
+                        "end the borrow's scope before transferring ownership",
+                    ),
+
+                .double_move =>
+                    (
+                        diag_codes.E7402,
+                        "cannot move an already moved",
+                        "pass a reference at the first use or clone the value if it implements Clone",
+                    ),
+
+                .use_after_move =>
+                    (
+                        diag_codes.E7401,
+                        "use of moved",
+                        "borrow the value at the earlier use or reinitialize it before this use",
+                    ),
+            },
+    }
+
+    var subject = String<>.from_str("temporary value");
+    if issue.local is slot? do {
+        let name = ctx.name(slot);
+
+        if not name.is_empty() {
+            subject = std.fmt.format("binding `{}`", name.as_str());
         }
     }
-    let (start, n) = rel.to_file_range(source.byte_origin).unwrap_or((source.byte_origin, 0u32));
-    let span = DiagSpan.new(source.file, start, n, .expansion = rel.expansion_id());
-    emit_diag(CompilerDiag<>.new(DiagCode.new(code), .error_sev, span, message))#;
-    e
+
+    let msg = std.fmt.format("{} {}", reason, subject.as_str());
+    var d = ctx.start(code, issue.id, msg.as_str());
+    if issue.previous is at? do {
+        let text = when {
+            issue.kind == .move_while_borrowed => "borrow created here",
+            issue.kind == .partial_move => "this field was moved here",
+            issue.kind == .loop_move => "value moved on the previous iteration",
+            code == diag_codes.E7409 or code == diag_codes.E7407 => "temporary created here",
+            else => "ownership was moved here",
+        }
+
+        label(d.ref, ctx.span(at), text);
+    }
+    if issue.local is slot? do {
+        if ctx.binding(slot) is span? do {
+            label(d.ref, span, "binding declared here");
+        }
+    }
+
+    help(d.ref, advice);
+    d
+}
+
+fn operation(ctx: Context, e: VerifyErr) -> CompilerDiag<> {
+    let (code, site, text, advice): Tuple<DiagCode, ?ExprId, str, str> = e match {
+        .MemoryBudgetExceeded(
+            id,
+        ) =>
+            (
+                diag_codes.E7309,
+                id,
+                "memory analysis exceeded its work budget",
+                "split this operation into smaller functions with explicit outcomes",
+            ),
+
+        .SccBudgetExceeded =>
+            (
+                diag_codes.E7309,
+                null,
+                "recursive memory contracts did not converge",
+                "declare explicit outcomes on the mutually recursive functions",
+            ),
+
+        .MissingWitness =>
+            (
+                diag_codes.E7407,
+                null,
+                "cleanup could not establish a required resource implementation",
+                "provide a matching Drop implementation or consume the resource explicitly",
+            ),
+
+        .PurityViolation(
+            id,
+        ) =>
+            (
+                diag_codes.E7501,
+                id,
+                "operation violates the declared purity",
+                "pass observed data as a value and move external effects outside this function",
+            ),
+
+        .UnsafeOperation(
+            id,
+        ) =>
+            (
+                diag_codes.E7502,
+                id,
+                "unsafe operation outside an unsafe context",
+                "check the operation's preconditions and enclose just this operation in an unsafe block",
+            ),
+
+        .UnprovedAssertion(
+            id,
+        ) =>
+            (
+                diag_codes.E7504,
+                id,
+                "predicate does not hold on every incoming path",
+                "establish the predicate before this point or strengthen the precondition",
+            ),
+
+        .InvalidArithmetic(
+            id,
+        ) =>
+            (
+                diag_codes.E7503,
+                id,
+                "arithmetic or bounds check is known to fail",
+                "check the divisor, operand range and index bounds before the operation",
+            ),
+
+        .InvalidTextRegion(
+            id,
+        ) =>
+            (
+                diag_codes.E7505,
+                id,
+                "text view escapes its backing region",
+                "return owned text or keep its backing storage alive in the caller",
+            ),
+        _ =>
+            (
+                diag_codes.E2901,
+                null,
+                "elaboration produced an invalid function body",
+                "include this function when reporting the verification failure",
+            ),
+    }
+
+    var message = String<>.from_str(text);
+    if site is id? do {
+        let op = ctx.body.op_of(id);
+        let detail = op match {
+            .int_div_trunc? => "integer division",
+            .int_rem_trunc? => "integer remainder",
+            .read_ptr? => "reading through a pointer",
+            .write_ptr? => "writing through a pointer",
+            .intrinsic_op? => "intrinsic call",
+            .effect_request? => "effect request",
+            .call? => "function call",
+            _ => "",
+        }
+
+        if not detail.is_empty() {
+            std.fmt.format_into(message.ref, " ({})", detail);
+        }
+    }
+
+    var d = ctx.start(code, site, message.as_str());
+    let boundary = when {
+        code == diag_codes.E7501 and ctx.source.owner.modifiers.is_spec => "spec function declared here",
+        code == diag_codes.E7501 => "pure function declared here",
+        code == diag_codes.E7502 => "this function provides no enclosing unsafe scope",
+        else => "function boundary declared here",
+    }
+
+    label(d.ref, ctx.declaration(ctx.source), boundary);
+    help(d.ref, advice);
+    d
+}
+
+fn reach(ctx: Context, issue: MemoryIssue, d: *CompilerDiag<>) {
+    let result = ctx.annotation(true);
+    var missing = String<>.new();
+    var declared = String<>.new();
+
+    if ctx.sig is sig? do {
+        for i in 0usize..sig.returns.len() {
+            let p = sig.returns.get(i).unwrap();
+
+            if i > 0usize {
+                declared.push_str(" ");
+            }
+
+            std.fmt.format_into(declared.ref, "&{}", ctx.path(p).as_str());
+        }
+        for i in 0usize..sig.missing.len() {
+            let p = sig.missing.get(i).unwrap();
+            std.fmt.format_into(missing.ref, "&{} ", ctx.path(p).as_str());
+        }
+    }
+
+    if missing.is_empty() {
+        std.fmt.format_into(missing.ref, "&{} ", ctx.path(issue.fact.place).as_str());
+    }
+
+    let annotation = result.unwrap_or(ctx.declaration(ctx.source));
+    if not declared.is_empty() {
+        let text = std.fmt.format("only declares `{}` reachability here", declared.as_str());
+        label(d, annotation, text.as_str());
+    } else {
+        label(d, annotation, "return type does not declare this dependency");
+    }
+
+    let hint =
+        std.fmt.format("add `{}` before the return type to declare all borrowed inputs", missing.as_str());
+    help(d, hint.as_str());
+
+    if result is span? do {
+        return while span.expansion.is_some() or span.len == 0u32;
+        let point = DiagSpan.new(span.file, span.start, 0u32);
+        d
+            .try_add_suggestion(
+                point,
+                missing.as_str(),
+                "declare the returned view's dependencies",
+                .applicability = "maybe-incorrect",
+            )
+            .unwrap();
+    }
+}
+
+fn memory_advice(ctx: Context, e: VerifyErr, issue: MemoryIssue, action: str, d: *CompilerDiag<>) {
+    let fact = issue.fact;
+    e match {
+        .FootprintExceeded(_) => {
+            let text =
+                std.fmt.format("include `{}` in the outcomes clause if this effect is intentional", action);
+            help(d, text.as_str());
+        },
+
+        .UseAfterKill(_) or .LayoutInvalidated(_) => {
+            let hint =
+                std
+                    .fmt
+                    .format(
+                        "re-acquire the view from `{}` after the change or finish using it before the "
+                        "change",
+                        ctx.path(fact.place).as_str(),
+                    );
+            help(d, hint.as_str());
+        },
+
+        .UndeclaredReachability(_) => reach(ctx, issue, d),
+
+        .ReadOnlyWrite(_) => help(d, "write to mutable storage instead of the constant"),
+
+        .LocalReachability(_) => {
+            let hint =
+                std
+                    .fmt
+                    .format(
+                        "extend `&{}` to `&{} &{}` if both dependencies are intended",
+                        ctx.path(fact.target).as_str(),
+                        ctx.path(fact.target).as_str(),
+                        ctx.path(fact.place).as_str(),
+                    );
+            help(d, hint.as_str());
+        },
+
+        .StackEscape(_) => {
+            if fact.action == .connect {
+                let text =
+                    std.fmt.format("the view escapes through {}", ctx.dependency(fact.target).as_str());
+                d.try_add_note(text.as_str()).unwrap();
+            }
+
+            help(d, "return an owned value or store the data in caller-provided storage");
+        },
+
+        .SeparationUnproven(_) => {
+            let call = calls.Call.read(ctx.body, issue.id)! {
+                _ => null,
+            }
+
+            if call is site? do {
+                if site.callee is target? do {
+                    if ctx.fc.decls.source(target) is source? do {
+                        let text =
+                            std
+                                .fmt
+                                .format(
+                                    "call to `{}` requires disjoint arguments",
+                                    ctx.fc.strings.get(source.owner.name).unwrap_or(""),
+                                );
+                        label(d, ctx.declaration(source), text.as_str());
+                    }
+                }
+            }
+
+            if fact.place.overlaps(fact.target) {
+                help(d, "pass disjoint storage to the two parameters");
+            } else {
+                let hint =
+                    std.fmt.format("pass disjoint storage or declare `requires {}` on the caller", action);
+                help(d, hint.as_str());
+            }
+        },
+
+        .TraitContract(_) => {
+            if issue.declaration is target? do {
+                if ctx.fc.decls.source(target) is source? do {
+                    label(d, ctx.declaration(source), "trait method contract declared here");
+                }
+            }
+
+            help(d, "restrict this method to the trait's declared effects and return dependencies");
+        },
+
+        .MutableConflict(_) => help(d, "use task-local storage or synchronize access to the shared value"),
+        _ => {},
+    }
+}
+
+fn memory(ctx: Context, e: VerifyErr, issue: MemoryIssue) -> CompilerDiag<> {
+    let fact = issue.fact;
+    let owner = ctx.dependency(fact.place);
+    let place = owner.as_str();
+    let op = ctx.footprint(fact);
+    let action = op.as_str();
+    let (code, msg) = e match {
+        .UseAfterKill(
+            _,
+        ) => (diag_codes.E7302, std.fmt.format("use of a view after {} was invalidated", place)),
+
+        .LayoutInvalidated(
+            _,
+        ) => (diag_codes.E7303, std.fmt.format("interior view of {} used after its layout changed", place)),
+
+        .UndeclaredReachability(
+            _,
+        ) => (diag_codes.E7304, std.fmt.format("returned view reaches undeclared {}", place)),
+
+        .ReadOnlyWrite(
+            _,
+        ) => (diag_codes.E7301, std.fmt.format("cannot apply `{}` to constant storage", action)),
+
+        .LocalReachability(
+            _,
+        ) =>
+            (
+                diag_codes.E7305,
+                std.fmt.format("local view reaches {} outside its declared dependencies", place),
+            ),
+
+        .StackEscape(_) => (diag_codes.E7306, std.fmt.format("address of {} escapes its lifetime", place)),
+
+        .SeparationUnproven(
+            _,
+        ) => (diag_codes.E7307, std.fmt.format("cannot prove `{}` for {}", action, place)),
+
+        .TraitContract(
+            _,
+        ) =>
+            (
+                diag_codes.E7308,
+                std.fmt.format("implementation exceeds the trait contract with `{}`", action),
+            ),
+
+        .MutableConflict(
+            _,
+        ) =>
+            (
+                diag_codes.E7405,
+                std.fmt.format("conflicting mutable access to captured {} in an async handler", place),
+            ),
+        _ =>
+            (
+                diag_codes.E7301,
+                std.fmt.format("memory operation `{}` exceeds the declared outcomes", action),
+            ),
+    }
+
+    var d = ctx.start(code, issue.id, msg.as_str());
+    if e matches .FootprintExceeded(_) {
+        if ctx.annotation(false) is span? do {
+            label(d.ref, span, "allowed outcomes declared here");
+        } else {
+            label(d.ref, ctx.declaration(ctx.source), "this interface has no explicit outcomes");
+        }
+    }
+
+    if issue.created is id? do {
+        let text = if code == diag_codes.E7405 {
+            "concurrent handler arm starts here"
+        } else {
+            "view created here"
+        }
+
+        label(d.ref, ctx.span(id), text);
+    }
+    if issue.invalidated is id? do {
+        let text = when {
+            code == diag_codes.E7303 => "backing storage was overwritten here",
+            ctx.body.op_of(id) == RawOp.block => "backing storage went out of scope and was killed here",
+            else => "backing storage was killed here",
+        }
+
+        if issue.alias is other? do {
+            let relation =
+                std.fmt.format("killing {} may invalidate {} here", ctx.dependency(other).as_str(), place);
+            label(d.ref, ctx.span(id), relation.as_str());
+
+            let hint =
+                std
+                    .fmt
+                    .format(
+                        "declare `requires separated({}, {})` if the two inputs are disjoint",
+                        ctx.path(fact.place).as_str(),
+                        ctx.path(other).as_str(),
+                    );
+            help(d.ref, hint.as_str());
+        } else {
+            label(d.ref, ctx.span(id), text);
+        }
+    }
+
+    if ctx.local(fact.place) is l? do {
+        if ctx.binding(l) is loc? do {
+            let text = std.fmt.format("{} declared here", place);
+            label(d.ref, loc, text.as_str());
+        }
+    }
+
+    if issue.local is l? do {
+        if ctx.binding(l) is loc? do {
+            let text = if code == diag_codes.E7305 {
+                std.fmt.format("local `{}` has this reachability annotation", ctx.name(l).as_str())
+            } else {
+                std.fmt.format("implicit cleanup of local `{}` requires this effect", ctx.name(l).as_str())
+            }
+
+            label(d.ref, loc, text.as_str());
+        }
+    }
+
+    memory_advice(ctx, e, issue, action, d.ref);
+    d
 }

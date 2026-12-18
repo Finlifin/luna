@@ -151,6 +151,10 @@ impl:operands Walk<A, a> where A :- Allocator, quote a: lift *A {
                 let span = self.body.*.spans_slice()[i.dst.as(usize)].*;
                 tail.push(span.rel_start);
                 tail.push(span.rel_len);
+
+                -- Relative offsets belong to the emitting body, even
+                -- when the VM entered it from a different source file.
+                tail.push(self.body.*.owner.*.raw_u32());
             },
 
             143u8 => {

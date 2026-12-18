@@ -222,13 +222,16 @@ fn action(
             }
 
             if kind == .separated and (fact.place.private_storage() or fact.target.private_storage()) {
-                return error VerifyErr.SeparationUnproven(id) while not fact.place.disjoint(fact.target);
+                return error VerifyErr
+                    .SeparationUnproven(
+                        passes.MemoryIssue { id: id, fact: fact },
+                    ) while not fact.place.disjoint(fact.target);
                 continue;
             }
 
             return error VerifyErr
                 .StackEscape(
-                    id,
+                    passes.MemoryIssue { id: id, fact: fact },
                 ) while kind == .connect
                 and fact.place.private_storage()
                 and not fact.target.private_storage();
@@ -305,7 +308,7 @@ fn declared(body: *BodyIr<>, .pool: ?*SemanticPool<> = null) -> !VerifyErr Vec<F
 -- use the fallible decoder directly and do not publish diagnostics.
 pub fn checked_public_contract(body: *BodyIr<>) -> #emit_diag !VerifyErr Vec<u32> where quote fc: *Fcu {
     public_contract(body, .pool = fc.pool)! {
-        err => return error verify_diagnostics.diagnostic(fc, body, err)#,
+        err => return error verify_diagnostics.diagnostic(fc, body, err, null)#,
     }
 }
 

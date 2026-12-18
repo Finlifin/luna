@@ -107,7 +107,10 @@ mkdir "$dir/app"
 
 CLI 与 MCP/RPC 查询输入使用从 1 开始的行列号，列按 UTF-16 代码单元计算。JSON 结果中的 `line` 和 `character` 与 LSP 一样从 0 开始。重命名输出跨文件补丁，源文件保持原样。
 `--overlay` 从另一个文件读入替代内容，`--overlay-json` 文件与 MCP/RPC 的 `overlays` 字段均接受路径到源码字符串的 JSON 对象或 `[{"path":"a.fl","text":"…"}]` 数组。兼容 `content` 作为 `text` 的别名，两者不可同时提供。
-`explain` 对未单独收录的诊断码给出所属阶段的概述。
+`explain --list` 列出诊断目录，`--stage` 可过滤阶段。查询 `E4xxx` 等分组可读概述。
+诊断报告使用 schema v1。`span` 中的行列从 1 开始，列按 Unicode 标量计算，
+`byte_start` 和 `byte_end` 则是相对于源文件起点的半开字节区间。
+LSP 的 `range` 和跨文件 `relatedInformation` 使用从 0 开始的 UTF-16 位置。
 
 ```sh
 src=compiler-neo/driver/fixtures/wave6_query
@@ -213,6 +216,23 @@ examples=compiler-neo/driver/fixtures/wave5
 ./target/release/luna build compiler-neo/luna --sysroot library --cache-dir /tmp/luna-neo-cache -o /tmp/luna-neo
 /tmp/luna-neo --version
 ```
+
+### 诊断回归
+
+在仓库根目录用上一步构建的 Stage-1 执行。目录检查会逐项比较两端的
+`explain`，并扫描生产代码的码表引用。端到端检查会实际运行负例，
+单独列出还缺少 CLI 断言的诊断码。损坏的 IIR 等内部输入另由各包测试构造。
+
+```sh
+python3 -B compiler-neo/tests/diagnostic_catalog.py --stage1 /tmp/luna-neo --require-complete
+python3 -B compiler-neo/tests/diagnostics_e2e.py --stage1 /tmp/luna-neo --strict
+python3 -B compiler-neo/tests/ariadne_parity.py --cache target/release
+```
+
+`--strict` 要求每项具体诊断都由源码触发，且 Stage-0 对照用例返回 JSON 并匹配核心码。
+去掉该参数可单独排查 Stage-1 的消息、位置、截断、LSP 和 MCP，
+输出仍会列出 Stage-0 仅写入标准错误的早期失败以及两端差异。
+渲染脚本复用仓库的 Ariadne 输入和字节比较，只适配构建元数据和公开的标签构造接口。
 
 ## Wave 7 自举实测
 

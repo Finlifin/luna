@@ -16,7 +16,7 @@ use luna_pool.{
     TypeRef,
     data_is_term,
 }
-use pipeline.IirVerifyErr;
+use pipeline.{IirVerifyErr, VerificationSite}
 use std.collections.HashSet;
 use std.mem.Allocator;
 use std.prelude.*;
@@ -71,15 +71,13 @@ impl Types {
                 or .deferred_error_result
                 or .field_type
                 or .variant_field_type
-                or .associated_type_call) => return error IirVerifyErr.PendingComptimeType,
-            (tag
-                matches .associated_type
+                or .associated_type_call
+                or .associated_type
                 or .associated_value
-                or .val_store_handle
-                or .rigid_type
-                or .rigid_value) => return error IirVerifyErr.UnresolvedMetaOrEvidence,
+                or .val_store_handle) => return error IirVerifyErr.PendingComptimeType,
+            (tag matches .rigid_type or .rigid_value) => return error IirVerifyErr.UnsubstitutedRigid,
             tag == RawTermTag.hole => {
-                return error IirVerifyErr.UnresolvedMetaOrEvidence while data / 65536u32 != 2u32;
+                return error IirVerifyErr.UnresolvedHole while data / 65536u32 != 2u32;
 
                 let slot = data'bitvec[0..16].as(usize);
                 return error IirVerifyErr.DanglingRuntimeEnv while slot >= pool.env_len(ty.env);
@@ -88,7 +86,7 @@ impl Types {
             tag == RawTermTag.rigid_runtime => return error IirVerifyErr.DanglingRuntimeEnv,
             (tag matches .bound or .bound_large) => {
                 let (level, _, _) = pool.bound_parts(id);
-                return error IirVerifyErr.UnresolvedMetaOrEvidence while level >= binders;
+                return error IirVerifyErr.FreeBinder while level >= binders;
             },
 
             data_is_term(tag) => {
@@ -209,9 +207,19 @@ fn pool_callbacks(
 pub fn verify_iir_unit(
     unit: *IirUnit<.A = A, .allocator = alloc>,
     pool: *SemanticPool<>,
+    .site: ?*VerificationSite = null,
 ) -> !IirVerifyErr void where A :- Allocator, quote alloc: lift *A {
-    let root = unit.root.*.ok_or(IirVerifyErr.InvalidControlTarget)!;
-    return error IirVerifyErr.InvalidControlTarget while root.index() >= unit.inst_count();
+    if site is cursor? do {
+        cursor.* = VerificationSite { started: true }
+    }
+
+    let n = unit.inst_count();
+    return error IirVerifyErr.MalformedInstruction while unit.spans.len() != n
+        or (not unit.envs.is_empty() and unit.envs.len() != n)
+        or unit.patterns.spans.len() != unit.patterns.hot.len();
+    let root = unit.root.*.ok_or(IirVerifyErr.InvalidInstruction)!;
+    return error IirVerifyErr.InvalidInstruction while root.index() >= unit.inst_count();
+
     var types = Types {
         pool: pool,
         owner: unit.key.decl.*,
@@ -241,6 +249,7 @@ pub fn verify_iir_unit(
         types.check(formal)!;
 
         if param.local is slot? do {
+            return error IirVerifyErr.InvalidLocal while slot.index() >= unit.locals.len();
             return error IirVerifyErr.MalformedTypeRef while unit.locals.get(slot.index()) != formal;
         }
     }
@@ -264,7 +273,7 @@ pub fn verify_iir_unit(
     for i in 0usize..unit.instance_drops.len() {
         let task = unit.instance_drops.get(i).unwrap();
         types.check(task.subject)!;
-        return error IirVerifyErr.UnresolvedMetaOrEvidence while task.type_args.end_usize()
+        return error IirVerifyErr.InvalidTableIndex while task.type_args.end_usize()
             > unit.drop_types.len();
         for j in task.type_args.start_usize()..task.type_args.end_usize() {
             let arg = unit.drop_types.get(j).unwrap();
@@ -276,51 +285,45 @@ pub fn verify_iir_unit(
     for i in 0usize..unit.c_barriers.len() {
         let call = unit.c_barriers.get(i).unwrap();
         let op = unit.op_of(call);
-        return error IirVerifyErr.InvalidControlTarget while op != RawIirOp.call_direct
+        return error IirVerifyErr.InvalidTableIndex while op != RawIirOp.call_direct
             and op != RawIirOp.call_indirect;
     }
 
-    check_instructions(unit, types)!;
-    check_callees(unit)
+    check_instructions(unit, types, site)!;
+    mark(site, unit.span_of(root));
+    check_callees(unit, site)!;
+    scopes(unit, pool, root, site)
 }
 
 fn check_instructions(
     unit: *IirUnit<.A = A, .allocator = alloc>,
     cache: Types,
+    site: ?*VerificationSite,
 ) -> !IirVerifyErr void where A :- Allocator, quote alloc: lift *A {
     var types = cache;
     let pool = types.pool;
     for i in 0usize..unit.inst_count() {
         let id = IirInstId.new(i.as(u32)).unwrap();
+        mark(site, unit.span_of(id));
+
         let op = unit.op_of(id).unwrap();
         let ty = unit.ty_of(id).unwrap().term();
         let env = unit.env_of(id).unwrap();
         types.check(TypeRef.with_env(ty, env))!;
 
         let view = IirInstView<.unit = unit, .A = A, .allocator = alloc> { id: id }
-        if view matches .invalid {
-            return error IirVerifyErr.ErrorEffectAbiMismatch while (op
-                matches .error_wrap
-                or .error_elim
-                or .effect_computation
-                or .effect_run
-                or .effect_request
-                or .effect_handle
-                or .effect_resume);
-            return error IirVerifyErr.InvalidControlTarget;
-        }
-
         if unit.operands(id) is packet? do {
             for j in 0usize..packet.inputs.len() {
-                let child = unit.input(packet.inputs, j).ok_or(IirVerifyErr.InvalidControlTarget)!;
-                return error IirVerifyErr.InvalidControlTarget while child.index() >= i;
+                let child = unit.input(packet.inputs, j).ok_or(IirVerifyErr.InvalidInstruction)!;
+                return error IirVerifyErr.InvalidInstruction while child.index() >= i;
             }
         }
 
+        return error IirVerifyErr.MalformedInstruction while view matches .invalid;
         let tag = pool.tag_of(ty);
         view match {
             .local(slot) => {
-                return error IirVerifyErr.InvalidControlTarget while slot.index() >= unit.locals.len();
+                return error IirVerifyErr.InvalidLocal while slot.index() >= unit.locals.len();
                 return error IirVerifyErr.MalformedTypeRef while unit.locals.get(slot.index())
                     != TypeRef.with_env(ty, env);
             },
@@ -329,9 +332,25 @@ fn check_instructions(
             or .assign_local(store)
             or .assign_place(
                 store,
-            ) =>
-                return error IirVerifyErr.InvalidControlTarget while store.target.index()
-                    >= unit.locals.len(),
+            ) => return error IirVerifyErr.InvalidLocal while store.target.index() >= unit.locals.len(),
+            .bit_assign(store)
+            or .bit_update(
+                store,
+            ) => return error IirVerifyErr.InvalidLocal while store.local.index() >= unit.locals.len(),
+            .let_pattern(
+                bind,
+            ) => return error IirVerifyErr.InvalidTableIndex while unit.pattern_op(bind.pat).is_none(),
+            .intrinsic(call) => {
+                let first = call.bindings.start_usize();
+                return error IirVerifyErr.UnverifiedSafety while call.bindings.len != 4u32
+                    or unit.extra.get(first + 1usize) == u32.MAX
+                    or unit.extra.get(first + 3usize).unwrap() > 1u32;
+                let code = unit.extra.get(first + 2usize).unwrap();
+                let checked =
+                    luna_body_ir.IntrinsicOperation.from_code(code).ok_or(IirVerifyErr.UnverifiedSafety)!;
+                return error IirVerifyErr.UnverifiedSafety while checked.arity() != call.arguments.len();
+            },
+
             .call_direct(_) or .call_indirect(_) => {
                 let site = view match {
                     .call_direct(call) => unit.direct_call(call),
@@ -339,7 +358,7 @@ fn check_instructions(
                     _ => null,
                 }
 
-                let details = site.ok_or(IirVerifyErr.InvalidControlTarget)!;
+                let details = site.ok_or(IirVerifyErr.InvalidTableIndex)!;
                 check_invocation(unit, details, types.ref)!;
             },
 
@@ -347,14 +366,14 @@ fn check_instructions(
             .if_op(
                 branch,
             ) =>
-                return error IirVerifyErr.InvalidControlTarget while unit
+                return error IirVerifyErr.MalformedInstruction while unit
                     .ty_of(branch.condition)
                     .unwrap()
                     .term()
                     != TermId.ty_bool,
             .match_op(
                 dispatch,
-            ) => return error IirVerifyErr.InvalidControlTarget while not unit.valid_switch(dispatch),
+            ) => return error IirVerifyErr.InvalidTableIndex while not unit.valid_switch(dispatch),
             .break_op(leave) => check_label(unit, leave.label, id)!,
             .continue_op(label) => check_label(unit, label, id)!,
             .lit_term(value) => types.term(TypeRef.with_env(value, env), 0usize, 0u32)!,
@@ -364,14 +383,13 @@ fn check_instructions(
             .effect_run(handler) => check_computation(unit, handler, ty, env, pool)!,
             .effect_handle(handler) => check_handler(unit, handler, types.ref)!,
             .drop_call(site) or .drop_trait_object(site) => {
-                return error IirVerifyErr.InvalidControlTarget while site.local.index()
-                    >= unit.locals.len();
+                return error IirVerifyErr.InvalidLocal while site.local.index() >= unit.locals.len();
                 return error IirVerifyErr.DanglingRuntimeEnv while site.deliveries.end_usize()
                     > unit.deliveries.len();
             },
 
             .drop_call_ptr(temp) => {
-                return error IirVerifyErr.InvalidControlTarget while temp.value.index() >= id.index();
+                return error IirVerifyErr.InvalidInstruction while temp.value.index() >= id.index();
                 return error IirVerifyErr.DanglingRuntimeEnv while temp.deliveries.end_usize()
                     > unit.deliveries.len();
             },
@@ -425,14 +443,14 @@ where
         > unit.deliveries.len();
     for j in details.bindings.start_usize()..details.bindings.end_usize() {
         let local = unit.extra.get(j).unwrap();
-        return error IirVerifyErr.InvalidControlTarget while local != u32.MAX
+        return error IirVerifyErr.InvalidLocal while local != u32.MAX
             and local.as(usize) >= unit.locals.len();
     }
 
     var seen = HashSet<u32>.new();
     for i in 0usize..details.arguments.len() {
-        let entry = unit.argument(details, i).ok_or(IirVerifyErr.InvalidControlTarget)!;
-        return error IirVerifyErr.InvalidControlTarget while seen.contains(entry.parameter);
+        let entry = unit.argument(details, i).ok_or(IirVerifyErr.InvalidTableIndex)!;
+        return error IirVerifyErr.MalformedInstruction while seen.contains(entry.parameter);
 
         let _ = seen.insert(entry.parameter);
     }
@@ -449,21 +467,20 @@ where
     requires separated(unit, types),
 {
     let words = closure.parameters;
-    return error IirVerifyErr.InvalidControlTarget while words.len < 2u32;
+    return error IirVerifyErr.InvalidTableIndex while words.len < 2u32;
     let base = words.start_usize();
     let n = unit.extra.get(base).unwrap().as(usize);
     let count = base + 1usize + n;
-    return error IirVerifyErr.InvalidControlTarget while count >= words.end_usize();
+    return error IirVerifyErr.InvalidTableIndex while count >= words.end_usize();
     for j in base + 1usize..count {
-        return error IirVerifyErr.InvalidControlTarget while unit.extra.get(j).unwrap().as(usize)
+        return error IirVerifyErr.InvalidLocal while unit.extra.get(j).unwrap().as(usize)
             >= unit.locals.len();
     }
     let total = unit.extra.get(count).unwrap().as(usize);
-    return error IirVerifyErr.InvalidControlTarget while count + 1usize + total * 4usize
-        != words.end_usize();
+    return error IirVerifyErr.InvalidTableIndex while count + 1usize + total * 4usize != words.end_usize();
     for j in 0usize..total {
-        let cap = unit.capture_slot(closure, j).ok_or(IirVerifyErr.InvalidControlTarget)!;
-        return error IirVerifyErr.InvalidControlTarget while cap.local.index() >= unit.locals.len();
+        let cap = unit.capture_slot(closure, j).ok_or(IirVerifyErr.InvalidTableIndex)!;
+        return error IirVerifyErr.InvalidLocal while cap.local.index() >= unit.locals.len();
         types.check(cap.ty)!;
         if cap.initial is init? do {
             return error IirVerifyErr.MalformedTypeRef while unit.ty_of(init).unwrap().term() != cap.ty.core
@@ -532,6 +549,8 @@ fn check_request(
     tag: RawTermTag,
 ) -> !IirVerifyErr void where A :- Allocator, quote alloc: lift *A {
     let pool = types.pool.*;
+    return error IirVerifyErr.UnverifiedEffect while (req.abi matches .capturing or .async_request)
+        and not unit.non_direct_effect_verified.*;
     types.check(req.signature)!;
     let signature = req.signature.core;
     return error IirVerifyErr.ErrorEffectAbiMismatch while tag == RawTermTag.effect_qualified
@@ -578,14 +597,16 @@ where
     return error IirVerifyErr.ErrorEffectAbiMismatch while n == 0usize
         and 2usize + outer * 2usize != handler.slots.len_usize();
     for k in 0usize..n {
-        let slot = unit.handler_slot(handler, k).ok_or(IirVerifyErr.ErrorEffectAbiMismatch)!;
+        let slot = unit.handler_slot(handler, k).ok_or(IirVerifyErr.InvalidTableIndex)!;
+        return error IirVerifyErr.UnverifiedEffect while (slot.abi matches .capturing or .async_request)
+            and not unit.non_direct_effect_verified.*;
         types.check(slot.signature)!;
         return error IirVerifyErr.ErrorEffectAbiMismatch while pool.tag_of(slot.signature.core)
             != RawTermTag.function;
         for j in 0usize..slot.arms.len_usize() / 3usize {
-            let arm = unit.handler_arm(handler, slot, j).ok_or(IirVerifyErr.InvalidControlTarget)!;
+            let arm = unit.handler_arm(handler, slot, j).ok_or(IirVerifyErr.InvalidTableIndex)!;
             if arm.guard is cond? do {
-                return error IirVerifyErr.InvalidControlTarget while unit.ty_of(cond).unwrap().term()
+                return error IirVerifyErr.MalformedInstruction while unit.ty_of(cond).unwrap().term()
                     != TermId.ty_bool;
             }
         }
@@ -603,23 +624,25 @@ fn check_cleanup(
         let on_unwind = action match {
             .drop_call(d) or .drop_trait_object(d) => d.unwind,
             .drop_call_ptr(d) => d.unwind,
-            _ => return error IirVerifyErr.InvalidControlTarget,
+            _ => return error IirVerifyErr.InvalidTableIndex,
         }
         continue while not on_unwind;
-        return error IirVerifyErr.InvalidControlTarget while unit.input(scope.unwind, live) != drop;
+        return error IirVerifyErr.InvalidTableIndex while unit.input(scope.unwind, live) != drop;
         live += 1usize;
     }
-    return error IirVerifyErr.InvalidControlTarget while live != scope.unwind.len();
+    return error IirVerifyErr.InvalidTableIndex while live != scope.unwind.len();
 }
 
 fn check_callees(
     unit: *IirUnit<.A = A, .allocator = alloc>,
+    site: ?*VerificationSite,
 ) -> !IirVerifyErr void where A :- Allocator, quote alloc: lift *A {
-    return error IirVerifyErr.InvalidControlTarget while unit.callee_sites.len() != unit.callees.len();
+    return error IirVerifyErr.InvalidTableIndex while unit.callee_sites.len() != unit.callees.len();
     var seen = HashSet<IirInstId>.new();
     for i in 0usize..unit.callees.len() {
         let id = unit.callee_sites.get(i).unwrap();
-        return error IirVerifyErr.InvalidControlTarget while id.index() >= unit.inst_count()
+        mark(site, unit.span_of(id));
+        return error IirVerifyErr.InvalidTableIndex while id.index() >= unit.inst_count()
             or seen.contains(id);
         let _ = seen.insert(id);
         let view = IirInstView<.unit = unit, .A = A, .allocator = alloc> { id: id }
@@ -630,7 +653,226 @@ fn check_callees(
             .drop_call_ptr(d) => d.witness,
             _ => null,
         }
-        return error IirVerifyErr.InvalidControlTarget while target != unit.callees[i].decl.*;
+        return error IirVerifyErr.InvalidTableIndex while target != unit.callees[i].decl.*;
+    }
+}
+
+fn mark(site: ?*VerificationSite, span: ?ItemRelSpan) {
+    if site is cursor? do {
+        cursor.span.* = span.unwrap_or(ItemRelSpan.SYNTHETIC);
+    }
+}
+
+-- Each lexical scope points to an immutable list of operations. Branches
+-- share list tails. An instruction with several parents may rely only on
+-- the operations allowed by every parent.
+struct Grant {
+    operation: DeclId,
+    parent: ?usize,
+}
+
+derive Clone, Copy for Grant;
+
+struct Permissions {
+    grants: Vec<Grant> = Vec<Grant>.new(),
+}
+
+impl Permissions {
+    fn allows(*self, head: ?usize, operation: DeclId) -> bool {
+        var current = head;
+        while current is id? do {
+            let grant = self.grants.get(id).unwrap();
+            return true while grant.operation == operation;
+            current = grant.parent;
+        }
+        false
+    }
+
+    fn add(*self, head: ?usize, operation: DeclId) -> usize {
+        let index = self.grants.len();
+        self.grants.push(Grant { operation: operation, parent: head });
+        index
+    }
+
+    fn intersect(*self, a: ?usize, b: ?usize) -> ?usize {
+        return a while a == b;
+        return null while a.is_none() or b.is_none();
+        var current = a;
+        var shared: ?usize = null;
+        while current is id? do {
+            let grant = self.grants.get(id).unwrap();
+            if self.allows(b, grant.operation) {
+                shared = self.add(shared, grant.operation);
+            }
+            current = grant.parent;
+        }
+        shared
+    }
+
+    fn declared(*self, pool: *SemanticPool<>, row: TermId) -> ?usize {
+        var allowed: ?usize = null;
+        for i in 1usize..pool.extra_slice(row).len_usize() {
+            let raw? = pool.extra_word(row, i) else { continue; }
+            let term? = TermId.from_raw(raw) else { continue; }
+            continue while not pool.contains(term);
+            let tag = pool.tag_of(term);
+            if tag == RawTermTag.nominal_nullary {
+                if DeclId.new(pool.data_of(term)) is operation? do {
+                    allowed = self.add(allowed, operation);
+                }
+            } else if tag == RawTermTag.nominal {
+                let id? = pool.extra_word(term, 0usize) else { continue; }
+                if DeclId.new(id) is operation? do {
+                    allowed = self.add(allowed, operation);
+                }
+            }
+        }
+        allowed
+    }
+
+    fn closure_row(*self, pool: *SemanticPool<>, ty: TermId) -> !IirVerifyErr ?usize {
+        var allowed: ?usize = null;
+        var current = ty;
+        for _ in 0usize..256usize {
+            let tag = pool.tag_of(current);
+
+            if tag == RawTermTag.effect_qualified {
+                var at = 2usize;
+                let end = pool.extra_slice(current).len_usize();
+
+                while at < end {
+                    let op = pool.extra_word(current, at).ok_or(IirVerifyErr.InvalidTableIndex)!;
+                    let count =
+                        pool
+                            .extra_word(current, at + 1usize)
+                            .ok_or(IirVerifyErr.InvalidTableIndex)!
+                            .as(usize);
+                    allowed = self.add(allowed, DeclId.new(op).ok_or(IirVerifyErr.InvalidTableIndex)!);
+                    at += 2usize + count;
+                }
+
+                return error IirVerifyErr.InvalidTableIndex while at != end;
+            } else if (tag matches .pure_function or .unsafe_function) {
+                current = TermId.from_raw(pool.data_of(current)).ok_or(IirVerifyErr.MalformedTypeRef)!;
+                continue;
+            } else if tag == RawTermTag.contextual_closure {
+                current = pool_formal(pool, current, 1usize)!;
+                continue;
+            } else if
+                tag != RawTermTag.function
+                    and tag != RawTermTag.closure_qualified
+                    and tag != RawTermTag.error_qualified
+                    and tag != RawTermTag.refinement
+            {
+                return allowed;
+            }
+
+            current = pool_formal(pool, current, 0usize)!;
+        }
+        error IirVerifyErr.MalformedTypeRef
+    }
+}
+
+-- IIR is in postorder. Visit parents first and intersect the permissions
+-- on all paths to a shared child. Closure bodies start a new boundary.
+struct Scope {
+    unsafe_allowed: bool,
+    resume_allowed: bool,
+    effects: ?usize,
+}
+
+derive Clone, Copy for Scope;
+
+fn scopes(
+    unit: *IirUnit<.A = A, .allocator = alloc>,
+    pool: *SemanticPool<>,
+    root: IirInstId,
+    site: ?*VerificationSite,
+) -> !IirVerifyErr void where A :- Allocator, quote alloc: lift *A {
+    var incoming = Vec<?Scope>.new();
+    for _ in 0usize..root.index() {
+        incoming.push(null);
+    }
+
+    var permissions = Permissions {}
+    let allowed = permissions.declared(pool, unit.effect_row.*.term());
+    incoming
+        .push(Scope { unsafe_allowed: unit.unsafe_function.*, resume_allowed: false, effects: allowed });
+    var i = incoming.len();
+
+    while i > 0usize {
+        i -= 1usize;
+        let active? = incoming[i].* else { continue; }
+        let id = IirInstId.new(i.as(u32)).unwrap();
+        let op = unit.op_of(id).unwrap();
+        mark(site, unit.span_of(id));
+
+        if op == RawIirOp.intrinsic_op and not active.unsafe_allowed {
+            let packet = unit.operands(id).unwrap();
+            let first = packet.aux.start_usize();
+            let code = unit.extra.get(first + 2usize);
+            let variant = unit.extra.get(first + 1usize).unwrap();
+            return error IirVerifyErr.UnverifiedSafety while not luna_verify
+                .safe_intrinsic_binding(code, variant, packet.inputs.len());
+        }
+
+        return error IirVerifyErr.UnverifiedEffect while op == RawIirOp.effect_resume
+            and not active.resume_allowed;
+        if op == RawIirOp.effect_request {
+            let view = IirInstView<.unit = unit, .A = A, .allocator = alloc> { id: id }
+            let .effect_request(req) = view else { return error IirVerifyErr.MalformedInstruction; }
+            return error IirVerifyErr.UnverifiedEffect while not permissions
+                .allows(active.effects, req.operation);
+        }
+
+        let packet? = unit.operands(id) else { continue; }
+        for j in 0usize..packet.inputs.len() {
+            let child = unit.input(packet.inputs, j).unwrap();
+            var next = active;
+
+            if op == RawIirOp.unsafe_scope {
+                next.unsafe_allowed = true;
+            }
+
+            if op == RawIirOp.closure and j == 0usize {
+                let row = permissions.closure_row(pool, unit.ty_of(id).unwrap().term())!;
+                next = Scope { unsafe_allowed: false, resume_allowed: false, effects: row }
+            }
+
+            if op == RawIirOp.effect_handle {
+                let view = IirInstView<.unit = unit, .A = A, .allocator = alloc> { id: id }
+                let .effect_handle(h) = view else { return error IirVerifyErr.MalformedInstruction; }
+
+                if j != 0usize {
+                    next.resume_allowed = false;
+                }
+
+                for k in 0usize..unit.extra.get(h.slots.start_usize()).unwrap().as(usize) {
+                    let slot = unit.handler_slot(h, k).unwrap();
+
+                    -- An arm's requests are discharged by the outer row.
+                    if j == 0usize {
+                        next.effects = permissions.add(next.effects, slot.operation);
+                        continue;
+                    }
+
+                    continue while slot.abi == .direct_passing;
+                    for a in 0usize..slot.arms.len_usize() / 3usize {
+                        if unit.extra.get(slot.arms.start_usize() + 3usize * a + 2usize) == j.as(u32) {
+                            next.resume_allowed = true;
+                        }
+                    }
+                }
+            }
+
+            if incoming[child.index()].* is other? do {
+                next.unsafe_allowed = next.unsafe_allowed and other.unsafe_allowed;
+                next.resume_allowed = next.resume_allowed and other.resume_allowed;
+                next.effects = permissions.intersect(next.effects, other.effects);
+            }
+
+            incoming.set(child.index(), next);
+        }
     }
 }
 
@@ -646,7 +888,7 @@ fn check_label(
         let id = IirInstId.new(i.as(u32)).unwrap();
         let fields? = unit.operands(id) else { continue; }
         for j in 0usize..fields.inputs.len() {
-            let child = unit.input(fields.inputs, j).ok_or(IirVerifyErr.InvalidControlTarget)!;
+            let child = unit.input(fields.inputs, j).ok_or(IirVerifyErr.InvalidTableIndex)!;
             continue while not parents.contains(child);
             let view = IirInstView<.unit = unit, .A = A, .allocator = alloc> { id: id }
             if view is .loop_op(loop_info) do {

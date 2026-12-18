@@ -157,6 +157,20 @@ test recursive_call_respects_depth {
     var budget = VmBudget.default_budget();
     let args = [pool.alloc_term(luna_pool.RawTermTag.val_int, 6u32)];
     let input = args.as_slice();
+    var depth_limit = VmBudget.default_budget();
+    let deep = [pool.alloc_term(luna_pool.RawTermTag.val_int, depth_limit.max_call_depth + 1u32)];
+    std
+        .panic
+        .assert(
+            run_tier0(pool.ref, body.ref, deep.as_slice(), depth_limit.ref)
+                matches error ComptimeErr.CallDepthExceeded,
+        );
+    std
+        .panic
+        .assert(
+            run_bytecode(pool.ref, code.ref, deep.as_slice(), depth_limit.ref)
+                matches error ComptimeErr.CallDepthExceeded,
+        );
     for j in 0usize..2usize {
         let a = run_tier0(pool.ref, body.ref, input, budget.ref);
         let c = run_bytecode(pool.ref, code.ref, input, budget.ref);
@@ -363,7 +377,9 @@ test host_resume_preserves_effect_order_and_self_mutation {
             resume response;
         },
         comptime_side_effect(op) => {
-            let .emit_compile_warn { span: _, msg } = op else { std.panic.panic("missing side effect"); }
+            let .emit_compile_warn { owner: _, span: _, msg } = op else {
+                std.panic.panic("missing side effect");
+            }
             seq = seq * 100u32 + msg.raw_u32();
             val.ComptimeVal.UNIT
         },

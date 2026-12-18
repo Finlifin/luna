@@ -34,6 +34,8 @@ struct Analysis {
     oracle: *Oracle,
     output: MemoryEffects,
     root: ExprId,
+    local_arms: Vec<?ExprId> = Vec<?ExprId>.new(),
+    async_arm: ?ExprId = null,
     captures: ExtraSlice = ExtraSlice.EMPTY,
 }
 
@@ -114,7 +116,13 @@ fn returned(
 ) -> !VerifyErr void {
     let origins = graph.origins(.register(value), at)!;
     for i in 0usize..origins.len() {
-        resources.record(Fact { action: .returned, place: origins.get(i).unwrap() }, at)!;
+        let p = origins.get(i).unwrap();
+        resources
+            .record(
+                Fact { action: .returned, place: p },
+                at,
+                .created = graph.origin(.register(value), p),
+            )!;
     }
 }
 
@@ -189,8 +197,12 @@ impl Analysis {
             let p = targets.get(i).unwrap();
             let action = if write { Action.write } else { Action.read }
             let direct = not write and p.root == .param and direct_receiver(body, pointer);
-            self.output.resources.record(Fact { action: action, place: p }, id, .receiver_read = direct)!;
 
+            if write {
+                self.check_mutation(id, p)!;
+            }
+
+            self.output.resources.record(Fact { action: action, place: p }, id, .receiver_read = direct)!;
             if read_view {
                 if p.root == .stack {
                     let local = LocalIdx.new(p.ordinal).ok_or(VerifyErr.CfgMalformed)!;
@@ -201,13 +213,20 @@ impl Analysis {
             }
 
             continue while not write;
-            graph.invalidate(p, .layout_only = true);
+            graph.invalidate(p, id, .layout_only = true);
             let val? = source else { continue; }
             let origins = graph.origins(.register(val), id)!;
 
             for j in 0usize..origins.len() {
                 let origin = origins.get(j).unwrap();
-                self.output.resources.record(Fact { action: .connect, place: origin, target: p }, id)!;
+                self
+                    .output
+                    .resources
+                    .record(
+                        Fact { action: .connect, place: origin, target: p },
+                        id,
+                        .created = graph.origin(.register(val), origin),
+                    )!;
             }
 
             if p.root == .stack {
@@ -238,6 +257,10 @@ impl Analysis {
     fn step(*self, graph: *DependencyGraph, id: ExprId, cfg: *Cfg) -> !VerifyErr void {
         let body = self.body.*;
         let reg = Slot.register(id);
+        if not self.local_arms.is_empty() {
+            self.async_arm.* = async_boundary(body, cfg, id)!;
+        }
+
         if body.op_of(id) != RawOp.loop_op {
             graph.reset(reg);
         }
@@ -270,7 +293,14 @@ impl Analysis {
 
             .closure(c) => self.closure(graph, id, c.captures)!,
             .local_write(.bind { local, value }) or .local_write(.assign { local, value }) => {
-                graph.invalidate(Place { root: .stack, ordinal: local.raw_u32() }, .layout_only = true);
+                let address = Place { root: .stack, ordinal: local.raw_u32() }
+
+                if body.op_of(id) != RawOp.let_op {
+                    self.check_mutation(id, address)!;
+                }
+
+                self.check_local(graph, id, local, value)!;
+                graph.invalidate(address, id, .layout_only = true);
                 graph.reset(.local(local));
                 graph.transfer(.register(value), .local(local), id)!;
             },
@@ -300,7 +330,8 @@ impl Analysis {
 
                     _ => {},
                 }
-                graph.invalidate(storage, .layout_only = true);
+                self.check_mutation(id, storage)!;
+                graph.invalidate(storage, id, .layout_only = true);
                 graph.transfer(.register(value), .local(local), id)!;
             },
 
@@ -311,7 +342,7 @@ impl Analysis {
             },
 
             .memory(.unary { op, value })
-                if op == RawOp.address_of => self.address(graph, value, id, 0u32)!,
+                if op == RawOp.address_of => self.address(graph, value, id, reg, 0u32)!,
             .memory(.unary { op: _, value }) => self.pointers(graph, id, value, null, false)!,
             .memory(
                 .field { op: _, pointer, index },
@@ -442,6 +473,16 @@ impl Analysis {
         self.bind_source(graph, cfg, id)!;
         if self.root.* == id {
             returned(self.output.resources, graph, id, id)!;
+        } else if v is .control_flow(.block { statements, ... }) do {
+            for i in 0usize..statements.len_usize() {
+                let statement = extra_expr(body, statements, i)!;
+                let item = BodyExprView<.body = body> { id: statement }
+
+                if item is .local_write(.bind { local, ... }) do {
+                    graph.invalidate(Place { root: .stack, ordinal: local.raw_u32() }, id);
+                    graph.reset(.local(local));
+                }
+            }
         }
     }
 }
@@ -520,7 +561,8 @@ impl Analysis {
         -- A recursive return may still lack its draft origins. Once the
         -- component stabilizes every separation claim must be justified.
         if f.action == .separated and (from.is_empty() or to.is_empty()) and self.oracle.*.final_round.* {
-            return error VerifyErr.SeparationUnproven(id);
+            return error VerifyErr
+                .SeparationUnproven(passes.MemoryIssue { id: id, fact: f, declaration: site.callee });
         }
 
         for i in 0usize..from.len() {
@@ -546,6 +588,11 @@ impl Analysis {
                             site.argument(self.body.*, f.place.ordinal.as(usize))!,
                         );
                 let relocated = Fact { action: f.action, place: p, target: t }
+
+                if relocated.action matches .write or .move or .kill {
+                    self.check_mutation(id, p)!;
+                }
+
                 self.output.resources.record(relocated, id, .receiver_read = direct)!;
                 if relocated.action matches .write or .move or .kill or .connect {
                     pending.push(relocated);
@@ -614,7 +661,7 @@ impl Analysis {
             for i in 0usize..pending.len() {
                 let f = pending.get(i).unwrap();
                 continue while pass == 1usize != (f.action matches .kill or .move);
-                graph.apply(f)!;
+                graph.apply(f, id, self.output.resources)!;
             }
         }
     }
@@ -665,7 +712,7 @@ fn initial(ctx: *Analysis, region: Region) -> !VerifyErr DependencyGraph {
         -- runtime carriers are distinct environment slots and retain roots.
         continue while slot.is_comptime;
         continue while not slot.is_param and not slot.is_env_param;
-        continue while not slot.is_env_param and not carries_view(fc, slot.ty, 0u32);
+        continue while not carries_view(fc, slot.ty, 0u32);
 
         let l = LocalIdx.new(i.as(u32)).unwrap();
         start.depend(.local(l), Place.local(body, l)!);
@@ -826,12 +873,8 @@ fn analyze(
 ) -> !VerifyErr MemoryEffects {
     let bounds = declared(body, .pool = fc.pool)!;
     let id = body.owner.*;
-    let source = fc.decls.source(id);
-    var trait_method = false;
-
-    if source is s? do {
-        trait_method = s.owner.lexical_parent.is_some();
-    }
+    let requirement = conformance.requirement(fc, id)!;
+    sig.missing.clear();
 
     var resources = ResourceGraph {
         obligations: bounds,
@@ -839,7 +882,8 @@ fn analyze(
         interface: boundary(fc, id),
         explicit_return: not sig.returns.is_empty(),
         pure_call: sig.pure_call.*,
-        trait_method: trait_method,
+        requirement: requirement,
+        collect_returns: true,
     }
 
     -- Inferred private footprints still carry their preconditions.
@@ -849,6 +893,7 @@ fn analyze(
 
         if f.action == .separated {
             resources.facts.push(f);
+            resources.sites.push(cfg.entry.*);
         }
     }
 
@@ -864,9 +909,24 @@ fn analyze(
 
     var ctx = Analysis { fc: fc, body: body, oracle: oracle, output: output, root: cfg.entry.* }
     let count = body.expr_count();
+    if body.flags.*.has_async_effect or body.ops_slice().contains(RawOp.effect_handle.ref) {
+        for _ in 0usize..body.locals_slice().len() {
+            ctx.local_arms.push(null);
+        }
+
+        for i in 0usize..count {
+            let id = ExprId.new(i.as(u32)).unwrap();
+            continue while body.op_of(id) != RawOp.let_op;
+
+            let item = BodyExprView<.body = body> { id: id }
+            if item is .local_write(.bind { local, ... }) do {
+                ctx.local_arms.set(local.index(), async_boundary(body, cfg, id)!);
+            }
+        }
+    }
+
     var table = FlowTable.new(cfg, count, sites)!;
     var work = Worklist<>.new(count);
-
     for _ in 0usize..count {
         ctx.output.callsite_behaviors.push(0u32);
     }
@@ -881,6 +941,11 @@ fn analyze(
 
     ctx.output.resources = resources;
     run_region(ctx.ref, cfg, sites, paths, cfg.regions[0usize].*, table.ref, work.ref)!;
+    if ctx.output.resources.missing_return is issue? do {
+        sig.missing.extend_from_slice(ctx.output.resources.missing.as_slice());
+
+        return error VerifyErr.UndeclaredReachability(issue);
+    }
     conformance.check_method(fc, id, body.root.*.ok_or(VerifyErr.CfgMalformed)!, ctx.ref.output.resources)!;
     ctx.output
 }
@@ -900,4 +965,75 @@ impl MemoryEffects {
     pub fn memory_kind(*self) -> u8 = self.resources.kind();
 
     pub fn fact_count(*self) -> usize = self.resources.facts.len();
+}
+
+-- Only a handler's asynchronous arms run concurrently. The protected
+-- computation and synchronous arms retain their normal access rules.
+fn async_boundary(body: *BodyIr<>, cfg: *Cfg, id: ExprId) -> !VerifyErr ?ExprId {
+    var child = id;
+    let words = body.extra_slice();
+    while cfg.parent(child) is parent? do {
+        let v = BodyExprView<.body = body> { id: parent }
+        if v is .effect_op(.handle { handlers, ... }) do {
+            var at = handlers.start_usize();
+            while at < handlers.end_usize() {
+                let abi = words.get(at + 2usize).ok_or(VerifyErr.CfgMalformed)!;
+                let count = words.get(at + 6usize).ok_or(VerifyErr.CfgMalformed)!.as(usize);
+                at += 7usize;
+                return error VerifyErr.CfgMalformed while at + 3usize * count > handlers.end_usize();
+                if abi == 3u32 {
+                    for i in 0usize..count {
+                        return child while words[at + i * 3usize + 2usize].* == child.raw_u32();
+                    }
+                }
+                at += count * 3usize;
+            }
+        }
+        child = parent;
+    }
+    null
+}
+
+impl Analysis {
+    fn check_mutation(*self, id: ExprId, p: Place) -> !VerifyErr void {
+        let arm? = self.async_arm.* else { return; }
+        return while not (p.root matches .stack or .param or .env_param);
+        if p.root == .stack {
+            let enclosing = self.local_arms.get(p.ordinal.as(usize)).ok_or(VerifyErr.CfgMalformed)!;
+            return while enclosing == arm;
+        }
+        let fact = Fact { action: .write, place: p }
+        error VerifyErr.MutableConflict(passes.MemoryIssue { id: id, fact: fact, created: arm })
+    }
+
+    fn check_local(
+        *self,
+        graph: *DependencyGraph,
+        id: ExprId,
+        local: LocalIdx,
+        value: ExprId,
+    ) -> !VerifyErr void {
+        let pool = self.fc.*.pool;
+        let ty = self.body.*.locals_slice()[local.index()].ty.core.*;
+        return while pool.tag_of(ty) != RawTermTag.refinement;
+        var bound = Signature.empty();
+        bound.read_result(pool, ty)!;
+        return while bound.returns.is_empty();
+        let origins = graph.origins(.register(value), id)!;
+        for i in 0usize..origins.len() {
+            let p = origins.get(i).unwrap();
+            continue while not (p.root matches .param or .env_param or .stack or .temporary);
+            var covered = false;
+            for j in 0usize..bound.returns.len() {
+                covered = covered or bound.returns.get(j).unwrap().covers(p);
+            }
+            if not covered {
+                let fact = Fact { action: .connect, place: p, target: bound.returns.get(0usize).unwrap() }
+                return error VerifyErr
+                    .LocalReachability(
+                        passes.MemoryIssue { id: id, fact: fact, created: value, local: local },
+                    );
+            }
+        }
+    }
 }

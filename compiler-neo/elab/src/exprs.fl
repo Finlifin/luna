@@ -42,7 +42,15 @@ struct Expressions where quote fc: *Fcu, OwnerPhase: Type {
     quote_captures: Vec<LocalIdx> = Vec<LocalIdx>.new(),
     loops: Vec<control.LoopScope> = Vec<control.LoopScope>.new(),
     loop_floor: usize = 0usize,
-    unreachable: Vec<luna_base.DiagSpan>,
+    issues: Vec<CompilerDiag<>> = Vec<CompilerDiag<>>.new(),
+    unavailable: Vec<control.FailedBinding> = Vec<control.FailedBinding>.new(),
+    failed_reads: usize = 0usize,
+    facts: Vec<diagnostics.Refinement> = Vec<diagnostics.Refinement>.new(),
+    result_context: bool = false,
+    unreachable: Vec<CompilerDiag<>> = Vec<CompilerDiag<>>.new(),
+
+    impl use @diagnostics.reporting;
+
     frames: Vec<Frame>,
     alternatives: ?patterns.Alternatives = null,
     scope_start: usize = 0usize,
@@ -54,6 +62,7 @@ struct Expressions where quote fc: *Fcu, OwnerPhase: Type {
     spec_call: ?spec_views.Invocation = null,
     spec_depth: u32 = 0u32,
     in_ensures: bool = false,
+    place_site: ?HirNodeId = null,
     unsafe_scope: ?usize = null,
     template_exit: ?LocalIdx = null,
 
@@ -298,10 +307,32 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         self.site.* = id;
         self.unit.*.budgets.spend(1u64)!;
         return error ElabErr.BudgetExhausted while self.depth.* >= 256usize;
+
+        if not self.unavailable.is_empty() and self.depends_on_failure(id) {
+            self.failed_reads.* += 1usize;
+            return error ElabErr.InvalidExpression;
+        }
+
+        let prior_reads = self.failed_reads.*;
         self.depth.* += 1usize;
+        let first = self.issues.len();
+        let file = self.input.*;
         let result = self.synth(id, want);
         self.depth.* -= 1usize;
-        let value = result!;
+
+        let value = result! {
+            err => {
+                if self.issues.len() == first and self.failed_reads.* == prior_reads {
+                    self.site.* = id;
+                    self.input.* = file;
+                    self.failure(err);
+                }
+
+                return error err;
+            },
+        }
+
+        self.issues.truncate(first);
         self.site.* = id;
 
         -- A binding takes the value yielded by its initializer. Preserve
@@ -318,7 +349,19 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             value
         }
         let required? = want else { return value; }
-        self.coerce(self.node(id), value, required)
+        self.coerce(self.node(id), value, required)! {
+            err => {
+                if self.issues.len() == first and self.failed_reads.* == prior_reads {
+                    if err == ElabErr.TypeMismatch {
+                        self.mismatch(required, self.value_type(value));
+                    } else {
+                        self.failure(err);
+                    }
+                }
+
+                return error err;
+            },
+        }
     }
 
     fn check_owner(*self, owner: HirOwnerRecord, id: HirNodeId, result: ?TypeRef) -> !ElabErr ExprId {
@@ -326,7 +369,27 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         infra_contracts.lower(self, owner)!;
         self.unit.*.contract_end.* = self.unit.*.body.body.expr_count();
         self.checking_contract.* = false;
-        self.body_result(id, result)
+        let body = self.body_result(id, result)!;
+        if self.phase() == .runtime_phase and not owner.modifiers.is_spec {
+            let value = self.value_type(body);
+            let core = self.operand_type(value).unwrap_or(value).core;
+            let tag = fc.pool.tag_of(core);
+            if
+                core == TermId.ty_type
+                    or core == TermId.ty_integer
+                    or core == TermId.ty_float
+                    or (tag matches .contextual_code or .code_pattern or .comptime_function)
+            {
+                return error self
+                    .reject(
+                        .InvalidType,
+                        luna_base.diag_codes.E2268,
+                        "a comptime-only value cannot escape into the runtime return value",
+                        .hint = "evaluate the expression at comptime and return a runtime value",
+                    );
+            }
+        }
+        body
     }
 
     fn synth(*self, id: HirNodeId, want: ?TypeRef) -> !ElabErr ExprId {
@@ -427,23 +490,10 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     }
 }
 
-fn failure(err: ElabErr) -> Tuple<u16, str> {
-    err match {
-        .UnknownName => (4101u16, "unknown value or type name"),
-        .TypeMismatch => (5101u16, "expression does not have the required type"),
-        .InvalidCall => (5102u16, "arguments do not match the callable signature"),
-        .InvalidPattern => (5103u16, "pattern does not match the scrutinee type"),
-        .NotExhaustive => (5104u16, "non-exhaustive match"),
-        .InvalidControlFlow => (5105u16, "invalid control flow target"),
-        .BudgetExhausted => (5106u16, "expression elaboration budget exhausted"),
-        .Unsupported => (5107u16, "unsupported expression in this elaboration context"),
-        .Ambiguous => (5108u16, "ambiguous implementation"),
-        .InvalidDeclaration => (5100u16, "invalid declaration in expression"),
-        .InvalidExpression => (5100u16, "invalid expression in this context"),
-        .InvalidType => (5100u16, "invalid type in expression"),
-        .ComptimeFailed => (5100u16, "comptime evaluation failed"),
-        .FreezeFailed => (5100u16, "expression could not be frozen"),
-        .UnresolvedMandatoryObligation => (5100u16, "required expression obligation remains unresolved"),
+fn drain(issues: *Vec<CompilerDiag<>>) -> #emit_diag void {
+    issues.reverse();
+    while issues.pop() is d? do {
+        emit_diag(d)#;
     }
 }
 
@@ -514,13 +564,14 @@ fn initializer_member(
     return null while not (kind matches .ty_self or .resolved_def or .path or .nf_call);
 
     var unit = UnitElab<>.new(owner);
-    var state = Expressions<fc, OwnerPhase> {
+    var state = Expressions<
+        fc,
+        OwnerPhase> {
         pt: pt,
         input: input,
         unit: unit.ref,
         returns: null,
         site: base,
-        unreachable: Vec<luna_base.DiagSpan>.new(),
         frames: Vec<Frame>.new(),
     }
 
@@ -552,31 +603,30 @@ fn check_in_phase(
             },
     }
 
-    var state = Expressions<fc, OwnerPhase> {
+    var state = Expressions<
+        fc,
+        OwnerPhase> {
         pt: pt,
         input: input,
         unit: unit,
         returns: result,
         site: id,
-        unreachable: Vec<luna_base.DiagSpan>.new(),
         frames: Vec<Frame>.new(),
     }
 
-    let value = state.check_owner(owner, id, result)! {
+    state.result_context = true;
+    let checked = state.check_owner(owner, id, result);
+    drain(state.ref.unreachable)#;
+    checked! {
         err => {
-            let (code, message) = failure(err);
-            let span = state.input.span(state.site);
-            emit_diag(CompilerDiag<>.new(DiagCode.new(code), .error_sev, span, message))#;
+            if state.issues.is_empty() {
+                state.failure(err);
+            }
 
+            drain(state.ref.issues)#;
             return error err;
         },
     }
-
-    for i in 0usize..state.unreachable.len() {
-        let span = state.unreachable.get(i).unwrap();
-        emit_diag(CompilerDiag<>.new(DiagCode.new(5109u16), .warning, span, "unreachable pattern"))#;
-    }
-    value
 }
 
 -- The declaration barrier must be usable for abstract methods too.
@@ -588,22 +638,23 @@ pub fn elaborate_contract(
 ) -> #emit_diag !ElabErr void where quote fc: *Fcu {
     let owner = input.owner(unit.owner.*).ok_or(ElabErr.InvalidDeclaration)!;
     sigs.bind_parameters<fc>(input, unit)!;
-    var state = Expressions<fc, RuntimeOwner> {
+    var state = Expressions<
+        fc,
+        RuntimeOwner> {
         pt: pt,
         input: input,
         unit: unit,
         returns: unit.result.*,
         site: owner.node,
-        unreachable: Vec<luna_base.DiagSpan>.new(),
         frames: Vec<Frame>.new(),
     }
     state.checking_contract = true;
     infra_contracts.lower(state.ref, owner)! {
         err => {
-            let (code, message) = failure(err);
-            emit_diag(
-                CompilerDiag<>.new(DiagCode.new(code), .error_sev, state.input.span(state.site), message),
-            )#;
+            if state.issues.is_empty() {
+                state.failure(err);
+            }
+            drain(state.ref.issues)#;
             return error err;
         },
     }

@@ -1,6 +1,7 @@
 {-
     `luna_driver` — 统一编译驱动引擎显式导出入口。
 -}
+pub use diagnostics.diagnostic_report;
 pub use engine.{DriverEngine, LockDriftKind}
 pub use frontend.FormatMode;
 pub use json_output.{diagnostic_details, json_quote}

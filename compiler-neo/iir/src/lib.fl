@@ -19,6 +19,7 @@ pub use pipeline.{
     IirVerifyErr,
     IntrinsicOperation,
     LtoMode,
+    VerificationSite,
     run_iir_opt_passes,
 }
 pub use unit.{

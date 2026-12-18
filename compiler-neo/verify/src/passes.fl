@@ -19,24 +19,62 @@ use std.prelude.*;
 
 pub const MAX_SCC_FIXPOINT_ROUNDS: u32 = 16u32;
 
+-- Carry the rejected transfer, never an index into transient solver state.
+-- This keeps branch and SCC diagnostics available after unwinding a round.
+struct MemoryIssue {
+    id: ExprId,
+    fact: places.Fact,
+    created: ?ExprId = null,
+    invalidated: ?ExprId = null,
+    alias: ?places.Place = null,
+    declaration: ?luna_base.DeclId = null,
+    local: ?LocalIdx = null,
+}
+
+derive Clone, Copy, Eq, Debug for MemoryIssue;
+
+enum MoveKind {
+    use_after_move,
+    double_move,
+    move_while_borrowed,
+    uninitialized,
+    loop_move,
+    partial_move,
+}
+
+derive Clone, Copy, Eq, Debug for MoveKind;
+
+struct OwnershipIssue {
+    id: ExprId,
+    local: ?LocalIdx = null,
+    previous: ?ExprId = null,
+    kind: MoveKind = .use_after_move,
+}
+
+derive Clone, Copy, Eq, Debug for OwnershipIssue;
+
 pub enum VerifyErr {
     CfgMalformed,
     SccBudgetExceeded,
     MissingWitness,
-    UseAfterMove(ExprId),
-    UnconsumedLinear(ExprId),
-    LinearAcrossEffect(ExprId),
+    UseAfterMove(OwnershipIssue),
+    MissingCleanup(OwnershipIssue),
+    LocalReachability(MemoryIssue),
+    MutableConflict(MemoryIssue),
+    UnsafeOperation(ExprId),
+    UnconsumedLinear(OwnershipIssue),
+    LinearAcrossEffect(OwnershipIssue),
     InvalidTextRegion(ExprId),
     InvalidArithmetic(ExprId),
     UnprovedAssertion(ExprId),
-    FootprintExceeded(ExprId),
-    UseAfterKill(ExprId),
-    LayoutInvalidated(ExprId),
-    UndeclaredReachability(ExprId),
-    ReadOnlyWrite(ExprId),
-    StackEscape(ExprId),
-    SeparationUnproven(ExprId),
-    TraitContract(ExprId),
+    FootprintExceeded(MemoryIssue),
+    UseAfterKill(MemoryIssue),
+    LayoutInvalidated(MemoryIssue),
+    UndeclaredReachability(MemoryIssue),
+    ReadOnlyWrite(MemoryIssue),
+    StackEscape(MemoryIssue),
+    SeparationUnproven(MemoryIssue),
+    TraitContract(MemoryIssue),
     MemoryBudgetExceeded(ExprId),
     PurityViolation(ExprId),
 }

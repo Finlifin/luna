@@ -56,7 +56,7 @@ test linear_crosses_only_preinstalled_effect_slots {
         let body = b.finish(root).unwrap();
         let graph = build_cfg(body.ref).unwrap();
         let ok = verify_affine_cleanup(pt.ref, body.ref, graph.ref, ov.ref) match {
-            error VerifyErr.LinearAcrossEffect(at) => abi != 1u32 and at == request,
+            error VerifyErr.LinearAcrossEffect(at) => abi != 1u32 and at.id == request,
             error _ => false,
             _ => abi == 1u32,
         }
@@ -86,7 +86,14 @@ test partial_move_keeps_other_fields_and_checks_whole_reads {
         let body = b.finish(root).unwrap();
         let graph = build_cfg(body.ref).unwrap();
         let ok = verify_affine_cleanup(pt.ref, body.ref, graph.ref, ov.ref) match {
-            error VerifyErr.UseAfterMove(at) => j != 1u32 and at == y,
+            error VerifyErr.UseAfterMove(
+                at,
+            ) =>
+                at.id == y
+                    and at.local == slot
+                    and at.previous == x
+                    and ((j == 0u32 and at.kind == .double_move)
+                        or (j == 2u32 and at.kind == .partial_move)),
             error _ => false,
             _ => j == 1u32,
         }
@@ -123,7 +130,7 @@ test destructor_precedes_fields_and_requires_frozen_witness {
                 .panic
                 .assert(
                     verify_affine_cleanup(pt.ref, body.ref, graph.ref, ov.ref)
-                        matches error VerifyErr.MissingWitness,
+                        matches error VerifyErr.MissingCleanup(_),
                 );
             continue;
         }
@@ -182,7 +189,7 @@ test call_actual_retains_ownership_until_all_arguments_are_ready {
     linear.register(.resource(.linear), id(5u32));
     linear.push_local_impl(local_impl(token, id(5u32)));
     let rejected = verify_affine_cleanup(pt.ref, body.ref, graph.ref, linear.ref) match {
-        error VerifyErr.LinearAcrossEffect(at) => at == request,
+        error VerifyErr.LinearAcrossEffect(at) => at.id == request,
         _ => false,
     }
     std.panic.assert(rejected);
@@ -270,9 +277,9 @@ test implicit_capture_transfers_outer_owner_and_checks_the_lambda_body {
                 at,
             ) =>
                 case_id match {
-                    0u32 => at == transferred,
-                    1u32 => at == again,
-                    2u32 => at == later,
+                    0u32 => at.id == transferred,
+                    1u32 => at.id == again,
+                    2u32 => at.id == later,
                     _ => false,
                 },
             error _ => false,
@@ -416,7 +423,7 @@ test loop_backedge_cannot_reissue_an_affine_parameter {
     let body = b.finish(root).unwrap();
     let graph = build_cfg(body.ref).unwrap();
     let rejected = verify_affine_cleanup(pt.ref, body.ref, graph.ref, ov.ref) match {
-        error VerifyErr.UseAfterMove(at) => at == read,
+        error VerifyErr.UseAfterMove(at) => at.id == read and at.kind == .loop_move,
         _ => false,
     }
     std.panic.assert(rejected);
@@ -447,7 +454,7 @@ test indirect_effect_row_must_guarantee_normal_return_for_linear_state {
     for abi in 1u8..4u8 {
         std.panic.assert(unit.ref.decls.set_effect_abi(op, abi));
         let good = verify_affine_cleanup(pt.ref, body.ref, graph.ref, ov.ref) match {
-            error VerifyErr.LinearAcrossEffect(at) => at == call and abi != 1u8,
+            error VerifyErr.LinearAcrossEffect(at) => at.id == call and abi != 1u8,
             error _ => false,
             _ => abi == 1u8,
         }
@@ -528,7 +535,7 @@ test partial_move_depends_on_the_destructor_receiver_footprint {
         let body = b.finish(root).unwrap();
         let graph = build_cfg(body.ref).unwrap();
         let good = verify_affine_cleanup(pt.ref, body.ref, graph.ref, ov.ref) match {
-            error VerifyErr.UseAfterMove(at) => i == 1u32 and at == root,
+            error VerifyErr.UseAfterMove(at) => i == 1u32 and at.id == root,
             error _ => false,
             _ => i != 1u32,
         }
@@ -614,7 +621,9 @@ test nested_store_cannot_reinstall_a_moved_parent {
         let body = b.finish(root).unwrap();
         let cfg = build_cfg(body.ref).unwrap();
         let ok = verify_affine_cleanup(pt.ref, body.ref, cfg.ref, ov.ref) match {
-            error VerifyErr.UseAfterMove(at) => (n == 0u32 and at == assign) or (n == 1u32 and at == later),
+            error VerifyErr.UseAfterMove(
+                at,
+            ) => (n == 0u32 and at.id == assign) or (n == 1u32 and at.id == later),
             error _ => false,
             _ => n == 2u32,
         }
@@ -752,4 +761,70 @@ test captured_replacement_destroys_the_old_value_and_retains_the_new_one {
     let retained = plan.sites.get(1usize).unwrap();
     std.panic.assert_eq(retained.kind, CleanupKind.drop_field { local: cb, field_idx: 0u16 });
     std.panic.assert_eq(retained.site_expr, root);
+}
+
+test address_binding_keeps_source_borrowed_until_scope_exit {
+    var unit = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let owner = unit.ref.decls.add();
+    let token = typed(unit.ref.pool.alloc_term(RawTermTag.nominal_nullary, owner.raw_u32()));
+    let ptr = typed(unit.ref.pool.alloc_term(RawTermTag.pointer, token.core.raw_u32()));
+    let empty = typed(TermId.ty_void);
+    var pt = PerThread<unit.ref>.new(0u8);
+    var ov = ImplOverlay<>.new();
+    for nested in [false, true] {
+        var b = BodyIrBuilder<>.new(owner);
+        let slot = b.push_local(param(token)).unwrap();
+        let alias = b.push_local(local(ptr)).unwrap();
+        let source = b.local_read(slot).unwrap();
+        let addr = b.push_expr(RawOp.address_of, source.raw_u32().as(u64), ptr);
+        let bind = b.push_expr(RawOp.let_op, pack2(alias.raw_u32(), addr.raw_u32()), empty);
+        let first = if nested { b.block([bind].as_slice(), null, empty).unwrap() } else { bind }
+        let take = b.local_read(slot).unwrap();
+        let root = b.block([first].as_slice(), take, token).unwrap();
+        let body = b.finish(root).unwrap();
+        let graph = build_cfg(body.ref).unwrap();
+        let ok = verify_affine_cleanup(pt.ref, body.ref, graph.ref, ov.ref) match {
+            error VerifyErr.UseAfterMove(
+                issue,
+            ) =>
+                not nested
+                    and issue.kind == .move_while_borrowed
+                    and issue.previous == addr
+                    and issue.id == take
+                    and issue.local == slot,
+            error _ => false,
+            _ => nested,
+        }
+        std.panic.assert(ok);
+    }
+}
+
+test uninitialized_read_is_distinct_from_borrow_after_move {
+    var unit = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let owner = unit.ref.decls.add();
+    let token = typed(unit.ref.pool.alloc_term(RawTermTag.nominal_nullary, owner.raw_u32()));
+    let ptr = typed(unit.ref.pool.alloc_term(RawTermTag.pointer, token.core.raw_u32()));
+    var pt = PerThread<unit.ref>.new(0u8);
+    var ov = ImplOverlay<>.new();
+    for initialized in [false, true] {
+        var b = BodyIrBuilder<>.new(owner);
+        let slot = b.push_local(if initialized { param(token) } else { local(token) }).unwrap();
+        let take = b.local_read(slot).unwrap();
+        let after = b.local_read(slot).unwrap();
+        let addr = b.push_expr(RawOp.address_of, after.raw_u32().as(u64), ptr);
+        let root = b.block([take].as_slice(), addr, ptr).unwrap();
+        let body = b.finish(root).unwrap();
+        let graph = build_cfg(body.ref).unwrap();
+        let ok = verify_affine_cleanup(pt.ref, body.ref, graph.ref, ov.ref) match {
+            error VerifyErr.UseAfterMove(issue) => {
+                if initialized {
+                    issue.id == after and issue.kind == .use_after_move and issue.previous == take
+                } else {
+                    issue.id == take and issue.kind == .uninitialized and issue.previous.is_none()
+                }
+            },
+            _ => false,
+        }
+        std.panic.assert(ok);
+    }
 }

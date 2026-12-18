@@ -155,7 +155,7 @@ fn semantic_query(
     var settings = req;
     settings.path = path.as_str();
 
-    let proj = project.read_project(settings, opts, map, fc.strings, .vfs = fs)!;
+    let proj = project.read_project(settings, opts, map, fc.strings, .vfs = fs, .diagnostics = diags)!;
     let path_hint = if not req.file.is_empty() {
         req.file
     } else if req.path.ends_with(".fl") {
@@ -243,6 +243,7 @@ fn semantic_query(
                 );
         var diagnostics = fc.take_diagnostics().sorted(map);
         diags.append(diagnostics.ref);
+        luna_resolve.restore_expansion_diagnostics(diags, scope.tree.expansions.as_slice());
 
         let _ = result! {
             .CompilationFailed if recover and frontend.has_errors(diags) => {
@@ -403,6 +404,7 @@ fn process(
                 e => return error e,
             },
     }
+    frontend.finish_diagnostics(diags.ref, map.ref);
     DriverResponse<> {
         exit_code: frontend.has_errors(diags.ref).select(1i32, 0i32),
         payload: output,

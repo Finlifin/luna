@@ -20,16 +20,17 @@ impl:origins Analysis {
         graph: *DependencyGraph,
         source: ExprId,
         target: ExprId,
+        slot: Slot,
         depth: u32,
     ) -> !VerifyErr void {
         return error VerifyErr.MemoryBudgetExceeded(target) while depth >= 128u32;
         let body = self.body.*;
         let inner = BodyExprView<.body = body> { id: source }
-        let slot = Slot.register(target);
         inner match {
+            .local_read(l) if graph.has_origin(.payload(l)) => graph.transfer(.payload(l), slot, target)!,
             .local_read(l) => graph.depend(slot, Place { root: .stack, ordinal: l.raw_u32() }),
             .aggregate(.field { value, index, ... }) => {
-                self.address(graph, value, target, depth + 1u32)!;
+                self.address(graph, value, target, slot, depth + 1u32)!;
                 graph.project(slot, index, target)!;
             },
 
@@ -41,7 +42,7 @@ impl:origins Analysis {
                 if self.fc.*.pool.tag_of(ty.core) == RawTermTag.pointer {
                     graph.transfer(.register(value), slot, target)!;
                 } else {
-                    self.address(graph, value, target, depth + 1u32)!;
+                    self.address(graph, value, target, slot, depth + 1u32)!;
                 }
 
                 if field_index(body, index) is n? do {
@@ -63,11 +64,18 @@ impl:origins Analysis {
         pattern: PatId,
         source: ExprId,
         depth: usize,
+        .payload: ?u32 = null,
     ) -> !VerifyErr void {
         return error VerifyErr.MemoryBudgetExceeded(source) while depth >= 256usize;
         let body = self.body.*;
         let node = pattern_tree.Node.read(body, pattern)!;
         if node.local is local? do {
+            let storage = Slot.payload(local);
+            graph.reset(storage);
+            if payload is field? do {
+                self.address(graph, source, source, storage, 0u32)!;
+                graph.payload_view(storage, field, source)!;
+            }
             let t = body.locals_slice()[local.index()].ty.*;
             if carries_view(self.fc.*, t, 0u32) {
                 graph.reset(.local(local));
@@ -75,7 +83,11 @@ impl:origins Analysis {
             }
         }
         for i in 0usize..node.children {
-            self.bind(graph, node.child(body, i)!, source, depth + 1usize)!;
+            var field = payload;
+            if node.op == luna_body_ir.RawPatOp.variant_op and payload.is_none() {
+                field = i.as(u32);
+            }
+            self.bind(graph, node.child(body, i)!, source, depth + 1usize, .payload = field)!;
         }
     }
 
@@ -203,7 +215,7 @@ impl:origins Analysis {
                     and (p.root != .constant or self.fc.*.pool.tag_of(t.core) == RawTermTag.pointer)
             {
                 self.output.resources.record(Fact { action: .write, place: p }, id)!;
-                graph.invalidate(p, .layout_only = true);
+                graph.invalidate(p, id, .layout_only = true);
             }
 
             if not observe and may_escape {
@@ -246,8 +258,7 @@ impl:origins Analysis {
             for j in 0usize..graph.edges.len() {
                 let link = graph.edges.get(j).unwrap();
                 continue while link.slot != slot;
-                return error VerifyErr.UseAfterKill(id) while link.killed;
-                return error VerifyErr.LayoutInvalidated(id) while link.invalidated;
+                link.validate(id)!;
                 snapshot.push(link);
             }
         }
@@ -344,7 +355,13 @@ impl:origins Analysis {
                     .record(Fact { action: .connect, place: link.place, target: target }, id)!;
                 if target.root == .stack {
                     let local = LocalIdx.new(target.ordinal).ok_or(VerifyErr.CfgMalformed)!;
-                    graph.depend(.local(local), link.place, .layout = link.layout_dependent);
+                    graph
+                        .depend(
+                            .local(local),
+                            link.place,
+                            .layout_owner = link.layout_owner,
+                            .created = link.created,
+                        );
                 }
             }
         }

@@ -12,8 +12,8 @@ use sigs.Binder;
 use std.prelude.*;
 use unit_elab.{ElabErr, UnitElab}
 
-fn diagnostic(input: UnitInput, node: HirNodeId, code: u16, message: str) -> #emit_diag void {
-    emit_diag(CompilerDiag<>.new(DiagCode.new(code), .error_sev, input.span(node), message))#;
+fn diagnostic(input: UnitInput, node: HirNodeId, code: DiagCode, message: str) -> #emit_diag void {
+    emit_diag(CompilerDiag<>.new(code, .error_sev, input.span(node), message))#;
 }
 
 fn members(fc: *Fcu<>, input: UnitInput, decl: DeclId) -> !ElabErr void {
@@ -42,19 +42,48 @@ fn members(fc: *Fcu<>, input: UnitInput, decl: DeclId) -> !ElabErr void {
 
 -- Nested enum groups contribute leaf discriminants in declaration
 -- order. Explicit discriminants are values, never payload types.
-fn leaves(file: UnitInput, id: HirNodeId, out: *Vec<HirNodeId>, depth: u32) -> !ElabErr void {
+struct VariantPaths {
+    strings: *luna_base.StringPool<>,
+    names: Vec<String<>> = Vec<String<>>.new(),
+}
+
+fn leaves(
+    file: UnitInput,
+    id: HirNodeId,
+    out: *Vec<HirNodeId>,
+    depth: u32,
+    .paths: ?*VariantPaths = null,
+    .prefix: str = "",
+) -> !ElabErr void {
     return error ElabErr.BudgetExhausted while depth >= 128u32;
     let h = file.hir;
     let parent = h.node(id).unwrap();
+
     for i in 0usize..parent.children.len_usize() {
         let child = h.child(id, i).unwrap();
         let n = h.node(child).unwrap();
         continue while not (n.element matches .clause(.enum_variant));
-        if n.flags == 1u16 {
+
+        if paths is table? do {
+            let name =
+                table
+                    .strings
+                    .*
+                    .get(n.name.ok_or(ElabErr.InvalidDeclaration)!)
+                    .ok_or(ElabErr.InvalidDeclaration)!;
+            if n.flags == 1u16 {
+                let nested = std.fmt.format("{}{}.", prefix, name);
+                leaves(file, child, out, depth + 1u32, .paths = table, .prefix = nested.as_str())!;
+                continue;
+            }
+
+            table.names.push(std.fmt.format("{}{}", prefix, name));
+        } else if n.flags == 1u16 {
             leaves(file, child, out, depth + 1u32)!;
-        } else {
-            out.push(child);
+            continue;
         }
+
+        out.push(child);
     }
 }
 
@@ -242,10 +271,12 @@ pub fn elaborate_decl_sig(
     input: UnitInput,
     decl: DeclId,
 ) -> #emit_diag !ElabErr TermId where quote fc: *Fcu {
+    layouts.unique(fc, input, decl)#!;
+    default_arguments.validate(fc, input, input.owner(decl).ok_or(ElabErr.InvalidDeclaration)!)#!;
     let owner? = input.owner(decl) else { return error ElabErr.InvalidDeclaration; }
+
     if owner.item_tag == .const_def or owner.item_tag == .static_def {
         var binder = Binder.open(fc, input, decl)!;
-
         if binder.expression(owner.node, 0usize).is_none() {
             if ingest.compiler_symbol(input, decl) is key? do {
                 let name = fc.strings.get(key).ok_or(ElabErr.InvalidDeclaration)!;
@@ -255,7 +286,7 @@ pub fn elaborate_decl_sig(
                         diagnostic(
                             input,
                             owner.node,
-                            5200u16,
+                            luna_base.diag_codes.E2902,
                             "unknown compiler operation without a declared signature",
                         )#;
 
@@ -290,42 +321,69 @@ pub fn elaborate_decl_sig(
                     calls.evaluate(pt, input)#! {
                         reason => {
                             if not calls.diagnosed {
-                                diagnostic(
-                                    input,
-                                    owner.node,
-                                    5200u16,
-                                    "failed to evaluate compile-time declaration signature",
-                                )#;
-                            }
+                                let site = calls.pending.unwrap();
+                                let caller = input.for_decl(site.caller).unwrap_or(input);
+                                var d =
+                                    CompilerDiag<>
+                                        .new(
+                                            luna_base.diag_codes.E6008,
+                                            .error_sev,
+                                            caller.span(site.expression),
+                                            "cannot evaluate this call in a declaration signature",
+                                        );
+                                if input.for_decl(site.callee) is file? do {
+                                    if file.owner(site.callee) is callee? do {
+                                        diagnostics
+                                            .label(
+                                                d.ref,
+                                                file.span(callee.node),
+                                                "comptime function declared here",
+                                            );
+                                        if callee.body.is_none() {
+                                            diagnostics
+                                                .help(
+                                                    d.ref,
+                                                    "provide a body for this function so its result "
+                                                    "can be evaluated at compile time",
+                                                );
+                                        }
+                                    }
+                                }
 
+                                emit_diag(d)#;
+                            }
                             return error reason;
                         },
                     }
                     continue;
                 }
 
+                let code = err match {
+                    .UnknownName => luna_base.diag_codes.E4005,
+                    .BudgetExhausted => luna_base.diag_codes.E2291,
+                    .InvalidCall => luna_base.diag_codes.E2267,
+                    .ComptimeFailed => luna_base.diag_codes.E2502,
+                    _ if not owner.attrs.is_empty() => luna_base.diag_codes.E2511,
+                    _ => luna_base.diag_codes.E2902,
+                }
+
                 let message = err match {
                     .UnknownName => "unresolved name in declaration signature",
                     .BudgetExhausted => "recursive declaration exceeded the elaboration budget",
-                    .InvalidCall => "arguments do not match the declared binder",
+                    .InvalidCall => "arguments do not match the declared parameters",
                     .Unsupported => "unsupported declaration kind",
                     _ => "invalid type in declaration signature",
                 }
 
                 if failure is at? do {
                     let file = input.for_decl(at.decl).unwrap();
-                    let node = file.hir.node(at.node).unwrap();
-                    let kind = file.hir.kind_name(at.node);
-                    let name = fc.strings.get(node.name.unwrap_or(luna_base.SymId.empty)).unwrap_or("");
-                    let detail = when {
-                        at.bad_layout_abi => String<>.from_str("struct and union layout ABI must be .c"),
-                        name.is_empty() => std.fmt.format("{} ({})", message, kind),
-                        else => std.fmt.format("{} at `{}`", message, name),
+                    if err == ElabErr.UnknownName {
+                        emit_diag(diagnostics.unknown(fc, file, at.node, Slice<luna_base.SymId>.empty()))#;
+                    } else {
+                        emit_diag(diagnostics.signature_issue(fc, file, at, code, message))#;
                     }
-
-                    diagnostic(file, at.node, 5200u16, detail.as_str())#;
                 } else {
-                    diagnostic(input, owner.node, 5200u16, message)#;
+                    diagnostic(input, owner.node, code, message)#;
                 }
 
                 return error err;

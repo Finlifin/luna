@@ -27,7 +27,7 @@ use source_map.FileId;
 use std.prelude.*;
 use unit_elab.UnitElab;
 
-fn failed() -> HostObserveReply = .failed(DiagCode.new(5220u16));
+fn failed() -> HostObserveReply = .failed(luna_base.diag_codes.E2502);
 
 fn capture(diagnostics: *Vec<luna_base.CompilerDiag<>>, d: luna_base.CompilerDiag<>) {
     diagnostics.push(d);
@@ -67,7 +67,7 @@ fn load_body(
     -- frame. A later FCU query still owns publication of the frozen body.
     let source? = input else { return failed(); }
     let file? = source.for_decl(id) else { return failed(); }
-    var code = DiagCode.new(5220u16);
+    var code = luna_base.diag_codes.E2502;
     var captured = Vec<luna_base.CompilerDiag<>>.new();
 
     -- Keep private instantiations out of the declaration's published
@@ -359,6 +359,7 @@ where
 }
 
 struct Event {
+    owner: DeclId,
     msg: SymId,
     span: ItemRelSpan,
     warn: bool,
@@ -390,8 +391,16 @@ where
         return error ComptimeErr.UnsupportedOp;
     }
     op match {
-        .emit_compile_err { span, msg } => events.push(Event { span: span, msg: msg, warn: false }),
-        .emit_compile_warn { span, msg } => events.push(Event { span: span, msg: msg, warn: true }),
+        .emit_compile_err {
+            owner,
+            span,
+            msg,
+        } => events.push(Event { owner: owner, span: span, msg: msg, warn: false }),
+        .emit_compile_warn {
+            owner,
+            span,
+            msg,
+        } => events.push(Event { owner: owner, span: span, msg: msg, warn: true }),
         .stage_synth_struct { owner_unit_id, site_seq: _, canonical_hash: _ } => {
             return error ComptimeErr.InvalidValue while owner_unit_id != unit.owner.*.raw_u32();
 

@@ -1,0 +1,183 @@
+{-
+    A provider binds a prepared handler to one macro namespace. Its
+    grammar and dependency edges belong to the preparation phase; an
+    expansion executes the handler only after matching the complete input.
+    Package assembly consumes a registry supplied by the caller. Names
+    use the caller's string pool and physical definition sites use its
+    SourceMap. Handler input excludes the outer invocation delimiters.
+    Handler output re-enters the ordinary parser and resolver.
+-}
+use diagnostics.{label, report}
+use luna_base.{DiagSpan, PackageId, SymId, Visibility, diag_codes, emit_diag}
+use macro_diagnostics.describe;
+use macros.{MacroBudget, MacroCallSite, MacroErr}
+use peg.Grammar;
+use source_map.FileId;
+use std.prelude.*;
+use templates.pieces;
+
+pub enum MacroInput {
+    tokens,
+    ast_arguments,
+    peg(String),
+}
+
+pub struct MacroProvider {
+    pub namespace: SymId,
+    pub name: SymId,
+    pub owner: PackageId,
+    pub module_file: FileId,
+    pub definition: DiagSpan,
+    pub visibility: Visibility,
+    pub input: MacroInput = .tokens,
+    pub handler: fn(MacroCallSite, str) -> !MacroErr String,
+}
+
+struct Prepared {
+    provider: MacroProvider,
+    dependencies: Vec<usize>,
+    grammar: ?Grammar,
+}
+
+impl Prepared {
+    fn visible(*self, pkg: PackageId, file: FileId) -> bool {
+        let provider = self.provider;
+        return true while provider.visibility.* == .public;
+        return false while provider.owner.* != pkg;
+        provider.visibility.* == .package or provider.module_file.* == file
+    }
+
+    fn invoke(*self, call: MacroCallSite, input: str, budget: *MacroBudget) -> !MacroErr String {
+        if self.grammar is grammar? do {
+            grammar.accepts(input, budget)!;
+        }
+        let handler = self.provider.handler.*;
+        let output = handler(call, input)! {
+            _ => return error MacroErr.HandlerFailed,
+        }
+        let result = pieces(output.as_str(), call.in_item_position)! {
+            .UnbalancedDelimiters => return error MacroErr.UnbalancedDelimiters,
+            _ => return error MacroErr.InvalidItemExpansion,
+        }
+        budget.consume(result.len(), 1usize)!;
+        output
+    }
+}
+
+pub struct MacroRegistry {
+    entries: Vec<Prepared>,
+}
+
+impl MacroRegistry {
+    pub fn new() -> Self = Self { entries: Vec<Prepared>.new() }
+
+    pub fn register(*self, provider: MacroProvider) -> usize
+    where
+        outcomes
+            modify(self)
+                and read(.heap)
+                and write(.heap)
+                and kill(self.entries.buffer(), .heap)
+                and system(),
+    {
+        let index = self.entries.len();
+        self.entries.push(Prepared { provider: provider, dependencies: Vec<usize>.new(), grammar: null });
+        index
+    }
+
+    pub fn add_dependency(*self, user: usize, prerequisite: usize) -> !MacroErr void
+    where
+        outcomes
+            modify(self)
+                and read(.heap)
+                and write(.heap)
+                and kill(self.entries.buffer(), .heap)
+                and system(),
+    {
+        return error MacroErr.InvalidMacroImport while user >= self.entries.len()
+            or prerequisite >= self.entries.len();
+        self.entries[user].dependencies.push(prerequisite);
+    }
+
+    fn prepare(*self) -> #emit_diag !MacroErr void {
+        var states = Vec<u8>.new();
+        var path = Vec<Tuple<usize, usize>>.new();
+        for _ in 0usize..self.entries.len() {
+            states.push(0u8);
+        }
+
+        for i in 0usize..self.entries.len() {
+            let provider = self.entries[i].provider;
+            for j in 0usize..i {
+                let previous = self.entries[j].provider;
+
+                if previous.name.* == provider.name.* and previous.namespace.* == provider.namespace.* {
+                    var diag =
+                        report(
+                            diag_codes.E3009,
+                            provider.definition.*,
+                            "duplicate macro definition",
+                            "Choose a distinct name in this namespace.",
+                        );
+                    label(diag.ref, previous.definition.*, "previous macro definition here");
+                    emit_diag(diag)#;
+
+                    return error MacroErr.AmbiguousMacro;
+                }
+            }
+
+            continue while states[i].* != 0u8;
+            path.push((i, 0usize));
+            while path.pop() is (index, next)? do {
+                let definition = self.entries[index].provider.definition.*;
+                states[index].* = 1u8;
+
+                if next < self.entries[index].dependencies.len() {
+                    let dep = self.entries[index].dependencies[next].*;
+                    path.push((index, next + 1usize));
+
+                    if states[dep].* == 1u8 {
+                        let (code, message, help) = describe(.PreparationCycle);
+                        var diag = report(code, self.entries[dep].provider.definition.*, message, help);
+                        var active = false;
+
+                        for j in 0usize..path.len() {
+                            let (edge, _) = path[j].*;
+                            active = active or edge == dep;
+
+                            if active {
+                                label(
+                                    diag.ref,
+                                    self.entries[edge].provider.definition.*,
+                                    "this macro depends on the next definition",
+                                );
+                            }
+                        }
+
+                        emit_diag(diag)#;
+                        return error MacroErr.PreparationCycle;
+                    }
+
+                    if states[dep].* == 0u8 {
+                        path.push((dep, 0usize));
+                    }
+                    continue;
+                }
+
+                if self.entries[index].provider.input is .peg(source) do {
+                    let grammar = Grammar.compile(source.as_str())! {
+                        err => {
+                            let (code, message, help) = describe(err);
+                            emit_diag(report(code, definition, message, help))#;
+
+                            return error err;
+                        },
+                    }
+
+                    self.entries[index].grammar.* = grammar;
+                }
+                states[index].* = 2u8;
+            }
+        }
+    }
+}

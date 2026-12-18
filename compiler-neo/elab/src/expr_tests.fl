@@ -84,7 +84,7 @@ test typed_matrix_rejects_missing_arms_and_warns_about_shadowing {
     var code = 0u16;
     let invalid = generate("fn f() -> u32 { true match { true => 3, } }", TermId.ty_u32, code.ref);
     std.panic.assert(invalid matches error ElabErr.NotExhaustive);
-    std.panic.assert_eq(code, 5104u16);
+    std.panic.assert_eq(code, luna_base.diag_codes.E2301.number);
     let good =
         generate(
             "fn f() -> u32 { false match { true => 1, false => 2, _ => 3, } }",
@@ -92,7 +92,7 @@ test typed_matrix_rejects_missing_arms_and_warns_about_shadowing {
             code.ref,
         )
             .unwrap();
-    std.panic.assert_eq(code, 5109u16);
+    std.panic.assert_eq(code, luna_base.diag_codes.W2302.number);
     std.panic.assert_eq(good.match_plans_slice().len(), 1usize);
     std.panic.assert(good.match_plans_slice()[0usize].is_exhaustive.*);
     std.panic.assert(not good.arms_slice()[2usize].reachable.*);
@@ -104,7 +104,7 @@ test bidirectional_literal_bounds_and_lifting {
     std.panic.assert(contains(body.ref, RawOp.optional_present));
     let too_large = generate("fn f() -> u8 { 256 }", TermId.ty_u8, code.ref);
     std.panic.assert(too_large matches error ElabErr.TypeMismatch);
-    std.panic.assert_eq(code, 5101u16);
+    std.panic.assert_eq(code, luna_base.diag_codes.E2238.number);
     let unrelated = generate("fn f() -> bool { 1i32 + 2i32 }", TermId.ty_bool, code.ref);
     std.panic.assert(unrelated matches error ElabErr.TypeMismatch);
 }
@@ -1276,8 +1276,8 @@ test inline_selectors_check_both_branches_and_freeze_only_the_chosen_residual {
         );
     let chosen =
         program(
-            "comptime fn choose(flag: bool) -> u32 { inline if flag { 42u32 } else { 1u32 } } fn "
-            "run() -> u32 { choose(true) }",
+            "comptime fn choose(flag: bool) -> u32 { if flag { 42u32 } else { 1u32 } } fn run() -> "
+            "u32 { choose(true) }",
             code.ref,
         )
             .unwrap();
@@ -1356,13 +1356,13 @@ test inline_for_guards_only_emit_selected_iterations_and_check_empty_bodies {
         );
 }
 
-test inline_for_vm_uses_invocation_arguments_and_advances_after_continue {
+test comptime_for_vm_uses_invocation_arguments_and_advances_after_continue {
     var code = 0u16;
     let body =
         program(
-            "comptime fn sum(end:u32) -> u32 { var n = 0u32; inline for i in 0u32..end { if i == 2u32 "
-            "{ continue; } n += i; } n } fn run() -> u32 { inline if sum(4u32) == 4u32 { 42u32 } else "
-            "{ 0u32 } }",
+            "comptime fn sum(end:u32) -> u32 { var n = 0u32; for i in 0u32..end { if i == 2u32 { "
+            "continue; } n += i; } n } fn run() -> u32 { inline if sum(4u32) == 4u32 { 42u32 } else { "
+            "0u32 } }",
             code.ref,
         )
             .unwrap();

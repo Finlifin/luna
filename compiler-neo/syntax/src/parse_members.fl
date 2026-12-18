@@ -145,7 +145,7 @@ where
         self.eat(.punct_at);
         while self.eat(.punct_dot) {}
         let root = self.name()!;
-        while self.eat(.punct_dot) {
+        while (self.path_separator()!) {
             if self.eat(.punct_star) {
                 break;
             }

@@ -1,0 +1,293 @@
+{-
+    Create edits only once the grammar has selected a production. In
+    particular, '||' can begin a closure, '<' a normal-form signature
+    and '=>' an arm. Raw macro contents must never be rewritten here.
+-}
+use ast.AstTag;
+use cursor.Cursor;
+use luna_base.{CompilerDiag, DiagCode, DiagSpan, Severity, diag_codes}
+use luna_lex.TokenKind;
+use source_map.{FileId, SourceMap}
+use std.mem.{AllocErr, Allocator}
+use std.prelude.*;
+
+impl:diagnostic_methods Cursor<
+    map,
+    file,
+    A,
+    alloc> where quote map: *SourceMap, quote file: FileId, A :- Allocator, quote alloc: lift *A {
+    fn site(*self, index: usize) -> DiagSpan {
+        let token = self.at(index);
+        DiagSpan.new(file, token.start, token.len)
+    }
+
+    fn region(*self, first: usize, last: usize) -> DiagSpan {
+        let start = self.at(first).start;
+        DiagSpan.new(file, start, self.at(last).end().saturating_sub(start))
+    }
+
+    fn snippet(*self, span: DiagSpan) -> &map.buffer() str {
+        map.text(file).unwrap().slice(span.start.as(u64), span.end().as(u64)).unwrap_or("")
+    }
+
+    fn advice(
+        *self,
+        code: DiagCode,
+        span: DiagSpan,
+        message: str,
+        help: str,
+        edit: str,
+        .tentative: bool = false,
+    ) -> !AllocErr void {
+        let severity = (code.prefix == .warning_code).select(Severity.warning, Severity.error_sev);
+        var diag = CompilerDiag<>.new(code, severity, span, message);
+        diag.try_add_label(span, message, .is_primary = true)!;
+        diag.try_add_help(help)!;
+        let applicability = tentative.select("maybe-incorrect", "machine-applicable");
+        diag.try_add_suggestion(span, edit, help, .applicability = applicability)!;
+        self.issues.try_push(diag)
+    }
+
+    fn separator(*self, message: str, separator: str) -> !AllocErr void {
+        let start = self.at(self.pos.*.saturating_sub(1usize)).end();
+        let site = DiagSpan.new(file, start, 0u32);
+        self
+            .advice(
+                diag_codes.E2004,
+                site,
+                message,
+                "Insert the missing separator.",
+                separator,
+                .tentative = true,
+            )
+    }
+
+    fn unclosed(*self, close: TokenKind) -> !AllocErr void {
+        let (open, text, message) = close match {
+            .punct_rparen => (TokenKind.punct_lparen, ")", "expected closing ')'"),
+            .punct_rbrace => (TokenKind.punct_lbrace, "}", "expected closing '}'"),
+            .punct_rbracket => (TokenKind.punct_lbracket, "]", "expected closing ']'"),
+            _ => (TokenKind.punct_lt, ">", "expected closing '>'"),
+        }
+
+        let here = self.site(self.pos.*);
+        var diag = CompilerDiag<>.new(diag_codes.E2003, .error_sev, here, message);
+        diag.try_add_label(here, "expected a closing delimiter here", .is_primary = true)!;
+
+        var depth = 0usize;
+        var pos = self.pos.*;
+        while pos > 0usize {
+            pos -= 1usize;
+
+            let token = self.at(pos);
+            if
+                token.kind == close
+                    or (close == TokenKind.punct_gt
+                        and token.kind == TokenKind.sep_gt
+                        and token.len == 1u32)
+            {
+                depth += 1usize;
+            }
+
+            continue while token.kind != open;
+            if depth == 0usize {
+                diag.try_add_label(self.site(pos), "opening delimiter here")!;
+                break;
+            }
+
+            depth -= 1usize;
+        }
+        diag
+            .try_add_help(
+                "Close the inner delimiter before starting the next statement or closing an outer "
+                "delimiter.",
+            )!;
+        diag
+            .try_add_suggestion(
+                DiagSpan.new(file, here.start, 0u32),
+                text,
+                message,
+                .applicability = "maybe-incorrect",
+            )!;
+        self.issues.try_push(diag)
+    }
+
+    fn path_separator(*self) -> !AllocErr bool {
+        return true while self.eat(.punct_dot);
+        return false while self.peek() != TokenKind.punct_colon_colon;
+        self
+            .advice(
+                diag_codes.E2006,
+                self.site(self.pos.*),
+                "paths use '.' in Flurry",
+                "Replace '::' with '.'.",
+                ".",
+            )!;
+        self.bump();
+        true
+    }
+
+    -- Only in infix position, after a complete left-hand side.
+    fn foreign_operator(*self, floor: u8) -> !AllocErr bool {
+        let op = self.peek();
+        let (bp, replacement) = op match {
+            .punct_pipe => (20u8, "or"),
+            .punct_amp => (30u8, "and"),
+            _ => return false,
+        }
+
+        return false while floor > bp or self.ahead(1usize) != op or not self.adjacent();
+        let site = self.region(self.pos.*, self.pos.* + 1usize);
+        let needs_spaces =
+            self.at(self.pos.* - 1usize).end() == site.start
+                or self.at(self.pos.* + 2usize).start == site.end();
+        let edit = if needs_spaces {
+            std.fmt.format(" {} ", replacement)
+        } else {
+            String<>.from_str(replacement)
+        }
+
+        let help = std.fmt.format("Use the boolean operator '{}'.", replacement);
+        self
+            .advice(
+                diag_codes.E2006,
+                site,
+                "boolean operators are keywords in Flurry",
+                help.as_str(),
+                edit.as_str(),
+            )!;
+        self.bump();
+        true
+    }
+
+    fn parenthesis_warning(*self, condition: bool) -> !AllocErr void {
+        let id = self.last_id();
+        return while self.tree.tag(id) != AstTag.expr_paren;
+        let first = self.tree.first_token(id).unwrap().index();
+        let last = self.tree.last_token(id).unwrap().index();
+        return while last <= first + 1usize or self.at(last).kind != TokenKind.punct_rparen;
+
+        if condition {
+            for i in first + 1usize..last {
+                -- These may force the body's brace to belong to an operand.
+                return while self.at(i).kind matches .punct_lbrace or .punct_bang or .punct_hash;
+            }
+        }
+
+        let inner =
+            self
+                .snippet(
+                    luna_base
+                        .DiagSpan
+                        .new(file, self.at(first).end(), self.at(last).start - self.at(first).end()),
+                );
+        let site = self.region(first, last);
+        let adjacent = first > 0usize and self.at(first - 1usize).end() == site.start;
+        let edit = if adjacent { std.fmt.format(" {}", inner) } else { String<>.from_str(inner) }
+        self
+            .advice(
+                diag_codes.W2901,
+                site,
+                "unnecessary parentheses",
+                "Remove the outer parentheses.",
+                edit.as_str(),
+            )
+    }
+
+    fn dereference_warning(*self, first: usize) -> !AllocErr void {
+        return while self.tree.tag(self.last_id()) != AstTag.expr_ty_ptr or self.pos.* <= first + 1usize;
+        let ptr = self.snippet(self.region(first + 1usize, self.pos.* - 1usize));
+        let edit = std.fmt.format("{}.*", ptr);
+        self
+            .advice(
+                diag_codes.W2902,
+                self.region(first, self.pos.* - 1usize),
+                "assignment to a pointer type expression",
+                "Write through a pointer using postfix '.*'.",
+                edit.as_str(),
+                .tentative = true,
+            )
+    }
+
+    fn misplaced_generic(*self, open: usize, params: usize) -> !AllocErr void {
+        let formal = self.snippet(self.region(open + 1usize, params - 2usize));
+        let signature = self.snippet(self.region(params, self.pos.* - 1usize));
+        var has_where = false;
+
+        for i in params..self.pos.* {
+            has_where = has_where or self.at(i).kind == TokenKind.kw_where;
+        }
+
+        let edit = if has_where {
+            std.fmt.format("{}, {}", signature, formal)
+        } else {
+            std.fmt.format("{} where {}", signature, formal)
+        }
+
+        let site = self.region(open, params - 1usize);
+        var diag =
+            CompilerDiag<>
+                .new(diag_codes.E2006, .error_sev, site, "generic parameters belong in a 'where' clause");
+        diag.try_add_label(site, "move these parameters after the signature", .is_primary = true)!;
+        diag.try_add_note("Angle brackets after a declaration name introduce a normal-form signature.")!;
+        diag.try_add_help("Write 'fn id(value: T) -> T where T'.")!;
+        diag
+            .try_add_suggestion(
+                self.region(open, self.pos.* - 1usize),
+                edit.as_str(),
+                "move parameters into 'where'",
+                .applicability = "maybe-incorrect",
+            )!;
+        self.issues.try_push(diag)
+    }
+
+    fn brace_diagnostic(*self, start: usize, open: usize) -> !AllocErr void {
+        return while self.peek() != TokenKind.punct_lbrace or self.prev() != TokenKind.punct_rbrace;
+        let end = self.pos.* - 1usize;
+
+        -- A terminated statement cannot be an extended argument. A
+        -- second block on another line can start a new statement.
+        var depth = 0usize;
+
+        for i in open + 1usize..end {
+            self.at(i).kind match {
+                .punct_lbrace or .punct_lbracket or .punct_lparen => depth += 1usize,
+                .punct_rbrace or .punct_rbracket or .punct_rparen => depth = depth.saturating_sub(1usize),
+                .punct_semi if depth == 0usize => return,
+                _ => {},
+            }
+        }
+
+        let field =
+            self.at(open + 1usize).kind == TokenKind.ident
+                and self.at(open + 2usize).kind == TokenKind.punct_colon;
+        if not field {
+            let between =
+                DiagSpan.new(file, self.at(end).end(), self.at(end + 1usize).start - self.at(end).end());
+            return while self.snippet(between).contains("\n");
+        }
+
+        let code = field.select(diag_codes.E2007, diag_codes.W2903);
+        let severity = field.select(Severity.error_sev, Severity.warning);
+        let header = self.region(start, end);
+        let edit = std.fmt.format("({})", self.snippet(header));
+        var diag =
+            CompilerDiag<>
+                .new(code, severity, self.site(open), "ambiguous brace after a control-flow condition");
+        diag.try_add_label(self.site(open), "this brace starts the control-flow body", .is_primary = true)!;
+        diag.try_add_label(self.site(end + 1usize), "a second brace follows here")!;
+        diag
+            .try_add_help(
+                "Parenthesize the complete condition if the first braces belong to a constructor or "
+                "extended call.",
+            )!;
+        diag
+            .try_add_suggestion(
+                header,
+                edit.as_str(),
+                "group the extended call",
+                .applicability = "maybe-incorrect",
+            )!;
+        self.issues.try_push(diag)
+    }
+}

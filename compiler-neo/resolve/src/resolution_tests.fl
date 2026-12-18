@@ -314,7 +314,7 @@ test single_file_recovers_missing_imports {
     var result = single_file(ast.ref, strings.ref, pkg, name, code.ref)! {
         _ => std.panic.panic("recover"),
     }
-    std.panic.assert_eq(code, 4005u16);
+    std.panic.assert_eq(code, 4008u16);
     let root = result.tree.module_for_file(file).unwrap();
     let nested = child(result.ref.tree, root, sym(strings.ref, "inner"));
     let alias = result.tree.local(root, sym(strings.ref, "alias")).unwrap();
@@ -683,4 +683,340 @@ test inherited_prelude_does_not_hide_a_module_at_the_package_root {
     let root = base.tree.package_root(app).unwrap();
     let client = child(base.ref.tree, root, sym(strings.ref, "user"));
     std.panic.assert(base.tree.lookup(client, sym(strings.ref, "codec")).unwrap() matches .module_ref(_)?);
+}
+
+use luna_base.{CompilerDiag, DiagSpan, diag_codes}
+use macros.MacroBudget;
+use origins.restore_expansion_diagnostics;
+
+fn record_diag(diags: *Vec<CompilerDiag<>>, diag: CompilerDiag<>) {
+    diags.push(diag);
+}
+
+fn diagnostics_for(text: str, .limits: MacroBudget = MacroBudget {}) -> Vec<CompilerDiag<>> {
+    var map = SourceMap<>.new();
+    var pool = StringPool<>.new();
+    let entry = map.add("compiler-neo/resolve/diagnostics.fl", text);
+    let packages = [PackageSources.new(PackageId.new(0u16).unwrap(), sym(pool.ref, "app"), entry)];
+    var diags = Vec<CompilerDiag<>>.new();
+    let _ = build_package_set_base(packages.as_slice(), map.ref, pool.ref, .macro_limits = limits)# {
+        emit_diag(d) => record_diag(diags.ref, d),
+    }
+    diags
+}
+
+test import_diagnostics_cover_spelling_conflicts_and_cycles {
+    let duplicates = diagnostics_for("fn one() {} fn one() {}");
+    std.panic.assert_eq(duplicates[0usize].code.*, diag_codes.E4007);
+    std.panic.assert_eq(duplicates[0usize].labels[1usize].message.as_str(), "previous definition here");
+    std.panic.assert_eq(duplicates[0usize].labels[1usize].span.start.*, 3u32);
+    let typo = diagnostics_for("mod api { pub fn parse() {} } use api.{prse}");
+    std.panic.assert_eq(typo[0usize].code.*, diag_codes.E4008);
+    std.panic.assert_eq(typo[0usize].suggestions[0usize].replacement.as_str(), "parse");
+    std.panic.assert_eq(typo[0usize].primary.len.*, 4u32);
+    let group = diagnostics_for("use provider.{first, second}");
+    std.panic.assert_eq(group.len(), 1usize);
+    std.panic.assert_eq(group[0usize].code.*, diag_codes.E4008);
+    std.panic.assert_eq(group[0usize].primary.len.*, 8u32);
+    let leaves = diagnostics_for("mod provider {} use provider.{first, second}");
+    std.panic.assert_eq(leaves.len(), 2usize);
+    let missing = diagnostics_for("use missing;");
+    std.panic.assert_eq(missing[0usize].code.*, diag_codes.E4008);
+    let cycle = diagnostics_for("mod a { pub use .b.f; } mod b { pub use .a.f; }");
+    std.panic.assert_eq(cycle.len(), 1usize);
+    std.panic.assert_eq(cycle[0usize].code.*, diag_codes.E4006);
+    std.panic.assert_eq(cycle[0usize].labels.len(), 3usize);
+    let ambiguous = diagnostics_for("mod a { pub fn f() {} } mod b { pub fn f() {} } use a.f; use b.f;");
+    std.panic.assert_eq(ambiguous[0usize].code.*, diag_codes.E4013);
+    std.panic.assert_eq(ambiguous[0usize].labels.len(), 4usize);
+    let invalid = diagnostics_for("const value = 1; use value.child;");
+    std.panic.assert_eq(invalid[0usize].code.*, diag_codes.E4014);
+}
+
+test visibility_recovery_keeps_the_original_target_local {
+    var sources = SourceMap<>.new();
+    var pool = StringPool<>.new();
+    let app = PackageId.new(0u16).unwrap();
+    let file =
+        sources
+            .add(
+                "lib.fl",
+                "mod api { private fn hidden() {} } use api.hidden as local; fn main() { local(); }",
+            );
+    let packages = [PackageSources.new(app, sym(pool.ref, "app"), file)];
+    var diags = Vec<CompilerDiag<>>.new();
+    let result = build_package_set_base(packages.as_slice(), sources.ref, pool.ref)# {
+        emit_diag(d) => record_diag(diags.ref, d),
+    }
+    var base = result! {
+        _ => std.panic.panic("recovery"),
+    }
+    let root = base.tree.package_root(app).unwrap();
+    let api = child(base.ref.tree, root, sym(pool.ref, "api"));
+    let original = base.tree.local(api, sym(pool.ref, "hidden")).unwrap();
+    let recovered = base.tree.lookup(root, sym(pool.ref, "local")).unwrap();
+    std.panic.assert_eq(recovered, original.target);
+    std.panic.assert_eq(diags.len(), 1usize);
+    std.panic.assert_eq(diags[0usize].code.*, diag_codes.E4012);
+    std.panic.assert(diags[0usize].message.contains("private to its declaring module"));
+}
+
+test package_boundary_and_missing_dependency_are_distinct {
+    var sources = SourceMap<>.new();
+    var pool = StringPool<>.new();
+    let app = PackageId.new(1u16).unwrap();
+    let dep = PackageId.new(0u16).unwrap();
+    let root = sym(pool.ref, "app");
+    let alias = sym(pool.ref, "lib");
+    let entry = sources.add("lib.fl", "const internal = 2;");
+    let user = sources.add("main.fl", "use lib.internal;");
+    var consumer = PackageSources.new(app, root, user);
+    consumer.add_dependency(alias, dep);
+    let packages = [PackageSources.new(dep, alias, entry), consumer];
+    var diags = Vec<CompilerDiag<>>.new();
+    let _ = build_package_set_base(packages.as_slice(), sources.ref, pool.ref)# {
+        emit_diag(d) => record_diag(diags.ref, d),
+    }
+    std.panic.assert_eq(diags.len(), 1usize);
+    std.panic.assert_eq(diags[0usize].code.*, diag_codes.E4012);
+    std.panic.assert(diags[0usize].message.contains("package-private"));
+    std.panic.assert_eq(diags[0usize].labels[1usize].span.file.*, entry);
+    var missing = PackageSources.new(app, root, user);
+    missing.add_dependency(alias, dep);
+    let incomplete = [missing];
+    let _ = build_package_set_base(incomplete.as_slice(), sources.ref, pool.ref)# {
+        emit_diag(d) => record_diag(diags.ref, d),
+    }
+    std.panic.assert_eq(diags[1usize].code.*, diag_codes.E4010);
+}
+
+test template_diagnostics_distinguish_definitions_calls_and_limits {
+    let duplicate = diagnostics_for("define bad(x, x) { \$x }");
+    std.panic.assert_eq(duplicate[0usize].code.*, diag_codes.E3001);
+    let capture = diagnostics_for("define bad(x) { \$missing }");
+    std.panic.assert_eq(capture[0usize].code.*, diag_codes.E3002);
+    let arguments = diagnostics_for("define pair(x,y) { (\$x, \$y) } const v = \$pair(1);");
+    std.panic.assert_eq(arguments[0usize].code.*, diag_codes.E3003);
+    std.panic.assert_eq(arguments[0usize].labels[1usize].span.start.*, 0u32);
+    let recursive = diagnostics_for("define again(x) { \$again(\$x) } const v = \$again(42);");
+    std.panic.assert_eq(recursive[0usize].code.*, diag_codes.E3005);
+    std.panic.assert(recursive[0usize].primary.expansion.*.is_some());
+    let input = "define pair(x) { (\$x, \$x) } const v = \$pair(1);";
+    let tokens = diagnostics_for(input, .limits = MacroBudget { remaining_tokens: 2usize });
+    std.panic.assert_eq(tokens[0usize].code.*, diag_codes.E3006);
+    let steps = diagnostics_for(input, .limits = MacroBudget { remaining_steps: 1usize });
+    std.panic.assert_eq(steps[0usize].code.*, diag_codes.E3006);
+}
+
+test imported_macro_diagnostics_and_inclusion {
+    let missing = diagnostics_for("@use nowhere.*;");
+    std.panic.assert_eq(missing[0usize].code.*, diag_codes.E3007);
+    let unknown = diagnostics_for("const missing = @builtin.include_strr(\"bad\");");
+    std.panic.assert_eq(unknown[0usize].code.*, diag_codes.E3008);
+    std.panic.assert_eq(unknown[0usize].suggestions[0usize].replacement.as_str(), "include_str");
+    let ambiguous =
+        diagnostics_for("@use builtin.include_str as fetch; @use builtin.include_bytes as fetch;");
+    std.panic.assert_eq(ambiguous[0usize].code.*, diag_codes.E3009);
+    std.panic.assert_eq(ambiguous[0usize].labels[1usize].message.as_str(), "previous macro import here");
+    let malformed = diagnostics_for("const v = @builtin.include_str(12);");
+    std.panic.assert_eq(malformed[0usize].code.*, diag_codes.E3012);
+    let absent = diagnostics_for("const v = @builtin.include_str(\"not-here\");");
+    std.panic.assert_eq(absent[0usize].code.*, diag_codes.E3015);
+    let item = diagnostics_for("define bad 1 { \$0 + 1 } \$bad x");
+    std.panic.assert_eq(item[0usize].code.*, diag_codes.E3016);
+    let included =
+        diagnostics_for("@use builtin.include_str as fetch; const text = @fetch(\"package.fl\");");
+    std.panic.assert(included.is_empty());
+}
+
+test macro_diagnostics_restore_spans_and_keep_only_source_edits {
+    var sources = SourceMap<>.new();
+    var pool = StringPool<>.new();
+    let content =
+        "define one(x) { pub const \$x = 1; } define forward(x) { \$one(\$x) } \$forward(created); "
+        "const last = 7;";
+    let file = sources.add("lib.fl", content);
+    let inputs = [PackageSources.new(PackageId.new(0u16).unwrap(), sym(pool.ref, "app"), file)];
+    var base = build(inputs.as_slice(), sources.ref, pool.ref).unwrap();
+    let expanded = base.tree.expanded_file(file);
+    let records = base.tree.expansions.as_slice();
+    std.panic.assert_eq(records.len(), 2usize);
+    let len = sources.text(expanded).unwrap().len().as(u32);
+    let inside = records[1usize].output.start.* + 1u32;
+    let after = len - "last = 7;".len().as(u32);
+    let positions = [7u32, inside, after];
+    var diags = Vec<CompilerDiag<>>.new();
+    for pos in positions {
+        let site = DiagSpan.new(expanded, pos, 2u32);
+        var diag = CompilerDiag<>.new(diag_codes.E4005, .error_sev, site, "unresolved name");
+        diag.try_add_suggestion(site, "xx", "use the correct spelling").unwrap();
+        diags.push(diag);
+    }
+    restore_expansion_diagnostics(diags.ref, records);
+    std.panic.assert_eq(diags[0usize].primary.*, DiagSpan.new(file, 7u32, 2u32));
+    std.panic.assert_eq(diags[1usize].primary.file.*, file);
+    std.panic.assert_eq(diags[1usize].primary.start.*, records[0usize].call.start.*);
+    std.panic.assert_eq(diags[1usize].primary.len.*, "\$forward(created);".len().as(u32));
+    std.panic.assert_eq(diags[1usize].labels.len(), 4usize);
+    std.panic.assert(diags[1usize].primary.expansion.*.is_some());
+    std.panic.assert(diags[1usize].suggestions.is_empty());
+    std.panic.assert_eq(diags[1usize].helps[0usize].as_str(), "use the correct spelling");
+    let original = DiagSpan.new(file, (content.len() - "last = 7;".len()).as(u32), 2u32);
+    std.panic.assert_eq(diags[2usize].primary.*, original);
+    std.panic.assert_eq(diags[2usize].suggestions[0usize].span.*, original);
+}
+
+test failing_expansions_keep_their_physical_callers {
+    let inputs =
+        [
+            ("define bad(x) { \$x + * } const value = \$bad(1);", diag_codes.E3016),
+            ("define dup(x) { const \$x = 1; } const value = 2; \$dup(value);", diag_codes.E4007),
+            ("define fetch(x) { use \$x.first; } \$fetch(missing);", diag_codes.E4008),
+            (
+                "define pair(x,y) { (\$x, \$y) } define wrap(x) { \$pair(\$x) } const v = \$wrap(1);",
+                diag_codes.E3003,
+            ),
+        ];
+    for i in 0usize..inputs.len() {
+        let (source, code) = inputs[i].*;
+        let issues = diagnostics_for(source);
+        let first = issues[0usize];
+        std.panic.assert_eq(first.code.*, code);
+        std.panic.assert(first.primary.expansion.*.is_some());
+        std.panic.assert(first.labels.len() >= 2usize);
+        let span = first.primary.*;
+        let call = source.slice(span.start.as(u64), span.end().as(u64)).unwrap();
+        std.panic.assert(call.starts_with("\$"));
+        for j in 0usize..first.labels.len() {
+            std.panic.assert_eq(first.labels[j].span.file.*, span.file);
+        }
+    }
+}
+
+use construction.{MacroInput, MacroProvider, MacroRegistry}
+use luna_base.Visibility;
+use macros.{MacroCallSite, MacroErr}
+
+fn declare_constant(call: MacroCallSite, input: str) -> !MacroErr String {
+    return error MacroErr.HandlerFailed while not call.in_item_position;
+    std.fmt.format("pub const {} = 1;", input.trim())
+}
+
+fn construct(
+    input: str,
+    grammar: str,
+    .vis: Visibility = .public,
+    .cycle: bool = false,
+    .dependency: ?str = "tools",
+    .ast: bool = false,
+) -> Vec<CompilerDiag<>> {
+    var map = SourceMap<>.new();
+    var pool = StringPool<>.new();
+    let caller = map.add("app/lib.fl", input);
+    let declaration = map.add("provider/scripts/lib.fl", grammar);
+    let app = PackageId.new(0u16).unwrap();
+    let dep = PackageId.new(1u16).unwrap();
+    let namespace = sym(pool.ref, "tools");
+    let provider_package = PackageSources.new(dep, namespace, map.add("provider/src/lib.fl", ""));
+    var consumer = PackageSources.new(app, sym(pool.ref, "app"), caller);
+
+    if dependency is alias? do {
+        consumer.add_dependency(sym(pool.ref, alias), dep);
+    }
+
+    let inputs = [provider_package, consumer];
+    var registry = MacroRegistry.new();
+    let provider =
+        registry
+            .register(
+                MacroProvider {
+                    namespace: namespace,
+                    name: sym(pool.ref, "declare"),
+                    owner: dep,
+                    module_file: declaration,
+                    definition: DiagSpan.new(declaration, 0u32, grammar.len().as(u32)),
+                    visibility: vis,
+                    input: if ast {
+                        MacroInput.ast_arguments
+                    } else {
+                        MacroInput.peg(String.from_str(grammar))
+                    },
+                    handler: declare_constant,
+                },
+            );
+
+    if cycle {
+        let extra =
+            registry
+                .register(
+                    MacroProvider {
+                        namespace: namespace,
+                        name: sym(pool.ref, "other"),
+                        owner: dep,
+                        module_file: declaration,
+                        definition: DiagSpan.new(declaration, 0u32, 5u32),
+                        visibility: .public,
+                        handler: declare_constant,
+                    },
+                );
+        registry.add_dependency(provider, extra).unwrap();
+
+        registry.add_dependency(extra, provider).unwrap();
+    }
+
+    var diags = Vec<CompilerDiag<>>.new();
+    let result = build_package_set_base(inputs.as_slice(), map.ref, pool.ref, .macro_registry = registry)# {
+        emit_diag(d) => record_diag(diags.ref, d),
+    }
+
+    if diags.is_empty() {
+        var base = result.unwrap();
+        let module = base.tree.module_for_file(caller).unwrap();
+        std.panic.assert(base.tree.local(module, sym(pool.ref, "generated")).is_some());
+        std.panic.assert_eq(base.tree.expansions.len(), 1usize);
+        std.panic.assert_eq(base.tree.expansions[0usize].definition.*.unwrap().file, declaration);
+    }
+    diags
+}
+
+test construction_macro_preparation_and_execution {
+    let source = "@use tools.declare as make; @make { generated }";
+    let grammar = "Entry -> FlurryIdent;";
+    std.panic.assert(construct(source, grammar).is_empty());
+    std.panic.assert(construct("@tools.declare { generated };", grammar).is_empty());
+    std.panic.assert(construct("@use tools.*; @declare { generated }", grammar).is_empty());
+    std.panic.assert(construct("@dep.declare { generated }", grammar, .dependency = "dep").is_empty());
+    std.panic.assert(construct("@tools.declare(generated);", grammar, .ast = true).is_empty());
+    let wrong_delimiter = construct(source, grammar, .ast = true);
+    std.panic.assert_eq(wrong_delimiter[0usize].code.*, diag_codes.E3012);
+    let undeclared = construct(source, grammar, .dependency = null);
+    std.panic.assert_eq(undeclared[0usize].code.*, diag_codes.E3007);
+    let hidden = construct(source, grammar, .vis = .private_vis);
+    std.panic.assert_eq(hidden[0usize].code.*, diag_codes.E3010);
+    std.panic.assert(hidden[0usize].primary.file.* != hidden[0usize].labels[1usize].span.file.*);
+    let internal = construct("@tools.declare { generated }", grammar, .vis = .package);
+    std.panic.assert_eq(internal[0usize].code.*, diag_codes.E3010);
+    let invalid = construct(source, "Entry -> Entry;");
+    std.panic.assert_eq(invalid[0usize].code.*, diag_codes.E3013);
+    let mismatch = construct("@tools.declare { 0 }", grammar);
+    std.panic.assert_eq(mismatch[0usize].code.*, diag_codes.E3014);
+    std.panic.assert(mismatch[0usize].primary.file.* != mismatch[0usize].labels[1usize].span.file.*);
+    let failed = construct("const bad = @tools.declare { generated };", grammar);
+    std.panic.assert_eq(failed[0usize].code.*, diag_codes.E3015);
+    let cycle = construct(source, grammar, .cycle = true);
+    std.panic.assert_eq(cycle[0usize].code.*, diag_codes.E3017);
+    std.panic.assert_eq(cycle[0usize].labels.len(), 3usize);
+}
+
+test raw_source_macros_use_qualified_names_aliases_and_globs {
+    let text =
+        "@use builtin.str.raw as lines; @use builtin.str.*; const s = @lines { \" }; const t = "
+        "@raw_aligned { \" };";
+    std.panic.assert(diagnostics_for(text).is_empty());
+    std.panic.assert(diagnostics_for("fn value() -> str { @builtin.str.raw { \" { \$ } } }").is_empty());
+    let wrong = diagnostics_for("const s = @builtin.str.raa { text };");
+    std.panic.assert_eq(wrong[0usize].code.*, diag_codes.E3008);
+    std.panic.assert_eq(wrong[0usize].suggestions[0usize].replacement.as_str(), "raw");
+    let broken = diagnostics_for("const s = @builtin.str.raw { { \" }");
+    std.panic.assert_eq(broken[0usize].code.*, diag_codes.E3018);
 }

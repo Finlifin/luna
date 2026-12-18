@@ -5,6 +5,7 @@
 -}
 use ast.AstTag;
 use cursor.Cursor;
+use luna_base.diag_codes;
 use luna_lex.{TokenId, TokenKind}
 use parser.{ParseBoundary, ParseCheckpoint}
 use source_map.{FileId, SourceMap}
@@ -38,6 +39,18 @@ where
         }
 
         while true {
+            if self.peek() == TokenKind.punct_colon_colon {
+                self.path_separator()!;
+                self.member(cp, .expr_projection)!;
+                continue;
+            }
+
+            if (self.foreign_operator(floor)!) {
+                let bp = (self.peek() == TokenKind.punct_amp).select(30u8, 20u8);
+                self.infix(cp, self.peek(), bp, boundary)!;
+                continue;
+            }
+
             let op = self.peek();
             let bp = self.precedence(op, boundary);
             break while bp == 0u8 or bp < floor;
@@ -109,7 +122,11 @@ where
                 self.at(self.pos.* - 1usize).end() == current.start
                     or self.at(self.pos.* + 1usize).start == current.end()
             {
-                self.complain("comparison operator needs whitespace on both sides", .code = 2005u16)!;
+                self
+                    .complain(
+                        "comparison operator needs whitespace on both sides",
+                        .code = diag_codes.E2005,
+                    )!;
             }
         }
 
@@ -156,6 +173,26 @@ where
         let cp = self.mark();
         self.peek() match {
             .ident => self.leaf(.expr_ident),
+            .kw_match => {
+                self.bump();
+
+                let start = self.pos.*;
+                self.expr(0u8, .stop_before_outer_block)!;
+                let end = self.pos.*.saturating_sub(1usize);
+                let subject = self.snippet(self.region(start, end));
+                let edit = std.fmt.format("{} match", subject);
+                self
+                    .advice(
+                        diag_codes.E2006,
+                        self.region(cp.first_token.index(), end),
+                        "match follows its subject",
+                        "Write 'value match { ... }'.",
+                        edit.as_str(),
+                    )!;
+                self.arms(.aux_match_arm)!;
+                self.finish(cp, .expr_post_match, .focus = cp.first_token)
+            },
+
             .punct_caret => {
                 self.attrs()!;
                 self.expr(50u8, b)!;

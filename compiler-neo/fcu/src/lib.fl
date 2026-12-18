@@ -17,7 +17,7 @@ pub use flimg.{
 }
 pub use slot.{InFlightGuard, QueryErr, UnitResult, UnitSlot, UnitState, UnitTable}
 pub use verify_summary.{FnVerificationSummary, SummaryErr, VerifyFlags}
-pub use wait_graph.WaitGraph;
+pub use wait_graph.{LayoutEdge, WaitGraph, layout_cycle}
 
 pub use engine.DiagnosticBatch;
 pub use images.{compiler_abi_hash, flimg_path}

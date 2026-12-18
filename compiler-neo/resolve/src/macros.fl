@@ -8,6 +8,7 @@
     - 每次展开产出唯一 `ExpansionId` 溯源，并显式记录受管外部输入（如 `@builtin.include_str` 文件路径）
       供 `luna.lock` 与增量缓存追踪。
 -}
+use construction.MacroRegistry;
 use luna_base.{DiagSpan, ExpansionId, SymId}
 use std.mem.{Allocator, DecideAllocErr, DefaultAllocator}
 use std.prelude.*;
@@ -23,12 +24,25 @@ pub enum MacroErr {
     IncludeTooLarge,
     InvalidItemExpansion,
     TooManyExpansions,
+    InvalidTemplateDefinition,
+    InvalidTemplateBody,
+    BudgetExhausted,
+    InvalidMacroImport,
+    AmbiguousMacro,
+    InvalidAstInput,
+    InaccessibleMacro,
+    InvalidGrammar,
+    GrammarMismatch,
+    PreparationCycle,
+    HandlerFailed,
 }
 
 derive Clone, Copy, Eq, Debug for MacroErr;
 
 pub enum MacroCallKind {
     template_define,
+    builtin_raw,
+    builtin_raw_aligned,
     builtin_include_str,
     builtin_include_bytes,
     construct_macro,
@@ -67,6 +81,21 @@ use vfs_kit.Vfs;
 -- One session owns the expansion ID sequence. Source paths identify real
 -- caller files, so moving between modules never changes a relative include
 -- into a lookup under the process working directory.
+pub struct MacroBudget {
+    pub remaining_tokens: usize = 1000000usize,
+    pub remaining_steps: usize = 5000000usize,
+}
+
+derive Clone, Copy for MacroBudget;
+
+impl MacroBudget {
+    fn consume(*self, tokens: usize, steps: usize) -> !MacroErr void {
+        self.remaining_tokens.* =
+            self.remaining_tokens.*.checked_sub(tokens).ok_or(MacroErr.BudgetExhausted)!;
+        self.remaining_steps.* = self.remaining_steps.*.checked_sub(steps).ok_or(MacroErr.BudgetExhausted)!;
+    }
+}
+
 pub struct MacroExpander {
     next: u32,
 }
@@ -87,28 +116,52 @@ impl MacroExpander {
         .context: str = "",
         .caller_path: str = "",
         .depth: usize = 0usize,
+        .budget: ?*MacroBudget = null,
+        .registry: ?*MacroRegistry = null,
+        .provider_index: ?usize = null,
     ) -> !MacroErr MacroExpansion<>
     where
         outcomes
-            modify(self)
+            modify(self, budget, registry)
                 and read(input, definition, context, caller_path, .heap, .external)
                 and write(.heap, .external)
                 and kill(.heap)
                 and system(),
     {
-        return error MacroErr.ExpansionDepthExceeded while depth >= 128usize;
+        return error MacroErr.ExpansionDepthExceeded while depth >= 64usize;
+        var local = MacroBudget {}
+        let limits = budget.unwrap_or(local.ref);
+        limits.consume(0usize, 1usize)!;
+
         let id? = ExpansionId.new(self.next.*) else { return error MacroErr.TooManyExpansions; }
         var files = Vec<String>.new();
         let result = call.kind match {
-            .template_define => substitute(definition, input, call.in_item_position, context)!,
+            .template_define => substitute(definition, input, call.in_item_position, context, limits)!,
+            .builtin_raw or .builtin_raw_aligned => {
+                return error MacroErr.InvalidItemExpansion while call.in_item_position;
+                limits.consume(1usize, 1usize)!;
+
+                if call.kind == MacroCallKind.builtin_raw_aligned {
+                    quoted(align_raw(input).as_str())
+                } else {
+                    quoted(input)
+                }
+            },
+
             .builtin_include_bytes or .builtin_include_str => {
                 return error MacroErr.InvalidItemExpansion while call.in_item_position;
                 let path = include_path(caller_path, input)!;
-                let source = include(path.as_str(), call.kind)!;
+                let source = include(path.as_str(), call.kind, limits)!;
                 files.push(path);
                 source
             },
-            .construct_macro => return error MacroErr.UnknownMacro,
+
+            .construct_macro => {
+                let providers? = registry else { return error MacroErr.UnknownMacro; }
+                let index? = provider_index else { return error MacroErr.UnknownMacro; }
+                return error MacroErr.UnknownMacro while index >= providers.entries.len();
+                providers.entries[index].invoke(call, input, limits)!
+            },
         }
 
         self.next.* += 1u32;
@@ -136,7 +189,7 @@ fn include_path(caller: str, input: str) -> !MacroErr String {
     resolved
 }
 
-fn include(path: str, kind: MacroCallKind) -> !MacroErr String {
+fn include(path: str, kind: MacroCallKind, limits: *MacroBudget) -> !MacroErr String {
     let meta = std.fs.metadata(path)! {
         _ => return error MacroErr.IncludeFileMissing,
     }
@@ -148,12 +201,97 @@ fn include(path: str, kind: MacroCallKind) -> !MacroErr String {
     }
     return error MacroErr.IncludeTooLarge while bytes.len() > 16777216usize;
     if kind == MacroCallKind.builtin_include_bytes {
+        -- Each byte produces a literal and suffix, separated by commas.
+        limits.consume(1usize + 3usize * bytes.len() + bytes.is_empty().select(1usize, 0usize), 1usize)!;
         return byte_array(bytes.as_slice());
     }
     let text = String.from_utf8_vec(bytes)! {
         _ => return error MacroErr.InvalidIncludeEncoding,
     }
+    limits.consume(1usize, 1usize)!;
     quoted(text.as_str())
+}
+
+-- Keep byte-exact line endings. Indentation is a shared prefix of
+-- spaces and tabs, not a visual width computed from a tab stop.
+fn align_raw(text: str) -> String {
+    var first = 0usize;
+    var common = text.len();
+    var anchor = 0usize;
+    var start = 0usize;
+
+    while start < text.len() {
+        var end = start;
+        while end < text.len() and text.byte(end.as(u64)) != 10u8 {
+            end += 1usize;
+        }
+
+        var content = end;
+        if end < text.len() and end > start and text.byte((end - 1usize).as(u64)) == 13u8 {
+            content -= 1usize;
+        }
+
+        var prefix = start;
+        while prefix < content and (text.byte(prefix.as(u64)) == 32u8 or text.byte(prefix.as(u64)) == 9u8) {
+            prefix += 1usize;
+        }
+
+        if prefix == content {
+            if start == 0usize and end < text.len() {
+                first = end + 1usize;
+            }
+        } else {
+            if common == text.len() {
+                anchor = start;
+            }
+
+            var n = 0usize;
+            while
+                n < common
+                    and start + n < prefix
+                    and text.byte((start + n).as(u64)) == text.byte((anchor + n).as(u64))
+            {
+                n += 1usize;
+            }
+
+            common = n;
+        }
+        start = end + 1usize;
+    }
+
+    var out = String.new();
+    start = first;
+    while start < text.len() {
+        var end = start;
+
+        while end < text.len() and text.byte(end.as(u64)) != 10u8 {
+            end += 1usize;
+        }
+
+        var at = start;
+        while at < end and (text.byte(at.as(u64)) == 32u8 or text.byte(at.as(u64)) == 9u8) {
+            at += 1usize;
+        }
+
+        break while end == text.len() and at == end;
+        var width = 0usize;
+        while
+            width < common
+                and start + width < at
+                and text.byte((start + width).as(u64)) == text.byte((anchor + width).as(u64))
+        {
+            width += 1usize;
+        }
+
+        if width != common {
+            width = at - start;
+        }
+
+        let next = end + (end < text.len()).select(1usize, 0usize);
+        out.push_str(text.slice((start + width).as(u64), next.as(u64)).unwrap());
+        start = next;
+    }
+    out
 }
 
 fn quoted(text: str) -> String {

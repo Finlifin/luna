@@ -2,7 +2,7 @@
     Registration and index freezing are ordered barriers. Between them
     workers only borrow immutable source records and synchronized FCU data.
 -}
-use luna_base.DeclId;
+use luna_base.{DeclId, emit_diag}
 use luna_elab.UnitInput;
 use luna_fcu.{Fcu, ImplIndexBuilder, PerThread}
 use parallel_kit.{Control, Task, TaskGroup, ThreadPool}
@@ -133,6 +133,24 @@ fn index_impls(fc: *Fcu<>, inputs: Slice<UnitInput>) -> !DriverErr void {
     }
 }
 
+fn check_layouts(inputs: Slice<UnitInput>) -> !DriverErr void where quote fc: *Fcu {
+    -- Validate by-value layout edges only once all referenced declarations
+    -- have signatures. A bad cycle must not suppress independent files.
+    do {
+        var worker = PerThread<fc>.new(0u8);
+        var invalid = false;
+        for i in 0usize..inputs.len() {
+            let checked = luna_elab.validate_layouts(worker.ref, inputs[i].*)# {
+                emit_diag(d) => fc.report(d),
+            }
+            checked! {
+                _ => invalid = true,
+            }
+        }
+        return error DriverErr.CompilationFailed while invalid;
+    }
+}
+
 fn analyze(
     fc: *Fcu<>,
     inputs: Slice<UnitInput>,
@@ -161,6 +179,8 @@ fn analyze(
         signatures(fc, inputs, threads.ref)!;
         indexed!;
     }
+
+    check_layouts<fc>(inputs)!;
 
     -- A dirty file may also contain unchanged generator bodies. Demand
     -- them before submitting their consumers, reusing clean FCU slots.

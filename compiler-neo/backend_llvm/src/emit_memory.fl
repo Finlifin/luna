@@ -207,6 +207,7 @@ test memory_intrinsics_distinguish_integer_addresses_and_typed_pointers {
         digest: Digest256.ZERO,
     }
     var u = emit_data.test_unit(pool.ref);
+    u.unsafe_function = true;
     let ret = u.return_ty;
     u.locals.push(TypeRef.pure_core(TermId.ty_u32));
     let initial = emit_access(u.ref, info.ref, .mem_uninit, ret, Slice<IirInstId>.empty());

@@ -12,7 +12,18 @@ use std.prelude.*;
 use graph.HirNodeId;
 use ir.HirExprTag;
 use lower_item.item_kind;
-use luna_base.{BaseErr, CompilerDiag, DeclId, DiagCode, DiagSpan, Digest128, ExtraSlice, ItemRelSpan, SymId}
+use luna_base.{
+    BaseErr,
+    CompilerDiag,
+    DeclId,
+    DiagCode,
+    DiagSpan,
+    Digest128,
+    ExtraSlice,
+    ItemRelSpan,
+    SymId,
+    diag_codes,
+}
 use luna_syntax.{AstId, AstTag}
 use std.mem.{AllocErr, deliver_alloc}
 use take_view.ViewPlan;
@@ -106,6 +117,7 @@ derive Clone, Copy for Frame;
 struct Local {
     name: SymId,
     tag: HirExprTag,
+    site: DiagSpan,
 }
 
 derive Clone, Copy for Local;
@@ -138,6 +150,7 @@ where
     impl use @lower_clause.parameter_modes;
     impl use @hash.hash_steps;
     impl use @names.bindings;
+    impl use @diagnostics.validation;
     impl use @materialize.lower_nodes;
 
     ast: *AstTree<map, file, .A = AA, .allocator = aalloc>,
@@ -166,10 +179,32 @@ where
     SA :- Allocator,
     quote salloc: lift *SA,
 {
-    fn complain(*self, node: AstId, message: str) -> !AllocErr void {
+    fn location(*self, node: AstId) -> DiagSpan {
         let span = self.ast.*.rel_span(node).unwrap_or(ItemRelSpan.SYNTHETIC);
-        let loc = DiagSpan.new(file, self.origin.*.saturating_add(span.rel_start), span.rel_len);
-        self.issues.try_push(CompilerDiag<>.new(DiagCode.new(3001u16), .error_sev, loc, message))
+        DiagSpan
+            .new(
+                file,
+                self.origin.*.saturating_add(span.rel_start),
+                span.rel_len,
+                .expansion = span.expansion_id(),
+            )
+    }
+
+    fn name_site(*self, node: AstId) -> DiagSpan {
+        if self.ast.*.focus_token(node) is token? do {
+            if self.ast.*.token_span(token) is site? do {
+                return site;
+            }
+        }
+        self.location(node)
+    }
+
+    fn complain(*self, node: AstId, message: str, .code: DiagCode = diag_codes.E5002) -> !AllocErr void {
+        let span = self.location(node);
+        var diag = CompilerDiag<>.new(code, .error_sev, span, message);
+        diag.try_add_label(span, message, .is_primary = true)!;
+        diag.try_add_help(diagnostics.guidance(code))!;
+        self.issues.try_push(diag)
     }
 
     fn intern(*self, text: str) -> !AllocErr SymId {
@@ -207,6 +242,8 @@ where
     fn enter(*self, node: AstId, module: ModuleId, parent: ?DeclId, inherited: bool) -> !AllocErr void {
         let ast = self.ast.*;
         let tag = ast.tag(node).unwrap_or(AstTag.invalid);
+        self.validate(node, tag)!;
+
         let view = self.view_plan(node);
         let saved = self.locals.len();
         let saved_storage = self.storage.len();
@@ -230,7 +267,7 @@ where
         }
 
         if tag == AstTag.expr_take_view and view.is_none() {
-            self.complain(node, "unknown take view")!;
+            self.complain(node, "unknown take view", .code = diag_codes.E5001)!;
         }
 
         if

@@ -264,7 +264,10 @@ impl Walk<A, a> where A :- Allocator, quote a: lift *A {
                 let bound = machine.instance_of(self.frame.*, inst)!;
 
                 if target == self.body.*.owner.* and bound == self.frame.*.instance {
-                    run(machine, self.body.*, self.bc.*, argv.as_slice(), .instance = bound)#!
+                    -- Promote recursion to the iterative bytecode stack before
+                    -- another tree walk could consume the host thread stack.
+                    let code = engine.compile_body_to_bc(self.body.*)!;
+                    tier1.run(machine, code.ref, argv.as_slice(), .instance = bound)#!
                 } else {
                     machine.external(target, argv.as_slice(), .instance = bound)#!
                 }

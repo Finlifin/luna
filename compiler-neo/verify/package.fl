@@ -14,6 +14,7 @@ pub const PACKAGE = {
     dependencies: {
         std: { namespace: "lang.flurry" },
         luna_base: { path: "../base" },
+        luna_hir: { path: "../hir" },
         luna_pool: { path: "../pool" },
         luna_body_ir: { path: "../body_ir" },
         luna_fcu: { path: "../fcu" },

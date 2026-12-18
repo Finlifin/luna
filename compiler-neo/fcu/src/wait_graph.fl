@@ -4,11 +4,14 @@
     intra-worker calls between wait sites. The last worker closing a
     cycle fails all participants and publishes one rotated diagnostic.
 -}
-use anal_unit.AnalUnit;
-use luna_base.{CompilerDiag, DiagCode, DiagSpan}
+use anal_unit.{AnalUnit, AnalUnitKind}
+use decl_table.{DeclSource, DenseDeclTable}
+use luna_base.{CompilerDiag, DiagSpan}
+use luna_base.{DeclId, StringPool, diag_codes}
 use ready.Scheduler;
 use slot.{QueryErr, UnitSlot, UnitTable, decode, epoch, owner, state}
 use source_map.FileId;
+use std.mem.{DefaultAllocator, deliver_alloc}
 use std.prelude.*;
 use std.sync.Mutex;
 
@@ -174,28 +177,148 @@ impl WaitGraph {
         out
     }
 
-    fn diagnostics(*self) -> Vec<CompilerDiag<>> {
+    fn diagnostics(*self, decls: *DenseDeclTable, strings: *StringPool<>) -> Vec<CompilerDiag<>> {
         let guard = self.lock.lock();
         var result = Vec<CompilerDiag<>>.new();
         for i in self.emitted.*..self.cycles.len() {
             let path = self.cycles[i];
-            let key = path.get(0usize).unwrap();
-            let span = DiagSpan {
-                file: FileId.from_raw(0u32).unwrap(),
-                start: key.id,
-                len: 0u32,
-                expansion: null,
+            var anchor = DiagSpan.new(FileId.from_raw(0u32).unwrap(), 0u32, 0u32);
+
+            for j in 0usize..path.len() {
+                let src? = source_for(decls, path.get(j).unwrap()) else { continue; }
+                anchor = source_span(src);
+                break;
             }
+
             var diag =
-                CompilerDiag<>.new(DiagCode.new(4201u16), .error_sev, span, "cyclic analysis dependency");
+                CompilerDiag<>.new(diag_codes.E9001, .error_sev, anchor, "cyclic analysis dependency");
             for j in 0usize..path.len() {
                 let elem = path.get(j).unwrap();
-                let note = std.fmt.format("unit {}.{}.{}", elem.kind, elem.sub, elem.id);
-                diag.ref.notes.push(note);
+                let next = path.get((j + 1usize) % path.len()).unwrap();
+                let name = unit_name(decls, strings, elem);
+                let dependency = unit_name(decls, strings, next);
+                let note = std.fmt.format("{} depends on {}", name.as_str(), dependency.as_str());
+                deliver_alloc<DefaultAllocator.default>(diag.try_add_note(note.as_str()));
+
+                if source_for(decls, elem) is src? do {
+                    deliver_alloc<
+                        DefaultAllocator.default>(diag.try_add_label(source_span(src), note.as_str()));
+                }
             }
+
+            deliver_alloc<
+                DefaultAllocator.default>(
+                diag
+                    .try_add_help(
+                        "break the cycle by moving a shared definition outside this dependency chain",
+                    ),
+            );
             result.push(diag);
         }
+
         self.emitted.* = self.cycles.len();
         result
     }
+}
+
+-- Only declaration-backed queries use a declaration as their primary key.
+fn source_for(decls: *DenseDeclTable, unit: AnalUnit) -> ?DeclSource {
+    let kind = AnalUnitKind.from_code(unit.kind)?;
+    if kind matches .package_attrs or .module_exports or .impl_bucket or .open_instance or .codegen_unit {
+        return null;
+    }
+    decls.source(DeclId.new(unit.id)?)
+}
+
+fn source_span(src: DeclSource) -> DiagSpan =
+    src.declaration.unwrap_or(DiagSpan.new(src.file, src.byte_origin, 0u32));
+
+fn unit_name(decls: *DenseDeclTable, strings: *StringPool<>, unit: AnalUnit) -> String<> {
+    let kind = AnalUnitKind.from_code(unit.kind) match {
+        .decl_sig? => "signature",
+        .fn_body? or .fn_verify? => "function",
+        .nominal_layout? or .nominal_header? => "type",
+        .const_val? or .static_decl? => "initializer",
+        .alias_def? => "type alias",
+        .trait_header? or .trait_assoc? => "trait",
+        .impl_header? or .impl_bucket? => "implementation",
+        .module_exports? => "module exports",
+        .package_attrs? => "package attributes",
+        .fn_default? or .field_default? or .type_default? => "default value",
+        _ => "definition",
+    }
+    if source_for(decls, unit) is src? do {
+        if strings.get(src.owner.name) is name? do {
+            return std.fmt.format("{} `{}`", kind, name) while not name.is_empty();
+        }
+    }
+    String<>.from_str(kind)
+}
+
+-- The layout query can prove a cycle before it needs a second worker.
+-- Its dependency edges carry the field and the exact source type, so a
+-- specific indirection can be suggested without rewriting a declaration.
+pub struct LayoutEdge {
+    pub owner: DeclId,
+    pub name: ?luna_base.SymId,
+    pub field: DiagSpan,
+    pub type_site: ?DiagSpan,
+}
+
+derive Clone, Copy for LayoutEdge;
+
+pub fn layout_cycle(fc: *fcu.Fcu<>, anchor: DiagSpan, path: Slice<LayoutEdge>) -> CompilerDiag<> {
+    let root = fc.decls.metadata(path[0usize].owner.*).unwrap();
+    let name = fc.strings.get(root.name).unwrap_or("_");
+    let message = std.fmt.format("recursive type `{}` has infinite size", name);
+    var diag = CompilerDiag<>.new(diag_codes.E2102, .error_sev, anchor, message.as_str());
+    var chain = String<>.new();
+    var edit: ?DiagSpan = null;
+
+    for i in 0usize..path.len() {
+        let edge = path[i].*;
+        let meta = fc.decls.metadata(edge.owner).unwrap();
+        let owner = fc.strings.get(meta.name).unwrap_or("_");
+        let field = fc.strings.get(edge.name.unwrap_or(luna_base.SymId.empty)).unwrap_or("");
+        chain.push_str(owner);
+
+        if not field.is_empty() {
+            chain.push_str(".");
+            chain.push_str(field);
+        }
+
+        chain.push_str(" -> ");
+        let next = path[(i + 1usize) % path.len()].owner.*;
+        let target = fc.strings.get(fc.decls.metadata(next).unwrap().name).unwrap_or("_");
+        let label = std.fmt.format("contains `{}` by value", target);
+        deliver_alloc<DefaultAllocator.default>(diag.try_add_label(edge.field, label.as_str()));
+
+        if edit.is_none() and meta.kind != .packed_bit {
+            if edge.type_site is span? do {
+                if span.expansion.is_none() and span.len > 0u32 {
+                    edit = DiagSpan.new(span.file, span.start, 0u32);
+                }
+            }
+        }
+    }
+
+    chain.push_str(name);
+    deliver_alloc<DefaultAllocator.default>(diag.try_add_note(chain.as_str()));
+    deliver_alloc<
+        DefaultAllocator.default>(
+        diag.try_add_help("break the cycle with a pointer or another indirection"),
+    );
+
+    if edit is span? do {
+        deliver_alloc<DefaultAllocator.default>(
+            diag
+                .try_add_suggestion(
+                    span,
+                    "*",
+                    "store this field through a pointer",
+                    .applicability = "maybe-incorrect",
+                ),
+        );
+    }
+    diag
 }

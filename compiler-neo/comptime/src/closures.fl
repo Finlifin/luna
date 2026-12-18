@@ -185,19 +185,16 @@ impl:environment Vm {
         args: Slice<ComptimeVal>,
     ) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr ComptimeVal {
         let bc = self.load_code(id)#!;
-        self.enter_closure(bc.ref, v, args)#
+        tier1.run(self, bc.ref, args, .closure = v)#
     }
 
-    fn enter_closure(
+    fn open_closure(
         *self,
         bc: *ComptimeBc<>,
         v: ComptimeVal,
         args: Slice<ComptimeVal>,
-    ) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr ComptimeVal {
-        let owner = self.closure_owner(v)!;
-        if owner != bc.owner.* {
-            return self.foreign_closure(owner, v, args)#;
-        }
+    ) -> !ComptimeErr Tuple<Frame, usize> {
+        return error ComptimeErr.InvalidBody while self.closure_owner(v)! != bc.owner.*;
         var f = self.enter(bc.num_regs.*.as(usize) + bc.spill_slots.*.as(usize))!;
         f.closure = v;
         for i in 1usize..bc.consts.len() {
@@ -209,9 +206,7 @@ impl:environment Vm {
             let inst = bc.code.get(pc).unwrap();
             if inst.op == RawOp.closure.code() and inst.payload.as(u32) == expr {
                 let entry = raw(bc.code.get(pc + 1usize).unwrap()).as(usize);
-                let result = tier1.execute(self, bc, f, entry)#!;
-                self.leave(f);
-                return result;
+                return (f, entry);
             }
             pc += 5usize + raw(bc.code.get(pc + 4usize).unwrap()).as(usize);
         }

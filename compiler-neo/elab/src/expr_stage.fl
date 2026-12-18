@@ -151,27 +151,29 @@ fn open_comptime_call(
 impl:staged Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     fn record_events(*self, events: *Vec<host.Event>) -> !ElabErr void {
         let u = self.unit.*;
-        let origin = host.initial_span(fc, u.owner.*);
         let site = self.input.*.span(self.site.*);
         var failed = false;
         for i in 0usize..events.len() {
             let row = events.get(i).unwrap();
-            let msg = fc.strings.get(row.msg).unwrap_or("comptime diagnostic");
-            let pos = infra_eval.event_span(origin, site, row.span);
-            let code = luna_base.DiagCode.new(row.warn.select(5221u16, 5222u16));
-            u
-                .deferred_diags
-                .push(
-                    luna_base
-                        .CompilerDiag<>
-                        .new(code, if row.warn { .warning } else { .error_sev }, pos, msg),
-                );
-            failed = failed or not row.warn;
+            let diag = infra_eval.event_diag(fc, row, site);
+            if row.warn {
+                u.deferred_diags.push(diag);
+            } else {
+                -- The fold itself failed. Record its cause alongside the
+                -- expression so callers do not synthesize a second error.
+                self.issues.push(diag);
+                failed = true;
+            }
         }
         return error ElabErr.ComptimeFailed while failed;
     }
 
-    fn fold_term(*self, root: ExprId) -> !ElabErr TermId {
+    fn fold_term(
+        *self,
+        root: ExprId,
+        .failure: ?luna_base.DiagCode = null,
+        .at: ?luna_base.DiagSpan = null,
+    ) -> !ElabErr TermId {
         var budget = VmBudget.default_budget();
         let pt = self.pt.*;
         let u = self.unit.*;
@@ -182,11 +184,22 @@ impl:staged Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         u.budgets.steps.* = budget.max_steps;
         self.record_events(events.ref)!;
         answer! {
-            _ => return error ElabErr.ComptimeFailed,
+            cause => {
+                let fallback? = failure else { return error ElabErr.ComptimeFailed; }
+                let code = infra_eval.failure_code(cause, fallback);
+                return error self.reject(.ComptimeFailed, code, host.failure(cause), .at = at);
+            },
         }
     }
 
-    fn fold_call(*self, n: HirNode, root: ExprId, mark: luna_body_ir.BodyMark) -> !ElabErr ExprId {
+    fn fold_call(
+        *self,
+        n: HirNode,
+        root: ExprId,
+        mark: luna_body_ir.BodyMark,
+        .failure: luna_base.DiagCode = luna_base.diag_codes.E2501,
+        .at: ?luna_base.DiagSpan = null,
+    ) -> !ElabErr ExprId {
         let t = self.value_type(root);
         return error ElabErr.InvalidCall while t.has_runtime_env();
         return root while self.checking_inline.*;
@@ -196,7 +209,7 @@ impl:staged Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         }
         let before = self.unit.*.body.checkpoint();
         let entry = self.finish_steps(n, bindings.as_slice(), root)!;
-        let folded = self.fold_term(entry);
+        let folded = self.fold_term(entry, .failure = failure, .at = at);
         self.unit.*.body.rollback(before);
         let term = folded!;
         let u = self.unit.*;
@@ -225,14 +238,29 @@ impl:staged Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     }
 
     fn splice_pattern(*self, n: HirNode, subject: TypeRef) -> !ElabErr PatId {
+        let origin = self.child(n, n.children.len_usize() - 1usize)!;
+        if self.holes.*.is_none() and self.phase() == .comptime_phase {
+            return error self
+                .reject(
+                    ElabErr.InvalidPattern,
+                    luna_base.diag_codes.E2405,
+                    "runtime pattern code cannot be spliced inside a `comptime` context",
+                    .hint = "splice the pattern in a runtime function or inside a quote",
+                    .at = self.input.*.span(origin),
+                );
+        }
+
         self.hole()!;
         let mark = self.unit.*.body.checkpoint();
-        let origin = self.child(n, n.children.len_usize() - 1usize)!;
         let before = self.staging.*;
+        let site = self.site.*;
         self.staging.* = true;
 
-        let code = self.check(origin, null)!;
+        let checked = self.check(origin, null);
         self.staging.* = before;
+        self.site.* = site;
+
+        let code = checked!;
         let t = self.value_type(code);
         return error ElabErr.TypeMismatch while fc.pool.tag_of(t.core) != RawTermTag.code_pattern;
 
@@ -247,7 +275,16 @@ impl:staged Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         for i in 0usize..outputs.len() {
             let name = outputs.get(i).unwrap();
             for j in 0usize..i {
-                return error ElabErr.InvalidPattern while outputs.get(j) == name;
+                if outputs.get(j) == name {
+                    return error self
+                        .binding_failure(
+                            ElabErr.InvalidPattern,
+                            luna_base.diag_codes.E2404,
+                            name,
+                            self.input.*.span(site),
+                            origin,
+                        );
+                }
             }
 
             let out = self.runtime_port(self.signature_term(t.core, 3usize + i * 2usize)!)!;

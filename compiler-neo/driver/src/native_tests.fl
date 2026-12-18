@@ -205,11 +205,11 @@ test quote_storage_uses_exactly_the_non_global_parameters {
     let bad = engine.execute_semantic(.check_cmd, req).unwrap();
     std.panic.assert_eq(bad.exit_code, 1i32);
     std.panic.assert(not bad.diagnostics.is_empty());
-    std.panic.assert_eq(bad.diagnostics[0usize].code.*, luna_base.DiagCode.new(7301u16));
+    std.panic.assert_eq(bad.diagnostics[0usize].code.*, luna_base.diag_codes.E7301);
     req.path = "compiler-neo/driver/fixtures/wave5/wrong_allocator.fl";
     let mismatch = engine.execute_semantic(.check_cmd, req).unwrap();
     std.panic.assert_eq(mismatch.exit_code, 1i32);
-    std.panic.assert_eq(mismatch.diagnostics[0usize].code.*.number, 5101u16);
+    std.panic.assert_eq(mismatch.diagnostics[0usize].code.*.number, 6004u16);
 }
 
 test external_declarations_share_the_definition_calling_convention {
@@ -276,11 +276,15 @@ test invalid_optional_witnesses_cannot_reach_llvm {
         std.fs.write_str(request.path, source.as_str()).unwrap();
         let checked = engine.execute_semantic(.check_cmd, request).unwrap();
         std.panic.assert_eq(checked.exit_code, 1i32);
-        std.panic.assert_eq(checked.diagnostics[0usize].code.*.number, 5201u16);
+        std
+            .panic
+            .assert_eq(checked.diagnostics[0usize].code.*.number, (i == 0usize).select(2902u16, 2202u16));
         let reply = engine.execute_semantic(.dump_cmd(.llvm), request).unwrap();
         std.fs.remove_file(request.path).unwrap();
         std.panic.assert_eq(reply.exit_code, 1i32);
-        std.panic.assert_eq(reply.diagnostics[0usize].code.*.number, 5201u16);
+        std
+            .panic
+            .assert_eq(reply.diagnostics[0usize].code.*.number, (i == 0usize).select(2902u16, 2202u16));
         std.panic.assert(reply.payload.as_str().is_empty());
     }
 }

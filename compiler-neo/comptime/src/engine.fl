@@ -131,8 +131,8 @@ pub enum HostObserveReply {
 }
 
 pub enum ComptimeSideEffect {
-    emit_compile_err { span: ItemRelSpan, msg: SymId },
-    emit_compile_warn { span: ItemRelSpan, msg: SymId },
+    emit_compile_err { owner: DeclId, span: ItemRelSpan, msg: SymId },
+    emit_compile_warn { owner: DeclId, span: ItemRelSpan, msg: SymId },
     stage_synth_def(luna_fcu.SynthDeclKey),
     stage_definition(luna_fcu.SynthDefinition),
     stage_synth_struct { owner_unit_id: u32, site_seq: u32, canonical_hash: Digest128 },

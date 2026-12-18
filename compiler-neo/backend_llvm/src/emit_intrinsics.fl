@@ -17,7 +17,15 @@ impl:intrinsics Writer {
         let variant = self.frame.unit.*.extra_slice()[c.bindings.start_usize() + 1usize].*;
         for i in 0usize..info.intrinsics.len() {
             let row = info.intrinsics.get(i).unwrap();
-            return row.operation while row.family == c.target and row.variant == variant;
+            continue while row.family != c.target or row.variant != variant;
+            return error LlvmBackendErr.VerificationFailed while self
+                .frame
+                .unit
+                .*
+                .extra_slice()[c.bindings.start_usize() + 2usize]
+                .*
+                != row.operation.code();
+            return row.operation;
         }
         error LlvmBackendErr.UnsupportedIirOp
     }
@@ -263,10 +271,11 @@ test intrinsic_family_is_selected_by_declaration_and_variant {
     info.intrinsics.push(CodegenIntrinsic { family: family, variant: 2u32, operation: .count_ones });
     var pool = SemanticPool<>.new();
     var u = emit_data.test_unit(pool.ref);
+    u.unsafe_function = true;
     let origin = ItemRelSpan.direct(1u32, 1u32).unwrap();
     let a = u.append(RawIirOp.lit_u64, 0x8000_0005u64, u.return_ty, RuntimeEnvId.empty, origin);
     let inputs = [a];
-    let aux = [family.raw_u32(), 2u32, u32.MAX, 0u32];
+    let aux = [family.raw_u32(), 2u32, IntrinsicOperation.count_ones.code(), 0u32];
     let data = u.encode(inputs.as_slice(), aux.as_slice());
     u.root = u.append(RawIirOp.intrinsic_op, data, u.return_ty, RuntimeEnvId.empty, origin);
     emit_data.execute(pool.ref, u, 3i32, .info = info.ref);
@@ -285,6 +294,7 @@ test wrapping_intrinsics_reduce_counts_before_native_shifts {
     info.intrinsics.push(CodegenIntrinsic { family: family, variant: 7u32, operation: .wrapping_shl });
     info.intrinsics.push(CodegenIntrinsic { family: family, variant: 3u32, operation: .wrapping_add });
     var u = emit_data.test_unit(pool.ref);
+    u.unsafe_function = true;
     let span = ItemRelSpan.direct(1u32, 1u32).unwrap();
     let a = u.append(RawIirOp.lit_u64, 0xffff_ffffu64, u.return_ty, RuntimeEnvId.empty, span);
     let b = u.append(RawIirOp.lit_u64, 22u64, u.return_ty, RuntimeEnvId.empty, span);

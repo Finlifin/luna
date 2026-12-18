@@ -33,6 +33,11 @@ impl:binders Binder {
             return self.resolve(ty);
         }
         let node = hir.node(id).unwrap();
+
+        -- An unannotated angle parameter denotes a type parameter.
+        return TermId.ty_type while self.owner.item_tag.* == .nf_head
+            and node.name.is_some()
+            and (node.element matches .clause(.parameter));
         return error ElabErr.InvalidType while node.name.is_some();
         let inner = self.receiver()!;
         if has(node.flags, 512u16) {

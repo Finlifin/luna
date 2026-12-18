@@ -922,6 +922,43 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         let callee = invoke.callee;
         let core = self.value_type(callee).core;
         let target_decl = static_target(self.unit.*.body.body, callee, invoke.witness.is_some())!;
+
+        if target_decl is declared? do {
+            if fc.decls.source(declared) is source? do {
+                let owner = self.input.*.owner(self.source_owner()).ok_or(ElabErr.InvalidDeclaration)!;
+                if
+                    source.owner.modifiers.is_spec
+                        and not self.checking_contract.*
+                        and not owner.modifiers.is_spec
+                        and self.phase() == .runtime_phase
+                {
+                    return error self
+                        .reject(
+                            .InvalidCall,
+                            luna_base.diag_codes.E2253,
+                            "cannot call a `spec` function from runtime code",
+                            .hint = "use the specification in a contract or provide a runtime function",
+                        );
+                }
+            }
+        } else if not self.unsafe_access() {
+            var item = core;
+
+            while fc.pool.tag_of(item) == RawTermTag.pure_function {
+                item = TermId.from_raw(fc.pool.data_of(item)).ok_or(ElabErr.InvalidType)!;
+            }
+
+            if fc.pool.tag_of(item) == RawTermTag.unsafe_function {
+                return error self
+                    .reject(
+                        .InvalidCall,
+                        luna_base.diag_codes.E2262,
+                        "calling an unsafe function pointer requires an `unsafe` context",
+                        .hint = "verify the callee's safety requirements and use an unsafe block",
+                    );
+            }
+        }
+
         var sig = self.callable(core).ok_or(ElabErr.InvalidCall)!;
         let count = fc.pool.extra_word(sig, 1usize).unwrap().as(usize);
         var clauses = Clauses.new(self.input.*);
@@ -958,7 +995,31 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
 
         var items = Vec<HirNodeId>.new();
         let c_variadic = fc.pool.variadic_arity(sig).is_some();
-        self.order_args(n, count, clauses.input, params, args.ref, items.ref, .c_variadic = c_variadic)!;
+        self.order_args(n, count, clauses.input, params, args.ref, items.ref, .c_variadic = c_variadic)! {
+            err => {
+                let msg =
+                    std.fmt.format("arguments do not match the callable signature ({} parameters)", count);
+                var d =
+                    luna_base
+                        .CompilerDiag<>
+                        .new(
+                            luna_base.diag_codes.E2267,
+                            .error_sev,
+                            self.input.*.span(candidate),
+                            msg.as_str(),
+                        );
+                if clauses.input.default_owner is decl? do {
+                    let source = clauses.input.owner(decl).unwrap();
+                    let signature = type_display.TypePrinter { fc: fc, owner: decl, input: clauses.input }
+                    diagnostics
+                        .label(d.ref, clauses.input.span(source.node), signature.format(ty(core)).as_str());
+                }
+
+                diagnostics.help(d.ref, "check the number and names of the supplied arguments");
+                self.issues.push(d);
+                return error err;
+            },
+        }
 
         if target_decl is decl? do {
             if self.collection_call(n, decl, sig, args.as_slice())! is value? do {
@@ -1106,7 +1167,14 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
 
             if clauses.input.owner(decl) is owner? do {
                 if owner.modifiers.is_comptime {
-                    return self.fold_call(n, call, mark);
+                    return self
+                        .fold_call(
+                            n,
+                            call,
+                            mark,
+                            .failure = luna_base.diag_codes.E2502,
+                            .at = self.input.*.span(candidate),
+                        );
                 }
             }
         }
@@ -1123,6 +1191,15 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         -- The failure site belongs to the callee. Keep its file selected
         -- until the enclosing checker has resolved the diagnostic span.
         let result = self.check(arg.source, expected)!;
+        if self.value_type(result).core == TermId.ty_noreturn {
+            return error self
+                .reject(
+                    .InvalidCall,
+                    luna_base.diag_codes.E2254,
+                    "default argument supplier may diverge",
+                    .hint = "supply the argument explicitly or make the default return a value",
+                );
+        }
         self.input.* = previous;
         self.scope_start.* = mark;
         result

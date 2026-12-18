@@ -5,7 +5,15 @@
 use arguments.Arguments;
 use cli.EXIT_FAIL;
 use luna_driver.{DriverCommand, SemanticRequest}
-use luna_driver.{DriverEngine, DriverResponse, Json, OutputFormat, SessionOptions, json_quote}
+use luna_driver.{
+    DriverEngine,
+    DriverResponse,
+    Json,
+    OutputFormat,
+    SessionOptions,
+    diagnostic_report,
+    json_quote,
+}
 use std.io.Reader;
 use std.prelude.*;
 
@@ -52,11 +60,15 @@ fn apply_overlay(engine: *DriverEngine<>, flag: str, value: str) -> bool {
 }
 
 fn output_format(name: str) -> ?OutputFormat {
-    name match {
+    var lower = String<>.new();
+    for ch in name.trim().chars() {
+        lower.push_char(ch.to_ascii_lowercase());
+    }
+    lower.as_str() match {
         "json" => .json,
-        "jsonl" => .jsonl,
-        "text" or "flurry" => .text,
-        "concise" => .concise,
+        "jsonl" or "ndjson" => .jsonl,
+        "text" or "flurry" or "human" => .text,
+        "short" or "compact" or "concise" => .concise,
         _ => null,
     }
 }
@@ -130,126 +142,76 @@ fn request(args: *Arguments) -> &args ?Request {
     }
 }
 
-fn diagnostic(result: *DriverResponse<>, i: usize, concise: bool) -> String<> {
-    let diag = result.diagnostics[i];
-    let span = diag.primary.*;
-    let path = result.sources.name(span.file).unwrap_or("");
-    let (line, col) = luna_driver.coordinate(result.sources, span.file, span.start.as(usize))! {
-        _ => (0usize, 0usize),
-    }
+fn show(
+    result: DriverResponse<>,
+    opts: SessionOptions,
+    command: str,
+    start: std.time.Instant,
+    .payload_envelope: bool = false,
+) -> i32 {
+    if result.diagnostics.is_empty() and command != "check" {
+        -- A dump or inspector has its own successful payload contract.
+        -- Keep it deterministic and separate from timed diagnostic reports.
+        if payload_envelope and (opts.format matches .json or .jsonl) {
+            var out = String<>.from_str("{");
 
-    let code = diag.code.number.*;
-    if concise {
-        return std
-            .fmt
-            .format("{}:{}:{}: E{}: {}", path, line + 1usize, col + 1usize, code, diag.message.as_str());
-    }
+            if opts.format == .json {
+                out.push_str("\"diagnostics\":[],");
+            }
 
-    var out = String<>.from_str("{\"code\":\"E");
-    std.fmt.format_into(out.ref, "{}\",\"path\":", code);
-    json_quote(out.ref, path);
-    out.push_str(",\"severity\":");
+            std
+                .fmt
+                .format_into(
+                    out.ref,
+                    "\"exit_code\":{},\"diagnostic_count\":0,\"output\":",
+                    result.exit_code,
+                );
+            json_quote(out.ref, result.payload.as_str());
+            out.push_char('}');
+            println("{}", out.as_str())! {
+                _ => return EXIT_FAIL,
+            }
 
-    let severity = diag.severity.* match {
-        .error_sev => "error",
-        .warning => "warning",
-        .note => "note",
-        .help => "help",
-    }
-
-    json_quote(out.ref, severity);
-    std
-        .fmt
-        .format_into(
-            out.ref,
-            ",\"line\":{},\"column\":{},\"start\":{},\"length\":{},\"message\":",
-            line + 1usize,
-            col + 1usize,
-            span.start,
-            span.len,
-        );
-    json_quote(out.ref, diag.message.as_str());
-    out.push_str(luna_driver.diagnostic_details(result.sources, diag).as_str());
-    out.push_char('}');
-    out
-}
-
-fn show(result: DriverResponse<>, opts: SessionOptions, .payload_envelope: bool = false) -> i32 {
-    let structured = payload_envelope and (opts.format matches .json or .jsonl);
-    if result.diagnostics.is_empty() and not structured {
+            return result.exit_code;
+        }
         print("{}", result.payload.as_str())! {
             _ => return EXIT_FAIL,
         }
+
         return result.exit_code;
     }
-    show_report(result, opts)
-}
 
-fn show_report(result: DriverResponse<>, opts: SessionOptions) -> i32 {
-    let count = opts.max_diagnostics.min(result.diagnostics.len());
-    let structured = opts.format == .json or opts.format == .jsonl;
-    var out = String<>.new();
-    var stderr = std.io.stderr();
-
-    if structured and opts.format == .json {
-        out.push_str("{\"diagnostics\":[");
-    }
-
-    for i in 0usize..count {
-        if structured {
-            if i != 0usize and opts.format == .json {
-                out.push_char(',');
-            }
-
-            out.push_str(diagnostic(result.ref, i, false).as_str());
-            if opts.format == .jsonl {
-                out.push_char('\n');
-            }
-            continue;
-        }
-
-        if opts.format == .concise {
-            eprintln("{}", diagnostic(result.ref, i, true))! {
-                _ => return EXIT_FAIL,
-            }
-            continue;
-        }
-
-        let diag = result.diagnostics.get_ref(i).unwrap();
-        luna_base
-            .render_diag_to_writer(
-                diag,
-                result.ref.sources,
-                stderr.ref,
-                .color = if opts.no_ansi { .never } else { .auto },
-            )! {
+    let micros = start.elapsed().as_micros().as(u64);
+    let report = diagnostic_report(result.ref, command, opts.format, opts.max_diagnostics, micros);
+    if opts.format matches .json or .jsonl {
+        print("{}", report.as_str())! {
             _ => return EXIT_FAIL,
         }
+
+        return result.exit_code;
     }
 
-    let payload = result.payload.as_str();
-    if structured {
-        if opts.format == .json {
-            out.push_str("],");
-        } else {
-            out.push_char('{');
+    if opts.format == .text {
+        var stderr = std.io.stderr();
+        for i in 0usize..opts.max_diagnostics.min(result.diagnostics.len()) {
+            let diag = result.diagnostics.get_ref(i).unwrap();
+            luna_base
+                .render_diag_to_writer(
+                    diag,
+                    result.ref.sources,
+                    stderr.ref,
+                    .color = if opts.no_ansi { .never } else { .auto },
+                )! {
+                _ => return EXIT_FAIL,
+            }
         }
-
-        std
-            .fmt
-            .format_into(
-                out.ref,
-                "\"exit_code\":{},\"diagnostic_count\":{},\"output\":",
-                result.exit_code,
-                result.diagnostics.len(),
-            );
-        json_quote(out.ref, payload);
-        out.push_str("}\n");
-    } else {
-        out.push_str(payload);
     }
 
-    print("{}", out.as_str())! {
+    eprint("{}", report.as_str())! {
+        _ => return EXIT_FAIL,
+    }
+
+    print("{}", result.payload.as_str())! {
         _ => return EXIT_FAIL,
     }
     result.exit_code

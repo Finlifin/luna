@@ -5,12 +5,49 @@ use luna_pool.{SemanticPool, TermId}
 use std.prelude.*;
 use val.ComptimeVal;
 
-fn run(
+use luna_base.DeclId;
+
+-- The interpreter owns its call stack. A call suspends only register
+-- indices and values, never a pointer into a resizable bytecode vector.
+struct Progress {
+    frame: Frame,
+    pc: usize,
+    fuel: u64,
+    result: ComptimeVal = ComptimeVal.UNINIT,
+}
+
+derive Clone, Copy for Progress;
+
+struct Caller {
+    saved: Progress,
+    arguments: Vec<ComptimeVal>,
+    destination: u32,
+    loaded: bool,
+}
+
+enum Boundary {
+    finished(ComptimeVal),
+    invoke {
+        target: DeclId,
+        instance: ?TermId,
+        closure: ?ComptimeVal,
+        arguments: Vec<ComptimeVal>,
+        destination: u32,
+    },
+}
+
+fn start(
     vm: *Vm,
     bc: *ComptimeBc<>,
     args: Slice<ComptimeVal>,
-    .instance: ?TermId = null,
-) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr ComptimeVal {
+    instance: ?TermId,
+    closure: ?ComptimeVal,
+) -> !ComptimeErr Progress {
+    let fuel = vm.budget.max_steps.*.saturating_mul(64u64).saturating_add(64u64);
+    if closure is value? do {
+        let (frame, entry) = vm.open_closure(bc, value, args)!;
+        return Progress { frame: frame, pc: entry, fuel: fuel }
+    }
     var pc = 0usize;
     let params = take(bc, pc.ref)!;
     return error ComptimeErr.InvalidBody while args.len() != params.as(usize) or bc.consts.is_empty();
@@ -23,9 +60,77 @@ fn run(
         let val = if j <= args.len() { args[j - 1usize].* } else { ComptimeVal.UNINIT }
         vm.local(vm.specialize(f, bc.consts.get(j).unwrap())!, val)!;
     }
-    let value = execute(vm, bc, f, pc)#!;
-    vm.leave(f);
-    value
+    Progress { frame: f, pc: pc, fuel: fuel }
+}
+
+fn run(
+    vm: *Vm,
+    bc: *ComptimeBc<>,
+    args: Slice<ComptimeVal>,
+    .instance: ?TermId = null,
+    .closure: ?ComptimeVal = null,
+) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr ComptimeVal {
+    var current = start(vm, bc, args, instance, closure)!;
+    var callers = Vec<Caller>.new();
+    var codes = Vec<ComptimeBc<>>.new();
+
+    while true {
+        let boundary = if codes.is_empty() {
+            advance(vm, bc, current.ref)#!
+        } else {
+            advance(vm, codes[codes.len() - 1usize], current.ref)#!
+        }
+
+        boundary match {
+            .finished(ret) => {
+                vm.leave(current.frame);
+
+                let caller? = callers.pop() else { return ret; }
+                if caller.loaded {
+                    codes.truncate(codes.len() - 1usize);
+                }
+
+                current = caller.saved;
+                for i in 0usize..caller.arguments.len() {
+                    let arg = caller.arguments.get(i).unwrap();
+
+                    if arg.as_slot_ref().is_some() {
+                        vm.release_receiver(arg)!;
+                    }
+                }
+
+                vm.put(current.frame, caller.destination, ret)!;
+            },
+            .invoke { target, instance: bound, closure: captured, arguments, destination } => {
+                return error ComptimeErr.CallDepthExceeded while vm.depth.* >= vm.budget.max_call_depth.*;
+
+                let owner = if codes.is_empty() { bc.owner.* } else { codes[codes.len() - 1usize].owner.* }
+                let load = target != owner or (captured.is_none() and bound != current.frame.instance);
+                if load {
+                    let next = vm.load_code(target, .instance = bound)#!;
+                    codes.push(next);
+                }
+
+                let next = if codes.is_empty() {
+                    start(vm, bc, arguments.as_slice(), bound, captured)!
+                } else {
+                    start(vm, codes[codes.len() - 1usize], arguments.as_slice(), bound, captured)!
+                }
+
+                callers
+                    .push(
+                        Caller {
+                            saved: current,
+                            arguments: arguments,
+                            destination: destination,
+                            loaded: load,
+                        },
+                    );
+                current = next;
+            },
+        }
+    }
+    error ComptimeErr.InvalidBody
 }
 
 fn read_instruction(bc: *ComptimeBc<>, cursor: *usize, tail: *Vec<u32>) -> !ComptimeErr Inst {
@@ -49,16 +154,16 @@ fn read_instruction(bc: *ComptimeBc<>, cursor: *usize, tail: *Vec<u32>) -> !Comp
     Inst { op: op, dst: dst, x: x, y: y, ty: ty }
 }
 
-fn execute(
+fn advance(
     vm: *Vm,
     bc: *ComptimeBc<>,
-    f: Frame,
-    start: usize,
-) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr ComptimeVal {
-    var pc = start;
-    var result = ComptimeVal.UNINIT;
+    active: *Progress,
+) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr Boundary {
+    let f = active.frame.*;
+    var pc = active.pc.*;
+    var result = active.result.*;
     var tail = Vec<u32>.new();
-    var fuel = vm.budget.max_steps.*.saturating_mul(64u64).saturating_add(64u64);
+    var fuel = active.fuel.*;
 
     while pc < bc.code.len() {
         return error ComptimeErr.StepBudgetExhausted while fuel == 0u64;
@@ -101,31 +206,28 @@ fn execute(
                 pc = y.as(usize);
             },
 
-            op == HALT => return result,
+            op == HALT => return Boundary.finished(result),
             op == 40u8 or op == 41u8 or op == 155u8 => {
                 let closure = vm.is_closure(f, inst)!;
                 let argv = vm.arguments(f, tail.as_slice())!;
-                let ret = if closure is value? do {
-                    vm.enter_closure(bc, value, argv.as_slice())#!
+                let target = if closure is value? do {
+                    vm.closure_owner(value)!
                 } else {
-                    let target = vm.callable(f, inst)!;
-                    let bound = vm.instance_of(f, inst)!;
-
-                    if target == bc.owner.* and bound == f.instance {
-                        run(vm, bc, argv.as_slice(), .instance = bound)#!
-                    } else {
-                        vm.external(target, argv.as_slice(), .instance = bound)#!
-                    }
+                    vm.callable(f, inst)!
                 }
 
-                for i in 0usize..argv.len() {
-                    let arg = argv.get(i).unwrap();
-                    if arg.as_slot_ref().is_some() {
-                        vm.release_receiver(arg)!;
-                    }
-                }
+                let bound: ?TermId = if closure.is_some() { null } else { vm.instance_of(f, inst)! }
+                active.pc.* = pc;
+                active.result.* = result;
+                active.fuel.* = fuel;
 
-                vm.put(f, inst.dst, ret)!;
+                return Boundary.invoke {
+                    target: target,
+                    instance: bound,
+                    closure: closure,
+                    arguments: argv,
+                    destination: inst.dst,
+                }
             },
             else => vm.apply(f, inst, tail.as_slice())#!,
         }

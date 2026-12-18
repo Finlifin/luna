@@ -3,7 +3,8 @@
     both argument slabs, so borrow its actuals only after discovering edges.
     Both gates run for every logical instance before physical sharing.
 -}
-use luna_base.{DeclId, DiagCode, DiagSpan, PackageId}
+use luna_base.diag_codes;
+use luna_base.{CompilerDiag, DeclId, DiagCode, DiagSpan, ItemRelSpan, PackageId}
 use luna_fcu.Fcu;
 use luna_iir.AllocationContract;
 use luna_iir.{CguPlan, CodegenConfig, IirUnit, Instance, MonoQueue}
@@ -17,30 +18,59 @@ struct Bindings {
     pipeline: pipeline_session.Plan = pipeline_session.Plan {},
 }
 
-fn failure(fc: *Fcu<>, id: DeclId, stage: str, reason: str) -> DriverErr {
+fn failure(
+    fc: *Fcu<>,
+    id: DeclId,
+    stage: str,
+    reason: str,
+    .code: DiagCode = diag_codes.E8200,
+    .help: str = "include this declaration and the selected target when reporting the failure",
+    .at: ItemRelSpan = ItemRelSpan.SYNTHETIC,
+) -> DriverErr {
     if fc.decls.source(id) is source? do {
-        let message =
-            std
-                .fmt
-                .format(
-                    "{} failed for {} ({})",
-                    stage,
-                    fc.strings.get(source.owner.name).unwrap_or(""),
-                    reason,
-                );
-        fc
-            .emit_diagnostic(
-                DiagCode.new(7601u16),
-                DiagSpan.new(source.file, source.byte_origin, 0u32),
-                message.as_str(),
-            );
+        let name = fc.strings.get(source.owner.name).unwrap_or("");
+        var message = std.fmt.format("{} failed", stage);
+
+        if not name.is_empty() {
+            std.fmt.format_into(message.ref, " for `{}`", name);
+        }
+
+        std.fmt.format_into(message.ref, " ({})", reason);
+        let declaration = source.declaration.unwrap_or(DiagSpan.new(source.file, source.byte_origin, 0u32));
+        var span = declaration;
+
+        if at.is_expansion() {
+            span = DiagSpan.new(source.file, source.byte_origin, 0u32, .expansion = at.expansion_id());
+        } else if at != ItemRelSpan.SYNTHETIC {
+            if at.to_file_range(source.byte_origin) is range? do {
+                let (start, len) = range;
+                span = DiagSpan.new(source.file, start, len);
+            }
+        }
+
+        var d = CompilerDiag<>.new(code, .error_sev, span, message.as_str());
+        if span != declaration {
+            d.try_add_label(declaration, "in this declaration").unwrap();
+        }
+
+        d.try_add_note("code generation stopped before emitting this instance").unwrap();
+        d.try_add_help(help).unwrap();
+        fc.report(d);
     }
     DriverErr.CompilationFailed
 }
 
 fn root(queue: *MonoQueue<fc>, id: DeclId) -> !DriverErr void where quote fc: *Fcu {
     let _ = queue.root(id)! {
-        e => return error failure(fc, id, "monomorphization", e'tag_name),
+        .MissingBody =>
+            return error failure(
+                fc,
+                id,
+                "monomorphization",
+                "the requested function body is unavailable",
+                .help = "select a function with a body as the code generation entry",
+            ),
+        e => return error failure(fc, id, "monomorphization", e.description()),
     }
 }
 
@@ -55,13 +85,20 @@ fn expand(
     }
 
     let cert? = saved else { return error failure(fc, id, "lowering", "missing certificate"); }
-    let guard = fc.decls.body(id).ok_or(DriverErr.CompilationFailed)!;
-    let body = guard.view();
-    let edges = queue.discover(item, body, cert.ref)! {
-        e => return error failure(fc, id, "discovery", e'tag_name),
+    let guard? = fc.decls.body(id) else {
+        return error failure(fc, id, "lowering", "the verified body is unavailable");
     }
 
-    let actuals = queue.arguments(item.key).ok_or(DriverErr.CompilationFailed)!;
+    let body = guard.view();
+    let edges = queue.discover(item, body, cert.ref)! {
+        e => return error failure(fc, id, "discovery", e.description()),
+    }
+
+    let actuals? = queue.arguments(item.key) else {
+        return error failure(fc, id, "lowering", "missing instance arguments");
+    }
+
+    var verification = luna_iir.VerificationSite {}
     var unit = luna_iir
         .lower_body(
             fc,
@@ -76,13 +113,30 @@ fn expand(
             .overlay = bindings.world,
             .edges = edges.ref,
             .allocation = bindings.allocation.*,
+            .verification = verification.ref,
         )! {
-        e => return error failure(fc, id, "lowering", e'tag_name),
+        e => {
+            if verification.started {
+                return error failure(
+                    fc,
+                    id,
+                    "IIR verification",
+                    e.description(),
+                    .code = e.diagnostic_code(),
+                    .at = verification.span,
+                );
+            }
+
+            return error failure(fc, id, "lowering", e.description());
+        },
     }
 
-    let referenced = fc.decls.body(id).ok_or(DriverErr.CompilationFailed)!;
+    let referenced? = fc.decls.body(id) else {
+        return error failure(fc, id, "lowering", "the verified body is unavailable");
+    }
+
     queue.discover_references(item, referenced.view(), unit.ref, edges.ref)! {
-        e => return error failure(fc, id, "function reference discovery", e'tag_name),
+        e => return error failure(fc, id, "function reference discovery", e.description()),
     }
 
     let source = fc.decls.source(id).ok_or(DriverErr.CompilationFailed)!;
@@ -90,16 +144,28 @@ fn expand(
     unit.link_attrs.is_test = source.owner.item_tag == .test_def;
     return unit while unit.instance_drops.is_empty();
 
-    let frozen = fc.decls.body(id).ok_or(DriverErr.CompilationFailed)!;
+    let frozen? = fc.decls.body(id) else {
+        return error failure(fc, id, "lowering", "the verified body is unavailable");
+    }
+
     queue.discover_drops(frozen.view(), unit.ref)! {
-        e => return error failure(fc, id, "drop discovery", e'tag_name),
+        e => return error failure(fc, id, "drop discovery", e.description()),
     }
     unit
 }
 
 fn gate(fc: *Fcu<>, unit: *IirUnit<>, stage: str) -> !DriverErr void {
-    luna_iir.verify_iir_unit(unit, fc.pool)! {
-        e => return error failure(fc, unit.key.decl.*, stage, e'tag_name),
+    var cursor = luna_iir.VerificationSite {}
+    luna_iir.verify_iir_unit(unit, fc.pool, .site = cursor.ref)! {
+        e =>
+            return error failure(
+                fc,
+                unit.key.decl.*,
+                stage,
+                e.description(),
+                .code = e.diagnostic_code(),
+                .at = cursor.span,
+            ),
     }
 }
 
@@ -218,4 +284,25 @@ fn render(
     text.push_str(luna_iir.dump_cgu_plan(plan.ref).as_str());
     text.push_str(")\n");
     text
+}
+
+test external_declaration_cannot_supply_a_codegen_root {
+    use engine.DriverEngine;
+    let path = std.fmt.format("/tmp/luna-codegen-decl-{}.fl", std.process.id());
+    var engine = DriverEngine<>.new(SessionOptions.default_options());
+    let req = requests.SemanticRequest { path: path.as_str(), entry: "calculate" }
+    engine.set_overlay(req.path, "^attrs.abi(.c)\npub fn calculate(value: i32) -> i32;").unwrap();
+    let broken = engine.execute_semantic(.dump_cmd(.iir), req).unwrap();
+    std.panic.assert_eq(broken.exit_code, 1i32);
+    std.panic.assert_eq(broken.diagnostics.len(), 1usize);
+    let d = broken.diagnostics[0usize];
+    std.panic.assert_eq(d.code.*, diag_codes.E8200);
+    std
+        .panic
+        .assert(d.message.as_str().contains("calculate") and d.message.as_str().contains("function body"));
+    std.panic.assert(d.primary.len.* > 0u32 and not d.helps.is_empty() and not d.notes.is_empty());
+    engine.set_overlay(req.path, "^attrs.abi(.c)\npub fn calculate(value: i32) -> i32 { value }").unwrap();
+    let fixed = engine.execute_semantic(.dump_cmd(.iir), req).unwrap();
+    std.panic.assert_eq(fixed.exit_code, 0i32);
+    std.panic.assert(not fixed.payload.is_empty());
 }

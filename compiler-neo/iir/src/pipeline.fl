@@ -7,14 +7,36 @@
     - `CodegenBackend` trait 仅接收已验证且单态化的 `CguUnit` + `*SemanticPool` + `*CodegenConfig`，
       返回目标文件/位码/IR/汇编字节流，**中前端对 LLVM 零感知**。
 -}
-use luna_base.{DeclId, Digest128, Digest256, ExtraSlice, ModuleId, PackageId, StringPool, SymId, TargetSpec}
+use luna_base.diag_codes;
+use luna_base.{
+    DeclId,
+    DiagCode,
+    Digest128,
+    Digest256,
+    ExtraSlice,
+    ItemRelSpan,
+    ModuleId,
+    PackageId,
+    StringPool,
+    SymId,
+    TargetSpec,
+}
 use luna_pool.{NominalKind, SemanticPool, TermId}
 use std.mem.{Allocator, DefaultAllocator}
 use std.prelude.*;
 use unit.IirUnit;
 
 pub enum IirVerifyErr {
+    MalformedInstruction,
     MalformedTypeRef,
+    UnresolvedHole,
+    FreeBinder,
+    UnsubstitutedRigid,
+    InvalidLocal,
+    InvalidInstruction,
+    InvalidTableIndex,
+    UnverifiedSafety,
+    UnverifiedEffect,
     PendingComptimeType,
     UnresolvedMetaOrEvidence,
     InvalidControlTarget,
@@ -24,6 +46,55 @@ pub enum IirVerifyErr {
 }
 
 derive Clone, Copy, Eq, Debug for IirVerifyErr;
+
+-- The lowering entry runs the completion gate before returning a unit.
+-- Keep its location available even when the incomplete unit is discarded.
+pub struct VerificationSite {
+    pub started: bool = false,
+    pub span: ItemRelSpan = ItemRelSpan.SYNTHETIC,
+}
+
+impl IirVerifyErr {
+    pub fn diagnostic_code(self) -> DiagCode {
+        self match {
+            .MalformedTypeRef or .MalformedInstruction or .MissingDiagnosticSpan => diag_codes.E8100,
+            .UnresolvedHole => diag_codes.E8101,
+            .FreeBinder => diag_codes.E8102,
+            .UnsubstitutedRigid => diag_codes.E8103,
+            .PendingComptimeType or .UnresolvedMetaOrEvidence => diag_codes.E8104,
+            .DanglingRuntimeEnv => diag_codes.E8105,
+            .InvalidLocal => diag_codes.E8106,
+            .InvalidInstruction => diag_codes.E8107,
+            .InvalidControlTarget => diag_codes.E8108,
+            .InvalidTableIndex => diag_codes.E8109,
+            .ErrorEffectAbiMismatch => diag_codes.E8110,
+            .UnverifiedSafety => diag_codes.E8111,
+            .UnverifiedEffect => diag_codes.E8112,
+        }
+    }
+
+    pub fn description(self) -> str {
+        self match {
+            .MalformedInstruction => "inconsistent instruction data or column lengths",
+            .MalformedTypeRef => "invalid type for a runtime value",
+            .MissingDiagnosticSpan => "missing source location for a checked operation",
+            .UnresolvedHole => "type inference left an unsolved placeholder",
+            .FreeBinder => "a type or value escaped its enclosing binder",
+            .UnsubstitutedRigid => "a generic parameter has no concrete argument",
+            .PendingComptimeType => "a compile-time computation has not reduced",
+            .UnresolvedMetaOrEvidence => "a required implementation has not been selected",
+            .DanglingRuntimeEnv => "a runtime dependency was not supplied by this instance",
+            .InvalidLocal => "an operation refers to an unavailable local binding",
+            .InvalidInstruction => "an expression depends on an unavailable operand",
+            .InvalidControlTarget => "a control transfer has no enclosing target",
+            .InvalidTableIndex => "a call, pattern or cleanup references missing data",
+            .ErrorEffectAbiMismatch =>
+                "the operation does not match the error-result or effect calling convention",
+            .UnverifiedSafety => "an unsafe operation lacks a verified safety boundary",
+            .UnverifiedEffect => "an effect operation lacks a verified handler or effect contract",
+        }
+    }
+}
 
 pub enum CguKind {
     library_module { pkg: PackageId, module: ModuleId, shard: u16 },

@@ -1,0 +1,215 @@
+{-
+    Macro imports are lexical to one file, in source order. Reuse the
+    ordinary grouped import syntax, keeping bindings separate from value
+    imports. The built-in include providers have no source declaration.
+-}
+use construction.MacroRegistry;
+use expansion.ExpansionRecord;
+use imports.{Import, collect_import}
+use luna_base.{DiagSpan, ModuleId, PackageId, StringPool, SymId, emit_diag}
+use luna_syntax.{AstId, AstTree}
+use macro_diagnostics.failure;
+use macros.{MacroCallKind, MacroErr}
+use ordered_map.OrderedMap;
+use scopes.{ImportKind, PathAnchor}
+use source_map.{FileId, SourceMap}
+use sources.PackageSources;
+use std.prelude.*;
+
+struct Namespace {
+    root: SymId,
+    strings: bool = false,
+}
+
+derive Clone, Copy, Eq for Namespace;
+
+enum Target {
+    namespace(Namespace),
+    builtin(MacroCallKind),
+    construction(usize),
+}
+
+derive Clone, Copy, Eq for Target;
+
+struct MacroScope {
+    explicit: OrderedMap<SymId, Tuple<Target, DiagSpan>>,
+    globs: Vec<Tuple<Namespace, DiagSpan>>,
+    builtin_root: ?SymId,
+    text: ?SymId,
+    raw: ?SymId,
+    aligned: ?SymId,
+    include_str: ?SymId,
+    include_bytes: ?SymId,
+    providers: *MacroRegistry,
+    package: *PackageSources,
+    caller: FileId,
+}
+
+impl MacroScope {
+    fn new(
+        strings: *StringPool<>,
+        providers: *MacroRegistry,
+        package: *PackageSources,
+        caller: FileId,
+    ) -> Self {
+        Self {
+            explicit: OrderedMap<SymId, Tuple<Target, DiagSpan>>.new(),
+            globs: Vec<Tuple<Namespace, DiagSpan>>.new(),
+            builtin_root: strings.lookup("builtin"),
+            text: strings.lookup("str"),
+            raw: strings.lookup("raw"),
+            aligned: strings.lookup("raw_aligned"),
+            include_str: strings.lookup("include_str"),
+            include_bytes: strings.lookup("include_bytes"),
+            providers: providers,
+            package: package,
+            caller: caller,
+        }
+    }
+
+    -- A prepared provider is not by itself a dependency edge. Respect
+    -- package aliases and keep transitive or unrelated providers hidden.
+    fn reachable(*self, name: SymId, owner: PackageId, namespace: SymId) -> bool {
+        let source = self.package.*;
+        return namespace == name while source.pkg.* == owner;
+        for i in 0usize..source.dependencies.len() {
+            let (alias, pkg, _) = source.dependencies[i].*;
+            return true while pkg == owner and alias == name;
+        }
+        false
+    }
+
+    fn root(*self, name: SymId) -> ?Namespace {
+        if self.explicit.get(name) is (target, _)? do {
+            let .namespace(path) = target else { return null; }
+            return path;
+        }
+        return Namespace { root: name } while self.builtin_root.* == name;
+        let providers = self.providers.*;
+        for i in 0usize..providers.entries.len() {
+            let p = providers.entries[i].provider;
+            return Namespace { root: name } while self.reachable(name, p.owner.*, p.namespace.*);
+        }
+        null
+    }
+
+    fn lookup(*self, namespace: Namespace, name: SymId) -> ?Target {
+        let root = namespace.root;
+        if namespace.strings {
+            return Target.builtin(.builtin_raw) while self.raw.* == name;
+            return Target.builtin(.builtin_raw_aligned) while self.aligned.* == name;
+            return null;
+        }
+        if self.builtin_root.* == root {
+            return Target.namespace(Namespace { root: root, strings: true }) while self.text.* == name;
+            return Target.builtin(.builtin_include_str) while self.include_str.* == name;
+            return Target.builtin(.builtin_include_bytes) while self.include_bytes.* == name;
+        }
+        let providers = self.providers.*;
+        for i in 0usize..providers.entries.len() {
+            let p = providers.entries[i].provider;
+            return Target
+                .construction(i) while p.name.* == name and self.reachable(root, p.owner.*, p.namespace.*);
+        }
+        null
+    }
+
+    fn check_access(
+        *self,
+        target: Target,
+        span: DiagSpan,
+        trace: Slice<ExpansionRecord>,
+    ) -> #emit_diag !MacroErr void {
+        let .construction(index) = target else { return; }
+        let provider = self.providers.*.entries[index];
+        if not provider.visible(self.package.*.pkg.*, self.caller.*) {
+            return error failure(.InaccessibleMacro, span, provider.provider.definition.*, trace)#;
+        }
+    }
+
+    fn unqualified(
+        *self,
+        name: SymId,
+        span: DiagSpan,
+        trace: Slice<ExpansionRecord>,
+    ) -> #emit_diag !MacroErr ?Target {
+        if self.explicit.get(name) is (target, _)? do {
+            return target;
+        }
+        var candidate: ?Target = null;
+        var first: ?DiagSpan = null;
+        var hidden: ?Target = null;
+        for i in 0usize..self.globs.len() {
+            let (root, site) = self.globs[i].*;
+            let target? = self.lookup(root, name) else { continue; }
+            if target is .construction(index) do {
+                let provider = self.providers.*.entries[index];
+                if not provider.visible(self.package.*.pkg.*, self.caller.*) {
+                    hidden = target;
+                    continue;
+                }
+            }
+            if candidate.is_some() and candidate != target {
+                return error failure(.AmbiguousMacro, span, first, trace)#;
+            }
+            first = site;
+            candidate = target;
+        }
+        candidate.or_opt(hidden)
+    }
+
+    fn import_item(
+        *self,
+        ast: *AstTree<map, file>,
+        module: ModuleId,
+        node: AstId,
+        span: DiagSpan,
+        trace: Slice<ExpansionRecord>,
+    ) -> #emit_diag !MacroErr void where quote map: *SourceMap, quote file: FileId {
+        var branches = Vec<Import>.new();
+        collect_import(branches.ref, ast, module, node, span)! {
+            _ => return error failure(.InvalidMacroImport, span, null, trace)#,
+        }
+
+        for branch in branches {
+            let root? = self.root(branch.names[0usize].*) else {
+                return error failure(.InvalidMacroImport, branch.span, null, trace)#;
+            }
+
+            let path = branch.names.last().unwrap();
+            if branch.anchor != PathAnchor.local_anchor {
+                return error failure(.InvalidMacroImport, branch.span, null, trace)#;
+            }
+
+            var target = Target.namespace(root);
+            for i in 1usize..branch.names.len() {
+                let .namespace(prefix) = target else {
+                    return error failure(.InvalidMacroImport, branch.span, null, trace)#;
+                }
+
+                let next? = self.lookup(prefix, branch.names[i].*) else {
+                    return error failure(.InvalidMacroImport, branch.span, null, trace)#;
+                }
+
+                target = next;
+            }
+            if branch.kind == ImportKind.glob {
+                let .namespace(prefix) = target else {
+                    return error failure(.InvalidMacroImport, branch.span, null, trace)#;
+                }
+
+                self.globs.push((prefix, branch.span));
+                continue;
+            }
+
+            self.check_access(target, branch.span, trace)#!;
+            let name = branch.alias.unwrap_or(path);
+            if self.explicit.get(name) is (old, previous)? do {
+                continue while target == old;
+
+                return error failure(.AmbiguousMacro, branch.span, previous, trace)#;
+            }
+            let _ = self.explicit.insert(name, (target, branch.span));
+        }
+    }
+}

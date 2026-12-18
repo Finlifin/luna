@@ -15,7 +15,7 @@ use luna_fcu.{Fcu, PerThread}
 use luna_pool.{InferenceArena, RawTermTag, TermId, TypeRef}
 use luna_resolution.{ImplOverlay, PtcSolver, ResourceTraits, classify_resource_traits}
 use oracle.Draft;
-use passes.{CleanupKind, CleanupSite, VerifyErr}
+use passes.{CleanupKind, CleanupSite, MoveKind, OwnershipIssue, VerifyErr}
 use places.Place;
 use std.collections.HashMap;
 use std.prelude.*;
@@ -148,9 +148,12 @@ impl CleanupPlan {
             if pattern is pat? do {
                 continue while not shape.ignores(body, pat, i)!;
             }
-            return error VerifyErr.UnconsumedLinear(item.id) while piece.info.traits.is_linear;
+            return error VerifyErr
+                .UnconsumedLinear(OwnershipIssue { id: item.id }) while piece.info.traits.is_linear;
             continue while not piece.drops();
-            let slot = witness(body, overlay, piece.ty, piece.info.traits.has_custom_drop)!;
+            let slot = witness(body, overlay, piece.ty, piece.info.traits.has_custom_drop)! {
+                _ => return error VerifyErr.MissingCleanup(OwnershipIssue { id: at, previous: item.id }),
+            }
             let site = CleanupSite {
                 site_expr: at,
                 kind: .drop_temporary(item.id),
@@ -188,8 +191,6 @@ impl CleanupPlan {
         var state = before;
         let action = slot.action(event);
         if action == Transfer.move or action == Transfer.borrow {
-            return error VerifyErr.UseAfterMove(id) while state != State.live;
-
             if action == Transfer.move {
                 state = slot.moved(event);
             }
@@ -197,7 +198,8 @@ impl CleanupPlan {
 
         if action == Transfer.install or slot.life.pattern_at == id {
             if state != State.absent {
-                return error VerifyErr.UnconsumedLinear(id) while slot.linear;
+                return error VerifyErr
+                    .UnconsumedLinear(OwnershipIssue { id: id, local: slot.local }) while slot.linear;
                 self.append(slot, id, state, false, .replacement = true);
             }
 
@@ -206,13 +208,18 @@ impl CleanupPlan {
         return state while state == State.absent;
 
         if event.barrier or event.error_exit {
-            return error VerifyErr.LinearAcrossEffect(id) while slot.linear and event.barrier;
-            return error VerifyErr.UnconsumedLinear(id) while slot.linear;
+            return error VerifyErr
+                .LinearAcrossEffect(
+                    OwnershipIssue { id: id, local: slot.local },
+                ) while slot.linear and event.barrier;
+            return error VerifyErr
+                .UnconsumedLinear(OwnershipIssue { id: id, local: slot.local }) while slot.linear;
             self.append(slot, id, state, true);
         }
 
         if slot.closes(id, event) {
-            return error VerifyErr.UnconsumedLinear(id) while slot.linear;
+            return error VerifyErr
+                .UnconsumedLinear(OwnershipIssue { id: id, local: slot.local }) while slot.linear;
             self.append(slot, id, state, false);
         }
         state
@@ -248,7 +255,9 @@ impl Captures {
 
 struct Machine {
     states: Vec<State>,
-    detached: Vec<bool>,
+    detached: Vec<?ExprId>,
+    moved_at: Vec<?ExprId>,
+    backedge: Vec<bool>,
     work: Worklist<>,
     plan: CleanupPlan = CleanupPlan {},
 }
@@ -280,7 +289,9 @@ impl Machine {
         let entry = program.region.entry.*.index();
         for i in 0usize..self.states.len() {
             self.states[i].* = State.unseen;
-            self.detached[i].* = false;
+            self.detached[i].* = null;
+            self.moved_at[i].* = null;
+            self.backedge[i].* = false;
         }
 
         self.states[entry].* = if slot.param { State.live } else { State.absent }
@@ -292,11 +303,22 @@ impl Machine {
 
             -- Whole-owner moves suppress the destructor. A partial move
             -- retains it, and only reinstallation clears that obligation.
-            let missing = when {
-                slot.closes(id, event) or slot.life.pattern_at == id => false,
-                slot.action(event) == Transfer.move => event.field.is_some(),
-                slot.action(event) == Transfer.install => false,
-                else => self.detached[i].*,
+            let renewed =
+                slot.closes(id, event)
+                    or slot.life.pattern_at == id
+                    or slot.action(event) == Transfer.install;
+            let moving = slot.action(event) == Transfer.move and outgoing != State.live;
+            var missing = self.detached[i].*;
+            var moved = self.moved_at[i].*;
+
+            if moving {
+                moved = id;
+                missing = if event.field.is_some() { id } else { null }
+            }
+
+            if renewed {
+                missing = null;
+                moved = null;
             }
 
             let edges = graph.outgoing(id);
@@ -316,13 +338,22 @@ impl Machine {
                 }
 
                 let previous = self.states[k].*;
-                let newly_missing = missing and incoming == outgoing and not self.detached[k].*;
-                continue while not newly_missing
-                    and (previous == State.conditional or previous == incoming);
+                let newly_missing =
+                    missing.is_some() and incoming == outgoing and self.detached[k].*.is_none();
+                let newly_moved =
+                    moved.is_some() and incoming != State.live and self.moved_at[k].*.is_none();
                 if newly_missing {
-                    self.detached[k].* = true;
+                    self.detached[k].* = missing;
                 }
 
+                if newly_moved {
+                    self.moved_at[k].* = moved;
+                    self.backedge[k].* = edge.kind == .back or (not moving and self.backedge[i].*);
+                }
+
+                continue while not newly_missing
+                    and not newly_moved
+                    and (previous == State.conditional or previous == incoming);
                 if previous != incoming {
                     self.states[k].* = if previous == State.unseen { incoming } else { State.conditional }
                 }
@@ -341,8 +372,25 @@ impl Machine {
 
             let id = ExprId.new(i.as(u32)).unwrap();
             let event = self.event(program, i, slot);
-            let left = self.plan.check(slot, id, event, before)!;
+            let action = slot.action(event);
 
+            if before != State.live and (action == .move or action == .borrow) {
+                let moved = self.moved_at[i].*;
+                let kind = when {
+                    moved.is_none() => MoveKind.uninitialized,
+                    self.backedge[i].* => MoveKind.loop_move,
+                    self.detached[i].*.is_some() and event.field.is_none() => MoveKind.partial_move,
+                    action == .move and before == State.absent => MoveKind.double_move,
+                    else => MoveKind.use_after_move,
+                }
+
+                return error VerifyErr
+                    .UseAfterMove(
+                        OwnershipIssue { id: id, local: slot.local, previous: moved, kind: kind },
+                    );
+            }
+
+            let left = self.plan.check(slot, id, event, before)!;
             if slot.life.capture and slot.closes(id, event) {
                 if retained == State.unseen {
                     retained = left;
@@ -360,6 +408,7 @@ impl Machine {
         *self,
         fc: *Fcu<>,
         body: *BodyIr<>,
+        local: LocalIdx,
         index: WitnessIdx,
         field: u16,
         start: usize,
@@ -367,18 +416,21 @@ impl Machine {
     ) -> !VerifyErr void {
         for i in start..end {
             let at = self.plan.sites[i].site_expr.*;
-            continue while not self.detached[at.index()].*;
+            let previous? = self.detached[at.index()].* else { continue; }
+            let issue = OwnershipIssue { id: at, local: local, previous: previous, kind: .partial_move }
             let selected = drop_method(fc, body.witnesses_slice()[index.index()].*)!;
-            let method? = selected else { return error VerifyErr.UseAfterMove(at); }
+            let method? = selected else { return error VerifyErr.UseAfterMove(issue); }
             let draft = Draft.from_declaration(fc, method)!;
-            return error VerifyErr.UseAfterMove(at) while draft.default_bound;
+            return error VerifyErr.UseAfterMove(issue) while draft.default_bound;
             let receiver = Place { root: .param, ordinal: 0u32 }
             let needed = receiver.project(field.as(u32), at)!;
             for j in 0usize..draft.facts.len() {
                 let access = draft.facts.get(j).unwrap();
                 continue while access.action matches .empty or .system_event;
                 return error VerifyErr
-                    .UseAfterMove(at) while needed.overlaps(access.place) or needed.overlaps(access.target);
+                    .UseAfterMove(
+                        issue,
+                    ) while needed.overlaps(access.place) or needed.overlaps(access.target);
             }
             return;
         }
@@ -422,8 +474,13 @@ impl Machine {
                 let event = program.events[i].*;
                 if event.barrier or event.error_exit or event.returns or event.loop_exit.is_some() {
                     return error VerifyErr
-                        .LinearAcrossEffect(id) while item.traits.is_linear and event.barrier;
-                    return error VerifyErr.UnconsumedLinear(id) while item.traits.is_linear;
+                        .LinearAcrossEffect(
+                            OwnershipIssue { id: id, previous: item.id },
+                        ) while item.traits.is_linear and event.barrier;
+                    return error VerifyErr
+                        .UnconsumedLinear(
+                            OwnershipIssue { id: id, previous: item.id },
+                        ) while item.traits.is_linear;
                     self.plan.temporary(body, overlay, item, id, event.barrier or event.error_exit, shape)!;
                     continue while event.returns or event.loop_exit.is_some();
                 }
@@ -660,11 +717,19 @@ pub fn verify_affine_cleanup(
     let n = body.expr_count();
     let locals = body.locals_slice();
     var evidence = Evidence {}
-    var m = Machine { states: Vec<State>.new(), detached: Vec<bool>.new(), work: Worklist<>.new(n) }
+    var m = Machine {
+        states: Vec<State>.new(),
+        detached: Vec<?ExprId>.new(),
+        moved_at: Vec<?ExprId>.new(),
+        backedge: Vec<bool>.new(),
+        work: Worklist<>.new(n),
+    }
 
     for i in 0usize..n {
         m.states.push(State.unseen);
-        m.detached.push(false);
+        m.detached.push(null);
+        m.moved_at.push(null);
+        m.backedge.push(false);
     }
 
     -- Process children before their lexical parents. Captured storage
@@ -778,7 +843,11 @@ pub fn verify_affine_cleanup(
                 let member = part.info.traits;
                 let root = part.path.is_empty();
                 let outer = if root { 0u32 } else { m.plan.paths[part.path.start_usize()].* }
-                part.witness = witness(body, overlay, part.ty, member.has_custom_drop)!;
+                part.witness = witness(body, overlay, part.ty, member.has_custom_drop)! {
+                    _ =>
+                        return error VerifyErr
+                            .MissingCleanup(OwnershipIssue { id: life.scope, local: local }),
+                }
 
                 let slot = Slot {
                     local: local,
@@ -801,16 +870,27 @@ pub fn verify_affine_cleanup(
 
                 part.start = m.plan.sites.len();
                 let left = m.run(slot, graph, program.ref)!;
+                if not slot.copy {
+                    m.check_borrows(slot, body, graph, program.ref)!;
+                }
+
                 part.end = m.plan.sites.len();
                 shape.nodes.set(j, part);
-
                 var child = part;
 
                 while child.parent is parent? do {
                     let ancestor = shape.nodes.get(parent).unwrap();
-
                     if ancestor.witness is idx? do {
-                        m.check_destructor(fc, body, idx, child.field, ancestor.start, ancestor.end)!;
+                        m
+                            .check_destructor(
+                                fc,
+                                body,
+                                local,
+                                idx,
+                                child.field,
+                                ancestor.start,
+                                ancestor.end,
+                            )!;
                     }
 
                     child = ancestor;
@@ -832,4 +912,74 @@ pub fn verify_affine_cleanup(
 
     m.plan.compact_paths();
     m.plan
+}
+
+-- A reference saved in a binding keeps its source borrowed along each
+-- successor until replacement or scope exit. Short-lived call operands
+-- instead expire at the call. Projected borrows only constrain overlapping
+-- storage. Captures use the same transfer as explicit move expressions.
+impl Machine {
+    fn check_borrows(
+        *self,
+        slot: Slot,
+        body: *BodyIr<>,
+        graph: *Cfg,
+        program: *Program,
+    ) -> !VerifyErr void {
+        for i in 0usize..program.events.len() {
+            let event = self.event(program, i, slot);
+            continue while event.action != .borrow
+                or event.local != slot.local
+                or slot.action(event) != .borrow;
+            var source = ExprId.new(i.as(u32)).unwrap();
+
+            while graph.parent(source) is parent? do {
+                let v = BodyExprView<.body = body> { id: parent }
+                break while not (v matches .aggregate(.field { ... }));
+                source = parent;
+            }
+
+            let address? = graph.parent(source) else { continue; }
+            continue while body.op_of(address) != RawOp.address_of;
+            let binding? = graph.parent(address) else { continue; }
+            let v = BodyExprView<.body = body> { id: binding }
+            let target = v match {
+                .local_write(.bind { local, ... }) or .local_write(.assign { local, ... }) => local,
+                _ => continue,
+            }
+
+            let scope = program.locals[target.index()].scope.*;
+            var visited = std.collections.HashSet<ExprId>.new();
+            var pending = Vec<ExprId>.new();
+            pending.push(binding);
+
+            while pending.pop() is id? do {
+                continue while visited.contains(id);
+                let _ = visited.insert(id);
+                let edges = graph.outgoing(id);
+
+                for j in 0usize..edges.len() {
+                    let next = edges[j].to.*;
+                    let access = self.event(program, next.index(), slot);
+                    continue while next == scope or (access.local == target and access.action == .install);
+
+                    if access.loop_exit is exit? do {
+                        continue while scope.index() < exit.index();
+                    }
+
+                    if slot.action(access) == .move {
+                        let issue = OwnershipIssue {
+                            id: next,
+                            local: slot.local,
+                            previous: address,
+                            kind: .move_while_borrowed,
+                        }
+
+                        return error VerifyErr.UseAfterMove(issue);
+                    }
+                    pending.push(next);
+                }
+            }
+        }
+    }
 }

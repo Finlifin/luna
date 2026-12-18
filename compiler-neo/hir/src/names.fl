@@ -6,7 +6,7 @@
 use graph.{HirElement, HirNodeId}
 use ir.{HirExprId, HirExprTag, HirPatTag}
 use lower.{Builder, Frame, Local, Storage}
-use luna_base.{ModuleId, SymId}
+use luna_base.{CompilerDiag, DiagSpan, ModuleId, SymId, diag_codes}
 use luna_resolve.BindingTarget;
 use luna_syntax.{AstId, AstTag}
 use source_map.{FileId, SourceMap}
@@ -51,6 +51,7 @@ where
     fn bind_parameters(*self, node: AstId) -> !AllocErr bool {
         let ast = self.ast.*;
         var generic = false;
+        let start = self.locals.len();
         for i in 0usize..ast.child_count(node) {
             let child = ast.child(node, i).unwrap();
             let tag = ast.tag(child) match {
@@ -61,7 +62,7 @@ where
             let mode = self.parameter_mode(child);
             generic = generic or tag == .resolved_clause_param or mode.is_comptime or mode.is_quote;
             let name? = ast.symbol(child) else { continue; }
-            self.locals.try_push(Local { name: name, tag: tag })!;
+            self.declare_local(start, name, tag, self.name_site(child))!;
         }
         generic
     }
@@ -106,10 +107,12 @@ where
 
     fn bind_pattern(*self, id: HirNodeId) -> !AllocErr void {
         let start = self.pending.len();
+        let base = self.locals.len();
         self.pending.try_push(id)!;
 
         while self.pending.len() > start {
-            let node = self.hir.*.node(self.pending.pop().unwrap()).unwrap();
+            let index = self.pending.pop().unwrap();
+            let node = self.hir.*.node(index).unwrap();
 
             if node.element is .expr(expr) do {
                 if self.hir.*.expr_tag(expr) == HirExprTag.attributed and not node.children.is_empty() {
@@ -126,7 +129,8 @@ where
             let tag = self.hir.*.pat_tag(pat).unwrap();
             if tag == HirPatTag.binding or tag == HirPatTag.as_bind {
                 let name? = node.name else { continue; }
-                self.locals.try_push(Local { name: name, tag: .resolved_local })!;
+                let site = self.hir.*.diag_span(index).unwrap_or(DiagSpan.new(file, self.origin.*, 0u32));
+                self.declare_local(base, name, .resolved_local, site)!;
             }
 
             if tag == HirPatTag.or_pat {
@@ -148,6 +152,36 @@ where
                 self.pending.try_push(self.hir.*.edge(node.children, i).unwrap())!;
             }
         }
+    }
+
+    fn declare_local(*self, start: usize, name: SymId, tag: HirExprTag, site: DiagSpan) -> !AllocErr void {
+        for i in start..self.locals.len() {
+            let local = self.locals[i].*;
+            continue while local.name != name;
+
+            let text = self.strings.*.get(name).unwrap_or("");
+            let message = std.fmt.format("duplicate binding '{}'", text);
+            var d = CompilerDiag<>.new(diag_codes.E5011, .error_sev, site, message.as_str());
+            d.try_add_label(site, "redefined here", .is_primary = true)!;
+            d.try_add_label(local.site, "first binding here")!;
+            d
+                .try_add_note(
+                    "Each name can be bound only once within a parameter list or a single pattern.",
+                )!;
+            d.try_add_help("Rename the second binding and update references to it.")!;
+
+            let replacement = std.fmt.format("{}_2", text);
+            d
+                .try_add_suggestion(
+                    site,
+                    replacement.as_str(),
+                    "choose a distinct binding",
+                    .applicability = "maybe-incorrect",
+                )!;
+            self.issues.try_push(d)!;
+            return;
+        }
+        self.locals.try_push(Local { name: name, tag: tag, site: site })
     }
 
     fn reference(*self, frame: Frame, name: SymId) -> !AllocErr Tuple<HirExprTag, u64> {
@@ -181,6 +215,20 @@ where
         ModuleId.new(self.hir.*.expr_raw_data(id)?.as(u32))
     }
 
+    fn remember_scope(*self, module: ModuleId) -> !AllocErr void {
+        let hir = self.hir.*;
+        let id = HirNodeId.new(hir.node_count()).unwrap();
+        hir.unresolved.try_push((id, module))!;
+        for i in 0usize..hir.spellings.len() {
+            let (seen, _) = hir.spellings[i].*;
+            return while seen == module;
+        }
+        let visible = self.resolved.*.tree.visible_names(module);
+        for name in visible {
+            hir.spellings.try_push((module, name))!;
+        }
+    }
+
     fn static_name(
         *self,
         frame: Frame,
@@ -196,9 +244,25 @@ where
         let target = result! {
             AllocErr.OutOfMemory => return error AllocErr.OutOfMemory,
             AllocErr.InvalidLayout => return error AllocErr.InvalidLayout,
-            _ => {
-                self.complain(frame.node, "ambiguous or inaccessible declaration")!;
+            .PrivateImport or .AmbiguousName => {
+                let text = self.strings.*.get(name).unwrap_or("");
+                let diag =
+                    self
+                        .resolved
+                        .*
+                        .tree
+                        .name_conflict(frame.module, module, name, self.name_site(frame.node), text);
+                self.issues.try_push(diag)!;
 
+                return (HirExprTag.invalid, 0u64);
+            },
+            _ => {
+                self
+                    .complain(
+                        frame.node,
+                        "could not resolve the enclosing module",
+                        .code = diag_codes.E4009,
+                    )!;
                 return (HirExprTag.invalid, 0u64);
             },
         }
@@ -206,7 +270,7 @@ where
         target match {
             .package_ref(pkg)? => {
                 let root? = self.resolved.*.tree.package_root(pkg) else {
-                    self.complain(frame.node, "missing dependency root")!;
+                    self.complain(frame.node, "missing dependency root", .code = diag_codes.E4010)!;
 
                     return (HirExprTag.invalid, 0u64);
                 }
@@ -219,11 +283,35 @@ where
             or .named_derive(decl)?
             or .macro_def(decl)? => (HirExprTag.resolved_def, decl.raw_u32().as(u64)),
             _ if module.is_some() => {
-                self.complain(frame.node, "missing module member")!;
+                let diag =
+                    self
+                        .resolved
+                        .*
+                        .tree
+                        .missing_name(
+                            frame.module,
+                            module,
+                            name,
+                            self.name_site(frame.node),
+                            self.strings.*,
+                        );
+                self.issues.try_push(diag)!;
                 (HirExprTag.invalid, 0u64)
             },
 
-            _ => (HirExprTag.path, name.raw_u32().as(u64)),
+            _ => {
+                let tree = self.resolved.*.tree;
+                let text = self.strings.*.get(name).unwrap_or("");
+                if
+                    tree.inaccessible_glob(frame.module, name, self.name_site(frame.node), text) is diag? do
+                {
+                    self.issues.try_push(diag)!;
+
+                    return (HirExprTag.invalid, 0u64);
+                }
+                self.remember_scope(frame.module)!;
+                (HirExprTag.path, name.raw_u32().as(u64))
+            },
         }
     }
 }

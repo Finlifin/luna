@@ -1,0 +1,216 @@
+{-
+    Resolution keeps the spelling site of each declaration and import,
+    independent of the interned target. Diagnostics inspect the same
+    visibility and parent edges as lookup without adding negative dependencies.
+-}
+use luna_base.{CompilerDiag, DiagCode, DiagSpan, ModuleId, StringPool, SymId, best_did_you_mean, diag_codes}
+use ordered_map.OrderedSet;
+use scopes.{BindingTarget, ExportSlotKey, ModuleTree, Slot}
+use std.mem.{Allocator, DefaultAllocator, deliver_alloc}
+use std.prelude.*;
+
+fn report(code: DiagCode, site: DiagSpan, message: str, help: str) -> CompilerDiag<> {
+    var d = CompilerDiag<>.new(code, .error_sev, site, message);
+    deliver_alloc<DefaultAllocator.default>(d.try_add_label(site, message, .is_primary = true));
+    deliver_alloc<DefaultAllocator.default>(d.try_add_help(help));
+    d
+}
+
+fn label(d: *CompilerDiag<>, site: ?DiagSpan, message: str) {
+    let span? = site else { return; }
+    deliver_alloc<DefaultAllocator.default>(d.try_add_label(span, message));
+}
+
+fn duplicate(site: DiagSpan, old: ?Slot) -> CompilerDiag<> {
+    var diag =
+        report(
+            diag_codes.E4007,
+            site,
+            "duplicate definition in this scope",
+            "Rename one declaration or move it into another module.",
+        );
+    if old is previous? do {
+        label(diag.ref, previous.imported.or_opt(previous.declaration), "previous definition here");
+    }
+    diag
+}
+
+fn inaccessible(site: DiagSpan, name: str, slot: Slot) -> CompilerDiag<> {
+    let boundary = if slot.entry.decl_vis == .private_vis or slot.entry.entry_vis == .private_vis {
+        "private to its declaring module and its descendants"
+    } else {
+        "package-private"
+    }
+    let message = std.fmt.format("`{}` is {}", name, boundary);
+    var diag =
+        report(
+            diag_codes.E4012,
+            site,
+            message.as_str(),
+            "Use a public entry point or widen the declaration's visibility.",
+        );
+    label(diag.ref, slot.declaration, "declared here");
+    label(diag.ref, slot.imported, "imported here");
+    deliver_alloc<
+        DefaultAllocator.default>(
+        diag.try_add_note("Both the import entry and its original declaration must permit access."),
+    );
+    diag
+}
+
+impl:diagnostics ModuleTree<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    -- Search a qualified namespace directly, or each visible ancestor and
+    -- its glob imports for a lexical name. Candidates are never resolved as
+    -- uses and cannot invalidate incremental subscribers.
+    pub fn visible_names(*self, caller: ModuleId, .qualified: ?ModuleId = null) -> Vec<SymId> {
+        var names = Vec<SymId>.new();
+        var scopes = OrderedSet<ModuleId>.new();
+        var providers = OrderedSet<ModuleId>.new();
+        var current = qualified.unwrap_or(caller);
+
+        while true {
+            let _ = scopes.insert(current);
+            break while qualified.is_some();
+
+            let meta? = self.get(current) else { break; }
+            let parent? = meta.parent else {
+                names.push(meta.name);
+                break;
+            }
+
+            current = parent;
+        }
+        if qualified.is_none() {
+            for i in 0usize..self.globs.len() {
+                let edge = self.globs[i].*;
+
+                if scopes.contains(edge.module) {
+                    let _ = providers.insert(edge.source);
+                }
+            }
+
+            for i in 0usize..self.implicit_packages.len() {
+                let key = self.implicit_packages.key_at(i).unwrap();
+                if scopes.contains(key.module) {
+                    names.push(key.name);
+                }
+            }
+        }
+
+        for i in 0usize..self.slots.len() {
+            let key = self.slots.key_at(i).unwrap();
+            continue while not scopes.contains(key.module) and not providers.contains(key.module);
+
+            let slot = self.slots.get(key).unwrap();
+            if self.visible(caller, key.module, slot) {
+                names.push(key.name);
+            }
+        }
+        names
+    }
+
+    pub fn missing_name(
+        *self,
+        caller: ModuleId,
+        qualified: ?ModuleId,
+        name: SymId,
+        span: DiagSpan,
+        strings: *StringPool<.A = S, .allocator = sa>,
+        .importing: bool = false,
+    ) -> CompilerDiag<> where S :- Allocator, quote sa: lift *S {
+        let query = strings.get(name).unwrap_or("");
+        let code = importing.select(diag_codes.E4008, diag_codes.E4005);
+        let problem = importing.select("cannot resolve import path segment", "unresolved identifier");
+        let message = std.fmt.format("{} `{}`", problem, query);
+        var d = CompilerDiag<>.new(code, .error_sev, span, message.as_str());
+        let ids = self.visible_names(caller, .qualified = qualified);
+        var candidates = Vec<str>.new();
+
+        for i in 0usize..ids.len() {
+            candidates.push(strings.get(ids[i].*).unwrap_or(""));
+        }
+
+        if best_did_you_mean(query, candidates.as_slice()) is index? do {
+            let spelling = candidates[index].*;
+            let help = std.fmt.format("did you mean `{}`?", spelling);
+            deliver_alloc<DefaultAllocator.default>(d.try_add_help(help.as_str()));
+            deliver_alloc<
+                DefaultAllocator.default>(
+                d.try_add_suggestion(span, spelling, help.as_str(), .applicability = "maybe-incorrect"),
+            );
+        } else {
+            deliver_alloc<
+                DefaultAllocator.default>(
+                d.try_add_help("Check the declaration's spelling and the module's exported names."),
+            );
+        }
+        d
+    }
+
+    -- A hidden glob never wins ordinary lookup. Only after the complete
+    -- lexical lookup misses can it explain a failed reference.
+    pub fn inaccessible_glob(
+        *self,
+        caller: ModuleId,
+        name: SymId,
+        span: DiagSpan,
+        text: str,
+    ) -> ?CompilerDiag<> {
+        var current = caller;
+        while true {
+            for i in 0usize..self.globs.len() {
+                let edge = self.globs[i].*;
+                continue while edge.module != current;
+                let key = ExportSlotKey { module: edge.source, name: name }
+                let slot? = self.slots.get(key) else { continue; }
+                return inaccessible(span, text, slot) while not self.visible(current, edge.source, slot);
+            }
+            current = self.get(current)?.parent?;
+        }
+        null
+    }
+
+    pub fn name_conflict(
+        *self,
+        caller: ModuleId,
+        qualified: ?ModuleId,
+        name: SymId,
+        span: DiagSpan,
+        text: str,
+        .importing: bool = false,
+    ) -> CompilerDiag<> {
+        var current = qualified.unwrap_or(caller);
+        let code = importing.select(diag_codes.E4013, diag_codes.E4011);
+        let message = std.fmt.format("ambiguous name `{}` from multiple imports", text);
+        var d =
+            report(
+                code,
+                span,
+                message.as_str(),
+                "Qualify the name with its module or use an explicit import alias.",
+            );
+        var seen = OrderedSet<BindingTarget>.new();
+
+        while true {
+            if self.slots.get(ExportSlotKey { module: current, name: name }) is hit? do {
+                return inaccessible(span, text, hit);
+            }
+
+            for i in 0usize..self.globs.len() {
+                let edge = self.globs[i].*;
+                continue while edge.module != current;
+
+                let key = ExportSlotKey { module: edge.source, name: name }
+                let slot? = self.slots.get(key) else { continue; }
+                continue while not self.visible(current, edge.source, slot)
+                    or not seen.insert(slot.entry.target);
+                label(d.ref, slot.declaration.or_opt(slot.imported), "candidate declared here");
+            }
+
+            break while not seen.is_empty() or qualified.is_some();
+            let parent? = self.get(current).unwrap().parent else { break; }
+            current = parent;
+        }
+        d
+    }
+}

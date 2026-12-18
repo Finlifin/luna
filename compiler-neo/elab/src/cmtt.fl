@@ -36,7 +36,7 @@ fn contextual_type(binder: *Binder, id: HirNodeId, kind: HirExprTag) -> !ElabErr
 
 use calls.Argument;
 use exprs.{Expressions, ty}
-use luna_base.{DeclId, SymId}
+use luna_base.{CompilerDiag, DeclId, DiagCode, DiagSpan, SymId, diag_codes}
 use luna_body_ir.{BodyOperand, ExprId, LocalIdx, RawOp, VariantDomain, pack2}
 use luna_comptime.CodePort;
 use luna_fcu.Fcu;
@@ -53,12 +53,30 @@ derive Copy, Clone for QuoteScope;
 impl:code Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     fn runtime_port(*self, t: TermId) -> !ElabErr TypeRef {
         let k = fc.pool.tag_of(t);
-        return error ElabErr.InvalidType while k == RawTermTag.contextual_code
-            or k == RawTermTag.code_pattern
-            or k == RawTermTag.comptime_function;
-        return error ElabErr.InvalidType while t == TermId.ty_type
-            or t == TermId.ty_integer
-            or t == TermId.ty_float;
+        if
+            k == RawTermTag.contextual_code
+                or k == RawTermTag.code_pattern
+                or k == RawTermTag.comptime_function
+                or t == TermId.ty_type
+                or t == TermId.ty_integer
+                or t == TermId.ty_float
+        {
+            let display = self.printer().format(ty(t));
+            let msg =
+                std
+                    .fmt
+                    .format(
+                        "invalid quote runtime interface: `{}` has no runtime storage",
+                        display.as_str(),
+                    );
+            return error self
+                .reject(
+                    ElabErr.InvalidType,
+                    diag_codes.E2401,
+                    msg.as_str(),
+                    .hint = "evaluate the value at comptime or use a concrete runtime type for this port",
+                );
+        }
         ty(t)
     }
 
@@ -67,27 +85,93 @@ impl:code Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         SymId.new(word).ok_or(ElabErr.InvalidType)
     }
 
+    fn binding_failure(
+        *self,
+        reason: ElabErr,
+        code: DiagCode,
+        name: SymId,
+        span: DiagSpan,
+        fragment: HirNodeId,
+    ) -> ElabErr {
+        let key = fc.strings.get(name).unwrap_or("");
+        let (message, advice) = when {
+            code
+                == diag_codes.E2402 =>
+                (
+                    "missing runtime binding for splice input",
+                    "bind the required port to an in-scope local of the declared type",
+                ),
+            code
+                == diag_codes.E2404 =>
+                (
+                    "quoted pattern does not produce a unique binding for",
+                    "check the pattern output names, types and renamings",
+                ),
+            reason
+                == ElabErr.InvalidExpression =>
+                ("duplicate context binding for", "supply each context binding exactly once"),
+            else =>
+                (
+                    "undeclared context binding",
+                    "remove the extra binding or declare this port in the code interface",
+                ),
+        }
+
+        let text = std.fmt.format("{} `{}`", message, key);
+        var d = CompilerDiag<>.new(code, .error_sev, span, text.as_str());
+        diagnostics
+            .label(d.ref, self.input.*.span(fragment), "this fragment determines the context interface");
+        diagnostics.help(d.ref, advice);
+        self.issues.push(d);
+        reason
+    }
+
     fn substitutions(*self, n: HirNode, core: TermId) -> !ElabErr Vec<SymId> {
         let count = fc.pool.extra_word(core, 1usize).unwrap().as(usize);
         var source = Vec<SymId>.new();
         for i in 0usize..count {
             source.push(self.port_name(core, i)!);
         }
+
+        let fragment = self.child(n, n.children.len_usize() - 1usize)!;
         for j in 0usize..n.children.len_usize() - 1usize {
-            let sub = self.node(self.child(n, j)!);
+            let at = self.child(n, j)!;
+            let sub = self.node(at);
             let key = sub.name.ok_or(ElabErr.InvalidExpression)!;
+
             for h in 0usize..j {
-                return error ElabErr.InvalidExpression while self.node(self.child(n, h)!).name == key;
+                if self.node(self.child(n, h)!).name == key {
+                    return error self
+                        .binding_failure(
+                            ElabErr.InvalidExpression,
+                            diag_codes.E2403,
+                            key,
+                            self.input.*.span(at),
+                            fragment,
+                        );
+                }
             }
+
             var found = false;
             for i in 0usize..count {
                 continue while self.port_name(core, i)! != key;
+
                 let rhs = self.node(self.child(sub, 0usize)!);
                 source.set(i, rhs.name.ok_or(ElabErr.InvalidExpression)!);
                 found = true;
                 break;
             }
-            return error ElabErr.UnknownName while not found;
+
+            if not found {
+                return error self
+                    .binding_failure(
+                        ElabErr.UnknownName,
+                        diag_codes.E2403,
+                        key,
+                        self.input.*.span(at),
+                        fragment,
+                    );
+            }
         }
         source
     }
@@ -196,20 +280,30 @@ impl:code Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             let core = want.unwrap().core;
 
             for i in 0usize..ports.len() {
-                let binding? = self.local(ports.get(i).unwrap()) else {
-                    return error ElabErr.InvalidPattern;
+                let name = ports.get(i).unwrap();
+                let binding? = self.local(name) else {
+                    return error self
+                        .binding_failure(
+                            ElabErr.InvalidPattern,
+                            diag_codes.E2404,
+                            name,
+                            self.input.*.span(self.site.*),
+                            source,
+                        );
                 }
 
                 let t = self.runtime_port(self.signature_term(core, 3usize + i * 2usize)!)!;
-                return error ElabErr.TypeMismatch while self
-                    .unit
-                    .*
-                    .body
-                    .body
-                    .locals_slice()[binding.index()]
-                    .ty
-                    .*
-                    != t;
+                if self.unit.*.body.body.locals_slice()[binding.index()].ty.* != t {
+                    return error self
+                        .binding_failure(
+                            ElabErr.TypeMismatch,
+                            diag_codes.E2404,
+                            name,
+                            self.input.*.span(self.site.*),
+                            source,
+                        );
+                }
+
                 words.push(.symbol(self.port_name(core, i)!));
                 words.push(.local(binding));
             }
@@ -258,20 +352,42 @@ impl:code Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         let at = self.child(n, n.children.len_usize() - 1usize)!;
         let before = self.staging.*;
         let mark = self.unit.*.body.checkpoint();
+        let site = self.site.*;
         self.staging.* = true;
-        let code = self.check(at, null)!;
+
+        let checked = self.check(at, null);
         self.staging.* = before;
+        self.site.* = site;
+
+        let code = checked!;
         let t = self.value_type(code);
         return error ElabErr.TypeMismatch while fc.pool.tag_of(t.core) != RawTermTag.contextual_code;
+
         let ports = self.substitutions(n, t.core)!;
         var actuals = Vec<CodePort>.new();
         for i in 0usize..ports.len() {
-            let slot? = self.local(ports.get(i).unwrap()) else { return error ElabErr.UnknownName; }
+            let name = ports.get(i).unwrap();
+            let slot? = self.local(name) else {
+                return error self
+                    .binding_failure(
+                        ElabErr.UnknownName,
+                        diag_codes.E2402,
+                        name,
+                        self.input.*.span(site),
+                        at,
+                    );
+            }
+
             let actual = self.unit.*.body.body.locals_slice()[slot.index()].ty.*;
             let formal = self.runtime_port(self.signature_term(t.core, 3usize + i * 2usize)!)!;
-            return error ElabErr.TypeMismatch while formal != actual;
+            if formal != actual {
+                self.mismatch(formal, actual);
+
+                return error ElabErr.TypeMismatch;
+            }
             actuals.push(CodePort { name: self.port_name(t.core, i)!, local: slot, ty: actual });
         }
+
         let proof = self.generator(code)!;
         self.unit.*.body.rollback(mark);
         return error ElabErr.TypeMismatch while proof.ty != t.core;
@@ -343,6 +459,35 @@ impl:code Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         self.unit.*.body.block(steps.as_slice(), joined, result, .span = n.span)! {
             _ => return error ElabErr.InvalidExpression,
         }
+    }
+}
+
+test quote_and_splice_diagnose_the_context_interface {
+    let cases =
+        [
+            ("comptime fn bad() -> <t: Type |- u32> { '(1u32) }", diag_codes.E2401),
+            (
+                "comptime fn read() -> <x:u32 |- u32> { '(x) } fn use_it() -> u32 { ~<read()> }",
+                diag_codes.E2402,
+            ),
+            (
+                "comptime fn read() -> <x:u32 |- u32> { '(x) } fn use_it(n:u32) -> u32 { ~[y = "
+                "n]<read()> }",
+                diag_codes.E2403,
+            ),
+            ("comptime fn wrong() -> <u32 -| y:u32> { '<x> }", diag_codes.E2404),
+            (
+                "comptime fn grab() -> <u32 -| y:u32> { '<y> } comptime fn bad(x:u32) -> u32 { x "
+                "match { ~[y = n]<grab()> => n, } }",
+                diag_codes.E2405,
+            ),
+        ];
+    for i in 0usize..cases.len() {
+        let (text, expected) = cases[i].*;
+        var code = 0u16;
+        let result = expr_tests.program(text, code.ref);
+        std.panic.assert(result.is_err());
+        std.panic.assert_eq(code, expected.number);
     }
 }
 

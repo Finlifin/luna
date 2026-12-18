@@ -172,8 +172,9 @@ impl DropTarget {
                     continue;
                 }
                 let relocated = Fact { action: fact.action, place: place, target: target }
-                resources.record(relocated, self.at)!;
-                deps.apply(relocated)!;
+                let local = if self.slot.root == .stack { LocalIdx.new(self.slot.ordinal) } else { null }
+                resources.record(relocated, self.at, .local = local)!;
+                deps.apply(relocated, self.at, resources)!;
             }
         }
     }

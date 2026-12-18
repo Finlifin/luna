@@ -241,9 +241,16 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         let head = if kind == .symbol { n } else { self.node(self.child(n, 0usize)!) }
         let name? = head.name else { return error ElabErr.InvalidPattern; }
         let (tags, witness, stable) = self.variant_domain(subject, domains)!;
-        let (decl, index, v, count) = self.variant(tags, name)!;
-        var found = false;
+        let (decl, index, v, count) = self.variant(tags, name)! {
+            .InvalidPattern => {
+                let _ = self.missing_member(self.site.*, tags, name, "variant");
 
+                return error ElabErr.InvalidPattern;
+            },
+            err => return error err,
+        }
+
+        var found = false;
         for i in 0usize..domains.len() {
             let domain = domains.get(i).unwrap();
             continue while domain.decl != decl;
@@ -282,6 +289,7 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
             return error ElabErr.InvalidPattern while at >= fields.len()
                 or fields.get(at).unwrap().is_some();
             let t = self.payload_field(tags, decl, v, at)!;
+            self.partial_move(subject, t, child)!;
             fields[at].* = self.pattern(child, t, domains)!;
         }
 
@@ -453,6 +461,7 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
             return error ElabErr.InvalidPattern while field.index >= keys.len()
                 or parts.get(field.index).unwrap().is_some();
             let value = if tag == .property { self.child(item, 0usize)! } else { child }
+            self.partial_move(subject, field.t, value)!;
             parts.set(field.index, self.pattern(value, field.t, domains)!);
         }
 
@@ -656,10 +665,50 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
 
     fn pattern(*self, id: HirNodeId, subject: TypeRef, domains: *Vec<VariantDomain>) -> !ElabErr PatId {
         self.unit.*.budgets.spend(1u64)!;
+        self.site.* = id;
         let n = self.node(id);
         let .pattern(p) = n.element else { return error ElabErr.InvalidPattern; }
         let kind = self.input.hir.*.pat_tag(p).unwrap();
         kind match {
+            .async_pat =>
+                error self
+                    .reject(
+                        .InvalidPattern,
+                        luna_base.diag_codes.E2228,
+                        "async patterns are only supported on asynchronous effect handler arms",
+                        .at = self.input.*.span(id),
+                    ),
+            .ref_pat => {
+                let inner? = self.pointee(subject) else {
+                    return error self
+                        .reject(
+                            .InvalidPattern,
+                            luna_base.diag_codes.E2226,
+                            "a `ref` pattern requires a pointer scrutinee",
+                            .at = self.input.*.span(id),
+                        );
+                }
+
+                if self.needs_move(inner) {
+                    return error self
+                        .reject(
+                            .InvalidPattern,
+                            luna_base.diag_codes.E2227,
+                            "a `ref` pattern cannot move a non-`Copy` pointee",
+                            .hint = "bind the pointer instead",
+                            .at = self.input.*.span(id),
+                        );
+                }
+
+                return error self.pointer_at_comptime() while self.phase() == .comptime_phase;
+                let (base, address) = self.observed_input(n, subject)!;
+                let value = self.emit(n, RawOp.read_ptr, address.raw_u32().as(u64), inner);
+                let child = self.pattern(self.child(n, 0usize)!, inner, domains)!;
+                self.unit.*.body.then_pattern(base, value, child, .span = n.span)! {
+                    _ => return error ElabErr.InvalidPattern,
+                }
+            },
+
             .wild => self.unit.*.body.push_pattern(RawPatOp.wild, 0u64, .span = n.span),
             .binding or .as_bind => {
                 let name? = n.name else { return error ElabErr.InvalidPattern; }
@@ -774,6 +823,147 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         }
     }
 
+    -- The match compiler owns exhaustiveness. Here we only name complete
+    -- top-level alternatives which are definitely absent from the matrix.
+    -- A nested gap is left as a wildcard if it cannot be named precisely.
+    fn pattern_key(*self, pat: PatId) -> ?u32 {
+        let body = self.unit.*.body.body;
+        let op = body.pat_op(pat)?;
+        let data = body.pat_data(pat)?;
+        let hi = data'bitvec[32..64].as(u32);
+        return hi while (op matches .variant_unit or .error_result);
+        return hi while op == RawPatOp.lit_inline and data.as(u32) == 0u32;
+        return body.pat_extra_slice()[hi.as(usize)].* while op == RawPatOp.variant_op;
+        return 0u32 while op == RawPatOp.optional_absent;
+        return 1u32 while op == RawPatOp.optional_present;
+        null
+    }
+
+    fn collect_keys(*self, pat: PatId, keys: *Vec<u32>, depth: usize) -> bool {
+        return false while depth >= 128usize;
+        let body = self.unit.*.body.body;
+        let op = body.pat_op(pat).unwrap();
+        let data = body.pat_data(pat).unwrap();
+        let hi = data'bitvec[32..64].as(u32);
+        if (op matches .binding or .observe) {
+            return self.collect_keys(PatId.new(hi).unwrap(), keys, depth + 1usize);
+        }
+        if op == RawPatOp.or_op {
+            for i in 0usize..data.as(u32).as(usize) {
+                let child = PatId.new(body.pat_extra_slice()[hi.as(usize) + i].*).unwrap();
+                return false while not self.collect_keys(child, keys, depth + 1usize);
+            }
+            return true;
+        }
+        let key? = self.pattern_key(pat) else { return false; }
+        keys.push(key);
+        true
+    }
+
+    fn incomplete(*self, t: TypeRef, arms: Slice<MatchArm>, errors: Slice<TermId>) -> ElabErr {
+        let tag = fc.pool.tag_of(t.core);
+        var covered = Vec<u32>.new();
+        var complete = true;
+
+        for i in 0usize..arms.len() {
+            let arm = arms[i].*;
+            continue while arm.guard.is_some();
+
+            if not self.collect_keys(arm.pattern, covered.ref, 0usize) {
+                complete = false;
+                break;
+            }
+        }
+
+        var missing = String<>.new();
+        let buffer = missing.ref;
+        let add = |index: u32, name: str|
+            do {
+                return while not complete or covered.as_slice().contains(index.ref);
+
+                if not buffer.is_empty() {
+                    buffer.push_str(", ");
+                }
+
+                buffer.push_str("`");
+                buffer.push_str(name);
+                buffer.push_str("`");
+            }
+        when {
+            t.core == TermId.ty_bool => {
+                add(0u32, "false");
+                add(1u32, "true");
+            },
+
+            tag == RawTermTag.optional => {
+                add(0u32, "null");
+                add(1u32, "_?");
+            },
+
+            tag == RawTermTag.error_qualified => {
+                add(u32.MAX, "_!");
+                for i in 0usize..errors.len() {
+                    let term = errors[i].*;
+                    add(
+                        term.raw_u32(),
+                        std.fmt.format("error {}", self.printer().format(ty(term)).as_str()).as_str(),
+                    );
+                }
+            },
+            else => {
+                if self.nominal(t.core) is decl? do {
+                    if self.input.*.for_decl(decl) is file? do {
+                        if file.owner(decl).unwrap().item_tag == .enum_def {
+                            var paths = infra_headers.VariantPaths { strings: fc.strings }
+                            let sites = layouts.fields(file, decl, .paths = paths.ref)! {
+                                _ => Vec<HirNodeId>.new(),
+                            }
+
+                            for i in 0usize..sites.len() {
+                                let name = paths.names[i].as_str();
+                                add(i.as(u32), std.fmt.format(".{}", name).as_str());
+                            }
+                        }
+                    }
+                }
+            },
+        }
+
+        let msg = if missing.is_empty() {
+            std.fmt.format("non-exhaustive match on `{}`", self.printer().format(t).as_str())
+        } else {
+            std.fmt.format("non-exhaustive match: missing {}", missing.as_str())
+        }
+
+        self
+            .reject(
+                .NotExhaustive,
+                luna_base.diag_codes.E2301,
+                msg.as_str(),
+                .hint = "add the missing match arms or a final wildcard arm `_ => ...`",
+            )
+    }
+
+    fn partial_move(*self, subject: TypeRef, field: TypeRef, id: HirNodeId) -> !ElabErr void {
+        let .pattern(p) = self.node(id).element else { return; }
+        return while not (self.input.hir.*.pat_tag(p).unwrap() matches .binding or .as_bind);
+        let u = self.unit.*;
+        let traits = luna_resolution
+            .classify_resource_traits(self.pt.*, subject, u.overlay, u.inf, u.ptc)! {
+            _ => return,
+        }
+        if traits.has_custom_drop and self.needs_move(field) {
+            return error self
+                .reject(
+                    .InvalidPattern,
+                    luna_base.diag_codes.E2236,
+                    "cannot partially move a non-`Copy` field out of a type with `Drop`",
+                    .hint = "borrow the field or consume the entire value",
+                    .at = self.input.*.span(id),
+                );
+        }
+    }
+
     fn finish_match(
         *self,
         n: HirNode,
@@ -801,7 +991,7 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
 
         let plan = self.unit.*.body.body.plan_of(idx).unwrap();
         self.site.* = self.child(n, 0usize)!;
-        return error ElabErr.NotExhaustive while not plan.is_exhaustive;
+        return error self.incomplete(t, arms, errors.as_slice()) while not plan.is_exhaustive;
 
         if warn {
             for i in 0usize..plan.arms.len_usize() {
@@ -809,7 +999,36 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
 
                 if not arm.reachable {
                     let source = self.child(n, i + 1usize)!;
-                    self.unreachable.push(self.input.*.span(source));
+                    var warning =
+                        luna_base
+                            .CompilerDiag<>
+                            .new(
+                                luna_base.diag_codes.W2302,
+                                .warning,
+                                self.input.*.span(source),
+                                "unreachable match arm",
+                            );
+                    for j in 0usize..i {
+                        let prior = self.unit.*.body.body.arms_slice()[plan.arms.start_usize() + j].*;
+                        continue while not prior.reachable or prior.guard.is_some();
+
+                        let covered = self.pattern_key(arm.pattern);
+                        let previous = self.pattern_key(prior.pattern);
+                        continue while covered.is_some() and previous.is_some() and covered != previous;
+                        diagnostics
+                            .label(
+                                warning.ref,
+                                self.input.*.span(self.child(n, j + 1usize)!),
+                                "earlier matching arm covers this case",
+                            );
+                    }
+
+                    diagnostics
+                        .help(
+                            warning.ref,
+                            "remove the redundant arm or place a more specific pattern first",
+                        );
+                    self.unreachable.push(warning);
                 }
             }
         }

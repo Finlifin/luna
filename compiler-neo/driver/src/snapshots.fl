@@ -123,7 +123,7 @@ test standalone_hir_reports_missing_module_sources {
 }
 
 test partial_hir_keeps_import_diagnostics_in_source_order {
-    let text = "use provider.{first, second}\nfn available() {}";
+    let text = "mod provider {} use provider.{first, second}\nfn available() {}";
     let result = dump("partial.fl", text, DumpStage.hir)! {
         _ => std.panic.panic("partial HIR"),
     }
@@ -132,7 +132,7 @@ test partial_hir_keeps_import_diagnostics_in_source_order {
     let expected = ["first", "second"];
     for i in 0usize..2usize {
         let diag = result.diagnostics.get_ref(i).unwrap();
-        std.panic.assert_eq(diag.code.number.*, 4005u16);
+        std.panic.assert_eq(diag.code.*, luna_base.diag_codes.E4008);
         let span = diag.primary.*;
         std.panic.assert_eq(text.slice(span.start.as(u64), span.end().as(u64)).unwrap(), expected[i].*);
     }

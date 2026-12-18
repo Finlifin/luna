@@ -174,13 +174,32 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
     }
 
     fn slot_for(*self, op: Operation) -> !ElabErr u32 {
-        let row? = self.ambient.* else { return error ElabErr.InvalidCall; }
+        let row? = self.ambient.* else { return error self.unhandled_effect(op); }
         let slots = self.operations(row)!;
         for i in 0usize..slots.len() {
             let slot = slots.get(i).unwrap();
             return i.as(u32) while slot.id == op.id and slot.key == op.key;
         }
-        error ElabErr.InvalidCall
+        error self.unhandled_effect(op)
+    }
+
+    fn unhandled_effect(*self, op: Operation) -> ElabErr {
+        let name = self.printer().decl_name(op.id.raw_u32());
+        let msg = std.fmt.format("unhandled algebraic effect `{}`", name);
+        var d =
+            luna_base
+                .CompilerDiag<>
+                .new(luna_base.diag_codes.E2243, .error_sev, self.input.*.span(self.site.*), msg.as_str());
+        if self.input.*.for_decl(op.id) is file? do {
+            diagnostics.label(d.ref, file.span(file.owner(op.id).unwrap().node), "effect declared here");
+        }
+        diagnostics
+            .help(
+                d.ref,
+                std.fmt.format("handle the operation here or add `#{}` to the return type", name).as_str(),
+            );
+        self.issues.push(d);
+        ElabErr.InvalidCall
     }
 
     fn packet(
@@ -300,8 +319,18 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         self.packet(n, RawOp.effect_run, .expr(value), words.as_slice(), self.operand_type(row).unwrap())
     }
 
+    fn arm_pattern(*self, arm: HirNode) -> !ElabErr Tuple<HirNode, bool> {
+        let pattern = self.node(self.child(arm, 0usize)!);
+        let .pattern(p) = pattern.element else { return error ElabErr.InvalidPattern; }
+        return (
+            self.node(self.child(pattern, 0usize)!),
+            true,
+        ) while self.input.hir.*.pat_tag(p) == .async_pat;
+        (pattern, false)
+    }
+
     fn arm_operation(*self, arm: HirNode) -> !ElabErr DeclId {
-        let p = self.node(self.child(arm, 0usize)!);
+        let (p, _) = self.arm_pattern(arm)!;
         let head = self.child(p, 0usize)!;
         operation_ref(fc, self.input.*, head).ok_or(ElabErr.UnknownName)
     }
@@ -314,20 +343,51 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         words: *Vec<BodyOperand>,
     ) -> !ElabErr void {
         let mark = self.unit.*.slots.len();
-        let app = self.node(self.child(arm, 0usize)!);
+        let (app, asynchronous) = self.arm_pattern(arm)!;
+        if asynchronous != (op.abi == 3u32) {
+            let source = self.input.*.span(self.child(arm, 0usize)!);
+            let (code, msg, hint) = if asynchronous {
+                (
+                    luna_base.diag_codes.E2247,
+                    "a synchronous operation cannot have an `async` handler arm",
+                    "remove `async` from the handler arm",
+                )
+            } else {
+                (
+                    luna_base.diag_codes.E2246,
+                    "an asynchronous operation requires an `async` handler arm",
+                    "add `async` before the operation pattern",
+                )
+            }
+
+            var d = luna_base.CompilerDiag<>.new(code, .error_sev, source, msg);
+            if self.input.*.for_decl(op.id) is file? do {
+                diagnostics
+                    .label(d.ref, file.span(file.owner(op.id).unwrap().node), "operation declared here");
+            }
+
+            diagnostics.help(d.ref, hint);
+            self.issues.push(d);
+            return error ElabErr.InvalidPattern;
+        }
+
         return error ElabErr.InvalidPattern while app.children.len_usize() != op.count + 1usize;
         var patterns = Vec<PatId>.new();
         var domains = Vec<VariantDomain>.new();
+
         for i in 0usize..op.count {
             let t = ty(self.signature_term(op.sig, i + 2usize)!);
             patterns.push(self.pattern(self.child(app, i + 1usize)!, t, domains.ref)!);
         }
+
         let pat = self.unit.*.body.tuple_pattern(patterns.as_slice(), .span = arm.span)! {
             _ => return error ElabErr.InvalidPattern,
         }
+
         let target = if op.abi < 2u32 { ty(self.signature_term(op.sig, 0usize)!) } else { result }
         let outer = self.resume_type.*;
         self.resume_type.* = ty(self.signature_term(op.sig, 0usize)!);
+
         let checked = self.check(self.child(arm, 1usize)!, target);
         self.resume_type.* = outer;
         let branch = checked!;
@@ -437,19 +497,168 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             )
     }
 
+    fn error_application(*self, n: HirNode, root: expr_sequences.Temporary) -> !ElabErr ExprId {
+        let computation = self.child(n, 0usize)!;
+        let provider = self.child(n, 1usize)!;
+        let work = self.check(computation, null)!;
+        let row = self.value_type(work);
+
+        if fc.pool.tag_of(row.core) != RawTermTag.error_qualified {
+            return error self
+                .reject(
+                    .InvalidCall,
+                    luna_base.diag_codes.E2220,
+                    "`.use(...)` requires an error-qualified expression",
+                    .hint = "remove the handler or apply it to a value with an error row",
+                    .at = self.input.*.span(computation),
+                );
+        }
+
+        let out = self.operand_type(row).ok_or(ElabErr.InvalidType)!;
+        let unit = self.unit.*;
+        let handler_type = self.value_type(root.value);
+        let count = fc.pool.extra_slice(row.core).len_usize();
+        var packet = Vec<BodyOperand>.new();
+
+        for _ in 0usize..4usize {
+            packet.push(.absent);
+        }
+
+        packet.push(.word((count - 2usize).as(u32)));
+        var handled = false;
+        var unhandled = false;
+
+        for i in 2usize..count {
+            let term = self.signature_term(row.core, i)!;
+            let error_type = self.component(row, term);
+            let inputs = [error_type, out];
+            var subject = handler_type;
+            var pointer = root.value;
+            var depth = 0usize;
+            var selected = false;
+
+            while true {
+                let query =
+                    luna_resolution
+                        .resolve_capability(
+                            self.pt.*,
+                            subject,
+                            .handle_error,
+                            self.phase(),
+                            unit.overlay,
+                            unit.inf,
+                            unit.ptc,
+                            .args = inputs.as_slice(),
+                        );
+                query match {
+                    .selected(_) => {
+                        selected = true;
+                        break;
+                    },
+
+                    .missing_phase {
+                        impl_decl: decl,
+                        expected: phase,
+                    } => return error self.missing_phase(decl, phase),
+                    .no_matching_impl => {},
+                    .ambiguous { ... } => return error ElabErr.Ambiguous,
+                    .budget_exceeded => return error ElabErr.BudgetExhausted,
+                    _ => return error ElabErr.UnresolvedMandatoryObligation,
+                }
+
+                let inner? = self.pointee(subject) else { break; }
+                subject = inner;
+                depth += 1usize;
+                return error ElabErr.BudgetExhausted while depth > 128usize;
+
+                if depth > 1usize {
+                    pointer =
+                        self.emit(n, RawOp.read_ptr, pointer.raw_u32().as(u64), self.pointer_to(subject));
+                }
+            }
+
+            packet.push(.term(term));
+            if not selected {
+                unhandled = unhandled or not self.accepts_error(self.returns.*, term);
+                packet.push(.absent);
+                continue;
+            }
+
+            handled = true;
+            if depth == 0usize {
+                pointer =
+                    self.emit(n, RawOp.address_of, pointer.raw_u32().as(u64), self.pointer_to(subject));
+            }
+
+            let call = self.protocol_call(subject, .handle_error, self.phase(), inputs.as_slice())!;
+            let member = self.protocol_member(n, call, "handle_error", null)!;
+            let slot = self.declare(SymId.empty, error_type, false, false)!;
+            let _ = unit.slots.pop();
+            let wild = unit.body.push_pattern(luna_body_ir.RawPatOp.wild, 0u64, .span = n.span);
+            let bind = unit.body.bind_pattern(slot, wild, .span = n.span)! {
+                _ => return error ElabErr.InvalidPattern,
+            }
+
+            let local = unit.body.local_read(slot, .span = n.span)! {
+                _ => return error ElabErr.InvalidExpression,
+            }
+
+            let actuals = [pointer, local];
+            let branch = self.protocol_apply(n, call, member, actuals.as_slice())!;
+            return error ElabErr.TypeMismatch while self.value_type(branch) != out;
+
+            let branches = [luna_body_ir.MatchArm { pattern: bind, body: branch }];
+            let plan = unit.body.compile_match(error_type, branches.as_slice())! {
+                _ => return error ElabErr.InvalidPattern,
+            }
+
+            packet.push(.plan(plan));
+        }
+        if not handled {
+            let msg =
+                std
+                    .fmt
+                    .format(
+                        "handler `{}` does not implement `HandleError` for `{}`",
+                        self.printer().format(handler_type).as_str(),
+                        self.printer().format(row).as_str(),
+                    );
+            return error self
+                .reject(
+                    .InvalidCall,
+                    luna_base.diag_codes.E2221,
+                    msg.as_str(),
+                    .hint = "implement HandleError for an error in this row or handle it with an explicit "
+                    "catch",
+                    .at = self.input.*.span(provider),
+                );
+        }
+
+        return error self
+            .propagate_failure(.InvalidCall, "not all errors are handled by `.use(...)`") while unhandled;
+        let value = self.packet(n, RawOp.error_elim, .expr(work), packet.as_slice(), out)!;
+        let setup = [root.binding];
+        self.finish_steps(n, setup.as_slice(), value)
+    }
+
     fn handler_application(*self, n: HirNode, want: ?TypeRef) -> !ElabErr ExprId {
         return error ElabErr.InvalidCall while self.phase() != .runtime_phase;
         let provider = self.check(self.child(n, 1usize)!, null)!;
-        let protocol = self.runtime_export("StackPool")!;
+        let root = self.materialize(n, provider)!;
+        let protocol = self.runtime_export("StackPool")! {
+            .InvalidCall => return self.error_application(n, root),
+            err => return error err,
+        }
+
         let receipt_decl = self.runtime_export("StackPoolReceipt")!;
         let receipt = ty(self.signature(receipt_decl)!);
-        let root = self.materialize(n, provider)!;
         var place = root.value;
         var subject = self.value_type(place);
         var depth = 0usize;
 
         while self.trial_method(subject, protocol, Slice<TypeRef>.empty(), false)!.is_none() {
-            subject = self.pointee(subject).ok_or(ElabErr.InvalidCall)!;
+            let inner? = self.pointee(subject) else { return self.error_application(n, root); }
+            subject = inner;
             depth += 1usize;
             return error ElabErr.BudgetExhausted while depth > 128usize;
 
@@ -479,6 +688,16 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
     fn handler(*self, n: HirNode) -> !ElabErr ExprId {
         let value = self.handled_computation(self.child(n, 0usize)!)!;
         let row = self.value_type(value);
+        if fc.pool.tag_of(row.core) == RawTermTag.error_qualified {
+            return error self
+                .reject(
+                    .InvalidType,
+                    luna_base.diag_codes.E2240,
+                    "an effect handler cannot handle an error-qualified result",
+                    .hint = "use an error handler `! { ... }`",
+                );
+        }
+
         let slots = self.operations(row)!;
         let result = self.operand_type(row).unwrap();
         var handled = Vec<BodyOperand>.new();

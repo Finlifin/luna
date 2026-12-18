@@ -1,0 +1,347 @@
+{-
+    Construction macros can restrict their token input with a PEG.
+    Compile rule references to arena indices before matching. Validate
+    nullable prefixes before entering the recursive matcher, so a rule
+    may call itself only after making progress on its input.
+-}
+use evaluate.scan;
+use luna_base.StringPool;
+use luna_lex.{TokenId, TokenKind, TokenStream, decode_string_literal, token_named}
+use luna_syntax.{Fragment, match_fragment}
+use macros.{MacroBudget, MacroErr}
+use source_map.{FileId, SourceMap}
+use std.prelude.*;
+use templates.{Piece, pieces}
+
+enum Expr {
+    literal(usize),
+    kind(TokenKind),
+    syntax_node(Fragment),
+    rule(usize),
+    sequence(usize, usize),
+    choice(usize, usize),
+    many(usize, bool),
+    optional(usize),
+    lookahead(usize, bool),
+}
+
+derive Copy, Clone for Expr;
+
+struct Grammar {
+    nodes: Vec<Expr>,
+    roots: Vec<usize>,
+    literals: Vec<String>,
+    entry: usize,
+}
+
+struct Compiler {
+    tokens: Vec<Piece>,
+    cursor: usize,
+    headers: Vec<usize>,
+    grammar: Grammar,
+}
+
+impl Compiler {
+    fn rule(*self, source: str, name: str) -> ?usize {
+        for i in 0usize..self.headers.len() {
+            return i while self.tokens[self.headers[i].*].*.text(source) == name;
+        }
+        null
+    }
+
+    fn add(*self, node: Expr) -> usize {
+        let index = self.grammar.nodes.len();
+        self.grammar.nodes.push(node);
+        index
+    }
+
+    fn eat(*self, source: str, text: str) -> bool {
+        return false while self.cursor.* >= self.tokens.len()
+            or self.tokens[self.cursor.*].*.text(source) != text;
+        self.cursor.* += 1usize;
+        true
+    }
+
+    fn take(*self) -> !MacroErr Piece {
+        let token? = self.tokens.get(self.cursor.*) else { return error MacroErr.InvalidGrammar; }
+        self.cursor.* += 1usize;
+        token
+    }
+
+    fn atom(*self, source: str, depth: usize) -> !MacroErr usize {
+        return error MacroErr.InvalidGrammar while depth > 128usize;
+        if self.eat(source, "(") {
+            let inner = self.expression(source, 0usize, depth + 1usize)!;
+            return error MacroErr.InvalidGrammar while not self.eat(source, ")");
+
+            return inner;
+        }
+        if self.eat(source, ".") {
+            let token = self.take()!;
+            let kind? = token_named(token.text(source)) else { return error MacroErr.InvalidGrammar; }
+
+            return self.add(.kind(kind));
+        }
+        let part = self.take()!;
+        let text = part.text(source);
+
+        if part.kind == .lit_str_plain {
+            let value = decode_string_literal(text)! {
+                _ => return error MacroErr.InvalidGrammar,
+            }
+
+            return error MacroErr.InvalidGrammar while value.is_empty();
+            let index = self.grammar.literals.len();
+            self.grammar.literals.push(value);
+
+            return self.add(.literal(index));
+        }
+        if Fragment.from_name(text) is name? do {
+            return self.add(.syntax_node(name));
+        }
+
+        let index? = self.rule(source, text) else { return error MacroErr.InvalidGrammar; }
+        self.add(.rule(index))
+    }
+
+    fn expression(*self, source: str, floor: usize, depth: usize) -> !MacroErr usize {
+        return error MacroErr.InvalidGrammar while depth > 128usize;
+        let positive = self.eat(source, "&");
+        var left = if positive or self.eat(source, "!") {
+            let child = self.expression(source, 3usize, depth + 1usize)!;
+            self.add(.lookahead(child, positive))
+        } else {
+            self.atom(source, depth)!
+        }
+
+        while true {
+            if self.eat(source, "?") {
+                left = self.add(.optional(left));
+            } else if self.eat(source, "*") {
+                left = self.add(.many(left, false));
+            } else if self.eat(source, "+") {
+                left = self.add(.many(left, true));
+            } else if floor <= 2usize and self.eat(source, "~") {
+                let right = self.expression(source, 3usize, depth + 1usize)!;
+                left = self.add(.sequence(left, right));
+            } else if floor <= 1usize and self.eat(source, "|") {
+                let right = self.expression(source, 2usize, depth + 1usize)!;
+                left = self.add(.choice(left, right));
+            } else {
+                break;
+            }
+        }
+        left
+    }
+}
+
+impl Grammar {
+    fn compile(source: str) -> !MacroErr Self {
+        let tokens = pieces(source, false)! {
+            _ => return error MacroErr.InvalidGrammar,
+        }
+
+        var p = Compiler {
+            tokens: tokens,
+            cursor: 0usize,
+            headers: Vec<usize>.new(),
+            grammar: Self {
+                nodes: Vec<Expr>.new(),
+                roots: Vec<usize>.new(),
+                literals: Vec<String>.new(),
+                entry: 0usize,
+            },
+        }
+
+        for i in 0usize..p.tokens.len() {
+            continue while p.tokens[i].*.text(source) != "->";
+            return error MacroErr.InvalidGrammar while i == 0usize or p.tokens[i - 1usize].kind.* != .ident;
+
+            let name = p.tokens[i - 1usize].*.text(source);
+            return error MacroErr.InvalidGrammar while Fragment.from_name(name).is_some()
+                or p.rule(source, name).is_some();
+            p.headers.push(i - 1usize);
+        }
+
+        p.grammar.entry = p.rule(source, "Entry").ok_or(MacroErr.InvalidGrammar)!;
+        for i in 0usize..p.headers.len() {
+            return error MacroErr.InvalidGrammar while p.cursor != p.headers[i].*;
+            p.cursor += 2usize;
+
+            let root = p.expression(source, 0usize, 0usize)!;
+            p.grammar.roots.push(root);
+            return error MacroErr.InvalidGrammar while not p.eat(source, ";");
+        }
+
+        return error MacroErr.InvalidGrammar while p.cursor != p.tokens.len();
+        var states = Vec<u8>.new();
+        for _ in 0usize..p.grammar.nodes.len() {
+            states.push(0u8);
+        }
+
+        for i in 0usize..p.grammar.nodes.len() {
+            let _ = p.grammar.nullable(i, states.ref, 0usize)!;
+        }
+        p.grammar
+    }
+
+    -- 0 unvisited, 1 on the left-corner path, 2 consumes, 3 nullable.
+    fn nullable(*self, i: usize, states: *Vec<u8>, depth: usize) -> !MacroErr bool {
+        return error MacroErr.InvalidGrammar while depth > 256usize or states[i].* == 1u8;
+        return states[i].* == 3u8 while states[i].* >= 2u8;
+        states[i].* = 1u8;
+
+        let next = depth + 1usize;
+        let empty = self.nodes[i].* match {
+            .sequence(a, b) => {
+                let first = self.nullable(a, states, next)!;
+
+                if first { self.nullable(b, states, next)! } else { false }
+            },
+            .choice(a, b) => {
+                let first = self.nullable(a, states, next)!;
+                let second = self.nullable(b, states, next)!;
+                first or second
+            },
+
+            .rule(index) => self.nullable(self.roots[index].*, states, next)!,
+            .many(a, some) => {
+                let inner = self.nullable(a, states, next)!;
+                return error MacroErr.InvalidGrammar while inner;
+                not some
+            },
+
+            .lookahead(a, _) or .optional(a) => {
+                let _ = self.nullable(a, states, next)!;
+                true
+            },
+
+            _ => false,
+        }
+        states[i].* = empty.select(3u8, 2u8);
+        empty
+    }
+
+    fn accepts(*self, input: str, budget: *MacroBudget) -> !MacroErr void {
+        var sources = SourceMap<>.new();
+        let file = sources.add("<macro input>", input);
+        var strings = StringPool<>.new();
+        var errors = false;
+        var tokens = scan<sources.ref, file>(strings.ref, errors.ref)! {
+            _ => return error MacroErr.GrammarMismatch,
+        }
+        return error MacroErr.GrammarMismatch while errors;
+        let end = self.consume(self.roots[self.entry.*].*, tokens.ref, 0usize, budget, 0usize)!;
+        let index? = end else { return error MacroErr.GrammarMismatch; }
+        let kind = tokens.kind(TokenId.new(index.as(u32)).unwrap()).unwrap_or(TokenKind.eof);
+        return error MacroErr.GrammarMismatch while kind != .eof;
+    }
+
+    fn consume(
+        *self,
+        index: usize,
+        tokens: *TokenStream<map, file>,
+        pos: usize,
+        budget: *MacroBudget,
+        depth: usize,
+    ) -> !MacroErr ?usize where quote map: *SourceMap, quote file: FileId {
+        budget.consume(0usize, 1usize)!;
+        return error MacroErr.BudgetExhausted while depth > 256usize;
+        let next = depth + 1usize;
+        let id = TokenId.new(pos.as(u32)).unwrap();
+        self.nodes[index].* match {
+            .sequence(a, b) => {
+                let mid? = self.consume(a, tokens, pos, budget, next)! else { return null; }
+                self.consume(b, tokens, mid, budget, next)!
+            },
+
+            .choice(a, b) => {
+                let found = self.consume(a, tokens, pos, budget, next)!;
+                return found while found.is_some();
+                self.consume(b, tokens, pos, budget, next)!
+            },
+
+            .rule(i) => self.consume(self.roots[i].*, tokens, pos, budget, next)!,
+            .many(child, some) => {
+                var current = pos;
+
+                while true {
+                    let end? = self.consume(child, tokens, current, budget, next)! else { break; }
+                    return error MacroErr.InvalidGrammar while current == end;
+                    current = end;
+                }
+
+                return null while some and current == pos;
+                current
+            },
+
+            .optional(child) => {
+                let end = self.consume(child, tokens, pos, budget, next)!;
+                end.unwrap_or(pos)
+            },
+
+            .lookahead(child, positive) => {
+                let end = self.consume(child, tokens, pos, budget, next)!;
+                return null while end.is_some() != positive;
+                pos
+            },
+
+            .syntax_node(name) => match_fragment(tokens, pos, name),
+            .kind(kind) => {
+                return null while tokens.kind(id) != kind;
+                pos + 1usize
+            },
+
+            .literal(i) => {
+                let span? = tokens.span(id) else { return null; }
+                let text = map.text(file).unwrap().slice(span.start_offset(), span.end_offset()).unwrap();
+                return null while text != self.literals[i].as_str();
+                pos + 1usize
+            },
+        }
+    }
+}
+
+test peg_checks_rules_and_requires_the_whole_payload {
+    let invalid =
+        [
+            "Other -> .id;",
+            "Entry -> Entry | .id;",
+            "Entry -> \"\";",
+            "Entry -> .bad_kind;",
+            "Entry -> A ~ Entry; A -> .id?;",
+            "Entry -> Missing;",
+            "Entry -> .id; Entry -> .semi;",
+        ];
+    for i in 0usize..invalid.len() {
+        let _ = Grammar.compile(invalid[i].*)! {
+            err => {
+                std.panic.assert_eq(err, MacroErr.InvalidGrammar);
+                continue;
+            },
+        }
+        std.panic.panic("accepted invalid grammar");
+    }
+    var g = Grammar.compile("Entry -> \"(\" ~ Entry ~ \")\" | (!\"end\" ~ FlurryIdent ~ .semi)+;").unwrap();
+    var budget = MacroBudget {}
+    g.accepts("(foo; bar;)", budget.ref).unwrap();
+    std.panic.assert(g.accepts("end;", budget.ref) matches error MacroErr.GrammarMismatch);
+    std.panic.assert(g.accepts("one; two", budget.ref) matches error MacroErr.GrammarMismatch);
+}
+
+test peg_embeds_the_normal_parser_at_nonzero_positions {
+    let cases =
+        [
+            ("Entry -> .id ~ .colon ~ FlurryExpr;", "answer: x + 1"),
+            ("Entry -> FlurryItem+;", "fn one() = 1; const x = 3;"),
+            ("Entry -> FlurryPattern ~ .comma ~ FlurryPattern;", "(x, y), _"),
+            ("Entry -> FlurryExtendedStatement*;", "let x = f(); let y = 2;"),
+            ("Entry -> .kw_return ~ FlurryExpr ~ .semi;", "return answer;"),
+        ];
+    for i in 0usize..cases.len() {
+        let (source, input) = cases[i].*;
+        var g = Grammar.compile(source).unwrap();
+        var budget = MacroBudget {}
+        g.accepts(input, budget.ref).unwrap();
+    }
+}

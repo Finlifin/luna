@@ -1,0 +1,388 @@
+-- Canonical diagnostic identities, including the nine stage overviews.
+use diag.DiagCode;
+
+-- E1xxx
+pub const E1000: DiagCode = DiagCode { prefix: .error_code, number: 1000u16 }
+
+pub const E1001: DiagCode = DiagCode { prefix: .error_code, number: 1001u16 }
+
+pub const E1002: DiagCode = DiagCode { prefix: .error_code, number: 1002u16 }
+
+pub const E1003: DiagCode = DiagCode { prefix: .error_code, number: 1003u16 }
+
+pub const E1004: DiagCode = DiagCode { prefix: .error_code, number: 1004u16 }
+
+pub const E1005: DiagCode = DiagCode { prefix: .error_code, number: 1005u16 }
+
+pub const E1006: DiagCode = DiagCode { prefix: .error_code, number: 1006u16 }
+
+pub const E1007: DiagCode = DiagCode { prefix: .error_code, number: 1007u16 }
+
+pub const E1008: DiagCode = DiagCode { prefix: .error_code, number: 1008u16 }
+
+pub const E1009: DiagCode = DiagCode { prefix: .error_code, number: 1009u16 }
+
+pub const E1010: DiagCode = DiagCode { prefix: .error_code, number: 1010u16 }
+
+-- E2xxx
+pub const E2000: DiagCode = DiagCode { prefix: .error_code, number: 2000u16 }
+
+pub const E2001: DiagCode = DiagCode { prefix: .error_code, number: 2001u16 }
+
+pub const E2002: DiagCode = DiagCode { prefix: .error_code, number: 2002u16 }
+
+pub const E2003: DiagCode = DiagCode { prefix: .error_code, number: 2003u16 }
+
+pub const E2004: DiagCode = DiagCode { prefix: .error_code, number: 2004u16 }
+
+pub const E2005: DiagCode = DiagCode { prefix: .error_code, number: 2005u16 }
+
+pub const E2006: DiagCode = DiagCode { prefix: .error_code, number: 2006u16 }
+
+pub const E2007: DiagCode = DiagCode { prefix: .error_code, number: 2007u16 }
+
+pub const E2101: DiagCode = DiagCode { prefix: .error_code, number: 2101u16 }
+
+pub const E2102: DiagCode = DiagCode { prefix: .error_code, number: 2102u16 }
+
+pub const E2103: DiagCode = DiagCode { prefix: .error_code, number: 2103u16 }
+
+pub const E2104: DiagCode = DiagCode { prefix: .error_code, number: 2104u16 }
+
+pub const E2105: DiagCode = DiagCode { prefix: .error_code, number: 2105u16 }
+
+pub const E2201: DiagCode = DiagCode { prefix: .error_code, number: 2201u16 }
+
+pub const E2202: DiagCode = DiagCode { prefix: .error_code, number: 2202u16 }
+
+pub const E2210: DiagCode = DiagCode { prefix: .error_code, number: 2210u16 }
+
+pub const E2211: DiagCode = DiagCode { prefix: .error_code, number: 2211u16 }
+
+pub const E2220: DiagCode = DiagCode { prefix: .error_code, number: 2220u16 }
+
+pub const E2221: DiagCode = DiagCode { prefix: .error_code, number: 2221u16 }
+
+pub const E2222: DiagCode = DiagCode { prefix: .error_code, number: 2222u16 }
+
+pub const E2223: DiagCode = DiagCode { prefix: .error_code, number: 2223u16 }
+
+pub const E2224: DiagCode = DiagCode { prefix: .error_code, number: 2224u16 }
+
+pub const E2225: DiagCode = DiagCode { prefix: .error_code, number: 2225u16 }
+
+pub const E2226: DiagCode = DiagCode { prefix: .error_code, number: 2226u16 }
+
+pub const E2227: DiagCode = DiagCode { prefix: .error_code, number: 2227u16 }
+
+pub const E2228: DiagCode = DiagCode { prefix: .error_code, number: 2228u16 }
+
+pub const E2229: DiagCode = DiagCode { prefix: .error_code, number: 2229u16 }
+
+pub const E2231: DiagCode = DiagCode { prefix: .error_code, number: 2231u16 }
+
+pub const E2236: DiagCode = DiagCode { prefix: .error_code, number: 2236u16 }
+
+pub const E2237: DiagCode = DiagCode { prefix: .error_code, number: 2237u16 }
+
+pub const E2238: DiagCode = DiagCode { prefix: .error_code, number: 2238u16 }
+
+pub const E2239: DiagCode = DiagCode { prefix: .error_code, number: 2239u16 }
+
+pub const E2240: DiagCode = DiagCode { prefix: .error_code, number: 2240u16 }
+
+pub const E2241: DiagCode = DiagCode { prefix: .error_code, number: 2241u16 }
+
+pub const E2242: DiagCode = DiagCode { prefix: .error_code, number: 2242u16 }
+
+pub const E2243: DiagCode = DiagCode { prefix: .error_code, number: 2243u16 }
+
+pub const E2244: DiagCode = DiagCode { prefix: .error_code, number: 2244u16 }
+
+pub const E2245: DiagCode = DiagCode { prefix: .error_code, number: 2245u16 }
+
+pub const E2246: DiagCode = DiagCode { prefix: .error_code, number: 2246u16 }
+
+pub const E2247: DiagCode = DiagCode { prefix: .error_code, number: 2247u16 }
+
+pub const E2250: DiagCode = DiagCode { prefix: .error_code, number: 2250u16 }
+
+pub const E2251: DiagCode = DiagCode { prefix: .error_code, number: 2251u16 }
+
+pub const E2252: DiagCode = DiagCode { prefix: .error_code, number: 2252u16 }
+
+pub const E2253: DiagCode = DiagCode { prefix: .error_code, number: 2253u16 }
+
+pub const E2254: DiagCode = DiagCode { prefix: .error_code, number: 2254u16 }
+
+pub const E2260: DiagCode = DiagCode { prefix: .error_code, number: 2260u16 }
+
+pub const E2261: DiagCode = DiagCode { prefix: .error_code, number: 2261u16 }
+
+pub const E2262: DiagCode = DiagCode { prefix: .error_code, number: 2262u16 }
+
+pub const E2263: DiagCode = DiagCode { prefix: .error_code, number: 2263u16 }
+
+pub const E2265: DiagCode = DiagCode { prefix: .error_code, number: 2265u16 }
+
+pub const E2266: DiagCode = DiagCode { prefix: .error_code, number: 2266u16 }
+
+pub const E2267: DiagCode = DiagCode { prefix: .error_code, number: 2267u16 }
+
+pub const E2268: DiagCode = DiagCode { prefix: .error_code, number: 2268u16 }
+
+pub const E2269: DiagCode = DiagCode { prefix: .error_code, number: 2269u16 }
+
+pub const E2270: DiagCode = DiagCode { prefix: .error_code, number: 2270u16 }
+
+pub const E2271: DiagCode = DiagCode { prefix: .error_code, number: 2271u16 }
+
+pub const E2272: DiagCode = DiagCode { prefix: .error_code, number: 2272u16 }
+
+pub const E2290: DiagCode = DiagCode { prefix: .error_code, number: 2290u16 }
+
+pub const E2291: DiagCode = DiagCode { prefix: .error_code, number: 2291u16 }
+
+pub const E2301: DiagCode = DiagCode { prefix: .error_code, number: 2301u16 }
+
+pub const E2401: DiagCode = DiagCode { prefix: .error_code, number: 2401u16 }
+
+pub const E2402: DiagCode = DiagCode { prefix: .error_code, number: 2402u16 }
+
+pub const E2403: DiagCode = DiagCode { prefix: .error_code, number: 2403u16 }
+
+pub const E2404: DiagCode = DiagCode { prefix: .error_code, number: 2404u16 }
+
+pub const E2405: DiagCode = DiagCode { prefix: .error_code, number: 2405u16 }
+
+pub const E2501: DiagCode = DiagCode { prefix: .error_code, number: 2501u16 }
+
+pub const E2502: DiagCode = DiagCode { prefix: .error_code, number: 2502u16 }
+
+pub const E2503: DiagCode = DiagCode { prefix: .error_code, number: 2503u16 }
+
+pub const E2504: DiagCode = DiagCode { prefix: .error_code, number: 2504u16 }
+
+pub const E2505: DiagCode = DiagCode { prefix: .error_code, number: 2505u16 }
+
+pub const E2510: DiagCode = DiagCode { prefix: .error_code, number: 2510u16 }
+
+pub const E2511: DiagCode = DiagCode { prefix: .error_code, number: 2511u16 }
+
+pub const E2601: DiagCode = DiagCode { prefix: .error_code, number: 2601u16 }
+
+pub const E2602: DiagCode = DiagCode { prefix: .error_code, number: 2602u16 }
+
+pub const E2901: DiagCode = DiagCode { prefix: .error_code, number: 2901u16 }
+
+pub const E2902: DiagCode = DiagCode { prefix: .error_code, number: 2902u16 }
+
+-- E3xxx
+pub const E3000: DiagCode = DiagCode { prefix: .error_code, number: 3000u16 }
+
+pub const E3001: DiagCode = DiagCode { prefix: .error_code, number: 3001u16 }
+
+pub const E3002: DiagCode = DiagCode { prefix: .error_code, number: 3002u16 }
+
+pub const E3003: DiagCode = DiagCode { prefix: .error_code, number: 3003u16 }
+
+pub const E3004: DiagCode = DiagCode { prefix: .error_code, number: 3004u16 }
+
+pub const E3005: DiagCode = DiagCode { prefix: .error_code, number: 3005u16 }
+
+pub const E3006: DiagCode = DiagCode { prefix: .error_code, number: 3006u16 }
+
+pub const E3007: DiagCode = DiagCode { prefix: .error_code, number: 3007u16 }
+
+pub const E3008: DiagCode = DiagCode { prefix: .error_code, number: 3008u16 }
+
+pub const E3009: DiagCode = DiagCode { prefix: .error_code, number: 3009u16 }
+
+pub const E3010: DiagCode = DiagCode { prefix: .error_code, number: 3010u16 }
+
+pub const E3011: DiagCode = DiagCode { prefix: .error_code, number: 3011u16 }
+
+pub const E3012: DiagCode = DiagCode { prefix: .error_code, number: 3012u16 }
+
+pub const E3013: DiagCode = DiagCode { prefix: .error_code, number: 3013u16 }
+
+pub const E3014: DiagCode = DiagCode { prefix: .error_code, number: 3014u16 }
+
+pub const E3015: DiagCode = DiagCode { prefix: .error_code, number: 3015u16 }
+
+pub const E3016: DiagCode = DiagCode { prefix: .error_code, number: 3016u16 }
+
+pub const E3017: DiagCode = DiagCode { prefix: .error_code, number: 3017u16 }
+
+pub const E3018: DiagCode = DiagCode { prefix: .error_code, number: 3018u16 }
+
+-- E4xxx
+pub const E4000: DiagCode = DiagCode { prefix: .error_code, number: 4000u16 }
+
+pub const E4001: DiagCode = DiagCode { prefix: .error_code, number: 4001u16 }
+
+pub const E4002: DiagCode = DiagCode { prefix: .error_code, number: 4002u16 }
+
+pub const E4003: DiagCode = DiagCode { prefix: .error_code, number: 4003u16 }
+
+pub const E4004: DiagCode = DiagCode { prefix: .error_code, number: 4004u16 }
+
+pub const E4005: DiagCode = DiagCode { prefix: .error_code, number: 4005u16 }
+
+pub const E4006: DiagCode = DiagCode { prefix: .error_code, number: 4006u16 }
+
+pub const E4007: DiagCode = DiagCode { prefix: .error_code, number: 4007u16 }
+
+pub const E4008: DiagCode = DiagCode { prefix: .error_code, number: 4008u16 }
+
+pub const E4009: DiagCode = DiagCode { prefix: .error_code, number: 4009u16 }
+
+pub const E4010: DiagCode = DiagCode { prefix: .error_code, number: 4010u16 }
+
+pub const E4011: DiagCode = DiagCode { prefix: .error_code, number: 4011u16 }
+
+pub const E4012: DiagCode = DiagCode { prefix: .error_code, number: 4012u16 }
+
+pub const E4013: DiagCode = DiagCode { prefix: .error_code, number: 4013u16 }
+
+pub const E4014: DiagCode = DiagCode { prefix: .error_code, number: 4014u16 }
+
+pub const E4015: DiagCode = DiagCode { prefix: .error_code, number: 4015u16 }
+
+-- E5xxx
+pub const E5000: DiagCode = DiagCode { prefix: .error_code, number: 5000u16 }
+
+pub const E5001: DiagCode = DiagCode { prefix: .error_code, number: 5001u16 }
+
+pub const E5002: DiagCode = DiagCode { prefix: .error_code, number: 5002u16 }
+
+pub const E5003: DiagCode = DiagCode { prefix: .error_code, number: 5003u16 }
+
+pub const E5004: DiagCode = DiagCode { prefix: .error_code, number: 5004u16 }
+
+pub const E5005: DiagCode = DiagCode { prefix: .error_code, number: 5005u16 }
+
+pub const E5006: DiagCode = DiagCode { prefix: .error_code, number: 5006u16 }
+
+pub const E5007: DiagCode = DiagCode { prefix: .error_code, number: 5007u16 }
+
+pub const E5008: DiagCode = DiagCode { prefix: .error_code, number: 5008u16 }
+
+pub const E5009: DiagCode = DiagCode { prefix: .error_code, number: 5009u16 }
+
+pub const E5010: DiagCode = DiagCode { prefix: .error_code, number: 5010u16 }
+
+pub const E5011: DiagCode = DiagCode { prefix: .error_code, number: 5011u16 }
+
+-- E6xxx
+pub const E6000: DiagCode = DiagCode { prefix: .error_code, number: 6000u16 }
+
+pub const E6001: DiagCode = DiagCode { prefix: .error_code, number: 6001u16 }
+
+pub const E6002: DiagCode = DiagCode { prefix: .error_code, number: 6002u16 }
+
+pub const E6003: DiagCode = DiagCode { prefix: .error_code, number: 6003u16 }
+
+pub const E6004: DiagCode = DiagCode { prefix: .error_code, number: 6004u16 }
+
+pub const E6005: DiagCode = DiagCode { prefix: .error_code, number: 6005u16 }
+
+pub const E6006: DiagCode = DiagCode { prefix: .error_code, number: 6006u16 }
+
+pub const E6007: DiagCode = DiagCode { prefix: .error_code, number: 6007u16 }
+
+pub const E6008: DiagCode = DiagCode { prefix: .error_code, number: 6008u16 }
+
+-- E7xxx
+pub const E7000: DiagCode = DiagCode { prefix: .error_code, number: 7000u16 }
+
+pub const E7301: DiagCode = DiagCode { prefix: .error_code, number: 7301u16 }
+
+pub const E7302: DiagCode = DiagCode { prefix: .error_code, number: 7302u16 }
+
+pub const E7303: DiagCode = DiagCode { prefix: .error_code, number: 7303u16 }
+
+pub const E7304: DiagCode = DiagCode { prefix: .error_code, number: 7304u16 }
+
+pub const E7305: DiagCode = DiagCode { prefix: .error_code, number: 7305u16 }
+
+pub const E7306: DiagCode = DiagCode { prefix: .error_code, number: 7306u16 }
+
+pub const E7307: DiagCode = DiagCode { prefix: .error_code, number: 7307u16 }
+
+pub const E7308: DiagCode = DiagCode { prefix: .error_code, number: 7308u16 }
+
+pub const E7309: DiagCode = DiagCode { prefix: .error_code, number: 7309u16 }
+
+pub const E7401: DiagCode = DiagCode { prefix: .error_code, number: 7401u16 }
+
+pub const E7402: DiagCode = DiagCode { prefix: .error_code, number: 7402u16 }
+
+pub const E7403: DiagCode = DiagCode { prefix: .error_code, number: 7403u16 }
+
+pub const E7404: DiagCode = DiagCode { prefix: .error_code, number: 7404u16 }
+
+pub const E7405: DiagCode = DiagCode { prefix: .error_code, number: 7405u16 }
+
+pub const E7406: DiagCode = DiagCode { prefix: .error_code, number: 7406u16 }
+
+pub const E7407: DiagCode = DiagCode { prefix: .error_code, number: 7407u16 }
+
+pub const E7408: DiagCode = DiagCode { prefix: .error_code, number: 7408u16 }
+
+pub const E7409: DiagCode = DiagCode { prefix: .error_code, number: 7409u16 }
+
+pub const E7501: DiagCode = DiagCode { prefix: .error_code, number: 7501u16 }
+
+pub const E7502: DiagCode = DiagCode { prefix: .error_code, number: 7502u16 }
+
+pub const E7503: DiagCode = DiagCode { prefix: .error_code, number: 7503u16 }
+
+pub const E7504: DiagCode = DiagCode { prefix: .error_code, number: 7504u16 }
+
+pub const E7505: DiagCode = DiagCode { prefix: .error_code, number: 7505u16 }
+
+-- E8xxx
+pub const E8000: DiagCode = DiagCode { prefix: .error_code, number: 8000u16 }
+
+pub const E8100: DiagCode = DiagCode { prefix: .error_code, number: 8100u16 }
+
+pub const E8101: DiagCode = DiagCode { prefix: .error_code, number: 8101u16 }
+
+pub const E8102: DiagCode = DiagCode { prefix: .error_code, number: 8102u16 }
+
+pub const E8103: DiagCode = DiagCode { prefix: .error_code, number: 8103u16 }
+
+pub const E8104: DiagCode = DiagCode { prefix: .error_code, number: 8104u16 }
+
+pub const E8105: DiagCode = DiagCode { prefix: .error_code, number: 8105u16 }
+
+pub const E8106: DiagCode = DiagCode { prefix: .error_code, number: 8106u16 }
+
+pub const E8107: DiagCode = DiagCode { prefix: .error_code, number: 8107u16 }
+
+pub const E8108: DiagCode = DiagCode { prefix: .error_code, number: 8108u16 }
+
+pub const E8109: DiagCode = DiagCode { prefix: .error_code, number: 8109u16 }
+
+pub const E8110: DiagCode = DiagCode { prefix: .error_code, number: 8110u16 }
+
+pub const E8111: DiagCode = DiagCode { prefix: .error_code, number: 8111u16 }
+
+pub const E8112: DiagCode = DiagCode { prefix: .error_code, number: 8112u16 }
+
+pub const E8200: DiagCode = DiagCode { prefix: .error_code, number: 8200u16 }
+
+-- E9xxx
+pub const E9000: DiagCode = DiagCode { prefix: .error_code, number: 9000u16 }
+
+pub const E9001: DiagCode = DiagCode { prefix: .error_code, number: 9001u16 }
+
+-- W2xxx
+pub const W2302: DiagCode = DiagCode { prefix: .warning_code, number: 2302u16 }
+
+pub const W2901: DiagCode = DiagCode { prefix: .warning_code, number: 2901u16 }
+
+pub const W2902: DiagCode = DiagCode { prefix: .warning_code, number: 2902u16 }
+
+pub const W2903: DiagCode = DiagCode { prefix: .warning_code, number: 2903u16 }

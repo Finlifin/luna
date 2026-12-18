@@ -6,7 +6,7 @@
 -}
 use ast.{AstId, AstLinks, AstTag, AstTree, Atom, Header, TopLevelEntry, empty_tree}
 use hash.hash_entry;
-use luna_base.{DiagSpan, Digest128, ExtraSlice, ItemRelSpan, SymId}
+use luna_base.{CompilerDiag, Digest128, ExtraSlice, ItemRelSpan, SymId}
 use luna_lex.{TokenId, TokenKind, TokenStream}
 use parse_macro.Capture;
 use parser.{ParseCheckpoint, ParseConfig}
@@ -14,14 +14,6 @@ use source_map.{FileId, SourceMap}
 use std.collections.HashMap;
 use std.mem.{AllocErr, Allocator}
 use std.prelude.*;
-
-struct Issue {
-    code: u16,
-    span: DiagSpan,
-    message: str,
-}
-
-derive Clone, Copy for Issue;
 
 struct Cursor
 where
@@ -33,8 +25,8 @@ where
 {
     tree: AstTree<map, file, .A = A, .allocator = alloc>,
     pending: Vec<AstId, .A = A, .allocator = alloc>,
-    issues: Vec<Issue, .A = A, .allocator = alloc>,
-    templates: HashMap<SymId, Capture, .A = A, .allocator = alloc>,
+    issues: Vec<CompilerDiag<>, .A = A, .allocator = alloc>,
+    templates: HashMap<SymId, Tuple<Capture, usize>, .A = A, .allocator = alloc>,
     config: ParseConfig,
     pos: usize,
     origin: u32,
@@ -53,8 +45,8 @@ where
         Self {
             tree: empty_tree<map, file, A, alloc>(),
             pending: Vec<AstId, .A = A, .allocator = alloc>.new(),
-            issues: Vec<Issue, .A = A, .allocator = alloc>.new(),
-            templates: HashMap<SymId, Capture, .A = A, .allocator = alloc>.new(),
+            issues: Vec<CompilerDiag<>, .A = A, .allocator = alloc>.new(),
+            templates: HashMap<SymId, Tuple<Capture, usize>, .A = A, .allocator = alloc>.new(),
             config: config,
             pos: 0usize,
             origin: 0u32,
@@ -264,6 +256,7 @@ where
 }
 
 impl use recovery.recovery_methods;
+impl use diagnostics.diagnostic_methods;
 impl use parse_expr.parse_expr_methods;
 impl use parse_postfix.parse_postfix_methods;
 impl use parse_clause.parse_clause_methods;

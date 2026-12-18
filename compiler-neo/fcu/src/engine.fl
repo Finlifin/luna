@@ -68,7 +68,7 @@ impl:epoch_queries Fcu<.A = A, .allocator = a> where A :- Allocator, quote a: li
                 and system(),
     {
         let guard = self.diag_lock.lock();
-        var result = self.wait_graph.diagnostics();
+        var result = self.wait_graph.diagnostics(self.decls, self.strings);
         while self.diags.pop() is diag? do {
             result.push(diag);
         }

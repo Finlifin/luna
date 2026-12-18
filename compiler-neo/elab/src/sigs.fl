@@ -184,6 +184,7 @@ struct TypeFailure {
     decl: DeclId,
     node: HirNodeId,
     bad_layout_abi: bool = false,
+    associated: bool = false,
 }
 
 derive Clone, Copy for TypeFailure;

@@ -31,8 +31,26 @@ derive Clone, Copy, Eq, Debug for ElabErr;
 
 impl ElabErr {
     pub fn diagnostic(self, span: luna_base.DiagSpan) -> luna_base.CompilerDiag<> {
-        let (code, message) = exprs.failure(self);
-        luna_base.CompilerDiag<>.new(luna_base.DiagCode.new(code), .error_sev, span, message)
+        let (code, message) = self match {
+            .UnknownName => (luna_base.diag_codes.E2201, "unresolved declaration or pattern target"),
+            .TypeMismatch => (luna_base.diag_codes.E2202, "expression does not satisfy the required type"),
+            .InvalidCall => (luna_base.diag_codes.E2901, "arguments do not match the callable signature"),
+            .InvalidPattern => (luna_base.diag_codes.E2202, "pattern does not match the scrutinee type"),
+            .NotExhaustive => (luna_base.diag_codes.E2301, "non-exhaustive match"),
+            .InvalidControlFlow => (luna_base.diag_codes.E2901, "invalid control flow target"),
+            .BudgetExhausted =>
+                (luna_base.diag_codes.E2290, "expression nesting or elaboration budget exceeded"),
+            .Unsupported => (luna_base.diag_codes.E2901, "unsupported expression in this context"),
+            .Ambiguous => (luna_base.diag_codes.E2601, "ambiguous implementation"),
+            .InvalidDeclaration => (luna_base.diag_codes.E2901, "invalid declaration in expression"),
+            .InvalidExpression => (luna_base.diag_codes.E2901, "invalid expression in this context"),
+            .InvalidType => (luna_base.diag_codes.E2202, "invalid type in expression"),
+            .ComptimeFailed => (luna_base.diag_codes.E2501, "comptime evaluation failed"),
+            .FreezeFailed => (luna_base.diag_codes.E2901, "expression could not be frozen"),
+            .UnresolvedMandatoryObligation =>
+                (luna_base.diag_codes.E2902, "a required generic constraint remains unresolved"),
+        }
+        luna_base.CompilerDiag<>.new(code, .error_sev, span, message)
     }
 }
 

@@ -1,0 +1,275 @@
+{-
+    Diagnose nominal declarations only after the header barrier. Use the
+    same layout world as reflection for recursion and packing. Walk the
+    offending field chain only after a by-value cycle has been proven.
+-}
+use input.UnitInput;
+use luna_base.{CompilerDiag, DeclId, DiagSpan, SymId, diag_codes, emit_diag}
+use luna_fcu.{Fcu, PerThread}
+use luna_hir.HirNodeId;
+use luna_pool.{LayoutErr, PoolLayoutWorld, RawTermTag, TermId, TypeRef}
+use std.prelude.*;
+use unit_elab.ElabErr;
+
+-- Compare frozen scalar identities. This gives signed, radix-prefixed,
+-- symbol and constant encodings the very same meaning as in a signature.
+fn explicit_encoding(fc: *Fcu<>, input: UnitInput, owner: DeclId, id: HirNodeId) -> ?TermId {
+    let h = input.hir;
+    return null while h.node(id)?.flags != 5u16;
+    let child = h.child(id, 0usize)?;
+    var binder = sigs.Binder.open(fc, input, owner)! {
+        _ => return null,
+    }
+    let term = binder.resolve(child)! {
+        _ => return null,
+    }
+    let tag = fc.pool.tag_of(term);
+    return term while (tag matches .val_symbol or .val_int or .val_int_big);
+    null
+}
+
+fn fields(
+    input: UnitInput,
+    decl: DeclId,
+    .paths: ?*infra_headers.VariantPaths = null,
+) -> !ElabErr Vec<HirNodeId> {
+    let item = input.owner(decl).ok_or(ElabErr.InvalidDeclaration)!;
+    var sites = Vec<HirNodeId>.new();
+    if item.item_tag == .enum_def {
+        infra_headers.leaves(input, item.node, sites.ref, 0u32, .paths = paths)!;
+        return sites;
+    }
+    if item.item_tag == .newtype_def {
+        sites.push(item.body.unwrap_or(item.node));
+        return sites;
+    }
+    let h = input.hir;
+    for i in 0usize..h.node(item.node).unwrap().children.len_usize() {
+        let id = h.child(item.node, i).unwrap();
+        if h.element(id).unwrap() matches .clause(.field) or .clause(.union_variant) {
+            sites.push(id);
+        }
+    }
+    sites
+}
+
+fn unique(fc: *Fcu<>, input: UnitInput, decl: DeclId) -> #emit_diag !ElabErr void {
+    let item = input.owner(decl).unwrap();
+    return while not (item.item_tag matches .enum_def or .struct_def or .union_def);
+    let variants = item.item_tag == .enum_def;
+
+    -- Names include group components. Encodings share one domain across
+    -- every leaf of the enum, including leaves in sibling groups.
+    var paths = infra_headers.VariantPaths { strings: fc.strings }
+    let sites = fields(input, decl, .paths = paths.ref)!;
+    var encodings = Vec<?TermId>.new();
+    var failed = false;
+
+    for i in 0usize..sites.len() {
+        let id = sites.get(i).unwrap();
+        let name = input.hir.node(id).unwrap().name;
+        let value = if variants { explicit_encoding(fc, input, decl, id) } else { null }
+        encodings.push(value);
+
+        for j in 0usize..i {
+            let previous = sites.get(j).unwrap();
+            let duplicate = if variants {
+                paths.names[i].as_str() == paths.names[j].as_str()
+            } else {
+                name.is_some() and input.hir.node(previous).unwrap().name == name
+            }
+
+            let same = value.is_some() and encodings.get(j).unwrap() == value;
+            continue while not duplicate and not same;
+            let (code, reason) = when {
+                not variants => (diag_codes.E2103, "duplicate field"),
+                duplicate => (diag_codes.E2104, "duplicate enum variant"),
+                else => (diag_codes.E2105, "duplicate discriminant for enum variant"),
+            }
+
+            let spelling = if variants {
+                paths.names[i].as_str()
+            } else {
+                fc.strings.get(name.unwrap_or(SymId.empty)).unwrap_or("_")
+            }
+
+            let text = std.fmt.format("{} `{}`", reason, spelling);
+            var d = CompilerDiag<>.new(code, .error_sev, input.span(id), text.as_str());
+            diagnostics.label(d.ref, input.span(previous), "first defined here");
+            diagnostics
+                .help(
+                    d.ref,
+                    if duplicate {
+                        "use a distinct name for each member"
+                    } else {
+                        "choose a distinct encoding for each variant"
+                    },
+                );
+            emit_diag(d)#;
+            failed = true;
+            break;
+        }
+    }
+    return error ElabErr.InvalidDeclaration while failed;
+}
+
+struct Chain {
+    fc: *Fcu<>,
+    input: UnitInput,
+    root: DeclId,
+    edges: Vec<luna_fcu.LayoutEdge> = Vec<luna_fcu.LayoutEdge>.new(),
+    active: Vec<TermId> = Vec<TermId>.new(),
+    remaining: usize = 4096usize,
+}
+
+impl Chain {
+    fn visit(*self, core: TermId, depth: usize) -> bool {
+        return false while depth >= 128usize or self.remaining.* == 0usize;
+        self.remaining.* -= 1usize;
+        let pool = self.fc.*.pool;
+        let tag = pool.tag_of(core);
+
+        if (tag matches .optional or .lift_op) {
+            return self.visit(TermId.from_raw(pool.data_of(core)).unwrap(), depth + 1usize);
+        }
+
+        if (tag matches .record or .error_qualified or .refinement or .effect_qualified) {
+            for i in 0usize..pool.extra_slice(core).len_usize() {
+                break while i > 0usize and ((tag matches .refinement or .effect_qualified));
+                continue while not pool.extra_is_term(core, i);
+
+                let field = TermId.from_raw(pool.extra_word(core, i).unwrap()).unwrap();
+                return true while self.visit(field, depth + 1usize);
+            }
+
+            return false;
+        }
+        let decl? = infra_reflect.head(self.fc.*, core) else { return false; }
+
+        for i in 0usize..self.active.len() {
+            if self.active.get(i) == core {
+                return i == 0usize;
+            }
+        }
+
+        -- Rotate a cycle to its first declaration, even across files.
+        return false while decl.index() < self.root.*.index();
+        let file? = self.input.*.for_decl(decl) else { return false; }
+        let sites = fields(file, decl)! {
+            _ => return false,
+        }
+
+        var args = Vec<TypeRef>.new();
+        if tag == RawTermTag.nominal {
+            for i in 2usize..pool.extra_slice(core).len_usize() {
+                args.push(TypeRef.pure_core(TermId.from_raw(pool.extra_word(core, i).unwrap()).unwrap()));
+            }
+        }
+
+        self.active.push(core);
+        for i in 0usize..sites.len() {
+            let field? = self.fc.*.field_type(decl, i) else { continue; }
+            let site = sites.get(i).unwrap();
+            let node = file.hir.node(site).unwrap();
+            var type_site: ?DiagSpan = null;
+
+            if node.element matches .clause(.field) or .clause(.union_variant) {
+                if file.hir.child(site, 0usize) is target? do {
+                    type_site = file.span(target);
+                }
+            }
+
+            self
+                .edges
+                .push(
+                    luna_fcu.LayoutEdge {
+                        owner: decl,
+                        field: file.span(site),
+                        name: node.name,
+                        type_site: type_site,
+                    },
+                );
+            let actual = if args.is_empty() { field } else { pool.subst_term(field, args.as_slice()).core }
+            return true while self.visit(actual, depth + 1usize);
+
+            let _ = self.edges.pop();
+        }
+        let _ = self.active.pop();
+        false
+    }
+}
+
+pub fn validate_layouts(
+    pt: *PerThread<fc>,
+    input: UnitInput,
+) -> #emit_diag !ElabErr void where quote fc: *Fcu {
+    var entries = Vec<DeclId>.new();
+    for i in 0usize..input.range.len_usize() {
+        let item = input.hir.owners_slice()[i].*;
+
+        if item.item_tag matches .struct_def or .enum_def or .union_def or .newtype_def {
+            entries.push(input.decl(i).unwrap());
+        }
+    }
+
+    return while entries.is_empty();
+    var world = PoolLayoutWorld<>.new(fc.pool, .pointer_bytes = fc.target.*.pointer_bytes().as(u32));
+    for i in 0usize..fc.decls.first_local().as(usize) + fc.decls.len() {
+        let decl = DeclId.new(i.as(u32)).unwrap();
+        let meta = fc.metadata(decl)! {
+            _ => return error ElabErr.InvalidDeclaration,
+        }
+
+        var terms = Vec<TermId>.new();
+        for j in 0usize..meta.fields.len_usize() {
+            terms.push(fc.field_type(decl, j).ok_or(ElabErr.InvalidType)!);
+        }
+
+        world.register(decl, meta.kind, terms.as_slice());
+    }
+    var failed = false;
+
+    for i in 0usize..entries.len() {
+        let id = entries.get(i).unwrap();
+        let sig? = fc.decls.signature(id) else { continue; }
+        let item = input.owner(id).unwrap();
+        let meta = fc.decls.metadata(id).unwrap();
+        let core = sig.term();
+        let direct = input.span(item.node);
+
+        if world.layout_of(core) is error reason do {
+            if reason == LayoutErr.RecursiveByValueCycle {
+                var path = Chain { fc: fc, input: input, root: id }
+                continue while not path.visit(core, 0usize);
+                emit_diag(luna_fcu.layout_cycle(fc, direct, path.edges.as_slice()))#;
+                failed = true;
+            } else {
+                continue while meta.kind != .packed_bit
+                    or not (reason matches .UnsizedType or .LayoutOverflow);
+                continue while not infra_rows.all_closed(fc.pool, [core].as_slice());
+
+                var d =
+                    CompilerDiag<>
+                        .new(diag_codes.E2101, .error_sev, direct, "invalid bit-packed struct layout");
+                let sites = fields(input, id)!;
+
+                for j in 0usize..sites.len() {
+                    let t = fc.field_type(id, j).unwrap();
+                    if world.try_bit_width(t) matches error LayoutErr.UnsizedType {
+                        diagnostics
+                            .label(
+                                d.ref,
+                                input.span(sites.get(j).unwrap()),
+                                "this field has no fixed bit width",
+                            );
+                    }
+                }
+
+                diagnostics.help(d.ref, "use fixed-width fields or byte packing");
+                emit_diag(d)#;
+                failed = true;
+            }
+        }
+    }
+    return error ElabErr.InvalidType while failed;
+}

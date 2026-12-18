@@ -1,0 +1,477 @@
+use input.UnitInput;
+use luna_base.{CompilerDiag, DiagCode, TargetSpec, diag_codes, emit_diag}
+use luna_fcu.{Fcu, PerThread}
+use std.prelude.*;
+
+fn record(diagnostics: *Vec<CompilerDiag<>>, diag: CompilerDiag<>) {
+    diagnostics.push(diag);
+}
+
+fn rejected(text: str, .attributes: bool = false) -> Vec<CompilerDiag<>> {
+    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let hir = expr_tests.frontend(text, fc.ref.strings);
+    var input = UnitInput.new(hir.ref, ingest.ingest_file(fc.ref, hir.ref)).unwrap();
+
+    if attributes {
+        input.attrs_root = hir.module;
+    }
+
+    do {
+        var headers = PerThread<fc.ref>.new(0u8);
+        infra_tests.register(input, headers.ref);
+    }
+
+    var candidates = luna_fcu.ImplIndexBuilder.new();
+    let built = infra_impls.collect_impls(fc.ref, input, candidates.ref)# {
+        emit_diag(_) => std.panic.panic("unexpected implementation diagnostic"),
+    }
+
+    built.unwrap();
+    fc.ref.impl_index.* = candidates.freeze();
+    var pt = PerThread<fc.ref>.new(0u8);
+    var diagnostics = Vec<CompilerDiag<>>.new();
+    let decl = input.decl(input.range.len_usize() - 1usize).unwrap();
+    let result = freeze.elaborate_and_publish_body(pt.ref, input, decl)# {
+        emit_diag(d) => record(diagnostics.ref, d),
+    }
+
+    if result matches _! {
+        std.panic.panic("unexpected success for {}", text);
+    }
+
+    std.panic.assert(fc.ref.decls.body(decl).is_none());
+    diagnostics
+}
+
+fn expect(text: str, code: DiagCode) {
+    let errors = rejected(text);
+    std.panic.assert_eq(errors.len(), 1usize);
+    if errors[0usize].code.* != code {
+        std
+            .panic
+            .panic(
+                "expected {} in {}, got {} ({})",
+                code.number,
+                text,
+                errors[0usize].code.number.*,
+                errors[0usize].message.as_str(),
+            );
+    }
+    std.panic.assert(errors[0usize].primary.len.* > 0u32);
+}
+
+fn labelled(diag: *CompilerDiag<>, message: str) -> bool {
+    for i in 0usize..diag.labels.len() {
+        return true while diag.labels[i].message.as_str().contains(message);
+    }
+    false
+}
+
+test recover_independent_call_arguments_and_show_the_declared_types {
+    let text =
+        "struct Foo { a:u32 } struct Bar { b:u64 } fn takes_foo(f:Foo) -> u32 { f.a } fn "
+        "takes_str(s:str) -> u32 { 0u32 } fn multi_err(b:Bar, n:u64) -> u32 { let _ = takes_foo(b); "
+        "takes_str(n) }";
+    let errors = rejected(text);
+    std.panic.assert_eq(errors.len(), 2usize);
+    std.panic.assert_eq(errors[0usize].message.as_str(), "type mismatch: expected `Foo`, found `Bar`");
+    std.panic.assert_eq(errors[1usize].message.as_str(), "type mismatch: expected `str`, found `u64`");
+    std.panic.assert(labelled(errors[0usize], "parameter `f` of `takes_foo` expects `Foo`"));
+    std.panic.assert(labelled(errors[1usize], "parameter `s` of `takes_str` expects `str`"));
+}
+
+test branch_facts_explain_the_else_and_the_post_merge_failure {
+    let text =
+        "fn accept_u32(x:u32) -> u32 { x } fn broken(value:T) -> u32 where T { inline if T == u32 { "
+        "let _ = accept_u32(value); } else { return accept_u32(value); } accept_u32(value) }";
+    let errors = rejected(text);
+    std.panic.assert_eq(errors.len(), 2usize);
+    for i in 0usize..errors.len() {
+        let d = errors[i];
+        std.panic.assert_eq(d.code.*, diag_codes.E2202);
+        std.panic.assert_eq(d.message.as_str(), "type mismatch: expected `u32`, found `T`");
+        std.panic.assert(labelled(d, "parameter `x` of `accept_u32` expects `u32`"));
+        std.panic.assert(labelled(d, "type parameter `T` is declared here"));
+        let span = d.primary.*;
+        std.panic.assert_eq(text.slice(span.start.as(u64), span.end().as(u64)), "value");
+    }
+    std.panic.assert(labelled(errors[0usize], "in this `else` branch, `T != u32`"));
+    std.panic.assert(labelled(errors[1usize], "only holds inside the `then` branch"));
+}
+
+test error_rows_effects_and_comptime_control_have_distinct_diagnostics {
+    expect("fn f(x:?u32) -> u32 { x? }", diag_codes.E2241);
+    expect("effect ping() -> u32; fn f() -> u32 { ping()# }", diag_codes.E2243);
+    expect("fn f() -> u32 { resume 1u32; }", diag_codes.E2244);
+    expect("enum ParseErr { Invalid } fn parse() -> !ParseErr u32; fn f() { parse(); }", diag_codes.E2245);
+    expect("fn f() -> u32 { comptime { inline if true { 1u32 } else { 2u32 } } }", diag_codes.E2231);
+    expect("comptime fn f(b:bool) -> u32 { inline if b { 1u32 } else { 2u32 } }", diag_codes.E2231);
+    expect("comptime fn f(b:bool) -> u32 { inline when { b => 1u32, else => 2u32 } }", diag_codes.E2231);
+    expect("comptime fn f() { inline for _ in 0..3 {} }", diag_codes.E2231);
+    expect("fn f(b:bool) -> u32 { inline if b { 1u32 } else { 2u32 } }", diag_codes.E2223);
+    expect("fn f(x:u32) -> u32 { x } fn bad() -> u32 { f() }", diag_codes.E2267);
+}
+
+test nominal_normal_form_heads_are_preserved_in_diagnostics {
+    let errors = rejected("pure comptime fn Identity<T> -> Type { T } fn f(x: Identity<u32>) -> u32 { x }");
+    std.panic.assert_eq(errors.len(), 1usize);
+    std.panic.assert_eq(errors[0usize].code.*, diag_codes.E6001);
+    std
+        .panic
+        .assert_eq(errors[0usize].message.as_str(), "type mismatch: expected `u32`, found `Identity<u32>`");
+    std.panic.assert(labelled(errors[0usize], "return type declared here"));
+}
+
+fn edit_at(text: str, code: DiagCode, from: str, to: str) {
+    let errors = rejected(text);
+    let d = errors[0usize];
+    if d.code.* != code or d.suggestions.len() != 1usize {
+        std
+            .panic
+            .panic(
+                "for {} expected {} with one suggestion, got {} {} ({} suggestions)",
+                text,
+                code.number,
+                d.code.number.*,
+                d.message.as_str(),
+                d.suggestions.len(),
+            );
+    }
+    let suggestion = d.suggestions[0usize];
+    let span = suggestion.span.*;
+    if text.slice(span.start.as(u64), span.end().as(u64)) != from {
+        std.panic.panic("bad edit at {} in {}", span.start, text);
+    }
+    std.panic.assert_eq(suggestion.replacement.as_str(), to);
+}
+
+test misspelled_members_and_immutable_assignments_point_to_editable_source {
+    edit_at("fn f() { let count = 1u32; count = 2u32; }", diag_codes.E2261, "let", "var");
+    edit_at("struct Item { first:u32 } fn f(x:Item) -> u32 { x.frst }", diag_codes.E2201, "frst", "first");
+    edit_at(
+        "enum State { ready, waiting } fn f() -> State { State.redy }",
+        diag_codes.E2201,
+        "redy",
+        "ready",
+    );
+    edit_at(
+        "struct Item {} impl Item { fn first(self) -> u32 { 1u32 } } fn f(x:Item) -> u32 { x.frst() }",
+        diag_codes.E2201,
+        "frst",
+        "first",
+    );
+    expect("struct Item { first:u32 } fn f() -> Item { Item {} }", diag_codes.E2270);
+}
+
+test pointer_and_operand_errors_retain_their_causes {
+    expect("comptime fn f(x:u32) { let _ = x.ref; }", diag_codes.E2210);
+    expect("struct S {} fn f(x:*S) -> S { x.* }", diag_codes.E2225);
+    expect("fn f(p:unsafe fn() -> u32) -> u32 { p() }", diag_codes.E2262);
+    expect("fn f(p:*u32) -> usize { p.as(usize) }", diag_codes.E2263);
+    expect("fn f() -> bool { true + false }", diag_codes.E2269);
+}
+
+test effect_handler_arms_and_error_capabilities_are_distinct {
+    expect("effect ping() -> u32; fn f() -> u32 { ping()! { _ => 0u32 } }", diag_codes.E2242);
+    expect(
+        "effect ping() -> u32; fn work() -> #ping u32; fn f() -> u32 { work()! { _ => 0u32 } }",
+        diag_codes.E2242,
+    );
+    expect(
+        "enum IoErr { Invalid } fn read() -> !IoErr u32; fn f() -> u32 { read()# { ping() => 0u32 } }",
+        diag_codes.E2240,
+    );
+    expect("fn f(x:u32) -> u32 { (x).use(x) }", diag_codes.E2220);
+    expect(
+        "enum ReadErr { Empty } fn read() -> !ReadErr u32; fn f() -> u32 { read().use(2u32) }",
+        diag_codes.E2221,
+    );
+    expect("effect ping() -> u32; fn f() -> u32 { ping()# { async ping() => 0u32 } }", diag_codes.E2247);
+    expect("async effect ping() -> u32; fn f() -> u32 { ping()# { ping() => 0u32 } }", diag_codes.E2246);
+    var code = 0u16;
+    let fixture =
+        "pub trait HandleError where E, R { fn handle_error(*self, value:E) -> R; } struct Handler {} "
+        "enum ReadErr { Empty } impl HandleError<ReadErr, u32> for Handler { fn handle_error(*self, "
+        "value:ReadErr) -> u32 { 42u32 } } fn read() -> !ReadErr u32; fn f(h:*Handler) -> u32 { "
+        "read().use(h) }";
+    let body = expr_tests.program(fixture, code.ref, .builtin_protocols = true).unwrap();
+    std.panic.assert(expr_tests.contains(body.ref, luna_body_ir.RawOp.error_elim));
+    std.panic.assert(expr_tests.contains(body.ref, luna_body_ir.RawOp.call_trait_witness));
+}
+
+test pattern_failures_name_the_missing_constructor {
+    let missing =
+        rejected(
+            "enum Mode { read, write, close } fn f(mode: Mode) -> bool { mode match { .read => true } }",
+        );
+    std.panic.assert_eq(missing[0usize].code.*, diag_codes.E2301);
+    std.panic.assert(missing[0usize].message.as_str().contains("`.write`, `.close`"));
+    std.panic.assert(not missing[0usize].helps.is_empty());
+    let booleans = rejected("fn f(b:bool) -> bool { b match { false => true } }");
+    std.panic.assert(booleans[0usize].message.as_str().contains("`true`"));
+    expect("fn f(b:bool) -> bool { b matches ref x }", diag_codes.E2226);
+    expect("struct X {} fn f(p:*X) -> bool { p matches ref x }", diag_codes.E2227);
+    expect("fn f(b:bool) -> bool { b matches async x }", diag_codes.E2228);
+}
+
+test identical_impls_are_labelled_before_any_selection_query {
+    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let hir =
+        expr_tests
+            .frontend(
+                "trait Marker {} struct Item {} impl Marker for Item {} impl Marker for Item {}",
+                fc.ref.strings,
+            );
+    let input = UnitInput.new(hir.ref, ingest.ingest_file(fc.ref, hir.ref)).unwrap();
+    var pt = PerThread<fc.ref>.new(0u8);
+    infra_tests.register(input, pt.ref);
+    var candidates = luna_fcu.ImplIndexBuilder.new();
+    var diagnostics = Vec<CompilerDiag<>>.new();
+    let built = infra_impls.collect_impls(fc.ref, input, candidates.ref)# {
+        emit_diag(d) => record(diagnostics.ref, d),
+    }
+    std.panic.assert(built matches error unit_elab.ElabErr.Ambiguous);
+    std.panic.assert_eq(diagnostics.len(), 1usize);
+    std.panic.assert_eq(diagnostics[0usize].code.*, diag_codes.E2601);
+    std.panic.assert(labelled(diagnostics[0usize], "first implementation here"));
+    std.panic.assert(diagnostics[0usize].labels[0usize].span.start.* < diagnostics[0usize].primary.start.*);
+}
+
+test type_printer_reconstructs_owner_bound_names_and_rows {
+    let fixture =
+        "struct Field { ptr:*i32 } enum IoErr { Fault } enum AllocErr { Full } effect read() -> bool; "
+        "fn keep(a:Field) -> &a.ptr *i32 { a.ptr } fn read_result(x:?u32) -> ![AllocErr, IoErr] "
+        "usize; fn signal() -> #read bool; comptime fn create() -> <x: u32 |- u32> { '(x) }";
+    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let hir = expr_tests.frontend(fixture, fc.ref.strings);
+    let input = UnitInput.new(hir.ref, ingest.ingest_file(fc.ref, hir.ref)).unwrap();
+    var pt = PerThread<fc.ref>.new(0u8);
+    infra_tests.register(input, pt.ref);
+    let want =
+        [
+            "fn(a: Field) -> &a.ptr *i32",
+            "fn(x: ?u32) -> ![AllocErr, IoErr] usize",
+            "fn() -> #read bool",
+            "comptime fn() -> <x: u32 |- u32>",
+        ];
+    for i in 0usize..want.len() {
+        let decl = input.decl(i + 4usize).unwrap();
+        let printer = type_display.TypePrinter { fc: fc.ref, input: input, owner: decl }
+        let rendered = printer.format(exprs.ty(fc.ref.decls.signature(decl).unwrap().term()));
+        if rendered.as_str() != want[i].* {
+            std.panic.panic("expected {}, got {}", want[i].*, rendered.as_str());
+        }
+    }
+}
+
+test union_initialization_and_reads_have_separate_safety_rules {
+    expect("union U { a:u32, b:u64 } fn f() -> U { U { a:1u32, b:2u64 } }", diag_codes.E2270);
+    expect("union U { a:u32, b:u64 } fn f() -> U { U { other:1u32 } }", diag_codes.E2270);
+    expect("union U { a:u32, b:u64 } fn f(u:U) -> u32 { u.a }", diag_codes.E2272);
+    var code = 0u16;
+    let body =
+        expr_tests
+            .program(
+                "union U { a:u32, b:u64 } fn f() -> u64 { let u = U { b: 5u64 }; unsafe { u.b } }",
+                code.ref,
+            )
+            .unwrap();
+    std.panic.assert(expr_tests.contains(body.ref, luna_body_ir.RawOp.record));
+}
+
+test default_parameters_detect_direct_and_mutual_recursion {
+    let fixtures =
+        [
+            "fn first() -> u32 { first() } fn f(n:u32 = first()) -> u32 { n }",
+            "fn first() -> u32 { next() } fn next() -> u32 { first() } fn f(n:u32 = first()) -> u32 { n }",
+            "fn first() -> u32 { 1u32 } fn f(n:u32 = first()) -> u32 { n }",
+        ];
+    for i in 0usize..fixtures.len() {
+        var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+        let hir = expr_tests.frontend(fixtures[i].*, fc.ref.strings);
+        let input = UnitInput.new(hir.ref, ingest.ingest_file(fc.ref, hir.ref)).unwrap();
+        var pt = PerThread<fc.ref>.new(0u8);
+        let decl = input.decl(input.range.len_usize() - 1usize).unwrap();
+        var diagnostics = Vec<CompilerDiag<>>.new();
+        let result = infra_headers.elaborate_decl_sig(pt.ref, input, decl)# {
+            emit_diag(d) => record(diagnostics.ref, d),
+        }
+        if i == 2usize {
+            std.panic.assert(result matches _!);
+            std.panic.assert(diagnostics.is_empty());
+        } else {
+            std.panic.assert(result matches error unit_elab.ElabErr.InvalidCall);
+            std.panic.assert_eq(diagnostics.len(), 1usize);
+            std.panic.assert_eq(diagnostics[0usize].code.*, diag_codes.E2254);
+            std.panic.assert_eq(diagnostics[0usize].labels.len(), i + 1usize);
+        }
+    }
+}
+
+test repeated_member_or_discriminant_reports_both_declarations {
+    let fixtures =
+        [
+            "struct Bad { n:u32, n:u64 }",
+            "enum Bad { first, first }",
+            "enum Bad { first = 0x10, next = 16 }",
+            "enum Bad { first = .same, next = .same }",
+            "enum Bad { first = -3, next = -3 }",
+        ];
+    let codes = [diag_codes.E2103, diag_codes.E2104, diag_codes.E2105, diag_codes.E2105, diag_codes.E2105];
+    for i in 0usize..fixtures.len() {
+        var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+        let hir = expr_tests.frontend(fixtures[i].*, fc.ref.strings);
+        let input = UnitInput.new(hir.ref, ingest.ingest_file(fc.ref, hir.ref)).unwrap();
+        var pt = PerThread<fc.ref>.new(0u8);
+        var diagnostics = Vec<CompilerDiag<>>.new();
+        let result = infra_headers.elaborate_decl_sig(pt.ref, input, input.decl(0usize).unwrap())# {
+            emit_diag(d) => record(diagnostics.ref, d),
+        }
+        if result matches _! {
+            std.panic.panic("unexpected success for {}", fixtures[i].*);
+        }
+        std.panic.assert_eq(diagnostics.len(), 1usize);
+        std.panic.assert_eq(diagnostics[0usize].code.*, codes[i].*);
+        std.panic.assert(labelled(diagnostics[0usize], "first defined here"));
+    }
+}
+
+test nominal_layout_rejects_only_recursive_value_edges_and_invalid_bit_fields {
+    let fixtures =
+        [
+            "struct Head { nested:Tail } struct Tail { item:Head }",
+            "pub const small = { __flurry_packed_mode: .bit } ^attrs.packed.small struct Mask { yes:*u8 }",
+            "struct Head { nested:Tail } struct Tail { item:*Head }",
+        ];
+    for i in 0usize..fixtures.len() {
+        var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+        let hir = expr_tests.frontend(fixtures[i].*, fc.ref.strings);
+        var input = UnitInput.new(hir.ref, ingest.ingest_file(fc.ref, hir.ref)).unwrap();
+        if i == 1usize {
+            input.attrs_root = hir.module;
+        }
+        var pt = PerThread<fc.ref>.new(0u8);
+        infra_tests.register(input, pt.ref);
+        var diagnostics = Vec<CompilerDiag<>>.new();
+        let result = layouts.validate_layouts(pt.ref, input)# {
+            emit_diag(d) => record(diagnostics.ref, d),
+        }
+        if i == 2usize {
+            std.panic.assert(result matches _!);
+            std.panic.assert(diagnostics.is_empty());
+        } else {
+            if result matches _! {
+                std.panic.panic("unexpected success for {}", fixtures[i].*);
+            }
+            std.panic.assert_eq(diagnostics.len(), 1usize);
+            std
+                .panic
+                .assert_eq(
+                    diagnostics[0usize].code.*,
+                    if i == 0usize { diag_codes.E2102 } else { diag_codes.E2101 },
+                );
+            std
+                .panic
+                .assert_eq(diagnostics[0usize].labels.len(), if i == 0usize { 2usize } else { 1usize });
+            if i == 0usize {
+                let diag = diagnostics[0usize];
+                std.panic.assert_eq(diag.suggestions.len(), 1usize);
+                std.panic.assert_eq(diag.suggestions[0usize].replacement.as_str(), "*");
+                std.panic.assert_eq(diag.suggestions[0usize].span.len.*, 0u32);
+                std.panic.assert_eq(diag.suggestions[0usize].span.start.*, 21u32);
+                std.panic.assert_eq(diag.notes[0usize].as_str(), "Head.nested -> Tail.item -> Head");
+            }
+        }
+    }
+    let errors =
+        rejected(
+            "pub const small = { __flurry_packed_mode: .bit } ^attrs.packed.small struct Mask { "
+            "value:u8 } fn f(x:Mask) -> *u8 { x.value.ref }",
+            .attributes = true,
+        );
+    std.panic.assert_eq(errors[0usize].code.*, diag_codes.E2211);
+}
+
+test storage_effects_and_spec_calls_check_the_current_context {
+    expect("fn invalid(p:u32) where outcomes read(p'refcell) {}", diag_codes.E2251);
+    expect("fn invalid() where outcomes read((1u32 + 2u32)'cell) {}", diag_codes.E2250);
+    expect("fn invalid(p:*u32) where outcomes read(p) or write(p) {}", diag_codes.E2252);
+    expect("spec fn model() -> bool { true } fn f() -> bool { model() }", diag_codes.E2253);
+}
+
+test mismatched_runtime_quotations_print_both_source_names {
+    let text =
+        "struct Scalar where quote .allocator:lift u32 = default {} fn "
+        "f(x:Scalar<.allocator=a>)->Scalar<.allocator=b> where quote .a:lift u32 = default, quote "
+        ".b:lift u32 = default { x }";
+    let errors = rejected(text);
+    std.panic.assert_eq(errors.len(), 1usize);
+    let d = errors[0usize];
+    std.panic.assert_eq(d.code.*, diag_codes.E6004);
+    if
+        not d.message.as_str().contains("expected `Scalar<.allocator = b>`, found `Scalar<.allocator = a>`")
+    {
+        std.panic.panic("missing source names in {}", d.message.as_str());
+    }
+}
+
+test grouped_variant_names_are_scoped_but_discriminants_are_enum_wide {
+    let fixtures =
+        [
+            "enum Ops { emit, left.{ emit, nested.{ emit, }, }, right.{ emit, nested.{ emit, }, }, }",
+            "enum Ops { left.{ emit, nested.{ emit, emit, }, }, right.{ emit, }, }",
+            "enum Ops { left.{ emit = 1 }, right.{ emit = 1 } }",
+            "enum Ops { left.{ emit = .send }, right.{ receive = .send } }",
+            "enum Ops { left.{ emit = 1 }, right.{ emit = 2 } }",
+        ];
+    for i in 0usize..fixtures.len() {
+        var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+        let hir = expr_tests.frontend(fixtures[i].*, fc.ref.strings);
+        let input = UnitInput.new(hir.ref, ingest.ingest_file(fc.ref, hir.ref)).unwrap();
+        var pt = PerThread<fc.ref>.new(0u8);
+        var diagnostics = Vec<CompilerDiag<>>.new();
+        let decl = input.decl(0usize).unwrap();
+        let result = infra_headers.elaborate_decl_sig(pt.ref, input, decl)# {
+            emit_diag(d) => record(diagnostics.ref, d),
+        }
+        if i == 0usize or i == 4usize {
+            std.panic.assert(result matches _!);
+            std.panic.assert(diagnostics.is_empty());
+            std.panic.assert_eq(fc.field_count(decl), if i == 0usize { 5usize } else { 2usize });
+        } else {
+            std.panic.assert(result matches error unit_elab.ElabErr.InvalidDeclaration);
+            std.panic.assert_eq(diagnostics.len(), 1usize);
+            let d = diagnostics[0usize];
+            std.panic.assert_eq(d.code.*, if i == 1usize { diag_codes.E2104 } else { diag_codes.E2105 });
+            std.panic.assert(labelled(d, "first defined here"));
+            std
+                .panic
+                .assert(
+                    d.message.as_str().contains(if i == 1usize { "left.nested.emit" } else { "right." }),
+                );
+        }
+    }
+    let missing =
+        rejected(
+            "enum Ops { left.{ emit }, right.{ emit }, done } fn run(x:Ops) -> bool { x match { .done "
+            "=> true } }",
+        );
+    std.panic.assert_eq(missing[0usize].code.*, diag_codes.E2301);
+    std.panic.assert(missing[0usize].message.as_str().contains("`.left.emit`, `.right.emit`"));
+}
+
+test recovery_keeps_failed_bindings_out_of_name_search {
+    let errors =
+        rejected("fn f() -> u32 { let broken:u32 = false; let alias = broken; let _ = alias; unknown }");
+    std.panic.assert_eq(errors.len(), 2usize);
+    std.panic.assert_eq(errors[0usize].code.*, diag_codes.E2202);
+    std.panic.assert_eq(errors[1usize].code.*, diag_codes.E4005);
+    std.panic.assert(errors[1usize].message.as_str().contains("unknown"));
+
+    let shadow = rejected("fn f() -> u32 { let x:u32 = false; let x = false; x }");
+    std.panic.assert_eq(shadow.len(), 2usize);
+    std.panic.assert_eq(shadow[1usize].code.*, diag_codes.E2202);
+    let nested = rejected("fn f() -> u32 { let x = false; if true { let x:u32 = false; let _ = x; }; x }");
+    std.panic.assert_eq(nested.len(), 2usize);
+    std.panic.assert_eq(nested[1usize].code.*, diag_codes.E2202);
+}

@@ -80,8 +80,9 @@ fn certify(
     }
 
     var overlay = luna_elab.protocol_overlay<fc>(inputs[batch[0usize].source.*].*);
+    let hir = inputs[batch[0usize].source.*].*.hir;
     if private_group {
-        let checked = luna_verify.verify_group(pt, bodies.as_slice(), overlay.ref)#;
+        let checked = luna_verify.verify_group(pt, bodies.as_slice(), overlay.ref, .hir = hir)#;
 
         return checked! {
             _ => return error QueryErr.Failed,
@@ -89,7 +90,14 @@ fn certify(
     }
 
     let checked =
-        luna_verify.verify_fn_unit(pt, batch[0usize].decl.*, bodies.get(0usize).unwrap(), overlay.ref)#;
+        luna_verify
+            .verify_fn_unit(
+                pt,
+                batch[0usize].decl.*,
+                bodies.get(0usize).unwrap(),
+                overlay.ref,
+                .hir = hir,
+            )#;
     var outputs = Vec<VerifyOutput<>>.new();
     outputs
         .push(

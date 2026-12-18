@@ -1,0 +1,493 @@
+{-
+    Preserve the cause at the innermost failing check. Diagnostics own
+    their strings before any inference region, branch facts or expanded
+    default expressions are rolled back.
+-}
+use exprs.Expressions;
+use input.UnitInput;
+use luna_base.{CompilerDiag, DeclId, DiagCode, DiagSpan, SymId, diag_codes}
+use luna_fcu.Fcu;
+use luna_hir.{HirNode, HirNodeId}
+use luna_pool.{RawTermTag, TermId, TypeRef}
+use std.mem.{DefaultAllocator, deliver_alloc}
+use std.prelude.*;
+use type_display.{TypePrinter, param}
+use unit_elab.ElabErr;
+
+fn label(d: *CompilerDiag<>, span: DiagSpan, text: str) {
+    deliver_alloc<DefaultAllocator.default>(d.try_add_label(span, text));
+}
+
+fn note(d: *CompilerDiag<>, text: str) {
+    deliver_alloc<DefaultAllocator.default>(d.try_add_note(text));
+}
+
+fn help(d: *CompilerDiag<>, text: str) {
+    deliver_alloc<DefaultAllocator.default>(d.try_add_help(text));
+}
+
+fn suggest(d: *CompilerDiag<>, span: DiagSpan, replacement: str, message: str) {
+    help(d, message);
+    deliver_alloc<
+        DefaultAllocator.default>(
+        d.try_add_suggestion(span, replacement, message, .applicability = "maybe-incorrect"),
+    );
+}
+
+fn spelling(d: *CompilerDiag<>, name: str, candidates: Slice<str>) {
+    let index? = luna_base.best_did_you_mean(name, candidates) else { return; }
+    let better = candidates[index].*;
+    let msg = std.fmt.format("did you mean `{}`?", better);
+    var span = d.primary.*;
+    if span.len.as(u64) >= name.byte_length() {
+        span.len = name.byte_length().as(u32);
+        span.start = d.primary.*.end() - span.len;
+        suggest(d, span, better, msg.as_str());
+    } else {
+        help(d, msg.as_str());
+    }
+}
+
+-- Keep the failing application as the primary range and point back
+-- to the declaration that specifies its parameter list.
+fn signature_issue(
+    fc: *Fcu<>,
+    file: UnitInput,
+    at: sigs.TypeFailure,
+    code: DiagCode,
+    message: str,
+) -> CompilerDiag<> {
+    var head = at.node;
+    if file.hir.element(at.node) is .expr(expr)? do {
+        if file.hir.expr_tag(expr) == .nf_call {
+            head = file.hir.child(at.node, 0usize).unwrap_or(at.node);
+        }
+    }
+
+    let node = file.hir.node(head).unwrap();
+    let name = fc.strings.get(node.name.unwrap_or(SymId.empty)).unwrap_or("");
+    let detail = when {
+        at.bad_layout_abi => String<>.from_str("struct and union layout ABI must be .c"),
+        name.is_empty() => String<>.from_str(message),
+        else => std.fmt.format("{} at `{}`", message, name),
+    }
+
+    var d = CompilerDiag<>.new(code, .error_sev, file.span(at.node), detail.as_str());
+    if head != at.node {
+        if file.resolved(head) is decl? do {
+            if file.for_decl(decl) is source? do {
+                if source.owner(decl) is owner? do {
+                    label(d.ref, source.span(owner.node), "type parameters declared here");
+                }
+            }
+        }
+
+        help(d.ref, "check the number, names and types of the arguments against the declaration");
+    }
+    d
+}
+
+fn unknown(fc: *Fcu<>, file: UnitInput, id: HirNodeId, locals: Slice<SymId>) -> CompilerDiag<> {
+    let node = file.hir.node(id).unwrap();
+    let name = fc.strings.get(node.name.unwrap_or(SymId.empty)).unwrap_or("");
+    let msg = std.fmt.format("cannot find `{}` in this scope", name);
+    var d = CompilerDiag<>.new(diag_codes.E4005, .error_sev, file.span(id), msg.as_str());
+    var names = Vec<str>.new();
+    for i in 0usize..locals.len() {
+        if fc.strings.get(locals[i].*) is key? do {
+            names.push(key);
+        }
+    }
+    if file.hir.closest_name(id, fc.strings) is candidate? do {
+        if fc.strings.get(candidate) is key? do {
+            names.push(key);
+        }
+    }
+    spelling(d.ref, name, names.as_slice());
+    if d.helps.is_empty() {
+        help(d.ref, "check the spelling or import the declaration into this scope");
+    }
+    d
+}
+
+struct Refinement {
+    left: TermId,
+    right: TermId,
+    condition: DiagSpan,
+    equal: bool,
+    active: bool = true,
+}
+
+derive Clone, Copy for Refinement;
+
+fn mismatch_code(fc: *Fcu<>, expected: TypeRef, actual: TypeRef) -> DiagCode {
+    let left = fc.pool.tag_of(expected.core);
+    let right = fc.pool.tag_of(actual.core);
+    return diag_codes.E6004 while expected.core == actual.core and expected.env != actual.env;
+    return diag_codes.E6001 while left == RawTermTag.normal_form_type
+        or right == RawTermTag.normal_form_type;
+    return diag_codes.E2260 while right == RawTermTag.contextual_closure
+        and sigs.function_core(fc, expected.core).is_some();
+    return diag_codes.E6002 while right == RawTermTag.error_qualified or right == RawTermTag.optional;
+    return diag_codes.E6006 while right == RawTermTag.effect_qualified
+        or left == RawTermTag.effect_qualified;
+    diag_codes.E2202
+}
+
+impl:reporting Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
+    fn printer(*self) -> &self TypePrinter {
+        TypePrinter { fc: fc, input: self.input.*, owner: self.source_owner(), body: self.unit.*.body.body }
+    }
+
+    fn reject(
+        *self,
+        err: ElabErr,
+        code: DiagCode,
+        message: str,
+        .hint: str = "",
+        .at: ?DiagSpan = null,
+    ) -> ElabErr {
+        let span = at.unwrap_or(self.input.*.span(self.site.*));
+        var d = CompilerDiag<>.new(code, .error_sev, span, message);
+        if not hint.is_empty() {
+            help(d.ref, hint);
+        }
+        self.issues.push(d);
+        err
+    }
+
+    fn failure(*self, err: ElabErr) {
+        let id = self.site.*;
+        let file = self.input.*;
+        if
+            err == ElabErr.UnknownName
+                and (self.kind(id) matches .path or .resolved_local or .resolved_param or .resolved_def)
+        {
+            var locals = Vec<SymId>.new();
+            for i in self.scope_start.*..self.unit.*.slots.len() {
+                let slot = self.unit.*.slots.get(i).unwrap();
+                locals.push(self.unit.*.body.body.locals_slice()[slot.index()].name.*);
+            }
+            self.issues.push(unknown(fc, file, id, locals.as_slice()));
+            return;
+        }
+        self.issues.push(err.diagnostic(file.span(id)));
+    }
+
+    fn missing_phase(*self, decl: DeclId, phase: luna_base.StagePhase) -> ElabErr {
+        let kind = if phase == .runtime_phase { "runtime" } else { "comptime" }
+        let msg = std.fmt.format("the selected trait implementation has no {} phase", kind);
+        var d =
+            CompilerDiag<>.new(diag_codes.E6005, .error_sev, self.input.*.span(self.site.*), msg.as_str());
+        if self.input.*.for_decl(decl) is file? do {
+            label(d.ref, file.span(file.owner(decl).unwrap().node), "selected implementation");
+        }
+        help(d.ref, "provide the required phase on the selected implementation");
+        self.issues.push(d);
+        ElabErr.InvalidCall
+    }
+
+    fn immutable(*self, id: HirNodeId, local: luna_body_ir.LocalIdx) -> ElabErr {
+        let body = self.unit.*.body.body;
+        let meta = body.locals_slice()[local.index()].*;
+        let name = fc.strings.get(meta.name).unwrap_or("_");
+        let msg = std.fmt.format("cannot assign to immutable binding `{}`", name);
+        let anchor = self.input.*.span(id);
+        var d = CompilerDiag<>.new(diag_codes.E2261, .error_sev, anchor, msg.as_str());
+
+        if meta.is_param {
+            if param(self.input.*, self.source_owner(), .argument, local.index()) is p? do {
+                label(d.ref, self.input.*.span(p), "immutable parameter declared here");
+            }
+
+            help(d.ref, "copy the parameter into a mutable local before assigning to it");
+        } else {
+            for i in 0usize..body.expr_count() {
+                let item = luna_body_ir.ExprId.new(i.as(u32)).unwrap();
+                continue while body.op_of(item) != luna_body_ir.RawOp.let_op;
+                continue while body.raw_data_of(item).unwrap().as(u32) != local.raw_u32();
+
+                var span =
+                    infra_eval
+                        .event_span(
+                            host.initial_span(fc, self.source_owner()),
+                            anchor,
+                            body.spans_slice()[i].*,
+                        );
+                label(d.ref, span, "immutable binding declared here");
+
+                if meta.is_comptime {
+                    help(d.ref, "use a mutable local for a value that changes");
+                } else {
+                    let hint = std.fmt.format("consider making this binding mutable: var {}", name);
+
+                    if span.len >= 3u32 and span != anchor and span.expansion.is_none() {
+                        span.len = 3u32;
+                        suggest(d.ref, span, "var", hint.as_str());
+                    } else {
+                        help(d.ref, hint.as_str());
+                    }
+                }
+                break;
+            }
+        }
+
+        self.issues.push(d);
+        ElabErr.InvalidExpression
+    }
+
+    fn member_candidates(*self, decl: DeclId, methods: bool, names: *Vec<SymId>) {
+        let file? = self.input.*.for_decl(decl) else {
+            let meta = fc.metadata(decl)! {
+                _ => return,
+            }
+
+            for j in 0usize..meta.associated.len_usize() {
+                let member = fc.associated(decl, j)! {
+                    _ => continue,
+                }
+
+                let row = fc.metadata(member)! {
+                    _ => continue,
+                }
+
+                names.push(row.name);
+            }
+            return;
+        }
+
+        let item? = file.owner(decl) else { return; }
+        if item.item_tag matches .enum_def or .struct_def or .union_def {
+            let fields = layouts.fields(file, decl)! {
+                _ => return,
+            }
+
+            for j in 0usize..fields.len() {
+                let field = file.hir.node(fields.get(j).unwrap()).unwrap();
+                if field.name is key? do {
+                    names.push(key);
+                }
+            }
+        }
+
+        return while not methods;
+        let root = file.hir.node(item.node).unwrap();
+        for i in 0usize..root.children.len_usize() {
+            let child = file.hir.edge(root.children, i).unwrap();
+            let .item(id) = file.hir.element(child).unwrap() else { continue; }
+            let member = file.hir.owner(id).unwrap();
+            continue while not (member.item_tag matches .fn_def or .fn_decl);
+            names.push(member.name);
+        }
+    }
+
+    fn missing_member(
+        *self,
+        id: HirNodeId,
+        t: TypeRef,
+        key: SymId,
+        kind: str,
+        .iface: ?DeclId = null,
+        .construction: bool = false,
+    ) -> ElabErr {
+        let name = fc.strings.get(key).unwrap_or("_");
+        let methods = kind == "method";
+        let subject = self.printer().format(t);
+        let target = if iface is decl? do {
+            self.printer().decl_name(decl.raw_u32())
+        } else {
+            subject.as_str()
+        }
+
+        let msg = std.fmt.format("unknown {} `{}` on `{}`", kind, name, target);
+        let code = when {
+            iface.is_some() => diag_codes.E2266,
+            construction => diag_codes.E2270,
+            else => diag_codes.E2201,
+        }
+
+        var d = CompilerDiag<>.new(code, .error_sev, self.input.*.span(id), msg.as_str());
+        var names = Vec<SymId>.new();
+        if iface is decl? do {
+            self.member_candidates(decl, true, names.ref);
+        } else {
+            if self.nominal(t.core) is decl? do {
+                self.member_candidates(decl, methods, names.ref);
+            } else if fc.pool.tag_of(t.core) == RawTermTag.record {
+                names = self.field_names(t)! {
+                    _ => Vec<SymId>.new(),
+                }
+            }
+
+            if methods {
+                for k in 0usize..fc.mounted_image_count() + 1usize {
+                    let lane = if k == 0usize { 0u8 } else { (127usize + k).as(u8) }
+                    let group = fc.inherent_bucket_for(lane, t.core)! {
+                        _ => continue,
+                    }
+
+                    for j in group.start_usize()..group.end_usize() {
+                        let entry = fc.impl_entry(lane, j)! {
+                            _ => continue,
+                        }
+
+                        self.member_candidates(entry.impl_decl, true, names.ref);
+                    }
+                }
+            }
+        }
+
+        var candidates = Vec<str>.new();
+        for i in 0usize..names.len() {
+            if fc.strings.get(names.get(i).unwrap()) is candidate? do {
+                candidates.push(candidate);
+            }
+        }
+
+        if construction {
+            var span = d.primary;
+            span.len = span.len.min(name.byte_length().as(u32));
+            d.primary = span;
+        }
+
+        spelling(d.ref, name, candidates.as_slice());
+        if d.helps.is_empty() {
+            help(d.ref, "check the spelling and the declaration of the receiver type");
+        }
+
+        self.issues.push(d);
+        ElabErr.UnknownName
+    }
+
+    fn declared_result(*self, d: *CompilerDiag<>) {
+        var binder = sigs.Binder.open(fc, self.input.*, self.source_owner())! {
+            _ => return,
+        }
+        let id? = binder.ref.expression(binder.owner.node, 0usize) else { return; }
+        label(d, self.input.*.span(id), "return type declared here");
+    }
+
+    fn propagate_failure(*self, err: ElabErr, message: str) -> ElabErr {
+        var d = CompilerDiag<>.new(diag_codes.E2241, .error_sev, self.input.*.span(self.site.*), message);
+        self.declared_result(d.ref);
+        help(d.ref, "handle the failure here or include it in the enclosing return type");
+        self.issues.push(d);
+        err
+    }
+
+    fn parameter_label(*self, decl: ?DeclId, index: usize, expected: ?TypeRef, mark: usize) {
+        let id? = decl else { return; }
+        let t? = expected else { return; }
+        let file? = self.input.*.for_decl(id) else { return; }
+        let source? = param(file, id, .argument, index) else { return; }
+        let printer = self.printer();
+        let parameter = printer.parameter_name(id, .argument, index);
+        let function = printer.decl_name(id.raw_u32());
+        let msg =
+            std
+                .fmt
+                .format(
+                    "parameter `{}` of `{}` expects `{}`",
+                    parameter,
+                    function,
+                    printer.format(t).as_str(),
+                );
+        for i in mark..self.issues.len() {
+            label(self.issues[i], file.span(source), msg.as_str());
+        }
+    }
+
+    fn type_parameter(*self, d: *CompilerDiag<>, t: TypeRef) {
+        let tag = fc.pool.tag_of(t.core);
+        return while tag != RawTermTag.bound and tag != RawTermTag.bound_large;
+        let (level, index, sort) = fc.pool.bound_parts(t.core);
+        return while level != 0u32 or sort != 0u32;
+        let file = self.input.*;
+        let id? = param(file, self.source_owner(), .bound, index.as(usize)) else { return; }
+        let name = self.printer().format(t);
+        label(
+            d,
+            file.span(id),
+            std.fmt.format("type parameter `{}` is declared here", name.as_str()).as_str(),
+        );
+    }
+
+    fn branch_explanation(*self, d: *CompilerDiag<>, expected: TermId, found: TermId) {
+        var i = self.facts.len();
+        while i > 0usize {
+            i -= 1usize;
+
+            let fact = self.facts.get(i).unwrap();
+            continue while not ((fact.left == expected and fact.right == found)
+                or (fact.left == found and fact.right == expected));
+            continue while fact.equal == fact.active;
+
+            let lhs = self.printer().format(exprs.ty(fact.left));
+            let rhs = self.printer().format(exprs.ty(fact.right));
+            let msg = if fact.active {
+                std
+                    .fmt
+                    .format(
+                        "in this `else` branch, `{} != {}` is known from this condition",
+                        lhs.as_str(),
+                        rhs.as_str(),
+                    )
+            } else {
+                std
+                    .fmt
+                    .format(
+                        "type refinement `{} == {}` only holds inside the `then` branch and is no "
+                        "longer in scope here",
+                        lhs.as_str(),
+                        rhs.as_str(),
+                    )
+            }
+
+            label(d, fact.condition, msg.as_str());
+            note(d, msg.as_str());
+            return;
+        }
+    }
+
+    fn mismatch(*self, expected: TypeRef, found: TypeRef) {
+        let printer = self.printer();
+        let left = printer.format(expected);
+        let right = printer.format(found);
+        let message =
+            std.fmt.format("type mismatch: expected `{}`, found `{}`", left.as_str(), right.as_str());
+        let code = mismatch_code(fc, expected, found);
+        var d = CompilerDiag<>.new(code, .error_sev, self.input.*.span(self.site.*), message.as_str());
+
+        if self.result_context.* {
+            self.declared_result(d.ref);
+        }
+
+        self.type_parameter(d.ref, expected);
+        self.type_parameter(d.ref, found);
+        self.branch_explanation(d.ref, expected.core, found.core);
+        when {
+            code
+                == diag_codes.E6004 =>
+                note(
+                    d.ref,
+                    "runtime-dependent types must refer to the same value, including the allocator",
+                ),
+            code
+                == diag_codes.E6001 =>
+                note(
+                    d.ref,
+                    "a normal-form application retains its head even if the function body returns its "
+                    "argument",
+                ),
+            code == diag_codes.E6002 => help(d.ref, "handle the error or absence before using the payload"),
+            code
+                == diag_codes.E6006 =>
+                help(d.ref, "handle the effect or declare it in the enclosing effect row"),
+            code
+                == diag_codes.E2260 =>
+                help(d.ref, "use a closure parameter or pass the captured values as explicit arguments"),
+            else => {},
+        }
+        self.issues.push(d);
+    }
+}

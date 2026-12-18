@@ -533,6 +533,8 @@ where
     pub effect_row: EffectRowId,
     pub effect_row_env: RuntimeEnvId,
     pub behavior: BehaviorAttributes,
+    pub unsafe_function: bool = false,
+    pub non_direct_effect_verified: bool = false,
     pub link_attrs: FunctionLinkAttrs,
     pub root: ?IirInstId,
     pub params: Vec<IirParam, .A = A, .allocator = allocator>,
