@@ -129,14 +129,25 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         error ElabErr.BudgetExhausted
     }
 
+    -- The header binder keeps concrete labels outside any postponed
+    -- qualifiers. A handler plan for each concrete label cannot by
+    -- itself discharge an application whose labels are still unknown.
+    fn deferred_tail(*self, row: TypeRef) -> ?TypeRef {
+        return null while fc.pool.tag_of(row.core) != RawTermTag.error_qualified;
+        let inner = TermId.from_raw(fc.pool.extra_word(row.core, 0usize)?)?;
+        return null while fc.pool.tag_of(inner) != RawTermTag.deferred_error_result;
+        self.component(row, inner)
+    }
+
     -- The handler packet already branches to the checked exit on a
     -- missing or non-exhaustive plan. An explicit propagation of that
     -- remainder shares the same exit, without evaluating the input twice.
     fn propagates_remainder(*self, value: ExprId) -> bool {
         let body = self.unit.*.body.body;
         let view = luna_body_ir.BodyExprView<.body = body> { id: value }
-        let .error_op(.handle { handlers, post, ... }) = view else { return false; }
+        let .error_op(.handle { value: source, handlers, post, ... }) = view else { return false; }
         return false while post.is_some();
+        return true while self.deferred_tail(self.value_type(source)).is_some();
         let words = body.extra_slice();
         for i in 0usize..handlers.len_usize() / 2usize {
             let raw = words[handlers.start_usize() + i * 2usize + 1usize].*;
@@ -362,6 +373,11 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 and post.is_none()
                 and not self.accepts_member(self.returns.*, self.component(row, error_type));
         }
+        if post.is_none() {
+            if self.deferred_tail(row) is residual? do {
+                self.accepts_row(self.returns.*, residual)!;
+            }
+        }
         self.packet(n, RawOp.error_elim, .expr(value), packet.as_slice(), out)
     }
 }
@@ -482,4 +498,39 @@ test partial_handler_shares_checked_propagation_exit {
             .unwrap();
     std.panic.assert(expr_tests.contains(body.ref, RawOp.error_elim));
     std.panic.assert(not expr_tests.contains(body.ref, RawOp.error_propagate));
+}
+
+test exhaustive_named_plan_still_propagates_the_postponed_row {
+    var code = 0u16;
+    let body =
+        expr_tests
+            .program(
+                "pub const Group: pure comptime fn<T: Type> -> Type = .List'builtin; "
+                "enum RetryErr { Busy, } enum LimitErr { Large, } "
+                "pure comptime fn choices(quote t:lift Type.vars.Any) -> Group<Type> { [RetryErr] } "
+                "fn next() -> !choices(t) !LimitErr u32 where quote t:lift *u32 { 1u32 } "
+                "fn run() -> !choices(t) u32 where quote t:lift *u32 { "
+                "(next<t>()! { LimitErr.Large => 1u32, })! }",
+                code.ref,
+                .builtin_protocols = true,
+            )
+            .unwrap();
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.error_elim));
+    std.panic.assert(not expr_tests.contains(body.ref, RawOp.error_propagate));
+}
+
+test named_handler_cannot_discard_a_postponed_error {
+    var code = 0u16;
+    let bad =
+        expr_tests
+            .program(
+                "pub const Group: pure comptime fn<T: Type> -> Type = .List'builtin; "
+                "enum RetryErr { Busy, } enum LimitErr { Large, } "
+                "pure comptime fn choices(quote t:lift Type.vars.Any) -> Group<Type> { [RetryErr] } "
+                "fn next() -> !choices(t) !LimitErr u32 where quote t:lift *u32 { 1u32 } "
+                "fn run() -> u32 where quote t:lift *u32 { next<t>()! { LimitErr.Large => 1u32, } }",
+                code.ref,
+                .builtin_protocols = true,
+            );
+    std.panic.assert(bad matches error ElabErr.TypeMismatch);
 }
