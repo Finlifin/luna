@@ -3,8 +3,8 @@
     recursion only needs the signatures at elaboration time. A cycle
     through an initializer has no such boundary and must be diagnosed.
 -}
-use luna_base.{DeclId, DiagCode, SymId}
-use luna_elab.{UnitInput, reference}
+use luna_base.{DeclId, DiagCode}
+use luna_elab.{UnitInput, initializer_reference}
 use luna_fcu.{Fcu, PerThread}
 use luna_hir.HirNodeId;
 use providers.{ensure_const_val, ensure_fn_body}
@@ -20,10 +20,7 @@ fn dependencies(fc: *Fcu<>, input: UnitInput, root: HirNodeId) -> Vec<DeclId> {
         for j in 0usize..node.children.len_usize() {
             nodes.push(input.hir.edge(node.children, j).unwrap());
         }
-        let .expr(e) = node.element else { continue; }
-        let tag = input.hir.expr_tag(e).unwrap();
-        continue while not (tag matches .resolved_def or .path);
-        if reference(fc, input, id, node.name.unwrap_or(SymId.EMPTY)) is target? do {
+        if initializer_reference(fc, input, id) is target? do {
             refs.push(target);
         }
     }

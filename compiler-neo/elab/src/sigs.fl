@@ -192,6 +192,36 @@ pub fn reference(fc: *Fcu<>, input: UnitInput, id: HirNodeId, name: SymId) -> ?D
     lookup(fc, input, name)
 }
 
+-- The driver schedules declarations before it evaluates an initializer.
+-- A static projection is an edge to the member, not a reference to the
+-- top-level declaration that happens to share the member's spelling.
+pub fn initializer_reference(fc: *Fcu<>, input: UnitInput, id: HirNodeId) -> ?DeclId {
+    let node = input.hir.node(id)?;
+    let .expr(e) = node.element else { return null; }
+    let tag = input.hir.expr_tag(e)?;
+    if tag matches .resolved_def or .path {
+        return reference(fc, input, id, node.name.unwrap_or(SymId.EMPTY));
+    }
+    return null while tag != .projection;
+    let name = node.name?;
+    let base = input.hir.child(id, 0usize)?;
+    let .expr(receiver) = input.hir.element(base)? else { return null; }
+    let kind = input.hir.expr_tag(receiver)?;
+    if kind == .resolved_module {
+        return reference(fc, input, id, name);
+    }
+    return null while not (kind matches .resolved_def or .path or .nf_call);
+    let root = if kind == .nf_call { input.hir.child(base, 0usize)? } else { base }
+    let decl = reference(fc, input, root, input.hir.node(root)?.name.unwrap_or(SymId.EMPTY))?;
+    let file = input.for_decl(decl)?;
+    let owner = file.owner(decl)?;
+    return null while not (owner.item_tag matches .struct_def or .enum_def or .newtype_def or .union_def or .typealias_def);
+    let sig = fc.decls.signature(decl)?.term();
+    let head = infra_reflect.head(fc, sig)?;
+    let scope = input.for_decl(head)?;
+    infra_scopes.child_named(scope, head, name)
+}
+
 use infra_binders.has;
 use luna_body_ir.{LocalMeta, RuntimeEnvParam}
 use luna_fcu.PerThread;

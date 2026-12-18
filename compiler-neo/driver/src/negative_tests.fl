@@ -162,3 +162,11 @@ test only_direct_observation_inherits_a_value_receiver_contract {
         }
     }
 }
+
+test projected_constant_orders_dependencies_and_rejects_member_cycles {
+    repair(
+        5230u16,
+        "struct Clock { pub const BASE:u32 = Clock.BASE; } pub const BASE:u32 = Clock.BASE;",
+        "struct Clock { pub const BASE:u32 = 42u32; } pub const BASE:u32 = Clock.BASE; pub fn read() -> u32 { BASE }",
+    );
+}
