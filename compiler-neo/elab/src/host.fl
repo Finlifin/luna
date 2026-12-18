@@ -94,12 +94,70 @@ fn load_body(
     HostObserveReply.bytecode(bc)
 }
 
-fn project_value(pt: *PerThread<fc>, unit: *UnitElab<>, projection: TermId) -> HostObserveReply where quote fc: *Fcu {
+-- Select only after the VM has substituted the current frame's actual
+-- receiver. The proof and its substitution belong to this invocation.
+fn project_method(
+    pt: *PerThread<fc>,
+    unit: *UnitElab<>,
+    file: UnitInput,
+    iface: DeclId,
+    member: DeclId,
+    subject: TypeRef,
+    arguments: Slice<TypeRef>,
+) -> HostObserveReply where quote fc: *Fcu {
+    let contract? = file.owner(member) else { return failed(); }
+    let parent? = contract.lexical_parent else { return failed(); }
+    return failed() while file.relocate(parent) != iface or not contract.modifiers.is_comptime;
+    var scratch = luna_body_ir.BodyIrBuilder<>.new(member);
+    let outcome = select_trait_impl(pt, subject, iface, arguments, .comptime_phase, unit.overlay, unit.inf, unit.ptc, .builder = scratch.ref);
+    let .selected(record) = outcome else { return failed(); }
+    let owner = record.kind match {
+        .frozen_impl(d) or .mounted_named_impl(d) => d,
+        .local_impl(index) => DeclId.new(index).unwrap(),
+        _ => return failed(),
+    }
+    let source? = file.for_decl(owner) else { return failed(); }
+    let target = infra_scopes.child_named(source, owner, contract.name).unwrap_or(member);
+    let scope? = file.for_decl(target) else { return failed(); }
+    let decl? = scope.owner(target) else { return failed(); }
+    return failed() while not decl.modifiers.is_comptime or decl.body.is_none();
+    let actuals = expr_methods.type_arguments(scratch.body.ref, record.impl_subst)! {
+        _ => return failed(),
+    }
+    let inputs = if target == member { arguments } else { actuals.as_slice() }
+    let pool = fc.pool;
+    if inputs.is_empty() {
+        return .ready(ComptimeVal.from_term_id(pool.alloc_term(luna_pool.RawTermTag.VAL_FN_NULLARY, target.raw_u32())));
+    }
+    var words = Vec<u32>.new();
+    words.push(target.raw_u32());
+    words.push(inputs.len().as(u32));
+    for i in 0usize..inputs.len() {
+        return failed() while inputs[i].*.has_runtime_env();
+        words.push(inputs[i].core.*.raw_u32());
+    }
+    .ready(ComptimeVal.from_term_id(pool.intern(luna_pool.RawTermTag.VAL_FN, 0u32, words.as_slice())))
+}
+
+fn project_value(pt: *PerThread<fc>, unit: *UnitElab<>, input: ?UnitInput, projection: TermId) -> HostObserveReply where quote fc: *Fcu {
     let pool = fc.pool;
     return failed() while not pool.contains(projection) or pool.tag_of(projection) != luna_pool.RawTermTag.ASSOCIATED_VALUE;
     let iface? = DeclId.new(pool.extra_word(projection, 0usize).unwrap()) else { return failed(); }
     let member? = DeclId.new(pool.extra_word(projection, 1usize).unwrap()) else { return failed(); }
     let core? = TermId.from_raw(pool.extra_word(projection, 2usize).unwrap()) else { return failed(); }
+    var args = Vec<TypeRef>.new();
+    for j in 4usize..pool.extra_slice(projection).len_usize() {
+        let arg? = TermId.from_raw(pool.extra_word(projection, j).unwrap()) else { return failed(); }
+        args.push(TypeRef.pure_core(arg));
+    }
+    if input is source? do {
+        if source.for_decl(member) is file? do {
+            let owner? = file.owner(member) else { return failed(); }
+            if owner.item_tag matches .fn_decl or .fn_def {
+                return project_method(pt, unit, file, iface, member, TypeRef.pure_core(core), args.as_slice());
+            }
+        }
+    }
     let meta = fc.metadata(iface)! {
         _ => return failed(),
     }
@@ -109,11 +167,6 @@ fn project_value(pt: *PerThread<fc>, unit: *UnitElab<>, projection: TermId) -> H
         }
         continue while candidate != member;
         return failed() while i > u16.MAX.as(usize);
-        var args = Vec<TypeRef>.new();
-        for j in 4usize..pool.extra_slice(projection).len_usize() {
-            let arg? = TermId.from_raw(pool.extra_word(projection, j).unwrap()) else { return failed(); }
-            args.push(TypeRef.pure_core(arg));
-        }
         let outcome =
             luna_resolution
                 .normalize_assoc_type(
@@ -156,7 +209,7 @@ fn observe(
             }
             HostObserveReply.ready(ComptimeVal.from_term_id(term))
         },
-        .associated_value(term) => project_value(pt, unit, term),
+        .associated_value(term) => project_value(pt, unit, input, term),
         .validate_dependency(edge) => {
             return failed() while edge.dependee.key > u32.MAX.as(u64);
             let decl? = DeclId.new(edge.dependee.key.as(u32)) else { return failed(); }
@@ -371,4 +424,46 @@ fn run(
     }
     budget.max_steps.* = cap.max_steps;
     outcome
+}
+
+test dependent_methods_require_real_evidence_for_the_current_field {
+    var fc = Fcu<>.new(luna_base.TargetSpec.host_x86_64_linux());
+    let file =
+        expr_tests
+            .frontend(
+                "struct Data { flag:bool, code:u32, } pure comptime trait Check { pure comptime fn ok(self) -> bool; } comptime impl Check for u32 { pure comptime fn ok(self) -> bool { self == 19u32 } } pure comptime fn Field(S:Type,k:Symbol) -> Type { .struct_field_type'builtin(S,k) } pure comptime fn read(v:S,k:Symbol) -> Field(S,k) where S { .field_value'builtin(v,k) } pure comptime fn inspect(v:S, name:Symbol) -> bool where S { const k:Symbol = name; const fty = Field(S,k); let raw = read(v,k); let elem:fty = raw; elem.as(Check).ok() and read(v,k).as(Check).ok() } const hit = inspect(Data {flag:true,code:19u32},.code); const miss = inspect(Data {flag:true,code:19u32},.flag);",
+                fc.ref.strings,
+            );
+    var input = UnitInput.new(file.ref, ingest.ingest_file(fc.ref, file.ref)).unwrap();
+    input.builtin_root = file.module;
+    literals.prepare_literals(fc.ref, input);
+    do {
+        var pt = PerThread<fc.ref>.new(0u8);
+        infra_tests.register(input, pt.ref);
+    }
+    var builder = luna_fcu.ImplIndexBuilder.new();
+    let done = infra_impls.collect_impls(fc.ref, input, builder.ref)# {
+        luna_base.emit_diag(d) => std.panic.panic("unexpected implementation diagnostic {}", d.code.number),
+    }
+    done.unwrap();
+    fc.ref.impl_index.* = builder.freeze();
+    var pt = PerThread<fc.ref>.new(0u8);
+    let functions = ["Field", "read", "inspect"];
+    for i in 0usize..functions.len() {
+        let id = infra_tests.find(fc.ref, input, functions[i].*);
+        let body = freeze.elaborate_and_publish_body(pt.ref, input, id)# {
+            luna_base.emit_diag(d) => std.panic.panic("dependent method body {} {}", i, d.code.number),
+        }
+        body.unwrap();
+    }
+    let hit = infra_tests.find(fc.ref, input, "hit");
+    let miss = infra_tests.find(fc.ref, input, "miss");
+    let evaluated = infra_eval.elaborate_const_val(pt.ref, input, hit)# {
+        luna_base.emit_diag(d) => std.panic.panic("dependent method call {} {}", d.code.number, d.message.as_str()),
+    }
+    std.panic.assert_eq(evaluated.unwrap(), TermId.VAL_TRUE);
+    let rejected = infra_eval.elaborate_const_val(pt.ref, input, miss)# {
+        luna_base.emit_diag(_) => {},
+    }
+    std.panic.assert(rejected.is_err());
 }

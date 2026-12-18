@@ -213,7 +213,8 @@ impl:calls Lower {
     fn witness(*self, f: Frame, call: WitnessCall) -> !IirVerifyErr IirInstId {
         let body = self.body.*;
         let w = body.witness_of(call.witness).ok_or(IirVerifyErr.UnresolvedMetaOrEvidence)!;
-        return error IirVerifyErr.UnresolvedMetaOrEvidence while call.arguments.is_empty() or w.kind matches .caller_assumption(_);
+        return error IirVerifyErr.UnresolvedMetaOrEvidence while call.arguments.is_empty()
+            or (w.kind matches .caller_assumption(_) or .dependent_member(_));
         let begin = call.arguments.start_usize();
         let callee = BodyExprView<.body = body> { id: self.edge(begin)! }
         let .call(.method { member, iface, subject, interface_arguments: _, method_arguments: _ }) = callee else {

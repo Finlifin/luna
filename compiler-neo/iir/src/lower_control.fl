@@ -179,7 +179,7 @@ impl:control Lower {
                             .frozen_impl(d) or .mounted_named_impl(d) => d.raw_u32(),
                             .local_impl(local) => local,
                             .builtin_canonical(_) => evidence.trait_decl.raw_u32(),
-                            .caller_assumption(_) => return error IirVerifyErr.UnresolvedMetaOrEvidence,
+                            .caller_assumption(_) or .dependent_member(_) => return error IirVerifyErr.UnresolvedMetaOrEvidence,
                         }
                     }
                     let domain = self.read(start - 1usize)!;

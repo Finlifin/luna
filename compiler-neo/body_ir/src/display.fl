@@ -189,7 +189,7 @@ impl Print<A, alloc> where A :- Allocator, quote alloc: lift *A {
             format_into(self.line, "(witness {} (trait {}) {}", i, w.trait_decl.raw_u32(), w.phase'tag_name)!;
             let kind = w.kind;
             let id = kind match {
-                .frozen_impl(d) or .mounted_named_impl(d) => d.raw_u32(),
+                .frozen_impl(d) or .mounted_named_impl(d) or .dependent_member(d) => d.raw_u32(),
                 .caller_assumption(j) or .local_impl(j) => j,
                 .builtin_canonical(j) => j.as(u32),
             }

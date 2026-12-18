@@ -467,7 +467,8 @@ impl Vm {
                     _ => return error ComptimeErr.InvalidBody,
                 }
                 self.replayable.* = false;
-                let .ready(value) = comptime_host_observe(.associated_value(projection))# else { return error ComptimeErr.HostFailed; }
+                let closed = self.resolve_operand(f, projection, 0u32)#!;
+                let .ready(value) = comptime_host_observe(.associated_value(closed))# else { return error ComptimeErr.HostFailed; }
                 self.unpack(value, i.ty)
             },
             62u8 => self.build_metadata(f, i, tail),

@@ -275,6 +275,41 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         self.trait_layer(t, name, false, chosen)
     }
 
+    -- An immutable comptime local can have a different value on every
+    -- iteration. A generic parameter alone does not justify deferral.
+    fn frame_dependent(*self, term: TermId, depth: u32) -> !ElabErr bool {
+        return error ElabErr.BudgetExhausted while depth >= 128u32;
+        self.unit.*.budgets.spend(1u64)!;
+        let pool = fc.pool;
+        let tag = pool.tag_of(term);
+        if tag == RawTermTag.BOUND or tag == RawTermTag.BOUND_LARGE {
+            let (level, index, sort) = pool.bound_parts(term);
+            return false while level != 0u32 or sort > 1u32;
+            let owner = self.input.*.owner(self.source_owner()).ok_or(ElabErr.InvalidDeclaration)!;
+            let hir = self.input.hir.*;
+            var base = 0u32;
+            for i in 0usize..hir.node(owner.node).unwrap().children.len_usize() {
+                let param = hir.node(hir.child(owner.node, i).unwrap()).unwrap();
+                if (param.element matches .clause(.clause_parameter)) and not infra_binders.has(param.flags, 1u16) {
+                    base += 1u32;
+                }
+            }
+            return false while index < base;
+            let slot? = self.unit.*.body.body.locals_slice().get((index - base).as(usize)) else { return false; }
+            return not slot.is_mutable and not slot.is_param;
+        }
+        return false while tag == RawTermTag.FUNCTION;
+        if luna_pool.data_is_term(tag) {
+            return self.frame_dependent(TermId.from_raw(pool.data_of(term)).unwrap(), depth + 1u32);
+        }
+        for i in 0usize..pool.extra_slice(term).len_usize() {
+            continue while not pool.extra_is_term(term, i);
+            let arg = TermId.from_raw(pool.extra_word(term, i).unwrap()).unwrap();
+            return true while self.frame_dependent(arg, depth + 1u32)!;
+        }
+        false
+    }
+
     fn commit_method(*self, n: HirNode, t: TypeRef, name: SymId, receiver: ?ExprId, iface: DeclId, arguments: Slice<TypeRef>) -> !ElabErr Invocation {
         let index = self.unit.*.body.body.witnesses_slice().len().as(u32);
         let slot = WitnessIdx.new(index).unwrap();
@@ -302,6 +337,22 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         let inputs = self.witness_inputs(record)!;
         let subst = if contract == d { arguments } else { inputs.as_slice() }
         let sig = self.member_signature(original, interface, t, subst, .member = d)!;
+        self.method_packet(n, record, slot, d, sig, receiver, contract, arguments)
+    }
+
+    fn method_packet(
+        *self,
+        n: HirNode,
+        record: BodyWitnessRecord,
+        slot: WitnessIdx,
+        d: DeclId,
+        sig: TermId,
+        receiver: ?ExprId,
+        contract: ?DeclId,
+        arguments: Slice<TypeRef>,
+    ) -> !ElabErr Invocation {
+        let interface = record.trait_decl;
+        let t = record.subject;
         var words = Vec<BodyOperand>.new();
         words.push(.decl(interface));
         words.push(.word(arguments.len().as(u32)));
@@ -483,6 +534,25 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         arguments: Slice<TypeRef>,
     ) -> !ElabErr ?Invocation {
         if qualified is iface? do {
+            if self.phase() == .comptime_phase and not t.has_runtime_env() and (self.frame_dependent(t.core, 0u32)!) {
+                let member = self.method_id(iface, name).ok_or(ElabErr.UnknownName)!;
+                let file = self.input.*.for_decl(member).ok_or(ElabErr.UnknownName)!;
+                let declared = file.owner(member).ok_or(ElabErr.InvalidDeclaration)!;
+                return error ElabErr.InvalidCall while not declared.modifiers.is_comptime;
+                let sig = self.member_signature(self.signature(member)!, iface, t, arguments, .member = member)!;
+                let pending = BodyWitnessRecord {
+                    kind: .dependent_member(member),
+                    trait_decl: iface,
+                    phase: .comptime_phase,
+                    subject: t,
+                    impl_subst: luna_base.ExtraSlice.EMPTY,
+                    env_deliveries: luna_base.ExtraSlice.EMPTY,
+                }
+                let slot = self.unit.*.body.push_witness(pending)! {
+                    _ => return error ElabErr.InvalidCall,
+                }
+                return self.method_packet(n, pending, slot, member, sig, receiver, member, arguments)!;
+            }
             return error ElabErr.UnknownName while self.method_id(iface, name).is_none();
             return null while self.trial_method(t, iface, arguments, false)!.is_none();
             return self.commit_method(n, t, name, receiver, iface, arguments)!;

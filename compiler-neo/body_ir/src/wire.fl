@@ -146,6 +146,10 @@ fn emit_kind(out: *W, kind: WitnessKind) -> !W.as(BodyWordSink).Err void where W
             out.put(3u32)!;
             out.put(i)!;
         },
+        .dependent_member(d) => {
+            out.put(5u32)!;
+            out.put_decl(d)!;
+        },
         .builtin_canonical(i) => {
             out.put(4u32)!;
             out.put(i.as(u32))!;

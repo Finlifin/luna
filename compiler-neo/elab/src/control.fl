@@ -112,6 +112,52 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
     }
 
     fn block(*self, n: HirNode, tag: HirExprTag, want: ?TypeRef) -> !ElabErr ExprId {
+        let evidence = self.unit.*.ptc.checkpoint();
+        let result = self.block_body(n, tag, want);
+        self.unit.*.ptc.rollback(evidence);
+        result
+    }
+
+    -- A Type-valued constant keeps its physical slot for evaluation.
+    -- An equation with its pure initializer is valid only in this block.
+    fn local_equation(*self, id: HirNodeId, e: ExprId) {
+        return while self.phase() != .comptime_phase or self.kind(id) != .const_stmt;
+        let u = self.unit.*;
+        let body = u.body.body;
+        let view = luna_body_ir.BodyExprView<.body = body> { id: e }
+        let .local_write(.bind { local, value }) = view else { return; }
+        let slot = body.locals_slice()[local.index()].*;
+        return while slot.is_mutable or slot.ty != ty(TermId.TY_TYPE);
+        let call = luna_body_ir.BodyExprView<.body = body> { id: value }
+        let .call(.simple { callee, arguments: _ }) = call else { return; }
+        let fn_ref = luna_body_ir.BodyExprView<.body = body> { id: callee }
+        let .constant(.function(d)) = fn_ref else { return; }
+        let file? = self.input.*.for_decl(d) else { return; }
+        let source? = file.owner(d) else { return; }
+        return while not source.modifiers.is_pure or not source.modifiers.is_comptime;
+        let node = self.node(id);
+        let init = self.child(node, node.children.len_usize() - 1usize).unwrap();
+        return while u.slots.get(u.slots.len() - 1usize) != local;
+
+        -- The new name cannot shadow another binding in its initializer.
+        let _ = u.slots.pop();
+        let recipe = self.type_at(init);
+        u.slots.push(local);
+        let actual = recipe! {
+            _ => return,
+        }
+        return while fc.pool.tag_of(actual) != RawTermTag.COMPTIME_CALL
+            or fc.pool.extra_word(actual, 0usize) != d.raw_u32()
+            or fc.pool.extra_word(actual, 1usize) != TermId.TY_TYPE.raw_u32();
+        var binder = sigs.Binder.open(fc, self.input.*, self.source_owner()).unwrap();
+        binder.evidence = u;
+        let bound = binder.ref.local_term(slot.name)! {
+            _ => return,
+        }
+        u.ptc.assume(.ty_eq(bound, actual));
+    }
+
+    fn block_body(*self, n: HirNode, tag: HirExprTag, want: ?TypeRef) -> !ElabErr ExprId {
         let mark = self.unit.*.slots.len();
         let overlay = self.unit.*.overlay.checkpoint();
         var statements = Vec<ExprId>.new();
@@ -128,6 +174,7 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                 out = self.value_type(e);
             } else {
                 statements.push(e);
+                self.local_equation(id, e);
                 if self.value_type(e).core == TermId.TY_NORETURN {
                     out = ty(TermId.TY_NORETURN);
                 }

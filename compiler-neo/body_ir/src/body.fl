@@ -127,6 +127,10 @@ pub enum WitnessKind {
     mounted_named_impl(DeclId),
     caller_assumption(u32),
     builtin_canonical(u16),
+
+    -- A checked trait contract whose receiver depends on this invocation's
+    -- comptime locals. It cannot be consumed by a runtime backend.
+    dependent_member(DeclId),
 }
 
 derive Clone, Copy, Eq, Debug for WitnessKind;

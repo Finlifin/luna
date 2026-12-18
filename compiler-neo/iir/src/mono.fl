@@ -127,7 +127,7 @@ fn physical(fc: *Fcu<>, body: *BodyIr<>, shape: *Shape, args: Slice<TypeRef>, ru
         dispatch.write_u32(w.trait_decl.raw_u32());
         dispatch.write_str(w.kind'tag_name);
         w.kind match {
-            .frozen_impl(d) or .mounted_named_impl(d) => dispatch.write_u32(d.raw_u32()),
+            .frozen_impl(d) or .mounted_named_impl(d) or .dependent_member(d) => dispatch.write_u32(d.raw_u32()),
             .caller_assumption(slot) or .local_impl(slot) => dispatch.write_u32(slot),
             .builtin_canonical(k) => dispatch.write_u32(k.as(u32)),
         }

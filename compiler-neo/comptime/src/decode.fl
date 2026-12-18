@@ -85,14 +85,30 @@ impl:operands Walk<A, a> where A :- Allocator, quote a: lift *A {
                 if op == 155u8 {
                     let slot? = WitnessIdx.new(x) else { return error ComptimeErr.InvalidBody; }
                     let record? = self.body.*.witness_of(slot) else { return error ComptimeErr.InvalidBody; }
-                    record.kind match {
-                        .frozen_impl(_) or .mounted_named_impl(_) or .local_impl(_) => {},
-                        _ => return error ComptimeErr.PhaseMismatch,
-                    }
                     return error ComptimeErr.InvalidBody while size == 0usize;
                     let child? = ExprId.new(self.extra(start)!) else { return error ComptimeErr.InvalidBody; }
                     return error ComptimeErr.InvalidBody while self.body.*.op_of(child) != RawOp.TRAIT_METHOD;
-                    i.x = lower.lower(self.body.*, child)!.instruction.x;
+                    let method = lower.lower(self.body.*, child)!;
+                    record.kind match {
+                        .frozen_impl(_) or .mounted_named_impl(_) or .local_impl(_) => i.x = method.instruction.x,
+                        .dependent_member(member) => {
+                            return error ComptimeErr.PhaseMismatch while record.phase != .comptime_phase or record.subject.has_runtime_env();
+                            return error ComptimeErr.InvalidBody while child.raw_u32() >= inst.dst
+                                or method.instruction.x != member.raw_u32()
+                                or method.instruction.y != record.trait_decl.raw_u32()
+                                or method.other != record.subject.core.raw_u32();
+
+                            -- A callable projection is resolved before evaluating arguments.
+                            -- The ordinary call machinery still owns receiver loans.
+                            var callee = method.instruction;
+                            callee.op = RawOp.ASSOCIATED_VALUE.raw;
+                            self.operands(callee, method.inputs, method.other)#!;
+                            i.op = if indexed { RawOp.CALL.raw } else { RawOp.CALL_SIMPLE.raw }
+                            i.x = child.raw_u32();
+                            i.y = 0u32;
+                        },
+                        _ => return error ComptimeErr.PhaseMismatch,
+                    }
                     size -= 1usize;
                     start += 1usize;
                 } else if op != 48u8 {

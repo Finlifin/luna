@@ -155,7 +155,7 @@ fn lower(b: *BodyIr<.A = A, .allocator = a>, id: ExprId) -> !ComptimeErr Step wh
                 },
                 .method { member, iface, subject, interface_arguments, method_arguments: _ } => {
                     i.x = member.raw_u32();
-                    if op == RawOp.ASSOCIATED_VALUE {
+                    if op == RawOp.ASSOCIATED_VALUE or op == RawOp.TRAIT_METHOD {
                         return error ComptimeErr.PhaseMismatch while subject.has_runtime_env();
                         i.y = iface.raw_u32();
                         args = interface_arguments;
