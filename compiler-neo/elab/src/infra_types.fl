@@ -493,3 +493,13 @@ test open_clause_values_keep_their_declared_domain {
     let _ = expr_tests.program(inherited, code.ref).unwrap();
     std.panic.assert(expr_tests.program(invalid, code.ref) matches error ElabErr.TypeMismatch);
 }
+
+test qualified_type_values_before_signature_publication {
+    var code = 0u16;
+    let nominal = "pure comptime fn Select() -> Type { api.Entry } pub mod api { pub struct Entry {} }";
+    let alias = "pure comptime fn Select() -> Type { api.Item } pub mod api { pub typealias Item = u16; }";
+    let record = expr_tests.generate(nominal, TermId.TY_TYPE, code.ref).unwrap();
+    let scalar = expr_tests.generate(alias, TermId.TY_TYPE, code.ref).unwrap();
+    std.panic.assert(expr_tests.contains(record.ref, luna_body_ir.RawOp.TYPE_VALUE));
+    std.panic.assert(expr_tests.contains(scalar.ref, luna_body_ir.RawOp.TYPE_VALUE));
+}
