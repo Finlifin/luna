@@ -350,7 +350,7 @@ test error_rows_dispatch_and_preserve_label_identity {
     let t = ty(TermId.TY_U32);
     let err = ty(pool.error_result(t.core, tags.as_slice()));
     let budget = VmBudget.default_budget();
-    for mode in 0usize..4usize {
+    for mode in 0usize..5usize {
         var b = builder();
         let val = b.push_expr(RawOp.LIT_U64, 13u64, t);
         let raised = b.push_expr(RawOp.VARIANT_UNIT, pack2(17u32, 2u32), ty(label));
@@ -358,10 +358,12 @@ test error_rows_dispatch_and_preserve_label_identity {
         let result = b.push_expr(RawOp.ERROR_CONVERT, packet, err);
         let remedy = b.push_expr(RawOp.LIT_U64, 37u64, t);
         let wild = b.push_pattern(luna_body_ir.RawPatOp.WILD, 0u64);
-        let arms = [luna_body_ir.MatchArm { pattern: wild, body: remedy }];
+        let negative = b.push_expr(RawOp.LIT_BOOL, 0u64, ty(TermId.TY_BOOL));
+        let guard: ?ExprId = if mode == 4usize { negative } else { null }
+        let arms = [luna_body_ir.MatchArm { pattern: wild, body: remedy, guard: guard }];
         let plan = b.compile_match(ty(label), arms.as_slice()).unwrap();
-        let mut_result = if mode == 2usize { BodyOperand.pat(wild) } else { BodyOperand.absent }
-        let suffix = if mode == 2usize { BodyOperand.expr(val) } else { BodyOperand.absent }
+        let mut_result = if mode == 2usize or mode == 4usize { BodyOperand.pat(wild) } else { BodyOperand.absent }
+        let suffix = if mode == 2usize or mode == 4usize { BodyOperand.expr(val) } else { BodyOperand.absent }
         let words = [BodyOperand.absent, .absent, mut_result, suffix, .word(1u32), .term(label), .plan(plan)];
         let root = if mode == 3usize {
             b.push_expr(RawOp.ERROR_PROPAGATE, result.raw_u32().as(u64), t)
@@ -375,7 +377,7 @@ test error_rows_dispatch_and_preserve_label_identity {
             std.panic.assert_eq(pool.tag_of(value), luna_pool.RawTermTag.VAL_ERR_LABEL);
             std.panic.assert_eq(pool.extra_word(value, 1usize).unwrap(), label.raw_u32());
         } else {
-            std.panic.assert_eq(pool.data_of(value), if mode == 1usize { 37u32 } else { 13u32 });
+            std.panic.assert_eq(pool.data_of(value), if mode == 0usize or mode == 4usize { 13u32 } else { 37u32 });
         }
     }
 }
@@ -674,5 +676,35 @@ test projected_receivers_commit_nested_field_changes_before_the_next_call {
         std.panic.assert_eq(pool.data_of(v), 42u32);
         budget.max_ref_path_depth = 1u32;
         std.panic.assert(invoke_projection(pool.ref, body.ref, method.ref, j != 0usize, budget) matches error ComptimeErr.RefPathDepthExceeded);
+    }
+}
+
+test both_tiers_compare_payloads_and_freeze_typed_nulls {
+    var pool = SemanticPool<>.new();
+    let budget = VmBudget.default_budget();
+    let ops = [RawOp.LIT_STR, RawOp.LIT_SYM, RawOp.LIT_F64];
+    let types = [TermId.TY_STR, TermId.TY_SYMBOL, TermId.TY_F64];
+    let optional = pool.alloc_term(luna_pool.RawTermTag.OPTIONAL, TermId.TY_U32.raw_u32());
+    for j in 0usize..ops.len() {
+        var b = builder();
+        let t = ty(types[j].*);
+        let x = b.push_expr(ops[j].*, 7u64, t);
+        let y = b.push_expr(ops[j].*, 7u64, t);
+        let z = b.push_expr(ops[j].*, 8u64, t);
+        let equal = if j == 2usize { RawOp.BIT_EQ } else { RawOp.SCALAR_EQ }
+        let same = b.binary(equal, x, y, ty(TermId.TY_BOOL)).unwrap();
+        let different = b.binary(equal, x, z, ty(TermId.TY_BOOL)).unwrap();
+        let absent = b.push_expr(RawOp.OPTIONAL_ABSENT, 0u64, ty(optional));
+        let items = [BodyOperand.expr(same), .expr(different), .expr(absent)];
+        let root = b.packet_expr(RawOp.TUPLE, .word(3u32), items.as_slice(), ty(TermId.TY_ANY)).unwrap();
+        let body = b.finish(root).unwrap();
+        for tier in 0usize..2usize {
+            let result = eval(pool.ref, body.ref, tier == 1usize, budget).unwrap();
+            std.panic.assert_eq(pool.extra_word(result, 3usize).unwrap(), TermId.VAL_TRUE.raw_u32());
+            std.panic.assert_eq(pool.extra_word(result, 4usize).unwrap(), TermId.VAL_FALSE.raw_u32());
+            let child = TermId.from_raw(pool.extra_word(result, 5usize).unwrap()).unwrap();
+            std.panic.assert_eq(pool.tag_of(child), luna_pool.RawTermTag.VAL_OPT_NONE);
+            std.panic.assert_eq(pool.data_of(child), optional.raw_u32());
+        }
     }
 }

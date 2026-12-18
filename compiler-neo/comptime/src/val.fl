@@ -63,6 +63,15 @@ impl ComptimeVal {
         self.bits'bitvec[3..7].as(u4)
     }
 
+    -- Keep the source optional type across aggregate copies and writes.
+    -- The zero payload remains available for an untyped top-level null.
+    pub pure fn null_of(ty: TermId) -> Self = Self.imm(Self.IMM_NULL, ty.raw_u32().as(u64) + 1u64);
+
+    pub pure fn null_type(self) -> ?TermId {
+        return null while self.imm_subtag() != Self.IMM_NULL or self.payload() == 0u64;
+        TermId.from_raw((self.payload() - 1u64).as(u32))
+    }
+
     pub pure fn from_bool(b: bool) -> Self {
         if b { Self.TRUE } else { Self.FALSE }
     }

@@ -101,7 +101,7 @@ impl:boundary ComptimeArena<.A = A, .allocator = alloc> where A :- Allocator, qu
                 }
                 v
             },
-            62u8 => ComptimeVal.NULL_VAL,
+            62u8 => ComptimeVal.null_of(TermId.from_raw(d).ok_or(ComptimeErr.InvalidValue)!),
             _ => ComptimeVal.from_term_id(term),
         }
     }

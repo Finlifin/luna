@@ -212,7 +212,9 @@ impl Walk<A, a> where A :- Allocator, quote a: lift *A {
             161u8 or 162u8 => self.error_control(i)#!,
             153u8 or 154u8 => self.quoted(i, projection.inputs)#!,
             56u8 => self.closure(i, projection.inputs, projection.captures)#!,
-            33u8 => self.dispatch(i)#!,
+            33u8 => {
+                let _ = self.dispatch(i)#!;
+            },
             26u8 or 27u8 or 32u8 or 34u8..=37u8 or 89u8 or 90u8 => self.control_op(i, projection.inputs, projection.other)#!,
             _ => self.operands(i, projection.inputs, projection.other)#!,
         }

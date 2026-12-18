@@ -53,6 +53,10 @@ impl Boundary<A, alloc> where A :- Allocator, quote alloc: lift *A {
             or v.as_slot_ref().is_some()
             or v.as_code().is_some()
             or v.as_abstract_param().is_some();
+        if v.null_type() is ty? do {
+            self.term(ty, 0usize)!;
+            return error ComptimeErr.InvalidValue while self.pool.*.tag_of(ty) != RawTermTag.OPTIONAL;
+        }
         return while not v.is_arena_handle() or self.valid.contains(v);
         let r = self.arena.*.row(v)!;
         return error ComptimeErr.EscapingReference while r.kind == ArenaObjKind.CLOSURE
@@ -83,7 +87,11 @@ impl Boundary<A, alloc> where A :- Allocator, quote alloc: lift *A {
             return if b { TermId.VAL_TRUE } else { TermId.VAL_FALSE }
         }
         return TermId.VAL_UNIT while value == ComptimeVal.UNIT;
-        return self.pool.*.alloc_term(RawTermTag.VAL_OPT_NONE, ty.raw_u32()) while value == ComptimeVal.NULL_VAL;
+        if value.imm_subtag() == ComptimeVal.IMM_NULL {
+            let domain = value.null_type().unwrap_or(ty);
+            return error ComptimeErr.InvalidValue while self.pool.*.tag_of(domain) != RawTermTag.OPTIONAL;
+            return self.pool.*.alloc_term(RawTermTag.VAL_OPT_NONE, domain.raw_u32());
+        }
         if value.as_char() is ch? do {
             return self.pool.*.alloc_term(RawTermTag.VAL_CHAR, ch);
         }
@@ -156,7 +164,8 @@ impl Boundary<A, alloc> where A :- Allocator, quote alloc: lift *A {
                 words.push(self.arena.*.data.get(obj.words + i).unwrap());
             }
             let child = self.arena.*.fields.get(obj.fields + i).unwrap();
-            let frozen = self.freeze(child, mut_ty, depth + 1usize)!;
+            let field_ty = child.null_type().unwrap_or(TermId.TY_ANY);
+            let frozen = self.freeze(child, field_ty, depth + 1usize)!;
             words.push(frozen.raw_u32());
         }
         let result = self.pool.*.intern(tag, 0u32, words.as_slice());

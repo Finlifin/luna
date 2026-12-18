@@ -56,7 +56,7 @@ impl:errors Walk<A, a> where A :- Allocator, quote a: lift *A {
             let fallback = self.extra(start + 3usize)! != u32.MAX;
             let n = self.extra(start + 4usize)!.as(usize);
             var finished = false;
-            var accepts = Vec<u32>.new();
+
             for j in 0usize..n {
                 let p = start + 5usize + j * 2usize;
                 let tag = self.extra(p)!;
@@ -69,21 +69,22 @@ impl:errors Walk<A, a> where A :- Allocator, quote a: lift *A {
                 } else {
                     skip = self.jump(FALSE_JUMP, i.dst, 0u32)!;
                 }
-                self.dispatch(Inst { op: 162u8, dst: i.dst, x: i.x, y: self.extra(p + 1usize)!, ty: i.ty }, .fallback = fallback)#!;
+                finished =
+                    self
+                        .dispatch(
+                            Inst { op: 162u8, dst: i.dst, x: i.x, y: self.extra(p + 1usize)!, ty: i.ty },
+                            .fallback = fallback,
+                            .accepted = exits.ref,
+                        )#!;
                 if self.vm.is_some() {
-                    finished = true;
                     break;
                 }
-                accepts.push(self.jump(JUMP, 0u32, 0u32)!);
                 self.patch(skip)!;
             }
             if not fallback and not finished {
                 self.finish(i.x)!;
             }
-            for j in 0usize..accepts.len() {
-                self.patch(accepts.get(j).unwrap())!;
-            }
-            if fallback {
+            if fallback and not finished {
                 self.catch_body(i, start + 2usize, true)#!;
             }
         }

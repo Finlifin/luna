@@ -15,12 +15,17 @@ use tier0.Walk;
 use val.ComptimeVal;
 
 impl:decisions Walk<A, a> where A :- Allocator, quote a: lift *A {
-    fn dispatch(*self, i: Inst, .fallback: bool = false) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr void {
+    fn dispatch(
+        *self,
+        i: Inst,
+        .fallback: bool = false,
+        .accepted: ?*Vec<u32> = null,
+    ) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr bool {
         let payload = i.op == 162u8;
         if not payload {
             self.visit(i.x)#!;
         }
-        return while self.flow.* != 0u8;
+        return false while self.flow.* != 0u8;
         let b = self.body.*;
         let id? = MatchPlanIdx.new(i.y) else { return error ComptimeErr.InvalidBody; }
         let plan? = b.plan_of(id) else { return error ComptimeErr.InvalidBody; }
@@ -52,11 +57,11 @@ impl:decisions Walk<A, a> where A :- Allocator, quote a: lift *A {
                 .fail => {
                     if payload {
                         if fallback {
-                            return while direct;
+                            return false while direct;
                             exits.push(self.jump(JUMP, 0u32, 0u32)!);
                         } else {
                             self.finish(i.x)!;
-                            return while direct;
+                            return false while direct;
                         }
                     } else {
                         return error ComptimeErr.NonExhaustiveMatch while direct;
@@ -67,13 +72,17 @@ impl:decisions Walk<A, a> where A :- Allocator, quote a: lift *A {
                     let reg = b.arms_slice()[raw.as(usize)].body.*.raw_u32();
                     self.visit(reg)#!;
                     self.copy(i.dst, reg)!;
-                    return while direct;
+                    return true while direct;
                     let pos = self.jump(JUMP, 0u32, 0u32)!;
-                    exits.push(pos);
+                    if accepted is outer? do {
+                        outer.push(pos);
+                    } else {
+                        exits.push(pos);
+                    }
                 },
                 .guard => {
                     self.visit(raw)#!;
-                    return while self.flow.* != 0u8;
+                    return false while self.flow.* != 0u8;
                     let yes = node.yes.unwrap().index();
                     if self.vm.* is vm? do {
                         if (vm.truth(self.frame.*, raw)!) {
@@ -159,6 +168,7 @@ impl:decisions Walk<A, a> where A :- Allocator, quote a: lift *A {
         for j in 0usize..exits.len() {
             self.patch(exits.get(j).unwrap())!;
         }
+        false
     }
 }
 
@@ -201,7 +211,7 @@ impl:tests Vm {
                 .from_bool(self.pool.*.extra_word(term, 0usize) == raw) while tag == RawTermTag.NOMINAL or tag == RawTermTag.NORMAL_FORM_TYPE;
             return ComptimeVal.FALSE;
         }
-        return ComptimeVal.from_bool(i.y == 0u32) while value == ComptimeVal.NULL_VAL;
+        return ComptimeVal.from_bool(i.y == 0u32) while value.imm_subtag() == ComptimeVal.IMM_NULL;
         let obj = self.object(value)!;
         let row = self.arena.row(obj)!;
         if row.kind == ArenaObjKind.OPTIONAL {

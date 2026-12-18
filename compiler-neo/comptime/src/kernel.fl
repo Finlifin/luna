@@ -241,7 +241,7 @@ impl Vm {
             },
             13u8 => self.slots.read(f.base + x.as(usize)),
             14u8 or 57u8 or 58u8 or 60u8 or 61u8 => self.arena.allocate(ArenaObjKind.FUNCTION, i.ty, x, 0usize, 0usize),
-            19u8 => ComptimeVal.NULL_VAL,
+            19u8 => ComptimeVal.null_of(i.ty),
             28u8 or 30u8 => {
                 let val = self.get(f, y)!;
                 self.slots.assign(f.base + x.as(usize), val)!;

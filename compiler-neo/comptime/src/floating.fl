@@ -64,6 +64,10 @@ impl:floating Vm {
 
     fn floating(*self, k: u8, op: u8, a: ComptimeVal, b: ComptimeVal) -> !ComptimeErr ComptimeVal {
         return error ComptimeErr.InvalidValue while kind(b) != k;
+        if op == 87u8 {
+            return ComptimeVal.from_bool(self.float_bits(a)! == self.float_bits(b)!) while k == 9u8;
+            return ComptimeVal.from_bool(a.raw32() == b.raw32());
+        }
         if op >= 81u8 {
             let x = self.promoted(k, a)!;
             let y = self.promoted(k, b)!;
@@ -74,7 +78,6 @@ impl:floating Vm {
                         84u8 => x < y,
                         85u8 => x > y,
                         86u8 => x >= y,
-                        87u8 => a == b,
                         _ => x == y,
                     },
                 );
