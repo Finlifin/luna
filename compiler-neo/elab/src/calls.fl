@@ -413,20 +413,7 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         self.unit.*.scheduler.rollback(region);
 
         if target_decl is d? do {
-            if clauses.input.owner(d) is owner? do {
-                if requirements.constrained(clauses.input, owner.node) {
-                    var binder = sigs.Binder.open(fc, clauses.input, d)!;
-                    binder.evidence = self.unit.*;
-                    var inputs = Vec<TypeRef>.new();
-                    for i in 0usize..metas.len() {
-                        let t = self.unit.*.inf.freeze_to_type_ref(fc.pool, metas[i].*, self.unit.*.body.body.locals_slice().len().as(u32))! {
-                            _ => return error ElabErr.UnresolvedMandatoryObligation,
-                        }
-                        inputs.push(t);
-                    }
-                    requirements.check(self.pt.*, self.unit.*, binder.ref, owner.node, inputs.as_slice())!;
-                }
-            }
+            requirements.call(self.pt.*, self.unit.*, clauses.input, d, invoke, metas, args.as_slice())!;
         }
 
         -- Let ordinary arguments solve the collector and implicit target types first.

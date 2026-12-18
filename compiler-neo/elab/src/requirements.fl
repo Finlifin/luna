@@ -184,3 +184,30 @@ fn dynamic(pt: *PerThread<fc>, unit: *UnitElab<>, file: UnitInput, id: DeclId, t
     }
     check(pt, unit, b.ref, owner, args.as_slice())
 }
+
+fn call(
+    pt: *PerThread<fc>,
+    u: *UnitElab<>,
+    input: UnitInput,
+    d: DeclId,
+    invoke: expr_methods.Invocation,
+    metas: Slice<luna_pool.InferTermId>,
+    args: Slice<calls.Argument>,
+) -> !ElabErr void
+where
+    quote fc: *Fcu,
+    outcomes modify(pt, u, fc) and read(metas, args, .heap, .external) and write(.heap, .external) and kill(.heap, .external) and system(),
+{
+    let owner? = input.owner(d) else { return; }
+    return while not constrained(input, owner.node);
+    var binder = Binder.open(fc, input, d)!;
+    binder.evidence = u;
+    var inputs = Vec<TypeRef>.new();
+    for i in 0usize..metas.len() {
+        let t = u.inf.freeze_to_type_ref(fc.pool, metas[i].*, u.body.body.locals_slice().len().as(u32))! {
+            _ => return error ElabErr.UnresolvedMandatoryObligation,
+        }
+        inputs.push(t);
+    }
+    check(pt, u, binder.ref, owner.node, inputs.as_slice())
+}
