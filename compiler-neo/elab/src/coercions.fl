@@ -74,6 +74,12 @@ impl:coercions Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         let target = self.value_operand(expected).ok_or(ElabErr.InvalidType)!;
         let actual = self.value_operand(self.value_type(e)).ok_or(ElabErr.InvalidType)!;
         return e while actual == target or actual.core == TermId.TY_NORETURN;
+
+        -- Equality of the complete carriers takes precedence over
+        -- wrapping a payload. The proof never erases a runtime origin.
+        if target.env == actual.env and self.unit.*.ptc.prove(.ty_eq(actual.core, target.core), .pool = fc.pool) matches .proved(_) {
+            return e;
+        }
         if fc.pool.tag_of(actual.core) == RawTermTag.POINTER and self.phase() == .runtime_phase {
             if self.read_target(n, e, actual, target)! is value? do {
                 return value;
@@ -93,9 +99,6 @@ impl:coercions Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
             }
             return self.emit(n, RawOp.ERROR_CONVERT, pack_sub(0u8, inner.raw_u32()), target);
         }
-        if target.env == actual.env and self.unit.*.ptc.prove(.ty_eq(actual.core, target.core), .pool = fc.pool) matches .proved(_) {
-            return e;
-        }
         error ElabErr.TypeMismatch
     }
 
@@ -114,4 +117,14 @@ test return_origin_qualification_checks_the_underlying_value {
     let _ = expr_tests.program("pub fn borrow(p:*u32, q:*u32, b:bool) -> &p &q *u32 { if b { p } else { q } }", code.ref).unwrap();
     let wrong = expr_tests.program("pub fn wrong(p:*u32) -> &p *u64 { p }", code.ref);
     std.panic.assert(wrong matches error ElabErr.TypeMismatch);
+}
+
+test proven_carrier_equality_precedes_optional_and_error_injection {
+    var code = 0u16;
+    let optional = expr_tests.program("fn cast(x:T) -> ?U where T, U, requires T == ?U { x }", code.ref).unwrap();
+    std.panic.assert(not expr_tests.contains(optional.ref, RawOp.OPTIONAL_PRESENT));
+    let fallible = expr_tests.program("fn cast(x:T) -> !E U where T,E,U, requires T == !E U { x }", code.ref).unwrap();
+    std.panic.assert(not expr_tests.contains(fallible.ref, RawOp.ERROR_CONVERT));
+    let unrelated = expr_tests.program("fn cast(x:T) -> ?U where T,U { x }", code.ref);
+    std.panic.assert(unrelated matches error ElabErr.TypeMismatch);
 }
