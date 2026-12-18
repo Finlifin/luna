@@ -125,6 +125,38 @@ test type_member_calls_use_the_vm_and_the_selected_target {
     }
 }
 
+test exact_integer_conversions_check_the_declared_domain_and_target_width {
+    var target = TargetSpec.host_x86_64_linux();
+    target.pointer_bits = 32u8;
+    var fc = Fcu<>.new(target);
+    let file =
+        frontend(
+            "const narrow: comptime fn(Integer) -> i8 = .comptime_integer_convert'builtin; "
+            "const offset: comptime fn(Integer) -> usize = .comptime_integer_convert'builtin; "
+            "const bad: comptime fn(bool) -> usize = .comptime_integer_convert'builtin; "
+            "const good:i8 = narrow(127); const fits:usize = offset(42); const overflow:i8 = narrow(128); "
+            "const large:usize = offset(4294967296); const wrong:usize = bad(true);",
+            fc.ref.strings,
+        );
+    var input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
+    input.builtin_root = file.module;
+    var pt = PerThread<fc.ref>.new(0u8);
+    register(input, pt.ref);
+    let names = ["good", "fits", "overflow", "large", "wrong"];
+    for i in 0usize..names.len() {
+        let id = infra_tests.find(fc.ref, input, names[i].*);
+        let result = elaborate_const_val(pt.ref, input, id)# {
+            emit_diag(_) => {},
+        }
+        if i < 2usize {
+            let expected = if i == 0usize { 127u32 } else { 42u32 }
+            std.panic.assert_eq(result.unwrap(), fc.ref.pool.alloc_term(RawTermTag.val_int, expected));
+        } else {
+            std.panic.assert(result matches error _);
+        }
+    }
+}
+
 test checked_conversions_freeze_scalars_and_reject_invalid_ranges {
     var target = TargetSpec.host_x86_64_linux();
     target.pointer_bits = 32u8;

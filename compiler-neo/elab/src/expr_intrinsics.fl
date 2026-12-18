@@ -522,6 +522,27 @@ impl:intrinsic_calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
             return self.text_call(n, d, op);
         }
 
+        -- The signature selects the destination. Use the same checked
+        -- numeric conversion as an explicit cast, with no callable edge
+        -- to the declaration of the compiler operation.
+        if name == "comptime_integer_convert" {
+            let declared = self.signature(d)!;
+            let core = sigs.function_core(fc, declared).ok_or(ElabErr.InvalidDeclaration)!;
+            let target = self.signature_term(core, 0usize)!;
+            return error ElabErr.InvalidDeclaration while fc.pool.tag_of(declared)
+                != RawTermTag.comptime_function
+                or fc.pool.extra_word(core, 1usize) != 1u32
+                or self.signature_term(core, 2usize)! != TermId.ty_integer
+                or not operation_signatures.integer(fc, target);
+            return error ElabErr.InvalidCall while n.children.len_usize() != 2usize;
+            let mark = self.unit.*.body.checkpoint();
+            let src = self.check(self.child(n, 1usize)!, ty(TermId.ty_integer))!;
+            let data = luna_body_ir.pack_sub(6u8, src.raw_u32());
+            let value = self.emit(n, RawOp.unary_conv, data, ty(target))!;
+            return self.fold_call(n, value, mark) while self.phase() == .runtime_phase;
+            return value;
+        }
+
         if IntrinsicOperation.from_names("object", name) is op? do {
             return self.object_call(n, d, op);
         }

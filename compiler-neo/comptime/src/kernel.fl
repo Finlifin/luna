@@ -630,7 +630,11 @@ impl Vm {
             91u8 => {
                 let src = self.get(f, y)!;
                 return self.convert_bits(src, i.ty) while x == 0u32;
-                self.convert_numeric(src, i.ty)
+
+                -- Pointer-sized integers use the compilation target, not
+                -- the host word size. This observation disables replay.
+                let dest = self.layout_integer(i.ty)#!;
+                self.convert_numeric(src, dest)
             },
 
             20u8 => self.error_result(f, i, tail),
