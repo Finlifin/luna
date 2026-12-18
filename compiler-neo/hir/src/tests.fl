@@ -1,5 +1,9 @@
+use graph.HirNodeId;
 use ir.{FileHir, HirExprId, HirExprTag, HirItemId, HirPatId}
 use luna_base.{DeclId, ItemRelSpan, ModuleId, PackageId}
+use luna_lex.TokenId;
+use luna_resolve.ScopeId;
+use luna_syntax.AstId;
 use source_map.FileId;
 use std.prelude.*;
 use views.HirExprView;
@@ -24,4 +28,27 @@ test hir_ids_and_variant_view {
         .path(_) or .local(_) or .call(_) or .binary(_) or .literal(_) or .block(_) or .other(_) => false,
     }
     std.panic.assert(ok);
+}
+
+test frontend_ids_reserve_only_the_last_word {
+    std.panic.assert_eq(Type.size_of(HirNodeId), 4usize);
+    std.panic.assert_eq(Type.size_of(?HirNodeId), 4usize);
+    for raw in [0u32, 1u32, 0x8000_0000u32, 0xFFFF_FFFEu32] {
+        std.panic.assert_eq(TokenId.new(raw).unwrap().raw_u32(), raw);
+        std.panic.assert_eq(AstId.new(raw).unwrap().raw_u32(), raw);
+        std.panic.assert_eq(ScopeId.new(raw).unwrap().raw_u32(), raw);
+        std.panic.assert_eq(HirExprId.new(raw).unwrap().raw_u32(), raw);
+        std.panic.assert_eq(HirPatId.new(raw).unwrap().raw_u32(), raw);
+        std.panic.assert_eq(HirItemId.new(raw).unwrap().raw_u32(), raw);
+        std.panic.assert_eq(HirNodeId.new(raw.as(usize)).unwrap().raw_u32(), raw);
+    }
+
+    std.panic.assert(TokenId.new(u32.MAX).is_none());
+    std.panic.assert(AstId.new(u32.MAX).is_none());
+    std.panic.assert(ScopeId.new(u32.MAX).is_none());
+    std.panic.assert(HirExprId.new(u32.MAX).is_none());
+    std.panic.assert(HirPatId.new(u32.MAX).is_none());
+    std.panic.assert(HirItemId.new(u32.MAX).is_none());
+    std.panic.assert(HirNodeId.new(u32.MAX.as(usize)).is_none());
+    std.panic.assert(HirNodeId.new(usize.MAX).is_none());
 }

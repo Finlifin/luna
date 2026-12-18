@@ -9,27 +9,24 @@ use soa_kit.SoaRecord;
 use std.mem.{AllocErr, Allocator}
 use std.prelude.*;
 
-pub struct HirNodeId {
-    raw: u32,
+^attrs.layout.base_type(u32)
+^attrs.layout.width(32)
+^attrs.layout.discrete_tag
+pub enum HirNodeId {
+    at: (0..0xFFFF_FFFF) as index,
 }
 
 derive Clone, Copy, Eq, Ord, Hash, Debug for HirNodeId;
 
-unsafe impl OptionCase for HirNodeId {
-    pure fn option_case_is_some(*self) -> bool = self.raw.* != u32.MAX;
-
-    unsafe fn option_case_null() -> Self = HirNodeId { raw: u32.MAX }
-}
-
 impl HirNodeId {
     pub pure fn new(index: usize) -> ?Self {
-        return null while index >= u32.MAX.as(usize);
-        Self { raw: index.as(u32) }
+        return null while index > u32.MAX.as(usize);
+        Self.try_from(index.as(u32))
     }
 
-    pub pure fn index(self) -> usize = self.raw.as(usize);
+    pub pure fn index(self) -> usize = self.raw_u32().as(usize);
 
-    pub pure fn raw_u32(self) -> u32 = self.raw;
+    pub pure fn raw_u32(self) -> u32 = self.as(u32);
 }
 
 pub enum HirClauseTag {

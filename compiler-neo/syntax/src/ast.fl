@@ -18,8 +18,11 @@ use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_allo
 use std.prelude.*;
 use std.sync.{Send, Sync}
 
-pub struct AstId {
-    raw: u32,
+^attrs.layout.base_type(u32)
+^attrs.layout.width(32)
+^attrs.layout.discrete_tag
+pub enum AstId {
+    at: (0..0xFFFF_FFFF) as index,
 }
 
 derive Clone, Copy, Eq, Ord, Hash, Debug for AstId;
@@ -28,21 +31,12 @@ impl Send for AstId {}
 
 impl Sync for AstId {}
 
-unsafe impl OptionCase for AstId {
-    pure fn option_case_is_some(*self) -> bool = self.raw.* != u32.MAX;
-
-    unsafe fn option_case_null() -> Self = AstId { raw: u32.MAX }
-}
-
 impl AstId {
-    pub pure fn new(raw: u32) -> ?Self {
-        return null while raw == u32.MAX;
-        Self { raw: raw }
-    }
+    pub pure fn new(raw: u32) -> ?Self = Self.try_from(raw);
 
-    pub pure fn raw_u32(self) -> u32 = self.raw;
+    pub pure fn raw_u32(self) -> u32 = self.as(u32);
 
-    pub pure fn index(self) -> usize = self.raw.as(usize);
+    pub pure fn index(self) -> usize = self.raw_u32().as(usize);
 }
 
 pub struct RawAstTag {
