@@ -286,6 +286,24 @@ impl:types Binder {
         outer.lexical_associate(name)
     }
 
+    -- A method can read a value declared on the enclosing impl. Resolve
+    -- its domain in the defining frame, just as for the value itself.
+    fn clause_domain(*self, name: SymId) -> !ElabErr TermId {
+        let hir = self.input.hir.*;
+        let owner = self.owner.node.*;
+        for i in 0usize..hir.node(owner).unwrap().children.len_usize() {
+            let edge = self.child(owner, i)!;
+            let n = hir.node(edge).unwrap();
+            continue while not (n.element matches .clause(.clause_parameter)) or n.name != name;
+            return error ElabErr.InvalidType while infra_binders.has(n.flags, 1u16);
+            return self.parameter(edge);
+        }
+        let id = self.parent().ok_or(ElabErr.UnknownName)!;
+        var outer = self.nested(id)!;
+        outer.frames = self.outer_frames();
+        outer.clause_domain(name)
+    }
+
     fn binding(*self, name: SymId) -> !ElabErr ?TermId {
         let hir = self.input.hir.*;
         var position = 0u32;
@@ -462,4 +480,16 @@ impl:types Binder {
         }
         if effects { fc.pool.intern(RawTermTag.EFFECT_QUALIFIED, 0u32, words.as_slice()) } else { fc.pool.error_result(inner, fields.as_slice()) }
     }
+}
+
+test open_clause_values_keep_their_declared_domain {
+    var code = 0u16;
+    let direct = "pure comptime fn read() -> usize where n: usize { n }";
+    let inherited = "struct Token where n: usize {} impl Token<n> where n: usize { pure comptime fn size() -> usize { n } } fn run() {}";
+    let invalid = "pure comptime fn wrong() -> bool where n: usize { n }";
+    let body = expr_tests.program(direct, code.ref).unwrap();
+    std.panic.assert(expr_tests.contains(body.ref, luna_body_ir.RawOp.COMPTIME_VALUE));
+    std.panic.assert_eq(body.ty_of(body.root.unwrap()).unwrap().core, TermId.TY_USIZE);
+    let _ = expr_tests.program(inherited, code.ref).unwrap();
+    std.panic.assert(expr_tests.program(invalid, code.ref) matches error ElabErr.TypeMismatch);
 }

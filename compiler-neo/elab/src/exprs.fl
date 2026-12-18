@@ -185,24 +185,18 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 _ => return error ElabErr.UnknownName,
             }
         }
-        if self.kind(id) == .resolved_clause_param and self.input.default_owner.*.is_none() and not self.unit.*.subst.is_empty() {
-            var binder = sigs.Binder.open(fc, self.input.*, self.unit.*.owner.*)!;
-            binder.alias_args = self.unit.*.subst.as_slice();
+        if self.kind(id) == .resolved_clause_param {
+            var binder = sigs.Binder.open(fc, self.input.*, self.source_owner())!;
+            binder.evidence = self.unit.*;
+            if self.input.default_owner.*.is_none() and not self.unit.*.subst.is_empty() {
+                binder.alias_args = self.unit.*.subst.as_slice();
+            }
             let value = binder.ref.resolve(id)!;
             if fc.pool.sort(value) == .ty {
                 return self.emit(n, RawOp.TYPE_VALUE, value.raw_u32().as(u64), ty(TermId.TY_TYPE));
             }
-            let root = binder.owner.node;
-            var domain: ?TermId = null;
-            for i in 0usize..self.node(root).children.len_usize() {
-                let edge = binder.ref.child(root, i)!;
-                let parameter = self.node(edge);
-                continue while not (parameter.element matches .clause(.clause_parameter)) or parameter.name != name;
-                domain = binder.ref.parameter(edge)!;
-                break;
-            }
-            let declared = domain.ok_or(ElabErr.UnknownName)!;
-            return self.emit(n, RawOp.COMPTIME_VALUE, value.raw_u32().as(u64), ty(declared));
+            let domain = binder.ref.clause_domain(name)!;
+            return self.emit(n, RawOp.COMPTIME_VALUE, value.raw_u32().as(u64), ty(domain));
         }
         if sigs.reference(fc, self.input.*, id, name) is d? do {
             if self.input.*.for_decl(d) is source? do {
