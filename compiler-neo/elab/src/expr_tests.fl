@@ -951,3 +951,31 @@ test inline_for_vm_uses_invocation_arguments_and_advances_after_continue {
     std.panic.assert(not contains(body.ref, RawOp.IF));
     std.panic.assert_eq(literals.literal_index(body.ref, luna_body_ir.ExprId.new(0u32).unwrap()).unwrap(), 42u64);
 }
+
+test dual_trait_lookup_counts_the_actual_witness_once {
+    var code = 0u16;
+    let body =
+        program(
+            "struct X {} pub trait Read { fn read(self) -> bool; } pub pure comptime trait ComptimeRead { pure comptime fn read(self) -> u32; } impl Read for X { fn read(self) -> bool { false } } comptime impl ComptimeRead for X { pure comptime fn read(self) -> u32 { 1u32 } } comptime fn run(x:X) -> u32 { x.read() }",
+            code.ref,
+            .builtin_protocols = true,
+        )
+            .unwrap();
+    std.panic.assert_eq(body.witnesses_slice().len(), 1usize);
+    let witness = body.witnesses_slice()[0usize].*;
+    std.panic.assert(witness.phase == .comptime_phase);
+    var observed = false;
+    for i in 0usize..body.ref.expr_count() {
+        let view = luna_body_ir.BodyExprView<.body = body.ref> { id: luna_body_ir.ExprId.new(i.as(u32)).unwrap() }
+        let .call(.method { member: _, iface, subject: _, interface_arguments: _, method_arguments: _ }) = view else { continue; }
+        std.panic.assert_eq(iface, witness.trait_decl);
+        observed = true;
+    }
+    std.panic.assert(observed);
+    let ambiguous =
+        program(
+            "struct X {} trait A { fn read(self) -> u32; } trait B { fn read(self) -> u32; } impl A for X { fn read(self) -> u32 { 0u32 } } impl B for X { fn read(self) -> u32 { 1u32 } } fn run(x:X) -> u32 { x.read() }",
+            code.ref,
+        );
+    std.panic.assert(ambiguous matches error ElabErr.Ambiguous);
+}

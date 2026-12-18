@@ -213,14 +213,26 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
 
     fn trait_member(*self, t: TypeRef, name: SymId) -> !ElabErr ?DeclId {
         var selected: ?DeclId = null;
+        var concrete: ?DeclId = null;
         let boundary = fc.decls.first_local().as(usize);
         for i in 0usize..boundary + fc.decls.len() {
             let iface = DeclId.new(i.as(u32)).unwrap();
             continue while self.method_id(iface, name).is_none() or not self.visible_trait(iface);
-            let result = self.trial_method(t, iface, Slice<TypeRef>.empty(), false)!;
-            continue while result.is_none();
-            return error ElabErr.Ambiguous while selected.is_some();
-            selected = iface;
+            if self.phase() == .runtime_phase {
+                if fc.decls.source(iface) is row? do {
+                    continue while row.owner.modifiers.is_comptime;
+                }
+            }
+            let record? = self.trial_method(t, iface, Slice<TypeRef>.empty(), false)! else { continue; }
+
+            -- The ordinary interface and its registered comptime counterpart
+            -- can resolve to exactly the same trait. Keep the shared query
+            -- for coherence but count the selected declaration only once.
+            return error ElabErr.Ambiguous while concrete.is_some() and concrete != record.trait_decl;
+            if selected.is_none() or iface != record.trait_decl {
+                selected = iface;
+            }
+            concrete = record.trait_decl;
         }
         selected
     }
@@ -229,17 +241,18 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         let index = self.unit.*.body.body.witnesses_slice().len().as(u32);
         let slot = WitnessIdx.new(index).unwrap();
         let record? = self.trial_method(t, iface, arguments, true)! else { return error ElabErr.InvalidCall; }
+        let interface = record.trait_decl;
         let owner = record.kind match {
             .frozen_impl(d) or .mounted_named_impl(d) => d,
             .local_impl(i) => DeclId.new(i).unwrap(),
-            _ => iface,
+            _ => interface,
         }
         let d? = self.method_id(owner, name) else { return error ElabErr.UnknownName; }
         let original = self.signature(d)!;
         let inputs = self.witness_inputs(record)!;
-        let sig = self.member_signature(original, iface, t, inputs.as_slice(), .member = d)!;
+        let sig = self.member_signature(original, interface, t, inputs.as_slice(), .member = d)!;
         var words = Vec<BodyOperand>.new();
-        words.push(.decl(iface));
+        words.push(.decl(interface));
         words.push(.word(arguments.len().as(u32)));
         words.push(.word(0u32));
         words.push(.ty(t));
@@ -247,7 +260,7 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             words.push(.ty(arguments[i].*));
         }
         let method = self.packet(n, RawOp.TRAIT_METHOD, .decl(d), words.as_slice(), ty(sig))!;
-        Invocation { callee: method, receiver: receiver, witness: slot, contract: self.method_id(iface, name), subject: t }
+        Invocation { callee: method, receiver: receiver, witness: slot, contract: self.method_id(interface, name), subject: t }
     }
 
     fn inherent_member(*self, t: TypeRef, name: SymId, constant: bool) -> !ElabErr ?Inherent {
