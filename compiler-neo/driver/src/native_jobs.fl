@@ -9,7 +9,7 @@ use luna_pool.SemanticPool;
 use parallel_kit.{Control, Task, TaskGroup, ThreadPool}
 use requests.DriverErr;
 use std.prelude.*;
-use std.sync.{Mutex, Send}
+use std.sync.{OnceLock, Send}
 
 struct Product {
     bytes: Vec<u8> = Vec<u8>.new(),
@@ -24,7 +24,7 @@ struct Batch {
     config: *CodegenConfig,
     pool: *SemanticPool<>,
     plan: *CguPlan,
-    slots: Vec<Mutex<Product>>,
+    slots: Vec<OnceLock<Product>>,
     dir: str,
 }
 
@@ -36,18 +36,15 @@ struct Compile {
 -- The pool and frozen CGU are borrowed until ThreadPool.run joins.
 impl Send for Compile {}
 
-impl Task for Compile {
-    fn run(self, worker: usize) -> Control {
-        let view = self.batch;
-        let unit = view.plan.*.groups[self.index];
-        let guard = view.slots[view.slots.len() - 1usize - self.index].lock();
-        let product = guard.as_ptr();
+impl Compile {
+    fn generate(*self) -> Product {
+        let view = self.batch.*;
+        let unit = view.plan.*.groups[self.index.*];
         let key = unit.cache_key.*;
         let path = codegen_cache.location(view.dir.*, key, view.config.*.artifact.*);
 
         if codegen_cache.read(path.as_str(), key) is hit? do {
-            product.bytes.* = hit;
-            return Control.proceed;
+            return Product { bytes: hit }
         }
 
         let generated = unit.kind.* match {
@@ -56,18 +53,24 @@ impl Task for Compile {
         }
 
         let bytes = generated! {
-            e => {
-                product.fault.* = e;
-
-                return Control.proceed;
-            },
+            e => return Product { fault: e },
         }
-
-        codegen_cache.publish(path.as_str(), key, bytes.ref)! {
-            _ => product.write_failed.* = true,
+        let failed = codegen_cache.publish(path.as_str(), key, bytes.ref) match {
+            _! => false,
+            error _ => true,
         }
+        Product { bytes: bytes, write_failed: failed }
+    }
+}
 
-        product.bytes.* = bytes;
+impl Task for Compile {
+    fn run(self, worker: usize) -> Control {
+        let result = self.ref.generate();
+        let slots = self.batch.slots;
+        let slot = slots[slots.len() - 1usize - self.index];
+        slot.set(result)! {
+            _ => return Control.cancel,
+        }
         Control.proceed
     }
 }
@@ -84,10 +87,10 @@ fn compile_all(
     let count = plan.groups.len();
     return error DriverErr.InvalidRequest while count == 0usize;
     let workers = jobs.as(usize).max(1usize).min(count);
-    var slots = Vec<Mutex<Product>>.with_capacity(count);
+    var slots = Vec<OnceLock<Product>>.with_capacity(count);
 
     for _ in 0usize..count {
-        slots.push(Mutex<Product>.new(Product {}));
+        slots.push(OnceLock<Product>.new());
     }
 
     var work = Batch { host: host, config: cfg, pool: fc.pool, plan: plan, slots: slots, dir: dir }
@@ -95,7 +98,8 @@ fn compile_all(
     var outputs = Vec<Vec<u8>>.with_capacity(count);
 
     for i in 0usize..count {
-        let product = work.slots.pop().unwrap().into_inner();
+        var slot = work.slots.pop().unwrap();
+        let product = slot.take().ok_or(DriverErr.CompilationFailed)!;
         if product.fault is fault? do {
             let group = plan.groups[i];
 
@@ -125,5 +129,5 @@ fn dispatch(work: *Batch, workers: usize) -> !DriverErr void {
     let stats = threads.run(batch)! {
         _ => return error DriverErr.CompilationFailed,
     }
-    return error DriverErr.CompilationFailed while stats.completed() != count;
+    return error DriverErr.CompilationFailed while stats.cancelled() or stats.completed() != count;
 }
