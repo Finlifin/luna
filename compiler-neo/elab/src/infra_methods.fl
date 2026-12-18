@@ -1,7 +1,8 @@
 {-
     Source trait headers and witness calls share one receiver substitution.
-    Method compatibility is checked before the impl index is published, so
-    own associated projections come from the just-validated member slots.
+    Signature formation can itself require other impls. Collect method
+    identities first, then validate against a complete candidate set before
+    publishing it to body workers.
 -}
 use input.UnitInput;
 use luna_base.{DeclId, StagePhase, emit_diag}
@@ -9,6 +10,7 @@ use luna_fcu.Fcu;
 use luna_fcu.PerThread;
 use luna_pool.{RawTermTag, TermId, TypeRef, data_is_term}
 use sigs.Binder;
+use std.collections.HashMap;
 use std.prelude.*;
 use unit_elab.ElabErr;
 use unit_elab.UnitElab;
@@ -80,6 +82,13 @@ fn signature(b: *Binder) -> !ElabErr TermId {
 }
 
 pub struct SignatureObligation {
+    owner: DeclId,
+    pair: MethodPair,
+}
+
+derive Clone, Copy for SignatureObligation;
+
+struct ProjectionObligation {
     implementation: DeclId,
     expected: TermId,
     given: TermId,
@@ -87,7 +96,7 @@ pub struct SignatureObligation {
     phase: StagePhase,
 }
 
-derive Clone, Copy for SignatureObligation;
+derive Clone, Copy for ProjectionObligation;
 
 struct Interface {
     scope: *Binder,
@@ -231,7 +240,7 @@ fn check(
     args: Slice<TypeRef>,
     slots: Slice<TermId>,
     pair: MethodPair,
-    pending: ?*Vec<SignatureObligation>,
+    pending: ?*Vec<ProjectionObligation>,
 ) -> !ElabErr void
 where
     outcomes
@@ -278,7 +287,7 @@ where
         let queue = pending.ok_or(ElabErr.UnresolvedMandatoryObligation)!;
         queue
             .push(
-                SignatureObligation {
+                ProjectionObligation {
                     implementation: pair.implementation,
                     expected: want,
                     given: actual,
@@ -349,7 +358,7 @@ fn resolve_projection(b: *Binder, facts: *UnitElab<>, term: TermId, phase: Stage
     }
 }
 
-fn discharge(fc: *Fcu<>, file: UnitInput, obligation: SignatureObligation) -> !ElabErr void {
+fn discharge(fc: *Fcu<>, file: UnitInput, obligation: ProjectionObligation) -> !ElabErr void {
     let method = obligation.implementation;
     var scope = Binder.open(fc, file, method)!;
     var unit = UnitElab<>.new(method);
@@ -369,18 +378,44 @@ fn discharge(fc: *Fcu<>, file: UnitInput, obligation: SignatureObligation) -> !E
     error ElabErr.TypeMismatch
 }
 
--- Only projections owned by other traits need the frozen global index.
--- No body or signature consumer may observe failed obligations.
+fn validate_pair(fc: *Fcu<>, file: UnitInput, row: luna_fcu.ImplEntry, pair: MethodPair) -> !ElabErr void {
+    var binding = Binder.open(fc, file, row.impl_decl)!;
+    var args = Vec<TypeRef>.new();
+    var slots = Vec<TermId>.new();
+    for i in row.args.start_usize()..row.args.end_usize() {
+        let term = fc.impl_index.term(i).ok_or(ElabErr.InvalidDeclaration)!;
+        continue while fc.pool.sort(term) == .runtime_val;
+        args.push(TypeRef.pure_core(term));
+    }
+    for i in row.assoc_types.start_usize()..row.assoc_types.end_usize() {
+        slots.push(fc.impl_index.term(i).ok_or(ElabErr.InvalidDeclaration)!);
+    }
+    var projections = Vec<ProjectionObligation>.new();
+    check(binding.ref, row.trait_decl, row.subject, args.as_slice(), slots.as_slice(), pair, projections.ref)!;
+    for i in 0usize..projections.len() {
+        discharge(fc, file, projections.get(i).unwrap())!;
+    }
+}
+
+-- A method can reference a constrained nominal whose evidence is supplied
+-- by a later file. Never ask an incomplete candidate index for that proof.
 pub fn validate_methods(fc: *Fcu<>, inputs: Slice<UnitInput>, pending: Slice<SignatureObligation>) -> #emit_diag !ElabErr void {
     var failed = false;
+    var rows = HashMap<DeclId, usize>.new();
+    for i in 0usize..fc.impl_index.len() {
+        let row = fc.impl_index.entry(i).unwrap();
+        let _ = rows.insert(row.impl_decl, i);
+    }
     for i in 0usize..pending.len() {
         let entry = pending[i].*;
+        let index = rows.get(entry.owner).ok_or(ElabErr.InvalidDeclaration)!;
+        let row = fc.impl_index.entry(index).unwrap();
         var found = false;
         for j in 0usize..inputs.len() {
             let file = inputs[j].*;
-            let method? = file.owner(entry.implementation) else { continue; }
+            let method? = file.owner(entry.pair.implementation) else { continue; }
             found = true;
-            discharge(fc, file, entry)! {
+            validate_pair(fc, file, row, entry.pair)! {
                 _ => {
                     infra_headers.diagnostic(file, method.node, 5201u16, "method signature does not implement the selected interface")#;
                     failed = true;

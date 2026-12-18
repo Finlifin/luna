@@ -406,7 +406,12 @@ fn associated_slots(
         }
     }
     for i in 0usize..methods.len() {
-        infra_methods.check(b, iface, subject, actuals.as_slice(), out.as_slice(), methods.get(i).unwrap(), pending)!;
+        let pair = methods.get(i).unwrap();
+        if pending is queue? do {
+            queue.push(infra_methods.SignatureObligation { owner: b.decl.*, pair: pair });
+        } else {
+            infra_methods.check(b, iface, subject, actuals.as_slice(), out.as_slice(), pair, null)!;
+        }
     }
     filled
 }

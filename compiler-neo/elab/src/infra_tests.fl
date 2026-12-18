@@ -1296,3 +1296,34 @@ test associated_callable_references_keep_identity_and_check_their_full_signature
         }
     }
 }
+
+test method_domains_wait_for_the_full_index_and_reject_missing_evidence {
+    let inputs =
+        [
+            "trait Allowed {} struct Req where T :- Allowed {} trait Api { fn send(self, value:Req<u32>); } impl Api for u8 { fn send(self, value:Req<u32>) {} } impl Allowed for u32 {}",
+            "trait Allowed {} struct Req where T :- Allowed {} trait Api { fn send(self, value:Req<u32>); } impl Api for u8 { fn send(self, value:Req<u32>) {} } impl Allowed for i32 {}",
+        ];
+    for i in 0usize..inputs.len() {
+        var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+        let file = frontend(inputs[i].*, fc.ref.strings);
+        let input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
+        var builder = ImplIndexBuilder.new();
+        var pending = Vec<infra_methods.SignatureObligation>.new();
+        let collected = collect_impls(fc.ref, input, builder.ref, .pending = pending.ref)# {
+            emit_diag(_) => std.panic.panic("premature conformance check"),
+        }
+        collected.unwrap();
+        std.panic.assert_eq(pending.len(), 1usize);
+        fc.ref.impl_index.* = builder.freeze();
+        let files = [input];
+        var diagnostics = 0u32;
+        let done = infra_methods.validate_methods(fc.ref, files.as_slice(), pending.as_slice())# {
+            emit_diag(d) => {
+                std.panic.assert_eq(d.code.number, 5201u16);
+                diagnostics += 1u32;
+            },
+        }
+        std.panic.assert_eq(diagnostics, i.as(u32));
+        std.panic.assert_eq(done matches _!, i == 0usize);
+    }
+}
