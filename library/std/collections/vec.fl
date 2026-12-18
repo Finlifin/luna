@@ -161,7 +161,10 @@ where
         self.raw_addr.*
     }
 
-    pub fn as_ptr(*self) -> &self *T {
+    pub fn as_ptr(*self) -> &self.buffer() *T
+    where
+        outcomes read(self),
+    {
         unsafe { builtin.mem.raw_ptr(T, self.as_addr()) }
     }
 
@@ -184,11 +187,17 @@ where
         self.raw_len.* = new_len;
     }
 
-    pub fn spare_capacity_addr(*self) -> usize {
+    pub fn spare_capacity_addr(*self) -> usize
+    where
+        outcomes read(self),
+    {
         slot_address(T, self.as_addr(), self.raw_len.*)
     }
 
-    pub fn spare_capacity_len(*self) -> usize {
+    pub fn spare_capacity_len(*self) -> usize
+    where
+        outcomes read(self),
+    {
         let len = self.raw_len.*;
         let cap = self.raw_cap.*;
         if cap >= len { cap - len } else { 0usize }
@@ -778,7 +787,16 @@ where
         self.raw_len.* = len +% count;
     }
 
-    pub unsafe fn push_bytes_raw(*self, addr: usize, count: usize) -> !AllocErr void {
+    pub unsafe fn push_bytes_raw(*self, addr: usize, count: usize) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer())
+                and kill(.heap)
+                and system(),
+    {
         self.extend_from_raw(addr, count)
     }
 
