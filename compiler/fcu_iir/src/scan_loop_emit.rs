@@ -2018,7 +2018,7 @@ impl<'a> ScanIirEval<'a> {
         {
             match val {
                 EvalVal::Int { bits, .. } => {
-                    if (*bits & vspec.fixed_mask) != vspec.fixed_value {
+                    if !vspec.matches_bits(*bits) {
                         return PatMatchRes::NoMatch;
                     }
                     for (fi, &sp) in field_pats.iter().enumerate() {
@@ -2039,7 +2039,7 @@ impl<'a> ScanIirEval<'a> {
                 EvalVal::SymByte { offset } if pe.bit_width == 8 => {
                     let mut mset = ByteSet::empty();
                     for b in 0..256u16 {
-                        if ((b as u128) & vspec.fixed_mask) == vspec.fixed_value {
+                        if vspec.matches_bits(b as u128) {
                             mset.insert(b as u8);
                         }
                     }

@@ -222,7 +222,8 @@ pub struct PatternEnumFieldSpec {
     pub ty: semantic_pool::TermId,
 }
 
-/// Bit-mask/value encoding and field bit ranges for one variant of a pattern-encoded enum.
+/// Bit-mask/value or inclusive-interval encoding and field bit ranges for one variant of a
+/// pattern-encoded enum.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PatternEnumVariantSpec {
     /// Total bit width of this variant (`== PatternEnumLayout.bit_width` for fixed-width enums,
@@ -230,7 +231,238 @@ pub struct PatternEnumVariantSpec {
     pub bit_width: u32,
     pub fixed_mask: u128,
     pub fixed_value: u128,
+    /// Optional sorted, disjoint, coalesced inclusive unsigned bit-intervals `(lo, hi)` within
+    /// `0..2^bit_width` defining this variant's accepted bit encodings.
+    ///
+    /// - When empty, this variant is defined by the bitmask `(fixed_mask, fixed_value)`
+    ///   (`BitVec` / explicit constant variants).
+    /// - When non-empty, this variant is defined by the union of `[lo..=hi]` in `ranges`
+    ///   (integer `Range` / `Or` / `Not` pattern variants; `fixed_mask` & `fixed_value` are `0`).
+    pub ranges: Vec<(u128, u128)>,
     pub fields: Vec<PatternEnumFieldSpec>,
+}
+
+/// Normalize a set of inclusive unsigned bit-intervals `(lo, hi)` within `0..=max_val`:
+/// clamp/filter empty intervals, sort ascending, and coalesce overlapping or adjacent ranges.
+pub fn normalize_bit_ranges(mut ranges: Vec<(u128, u128)>, max_val: u128) -> Vec<(u128, u128)> {
+    ranges.retain_mut(|(lo, hi)| {
+        if *lo > max_val || *lo > *hi {
+            return false;
+        }
+        if *hi > max_val {
+            *hi = max_val;
+        }
+        true
+    });
+    ranges.sort_unstable_by_key(|&(lo, hi)| (lo, hi));
+    let mut out: Vec<(u128, u128)> = Vec::with_capacity(ranges.len());
+    for (lo, hi) in ranges {
+        if let Some(last) = out.last_mut()
+            && (last.1 == u128::MAX || lo <= last.1 + 1)
+        {
+            if hi > last.1 {
+                last.1 = hi;
+            }
+        } else {
+            out.push((lo, hi));
+        }
+    }
+    out
+}
+
+/// Compute the complement of normalized inclusive bit-intervals `ranges` inside `0..=max_val`.
+pub fn complement_bit_ranges(ranges: &[(u128, u128)], max_val: u128) -> Vec<(u128, u128)> {
+    let mut out = Vec::new();
+    let mut cur: u128 = 0;
+    let mut done = false;
+    for &(lo, hi) in ranges {
+        if done {
+            break;
+        }
+        if lo > cur {
+            out.push((cur, lo - 1));
+        }
+        if hi >= max_val {
+            done = true;
+        } else {
+            cur = hi + 1;
+        }
+    }
+    if !done && cur <= max_val {
+        out.push((cur, max_val));
+    }
+    out
+}
+
+#[inline]
+fn bit_width_mask(width: u32) -> u128 {
+    if width == 0 {
+        0
+    } else if width >= 128 {
+        u128::MAX
+    } else {
+        (1u128 << width) - 1
+    }
+}
+
+#[inline]
+fn add_u129((hi, lo): (u128, u128), d_hi: u128, d_lo: u128) -> (u128, u128) {
+    let (nlo, ov) = lo.overflowing_add(d_lo);
+    (hi.saturating_add(d_hi).saturating_add(u128::from(ov)), nlo)
+}
+
+/// Return the smallest `width`-bit unsigned integer `x >= lo` satisfying `(x & mask) == (val & mask)`.
+pub fn min_ge_matching_mask(lo: u128, mask: u128, val: u128, width: u32) -> Option<u128> {
+    if width == 0 {
+        return None;
+    }
+    let wmask = bit_width_mask(width);
+    if lo > wmask {
+        return None;
+    }
+    let mask = mask & wmask;
+    let val = val & mask;
+    let diff = (lo & mask) ^ val;
+    if diff == 0 {
+        return Some(lo);
+    }
+    let k = 127 - diff.leading_zeros();
+    let k_bit = 1u128 << k;
+    let pivot = if (val & k_bit) != 0 {
+        k
+    } else {
+        let above_mask = if k + 1 >= 128 {
+            0
+        } else {
+            wmask & !((1u128 << (k + 1)) - 1)
+        };
+        let free_zero_above = above_mask & !mask & !lo;
+        if free_zero_above == 0 {
+            return None;
+        }
+        free_zero_above.trailing_zeros()
+    };
+    let low_mask = if pivot == 0 {
+        0
+    } else {
+        (1u128 << pivot) - 1
+    };
+    let high_mask = wmask & !low_mask & !(1u128 << pivot);
+    Some((lo & high_mask) | (1u128 << pivot) | (val & low_mask))
+}
+
+impl PatternEnumVariantSpec {
+    /// Returns `true` iff raw `bit_width`-bit unsigned word `bits` belongs to this variant.
+    pub fn matches_bits(&self, bits: u128) -> bool {
+        let masked_bits = bits & bit_width_mask(self.bit_width);
+        if self.ranges.is_empty() {
+            (masked_bits & self.fixed_mask) == self.fixed_value
+        } else {
+            self.ranges
+                .iter()
+                .any(|&(lo, hi)| masked_bits >= lo && masked_bits <= hi)
+        }
+    }
+
+    /// Returns `true` iff this variant covers every possible `width`-bit unsigned value.
+    pub fn covers_full_width(&self, width: u32) -> bool {
+        let wmask = bit_width_mask(width);
+        if self.ranges.is_empty() {
+            (self.fixed_mask & wmask) == 0
+        } else {
+            self.ranges.len() == 1 && self.ranges[0] == (0, wmask)
+        }
+    }
+
+    /// Exact 129-bit count `(hi, lo)` of values in the bit-prefix cube
+    /// `(prefix_mask, prefix_val, rem_bits)` covered by this variant.
+    pub fn covered_count_in_cube(
+        &self,
+        width: u32,
+        prefix_mask: u128,
+        prefix_val: u128,
+        rem_bits: u32,
+    ) -> (u128, u128) {
+        let width_mask = bit_width_mask(width);
+        if self.ranges.is_empty() {
+            if ((self.fixed_value ^ prefix_val) & (self.fixed_mask & prefix_mask)) != 0 {
+                return (0, 0);
+            }
+            let free_domain = width_mask & !prefix_mask;
+            let fixed_in_rem = (self.fixed_mask & free_domain).count_ones();
+            if fixed_in_rem > rem_bits {
+                return (0, 0);
+            }
+            let free = rem_bits - fixed_in_rem;
+            if free >= 128 {
+                (1, 0)
+            } else {
+                (0, 1u128 << free)
+            }
+        } else {
+            let low_mask = bit_width_mask(rem_bits);
+            let cube_lo = prefix_val & width_mask;
+            let cube_hi = cube_lo | low_mask;
+            let mut acc = (0u128, 0u128);
+            for &(rlo, rhi) in &self.ranges {
+                let ilo = rlo.max(cube_lo);
+                let ihi = rhi.min(cube_hi);
+                if ilo <= ihi {
+                    let span = ihi - ilo;
+                    let (d_hi, d_lo) = if span == u128::MAX {
+                        (1, 0)
+                    } else {
+                        (0, span + 1)
+                    };
+                    acc = add_u129(acc, d_hi, d_lo);
+                }
+            }
+            acc
+        }
+    }
+
+    /// Exact overlap check between two variants of a pattern-encoded enum.
+    pub fn overlaps_with(&self, other: &Self, enum_width: u32, is_dst: bool) -> bool {
+        match (self.ranges.is_empty(), other.ranges.is_empty()) {
+            (true, true) => {
+                let (w1, m1, v1) = (self.bit_width, self.fixed_mask, self.fixed_value);
+                let (w2, m2, v2) = (other.bit_width, other.fixed_mask, other.fixed_value);
+                let (em1, ev1, em2, ev2) = if is_dst && w1 != w2 {
+                    let cw = w1.min(w2);
+                    let sh1 = w1 - cw;
+                    let sh2 = w2 - cw;
+                    (m1 >> sh1, v1 >> sh1, m2 >> sh2, v2 >> sh2)
+                } else {
+                    (m1, v1, m2, v2)
+                };
+                ((ev1 ^ ev2) & (em1 & em2)) == 0
+            }
+            (false, false) => {
+                let (mut i, mut j) = (0usize, 0usize);
+                while i < self.ranges.len() && j < other.ranges.len() {
+                    let (a_lo, a_hi) = self.ranges[i];
+                    let (b_lo, b_hi) = other.ranges[j];
+                    if a_lo <= b_hi && b_lo <= a_hi {
+                        return true;
+                    }
+                    if a_hi < b_hi {
+                        i += 1;
+                    } else {
+                        j += 1;
+                    }
+                }
+                false
+            }
+            (true, false) => other.ranges.iter().any(|&(lo, hi)| {
+                min_ge_matching_mask(lo, self.fixed_mask, self.fixed_value, enum_width)
+                    .is_some_and(|x| x <= hi)
+            }),
+            (false, true) => self.ranges.iter().any(|&(lo, hi)| {
+                min_ge_matching_mask(lo, other.fixed_mask, other.fixed_value, enum_width)
+                    .is_some_and(|x| x <= hi)
+            }),
+        }
+    }
 }
 
 /// Structural niche located inside a pattern-encoded enum or a non-volatile
@@ -261,84 +493,44 @@ pub struct PatternEnumLayout {
 }
 
 impl PatternEnumLayout {
-    /// Returns `true` iff the pairwise-disjoint variant bit patterns exhaustively
+    /// Returns `true` iff the pairwise-disjoint variant patterns exhaustively
     /// partition every possible `bit_width`-bit value (`0..2^bit_width`).
     pub fn is_exhaustive(&self) -> bool {
         if self.is_dst || self.bit_width == 0 || self.bit_width > 128 || self.variants.is_empty() {
             return false;
         }
-        let width_mask = if self.bit_width >= 128 {
-            u128::MAX
-        } else {
-            (1u128 << self.bit_width) - 1
-        };
-        let mut total_lo: u128 = 0;
-        let mut total_hi: u128 = 0;
+        let mut total = (0u128, 0u128);
         for v in &self.variants {
-            let fixed_bits = (v.fixed_mask & width_mask).count_ones();
-            if fixed_bits > self.bit_width {
-                return false;
-            }
-            let free_bits = self.bit_width - fixed_bits;
-            if free_bits >= 128 {
-                total_hi = total_hi.saturating_add(1);
-            } else {
-                let (next, overflow) = total_lo.overflowing_add(1u128 << free_bits);
-                total_lo = next;
-                if overflow {
-                    total_hi = total_hi.saturating_add(1);
-                }
-            }
+            let (d_hi, d_lo) = v.covered_count_in_cube(self.bit_width, 0, 0, self.bit_width);
+            total = add_u129(total, d_hi, d_lo);
         }
         if self.bit_width == 128 {
-            total_hi == 1 && total_lo == 0
+            total == (1, 0)
         } else {
-            total_hi == 0 && total_lo == (1u128 << self.bit_width)
+            total == (0, 1u128 << self.bit_width)
         }
     }
 
     /// Find a deterministic unused encoding cube `(start, count, sentinel)` inside `0..2^bit_width`
     /// for a non-DST fixed-width pattern enum.
     ///
-    /// Because variant bit-patterns are pairwise disjoint, the number of covered values inside any
-    /// prefix cube is the exact sum over compatible variants. Descending MSB-first (preferring the
-    /// high `1` half so unused upper prefixes yield all-1s sentinels) finishes in at most
-    /// `bit_width` steps with zero backtracking.
+    /// Because variant bit-patterns and integer intervals are pairwise disjoint, the number of
+    /// covered values inside any prefix cube is the exact sum over variants. Descending MSB-first
+    /// (preferring the high `1` half so unused upper prefixes yield all-1s sentinels) finishes in
+    /// at most `bit_width` steps with zero backtracking.
     pub fn niche_range_and_sentinel(&self) -> Option<(u128, u128, u128)> {
         if self.is_dst || self.bit_width == 0 || self.bit_width > 128 || self.variants.is_empty() {
             return None;
         }
         let width = self.bit_width;
-        let width_mask = if width >= 128 {
-            u128::MAX
-        } else {
-            (1u128 << width) - 1
-        };
 
         let cube_covered = |prefix_mask: u128, prefix_val: u128, rem_bits: u32| -> (u128, u128) {
-            let free_domain = width_mask & !prefix_mask;
-            let mut hi: u128 = 0;
-            let mut lo: u128 = 0;
+            let mut acc = (0u128, 0u128);
             for v in &self.variants {
-                if ((v.fixed_value ^ prefix_val) & (v.fixed_mask & prefix_mask)) != 0 {
-                    continue;
-                }
-                let fixed_in_rem = (v.fixed_mask & free_domain).count_ones();
-                if fixed_in_rem > rem_bits {
-                    continue;
-                }
-                let free = rem_bits - fixed_in_rem;
-                if free >= 128 {
-                    hi = hi.saturating_add(1);
-                } else {
-                    let (next, overflow) = lo.overflowing_add(1u128 << free);
-                    lo = next;
-                    if overflow {
-                        hi = hi.saturating_add(1);
-                    }
-                }
+                let (d_hi, d_lo) = v.covered_count_in_cube(width, prefix_mask, prefix_val, rem_bits);
+                acc = add_u129(acc, d_hi, d_lo);
             }
-            (hi, lo)
+            acc
         };
 
         let is_full = |(hi, lo): (u128, u128), rem_bits: u32| -> bool {
@@ -2148,3 +2340,93 @@ const _: fn() = || {
     fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<Fcu>();
 };
+
+#[cfg(test)]
+mod pattern_enum_tests {
+    use super::*;
+
+    fn mask_var(bit_width: u32, fixed_mask: u128, fixed_value: u128) -> PatternEnumVariantSpec {
+        PatternEnumVariantSpec {
+            bit_width,
+            fixed_mask,
+            fixed_value,
+            ranges: Vec::new(),
+            fields: Vec::new(),
+        }
+    }
+
+    fn range_var(bit_width: u32, ranges: Vec<(u128, u128)>) -> PatternEnumVariantSpec {
+        PatternEnumVariantSpec {
+            bit_width,
+            fixed_mask: 0,
+            fixed_value: 0,
+            ranges,
+            fields: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn min_ge_matching_mask_exhaustive_8bit() {
+        for mask in [0x00u128, 0xFF, 0xF0, 0x0F, 0xAA, 0x55, 0x81, 0x3C] {
+            for val_bits in [0x00u128, 0xFF, 0xA0, 0x55, 0x80, 0x14, 0x01] {
+                let val = val_bits & mask;
+                for lo in 0..=255u128 {
+                    let expected = (lo..=255u128).find(|&x| (x & mask) == val);
+                    assert_eq!(
+                        min_ge_matching_mask(lo, mask, val, 8),
+                        expected,
+                        "mismatch for lo={lo:#x} mask={mask:#x} val={val:#x}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn term_id_range_niche_and_exhaustiveness() {
+        // enum TermId { a: 1, b: 2, other: 3 .. <u32.MAX> }
+        let layout = PatternEnumLayout {
+            bit_width: 32,
+            is_dst: false,
+            variants: vec![
+                mask_var(32, u32::MAX as u128, 1),
+                mask_var(32, u32::MAX as u128, 2),
+                range_var(32, vec![(3, (u32::MAX - 1) as u128)]),
+            ],
+        };
+        assert!(!layout.is_exhaustive());
+        assert_eq!(layout.niche_sentinel(), Some(u32::MAX as u128));
+
+        // Exhaustive u32: 0..=u32::MAX
+        let full = PatternEnumLayout {
+            bit_width: 32,
+            is_dst: false,
+            variants: vec![
+                mask_var(32, u32::MAX as u128, 0),
+                range_var(32, vec![(1, u32::MAX as u128)]),
+            ],
+        };
+        assert!(full.is_exhaustive());
+        assert_eq!(full.niche_sentinel(), None);
+    }
+
+    #[test]
+    fn mixed_mask_and_range_overlap_detection() {
+        // High nibble 0xA_ (0xA0..=0xAF) vs range [0x90..=0x9F] (disjoint) and [0x90..=0xA0] (overlaps at 0xA0)
+        let m = mask_var(8, 0xF0, 0xA0);
+        assert!(!m.overlaps_with(&range_var(8, vec![(0x90, 0x9F)]), 8, false));
+        assert!(m.overlaps_with(&range_var(8, vec![(0x90, 0xA0)]), 8, false));
+        // Odd numbers (mask=1, val=1) vs [4..=4] (disjoint) and [4..=5] (overlaps at 5)
+        let odd = mask_var(8, 0x01, 0x01);
+        assert!(!odd.overlaps_with(&range_var(8, vec![(4, 4)]), 8, false));
+        assert!(odd.overlaps_with(&range_var(8, vec![(4, 5)]), 8, false));
+    }
+
+    #[test]
+    fn normalize_and_complement_ranges_u128_boundary() {
+        let norm = normalize_bit_ranges(vec![(10, 20), (5, 9), (25, 30), (30, 25)], u128::MAX);
+        assert_eq!(norm, vec![(5, 20), (25, 30)]);
+        let comp = complement_bit_ranges(&norm, u128::MAX);
+        assert_eq!(comp, vec![(0, 4), (21, 24), (31, u128::MAX)]);
+    }
+}

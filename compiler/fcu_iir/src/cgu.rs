@@ -30,7 +30,7 @@ use crate::mono::MonoKey;
 use crate::unit::{IirId, IirInstView, IirUnit};
 
 /// Default compiler codegen ABI version bumped on LLVM lowering ABI changes.
-pub const COMPILER_CODEGEN_ABI_VERSION: u32 = 22;
+pub const COMPILER_CODEGEN_ABI_VERSION: u32 = 23;
 
 /// Optimization tier for CGU codegen & artifact selection.
 #[repr(u8)]
@@ -755,6 +755,11 @@ fn hash_layout_dependencies(
                     h.update_u32(v.bit_width);
                     h.update(&v.fixed_mask.to_le_bytes());
                     h.update(&v.fixed_value.to_le_bytes());
+                    h.update_u32(v.ranges.len() as u32);
+                    for &(rlo, rhi) in &v.ranges {
+                        h.update(&rlo.to_le_bytes());
+                        h.update(&rhi.to_le_bytes());
+                    }
                     h.update_u32(v.fields.len() as u32);
                     for f in &v.fields {
                         h.update_str(fcu.pool.sym_str(f.name));

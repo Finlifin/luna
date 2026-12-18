@@ -3508,6 +3508,36 @@ pub fn eval_type_expr(
                     }
                 }
             }
+            // Inherent associated `const` on concrete types (e.g. `u32.MAX`, `i32.MIN`,
+            // `MyType.SENTINEL`): evaluate directly in type/pattern-enum constant contexts.
+            if base_ty != TermId::ANY_TYPE {
+                let head_key = fcu_tyres::type_head_key_of_term(pool, base_ty);
+                if head_key.kind != fcu::TypeHeadKind::Any {
+                    let cands = lookup_inherent_for_head(pt.fcu, tid, head_key, sym);
+                    for c_decl in cands {
+                        let Some(m) = pt.fcu.decls.meta(c_decl).copied() else {
+                            continue;
+                        };
+                        if m.kind != DeclKind::Const
+                            || (!m.flags.contains(DeclFlags::IS_PUBLIC)
+                                && m.module != file.module)
+                        {
+                            continue;
+                        }
+                        if let Some(impl_decl) = m.parent.get()
+                            && let Ok(ihdr) = pt.ensure_impl_header(impl_decl, exec).copied()
+                            && ihdr.subject != base_ty
+                        {
+                            continue;
+                        }
+                        if let Ok(cv) = pt.ensure_const_val(c_decl, exec)
+                            && cv.val != TermId::ANY_TYPE
+                        {
+                            return Ok(cv.val);
+                        }
+                    }
+                }
+            }
             if base_ty == TermId::ANY_TYPE {
                 return Ok(TermId::ANY_TYPE);
             }
@@ -3560,14 +3590,27 @@ pub fn eval_type_expr(
             match (pool.view(lv), pool.view(rv)) {
                 (TermData::ValInt(lbi), TermData::ValInt(rbi)) => {
                     let to_i128 = |b: &semantic_pool::BigIntData| -> Option<i128> {
-                        if b.limbs.is_empty() {
+                        let mut end = b.limbs.len();
+                        while end > 0 && b.limbs[end - 1] == 0 {
+                            end -= 1;
+                        }
+                        if end == 0 {
                             return Some(0);
                         }
-                        if b.limbs.len() == 1 {
-                            let v = i128::from(b.limbs[0]);
-                            return Some(if b.negative { -v } else { v });
+                        if end > 4 {
+                            return None;
                         }
-                        None
+                        let mut mag = 0u128;
+                        for (idx, &limb) in b.limbs[..end].iter().enumerate() {
+                            mag |= (limb as u128) << (idx * 32);
+                        }
+                        if !b.negative {
+                            i128::try_from(mag).ok()
+                        } else if mag == (i128::MIN as u128) {
+                            Some(i128::MIN)
+                        } else {
+                            i128::try_from(mag).ok().map(|v| -v)
+                        }
                     };
                     if let (Some(a), Some(b)) = (to_i128(&lbi), to_i128(&rbi)) {
                         let int_res = match op {

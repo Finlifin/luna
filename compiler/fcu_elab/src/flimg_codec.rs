@@ -43,8 +43,8 @@ use smallvec::SmallVec;
 
 use crate::ingest::{IngestReport, register_protocol_if_match};
 
-/// v33 persists inferred `ConstValData.ty` alongside `DeclSigData` (`FSM8`, issues/0370).
-pub const FLIMG_COMPILER_ABI_HASH: u64 = 0x4643_555F_464C_4978; // "FCU_FLIx"
+/// v34 persists `PatternEnumVariantSpec.ranges` for integer range/or/not pattern enums (`FSM9`).
+pub const FLIMG_COMPILER_ABI_HASH: u64 = 0x4643_555F_464C_4979; // "FCU_FLIy"
 
 /// Reserved `local_decl` key inside `SectionId::BodyIndexAndIr` carrying the package's
 /// full semantic metadata table (`FSM8`), lazily BLAKE3-verified by `MappedFlimg::body_ir_bytes`.
@@ -59,7 +59,7 @@ const PKG_HIR_FILES_BLOB_KEY: u32 = u32::MAX - 2;
 /// and decodes that single file's 64 KiB chunks.
 const PKG_HIR_FILE_BASE_KEY: u32 = u32::MAX - 16;
 
-const PKG_SEMANTIC_META_MAGIC: [u8; 4] = *b"FSM8";
+const PKG_SEMANTIC_META_MAGIC: [u8; 4] = *b"FSM9";
 
 const PKG_HIR_FILES_MAGIC: [u8; 4] = *b"FHF2";
 
@@ -2087,6 +2087,7 @@ struct RawPatternEnumVariantRec {
     bit_width: u32,
     fixed_mask: u128,
     fixed_value: u128,
+    ranges: Vec<(u128, u128)>,
     fields: Vec<RawPatternEnumFieldRec>,
 }
 
@@ -2347,6 +2348,15 @@ fn decode_semantic_meta_blob(
                 let m_hi = r.get_u64()? as u128;
                 let v_lo = r.get_u64()? as u128;
                 let v_hi = r.get_u64()? as u128;
+                let rcount = r.get_u32()? as usize;
+                let mut ranges = Vec::with_capacity(rcount);
+                for _ in 0..rcount {
+                    let rlo_lo = r.get_u64()? as u128;
+                    let rlo_hi = r.get_u64()? as u128;
+                    let rhi_lo = r.get_u64()? as u128;
+                    let rhi_hi = r.get_u64()? as u128;
+                    ranges.push((rlo_lo | (rlo_hi << 64), rhi_lo | (rhi_hi << 64)));
+                }
                 let fcount = r.get_u32()? as usize;
                 let mut fields = Vec::with_capacity(fcount);
                 for _ in 0..fcount {
@@ -2361,6 +2371,7 @@ fn decode_semantic_meta_blob(
                     bit_width: v_bit_width,
                     fixed_mask: m_lo | (m_hi << 64),
                     fixed_value: v_lo | (v_hi << 64),
+                    ranges,
                     fields,
                 });
             }
@@ -2972,6 +2983,13 @@ pub fn export_package_to_flimg_with_exec<S: std::hash::BuildHasher>(
                     meta_blob.put_u64((v.fixed_mask >> 64) as u64);
                     meta_blob.put_u64(v.fixed_value as u64);
                     meta_blob.put_u64((v.fixed_value >> 64) as u64);
+                    meta_blob.put_u32(v.ranges.len() as u32);
+                    for &(rlo, rhi) in &v.ranges {
+                        meta_blob.put_u64(rlo as u64);
+                        meta_blob.put_u64((rlo >> 64) as u64);
+                        meta_blob.put_u64(rhi as u64);
+                        meta_blob.put_u64((rhi >> 64) as u64);
+                    }
                     meta_blob.put_u32(v.fields.len() as u32);
                     for f in &v.fields {
                         meta_blob.put_u32(encoder.encode_sym(f.name));
@@ -3610,6 +3628,7 @@ pub fn mount_upstream_flimg(
                         bit_width: v.bit_width,
                         fixed_mask: v.fixed_mask,
                         fixed_value: v.fixed_value,
+                        ranges: v.ranges.clone(),
                         fields,
                     });
                 }

@@ -2406,6 +2406,12 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
 
         for &(vidx, target_bb) in cases {
             let vspec = &pe.variants[vidx as usize];
+            if !vspec.ranges.is_empty() {
+                for &(rlo, rhi) in &vspec.ranges {
+                    direct_intervals.push((rlo & width_mask, rhi & width_mask, target_bb));
+                }
+                continue;
+            }
             let mask = vspec.fixed_mask & width_mask;
             let val = vspec.fixed_value & mask;
             let free = (!mask) & width_mask;

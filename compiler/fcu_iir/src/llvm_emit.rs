@@ -2091,6 +2091,9 @@ fn encode_const_pattern_enum_bits(
             word |= (bits & mask) << fspec.bit_start;
         }
     }
+    if !vspec.ranges.is_empty() && !vspec.matches_bits(word) {
+        return None;
+    }
     Some((vspec.bit_width.max(1), word))
 }
 
@@ -8050,14 +8053,40 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                                     "pe_fbits",
                                 )
                             };
-                            acc = self.sink.build_bit_update(
-                                acc,
-                                fspec.bit_start,
-                                fspec.bit_width.max(1),
-                                f_bits,
-                                "pe_upd",
-                            );
+                            if fspec.bit_start == 0
+                                && fspec.bit_width == pe.bit_width
+                                && vspec.fields.len() == 1
+                                && vspec.fixed_value == 0
+                            {
+                                acc = f_bits;
+                            } else {
+                                acc = self.sink.build_bit_update(
+                                    acc,
+                                    fspec.bit_start,
+                                    fspec.bit_width.max(1),
+                                    f_bits,
+                                    "pe_upd",
+                                );
+                            }
                         }
+                    }
+                    if !vspec.ranges.is_empty() && !vspec.covers_full_width(pe.bit_width) {
+                        let in_range = self.emit_pattern_enum_range_check(
+                            acc,
+                            inst_ty,
+                            pe.bit_width,
+                            &vspec.ranges,
+                        );
+                        let ok_lbl = self.fresh_label("pe_ctor_ok");
+                        let trap_lbl = self.fresh_label("pe_ctor_trap");
+                        let ok_bb = self.sink.append_block(ctx.func, &ok_lbl);
+                        let trap_bb = self.sink.append_block(ctx.func, &trap_lbl);
+                        self.sink.build_cond_br(in_range, ok_bb, trap_bb);
+                        self.sink.position_at_end(trap_bb);
+                        self.sink.build_trap();
+                        self.sink.build_unreachable();
+                        self.sink.position_at_end(ok_bb);
+                        ctx.current_bb = ok_bb;
                     }
                     return Ok(acc);
                 }
@@ -11496,6 +11525,23 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         } else {
             scrut_val
         };
+        if !vspec.ranges.is_empty() {
+            if !vspec.covers_full_width(pe.bit_width) {
+                let in_range = self.emit_pattern_enum_range_check(
+                    raw_val,
+                    scrut_ty,
+                    pe.bit_width,
+                    &vspec.ranges,
+                );
+                let ok_lbl = self.fresh_label("pe_ok");
+                let ok_bb = self.sink.append_block(ctx.func, &ok_lbl);
+                *used_fail = true;
+                self.sink.build_cond_br(in_range, ok_bb, fail_bb);
+                self.sink.position_at_end(ok_bb);
+                ctx.current_bb = ok_bb;
+            }
+            return raw_val;
+        }
         let mask_c = self.const_int_u128(scrut_ty, pe.bit_width, vspec.fixed_mask);
         let val_c = self.const_int_u128(scrut_ty, pe.bit_width, vspec.fixed_value);
         let masked = self.sink.build_and(raw_val, mask_c, "pe_mask");
@@ -11509,6 +11555,57 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         self.sink.position_at_end(ok_bb);
         ctx.current_bb = ok_bb;
         raw_val
+    }
+
+    /// Emit an `i1` predicate testing whether `raw_val` (`bit_width`-bit unsigned int `int_ty`)
+    /// lies in at least one inclusive interval `(lo, hi)` of `ranges`.
+    fn emit_pattern_enum_range_check(
+        &mut self,
+        raw_val: LlvmValId,
+        int_ty: LlvmTypeId,
+        bit_width: u32,
+        ranges: &[(u128, u128)],
+    ) -> LlvmValId {
+        let i1_ty = self.sink.define_type(LlvmTypeDesc::Int(1));
+        let width_mask = if bit_width >= 128 {
+            u128::MAX
+        } else {
+            (1u128 << bit_width) - 1
+        };
+        let mut combined: Option<LlvmValId> = None;
+        for &(lo, hi) in ranges {
+            let lo = lo & width_mask;
+            let hi = hi & width_mask;
+            let cond = if lo == 0 && hi == width_mask {
+                self.sink.const_int(i1_ty, 1, false)
+            } else if lo == hi {
+                let c = self.const_int_u128(int_ty, bit_width, lo);
+                self.sink.build_icmp(LlvmCmpPred::Eq, raw_val, c, "pe_req")
+            } else if lo == 0 {
+                let hi_c = self.const_int_u128(int_ty, bit_width, hi);
+                self.sink
+                    .build_icmp(LlvmCmpPred::Ule, raw_val, hi_c, "pe_rle")
+            } else if hi == width_mask {
+                let lo_c = self.const_int_u128(int_ty, bit_width, lo);
+                self.sink
+                    .build_icmp(LlvmCmpPred::Uge, raw_val, lo_c, "pe_rge")
+            } else {
+                let lo_c = self.const_int_u128(int_ty, bit_width, lo);
+                let hi_c = self.const_int_u128(int_ty, bit_width, hi);
+                let ge = self
+                    .sink
+                    .build_icmp(LlvmCmpPred::Uge, raw_val, lo_c, "pe_rge");
+                let le = self
+                    .sink
+                    .build_icmp(LlvmCmpPred::Ule, raw_val, hi_c, "pe_rle");
+                self.sink.build_and(ge, le, "pe_rin")
+            };
+            combined = Some(match combined {
+                None => cond,
+                Some(prev) => self.sink.build_or(prev, cond, "pe_ror"),
+            });
+        }
+        combined.unwrap_or_else(|| self.sink.const_int(i1_ty, 0, false))
     }
 
     /// Recursively emit pattern discrimination & local bindings. Jumps to `fail_bb` (setting

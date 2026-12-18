@@ -815,3 +815,274 @@ fn main() -> i32 {
         assert_eq!(exit, 42, "issue 0384 failed at {opt:?}");
     }
 }
+
+#[test]
+fn integer_range_pattern_enum_abi_niche_and_runtime_checks() {
+    // 1. Positive end-to-end runtime + comptime + niche + ABI verification at -O0 and -O2.
+    let ok_src = r#"^attrs.layout.base_type(u32)
+^attrs.layout.discrete_tag
+pub enum TermId {
+    a: 1,
+    b: 2,
+    other: 3 .. <u32.MAX>,
+}
+derive Clone, Copy for TermId;
+
+pub struct WrappedTerm {
+    id: TermId,
+}
+
+^attrs.layout.base_type(u32)
+^attrs.layout.discrete_tag
+pub enum NamedRange {
+    zero: 0,
+    rest: (1 .. <u32.MAX>) as raw,
+}
+derive Clone, Copy for NamedRange;
+
+^attrs.layout.base_type(i8)
+^attrs.layout.discrete_tag
+pub enum SignedBand {
+    neg: -10 ..= -1,
+    zero: 0,
+    pos: 1 ..= 10,
+}
+derive Clone, Copy for SignedBand;
+
+^attrs.layout.base_type(u8)
+^attrs.layout.discrete_tag
+pub enum MixedByte {
+    hi_a: 0xA (lo: BitVec<4>),
+    low_or_mid: 0..0x20 or 0x40..0xA0,
+    top: 0xB0..=0xFE,
+}
+derive Clone, Copy for MixedByte;
+
+const C_A: TermId = TermId.a;
+const C_OTHER: TermId = TermId.other(100u32);
+const C_NONE: ?TermId = null;
+const C_SOME: ?TermId = TermId.other(4294967294u32);
+
+fn decode_term(id: TermId) -> u32 {
+    id match {
+        .a => 10u32,
+        .b => 20u32,
+        .other(raw) => raw,
+    }
+}
+
+fn main() -> i32 {
+    -- Zero-overhead single-u32 ABI and automatic ?TermId / ?WrappedTerm niche at u32.MAX.
+    if Type.size_of(TermId) != 4usize or Type.size_of(?TermId) != 4usize {
+        return 1i32;
+    }
+    if Type.size_of(?WrappedTerm) != 4usize {
+        return 2i32;
+    }
+    if Type.size_of(NamedRange) != 4usize or Type.size_of(?NamedRange) != 4usize {
+        return 3i32;
+    }
+    if Type.size_of(SignedBand) != 1usize or Type.size_of(?SignedBand) != 1usize {
+        return 4i32;
+    }
+    if Type.size_of(MixedByte) != 1usize or Type.size_of(?MixedByte) != 1usize {
+        return 5i32;
+    }
+
+    -- Constant encodings & optional constants.
+    if C_A.as(u32) != 1u32 or C_OTHER.as(u32) != 100u32 {
+        return 6i32;
+    }
+    if C_NONE.is_some() or C_SOME.is_none() {
+        return 7i32;
+    }
+    let some_raw = C_SOME match {
+        t? => decode_term(t),
+        null => 0u32,
+    };
+    if some_raw != 4294967294u32 {
+        return 8i32;
+    }
+
+    -- Runtime construction, matching, and .as(u32).
+    let t_a = TermId.a;
+    let t_b = TermId.b;
+    let t_min = TermId.other(3u32);
+    let t_max = TermId.other(u32.MAX - 1u32);
+    if decode_term(t_a) != 10u32 or decode_term(t_b) != 20u32 {
+        return 9i32;
+    }
+    if decode_term(t_min) != 3u32 or decode_term(t_max) != 4294967294u32 {
+        return 10i32;
+    }
+    if t_min.as(u32) != 3u32 or t_max.as(u32) != 4294967294u32 {
+        return 11i32;
+    }
+
+    -- Checked try_from accepts valid encodings and rejects uncovered holes (0 and u32.MAX).
+    if TermId.try_from(0u32).is_some() or TermId.try_from(u32.MAX).is_some() {
+        return 12i32;
+    }
+    let tf_a = TermId.try_from(1u32) match {
+        t? => decode_term(t),
+        null => 0u32,
+    };
+    let tf_o = TermId.try_from(777u32) match {
+        t? => decode_term(t),
+        null => 0u32,
+    };
+    if tf_a != 10u32 or tf_o != 777u32 {
+        return 13i32;
+    }
+
+    -- Named `as` binding payload.
+    let nr = NamedRange.rest { raw: 55u32 };
+    let nr_val = nr match {
+        .zero => 0u32,
+        .rest { raw } => raw,
+    };
+    if nr_val != 55u32 or nr.as(u32) != 55u32 {
+        return 14i32;
+    }
+
+    -- Signed i8 range crossing negative/zero/positive.
+    let sn = SignedBand.neg(-7i8);
+    let sp = SignedBand.pos(9i8);
+    let s_sum = (sn match { .neg(v) => v, .zero => 0i8, .pos(v) => v })
+        + (sp match { .neg(v) => v, .zero => 0i8, .pos(v) => v });
+    if s_sum != 2i8 {
+        return 15i32;
+    }
+
+    -- Mixed BitVec + or-range + range enum.
+    let mb1 = MixedByte.hi_a { lo: 5 };
+    let mb2 = MixedByte.low_or_mid(0x55u8);
+    let mb3 = MixedByte.top(0xFEu8);
+    if mb1.as(u8) != 0xA5u8 or mb2.as(u8) != 0x55u8 or mb3.as(u8) != 0xFEu8 {
+        return 16i32;
+    }
+    if MixedByte.try_from(0x30u8).is_some() or MixedByte.try_from(0xFFu8).is_some() {
+        return 17i32;
+    }
+    let mb2_out = mb2 match {
+        .hi_a { lo } => lo.as(u8),
+        .low_or_mid(v) => v,
+        .top(v) => v,
+    };
+    if mb2_out != 0x55u8 {
+        return 18i32;
+    }
+
+    42i32
+}
+"#;
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        let exit = build_and_run_exit_code("range_pattern_enum_ok", ok_src, opt);
+        assert_eq!(exit, 42, "range pattern enum failed at {opt:?}");
+    }
+
+    // 2. Runtime out-of-range construction MUST trap (not return 0).
+    let trap_src = r#"^attrs.layout.base_type(u32)
+^attrs.layout.discrete_tag
+pub enum TermId {
+    a: 1,
+    b: 2,
+    other: 3 .. <u32.MAX>,
+}
+
+fn make_other(x: u32) -> TermId {
+    TermId.other(x)
+}
+
+fn main() -> i32 {
+    var bad = 2u32;
+    let t = make_other(bad);
+    t.as(u32).as(i32)
+}
+"#;
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        let dir = temp_case_dir("range_pattern_enum_trap");
+        let path = dir.join("case.fl");
+        let bin = dir.join("case_bin");
+        fs::write(&path, trap_src).unwrap();
+        let opts = FcuBuildOptions {
+            opt_level: opt,
+            lto_mode: LtoMode::None,
+            jobs: 2,
+            verify_modules: true,
+            ..FcuBuildOptions::default()
+        };
+        build_path_fcu(&path, &sysroot_dir(), shared_cache_dir(), &bin, opts)
+            .unwrap_or_else(|e| panic!("trap case build failed ({opt:?}): {e}"));
+        let out = Command::new(&bin).output().expect("run trap case");
+        assert!(
+            !out.status.success(),
+            "out-of-range TermId.other(2) MUST trap at runtime ({opt:?}), got status {:?}",
+            out.status
+        );
+    }
+
+    // 3. Compile-time overlap / empty / out-of-bounds rejections (`E2105`).
+    let reject_cases: &[(&str, &str)] = &[
+        (
+            "overlap_const_range",
+            r#"^attrs.layout.base_type(u32)
+^attrs.layout.discrete_tag
+enum E { a: 5, other: 3..10 }
+"#,
+        ),
+        (
+            "overlap_range_range",
+            r#"^attrs.layout.base_type(u32)
+^attrs.layout.discrete_tag
+enum E { r1: 1..=10, r2: 10..20 }
+"#,
+        ),
+        (
+            "overlap_bitvec_range",
+            r#"^attrs.layout.base_type(u8)
+^attrs.layout.discrete_tag
+enum E { hi: 0xA (lo: BitVec<4>), other: 0x90..=0xA0 }
+"#,
+        ),
+        (
+            "empty_range",
+            r#"^attrs.layout.base_type(u32)
+^attrs.layout.discrete_tag
+enum E { empty: 10..10 }
+"#,
+        ),
+        (
+            "oob_endpoint",
+            r#"^attrs.layout.base_type(u8)
+^attrs.layout.discrete_tag
+enum E { bad: 0..256 }
+"#,
+        ),
+    ];
+    for (label, src) in reject_cases {
+        let rep = check_source(label, src);
+        let diag = rep.diagnostics.join("\n");
+        assert!(
+            rep.error_count > 0 && diag.contains("E2105"),
+            "expected E2105 for `{label}`, got (errors={}):\n{diag}",
+            rep.error_count
+        );
+    }
+
+    // 4. Comptime out-of-range construction MUST be rejected at compile time.
+    let comptime_oob = r#"^attrs.layout.base_type(u32)
+^attrs.layout.discrete_tag
+enum TermId {
+    a: 1,
+    b: 2,
+    other: 3 .. <u32.MAX>,
+}
+const BAD: TermId = TermId.other(2u32);
+"#;
+    let rep_oob = check_source("comptime_range_oob", comptime_oob);
+    assert!(
+        rep_oob.error_count > 0,
+        "expected compile error for out-of-range comptime TermId.other(2), got 0 errors"
+    );
+}

@@ -391,77 +391,20 @@ pub fn elaborate_nominal_header(
                 );
                 return Err(ElabError::Failed(diag));
             }
-            let base_int_info: Option<(u32, i128, i128)> = base_ty_opt
-                .and_then(|t| match pt.fcu.pool.view(t) {
-                    TermData::Primitive(Primitive::Bool) => Some((1, 0, 1)),
-                    TermData::Primitive(Primitive::U8) => Some((8, 0, u8::MAX as i128)),
-                    TermData::Primitive(Primitive::I8) => {
-                        Some((8, i8::MIN as i128, i8::MAX as i128))
-                    }
-                    TermData::Primitive(Primitive::U16) => Some((16, 0, u16::MAX as i128)),
-                    TermData::Primitive(Primitive::I16) => {
-                        Some((16, i16::MIN as i128, i16::MAX as i128))
-                    }
-                    TermData::Primitive(Primitive::U32) => Some((32, 0, u32::MAX as i128)),
-                    TermData::Primitive(Primitive::I32) => {
-                        Some((32, i32::MIN as i128, i32::MAX as i128))
-                    }
-                    TermData::Primitive(Primitive::U64) => Some((64, 0, u64::MAX as i128)),
-                    TermData::Primitive(Primitive::I64) => {
-                        Some((64, i64::MIN as i128, i64::MAX as i128))
-                    }
-                    TermData::Primitive(Primitive::Usize) => {
-                        let bw = pt.fcu.target_pointer_bits as u32;
-                        let max = if bw >= 127 {
-                            i128::MAX
-                        } else {
-                            (1i128 << bw) - 1
-                        };
-                        Some((bw, 0, max))
-                    }
-                    TermData::Primitive(Primitive::Isize) => {
-                        let bw = pt.fcu.target_pointer_bits as u32;
-                        let max = i128::MAX >> (128 - bw);
-                        Some((bw, !max, max))
-                    }
-                    TermData::Primitive(Primitive::U128) => Some((128, 0, i128::MAX)),
-                    TermData::Primitive(Primitive::I128) => Some((128, i128::MIN, i128::MAX)),
-                    TermData::Primitive(Primitive::SizedInt { signed, width }) => {
-                        let max = if signed {
-                            i128::MAX >> (128 - width)
-                        } else {
-                            i128::MAX >> (127 - width)
-                        };
-                        Some((width.into(), if signed { !max } else { 0 }, max))
-                    }
-                    TermData::Primitive(Primitive::BitVec(w)) => {
-                        let max = if w >= 127 {
-                            i128::MAX
-                        } else {
-                            (1i128 << w) - 1
-                        };
-                        Some((w, 0, max))
-                    }
-                    _ => None,
-                })
+            let base_int_domain: Option<EnumIntDomain> = base_ty_opt
+                .and_then(|t| enum_int_domain_of_term(&pt.fcu.pool, t, pt.fcu.target_pointer_bits))
                 .or_else(|| {
                     (!base_is_symbol)
                         .then_some(explicit_width)
                         .flatten()
-                        .map(|w| {
-                            let max = if w >= 127 {
-                                i128::MAX
-                            } else {
-                                (1i128 << w) - 1
-                            };
-                            (w, 0, max)
-                        })
+                        .filter(|&w| w > 0 && w <= 128)
+                        .map(EnumIntDomain::unsigned)
                 });
             let enum_bit_width: Option<u32> =
-                explicit_width.or_else(|| base_int_info.map(|(w, _, _)| w));
+                explicit_width.or_else(|| base_int_domain.map(|d| d.bw));
 
             let mut seen_symbols: Vec<(String, String)> = Vec::new();
-            let mut pattern_checks: Vec<(u32, u128, u128, String, fcu::SourceSpan)> = Vec::new();
+            let mut pattern_variant_meta: Vec<(String, fcu::SourceSpan)> = Vec::new();
             let mut pattern_variant_specs: Vec<fcu::PatternEnumVariantSpec> = Vec::new();
             let mut has_pattern_variants = false;
 
@@ -544,7 +487,7 @@ pub fn elaborate_nominal_header(
                                 return Err(ElabError::Failed(diag));
                             }
                         } else {
-                            let Some((bw, lo, hi)) = base_int_info else {
+                            let Some(dom) = base_int_domain else {
                                 let diag = pt.fcu.diags.emit(
                                     AnalUnit::nominal_header(decl),
                                     file_id,
@@ -558,8 +501,9 @@ pub fn elaborate_nominal_header(
                                 );
                                 return Err(ElabError::Failed(diag));
                             };
-                            let (parsed_val, explicit_bv_width): (Option<i128>, Option<u32>) =
-                                extract_const_enum_int_val(exec, pt, &file, *cexpr, &scope);
+                            let bw = dom.bw;
+                            let (parsed_val, explicit_bv_width) =
+                                extract_const_enum_int129(exec, pt, &file, *cexpr, &scope);
                             let Some(val) = parsed_val else {
                                 let diag = pt.fcu.diags.emit(
                                     AnalUnit::nominal_header(decl),
@@ -590,7 +534,7 @@ pub fn elaborate_nominal_header(
                                 );
                                 return Err(ElabError::Failed(diag));
                             }
-                            if val < lo || val > hi {
+                            if val < dom.lo || val > dom.hi {
                                 let diag = pt.fcu.diags.emit(
                                     AnalUnit::nominal_header(decl),
                                     file_id,
@@ -598,23 +542,20 @@ pub fn elaborate_nominal_header(
                                     Severity::Error,
                                     Some(2105),
                                     format!(
-                                        "explicit value `{val}` for variant `{}` is out of range for `.base_type` ({lo}..={hi})",
-                                        v.name
+                                        "explicit value `{val}` for variant `{}` is out of range for `.base_type` ({}..={})",
+                                        v.name, dom.lo, dom.hi
                                     ),
                                 );
                                 return Err(ElabError::Failed(diag));
                             }
-                            let full_mask = if bw >= 128 {
-                                u128::MAX
-                            } else {
-                                (1u128 << bw) - 1
-                            };
-                            let masked = (val as u128) & full_mask;
-                            pattern_checks.push((bw, full_mask, masked, v.name.clone(), v.span));
+                            let full_mask = dom.width_mask();
+                            let masked = val.to_bits(bw);
+                            pattern_variant_meta.push((v.name.clone(), v.span));
                             pattern_variant_specs.push(fcu::PatternEnumVariantSpec {
                                 bit_width: bw,
                                 fixed_mask: full_mask,
                                 fixed_value: masked,
+                                ranges: Vec::new(),
                                 fields: Vec::new(),
                             });
                         }
@@ -839,24 +780,136 @@ pub fn elaborate_nominal_header(
                                     }
                                 }
                             }
-                            pattern_checks.push((
-                                total_bits,
-                                fixed_mask,
-                                fixed_value,
-                                v.name.clone(),
-                                v.span,
-                            ));
+                            pattern_variant_meta.push((v.name.clone(), v.span));
                             pattern_variant_specs.push(fcu::PatternEnumVariantSpec {
                                 bit_width: total_bits,
                                 fixed_mask,
                                 fixed_value,
+                                ranges: Vec::new(),
                                 fields: pe_fields,
                             });
-                        }
-                        if fs.is_empty() {
-                            (VariantShape::Unit, Vec::new())
+                            if fs.is_empty() {
+                                (VariantShape::Unit, Vec::new())
+                            } else {
+                                (VariantShape::Struct, fs)
+                            }
+                        } else if !base_is_symbol {
+                            let Some(dom) = base_int_domain else {
+                                let diag = pt.fcu.diags.emit(
+                                    AnalUnit::nominal_header(decl),
+                                    file_id,
+                                    v.span,
+                                    Severity::Error,
+                                    Some(2105),
+                                    format!(
+                                        "pattern encoding on enum variant `{}` requires `^attrs.layout.base_type(...)` or `^attrs.layout.width(...)`",
+                                        v.name
+                                    ),
+                                );
+                                return Err(ElabError::Failed(diag));
+                            };
+                            if has_dst {
+                                let diag = pt.fcu.diags.emit(
+                                    AnalUnit::nominal_header(decl),
+                                    file_id,
+                                    v.span,
+                                    Severity::Error,
+                                    Some(2105),
+                                    format!(
+                                        "variable-width (`^attrs.layout.dst`) enum variant `{}` must use a bitvec pattern",
+                                        v.name
+                                    ),
+                                );
+                                return Err(ElabError::Failed(diag));
+                            }
+                            let mut binding_name: Option<String> = None;
+                            let ranges = eval_enum_int_pattern(
+                                exec,
+                                pt,
+                                decl,
+                                file_id,
+                                &file,
+                                *pat_id,
+                                &scope,
+                                dom,
+                                &v.name,
+                                v.span,
+                                &mut binding_name,
+                            )?;
+                            if ranges.is_empty() {
+                                let diag = pt.fcu.diags.emit(
+                                    AnalUnit::nominal_header(decl),
+                                    file_id,
+                                    v.span,
+                                    Severity::Error,
+                                    Some(2105),
+                                    format!(
+                                        "pattern for enum variant `{}` matches no valid values in `.base_type` ({}..={})",
+                                        v.name, dom.lo, dom.hi
+                                    ),
+                                );
+                                return Err(ElabError::Failed(diag));
+                            }
+                            let is_single_val = ranges.len() == 1 && ranges[0].0 == ranges[0].1;
+                            let payload_ty = base_ty_opt.unwrap_or_else(|| {
+                                pt.fcu.pool.intern_term(
+                                    pt.tid,
+                                    &TermKey::Primitive(Primitive::BitVec(dom.bw)),
+                                )
+                            });
+                            pattern_variant_meta.push((v.name.clone(), v.span));
+                            if let Some(bname) = binding_name {
+                                let fsym = pt.fcu.pool.intern_sym(pt.tid, &bname);
+                                fs.push(SynthFieldSpec {
+                                    name: fsym,
+                                    ty: payload_ty,
+                                });
+                                pe_fields.push(fcu::PatternEnumFieldSpec {
+                                    name: fsym,
+                                    bit_start: 0,
+                                    bit_width: dom.bw,
+                                    ty: payload_ty,
+                                });
+                                pattern_variant_specs.push(fcu::PatternEnumVariantSpec {
+                                    bit_width: dom.bw,
+                                    fixed_mask: 0,
+                                    fixed_value: 0,
+                                    ranges,
+                                    fields: pe_fields,
+                                });
+                                (VariantShape::Struct, fs)
+                            } else if is_single_val {
+                                pattern_variant_specs.push(fcu::PatternEnumVariantSpec {
+                                    bit_width: dom.bw,
+                                    fixed_mask: dom.width_mask(),
+                                    fixed_value: ranges[0].0,
+                                    ranges: Vec::new(),
+                                    fields: Vec::new(),
+                                });
+                                (VariantShape::Unit, Vec::new())
+                            } else {
+                                let fsym = pt.fcu.pool.intern_sym(pt.tid, "0");
+                                fs.push(SynthFieldSpec {
+                                    name: fsym,
+                                    ty: payload_ty,
+                                });
+                                pe_fields.push(fcu::PatternEnumFieldSpec {
+                                    name: fsym,
+                                    bit_start: 0,
+                                    bit_width: dom.bw,
+                                    ty: payload_ty,
+                                });
+                                pattern_variant_specs.push(fcu::PatternEnumVariantSpec {
+                                    bit_width: dom.bw,
+                                    fixed_mask: 0,
+                                    fixed_value: 0,
+                                    ranges,
+                                    fields: pe_fields,
+                                });
+                                (VariantShape::Tuple, fs)
+                            }
                         } else {
-                            (VariantShape::Struct, fs)
+                            (VariantShape::Unit, Vec::new())
                         }
                     }
                     OwnedVariantKind::Tuple(exprs) => {
@@ -904,32 +957,29 @@ pub fn elaborate_nominal_header(
                     fields: fields.into(),
                 });
             }
-            // Pairwise overlap check across explicit & bitvec pattern encodings:
-            // For fixed-width enums, two patterns `(m1, v1)` and `(m2, v2)` overlap iff
-            // `((v1 ^ v2) & (m1 & m2)) == 0`. For `.dst true` variable-width enums, align both
-            // patterns on their shared MSB prefix (`min(w1, w2)`) to verify prefix-freedom.
-            for i in 0..pattern_checks.len() {
-                for j in (i + 1)..pattern_checks.len() {
-                    let (w1, m1, v1, ref n1, _) = pattern_checks[i];
-                    let (w2, m2, v2, ref n2, s2) = pattern_checks[j];
-                    let (em1, ev1, em2, ev2) = if has_dst && w1 != w2 {
-                        let cw = w1.min(w2);
-                        let sh1 = w1 - cw;
-                        let sh2 = w2 - cw;
-                        (m1 >> sh1, v1 >> sh1, m2 >> sh2, v2 >> sh2)
-                    } else {
-                        (m1, v1, m2, v2)
-                    };
-                    if ((ev1 ^ ev2) & (em1 & em2)) == 0 {
-                        let diag = pt.fcu.diags.emit(
-                            AnalUnit::nominal_header(decl),
-                            file_id,
-                            s2,
-                            Severity::Error,
-                            Some(2105),
-                            format!("enum variant `{n2}` bit pattern overlaps with variant `{n1}`"),
-                        );
-                        return Err(ElabError::Failed(diag));
+            // Pairwise overlap check across explicit, bitvec, and integer-range pattern encodings.
+            if let Some(bw) = enum_bit_width {
+                for i in 0..pattern_variant_specs.len() {
+                    for j in (i + 1)..pattern_variant_specs.len() {
+                        if pattern_variant_specs[i].overlaps_with(
+                            &pattern_variant_specs[j],
+                            bw,
+                            has_dst,
+                        ) {
+                            let (ref n1, _) = pattern_variant_meta[i];
+                            let (ref n2, s2) = pattern_variant_meta[j];
+                            let diag = pt.fcu.diags.emit(
+                                AnalUnit::nominal_header(decl),
+                                file_id,
+                                s2,
+                                Severity::Error,
+                                Some(2105),
+                                format!(
+                                    "enum variant `{n2}` bit pattern overlaps with variant `{n1}`"
+                                ),
+                            );
+                            return Err(ElabError::Failed(diag));
+                        }
                     }
                 }
             }
@@ -1754,13 +1804,424 @@ pub(crate) fn bitvec_literal_bit_width(raw: &str) -> Option<u32> {
     (count > 0).then_some(count.saturating_mul(bits_per_digit))
 }
 
-fn extract_const_enum_int_val(
+/// Exact signed 129-bit integer covering both `i128::MIN..=-1` and `0..=u128::MAX`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EnumInt129 {
+    /// Strictly negative value (`i128::MIN..=-1`).
+    Neg(i128),
+    /// Non-negative value (`0..=u128::MAX`).
+    NonNeg(u128),
+}
+
+impl EnumInt129 {
+    fn from_i128(v: i128) -> Self {
+        if v < 0 {
+            Self::Neg(v)
+        } else {
+            Self::NonNeg(v as u128)
+        }
+    }
+
+    fn checked_neg(self) -> Option<Self> {
+        match self {
+            Self::NonNeg(0) => Some(Self::NonNeg(0)),
+            Self::NonNeg(v) => {
+                if v == (i128::MIN as u128) {
+                    Some(Self::Neg(i128::MIN))
+                } else {
+                    i128::try_from(v).ok().map(|n| Self::Neg(-n))
+                }
+            }
+            Self::Neg(n) => Some(Self::NonNeg(n.unsigned_abs())),
+        }
+    }
+
+    fn checked_sub_one(self) -> Option<Self> {
+        match self {
+            Self::NonNeg(0) => Some(Self::Neg(-1)),
+            Self::NonNeg(v) => Some(Self::NonNeg(v - 1)),
+            Self::Neg(n) => n.checked_sub(1).map(Self::Neg),
+        }
+    }
+
+    fn to_bits(self, bw: u32) -> u128 {
+        let mask = if bw == 0 {
+            0
+        } else if bw >= 128 {
+            u128::MAX
+        } else {
+            (1u128 << bw) - 1
+        };
+        match self {
+            Self::NonNeg(v) => v & mask,
+            Self::Neg(n) => (n as u128) & mask,
+        }
+    }
+}
+
+impl Ord for EnumInt129 {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        use std::cmp::Ordering;
+        match (*self, *other) {
+            (Self::Neg(a), Self::Neg(b)) => a.cmp(&b),
+            (Self::NonNeg(a), Self::NonNeg(b)) => a.cmp(&b),
+            (Self::Neg(_), Self::NonNeg(_)) => Ordering::Less,
+            (Self::NonNeg(_), Self::Neg(_)) => Ordering::Greater,
+        }
+    }
+}
+
+impl PartialOrd for EnumInt129 {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl std::fmt::Display for EnumInt129 {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match *self {
+            Self::Neg(n) => write!(f, "{n}"),
+            Self::NonNeg(v) => write!(f, "{v}"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct EnumIntDomain {
+    bw: u32,
+    lo: EnumInt129,
+    hi: EnumInt129,
+}
+
+impl EnumIntDomain {
+    fn unsigned(bw: u32) -> Self {
+        let max = if bw >= 128 {
+            u128::MAX
+        } else {
+            (1u128 << bw) - 1
+        };
+        Self {
+            bw,
+            lo: EnumInt129::NonNeg(0),
+            hi: EnumInt129::NonNeg(max),
+        }
+    }
+
+    fn signed(bw: u32) -> Self {
+        let max = i128::MAX >> (128 - bw);
+        Self {
+            bw,
+            lo: EnumInt129::from_i128(!max),
+            hi: EnumInt129::from_i128(max),
+        }
+    }
+
+    fn width_mask(self) -> u128 {
+        if self.bw == 0 {
+            0
+        } else if self.bw >= 128 {
+            u128::MAX
+        } else {
+            (1u128 << self.bw) - 1
+        }
+    }
+
+    /// Convert an inclusive domain-checked interval `[lo..=hi]` into 1 or 2 unsigned
+    /// `bw`-bit intervals inside `0..=width_mask()`.
+    fn inclusive_range_to_bit_intervals(
+        self,
+        lo: EnumInt129,
+        hi: EnumInt129,
+    ) -> Vec<(u128, u128)> {
+        let wmask = self.width_mask();
+        match (lo, hi) {
+            (EnumInt129::NonNeg(a), EnumInt129::NonNeg(b)) => vec![(a & wmask, b & wmask)],
+            (EnumInt129::Neg(a), EnumInt129::Neg(b)) => {
+                vec![((a as u128) & wmask, (b as u128) & wmask)]
+            }
+            (EnumInt129::Neg(a), EnumInt129::NonNeg(b)) => {
+                fcu::normalize_bit_ranges(vec![(0, b & wmask), ((a as u128) & wmask, wmask)], wmask)
+            }
+            (EnumInt129::NonNeg(_), EnumInt129::Neg(_)) => Vec::new(),
+        }
+    }
+}
+
+fn enum_int_domain_of_term(
+    pool: &semantic_pool::SemanticPool,
+    t: TermId,
+    target_pointer_bits: u32,
+) -> Option<EnumIntDomain> {
+    match pool.view(t) {
+        TermData::Primitive(Primitive::Bool) => Some(EnumIntDomain::unsigned(1)),
+        TermData::Primitive(Primitive::U8) => Some(EnumIntDomain::unsigned(8)),
+        TermData::Primitive(Primitive::I8) => Some(EnumIntDomain::signed(8)),
+        TermData::Primitive(Primitive::U16) => Some(EnumIntDomain::unsigned(16)),
+        TermData::Primitive(Primitive::I16) => Some(EnumIntDomain::signed(16)),
+        TermData::Primitive(Primitive::U32) => Some(EnumIntDomain::unsigned(32)),
+        TermData::Primitive(Primitive::I32) => Some(EnumIntDomain::signed(32)),
+        TermData::Primitive(Primitive::U64) => Some(EnumIntDomain::unsigned(64)),
+        TermData::Primitive(Primitive::I64) => Some(EnumIntDomain::signed(64)),
+        TermData::Primitive(Primitive::Usize) => Some(EnumIntDomain::unsigned(target_pointer_bits)),
+        TermData::Primitive(Primitive::Isize) => Some(EnumIntDomain::signed(target_pointer_bits)),
+        TermData::Primitive(Primitive::U128) => Some(EnumIntDomain::unsigned(128)),
+        TermData::Primitive(Primitive::I128) => Some(EnumIntDomain::signed(128)),
+        TermData::Primitive(Primitive::SizedInt { signed, width })
+            if width > 0 && width <= 128 =>
+        {
+            if signed {
+                Some(EnumIntDomain::signed(width.into()))
+            } else {
+                Some(EnumIntDomain::unsigned(width.into()))
+            }
+        }
+        TermData::Primitive(Primitive::BitVec(w)) if w > 0 && w <= 128 => {
+            Some(EnumIntDomain::unsigned(w))
+        }
+        _ => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_enum_int_pattern(
+    exec: &FcuElabExecutor,
+    pt: &mut PerThread<'_>,
+    decl: DeclId,
+    file_id: fcu::FileId,
+    file: &crate::hir_repr::OwnedFileHir,
+    pat_id: crate::hir_repr::OwnedPatId,
+    scope: &TypeEvalScope,
+    dom: EnumIntDomain,
+    variant_name: &str,
+    variant_span: fcu::SourceSpan,
+    binding_name: &mut Option<String>,
+) -> ElabResult<Vec<(u128, u128)>> {
+    use crate::hir_repr::OwnedPatternKind;
+    let wmask = dom.width_mask();
+    let emit_pat_err = |pt: &mut PerThread<'_>, msg: String| -> ElabError {
+        ElabError::Failed(pt.fcu.diags.emit(
+            AnalUnit::nominal_header(decl),
+            file_id,
+            variant_span,
+            Severity::Error,
+            Some(2105),
+            msg,
+        ))
+    };
+    let pat = &file.pat(pat_id).kind;
+    match pat {
+        OwnedPatternKind::Binding { name, sub, .. } => {
+            if binding_name.is_some() {
+                return Err(emit_pat_err(
+                    pt,
+                    format!(
+                        "enum variant `{variant_name}` pattern may bind at most one payload name"
+                    ),
+                ));
+            }
+            *binding_name = Some(name.clone());
+            if let Some(inner) = sub {
+                eval_enum_int_pattern(
+                    exec,
+                    pt,
+                    decl,
+                    file_id,
+                    file,
+                    *inner,
+                    scope,
+                    dom,
+                    variant_name,
+                    variant_span,
+                    binding_name,
+                )
+            } else {
+                Ok(vec![(0, wmask)])
+            }
+        }
+        OwnedPatternKind::Typed(inner, _ty_expr) => eval_enum_int_pattern(
+            exec,
+            pt,
+            decl,
+            file_id,
+            file,
+            *inner,
+            scope,
+            dom,
+            variant_name,
+            variant_span,
+            binding_name,
+        ),
+        OwnedPatternKind::Wild => Ok(vec![(0, wmask)]),
+        OwnedPatternKind::Const(cexpr) | OwnedPatternKind::Comptime(cexpr) => {
+            let (parsed_val, explicit_bv_width) =
+                extract_const_enum_int129(exec, pt, file, *cexpr, scope);
+            let Some(val) = parsed_val else {
+                return Err(emit_pat_err(
+                    pt,
+                    format!(
+                        "pattern value for enum variant `{variant_name}` must evaluate to an integer or `BitVec` constant"
+                    ),
+                ));
+            };
+            if let Some(ebw) = explicit_bv_width
+                && ebw > dom.bw
+            {
+                return Err(emit_pat_err(
+                    pt,
+                    format!(
+                        "pattern `BitVec` value for variant `{variant_name}` has width {ebw} bits, exceeding `.base_type` width {} bits",
+                        dom.bw
+                    ),
+                ));
+            }
+            if val < dom.lo || val > dom.hi {
+                return Err(emit_pat_err(
+                    pt,
+                    format!(
+                        "pattern value `{val}` for variant `{variant_name}` is out of range for `.base_type` ({}..={})",
+                        dom.lo, dom.hi
+                    ),
+                ));
+            }
+            let bits = val.to_bits(dom.bw);
+            Ok(vec![(bits, bits)])
+        }
+        OwnedPatternKind::Range {
+            start,
+            end,
+            inclusive,
+        } => {
+            let lo_val = if let Some(sexpr) = start {
+                let (parsed, _) = extract_const_enum_int129(exec, pt, file, *sexpr, scope);
+                let Some(v) = parsed else {
+                    return Err(emit_pat_err(
+                        pt,
+                        format!(
+                            "range lower bound for enum variant `{variant_name}` must evaluate to a constant integer"
+                        ),
+                    ));
+                };
+                if v < dom.lo || v > dom.hi {
+                    return Err(emit_pat_err(
+                        pt,
+                        format!(
+                            "range lower bound `{v}` for variant `{variant_name}` is out of range for `.base_type` ({}..={})",
+                            dom.lo, dom.hi
+                        ),
+                    ));
+                }
+                v
+            } else {
+                dom.lo
+            };
+            let hi_val = if let Some(eexpr) = end {
+                let (parsed, _) = extract_const_enum_int129(exec, pt, file, *eexpr, scope);
+                let Some(v) = parsed else {
+                    return Err(emit_pat_err(
+                        pt,
+                        format!(
+                            "range upper bound for enum variant `{variant_name}` must evaluate to a constant integer"
+                        ),
+                    ));
+                };
+                if v < dom.lo || v > dom.hi {
+                    return Err(emit_pat_err(
+                        pt,
+                        format!(
+                            "range upper bound `{v}` for variant `{variant_name}` is out of range for `.base_type` ({}..={})",
+                            dom.lo, dom.hi
+                        ),
+                    ));
+                }
+                if *inclusive {
+                    v
+                } else {
+                    let Some(adj) = v.checked_sub_one() else {
+                        return Ok(Vec::new());
+                    };
+                    if adj < dom.lo {
+                        return Ok(Vec::new());
+                    }
+                    adj
+                }
+            } else {
+                dom.hi
+            };
+            if lo_val > hi_val {
+                return Ok(Vec::new());
+            }
+            Ok(dom.inclusive_range_to_bit_intervals(lo_val, hi_val))
+        }
+        OwnedPatternKind::Or(alts) => {
+            let mut acc = Vec::new();
+            for &alt in alts {
+                let mut alt_bind = None;
+                let sub = eval_enum_int_pattern(
+                    exec,
+                    pt,
+                    decl,
+                    file_id,
+                    file,
+                    alt,
+                    scope,
+                    dom,
+                    variant_name,
+                    variant_span,
+                    &mut alt_bind,
+                )?;
+                if alt_bind.is_some() {
+                    return Err(emit_pat_err(
+                        pt,
+                        format!(
+                            "bind `as` outside `or` in enum variant `{variant_name}` (e.g. `(a or b) as raw`)"
+                        ),
+                    ));
+                }
+                acc.extend(sub);
+            }
+            Ok(fcu::normalize_bit_ranges(acc, wmask))
+        }
+        OwnedPatternKind::Not(inner) => {
+            let mut inner_bind = None;
+            let sub = eval_enum_int_pattern(
+                exec,
+                pt,
+                decl,
+                file_id,
+                file,
+                *inner,
+                scope,
+                dom,
+                variant_name,
+                variant_span,
+                &mut inner_bind,
+            )?;
+            if inner_bind.is_some() {
+                return Err(emit_pat_err(
+                    pt,
+                    format!(
+                        "bind `as` outside `not` in enum variant `{variant_name}` (e.g. `(not ...) as raw`)"
+                    ),
+                ));
+            }
+            Ok(fcu::complement_bit_ranges(&sub, wmask))
+        }
+        _ => Err(emit_pat_err(
+            pt,
+            format!(
+                "unsupported pattern form on integer-backed enum variant `{variant_name}`; expected bitvec, integer constant, range (`..`/`..=`), `or`, `not`, or `as` binding"
+            ),
+        )),
+    }
+}
+
+fn extract_const_enum_int129(
     exec: &FcuElabExecutor,
     pt: &mut PerThread<'_>,
     file: &crate::hir_repr::OwnedFileHir,
     cexpr: crate::hir_repr::OwnedExprId,
     scope: &TypeEvalScope,
-) -> (Option<i128>, Option<u32>) {
+) -> (Option<EnumInt129>, Option<u32>) {
     let eff = match &file.expr(cexpr).kind {
         crate::hir_repr::OwnedExprKind::LiteralConversion { literal, .. } => *literal,
         _ => cexpr,
@@ -1774,7 +2235,7 @@ fn extract_const_enum_int_val(
             &file.expr(ie).kind
         {
             return (
-                crate::patterns::parse_int_pattern_literal(s),
+                crate::patterns::parse_uint_pattern_literal(s).map(EnumInt129::NonNeg),
                 bitvec_literal_bit_width(s),
             );
         }
@@ -1785,13 +2246,13 @@ fn extract_const_enum_int_val(
                 TermData::ValBitVec(bv) => Some(bv.width),
                 _ => None,
             };
-            return (term_to_enum_encoding_i128(&pt.fcu.pool, val_term), bv_w);
+            return (term_to_enum_encoding_int129(&pt.fcu.pool, val_term), bv_w);
         }
         return (None, None);
     }
-    let direct: Option<i128> = match &file.expr(eff).kind {
+    let direct: Option<EnumInt129> = match &file.expr(eff).kind {
         crate::hir_repr::OwnedExprKind::Lit(crate::hir_repr::OwnedLit::Integer(s)) => {
-            crate::patterns::parse_int_pattern_literal(s)
+            crate::patterns::parse_uint_pattern_literal(s).map(EnumInt129::NonNeg)
         }
         crate::hir_repr::OwnedExprKind::Unary(crate::hir_repr::OwnedUnOp::Neg, inner_e) => {
             let ie = match &file.expr(*inner_e).kind {
@@ -1801,7 +2262,8 @@ fn extract_const_enum_int_val(
             if let crate::hir_repr::OwnedExprKind::Lit(crate::hir_repr::OwnedLit::Integer(s)) =
                 &file.expr(ie).kind
             {
-                crate::patterns::parse_int_pattern_literal(s).map(|x| x.saturating_neg())
+                crate::patterns::parse_uint_pattern_literal(s)
+                    .and_then(|v| EnumInt129::NonNeg(v).checked_neg())
             } else {
                 None
             }
@@ -1821,21 +2283,24 @@ fn extract_const_enum_int_val(
             TermData::ValBitVec(bv) => Some(bv.width),
             _ => None,
         };
-        return (term_to_enum_encoding_i128(&pt.fcu.pool, val_term), bv_w);
+        return (term_to_enum_encoding_int129(&pt.fcu.pool, val_term), bv_w);
     }
     (None, None)
 }
 
-fn term_to_enum_encoding_i128(pool: &semantic_pool::SemanticPool, term: TermId) -> Option<i128> {
+fn term_to_enum_encoding_int129(
+    pool: &semantic_pool::SemanticPool,
+    term: TermId,
+) -> Option<EnumInt129> {
     match pool.view(term) {
-        TermData::ValBool(b) => Some(i128::from(b)),
+        TermData::ValBool(b) => Some(EnumInt129::NonNeg(u128::from(b))),
         TermData::ValInt(big) => {
             let mut end = big.limbs.len();
             while end > 0 && big.limbs[end - 1] == 0 {
                 end -= 1;
             }
             if end == 0 {
-                return Some(0);
+                return Some(EnumInt129::NonNeg(0));
             }
             if end > 4 {
                 return None;
@@ -1845,15 +2310,13 @@ fn term_to_enum_encoding_i128(pool: &semantic_pool::SemanticPool, term: TermId) 
                 mag |= (limb as u128) << (idx * 32);
             }
             if !big.negative {
-                i128::try_from(mag).ok()
-            } else if mag == (i128::MIN as u128) {
-                Some(i128::MIN)
+                Some(EnumInt129::NonNeg(mag))
             } else {
-                i128::try_from(mag).ok().map(|x| -x)
+                EnumInt129::NonNeg(mag).checked_neg()
             }
         }
         TermData::ValBitVec(bv) => {
-            if bv.width > 127 {
+            if bv.width > 128 {
                 return None;
             }
             let mut val = 0u128;
@@ -1865,7 +2328,7 @@ fn term_to_enum_encoding_i128(pool: &semantic_pool::SemanticPool, term: TermId) 
             } else {
                 (1u128 << bv.width) - 1
             };
-            i128::try_from(val & mask).ok()
+            Some(EnumInt129::NonNeg(val & mask))
         }
         _ => None,
     }

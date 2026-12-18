@@ -259,7 +259,9 @@ impl Parser<'_> {
                 TokenKind::LBracket => p.try_list_pattern(),
                 TokenKind::LParen => p.try_tuple_pattern(),
                 TokenKind::LBrace => p.try_record_pattern(option),
-                TokenKind::SeparatedLt(OpPostfix::EMPTY) => p.try_pattern_from_expr(),
+                TokenKind::Lt | TokenKind::SeparatedLt(OpPostfix::EMPTY) => {
+                    p.try_pattern_from_expr()
+                }
 
                 TokenKind::Ref => {
                     p.eat_tokens(1);
@@ -753,17 +755,21 @@ impl Parser<'_> {
         })
     }
 
-    /// 尝试解析从表达式构建的模式 < expr >
+    /// 尝试解析从表达式构建的模式 `<expr>` 或 `< expr >`
     fn try_pattern_from_expr(&mut self) -> ParseResult {
-        self.scoped_with_expected_prefix(&[TokenKind::SeparatedLt(OpPostfix::EMPTY)], |p| {
-            p.eat_tokens(1);
+        self.scoped(|p| {
+            if !p.eat_token(TokenKind::SeparatedLt(OpPostfix::EMPTY))
+                && !p.eat_token(TokenKind::Lt)
+            {
+                return Ok(0);
+            }
 
             let mut option = super::expressions::ExprOption::new();
             option.stop_at_pattern_gt = true;
             let expr = match p.try_expr_with_option(option)? {
                 0 => {
                     return Err(ParseError::invalid_syntax(
-                        "Expected an expression after ` < `".to_string(),
+                        "Expected an expression after `<`".to_string(),
                         p.peek_next_token().kind,
                         p.next_token_span(),
                     ));
@@ -771,9 +777,11 @@ impl Parser<'_> {
                 node => node,
             };
 
-            if !p.eat_token(TokenKind::SeparatedGt(OpPostfix::EMPTY)) {
+            if !p.eat_token(TokenKind::SeparatedGt(OpPostfix::EMPTY))
+                && !p.eat_token(TokenKind::Gt)
+            {
                 return Err(ParseError::invalid_syntax(
-                    "Expected ` > ` after expression".to_string(),
+                    "Expected `>` after expression".to_string(),
                     p.peek_next_token().kind,
                     p.next_token_span(),
                 ));

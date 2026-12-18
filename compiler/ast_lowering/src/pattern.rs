@@ -681,6 +681,23 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
                             _,
                             children,
                         )) => children[0],
+                        Some((
+                            NodeKind::BitVecBinPattern
+                            | NodeKind::BitVecOctPattern
+                            | NodeKind::BitVecHexPattern,
+                            _,
+                            children,
+                        )) => match self.ast.get_multi_child_slice(children[0]) {
+                            Some([single])
+                                if self
+                                    .ast
+                                    .get_node(*single)
+                                    .is_some_and(|(k, _, _)| k == NodeKind::Int) =>
+                            {
+                                *single
+                            }
+                            _ => node,
+                        },
                         _ => node,
                     };
                     let value = self.lower_expr(ExprContext::PatternConstant, node);
