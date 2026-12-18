@@ -1238,3 +1238,25 @@ test inherited_quote_uses_receiver_carrier_or_static_identity {
         lower_body(fc.ref, body.ref, summary.ref, words, logical(decl), physical(decl), open.as_slice());
     std.panic.assert(bad matches error IirVerifyErr.DanglingRuntimeEnv);
 }
+
+test abstract_inline_iteration_requires_specialization {
+    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let owner = fc.decls.add();
+    var b = BodyIrBuilder<>.new(owner);
+    let t = TypeRef.pure_core(TermId.ty_void);
+    let step = b.push_expr(RawOp.unit, 0u64, t);
+    let root = b.push_expr(RawOp.inline_control, step.raw_u32().as(u64), t);
+    let body = b.finish(root).unwrap();
+    let summary = certificate();
+    let result =
+        lower_body(
+            fc.ref,
+            body.ref,
+            summary.ref,
+            Slice<u32>.empty(),
+            logical(owner),
+            physical(owner),
+            Slice<TypeRef>.empty(),
+        );
+    std.panic.assert(result matches error IirVerifyErr.PendingComptimeType);
+}

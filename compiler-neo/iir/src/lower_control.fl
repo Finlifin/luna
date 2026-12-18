@@ -76,7 +76,9 @@ impl:control Lower {
                 RawIirOp.return_op
             },
             .scope { op, child } => {
-                return self.visit(child) while op == RawOp.inline_control;
+                -- This is the definition-checking region for a symbolic
+                -- iteration, never a single executable iteration.
+                return error IirVerifyErr.PendingComptimeType while op == RawOp.inline_control;
 
                 let kind = if op == RawOp.unsafe_scope {
                     RawIirOp.unsafe_scope

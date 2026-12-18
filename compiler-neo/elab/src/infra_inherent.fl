@@ -53,9 +53,51 @@ fn from_fact(b: *Binder, fact: HirNodeId, ty: TermId, symbol: ?SymId) -> !ElabEr
     Evidence.category(.product)
 }
 
+-- A deferred producer can guarantee a category for its named result.
+-- This does not expose a constructor, arity, or any individual fields.
+fn result_category(b: *Binder, ty: TermId) -> !ElabErr ?Evidence {
+    let fc = b.fc.*;
+    let pool = fc.pool;
+    return null while pool.tag_of(ty) != RawTermTag.comptime_call
+        or pool.extra_word(ty, 1usize) != TermId.ty_type.raw_u32();
+    let decl? = DeclId.new(pool.extra_word(ty, 0usize).unwrap()) else { return null; }
+    let source? = b.input.*.for_decl(decl) else { return null; }
+    var producer = Binder.open(fc, source, decl)!;
+    let owner = producer.owner;
+    return null while not owner.modifiers.is_comptime or not owner.modifiers.is_pure;
+    let h = source.hir;
+    let result? = producer.ref.expression(owner.node, 0usize) else { return null; }
+    let .expr(e) = h.element(result).unwrap() else { return null; }
+    return null while h.expr_tag(e) != .binary
+        or fc.strings.get(h.node(result).unwrap().token.unwrap_or(SymId.empty)) != ":";
+    let name? = h.node(producer.ref.child(result, 0usize)!).unwrap().name else { return null; }
+
+    for i in 0usize..h.node(owner.node).unwrap().children.len_usize() {
+        let edge = producer.ref.child(owner.node, i)!;
+        let clause = h.node(edge).unwrap();
+        continue while not (clause.element matches .clause(.ensures_clause));
+        for j in 0usize..clause.children.len_usize() {
+            let fact = producer.ref.child(edge, j)!;
+            let node = h.node(fact).unwrap();
+            let .expr(k) = node.element else { continue; }
+            continue while h.expr_tag(k) != .call or node.children.len != 2u32;
+            let operand = h.node(producer.ref.child(fact, 1usize)!).unwrap();
+            let .expr(arg) = operand.element else { continue; }
+            continue while h.expr_tag(arg) != .path or operand.name != name;
+            let head = producer.ref.child(fact, 0usize)!;
+            let .test_type(axis)? = type_members.resolve(producer.ref, head)! else { continue; }
+            return Evidence.category(.product) while axis == type_members.PRODUCT;
+        }
+    }
+    null
+}
+
 fn evidence(b: *Binder, ty: TermId, symbol: ?SymId) -> !ElabErr ?Evidence {
     if infra_reflect.head(b.fc.*, ty).is_some() {
         return Evidence.known(ty);
+    }
+    if result_category(b, ty)! is category? do {
+        return category;
     }
     let hir = b.input.hir.*;
     let item = b.owner.node.*;

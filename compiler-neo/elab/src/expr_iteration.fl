@@ -549,9 +549,14 @@ impl:iteration Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
                 steps.push(step);
             }
         } else {
-            return error ElabErr.UnresolvedMandatoryObligation while self.phase() != .comptime_phase;
-
-            let (step, scope) = self.tuple_step(n, parts, once.value, label, history, null, 0usize)!;
+            -- Check one abstract delivery under the positive shape fact.
+            -- Its ordinal is rigid. A concrete expansion must replace
+            -- this region before either execution or code generation.
+            let parent = self.checking_inline.*;
+            self.checking_inline.* = true;
+            let abstract_step = self.tuple_step(n, parts, once.value, label, history, null, 0usize);
+            self.checking_inline.* = parent;
+            let (step, scope) = abstract_step!;
             history = scope.history;
             exits = scope.has_exit;
             steps.push(step);
@@ -910,4 +915,22 @@ test tuple_iteration_each_expansion_has_lexical_exit_targets {
         "else {0u32} }";
     let checked = loop_source(source).unwrap();
     std.panic.assert_eq(literals.literal_index(checked.ref, ExprId.new(0u32).unwrap()).unwrap(), 42u64);
+}
+
+test deferred_iteration_requires_the_producers_own_result_fact {
+    let body =
+        loop_source(
+            "pure comptime fn Build(n: str) -> R: Type where ensures Type.predicates.is_tuple(R) "
+            "{ Product<u8, bool> } fn visit(comptime n: str, v: defer Build(n)) { "
+            "inline for (i, x) in v'tuple_indexed { let t = x'type; } }",
+        )
+            .unwrap();
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.inline_control));
+    let bad =
+        loop_source(
+            "pure comptime fn Build(n: str) -> R: Type where ensures Type.predicates.is_tuple(Product<u8>) "
+            "{ u32 } fn visit(comptime n: str, v: defer Build(n)) { "
+            "inline for (i, x) in v'tuple_indexed {} }",
+        );
+    std.panic.assert(bad matches error ElabErr.InvalidType);
 }
