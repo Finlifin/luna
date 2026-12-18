@@ -124,7 +124,12 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             let a = fc.pool.env_atom(t.env, i).unwrap();
             let source: EnvDeliverySource = a.kind match {
                 .rigid_param => .from_env_param(a.payload_b.as(u16)),
-                .local_slot => .from_local_value(a.payload_a),
+                .local_slot =>
+                    a.payload_b match {
+                        0u32 => .from_local_value(a.payload_a),
+                        1u32 => .from_local_addr(a.payload_a),
+                        _ => return error ElabErr.InvalidType,
+                    },
                 _ => return error ElabErr.InvalidType,
             }
             plans.push(RuntimeDelivery { target_hole: i.as(u16), source: source });
@@ -500,6 +505,17 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         }
         let qualified = self.qualifier(base)!;
         let origin = if qualified.is_some() { self.child(self.node(base), 0usize)! } else { base }
+
+        -- A static method invoked through a locally instantiated type
+        -- needs the complete binding environment. A TYPE_VALUE expression
+        -- only carries the frozen core.
+        if self.phase() == .runtime_phase and self.kind(origin) == .nf_call {
+            let local = self.local_type(origin)!;
+            if fc.pool.sort(local.core) == .ty {
+                let key = n.name.ok_or(ElabErr.InvalidCall)!;
+                return self.lookup_method(id, base, qualified, key, local, null);
+            }
+        }
         let source = self.check(origin, null)!;
         if qualified.is_none() and self.is_dynamic(self.value_type(source)) {
             return Invocation { callee: source, receiver: source, dynamic: true }
@@ -521,8 +537,23 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                 }
             }
         }
-        var t = if static_call { ty(self.type_at(origin)!) } else { self.value_type(source) }
+        let t = if static_call { ty(self.type_at(origin)!) } else { self.value_type(source) }
         let receiver: ?ExprId = if static_call { null } else { source }
+        self.lookup_method(id, base, qualified, name, t, receiver)
+    }
+
+    fn lookup_method(
+        *self,
+        id: HirNodeId,
+        base: HirNodeId,
+        qualified: ?DeclId,
+        name: SymId,
+        subject: TypeRef,
+        receiver: ?ExprId,
+    ) -> !ElabErr Invocation {
+        let n = self.node(id);
+        var t = subject;
+        let static_call = receiver.is_none();
         for _ in 0usize..128usize {
             let arguments = if qualified is iface? do {
                 let target = self.child(self.node(base), 1usize)!;

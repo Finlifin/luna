@@ -25,17 +25,30 @@ struct RuntimeScope {
 }
 
 impl RuntimeScope {
-    fn origin(*self, pool: *luna_pool.SemanticPool<>, name: SymId) -> !ElabErr ?TermId {
+    -- The address of a slot is stable for the slot's lifetime, even if
+    -- the value stored there can change. Use the same address marker as
+    -- call argument delivery, and retain its pointer carrier for checking.
+    fn origin(*self, pool: *luna_pool.SemanticPool<>, name: SymId, .address: bool = false) -> !ElabErr ?TermId {
         var i = self.slots.len();
         while i != 0usize {
             i -= 1usize;
             let slot = self.slots[i].*;
             let entry = self.locals[slot.index()].*;
-            continue while entry.name != name or entry.is_env_param or entry.is_comptime;
-            return error ElabErr.InvalidType while entry.is_mutable or self.atoms.len() > u16.MAX.as(usize);
+            continue while entry.name != name;
+            if entry.is_env_param or entry.is_comptime {
+                return error ElabErr.InvalidType while address;
+                return null;
+            }
+            return error ElabErr.InvalidType while (entry.is_mutable and not address) or self.atoms.len() > u16.MAX.as(usize);
             let hole = pool.runtime_hole(self.atoms.len().as(u16));
-            self.atoms.push(RuntimeAtom.local_slot(slot.raw_u32()));
-            self.carriers.push(entry.ty.core);
+            var atom = RuntimeAtom.local_slot(slot.raw_u32());
+            var carrier = entry.ty.core;
+            if address {
+                atom.payload_b = 1u32;
+                carrier = pool.alloc_term(RawTermTag.POINTER, carrier.raw_u32());
+            }
+            self.atoms.push(atom);
+            self.carriers.push(carrier);
             return hole;
         }
         null
@@ -69,6 +82,12 @@ impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         var binder = sigs.Binder.open(fc, self.input.*, self.source_owner())!;
         binder.runtime_scope = scope.ref;
         binder.evidence = self.unit.*;
+        let args = self.field_arguments()!;
+        if not args.is_empty() {
+            binder.alias_args = args.as_slice();
+        } else if self.input.default_owner.*.is_none() and not self.unit.*.subst.is_empty() {
+            binder.alias_args = self.unit.*.subst.as_slice();
+        }
         let core = binder.resolve(id)!;
         let env = fc.pool.intern_env(scope.atoms.as_slice());
         fc.pool.try_instantiate(TypeRef.with_env(core, env), Slice<TypeRef>.empty()).unwrap()
@@ -247,4 +266,75 @@ test quote_arguments_accept_address_and_field_delivery {
             .unwrap();
     std.panic.assert(expr_tests.contains(b.ref, RawOp.FIELD));
     std.panic.assert(b.deliveries_slice()[0usize].source.* matches .from_local_value(0u32));
+}
+
+test local_address_identity_binds_the_slot_and_pointer_carrier {
+    var code = 0u16;
+    let b =
+        expr_tests
+            .program(
+                "struct Token where quote .tag: lift *u32 = default {} fn f() { var n = 0u32; let t: Token<.tag = n.ref> = Token<.tag = n.ref> {}; }",
+                code.ref,
+            )
+            .unwrap();
+    std.panic.assert(b.locals_slice()[1usize].ty.*.has_runtime_env());
+}
+
+test local_address_identity_rejects_mismatched_pointees {
+    var code = 0u16;
+    let b =
+        expr_tests
+            .program(
+                "struct Token where quote .tag: lift *u32 = default {} fn f() { var n = 0u16; let t: Token<.tag = n.ref> = Token<.tag = n.ref> {}; }",
+                code.ref,
+            );
+    std.panic.assert(b matches error ElabErr.TypeMismatch);
+}
+
+test local_address_identity_rejects_distinct_origins {
+    var code = 0u16;
+    let b =
+        expr_tests
+            .program(
+                "struct Token where quote .tag: lift *u32 = default {} fn f() { var n = 0u32; var m = 0u32; let t: Token<.tag = n.ref> = Token<.tag = m.ref> {}; }",
+                code.ref,
+            );
+    std.panic.assert(b matches error ElabErr.TypeMismatch);
+}
+
+test local_address_identity_uses_a_global_for_static_storage {
+    var code = 0u16;
+    let b =
+        expr_tests
+            .program(
+                "static origin: u32 = 5u32; struct Token where quote .tag: lift *u32 = origin.ref {} fn f() { let t: Token<.tag = origin.ref> = Token<> {}; }",
+                code.ref,
+            )
+            .unwrap();
+    std.panic.assert(not b.locals_slice()[0usize].ty.*.has_runtime_env());
+}
+
+test local_address_identity_reaches_static_and_trait_dispatch {
+    var code = 0u16;
+    let b = expr_tests
+        .program(
+            "struct Token where quote .tag:lift *u32 = default {} trait Read { fn read(*self) -> bool; } impl Read for Token<.tag = p> where quote p:lift *u32 { fn read(*self) -> bool { true } } impl Token<.tag = p> where quote p:lift *u32 { fn make() -> Self { Self {} } } fn f() -> bool { var n = 0u32; let t: Token<.tag=n.ref> = Token<.tag=n.ref>.make(); t.as(Read).read() }",
+            code.ref,
+        )! {
+        reason => std.panic.panic("method dispatch {} {format: .debug}", code, reason),
+    }
+    let entries = b.deliveries_slice();
+    std.panic.assert(not entries.is_empty());
+    std.panic.assert(entries[entries.len() - 1usize].source.* matches .from_local_addr(0u32));
+}
+
+test local_address_identity_checks_global_carriers_before_erasing_addresses {
+    var code = 0u16;
+    let mismatch =
+        expr_tests
+            .program("static origin: u16 = 5u16; struct Token where quote .tag: lift *u32 = origin.ref {} fn f() { let t = Token<> {}; }", code.ref);
+    std.panic.assert(mismatch matches error ElabErr.TypeMismatch);
+    let value =
+        expr_tests.program("static origin: u32 = 5u32; struct Token where quote tag: lift u32 {} fn f() { let t = Token<origin.ref> {}; }", code.ref);
+    std.panic.assert(value matches error ElabErr.TypeMismatch);
 }

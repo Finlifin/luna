@@ -101,6 +101,24 @@ impl:types Binder {
             }
         }
         ty match {
+            .refer => {
+                let base = self.child(id, 0usize)!;
+                let row = input.hir.node(base).unwrap();
+                let .expr(expr) = row.element else { return error ElabErr.InvalidType; }
+                let kind = input.hir.expr_tag(expr).unwrap();
+                if kind matches .resolved_local or .resolved_param or .path {
+                    if self.runtime_scope.* is live? do {
+                        let name = row.name.ok_or(ElabErr.InvalidType)!;
+                        if live.origin(pool, name, .address = true)! is hole? do {
+                            return hole;
+                        }
+                    }
+                    return error ElabErr.InvalidType while kind != .path;
+                }
+                return error ElabErr.InvalidType while not (kind matches .resolved_def or .path or .projection);
+                return error ElabErr.InvalidType while kind == .projection and input.resolved(base).is_none();
+                self.address(base)
+            },
             .resolved_local => self.local_term(node.name.ok_or(ElabErr.InvalidType)!),
             .path or .resolved_def or .resolved_clause_param or .resolved_param or .projection or .symbol => {
                 let name? = node.name else { return error ElabErr.InvalidType; }

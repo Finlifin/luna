@@ -7,6 +7,25 @@ use unit_elab.ElabErr;
 
 fn has(flags: u16, mask: u16) -> bool = builtin.math.bit_and(flags, mask) != 0u16;
 
+-- Address syntax and storage identity are deliberately independent.
+-- A static and its address denote one storage declaration but have
+-- different carriers. Keep that evidence only until argument checking.
+struct AddressArgument {
+    named: bool,
+    position: usize,
+    carrier: TermId,
+}
+
+derive Copy, Clone for AddressArgument;
+
+fn address_at(addresses: Slice<AddressArgument>, named: bool, position: usize) -> ?TermId {
+    for i in 0usize..addresses.len() {
+        let item = addresses[i].*;
+        return item.carrier while item.named == named and item.position == position;
+    }
+    null
+}
+
 impl:binders Binder {
     fn parameter(*self, id: HirNodeId) -> !ElabErr TermId {
         let hir = self.input.hir.*;
@@ -139,19 +158,56 @@ impl:binders Binder {
         }
     }
 
-    fn actuals(*self, id: HirNodeId, args: *Vec<TermId>, names: *Vec<SymId>, named: *Vec<TermId>) -> !ElabErr void {
+    fn address_carrier(*self, id: HirNodeId, value: TermId) -> !ElabErr ?TermId {
+        let fc = self.fc.*;
+        return null while fc.pool.tag_of(value) != RawTermTag.RUNTIME_GLOBAL;
+        let hir = self.input.hir.*;
+        let .expr(e) = hir.element(id).unwrap() else { return null; }
+        return null while hir.expr_tag(e) != .refer;
+        let storage = DeclId.new(fc.pool.data_of(value)).ok_or(ElabErr.InvalidType)!;
+        let published = fc.signature(storage)! {
+            _ => return error ElabErr.InvalidDeclaration,
+        }
+        let pointee = if published is sig? do {
+            sig.term()
+        } else {
+            var declaration = self.nested(storage)!;
+            let annotation = declaration.ref.expression(declaration.owner.node, 0usize).ok_or(ElabErr.UnresolvedMandatoryObligation)!;
+            declaration.ref.resolve(annotation)!
+        }
+        fc.pool.alloc_term(RawTermTag.POINTER, pointee.raw_u32())
+    }
+
+    fn actuals(
+        *self,
+        id: HirNodeId,
+        args: *Vec<TermId>,
+        names: *Vec<SymId>,
+        named: *Vec<TermId>,
+        .addresses: ?*Vec<AddressArgument> = null,
+    ) -> !ElabErr void {
         let input = self.input.*;
         let node = input.hir.node(id).unwrap();
         for i in 1usize..node.children.len_usize() {
             let edge = self.child(id, i)!;
             let arg = input.hir.node(edge).unwrap();
-            arg.element match {
-                .clause(.named_argument) => {
-                    names.push(arg.name.ok_or(ElabErr.InvalidCall)!);
-                    named.push(self.resolve(self.child(edge, 0usize)!)!);
-                },
-                .clause(.expand_argument) => self.expand(self.resolve(self.child(edge, 0usize)!)!, args)!,
-                _ => args.push(self.resolve(edge)!),
+            if arg.element matches .clause(.expand_argument) {
+                self.expand(self.resolve(edge)!, args)!;
+                continue;
+            }
+            let keyword = arg.element matches .clause(.named_argument);
+            let source = if keyword { self.child(edge, 0usize)! } else { edge }
+            let value = self.resolve(source)!;
+            if addresses is out? do {
+                if self.address_carrier(source, value)! is carrier? do {
+                    out.push(AddressArgument { named: keyword, position: if keyword { named.len() } else { args.len() }, carrier: carrier });
+                }
+            }
+            if keyword {
+                names.push(arg.name.ok_or(ElabErr.InvalidCall)!);
+                named.push(value);
+            } else {
+                args.push(value);
             }
         }
     }
@@ -164,7 +220,8 @@ impl:binders Binder {
         var args = Vec<TermId>.new();
         var names = Vec<SymId>.new();
         var named = Vec<TermId>.new();
-        self.actuals(id, args.ref, names.ref, named.ref)!;
+        var addresses = Vec<AddressArgument>.new();
+        self.actuals(id, args.ref, names.ref, named.ref, .addresses = addresses.ref)!;
         if head.view is view? do {
             if view.kind == .builtin_sym {
                 return error ElabErr.InvalidCall while not names.is_empty();
@@ -178,7 +235,7 @@ impl:binders Binder {
             }
         }
         let decl? = reference(fc, input, callee, head.name.unwrap_or(SymId.EMPTY)) else { return error ElabErr.UnknownName; }
-        self.apply_terms(decl, args.as_slice(), names.as_slice(), named.as_slice())
+        self.apply_terms(decl, args.as_slice(), names.as_slice(), named.as_slice(), .addresses = addresses.as_slice())
     }
 
     -- Clause application is the same operation on a callable head and
@@ -193,11 +250,12 @@ impl:binders Binder {
         named: Slice<TermId>,
         values: *Vec<TypeRef>,
         substitutions: *Vec<TypeRef>,
+        .addresses: Slice<AddressArgument> = Slice<AddressArgument>.empty(),
     ) -> !ElabErr void
     where
         outcomes
             modify(self, binder, values, substitutions)
-                and read(args, names, named, .heap, .external)
+                and read(args, names, named, addresses, .heap, .external)
                 and write(.heap, .external)
                 and kill(.heap, .external)
                 and system(),
@@ -218,10 +276,12 @@ impl:binders Binder {
             }
             continue while not relevant;
             var chosen: ?TermId = null;
+            var address: ?TermId = null;
             for j in 0usize..names.len() {
                 continue while parameter.name != names[j].*;
                 return error ElabErr.InvalidCall while chosen.is_some();
                 chosen = named[j].*;
+                address = address_at(addresses, true, j);
                 used += 1usize;
             }
             if chosen.is_none() {
@@ -240,12 +300,14 @@ impl:binders Binder {
                         fc.pool.intern(RawTermTag.VAL_NOMINAL, 0u32, words.as_slice())
                     },
                     not has(parameter.flags, 128u16) and at < args.len() => {
+                        address = address_at(addresses, false, at);
                         at += 1usize;
                         args[at - 1usize].*
                     },
                     has(parameter.flags, 128u16) and parameter.children.len >= 2u32 => {
                         let default_node = scope.hir.child(edge, 1usize).unwrap();
                         let value = binder.resolve(default_node)!;
+                        address = binder.address_carrier(default_node, value)!;
                         fc.pool.subst_term(value, substitutions.as_slice()).core
                     },
                     else => return error ElabErr.InvalidCall,
@@ -257,13 +319,16 @@ impl:binders Binder {
                 if self.runtime_scope.* is live? do {
                     if fc.pool.tag_of(actual) == RawTermTag.HOLE {
                         let ordinal = fc.pool.data_of(actual)'bitvec[0..16].as(usize);
-                        let carrier = live.carriers.get(ordinal).ok_or(ElabErr.InvalidType)!;
-                        let formal = fc.pool.subst_term(binder.parameter(edge)!, substitutions.as_slice()).core;
-                        let raw = if fc.pool.tag_of(formal) == RawTermTag.LIFT { TermId.from_raw(fc.pool.data_of(formal)).unwrap() } else { formal }
-                        return error ElabErr.TypeMismatch while carrier != raw;
+                        address = live.carriers.get(ordinal).ok_or(ElabErr.InvalidType)!;
                     }
                 }
+                if address is carrier? do {
+                    let formal = fc.pool.subst_term(binder.parameter(edge)!, substitutions.as_slice()).core;
+                    let raw = if fc.pool.tag_of(formal) == RawTermTag.LIFT { TermId.from_raw(fc.pool.data_of(formal)).unwrap() } else { formal }
+                    return error ElabErr.TypeMismatch while carrier != raw;
+                }
             } else {
+                return error ElabErr.TypeMismatch while address.is_some();
                 substitutions.push(TypeRef.pure_core(actual));
             }
             values.push(TypeRef.pure_core(actual));
@@ -271,7 +336,14 @@ impl:binders Binder {
         return error ElabErr.InvalidCall while used != names.len() or at != args.len();
     }
 
-    fn apply_terms(*self, decl: DeclId, args: Slice<TermId>, names: Slice<SymId>, named: Slice<TermId>) -> !ElabErr TermId {
+    fn apply_terms(
+        *self,
+        decl: DeclId,
+        args: Slice<TermId>,
+        names: Slice<SymId>,
+        named: Slice<TermId>,
+        .addresses: Slice<AddressArgument> = Slice<AddressArgument>.empty(),
+    ) -> !ElabErr TermId {
         let input = self.input.*;
         let fc = self.fc.*;
         return error ElabErr.InvalidCall while names.len() != named.len();
@@ -299,7 +371,18 @@ impl:binders Binder {
             -- Angle application of an ordinary function binds its where
             -- clause only. Its positional arguments are supplied later.
             let function_value = entry.item_tag matches .fn_def or .fn_decl;
-            self.bind_arguments(binder.ref, formal_owner, not nominal and not function_value, args, names, named, values.ref, substitutions.ref)!;
+            self
+                .bind_arguments(
+                    binder.ref,
+                    formal_owner,
+                    not nominal and not function_value,
+                    args,
+                    names,
+                    named,
+                    values.ref,
+                    substitutions.ref,
+                    .addresses = addresses,
+                )!;
             if self.obligations.* is pending? do {
                 if requirements.constrained(scope, formal_owner) {
                     var inputs = Vec<TypeRef>.new();
