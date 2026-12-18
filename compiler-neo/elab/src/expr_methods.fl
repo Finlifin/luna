@@ -696,7 +696,12 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         }
 
         let source = self.check(origin, null)!;
-        if qualified.is_none() and self.is_dynamic(self.value_type(source)) {
+
+        -- Reachability constrains the producer's result. Select members
+        -- on the carried value but keep the original expression and env
+        -- so verification can still relocate and invalidate the borrow.
+        let carrier = self.value_operand(self.value_type(source)).ok_or(ElabErr.InvalidType)!;
+        if qualified.is_none() and self.is_dynamic(carrier) {
             return Invocation { callee: source, receiver: source, dynamic: true }
         }
 
@@ -720,7 +725,7 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             }
         }
 
-        let t = if static_call { ty(self.type_at(origin)!) } else { self.value_type(source) }
+        let t = if static_call { ty(self.type_at(origin)!) } else { carrier }
         let receiver: ?ExprId = if static_call { null } else { source }
         self.lookup_method(id, base, qualified, name, t, receiver)
     }
@@ -841,7 +846,7 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         let sig = self.callable(self.value_type(invocation.callee).core).ok_or(ElabErr.InvalidCall)!;
         return error ElabErr.InvalidCall while fc.pool.extra_word(sig, 1usize) == 0u32;
         let first = self.signature_term(sig, 2usize)!;
-        let actual = self.value_type(receiver);
+        let actual = self.value_operand(self.value_type(receiver)).ok_or(ElabErr.InvalidType)!;
         var call = invocation;
 
         -- A generic method keeps its own frame until its arguments

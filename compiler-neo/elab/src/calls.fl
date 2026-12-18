@@ -931,7 +931,8 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             return error ElabErr.InvalidCall while count == 0usize;
             let formal = self.signature_term(sig, 2usize)!;
             if not clauses.infer_runtime {
-                self.infer_argument(formal, self.value_type(receiver), metas, env)!;
+                let actual = self.value_operand(self.value_type(receiver)).ok_or(ElabErr.InvalidType)!;
+                self.infer_argument(formal, actual, metas, env)!;
             }
 
             if invoke.by_ref {

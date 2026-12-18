@@ -76,6 +76,17 @@ test killing_loaded_storage_preserves_the_owner_but_not_the_old_pointer {
     );
 }
 
+test borrowed_receiver_lookup_preserves_the_producing_calls_dependencies {
+    repair(
+        7302u16,
+        "struct Data {} impl Data { fn read(*self) -> u32 { 42u32 } } "
+        "pub fn hold(x:*Data) -> &x *Data { x } pub fn end(p:*Data) where outcomes kill(p) {} "
+        "fn run(x:*Data) -> u32 { let view=hold(x); end(x); view.read() }",
+        "struct Data {} impl Data { fn read(*self) -> u32 { 42u32 } } "
+        "pub fn hold(x:*Data) -> &x *Data { x } pub fn run(x:*Data) -> u32 { hold(x).read() }",
+    );
+}
+
 test indirect_calls_retain_the_purity_of_the_callable_type {
     repair(
         7304u16,
