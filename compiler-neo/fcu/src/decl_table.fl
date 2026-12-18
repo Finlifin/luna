@@ -19,6 +19,10 @@ pub struct DeclMeta {
     pub module: u32,
     pub exported: bool,
     pub transparent: bool,
+
+    -- The containing module index is shared by all its members.
+    -- Only the declaration introducing a namespace has this identity.
+    pub is_module: bool = false,
     pub kind: NominalKind = .structure,
     pub abi: ?SymId = null,
     pub c_variadic: bool = false,

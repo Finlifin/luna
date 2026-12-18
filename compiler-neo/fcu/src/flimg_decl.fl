@@ -27,6 +27,27 @@ const C_VARIADIC: u32 = 512u32;
 
 const INTRINSIC_ENUM: u32 = 1024u32;
 
+-- Bit eleven used to be reserved. A zero bit retains the original
+-- v4 interpretation of both the nominal role and all declaration flags.
+const MODULE: u32 = 2048u32;
+
+fn check_roles(attributes: u32, flags: u32, fields: u32) -> !FlimgErr void {
+    return error FlimgErr.InvalidRecord while attributes >= 2u32 * MODULE;
+    if attributes >= MODULE {
+        -- A module may carry package provenance, but never a storage
+        -- role, an operation ABI or any runtime fields.
+        let other = attributes % MODULE;
+        return error FlimgErr.InvalidRecord while (other != 0u32 and other != PACKAGE_SOURCE)
+            or flags > 1u32
+            or fields != 0u32;
+    } else if attributes >= INTRINSIC_ENUM {
+        return error FlimgErr.InvalidRecord while attributes % PACKAGE_SOURCE != role(.enumeration)
+            or attributes % INTRINSIC_ENUM >= C_VARIADIC;
+    } else {
+        return error FlimgErr.InvalidRecord while attributes >= C_VARIADIC and flags < 64u32;
+    }
+}
+
 fn role(kind: NominalKind) -> u32 {
     kind match {
         .structure => 0u32,
@@ -168,6 +189,10 @@ fn declarations(
             }
         }
 
+        if row.is_module {
+            kind += MODULE;
+        }
+        check_roles(kind, flags, row.fields.len)!;
         out.word(kind);
         out.word(fields);
         fields += row.fields.len;
@@ -312,13 +337,7 @@ impl:decl_access MappedFlimg {
         let vector = attributes % PACKAGE_SOURCE == role(.vector);
         return error FlimgErr.InvalidRecord while vector != (index + 1u32 == self.vector_binding.*)
             or (vector and col(v, 6usize) != 0u32);
-        return error FlimgErr.InvalidRecord while attributes >= 2u32 * INTRINSIC_ENUM;
-        if attributes >= INTRINSIC_ENUM {
-            return error FlimgErr.InvalidRecord while attributes % PACKAGE_SOURCE != role(.enumeration)
-                or attributes % INTRINSIC_ENUM >= C_VARIADIC;
-        } else {
-            return error FlimgErr.InvalidRecord while attributes >= C_VARIADIC and col(v, 2usize) < 64u32;
-        }
+        check_roles(attributes, col(v, 2usize), col(v, 6usize))!;
         let end =
             d.entry_count * STRIDE.as(u64)
                 + 4u64 * col(v, 18usize).as(u64)
@@ -398,7 +417,8 @@ impl:decl_access MappedFlimg {
             transparent: flags % 4u32 >= 2u32,
             abi: abi,
             c_variadic: col(v, 4usize) % INTRINSIC_ENUM >= C_VARIADIC,
-            intrinsic_enum: col(v, 4usize) >= INTRINSIC_ENUM,
+            intrinsic_enum: col(v, 4usize) % MODULE >= INTRINSIC_ENUM,
+            is_module: col(v, 4usize) >= MODULE,
             value_receiver: op == 5u8,
             operation_abi: if op == 0u8 or op == 5u8 { null } else { op - 1u8 },
             comptime_phase: flags % 8u32 >= 4u32,
@@ -561,6 +581,17 @@ test v4_keeps_layout_role_and_relocates_abi_names_without_changing_flags {
     std.panic.assert(not fc.upstream(imported).unwrap().owns_source(imported).unwrap());
     std.panic.assert(not fc.ref.decls.set_c_variadic(DeclId.new(2u32).unwrap()));
     std.fs.remove_file(path.as_str()).unwrap();
+}
+
+test module_predicate_preserves_v4_reserved_bit_checks {
+    check_roles(PACKAGE_SOURCE, 1u32, 0u32).unwrap();
+    check_roles(MODULE + PACKAGE_SOURCE, 1u32, 0u32).unwrap();
+    let invalid = [MODULE * 2u32, MODULE + role(.vector), MODULE + C_VARIADIC, MODULE + INTRINSIC_ENUM];
+    for i in 0usize..invalid.len() {
+        std.panic.assert(check_roles(invalid[i].*, 0u32, 0u32) matches error FlimgErr.InvalidRecord);
+    }
+    std.panic.assert(check_roles(MODULE, 0u32, 1u32) matches error FlimgErr.InvalidRecord);
+    std.panic.assert(check_roles(MODULE, 64u32, 0u32) matches error FlimgErr.InvalidRecord);
 }
 
 test indexed_vector_is_unique_even_with_valid_image_checksums {

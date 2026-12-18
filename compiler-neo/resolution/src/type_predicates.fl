@@ -42,6 +42,7 @@ pub fn type_kind(fc: *Fcu<>, t: TermId, axis: u32) -> ?bool {
                 _ => return null,
             }
 
+            return false while info.is_module;
             return info.kind == .product while axis == 13u32;
             if fc.decls.source(owner) is src? do {
                 let item = src.owner.item_tag;
@@ -63,6 +64,16 @@ pub fn type_kind(fc: *Fcu<>, t: TermId, axis: u32) -> ?bool {
             return null;
         },
         10u32 => tag == RawTermTag.record,
+        12u32 => {
+            -- A normal-form head remains opaque, including when its
+            -- arguments are all known. Only a nominal can be a module.
+            return false while not (tag matches .nominal_nullary or .nominal);
+            let owner = nominal_head(fc, t)?;
+            let info = fc.metadata(owner)! {
+                _ => return null,
+            }
+            info.is_module
+        },
         14u32 => tag == RawTermTag.pointer,
         15u32 => {
             var core = t;
