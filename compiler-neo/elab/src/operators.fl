@@ -109,7 +109,8 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
     -- fixed here, and only when every admissible constructor agrees.
     fn scalar_operation(*self, t: TypeRef, symbol: str, unary: bool) -> !ElabErr ?RawOp {
         let tag = fc.pool.tag_of(t.core);
-        return null while t.has_runtime_env() or not (tag matches .bound or .bound_large or .rigid_type);
+        return null while t.has_runtime_env()
+            or not (tag matches .bound or .bound_large or .rigid_type or .associated_type);
         let unit = self.unit.*;
         if unit.ptc.proven_constructor(fc.pool, t.core) is concrete? do {
             return scalar_code(fc, symbol, concrete, unary);
@@ -127,8 +128,13 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         common
     }
 
-    fn apply_binary(*self, n: HirNode, a: ExprId, b: ExprId) -> !ElabErr ExprId {
+    fn apply_binary(*self, n: HirNode, a: ExprId, right: ExprId) -> !ElabErr ExprId {
         let t = self.value_type(a);
+        let rhs = self.value_type(right);
+
+        -- Only identity evidence can make the operands homogeneous.
+        -- Arbitrary conversions would preempt heterogeneous overloads.
+        let b = if t == rhs { right } else { self.equal_operand(n, right, rhs, t)!.unwrap_or(right) }
         let symbol = fc.strings.get(n.token.unwrap_or(SymId.empty)).unwrap_or("");
         if self.bit_vector(t) and (symbol matches "++" or "and" or "or" or "==" or "!=") {
             return self.bit_binary(n, a, b, symbol);
@@ -543,6 +549,18 @@ test equality_to_null_needs_only_the_optional_tag {
             expr_tests.program("fn bad(x:?u32,y:?u32) -> bool { x == y }", code.ref)
                 matches error ElabErr.TypeMismatch,
         );
+}
+
+test scalar_operators_use_local_equality_without_converting_other_operands {
+    var code = 0u16;
+    let source =
+        "trait Source { assoc Item:Type; } fn fold(x:I.Item) -> u32 "
+        "where I :- Source, requires I.Item == u32 { (4u32 + x) * (x + 2u32) }";
+    let body = expr_tests.program(source, code.ref).unwrap();
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.int_add));
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.int_mul));
+    let wrong = expr_tests.program("fn bad(x:T) -> u32 where T, requires T == bool { 4u32 + x }", code.ref);
+    std.panic.assert(wrong matches error _);
 }
 
 test abstract_scalar_operators_require_one_opcode_for_every_alternative {

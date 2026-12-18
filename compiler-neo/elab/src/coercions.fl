@@ -231,11 +231,7 @@ impl:coercions Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         v
     }
 
-    fn coerce(*self, n: HirNode, e: ExprId, expected: TypeRef) -> !ElabErr ExprId {
-        let target = self.value_operand(expected).ok_or(ElabErr.InvalidType)!;
-        let actual = self.value_operand(self.value_type(e)).ok_or(ElabErr.InvalidType)!;
-        return e while actual == target or actual.core == TermId.ty_noreturn;
-
+    fn equal_operand(*self, n: HirNode, e: ExprId, actual: TypeRef, target: TypeRef) -> !ElabErr ?ExprId {
         -- Equality of the complete carriers takes precedence over
         -- wrapping a payload. The proof never erases a runtime origin.
         if
@@ -248,6 +244,18 @@ impl:coercions Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
             return self.unit.*.body.block(Slice<ExprId>.empty(), e, target, .span = n.span)! {
                 _ => return error ElabErr.InvalidExpression,
             }
+        }
+
+        null
+    }
+
+    fn coerce(*self, n: HirNode, e: ExprId, expected: TypeRef) -> !ElabErr ExprId {
+        let target = self.value_operand(expected).ok_or(ElabErr.InvalidType)!;
+        let actual = self.value_operand(self.value_type(e)).ok_or(ElabErr.InvalidType)!;
+        return e while actual == target or actual.core == TermId.ty_noreturn;
+
+        if self.equal_operand(n, e, actual, target)! is equal? do {
+            return equal;
         }
 
         if target == ty(TermId.ty_memory_view) and self.in_spec_context() {
