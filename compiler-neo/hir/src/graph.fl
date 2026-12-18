@@ -53,6 +53,7 @@ pub enum HirClauseTag {
     buffer_token,
     buffer_dollar,
     buffer_interp,
+    derivation_guard,
 }
 
 derive Clone, Copy, Eq, Debug for HirClauseTag;

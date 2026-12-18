@@ -1,0 +1,279 @@
+{-
+    Clone a selected strategy into an ordinary implementation. Its methods
+    have fresh declaration identities. Name resolution in the source and
+    strategy has already happened, so external references keep their IDs.
+    Rebuild the edge ranges and the take-view operands in the new file.
+-}
+use graph.{HirClauseTag, HirElement, HirNode, HirNodeId, HirTakeView}
+use ir.{FileHir, HirExprId, HirItemId, HirOwnerRecord, HirPatId, HirPatRow}
+use luna_base.{Blake3Hasher, DeclId, Digest128, ExtraSlice, ItemRelSpan}
+use std.prelude.*;
+
+pub enum DeriveErr {
+    InvalidTemplate,
+    LimitExceeded,
+}
+
+derive Clone, Copy, Eq, Debug for DeriveErr;
+
+struct Expansion {
+    out: FileHir<>,
+    next: u32,
+    span: ItemRelSpan,
+    seed: Digest128,
+}
+
+fn combine(a: Digest128, b: Digest128, position: u32) -> Digest128 {
+    var hash = Blake3Hasher.new();
+    hash.write_str("luna.derive.impl.v1");
+    let left = a.bytes;
+    hash.write_bytes(left.as_slice());
+    let right = b.bytes;
+    hash.write_bytes(right.as_slice());
+    hash.write_u32(position);
+    hash.finish_128()
+}
+
+impl Expansion {
+    fn fresh(*self) -> !DeriveErr DeclId {
+        let id = DeclId.new(self.next.*).ok_or(DeriveErr.LimitExceeded)!;
+        self.next.* += 1u32;
+        id
+    }
+
+    fn edges(*self, children: Slice<HirNodeId>, .only: ?HirClauseTag = null) -> ExtraSlice {
+        let start = self.out.extra.len();
+        for j in 0usize..children.len() {
+            let child = children[j].*;
+            if only is filter? do {
+                let .clause(k) = self.out.element(child).unwrap() else { continue; }
+                continue while k != filter;
+            }
+            self.out.extra.push(child.raw_u32());
+        }
+        ExtraSlice.new(start.as(u32), (self.out.extra.len() - start).as(u32)).unwrap()
+    }
+
+    fn add(*self, node: HirNode) -> !DeriveErr HirNodeId {
+        let id = HirNodeId.new(self.out.node_count()).ok_or(DeriveErr.LimitExceeded)!;
+        self.out.push_link(node)! {
+            _ => return error DeriveErr.LimitExceeded,
+        }
+        id
+    }
+
+    fn member(*self, original: HirOwnerRecord, key: DeclId, parent: ?DeclId, body: ?HirNodeId, children: Slice<HirNodeId>) -> !DeriveErr HirNodeId {
+        var owner = original;
+        owner.item_id = HirItemId.new(self.out.owner_count().as(u32)).ok_or(DeriveErr.LimitExceeded)!;
+        owner.decl_id = key;
+        owner.lexical_parent = parent;
+        owner.module = self.out.module.*;
+        owner.body = body;
+        owner.attrs = self.edges(children, .only = .attribute);
+        owner.configs = self.edges(children, .only = .configuration);
+        owner.header_hash = combine(self.seed.*, original.header_hash, owner.item_id.raw_u32());
+        owner.body_hash = combine(self.seed.*, original.body_hash, owner.item_id.raw_u32());
+        let range = self.edges(children);
+        let id =
+            self
+                .add(
+                    HirNode {
+                        element: .item(owner.item_id),
+                        children: range,
+                        name: if owner.name.is_empty_sym() { null } else { owner.name },
+                        token: null,
+                        flags: 0u16,
+                        view: null,
+                        span: self.span.*,
+                    },
+                )!;
+        owner.node = id;
+        self.out.owners.push(owner);
+        id
+    }
+
+    fn operand(*self, range: ExtraSlice, i: usize) -> !DeriveErr HirExprId {
+        let .expr(e)? = self.out.element(self.out.edge(range, i).ok_or(DeriveErr.InvalidTemplate)!) else { return error DeriveErr.InvalidTemplate; }
+        e
+    }
+
+    fn copy_node(*self, src: *FileHir<>, id: HirNodeId, parent: DeclId, depth: u32) -> !DeriveErr HirNodeId {
+        return error DeriveErr.LimitExceeded while depth >= 256u32;
+        var node = src.node(id).ok_or(DeriveErr.InvalidTemplate)!;
+        var children = Vec<HirNodeId>.new();
+        var key = parent;
+        var body: ?HirNodeId = null;
+        var owner: ?HirOwnerRecord = null;
+        if node.element is .item(i) do {
+            key = self.fresh()!;
+            owner = src.owner(i);
+        }
+        for i in 0usize..node.children.len_usize() {
+            let child = src.child(id, i).unwrap();
+            let mapped = self.copy_node(src, child, key, depth + 1u32)!;
+            if owner is original? do {
+                if original.body == child {
+                    body = mapped;
+                }
+            }
+            children.push(mapped);
+        }
+        if owner is original? do {
+            return self.member(original, key, parent, body, children.as_slice());
+        }
+        let range = self.edges(children.as_slice());
+        node.children = range;
+        node.span = self.span.*;
+        let encoded = (range.len'bitvec ++ range.start'bitvec).as(u64);
+        node.element match {
+            .expr(e) => {
+                let tag = src.expr_tag(e).unwrap();
+                var bits = encoded;
+                if node.view is view? do {
+                    let operand = self.operand(range, 0usize)!;
+                    var output: ?HirExprId = null;
+                    if view.output.is_some() {
+                        output = self.operand(range, range.len_usize() - 1usize)!;
+                    }
+                    node.view = HirTakeView { kind: view.kind, operand: operand, called: view.called, output: output }
+                    bits = (operand.raw_u32()'bitvec ++ view.kind.code().as(u32)'bitvec).as(u64);
+                } else {
+                    if tag matches .path or .resolved_def or .resolved_module or .resolved_param or .resolved_clause_param or .resolved_local {
+                        bits = src.expr_raw_data(e).unwrap();
+                    }
+                }
+                node.element = .expr(self.out.push_expr(tag, bits, node.span));
+            },
+            .pattern(p) => {
+                let slot = HirPatId.new(self.out.pat_count().as(u32)).ok_or(DeriveErr.LimitExceeded)!;
+                self.out.pats.push(HirPatRow { tag: src.pat_tag(p).unwrap(), data: encoded });
+                self.out.pat_spans.push(node.span);
+                node.element = .pattern(slot);
+            },
+            .clause(_) => {},
+            _ => return error DeriveErr.InvalidTemplate,
+        }
+        self.add(node)
+    }
+}
+
+pub struct Derivation {
+    pub application: HirOwnerRecord,
+    pub trait_head: HirNodeId,
+    pub subject: HirNodeId,
+    pub ordinal: u32,
+    pub strategy: HirOwnerRecord,
+}
+
+derive Clone, Copy for Derivation;
+
+impl Derivation {
+    pub fn instantiate(self, site: *FileHir<>, strategy_source: *FileHir<>, start: u32) -> !DeriveErr FileHir<> {
+        let origin = site.diag_span(self.trait_head).ok_or(DeriveErr.InvalidTemplate)!;
+        let span = ItemRelSpan.direct(origin.start, origin.len).ok_or(DeriveErr.InvalidTemplate)!;
+        var owner = self.application;
+        return error DeriveErr.InvalidTemplate while owner.item_tag != .derive_def or self.strategy.item_tag != .deriver_def;
+        let strategy_hash = combine(self.strategy.header_hash, self.strategy.body_hash, self.ordinal);
+        var instance = Expansion {
+            out: FileHir<>.new(site.pkg.*, site.file.*, owner.module),
+            next: start,
+            span: span,
+            seed: combine(owner.header_hash, strategy_hash, self.ordinal),
+        }
+        let key = instance.ref.fresh()!;
+        var children = Vec<HirNodeId>.new();
+        children.push(instance.ref.copy_node(site, self.trait_head, key, 0u32)!);
+        children.push(instance.ref.copy_node(site, self.subject, key, 0u32)!);
+        for i in 0usize..site.node(owner.node).unwrap().children.len_usize() {
+            let child = site.child(owner.node, i).unwrap();
+            continue while not (site.element(child) matches .clause(_)?);
+            children.push(instance.ref.copy_node(site, child, key, 0u32)!);
+        }
+        let original = self.strategy.node;
+        var found_interface = false;
+        for i in 0usize..strategy_source.node(original).unwrap().children.len_usize() {
+            let child = strategy_source.child(original, i).unwrap();
+            let source = strategy_source.node(child).unwrap();
+            source.element match {
+                .item(_) => children.push(instance.ref.copy_node(strategy_source, child, key, 0u32)!),
+                .clause(.attribute) or .clause(.configuration) => {},
+                .expr(_) => {
+                    return error DeriveErr.InvalidTemplate while found_interface;
+                    found_interface = true;
+                },
+                .clause(.requires_clause) => {
+                    var checks = Vec<HirNodeId>.new();
+                    for j in 0usize..source.children.len_usize() {
+                        checks.push(instance.ref.copy_node(strategy_source, strategy_source.child(child, j).unwrap(), key, 0u32)!);
+                    }
+                    var guard = source;
+                    guard.children = instance.ref.edges(checks.as_slice());
+                    guard.span = span;
+                    guard.element = .clause(.derivation_guard);
+                    children.push(instance.ref.add(guard)!);
+                },
+                _ => return error DeriveErr.InvalidTemplate,
+            }
+        }
+        return error DeriveErr.InvalidTemplate while not found_interface;
+        owner.item_tag = .impl_trait_def;
+        let root = instance.ref.member(owner, key, owner.lexical_parent, null, children.as_slice())!;
+        let range = instance.ref.edges([root].as_slice());
+        let scope =
+            instance.ref.add(HirNode { element: .file_scope, children: range, name: null, token: null, flags: 0u16, view: null, span: span })!;
+        instance.out.root = scope;
+        instance.out
+    }
+}
+
+test derive_instantiation_relocates_owners_and_typed_edges {
+    var strings = luna_base.StringPool<>.new();
+    let file =
+        regression
+            .build(
+                "trait Bits { fn read(value:u8) -> u8; } derive fn produce for Bits { fn read(value:u8) -> u8 { let x = value; x'bitvec.as(u8) } } struct Key {} derive Bits.use(produce) for Key;",
+                strings.ref,
+            );
+    var original: ?HirOwnerRecord = null;
+    var application: ?HirOwnerRecord = null;
+    for i in 0usize..file.owner_count() {
+        let owner = file.owners_slice()[i].*;
+        if owner.item_tag == .deriver_def {
+            original = owner;
+        }
+        if owner.item_tag == .derive_def {
+            application = owner;
+        }
+    }
+    let site = application.unwrap();
+    let request = file.ref.child(site.node, 0usize).unwrap();
+    let selected = Derivation {
+        application: site,
+        trait_head: file.ref.child(request, 0usize).unwrap(),
+        subject: file.ref.child(site.node, 1usize).unwrap(),
+        ordinal: 0u32,
+        strategy: original.unwrap(),
+    }
+    let out = selected.instantiate(file.ref, file.ref, 100u32).unwrap();
+    std.panic.assert_eq(out.ref.owner_count(), 2usize);
+    let strategy_method = out.ref.owners_slice()[0usize].*;
+    let instance = out.ref.owners_slice()[1usize].*;
+    std.panic.assert_eq(instance.item_tag, ir.HirItemTag.impl_trait_def);
+    std.panic.assert_eq(instance.decl_id.raw_u32(), 100u32);
+    std.panic.assert_eq(strategy_method.lexical_parent, instance.decl_id);
+    std.panic.assert_eq(strategy_method.decl_id.raw_u32(), 101u32);
+    std.panic.assert_eq(out.ref.child(instance.node, 2usize), strategy_method.node);
+    std.panic.assert_eq(out.ref.diag_span(instance.node), file.ref.diag_span(selected.trait_head));
+    var views = 0usize;
+    for i in 0usize..out.ref.node_count() {
+        let node = out.ref.node(HirNodeId.new(i).unwrap()).unwrap();
+        if node.view is v? do {
+            let operand = out.ref.edge(node.children, 0usize).unwrap();
+            std.panic.assert(out.ref.element(operand) == HirElement.expr(v.operand));
+            views += 1usize;
+        }
+    }
+    std.panic.assert_eq(views, 1usize);
+    let other = selected.instantiate(file.ref, file.ref, 400u32).unwrap();
+    std.panic.assert_eq(instance.header_hash, other.ref.owners_slice()[1usize].header_hash.*);
+}
