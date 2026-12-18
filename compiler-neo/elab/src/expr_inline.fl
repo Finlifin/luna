@@ -94,7 +94,11 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
             self.unit.*.body.rollback(mark);
             return null;
         }
-        let answer = self.fold_term(expression);
+
+        -- A selector runs in its own VM frame. Replay the same frozen
+        -- leaf bindings as a folded call, without invoking producers again.
+        let entry = self.finish_steps(self.node(id), bindings.as_slice(), expression)!;
+        let answer = self.fold_term(entry);
         self.unit.*.body.rollback(mark);
         let value = answer! {
             err =>
@@ -586,4 +590,28 @@ test symbol_tag_name_is_text_for_a_comptime_parameter {
             )
             .unwrap();
     std.panic.assert_eq(literals.literal_index(converted.ref, ExprId.new(0u32).unwrap()).unwrap(), 42u64);
+}
+
+test selectors_replay_immutable_inputs_in_a_fresh_frame {
+    var diag = 0u16;
+    let body =
+        expr_tests
+            .program(
+                "pure comptime fn size() -> u32 { 4u32 } "
+                "fn run() -> u32 { const w: u32 = size(); const h = 3u32; "
+                "inline when { w == 1u32 => 1u32 / 0u32, h + w == 7u32 => 42u32, "
+                "else => 1u32 / 0u32, } }",
+                diag.ref,
+            )
+            .unwrap();
+    std.panic.assert(not expr_tests.contains(body.ref, RawOp.int_div_trunc));
+    std.panic.assert(not expr_tests.contains(body.ref, RawOp.inline_control));
+    let open =
+        expr_tests
+            .program(
+                "fn run(x:u32) -> u32 { const w = 4u32; inline if w == x { 1u32 } else { 2u32 } }",
+                diag.ref,
+            );
+    std.panic.assert(open.is_err());
+    std.panic.assert_eq(diag, luna_base.diag_codes.E2223.number);
 }
