@@ -1,0 +1,264 @@
+{-
+    A pure ordinary call returning Type can be constant on a range of
+    mathematical integers. Partition both ordered when expressions by
+    their guards. Keep every prior negation in the remaining interval.
+    Only a unique result across the entire arm justifies an equation.
+-}
+use exprs.Expressions;
+use luna_base.DeclId;
+use luna_fcu.Fcu;
+use luna_hir.{HirNode, HirNodeId}
+use luna_pool.{RawTermTag, TermId, TypeRef}
+use sigs.Binder;
+use std.prelude.*;
+use unit_elab.ElabErr;
+
+-- Half-open intervals. Missing endpoints are infinities, so checking
+-- wider literals can never wrap a finite bound and silently prove a case.
+struct Interval {
+    low: ?i128 = null,
+    high: ?i128 = null,
+}
+
+derive Copy, Clone for Interval;
+
+impl Interval {
+    fn below(self, cut: i128) -> Self {
+        if self.high is high? do {
+            return self while high <= cut;
+        }
+        Self { low: self.low, high: cut }
+    }
+
+    fn above(self, cut: i128) -> Self {
+        if self.low is low? do {
+            return self while low >= cut;
+        }
+        Self { low: cut, high: self.high }
+    }
+
+    fn empty(self) -> bool {
+        let low? = self.low else { return false; }
+        let high? = self.high else { return false; }
+        low >= high
+    }
+
+    fn overlaps(self, other: Self) -> bool {
+        var common = self;
+        if other.low is low? do {
+            common = common.above(low);
+        }
+        if other.high is high? do {
+            common = common.below(high);
+        }
+        not common.empty()
+    }
+}
+
+fn kind(b: *Binder, id: HirNodeId) -> ?luna_hir.HirExprTag {
+    let .expr(e) = b.input.hir.*.element(id)? else { return null; }
+    b.input.hir.*.expr_tag(e)
+}
+
+-- Restrict the order theory to the built-in Integer domain. No user
+-- comparison or machine conversion can provide an interval fact.
+fn parameter(b: *Binder, id: HirNodeId, subject: TermId) -> bool {
+    let k? = kind(b, id) else { return false; }
+    return false while not (k matches .resolved_clause_param or .resolved_param);
+    let n = b.input.hir.*.node(id).unwrap();
+    let name? = n.name else { return false; }
+    return false while b.resolve(id).ok() != subject;
+    let root = b.owner.node.*;
+    for i in 0usize..b.input.hir.*.node(root).unwrap().children.len_usize() {
+        let key = b.input.hir.*.child(root, i).unwrap();
+        let p = b.input.hir.*.node(key).unwrap();
+        continue while p.name != name;
+        continue while not (p.element matches .clause(.parameter) or .clause(.clause_parameter));
+        let domain? = b.input.hir.*.child(key, 0usize) else { return false; }
+        return b.resolve(domain).ok() == TermId.ty_integer;
+    }
+    false
+}
+
+fn literal(b: *Binder, id: HirNodeId) -> ?i128 {
+    let input = b.input.hir.*;
+    var leaf = id;
+    if kind(b, id) == .unary {
+        leaf = input.child(id, 0usize)?;
+    }
+    return null while kind(b, leaf) != .lit or input.node(leaf)?.name.is_some();
+    let value = b.resolve(id).ok()?;
+    expr_iteration.integer_value(b.fc.*, value).ok()
+}
+
+fn split(b: *Binder, id: HirNodeId, subject: TermId, remaining: Interval) -> ?Tuple<Interval, Interval> {
+    return null while kind(b, id) != .binary;
+    let h = b.input.hir.*;
+    let left = h.child(id, 0usize)?;
+    let right = h.child(id, 1usize)?;
+    let reversed = not parameter(b, left, subject);
+    return null while reversed and not parameter(b, right, subject);
+    let limit = literal(b, if reversed { left } else { right })?;
+    let op = b.fc.*.strings.get(h.node(id)?.token?)?;
+    return null while not (op matches "<" or "<=" or ">" or ">=");
+    let lower = (op matches "<" or "<=") != reversed;
+    let inclusive = op matches "<=" or ">=";
+    let cut = if lower == inclusive { limit.checked_add(1i128)? } else { limit }
+    let below = remaining.below(cut);
+    let above = remaining.above(cut);
+    if lower { (below, above) } else { (above, below) }
+}
+
+fn partition(b: *Binder, control: HirNode, subject: TermId) -> ?Vec<Interval> {
+    let h = b.input.hir.*;
+    var result = Vec<Interval>.new();
+    var remaining = Interval {}
+    for i in 0usize..control.children.len_usize() {
+        let arm = h.node(h.edge(control.children, i)?)?;
+        if arm.children.len == 1u32 {
+            return null while i + 1usize != control.children.len_usize();
+            result.push(remaining);
+            return result;
+        }
+        return null while arm.children.len != 2u32;
+        let guard = h.edge(arm.children, 0usize)?;
+        let (yes, no) = split(b, guard, subject, remaining)?;
+        result.push(yes);
+        remaining = no;
+    }
+    null
+}
+
+struct Piece {
+    domain: Interval,
+    value: TermId,
+}
+
+derive Copy, Clone for Piece;
+
+fn function(b: *Binder, call: TermId, subject: TermId) -> ?Vec<Piece> {
+    let pool = b.fc.*.pool;
+    let decl = DeclId.new(pool.extra_word(call, 0usize)?)?;
+    var def = b.nested(decl).ok()?;
+    let args = [TypeRef.pure_core(subject)];
+    let body = infra_impls.pure_expression(def.ref, args.as_slice(), 0usize).ok()?;
+    def.alias_args = args.as_slice();
+    return null while kind(def.ref, body) != .when_expr;
+    let h = def.input.hir;
+    let control = h.node(body)?;
+    let bands = partition(def.ref, control, subject)?;
+    var pieces = Vec<Piece>.new();
+    for i in 0usize..bands.len() {
+        let arm = h.child(body, i)?;
+        let tail = h.child(arm, h.node(arm)?.children.len_usize() - 1usize)?;
+        let leaf = kind(def.ref, tail)?;
+        return null while not (leaf matches .path or .resolved_def);
+        let result = def.ref.resolve(tail).ok()?;
+        return null while pool.sort(result) != .ty or not infra_rows.all_closed(pool, [result].as_slice());
+        pieces.push(Piece { domain: bands.get(i)?, value: result });
+    }
+    pieces
+}
+
+fn equations(
+    state: *Expressions<fc, OwnerPhase>,
+    control: HirNode,
+    want: ?TypeRef,
+) -> !ElabErr ?Vec<TermId> where quote fc: *Fcu, OwnerPhase: Type {
+    let expected? = want else { return null; }
+    let call = expected.core;
+    let pool = fc.pool;
+    return null while not state.checking_inline.*
+        or expected.has_runtime_env()
+        or pool.tag_of(call) != RawTermTag.comptime_call
+        or pool.extra_word(call, 1usize) != TermId.ty_type.raw_u32()
+        or pool.extra_word(call, 2usize) != 0u32
+        or pool.extra_word(call, 3usize) != 1u32;
+    let subject? = TermId.from_raw(pool.extra_word(call, 4usize).unwrap()) else { return null; }
+    return null while not (pool.tag_of(subject) matches .bound or .bound_large);
+    let (level, _, sort) = pool.bound_parts(subject);
+    return null while level != 0u32 or sort != 1u32;
+    var caller = Binder.open(fc, state.input.*, state.source_owner())!;
+    let arms? = partition(caller.ref, control, subject) else { return null; }
+    let pieces? = function(caller.ref, call, subject) else { return null; }
+    var result = Vec<TermId>.new();
+    for i in 0usize..arms.len() {
+        let arm = arms.get(i).unwrap();
+        return null while arm.empty();
+        var target: ?TermId = null;
+        for j in 0usize..pieces.len() {
+            state.unit.*.budgets.spend(1u64)!;
+            let piece = pieces.get(j).unwrap();
+            continue while piece.domain.empty() or not arm.overlaps(piece.domain);
+            return null while target.is_some() and target != piece.value;
+            target = piece.value;
+        }
+        let actual? = target else { return null; }
+        result.push(actual);
+    }
+    result
+}
+
+test ordered_integer_guards_refine_ordinary_type_results {
+    var diag = 0u16;
+    let ok =
+        expr_tests
+            .program(
+                "pure comptime fn Sizing(w:Integer) -> Type { when { w <= 8 => u8, else => u16, } } "
+                "fn make() -> Sizing(W) where W: Integer { inline when { W <= 8 => 1u8, else => 2u16, } }",
+                diag.ref,
+            );
+    std.panic.assert(ok.is_ok());
+}
+
+test ordered_integer_guards_preserve_prior_negations_and_reject_wrong_edges {
+    var diag = 0u16;
+    let ok =
+        expr_tests
+            .program(
+                "pure comptime fn Scale(w:Integer) -> Type { when { "
+                "w < 0 => i8, w <= 40 => u8, else => u16, } } "
+                "fn sample() -> Scale(N) where N:Integer { inline when { "
+                "N >= 41 => 0u16, N < 0 => 1i8, N <= 17 => 2u8, else => 3u8, } }",
+                diag.ref,
+            )
+            .unwrap();
+    std.panic.assert(ok.flags.has_inline_control);
+    let off_by_one =
+        expr_tests
+            .program(
+                "pure comptime fn Sizing(w:Integer) -> Type { when { w <= 8 => u8, else => u16, } } "
+                "fn make() -> Sizing(W) where W:Integer { inline when { W < 8 => 1u8, else => 2u16, } }",
+                diag.ref,
+            );
+    std.panic.assert(off_by_one.is_err());
+    let unrelated =
+        expr_tests
+            .program(
+                "pure comptime fn Sizing(w:Integer) -> Type { when { w <= 8 => u8, else => u16, } } "
+                "fn make() -> Sizing(W) where W:Integer, N:Integer { "
+                "inline when { N <= 8 => 1u8, else => 2u16, } }",
+                diag.ref,
+            );
+    std.panic.assert(unrelated.is_err());
+    let wrong =
+        expr_tests
+            .program(
+                "pure comptime fn Sizing(w:Integer) -> Type { when { w <= 8 => u8, else => u16, } } "
+                "fn make() -> Sizing(W) where W:Integer { inline when { W <= 8 => 1u8, else => 2u32, } }",
+                diag.ref,
+            );
+    std.panic.assert(wrong.is_err());
+}
+
+test ordered_integer_guards_preserve_opaque_normal_form_heads {
+    var diag = 0u16;
+    let identity =
+        expr_tests
+            .program(
+                "pure comptime fn Sizing<w:Integer> -> Type { when { w <= 8 => u8, else => u16, } } "
+                "fn make() -> Sizing<W> where W:Integer { inline when { W <= 8 => 1u8, else => 2u16, } }",
+                diag.ref,
+            );
+    std.panic.assert(identity.is_err());
+}

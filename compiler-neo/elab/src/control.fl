@@ -582,6 +582,7 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
     }
 
     fn when_node(*self, n: HirNode, want: ?TypeRef) -> !ElabErr ExprId {
+        let equations = int_branches.equations(self, n, want)!.unwrap_or(Vec<TermId>.new());
         var result: ?ExprId = null;
         var i = n.children.len_usize();
         while i > 0usize {
@@ -595,14 +596,40 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                         "the `else` arm must be last in `when`",
                         .at = self.input.*.span(self.child(n, i)!),
                     ) while result.is_some();
-                result = self.check(self.child(arm, 0usize)!, want)!;
+                result = self.checked_when_arm(arm, null, want, equations.ref, i)!;
                 continue;
             }
             let condition = self.check(self.child(arm, 0usize)!, ty(TermId.ty_bool))!;
-            let yes = infra_contracts.check_branch(self, condition, true, self.child(arm, 1usize)!, want)!;
+            let yes = self.checked_when_arm(arm, condition, want, equations.ref, i)!;
             result = self.branch(arm, condition, yes, result)!;
         }
         result.ok_or(ElabErr.InvalidControlFlow)
+    }
+
+    fn checked_when_arm(
+        *self,
+        arm: HirNode,
+        condition: ?ExprId,
+        want: ?TypeRef,
+        equations: *Vec<TermId>,
+        i: usize,
+    ) -> !ElabErr ExprId {
+        let item = self.child(arm, condition.is_some().select(1usize, 0usize))!;
+        let inferred? = equations.get(i) else {
+            if condition is test_expr? do {
+                return infra_contracts.check_branch(self, test_expr, true, item, want);
+            }
+            return self.check(item, want);
+        }
+
+        -- The interval checker admits only value comparisons over Integer.
+        -- It proves this equation for one arm, never for its siblings.
+        let ptc = self.unit.*.ptc;
+        let mark = ptc.checkpoint();
+        ptc.assume(.ty_eq(want.unwrap().core, inferred));
+        let result = self.check(item, want);
+        ptc.rollback(mark);
+        result
     }
 
     -- Propagation transfers absence at the function's optional result type.
