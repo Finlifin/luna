@@ -294,8 +294,13 @@ fn collect_debug(
     let anchor = position(map, src, ItemRelSpan.SYNTHETIC)!;
 
     if full {
-        let guard = fc.decls.body(key.decl).ok_or(DriverErr.CacheCorrupted)!;
-        collect_locals(guard.view(), src, map, table, anchor)!;
+        -- Publish only a complete set of positions. Do not hold the
+        -- declaration read lock while growing the shared debug table.
+        var locals = do {
+            let guard = fc.decls.body(key.decl).ok_or(DriverErr.CacheCorrupted)!;
+            collect_locals(guard.view(), src, map, anchor)!
+        }
+        table.locals.append(locals.ref);
     }
 
     hash.write_u64(unit.inst_count().as(u64));
@@ -340,10 +345,9 @@ fn collect_locals(
     body: *luna_body_ir.BodyIr<>,
     src: DeclSource,
     map: *SourceMap<>,
-    table: *DebugTable,
     anchor: DebugPosition,
-) -> !DriverErr void {
-    let first = table.locals.len();
+) -> !DriverErr Vec<DebugLocal> {
+    var locals = Vec<DebugLocal>.with_capacity(body.locals_slice().len());
     var ordinal = 0u32;
     for i in 0usize..body.locals_slice().len() {
         let local = body.locals_slice()[i].*;
@@ -354,8 +358,7 @@ fn collect_locals(
         }
 
         let name = if local.is_comptime or local.is_env_param { SymId.empty } else { local.name }
-        table
-            .locals
+        locals
             .push(
                 DebugLocal {
                     name: name,
@@ -369,8 +372,10 @@ fn collect_locals(
         let pat = luna_body_ir.PatId.new(i.as(u32)).unwrap();
         let local? = body.binding_local(pat) else { continue; }
         let span = body.pat_spans_slice()[i].*;
-        table.locals[first + local.index()].position.* = position(map, src, span)!;
+        return error DriverErr.CacheCorrupted while local.index() >= locals.len();
+        locals[local.index()].position.* = position(map, src, span)!;
     }
+    locals
 }
 
 test debug_dump_tracks_instructions_and_visible_stack_variables {
