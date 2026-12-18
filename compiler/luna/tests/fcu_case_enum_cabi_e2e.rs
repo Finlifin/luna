@@ -543,3 +543,105 @@ fn intrinsic_marker_checks_the_evaluated_object_and_attachment() {
         );
     }
 }
+
+#[test]
+fn issue_0382_and_0383_pattern_enum_niche_and_constant_encoding() {
+    let src = r#"
+use std.prelude.*;
+
+^attrs.layout.base_type(u32)
+^attrs.layout.width(32)
+^attrs.layout.discrete_tag
+enum Ticket {
+    at: 0b0 (index: BitVec<31>),
+}
+
+derive Clone, Copy, Eq for Ticket;
+
+^attrs.layout.base_type(u8)
+^attrs.layout.width(8)
+^attrs.layout.discrete_tag
+enum FullByte {
+    lo: 0b0 (v: BitVec<7>),
+    hi: 0b1 (v: BitVec<7>),
+}
+
+derive Clone, Copy, Eq for FullByte;
+
+^attrs.layout.base_type(u32)
+^attrs.layout.width(32)
+^attrs.layout.discrete_tag
+enum Label {
+    active = 47,
+    other: 0b10 (value: BitVec<30>),
+}
+
+derive Clone, Copy, Eq for Label;
+
+struct Boxed {
+    label: Label,
+    opt_ticket: ?Ticket,
+}
+
+impl Boxed {
+    const ACTIVE: Self = Self { label: Label.active, opt_ticket: null }
+    const OTHER: Self = Self { label: Label.other { value: 5 }, opt_ticket: Ticket.at { index: 0 } }
+}
+
+const CONST_NONE: ?Ticket = null;
+const CONST_ZERO: ?Ticket = Ticket.at { index: 0 };
+
+fn main() -> i32 {
+    -- 0382: unused prefix serves as zero-cost optional niche, while exhaustive enum stays tagged.
+    if Type.size_of(Ticket) != 4usize or Type.size_of(?Ticket) != 4usize {
+        return 1i32;
+    }
+    if Type.size_of(FullByte) != 1usize or Type.size_of(?FullByte) != 2usize {
+        return 2i32;
+    }
+    if Ticket.try_from(0x8000_0000u32).is_some() {
+        return 3i32;
+    }
+    let none_rt: ?Ticket = null;
+    let zero_rt: ?Ticket = Ticket.at { index: 0 };
+    if none_rt.is_some() or zero_rt.is_none() {
+        return 4i32;
+    }
+    if CONST_NONE.is_some() or CONST_ZERO.is_none() {
+        return 5i32;
+    }
+    let z = zero_rt match {
+        t? => t'bitvec.as(u32),
+        null => 99u32,
+    };
+    if z != 0u32 {
+        return 6i32;
+    }
+    if none_rt == zero_rt or zero_rt != CONST_ZERO or none_rt != CONST_NONE {
+        return 7i32;
+    }
+
+    -- 0383: constant struct members preserve discrete pattern-enum encodings (unit and payload).
+    let direct_active = Boxed { label: Label.active, opt_ticket: null }
+    let stored_active = Boxed.ACTIVE;
+    if direct_active.label'bitvec.as(u32) != 47u32 or stored_active.label'bitvec.as(u32) != 47u32 {
+        return 8i32;
+    }
+    if stored_active.opt_ticket.is_some() {
+        return 9i32;
+    }
+    let stored_other = Boxed.OTHER;
+    if stored_other.label'bitvec.as(u32) != 0x8000_0005u32 {
+        return 10i32;
+    }
+    if stored_other.opt_ticket.is_none() {
+        return 11i32;
+    }
+    42i32
+}
+"#;
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        let exit = build_and_run_exit_code("0382_0383_pattern_enum", src, opt);
+        assert_eq!(exit, 42, "issue 0382/0383 failed at {opt:?}");
+    }
+}

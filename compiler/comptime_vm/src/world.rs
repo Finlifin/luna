@@ -851,6 +851,9 @@ impl<E: UnitExecutor> ComptimeHost for FcuComptimeHost<'_, '_, E> {
     }
 
     fn has_option_case_impl(&mut self, ty: TermId) -> bool {
+        if let TermData::Nominal { decl, .. } = self.pt.fcu.pool.view(ty) {
+            let _ = self.pt.ensure_nominal_header(decl, self.exec);
+        }
         if let Some(opt_tr) = self.pt.fcu.protocols.option_case_trait {
             self.pt
                 .ensure_trait_impl_headers_for_term(opt_tr, ty, self.exec);

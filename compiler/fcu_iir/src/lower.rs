@@ -298,8 +298,8 @@ impl LayoutWorld for FcuLayoutWorld<'_> {
                 if let Some(pe) = self.fcu.pattern_enums.read().get(&decl) {
                     return Ok(Some(NominalLayoutIds::EnumFixedBits {
                         width: pe.bit_width,
-                        exhaustive: false,
-                        niche: None,
+                        exhaustive: pe.is_exhaustive(),
+                        niche: pe.niche_range_u64(),
                     }));
                 }
                 let words = pool.extra_slice(hdr.variants);

@@ -1518,6 +1518,9 @@ impl LayoutWorld for FcuLayoutWorld<'_, '_, '_> {
     }
 
     fn has_option_case_impl(&mut self, ty: TermId) -> bool {
+        if let TermData::Nominal { decl, .. } = self.pt.fcu.pool.view(ty) {
+            let _ = self.pt.ensure_nominal_header(decl, self.exec);
+        }
         if let Some(opt_tr) = self.pt.fcu.protocols.option_case_trait {
             self.pt
                 .ensure_trait_impl_headers_for_term(opt_tr, ty, self.exec);
@@ -1621,8 +1624,8 @@ impl LayoutWorld for FcuLayoutWorld<'_, '_, '_> {
                 if let Some(pe) = self.pt.fcu.pattern_enums.read().get(&decl) {
                     return Ok(Some(NominalLayoutIds::EnumFixedBits {
                         width: pe.bit_width,
-                        exhaustive: false,
-                        niche: None,
+                        exhaustive: pe.is_exhaustive(),
+                        niche: pe.niche_range_u64(),
                     }));
                 }
                 let variants = decode_nominal_variants(pool, hdr.variants);

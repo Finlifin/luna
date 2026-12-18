@@ -279,6 +279,115 @@ impl PatternEnumLayout {
             total_hi == 0 && total_lo == (1u128 << self.bit_width)
         }
     }
+
+    /// Find a deterministic unused encoding cube `(start, count, sentinel)` inside `0..2^bit_width`
+    /// for a non-DST fixed-width pattern enum.
+    ///
+    /// Because variant bit-patterns are pairwise disjoint, the number of covered values inside any
+    /// prefix cube is the exact sum over compatible variants. Descending MSB-first (preferring the
+    /// high `1` half so unused upper prefixes yield all-1s sentinels) finishes in at most
+    /// `bit_width` steps with zero backtracking.
+    pub fn niche_range_and_sentinel(&self) -> Option<(u128, u128, u128)> {
+        if self.is_dst || self.bit_width == 0 || self.bit_width > 128 || self.variants.is_empty() {
+            return None;
+        }
+        let width = self.bit_width;
+        let width_mask = if width >= 128 {
+            u128::MAX
+        } else {
+            (1u128 << width) - 1
+        };
+
+        let cube_covered = |prefix_mask: u128, prefix_val: u128, rem_bits: u32| -> (u128, u128) {
+            let free_domain = width_mask & !prefix_mask;
+            let mut hi: u128 = 0;
+            let mut lo: u128 = 0;
+            for v in &self.variants {
+                if ((v.fixed_value ^ prefix_val) & (v.fixed_mask & prefix_mask)) != 0 {
+                    continue;
+                }
+                let fixed_in_rem = (v.fixed_mask & free_domain).count_ones();
+                if fixed_in_rem > rem_bits {
+                    continue;
+                }
+                let free = rem_bits - fixed_in_rem;
+                if free >= 128 {
+                    hi = hi.saturating_add(1);
+                } else {
+                    let (next, overflow) = lo.overflowing_add(1u128 << free);
+                    lo = next;
+                    if overflow {
+                        hi = hi.saturating_add(1);
+                    }
+                }
+            }
+            (hi, lo)
+        };
+
+        let is_full = |(hi, lo): (u128, u128), rem_bits: u32| -> bool {
+            if rem_bits >= 128 {
+                hi == 1 && lo == 0
+            } else {
+                hi == 0 && lo == (1u128 << rem_bits)
+            }
+        };
+
+        if is_full(cube_covered(0, 0, width), width) {
+            return None;
+        }
+
+        let mut prefix_mask: u128 = 0;
+        let mut prefix_val: u128 = 0;
+        let mut rem_bits = width;
+
+        while rem_bits > 0 {
+            let bit_pos = rem_bits - 1;
+            let bit = 1u128 << bit_pos;
+            let next_mask = prefix_mask | bit;
+            let next_rem = rem_bits - 1;
+
+            // Prefer the high (`1`) half first so unused high prefixes yield clean all-1s sentinels.
+            let mut chosen = None;
+            for try_bit in [bit, 0u128] {
+                let cand_val = prefix_val | try_bit;
+                let cov = cube_covered(next_mask, cand_val, next_rem);
+                if cov == (0, 0) {
+                    let low_mask = if next_rem == 0 {
+                        0
+                    } else {
+                        (1u128 << next_rem) - 1
+                    };
+                    let count = if next_rem >= 128 {
+                        u128::MAX
+                    } else {
+                        1u128 << next_rem
+                    };
+                    return Some((cand_val, count, cand_val | low_mask));
+                }
+                if !is_full(cov, next_rem) && chosen.is_none() {
+                    chosen = Some(cand_val);
+                }
+            }
+            prefix_mask = next_mask;
+            prefix_val = chosen?;
+            rem_bits = next_rem;
+        }
+        None
+    }
+
+    /// Return a deterministic unused `bit_width`-bit sentinel for `?Self` niche optimization.
+    pub fn niche_sentinel(&self) -> Option<u128> {
+        self.niche_range_and_sentinel().map(|(_, _, s)| s)
+    }
+
+    /// Return a `u64` contiguous niche `(start, count)` for `NominalLayoutIds::EnumFixedBits`.
+    pub fn niche_range_u64(&self) -> Option<(u64, u64)> {
+        if self.bit_width > 64 {
+            return None;
+        }
+        let (start, count, _) = self.niche_range_and_sentinel()?;
+        Some((u64::try_from(start).ok()?, u64::try_from(count).ok()?))
+    }
 }
 
 /// Epoch key invalidating structural type-property and ensured-protocol caches whenever any
@@ -838,12 +947,27 @@ impl Fcu {
         self.satisfies_trait_rec(trait_decl, target, &[], &[], &[], 0, &mut visited)
     }
 
+    /// Return `(bit_width, sentinel)` if `decl` is a non-DST fixed-width pattern-encoded enum
+    /// with at least one unused encoding suitable as an automatic `?Self` niche.
+    pub fn pattern_enum_niche_for_decl(&self, decl: DeclId) -> Option<(u32, u128)> {
+        let pe = self.pattern_enums.read();
+        let layout = pe.get(&decl)?;
+        let sentinel = layout.niche_sentinel()?;
+        Some((layout.bit_width, sentinel))
+    }
+
+    /// Return `(bit_width, sentinel)` if concrete type `ty` is a non-DST fixed-width
+    /// pattern-encoded enum with an automatic `?ty` niche.
+    pub fn pattern_enum_niche(&self, ty: TermId) -> Option<(u32, u128)> {
+        let semantic_pool::TermData::Nominal { decl, .. } = self.pool.view(ty) else {
+            return None;
+        };
+        self.pattern_enum_niche_for_decl(decl)
+    }
+
     /// Mirrors [`Self::has_option_case_impl`] while resolving `TermData::Bound` in `raw_inner`
     /// against `env` and verifying all `hdr.clauses` constraints.
     pub fn has_option_case_impl_with_env(&self, raw_inner: TermId, env: &[TermId]) -> bool {
-        let Some(opt_tr) = self.protocols.option_case_trait else {
-            return false;
-        };
         let env_bindings: smallvec::SmallVec<[EnvBinding<'_>; 8]> =
             env.iter().copied().map(EnvBinding::Closed).collect();
         let target = if env_bindings.is_empty() {
@@ -854,6 +978,15 @@ impl Fcu {
         if env_binding_is_symbolic(&self.pool, target, 0) {
             return false;
         }
+        if let semantic_pool::TermData::Nominal { decl, .. } =
+            self.pool.view(resolve_env_binding(&self.pool, target).term())
+            && self.pattern_enum_niche_for_decl(decl).is_some()
+        {
+            return true;
+        }
+        let Some(opt_tr) = self.protocols.option_case_trait else {
+            return false;
+        };
         let mut visited = smallvec::SmallVec::<[(DeclId, DeclId); 8]>::new();
         self.resolve_trait_impl_rec(opt_tr, target, &[], &[], &[], 0, &mut visited)
             .is_some()
@@ -923,14 +1056,18 @@ impl Fcu {
     }
 
     /// Fast query for layout/codegen: returns `true` iff concrete type `ty` implements
-    /// `builtin.OptionCase`, authorizing zero-overhead `?ty` niche layout (`size_of(?ty) == size_of(ty)`).
+    /// `builtin.OptionCase` or is a non-exhaustive fixed-width pattern enum with an automatic
+    /// unused-encoding niche, authorizing zero-overhead `?ty` niche layout (`size_of(?ty) == size_of(ty)`).
     pub fn has_option_case_impl(&self, ty: TermId) -> bool {
-        let Some(opt_tr) = self.protocols.option_case_trait else {
-            return false;
-        };
         if term_has_symbolic_binder_shallow(&self.pool, ty, 0) {
             return false;
         }
+        if self.pattern_enum_niche(ty).is_some() {
+            return true;
+        }
+        let Some(opt_tr) = self.protocols.option_case_trait else {
+            return false;
+        };
         self.find_matching_trait_impl(opt_tr, ty, &[], &[])
             .is_some()
     }

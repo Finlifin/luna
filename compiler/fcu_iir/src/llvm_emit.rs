@@ -1151,12 +1151,17 @@ fn has_option_case_in_env(fcu: &Fcu, raw_inner: TermId, env: &[SubstTerm]) -> bo
             resolved.env.iter().map(|s| s.term).collect();
         return fcu.has_option_case_impl_with_env(resolved.term, &flat_env);
     }
-    let Some(opt_tr) = fcu.protocols.option_case_trait else {
-        return false;
-    };
     if subst_term_has_unresolved_binder(fcu, &resolved, 0) {
         return false;
     }
+    if let TermData::Nominal { decl, .. } = fcu.pool.view(resolved.term)
+        && fcu.pattern_enum_niche_for_decl(decl).is_some()
+    {
+        return true;
+    }
+    let Some(opt_tr) = fcu.protocols.option_case_trait else {
+        return false;
+    };
     let head = match fcu.pool.view(resolved.term) {
         TermData::Nominal { decl, .. } => fcu::TypeHeadKey::nominal(decl),
         TermData::Primitive(p) => {
@@ -1903,6 +1908,136 @@ fn term_bit_packed_width(fcu: &Fcu, term: TermId, depth: u32) -> Option<u32> {
         }
         _ => None,
     }
+}
+
+fn extract_const_term_raw_bits(fcu: &Fcu, term: TermId, depth: usize) -> Option<u128> {
+    if depth > 16 {
+        return None;
+    }
+    match fcu.pool.view(term) {
+        TermData::ValBool(b) => Some(u128::from(b)),
+        TermData::ValInt(bi) => {
+            let mag = bi
+                .limbs
+                .iter()
+                .rev()
+                .fold(0u128, |a, &limb| (a << 32) | u128::from(limb));
+            Some(if bi.negative { mag.wrapping_neg() } else { mag })
+        }
+        TermData::ValBitVec(bv) => {
+            let mut val: u128 = 0;
+            for (i, &w) in bv.words.iter().take(2).enumerate() {
+                val |= u128::from(w) << (i * 64);
+            }
+            let w = bv.width.min(128);
+            let mask = if w == 128 {
+                u128::MAX
+            } else if w == 0 {
+                0
+            } else {
+                (1u128 << w) - 1
+            };
+            Some(val & mask)
+        }
+        TermData::ValChar(c) => Some(u128::from(c as u32)),
+        TermData::ValFloat16(bits) | TermData::ValBFloat16(bits) => Some(u128::from(bits)),
+        TermData::ValFloat32(bits) => Some(u128::from(bits)),
+        TermData::ValFloat64(bits) => Some(u128::from(bits)),
+        TermData::ValNominal {
+            ty: nom_ty,
+            variant: Some(vidx),
+            fields,
+        } => {
+            let items: Vec<TermId> = fields.into_iter().collect();
+            if let TermData::Nominal { decl, .. } = fcu.pool.view(nom_ty) {
+                if let Some((_, word)) =
+                    encode_const_pattern_enum_bits(fcu, decl, vidx, &items, depth + 1)
+                {
+                    return Some(word);
+                }
+            }
+            items.is_empty().then_some(u128::from(vidx))
+        }
+        TermData::ValNominal {
+            ty: nom_ty,
+            variant: None,
+            fields,
+        } => {
+            let items: Vec<TermId> = fields.into_iter().collect();
+            if let TermData::Nominal { decl, args } = fcu.pool.view(nom_ty) {
+                if fcu
+                    .decls
+                    .nominals
+                    .get(decl.0)
+                    .is_some_and(|h| h.kind == DeclKind::Newtype)
+                    && items.len() == 1
+                {
+                    return extract_const_term_raw_bits(fcu, items[0], depth + 1);
+                }
+                let arg_vec: Vec<TermId> = args.into_iter().collect();
+                if let Some((_, specs)) = bit_packed_struct_fields(fcu, decl, &arg_vec, 0) {
+                    let mut acc: u128 = 0;
+                    for (fi, &fval) in items.iter().enumerate() {
+                        let Some(&(bit_off, bit_w, _)) = specs.get(fi) else {
+                            continue;
+                        };
+                        let bits = extract_const_term_raw_bits(fcu, fval, depth + 1)?;
+                        let w = bit_w.max(1);
+                        let mask = if w >= 128 {
+                            u128::MAX
+                        } else {
+                            (1u128 << w) - 1
+                        };
+                        acc |= (bits & mask).wrapping_shl(bit_off);
+                    }
+                    return Some(acc);
+                }
+            }
+            None
+        }
+        TermData::ValOptional { ty: opt_ty, value } => {
+            let TermData::Optional(inner_t) = fcu.pool.view(opt_ty) else {
+                return None;
+            };
+            let (_, sentinel) = fcu.pattern_enum_niche(inner_t)?;
+            match value {
+                None => Some(sentinel),
+                Some(iv) => extract_const_term_raw_bits(fcu, iv, depth + 1),
+            }
+        }
+        _ => None,
+    }
+}
+
+fn encode_const_pattern_enum_bits(
+    fcu: &Fcu,
+    decl: DeclId,
+    vidx: u32,
+    items: &[TermId],
+    depth: usize,
+) -> Option<(u32, u128)> {
+    let pe = fcu.pattern_enums.read().get(&decl).cloned()?;
+    if pe.is_dst {
+        return None;
+    }
+    let vspec = pe.variants.get(vidx as usize)?;
+    let mut word = vspec.fixed_value;
+    for (fi, fspec) in vspec.fields.iter().enumerate() {
+        let &fval = items.get(fi)?;
+        let bits = extract_const_term_raw_bits(fcu, fval, depth + 1)?;
+        let w = fspec.bit_width.min(128);
+        let mask = if w == 128 {
+            u128::MAX
+        } else if w == 0 {
+            0
+        } else {
+            (1u128 << w) - 1
+        };
+        if fspec.bit_start < 128 {
+            word |= (bits & mask) << fspec.bit_start;
+        }
+    }
+    Some((vspec.bit_width.max(1), word))
 }
 
 fn bit_packed_struct_fields(
@@ -4551,6 +4686,12 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
             } => {
                 let items: Vec<TermId> = fields.into_iter().collect();
                 if let Some(vidx) = variant {
+                    if let TermData::Nominal { decl, .. } = self.fcu.pool.view(nom_ty)
+                        && let Some((bit_width, word)) =
+                            encode_const_pattern_enum_bits(self.fcu, decl, vidx, &items, depth)
+                    {
+                        return Some(self.const_int_u128(target_ty, bit_width, word));
+                    }
                     return match phys {
                         PhysicalLlvmType::Struct { fields: pf, .. } if pf.is_empty() => {
                             Some(self.sink.const_null(target_ty))
@@ -4579,23 +4720,8 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                                 let Some(&(bit_off, bit_w, _)) = specs.get(fi) else {
                                     continue;
                                 };
-                                let raw_bits = match self.fcu.pool.view(fval) {
-                                    TermData::ValBool(b) => Some(u128::from(b)),
-                                    TermData::ValInt(bi) => {
-                                        let mag =
-                                            bi.limbs.iter().rev().fold(0u128, |a, &limb| {
-                                                (a << 32) | u128::from(limb)
-                                            });
-                                        Some(if bi.negative { mag.wrapping_neg() } else { mag })
-                                    }
-                                    TermData::ValChar(c) => Some(u128::from(c as u32)),
-                                    TermData::ValFloat16(bits) | TermData::ValBFloat16(bits) => {
-                                        Some(u128::from(bits))
-                                    }
-                                    TermData::ValFloat32(bits) => Some(u128::from(bits)),
-                                    TermData::ValFloat64(bits) => Some(u128::from(bits)),
-                                    _ => None,
-                                };
+                                let raw_bits =
+                                    extract_const_term_raw_bits(self.fcu, fval, depth + 1);
                                 let Some(bits) = raw_bits else {
                                     all_const = false;
                                     break;
@@ -4650,6 +4776,58 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                         }
                         _ => {}
                     }
+                }
+                None
+            }
+            TermData::ValBitVec(bv) => {
+                let mut val: u128 = 0;
+                for (i, &w) in bv.words.iter().take(2).enumerate() {
+                    val |= (w as u128) << (i * 64);
+                }
+                let bw = bv.width.max(1);
+                Some(self.const_int_u128(target_ty, bw, val))
+            }
+            TermData::ValOptional { ty: opt_ty, value } => {
+                let inner_term = match self.fcu.pool.view(opt_ty) {
+                    TermData::Optional(it) => Some(it),
+                    _ => None,
+                };
+                if let Some(it) = inner_term
+                    && self.fcu.has_option_case_impl(it)
+                {
+                    return match value {
+                        None => {
+                            if let Some((bw, sentinel)) = self.fcu.pattern_enum_niche(it) {
+                                Some(self.const_int_u128(target_ty, bw, sentinel))
+                            } else {
+                                Some(self.sink.const_null(target_ty))
+                            }
+                        }
+                        Some(iv) => self.emit_const_term_for_phys(iv, phys, depth + 1),
+                    };
+                }
+                if let PhysicalLlvmType::Struct {
+                    fields: phys_fields,
+                    packed,
+                } = phys
+                    && phys_fields.len() == 2
+                {
+                    let tag_ty = self.intern_physical_type(&phys_fields[0]);
+                    let pay_ty = self.intern_physical_type(&phys_fields[1]);
+                    return match value {
+                        None => {
+                            let tag_v = self.sink.const_int(tag_ty, 0, false);
+                            let pay_v = self.sink.const_null(pay_ty);
+                            Some(self.sink.const_struct(target_ty, &[tag_v, pay_v], *packed))
+                        }
+                        Some(iv) => {
+                            let pv = self
+                                .emit_const_term_for_phys(iv, &phys_fields[1], depth + 1)
+                                .unwrap_or_else(|| self.sink.const_null(pay_ty));
+                            let tag_v = self.sink.const_int(tag_ty, 1, false);
+                            Some(self.sink.const_struct(target_ty, &[tag_v, pv], *packed))
+                        }
+                    };
                 }
                 None
             }
@@ -10136,6 +10314,9 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 .sink
                 .build_call(fid, &[], inner_llvm_ty, "opt_niche_null"));
         }
+        if let Some((bw, sentinel)) = self.fcu.pattern_enum_niche(inner_ty) {
+            return Ok(self.const_int_u128(inner_llvm_ty, bw, sentinel));
+        }
         Ok(self.sink.const_null(inner_llvm_ty))
     }
 
@@ -10167,6 +10348,12 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
             return Ok(self
                 .sink
                 .build_call(fid, &[tmp_slot], i1_ty, "opt_niche_is_some"));
+        }
+        if let Some((bw, sentinel)) = self.fcu.pattern_enum_niche(inner_ty) {
+            let null_v = self.const_int_u128(inner_llvm_ty, bw, sentinel);
+            return Ok(self
+                .sink
+                .build_icmp(LlvmCmpPred::Ne, scrut_val, null_v, "pe_opt_is_some"));
         }
         // Fallback: shouldn't happen once `lower.rs` registers callees.
         Ok(self.sink.const_int(i1_ty, 0, false))
@@ -10661,24 +10848,41 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 ty: nom_ty,
                 variant: Some(vidx),
                 fields,
-            } if fields.is_empty() => {
+            } => {
+                let items: Vec<TermId> = fields.into_iter().collect();
                 if let TermData::Nominal { decl, args } = self.fcu.pool.view(nom_ty) {
-                    let arg_vec: Vec<TermId> = args.into_iter().collect();
-                    match enum_physical_repr(self.fcu, decl, &arg_vec) {
-                        EnumPhysicalRepr::ZeroSized
-                        | EnumPhysicalRepr::SingleVariantPayload { .. } => {
-                            return Ok(self.sink.const_null(expected_ty));
+                    if let Some((bit_width, word)) =
+                        encode_const_pattern_enum_bits(self.fcu, decl, vidx, &items, 0)
+                    {
+                        return Ok(self.const_int_u128(expected_ty, bit_width, word));
+                    }
+                    if items.is_empty() {
+                        let arg_vec: Vec<TermId> = args.into_iter().collect();
+                        match enum_physical_repr(self.fcu, decl, &arg_vec) {
+                            EnumPhysicalRepr::ZeroSized
+                            | EnumPhysicalRepr::SingleVariantPayload { .. } => {
+                                return Ok(self.sink.const_null(expected_ty));
+                            }
+                            EnumPhysicalRepr::TaggedUnion { tag_bits } => {
+                                let tag_ty = self.sink.define_type(LlvmTypeDesc::Int(tag_bits));
+                                let tag_val = self.sink.const_int(tag_ty, vidx as u64, false);
+                                let agg = self.sink.const_null(expected_ty);
+                                return Ok(self.sink.build_insert_value(
+                                    agg,
+                                    tag_val,
+                                    0,
+                                    "cenum_tag",
+                                ));
+                            }
+                            EnumPhysicalRepr::UnitTag { .. } => {}
                         }
-                        EnumPhysicalRepr::TaggedUnion { tag_bits } => {
-                            let tag_ty = self.sink.define_type(LlvmTypeDesc::Int(tag_bits));
-                            let tag_val = self.sink.const_int(tag_ty, vidx as u64, false);
-                            let agg = self.sink.const_null(expected_ty);
-                            return Ok(self.sink.build_insert_value(agg, tag_val, 0, "cenum_tag"));
-                        }
-                        EnumPhysicalRepr::UnitTag { .. } => {}
                     }
                 }
-                Ok(self.sink.const_int(expected_ty, vidx as u64, false))
+                if items.is_empty() {
+                    Ok(self.sink.const_int(expected_ty, vidx as u64, false))
+                } else {
+                    Ok(self.sink.const_null(expected_ty))
+                }
             }
             TermData::ValListConcat { parts, .. }
                 if matches!(expected_phys, Some(PhysicalLlvmType::Array { .. })) =>
@@ -10720,7 +10924,14 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 Ok(agg)
             }
             TermData::ValOptional { ty: opt_ty, value } => match value {
-                None => Ok(self.sink.const_null(expected_ty)),
+                None => {
+                    if let TermData::Optional(inner_t) = self.fcu.pool.view(opt_ty)
+                        && let Some((bw, sentinel)) = self.fcu.pattern_enum_niche(inner_t)
+                    {
+                        return Ok(self.const_int_u128(expected_ty, bw, sentinel));
+                    }
+                    Ok(self.sink.const_null(expected_ty))
+                }
                 Some(inner_v) => {
                     let inner_term = match self.fcu.pool.view(opt_ty) {
                         TermData::Optional(it) => Some(it),
