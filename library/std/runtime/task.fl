@@ -560,10 +560,10 @@ where
         c: Type.vars.Closure,
         outcomes
             modify(self, next_task_id_counter'cell, A.as(Allocator).alloc_state_view(alloc))
-                and read(.external)
-                and write(.external)
+                and read(.heap, .external)
+                and write(.heap, .external)
                 and kill(self.pending_tasks.buffer())
-                and kill(.external)
+                and kill(.heap, .external)
                 and connect(body'cell, .external)
                 and system(),
     {
