@@ -818,3 +818,51 @@ test pool_installation_keeps_bridge_references_on_distinct_edges {
     }
     std.panic.assert(pool == provider and acquire == first and release == second and computation == work);
 }
+
+test metadata_declaration_operands_relocate_and_positional_keys_stay_absent {
+    let object = TypeRef.pure_core(TermId.TY_OBJECT);
+    var b = BodyIrBuilder<>.new(owner());
+    let decl = b.push_expr(RawOp.REFLECT_UNARY, pack2(RawOp.DECL_ATTRIBUTES, 41u32), object);
+    let row = [BodyOperand.absent, .expr(decl), .symbol(SymId.new(5u32).unwrap()), .expr(decl)];
+    let entries = b.packet_expr(RawOp.OBJECT, .word(2u32), row.as_slice(), object).unwrap();
+    let ir = b.finish(entries).unwrap();
+    let view = BodyExprView<.body = ir.ref> { id: decl }
+    std
+        .panic
+        .assert(
+            view match {
+                .reflection(.decl_attributes(d)) => d.raw_u32() == 41u32,
+                _ => false,
+            },
+        );
+    var out = Words { words: Vec<u32>.new() }
+    ir.write_words(out.ref).unwrap();
+    let words = out.words.as_slice();
+    let loaded = views.FrozenBodyExprView.from_words(words, decl).unwrap();
+    std
+        .panic
+        .assert(
+            loaded match {
+                .reflection(.decl_attributes(d)) => d.raw_u32() == 20_041u32,
+                _ => false,
+            },
+        );
+    let extra = words.len() - row.len();
+    std.panic.assert_eq(words[extra].*, u32.MAX);
+    std.panic.assert_eq(words[extra + 2usize].*, 40_005u32);
+
+    var invalid = BodyIrBuilder<>.new(owner());
+    let expr = invalid.push_expr(RawOp.REFLECT_UNARY, pack2(RawOp.DECL_ATTRIBUTES, u32.MAX), object);
+    let bad = invalid.finish(expr).unwrap();
+    let rejected = BodyExprView<.body = bad.ref> { id: expr }
+    std
+        .panic
+        .assert(
+            rejected match {
+                .invalid => true,
+                _ => false,
+            },
+        );
+    var sink = Words { words: Vec<u32>.new() }
+    std.panic.assert(bad.write_words(sink.ref) matches error BodyErr.InvalidWireData);
+}

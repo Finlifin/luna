@@ -85,6 +85,15 @@ fn direct(op: u8) -> Word {
     }
 }
 
+fn upper(op: RawOp, low: u32) -> Word {
+    when {
+        op.raw >= 15u8 and op.raw <= 17u8 => .env,
+        op == RawOp.LIT_PENDING_NUM or op == RawOp.NAMED_FIELD => .symbol,
+        op == RawOp.REFLECT_UNARY and low == RawOp.DECL_ATTRIBUTES => .decl,
+        else => .raw,
+    }
+}
+
 fn pat_direct(op: RawPatOp) -> Word {
     op.raw match {
         8u8 => .term,
@@ -297,13 +306,9 @@ impl:write_body BodyIr<.A = A, .allocator = alloc> where A :- Allocator, quote a
         for i in 0usize..n {
             let op = self.hot.col_get(.op, i).unwrap();
             let data = self.hot.col_get(.data, i).unwrap();
-            emit_word(out, data'bitvec[0..32].as(u32), direct(op.raw))!;
-            let high = data'bitvec[32..64].as(u32);
-            when {
-                op.raw >= 15u8 and op.raw <= 17u8 => emit_word(out, high, .env)!,
-                op == RawOp.LIT_PENDING_NUM or op == RawOp.NAMED_FIELD => emit_word(out, high, .symbol)!,
-                else => out.put(high)!,
-            }
+            let low = data'bitvec[0..32].as(u32);
+            emit_word(out, low, direct(op.raw))!;
+            emit_word(out, data'bitvec[32..64].as(u32), upper(op, low))!;
         }
         for i in 0usize..n {
             out.put_term(self.hot.col_get(.core_ty, i).unwrap())!;

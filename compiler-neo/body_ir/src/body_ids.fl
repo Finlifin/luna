@@ -261,6 +261,11 @@ impl RawOp {
     pub const APPLY_NORMAL_FORM: Self = Self { raw: 0x74u8 }
     pub const TYPE_EQUAL: Self = Self { raw: 0x75u8 }
     pub const REFLECT_UNARY: Self = Self { raw: 0x76u8 }
+
+    -- Reflective selectors have an expression operand except for a
+    -- declaration target, which needs relocation in a frozen body.
+    pub const TYPE_ATTRIBUTES: u32 = 26u32;
+    pub const DECL_ATTRIBUTES: u32 = 27u32;
     pub const IMPLICIT_QUERY: Self = Self { raw: 0x77u8 }
     pub const ENUM_STRUCTURE: Self = Self { raw: 0x78u8 }
     pub const TYPE_KIND: Self = Self { raw: 0x79u8 }

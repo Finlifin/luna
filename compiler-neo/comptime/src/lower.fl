@@ -298,6 +298,10 @@ fn lower(b: *BodyIr<.A = A, .allocator = a>, id: ExprId) -> !ComptimeErr Step wh
                     i.x = left.raw_u32();
                     i.y = right.raw_u32();
                 },
+                .decl_attributes(owner) => {
+                    i.x = RawOp.DECL_ATTRIBUTES;
+                    i.y = owner.raw_u32();
+                },
                 .query { op: _, selector, operand } => {
                     i.x = selector.as(u32);
                     i.y = operand.raw_u32();

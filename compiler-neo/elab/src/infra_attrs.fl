@@ -5,12 +5,147 @@
 -}
 use input.UnitInput;
 use luna_base.{DeclId, PackageId, SymId}
-use luna_fcu.Fcu;
+use luna_fcu.{Fcu, Observation, PerThread}
 use luna_hir.{HirExprTag, HirNodeId}
-use luna_pool.NominalKind;
+use luna_pool.{NominalKind, RawTermTag, TermId, TypeRef}
 use sigs.Binder;
+use std.collections.HashMap;
 use std.prelude.*;
-use unit_elab.ElabErr;
+use unit_elab.{ElabErr, UnitElab}
+
+enum Target {
+    declaration(DeclId),
+    type_term(TermId),
+}
+
+fn observe(pt: *PerThread<fc>, input: ?UnitInput, target: Target) -> luna_comptime.HostObserveReply where quote fc: *Fcu {
+    let source? = input else { return host.failed(); }
+    let result = merged(pt, source, target)! {
+        _ => return host.failed(),
+    }
+    return .ready(luna_comptime.ComptimeVal.from_term_id(result));
+}
+
+-- Nested VM invocations share this lexical chain. The same generic
+-- declaration may legitimately be inspected at a different substitution.
+struct AttributeFrame {
+    parent: ?*AttributeFrame,
+    declaration: DeclId,
+    instance: ?TermId,
+}
+
+struct MergedObject {
+    positions: HashMap<SymId, usize> = HashMap<SymId, usize>.new(),
+    words: Vec<u32> = Vec<u32>.new(),
+    types: Vec<u32> = Vec<u32>.new(),
+}
+
+impl MergedObject {
+    fn insert(*self, key: SymId, value: u32, ty: u32) {
+        if self.positions.get(key) is slot? do {
+            self.words.set(2usize + 2usize * slot, value);
+            self.types.set(slot, ty);
+            return;
+        }
+        let _ = self.positions.insert(key, self.types.len());
+        self.words.push(key.raw_u32());
+        self.words.push(value);
+        self.types.push(ty);
+    }
+
+    fn apply(*self, fc: *Fcu<>, value: TermId) -> !ElabErr void {
+        let pool = fc.pool;
+        return error ElabErr.InvalidType while pool.tag_of(value) != RawTermTag.VAL_RECORD;
+        let count = pool.extra_word(value, 0usize).ok_or(ElabErr.InvalidType)!.as(usize);
+        return error ElabErr.InvalidType while pool.extra_slice(value).len_usize() != 1usize + 3usize * count;
+        for i in 0usize..count {
+            let key = SymId.new(pool.extra_word(value, 1usize + 2usize * i).unwrap()).ok_or(ElabErr.InvalidType)!;
+            let item = pool.extra_word(value, 2usize + 2usize * i).unwrap();
+            let t = pool.extra_word(value, 1usize + 2usize * count + i).unwrap();
+            self.insert(key, item, t);
+        }
+    }
+
+    fn freeze(*self, fc: *Fcu<>) -> TermId {
+        self.words.set(0usize, self.types.len().as(u32));
+        for i in 0usize..self.types.len() {
+            self.words.push(self.types.get(i).unwrap());
+        }
+        fc.pool.intern(RawTermTag.VAL_RECORD, 0u32, self.words.as_slice())
+    }
+}
+
+fn merged(pt: *PerThread<fc>, input: UnitInput, target: Target) -> !ElabErr TermId where quote fc: *Fcu {
+    let pool = fc.pool;
+    var result = MergedObject {}
+    result.words.push(0u32);
+    var instance: ?TermId = null;
+    let decl = target match {
+        .declaration(id) => id,
+        .type_term(subject) => {
+            let tag = pool.tag_of(subject);
+            return error ElabErr.InvalidType while pool.sort(subject) != .ty;
+            let head? = luna_resolution.nominal_head(fc, subject) else {
+                return error ElabErr.InvalidType while not infra_rows.all_closed(pool, [subject].as_slice());
+                return result.ref.freeze(fc);
+            }
+            if tag == RawTermTag.NOMINAL or tag == RawTermTag.NORMAL_FORM_TYPE {
+                instance = subject;
+            }
+            head
+        },
+    }
+    var file = input.for_decl(decl).ok_or(ElabErr.UnknownName)!;
+    let owner = file.owner(decl).ok_or(ElabErr.InvalidDeclaration)!;
+    pt.observe(Observation.new(.src_header_hash, decl.raw_u32().as(u64), owner.header_hash));
+    return result.ref.freeze(fc) while owner.attrs.is_empty() and owner.configs.is_empty();
+    var unit = UnitElab<>.new(decl);
+    var previous = input.attribute_stack;
+    while previous is node? do {
+        return error ElabErr.ComptimeFailed while node.declaration.* == decl and node.instance.* == instance;
+        return error ElabErr.BudgetExhausted while unit.budgets.depth == 0u32;
+        unit.budgets.depth -= 1u32;
+        previous = node.parent.*;
+    }
+    let frame = AttributeFrame { parent: input.attribute_stack, declaration: decl, instance: instance }
+    file.attribute_stack = frame.ref;
+    if instance is t? do {
+        for i in 2usize..pool.extra_slice(t).len_usize() {
+            let value = TermId.from_raw(pool.extra_word(t, i).unwrap()).ok_or(ElabErr.InvalidType)!;
+            unit.subst.push(TypeRef.pure_core(value));
+        }
+    }
+    ingest.register_protocols<fc>(file, unit.ref);
+    var state = exprs.Expressions<fc, exprs.ComptimeOwner> {
+        pt: pt,
+        input: file,
+        unit: unit.ref,
+        returns: null,
+        site: owner.node,
+        unreachable: Vec<luna_base.DiagSpan>.new(),
+        frames: Vec<closures.Frame>.new(),
+    }
+    for i in 0usize..owner.configs.len_usize() {
+        let row = file.hir.edge(owner.configs, i).ok_or(ElabErr.InvalidDeclaration)!;
+        let key = file.hir.node(row).unwrap().name.ok_or(ElabErr.InvalidDeclaration)!;
+        let expr = file.hir.child(row, 0usize).ok_or(ElabErr.InvalidExpression)!;
+        let checked = state.ref.check(expr, null)!;
+        let value = state.ref.fold_term(checked)!;
+        let t = state.ref.value_type(checked);
+        return error ElabErr.InvalidType while t.has_runtime_env();
+        result.ref.insert(key, value.raw_u32(), t.core.raw_u32());
+    }
+
+    -- Prefixes are stored outermost first. Inner defaults are applied
+    -- before outer overrides without changing the position of a key.
+    for i in 0usize..owner.attrs.len_usize() {
+        let row = file.hir.edge(owner.attrs, owner.attrs.len_usize() - i - 1usize).ok_or(ElabErr.InvalidDeclaration)!;
+        let expr = file.hir.child(row, 0usize).ok_or(ElabErr.InvalidExpression)!;
+        let checked = state.ref.check(expr, exprs.ty(TermId.TY_OBJECT))!;
+        result.ref.apply(fc, state.ref.fold_term(checked)!)!;
+    }
+    result.ref.freeze(fc)
+}
 
 struct Attributes {
     layout: ?NominalKind = null,
@@ -237,4 +372,107 @@ test c_aggregate_abi_preserves_distinct_struct_and_union_layouts {
     std.panic.assert(read(bad.ref) matches error ElabErr.InvalidType);
     var staged = Binder.open(fc.ref, input, infra_tests.find(fc.ref, input, "staged")).unwrap();
     std.panic.assert(read(staged.ref) matches error ElabErr.InvalidDeclaration);
+}
+
+test merged_attributes_use_source_order_dynamic_type_and_decl_targets {
+    var fc = Fcu<>.new(luna_base.TargetSpec.host_x86_64_linux());
+    let file =
+        expr_tests
+            .frontend(
+                "pure comptime fn note(n:u32) -> Object { { rank:n, extra:false } } ^note(7u32) ^{rank:3u32, inner:true} struct Packet { .rank 1u32, .flag true, x:u8, } ^{flag:false} fn never_run(); pure comptime fn inspect(subject:Type) -> Object { subject'attribute } pure comptime fn inspect_fn() -> Object { never_run'attribute }",
+                fc.ref.strings,
+            );
+    let input = UnitInput.new(file.ref, ingest.ingest_file(fc.ref, file.ref)).unwrap();
+    literals.prepare_literals(fc.ref, input);
+    var pt = PerThread<fc.ref>.new(0u8);
+    infra_tests.register(input, pt.ref);
+    let note = infra_tests.find(fc.ref, input, "note");
+    let published = freeze.elaborate_and_publish_body(pt.ref, input, note)# {
+        luna_base.emit_diag(_) => std.panic.panic("unexpected generator diagnostic"),
+    }
+    published.unwrap();
+    let read = infra_tests.find(fc.ref, input, "inspect");
+    let checked = freeze.elaborate_fn_body(pt.ref, input, read)# {
+        luna_base.emit_diag(_) => std.panic.panic("unexpected metadata diagnostic"),
+    }
+    let body = checked.unwrap();
+    let packet = infra_tests.find(fc.ref, input, "Packet");
+    let pool = fc.ref.pool;
+    let args = [pool.alloc_term(RawTermTag.NOMINAL_NULLARY, packet.raw_u32())];
+    var budget = luna_comptime.VmBudget.default_budget();
+    let answer = infra_eval.eval_frozen(pt.ref, body.ref, args.as_slice(), budget.ref, .input = input)# {
+        luna_base.emit_diag(_) => std.panic.panic("unexpected metadata evaluation diagnostic"),
+    }
+    let result = answer.unwrap();
+    std.panic.assert_eq(pool.tag_of(result), RawTermTag.VAL_RECORD);
+    std.panic.assert_eq(pool.extra_word(result, 0usize), 4u32);
+    let keys = ["rank", "flag", "inner", "extra"];
+    for i in 0usize..keys.len() {
+        std.panic.assert_eq(pool.extra_word(result, 1usize + 2usize * i), fc.ref.strings.lookup(keys[i].*).unwrap().raw_u32());
+    }
+    std.panic.assert_eq(pool.data_of(TermId.from_raw(pool.extra_word(result, 2usize).unwrap()).unwrap()), 7u32);
+    std.panic.assert_eq(pool.extra_word(result, 4usize), TermId.VAL_TRUE.raw_u32());
+    std.panic.assert_eq(pool.extra_word(result, 6usize), TermId.VAL_TRUE.raw_u32());
+    std.panic.assert_eq(pool.extra_word(result, 8usize), TermId.VAL_FALSE.raw_u32());
+    std.panic.assert_eq(pool.extra_word(result, 9usize), TermId.TY_U32.raw_u32());
+    let empty = infra_eval.eval_frozen(pt.ref, body.ref, [TermId.TY_U8].as_slice(), budget.ref, .input = input)# {
+        luna_base.emit_diag(_) => std.panic.panic("unexpected primitive diagnostic"),
+    }
+    std.panic.assert_eq(pool.extra_word(empty.unwrap(), 0usize), 0u32);
+    let target = infra_tests.find(fc.ref, input, "inspect_fn");
+    let direct = freeze.elaborate_fn_body(pt.ref, input, target)# {
+        luna_base.emit_diag(_) => std.panic.panic("unexpected target diagnostic"),
+    }
+    let fn_body = direct.unwrap();
+    let arguments = Vec<TermId>.new();
+    let attributes = infra_eval.eval_frozen(pt.ref, fn_body.ref, arguments.as_slice(), budget.ref, .input = input)# {
+        luna_base.emit_diag(_) => std.panic.panic("unexpected declaration diagnostic"),
+    }
+    std.panic.assert_eq(pool.extra_word(attributes.unwrap(), 2usize), TermId.VAL_FALSE.raw_u32());
+}
+
+test attribute_views_reject_runtime_and_recursive_evaluation {
+    var code = 0u16;
+    let runtime = expr_tests.program("struct S {} fn bad() { let x = S'attribute; }", code.ref);
+    std.panic.assert(runtime matches error ElabErr.InvalidExpression);
+    let quoted = expr_tests.program("struct S {} comptime fn bad() -> <|-Object> { '(S'attribute) }", code.ref);
+    std.panic.assert(quoted matches error ElabErr.InvalidExpression);
+    var fc = Fcu<>.new(luna_base.TargetSpec.host_x86_64_linux());
+    let file = expr_tests.frontend("struct Loop { .recursive Loop'attribute, }", fc.ref.strings);
+    let input = UnitInput.new(file.ref, ingest.ingest_file(fc.ref, file.ref)).unwrap();
+    var pt = PerThread<fc.ref>.new(0u8);
+    infra_tests.register(input, pt.ref);
+    let target = fc.ref.pool.alloc_term(RawTermTag.NOMINAL_NULLARY, input.decl(0usize).unwrap().raw_u32());
+    let result = merged(pt.ref, input, .type_term(target));
+    std.panic.assert(result matches error ElabErr.ComptimeFailed);
+}
+
+test attribute_instances_use_the_original_normal_form_head {
+    var fc = Fcu<>.new(luna_base.TargetSpec.host_x86_64_linux());
+    let file =
+        expr_tests
+            .frontend(
+                "pub const marker = { nominal_marker:true } ^marker pure comptime fn Identity<T:Type> -> Type { T } struct Wrapped where T { .element T, value:T, }",
+                fc.ref.strings,
+            );
+    let input = UnitInput.new(file.ref, ingest.ingest_file(fc.ref, file.ref)).unwrap();
+    literals.prepare_literals(fc.ref, input);
+    var pt = PerThread<fc.ref>.new(0u8);
+    infra_tests.register(input, pt.ref);
+    let id = infra_tests.find(fc.ref, input, "marker");
+    let marker = infra_eval.elaborate_const_val(pt.ref, input, id)# {
+        luna_base.emit_diag(_) => std.panic.panic("could not evaluate the attribute object"),
+    }
+    let pool = fc.ref.pool;
+    std.panic.assert(fc.ref.decls.set_const_value(id, luna_pool.FrozenConstant.from_term(pool, marker.unwrap()).unwrap()));
+    let args = [TermId.TY_U32];
+    let head = infra_tests.find(fc.ref, input, "Identity");
+    let nominal_marker = pool.application(RawTermTag.NORMAL_FORM_TYPE, head, args.as_slice());
+    let identity = merged(pt.ref, input, .type_term(nominal_marker)).unwrap();
+    std.panic.assert_eq(pool.extra_word(identity, 2usize), TermId.VAL_TRUE.raw_u32());
+    let wrapper = infra_tests.find(fc.ref, input, "Wrapped");
+    let ty = pool.application(RawTermTag.NOMINAL, wrapper, args.as_slice());
+    let metadata = merged(pt.ref, input, .type_term(ty)).unwrap();
+    std.panic.assert_eq(pool.extra_word(metadata, 2usize), TermId.TY_U32.raw_u32());
+    std.panic.assert_eq(pool.extra_word(metadata, 3usize), TermId.TY_TYPE.raw_u32());
 }

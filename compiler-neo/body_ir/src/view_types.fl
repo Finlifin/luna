@@ -162,6 +162,7 @@ pub enum TypeExpr {
 }
 
 pub enum ReflectionExpr {
+    decl_attributes(DeclId),
     metadata { selector: ExprId, owner: u64, entries: ExtraSlice },
     query { op: RawOp, selector: u8, operand: ExprId },
     unary { op: RawOp, value: ExprId },

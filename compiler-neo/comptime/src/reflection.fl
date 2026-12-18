@@ -81,6 +81,10 @@ impl:reflection Vm {
     }
 
     fn reflect(*self, f: Frame, i: Inst, tail: Slice<u32>) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr ComptimeVal {
+        if i.op == luna_body_ir.RawOp.REFLECT_UNARY.raw and i.x == luna_body_ir.RawOp.DECL_ATTRIBUTES {
+            let decl = luna_base.DeclId.new(i.y).ok_or(ComptimeErr.InvalidBody)!;
+            return self.observed(.decl_attributes(decl), i.ty)#;
+        }
         let unary = i.op <= 126u8;
         let input = self.get(f, if unary { i.y } else { i.x })!;
         let selector = if unary { i.x } else { 0u32 }
@@ -153,12 +157,17 @@ impl:reflection Vm {
                 return error ComptimeErr.IndexOutOfBounds;
             }
         }
-        self.replayable.* = false;
         let req: HostObserveReq = if i.op == 123u8 and selector == 0u32 {
             .type_layout(subject)
         } else {
             .reflect { op: i.op, selector: selector, subject: subject, key: key, variant: variant }
         }
+        self.observed(req, i.ty)#
+    }
+
+    fn observed(*self, req: HostObserveReq, ty: TermId) -> #comptime_host_observe !ComptimeErr ComptimeVal {
+        self.replayable.* = false;
+        let pool = self.pool.*;
         let answer = comptime_host_observe(req)#;
         answer match {
             .ready(v) => {
@@ -176,7 +185,7 @@ impl:reflection Vm {
                     let v = values.get(j).unwrap();
                     return error ComptimeErr.EscapingReference while v.is_arena_handle() or v.as_slot_ref().is_some() or v.as_code().is_some();
                 }
-                self.arena.aggregate(ArenaObjKind.LIST, i.ty, u32.MAX, values.as_slice())
+                self.arena.aggregate(ArenaObjKind.LIST, ty, u32.MAX, values.as_slice())
             },
             _ => error ComptimeErr.HostFailed,
         }

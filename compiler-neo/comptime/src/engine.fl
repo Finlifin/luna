@@ -103,6 +103,7 @@ where
 }
 
 pub enum HostObserveReq {
+    decl_attributes(DeclId),
     decl_sig(DeclId),
     type_layout(TermId),
     trait_check { subject: TypeRef, trait_decl: DeclId, args: ExtraSlice },

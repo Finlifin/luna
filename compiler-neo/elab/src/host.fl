@@ -173,6 +173,7 @@ fn observe(
             pt.observe(Observation.new(.src_body_hash, id.raw_u32().as(u64), src.owner.body_hash));
             load_body(pt, id, input, unit)
         },
+        .decl_attributes(id) => infra_attrs.observe(pt, input, .declaration(id)),
         .decl_sig(id) => {
             let t? = pt.ensure_decl_sig(id) else { return failed(); }
             .ready(ComptimeVal.from_term_id(t))

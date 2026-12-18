@@ -206,6 +206,9 @@ impl Print<A, alloc> where A :- Allocator, quote alloc: lift *A {
     fn edges(*self, op: RawOp, lo: u32, hi: u32) -> !DecideAllocErr(alloc) void {
         let words = self.body.*.extra;
         let start = hi.as(usize);
+        if op == RawOp.REFLECT_UNARY and lo == RawOp.DECL_ATTRIBUTES {
+            return format_into(self.line, " (declaration {})", hi);
+        }
         op.raw match {
             13u8 => format_into(self.line, " (local {})", lo)!,
             168u8 =>
@@ -281,7 +284,7 @@ impl Print<A, alloc> where A :- Allocator, quote alloc: lift *A {
             let op = body.op_of(id).unwrap();
             let data = body.raw_data_of(id).unwrap();
             let lo = self.number(data'bitvec[0..32].as(u32), wire.direct(op.raw))!;
-            let upper: Word = if op.raw >= 15u8 and op.raw <= 17u8 { .env } else { .raw }
+            let upper = wire.upper(op, lo);
             let hi = self.number(data'bitvec[32..64].as(u32), upper)!;
             let span = body.spans.get(i).unwrap();
             let core = self.number(ty.core.raw_u32(), .term)!;

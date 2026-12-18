@@ -174,6 +174,9 @@ fn type_id(fc: *Fcu<>, id: TermId) -> ?TermId {
 
 fn query(pt: *PerThread<fc>, op: u8, selector: u32, t: TermId, key: u32, variant: u32, input: ?UnitInput) -> HostObserveReply where quote fc: *Fcu {
     return failed() while not fc.pool.contains(t);
+    if op == RawOp.REFLECT_UNARY.raw and selector == RawOp.TYPE_ATTRIBUTES {
+        return infra_attrs.observe(pt, input, .type_term(t));
+    }
     let d = head(fc, t);
     if d is owner? do {
         if fc.decls.source(owner) is src? do {

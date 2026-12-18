@@ -121,6 +121,9 @@ impl:values Reader {
         let x = self.x.*;
         let y = self.y.*;
         let op = self.op.*;
+        if op == RawOp.REFLECT_UNARY and x == RawOp.DECL_ATTRIBUTES {
+            return ReflectionExpr.decl_attributes(DeclId.new(y)?);
+        }
         op.raw match {
             62u8 => {
                 let a = self.word(0usize)?;

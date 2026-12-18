@@ -93,8 +93,35 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
         self.finish_match(n, source, arms.as_slice(), domains.as_slice(), text, false)
     }
 
+    -- Read metadata only when this operation runs. A declaration target
+    -- needs no value, and an instance contributes just its inferred type.
+    -- A Type parameter, on the other hand, is supplied by the current VM
+    -- invocation and must be evaluated in that frame.
+    fn attribute_view(*self, n: HirNode) -> !ElabErr ExprId {
+        return error ElabErr.InvalidExpression while self.phase() != .comptime_phase;
+        let id = self.child(n, 0usize)!;
+        let object = ty(TermId.TY_OBJECT);
+        if self.direct_target(id) is d? do {
+            let file = self.input.*.for_decl(d).ok_or(ElabErr.UnknownName)!;
+            let owner = file.owner(d).ok_or(ElabErr.InvalidDeclaration)!;
+            if owner.item_tag != .typealias_def or not (owner.attrs.is_empty() and owner.configs.is_empty()) {
+                return self.emit(n, RawOp.REFLECT_UNARY, pack2(RawOp.DECL_ATTRIBUTES, d.raw_u32()), object);
+            }
+        }
+        let value = self.observe_type(id, null)!;
+        let subject = if value.core == TermId.TY_TYPE {
+            self.check(id, ty(TermId.TY_TYPE))!
+        } else {
+            self.emit(n, RawOp.TYPE_VALUE, pack2(value.core.raw_u32(), value.env.raw_u32()), ty(TermId.TY_TYPE))
+        }
+        self.emit(n, RawOp.REFLECT_UNARY, pack2(RawOp.TYPE_ATTRIBUTES, subject.raw_u32()), object)
+    }
+
     fn take_view(*self, n: HirNode) -> !ElabErr ExprId {
         let view = n.view.ok_or(ElabErr.InvalidExpression)!;
+        if view.kind == .take_attribute {
+            return self.attribute_view(n);
+        }
         if view.kind == .take_tag_name {
             return self.tag_text(n);
         }
