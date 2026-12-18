@@ -132,6 +132,12 @@ impl:types Binder {
                 let abi = attrs.abi.ok_or(ElabErr.InvalidType)!;
                 self.callable_type(value, modifiers, false, abi)
             },
+            .ty_for => {
+                var family = FnModifiers.NONE;
+                family.is_comptime = true;
+                family.is_pure = true;
+                self.callable_type(id, family, true, null)
+            },
             .ty_fn or .ty_nf_fn => { self.callable_type(id, node.flags'bitvec.as(FnModifiers), ty == .ty_nf_fn, null) },
             .nf_call => self.apply(id),
             .call => self.recipe(id, false),

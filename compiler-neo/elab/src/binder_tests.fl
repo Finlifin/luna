@@ -1,0 +1,20 @@
+use expr_tests.frontend;
+use infra_tests.registered_signature;
+use ingest.ingest_file;
+use input.UnitInput;
+use luna_base.TargetSpec;
+use luna_fcu.Fcu;
+use luna_pool.{RawTermTag, TermId}
+use std.prelude.*;
+
+test family_sugar_has_the_same_binder_and_sort_as_explicit_nf {
+    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let file = frontend("typealias Short = for<S: Type> S; typealias Long = pure comptime fn<S: Type> -> S;", fc.ref.strings);
+    let input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
+    let sig = registered_signature(fc.ref, input, "Short");
+    std.panic.assert_eq(sig, registered_signature(fc.ref, input, "Long"));
+    std.panic.assert_eq(fc.ref.pool.tag_of(sig), RawTermTag.NF_FUNCTION);
+    let core = sigs.function_core(fc.ref, sig).unwrap();
+    let output = TermId.from_raw(fc.ref.pool.extra_word(core, 0usize).unwrap()).unwrap();
+    std.panic.assert_eq(output, fc.ref.pool.try_bound(0u32, 0u32, 0u32).unwrap());
+}
