@@ -42,6 +42,56 @@ fn native(path: str, expected: i32, .sysroot: str = "", .fixtures: str = FIXTURE
     }
 }
 
+-- Follow the attribute group on a specific function. Intrinsics in the same
+-- module may legitimately have stronger postconditions.
+fn function_attributes(ir: str, prefix: str) -> String<> {
+    for line in ir.split("\n") {
+        continue while not line.starts_with(prefix);
+        let (_, suffix)? = line.split_once(") #") else { return String<>.new(); }
+        let (index, _) = suffix.split_once(" ").unwrap();
+        for row in ir.split("\n") {
+            let group? = row.strip_prefix("attributes #") else { continue; }
+            let (id, attrs) = group.split_once(" = ").unwrap();
+            return String<>.from_str(attrs) while id == index;
+        }
+        std.panic.panic("missing LLVM attribute group");
+    }
+    std.panic.panic("missing LLVM function definition")
+}
+
+test native_byval_and_effectful_functions_keep_memory_and_control_contracts {
+    let root = "compiler-neo/driver/fixtures/wave5/sysroot";
+    native("byval.fl", 42i32, .fixtures = REGRESSIONS, .sysroot = root);
+    var opts = SessionOptions.default_options();
+    opts.no_cache = true;
+    var engine = DriverEngine<>.new(opts);
+    var req = SemanticRequest { path: "compiler-neo/driver/fixtures/wave65/byval.fl", sysroot: root }
+    let dump = engine.execute_semantic(.dump_cmd(.llvm), req).unwrap();
+    std.panic.assert_eq(dump.exit_code, 0i32);
+    let ir = dump.payload.as_str();
+    let sum = "define i64 @_FL3FZN3_sum";
+    let attrs = function_attributes(ir, sum);
+    std.panic.assert(not attrs.as_str().contains("memory(none)"));
+    std.panic.assert(not attrs.as_str().contains("memory(read)"));
+    std.panic.assert(not attrs.as_str().contains("willreturn"));
+    var invoked = false;
+    for line in ir.split("\n") {
+        let call = line.contains("call i64 @_FL3FZN3_sum");
+        if call or line.starts_with(sum) {
+            std.panic.assert(line.contains("ptr byval([24 x i8]) align 8"));
+            invoked = invoked or call;
+        }
+    }
+    std.panic.assert(invoked);
+    req.path = "compiler-neo/driver/fixtures/wave65/unwind.fl";
+    let effects = engine.execute_semantic(.dump_cmd(.llvm), req).unwrap();
+    std.panic.assert_eq(effects.exit_code, 0i32);
+    let handler = function_attributes(effects.payload.as_str(), "define fastcc i32 @_FL3FZN4_main");
+    std.panic.assert(not handler.as_str().contains("nofree"));
+    std.panic.assert(not handler.as_str().contains("nosync"));
+    std.panic.assert(not handler.as_str().contains("willreturn"));
+}
+
 test native_moves_and_aborts_preserve_exact_destructor_order {
     let root = "compiler-neo/driver/fixtures/wave5/sysroot";
     native("aggregate.fl", 42i32, .fixtures = REGRESSIONS, .sysroot = root, .trace = "213");
