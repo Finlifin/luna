@@ -59,7 +59,7 @@ impl Rem for u8 {
 impl Add<.postfix = "%"> for u8 {
     assoc Output: Type = u8;
 
-    fn add(self, rhs: u8) -> u8 {
+    pure fn add(self, rhs: u8) -> u8 {
         self.wrapping_add(rhs)
     }
 }
@@ -67,7 +67,7 @@ impl Add<.postfix = "%"> for u8 {
 impl Sub<.postfix = "%"> for u8 {
     assoc Output: Type = u8;
 
-    fn sub(self, rhs: u8) -> u8 {
+    pure fn sub(self, rhs: u8) -> u8 {
         self.wrapping_sub(rhs)
     }
 }
@@ -75,7 +75,7 @@ impl Sub<.postfix = "%"> for u8 {
 impl Mul<.postfix = "%"> for u8 {
     assoc Output: Type = u8;
 
-    fn mul(self, rhs: u8) -> u8 {
+    pure fn mul(self, rhs: u8) -> u8 {
         self.wrapping_mul(rhs)
     }
 }
@@ -196,7 +196,7 @@ impl Rem for u16 {
 impl Add<.postfix = "%"> for u16 {
     assoc Output: Type = u16;
 
-    fn add(self, rhs: u16) -> u16 {
+    pure fn add(self, rhs: u16) -> u16 {
         self.wrapping_add(rhs)
     }
 }
@@ -204,7 +204,7 @@ impl Add<.postfix = "%"> for u16 {
 impl Sub<.postfix = "%"> for u16 {
     assoc Output: Type = u16;
 
-    fn sub(self, rhs: u16) -> u16 {
+    pure fn sub(self, rhs: u16) -> u16 {
         self.wrapping_sub(rhs)
     }
 }
@@ -212,7 +212,7 @@ impl Sub<.postfix = "%"> for u16 {
 impl Mul<.postfix = "%"> for u16 {
     assoc Output: Type = u16;
 
-    fn mul(self, rhs: u16) -> u16 {
+    pure fn mul(self, rhs: u16) -> u16 {
         self.wrapping_mul(rhs)
     }
 }
@@ -333,7 +333,7 @@ impl Rem for u32 {
 impl Add<.postfix = "%"> for u32 {
     assoc Output: Type = u32;
 
-    fn add(self, rhs: u32) -> u32 {
+    pure fn add(self, rhs: u32) -> u32 {
         self.wrapping_add(rhs)
     }
 }
@@ -341,7 +341,7 @@ impl Add<.postfix = "%"> for u32 {
 impl Sub<.postfix = "%"> for u32 {
     assoc Output: Type = u32;
 
-    fn sub(self, rhs: u32) -> u32 {
+    pure fn sub(self, rhs: u32) -> u32 {
         self.wrapping_sub(rhs)
     }
 }
@@ -349,7 +349,7 @@ impl Sub<.postfix = "%"> for u32 {
 impl Mul<.postfix = "%"> for u32 {
     assoc Output: Type = u32;
 
-    fn mul(self, rhs: u32) -> u32 {
+    pure fn mul(self, rhs: u32) -> u32 {
         self.wrapping_mul(rhs)
     }
 }
@@ -470,7 +470,7 @@ impl Rem for u64 {
 impl Add<.postfix = "%"> for u64 {
     assoc Output: Type = u64;
 
-    fn add(self, rhs: u64) -> u64 {
+    pure fn add(self, rhs: u64) -> u64 {
         self.wrapping_add(rhs)
     }
 }
@@ -478,7 +478,7 @@ impl Add<.postfix = "%"> for u64 {
 impl Sub<.postfix = "%"> for u64 {
     assoc Output: Type = u64;
 
-    fn sub(self, rhs: u64) -> u64 {
+    pure fn sub(self, rhs: u64) -> u64 {
         self.wrapping_sub(rhs)
     }
 }
@@ -486,7 +486,7 @@ impl Sub<.postfix = "%"> for u64 {
 impl Mul<.postfix = "%"> for u64 {
     assoc Output: Type = u64;
 
-    fn mul(self, rhs: u64) -> u64 {
+    pure fn mul(self, rhs: u64) -> u64 {
         self.wrapping_mul(rhs)
     }
 }
@@ -607,7 +607,7 @@ impl Rem for u128 {
 impl Add<.postfix = "%"> for u128 {
     assoc Output: Type = u128;
 
-    fn add(self, rhs: u128) -> u128 {
+    pure fn add(self, rhs: u128) -> u128 {
         self.wrapping_add(rhs)
     }
 }
@@ -615,7 +615,7 @@ impl Add<.postfix = "%"> for u128 {
 impl Sub<.postfix = "%"> for u128 {
     assoc Output: Type = u128;
 
-    fn sub(self, rhs: u128) -> u128 {
+    pure fn sub(self, rhs: u128) -> u128 {
         self.wrapping_sub(rhs)
     }
 }
@@ -623,7 +623,7 @@ impl Sub<.postfix = "%"> for u128 {
 impl Mul<.postfix = "%"> for u128 {
     assoc Output: Type = u128;
 
-    fn mul(self, rhs: u128) -> u128 {
+    pure fn mul(self, rhs: u128) -> u128 {
         self.wrapping_mul(rhs)
     }
 }
@@ -744,7 +744,7 @@ impl Rem for usize {
 impl Add<.postfix = "%"> for usize {
     assoc Output: Type = usize;
 
-    fn add(self, rhs: usize) -> usize {
+    pure fn add(self, rhs: usize) -> usize {
         self.wrapping_add(rhs)
     }
 }
@@ -752,7 +752,7 @@ impl Add<.postfix = "%"> for usize {
 impl Sub<.postfix = "%"> for usize {
     assoc Output: Type = usize;
 
-    fn sub(self, rhs: usize) -> usize {
+    pure fn sub(self, rhs: usize) -> usize {
         self.wrapping_sub(rhs)
     }
 }
@@ -760,7 +760,7 @@ impl Sub<.postfix = "%"> for usize {
 impl Mul<.postfix = "%"> for usize {
     assoc Output: Type = usize;
 
-    fn mul(self, rhs: usize) -> usize {
+    pure fn mul(self, rhs: usize) -> usize {
         self.wrapping_mul(rhs)
     }
 }
@@ -881,7 +881,7 @@ impl Rem for i8 {
 impl Add<.postfix = "%"> for i8 {
     assoc Output: Type = i8;
 
-    fn add(self, rhs: i8) -> i8 {
+    pure fn add(self, rhs: i8) -> i8 {
         self.wrapping_add(rhs)
     }
 }
@@ -889,7 +889,7 @@ impl Add<.postfix = "%"> for i8 {
 impl Sub<.postfix = "%"> for i8 {
     assoc Output: Type = i8;
 
-    fn sub(self, rhs: i8) -> i8 {
+    pure fn sub(self, rhs: i8) -> i8 {
         self.wrapping_sub(rhs)
     }
 }
@@ -897,7 +897,7 @@ impl Sub<.postfix = "%"> for i8 {
 impl Mul<.postfix = "%"> for i8 {
     assoc Output: Type = i8;
 
-    fn mul(self, rhs: i8) -> i8 {
+    pure fn mul(self, rhs: i8) -> i8 {
         self.wrapping_mul(rhs)
     }
 }
@@ -1018,7 +1018,7 @@ impl Rem for i16 {
 impl Add<.postfix = "%"> for i16 {
     assoc Output: Type = i16;
 
-    fn add(self, rhs: i16) -> i16 {
+    pure fn add(self, rhs: i16) -> i16 {
         self.wrapping_add(rhs)
     }
 }
@@ -1026,7 +1026,7 @@ impl Add<.postfix = "%"> for i16 {
 impl Sub<.postfix = "%"> for i16 {
     assoc Output: Type = i16;
 
-    fn sub(self, rhs: i16) -> i16 {
+    pure fn sub(self, rhs: i16) -> i16 {
         self.wrapping_sub(rhs)
     }
 }
@@ -1034,7 +1034,7 @@ impl Sub<.postfix = "%"> for i16 {
 impl Mul<.postfix = "%"> for i16 {
     assoc Output: Type = i16;
 
-    fn mul(self, rhs: i16) -> i16 {
+    pure fn mul(self, rhs: i16) -> i16 {
         self.wrapping_mul(rhs)
     }
 }
@@ -1155,7 +1155,7 @@ impl Rem for i32 {
 impl Add<.postfix = "%"> for i32 {
     assoc Output: Type = i32;
 
-    fn add(self, rhs: i32) -> i32 {
+    pure fn add(self, rhs: i32) -> i32 {
         self.wrapping_add(rhs)
     }
 }
@@ -1163,7 +1163,7 @@ impl Add<.postfix = "%"> for i32 {
 impl Sub<.postfix = "%"> for i32 {
     assoc Output: Type = i32;
 
-    fn sub(self, rhs: i32) -> i32 {
+    pure fn sub(self, rhs: i32) -> i32 {
         self.wrapping_sub(rhs)
     }
 }
@@ -1171,7 +1171,7 @@ impl Sub<.postfix = "%"> for i32 {
 impl Mul<.postfix = "%"> for i32 {
     assoc Output: Type = i32;
 
-    fn mul(self, rhs: i32) -> i32 {
+    pure fn mul(self, rhs: i32) -> i32 {
         self.wrapping_mul(rhs)
     }
 }
@@ -1292,7 +1292,7 @@ impl Rem for i64 {
 impl Add<.postfix = "%"> for i64 {
     assoc Output: Type = i64;
 
-    fn add(self, rhs: i64) -> i64 {
+    pure fn add(self, rhs: i64) -> i64 {
         self.wrapping_add(rhs)
     }
 }
@@ -1300,7 +1300,7 @@ impl Add<.postfix = "%"> for i64 {
 impl Sub<.postfix = "%"> for i64 {
     assoc Output: Type = i64;
 
-    fn sub(self, rhs: i64) -> i64 {
+    pure fn sub(self, rhs: i64) -> i64 {
         self.wrapping_sub(rhs)
     }
 }
@@ -1308,7 +1308,7 @@ impl Sub<.postfix = "%"> for i64 {
 impl Mul<.postfix = "%"> for i64 {
     assoc Output: Type = i64;
 
-    fn mul(self, rhs: i64) -> i64 {
+    pure fn mul(self, rhs: i64) -> i64 {
         self.wrapping_mul(rhs)
     }
 }
@@ -1429,7 +1429,7 @@ impl Rem for i128 {
 impl Add<.postfix = "%"> for i128 {
     assoc Output: Type = i128;
 
-    fn add(self, rhs: i128) -> i128 {
+    pure fn add(self, rhs: i128) -> i128 {
         self.wrapping_add(rhs)
     }
 }
@@ -1437,7 +1437,7 @@ impl Add<.postfix = "%"> for i128 {
 impl Sub<.postfix = "%"> for i128 {
     assoc Output: Type = i128;
 
-    fn sub(self, rhs: i128) -> i128 {
+    pure fn sub(self, rhs: i128) -> i128 {
         self.wrapping_sub(rhs)
     }
 }
@@ -1445,7 +1445,7 @@ impl Sub<.postfix = "%"> for i128 {
 impl Mul<.postfix = "%"> for i128 {
     assoc Output: Type = i128;
 
-    fn mul(self, rhs: i128) -> i128 {
+    pure fn mul(self, rhs: i128) -> i128 {
         self.wrapping_mul(rhs)
     }
 }
@@ -1566,7 +1566,7 @@ impl Rem for isize {
 impl Add<.postfix = "%"> for isize {
     assoc Output: Type = isize;
 
-    fn add(self, rhs: isize) -> isize {
+    pure fn add(self, rhs: isize) -> isize {
         self.wrapping_add(rhs)
     }
 }
@@ -1574,7 +1574,7 @@ impl Add<.postfix = "%"> for isize {
 impl Sub<.postfix = "%"> for isize {
     assoc Output: Type = isize;
 
-    fn sub(self, rhs: isize) -> isize {
+    pure fn sub(self, rhs: isize) -> isize {
         self.wrapping_sub(rhs)
     }
 }
@@ -1582,7 +1582,7 @@ impl Sub<.postfix = "%"> for isize {
 impl Mul<.postfix = "%"> for isize {
     assoc Output: Type = isize;
 
-    fn mul(self, rhs: isize) -> isize {
+    pure fn mul(self, rhs: isize) -> isize {
         self.wrapping_mul(rhs)
     }
 }
