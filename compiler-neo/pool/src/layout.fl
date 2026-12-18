@@ -28,6 +28,7 @@ derive Clone, Copy, Eq, Debug for NominalKind;
 
 struct Definition {
     kind: NominalKind,
+    encoding: ?discrete.EnumRepr,
     fields: ExtraSlice,
     niche: NicheKind,
 }
@@ -137,6 +138,7 @@ impl PoolLayoutWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
         kind: NominalKind,
         fields: Slice<TermId>,
         .niche: NicheKind = .none,
+        .encoding: ?discrete.EnumRepr = null,
     ) -> !DecideAllocErr(alloc) void
     where
         outcomes
@@ -146,7 +148,7 @@ impl PoolLayoutWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
                 and kill(self.members.buffer(), self.cache.buffer(), self.widths.buffer(), .heap, .external)
                 and system(),
     {
-        deliver_alloc<alloc>(self.try_register(decl, kind, fields, .niche = niche))
+        deliver_alloc<alloc>(self.try_register(decl, kind, fields, .niche = niche, .encoding = encoding))
     }
 
     pub fn try_register(
@@ -155,6 +157,7 @@ impl PoolLayoutWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
         kind: NominalKind,
         fields: Slice<TermId>,
         .niche: NicheKind = .none,
+        .encoding: ?discrete.EnumRepr = null,
     ) -> !AllocErr void
     where
         outcomes
@@ -167,7 +170,7 @@ impl PoolLayoutWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
         return error AllocErr.OutOfMemory while fields.len() > u32.MAX.as(usize) - self.members.len();
         let range = ExtraSlice { start: self.members.len().as(u32), len: fields.len().as(u32) }
         self.members.try_reserve(fields.len())!;
-        let def = Definition { kind: kind, fields: range, niche: niche }
+        let def = Definition { kind: kind, fields: range, niche: niche, encoding: encoding }
         let _ = self.defs.try_insert(Idx<DeclId>.new(decl.index()).unwrap(), def)!;
         self.members.try_extend_from_slice(fields)!;
         self.cache.clear();
@@ -312,6 +315,13 @@ impl PoolLayoutWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
             return error LayoutErr.UnsupportedIncompleteType;
         }
 
+        if def.encoding is repr? do {
+            return error LayoutErr.UnsupportedIncompleteType while def.kind != .enumeration
+                or self.try_bit_width(repr.base)! != repr.width;
+            let result = self.compute(repr.base)!;
+            let _ = self.widths.try_insert(id, repr.width)!;
+            return result;
+        }
         return self.vector_layout(id) while def.kind == .vector;
         return self.array_layout(id) while def.kind == .array;
         var fields = Vec<TermId, .A = A, .allocator = alloc>.new();

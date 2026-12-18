@@ -18,5 +18,5 @@ use mapped_tests;
 use page_tests;
 use tests;
 pub use constructors.IntegerShape;
-pub use discrete.{BitEncoding, EncodingTable}
+pub use discrete.{BitEncoding, EncodingTable, EnumRepr}
 pub use typed_ids.{EffectRowId, ErrorRowId, FrozenConstant, TypeId, ValId}

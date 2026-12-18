@@ -138,6 +138,7 @@ pub struct CodegenDecl {
     pub name: SymId,
     pub kind: NominalKind,
     pub niche: luna_pool.NicheKind = .none,
+    pub encoding: ?luna_pool.EnumRepr = null,
     pub fields: ExtraSlice,
     pub value: ?TermId,
     pub signature: ?TermId,

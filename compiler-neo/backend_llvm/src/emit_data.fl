@@ -87,6 +87,11 @@ impl:data Writer {
                 .get(c.shape.start_usize() + 1usize)
                 .ok_or(LlvmBackendErr.VerificationFailed)!;
         let layout = self.frame.module.*.layout(t)!;
+        if self.frame.module.*.nominal(t) is desc? do {
+            if desc.encoding is repr? do {
+                return self.encoded_variant(c, repr, code);
+            }
+        }
         var result = self.ir.number(k, code.as(u64));
         var offset = layout.align * 8u32;
         for i in 0usize..c.fields.len() {
@@ -111,6 +116,10 @@ impl:data Writer {
                     .ok_or(LlvmBackendErr.VerificationFailed)!;
             if p.variant is variant? do {
                 let m = self.frame.module.*;
+                if m.nominal(stored) is decl? do {
+                    -- Captures are values, not separately addressable fields.
+                    return error LlvmBackendErr.UnsupportedIirOp while decl.encoding.is_some();
+                }
                 let payload = self.frame.member(stored, variant.as(usize))!;
                 let layout = m.layout(stored)!;
                 let offset = if m.pool.*.tag_of(payload) == RawTermTag.record {

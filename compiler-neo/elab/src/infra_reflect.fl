@@ -71,7 +71,7 @@ fn layout(fc: *Fcu<>, id: TermId, selector: u32, key: u32) -> ?u64 {
             fields.push(fc.field_type(decl, j)?);
         }
 
-        world.register(decl, md.kind, fields.as_slice());
+        world.register(decl, md.kind, fields.as_slice(), .encoding = md.encoding);
     }
     if selector == 3u32 {
         if head(fc, id) is d? do {
@@ -79,7 +79,7 @@ fn layout(fc: *Fcu<>, id: TermId, selector: u32, key: u32) -> ?u64 {
                 _ => return null,
             }
 
-            if info.kind == .packed_bit {
+            if info.kind == .packed_bit or info.encoding.is_some() {
                 let bits = world.try_bit_width(id)! {
                     _ => return null,
                 }

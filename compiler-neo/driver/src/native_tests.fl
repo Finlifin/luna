@@ -528,3 +528,12 @@ test flat_values_use_portable_bytes_and_exact_domain_checks {
     native("flat_nested.fl", 42i32, .fixtures = dir, .sysroot = sys);
     native("flat_sequences.fl", 42i32, .fixtures = dir, .sysroot = sys);
 }
+
+test discrete_enum_construction_and_matching_preserve_split_fields {
+    native(
+        "discrete_enum.fl",
+        42i32,
+        .sysroot = "compiler-neo/driver/fixtures/wave5/sysroot",
+        .fixtures = "compiler-neo/driver/fixtures/wave7",
+    );
+}

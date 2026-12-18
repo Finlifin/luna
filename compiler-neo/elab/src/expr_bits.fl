@@ -22,6 +22,9 @@ impl:bits Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             let metadata = fc.metadata(d)! {
                 _ => return error ElabErr.InvalidType,
             }
+            if metadata.encoding is repr? do {
+                return repr.width;
+            }
             return error ElabErr.InvalidType while metadata.kind != .packed_bit;
             let width = infra_reflect.layout(fc, t.core, 3u32, 0u32).ok_or(ElabErr.InvalidType)!;
             return error ElabErr.InvalidType while width > u32.MAX.as(u64);
@@ -31,6 +34,15 @@ impl:bits Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         world.try_bit_width(t.core)! {
             _ => return error ElabErr.InvalidType,
         }
+    }
+
+    fn full_encoding(*self, target: TermId, source: ?TermId) -> bool {
+        let d? = self.nominal(target) else { return false; }
+        let metadata = fc.metadata(d)! {
+            _ => return false,
+        }
+        let repr? = metadata.encoding else { return false; }
+        repr.exhaustive and (source.is_none() or source == repr.base)
     }
 
     fn take_bits(*self, n: HirNode) -> !ElabErr ExprId {
@@ -57,7 +69,10 @@ impl:bits Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
 
         -- A character and a nominal layout may carry validity constraints.
         -- Equal storage width alone is insufficient to build them.
-        if target == TermId.ty_char or self.nominal(target).is_some() {
+        if
+            target == TermId.ty_char
+                or (self.nominal(target).is_some() and not self.full_encoding(target, null))
+        {
             let owner = self.input.*.owner(self.source_owner()).ok_or(ElabErr.InvalidDeclaration)!;
             return error ElabErr.InvalidExpression while self.unsafe_scope.* != self.frames.len()
                 and not (owner.modifiers.is_unsafe and self.frames.is_empty());

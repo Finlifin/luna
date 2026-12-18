@@ -31,3 +31,5 @@ pub const try_byte: pure fn(i16) -> ?u8 = .try_integer_convert'builtin;
 pub fn tuple_elem_ptr(ptr: *T, comptime index: usize) -> &ptr *U where T: Type, U: Type {
     .tuple_elem_ptr'builtin(ptr, index)
 }
+
+pub typealias BitVec<n: Integer> = .BitVec'builtin<n>;

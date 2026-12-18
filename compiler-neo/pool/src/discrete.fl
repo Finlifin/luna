@@ -3,11 +3,17 @@
     bits are fixed. All other bits range independently over both values.
     The declaration must establish pairwise disjointness before counting.
 -}
+use pool.SemanticPool;
+use std.mem.Allocator;
 use std.prelude.*;
+use term_ids.{RawTermTag, TermId}
 
 pub struct BitEncoding {
     pub mask: u128,
     pub value: u128,
+
+    -- Named payload positions. Wildcards vary but bind no field.
+    pub captures: u128 = 0u128,
 }
 
 derive Clone, Copy, Eq, Debug for BitEncoding;
@@ -32,7 +38,11 @@ impl BitEncoding {
 
     pub fn accepts(self, raw: u128) -> bool = builtin.math.bit_and(raw, self.mask) == self.value;
 
-    fn valid(self, width: u32) -> bool = self.mask <= low_bits(width) and self.accepts(self.value);
+    fn valid(self, width: u32) -> bool =
+        self.mask <= low_bits(width)
+            and self.accepts(self.value)
+            and self.captures <= low_bits(width)
+            and builtin.math.bit_and(self.mask, self.captures) == 0u128;
 }
 
 -- Accumulate the cardinality as a binary fraction of the entire domain.
@@ -99,4 +109,109 @@ test discrete_masks_reject_overlaps_and_count_the_full_unsigned_domain {
     std.panic.assert(set.exhaustive());
     std.panic.assert(BitEncoding.fixed(8u32, 256u128).is_none());
     std.panic.assert(BitEncoding.fixed(128u32, u128.MAX).unwrap().accepts(u128.MAX));
+}
+
+-- The immutable descriptor is a pair of relocatable term handles. Its
+-- BitVec payload contains the domain width followed by three equal-sized
+-- planes per variant, each plane little-endian in units of u32.
+pub struct EnumRepr {
+    pub base: TermId,
+    pub bits: TermId,
+    pub width: u32,
+    pub exhaustive: bool,
+}
+
+derive Clone, Copy, Eq, Debug for EnumRepr;
+
+fn limbs(width: u32) -> usize = (width.as(usize) + 31usize) / 32usize;
+
+fn put(words: *Vec<u32>, value: u128, count: usize) {
+    for i in 0usize..count {
+        let word = value.wrapping_shr(i.as(u32) * 32u32);
+        words.push(word'bitvec[0..32].as(u32));
+    }
+}
+
+impl EncodingTable {
+    pub fn freeze(*self, pool: *SemanticPool<>, base: TermId) -> ?EnumRepr {
+        let width = self.width.*;
+        let count = limbs(width);
+        let size = 1usize + self.leaves.len() * 3usize * count;
+        return null while size > (u32.MAX / 32u32).as(usize);
+        var words = Vec<u32>.new();
+        words.push(size.as(u32) * 32u32);
+        words.push(width);
+        for i in 0usize..self.leaves.len() {
+            let leaf = self.leaves.get(i).unwrap();
+            put(words.ref, leaf.mask, count);
+            put(words.ref, leaf.value, count);
+            put(words.ref, leaf.captures, count);
+        }
+        let bits = pool.intern(RawTermTag.val_bitvec, 0u32, words.as_slice());
+        EnumRepr { base: base, bits: bits, width: width, exhaustive: self.complete.* }
+    }
+}
+
+fn plane(
+    pool: *SemanticPool<.A = A, .allocator = a>,
+    bits: TermId,
+    start: usize,
+    n: usize,
+) -> ?u128 where A :- Allocator, quote a: lift *A {
+    var value = 0u128;
+    for i in 0usize..n {
+        let raw = pool.extra_word(bits, start + i)?;
+        value += raw.as(u128).wrapping_shl(i.as(u32) * 32u32);
+    }
+    value
+}
+
+impl EnumRepr {
+    pub fn leaf(
+        self,
+        pool: *SemanticPool<.A = A, .allocator = a>,
+        index: usize,
+    ) -> ?BitEncoding where A :- Allocator, quote a: lift *A {
+        let n = limbs(self.width);
+        let offset = index.checked_mul(3usize * n)?.checked_add(2usize)?;
+        return null while offset >= pool.extra_slice(self.bits).len_usize();
+        BitEncoding {
+            mask: plane(pool, self.bits, offset, n)?,
+            value: plane(pool, self.bits, offset + n, n)?,
+            captures: plane(pool, self.bits, offset + 2usize * n, n)?,
+        }
+    }
+
+    pub fn checked(
+        pool: *SemanticPool<.A = A, .allocator = a>,
+        base: TermId,
+        bits: TermId,
+        count: usize,
+    ) -> ?Self where A :- Allocator, quote a: lift *A {
+        return null while not pool.contains(base)
+            or not pool.contains(bits)
+            or pool.tag_of(bits) != RawTermTag.val_bitvec;
+        let width = pool.extra_word(bits, 1usize)?;
+        let base_width = if base == TermId.ty_usize {
+            return null while width != 32u32 and width != 64u32;
+            width
+        } else if pool.tag_of(base) == RawTermTag.primitive_bitvec {
+            pool.data_of(base)
+        } else {
+            let shape = pool.integer_shape(base)?;
+            return null while shape.signed;
+            shape.width.as(u32)
+        }
+        return null while width != base_width;
+        var set = EncodingTable.new(width)?;
+        let words = pool.extra_slice(bits).len_usize();
+        return null while words != 2usize + count.checked_mul(3usize * limbs(width))?
+            or pool.extra_word(bits, 0usize)?.as(usize) != 32usize * (words - 1usize);
+        var repr = Self { base: base, bits: bits, width: width, exhaustive: false }
+        for i in 0usize..count {
+            return null while not set.append(repr.leaf(pool, i)?);
+        }
+        repr.exhaustive = set.exhaustive();
+        repr
+    }
 }

@@ -216,6 +216,7 @@ fn render(
                     definition.kind,
                     fields,
                     .niche = definition.niche,
+                    .encoding = definition.encoding,
                 );
         }
     }

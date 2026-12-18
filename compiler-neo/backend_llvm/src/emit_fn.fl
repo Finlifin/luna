@@ -104,6 +104,7 @@ struct Writer {
     impl use @emit_errors.errors;
     impl use @emit_effects.effects;
     impl use @emit_const.constants;
+    impl use @emit_encoding.discrete;
     impl use @emit_data.data;
     impl use @emit_data.indexing;
     impl use @emit_tag.tagged;

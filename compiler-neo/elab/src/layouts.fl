@@ -225,7 +225,7 @@ pub fn validate_layouts(
             terms.push(fc.field_type(decl, j).ok_or(ElabErr.InvalidType)!);
         }
 
-        world.register(decl, meta.kind, terms.as_slice());
+        world.register(decl, meta.kind, terms.as_slice(), .encoding = meta.encoding);
     }
     var failed = false;
 

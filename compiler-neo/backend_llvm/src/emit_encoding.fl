@@ -1,0 +1,105 @@
+{-
+    Encoded variants have no separate discriminant. Walk the named
+    positions in source order (MSB first), skipping fixed digits and
+    ignored fields. No byte address exists for a sub-word capture.
+-}
+use backend.LlvmBackendErr;
+use emit_fn.Writer;
+use ir_helpers.{Operand, kind_of}
+use luna_iir.Construct;
+use luna_pool.{EnumRepr, RawTermTag, TermId}
+use std.prelude.*;
+use types.LlvmTypeKind;
+
+struct Positions {
+    bits: u128,
+    cursor: u32,
+}
+
+impl Positions {
+    fn consume(*self, width: u32) -> !LlvmBackendErr u32 {
+        while self.cursor.* > 0u32 {
+            let high = 1u128.wrapping_shl(self.cursor.* - 1u32);
+            break while builtin.math.bit_and(high, self.bits.*) != 0u128;
+            self.cursor.* -= 1u32;
+        }
+        return error LlvmBackendErr.VerificationFailed while width == 0u32 or width > self.cursor.*;
+        self.cursor.* -= width;
+        let mask = u128.MAX.wrapping_shr(128u32 - width).wrapping_shl(self.cursor.*);
+        return error LlvmBackendErr.VerificationFailed while builtin.math.bit_and(self.bits.*, mask)
+            != mask;
+        self.bits.* -= mask;
+        self.cursor.*
+    }
+}
+
+impl:discrete Writer {
+    fn enum_word(*self, repr: EnumRepr, raw: u128) -> !LlvmBackendErr Operand {
+        let kind = LlvmTypeKind.integer(repr.width);
+        let low = self.ir.number(kind, raw'bitvec[0..64].as(u64));
+        return low while repr.width <= 64u32;
+        let high = self.ir.number(.integer(repr.width - 64u32), raw'bitvec[64..128].as(u64));
+        self.ir.put(low, high, 64u32, false)
+    }
+
+    fn encoded_variant(*self, c: Construct, repr: EnumRepr, tag: u32) -> !LlvmBackendErr Operand {
+        let pool = self.frame.module.*.pool.*;
+        let leaf = repr.leaf(pool, tag.as(usize)).ok_or(LlvmBackendErr.VerificationFailed)!;
+        var result = self.enum_word(repr, leaf.value)!;
+        var remaining = Positions { bits: leaf.captures, cursor: repr.width }
+        for i in 0usize..c.fields.len() {
+            let child = self.frame.unit.*.input(c.fields, i).ok_or(LlvmBackendErr.VerificationFailed)!;
+            let ty = self.frame.core(child)!;
+            return error LlvmBackendErr.VerificationFailed while pool.tag_of(ty) != .primitive_bitvec;
+            let offset = remaining.ref.consume(pool.data_of(ty))!;
+            result = self.ir.put(result, self.visit(child)!, offset, false)!;
+        }
+        return error LlvmBackendErr.VerificationFailed while remaining.bits != 0u128;
+        result
+    }
+
+    fn encoded_tag(*self, repr: EnumRepr, input: Operand, count: u32) -> !LlvmBackendErr Operand {
+        let pool = self.frame.module.*.pool.*;
+        let raw = self.ir.raw(input)!;
+        return error LlvmBackendErr.VerificationFailed while kind_of(raw) != .integer(repr.width);
+        let domain = LlvmTypeKind.integer(32u32);
+        var tag = self.ir.number(domain, u32.MAX.as(u64));
+        for i in 0usize..count.as(usize) {
+            let leaf = repr.leaf(pool, i).ok_or(LlvmBackendErr.VerificationFailed)!;
+            let masked = self.ir.math(.bit_and, raw, self.enum_word(repr, leaf.mask)!);
+            let selected = self.ir.cmp(.eq, masked, self.enum_word(repr, leaf.value)!);
+            tag = self.ir.choose(selected, self.ir.number(domain, i.as(u64)), tag);
+        }
+        tag
+    }
+
+    fn variant_payload(
+        *self,
+        input: Operand,
+        owner: TermId,
+        tag: u32,
+        member: TermId,
+    ) -> !LlvmBackendErr Operand {
+        let m = self.frame.module.*;
+        let decl = m.nominal(owner).ok_or(LlvmBackendErr.VerificationFailed)!;
+        let repr? = decl.encoding else {
+            return self.ir.take(input, m.layout(owner)!.align * 8u32, m.kind(member)!);
+        }
+        let pool = m.pool.*;
+        let leaf = repr.leaf(pool, tag.as(usize)).ok_or(LlvmBackendErr.VerificationFailed)!;
+        var remaining = Positions { bits: leaf.captures, cursor: repr.width }
+        let record = pool.tag_of(member) == RawTermTag.record;
+        let count = if record { m.layout(member)!.fields.len_usize() } else { 1usize }
+        var out = self.ir.number(m.kind(member)!, 0u64);
+        for i in 0usize..count {
+            let child = if record { m.member(member, i)! } else { member }
+            return error LlvmBackendErr.VerificationFailed while pool.tag_of(child) != .primitive_bitvec;
+            let offset = remaining.ref.consume(pool.data_of(child))!;
+            let field = self.ir.take(input, offset, m.kind(child)!)!;
+            let pos = if record { self.frame.field_offset(member, i)! } else { 0u32 }
+            out = self.ir.put(out, field, pos, false)!;
+        }
+        return error LlvmBackendErr.VerificationFailed while remaining.bits != 0u128;
+        out
+    }
+}

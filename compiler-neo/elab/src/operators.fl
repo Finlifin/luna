@@ -378,6 +378,9 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
             }
 
             return value while src == t;
+            if self.full_encoding(t, src) {
+                return self.emit(n, RawOp.unary_conv, luna_body_ir.pack_sub(0u8, value.raw_u32()), ty(t));
+            }
 
             if fc.pool.tag_of(src) == RawTermTag.pointer or fc.pool.tag_of(t) == RawTermTag.pointer {
                 return error self.pointer_at_comptime() while self.phase() == .comptime_phase;

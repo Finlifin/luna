@@ -27,6 +27,7 @@ pub struct DeclMeta {
     pub abi: ?SymId = null,
     pub c_variadic: bool = false,
     pub intrinsic_enum: bool = false,
+    pub encoding: ?luna_pool.EnumRepr = null,
     pub comptime_phase: bool = false,
     pub value_receiver: bool = false,
     pub operation_abi: ?u8 = null,
@@ -213,7 +214,13 @@ impl DenseDeclTable {
         true
     }
 
-    pub fn set_fields(*self, id: DeclId, fields: Slice<TermId>, .kind: NominalKind = .structure) -> bool
+    pub fn set_fields(
+        *self,
+        id: DeclId,
+        fields: Slice<TermId>,
+        .kind: NominalKind = .structure,
+        .encoding: ?luna_pool.EnumRepr = null,
+    ) -> bool
     where
         outcomes
             modify(self)
@@ -223,7 +230,7 @@ impl DenseDeclTable {
                 and system(),
     {
         let guard = self.storage.write();
-        guard.as_ptr().set_fields(id, fields, .kind = kind)
+        guard.as_ptr().set_fields(id, fields, .kind = kind, .encoding = encoding)
     }
 
     pub fn field_type(*self, id: DeclId, index: usize) -> ?TermId {

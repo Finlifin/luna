@@ -29,6 +29,7 @@ fn width_of(b: *Binder, base: TermId) -> !ElabErr u32 {
 struct Pattern {
     remaining: u32,
     step: u32,
+    captures: u128 = 0u128,
     mask: u128 = 0u128,
     value: u128 = 0u128,
 }
@@ -89,7 +90,14 @@ fn leaf(b: *Binder, id: HirNodeId, width: u32) -> !ElabErr BitEncoding {
             .typed_pat => {
                 let field = b.resolve(b.child(edge, 1usize)!)!;
                 return error ElabErr.InvalidPattern while b.fc.*.pool.tag_of(field) != .primitive_bitvec;
-                result.ref.segment(width_of(b, field)!, null)!;
+                let width = width_of(b, field)!;
+                result.ref.segment(width, null)!;
+                let key = h.node(b.child(edge, 0usize)!).unwrap();
+                let .pattern(binding) = key.element else { return error ElabErr.InvalidPattern; }
+                if h.pat_tag(binding) == .binding {
+                    let bits = BitEncoding.fixed(width, 0u128).unwrap();
+                    result.captures += bits.mask.wrapping_shl(result.remaining);
+                }
             },
             .const_pat => {
                 let key = child.token.ok_or(ElabErr.InvalidPattern)!;
@@ -99,7 +107,7 @@ fn leaf(b: *Binder, id: HirNodeId, width: u32) -> !ElabErr BitEncoding {
         }
     }
     return error ElabErr.InvalidPattern while result.remaining != 0u32;
-    BitEncoding { mask: result.mask, value: result.value }
+    BitEncoding { mask: result.mask, value: result.value, captures: result.captures }
 }
 
 fn analyze(b: *Binder, base_type: ?TermId, declared_width: ?u32) -> !ElabErr EncodingTable {
@@ -139,9 +147,11 @@ fn inspect(source: str) -> !ElabErr EncodingTable {
 test representation_preserves_segment_order_and_requires_disjoint_coverage {
     var full = inspect("zero: 0b0 (lo: Bits<7>), one: 0b1 (lo: Bits<7>),").unwrap();
     std.panic.assert(full.exhaustive());
+    std.panic.assert_eq(full.entries()[0usize].captures.*, 127u128);
     var partial = inspect("none = 0, data: 0b01 (_: Bits<1>) 00101,").unwrap();
     std.panic.assert(not partial.exhaustive());
     let data = partial.entries()[1usize].*;
+    std.panic.assert_eq(data.captures, 0u128);
     std.panic.assert(data.accepts(0x45u128) and data.accepts(0x65u128));
     std.panic.assert(not data.accepts(0x44u128));
     let invalid =

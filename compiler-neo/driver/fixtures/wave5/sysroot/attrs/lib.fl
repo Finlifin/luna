@@ -11,3 +11,9 @@ pub pure comptime fn abi(name: Symbol) -> Object {
 pub mod purity {
     pub const value_receiver = { __flurry_value_receiver: true }
 }
+
+pub mod layout {
+    pub pure comptime fn base_type(t: Type) -> Object = { __flurry_enum_base_type: t }
+    pub pure comptime fn width(bits: usize) -> Object = { __flurry_enum_width: bits }
+    pub const discrete_tag = { __flurry_enum_discrete_tag: true }
+}

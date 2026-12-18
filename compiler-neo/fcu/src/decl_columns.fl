@@ -195,7 +195,13 @@ impl DeclColumns {
         true
     }
 
-    fn set_fields(*self, id: DeclId, fields: Slice<TermId>, .kind: NominalKind = .structure) -> bool
+    fn set_fields(
+        *self,
+        id: DeclId,
+        fields: Slice<TermId>,
+        .kind: NominalKind = .structure,
+        .encoding: ?luna_pool.EnumRepr = null,
+    ) -> bool
     where
         outcomes
             modify(self)
@@ -205,6 +211,7 @@ impl DeclColumns {
                 and system(),
     {
         let i? = self.local_index(id) else { return false; }
+        return false while encoding.is_some() and kind != .enumeration;
         let r? = ExtraSlice.new(self.fields.len().as(u32), fields.len().as(u32)) else { return false; }
 
         -- A trusted storage role cannot be shadowed or repurposed.
@@ -217,6 +224,7 @@ impl DeclColumns {
         }
         self.fields.extend_from_slice(fields);
         self.meta[i].fields.* = r;
+        self.meta[i].encoding.* = encoding;
         self.meta[i].kind.* = kind;
         true
     }

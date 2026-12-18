@@ -207,6 +207,9 @@ impl:types Program {
             .effect_qualified or .type_core or .refinement => self.kind(self.child(t, 0usize)!)!,
             .nominal_nullary or .nominal or .normal_form_type => {
                 if self.nominal(t) is d? do {
+                    if d.encoding is repr? do {
+                        return self.kind(repr.base);
+                    }
                     if d.kind == .vector {
                         let size = self.layout(t)!.size.as(u32);
                         let lane = self.child(t, 2usize)!;

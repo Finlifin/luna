@@ -116,6 +116,10 @@ impl:tagged Writer {
         return error LlvmBackendErr.VerificationFailed while decl.kind != .enumeration
             or decl.fields.len == 0u32
             or kind_of(address) != .pointer;
+        if decl.encoding is repr? do {
+            let bits = self.ir.load(.integer(repr.width), addr_of(address));
+            return self.encoded_tag(repr, bits, decl.fields.len);
+        }
         self.ir.load(.integer(discriminant_bits(decl.fields.len)), addr_of(address))
     }
 
@@ -165,6 +169,11 @@ impl:tagged Writer {
             }
         }
 
+        if m.nominal(core) is decl? do {
+            if decl.encoding is repr? do {
+                return self.encoded_tag(repr, input, decl.fields.len);
+            }
+        }
         if kind_of(input) matches .integer(_) {
             return input;
         }
@@ -227,8 +236,7 @@ impl:tagged Writer {
                 }
                 if op == RawPatOp.variant_op {
                     let member = self.frame.member(t, tag.as(usize))!;
-                    let pos = m.layout(t)!.align * 8u32;
-                    v = self.ir.take(v, pos, m.kind(member)!)!;
+                    v = self.variant_payload(v, t, tag, member)!;
                     t = member;
                     if m.pool.*.tag_of(t) != RawTermTag.record {
                         return error LlvmBackendErr.VerificationFailed while field != 0usize;

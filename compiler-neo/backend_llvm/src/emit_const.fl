@@ -81,13 +81,36 @@ impl:constants Writer {
                 let direct = has_tag and p.tag_of(mut) != RawTermTag.record;
                 let base = if has_tag { m.layout(core)!.align * 8u32 } else { 0u32 }
                 var result = self.ir.number(k, if has_tag { variant.as(u64) } else { 0u64 });
+                var positions: ?emit_encoding.Positions = null;
+                if has_tag {
+                    if m.nominal(core) is decl? do {
+                        if decl.encoding is repr? do {
+                            let leaf =
+                                repr.leaf(p, variant.as(usize)).ok_or(LlvmBackendErr.VerificationFailed)!;
+                            result = self.enum_word(repr, leaf.value)!;
+                            positions = emit_encoding.Positions { bits: leaf.captures, cursor: repr.width }
+                        }
+                    }
+                }
                 for i in 0usize..count.as(usize) {
                     let loc = if named { 2usize * i + 2usize } else { i + 3usize }
                     let child = m.child(t, loc)!;
                     let ty = if direct { mut } else { self.frame.member(mut, i)! }
                     let val = self.frozen(child, ty, depth + 1u32)!;
-                    let offset = if direct { 0u32 } else { self.frame.field_offset(mut, i)! }
-                    result = self.ir.put(result, val, base + offset, false)!;
+                    let offset = if positions is rest? do {
+                        return error LlvmBackendErr.VerificationFailed while p.tag_of(ty)
+                            != .primitive_bitvec;
+                        var cursor = rest;
+                        let pos = cursor.ref.consume(p.data_of(ty))!;
+                        positions = cursor;
+                        pos
+                    } else {
+                        if direct { base } else { base + self.frame.field_offset(mut, i)! }
+                    }
+                    result = self.ir.put(result, val, offset, false)!;
+                }
+                if positions is rest? do {
+                    return error LlvmBackendErr.VerificationFailed while rest.bits != 0u128;
                 }
                 result
             },

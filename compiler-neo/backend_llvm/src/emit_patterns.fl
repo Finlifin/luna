@@ -140,7 +140,7 @@ impl:patterns Writer {
             cursor += 1usize;
             kind = m.member(t, target.as(usize))!;
             direct = m.pool.*.tag_of(kind) != RawTermTag.record;
-            base = self.ir.take(v, m.layout(t)!.align * 8u32, m.kind(kind)!)!;
+            base = self.variant_payload(v, t, target, kind)!;
         }
 
         if op == RawPatOp.record or op == RawPatOp.variant_op {

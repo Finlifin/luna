@@ -55,6 +55,10 @@ fn snapshot(
         hash.write_str(name);
         hash.write_str(meta.kind'tag_name);
         hash.write_str(niche'tag_name);
+        if meta.encoding is repr? do {
+            hash.write_u64(fc.pool.content_hash(repr.base));
+            hash.write_u64(fc.pool.content_hash(repr.bits));
+        }
 
         let count = fc.field_count(id);
         let range = ExtraSlice.new(fields.len().as(u32), count.as(u32)).ok_or(DriverErr.CompilationFailed)!;
@@ -70,6 +74,7 @@ fn snapshot(
             name: meta.name,
             kind: meta.kind,
             niche: niche,
+            encoding: meta.encoding,
             fields: range,
             value: null,
             signature: null,

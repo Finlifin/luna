@@ -1,0 +1,41 @@
+use builtin.BitVec;
+
+^attrs.layout.base_type(u8)
+^attrs.layout.width(8)
+^attrs.layout.discrete_tag
+pub enum Frame {
+    empty = 0,
+    data: 0b10 (value: BitVec<4>) 01,
+    parts: 0b11 (a: BitVec<2>) 01 (b: BitVec<2>),
+}
+
+fn encode(x: Frame) -> u8 {
+    (x'bitvec).as(u8)
+}
+
+fn read(x: Frame) -> u8 {
+    x match {
+        .data { value } => value.as(u8),
+        .parts { a, b } => a.as(u8) * 4u8 + b.as(u8),
+        .empty => 0u8,
+    }
+}
+
+pub fn main() -> i32 {
+    if encode(Frame.data { value: 5 }) != 149u8 {
+        return 1i32;
+    }
+    if read(Frame.data { value: 5 }) != 5u8 {
+        return 2i32;
+    }
+    if encode(Frame.parts { a: 2, b: 3 }) != 231u8 {
+        return 3i32;
+    }
+    if read(Frame.parts { a: 2, b: 3 }) != 11u8 {
+        return 4i32;
+    }
+    if read(Frame.empty) != 0u8 {
+        return 5i32;
+    }
+    42i32
+}

@@ -19,6 +19,11 @@ use std.prelude.*;
 
 const STRIDE: usize = 80usize;
 
+-- Two term handles precede the ordinary variant slice for this role.
+-- Older readers reject the unknown role instead of adding a second tag.
+const ENCODED_ENUM: u32 = 9u32;
+const REPR_WORDS: u32 = 2u32;
+
 -- Word four has an eight-bit nominal role and independent declaration
 -- flags. Keep the ABI symbol index in word two at its original width.
 const PACKAGE_SOURCE: u32 = 256u32;
@@ -41,7 +46,8 @@ fn check_roles(attributes: u32, flags: u32, fields: u32) -> !FlimgErr void {
             or flags > 1u32
             or fields != 0u32;
     } else if attributes >= INTRINSIC_ENUM {
-        return error FlimgErr.InvalidRecord while attributes % PACKAGE_SOURCE != role(.enumeration)
+        return error FlimgErr.InvalidRecord while (attributes % PACKAGE_SOURCE != role(.enumeration)
+            and attributes % PACKAGE_SOURCE != ENCODED_ENUM)
             or attributes % INTRINSIC_ENUM >= C_VARIADIC;
     } else {
         return error FlimgErr.InvalidRecord while attributes >= C_VARIADIC and flags < 64u32;
@@ -120,6 +126,10 @@ fn declarations(
 
     for i in 0usize..table.len() {
         let row = table.meta.get(i).unwrap();
+        if row.encoding.is_some() {
+            return error FlimgErr.InvalidRecord while row.kind != .enumeration;
+            field_end = field_end.checked_add(REPR_WORDS).ok_or(FlimgErr.ImageTooLarge)!;
+        }
         field_end = field_end.checked_add(row.fields.len).ok_or(FlimgErr.ImageTooLarge)!;
         assoc_len = assoc_len.checked_add(row.associated.len).ok_or(FlimgErr.ImageTooLarge)!;
 
@@ -172,6 +182,10 @@ fn declarations(
         -- A project image can contain the entire dependency closure.
         -- Preserve source ownership without persisting session PackageIds.
         var kind = role(row.kind);
+        if row.encoding.is_some() {
+            kind = ENCODED_ENUM;
+            fields += REPR_WORDS;
+        }
 
         if row.intrinsic_enum {
             return error FlimgErr.InvalidRecord while row.kind != .enumeration or row.c_variadic;
@@ -222,7 +236,12 @@ fn declarations(
     }
 
     for i in 0usize..table.len() {
-        let span = table.meta.get(i).unwrap().fields;
+        let row = table.meta.get(i).unwrap();
+        if row.encoding is enc? do {
+            out.word(plan.term(enc.base)!);
+            out.word(plan.term(enc.bits)!);
+        }
+        let span = row.fields;
         for j in span.start_usize()..span.end_usize() {
             out.word(plan.term(table.fields.get(j).unwrap())!);
         }
@@ -397,9 +416,22 @@ impl:decl_access MappedFlimg {
             abi = pool.mapped_symbol(self.lane.*, flags / 64u32 - 1u32).ok_or(FlimgErr.InvalidHandle)!;
         }
 
-        let kind: NominalKind = (col(v, 4usize) % PACKAGE_SOURCE) match {
+        let code = col(v, 4usize) % PACKAGE_SOURCE;
+        let fields = span(v, 5usize, col(v, 17usize))!;
+        var encoding: ?luna_pool.EnumRepr = null;
+        if code == ENCODED_ENUM {
+            return error FlimgErr.InvalidRecord while fields.start < REPR_WORDS;
+            let start =
+                self.section(.decl_table).entry_count.as(usize) * STRIDE
+                    + (fields.start - REPR_WORDS).as(usize) * 4usize;
+            let base = decode_term(pool, self.lane.*, self.word(.decl_table, start)!)!;
+            let bits = decode_term(pool, self.lane.*, self.word(.decl_table, start + 4usize)!)!;
+            encoding = luna_pool.EnumRepr.checked(pool, base, bits, fields.len_usize());
+            return error FlimgErr.InvalidRecord while encoding.is_none();
+        }
+        let kind: NominalKind = code match {
             0u32 => .structure,
-            1u32 => .enumeration,
+            1u32 or 9u32 => .enumeration,
             2u32 => .product,
             3u32 => .array,
             4u32 => .packed_byte,
@@ -423,7 +455,8 @@ impl:decl_access MappedFlimg {
             operation_abi: if op == 0u8 or op == 5u8 { null } else { op - 1u8 },
             comptime_phase: flags % 8u32 >= 4u32,
             kind: kind,
-            fields: span(v, 5usize, col(v, 17usize))!,
+            fields: fields,
+            encoding: encoding,
             associated: span(v, 7usize, col(v, 18usize) - col(v, 17usize))!,
         }
     }
@@ -551,6 +584,21 @@ test v4_keeps_layout_role_and_relocates_abi_names_without_changing_flags {
             .panic
             .assert(upstream.ref.decls.set_fields(family, Slice<TermId>.empty(), .kind = .enumeration));
         std.panic.assert(upstream.ref.decls.mark_intrinsic_enum(family));
+        let packet = upstream.ref.decls.add();
+        var set = luna_pool.EncodingTable.new(8u32).unwrap();
+        std
+            .panic
+            .assert(set.append(luna_pool.BitEncoding { mask: 128u128, value: 0u128, captures: 127u128 }));
+        let repr = set.freeze(upstream.ref.pool, TermId.ty_u8).unwrap();
+        let payload = upstream.ref.pool.alloc_term(luna_pool.RawTermTag.primitive_bitvec, 7u32);
+        std
+            .panic
+            .assert(
+                upstream
+                    .ref
+                    .decls
+                    .set_fields(packet, [payload].as_slice(), .kind = .enumeration, .encoding = repr),
+            );
         upstream.export_flimg(luna_base.PackageId.new(0u16).unwrap(), path.as_str()).unwrap()
     }
     var fc = fcu.Fcu<>.new(luna_base.TargetSpec.host_x86_64_linux());
@@ -576,7 +624,14 @@ test v4_keeps_layout_role_and_relocates_abi_names_without_changing_flags {
     std.panic.assert(not shared.c_variadic and foreign.c_variadic and foreign.exported);
     let family = fc.metadata(DeclId.new(5u32).unwrap()).unwrap();
     std.panic.assert(family.intrinsic_enum and not family.c_variadic and not foreign.intrinsic_enum);
-    std.panic.assert(not fc.ref.decls.mark_intrinsic_enum(DeclId.new(5u32).unwrap()));
+    let packet = DeclId.new(6u32).unwrap();
+    let encoding = fc.metadata(packet).unwrap().encoding.unwrap();
+    std.panic.assert_eq(encoding.base, TermId.ty_u8);
+    std.panic.assert(not encoding.exhaustive);
+    std.panic.assert_eq(encoding.leaf(fc.ref.pool, 0usize).unwrap().captures, 127u128);
+    std.panic.assert_eq(fc.field_count(packet), 1usize);
+    std.panic.assert_eq(fc.ref.pool.data_of(fc.field_type(packet, 0usize).unwrap()), 7u32);
+    std.panic.assert(not fc.ref.decls.mark_intrinsic_enum(packet));
     std.panic.assert_eq(fc.ref.strings.get(foreign.abi.unwrap()), "c");
     std.panic.assert(not fc.upstream(imported).unwrap().owns_source(imported).unwrap());
     std.panic.assert(not fc.ref.decls.set_c_variadic(DeclId.new(2u32).unwrap()));
