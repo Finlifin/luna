@@ -635,3 +635,47 @@ test reflected_field_addresses_preserve_variant_guard {
         std.panic.assert_eq(item.variant.unwrap_or(0u32), variant.as(u32));
     }
 }
+
+test projected_drop_paths_survive_nonzero_certificate_offsets {
+    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let decl = fc.decls.add();
+    let list = fc.decls.add();
+    let container = fc.decls.add();
+    let erased = fc.pool.alloc_term(RawTermTag.TRAIT_OBJECT_NULLARY, fc.decls.add().raw_u32());
+    let dims = [erased, fc.pool.alloc_term(RawTermTag.VAL_INT, 2u32)];
+    let array = fc.pool.application(RawTermTag.NORMAL_FORM_TYPE, list, dims.as_slice());
+    std.panic.assert(fc.decls.set_fields(list, Slice<TermId>.empty(), .kind = .array));
+    std.panic.assert(fc.decls.set_fields(container, [array].as_slice()));
+    let holder = TypeRef.pure_core(fc.pool.alloc_term(RawTermTag.NOMINAL_NULLARY, container.raw_u32()));
+    var b = BodyIrBuilder<>.new(decl);
+    let _ =
+        b
+            .push_local(LocalMeta { name: SymId.EMPTY, ty: holder, is_mutable: false, is_env_param: false, is_comptime: false, is_param: true })
+            .unwrap();
+    let root = b.push_expr(RawOp.UNIT, 0u64, TypeRef.pure_core(TermId.TY_UNIT), .span = origin());
+    let body = b.finish(root).unwrap();
+    var summary = certificate();
+    summary.cleanup_sites = ExtraSlice.new(1u32, 10u32).unwrap();
+    var words = [23u32, u32.MAX, 2u32, 0u32, 1u32, 0u32, 1u32, 0u32, 0u32, 8u32, u32.MAX];
+    let ir = lower_body(fc.ref, body.ref, summary.ref, words.as_slice(), logical(decl), physical(decl), Slice<TypeRef>.empty()).unwrap();
+    let result = IirInstView<.unit = ir.ref> { id: ir.root.unwrap() }
+    let .cleanup_scope(scope) = result else {
+        std.panic.assert(false);
+        return;
+    }
+    let call = IirInstView<.unit = ir.ref> { id: ir.input(scope.drops, 0usize).unwrap() }
+    let .drop_call(site) = call else {
+        std.panic.assert(false);
+        return;
+    }
+    std.panic.assert_eq(site.path.len, 2u32);
+    std.panic.assert_eq(ir.extra_slice().get(site.path.start_usize()), 0u32);
+    std.panic.assert_eq(ir.extra_slice().get(site.path.start_usize() + 1usize), 1u32);
+    words[4usize].* = 2u32;
+    std
+        .panic
+        .assert(
+            lower_body(fc.ref, body.ref, summary.ref, words.as_slice(), logical(decl), physical(decl), Slice<TypeRef>.empty())
+                matches error IirVerifyErr.InvalidControlTarget,
+        );
+}

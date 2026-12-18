@@ -10,6 +10,7 @@
     - 严格拦截跨 `Direct`（非必返）/`Capturing`/`Async`/开放效应行的未消费 `Linear` 资源（E7409）；
       允许 `DirectPassing` 效应读取不触发 E7409。
 -}
+use luna_base.ExtraSlice;
 use luna_body_ir.{ExprId, LocalIdx, WitnessIdx}
 use luna_fcu.FnVerificationSummary;
 use luna_pool.TermId;
@@ -53,6 +54,11 @@ derive Clone, Copy, Eq, Debug for CleanupKind;
 pub struct CleanupSite {
     pub site_expr: ExprId,
     pub kind: CleanupKind,
+
+    -- The complete projection, including the outer index. Offsets
+    -- address CleanupPlan.paths in memory and the supplied word slice
+    -- after decoding. Flat local sites retain their six-word encoding.
+    pub path: ExtraSlice = ExtraSlice.EMPTY,
     pub runs_on_unwind: bool,
     pub conditional: bool = false,
     pub witness: ?WitnessIdx = null,
@@ -85,19 +91,39 @@ impl CleanupSite {
         words.push(self.site_expr.raw_u32());
         words.push(tag);
         words.push(local);
-        words.push(field);
-        words.push(self.runs_on_unwind.select(1u32, 0u32) + self.conditional.select(2u32, 0u32));
+        words.push(if self.path.is_empty() { field } else { self.path.start });
+        words.push(self.path.len * 4u32 + self.runs_on_unwind.select(1u32, 0u32) + self.conditional.select(2u32, 0u32));
         words.push(if self.witness is w? do { w.raw_u32() } else { u32.MAX });
     }
 }
 
--- The range is summary.words(extra, 3). Never accept a partial record.
+-- An extended table starts with the reserved non-expression id
+-- followed by the path arena size, its ordinals, and fixed records.
+pub fn cleanup_count(words: Slice<u32>) -> ?usize {
+    let skip = if words.get(0usize) == u32.MAX { words.get(1usize)?.as(usize) + 2usize } else { 0usize }
+    return null while skip > words.len() or (words.len() - skip) % CleanupSite.WORDS != 0usize;
+    (words.len() - skip) / CleanupSite.WORDS
+}
+
 pub fn cleanup_site(words: Slice<u32>, index: usize) -> ?CleanupSite {
-    return null while words.len() % CleanupSite.WORDS != 0usize or index >= words.len() / CleanupSite.WORDS;
-    let start = index * CleanupSite.WORDS;
+    let n = cleanup_count(words)?;
+    return null while index >= n;
+    let skip = words.len() - n * CleanupSite.WORDS;
+    let start = skip + index * CleanupSite.WORDS;
     let id = ExprId.new(words[start].*)?;
     let raw = words[start + 2usize].*;
-    let field = words[start + 3usize].*;
+    var field = words[start + 3usize].*;
+    let flags = words[start + 4usize].*;
+    var path = ExtraSlice.EMPTY;
+    if flags >= 4u32 {
+        return null while field > u32.MAX - 2u32;
+        path = ExtraSlice.new(field + 2u32, flags / 4u32)?;
+        return null while path.end_usize() > skip;
+        let k = words[start + 1usize].*;
+        return null while k != 1u32 and k != 3u32;
+        field = if k == 1u32 { words[path.start_usize()].* } else { 0u32 }
+    }
+
     let kind = words[start + 1usize].* match {
         0u32 if field == 0u32 => CleanupKind.drop_local(LocalIdx.new(raw)?),
         1u32 if field <= u16.MAX.as(u32) => CleanupKind.drop_field { local: LocalIdx.new(raw)?, field_idx: field.as(u16) },
@@ -105,10 +131,10 @@ pub fn cleanup_site(words: Slice<u32>, index: usize) -> ?CleanupSite {
         3u32 if field == 0u32 => CleanupKind.drop_temporary(ExprId.new(raw)?),
         _ => return null,
     }
-    let unwind = words[start + 4usize].*;
-    return null while unwind > 3u32;
+    let unwind = flags % 4u32;
     CleanupSite {
         site_expr: id,
+        path: path,
         kind: kind,
         runs_on_unwind: unwind % 2u32 == 1u32,
         conditional: unwind >= 2u32,
@@ -142,4 +168,14 @@ test summary_cleanup_roundtrip_rejects_malformed_sites {
     std.panic.assert(cleanup_site(words.as_slice(), 0usize).is_none());
     words.push(1u32);
     std.panic.assert(cleanup_site(words.as_slice(), 1usize).is_none());
+}
+
+test extended_cleanup_records_check_the_projected_path_arena {
+    let words = [u32.MAX, 2u32, 3u32, 7u32, 1u32, 1u32, 0u32, 0u32, 11u32, u32.MAX];
+    let site = cleanup_site(words.as_slice(), 0usize).unwrap();
+    std.panic.assert(site.runs_on_unwind and site.conditional);
+    std.panic.assert_eq(site.path, ExtraSlice.new(2u32, 2u32).unwrap());
+    var broken = words;
+    broken[7usize].* = 1u32;
+    std.panic.assert(cleanup_site(broken.as_slice(), 0usize).is_none());
 }

@@ -9,7 +9,7 @@ use luna_base.{DeclId, ExtraSlice, SymId}
 use luna_body_ir.{BodyIrBuilder, InstanceArgs, LocalMeta, RuntimeDelivery}
 use luna_fcu.{Fcu, PerThread}
 use luna_pool.{InferenceArena, RawTermTag, TermId, TypeRef}
-use luna_resolution.{ImplOverlay, PtcSolver, classify_resource_traits, resource_fields, select_trait_impl}
+use luna_resolution.{ImplOverlay, PtcSolver, classify_resource_traits, select_trait_impl}
 use luna_verify.{CleanupSite, drop_method}
 use pipeline.IirVerifyErr;
 use std.prelude.*;
@@ -49,14 +49,17 @@ impl:drops Lower {
             .drop_temporary(e) => body.ty_of(e).ok_or(IirVerifyErr.InvalidControlTarget)!,
         }
         var actual = self.specialize(t)!;
-        return Evidence {} while t == actual;
         let fc = self.fc.*;
-        if site.kind is .drop_field { local: _, field_idx } do {
-            let fields = resource_fields(fc, actual)! {
-                _ => return error IirVerifyErr.MalformedTypeRef,
+        let changed = t != actual;
+        if not site.path.is_empty() {
+            for j in site.path.start_usize()..site.path.end_usize() {
+                let index = self.words.*.get(j).ok_or(IirVerifyErr.InvalidControlTarget)!;
+                actual = projection.field_type(fc, actual, index).ok_or(IirVerifyErr.InvalidControlTarget)!;
             }
-            actual = fields.get(field_idx.as(usize)).ok_or(IirVerifyErr.InvalidControlTarget)!;
+        } else if site.kind is .drop_field { local: _, field_idx } do {
+            actual = projection.field_type(fc, actual, field_idx.as(u32)).ok_or(IirVerifyErr.InvalidControlTarget)!;
         }
+        return Evidence {} while not changed;
         if self.overlay.* is registered? do {
             return self.classify<fc>(actual, registered);
         }

@@ -279,6 +279,7 @@ pub struct Cleanup {
 derive Clone, Copy, Eq, Debug for Cleanup;
 
 pub struct DropSite {
+    pub path: ExtraSlice = ExtraSlice.EMPTY,
     pub local: LocalIdx,
     pub field: u32,
     pub unwind: bool,
@@ -288,6 +289,7 @@ pub struct DropSite {
 }
 
 pub struct TemporaryDrop {
+    pub path: ExtraSlice = ExtraSlice.EMPTY,
     pub value: IirInstId,
     pub unwind: bool,
     pub witness: ?DeclId,

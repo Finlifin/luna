@@ -227,17 +227,20 @@ impl Lower {
         }
         self.out.*.patterns.extra.extend_from_slice(body.pat_extra_slice());
         let cleanup = summary.words(self.words.*, 3usize).ok_or(IirVerifyErr.InvalidControlTarget)!;
-        return error IirVerifyErr.InvalidControlTarget while cleanup.len() % CleanupSite.WORDS != 0usize;
+        let count = luna_verify.cleanup_count(cleanup).ok_or(IirVerifyErr.InvalidControlTarget)!;
         for i in 0usize..body.expr_count() {
             self.emitted.push(null);
             self.cleanup_heads.push(null);
         }
 
         -- Prepend in reverse order, preserving the verifier's order within a site.
-        var i = cleanup.len() / CleanupSite.WORDS;
+        var i = count;
         while i > 0usize {
             i -= 1usize;
-            let site = cleanup_site(cleanup, i).ok_or(IirVerifyErr.InvalidControlTarget)!;
+            var site = cleanup_site(cleanup, i).ok_or(IirVerifyErr.InvalidControlTarget)!;
+            if not site.path.is_empty() {
+                site.path = ExtraSlice.new(summary.cleanup_sites.start + site.path.start, site.path.len).ok_or(IirVerifyErr.InvalidControlTarget)!;
+            }
             let at = site.site_expr.index();
             return error IirVerifyErr.InvalidControlTarget while at >= body.expr_count();
             self.cleanup_next.push(self.cleanup_heads.get(at).unwrap());

@@ -16,6 +16,7 @@ use types.LlvmTypeKind;
 struct DropCell {
     subject: u32,
     field: u32,
+    path: ExtraSlice,
     temporary: bool,
     address: u32,
     alive: u32,
@@ -58,12 +59,36 @@ impl:drops Writer {
         }
     }
 
-    fn find_cell(*self, subject: u32, field: u32, temporary: bool) -> ?DropCell {
+    fn step_count(*self, cell: DropCell) -> usize {
+        return cell.path.len_usize() while not cell.path.is_empty();
+        (cell.field == u32.MAX).select(0usize, 1usize)
+    }
+
+    fn step_index(*self, cell: DropCell, i: usize) -> u32 {
+        return cell.field while cell.path.is_empty();
+        self.unit.*.extra_slice()[cell.path.start_usize() + i].*
+    }
+
+    fn find_cell(*self, subject: u32, field: u32, temporary: bool, path: ExtraSlice) -> ?DropCell {
+        let words = self.unit.*.extra_slice();
         for i in 0usize..self.drop_cells.len() {
             let item = self.drop_cells.get(i).unwrap();
-            return item while item.subject == subject and item.field == field and item.temporary == temporary;
+            continue while item.subject != subject or item.field != field or item.temporary != temporary or item.path.len != path.len;
+            var same = true;
+            for j in 0usize..path.len_usize() {
+                same = same and words[path.start_usize() + j].* == words[item.path.start_usize() + j].*;
+            }
+            return item while same;
         }
         null
+    }
+
+    fn temp_storage(*self, subject: u32, ty: TermId) -> !LlvmBackendErr u32 {
+        for i in 0usize..self.drop_cells.len() {
+            let cell = self.drop_cells.get(i).unwrap();
+            return cell.address while cell.temporary and cell.subject == subject;
+        }
+        self.effect_slot(self.module.*.kind(ty)!)
     }
 
     fn prepare_drops(*self) -> !LlvmBackendErr void {
@@ -73,28 +98,22 @@ impl:drops Writer {
             let op = u.op_of(id).unwrap();
             continue while op != RawIirOp.DROP_CALL and op != RawIirOp.DROP_TRAIT_OBJECT and op != RawIirOp.DROP_CALL_PTR;
             let action = IirInstView<.unit = u> { id: id }
-            let (subject, field, temporary) = action match {
-                .drop_call(d) or .drop_trait_object(d) => (d.local.raw_u32(), d.field, false),
-                .drop_call_ptr(d) => (d.value.raw_u32(), u32.MAX, true),
+            let (subject, field, temporary, path) = action match {
+                .drop_call(d) or .drop_trait_object(d) => (d.local.raw_u32(), d.field, false, d.path),
+                .drop_call_ptr(d) => (d.value.raw_u32(), u32.MAX, true, d.path),
                 _ => return error LlvmBackendErr.VerificationFailed,
             }
-            continue while self.find_cell(subject, field, temporary).is_some();
+            continue while self.find_cell(subject, field, temporary, path).is_some();
             var ty = TermId.TY_UNIT;
             var active = false;
             var address = 0u32;
             if temporary {
                 ty = self.core(IirInstId.new(subject).unwrap())!;
-                address = self.effect_slot(self.module.*.kind(ty)!);
+                address = self.temp_storage(subject, ty)!;
             } else {
                 let at = subject.as(usize);
                 ty = u.locals.get(at).ok_or(LlvmBackendErr.VerificationFailed)!.core;
                 address = self.slot(at)!;
-                if field != u32.MAX {
-                    let offset = self.field_offset(ty, field.as(usize))!;
-                    return error LlvmBackendErr.UnsupportedIirOp while offset % 8u32 != 0u32;
-                    address = self.at_offset(address, offset / 8u32);
-                    ty = self.member(ty, field.as(usize))!;
-                }
                 for j in 0usize..u.params.len() {
                     let param = u.params.get(j).unwrap();
                     let local = if param.local is v? do { v.index() } else { j }
@@ -103,15 +122,26 @@ impl:drops Writer {
             }
             let alive = self.result_slot(.integer(1u32));
             self.store(alive, self.number(.integer(1u32), active.select(1u64, 0u64)));
-            self.drop_cells.push(DropCell { subject: subject, field: field, temporary: temporary, address: address, alive: alive, ty: ty });
+            self
+                .drop_cells
+                .push(DropCell { subject: subject, field: field, path: path, temporary: temporary, address: address, alive: alive, ty: ty });
         }
     }
 
     fn save_temp(*self, id: IirInstId, value: Value) {
         return while self.terminated.* or self.drop_cells.is_empty();
-        if self.find_cell(id.raw_u32(), u32.MAX, true) is temp? do {
-            self.store(temp.address, value);
+        var saved = false;
+        for i in 0usize..self.drop_cells.len() {
+            let temp = self.drop_cells.get(i).unwrap();
+            continue while not temp.temporary or temp.subject != id.raw_u32();
+            if not saved {
+                self.store(temp.address, value);
+                saved = true;
+            }
             self.store(temp.alive, self.number(.integer(1u32), 1u64));
+        }
+        if saved {
+            self.move_source(id);
         }
         let unit = self.unit.*;
         let view = IirInstView<.unit = unit> { id: id }
@@ -129,7 +159,10 @@ impl:drops Writer {
                     self.consume_local(e.source);
                 }
             },
-            .assign_place(s) => self.consume_local(s.value),
+            .assign_place(s) => {
+                self.consume_local(s.value);
+                self.install_path(s.target.raw_u32(), s.path);
+            },
             .dyn_cast(c) => {
                 if unit.extra_slice().get(c.bindings.start_usize() + 3usize) == 0u32 {
                     self.consume_inputs(c.arguments);
@@ -148,13 +181,66 @@ impl:drops Writer {
     }
 
     fn consume_local(*self, id: IirInstId) {
-        let unit = self.unit.*;
-        let view = IirInstView<.unit = unit> { id: id }
-        if self.find_cell(id.raw_u32(), u32.MAX, true) is temp? do {
-            self.store(temp.alive, self.number(.integer(1u32), 0u64));
+        for i in 0usize..self.drop_cells.len() {
+            let temp = self.drop_cells.get(i).unwrap();
+            if temp.temporary and temp.subject == id.raw_u32() {
+                self.store(temp.alive, self.number(.integer(1u32), 0u64));
+            }
         }
-        if view is .local(local) do {
-            self.set_live(local.index(), false);
+        self.move_source(id);
+    }
+
+    -- A move transfers a subtree. Ancestor destructors and siblings
+    -- retain their independent flags.
+    fn move_source(*self, id: IirInstId) {
+        return while self.drop_cells.is_empty();
+        let unit = self.unit.*;
+        var path = Vec<u32>.new();
+        var current = id;
+        for _ in 0usize..unit.inst_count() {
+            let view = IirInstView<.unit = unit> { id: current }
+            view match {
+                .local(local) => {
+                    for i in 0usize..self.drop_cells.len() {
+                        let cell = self.drop_cells.get(i).unwrap();
+                        continue while cell.temporary or cell.subject != local.raw_u32() or self.step_count(cell) < path.len();
+                        var matches_path = true;
+                        for j in 0usize..path.len() {
+                            matches_path = matches_path and path.get(path.len() - 1usize - j) == self.step_index(cell, j);
+                        }
+                        if matches_path {
+                            self.store(cell.alive, self.number(.integer(1u32), 0u64));
+                        }
+                    }
+                    return;
+                },
+                .field(p) or .anon_field(p) => {
+                    path.push(p.index);
+                    current = p.base;
+                },
+                .cleanup_scope(c) => current = c.value,
+                _ => return,
+            }
+        }
+    }
+
+    fn install_path(*self, local: u32, path: ExtraSlice) {
+        let words = self.unit.*.extra_slice();
+        let mode = words[path.start_usize() + 1usize].*;
+        return while mode == 1u32;
+        let stride = (mode == 0u32).select(2usize, 1usize);
+        let n = (path.len_usize() - 2usize) / stride;
+        for i in 0usize..self.drop_cells.len() {
+            let cell = self.drop_cells.get(i).unwrap();
+            continue while cell.temporary or cell.subject != local or self.step_count(cell) < n;
+            var covers = true;
+            for j in 0usize..n {
+                let where_index = path.start_usize() + 1usize + (j + 1usize) * stride;
+                covers = covers and self.step_index(cell, j) == words[where_index].*;
+            }
+            if covers {
+                self.store(cell.alive, self.number(.integer(1u32), 1u64));
+            }
         }
     }
 
@@ -210,7 +296,7 @@ impl:drops Writer {
         let u = self.unit.*;
         let source = IirInstView<.unit = u> { id: scope.value }
         let replacement: ?usize = source match {
-            .let_local(s) or .assign_local(s) => s.target.index(),
+            .let_local(s) or .assign_local(s) or .assign_place(s) => s.target.index(),
             _ => null,
         }
         var n = scope.drops.len();
@@ -230,12 +316,12 @@ impl:drops Writer {
     }
 
     fn drop_site(*self, id: IirInstId, d: DropSite, dynamic: bool) -> !LlvmBackendErr Value {
-        let cell = self.find_cell(d.local.raw_u32(), d.field, false).ok_or(LlvmBackendErr.VerificationFailed)!;
+        let cell = self.find_cell(d.local.raw_u32(), d.field, false, d.path).ok_or(LlvmBackendErr.VerificationFailed)!;
         self.register_drop(id, cell, d.unwind, d.witness, d.deliveries, dynamic)
     }
 
     fn drop_ptr(*self, id: IirInstId, d: TemporaryDrop) -> !LlvmBackendErr Value {
-        let cell = self.find_cell(d.value.raw_u32(), u32.MAX, true).ok_or(LlvmBackendErr.VerificationFailed)!;
+        let cell = self.find_cell(d.value.raw_u32(), u32.MAX, true, d.path).ok_or(LlvmBackendErr.VerificationFailed)!;
         self.register_drop(id, cell, d.unwind, d.witness, d.deliveries, false)
     }
 
@@ -265,8 +351,32 @@ impl:drops Writer {
         thunk.branch(thunk.load(.integer(1u32), bit.id), run, done);
         thunk.mark(run);
         thunk.store(bit.id, thunk.number(.integer(1u32), 0u64));
-        let target = thunk.load(.pointer, record.id);
-        let tag = m.pool.*.tag_of(cell.ty);
+
+        -- Read tags only after observing the live flag. Each selected
+        -- payload is then safe to project before any nested tag read.
+        var target = thunk.load(.pointer, record.id);
+        var current = cell.ty;
+        for i in 0usize..self.step_count(cell) {
+            let index = self.step_index(cell, i);
+            var variant = false;
+            if m.nominal(current) is decl? do {
+                if decl.kind == .enumeration {
+                    let active = thunk.fresh();
+                    let tag = thunk.tag_value(thunk.load(m.kind(current)!, target.id), current, decl.fields.len)!;
+                    thunk.branch(thunk.cmp(.eq, tag, thunk.number(tag.ty, index.as(u64))), active, done);
+                    thunk.mark(active);
+                    target = pointer(thunk.at_offset(target.id, m.layout(current)!.align));
+                    variant = true;
+                }
+            }
+            if not variant {
+                let offset = thunk.field_offset(current, index.as(usize))!;
+                return error LlvmBackendErr.UnsupportedIirOp while offset % 8u32 != 0u32;
+                target = pointer(thunk.at_offset(target.id, offset / 8u32));
+            }
+            current = thunk.member(current, index.as(usize))!;
+        }
+        let tag = m.pool.*.tag_of(current);
         if dynamic or tag == RawTermTag.TRAIT_OBJECT or tag == RawTermTag.TRAIT_OBJECT_NULLARY {
             let data = thunk.load(.pointer, target.id);
             let table = thunk.load(.pointer, thunk.at_offset(target.id, m.bits() / 8u32));
@@ -347,7 +457,7 @@ use backend.LlvmBackend;
 use luna_base.{Digest128, ItemRelSpan}
 use luna_body_ir.RuntimeDelivery;
 use luna_iir.{CguPlan, IirUnit, PhysicalCodegenKey}
-use luna_pool.{PoolLayoutWorld, RuntimeEnvId, SemanticPool, TypeId, TypeRef}
+use luna_pool.{RuntimeEnvId, SemanticPool, TypeId, TypeRef}
 
 -- Link an independent destructor against the physical key selected by
 -- the IIR. The destructor accumulates into a delivered mutable slot.
@@ -386,19 +496,24 @@ test cleanup_calls_selected_method_once_with_runtime_dependency {
     let yielded = [1u32];
     let block = u.encode(statements.as_slice(), yielded.as_slice());
     u.root = u.append(RawIirOp.BLOCK, block, u.return_ty, e, s);
+    exercise_cleanup(pool.ref, u, method);
+}
+
+fn exercise_cleanup(pool: *SemanticPool<>, u: IirUnit<>, method: PhysicalCodegenKey, .info: ?*luna_iir.CodegenInfo = null) {
     var units = Vec<IirUnit<>>.new();
     units.push(u);
     let backend = LlvmBackend.open().unwrap();
     var cfg = tests.config(0u8, .native_object);
-    let plan = CguPlan.build(units, cfg, pool.ref);
+    cfg.info = info;
+    let plan = CguPlan.build(units, cfg, pool);
     for j in 0u8..2u8 {
         cfg.opt_level = j * 2u8;
         let api = backend.api().unwrap();
         let ctx = llvm_kit.Context.new(api.ref);
         let ir = ctx.module("drop_test").unwrap();
-        let name = tests.companion_symbol(ctx.ref, ir.ref, plan.groups[0usize], pool.ref, cfg.ref, method);
+        let name = tests.companion_symbol(ctx.ref, ir.ref, plan.groups[0usize], pool, cfg.ref, method);
         drop_object(ctx.ref, ir.ref, name.as_str());
-        let obj = backend.compile_cgu(plan.groups[0usize], pool.ref, cfg.ref).unwrap();
+        let obj = backend.compile_cgu(plan.groups[0usize], pool, cfg.ref).unwrap();
         let impl_obj = session.compile(api.ref, ir, cfg.ref).unwrap();
         std.panic.assert_eq(tests.run(obj.as_slice(), .runtime = impl_obj.as_slice()), 42i32);
     }
@@ -413,4 +528,60 @@ fn drop_object(ctx: *llvm_kit.Context, ir: *llvm_kit.Module, name: str) {
     let env = unsafe { b.indirect(f.parameter(1u32).unwrap(), ty) }.unwrap();
     b.store(env, b.add(b.load(arg).unwrap(), b.load(env).unwrap()).unwrap()).unwrap();
     b.ret_void().unwrap();
+}
+
+use luna_base.{Digest256, StringPool, SymId}
+use luna_iir.{CodegenDecl, CodegenInfo}
+
+test only_the_active_variant_drops_each_nested_array_element_once {
+    var strings = StringPool<>.new();
+    var metadata = CodegenInfo { strings: strings.ref, declarations: Vec<CodegenDecl>.new(), fields: Vec<TermId>.new(), digest: Digest256.ZERO }
+    metadata.declarations.push(CodegenDecl { name: SymId.EMPTY, kind: .array, fields: ExtraSlice.EMPTY, signature: null, value: null });
+    metadata
+        .declarations
+        .push(CodegenDecl { name: SymId.EMPTY, kind: .enumeration, fields: ExtraSlice.new(0u32, 2u32).unwrap(), signature: null, value: null });
+    var pool = SemanticPool<>.new();
+    let dims = [TermId.TY_U32, pool.alloc_term(RawTermTag.VAL_INT, 2u32)];
+    let array_core = pool.application(RawTermTag.NORMAL_FORM_TYPE, DeclId.new(0u32).unwrap(), dims.as_slice());
+    metadata.fields.push(array_core);
+    metadata.fields.push(array_core);
+    let outer = pool.alloc_term(RawTermTag.NOMINAL_NULLARY, 1u32);
+    let a = TypeId.from_term(pool.ref, array_core).unwrap();
+    let t = TypeId.from_term(pool.ref, outer).unwrap();
+    let e = RuntimeEnvId.EMPTY;
+    let span = ItemRelSpan.direct(1u32, 1u32).unwrap();
+    let v = TypeId.from_term(pool.ref, TermId.TY_VOID).unwrap();
+    let decl = DeclId.new(7u32).unwrap();
+    let method = PhysicalCodegenKey { decl: decl, erased_abi_args: Digest128.ZERO, env_abi_kind: .zero_default_alloc, dispatch_hash: Digest128.ZERO }
+    var u = emit_data.test_unit(pool.ref);
+    u.locals.push(TypeRef.pure_core(outer));
+    u.locals.push(TypeRef.pure_core(TermId.TY_U32));
+    u.deliveries.push(RuntimeDelivery { target_hole: 0u16, source: .from_local_addr(1u32) });
+    let first = u.append(RawIirOp.LIT_U64, 11u64, u.return_ty, e, span);
+    let second = u.append(RawIirOp.LIT_U64, 29u64, u.return_ty, e, span);
+    let pair = u.encode([first, second].as_slice(), Slice<u32>.empty());
+    let array = u.append(RawIirOp.ARRAY, pair, a, e, span);
+    let body = u.encode([array].as_slice(), [1u32, 1u32].as_slice());
+    let value = u.append(RawIirOp.VARIANT, body, t, e, span);
+    let out = u.append(RawIirOp.LIT_U64, 2u64, u.return_ty, e, span);
+    let lhs = u.encode([value].as_slice(), [0u32].as_slice());
+    let rhs = u.encode([out].as_slice(), [1u32].as_slice());
+    let x = u.append(RawIirOp.LET_LOCAL, lhs, v, e, span);
+    let y = u.append(RawIirOp.LET_LOCAL, rhs, v, e, span);
+    var cleanup = Vec<IirInstId>.new();
+    cleanup.push(u.append(RawIirOp.UNIT, 0u64, v, e, span));
+    for i in 0u32..4u32 {
+        let variant = i / 2u32;
+        let words = [0u32, variant, 0u32, decl.raw_u32(), 0u32, 0u32, 1u32, variant, 1u32 - i % 2u32];
+        let packet = u.encode(Slice<IirInstId>.empty(), words.as_slice());
+        let drop = u.append(RawIirOp.DROP_CALL, packet, v, e, span);
+        u.bind_callee(drop, method);
+        cleanup.push(drop);
+    }
+    let frame = u.encode(cleanup.as_slice(), Slice<u32>.empty());
+    let scope = u.append(RawIirOp.CLEANUP_SCOPE, frame, v, e, span);
+    let result = u.append(RawIirOp.LOCAL, 1u64, u.return_ty, e, span);
+    let block = u.encode([x, y, scope, result].as_slice(), [1u32].as_slice());
+    u.root = u.append(RawIirOp.BLOCK, block, u.return_ty, e, span);
+    exercise_cleanup(pool.ref, u, method, .info = metadata.ref);
 }

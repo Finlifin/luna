@@ -341,3 +341,64 @@ test address_of_dereferenced_projection_preserves_the_borrowed_root {
     }
     std.panic.assert(seen);
 }
+
+fn stored_projection(indexed: bool, target: u32) -> !VerifyErr void {
+    var unit = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let fc = unit.ref;
+    let owner = fc.decls.add();
+    let tag = fc.decls.add();
+    let outer = fc.decls.add();
+    let num = TypeRef.pure_core(TermId.TY_U32);
+    let payload = TypeRef.pure_core(fc.pool.alloc_term(RawTermTag.NOMINAL_NULLARY, tag.raw_u32()));
+    let base = if indexed {
+        std.panic.assert(fc.decls.set_fields(outer, Slice<TermId>.empty(), .kind = .array));
+        let dims = [payload.core, fc.pool.alloc_term(RawTermTag.VAL_INT, 2u32)];
+        fc.pool.application(RawTermTag.NORMAL_FORM_TYPE, outer, dims.as_slice())
+    } else {
+        std.panic.assert(fc.decls.set_fields(outer, [payload.core, payload.core].as_slice()));
+        fc.pool.alloc_term(RawTermTag.NOMINAL_NULLARY, outer.raw_u32())
+    }
+    std.panic.assert(fc.decls.set_fields(tag, [num.core, TermId.TY_UNIT].as_slice(), .kind = .enumeration));
+    let addr_ty = TypeRef.pure_core(fc.pool.alloc_term(RawTermTag.POINTER, payload.core.raw_u32()));
+    let ptr = TypeRef.pure_core(fc.pool.alloc_term(RawTermTag.POINTER, num.core.raw_u32()));
+    let empty = TypeRef.pure_core(TermId.TY_VOID);
+    var b = BodyIrBuilder<>.new(owner);
+    var holder = param(TypeRef.pure_core(base));
+    holder.is_mutable = true;
+    let slot = b.push_local(holder).unwrap();
+    let input = b.push_local(param(payload)).unwrap();
+    var saved = param(ptr);
+    saved.is_param = false;
+    let alias = b.push_local(saved).unwrap();
+    let read = b.local_read(slot).unwrap();
+    let field = if indexed {
+        let idx = b.push_expr(RawOp.LIT_U64, 0u64, num);
+        b.push_expr(RawOp.INDEX, pack2(read.raw_u32(), idx.raw_u32()), payload)
+    } else {
+        b.push_expr(RawOp.FIELD, pack2(read.raw_u32(), 0u32), payload)
+    }
+    let addr = b.push_expr(RawOp.ADDRESS_OF, field.raw_u32().as(u64), addr_ty);
+    let which = b.push_expr(RawOp.LIT_U64, 0u64, num);
+    let item = b.push_expr(RawOp.LIT_U64, 0u64, num);
+    let steps = [BodyOperand.expr(which), .expr(item)];
+    let projection = b.packet_expr(RawOp.ENUM_VARIANT_FIELD_PTR, .expr(addr), steps.as_slice(), ptr).unwrap();
+    let bind = b.push_expr(RawOp.LET, pack2(alias.raw_u32(), projection.raw_u32()), empty);
+    let replacement = b.local_read(input).unwrap();
+    let op = if indexed { RawOp.ASSIGN_INDEX } else { RawOp.ASSIGN_FIELD }
+    let selector = if indexed { BodyOperand.expr(b.push_expr(RawOp.LIT_U64, target.as(u64), num)) } else { BodyOperand.word(target) }
+    let operands = [selector, BodyOperand.expr(replacement)];
+    let write = b.packet_expr(op, .local(slot), operands.as_slice(), empty).unwrap();
+    let old = b.local_read(alias).unwrap();
+    let value = b.push_expr(RawOp.READ_PTR, old.raw_u32().as(u64), num);
+    let root = b.block([bind, write].as_slice(), value, num).unwrap();
+    let body = b.finish(root).unwrap();
+    let graph = build_cfg(body.ref).unwrap();
+    let _ = verify_memory_effects(fc, body.ref, graph.ref, Slice<CleanupSite>.empty())!;
+}
+
+test replacing_a_field_or_element_revokes_only_its_payload_view {
+    for indexed in [true, false] {
+        std.panic.assert(stored_projection(indexed, 0u32) matches error VerifyErr.LayoutInvalidated(_));
+        stored_projection(indexed, 1u32).unwrap();
+    }
+}

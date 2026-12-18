@@ -194,6 +194,9 @@ impl:control Lower {
             d.word(site.conditional.select(1u32, 0u32));
             d.word(plan.deliveries.start);
             d.word(plan.deliveries.len);
+            for j in site.path.start_usize()..site.path.end_usize() {
+                d.word(self.words.*[j].*);
+            }
             let data = self.out.*.encode(d.inputs.as_slice(), d.aux.as_slice());
             let action = self.out.*.append(op, data, mut_ty, RuntimeEnvId.EMPTY, frame.span);
             if self.out.*.instance_drops.len() > before {

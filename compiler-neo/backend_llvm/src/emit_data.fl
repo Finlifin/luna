@@ -167,6 +167,7 @@ impl:data Writer {
         let mode = unit.extra_slice().get(pos + 1usize).ok_or(LlvmBackendErr.VerificationFailed)!;
         return self.put_element(id, core, target, s.value) while mode == 1u32;
         let mut = self.visit(s.value)!;
+        self.replace_local(local);
         let old = self.load(self.module.*.kind(core)!, target);
         var at = pos + 2usize;
         var offset = 0u32;

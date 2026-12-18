@@ -8,7 +8,7 @@ use luna_base.{DeclId, ExtraSlice}
 use luna_body_ir.{BodyExprView, BodyIr, BodyWitnessRecord, ExprId, InstanceArgs}
 use luna_fcu.{Certificate, Fcu}
 use luna_pool.{RawTermTag, RuntimeAtom, RuntimeEnvId, SemanticPool, TermId, TypeRef}
-use luna_verify.{CleanupSite, cleanup_site, drop_method}
+use luna_verify.{cleanup_site, drop_method}
 use mono.{Instance, MonoErr, MonoQueue}
 use std.prelude.*;
 
@@ -230,8 +230,8 @@ impl:expansion MonoQueue<fc> where quote fc: *Fcu {
             out.record(before);
         }
         let words = cert.summary.*.words(cert.words.as_slice(), 3usize).ok_or(MonoErr.InvalidWitness)!;
-        return error MonoErr.InvalidWitness while words.len() % CleanupSite.WORDS != 0usize;
-        for i in 0usize..words.len() / CleanupSite.WORDS {
+        let count = luna_verify.cleanup_count(words).ok_or(MonoErr.InvalidWitness)!;
+        for i in 0usize..count {
             out.indices.push(u32.MAX);
             let site = cleanup_site(words, i).ok_or(MonoErr.InvalidWitness)!;
             let slot? = site.witness else { continue; }

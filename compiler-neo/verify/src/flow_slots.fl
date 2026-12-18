@@ -26,6 +26,7 @@ struct Event {
     captured: ExtraSlice = ExtraSlice.EMPTY,
     local: ?LocalIdx = null,
     field: ?u32 = null,
+    path: ExtraSlice = ExtraSlice.EMPTY,
     action: Transfer = .none,
     barrier: bool = false,
     error_exit: bool = false,
@@ -54,6 +55,7 @@ derive Clone, Copy for Lifetime;
 struct Program {
     region: Region,
     captures: ExtraSlice = ExtraSlice.EMPTY,
+    paths: Vec<u32> = Vec<u32>.new(),
     moved: Vec<LocalIdx> = Vec<LocalIdx>.new(),
     events: Vec<Event>,
     locals: Vec<Lifetime>,
@@ -69,26 +71,30 @@ fn scope_for(body: *BodyIr<>, graph: *Cfg, id: ExprId, root: ExprId) -> ExprId {
     root
 }
 
-fn parent_op(body: *BodyIr<>, graph: *Cfg, id: ExprId) -> ?RawOp = body.op_of(graph.parent(id)?);
-
-fn projected(body: *BodyIr<>, graph: *Cfg, id: ExprId, local: LocalIdx) -> Event {
+fn projected(body: *BodyIr<>, graph: *Cfg, id: ExprId, local: LocalIdx, paths: *Vec<u32>) -> Event {
     var event = Event { local: local, action: .move }
-    let parent? = graph.parent(id) else { return event; }
-    let view = BodyExprView<.body = body> { id: parent }
-    view match {
-        .aggregate(.field { op: _, value: _, index }) => {
-            event.field = index;
-            let op = parent_op(body, graph, parent);
-            if op == RawOp.ADDRESS_OF or op == RawOp.TAKE_VIEW {
-                event.action = .borrow;
-            }
-        },
-        .memory(.unary { op, value: _ }) if op == RawOp.ADDRESS_OF => event.action = .borrow,
-        .memory(.index { value, index: _ }) if id == value => event.action = .borrow,
-        .take_view(_) => event.action = .borrow,
-        .call(.simple { callee, ... }) or .call(.general { callee, ... }) if callee == id => event.action = .invoke,
-        _ => {},
+    let start = paths.len();
+    var at = id;
+    while graph.parent(at) is parent? do {
+        let view = BodyExprView<.body = body> { id: parent }
+        view match {
+            .aggregate(.field { index, ... }) => {
+                if at == id {
+                    event.field = index;
+                }
+                paths.push(index);
+                at = parent;
+                continue;
+            },
+            .memory(.unary { op, value: _ }) if op == RawOp.ADDRESS_OF => event.action = .borrow,
+            .memory(.index { value, index: _ }) if at == value => event.action = .borrow,
+            .take_view(_) => event.action = .borrow,
+            .call(.simple { callee, ... }) or .call(.general { callee, ... }) if callee == at => event.action = .invoke,
+            _ => {},
+        }
+        break;
     }
+    event.path = ExtraSlice.new(start.as(u32), (paths.len() - start).as(u32)).unwrap();
     event
 }
 
@@ -172,8 +178,8 @@ impl Program {
     fn event(*self, fc: *Fcu<>, body: *BodyIr<>, graph: *Cfg, id: ExprId) -> !VerifyErr Event {
         let view = BodyExprView<.body = body> { id: id }
         view match {
-            .local_read(local) => projected(body, graph, id, local),
-            .capture(.load(slot)) => projected(body, graph, id, self.capture(body, slot.index)!),
+            .local_read(local) => projected(body, graph, id, local, self.paths),
+            .capture(.load(slot)) => projected(body, graph, id, self.capture(body, slot.index)!, self.paths),
             .capture(.store { capture, ... }) => Event { local: self.capture(body, capture.index)!, action: .install },
             .closure(c) => {
                 -- Explicit initializers already appear in the outer region.
@@ -214,7 +220,11 @@ impl Program {
                 if fields.is_empty() {
                     return Event { local: local, action: .install }
                 }
-                Event { local: local, field: body.extra_slice()[fields.start_usize()].*, action: .install }
+                let path = ExtraSlice.new(self.paths.len().as(u32), fields.len / 2u32).ok_or(VerifyErr.CfgMalformed)!;
+                for j in 0usize..path.len_usize() {
+                    self.paths.push(body.extra_slice()[fields.start_usize() + j * 2usize + 1usize].*);
+                }
+                Event { local: local, field: self.paths.get(path.start_usize()), path: path, action: .install }
             },
             .memory(.store_field { local, field, value: _ }) => Event { local: local, field: field, action: .install },
             .control_flow(.ret(_)) => Event { returns: true },

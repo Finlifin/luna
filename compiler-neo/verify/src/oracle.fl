@@ -99,14 +99,17 @@ impl Draft {
         if contract is words? do {
             d.decode(words.as_slice())!;
         }
-        if (conformance.receiver_input(fc, id)!) {
-            d.facts.push(Fact { action: .read, place: Place { root: .param, ordinal: 0u32 } });
-        }
         var explicit = false;
         for i in 0usize..d.facts.len() {
             explicit = explicit or d.facts.get(i).unwrap().action != .separated;
         }
         d.default_bound = not explicit and not sig.pure_call;
+
+        -- Reading the implicit receiver describes one input and does
+        -- not narrow an otherwise opaque method's effect bound.
+        if (conformance.receiver_input(fc, id)!) {
+            d.facts.push(Fact { action: .read, place: Place { root: .param, ordinal: 0u32 } });
+        }
         for i in 0usize..sig.returns.len() {
             d.facts.push(Fact { action: .returned, place: sig.returns.get(i).unwrap() });
         }

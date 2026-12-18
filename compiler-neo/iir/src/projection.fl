@@ -4,6 +4,7 @@
     packet so the backend can return null for an inactive payload.
 -}
 use lower.{Frame, Lower, Packet}
+use luna_base.DeclId;
 use luna_body_ir.{BodyExprView, ExprId}
 use luna_fcu.Fcu;
 use luna_pool.{RawTermTag, TermId, TypeId, TypeRef}
@@ -19,6 +20,23 @@ fn field_type(fc: *Fcu<>, owner: TypeRef, index: u32) -> ?TypeRef {
     }
     let fields = luna_resolution.resource_fields(fc, owner, .all_layouts = true)! {
         _ => return null,
+    }
+    let tag = fc.pool.tag_of(owner.core);
+    if tag == RawTermTag.NORMAL_FORM_TYPE or tag == RawTermTag.NOMINAL {
+        let decl = DeclId.new(fc.pool.extra_word(owner.core, 0usize)?)?;
+        let meta = fc.metadata(decl)! {
+            _ => return null,
+        }
+        if meta.kind == .array {
+            let n = TermId.from_raw(fc.pool.extra_word(owner.core, 3usize)?)?;
+            let bound = fc.pool.tag_of(n).raw match {
+                52u8 => fc.pool.data_of(n),
+                53u8 if fc.pool.extra_word(n, 0usize) == 1u32 => fc.pool.extra_word(n, 1usize)?,
+                _ => return null,
+            }
+            return null while index >= bound;
+            return fields.get(0usize);
+        }
     }
     fields.get(index.as(usize))
 }

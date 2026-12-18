@@ -59,6 +59,11 @@ impl DropTarget {
     fn relocate(self, body: *BodyIr<>, pool: *SemanticPool<>, p: Place) -> !VerifyErr ?Place {
         if p.root == .param {
             return error VerifyErr.MissingWitness while p.ordinal != 0u32;
+
+            -- Private receiver paths that outgrow a footprint word
+            -- invalidate the enclosing storage conservatively. External
+            -- allocator origins still retain their own full contract.
+            return self.slot while self.slot.private_storage() and self.slot.depth + p.depth > 4u32;
             return p.rebase(self.slot, self.at)!;
         }
         return p while p.root != .env_param;
@@ -173,6 +178,17 @@ pub fn drop_method(fc: *Fcu<>, w: BodyWitnessRecord) -> !VerifyErr ?DeclId {
     error VerifyErr.MissingWitness
 }
 
+-- Destruction is an implicit call. The receiver may be private
+-- storage while the selected implementation still performs external
+-- I/O, changes a delivered allocator, or dispatches dynamically.
+fn opaque_drop(resources: *ResourceGraph, behavior: *Behavior, at: ExprId, dynamic: bool) -> !VerifyErr void {
+    var unknown = Behavior { purity: 0u8, stack: null }
+    unknown.flags.conservative_fallback = true;
+    unknown.flags.has_dynamic_call = dynamic;
+    behavior.absorb(unknown);
+    resources.record(Fact { action: .system_event, place: Place.EXTERNAL }, at)!;
+}
+
 fn implicit_drop(
     fc: *Fcu<>,
     body: *BodyIr<>,
@@ -182,6 +198,7 @@ fn implicit_drop(
     behavior: *Behavior,
     site: CleanupSite,
     wi: WitnessIdx,
+    paths: Slice<u32>,
 ) -> !VerifyErr void {
     let records = body.witnesses_slice();
     return error VerifyErr.MissingWitness while wi.index() >= records.len();
@@ -196,13 +213,24 @@ fn implicit_drop(
         .drop_temporary(id) => (Place { root: .temporary, ordinal: id.raw_u32() }, body.ty_of(id).ok_or(VerifyErr.CfgMalformed)!.env),
     }
     var address = base;
-    if site.kind is .drop_field { local: _, field_idx } do {
-        address = address.project(field_idx.as(u32), site.site_expr)!;
+    if not site.path.is_empty() {
+        return error VerifyErr.CfgMalformed while site.path.end_usize() > paths.len();
+        for i in site.path.start_usize()..site.path.end_usize() {
+            break while address.depth >= 4u32 or paths[i].* > 255u32;
+            address = address.project(paths[i].*, site.site_expr)!;
+        }
+    } else if site.kind is .drop_field { local: _, field_idx } do {
+        if field_idx <= 255u16 {
+            address = address.project(field_idx.as(u32), site.site_expr)!;
+        }
     }
     let env = if w.subject.env.is_empty() { env_source } else { w.subject.env }
     let binding = DropTarget { slot: address, witness: w, env: env, at: site.site_expr }
     let result = oracle.resolve(fc, body.owner.*, decl)!;
     behavior.absorb(result.behavior);
+    if result.default_bound {
+        opaque_drop(resources, behavior, site.site_expr, false)!;
+    }
     for i in 0usize..result.facts.len() {
         binding.apply(body, fc.pool, resources, deps, result.facts.get(i).unwrap())!;
     }
@@ -319,4 +347,9 @@ test frozen_drop_maps_self_to_temporary_and_environment_to_parameter_field {
     std.panic.assert_eq(result.fact_count(), 1usize);
     let write = result.resources.facts.get(0usize).unwrap();
     std.panic.assert_eq(write.place, formal.project(2u32, actual).unwrap());
+    let unseen = fc.decls.add(.exported = true);
+    std.panic.assert(fc.decls.set_associated(implementation, [unseen].as_slice()));
+    let unknown = verify_memory_effects(fc, body.ref, graph.ref, sites.as_slice()).unwrap();
+    std.panic.assert_eq(unknown.memory_kind(), 4u8);
+    std.panic.assert(unknown.calls.flags.conservative_fallback);
 }

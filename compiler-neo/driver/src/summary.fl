@@ -1,18 +1,24 @@
 use luna_base.DeclId;
 use luna_fcu.Fcu;
-use luna_verify.CleanupSite;
 use requests.DriverErr;
 use std.prelude.*;
 
 fn cleanup(out: *String<>, words: Slice<u32>) -> !DriverErr void {
-    return error DriverErr.CacheCorrupted while words.len() % CleanupSite.WORDS != 0usize;
-    for i in 0usize..words.len() / CleanupSite.WORDS {
+    let count = luna_verify.cleanup_count(words).ok_or(DriverErr.CacheCorrupted)!;
+    for i in 0usize..count {
         let site = luna_verify.cleanup_site(words, i).ok_or(DriverErr.CacheCorrupted)!;
         std.fmt.format_into(out, "\n    ({} (site {})", site.kind'tag_name, site.site_expr.raw_u32());
         site.kind match {
             .drop_local(x) or .drop_trait_object(x) => std.fmt.format_into(out, " (local {})", x.raw_u32()),
             .drop_field { local, field_idx } => std.fmt.format_into(out, " (local {}) (field {})", local.raw_u32(), field_idx),
             .drop_temporary(expr) => std.fmt.format_into(out, " (expr {})", expr.raw_u32()),
+        }
+        if not site.path.is_empty() {
+            out.push_str(" (path");
+            for j in site.path.start_usize()..site.path.end_usize() {
+                std.fmt.format_into(out, " {}", words[j].*);
+            }
+            out.push_str(")");
         }
         if site.witness is w? do {
             std.fmt.format_into(out, " (witness {})", w.raw_u32());

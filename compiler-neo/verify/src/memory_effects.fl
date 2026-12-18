@@ -227,8 +227,23 @@ impl Analysis {
             or .memory(.store_index { local, index: _, value })
             or .local_write(.place { local, fields: _, value }) => {
                 var storage = Place { root: .stack, ordinal: local.raw_u32() }
-                if v is .memory(.store_field { field, ... }) do {
-                    storage = storage.project(field, id)!;
+                v match {
+                    .memory(.store_field { field, ... }) if field <= 255u32 => storage = storage.project(field, id)!,
+                    .memory(.store_index { index, ... }) => {
+                        if field_index(body, index) is n? do {
+                            if n <= 255u32 {
+                                storage = storage.project(n, id)!;
+                            }
+                        }
+                    },
+                    .local_write(.place { fields, ... }) => {
+                        for i in 0usize..fields.len_usize() / 2usize {
+                            let n = body.extra_slice()[fields.start_usize() + 2usize * i + 1usize].*;
+                            break while storage.depth >= 4u32 or n > 255u32;
+                            storage = storage.project(n, id)!;
+                        }
+                    },
+                    _ => {},
                 }
                 graph.invalidate(storage, .layout_only = true);
                 graph.transfer(.register(value), .local(local), id)!;
@@ -543,7 +558,15 @@ impl FlowTable {
     }
 }
 
-fn run_region(ctx: *Analysis, cfg: *Cfg, sites: Slice<CleanupSite>, region: Region, table: *FlowTable, work: *Worklist<>) -> !VerifyErr void {
+fn run_region(
+    ctx: *Analysis,
+    cfg: *Cfg,
+    sites: Slice<CleanupSite>,
+    paths: Slice<u32>,
+    region: Region,
+    table: *FlowTable,
+    work: *Worklist<>,
+) -> !VerifyErr void {
     let body = ctx.body.*;
     let fc = ctx.fc.*;
     let count = body.expr_count();
@@ -562,14 +585,25 @@ fn run_region(ctx: *Analysis, cfg: *Cfg, sites: Slice<CleanupSite>, region: Regi
         while cleanup is j? do {
             let site = sites[j].*;
             cleanup = table.next.get(j).unwrap();
-            let wi? = site.witness else { continue; }
-            implicit_drop(fc, body, ctx.oracle.*, ctx.output.resources, state.ref, ctx.output.calls, site, wi)!;
+            let wi? = site.witness else {
+                drop_effects.opaque_drop(ctx.output.resources, ctx.output.calls, id, true)!;
+                continue;
+            }
+            implicit_drop(fc, body, ctx.oracle.*, ctx.output.resources, state.ref, ctx.output.calls, site, wi, paths)!;
         }
         table.dispatch(work, cfg.outgoing(id), state);
     }
 }
 
-fn analyze(fc: *Fcu<>, body: *BodyIr<>, cfg: *Cfg, oracle: *Oracle, sites: Slice<CleanupSite>, sig: *Signature) -> !VerifyErr MemoryEffects {
+fn analyze(
+    fc: *Fcu<>,
+    body: *BodyIr<>,
+    cfg: *Cfg,
+    oracle: *Oracle,
+    sites: Slice<CleanupSite>,
+    paths: Slice<u32>,
+    sig: *Signature,
+) -> !VerifyErr MemoryEffects {
     let bounds = declared(body)!;
     let id = body.owner.*;
     let source = fc.decls.source(id);
@@ -609,12 +643,12 @@ fn analyze(fc: *Fcu<>, body: *BodyIr<>, cfg: *Cfg, oracle: *Oracle, sites: Slice
     -- Closure bodies have independent entry states. Keep per-call flags
     -- but never charge a latent write to the factory's footprint.
     for i in 1usize..cfg.regions.len() {
-        run_region(ctx.ref, cfg, sites, cfg.regions[i].*, table.ref, work.ref)!;
+        run_region(ctx.ref, cfg, sites, paths, cfg.regions[i].*, table.ref, work.ref)!;
         ctx.output.resources = ResourceGraph {}
         ctx.output.calls = Behavior.identity();
     }
     ctx.output.resources = resources;
-    run_region(ctx.ref, cfg, sites, cfg.regions[0usize].*, table.ref, work.ref)!;
+    run_region(ctx.ref, cfg, sites, paths, cfg.regions[0usize].*, table.ref, work.ref)!;
     conformance.check_method(fc, id, body.root.*.ok_or(VerifyErr.CfgMalformed)!, ctx.ref.output.resources)!;
     ctx.output
 }
@@ -622,7 +656,7 @@ fn analyze(fc: *Fcu<>, body: *BodyIr<>, cfg: *Cfg, oracle: *Oracle, sites: Slice
 pub fn verify_memory_effects(fc: *Fcu<>, body: *BodyIr<>, cfg: *Cfg, sites: Slice<CleanupSite>) -> !VerifyErr MemoryEffects {
     var oracle = Oracle {}
     let sig = Signature.read(fc, body.owner.*)!;
-    analyze(fc, body, cfg, oracle.ref, sites, sig.ref)
+    analyze(fc, body, cfg, oracle.ref, sites, Slice<u32>.empty(), sig.ref)
 }
 
 impl MemoryEffects {
