@@ -21,6 +21,16 @@ fn decoded_sort(code: u32) -> Sort {
 }
 
 impl:constructors SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    -- A pointer to a dynamic interface is a data/table aggregate.
+    -- Only direct pointers have the single address ABI and LLVM attributes.
+    pub fn is_thin_pointer(*self, id: TermId) -> bool {
+        return false while not self.contains(id) or self.tag_of(id) != RawTermTag.POINTER;
+        let child? = TermId.from_raw(self.data_of(id)) else { return false; }
+        return false while not self.contains(child);
+        let tag = self.tag_of(child);
+        tag != RawTermTag.TRAIT_OBJECT_NULLARY and tag != RawTermTag.TRAIT_OBJECT
+    }
+
     pub fn integer_type(*self, width: u16, signed: bool) -> !DecideAllocErr(alloc) ?TermId {
         return null while width == 0u16;
         let shape = IntegerShape { width: width, signed: signed }

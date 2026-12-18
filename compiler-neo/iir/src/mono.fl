@@ -60,7 +60,7 @@ impl Shape {
                     if pool.tag_of(t) == RawTermTag.LIFT {
                         t = TermId.from_raw(pool.data_of(t)).ok_or(MonoErr.InvalidArgument)!;
                     }
-                    self.has_value.* = self.has_value.* or pool.tag_of(t) != RawTermTag.POINTER;
+                    self.has_value.* = self.has_value.* or not pool.is_thin_pointer(t);
                     self.physical.push(t);
                 }
             }
@@ -81,7 +81,7 @@ fn env_hash(hash: *Blake3Hasher, pool: *SemanticPool<>, env: RuntimeEnvId) {
 }
 
 fn abi_term(hash: *Blake3Hasher, pool: *SemanticPool<>, t: TermId, erase: bool) {
-    if erase and pool.tag_of(t) == RawTermTag.POINTER {
+    if erase and pool.is_thin_pointer(t) {
         hash.write_str("pointer");
     } else {
         hash.write_str("term");
@@ -261,7 +261,7 @@ impl MonoQueue<fc> where quote fc: *Fcu {
             if fc.pool.tag_of(carrier) == RawTermTag.LIFT {
                 carrier = TermId.from_raw(fc.pool.data_of(carrier)).ok_or(MonoErr.InvalidArgument)!;
             }
-            shape.has_value = shape.has_value or fc.pool.tag_of(carrier) != RawTermTag.POINTER;
+            shape.has_value = shape.has_value or not fc.pool.is_thin_pointer(carrier);
             shape.physical.push(carrier);
         }
         let carried = ExtraSlice.new(self.slots.len().as(u32), shape.physical.len().as(u32)).ok_or(MonoErr.InstanceBudgetExceeded)!;
@@ -379,4 +379,22 @@ test optional_construction_disables_pointer_erasure {
         let y = q.enqueue(body.ref, b.as_slice(), RuntimeEnvId.EMPTY).unwrap();
         std.panic.assert(x.physical != y.physical);
     }
+}
+
+test dynamic_pointer_arguments_never_share_a_thin_physical_abi {
+    var f = Fcu<>.new(luna_base.TargetSpec.host_x86_64_linux());
+    let id = f.ref.decls.add();
+    var q = MonoQueue<f.ref>.new();
+    var b = BodyIr<>.new(id);
+    b.root = b.push_expr(RawOp.UNIT, 0u64, TypeRef.pure_core(TermId.TY_UNIT), luna_base.ItemRelSpan.SYNTHETIC);
+    let iface = f.ref.pool.alloc_term(RawTermTag.TRAIT_OBJECT_NULLARY, id.raw_u32());
+    let view = f.ref.pool.alloc_term(RawTermTag.POINTER, iface.raw_u32());
+    let pair = [TypeRef.pure_core(view)];
+    let thin = [TypeRef.pure_core(f.ref.pool.alloc_term(RawTermTag.POINTER, view.raw_u32()))];
+    let typed = [TypeRef.pure_core(f.ref.pool.alloc_term(RawTermTag.POINTER, TermId.TY_U32.raw_u32()))];
+    let a = q.enqueue(b.ref, pair.as_slice(), RuntimeEnvId.EMPTY).unwrap();
+    let c = q.enqueue(b.ref, thin.as_slice(), RuntimeEnvId.EMPTY).unwrap();
+    let d = q.enqueue(b.ref, typed.as_slice(), RuntimeEnvId.EMPTY).unwrap();
+    std.panic.assert(a.physical != c.physical);
+    std.panic.assert_eq(c.physical, d.physical);
 }

@@ -315,9 +315,7 @@ impl PoolLayoutWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
                 -- A pointer to that pair still points to ordinary storage.
                 let child = TermId.from_raw(d).ok_or(LayoutErr.UnsupportedIncompleteType)!;
                 return error LayoutErr.UnsupportedIncompleteType while not p.contains(child);
-                let pointee = p.tag_of(child);
-                let pair = pointee == RawTermTag.TRAIT_OBJECT_NULLARY or pointee == RawTermTag.TRAIT_OBJECT;
-                scalar(pair.select(2u64, 1u64) * word.as(u64), word, .niche = .non_zero)
+                scalar(p.is_thin_pointer(id).select(1u64, 2u64) * word.as(u64), word, .niche = .non_zero)
             },
             6u8..=10u8 or 18u8 => scalar(word.as(u64), word, .niche = .non_zero),
             5u8 => self.compute(TermId.from_raw(d).ok_or(LayoutErr.UnsupportedIncompleteType)!),

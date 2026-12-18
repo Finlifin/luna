@@ -125,11 +125,7 @@ impl:types Lower {
                 let local = LocalIdx.new((body.locals_slice().len() + i).as(u32)).ok_or(IirVerifyErr.DanglingRuntimeEnv)!;
                 return error IirVerifyErr.MalformedTypeRef while TypeId.from_term(pool, t).is_none();
                 ordered.push(RuntimeAtom { kind: .rigid_param, payload_a: body.owner.*.raw_u32(), payload_b: i.as(u32) });
-                self
-                    .out
-                    .*
-                    .env_params
-                    .push(RuntimeEnvParam { local: local, hole_index: i.as(u16), by_pointer: pool.tag_of(t) == RawTermTag.POINTER, ty: t });
+                self.out.*.env_params.push(RuntimeEnvParam { local: local, hole_index: i.as(u16), by_pointer: pool.is_thin_pointer(t), ty: t });
             }
         }
         for i in 0usize..count {
@@ -165,7 +161,7 @@ impl:types Lower {
             let ty = self.specialize(local.ty)!;
             self.out.*.locals.push(ty);
             continue while not local.is_param or local.is_env_param;
-            let attrs = ptr_attrs(pool.tag_of(ty.core) == RawTermTag.POINTER, contracts.get(at));
+            let attrs = ptr_attrs(pool.is_thin_pointer(ty.core), contracts.get(at));
             at += 1usize;
             continue while local.is_comptime;
             let core = TypeId.from_term(pool, ty.core).ok_or(IirVerifyErr.MalformedTypeRef)!;
