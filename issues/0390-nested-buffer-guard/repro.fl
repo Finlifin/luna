@@ -1,0 +1,13 @@
+use std.prelude.*;
+use std.sync.Mutex;
+
+struct Queue {
+    lanes: Vec<Mutex<Vec<u32>>>,
+}
+
+impl Queue {
+    fn push(*self, i: usize, value: u32) {
+        let guard = self.lanes[i].lock();
+        guard.as_ptr().push(value);
+    }
+}

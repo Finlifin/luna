@@ -1,0 +1,14 @@
+use std.prelude.*;
+use std.sync.{Condvar, Mutex}
+
+struct Queue {
+    lock: Mutex<u32>,
+    items: Vec<u32>,
+}
+
+impl Queue {
+    fn append(*self, ready: *Condvar) {
+        let held = ready.wait_while(self.lock.lock(), |_state| false);
+        self.items.push(1u32);
+    }
+}
