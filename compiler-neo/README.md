@@ -147,9 +147,9 @@ cache=$(mktemp -d)
   `relay` 展示实际交付的运行时环境槽。对 `handler.fl` 使用 `--opt-level 0` 保留处理器，
   级别 1 至 3 会将单次转发的结果直接连到原实参。原生后端消费同一份经过校验的 IIR。
 - 上述示例以独立源码模式运行。完整自举需要显式传入 `--sysroot library`。
-  目前实现索引还不能处理 `builtin.mem.array` 中的高阶关联项定义，
-  且 [WinPollFd 的布局属性](../issues/0378-system-layout-abi/README.md) 不满足结构体 ABI 要求。
-  下方构建和测试使用 Stage-0 加载完整 sysroot。
+  实现索引已保留高阶关联项的绑定器和 lambda。`builtin.mem.array` 的 `assoc Tmp` 现已通过该阶段。
+  [0378](../issues/0378-system-layout-abi/README.md) 涉及的 `WinPollFd` 已在本轮基线修复。
+  完整标准库的诊断见下方自举实测。
 
 ## 原生产物和测试
 
@@ -179,8 +179,12 @@ examples=compiler-neo/driver/fixtures/wave5
   同一目录的 `option_case.fl`、`option_generic.fl` 和 `option_specialized.fl` 也使用该 sysroot，
   分别覆盖嵌套可选值、泛型实现和仅对特定实参生效的自定义空值编码。
   这里的最小绑定用于验证布局和构造器身份。完整标准库的前端限制仍见上文。
-- 动态方法表、内建操作和栈池回调目前有后端级用例。自举前端还没有完整的动态表、内建操作表
-  和显式栈池选择接线。调试元数据暂未覆盖逐指令真实源位置和局部变量。
+- 借用型动态调用按 trait 声明顺序选择槽位。驱动收集具体实现，检查参数与返回 ABI 后生成方法表。
+  捕获运行时参数或需要自有返回缓冲区的动态调用仍受限。
+- 原子、标量、内存和字符串操作通过声明身份传入后端。显式栈池选择检查
+  `StackPool` 实现和两端回调 ABI，IIR 记录安装作用域。原生测试覆盖 `BoundedStackPool` 的申请、归还和上层恢复。
+- 调试构建从 IIR 相对位置还原行号和字节列，完整模式还记录参数与局部存储。
+  合成桥接函数、内联展开链和结构化字段描述还不完整。
 
 ## 快速验证命令
 
@@ -195,7 +199,144 @@ examples=compiler-neo/driver/fixtures/wave5
 /tmp/luna-neo --version
 ```
 
+## Wave 7 自举实测
+
+在 Linux x86-64 的 `dev` 提交 `0345d19a9` 上使用完整六包 `library`。
+Stage-0 能构建 Stage-1。Stage-1 检查 sysroot 时失败，未生成 Stage-2。
+各次工作区检查和测试使用独立空缓存。构建 Stage-2 复用 Stage-1 检查使用的缓存。
+时间按单次命令的启动到退出计算。峰值取 Linux `getrusage(RUSAGE_CHILDREN).ru_maxrss`，
+每条命令使用独立的测量进程，数值为单个子进程的最大常驻集。
+
+| 步骤 | 退出码 | 墙钟时间（秒） | 峰值 RSS（KiB） | 结果 |
+| --- | ---: | ---: | ---: | --- |
+| Stage-0 格式 | 0 | 1.416 | 12,724 | 通过 |
+| Stage-0 检查工作区 | 0 | 40.292 | 786,424 | 17/17 包 |
+| Stage-0 测试工作区 | 0 | 143.352 | 1,181,820 | 17/17 包，769 项通过，0 失败，0 过滤 |
+| Stage-0 构建 Stage-1 | 0 | 116.298 | 1,917,668 | 6,111,720 字节 |
+| M1 检查完整 sysroot | 1 | 1.066 | 67,520 | 84 条诊断 |
+| M2 测试 `index_vec` | 1 | 1.066 | 69,240 | 84 条诊断 |
+| M2 测试 `hash_kit` | 1 | 1.266 | 79,500 | 84 条诊断 |
+| M2 测试 `source_map` | 1 | 1.066 | 69,456 | 84 条诊断 |
+| M2 测试 `soa_kit` | 1 | 0.765 | 66,312 | 3 条诊断 |
+| M2 测试 `diagnostic` | 1 | 1.116 | 70,016 | 84 条诊断 |
+| M2 测试 `llvm_kit` | 1 | 1.116 | 70,996 | 84 条诊断 |
+| M3 检查工作区 | 1 | 2.318 | 146,936 | 1,120 条诊断 |
+| M3 测试工作区 | 1 | 2.218 | 148,260 | 1,120 条诊断 |
+| M3 构建 Stage-2 | 1 | 2.318 | 148,432 | 1,120 条诊断 |
+
+| 产物 | 字节 | SHA-256 |
+| --- | ---: | --- |
+| `./target/release/luna` | 28,919,200 | `a0fcd6771c60b9c86b499358e17fe2607f87422565e84240183556de8edfd307` |
+| `/tmp/luna-stage1` | 6,111,720 | `8951bf66d52831debc6e6fb9d361d4080d94f10ad29ab08ac14bb2d418df67cc` |
+
+- M1 有 `E4101` × 10、`E5100` × 43、`E5101` × 14、`E5102` × 15、`E5108` × 1、`E5223` × 1。计数按输出中的诊断条目统计，同一位置可能重复出现。
+  原先 `builtin/mem/array.fl:531` 的关联 lambda 和 `meta/data/list.fl:345` 的元组循环不再报错。
+  当前首处失败在 `builtin/numeric/comparison.fl:211` 的 `TotalFloat<F>` 构造。
+  其余包括 `builtin/protocols/implicit_passing.fl` 引用外层编译期绑定、
+  `meta/bindings.fl` 的 IIR 与代码操作、`std/simd/bytes.fl:15` 的 `native_lanes(u8)` 求值。
+- M2 六包均在测试用例运行前失败。除 `soa_kit` 外，其余五包的诊断输出与 M1 逐字节相同。
+  `soa_kit/src/tuple_schema.fl:19,33` 在 `meta.structs.StructBuilder.new` 处报名称解析错误。
+- M3 工作区检查有 `E4101` × 3、`E5101` × 6、`E5200` × 1111。签名和实现检查阶段已失败，工作区测试未执行用例。
+  `E5200` 均指向 `nf_call`，首处在 `std/sync/atomics.fl:294` 的 `Atomic<u32>`。
+  另有 `soa_kit` 中的构造器解析及类型不匹配。工作区检查、测试和构建 Stage-2 的诊断输出相同。
+- M4 没有可执行的 Stage-2，未运行其格式检查、工作区检查、测试与 Stage-3 构建。
+  两级二进制及其镜像和对象文件均无可比的哈希，尚未验证自举不动点。
+
+Stage-1 在默认并行度、`-j 1` 和 `-j 4` 下分别检查 M1 和 M3，两个输入各自的诊断输出逐字节一致。
+此记录使用仓库绝对路径 `/home/fin/luna`，更换目录会改变含路径的诊断文本。
+
+| 诊断输出 | SHA-256 |
+| --- | --- |
+| M1 | `cda7afcf2a04e2a3ce527d45ff5886e50a9ac126258cb34fae792088f88d1cd2` |
+| M3 | `8a84829b23c768513e7b9d579c4f37588ffb3bfbb11745401edbff8a440f7935` |
+
+### 已验证的边界
+
+- 普通 `comptime fn` 中的 `for` 支持 `'tuple_indexed` 和 `'tuple_enumerate`。
+  每个元素按静态域独立检查，空元组仍检查一次循环体。普通运行时 `for` 拒绝这两种视图。
+  已知元组形状可用于运行时 `inline for`，泛型编译期循环在调用时依赖源 HIR 重新特化。
+- 声明收集保留高阶关联函数的声明身份、子句参数和调用签名。
+  工作区先收集实现，再用完整候选集检查方法域和关联投影。验证失败会阻止函数体消费者使用索引。
+- `GraphView` 分别声明节点和边权重的存储视图。
+  [图借用反例](../packages/graph_kit/tests/stale/src/lib.fl) 中两个扩容后的指针读取均触发 `E7302`。
+  该测试单独运行，未把预期失败输入放入正常构建。
+- [0381](../issues/0381-variant-view-cache/README.md) 记录 Stage-0 在跨模块枚举标签变化后复用旧调用者对象的问题。
+  同一用例在初始冷构建、插入一个标签后的增量构建和再次冷构建中分别返回 42、7 和 42。
+  工作区合入独立的 Stage-0 修复 `e4afd77b4` 后，使用更新的二进制复测得到 42、42、42。
+
+### 仍需接通的路径
+
+- 列表、引用和位向量模式，非字面量范围端点，完整的区间穷尽证明，以及部分派生和声明展开。
+- 运行时通用范围构造和跨函数迭代控制传递，通用 handler 适配，部分字符串插值和字面量协议。
+- 闭包和代码片段的跨阶段环境、编译期 IIR 句柄、精确十进制浮点运算，
+  完整的 SIMD 与内建操作集合及外部符号表。显式栈池的原生实现目前限于 64 位目标。
+- 局部测试覆盖的操作不能替代完整标准库或编译器工作区的自举验证。
+
+## 真自举复现
+
+在仓库根目录使用完整的 `library` 执行。每次复测使用新的缓存根目录，
+并分别记录每个进程的退出码。下面的命令允许在前一项失败后继续收集独立诊断。
+下一阶段的编译器必须由本轮上一个编译器成功生成。
+
+```sh
+D=$(mktemp -d /tmp/luna-bootstrap.XXXXXX)
+S0=./target/release/luna
+S1=/tmp/luna-stage1
+S2=/tmp/luna-stage2
+S3=/tmp/luna-stage3
+printf '%s\n' 'use std.prelude.*;' 'pub fn main() -> u32 { 42u32 }' >"$D/hello_std.fl"
+
+"$S0" fmt --check compiler-neo packages/llvm_kit
+"$S0" check compiler-neo --workspace --sysroot library --cache-dir "$D/cold0check" -j 4
+"$S0" test compiler-neo --workspace --sysroot library --cache-dir "$D/cold0test" -j 4
+"$S0" build compiler-neo/luna --release --sysroot library --cache-dir "$D/final-release" -j 4 -o "$S1" || exit 1
+stat -c '%s %n' "$S1"
+sha256sum "$S1"
+
+"$S1" check "$D/hello_std.fl" --sysroot library --cache-dir "$D/c_m1"
+for pkg in index_vec hash_kit source_map soa_kit diagnostic llvm_kit
+do
+    "$S1" test "packages/$pkg" --sysroot library --cache-dir "$D/c_$pkg"
+done
+"$S1" check compiler-neo --workspace --sysroot library --cache-dir "$D/c1"
+"$S1" test compiler-neo --workspace --sysroot library --cache-dir "$D/c1test"
+"$S1" build compiler-neo/luna --release --sysroot library --cache-dir "$D/c1" -o "$S2" || exit 1
+
+"$S2" fmt --check compiler-neo
+"$S2" check compiler-neo --workspace --sysroot library --cache-dir "$D/c2"
+"$S2" test compiler-neo --workspace --sysroot library --cache-dir "$D/c2test"
+"$S2" build compiler-neo/luna --release --sysroot library --cache-dir "$D/c2" -o "$S3" || exit 1
+stat -c '%s %n' "$S2" "$S3"
+sha256sum "$S2" "$S3"
+cmp "$S2" "$S3" || exit 1
+for cache in c1 c2
+do
+    (cd "$D/$cache" && find . -type f \( -name '*.flimg' -o -name '*.o' -o -name '*.flobj' -o -name '*.flbc' \) -print0 |
+        LC_ALL=C sort -z | xargs -0r sha256sum) >"$D/$cache.sha256"
+done
+test -s "$D/c1.sha256" && test -s "$D/c2.sha256" && diff -u "$D/c1.sha256" "$D/c2.sha256"
+```
+
+### 如何核对诊断与重复性
+
+检查失败时也可以独立复测诊断。以下命令复用前文的 `D` 和 `S1`，在新的缓存目录中分别运行两次检查。
+每次都要核对退出码以及是否正常产生诊断。输出相同只能说明这两组输入的诊断顺序可复现。
+
+```sh
+for j in 1 4
+do
+    "$S1" check "$D/hello_std.fl" --sysroot library --cache-dir "$D/m1-jobs-$j" -j "$j" >"$D/m1_j$j.out" 2>&1
+    echo "M1 -j $j exit $?"
+    "$S1" check compiler-neo --workspace --sysroot library --cache-dir "$D/s1check-jobs-$j" -j "$j" >"$D/s1check_j$j.out" 2>&1
+    echo "M3 -j $j exit $?"
+done
+cmp "$D/m1_j1.out" "$D/m1_j4.out"
+cmp "$D/s1check_j1.out" "$D/s1check_j4.out"
+```
+
 ## 已知上游与 Stage-0 边界记录
+
+本轮使用包含 0366 至 0380 修复的 Stage-0。这一编号范围的链接保留为历史复现记录。
 
 - `AstNodeView<map, file, .tree = tree>` 和 `HirExprView<.hir = hir>` 用具名实参指定所属树。
   使用 Arena 时同时传入与树一致的 `.A` 和 `.allocator`。诊断和源码映射可分别使用不同的分配器。
