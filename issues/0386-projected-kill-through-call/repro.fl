@@ -1,0 +1,24 @@
+use std.prelude.*;
+use std.sync.Mutex;
+
+pub struct Queue {
+    gate: Mutex<u8>,
+    items: Vec<u32>,
+}
+
+impl Queue {
+    fn append(*self, value: u32)
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.items.buffer(), .heap) and system(),
+    {
+        self.items.push(value);
+    }
+
+    pub fn send(*self, value: u32)
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.items.buffer(), .heap) and system(),
+    {
+        let guard = self.gate.lock();
+        self.append(value);
+    }
+}
