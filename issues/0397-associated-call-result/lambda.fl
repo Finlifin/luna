@@ -1,0 +1,28 @@
+pure comptime fn Width(w: Integer) -> Type {
+    if w <= 8 { u8 } else { u16 }
+}
+
+trait Sized {
+    assoc Out: pure comptime fn(w: Integer) -> Type = |w: Integer| -> Type { Width(w) }
+
+    fn make() -> Out(W) where W: Integer;
+}
+
+impl Sized for u32 {
+    assoc Out: pure comptime fn(w: Integer) -> Type = |w: Integer| -> Type { Width(w) }
+
+    fn make() -> Out(W) where W: Integer {
+        inline when {
+            W <= 8 => 1u8,
+            else => 2u16,
+        }
+    }
+}
+
+fn small() -> u8 {
+    u32.as(Sized).make<6>()
+}
+
+test check_extent {
+    std.panic.assert_eq(small(), 1u8);
+}
