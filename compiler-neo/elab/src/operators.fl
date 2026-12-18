@@ -2,7 +2,7 @@ use exprs.{Expressions, ty}
 use literals.{int_info, is_float}
 use luna_body_ir.{BodyOperand, ExprId, RawOp, pack2, pack_sub}
 use luna_fcu.Fcu;
-use luna_hir.{HirExprTag, HirNode}
+use luna_hir.{HirExprTag, HirNode, HirNodeId}
 use luna_pool.{RawTermTag, TermId, TypeRef}
 use std.prelude.*;
 use unit_elab.ElabErr;
@@ -65,6 +65,19 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         fc.pool.try_instantiate(TypeRef.with_env(repr, t.env), args.as_slice()).unwrap()
     }
 
+    -- Negation belongs to the literal's range check. Both operand orders
+    -- can supply its type, including the minimum signed value.
+    fn contextual_literal(*self, id: HirNodeId) -> bool {
+        return true while self.kind(id) == .lit;
+        return false while self.kind(id) != .unary;
+        let n = self.node(id);
+        return false while fc.strings.get(n.token.unwrap_or(SymId.EMPTY)) != "-";
+        let child = self.child(n, 0usize)! {
+            _ => return false,
+        }
+        self.kind(child) == .lit
+    }
+
     fn operator(*self, n: HirNode, tag: HirExprTag, want: ?TypeRef) -> !ElabErr ExprId {
         let a = self.child(n, 0usize)!;
         if tag == .binary {
@@ -75,18 +88,20 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
                 "++" => null,
                 _ => self.operand_type(want),
             }
-            if self.kind(a) == .lit and self.kind(b) != .lit {
+            let infer_left = self.contextual_literal(a);
+            let infer_right = self.contextual_literal(b);
+            if infer_left and not infer_right {
                 let right = self.check(b, null)!;
                 let t = self.value_type(right);
                 let numeric = int_info(t.core).is_some() or is_float(t.core) or self.bit_vector(t);
                 let left = self.check(a, if numeric { t } else { null })!;
                 return self.apply_binary(n, left, right);
             }
-            let left = self.check(a, if self.kind(a) == .lit { context } else { null })!;
+            let left = self.check(a, if infer_left { context } else { null })!;
             let t = self.value_type(left);
             let hint: ?TypeRef = when {
                 self.kind(b) matches .null_val or .symbol => t,
-                self.kind(b) == .lit and (self.bit_vector(t) or int_info(t.core).is_some() or is_float(t.core)) => t,
+                infer_right and (self.bit_vector(t) or int_info(t.core).is_some() or is_float(t.core)) => t,
                 else => null,
             }
             let right = self.check(b, hint)!;
@@ -255,3 +270,15 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
 }
 
 use luna_base.SymId;
+
+test negative_literals_use_the_other_operand_without_erasing_suffixes {
+    var code = 0u16;
+    let source = "fn test_input(x:i8) -> bool { x == -128 and -1 < x }";
+    let body = expr_tests.program(source, code.ref).unwrap();
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.INT_EQ));
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.INT_LT));
+    std.panic.assert(expr_tests.program("fn f(x:i8) -> bool { x == -129 }", code.ref) matches error ElabErr.TypeMismatch);
+    std.panic.assert(expr_tests.program("fn f(x:u8) -> bool { -1 < x }", code.ref) matches error ElabErr.TypeMismatch);
+    let mismatch = expr_tests.program("fn f(x:i8) -> bool { x == -1i16 }", code.ref);
+    std.panic.assert(mismatch matches error _);
+}
