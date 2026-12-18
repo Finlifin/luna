@@ -162,7 +162,26 @@ impl:rows Binder {
                             }
                         }
                         if decl.is_none() {
-                            decl = infra_inherent.lookup(self, declared, name, true)!;
+                            let inherent = infra_inherent.lookup(self, declared, name, true);
+                            if inherent matches error ElabErr.UnknownName {
+                                -- A specification method on an abstract input
+                                -- belongs to the declaring interface. Preserve
+                                -- its applied arguments separately from the
+                                -- path of the actual borrowed input.
+                                var subject = declared;
+                                while fc.pool.tag_of(subject) == RawTermTag.POINTER {
+                                    subject = TermId.from_raw(fc.pool.data_of(subject)).ok_or(ElabErr.InvalidType)!;
+                                }
+                                let projection = self.associated(subject, name, .spec_method = true)!;
+                                decl = DeclId.new(fc.pool.extra_word(projection, 1usize).unwrap());
+                                types.push(subject);
+                                let count = fc.pool.extra_word(projection, 3usize).unwrap().as(usize);
+                                for index in 0usize..count {
+                                    types.push(TermId.from_raw(fc.pool.extra_word(projection, 4usize + index).unwrap()).unwrap());
+                                }
+                            } else {
+                                decl = inherent!;
+                            }
                         }
                         args.push(path);
                     }
@@ -330,4 +349,54 @@ test explicit_value_domain_and_receiver_view_are_recorded_in_the_header {
     std.panic.assert_eq(pool.extra_word(path, 1usize), TermId.TY_MEMORY_VIEW.raw_u32());
     let receiver = TermId.from_raw(pool.extra_word(path, 4usize).unwrap()).unwrap();
     std.panic.assert(pool.bound_parts(receiver) matches (0u32, 0u32, 2u32));
+}
+
+test signature_views_follow_generic_bounds_and_supertraits {
+    var fc = luna_fcu.Fcu<>.new(luna_base.TargetSpec.host_x86_64_linux());
+    let text =
+        "trait Store { spec fn region(*self) -> MemoryView; } trait Reader :- Store { fn load(*self) -> &self.region() ?*u32; } fn read(x:*T) -> &x.region() ?*u32 where T :- Store;";
+    let file = expr_tests.frontend(text, fc.ref.strings);
+    let input = input.UnitInput.new(file.ref, ingest.ingest_file(fc.ref, file.ref)).unwrap();
+    var pt = luna_fcu.PerThread<fc.ref>.new(0u8);
+    infra_tests.register(input, pt.ref);
+    let store = infra_tests.find(fc.ref, input, "Store");
+    let region = infra_scopes.child_named(input, store, fc.ref.strings.lookup("region").unwrap()).unwrap();
+    let reader = infra_tests.find(fc.ref, input, "Reader");
+    let load = infra_scopes.child_named(input, reader, fc.ref.strings.lookup("load").unwrap()).unwrap();
+    let read = infra_tests.find(fc.ref, input, "read");
+    let methods = [load, read];
+    let pool = fc.ref.pool;
+    for i in 0usize..methods.len() {
+        let sig = fc.ref.decls.signature(methods[i].*).unwrap().term();
+        let result = TermId.from_raw(pool.extra_word(sig, 0usize).unwrap()).unwrap();
+        let path = TermId.from_raw(pool.extra_word(result, 2usize).unwrap()).unwrap();
+        std.panic.assert_eq(pool.tag_of(path), RawTermTag.COMPTIME_CALL);
+        std.panic.assert_eq(pool.extra_word(path, 0usize), region.raw_u32());
+        std.panic.assert_eq(pool.extra_word(path, 2usize), 1u32);
+        let carrier = TermId.from_raw(pool.extra_word(path, 5usize).unwrap()).unwrap();
+        std.panic.assert(pool.bound_parts(carrier) matches (0u32, 0u32, 2u32));
+    }
+}
+
+test signature_views_reject_unrelated_and_ambiguous_providers {
+    let fixtures =
+        [
+            "trait Store { fn region(*self) -> MemoryView; } fn read(x:*T) -> &x.region() ?*u32 where T :- Store;",
+            "trait First { spec fn region(*self) -> MemoryView; } trait Second { spec fn region(*self) -> MemoryView; } fn read(x:*T) -> &x.region() ?*u32 where T :- First, requires T :- Second;",
+        ];
+    for i in 0usize..fixtures.len() {
+        var fc = luna_fcu.Fcu<>.new(luna_base.TargetSpec.host_x86_64_linux());
+        let file = expr_tests.frontend(fixtures[i].*, fc.ref.strings);
+        let input = input.UnitInput.new(file.ref, ingest.ingest_file(fc.ref, file.ref)).unwrap();
+        let read = infra_tests.find(fc.ref, input, "read");
+        var pt = luna_fcu.PerThread<fc.ref>.new(0u8);
+        let result = infra_headers.elaborate_decl_sig(pt.ref, input, read)# {
+            luna_base.emit_diag(_) => {},
+        }
+        if i == 0usize {
+            std.panic.assert(result matches error ElabErr.UnknownName);
+        } else {
+            std.panic.assert(result matches error ElabErr.Ambiguous);
+        }
+    }
 }
