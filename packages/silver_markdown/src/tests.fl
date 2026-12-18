@@ -420,3 +420,49 @@ test silver_gui_component_and_app_integration {
     assert(frame2.instanced_draw_calls == 1u32);
     assert(view.scene().total_height() == total_h_before);
 }
+
+test long_selection_tracks_visible_blocks_and_survives_scroll {
+    var input = String.new();
+    for _ in 0usize..1000usize {
+        input.push_str("A **bold** paragraph.\n\n");
+    }
+    let doc = parse_markdown(input.as_str())! {
+        _ => builtin.control.runtime_abort(),
+    }
+    let theme = MarkdownTheme.dark();
+    var view = MarkdownView.new(doc, 400.0f32, .height = 128.0f32);
+    view.ensure_layout(theme)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    assert(view.select_all_text());
+    let full = view.selected_text();
+    assert(full.as_str().starts_with("A bold paragraph.\n\nA bold paragraph."));
+    assert(full.as_str().ends_with("A bold paragraph."));
+    assert(full.len() == 19000usize - 2usize and view.selected_byte_len() == full.len());
+    let colors = Theme.silver_dark();
+    let bottom = view.max_scroll_y();
+    let positions = [0.0f32, bottom * 0.5f32, bottom, 0.0f32];
+    for i in 0usize..positions.len() {
+        let y = positions[i].*;
+        view.scroll_to_y(y);
+        let node = view.build_node(theme)# {
+            silver_gui.theme_ctx() => colors,
+        }
+        assert(node.child_count() > 0usize);
+        assert(view.sel_rects.len() > 0usize and view.sel_rects.len() < 100usize);
+        var intersects = false;
+        for j in 0usize..view.sel_rects.len() {
+            let rect = view.sel_rects[j].*;
+            if rect.bottom() > y and rect.y < y + view.height {
+                intersects = true;
+            }
+        }
+        assert(intersects);
+    }
+    assert(view.selected_byte_len() == full.len());
+    view.clear_selection();
+    let plain = view.build_node(theme)# {
+        silver_gui.theme_ctx() => colors,
+    }
+    assert(plain.child_count() > 0usize and view.sel_rects.len() == 0usize and view.selected_byte_len() == 0usize);
+}

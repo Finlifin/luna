@@ -19,9 +19,9 @@ use errors.{MarkdownErr, font_to_markdown_err}
 use highlight.{SyntaxLang, detect_language, highlight_code}
 use silver_gui.style.linear_rgb;
 use silver_i18n.Direction;
-use silver_layout.{CornerRadii, Rect, Size, Vec2, f32_clamp, f32_max, f32_min}
+use silver_layout.{CornerRadii, Rect, Size, Vec2, f32_abs, f32_clamp, f32_max, f32_min}
 use silver_raster.FillStyle;
-use silver_text.{GlyphAtlas, InkSpans, TextShaper, TextStyle}
+use silver_text.{GlyphAtlas, InkSpans, RunRange, SelectionRun, SelectionSource, TextShaper, TextStyle}
 use std.collections.Vec;
 use std.mem.{Allocator, DefaultAllocator}
 use std.prelude.*;
@@ -133,6 +133,30 @@ pub struct MarkdownScene {
     pub content_height: f32,
     pub viewport_width: f32,
     pub direction: Direction,
+}
+
+impl SelectionSource for MarkdownScene {
+    fn run_count(*self) -> usize = self.text_runs.len();
+
+    fn run_at(*self, index: usize) -> &self SelectionRun {
+        let run? = self.text_runs.get_ref(index) else { builtin.control.runtime_abort(); }
+        SelectionRun {
+            text: run.text.as_str(),
+            bounds: Rect.new(run.origin.x.*, run.origin.y.*, run.bounds.width.*, run.bounds.height.*),
+            style: TextStyle.new(run.font_px.*).with_direction(run.direction.*),
+            wrap_width: run.max_width.*,
+            selectable: run.selectable.*,
+        }
+    }
+
+    fn line_break(*self, previous_y: f32, next_y: f32) -> bool = f32_abs(previous_y - next_y) > 6.0f32;
+
+    fn group_count(*self) -> usize = self.blocks.len();
+
+    fn group_runs(*self, index: usize) -> RunRange {
+        let block? = self.blocks.get(index) else { builtin.control.runtime_abort(); }
+        RunRange.new(block.text_start, block.text_end)
+    }
 }
 
 impl MarkdownScene {

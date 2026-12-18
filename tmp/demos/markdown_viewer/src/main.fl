@@ -117,8 +117,8 @@ fn run_window_snapshot(out_path: str, scroll_y: f32, with_selection: bool, light
     if with_selection {
         let _ = v.md.begin_selection(silver_gui.Vec2.new(30.0f32, 76.0f32));
         let _ = v.md.extend_selection(silver_gui.Vec2.new(420.0f32, 102.0f32));
-        let s = v.md.selected_text();
-        v.status = std.fmt.format("Selected {} bytes — press Ctrl+C to copy", s.len());
+        let bytes = v.md.selected_byte_len();
+        v.status = std.fmt.format("Selected {} bytes — press Ctrl+C to copy", bytes);
     }
     var scope = viewer.Scope.new();
     let tree = v.build_ui(scope.ref)# {

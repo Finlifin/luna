@@ -369,16 +369,16 @@ impl MountableView<Change, Command> for Viewer {
                         -- Double-click: select whole word!
                         self.dragging.* = false;
                         if self.md.select_word_at_point(local) {
-                            let s = self.md.selected_text();
-                            self.status.* = std.fmt.format("Selected word ({} bytes) — Ctrl+C to copy", s.len());
+                            let bytes = self.md.selected_byte_len();
+                            self.status.* = std.fmt.format("Selected word ({} bytes) — Ctrl+C to copy", bytes);
                             scope.refresh();
                         }
                     } else if streak >= 3u8 {
                         -- Triple-click: select entire block!
                         self.dragging.* = false;
                         if self.md.select_block_at_point(local) {
-                            let s = self.md.selected_text();
-                            self.status.* = std.fmt.format("Selected block ({} bytes) — Ctrl+C to copy", s.len());
+                            let bytes = self.md.selected_byte_len();
+                            self.status.* = std.fmt.format("Selected block ({} bytes) — Ctrl+C to copy", bytes);
                             scope.refresh();
                         }
                     } else {
@@ -403,8 +403,8 @@ impl MountableView<Change, Command> for Viewer {
                             self.scroll_px(18.0f32);
                         }
                         if self.md.extend_selection(local) {
-                            let s = self.md.selected_text();
-                            self.status.* = std.fmt.format("Selected {} bytes — press Ctrl+C to copy", s.len());
+                            let bytes = self.md.selected_byte_len();
+                            self.status.* = std.fmt.format("Selected {} bytes — press Ctrl+C to copy", bytes);
                             scope.refresh();
                         }
                     }
@@ -461,8 +461,8 @@ impl MountableView<Change, Command> for Viewer {
                         },
                         .select_all => {
                             if self.md.select_all_text() {
-                                let s = self.md.selected_text();
-                                self.status.* = std.fmt.format("Selected all ({} bytes) — press Ctrl+C to copy", s.len());
+                                let bytes = self.md.selected_byte_len();
+                                self.status.* = std.fmt.format("Selected all ({} bytes) — press Ctrl+C to copy", bytes);
                                 scope.refresh();
                             }
                         },
@@ -489,8 +489,8 @@ impl MountableView<Change, Command> for Viewer {
                                 }
                             } else if ch == 'a' or ch == 'A' {
                                 if self.md.select_all_text() {
-                                    let s = self.md.selected_text();
-                                    self.status.* = std.fmt.format("Selected all ({} bytes) — press Ctrl+C to copy", s.len());
+                                    let bytes = self.md.selected_byte_len();
+                                    self.status.* = std.fmt.format("Selected all ({} bytes) — press Ctrl+C to copy", bytes);
                                     scope.refresh();
                                 }
                             }

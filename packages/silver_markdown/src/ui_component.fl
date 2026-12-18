@@ -15,16 +15,7 @@
 -}
 use errors.{MarkdownErr, font_to_markdown_err}
 use gpu_layout.{HitRegion, MarkdownScene, layout_markdown_inner}
-use selection.{
-    TextPos,
-    TextSelection,
-    extract_selected_text,
-    hit_test_caret_inner,
-    select_all,
-    select_block_at,
-    select_word_at,
-    selection_rects_inner,
-}
+use selection.{TextPos, TextSelection, extract_selected_text, hit_test_caret_inner, runs_between, select_all, select_block_at, select_word_at}
 use silver_gui.style.linear_rgb;
 use silver_gui.{AlignItems, Component, LogicalInsets, UiChildren, UiNode, hbox, label, theme_ctx, vbox}
 use silver_i18n.Direction;
@@ -123,28 +114,31 @@ pub fn render_scene_ui(
                     },
                 );
         }
+    }
 
-        -- 2. Translucent GPU selection highlight rectangles (rendered cleanly behind text!)
-        for sri in 0usize..selection_rects.len() {
-            let sr = selection_rects[sri].*;
-            continue while sr.bottom() <= blk.y_top or sr.y >= blk.y_bottom;
-            let sx = sr.x;
-            let sy = sr.y - clamped_scroll;
-            let sw = sr.width;
-            let sh = sr.height;
-            continue while sy + sh <= 0.0f32 or sy >= h or sw <= 0.0f32 or sh <= 0.0f32;
-            children
-                .push(
-                    hbox {
-                        width: px(sw),
-                        height: px(sh),
-                        flex_shrink: 0.0f32,
-                        margin: LogicalInsets.new(sx, sy, 0.0f32, 0.0f32 - (sy + sh)),
-                        radius: 3.0f32,
-                        bg: linear_rgb(md_theme.selection_bg).with_alpha(if md_theme.dark { 0.75f32 } else { 0.88f32 }),
-                    },
-                );
-        }
+    -- Emit each selection rectangle once, between backgrounds and glyphs.
+    for sri in 0usize..selection_rects.len() {
+        let sr = selection_rects[sri].*;
+        let sx = sr.x;
+        let sy = sr.y - clamped_scroll;
+        let sw = sr.width;
+        let sh = sr.height;
+        continue while sy + sh <= 0.0f32 or sy >= h or sw <= 0.0f32 or sh <= 0.0f32;
+        children
+            .push(
+                hbox {
+                    width: px(sw),
+                    height: px(sh),
+                    flex_shrink: 0.0f32,
+                    margin: LogicalInsets.new(sx, sy, 0.0f32, 0.0f32 - (sy + sh)),
+                    radius: 3.0f32,
+                    bg: linear_rgb(md_theme.selection_bg).with_alpha(if md_theme.dark { 0.75f32 } else { 0.88f32 }),
+                },
+            );
+    }
+
+    for bi in first..end {
+        let blk = scene.blocks[bi].*;
 
         -- 3. Pre-laid-out glyph runs with exact UTF-8 `InkSpans` and synthetic GPU bold
         for ti in blk.text_start..blk.text_end {
@@ -295,6 +289,8 @@ pub struct MarkdownView {
     pub canvas_tag: ?u32,
     selection: ?TextSelection,
     sel_rects: Vec<Rect>,
+    sel_top: f32,
+    sel_bottom: f32,
     hovered: ?HitRegion,
     layout_dirty: bool,
     last_theme_dark: bool,
@@ -322,6 +318,8 @@ impl MarkdownView {
             canvas_tag: null,
             selection: null,
             sel_rects: Vec<Rect>.new(),
+            sel_top: 0.0f32,
+            sel_bottom: 0.0f32,
             hovered: null,
             layout_dirty: true,
             last_theme_dark: false,
@@ -350,7 +348,7 @@ impl MarkdownView {
         self.doc.* = doc;
         self.scroll_y.* = 0.0f32;
         self.selection.* = null;
-        self.sel_rects.clear();
+        self.invalidate_selection();
         self.hovered.* = null;
         self.layout_dirty.* = true;
     }
@@ -391,7 +389,7 @@ impl MarkdownView {
         self.last_theme_dark.* = md_theme.dark;
         self.last_theme_accent.* = md_theme.accent;
         self.clamp_scroll();
-        self.refresh_selection_rects();
+        self.invalidate_selection();
     }
 
     pub fn scene(*self) -> &self *MarkdownScene = self.scene;
@@ -449,7 +447,7 @@ impl MarkdownView {
             return false;
         }
         self.selection.* = TextSelection.collapsed(pos);
-        self.sel_rects.clear();
+        self.invalidate_selection();
         true
     }
 
@@ -469,7 +467,7 @@ impl MarkdownView {
         let pos? = hit_test_caret_inner(self.scene, local_point, self.scroll_y.*, self.shaper, self.atlas) else { return false; }
         return false while cur.focus == pos;
         self.selection.* = TextSelection { anchor: cur.anchor, focus: pos }
-        self.refresh_selection_rects();
+        self.invalidate_selection();
         true
     }
 
@@ -487,7 +485,7 @@ impl MarkdownView {
     {
         let pos? = hit_test_caret_inner(self.scene, local_point, self.scroll_y.*, self.shaper, self.atlas) else { return false; }
         self.selection.* = select_word_at(self.scene, pos);
-        self.refresh_selection_rects();
+        self.invalidate_selection();
         true
     }
 
@@ -505,7 +503,7 @@ impl MarkdownView {
     {
         let pos? = hit_test_caret_inner(self.scene, local_point, self.scroll_y.*, self.shaper, self.atlas) else { return false; }
         self.selection.* = select_block_at(self.scene, pos);
-        self.refresh_selection_rects();
+        self.invalidate_selection();
         true
     }
 
@@ -523,7 +521,7 @@ impl MarkdownView {
     {
         let sel? = select_all(self.scene) else { return false; }
         self.selection.* = sel;
-        self.refresh_selection_rects();
+        self.invalidate_selection();
         true
     }
 
@@ -532,7 +530,7 @@ impl MarkdownView {
         outcomes modify(self) and read(.heap) and write(.heap) and kill(self.sel_rects.buffer()) and kill(.heap) and system(),
     {
         self.selection.* = null;
-        self.sel_rects.clear();
+        self.invalidate_selection();
     }
 
     pub fn selected_text(*self) -> String {
@@ -540,13 +538,29 @@ impl MarkdownView {
         extract_selected_text(self.scene, sel)
     }
 
-    fn refresh_selection_rects(*self) {
+    pub fn selected_byte_len(*self) -> usize {
+        let sel? = self.selection.* else { return 0usize; }
+        sel.byte_len(self.scene)
+    }
+
+    fn invalidate_selection(*self) {
+        self.sel_top.* = 0.0f32;
+        self.sel_bottom.* = 0.0f32;
         self.sel_rects.clear();
-        if self.selection.* is sel? do {
-            if not sel.is_empty() {
-                self.sel_rects.* = selection_rects_inner(self.scene, sel, self.shaper, self.atlas);
-            }
-        }
+    }
+
+    -- Keep one extra viewport in either direction. Scroll inside that band
+    -- only translates the rectangles. Changes to selection or layout invalidate it.
+    fn refresh_selection_rects(*self) {
+        let sel? = self.selection.* else { return; }
+        return while sel.is_empty();
+        let y = self.scroll_y.*;
+        let h = self.height.*;
+        return while self.sel_top.* <= y and self.sel_bottom.* >= y + h;
+        self.sel_top.* = y - h;
+        self.sel_bottom.* = y + h * 2.0f32;
+        let runs = runs_between(self.scene, self.sel_top.*, self.sel_bottom.*);
+        self.sel_rects.* = sel.rects(self.scene, runs, self.shaper, self.atlas);
     }
 
     pub fn build_node(*self, md_theme: MarkdownTheme) -> #[theme_ctx] UiNode
@@ -563,6 +577,7 @@ impl MarkdownView {
                 and system(),
     {
         let _ = self.ensure_layout(md_theme);
+        self.refresh_selection_rects();
         render_scene_ui(
             self.scene,
             self.width.*,

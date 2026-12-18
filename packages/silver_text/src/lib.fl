@@ -20,3 +20,7 @@ pub use sfnt.{FontErr, FontHeadMetrics, GlyphId, SFNT_OPENTYPE_MAGIC, SFNT_TRUET
 
 mod outline;
 mod fonts;
+
+pub mod selection;
+
+pub use selection.{RunRange, SelectionRun, SelectionSource, TextPos, TextSelection}

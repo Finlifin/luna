@@ -196,25 +196,29 @@ fn emit_scene_inner(
                 );
             emitted_quads += 1usize;
         }
+    }
 
-        -- 2b. Translucent selection highlight rectangles intersecting this block (drawn behind text!)
-        for sri in 0usize..selection_rects.len() {
-            let sr = selection_rects[sri].*;
-            continue while sr.bottom() <= blk.y_top or sr.y >= blk.y_bottom;
-            stream
-                .emit_quad(
-                    QuadPrimitive {
-                        bounds: Rect.new((ox + sr.x) * scale, (oy + sr.y) * scale, sr.width * scale, sr.height * scale),
-                        radii: CornerRadii.uniform(3.0f32 * scale),
-                        fill: FillStyle.solid(linear_rgb(theme.selection_bg).with_alpha(if theme.dark { 0.75f32 } else { 0.88f32 })),
-                        border_width: 0.0f32,
-                        border_color: LinearColor.transparent(),
-                        flags: LayerFlags.standard(),
-                        spring_slot: null,
-                    },
-                );
-            emitted_quads += 1usize;
-        }
+    -- Emit each selection rectangle once, between backgrounds and glyphs.
+    for sri in 0usize..selection_rects.len() {
+        let sr = selection_rects[sri].*;
+        continue while sr.bottom() <= clamped_scroll or sr.y >= clamped_scroll + viewport.height;
+        stream
+            .emit_quad(
+                QuadPrimitive {
+                    bounds: Rect.new((ox + sr.x) * scale, (oy + sr.y) * scale, sr.width * scale, sr.height * scale),
+                    radii: CornerRadii.uniform(3.0f32 * scale),
+                    fill: FillStyle.solid(linear_rgb(theme.selection_bg).with_alpha(if theme.dark { 0.75f32 } else { 0.88f32 })),
+                    border_width: 0.0f32,
+                    border_color: LinearColor.transparent(),
+                    flags: LayerFlags.standard(),
+                    spring_slot: null,
+                },
+            );
+        emitted_quads += 1usize;
+    }
+
+    for bi in first..end {
+        let blk = scene.blocks[bi].*;
 
         -- 3. Shaped glyph runs with per-byte syntax/inline `InkSpans`
         for ti in blk.text_start..blk.text_end {

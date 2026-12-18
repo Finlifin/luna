@@ -3,8 +3,10 @@ use fonts;
 use outline;
 use pipeline.{ScriptKind, TextRunFlags, TextShaper, TextStyle}
 use rope.TextRope;
+use selection.{RunRange, SelectionRun, SelectionSource, TextPos, TextSelection}
 use sfnt.{FontErr, GlyphId, SfntDirectory, sfnt_tag}
 use silver_i18n.Direction;
+use silver_layout.{Rect, Vec2}
 use std.collections.Vec;
 use std.prelude.*;
 
@@ -489,4 +491,75 @@ test font_cascade_uses_actual_coverage {
     let writing? = cascade.render(0x6587u32, 16.0f32, 0u8) else { builtin.control.runtime_abort(); }
     check(middle.gid != writing.gid and middle.w > 0usize and writing.w > 0usize);
     check(cascade.render(0x10FFFFu32, 16.0f32, 0u8) matches null);
+}
+
+-- Plain runs with non-selectable chrome and an empty group between paragraphs.
+struct SampleText {}
+
+impl SelectionSource for SampleText {
+    fn run_count(*self) -> usize = 5usize;
+    fn group_count(*self) -> usize = 3usize;
+
+    fn group_runs(*self, index: usize) -> RunRange {
+        when {
+            index == 0usize => RunRange.new(0usize, 3usize),
+            index == 1usize => RunRange.new(3usize, 3usize),
+            else => RunRange.new(3usize, 5usize),
+        }
+    }
+
+    fn line_break(*self, previous_y: f32, next_y: f32) -> bool = previous_y != next_y;
+
+    fn run_at(*self, index: usize) -> &self SelectionRun {
+        let text = when {
+            index == 0usize => "Alpha",
+            index == 2usize => "中文，测试",
+            index == 3usize => "café",
+            else => "Copy",
+        }
+        SelectionRun {
+            text: text,
+            bounds: Rect.new(10.0f32, index.as(f32) * 30.0f32, 200.0f32, 22.0f32),
+            style: TextStyle.new(16u16),
+            wrap_width: 200.0f32,
+            selectable: index != 1usize and index != 4usize,
+        }
+    }
+}
+
+test generic_selection_preserves_byte_boundaries_and_group_order {
+    var doc = SampleText {}
+    let all? = TextSelection.all(doc.ref) else { builtin.control.runtime_abort(); }
+    let inverse = TextSelection.range(all.focus, all.anchor);
+    let full = inverse.text(doc.ref);
+    check(full.as_str() == "Alpha\n中文，测试\n\ncafé");
+    check(inverse.byte_len(doc.ref) == full.len());
+    let word = TextSelection.word_at(doc.ref, TextPos.new(2usize, 4usize));
+    check(word.text(doc.ref).as_str() == "中文");
+    check(TextPos.new(3usize, 5usize).word("café").text(doc.ref).as_str() == "café");
+    check(TextSelection.word_at(doc.ref, TextPos.new(1usize, 2usize)).is_empty());
+    let block = TextSelection.block_at(doc.ref, word.anchor);
+    check(block.text(doc.ref).as_str() == "Alpha\n中文，测试");
+    let part = TextSelection.range(TextPos.new(3usize, 2usize), TextPos.new(2usize, 9usize));
+    check(part.text(doc.ref).as_str() == "测试\n\nca");
+    check(part.byte_len(doc.ref) == 10usize);
+    check(TextSelection.collapsed(all.anchor).byte_len(doc.ref) == 0usize);
+    check(TextSelection.in_runs(doc.ref, RunRange.new(1usize, 2usize)) matches null);
+}
+
+test generic_selection_clips_geometry_to_requested_runs {
+    var doc = SampleText {}
+    var atlas = GlyphAtlas.new(512u32, 512u32, 32u32, 32u32)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    var shaper = TextShaper.new(64usize)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    let all? = TextSelection.all(doc.ref) else { builtin.control.runtime_abort(); }
+    let span = RunRange.new(2usize, 3usize);
+    let rects = all.rects(doc.ref, span, shaper.ref, atlas.ref);
+    check(rects.len() == 1usize and rects[0].y.* == 60.0f32 and rects[0].width.* > 0.0f32);
+    let hit? = TextPos.hit_test(doc.ref, span, Vec2.new(10.0f32, 65.0f32), shaper.ref, atlas.ref) else { builtin.control.runtime_abort(); }
+    check(hit == TextPos.new(2usize, 0usize));
+    check(TextPos.hit_test(doc.ref, RunRange.new(1usize, 2usize), Vec2.new(10.0f32, 31.0f32), shaper.ref, atlas.ref) matches null);
 }
