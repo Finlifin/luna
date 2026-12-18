@@ -63,6 +63,26 @@ impl:pat_builder BodyIrBuilder<.A = A, .allocator = alloc> where A :- Allocator,
         self.pattern_list(RawPatOp.TUPLE, fields.len().as(u32), null, fields, span)
     }
 
+    pub fn record_pattern(
+        *self,
+        decl: ?DeclId,
+        fields: Slice<PatId>,
+        .span: ItemRelSpan = ItemRelSpan.SYNTHETIC,
+    ) -> !DecideAllocErr(alloc) !BodyErr PatId
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and kill(self.body.state_view(), .heap)
+                and read(fields, .heap)
+                and write(.heap)
+                and system(),
+    {
+        if decl is owner? do {
+            return self.pattern_list(RawPatOp.RECORD, owner.raw_u32(), null, fields, span);
+        }
+        self.pattern_list(RawPatOp.ANON_RECORD, fields.len().as(u32), null, fields, span)
+    }
+
     pub fn or_pattern(*self, choices: Slice<PatId>, .span: ItemRelSpan = ItemRelSpan.SYNTHETIC) -> !DecideAllocErr(alloc) !BodyErr PatId
     where
         outcomes
@@ -78,7 +98,10 @@ impl:pat_builder BodyIrBuilder<.A = A, .allocator = alloc> where A :- Allocator,
 
     fn pattern_list(*self, op: RawPatOp, head: u32, tag: ?u32, fields: Slice<PatId>, span: ItemRelSpan) -> !DecideAllocErr(alloc) !BodyErr PatId {
         let words = self.body.patterns.extra;
-        let count = fields.len().saturating_add(tag.is_some().select(2usize, 0usize));
+        let record = op == RawPatOp.RECORD;
+        let anonymous = op == RawPatOp.ANON_RECORD;
+        let prefix = tag.is_some().select(2usize, record.select(1usize, 0usize));
+        let count = fields.len().saturating_add(anonymous.select(fields.len(), 0usize)).saturating_add(prefix);
         let range = room(words.len(), count)!;
         for i in 0usize..fields.len() {
             return error BodyErr.InvalidPattern while fields[i].*.index() >= self.body.pat_count();
@@ -87,9 +110,14 @@ impl:pat_builder BodyIrBuilder<.A = A, .allocator = alloc> where A :- Allocator,
         let id = self.push_pattern(op, pack2(head, range.start), .span = span)!;
         if tag is index? do {
             words.push(index)!;
+        }
+        if record or tag.is_some() {
             words.push(fields.len().as(u32))!;
         }
         for i in 0usize..fields.len() {
+            if anonymous {
+                words.push(i.as(u32))!;
+            }
             words.push(fields[i].*.raw_u32())!;
         }
         id
