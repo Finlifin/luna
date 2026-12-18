@@ -85,9 +85,24 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         let id = if applied { self.child(call, 0usize)! } else { source }
         let value = if self.kind(id) == .projection {
             let member = self.node(id);
-            let t = ty(self.type_at(self.child(member, 0usize)!)!);
-            let args: ?HirNode = if applied { call } else { null }
-            self.constructor(n, t, member.name.ok_or(ElabErr.InvalidCall)!, args)!
+
+            -- A qualified error can be a variant, an ordinary associated
+            -- function or a projection of an existing value.
+            let name = member.name.ok_or(ElabErr.InvalidCall)!;
+            let base = self.child(member, 0usize)!;
+            let owner = self.type_at(base);
+            if owner is core! do {
+                let t = ty(core);
+                let variant = self.variant(t, name);
+                if variant matches _! {
+                    let args: ?HirNode = if applied { call } else { null }
+                    self.constructor(n, t, name, args)!
+                } else {
+                    self.check(source, null)!
+                }
+            } else {
+                self.check(source, null)!
+            }
         } else {
             self.check(source, null)!
         }
@@ -197,4 +212,26 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         }
         self.packet(n, RawOp.ERROR_ELIM, .expr(value), packet.as_slice(), out)
     }
+}
+
+test error_value_calls_an_associated_constructor_or_reads_a_field {
+    var code = 0u16;
+    let body =
+        expr_tests
+            .program(
+                "struct ParseErr { offset: usize, } impl ParseErr { fn new(n:usize) -> ParseErr { ParseErr { offset:n } } } fn run() -> !ParseErr u8 { error ParseErr.new(5usize) }",
+                code.ref,
+            )
+            .unwrap();
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.CALL_SIMPLE));
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.ERROR_CONVERT));
+    let projection =
+        expr_tests
+            .program("enum BadErr { Failed, } struct State { failure:BadErr, } fn run(state:State) -> !BadErr i32 { error state.failure }", code.ref)
+            .unwrap();
+    std.panic.assert(expr_tests.contains(projection.ref, RawOp.FIELD));
+    let mismatch =
+        expr_tests
+            .program("enum BadErr { Failed, } struct State { failure:bool, } fn run(state:State) -> !BadErr i32 { error state.failure }", code.ref);
+    std.panic.assert(mismatch matches error _);
 }
