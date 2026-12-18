@@ -220,3 +220,23 @@ impl:iteration Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         if exits { self.wrap_exits(n, label, expanded) } else { expanded }
     }
 }
+
+test ordinary_comptime_ranges_evaluate_bounds_per_invocation {
+    var code = 0u16;
+    let body =
+        expr_tests
+            .program(
+                "comptime fn sum(n:Integer) -> Integer { var total = 0; for i in 0..n { if i == 2 {continue;} total += i; } total } fn run() -> u32 { inline if sum(4) + sum(6) == 17 {42u32} else {0u32} }",
+                code.ref,
+            )
+            .unwrap();
+    std.panic.assert_eq(literals.literal_index(body.ref, ExprId.new(0u32).unwrap()).unwrap(), 42u64);
+    let closed =
+        expr_tests
+            .program(
+                "comptime fn count() -> u32 { var total = 0u32; for _ in 254u8..=255u8 {total += 1u32;} total } fn run() -> u32 { inline if count() == 2u32 {42u32} else {0u32} }",
+                code.ref,
+            )
+            .unwrap();
+    std.panic.assert_eq(literals.literal_index(closed.ref, ExprId.new(0u32).unwrap()).unwrap(), 42u64);
+}

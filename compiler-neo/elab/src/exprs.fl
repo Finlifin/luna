@@ -277,6 +277,7 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             .if_expr => self.conditional(n, want)!,
             .when_expr => self.when_node(n, want)!,
             .loop_expr => self.loop_node(n, want)!,
+            .for_expr if self.phase() == .comptime_phase => self.checked_iteration(n)!,
             .resume_expr or .return_expr or .continue_expr or .break_expr => self.jump(n, tag)!,
             .binary or .unary or .cast_expr or .refer or .deref => self.operator(n, tag, want)!,
             .match_expr or .matches_expr or .opt_handle => self.match_node(n, tag, want)!,
