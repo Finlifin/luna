@@ -1,0 +1,28 @@
+use std.prelude.*;
+
+^attrs.layout.base_type(u32)
+^attrs.layout.width(32)
+^attrs.layout.discrete_tag
+enum Label {
+    active = 47,
+    other: 0b10 (value: BitVec<30>),
+}
+
+derive Clone, Copy for Label;
+
+struct Boxed {
+    label: Label,
+}
+
+impl Boxed {
+    const ACTIVE: Self = Self { label: Label.active }
+}
+
+test encoded_member_of_constant {
+    let direct = Boxed { label: Label.active }
+    let stored = Boxed.ACTIVE;
+    let want = direct.label'bitvec.as(u32);
+    let got = stored.label'bitvec.as(u32);
+    std.fmt.eprintln("direct {} constant {}", want, got).unwrap();
+    std.panic.assert_eq(got, want);
+}
