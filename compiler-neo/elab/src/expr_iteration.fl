@@ -143,14 +143,10 @@ impl:iteration Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
     }
 
     fn index_bound(*self, id: HirNodeId, t: TypeRef) -> !ElabErr i128 {
-        let mark = self.unit.*.body.checkpoint();
-        let previous = self.staging.*;
-        self.staging.* = true;
-        let result = self.check(id, t);
-        self.staging.* = previous;
-        let folded = self.fold_term(result!);
-        self.unit.*.body.rollback(mark);
-        integer_value(fc, folded!)
+        let value? = self.fold_selector(id, t, .failure = luna_base.diag_codes.E2501)! else {
+            return error ElabErr.UnresolvedMandatoryObligation;
+        }
+        integer_value(fc, value)
     }
 
     fn iteration_block(*self, n: HirNode, statements: Slice<ExprId>) -> !ElabErr ExprId {
@@ -697,6 +693,27 @@ impl:iteration Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         let body = if exits { self.wrap_exits(n, label, expanded)! } else { expanded }
         self.measured(n, history, body)
     }
+}
+
+test inline_ranges_replay_frozen_bounds_in_the_selector_frame {
+    var code = 0u16;
+    let body =
+        expr_tests
+            .program(
+                "pure comptime fn extent() -> u32 { 3u32 } fn run() -> u32 { const n = extent(); "
+                "var count = 0u32; inline for _ in 0u32..n { count += 14u32; } count }",
+                code.ref,
+            )
+            .unwrap();
+    var count = 0usize;
+    for i in 0usize..body.ref.expr_count() {
+        let op = body.ref.ops_slice()[i].*;
+        std.panic.assert(op != RawOp.loop_op);
+        if op == RawOp.int_add {
+            count += 1usize;
+        }
+    }
+    std.panic.assert_eq(count, 3usize);
 }
 
 test ordinary_comptime_ranges_evaluate_bounds_per_invocation {

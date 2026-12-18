@@ -82,13 +82,23 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
         self.emit(n, RawOp.inline_control, body.raw_u32().as(u64), self.value_type(body))
     }
 
-    fn inline_selector(*self, id: HirNodeId) -> !ElabErr ?bool {
+    fn fold_selector(
+        *self,
+        id: HirNodeId,
+        domain: TypeRef,
+        .failure: ?luna_base.DiagCode = null,
+    ) -> !ElabErr ?TermId {
         let before = self.staging.*;
         let mark = self.unit.*.body.checkpoint();
         self.staging.* = true;
-        let checked = self.check(id, ty(TermId.ty_bool));
+        let checked = self.check(id, domain);
         self.staging.* = before;
-        let expression = checked!;
+        let expression = checked! {
+            err => {
+                self.unit.*.body.rollback(mark);
+                return error err;
+            },
+        }
         var bindings = Vec<ExprId>.new();
         if expr_stage.open_comptime_call(fc, self.unit.*.body.body, mark, bindings.ref, .selector = true) {
             self.unit.*.body.rollback(mark);
@@ -97,10 +107,20 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
 
         -- A selector runs in its own VM frame. Replay the same frozen
         -- leaf bindings as a folded call, without invoking producers again.
-        let entry = self.finish_steps(self.node(id), bindings.as_slice(), expression)!;
-        let answer = self.fold_term(entry);
+        let entry = self.finish_steps(self.node(id), bindings.as_slice(), expression)! {
+            err => {
+                self.unit.*.body.rollback(mark);
+                return error err;
+            },
+        }
+        let answer = self.fold_term(entry, .failure = failure);
         self.unit.*.body.rollback(mark);
-        let value = answer! {
+        answer!
+    }
+
+    fn inline_selector(*self, id: HirNodeId) -> !ElabErr ?bool {
+        let answer = self.fold_selector(id, ty(TermId.ty_bool));
+        let value? = answer! {
             err =>
                 return error self
                     .reject(
@@ -109,6 +129,8 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
                         "inline condition must be known at comptime",
                         .hint = "use ordinary control flow for a runtime condition",
                     ),
+        } else {
+            return null;
         }
         return true while value == TermId.val_true;
         return false while value == TermId.val_false;
