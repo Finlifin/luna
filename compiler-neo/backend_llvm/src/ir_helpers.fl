@@ -1,3 +1,5 @@
+use backend.LlvmBackendErr;
+
 {-
     Values live in one function. Only retention allocates an index. Unit
     expressions and terminated paths have no operand. Pointer alignment is
@@ -55,11 +57,22 @@ fn retype(v: Operand, ty: LlvmTypeKind) -> ValRef {
 }
 
 struct IrEmit {
+    f: llvm_kit.Function,
+    builder: llvm_kit.Builder,
+    context: *llvm_kit.Context,
+    bits: u32,
+    terminated: bool = false,
+    flow: cf_builder.BlockTable = cf_builder.BlockTable.new(),
+
+    impl use @abi.abi_values;
+
     values: Vec<llvm_kit.Value>,
 }
 
 impl IrEmit {
-    fn new() -> Self = Self { values: Vec<llvm_kit.Value>.new() }
+    fn new(f: llvm_kit.Function, context: *llvm_kit.Context, bits: u32) -> &(f, context) Self {
+        Self { f: f, builder: f.entry().builder(), context: context, bits: bits, values: Vec<llvm_kit.Value>.new() }
+    }
 
     fn retain(*self, ty: LlvmTypeKind, value: llvm_kit.Value, alignment: u32) -> ValRef {
         std.panic.assert(ty != .unit_type);
@@ -71,12 +84,12 @@ impl IrEmit {
     fn resolve(*self, id: ValIdx) -> &self llvm_kit.Value = self.values.get(id.index).unwrap();
 }
 
-impl:ir Writer {
-    fn keep(*self, ty: LlvmTypeKind, v: llvm_kit.Value) -> Operand = self.ir.retain(ty, v, 1u32);
+impl IrEmit {
+    fn keep(*self, ty: LlvmTypeKind, v: llvm_kit.Value) -> Operand = self.retain(ty, v, 1u32);
 
-    fn resolve_value(*self, value: Operand) -> &self llvm_kit.Value = self.ir.resolve(value.unwrap().id);
+    fn resolve_value(*self, value: Operand) -> &self llvm_kit.Value = self.resolve(value.unwrap().id);
 
-    fn get(*self, p: PtrRef) -> &self llvm_kit.Value = self.ir.resolve(p.id);
+    fn get(*self, p: PtrRef) -> &self llvm_kit.Value = self.resolve(p.id);
 
     fn storage(*self, ptr: PtrRef, ty: LlvmTypeKind) -> &self llvm_kit.StackSlot {
         unsafe { self.builder.indirect(self.get(ptr), self.ty(ty)) }.unwrap()
@@ -84,13 +97,13 @@ impl:ir Writer {
 
     fn alloc_slot(*self, ty: LlvmTypeKind) -> SlotRef {
         let repr = if ty == .unit_type { LlvmTypeKind.integer(8u32) } else { ty }
-        let width = repr.width(self.module.*.bits());
+        let width = repr.width(self.bits.*);
         var alignment = 1u32;
         while alignment < 16u32 and alignment * 8u32 < width {
             alignment *= 2u32;
         }
         let slot = self.f.*.aligned_slot(self.ty(repr), alignment).unwrap();
-        let address = self.ir.retain(.pointer, slot.address(), alignment);
+        let address = self.retain(.pointer, slot.address(), alignment);
         SlotRef { ptr: addr_of(address), ty: ty }
     }
 
@@ -119,6 +132,156 @@ impl:ir Writer {
     }
 }
 
+impl IrEmit {
+    fn ty(*self, k: LlvmTypeKind) -> &self llvm_kit.Type = k.lower(self.context.*);
+    fn param(*self, k: LlvmTypeKind, i: u32) -> Operand = self.keep(k, self.f.*.parameter(i).unwrap());
+    fn function_ptr(*self, f: llvm_kit.Function) -> Operand = self.keep(.pointer, self.f.*.function_address(f).unwrap());
+
+    fn gep(*self, base: PtrRef, index: Operand) -> Operand {
+        self.keep(.pointer, self.builder.gep(self.storage(base, .integer(8u32)), self.resolve_value(index)).unwrap().address())
+    }
+
+    fn convert(*self, op: llvm_kit.Cast, v: Operand, k: LlvmTypeKind) -> Operand {
+        self.keep(k, self.builder.cast(op, self.resolve_value(v), self.ty(k)).unwrap())
+    }
+
+    fn math(*self, op: llvm_kit.Arithmetic, a: Operand, b: Operand) -> Operand {
+        self.keep(kind_of(a), self.builder.arithmetic(op, self.resolve_value(a), self.resolve_value(b)).unwrap())
+    }
+
+    fn cmp(*self, op: llvm_kit.IntPredicate, a: Operand, b: Operand) -> Operand {
+        self.keep(.integer(1u32), self.builder.compare(op, self.resolve_value(a), self.resolve_value(b)).unwrap())
+    }
+
+    fn choose(*self, condition: Operand, a: Operand, b: Operand) -> Operand {
+        self.keep(kind_of(a), self.builder.select(self.resolve_value(condition), self.resolve_value(a), self.resolve_value(b)).unwrap())
+    }
+
+    fn number(*self, k: LlvmTypeKind, bits: u64) -> Operand {
+        return null while k == .unit_type;
+        if k == .pointer or k.floating() {
+            let raw = self.number(.integer(k.width(self.bits.*)), bits);
+            return self.convert(if k == .pointer { .inttoptr } else { .bitcast }, raw, k);
+        }
+        self.keep(k, self.f.*.constant_of(self.ty(k), bits).unwrap())
+    }
+
+    fn signed_number(*self, k: LlvmTypeKind, x: i64) -> Operand {
+        let raw = x'bitvec.as(u64);
+        if k.width(self.bits.*) > 64u32 {
+            return self.convert(.sext, self.number(.integer(64u32), raw), k);
+        }
+        self.number(k, raw)
+    }
+
+    fn cast(*self, v: Operand, k: LlvmTypeKind, signed: bool, result_signed: bool) -> !LlvmBackendErr Operand {
+        return v while kind_of(v) == k;
+        let f = kind_of(v);
+        let width = self.bits.*;
+        let a = f.width(width);
+        let b = k.width(width);
+        return error LlvmBackendErr.UnsupportedIirOp while a == 0u32 or b == 0u32;
+        let op: llvm_kit.Cast = when {
+            f == .pointer => .ptrtoint,
+            k == .pointer => .inttoptr,
+            f.floating() and k.floating() and a == b => return self.cast(self.cast(v, .single, false, false)!, k, false, false),
+            f.floating() and k.floating() => if a < b { .fpext } else { .fptrunc },
+            f.floating() => if result_signed { .fptosi } else { .fptoui },
+            k.floating() => if signed { .sitofp } else { .uitofp },
+            a == b => return retype(v, k),
+            a > b => .trunc,
+            signed => .sext,
+            else => .zext,
+        }
+        self.convert(op, v, k)
+    }
+
+    fn reinterpret(*self, v: Operand, k: LlvmTypeKind) -> !LlvmBackendErr Operand {
+        return v while kind_of(v) == k;
+        return null while k == .unit_type;
+        if kind_of(v).floating() or k.floating() {
+            let bits = self.bits.*;
+            return error LlvmBackendErr.UnsupportedIirOp while kind_of(v).width(bits) != k.width(bits);
+            return self.convert(.bitcast, v, k);
+        }
+        self.cast(v, k, false, false)
+    }
+
+    fn raw(*self, v: Operand) -> !LlvmBackendErr Operand {
+        return v while kind_of(v) == .unit_type;
+        let k = LlvmTypeKind.integer(kind_of(v).width(self.bits.*));
+        self.reinterpret(v, k)
+    }
+
+    fn take(*self, v: Operand, offset: u32, k: LlvmTypeKind) -> !LlvmBackendErr Operand {
+        return null while k == .unit_type;
+        let bits = self.bits.*;
+        let width = kind_of(v).width(bits);
+        let n = k.width(bits);
+        return error LlvmBackendErr.VerificationFailed while offset > width or n > width - offset;
+        var a = self.raw(v)!;
+        if offset != 0u32 {
+            a = self.math(.lshr, a, self.number(kind_of(a), (offset).as(u64)));
+        }
+        let sub = self.cast(a, .integer(n), false, false)!;
+        self.reinterpret(sub, k)
+    }
+
+    fn put(*self, base: Operand, v: Operand, offset: u32, overwrite: bool) -> !LlvmBackendErr Operand {
+        return base while kind_of(v) == .unit_type;
+        let bits = self.bits.*;
+        let width = kind_of(base).width(bits);
+        let n = kind_of(v).width(bits);
+        return error LlvmBackendErr.VerificationFailed while offset > width or n > width - offset;
+        let k = LlvmTypeKind.integer(width);
+        var source = self.cast(self.raw(v)!, k, false, false)!;
+        if offset != 0u32 {
+            source = self.math(.shl, source, self.number(k, (offset).as(u64)));
+        }
+        var preserved = self.raw(base)!;
+        if overwrite and n < width {
+            var mask = self.math(.lshr, self.signed_number(k, -1i64), self.number(k, (width - n).as(u64)));
+            if offset != 0u32 {
+                mask = self.math(.shl, mask, self.number(k, (offset).as(u64)));
+            }
+            let clear = self.math(.bit_xor, mask, self.signed_number(k, -1i64));
+            preserved = self.math(.bit_and, preserved, clear);
+        }
+        if n == width {
+            return self.reinterpret(source, kind_of(base));
+        }
+        let result = self.math(.bit_or, preserved, source);
+        self.reinterpret(result, kind_of(base))
+    }
+
+    fn allocate_record(*self, ty: llvm_kit.Type) -> PtrRef {
+        let slot = self.f.*.aligned_slot(ty, 16u32).unwrap();
+        self.builder.store(slot, self.f.*.zero(ty).unwrap()).unwrap();
+        addr_of(self.retain(.pointer, slot.address(), 16u32))
+    }
+
+    fn struct_field_ptr(*self, slot: llvm_kit.StackSlot) -> PtrRef = addr_of(self.keep(.pointer, slot.address()));
+
+    fn read_pointer(*self, slot: llvm_kit.StackSlot) -> Operand {
+        self.keep(.pointer, self.builder.load(slot).unwrap())
+    }
+
+    fn write_field(*self, slot: llvm_kit.StackSlot, val: Operand) {
+        self.builder.store(slot, self.resolve_value(val)).unwrap();
+    }
+
+    fn at_offset(*self, base: PtrRef, index: u32) -> PtrRef {
+        return base while index == 0u32;
+        let result = self.gep(base, self.number(.integer(64u32), index.as(u64)));
+        var ptr = addr_of(result);
+        ptr.alignment = base.alignment;
+        while index % ptr.alignment != 0u32 {
+            ptr.alignment /= 2u32;
+        }
+        ptr
+    }
+}
+
 test typed_slots_keep_the_first_value_and_conservative_alignment {
     let owner = backend.LlvmBackend.open().unwrap();
     let api = owner.api().unwrap();
@@ -140,14 +303,14 @@ fn emit_slot_probe(context: *llvm_kit.Context, module: *llvm_kit.Module, cfg: lu
         let f = program.declare("main", .integer(32u32), Slice<LlvmTypeKind>.empty(), .c).unwrap();
         var w = Writer.new(group.units[0usize], program.ref, f);
         let word = LlvmTypeKind.integer(32u32);
-        let data = w.alloc_slot(word);
+        let data = w.ir.alloc_slot(word);
         std.panic.assert_eq(data.ptr.id.index, 0usize);
         std.panic.assert_eq(data.ptr.alignment, 4u32);
-        std.panic.assert_eq(w.at_offset(data.ptr, 2u32).alignment, 2u32);
-        std.panic.assert_eq(w.at_offset(data.ptr, 3u32).alignment, 1u32);
-        std.panic.assert(w.load_slot(w.alloc_slot(.unit_type)).is_none());
-        w.store_slot(data, w.number(word, 42u64));
-        w.finish(w.load_slot(data));
-        std.panic.assert(w.load_slot(data).is_none());
+        std.panic.assert_eq(w.ir.at_offset(data.ptr, 2u32).alignment, 2u32);
+        std.panic.assert_eq(w.ir.at_offset(data.ptr, 3u32).alignment, 1u32);
+        std.panic.assert(w.ir.load_slot(w.ir.alloc_slot(.unit_type)).is_none());
+        w.ir.store_slot(data, w.ir.number(word, 42u64));
+        w.finish(w.ir.load_slot(data));
+        std.panic.assert(w.ir.load_slot(data).is_none());
     }
 }

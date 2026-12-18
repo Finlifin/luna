@@ -13,45 +13,45 @@ use types.LlvmTypeKind;
 impl:bits Writer {
     fn conversion(*self, id: IirInstId, c: Convert) -> !LlvmBackendErr Operand {
         let source = self.visit(c.source)!;
-        let out = self.kind(id)!;
+        let out = self.frame.kind(id)!;
         if c.kind == 0u32 or c.kind == 3u32 {
-            let word = self.module.*.bits();
+            let word = self.frame.module.*.bits();
             return error LlvmBackendErr.VerificationFailed while kind_of(source).width(word) != out.width(word);
-            return self.reinterpret(source, out);
+            return self.ir.reinterpret(source, out);
         }
         if c.kind == 1u32 {
-            return self.reinterpret(source, out);
+            return self.ir.reinterpret(source, out);
         }
-        self.cast(source, out, self.module.*.signed(self.core(c.source)!), self.module.*.signed(self.core(id)!))
+        self.ir.cast(source, out, self.frame.module.*.signed(self.frame.core(c.source)!), self.frame.module.*.signed(self.frame.core(id)!))
     }
 
     fn concat(*self, id: IirInstId, b: Binary) -> !LlvmBackendErr Operand {
         let a = self.visit(b.left)!;
         let low = self.visit(b.right)!;
-        let k = self.kind(id)!;
-        let w = self.module.*.bits();
+        let k = self.frame.kind(id)!;
+        let w = self.frame.module.*.bits();
         return error LlvmBackendErr.VerificationFailed while kind_of(a).width(w) + kind_of(low).width(w) != k.width(w);
-        let x = self.put(self.number(k, 0u64), low, 0u32, false)!;
-        self.put(x, a, kind_of(low).width(w), false)
+        let x = self.ir.put(self.ir.number(k, 0u64), low, 0u32, false)!;
+        self.ir.put(x, a, kind_of(low).width(w), false)
     }
 
     fn selection(*self, start: Operand, end: ?Operand, n: u32, width: u32) -> !LlvmBackendErr Operand {
         return error LlvmBackendErr.VerificationFailed while n > width;
         let boolean = LlvmTypeKind.integer(1u32);
-        let lo = self.cast(start, .integer(64u32), false, false)!;
-        self.emit_cond_trap(self.cmp(.ule, lo, self.number(kind_of(lo), (width - n).as(u64))));
+        let lo = self.ir.cast(start, .integer(64u32), false, false)!;
+        self.emit_cond_trap(self.ir.cmp(.ule, lo, self.ir.number(kind_of(lo), (width - n).as(u64))));
         if end is upper? do {
-            let hi = self.cast(upper, .integer(64u32), false, false)!;
-            let expect = self.math(.add, lo, self.number(.integer(64u32), (n).as(u64)));
-            self.emit_cond_trap(self.cmp(.eq, hi, expect));
+            let hi = self.ir.cast(upper, .integer(64u32), false, false)!;
+            let expect = self.ir.math(.add, lo, self.ir.number(.integer(64u32), (n).as(u64)));
+            self.emit_cond_trap(self.ir.cmp(.eq, hi, expect));
         }
         lo
     }
 
     fn bit_read(*self, id: IirInstId, x: IirInstId, a: IirInstId, b: ?IirInstId) -> !LlvmBackendErr Operand {
-        let input = self.raw(self.visit(x)!)!;
-        let k = self.kind(id)!;
-        let width = self.module.*.bits();
+        let input = self.ir.raw(self.visit(x)!)!;
+        let k = self.frame.kind(id)!;
+        let width = self.frame.module.*.bits();
         let lo = self.visit(a)!;
         var hi: ?Operand = null;
         if b is child? do {
@@ -59,20 +59,20 @@ impl:bits Writer {
         }
         let offset = self.selection(lo, hi, k.width(width), kind_of(input).width(width))!;
         return null while k == .unit_type;
-        let sh = self.cast(offset, kind_of(input), false, false)!;
-        let shifted = self.math(.lshr, input, sh);
-        self.take(shifted, 0u32, k)
+        let sh = self.ir.cast(offset, kind_of(input), false, false)!;
+        let shifted = self.ir.math(.lshr, input, sh);
+        self.ir.take(shifted, 0u32, k)
     }
 
     fn bit_slice(*self, id: IirInstId, x: BitSlice) -> !LlvmBackendErr Operand {
         let input = self.visit(x.source)!;
-        let k = self.kind(id)!;
-        return error LlvmBackendErr.VerificationFailed while x.end < x.start or x.end - x.start != k.width(self.module.*.bits());
-        self.take(input, x.start, k)
+        let k = self.frame.kind(id)!;
+        return error LlvmBackendErr.VerificationFailed while x.end < x.start or x.end - x.start != k.width(self.frame.module.*.bits());
+        self.ir.take(input, x.start, k)
     }
 
     fn selection_index(*self, id: IirInstId, position: usize) -> !LlvmBackendErr Operand {
-        let u = self.unit.*;
+        let u = self.frame.unit.*;
         let index = u.extra_slice().get(position).ok_or(LlvmBackendErr.VerificationFailed)!;
         let packet = u.operands(id).ok_or(LlvmBackendErr.VerificationFailed)!;
         self.visit(u.input(packet.inputs, index.as(usize)).ok_or(LlvmBackendErr.VerificationFailed)!)
@@ -89,13 +89,13 @@ impl:bits Writer {
         end: usize,
         rhs: IirInstId,
     ) -> !LlvmBackendErr Operand {
-        let u = self.unit.*;
-        let size = self.module.*.bits();
-        let k = self.module.*.kind(core)!;
+        let u = self.frame.unit.*;
+        let size = self.frame.module.*.bits();
+        let k = self.frame.module.*.kind(core)!;
         let count = u.extra_slice().get(start).ok_or(LlvmBackendErr.VerificationFailed)!;
         var pos = start + 1usize;
         var n = width;
-        var offset = self.number(.integer(64u32), base.as(u64));
+        var offset = self.ir.number(.integer(64u32), base.as(u64));
         for i in 0usize..count.as(usize) {
             let mode = u.extra_slice().get(pos).ok_or(LlvmBackendErr.VerificationFailed)!;
             pos += 1usize;
@@ -107,7 +107,7 @@ impl:bits Writer {
                     return error LlvmBackendErr.VerificationFailed while lo > hi or hi > n;
                     length = hi - lo;
                     pos += 2usize;
-                    self.number(.integer(64u32), lo.as(u64))
+                    self.ir.number(.integer(64u32), lo.as(u64))
                 },
                 mode == 1u32 => {
                     let at = self.selection_index(id, pos)!;
@@ -124,29 +124,29 @@ impl:bits Writer {
                 else => return error LlvmBackendErr.VerificationFailed,
             }
             n = length;
-            offset = self.math(.add, offset, index);
+            offset = self.ir.math(.add, offset, index);
         }
         return error LlvmBackendErr.VerificationFailed while pos != end;
-        let write = self.raw(self.visit(rhs)!)!;
+        let write = self.ir.raw(self.visit(rhs)!)!;
         return error LlvmBackendErr.VerificationFailed while n != kind_of(write).width(size) or width + base > k.width(size);
         return null while n == 0u32;
-        let before = self.raw(self.load(k, ptr))!;
+        let before = self.ir.raw(self.ir.load(k, ptr))!;
         let ty = kind_of(before);
-        let sh = self.cast(offset, ty, false, false)!;
-        let a = self.cast(write, ty, false, false)!;
-        let word = self.math(.shl, a, sh);
-        let mask = self.math(.lshr, self.signed_number(ty, -1i64), self.number(ty, (ty.width(size) - n).as(u64)));
-        let bits = self.math(.shl, mask, sh);
-        let keep = self.math(.bit_xor, bits, self.signed_number(ty, -1i64));
-        let cleared = self.math(.bit_and, before, keep);
-        self.store(ptr, self.math(.bit_or, cleared, word));
+        let sh = self.ir.cast(offset, ty, false, false)!;
+        let a = self.ir.cast(write, ty, false, false)!;
+        let word = self.ir.math(.shl, a, sh);
+        let mask = self.ir.math(.lshr, self.ir.signed_number(ty, -1i64), self.ir.number(ty, (ty.width(size) - n).as(u64)));
+        let bits = self.ir.math(.shl, mask, sh);
+        let keep = self.ir.math(.bit_xor, bits, self.ir.signed_number(ty, -1i64));
+        let cleared = self.ir.math(.bit_and, before, keep);
+        self.ir.store(ptr, self.ir.math(.bit_or, cleared, word));
         null
     }
 
     fn bit_store(*self, id: IirInstId, x: BitStore, fixed: bool) -> !LlvmBackendErr Operand {
-        let u = self.unit.*;
+        let u = self.frame.unit.*;
         let index = x.local.index();
-        let slot = self.slot(index)!.ptr;
+        let slot = self.frame.slot(index)!.ptr;
         let core = u.locals.get(index).ok_or(LlvmBackendErr.VerificationFailed)!.core;
         let start = x.selections.start_usize();
         let limit = x.selections.end_usize();
@@ -160,7 +160,7 @@ impl:bits Writer {
             t = self.member(t, field)!;
             pos += 2usize;
         }
-        let m = self.module.*;
+        let m = self.frame.module.*;
         let width = m.kind(t)!.width(m.bits());
         if not fixed {
             return self.selected_store(id, slot, core, base, width, pos, limit, x.source);
@@ -170,15 +170,15 @@ impl:bits Writer {
         let hi = u.extra_slice()[pos + 1usize].*;
         let value = self.visit(x.source)!;
         return error LlvmBackendErr.VerificationFailed while hi > width or lo > hi or hi - lo != kind_of(value).width(m.bits());
-        let old = self.load(m.kind(core)!, slot);
-        self.store(slot, self.put(old, value, base + lo, true)!);
+        let old = self.ir.load(m.kind(core)!, slot);
+        self.ir.store(slot, self.ir.put(old, value, base + lo, true)!);
         null
     }
 
     fn bit_pointer(*self, id: IirInstId, x: BitWrite) -> !LlvmBackendErr Operand {
-        let m = self.module.*;
+        let m = self.frame.module.*;
         let ptr = self.visit(x.pointer)!;
-        let core = TermId.from_raw(m.pool.*.data_of(self.core(x.pointer)!)).ok_or(LlvmBackendErr.VerificationFailed)!;
+        let core = TermId.from_raw(m.pool.*.data_of(self.frame.core(x.pointer)!)).ok_or(LlvmBackendErr.VerificationFailed)!;
         let width = m.kind(core)!.width(m.bits());
         self.selected_store(id, addr_of(ptr), core, 0u32, width, x.selections.start_usize(), x.selections.end_usize(), x.source)
     }

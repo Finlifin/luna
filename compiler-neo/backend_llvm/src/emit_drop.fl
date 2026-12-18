@@ -37,47 +37,13 @@ struct CleanupFrame {
 
 derive Clone, Copy for CleanupFrame;
 
-impl:drops Writer {
-    -- Barrier records are inert on suspension and ordinary return.
-    -- Encountering one while abandoning a suspended stack is fatal.
-    fn push_barrier(*self, id: IirInstId) -> ?PtrRef {
-        return null while self.ctx.*.is_none();
-        let u = self.unit.*;
-        for i in 0usize..u.c_barriers.len() {
-            continue while u.c_barriers.get(i) != id;
-            return self.link_node(self.ctx.*.unwrap(), runtime_abi.CLEANUP_BARRIER, null);
-        }
-        null
-    }
+struct DropTracker {
+    unit: *luna_iir.IirUnit<>,
+    cells: Vec<DropCell> = Vec<DropCell>.new(),
+    frames: Vec<CleanupFrame> = Vec<CleanupFrame>.new(),
+}
 
-    fn link_node(*self, ctx: PtrRef, kind: u64, callback: ?Tuple<PtrRef, PtrRef>) -> PtrRef {
-        let node = self.allocate_record(self.rt.node.*);
-        let head = self.context(ctx).cleanup_head().unwrap();
-        let record = self.rt.*.cleanup_node(self.builder, self.get(node)).unwrap();
-        self.write_field(record.prev().unwrap(), self.read_pointer(head));
-        self.write_field(record.kind().unwrap(), self.number(.integer(32u32), kind));
-        if callback is pair? do {
-            let (entry, frame) = pair;
-            self.write_field(record.thunk().unwrap(), pointer(entry));
-            self.write_field(record.frame().unwrap(), pointer(frame));
-            self.write_field(record.live_mask().unwrap(), self.number(.integer(32u32), 1u64));
-        }
-        self.write_field(head, pointer(node));
-        node
-    }
-
-    fn unlink_node(*self, ctx: PtrRef, node: PtrRef) {
-        let record = self.rt.*.cleanup_node(self.builder, self.get(node)).unwrap();
-        let head = self.context(ctx).cleanup_head().unwrap();
-        self.write_field(head, self.read_pointer(record.prev().unwrap()));
-    }
-
-    fn pop_barrier(*self, node: ?PtrRef) {
-        if node is saved? do {
-            self.unlink_node(self.ctx.*.unwrap(), saved);
-        }
-    }
-
+impl DropTracker {
     fn step_count(*self, cell: DropCell) -> usize {
         return cell.path.len_usize() while not cell.path.is_empty();
         (cell.field == u32.MAX).select(0usize, 1usize)
@@ -90,8 +56,8 @@ impl:drops Writer {
 
     fn find_cell(*self, subject: u32, field: u32, temporary: bool, path: ExtraSlice) -> ?DropCell {
         let words = self.unit.*.extra_slice();
-        for i in 0usize..self.drop_cells.len() {
-            let item = self.drop_cells.get(i).unwrap();
+        for i in 0usize..self.cells.len() {
+            let item = self.cells.get(i).unwrap();
             continue while item.subject != subject or item.field != field or item.temporary != temporary or item.path.len != path.len;
             var same = true;
             for j in 0usize..path.len_usize() {
@@ -101,17 +67,59 @@ impl:drops Writer {
         }
         null
     }
+}
+
+impl:drops Writer {
+    -- Barrier records are inert on suspension and ordinary return.
+    -- Encountering one while abandoning a suspended stack is fatal.
+    fn push_barrier(*self, id: IirInstId) -> ?PtrRef {
+        return null while self.rt.active.*.is_none();
+        let u = self.frame.unit.*;
+        for i in 0usize..u.c_barriers.len() {
+            continue while u.c_barriers.get(i) != id;
+            return self.link_node(self.rt.active.*.unwrap(), runtime_abi.CLEANUP_BARRIER, null);
+        }
+        null
+    }
+
+    fn link_node(*self, ctx: PtrRef, kind: u64, callback: ?Tuple<PtrRef, PtrRef>) -> PtrRef {
+        let node = self.ir.allocate_record(self.rt.types.node.*);
+        let head = self.rt.context(self.ir, ctx).cleanup_head().unwrap();
+        let record = self.rt.cleanup(self.ir, node);
+        self.ir.write_field(record.prev().unwrap(), self.ir.read_pointer(head));
+        self.ir.write_field(record.kind().unwrap(), self.ir.number(.integer(32u32), kind));
+        if callback is pair? do {
+            let (entry, frame) = pair;
+            self.ir.write_field(record.thunk().unwrap(), pointer(entry));
+            self.ir.write_field(record.frame().unwrap(), pointer(frame));
+            self.ir.write_field(record.live_mask().unwrap(), self.ir.number(.integer(32u32), 1u64));
+        }
+        self.ir.write_field(head, pointer(node));
+        node
+    }
+
+    fn unlink_node(*self, ctx: PtrRef, node: PtrRef) {
+        let record = self.rt.cleanup(self.ir, node);
+        let head = self.rt.context(self.ir, ctx).cleanup_head().unwrap();
+        self.ir.write_field(head, self.ir.read_pointer(record.prev().unwrap()));
+    }
+
+    fn pop_barrier(*self, node: ?PtrRef) {
+        if node is saved? do {
+            self.unlink_node(self.rt.active.*.unwrap(), saved);
+        }
+    }
 
     fn temp_storage(*self, subject: u32, ty: TermId) -> !LlvmBackendErr PtrRef {
-        for i in 0usize..self.drop_cells.len() {
-            let cell = self.drop_cells.get(i).unwrap();
+        for i in 0usize..self.drops.cells.len() {
+            let cell = self.drops.cells.get(i).unwrap();
             return cell.address while cell.temporary and cell.subject == subject;
         }
-        self.effect_slot(self.module.*.kind(ty)!)
+        self.effect_slot(self.frame.module.*.kind(ty)!)
     }
 
     fn prepare_drops(*self) -> !LlvmBackendErr void {
-        let u = self.unit.*;
+        let u = self.frame.unit.*;
         for i in 0usize..u.inst_count() {
             let id = IirInstId.new(i.as(u32)).unwrap();
             let op = u.op_of(id).unwrap();
@@ -122,47 +130,48 @@ impl:drops Writer {
                 .drop_call_ptr(d) => (d.value.raw_u32(), u32.MAX, true, d.path),
                 _ => return error LlvmBackendErr.VerificationFailed,
             }
-            continue while self.find_cell(subject, field, temporary, path).is_some();
+            continue while self.drops.find_cell(subject, field, temporary, path).is_some();
             var ty = TermId.TY_UNIT;
             var active = false;
             var address: ?PtrRef = null;
             if temporary {
-                ty = self.core(IirInstId.new(subject).unwrap())!;
+                ty = self.frame.core(IirInstId.new(subject).unwrap())!;
                 address = self.temp_storage(subject, ty)!;
             } else {
                 let at = subject.as(usize);
                 ty = u.locals.get(at).ok_or(LlvmBackendErr.VerificationFailed)!.core;
-                address = self.slot(at)!.ptr;
+                address = self.frame.slot(at)!.ptr;
                 for j in 0usize..u.params.len() {
                     let param = u.params.get(j).unwrap();
                     let local = if param.local is v? do { v.index() } else { j }
                     active = active or at == local;
                 }
             }
-            let alive = self.result_slot(.integer(1u32));
-            self.store(alive, self.number(.integer(1u32), active.select(1u64, 0u64)));
+            let alive = self.ir.result_slot(.integer(1u32));
+            self.ir.store(alive, self.ir.number(.integer(1u32), active.select(1u64, 0u64)));
             self
-                .drop_cells
+                .drops
+                .cells
                 .push(DropCell { subject: subject, field: field, path: path, temporary: temporary, address: address.unwrap(), alive: alive, ty: ty });
         }
     }
 
     fn save_temp(*self, id: IirInstId, value: Operand) {
-        return while self.terminated.* or self.drop_cells.is_empty();
+        return while self.ir.terminated.* or self.drops.cells.is_empty();
         var saved = false;
-        for i in 0usize..self.drop_cells.len() {
-            let temp = self.drop_cells.get(i).unwrap();
+        for i in 0usize..self.drops.cells.len() {
+            let temp = self.drops.cells.get(i).unwrap();
             continue while not temp.temporary or temp.subject != id.raw_u32();
             if not saved {
-                self.store(temp.address, value);
+                self.ir.store(temp.address, value);
                 saved = true;
             }
-            self.store(temp.alive, self.number(.integer(1u32), 1u64));
+            self.ir.store(temp.alive, self.ir.number(.integer(1u32), 1u64));
         }
         if saved {
             self.move_source(id);
         }
-        let unit = self.unit.*;
+        let unit = self.frame.unit.*;
         let view = IirInstView<.unit = unit> { id: id }
         view match {
             .let_local(s) or .assign_local(s) => {
@@ -193,17 +202,17 @@ impl:drops Writer {
 
     fn consume_inputs(*self, items: luna_iir.InstList) {
         for i in 0usize..items.len() {
-            if self.unit.*.input(items, i) is child? do {
+            if self.frame.unit.*.input(items, i) is child? do {
                 self.consume_local(child);
             }
         }
     }
 
     fn consume_local(*self, id: IirInstId) {
-        for i in 0usize..self.drop_cells.len() {
-            let temp = self.drop_cells.get(i).unwrap();
+        for i in 0usize..self.drops.cells.len() {
+            let temp = self.drops.cells.get(i).unwrap();
             if temp.temporary and temp.subject == id.raw_u32() {
-                self.store(temp.alive, self.number(.integer(1u32), 0u64));
+                self.ir.store(temp.alive, self.ir.number(.integer(1u32), 0u64));
             }
         }
         self.move_source(id);
@@ -212,23 +221,23 @@ impl:drops Writer {
     -- A move transfers a subtree. Ancestor destructors and siblings
     -- retain their independent flags.
     fn move_source(*self, id: IirInstId) {
-        return while self.drop_cells.is_empty();
-        let unit = self.unit.*;
+        return while self.drops.cells.is_empty();
+        let unit = self.frame.unit.*;
         var path = Vec<u32>.new();
         var current = id;
         for _ in 0usize..unit.inst_count() {
             let view = IirInstView<.unit = unit> { id: current }
             view match {
                 .local(local) => {
-                    for i in 0usize..self.drop_cells.len() {
-                        let cell = self.drop_cells.get(i).unwrap();
-                        continue while cell.temporary or cell.subject != local.raw_u32() or self.step_count(cell) < path.len();
+                    for i in 0usize..self.drops.cells.len() {
+                        let cell = self.drops.cells.get(i).unwrap();
+                        continue while cell.temporary or cell.subject != local.raw_u32() or self.drops.step_count(cell) < path.len();
                         var matches_path = true;
                         for j in 0usize..path.len() {
-                            matches_path = matches_path and path.get(path.len() - 1usize - j) == self.step_index(cell, j);
+                            matches_path = matches_path and path.get(path.len() - 1usize - j) == self.drops.step_index(cell, j);
                         }
                         if matches_path {
-                            self.store(cell.alive, self.number(.integer(1u32), 0u64));
+                            self.ir.store(cell.alive, self.ir.number(.integer(1u32), 0u64));
                         }
                     }
                     return;
@@ -244,30 +253,30 @@ impl:drops Writer {
     }
 
     fn install_path(*self, local: u32, path: ExtraSlice) {
-        let words = self.unit.*.extra_slice();
+        let words = self.frame.unit.*.extra_slice();
         let mode = words[path.start_usize() + 1usize].*;
         return while mode == 1u32;
         let stride = (mode == 0u32).select(2usize, 1usize);
         let n = (path.len_usize() - 2usize) / stride;
-        for i in 0usize..self.drop_cells.len() {
-            let cell = self.drop_cells.get(i).unwrap();
-            continue while cell.temporary or cell.subject != local or self.step_count(cell) < n;
+        for i in 0usize..self.drops.cells.len() {
+            let cell = self.drops.cells.get(i).unwrap();
+            continue while cell.temporary or cell.subject != local or self.drops.step_count(cell) < n;
             var covers = true;
             for j in 0usize..n {
                 let where_index = path.start_usize() + 1usize + (j + 1usize) * stride;
-                covers = covers and self.step_index(cell, j) == words[where_index].*;
+                covers = covers and self.drops.step_index(cell, j) == words[where_index].*;
             }
             if covers {
-                self.store(cell.alive, self.number(.integer(1u32), 1u64));
+                self.ir.store(cell.alive, self.ir.number(.integer(1u32), 1u64));
             }
         }
     }
 
     fn set_live(*self, index: usize, live: bool) {
-        for i in 0usize..self.drop_cells.len() {
-            let cell = self.drop_cells.get(i).unwrap();
+        for i in 0usize..self.drops.cells.len() {
+            let cell = self.drops.cells.get(i).unwrap();
             if not cell.temporary and cell.subject.as(usize) == index {
-                self.store(cell.alive, self.number(.integer(1u32), live.select(1u64, 0u64)));
+                self.ir.store(cell.alive, self.ir.number(.integer(1u32), live.select(1u64, 0u64)));
             }
         }
     }
@@ -275,10 +284,10 @@ impl:drops Writer {
     -- Replacement destroys the old value after evaluation of the
     -- right-hand side and before the corresponding store.
     fn replace_local(*self, local: usize) {
-        var i = self.cleanup_frames.len();
+        var i = self.drops.frames.len();
         while i > 0usize {
             i -= 1usize;
-            let frame = self.cleanup_frames.get(i).unwrap();
+            let frame = self.drops.frames.get(i).unwrap();
             if frame.replace == local {
                 self.invoke_drop(frame);
             }
@@ -286,17 +295,17 @@ impl:drops Writer {
     }
 
     fn invoke_drop(*self, frame: CleanupFrame) {
-        return while self.terminated.*;
-        let args = [pointer(frame.data), self.number(.integer(32u32), 1u64), pointer(frame.ctx)];
-        let _ = self.call_ptr(.unit_type, pointer(frame.callback), args.as_slice(), self.module.*.call_cc(.cold_cc)).unwrap();
+        return while self.ir.terminated.*;
+        let args = [pointer(frame.data), self.ir.number(.integer(32u32), 1u64), pointer(frame.ctx)];
+        let _ = self.call_ptr(.unit_type, pointer(frame.callback), args.as_slice(), self.frame.module.*.call_cc(.cold_cc)).unwrap();
     }
 
     fn finish_drops(*self, depth: usize, leaving: bool, .top: ?usize = null) {
-        return while self.terminated.*;
-        var n = top.unwrap_or(self.cleanup_frames.len());
+        return while self.ir.terminated.*;
+        var n = top.unwrap_or(self.drops.frames.len());
         while n > depth {
             n -= 1usize;
-            let frame = self.cleanup_frames.get(n).unwrap();
+            let frame = self.drops.frames.get(n).unwrap();
             if frame.node is node? do {
                 self.unlink_node(frame.ctx, node);
             }
@@ -309,11 +318,11 @@ impl:drops Writer {
     -- Generate an exit path without mutating the lexical stacks used
     -- when the other branches are subsequently emitted.
     fn flush(*self, depth: usize, .handlers: usize = 0usize) {
-        var top = self.cleanup_frames.len();
-        var i = self.handlers.len();
+        var top = self.drops.frames.len();
+        var i = self.rt.handlers.len();
         while i > handlers {
             i -= 1usize;
-            let scope = self.handlers.get(i).unwrap();
+            let scope = self.rt.handlers.get(i).unwrap();
             self.finish_drops(scope.depth, true, .top = top);
             self.restore_handler(scope);
             top = scope.depth;
@@ -322,8 +331,8 @@ impl:drops Writer {
     }
 
     fn cleanup(*self, id: IirInstId, scope: Cleanup) -> !LlvmBackendErr Operand {
-        let depth = self.cleanup_frames.len();
-        let u = self.unit.*;
+        let depth = self.drops.frames.len();
+        let u = self.frame.unit.*;
         let source = IirInstView<.unit = u> { id: scope.value }
         let replacement: ?usize = source match {
             .let_local(s) or .assign_local(s) or .assign_place(s) => s.target.index(),
@@ -334,24 +343,24 @@ impl:drops Writer {
             n -= 1usize;
             let site = u.input(scope.drops, n).ok_or(LlvmBackendErr.VerificationFailed)!;
             let _ = self.visit(site)!;
-            let top = self.cleanup_frames.len() - 1usize;
-            if not self.cleanup_frames[top].unwind.* {
-                self.cleanup_frames[top].replace.* = replacement;
+            let top = self.drops.frames.len() - 1usize;
+            if not self.drops.frames[top].unwind.* {
+                self.drops.frames[top].replace.* = replacement;
             }
         }
         let value = self.visit(scope.value)!;
         self.finish_drops(depth, false);
-        self.cleanup_frames.truncate(depth);
+        self.drops.frames.truncate(depth);
         value
     }
 
     fn drop_site(*self, id: IirInstId, d: DropSite, dynamic: bool) -> !LlvmBackendErr Operand {
-        let cell = self.find_cell(d.local.raw_u32(), d.field, false, d.path).ok_or(LlvmBackendErr.VerificationFailed)!;
+        let cell = self.drops.find_cell(d.local.raw_u32(), d.field, false, d.path).ok_or(LlvmBackendErr.VerificationFailed)!;
         self.register_drop(id, cell, d.unwind, d.witness, d.deliveries, dynamic)
     }
 
     fn drop_ptr(*self, id: IirInstId, d: TemporaryDrop) -> !LlvmBackendErr Operand {
-        let cell = self.find_cell(d.value.raw_u32(), u32.MAX, true, d.path).ok_or(LlvmBackendErr.VerificationFailed)!;
+        let cell = self.drops.find_cell(d.value.raw_u32(), u32.MAX, true, d.path).ok_or(LlvmBackendErr.VerificationFailed)!;
         self.register_drop(id, cell, d.unwind, d.witness, d.deliveries, false)
     }
 
@@ -364,8 +373,8 @@ impl:drops Writer {
         dynamic: bool,
         frame: PtrRef,
     ) -> !LlvmBackendErr PtrRef {
-        let m = self.module.*;
-        let u = self.unit.*;
+        let m = self.frame.module.*;
+        let u = self.frame.unit.*;
         let cc = m.call_cc(.cold_cc);
         let number = m.serial();
         let label = std.fmt.format("flurry_drop_{}", number);
@@ -373,21 +382,21 @@ impl:drops Writer {
         let callback = m.declare(label.as_str(), .unit_type, sig.as_slice(), cc, .local = true)!;
         callback.attribute(.cold).unwrap();
         var thunk = Writer.new(u, m, callback);
-        let record = thunk.param(.pointer, 0u32);
-        thunk.ctx = addr_of(thunk.param(.pointer, 2u32));
-        let bit = thunk.load(.pointer, thunk.at_offset(addr_of(record), 8u32));
+        let record = thunk.ir.param(.pointer, 0u32);
+        thunk.rt.active = addr_of(thunk.ir.param(.pointer, 2u32));
+        let bit = thunk.ir.load(.pointer, thunk.ir.at_offset(addr_of(record), 8u32));
         let run = thunk.fresh();
         let done = thunk.fresh();
-        thunk.branch(thunk.load(.integer(1u32), addr_of(bit)), run, done);
+        thunk.branch(thunk.ir.load(.integer(1u32), addr_of(bit)), run, done);
         thunk.mark(run);
-        thunk.store(addr_of(bit), thunk.number(.integer(1u32), 0u64));
+        thunk.ir.store(addr_of(bit), thunk.ir.number(.integer(1u32), 0u64));
 
         -- Read tags only after observing the live flag. Each selected
         -- payload is then safe to project before any nested tag read.
-        var target = thunk.load(.pointer, addr_of(record));
+        var target = thunk.ir.load(.pointer, addr_of(record));
         var current = cell.ty;
-        for i in 0usize..self.step_count(cell) {
-            let index = self.step_index(cell, i);
+        for i in 0usize..self.drops.step_count(cell) {
+            let index = self.drops.step_index(cell, i);
             let outer = m.pool.*.tag_of(current);
             if outer == RawTermTag.CONTEXTUAL_CLOSURE or outer == RawTermTag.CLOSURE_QUALIFIED or outer == RawTermTag.CLOSURE_CONTEXT_VALUE {
                 let offset = if outer == RawTermTag.CLOSURE_CONTEXT_VALUE {
@@ -396,7 +405,7 @@ impl:drops Writer {
                     thunk.capture_offset(current, index.as(usize))!
                 }
                 return error LlvmBackendErr.UnsupportedIirOp while offset % 8u32 != 0u32;
-                target = pointer(thunk.at_offset(addr_of(target), offset / 8u32));
+                target = pointer(thunk.ir.at_offset(addr_of(target), offset / 8u32));
                 let context = if outer == RawTermTag.CONTEXTUAL_CLOSURE { m.child(current, 0usize)! } else { current }
                 let first = (outer == RawTermTag.CLOSURE_QUALIFIED).select(2usize, 1usize);
                 current = m.child(context, first + index.as(usize))!;
@@ -405,22 +414,22 @@ impl:drops Writer {
             if outer == RawTermTag.OPTIONAL {
                 return error LlvmBackendErr.VerificationFailed while index != 0u32;
                 let active = thunk.fresh();
-                let tag = thunk.tag_value(thunk.load(m.kind(current)!, addr_of(target)), current, 2u32)!;
-                thunk.branch(thunk.cmp(.eq, tag, thunk.number(kind_of(tag), 1u64)), active, done);
+                let tag = thunk.tag_value(thunk.ir.load(m.kind(current)!, addr_of(target)), current, 2u32)!;
+                thunk.branch(thunk.ir.cmp(.eq, tag, thunk.ir.number(kind_of(tag), 1u64)), active, done);
                 thunk.mark(active);
                 current = TermId.from_raw(m.pool.*.data_of(current)).ok_or(LlvmBackendErr.VerificationFailed)!;
                 let inner = m.layout(current)!;
                 if inner.niche == .none {
-                    target = pointer(thunk.at_offset(addr_of(target), inner.align));
+                    target = pointer(thunk.ir.at_offset(addr_of(target), inner.align));
                 }
                 continue;
             }
             if outer == RawTermTag.ERROR_QUALIFIED {
                 let active = thunk.fresh();
-                let tag = thunk.load(.integer(thunk.tag_width(current)), addr_of(target));
-                thunk.branch(thunk.cmp(.eq, tag, thunk.number(kind_of(tag), index.as(u64))), active, done);
+                let tag = thunk.ir.load(.integer(thunk.tag_width(current)), addr_of(target));
+                thunk.branch(thunk.ir.cmp(.eq, tag, thunk.ir.number(kind_of(tag), index.as(u64))), active, done);
                 thunk.mark(active);
-                target = pointer(thunk.at_offset(addr_of(target), m.layout(current)!.align));
+                target = pointer(thunk.ir.at_offset(addr_of(target), m.layout(current)!.align));
                 current = m.child(current, if index == 0u32 { 0usize } else { index.as(usize) + 1usize })!;
                 continue;
             }
@@ -437,27 +446,27 @@ impl:drops Writer {
             if m.nominal(current) is decl? do {
                 if decl.kind == .enumeration {
                     let active = thunk.fresh();
-                    let tag = thunk.tag_value(thunk.load(m.kind(current)!, addr_of(target)), current, decl.fields.len)!;
-                    thunk.branch(thunk.cmp(.eq, tag, thunk.number(kind_of(tag), index.as(u64))), active, done);
+                    let tag = thunk.tag_value(thunk.ir.load(m.kind(current)!, addr_of(target)), current, decl.fields.len)!;
+                    thunk.branch(thunk.ir.cmp(.eq, tag, thunk.ir.number(kind_of(tag), index.as(u64))), active, done);
                     thunk.mark(active);
-                    target = pointer(thunk.at_offset(addr_of(target), m.layout(current)!.align));
+                    target = pointer(thunk.ir.at_offset(addr_of(target), m.layout(current)!.align));
                     variant = true;
                 }
             }
             if not variant {
                 let offset = thunk.field_offset(current, index.as(usize))!;
                 return error LlvmBackendErr.UnsupportedIirOp while offset % 8u32 != 0u32;
-                target = pointer(thunk.at_offset(addr_of(target), offset / 8u32));
+                target = pointer(thunk.ir.at_offset(addr_of(target), offset / 8u32));
             }
             current = thunk.member(current, index.as(usize))!;
         }
         let tag = m.pool.*.tag_of(current);
         if dynamic or tag == RawTermTag.TRAIT_OBJECT or tag == RawTermTag.TRAIT_OBJECT_NULLARY {
-            let data = thunk.load(.pointer, addr_of(target));
-            let table = thunk.load(.pointer, thunk.at_offset(addr_of(target), m.bits() / 8u32));
-            let code = thunk.load(.pointer, addr_of(table));
+            let data = thunk.ir.load(.pointer, addr_of(target));
+            let table = thunk.ir.load(.pointer, thunk.ir.at_offset(addr_of(target), m.bits() / 8u32));
+            let code = thunk.ir.load(.pointer, addr_of(table));
             let invoke = thunk.fresh();
-            let needed = thunk.cmp(.ne, code, thunk.number(.pointer, 0u64));
+            let needed = thunk.ir.cmp(.ne, code, thunk.ir.number(.pointer, 0u64));
             thunk.branch(needed, invoke, done);
             thunk.mark(invoke);
             let args = [data];
@@ -484,10 +493,10 @@ impl:drops Writer {
                     _ => return error LlvmBackendErr.UnsupportedIirOp,
                 }
                 let pos = 16u32 + i.as(u32) * 8u32;
-                self.store(self.at_offset(frame, pos), emit_fn.pointer(self.slot(index)!.ptr));
-                let base = thunk.load(.pointer, thunk.at_offset(addr_of(record), pos));
+                self.ir.store(self.ir.at_offset(frame, pos), emit_fn.pointer(self.frame.slot(index)!.ptr));
+                let base = thunk.ir.load(.pointer, thunk.ir.at_offset(addr_of(record), pos));
                 let kind = m.kind(u.locals.get(index).ok_or(LlvmBackendErr.VerificationFailed)!.core)!;
-                let value = if addr { base } else { thunk.load(kind, addr_of(base)) }
+                let value = if addr { base } else { thunk.ir.load(kind, addr_of(base)) }
                 continue while kind_of(value) == .unit_type;
                 args.push(value);
             }
@@ -496,7 +505,7 @@ impl:drops Writer {
         thunk.jump(done);
         thunk.mark(done);
         thunk.finish(null);
-        addr_of(self.function_ptr(callback))
+        addr_of(self.ir.function_ptr(callback))
     }
 
     fn register_drop(
@@ -509,15 +518,15 @@ impl:drops Writer {
         dynamic: bool,
     ) -> !LlvmBackendErr Operand {
         let frame = self.effect_array(2usize + deliveries.len_usize());
-        self.store(frame, emit_fn.pointer(cell.address));
-        self.store(self.at_offset(frame, 8u32), emit_fn.pointer(cell.alive));
+        self.ir.store(frame, emit_fn.pointer(cell.address));
+        self.ir.store(self.ir.at_offset(frame, 8u32), emit_fn.pointer(cell.alive));
         let callback = self.build_drop_thunk(id, cell, witness, deliveries, dynamic, frame)!;
-        let ctx = if self.ctx.*.is_some() { self.ctx.*.unwrap() } else { self.root_context() }
+        let ctx = if self.rt.active.*.is_some() { self.rt.active.*.unwrap() } else { self.root_context() }
         var node: ?PtrRef = null;
-        if unwind and self.ctx.*.is_some() {
+        if unwind and self.rt.active.*.is_some() {
             node = self.link_node(ctx, runtime_abi.CLEANUP_DROP, (callback, frame));
         }
-        self.cleanup_frames.push(CleanupFrame { callback: callback, data: frame, ctx: ctx, node: node, replace: null, unwind: unwind });
+        self.drops.frames.push(CleanupFrame { callback: callback, data: frame, ctx: ctx, node: node, replace: null, unwind: unwind });
         null
     }
 }

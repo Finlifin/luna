@@ -32,22 +32,23 @@ impl FloatMasks {
 
 impl:scalar Writer {
     fn magnitude(*self, raw: Operand, masks: FloatMasks) -> Operand {
-        self.math(.bit_and, raw, self.number(kind_of(raw), masks.sign - 1u64))
+        self.ir.math(.bit_and, raw, self.ir.number(kind_of(raw), masks.sign - 1u64))
     }
 
     fn classify_float(*self, op: IntrinsicOperation, first: Operand) -> !LlvmBackendErr Operand {
         let masks = FloatMasks.for_kind(kind_of(first))!;
-        let raw = self.raw(first)!;
+        let raw = self.ir.raw(first)!;
         let magnitude = self.magnitude(raw, masks);
-        let inf = self.number(kind_of(raw), masks.infinity);
-        let normal = self.number(kind_of(raw), masks.normal);
+        let inf = self.ir.number(kind_of(raw), masks.infinity);
+        let normal = self.ir.number(kind_of(raw), masks.normal);
         op match {
-            .scalar_isnan => self.cmp(.ugt, magnitude, inf),
-            .scalar_isinf => self.cmp(.eq, magnitude, inf),
-            .scalar_isfinite => self.cmp(.ult, magnitude, inf),
-            .scalar_isnormal => self.math(.bit_and, self.cmp(.uge, magnitude, normal), self.cmp(.ult, magnitude, inf)),
-            .scalar_issubnormal => self.math(.bit_and, self.cmp(.ult, magnitude, normal), self.cmp(.ne, magnitude, self.number(kind_of(raw), 0u64))),
-            .scalar_signbit => self.cmp(.uge, raw, self.number(kind_of(raw), masks.sign)),
+            .scalar_isnan => self.ir.cmp(.ugt, magnitude, inf),
+            .scalar_isinf => self.ir.cmp(.eq, magnitude, inf),
+            .scalar_isfinite => self.ir.cmp(.ult, magnitude, inf),
+            .scalar_isnormal => self.ir.math(.bit_and, self.ir.cmp(.uge, magnitude, normal), self.ir.cmp(.ult, magnitude, inf)),
+            .scalar_issubnormal =>
+                self.ir.math(.bit_and, self.ir.cmp(.ult, magnitude, normal), self.ir.cmp(.ne, magnitude, self.ir.number(kind_of(raw), 0u64))),
+            .scalar_signbit => self.ir.cmp(.uge, raw, self.ir.number(kind_of(raw), masks.sign)),
             _ => error LlvmBackendErr.VerificationFailed,
         }
     }
@@ -55,54 +56,54 @@ impl:scalar Writer {
     -- Flipping the positive sign bit and complementing negative values
     -- gives a monotone unsigned key with -0 immediately before +0.
     fn ordered_float(*self, raw: Operand, sign: Operand) -> Operand {
-        let flip = self.choose(self.cmp(.uge, raw, sign), self.number(kind_of(raw), u64.MAX), sign);
-        self.math(.bit_xor, raw, flip)
+        let flip = self.ir.choose(self.ir.cmp(.uge, raw, sign), self.ir.number(kind_of(raw), u64.MAX), sign);
+        self.ir.math(.bit_xor, raw, flip)
     }
 
     fn compare_float(*self, op: IntrinsicOperation, first: Operand, second: Operand) -> !LlvmBackendErr Operand {
         return error LlvmBackendErr.VerificationFailed while kind_of(first) != kind_of(second);
         let masks = FloatMasks.for_kind(kind_of(first))!;
-        let a = self.raw(first)!;
-        let b = self.raw(second)!;
-        let sign = self.number(kind_of(a), masks.sign);
-        let inf = self.number(kind_of(a), masks.infinity);
+        let a = self.ir.raw(first)!;
+        let b = self.ir.raw(second)!;
+        let sign = self.ir.number(kind_of(a), masks.sign);
+        let inf = self.ir.number(kind_of(a), masks.infinity);
         let x = self.magnitude(a, masks);
         let y = self.magnitude(b, masks);
-        let left_nan = self.cmp(.ugt, x, inf);
-        let right_nan = self.cmp(.ugt, y, inf);
-        let quiet = self.number(kind_of(a), masks.normal / 2u64);
-        let left_quiet = self.math(.bit_or, a, quiet);
-        let right_quiet = self.math(.bit_or, b, quiet);
-        let less = self.cmp(.ult, self.ordered_float(a, sign), self.ordered_float(b, sign));
-        var result = self.choose(less, a, b);
+        let left_nan = self.ir.cmp(.ugt, x, inf);
+        let right_nan = self.ir.cmp(.ugt, y, inf);
+        let quiet = self.ir.number(kind_of(a), masks.normal / 2u64);
+        let left_quiet = self.ir.math(.bit_or, a, quiet);
+        let right_quiet = self.ir.math(.bit_or, b, quiet);
+        let less = self.ir.cmp(.ult, self.ordered_float(a, sign), self.ordered_float(b, sign));
+        var result = self.ir.choose(less, a, b);
         if op == .scalar_maximum or op == .float_max {
-            result = self.choose(less, b, a);
+            result = self.ir.choose(less, b, a);
         }
         if op == .scalar_nextafter {
-            let zero = self.number(kind_of(a), 0u64);
-            let one = self.number(kind_of(a), 1u64);
-            let inc = self.math(.bit_xor, less, self.cmp(.uge, a, sign));
-            let next = self.choose(inc, self.math(.add, a, one), self.math(.sub, a, one));
-            let tiny = self.math(.bit_or, self.math(.bit_and, b, sign), one);
-            let from_zero = self.choose(self.cmp(.eq, y, zero), b, tiny);
-            let nonzero = self.choose(self.cmp(.eq, a, b), b, next);
-            result = self.choose(self.cmp(.eq, x, zero), from_zero, nonzero);
+            let zero = self.ir.number(kind_of(a), 0u64);
+            let one = self.ir.number(kind_of(a), 1u64);
+            let inc = self.ir.math(.bit_xor, less, self.ir.cmp(.uge, a, sign));
+            let next = self.ir.choose(inc, self.ir.math(.add, a, one), self.ir.math(.sub, a, one));
+            let tiny = self.ir.math(.bit_or, self.ir.math(.bit_and, b, sign), one);
+            let from_zero = self.ir.choose(self.ir.cmp(.eq, y, zero), b, tiny);
+            let nonzero = self.ir.choose(self.ir.cmp(.eq, a, b), b, next);
+            result = self.ir.choose(self.ir.cmp(.eq, x, zero), from_zero, nonzero);
         }
         if op == .float_min or op == .float_max {
-            result = self.choose(left_nan, self.choose(right_nan, left_quiet, b), self.choose(right_nan, a, result));
+            result = self.ir.choose(left_nan, self.ir.choose(right_nan, left_quiet, b), self.ir.choose(right_nan, a, result));
         } else {
-            result = self.choose(left_nan, left_quiet, self.choose(right_nan, right_quiet, result));
+            result = self.ir.choose(left_nan, left_quiet, self.ir.choose(right_nan, right_quiet, result));
         }
-        self.reinterpret(result, kind_of(first))
+        self.ir.reinterpret(result, kind_of(first))
     }
 
     fn mul_high(*self, a: Operand, b: Operand, signed: bool) -> !LlvmBackendErr Operand {
         return error LlvmBackendErr.VerificationFailed while kind_of(a) != kind_of(b) or not (kind_of(a) matches .integer(_));
-        let width = kind_of(a).width(self.module.*.bits());
+        let width = kind_of(a).width(self.frame.module.*.bits());
         return error LlvmBackendErr.VerificationFailed while width > 128u32;
         let wide = LlvmTypeKind.integer(width * 2u32);
-        let product = self.math(.mul, self.cast(a, wide, signed, signed)!, self.cast(b, wide, signed, signed)!);
-        self.cast(self.math(.lshr, product, self.number(wide, width.as(u64))), kind_of(a), false, false)
+        let product = self.ir.math(.mul, self.ir.cast(a, wide, signed, signed)!, self.ir.cast(b, wide, signed, signed)!);
+        self.ir.cast(self.ir.math(.lshr, product, self.ir.number(wide, width.as(u64))), kind_of(a), false, false)
     }
 
     fn libm(*self, op: IntrinsicOperation, args: Slice<Operand>) -> !LlvmBackendErr Operand {
@@ -112,7 +113,7 @@ impl:scalar Writer {
         var values = Vec<Operand>.new();
         for i in 0usize..args.len() {
             return error LlvmBackendErr.VerificationFailed while kind_of(args[i].*) != ty;
-            values.push(self.cast(args[i].*, k, false, false)!);
+            values.push(self.ir.cast(args[i].*, k, false, false)!);
         }
         let gamma = op == .scalar_lgamma or op == .scalar_lgamma_sign;
         let remquo = op == .scalar_remquo_rem or op == .scalar_remquo_quo;
@@ -123,16 +124,16 @@ impl:scalar Writer {
         }
         let symbol = std.fmt.format("{}{}{}", name, if k == .single { "f" } else { "" }, if gamma { "_r" } else { "" });
         if gamma or remquo {
-            let slot = self.result_slot(.integer(32u32));
-            self.store(slot, self.number(.integer(32u32), 0u64));
+            let slot = self.ir.result_slot(.integer(32u32));
+            self.ir.store(slot, self.ir.number(.integer(32u32), 0u64));
             values.push(emit_fn.pointer(slot));
             let result = self.simple(k, symbol.as_str(), values.as_slice(), .c)!;
             if op == .scalar_lgamma_sign or op == .scalar_remquo_quo {
-                return self.load(.integer(32u32), slot);
+                return self.ir.load(.integer(32u32), slot);
             }
-            return self.cast(result, ty, false, false);
+            return self.ir.cast(result, ty, false, false);
         }
-        self.cast(self.simple(k, symbol.as_str(), values.as_slice(), .c)!, ty, false, false)
+        self.ir.cast(self.simple(k, symbol.as_str(), values.as_slice(), .c)!, ty, false, false)
     }
 }
 

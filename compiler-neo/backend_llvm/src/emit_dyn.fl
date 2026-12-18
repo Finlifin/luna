@@ -14,7 +14,7 @@ use types.LlvmTypeKind;
 
 impl:dynamic Writer {
     fn erased_method(*self, entry: CodegenMethod) -> &self !LlvmBackendErr llvm_kit.Function {
-        let m = self.module.*;
+        let m = self.frame.module.*;
         let p = m.pool.*;
         let name = m.symbol(entry.target);
         let cc = m.call_cc(m.link(entry.target).call_conv);
@@ -41,12 +41,12 @@ impl:dynamic Writer {
             }
         }
         let f = m.declare(adapter.as_str(), out, params.as_slice(), .fast, .local = true)!;
-        var thunk = Writer.new(self.unit.*, m, f);
-        let addr = thunk.param(.pointer, 0u32);
+        var thunk = Writer.new(self.frame.unit.*, m, f);
+        let addr = thunk.ir.param(.pointer, 0u32);
         var args = Vec<Operand>.new();
-        args.push(if by_value { thunk.load(ty, addr_of(addr)) } else { addr });
+        args.push(if by_value { thunk.ir.load(ty, addr_of(addr)) } else { addr });
         for i in 1usize..params.len() {
-            args.push(thunk.param(params.get(i).unwrap(), i.as(u32)));
+            args.push(thunk.ir.param(params.get(i).unwrap(), i.as(u32)));
         }
         let result = thunk.simple(out, name.as_str(), args.as_slice(), cc)!;
         thunk.finish(result);
@@ -54,7 +54,7 @@ impl:dynamic Writer {
     }
 
     fn vtable(*self, iface: DeclId, subject: TermId, selected: DeclId, erased: TermId) -> !LlvmBackendErr Operand {
-        let m = self.module.*;
+        let m = self.frame.module.*;
         let info = m.cfg.*.info.*.ok_or(LlvmBackendErr.UnsupportedIirOp)!;
         var count = 0usize;
         var entries = Vec<?CodegenMethod>.new();
@@ -76,20 +76,20 @@ impl:dynamic Writer {
         for j in 0usize..entries.len() {
             if entries.get(j).unwrap() is method? do {
                 let f = self.erased_method(method)!;
-                array.push(self.f.*.function_address(f).unwrap());
+                array.push(self.ir.f.*.function_address(f).unwrap());
             } else {
                 return error LlvmBackendErr.VerificationFailed while j != 0usize;
-                array.push(self.f.*.zero(m.ctx.*.pointer()).unwrap());
+                array.push(self.ir.f.*.zero(m.ctx.*.pointer()).unwrap());
             }
         }
-        let table = self.f.*.constant_array(m.ctx.*.pointer(), array.as_slice()).unwrap();
+        let table = self.ir.f.*.constant_array(m.ctx.*.pointer(), array.as_slice()).unwrap();
         let global = m.ir.*.global_constant(table).unwrap();
-        self.keep(.pointer, self.f.*.global_address(global).unwrap())
+        self.ir.keep(.pointer, self.ir.f.*.global_address(global).unwrap())
     }
 
     fn dyn_cast(*self, id: IirInstId, c: DynamicCast) -> !LlvmBackendErr Operand {
-        let u = self.unit.*;
-        let m = self.module.*;
+        let u = self.frame.unit.*;
+        let m = self.frame.module.*;
         return error LlvmBackendErr.UnsupportedIirOp while c.arguments.len() != 1usize or c.subject.has_runtime_env();
         let arg = u.input(c.arguments, 0usize).ok_or(LlvmBackendErr.VerificationFailed)!;
         let data = if c.by_pointer {
@@ -98,29 +98,29 @@ impl:dynamic Writer {
             -- Move the value into this cast's storage, never the source
             -- variable's address. A later assignment can reuse that variable.
             let value = self.visit(arg)!;
-            let address = self.result_slot(if kind_of(value) == .unit_type { .integer(8u32) } else { kind_of(value) });
-            self.store(address, value);
+            let address = self.ir.result_slot(if kind_of(value) == .unit_type { .integer(8u32) } else { kind_of(value) });
+            self.ir.store(address, value);
             emit_fn.pointer(address)
         }
         return error LlvmBackendErr.VerificationFailed while kind_of(data) != .pointer;
-        let typed = self.core(id)!;
+        let typed = self.frame.core(id)!;
         let erased = if c.by_pointer { TermId.from_raw(m.pool.*.data_of(typed)).ok_or(LlvmBackendErr.VerificationFailed)! } else { typed }
         let table = self.vtable(c.iface, c.subject.core, c.selected, erased)!;
-        let value = self.put(self.number(self.kind(id)!, 0u64), data, 0u32, false)!;
-        self.put(value, table, m.bits(), false)
+        let value = self.ir.put(self.ir.number(self.frame.kind(id)!, 0u64), data, 0u32, false)!;
+        self.ir.put(value, table, m.bits(), false)
     }
 
     fn dyn_call(*self, id: IirInstId, c: DynamicCall) -> !LlvmBackendErr Operand {
-        let m = self.module.*;
-        let u = self.unit.*;
+        let m = self.frame.module.*;
+        let u = self.frame.unit.*;
         return error LlvmBackendErr.UnsupportedIirOp while not c.bindings.is_empty();
         let slot = c.slot;
         return error LlvmBackendErr.VerificationFailed while slot > u32.MAX / (m.bits() / 8u32);
         let receiver = self.visit(u.input(c.arguments, 0usize).ok_or(LlvmBackendErr.VerificationFailed)!)!;
-        let data = self.take(receiver, 0u32, .pointer)!;
-        let table = self.take(receiver, m.bits(), .pointer)!;
-        let addr = self.at_offset(addr_of(table), slot * (m.bits() / 8u32));
-        let fnptr = self.load(.pointer, addr);
+        let data = self.ir.take(receiver, 0u32, .pointer)!;
+        let table = self.ir.take(receiver, m.bits(), .pointer)!;
+        let addr = self.ir.at_offset(addr_of(table), slot * (m.bits() / 8u32));
+        let fnptr = self.ir.load(.pointer, addr);
         var args = Vec<Operand>.new();
         args.push(data);
         if c.by_value {
@@ -150,11 +150,11 @@ impl:dynamic Writer {
             }
             args.set(target, value);
         }
-        if m.pool.*.tag_of(self.core(id)!) == RawTermTag.EFFECT_QUALIFIED {
-            return error LlvmBackendErr.VerificationFailed while self.ctx.*.is_none();
-            args.push(emit_fn.pointer(self.ctx.*.unwrap()));
+        if m.pool.*.tag_of(self.frame.core(id)!) == RawTermTag.EFFECT_QUALIFIED {
+            return error LlvmBackendErr.VerificationFailed while self.rt.active.*.is_none();
+            args.push(emit_fn.pointer(self.rt.active.*.unwrap()));
         }
-        self.call_ptr(self.kind(id)!, fnptr, args.as_slice(), .fast)
+        self.call_ptr(self.frame.kind(id)!, fnptr, args.as_slice(), .fast)
     }
 }
 

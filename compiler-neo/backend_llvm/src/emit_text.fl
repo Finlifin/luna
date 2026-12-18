@@ -14,50 +14,54 @@ impl:text_intrinsics Writer {
     fn boundary(*self, base: Operand, pos: Operand, len: Operand, absent: cf_builder.BlockRef) {
         let read = self.fresh();
         let valid = self.fresh();
-        self.branch(self.cmp(.eq, pos, len), valid, read);
+        self.branch(self.ir.cmp(.eq, pos, len), valid, read);
         self.mark(read);
-        let byte = self.load(.integer(8u32), addr_of(self.gep(addr_of(base), pos)));
-        let prefix = self.math(.bit_and, byte, self.number(kind_of(byte), 192u64));
-        self.branch(self.cmp(.ne, prefix, self.number(kind_of(byte), 128u64)), valid, absent);
+        let byte = self.ir.load(.integer(8u32), addr_of(self.ir.gep(addr_of(base), pos)));
+        let prefix = self.ir.math(.bit_and, byte, self.ir.number(kind_of(byte), 192u64));
+        self.branch(self.ir.cmp(.ne, prefix, self.ir.number(kind_of(byte), 128u64)), valid, absent);
         self.mark(valid);
     }
 
     fn string_operation(*self, id: IirInstId, op: IntrinsicOperation, args: Slice<Operand>) -> !LlvmBackendErr Operand {
-        let bits = self.module.*.bits();
+        let bits = self.frame.module.*.bits();
         let word = LlvmTypeKind.integer(bits);
         let wide = LlvmTypeKind.integer(64u32);
         let s = args[0usize].*;
         return error LlvmBackendErr.VerificationFailed while kind_of(s).width(bits) != 2u32 * bits;
-        let len = self.take(s, bits, word)!;
-        let length = self.cast(len, wide, false, false)!;
+        let len = self.ir.take(s, bits, word)!;
+        let length = self.ir.cast(len, wide, false, false)!;
         return length while op == .str_byte_length;
-        let ptr = self.take(s, 0u32, .pointer)!;
+        let ptr = self.ir.take(s, 0u32, .pointer)!;
         let lo = args[1usize].*;
         let hi = if op == .str_byte { length } else { args[2usize].* }
         return error LlvmBackendErr.VerificationFailed while kind_of(lo) != wide or kind_of(hi) != wide;
-        let core = self.core(id)!;
-        let slot = self.result_slot(self.kind(id)!);
-        self.store(slot, self.optional_image(core, null)!);
+        let core = self.frame.core(id)!;
+        let slot = self.ir.result_slot(self.frame.kind(id)!);
+        self.ir.store(slot, self.optional_image(core, null)!);
         let valid = self.fresh();
         let end = self.fresh();
-        let ok = if op == .str_byte { self.cmp(.ult, lo, length) } else { self.math(.bit_and, self.cmp(.ule, lo, hi), self.cmp(.ule, hi, length)) }
+        let ok = if op == .str_byte {
+            self.ir.cmp(.ult, lo, length)
+        } else {
+            self.ir.math(.bit_and, self.ir.cmp(.ule, lo, hi), self.ir.cmp(.ule, hi, length))
+        }
         self.branch(ok, valid, end);
         self.mark(valid);
-        let start = self.cast(lo, word, false, false)!;
-        let address = self.gep(addr_of(ptr), start);
+        let start = self.ir.cast(lo, word, false, false)!;
+        let address = self.ir.gep(addr_of(ptr), start);
         let result = if op == .str_byte {
-            self.load(.integer(8u32), addr_of(address))
+            self.ir.load(.integer(8u32), addr_of(address))
         } else {
-            let stop = self.cast(hi, word, false, false)!;
+            let stop = self.ir.cast(hi, word, false, false)!;
             self.boundary(ptr, start, len, end);
             self.boundary(ptr, stop, len, end);
-            let head = self.put(self.number(kind_of(s), 0u64), address, 0u32, false)!;
-            self.put(head, self.math(.sub, stop, start), bits, false)!
+            let head = self.ir.put(self.ir.number(kind_of(s), 0u64), address, 0u32, false)!;
+            self.ir.put(head, self.ir.math(.sub, stop, start), bits, false)!
         }
-        self.store(slot, self.optional_image(core, result)!);
+        self.ir.store(slot, self.optional_image(core, result)!);
         self.jump(end);
         self.mark(end);
-        self.load(self.kind(id)!, slot)
+        self.ir.load(self.frame.kind(id)!, slot)
     }
 }
 

@@ -15,7 +15,7 @@ use types.LlvmTypeKind;
 
 impl:errors Writer {
     fn error_tag(*self, row: TermId, payload: TermId) -> !LlvmBackendErr u32 {
-        let m = self.module.*;
+        let m = self.frame.module.*;
         for i in 2usize..m.pool.*.extra_slice(row).len_usize() {
             return i.as(u32) - 1u32 while m.child(row, i)! == payload;
         }
@@ -23,7 +23,7 @@ impl:errors Writer {
     }
 
     fn tag_width(*self, row: TermId) -> u32 {
-        let n = self.module.*.pool.*.extra_slice(row).len_usize() - 1usize;
+        let n = self.frame.module.*.pool.*.extra_slice(row).len_usize() - 1usize;
         when {
             n <= 256usize => 8u32,
             n <= 65536usize => 16u32,
@@ -32,26 +32,26 @@ impl:errors Writer {
     }
 
     fn pack_error(*self, row: TermId, tag: u32, payload: Operand) -> !LlvmBackendErr Operand {
-        let m = self.module.*;
+        let m = self.frame.module.*;
         let k = m.kind(row)!;
         let offset = m.layout(row)!.align * 8u32;
-        self.put(self.number(k, tag.as(u64)), payload, offset, false)
+        self.ir.put(self.ir.number(k, tag.as(u64)), payload, offset, false)
     }
 
     fn unpack_error(*self, source: Operand, row: TermId, payload: TermId) -> !LlvmBackendErr Operand {
-        let m = self.module.*;
-        self.take(source, m.layout(row)!.align * 8u32, m.kind(payload)!)
+        let m = self.frame.module.*;
+        self.ir.take(source, m.layout(row)!.align * 8u32, m.kind(payload)!)
     }
 
     fn error_wrap(*self, id: IirInstId, e: ErrorTransfer) -> !LlvmBackendErr Operand {
         let source = self.visit(e.source)!;
-        let t = self.core(id)!;
-        let ty = self.core(e.source)!;
+        let t = self.frame.core(id)!;
+        let ty = self.frame.core(e.source)!;
         e.kind match {
             .error_new => self.pack_error(t, self.error_tag(t, ty)!, source)!,
             .error_check => {
-                let tag = self.take(source, 0u32, .integer(self.tag_width(ty)))!;
-                self.cmp(.ne, tag, self.number(kind_of(tag), 0u64))
+                let tag = self.ir.take(source, 0u32, .integer(self.tag_width(ty)))!;
+                self.ir.cmp(.ne, tag, self.ir.number(kind_of(tag), 0u64))
             },
             .error_payload => self.unpack_error(source, ty, t)!,
             .error_coerce => {
@@ -65,10 +65,10 @@ impl:errors Writer {
     }
 
     fn retag(*self, source: Operand, row: TermId, to: TermId, success: bool) -> !LlvmBackendErr Operand {
-        let m = self.module.*;
+        let m = self.frame.module.*;
         let k = m.kind(to)!;
-        let choice = self.take(source, 0u32, .integer(self.tag_width(row)))!;
-        var result = self.number(k, 0u64);
+        let choice = self.ir.take(source, 0u32, .integer(self.tag_width(row)))!;
+        var result = self.ir.number(k, 0u64);
         if success {
             let ok = m.child(row, 0usize)!;
             let v = self.unpack_error(source, row, ok)!;
@@ -77,43 +77,43 @@ impl:errors Writer {
         for i in 2usize..m.pool.*.extra_slice(row).len_usize() {
             let payload = m.child(row, i)!;
             let rebuilt = self.pack_error(to, self.error_tag(to, payload)!, self.unpack_error(source, row, payload)!)!;
-            let yes = self.cmp(.eq, choice, self.number(kind_of(choice), (i - 1usize).as(u64)));
-            result = self.choose(yes, rebuilt, result);
+            let yes = self.ir.cmp(.eq, choice, self.ir.number(kind_of(choice), (i - 1usize).as(u64)));
+            result = self.ir.choose(yes, rebuilt, result);
         }
         result
     }
 
     fn bind_error(*self, id: u32, source: Operand) -> !LlvmBackendErr void {
-        let u = self.unit.*;
+        let u = self.frame.unit.*;
         let pat = PatId.new(id).ok_or(LlvmBackendErr.VerificationFailed)!;
         let op = u.pattern_op(pat).ok_or(LlvmBackendErr.VerificationFailed)!;
         return while op == RawPatOp.WILD;
         return error LlvmBackendErr.UnsupportedIirOp while op != RawPatOp.BINDING;
         let data = u.pattern_data(pat).ok_or(LlvmBackendErr.VerificationFailed)!;
-        self.store_slot(self.slot(data'bitvec[0..32].as(usize))!, source);
+        self.ir.store_slot(self.frame.slot(data'bitvec[0..32].as(usize))!, source);
     }
 
     fn error_elim(*self, id: IirInstId, e: Catch) -> !LlvmBackendErr Operand {
-        let u = self.unit.*;
+        let u = self.frame.unit.*;
         let source = self.visit(e.source)!;
-        let row = self.core(e.source)!;
-        let k = self.kind(id)!;
-        let slot = self.alloc_slot(k);
-        let tag = self.take(source, 0u32, .integer(self.tag_width(row)))!;
+        let row = self.frame.core(e.source)!;
+        let k = self.frame.kind(id)!;
+        let slot = self.ir.alloc_slot(k);
+        let tag = self.ir.take(source, 0u32, .integer(self.tag_width(row)))!;
         let end = self.fresh();
         let ok = self.fresh();
         let failed = self.fresh();
-        let check = self.cmp(.eq, tag, self.number(kind_of(tag), 0u64));
+        let check = self.ir.cmp(.eq, tag, self.ir.number(kind_of(tag), 0u64));
         self.branch(check, ok, failed);
         self.mark(ok);
-        let success = self.unpack_error(source, row, self.core(e.success)!)!;
+        let success = self.unpack_error(source, row, self.frame.core(e.success)!)!;
         if slot.ty != .unit_type {
-            self.store_slot(slot, success);
+            self.ir.store_slot(slot, success);
         }
         self.jump(end);
         self.mark(failed);
         if e.propagates {
-            let target = self.error_return.*.ok_or(LlvmBackendErr.VerificationFailed)!;
+            let target = self.frame.error_return.*.ok_or(LlvmBackendErr.VerificationFailed)!;
             let out = if target == row { source } else { self.retag(source, row, target, false)! }
             self.finish(out);
         } else {
@@ -124,12 +124,12 @@ impl:errors Writer {
             if before != u32.MAX {
                 self.bind_error(before, source)!;
                 let prefix = self.visit(u.input(e.handlers, 0usize).ok_or(LlvmBackendErr.VerificationFailed)!)!;
-                if self.terminated.* {
+                if self.ir.terminated.* {
                     self.mark(end);
-                    return self.load_slot(slot);
+                    return self.ir.load_slot(slot);
                 }
                 if slot.ty != .unit_type and kind_of(prefix) == k {
-                    self.store_slot(slot, prefix);
+                    self.ir.store_slot(slot, prefix);
                 }
             }
             let suffix = self.fresh();
@@ -142,7 +142,7 @@ impl:errors Writer {
                 let arm = self.fresh();
                 let next = self.fresh();
                 let index = self.error_tag(row, payload)!;
-                let matched = self.cmp(.eq, tag, self.number(kind_of(tag), index.as(u64)));
+                let matched = self.ir.cmp(.eq, tag, self.ir.number(kind_of(tag), index.as(u64)));
                 self.branch(matched, arm, next);
                 self.mark(arm);
                 let inner = self.unpack_error(source, row, payload)!;
@@ -167,7 +167,7 @@ impl:errors Writer {
                 } else if len != 0u32 and u.extra_slice()[cursor - len.as(usize) + 2usize].* == 1u32 {
                     self.trap();
                 } else {
-                    let target = self.error_return.*.ok_or(LlvmBackendErr.VerificationFailed)!;
+                    let target = self.frame.error_return.*.ok_or(LlvmBackendErr.VerificationFailed)!;
                     let out = self.pack_error(target, self.error_tag(target, payload)!, inner)!;
                     self.finish(out);
                 }
@@ -181,13 +181,13 @@ impl:errors Writer {
                 let last = u.input(e.handlers, e.handlers.len() - 1usize).ok_or(LlvmBackendErr.VerificationFailed)!;
                 let v = self.visit(last)!;
                 if slot.ty != .unit_type {
-                    self.store_slot(slot, v);
+                    self.ir.store_slot(slot, v);
                 }
                 self.jump(end);
             } else {
                 -- Handle remaining row labels even if no named arm was emitted.
-                let m = self.module.*;
-                if self.error_return.* is target? do {
+                let m = self.frame.module.*;
+                if self.frame.error_return.* is target? do {
                     for j in 2usize..m.pool.*.extra_slice(row).len_usize() {
                         let payload = m.child(row, j)!;
                         let tag_index = self.error_tag(target, payload)! {
@@ -195,7 +195,7 @@ impl:errors Writer {
                         }
                         let send = self.fresh();
                         let next = self.fresh();
-                        self.branch(self.cmp(.eq, tag, self.number(kind_of(tag), (j - 1usize).as(u64))), send, next);
+                        self.branch(self.ir.cmp(.eq, tag, self.ir.number(kind_of(tag), (j - 1usize).as(u64))), send, next);
                         self.mark(send);
                         self.finish(self.pack_error(target, tag_index, self.unpack_error(source, row, payload)!)!);
                         self.mark(next);
@@ -207,7 +207,7 @@ impl:errors Writer {
             }
         }
         self.mark(end);
-        self.load_slot(slot)
+        self.ir.load_slot(slot)
     }
 }
 

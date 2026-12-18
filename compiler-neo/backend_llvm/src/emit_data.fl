@@ -13,66 +13,8 @@ use std.prelude.*;
 use types.LlvmTypeKind;
 
 impl:data Writer {
-    fn reinterpret(*self, v: Operand, k: LlvmTypeKind) -> !LlvmBackendErr Operand {
-        return v while kind_of(v) == k;
-        return null while k == .unit_type;
-        if kind_of(v).floating() or k.floating() {
-            let bits = self.module.*.bits();
-            return error LlvmBackendErr.UnsupportedIirOp while kind_of(v).width(bits) != k.width(bits);
-            return self.convert(.bitcast, v, k);
-        }
-        self.cast(v, k, false, false)
-    }
-
-    fn raw(*self, v: Operand) -> !LlvmBackendErr Operand {
-        return v while kind_of(v) == .unit_type;
-        let k = LlvmTypeKind.integer(kind_of(v).width(self.module.*.bits()));
-        self.reinterpret(v, k)
-    }
-
-    fn take(*self, v: Operand, offset: u32, k: LlvmTypeKind) -> !LlvmBackendErr Operand {
-        return null while k == .unit_type;
-        let bits = self.module.*.bits();
-        let width = kind_of(v).width(bits);
-        let n = k.width(bits);
-        return error LlvmBackendErr.VerificationFailed while offset > width or n > width - offset;
-        var a = self.raw(v)!;
-        if offset != 0u32 {
-            a = self.math(.lshr, a, self.number(kind_of(a), (offset).as(u64)));
-        }
-        let sub = self.cast(a, .integer(n), false, false)!;
-        self.reinterpret(sub, k)
-    }
-
-    fn put(*self, base: Operand, v: Operand, offset: u32, overwrite: bool) -> !LlvmBackendErr Operand {
-        return base while kind_of(v) == .unit_type;
-        let bits = self.module.*.bits();
-        let width = kind_of(base).width(bits);
-        let n = kind_of(v).width(bits);
-        return error LlvmBackendErr.VerificationFailed while offset > width or n > width - offset;
-        let k = LlvmTypeKind.integer(width);
-        var source = self.cast(self.raw(v)!, k, false, false)!;
-        if offset != 0u32 {
-            source = self.math(.shl, source, self.number(k, (offset).as(u64)));
-        }
-        var preserved = self.raw(base)!;
-        if overwrite and n < width {
-            var mask = self.math(.lshr, self.signed_number(k, -1i64), self.number(k, (width - n).as(u64)));
-            if offset != 0u32 {
-                mask = self.math(.shl, mask, self.number(k, (offset).as(u64)));
-            }
-            let clear = self.math(.bit_xor, mask, self.signed_number(k, -1i64));
-            preserved = self.math(.bit_and, preserved, clear);
-        }
-        if n == width {
-            return self.reinterpret(source, kind_of(base));
-        }
-        let result = self.math(.bit_or, preserved, source);
-        self.reinterpret(result, kind_of(base))
-    }
-
     fn field_offset(*self, core: TermId, index: usize) -> !LlvmBackendErr u32 {
-        let m = self.module.*;
+        let m = self.frame.module.*;
         let layout = m.layout(core)!;
         var scale = 8u64;
         if m.nominal(core) is d? do {
@@ -95,40 +37,40 @@ impl:data Writer {
         (raw * scale).as(u32)
     }
 
-    fn member(*self, core: TermId, index: usize) -> !LlvmBackendErr TermId = self.module.*.member(core, index);
+    fn member(*self, core: TermId, index: usize) -> !LlvmBackendErr TermId = self.frame.module.*.member(core, index);
 
     fn aggregate(*self, id: IirInstId, fields: InstList, .mapping: luna_base.ExtraSlice = luna_base.ExtraSlice.EMPTY) -> !LlvmBackendErr Operand {
-        let core = self.core(id)!;
-        let k = self.kind(id)!;
-        var result = self.number(k, 0u64);
+        let core = self.frame.core(id)!;
+        let k = self.frame.kind(id)!;
+        var result = self.ir.number(k, 0u64);
         for i in 0usize..fields.len() {
-            let child = self.unit.*.input(fields, i).ok_or(LlvmBackendErr.VerificationFailed)!;
+            let child = self.frame.unit.*.input(fields, i).ok_or(LlvmBackendErr.VerificationFailed)!;
             let val = self.visit(child)!;
             var index = i;
             if mapping.len != 0u32 {
                 return error LlvmBackendErr.VerificationFailed while mapping.len_usize() != fields.len();
-                index = self.unit.*.extra_slice().get(mapping.start_usize() + i).ok_or(LlvmBackendErr.VerificationFailed)!.as(usize);
+                index = self.frame.unit.*.extra_slice().get(mapping.start_usize() + i).ok_or(LlvmBackendErr.VerificationFailed)!.as(usize);
             }
             let offset = self.field_offset(core, index)!;
-            result = self.put(result, val, offset, false)!;
+            result = self.ir.put(result, val, offset, false)!;
         }
         result
     }
 
     fn variant(*self, id: IirInstId, c: Construct) -> !LlvmBackendErr Operand {
-        let t = self.core(id)!;
-        let k = self.kind(id)!;
-        let code = self.unit.*.extra_slice().get(c.shape.start_usize() + 1usize).ok_or(LlvmBackendErr.VerificationFailed)!;
-        let layout = self.module.*.layout(t)!;
-        var result = self.number(k, code.as(u64));
+        let t = self.frame.core(id)!;
+        let k = self.frame.kind(id)!;
+        let code = self.frame.unit.*.extra_slice().get(c.shape.start_usize() + 1usize).ok_or(LlvmBackendErr.VerificationFailed)!;
+        let layout = self.frame.module.*.layout(t)!;
+        var result = self.ir.number(k, code.as(u64));
         var offset = layout.align * 8u32;
         for i in 0usize..c.fields.len() {
-            let child = self.unit.*.input(c.fields, i).ok_or(LlvmBackendErr.VerificationFailed)!;
+            let child = self.frame.unit.*.input(c.fields, i).ok_or(LlvmBackendErr.VerificationFailed)!;
             let val = self.visit(child)!;
-            let item = self.module.*.layout(self.core(child)!)!;
+            let item = self.frame.module.*.layout(self.frame.core(child)!)!;
             let a = item.align * 8u32;
             offset += (a - offset % a) % a;
-            result = self.put(result, val, offset, false)!;
+            result = self.ir.put(result, val, offset, false)!;
             offset += item.size.as(u32) * 8u32;
         }
         result
@@ -136,40 +78,40 @@ impl:data Writer {
 
     fn project(*self, id: IirInstId, p: Project, pointer: bool) -> !LlvmBackendErr Operand {
         let value = self.visit(p.base)!;
-        let core = self.core(p.base)!;
+        let core = self.frame.core(p.base)!;
         if pointer {
-            let stored = TermId.from_raw(self.module.*.pool.*.data_of(core)).ok_or(LlvmBackendErr.VerificationFailed)!;
+            let stored = TermId.from_raw(self.frame.module.*.pool.*.data_of(core)).ok_or(LlvmBackendErr.VerificationFailed)!;
             if p.variant is variant? do {
-                let m = self.module.*;
+                let m = self.frame.module.*;
                 let payload = self.member(stored, variant.as(usize))!;
                 let layout = m.layout(stored)!;
                 let offset = if m.pool.*.tag_of(payload) == RawTermTag.RECORD { self.field_offset(payload, p.index.as(usize))! } else { 0u32 }
                 return error LlvmBackendErr.UnsupportedIirOp while offset % 8u32 != 0u32;
                 let count = m.nominal(stored).ok_or(LlvmBackendErr.VerificationFailed)!.fields.len;
-                let tag = self.tag_value(self.load(m.kind(stored)!, addr_of(value)), stored, count)!;
-                let valid = self.cmp(.eq, tag, self.number(kind_of(tag), variant.as(u64)));
-                let addr = emit_fn.pointer(self.at_offset(addr_of(value), layout.align + offset / 8u32));
-                return self.choose(valid, addr, self.number(.pointer, 0u64));
+                let tag = self.tag_value(self.ir.load(m.kind(stored)!, addr_of(value)), stored, count)!;
+                let valid = self.ir.cmp(.eq, tag, self.ir.number(kind_of(tag), variant.as(u64)));
+                let addr = emit_fn.pointer(self.ir.at_offset(addr_of(value), layout.align + offset / 8u32));
+                return self.ir.choose(valid, addr, self.ir.number(.pointer, 0u64));
             }
             let offset = self.field_offset(stored, p.index.as(usize))!;
             return error LlvmBackendErr.UnsupportedIirOp while offset % 8u32 != 0u32;
-            return emit_fn.pointer(self.at_offset(addr_of(value), offset / 8u32));
+            return emit_fn.pointer(self.ir.at_offset(addr_of(value), offset / 8u32));
         }
-        self.take(value, self.field_offset(core, p.index.as(usize))!, self.kind(id)!)
+        self.ir.take(value, self.field_offset(core, p.index.as(usize))!, self.frame.kind(id)!)
     }
 
     fn place(*self, id: IirInstId, s: Store) -> !LlvmBackendErr Operand {
-        let unit = self.unit.*;
+        let unit = self.frame.unit.*;
         let local = s.target.index();
         let core = unit.locals.get(local).ok_or(LlvmBackendErr.VerificationFailed)!.core;
-        let target = self.slot(local)!;
+        let target = self.frame.slot(local)!;
         let pos = s.path.start_usize();
 
         let mode = unit.extra_slice().get(pos + 1usize).ok_or(LlvmBackendErr.VerificationFailed)!;
         return self.put_element(id, core, target.ptr, s.value) while mode == 1u32;
         let mut = self.visit(s.value)!;
         self.replace_local(local);
-        let old = self.load_slot(target);
+        let old = self.ir.load_slot(target);
         var at = pos + 2usize;
         var offset = 0u32;
         var base = core;
@@ -182,20 +124,20 @@ impl:data Writer {
                 base = self.member(base, index)!;
             }
         }
-        self.store_slot(target, self.put(old, mut, offset, true)!);
+        self.ir.store_slot(target, self.ir.put(old, mut, offset, true)!);
         null
     }
 
     fn string_image(*self, ty: LlvmTypeKind, s: SymId) -> !LlvmBackendErr Operand {
-        let m = self.module.*;
+        let m = self.frame.module.*;
         let info = m.cfg.*.info.*.ok_or(LlvmBackendErr.VerificationFailed)!;
         let owner = String<>.from_str(info.strings.*.get(s).ok_or(LlvmBackendErr.VerificationFailed)!);
         let text = owner.as_str();
         let bytes = luna_base.str_as_bytes(text);
-        let addr = self.keep(.pointer, self.f.*.global_bytes(text));
-        let len = self.number(.integer(m.bits()), bytes.len().as(u64));
-        let ptr = self.put(self.number(ty, 0u64), addr, 0u32, false)!;
-        self.put(ptr, len, m.bits(), false)
+        let addr = self.ir.keep(.pointer, self.ir.f.*.global_bytes(text));
+        let len = self.ir.number(.integer(m.bits()), bytes.len().as(u64));
+        let ptr = self.ir.put(self.ir.number(ty, 0u64), addr, 0u32, false)!;
+        self.ir.put(ptr, len, m.bits(), false)
     }
 }
 
@@ -252,43 +194,43 @@ use luna_iir.{Binary, IirInstView}
 
 impl:indexing Writer {
     fn element_address(*self, core: TermId, ptr: PtrRef, index: IirInstId) -> !LlvmBackendErr PtrRef {
-        let m = self.module.*;
+        let m = self.frame.module.*;
         let length = m.child(core, 3usize)!;
         return error LlvmBackendErr.VerificationFailed while m.pool.*.tag_of(length) != RawTermTag.VAL_INT;
         let n = m.pool.*.data_of(length);
         let item = m.child(core, 2usize)!;
         let size = m.layout(item)!.size;
-        let pos = self.cast(self.visit(index)!, .integer(64u32), false, false)!;
-        let ok = self.cmp(.ult, pos, self.number(kind_of(pos), (n).as(u64)));
+        let pos = self.ir.cast(self.visit(index)!, .integer(64u32), false, false)!;
+        let ok = self.ir.cmp(.ult, pos, self.ir.number(kind_of(pos), (n).as(u64)));
         self.emit_cond_trap(ok);
-        let offset = self.math(.mul, pos, self.number(.integer(64u32), (size).as(u64)));
-        addr_of(self.gep(ptr, offset))
+        let offset = self.ir.math(.mul, pos, self.ir.number(.integer(64u32), (size).as(u64)));
+        addr_of(self.ir.gep(ptr, offset))
     }
 
     fn element(*self, id: IirInstId, b: Binary) -> !LlvmBackendErr Operand {
-        let m = self.module.*;
-        let core = self.core(b.left)!;
+        let m = self.frame.module.*;
+        let core = self.frame.core(b.left)!;
         let source = self.visit(b.left)!;
         let desc = m.nominal(core).ok_or(LlvmBackendErr.UnsupportedIirOp)!;
         if desc.kind == .product {
-            let u = self.unit.*;
+            let u = self.frame.unit.*;
             let index = IirInstView<.unit = u> { id: b.right }
             let .lit_u64(at) = index else { return error LlvmBackendErr.VerificationFailed; }
-            return self.take(source, self.field_offset(core, at.as(usize))!, self.kind(id)!);
+            return self.ir.take(source, self.field_offset(core, at.as(usize))!, self.frame.kind(id)!);
         }
         return error LlvmBackendErr.UnsupportedIirOp while desc.kind != .array;
-        let ptr = if kind_of(source) == .unit_type { self.result_slot(.integer(8u32)) } else { self.result_slot(kind_of(source)) }
-        self.store(ptr, source);
+        let ptr = if kind_of(source) == .unit_type { self.ir.result_slot(.integer(8u32)) } else { self.ir.result_slot(kind_of(source)) }
+        self.ir.store(ptr, source);
         let place = self.element_address(core, ptr, b.right)!;
-        self.load(self.kind(id)!, place)
+        self.ir.load(self.frame.kind(id)!, place)
     }
 
     fn put_element(*self, id: IirInstId, core: TermId, ptr: PtrRef, value: IirInstId) -> !LlvmBackendErr Operand {
-        let u = self.unit.*;
+        let u = self.frame.unit.*;
         let packet = u.operands(id).ok_or(LlvmBackendErr.VerificationFailed)!;
         let index = u.input(packet.inputs, 0usize).ok_or(LlvmBackendErr.VerificationFailed)!;
         let place = self.element_address(core, ptr, index)!;
-        self.store(place, self.visit(value)!);
+        self.ir.store(place, self.visit(value)!);
         null
     }
 }

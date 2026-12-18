@@ -12,10 +12,10 @@ use types.LlvmTypeKind;
 
 impl:intrinsics Writer {
     fn intrinsic_kind(*self, c: Call) -> !LlvmBackendErr IntrinsicOperation {
-        let m = self.module.*;
+        let m = self.frame.module.*;
         let info = m.cfg.*.info.*.ok_or(LlvmBackendErr.UnsupportedIirOp)!;
         return error LlvmBackendErr.VerificationFailed while c.bindings.len != 4u32;
-        let variant = self.unit.*.extra_slice()[c.bindings.start_usize() + 1usize].*;
+        let variant = self.frame.unit.*.extra_slice()[c.bindings.start_usize() + 1usize].*;
         for i in 0usize..info.intrinsics.len() {
             let row = info.intrinsics.get(i).unwrap();
             return row.operation while row.family == c.target and row.variant == variant;
@@ -25,10 +25,10 @@ impl:intrinsics Writer {
 
     fn intrinsic(*self, id: IirInstId, c: Call) -> !LlvmBackendErr Operand {
         let op = self.intrinsic_kind(c)!;
-        let k = self.kind(id)!;
+        let k = self.frame.kind(id)!;
         var args = Vec<Operand>.new();
         for i in 0usize..c.arguments.len() {
-            args.push(self.visit(self.unit.*.input(c.arguments, i).ok_or(LlvmBackendErr.VerificationFailed)!)!);
+            args.push(self.visit(self.frame.unit.*.input(c.arguments, i).ok_or(LlvmBackendErr.VerificationFailed)!)!);
         }
         return error LlvmBackendErr.VerificationFailed while args.len() != op.arity();
         if op.family() == "Memory" {
@@ -45,29 +45,29 @@ impl:intrinsics Writer {
             return null;
         }
         let first = args.get(0usize).ok_or(LlvmBackendErr.VerificationFailed)!;
-        let m = self.module.*;
+        let m = self.frame.module.*;
         if op == .try_integer_convert {
-            let input = self.unit.*.input(c.arguments, 0usize).ok_or(LlvmBackendErr.VerificationFailed)!;
-            let source = self.core(input)!;
-            let core = self.core(id)!;
+            let input = self.frame.unit.*.input(c.arguments, 0usize).ok_or(LlvmBackendErr.VerificationFailed)!;
+            let source = self.frame.core(input)!;
+            let core = self.frame.core(id)!;
             return error LlvmBackendErr.VerificationFailed while m.pool.*.tag_of(core) != RawTermTag.OPTIONAL;
             let target = TermId.from_raw(m.pool.*.data_of(core)).ok_or(LlvmBackendErr.VerificationFailed)!;
-            let narrowed = self.cast(first, m.kind(target)!, m.signed(source), m.signed(target))!;
-            let back = self.cast(narrowed, kind_of(first), m.signed(target), m.signed(source))!;
-            var valid = self.cmp(.eq, first, back);
+            let narrowed = self.ir.cast(first, m.kind(target)!, m.signed(source), m.signed(target))!;
+            let back = self.ir.cast(narrowed, kind_of(first), m.signed(target), m.signed(source))!;
+            var valid = self.ir.cmp(.eq, first, back);
 
             -- A round trip alone accepts the high half across sign changes.
             if m.signed(source) != m.signed(target) {
                 let signed = if m.signed(source) { first } else { narrowed }
-                valid = self.math(.bit_and, valid, self.cmp(.sge, signed, self.number(kind_of(signed), 0u64)));
+                valid = self.ir.math(.bit_and, valid, self.ir.cmp(.sge, signed, self.ir.number(kind_of(signed), 0u64)));
             }
             if target == TermId.TY_CHAR {
-                let below = self.cmp(.ult, narrowed, self.number(kind_of(narrowed), 0xd800u64));
-                let above = self.cmp(.ugt, narrowed, self.number(kind_of(narrowed), 0xdfffu64));
-                let bounded = self.cmp(.ule, narrowed, self.number(kind_of(narrowed), 0x10ffffu64));
-                valid = self.math(.bit_and, valid, self.math(.bit_and, bounded, self.math(.bit_or, below, above)));
+                let below = self.ir.cmp(.ult, narrowed, self.ir.number(kind_of(narrowed), 0xd800u64));
+                let above = self.ir.cmp(.ugt, narrowed, self.ir.number(kind_of(narrowed), 0xdfffu64));
+                let bounded = self.ir.cmp(.ule, narrowed, self.ir.number(kind_of(narrowed), 0x10ffffu64));
+                valid = self.ir.math(.bit_and, valid, self.ir.math(.bit_and, bounded, self.ir.math(.bit_or, below, above)));
             }
-            return self.choose(valid, self.optional_image(core, narrowed)!, self.optional_image(core, null)!);
+            return self.ir.choose(valid, self.optional_image(core, narrowed)!, self.optional_image(core, null)!);
         }
         if op == .wrapping_add or op == .wrapping_sub or op == .wrapping_mul {
             let other = args.get(1usize).unwrap();
@@ -77,32 +77,32 @@ impl:intrinsics Writer {
                 .wrapping_sub => .sub,
                 _ => .mul,
             }
-            return self.math(which, first, other);
+            return self.ir.math(which, first, other);
         }
         if op == .wrapping_shl or op == .wrapping_shr {
             let other = args.get(1usize).unwrap();
             return error LlvmBackendErr.VerificationFailed while not (k matches .integer(_))
                 or kind_of(first) != k
                 or not (kind_of(other) matches .integer(_));
-            let input = self.unit.*.input(c.arguments, 0usize).ok_or(LlvmBackendErr.VerificationFailed)!;
-            let signed = m.signed(self.core(input)!);
+            let input = self.frame.unit.*.input(c.arguments, 0usize).ok_or(LlvmBackendErr.VerificationFailed)!;
+            let signed = m.signed(self.frame.core(input)!);
             let width = k.width(m.bits());
-            let count = self.cast(other, .integer(64u32), false, false)!;
-            let adjusted = self.math(.urem, count, self.number(kind_of(count), width.as(u64)));
+            let count = self.ir.cast(other, .integer(64u32), false, false)!;
+            let adjusted = self.ir.math(.urem, count, self.ir.number(kind_of(count), width.as(u64)));
             let which: llvm_kit.Arithmetic = when {
                 op == .wrapping_shl => .shl,
                 signed => .ashr,
                 else => .lshr,
             }
-            return self.math(which, first, self.cast(adjusted, k, false, false)!);
+            return self.ir.math(which, first, self.ir.cast(adjusted, k, false, false)!);
         }
         let shift = op == .bit_left or op == .bit_right or op == .bit_signed_right;
         if op == .bit_and or op == .bit_or or op == .bit_xor or shift {
             let other = args.get(1usize).unwrap();
-            if shift and self.unit.*.extra_slice()[c.bindings.start_usize() + 3usize].* == 0u32 {
+            if shift and self.frame.unit.*.extra_slice()[c.bindings.start_usize() + 3usize].* == 0u32 {
                 let _ = self.selection(other, null, 1u32, kind_of(first).width(m.bits()))!;
             }
-            let right = self.cast(other, kind_of(first), false, false)!;
+            let right = self.ir.cast(other, kind_of(first), false, false)!;
             let which: llvm_kit.Arithmetic = op match {
                 .bit_and => .bit_and,
                 .bit_or => .bit_or,
@@ -111,10 +111,10 @@ impl:intrinsics Writer {
                 .bit_right => .lshr,
                 _ => .ashr,
             }
-            return self.math(which, first, right);
+            return self.ir.math(which, first, right);
         }
-        let input = self.unit.*.input(c.arguments, 0usize).ok_or(LlvmBackendErr.VerificationFailed)!;
-        let signed = m.signed(self.core(input)!);
+        let input = self.frame.unit.*.input(c.arguments, 0usize).ok_or(LlvmBackendErr.VerificationFailed)!;
+        let signed = m.signed(self.frame.core(input)!);
         let overflow = op matches .scalar_add_overflow or .scalar_sub_overflow or .scalar_mul_overflow;
         let which: llvm_kit.Intrinsic = op match {
             .scalar_isnan or .scalar_isinf or .scalar_isfinite or .scalar_isnormal or .scalar_issubnormal or .scalar_signbit => {
@@ -193,21 +193,21 @@ impl:intrinsics Writer {
             .float_pow => .pow,
             _ => return error LlvmBackendErr.UnsupportedIirOp,
         }
-        let target = m.ir.*.intrinsic(which, self.ty(kind_of(first)))! {
+        let target = m.ir.*.intrinsic(which, self.ir.ty(kind_of(first)))! {
             _ => return error LlvmBackendErr.UnsupportedIirOp,
         }
         var inputs = self.operands(args.as_slice());
         if op == .leading_zeros or op == .trailing_zeros or op == .scalar_abs {
-            inputs.push(self.f.*.boolean(false));
+            inputs.push(self.ir.f.*.boolean(false));
         }
-        let result = self.builder.call(target, inputs.as_slice())! {
+        let result = self.ir.builder.call(target, inputs.as_slice())! {
             _ => return error LlvmBackendErr.VerificationFailed,
         }
         if overflow {
             return error LlvmBackendErr.VerificationFailed while k != .integer(1u32);
-            return self.keep(k, self.builder.extract(result, 1u32).unwrap());
+            return self.ir.keep(k, self.ir.builder.extract(result, 1u32).unwrap());
         }
-        self.cast(self.keep(kind_of(first), result), k, false, false)
+        self.ir.cast(self.ir.keep(kind_of(first), result), k, false, false)
     }
 }
 

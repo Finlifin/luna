@@ -13,30 +13,30 @@ use types.LlvmTypeKind;
 
 impl:constants Writer {
     fn limbs(*self, t: TermId, k: LlvmTypeKind) -> !LlvmBackendErr Operand {
-        let p = self.module.*.pool.*;
+        let p = self.frame.module.*.pool.*;
         let head = p.extra_word(t, 0usize).ok_or(LlvmBackendErr.VerificationFailed)!;
         let n = p.extra_slice(t).len_usize() - 1usize;
-        let width = k.width(self.module.*.bits());
+        let width = k.width(self.frame.module.*.bits());
         let integer = p.tag_of(t) == RawTermTag.VAL_INT_BIG;
         return error LlvmBackendErr.VerificationFailed while integer and n != head'bitvec[0..31].as(usize);
         return error LlvmBackendErr.VerificationFailed while not integer and head != width;
-        var result = self.number(k, 0u64);
+        var result = self.ir.number(k, 0u64);
         for i in 0usize..n {
             let offset = i.as(u32) * 32u32;
             let word = p.extra_word(t, i + 1usize).ok_or(LlvmBackendErr.VerificationFailed)!;
             continue while word == 0u32;
             return error LlvmBackendErr.VerificationFailed while offset >= width;
-            let lane = self.number(.integer((width - offset).min(32u32)), word.as(u64));
-            result = self.put(result, lane, offset, false)!;
+            let lane = self.ir.number(.integer((width - offset).min(32u32)), word.as(u64));
+            result = self.ir.put(result, lane, offset, false)!;
         }
         if integer and head >= 0x8000_0000u32 {
-            result = self.math(.sub, self.number(k, 0u64), result);
+            result = self.ir.math(.sub, self.ir.number(k, 0u64), result);
         }
         result
     }
 
     fn frozen(*self, t: TermId, core: TermId, depth: u32) -> !LlvmBackendErr Operand {
-        let m = self.module.*;
+        let m = self.frame.module.*;
         let p = m.pool.*;
         return error LlvmBackendErr.VerificationFailed while not p.contains(t) or depth > 512u32;
         let k = m.kind(core)!;
@@ -45,14 +45,14 @@ impl:constants Writer {
         tag.raw match {
             42u8 => self.global_ptr(luna_base.GlobalRuntimeId.new(data).ok_or(LlvmBackendErr.VerificationFailed)!)!,
             45u8 => null,
-            46u8 or 47u8 => self.number(k, data.as(u64)),
-            48u8..=50u8 => self.number(k, data.as(u64)),
+            46u8 or 47u8 => self.ir.number(k, data.as(u64)),
+            48u8..=50u8 => self.ir.number(k, data.as(u64)),
             51u8 => {
                 let lo = p.extra_word(t, 0usize).ok_or(LlvmBackendErr.VerificationFailed)!;
                 let hi = p.extra_word(t, 1usize).ok_or(LlvmBackendErr.VerificationFailed)!;
-                self.number(k, (hi'bitvec ++ lo'bitvec).as(u64))
+                self.ir.number(k, (hi'bitvec ++ lo'bitvec).as(u64))
             },
-            52u8 => self.signed_number(k, data'bitvec.as(i32).as(i64)),
+            52u8 => self.ir.signed_number(k, data'bitvec.as(i32).as(i64)),
             53u8 or 55u8 => self.limbs(t, k)!,
             56u8 or 57u8 => self.string_image(k, SymId.new(data).ok_or(LlvmBackendErr.VerificationFailed)!)!,
             59u8 or 60u8 => {
@@ -63,14 +63,14 @@ impl:constants Writer {
                 let mut = if has_tag { self.member(core, variant.as(usize))! } else { core }
                 let direct = has_tag and p.tag_of(mut) != RawTermTag.RECORD;
                 let base = if has_tag { m.layout(core)!.align * 8u32 } else { 0u32 }
-                var result = self.number(k, if has_tag { variant.as(u64) } else { 0u64 });
+                var result = self.ir.number(k, if has_tag { variant.as(u64) } else { 0u64 });
                 for i in 0usize..count.as(usize) {
                     let loc = if named { 2usize * i + 2usize } else { i + 3usize }
                     let child = m.child(t, loc)!;
                     let ty = if direct { mut } else { self.member(mut, i)! }
                     let val = self.frozen(child, ty, depth + 1u32)!;
                     let offset = if direct { 0u32 } else { self.field_offset(mut, i)! }
-                    result = self.put(result, val, base + offset, false)!;
+                    result = self.ir.put(result, val, base + offset, false)!;
                 }
                 result
             },

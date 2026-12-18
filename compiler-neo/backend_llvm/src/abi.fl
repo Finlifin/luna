@@ -51,7 +51,7 @@ test aggregate_abi_and_register_boundaries {
 
 use backend.LlvmBackendErr;
 use emit.Program;
-use emit_fn.Writer;
+use ir_helpers.IrEmit;
 use luna_iir.CallConv;
 use luna_pool.{RawTermTag, TermId}
 
@@ -242,10 +242,10 @@ impl:classify Program {
     }
 }
 
-impl:abi_values Writer {
+impl:abi_values IrEmit {
     fn transfer(*self, v: Operand, k: LlvmTypeKind) -> Operand {
         return v while kind_of(v) == k or kind_of(v) == .unit_type;
-        let bits = self.module.*.bits();
+        let bits = self.bits.*;
         let a = kind_of(v).width(bits);
         let b = k.width(bits);
         if (kind_of(v) matches .registers { bytes: _, mask: _, lane: _ }) or (k matches .registers { bytes: _, mask: _, lane: _ }) {

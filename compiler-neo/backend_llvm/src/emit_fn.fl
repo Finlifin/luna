@@ -35,38 +35,67 @@ derive Clone, Copy for LoopTarget;
 
 fn pointer(p: PtrRef) -> Operand = p.value();
 
-struct Writer {
+struct FnCtx {
     unit: *IirUnit<>,
     module: *Program,
-    f: llvm_kit.Function,
-    builder: llvm_kit.Builder,
-    rt: runtime_abi.RuntimeTypes,
-    ir: ir_helpers.IrEmit = ir_helpers.IrEmit.new(),
-
-    impl use @ir_helpers.ir;
-
-    flow: cf_builder.BlockTable = cf_builder.BlockTable.new(),
-
-    impl use @cf_builder.branches;
-
     locals: Vec<SlotRef> = Vec<SlotRef>.new(),
-    handlers: Vec<HandlerScope> = Vec<HandlerScope>.new(),
-    loops: Vec<LoopTarget> = Vec<LoopTarget>.new(),
-    ctx: ?PtrRef = null,
-    cont: ?PtrRef = null,
-
-    impl use @emit_debug.source_debug;
-
     source_range: ?luna_iir.DebugRange = null,
     position: luna_iir.DebugPosition = luna_iir.DebugPosition {},
-    terminated: bool = false,
     depth: u32 = 0u32,
     returns: LlvmTypeKind = .unit_type,
     result_wire: LlvmTypeKind = .unit_type,
     result_address: ?PtrRef = null,
-
     error_return: ?TermId = null,
+}
 
+impl FnCtx {
+    fn slot(*self, local: usize) -> !LlvmBackendErr SlotRef {
+        self.locals.get(local).ok_or(LlvmBackendErr.VerificationFailed)
+    }
+
+    fn core(*self, id: IirInstId) -> !LlvmBackendErr TermId {
+        self.unit.*.ty_of(id).ok_or(LlvmBackendErr.VerificationFailed)!.term()
+    }
+
+    fn kind(*self, id: IirInstId) -> !LlvmBackendErr LlvmTypeKind {
+        self.module.*.kind(self.core(id)!)
+    }
+}
+
+struct RtAbi {
+    types: runtime_abi.RuntimeTypes,
+    handlers: Vec<HandlerScope> = Vec<HandlerScope>.new(),
+    active: ?PtrRef = null,
+    continuation: ?PtrRef = null,
+}
+
+impl RtAbi {
+    fn new(ctx: *llvm_kit.Context) -> &ctx Self {
+        Self { types: runtime_abi.RuntimeTypes.new(ctx).unwrap() }
+    }
+
+    fn context(*self, ir: *ir_helpers.IrEmit, id: PtrRef) -> &ir runtime_abi.ExecCtx {
+        self.types.*.exec_ctx(ir.builder, ir.get(id)).unwrap()
+    }
+
+    fn evidence(*self, ir: *ir_helpers.IrEmit, id: PtrRef) -> &ir runtime_abi.EvidenceBinding {
+        self.types.*.evidence(ir.builder, ir.get(id)).unwrap()
+    }
+
+    fn cleanup(*self, ir: *ir_helpers.IrEmit, id: PtrRef) -> &ir runtime_abi.CleanupNode {
+        self.types.*.cleanup_node(ir.builder, ir.get(id)).unwrap()
+    }
+}
+
+struct Writer {
+    frame: FnCtx,
+    ir: ir_helpers.IrEmit,
+    rt: RtAbi,
+    drops: emit_drop.DropTracker,
+    loops: Vec<LoopTarget> = Vec<LoopTarget>.new(),
+
+    impl use @cf_builder.branches;
+    impl use @emit_debug.source_debug;
     impl use @emit_errors.errors;
     impl use @emit_effects.effects;
     impl use @emit_const.constants;
@@ -76,11 +105,6 @@ struct Writer {
     impl use @emit_tag.tagged;
     impl use @emit_ops.ops;
     impl use @emit_control.control;
-    impl use @abi.abi_values;
-
-    cleanup_frames: Vec<emit_drop.CleanupFrame> = Vec<emit_drop.CleanupFrame>.new(),
-    drop_cells: Vec<emit_drop.DropCell> = Vec<emit_drop.DropCell>.new(),
-
     impl use @emit_drop.drops;
     impl use @emit_calls.calls;
     impl use @emit_intrinsics.intrinsics;
@@ -97,58 +121,25 @@ struct Writer {
 
 impl Writer {
     fn new(unit: *IirUnit<>, module: *Program, f: llvm_kit.Function) -> &(unit, module, f) Self {
-        let rt = runtime_abi.RuntimeTypes.new(module.ctx.*).unwrap();
-        var w = Self { unit: unit, module: module, f: f, builder: f.entry().builder(), rt: rt }
-        w
-    }
-
-    fn ty(*self, k: LlvmTypeKind) -> &self llvm_kit.Type = k.lower(self.module.*.ctx.*);
-    fn param(*self, k: LlvmTypeKind, i: u32) -> Operand = self.keep(k, self.f.*.parameter(i).unwrap());
-    fn function_ptr(*self, f: llvm_kit.Function) -> Operand = self.keep(.pointer, self.f.*.function_address(f).unwrap());
-
-    fn gep(*self, base: PtrRef, index: Operand) -> Operand {
-        self.keep(.pointer, self.builder.gep(self.storage(base, .integer(8u32)), self.resolve_value(index)).unwrap().address())
-    }
-
-    fn convert(*self, op: llvm_kit.Cast, v: Operand, k: LlvmTypeKind) -> Operand {
-        self.keep(k, self.builder.cast(op, self.resolve_value(v), self.ty(k)).unwrap())
-    }
-
-    fn math(*self, op: llvm_kit.Arithmetic, a: Operand, b: Operand) -> Operand {
-        self.keep(kind_of(a), self.builder.arithmetic(op, self.resolve_value(a), self.resolve_value(b)).unwrap())
-    }
-
-    fn cmp(*self, op: llvm_kit.IntPredicate, a: Operand, b: Operand) -> Operand {
-        self.keep(.integer(1u32), self.builder.compare(op, self.resolve_value(a), self.resolve_value(b)).unwrap())
-    }
-
-    fn choose(*self, condition: Operand, a: Operand, b: Operand) -> Operand {
-        self.keep(kind_of(a), self.builder.select(self.resolve_value(condition), self.resolve_value(a), self.resolve_value(b)).unwrap())
-    }
-
-    fn slot(*self, local: usize) -> !LlvmBackendErr SlotRef {
-        self.locals.get(local).ok_or(LlvmBackendErr.VerificationFailed)
-    }
-
-    fn core(*self, id: IirInstId) -> !LlvmBackendErr TermId {
-        self.unit.*.ty_of(id).ok_or(LlvmBackendErr.VerificationFailed)!.term()
-    }
-
-    fn kind(*self, id: IirInstId) -> !LlvmBackendErr LlvmTypeKind {
-        self.module.*.kind(self.core(id)!)
+        Self {
+            frame: FnCtx { unit: unit, module: module },
+            ir: ir_helpers.IrEmit.new(f, module.ctx.*, module.bits()),
+            rt: RtAbi.new(module.ctx.*),
+            drops: emit_drop.DropTracker { unit: unit },
+        }
     }
 
     fn allocate_locals(*self, .debug: ?*llvm_kit.DebugInfo = null) -> !LlvmBackendErr void {
-        let unit = self.unit.*;
-        let module = self.module.*;
+        let unit = self.frame.unit.*;
+        let module = self.frame.module.*;
         for i in 0usize..unit.locals.len() {
             let t = unit.locals.get(i).unwrap().core;
             let k = module.kind(t)!;
-            let slot = self.alloc_slot(k);
-            self.locals.push(slot);
+            let slot = self.ir.alloc_slot(k);
+            self.frame.locals.push(slot);
             if debug is session? do {
                 if k != .unit_type {
-                    self.debug_local(session, i, t, self.storage(slot.ptr, k))!;
+                    self.debug_local(session, i, t, self.ir.storage(slot.ptr, k))!;
                 }
             }
         }
@@ -208,17 +199,17 @@ fn function(unit: *IirUnit<>, module: *Program, .debug: ?*llvm_kit.DebugInfo = n
     }
     let f = module.declare(name.as_str(), wire, params.as_slice(), cc, .variadic = link.is_variadic)!;
     var w = Writer.new(unit, module, f);
-    w.returns = ret;
-    w.result_wire = wire;
+    w.frame.returns = ret;
+    w.frame.result_wire = wire;
     if errors != TermId.VAL_EMPTY_ERROR_ROW {
-        w.error_return = result_type;
+        w.frame.error_return = result_type;
     }
     if indirect {
-        w.result_address = addr_of(w.param(.pointer, 0u32));
+        w.frame.result_address = addr_of(w.ir.param(.pointer, 0u32));
         abi.parameter(module.ctx.*, result_plan, target, 0u32, f, null)!;
     }
     if needs_ctx {
-        w.ctx = addr_of(w.param(.pointer, params.len().as(u32) - 1u32));
+        w.rt.active = addr_of(w.ir.param(.pointer, params.len().as(u32) - 1u32));
     }
     var at = indirect.select(1u32, 0u32);
     for i in 0usize..unit.params.len() {
@@ -288,13 +279,13 @@ fn function(unit: *IirUnit<>, module: *Program, .debug: ?*llvm_kit.DebugInfo = n
         let plan = plans.get(i).unwrap();
         let index = i.as(u32) + indirect.select(1u32, 0u32);
         abi.parameter(module.ctx.*, plan, target, index, f, null)!;
-        let arg = w.param(plan.wire_ty, index);
+        let arg = w.ir.param(plan.wire_ty, index);
         let ty = types.get(i).unwrap();
-        let value = if plan.class == .indirect_byval { w.load(ty, addr_of(arg)) } else { w.transfer(arg, ty) }
-        w.store_slot(w.slot(slots.get(i).unwrap())!, value);
+        let value = if plan.class == .indirect_byval { w.ir.load(ty, addr_of(arg)) } else { w.ir.transfer(arg, ty) }
+        w.ir.store_slot(w.frame.slot(slots.get(i).unwrap())!, value);
     }
     let result = w.visit(root)!;
-    if not w.terminated {
+    if not w.ir.terminated {
         w.consume_local(root);
         w.finish(result);
     }
@@ -307,13 +298,13 @@ fn function(unit: *IirUnit<>, module: *Program, .debug: ?*llvm_kit.DebugInfo = n
         main_writer
             .invoke_abi(null, name.as_str(), link.call_conv, null, result_type, Slice<Operand>.empty(), Slice<backend.CAbiParamPlan>.empty(), null)!;
     let code = when {
-        ret == .unit_type => main_writer.number(status_ty, 0u64),
+        ret == .unit_type => main_writer.ir.number(status_ty, 0u64),
         errors != TermId.VAL_EMPTY_ERROR_ROW => {
-            let tag = main_writer.take(status, 0u32, .integer(main_writer.tag_width(result_type)))!;
-            let failed = main_writer.cmp(.ne, tag, main_writer.number(kind_of(tag), 0u64));
-            main_writer.cast(failed, status_ty, false, false)!
+            let tag = main_writer.ir.take(status, 0u32, .integer(main_writer.tag_width(result_type)))!;
+            let failed = main_writer.ir.cmp(.ne, tag, main_writer.ir.number(kind_of(tag), 0u64));
+            main_writer.ir.cast(failed, status_ty, false, false)!
         },
-        ret matches .integer(_) => main_writer.cast(status, status_ty, false, false)!,
+        ret matches .integer(_) => main_writer.ir.cast(status, status_ty, false, false)!,
         else => return error LlvmBackendErr.UnsupportedIirOp,
     }
     main_writer.finish(code);
@@ -321,35 +312,35 @@ fn function(unit: *IirUnit<>, module: *Program, .debug: ?*llvm_kit.DebugInfo = n
 
 impl Writer {
     fn visit(*self, id: IirInstId) -> !LlvmBackendErr Operand {
-        return null while self.terminated.*;
-        return error LlvmBackendErr.VerificationFailed while self.depth.* >= 1024u32;
-        self.depth.* += 1u32;
-        let parent = self.position.*;
-        if self.source_range.*.is_some() {
+        return null while self.ir.terminated.*;
+        return error LlvmBackendErr.VerificationFailed while self.frame.depth.* >= 1024u32;
+        self.frame.depth.* += 1u32;
+        let parent = self.frame.position.*;
+        if self.frame.source_range.*.is_some() {
             self.instruction_location(id)!;
         }
         let v = self.emit(id)!;
         self.save_temp(id, v);
-        if self.source_range.*.is_some() {
+        if self.frame.source_range.*.is_some() {
             self.set_source(parent);
         }
-        self.depth.* -= 1u32;
+        self.frame.depth.* -= 1u32;
         v
     }
 
     fn emit(*self, id: IirInstId) -> !LlvmBackendErr Operand {
-        let unit = self.unit.*;
+        let unit = self.frame.unit.*;
         let view = IirInstView<.unit = unit> { id: id }
         view match {
             .invalid => error LlvmBackendErr.VerificationFailed,
             .unit_op => null,
-            .lit_bool(x) => self.number(self.kind(id)!, x.select(1u64, 0u64)),
-            .lit_char(c) => self.number(self.kind(id)!, c.as(u64)),
-            .lit_u64(x) => self.number(self.kind(id)!, x),
-            .lit_i64(x) => self.signed_number(self.kind(id)!, x),
-            .lit_f16(bits) or .lit_bf16(bits) or .lit_f32(bits) or .lit_f64(bits) => self.number(self.kind(id)!, bits),
-            .lit_term(t) => self.frozen(t, self.core(id)!, 0u32)!,
-            .lit_str(s) or .lit_sym(s) => self.string_image(self.kind(id)!, s)!,
+            .lit_bool(x) => self.ir.number(self.frame.kind(id)!, x.select(1u64, 0u64)),
+            .lit_char(c) => self.ir.number(self.frame.kind(id)!, c.as(u64)),
+            .lit_u64(x) => self.ir.number(self.frame.kind(id)!, x),
+            .lit_i64(x) => self.ir.signed_number(self.frame.kind(id)!, x),
+            .lit_f16(bits) or .lit_bf16(bits) or .lit_f32(bits) or .lit_f64(bits) => self.ir.number(self.frame.kind(id)!, bits),
+            .lit_term(t) => self.frozen(t, self.frame.core(id)!, 0u32)!,
+            .lit_str(s) or .lit_sym(s) => self.string_image(self.frame.kind(id)!, s)!,
             .optional_absent => self.optional(id, null)!,
             .optional_present(arg) => self.optional(id, arg)!,
             .tuple_value(vals) or .array_value(vals) => self.aggregate(id, vals)!,
@@ -362,17 +353,17 @@ impl Writer {
             .ptr_elem(b) => self.element(id, b)!,
             .let_pattern(b) => self.bind(id, b)!,
             .static_addr(d) => {
-                let p = self.module.*.pool.*;
-                let ty = TermId.from_raw(p.data_of(self.core(id)!)).ok_or(LlvmBackendErr.VerificationFailed)!;
+                let p = self.frame.module.*.pool.*;
+                let ty = TermId.from_raw(p.data_of(self.frame.core(id)!)).ok_or(LlvmBackendErr.VerificationFailed)!;
                 self.static_ptr(d, null, ty)!
             },
-            .const_addr(c) => self.static_ptr(c.decl, c.value, self.core(c.value)!)!,
+            .const_addr(c) => self.static_ptr(c.decl, c.value, self.frame.core(c.value)!)!,
             .fn_ref(d) => self.reference(id, d)!,
-            .local(slot) => self.load_slot(self.slot(slot.index())!),
+            .local(slot) => self.ir.load_slot(self.frame.slot(slot.index())!),
             .let_local(s) or .assign_local(s) => {
                 let rhs = self.visit(s.value)!;
                 self.replace_local(s.target.index());
-                self.store_slot(self.slot(s.target.index())!, rhs);
+                self.ir.store_slot(self.frame.slot(s.target.index())!, rhs);
                 null
             },
             .discard(value) => {
@@ -383,7 +374,7 @@ impl Writer {
             .block(b) => {
                 var result: Operand = null;
                 for i in 0usize..b.statements.len() {
-                    break while self.terminated.*;
+                    break while self.ir.terminated.*;
                     result = self.visit(unit.input(b.statements, i).ok_or(LlvmBackendErr.VerificationFailed)!)!;
                 }
                 if b.has_result { result } else { null }
@@ -403,7 +394,7 @@ impl Writer {
             },
             .int_binary(b) or .float_binary(b) or .scalar_cmp(b) or .bit_eq(b) => self.binary(id, b)!,
             .and_op(b) or .or_op(b) => self.emit_short_circuit(b, view matches .and_op(_))!,
-            .logical_not(x) => self.math(.bit_xor, self.visit(x)!, self.number(.integer(1u32), 1u64)),
+            .logical_not(x) => self.ir.math(.bit_xor, self.visit(x)!, self.ir.number(.integer(1u32), 1u64)),
             .int_neg(x) => self.negate(x, false)!,
             .float_neg(x) => self.negate(x, true)!,
             .unary_conv(c) => self.conversion(id, c)!,
@@ -415,11 +406,11 @@ impl Writer {
             .bit_update(x) => self.bit_store(id, x, false)!,
             .bit_write_ptr(x) => self.bit_pointer(id, x)!,
             .address_of(x) => self.address(x)!,
-            .read_ptr(x) => self.load(self.kind(id)!, addr_of(self.visit(x)!)),
+            .read_ptr(x) => self.ir.load(self.frame.kind(id)!, addr_of(self.visit(x)!)),
             .write_ptr(b) => {
                 let ptr = self.visit(b.left)!;
                 let value = self.visit(b.right)!;
-                self.store(addr_of(ptr), value);
+                self.ir.store(addr_of(ptr), value);
                 null
             },
             .error_wrap(e) => self.error_wrap(id, e)!,

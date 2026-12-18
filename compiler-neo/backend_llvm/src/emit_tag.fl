@@ -14,7 +14,7 @@ use types.LlvmTypeKind;
 
 impl:tagged Writer {
     fn option_helper(*self, child: TermId, observed: ?Operand) -> !LlvmBackendErr Operand {
-        let m = self.module.*;
+        let m = self.frame.module.*;
         let info = m.cfg.*.info.*.ok_or(LlvmBackendErr.VerificationFailed)!;
         for i in 0usize..info.option_cases.len() {
             let row = info.option_cases.get(i).unwrap();
@@ -25,8 +25,8 @@ impl:tagged Writer {
             let k = if presence { LlvmTypeKind.integer(1u32) } else { m.kind(child)! }
             var args = Vec<Operand>.new();
             if observed is v? do {
-                let slot = self.result_slot(kind_of(v));
-                self.store(slot, v);
+                let slot = self.ir.result_slot(kind_of(v));
+                self.ir.store(slot, v);
                 args.push(emit_fn.pointer(slot));
             }
             return self.simple(k, symbol.as_str(), args.as_slice(), .fast);
@@ -35,35 +35,35 @@ impl:tagged Writer {
     }
 
     fn optional(*self, id: IirInstId, payload: ?IirInstId) -> !LlvmBackendErr Operand {
-        let core = self.core(id)!;
+        let core = self.frame.core(id)!;
         let value: ?Operand = if payload is arg? do { self.visit(arg)! } else { null }
         self.optional_image(core, value)
     }
 
     fn optional_image(*self, core: TermId, payload: ?Operand) -> !LlvmBackendErr Operand {
-        let k = self.module.*.kind(core)!;
-        let m = self.module.*;
+        let k = self.frame.module.*.kind(core)!;
+        let m = self.frame.module.*;
         let child = TermId.from_raw(m.pool.*.data_of(core)).ok_or(LlvmBackendErr.VerificationFailed)!;
         let inner = m.layout(child)!;
         let niche = inner.niche;
         if payload is value? do {
-            return self.cast(value, k, false, false) while niche != .none;
-            return self.put(self.number(k, 1u64), value, inner.align * 8u32, false);
+            return self.ir.cast(value, k, false, false) while niche != .none;
+            return self.ir.put(self.ir.number(k, 1u64), value, inner.align * 8u32, false);
         }
         return self.option_helper(child, null) while niche == .option_case_custom;
         if k == .pointer {
-            return self.number(k, 0u64);
+            return self.ir.number(k, 0u64);
         }
         let sentinel = niche match {
             .bool_niche => 2u64,
             .u32_max => u32.MAX.as(u64),
             _ => 0u64,
         }
-        self.number(k, sentinel)
+        self.ir.number(k, sentinel)
     }
 
     fn pattern_error_payload(*self, row: TermId, raw: u32) -> !LlvmBackendErr TermId {
-        let m = self.module.*;
+        let m = self.frame.module.*;
         return error LlvmBackendErr.VerificationFailed while m.pool.*.tag_of(row) != RawTermTag.ERROR_QUALIFIED;
         return m.child(row, 0usize) while raw == u32.MAX;
         let value = TermId.from_raw(raw).ok_or(LlvmBackendErr.VerificationFailed)!;
@@ -77,24 +77,24 @@ impl:tagged Writer {
     }
 
     fn tag_value(*self, input: Operand, core: TermId, domain: u32) -> !LlvmBackendErr Operand {
-        let m = self.module.*;
+        let m = self.frame.module.*;
         let tag = m.pool.*.tag_of(core);
         if tag == RawTermTag.ERROR_QUALIFIED {
-            return self.take(input, 0u32, .integer(self.tag_width(core)));
+            return self.ir.take(input, 0u32, .integer(self.tag_width(core)));
         }
         if tag == RawTermTag.OPTIONAL {
             let child = TermId.from_raw(m.pool.*.data_of(core)).ok_or(LlvmBackendErr.VerificationFailed)!;
             let niche = m.layout(child)!.niche;
             return self.option_helper(child, input) while niche == .option_case_custom;
             if niche != .none {
-                let raw = self.raw(input)!;
+                let raw = self.ir.raw(input)!;
                 let sentinel = niche match {
                     .bool_niche => 2u64,
                     .u32_max => u32.MAX.as(u64),
                     .non_zero => 0u64,
                     _ => return error LlvmBackendErr.UnsupportedIirOp,
                 }
-                return self.cmp(.ne, raw, self.number(kind_of(raw), (sentinel).as(u64)));
+                return self.ir.cmp(.ne, raw, self.ir.number(kind_of(raw), (sentinel).as(u64)));
             }
         }
         if kind_of(input) matches .integer(_) {
@@ -105,7 +105,7 @@ impl:tagged Writer {
             domain <= 65536u32 => 16u32,
             else => 32u32,
         }
-        self.take(input, 0u32, .integer(width))
+        self.ir.take(input, 0u32, .integer(width))
     }
 
     fn projected(
@@ -116,25 +116,25 @@ impl:tagged Writer {
         dispatch: luna_iir.Switch,
         subjects: Slice<emit_control.Subject>,
     ) -> !LlvmBackendErr Tuple<Operand, TermId> {
-        let m = self.module.*;
+        let m = self.frame.module.*;
         var at = path.start_usize();
         var t = core;
         var v = input;
         while at < path.end_usize() {
-            let n = self.unit.*.extra_slice()[at].*;
+            let n = self.frame.unit.*.extra_slice()[at].*;
             var field = n.as(usize);
             if n == Projection.ESCAPE {
                 return error LlvmBackendErr.VerificationFailed while at + Projection.WIDTH > path.end_usize();
-                let op = RawPatOp { raw: self.unit.*.extra_slice()[at + 1usize].*.as(u8) }
-                let tag = self.unit.*.extra_slice()[at + 3usize].*;
-                field = self.unit.*.extra_slice()[at + 4usize].*.as(usize);
+                let op = RawPatOp { raw: self.frame.unit.*.extra_slice()[at + 1usize].*.as(u8) }
+                let tag = self.frame.unit.*.extra_slice()[at + 3usize].*;
+                field = self.frame.unit.*.extra_slice()[at + 4usize].*.as(usize);
                 at += Projection.WIDTH;
                 if op == RawPatOp.THEN {
-                    let link = self.unit.*.extra_slice()[at - 3usize].*.as(usize);
-                    let source = self.unit.*.input(dispatch.branches, link).ok_or(LlvmBackendErr.VerificationFailed)!;
+                    let link = self.frame.unit.*.extra_slice()[at - 3usize].*.as(usize);
+                    let source = self.frame.unit.*.input(dispatch.branches, link).ok_or(LlvmBackendErr.VerificationFailed)!;
                     let slot = emit_control.subject_slot(subjects, source).ok_or(LlvmBackendErr.VerificationFailed)!;
-                    v = self.load_slot(slot);
-                    t = self.core(source)!;
+                    v = self.ir.load_slot(slot);
+                    t = self.frame.core(source)!;
                     continue;
                 }
                 if op == RawPatOp.ERROR_RESULT {
@@ -147,14 +147,14 @@ impl:tagged Writer {
                     let inner = TermId.from_raw(m.pool.*.data_of(t)).ok_or(LlvmBackendErr.VerificationFailed)!;
                     let layout = m.layout(inner)!;
                     let offset = if layout.niche == .none { layout.align * 8u32 } else { 0u32 }
-                    v = self.take(v, offset, m.kind(inner)!)!;
+                    v = self.ir.take(v, offset, m.kind(inner)!)!;
                     t = inner;
                     continue;
                 }
                 if op == RawPatOp.VARIANT {
                     let member = self.member(t, tag.as(usize))!;
                     let pos = m.layout(t)!.align * 8u32;
-                    v = self.take(v, pos, m.kind(member)!)!;
+                    v = self.ir.take(v, pos, m.kind(member)!)!;
                     t = member;
                     if m.pool.*.tag_of(t) != RawTermTag.RECORD {
                         return error LlvmBackendErr.VerificationFailed while field != 0usize;
@@ -167,7 +167,7 @@ impl:tagged Writer {
                 at += 1usize;
             }
             let child = self.member(t, field)!;
-            v = self.take(v, self.field_offset(t, field)!, m.kind(child)!)!;
+            v = self.ir.take(v, self.field_offset(t, field)!, m.kind(child)!)!;
             t = child;
         }
         (v, t)

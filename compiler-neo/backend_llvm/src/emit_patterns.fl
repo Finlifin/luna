@@ -24,8 +24,8 @@ impl:patterns Writer {
     }
 
     fn pattern(*self, id: PatId, v: Operand, t: TermId, fail: cf_builder.BlockRef, depth: u32) -> !LlvmBackendErr void {
-        let u = self.unit.*;
-        let m = self.module.*;
+        let u = self.frame.unit.*;
+        let m = self.frame.module.*;
         return error LlvmBackendErr.VerificationFailed while depth > 256u32;
         let op = u.pattern_op(id).ok_or(LlvmBackendErr.VerificationFailed)!;
         let data = u.pattern_data(id).ok_or(LlvmBackendErr.VerificationFailed)!;
@@ -35,12 +35,12 @@ impl:patterns Writer {
             op == RawPatOp.WILD or op == RawPatOp.UNIT => return,
             op == RawPatOp.BINDING or op == RawPatOp.OBSERVE => {
                 self.pattern(self.child_pattern(hi, id)!, v, t, fail, depth + 1u32)!;
-                self.store_slot(self.slot(lo.as(usize))!, v);
+                self.ir.store_slot(self.frame.slot(lo.as(usize))!, v);
                 self.set_live(lo.as(usize), true);
             },
             op == RawPatOp.LIT_INLINE or op == RawPatOp.LIT_TERM => {
                 let expected = if op == RawPatOp.LIT_INLINE {
-                    self.number(kind_of(v), hi.as(u64))
+                    self.ir.number(kind_of(v), hi.as(u64))
                 } else {
                     self.frozen(TermId.from_raw(lo).ok_or(LlvmBackendErr.VerificationFailed)!, t, 0u32)!
                 }
@@ -51,7 +51,7 @@ impl:patterns Writer {
                 let child = self.pattern_error_payload(t, hi)!;
                 let expected = self.pattern_error_tag(t, hi)!;
                 let tag = self.tag_value(v, t, 0u32)!;
-                self.test_pattern(self.cmp(.eq, tag, self.number(kind_of(tag), expected.as(u64))), fail);
+                self.test_pattern(self.ir.cmp(.eq, tag, self.ir.number(kind_of(tag), expected.as(u64))), fail);
                 let payload = self.unpack_error(v, t, child)!;
                 self.pattern(self.child_pattern(lo, id)!, payload, child, fail, depth + 1u32)!;
             },
@@ -73,13 +73,13 @@ impl:patterns Writer {
             op == RawPatOp.OPTIONAL_ABSENT or op == RawPatOp.OPTIONAL_PRESENT => {
                 let some = op == RawPatOp.OPTIONAL_PRESENT;
                 let tag = self.tag_value(v, t, 2u32)!;
-                let ok = self.cmp(.eq, tag, self.number(kind_of(tag), some.select(1u64, 0u64)));
+                let ok = self.ir.cmp(.eq, tag, self.ir.number(kind_of(tag), some.select(1u64, 0u64)));
                 self.test_pattern(ok, fail);
                 if some {
                     let inner = TermId.from_raw(m.pool.*.data_of(t)).ok_or(LlvmBackendErr.VerificationFailed)!;
                     let layout = m.layout(inner)!;
                     let offset = if layout.niche == .none { layout.align * 8u32 } else { 0u32 }
-                    let payload = self.take(v, offset, m.kind(inner)!)!;
+                    let payload = self.ir.take(v, offset, m.kind(inner)!)!;
                     self.pattern(self.child_pattern(lo, id)!, payload, inner, fail, depth + 1u32)!;
                 }
             },
@@ -93,12 +93,12 @@ impl:patterns Writer {
                     let decl = m.nominal(t).ok_or(LlvmBackendErr.VerificationFailed)!;
                     let tag = self.tag_value(v, t, decl.fields.len)!;
                     let target = if op == RawPatOp.VARIANT_UNIT { hi } else { u.pattern_word(cursor).ok_or(LlvmBackendErr.VerificationFailed)! }
-                    self.test_pattern(self.cmp(.eq, tag, self.number(kind_of(tag), (target).as(u64))), fail);
+                    self.test_pattern(self.ir.cmp(.eq, tag, self.ir.number(kind_of(tag), (target).as(u64))), fail);
                     return while op == RawPatOp.VARIANT_UNIT;
                     cursor += 1usize;
                     kind = m.member(t, target.as(usize))!;
                     direct = m.pool.*.tag_of(kind) != RawTermTag.RECORD;
-                    base = self.take(v, m.layout(t)!.align * 8u32, m.kind(kind)!)!;
+                    base = self.ir.take(v, m.layout(t)!.align * 8u32, m.kind(kind)!)!;
                 }
                 if op == RawPatOp.RECORD or op == RawPatOp.VARIANT {
                     count = u.pattern_word(cursor).ok_or(LlvmBackendErr.VerificationFailed)!.as(usize);
@@ -114,7 +114,7 @@ impl:patterns Writer {
                     cursor += 1usize;
                     let child = self.child_pattern(raw, id)!;
                     let elem = if direct { kind } else { m.member(kind, field)! }
-                    let value = if direct { base } else { self.take(base, self.field_offset(kind, field)!, m.kind(elem)!)! }
+                    let value = if direct { base } else { self.ir.take(base, self.field_offset(kind, field)!, m.kind(elem)!)! }
                     self.pattern(child, value, elem, fail, depth + 1u32)!;
                 }
             },
@@ -123,14 +123,14 @@ impl:patterns Writer {
     }
 
     fn bind(*self, id: IirInstId, b: PatternBind) -> !LlvmBackendErr Operand {
-        let u = self.unit.*;
+        let u = self.frame.unit.*;
         let source = u.input(b.inputs, 0usize).ok_or(LlvmBackendErr.VerificationFailed)!;
         let packet = u.operands(id).ok_or(LlvmBackendErr.VerificationFailed)!;
         let guarded = u.extra_slice().get(packet.aux.start_usize() + 1usize) == 1u32;
         let value = self.visit(source)!;
         let fail = self.fresh();
         let end = self.fresh();
-        self.pattern(b.pat, value, self.core(source)!, fail, 0u32)!;
+        self.pattern(b.pat, value, self.frame.core(source)!, fail, 0u32)!;
         if guarded {
             let guard = u.input(b.inputs, 1usize).ok_or(LlvmBackendErr.VerificationFailed)!;
             self.test_pattern(self.visit(guard)!, fail);

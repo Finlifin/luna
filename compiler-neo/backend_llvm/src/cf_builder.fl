@@ -45,81 +45,81 @@ impl BlockTable {
 }
 
 impl:branches Writer {
-    fn fresh(*self) -> BlockRef = self.flow.append(self.f.*.block());
+    fn fresh(*self) -> BlockRef = self.ir.flow.append(self.ir.f.*.block());
 
     fn join(*self, label: BlockRef) {
         self.mark(label);
-        if not self.flow.incoming.get(label.index).unwrap() {
-            self.builder.unreachable().unwrap();
-            self.terminated.* = true;
+        if not self.ir.flow.incoming.get(label.index).unwrap() {
+            self.ir.builder.unreachable().unwrap();
+            self.ir.terminated.* = true;
         }
     }
 
     fn mark(*self, label: BlockRef) {
-        self.builder.* = self.flow.block(label).builder();
-        if self.source_range.*.is_some() {
-            self.set_source(self.position.*);
+        self.ir.builder.* = self.ir.flow.block(label).builder();
+        if self.frame.source_range.*.is_some() {
+            self.set_source(self.frame.position.*);
         }
-        self.terminated.* = false;
+        self.ir.terminated.* = false;
     }
 
     fn jump(*self, label: BlockRef) {
-        return while self.terminated.*;
-        self.builder.branch(self.flow.block(label)).unwrap();
-        self.flow.record(label);
-        self.terminated.* = true;
+        return while self.ir.terminated.*;
+        self.ir.builder.branch(self.ir.flow.block(label)).unwrap();
+        self.ir.flow.record(label);
+        self.ir.terminated.* = true;
     }
 
     fn branch(*self, condition: Operand, yes: BlockRef, no: BlockRef) {
-        return while self.terminated.*;
-        self.builder.cond_branch(self.resolve_value(condition), self.flow.block(yes), self.flow.block(no)).unwrap();
-        self.flow.record(yes);
-        self.flow.record(no);
-        self.terminated.* = true;
+        return while self.ir.terminated.*;
+        self.ir.builder.cond_branch(self.ir.resolve_value(condition), self.ir.flow.block(yes), self.ir.flow.block(no)).unwrap();
+        self.ir.flow.record(yes);
+        self.ir.flow.record(no);
+        self.ir.terminated.* = true;
     }
 
     fn finish(*self, val: Operand) {
-        return while self.terminated.*;
+        return while self.ir.terminated.*;
         self.flush(0usize);
-        if self.result_address.*.is_some() {
-            self.store(self.result_address.*.unwrap(), val);
+        if self.frame.result_address.*.is_some() {
+            self.ir.store(self.frame.result_address.*.unwrap(), val);
         }
-        if self.result_address.*.is_some() or kind_of(val) == .unit_type {
-            self.builder.ret_void().unwrap();
+        if self.frame.result_address.*.is_some() or kind_of(val) == .unit_type {
+            self.ir.builder.ret_void().unwrap();
         } else {
-            let delivered = if self.result_wire.* == .unit_type { val } else { self.transfer(val, self.result_wire.*) }
-            self.builder.ret(self.resolve_value(delivered)).unwrap();
+            let delivered = if self.frame.result_wire.* == .unit_type { val } else { self.ir.transfer(val, self.frame.result_wire.*) }
+            self.ir.builder.ret(self.ir.resolve_value(delivered)).unwrap();
         }
-        self.terminated.* = true;
+        self.ir.terminated.* = true;
     }
 
     fn trap(*self) {
-        return while self.terminated.*;
-        let f = self.module.*.declare("llvm.trap", .unit_type, Slice<LlvmTypeKind>.empty(), .c).unwrap();
-        self.builder.call_void(f, Slice<llvm_kit.Value>.empty()).unwrap();
-        self.builder.unreachable().unwrap();
-        self.terminated.* = true;
+        return while self.ir.terminated.*;
+        let f = self.frame.module.*.declare("llvm.trap", .unit_type, Slice<LlvmTypeKind>.empty(), .c).unwrap();
+        self.ir.builder.call_void(f, Slice<llvm_kit.Value>.empty()).unwrap();
+        self.ir.builder.unreachable().unwrap();
+        self.ir.terminated.* = true;
     }
 
     fn emit_switch_table(*self, tag: Operand, miss: BlockRef, cases: Slice<llvm_kit.Value>, targets: Slice<BlockRef>) -> !LlvmBackendErr void {
-        return while self.terminated.*;
+        return while self.ir.terminated.*;
         return error LlvmBackendErr.VerificationFailed while targets.len() != cases.len();
         var blocks = Vec<llvm_kit.BasicBlock>.new();
         for i in 0usize..targets.len() {
-            blocks.push(self.flow.block(targets[i].*));
+            blocks.push(self.ir.flow.block(targets[i].*));
         }
-        self.builder.switch(self.resolve_value(tag), self.flow.block(miss), cases, blocks.as_slice())! {
+        self.ir.builder.switch(self.ir.resolve_value(tag), self.ir.flow.block(miss), cases, blocks.as_slice())! {
             _ => return error LlvmBackendErr.VerificationFailed,
         }
-        self.flow.record(miss);
+        self.ir.flow.record(miss);
         for i in 0usize..targets.len() {
-            self.flow.record(targets[i].*);
+            self.ir.flow.record(targets[i].*);
         }
-        self.terminated.* = true;
+        self.ir.terminated.* = true;
     }
 
     fn emit_cond_trap(*self, check: Operand) {
-        return while self.terminated.*;
+        return while self.ir.terminated.*;
         let yes = self.fresh();
         let no = self.fresh();
         self.branch(check, yes, no);
@@ -130,25 +130,25 @@ impl:branches Writer {
 
     fn emit_short_circuit(*self, b: Binary, and_op: bool) -> !LlvmBackendErr Operand {
         let a = self.visit(b.left)!;
-        return null while self.terminated.*;
+        return null while self.ir.terminated.*;
         let k = kind_of(a);
         let right = self.fresh();
         let end = self.fresh();
-        let slot = self.alloc_slot(k);
-        self.store_slot(slot, a);
+        let slot = self.ir.alloc_slot(k);
+        self.ir.store_slot(slot, a);
         self.branch(a, and_op.select(right, end), and_op.select(end, right));
         self.mark(right);
-        self.store_slot(slot, self.visit(b.right)!);
+        self.ir.store_slot(slot, self.visit(b.right)!);
         self.jump(end);
         self.join(end);
-        self.load_slot(slot)
+        self.ir.load_slot(slot)
     }
 
     fn emit_if_else(*self, id: IirInstId, b: Branch) -> !LlvmBackendErr Operand {
         let cond = self.visit(b.condition)!;
-        return null while self.terminated.*;
-        let k = self.kind(id)!;
-        let slot = self.alloc_slot(k);
+        return null while self.ir.terminated.*;
+        let k = self.frame.kind(id)!;
+        let slot = self.ir.alloc_slot(k);
         let yes = self.fresh();
         let no = self.fresh();
         let end = self.fresh();
@@ -156,24 +156,24 @@ impl:branches Writer {
         self.mark(yes);
         let a = self.visit(b.yes)!;
         if slot.ty != .unit_type {
-            self.store_slot(slot, a);
+            self.ir.store_slot(slot, a);
         }
         self.jump(end);
         self.mark(no);
         if b.no is alt? do {
             let v = self.visit(alt)!;
             if slot.ty != .unit_type {
-                self.store_slot(slot, v);
+                self.ir.store_slot(slot, v);
             }
         }
         self.jump(end);
         self.join(end);
-        self.load_slot(slot)
+        self.ir.load_slot(slot)
     }
 
     fn emit_loop_blocks(*self, id: IirInstId, l: Loop) -> !LlvmBackendErr Operand {
-        let k = self.kind(id)!;
-        let slot = self.alloc_slot(k);
+        let k = self.frame.kind(id)!;
+        let slot = self.ir.alloc_slot(k);
 
         -- All fixed stack slots belong to the entry block. Backedges reuse them.
         let body = self.fresh();
@@ -182,8 +182,8 @@ impl:branches Writer {
             .loops
             .push(
                 LoopTarget {
-                    handlers: self.handlers.len(),
-                    depth: self.cleanup_frames.len(),
+                    handlers: self.rt.handlers.len(),
+                    depth: self.drops.frames.len(),
                     local: l.label.index(),
                     repeat: body,
                     end: end,
@@ -196,6 +196,6 @@ impl:branches Writer {
         self.jump(body);
         let _ = self.loops.pop();
         self.join(end);
-        self.load_slot(slot)
+        self.ir.load_slot(slot)
     }
 }

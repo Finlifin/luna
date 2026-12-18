@@ -26,23 +26,23 @@ fn subject_slot(items: Slice<Subject>, source: IirInstId) -> ?SlotRef {
 impl:control Writer {
     fn dispatch(*self, id: IirInstId, s: Switch) -> !LlvmBackendErr Operand {
         let input = self.visit(s.scrutinee)!;
-        let k = self.kind(id)!;
-        let slot = self.alloc_slot(k);
+        let k = self.frame.kind(id)!;
+        let slot = self.ir.alloc_slot(k);
         let end = self.fresh();
-        self.decision_tree(s, input, self.core(s.scrutinee)!, slot, end, null)!;
+        self.decision_tree(s, input, self.frame.core(s.scrutinee)!, slot, end, null)!;
         self.join(end);
-        self.load_slot(slot)
+        self.ir.load_slot(slot)
     }
 
     fn decision_tree(*self, s: Switch, source: Operand, ty: luna_pool.TermId, slot: SlotRef, end: BlockRef, fail: ?BlockRef) -> !LlvmBackendErr void {
-        let unit = self.unit.*;
-        let base = self.flow.next();
+        let unit = self.frame.unit.*;
+        let base = self.ir.flow.next();
         var subjects = Vec<Subject>.new();
         for i in 0u32..s.root + 1u32 {
             let d = unit.decision(s, DecisionIdx.new(i.as(usize)).unwrap()).ok_or(LlvmBackendErr.VerificationFailed)!;
             if d.action is .new_subject { value, next: _ } do {
                 if subject_slot(subjects.as_slice(), value).is_none() {
-                    let tmp = self.alloc_slot(self.kind(value)!);
+                    let tmp = self.ir.alloc_slot(self.frame.kind(value)!);
                     subjects.push(Subject { source: value, slot: tmp });
                 }
             }
@@ -63,7 +63,7 @@ impl:control Writer {
                 .leaf(target) => {
                     let v = self.visit(target)!;
                     if slot.ty != .unit_type {
-                        self.store_slot(slot, v);
+                        self.ir.store_slot(slot, v);
                     }
                     self.jump(end);
                 },
@@ -73,7 +73,7 @@ impl:control Writer {
                     let pattern_kind = unit.pattern_op(pat).ok_or(LlvmBackendErr.VerificationFailed)!;
                     let value = when {
                         -- The low word identifies the literal family, the high word is its payload.
-                        pattern_kind == luna_body_ir.RawPatOp.LIT_INLINE => self.number(kind_of(input), literal'bitvec[32..64].as(u64)),
+                        pattern_kind == luna_body_ir.RawPatOp.LIT_INLINE => self.ir.number(kind_of(input), literal'bitvec[32..64].as(u64)),
                         pattern_kind == luna_body_ir.RawPatOp.LIT_TERM => {
                             let t = luna_pool.TermId.from_raw(literal.as(u32)).ok_or(LlvmBackendErr.VerificationFailed)!;
                             self.frozen(t, core, 0u32)!
@@ -86,13 +86,13 @@ impl:control Writer {
                 .new_subject { value, next } => {
                     let destination = subject_slot(subjects.as_slice(), value).ok_or(LlvmBackendErr.VerificationFailed)!;
                     let v = self.visit(value)!;
-                    self.store_slot(destination, v);
+                    self.ir.store_slot(destination, v);
                     self.jump(base.offset(next.index()));
                 },
                 .bind { local_pattern, next } => {
                     let data = unit.pattern_data(local_pattern).ok_or(LlvmBackendErr.VerificationFailed)!;
                     let local = data'bitvec[0..32].as(u32).as(usize);
-                    self.store_slot(self.slot(local)!, input);
+                    self.ir.store_slot(self.frame.slot(local)!, input);
                     self.set_live(local, true);
                     self.jump(base.offset(next.index()));
                 },
@@ -104,12 +104,12 @@ impl:control Writer {
                     var blocks = Vec<BlockRef>.new();
                     for j in 0usize..targets.len_usize() / 2usize {
                         let edge = unit.tag_target(targets, j).ok_or(LlvmBackendErr.VerificationFailed)!;
-                        let label = if domain == 0u32 and self.module.*.pool.*.tag_of(core) == luna_pool.RawTermTag.ERROR_QUALIFIED {
+                        let label = if domain == 0u32 and self.frame.module.*.pool.*.tag_of(core) == luna_pool.RawTermTag.ERROR_QUALIFIED {
                             self.pattern_error_tag(core, edge.tag)!
                         } else {
                             edge.tag
                         }
-                        cases.push(self.f.*.constant_of(self.ty(kind_of(tag)), label.as(u64)).unwrap());
+                        cases.push(self.ir.f.*.constant_of(self.ir.ty(kind_of(tag)), label.as(u64)).unwrap());
                         blocks.push(base.offset(edge.target.index()));
                     }
                     self.emit_switch_table(tag, miss, cases.as_slice(), blocks.as_slice())!;
@@ -132,7 +132,7 @@ impl:control Writer {
                 let v = self.visit(value)!;
                 self.consume_local(value);
                 if target.slot.ty != .unit_type {
-                    self.store_slot(target.slot, v);
+                    self.ir.store_slot(target.slot, v);
                 }
             }
             self.flush(target.depth, .handlers = target.handlers);

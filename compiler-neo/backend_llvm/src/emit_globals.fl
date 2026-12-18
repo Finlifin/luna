@@ -60,11 +60,11 @@ impl:globals Writer {
     -- layout world. Text addresses remain link-time relocations even
     -- when a symbol is nested inside a record or an optional payload.
     fn image_constant(*self, data: *Image) -> &self !LlvmBackendErr llvm_kit.Value {
-        let m = self.module.*;
+        let m = self.frame.module.*;
         let bytes = data.bytes.as_slice();
-        return self.f.*.constant_bytes(bytes) while data.texts.len() == 0usize;
+        return self.ir.f.*.constant_bytes(bytes) while data.texts.len() == 0usize;
         let info = m.cfg.*.info.*.ok_or(LlvmBackendErr.VerificationFailed)!;
-        let word = self.ty(.integer(m.bits()));
+        let word = self.ir.ty(.integer(m.bits()));
         let stride = 2usize * (m.bits().as(usize) / 8usize);
         var pieces = Vec<llvm_kit.Value>.new();
         var start = 0usize;
@@ -73,23 +73,23 @@ impl:globals Writer {
             let offset = entry.offset;
             return error LlvmBackendErr.VerificationFailed while offset < start or offset > bytes.len() or stride > bytes.len() - offset;
             if start < offset {
-                pieces.push(self.f.*.constant_bytes(bytes.slice(start, offset).unwrap()));
+                pieces.push(self.ir.f.*.constant_bytes(bytes.slice(start, offset).unwrap()));
             }
             let text = info.strings.*.get(entry.key).ok_or(LlvmBackendErr.VerificationFailed)!;
-            pieces.push(self.f.*.global_bytes(text));
-            pieces.push(self.f.*.constant_of(word, text.len().as(u64)).unwrap());
+            pieces.push(self.ir.f.*.global_bytes(text));
+            pieces.push(self.ir.f.*.constant_of(word, text.len().as(u64)).unwrap());
             start = offset + stride;
         }
         if start < bytes.len() {
-            pieces.push(self.f.*.constant_bytes(bytes.slice(start, bytes.len()).unwrap()));
+            pieces.push(self.ir.f.*.constant_bytes(bytes.slice(start, bytes.len()).unwrap()));
         }
-        self.f.*.constant_struct(pieces.as_slice(), .packed = true)! {
+        self.ir.f.*.constant_struct(pieces.as_slice(), .packed = true)! {
             _ => return error LlvmBackendErr.VerificationFailed,
         }
     }
 
     fn frozen_image(*self, out: *Image, t: TermId, ty: TermId, at: u32, depth: u32) -> !LlvmBackendErr void {
-        let m = self.module.*;
+        let m = self.frame.module.*;
         let p = m.pool.*;
         return error LlvmBackendErr.VerificationFailed while depth > 256u32 or not p.contains(t);
         let tag = p.tag_of(t);
@@ -174,11 +174,11 @@ impl:globals Writer {
     }
 
     fn static_ptr(*self, decl: DeclId, source: ?IirInstId, core: TermId) -> !LlvmBackendErr Operand {
-        let m = self.module.*;
+        let m = self.frame.module.*;
         for i in 0usize..m.globals.len() {
             let item = m.globals.get(i).unwrap();
             if item.decl == decl {
-                return self.keep(.pointer, self.f.*.global_address(item.symbol).unwrap());
+                return self.ir.keep(.pointer, self.ir.f.*.global_address(item.symbol).unwrap());
             }
         }
         let meta = m.decl(decl).ok_or(LlvmBackendErr.VerificationFailed)!;
@@ -194,12 +194,12 @@ impl:globals Writer {
             let tag = m.pool.*.tag_of(value);
             if tag == RawTermTag.RUNTIME_GLOBAL {
                 let addr = self.global_ptr(GlobalRuntimeId.new(m.pool.*.data_of(value)).ok_or(LlvmBackendErr.VerificationFailed)!)!;
-                initializer = self.resolve_value(addr);
+                initializer = self.ir.resolve_value(addr);
             } else {
                 self.frozen_image(data.ref, value, core, 0u32, 0u32)!;
             }
         } else if source is child? do {
-            let u = self.unit.*;
+            let u = self.frame.unit.*;
             let view = IirInstView<.unit = u> { id: child }
             let bits = k.width(m.bits());
             view match {
@@ -234,14 +234,14 @@ impl:globals Writer {
         }
         global.symbol(.link_once_odr).unwrap();
         global.alignment(size.align).unwrap();
-        let result = self.keep(.pointer, self.f.*.global_address(global).unwrap());
+        let result = self.ir.keep(.pointer, self.ir.f.*.global_address(global).unwrap());
         m.globals.push(emit.Static { decl: decl, symbol: global });
         return result;
     }
 
     fn global_ptr(*self, id: GlobalRuntimeId) -> !LlvmBackendErr Operand {
         let decl = DeclId.new(id.raw_u32()).ok_or(LlvmBackendErr.VerificationFailed)!;
-        let d = self.module.*.decl(decl).ok_or(LlvmBackendErr.VerificationFailed)!;
+        let d = self.frame.module.*.decl(decl).ok_or(LlvmBackendErr.VerificationFailed)!;
         self.static_ptr(decl, null, d.signature.ok_or(LlvmBackendErr.VerificationFailed)!)
     }
 }
