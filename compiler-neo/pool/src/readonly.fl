@@ -5,7 +5,7 @@
     Raw lane providers retain eager validation of all rows and slots.
 -}
 use encoding.{Info, PoolErr, Roles, Word, data_is_decl, data_is_symbol, data_is_term, valid_shape}
-use luna_base.{DeclId, SymId}
+use luna_base.{DeclId, DiskHandle, SymId}
 use mapped_bytes.MappedBytes;
 use mmap_kit.Mapping;
 use probe.term_capacity;
@@ -121,7 +121,9 @@ impl ReadonlyLane {
         var import_slots = HashMap<u32, u32>.new();
         for i in 0usize..decl_imports.len() {
             let live = decl_imports.get(i).unwrap().raw_u32();
-            return error PoolErr.InvalidMapping while import_slots.insert(live, 0x8000_0000u32 + i.as(u32)).is_some();
+            return error PoolErr.InvalidMapping while import_slots
+                .insert(live, DiskHandle.imported_at(i.as(u32)).ok_or(PoolErr.InvalidMapping)!.to_u32())
+                .is_some();
         }
         var symbol_slots = HashMap<u32, u32>.new();
         for i in 0usize..symbol_remap.len() {
@@ -236,18 +238,21 @@ impl ReadonlyLane {
 
     fn valid_ref(*self, ref_id: u32, current: usize) -> bool {
         -- A section is topologically emitted, forbidding by-value term cycles.
-        if ref_id < 0x8000_0000u32 { ref_id.as(usize) < current } else { (ref_id - 0x8000_0000u32).as(usize) < self.imports.len() }
+        DiskHandle.from_u32(ref_id) match {
+            .local { index } => index.as(usize) < current,
+            .imported { index } => index.as(usize) < self.imports.len(),
+        }
     }
 
     fn decl(*self, raw: u32) -> ?u32 {
-        if raw < 0x8000_0000u32 {
-            return null while raw.as(usize) >= self.decl_count.*;
-            let value? = self.decl_base.*.checked_add(raw) else { return null; }
-            return null while value == u32.MAX;
-            return value;
+        DiskHandle.from_u32(raw) match {
+            .local { index } => {
+                return null while index.as(usize) >= self.decl_count.*;
+                let value = self.decl_base.*.checked_add(index.as(u32))?;
+                DeclId.new(value)?.raw_u32()
+            },
+            .imported { index } => self.decl_imports.get(index.as(usize))?.raw_u32(),
         }
-        let d? = self.decl_imports.get((raw - 0x8000_0000u32).as(usize)) else { return null; }
-        d.raw_u32()
     }
 
     fn symbol(*self, raw: u32) -> ?SymId {
@@ -312,8 +317,10 @@ impl ReadonlyLane {
                 return alias.raw_u32();
             }
         }
-        return TermId.pack(lane, word).unwrap().raw_u32() while word < 0x8000_0000u32;
-        self.imports.get((word - 0x8000_0000u32).as(usize)).unwrap().raw_u32()
+        DiskHandle.from_u32(word) match {
+            .local { index } => TermId.pack(lane, index.as(u32)).unwrap().raw_u32(),
+            .imported { index } => self.imports.get(index.as(usize)).unwrap().raw_u32(),
+        }
     }
 
     fn lookup(*self, id: TermId) -> ?Info {

@@ -171,7 +171,7 @@ impl TermPlan {
         if self.external.get(id) is saved? do {
             return saved;
         }
-        let handle? = DiskHandle.imported(self.external.len().as(u32)) else { return error FlimgErr.ImageTooLarge; }
+        let handle? = DiskHandle.imported_at(self.external.len().as(u32)) else { return error FlimgErr.ImageTooLarge; }
         let _ = self.external.insert(id, handle.to_u32());
         handle.to_u32()
     }
@@ -196,13 +196,13 @@ impl TermPlan {
         outcomes modify(self) and read(.heap) and write(.heap) and kill(self.decls.buffer(), .heap) and system(),
     {
         if raw >= self.local_base.* {
-            let handle? = DiskHandle.local(raw - self.local_base.*) else { return error FlimgErr.InvalidHandle; }
+            let handle? = DiskHandle.local_at(raw - self.local_base.*) else { return error FlimgErr.InvalidHandle; }
             return handle.to_u32();
         }
         if self.decls.get(raw) is saved? do {
             return saved;
         }
-        let handle? = DiskHandle.imported(self.decls.len().as(u32)) else { return error FlimgErr.ImageTooLarge; }
+        let handle? = DiskHandle.imported_at(self.decls.len().as(u32)) else { return error FlimgErr.ImageTooLarge; }
         let _ = self.decls.insert(raw, handle.to_u32());
         handle.to_u32()
     }

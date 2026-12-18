@@ -5,7 +5,7 @@
     - 提供 2B/4B `OptionCase` 零 tag 开销密集句柄（`PackageId`、`ModuleId`、`DeclId`、
       `SymId`、`GlobalRuntimeId`、`OpenInstanceId`、`ExpansionId`），以全 1 位型为 niche，
       彻底消灭 `NO_ID` / `-1` 魔法哨兵。
-    - 提供 4B `DiskHandle`（`^attrs.packed.bit`：`u31` 局部或导入表下标 + `bool` `is_import`），
+    - 提供 4B `DiskHandle`（`^attrs.layout.discrete_tag`：`u31` 局部或导入表下标 + `bool` `is_import`），
       与 `docs/compilation/dod-and-parallelism.md` 的 `.flimg` 位置无关编码比特对齐。
 
     核心不变量：
@@ -200,21 +200,20 @@ impl ExpansionId {
     pub pure fn index(self) -> usize = self.raw.as(usize);
 }
 
--- 位置无关 1+31 磁盘编码（LSB-first：bit[30:0] 为索引，bit[31] 为 is_import 标志）
-^attrs.packed.bit
-pub struct DiskHandle {
-    pub index_31: u31,
-    pub is_import: bool,
+-- Both prefixes are total. The index is always the low 31 bits of the
+-- position-independent word, regardless of the host's byte order.
+^attrs.layout.base_type(u32)
+^attrs.layout.width(32)
+^attrs.layout.discrete_tag
+pub enum DiskHandle {
+    local: 0b0 (index: BitVec<31>),
+    imported: 0b1 (index: BitVec<31>),
 }
 
-impl Clone for DiskHandle {
-    fn clone(*self) -> Self = self.*;
-}
-
-impl Copy for DiskHandle {}
+derive Clone, Copy for DiskHandle;
 
 impl Eq for DiskHandle {
-    fn eq(*self, other: *Self) -> bool = self.*'bitvec.as(u32) == other.*'bitvec.as(u32);
+    fn eq(*self, other: *Self) -> bool = self.*.to_u32() == other.*.to_u32();
 }
 
 impl Send for DiskHandle {}
@@ -224,23 +223,23 @@ impl Sync for DiskHandle {}
 impl DiskHandle {
     pub const MAX_INDEX: u32 = 2_147_483_647u32;
 
-    pub pure fn local(index: u32) -> ?Self {
+    pub pure fn local_at(index: u32) -> ?Self {
         return null while index > Self.MAX_INDEX;
-        Self { index_31: index.as(u31), is_import: false }
+        .local { index: index'bitvec[0..31] }
     }
 
-    pub pure fn imported(import_index: u32) -> ?Self {
-        return null while import_index > Self.MAX_INDEX;
-        Self { index_31: import_index.as(u31), is_import: true }
+    pub pure fn imported_at(index: u32) -> ?Self {
+        return null while index > Self.MAX_INDEX;
+        .imported { index: index'bitvec[0..31] }
     }
 
     pub pure fn to_u32(self) -> u32 = self'bitvec.as(u32);
 
-    pub pure fn from_u32(bits: u32) -> Self {
-        let idx = bits'bitvec[0..31].as(u31);
-        let imp = bits'bitvec[31..32].as(u1) != 0u1;
-        Self { index_31: idx, is_import: imp }
-    }
+    pub fn from_u32(bits: u32) -> Self = Self.try_from(bits).unwrap();
 
-    pub pure fn index_u32(self) -> u32 = self.index_31.as(u32);
+    pub pure fn index_u32(self) -> u32 {
+        self match {
+            .local { index } or .imported { index } => index.as(u32),
+        }
+    }
 }

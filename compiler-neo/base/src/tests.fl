@@ -32,15 +32,21 @@ test packed_layouts_and_disk_handle {
     std.panic.assert_eq(Type.size_of(Digest128), 16usize);
     std.panic.assert_eq(Type.size_of(Digest256), 32usize);
 
-    let loc? = DiskHandle.local(42u32) else { std.panic.panic("expected local handle"); }
-    std.panic.assert(not loc.is_import);
+    let loc? = DiskHandle.local_at(42u32) else { std.panic.panic("expected local handle"); }
+    std.panic.assert(loc matches .local { ... });
     std.panic.assert_eq(loc.index_u32(), 42u32);
     std.panic.assert_eq(DiskHandle.from_u32(loc.to_u32()), loc);
 
-    let imp? = DiskHandle.imported(7u32) else { std.panic.panic("expected import handle"); }
-    std.panic.assert(imp.is_import);
+    let imp? = DiskHandle.imported_at(7u32) else { std.panic.panic("expected import handle"); }
+    std.panic.assert(imp matches .imported { ... });
     std.panic.assert_eq(imp.index_u32(), 7u32);
     std.panic.assert_eq(DiskHandle.from_u32(imp.to_u32()), imp);
+
+    std.panic.assert_eq(imp.to_u32(), 0x8000_0007u32);
+    std.panic.assert_eq(DiskHandle.local_at(DiskHandle.MAX_INDEX).unwrap().to_u32(), 0x7FFF_FFFFu32);
+    std.panic.assert_eq(DiskHandle.imported_at(DiskHandle.MAX_INDEX).unwrap().to_u32(), u32.MAX);
+    std.panic.assert(DiskHandle.local_at(0x8000_0000u32).is_none());
+    std.panic.assert(DiskHandle.imported_at(0x8000_0000u32).is_none());
 }
 
 test op_postfix_validation {
