@@ -116,59 +116,85 @@ fn leaves(
     }
 }
 
-fn variant_payloads(b: *Binder, id: HirNodeId, out: *Vec<TermId>) -> !ElabErr void {
-    let h = b.input.hir.*;
-    let n = h.node(id).unwrap();
-    let count = n.children.len_usize();
+-- A variant has one logical list of payload fields. In particular,
+-- selector bits and unnamed pattern segments never occupy field slots.
+struct VariantField {
+    name: ?luna_base.SymId,
+    node: HirNodeId,
+}
 
-    if count == 0usize or n.flags == 5u16 {
+derive Copy, Clone for VariantField;
+
+struct VariantPayload {
+    named: bool,
+    children: Vec<VariantField> = Vec<VariantField>.new(),
+}
+
+fn variant_payload(input: UnitInput, id: HirNodeId) -> !ElabErr VariantPayload {
+    let h = input.hir;
+    let n = h.node(id).unwrap();
+    var result = VariantPayload { named: n.flags == 2u16 }
+    return result while n.children.is_empty() or n.flags == 5u16;
+    if n.flags == 4u16 {
+        let first = h.child(id, 0usize).ok_or(ElabErr.InvalidPattern)!;
+        let .pattern(pat) = h.element(first).unwrap() else { return error ElabErr.InvalidPattern; }
+        let segments = h.node(first).unwrap().children;
+        if h.pat_tag(pat) != .bitvec_pat {
+            return error ElabErr.InvalidPattern while not segments.is_empty();
+            return result;
+        }
+        for i in 0usize..segments.len_usize() {
+            let edge = h.child(first, i).ok_or(ElabErr.InvalidPattern)!;
+            let .pattern(part) = h.element(edge).unwrap() else { return error ElabErr.InvalidPattern; }
+            if h.pat_tag(part) != .typed_pat {
+                return error ElabErr.InvalidPattern while not h.node(edge).unwrap().children.is_empty();
+                continue;
+            }
+            let binding = h.child(edge, 0usize).ok_or(ElabErr.InvalidPattern)!;
+            let .pattern(key) = h.element(binding).unwrap() else { return error ElabErr.InvalidPattern; }
+            continue while h.pat_tag(key) == .wild;
+            return error ElabErr.InvalidPattern while h.pat_tag(key) != .binding;
+            let name = h.node(binding).unwrap().name.ok_or(ElabErr.InvalidPattern)!;
+            let ty = h.child(edge, 1usize).ok_or(ElabErr.InvalidPattern)!;
+            result.children.push(VariantField { name: name, node: ty });
+        }
+        result.named = not result.children.is_empty();
+        return result;
+    }
+
+    for i in 0usize..n.children.len_usize() {
+        let child = h.child(id, i).ok_or(ElabErr.InvalidPattern)!;
+        let field = h.node(child).unwrap();
+        let ty = if field.element matches .clause(.field) {
+            h.child(child, 0usize).ok_or(ElabErr.InvalidPattern)!
+        } else {
+            child
+        }
+        result.children.push(VariantField { name: field.name, node: ty });
+    }
+    result
+}
+
+fn variant_payloads(b: *Binder, id: HirNodeId, out: *Vec<TermId>) -> !ElabErr void {
+    let payload = variant_payload(b.input.*, id)!;
+    let count = payload.children.len();
+    if count == 0usize {
         out.push(TermId.ty_unit);
         return;
     }
-
-    let first = b.child(id, 0usize)!;
-    if count == 1usize and h.element(first).unwrap() matches .expr(_) {
-        out.push(b.resolve(first)!);
+    if count == 1usize and not payload.named {
+        out.push(b.resolve(payload.children.get(0usize).unwrap().node)!);
         return;
     }
 
     var row = Vec<u32>.new();
-    row.push(0u32);
-    if n.flags == 4u16 {
-        let .pattern(pat) = h.element(first).unwrap() else { return error ElabErr.InvalidPattern; }
-
-        if h.pat_tag(pat) == .bitvec_pat {
-            for i in 0usize..h.node(first).unwrap().children.len_usize() {
-                let edge = b.child(first, i)!;
-                let .pattern(p) = h.element(edge).unwrap() else { return error ElabErr.InvalidPattern; }
-
-                if h.pat_tag(p) == .typed_pat {
-                    let var_name = h.node(b.child(edge, 0usize)!).unwrap().name;
-                    row.push(var_name.unwrap_or(luna_base.SymId.empty).raw_u32());
-                    row.push(b.resolve(b.child(edge, 1usize)!)!.raw_u32());
-                } else {
-                    return error ElabErr.InvalidPattern while not h.node(edge).unwrap().children.is_empty();
-                }
-            }
-        } else {
-            return error ElabErr.InvalidPattern while not h.node(first).unwrap().children.is_empty();
-        }
-    } else {
-        for i in 0usize..count {
-            let child = b.child(id, i)!;
-            let field = h.node(child).unwrap();
-            let ty = if field.element matches .clause(.field) { b.child(child, 0usize)! } else { child }
-            row.push(field.name.unwrap_or(luna_base.SymId.empty).raw_u32());
-            row.push(b.resolve(ty)!.raw_u32());
-        }
+    row.push(count.as(u32));
+    for i in 0usize..count {
+        let field = payload.children.get(i).unwrap();
+        row.push(field.name.unwrap_or(luna_base.SymId.empty).raw_u32());
+        row.push(b.resolve(field.node)!.raw_u32());
     }
-
-    if row.len() == 1usize {
-        out.push(TermId.ty_unit);
-    } else {
-        row.set(0usize, ((row.len() - 1usize) / 2usize).as(u32));
-        out.push(b.fc.*.pool.intern(RawTermTag.record, 0u32, row.as_slice()));
-    }
+    out.push(b.fc.*.pool.intern(RawTermTag.record, 0u32, row.as_slice()));
 }
 
 fn fields(binder: *Binder, layout: ?NominalKind) -> !ElabErr TermId {

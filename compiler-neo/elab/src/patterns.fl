@@ -21,16 +21,6 @@ use luna_resolution.{normalize_assoc_type, observe_pattern_view}
 use std.prelude.*;
 use unit_elab.ElabErr;
 
-fn payload_type(fc: *Fcu<>, file: input.UnitInput, decl: DeclId, edge: HirNodeId) -> !ElabErr TermId {
-    let h = file.hir;
-    let node = h.element(edge).unwrap() match {
-        .clause(.field) => h.child(edge, 0usize).ok_or(ElabErr.InvalidType)!,
-        .pattern(p) if h.pat_tag(p) == .typed_pat => h.child(edge, 1usize).ok_or(ElabErr.InvalidType)!,
-        _ => edge,
-    }
-    sigs.resolve_type(fc, file, decl, node)
-}
-
 -- The first alternative owns the locals. Later alternatives rebind
 -- those slots in their own lexical order and must use each exactly once.
 struct Alternatives {
@@ -96,19 +86,23 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         }
     }
 
-    fn payload_field(*self, t: TypeRef, decl: DeclId, v: HirNode, index: usize) -> !ElabErr TypeRef {
+    fn payload_field(
+        *self,
+        t: TypeRef,
+        decl: DeclId,
+        v: *infra_headers.VariantPayload,
+        index: usize,
+    ) -> !ElabErr TypeRef {
         let source = self.input.*.for_decl(decl).ok_or(ElabErr.UnknownName)!;
-        let field = source.hir.edge(v.children, index).ok_or(ElabErr.InvalidPattern)!;
-        let raw = payload_type(fc, source, decl, field)!;
+        let field = v.children.get(index).ok_or(ElabErr.InvalidPattern)!;
+        let raw = sigs.resolve_type(fc, source, decl, field.node)!;
         let args = self.nominal_arguments(t)!;
         fc.pool.try_instantiate(TypeRef.with_env(raw, t.env), args.as_slice()).unwrap()
     }
 
-    fn payload_index(*self, decl: DeclId, v: HirNode, key: SymId) -> !ElabErr usize {
-        let source = self.input.*.for_decl(decl).ok_or(ElabErr.UnknownName)!;
-        for i in 0usize..v.children.len_usize() {
-            let field = source.hir.edge(v.children, i).ok_or(ElabErr.InvalidPattern)!;
-            return i while source.hir.node(field).unwrap().name == key;
+    fn payload_index(*self, v: *infra_headers.VariantPayload, key: SymId) -> !ElabErr usize {
+        for i in 0usize..v.children.len() {
+            return i while v.children.get(i).unwrap().name == key;
         }
         error ElabErr.InvalidPattern
     }
@@ -125,31 +119,24 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         value: TypeRef,
         name: SymId,
         .target: ?HirNodeId = null,
-    ) -> !ElabErr Tuple<DeclId, u32, HirNode, u32> {
+    ) -> !ElabErr Tuple<DeclId, u32, infra_headers.VariantPayload, u32> {
         let decl? = self.nominal(value.core) else { return error ElabErr.InvalidPattern; }
         let scope? = self.input.*.for_decl(decl) else { return error ElabErr.UnknownName; }
         let owner = scope.owner(decl).unwrap();
         var variants = Vec<HirNodeId>.new();
         infra_headers.leaves(scope, owner.node, variants.ref, 0u32)!;
-        var found: ?HirNode = null;
+        var found: ?HirNodeId = null;
         var index = 0u32;
         for i in 0usize..variants.len() {
             let id = variants.get(i).unwrap();
-            var entry = scope.hir.node(id).unwrap();
+            let entry = scope.hir.node(id).unwrap();
             continue while entry.name != name or (target.is_some() and target != id);
             return error ElabErr.Ambiguous while found.is_some();
             index = i.as(u32);
-            if entry.flags == 5u16 {
-                entry.children = luna_base.ExtraSlice.EMPTY;
-            }
-            if entry.flags == 4u16 {
-                let edge = scope.hir.child(id, 0usize).ok_or(ElabErr.InvalidPattern)!;
-                entry.children = scope.hir.node(edge).unwrap().children;
-            }
-            found = entry;
+            found = id;
         }
         let variant? = found else { return error ElabErr.InvalidPattern; }
-        (decl, index, variant, variants.len().as(u32))
+        (decl, index, infra_headers.variant_payload(scope, variant)!, variants.len().as(u32))
     }
 
     -- The selected view and its associated tag type belong to the
@@ -240,7 +227,8 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
     ) -> !ElabErr PatId {
         let head = if kind == .symbol { n } else { self.node(self.child(n, 0usize)!) }
         let name? = head.name else { return error ElabErr.InvalidPattern; }
-        let (tags, witness, stable) = self.variant_domain(subject, domains)!;
+        let shape = self.value_operand(subject).ok_or(ElabErr.InvalidType)!;
+        let (tags, witness, stable) = self.variant_domain(shape, domains)!;
         let (decl, index, v, count) = self.variant(tags, name)! {
             .InvalidPattern => {
                 let _ = self.missing_member(self.site.*, tags, name, "variant");
@@ -263,10 +251,10 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         }
 
         let named = kind == .app_struct;
-        return error ElabErr.InvalidPattern while named != (v.flags == 2u16);
+        return error ElabErr.InvalidPattern while named != v.named;
         var fields = Vec<?PatId>.new();
 
-        for i in 0usize..v.children.len_usize() {
+        for i in 0usize..v.children.len() {
             fields.push(null);
         }
 
@@ -279,7 +267,7 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                 let .pattern(p) = property.element else { return error ElabErr.InvalidPattern; }
                 let tag = self.input.hir.*.pat_tag(p).unwrap();
                 continue while (tag matches .struct_rest or .range_pat) and property.children.is_empty();
-                at = self.payload_index(decl, v, property.name.ok_or(ElabErr.InvalidPattern)!)!;
+                at = self.payload_index(v.ref, property.name.ok_or(ElabErr.InvalidPattern)!)!;
 
                 if tag == .property {
                     child = self.child(property, 0usize)!;
@@ -288,8 +276,8 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
 
             return error ElabErr.InvalidPattern while at >= fields.len()
                 or fields.get(at).unwrap().is_some();
-            let t = self.payload_field(tags, decl, v, at)!;
-            self.partial_move(subject, t, child)!;
+            let t = self.payload_field(tags, decl, v.ref, at)!;
+            self.partial_move(shape, t, child)!;
             fields[at].* = self.pattern(child, t, domains)!;
         }
 
@@ -1278,4 +1266,39 @@ test negation_and_then_patterns_execute_inner_matches_with_lexical_subjects {
     std.panic.assert_eq(literals.literal_index(body.ref, ExprId.new(0u32).unwrap()).unwrap(), 42u64);
     let wrong = expr_tests.program("fn run(x:u8) -> u8 { x match { not y => y, _ => 0u8, } }", code.ref);
     std.panic.assert(wrong matches error _);
+}
+
+test encoded_variant_fields_exclude_selectors_and_preserve_declaration_order {
+    var code = 0u16;
+    let prefix = "enum Word { data: 0b0101 (head:u8) 1001 (tail:u16), empty = 0, } ";
+    let good =
+        "fn run(x:u8,y:u16) -> u16 { let w=Word.data {tail:y,head:x}; "
+        "w match { .data {tail,head:_} => tail, .empty => 0u16, } }";
+    let body = expr_tests.program(std.fmt.format("{}{}", prefix, good).as_str(), code.ref).unwrap();
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.variant_op));
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.match_op));
+    let bad = "fn run(w:Word) -> bool { w matches .data {wrong:_} }";
+    std
+        .panic
+        .assert(
+            expr_tests.program(std.fmt.format("{}{}", prefix, bad).as_str(), code.ref)
+                matches error ElabErr.InvalidPattern,
+        );
+    let mismatch = "fn run(x:u8,y:u16) -> Word { Word.data {head:y,tail:x} }";
+    std
+        .panic
+        .assert(
+            expr_tests.program(std.fmt.format("{}{}", prefix, mismatch).as_str(), code.ref)
+                matches error ElabErr.TypeMismatch,
+        );
+}
+
+test encoded_variant_lookup_sees_the_nominal_under_reachability {
+    var code = 0u16;
+    let text =
+        "enum Choice where T { some(T), none, } "
+        "fn borrow(x:*i32) -> &x Choice<*i32> { .some(x) } "
+        "fn run(x:*i32) -> &x *i32 { borrow(x) match { .some(p) => p, .none => x, } }";
+    let body = expr_tests.program(text, code.ref).unwrap();
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.match_op));
 }

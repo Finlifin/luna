@@ -178,17 +178,8 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
             let key = variants.get(i).unwrap();
             let item = file.hir.node(key).unwrap();
             let symbol = item.name.ok_or(ElabErr.InvalidDeclaration)!;
-            let arity = item.flags match {
-                5u16 => 0usize,
-                4u16 =>
-                    file
-                        .hir
-                        .node(file.hir.child(key, 0usize).ok_or(ElabErr.InvalidDeclaration)!)
-                        .unwrap()
-                        .children
-                        .len_usize(),
-                _ => item.children.len_usize(),
-            }
+            let payload = infra_headers.variant_payload(file, key)!;
+            let arity = payload.children.len();
 
             self.unit.*.budgets.spend(1u64 + arity.as(u64))!;
             var fields = Vec<luna_body_ir.PatId>.new();

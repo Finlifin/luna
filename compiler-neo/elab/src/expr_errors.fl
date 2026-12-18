@@ -170,7 +170,8 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     }
 
     fn constructor(*self, n: HirNode, t: TypeRef, name: SymId, args: ?HirNode) -> !ElabErr ExprId {
-        let (id, index, entry, _) = self.variant(t, name)! {
+        let target = self.value_operand(t).ok_or(ElabErr.InvalidType)!;
+        let (id, index, entry, _) = self.variant(target, name)! {
             .InvalidPattern => {
                 let _ = self.missing_member(self.site.*, t, name, "variant");
 
@@ -179,7 +180,7 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             err => return error err,
         }
 
-        let count = entry.children.len_usize();
+        let count = entry.children.len();
         if args is call? do {
             return error ElabErr.InvalidCall while call.children.len_usize() != count + 1usize;
 
@@ -197,17 +198,17 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 var source = self.child(call, i + 1usize)!;
                 var at = i;
 
-                if entry.flags == 2u16 {
+                if entry.named {
                     let field = self.node(source);
-                    at = self.payload_index(id, entry, field.name.ok_or(ElabErr.InvalidCall)!)!;
+                    at = self.payload_index(entry.ref, field.name.ok_or(ElabErr.InvalidCall)!)!;
                     source = self.child(field, 0usize)!;
                 }
 
                 return error ElabErr.InvalidCall while values.get(at).unwrap().is_some();
-                let kind = self.payload_field(t, id, entry, at)!;
+                let kind = self.payload_field(target, id, entry.ref, at)!;
                 var value = self.check(source, kind)!;
 
-                if entry.flags == 2u16 {
+                if entry.named {
                     value = self.materialize(n, value)!.append(steps.ref);
                 }
 
