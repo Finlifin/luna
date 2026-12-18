@@ -783,3 +783,35 @@ test inherited_supertrait_view_uses_the_selected_override_and_rejects_its_siblin
     let valid = std.fmt.format("{}{{ self.left }} }}", interface);
     repair(7304u16, invalid.as_str(), valid.as_str());
 }
+
+test opaque_value_origins_cross_private_boundaries_and_respect_explicit_roots {
+    repair(
+        7306u16,
+        "fn id(x:T) -> T where T { x } pub fn escape(value:u32) -> *u32 { id(value.ref) }",
+        "fn id(x:T) -> T where T { x } pub fn relay(value:*u32) -> &value *u32 { id(value) }",
+    );
+    repair(
+        7304u16,
+        "pub fn choose(a:T,b:T) -> &a T where T { b }",
+        "pub fn choose(a:T,b:T) -> &a T where T { a }",
+    );
+}
+
+test opaque_values_preserve_element_origins_not_the_address_of_the_cell {
+    let read = "pub fn read(p:*T) -> T where T; ";
+    let bad = std.fmt.format("{}pub fn relay(y:*u32) -> *u32 {{ read(y.ref) }}", read);
+    let ok = std.fmt.format("{}pub fn relay(y:*u32) -> &y *u32 {{ read(y.ref) }}", read);
+    repair(7304u16, bad.as_str(), ok.as_str());
+    repair(
+        7304u16,
+        "pub fn read(p:*T) -> *T where T { p }",
+        "pub fn read(p:*T) -> T where T; pub fn relay(y:u32) -> u32 { read(y.ref) }",
+    );
+    repair(
+        7304u16,
+        "pub fn access(x:T,y:*u32) -> T where T { x } "
+        "pub fn expose(x:str,n:u32) -> str { access(x,n.ref) }",
+        "pub fn access(x:T,y:*u32) -> T where T { x } "
+        "pub fn expose(x:str,n:u32) -> &x str { access(x,n.ref) }",
+    );
+}

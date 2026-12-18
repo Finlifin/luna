@@ -69,7 +69,9 @@ where
             and write(.heap, .external)
             and system(),
 {
-    return true while borrowed(fc.pool, ty.core) or depth >= 64u32;
+    return true while borrowed(fc.pool, ty.core)
+        or element_origins.open_parameter(fc.pool, ty.core)
+        or depth >= 64u32;
     let tag = fc.pool.tag_of(ty.core);
     if (tag matches .optional or .lift_op) {
         let child = TermId.from_raw(fc.pool.data_of(ty.core)).unwrap();
@@ -675,8 +677,8 @@ impl Analysis {
             -- An opaque effect bound does not widen a declared return
             -- path. Relocate those paths below, retaining projections and
             -- excluding inputs the signature does not borrow from.
-            -- Transported values add origins. Only a declared return
-            -- bound can exclude other opaque arguments.
+            -- A closed set of element source slots follows directly
+            -- from the type. A closure may carry additional captures.
             var infer_result = true;
             for i in 0usize..d.facts.len() {
                 if not d.parametric_returns and d.facts.get(i).unwrap().action == .returned {
@@ -707,8 +709,12 @@ impl Analysis {
         -- Resolve every formal against the entry generation. Two kills
         -- in a single footprint may designate overlapping actuals.
         var pending = Vec<Fact>.new();
+        let scalar =
+            d.transports_elements and element_origins.scalar(fc.pool, body.ty_of(id).unwrap().core);
         for i in 0usize..d.facts.len() {
-            self.relocate(graph, site, id, d.facts.get(i).unwrap(), pending.ref)!;
+            let fact = d.facts.get(i).unwrap();
+            continue while scalar and fact.action == .returned;
+            self.relocate(graph, site, id, fact, pending.ref)!;
         }
 
         -- Include newly connected dependencies in invalidation.

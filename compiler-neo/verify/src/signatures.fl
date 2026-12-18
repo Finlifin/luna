@@ -19,6 +19,7 @@ struct Signature {
     errors: ErrorRowId = ErrorRowId.EMPTY,
     effects: EffectRowId = EffectRowId.EMPTY,
     declares_reach: bool = false,
+    transports_elements: bool = false,
     views: Vec<TermId> = Vec<TermId>.new(),
     returns: Vec<Place>,
     missing: Vec<Place> = Vec<Place>.new(),
@@ -98,7 +99,14 @@ impl Signature {
                 and sig.function.is_some()
                 and contracts.boundary(fc, id)
         {
-            sig.returns = closure_origins(fc, sig.result.unwrap(), sig.function.unwrap())!;
+            let result = sig.result.unwrap();
+            let callable = sig.function.unwrap();
+            sig.returns = closure_origins(fc, result, callable)!;
+            let closure = not sig.returns.is_empty();
+            let qualified = term(fc.pool, callable, 0usize)!;
+            let transported = element_origins.transport(fc, qualified, callable)!;
+            sig.transports_elements = not transported.is_empty() and not closure;
+            sig.returns.extend_from_slice(transported.as_slice());
         }
         sig
     }

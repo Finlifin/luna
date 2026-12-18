@@ -1,0 +1,150 @@
+{-
+    Only actual value fields transport an opaque type parameter. A type
+    argument can be phantom, and a pointer in the result is a fresh
+    borrowing obligation rather than the element stored behind it.
+-}
+use luna_body_ir.ExprId;
+use luna_fcu.Fcu;
+use luna_pool.{RawTermTag, SemanticPool, TermId, TypeRef}
+use passes.VerifyErr;
+use places.Place;
+use signatures.term;
+use std.prelude.*;
+
+fn open_parameter(pool: *SemanticPool<>, item: TermId) -> bool {
+    return false while not (pool.tag_of(item) matches .bound or .bound_large);
+    pool.sort(item) == .ty
+}
+
+fn scalar(pool: *SemanticPool<>, result: TermId) -> bool {
+    var item = result;
+    for _ in 0usize..128usize {
+        pool.tag_of(item) match {
+            .optional or .lift_op => {
+                let inner? = TermId.from_raw(pool.data_of(item)) else { return false; }
+                item = inner;
+            },
+            .primitive_bitvec => return true,
+            .primitive => return item != TermId.ty_str and item != TermId.ty_memory_view,
+            _ => return false,
+        }
+    }
+    false
+}
+
+fn fields(fc: *Fcu<>, t: TermId) -> !VerifyErr Vec<TermId> {
+    var items = Vec<TermId>.new();
+    let pool = fc.pool;
+    pool.tag_of(t) match {
+        .optional or .lift_op => {
+            items.push(TermId.from_raw(pool.data_of(t)).ok_or(VerifyErr.CfgMalformed)!);
+        },
+        .refinement or .effect_qualified => items.push(term(pool, t, 0usize)!),
+        .error_qualified or .deferred_error_result => {
+            -- Both success and failure payloads can transport a generic
+            -- element. A count word or an effect is never a value field.
+            for i in 0usize..pool.extra_slice(t).len_usize() {
+                if pool.extra_is_term(t, i) {
+                    items.push(term(pool, t, i)!);
+                }
+            }
+        },
+        .record => {
+            let n = pool.extra_word(t, 0usize).ok_or(VerifyErr.CfgMalformed)!;
+            for i in 0usize..n.as(usize) {
+                items.push(term(pool, t, 2usize + 2usize * i)!);
+            }
+        },
+        .nominal or .normal_form_type => {
+            let stored = luna_resolution.resource_fields(fc, TypeRef.pure_core(t), .all_layouts = true)! {
+                _ => return items,
+            }
+            for i in 0usize..stored.len() {
+                items.push(stored.get(i).unwrap().core);
+            }
+        },
+        _ => {},
+    }
+    items
+}
+
+fn parameters(fc: *Fcu<>, result: TermId) -> !VerifyErr Vec<TermId> {
+    var out = Vec<TermId>.new();
+    var pending = Vec<TermId>.new();
+    var seen = Vec<TermId>.new();
+    pending.push(result);
+    while pending.pop() is item? do {
+        continue while seen.as_slice().contains(item.ref);
+        return error VerifyErr.CfgMalformed while seen.len() >= 4096usize;
+        seen.push(item);
+        if open_parameter(fc.pool, item) {
+            out.push(item);
+            continue;
+        }
+        let owned = fields(fc, item)!;
+        pending.extend_from_slice(owned.as_slice());
+    }
+    out
+}
+
+struct Input {
+    ty: TermId,
+    path: Place,
+}
+
+derive Clone, Copy for Input;
+
+fn transport(fc: *Fcu<>, result: TermId, function: TermId) -> !VerifyErr Vec<Place> {
+    var roots = Vec<Place>.new();
+    let keys = parameters(fc, result)!;
+    return roots while keys.is_empty();
+    let pool = fc.pool;
+    let count = pool.extra_word(function, 1usize).ok_or(VerifyErr.CfgMalformed)!;
+    let site = ExprId.new(0u32).unwrap();
+    var paths = Vec<Input>.new();
+    var fuel = 65536usize;
+    for i in 0usize..count.as(usize) {
+        let formal = term(pool, function, i + 2usize)!;
+        let indirect = pool.tag_of(formal) == RawTermTag.pointer;
+        let input = if indirect {
+            TermId.from_raw(pool.data_of(formal)).ok_or(VerifyErr.CfgMalformed)!
+        } else {
+            formal
+        }
+        let p = Place { root: .param, ordinal: i.as(u32) }
+        paths.push(Input { ty: input, path: p });
+        while paths.pop() is current? do {
+            return error VerifyErr.MemoryBudgetExceeded(site) while fuel == 0usize;
+            fuel -= 1usize;
+            let t = current.ty;
+            if keys.as_slice().contains(t.ref) {
+                let origin = if indirect { current.path.pointee(site)! } else { current.path }
+                if not roots.as_slice().contains(origin.ref) {
+                    roots.push(origin);
+                }
+                continue;
+            }
+            let tag = pool.tag_of(t);
+            let field = tag matches .nominal or .normal_form_type or .record;
+            let children = fields(fc, t)!;
+            for j in 0usize..children.len() {
+                let child = children.get(j).unwrap();
+
+                -- Reject paths wider than Place only when the omitted
+                -- branch would contribute a real source to the result.
+                if field and (current.path.depth >= 4u32 or j > 255usize) {
+                    let nested = parameters(fc, child)!;
+                    for k in 0usize..nested.len() {
+                        let key = nested.get(k).unwrap();
+                        return error VerifyErr
+                            .MemoryBudgetExceeded(site) while keys.as_slice().contains(key.ref);
+                    }
+                    continue;
+                }
+                let next = if field { current.path.project(j.as(u32), site)! } else { current.path }
+                paths.push(Input { ty: child, path: next });
+            }
+        }
+    }
+    roots
+}

@@ -66,6 +66,7 @@ struct Draft {
     facts: Vec<Fact> = Vec<Fact>.new(),
     default_bound: bool = false,
     parametric_returns: bool = false,
+    transports_elements: bool = false,
     required_callbacks: Vec<u32> = Vec<u32>.new(),
 }
 
@@ -160,7 +161,9 @@ impl Draft {
     }
 
     fn add_returns(*self, sig: *Signature) {
-        self.parametric_returns.* = not sig.declares_reach.* and not sig.returns.is_empty();
+        self.transports_elements.* = sig.transports_elements.*;
+        self.parametric_returns.* =
+            not sig.declares_reach.* and not sig.transports_elements.* and not sig.returns.is_empty();
         for i in 0usize..sig.returns.len() {
             self.facts.push(Fact { action: .returned, place: sig.returns.get(i).unwrap() });
         }
