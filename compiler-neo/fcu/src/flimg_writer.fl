@@ -85,6 +85,7 @@ fn set_header(
     abi: Digest128,
     merkle: Digest256,
     table_hash: Digest128,
+    vector_binding: u32,
 ) -> !FlimgErr void {
     let page = buf.slice(0usize, FLIMG_PAGE_BYTES).unwrap();
     var writer = Cursor.new(page);
@@ -109,6 +110,9 @@ fn set_header(
         put(writer.ref, 8usize, d.entry_count)!;
     }
 
+    -- First reserved word after the section directory. One plus the
+    -- image-local storage declaration index, or zero when absent.
+    put(writer.ref, 4usize, vector_binding.as(u64))!;
     var digest = Digest128.hash_bytes(page).bytes;
     writer.seek(56usize)! {
         _ => return error FlimgErr.InvalidRecord,
@@ -135,7 +139,7 @@ impl Archive {
         align(pos, FLIMG_PAGE_BYTES)
     }
 
-    pub fn finish(*self, abi: Digest128) -> !FlimgErr Vec<u8> {
+    pub fn finish(*self, abi: Digest128, .vector_binding: u32 = 0u32) -> !FlimgErr Vec<u8> {
         let length = self.payload_size()!;
         let chunks = align(length, FLIMG_VERIFY_CHUNK_BYTES)! / FLIMG_VERIFY_CHUNK_BYTES;
         let first = align(FLIMG_PAGE_BYTES + 16usize * chunks, FLIMG_VERIFY_CHUNK_BYTES)!;
@@ -158,7 +162,7 @@ impl Archive {
             }
         }
         pad(out.ref, end);
-        fill_integrity(out.as_slice(), entries.as_slice(), first, chunks, abi)!;
+        fill_integrity(out.as_slice(), entries.as_slice(), first, chunks, abi, vector_binding)!;
         out
     }
 }
@@ -169,6 +173,7 @@ fn fill_integrity(
     first: usize,
     chunks: usize,
     abi: Digest128,
+    vector_binding: u32,
 ) -> !FlimgErr void {
     let hashes = buf.slice(FLIMG_PAGE_BYTES, FLIMG_PAGE_BYTES + chunks * 16usize).unwrap();
     var cursor = Cursor.new(hashes);
@@ -188,8 +193,9 @@ fn fill_integrity(
         tree.write_u64(d.byte_len);
         tree.write_u64(d.entry_count);
     }
+    tree.write_u32(vector_binding);
     tree.write_bytes(hashes);
-    set_header(buf, dirs, abi, tree.finish_256(), checksum)
+    set_header(buf, dirs, abi, tree.finish_256(), checksum, vector_binding)
 }
 
 -- Exclusive creation in the destination directory protects concurrent

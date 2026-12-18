@@ -25,7 +25,7 @@ pub fn compiler_abi_hash(target: TargetSpec) -> Digest128 {
     var h = Blake3Hasher.new();
     h
         .write_str(
-            "luna.flimg.v4/8-24/1-31/term72-int2/decl80-const1-attrs3-contract2-owner1-vector1/"
+            "luna.flimg.v4/8-24/1-31/term72-int2/decl80-const1-attrs3-contract2-owner1-vector2/"
             "summary96-verified2-paths/bir6/impl20/dual-csr1/synth1",
         );
     h
@@ -183,7 +183,16 @@ impl:image_access Fcu<.A = A, .allocator = alloc> where A :- Allocator, quote al
         archive.add(encode_deps(deps.ref)!)!;
         archive.add(bodies)!;
         archive.add(cold)!;
-        let data = archive.finish(compiler_abi_hash(self.target.*))!;
+
+        -- Imported definitions retain their original image and must not
+        -- be republished under a second declaration identity.
+        var vector_binding = 0u32;
+        if table.vector_storage.* is storage? do {
+            if table.local_index(storage) is i? do {
+                vector_binding = i.as(u32) + 1u32;
+            }
+        }
+        let data = archive.finish(compiler_abi_hash(self.target.*), .vector_binding = vector_binding)!;
         publish(out_path, data.ref)
     }
 
@@ -223,6 +232,16 @@ impl:image_access Fcu<.A = A, .allocator = alloc> where A :- Allocator, quote al
         img.lane = 128u8 + self.mounted_images.len().as(u8);
         img.decl_base = base;
 
+        -- Check the one indexed record before publication. Other pages,
+        -- including bodies, remain demand-verified.
+        var storage = registration.as_ptr().vector_storage.*;
+        if img.vector_binding != 0u32 {
+            return error FlimgErr.InvalidRecord while storage.is_some();
+            let index = img.vector_binding - 1u32;
+            let _ = img.decl_view(index)!;
+            storage = DeclId.new(base + index).ok_or(FlimgErr.InvalidHandle)!;
+        }
+
         let lane = mapped_lane(img.ref, self.mounted_images.as_slice(), base, self.strings)!;
         self.mounted_images.try_reserve(1usize)! {
             _ => return error FlimgErr.ImageTooLarge,
@@ -240,5 +259,6 @@ impl:image_access Fcu<.A = A, .allocator = alloc> where A :- Allocator, quote al
         -- The registration guard still owns the write lock. Reborrow the
         -- inline table after growing the pool and image directory.
         self.decls.storage.get_mut().base.* = end;
+        self.decls.storage.get_mut().vector_storage.* = storage;
     }
 }

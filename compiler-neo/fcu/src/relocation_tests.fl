@@ -11,6 +11,46 @@ use luna_body_ir.{BodyIrBuilder, LocalMeta}
 use luna_pool.{RawTermTag, RuntimeAtom, TermId, TypeRef}
 use std.prelude.*;
 
+fn save_vector(path: str, module: u32) -> !FlimgErr Digest256 {
+    var source = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let name = source.ref.strings.intern("opaque").unwrap();
+    let decoy = source.ref.decls.add(.name = name);
+    let storage = source.ref.decls.add(.name = name, .module = module);
+    let empty = Slice<TermId>.empty();
+    std.panic.assert(source.ref.decls.set_fields(storage, empty, .kind = .vector));
+    std.panic.assert(not source.ref.decls.set_fields(decoy, empty, .kind = .vector));
+    std.panic.assert(not source.ref.decls.set_fields(storage, empty, .kind = .structure));
+    source.export_flimg(PackageId.new(0u16).unwrap(), path)
+}
+
+test vector_binding_relocates_once_and_refuses_duplicate_registration {
+    let a = std.fmt.format("/tmp/luna-storage-a-{}.flimg", std.process.id());
+    let b = std.fmt.format("/tmp/luna-storage-b-{}.flimg", std.process.id());
+    let c = std.fmt.format("/tmp/luna-storage-c-{}.flimg", std.process.id());
+    let base = save(a.as_str(), "opaque").unwrap();
+    let first = save_vector(b.as_str(), 1u32).unwrap();
+    let other = save_vector(c.as_str(), 2u32).unwrap();
+
+    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    fc.mount_upstream_flimg(a.as_str(), base).unwrap();
+    std.panic.assert(fc.simd_storage().is_none());
+    fc.mount_upstream_flimg(b.as_str(), first).unwrap();
+    let storage = DeclId.new(2u32).unwrap();
+    std.panic.assert(fc.simd_storage() == storage);
+    std.panic.assert(fc.metadata(storage).unwrap().kind == .vector);
+    std.panic.assert(fc.metadata(DeclId.new(1u32).unwrap()).unwrap().kind == .structure);
+    fc.mount_upstream_flimg(b.as_str(), first).unwrap();
+    std.panic.assert(fc.mount_upstream_flimg(c.as_str(), other) matches error FlimgErr.InvalidRecord);
+    std.panic.assert(fc.simd_storage() == storage);
+    std.panic.assert_eq(fc.ref.decls.first_local(), 3u32);
+    let decoy = fc.ref.decls.add();
+    std.panic.assert(not fc.ref.decls.set_fields(decoy, Slice<TermId>.empty(), .kind = .vector));
+
+    std.fs.remove_file(a.as_str()).unwrap();
+    std.fs.remove_file(b.as_str()).unwrap();
+    std.fs.remove_file(c.as_str()).unwrap();
+}
+
 fn record(fc: *Fcu<>, name: SymId) -> TermId {
     let row = [1u32, name.raw_u32(), TermId.ty_i32.raw_u32()];
     fc.pool.intern(RawTermTag.record, 0u32, row.as_slice())

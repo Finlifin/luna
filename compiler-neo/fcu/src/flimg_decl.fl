@@ -306,6 +306,12 @@ impl:decl_access MappedFlimg {
         return error FlimgErr.InvalidHandle while index.as(u64) >= d.entry_count;
         let v = self.view(.decl_table, index.as(usize) * STRIDE, STRIDE)!;
         let attributes = col(v, 4usize);
+
+        -- Check both directions on every view. An unindexed duplicate
+        -- must never acquire the role, even in a correctly hashed file.
+        let vector = attributes % PACKAGE_SOURCE == role(.vector);
+        return error FlimgErr.InvalidRecord while vector != (index + 1u32 == self.vector_binding.*)
+            or (vector and col(v, 6usize) != 0u32);
         return error FlimgErr.InvalidRecord while attributes >= 2u32 * INTRINSIC_ENUM;
         if attributes >= INTRINSIC_ENUM {
             return error FlimgErr.InvalidRecord while attributes % PACKAGE_SOURCE != role(.enumeration)
@@ -554,5 +560,40 @@ test v4_keeps_layout_role_and_relocates_abi_names_without_changing_flags {
     std.panic.assert_eq(fc.ref.strings.get(foreign.abi.unwrap()), "c");
     std.panic.assert(not fc.upstream(imported).unwrap().owns_source(imported).unwrap());
     std.panic.assert(not fc.ref.decls.set_c_variadic(DeclId.new(2u32).unwrap()));
+    std.fs.remove_file(path.as_str()).unwrap();
+}
+
+test indexed_vector_is_unique_even_with_valid_image_checksums {
+    let path = std.fmt.format("/tmp/luna-storage-duplicate-{}.flimg", std.process.id());
+    let abi = Digest128.hash_str("duplicate role");
+    var archive = flimg_writer.Archive.new();
+    archive.add(Section.new(.import_table, 0usize)).unwrap();
+    archive.add(Section.new(.string_pool, 0usize)).unwrap();
+    archive.add(Section.new(.term_section, 0usize)).unwrap();
+
+    -- Encode two otherwise identical vector records but authorize only
+    -- the first. A forged duplicate cannot be consumed via decl_view.
+    var decls = Section.new(.decl_table, 2usize);
+    for row in 0usize..2usize {
+        for col in 0usize..STRIDE / 4usize {
+            decls.word(if col == 4usize { role(.vector) } else { 0u32 });
+        }
+    }
+    decls.word(0u32);
+    for row in 0usize..2usize {
+        decls.word(u32.MAX);
+        decls.word(0u32);
+    }
+    archive.add(decls).unwrap();
+    archive.add(Section.new(.export_swiss_table, 0usize)).unwrap();
+    archive.add(Section.new(.impl_swiss_table, 0usize)).unwrap();
+    archive.add(Section.new(.fn_summary_section, 0usize)).unwrap();
+    archive.add(Section.new(.dep_graph_csr, 0usize)).unwrap();
+    archive.add(Section.new(.body_index_and_ir, 0usize)).unwrap();
+    archive.add(Section.new(.cold_meta, 0usize)).unwrap();
+    let data = archive.finish(abi, .vector_binding = 1u32).unwrap();
+    let image = image_tests.reopen(path.as_str(), data.ref, abi).unwrap();
+    let _ = image.decl_view(0u32).unwrap();
+    std.panic.assert(image.decl_view(1u32) matches error FlimgErr.InvalidRecord);
     std.fs.remove_file(path.as_str()).unwrap();
 }

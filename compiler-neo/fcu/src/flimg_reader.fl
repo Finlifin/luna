@@ -30,6 +30,7 @@ pub struct MappedFlimg {
     pub decl_base: u32 = 0u32,
     directory: Vec<FlimgSectionDesc>,
     chunks: usize,
+    vector_binding: u32,
 
     impl use @flimg_impl.impl_access;
     impl use @flimg_decl.decl_access;
@@ -136,6 +137,7 @@ fn verify_table(
     data: ReadView,
     header: FlimgHeader,
     directory: Slice<FlimgSectionDesc>,
+    vector_binding: u32,
 ) -> !FlimgErr usize {
     let first = directory[2usize].offset.*.as(usize);
     let count = align(data.len() - first, FLIMG_VERIFY_CHUNK_BYTES)! / FLIMG_VERIFY_CHUNK_BYTES;
@@ -155,6 +157,7 @@ fn verify_table(
         merkle.write_u64(d.byte_len);
         merkle.write_u64(d.entry_count);
     }
+    merkle.write_u32(vector_binding);
     feed(merkle.ref, table, false);
     return error FlimgErr.PackageMerkleMismatch while merkle.finish_256() != header.package_merkle;
     count
@@ -178,13 +181,20 @@ impl MappedFlimg {
             return error FlimgErr.PackageMerkleMismatch while header.package_merkle != key;
         }
         let directory = parse_directory(data)!;
-        let chunks = verify_table(data, header, directory.as_slice())!;
+        let vector_binding = uint(data, DIR_START + DIR_COUNT * 24usize, 4usize).as(u32);
+        let chunks = verify_table(data, header, directory.as_slice(), vector_binding)!;
         let first = directory[2usize].offset.*.as(usize);
         let table = directory[1usize].offset.*.as(usize);
         let bytes = MappedBytes.new(mapping, table, first, FLIMG_VERIFY_CHUNK_BYTES)! {
             _ => return error FlimgErr.InvalidRecord,
         }
-        Self { header: header, mapping: bytes, directory: directory, chunks: chunks }
+        Self {
+            header: header,
+            mapping: bytes,
+            directory: directory,
+            chunks: chunks,
+            vector_binding: vector_binding,
+        }
     }
 
     pub fn is_mapped(*self) -> bool = self.mapping.len() > 0usize;
