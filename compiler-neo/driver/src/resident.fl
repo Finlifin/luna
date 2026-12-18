@@ -99,9 +99,6 @@ fn register(world: *Fcu<>, root: AnalUnit, inputs: Slice<Observation>, code: i32
 }
 
 fn local_summary(world: *Fcu<>, primary: PackageId, name: str) -> !DriverErr ?String<> {
-    if world.mounted_image_count() > 0usize {
-        return semantic.mapped_summary(world, name);
-    }
     var found: ?DeclId = null;
     for i in 0usize..world.decls.len() {
         let id = DeclId.new(i.as(u32)).unwrap();
@@ -152,11 +149,17 @@ impl Session {
                 self.epochs.push(epoch);
                 return null;
             }
-            let shown? = local_summary(epoch.ref.world, primary, req.entry)! else {
-                self.epochs.push(epoch);
-                return null;
+            if epoch.world.mounted_image_count() > 0usize {
+                -- A rejected image cannot remain in the resident cache.
+                let shown? = semantic.cached_summary(epoch.ref.world, req, epoch.key)! else { return null; }
+                payload = shown;
+            } else {
+                let shown? = local_summary(epoch.ref.world, primary, req.entry)! else {
+                    self.epochs.push(epoch);
+                    return null;
+                }
+                payload = shown;
             }
-            payload = shown;
         }
         var diagnostics = Vec<CompilerDiag<>>.new();
         copy_diagnostics(epoch.ref.messages, diagnostics.ref);

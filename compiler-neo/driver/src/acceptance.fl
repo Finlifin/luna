@@ -176,3 +176,41 @@ test quote_arguments_are_partitioned_at_each_actual_call {
     std.panic.assert(text.contains("(env-abi pointer_slots) (env-slots 2)"));
     std.panic.assert(text.contains("(env-args 1)") and text.contains("(env-args 2)"));
 }
+
+test damaged_semantic_cache_is_rebuilt_and_remounted {
+    let stamp = std.time.SystemTime.now().duration_since(std.time.UNIX_EPOCH).unwrap().subsec_nanos();
+    let dir = std.fmt.format("/tmp/luna-repair-{}-{}", std.process.id(), stamp);
+    let req = SemanticRequest { path: PIPELINE, entry: "choose", cache_dir: dir.as_str() }
+    let cmd = DriverCommand.inspect_cmd(.verify_insp);
+    let opts = SessionOptions.default_options();
+    let baseline = semantic.process(cmd, req, opts).unwrap();
+    std.panic.assert_eq(baseline.exit_code, 0i32);
+    let key = cache_key(req);
+    let entries = std.fs.read_dir(dir.as_str()).unwrap();
+    std.panic.assert_eq(entries.len(), 2usize);
+    for i in 0usize..entries.len() {
+        let file = entries[i].file_name();
+        let path = join_paths(dir.as_str(), file);
+        let index = file.ends_with(".ref");
+        std.panic.assert(index or file.ends_with(".flimg"));
+        let offsets = [0usize, if index { 63usize } else { luna_fcu.FLIMG_VERIFY_CHUNK_BYTES }];
+        for offset in offsets {
+            let damaged = std.fs.read_str(path.as_str()).unwrap();
+            damaged[offset].* = damaged[offset].*.wrapping_add(1u8);
+            luna_fcu.publish_artifact(path.as_str(), damaged.ref).unwrap();
+            let repaired = semantic.process(cmd, req, opts).unwrap();
+            std.panic.assert_eq(repaired.exit_code, 0i32);
+            std.panic.assert_eq(repaired.payload.as_str(), baseline.payload.as_str());
+            let remounted = semantic.cached(opts, req, key, cmd).unwrap().unwrap();
+            std.panic.assert_eq(remounted.as_str(), baseline.payload.as_str());
+        }
+        std.fs.remove_file(path.as_str()).unwrap();
+        let restored = semantic.process(.check_cmd, SemanticRequest { path: PIPELINE, cache_dir: dir.as_str() }, opts).unwrap();
+        std.panic.assert_eq(restored.exit_code, 0i32);
+        std.panic.assert_eq(semantic.cached(opts, req, key, cmd).unwrap().unwrap().as_str(), baseline.payload.as_str());
+    }
+    for i in 0usize..entries.len() {
+        std.fs.remove_file(join_paths(dir.as_str(), entries[i].file_name()).as_str()).unwrap();
+    }
+    std.fs.remove_dir(dir.as_str()).unwrap();
+}

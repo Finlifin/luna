@@ -9,6 +9,7 @@ use flimg.FlimgErr;
 use flimg_writer.publish_image;
 use images.flimg_path;
 use luna_base.{Blake3Hasher, Digest256, PackageId}
+use std.io.Reader;
 use std.prelude.*;
 
 fn reference(dir: str, key: Digest256) -> String<> {
@@ -52,11 +53,49 @@ where
             and system(),
 {
     let index = reference(dir, inputs);
-    let bytes = std.fs.read_str(index.as_str())! {
+    let entry = read_reference(index.as_str(), inputs)! {
+        .InvalidRecord => {
+            -- Never follow a digest from a reference that failed its seal.
+            remove(index.as_str())!;
+            return error FlimgErr.InvalidRecord;
+        },
+        e => return error e,
+    }
+    let target? = entry else { return null; }
+
+    -- Registering imports after local declarations is a caller error,
+    -- independent of the integrity of this cache entry.
+    return error FlimgErr.InvalidRecord while fc.decls.len() != 0usize;
+    let path = flimg_path(dir, target);
+    fc.mount_upstream_flimg(path.as_str(), target)! {
+        .IoFailed => {
+            return error FlimgErr.IoFailed while std.fs.path_exists(path.as_str());
+            remove(index.as_str())!;
+            return null;
+        },
+        .LaneExhausted => return error FlimgErr.LaneExhausted,
+        .MissingImport => return error FlimgErr.MissingImport,
+        e => {
+            evict(dir, inputs, target)!;
+            return error e;
+        },
+    }
+    target
+}
+
+fn read_reference(path: str, inputs: Digest256) -> !FlimgErr ?Digest256 {
+    let file = std.fs.File.open_str(path)! {
         .Os(2i64) => return null,
         _ => return error FlimgErr.IoFailed,
     }
-    return error FlimgErr.InvalidRecord while bytes.len() != 64usize;
+    let size = file.stat_raw()! {
+        _ => return error FlimgErr.IoFailed,
+    }
+    return error FlimgErr.InvalidRecord while size.size() != 64i64;
+    var bytes = Vec<u8>.with_capacity(64usize);
+    file.read_exact(bytes.ref, 64usize)! {
+        _ => return error FlimgErr.IoFailed,
+    }
     var digest = Array<u8, 32usize>.from_repeat(0u8);
     for i in 0usize..32usize {
         digest[i].* = bytes[i].*;
@@ -66,9 +105,38 @@ where
     for i in 0usize..32usize {
         return error FlimgErr.InvalidRecord while check[i].* != bytes[32usize + i].*;
     }
-    let path = flimg_path(dir, target);
-    fc.mount_upstream_flimg(path.as_str(), target)!;
     target
+}
+
+fn remove(path: str) -> !FlimgErr void {
+    std.fs.remove_file(path)! {
+        .Os(2i64) => return,
+        _ => return error FlimgErr.IoFailed,
+    }
+}
+
+-- Drop the name, never truncate a file that may still be mapped.
+fn evict(dir: str, inputs: Digest256, target: Digest256) -> !FlimgErr void {
+    let index = reference(dir, inputs);
+    let current = read_reference(index.as_str(), inputs)! {
+        .InvalidRecord => {
+            remove(index.as_str())!;
+            null
+        },
+        e => return error e,
+    }
+    if current == target {
+        remove(index.as_str())!;
+    }
+    remove(flimg_path(dir, target).as_str())!
+}
+
+-- A summary query may be the first reader of a failing chunk. Only
+-- evict a target from the checked single-image cache, never an import.
+pub fn evict_mounted_entry(fc: *Fcu<>, dir: str, inputs: Digest256) -> !FlimgErr void {
+    return error FlimgErr.InvalidRecord while fc.mounted_images.len() != 1usize;
+    let target = fc.mounted_images[0usize].header.package_merkle.*;
+    evict(dir, inputs, target)
 }
 
 test cache_requires_the_exact_input_key_and_checked_reference {
@@ -91,7 +159,7 @@ test cache_requires_the_exact_input_key_and_checked_reference {
     var rejected = Fcu<>.new(machine);
     std.panic.assert(mount_cache_entry(rejected.ref, dir.as_str(), input) matches error FlimgErr.InvalidRecord);
     std.panic.assert_eq(rejected.mounted_image_count(), 0usize);
-    std.fs.remove_file(path.as_str()).unwrap();
+    std.panic.assert(not std.fs.path_exists(path.as_str()));
     std.fs.remove_file(flimg_path(dir.as_str(), image).as_str()).unwrap();
     std.fs.remove_dir(dir.as_str()).unwrap();
 }

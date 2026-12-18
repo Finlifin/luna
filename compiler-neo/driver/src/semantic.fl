@@ -271,12 +271,28 @@ fn cached(opts: SessionOptions, req: SemanticRequest, key: luna_base.Digest256, 
 
 fn cached_from(image: *Fcu<>, req: SemanticRequest, key: luna_base.Digest256, cmd: DriverCommand) -> !DriverErr ?String<> {
     let hit = mount_cache_entry(image, req.cache_dir, key)! {
-        _ => return error DriverErr.CacheCorrupted,
+        .IoFailed => return error DriverErr.IoFailed,
+        .LaneExhausted => return error DriverErr.CompilationFailed,
+        -- Mount has discarded the corrupt reference or target. Compile
+        -- in the independent source world and publish once on success.
+        _ => return null,
     }
     return null while hit.is_none();
     return String<>.new() while cmd == .check_cmd;
 
-    mapped_summary(image, req.entry)
+    cached_summary(image, req, key)
+}
+
+fn cached_summary(image: *Fcu<>, req: SemanticRequest, key: luna_base.Digest256) -> !DriverErr ?String<> {
+    mapped_summary(image, req.entry)! {
+        .CacheCorrupted => {
+            luna_fcu.evict_mounted_entry(image, req.cache_dir, key)! {
+                _ => return error DriverErr.IoFailed,
+            }
+            null
+        },
+        e => return error e,
+    }
 }
 
 fn mapped_summary(image: *Fcu<>, entry: str) -> !DriverErr ?String<> {
