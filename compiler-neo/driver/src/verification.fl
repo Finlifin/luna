@@ -169,8 +169,8 @@ test independent_contract_failures_retain_their_declaration_spans {
     let req = requests.SemanticRequest { path: path.as_str() }
     var compiler = engine.DriverEngine<>.new(requests.SessionOptions.default_options());
     let source =
-        "fn a(p:*u32) where outcomes connect(p'cell,.external) {}\n"
-        "fn b(p:*u32) where outcomes connect(p'cell,.external) {}";
+        "fn a(p:*u32) where outcomes connect(.local,.external) {}\n"
+        "fn b(p:*u32) where outcomes connect(.local,.external) {}";
     compiler.set_overlay(req.path, source).unwrap();
     let failed = compiler.execute_semantic(.check_cmd, req).unwrap();
     std.panic.assert_eq(failed.exit_code, 1i32);
@@ -178,4 +178,24 @@ test independent_contract_failures_retain_their_declaration_spans {
     std
         .panic
         .assert(failed.diagnostics[0usize].primary.start.* < failed.diagnostics[1usize].primary.start.*);
+}
+
+test parameter_cell_connections_relocate_value_dependencies {
+    negative_tests
+        .repair(
+            7306u16,
+            "pub fn retain(p:*u32) where outcomes connect(p'cell,.external) {} "
+            "fn bad(n:u32) { retain(n.ref); }",
+            "pub fn retain(p:*u32) where outcomes connect(p'cell,.external) {} "
+            "fn forward(p:*u32) where outcomes connect(p'cell,.external) { retain(p); }",
+        );
+    negative_tests
+        .repair(
+            7306u16,
+            "struct Message { data:*u32, } "
+            "pub fn send(x:Message) where outcomes connect(x'cell,.external) {} "
+            "fn bad(n:u32) { send(Message { data:n.ref }); }",
+            "pub fn send(x:u32) where outcomes connect(x'cell,.external) {} "
+            "fn good(n:u32) { send(n); }",
+        );
 }

@@ -34,6 +34,7 @@ fn views(
     out: *Vec<Place>,
     depth: u32,
     .slot: bool = false,
+    .connecting: bool = false,
 ) -> !VerifyErr void {
     return error VerifyErr.MemoryBudgetExceeded(id) while depth >= 128u32 or out.len() >= 65536usize;
     let v = BodyExprView<.body = body> { id: id }
@@ -61,13 +62,23 @@ fn views(
 
         .spec_op(.union_views(xs)) => {
             for i in 0usize..xs.len_usize() {
-                views(pool, body, extra_expr(body, xs, i)!, out, depth + 1u32)!;
+                views(pool, body, extra_expr(body, xs, i)!, out, depth + 1u32, .connecting = connecting)!;
             }
         },
 
-        .spec_op(
-            .unary { kind: 0u8, operand: x },
-        ) => views(pool, body, x, out, depth + 1u32, .slot = true)!,
+        .spec_op(.unary { kind: 0u8, operand: x }) => {
+            -- A formal cell in the source of connect transfers the
+            -- dependencies of the incoming value. Its frame address
+            -- is never exported. Keep ordinary cell effects on the slot.
+            let operand = BodyExprView<.body = body> { id: x }
+            if connecting {
+                if operand is .local_read(local) do {
+                    out.push(Place.local(body, local)!);
+                    return;
+                }
+            }
+            views(pool, body, x, out, depth + 1u32, .slot = true)!;
+        },
         .spec_op(.unary { kind: _, operand: x })
         or .spec_op(.cell { target: x, range: _ })
         or .memory(.unary { op: _, value: x }) => views(pool, body, x, out, depth + 1u32)!,
@@ -98,7 +109,7 @@ fn action(
     var sources = Vec<Place>.new();
     var targets = Vec<Place>.new();
     if a is value? do {
-        views(pool, body, value, sources.ref, 0u32)!;
+        views(pool, body, value, sources.ref, 0u32, .connecting = kind == .connect)!;
     } else {
         return error VerifyErr.CfgMalformed while not (kind matches .system_event or .empty);
         sources.push(Place.EXTERNAL);
