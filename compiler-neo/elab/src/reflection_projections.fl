@@ -276,6 +276,80 @@ fn specialize(
     return null while tag matches .bound or .bound_large or .comptime_call;
 
     var variant: ?ExprId = null;
+    if tagged {
+        variant = argument(args, 2usize)!;
+    }
+    let body = state.unit.*.body.body;
+    if state.quote_scope.*.is_some() {
+        var captured = captured_selector(state, selector);
+        if variant is v? do {
+            captured = captured or captured_selector(state, v);
+        }
+
+        -- A generator-local selector gets its value at quote evaluation.
+        -- Revalidate the field against that value when copying the fragment.
+        if captured {
+            return emit(state, n, ptr, selector, variant, out)!;
+        }
+    }
+    let i? = position(state, body, owner, op, selector, variant, out)! else { return null; }
+    if variant is v? do {
+        let value = ordinal(state, v).ok_or(ElabErr.InvalidCall)!;
+        variant = state.emit(n, RawOp.lit_u64, value.as(u64), ty(TermId.ty_usize));
+    }
+    let field = state.emit(n, RawOp.lit_u64, i.as(u64), ty(TermId.ty_usize));
+    emit(state, n, ptr, field, variant, out)!
+}
+
+fn captured_selector(
+    state: *Expressions<fc, Phase>,
+    selector: ExprId,
+) -> bool where quote fc: *Fcu, Phase: Type {
+    let scope? = state.quote_scope.* else { return false; }
+    let body = state.unit.*.body.body;
+    let view = BodyExprView<.body = body> { id: selector }
+    let .local_read(slot) = view else { return false; }
+    for i in scope.captures..state.quote_captures.len() {
+        return true while state.quote_captures.get(i) == slot;
+    }
+    false
+}
+
+fn replay(
+    state: *Expressions<fc, Phase>,
+    dest: *luna_body_ir.BodyIrBuilder<>,
+    span: luna_base.ItemRelSpan,
+    ptr: ExprId,
+    selector: ExprId,
+    variant: ?ExprId,
+    out: TypeRef,
+) -> !ElabErr ExprId where quote fc: *Fcu, Phase: Type {
+    let body = dest.body;
+
+    -- A literal index has already passed the record member check before
+    -- quotation. A captured key instead carries the frozen typed value.
+    let view = BodyExprView<.body = body> { id: selector }
+    return selector while variant.is_none() and (view matches .constant(.unsigned(_)));
+    let source = body.ty_of(ptr).ok_or(ElabErr.InvalidExpression)!;
+    let owner = state.pointee(source).ok_or(ElabErr.TypeMismatch)!;
+    let op: Projection = when {
+        variant.is_some() => .variant,
+        body.ty_of(selector) == ty(TermId.ty_symbol) => .record,
+        else => .product,
+    }
+    let index = position(state, body, owner, op, selector, variant, out)!.ok_or(ElabErr.InvalidCall)!;
+    dest.push_expr(RawOp.lit_u64, index.as(u64), ty(TermId.ty_usize), .span = span)
+}
+
+fn position(
+    state: *Expressions<fc, Phase>,
+    body: *luna_body_ir.BodyIr<>,
+    owner: TypeRef,
+    op: Projection,
+    selector: ExprId,
+    variant: ?ExprId,
+    out: TypeRef,
+) -> !ElabErr ?usize where quote fc: *Fcu, Phase: Type {
     var index = 0usize;
     let field = op match {
         .append_product
@@ -283,42 +357,38 @@ fn specialize(
         or .construct_struct
         or .construct_enum => return error ElabErr.InvalidCall,
         .record => {
-            let raw? = constant(fc, state.unit.*.body.body, selector, RawTermTag.val_symbol) else {
-                return null;
-            }
+            let raw? = constant(fc, body, selector, RawTermTag.val_symbol) else { return null; }
             let name = SymId.new(raw).ok_or(ElabErr.InvalidType)!;
             let selected = state.field(owner, name)!;
             index = selected.index;
             selected.t
         },
         .product => {
-            let i? = ordinal(state, selector) else { return null; }
-            index = i;
+            let i? = constant(fc, body, selector, RawTermTag.val_int) else { return null; }
+            index = i.as(usize);
             let product = state.shape(owner)!;
             return error ElabErr.InvalidType while product.element.is_some();
             product.ref.at(index).ok_or(ElabErr.InvalidCall)!
         },
         .variant => {
-            let v = argument(args, 2usize)!;
-            let i? = ordinal(state, v) else { return null; }
-            let j? = ordinal(state, selector) else { return null; }
+            let v = variant.ok_or(ElabErr.InvalidCall)!;
+            let i? = constant(fc, body, v, RawTermTag.val_int) else { return null; }
+            let j? = constant(fc, body, selector, RawTermTag.val_int) else { return null; }
             let decl = state.nominal(owner.core).ok_or(ElabErr.InvalidType)!;
             let source = state.input.*.for_decl(decl).ok_or(ElabErr.InvalidDeclaration)!;
             let row = source.owner(decl).ok_or(ElabErr.InvalidDeclaration)!;
             return error ElabErr.InvalidType while row.item_tag != .enum_def;
             var cases = Vec<HirNodeId>.new();
             infra_headers.leaves(source, row.node, cases.ref, 0u32)!;
-            let member = cases.get(i).ok_or(ElabErr.InvalidCall)!;
+            let member = cases.get(i.as(usize)).ok_or(ElabErr.InvalidCall)!;
             let payload = infra_headers.variant_payload(source, member)!;
-            variant = state.emit(n, RawOp.lit_u64, i.as(u64), ty(TermId.ty_usize));
-            index = j;
-            state.payload_field(owner, decl, payload.ref, j)!
+            index = j.as(usize);
+            state.payload_field(owner, decl, payload.ref, index)!
         },
     }
     let result = state.operand_type(out).ok_or(ElabErr.InvalidType)!;
     return error ElabErr.TypeMismatch while state.pointee(result) != field;
-    let position = state.emit(n, RawOp.lit_u64, index.as(u64), ty(TermId.ty_usize));
-    emit(state, n, ptr, position, variant, out)!
+    index
 }
 
 test reflection_pointer_bindings_require_static_selectors_and_exact_borrows {
@@ -399,4 +469,22 @@ test enum_variant_index_checks_runtime_pointer_and_result {
                     matches error ElabErr.TypeMismatch,
             );
     }
+}
+
+test reflected_capture_checks_the_field_type_after_selector_substitution {
+    let defs =
+        "struct Pair { flag:bool, value:u32, } "
+        "pure fn pick(p:*Pair, comptime key:Symbol) -> &p *u32 { .field_ptr'builtin(p,key) } "
+        "fn run(p:*Pair) -> &p *u32 { const code: < src:*Pair |- Type.vars.Any > = do { "
+        "const key: Symbol = ";
+    let tail = "; '(pick(src,key)) } ~[src=p]<code> }";
+    var code = 0u16;
+    let good = std.fmt.format("{}.value{}", defs, tail);
+    let body = expr_tests.program(good.as_str(), code.ref, .builtin_protocols = true).unwrap();
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.field_ptr));
+    std.panic.assert(not expr_tests.contains(body.ref, RawOp.call_simple));
+
+    let bad = std.fmt.format("{}.flag{}", defs, tail);
+    let wrong = expr_tests.program(bad.as_str(), code.ref, .builtin_protocols = true);
+    std.panic.assert(wrong matches error ElabErr.TypeMismatch);
 }

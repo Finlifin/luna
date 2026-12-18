@@ -1,0 +1,36 @@
+struct Pair {
+    pub flag: bool,
+    pub value: i32,
+}
+
+enum Payload {
+    empty,
+    number(i32),
+}
+
+fn field_of(p: *Pair) -> &p *i32 {
+    const code: < src: *Pair |- Any > = do {
+        const key: Symbol = .value;
+        '(meta.field_ptr(src, key))
+    }
+    ~[src = p]<code>
+}
+
+fn payload_of(p: *Payload) -> &p ?*i32 {
+    const code: < src: *Payload |- Any > = do {
+        const tag = 1usize;
+        const field = 0usize;
+        '(meta.enum_variant_field_ptr(Payload, src, tag, field))
+    }
+    ~[src = p]<code>
+}
+
+pub fn main() -> i32 {
+    let row = Pair { flag: false, value: 12i32 }
+    let payload = Payload.number(30i32);
+    let offset = field_of(row.ref).*;
+    payload_of(payload.ref) match {
+        ptr? => offset + ptr.*,
+        null => 1i32,
+    }
+}

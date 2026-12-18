@@ -465,3 +465,12 @@ test guarded_deriver_checks_record_and_enum_branches {
         .sysroot = "compiler-neo/driver/fixtures/wave5/sysroot",
     );
 }
+
+test quoted_field_and_variant_selectors_recover_their_typed_ordinals {
+    native(
+        "reflection_captures.fl",
+        42i32,
+        .fixtures = "compiler-neo/driver/fixtures/wave7",
+        .sysroot = "compiler-neo/driver/fixtures/wave5/sysroot",
+    );
+}

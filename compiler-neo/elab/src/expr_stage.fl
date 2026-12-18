@@ -348,7 +348,8 @@ impl:staged Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         return error ElabErr.InvalidType while core != t.core
             and t.has_runtime_env()
             and (fc.pool.tag_of(t.core) matches .bound or .bound_large);
-        TypeRef.with_env(core, t.env)
+        return t while core == t.core;
+        self.reduce_type_call(TypeRef.with_env(core, t.env))
     }
 
     -- Sparse type snapshots close references to the generator without
@@ -360,17 +361,19 @@ impl:staged Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         let tag = pool.tag_of(term);
         if (tag matches .bound or .bound_large) {
             let (level, index, sort) = pool.bound_parts(term);
-            return term while level != frames or sort != 0u32;
+            return term while level != frames or sort > 1u32;
             let owner = proof.owner.*;
             let file = self.input.*.for_decl(owner).ok_or(ElabErr.InvalidDeclaration)!;
             let base = infra_rows.frame_base(file, owner)!;
             return term while index < base;
             let slot = LocalIdx.new(index - base).ok_or(ElabErr.InvalidExpression)!;
-            let captured = proof.snapshot(slot, ty(TermId.ty_type))! {
+            let captured = proof.binder_snapshot(slot, sort == 0u32)! {
                 _ => return error ElabErr.InvalidType,
             }
             let value? = captured else { return term; }
-            return error ElabErr.InvalidType while pool.sort(value) != .ty;
+            let kind = pool.sort(value);
+            return error ElabErr.InvalidType while (sort == 0u32 and kind != .ty)
+                or (sort == 1u32 and kind != .comptime_val);
             return pool.try_lift_under_binders(value, frames)! {
                 _ => return error ElabErr.BudgetExhausted,
             }
@@ -889,7 +892,34 @@ impl Remap<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             },
             .reflection(.query { op: _, selector, operand }) => pack_sub(selector, self.moved(operand)!),
             .reflection(.unary { op: _, value }) => self.moved(value)!.as(u64),
+            .reflection(.binary { op: .field_ptr, left, right }) => {
+                let ptr = self.copy_node(left.raw_u32())!;
+                let field = self.copy_node(right.raw_u32())!;
+                let ordinal =
+                    reflection_projections
+                        .replay(self.caller.*, self.dest.*, self.span.*, ptr, field, null, t)!;
+                pack2(ptr.raw_u32(), ordinal.raw_u32())
+            },
             .reflection(.binary { op: _, left, right }) => pack2(self.moved(left)!, self.moved(right)!),
+            .reflection(.projection { op: .enum_variant_field_ptr, subject, variant, field }) => {
+                let parent = self.copy_node(subject.raw_u32())!;
+                let tag = self.copy_node(variant.raw_u32())!;
+                let selected = self.copy_node(field.raw_u32())!;
+                let ordinal =
+                    reflection_projections
+                        .replay(self.caller.*, self.dest.*, self.span.*, parent, selected, tag, t)!;
+                let index =
+                    reflection_projections
+                        .constant(fc, self.dest.*.body, tag, RawTermTag.val_int)
+                        .ok_or(ElabErr.InvalidCall)!;
+                let literal =
+                    self
+                        .dest
+                        .*
+                        .push_expr(RawOp.lit_u64, index.as(u64), ty(TermId.ty_usize), .span = self.span.*);
+                let data = [BodyOperand.expr(literal), BodyOperand.expr(ordinal)];
+                return self.packet(op, .expr(parent), data.as_slice(), t);
+            },
             .reflection(.projection { op: _, subject, variant, field }) => {
                 let parent = self.copy_node(subject.raw_u32())!;
                 let data = [BodyOperand.word(self.moved(variant)!), BodyOperand.word(self.moved(field)!)];

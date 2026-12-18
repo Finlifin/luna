@@ -94,6 +94,18 @@ impl CodeWitness {
         }
     }
 
+    -- Binder indices name the same immutable slots as expression reads.
+    -- Keep the snapshot's domain private and check its sort on retrieval.
+    pub fn binder_snapshot(*self, slot: LocalIdx, type_slot: bool) -> !ComptimeErr ?TermId {
+        for i in 0usize..self.snapshots.len() {
+            let entry = self.snapshots.get(i).unwrap();
+            continue while entry.local != slot;
+            return error ComptimeErr.InvalidQuote while entry.ty == TermId.ty_type != type_slot;
+            return entry.value;
+        }
+        null
+    }
+
     pub fn snapshot(*self, slot: LocalIdx, ty: TypeRef) -> !ComptimeErr ?TermId {
         for i in 0usize..self.snapshots.len() {
             let entry = self.snapshots.get(i).unwrap();
