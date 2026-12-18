@@ -152,6 +152,9 @@ fn header(input: UnitInput, decl: DeclId, failure: *?sigs.TypeFailure, calls: *i
             .decls
             .set_call_attributes(decl, attrs.abi, attrs.phase, .value_receiver = attrs.value_receiver);
     }
+
+    let tail = if owner.item_tag == .fn_decl { binder.ref.c_tail(owner.node, attrs.abi)! } else { null }
+    return error ElabErr.InvalidDeclaration while tail.is_some() and not fc.decls.set_c_variadic(decl);
     owner.item_tag match {
         .fn_def
         or .fn_decl
@@ -159,7 +162,7 @@ fn header(input: UnitInput, decl: DeclId, failure: *?sigs.TypeFailure, calls: *i
         or .test_def
         or .case_def
         or .nf_head
-        or .predicate_def => binder.function(owner.node, owner.modifiers, owner.item_tag == .nf_head),
+        or .predicate_def => binder.function(owner.node, owner.modifiers, owner.item_tag == .nf_head, .abi = attrs.abi, .c_tail = tail),
         .typealias_def => binder.resolve(owner.body.ok_or(ElabErr.InvalidType)!),
         .struct_def or .enum_def or .newtype_def or .union_def => {
             let nominal = fields(binder.ref, attrs.layout)!;

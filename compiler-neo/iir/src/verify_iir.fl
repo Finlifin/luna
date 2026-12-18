@@ -165,7 +165,8 @@ pub fn verify_iir_unit(
     }
     for i in 0usize..unit.c_barriers.len() {
         let call = unit.c_barriers.get(i).unwrap();
-        return error IirVerifyErr.InvalidControlTarget while unit.op_of(call) != RawIirOp.CALL_DIRECT;
+        let op = unit.op_of(call);
+        return error IirVerifyErr.InvalidControlTarget while op != RawIirOp.CALL_DIRECT and op != RawIirOp.CALL_INDIRECT;
     }
     for i in 0usize..unit.inst_count() {
         let id = IirInstId.new(i.as(u32)).unwrap();

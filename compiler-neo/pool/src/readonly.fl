@@ -288,6 +288,7 @@ impl ReadonlyLane {
             self.raw_extra(r, 2usize),
             self.raw_extra(r, 3usize),
             self.raw_extra(r, 4usize),
+            if n == 0usize { 0u32 } else { self.raw_extra(r, n - 1usize) },
         );
         var roles = Roles { tag: r.tag }
         var ops = 0u32;

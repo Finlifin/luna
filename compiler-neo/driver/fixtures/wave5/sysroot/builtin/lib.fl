@@ -16,3 +16,5 @@ pub unsafe trait OptionCase {
 pub trait Drop {
     fn drop(*self);
 }
+
+pub typealias Any = .Any'builtin;

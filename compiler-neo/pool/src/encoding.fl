@@ -218,7 +218,7 @@ impl Roles {
     }
 }
 
-fn valid_shape(tag: RawTermTag, n: usize, a: u32, b: u32, c: u32, d: u32, e: u32) -> bool {
+fn valid_shape(tag: RawTermTag, n: usize, a: u32, b: u32, c: u32, d: u32, e: u32, last: u32) -> bool {
     let first = a.as(usize);
     let second = b.as(usize);
     let expected = tag.raw match {
@@ -226,7 +226,10 @@ fn valid_shape(tag: RawTermTag, n: usize, a: u32, b: u32, c: u32, d: u32, e: u32
         12u8 or 14u8..=17u8 or 19u8 or 23u8 or 61u8 or 67u8 or 69u8 => second + 2usize,
         18u8 or 44u8 => {
             let size = second + 2usize + (second + 15usize) / 16usize;
-            return n == size or (tag.raw == 18u8 and n == size + 1usize);
+
+            -- An optional scalar after the ABI symbol marks a C ellipsis.
+            -- The fixed arity and sort bitmap do not include that marker.
+            return n == size or (tag.raw == 18u8 and (n == size + 1usize or (n == size + 2usize and last == 1u32)));
         },
         21u8 => return n >= 2usize and second <= (n - 2usize) / 2usize,
         24u8 or 25u8 or 29u8 => return n == 0usize or n == first + 1usize,

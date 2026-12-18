@@ -41,6 +41,21 @@ impl:constructors SemanticPool<.A = A, .allocator = alloc> where A :- Allocator,
         IntegerShape.extended(word)
     }
 
+    -- Only the bare function carries an ABI tail. Wrappers retain the
+    -- same signature when peeling qualifiers for an indirect call.
+    pub fn function_abi(*self, sig: TermId) -> ?SymId {
+        return null while self.tag_of(sig) != RawTermTag.FUNCTION;
+        let n = self.extra_word(sig, 1usize)?.as(usize);
+        SymId.new(self.extra_word(sig, 2usize + n + (n + 15usize) / 16usize)?)
+    }
+
+    pub fn variadic_arity(*self, sig: TermId) -> ?u32 {
+        return null while self.tag_of(sig) != RawTermTag.FUNCTION;
+        let n = self.extra_word(sig, 1usize)?.as(usize);
+        return null while self.extra_word(sig, 3usize + n + (n + 15usize) / 16usize) != 1u32;
+        n.as(u32)
+    }
+
     pub fn sort(*self, id: TermId) -> Sort {
         let tag = self.tag_of(id);
         tag.raw match {
@@ -83,6 +98,7 @@ impl:constructors SemanticPool<.A = A, .allocator = alloc> where A :- Allocator,
             field(words, 2usize),
             field(words, 3usize),
             field(words, 4usize),
+            if words.is_empty() { 0u32 } else { words[words.len() - 1usize].* },
         );
         return error PoolErr.InvalidReference while data_is_term(tag) and not (self.validate_ref(data)!);
         return error PoolErr.InvalidReference while data_is_decl(tag) and DeclId.new(data).is_none();

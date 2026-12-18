@@ -850,3 +850,17 @@ test function_abi_tail_relocates_as_symbol_without_changing_sorts {
     std.panic.assert(not p.extra_is_term(callable, 4usize));
     std.panic.assert_eq(p.extra_word(callable, 4usize), 73u32);
 }
+
+test variadic_arity_keeps_the_fixed_abi_and_validates_the_marker {
+    var p = SemanticPool<>.new();
+    let words = [TermId.TY_U8.raw_u32(), 1u32, TermId.TY_U16.raw_u32(), 2u32, 73u32, 1u32];
+    let fixed = p.intern_checked(RawTermTag.FUNCTION, 0u32, words.as_slice().slice(0usize, 5usize).unwrap()).unwrap();
+    let sig = p.intern_checked(RawTermTag.FUNCTION, 0u32, words.as_slice()).unwrap();
+    std.panic.assert(sig != fixed);
+    std.panic.assert(p.variadic_arity(fixed).is_none());
+    std.panic.assert(p.variadic_arity(sig) == 1u32);
+    std.panic.assert(p.function_abi(sig) == p.function_abi(fixed));
+    std.panic.assert(not p.extra_is_symbol(sig, 5usize) and not p.extra_is_term(sig, 5usize));
+    let corrupt = [TermId.TY_U8.raw_u32(), 1u32, TermId.TY_U16.raw_u32(), 2u32, 73u32, 2u32];
+    std.panic.assert(p.intern_checked(RawTermTag.FUNCTION, 0u32, corrupt.as_slice()) matches error PoolErr.InvalidPayload);
+}

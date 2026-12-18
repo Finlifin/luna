@@ -51,6 +51,26 @@ impl:ops Writer {
         view match {
             .local(slot) => Value { ty: .pointer, id: self.slot(slot.index())! },
             .read_ptr(ptr) => self.visit(ptr)!,
+            .field(p) or .anon_field(p) => {
+                let base = self.address(p.base)!;
+                let offset = self.field_offset(self.core(p.base)!, p.index.as(usize))!;
+                return error LlvmBackendErr.UnsupportedIirOp while offset % 8u32 != 0u32;
+                emit_fn.pointer(self.at_offset(base.id, offset / 8u32))
+            },
+            .ptr_elem(b) => {
+                let core = self.core(b.left)!;
+                let base = self.address(b.left)!;
+                let desc = self.module.*.nominal(core).ok_or(LlvmBackendErr.UnsupportedIirOp)!;
+                if desc.kind == .product {
+                    let index = IirInstView<.unit = unit> { id: b.right }
+                    let .lit_u64(at) = index else { return error LlvmBackendErr.VerificationFailed; }
+                    let offset = self.field_offset(core, at.as(usize))!;
+                    return error LlvmBackendErr.UnsupportedIirOp while offset % 8u32 != 0u32;
+                    return emit_fn.pointer(self.at_offset(base.id, offset / 8u32));
+                }
+                return error LlvmBackendErr.UnsupportedIirOp while desc.kind != .array;
+                emit_fn.pointer(self.element_address(core, base.id, b.right)!)
+            },
             _ => {
                 let value = self.visit(id)!;
                 return error LlvmBackendErr.UnsupportedIirOp while value.ty == .unit_type;

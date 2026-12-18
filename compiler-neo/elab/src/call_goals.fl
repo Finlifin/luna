@@ -135,6 +135,29 @@ impl:goals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         for i in 0usize..args.len() {
             let a = args.get(i).unwrap();
             continue while a.value.is_some() or a.via_protocol;
+            if a.c_argument {
+                let v = self.check_argument(a, null, source)!;
+                let input = self.value_type(v).core;
+                let promoted = when {
+                    input == TermId.TY_F32 => TermId.TY_F64,
+                    input == TermId.TY_I8 or input == TermId.TY_I16 => TermId.TY_I32,
+                    input == TermId.TY_BOOL or input == TermId.TY_U8 or input == TermId.TY_U16 => TermId.TY_I32,
+                    input == TermId.TY_VOID or input == TermId.TY_UNIT => return error ElabErr.InvalidCall,
+                    else => input,
+                }
+                args[i].value.* = if promoted == input {
+                    v
+                } else {
+                    self
+                        .emit(
+                            self.node(a.source),
+                            luna_body_ir.RawOp.UNARY_CONV,
+                            luna_body_ir.pack_sub(6u8, v.raw_u32()),
+                            TypeRef.pure_core(promoted),
+                        )
+                }
+                continue;
+            }
             let formal = self.signature_term(sig, 2usize + a.index)!;
             let expected = self.apply_type(formal, metas, env);
             if expected.is_none() and not a.defaulted and self.kind(a.source) == .closure {

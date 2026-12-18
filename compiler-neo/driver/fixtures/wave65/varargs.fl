@@ -1,0 +1,18 @@
+use builtin.Any;
+use builtin.Array;
+
+^attrs.abi(.c)
+fn printf(format: *u8, ...args: Any) -> i32;
+
+static fmt: Array<u8, 8> = [37u8, 100u8, 32u8, 37u8, 46u8, 49u8, 102u8, 0u8];
+const ptr: *Array<u8, 8> = fmt.ref;
+
+pub fn main() -> i32
+where
+    outcomes read(fmt'cell) and write(fmt'cell) and connect(fmt'cell, .external) and system(),
+{
+    -- The NUL-terminated format is "%d %.1f".
+    let f = printf;
+    let n = printf(ptr.*[0].ref, -7i8, 2.5f32);
+    n + f(ptr.*[0].ref, 65535u16, 1.5f32)
+}

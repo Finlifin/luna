@@ -120,6 +120,18 @@ impl:calls Lower {
                     self.out.*.c_barriers.push(call);
                 }
             }
+        } else {
+            let pool = self.fc.*.pool;
+            var sig = body.ty_of(callee).ok_or(IirVerifyErr.MalformedTypeRef)!.core;
+            while pool.tag_of(sig) == RawTermTag.PURE_FUNCTION or pool.tag_of(sig) == RawTermTag.UNSAFE_FUNCTION {
+                sig = TermId.from_raw(pool.data_of(sig)).ok_or(IirVerifyErr.MalformedTypeRef)!;
+            }
+            if pool.function_abi(sig) is sym? do {
+                let abi = self.fc.*.strings.get(sym).ok_or(IirVerifyErr.ErrorEffectAbiMismatch)!;
+                if abi != "cold" {
+                    self.out.*.c_barriers.push(call);
+                }
+            }
         }
         call
     }

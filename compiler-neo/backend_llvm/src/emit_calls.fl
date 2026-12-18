@@ -200,10 +200,7 @@ impl:references Writer {
     fn signature_cc(*self, sig: luna_pool.TermId) -> !LlvmBackendErr luna_iir.CallConv {
         let m = self.module.*;
         let p = m.pool.*;
-        let count = p.extra_word(sig, 1usize).ok_or(LlvmBackendErr.VerificationFailed)!.as(usize);
-        let at = 2usize + count + (count + 15usize) / 16usize;
-        let raw? = p.extra_word(sig, at) else { return .flurry_fast; }
-        let sym = luna_base.SymId.new(raw).ok_or(LlvmBackendErr.VerificationFailed)!;
+        let sym? = p.function_abi(sig) else { return .flurry_fast; }
         let info = m.cfg.*.info.*.ok_or(LlvmBackendErr.VerificationFailed)!;
         let text = info.strings.*.get(sym).ok_or(LlvmBackendErr.VerificationFailed)!;
         luna_iir.CallConv.from_abi(text).ok_or(LlvmBackendErr.UnsupportedIirOp)

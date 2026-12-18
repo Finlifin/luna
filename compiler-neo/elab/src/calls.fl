@@ -22,6 +22,7 @@ struct Argument {
     defaulted: bool = false,
     by_ref: bool = false,
     via_protocol: bool = false,
+    c_argument: bool = false,
     value: ?ExprId = null,
 }
 
@@ -240,6 +241,7 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         params: Slice<HirNodeId>,
         args: *Vec<Argument>,
         items: *Vec<HirNodeId>,
+        .c_variadic: bool = false,
     ) -> !ElabErr void {
         var next = 0usize;
         for i in 1usize..n.children.len_usize() {
@@ -269,6 +271,12 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                     }
                     break while not parameter_at(args.as_slice(), index);
                     index += 1usize;
+                }
+                if c_variadic and index >= count {
+                    return error ElabErr.InvalidCall while arg.element matches .clause(.expand_argument);
+                    args.push(Argument { source: source, index: index, c_argument: true });
+                    next = index + 1usize;
+                    continue;
                 }
                 if index < params.len() and has(input.hir.node(params[index].*).unwrap().flags, 256u16) {
                     if items.is_empty() {
@@ -390,7 +398,8 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             args.push(Argument { source: closure, index: count - 1usize });
         }
         var items = Vec<HirNodeId>.new();
-        self.order_args(n, count, clauses.input, params, args.ref, items.ref)!;
+        let c_variadic = fc.pool.variadic_arity(sig).is_some();
+        self.order_args(n, count, clauses.input, params, args.ref, items.ref, .c_variadic = c_variadic)!;
         if target_decl is decl? do {
             if self.collection_call(n, decl, sig, args.as_slice())! is value? do {
                 return value;

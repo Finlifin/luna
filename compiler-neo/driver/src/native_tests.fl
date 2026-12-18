@@ -286,3 +286,26 @@ test workspace_runs_each_selected_root_and_excludes_transitive_only_tests {
     pkg_tests.remove_package(std.path.join_paths(path, "dep").as_str(), "src/lib.fl");
     std.fs.remove_dir(path).unwrap();
 }
+
+test native_c_variadic_declaration_promotes_narrow_scalars {
+    native("varargs.fl", 15i32, .fixtures = REGRESSIONS, .sysroot = "compiler-neo/driver/fixtures/wave5/sysroot", .trace = "-7 2.565535 1.5");
+}
+
+test native_c_variadic_calls_preserve_the_fixed_prefix {
+    let req = SemanticRequest { path: "compiler-neo/driver/fixtures/wave65/varargs.fl", sysroot: "compiler-neo/driver/fixtures/wave5/sysroot" }
+    var engine = DriverEngine<>.new(SessionOptions.default_options());
+    let invalid =
+        [
+            "use builtin.Any; ^attrs.abi(.c) fn send(n:i32, ...xs:Any); fn run() { send(); }",
+            "use builtin.Any; ^attrs.abi(.c) fn send(...xs:Any, n:i32);",
+            "^attrs.abi(.c) fn send(n:i32, ...xs:u32);",
+        ];
+    for i in 0usize..invalid.len() {
+        engine.set_overlay(req.path, invalid[i].*).unwrap();
+        let bad = engine.execute_semantic(.check_cmd, req).unwrap();
+        std.panic.assert_eq(bad.exit_code, 1i32);
+        std.panic.assert(not bad.diagnostics.is_empty());
+    }
+    engine.set_overlay(req.path, "use builtin.Any; ^attrs.abi(.c) fn send(n:i32, ...xs:Any); fn run() { send(1i32); }").unwrap();
+    std.panic.assert_eq(engine.execute_semantic(.check_cmd, req).unwrap().exit_code, 0i32);
+}

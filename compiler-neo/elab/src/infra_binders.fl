@@ -19,16 +19,37 @@ impl:binders Binder {
         if has(node.flags, 512u16) { self.fc.*.pool.alloc_term(RawTermTag.POINTER, inner.raw_u32()) } else { inner }
     }
 
+    -- Only a C declaration or C function type has an ellipsis.
+    -- A Flurry collector remains a full formal parameter.
+    fn c_tail(*self, id: HirNodeId, abi: ?SymId) -> !ElabErr ?HirNodeId {
+        let sym? = abi else { return null; }
+        let name = self.fc.*.strings.get(sym).ok_or(ElabErr.InvalidDeclaration)!;
+        return null while name != "c" and name != "C";
+        let hir = self.input.hir.*;
+        var tail: ?HirNodeId = null;
+        for i in 0usize..hir.node(id).unwrap().children.len_usize() {
+            let edge = hir.child(id, i).unwrap();
+            let node = hir.node(edge).unwrap();
+            continue while not (node.element matches .clause(.parameter));
+            return error ElabErr.InvalidDeclaration while tail.is_some();
+            if has(node.flags, 256u16) {
+                tail = edge;
+            }
+        }
+        tail
+    }
+
     fn callable_type(*self, id: HirNodeId, flags: FnModifiers, nf: bool, abi: ?SymId) -> !ElabErr TermId {
+        let tail = self.c_tail(id, abi)!;
         let mark = self.params.len();
         self.frames.* += 1u32;
-        let result = self.function(id, flags, nf, .abi = abi);
+        let result = self.function(id, flags, nf, .abi = abi, .c_tail = tail);
         self.frames.* -= 1u32;
         self.params.truncate(mark);
         result
     }
 
-    fn function(*self, id: HirNodeId, flags: FnModifiers, nf: bool, .abi: ?SymId = null) -> !ElabErr TermId {
+    fn function(*self, id: HirNodeId, flags: FnModifiers, nf: bool, .abi: ?SymId = null, .c_tail: ?HirNodeId = null) -> !ElabErr TermId {
         let hir = self.input.hir.*;
         let pool = self.fc.*.pool;
         var words = Vec<u32>.new();
@@ -40,6 +61,10 @@ impl:binders Binder {
             let child = hir.child(id, i).unwrap();
             let node = hir.node(child).unwrap();
             continue while not (node.element matches .clause(.parameter));
+            if c_tail == child {
+                return error ElabErr.InvalidDeclaration while self.parameter(child)! != TermId.TY_ANY;
+                continue;
+            }
             let index = words.len() - 2usize;
 
             -- Only NF headers encode a collector slot. Ordinary function
@@ -75,6 +100,9 @@ impl:binders Binder {
         words.extend_from_slice(sorts.as_slice());
         if abi is symbol? do {
             words.push(symbol.raw_u32());
+            if c_tail.is_some() {
+                words.push(1u32);
+            }
         }
         var sig = pool.intern(RawTermTag.FUNCTION, 0u32, words.as_slice());
         if flags.is_comptime {
