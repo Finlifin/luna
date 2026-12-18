@@ -211,6 +211,40 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         sigs.lookup(fc, self.input.*, row.name) == iface
     }
 
+    -- A trait default can mention Self. Bind it at each candidate receiver,
+    -- including every automatic dereference step, before asking resolution.
+    fn trait_arguments(*self, iface: DeclId, t: TypeRef, explicit: ?HirNodeId) -> !ElabErr ?Vec<TypeRef> {
+        var caller = Binder.open(fc, self.input.*, self.source_owner())!;
+        caller.evidence = self.unit.*;
+        if self.input.default_owner.*.is_none() and not self.unit.*.subst.is_empty() {
+            caller.alias_args = self.unit.*.subst.as_slice();
+        }
+        var args = Vec<TypeRef>.new();
+        if explicit is id? do {
+            var values = Vec<TermId>.new();
+            let head = infra_impls.trait_head(caller.ref, id, values.ref, .subject = t.core)!;
+            return error ElabErr.InvalidCall while head != iface;
+            for i in 0usize..values.len() {
+                args.push(self.component(t, values.get(i).unwrap()));
+            }
+            return args;
+        }
+        let file? = self.input.*.for_decl(iface) else { return args; }
+        let owner = file.owner(iface).unwrap();
+        var formal = caller.ref.nested(iface)!;
+        formal.trait_subject = t.core;
+        var subst = Vec<TypeRef>.new();
+        let empty = Slice<TermId>.empty();
+        caller.ref.bind_arguments(formal.ref, owner.node, false, empty, Slice<SymId>.empty(), empty, args.ref, subst.ref)! {
+            .InvalidCall => return null,
+            err => return error err,
+        }
+        for i in 0usize..args.len() {
+            args.set(i, self.component(t, args.get(i).unwrap().core));
+        }
+        args
+    }
+
     fn trait_member(*self, t: TypeRef, name: SymId) -> !ElabErr ?DeclId {
         var selected: ?DeclId = null;
         var concrete: ?DeclId = null;
@@ -223,7 +257,8 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                     continue while row.owner.modifiers.is_comptime;
                 }
             }
-            let record? = self.trial_method(t, iface, Slice<TypeRef>.empty(), false)! else { continue; }
+            let args? = self.trait_arguments(iface, t, null)! else { continue; }
+            let record? = self.trial_method(t, iface, args.as_slice(), false)! else { continue; }
 
             -- The ordinary interface and its registered comptime counterpart
             -- can resolve to exactly the same trait. Keep the shared query
@@ -250,7 +285,8 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         let d? = self.method_id(owner, name) else { return error ElabErr.UnknownName; }
         let original = self.signature(d)!;
         let inputs = self.witness_inputs(record)!;
-        let sig = self.member_signature(original, interface, t, inputs.as_slice(), .member = d)!;
+        let subst = if owner == interface { arguments } else { inputs.as_slice() }
+        let sig = self.member_signature(original, interface, t, subst, .member = d)!;
         var words = Vec<BodyOperand>.new();
         words.push(.decl(interface));
         words.push(.word(arguments.len().as(u32)));
@@ -323,25 +359,24 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
 
     -- A trait qualifier restricts lookup without converting the receiver.
     -- Ordinary numeric and representation casts remain expressions.
-    fn qualifier(*self, id: HirNodeId, args: *Vec<TypeRef>) -> !ElabErr ?DeclId {
+    fn qualifier(*self, id: HirNodeId) -> !ElabErr ?DeclId {
         return null while self.kind(id) != .cast_expr;
-        let target = self.type_at(self.child(self.node(id), 1usize)!)!;
-        let head? = infra_reflect.head(fc, target) else { return null; }
-        let declaration? = fc.decls.source(head) else { return null; }
+        let target = self.child(self.node(id), 1usize)!;
+        let head = if self.kind(target) == .nf_call { self.child(self.node(target), 0usize)! } else { target }
+        let name? = self.node(head).name else { return null; }
+        let iface? = sigs.reference(fc, self.input.*, head, name) else { return null; }
+        let declaration? = fc.decls.source(iface) else { return null; }
         return null while declaration.owner.item_tag != .trait_def;
-        if fc.pool.tag_of(target) != RawTermTag.NOMINAL_NULLARY {
-            let count = fc.pool.extra_word(target, 1usize).unwrap().as(usize);
-            for i in 0usize..count {
-                args.push(ty(self.signature_term(target, i + 2usize)!));
-            }
-        }
-        head
+        iface
     }
 
-    fn method(*self, n: HirNode) -> !ElabErr Invocation {
+    fn method(*self, id: HirNodeId) -> !ElabErr Invocation {
+        let n = self.node(id);
         let base = self.child(n, 0usize)!;
-        var arguments = Vec<TypeRef>.new();
-        let qualified = self.qualifier(base, arguments.ref)!;
+        if self.kind(base) == .resolved_module {
+            return Invocation { callee: self.module_reference(id, n)! }
+        }
+        let qualified = self.qualifier(base)!;
         let origin = if qualified.is_some() { self.child(self.node(base), 0usize)! } else { base }
         let source = self.check(origin, null)!;
         let static_call = self.value_type(source).core == TermId.TY_TYPE;
@@ -349,6 +384,12 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         let receiver: ?ExprId = if static_call { null } else { source }
         let name = n.name.ok_or(ElabErr.InvalidCall)!;
         for _ in 0usize..128usize {
+            let arguments = if qualified is iface? do {
+                let target = self.child(self.node(base), 1usize)!;
+                self.trait_arguments(iface, t, target)!.ok_or(ElabErr.InvalidCall)!
+            } else {
+                Vec<TypeRef>.new()
+            }
             if self.method_at(n, t, name, receiver, qualified, arguments.as_slice())! is invocation? do {
                 return self.adapt_receiver(n, invocation, t);
             }
@@ -400,7 +441,8 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             }
         }
         let iface? = self.trait_member(t, name)! else { return null; }
-        self.commit_method(n, t, name, receiver, iface, Slice<TypeRef>.empty())!
+        let defaults? = self.trait_arguments(iface, t, null)! else { return null; }
+        self.commit_method(n, t, name, receiver, iface, defaults.as_slice())!
     }
 
     -- Lookup has chosen an unambiguous subject. Never reload a pointee
@@ -425,4 +467,23 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         }
         call
     }
+}
+
+test method_qualification_binds_trait_defaults_to_the_actual_receiver {
+    var code = 0u16;
+    let body =
+        expr_tests
+            .program(
+                "struct X {} trait Pair where .Rhs: Type = Self { fn pair(self, other:Rhs) -> bool; } impl Pair for X { fn pair(self, other:X) -> bool { true } } fn run(x:X) -> bool { x.as(Pair).pair(x) and x.pair(x) }",
+                code.ref,
+            )
+            .unwrap();
+    std.panic.assert_eq(body.witnesses_slice().len(), 2usize);
+    let bad =
+        expr_tests
+            .program(
+                "struct X {} trait Pair where .Rhs: Type = Self { fn pair(self, other:Rhs) -> bool; } impl Pair for X { fn pair(self, other:X) -> bool { true } } fn run(x:X) -> bool { x.as(Pair<.Rhs = bool>).pair(true) }",
+                code.ref,
+            );
+    std.panic.assert(bad matches error ElabErr.InvalidCall);
 }

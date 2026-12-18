@@ -366,7 +366,7 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         }
         let explicit = self.kind(candidate) == .nf_call;
         let target = if explicit { self.child(head, 0usize)! } else { candidate }
-        let invoke = if self.kind(target) == .projection { self.method(self.node(target))! } else { Invocation { callee: self.check(target, null)! } }
+        let invoke = if self.kind(target) == .projection { self.method(target)! } else { Invocation { callee: self.check(target, null)! } }
         let callee = invoke.callee;
         let core = self.value_type(callee).core;
         let target_decl = static_target(self.unit.*.body.body, callee, invoke.witness.is_some())!;
