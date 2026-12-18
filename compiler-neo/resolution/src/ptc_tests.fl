@@ -76,16 +76,16 @@ test ptc_congruence_and_guards {
 test ptc_normal_form_head_is_opaque {
     var pool = SemanticPool<>.new();
     var solver = PtcSolver<>.new();
-    let body = TermId.TY_I32;
+    let body = TermId.ty_i32;
     let words = [2u32, 1u32, body.raw_u32()];
     let nf = pool.intern(RawTermTag.normal_form_type, 0u32, words.as_slice());
     std.panic.assert(solver.prove(.ty_eq(nf, body), .pool = pool.ref) matches .refuted(_));
     std
         .panic
         .assert(
-            solver.prove(.val_eq(TermId.VAL_UNIT, TermId.VAL_UNIT), .pool = pool.ref) matches .proved(_),
+            solver.prove(.val_eq(TermId.val_unit, TermId.val_unit), .pool = pool.ref) matches .proved(_),
         );
-    let region = [body.raw_u32(), TermId.TY_REACHABILITY.raw_u32(), body.raw_u32()];
+    let region = [body.raw_u32(), TermId.ty_reachability.raw_u32(), body.raw_u32()];
     let reachable = pool.intern(RawTermTag.refinement, 0u32, region.as_slice());
     std
         .panic
@@ -98,7 +98,7 @@ test ptc_normal_form_head_is_opaque {
 test forbidden_ptc_fragments_are_rejected_inside_terms_and_arguments {
     var pool = SemanticPool<>.new();
     var solver = PtcSolver<>.new();
-    let markers = [TermId.TY_MEMORY_VIEW, TermId.TY_MEMORY_EFFECT, TermId.TY_REACHABILITY];
+    let markers = [TermId.ty_memory_view, TermId.ty_memory_effect, TermId.ty_reachability];
     for i in 0usize..markers.as_slice().len() {
         let term = markers[i].*;
         std
@@ -145,8 +145,8 @@ test constructor_equality_is_injective_and_rollback_isolated {
     var solver = PtcSolver<.A = std.mem.ArenaAllocator<>, .allocator = arena.ref>.new();
     let x = pool.alloc_term(RawTermTag.rigid_type, 1u32);
     let y = pool.alloc_term(RawTermTag.rigid_type, 2u32);
-    let s = TermId.TY_I32;
-    let u = TermId.TY_U32;
+    let s = TermId.ty_i32;
+    let u = TermId.ty_u32;
     let a = pool.alloc_term(RawTermTag.pointer, s.raw_u32());
     let b = pool.alloc_term(RawTermTag.pointer, u.raw_u32());
     let px = pool.alloc_term(RawTermTag.pointer, x.raw_u32());
@@ -183,7 +183,7 @@ test active_closure_survives_queries_without_changing_the_fuel_budget {
     var pool = SemanticPool<>.new();
     let x = pool.alloc_term(RawTermTag.rigid_type, 1u32);
     let y = pool.alloc_term(RawTermTag.rigid_type, 2u32);
-    let i = TermId.TY_I32;
+    let i = TermId.ty_i32;
     var solver = PtcSolver<>.new();
     solver.assume(.ty_eq(x, y));
     solver.assume(.ty_eq(y, i));
@@ -231,7 +231,7 @@ test active_closure_survives_queries_without_changing_the_fuel_budget {
     let warm = solver.prove_in(.ty_eq(x, i), pool.ref, 512u32);
     std.panic.assert_eq(cold.remaining, warm.remaining);
     std.panic.assert_eq(cold.outcome, warm.outcome);
-    std.panic.assert(solver.prove(.ty_eq(x, TermId.TY_U64), .pool = pool.ref) matches .refuted(_));
+    std.panic.assert(solver.prove(.ty_eq(x, TermId.ty_u64), .pool = pool.ref) matches .refuted(_));
     std.panic.assert(solver.prove(.ty_eq(y, i), .pool = pool.ref) matches .proved(_));
 }
 
@@ -239,36 +239,36 @@ test active_closure_is_scoped_to_the_pool_and_assertion_prefix {
     var pool = SemanticPool<>.new();
     var other = SemanticPool<>.new();
     let x = pool.alloc_term(RawTermTag.rigid_type, 1u32);
-    let hidden = other.alloc_term(RawTermTag.pointer, TermId.TY_MEMORY_VIEW.raw_u32());
+    let hidden = other.alloc_term(RawTermTag.pointer, TermId.ty_memory_view.raw_u32());
     std.panic.assert_eq(x, hidden);
     var solver = PtcSolver<>.new();
     let first = solver.checkpoint();
-    solver.assume(.ty_eq(x, TermId.TY_I32));
-    std.panic.assert(solver.prove(.ty_eq(x, TermId.TY_I32), .pool = pool.ref) matches .proved(_));
+    solver.assume(.ty_eq(x, TermId.ty_i32));
+    std.panic.assert(solver.prove(.ty_eq(x, TermId.ty_i32), .pool = pool.ref) matches .proved(_));
     std
         .panic
         .assert_eq(
-            solver.prove(.ty_eq(x, TermId.TY_I32), .pool = other.ref),
+            solver.prove(.ty_eq(x, TermId.ty_i32), .pool = other.ref),
             PtcOutcome.unknown(.unsupported_fragment),
         );
-    std.panic.assert(solver.prove(.ty_eq(x, TermId.TY_I32), .pool = pool.ref) matches .proved(_));
-    std.panic.assert_eq(solver.prove(.ty_eq(x, TermId.TY_I32)), PtcOutcome.unknown(.unsupported_fragment));
-    std.panic.assert(solver.prove(.ty_eq(x, TermId.TY_I32), .pool = pool.ref) matches .proved(_));
+    std.panic.assert(solver.prove(.ty_eq(x, TermId.ty_i32), .pool = pool.ref) matches .proved(_));
+    std.panic.assert_eq(solver.prove(.ty_eq(x, TermId.ty_i32)), PtcOutcome.unknown(.unsupported_fragment));
+    std.panic.assert(solver.prove(.ty_eq(x, TermId.ty_i32), .pool = pool.ref) matches .proved(_));
     solver.rollback(first);
     std.panic.assert_eq(solver.active.facts.len(), 0usize);
     std.panic.assert_eq(solver.active.uf.depth(), 0usize);
     std.panic.assert_eq(solver.active.graph.terms.len(), 0usize);
 
     let second = solver.checkpoint();
-    solver.assume(.ty_eq(x, TermId.TY_U64));
-    std.panic.assert(solver.prove(.ty_eq(x, TermId.TY_I32), .pool = pool.ref) matches .refuted(_));
-    solver.assume(.ty_neq(x, TermId.TY_U64));
+    solver.assume(.ty_eq(x, TermId.ty_u64));
+    std.panic.assert(solver.prove(.ty_eq(x, TermId.ty_i32), .pool = pool.ref) matches .refuted(_));
+    solver.assume(.ty_neq(x, TermId.ty_u64));
     std.panic.assert(solver.prove(.ty_eq(x, x), .pool = pool.ref) matches .refuted(_));
     solver.rollback(second);
     std
         .panic
         .assert_eq(
-            solver.prove(.ty_eq(x, TermId.TY_I32), .pool = pool.ref),
+            solver.prove(.ty_eq(x, TermId.ty_i32), .pool = pool.ref),
             PtcOutcome.unknown(.unprovable),
         );
 }

@@ -4,7 +4,7 @@
     核心不变量（对齐 `01-semantic-pool.md`）：
     - `LayoutWorld.layout_of(core)` 只接收 `core: TermId`（与 `env` 解耦），保证不同运行时依赖实例
       共享同一本体布局缓存。
-    - `TypeIdWorld.abi_type_id(ty)` 拒绝非全局 `env != RuntimeEnvId.EMPTY`（报 `NonGlobalRuntimeOrigin`），
+    - `TypeIdWorld.abi_type_id(ty)` 拒绝非全局 `env != RuntimeEnvId.empty`（报 `NonGlobalRuntimeOrigin`），
       全局单例（如 `DefaultAllocator.default`）以稳定摘要参与 128-bit Merkle ABI 指纹。
 -}
 use luna_base.{Digest128, ExtraSlice}

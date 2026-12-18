@@ -24,7 +24,7 @@ test concrete_impl_is_visible_through_assumed_type_equalities {
     let wide_bound = p.try_bound(0u32, 17000u32, 0u32).unwrap();
     let abstract_types = [rigid, assoc_ty, bound, wide_bound];
     let iface = id(8u32);
-    let concrete = app(p, TermId.TY_I32);
+    let concrete = app(p, TermId.ty_i32);
     var index = ImplIndexBuilder.new();
     std
         .panic
@@ -129,7 +129,7 @@ test pending_match_respects_rigid_sibling_equality {
     let rigid = p.alloc_term(RawTermTag.rigid_type, 3u32);
     let t = p.try_bound(0u32, 0u32, 0u32).unwrap();
     let pair = [rigid, t];
-    let specialized = [TermId.TY_I32, TermId.TY_U32];
+    let specialized = [TermId.ty_i32, TermId.ty_u32];
     let actual = p.application(RawTermTag.nominal, id(1u32), pair.as_slice());
     let precise = p.application(RawTermTag.nominal, id(1u32), specialized.as_slice());
     let iface = id(8u32);
@@ -157,8 +157,8 @@ test pending_match_respects_rigid_sibling_equality {
     let meta = inf.fresh_meta(.ty, ItemRelSpan.SYNTHETIC);
     let term = inf.try_intern_term(.meta(meta)).unwrap();
     let args = [term];
-    let root = inf.try_instantiate(actual, RuntimeEnvId.EMPTY, args.as_slice()).unwrap();
-    ptc.assume(.ty_eq(rigid, TermId.TY_I32));
+    let root = inf.try_instantiate(actual, RuntimeEnvId.empty, args.as_slice()).unwrap();
+    ptc.assume(.ty_eq(rigid, TermId.ty_i32));
     let result =
         select_infer_impl(
             pt.ref,
@@ -179,7 +179,7 @@ test sibling_runtime_holes_do_not_pollute_ptc_comparisons {
     let rigid = p.alloc_term(RawTermTag.rigid_type, 3u32);
     let t = p.try_bound(0u32, 0u32, 2u32).unwrap();
     let pair = [rigid, p.runtime_hole(0u16)];
-    let specialized = [TermId.TY_I32, t];
+    let specialized = [TermId.ty_i32, t];
     let actual = p.application(RawTermTag.nominal, id(1u32), pair.as_slice());
     let precise = p.application(RawTermTag.nominal, id(1u32), specialized.as_slice());
     let iface = id(8u32);
@@ -208,7 +208,7 @@ test sibling_runtime_holes_do_not_pollute_ptc_comparisons {
     let origins = [RuntimeAtom.local_slot(2u32)];
     let subject = TypeRef.with_env(actual, p.intern_env(origins.as_slice()));
     let mark = ptc.checkpoint();
-    ptc.assume(.ty_eq(rigid, TermId.TY_I32));
+    ptc.assume(.ty_eq(rigid, TermId.ty_i32));
     let answer =
         select_trait_impl(
             pt.ref,
@@ -244,13 +244,13 @@ test protocol_entry_points_share_the_callers_proof_scope {
     var overlay = ImplOverlay<>.new();
     var inf = InferenceArena<>.new();
     var ptc = PtcSolver<>.new();
-    bind(overlay.ref, .pattern(.variant_view), id(5u32), ty(TermId.TY_I32));
-    bind(overlay.ref, .stable(.variant_view), id(6u32), ty(TermId.TY_I32));
-    bind(overlay.ref, .capability(.await_cap), id(7u32), ty(TermId.TY_I32));
-    bind(overlay.ref, .resource(.send), id(8u32), ty(TermId.TY_I32));
+    bind(overlay.ref, .pattern(.variant_view), id(5u32), ty(TermId.ty_i32));
+    bind(overlay.ref, .stable(.variant_view), id(6u32), ty(TermId.ty_i32));
+    bind(overlay.ref, .capability(.await_cap), id(7u32), ty(TermId.ty_i32));
+    bind(overlay.ref, .resource(.send), id(8u32), ty(TermId.ty_i32));
     let before = inf.checkpoint();
     let mark = ptc.checkpoint();
-    ptc.assume(.ty_eq(rigid, TermId.TY_I32));
+    ptc.assume(.ty_eq(rigid, TermId.ty_i32));
     let view =
         observe_pattern_view(
             pt.ref,
@@ -310,21 +310,21 @@ test resource_classification_preserves_opaque_and_captured_obligations {
 
     -- Transfer restrictions come from the owned handle. The callable
     -- signature itself does not contribute a field to the environment.
-    let handle = p.alloc_term(RawTermTag.pointer, TermId.TY_U32.raw_u32());
+    let handle = p.alloc_term(RawTermTag.pointer, TermId.ty_u32.raw_u32());
     std.panic.assert(decls.set_fields(file, [handle].as_slice()));
     let token = p.alloc_term(RawTermTag.nominal_nullary, file.raw_u32());
     let parameters = [token];
     let nf = p.application(RawTermTag.normal_form_type, op, parameters.as_slice());
     let context = [1u32, token.raw_u32()];
     let capture = p.intern(RawTermTag.closure_context_value, 0u32, context.as_slice());
-    let signature = p.intern(RawTermTag.function, 0u32, [TermId.TY_VOID.raw_u32(), 0u32].as_slice());
+    let signature = p.intern(RawTermTag.function, 0u32, [TermId.ty_void.raw_u32(), 0u32].as_slice());
     let closure_words = [capture.raw_u32(), signature.raw_u32()];
     let closure = p.intern(RawTermTag.contextual_closure, 0u32, closure_words.as_slice());
-    let list1 = [TermId.TY_TYPE.raw_u32(), u32.MAX, 1u32, TermId.TY_U32.raw_u32()];
-    let list2 = [TermId.TY_TYPE.raw_u32(), u32.MAX, 1u32, token.raw_u32()];
+    let list1 = [TermId.ty_type.raw_u32(), u32.MAX, 1u32, TermId.ty_u32.raw_u32()];
+    let list2 = [TermId.ty_type.raw_u32(), u32.MAX, 1u32, token.raw_u32()];
     let a = p.intern(RawTermTag.val_nominal, 0u32, list1.as_slice());
     let b = p.intern(RawTermTag.val_nominal, 0u32, list2.as_slice());
-    let parts = [TermId.TY_TYPE.raw_u32(), 2u32, a.raw_u32(), b.raw_u32()];
+    let parts = [TermId.ty_type.raw_u32(), 2u32, a.raw_u32(), b.raw_u32()];
     let joined = p.intern(RawTermTag.val_list_concat, 0u32, parts.as_slice());
     let args = [joined];
     let tuple = p.application(RawTermTag.normal_form_type, product, args.as_slice());
@@ -359,10 +359,10 @@ test inherent_heads_match_structurally_and_rollback_rejected_requirements {
     let p = unit.ref.pool;
     let t = p.try_bound(0u32, 0u32, 0u32).unwrap();
     let subject = app(p, t);
-    let yes = ty(app(p, TermId.TY_U32));
-    let no = ty(app(p, TermId.TY_BOOL));
+    let yes = ty(app(p, TermId.ty_u32));
+    let no = ty(app(p, TermId.ty_bool));
     var index = ImplIndexBuilder.new();
-    let clauses = [luna_fcu.ImplRequirement.equal(t, TermId.TY_U32)];
+    let clauses = [luna_fcu.ImplRequirement.equal(t, TermId.ty_u32)];
     let row = ImplEntry {
         impl_decl: id(3u32),
         trait_decl: id(3u32),
@@ -384,7 +384,7 @@ test inherent_heads_match_structurally_and_rollback_rejected_requirements {
     let result = solver.match_inherent(pt.ref, yes, row, .runtime_phase, world.ref, inf.ref, ptc.ref);
     let .applicable(args) = result else { std.panic.panic("inherent substitution"); }
     std.panic.assert_eq(args.len(), 1usize);
-    std.panic.assert_eq(args.get(0usize), ty(TermId.TY_U32));
+    std.panic.assert_eq(args.get(0usize), ty(TermId.ty_u32));
     std.panic.assert_eq(mark, inf.checkpoint());
     std
         .panic

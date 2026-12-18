@@ -126,8 +126,8 @@ impl:boundary ComptimeArena<.A = A, .allocator = alloc> where A :- Allocator, qu
         }
 
         let ty = when {
-            typed => TermId.TY_OBJECT,
-            named => TermId.TY_ANY,
+            typed => TermId.ty_object,
+            named => TermId.ty_any,
             else => TermId.from_raw(pool.extra_word(term, 0usize).unwrap()).unwrap(),
         }
 

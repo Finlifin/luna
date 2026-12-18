@@ -80,25 +80,25 @@ test iir_snapshots_check_identity_and_materialize_each_query_in_both_tiers {
     var other = snapshot(pool.ref);
     for j in 0usize..ops.len() {
         let inner = j match {
-            4usize or 5usize => TermId.TY_USIZE,
-            6usize or 7usize => TermId.TY_OBJECT,
-            _ => TermId.TY_STR,
+            4usize or 5usize => TermId.ty_usize,
+            6usize or 7usize => TermId.ty_object,
+            _ => TermId.ty_str,
         }
         let t = if j == 0usize {
-            TermId.TY_BOOL
+            TermId.ty_bool
         } else {
             pool.alloc_term(RawTermTag.optional, inner.raw_u32())
         }
         var b = builder();
-        let handle = b.push_expr(RawOp.lit_u64, active.id(), ty(TermId.TY_USIZE));
+        let handle = b.push_expr(RawOp.lit_u64, active.id(), ty(TermId.ty_usize));
         let root = call(b.ref, ops[j].*, [handle].as_slice(), t);
         let body = b.finish(root).unwrap();
         for tier in 0usize..2usize {
             let value = evaluate(pool.ref, body.ref, active.ref, tier != 0usize).unwrap();
             let stale = evaluate(pool.ref, body.ref, other.ref, tier != 0usize).unwrap();
             if j == 0usize {
-                std.panic.assert_eq(value, TermId.VAL_TRUE);
-                std.panic.assert_eq(stale, TermId.VAL_FALSE);
+                std.panic.assert_eq(value, TermId.val_true);
+                std.panic.assert_eq(stale, TermId.val_false);
                 continue;
             }
             std.panic.assert_eq(pool.tag_of(value), RawTermTag.val_opt_some);
@@ -116,13 +116,13 @@ test iir_snapshots_check_identity_and_materialize_each_query_in_both_tiers {
 
 fn artifact(serial: u64, fail: bool) -> BodyIr<> {
     var b = builder();
-    let handle = b.push_expr(RawOp.lit_u64, serial, ty(TermId.TY_USIZE));
-    let k = b.push_expr(RawOp.lit_str, 7u64, ty(TermId.TY_STR));
-    let n = b.push_expr(RawOp.lit_str, 8u64, ty(TermId.TY_STR));
-    let content = b.push_expr(RawOp.lit_str, 9u64, ty(TermId.TY_STR));
-    let out = call(b.ref, .iir_emit_artifact, [handle, k, n, content].as_slice(), TermId.TY_BOOL);
+    let handle = b.push_expr(RawOp.lit_u64, serial, ty(TermId.ty_usize));
+    let k = b.push_expr(RawOp.lit_str, 7u64, ty(TermId.ty_str));
+    let n = b.push_expr(RawOp.lit_str, 8u64, ty(TermId.ty_str));
+    let content = b.push_expr(RawOp.lit_str, 9u64, ty(TermId.ty_str));
+    let out = call(b.ref, .iir_emit_artifact, [handle, k, n, content].as_slice(), TermId.ty_bool);
     return b.finish(out).unwrap() while not fail;
-    let t = ty(TermId.TY_U32);
+    let t = ty(TermId.ty_u32);
     let x = b.push_expr(RawOp.lit_u64, 1u64, t);
     let zero = b.push_expr(RawOp.lit_u64, 0u64, t);
     let error_site = b.binary(RawOp.int_div_trunc, x, zero, t).unwrap();
@@ -138,7 +138,7 @@ test staged_artifact_needs_permission_and_successful_evaluation {
         let bad = artifact(active.id(), true);
         std
             .panic
-            .assert_eq(evaluate(pool.ref, good.ref, active.ref, i != 0usize).unwrap(), TermId.VAL_FALSE);
+            .assert_eq(evaluate(pool.ref, good.ref, active.ref, i != 0usize).unwrap(), TermId.val_false);
         std
             .panic
             .assert(
@@ -150,7 +150,7 @@ test staged_artifact_needs_permission_and_successful_evaluation {
             .panic
             .assert_eq(
                 evaluate(pool.ref, good.ref, active.ref, i != 0usize, .allow = true).unwrap(),
-                TermId.VAL_TRUE,
+                TermId.val_true,
             );
         std.panic.assert_eq(active.emitted().len(), 1usize);
         std.panic.assert_eq(active.emitted()[0usize].content.*.raw_u32(), 9u32);
@@ -160,7 +160,7 @@ test staged_artifact_needs_permission_and_successful_evaluation {
 test checked_fragments_preserve_unbound_ports_and_isolate_substitutions {
     var pool = SemanticPool<>.new();
     let name = SymId.new(4u32).unwrap();
-    let t = TermId.TY_BOOL;
+    let t = TermId.ty_bool;
     let layout = [t.raw_u32(), 1u32, name.raw_u32(), t.raw_u32()];
     let code = pool.intern(RawTermTag.contextual_code, 0u32, layout.as_slice());
     var b = builder();
@@ -176,12 +176,12 @@ test checked_fragments_preserve_unbound_ports_and_isolate_substitutions {
     let value = b.local_read(port).unwrap();
     let items = [BodyOperand.word(1u32), .symbol(name), .local(port)];
     let quote_node = b.packet_expr(RawOp.quote_expr, .expr(value), items.as_slice(), ty(code)).unwrap();
-    let root = call(b.ref, .code_wrap_expr, [quote_node].as_slice(), TermId.TY_ANY);
+    let root = call(b.ref, .code_wrap_expr, [quote_node].as_slice(), TermId.ty_any);
     let body = b.finish(root).unwrap();
     for tier in 0usize..2usize {
         var session = MetaSession.pattern(pool.ref);
         let a = session.add_binding(ty(t)).unwrap();
-        let wrong = session.add_binding(ty(TermId.TY_U8)).unwrap();
+        let wrong = session.add_binding(ty(TermId.ty_u8)).unwrap();
         let token = evaluate(pool.ref, body.ref, session.ref, tier != 0usize).unwrap();
         let raw = TermId.from_raw(pool.extra_word(token, 4usize).unwrap()).unwrap();
         let expr = pool.data_of(raw);
@@ -206,17 +206,17 @@ test checked_fragments_preserve_unbound_ports_and_isolate_substitutions {
 
 test pattern_constant_checks_session_shape_and_integer_range {
     var pool = SemanticPool<>.new();
-    let optional = pool.alloc_term(RawTermTag.optional, TermId.TY_U8.raw_u32());
+    let optional = pool.alloc_term(RawTermTag.optional, TermId.ty_u8.raw_u32());
     var session = MetaSession.pattern(pool.ref);
     var wrong = MetaSession.pattern(pool.ref);
     let args = [42u32, 256u32];
     for i in 0usize..args.len() {
         let number = pool.alloc_term(RawTermTag.val_int, args[i].*);
-        let input = session.add_input(PatternConstant { ty: TermId.TY_INTEGER, value: number }).unwrap();
+        let input = session.add_input(PatternConstant { ty: TermId.ty_integer, value: number }).unwrap();
         var b = builder();
-        let target = b.push_expr(RawOp.type_value, TermId.TY_U8.raw_u32().as(u64), ty(TermId.TY_TYPE));
-        let serial = b.push_expr(RawOp.lit_u64, session.id(), ty(TermId.TY_U64));
-        let id = b.push_expr(RawOp.lit_u64, input.as(u64), ty(TermId.TY_U32));
+        let target = b.push_expr(RawOp.type_value, TermId.ty_u8.raw_u32().as(u64), ty(TermId.ty_type));
+        let serial = b.push_expr(RawOp.lit_u64, session.id(), ty(TermId.ty_u64));
+        let id = b.push_expr(RawOp.lit_u64, input.as(u64), ty(TermId.ty_u32));
         let root = call(b.ref, .pattern_input_constant_as, [target, serial, id].as_slice(), optional);
         let body = b.finish(root).unwrap();
         for tier in 0usize..2usize {

@@ -12,39 +12,39 @@ use unit_elab.ElabErr;
 
 fn primitive(name: str) -> ?TermId {
     name match {
-        "Type" => TermId.TY_TYPE,
-        "Object" => TermId.TY_OBJECT,
-        "bool" => TermId.TY_BOOL,
-        "char" => TermId.TY_CHAR,
-        "str" => TermId.TY_STR,
-        "Symbol" => TermId.TY_SYMBOL,
-        "Integer" => TermId.TY_INTEGER,
-        "Float" => TermId.TY_FLOAT,
-        "unit" => TermId.TY_UNIT,
-        "void" => TermId.TY_VOID,
-        "NoReturn" or "noreturn" => TermId.TY_NORETURN,
-        "Continuation" => TermId.TY_CONTINUATION,
-        "MemoryView" => TermId.TY_MEMORY_VIEW,
-        "MemoryEffect" => TermId.TY_MEMORY_EFFECT,
-        "i8" => TermId.TY_I8,
-        "i16" => TermId.TY_I16,
-        "i32" => TermId.TY_I32,
-        "i64" => TermId.TY_I64,
-        "i128" => TermId.TY_I128,
-        "u8" => TermId.TY_U8,
-        "u16" => TermId.TY_U16,
-        "u32" => TermId.TY_U32,
-        "u64" => TermId.TY_U64,
-        "u128" => TermId.TY_U128,
-        "isize" => TermId.TY_ISIZE,
-        "usize" => TermId.TY_USIZE,
-        "f16" => TermId.TY_F16,
-        "bf16" => TermId.TY_BF16,
-        "f32" => TermId.TY_F32,
-        "f64" => TermId.TY_F64,
-        "Reachability" => TermId.TY_REACHABILITY,
-        "EffectRow" => TermId.TY_EFFECT_ROW,
-        "ErrorRow" => TermId.TY_ERROR_ROW,
+        "Type" => TermId.ty_type,
+        "Object" => TermId.ty_object,
+        "bool" => TermId.ty_bool,
+        "char" => TermId.ty_char,
+        "str" => TermId.ty_str,
+        "Symbol" => TermId.ty_symbol,
+        "Integer" => TermId.ty_integer,
+        "Float" => TermId.ty_float,
+        "unit" => TermId.ty_unit,
+        "void" => TermId.ty_void,
+        "NoReturn" or "noreturn" => TermId.ty_noreturn,
+        "Continuation" => TermId.ty_continuation,
+        "MemoryView" => TermId.ty_memory_view,
+        "MemoryEffect" => TermId.ty_memory_effect,
+        "i8" => TermId.ty_i8,
+        "i16" => TermId.ty_i16,
+        "i32" => TermId.ty_i32,
+        "i64" => TermId.ty_i64,
+        "i128" => TermId.ty_i128,
+        "u8" => TermId.ty_u8,
+        "u16" => TermId.ty_u16,
+        "u32" => TermId.ty_u32,
+        "u64" => TermId.ty_u64,
+        "u128" => TermId.ty_u128,
+        "isize" => TermId.ty_isize,
+        "usize" => TermId.ty_usize,
+        "f16" => TermId.ty_f16,
+        "bf16" => TermId.ty_bf16,
+        "f32" => TermId.ty_f32,
+        "f64" => TermId.ty_f64,
+        "Reachability" => TermId.ty_reachability,
+        "EffectRow" => TermId.ty_effect_row,
+        "ErrorRow" => TermId.ty_error_row,
         _ => null,
     }
 }
@@ -76,7 +76,7 @@ impl SourceNames {
             for j in 0usize..owners.len() {
                 let ordinal = owners.len() - j - 1usize;
                 let row = owners[ordinal].*;
-                continue while row.lexical_parent.is_some() or row.name == SymId.EMPTY;
+                continue while row.lexical_parent.is_some() or row.name == SymId.empty;
                 let id = DeclId.new(ranges[i].start.* + ordinal.as(u32)).unwrap();
                 let next = index.heads.insert(row.name, index.entries.len());
                 index
@@ -111,7 +111,7 @@ impl SourceNames {
 }
 
 fn lookup(fc: *Fcu<>, input: UnitInput, name: SymId) -> ?DeclId {
-    return null while name == SymId.EMPTY;
+    return null while name == SymId.empty;
     for i in 0usize..input.range.len_usize() {
         let o = input.hir.owners_slice()[i].*;
         return input.decl(i) while o.name == name and o.lexical_parent.is_none();
@@ -290,7 +290,7 @@ pub fn initializer_reference(fc: *Fcu<>, input: UnitInput, id: HirNodeId) -> ?De
     let tag = input.hir.expr_tag(e)?;
 
     if tag matches .resolved_def or .path {
-        return reference(fc, input, id, node.name.unwrap_or(SymId.EMPTY));
+        return reference(fc, input, id, node.name.unwrap_or(SymId.empty));
     }
 
     return null while tag != .projection;
@@ -305,7 +305,7 @@ pub fn initializer_reference(fc: *Fcu<>, input: UnitInput, id: HirNodeId) -> ?De
 
     return null while not (kind matches .resolved_def or .path or .nf_call);
     let root = if kind == .nf_call { input.hir.child(base, 0usize)? } else { base }
-    let decl = reference(fc, input, root, input.hir.node(root)?.name.unwrap_or(SymId.EMPTY))?;
+    let decl = reference(fc, input, root, input.hir.node(root)?.name.unwrap_or(SymId.empty))?;
     let file = input.for_decl(decl)?;
     let owner = file.owner(decl)?;
     return null while not (owner.item_tag
@@ -428,7 +428,7 @@ fn bind_parameters(input: UnitInput, unit: *UnitElab<>) -> !ElabErr void where q
             .body
             .push_local(
                 LocalMeta {
-                    name: node.name.unwrap_or(SymId.EMPTY),
+                    name: node.name.unwrap_or(SymId.empty),
                     ty: TypeRef.pure_core(ty),
                     is_mutable: false,
                     is_comptime: false,

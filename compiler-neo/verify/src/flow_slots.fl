@@ -199,10 +199,10 @@ impl Program {
             .local_read(local) => projected(body, graph, id, local, self.paths),
             .capture(
                 .load(slot),
-            ) => projected(body, graph, id, self.capture(body, slot.index)!, self.paths),
+            ) => projected(body, graph, id, self.capture(body, slot.raw_u32())!, self.paths),
             .capture(
                 .store { capture, ... },
-            ) => Event { local: self.capture(body, capture.index)!, action: .install },
+            ) => Event { local: self.capture(body, capture.raw_u32())!, action: .install },
             .closure(c) => {
                 -- Explicit initializers already appear in the outer region.
                 -- Implicit captures transfer their owning local exactly once.

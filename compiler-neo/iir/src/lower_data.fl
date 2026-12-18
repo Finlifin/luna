@@ -100,8 +100,8 @@ impl:values Lower {
         return error IirVerifyErr.InvalidControlTarget while self.captures.is_empty();
         let list = self.captures.get(self.captures.len() - 1usize).unwrap();
         let slot = c match {
-            .load(key) => key.index,
-            .store { capture, value: _ } => capture.index,
+            .load(key) => key.raw_u32(),
+            .store { capture, value: _ } => capture.raw_u32(),
         }
         return error IirVerifyErr.InvalidControlTarget while slot >= list.len / 4u32;
         let n = self.read(list.start_usize() + slot.as(usize) * 4usize)!;

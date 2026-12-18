@@ -95,7 +95,7 @@ impl DenseDeclTable {
 
     pub fn add(
         *self,
-        .name: SymId = SymId.EMPTY,
+        .name: SymId = SymId.empty,
         .module: u32 = 0u32,
         .exported: bool = false,
         .transparent: bool = false,

@@ -61,7 +61,7 @@ test op_postfix_validation {
 test string_pool_default_and_arena {
     var pool = StringPool<>.new();
     std.panic.assert_eq(pool.len(), 1usize);
-    let empty_s? = pool.get(SymId.EMPTY) else { std.panic.panic("empty sym missing"); }
+    let empty_s? = pool.get(SymId.empty) else { std.panic.panic("empty sym missing"); }
     std.panic.assert_eq(empty_s, "");
 
     let a = pool.intern("alpha")! {
@@ -87,4 +87,40 @@ test string_pool_default_and_arena {
         _ => std.panic.panic("arena intern failed"),
     }
     std.panic.assert_eq(apool.get(s), "gamma");
+}
+
+test dense_index_bounds {
+    std.panic.assert(PackageId.from_index(0x7FFFusize).is_some());
+    std.panic.assert(PackageId.from_index(0x8000usize).is_none());
+    std.panic.assert(ModuleId.from_index(0x7FFF_FFFFusize).is_some());
+    std.panic.assert(ModuleId.from_index(0x8000_0000usize).is_none());
+    std.panic.assert(DeclId.from_index(0x7FFF_FFFFusize).is_some());
+    std.panic.assert(DeclId.from_index(0x8000_0000usize).is_none());
+    std.panic.assert(SymId.from_index(0x7FFF_FFFFusize).is_some());
+    std.panic.assert(SymId.from_index(0x8000_0000usize).is_none());
+    std.panic.assert(GlobalRuntimeId.from_index(0x7FFF_FFFFusize).is_some());
+    std.panic.assert(GlobalRuntimeId.from_index(0x8000_0000usize).is_none());
+    std.panic.assert(OpenInstanceId.from_index(0x7FFF_FFFFusize).is_some());
+    std.panic.assert(OpenInstanceId.from_index(0x8000_0000usize).is_none());
+    std.panic.assert(ExpansionId.from_index(0x7FFF_FFFFusize).is_some());
+    std.panic.assert(ExpansionId.from_index(0x8000_0000usize).is_none());
+    std.panic.assert(SymId.from_index(0usize) matches .empty?);
+    std.panic.assert(ExpansionId.from_index(0usize) matches .direct?);
+}
+
+test compact_index_layouts {
+    std.panic.assert_eq(Type.size_of(PackageId), 2usize);
+    std.panic.assert_eq(Type.size_of(?PackageId), Type.size_of(PackageId));
+    std.panic.assert_eq(Type.size_of(ModuleId), 4usize);
+    std.panic.assert_eq(Type.size_of(?ModuleId), Type.size_of(ModuleId));
+    std.panic.assert_eq(Type.size_of(DeclId), 4usize);
+    std.panic.assert_eq(Type.size_of(?DeclId), Type.size_of(DeclId));
+    std.panic.assert_eq(Type.size_of(SymId), 4usize);
+    std.panic.assert_eq(Type.size_of(?SymId), Type.size_of(SymId));
+    std.panic.assert_eq(Type.size_of(GlobalRuntimeId), 4usize);
+    std.panic.assert_eq(Type.size_of(?GlobalRuntimeId), Type.size_of(GlobalRuntimeId));
+    std.panic.assert_eq(Type.size_of(OpenInstanceId), 4usize);
+    std.panic.assert_eq(Type.size_of(?OpenInstanceId), Type.size_of(OpenInstanceId));
+    std.panic.assert_eq(Type.size_of(ExpansionId), 4usize);
+    std.panic.assert_eq(Type.size_of(?ExpansionId), Type.size_of(ExpansionId));
 }

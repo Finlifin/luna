@@ -73,7 +73,7 @@ impl BodyWordSink for Audit {
     }
 
     fn put_symbol(*self, id: SymId) -> !ElabErr void {
-        return error ElabErr.FreezeFailed while id != SymId.EMPTY and self.fc.*.strings.get(id).is_none();
+        return error ElabErr.FreezeFailed while id != SymId.empty and self.fc.*.strings.get(id).is_none();
         self.put(id.raw_u32())
     }
 }

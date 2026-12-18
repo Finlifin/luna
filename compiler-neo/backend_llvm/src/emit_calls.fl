@@ -304,7 +304,7 @@ impl:references FnCtx {
 
         for i in 0usize..count.as(usize) + ctx.select(1usize, 0usize) {
             let formal = if i == count.as(usize) {
-                luna_pool.TermId.TY_PTR_VOID
+                luna_pool.TermId.ty_ptr_void
             } else {
                 m.child(sig, i + 2usize)!
             }

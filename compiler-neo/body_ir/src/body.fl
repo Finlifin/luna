@@ -47,9 +47,9 @@ where
     pub fn get(*self, idx: usize) -> ?TypeRef {
         let core? = self.cores.get(idx) else { return null; }
         let env = if self.envs.len() > idx {
-            self.envs.get(idx).unwrap_or(RuntimeEnvId.EMPTY)
+            self.envs.get(idx).unwrap_or(RuntimeEnvId.empty)
         } else {
-            RuntimeEnvId.EMPTY
+            RuntimeEnvId.empty
         }
         TypeRef.with_env(core, env)
     }
@@ -70,7 +70,7 @@ where
         if dense {
             self.envs.try_reserve(self.cores.len() + 1usize - self.envs.len())!;
             while self.envs.len() < self.cores.len() {
-                self.envs.try_push(RuntimeEnvId.EMPTY)!;
+                self.envs.try_push(RuntimeEnvId.empty)!;
             }
             self.envs.try_push(ty.env)!;
         }
@@ -337,9 +337,9 @@ where
         let idx = id.index();
         let core? = self.hot.col_get(.core_ty, idx) else { return null; }
         let env = if self.envs.len() > idx {
-            self.envs.get(idx).unwrap_or(RuntimeEnvId.EMPTY)
+            self.envs.get(idx).unwrap_or(RuntimeEnvId.empty)
         } else {
-            RuntimeEnvId.EMPTY
+            RuntimeEnvId.empty
         }
         TypeRef.with_env(core, env)
     }
@@ -356,7 +356,7 @@ where
                 and system(),
     {
         let idx = self.hot.len();
-        return error AllocErr.InvalidLayout while idx >= u32.MAX.as(usize);
+        let new_id = ExprId.from_index(idx).ok_or(AllocErr.InvalidLayout)!;
         let dense = ty.has_runtime_env() or not self.envs.is_empty();
         self.spans.try_reserve(1usize)!;
         self.hot.try_reserve(1usize)!;
@@ -364,7 +364,7 @@ where
         if dense {
             self.envs.try_reserve(idx + 1usize - self.envs.len())!;
             while self.envs.len() < idx {
-                self.envs.try_push(RuntimeEnvId.EMPTY)!;
+                self.envs.try_push(RuntimeEnvId.empty)!;
             }
 
             self.envs.try_push(ty.env)!;
@@ -374,7 +374,7 @@ where
 
         var flags = self.flags.*;
         flags.has_runtime_envs = dense;
-        flags.mentions_str = flags.mentions_str or ty.core == TermId.TY_STR or op == RawOp.lit_str;
+        flags.mentions_str = flags.mentions_str or ty.core == TermId.ty_str or op == RawOp.lit_str;
         when {
             op == RawOp.loop_op => flags.has_loops = true,
             op == RawOp.unsafe_scope => flags.has_unsafe = true,
@@ -387,7 +387,7 @@ where
         }
 
         self.flags.* = flags;
-        ExprId.new(idx.as(u32)).unwrap()
+        new_id
     }
 
     pub fn push_expr(

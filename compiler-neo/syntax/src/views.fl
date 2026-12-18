@@ -309,7 +309,7 @@ where
         let bits = tree.raw_data(self.id.*).unwrap_or(0u64);
         inline when {
             tag == .invalid => (),
-            tag == .ident => SymId.new(bits'bitvec[0..32].as(u32)).unwrap_or(SymId.EMPTY),
+            tag == .ident => SymId.new(bits'bitvec[0..32].as(u32)).unwrap_or(SymId.empty),
             tag == .paren_expr
                 or tag == .paren_pat => AstId.new(bits'bitvec[0..32].as(u32)).unwrap_or(self.id.*),
             tag

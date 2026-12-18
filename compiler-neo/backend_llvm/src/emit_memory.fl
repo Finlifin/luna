@@ -58,7 +58,7 @@ impl:memory_intrinsics IntrinsicCall {
             let len = args[2usize].*;
             return error LlvmBackendErr.VerificationFailed while kind_of(first) != .pointer
                 or kind_of(len) != word
-                or w.frame.core(id)! != TermId.TY_STR;
+                or w.frame.core(id)! != TermId.ty_str;
             let ptr = self.memory_address(args[1usize].*)!;
             let head = w.ir.put(w.ir.number(k, 0u64), ptr, 0u32, false)!;
             return w.ir.put(head, len, bits, false);
@@ -191,14 +191,14 @@ use luna_iir.{CodegenDecl, CodegenInfo, RawIirOp}
 use luna_pool.{RawTermTag, RuntimeEnvId, SemanticPool, TypeId, TypeRef}
 
 test memory_intrinsics_distinguish_integer_addresses_and_typed_pointers {
-    let env = RuntimeEnvId.EMPTY;
+    let env = RuntimeEnvId.empty;
     let span = ItemRelSpan.direct(1u32, 1u32).unwrap();
     var pool = SemanticPool<>.new();
-    let ty = pool.alloc_term(RawTermTag.pointer, TermId.TY_U32.raw_u32());
+    let ty = pool.alloc_term(RawTermTag.pointer, TermId.ty_u32.raw_u32());
     let ptr_ty = TypeId.from_term(pool.ref, ty).unwrap();
-    let void_ty = TypeId.from_term(pool.ref, TermId.TY_VOID).unwrap();
-    let addr_ty = TypeId.from_term(pool.ref, TermId.TY_USIZE).unwrap();
-    let byte_ty = TypeId.from_term(pool.ref, TermId.TY_U8).unwrap();
+    let void_ty = TypeId.from_term(pool.ref, TermId.ty_void).unwrap();
+    let addr_ty = TypeId.from_term(pool.ref, TermId.ty_usize).unwrap();
+    let byte_ty = TypeId.from_term(pool.ref, TermId.ty_u8).unwrap();
     var strings = StringPool<>.new();
     var info = CodegenInfo {
         strings: strings.ref,
@@ -208,7 +208,7 @@ test memory_intrinsics_distinguish_integer_addresses_and_typed_pointers {
     }
     var u = emit_data.test_unit(pool.ref);
     let ret = u.return_ty;
-    u.locals.push(TypeRef.pure_core(TermId.TY_U32));
+    u.locals.push(TypeRef.pure_core(TermId.ty_u32));
     let initial = emit_access(u.ref, info.ref, .mem_uninit, ret, Slice<IirInstId>.empty());
     let dest = [0u32];
     let values = [initial];

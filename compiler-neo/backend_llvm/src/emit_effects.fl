@@ -188,7 +188,7 @@ impl:effects Writer {
             let field = u.pattern_word(start + i).ok_or(LlvmBackendErr.VerificationFailed)!;
             let arg = PatId.new(field).ok_or(LlvmBackendErr.VerificationFailed)!;
             let term = self.frame.module.*.child(slot.signature.core, 2usize + i)!;
-            if term == TermId.TY_CONTINUATION and self.rt.continuation.*.is_some() {
+            if term == TermId.ty_continuation and self.rt.continuation.*.is_some() {
                 self.match_argument(arg, .pointer, self.rt.continuation.*.unwrap(), failed)!;
                 continue;
             }

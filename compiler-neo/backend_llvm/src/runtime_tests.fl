@@ -208,17 +208,17 @@ fn scoped_module(ctx: *llvm_kit.Context, m: *llvm_kit.Module, original: CodegenC
     let rel = strings.intern("release").unwrap();
     let convention = strings.intern("c").unwrap().raw_u32();
     var pool = SemanticPool<>.new();
-    let provider = pool.alloc_term(RawTermTag.pointer, TermId.TY_U32.raw_u32());
-    let base = pool.alloc_term(RawTermTag.pointer, TermId.TY_U8.raw_u32());
+    let provider = pool.alloc_term(RawTermTag.pointer, TermId.ty_u32.raw_u32());
+    let base = pool.alloc_term(RawTermTag.pointer, TermId.ty_u8.raw_u32());
 
-    let count = pool.alloc_term(RawTermTag.pointer, TermId.TY_USIZE.raw_u32());
-    let receipt = pool.alloc_term(RawTermTag.pointer, TermId.TY_U64.raw_u32());
+    let count = pool.alloc_term(RawTermTag.pointer, TermId.ty_usize.raw_u32());
+    let receipt = pool.alloc_term(RawTermTag.pointer, TermId.ty_u64.raw_u32());
     let a =
         [
             base.raw_u32(),
             4u32,
             provider.raw_u32(),
-            TermId.TY_USIZE.raw_u32(),
+            TermId.ty_usize.raw_u32(),
             count.raw_u32(),
             receipt.raw_u32(),
             0u32,
@@ -226,11 +226,11 @@ fn scoped_module(ctx: *llvm_kit.Context, m: *llvm_kit.Module, original: CodegenC
         ];
     let r =
         [
-            TermId.TY_VOID.raw_u32(),
+            TermId.ty_void.raw_u32(),
             4u32,
             provider.raw_u32(),
             base.raw_u32(),
-            TermId.TY_USIZE.raw_u32(),
+            TermId.ty_usize.raw_u32(),
             receipt.raw_u32(),
             0u32,
             convention,
@@ -272,14 +272,14 @@ fn scoped_module(ctx: *llvm_kit.Context, m: *llvm_kit.Module, original: CodegenC
     cfg.info = info.ref;
     var u = emit_data.test_unit(pool.ref);
     u.locals.push(TypeRef.pure_core(provider));
-    let e = RuntimeEnvId.EMPTY;
+    let e = RuntimeEnvId.empty;
     let s = ItemRelSpan.direct(1u32, 1u32).unwrap();
     let owner = u.append(RawIirOp.local, 0u64, TypeId.from_term(pool.ref, provider).unwrap(), e, s);
     let get = u.append(RawIirOp.fn_ref, 0u64, TypeId.from_term(pool.ref, acquire).unwrap(), e, s);
     let put = u.append(RawIirOp.fn_ref, 1u64, TypeId.from_term(pool.ref, release).unwrap(), e, s);
 
     let value = u.append(RawIirOp.lit_u64, 42u64, u.return_ty, e, s);
-    let args = [TermId.TY_U32.raw_u32(), 0u32];
+    let args = [TermId.ty_u32.raw_u32(), 0u32];
     let op = pool.intern(RawTermTag.function, 0u32, args.as_slice());
     let slots = [1u32, 0u32, 2u32, 0u32, 2u32, u32.MAX, op.raw_u32(), 0u32, 0u32];
     let computation = [value];

@@ -44,7 +44,7 @@ impl BodyWordSink for BodySection {
     }
 
     fn put_env(*self, env: RuntimeEnvId) -> !FlimgErr void {
-        if env == RuntimeEnvId.EMPTY {
+        if env == RuntimeEnvId.empty {
             self.data.word(0u32);
             return;
         }
@@ -205,7 +205,7 @@ impl MappedBody {
                 and kill(pool.bindings_view(), .heap, .external)
                 and system(),
     {
-        return RuntimeEnvId.EMPTY while id == 0u32;
+        return RuntimeEnvId.empty while id == 0u32;
         let bytes = self.dictionary.len();
         return error FlimgErr.InvalidRecord while id.as(usize) > bytes / 8usize;
 

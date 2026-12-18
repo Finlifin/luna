@@ -172,7 +172,7 @@ impl:dispatch IirUnit<.A = A, .allocator = alloc> where A :- Allocator, quote al
                     condition,
                     yes: _,
                     no: _,
-                } => return false while self.ty_of(condition).unwrap().term() != TermId.TY_BOOL,
+                } => return false while self.ty_of(condition).unwrap().term() != TermId.ty_bool,
                 .switch_tag { implementation: _, domain, targets, fallback } => {
                     let branches = targets.len_usize() / 2usize;
                     let full = domain != 0u32 and branches == domain.as(usize);

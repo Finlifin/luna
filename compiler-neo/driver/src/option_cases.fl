@@ -75,7 +75,7 @@ impl Discovery {
         }
 
         let .frozen_impl(implementation) = w.kind else { return error DriverErr.CompilationFailed; }
-        let args = InstanceArgs { types: w.impl_subst, runtime: RuntimeEnvId.EMPTY }
+        let args = InstanceArgs { types: w.impl_subst, runtime: RuntimeEnvId.empty }
         var actuals = Vec<TypeRef>.new();
 
         for i in 0usize..args.len() {
@@ -166,8 +166,8 @@ fn check_targets(fc: *Fcu<>, units: Slice<IirUnit<>>, row: CodegenOptionCase) ->
                 "incompatible calling convention",
             ) while u.link_attrs.call_conv.* != .flurry_fast
             or not u.env_params.is_empty()
-            or u.error_row.*.term() != TermId.VAL_EMPTY_ERROR_ROW
-            or u.effect_row.*.term() != TermId.VAL_EMPTY_EFFECT_ROW;
+            or u.error_row.*.term() != TermId.val_empty_error_row
+            or u.effect_row.*.term() != TermId.val_empty_effect_row;
         if key == row.make_null {
             return error codegen
                 .failure(
@@ -184,7 +184,7 @@ fn check_targets(fc: *Fcu<>, units: Slice<IirUnit<>>, row: CodegenOptionCase) ->
                     decl,
                     "optional method",
                     "invalid presence predicate",
-                ) while u.params.len() != 1usize or result != TermId.TY_BOOL;
+                ) while u.params.len() != 1usize or result != TermId.ty_bool;
             let param = u.params.get(0usize).unwrap().ty.term();
 
             return error codegen

@@ -45,7 +45,7 @@ test deferred_specialization_and_committed_substitution {
     let iface = id(2u32);
     let mut_t = pool.try_bound(0u32, 0u32, 0u32).unwrap();
     let generic = app(pool, mut_t);
-    let concrete = app(pool, TermId.TY_I32);
+    let concrete = app(pool, TermId.ty_i32);
     var index = ImplIndexBuilder.new();
     let wide = ImplEntry {
         impl_decl: id(10u32),
@@ -62,7 +62,7 @@ test deferred_specialization_and_committed_substitution {
     let unknown = inf.fresh_meta(.ty, ItemRelSpan.SYNTHETIC);
     let pending = inf.try_intern_term(.meta(unknown)).unwrap();
     let inputs = [pending];
-    let root = inf.try_instantiate(generic, RuntimeEnvId.EMPTY, inputs.as_slice()).unwrap();
+    let root = inf.try_instantiate(generic, RuntimeEnvId.empty, inputs.as_slice()).unwrap();
     let mark = inf.checkpoint();
     var overlay = ImplOverlay<>.new();
     var ptc = PtcSolver<>.new();
@@ -88,7 +88,7 @@ test deferred_specialization_and_committed_substitution {
     }
     std.panic.assert_eq(meta, unknown);
     std.panic.assert_eq(g, inf.generation(meta).as(u64));
-    let i = inf.try_intern_term(.frozen(ty(TermId.TY_I32))).unwrap();
+    let i = inf.try_intern_term(.frozen(ty(TermId.ty_i32))).unwrap();
     inf.try_assign(unknown, i).unwrap();
     let hit =
         select_infer_impl(
@@ -120,7 +120,7 @@ test deferred_specialization_and_committed_substitution {
             SelectOutcome.missing_phase { impl_decl: exact.impl_decl, expected: .comptime_phase },
         );
     inf.rollback(mark);
-    let u = inf.try_intern_term(.frozen(ty(TermId.TY_U64))).unwrap();
+    let u = inf.try_intern_term(.frozen(ty(TermId.ty_u64))).unwrap();
     inf.try_assign(unknown, u).unwrap();
     var builder = BodyIrBuilder<>.new(id(7u32));
     let before = inf.checkpoint();
@@ -145,7 +145,7 @@ test deferred_specialization_and_committed_substitution {
         .panic
         .assert_eq(
             builder.ref.body.extra_slice()[slot.impl_subst.start_usize()].*,
-            TermId.TY_U64.raw_u32(),
+            TermId.ty_u64.raw_u32(),
         );
     std.panic.assert_eq(fallback, SelectOutcome.selected(slot));
 }
@@ -156,7 +156,7 @@ test uniform_precision_and_equal_rank_ambiguity {
     let t = pool.try_bound(0u32, 0u32, 0u32).unwrap();
     let nested = app(pool, t);
     let mixed = [nested, t];
-    let deeper = [nested, TermId.TY_U8];
+    let deeper = [nested, TermId.ty_u8];
     let shallow_pair = pool.application(RawTermTag.nominal, id(3u32), mixed.as_slice());
     let deep_pair = pool.application(RawTermTag.nominal, id(3u32), deeper.as_slice());
     std.panic.assert_eq(structural_precision(pool, t), 0u32);
@@ -164,7 +164,7 @@ test uniform_precision_and_equal_rank_ambiguity {
     std.panic.assert_eq(structural_precision(pool, deep_pair), 2u32);
     let iface = id(4u32);
     var index = ImplIndexBuilder.new();
-    let requirements = [ImplRequirement.equal(t, TermId.TY_U8)];
+    let requirements = [ImplRequirement.equal(t, TermId.ty_u8)];
     let clauses = index.requirements(requirements.as_slice());
     let wide = ImplEntry {
         impl_decl: id(10u32),
@@ -192,7 +192,7 @@ test uniform_precision_and_equal_rank_ambiguity {
     let conflict =
         select_trait_impl(
             pt.ref,
-            ty(TermId.TY_U8),
+            ty(TermId.ty_u8),
             iface,
             empty.as_slice(),
             .runtime_phase,
@@ -204,7 +204,7 @@ test uniform_precision_and_equal_rank_ambiguity {
     let hit =
         select_trait_impl(
             pt.ref,
-            ty(TermId.TY_I32),
+            ty(TermId.ty_i32),
             iface,
             empty.as_slice(),
             .runtime_phase,
@@ -219,7 +219,7 @@ test uniform_precision_and_equal_rank_ambiguity {
 test overlay_precedence_mount_and_rollback {
     var unit = Fcu<>.new(TargetSpec.host_x86_64_linux());
     let iface = id(9u32);
-    let sub = ty(TermId.TY_BOOL);
+    let sub = ty(TermId.ty_bool);
     var index = ImplIndexBuilder.new();
     let global = ImplEntry { impl_decl: id(30u32), trait_decl: iface, subject: sub.core, phase: .runtime }
     let named = ImplEntry {
@@ -311,7 +311,7 @@ test overlay_precedence_mount_and_rollback {
 test complementary_phases_are_one_relation {
     var unit = Fcu<>.new(TargetSpec.host_x86_64_linux());
     let iface = id(12u32);
-    let scalar = TermId.TY_U8;
+    let scalar = TermId.ty_u8;
     var index = ImplIndexBuilder.new();
     std
         .panic
@@ -374,7 +374,7 @@ test applied_assumptions_keep_caller_binders_rigid_and_rollback_arguments {
     let other = ty(unit.ref.pool.try_bound(0u32, 1u32, 0u32).unwrap());
     let iface = id(8u32);
     let args = [other];
-    let wrong = [ty(TermId.TY_U8)];
+    let wrong = [ty(TermId.ty_u8)];
     var pt = PerThread<unit.ref>.new(0u8);
     var inf = InferenceArena<>.new();
     var overlay = ImplOverlay<>.new();
@@ -434,7 +434,7 @@ test applied_assumptions_keep_caller_binders_rigid_and_rollback_arguments {
                 matches .no_matching_impl,
         );
     let facts = ptc.checkpoint();
-    ptc.assume(.ty_eq(other.core, TermId.TY_U8));
+    ptc.assume(.ty_eq(other.core, TermId.ty_u8));
     std
         .panic
         .assert(
@@ -492,7 +492,7 @@ test paired_generic_constraints_use_the_candidate_phase_and_the_overlay {
     let staged = id(11u32);
     let t = pool.try_bound(0u32, 0u32, 0u32).unwrap();
     let optional = pool.alloc_term(RawTermTag.optional, t.raw_u32());
-    let nested = ty(pool.alloc_term(RawTermTag.optional, TermId.TY_U32.raw_u32()));
+    let nested = ty(pool.alloc_term(RawTermTag.optional, TermId.ty_u32.raw_u32()));
     var index = ImplIndexBuilder.new();
     let normal = index.requirements([ImplRequirement.satisfies(t, iface)].as_slice());
     let dual = index.requirements([ImplRequirement.satisfies(t, staged)].as_slice());
@@ -523,7 +523,7 @@ test paired_generic_constraints_use_the_candidate_phase_and_the_overlay {
                     ImplEntry {
                         impl_decl: id(22u32),
                         trait_decl: iface,
-                        subject: TermId.TY_U32,
+                        subject: TermId.ty_u32,
                         phase: .runtime,
                     },
                 ),
@@ -537,7 +537,7 @@ test paired_generic_constraints_use_the_candidate_phase_and_the_overlay {
                     ImplEntry {
                         impl_decl: id(23u32),
                         trait_decl: staged,
-                        subject: TermId.TY_U32,
+                        subject: TermId.ty_u32,
                         phase: .compile_time,
                     },
                 ),
@@ -567,7 +567,7 @@ test inherent_bounds_follow_the_member_context_instead_of_the_impl_container {
     let pool = unit.ref.pool;
     let iface = id(1u32);
     let t = pool.try_bound(0u32, 0u32, 0u32).unwrap();
-    let subject = ty(app(pool, TermId.TY_BOOL));
+    let subject = ty(app(pool, TermId.ty_bool));
     var index = ImplIndexBuilder.new();
     let bound = index.requirements([ImplRequirement.satisfies(t, iface)].as_slice());
     let owner = ImplEntry {
@@ -582,7 +582,7 @@ test inherent_bounds_follow_the_member_context_instead_of_the_impl_container {
     let evidence = ImplEntry {
         impl_decl: id(3u32),
         trait_decl: iface,
-        subject: TermId.TY_BOOL,
+        subject: TermId.ty_bool,
         phase: .compile_time,
     }
     std.panic.assert(index.add_for(pool, evidence));
@@ -594,7 +594,7 @@ test inherent_bounds_follow_the_member_context_instead_of_the_impl_container {
     let answer =
         solver.match_inherent(pt.ref, subject, owner, .comptime_phase, overlay.ref, arena.ref, ptc.ref);
     let .applicable(args) = answer else { std.panic.panic("expected the comptime bound"); }
-    std.panic.assert_eq(args.get(0usize), ty(TermId.TY_BOOL));
+    std.panic.assert_eq(args.get(0usize), ty(TermId.ty_bool));
     let unavailable =
         solver.match_inherent(pt.ref, subject, owner, .runtime_phase, overlay.ref, arena.ref, ptc.ref);
     let .failed(.missing_phase { impl_decl, expected }) = unavailable else {

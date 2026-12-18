@@ -61,9 +61,9 @@ fn callback_signature(
     return null while pool.tag_of(sig) != RawTermTag.function or pool.extra_word(sig, 1usize) != 1u32;
 
     let result = TermId.from_raw(pool.extra_word(sig, 0usize)?)?;
-    if result != TermId.TY_VOID {
+    if result != TermId.ty_void {
         return null while pool.tag_of(result) != RawTermTag.error_qualified
-            or pool.extra_word(result, 0usize) != TermId.TY_VOID.raw_u32()
+            or pool.extra_word(result, 0usize) != TermId.ty_void.raw_u32()
             or pool.extra_word(result, 1usize) != 1u32;
         let failure = TermId.from_raw(pool.extra_word(result, 2usize)?)?;
         let _ = compiler_decl(fc, input, failure, "meta.compilation", "CompileErr")?;
@@ -71,7 +71,7 @@ fn callback_signature(
 
     let handle = TermId.from_raw(pool.extra_word(sig, 2usize)?)?;
     let d = compiler_decl(fc, input, handle, "meta.compilation.IIR", "Func")?;
-    let fields = [TermId.TY_USIZE, TermId.TY_STR, TermId.TY_USIZE, TermId.TY_BOOL];
+    let fields = [TermId.ty_usize, TermId.ty_str, TermId.ty_usize, TermId.ty_bool];
     return null while fc.field_count(d) != fields.len() + 1usize;
 
     for i in 0usize..fields.len() {
@@ -244,7 +244,7 @@ fn handle(fc: *Fcu<>, unit: *IirUnit<>, job: Projection, session: *MetaSession) 
             number(fc, session.id()).raw_u32(),
             fc.pool.alloc_term(RawTermTag.val_str, unit.symbol.*.raw_u32()).raw_u32(),
             number(fc, unit.params.len().as(u64)).raw_u32(),
-            TermId.VAL_TRUE.raw_u32(),
+            TermId.val_true.raw_u32(),
             seal.raw_u32(),
         ];
     fc.pool.intern(RawTermTag.val_nominal, 0u32, words.as_slice())
@@ -310,7 +310,7 @@ fn run_callback(
                 .failure(fc, job.target, "pipeline projection", "callback evaluation failed"),
     }
 
-    if result != TermId.VAL_UNIT {
+    if result != TermId.val_unit {
         return error codegen
             .failure(
                 fc,
@@ -318,7 +318,7 @@ fn run_callback(
                 "pipeline projection",
                 "callback returned an error",
             ) while fc.pool.tag_of(result) != RawTermTag.val_err_success
-            or fc.pool.extra_word(result, 1usize) != TermId.VAL_UNIT.raw_u32();
+            or fc.pool.extra_word(result, 1usize) != TermId.val_unit.raw_u32();
     }
 }
 
@@ -378,7 +378,7 @@ fn local_name(fc: *Fcu<>, unit: *IirUnit<>, index: usize) -> ?SymId {
     let local = unit.params.get(index)?.local?;
     let read = fc.decls.body(unit.key.decl.*)?;
     let row = read.view().locals_slice().get(local.index())?;
-    return null while row.name == SymId.EMPTY;
+    return null while row.name == SymId.empty;
     row.name
 }
 
@@ -415,7 +415,7 @@ where
     }
 
     let symbol = unit.symbol.*;
-    return error DriverErr.CompilationFailed while symbol == SymId.EMPTY
+    return error DriverErr.CompilationFailed while symbol == SymId.empty
         or fc.strings.get(symbol).is_none();
 
     -- Finish all borrowed reads before growing the FCU string pool or
@@ -464,11 +464,11 @@ fn describe_test_type(t: TypeRef) -> String<> = std.fmt.format("type({})", t.cor
 test only_verified_iir_can_supply_a_comptime_pipeline_snapshot {
     let decl = DeclId.new(0u32).unwrap();
     var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
-    let t = TypeId.from_term(fc.ref.pool, TermId.TY_U64).unwrap();
+    let t = TypeId.from_term(fc.ref.pool, TermId.ty_u64).unwrap();
     var unit =
         IirUnit<>
             .new(
-                MonoKey { decl: decl, type_args: ExtraSlice.EMPTY, env_shape: RuntimeEnvShapeId.EMPTY },
+                MonoKey { decl: decl, type_args: ExtraSlice.EMPTY, env_shape: RuntimeEnvShapeId.empty },
                 PhysicalCodegenKey {
                     decl: decl,
                     erased_abi_args: Digest128.ZERO,
@@ -484,14 +484,14 @@ test only_verified_iir_can_supply_a_comptime_pipeline_snapshot {
             prepare_pipeline_session(fc.ref, unit.ref, describe_test_type)
                 matches error DriverErr.CompilationFailed,
         );
-    unit.root = unit.append(RawIirOp.lit_u64, 34u64, t, RuntimeEnvId.EMPTY, ItemRelSpan.SYNTHETIC);
+    unit.root = unit.append(RawIirOp.lit_u64, 34u64, t, RuntimeEnvId.empty, ItemRelSpan.SYNTHETIC);
     let expected = luna_iir.dump_iir(unit.ref, fc.ref.pool);
     var session = prepare_pipeline_session(fc.ref, unit.ref, describe_test_type).unwrap();
     unit.root = null;
 
     var b = BodyIrBuilder<>.new(decl);
-    let id = b.push_expr(RawOp.lit_u64, session.id(), TypeRef.pure_core(TermId.TY_USIZE));
-    let optional = fc.pool.alloc_term(RawTermTag.optional, TermId.TY_STR.raw_u32());
+    let id = b.push_expr(RawOp.lit_u64, session.id(), TypeRef.pure_core(TermId.ty_usize));
+    let optional = fc.pool.alloc_term(RawTermTag.optional, TermId.ty_str.raw_u32());
     let args = [BodyOperand.decl(decl), .word(0u32), .word(1u32), .expr(id)];
     let op = IntrinsicOperation.iir_func_body_sexpr;
     let root =

@@ -50,7 +50,7 @@ test registered_owners_publish_structural_signatures_and_nominal_impl_heads {
     let t = fc.ref.decls.signature(point).unwrap().term();
     std.panic.assert_eq(fc.ref.pool.data_of(t), point.raw_u32());
     std.panic.assert_eq(fc.field_count(point), 2usize);
-    std.panic.assert_eq(fc.field_type(point, 1usize), TermId.TY_U32);
+    std.panic.assert_eq(fc.field_type(point, 1usize), TermId.ty_u32);
     std.panic.assert_eq(fc.impl_bucket_for(0u8, iface, t).unwrap().len, 1u32);
     std.panic.assert_eq(fc.impl_bucket(0u8, iface, BLANKET).unwrap().len, 1u32);
     let id = find(fc.ref, input, "id");
@@ -137,8 +137,8 @@ test variadic_collector_keeps_ordinary_value_and_head {
     let list = TermId.from_raw(fc.ref.pool.extra_word(pair, 2usize).unwrap()).unwrap();
     std.panic.assert_eq(fc.ref.pool.tag_of(list), RawTermTag.val_nominal);
     std.panic.assert_eq(fc.ref.pool.extra_word(list, 2usize), 2u32);
-    std.panic.assert_eq(fc.ref.pool.extra_word(list, 3usize), TermId.TY_I32.raw_u32());
-    std.panic.assert_eq(fc.ref.pool.extra_word(list, 4usize), TermId.TY_U64.raw_u32());
+    std.panic.assert_eq(fc.ref.pool.extra_word(list, 3usize), TermId.ty_i32.raw_u32());
+    std.panic.assert_eq(fc.ref.pool.extra_word(list, 4usize), TermId.ty_u64.raw_u32());
 }
 
 test requirements_enter_only_their_own_semantic_domain {
@@ -159,7 +159,7 @@ test requirements_enter_only_their_own_semantic_domain {
     sigs.bind_parameters<fc.ref>(input, unit.ref).unwrap();
     std.panic.assert_eq(unit.ref.overlay.assumption_count(), 1usize);
     let t = unit.result.unwrap().core;
-    std.panic.assert(unit.ref.ptc.prove(.ty_neq(t, TermId.TY_U32), .pool = fc.ref.pool) matches .proved(_));
+    std.panic.assert(unit.ref.ptc.prove(.ty_neq(t, TermId.ty_u32), .pool = fc.ref.pool) matches .proved(_));
     let bounded = find(fc.ref, input, "bound");
     let checked = freeze.elaborate_fn_body(pt.ref, input, bounded)# {
         emit_diag(_) => std.panic.panic("unexpected predicate diagnostic"),
@@ -199,7 +199,7 @@ test primitive_constructor_is_bound_at_its_declaration_and_aliases_reduce_after_
             fc.ref.pool.tag_of(fc.signature(primitive).unwrap().unwrap().term()),
             RawTermTag.comptime_call,
         );
-    std.panic.assert_eq(fc.field_type(d, 0usize), TermId.TY_BV8);
+    std.panic.assert_eq(fc.field_type(d, 0usize), TermId.ty_bv8);
     let b = fc.field_type(d, 1usize).unwrap();
     std.panic.assert_eq(fc.ref.pool.tag_of(b), RawTermTag.primitive_bitvec);
     std.panic.assert_eq(fc.ref.pool.data_of(b), 17u32);
@@ -313,7 +313,7 @@ test requires_and_supertraits_preserve_declaring_interface {
     let projection = TermId.from_raw(pool.extra_word(sig, 0usize).unwrap()).unwrap();
     std.panic.assert_eq(pool.tag_of(projection), RawTermTag.associated_type);
     std.panic.assert_eq(pool.extra_word(projection, 0usize), find(fc.ref, input, "Base").raw_u32());
-    std.panic.assert_eq(pool.extra_word(projection, 4usize), TermId.TY_I32.raw_u32());
+    std.panic.assert_eq(pool.extra_word(projection, 4usize), TermId.ty_i32.raw_u32());
 }
 
 test deferred_result_recipe_uses_named_result_domain {
@@ -329,7 +329,7 @@ test deferred_result_recipe_uses_named_result_domain {
     let pool = fc.ref.pool;
     let output = TermId.from_raw(pool.extra_word(sig, 0usize).unwrap()).unwrap();
     std.panic.assert_eq(pool.tag_of(output), RawTermTag.comptime_call);
-    std.panic.assert_eq(pool.extra_word(output, 1usize), TermId.TY_TYPE.raw_u32());
+    std.panic.assert_eq(pool.extra_word(output, 1usize), TermId.ty_type.raw_u32());
     std.panic.assert_eq(pool.extra_word(sig, 3usize), output.raw_u32());
 }
 
@@ -358,8 +358,8 @@ test nested_enum_variants_collect_only_data_payloads {
     let d = find(fc.ref, input, "Tags");
     std.panic.assert_eq(fc.ref.pool.tag_of(sig), RawTermTag.nominal_nullary);
     std.panic.assert_eq(fc.field_count(d), 3usize);
-    std.panic.assert_eq(fc.field_type(d, 0usize), TermId.TY_UNIT);
-    std.panic.assert_eq(fc.field_type(d, 2usize), TermId.TY_I32);
+    std.panic.assert_eq(fc.field_type(d, 0usize), TermId.ty_unit);
+    std.panic.assert_eq(fc.field_type(d, 2usize), TermId.ty_i32);
 }
 
 test associated_family_distinguishes_trait_and_family_arguments {
@@ -381,7 +381,7 @@ test associated_family_distinguishes_trait_and_family_arguments {
     std.panic.assert_eq(p.tag_of(ty), RawTermTag.associated_type_call);
     std.panic.assert_eq(p.extra_word(ty, 3usize), 1u32);
     std.panic.assert_eq(p.extra_word(ty, 4usize), 1u32);
-    std.panic.assert_eq(p.extra_word(ty, 6usize), TermId.TY_U8.raw_u32());
+    std.panic.assert_eq(p.extra_word(ty, 6usize), TermId.ty_u8.raw_u32());
 }
 
 test inherited_type_constraint_selects_the_method_before_impl_freeze {
@@ -431,8 +431,8 @@ test signature_call_binds_one_value_per_clause_parameter {
     let collected = TermId.from_raw(p.extra_word(call, 4usize).unwrap()).unwrap();
     std.panic.assert_eq(p.tag_of(collected), RawTermTag.val_nominal);
     std.panic.assert_eq(p.extra_word(collected, 2usize), 2u32);
-    std.panic.assert_eq(p.extra_word(collected, 3usize), TermId.TY_I32.raw_u32());
-    std.panic.assert_eq(p.extra_word(collected, 4usize), TermId.TY_U16.raw_u32());
+    std.panic.assert_eq(p.extra_word(collected, 3usize), TermId.ty_i32.raw_u32());
+    std.panic.assert_eq(p.extra_word(collected, 4usize), TermId.ty_u16.raw_u32());
 }
 
 test ordinary_comptime_type_invocations_use_concrete_clause_values {
@@ -446,7 +446,7 @@ test ordinary_comptime_type_invocations_use_concrete_clause_values {
     let sig = registered_signature(fc.ref, input, "A");
     let p = fc.ref.pool;
     std.panic.assert_eq(p.tag_of(sig), RawTermTag.nominal);
-    std.panic.assert_eq(p.extra_word(sig, 2usize), TermId.TY_U8.raw_u32());
+    std.panic.assert_eq(p.extra_word(sig, 2usize), TermId.ty_u8.raw_u32());
 }
 
 test distinct_calls_in_one_signature_resume_each_occurrence_once {
@@ -463,8 +463,8 @@ test distinct_calls_in_one_signature_resume_each_occurrence_once {
     let out = TermId.from_raw(p.extra_word(sig, 0usize).unwrap()).unwrap();
     let arg = TermId.from_raw(p.extra_word(sig, 2usize).unwrap()).unwrap();
     std.panic.assert_eq(p.tag_of(out), RawTermTag.nominal);
-    std.panic.assert_eq(p.extra_word(out, 2usize), TermId.TY_U16.raw_u32());
-    std.panic.assert_eq(p.extra_word(arg, 2usize), TermId.TY_U32.raw_u32());
+    std.panic.assert_eq(p.extra_word(out, 2usize), TermId.ty_u16.raw_u32());
+    std.panic.assert_eq(p.extra_word(arg, 2usize), TermId.ty_u32.raw_u32());
 }
 
 test shape_evidence_requires_the_bound_constructor_and_matching_subject {
@@ -514,7 +514,7 @@ test source_inherent_call_can_precede_global_header_publication {
     let frozen = body.unwrap();
     std.panic.assert(expr_tests.contains(frozen.ref, luna_body_ir.RawOp.function));
     let actual = registered_signature(fc.ref, input, "Real");
-    std.panic.assert_eq(actual, TermId.TY_U32);
+    std.panic.assert_eq(actual, TermId.ty_u32);
     for i in 0usize..input.range.len_usize() {
         std.panic.assert(fc.ref.decls.body(input.decl(i).unwrap()).is_none());
     }
@@ -559,7 +559,7 @@ test generic_inherent_call_specializes_reordered_receiver_arguments {
         emit_diag(_) => std.panic.panic("receiver instantiation failed"),
     }
     let frozen = body.unwrap();
-    std.panic.assert_eq(frozen.ref.ty_of(frozen.root.unwrap()).unwrap().core, TermId.TY_U32);
+    std.panic.assert_eq(frozen.ref.ty_of(frozen.root.unwrap()).unwrap().core, TermId.ty_u32);
 }
 
 test trusted_comptime_sequence_binding_preserves_the_declared_element_domain {
@@ -575,7 +575,7 @@ test trusted_comptime_sequence_binding_preserves_the_declared_element_domain {
     std.panic.assert(ingest.compiler_symbol(input, input.decl(0usize).unwrap()).is_none());
     input.sysroot_count = 1usize;
     let result = registered_signature(fc.ref, input, "First");
-    std.panic.assert_eq(result, TermId.TY_U16);
+    std.panic.assert_eq(result, TermId.ty_u16);
 }
 
 test cross_file_default_argument_diagnostic_uses_the_callee_file {
@@ -622,8 +622,8 @@ test dynamic_type_application_evaluates_argument_expressions_in_the_vm {
     let result = registered_signature(fc.ref, input, "Chosen");
     let p = fc.ref.pool;
     std.panic.assert_eq(p.tag_of(result), RawTermTag.nominal);
-    std.panic.assert_eq(p.extra_word(result, 2usize), TermId.TY_I32.raw_u32());
-    std.panic.assert_eq(p.extra_word(result, 3usize), TermId.TY_U8.raw_u32());
+    std.panic.assert_eq(p.extra_word(result, 2usize), TermId.ty_i32.raw_u32());
+    std.panic.assert_eq(p.extra_word(result, 3usize), TermId.ty_u8.raw_u32());
 }
 
 test dynamic_normal_form_application_retains_the_opaque_head {
@@ -640,7 +640,7 @@ test dynamic_normal_form_application_retains_the_opaque_head {
     let p = fc.ref.pool;
     std.panic.assert_eq(p.tag_of(result), RawTermTag.normal_form_type);
     std.panic.assert_eq(p.extra_word(result, 0usize), input.decl(0usize).unwrap().raw_u32());
-    std.panic.assert_eq(p.extra_word(result, 2usize), TermId.TY_BOOL.raw_u32());
+    std.panic.assert_eq(p.extra_word(result, 2usize), TermId.ty_bool.raw_u32());
 }
 
 test nested_comptime_calls_materialize_only_the_temporary_receiver {
@@ -660,8 +660,8 @@ test nested_comptime_calls_materialize_only_the_temporary_receiver {
     register(input, pt.ref);
     let a = fc.ref.decls.signature(find(fc.ref, input, "A")).unwrap().term();
     let b = fc.ref.decls.signature(find(fc.ref, input, "B")).unwrap().term();
-    std.panic.assert_eq(a, TermId.TY_U16);
-    std.panic.assert_eq(b, TermId.TY_BOOL);
+    std.panic.assert_eq(a, TermId.ty_u16);
+    std.panic.assert_eq(b, TermId.ty_bool);
 }
 
 test signature_construction_before_record_header_publication {
@@ -675,7 +675,7 @@ test signature_construction_before_record_header_publication {
         );
     let input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
     literals.prepare_literals(fc.ref, input);
-    std.panic.assert_eq(registered_signature(fc.ref, input, "Value"), TermId.TY_U32);
+    std.panic.assert_eq(registered_signature(fc.ref, input, "Value"), TermId.ty_u32);
 }
 
 test dependent_callable_value_uses_its_own_parameter_frame {
@@ -740,7 +740,7 @@ test collection_bindings_apply_declared_domains_during_signature_evaluation {
     var input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
     input.sysroot_count = 1usize;
     literals.prepare_literals(fc.ref, input);
-    std.panic.assert_eq(registered_signature(fc.ref, input, "Chosen"), TermId.TY_U32);
+    std.panic.assert_eq(registered_signature(fc.ref, input, "Chosen"), TermId.ty_u32);
 }
 
 test generic_collection_method_preserves_element_type_for_concat_and_length {
@@ -759,7 +759,7 @@ test generic_collection_method_preserves_element_type_for_concat_and_length {
     var input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
     input.sysroot_count = 1usize;
     literals.prepare_literals(fc.ref, input);
-    std.panic.assert_eq(registered_signature(fc.ref, input, "Chosen"), TermId.TY_U64);
+    std.panic.assert_eq(registered_signature(fc.ref, input, "Chosen"), TermId.ty_u64);
 }
 
 test collection_binding_rejects_mismatched_domain {
@@ -787,8 +787,8 @@ test pure_calls_require_concrete_arguments_and_respect_explicit_defer {
         );
     let input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
     literals.prepare_literals(fc.ref, input);
-    std.panic.assert_eq(registered_signature(fc.ref, input, "Yes"), TermId.TY_U64);
-    std.panic.assert_eq(registered_signature(fc.ref, input, "No"), TermId.TY_BOOL);
+    std.panic.assert_eq(registered_signature(fc.ref, input, "Yes"), TermId.ty_u64);
+    std.panic.assert_eq(registered_signature(fc.ref, input, "No"), TermId.ty_bool);
     let later = registered_signature(fc.ref, input, "Later");
     let pending = registered_signature(fc.ref, input, "open");
     let pool = fc.ref.pool;
@@ -886,10 +886,10 @@ test associated_lambda_retains_its_decl_and_implementation_substitution {
     std.panic.assert_eq(pool.tag_of(value), RawTermTag.val_fn);
     std.panic.assert_eq(pool.extra_word(value, 0usize), member.raw_u32());
     std.panic.assert_eq(pool.extra_word(value, 1usize), 2u32);
-    let args = [luna_pool.TypeRef.pure_core(TermId.TY_I64), luna_pool.TypeRef.pure_core(TermId.VAL_INT_1)];
+    let args = [luna_pool.TypeRef.pure_core(TermId.ty_i64), luna_pool.TypeRef.pure_core(TermId.val_int_1)];
     let closure = pool.subst_term(value, args.as_slice()).core;
-    std.panic.assert_eq(pool.extra_word(closure, 2usize), TermId.TY_I64.raw_u32());
-    std.panic.assert_eq(pool.extra_word(closure, 3usize), TermId.VAL_INT_1.raw_u32());
+    std.panic.assert_eq(pool.extra_word(closure, 2usize), TermId.ty_i64.raw_u32());
+    std.panic.assert_eq(pool.extra_word(closure, 3usize), TermId.val_int_1.raw_u32());
     let annotation = fc.ref.decls.signature(member).unwrap().term();
     std.panic.assert_eq(pool.tag_of(annotation), RawTermTag.nf_function);
 }
@@ -955,7 +955,7 @@ test trait_headers_bind_named_operands_and_self_defaults_in_declaration_order {
     let row = index.entry(0usize).unwrap();
     let first = row.args.start_usize();
     std.panic.assert_eq(row.args.len_usize(), 3usize);
-    std.panic.assert_eq(index.term(first), TermId.TY_U8);
+    std.panic.assert_eq(index.term(first), TermId.ty_u8);
     let key = index.term(first + 1usize).unwrap();
     std.panic.assert_eq(fc.ref.pool.tag_of(key), RawTermTag.val_str);
     std.panic.assert_eq(fc.ref.pool.data_of(key), fc.ref.strings.lookup("cfg").unwrap().raw_u32());
@@ -982,7 +982,7 @@ test applied_trait_bounds_are_checked_after_impl_substitution {
     let head = find(fc.ref, input, "Boxed");
     var pt = PerThread<fc.ref>.new(0u8);
     var unit = UnitElab<>.new(iface);
-    let choices = [TermId.TY_I32, TermId.TY_U32];
+    let choices = [TermId.ty_i32, TermId.ty_u32];
     for i in 0usize..choices.len() {
         let args = [choices[i].*];
         let subject =
@@ -1025,7 +1025,7 @@ test impl_disjunctions_keep_both_branches_and_negated_type_predicates {
     let iface = find(fc.ref, input, "Marker");
     var pt = PerThread<fc.ref>.new(0u8);
     var unit = UnitElab<>.new(iface);
-    let cases = [TermId.TY_F16, TermId.TY_F32, TermId.TY_F64, TermId.TY_U32];
+    let cases = [TermId.ty_f16, TermId.ty_f32, TermId.ty_f64, TermId.ty_u32];
     for i in 0usize..cases.len() {
         let subject = luna_pool.TypeRef.pure_core(cases[i].*);
         let result =
@@ -1109,9 +1109,9 @@ test associated_lambda_does_not_capture_quote_origins {
     let pool = fc.ref.pool;
     std.panic.assert_eq(row.params, 2u32);
     std.panic.assert_eq(pool.extra_word(value, 1usize), 2u32);
-    let args = [luna_pool.TypeRef.pure_core(TermId.TY_I64), luna_pool.TypeRef.pure_core(TermId.VAL_INT_1)];
+    let args = [luna_pool.TypeRef.pure_core(TermId.ty_i64), luna_pool.TypeRef.pure_core(TermId.val_int_1)];
     let closure = pool.subst_term(value, args.as_slice()).core;
-    std.panic.assert_eq(pool.extra_word(closure, 3usize), TermId.VAL_INT_1.raw_u32());
+    std.panic.assert_eq(pool.extra_word(closure, 3usize), TermId.val_int_1.raw_u32());
 }
 
 test associated_slots_follow_the_trait_and_substitute_defaults {
@@ -1135,8 +1135,8 @@ test associated_slots_follow_the_trait_and_substitute_defaults {
     done.unwrap();
     fc.ref.impl_index.* = builder.freeze();
     let iface = find(fc.ref, input, "Slots");
-    let args = [luna_pool.TypeRef.pure_core(TermId.TY_U32)];
-    let subject = luna_pool.TypeRef.pure_core(TermId.TY_U8);
+    let args = [luna_pool.TypeRef.pure_core(TermId.ty_u32)];
+    let subject = luna_pool.TypeRef.pure_core(TermId.ty_u8);
     var u = UnitElab<>.new(iface);
     var pt = PerThread<fc.ref>.new(0u8);
     let method =
@@ -1153,7 +1153,7 @@ test associated_slots_follow_the_trait_and_substitute_defaults {
                 .trait_args = args.as_slice(),
             );
     std.panic.assert(method matches .not_found);
-    let expected = [TermId.TY_I32, TermId.TY_U8, TermId.TY_U32, TermId.TY_I16];
+    let expected = [TermId.ty_i32, TermId.ty_u8, TermId.ty_u32, TermId.ty_i16];
     for i in 0usize..4usize {
         let result =
             luna_resolution
@@ -1194,7 +1194,7 @@ test pure_boolean_predicates_substitute_nested_type_and_value_parameters {
     let pack = find(fc.ref, input, "Pack");
     var pt = PerThread<fc.ref>.new(0u8);
     var unit = UnitElab<>.new(iface);
-    let types = [TermId.TY_I8, TermId.TY_U8, TermId.TY_I32, TermId.TY_I8];
+    let types = [TermId.ty_i8, TermId.ty_u8, TermId.ty_i32, TermId.ty_i8];
     let counts = [2u32, 4u32, 4u32, 3u32];
     for i in 0usize..4usize {
         let count = fc.ref.pool.alloc_term(RawTermTag.val_int, counts[i].*);
@@ -1481,7 +1481,7 @@ test associated_callable_references_keep_identity_and_check_their_full_signature
         } else {
             std.panic.assert_eq(pool.tag_of(value), RawTermTag.val_fn);
             std.panic.assert_eq(pool.extra_word(value, 0usize), target);
-            std.panic.assert_eq(pool.extra_word(value, 2usize), TermId.TY_U32.raw_u32());
+            std.panic.assert_eq(pool.extra_word(value, 2usize), TermId.ty_u32.raw_u32());
         }
     }
 }

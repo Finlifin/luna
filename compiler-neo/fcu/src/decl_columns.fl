@@ -87,7 +87,7 @@ impl DeclColumns {
 
     fn add(
         *self,
-        .name: SymId = SymId.EMPTY,
+        .name: SymId = SymId.empty,
         .module: u32 = 0u32,
         .exported: bool = false,
         .transparent: bool = false,
@@ -127,7 +127,7 @@ impl DeclColumns {
             -- constraint with no executable body. Only set_body can
             -- publish a transparent BodyIr. Nested members are indexed
             -- through their owners, outside the module export namespace.
-            let member = owner.lexical_parent.is_some() or owner.name == SymId.EMPTY;
+            let member = owner.lexical_parent.is_some() or owner.name == SymId.empty;
             let id =
                 self
                     .add(

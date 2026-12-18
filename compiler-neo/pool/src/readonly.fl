@@ -274,7 +274,7 @@ impl ReadonlyLane {
     }
 
     fn symbol(*self, raw: u32) -> ?SymId {
-        return SymId.EMPTY while raw == 0u32;
+        return SymId.empty while raw == 0u32;
         self.symbol_remap.get(raw.as(usize))
     }
 

@@ -38,7 +38,7 @@ impl:type_app Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
     }
 
     fn type_application(*self, id: HirNodeId, n: HirNode) -> !ElabErr ExprId {
-        let result = ty(TermId.TY_TYPE);
+        let result = ty(TermId.ty_type);
         if self.phase() != .comptime_phase or not (self.computed_input(id, 0u32)!) {
             let term = self.type_at(id)!;
 
@@ -90,7 +90,7 @@ impl:type_app Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
             let edge = params.get(arg.index).unwrap();
             let formal = source.hir.node(edge).unwrap();
             let domain = if binder.ref.domain_sort(edge, formal) == 0u32 {
-                TermId.TY_TYPE
+                TermId.ty_type
             } else {
                 binder.ref.parameter(edge)!
             }

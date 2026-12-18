@@ -183,7 +183,7 @@ fn parameters(unit: *IirUnit<>, module: *Program, indirect: bool) -> !LlvmBacken
         layout.types.push(k);
     }
 
-    layout.needs_ctx = unit.effect_row.*.term() != TermId.VAL_EMPTY_EFFECT_ROW;
+    layout.needs_ctx = unit.effect_row.*.term() != TermId.val_empty_effect_row;
     if layout.needs_ctx {
         layout.params.push(.pointer);
     }
@@ -193,7 +193,7 @@ fn parameters(unit: *IirUnit<>, module: *Program, indirect: bool) -> !LlvmBacken
 fn result_core(unit: *IirUnit<>, module: *Program) -> !LlvmBackendErr TermId {
     var result_type = unit.return_ty.*.term();
     let errors = unit.error_row.*.term();
-    if errors != TermId.VAL_EMPTY_ERROR_ROW {
+    if errors != TermId.val_empty_error_row {
         var labels = Vec<TermId>.new();
         for i in 1usize..module.pool.*.extra_slice(errors).len_usize() {
             labels.push(module.child(errors, i)!);
@@ -228,7 +228,7 @@ fn function(
     w.frame.returns = ret;
     w.frame.result_wire = wire;
 
-    if unit.error_row.*.term() != TermId.VAL_EMPTY_ERROR_ROW {
+    if unit.error_row.*.term() != TermId.val_empty_error_row {
         w.frame.error_return = result_type;
     }
     if indirect {
@@ -381,7 +381,7 @@ fn entry_wrapper(
 
     let code = when {
         ret == .unit_type => main_writer.ir.number(status_ty, 0u64),
-        unit.error_row.*.term() != TermId.VAL_EMPTY_ERROR_ROW => {
+        unit.error_row.*.term() != TermId.val_empty_error_row => {
             let tag =
                 main_writer.ir.take(status, 0u32, .integer(main_writer.frame.tag_width(result_type)))!;
             let failed = main_writer.ir.cmp(.ne, tag, main_writer.ir.number(kind_of(tag), 0u64));

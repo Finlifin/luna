@@ -337,7 +337,7 @@ fn render(
                 .push(
                     Hit {
                         target: .lexical(fid, pos.as(u32)),
-                        spelling: SymId.EMPTY,
+                        spelling: SymId.empty,
                         span: span,
                         body: span,
                         kind: null,

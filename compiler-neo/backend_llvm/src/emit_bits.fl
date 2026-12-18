@@ -245,17 +245,17 @@ test packed_read_modify_write_crosses_a_machine_word {
     var pool = SemanticPool<>.new();
     let inside = pool.alloc_term(RawTermTag.nominal_nullary, 0u32);
     let outside = pool.alloc_term(RawTermTag.nominal_nullary, 1u32);
-    info.fields.push(TermId.TY_BOOL);
-    info.fields.push(TermId.TY_U64);
+    info.fields.push(TermId.ty_bool);
+    info.fields.push(TermId.ty_u64);
     let wrapped = pool.alloc_term(RawTermTag.nominal_nullary, 2u32);
     info.fields.push(wrapped);
-    info.fields.push(TermId.TY_BOOL);
+    info.fields.push(TermId.ty_bool);
     for i in 0u32..2u32 {
         info
             .declarations
             .push(
                 CodegenDecl {
-                    name: SymId.EMPTY,
+                    name: SymId.empty,
                     kind: .packed_bit,
                     fields: ExtraSlice.new(i * 2u32, 2u32).unwrap(),
                     value: null,
@@ -268,7 +268,7 @@ test packed_read_modify_write_crosses_a_machine_word {
         .declarations
         .push(
             CodegenDecl {
-                name: SymId.EMPTY,
+                name: SymId.empty,
                 kind: .transparent,
                 fields: ExtraSlice.new(4u32, 1u32).unwrap(),
                 value: null,
@@ -278,9 +278,9 @@ test packed_read_modify_write_crosses_a_machine_word {
     var u = emit_data.test_unit(pool.ref);
     let six = TypeId.from_term(pool.ref, pool.integer_type(6u16, false).unwrap()).unwrap();
     let origin = ItemRelSpan.direct(0u32, 1u32).unwrap();
-    let env = RuntimeEnvId.EMPTY;
-    let boolean = TypeId.from_term(pool.ref, TermId.TY_BOOL).unwrap();
-    let void_ty = TypeId.from_term(pool.ref, TermId.TY_VOID).unwrap();
+    let env = RuntimeEnvId.empty;
+    let boolean = TypeId.from_term(pool.ref, TermId.ty_bool).unwrap();
+    let void_ty = TypeId.from_term(pool.ref, TermId.ty_void).unwrap();
     let ty = TypeId.from_term(pool.ref, outside).unwrap();
     u.locals.push(TypeRef.pure_core(outside));
     let yes = u.append(RawIirOp.lit_bool, 1u64, boolean, env, origin);
@@ -290,7 +290,7 @@ test packed_read_modify_write_crosses_a_machine_word {
             .append(
                 RawIirOp.lit_u64,
                 u64.MAX,
-                TypeId.from_term(pool.ref, TermId.TY_U64).unwrap(),
+                TypeId.from_term(pool.ref, TermId.ty_u64).unwrap(),
                 env,
                 origin,
             );
@@ -343,8 +343,8 @@ test bit_views_reinterpret_float_encoding_without_rounding {
     var u = emit_data.test_unit(pool.ref);
     let t = pool.alloc_term(RawTermTag.primitive_bitvec, 32u32);
     let bit_type = TypeId.from_term(pool.ref, t).unwrap();
-    let float = TypeId.from_term(pool.ref, TermId.TY_F32).unwrap();
-    let env = RuntimeEnvId.EMPTY;
+    let float = TypeId.from_term(pool.ref, TermId.ty_f32).unwrap();
+    let env = RuntimeEnvId.empty;
     let span = ItemRelSpan.direct(0u32, 1u32).unwrap();
     let raw = u.append(RawIirOp.lit_f32, 0x3f800003u64, float, env, span);
     let source = [raw];

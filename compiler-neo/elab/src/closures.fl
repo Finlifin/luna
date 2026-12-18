@@ -95,7 +95,7 @@ impl:closures Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         var locals = Vec<LocalIdx>.new();
         var words = Vec<u32>.new();
         var components = Vec<TypeRef>.new();
-        components.push(ty(TermId.TY_VOID));
+        components.push(ty(TermId.ty_void));
         words.push(fc.pool.try_bound(1u32, 0u32, 0u32).unwrap().raw_u32());
         words.push(0u32);
         return error ElabErr.InvalidExpression while n.children.is_empty();
@@ -125,7 +125,7 @@ impl:closures Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
             }
 
             let t? = kind else { return error ElabErr.UnresolvedMandatoryObligation; }
-            let local = self.declare(param.name.unwrap_or(SymId.EMPTY), t, false, false)!;
+            let local = self.declare(param.name.unwrap_or(SymId.empty), t, false, false)!;
             locals.push(local);
             words.push(fc.pool.try_bound(1u32, components.len().as(u32), 0u32).unwrap().raw_u32());
             components.push(t);
@@ -213,7 +213,7 @@ test plain_function_requires_an_empty_capture_context {
 
 test contextual_signature_follows_captures_with_shared_origins {
     var pool = SemanticPool<>.new();
-    let words = [TermId.TY_U8.raw_u32(), 0u32];
+    let words = [TermId.ty_u8.raw_u32(), 0u32];
     let sig = ty(pool.intern(RawTermTag.function, 0u32, words.as_slice()));
     let empty = contextual(pool.ref, sig, Slice<TypeRef>.empty());
     std.panic.assert_eq(empty, sig);

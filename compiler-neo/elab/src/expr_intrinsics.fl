@@ -62,7 +62,7 @@ impl:intrinsic_calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
         return error ElabErr.InvalidCall while name == "meta" or name == "object" or name == "text";
 
         var end = n.children.len_usize();
-        var out = ty(TermId.TY_VOID);
+        var out = ty(TermId.ty_void);
         if view.output.is_some() {
             end -= 1usize;
             out = self.local_type(self.child(n, end)!)!;
@@ -96,7 +96,7 @@ impl:intrinsic_calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
         let count = if query == .has_field or query == .field_offset { 3usize } else { 2usize }
         return error ElabErr.InvalidCall while n.children.len_usize() != count;
 
-        let operand = self.check(self.child(n, 1usize)!, ty(TermId.TY_TYPE))!;
+        let operand = self.check(self.child(n, 1usize)!, ty(TermId.ty_type))!;
         let value = query match {
             .layout(
                 selector,
@@ -106,18 +106,18 @@ impl:intrinsic_calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
                         n,
                         RawOp.type_layout,
                         luna_body_ir.pack_sub(selector.as(u8), operand.raw_u32()),
-                        ty(TermId.TY_USIZE),
+                        ty(TermId.ty_usize),
                     ),
             .test_type(selector) => {
                 let op = if selector < 16u32 { RawOp.type_qualified } else { RawOp.type_kind }
                 let axis = if selector < 16u32 { selector } else { selector - 16u32 }
-                self.emit(n, op, luna_body_ir.pack_sub(axis.as(u8), operand.raw_u32()), ty(TermId.TY_BOOL))
+                self.emit(n, op, luna_body_ir.pack_sub(axis.as(u8), operand.raw_u32()), ty(TermId.ty_bool))
             },
 
             .has_field or .field_offset => {
-                let key = self.check(self.child(n, 2usize)!, ty(TermId.TY_SYMBOL))!;
+                let key = self.check(self.child(n, 2usize)!, ty(TermId.ty_symbol))!;
                 let op = if query == .has_field { RawOp.type_has_field } else { RawOp.field_offset_of }
-                let result = if query == .has_field { TermId.TY_BOOL } else { TermId.TY_USIZE }
+                let result = if query == .has_field { TermId.ty_bool } else { TermId.ty_usize }
                 self.emit(n, op, luna_body_ir.pack2(operand.raw_u32(), key.raw_u32()), ty(result))
             },
         }
@@ -137,43 +137,43 @@ impl:intrinsic_calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
 
         for i in 0usize..arity {
             let domain = op match {
-                .iir_emit_artifact => if i == 0usize { TermId.TY_USIZE } else { TermId.TY_STR },
-                .code_wrap_expr => TermId.TY_ANY,
+                .iir_emit_artifact => if i == 0usize { TermId.ty_usize } else { TermId.ty_str },
+                .code_wrap_expr => TermId.ty_any,
                 .code_bind_port =>
                     i match {
-                        0usize or 3usize => TermId.TY_U64,
-                        2usize => TermId.TY_SYMBOL,
-                        _ => TermId.TY_U32,
+                        0usize or 3usize => TermId.ty_u64,
+                        2usize => TermId.ty_symbol,
+                        _ => TermId.ty_u32,
                     },
 
                 .code_from_binding
                 or .code_binding_type
                 or .tuple_pat_prep_bind
                 or .tuple_pat_prep_try_bind
-                or .tuple_pat_prep_test => if i == 0usize { TermId.TY_U64 } else { TermId.TY_U32 },
+                or .tuple_pat_prep_test => if i == 0usize { TermId.ty_u64 } else { TermId.ty_u32 },
                 .code_binding_tuple_elem =>
                     i match {
-                        0usize => TermId.TY_U64,
-                        1usize => TermId.TY_U32,
-                        _ => TermId.TY_USIZE,
+                        0usize => TermId.ty_u64,
+                        1usize => TermId.ty_u32,
+                        _ => TermId.ty_usize,
                     },
 
                 .pattern_input_constant_as =>
                     i match {
-                        0usize => TermId.TY_TYPE,
-                        1usize => TermId.TY_U64,
-                        _ => TermId.TY_U32,
+                        0usize => TermId.ty_type,
+                        1usize => TermId.ty_u64,
+                        _ => TermId.ty_u32,
                     },
 
-                _ => TermId.TY_USIZE,
+                _ => TermId.ty_usize,
             }
             args.push(self.check(self.child(n, i + 1usize)!, ty(domain))!);
         }
 
         return error ElabErr.TypeMismatch while out.has_runtime_env();
         let valid = op match {
-            .iir_verify_handle or .iir_emit_artifact => out.core == TermId.TY_BOOL,
-            .code_binding_type => out.core == TermId.TY_TYPE,
+            .iir_verify_handle or .iir_emit_artifact => out.core == TermId.ty_bool,
+            .code_binding_type => out.core == TermId.ty_type,
             .code_wrap_expr
             or .code_bind_port
             or .code_from_binding
@@ -184,15 +184,15 @@ impl:intrinsic_calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
                 let product = self.shape(out)!;
                 let count = (op == .tuple_pat_prep_test).select(2usize, 3usize);
                 let last = if op matches .tuple_pat_prep_bind or .tuple_pat_prep_try_bind {
-                    TermId.TY_U32
+                    TermId.ty_u32
                 } else {
-                    TermId.TY_TYPE
+                    TermId.ty_type
                 }
 
                 product.element.is_none()
                     and product.len == count
-                    and product.ref.at(0usize) == ty(TermId.TY_U64)
-                    and product.ref.at(1usize) == ty(TermId.TY_U32)
+                    and product.ref.at(0usize) == ty(TermId.ty_u64)
+                    and product.ref.at(1usize) == ty(TermId.ty_u32)
                     and (count == 2usize or product.ref.at(2usize) == ty(last))
             },
 
@@ -202,10 +202,10 @@ impl:intrinsic_calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
                 op match {
                     .iir_func_symbol
                     or .iir_func_return_type
-                    or .iir_func_body_sexpr => inner == TermId.TY_STR,
-                    .iir_func_op_count or .iir_func_block_count => inner == TermId.TY_USIZE,
+                    or .iir_func_body_sexpr => inner == TermId.ty_str,
+                    .iir_func_op_count or .iir_func_block_count => inner == TermId.ty_usize,
                     .iir_func_param_names
-                    or .iir_func_param_types => self.list_element(ty(inner)) == ty(TermId.TY_STR),
+                    or .iir_func_param_types => self.list_element(ty(inner)) == ty(TermId.ty_str),
                     .pattern_input_constant_as => self.type_at(self.child(n, 1usize)!)! == inner,
                     _ => false,
                 }
@@ -244,9 +244,9 @@ impl:intrinsic_calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
         }
 
         let count = n.children.len_usize() - 1usize;
-        let type_ty = ty(TermId.TY_TYPE);
-        let index_ty = ty(TermId.TY_USIZE);
-        let name_ty = ty(TermId.TY_SYMBOL);
+        let type_ty = ty(TermId.ty_type);
+        let index_ty = ty(TermId.ty_usize);
+        let name_ty = ty(TermId.ty_symbol);
 
         if symbol == "construct_struct" or symbol == "construct_enum" {
             let variant = symbol == "construct_enum";
@@ -287,7 +287,7 @@ impl:intrinsic_calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
         if symbol == "variant_field_type" or symbol == "comptime_field_entry" {
             let query = symbol == "variant_field_type";
             return error ElabErr.InvalidCall while count != 3usize
-                or out.core != (if query { TermId.TY_TYPE } else { TermId.TY_OBJECT });
+                or out.core != (if query { TermId.ty_type } else { TermId.ty_object });
             let subject = self.check(self.child(n, 1usize)!, if query { type_ty } else { null })!;
             let key_expr = self.check(self.child(n, 2usize)!, if query { index_ty } else { name_ty })!;
             let field = self.check(self.child(n, 3usize)!, if query { index_ty } else { type_ty })!;
@@ -299,7 +299,7 @@ impl:intrinsic_calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
         if symbol == "comptime_enum_variant_index" or symbol == "comptime_enum_variant_field_values" {
             let index = symbol == "comptime_enum_variant_index";
             return error ElabErr.InvalidCall while count != 1usize
-                or out.core != (if index { TermId.TY_INTEGER } else { TermId.TY_OBJECT });
+                or out.core != (if index { TermId.ty_integer } else { TermId.ty_object });
             let subject = self.check(self.child(n, 1usize)!, null)!;
             let selector = if index { 21u8 } else { 22u8 }
 
@@ -327,23 +327,23 @@ impl:intrinsic_calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
     fn text_call(*self, n: HirNode, d: DeclId, op: IntrinsicOperation) -> !ElabErr ExprId {
         let sig = self.staged_signature(n, d, op.arity())!;
         let source = op match {
-            .symbol_to_str or .symbol_byte_length or .symbol_byte => TermId.TY_SYMBOL,
-            .str_to_symbol or .str_concat => TermId.TY_STR,
-            .str_from_char => TermId.TY_CHAR,
-            .int_to_str => TermId.TY_INTEGER,
+            .symbol_to_str or .symbol_byte_length or .symbol_byte => TermId.ty_symbol,
+            .str_to_symbol or .str_concat => TermId.ty_str,
+            .str_from_char => TermId.ty_char,
+            .int_to_str => TermId.ty_integer,
             _ => return error ElabErr.InvalidDeclaration,
         }
         let result = op match {
-            .str_to_symbol => TermId.TY_SYMBOL,
-            .symbol_byte_length => TermId.TY_U64,
-            .symbol_byte => fc.pool.alloc_term(RawTermTag.optional, TermId.TY_U8.raw_u32()),
-            _ => TermId.TY_STR,
+            .str_to_symbol => TermId.ty_symbol,
+            .symbol_byte_length => TermId.ty_u64,
+            .symbol_byte => fc.pool.alloc_term(RawTermTag.optional, TermId.ty_u8.raw_u32()),
+            _ => TermId.ty_str,
         }
         return error ElabErr.InvalidDeclaration while self.signature_term(sig, 0usize)! != result;
         let mark = self.unit.*.body.checkpoint();
         var args = Vec<ExprId>.new();
         for i in 0usize..op.arity() {
-            let domain = if i == 0usize or op == .str_concat { source } else { TermId.TY_U64 }
+            let domain = if i == 0usize or op == .str_concat { source } else { TermId.ty_u64 }
             return error ElabErr.InvalidDeclaration while self.signature_term(sig, 2usize + i)! != domain;
             args.push(self.check(self.child(n, i + 1usize)!, ty(domain))!);
         }
@@ -359,13 +359,13 @@ impl:intrinsic_calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
         let typed =
             op == .object_get or op == .object_value or op == .object_append or op == .object_replace;
         let param = fc.pool.try_bound(0u32, 0u32, 0u32).unwrap();
-        let key = fc.pool.alloc_term(RawTermTag.optional, TermId.TY_SYMBOL.raw_u32());
+        let key = fc.pool.alloc_term(RawTermTag.optional, TermId.ty_symbol.raw_u32());
         let result = op match {
-            .object_length => TermId.TY_INTEGER,
+            .object_length => TermId.ty_integer,
             .object_key => key,
-            .object_entry_type => TermId.TY_TYPE,
+            .object_entry_type => TermId.ty_type,
             .object_value or .object_get => fc.pool.alloc_term(RawTermTag.optional, param.raw_u32()),
-            _ => TermId.TY_OBJECT,
+            _ => TermId.ty_object,
         }
 
         return error ElabErr.InvalidDeclaration while self.signature_term(sig, 0usize)! != result;
@@ -374,23 +374,23 @@ impl:intrinsic_calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
         let first = if typed { 1usize } else { 0usize }
         let domain = if typed {
             return error ElabErr.InvalidDeclaration while self.signature_term(sig, 2usize)!
-                != TermId.TY_TYPE;
+                != TermId.ty_type;
             let id = self.child(n, 1usize)!;
             let actual = self.type_at(id)!;
             return error ElabErr.InvalidType while fc.pool.sort(actual) != .ty;
-            args.push(self.check(id, ty(TermId.TY_TYPE))!);
+            args.push(self.check(id, ty(TermId.ty_type))!);
             actual
         } else {
-            TermId.TY_TYPE
+            TermId.ty_type
         }
 
         for i in first..count {
             let schema = when {
-                i == first or op == .object_concat => TermId.TY_OBJECT,
+                i == first or op == .object_concat => TermId.ty_object,
                 i == 3usize => param,
-                op == .object_get => TermId.TY_SYMBOL,
+                op == .object_get => TermId.ty_symbol,
                 op == .object_append => key,
-                else => TermId.TY_INTEGER,
+                else => TermId.ty_integer,
             }
 
             return error ElabErr.InvalidDeclaration while self.signature_term(sig, i + 2usize)! != schema;
@@ -446,8 +446,8 @@ impl:intrinsic_calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
     fn build_structure(*self, n: HirNode, d: DeclId) -> !ElabErr ExprId {
         return error ElabErr.InvalidCall while self.phase() != .comptime_phase;
         let sig = self.staged_signature(n, d, 5usize)!;
-        return error ElabErr.InvalidDeclaration while self.signature_term(sig, 0usize)! != TermId.TY_TYPE;
-        let domains = [TermId.TY_SYMBOL, TermId.TY_SYMBOL, TermId.TY_TYPE, TermId.TY_USIZE, TermId.TY_BOOL];
+        return error ElabErr.InvalidDeclaration while self.signature_term(sig, 0usize)! != TermId.ty_type;
+        let domains = [TermId.ty_symbol, TermId.ty_symbol, TermId.ty_type, TermId.ty_usize, TermId.ty_bool];
         var args = Vec<ExprId>.new();
         for i in 0usize..domains.len() {
             let domain = ty(self.signature_term(sig, i + 2usize)!);
@@ -460,7 +460,7 @@ impl:intrinsic_calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
             args.push(self.check(self.child(n, i + 1usize)!, domain)!);
         }
         let packet = self.argument_tuple(n, Slice<ExprId>.empty(), args.as_slice())!;
-        self.emit(n, RawOp.build_nominal, luna_body_ir.pack_sub(0u8, packet.raw_u32()), ty(TermId.TY_TYPE))
+        self.emit(n, RawOp.build_nominal, luna_body_ir.pack_sub(0u8, packet.raw_u32()), ty(TermId.ty_type))
     }
 
     fn plain_call(*self, n: HirNode, want: ?TypeRef) -> !ElabErr ExprId {
@@ -534,7 +534,7 @@ impl:intrinsic_calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
 
             let target = TermId.from_raw(fc.pool.data_of(out)).ok_or(ElabErr.TypeMismatch)!;
             return error ElabErr.TypeMismatch while not operation_signatures.integer(fc, source)
-                or not (operation_signatures.integer(fc, target) or target == TermId.TY_CHAR);
+                or not (operation_signatures.integer(fc, target) or target == TermId.ty_char);
             core
         } else {
             sigs

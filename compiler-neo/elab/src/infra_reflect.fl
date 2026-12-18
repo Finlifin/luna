@@ -21,7 +21,7 @@ fn measure(fc: *Fcu<>, id: TermId, selector: u32, value: TypeLayout) -> ?u64 {
             if fc.pool.integer_shape(id) is shape? do {
                 return shape.width.as(u64);
             }
-            return 1u64 while id == TermId.TY_BOOL;
+            return 1u64 while id == TermId.ty_bool;
             value.size.checked_mul(8u64)
         },
         _ => null,
@@ -313,7 +313,7 @@ fn query(
         let part? = selected.as_term_id() else { return failed(); }
 
         if op == RawOp.variant_field_type.code() {
-            return failed() while part == TermId.TY_UNIT;
+            return failed() while part == TermId.ty_unit;
             if fc.pool.tag_of(part) != RawTermTag.record {
                 return failed() while key != 0u32;
 
@@ -326,7 +326,7 @@ fn query(
         }
         return failed() while selector != 3u32 and selector != 4u32;
 
-        if part == TermId.TY_UNIT {
+        if part == TermId.ty_unit {
             return HostObserveReply.items(Vec<ComptimeVal>.new());
         }
 
@@ -413,7 +413,7 @@ test local_symbol_arguments_force_dependent_field_results_in_the_current_frame {
     std.panic.assert_eq(pool.tag_of(value), RawTermTag.val_record);
     let left = TermId.from_raw(pool.extra_word(value, 2usize).unwrap()).unwrap();
     std.panic.assert_eq(pool.data_of(left), 19u32);
-    std.panic.assert_eq(pool.extra_word(value, 4usize), TermId.VAL_TRUE.raw_u32());
-    std.panic.assert_eq(pool.extra_word(value, 5usize), TermId.TY_U32.raw_u32());
-    std.panic.assert_eq(pool.extra_word(value, 6usize), TermId.TY_BOOL.raw_u32());
+    std.panic.assert_eq(pool.extra_word(value, 4usize), TermId.val_true.raw_u32());
+    std.panic.assert_eq(pool.extra_word(value, 5usize), TermId.ty_u32.raw_u32());
+    std.panic.assert_eq(pool.extra_word(value, 6usize), TermId.ty_bool.raw_u32());
 }

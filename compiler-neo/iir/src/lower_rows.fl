@@ -108,7 +108,7 @@ impl AllocationContract {
         }
 
         if row {
-            return Resolved { ty: TypeRef.pure_core(TermId.VAL_EMPTY_ERROR_ROW) } while members.is_empty();
+            return Resolved { ty: TypeRef.pure_core(TermId.val_empty_error_row) } while members.is_empty();
             var words = Vec<u32>.new();
             words.push(members.len().as(u32));
 

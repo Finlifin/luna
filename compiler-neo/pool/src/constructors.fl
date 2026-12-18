@@ -103,7 +103,7 @@ impl:constructors SemanticPool<.A = A, .allocator = alloc> where A :- Allocator,
             or .val_store_handle => .comptime_val,
             .normal_form_runtime or .rigid_runtime or .runtime_global or .runtime_field => .runtime_val,
             .comptime_call =>
-                if self.extra_word(id, 1usize) == TermId.TY_TYPE.raw_u32() { .ty } else { .comptime_val },
+                if self.extra_word(id, 1usize) == TermId.ty_type.raw_u32() { .ty } else { .comptime_val },
             .hole => decoded_sort(self.data_of(id) / 65536u32),
             .bound or .bound_large => {
                 let (_, _, code) = self.bound_parts(id);
@@ -266,11 +266,11 @@ derive Clone, Copy, Eq, Debug for IntegerShape;
 impl IntegerShape {
     fn reserved(self) -> ?TermId {
         self.width match {
-            8u16 => self.signed.select(TermId.TY_I8, TermId.TY_U8),
-            16u16 => self.signed.select(TermId.TY_I16, TermId.TY_U16),
-            32u16 => self.signed.select(TermId.TY_I32, TermId.TY_U32),
-            64u16 => self.signed.select(TermId.TY_I64, TermId.TY_U64),
-            128u16 => self.signed.select(TermId.TY_I128, TermId.TY_U128),
+            8u16 => self.signed.select(TermId.ty_i8, TermId.ty_u8),
+            16u16 => self.signed.select(TermId.ty_i16, TermId.ty_u16),
+            32u16 => self.signed.select(TermId.ty_i32, TermId.ty_u32),
+            64u16 => self.signed.select(TermId.ty_i64, TermId.ty_u64),
+            128u16 => self.signed.select(TermId.ty_i128, TermId.ty_u128),
             _ => null,
         }
     }

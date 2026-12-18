@@ -64,7 +64,7 @@ fn variant_payloads(b: *Binder, id: HirNodeId, out: *Vec<TermId>) -> !ElabErr vo
     let count = n.children.len_usize();
 
     if count == 0usize or n.flags == 5u16 {
-        out.push(TermId.TY_UNIT);
+        out.push(TermId.ty_unit);
         return;
     }
 
@@ -86,7 +86,7 @@ fn variant_payloads(b: *Binder, id: HirNodeId, out: *Vec<TermId>) -> !ElabErr vo
 
                 if h.pat_tag(p) == .typed_pat {
                     let var_name = h.node(b.child(edge, 0usize)!).unwrap().name;
-                    row.push(var_name.unwrap_or(luna_base.SymId.EMPTY).raw_u32());
+                    row.push(var_name.unwrap_or(luna_base.SymId.empty).raw_u32());
                     row.push(b.resolve(b.child(edge, 1usize)!)!.raw_u32());
                 } else {
                     return error ElabErr.InvalidPattern while not h.node(edge).unwrap().children.is_empty();
@@ -100,13 +100,13 @@ fn variant_payloads(b: *Binder, id: HirNodeId, out: *Vec<TermId>) -> !ElabErr vo
             let child = b.child(id, i)!;
             let field = h.node(child).unwrap();
             let ty = if field.element matches .clause(.field) { b.child(child, 0usize)! } else { child }
-            row.push(field.name.unwrap_or(luna_base.SymId.EMPTY).raw_u32());
+            row.push(field.name.unwrap_or(luna_base.SymId.empty).raw_u32());
             row.push(b.resolve(ty)!.raw_u32());
         }
     }
 
     if row.len() == 1usize {
-        out.push(TermId.TY_UNIT);
+        out.push(TermId.ty_unit);
     } else {
         row.set(0usize, ((row.len() - 1usize) / 2usize).as(u32));
         out.push(b.fc.*.pool.intern(RawTermTag.record, 0u32, row.as_slice()));
@@ -316,7 +316,7 @@ pub fn elaborate_decl_sig(
                     let file = input.for_decl(at.decl).unwrap();
                     let node = file.hir.node(at.node).unwrap();
                     let kind = file.hir.kind_name(at.node);
-                    let name = fc.strings.get(node.name.unwrap_or(luna_base.SymId.EMPTY)).unwrap_or("");
+                    let name = fc.strings.get(node.name.unwrap_or(luna_base.SymId.empty)).unwrap_or("");
                     let detail = when {
                         at.bad_layout_abi => String<>.from_str("struct and union layout ABI must be .c"),
                         name.is_empty() => std.fmt.format("{} ({})", message, kind),

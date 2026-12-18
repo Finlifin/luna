@@ -6,7 +6,7 @@
       * `lane 0, idx 0..64`：全局预驻留原语与热点常量（O(1) 零访存识别）；
       * `lane 0..=127`：主线程与工作线程局部 `PoolLocal`（每通道独立读写锁）；
       * `lane 128..=254`：只读 `mmap` `.flimg` 上游镜像通道；
-      * `lane 255`：哨兵（`u32.MAX` 为 `OptionCase` niche）。
+      * `lane 255`：未编码前缀，供可选布局使用。
     - `SemanticPool` 中**不存在 `Meta` 标签**：类型层面静态保证活动推断变量绝不泄露进全局池。
     - 严禁为 `Tuple` 或 `meta.List<Type>` 设专用标签：二者一律走通用 `NORMAL_FORM_TYPE`（15）
       与 `VAL_NOMINAL`（60），且范式头永不展开（`Identity<T> != T`）。
@@ -18,134 +18,290 @@ use std.hash.{Hash, Hasher}
 use std.prelude.*;
 use std.sync.{Send, Sync}
 
-pub struct TermId {
-    raw: u32,
+^attrs.layout.base_type(u32)
+^attrs.layout.width(32)
+^attrs.layout.discrete_tag
+pub enum TermId {
+    ty_type = 0,
+    ty_object = 1,
+    ty_bool = 2,
+    ty_char = 3,
+    ty_str = 4,
+    ty_symbol = 5,
+    ty_integer = 6,
+    ty_float = 7,
+    ty_unit = 8,
+    ty_void = 9,
+    ty_noreturn = 10,
+    ty_continuation = 11,
+    ty_memory_view = 12,
+    ty_memory_effect = 13,
+    ty_i8 = 14,
+    ty_i16 = 15,
+    ty_i32 = 16,
+    ty_i64 = 17,
+    ty_i128 = 18,
+    ty_u8 = 19,
+    ty_u16 = 20,
+    ty_u32 = 21,
+    ty_u64 = 22,
+    ty_u128 = 23,
+    ty_isize = 24,
+    ty_usize = 25,
+    ty_f16 = 26,
+    ty_bf16 = 27,
+    ty_f32 = 28,
+    ty_f64 = 29,
+    ty_closure_context = 30,
+    ty_effect_row = 31,
+    ty_error_row = 32,
+    ty_reachability = 33,
+    ty_any = 34,
+    ty_bv1 = 35,
+    ty_bv8 = 36,
+    ty_bv16 = 37,
+    ty_bv32 = 38,
+    ty_bv64 = 39,
+    val_unit = 40,
+    val_false = 41,
+    val_true = 42,
+    val_int_0 = 43,
+    val_int_1 = 44,
+    val_int_neg1 = 45,
+    val_empty_str = 46,
+    val_empty_error_row = 47,
+    val_empty_closure_ctx = 48,
+    val_empty_effect_row = 49,
+    ty_ptr_u8 = 50,
+    ty_ptr_void = 51,
+    ty_opt_usize = 52,
+    ty_opt_bool = 53,
+    ty_opt_u8 = 54,
+    reserved_55 = 55,
+    reserved_56 = 56,
+    reserved_57 = 57,
+    reserved_58 = 58,
+    reserved_59 = 59,
+    reserved_60 = 60,
+    reserved_61 = 61,
+    reserved_62 = 62,
+    reserved_63 = 63,
+
+    -- Keep the existing 8+24 wire space. Each prefix fixes the most
+    -- significant nonzero bit of a live address above the first 64 IDs.
+    local.{
+        low_6: 0b00000000000000000000000001 (index: BitVec<6>),
+        low_7: 0b0000000000000000000000001 (index: BitVec<7>),
+        low_8: 0b000000000000000000000001 (index: BitVec<8>),
+        low_9: 0b00000000000000000000001 (index: BitVec<9>),
+        low_10: 0b0000000000000000000001 (index: BitVec<10>),
+        low_11: 0b000000000000000000001 (index: BitVec<11>),
+        low_12: 0b00000000000000000001 (index: BitVec<12>),
+        low_13: 0b0000000000000000001 (index: BitVec<13>),
+        low_14: 0b000000000000000001 (index: BitVec<14>),
+        low_15: 0b00000000000000001 (index: BitVec<15>),
+        low_16: 0b0000000000000001 (index: BitVec<16>),
+        low_17: 0b000000000000001 (index: BitVec<17>),
+        low_18: 0b00000000000001 (index: BitVec<18>),
+        low_19: 0b0000000000001 (index: BitVec<19>),
+        low_20: 0b000000000001 (index: BitVec<20>),
+        low_21: 0b00000000001 (index: BitVec<21>),
+        low_22: 0b0000000001 (index: BitVec<22>),
+        low_23: 0b000000001 (index: BitVec<23>),
+        low_24: 0b00000001 (index: BitVec<24>),
+        lanes_1: 0b0000001 (lane: BitVec<1>) (index: BitVec<24>),
+        lanes_2: 0b000001 (lane: BitVec<2>) (index: BitVec<24>),
+        lanes_3: 0b00001 (lane: BitVec<3>) (index: BitVec<24>),
+        lanes_4: 0b0001 (lane: BitVec<4>) (index: BitVec<24>),
+        lanes_5: 0b001 (lane: BitVec<5>) (index: BitVec<24>),
+        lanes_6: 0b01 (lane: BitVec<6>) (index: BitVec<24>),
+    },
+
+    -- The first zero after the high bit selects the mapped lane range.
+    -- No leaf accepts 11111111, so the last lane stays uninhabited.
+    mmap.{
+        upstream_6: 0b10 (lane: BitVec<6>) (index: BitVec<24>),
+        upstream_5: 0b110 (lane: BitVec<5>) (index: BitVec<24>),
+        upstream_4: 0b1110 (lane: BitVec<4>) (index: BitVec<24>),
+        upstream_3: 0b11110 (lane: BitVec<3>) (index: BitVec<24>),
+        upstream_2: 0b111110 (lane: BitVec<2>) (index: BitVec<24>),
+        upstream_1: 0b1111110 (lane: BitVec<1>) (index: BitVec<24>),
+        upstream_0: 0b11111110 (index: BitVec<24>),
+    },
 }
 
-derive Clone, Copy, Eq, Ord, Hash, Debug for TermId;
+-- One physical address format for every lane. TermId additionally
+-- distinguishes pre-interned entries and rejects the unused prefix.
+^attrs.layout.base_type(u32)
+^attrs.layout.width(32)
+^attrs.layout.discrete_tag
+enum LaneAddress {
+    local: 0b0 (lane: BitVec<7>) (index: BitVec<24>),
+    mmap: 0b1 (lane: BitVec<7>) (index: BitVec<24>),
+}
+
+impl Clone for TermId {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for TermId {}
+
+impl Eq for TermId {
+    fn eq(*self, other: *Self) -> bool = self.*.raw_u32() == other.*.raw_u32();
+}
+
+impl Ord for TermId {
+    fn cmp(*self, other: *Self) -> Order {
+        let a = self.*.raw_u32();
+        let b = other.*.raw_u32();
+        a.cmp(b.ref)
+    }
+}
+
+impl Hash for TermId {
+    fn hash(*self, state: *H) where H :- Hasher {
+        state.write_u32(self.*.raw_u32());
+    }
+}
+
+impl Debug for TermId {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
+        output.write_str("TermId(")!;
+        let bits = self.*.raw_u32();
+        bits.as(Debug).write_debug(output)!;
+        output.write_str(")")
+    }
+}
 
 impl Send for TermId {}
 
 impl Sync for TermId {}
-
-unsafe impl OptionCase for TermId {
-    pure fn option_case_is_some(*self) -> bool = self.raw.* != u32.MAX;
-
-    unsafe fn option_case_null() -> Self = TermId { raw: u32.MAX }
-}
 
 impl TermId {
     pub const PREINTERNED_COUNT: u32 = 64u32;
     pub const FIRST_MMAP_LANE: u8 = 128u8;
     pub const SENTINEL_LANE: u8 = 255u8;
 
-    -- 预驻留高频原语类型与常量（lane 0, idx 0..64）
-    pub const TY_TYPE: Self = Self { raw: 0u32 }
-    pub const TY_OBJECT: Self = Self { raw: 1u32 }
-    pub const TY_BOOL: Self = Self { raw: 2u32 }
-    pub const TY_CHAR: Self = Self { raw: 3u32 }
-    pub const TY_STR: Self = Self { raw: 4u32 }
-    pub const TY_SYMBOL: Self = Self { raw: 5u32 }
-    pub const TY_INTEGER: Self = Self { raw: 6u32 }
-    pub const TY_FLOAT: Self = Self { raw: 7u32 }
-    pub const TY_UNIT: Self = Self { raw: 8u32 }
-    pub const TY_VOID: Self = Self { raw: 9u32 }
-    pub const TY_NORETURN: Self = Self { raw: 10u32 }
-    pub const TY_CONTINUATION: Self = Self { raw: 11u32 }
-    pub const TY_MEMORY_VIEW: Self = Self { raw: 12u32 }
-    pub const TY_MEMORY_EFFECT: Self = Self { raw: 13u32 }
-    pub const TY_I8: Self = Self { raw: 14u32 }
-    pub const TY_I16: Self = Self { raw: 15u32 }
-    pub const TY_I32: Self = Self { raw: 16u32 }
-    pub const TY_I64: Self = Self { raw: 17u32 }
-    pub const TY_I128: Self = Self { raw: 18u32 }
-    pub const TY_U8: Self = Self { raw: 19u32 }
-    pub const TY_U16: Self = Self { raw: 20u32 }
-    pub const TY_U32: Self = Self { raw: 21u32 }
-    pub const TY_U64: Self = Self { raw: 22u32 }
-    pub const TY_U128: Self = Self { raw: 23u32 }
-    pub const TY_ISIZE: Self = Self { raw: 24u32 }
-    pub const TY_USIZE: Self = Self { raw: 25u32 }
-    pub const TY_F16: Self = Self { raw: 26u32 }
-    pub const TY_BF16: Self = Self { raw: 27u32 }
-    pub const TY_F32: Self = Self { raw: 28u32 }
-    pub const TY_F64: Self = Self { raw: 29u32 }
-    pub const TY_CLOSURE_CONTEXT: Self = Self { raw: 30u32 }
-    pub const TY_EFFECT_ROW: Self = Self { raw: 31u32 }
-    pub const TY_ERROR_ROW: Self = Self { raw: 32u32 }
-    pub const TY_REACHABILITY: Self = Self { raw: 33u32 }
-    pub const TY_ANY: Self = Self { raw: 34u32 }
-    pub const TY_BV1: Self = Self { raw: 35u32 }
-    pub const TY_BV8: Self = Self { raw: 36u32 }
-    pub const TY_BV16: Self = Self { raw: 37u32 }
-    pub const TY_BV32: Self = Self { raw: 38u32 }
-    pub const TY_BV64: Self = Self { raw: 39u32 }
-    pub const VAL_UNIT: Self = Self { raw: 40u32 }
-    pub const VAL_FALSE: Self = Self { raw: 41u32 }
-    pub const VAL_TRUE: Self = Self { raw: 42u32 }
-    pub const VAL_INT_0: Self = Self { raw: 43u32 }
-    pub const VAL_INT_1: Self = Self { raw: 44u32 }
-    pub const VAL_INT_NEG1: Self = Self { raw: 45u32 }
-    pub const VAL_EMPTY_STR: Self = Self { raw: 46u32 }
-    pub const VAL_EMPTY_ERROR_ROW: Self = Self { raw: 47u32 }
-    pub const VAL_EMPTY_CLOSURE_CTX: Self = Self { raw: 48u32 }
-    pub const VAL_EMPTY_EFFECT_ROW: Self = Self { raw: 49u32 }
-    pub const TY_PTR_U8: Self = Self { raw: 50u32 }
-    pub const TY_PTR_VOID: Self = Self { raw: 51u32 }
-    pub const TY_OPT_USIZE: Self = Self { raw: 52u32 }
-    pub const TY_OPT_BOOL: Self = Self { raw: 53u32 }
-    pub const TY_OPT_U8: Self = Self { raw: 54u32 }
-
     pub pure fn pack(lane: u8, local_idx: u32) -> ?Self {
-        return null while lane == Self.SENTINEL_LANE or local_idx >= 16_777_216u32;
-        let bits = (lane.as(u32) * 16_777_216u32) + local_idx;
-        Self { raw: bits }
+        return null while local_idx > 0x00FF_FFFFu32;
+        let index = local_idx'bitvec[0..24];
+        let low = lane'bitvec[0..7];
+        let word: LaneAddress = if lane < Self.FIRST_MMAP_LANE {
+            .local { lane: low, index: index }
+        } else {
+            .mmap { lane: low, index: index }
+        }
+        Self.try_from(word'bitvec.as(u32))
     }
 
-    pub pure fn from_raw(raw: u32) -> ?Self {
-        return null while raw >= 0xFF00_0000u32;
-        Self { raw: raw }
+    pub pure fn from_raw(bits: u32) -> ?Self = Self.try_from(bits);
+
+    pub pure fn lane(self) -> u8 = self'bitvec[24..32].as(u8);
+
+    pub pure fn local_idx(self) -> u32 = self'bitvec[0..24].as(u32);
+
+    pub pure fn raw_u32(self) -> u32 = self'bitvec.as(u32);
+
+    pub pure fn is_preinterned(self) -> bool {
+        self match {
+            .local or .mmap => false,
+            _ => true,
+        }
     }
 
-    pub pure fn lane(self) -> u8 = self.raw'bitvec[24..32].as(u8);
-
-    pub pure fn local_idx(self) -> u32 = self.raw'bitvec[0..24].as(u32);
-
-    pub pure fn is_preinterned(self) -> bool = self.raw < Self.PREINTERNED_COUNT;
-
-    pub pure fn is_mmap_lane(self) -> bool =
-        self.lane() >= Self.FIRST_MMAP_LANE and self.lane() < Self.SENTINEL_LANE;
-
-    pub pure fn raw_u32(self) -> u32 = self.raw;
+    pub pure fn is_mmap_lane(self) -> bool = self matches .mmap;
 }
 
-pub struct RuntimeEnvId {
-    raw: u32,
+^attrs.layout.base_type(u32)
+^attrs.layout.width(32)
+^attrs.layout.discrete_tag
+pub enum RuntimeEnvId {
+    empty = 0,
+    at.{
+        first = 1,
+        bits_1: 0b0000000000000000000000000000001 (index: BitVec<1>),
+        bits_2: 0b000000000000000000000000000001 (index: BitVec<2>),
+        bits_3: 0b00000000000000000000000000001 (index: BitVec<3>),
+        bits_4: 0b0000000000000000000000000001 (index: BitVec<4>),
+        bits_5: 0b000000000000000000000000001 (index: BitVec<5>),
+        bits_6: 0b00000000000000000000000001 (index: BitVec<6>),
+        bits_7: 0b0000000000000000000000001 (index: BitVec<7>),
+        bits_8: 0b000000000000000000000001 (index: BitVec<8>),
+        bits_9: 0b00000000000000000000001 (index: BitVec<9>),
+        bits_10: 0b0000000000000000000001 (index: BitVec<10>),
+        bits_11: 0b000000000000000000001 (index: BitVec<11>),
+        bits_12: 0b00000000000000000001 (index: BitVec<12>),
+        bits_13: 0b0000000000000000001 (index: BitVec<13>),
+        bits_14: 0b000000000000000001 (index: BitVec<14>),
+        bits_15: 0b00000000000000001 (index: BitVec<15>),
+        bits_16: 0b0000000000000001 (index: BitVec<16>),
+        bits_17: 0b000000000000001 (index: BitVec<17>),
+        bits_18: 0b00000000000001 (index: BitVec<18>),
+        bits_19: 0b0000000000001 (index: BitVec<19>),
+        bits_20: 0b000000000001 (index: BitVec<20>),
+        bits_21: 0b00000000001 (index: BitVec<21>),
+        bits_22: 0b0000000001 (index: BitVec<22>),
+        bits_23: 0b000000001 (index: BitVec<23>),
+        bits_24: 0b00000001 (index: BitVec<24>),
+        bits_25: 0b0000001 (index: BitVec<25>),
+        bits_26: 0b000001 (index: BitVec<26>),
+        bits_27: 0b00001 (index: BitVec<27>),
+        bits_28: 0b0001 (index: BitVec<28>),
+        bits_29: 0b001 (index: BitVec<29>),
+        bits_30: 0b01 (index: BitVec<30>),
+    },
 }
 
-derive Clone, Copy, Eq, Ord, Hash, Debug for RuntimeEnvId;
+impl Clone for RuntimeEnvId {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for RuntimeEnvId {}
+
+impl Eq for RuntimeEnvId {
+    fn eq(*self, other: *Self) -> bool = self.*.raw_u32() == other.*.raw_u32();
+}
+
+impl Ord for RuntimeEnvId {
+    fn cmp(*self, other: *Self) -> Order {
+        let a = self.*.raw_u32();
+        let b = other.*.raw_u32();
+        a.cmp(b.ref)
+    }
+}
+
+impl Hash for RuntimeEnvId {
+    fn hash(*self, state: *H) where H :- Hasher {
+        state.write_u32(self.*.raw_u32());
+    }
+}
+
+impl Debug for RuntimeEnvId {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
+        output.write_str("RuntimeEnvId(")!;
+        let bits = self.*.raw_u32();
+        bits.as(Debug).write_debug(output)!;
+        output.write_str(")")
+    }
+}
 
 impl Send for RuntimeEnvId {}
 
 impl Sync for RuntimeEnvId {}
 
-unsafe impl OptionCase for RuntimeEnvId {
-    pure fn option_case_is_some(*self) -> bool = self.raw.* != u32.MAX;
-
-    unsafe fn option_case_null() -> Self = RuntimeEnvId { raw: u32.MAX }
-}
-
 impl RuntimeEnvId {
-    pub const EMPTY: Self = Self { raw: 0u32 }
+    pub const LAST_INDEX: u32 = 0x7FFF_FFFFu32;
 
-    pub pure fn new(raw: u32) -> ?Self {
-        return null while raw == u32.MAX;
-        Self { raw: raw }
+    pub pure fn new(raw: u32) -> ?Self = Self.try_from(raw);
+
+    pub pure fn from_index(i: usize) -> ?Self {
+        return null while i > u32.MAX.as(usize);
+        Self.try_from(i.as(u32))
     }
 
-    pub pure fn is_empty(self) -> bool = self.raw == 0u32;
+    pub pure fn raw_u32(self) -> u32 = self'bitvec.as(u32);
 
-    pub pure fn raw_u32(self) -> u32 = self.raw;
+    pub pure fn is_empty(self) -> bool = self matches .empty;
 }
 
 -- Wire tag 51 carries f64. A refinement and a reachability qualifier
@@ -302,7 +458,7 @@ impl Sync for TypeRef {}
 
 impl TypeRef {
     pub pure fn pure_core(core: TermId) -> Self {
-        Self { core: core, env: RuntimeEnvId.EMPTY }
+        Self { core: core, env: RuntimeEnvId.empty }
     }
 
     pub pure fn with_env(core: TermId, env: RuntimeEnvId) -> Self {

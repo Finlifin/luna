@@ -47,7 +47,7 @@ impl:projections Binder {
                 let annotation = declaration.expression(item.node, 0usize).ok_or(ElabErr.InvalidType)!;
                 let .expr(e) = h.element(annotation).unwrap() else { return error ElabErr.InvalidType; }
                 let family = h.expr_tag(e).unwrap() matches .ty_for or .ty_fn or .ty_nf_fn;
-                let type_member = not family and (declaration.resolve(annotation)!) == TermId.TY_TYPE;
+                let type_member = not family and (declaration.resolve(annotation)!) == TermId.ty_type;
 
                 if type_member {
                     tag = RawTermTag.associated_type;
@@ -247,7 +247,7 @@ impl:projections Binder {
         return error ElabErr.InvalidCall while not (family matches .ty_for or .ty_fn or .ty_nf_fn)
             or nf != (family != .ty_fn);
         let output = binder.expression(annotation, 0usize).ok_or(ElabErr.InvalidType)!;
-        return error ElabErr.InvalidType while binder.resolve(output)! != TermId.TY_TYPE;
+        return error ElabErr.InvalidType while binder.resolve(output)! != TermId.ty_type;
 
         var count = 0usize;
         for i in 0usize..scope.node(annotation).unwrap().children.len_usize() {

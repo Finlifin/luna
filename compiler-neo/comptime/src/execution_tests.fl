@@ -33,7 +33,7 @@ fn ty(t: TermId) -> TypeRef = TypeRef.pure_core(t);
 
 fn binary(op: RawOp, x: u64, y: u64) -> BodyIr<> {
     var b = builder();
-    let t = ty(TermId.TY_U8);
+    let t = ty(TermId.ty_u8);
     let lhs = b.push_expr(RawOp.lit_u64, x, t);
     let rhs = b.push_expr(RawOp.lit_u64, y, t);
     let root = b.binary(op, lhs, rhs, t).unwrap();
@@ -67,7 +67,7 @@ test reject_pointer_ops {
     let budget = VmBudget.default_budget();
     for i in 99u8..=106u8 {
         var b = builder();
-        let root = b.push_expr(RawOp.try_from(i).unwrap(), 0u64, ty(TermId.TY_PTR_U8));
+        let root = b.push_expr(RawOp.try_from(i).unwrap(), 0u64, ty(TermId.ty_ptr_u8));
         let body = b.finish(root).unwrap();
         std.panic.assert(eval(pool.ref, body.ref, false, budget) matches error ComptimeErr.PhaseMismatch);
         std.panic.assert(eval(pool.ref, body.ref, true, budget) matches error ComptimeErr.PhaseMismatch);
@@ -76,13 +76,13 @@ test reject_pointer_ops {
 
 fn counter(limit: u64) -> BodyIr<> {
     var b = builder();
-    let t = ty(TermId.TY_U32);
-    let void = ty(TermId.TY_UNIT);
+    let t = ty(TermId.ty_u32);
+    let void = ty(TermId.ty_unit);
     let x =
         b
             .push_local(
                 LocalMeta {
-                    name: SymId.EMPTY,
+                    name: SymId.empty,
                     ty: t,
                     is_mutable: true,
                     is_comptime: true,
@@ -97,7 +97,7 @@ fn counter(limit: u64) -> BodyIr<> {
     let stop = b.push_expr(RawOp.lit_u64, limit, t);
     let init = b.push_expr(RawOp.let_op, pack2(x.raw_u32(), zero.raw_u32()), void);
     let v = b.local_read(x).unwrap();
-    let cond = b.binary(RawOp.int_lt, v, stop, ty(TermId.TY_BOOL)).unwrap();
+    let cond = b.binary(RawOp.int_lt, v, stop, ty(TermId.ty_bool)).unwrap();
     let next = b.binary(RawOp.int_add, v, one, t).unwrap();
     let inc = b.push_expr(RawOp.assign_local, pack2(x.raw_u32(), next.raw_u32()), void);
 
@@ -127,12 +127,12 @@ test loop_no_pool_pollution {
 
 test recursive_call_respects_depth {
     var b = builder();
-    let t = ty(TermId.TY_U32);
+    let t = ty(TermId.ty_u32);
     let x =
         b
             .push_local(
                 LocalMeta {
-                    name: SymId.EMPTY,
+                    name: SymId.empty,
                     ty: t,
                     is_mutable: false,
                     is_comptime: true,
@@ -143,9 +143,9 @@ test recursive_call_respects_depth {
             .unwrap();
     let n = b.local_read(x).unwrap();
     let one = b.push_expr(RawOp.lit_u64, 1u64, t);
-    let base = b.binary(RawOp.int_le, n, one, ty(TermId.TY_BOOL)).unwrap();
+    let base = b.binary(RawOp.int_le, n, one, ty(TermId.ty_bool)).unwrap();
     let next = b.binary(RawOp.int_sub, n, one, t).unwrap();
-    let callee = b.push_expr(RawOp.function, 3u64, ty(TermId.TY_ANY));
+    let callee = b.push_expr(RawOp.function, 3u64, ty(TermId.ty_any));
     let argv = [next];
     let recurse = b.call(callee, argv.as_slice(), t).unwrap();
     let product = b.binary(RawOp.int_mul, n, recurse, t).unwrap();
@@ -177,9 +177,9 @@ test bytecode_owns_the_contract_and_literal_data {
     let budget = VmBudget.default_budget();
     let code = do {
         var b = builder();
-        let pre = b.push_expr(RawOp.lit_bool, 0u64, ty(TermId.TY_BOOL));
-        let post = b.push_expr(RawOp.lit_bool, 1u64, ty(TermId.TY_BOOL));
-        let root = b.push_expr(RawOp.lit_i64, 42u64, ty(TermId.TY_I64));
+        let pre = b.push_expr(RawOp.lit_bool, 0u64, ty(TermId.ty_bool));
+        let post = b.push_expr(RawOp.lit_bool, 1u64, ty(TermId.ty_bool));
+        let root = b.push_expr(RawOp.lit_i64, 42u64, ty(TermId.ty_i64));
         let starts = [pre];
         let ends = [post];
         var c = luna_body_ir.BodyContracts.EMPTY;
@@ -224,13 +224,13 @@ fn run_bytecode(
 
 test compact_plan_checks_guards_and_binds_projected_fields {
     var b = builder();
-    let t = ty(TermId.TY_U32);
-    let flag = ty(TermId.TY_BOOL);
+    let t = ty(TermId.ty_u32);
+    let flag = ty(TermId.ty_bool);
     let local =
         b
             .push_local(
                 LocalMeta {
-                    name: SymId.EMPTY,
+                    name: SymId.empty,
                     ty: t,
                     is_mutable: false,
                     is_comptime: true,
@@ -268,11 +268,11 @@ test compact_plan_checks_guards_and_binds_projected_fields {
 
 test both_tiers_mutate_closure_environment {
     var b = builder();
-    let t = ty(TermId.TY_U32);
-    let unit = ty(TermId.TY_UNIT);
-    let fn_type = ty(TermId.TY_ANY);
+    let t = ty(TermId.ty_u32);
+    let unit = ty(TermId.ty_unit);
+    let fn_type = ty(TermId.ty_any);
     var meta = LocalMeta {
-        name: SymId.EMPTY,
+        name: SymId.empty,
         ty: t,
         is_mutable: true,
         is_comptime: true,
@@ -315,10 +315,10 @@ fn observe_method(method: *BodyIr<>, req: engine.HostObserveReq) -> engine.HostO
 }
 
 test host_resume_preserves_effect_order_and_self_mutation {
-    let t = ty(TermId.TY_U32);
-    let unit = ty(TermId.TY_UNIT);
+    let t = ty(TermId.ty_u32);
+    let unit = ty(TermId.ty_unit);
     let mut_local = LocalMeta {
-        name: SymId.EMPTY,
+        name: SymId.empty,
         ty: t,
         is_mutable: true,
         is_comptime: true,
@@ -341,11 +341,11 @@ test host_resume_preserves_effect_order_and_self_mutation {
     let token = b.local_read(local).unwrap();
     let one = b.push_expr(RawOp.lit_u64, 41u64, t);
     let init = b.push_expr(RawOp.let_op, pack2(local.raw_u32(), one.raw_u32()), unit);
-    let m1 = b.push_expr(RawOp.lit_str, 22u64, ty(TermId.TY_STR));
+    let m1 = b.push_expr(RawOp.lit_str, 22u64, ty(TermId.ty_str));
     let pre = b.push_expr(RawOp.emit_diagnostic, m1.raw_u32().as(u64), unit);
-    let m2 = b.push_expr(RawOp.lit_str, 27u64, ty(TermId.TY_STR));
+    let m2 = b.push_expr(RawOp.lit_str, 27u64, ty(TermId.ty_str));
     let post = b.push_expr(RawOp.emit_diagnostic, m2.raw_u32().as(u64), unit);
-    let fun = b.push_expr(RawOp.function, 5u64, ty(TermId.TY_ANY));
+    let fun = b.push_expr(RawOp.function, 5u64, ty(TermId.ty_any));
     let args = [BodyOperand.word(1u32), .word(0u32), .word(0u32), .word(1u32), .expr(token)];
     let call = b.packet_expr(RawOp.call, .expr(fun), args.as_slice(), unit).unwrap();
     let lines = [init, pre, call, post];
@@ -383,20 +383,20 @@ fn wide_product(tyid: TermId) -> BodyIr<> {
 
 test precise_numerics_across_both_tiers {
     var pool = SemanticPool<>.new();
-    let integer = wide_product(TermId.TY_INTEGER);
-    let fixed = wide_product(TermId.TY_U128);
+    let integer = wide_product(TermId.ty_integer);
+    let fixed = wide_product(TermId.ty_u128);
     let bits = do {
         var b = builder();
         let source = ty(pool.alloc_term(luna_pool.RawTermTag.primitive_bitvec, 146u32));
         let dest = ty(pool.alloc_term(luna_pool.RawTermTag.primitive_bitvec, 147u32));
         let lhs = b.push_expr(RawOp.lit_u64, 0u64, source);
-        let rhs = b.push_expr(RawOp.lit_u64, 0u64, ty(TermId.TY_BV1));
+        let rhs = b.push_expr(RawOp.lit_u64, 0u64, ty(TermId.ty_bv1));
         let joined = b.binary(RawOp.bit_concat, lhs, rhs, dest).unwrap();
         b.finish(joined).unwrap()
     }
     let float_sum = do {
         var b = builder();
-        let t = ty(TermId.TY_F16);
+        let t = ty(TermId.ty_f16);
         let one = b.push_expr(RawOp.lit_f16, 0x3C00u64, t);
         let half_ulp = b.push_expr(RawOp.lit_f16, 0x1000u64, t);
         let rounded = b.binary(RawOp.float_add, one, half_ulp, t).unwrap();
@@ -429,7 +429,7 @@ test error_rows_dispatch_and_preserve_label_identity {
     var pool = SemanticPool<>.new();
     let label = pool.alloc_term(luna_pool.RawTermTag.nominal_nullary, 17u32);
     let tags = [label];
-    let t = ty(TermId.TY_U32);
+    let t = ty(TermId.ty_u32);
     let err = ty(pool.error_result(t.core, tags.as_slice()));
     let budget = VmBudget.default_budget();
     for mode in 0usize..5usize {
@@ -440,7 +440,7 @@ test error_rows_dispatch_and_preserve_label_identity {
         let result = b.push_expr(RawOp.error_convert, packet, err);
         let remedy = b.push_expr(RawOp.lit_u64, 37u64, t);
         let wild = b.push_pattern(luna_body_ir.RawPatOp.wild, 0u64);
-        let negative = b.push_expr(RawOp.lit_bool, 0u64, ty(TermId.TY_BOOL));
+        let negative = b.push_expr(RawOp.lit_bool, 0u64, ty(TermId.ty_bool));
         let guard: ?ExprId = if mode == 4usize { negative } else { null }
         let arms = [luna_body_ir.MatchArm { pattern: wild, body: remedy, guard: guard }];
         let plan = b.compile_match(ty(label), arms.as_slice()).unwrap();
@@ -524,15 +524,15 @@ test arbitrary_integer_width_and_sign_are_checked_before_freezing {
 test bitvectors_have_checked_windows_and_empty_identity {
     var pool = SemanticPool<>.new();
     let empty = ty(pool.alloc_term(luna_pool.RawTermTag.primitive_bitvec, 0u32));
-    let byte = ty(TermId.TY_BV8);
+    let byte = ty(TermId.ty_bv8);
     let budget = VmBudget.default_budget();
     var b = builder();
     let a = b.push_expr(RawOp.lit_u64, 0xAFu64, byte);
     let z = b.push_expr(RawOp.lit_u64, 0x3Cu64, byte);
     let void = b.push_expr(RawOp.lit_u64, 0u64, empty);
-    let joined = b.binary(RawOp.bit_concat, a, z, ty(TermId.TY_BV16)).unwrap();
-    let start = b.push_expr(RawOp.lit_u64, 4u64, ty(TermId.TY_USIZE));
-    let end = b.push_expr(RawOp.lit_u64, 12u64, ty(TermId.TY_USIZE));
+    let joined = b.binary(RawOp.bit_concat, a, z, ty(TermId.ty_bv16)).unwrap();
+    let start = b.push_expr(RawOp.lit_u64, 4u64, ty(TermId.ty_usize));
+    let end = b.push_expr(RawOp.lit_u64, 12u64, ty(TermId.ty_usize));
     let bounds = [BodyOperand.expr(start), .expr(end)];
     let middle = b.packet_expr(RawOp.bit_window, .expr(joined), bounds.as_slice(), byte).unwrap();
     let neg = b.push_expr(RawOp.not_op, middle.raw_u32().as(u64), byte);
@@ -543,8 +543,8 @@ test bitvectors_have_checked_windows_and_empty_identity {
     let out_of_bounds = do {
         var bad = builder();
         let v = bad.push_expr(RawOp.lit_u64, 0u64, empty);
-        let pos = bad.push_expr(RawOp.lit_u64, 0u64, ty(TermId.TY_USIZE));
-        let result = bad.binary(RawOp.bit_index, v, pos, ty(TermId.TY_BV1)).unwrap();
+        let pos = bad.push_expr(RawOp.lit_u64, 0u64, ty(TermId.ty_usize));
+        let result = bad.binary(RawOp.bit_index, v, pos, ty(TermId.ty_bv1)).unwrap();
         bad.finish(result).unwrap()
     }
     for mode in 0usize..2usize {
@@ -564,13 +564,13 @@ test bitvectors_have_checked_windows_and_empty_identity {
 test nested_windows_write_the_checked_location {
     var pool = SemanticPool<>.new();
     var b = builder();
-    let t = ty(TermId.TY_I16);
-    let unit = ty(TermId.TY_UNIT);
+    let t = ty(TermId.ty_i16);
+    let unit = ty(TermId.ty_unit);
     let slot =
         b
             .push_local(
                 LocalMeta {
-                    name: SymId.EMPTY,
+                    name: SymId.empty,
                     ty: t,
                     is_mutable: true,
                     is_comptime: true,
@@ -582,11 +582,11 @@ test nested_windows_write_the_checked_location {
     let read = b.local_read(slot).unwrap();
     let initial = b.push_expr(RawOp.lit_i64, 1u64, t);
     let init = b.push_expr(RawOp.let_op, pack2(slot.raw_u32(), initial.raw_u32()), unit);
-    let byte = b.push_expr(RawOp.lit_u64, 0x83u64, ty(TermId.TY_BV8));
+    let byte = b.push_expr(RawOp.lit_u64, 0x83u64, ty(TermId.ty_bv8));
     let set = [BodyOperand.ty(t), .word(8u32), .word(16u32), .local(slot), .word(0u32)];
     let assign = b.packet_expr(RawOp.bit_assign, .expr(byte), set.as_slice(), unit).unwrap();
-    let pos = b.push_expr(RawOp.lit_u64, 2u64, ty(TermId.TY_USIZE));
-    let bit = b.push_expr(RawOp.lit_u64, 1u64, ty(TermId.TY_BV1));
+    let pos = b.push_expr(RawOp.lit_u64, 2u64, ty(TermId.ty_usize));
+    let bit = b.push_expr(RawOp.lit_u64, 1u64, ty(TermId.ty_bv1));
     let selections =
         [
             BodyOperand.ty(t),
@@ -615,14 +615,14 @@ test assign_index_updates_the_owner_and_checks_bounds {
     let budget = VmBudget.default_budget();
     for n in 0u64..2u64 {
         var b = builder();
-        let t = ty(TermId.TY_U32);
-        let unit = ty(TermId.TY_UNIT);
-        let storage = ty(TermId.TY_ANY);
+        let t = ty(TermId.ty_u32);
+        let unit = ty(TermId.ty_unit);
+        let storage = ty(TermId.ty_any);
         let owner =
             b
                 .push_local(
                     LocalMeta {
-                        name: SymId.EMPTY,
+                        name: SymId.empty,
                         ty: storage,
                         is_mutable: true,
                         is_comptime: true,
@@ -692,9 +692,9 @@ test direct_and_bytecode_debit_the_shared_budget_on_success_and_error {
 
 fn application_body(op: RawOp, head: DeclId) -> BodyIr<> {
     var b = builder();
-    let t = ty(TermId.TY_TYPE);
-    let element = b.push_expr(RawOp.type_value, TermId.TY_U32.raw_u32().as(u64), t);
-    let value = b.push_expr(RawOp.lit_u64, 17u64, ty(TermId.TY_USIZE));
+    let t = ty(TermId.ty_type);
+    let element = b.push_expr(RawOp.type_value, TermId.ty_u32.raw_u32().as(u64), t);
+    let value = b.push_expr(RawOp.lit_u64, 17u64, ty(TermId.ty_usize));
     let direct_head = BodyOperand.decl(head);
     var extra = Vec<BodyOperand>.new();
     extra.push(.word(0u32));
@@ -716,7 +716,7 @@ fn application_body(op: RawOp, head: DeclId) -> BodyIr<> {
     extra.push(.expr(value));
 
     let operand = if op == RawOp.apply_normal_form {
-        BodyOperand.expr(b.push_expr(RawOp.function, head.raw_u32().as(u64), ty(TermId.TY_ANY)))
+        BodyOperand.expr(b.push_expr(RawOp.function, head.raw_u32().as(u64), ty(TermId.ty_any)))
     } else {
         direct_head
     }
@@ -733,10 +733,10 @@ test computed_types_retain_the_head_and_ordinary_value_arguments_in_both_tiers {
     let nf = application_body(RawOp.normal_form_type, head);
     let applied = application_body(RawOp.apply_normal_form, head);
     let number = pool.alloc_term(luna_pool.RawTermTag.val_int, 17u32);
-    let values = [TermId.TY_U32, number];
+    let values = [TermId.ty_u32, number];
     let expected = pool.application(luna_pool.RawTermTag.normal_form_type, head, values.as_slice());
     let concrete = pool.application(luna_pool.RawTermTag.nominal, head, values.as_slice());
-    std.panic.assert(expected != TermId.TY_U32 and expected != concrete);
+    std.panic.assert(expected != TermId.ty_u32 and expected != concrete);
     for i in 0usize..2usize {
         std.panic.assert_eq(eval(pool.ref, nf.ref, i == 1usize, budget).unwrap(), expected);
         std.panic.assert_eq(eval(pool.ref, applied.ref, i == 1usize, budget).unwrap(), expected);
@@ -747,7 +747,7 @@ test computed_types_retain_the_head_and_ordinary_value_arguments_in_both_tiers {
 test application_rejects_values_masquerading_as_types {
     var pool = SemanticPool<>.new();
     let budget = VmBudget.default_budget();
-    let t = ty(TermId.TY_TYPE);
+    let t = ty(TermId.ty_type);
     var b = builder();
     let literal = b.push_expr(RawOp.lit_u64, 2u64, t);
     let head = BodyOperand.decl(DeclId.new(6u32).unwrap());
@@ -762,13 +762,13 @@ test application_rejects_values_masquerading_as_types {
 }
 
 fn projected_method() -> BodyIr<> {
-    let t = ty(TermId.TY_U32);
+    let t = ty(TermId.ty_u32);
     var b = BodyIrBuilder<>.new(DeclId.new(5u32).unwrap());
     let receiver =
         b
             .push_local(
                 LocalMeta {
-                    name: SymId.EMPTY,
+                    name: SymId.empty,
                     ty: t,
                     is_mutable: true,
                     is_comptime: true,
@@ -781,7 +781,7 @@ fn projected_method() -> BodyIr<> {
     let one = b.push_expr(RawOp.lit_u64, 1u64, t);
     let rhs = b.binary(RawOp.int_add, before, one, t).unwrap();
     let root =
-        b.push_expr(RawOp.assign_local, pack2(receiver.raw_u32(), rhs.raw_u32()), ty(TermId.TY_UNIT));
+        b.push_expr(RawOp.assign_local, pack2(receiver.raw_u32(), rhs.raw_u32()), ty(TermId.ty_unit));
     b.finish(root).unwrap()
 }
 
@@ -814,15 +814,15 @@ fn invoke_projection(
 
 test projected_receivers_commit_nested_field_changes_before_the_next_call {
     let method = projected_method();
-    let t = ty(TermId.TY_U32);
-    let any = ty(TermId.TY_ANY);
-    let unit = ty(TermId.TY_UNIT);
+    let t = ty(TermId.ty_u32);
+    let any = ty(TermId.ty_any);
+    let unit = ty(TermId.ty_unit);
     var b = builder();
     let local =
         b
             .push_local(
                 LocalMeta {
-                    name: SymId.EMPTY,
+                    name: SymId.empty,
                     ty: any,
                     is_mutable: true,
                     is_comptime: true,
@@ -838,7 +838,7 @@ test projected_receivers_commit_nested_field_changes_before_the_next_call {
     let array = b.packet_expr(RawOp.array, .word(1u32), outer.as_slice(), any).unwrap();
     let init = b.push_expr(RawOp.let_op, pack2(local.raw_u32(), array.raw_u32()), unit);
     let owner = b.local_read(local).unwrap();
-    let index = b.push_expr(RawOp.lit_u64, 0u64, ty(TermId.TY_USIZE));
+    let index = b.push_expr(RawOp.lit_u64, 0u64, ty(TermId.ty_usize));
     let at = b.push_expr(RawOp.index, pack2(owner.raw_u32(), index.raw_u32()), any);
     let member = b.push_expr(RawOp.field, pack2(at.raw_u32(), 0u32), t);
     let fun = b.push_expr(RawOp.function, 5u64, any);
@@ -866,8 +866,8 @@ test both_tiers_compare_payloads_and_freeze_typed_nulls {
     var pool = SemanticPool<>.new();
     let budget = VmBudget.default_budget();
     let ops = [RawOp.lit_str, RawOp.lit_sym, RawOp.lit_f64];
-    let types = [TermId.TY_STR, TermId.TY_SYMBOL, TermId.TY_F64];
-    let optional = pool.alloc_term(luna_pool.RawTermTag.optional, TermId.TY_U32.raw_u32());
+    let types = [TermId.ty_str, TermId.ty_symbol, TermId.ty_f64];
+    let optional = pool.alloc_term(luna_pool.RawTermTag.optional, TermId.ty_u32.raw_u32());
     for j in 0usize..ops.len() {
         var b = builder();
         let t = ty(types[j].*);
@@ -875,16 +875,16 @@ test both_tiers_compare_payloads_and_freeze_typed_nulls {
         let y = b.push_expr(ops[j].*, 7u64, t);
         let z = b.push_expr(ops[j].*, 8u64, t);
         let equal = if j == 2usize { RawOp.bit_eq } else { RawOp.scalar_eq }
-        let same = b.binary(equal, x, y, ty(TermId.TY_BOOL)).unwrap();
-        let different = b.binary(equal, x, z, ty(TermId.TY_BOOL)).unwrap();
+        let same = b.binary(equal, x, y, ty(TermId.ty_bool)).unwrap();
+        let different = b.binary(equal, x, z, ty(TermId.ty_bool)).unwrap();
         let absent = b.push_expr(RawOp.optional_absent, 0u64, ty(optional));
         let items = [BodyOperand.expr(same), .expr(different), .expr(absent)];
-        let root = b.packet_expr(RawOp.tuple, .word(3u32), items.as_slice(), ty(TermId.TY_ANY)).unwrap();
+        let root = b.packet_expr(RawOp.tuple, .word(3u32), items.as_slice(), ty(TermId.ty_any)).unwrap();
         let body = b.finish(root).unwrap();
         for tier in 0usize..2usize {
             let result = eval(pool.ref, body.ref, tier == 1usize, budget).unwrap();
-            std.panic.assert_eq(pool.extra_word(result, 3usize).unwrap(), TermId.VAL_TRUE.raw_u32());
-            std.panic.assert_eq(pool.extra_word(result, 4usize).unwrap(), TermId.VAL_FALSE.raw_u32());
+            std.panic.assert_eq(pool.extra_word(result, 3usize).unwrap(), TermId.val_true.raw_u32());
+            std.panic.assert_eq(pool.extra_word(result, 4usize).unwrap(), TermId.val_false.raw_u32());
             let child = TermId.from_raw(pool.extra_word(result, 5usize).unwrap()).unwrap();
             std.panic.assert_eq(pool.tag_of(child), luna_pool.RawTermTag.val_opt_none);
             std.panic.assert_eq(pool.data_of(child), optional.raw_u32());
@@ -895,13 +895,13 @@ test both_tiers_compare_payloads_and_freeze_typed_nulls {
 test destructure_projects_only_selected_alternatives_and_runs_guard_once {
     for present in 0u32..3u32 {
         var b = builder();
-        let t = ty(TermId.TY_U32);
-        let unit = ty(TermId.TY_VOID);
+        let t = ty(TermId.ty_u32);
+        let unit = ty(TermId.ty_void);
         let local =
             b
                 .push_local(
                     LocalMeta {
-                        name: SymId.EMPTY,
+                        name: SymId.empty,
                         ty: t,
                         is_mutable: false,
                         is_comptime: true,
@@ -922,9 +922,9 @@ test destructure_projects_only_selected_alternatives_and_runs_guard_once {
                 b.variant_pattern(owner, 0u32, field.as_slice()).unwrap(),
             ];
         let pattern = b.or_pattern(choices.as_slice()).unwrap();
-        let guard = b.push_expr(RawOp.lit_bool, (present != 0u32).select(1u64, 0u64), ty(TermId.TY_BOOL));
+        let guard = b.push_expr(RawOp.lit_bool, (present != 0u32).select(1u64, 0u64), ty(TermId.ty_bool));
         let fallback = b.push_expr(RawOp.lit_u64, 7u64, t);
-        let failure = b.push_expr(RawOp.return_op, fallback.raw_u32().as(u64), ty(TermId.TY_NORETURN));
+        let failure = b.push_expr(RawOp.return_op, fallback.raw_u32().as(u64), ty(TermId.ty_noreturn));
         let words = [BodyOperand.expr(source), .expr(guard), .expr(failure)];
         let binding = b.packet_expr(RawOp.let_pattern, .pat(pattern), words.as_slice(), unit).unwrap();
         let read = b.local_read(local).unwrap();
@@ -953,7 +953,7 @@ test checked_intrinsics_keep_width_and_wrap_only_when_requested {
     var pool = SemanticPool<>.new();
     for j in 0usize..operations.len() {
         var b = builder();
-        let t = ty(TermId.TY_U8);
+        let t = ty(TermId.ty_u8);
         let a = b.push_expr(RawOp.lit_u64, 254u64, t);
         let rhs = b.push_expr(RawOp.lit_u64, 9u64, t);
         let unary = j == 0usize or j == 5usize;
@@ -983,17 +983,17 @@ test checked_intrinsics_keep_width_and_wrap_only_when_requested {
 
 test reflected_constructors_materialize_nested_list_parts_in_both_tiers {
     var pool = SemanticPool<>.new();
-    let domain = TermId.TY_OBJECT;
-    let pair = [domain.raw_u32(), u32.MAX, 2u32, TermId.VAL_INT_1.raw_u32(), TermId.VAL_INT_0.raw_u32()];
+    let domain = TermId.ty_object;
+    let pair = [domain.raw_u32(), u32.MAX, 2u32, TermId.val_int_1.raw_u32(), TermId.val_int_0.raw_u32()];
     let list = pool.intern_checked(luna_pool.RawTermTag.val_nominal, 0u32, pair.as_slice()).unwrap();
-    let parts = [domain.raw_u32(), 2u32, list.raw_u32(), TermId.VAL_INT_NEG1.raw_u32()];
+    let parts = [domain.raw_u32(), 2u32, list.raw_u32(), TermId.val_int_neg1.raw_u32()];
     let concat = pool.intern_checked(luna_pool.RawTermTag.val_list_concat, 0u32, parts.as_slice()).unwrap();
     let nested = [domain.raw_u32(), 2u32, concat.raw_u32(), list.raw_u32()];
     let root = pool.intern_checked(luna_pool.RawTermTag.val_list_concat, 0u32, nested.as_slice()).unwrap();
     for variant in 0usize..2usize {
         var b = builder();
         let fields = b.push_expr(RawOp.lit_term, root.raw_u32().as(u64), ty(domain));
-        let tag = b.push_expr(RawOp.lit_u64, 4u64, ty(TermId.TY_USIZE));
+        let tag = b.push_expr(RawOp.lit_u64, 4u64, ty(TermId.ty_usize));
         let node = if variant == 0usize {
             b.push_expr(RawOp.construct_struct, fields.raw_u32().as(u64), ty(domain))
         } else {
@@ -1005,8 +1005,8 @@ test reflected_constructors_materialize_nested_list_parts_in_both_tiers {
             std.panic.assert_eq(pool.tag_of(term), luna_pool.RawTermTag.val_nominal);
             std.panic.assert_eq(pool.extra_word(term, 1usize), (variant == 0usize).select(u32.MAX, 4u32));
             std.panic.assert_eq(pool.extra_word(term, 2usize), 5u32);
-            std.panic.assert_eq(pool.extra_word(term, 5usize), TermId.VAL_INT_NEG1.raw_u32());
-            std.panic.assert_eq(pool.extra_word(term, 7usize), TermId.VAL_INT_0.raw_u32());
+            std.panic.assert_eq(pool.extra_word(term, 5usize), TermId.val_int_neg1.raw_u32());
+            std.panic.assert_eq(pool.extra_word(term, 7usize), TermId.val_int_0.raw_u32());
             var small = VmBudget.default_budget();
             small.max_arena_bytes = 16usize;
             std
@@ -1023,7 +1023,7 @@ test resolved_build_entries_and_named_field_objects_keep_selected_values {
     var pool = SemanticPool<>.new();
     var b = builder();
     let key = SymId.new(12u32).unwrap();
-    let name = b.push_expr(RawOp.lit_sym, key.raw_u32().as(u64), ty(TermId.TY_SYMBOL));
+    let name = b.push_expr(RawOp.lit_sym, key.raw_u32().as(u64), ty(TermId.ty_symbol));
     let packet_words =
         [
             BodyOperand.word(1u32),
@@ -1032,30 +1032,30 @@ test resolved_build_entries_and_named_field_objects_keep_selected_values {
             .symbol(SymId.new(8u32).unwrap()),
             .word(11u32),
             .word(0u32),
-            .term(TermId.VAL_FALSE),
+            .term(TermId.val_false),
             .symbol(key),
             .word(12u32),
             .word(0u32),
-            .term(TermId.VAL_TRUE),
+            .term(TermId.val_true),
         ];
     let value =
         b
-            .packet_expr(RawOp.build_metadata, .expr(name), packet_words.as_slice(), ty(TermId.TY_BOOL))
+            .packet_expr(RawOp.build_metadata, .expr(name), packet_words.as_slice(), ty(TermId.ty_bool))
             .unwrap();
     let record = [BodyOperand.symbol(key), .expr(value)];
-    let obj = b.packet_expr(RawOp.object, .word(1u32), record.as_slice(), ty(TermId.TY_OBJECT)).unwrap();
-    let expected = b.push_expr(RawOp.type_value, TermId.TY_BOOL.raw_u32().as(u64), ty(TermId.TY_TYPE));
+    let obj = b.packet_expr(RawOp.object, .word(1u32), record.as_slice(), ty(TermId.ty_object)).unwrap();
+    let expected = b.push_expr(RawOp.type_value, TermId.ty_bool.raw_u32().as(u64), ty(TermId.ty_type));
     let inputs = [BodyOperand.expr(name), .expr(expected)];
     let entry =
         b
-            .packet_expr(RawOp.comptime_field_entry, .expr(obj), inputs.as_slice(), ty(TermId.TY_OBJECT))
+            .packet_expr(RawOp.comptime_field_entry, .expr(obj), inputs.as_slice(), ty(TermId.ty_object))
             .unwrap();
     let body = b.finish(entry).unwrap();
     for j in 0usize..2usize {
         let term = eval(pool.ref, body.ref, j == 0usize, VmBudget.default_budget()).unwrap();
         std.panic.assert_eq(pool.tag_of(term), luna_pool.RawTermTag.val_record);
         std.panic.assert_eq(pool.extra_word(term, 1usize), key.raw_u32());
-        std.panic.assert_eq(pool.extra_word(term, 2usize), TermId.VAL_TRUE.raw_u32());
+        std.panic.assert_eq(pool.extra_word(term, 2usize), TermId.val_true.raw_u32());
     }
 }
 
@@ -1063,7 +1063,7 @@ test signed_bit_view_preserves_width {
     var pool = SemanticPool<>.new();
     let bits = pool.alloc_term(luna_pool.RawTermTag.primitive_bitvec, 8u32);
     var b = builder();
-    let n = b.push_expr(RawOp.lit_i64, u64.MAX, ty(TermId.TY_I8));
+    let n = b.push_expr(RawOp.lit_i64, u64.MAX, ty(TermId.ty_i8));
     let view = b.push_expr(RawOp.take_view, n.raw_u32().as(u64), ty(bits));
     let body = b.finish(view).unwrap();
     for j in 0usize..2usize {
@@ -1077,14 +1077,14 @@ test association_preserves_decl_ids_and_ordinary_type_arguments {
     var pool = SemanticPool<>.new();
     let iface = DeclId.new(5u32).unwrap();
     let member = DeclId.new(8u32).unwrap();
-    let words = [iface.raw_u32(), member.raw_u32(), TermId.TY_U8.raw_u32(), 1u32, TermId.TY_U16.raw_u32()];
+    let words = [iface.raw_u32(), member.raw_u32(), TermId.ty_u8.raw_u32(), 1u32, TermId.ty_u16.raw_u32()];
     let id = pool.intern_checked(luna_pool.RawTermTag.associated_value, 0u32, words.as_slice()).unwrap();
     let request = engine.HostObserveReq.associated_value(id);
     var b = builder();
-    let fields = [BodyOperand.decl(iface), .word(1u32), .ty(ty(TermId.TY_U8)), .ty(ty(TermId.TY_U16))];
+    let fields = [BodyOperand.decl(iface), .word(1u32), .ty(ty(TermId.ty_u8)), .ty(ty(TermId.ty_u16))];
     let root =
         b
-            .packet_expr(RawOp.associated_value, .decl(member), fields.as_slice(), ty(TermId.TY_BOOL))
+            .packet_expr(RawOp.associated_value, .decl(member), fields.as_slice(), ty(TermId.ty_bool))
             .unwrap();
     let body = b.finish(root).unwrap();
     let bc = compile_body_to_bc(body.ref).unwrap();
@@ -1097,7 +1097,7 @@ test association_preserves_decl_ids_and_ordinary_type_arguments {
         },
         comptime_side_effect(_op) => error ComptimeErr.HostFailed,
     }
-    std.panic.assert_eq(value.unwrap(), TermId.VAL_TRUE);
+    std.panic.assert_eq(value.unwrap(), TermId.val_true);
     let second = eval_bytecode(pool.ref, bc.ref, empty, budget.ref)# {
         comptime_host_observe(req, k) => {
             std.panic.assert_eq(req, request);
@@ -1105,17 +1105,17 @@ test association_preserves_decl_ids_and_ordinary_type_arguments {
         },
         comptime_side_effect(_op) => error ComptimeErr.HostFailed,
     }
-    std.panic.assert_eq(second.unwrap(), TermId.VAL_FALSE);
+    std.panic.assert_eq(second.unwrap(), TermId.val_false);
 }
 
 test bit_views_reinterpret_float_negative_zero_and_preserve_twos_complement {
     var pool = SemanticPool<>.new();
     let bits = pool.alloc_term(luna_pool.RawTermTag.primitive_bitvec, 32u32);
     var b = builder();
-    let value = b.push_expr(RawOp.lit_f32, 0x80000000u64, ty(TermId.TY_F32));
+    let value = b.push_expr(RawOp.lit_f32, 0x80000000u64, ty(TermId.ty_f32));
     let view = b.push_expr(RawOp.take_view, value.raw_u32().as(u64), ty(bits));
     let converted =
-        b.push_expr(RawOp.unary_conv, luna_body_ir.pack_sub(0u8, view.raw_u32()), ty(TermId.TY_I32));
+        b.push_expr(RawOp.unary_conv, luna_body_ir.pack_sub(0u8, view.raw_u32()), ty(TermId.ty_i32));
     let body = b.finish(converted).unwrap();
     for j in 0usize..2usize {
         let term = eval(pool.ref, body.ref, j != 0usize, VmBudget.default_budget()).unwrap();

@@ -211,6 +211,6 @@ impl:types Program {
         if self.pool.*.integer_shape(t) is shape? do {
             return shape.signed;
         }
-        t == TermId.TY_ISIZE
+        t == TermId.ty_isize
     }
 }

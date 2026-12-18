@@ -27,13 +27,13 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
         let before = self.staging.*;
         let mark = self.unit.*.body.checkpoint();
         self.staging.* = true;
-        let checked = self.check(id, ty(TermId.TY_BOOL));
+        let checked = self.check(id, ty(TermId.ty_bool));
         self.staging.* = before;
         let answer = self.fold_term(checked!);
         self.unit.*.body.rollback(mark);
         let value = answer!;
-        return true while value == TermId.VAL_TRUE;
-        return false while value == TermId.VAL_FALSE;
+        return true while value == TermId.val_true;
+        return false while value == TermId.val_false;
         error ElabErr.TypeMismatch
     }
 
@@ -47,7 +47,7 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
     -- checks occur exactly as they do for an explicit match expression.
     fn tag_text(*self, n: HirNode) -> !ElabErr ExprId {
         let id = self.child(n, 0usize)!;
-        let text = ty(TermId.TY_STR);
+        let text = ty(TermId.ty_str);
         if self.kind(id) == .symbol {
             let name = self.node(id).name.ok_or(ElabErr.InvalidExpression)!;
 
@@ -55,9 +55,9 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
         }
         let source = self.check(id, null)!;
         let t = self.value_type(source);
-        return source while t.core == TermId.TY_NORETURN;
+        return source while t.core == TermId.ty_noreturn;
 
-        if t.core == TermId.TY_SYMBOL {
+        if t.core == TermId.ty_symbol {
             if self.phase() == .runtime_phase {
                 return self.emit(n, RawOp.unary_conv, luna_body_ir.pack_sub(0u8, source.raw_u32()), text);
             }
@@ -128,7 +128,7 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
     fn attribute_view(*self, n: HirNode) -> !ElabErr ExprId {
         return error ElabErr.InvalidExpression while self.phase() != .comptime_phase;
         let id = self.child(n, 0usize)!;
-        let object = ty(TermId.TY_OBJECT);
+        let object = ty(TermId.ty_object);
 
         if self.direct_target(id) is d? do {
             let file = self.input.*.for_decl(d).ok_or(ElabErr.UnknownName)!;
@@ -142,15 +142,15 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
         }
 
         let value = self.observe_type(id, null)!;
-        let subject = if value.core == TermId.TY_TYPE {
-            self.check(id, ty(TermId.TY_TYPE))!
+        let subject = if value.core == TermId.ty_type {
+            self.check(id, ty(TermId.ty_type))!
         } else {
             self
                 .emit(
                     n,
                     RawOp.type_value,
                     pack2(value.core.raw_u32(), value.env.raw_u32()),
-                    ty(TermId.TY_TYPE),
+                    ty(TermId.ty_type),
                 )
         }
         self.emit(n, RawOp.reflect_unary, pack2(RawOp.TYPE_ATTRIBUTES, subject.raw_u32()), object)
@@ -180,7 +180,7 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
         }
         return error ElabErr.InvalidExpression while view.kind != .type_of;
         let t = self.observe_type(self.child(n, 0usize)!, null)!;
-        self.emit(n, RawOp.type_value, pack2(t.core.raw_u32(), t.env.raw_u32()), ty(TermId.TY_TYPE))
+        self.emit(n, RawOp.type_value, pack2(t.core.raw_u32(), t.env.raw_u32()), ty(TermId.ty_type))
     }
 
     -- Ordinary normalization checks every branch. Its typed rows are
@@ -290,7 +290,7 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
 
             _ => return error ElabErr.InvalidControlFlow,
         }
-        self.emit(n, RawOp.unit, 0u64, ty(TermId.TY_VOID))
+        self.emit(n, RawOp.unit, 0u64, ty(TermId.ty_void))
     }
 }
 

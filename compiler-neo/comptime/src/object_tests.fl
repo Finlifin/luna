@@ -8,10 +8,10 @@ use std.prelude.*;
 
 fn pair(b: *BodyIrBuilder<>) -> ExprId {
     let key = SymId.new(7u32).unwrap();
-    let left = b.push_expr(RawOp.lit_u64, 5u64, ty(TermId.TY_U32));
-    let right = b.push_expr(RawOp.lit_u64, 9u64, ty(TermId.TY_U64));
+    let left = b.push_expr(RawOp.lit_u64, 5u64, ty(TermId.ty_u32));
+    let right = b.push_expr(RawOp.lit_u64, 9u64, ty(TermId.ty_u64));
     let fields = [BodyOperand.symbol(key), .expr(left), .symbol(key), .expr(right)];
-    b.packet_expr(RawOp.object, .word(2u32), fields.as_slice(), ty(TermId.TY_OBJECT)).unwrap()
+    b.packet_expr(RawOp.object, .word(2u32), fields.as_slice(), ty(TermId.ty_object)).unwrap()
 }
 
 test object_duplicate_lookup_observes_the_last_domain_after_freeze {
@@ -20,16 +20,16 @@ test object_duplicate_lookup_observes_the_last_domain_after_freeze {
     let src = pair(original.ref);
     let body = original.finish(src).unwrap();
     let frozen = eval(pool.ref, body.ref, false, VmBudget.default_budget()).unwrap();
-    std.panic.assert_eq(pool.extra_word(frozen, 5usize), TermId.TY_U32.raw_u32());
-    std.panic.assert_eq(pool.extra_word(frozen, 6usize), TermId.TY_U64.raw_u32());
+    std.panic.assert_eq(pool.extra_word(frozen, 5usize), TermId.ty_u32.raw_u32());
+    std.panic.assert_eq(pool.extra_word(frozen, 6usize), TermId.ty_u64.raw_u32());
     for j in 0usize..5usize {
         var b = builder();
-        let o = b.push_expr(RawOp.lit_term, frozen.raw_u32().as(u64), ty(TermId.TY_OBJECT));
-        let domain = if j == 0usize or j >= 3usize { TermId.TY_U32 } else { TermId.TY_U64 }
-        let t = b.push_expr(RawOp.type_value, domain.raw_u32().as(u64), ty(TermId.TY_TYPE));
-        let key = b.push_expr(RawOp.lit_sym, if j == 2usize { 8u64 } else { 7u64 }, ty(TermId.TY_SYMBOL));
+        let o = b.push_expr(RawOp.lit_term, frozen.raw_u32().as(u64), ty(TermId.ty_object));
+        let domain = if j == 0usize or j >= 3usize { TermId.ty_u32 } else { TermId.ty_u64 }
+        let t = b.push_expr(RawOp.type_value, domain.raw_u32().as(u64), ty(TermId.ty_type));
+        let key = b.push_expr(RawOp.lit_sym, if j == 2usize { 8u64 } else { 7u64 }, ty(TermId.ty_symbol));
         let index =
-            b.push_expr(RawOp.lit_u64, if j == 4usize { 2u64 } else { 0u64 }, ty(TermId.TY_INTEGER));
+            b.push_expr(RawOp.lit_u64, if j == 4usize { 2u64 } else { 0u64 }, ty(TermId.ty_integer));
         let option = pool.alloc_term(RawTermTag.optional, domain.raw_u32());
         let root = if j < 3usize {
             call(b.ref, .object_get, [t, o, key].as_slice(), option)
@@ -58,25 +58,25 @@ test object_duplicate_lookup_observes_the_last_domain_after_freeze {
 
 test object_editing_preserves_names_types_and_prior_snapshots {
     var pool = SemanticPool<>.new();
-    let opt = pool.alloc_term(RawTermTag.optional, TermId.TY_SYMBOL.raw_u32());
-    let obj = TermId.TY_OBJECT;
+    let opt = pool.alloc_term(RawTermTag.optional, TermId.ty_symbol.raw_u32());
+    let obj = TermId.ty_object;
     for step in 0usize..7usize {
         var b = builder();
         let original = pair(b.ref);
-        let first = b.push_expr(RawOp.lit_u64, 0u64, ty(TermId.TY_INTEGER));
-        let next = b.push_expr(RawOp.lit_u64, 1u64, ty(TermId.TY_INTEGER));
-        let end = b.push_expr(RawOp.lit_u64, 3u64, ty(TermId.TY_INTEGER));
+        let first = b.push_expr(RawOp.lit_u64, 0u64, ty(TermId.ty_integer));
+        let next = b.push_expr(RawOp.lit_u64, 1u64, ty(TermId.ty_integer));
+        let end = b.push_expr(RawOp.lit_u64, 3u64, ty(TermId.ty_integer));
         let key = b.push_expr(RawOp.optional_absent, 0u64, ty(opt));
-        let t = b.push_expr(RawOp.type_value, TermId.TY_BOOL.raw_u32().as(u64), ty(TermId.TY_TYPE));
-        let v = b.push_expr(RawOp.lit_bool, 1u64, ty(TermId.TY_BOOL));
+        let t = b.push_expr(RawOp.type_value, TermId.ty_bool.raw_u32().as(u64), ty(TermId.ty_type));
+        let v = b.push_expr(RawOp.lit_bool, 1u64, ty(TermId.ty_bool));
         let append = call(b.ref, .object_append, [t, original, key, v].as_slice(), obj);
         let replace = call(b.ref, .object_replace, [t, append, next, v].as_slice(), obj);
         let slice = call(b.ref, .object_slice, [replace, next, end].as_slice(), obj);
         let remove = call(b.ref, .object_remove, [slice, first].as_slice(), obj);
         let concat = call(b.ref, .object_concat, [remove, original].as_slice(), obj);
         let root = step match {
-            0usize => call(b.ref, .object_length, [concat].as_slice(), TermId.TY_INTEGER),
-            1usize => call(b.ref, .object_entry_type, [slice, first].as_slice(), TermId.TY_TYPE),
+            0usize => call(b.ref, .object_length, [concat].as_slice(), TermId.ty_integer),
+            1usize => call(b.ref, .object_entry_type, [slice, first].as_slice(), TermId.ty_type),
             2usize => call(b.ref, .object_key, [slice, first].as_slice(), opt),
             3usize => call(b.ref, .object_key, [concat, first].as_slice(), opt),
             4usize => call(b.ref, .object_slice, [concat, end, end].as_slice(), obj),
@@ -93,7 +93,7 @@ test object_editing_preserves_names_types_and_prior_snapshots {
             let result = outcome.unwrap();
             step match {
                 0usize => std.panic.assert_eq(pool.data_of(result), 3u32),
-                1usize => std.panic.assert_eq(result, TermId.TY_BOOL),
+                1usize => std.panic.assert_eq(result, TermId.ty_bool),
                 2usize => {
                     let item = TermId.from_raw(pool.extra_word(result, 1usize).unwrap()).unwrap();
                     std.panic.assert_eq(pool.data_of(item), 7u32);
@@ -102,11 +102,11 @@ test object_editing_preserves_names_types_and_prior_snapshots {
                 4usize => std.panic.assert_eq(pool.extra_word(result, 0usize), 0u32),
                 _ => {
                     std.panic.assert_eq(pool.extra_word(result, 1usize), u32.MAX);
-                    std.panic.assert_eq(pool.extra_word(result, 2usize), TermId.VAL_TRUE.raw_u32());
+                    std.panic.assert_eq(pool.extra_word(result, 2usize), TermId.val_true.raw_u32());
                     std.panic.assert_eq(pool.extra_word(result, 5usize), 7u32);
-                    std.panic.assert_eq(pool.extra_word(result, 7usize), TermId.TY_BOOL.raw_u32());
-                    std.panic.assert_eq(pool.extra_word(result, 8usize), TermId.TY_U32.raw_u32());
-                    std.panic.assert_eq(pool.extra_word(result, 9usize), TermId.TY_U64.raw_u32());
+                    std.panic.assert_eq(pool.extra_word(result, 7usize), TermId.ty_bool.raw_u32());
+                    std.panic.assert_eq(pool.extra_word(result, 8usize), TermId.ty_u32.raw_u32());
+                    std.panic.assert_eq(pool.extra_word(result, 9usize), TermId.ty_u64.raw_u32());
                 },
             }
         }

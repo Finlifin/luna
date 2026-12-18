@@ -72,7 +72,7 @@ impl:source_debug FnCtx {
         let signed = if m.pool.*.integer_shape(ty) is shape? do {
             shape.signed
         } else {
-            ty == TermId.TY_ISIZE
+            ty == TermId.ty_isize
         }
 
         session

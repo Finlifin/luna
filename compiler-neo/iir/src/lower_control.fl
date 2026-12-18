@@ -235,7 +235,7 @@ impl:control Lower {
     fn cleanup(*self, frame: Frame, raw: IirInstId) -> !IirVerifyErr IirInstId {
         var next = self.cleanup_heads.get(frame.source.index()).unwrap();
         return raw while next.is_none();
-        let mut_ty = TypeId.from_term(self.fc.*.pool, TermId.TY_UNIT).unwrap();
+        let mut_ty = TypeId.from_term(self.fc.*.pool, TermId.ty_unit).unwrap();
         var scope = Packet.new();
         scope.push(raw);
 
@@ -290,7 +290,7 @@ impl:control Lower {
             }
 
             let data = self.out.*.encode(d.inputs.as_slice(), d.aux.as_slice());
-            let action = self.out.*.append(op, data, mut_ty, RuntimeEnvId.EMPTY, frame.span);
+            let action = self.out.*.append(op, data, mut_ty, RuntimeEnvId.empty, frame.span);
             if self.out.*.instance_drops.len() > before {
                 self.out.*.instance_drops[before].instruction.* = action;
             }
@@ -312,15 +312,15 @@ impl:control Lower {
 test error_switch_uses_the_row_abi_not_term_indices {
     var fc = luna_fcu.Fcu<>.new(luna_base.TargetSpec.host_x86_64_linux());
     let owner = fc.decls.add();
-    let labels = [TermId.TY_U32];
-    let input = TypeRef.pure_core(fc.pool.error_result(TermId.TY_I32, labels.as_slice()));
-    let t = TypeRef.pure_core(TermId.TY_I32);
+    let labels = [TermId.ty_u32];
+    let input = TypeRef.pure_core(fc.pool.error_result(TermId.ty_i32, labels.as_slice()));
+    let t = TypeRef.pure_core(TermId.ty_i32);
     var b = luna_body_ir.BodyIrBuilder<>.new(owner);
     let local =
         b
             .push_local(
                 luna_body_ir.LocalMeta {
-                    name: luna_base.SymId.EMPTY,
+                    name: luna_base.SymId.empty,
                     ty: input,
                     is_mutable: false,
                     is_env_param: false,

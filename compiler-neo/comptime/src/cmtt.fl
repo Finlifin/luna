@@ -190,7 +190,7 @@ impl:code Vm {
                 ports.push(CodePort { name: name, local: local, ty: TypeRef { core: core, env: env } });
             } else {
                 let term = TermId.from_raw(last).ok_or(ComptimeErr.InvalidQuote)!;
-                return error ComptimeErr.InvalidQuote while name != SymId.EMPTY or not pool.contains(term);
+                return error ComptimeErr.InvalidQuote while name != SymId.empty or not pool.contains(term);
                 snapshots.push(Snapshot { local: local, ty: core, value: term });
             }
         }
@@ -253,8 +253,8 @@ impl:code Vm {
             return error ComptimeErr.InvalidQuote while slot >= tail[1usize].*;
 
             if j >= exposed {
-                return error ComptimeErr.InvalidQuote while name != SymId.EMPTY.raw_u32()
-                    or tail[at + 3usize].* != RuntimeEnvId.EMPTY.raw_u32();
+                return error ComptimeErr.InvalidQuote while name != SymId.empty.raw_u32()
+                    or tail[at + 3usize].* != RuntimeEnvId.empty.raw_u32();
             } else if quoted {
                 return error ComptimeErr.InvalidQuote while pool.extra_word(ty, 2usize + j * 2usize) != name
                     or pool.extra_word(ty, 3usize + j * 2usize) != tail[at + 2usize].*;
@@ -335,7 +335,7 @@ pub fn eval_code(
 test syntax_witness_validates_ports_without_evaluating_the_quoted_body {
     var pool = SemanticPool<>.new();
     let name = SymId.new(19u32).unwrap();
-    let ty = TypeRef.pure_core(TermId.TY_U32);
+    let ty = TypeRef.pure_core(TermId.ty_u32);
     let budget = VmBudget.default_budget();
     let layout = [ty.core.raw_u32(), 1u32, name.raw_u32(), ty.core.raw_u32()];
     for mode in 0usize..3usize {
@@ -384,7 +384,7 @@ test syntax_witness_validates_ports_without_evaluating_the_quoted_body {
         let plan = value.bind(ir.ref, ports.as_slice(), 3u32).unwrap();
         std.panic.assert_eq(plan.translate(port).unwrap(), actual);
         std.panic.assert_eq(plan.translate(internal).unwrap().raw_u32(), 4u32);
-        let bad = [CodePort { name: name, local: actual, ty: TypeRef.pure_core(TermId.TY_BOOL) }];
+        let bad = [CodePort { name: name, local: actual, ty: TypeRef.pure_core(TermId.ty_bool) }];
         std.panic.assert(value.bind(ir.ref, bad.as_slice(), 3u32) matches error ComptimeErr.InvalidQuote);
         std
             .panic
@@ -406,13 +406,13 @@ fn read_code(pool: *SemanticPool<>, ir: *BodyIr<>, budget: VmBudget) -> !Comptim
 
 test generator_snapshots_freeze_when_quoting_and_never_become_ports {
     var pool = SemanticPool<>.new();
-    let ty = TypeRef.pure_core(TermId.TY_BOOL);
+    let ty = TypeRef.pure_core(TermId.ty_bool);
     let words = [ty.core.raw_u32(), 0u32];
     let code = TypeRef.pure_core(pool.intern(RawTermTag.contextual_code, 0u32, words.as_slice()));
     for tier in 0usize..2usize {
         var b = execution_tests.builder();
         let local = luna_body_ir.LocalMeta {
-            name: SymId.EMPTY,
+            name: SymId.empty,
             ty: ty,
             is_mutable: true,
             is_comptime: true,
@@ -421,7 +421,7 @@ test generator_snapshots_freeze_when_quoting_and_never_become_ports {
         }
         let slot = b.push_local(local).unwrap();
         let mut_code = luna_body_ir.LocalMeta {
-            name: SymId.EMPTY,
+            name: SymId.empty,
             ty: code,
             is_mutable: false,
             is_comptime: true,
@@ -431,11 +431,11 @@ test generator_snapshots_freeze_when_quoting_and_never_become_ports {
         let saved = b.push_local(mut_code).unwrap();
         let lit = b.push_expr(luna_body_ir.RawOp.lit_bool, 1u64, ty);
         let zero = b.push_expr(luna_body_ir.RawOp.lit_bool, 0u64, ty);
-        let void = TypeRef.pure_core(TermId.TY_VOID);
+        let void = TypeRef.pure_core(TermId.ty_void);
         let init =
             b.push_expr(luna_body_ir.RawOp.let_op, luna_body_ir.pack2(slot.raw_u32(), lit.raw_u32()), void);
         let read = b.local_read(slot).unwrap();
-        let bindings = [luna_body_ir.BodyOperand.word(1u32), .symbol(SymId.EMPTY), .local(slot)];
+        let bindings = [luna_body_ir.BodyOperand.word(1u32), .symbol(SymId.empty), .local(slot)];
         let expr =
             b.packet_expr(luna_body_ir.RawOp.quote_expr, .expr(read), bindings.as_slice(), code).unwrap();
         let save =
@@ -463,7 +463,7 @@ test generator_snapshots_freeze_when_quoting_and_never_become_ports {
         let ir = b.finish(root).unwrap();
         let witness = read_code(pool.ref, ir.ref, VmBudget.default_budget()).unwrap();
         std.panic.assert(witness.ports.is_empty());
-        std.panic.assert_eq(witness.snapshot(slot, ty).unwrap().unwrap(), TermId.VAL_TRUE);
+        std.panic.assert_eq(witness.snapshot(slot, ty).unwrap().unwrap(), TermId.val_true);
         std.panic.assert(witness.snapshot(slot, code) matches error ComptimeErr.InvalidQuote);
     }
 }

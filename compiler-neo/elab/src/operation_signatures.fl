@@ -25,19 +25,19 @@ fn callable(fc: *Fcu<>, result: TermId, params: Slice<TermId>, .pure_value: bool
 }
 
 fn integer(fc: *Fcu<>, t: TermId) -> bool {
-    t == TermId.TY_USIZE or t == TermId.TY_ISIZE or fc.pool.integer_shape(t).is_some()
+    t == TermId.ty_usize or t == TermId.ty_isize or fc.pool.integer_shape(t).is_some()
 }
 
 fn schema(fc: *Fcu<>, name: str) -> !ElabErr TermId {
-    let view = TermId.TY_MEMORY_VIEW;
-    let mem_effect = TermId.TY_MEMORY_EFFECT;
-    let text = TermId.TY_STR;
-    let offset = TermId.TY_U64;
+    let view = TermId.ty_memory_view;
+    let mem_effect = TermId.ty_memory_effect;
+    let text = TermId.ty_str;
+    let offset = TermId.ty_u64;
     let empty = Slice<TermId>.empty();
     name match {
         "str_byte_length" => callable(fc, offset, [text].as_slice(), .pure_value = true),
         "str_byte" => {
-            let byte = fc.pool.alloc_term(RawTermTag.optional, TermId.TY_U8.raw_u32());
+            let byte = fc.pool.alloc_term(RawTermTag.optional, TermId.ty_u8.raw_u32());
             callable(fc, byte, [text, offset].as_slice(), .pure_value = true)
         },
 
@@ -50,7 +50,7 @@ fn schema(fc: *Fcu<>, name: str) -> !ElabErr TermId {
         or "mem_move"
         or "mem_kill" => callable(fc, mem_effect, [view].as_slice()),
         "mem_connect" => callable(fc, mem_effect, [view, view].as_slice()),
-        "mem_separated" => callable(fc, TermId.TY_BOOL, [view, view].as_slice()),
+        "mem_separated" => callable(fc, TermId.ty_bool, [view, view].as_slice()),
         "mem_system" or "mem_empty_effect" => callable(fc, mem_effect, empty),
         "mem_empty_view" => callable(fc, view, empty),
         "mem_union_view" => callable(fc, view, [view].as_slice()),
@@ -60,11 +60,11 @@ fn schema(fc: *Fcu<>, name: str) -> !ElabErr TermId {
             -- The target type of an address conversion comes from context.
             let first = fc.pool.try_bound(0u32, 0u32, 0u32).unwrap();
             let second = fc.pool.try_bound(0u32, 1u32, 0u32).unwrap();
-            return callable(fc, TermId.TY_BOOL, [first].as_slice()) while name == "mem_reach_static";
+            return callable(fc, TermId.ty_bool, [first].as_slice()) while name == "mem_reach_static";
 
             return callable(
                 fc,
-                TermId.TY_BOOL,
+                TermId.ty_bool,
                 [first, second].as_slice(),
             ) while name == "mem_reach_subset";
 

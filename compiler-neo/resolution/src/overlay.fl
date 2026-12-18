@@ -362,7 +362,7 @@ fn add_range(
                 Candidate {
                     entry: entry,
                     kind: kind,
-                    env: RuntimeEnvId.EMPTY,
+                    env: RuntimeEnvId.empty,
                     layer: named.select(1u8, 3u8),
                 },
             );

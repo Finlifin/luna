@@ -5,55 +5,117 @@
     - `MetaId` 仅存在于 `InferenceArena` 内部；支持 0-分配 `checkpoint()` 与 O(writes) `rollback()`。
     - `freeze_to_type_ref` 抽象运行时洞后驻留。必需的 `MetaId` 未决时报 `FreezeErr`。
 -}
+use builtin.fmt.{ByteWriter, Debug}
 use luna_base.{ExtraSlice, ItemRelSpan}
+use std.hash.{Hash, Hasher}
 use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
 use std.prelude.*;
 use term_ids.{RuntimeEnvId, Sort, TermId, TypeRef}
 
-pub struct MetaId {
-    raw: u32,
+^attrs.layout.base_type(u32)
+^attrs.layout.width(32)
+^attrs.layout.discrete_tag
+pub enum MetaId {
+    at: 0b0 (index: BitVec<31>),
 }
 
-pub struct InferTermId {
-    raw: u32,
+impl Clone for MetaId {
+    fn clone(*self) -> Self = self.*;
 }
 
-derive Clone, Copy, Eq, Ord, Hash, Debug for MetaId;
+impl Copy for MetaId {}
 
-derive Clone, Copy, Eq, Ord, Hash, Debug for InferTermId;
-
-unsafe impl OptionCase for MetaId {
-    pure fn option_case_is_some(*self) -> bool = self.raw.* != u32.MAX;
-
-    unsafe fn option_case_null() -> Self = MetaId { raw: u32.MAX }
+impl Eq for MetaId {
+    fn eq(*self, other: *Self) -> bool = self.*.raw_u32() == other.*.raw_u32();
 }
 
-unsafe impl OptionCase for InferTermId {
-    pure fn option_case_is_some(*self) -> bool = self.raw.* != u32.MAX;
+impl Ord for MetaId {
+    fn cmp(*self, other: *Self) -> Order {
+        let a = self.*.raw_u32();
+        let b = other.*.raw_u32();
+        a.cmp(b.ref)
+    }
+}
 
-    unsafe fn option_case_null() -> Self = InferTermId { raw: u32.MAX }
+impl Hash for MetaId {
+    fn hash(*self, state: *H) where H :- Hasher {
+        state.write_u32(self.*.raw_u32());
+    }
+}
+
+impl Debug for MetaId {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
+        output.write_str("MetaId(")!;
+        let bits = self.*.raw_u32();
+        bits.as(Debug).write_debug(output)!;
+        output.write_str(")")
+    }
 }
 
 impl MetaId {
-    pub pure fn new(raw: u32) -> ?Self {
-        return null while raw == u32.MAX;
-        Self { raw: raw }
+    pub pure fn new(raw: u32) -> ?Self = Self.try_from(raw);
+
+    pub pure fn from_index(i: usize) -> ?Self {
+        return null while i > u32.MAX.as(usize);
+        Self.try_from(i.as(u32))
     }
 
-    pub pure fn raw_u32(self) -> u32 = self.raw;
+    pub pure fn raw_u32(self) -> u32 = self'bitvec.as(u32);
 
-    pub pure fn index(self) -> usize = self.raw.as(usize);
+    pub pure fn index(self) -> usize = self'bitvec.as(usize);
+}
+
+^attrs.layout.base_type(u32)
+^attrs.layout.width(32)
+^attrs.layout.discrete_tag
+pub enum InferTermId {
+    at: 0b0 (index: BitVec<31>),
+}
+
+impl Clone for InferTermId {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for InferTermId {}
+
+impl Eq for InferTermId {
+    fn eq(*self, other: *Self) -> bool = self.*.raw_u32() == other.*.raw_u32();
+}
+
+impl Ord for InferTermId {
+    fn cmp(*self, other: *Self) -> Order {
+        let a = self.*.raw_u32();
+        let b = other.*.raw_u32();
+        a.cmp(b.ref)
+    }
+}
+
+impl Hash for InferTermId {
+    fn hash(*self, state: *H) where H :- Hasher {
+        state.write_u32(self.*.raw_u32());
+    }
+}
+
+impl Debug for InferTermId {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
+        output.write_str("InferTermId(")!;
+        let bits = self.*.raw_u32();
+        bits.as(Debug).write_debug(output)!;
+        output.write_str(")")
+    }
 }
 
 impl InferTermId {
-    pub pure fn new(raw: u32) -> ?Self {
-        return null while raw == u32.MAX;
-        Self { raw: raw }
+    pub pure fn new(raw: u32) -> ?Self = Self.try_from(raw);
+
+    pub pure fn from_index(i: usize) -> ?Self {
+        return null while i > u32.MAX.as(usize);
+        Self.try_from(i.as(u32))
     }
 
-    pub pure fn raw_u32(self) -> u32 = self.raw;
+    pub pure fn raw_u32(self) -> u32 = self'bitvec.as(u32);
 
-    pub pure fn index(self) -> usize = self.raw.as(usize);
+    pub pure fn index(self) -> usize = self'bitvec.as(usize);
 }
 
 pub enum InferTerm {
@@ -191,7 +253,7 @@ where
                 and system(),
     {
         let idx = self.metas.len();
-        let id? = MetaId.new(idx.as(u32)) else { return error AllocErr.OutOfMemory; }
+        let id? = MetaId.from_index(idx) else { return error AllocErr.OutOfMemory; }
         self.metas.try_push(MetaSlot { sort: sort, origin: origin, solution: null, generation: 0u32 })!;
         id
     }
@@ -218,7 +280,7 @@ where
                 and system(),
     {
         let idx = self.terms.len();
-        let id? = InferTermId.new(idx.as(u32)) else { return error AllocErr.OutOfMemory; }
+        let id? = InferTermId.from_index(idx) else { return error AllocErr.OutOfMemory; }
         self.terms.try_push(term)!;
         id
     }

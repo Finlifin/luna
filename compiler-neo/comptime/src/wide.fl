@@ -115,7 +115,7 @@ impl:wide Vm {
                 kind = if shape.signed { ArenaObjKind.BOXED_I128 } else { ArenaObjKind.BOXED_U128 }
             }
         } else {
-            return error ComptimeErr.IntegerOverflow while len > 64usize and ty != TermId.TY_INTEGER;
+            return error ComptimeErr.IntegerOverflow while len > 64usize and ty != TermId.ty_integer;
         }
 
         if len <= 64usize {

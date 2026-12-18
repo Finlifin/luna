@@ -247,7 +247,7 @@ impl MonoQueue<fc> where quote fc: *Fcu {
     }
 
     fn shape_id(*self, env: RuntimeEnvId) -> !MonoErr RuntimeEnvShapeId {
-        return RuntimeEnvShapeId.EMPTY while env.is_empty();
+        return RuntimeEnvShapeId.empty while env.is_empty();
         if self.shapes.get(env) is existing? do {
             return existing;
         }
@@ -386,7 +386,7 @@ impl MonoQueue<fc> where quote fc: *Fcu {
     {
         let guard = fc.decls.body(decl).ok_or(MonoErr.MissingBody)!;
         let empty = Vec<TypeRef>.new();
-        self.enqueue(guard.view(), arguments.unwrap_or(empty.as_slice()), RuntimeEnvId.EMPTY)
+        self.enqueue(guard.view(), arguments.unwrap_or(empty.as_slice()), RuntimeEnvId.empty)
     }
 }
 
@@ -396,21 +396,21 @@ test logical_pointer_instances_share_abi_but_work_is_bounded {
     var q = MonoQueue<f.ref>.new(.limit = 2usize);
     var b = BodyIr<>.new(id);
     let unit =
-        b.push_expr(RawOp.unit, 0u64, TypeRef.pure_core(TermId.TY_UNIT), luna_base.ItemRelSpan.SYNTHETIC);
+        b.push_expr(RawOp.unit, 0u64, TypeRef.pure_core(TermId.ty_unit), luna_base.ItemRelSpan.SYNTHETIC);
     b.root = unit;
-    let a = [TypeRef.pure_core(f.ref.pool.alloc_term(RawTermTag.pointer, TermId.TY_U8.raw_u32()))];
-    let c = [TypeRef.pure_core(f.ref.pool.alloc_term(RawTermTag.pointer, TermId.TY_U64.raw_u32()))];
-    let x = q.enqueue(b.ref, a.as_slice(), RuntimeEnvId.EMPTY).unwrap();
-    let y = q.enqueue(b.ref, c.as_slice(), RuntimeEnvId.EMPTY).unwrap();
+    let a = [TypeRef.pure_core(f.ref.pool.alloc_term(RawTermTag.pointer, TermId.ty_u8.raw_u32()))];
+    let c = [TypeRef.pure_core(f.ref.pool.alloc_term(RawTermTag.pointer, TermId.ty_u64.raw_u32()))];
+    let x = q.enqueue(b.ref, a.as_slice(), RuntimeEnvId.empty).unwrap();
+    let y = q.enqueue(b.ref, c.as_slice(), RuntimeEnvId.empty).unwrap();
     std.panic.assert(x.key != y.key);
     std.panic.assert_eq(x.physical, y.physical);
-    std.panic.assert_eq(q.enqueue(b.ref, a.as_slice(), RuntimeEnvId.EMPTY).unwrap(), x);
+    std.panic.assert_eq(q.enqueue(b.ref, a.as_slice(), RuntimeEnvId.empty).unwrap(), x);
     std.panic.assert_eq(q.len(), 2usize);
-    let other = [TypeRef.pure_core(TermId.TY_U64)];
+    let other = [TypeRef.pure_core(TermId.ty_u64)];
     std
         .panic
         .assert(
-            q.enqueue(b.ref, other.as_slice(), RuntimeEnvId.EMPTY)
+            q.enqueue(b.ref, other.as_slice(), RuntimeEnvId.empty)
                 matches error MonoErr.InstanceBudgetExceeded,
         );
     std.panic.assert_eq(q.next(), x);
@@ -422,13 +422,13 @@ test canonical_slots_preserve_aliases_and_do_not_charge_singletons {
     var fc = Fcu<>.new(luna_base.TargetSpec.host_x86_64_linux());
     let d = fc.ref.decls.add();
     var builder = luna_body_ir.BodyIrBuilder<>.new(d);
-    let carrier = fc.ref.pool.alloc_term(RawTermTag.pointer, TermId.TY_U8.raw_u32());
+    let carrier = fc.ref.pool.alloc_term(RawTermTag.pointer, TermId.ty_u8.raw_u32());
     for i in 0u16..2u16 {
         let local =
             builder
                 .push_local(
                     luna_body_ir.LocalMeta {
-                        name: luna_base.SymId.EMPTY,
+                        name: luna_base.SymId.empty,
                         ty: TypeRef.pure_core(carrier),
                         is_comptime: false,
                         is_env_param: true,
@@ -443,7 +443,7 @@ test canonical_slots_preserve_aliases_and_do_not_charge_singletons {
             )
             .unwrap();
     }
-    let root = builder.push_expr(RawOp.unit, 0u64, TypeRef.pure_core(TermId.TY_UNIT));
+    let root = builder.push_expr(RawOp.unit, 0u64, TypeRef.pure_core(TermId.ty_unit));
     let body = builder.finish(root).unwrap();
     let a = RuntimeAtom.local_slot(7u32);
     let b = RuntimeAtom.local_slot(8u32);
@@ -466,8 +466,8 @@ test canonical_slots_preserve_aliases_and_do_not_charge_singletons {
 
 test optional_construction_disables_pointer_erasure {
     var fc = Fcu<>.new(luna_base.TargetSpec.host_x86_64_linux());
-    let ptr = fc.ref.pool.alloc_term(RawTermTag.pointer, TermId.TY_U64.raw_u32());
-    let a = [TypeRef.pure_core(TermId.TY_PTR_U8)];
+    let ptr = fc.ref.pool.alloc_term(RawTermTag.pointer, TermId.ty_u64.raw_u32());
+    let a = [TypeRef.pure_core(TermId.ty_ptr_u8)];
     let b = [TypeRef.pure_core(ptr)];
     for i in 0usize..2usize {
         var q = MonoQueue<fc.ref>.new();
@@ -477,8 +477,8 @@ test optional_construction_disables_pointer_erasure {
         let op = if i == 0usize { RawOp.optional_absent } else { RawOp.optional_present }
         let _ = body.push_expr(RawOp.unit, 0u64, TypeRef.pure_core(t), luna_base.ItemRelSpan.SYNTHETIC);
         body.root = body.push_expr(op, 0u64, opt, luna_base.ItemRelSpan.SYNTHETIC);
-        let x = q.enqueue(body.ref, a.as_slice(), RuntimeEnvId.EMPTY).unwrap();
-        let y = q.enqueue(body.ref, b.as_slice(), RuntimeEnvId.EMPTY).unwrap();
+        let x = q.enqueue(body.ref, a.as_slice(), RuntimeEnvId.empty).unwrap();
+        let y = q.enqueue(body.ref, b.as_slice(), RuntimeEnvId.empty).unwrap();
         std.panic.assert(x.physical != y.physical);
     }
 }
@@ -489,15 +489,15 @@ test dynamic_pointer_arguments_never_share_a_thin_physical_abi {
     var q = MonoQueue<f.ref>.new();
     var b = BodyIr<>.new(id);
     b.root =
-        b.push_expr(RawOp.unit, 0u64, TypeRef.pure_core(TermId.TY_UNIT), luna_base.ItemRelSpan.SYNTHETIC);
+        b.push_expr(RawOp.unit, 0u64, TypeRef.pure_core(TermId.ty_unit), luna_base.ItemRelSpan.SYNTHETIC);
     let iface = f.ref.pool.alloc_term(RawTermTag.trait_object_nullary, id.raw_u32());
     let view = f.ref.pool.alloc_term(RawTermTag.pointer, iface.raw_u32());
     let pair = [TypeRef.pure_core(view)];
     let thin = [TypeRef.pure_core(f.ref.pool.alloc_term(RawTermTag.pointer, view.raw_u32()))];
-    let typed = [TypeRef.pure_core(f.ref.pool.alloc_term(RawTermTag.pointer, TermId.TY_U32.raw_u32()))];
-    let a = q.enqueue(b.ref, pair.as_slice(), RuntimeEnvId.EMPTY).unwrap();
-    let c = q.enqueue(b.ref, thin.as_slice(), RuntimeEnvId.EMPTY).unwrap();
-    let d = q.enqueue(b.ref, typed.as_slice(), RuntimeEnvId.EMPTY).unwrap();
+    let typed = [TypeRef.pure_core(f.ref.pool.alloc_term(RawTermTag.pointer, TermId.ty_u32.raw_u32()))];
+    let a = q.enqueue(b.ref, pair.as_slice(), RuntimeEnvId.empty).unwrap();
+    let c = q.enqueue(b.ref, thin.as_slice(), RuntimeEnvId.empty).unwrap();
+    let d = q.enqueue(b.ref, typed.as_slice(), RuntimeEnvId.empty).unwrap();
     std.panic.assert(a.physical != c.physical);
     std.panic.assert_eq(c.physical, d.physical);
 }

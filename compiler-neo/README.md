@@ -7,7 +7,7 @@
 ```text
 Layer 0 — 公共底座
   base (luna_base)
-    OptionCase IDs / 1+31 DiskHandle / ItemRelSpan / StringPool / FnModifiers / OpPostfix
+    Pattern-encoded IDs / 1+31 DiskHandle / ItemRelSpan / StringPool / FnModifiers / OpPostfix
     Digest128 & Digest256 / CompilerDiag / emit_diag & spend_fuel & AmbientBuild(direct_passing)
 
 Layer 1 — 无损前端（编译器 / fmt / lsp / manifest 共用）
@@ -27,13 +27,24 @@ Layer 2 — FCU 终态中端（零 nir::Package，对齐 docs/compilation/fcu-ar
 
 Layer 3 — 验证、高阶 IIR 与严格隔离后端
   verify (luna_verify)         -> base, pool, body_ir, fcu, resolution (5 子验证器 + 私有局部 Tarjan SCC)
-  iir (luna_iir)               -> base, pool, body_ir, fcu, resolution, verify (MonoKey/PhysicalKey + 82-Op IirUnit + 独立 IIR 优化 + CodegenBackend)
+  iir (luna_iir)               -> base, pool, body_ir, fcu, resolution, verify (MonoKey/PhysicalKey + 83-Op IirUnit + 独立 IIR 优化 + CodegenBackend)
   backend_llvm (luna_backend_llvm) -> base, pool, iir, llvm_kit (全仓唯一依赖 llvm_kit 的薄适配层)
 
 Layer 4 — 统一请求引擎与单二进制入口
   driver (luna_driver)         -> 全管线 + backend_llvm (统一 DriverEngine + 18 种请求 + 缓存/锁/链接)
-  luna (bin)                   -> base, fmt, driver (CLI / fmt / serve rpc / lsp / mcp)
+  luna (bin)                   -> base, fmt, driver, cli_kit (CLI / fmt / serve rpc / lsp / mcp)
 ```
+
+## ID 与磁盘编码
+
+`TermId` 保留 8 位通道和 24 位索引。通道 0 的前 64 项是预驻留项，通道 0–127
+可写，128–254 只读，255 未编码。`DiskHandle` 的最高位区分本地项和导入项，
+其余 31 位保存索引。密集 ID 只接收最高位为零的值，越界时受检构造器返回空值。
+
+操作码在磁盘边界通过 `try_from` 校验，枚举值通过 `code()` 写回。类型、值、
+错误行和效应行仍由语义池检查所属域。构建时需要支持离散枚举及单字段包装的
+可选布局的 Stage-0，参见 [0382](../issues/0382-pattern-enum-niche/README.md) 和
+[0384](../issues/0384-wrapped-enum-niche/README.md)。
 
 ## 单文件前端
 

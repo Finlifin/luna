@@ -223,15 +223,15 @@ fn check_receiver(pointer_value: bool, borrow: bool) {
     }
 
     let ty = if pointer_value {
-        pool.alloc_term(RawTermTag.pointer, TermId.TY_U32.raw_u32())
+        pool.alloc_term(RawTermTag.pointer, TermId.ty_u32.raw_u32())
     } else {
-        TermId.TY_U32
+        TermId.ty_u32
     }
     let first = if borrow { pool.alloc_term(RawTermTag.pointer, ty.raw_u32()) } else { ty }
 
     let iface_ty = pool.alloc_term(RawTermTag.trait_object_nullary, iface.raw_u32());
     let object = if view { pool.alloc_term(RawTermTag.pointer, iface_ty.raw_u32()) } else { iface_ty }
-    let words = [TermId.TY_U32.raw_u32(), 2u32, first.raw_u32(), TermId.TY_U32.raw_u32(), 10u32];
+    let words = [TermId.ty_u32.raw_u32(), 2u32, first.raw_u32(), TermId.ty_u32.raw_u32(), 10u32];
     let signature = pool.intern(RawTermTag.function, 0u32, words.as_slice());
     info
         .methods
@@ -248,7 +248,7 @@ fn check_receiver(pointer_value: bool, borrow: bool) {
             },
         );
     let span = ItemRelSpan.direct(1u32, 1u32).unwrap();
-    let env = RuntimeEnvId.EMPTY;
+    let env = RuntimeEnvId.empty;
 
     let a = if pointer_value or view {
         let initial = pool.alloc_term(RawTermTag.val_int, 39u32);
@@ -256,10 +256,10 @@ fn check_receiver(pointer_value: bool, borrow: bool) {
             .declarations
             .push(
                 CodegenDecl {
-                    name: luna_base.SymId.EMPTY,
+                    name: luna_base.SymId.empty,
                     kind: .structure,
                     fields: ExtraSlice.EMPTY,
-                    signature: TermId.TY_U32,
+                    signature: TermId.ty_u32,
                     value: initial,
                 },
             );

@@ -54,7 +54,9 @@ impl:environments SemanticPool<.A = A, .allocator = alloc> where A :- Allocator,
             hash.write_u32(atom.payload_b);
         }
         let guard = self.env_lock.write();
-        RuntimeEnvId.new(self.environments.intern(hash.finish(), atoms)!).unwrap()
+        RuntimeEnvId
+            .new(self.environments.intern_bounded(hash.finish(), atoms, RuntimeEnvId.LAST_INDEX)!)
+            .unwrap()
     }
 
     pub fn try_intern_env(*self, atoms: Slice<RuntimeAtom>) -> !AllocErr RuntimeEnvId
@@ -66,7 +68,7 @@ impl:environments SemanticPool<.A = A, .allocator = alloc> where A :- Allocator,
                 and kill(self.bindings_view(), .heap, .external)
                 and system(),
     {
-        return RuntimeEnvId.EMPTY while atoms.is_empty();
+        return RuntimeEnvId.empty while atoms.is_empty();
         self.publish_env(atoms)
     }
 

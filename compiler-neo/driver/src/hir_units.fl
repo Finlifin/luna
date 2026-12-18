@@ -71,7 +71,7 @@ test source_header_and_body_hashes_drive_different_units {
     std.panic.assert_eq(body_edit.header_hash, saved.header_hash);
     std.panic.assert(body_edit.body_hash != saved.body_hash);
     std.panic.assert(type_edit.header_hash != saved.header_hash);
-    let words = [TermId.TY_U32.raw_u32(), 1u32, TermId.TY_U32.raw_u32(), 0u32];
+    let words = [TermId.ty_u32.raw_u32(), 1u32, TermId.ty_u32.raw_u32(), 0u32];
     let sig = fc.ref.pool.intern(RawTermTag.function, 0u32, words.as_slice());
     std.panic.assert(fc.ref.decls.set_signature(id, luna_pool.TypeId.from_term(fc.ref.pool, sig).unwrap()));
     var pt = PerThread<fc.ref>.new(0u8);

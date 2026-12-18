@@ -46,7 +46,7 @@ impl:coercions Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
 
     fn pointer_cell(*self, n: HirNode, e: ExprId) -> !ElabErr ExprId {
         let p = spec_views.referent(self, n, e)!;
-        self.emit(n, RawOp.mem_ref_cell_view, pack2(p.raw_u32(), u32.MAX), ty(TermId.TY_MEMORY_VIEW))
+        self.emit(n, RawOp.mem_ref_cell_view, pack2(p.raw_u32(), u32.MAX), ty(TermId.ty_memory_view))
     }
 
     -- Do not enter receiver search here. An implementation on the
@@ -77,7 +77,7 @@ impl:coercions Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
 
         let receiver = self.component(signature, self.signature_term(sig, 2usize)!);
         let out = self.component(signature, self.signature_term(sig, 0usize)!);
-        return error ElabErr.TypeMismatch while receiver != t or out != ty(TermId.TY_MEMORY_VIEW);
+        return error ElabErr.TypeMismatch while receiver != t or out != ty(TermId.ty_memory_view);
 
         if pointer and direct_referent(self.input.*, member) {
             body.rollback(mark);
@@ -85,7 +85,7 @@ impl:coercions Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         }
 
         let args = [calls.Argument { source: self.site.*, index: 0usize, value: value }];
-        self.emit_call(n, invoke, args.as_slice(), Slice<ExprId>.empty(), out, luna_pool.RuntimeEnvId.EMPTY)
+        self.emit_call(n, invoke, args.as_slice(), Slice<ExprId>.empty(), out, luna_pool.RuntimeEnvId.empty)
     }
 
     -- Reachability constrains the origin of a returned value. The
@@ -99,7 +99,7 @@ impl:coercions Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
             -- REFINED shares the physical tag. Its predicate is part of
             -- the checked type and must never be erased by this view.
             return item while fc.pool.extra_slice(item.core).len != 3u32
-                or fc.pool.extra_word(item.core, 1usize) != TermId.TY_REACHABILITY.raw_u32();
+                or fc.pool.extra_word(item.core, 1usize) != TermId.ty_reachability.raw_u32();
             let base = TermId.from_raw(fc.pool.extra_word(item.core, 0usize)?)?;
             item = TypeRef.with_env(base, item.env);
         }
@@ -211,7 +211,7 @@ impl:coercions Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
                         .from_raw(fc.pool.extra_word(target.core, 0usize).unwrap())
                         .ok_or(ElabErr.InvalidType)!,
                 );
-        let v = if base.core == TermId.TY_ANY { e } else { self.coerce(n, e, base)! }
+        let v = if base.core == TermId.ty_any { e } else { self.coerce(n, e, base)! }
         self.prove_refinement(target, self.value_type(v))!;
 
         -- The constraint authorizes this actual argument. Erasing its
@@ -222,7 +222,7 @@ impl:coercions Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
     fn coerce(*self, n: HirNode, e: ExprId, expected: TypeRef) -> !ElabErr ExprId {
         let target = self.value_operand(expected).ok_or(ElabErr.InvalidType)!;
         let actual = self.value_operand(self.value_type(e)).ok_or(ElabErr.InvalidType)!;
-        return e while actual == target or actual.core == TermId.TY_NORETURN;
+        return e while actual == target or actual.core == TermId.ty_noreturn;
 
         -- Equality of the complete carriers takes precedence over
         -- wrapping a payload. The proof never erases a runtime origin.
@@ -238,7 +238,7 @@ impl:coercions Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
             }
         }
 
-        if target == ty(TermId.TY_MEMORY_VIEW) and self.in_spec_context() {
+        if target == ty(TermId.ty_memory_view) and self.in_spec_context() {
             return self.adapt_memory_view(n, e, actual);
         }
 
@@ -282,8 +282,8 @@ impl:coercions Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
     fn joined(*self, a: ExprId, b: ExprId) -> !ElabErr TypeRef {
         let x = self.value_operand(self.value_type(a)).ok_or(ElabErr.InvalidType)!;
         let y = self.value_operand(self.value_type(b)).ok_or(ElabErr.InvalidType)!;
-        return y while x.core == TermId.TY_NORETURN;
-        return x while y.core == TermId.TY_NORETURN or x == y;
+        return y while x.core == TermId.ty_noreturn;
+        return x while y.core == TermId.ty_noreturn or x == y;
         error ElabErr.TypeMismatch
     }
 }
@@ -374,7 +374,7 @@ test comptime_any_preserves_the_actual_value_without_creating_type_equality {
         "pub typealias Any = .Any'builtin; struct Payload {} comptime fn read(x:Payload) -> Any { x }";
     let body = expr_tests.program(accepted, code.ref, .builtin_protocols = true).unwrap();
     let input = body.locals_slice()[0usize].ty.*;
-    std.panic.assert(input.core != TermId.TY_ANY);
+    std.panic.assert(input.core != TermId.ty_any);
     std.panic.assert_eq(body.ty_of(body.root.unwrap()).unwrap(), input);
     let argument =
         "pub typealias Any = .Any'builtin; comptime fn take(x:Any) {} comptime fn run() { take(42) }";

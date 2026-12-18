@@ -186,7 +186,7 @@ fn builtin_value(fc: *Fcu<>, input: UnitInput, decl: DeclId, node: luna_hir.HirN
         let snapshot = input.build_inputs.ok_or(ElabErr.InvalidDeclaration)!;
         return snapshot.value(fc, symbol, sig);
     }
-    if sig == TermId.TY_TYPE {
+    if sig == TermId.ty_type {
         var binder = sigs.Binder.open(fc, input, decl)!;
         return binder.intrinsic(name);
     }
@@ -287,8 +287,8 @@ test generated_structure_replays_by_owner_and_keeps_declared_fields {
     let id = DeclId.new(fc.ref.pool.data_of(first)).unwrap();
     std.panic.assert_eq(infra_reflect.kind(fc.ref, first, 7u32), true);
     std.panic.assert_eq(infra_reflect.kind(fc.ref, first, 8u32), false);
-    std.panic.assert_eq(fc.ref.field_type(id, 0usize), TermId.TY_BOOL);
-    std.panic.assert_eq(fc.ref.field_type(id, 1usize), TermId.TY_U32);
+    std.panic.assert_eq(fc.ref.field_type(id, 0usize), TermId.ty_bool);
+    std.panic.assert_eq(fc.ref.field_type(id, 1usize), TermId.ty_u32);
     std.panic.assert_eq(infra_reflect.layout(fc.ref, first, 0u32, 0u32), 16u64);
     std.panic.assert_eq(infra_reflect.layout(fc.ref, first, 4u32, 1u32), 4u64);
     let names = infra_reflect.members(fc.ref, first, true, input).unwrap();

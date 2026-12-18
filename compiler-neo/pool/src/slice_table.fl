@@ -58,6 +58,10 @@ where
     }
 
     fn intern(*self, hash: u64, input: Slice<T>) -> !AllocErr u32 {
+        self.intern_bounded(hash, input, u32.MAX - 1u32)
+    }
+
+    fn intern_bounded(*self, hash: u64, input: Slice<T>, last_id: u32) -> !AllocErr u32 {
         return 0u32 while input.is_empty();
         let head = self.heads.get(hash);
         var cursor = head;
@@ -67,7 +71,7 @@ where
             cursor = entry.previous;
         }
         return error AllocErr.OutOfMemory while input.len() > u32.MAX.as(usize) - self.values.len()
-            or self.ranges.len() >= u32.MAX.as(usize) - 1usize;
+            or self.ranges.len() >= last_id.as(usize);
         let range = ExtraSlice { start: self.values.len().as(u32), len: input.len().as(u32) }
         let index = self.ranges.len().as(u32);
         self.values.try_reserve(input.len())!;

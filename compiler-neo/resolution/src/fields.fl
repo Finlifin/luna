@@ -33,7 +33,7 @@ fn closure_fields(fc: *Fcu<>, subject: TypeRef) -> !ResourceErr Representation {
     }
 
     var owned = Vec<TypeRef>.new();
-    if context != TermId.VAL_EMPTY_CLOSURE_CTX {
+    if context != TermId.val_empty_closure_ctx {
         let first = (tag == RawTermTag.closure_qualified).select(2usize, 1usize);
         let n = pool.extra_slice(context).len_usize();
         let count = pool.extra_word(context, first - 1usize).ok_or(ResourceErr.MissingLayout)!;

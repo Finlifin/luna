@@ -64,7 +64,7 @@ impl Revision {
                 continue while not (source.hir.expr_tag(expr) matches .resolved_def? or .path?);
 
                 let id? = luna_elab
-                    .reference(fc, source, node, row.name.unwrap_or(luna_base.SymId.EMPTY)) else {
+                    .reference(fc, source, node, row.name.unwrap_or(luna_base.SymId.empty)) else {
                     continue;
                 }
 

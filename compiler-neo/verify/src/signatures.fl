@@ -144,7 +144,7 @@ impl Signature {
                 },
                 tag == RawTermTag.refinement
                     and pool.extra_slice(t).len == 3u32
-                    and pool.extra_word(t, 1usize) == TermId.TY_REACHABILITY.raw_u32() => {
+                    and pool.extra_word(t, 1usize) == TermId.ty_reachability.raw_u32() => {
                     let root = return_root(pool, term(pool, t, 2usize)!)!;
 
                     if root is p? do {
@@ -178,19 +178,19 @@ test qualified_result_has_disjoint_rows_and_borrow_root {
     var pool = SemanticPool<>.new();
     let p = pool.ref;
     let formal = p.try_bound(0u32, 3u32, 2u32).unwrap();
-    let rw = [TermId.TY_STR.raw_u32(), TermId.TY_REACHABILITY.raw_u32(), formal.raw_u32()];
+    let rw = [TermId.ty_str.raw_u32(), TermId.ty_reachability.raw_u32(), formal.raw_u32()];
     let view = p.intern(RawTermTag.refinement, 0u32, rw.as_slice());
-    let members = [TermId.TY_U32];
+    let members = [TermId.ty_u32];
     let errors = p.error_result(view, members.as_slice());
     let effects = p.effect_result(errors, DeclId.new(2u32).unwrap(), members.as_slice());
     let words = [effects.raw_u32(), 0u32];
     let sig = p.intern(RawTermTag.function, 0u32, words.as_slice());
     let s = Signature.decode(p, sig).unwrap();
-    std.panic.assert_eq(s.result.unwrap(), TermId.TY_STR);
+    std.panic.assert_eq(s.result.unwrap(), TermId.ty_str);
     std.panic.assert_eq(s.returns.get(0usize).unwrap(), Place { root: .param, ordinal: 3u32 });
     std.panic.assert_eq(p.tag_of(s.errors.term()), RawTermTag.error_row);
     std.panic.assert_eq(p.tag_of(s.effects.term()), RawTermTag.effect_row);
-    std.panic.assert_eq(p.extra_word(s.errors.term(), 1usize).unwrap(), TermId.TY_U32.raw_u32());
+    std.panic.assert_eq(p.extra_word(s.errors.term(), 1usize).unwrap(), TermId.ty_u32.raw_u32());
     std.panic.assert_eq(p.extra_word(s.effects.term(), 0usize).unwrap(), 1u32);
 }
 

@@ -25,11 +25,11 @@ fn type_receiver(b: *Binder, root: HirNodeId) -> !ElabErr bool {
     let input = b.input.*;
     let .expr(e) = input.hir.element(root).unwrap() else { return false; }
     if input.resolved(root) is d? do {
-        return b.named(d)! == TermId.TY_TYPE;
+        return b.named(d)! == TermId.ty_type;
     }
     return false while not (input.hir.expr_tag(e).unwrap()
         matches .path or .projection or .ty_self or .resolved_clause_param);
-    b.resolve(root)! == TermId.TY_TYPE
+    b.resolve(root)! == TermId.ty_type
 }
 
 -- Qualifier queries and shape queries use the same axes as reflection.
@@ -66,7 +66,7 @@ fn resolve(b: *Binder, head: HirNodeId) -> !ElabErr ?TypeMember {
     return null while h.expr_tag(e) != .projection;
 
     let fc = b.fc.*;
-    let name = h.node(head).unwrap().name.unwrap_or(SymId.EMPTY);
+    let name = h.node(head).unwrap().name.unwrap_or(SymId.empty);
     let text = fc.strings.get(name).unwrap_or("");
     let group = b.child(head, 0usize)!;
     let axis = predicate_axis(text);

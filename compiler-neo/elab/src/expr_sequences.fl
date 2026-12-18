@@ -56,9 +56,9 @@ impl:sequences Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         .mutable: bool = false,
         .is_comptime: bool = false,
     ) -> !ElabErr Temporary {
-        let temp = self.declare(SymId.EMPTY, self.value_type(v), mutable, is_comptime)!;
+        let temp = self.declare(SymId.empty, self.value_type(v), mutable, is_comptime)!;
         let _ = self.unit.*.slots.pop();
-        let binding = self.emit(n, RawOp.let_op, pack2(temp.raw_u32(), v.raw_u32()), ty(TermId.TY_VOID));
+        let binding = self.emit(n, RawOp.let_op, pack2(temp.raw_u32(), v.raw_u32()), ty(TermId.ty_void));
         let value = self.unit.*.body.local_read(temp, .span = n.span)! {
             _ => return error ElabErr.InvalidExpression,
         }
@@ -131,7 +131,7 @@ impl:sequences Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
                 cores.push(types[i].core.*);
             }
 
-            return RuntimeEnvId.EMPTY;
+            return RuntimeEnvId.empty;
         }
         let ordinary = Vec<?TypeRef>.new();
         let empty = Vec<TypeRef>.new();
@@ -142,7 +142,7 @@ impl:sequences Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
                     self.unit.*.owner.*,
                     types,
                     ordinary.as_slice(),
-                    ty(TermId.TY_VOID),
+                    ty(TermId.ty_void),
                     empty.as_slice(),
                 );
         for i in 0usize..types.len() {
@@ -190,7 +190,7 @@ impl:sequences Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         return null while not length and name != "list_concat";
         return error ElabErr.InvalidCall while self.phase() != .comptime_phase
             or args.len() != length.select(2usize, 3usize);
-        return error ElabErr.InvalidType while self.signature_term(sig, 2usize)! != TermId.TY_TYPE;
+        return error ElabErr.InvalidType while self.signature_term(sig, 2usize)! != TermId.ty_type;
 
         for i in 0usize..args.len() {
             return error ElabErr.InvalidCall while args[i].index.* != i
@@ -198,7 +198,7 @@ impl:sequences Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
                 or args[i].via_protocol.*;
         }
 
-        let domain = self.check(args[0usize].source.*, ty(TermId.TY_TYPE))!;
+        let domain = self.check(args[0usize].source.*, ty(TermId.ty_type))!;
         let t = type_argument(self.unit.*.body.body, domain)!;
         let subst = [t];
         let seq = fc.pool.subst_term(self.signature_term(sig, 3usize)!, subst.as_slice());
@@ -207,7 +207,7 @@ impl:sequences Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         let result = fc.pool.subst_term(self.signature_term(sig, 0usize)!, subst.as_slice());
         let left = self.check(args[1usize].source.*, seq)!;
         if length {
-            return error ElabErr.InvalidType while result != ty(TermId.TY_INTEGER);
+            return error ElabErr.InvalidType while result != ty(TermId.ty_integer);
 
             return self.emit(n, RawOp.reflect_unary, pack2(0u32, left.raw_u32()), result);
         }
@@ -225,14 +225,14 @@ impl:sequences Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
             return self.bit_access(n, base);
         }
         if self.list_element(self.value_type(base)) is domain? do {
-            let index = self.check(self.child(n, 1usize)!, ty(TermId.TY_INTEGER))!;
+            let index = self.check(self.child(n, 1usize)!, ty(TermId.ty_integer))!;
             return self.emit(n, RawOp.index, pack2(base.raw_u32(), index.raw_u32()), domain);
         }
         let shape = self.shape(self.value_type(base))! {
             .InvalidType => return self.indexing_protocol(n, base, false),
             err => return error err,
         }
-        let index = self.check(self.child(n, 1usize)!, ty(TermId.TY_USIZE))!;
+        let index = self.check(self.child(n, 1usize)!, ty(TermId.ty_usize))!;
         let t = if literals.literal_index(self.unit.*.body.body, index) is position? do {
             shape.ref.at(position.as(usize)).ok_or(ElabErr.InvalidExpression)!
         } else {
@@ -246,7 +246,7 @@ impl:sequences Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         self.unit.*.budgets.spend(seq.len.as(u64))!;
         for i in 0usize..seq.len {
             let t = seq.ref.at(i).unwrap();
-            let at = self.emit(n, RawOp.lit_u64, i.as(u64), ty(TermId.TY_USIZE));
+            let at = self.emit(n, RawOp.lit_u64, i.as(u64), ty(TermId.ty_usize));
             values.push(self.emit(n, RawOp.index, pack2(spread.raw_u32(), at.raw_u32()), t));
         }
     }

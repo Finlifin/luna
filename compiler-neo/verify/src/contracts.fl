@@ -205,8 +205,8 @@ use luna_pool.{TermId, TypeRef}
 test explicit_write_contract_decodes_formal_and_separation {
     var b = BodyIrBuilder<>.new(DeclId.new(1u32).unwrap());
     let parameter = LocalMeta {
-        name: SymId.EMPTY,
-        ty: TypeRef.pure_core(TermId.TY_U8),
+        name: SymId.empty,
+        ty: TypeRef.pure_core(TermId.ty_u8),
         is_mutable: false,
         is_param: true,
         is_env_param: false,
@@ -221,21 +221,21 @@ test explicit_write_contract_decodes_formal_and_separation {
             .push_expr(
                 RawOp.mem_ref_cell_view,
                 pack2(a.raw_u32(), u32.MAX),
-                TypeRef.pure_core(TermId.TY_MEMORY_VIEW),
+                TypeRef.pure_core(TermId.ty_memory_view),
             );
     let other =
         b
             .push_expr(
                 RawOp.mem_ref_cell_view,
                 pack2(c.raw_u32(), u32.MAX),
-                TypeRef.pure_core(TermId.TY_MEMORY_VIEW),
+                TypeRef.pure_core(TermId.ty_memory_view),
             );
     let separated =
         b
             .push_expr(
                 RawOp.mem_separated,
                 pack2(cell.raw_u32(), other.raw_u32()),
-                TypeRef.pure_core(TermId.TY_BOOL),
+                TypeRef.pure_core(TermId.ty_bool),
             );
     let words = [BodyOperand.expr(cell), .word(u32.MAX)];
     let write =
@@ -244,7 +244,7 @@ test explicit_write_contract_decodes_formal_and_separation {
                 RawOp.mem_effect_atomic,
                 .word(1u32),
                 words.as_slice(),
-                TypeRef.pure_core(TermId.TY_MEMORY_EFFECT),
+                TypeRef.pure_core(TermId.ty_memory_effect),
             )
             .unwrap();
     let mutates = [write];

@@ -42,20 +42,20 @@ impl BuildInputs {
 
     fn value(self, fc: *Fcu<>, operation: str, signature: TermId) -> !ElabErr TermId {
         if operation == "build_mode" {
-            return error ElabErr.InvalidType while signature != TermId.TY_SYMBOL;
+            return error ElabErr.InvalidType while signature != TermId.ty_symbol;
             return fc.pool.alloc_term(RawTermTag.val_symbol, self.mode_symbol.raw_u32());
         }
 
         return error ElabErr.InvalidDeclaration while operation != "build_target";
         let head = infra_reflect.head(fc, signature).ok_or(ElabErr.InvalidType)!;
         return error ElabErr.InvalidType while fc.field_count(head) != 4usize
-            or fc.field_type(head, 0usize) != TermId.TY_SYMBOL
-            or fc.field_type(head, 1usize) != TermId.TY_SYMBOL
-            or fc.field_type(head, 2usize) != TermId.TY_INTEGER;
+            or fc.field_type(head, 0usize) != TermId.ty_symbol
+            or fc.field_type(head, 1usize) != TermId.ty_symbol
+            or fc.field_type(head, 2usize) != TermId.ty_integer;
         let features = fc.field_type(head, 3usize).ok_or(ElabErr.InvalidType)!;
         let nested = infra_reflect.head(fc, features).ok_or(ElabErr.InvalidType)!;
         return error ElabErr.InvalidType while fc.field_count(nested) != 1usize
-            or fc.field_type(nested, 0usize) != TermId.TY_OBJECT;
+            or fc.field_type(nested, 0usize) != TermId.ty_object;
         let pool = fc.pool;
         let arch = pool.alloc_term(RawTermTag.val_symbol, self.arch.raw_u32());
         let os = pool.alloc_term(RawTermTag.val_symbol, self.os.raw_u32());

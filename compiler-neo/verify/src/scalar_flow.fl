@@ -60,7 +60,7 @@ impl Fact {
 }
 
 fn limits(pool: *SemanticPool<>, core: TermId) -> ?Fact {
-    return Fact { lo: 0i128, hi: 1i128 } while core == TermId.TY_BOOL;
+    return Fact { lo: 0i128, hi: 1i128 } while core == TermId.ty_bool;
     let shape = pool.integer_shape(core)?;
     return null while shape.width > 128u16 or (not shape.signed and shape.width == 128u16);
     let width = shape.width.as(u32) - shape.signed.select(1u32, 0u32);
@@ -245,7 +245,7 @@ impl Analysis {
         let yes = kind == EdgeKind.yes;
         let fact = self.facts[id.index()].*;
 
-        if body.ty_of(id).unwrap().core == TermId.TY_BOOL and fact.single() and yes != fact.nonzero() {
+        if body.ty_of(id).unwrap().core == TermId.ty_bool and fact.single() and yes != fact.nonzero() {
             return null;
         }
 
@@ -532,12 +532,12 @@ pub fn verify_scalar_flow(pool: *SemanticPool<>, body: *BodyIr<>, graph: *Cfg) -
 
 test flow_nonzero_requires_dominating_true_branch {
     var b = BodyIrBuilder<>.new(DeclId.new(0u32).unwrap());
-    let ty = TypeRef.pure_core(TermId.TY_U32);
+    let ty = TypeRef.pure_core(TermId.ty_u32);
     let p =
         b
             .push_local(
                 LocalMeta {
-                    name: SymId.EMPTY,
+                    name: SymId.empty,
                     ty: ty,
                     is_param: true,
                     is_mutable: false,
@@ -548,7 +548,7 @@ test flow_nonzero_requires_dominating_true_branch {
             .unwrap();
     let x = b.local_read(p).unwrap();
     let zero = b.push_expr(RawOp.lit_u64, 0u64, ty);
-    let test_expr = b.binary(RawOp.int_ne, x, zero, TypeRef.pure_core(TermId.TY_BOOL)).unwrap();
+    let test_expr = b.binary(RawOp.int_ne, x, zero, TypeRef.pure_core(TermId.ty_bool)).unwrap();
     let n = b.push_expr(RawOp.lit_u64, 21u64, ty);
     let y = b.local_read(p).unwrap();
     let div = b.binary(RawOp.int_div_trunc, n, y, ty).unwrap();
@@ -569,8 +569,8 @@ test flow_rejects_overflow_divide_by_zero_and_bit_index {
     let operations = [RawOp.int_add, RawOp.int_div_trunc, RawOp.bit_index];
     for i in 0usize..operations.len() {
         var b = BodyIrBuilder<>.new(DeclId.new(1u32).unwrap());
-        let ty = TypeRef.pure_core(TermId.TY_U8);
-        let lhs = if i == 2usize { TypeRef.pure_core(TermId.TY_BV8) } else { ty }
+        let ty = TypeRef.pure_core(TermId.ty_u8);
+        let lhs = if i == 2usize { TypeRef.pure_core(TermId.ty_bv8) } else { ty }
         let x = b.push_expr(RawOp.lit_u64, 255u64, lhs);
         let y = b.push_expr(RawOp.lit_u64, [1u64, 0u64, 8u64][i].*, ty);
         let root = b.binary(operations[i].*, x, y, ty).unwrap();
@@ -588,7 +588,7 @@ test flow_rejects_overflow_divide_by_zero_and_bit_index {
 test flow_follows_only_possible_discriminants {
     let decl = DeclId.new(1u32).unwrap();
     var b = BodyIrBuilder<>.new(decl);
-    let ty = TypeRef.pure_core(TermId.TY_I32);
+    let ty = TypeRef.pure_core(TermId.ty_i32);
     let value = b.push_expr(RawOp.variant_unit, luna_body_ir.pack2(decl.raw_u32(), 0u32), ty);
     let a = b.variant_pattern(decl, 0u32, Slice<PatId>.empty()).unwrap();
     let c = b.variant_pattern(decl, 1u32, Slice<PatId>.empty()).unwrap();
@@ -613,13 +613,13 @@ test flow_follows_only_possible_discriminants {
 test assertion_requires_proof_and_dynamic_checks_refine_their_successor {
     for with_guard in 0usize..2usize {
         var b = BodyIrBuilder<>.new(DeclId.new(0u32).unwrap());
-        let boolean = TypeRef.pure_core(TermId.TY_BOOL);
-        let void = TypeRef.pure_core(TermId.TY_VOID);
+        let boolean = TypeRef.pure_core(TermId.ty_bool);
+        let void = TypeRef.pure_core(TermId.ty_void);
         let p =
             b
                 .push_local(
                     LocalMeta {
-                        name: SymId.EMPTY,
+                        name: SymId.empty,
                         ty: boolean,
                         is_param: true,
                         is_mutable: false,

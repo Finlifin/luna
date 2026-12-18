@@ -11,35 +11,205 @@ use std.hash.{Hash, Hasher}
 use std.prelude.*;
 use std.sync.{Send, Sync}
 
-pub struct ExprId {
-    raw: u32,
+^attrs.layout.base_type(u32)
+^attrs.layout.width(32)
+^attrs.layout.discrete_tag
+pub enum ExprId {
+    at: 0b0 (index: BitVec<31>),
 }
 
-pub struct PatId {
-    raw: u32,
+^attrs.layout.base_type(u32)
+^attrs.layout.width(32)
+^attrs.layout.discrete_tag
+pub enum PatId {
+    at: 0b0 (index: BitVec<31>),
 }
 
-pub struct LocalIdx {
-    raw: u32,
+^attrs.layout.base_type(u32)
+^attrs.layout.width(32)
+^attrs.layout.discrete_tag
+pub enum LocalIdx {
+    at: 0b0 (index: BitVec<31>),
 }
 
-pub struct MatchPlanIdx {
-    raw: u32,
+^attrs.layout.base_type(u32)
+^attrs.layout.width(32)
+^attrs.layout.discrete_tag
+pub enum MatchPlanIdx {
+    at: 0b0 (index: BitVec<31>),
 }
 
-pub struct WitnessIdx {
-    raw: u32,
+^attrs.layout.base_type(u32)
+^attrs.layout.width(32)
+^attrs.layout.discrete_tag
+pub enum WitnessIdx {
+    at: 0b0 (index: BitVec<31>),
 }
 
-derive Clone, Copy, Eq, Ord, Hash, Debug for ExprId;
+impl Clone for ExprId {
+    fn clone(*self) -> Self = self.*;
+}
 
-derive Clone, Copy, Eq, Ord, Hash, Debug for PatId;
+impl Copy for ExprId {}
 
-derive Clone, Copy, Eq, Ord, Hash, Debug for LocalIdx;
+impl Eq for ExprId {
+    fn eq(*self, other: *Self) -> bool = self.*.raw_u32() == other.*.raw_u32();
+}
 
-derive Clone, Copy, Eq, Ord, Hash, Debug for MatchPlanIdx;
+impl Ord for ExprId {
+    fn cmp(*self, other: *Self) -> Order {
+        let a = self.*.raw_u32();
+        let b = other.*.raw_u32();
+        a.cmp(b.ref)
+    }
+}
 
-derive Clone, Copy, Eq, Ord, Hash, Debug for WitnessIdx;
+impl Hash for ExprId {
+    fn hash(*self, state: *H) where H :- Hasher {
+        state.write_u32(self.*.raw_u32());
+    }
+}
+
+impl Debug for ExprId {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
+        output.write_str("ExprId(")!;
+        let bits = self.*.raw_u32();
+        bits.as(Debug).write_debug(output)!;
+        output.write_str(")")
+    }
+}
+
+impl Clone for PatId {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for PatId {}
+
+impl Eq for PatId {
+    fn eq(*self, other: *Self) -> bool = self.*.raw_u32() == other.*.raw_u32();
+}
+
+impl Ord for PatId {
+    fn cmp(*self, other: *Self) -> Order {
+        let a = self.*.raw_u32();
+        let b = other.*.raw_u32();
+        a.cmp(b.ref)
+    }
+}
+
+impl Hash for PatId {
+    fn hash(*self, state: *H) where H :- Hasher {
+        state.write_u32(self.*.raw_u32());
+    }
+}
+
+impl Debug for PatId {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
+        output.write_str("PatId(")!;
+        let bits = self.*.raw_u32();
+        bits.as(Debug).write_debug(output)!;
+        output.write_str(")")
+    }
+}
+
+impl Clone for LocalIdx {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for LocalIdx {}
+
+impl Eq for LocalIdx {
+    fn eq(*self, other: *Self) -> bool = self.*.raw_u32() == other.*.raw_u32();
+}
+
+impl Ord for LocalIdx {
+    fn cmp(*self, other: *Self) -> Order {
+        let a = self.*.raw_u32();
+        let b = other.*.raw_u32();
+        a.cmp(b.ref)
+    }
+}
+
+impl Hash for LocalIdx {
+    fn hash(*self, state: *H) where H :- Hasher {
+        state.write_u32(self.*.raw_u32());
+    }
+}
+
+impl Debug for LocalIdx {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
+        output.write_str("LocalIdx(")!;
+        let bits = self.*.raw_u32();
+        bits.as(Debug).write_debug(output)!;
+        output.write_str(")")
+    }
+}
+
+impl Clone for MatchPlanIdx {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for MatchPlanIdx {}
+
+impl Eq for MatchPlanIdx {
+    fn eq(*self, other: *Self) -> bool = self.*.raw_u32() == other.*.raw_u32();
+}
+
+impl Ord for MatchPlanIdx {
+    fn cmp(*self, other: *Self) -> Order {
+        let a = self.*.raw_u32();
+        let b = other.*.raw_u32();
+        a.cmp(b.ref)
+    }
+}
+
+impl Hash for MatchPlanIdx {
+    fn hash(*self, state: *H) where H :- Hasher {
+        state.write_u32(self.*.raw_u32());
+    }
+}
+
+impl Debug for MatchPlanIdx {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
+        output.write_str("MatchPlanIdx(")!;
+        let bits = self.*.raw_u32();
+        bits.as(Debug).write_debug(output)!;
+        output.write_str(")")
+    }
+}
+
+impl Clone for WitnessIdx {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for WitnessIdx {}
+
+impl Eq for WitnessIdx {
+    fn eq(*self, other: *Self) -> bool = self.*.raw_u32() == other.*.raw_u32();
+}
+
+impl Ord for WitnessIdx {
+    fn cmp(*self, other: *Self) -> Order {
+        let a = self.*.raw_u32();
+        let b = other.*.raw_u32();
+        a.cmp(b.ref)
+    }
+}
+
+impl Hash for WitnessIdx {
+    fn hash(*self, state: *H) where H :- Hasher {
+        state.write_u32(self.*.raw_u32());
+    }
+}
+
+impl Debug for WitnessIdx {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
+        output.write_str("WitnessIdx(")!;
+        let bits = self.*.raw_u32();
+        bits.as(Debug).write_debug(output)!;
+        output.write_str(")")
+    }
+}
 
 impl Send for ExprId {}
 
@@ -61,89 +231,69 @@ impl Send for WitnessIdx {}
 
 impl Sync for WitnessIdx {}
 
-unsafe impl OptionCase for ExprId {
-    pure fn option_case_is_some(*self) -> bool = self.raw.* != u32.MAX;
-
-    unsafe fn option_case_null() -> Self = ExprId { raw: u32.MAX }
-}
-
-unsafe impl OptionCase for PatId {
-    pure fn option_case_is_some(*self) -> bool = self.raw.* != u32.MAX;
-
-    unsafe fn option_case_null() -> Self = PatId { raw: u32.MAX }
-}
-
-unsafe impl OptionCase for LocalIdx {
-    pure fn option_case_is_some(*self) -> bool = self.raw.* != u32.MAX;
-
-    unsafe fn option_case_null() -> Self = LocalIdx { raw: u32.MAX }
-}
-
-unsafe impl OptionCase for MatchPlanIdx {
-    pure fn option_case_is_some(*self) -> bool = self.raw.* != u32.MAX;
-
-    unsafe fn option_case_null() -> Self = MatchPlanIdx { raw: u32.MAX }
-}
-
-unsafe impl OptionCase for WitnessIdx {
-    pure fn option_case_is_some(*self) -> bool = self.raw.* != u32.MAX;
-
-    unsafe fn option_case_null() -> Self = WitnessIdx { raw: u32.MAX }
-}
-
 impl ExprId {
-    pub pure fn new(raw: u32) -> ?Self {
-        return null while raw == u32.MAX;
-        Self { raw: raw }
+    pub pure fn new(raw: u32) -> ?Self = Self.try_from(raw);
+
+    pub pure fn from_index(i: usize) -> ?Self {
+        return null while i > u32.MAX.as(usize);
+        Self.try_from(i.as(u32))
     }
 
-    pub pure fn raw_u32(self) -> u32 = self.raw;
+    pub pure fn raw_u32(self) -> u32 = self'bitvec.as(u32);
 
-    pub pure fn index(self) -> usize = self.raw.as(usize);
+    pub pure fn index(self) -> usize = self'bitvec.as(usize);
 }
 
 impl PatId {
-    pub pure fn new(raw: u32) -> ?Self {
-        return null while raw == u32.MAX;
-        Self { raw: raw }
+    pub pure fn new(raw: u32) -> ?Self = Self.try_from(raw);
+
+    pub pure fn from_index(i: usize) -> ?Self {
+        return null while i > u32.MAX.as(usize);
+        Self.try_from(i.as(u32))
     }
 
-    pub pure fn raw_u32(self) -> u32 = self.raw;
+    pub pure fn raw_u32(self) -> u32 = self'bitvec.as(u32);
 
-    pub pure fn index(self) -> usize = self.raw.as(usize);
+    pub pure fn index(self) -> usize = self'bitvec.as(usize);
 }
 
 impl LocalIdx {
-    pub pure fn new(raw: u32) -> ?Self {
-        return null while raw == u32.MAX;
-        Self { raw: raw }
+    pub pure fn new(raw: u32) -> ?Self = Self.try_from(raw);
+
+    pub pure fn from_index(i: usize) -> ?Self {
+        return null while i > u32.MAX.as(usize);
+        Self.try_from(i.as(u32))
     }
 
-    pub pure fn raw_u32(self) -> u32 = self.raw;
+    pub pure fn raw_u32(self) -> u32 = self'bitvec.as(u32);
 
-    pub pure fn index(self) -> usize = self.raw.as(usize);
+    pub pure fn index(self) -> usize = self'bitvec.as(usize);
 }
 
 impl MatchPlanIdx {
-    pub pure fn new(raw: u32) -> ?Self {
-        return null while raw == u32.MAX;
-        Self { raw: raw }
+    pub pure fn new(raw: u32) -> ?Self = Self.try_from(raw);
+
+    pub pure fn from_index(i: usize) -> ?Self {
+        return null while i > u32.MAX.as(usize);
+        Self.try_from(i.as(u32))
     }
 
-    pub pure fn raw_u32(self) -> u32 = self.raw;
+    pub pure fn raw_u32(self) -> u32 = self'bitvec.as(u32);
 
-    pub pure fn index(self) -> usize = self.raw.as(usize);
+    pub pure fn index(self) -> usize = self'bitvec.as(usize);
 }
 
 impl WitnessIdx {
-    pub pure fn new(raw: u32) -> ?Self {
-        return null while raw == u32.MAX;
-        Self { raw: raw }
+    pub pure fn new(raw: u32) -> ?Self = Self.try_from(raw);
+
+    pub pure fn from_index(i: usize) -> ?Self {
+        return null while i > u32.MAX.as(usize);
+        Self.try_from(i.as(u32))
     }
 
-    pub pure fn raw_u32(self) -> u32 = self.raw;
+    pub pure fn raw_u32(self) -> u32 = self'bitvec.as(u32);
 
-    pub pure fn index(self) -> usize = self.raw.as(usize);
+    pub pure fn index(self) -> usize = self'bitvec.as(usize);
 }
 
 ^attrs.layout.base_type(u8)

@@ -157,7 +157,7 @@ test cache_requires_the_exact_input_key_and_checked_reference {
                 .decls
                 .set_signature(
                     id,
-                    luna_pool.TypeId.from_term(first.ref.pool, luna_pool.TermId.TY_U32).unwrap(),
+                    luna_pool.TypeId.from_term(first.ref.pool, luna_pool.TermId.ty_u32).unwrap(),
                 ),
         );
     let input = Digest256.ZERO;
@@ -165,7 +165,7 @@ test cache_requires_the_exact_input_key_and_checked_reference {
     var hot = Fcu<>.new(machine);
     std.panic.assert(mount_cache_entry(hot.ref, dir.as_str(), checksum(input, image)).unwrap().is_none());
     std.panic.assert_eq(mount_cache_entry(hot.ref, dir.as_str(), input).unwrap(), image);
-    std.panic.assert_eq(hot.signature(id).unwrap().unwrap().term(), luna_pool.TermId.TY_U32);
+    std.panic.assert_eq(hot.signature(id).unwrap().unwrap().term(), luna_pool.TermId.ty_u32);
     let path = reference(dir.as_str(), input);
     var bad = std.fs.read_str(path.as_str()).unwrap();
     bad[12usize].* = bad[12usize].*.wrapping_add(1u8);

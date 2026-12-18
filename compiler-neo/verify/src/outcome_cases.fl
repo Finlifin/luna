@@ -72,7 +72,7 @@ impl Predicate {
 }
 
 fn relation(body: *BodyIr<>, id: ExprId, depth: u32) -> ?Predicate {
-    return null while depth >= 64u32 or body.ty_of(id)?.core != TermId.TY_BOOL;
+    return null while depth >= 64u32 or body.ty_of(id)?.core != TermId.ty_bool;
     let v = BodyExprView<.body = body> { id: id }
     if v is .arithmetic(.unary { op, value }) do {
         return null while op != RawOp.not_op;
@@ -88,8 +88,8 @@ fn relation(body: *BodyIr<>, id: ExprId, depth: u32) -> ?Predicate {
             op == RawOp.int_ne => 5u8,
             op == RawOp.int_ge => 6u8,
             op == RawOp.scalar_eq
-                and body.ty_of(left)?.core == TermId.TY_BOOL
-                and body.ty_of(right)?.core == TermId.TY_BOOL => 2u8,
+                and body.ty_of(left)?.core == TermId.ty_bool
+                and body.ty_of(right)?.core == TermId.ty_bool => 2u8,
             else => return null,
         }
         return Predicate { left: operand(body, left)?, right: operand(body, right)?, allowed: bits }
@@ -294,10 +294,10 @@ fn conditional_write(when_true: ?bool, required: ?bool) -> !VerifyErr void {
     var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
     let decl = fc.ref.decls.add();
     var b = BodyIrBuilder<>.new(decl);
-    let ptr = TypeRef.pure_core(fc.ref.pool.alloc_term(RawTermTag.pointer, TermId.TY_U32.raw_u32()));
-    let bit = TypeRef.pure_core(TermId.TY_BOOL);
-    let effects = TypeRef.pure_core(TermId.TY_MEMORY_EFFECT);
-    let void_ty = TypeRef.pure_core(TermId.TY_UNIT);
+    let ptr = TypeRef.pure_core(fc.ref.pool.alloc_term(RawTermTag.pointer, TermId.ty_u32.raw_u32()));
+    let bit = TypeRef.pure_core(TermId.ty_bool);
+    let effects = TypeRef.pure_core(TermId.ty_memory_effect);
+    let void_ty = TypeRef.pure_core(TermId.ty_unit);
     let p = b.push_local(memory_tests.param(ptr)).unwrap();
     let flag = b.push_local(memory_tests.param(bit)).unwrap();
     let source = b.local_read(p).unwrap();
@@ -306,7 +306,7 @@ fn conditional_write(when_true: ?bool, required: ?bool) -> !VerifyErr void {
             .push_expr(
                 RawOp.mem_ref_cell_view,
                 pack2(source.raw_u32(), u32.MAX),
-                TypeRef.pure_core(TermId.TY_MEMORY_VIEW),
+                TypeRef.pure_core(TermId.ty_memory_view),
             );
     let args = [BodyOperand.expr(cell), .word(u32.MAX)];
     let read_op = b.packet_expr(RawOp.mem_effect_atomic, .word(0u32), args.as_slice(), effects).unwrap();
@@ -331,7 +331,7 @@ fn conditional_write(when_true: ?bool, required: ?bool) -> !VerifyErr void {
     b.set_contracts(contract).unwrap();
     let arg = b.local_read(flag).unwrap();
     let location = b.local_read(p).unwrap();
-    let n = b.push_expr(RawOp.lit_u64, 7u64, TypeRef.pure_core(TermId.TY_U32));
+    let n = b.push_expr(RawOp.lit_u64, 7u64, TypeRef.pure_core(TermId.ty_u32));
     let store = b.push_expr(RawOp.write_ptr, pack2(location.raw_u32(), n.raw_u32()), void_ty);
     let root = if when_true is yes? do {
         let other_arm = b.push_expr(RawOp.unit, 0u64, void_ty);

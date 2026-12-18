@@ -34,7 +34,7 @@ test paged_lane_allocates_only_active_storage_and_keeps_payloads_whole {
         data.push(i.as(u32));
         data.push(count.as(u32));
         for _ in 0usize..count {
-            data.push(TermId.TY_I16.raw_u32());
+            data.push(TermId.ty_i16.raw_u32());
         }
         let id = pool.intern(RawTermTag.normal_form_type, 0u32, data.as_slice()).unwrap();
         ids.push(id);
@@ -47,7 +47,7 @@ test paged_lane_allocates_only_active_storage_and_keeps_payloads_whole {
         std.panic.assert_eq(pool.extra_slice(id).len_usize(), n + 2usize);
         std.panic.assert(pool.extra_word(id, n + 2usize).is_none());
         for j in 2usize..n + 2usize {
-            std.panic.assert_eq(pool.extra_word(id, j), TermId.TY_I16.raw_u32());
+            std.panic.assert_eq(pool.extra_word(id, j), TermId.ty_i16.raw_u32());
         }
     }
     std.panic.assert_eq(pool.data_of(first), 87u32);
@@ -65,7 +65,7 @@ impl Task for LaneJob {
         let local = PoolLocal.new(7u8).unwrap();
         for i in 0u32..257u32 {
             let head = self.group * 257u32 + i;
-            let payload = [head, 2u32, TermId.TY_U8.raw_u32(), TermId.TY_U64.raw_u32()];
+            let payload = [head, 2u32, TermId.ty_u8.raw_u32(), TermId.ty_u64.raw_u32()];
             let own =
                 self.target.intern(RawTermTag.normal_form_type, 0u32, payload.as_slice(), .local = local);
             std.panic.assert_eq(self.target.extra_word(own, 0usize), head);
@@ -73,8 +73,8 @@ impl Task for LaneJob {
             let last = TermId.pack(7u8, (limit - 1usize).as(u32)).unwrap();
             std.panic.assert_eq(self.target.tag_of(last), RawTermTag.normal_form_type);
             std.panic.assert_eq(self.target.extra_word(last, 1usize), 2u32);
-            std.panic.assert_eq(self.target.extra_word(last, 2usize), TermId.TY_U8.raw_u32());
-            std.panic.assert_eq(self.target.extra_word(last, 3usize), TermId.TY_U64.raw_u32());
+            std.panic.assert_eq(self.target.extra_word(last, 2usize), TermId.ty_u8.raw_u32());
+            std.panic.assert_eq(self.target.extra_word(last, 3usize), TermId.ty_u64.raw_u32());
         }
         Control.proceed
     }
@@ -96,7 +96,7 @@ test readers_observe_complete_rows_during_shared_lane_growth {
     for i in 0usize..pool.lane_len(7u8) {
         let id = TermId.pack(7u8, i.as(u32)).unwrap();
         let head = pool.extra_word(id, 0usize).unwrap();
-        let payload = [head, 2u32, TermId.TY_U8.raw_u32(), TermId.TY_U64.raw_u32()];
+        let payload = [head, 2u32, TermId.ty_u8.raw_u32(), TermId.ty_u64.raw_u32()];
         std.panic.assert_eq(pool.intern(RawTermTag.normal_form_type, 0u32, payload.as_slice()), id);
     }
     std.panic.assert_eq(pool.local_term_count(), 64usize);
@@ -114,7 +114,7 @@ impl Task for MountJob {
         let pool = self.target;
         let symbol = SymId.new(18u32).unwrap();
         let tag = RawTermTag.val_symbol;
-        let fields = [1u32, symbol.raw_u32(), TermId.TY_I32.raw_u32()];
+        let fields = [1u32, symbol.raw_u32(), TermId.ty_i32.raw_u32()];
 
         if self.lane < 128u8 {
             let local = PoolLocal.new(self.lane).unwrap();
@@ -129,7 +129,7 @@ impl Task for MountJob {
             return Control.proceed;
         }
         var table = Vec<SymId>.new();
-        table.push(SymId.EMPTY);
+        table.push(SymId.empty);
         table.push(symbol);
 
         let image =

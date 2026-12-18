@@ -124,7 +124,7 @@ impl:drops Lower {
             for i in 0usize..self.out.*.locals.len() {
                 let t = self.out.*.locals.get(i).unwrap();
                 let local = LocalMeta {
-                    name: SymId.EMPTY,
+                    name: SymId.empty,
                     ty: t,
                     is_mutable: false,
                     is_env_param: true,

@@ -168,7 +168,7 @@ fn schedule(
 fn symbol_record(fc: *Fcu<>, text: str) -> DeclId {
     let sym = fc.strings.intern(text).unwrap();
     let decl = fc.decls.add(.name = sym, .exported = true);
-    let words = [1u32, sym.raw_u32(), TermId.TY_I32.raw_u32()];
+    let words = [1u32, sym.raw_u32(), TermId.ty_i32.raw_u32()];
     let record = fc.pool.intern_checked(RawTermTag.record, 0u32, words.as_slice()).unwrap();
     let fields =
         [
@@ -186,7 +186,7 @@ fn check_symbol_record(fc: *Fcu<>, lane: u8, text: str) -> !FlimgErr TermId {
     std.panic.assert_eq(fc.metadata(decl)!.name, sym);
     let term = fc.signature(decl)!.unwrap().term();
     std.panic.assert_eq(fc.pool.extra_word(term, 1usize), sym.raw_u32());
-    let fields = [1u32, sym.raw_u32(), TermId.TY_I32.raw_u32()];
+    let fields = [1u32, sym.raw_u32(), TermId.ty_i32.raw_u32()];
     std.panic.assert_eq(fc.pool.intern_checked(RawTermTag.record, 0u32, fields.as_slice()).unwrap(), term);
     std.panic.assert_eq(fc.field_type(decl, 0usize), fc.pool.alloc_term(RawTermTag.val_str, sym.raw_u32()));
     std
@@ -235,7 +235,7 @@ fn produce(path: str, workers: usize) -> !FlimgErr Tuple<Digest256, Digest128, D
                 .decls
                 .set_signature(record, luna_pool.TypeId.from_term(producer.ref.pool, frame).unwrap()),
         );
-    let fields = [TermId.TY_U8, TermId.TY_U32];
+    let fields = [TermId.ty_u8, TermId.ty_u32];
     std.panic.assert(producer.ref.decls.set_fields(record, fields.as_slice()));
 
     var layouts = PoolLayoutWorld<>.new(producer.ref.pool);
@@ -250,7 +250,7 @@ fn produce(path: str, workers: usize) -> !FlimgErr Tuple<Digest256, Digest128, D
     let stable = ids.abi_type_id(ty).unwrap();
 
     var index = ImplIndexBuilder.new();
-    let types = [TermId.TY_U32];
+    let types = [TermId.ty_u32];
     let associated = index.terms(types.as_slice());
     let entry = ImplEntry {
         impl_decl: implementation,
@@ -381,7 +381,7 @@ fn consume(path: str, key: Digest256, stable: Digest128, summary_hash: Digest128
 
     let normalized =
         normalize_assoc_type(pt.ref, ty, proto, 0u16, .runtime_phase, overlay.ref, arena.ref, ptc.ref);
-    std.panic.assert_eq(normalized, .normalized(TypeRef.pure_core(TermId.TY_U32)));
+    std.panic.assert_eq(normalized, .normalized(TypeRef.pure_core(TermId.ty_u32)));
 
     let image = consumer.image(128u8).unwrap();
     std.panic.assert_eq(image.verified_chunks(), hot);
@@ -441,7 +441,7 @@ fn extend_package(source: str, key: Digest256, output: str) -> !FlimgErr Digest2
     let owner = fc.ref.decls.add(.name = symbol, .exported = true);
     let impl_id = fc.ref.decls.add();
     let batch = fc.ref.pool.alloc_term(RawTermTag.nominal_nullary, owner.raw_u32());
-    let fields = [TermId.TY_U8, original];
+    let fields = [TermId.ty_u8, original];
     std.panic.assert(fc.ref.decls.set_fields(owner, fields.as_slice()));
     std
         .panic

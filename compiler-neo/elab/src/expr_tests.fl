@@ -71,24 +71,24 @@ test typed_loop_edges_and_conditionals_from_real_hir {
     let example =
         "fn f() -> u32 { var n = 8u32; var a = 0u32; while n > 0u32 { a += n; n -= 1u32; } if a > 0 { "
         "a } else { 0 } }";
-    let body = generate(example, TermId.TY_U32, code.ref).unwrap();
+    let body = generate(example, TermId.ty_u32, code.ref).unwrap();
     std.panic.assert_eq(code, 0u16);
     std.panic.assert(contains(body.ref, RawOp.int_add));
     std.panic.assert(contains(body.ref, RawOp.assign_local));
     std.panic.assert(contains(body.ref, RawOp.loop_op));
     std.panic.assert(contains(body.ref, RawOp.break_op));
-    std.panic.assert_eq(body.ty_of(body.root.unwrap()).unwrap().core, TermId.TY_U32);
+    std.panic.assert_eq(body.ty_of(body.root.unwrap()).unwrap().core, TermId.ty_u32);
 }
 
 test typed_matrix_rejects_missing_arms_and_warns_about_shadowing {
     var code = 0u16;
-    let invalid = generate("fn f() -> u32 { true match { true => 3, } }", TermId.TY_U32, code.ref);
+    let invalid = generate("fn f() -> u32 { true match { true => 3, } }", TermId.ty_u32, code.ref);
     std.panic.assert(invalid matches error ElabErr.NotExhaustive);
     std.panic.assert_eq(code, 5104u16);
     let good =
         generate(
             "fn f() -> u32 { false match { true => 1, false => 2, _ => 3, } }",
-            TermId.TY_U32,
+            TermId.ty_u32,
             code.ref,
         )
             .unwrap();
@@ -100,12 +100,12 @@ test typed_matrix_rejects_missing_arms_and_warns_about_shadowing {
 
 test bidirectional_literal_bounds_and_lifting {
     var code = 0u16;
-    let body = generate("fn f() -> ?u8 { 255 }", TermId.TY_OPT_U8, code.ref).unwrap();
+    let body = generate("fn f() -> ?u8 { 255 }", TermId.ty_opt_u8, code.ref).unwrap();
     std.panic.assert(contains(body.ref, RawOp.optional_present));
-    let too_large = generate("fn f() -> u8 { 256 }", TermId.TY_U8, code.ref);
+    let too_large = generate("fn f() -> u8 { 256 }", TermId.ty_u8, code.ref);
     std.panic.assert(too_large matches error ElabErr.TypeMismatch);
     std.panic.assert_eq(code, 5101u16);
-    let unrelated = generate("fn f() -> bool { 1i32 + 2i32 }", TermId.TY_BOOL, code.ref);
+    let unrelated = generate("fn f() -> bool { 1i32 + 2i32 }", TermId.ty_bool, code.ref);
     std.panic.assert(unrelated matches error ElabErr.TypeMismatch);
 }
 
@@ -251,7 +251,7 @@ test sibling_lambda_waits_for_generic_argument {
             code.ref,
         )
             .unwrap();
-    std.panic.assert_eq(b.ty_of(b.root.unwrap()).unwrap().core, TermId.TY_I32);
+    std.panic.assert_eq(b.ty_of(b.root.unwrap()).unwrap().core, TermId.ty_i32);
     std.panic.assert(contains(b.ref, RawOp.closure));
     let invalid =
         program(
@@ -505,8 +505,8 @@ test trait_call_specializes_blanket_receiver_and_selects_concrete_impl {
             .unwrap();
     let chosen = b.witnesses_slice();
     std.panic.assert_eq(chosen.len(), 2usize);
-    std.panic.assert_eq(chosen[0usize].subject.core.*, TermId.TY_U64);
-    std.panic.assert_eq(chosen[1usize].subject.core.*, TermId.TY_I32);
+    std.panic.assert_eq(chosen[0usize].subject.core.*, TermId.ty_u64);
+    std.panic.assert_eq(chosen[1usize].subject.core.*, TermId.ty_i32);
     std.panic.assert_eq(chosen[0usize].impl_subst.len.*, 2u32);
     std.panic.assert_eq(chosen[1usize].impl_subst.len.*, 0u32);
     std.panic.assert(chosen[0usize].kind.* != chosen[1usize].kind.*);
@@ -582,7 +582,7 @@ test generic_instance_retains_the_inferred_argument_after_freeze {
         let v = luna_body_ir.BodyExprView<.body = b.ref> { id: luna_body_ir.ExprId.new(i.as(u32)).unwrap() }
         let .call(.function { decl: _, arguments }) = v else { continue; }
         std.panic.assert_eq(arguments.len(), 1usize);
-        std.panic.assert_eq(arguments.get(b.extra_slice(), 0usize).unwrap().core, TermId.TY_U64);
+        std.panic.assert_eq(arguments.get(b.extra_slice(), 0usize).unwrap().core, TermId.ty_u64);
         found = true;
     }
     std.panic.assert(found);
@@ -730,7 +730,7 @@ test comptime_receiver_rebinding_requires_a_mutable_root_but_field_updates_do_no
             code.ref,
         )
             .unwrap();
-    std.panic.assert_eq(good.ty_of(good.root.unwrap()).unwrap().core, TermId.TY_U32);
+    std.panic.assert_eq(good.ty_of(good.root.unwrap()).unwrap().core, TermId.ty_u32);
 }
 
 test prefix_catch_does_not_supply_a_fallback {
@@ -895,9 +895,9 @@ fn guarded(body: *BodyIr<>, kind: RawOp) -> luna_body_ir.ExprId {
         let view = luna_body_ir.BodyExprView<.body = body> { id: id }
         let .control_flow(.branch { condition, yes, no: null }) = view else { continue; }
         continue while body.ops_slice()[yes.index()].* != kind;
-        std.panic.assert_eq(body.ty_of(condition).unwrap().core, TermId.TY_BOOL);
-        std.panic.assert_eq(body.ty_of(yes).unwrap().core, TermId.TY_NORETURN);
-        std.panic.assert_eq(body.ty_of(id).unwrap().core, TermId.TY_VOID);
+        std.panic.assert_eq(body.ty_of(condition).unwrap().core, TermId.ty_bool);
+        std.panic.assert_eq(body.ty_of(yes).unwrap().core, TermId.ty_noreturn);
+        std.panic.assert_eq(body.ty_of(id).unwrap().core, TermId.ty_void);
         std.panic.assert(condition.index() < yes.index());
         return yes;
     }
@@ -952,7 +952,7 @@ test guarded_resumptions_use_the_operations_result_type {
     let resuming = luna_body_ir
         .BodyExprView<.body = body.ref> { id: guarded(body.ref, RawOp.effect_resume) }
     let .effect_op(.resume_with(v)) = resuming else { std.panic.panic("missing resume"); }
-    std.panic.assert_eq(body.ref.ty_of(v).unwrap().core, TermId.TY_U32);
+    std.panic.assert_eq(body.ref.ty_of(v).unwrap().core, TermId.ty_u32);
     let bare =
         program(
             "effect tick(x:bool, catch k:Continuation) -> void; fn answer() { tick(true)# { tick(x,k) "
@@ -1258,7 +1258,7 @@ test method_binder_keeps_the_receiver_argument_distinct {
             code.ref,
         )
             .unwrap();
-    std.panic.assert_eq(b.ref.ty_of(b.root.unwrap()).unwrap().core, TermId.TY_U32);
+    std.panic.assert_eq(b.ref.ty_of(b.root.unwrap()).unwrap().core, TermId.ty_u32);
 }
 
 test inline_selectors_check_both_branches_and_freeze_only_the_chosen_residual {

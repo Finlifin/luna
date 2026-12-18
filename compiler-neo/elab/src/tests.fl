@@ -55,7 +55,7 @@ test algebraic_effect_local_suspend_and_resume_on_bounded_stack_pool {
 
 fn sample_non_replayable_trial() -> #[emit_diag, comptime_side_effect] ?u32 {
     let _ = comptime_side_effect(
-        ComptimeSideEffect.emit_compile_err { span: ItemRelSpan.SYNTHETIC, msg: SymId.EMPTY },
+        ComptimeSideEffect.emit_compile_err { span: ItemRelSpan.SYNTHETIC, msg: SymId.empty },
     )#! {
         _ => return null,
     }
@@ -129,9 +129,9 @@ test nested_trials_rollback_state_and_capture_diagnostics_without_refunding_work
     let first = unit.probe(false) do || -> #[emit_diag, comptime_side_effect] ?u32 {
         u.budgets.spend(3u64).unwrap();
         let _ = u.inf.fresh_meta(Sort.ty, ItemRelSpan.SYNTHETIC);
-        u.ptc.assume(.ty_eq(TermId.TY_I32, TermId.TY_U32));
+        u.ptc.assume(.ty_eq(TermId.ty_i32, TermId.ty_u32));
         u.overlay.mount_named_impl(DeclId.new(7u32).unwrap());
-        let _ = u.body.push_expr(RawOp.unit, 0u64, TypeRef.pure_core(TermId.TY_UNIT));
+        let _ = u.body.push_expr(RawOp.unit, 0u64, TypeRef.pure_core(TermId.ty_unit));
         u.slots.push(LocalIdx.new(0u32).unwrap());
         u.uninitialized.push(LocalIdx.new(0u32).unwrap());
         let nested = u
@@ -150,7 +150,7 @@ test nested_trials_rollback_state_and_capture_diagnostics_without_refunding_work
     std.panic.assert_eq(unit.body.body.expr_count(), 0usize);
     std.panic.assert(unit.slots.is_empty() and unit.uninitialized.is_empty());
     let winner = unit.probe(true) do || -> #[emit_diag, comptime_side_effect] ?u32 {
-        let _ = u.body.push_expr(RawOp.unit, 0u64, TypeRef.pure_core(TermId.TY_UNIT));
+        let _ = u.body.push_expr(RawOp.unit, 0u64, TypeRef.pure_core(TermId.ty_unit));
         7u32
     }
     std.panic.assert(winner.unwrap() matches .succeeded(7u32));
@@ -208,7 +208,7 @@ test goal_can_suspend_again_and_trial_rollback_reclaims_the_stack {
 test vm_callback_inside_a_probe_rolls_back_before_publication {
     var unit = UnitElab<>.new(DeclId.new(1u32).unwrap());
     let u = unit.ref;
-    let op = ComptimeSideEffect.emit_compile_warn { span: ItemRelSpan.SYNTHETIC, msg: SymId.EMPTY }
+    let op = ComptimeSideEffect.emit_compile_warn { span: ItemRelSpan.SYNTHETIC, msg: SymId.empty }
     let span = DiagSpan.new(source_map.FileId.from_raw(0u32).unwrap(), 0u32, 1u32);
     let blocked = unit.probe(true) do || -> #[emit_diag, comptime_side_effect] ?u32 {
         var events = Vec<host.Event>.new();

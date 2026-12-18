@@ -239,7 +239,7 @@ impl:tests Vm {
 
             return ComptimeVal.UNIT;
         }
-        let value = self.unpack(v, TermId.TY_ANY)!;
+        let value = self.unpack(v, TermId.ty_any)!;
 
         if op == RawPatOp.lit_inline {
             return ComptimeVal.from_bool(value.as_bool() == (hi == 1u32)) while raw == 0u32;
@@ -251,9 +251,9 @@ impl:tests Vm {
 
         if op == RawPatOp.lit_term {
             let term? = TermId.from_raw(raw) else { return error ComptimeErr.InvalidBody; }
-            let rhs = self.unpack(ComptimeVal.from_term_id(term), TermId.TY_ANY)!;
+            let rhs = self.unpack(ComptimeVal.from_term_id(term), TermId.ty_any)!;
 
-            return self.binary(81u8, value, rhs, TermId.TY_BOOL);
+            return self.binary(81u8, value, rhs, TermId.ty_bool);
         }
         if (op matches .nominal_type or .normal_form) {
             let term? = value.as_term_id() else { return ComptimeVal.FALSE; }

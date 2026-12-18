@@ -55,9 +55,9 @@ impl:arithmetic Vm {
             wide.is_wide(a)
                 or wide.is_wide(b)
                 or self.extended(ty)
-                or ty == TermId.TY_INTEGER
-                or ty == TermId.TY_I128
-                or ty == TermId.TY_U128
+                or ty == TermId.ty_integer
+                or ty == TermId.ty_i128
+                or ty == TermId.ty_u128
                 or self.pool.*.tag_of(ty) == luna_pool.RawTermTag.primitive_bitvec
         {
             return self.big_op(op, a, b, ty);

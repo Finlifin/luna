@@ -99,13 +99,13 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         let key = if terms.is_empty() {
             0u32
         } else {
-            fc.pool.effect_result(TermId.TY_VOID, id, terms.as_slice()).raw_u32()
+            fc.pool.effect_result(TermId.ty_void, id, terms.as_slice()).raw_u32()
         }
 
         let specialized = if terms.is_empty() {
             sig
         } else {
-            self.member_signature(sig, id, ty(TermId.TY_VOID), subst.as_slice())!
+            self.member_signature(sig, id, ty(TermId.ty_void), subst.as_slice())!
         }
         Operation { id: id, key: key, sig: specialized, abi: abi, count: count, catch_index: continuation }
     }
@@ -219,7 +219,7 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         let target = self.child(self.node(source), 0usize)!;
         let explicit = self.kind(target) == .nf_call;
         let head = if explicit { self.child(self.node(target), 0usize)! } else { target }
-        let name = self.node(head).name.unwrap_or(SymId.EMPTY);
+        let name = self.node(head).name.unwrap_or(SymId.empty);
         return null while self.local(name).is_some();
 
         let d? = sigs.reference(fc, self.input.*, head, name) else { return null; }
@@ -377,9 +377,9 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         let args = [subject];
         let sig = self.member_signature(self.signature(decl)!, decl, subject, args.as_slice())!;
         let target = self.callable(sig).ok_or(ElabErr.InvalidCall)!;
-        let buffer = self.pointer_to(ty(TermId.TY_U8));
-        let size = ty(TermId.TY_USIZE);
-        let result = if acquiring { buffer } else { ty(TermId.TY_VOID) }
+        let buffer = self.pointer_to(ty(TermId.ty_u8));
+        let size = ty(TermId.ty_usize);
+        let result = if acquiring { buffer } else { ty(TermId.ty_void) }
         let inputs =
             [
                 self.pointer_to(subject),

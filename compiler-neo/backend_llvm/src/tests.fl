@@ -37,11 +37,11 @@ fn config(opt: u8, artifact: ArtifactKind) -> CodegenConfig {
 
 fn plan(pool: *SemanticPool<>, cfg: CodegenConfig) -> CguPlan {
     let owner = cfg.entry.unwrap();
-    let ty = TypeId.from_term(pool, TermId.TY_U32).unwrap();
+    let ty = TypeId.from_term(pool, TermId.ty_u32).unwrap();
     var unit =
         IirUnit<>
             .new(
-                MonoKey { decl: owner, type_args: ExtraSlice.EMPTY, env_shape: RuntimeEnvShapeId.EMPTY },
+                MonoKey { decl: owner, type_args: ExtraSlice.EMPTY, env_shape: RuntimeEnvShapeId.empty },
                 PhysicalCodegenKey {
                     decl: owner,
                     erased_abi_args: Digest128.ZERO,
@@ -56,7 +56,7 @@ fn plan(pool: *SemanticPool<>, cfg: CodegenConfig) -> CguPlan {
                 RawIirOp.lit_u64,
                 43u64,
                 ty,
-                RuntimeEnvId.EMPTY,
+                RuntimeEnvId.empty,
                 ItemRelSpan.direct(3u32, 2u32).unwrap(),
             );
     unit.root = id;
@@ -177,15 +177,15 @@ fn companion_symbol(
 fn signed_operation(op: luna_body_ir.RawOp, x: i64, y: i64, expected: i32) {
     var pool = SemanticPool<>.new();
     var u = emit_data.test_unit(pool.ref);
-    u.return_ty = TypeId.from_term(pool.ref, TermId.TY_I32).unwrap();
+    u.return_ty = TypeId.from_term(pool.ref, TermId.ty_i32).unwrap();
     u.behavior.terminates = true;
     let span = ItemRelSpan.direct(1u32, 1u32).unwrap();
-    let a = u.append(RawIirOp.lit_i64, x'bitvec.as(u64), u.return_ty, RuntimeEnvId.EMPTY, span);
-    let b = u.append(RawIirOp.lit_i64, y'bitvec.as(u64), u.return_ty, RuntimeEnvId.EMPTY, span);
+    let a = u.append(RawIirOp.lit_i64, x'bitvec.as(u64), u.return_ty, RuntimeEnvId.empty, span);
+    let b = u.append(RawIirOp.lit_i64, y'bitvec.as(u64), u.return_ty, RuntimeEnvId.empty, span);
     let args = [a, b];
     let flags = [op.code().as(u32), 0u32];
     let data = u.encode(args.as_slice(), flags.as_slice());
-    u.root = u.append(RawIirOp.int_binary, data, u.return_ty, RuntimeEnvId.EMPTY, span);
+    u.root = u.append(RawIirOp.int_binary, data, u.return_ty, RuntimeEnvId.empty, span);
     emit_data.execute(pool.ref, u, expected);
 }
 

@@ -59,8 +59,8 @@ test distinct_rows_and_summary_slices {
     let fcu = Fcu<>.new(TargetSpec.host_x86_64_linux());
     let values = [2u32, 3u32, 2u32, 3u32];
     let rows = values.as_slice();
-    std.panic.assert(luna_pool.ErrorRowId.from_term(fcu.ref.pool, TermId.VAL_EMPTY_EFFECT_ROW).is_none());
-    std.panic.assert(luna_pool.EffectRowId.from_term(fcu.ref.pool, TermId.VAL_EMPTY_ERROR_ROW).is_none());
+    std.panic.assert(luna_pool.ErrorRowId.from_term(fcu.ref.pool, TermId.val_empty_effect_row).is_none());
+    std.panic.assert(luna_pool.EffectRowId.from_term(fcu.ref.pool, TermId.val_empty_error_row).is_none());
     var cert = FnVerificationSummary.new(luna_pool.ErrorRowId.EMPTY, luna_pool.EffectRowId.EMPTY);
     cert.footprint = ExtraSlice.new(0u32, 2u32).unwrap();
     let a = cert.seal(fcu.ref.pool, rows).unwrap();
@@ -75,8 +75,8 @@ test distinct_rows_and_summary_slices {
 }
 
 fn publish_declarations(dir: str) -> !FlimgErr void {
-    let sig = TermId.TY_I32;
-    let fields = [TermId.TY_U8, sig];
+    let sig = TermId.ty_i32;
+    let fields = [TermId.ty_u8, sig];
     let offsets = [0u64, 4u64];
     let target = TargetSpec.host_x86_64_linux();
     let caller = AnalUnit.of(.fn_body, 1u32);
@@ -190,7 +190,7 @@ test bucket_partitions_and_freeze_order {
     var e = ImplEntry {
         impl_decl: DeclId.new(2u32).unwrap(),
         trait_decl: id,
-        subject: TermId.TY_U8,
+        subject: TermId.ty_u8,
         phase: .runtime,
     }
     std.panic.assert(index.add(BLANKET, e));
@@ -233,7 +233,7 @@ test arena_backed_mounted_pool {
                     .decls
                     .set_signature(
                         decl,
-                        luna_pool.TypeId.from_term(producer.ref.pool, TermId.TY_BOOL).unwrap(),
+                        luna_pool.TypeId.from_term(producer.ref.pool, TermId.ty_bool).unwrap(),
                     ),
             );
         producer.export_flimg(PackageId.new(1u16).unwrap(), path.as_str()).unwrap()
@@ -243,7 +243,7 @@ test arena_backed_mounted_pool {
         _ => std.panic.panic("mount arena"),
     }
     let sig = consumer.signature(DeclId.new(0u32).unwrap()).unwrap();
-    std.panic.assert_eq(sig.unwrap().term(), TermId.TY_BOOL);
+    std.panic.assert_eq(sig.unwrap().term(), TermId.ty_bool);
     std.fs.remove_file(path.as_str())! {
         _ => std.panic.panic("cleanup"),
     }

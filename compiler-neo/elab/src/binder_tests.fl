@@ -92,12 +92,12 @@ test associated_value_specializes_a_function_without_binding_its_ordinary_argume
     fc.ref.impl_index.* = builder.freeze();
     let entry = fc.ref.impl_index.entry(0usize).unwrap();
     let value = fc.impl_term(0u8, entry.assoc_types.start_usize()).unwrap();
-    let args = [luna_pool.TypeRef.pure_core(TermId.TY_BOOL)];
+    let args = [luna_pool.TypeRef.pure_core(TermId.ty_bool)];
     let bound = fc.ref.pool.subst_term(value, args.as_slice()).core;
     std.panic.assert_eq(fc.ref.pool.tag_of(bound), RawTermTag.val_fn);
     std.panic.assert_eq(fc.ref.pool.extra_word(bound, 0usize), owner.raw_u32());
     std.panic.assert_eq(fc.ref.pool.extra_word(bound, 1usize), 1u32);
-    std.panic.assert_eq(fc.ref.pool.extra_word(bound, 2usize), TermId.TY_BOOL.raw_u32());
+    std.panic.assert_eq(fc.ref.pool.extra_word(bound, 2usize), TermId.ty_bool.raw_u32());
 }
 
 test builtin_overloads_keep_decl_identity_and_type_constants_keep_their_sort {
@@ -124,7 +124,7 @@ test builtin_overloads_keep_decl_identity_and_type_constants_keep_their_sort {
         }
         let term = value.unwrap();
         if i == 0usize {
-            std.panic.assert_eq(term, TermId.TY_ANY);
+            std.panic.assert_eq(term, TermId.ty_any);
         } else {
             std.panic.assert_eq(fc.ref.pool.tag_of(term), RawTermTag.val_fn_nullary);
             std.panic.assert_eq(fc.ref.pool.data_of(term), id.raw_u32());
@@ -206,6 +206,6 @@ test nominal_and_alias_bindings_shadow_primitive_spellings {
     let input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
     let wrapped = registered_signature(fc.ref, input, "Wrapped");
     std.panic.assert_eq(wrapped, registered_signature(fc.ref, input, "Float"));
-    std.panic.assert(wrapped != TermId.TY_FLOAT);
-    std.panic.assert_eq(registered_signature(fc.ref, input, "Count"), TermId.TY_U32);
+    std.panic.assert(wrapped != TermId.ty_float);
+    std.panic.assert_eq(registered_signature(fc.ref, input, "Count"), TermId.ty_u32);
 }

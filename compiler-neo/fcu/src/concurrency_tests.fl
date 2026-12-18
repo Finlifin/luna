@@ -423,7 +423,7 @@ impl Task for Rendezvous {
             .panic
             .assert_eq(
                 pt.ensure_unit(key(0u32), |_p, _u| value(99u32)).unwrap(),
-                value(luna_pool.TermId.TY_U32.raw_u32()),
+                value(luna_pool.TermId.ty_u32.raw_u32()),
             );
         Control.proceed
     }
@@ -440,7 +440,7 @@ test parked_worker_steals_without_leaking_observations {
                 .decls
                 .set_signature(
                     id,
-                    luna_pool.TypeId.from_term(fc.ref.pool, luna_pool.TermId.TY_U32).unwrap(),
+                    luna_pool.TypeId.from_term(fc.ref.pool, luna_pool.TermId.ty_u32).unwrap(),
                 ),
         );
     let gate = Barrier.new(2usize);
@@ -462,7 +462,7 @@ test parked_worker_steals_without_leaking_observations {
 test serial_root_drain_rejects_non_roots_and_reuses_completed_slots {
     var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
     let decl = fc.ref.decls.add();
-    let mut_ty = luna_pool.TermId.TY_U8;
+    let mut_ty = luna_pool.TermId.ty_u8;
     std
         .panic
         .assert(fc.ref.decls.set_signature(decl, luna_pool.TypeId.from_term(fc.ref.pool, mut_ty).unwrap()));
@@ -486,7 +486,7 @@ test serial_root_drain_rejects_non_roots_and_reuses_completed_slots {
                 .decls
                 .set_signature(
                     decl,
-                    luna_pool.TypeId.from_term(fc.ref.pool, luna_pool.TermId.TY_U64).unwrap(),
+                    luna_pool.TypeId.from_term(fc.ref.pool, luna_pool.TermId.ty_u64).unwrap(),
                 ),
         );
     std.panic.assert(pt.run_ready());

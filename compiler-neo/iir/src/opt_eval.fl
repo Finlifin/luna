@@ -23,7 +23,7 @@ pure fn clipped(value: u64, width: u32) -> u64 {
 }
 
 fn logical_width(pool: *SemanticPool<>, ty: TermId) -> ?u32 {
-    return 1u32 while ty == TermId.TY_BOOL;
+    return 1u32 while ty == TermId.ty_bool;
     return pool.data_of(ty) while pool.tag_of(ty) == RawTermTag.primitive_bitvec;
     pool.integer_shape(ty)?.width.as(u32)
 }

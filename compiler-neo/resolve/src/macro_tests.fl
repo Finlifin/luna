@@ -10,7 +10,7 @@ use std.prelude.*;
 
 fn site(kind: MacroCallKind, item: bool) -> MacroCallSite {
     MacroCallSite {
-        name: SymId.EMPTY,
+        name: SymId.empty,
         kind: kind,
         span: DiagSpan.new(FileId.from_raw(0u32).unwrap(), 0u32, 0u32),
         in_item_position: item,

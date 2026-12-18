@@ -206,7 +206,7 @@ impl MetaSession {
         let ty = self.binding(binding).ok_or(ComptimeErr.InvalidQuote)!;
         let expected = self.port(expr, name)!;
         return error ComptimeErr.InvalidQuote while expected != ty
-            and expected != TypeRef.pure_core(TermId.TY_ANY);
+            and expected != TypeRef.pure_core(TermId.ty_any);
         let row = self.fragment(expr).unwrap();
         let value = row.result.*;
         let missing = row.unbound.*;
@@ -244,7 +244,7 @@ impl MetaSession {
         let result = row.result.*;
         let step = self.index(self.steps.len())!;
         if test_only {
-            return error ComptimeErr.InvalidQuote while result != TypeRef.pure_core(TermId.TY_BOOL);
+            return error ComptimeErr.InvalidQuote while result != TypeRef.pure_core(TermId.ty_bool);
             self.steps.push(.check(expr));
             return (step, null);
         }

@@ -226,7 +226,7 @@ test resolved_intrinsics_collapse_duplicates_and_reject_conflicting_bindings {
     let key = luna_iir.MonoKey {
         decl: id,
         type_args: ExtraSlice.EMPTY,
-        env_shape: luna_iir.RuntimeEnvShapeId.EMPTY,
+        env_shape: luna_iir.RuntimeEnvShapeId.empty,
     }
     let physical = luna_iir.PhysicalCodegenKey {
         decl: id,
@@ -234,9 +234,9 @@ test resolved_intrinsics_collapse_duplicates_and_reject_conflicting_bindings {
         env_abi_kind: .zero_default_alloc,
         dispatch_hash: luna_base.Digest128.ZERO,
     }
-    let ty = luna_pool.TypeId.from_term(pool.ref, TermId.TY_U32).unwrap();
+    let ty = luna_pool.TypeId.from_term(pool.ref, TermId.ty_u32).unwrap();
     var unit = IirUnit<>.new(key, physical, ty);
-    let env = luna_pool.RuntimeEnvId.EMPTY;
+    let env = luna_pool.RuntimeEnvId.empty;
     let span = luna_base.ItemRelSpan.direct(1u32, 1u32).unwrap();
     let values = [unit.append(RawIirOp.lit_u64, 47u64, ty, env, span)];
     let variants = [5u32, 2u32, 5u32, 5u32];
@@ -353,7 +353,7 @@ fn collect_locals(
             ordinal += 1u32;
         }
 
-        let name = if local.is_comptime or local.is_env_param { SymId.EMPTY } else { local.name }
+        let name = if local.is_comptime or local.is_env_param { SymId.empty } else { local.name }
         table
             .locals
             .push(

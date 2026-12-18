@@ -161,7 +161,7 @@ where
                     item_tag: kind,
                     node: id,
                     body: body,
-                    name: key.unwrap_or(SymId.EMPTY),
+                    name: key.unwrap_or(SymId.empty),
                     module: frame.module,
                     lexical_parent: frame.parent,
                     visibility: vis,

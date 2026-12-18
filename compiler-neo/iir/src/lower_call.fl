@@ -99,7 +99,7 @@ impl:calls Lower {
         }
 
         let n = if named { args.len / 2u32 } else { args.len }
-        var runtime = RuntimeEnvId.EMPTY;
+        var runtime = RuntimeEnvId.empty;
         var delivered = Vec<ExprId>.new();
         var carried = Vec<luna_pool.RuntimeAtom>.new();
 
@@ -110,7 +110,7 @@ impl:calls Lower {
         if op == RawIirOp.call_direct {
             let frozen = reference match {
                 .call(.function { decl: _, arguments }) => arguments.runtime,
-                _ => RuntimeEnvId.EMPTY,
+                _ => RuntimeEnvId.empty,
             }
 
             runtime = self.runtime_arguments(f, env, frozen, carried.as_slice(), delivered.ref)!;
@@ -367,14 +367,14 @@ impl:calls Lower {
         let word = pool.extra_word(result, 0usize).ok_or(IirVerifyErr.MalformedTypeRef)!;
         let success = TermId.from_raw(word).ok_or(IirVerifyErr.MalformedTypeRef)!;
         let yes = TypeId.from_term(pool, success).ok_or(IirVerifyErr.MalformedTypeRef)!;
-        let boolean = TypeId.from_term(pool, TermId.TY_BOOL).unwrap();
+        let boolean = TypeId.from_term(pool, TermId.ty_bool).unwrap();
         let env = unit.env_of(id).unwrap();
         let edges = [id];
         let check = [1u32, 0u32];
         let payload = [2u32, 0u32];
         p.push(id);
         let a = unit.encode(edges.as_slice(), check.as_slice());
-        p.push(unit.append(RawIirOp.error_wrap, a, boolean, RuntimeEnvId.EMPTY, f.span));
+        p.push(unit.append(RawIirOp.error_wrap, a, boolean, RuntimeEnvId.empty, f.span));
         let b = unit.encode(edges.as_slice(), payload.as_slice());
         p.push(unit.append(RawIirOp.error_wrap, b, yes, env, f.span));
     }
@@ -390,9 +390,9 @@ impl:calls Lower {
                     let contract = self.allocation.*.ok_or(IirVerifyErr.ErrorEffectAbiMismatch)!;
                     if conversion == 1u8 and ty == contract.allocation_error {
                         -- Evaluate the payload first, including side effects.
-                        let never = TypeId.from_term(self.fc.*.pool, TermId.TY_NORETURN).unwrap();
+                        let never = TypeId.from_term(self.fc.*.pool, TermId.ty_noreturn).unwrap();
                         let abort =
-                            self.out.*.append(RawIirOp.abort_oom, 0u64, never, RuntimeEnvId.EMPTY, f.span);
+                            self.out.*.append(RawIirOp.abort_oom, 0u64, never, RuntimeEnvId.empty, f.span);
                         p.push(source);
                         p.push(abort);
                         p.word(1u32);
@@ -468,7 +468,7 @@ impl:calls Lower {
         let pool = self.fc.*.pool;
         return error IirVerifyErr.MalformedTypeRef while key.has_runtime_env()
             or pool.tag_of(key.core) != RawTermTag.effect_qualified
-            or pool.extra_word(key.core, 0usize) != TermId.TY_VOID.raw_u32()
+            or pool.extra_word(key.core, 0usize) != TermId.ty_void.raw_u32()
             or pool.extra_word(key.core, 1usize) != 1u32
             or pool.extra_word(key.core, 2usize) != op
             or pool.extra_word(key.core, 3usize) == 0u32;

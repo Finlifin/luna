@@ -20,6 +20,7 @@ use match_plan.{DecisionKind, MatchArm, VariantDomain}
 use operands.BodyOperand;
 use std.mem.{AllocErr, ArenaAllocator, PoolAllocator}
 use std.prelude.*;
+use view_types.CaptureIdx;
 use views.BodyExprView;
 use wire.BodyWordSink;
 
@@ -33,13 +34,13 @@ test body_ir_niches_lazy_env_and_pattern_view {
 
     -- Lazy env column stays 0 bytes when all types have EMPTY RuntimeEnvId
     var col = TypeRefColumn<>.new();
-    col.push(TypeRef.pure_core(TermId.TY_I32));
+    col.push(TypeRef.pure_core(TermId.ty_i32));
     std.panic.assert(not col.has_envs_allocated());
     let env1 = RuntimeEnvId.new(1u32).unwrap();
-    col.push(TypeRef.with_env(TermId.TY_U8, env1));
+    col.push(TypeRef.with_env(TermId.ty_u8, env1));
     std.panic.assert(col.has_envs_allocated());
-    std.panic.assert_eq(col.get(0usize), TypeRef.pure_core(TermId.TY_I32));
-    std.panic.assert_eq(col.get(1usize), TypeRef.with_env(TermId.TY_U8, env1));
+    std.panic.assert_eq(col.get(0usize), TypeRef.pure_core(TermId.ty_i32));
+    std.panic.assert_eq(col.get(1usize), TypeRef.with_env(TermId.ty_u8, env1));
 
     -- StableVariantPatternView over BodyIr
     var builder = BodyIrBuilder<>.new(owner());
@@ -47,7 +48,7 @@ test body_ir_niches_lazy_env_and_pattern_view {
         builder
             .push_local(
                 LocalMeta {
-                    name: SymId.EMPTY,
+                    name: SymId.empty,
                     ty: num(),
                     is_mutable: false,
                     is_env_param: false,
@@ -71,9 +72,9 @@ test body_ir_niches_lazy_env_and_pattern_view {
 
 fn owner() -> DeclId = DeclId.new(1u32).unwrap();
 
-fn num() -> TypeRef = TypeRef.pure_core(TermId.TY_I32);
+fn num() -> TypeRef = TypeRef.pure_core(TermId.ty_i32);
 
-fn open_ty() -> TypeRef = TypeRef.with_env(TermId.TY_U8, RuntimeEnvId.new(2u32).unwrap());
+fn open_ty() -> TypeRef = TypeRef.with_env(TermId.ty_u8, RuntimeEnvId.new(2u32).unwrap());
 
 fn implementation() -> BodyWitnessRecord {
     BodyWitnessRecord {
@@ -117,7 +118,7 @@ test matrix_guard_and_stable_tag {
     var b = BodyIrBuilder<>.new(owner());
     let one = b.push_expr(RawOp.lit_i64, 1u64, num());
     let two = b.push_expr(RawOp.lit_i64, 2u64, num());
-    let cond = b.push_expr(RawOp.lit_bool, 1u64, TypeRef.pure_core(TermId.TY_BOOL));
+    let cond = b.push_expr(RawOp.lit_bool, 1u64, TypeRef.pure_core(TermId.ty_bool));
     let wild = b.push_pattern(RawPatOp.wild, 0u64);
     let a = b.variant_pattern(owner(), 0u32, Slice<PatId>.empty()).unwrap();
     let f = [wild];
@@ -162,7 +163,7 @@ test transactions_restore_all_rows {
         b
             .push_local(
                 LocalMeta {
-                    name: SymId.EMPTY,
+                    name: SymId.empty,
                     ty: open_ty(),
                     is_mutable: false,
                     is_comptime: false,
@@ -172,7 +173,7 @@ test transactions_restore_all_rows {
             )
             .unwrap();
     b
-        .push_env_param(RuntimeEnvParam { local: l, hole_index: 1u16, by_pointer: true, ty: TermId.TY_U8 })
+        .push_env_param(RuntimeEnvParam { local: l, hole_index: 1u16, by_pointer: true, ty: TermId.ty_u8 })
         .unwrap();
     let reads = b.local_read(l).unwrap();
     std.panic.assert_eq(b.body.ty_of(value), num());
@@ -345,7 +346,7 @@ test word_layout_and_relocations {
     let inputs = [open_ty()];
     let slot =
         b.install_witness(implementation(), inputs.as_slice(), Slice<RuntimeDelivery>.empty()).unwrap();
-    let t = b.push_expr(RawOp.lit_term, TermId.VAL_UNIT.raw_u32().as(u64), num());
+    let t = b.push_expr(RawOp.lit_term, TermId.val_unit.raw_u32().as(u64), num());
     let args = [t];
     let root = b.call_witness(slot, args.as_slice(), open_ty()).unwrap();
     let body = b.finish(root).unwrap();
@@ -359,10 +360,10 @@ test word_layout_and_relocations {
     std.panic.assert_eq(words[6usize].*, 2u32);
     std.panic.assert_eq(words[7usize].*, 2u32);
     std.panic.assert_eq(words[33usize].*, RawOp.call_trait_witness.code().as(u32));
-    std.panic.assert_eq(words[34usize].*, TermId.VAL_UNIT.raw_u32() + 10_000u32);
-    std.panic.assert_eq(words[38usize].*, TermId.TY_I32.raw_u32() + 10_000u32);
+    std.panic.assert_eq(words[34usize].*, TermId.val_unit.raw_u32() + 10_000u32);
+    std.panic.assert_eq(words[38usize].*, TermId.ty_i32.raw_u32() + 10_000u32);
     std.panic.assert_eq(words[41usize].*, 30_002u32);
-    std.panic.assert_eq(words[46usize].*, TermId.TY_U8.raw_u32() + 10_000u32);
+    std.panic.assert_eq(words[46usize].*, TermId.ty_u8.raw_u32() + 10_000u32);
     std.panic.assert_eq(words[47usize].*, 30_002u32);
     std.panic.assert_eq(words[51usize].*, 20_001u32);
 }
@@ -493,7 +494,7 @@ test typed_packets_validate_ids_and_relocate_cold_references {
     body.write_words(sink.ref).unwrap();
     let words = sink.words.as_slice();
     std.panic.assert_eq(words[44usize].*, 20_001u32);
-    std.panic.assert_eq(words[46usize].*, TermId.TY_U8.raw_u32() + 10_000u32);
+    std.panic.assert_eq(words[46usize].*, TermId.ty_u8.raw_u32() + 10_000u32);
     std.panic.assert_eq(words[47usize].*, 30_002u32);
     std.panic.assert_eq(words.len(), body.word_count());
 }
@@ -685,7 +686,7 @@ test hot_and_frozen_views_decode_typed_packets {
         b
             .push_local(
                 LocalMeta {
-                    name: SymId.EMPTY,
+                    name: SymId.empty,
                     ty: num(),
                     is_mutable: false,
                     is_env_param: false,
@@ -696,7 +697,7 @@ test hot_and_frozen_views_decode_typed_packets {
             .unwrap();
     let x = b.local_read(arg).unwrap();
     let add = b.binary(RawOp.int_add, x, x, num()).unwrap();
-    let yes = b.push_expr(RawOp.lit_bool, 1u64, TypeRef.pure_core(TermId.TY_BOOL));
+    let yes = b.push_expr(RawOp.lit_bool, 1u64, TypeRef.pure_core(TermId.ty_bool));
     let pair = [BodyOperand.expr(add), .expr(x)];
     let branch = b.packet_expr(RawOp.if_op, .expr(yes), pair.as_slice(), num()).unwrap();
     let params = [BodyOperand.word(1u32), .word(0u32), .local(arg)];
@@ -848,16 +849,16 @@ test projections_validate_constant_domains_before_materialization {
     var p = SemanticPool<>.new();
     var b = BodyIrBuilder<>.new(owner());
     let type_expr =
-        b.push_expr(RawOp.type_value, TermId.TY_I32.raw_u32().as(u64), TypeRef.pure_core(TermId.TY_TYPE));
-    let value_expr = b.push_expr(RawOp.comptime_value, TermId.VAL_INT_0.raw_u32().as(u64), num());
+        b.push_expr(RawOp.type_value, TermId.ty_i32.raw_u32().as(u64), TypeRef.pure_core(TermId.ty_type));
+    let value_expr = b.push_expr(RawOp.comptime_value, TermId.val_int_0.raw_u32().as(u64), num());
     let invalid =
         b
             .push_expr(
                 RawOp.type_value,
-                TermId.VAL_INT_0.raw_u32().as(u64),
-                TypeRef.pure_core(TermId.TY_TYPE),
+                TermId.val_int_0.raw_u32().as(u64),
+                TypeRef.pure_core(TermId.ty_type),
             );
-    let escaped = b.push_expr(RawOp.staged_value, pack2(TermId.TY_BOOL.raw_u32(), 1u32), open_ty());
+    let escaped = b.push_expr(RawOp.staged_value, pack2(TermId.ty_bool.raw_u32(), 1u32), open_ty());
     let ir = b.finish(type_expr).unwrap();
     let body = ir.ref;
     let t = BodyExprView<.body = body> { id: type_expr }
@@ -895,12 +896,12 @@ test projections_validate_constant_domains_before_materialization {
 test text_gate_tracks_parameter_and_expression_types_across_rollback {
     var b = BodyIrBuilder<>.new(owner());
     let mark = b.checkpoint();
-    let ty = TypeRef.pure_core(TermId.TY_STR);
+    let ty = TypeRef.pure_core(TermId.ty_str);
     let _ =
         b
             .push_local(
                 LocalMeta {
-                    name: SymId.EMPTY,
+                    name: SymId.empty,
                     ty: ty,
                     is_mutable: false,
                     is_env_param: false,
@@ -934,7 +935,7 @@ test pool_installation_keeps_bridge_references_on_distinct_edges {
 }
 
 test metadata_declaration_operands_relocate_and_positional_keys_stay_absent {
-    let object = TypeRef.pure_core(TermId.TY_OBJECT);
+    let object = TypeRef.pure_core(TermId.ty_object);
     var b = BodyIrBuilder<>.new(owner());
     let decl = b.push_expr(RawOp.reflect_unary, pack2(RawOp.DECL_ATTRIBUTES, 41u32), object);
     let row = [BodyOperand.absent, .expr(decl), .symbol(SymId.new(5u32).unwrap()), .expr(decl)];
@@ -1007,4 +1008,34 @@ test checked_rawpatop_wire_codes {
             std.panic.assert(i >= 23usize);
         }
     }
+}
+
+test dense_index_bounds {
+    std.panic.assert(CaptureIdx.from_index(0x7FFF_FFFFusize).is_some());
+    std.panic.assert(CaptureIdx.from_index(0x8000_0000usize).is_none());
+    std.panic.assert(ExprId.from_index(0x7FFF_FFFFusize).is_some());
+    std.panic.assert(ExprId.from_index(0x8000_0000usize).is_none());
+    std.panic.assert(PatId.from_index(0x7FFF_FFFFusize).is_some());
+    std.panic.assert(PatId.from_index(0x8000_0000usize).is_none());
+    std.panic.assert(LocalIdx.from_index(0x7FFF_FFFFusize).is_some());
+    std.panic.assert(LocalIdx.from_index(0x8000_0000usize).is_none());
+    std.panic.assert(MatchPlanIdx.from_index(0x7FFF_FFFFusize).is_some());
+    std.panic.assert(MatchPlanIdx.from_index(0x8000_0000usize).is_none());
+    std.panic.assert(WitnessIdx.from_index(0x7FFF_FFFFusize).is_some());
+    std.panic.assert(WitnessIdx.from_index(0x8000_0000usize).is_none());
+}
+
+test compact_index_layouts {
+    std.panic.assert_eq(Type.size_of(CaptureIdx), 4usize);
+    std.panic.assert_eq(Type.size_of(?CaptureIdx), Type.size_of(CaptureIdx));
+    std.panic.assert_eq(Type.size_of(ExprId), 4usize);
+    std.panic.assert_eq(Type.size_of(?ExprId), Type.size_of(ExprId));
+    std.panic.assert_eq(Type.size_of(PatId), 4usize);
+    std.panic.assert_eq(Type.size_of(?PatId), Type.size_of(PatId));
+    std.panic.assert_eq(Type.size_of(LocalIdx), 4usize);
+    std.panic.assert_eq(Type.size_of(?LocalIdx), Type.size_of(LocalIdx));
+    std.panic.assert_eq(Type.size_of(MatchPlanIdx), 4usize);
+    std.panic.assert_eq(Type.size_of(?MatchPlanIdx), Type.size_of(MatchPlanIdx));
+    std.panic.assert_eq(Type.size_of(WitnessIdx), 4usize);
+    std.panic.assert_eq(Type.size_of(?WitnessIdx), Type.size_of(WitnessIdx));
 }

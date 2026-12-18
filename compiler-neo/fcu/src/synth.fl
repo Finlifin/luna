@@ -79,7 +79,7 @@ fn count(pool: *SemanticPool<>, term: TermId) -> ?usize {
 fn symbol(pool: *SemanticPool<>, term: TermId) -> ?SymId {
     return null while pool.tag_of(term) != RawTermTag.val_symbol;
     let name = SymId.new(pool.data_of(term))?;
-    return null while name == SymId.EMPTY;
+    return null while name == SymId.empty;
     name
 }
 
@@ -104,9 +104,9 @@ impl SynthDefinition {
         }
 
         let packed = entry(pool, packet, 4usize)?;
-        return null while packed != TermId.VAL_TRUE and packed != TermId.VAL_FALSE;
+        return null while packed != TermId.val_true and packed != TermId.val_false;
         return null while alignment != 0u32
-            and (packed == TermId.VAL_TRUE or not alignment.is_power_of_two());
+            and (packed == TermId.val_true or not alignment.is_power_of_two());
         var seen = std.collections.HashSet<SymId>.new();
         var fields = Vec<TermId>.new();
 
@@ -128,7 +128,7 @@ impl SynthDefinition {
             names: names,
             fields: fields,
             alignment: alignment,
-            byte_packed: packed == TermId.VAL_TRUE,
+            byte_packed: packed == TermId.val_true,
         }
     }
 }
@@ -514,7 +514,7 @@ test synth_conflicts_do_not_publish_partial_keys_or_a_body {
             .push_expr(
                 luna_body_ir.RawOp.unit,
                 0u64,
-                luna_pool.TypeRef.pure_core(luna_pool.TermId.TY_VOID),
+                luna_pool.TypeRef.pure_core(luna_pool.TermId.ty_void),
             );
     std
         .panic
@@ -541,7 +541,7 @@ test synth_packet_follows_relocated_fields_and_rejects_conflicting_replay {
     var fc = fcu.Fcu<>.new(target);
     let d = fc.ref.decls.add();
     let name = fc.ref.strings.intern("size").unwrap();
-    let words = [1u32, name.raw_u32(), TermId.TY_U64.raw_u32()];
+    let words = [1u32, name.raw_u32(), TermId.ty_u64.raw_u32()];
     let packet = fc.ref.pool.intern(luna_pool.RawTermTag.val_record, 0u32, words.as_slice());
     let key = SynthDeclKey {
         owner_unit_id: d.raw_u32(),
@@ -567,6 +567,6 @@ test synth_packet_follows_relocated_fields_and_rejects_conflicting_replay {
     std.panic.assert_eq(loaded.key, key);
     let symbol = luna_base.SymId.new(client.ref.pool.extra_word(term, 1usize).unwrap()).unwrap();
     std.panic.assert_eq(client.ref.strings.get(symbol).unwrap(), "size");
-    std.panic.assert_eq(client.ref.pool.extra_word(term, 2usize).unwrap(), TermId.TY_U64.raw_u32());
+    std.panic.assert_eq(client.ref.pool.extra_word(term, 2usize).unwrap(), TermId.ty_u64.raw_u32());
     std.fs.remove_file(path.as_str()).unwrap();
 }

@@ -197,15 +197,15 @@ impl:construction Vm {
         let n = self.big(source)!;
         let lo = n.magnitude_word(0usize);
         when {
-            target == TermId.TY_BOOL and width == 1usize => ComptimeVal.from_bool(lo != 0u32),
-            target == TermId.TY_CHAR
+            target == TermId.ty_bool and width == 1usize => ComptimeVal.from_bool(lo != 0u32),
+            target == TermId.ty_char
                 and width == 32usize => ComptimeVal.from_char(lo).ok_or(ComptimeErr.InvalidValue),
-            target == TermId.TY_F64 and width == 64usize => self.arena.float64(wide.low(n.ref)),
-            target == TermId.TY_F32
+            target == TermId.ty_f64 and width == 64usize => self.arena.float64(wide.low(n.ref)),
+            target == TermId.ty_f32
                 and width == 32usize => ComptimeVal.from_narrow(6u8, lo).ok_or(ComptimeErr.InvalidValue),
-            target == TermId.TY_F16
+            target == TermId.ty_f16
                 and width == 16usize => ComptimeVal.from_narrow(7u8, lo).ok_or(ComptimeErr.InvalidValue),
-            target == TermId.TY_BF16
+            target == TermId.ty_bf16
                 and width == 16usize => ComptimeVal.from_narrow(8u8, lo).ok_or(ComptimeErr.InvalidValue),
             else => error ComptimeErr.InvalidValue,
         }
@@ -227,13 +227,13 @@ impl:construction Vm {
             return self.bits(n.ref, i.ty, width);
         }
         let raw = when {
-            from == TermId.TY_BOOL
+            from == TermId.ty_bool
                 and width == 1usize => v.as_bool().ok_or(ComptimeErr.InvalidValue)!.select(1u64, 0u64),
-            from == TermId.TY_CHAR
+            from == TermId.ty_char
                 and width == 32usize => v.as_char().ok_or(ComptimeErr.InvalidValue)!.as(u64),
-            from == TermId.TY_F64 and width == 64usize => self.float_bits(v)!,
-            from == TermId.TY_F32 and width == 32usize => v.raw32().as(u64),
-            (from == TermId.TY_F16 or from == TermId.TY_BF16) and width == 16usize => v.raw32().as(u64),
+            from == TermId.ty_f64 and width == 64usize => self.float_bits(v)!,
+            from == TermId.ty_f32 and width == 32usize => v.raw32().as(u64),
+            (from == TermId.ty_f16 or from == TermId.ty_bf16) and width == 16usize => v.raw32().as(u64),
             else => return error ComptimeErr.InvalidValue,
         }
 

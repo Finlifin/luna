@@ -36,8 +36,8 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         let value = self.check(id, null)!;
         let t = self.value_type(value);
         let (_, signed) = literals.int_info(fc, t.core).ok_or(ElabErr.TypeMismatch)!;
-        let boolean = ty(TermId.TY_BOOL);
-        let void = ty(TermId.TY_VOID);
+        let boolean = ty(TermId.ty_bool);
+        let void = ty(TermId.ty_void);
         let ct = self.phase() == .comptime_phase;
         let loop_index = self.loops.len() - 1usize;
         let scope = self.loops.get(loop_index).unwrap();
@@ -46,8 +46,8 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             return error ElabErr.InvalidControlFlow while existing.site != id or existing.domain != t;
             existing
         } else {
-            let old = self.declare(SymId.EMPTY, t, true, ct)!;
-            let ready = self.declare(SymId.EMPTY, boolean, true, ct)!;
+            let old = self.declare(SymId.empty, t, true, ct)!;
+            let ready = self.declare(SymId.empty, boolean, true, ct)!;
             let _ = self.unit.*.slots.pop();
             let _ = self.unit.*.slots.pop();
             let seed = self.emit(n, z, 0u64, t);
@@ -61,7 +61,7 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             history
         }
 
-        let slot = self.declare(SymId.EMPTY, t, false, ct)!;
+        let slot = self.declare(SymId.empty, t, false, ct)!;
         let _ = self.unit.*.slots.pop();
         let binding = self.emit(n, RawOp.let_op, pack2(slot.raw_u32(), value.raw_u32()), void);
         let ready = self.unit.*.body.local_read(saved.ready, .span = n.span)! {
@@ -135,13 +135,13 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             .decreases_stmt if not self.loops.is_empty() => return self.measure_loop(n, value),
             _ => return error ElabErr.InvalidControlFlow,
         }
-        let condition = self.check(value, ty(TermId.TY_BOOL))!;
+        let condition = self.check(value, ty(TermId.ty_bool))!;
         self
             .emit(
                 n,
                 RawOp.predicate_op,
                 luna_body_ir.pack_sub(role.code(), condition.raw_u32()),
-                ty(TermId.TY_VOID),
+                ty(TermId.ty_void),
             )
     }
 
@@ -161,7 +161,7 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         let view = luna_body_ir.BodyExprView<.body = body> { id: e }
         let .local_write(.bind { local, value }) = view else { return; }
         let slot = body.locals_slice()[local.index()].*;
-        return while slot.is_mutable or slot.ty != ty(TermId.TY_TYPE);
+        return while slot.is_mutable or slot.ty != ty(TermId.ty_type);
 
         let call = luna_body_ir.BodyExprView<.body = body> { id: value }
         let .call(.simple { callee, arguments: _ }) = call else { return; }
@@ -186,7 +186,7 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
 
         return while fc.pool.tag_of(actual) != RawTermTag.comptime_call
             or fc.pool.extra_word(actual, 0usize) != d.raw_u32()
-            or fc.pool.extra_word(actual, 1usize) != TermId.TY_TYPE.raw_u32();
+            or fc.pool.extra_word(actual, 1usize) != TermId.ty_type.raw_u32();
         var binder = sigs.Binder.open(fc, self.input.*, self.source_owner()).unwrap();
         binder.evidence = u;
 
@@ -201,7 +201,7 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         let overlay = self.unit.*.overlay.checkpoint();
         var statements = Vec<ExprId>.new();
         var result: ?ExprId = null;
-        var out = ty(TermId.TY_VOID);
+        var out = ty(TermId.ty_void);
 
         for i in 0usize..n.children.len_usize() {
             let id = self.child(n, i)!;
@@ -218,8 +218,8 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                 statements.push(e);
                 self.local_equation(id, e);
 
-                if self.value_type(e).core == TermId.TY_NORETURN {
-                    out = ty(TermId.TY_NORETURN);
+                if self.value_type(e).core == TermId.ty_noreturn {
+                    out = ty(TermId.ty_noreturn);
                 }
             }
         }
@@ -251,7 +251,7 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             end -= 1usize;
             otherwise = self.check(self.child(n, end)!, null)!;
             return error ElabErr.TypeMismatch while self.value_type(otherwise.unwrap()).core
-                != TermId.TY_NORETURN;
+                != TermId.ty_noreturn;
         }
 
         return error ElabErr.InvalidDeclaration while end < 2usize or end > 3usize;
@@ -262,7 +262,7 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
 
         let value = self.check(self.child(n, end - 1usize)!, annotation)!;
         let t = annotation.unwrap_or(self.value_type(value));
-        let void_ty = ty(TermId.TY_VOID);
+        let void_ty = ty(TermId.ty_void);
 
         if kind == .wild {
             return self.emit(n, RawOp.discard_op, value.raw_u32().as(u64), void_ty);
@@ -278,7 +278,7 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
     }
 
     fn branch(*self, n: HirNode, condition: ExprId, yes: ExprId, no: ?ExprId) -> !ElabErr ExprId {
-        let result = if no is e? do { self.joined(yes, e)! } else { ty(TermId.TY_VOID) }
+        let result = if no is e? do { self.joined(yes, e)! } else { ty(TermId.ty_void) }
         let items = [BodyOperand.expr(yes), BodyOperand.word(encoded(no))];
         self
             .unit
@@ -316,20 +316,20 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         if self.node(success).element matches .pattern(_) {
             return self.pattern_if(n, want)!;
         }
-        let condition = self.check(condition_id, ty(TermId.TY_BOOL))!;
+        let condition = self.check(condition_id, ty(TermId.ty_bool))!;
         let two = n.children.len_usize() == 3usize;
         let expected = if two { want } else { null }
         if self.selected_condition(condition) is chosen? do {
             return self.check(success, expected) while chosen;
             return self.check(self.child(n, 2usize)!, want) while two;
-            return self.emit(n, RawOp.unit, 0u64, ty(TermId.TY_VOID));
+            return self.emit(n, RawOp.unit, 0u64, ty(TermId.ty_void));
         }
         let yes = infra_contracts.check_branch(self, condition, true, success, expected)!;
         var no: ?ExprId = null;
         if two {
             var other = want;
             let a = self.value_type(yes);
-            if other.is_none() and a.core != TermId.TY_NORETURN {
+            if other.is_none() and a.core != TermId.ty_noreturn {
                 other = a;
             }
             no = infra_contracts.check_branch(self, condition, false, self.child(n, 2usize)!, other)!;
@@ -348,7 +348,7 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                 result = self.check(self.child(arm, 0usize)!, want)!;
                 continue;
             }
-            let condition = self.check(self.child(arm, 0usize)!, ty(TermId.TY_BOOL))!;
+            let condition = self.check(self.child(arm, 0usize)!, ty(TermId.ty_bool))!;
             let yes = infra_contracts.check_branch(self, condition, true, self.child(arm, 1usize)!, want)!;
             result = self.branch(arm, condition, yes, result)!;
         }
@@ -369,7 +369,7 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         return error ElabErr.TypeMismatch while fc.pool.tag_of(subject.core) != RawTermTag.optional;
 
         let inner = self.operand_type(subject).ok_or(ElabErr.InvalidType)!;
-        let slot = self.declare(SymId.EMPTY, inner, false, false)!;
+        let slot = self.declare(SymId.empty, inner, false, false)!;
         let _ = self.unit.*.slots.pop();
         let b = self.unit.*.body;
         let wild = b.push_pattern(RawPatOp.wild, 0u64, .span = n.span);
@@ -384,7 +384,7 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         }
 
         let missing = self.emit(n, RawOp.optional_absent, 0u64, result);
-        let never = ty(TermId.TY_NORETURN);
+        let never = ty(TermId.ty_noreturn);
         let exit = if self.template_exit.* is label? do {
             self.emit(n, RawOp.break_op, pack2(label.raw_u32(), missing.raw_u32() + 1u32), never)
         } else {
@@ -406,17 +406,17 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         return error ElabErr.InvalidControlFlow while operands > 1usize;
         let payload = if operands == 1usize { self.child(n, 0usize)! } else { null }
         return self.transfer(n, tag, payload) while not guarded;
-        let guard = self.check(self.child(n, operands)!, ty(TermId.TY_BOOL))!;
+        let guard = self.check(self.child(n, operands)!, ty(TermId.ty_bool))!;
         let taken = self.transfer(n, tag, payload)!;
         self.branch(n, guard, taken, null)
     }
 
     fn transfer(*self, n: HirNode, tag: HirExprTag, operand: ?HirNodeId) -> !ElabErr ExprId {
-        let never = ty(TermId.TY_NORETURN);
+        let never = ty(TermId.ty_noreturn);
         if tag == .resume_expr {
             let expected? = self.resume_type.* else { return error ElabErr.InvalidControlFlow; }
             let payload = if operand.is_none() {
-                return error ElabErr.TypeMismatch while expected.core != TermId.TY_VOID;
+                return error ElabErr.TypeMismatch while expected.core != TermId.ty_void;
                 self.emit(n, RawOp.unit, 0u64, expected)
             } else {
                 self.check(operand.unwrap(), expected)!
@@ -431,7 +431,7 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                 value = self.check(payload, self.returns.*)!;
             } else {
                 if self.returns.* is required? do {
-                    return error ElabErr.TypeMismatch while required.core != TermId.TY_VOID;
+                    return error ElabErr.TypeMismatch while required.core != TermId.ty_void;
                 }
             }
 
@@ -484,20 +484,20 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
 
     fn loop_node(*self, n: HirNode, want: ?TypeRef) -> !ElabErr ExprId {
         let mark = self.unit.*.slots.len();
-        let label = self.declare(SymId.EMPTY, ty(TermId.TY_VOID), false, false)!;
+        let label = self.declare(SymId.empty, ty(TermId.ty_void), false, false)!;
         self.loops.push(LoopScope { name: n.name, label: label, has_exit: false });
-        let cond = self.check(self.child(n, 0usize)!, ty(TermId.TY_BOOL))!;
+        let cond = self.check(self.child(n, 0usize)!, ty(TermId.ty_bool))!;
         let forever = literals.is_true(self.unit.*.body.body, cond);
         var body = self.check(self.child(n, 1usize)!, null)!;
         if not forever {
-            let stop = self.emit(n, RawOp.break_op, label.raw_u32().as(u64), ty(TermId.TY_NORETURN));
+            let stop = self.emit(n, RawOp.break_op, label.raw_u32().as(u64), ty(TermId.ty_noreturn));
             body = self.branch(n, cond, body, stop)!;
         }
         let scope = self.loops.pop().unwrap();
         let result = if forever and not scope.has_exit {
-            ty(TermId.TY_NORETURN)
+            ty(TermId.ty_noreturn)
         } else {
-            ty(TermId.TY_VOID)
+            ty(TermId.ty_void)
         }
         self.unit.*.slots.truncate(mark);
         let cycle = self.emit(n, RawOp.loop_op, pack2(label.raw_u32(), body.raw_u32()), result);
@@ -562,7 +562,7 @@ test predicate_statements_keep_source_roles_and_require_boolean_conditions {
         let id = ExprId.new(i.as(u32)).unwrap();
         let v = luna_body_ir.BodyExprView<.body = body.ref> { id: id }
         if v is .spec_op(.condition_check { role, condition }) do {
-            std.panic.assert_eq(body.ty_of(condition).unwrap().core, TermId.TY_BOOL);
+            std.panic.assert_eq(body.ty_of(condition).unwrap().core, TermId.ty_bool);
             seen += 1u32.wrapping_shl(role.code().as(u32));
         }
     }

@@ -220,7 +220,7 @@ where
     let candidate = overlay.Candidate {
         entry: entry,
         kind: .frozen_impl(entry.impl_decl),
-        env: luna_pool.RuntimeEnvId.EMPTY,
+        env: luna_pool.RuntimeEnvId.empty,
         layer: 0u8,
     }
 

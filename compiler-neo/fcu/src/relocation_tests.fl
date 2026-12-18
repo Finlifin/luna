@@ -12,7 +12,7 @@ use luna_pool.{RawTermTag, RuntimeAtom, TermId, TypeRef}
 use std.prelude.*;
 
 fn record(fc: *Fcu<>, name: SymId) -> TermId {
-    let row = [1u32, name.raw_u32(), TermId.TY_I32.raw_u32()];
+    let row = [1u32, name.raw_u32(), TermId.ty_i32.raw_u32()];
     fc.pool.intern(RawTermTag.record, 0u32, row.as_slice())
 }
 
@@ -124,7 +124,7 @@ fn extend_image(path: str, key: Digest256, output: str) -> !FlimgErr Digest256 {
     let iface = fc.ref.decls.add();
     let local = fc.ref.decls.add();
     let entry = fc.ref.decls.add();
-    let arg = [TermId.TY_U8];
+    let arg = [TermId.ty_u8];
     let first = fc.ref.pool.application(RawTermTag.nominal, upstream, arg.as_slice());
     let second = fc.ref.pool.application(RawTermTag.nominal, local, arg.as_slice());
     let nf = fc.ref.pool.application(RawTermTag.normal_form_type, local, arg.as_slice());
@@ -228,7 +228,7 @@ impl Task for Publish {
         let table = self.fc.decls;
         let id = DeclId.new(self.i).unwrap();
         let item = DeclId.new(63u32 - self.i).unwrap();
-        let core = (self.i % 2u32 == 0u32).select(TermId.TY_U8, TermId.TY_U32);
+        let core = (self.i % 2u32 == 0u32).select(TermId.ty_u8, TermId.ty_u32);
         let fields = [core];
         let assoc_items = [item];
         let offsets = [self.i.as(u64)];

@@ -170,8 +170,8 @@ impl:protocol_calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase
                 name == "callable_name_val" => input.owner(id).unwrap().name,
                 else => return error ElabErr.InvalidCall,
             }
-            return error ElabErr.TypeMismatch while self.field(t, key)!.t != ty(TermId.TY_STR);
-            packet.push(.expr(self.emit(n, RawOp.lit_str, value.raw_u32().as(u64), ty(TermId.TY_STR))));
+            return error ElabErr.TypeMismatch while self.field(t, key)!.t != ty(TermId.ty_str);
+            packet.push(.expr(self.emit(n, RawOp.lit_str, value.raw_u32().as(u64), ty(TermId.ty_str))));
         }
         self.packet(n, RawOp.record, .decl(decl), packet.as_slice(), t)
     }

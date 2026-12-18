@@ -499,7 +499,7 @@ test v4_keeps_layout_role_and_relocates_abi_names_without_changing_flags {
         let compact = upstream.ref.decls.add();
         let contract = [42u32, 4u32];
         std.panic.assert(upstream.ref.decls.set_contract(compact, contract.as_slice()));
-        let fields = [TermId.TY_BOOL];
+        let fields = [TermId.ty_bool];
         std.panic.assert(upstream.ref.decls.set_fields(compact, fields.as_slice(), .kind = .packed_bit));
         let shared = upstream.ref.decls.add();
         let observer = upstream.ref.decls.add();

@@ -111,9 +111,9 @@ test applied_phase_constraints_keep_their_argument_identity {
     let staged = DeclId.new(2u32).unwrap();
     let pool = fc.ref.pool;
     let subject = pool.try_bound(0u32, 0u32, 0u32).unwrap();
-    let a = pool.application(RawTermTag.nominal, runtime, [TermId.TY_U32].as_slice());
-    let b = pool.application(RawTermTag.nominal, staged, [TermId.TY_U32].as_slice());
-    let c = pool.application(RawTermTag.nominal, staged, [TermId.TY_BOOL].as_slice());
+    let a = pool.application(RawTermTag.nominal, runtime, [TermId.ty_u32].as_slice());
+    let b = pool.application(RawTermTag.nominal, staged, [TermId.ty_u32].as_slice());
+    let c = pool.application(RawTermTag.nominal, staged, [TermId.ty_bool].as_slice());
     let left = ImplRequirement.applied(subject, a);
     let right = ImplRequirement.applied(subject, b);
     var overlay = ImplOverlay<>.new();
@@ -124,7 +124,7 @@ test applied_phase_constraints_keep_their_argument_identity {
     std.panic.assert(not paired_requirement(fc.ref, overlay.ref, left, .applied(subject, c)).unwrap());
     std
         .panic
-        .assert(not paired_requirement(fc.ref, overlay.ref, left, .applied(TermId.TY_BOOL, b)).unwrap());
+        .assert(not paired_requirement(fc.ref, overlay.ref, left, .applied(TermId.ty_bool, b)).unwrap());
     overlay.rollback(mark);
     std.panic.assert(not paired_requirement(fc.ref, overlay.ref, left, right).unwrap());
 }

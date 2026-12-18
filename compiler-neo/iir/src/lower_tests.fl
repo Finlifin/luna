@@ -25,7 +25,7 @@ use unit.{IirInstId, RawIirOp}
 use views.IirInstView;
 
 fn logical(d: DeclId) -> MonoKey =
-    MonoKey { decl: d, type_args: ExtraSlice.EMPTY, env_shape: RuntimeEnvShapeId.EMPTY }
+    MonoKey { decl: d, type_args: ExtraSlice.EMPTY, env_shape: RuntimeEnvShapeId.empty }
 
 fn physical(d: DeclId) -> PhysicalCodegenKey {
     PhysicalCodegenKey {
@@ -47,7 +47,7 @@ test specialized_flow_and_cleanup_retain_order {
         b
             .push_local(
                 LocalMeta {
-                    name: SymId.EMPTY,
+                    name: SymId.empty,
                     ty: ty,
                     is_mutable: false,
                     is_env_param: false,
@@ -59,14 +59,14 @@ test specialized_flow_and_cleanup_retain_order {
     let aggregate = fc.decls.add();
     let dynamic = fc.decls.add();
     let erased = fc.pool.alloc_term(RawTermTag.trait_object_nullary, dynamic.raw_u32());
-    let members = [TermId.TY_U32, erased, erased];
+    let members = [TermId.ty_u32, erased, erased];
     std.panic.assert(fc.decls.set_fields(aggregate, members.as_slice()));
     let holder = TypeRef.pure_core(fc.pool.alloc_term(RawTermTag.nominal_nullary, aggregate.raw_u32()));
     let _ =
         b
             .push_local(
                 LocalMeta {
-                    name: SymId.EMPTY,
+                    name: SymId.empty,
                     ty: holder,
                     is_mutable: false,
                     is_env_param: false,
@@ -103,7 +103,7 @@ test specialized_flow_and_cleanup_retain_order {
             u32.MAX,
             2u32,
         ];
-    let arguments = [TypeRef.pure_core(TermId.TY_U32)];
+    let arguments = [TypeRef.pure_core(TermId.ty_u32)];
     let ir =
         lower_body(
             fc.ref,
@@ -115,8 +115,8 @@ test specialized_flow_and_cleanup_retain_order {
             arguments.as_slice(),
         )
             .unwrap();
-    std.panic.assert_eq(ir.return_ty.term(), TermId.TY_U32);
-    std.panic.assert_eq(ir.params.get(0usize).unwrap().ty.term(), TermId.TY_U32);
+    std.panic.assert_eq(ir.return_ty.term(), TermId.ty_u32);
+    std.panic.assert_eq(ir.params.get(0usize).unwrap().ty.term(), TermId.ty_u32);
     std.panic.assert_eq(ir.owner_module.raw_u32(), 5u32);
     std.panic.assert(ir.content_hash != Digest256.ZERO);
     let root = IirInstView<.unit = ir.ref> { id: ir.root.unwrap() }
@@ -151,12 +151,12 @@ test global_substitution_eliminates_quote_slot {
     var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
     let decl = fc.decls.add();
     var b = BodyIrBuilder<>.new(decl);
-    let pointer = TermId.TY_PTR_U8;
+    let pointer = TermId.ty_ptr_u8;
     let k =
         b
             .push_local(
                 LocalMeta {
-                    name: SymId.EMPTY,
+                    name: SymId.empty,
                     ty: TypeRef.pure_core(pointer),
                     is_mutable: false,
                     is_env_param: true,
@@ -177,7 +177,7 @@ test global_substitution_eliminates_quote_slot {
         b
             .push_local(
                 LocalMeta {
-                    name: SymId.EMPTY,
+                    name: SymId.empty,
                     ty: ty,
                     is_mutable: false,
                     is_env_param: false,
@@ -223,12 +223,12 @@ test explicit_match_edges_and_guards {
     let domain = fc.decls.add();
     var b = BodyIrBuilder<>.new(decl);
     let input = TypeRef.pure_core(fc.pool.alloc_term(RawTermTag.nominal_nullary, domain.raw_u32()));
-    let ty = TypeRef.pure_core(TermId.TY_I32);
+    let ty = TypeRef.pure_core(TermId.ty_i32);
     let local =
         b
             .push_local(
                 LocalMeta {
-                    name: SymId.EMPTY,
+                    name: SymId.empty,
                     ty: input,
                     is_mutable: false,
                     is_env_param: false,
@@ -290,15 +290,15 @@ test nested_packed_newtype_crosses_word_boundaries {
     let tiny = fc.pool.alloc_term(RawTermTag.nominal_nullary, inner.raw_u32());
     let newtype_ty = fc.pool.alloc_term(RawTermTag.nominal_nullary, wrap.raw_u32());
     let result_ty = fc.pool.alloc_term(RawTermTag.nominal_nullary, outer.raw_u32());
-    let nested = [TermId.TY_BOOL, TermId.TY_U64];
+    let nested = [TermId.ty_bool, TermId.ty_u64];
     let repr = [tiny];
-    let combo = [newtype_ty, TermId.TY_BOOL];
+    let combo = [newtype_ty, TermId.ty_bool];
     std.panic.assert(fc.decls.set_fields(inner, nested.as_slice(), .kind = .packed_bit));
     std.panic.assert(fc.decls.set_fields(wrap, repr.as_slice()));
     std.panic.assert(fc.decls.set_fields(outer, combo.as_slice(), .kind = .packed_bit));
     var b = BodyIrBuilder<>.new(owner);
-    let flag = b.push_expr(RawOp.lit_bool, 1u64, TypeRef.pure_core(TermId.TY_BOOL));
-    let full = b.push_expr(RawOp.lit_u64, u64.MAX, TypeRef.pure_core(TermId.TY_U64));
+    let flag = b.push_expr(RawOp.lit_bool, 1u64, TypeRef.pure_core(TermId.ty_bool));
+    let full = b.push_expr(RawOp.lit_u64, u64.MAX, TypeRef.pure_core(TermId.ty_u64));
     let args = [BodyOperand.word(2u32), BodyOperand.expr(flag), BodyOperand.expr(full)];
     let child =
         b.packet_expr(RawOp.record, .decl(inner), args.as_slice(), TypeRef.pure_core(tiny)).unwrap();
@@ -352,8 +352,8 @@ test error_transfer_has_one_source_and_two_lazy_projections {
     let owner = fc.decls.add();
     let e = fc.decls.add();
     let errors = [fc.pool.alloc_term(RawTermTag.nominal_nullary, e.raw_u32())];
-    let qualified = fc.pool.error_result(TermId.TY_U32, errors.as_slice());
-    let ty = TypeRef.pure_core(TermId.TY_U32);
+    let qualified = fc.pool.error_result(TermId.ty_u32, errors.as_slice());
+    let ty = TypeRef.pure_core(TermId.ty_u32);
     var b = BodyIrBuilder<>.new(owner);
     let value = b.push_expr(RawOp.lit_u64, 37u64, ty, .span = origin());
     let result =
@@ -401,8 +401,8 @@ test error_transfer_has_one_source_and_two_lazy_projections {
     std.panic.assert_eq(second.source, site.source);
     std.panic.assert_eq(first.kind, .error_check);
     std.panic.assert_eq(second.kind, .error_payload);
-    std.panic.assert_eq(ir.ty_of(site.checked).unwrap().term(), TermId.TY_BOOL);
-    std.panic.assert_eq(ir.ty_of(site.success).unwrap().term(), TermId.TY_U32);
+    std.panic.assert_eq(ir.ty_of(site.checked).unwrap().term(), TermId.ty_bool);
+    std.panic.assert_eq(ir.ty_of(site.success).unwrap().term(), TermId.ty_u32);
 }
 
 use opt_inline_effects.inline_effects;
@@ -420,19 +420,19 @@ fn check_handler(generic: bool) {
     var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
     let owner = fc.decls.add();
     let op = fc.decls.add();
-    let fields = [TermId.TY_U32.raw_u32(), 0u32];
+    let fields = [TermId.ty_u32.raw_u32(), 0u32];
     let signature = TypeRef.pure_core(fc.pool.intern(RawTermTag.function, 0u32, fields.as_slice()));
-    let ty = TypeRef.pure_core(TermId.TY_U32);
+    let ty = TypeRef.pure_core(TermId.ty_u32);
     let params = [fc.pool.try_bound(0u32, 0u32, 0u32).unwrap()];
     let args = if generic { params.as_slice() } else { Slice<TermId>.empty() }
-    let key = if generic { fc.pool.effect_result(TermId.TY_VOID, op, args).raw_u32() } else { 0u32 }
+    let key = if generic { fc.pool.effect_result(TermId.ty_void, op, args).raw_u32() } else { 0u32 }
     let suspended = TypeRef.pure_core(fc.pool.effect_result(ty.core, op, args));
     var b = BodyIrBuilder<>.new(owner);
     let local =
         b
             .push_local(
                 LocalMeta {
-                    name: SymId.EMPTY,
+                    name: SymId.empty,
                     ty: ty,
                     is_mutable: false,
                     is_env_param: false,
@@ -502,7 +502,7 @@ fn check_handler(generic: bool) {
 
     if generic {
         let values = [ty.core];
-        let expected = fc.pool.effect_result(TermId.TY_VOID, op, values.as_slice());
+        let expected = fc.pool.effect_result(TermId.ty_void, op, values.as_slice());
         std.panic.assert_eq(slot.operation_arguments, expected.raw_u32());
         std.panic.assert(slot.operation_arguments != key);
     }
@@ -544,9 +544,9 @@ test allocator_decision_uses_decl_and_singleton_identities {
     let params = [RuntimeAtom { kind: .rigid_param, payload_a: owner.raw_u32(), payload_b: 0u32 }];
     let env = fc.pool.intern_env(params.as_slice());
     let quote_hole = fc.pool.runtime_hole(0u16);
-    let recipe = [decider.raw_u32(), TermId.TY_ERROR_ROW.raw_u32(), 0u32, 1u32, quote_hole.raw_u32()];
+    let recipe = [decider.raw_u32(), TermId.ty_error_row.raw_u32(), 0u32, 1u32, quote_hole.raw_u32()];
     let delayed = fc.pool.intern(RawTermTag.comptime_call, 0u32, recipe.as_slice());
-    let pair = [delayed.raw_u32(), TermId.TY_U32.raw_u32()];
+    let pair = [delayed.raw_u32(), TermId.ty_u32.raw_u32()];
     let deferred = fc.pool.intern(RawTermTag.deferred_error_result, 0u32, pair.as_slice());
     let member = [domain_error];
     let domain_result = fc.pool.error_result(deferred, member.as_slice());
@@ -564,8 +564,8 @@ test allocator_decision_uses_decl_and_singleton_identities {
             b
                 .push_local(
                     LocalMeta {
-                        name: SymId.EMPTY,
-                        ty: TypeRef.pure_core(TermId.TY_PTR_U8),
+                        name: SymId.empty,
+                        ty: TypeRef.pure_core(TermId.ty_ptr_u8),
                         is_mutable: false,
                         is_env_param: true,
                         is_comptime: false,
@@ -575,7 +575,7 @@ test allocator_decision_uses_decl_and_singleton_identities {
                 .unwrap();
         b
             .push_env_param(
-                RuntimeEnvParam { local: slot, hole_index: 0u16, by_pointer: true, ty: TermId.TY_PTR_U8 },
+                RuntimeEnvParam { local: slot, hole_index: 0u16, by_pointer: true, ty: TermId.ty_ptr_u8 },
             )
             .unwrap();
         let err =
@@ -613,7 +613,7 @@ test allocator_decision_uses_decl_and_singleton_identities {
             )
                 .unwrap();
         std.panic.assert(global.env_params.is_empty());
-        std.panic.assert_eq(global.return_ty.term(), TermId.TY_U32);
+        std.panic.assert_eq(global.return_ty.term(), TermId.ty_u32);
         if i == 0usize {
             std.panic.assert_eq(global.error_row, ErrorRowId.EMPTY);
         } else {
@@ -699,7 +699,7 @@ test instantiated_drop_uses_overlay_and_records_concrete_method {
     std.panic.assert(fc.decls.set_associated(implementation, methods.as_slice()));
     let binder = fc.pool.try_bound(0u32, 0u32, 0u32).unwrap();
     let params = [binder];
-    let actual = [TermId.TY_U32];
+    let actual = [TermId.ty_u32];
     let pattern = fc.pool.application(RawTermTag.nominal, nominal, params.as_slice());
     let subject = fc.pool.application(RawTermTag.nominal, nominal, actual.as_slice());
     std.panic.assert(fc.decls.set_fields(nominal, params.as_slice()));
@@ -720,7 +720,7 @@ test instantiated_drop_uses_overlay_and_records_concrete_method {
         b
             .push_local(
                 LocalMeta {
-                    name: SymId.EMPTY,
+                    name: SymId.empty,
                     ty: TypeRef.pure_core(binder),
                     is_mutable: false,
                     is_env_param: false,
@@ -729,7 +729,7 @@ test instantiated_drop_uses_overlay_and_records_concrete_method {
                 },
             )
             .unwrap();
-    let root = b.push_expr(RawOp.unit, 0u64, TypeRef.pure_core(TermId.TY_UNIT), .span = origin());
+    let root = b.push_expr(RawOp.unit, 0u64, TypeRef.pure_core(TermId.ty_unit), .span = origin());
     let body = b.finish(root).unwrap();
     var summary = certificate();
     let words = [0u32, 0u32, 0u32, 0u32, 0u32, u32.MAX];
@@ -752,7 +752,7 @@ test instantiated_drop_uses_overlay_and_records_concrete_method {
     std.panic.assert_eq(extra.method, destructor);
     std.panic.assert_eq(extra.subject.core, subject);
     std.panic.assert_eq(extra.type_args.len, 1u32);
-    std.panic.assert_eq(ir.drop_types.get(extra.type_args.start_usize()).unwrap().core, TermId.TY_U32);
+    std.panic.assert_eq(ir.drop_types.get(extra.type_args.start_usize()).unwrap().core, TermId.ty_u32);
     let out = IirInstView<.unit = ir.ref> { id: ir.root.unwrap() }
     let .cleanup_scope(scope) = out else {
         std.panic.assert(false);
@@ -771,12 +771,12 @@ test call_targets_follow_emitted_instructions_across_reordering {
     let owner = fc.decls.add();
     let callee = fc.decls.add();
     var b = BodyIrBuilder<>.new(owner);
-    let ty = TypeRef.pure_core(TermId.TY_U32);
+    let ty = TypeRef.pure_core(TermId.ty_u32);
     let _ =
         b
             .push_local(
                 LocalMeta {
-                    name: SymId.EMPTY,
+                    name: SymId.empty,
                     ty: ty,
                     is_mutable: false,
                     is_env_param: false,
@@ -789,7 +789,7 @@ test call_targets_follow_emitted_instructions_across_reordering {
         b
             .push_local(
                 LocalMeta {
-                    name: SymId.EMPTY,
+                    name: SymId.empty,
                     ty: ty,
                     is_mutable: false,
                     is_env_param: false,
@@ -836,9 +836,9 @@ test quote_formals_are_separate_from_pointer_contracts_and_both_rows {
     var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
     let decl = fc.decls.add();
     var b = BodyIrBuilder<>.new(decl);
-    let ptr = TypeRef.pure_core(TermId.TY_PTR_U8);
+    let ptr = TypeRef.pure_core(TermId.ty_ptr_u8);
     var item = LocalMeta {
-        name: SymId.EMPTY,
+        name: SymId.empty,
         ty: ptr,
         is_mutable: false,
         is_env_param: true,
@@ -877,10 +877,10 @@ test quote_formals_are_separate_from_pointer_contracts_and_both_rows {
     std.panic.assert_eq(ir.env_params.len(), 1usize);
     std.panic.assert(not ir.error_row_env.is_empty());
     std.panic.assert_eq(ir.error_row_env, ir.effect_row_env);
-    ir.error_row_env = RuntimeEnvId.EMPTY;
+    ir.error_row_env = RuntimeEnvId.empty;
     tests.must_reject(ir.ref, fc.pool.ref, .DanglingRuntimeEnv);
     ir.error_row_env = ir.effect_row_env;
-    ir.effect_row_env = RuntimeEnvId.EMPTY;
+    ir.effect_row_env = RuntimeEnvId.empty;
     tests.must_reject(ir.ref, fc.pool.ref, .DanglingRuntimeEnv);
 }
 
@@ -889,10 +889,10 @@ test projected_quote_carriers_precede_explicit_slots_and_preserve_aliases {
     let decl = fc.decls.add();
     let callee = fc.decls.add();
     var b = BodyIrBuilder<>.new(decl);
-    let fields = [2u32, 1u32, TermId.TY_U32.raw_u32(), 2u32, TermId.TY_PTR_U8.raw_u32()];
+    let fields = [2u32, 1u32, TermId.ty_u32.raw_u32(), 2u32, TermId.ty_ptr_u8.raw_u32()];
     let rec = TypeRef.pure_core(fc.pool.intern(RawTermTag.record, 0u32, fields.as_slice()));
     var meta = LocalMeta {
-        name: SymId.EMPTY,
+        name: SymId.empty,
         ty: rec,
         is_mutable: false,
         is_env_param: false,
@@ -900,13 +900,13 @@ test projected_quote_carriers_precede_explicit_slots_and_preserve_aliases {
         is_param: true,
     }
     let s = b.push_local(meta).unwrap();
-    meta.ty = TypeRef.pure_core(TermId.TY_U32);
+    meta.ty = TypeRef.pure_core(TermId.ty_u32);
     let n = b.push_local(meta).unwrap();
     let base = b.local_read(s).unwrap();
     let val = b.local_read(n).unwrap();
     let field =
-        b.push_expr(RawOp.anon_field, pack2(base.raw_u32(), 1u32), TypeRef.pure_core(TermId.TY_PTR_U8));
-    let ptr = fc.pool.alloc_term(RawTermTag.pointer, TermId.TY_U32.raw_u32());
+        b.push_expr(RawOp.anon_field, pack2(base.raw_u32(), 1u32), TypeRef.pure_core(TermId.ty_ptr_u8));
+    let ptr = fc.pool.alloc_term(RawTermTag.pointer, TermId.ty_u32.raw_u32());
     let address = b.push_expr(RawOp.address_of, val.raw_u32().as(u64), TypeRef.pure_core(ptr));
     let a = RuntimeAtom { kind: .field_proj, payload_a: s.raw_u32(), payload_b: 1u32 }
     let c = RuntimeAtom { kind: .local_slot, payload_a: n.raw_u32(), payload_b: 1u32 }
@@ -939,22 +939,22 @@ test projected_quote_carriers_precede_explicit_slots_and_preserve_aliases {
     std.panic.assert_eq(packet.environments.len(), 2usize);
     let x = ir.input(packet.environments, 0usize).unwrap();
     let y = ir.input(packet.environments, 1usize).unwrap();
-    std.panic.assert_eq(ir.ty_of(x).unwrap().term(), TermId.TY_PTR_U8);
+    std.panic.assert_eq(ir.ty_of(x).unwrap().term(), TermId.ty_ptr_u8);
     std.panic.assert_eq(ir.op_of(x), RawIirOp.anon_field);
     std.panic.assert_eq(ir.op_of(y), RawIirOp.address_of);
     var q = mono.MonoQueue<fc.ref>.new();
-    std.panic.assert_eq(q.carrier(body.ref, null, a).unwrap(), TermId.TY_PTR_U8);
+    std.panic.assert_eq(q.carrier(body.ref, null, a).unwrap(), TermId.ty_ptr_u8);
     std.panic.assert_eq(q.carrier(body.ref, null, c).unwrap(), ptr);
 }
 
 test reflected_field_addresses_preserve_variant_guard {
     var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
-    let fields = [1u32, 7u32, TermId.TY_U32.raw_u32()];
+    let fields = [1u32, 7u32, TermId.ty_u32.raw_u32()];
     let rec = fc.pool.intern(RawTermTag.record, 0u32, fields.as_slice());
     let d = fc.decls.add();
-    std.panic.assert(fc.decls.set_fields(d, [TermId.TY_UNIT, rec].as_slice(), .kind = .enumeration));
+    std.panic.assert(fc.decls.set_fields(d, [TermId.ty_unit, rec].as_slice(), .kind = .enumeration));
     let sum = fc.pool.alloc_term(RawTermTag.nominal_nullary, d.raw_u32());
-    let child = fc.pool.alloc_term(RawTermTag.pointer, TermId.TY_U32.raw_u32());
+    let child = fc.pool.alloc_term(RawTermTag.pointer, TermId.ty_u32.raw_u32());
     for variant in 0usize..2usize {
         let decl = fc.decls.add();
         var b = BodyIrBuilder<>.new(decl);
@@ -964,7 +964,7 @@ test reflected_field_addresses_preserve_variant_guard {
             b
                 .push_local(
                     LocalMeta {
-                        name: SymId.EMPTY,
+                        name: SymId.empty,
                         ty: ty,
                         is_mutable: false,
                         is_env_param: false,
@@ -974,11 +974,11 @@ test reflected_field_addresses_preserve_variant_guard {
                 )
                 .unwrap();
         let base = b.local_read(p).unwrap();
-        let field = b.push_expr(RawOp.lit_u64, 0u64, TypeRef.pure_core(TermId.TY_USIZE));
+        let field = b.push_expr(RawOp.lit_u64, 0u64, TypeRef.pure_core(TermId.ty_usize));
         let root = if variant == 0usize {
             b.push_expr(RawOp.field_ptr, pack2(base.raw_u32(), field.raw_u32()), TypeRef.pure_core(child))
         } else {
-            let tag = b.push_expr(RawOp.lit_u64, 1u64, TypeRef.pure_core(TermId.TY_USIZE));
+            let tag = b.push_expr(RawOp.lit_u64, 1u64, TypeRef.pure_core(TermId.ty_usize));
             let terms = [BodyOperand.expr(tag), .expr(field)];
             let opt = TypeRef.pure_core(fc.pool.alloc_term(RawTermTag.optional, child.raw_u32()));
             b.packet_expr(RawOp.enum_variant_field_ptr, .expr(base), terms.as_slice(), opt).unwrap()
@@ -1020,7 +1020,7 @@ test projected_drop_paths_survive_nonzero_certificate_offsets {
         b
             .push_local(
                 LocalMeta {
-                    name: SymId.EMPTY,
+                    name: SymId.empty,
                     ty: holder,
                     is_mutable: false,
                     is_env_param: false,
@@ -1029,7 +1029,7 @@ test projected_drop_paths_survive_nonzero_certificate_offsets {
                 },
             )
             .unwrap();
-    let root = b.push_expr(RawOp.unit, 0u64, TypeRef.pure_core(TermId.TY_UNIT), .span = origin());
+    let root = b.push_expr(RawOp.unit, 0u64, TypeRef.pure_core(TermId.ty_unit), .span = origin());
     let body = b.finish(root).unwrap();
     var summary = certificate();
     summary.cleanup_sites = ExtraSlice.new(1u32, 10u32).unwrap();
@@ -1080,7 +1080,7 @@ test bit_views_preserve_operand_edges_and_target_types {
     let owner = fc.decls.add();
     let bits = fc.pool.alloc_term(RawTermTag.primitive_bitvec, 32u32);
     var b = BodyIrBuilder<>.new(owner);
-    let raw = b.push_expr(RawOp.lit_f32, 0x80000000u64, TypeRef.pure_core(TermId.TY_F32));
+    let raw = b.push_expr(RawOp.lit_f32, 0x80000000u64, TypeRef.pure_core(TermId.ty_f32));
     let view =
         b.push_expr(RawOp.take_view, raw.raw_u32().as(u64), TypeRef.pure_core(bits), .span = origin());
     let converted =
@@ -1088,7 +1088,7 @@ test bit_views_preserve_operand_edges_and_target_types {
             .push_expr(
                 RawOp.unary_conv,
                 pack_sub(0u8, view.raw_u32()),
-                TypeRef.pure_core(TermId.TY_U32),
+                TypeRef.pure_core(TermId.ty_u32),
                 .span = origin(),
             );
     let body = b.finish(converted).unwrap();
@@ -1111,34 +1111,34 @@ test bit_views_preserve_operand_edges_and_target_types {
     let source = IirInstView<.unit = ir.ref> { id: out.source }
     let .unary_conv(input) = source else { std.panic.panic("missing take view"); }
     std.panic.assert_eq(input.kind, 3u32);
-    std.panic.assert_eq(ir.ty_of(input.source).unwrap().term(), TermId.TY_F32);
+    std.panic.assert_eq(ir.ty_of(input.source).unwrap().term(), TermId.ty_f32);
 }
 
 test pool_installation_lowers_callbacks_and_computation_in_order {
     var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
     let decl = fc.decls.add();
     var b = BodyIrBuilder<>.new(decl);
-    let owner = fc.pool.alloc_term(RawTermTag.pointer, TermId.TY_U32.raw_u32());
-    let base = fc.pool.alloc_term(RawTermTag.pointer, TermId.TY_U8.raw_u32());
-    let size = fc.pool.alloc_term(RawTermTag.pointer, TermId.TY_USIZE.raw_u32());
-    let receipt = fc.pool.alloc_term(RawTermTag.pointer, TermId.TY_U64.raw_u32());
+    let owner = fc.pool.alloc_term(RawTermTag.pointer, TermId.ty_u32.raw_u32());
+    let base = fc.pool.alloc_term(RawTermTag.pointer, TermId.ty_u8.raw_u32());
+    let size = fc.pool.alloc_term(RawTermTag.pointer, TermId.ty_usize.raw_u32());
+    let receipt = fc.pool.alloc_term(RawTermTag.pointer, TermId.ty_u64.raw_u32());
     let a =
         [
             base.raw_u32(),
             4u32,
             owner.raw_u32(),
-            TermId.TY_USIZE.raw_u32(),
+            TermId.ty_usize.raw_u32(),
             size.raw_u32(),
             receipt.raw_u32(),
             10u32,
         ];
     let r =
         [
-            TermId.TY_VOID.raw_u32(),
+            TermId.ty_void.raw_u32(),
             4u32,
             owner.raw_u32(),
             base.raw_u32(),
-            TermId.TY_USIZE.raw_u32(),
+            TermId.ty_usize.raw_u32(),
             receipt.raw_u32(),
             10u32,
         ];
@@ -1148,7 +1148,7 @@ test pool_installation_lowers_callbacks_and_computation_in_order {
         b
             .push_local(
                 LocalMeta {
-                    name: SymId.EMPTY,
+                    name: SymId.empty,
                     ty: TypeRef.pure_core(owner),
                     is_mutable: false,
                     is_env_param: false,
@@ -1160,7 +1160,7 @@ test pool_installation_lowers_callbacks_and_computation_in_order {
     let provider = b.local_read(slot, .span = origin()).unwrap();
     let first = b.push_expr(RawOp.function, fc.decls.add().raw_u32().as(u64), acquire, .span = origin());
     let second = b.push_expr(RawOp.function, fc.decls.add().raw_u32().as(u64), release, .span = origin());
-    let ty = TypeRef.pure_core(TermId.TY_U32);
+    let ty = TypeRef.pure_core(TermId.ty_u32);
     let work = b.push_expr(RawOp.lit_u64, 42u64, ty, .span = origin());
     let args = [BodyOperand.expr(provider), BodyOperand.expr(first), BodyOperand.expr(second)];
     let root =

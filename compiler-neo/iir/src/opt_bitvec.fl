@@ -77,7 +77,7 @@ where
 
         continue while not (view matches .bit_slice(_) or .bit_concat(_) or .and_op(_) or .or_op(_));
         if evaluate(unit, pool, id) is known? do {
-            let op = if unit.ty_of(id).unwrap().term() == TermId.TY_BOOL {
+            let op = if unit.ty_of(id).unwrap().term() == TermId.ty_bool {
                 RawIirOp.lit_bool
             } else {
                 RawIirOp.lit_u64

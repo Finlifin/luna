@@ -24,7 +24,7 @@ impl:control Walk<A, a> where A :- Allocator, quote a: lift *A {
             return self.copy(i.dst, i.x);
         }
 
-        if (op == 89u8 or op == 90u8) and i.ty != luna_pool.TermId.TY_BOOL {
+        if (op == 89u8 or op == 90u8) and i.ty != luna_pool.TermId.ty_bool {
             self.visit(i.x)#!;
             self.visit(i.y)#!;
 

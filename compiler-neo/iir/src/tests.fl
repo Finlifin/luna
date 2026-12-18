@@ -19,7 +19,7 @@ fn empty(ty: TypeId) -> IirUnit<> {
     let owner = DeclId.new(0u32).unwrap();
     IirUnit<>
         .new(
-            MonoKey { decl: owner, type_args: ExtraSlice.EMPTY, env_shape: RuntimeEnvShapeId.EMPTY },
+            MonoKey { decl: owner, type_args: ExtraSlice.EMPTY, env_shape: RuntimeEnvShapeId.empty },
             PhysicalCodegenKey {
                 decl: owner,
                 erased_abi_args: Digest128.ZERO,
@@ -34,13 +34,13 @@ fn origin() -> ItemRelSpan = ItemRelSpan.direct(1u32, 5u32).unwrap();
 
 test checked_inst_payloads {
     var pool = SemanticPool<>.new();
-    let ty = TypeId.from_term(pool.ref, TermId.TY_U64).unwrap();
+    let ty = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
     var ir = empty(ty);
-    let x = ir.append(RawIirOp.lit_u64, 42u64, ty, RuntimeEnvId.EMPTY, origin());
+    let x = ir.append(RawIirOp.lit_u64, 42u64, ty, RuntimeEnvId.empty, origin());
     let args = [x, x];
     let mode = [64u32, 0u32];
     let data = ir.encode(args.as_slice(), mode.as_slice());
-    let sum = ir.append(RawIirOp.int_binary, data, ty, RuntimeEnvId.EMPTY, origin());
+    let sum = ir.append(RawIirOp.int_binary, data, ty, RuntimeEnvId.empty, origin());
     let view = IirInstView<.unit = ir.ref> { id: sum }
     let .int_binary(b) = view else {
         std.panic.assert(false);
@@ -49,7 +49,7 @@ test checked_inst_payloads {
     std.panic.assert_eq(b.left, x);
     std.panic.assert_eq(b.right, x);
     std.panic.assert(not b.check_elided);
-    let invalid = ir.append(RawIirOp.int_binary, u64.MAX, ty, RuntimeEnvId.EMPTY, origin());
+    let invalid = ir.append(RawIirOp.int_binary, u64.MAX, ty, RuntimeEnvId.empty, origin());
     let broken = IirInstView<.unit = ir.ref> { id: invalid }
     std.panic.assert(broken matches .invalid);
     std.panic.assert_eq(Type.size_of(?TypeId), 4usize);
@@ -75,13 +75,13 @@ fn must_reject(ir: *IirUnit<>, pool: *SemanticPool<>, expected: IirVerifyErr) {
 
 test seven_instance_invariants {
     var pool = SemanticPool<>.new();
-    let ty = TypeId.from_term(pool.ref, TermId.TY_U64).unwrap();
+    let ty = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
     var ir = empty(ty);
-    let x = ir.append(RawIirOp.lit_u64, 4u64, ty, RuntimeEnvId.EMPTY, origin());
+    let x = ir.append(RawIirOp.lit_u64, 4u64, ty, RuntimeEnvId.empty, origin());
     ir.root = x;
     verify_iir_unit(ir.ref, pool.ref).unwrap();
 
-    ir.locals.push(TypeRef.pure_core(TermId.VAL_INT_0));
+    ir.locals.push(TypeRef.pure_core(TermId.val_int_0));
     must_reject(ir.ref, pool.ref, .MalformedTypeRef);
     let pending = pool.alloc_term(RawTermTag.deferred_error_result, 0u32);
     ir.locals.set(0usize, TypeRef.pure_core(pending));
@@ -89,23 +89,23 @@ test seven_instance_invariants {
     let bound = pool.try_bound(0u32, 0u32, 0u32).unwrap();
     ir.locals.set(0usize, TypeRef.pure_core(bound));
     must_reject(ir.ref, pool.ref, .UnresolvedMetaOrEvidence);
-    ir.locals.set(0usize, TypeRef.pure_core(TermId.TY_U64));
+    ir.locals.set(0usize, TypeRef.pure_core(TermId.ty_u64));
 
     ir.root = IirInstId.new(42u32);
     must_reject(ir.ref, pool.ref, .InvalidControlTarget);
     ir.root = x;
     ir.return_env = RuntimeEnvId.new(99u32).unwrap();
     must_reject(ir.ref, pool.ref, .DanglingRuntimeEnv);
-    ir.return_env = RuntimeEnvId.EMPTY;
+    ir.return_env = RuntimeEnvId.empty;
 
     let args = [x];
     let wrap = [0u32, 0u32];
     let data = ir.encode(args.as_slice(), wrap.as_slice());
-    let bad = ir.append(RawIirOp.error_wrap, data, ty, RuntimeEnvId.EMPTY, origin());
+    let bad = ir.append(RawIirOp.error_wrap, data, ty, RuntimeEnvId.empty, origin());
     ir.root = bad;
     must_reject(ir.ref, pool.ref, .ErrorEffectAbiMismatch);
     ir.rewrite(bad, RawIirOp.lit_u64, 8u64);
-    let trap = ir.append(RawIirOp.abort_oom, 0u64, ty, RuntimeEnvId.EMPTY, ItemRelSpan.SYNTHETIC);
+    let trap = ir.append(RawIirOp.abort_oom, 0u64, ty, RuntimeEnvId.empty, ItemRelSpan.SYNTHETIC);
     ir.root = trap;
     must_reject(ir.ref, pool.ref, .MissingDiagnosticSpan);
 }
@@ -113,13 +113,13 @@ test seven_instance_invariants {
 use luna_base.Digest256;
 
 fn local_signature_hash(pool: *SemanticPool<>) -> Digest256 {
-    let ty = TypeId.from_term(pool, TermId.TY_U64).unwrap();
+    let ty = TypeId.from_term(pool, TermId.ty_u64).unwrap();
     let words = [ty.term().raw_u32(), 0u32];
     let sig = pool.intern(RawTermTag.function, 0u32, words.as_slice());
     let req = [1u32, 0u32, 0u32, 0u32, sig.raw_u32(), 0u32];
     var ir = empty(ty);
     let packet = ir.encode(Slice<IirInstId>.empty(), req.as_slice());
-    let id = ir.append(RawIirOp.effect_request, packet, ty, RuntimeEnvId.EMPTY, origin());
+    let id = ir.append(RawIirOp.effect_request, packet, ty, RuntimeEnvId.empty, origin());
     ir.root = id;
     let aux = ir.operands(id).unwrap().aux;
     std.panic.assert_eq(ir.aux_value(pool, RawIirOp.effect_request, aux, 4usize), pool.content_hash(sig));
@@ -139,35 +139,35 @@ test worker_local_signatures_do_not_perturb_cache_keys {
 
 test stack_pool_callbacks_have_an_ordered_abi {
     var pool = SemanticPool<>.new();
-    let ty = TypeId.from_term(pool.ref, TermId.TY_U32).unwrap();
+    let ty = TypeId.from_term(pool.ref, TermId.ty_u32).unwrap();
     var ir = empty(ty);
-    let owner = pool.alloc_term(RawTermTag.pointer, TermId.TY_U32.raw_u32());
-    let base = pool.alloc_term(RawTermTag.pointer, TermId.TY_U8.raw_u32());
-    let size = pool.alloc_term(RawTermTag.pointer, TermId.TY_USIZE.raw_u32());
-    let receipt = pool.alloc_term(RawTermTag.pointer, TermId.TY_U64.raw_u32());
+    let owner = pool.alloc_term(RawTermTag.pointer, TermId.ty_u32.raw_u32());
+    let base = pool.alloc_term(RawTermTag.pointer, TermId.ty_u8.raw_u32());
+    let size = pool.alloc_term(RawTermTag.pointer, TermId.ty_usize.raw_u32());
+    let receipt = pool.alloc_term(RawTermTag.pointer, TermId.ty_u64.raw_u32());
     let a =
         [
             base.raw_u32(),
             4u32,
             owner.raw_u32(),
-            TermId.TY_USIZE.raw_u32(),
+            TermId.ty_usize.raw_u32(),
             size.raw_u32(),
             receipt.raw_u32(),
             10u32,
         ];
     let b =
         [
-            TermId.TY_VOID.raw_u32(),
+            TermId.ty_void.raw_u32(),
             4u32,
             owner.raw_u32(),
             base.raw_u32(),
-            TermId.TY_USIZE.raw_u32(),
+            TermId.ty_usize.raw_u32(),
             receipt.raw_u32(),
             10u32,
         ];
     let acquire = TypeId.from_term(pool.ref, pool.intern(RawTermTag.function, 0u32, a.as_slice())).unwrap();
     let release = TypeId.from_term(pool.ref, pool.intern(RawTermTag.function, 0u32, b.as_slice())).unwrap();
-    let env = RuntimeEnvId.EMPTY;
+    let env = RuntimeEnvId.empty;
     let source =
         ir.append(RawIirOp.static_addr, 0u64, TypeId.from_term(pool.ref, owner).unwrap(), env, origin());
     let get = ir.append(RawIirOp.fn_ref, 1u64, acquire, env, origin());
@@ -195,4 +195,18 @@ test checked_rawiirop_wire_codes {
             std.panic.assert(i >= 83usize);
         }
     }
+}
+
+test dense_index_bounds {
+    std.panic.assert(RuntimeEnvShapeId.from_index(0x7FFF_FFFFusize).is_some());
+    std.panic.assert(RuntimeEnvShapeId.from_index(0x8000_0000usize).is_none());
+    std.panic.assert(IirInstId.from_index(0x7FFF_FFFFusize).is_some());
+    std.panic.assert(IirInstId.from_index(0x8000_0000usize).is_none());
+}
+
+test compact_index_layouts {
+    std.panic.assert_eq(Type.size_of(RuntimeEnvShapeId), 4usize);
+    std.panic.assert_eq(Type.size_of(?RuntimeEnvShapeId), Type.size_of(RuntimeEnvShapeId));
+    std.panic.assert_eq(Type.size_of(IirInstId), 4usize);
+    std.panic.assert_eq(Type.size_of(?IirInstId), Type.size_of(IirInstId));
 }

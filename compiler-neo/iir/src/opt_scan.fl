@@ -68,7 +68,7 @@ fn recognizes(
     let element = IirInstView<.unit = unit, .A = A, .allocator = alloc> { id: cmp.left }
     let (base, position) = element match {
         .ptr_elem(pointer) => {
-            return false while stride != 1u64 or unit.ty_of(cmp.left).unwrap().term() != TermId.TY_U8;
+            return false while stride != 1u64 or unit.ty_of(cmp.left).unwrap().term() != TermId.ty_u8;
             (pointer.left, pointer.right)
         },
 

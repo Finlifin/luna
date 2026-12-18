@@ -191,7 +191,7 @@ impl:ops Writer {
             else => return error LlvmBackendErr.UnsupportedIirOp,
         }
 
-        if core == luna_pool.TermId.TY_STR or core == luna_pool.TermId.TY_SYMBOL {
+        if core == luna_pool.TermId.ty_str or core == luna_pool.TermId.ty_symbol {
             return error LlvmBackendErr.VerificationFailed while not (pred matches .eq or .ne);
             let width = self.frame.module.*.bits();
             let len = LlvmTypeKind.integer(width);

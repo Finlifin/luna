@@ -40,7 +40,7 @@ struct Inst {
     dst: u32,
     x: u32 = 0u32,
     y: u32 = 0u32,
-    ty: TermId = TermId.TY_UNIT,
+    ty: TermId = TermId.ty_unit,
 }
 
 derive Clone, Copy for Inst;

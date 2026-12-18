@@ -112,7 +112,7 @@ impl Invocations {
             },
         }
 
-        return error ElabErr.InvalidType while site.domain == TermId.TY_TYPE and fc.pool.sort(term) != .ty;
+        return error ElabErr.InvalidType while site.domain == TermId.ty_type and fc.pool.sort(term) != .ty;
         self.remaining.* = budget.max_steps.saturating_sub(1u64);
         self.done.push(Answer { site: site, value: term });
         self.pending.* = null;

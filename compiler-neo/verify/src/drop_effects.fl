@@ -295,8 +295,8 @@ test implicit_drop_relocates_env_not_receiver {
     let decl = DeclId.new(0u32).unwrap();
     var b = BodyIrBuilder<>.new(decl);
     let formal = LocalMeta {
-        name: SymId.EMPTY,
-        ty: TypeRef.pure_core(TermId.TY_U8),
+        name: SymId.empty,
+        ty: TypeRef.pure_core(TermId.ty_u8),
         is_mutable: false,
         is_param: true,
         is_env_param: false,
@@ -325,7 +325,7 @@ test implicit_drop_relocates_env_not_receiver {
         env_deliveries: ExtraSlice.EMPTY,
     }
     let stack = Place { root: .stack, ordinal: local.raw_u32() }
-    var dropper = DropTarget { slot: stack, witness: w, env: RuntimeEnvId.EMPTY, at: expr }
+    var dropper = DropTarget { slot: stack, witness: w, env: RuntimeEnvId.empty, at: expr }
     let via = Place { root: .env_param, ordinal: 0u32 }
     let write = Fact { action: .write, place: via }
     var g = ResourceGraph { explicit: true }
@@ -399,13 +399,13 @@ test frozen_drop_maps_self_to_temporary_and_environment_to_parameter_field {
     std.panic.assert(fc.decls.set_contract(destructor, words.as_slice()));
     let atoms = [RuntimeAtom { kind: .field_proj, payload_a: 0u32, payload_b: 2u32 }];
     let env = fc.pool.intern_env(atoms.as_slice());
-    let t = TypeRef.with_env(TermId.TY_U32, env);
+    let t = TypeRef.with_env(TermId.ty_u32, env);
     var b = BodyIrBuilder<>.new(owner);
     let a =
         b
             .push_local(
                 LocalMeta {
-                    name: SymId.EMPTY,
+                    name: SymId.empty,
                     ty: t,
                     is_mutable: false,
                     is_param: true,

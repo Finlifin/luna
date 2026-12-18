@@ -528,7 +528,7 @@ impl Builder {
                 self.append(left)!;
                 if
                     ((op matches .and_op or .or_op))
-                        and body.ty_of(id).ok_or(VerifyErr.CfgMalformed)!.core == TermId.TY_BOOL
+                        and body.ty_of(id).ok_or(VerifyErr.CfgMalformed)!.core == TermId.ty_bool
                 {
                     self.fork(left, right, if op == RawOp.and_op { EdgeKind.yes } else { EdgeKind.no })!;
                     self.link(left, id, if op == RawOp.and_op { EdgeKind.no } else { EdgeKind.yes });
@@ -772,8 +772,8 @@ pub fn build_cfg(body: *BodyIr<>) -> !VerifyErr Cfg {
 
 test cfg_if_return_and_unreachable_suffix {
     var b = BodyIrBuilder<>.new(DeclId.new(1u32).unwrap());
-    let ty = TypeRef.pure_core(TermId.TY_I32);
-    let condition = b.push_expr(RawOp.lit_bool, 1u64, TypeRef.pure_core(TermId.TY_BOOL));
+    let ty = TypeRef.pure_core(TermId.ty_i32);
+    let condition = b.push_expr(RawOp.lit_bool, 1u64, TypeRef.pure_core(TermId.ty_bool));
     let n = b.push_expr(RawOp.lit_i64, 4u64, ty);
     let ret = b.push_expr(RawOp.return_op, n.raw_u32().as(u64), ty);
     let otherwise = b.push_expr(RawOp.lit_i64, 6u64, ty);
@@ -793,7 +793,7 @@ test cfg_bit_operations_evaluate_both_values_and_dynamic_selectors {
     var b = BodyIrBuilder<>.new(DeclId.new(1u32).unwrap());
     var pool = luna_pool.SemanticPool<>.new();
     let bit = TypeRef.pure_core(pool.alloc_term(luna_pool.RawTermTag.primitive_bitvec, 1u32));
-    let scalar = TypeRef.pure_core(TermId.TY_USIZE);
+    let scalar = TypeRef.pure_core(TermId.ty_usize);
     let pointer = b.push_expr(RawOp.lit_u64, 0u64, scalar);
     let index = b.push_expr(RawOp.lit_u64, 1u64, scalar);
     let left = b.push_expr(RawOp.lit_u64, 0u64, bit);
@@ -812,7 +812,7 @@ test cfg_bit_operations_evaluate_both_values_and_dynamic_selectors {
                 RawOp.bit_write_ptr,
                 .expr(pointer),
                 operands.as_slice(),
-                TypeRef.pure_core(TermId.TY_VOID),
+                TypeRef.pure_core(TermId.ty_void),
             )
             .unwrap();
     let body = b.finish(store).unwrap();
@@ -827,7 +827,7 @@ test cfg_bit_operations_evaluate_both_values_and_dynamic_selectors {
 
 test cfg_enters_then_subject_after_left_guard_before_matching_the_right {
     var b = BodyIrBuilder<>.new(DeclId.new(2u32).unwrap());
-    let t = TypeRef.pure_core(TermId.TY_BOOL);
+    let t = TypeRef.pure_core(TermId.ty_bool);
     let input = b.push_expr(RawOp.lit_bool, 1u64, t);
     let guard = b.push_expr(RawOp.lit_bool, 1u64, t);
     let subject = b.push_expr(RawOp.lit_bool, 0u64, t);

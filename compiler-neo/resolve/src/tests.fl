@@ -58,13 +58,13 @@ test graph_order_and_cycle_diagnostics {
         let name = g.intern(names[i].*)! {
             _ => std.panic.panic("intern"),
         }
-        let idx = g.insert(Node.new(name, name, SymId.EMPTY))! {
+        let idx = g.insert(Node.new(name, name, SymId.empty))! {
             _ => std.panic.panic("node"),
         }
         g.select_node(idx);
     }
-    let dep = Edge { alias: SymId.EMPTY, to: 2usize, dev: false }
-    let main = Edge { alias: SymId.EMPTY, to: 0usize, dev: false }
+    let dep = Edge { alias: SymId.empty, to: 2usize, dev: false }
+    let main = Edge { alias: SymId.empty, to: 0usize, dev: false }
     g.nodes[0usize].edges.push(dep);
     g.nodes[2usize].edges.push(main);
     var cycle = String.new();

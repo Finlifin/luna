@@ -103,9 +103,9 @@ impl Graph<A, alloc> where A :- Allocator, quote alloc: lift *A {
             let tag = pool.tag_of(id);
             let n = pool.extra_slice(id).len_usize();
             return self
-                .unsupported() while id == TermId.TY_MEMORY_VIEW
-                or id == TermId.TY_MEMORY_EFFECT
-                or id == TermId.TY_REACHABILITY
+                .unsupported() while id == TermId.ty_memory_view
+                or id == TermId.ty_memory_effect
+                or id == TermId.ty_reachability
                 or tag == RawTermTag.val_store_handle
                 or (tag == RawTermTag.refinement and n == 3usize);
             if data_is_term(tag) {

@@ -30,7 +30,7 @@ test host_uses_published_bytecode_and_infers_constant_types {
     let term = elaborate_const_val(pt.ref, input, k)# {
         emit_diag(_) => std.panic.panic("unexpected constant diagnostic"),
     }
-    std.panic.assert_eq(fc.ref.decls.signature(k).unwrap().term(), TermId.TY_U32);
+    std.panic.assert_eq(fc.ref.decls.signature(k).unwrap().term(), TermId.ty_u32);
     std.panic.assert_eq(fc.ref.pool.data_of(term.unwrap()), 42u32);
 }
 
@@ -112,9 +112,9 @@ test type_member_calls_use_the_vm_and_the_selected_target {
     let expected =
         [
             fc.ref.pool.alloc_term(RawTermTag.val_int, 4u32),
-            TermId.VAL_TRUE,
-            TermId.VAL_TRUE,
-            TermId.VAL_FALSE,
+            TermId.val_true,
+            TermId.val_true,
+            TermId.val_false,
         ];
     for i in 0usize..names.len() {
         let id = infra_tests.find(fc.ref, input, names[i].*);
@@ -205,7 +205,7 @@ test centralized_field_bindings_query_nominal_shapes_through_the_vm {
     register(input, pt.ref);
     let functions = ["Field", "Payload"];
     let names = ["item", "payload"];
-    let expected = [TermId.TY_U16, TermId.TY_U64];
+    let expected = [TermId.ty_u16, TermId.ty_u64];
     for i in 0usize..2usize {
         let decl = infra_tests.find(fc.ref, input, functions[i].*);
         let published = elaborate_and_publish_body(pt.ref, input, decl)# {

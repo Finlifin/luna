@@ -309,7 +309,7 @@ pub fn lower_body(
     key: MonoKey,
     physical: PhysicalCodegenKey,
     type_args: Slice<TypeRef>,
-    .runtime: RuntimeEnvId = RuntimeEnvId.EMPTY,
+    .runtime: RuntimeEnvId = RuntimeEnvId.empty,
     .carried: ?Slice<TermId> = null,
     .allocation: ?AllocationContract = null,
     .overlay: ?*ImplOverlay<> = null,
@@ -327,7 +327,7 @@ where
         or key.decl != physical.decl;
     return error IirVerifyErr.DanglingRuntimeEnv while not fc.pool.has_env(runtime);
     let root = body.root.*.ok_or(IirVerifyErr.InvalidControlTarget)!;
-    let ty = TypeId.from_term(fc.pool, TermId.TY_UNIT).unwrap();
+    let ty = TypeId.from_term(fc.pool, TermId.ty_unit).unwrap();
     var ir = IirUnit<>.new(key, physical, ty);
     ir.root =
         materialize(

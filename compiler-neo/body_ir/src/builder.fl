@@ -120,12 +120,12 @@ impl BodyIrBuilder<.A = A, .allocator = alloc> where A :- Allocator, quote alloc
     {
         let pats = self.body.patterns;
         let idx = pats.hot.len();
-        return error AllocErr.InvalidLayout while idx >= u32.MAX.as(usize);
+        let new_id = PatId.from_index(idx).ok_or(AllocErr.InvalidLayout)!;
         pats.spans.try_reserve(1usize)!;
         pats.hot.try_reserve(1usize)!;
         pats.hot.try_push(PatHotRow { op: op, data: data })!;
         pats.spans.try_push(span)!;
-        PatId.new(idx.as(u32)).unwrap()
+        new_id
     }
 
     pub fn push_pattern(
@@ -155,10 +155,10 @@ impl BodyIrBuilder<.A = A, .allocator = alloc> where A :- Allocator, quote alloc
                 and system(),
     {
         let idx = self.body.locals.len();
-        return error BodyErr.IndexOverflow while idx >= u32.MAX.as(usize)
-            or (local.is_param and self.body.param_count.* == u16.MAX);
+        let id = LocalIdx.from_index(idx).ok_or(BodyErr.IndexOverflow)!;
+        return error BodyErr.IndexOverflow while local.is_param and self.body.param_count.* == u16.MAX;
         self.body.locals.push(local)!;
-        if local.ty.core == TermId.TY_STR {
+        if local.ty.core == TermId.ty_str {
             var flags = self.body.flags.*;
             flags.mentions_str = true;
             self.body.flags.* = flags;
@@ -166,7 +166,7 @@ impl BodyIrBuilder<.A = A, .allocator = alloc> where A :- Allocator, quote alloc
         if local.is_param {
             self.body.param_count.* += 1u16;
         }
-        LocalIdx.new(idx.as(u32)).unwrap()
+        id
     }
 
     pub fn push_env_param(*self, param: RuntimeEnvParam) -> !DecideAllocErr(alloc) !BodyErr void
@@ -226,9 +226,9 @@ impl BodyIrBuilder<.A = A, .allocator = alloc> where A :- Allocator, quote alloc
         return error BodyErr.InvalidWitness while args.end_usize() > self.body.extra.len()
             or args.len % 2u32 != 0u32
             or record.env_deliveries.end_usize() > self.body.deliveries.len();
-        let slot = room(self.body.witnesses.len(), 1usize)!;
+        let slot = WitnessIdx.from_index(self.body.witnesses.len()).ok_or(BodyErr.IndexOverflow)!;
         self.body.witnesses.push(record)!;
-        WitnessIdx.new(slot.start).unwrap()
+        slot
     }
 
     -- Rebase the winning candidate's substitution and delivery slices
@@ -247,7 +247,7 @@ impl BodyIrBuilder<.A = A, .allocator = alloc> where A :- Allocator, quote alloc
                 and write(.heap)
                 and system(),
     {
-        let slot = room(self.body.witnesses.len(), 1usize)!;
+        let slot = WitnessIdx.from_index(self.body.witnesses.len()).ok_or(BodyErr.IndexOverflow)!;
         var copy = record;
         let words? = inputs.len().checked_mul(2usize) else { return error BodyErr.IndexOverflow; }
         copy.impl_subst = room(self.body.extra.len(), words)!;
@@ -277,7 +277,7 @@ impl BodyIrBuilder<.A = A, .allocator = alloc> where A :- Allocator, quote alloc
         }
 
         self.body.witnesses.push(copy)!;
-        WitnessIdx.new(slot.start).unwrap()
+        slot
     }
 
     fn valid_contract(*self, range: ExtraSlice) -> bool {

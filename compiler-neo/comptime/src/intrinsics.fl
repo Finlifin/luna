@@ -28,7 +28,7 @@ impl:target_ops Vm {
     }
 
     fn layout_integer(*self, dest: TermId) -> #[comptime_host_observe] !ComptimeErr TermId {
-        return dest while dest != TermId.TY_USIZE and dest != TermId.TY_ISIZE;
+        return dest while dest != TermId.ty_usize and dest != TermId.ty_isize;
         self.replayable.* = false;
         let .ready(size) = comptime_host_observe(.type_layout(dest))# else {
             return error ComptimeErr.HostFailed;
@@ -38,7 +38,7 @@ impl:target_ops Vm {
         return self
             .pool
             .*
-            .integer_type(bytes.as(u16) * 8u16, dest == TermId.TY_ISIZE)
+            .integer_type(bytes.as(u16) * 8u16, dest == TermId.ty_isize)
             .ok_or(ComptimeErr.InvalidValue)!;
     }
 
@@ -55,7 +55,7 @@ impl:target_ops Vm {
                 )#!;
         let n = self.big(input)!;
         let none = ComptimeVal.null_of(out);
-        let value = if dest == TermId.TY_CHAR {
+        let value = if dest == TermId.ty_char {
             return none while n.is_negative() or n.bit_len() > 21usize;
             let scalar? = ComptimeVal.from_char(n.magnitude_word(0usize)) else { return none; }
             scalar
@@ -99,14 +99,14 @@ impl:target_ops Vm {
             optional => {
                 return error ComptimeErr.InvalidBody while self.pool.*.tag_of(ty) != RawTermTag.optional;
 
-                let inner = if op == .str_slice { TermId.TY_STR } else { TermId.TY_U8 }
+                let inner = if op == .str_slice { TermId.ty_str } else { TermId.ty_u8 }
                 return error ComptimeErr.InvalidBody while self.pool.*.data_of(ty) != inner.raw_u32();
                 ty
             },
 
-            length => TermId.TY_U64,
-            op == .str_to_symbol => TermId.TY_SYMBOL,
-            else => TermId.TY_STR,
+            length => TermId.ty_u64,
+            op == .str_to_symbol => TermId.ty_symbol,
+            else => TermId.ty_str,
         }
 
         return error ComptimeErr.InvalidBody while ty != dest;
@@ -166,7 +166,7 @@ impl:target_ops Vm {
             self.publish_text(part)#!
         } else {
             let byte? = source.as_str().byte(start) else { return ComptimeVal.null_of(ty); }
-            self.arena.unsigned(byte.as(u64), TermId.TY_U8)!
+            self.arena.unsigned(byte.as(u64), TermId.ty_u8)!
         }
         self.arena.aggregate(ArenaObjKind.OPTIONAL, ty, u32.MAX, [item].as_slice())
     }

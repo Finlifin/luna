@@ -177,20 +177,20 @@ fn referent(
             },
 
             .text => {
-                return error ElabErr.InvalidType while actual.core != TermId.TY_STR;
+                return error ElabErr.InvalidType while actual.core != TermId.ty_str;
                 result =
                     state
                         .emit(
                             n,
                             RawOp.mem_spec_unary,
                             pack_sub(2u8, result.raw_u32()),
-                            ty(TermId.TY_MEMORY_VIEW),
+                            ty(TermId.ty_memory_view),
                         );
             },
 
             .address => {
                 -- A cast changes the pointee type, never its storage root.
-                if output.core == TermId.TY_MEMORY_VIEW {
+                if output.core == TermId.ty_memory_view {
                     let .cell? = path.steps.pop() else { return error ElabErr.Unsupported; }
                 } else {
                     return error ElabErr.InvalidType while fc.pool.tag_of(output.core)
@@ -207,7 +207,7 @@ fn referent(
                             n,
                             RawOp.mem_ref_cell_view,
                             pack2(result.raw_u32(), u32.MAX),
-                            ty(TermId.TY_MEMORY_VIEW),
+                            ty(TermId.ty_memory_view),
                         );
             },
         }

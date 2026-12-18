@@ -148,14 +148,14 @@ fn check_scalar(op: IntrinsicOperation, input: TermId, output: TermId, values: S
     info.intrinsics.push(CodegenIntrinsic { family: family, variant: 7u32, operation: op });
     var u = emit_data.test_unit(pool.ref);
     let span = ItemRelSpan.direct(1u32, 1u32).unwrap();
-    let env = RuntimeEnvId.EMPTY;
-    let flag = TypeId.from_term(pool.ref, TermId.TY_BOOL).unwrap();
+    let env = RuntimeEnvId.empty;
+    let flag = TypeId.from_term(pool.ref, TermId.ty_bool).unwrap();
 
     var inputs = Vec<IirInstId>.new();
     for i in 0usize..values.len() {
         let exponent = i == 1usize and (op == .scalar_powi or op == .scalar_ldexp);
-        let t = if exponent { TermId.TY_I32 } else { input }
-        let k = if t == TermId.TY_F32 { RawIirOp.lit_f32 } else { RawIirOp.lit_u64 }
+        let t = if exponent { TermId.ty_i32 } else { input }
+        let k = if t == TermId.ty_f32 { RawIirOp.lit_f32 } else { RawIirOp.lit_u64 }
         inputs.push(u.append(k, values[i].*, TypeId.from_term(pool.ref, t).unwrap(), env, span));
     }
 
@@ -164,7 +164,7 @@ fn check_scalar(op: IntrinsicOperation, input: TermId, output: TermId, values: S
     let result =
         u.append(RawIirOp.intrinsic_op, data, TypeId.from_term(pool.ref, output).unwrap(), env, span);
     let to_bits = [result];
-    let kind = [if output == TermId.TY_BOOL { 6u32 } else { 0u32 }];
+    let kind = [if output == TermId.ty_bool { 6u32 } else { 0u32 }];
     let cast = u.encode(to_bits.as_slice(), kind.as_slice());
     let actual = u.append(RawIirOp.unary_conv, cast, u.return_ty, env, span);
     let wanted = u.append(RawIirOp.lit_u64, expected, u.return_ty, env, span);
@@ -181,12 +181,12 @@ fn check_scalar(op: IntrinsicOperation, input: TermId, output: TermId, values: S
 }
 
 test scalar_intrinsics_integer_bounds_and_high_half {
-    let signed = TermId.TY_I32;
-    let unsigned = TermId.TY_U32;
+    let signed = TermId.ty_i32;
+    let unsigned = TermId.ty_u32;
     let over = [0x7fffffffu64, 1u64];
     check_scalar(.scalar_add_sat, signed, signed, over.as_slice(), 0x7fffffffu64);
-    check_scalar(.scalar_add_overflow, signed, TermId.TY_BOOL, over.as_slice(), 1u64);
-    check_scalar(.scalar_add_overflow, unsigned, TermId.TY_BOOL, over.as_slice(), 0u64);
+    check_scalar(.scalar_add_overflow, signed, TermId.ty_bool, over.as_slice(), 1u64);
+    check_scalar(.scalar_add_overflow, unsigned, TermId.ty_bool, over.as_slice(), 0u64);
     let negative = [0x80000000u64];
     check_scalar(.scalar_abs, signed, signed, negative.as_slice(), 0x80000000u64);
     let mul = [0xfffffffdu64, 2u64];
@@ -197,7 +197,7 @@ test scalar_intrinsics_integer_bounds_and_high_half {
 }
 
 test scalar_intrinsics_edge_cases_keep_ieee_representations {
-    let f = TermId.TY_F32;
+    let f = TermId.ty_f32;
     let zero = [0u64, 0x80000000u64];
     check_scalar(.scalar_minimum, f, f, zero.as_slice(), 0x80000000u64);
     check_scalar(.float_max, f, f, zero.as_slice(), 0u64);
@@ -205,21 +205,21 @@ test scalar_intrinsics_edge_cases_keep_ieee_representations {
     check_scalar(.scalar_maximum, f, f, nan.as_slice(), 0x7fc0000au64);
     check_scalar(.float_min, f, f, nan.as_slice(), 0x3f800000u64);
     let tiny = [0x80000001u64];
-    check_scalar(.scalar_issubnormal, f, TermId.TY_BOOL, tiny.as_slice(), 1u64);
-    check_scalar(.scalar_isnormal, f, TermId.TY_BOOL, tiny.as_slice(), 0u64);
+    check_scalar(.scalar_issubnormal, f, TermId.ty_bool, tiny.as_slice(), 1u64);
+    check_scalar(.scalar_isnormal, f, TermId.ty_bool, tiny.as_slice(), 0u64);
     let toward_negative = [0u64, 0xbf800000u64];
     check_scalar(.scalar_nextafter, f, f, toward_negative.as_slice(), 0x80000001u64);
 }
 
 test scalar_intrinsics_integer_exponents_and_libm_outputs {
-    let f = TermId.TY_F32;
+    let f = TermId.ty_f32;
     let exponent = [0x40400000u64, 2u64];
     check_scalar(.scalar_ldexp, f, f, exponent.as_slice(), 0x41400000u64);
     check_scalar(.scalar_powi, f, f, exponent.as_slice(), 0x41100000u64);
     let legs = [0x40400000u64, 0x40800000u64];
     check_scalar(.scalar_hypot, f, f, legs.as_slice(), 0x40a00000u64);
     check_scalar(.scalar_remquo_rem, f, f, legs.as_slice(), 0xbf800000u64);
-    check_scalar(.scalar_remquo_quo, f, TermId.TY_I32, legs.as_slice(), 1u64);
+    check_scalar(.scalar_remquo_quo, f, TermId.ty_i32, legs.as_slice(), 1u64);
     let negative_half = [0xbf000000u64];
-    check_scalar(.scalar_lgamma_sign, f, TermId.TY_I32, negative_half.as_slice(), 0xffffffffu64);
+    check_scalar(.scalar_lgamma_sign, f, TermId.ty_i32, negative_half.as_slice(), 0xffffffffu64);
 }

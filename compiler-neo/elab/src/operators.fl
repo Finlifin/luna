@@ -20,17 +20,17 @@ fn operation(fc: *Fcu<>, symbol: str, t: TermId) -> !ElabErr RawOp {
         "==" or "!=" if integral => if symbol == "==" { RawOp.int_eq } else { RawOp.int_ne },
         "==" or "!="
             if fp
-                or t == TermId.TY_BOOL
-                or t == TermId.TY_CHAR
-                or t == TermId.TY_STR
-                or t == TermId.TY_SYMBOL => RawOp.scalar_eq,
-        "==" or "!=" if t == TermId.TY_TYPE => RawOp.type_equal,
-        "<" if numeric or t == TermId.TY_CHAR => if integral { RawOp.int_lt } else { RawOp.scalar_lt },
-        ">" if numeric or t == TermId.TY_CHAR => if integral { RawOp.int_gt } else { RawOp.scalar_gt },
-        "<=" if numeric or t == TermId.TY_CHAR => if integral { RawOp.int_le } else { RawOp.scalar_le },
-        ">=" if numeric or t == TermId.TY_CHAR => if integral { RawOp.int_ge } else { RawOp.scalar_ge },
-        "and" if t == TermId.TY_BOOL => RawOp.and_op,
-        "or" if t == TermId.TY_BOOL => RawOp.or_op,
+                or t == TermId.ty_bool
+                or t == TermId.ty_char
+                or t == TermId.ty_str
+                or t == TermId.ty_symbol => RawOp.scalar_eq,
+        "==" or "!=" if t == TermId.ty_type => RawOp.type_equal,
+        "<" if numeric or t == TermId.ty_char => if integral { RawOp.int_lt } else { RawOp.scalar_lt },
+        ">" if numeric or t == TermId.ty_char => if integral { RawOp.int_gt } else { RawOp.scalar_gt },
+        "<=" if numeric or t == TermId.ty_char => if integral { RawOp.int_le } else { RawOp.scalar_le },
+        ">=" if numeric or t == TermId.ty_char => if integral { RawOp.int_ge } else { RawOp.scalar_ge },
+        "and" if t == TermId.ty_bool => RawOp.and_op,
+        "or" if t == TermId.ty_bool => RawOp.or_op,
         _ => error ElabErr.TypeMismatch,
     }
 }
@@ -43,7 +43,7 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         let source = self.check(id, null)!;
         let t = self.value_type(source);
         return error ElabErr.TypeMismatch while fc.pool.tag_of(t.core) != RawTermTag.optional;
-        let out = ty(TermId.TY_BOOL);
+        let out = ty(TermId.ty_bool);
         let none = self.unit.*.body.push_pattern(RawPatOp.optional_absent, 0u64, .span = n.span);
         let other = self.unit.*.body.push_pattern(RawPatOp.wild, 0u64, .span = n.span);
         let absent = self.emit(n, RawOp.lit_bool, equal.select(1u64, 0u64), out);
@@ -53,7 +53,7 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
     }
 
     fn enum_ordinal(*self, n: HirNode, value: ExprId, domain: VariantDomain) -> !ElabErr ExprId {
-        let out = ty(TermId.TY_U32);
+        let out = ty(TermId.ty_u32);
         var arms = Vec<MatchArm>.new();
         for i in 0u32..domain.tag_count {
             self.unit.*.budgets.spend(1u64)!;
@@ -81,7 +81,7 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         return null while meta.kind != .enumeration or meta.fields.is_empty();
         for j in 0usize..meta.fields.len_usize() {
             let payload = fc.field_type(d, j).ok_or(ElabErr.InvalidDeclaration)!;
-            return null while payload != TermId.TY_UNIT;
+            return null while payload != TermId.ty_unit;
         }
         if ingest.builtin_trait(fc, self.input.*, "Eq") is iface? do {
             return null while self.trial_method(t, iface, [t].as_slice(), false)!.is_some();
@@ -90,12 +90,12 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         let lhs = self.enum_ordinal(n, a, domain)!;
         let rhs = self.enum_ordinal(n, b, domain)!;
         let op = if equal { RawOp.int_eq } else { RawOp.int_ne }
-        self.emit(n, op, pack2(lhs.raw_u32(), rhs.raw_u32()), ty(TermId.TY_BOOL))
+        self.emit(n, op, pack2(lhs.raw_u32(), rhs.raw_u32()), ty(TermId.ty_bool))
     }
 
     fn apply_binary(*self, n: HirNode, a: ExprId, b: ExprId) -> !ElabErr ExprId {
         let t = self.value_type(a);
-        let symbol = fc.strings.get(n.token.unwrap_or(SymId.EMPTY)).unwrap_or("");
+        let symbol = fc.strings.get(n.token.unwrap_or(SymId.empty)).unwrap_or("");
         if self.bit_vector(t) and (symbol matches "++" or "and" or "or" or "==" or "!=") {
             return self.bit_binary(n, a, b, symbol);
         }
@@ -114,7 +114,7 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         }
         let op = primitive!;
         let out = symbol match {
-            "==" or "!=" or ">" or "<" or "<=" or ">=" => ty(TermId.TY_BOOL),
+            "==" or "!=" or ">" or "<" or "<=" or ">=" => ty(TermId.ty_bool),
             _ => t,
         }
 
@@ -142,7 +142,7 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         return true while self.kind(id) == .lit;
         return false while self.kind(id) != .unary;
         let n = self.node(id);
-        return false while fc.strings.get(n.token.unwrap_or(SymId.EMPTY)) != "-";
+        return false while fc.strings.get(n.token.unwrap_or(SymId.empty)) != "-";
         let child = self.child(n, 0usize)! {
             _ => return false,
         }
@@ -153,7 +153,7 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         let a = self.child(n, 0usize)!;
         if tag == .binary {
             let b = self.child(n, 1usize)!;
-            let sign = fc.strings.get(n.token.unwrap_or(SymId.EMPTY)).unwrap_or("");
+            let sign = fc.strings.get(n.token.unwrap_or(SymId.empty)).unwrap_or("");
 
             if sign matches "==" or "!=" {
                 return self.compare_null(n, b, sign == "==") while self.kind(a) == .null_val;
@@ -201,9 +201,9 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
             let allow_from =
                 int_info(fc, src).is_some()
                     or is_float(src)
-                    or src == TermId.TY_CHAR
-                    or src == TermId.TY_BOOL;
-            let allow_to = int_info(fc, t).is_some() or is_float(t) or t == TermId.TY_CHAR;
+                    or src == TermId.ty_char
+                    or src == TermId.ty_bool;
+            let allow_to = int_info(fc, t).is_some() or is_float(t) or t == TermId.ty_char;
             return value while src == t;
 
             if not allow_from or not allow_to {
@@ -228,7 +228,7 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
             return self.emit(n, RawOp.read_ptr, value.raw_u32().as(u64), child);
         }
 
-        let negative = fc.strings.get(n.token.unwrap_or(SymId.EMPTY)) == "-";
+        let negative = fc.strings.get(n.token.unwrap_or(SymId.empty)) == "-";
         if negative and (self.kind(a) == .lit or self.kind(a) == .lit_conv) {
             return self.number(self.node(a), want, true);
         }
@@ -238,8 +238,8 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         let op = when {
             negative and is_float(t.core) => RawOp.float_neg,
             negative and int_info(fc, t.core).is_some() => RawOp.int_neg,
-            (t.core == TermId.TY_BOOL or self.bit_vector(t))
-                and fc.strings.get(n.token.unwrap_or(SymId.EMPTY)) == "not" => RawOp.not_op,
+            (t.core == TermId.ty_bool or self.bit_vector(t))
+                and fc.strings.get(n.token.unwrap_or(SymId.empty)) == "not" => RawOp.not_op,
             negative =>
                 return self
                     .protocol_operator(
@@ -248,7 +248,7 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
                         value,
                         null,
                     ),
-            fc.strings.get(n.token.unwrap_or(SymId.EMPTY))
+            fc.strings.get(n.token.unwrap_or(SymId.empty))
                 == "not" =>
                 return self
                     .protocol_operator(
@@ -268,7 +268,7 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         let (slot, t) = self.writable_local(self.child(place, 0usize)!)!;
         let shape = self.shape(t)!;
         let item = shape.element.ok_or(ElabErr.InvalidType)!;
-        var at = self.check(self.child(place, 1usize)!, ty(TermId.TY_USIZE))!;
+        var at = self.check(self.child(place, 1usize)!, ty(TermId.ty_usize))!;
 
         if literals.literal_index(self.unit.*.body.body, at) is offset? do {
             return error ElabErr.InvalidExpression while offset >= shape.len.as(u64);
@@ -293,7 +293,7 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
 
         let operands = [BodyOperand.expr(at), BodyOperand.expr(value)];
         let store =
-            self.packet(n, RawOp.assign_index, .local(slot), operands.as_slice(), ty(TermId.TY_VOID))!;
+            self.packet(n, RawOp.assign_index, .local(slot), operands.as_slice(), ty(TermId.ty_void))!;
         self.finish_steps(n, steps.as_slice(), store)
     }
 
@@ -342,7 +342,7 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
             value = self.apply_binary(n, read, value)!;
         }
         let store =
-            self.emit(n, RawOp.write_ptr, pack2(address.raw_u32(), value.raw_u32()), ty(TermId.TY_VOID));
+            self.emit(n, RawOp.write_ptr, pack2(address.raw_u32(), value.raw_u32()), ty(TermId.ty_void));
         self.finish_steps(n, steps.as_slice(), store)
     }
 
@@ -410,7 +410,7 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         }
 
         let op = if capture.is_some() { RawOp.assign_capture } else { RawOp.assign_local }
-        self.emit(n, op, pack2(capture.unwrap_or(local.raw_u32()), value.raw_u32()), ty(TermId.TY_VOID))
+        self.emit(n, op, pack2(capture.unwrap_or(local.raw_u32()), value.raw_u32()), ty(TermId.ty_void))
     }
 }
 

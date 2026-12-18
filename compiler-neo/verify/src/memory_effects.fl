@@ -50,7 +50,7 @@ fn borrowed(pool: *SemanticPool<>, ty: TermId) -> bool {
             t = TermId.from_raw(word).unwrap();
             continue;
         }
-        return t == TermId.TY_STR
+        return t == TermId.ty_str
             or (tag matches .pointer or .contextual_closure or .trait_object or .trait_object_nullary);
     }
     true
@@ -245,13 +245,13 @@ impl Analysis {
         let v = BodyExprView<.body = body> { id: id }
         v match {
             .local_read(l) => graph.transfer(.local(l), reg, id)!,
-            .capture(.load(idx)) => graph.transfer(.local(self.capture(idx.index)!), reg, id)!,
+            .capture(.load(idx)) => graph.transfer(.local(self.capture(idx.raw_u32())!), reg, id)!,
             .capture(.store { capture, value }) => {
-                let cell = Slot.local(self.capture(capture.index)!);
+                let cell = Slot.local(self.capture(capture.raw_u32())!);
                 let origins = graph.origins(.register(value), id)!;
 
                 for i in 0usize..origins.len() {
-                    let target = Place { root: .env_param, ordinal: capture.index }
+                    let target = Place { root: .env_param, ordinal: capture.raw_u32() }
                     self
                         .output
                         .resources

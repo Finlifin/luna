@@ -11,8 +11,8 @@ test comptime_val_64bit_and_bc_inst_32bit_layouts {
     std.panic.assert_eq(ComptimeVal.from_bool(false).as_bool(), false);
     std.panic.assert(ComptimeVal.UNIT.is_immediate());
 
-    let tv = ComptimeVal.from_term_id(TermId.TY_I64);
-    std.panic.assert_eq(tv.as_term_id(), TermId.TY_I64);
+    let tv = ComptimeVal.from_term_id(TermId.ty_i64);
+    std.panic.assert_eq(tv.as_term_id(), TermId.ty_i64);
 
     let sr = ComptimeVal.from_slot_ref(42u32);
     std.panic.assert_eq(sr.as_slot_ref(), 42u32);

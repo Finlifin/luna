@@ -191,7 +191,7 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         let name = if self.kind(id) == .self_value {
             fc.strings.lookup("self").ok_or(ElabErr.InvalidDeclaration)!
         } else {
-            n.name.unwrap_or(SymId.EMPTY)
+            n.name.unwrap_or(SymId.empty)
         }
 
         if self.local(name) is slot? do {
@@ -230,7 +230,7 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
 
             let value = binder.ref.resolve(id)!;
             if fc.pool.sort(value) == .ty {
-                return self.emit(n, RawOp.type_value, value.raw_u32().as(u64), ty(TermId.TY_TYPE));
+                return self.emit(n, RawOp.type_value, value.raw_u32().as(u64), ty(TermId.ty_type));
             }
 
             let domain = binder.ref.clause_domain(name)!;
@@ -246,7 +246,7 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 {
                     let term = self.type_at(id)!;
 
-                    return self.emit(n, RawOp.type_value, term.raw_u32().as(u64), ty(TermId.TY_TYPE));
+                    return self.emit(n, RawOp.type_value, term.raw_u32().as(u64), ty(TermId.ty_type));
                 }
             }
 
@@ -263,14 +263,14 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         let term = self.type_at(id)! {
             _ => return error ElabErr.UnknownName,
         }
-        self.emit(n, RawOp.type_value, term.raw_u32().as(u64), ty(TermId.TY_TYPE))
+        self.emit(n, RawOp.type_value, term.raw_u32().as(u64), ty(TermId.ty_type))
     }
 
     fn check(*self, id: HirNodeId, expected: ?TypeRef) -> !ElabErr ExprId {
         -- Any supplies no concrete context for a comptime literal or call.
         -- Keep the synthesized carrier and its evidence. A later use still
         -- has to satisfy its own expected type.
-        let wildcard = expected == ty(TermId.TY_ANY) and self.phase() == .comptime_phase;
+        let wildcard = expected == ty(TermId.ty_any) and self.phase() == .comptime_phase;
         let want: ?TypeRef = if wildcard { null } else { expected }
         self.site.* = id;
         self.unit.*.budgets.spend(1u64)!;
@@ -295,7 +295,7 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         let n = self.node(id);
         let tag = self.kind(id);
         tag match {
-            .unit_val => self.emit(n, RawOp.unit, 0u64, ty(TermId.TY_UNIT)),
+            .unit_val => self.emit(n, RawOp.unit, 0u64, ty(TermId.ty_unit)),
             .lit => {
                 if self.operand_type(want) is target? do {
                     if self.bit_vector(target) {
@@ -362,7 +362,7 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             .nf_call => self.type_application(id, n)!,
             .ty_ptr or .ty_fn or .ty_self or .ty_opt or .ty_lift or .ty_err or .ty_eff or .ty_refined => {
                 let term = self.type_at(id)!;
-                self.emit(n, RawOp.type_value, term.raw_u32().as(u64), ty(TermId.TY_TYPE))
+                self.emit(n, RawOp.type_value, term.raw_u32().as(u64), ty(TermId.ty_type))
             },
 
             _ => error ElabErr.Unsupported,

@@ -51,13 +51,13 @@ impl:bits Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         let integer = fc.pool.integer_shape(target);
         let widen =
             self.bit_vector(domain)
-                or target == TermId.TY_USIZE
+                or target == TermId.ty_usize
                 or (integer.is_some() and not integer.unwrap().signed);
         return error ElabErr.TypeMismatch while old > width or (old < width and not widen);
 
         -- A character and a nominal layout may carry validity constraints.
         -- Equal storage width alone is insufficient to build them.
-        if target == TermId.TY_CHAR or self.nominal(target).is_some() {
+        if target == TermId.ty_char or self.nominal(target).is_some() {
             let owner = self.input.*.owner(self.source_owner()).ok_or(ElabErr.InvalidDeclaration)!;
             return error ElabErr.InvalidExpression while self.unsafe_scope.* != self.frames.len()
                 and not (owner.modifiers.is_unsafe and self.frames.is_empty());
@@ -114,9 +114,9 @@ impl:bits Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             "and" => self.emit(n, RawOp.and_op, inputs, t),
             "or" => self.emit(n, RawOp.or_op, inputs, t),
             "==" or "!=" => {
-                let equal = self.emit(n, RawOp.bit_eq, inputs, ty(TermId.TY_BOOL));
+                let equal = self.emit(n, RawOp.bit_eq, inputs, ty(TermId.ty_bool));
                 return equal while symbol == "==";
-                self.emit(n, RawOp.not_op, equal.raw_u32().as(u64), ty(TermId.TY_BOOL))
+                self.emit(n, RawOp.not_op, equal.raw_u32().as(u64), ty(TermId.ty_bool))
             },
             _ => error ElabErr.TypeMismatch,
         }
@@ -181,7 +181,7 @@ impl:bits Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             t
         }
 
-        return error ElabErr.InvalidType while storage.core == TermId.TY_CHAR or storage.has_runtime_env();
+        return error ElabErr.InvalidType while storage.core == TermId.ty_char or storage.has_runtime_env();
         if self.nominal(storage.core).is_some() {
             let owner = self.input.*.owner(self.source_owner()).ok_or(ElabErr.InvalidDeclaration)!;
             return error ElabErr.InvalidExpression while self.unsafe_scope.* != self.frames.len()
@@ -193,7 +193,7 @@ impl:bits Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         let (lo, hi) = if self.kind(index) == .range_expr {
             self.bit_slice(self.node(index), width)!
         } else {
-            let offset = self.check(index, ty(TermId.TY_USIZE))!;
+            let offset = self.check(index, ty(TermId.ty_usize))!;
 
             if literals.literal_index(self.unit.*.body.body, offset) is i? do {
                 return error ElabErr.InvalidExpression while i >= width.as(u64);
@@ -206,7 +206,7 @@ impl:bits Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
 
         let rhs = self.check(self.child(n, 1usize)!, self.bit_domain(hi - lo))!;
         var words = Vec<BodyOperand>.new();
-        let out = ty(TermId.TY_VOID);
+        let out = ty(TermId.ty_void);
 
         if local is slot? do {
             words.push(.ty(storage));
@@ -258,7 +258,7 @@ impl:bits Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         let position = self.child(n, 1usize)!;
         let width = fc.pool.data_of(self.value_type(base).core);
         if self.kind(position) != .range_expr {
-            let offset = self.check(position, ty(TermId.TY_USIZE))!;
+            let offset = self.check(position, ty(TermId.ty_usize))!;
             if literals.literal_index(self.unit.*.body.body, offset) is i? do {
                 return error ElabErr.InvalidExpression while i >= width.as(u64);
             }

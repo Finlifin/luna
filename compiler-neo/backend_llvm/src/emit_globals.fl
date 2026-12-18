@@ -335,17 +335,17 @@ test read_frozen_static_from_two_references {
         .declarations
         .push(
             CodegenDecl {
-                name: SymId.EMPTY,
+                name: SymId.empty,
                 kind: .structure,
                 fields: ExtraSlice.EMPTY,
                 value: value,
-                signature: TermId.TY_U32,
+                signature: TermId.ty_u32,
             },
         );
-    let t = pool.alloc_term(RawTermTag.pointer, TermId.TY_U32.raw_u32());
+    let t = pool.alloc_term(RawTermTag.pointer, TermId.ty_u32.raw_u32());
     let ty = TypeId.from_term(pool.ref, t).unwrap();
     let origin = ItemRelSpan.direct(1u32, 1u32).unwrap();
-    let e = RuntimeEnvId.EMPTY;
+    let e = RuntimeEnvId.empty;
     var u = emit_data.test_unit(pool.ref);
     let address = u.append(RawIirOp.static_addr, 0u64, ty, e, origin);
     let inputs = [address];
@@ -363,7 +363,7 @@ test symbol_storage_preserves_text_in_nested_static_images {
     let key = strings.intern("ready").unwrap();
     let other = strings.intern("ready!").unwrap();
     var pool = SemanticPool<>.new();
-    let fields = [2u32, 0u32, TermId.TY_U8.raw_u32(), 1u32, TermId.TY_SYMBOL.raw_u32()];
+    let fields = [2u32, 0u32, TermId.ty_u8.raw_u32(), 1u32, TermId.ty_symbol.raw_u32()];
     let record = pool.intern(RawTermTag.record, 0u32, fields.as_slice());
     let prefix = pool.alloc_term(RawTermTag.val_int, 9u32);
     let symbol = pool.alloc_term(RawTermTag.val_symbol, key.raw_u32());
@@ -379,7 +379,7 @@ test symbol_storage_preserves_text_in_nested_static_images {
         .declarations
         .push(
             CodegenDecl {
-                name: SymId.EMPTY,
+                name: SymId.empty,
                 kind: .structure,
                 fields: ExtraSlice.EMPTY,
                 value: init,
@@ -389,11 +389,11 @@ test symbol_storage_preserves_text_in_nested_static_images {
     let ptr = pool.alloc_term(RawTermTag.pointer, record.raw_u32());
     let ty = TypeId.from_term(pool.ref, ptr).unwrap();
     let row = TypeId.from_term(pool.ref, record).unwrap();
-    let sym = TypeId.from_term(pool.ref, TermId.TY_SYMBOL).unwrap();
-    let text = TypeId.from_term(pool.ref, TermId.TY_STR).unwrap();
-    let flag = TypeId.from_term(pool.ref, TermId.TY_BOOL).unwrap();
+    let sym = TypeId.from_term(pool.ref, TermId.ty_symbol).unwrap();
+    let text = TypeId.from_term(pool.ref, TermId.ty_str).unwrap();
+    let flag = TypeId.from_term(pool.ref, TermId.ty_bool).unwrap();
     let span = ItemRelSpan.direct(1u32, 1u32).unwrap();
-    let e = RuntimeEnvId.EMPTY;
+    let e = RuntimeEnvId.empty;
     for i in 0usize..3usize {
         var u = emit_data.test_unit(pool.ref);
         let address = u.append(RawIirOp.static_addr, 0u64, ty, e, span);

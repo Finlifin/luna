@@ -64,7 +64,7 @@ impl RuntimeScope {
 struct Clauses {
     params: Vec<HirNodeId>,
     metas: Vec<InferTermId>,
-    env: RuntimeEnvId = RuntimeEnvId.EMPTY,
+    env: RuntimeEnvId = RuntimeEnvId.empty,
     values: Vec<ExprId>,
     input: UnitInput,
 }

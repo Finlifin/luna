@@ -8,26 +8,26 @@ test slot_cow_and_budget {
     var pool = SemanticPool<>.new();
     var arena = ComptimeArena<>.new();
     var slots = ComptimeSlots<>.new();
-    let words = [TermId.TY_ANY.raw_u32(), u32.MAX, 1u32, TermId.VAL_TRUE.raw_u32()];
+    let words = [TermId.ty_any.raw_u32(), u32.MAX, 1u32, TermId.val_true.raw_u32()];
     let original = pool.intern(RawTermTag.val_nominal, 0u32, words.as_slice());
-    let value = arena.thaw_from_term(pool.ref, original, TermId.TY_ANY).unwrap();
-    let _ = slots.push(value, TermId.TY_ANY, 0u16).unwrap();
+    let value = arena.thaw_from_term(pool.ref, original, TermId.ty_any).unwrap();
+    let _ = slots.push(value, TermId.ty_any, 0u16).unwrap();
     let token = slots.borrow(0usize).unwrap();
     std.panic.assert(slots.borrow(0usize) matches error ComptimeErr.BorrowConflict);
-    let _ = slots.push(token, TermId.TY_ANY, 1u16).unwrap();
+    let _ = slots.push(token, TermId.ty_any, 1u16).unwrap();
     let path = [0u32];
     slots.write_path(arena.ref, pool.ref, 1usize, path.as_slice(), ComptimeVal.FALSE, 1u32).unwrap();
     let size = arena.live_bytes;
     slots.write_path(arena.ref, pool.ref, 1usize, path.as_slice(), ComptimeVal.UNIT, 1u32).unwrap();
     std.panic.assert_eq(size, arena.live_bytes);
     slots.release(token).unwrap();
-    let changed = arena.freeze_to_term(pool.ref, slots.read(0usize).unwrap(), TermId.TY_ANY).unwrap();
-    std.panic.assert_eq(pool.extra_word(changed, 3usize).unwrap(), TermId.VAL_UNIT.raw_u32());
-    std.panic.assert_eq(pool.extra_word(original, 3usize).unwrap(), TermId.VAL_TRUE.raw_u32());
+    let changed = arena.freeze_to_term(pool.ref, slots.read(0usize).unwrap(), TermId.ty_any).unwrap();
+    std.panic.assert_eq(pool.extra_word(changed, 3usize).unwrap(), TermId.val_unit.raw_u32());
+    std.panic.assert_eq(pool.extra_word(original, 3usize).unwrap(), TermId.val_true.raw_u32());
     std
         .panic
         .assert(
-            arena.freeze_to_term(pool.ref, token, TermId.TY_ANY)
+            arena.freeze_to_term(pool.ref, token, TermId.ty_any)
                 matches error ComptimeErr.EscapingReference,
         );
     arena.reset();
@@ -41,13 +41,13 @@ test numeric_roundtrip {
     var arena = ComptimeArena<>.new();
     let numbers = [i64.MIN, -2147483649i64, -1i64, 42i64, i64.MAX];
     for i in 0usize..5usize {
-        let value = arena.signed(numbers[i].*, TermId.TY_I64).unwrap();
-        let frozen = arena.freeze_to_term(pool.ref, value, TermId.TY_I64).unwrap();
-        let read = arena.thaw_from_term(pool.ref, frozen, TermId.TY_I64).unwrap();
+        let value = arena.signed(numbers[i].*, TermId.ty_i64).unwrap();
+        let frozen = arena.freeze_to_term(pool.ref, value, TermId.ty_i64).unwrap();
+        let read = arena.thaw_from_term(pool.ref, frozen, TermId.ty_i64).unwrap();
         std.panic.assert_eq(arena.int_value(value), arena.int_value(read));
     }
     let f = arena.float64(1u64).unwrap();
-    let frozen = arena.freeze_to_term(pool.ref, f, TermId.TY_F64).unwrap();
+    let frozen = arena.freeze_to_term(pool.ref, f, TermId.ty_f64).unwrap();
     std.panic.assert_eq(pool.extra_word(frozen, 0usize).unwrap(), 1u32);
 }
 
@@ -56,7 +56,7 @@ test boundary_rejects_nested_handles_before_any_child_is_interned {
     var arena = ComptimeArena<>.new();
     let data = [1u32, 0u32, 2u32, 0u32];
     let handle = pool.intern(RawTermTag.val_store_handle, 1u32, data.as_slice());
-    let packet = [TermId.TY_ANY.raw_u32(), u32.MAX, 1u32, handle.raw_u32()];
+    let packet = [TermId.ty_any.raw_u32(), u32.MAX, 1u32, handle.raw_u32()];
     let hidden = pool.intern(RawTermTag.val_nominal, 0u32, packet.as_slice());
     let unsafe_values =
         [
@@ -66,14 +66,14 @@ test boundary_rejects_nested_handles_before_any_child_is_interned {
             ComptimeVal.from_abstract_param(0u32),
         ];
     let before = pool.local_term_count();
-    let first = arena.signed(71171i64, TermId.TY_I32).unwrap();
+    let first = arena.signed(71171i64, TermId.ty_i32).unwrap();
     for j in 0usize..unsafe_values.len() {
         let kids = [first, unsafe_values[j].*];
-        let root = arena.aggregate(ArenaObjKind.STRUCT, TermId.TY_ANY, u32.MAX, kids.as_slice()).unwrap();
+        let root = arena.aggregate(ArenaObjKind.STRUCT, TermId.ty_any, u32.MAX, kids.as_slice()).unwrap();
         std
             .panic
             .assert(
-                arena.freeze_to_term(pool.ref, root, TermId.TY_ANY)
+                arena.freeze_to_term(pool.ref, root, TermId.ty_any)
                     matches error ComptimeErr.EscapingReference,
             );
         std.panic.assert_eq(before, pool.local_term_count());
@@ -81,18 +81,18 @@ test boundary_rejects_nested_handles_before_any_child_is_interned {
     std
         .panic
         .assert(
-            arena.thaw_from_term(pool.ref, hidden, TermId.TY_ANY)
+            arena.thaw_from_term(pool.ref, hidden, TermId.ty_any)
                 matches error ComptimeErr.EscapingReference,
         );
 }
 
 test reborrow_releases_only_the_forwarding_slot {
     var slots = ComptimeSlots<>.new();
-    let _ = slots.push(ComptimeVal.FALSE, TermId.TY_BOOL, 0u16).unwrap();
+    let _ = slots.push(ComptimeVal.FALSE, TermId.ty_bool, 0u16).unwrap();
     let first = slots.borrow(0usize).unwrap();
-    let _ = slots.push(first, TermId.TY_BOOL, 1u16).unwrap();
+    let _ = slots.push(first, TermId.ty_bool, 1u16).unwrap();
     let second = slots.borrow(1usize).unwrap();
-    let _ = slots.push(second, TermId.TY_BOOL, 2u16).unwrap();
+    let _ = slots.push(second, TermId.ty_bool, 2u16).unwrap();
     std.panic.assert(slots.assign(1usize, ComptimeVal.FALSE) matches error ComptimeErr.BorrowConflict);
     slots.assign(2usize, ComptimeVal.TRUE).unwrap();
     slots.release(second).unwrap();

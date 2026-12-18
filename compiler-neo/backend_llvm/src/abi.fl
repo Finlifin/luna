@@ -393,12 +393,12 @@ fn check_c_call(obj: Slice<u8>, indirect: bool) {
     info.declarations.push(decl);
     info.declarations.push(decl);
     var pool = SemanticPool<>.new();
-    let raw = TermId.TY_U64.raw_u32();
+    let raw = TermId.ty_u64.raw_u32();
     let fields = [3u32, 0u32, raw, 1u32, raw, 2u32, raw];
     let t = pool.intern(RawTermTag.record, 0u32, fields.as_slice());
     let triple = TypeId.from_term(pool.ref, t).unwrap();
-    let t64 = TypeId.from_term(pool.ref, TermId.TY_U64).unwrap();
-    let mut = RuntimeEnvId.EMPTY;
+    let t64 = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
+    let mut = RuntimeEnvId.empty;
     let span = ItemRelSpan.direct(1u32, 1u32).unwrap();
 
     var u = emit_data.test_unit(pool.ref);
@@ -468,12 +468,12 @@ test c_register_pair_after_odd_scalar_and_reordered_fields {
     info.declarations.push(decl);
     info.declarations.push(decl);
     var pool = SemanticPool<>.new();
-    let raw = TermId.TY_U64.raw_u32();
+    let raw = TermId.ty_u64.raw_u32();
     let fields = [2u32, 0u32, raw, 1u32, raw];
     let t = pool.intern(RawTermTag.record, 0u32, fields.as_slice());
     let pair = TypeId.from_term(pool.ref, t).unwrap();
-    let t64 = TypeId.from_term(pool.ref, TermId.TY_U64).unwrap();
-    let e = RuntimeEnvId.EMPTY;
+    let t64 = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
+    let e = RuntimeEnvId.empty;
     let span = ItemRelSpan.direct(1u32, 1u32).unwrap();
     var u = emit_data.test_unit(pool.ref);
     let a = u.append(RawIirOp.lit_u64, 9u64, t64, e, span);
@@ -518,7 +518,7 @@ test homogeneous_half_and_bfloat_unions_share_their_largest_member {
     let ctx = llvm_kit.Context.new(api.ref);
     let ir = ctx.module("aggregate").unwrap();
     for i in 0usize..2usize {
-        let scalar = if i == 0usize { TermId.TY_F16 } else { TermId.TY_BF16 }
+        let scalar = if i == 0usize { TermId.ty_f16 } else { TermId.ty_bf16 }
         let lane = if i == 0usize { llvm_kit.FloatKind.half } else { llvm_kit.FloatKind.bfloat }
         var pool = SemanticPool<>.new();
         let mut = luna_base.DeclId.new(0u32).unwrap();
@@ -539,7 +539,7 @@ test homogeneous_half_and_bfloat_unions_share_their_largest_member {
             .declarations
             .push(
                 CodegenDecl {
-                    name: luna_base.SymId.EMPTY,
+                    name: luna_base.SymId.empty,
                     kind: .shared_storage,
                     fields: ExtraSlice.new(0u32, 2u32).unwrap(),
                     signature: null,

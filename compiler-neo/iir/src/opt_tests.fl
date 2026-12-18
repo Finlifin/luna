@@ -24,16 +24,16 @@ fn emit(
     ty: TypeId,
 ) -> IirInstId {
     let data = ir.encode(args, metadata);
-    ir.append(op, data, ty, RuntimeEnvId.EMPTY, origin())
+    ir.append(op, data, ty, RuntimeEnvId.empty, origin())
 }
 
 fn literal(ir: *IirUnit<>, op: RawIirOp, bits: u64, ty: TypeId) -> IirInstId {
-    ir.append(op, bits, ty, RuntimeEnvId.EMPTY, origin())
+    ir.append(op, bits, ty, RuntimeEnvId.empty, origin())
 }
 
 test direct_effect_inlining_and_capturing_boundary {
     var pool = SemanticPool<>.new();
-    let ty = TypeId.from_term(pool.ref, TermId.TY_U32).unwrap();
+    let ty = TypeId.from_term(pool.ref, TermId.ty_u32).unwrap();
     var ir = empty(ty);
     ir.patterns.hot.push(PatHotRow { op: RawPatOp.tuple, data: 0u64 });
     ir.patterns.spans.push(origin());
@@ -115,11 +115,11 @@ test bit_folding_and_range_composition {
 
 test scan_hint_preserves_checked_scalar_loop {
     var pool = SemanticPool<>.new();
-    let pointer = TypeId.from_term(pool.ref, TermId.TY_PTR_U8).unwrap();
-    let byte = TypeId.from_term(pool.ref, TermId.TY_U8).unwrap();
-    let idx = TypeId.from_term(pool.ref, TermId.TY_U32).unwrap();
-    let boolean = TypeId.from_term(pool.ref, TermId.TY_BOOL).unwrap();
-    let void_ty = TypeId.from_term(pool.ref, TermId.TY_UNIT).unwrap();
+    let pointer = TypeId.from_term(pool.ref, TermId.ty_ptr_u8).unwrap();
+    let byte = TypeId.from_term(pool.ref, TermId.ty_u8).unwrap();
+    let idx = TypeId.from_term(pool.ref, TermId.ty_u32).unwrap();
+    let boolean = TypeId.from_term(pool.ref, TermId.ty_bool).unwrap();
+    let void_ty = TypeId.from_term(pool.ref, TermId.ty_unit).unwrap();
     var ir = empty(void_ty);
     ir.locals.push(TypeRef.pure_core(pointer.term()));
     ir.locals.push(TypeRef.pure_core(idx.term()));
@@ -195,7 +195,7 @@ use tests.must_reject;
 
 test devirtualization_preserves_evaluation_order_and_quote_slots {
     var pool = SemanticPool<>.new();
-    let ty = TypeId.from_term(pool.ref, TermId.TY_U32).unwrap();
+    let ty = TypeId.from_term(pool.ref, TermId.ty_u32).unwrap();
     let core = ty.term().raw_u32();
     let fn_terms = [core, 2u32, core, core, 10u32];
     let callable = pool.intern(RawTermTag.function, 0u32, fn_terms.as_slice());
@@ -244,7 +244,7 @@ test devirtualization_preserves_evaluation_order_and_quote_slots {
 
 test unary_handler_returns_the_consumed_argument {
     var pool = SemanticPool<>.new();
-    let ty = TypeId.from_term(pool.ref, TermId.TY_U32).unwrap();
+    let ty = TypeId.from_term(pool.ref, TermId.ty_u32).unwrap();
     var ir = empty(ty);
     ir.locals.push(TypeRef.pure_core(ty.term()));
     ir.patterns.hot.push(PatHotRow { op: RawPatOp.wild, data: 0u64 });

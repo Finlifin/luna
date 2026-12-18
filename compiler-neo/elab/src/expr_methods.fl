@@ -666,7 +666,7 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         }
 
         let name = n.name.ok_or(ElabErr.InvalidCall)!;
-        let static_call = self.value_type(source).core == TermId.TY_TYPE;
+        let static_call = self.value_type(source).core == TermId.ty_type;
 
         -- A value such as a function parameter of type Type may have
         -- methods of its own. Only a type expression is itself a static

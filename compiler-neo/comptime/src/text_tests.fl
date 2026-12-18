@@ -56,12 +56,12 @@ test generated_symbols_and_decimal_text_are_identical_in_both_tiers {
     var strings = StringPool<>.new();
     let prefix = strings.intern("位置").unwrap();
     var b = builder();
-    let left = b.push_expr(RawOp.lit_str, prefix.raw_u32().as(u64), ty(TermId.TY_STR));
-    let integer = b.push_expr(RawOp.lit_i64, (-207i64)'bitvec.as(u64), ty(TermId.TY_INTEGER));
-    let suffix = call(b.ref, .int_to_str, [integer].as_slice(), TermId.TY_STR);
-    let joined = call(b.ref, .str_concat, [left, suffix].as_slice(), TermId.TY_STR);
-    let symbol = call(b.ref, .str_to_symbol, [joined].as_slice(), TermId.TY_SYMBOL);
-    let root = call(b.ref, .symbol_to_str, [symbol].as_slice(), TermId.TY_STR);
+    let left = b.push_expr(RawOp.lit_str, prefix.raw_u32().as(u64), ty(TermId.ty_str));
+    let integer = b.push_expr(RawOp.lit_i64, (-207i64)'bitvec.as(u64), ty(TermId.ty_integer));
+    let suffix = call(b.ref, .int_to_str, [integer].as_slice(), TermId.ty_str);
+    let joined = call(b.ref, .str_concat, [left, suffix].as_slice(), TermId.ty_str);
+    let symbol = call(b.ref, .str_to_symbol, [joined].as_slice(), TermId.ty_symbol);
+    let root = call(b.ref, .symbol_to_str, [symbol].as_slice(), TermId.ty_str);
     let body = b.finish(root).unwrap();
     let direct = evaluate(strings.ref, pool.ref, body.ref, false).unwrap();
     let compiled = evaluate(strings.ref, pool.ref, body.ref, true).unwrap();
@@ -76,18 +76,18 @@ test byte_queries_and_slices_distinguish_utf8_boundaries {
     let word = strings.intern("λ!").unwrap();
     for step in 0usize..5usize {
         var b = builder();
-        let name = b.push_expr(RawOp.lit_str, word.raw_u32().as(u64), ty(TermId.TY_STR));
-        let start = b.push_expr(RawOp.lit_u64, if step == 1usize { 1u64 } else { 0u64 }, ty(TermId.TY_U64));
-        let end = b.push_expr(RawOp.lit_u64, if step == 2usize { 9u64 } else { 2u64 }, ty(TermId.TY_U64));
-        let opt = pool.alloc_term(RawTermTag.optional, TermId.TY_STR.raw_u32());
+        let name = b.push_expr(RawOp.lit_str, word.raw_u32().as(u64), ty(TermId.ty_str));
+        let start = b.push_expr(RawOp.lit_u64, if step == 1usize { 1u64 } else { 0u64 }, ty(TermId.ty_u64));
+        let end = b.push_expr(RawOp.lit_u64, if step == 2usize { 9u64 } else { 2u64 }, ty(TermId.ty_u64));
+        let opt = pool.alloc_term(RawTermTag.optional, TermId.ty_str.raw_u32());
         let root = if step < 3usize {
             call(b.ref, .str_slice, [name, start, end].as_slice(), opt)
         } else {
-            let sym = call(b.ref, .str_to_symbol, [name].as_slice(), TermId.TY_SYMBOL);
+            let sym = call(b.ref, .str_to_symbol, [name].as_slice(), TermId.ty_symbol);
             if step == 3usize {
-                call(b.ref, .symbol_byte_length, [sym].as_slice(), TermId.TY_U64)
+                call(b.ref, .symbol_byte_length, [sym].as_slice(), TermId.ty_u64)
             } else {
-                let byte = pool.alloc_term(RawTermTag.optional, TermId.TY_U8.raw_u32());
+                let byte = pool.alloc_term(RawTermTag.optional, TermId.ty_u8.raw_u32());
                 call(b.ref, .symbol_byte, [sym, end].as_slice(), byte)
             }
         }

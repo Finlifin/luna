@@ -37,12 +37,6 @@ impl Send for TermHandle<Domain> where Domain {}
 
 impl Sync for TermHandle<Domain> where Domain {}
 
-unsafe impl OptionCase for TermHandle<Domain> where Domain {
-    pure fn option_case_is_some(*self) -> bool = self.raw.*.raw_u32() != u32.MAX;
-
-    unsafe fn option_case_null() -> Self = TermHandle<Domain> { raw: TermId { raw: u32.MAX } }
-}
-
 impl TermHandle<Domain> where Domain {
     pub pure fn term(self) -> TermId = self.raw;
 
@@ -76,11 +70,11 @@ impl TermHandle<Domain> where Domain {
 }
 
 impl TermHandle<ErrorDomain> {
-    pub const EMPTY: Self = Self { raw: TermId.VAL_EMPTY_ERROR_ROW }
+    pub const EMPTY: Self = Self { raw: TermId.val_empty_error_row }
 }
 
 impl TermHandle<EffectDomain> {
-    pub const EMPTY: Self = Self { raw: TermId.VAL_EMPTY_EFFECT_ROW }
+    pub const EMPTY: Self = Self { raw: TermId.val_empty_effect_row }
 }
 
 test handle_domains_are_checked_and_preserve_niches {
@@ -89,15 +83,15 @@ test handle_domains_are_checked_and_preserve_niches {
     std.panic.assert_eq(Type.size_of(?ValId), 4usize);
     std.panic.assert_eq(Type.size_of(?ErrorRowId), 4usize);
     std.panic.assert_eq(Type.size_of(?EffectRowId), 4usize);
-    std.panic.assert_eq(TypeId.from_term(p.ref, TermId.TY_I32).unwrap().term(), TermId.TY_I32);
-    std.panic.assert_eq(ValId.from_term(p.ref, TermId.VAL_INT_0).unwrap().term(), TermId.VAL_INT_0);
-    std.panic.assert_eq(ErrorRowId.from_term(p.ref, TermId.VAL_EMPTY_ERROR_ROW), ErrorRowId.EMPTY);
-    std.panic.assert_eq(EffectRowId.from_term(p.ref, TermId.VAL_EMPTY_EFFECT_ROW), EffectRowId.EMPTY);
-    std.panic.assert(TypeId.from_term(p.ref, TermId.VAL_INT_0).is_none());
-    std.panic.assert(ValId.from_term(p.ref, TermId.TY_I32).is_none());
-    std.panic.assert(ValId.from_term(p.ref, TermId.VAL_EMPTY_EFFECT_ROW).is_none());
-    std.panic.assert(ErrorRowId.from_term(p.ref, TermId.VAL_EMPTY_EFFECT_ROW).is_none());
-    std.panic.assert(EffectRowId.from_term(p.ref, TermId.VAL_EMPTY_ERROR_ROW).is_none());
+    std.panic.assert_eq(TypeId.from_term(p.ref, TermId.ty_i32).unwrap().term(), TermId.ty_i32);
+    std.panic.assert_eq(ValId.from_term(p.ref, TermId.val_int_0).unwrap().term(), TermId.val_int_0);
+    std.panic.assert_eq(ErrorRowId.from_term(p.ref, TermId.val_empty_error_row), ErrorRowId.EMPTY);
+    std.panic.assert_eq(EffectRowId.from_term(p.ref, TermId.val_empty_effect_row), EffectRowId.EMPTY);
+    std.panic.assert(TypeId.from_term(p.ref, TermId.val_int_0).is_none());
+    std.panic.assert(ValId.from_term(p.ref, TermId.ty_i32).is_none());
+    std.panic.assert(ValId.from_term(p.ref, TermId.val_empty_effect_row).is_none());
+    std.panic.assert(ErrorRowId.from_term(p.ref, TermId.val_empty_effect_row).is_none());
+    std.panic.assert(EffectRowId.from_term(p.ref, TermId.val_empty_error_row).is_none());
     std.panic.assert(TypeId.from_term(p.ref, TermId.pack(128u8, 888u32).unwrap()).is_none());
     std.panic.assert(TypeId.from_term(p.ref, p.runtime_hole(2u16)).is_none());
 }

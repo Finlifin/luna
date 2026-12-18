@@ -42,7 +42,7 @@ fn save(pool: *SemanticPool<>, images: Slice<MappedFlimg>, root: TermId, path: s
     var builder = BodyIrBuilder<>.new(DeclId.new(0u32).unwrap());
     let atoms = [RuntimeAtom.local_slot(73u32)];
     let env = pool.intern_env(atoms.as_slice());
-    let _ = builder.push_expr(RawOp.unit, 0u64, TypeRef.pure_core(TermId.TY_UNIT));
+    let _ = builder.push_expr(RawOp.unit, 0u64, TypeRef.pure_core(TermId.ty_unit));
     let expr = builder.push_expr(RawOp.local, 1u64, TypeRef.with_env(root, env));
     let body = builder.finish(expr)! {
         _ => return error FlimgErr.InvalidRecord,
@@ -56,7 +56,7 @@ fn save(pool: *SemanticPool<>, images: Slice<MappedFlimg>, root: TermId, path: s
     var builder2 = ImplIndexBuilder.new();
     let trait_id = DeclId.new(0u32).unwrap();
     let item = DeclId.new(1u32).unwrap();
-    let values = [TermId.TY_I32, root];
+    let values = [TermId.ty_i32, root];
     let constraints =
         [
             ImplRequirement.satisfies(root, trait_id),
@@ -135,7 +135,7 @@ fn optional_of(pool: *SemanticPool<>, base: TermId, lane: u8) -> TermId {
 fn exercise(a: str, b: str, other: str) -> !FlimgErr void {
     let first = do {
         var original = SemanticPool<>.new();
-        let ptr = original.alloc_term(RawTermTag.pointer, TermId.TY_I32.raw_u32());
+        let ptr = original.alloc_term(RawTermTag.pointer, TermId.ty_i32.raw_u32());
         let opt = optional_of(original.ref, ptr, 7u8);
         let empty = Vec<MappedFlimg>.new();
         let disk = save(original.ref, empty.as_slice(), opt, a)!;
@@ -196,7 +196,7 @@ fn exercise(a: str, b: str, other: str) -> !FlimgErr void {
         let upstream = pool.mapped_term(128u8, first).unwrap();
         std.panic.assert_eq(pool.tag_of(upstream), RawTermTag.optional);
         let ptr = TermId.from_raw(pool.data_of(upstream)).unwrap();
-        std.panic.assert_eq(pool.data_of(ptr), TermId.TY_I32.raw_u32());
+        std.panic.assert_eq(pool.data_of(ptr), TermId.ty_i32.raw_u32());
         std.panic.assert_eq(optional_of(pool.ref, ptr, 9u8), upstream);
 
         let id = optional_of(pool.ref, upstream, 3u8);
@@ -207,7 +207,7 @@ fn exercise(a: str, b: str, other: str) -> !FlimgErr void {
     var images = Vec<MappedFlimg>.new();
     let sibling = do {
         var independent = SemanticPool<>.new();
-        let ptr = independent.alloc_term(RawTermTag.pointer, TermId.TY_I32.raw_u32());
+        let ptr = independent.alloc_term(RawTermTag.pointer, TermId.ty_i32.raw_u32());
         let args = [ptr];
         let named =
             independent
@@ -218,7 +218,7 @@ fn exercise(a: str, b: str, other: str) -> !FlimgErr void {
 
     let unrelated = open_image(pool.ref, images.as_slice(), other)!;
     images.push(unrelated);
-    let shared = pool.alloc_term(RawTermTag.pointer, TermId.TY_I32.raw_u32());
+    let shared = pool.alloc_term(RawTermTag.pointer, TermId.ty_i32.raw_u32());
     std.panic.assert_eq(shared.lane(), 128u8);
 
     let args = [shared];
@@ -278,7 +278,7 @@ test mapped_signature_checks_large_anchored_payload_only_on_demand {
         let decl = source.ref.decls.add();
         var args = Vec<TermId>.new();
         for _ in 0usize..50000usize {
-            args.push(TermId.TY_U32);
+            args.push(TermId.ty_u32);
         }
         let ty = source.ref.pool.application(RawTermTag.nominal, decl, args.as_slice());
         std
@@ -312,7 +312,7 @@ test mapped_signature_checks_large_anchored_payload_only_on_demand {
     std.panic.assert(not changed.image(128u8).unwrap().is_verified(chunk));
     let ty = consumer.signature(owner).unwrap().unwrap().term();
     std.panic.assert(consumer.image(128u8).unwrap().is_verified(chunk));
-    std.panic.assert_eq(consumer.ref.pool.extra_word(ty, 49999usize), TermId.TY_U32.raw_u32());
+    std.panic.assert_eq(consumer.ref.pool.extra_word(ty, 49999usize), TermId.ty_u32.raw_u32());
     std.panic.assert_eq(consumer.ref.pool.local_term_count(), 64usize);
     std.fs.remove_file(path.as_str()).unwrap();
 }
@@ -331,7 +331,7 @@ test constant_product_is_relocated_independently_of_its_signature {
                 source
                     .ref
                     .decls
-                    .set_signature(id, luna_pool.TypeId.from_term(source.ref.pool, TermId.TY_STR).unwrap()),
+                    .set_signature(id, luna_pool.TypeId.from_term(source.ref.pool, TermId.ty_str).unwrap()),
             );
         std
             .panic
@@ -351,7 +351,7 @@ test constant_product_is_relocated_independently_of_its_signature {
     let _ = reader.ref.strings.intern("prefix").unwrap();
     reader.mount_upstream_flimg(path.as_str(), key).unwrap();
     let v = reader.const_value(owner).unwrap().unwrap().term();
-    std.panic.assert_eq(reader.signature(owner).unwrap().unwrap().term(), TermId.TY_STR);
+    std.panic.assert_eq(reader.signature(owner).unwrap().unwrap().term(), TermId.ty_str);
     std.panic.assert_eq(reader.ref.pool.tag_of(v), RawTermTag.val_str);
     std.panic.assert_eq(reader.ref.pool.data_of(v), reader.ref.strings.lookup("answer").unwrap().raw_u32());
     std
@@ -362,7 +362,7 @@ test constant_product_is_relocated_independently_of_its_signature {
                 .decls
                 .set_const_value(
                     owner,
-                    luna_pool.FrozenConstant.from_term(reader.ref.pool, TermId.VAL_FALSE).unwrap(),
+                    luna_pool.FrozenConstant.from_term(reader.ref.pool, TermId.val_false).unwrap(),
                 ),
         );
     let local = reader.ref.decls.add();
@@ -373,8 +373,8 @@ test constant_product_is_relocated_independently_of_its_signature {
 test mapped_and_live_declarations_report_the_same_constant_domains {
     let target = TargetSpec.host_x86_64_linux();
     let path = std.fmt.format("/tmp/luna-domains-{}.flimg", std.process.id());
-    let terms = [TermId.TY_U32, TermId.VAL_INT_0, TermId.VAL_EMPTY_ERROR_ROW, TermId.VAL_EMPTY_EFFECT_ROW];
-    let domains = [TermId.TY_TYPE, TermId.TY_INTEGER, TermId.TY_ERROR_ROW, TermId.TY_EFFECT_ROW];
+    let terms = [TermId.ty_u32, TermId.val_int_0, TermId.val_empty_error_row, TermId.val_empty_effect_row];
+    let domains = [TermId.ty_type, TermId.ty_integer, TermId.ty_error_row, TermId.ty_effect_row];
     let key = do {
         var producer = Fcu<>.new(target);
         for i in 0usize..terms.len() {

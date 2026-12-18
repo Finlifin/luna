@@ -115,7 +115,7 @@ impl Rewrite<A, alloc> where A :- Allocator, quote alloc: lift *A {
         if
             tag == RawTermTag.contextual_closure
                 and n == 2usize
-                and words.get(0usize) == TermId.VAL_EMPTY_CLOSURE_CTX.raw_u32()
+                and words.get(0usize) == TermId.val_empty_closure_ctx.raw_u32()
         {
             return TermId.from_raw(words.get(1usize).unwrap()).unwrap();
         }
@@ -347,7 +347,7 @@ test receiver_substitution_lifts_under_function_binders_without_reentering_input
     let local = pool.try_bound(0u32, 0u32, 0u32).unwrap();
     let words = [rigid.raw_u32(), 2u32, local.raw_u32(), other.raw_u32()];
     let input = TypeRef.pure_core(pool.intern(RawTermTag.function, 0u32, words.as_slice()));
-    let args = [TypeRef.pure_core(TermId.TY_BOOL)];
+    let args = [TypeRef.pure_core(TermId.ty_bool)];
     let sig =
         pool
             .try_instantiate(input, args.as_slice(), .receiver = (iface, TypeRef.pure_core(local)))
@@ -375,9 +375,9 @@ test external_method_clauses_preserve_their_local_frame_during_outer_substitutio
     std.panic.assert_eq(pool.extra_word(partial.core, 2usize).unwrap(), inner.raw_u32());
     std.panic.assert_eq(pool.extra_word(partial.core, 3usize).unwrap(), outer.raw_u32());
     std.panic.assert_eq(pool.extra_word(partial.core, 4usize).unwrap(), outer.raw_u32());
-    let local = [TypeRef.pure_core(TermId.TY_BOOL)];
+    let local = [TypeRef.pure_core(TermId.ty_bool)];
     let full = pool.try_instantiate(partial, local.as_slice()).unwrap();
-    std.panic.assert_eq(pool.extra_word(full.core, 2usize).unwrap(), TermId.TY_BOOL.raw_u32());
+    std.panic.assert_eq(pool.extra_word(full.core, 2usize).unwrap(), TermId.ty_bool.raw_u32());
     std.panic.assert_eq(pool.extra_word(full.core, 3usize).unwrap(), inner.raw_u32());
     std.panic.assert_eq(pool.extra_word(full.core, 4usize).unwrap(), inner.raw_u32());
 }

@@ -146,7 +146,7 @@ impl:drops Writer {
                 _ => return error LlvmBackendErr.VerificationFailed,
             }
             continue while self.drops.find_cell(subject, field, temporary, path).is_some();
-            var ty = TermId.TY_UNIT;
+            var ty = TermId.ty_unit;
             var active = false;
             var address: ?PtrRef = null;
             if temporary {
@@ -667,9 +667,9 @@ use luna_pool.{RuntimeEnvId, SemanticPool, TypeId, TypeRef}
 test cleanup_calls_selected_method_once_with_runtime_dependency {
     var pool = SemanticPool<>.new();
     var u = emit_data.test_unit(pool.ref);
-    let e = RuntimeEnvId.EMPTY;
+    let e = RuntimeEnvId.empty;
     let s = ItemRelSpan.direct(1u32, 1u32).unwrap();
-    let v = TypeId.from_term(pool.ref, TermId.TY_VOID).unwrap();
+    let v = TypeId.from_term(pool.ref, TermId.ty_void).unwrap();
     let decl = DeclId.new(7u32).unwrap();
     let method = PhysicalCodegenKey {
         decl: decl,
@@ -679,7 +679,7 @@ test cleanup_calls_selected_method_once_with_runtime_dependency {
     }
     var statements = Vec<IirInstId>.new();
     for i in 0u32..2u32 {
-        u.locals.push(TypeRef.pure_core(TermId.TY_U32));
+        u.locals.push(TypeRef.pure_core(TermId.ty_u32));
         let val = u.append(RawIirOp.lit_u64, if i == 0u32 { 40u64 } else { 2u64 }, u.return_ty, e, s);
         let source = [val];
         let slot = [i];
@@ -757,7 +757,7 @@ test only_the_active_variant_drops_each_nested_array_element_once {
         .declarations
         .push(
             CodegenDecl {
-                name: SymId.EMPTY,
+                name: SymId.empty,
                 kind: .array,
                 fields: ExtraSlice.EMPTY,
                 signature: null,
@@ -768,7 +768,7 @@ test only_the_active_variant_drops_each_nested_array_element_once {
         .declarations
         .push(
             CodegenDecl {
-                name: SymId.EMPTY,
+                name: SymId.empty,
                 kind: .enumeration,
                 fields: ExtraSlice.new(0u32, 2u32).unwrap(),
                 signature: null,
@@ -776,7 +776,7 @@ test only_the_active_variant_drops_each_nested_array_element_once {
             },
         );
     var pool = SemanticPool<>.new();
-    let dims = [TermId.TY_U32, pool.alloc_term(RawTermTag.val_int, 2u32)];
+    let dims = [TermId.ty_u32, pool.alloc_term(RawTermTag.val_int, 2u32)];
     let array_core =
         pool.application(RawTermTag.normal_form_type, DeclId.new(0u32).unwrap(), dims.as_slice());
     metadata.fields.push(array_core);
@@ -784,9 +784,9 @@ test only_the_active_variant_drops_each_nested_array_element_once {
     let outer = pool.alloc_term(RawTermTag.nominal_nullary, 1u32);
     let a = TypeId.from_term(pool.ref, array_core).unwrap();
     let t = TypeId.from_term(pool.ref, outer).unwrap();
-    let e = RuntimeEnvId.EMPTY;
+    let e = RuntimeEnvId.empty;
     let span = ItemRelSpan.direct(1u32, 1u32).unwrap();
-    let v = TypeId.from_term(pool.ref, TermId.TY_VOID).unwrap();
+    let v = TypeId.from_term(pool.ref, TermId.ty_void).unwrap();
     let decl = DeclId.new(7u32).unwrap();
     let method = PhysicalCodegenKey {
         decl: decl,
@@ -796,7 +796,7 @@ test only_the_active_variant_drops_each_nested_array_element_once {
     }
     var u = emit_data.test_unit(pool.ref);
     u.locals.push(TypeRef.pure_core(outer));
-    u.locals.push(TypeRef.pure_core(TermId.TY_U32));
+    u.locals.push(TypeRef.pure_core(TermId.ty_u32));
     u.deliveries.push(RuntimeDelivery { target_hole: 0u16, source: .from_local_addr(1u32) });
     let first = u.append(RawIirOp.lit_u64, 11u64, u.return_ty, e, span);
     let second = u.append(RawIirOp.lit_u64, 29u64, u.return_ty, e, span);

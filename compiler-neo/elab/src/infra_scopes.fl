@@ -46,7 +46,7 @@ impl:scopes Binder {
     fn intrinsic(*self, sym: SymId) -> !ElabErr TermId {
         let fc = self.fc.*;
         let text? = fc.strings.get(sym) else { return error ElabErr.InvalidType; }
-        return TermId.TY_ANY while text == "Any";
+        return TermId.ty_any while text == "Any";
         integer_or_primitive(fc, text).ok_or(ElabErr.InvalidType)
     }
 
@@ -74,7 +74,7 @@ impl:scopes Binder {
                 or .associated_value
                 or .normal_form_value
                 or .comptime_call));
-        let recipe = [self.decl.*.raw_u32(), TermId.TY_TYPE.raw_u32(), 0u32, 1u32, width.raw_u32()];
+        let recipe = [self.decl.*.raw_u32(), TermId.ty_type.raw_u32(), 0u32, 1u32, width.raw_u32()];
         fc.pool.intern(RawTermTag.comptime_call, 0u32, recipe.as_slice())
     }
 
@@ -139,14 +139,14 @@ impl:scopes Binder {
             let fc = self.fc.*;
             if
                 fc.strings.get(group) == "vars"
-                    and self.resolve(self.child(root, 0usize)!)! == TermId.TY_TYPE
+                    and self.resolve(self.child(root, 0usize)!)! == TermId.ty_type
             {
                 return fc.strings.get(name).unwrap_or("") match {
-                    "Closure" => TermId.TY_CLOSURE_CONTEXT,
-                    "EffectRow" => TermId.TY_EFFECT_ROW,
-                    "ErrorRow" => TermId.TY_ERROR_ROW,
-                    "ReachSet" => TermId.TY_REACHABILITY,
-                    "Any" => TermId.TY_ANY,
+                    "Closure" => TermId.ty_closure_context,
+                    "EffectRow" => TermId.ty_effect_row,
+                    "ErrorRow" => TermId.ty_error_row,
+                    "ReachSet" => TermId.ty_reachability,
+                    "Any" => TermId.ty_any,
                     _ => error ElabErr.UnknownName,
                 }
             }
@@ -321,7 +321,7 @@ impl:scopes Binder {
             return result;
         }
         let path = self.reach(id)!;
-        let words = [inner.raw_u32(), TermId.TY_REACHABILITY.raw_u32(), path.raw_u32()];
+        let words = [inner.raw_u32(), TermId.ty_reachability.raw_u32(), path.raw_u32()];
         self.fc.*.pool.intern(RawTermTag.refinement, 0u32, words.as_slice())
     }
 

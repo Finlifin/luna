@@ -16,7 +16,7 @@ impl:object_ops Vm {
         let object = self.object(value)!;
         let row = self.arena.row(object)!;
         return error ComptimeErr.InvalidValue while row.kind != ArenaObjKind.OBJECT
-            or row.ty != TermId.TY_OBJECT
+            or row.ty != TermId.ty_object
             or row.width != 2usize * row.count;
         object
     }
@@ -40,7 +40,7 @@ impl:object_ops Vm {
 
     fn object_alloc(*self, count: usize) -> !ComptimeErr ComptimeVal {
         return error ComptimeErr.InvalidValue while count > u32.MAX.as(usize);
-        self.arena.allocate(ArenaObjKind.OBJECT, TermId.TY_OBJECT, u32.MAX, count, 2usize * count)
+        self.arena.allocate(ArenaObjKind.OBJECT, TermId.ty_object, u32.MAX, count, 2usize * count)
     }
 
     fn object_write(
@@ -89,7 +89,7 @@ impl:object_ops Vm {
             return error ComptimeErr.InvalidValue while not pool.contains(id) or pool.sort(id) != .ty;
             id
         } else {
-            TermId.TY_SYMBOL
+            TermId.ty_symbol
         }
 
         let first = if typed { 1usize } else { 0usize }
@@ -98,7 +98,7 @@ impl:object_ops Vm {
         let count = row.count;
 
         if op == .object_length {
-            return error ComptimeErr.InvalidBody while out != TermId.TY_INTEGER;
+            return error ComptimeErr.InvalidBody while out != TermId.ty_integer;
             return self.arena.unsigned(count.as(u64), out);
         }
 
@@ -108,7 +108,7 @@ impl:object_ops Vm {
             let option = pool.alloc_term(RawTermTag.optional, domain.raw_u32());
 
             if op == .object_entry_type {
-                return error ComptimeErr.InvalidBody while out != TermId.TY_TYPE;
+                return error ComptimeErr.InvalidBody while out != TermId.ty_type;
             } else {
                 return error ComptimeErr.InvalidBody while pool.tag_of(out) != RawTermTag.optional;
 
@@ -140,7 +140,7 @@ impl:object_ops Vm {
             let value = if op == .object_key {
                 let key = self.arena.data.get(row.words + index).unwrap();
                 return ComptimeVal.null_of(option) while key == u32.MAX;
-                self.arena.allocate(ArenaObjKind.SYMBOL, TermId.TY_SYMBOL, key, 0usize, 0usize)!
+                self.arena.allocate(ArenaObjKind.SYMBOL, TermId.ty_symbol, key, 0usize, 0usize)!
             } else {
                 let stored =
                     TermId
@@ -153,7 +153,7 @@ impl:object_ops Vm {
 
             return self.arena.aggregate(ArenaObjKind.OPTIONAL, option, u32.MAX, [value].as_slice());
         }
-        return error ComptimeErr.InvalidBody while out != TermId.TY_OBJECT;
+        return error ComptimeErr.InvalidBody while out != TermId.ty_object;
         op match {
             .object_concat => {
                 let right = self.checked_object(args[1usize].*)!;

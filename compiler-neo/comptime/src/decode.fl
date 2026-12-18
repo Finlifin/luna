@@ -384,8 +384,8 @@ test witness_receiver_mutation_reaches_the_caller_in_both_tiers {
 
 fn exercise_loan(mutable: bool) {
     let method = execution_tests.projected_method();
-    let t = execution_tests.ty(TermId.TY_U32);
-    let unit = execution_tests.ty(TermId.TY_UNIT);
+    let t = execution_tests.ty(TermId.ty_u32);
+    let unit = execution_tests.ty(TermId.ty_unit);
     var b = execution_tests.builder();
     let iface = luna_base.DeclId.new(4u32).unwrap();
 
@@ -407,7 +407,7 @@ fn exercise_loan(mutable: bool) {
         b
             .push_local(
                 luna_body_ir.LocalMeta {
-                    name: luna_base.SymId.EMPTY,
+                    name: luna_base.SymId.empty,
                     ty: t,
                     is_mutable: mutable,
                     is_comptime: true,
@@ -427,7 +427,7 @@ fn exercise_loan(mutable: bool) {
                 RawOp.trait_method,
                 .decl(method.owner),
                 words.as_slice(),
-                execution_tests.ty(TermId.TY_ANY),
+                execution_tests.ty(TermId.ty_any),
             )
             .unwrap();
 
@@ -436,7 +436,7 @@ fn exercise_loan(mutable: bool) {
             luna_body_ir.BodyOperand.absent,
             .word(1u32),
             .word(0u32),
-            .env(luna_pool.RuntimeEnvId.EMPTY),
+            .env(luna_pool.RuntimeEnvId.empty),
             .expr(fun),
             .word(1u32),
             .expr(read),

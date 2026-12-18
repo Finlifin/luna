@@ -14,7 +14,7 @@ use std.prelude.*;
 
 fn param(ty: TypeRef) -> LocalMeta =
     LocalMeta {
-        name: SymId.EMPTY,
+        name: SymId.empty,
         ty: ty,
         is_param: true,
         is_mutable: false,
@@ -27,7 +27,7 @@ test caller_checks_declared_kill_without_verifying_public_body {
     let fc = unit.ref;
     let external = fc.decls.add(.exported = true);
     let caller = fc.decls.add();
-    let num = TypeRef.pure_core(TermId.TY_U32);
+    let num = TypeRef.pure_core(TermId.ty_u32);
     let ptr = TypeRef.pure_core(fc.pool.alloc_term(RawTermTag.pointer, num.core.raw_u32()));
     var encoded = Vec<u32>.new();
     let kill = Fact { action: .kill, place: Place { root: .param, ordinal: 0u32 } }
@@ -38,7 +38,7 @@ test caller_checks_declared_kill_without_verifying_public_body {
     let arg = b.local_read(p).unwrap();
     let target = b.push_expr(RawOp.function, external.raw_u32().as(u64), num);
     let xs = [arg];
-    let call = b.call(target, xs.as_slice(), TypeRef.pure_core(TermId.TY_UNIT)).unwrap();
+    let call = b.call(target, xs.as_slice(), TypeRef.pure_core(TermId.ty_unit)).unwrap();
     let again = b.local_read(p).unwrap();
     let read = b.push_expr(RawOp.read_ptr, again.raw_u32().as(u64), num);
     let pre = [call];
@@ -57,7 +57,7 @@ test caller_checks_declared_kill_without_verifying_public_body {
 fn escaping_address(k: u32) -> !VerifyErr usize {
     var unit = Fcu<>.new(TargetSpec.host_x86_64_linux());
     let fc = unit.ref;
-    let ptr = TypeRef.pure_core(fc.pool.alloc_term(RawTermTag.pointer, TermId.TY_U32.raw_u32()));
+    let ptr = TypeRef.pure_core(fc.pool.alloc_term(RawTermTag.pointer, TermId.ty_u32.raw_u32()));
 
     let caller = fc.decls.add(.exported = k != 2u32);
     var b = BodyIrBuilder<>.new(caller);
@@ -86,12 +86,12 @@ test reject_write_through_constant_address {
     var unit = Fcu<>.new(TargetSpec.host_x86_64_linux());
     let fc = unit.ref;
     let caller = fc.decls.add();
-    let ptr = TypeRef.pure_core(fc.pool.alloc_term(RawTermTag.pointer, TermId.TY_U32.raw_u32()));
+    let ptr = TypeRef.pure_core(fc.pool.alloc_term(RawTermTag.pointer, TermId.ty_u32.raw_u32()));
     var b = BodyIrBuilder<>.new(caller);
-    let x = b.push_expr(RawOp.lit_u64, 123u64, TypeRef.pure_core(TermId.TY_U32));
+    let x = b.push_expr(RawOp.lit_u64, 123u64, TypeRef.pure_core(TermId.ty_u32));
     let p = b.push_expr(RawOp.const_address, pack2(caller.raw_u32(), x.raw_u32()), ptr);
     let root =
-        b.push_expr(RawOp.write_ptr, pack2(p.raw_u32(), x.raw_u32()), TypeRef.pure_core(TermId.TY_UNIT));
+        b.push_expr(RawOp.write_ptr, pack2(p.raw_u32(), x.raw_u32()), TypeRef.pure_core(TermId.ty_unit));
     let body = b.finish(root).unwrap();
     let graph = build_cfg(body.ref).unwrap();
     std
@@ -107,7 +107,7 @@ fn cross_alias(same: bool) -> !VerifyErr void {
     let fc = unit.ref;
     let external = fc.decls.add(.exported = true);
     let owner = fc.decls.add();
-    let ptr = TypeRef.pure_core(fc.pool.alloc_term(RawTermTag.pointer, TermId.TY_U32.raw_u32()));
+    let ptr = TypeRef.pure_core(fc.pool.alloc_term(RawTermTag.pointer, TermId.ty_u32.raw_u32()));
     let p = Place { root: .param, ordinal: 0u32 }
     let q = Place { root: .param, ordinal: 1u32 }
     let clause = Fact { action: .separated, place: p, target: q }
@@ -116,7 +116,7 @@ fn cross_alias(same: bool) -> !VerifyErr void {
     std.panic.assert(fc.decls.set_contract(external, words.as_slice()));
 
     var b = BodyIrBuilder<>.new(owner);
-    let num = TypeRef.pure_core(TermId.TY_U32);
+    let num = TypeRef.pure_core(TermId.ty_u32);
     let x = b.push_local(param(num)).unwrap();
     let y = b.push_local(param(num)).unwrap();
     let x_read = b.local_read(x).unwrap();
@@ -145,7 +145,7 @@ fn lambda_escape(outer: bool, invalid: bool, .store: bool = false) -> !VerifyErr
     let unit = Fcu<>.new(TargetSpec.host_x86_64_linux());
     let fc = unit.ref;
     let owner = fc.decls.add();
-    let num = TypeRef.pure_core(TermId.TY_U32);
+    let num = TypeRef.pure_core(TermId.ty_u32);
     let ptr = TypeRef.pure_core(fc.pool.alloc_term(RawTermTag.pointer, num.core.raw_u32()));
     let ret = if outer or not invalid { num } else { ptr }
     let words = [ret.core.raw_u32(), 1u32, num.core.raw_u32(), 2u32];
@@ -205,9 +205,9 @@ fn interior_pointer(enum_payload: bool, replace: bool) -> !VerifyErr void {
     let owner = fc.decls.add();
     let record = fc.pool.alloc_term(RawTermTag.nominal_nullary, fc.decls.add().raw_u32());
     let base = TypeRef.pure_core(fc.pool.alloc_term(RawTermTag.pointer, record.raw_u32()));
-    let ptr = TypeRef.pure_core(fc.pool.alloc_term(RawTermTag.pointer, TermId.TY_U32.raw_u32()));
-    let num = TypeRef.pure_core(TermId.TY_U32);
-    let empty = TypeRef.pure_core(TermId.TY_VOID);
+    let ptr = TypeRef.pure_core(fc.pool.alloc_term(RawTermTag.pointer, TermId.ty_u32.raw_u32()));
+    let num = TypeRef.pure_core(TermId.ty_u32);
+    let empty = TypeRef.pure_core(TermId.ty_void);
     var b = BodyIrBuilder<>.new(owner);
     let p = b.push_local(param(base)).unwrap();
     let new_value = b.push_local(param(TypeRef.pure_core(record))).unwrap();
@@ -254,7 +254,7 @@ fn branch_escape(which: u32) -> !VerifyErr void {
     var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
     let owner = fc.decls.add();
     var b = BodyIrBuilder<>.new(owner);
-    let num = TypeRef.pure_core(TermId.TY_U32);
+    let num = TypeRef.pure_core(TermId.ty_u32);
     let ptr = TypeRef.pure_core(fc.ref.pool.alloc_term(RawTermTag.pointer, num.core.raw_u32()));
     let slot = b.push_local(param(num)).unwrap();
     let x = b.local_read(slot).unwrap();
@@ -280,7 +280,7 @@ fn branch_escape(which: u32) -> !VerifyErr void {
                     .push_expr(
                         RawOp.break_op,
                         pack2(slot.raw_u32(), addr.raw_u32() + 1u32),
-                        TypeRef.pure_core(TermId.TY_NORETURN),
+                        TypeRef.pure_core(TermId.ty_noreturn),
                     );
             b.push_expr(RawOp.loop_op, pack2(slot.raw_u32(), stop.raw_u32()), ptr)
         },
@@ -348,7 +348,7 @@ test memory_intrinsics_cannot_write_readonly_storage {
     var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
     let owner = fc.decls.add();
     var b = BodyIrBuilder<>.new(owner);
-    let num = TypeRef.pure_core(TermId.TY_U32);
+    let num = TypeRef.pure_core(TermId.ty_u32);
     let ptr = TypeRef.pure_core(fc.ref.pool.alloc_term(RawTermTag.pointer, num.core.raw_u32()));
     let x = b.push_expr(RawOp.lit_u64, 1u64, num);
     let constant = b.push_expr(RawOp.const_address, pack2(owner.raw_u32(), x.raw_u32()), ptr);
@@ -367,7 +367,7 @@ test memory_intrinsics_cannot_write_readonly_storage {
 test address_of_dereferenced_projection_preserves_the_borrowed_root {
     var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
     let owner = fc.decls.add();
-    let num = TypeRef.pure_core(TermId.TY_U32);
+    let num = TypeRef.pure_core(TermId.ty_u32);
     let words = [1u32, 2u32, num.core.raw_u32()];
     let rec = TypeRef.pure_core(fc.ref.pool.intern(RawTermTag.record, 0u32, words.as_slice()));
     let base = TypeRef.pure_core(fc.ref.pool.alloc_term(RawTermTag.pointer, rec.core.raw_u32()));
@@ -396,7 +396,7 @@ fn stored_projection(indexed: bool, target: u32) -> !VerifyErr void {
     let owner = fc.decls.add();
     let tag = fc.decls.add();
     let outer = fc.decls.add();
-    let num = TypeRef.pure_core(TermId.TY_U32);
+    let num = TypeRef.pure_core(TermId.ty_u32);
     let payload = TypeRef.pure_core(fc.pool.alloc_term(RawTermTag.nominal_nullary, tag.raw_u32()));
     let base = if indexed {
         std.panic.assert(fc.decls.set_fields(outer, Slice<TermId>.empty(), .kind = .array));
@@ -408,10 +408,10 @@ fn stored_projection(indexed: bool, target: u32) -> !VerifyErr void {
         fc.pool.alloc_term(RawTermTag.nominal_nullary, outer.raw_u32())
     }
 
-    std.panic.assert(fc.decls.set_fields(tag, [num.core, TermId.TY_UNIT].as_slice(), .kind = .enumeration));
+    std.panic.assert(fc.decls.set_fields(tag, [num.core, TermId.ty_unit].as_slice(), .kind = .enumeration));
     let addr_ty = TypeRef.pure_core(fc.pool.alloc_term(RawTermTag.pointer, payload.core.raw_u32()));
     let ptr = TypeRef.pure_core(fc.pool.alloc_term(RawTermTag.pointer, num.core.raw_u32()));
-    let empty = TypeRef.pure_core(TermId.TY_VOID);
+    let empty = TypeRef.pure_core(TermId.ty_void);
     var b = BodyIrBuilder<>.new(owner);
     var holder = param(TypeRef.pure_core(base));
     holder.is_mutable = true;
@@ -466,11 +466,11 @@ fn copy_pointer_bytes(external: bool, escapes: bool) -> !VerifyErr void {
     var unit = Fcu<>.new(TargetSpec.host_x86_64_linux());
     let fc = unit.ref;
     let owner = fc.decls.add();
-    let num = TypeRef.pure_core(TermId.TY_U32);
+    let num = TypeRef.pure_core(TermId.ty_u32);
     let ptr = TypeRef.pure_core(fc.pool.alloc_term(RawTermTag.pointer, num.core.raw_u32()));
     let indirect = TypeRef.pure_core(fc.pool.alloc_term(RawTermTag.pointer, ptr.core.raw_u32()));
-    let bytes = TypeRef.pure_core(TermId.TY_PTR_U8);
-    let empty = TypeRef.pure_core(TermId.TY_VOID);
+    let bytes = TypeRef.pure_core(TermId.ty_ptr_u8);
+    let empty = TypeRef.pure_core(TermId.ty_void);
     var b = BodyIrBuilder<>.new(owner);
     let source = b.push_local(param(num)).unwrap();
     let output = b.push_local(param(bytes)).unwrap();

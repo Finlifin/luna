@@ -59,7 +59,7 @@ fn specialize_ref(
     -- A generic parameter, including Self, may specialize to Type.
     -- Its sort then follows the same rule as a freshly bound signature.
     for j in 0usize..count {
-        continue while words.get(2usize + j) != TermId.TY_TYPE.raw_u32();
+        continue while words.get(2usize + j) != TermId.ty_type.raw_u32();
 
         let i = 2usize + count + j / 16usize;
         let prior? = words.get(i) else { continue; }
@@ -261,7 +261,7 @@ fn row_contains(fc: *Fcu<>, declared: TermId, given: TermId, is_effect: bool) ->
 fn reachability(fc: *Fcu<>, term: TermId) -> bool {
     fc.pool.tag_of(term) == RawTermTag.refinement
         and fc.pool.extra_slice(term).len == 3u32
-        and fc.pool.extra_word(term, 1usize) == TermId.TY_REACHABILITY.raw_u32()
+        and fc.pool.extra_word(term, 1usize) == TermId.ty_reachability.raw_u32()
 }
 
 fn compatible_result(fc: *Fcu<>, contract: TermId, implementation: TermId) -> bool {
@@ -455,7 +455,7 @@ fn discharge(fc: *Fcu<>, file: UnitInput, obligation: ProjectionObligation) -> !
     infra_contracts.bind<fc>(unit.ref, file, method)!;
     var instance = Interface {
         scope: scope.ref,
-        subject: TermId.TY_TYPE,
+        subject: TermId.ty_type,
         args: Slice<TypeRef>.empty(),
         slots: Slice<TermId>.empty(),
         evidence: unit.ref,

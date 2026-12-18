@@ -14,7 +14,7 @@ struct Call {
     receiver: ?ExprId = null,
     arguments: ExtraSlice,
     environments: ExtraSlice = ExtraSlice.EMPTY,
-    runtime: luna_pool.RuntimeEnvId = luna_pool.RuntimeEnvId.EMPTY,
+    runtime: luna_pool.RuntimeEnvId = luna_pool.RuntimeEnvId.empty,
     indexed: bool = false,
     dynamic: bool = false,
 }
@@ -36,7 +36,7 @@ fn runtime_for(body: *BodyIr<>, expr: ExprId) -> luna_pool.RuntimeEnvId {
     let v = BodyExprView<.body = body> { id: expr }
     v match {
         .call(.function { decl: _, arguments }) => arguments.runtime,
-        _ => luna_pool.RuntimeEnvId.EMPTY,
+        _ => luna_pool.RuntimeEnvId.empty,
     }
 }
 
@@ -124,7 +124,7 @@ use luna_pool.{TermId, TypeRef}
 test dynamic_arguments_are_numbered_after_the_receiver {
     let owner = DeclId.new(0u32).unwrap();
     var b = BodyIrBuilder<>.new(owner);
-    let t = TypeRef.pure_core(TermId.TY_U32);
+    let t = TypeRef.pure_core(TermId.ty_u32);
     let recv = b.push_expr(RawOp.lit_u64, 17u64, t);
     let first = b.push_expr(RawOp.lit_u64, 3u64, t);
     let second = b.push_expr(RawOp.lit_u64, 22u64, t);

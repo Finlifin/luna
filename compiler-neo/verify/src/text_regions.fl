@@ -85,7 +85,7 @@ struct Trace {
 fn text_type(pool: *SemanticPool<>, core: TermId) -> bool {
     var t = core;
     for _ in 0usize..128usize {
-        return true while t == TermId.TY_STR;
+        return true while t == TermId.ty_str;
         let tag = pool.tag_of(t);
 
         -- A returned environment can carry a text view. The expression
@@ -364,12 +364,12 @@ pub fn verify_text_regions(pool: *SemanticPool<>, body: *BodyIr<>, graph: *Cfg) 
 
 test text_regions_follow_reaching_definitions_and_overwrite {
     var b = BodyIrBuilder<>.new(DeclId.new(1u32).unwrap());
-    let ty = TypeRef.pure_core(TermId.TY_STR);
+    let ty = TypeRef.pure_core(TermId.ty_str);
     let input =
         b
             .push_local(
                 LocalMeta {
-                    name: SymId.EMPTY,
+                    name: SymId.empty,
                     ty: ty,
                     is_mutable: true,
                     is_comptime: false,
@@ -384,7 +384,7 @@ test text_regions_follow_reaching_definitions_and_overwrite {
             .push_expr(
                 RawOp.assign_local,
                 pack2(input.raw_u32(), value.raw_u32()),
-                TypeRef.pure_core(TermId.TY_VOID),
+                TypeRef.pure_core(TermId.ty_void),
             );
     let read = b.local_read(input).unwrap();
     let statements = [set];
@@ -402,13 +402,13 @@ test text_regions_follow_reaching_definitions_and_overwrite {
 test text_regions_distinguish_parameter_and_local_owner {
     let pool = SemanticPool<>.new();
     for i in 0usize..3usize {
-        let ty = TypeRef.pure_core(if i == 0usize { TermId.TY_U32 } else { TermId.TY_STR });
+        let ty = TypeRef.pure_core(if i == 0usize { TermId.ty_u32 } else { TermId.ty_str });
         var b = BodyIrBuilder<>.new(DeclId.new(1u32).unwrap());
         let local =
             b
                 .push_local(
                     LocalMeta {
-                        name: SymId.EMPTY,
+                        name: SymId.empty,
                         ty: ty,
                         is_mutable: false,
                         is_comptime: false,
@@ -420,7 +420,7 @@ test text_regions_distinguish_parameter_and_local_owner {
         let read = b.local_read(local).unwrap();
         let mut_root = if i == 2usize {
             let ptr =
-                b.push_expr(RawOp.address_of, read.raw_u32().as(u64), TypeRef.pure_core(TermId.TY_PTR_U8));
+                b.push_expr(RawOp.address_of, read.raw_u32().as(u64), TypeRef.pure_core(TermId.ty_ptr_u8));
             b.push_expr(RawOp.take_view, ptr.raw_u32().as(u64), ty)
         } else {
             read
@@ -446,7 +446,7 @@ test text_regions_distinguish_parameter_and_local_owner {
 
 test escaping_closure_retains_text_origin_but_not_its_body_literals {
     let pool = SemanticPool<>.new();
-    let ty = TypeRef.pure_core(TermId.TY_STR);
+    let ty = TypeRef.pure_core(TermId.ty_str);
     let sig = pool.intern(RawTermTag.function, 0u32, [ty.core.raw_u32(), 0u32].as_slice());
     let context = pool.intern(RawTermTag.closure_context_value, 0u32, [1u32, ty.core.raw_u32()].as_slice());
     let parts = [context.raw_u32(), sig.raw_u32()];
@@ -457,7 +457,7 @@ test escaping_closure_retains_text_origin_but_not_its_body_literals {
             b
                 .push_local(
                     LocalMeta {
-                        name: SymId.EMPTY,
+                        name: SymId.empty,
                         ty: ty,
                         is_mutable: false,
                         is_comptime: false,
@@ -469,13 +469,13 @@ test escaping_closure_retains_text_origin_but_not_its_body_literals {
         let literal = b.push_expr(RawOp.lit_str, 1u64, ty);
         let read = b.push_expr(RawOp.capture_read, 0u64, ty);
         let borrowed =
-            b.push_expr(RawOp.address_of, read.raw_u32().as(u64), TypeRef.pure_core(TermId.TY_PTR_U8));
+            b.push_expr(RawOp.address_of, read.raw_u32().as(u64), TypeRef.pure_core(TermId.ty_ptr_u8));
         let inner = b.push_expr(RawOp.take_view, borrowed.raw_u32().as(u64), ty);
         let body_result = if k == 1usize { inner } else { read }
         let value = b.block([literal].as_slice(), body_result, ty).unwrap();
         let input = b.local_read(slot).unwrap();
         let base =
-            b.push_expr(RawOp.address_of, input.raw_u32().as(u64), TypeRef.pure_core(TermId.TY_PTR_U8));
+            b.push_expr(RawOp.address_of, input.raw_u32().as(u64), TypeRef.pure_core(TermId.ty_ptr_u8));
         let outer = b.push_expr(RawOp.take_view, base.raw_u32().as(u64), ty);
         let init = if k == 2usize { BodyOperand.expr(outer) } else { BodyOperand.absent }
         let packet = [BodyOperand.word(0u32), .word(1u32), .local(slot), .ty(ty), init];

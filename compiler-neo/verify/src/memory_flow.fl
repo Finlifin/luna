@@ -186,7 +186,7 @@ impl:origins Analysis {
             unknown_contract
                 or (not receiver
                     and self.fc.*.pool.tag_of(t.core) != RawTermTag.pointer
-                    and t.core != luna_pool.TermId.TY_STR);
+                    and t.core != luna_pool.TermId.ty_str);
         let paths = graph.origins(.register(actual), id)!;
 
         for i in 0usize..paths.len() {

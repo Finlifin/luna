@@ -23,7 +23,7 @@ impl:numeric IntrinsicCall {
             let non_negative = w.ir.cmp(.sge, signed, w.ir.number(kind_of(signed), 0u64));
             valid = w.ir.math(.bit_and, valid, non_negative);
         }
-        if target == TermId.TY_CHAR {
+        if target == TermId.ty_char {
             let below = w.ir.cmp(.ult, narrowed, w.ir.number(kind_of(narrowed), 0xd800u64));
             let above = w.ir.cmp(.ugt, narrowed, w.ir.number(kind_of(narrowed), 0xdfffu64));
             let bounded = w.ir.cmp(.ule, narrowed, w.ir.number(kind_of(narrowed), 0x10ffffu64));

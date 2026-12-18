@@ -81,7 +81,7 @@ impl Boundary<A, alloc> where A :- Allocator, quote alloc: lift *A {
             and r.width != r.count;
         if r.kind == ArenaObjKind.OBJECT {
             return error ComptimeErr.InvalidValue while r.width != 2usize * r.count
-                or r.ty != TermId.TY_OBJECT;
+                or r.ty != TermId.ty_object;
             for j in 0usize..r.count {
                 let domain =
                     TermId
@@ -118,10 +118,10 @@ impl Boundary<A, alloc> where A :- Allocator, quote alloc: lift *A {
         }
 
         if value.as_bool() is b? do {
-            return if b { TermId.VAL_TRUE } else { TermId.VAL_FALSE }
+            return if b { TermId.val_true } else { TermId.val_false }
         }
 
-        return TermId.VAL_UNIT while value == ComptimeVal.UNIT;
+        return TermId.val_unit while value == ComptimeVal.UNIT;
         if value.imm_subtag() == ComptimeVal.IMM_NULL {
             let domain = value.null_type().unwrap_or(ty);
             return error ComptimeErr.InvalidValue while self.pool.*.tag_of(domain) != RawTermTag.optional;
@@ -216,7 +216,7 @@ impl Boundary<A, alloc> where A :- Allocator, quote alloc: lift *A {
             let field_ty = if obj.kind == ArenaObjKind.OBJECT {
                 TermId.from_raw(self.arena.*.data.get(obj.words + obj.count + i).unwrap()).unwrap()
             } else {
-                child.null_type().unwrap_or(TermId.TY_ANY)
+                child.null_type().unwrap_or(TermId.ty_any)
             }
 
             let frozen = self.freeze(child, field_ty, depth + 1usize)!;

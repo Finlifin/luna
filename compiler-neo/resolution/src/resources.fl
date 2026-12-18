@@ -83,15 +83,15 @@ where
             let t = subject.core;
             return pool.integer_shape(t).is_some()
                 or pool.tag_of(t) == RawTermTag.pointer
-                or t == TermId.TY_BOOL
-                or t == TermId.TY_CHAR
-                or t == TermId.TY_STR
-                or t == TermId.TY_SYMBOL
-                or t == TermId.TY_VOID
-                or t == TermId.TY_ISIZE
-                or t == TermId.TY_USIZE
-                or t == TermId.TY_F32
-                or t == TermId.TY_F64;
+                or t == TermId.ty_bool
+                or t == TermId.ty_char
+                or t == TermId.ty_str
+                or t == TermId.ty_symbol
+                or t == TermId.ty_void
+                or t == TermId.ty_isize
+                or t == TermId.ty_usize
+                or t == TermId.ty_f32
+                or t == TermId.ty_f64;
         }
 
         let empty = Vec<TypeRef>.new();
@@ -140,7 +140,7 @@ where
             -- no value. A record packet groups the fields of a single arm
             -- and carries no independent resource obligations.
             if repr.kind == .enumeration {
-                continue while item.core == TermId.TY_UNIT;
+                continue while item.core == TermId.ty_unit;
 
                 let pool = self.search.unit.*.pool;
                 if pool.tag_of(item.core) == RawTermTag.record {
@@ -309,7 +309,7 @@ test enum_resource_evidence_checks_payloads_without_inventing_record_obligations
     let value = TypeRef.pure_core(pool.alloc_term(RawTermTag.nominal_nullary, choice.raw_u32()));
     let resource = TypeRef.pure_core(pool.alloc_term(RawTermTag.nominal_nullary, data.raw_u32()));
     let wrapper = TypeRef.pure_core(pool.alloc_term(RawTermTag.nominal_nullary, owner.raw_u32()));
-    let ptr = pool.alloc_term(RawTermTag.pointer, TermId.TY_U32.raw_u32());
+    let ptr = pool.alloc_term(RawTermTag.pointer, TermId.ty_u32.raw_u32());
     std.panic.assert(table.set_fields(data, [ptr].as_slice()));
     std.panic.assert(table.set_fields(owner, [value.core].as_slice()));
     var pt = PerThread<unit.ref>.new(0u8);
@@ -320,7 +320,7 @@ test enum_resource_evidence_checks_payloads_without_inventing_record_obligations
     let clone = DeclId.new(41u32).unwrap();
     let send = DeclId.new(42u32).unwrap();
     let sync = DeclId.new(43u32).unwrap();
-    let scalar = TypeRef.pure_core(TermId.TY_U32);
+    let scalar = TypeRef.pure_core(TermId.ty_u32);
     protocol_tests.bind(overlay.ref, .resource(.copy), copy, scalar);
     protocol_tests.bind(overlay.ref, .resource(.clone), clone, scalar);
     protocol_tests.bind(overlay.ref, .resource(.send), send, scalar);
@@ -330,7 +330,7 @@ test enum_resource_evidence_checks_payloads_without_inventing_record_obligations
     protocol_tests.bind(overlay.ref, .resource(.clone), clone, value);
     protocol_tests.bind(overlay.ref, .resource(.copy), copy, wrapper);
     protocol_tests.bind(overlay.ref, .resource(.clone), clone, wrapper);
-    std.panic.assert(table.set_fields(choice, [TermId.TY_UNIT].as_slice(), .kind = .enumeration));
+    std.panic.assert(table.set_fields(choice, [TermId.ty_unit].as_slice(), .kind = .enumeration));
     let empty = classify_resource_traits(pt.ref, wrapper, overlay.ref, inf.ref, ptc.ref).unwrap();
     std.panic.assert(empty.is_copy and empty.is_send and empty.is_sync and not empty.needs_drop);
     let pair =
@@ -343,7 +343,7 @@ test enum_resource_evidence_checks_payloads_without_inventing_record_obligations
     std
         .panic
         .assert(
-            table.set_fields(choice, [TermId.TY_UNIT, pair, scalar.core].as_slice(), .kind = .enumeration),
+            table.set_fields(choice, [TermId.ty_unit, pair, scalar.core].as_slice(), .kind = .enumeration),
         );
     let valid = classify_resource_traits(pt.ref, wrapper, overlay.ref, inf.ref, ptc.ref).unwrap();
     std.panic.assert(valid.is_copy and valid.is_send and valid.is_sync and not valid.needs_drop);
@@ -354,7 +354,7 @@ test enum_resource_evidence_checks_payloads_without_inventing_record_obligations
                 0u32,
                 [2u32, 0u32, scalar.core.raw_u32(), 0u32, resource.core.raw_u32()].as_slice(),
             );
-    std.panic.assert(table.set_fields(choice, [TermId.TY_UNIT, mixed].as_slice(), .kind = .enumeration));
+    std.panic.assert(table.set_fields(choice, [TermId.ty_unit, mixed].as_slice(), .kind = .enumeration));
     std
         .panic
         .assert(
@@ -386,7 +386,7 @@ test integer_resource_contracts_preserve_phase_and_ownership_checks {
     let owned = TypeRef.pure_core(pool.alloc_term(RawTermTag.nominal_nullary, user_type.raw_u32()));
     let unsigned = pool.integer_type(17u16, false).unwrap();
     let signed = pool.integer_type(5u16, true).unwrap();
-    std.panic.assert(decls.set_fields(flags, [unsigned, signed, TermId.TY_U8].as_slice()));
+    std.panic.assert(decls.set_fields(flags, [unsigned, signed, TermId.ty_u8].as_slice()));
     std.panic.assert(decls.set_fields(user_type, [signed].as_slice()));
     var pt = PerThread<unit.ref>.new(0u8);
     var overlay = ImplOverlay<>.new();

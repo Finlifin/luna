@@ -398,7 +398,7 @@ impl:matrix BodyIrBuilder<.A = A, .allocator = alloc> where A :- Allocator, quot
         fuel: usize,
     ) -> ![AllocErr, BodyErr] MatchPlanIdx {
         return error BodyErr.InvalidPattern while errors.len() >= u32.MAX.as(usize);
-        let slot = room(self.body.match_plans.len(), 1usize)!;
+        let slot = MatchPlanIdx.from_index(self.body.match_plans.len()).ok_or(BodyErr.IndexOverflow)!;
         let range = room(self.body.arms.len(), arms.len())!;
         let base = self.body.decisions.len();
         var matrix = Matrix<A, alloc> {
@@ -457,7 +457,7 @@ impl:matrix BodyIrBuilder<.A = A, .allocator = alloc> where A :- Allocator, quot
 
         return error BodyErr.InvalidPlan while not self.body.validate_plan(plan);
         self.body.match_plans.try_push(plan)!;
-        MatchPlanIdx.new(slot.start).unwrap()
+        slot
     }
 
     fn try_compile_checked(

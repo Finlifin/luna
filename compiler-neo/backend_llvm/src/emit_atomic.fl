@@ -238,18 +238,18 @@ fn emit_access(
     info.intrinsics.push(CodegenIntrinsic { family: family, variant: variant, operation: op });
     let packet = [family.raw_u32(), variant, op.code(), 0u32];
     let data = u.encode(args, packet.as_slice());
-    u.append(RawIirOp.intrinsic_op, data, ty, RuntimeEnvId.EMPTY, ItemRelSpan.direct(1u32, 1u32).unwrap())
+    u.append(RawIirOp.intrinsic_op, data, ty, RuntimeEnvId.empty, ItemRelSpan.direct(1u32, 1u32).unwrap())
 }
 
 test atomic_order_dispatch_preserves_fetch_and_compare_exchange_semantics {
-    let env = RuntimeEnvId.EMPTY;
+    let env = RuntimeEnvId.empty;
     let span = ItemRelSpan.direct(1u32, 1u32).unwrap();
     var pool = SemanticPool<>.new();
-    let ty = pool.alloc_term(RawTermTag.pointer, TermId.TY_U32.raw_u32());
+    let ty = pool.alloc_term(RawTermTag.pointer, TermId.ty_u32.raw_u32());
     let ptr_ty = TypeId.from_term(pool.ref, ty).unwrap();
-    let void_ty = TypeId.from_term(pool.ref, TermId.TY_VOID).unwrap();
-    let byte_ty = TypeId.from_term(pool.ref, TermId.TY_U8).unwrap();
-    let cond_ty = TypeId.from_term(pool.ref, TermId.TY_BOOL).unwrap();
+    let void_ty = TypeId.from_term(pool.ref, TermId.ty_void).unwrap();
+    let byte_ty = TypeId.from_term(pool.ref, TermId.ty_u8).unwrap();
+    let cond_ty = TypeId.from_term(pool.ref, TermId.ty_bool).unwrap();
     var strings = StringPool<>.new();
     for success in 0usize..2usize {
         var info = CodegenInfo {
@@ -263,7 +263,7 @@ test atomic_order_dispatch_preserves_fetch_and_compare_exchange_semantics {
         var address = Vec<IirInstId>.new();
         var statements = Vec<IirInstId>.new();
         for j in 0u32..2u32 {
-            u.locals.push(TypeRef.pure_core(TermId.TY_U32));
+            u.locals.push(TypeRef.pure_core(TermId.ty_u32));
             let n = if j == 0u32 { 13u64 } else { (success == 0usize).select(16u64, 17u64) }
             let value = u.append(RawIirOp.lit_u64, n, ret, env, span);
             let local = [j];

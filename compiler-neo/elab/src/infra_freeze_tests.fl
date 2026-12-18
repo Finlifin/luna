@@ -28,13 +28,13 @@ test freeze_commits_a_checked_body_and_rejects_unresolved_or_local_terms {
     let next = fc.ref.decls.add();
     var unit = UnitElab<>.new(next);
     let _ = unit.inf.fresh_meta(Sort.ty, ItemRelSpan.SYNTHETIC);
-    let root = unit.body.push_expr(RawOp.unit, 0u64, TypeRef.pure_core(TermId.TY_UNIT));
+    let root = unit.body.push_expr(RawOp.unit, 0u64, TypeRef.pure_core(TermId.ty_unit));
     std.panic.assert(freeze.freeze<fc.ref>(unit, root) matches error ElabErr.UnresolvedMandatoryObligation);
     let data = [1u32, 0u32, 2u32, 0u32];
     let handle = fc.ref.pool.intern(RawTermTag.val_store_handle, 1u32, data.as_slice());
     var invalid = UnitElab<>.new(next);
     let bad =
-        invalid.body.push_expr(RawOp.lit_term, handle.raw_u32().as(u64), TypeRef.pure_core(TermId.TY_UNIT));
+        invalid.body.push_expr(RawOp.lit_term, handle.raw_u32().as(u64), TypeRef.pure_core(TermId.ty_unit));
     std.panic.assert(freeze.freeze<fc.ref>(invalid, bad) matches error ElabErr.FreezeFailed);
     std.panic.assert(fc.ref.decls.body(next).is_none());
 }
@@ -57,7 +57,7 @@ test synth_trial_keys_are_private_until_freeze {
     unit.rollback_trial(tx);
     std.panic.assert_eq(unit.staged.len(), 0usize);
     let _ = unit.staged.stage(op, 5u32).unwrap();
-    let root = unit.body.push_expr(RawOp.unit, 0u64, TypeRef.pure_core(TermId.TY_UNIT));
+    let root = unit.body.push_expr(RawOp.unit, 0u64, TypeRef.pure_core(TermId.ty_unit));
     let Frozen { body, keys } = freeze.freeze<fc.ref>(unit, root).unwrap();
     std.panic.assert_eq(fc.ref.decls.synth_count(), 0usize);
     std.panic.assert(fc.ref.decls.set_frozen_definitions(id, body, keys.as_slice()));
@@ -68,15 +68,15 @@ test synth_trial_keys_are_private_until_freeze {
 test freeze_checks_operand_roles_even_for_interned_words {
     var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
     let owner = fc.ref.decls.add();
-    let unit = TypeRef.pure_core(TermId.TY_UNIT);
+    let unit = TypeRef.pure_core(TermId.ty_unit);
 
     var bad_type = UnitElab<>.new(owner);
-    let core = bad_type.body.push_expr(RawOp.unit, 0u64, TypeRef.pure_core(TermId.VAL_EMPTY_ERROR_ROW));
+    let core = bad_type.body.push_expr(RawOp.unit, 0u64, TypeRef.pure_core(TermId.val_empty_error_row));
     std.panic.assert(freeze.freeze<fc.ref>(bad_type, core) matches error ElabErr.FreezeFailed);
 
     var bad_literal = UnitElab<>.new(owner);
-    let row = TermId.VAL_EMPTY_EFFECT_ROW.raw_u32().as(u64);
-    let literal = bad_literal.body.push_expr(RawOp.type_value, row, TypeRef.pure_core(TermId.TY_TYPE));
+    let row = TermId.val_empty_effect_row.raw_u32().as(u64);
+    let literal = bad_literal.body.push_expr(RawOp.type_value, row, TypeRef.pure_core(TermId.ty_type));
     std.panic.assert(freeze.freeze<fc.ref>(bad_literal, literal) matches error ElabErr.FreezeFailed);
 
     var bad_index = UnitElab<>.new(owner);

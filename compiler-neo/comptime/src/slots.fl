@@ -150,8 +150,8 @@ test fixed_receiver_loans_keep_field_writes_and_reject_transitive_rebinding {
     var slots = ComptimeSlots<>.new();
     var arena = ComptimeArena<>.new();
     var pool = SemanticPool<>.new();
-    let t = TermId.TY_ANY;
-    let words = [t.raw_u32(), u32.MAX, 1u32, TermId.VAL_TRUE.raw_u32()];
+    let t = TermId.ty_any;
+    let words = [t.raw_u32(), u32.MAX, 1u32, TermId.val_true.raw_u32()];
     let source = pool.intern(RawTermTag.val_nominal, 0u32, words.as_slice());
     let _ = slots.push(ComptimeVal.from_term_id(source), t, 0u16).unwrap();
     let first = slots.borrow(0usize, .fixed = true).unwrap();
@@ -165,5 +165,5 @@ test fixed_receiver_loans_keep_field_writes_and_reject_transitive_rebinding {
     std.panic.assert(slots.assign(1usize, ComptimeVal.TRUE) matches error ComptimeErr.BorrowConflict);
     slots.release(first).unwrap();
     let value = arena.freeze_to_term(pool.ref, slots.read(0usize).unwrap(), t).unwrap();
-    std.panic.assert_eq(pool.extra_word(value, 3usize), TermId.VAL_FALSE.raw_u32());
+    std.panic.assert_eq(pool.extra_word(value, 3usize), TermId.val_false.raw_u32());
 }

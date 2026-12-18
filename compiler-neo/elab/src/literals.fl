@@ -130,15 +130,15 @@ fn is_true(body: *BodyIr<>, id: ExprId) -> bool {
 }
 
 fn int_info(fc: *Fcu<>, core: TermId) -> ?Tuple<u32, bool> {
-    return (128u32, true) while core == TermId.TY_INTEGER;
-    if core == TermId.TY_ISIZE or core == TermId.TY_USIZE {
-        return (fc.target.pointer_bits.*.as(u32), core == TermId.TY_ISIZE);
+    return (128u32, true) while core == TermId.ty_integer;
+    if core == TermId.ty_isize or core == TermId.ty_usize {
+        return (fc.target.pointer_bits.*.as(u32), core == TermId.ty_isize);
     }
     let shape = fc.pool.integer_shape(core)?;
     (shape.width.as(u32), shape.signed)
 }
 
-fn is_float(t: TermId) -> bool = t == TermId.TY_FLOAT or (t.raw_u32() >= 26u32 and t.raw_u32() <= 29u32);
+fn is_float(t: TermId) -> bool = t == TermId.ty_float or (t.raw_u32() >= 26u32 and t.raw_u32() <= 29u32);
 
 fn float_bits(raw: str, t: TermId) -> !ElabErr Tuple<RawOp, u64> {
     var cleaned = String<>.new();
@@ -224,14 +224,14 @@ impl:literals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         let text = fc.strings.get(n.token?)?;
         let first = text.byte(0u64)?;
         return null while first < 48u8 or first > 57u8;
-        if float_spelling(text) { TermId.TY_F64 } else { TermId.TY_I32 }
+        if float_spelling(text) { TermId.ty_f64 } else { TermId.ty_i32 }
     }
 
     fn number(*self, n: HirNode, want: ?TypeRef, negative: bool) -> !ElabErr ExprId {
         let sym? = n.token else { return error ElabErr.InvalidExpression; }
         let raw = fc.strings.get(sym).unwrap();
         let float = float_spelling(raw);
-        var target = if float { TermId.TY_FLOAT } else { TermId.TY_INTEGER }
+        var target = if float { TermId.ty_float } else { TermId.ty_integer }
 
         if n.name is name? do {
             target =
@@ -303,18 +303,18 @@ impl:literals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                 }
             }
 
-            return self.emit(n, RawOp.lit_sym, sym.raw_u32().as(u64), ty(TermId.TY_SYMBOL));
+            return self.emit(n, RawOp.lit_sym, sym.raw_u32().as(u64), ty(TermId.ty_symbol));
         }
         let sym? = n.token else { return error ElabErr.InvalidExpression; }
         let raw = fc.strings.get(sym).unwrap();
 
         if raw == "false" or raw == "true" {
-            return self.emit(n, RawOp.lit_bool, (raw == "true").select(1u64, 0u64), ty(TermId.TY_BOOL));
+            return self.emit(n, RawOp.lit_bool, (raw == "true").select(1u64, 0u64), ty(TermId.ty_bool));
         }
 
         if raw.starts_with("'") {
             let scalar = character(raw)!;
-            return self.emit(n, RawOp.lit_char, scalar.as(u64), ty(TermId.TY_CHAR));
+            return self.emit(n, RawOp.lit_char, scalar.as(u64), ty(TermId.ty_char));
         }
 
         if raw.starts_with("\"") {
@@ -323,7 +323,7 @@ impl:literals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
             }
 
             let key? = fc.strings.lookup(decoded.as_str()) else { return error ElabErr.InvalidExpression; }
-            return self.emit(n, RawOp.lit_str, key.raw_u32().as(u64), ty(TermId.TY_STR));
+            return self.emit(n, RawOp.lit_str, key.raw_u32().as(u64), ty(TermId.ty_str));
         }
         self.number(n, want, false)
     }

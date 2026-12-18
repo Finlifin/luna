@@ -141,7 +141,7 @@ where
     fn pack_children(*self, tag: AstTag, start: usize, links: *AstLinks) -> !AllocErr u64 {
         let count = self.pending.len() - start;
         tag match {
-            .expr_ident => return links.name.*.unwrap_or(SymId.EMPTY).raw_u32().as(u64),
+            .expr_ident => return links.name.*.unwrap_or(SymId.empty).raw_u32().as(u64),
             .expr_paren or .pat_paren if count == 1usize => return self.last_id().raw_u32().as(u64),
             .expr_binary or .expr_sep_binary if count == 2usize => {
                 let left = self.pending.get(start).unwrap().raw_u32();

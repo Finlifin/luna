@@ -106,7 +106,7 @@ fn predicate_call(
     let pool = b.fc.*.pool;
     let call = b.recipe(id, false, .deferred = true)!;
     return error ElabErr.Unsupported while pool.tag_of(call) != RawTermTag.comptime_call;
-    return error ElabErr.TypeMismatch while pool.extra_word(call, 1usize) != TermId.TY_BOOL.raw_u32();
+    return error ElabErr.TypeMismatch while pool.extra_word(call, 1usize) != TermId.ty_bool.raw_u32();
 
     let decl = DeclId.new(pool.extra_word(call, 0usize).unwrap()).ok_or(ElabErr.InvalidCall)!;
     var callee = b.nested(decl)!;
@@ -266,7 +266,7 @@ fn requirements(
     if tag == .lit {
         let value = b.resolve(id)!;
         return error ElabErr.TypeMismatch while fc.pool.tag_of(value) != RawTermTag.val_bool;
-        obligations.push(.equal(value, if negated { TermId.VAL_FALSE } else { TermId.VAL_TRUE }));
+        obligations.push(.equal(value, if negated { TermId.val_false } else { TermId.val_true }));
         return;
     }
 
@@ -343,7 +343,7 @@ fn associated_function(b: *Binder, member: DeclId, body: HirNodeId, applied: boo
     let input = b.input.*;
     let fc = b.fc.*;
     let site = if applied { b.child(body, 0usize)! } else { body }
-    let name = input.hir.node(site).unwrap().name.unwrap_or(SymId.EMPTY);
+    let name = input.hir.node(site).unwrap().name.unwrap_or(SymId.empty);
     let target? = reference(fc, input, site, name) else { return null; }
     let scope? = input.for_decl(target) else { return null; }
     let owner = scope.owner(target).ok_or(ElabErr.InvalidDeclaration)!;
@@ -415,7 +415,7 @@ fn associated_value(b: *Binder, decl: DeclId, body: HirNodeId) -> !ElabErr TermI
         return error ElabErr.TypeMismatch while not param.children.is_empty()
             and nested.parameter(child)! != ty;
         let name = param.name.ok_or(ElabErr.InvalidDeclaration)!;
-        let sort = if ty == TermId.TY_TYPE { 0u32 } else { 1u32 }
+        let sort = if ty == TermId.ty_type { 0u32 } else { 1u32 }
         nested
             .params
             .push(sigs.CallableParam { name: name, frame: nested.frames, index: i.as(u32), sort: sort });

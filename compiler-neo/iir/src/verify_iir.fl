@@ -193,16 +193,16 @@ fn pool_callbacks(
     let receipt = pool_formal(pool, a, 5usize)!;
     return error IirVerifyErr.ErrorEffectAbiMismatch while pool.tag_of(provider) != RawTermTag.pointer
         or pool.tag_of(bytes) != RawTermTag.pointer
-        or pool.data_of(bytes) != TermId.TY_U8.raw_u32()
+        or pool.data_of(bytes) != TermId.ty_u8.raw_u32()
         or pool.tag_of(count) != RawTermTag.pointer
-        or pool.data_of(count) != TermId.TY_USIZE.raw_u32()
+        or pool.data_of(count) != TermId.ty_usize.raw_u32()
         or pool.tag_of(receipt) != RawTermTag.pointer
         or pool_formal(pool, a, 2usize)! != provider
-        or pool_formal(pool, a, 3usize)! != TermId.TY_USIZE
-        or pool_formal(pool, b, 0usize)! != TermId.TY_VOID
+        or pool_formal(pool, a, 3usize)! != TermId.ty_usize
+        or pool_formal(pool, b, 0usize)! != TermId.ty_void
         or pool_formal(pool, b, 2usize)! != provider
         or pool_formal(pool, b, 3usize)! != bytes
-        or pool_formal(pool, b, 4usize)! != TermId.TY_USIZE
+        or pool_formal(pool, b, 4usize)! != TermId.ty_usize
         or pool_formal(pool, b, 5usize)! != receipt;
 }
 
@@ -351,7 +351,7 @@ fn check_instructions(
                     .ty_of(branch.condition)
                     .unwrap()
                     .term()
-                    != TermId.TY_BOOL,
+                    != TermId.ty_bool,
             .match_op(
                 dispatch,
             ) => return error IirVerifyErr.InvalidControlTarget while not unit.valid_switch(dispatch),
@@ -484,7 +484,7 @@ fn check_transfer(
     return error IirVerifyErr.ErrorEffectAbiMismatch while source == RawTermTag.effect_qualified
         or tag == RawTermTag.effect_qualified;
     let compatible = transfer.kind match {
-        .error_check => source == RawTermTag.error_qualified and ty == TermId.TY_BOOL and env.is_empty(),
+        .error_check => source == RawTermTag.error_qualified and ty == TermId.ty_bool and env.is_empty(),
         .error_payload => {
             let target = unit.ty_of(transfer.source).unwrap().term();
             source == RawTermTag.error_qualified
@@ -586,7 +586,7 @@ where
             let arm = unit.handler_arm(handler, slot, j).ok_or(IirVerifyErr.InvalidControlTarget)!;
             if arm.guard is cond? do {
                 return error IirVerifyErr.InvalidControlTarget while unit.ty_of(cond).unwrap().term()
-                    != TermId.TY_BOOL;
+                    != TermId.ty_bool;
             }
         }
     }

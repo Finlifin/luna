@@ -29,7 +29,7 @@ where
             .effect_handle(h) => {
                 if evaluate(unit, pool, id) is proof? do {
                     let ty = unit.ty_of(id).unwrap().term();
-                    let op = if ty == TermId.TY_BOOL { RawIirOp.lit_bool } else { RawIirOp.lit_u64 }
+                    let op = if ty == TermId.ty_bool { RawIirOp.lit_bool } else { RawIirOp.lit_u64 }
                     unit.rewrite(id, op, proof.value);
                 } else {
                     -- The proof supplies the unique remaining expression:

@@ -34,7 +34,7 @@ impl:types Binder {
         if node.element is .expr(expr) do {
             if
                 h.expr_tag(expr) == .binary
-                    and self.fc.*.strings.get(node.token.unwrap_or(SymId.EMPTY)) == ":"
+                    and self.fc.*.strings.get(node.token.unwrap_or(SymId.empty)) == ":"
             {
                 return self.resolve(self.child(id, 1usize)!);
             }
@@ -68,7 +68,7 @@ impl:types Binder {
         let checked = input.hir.node(subject).unwrap();
         let .expr(obj) = checked.element else { return error ElabErr.InvalidType; }
         return error ElabErr.InvalidType while input.hir.expr_tag(obj) != .path
-            or fc.strings.get(checked.name.unwrap_or(SymId.EMPTY)) != "Itself";
+            or fc.strings.get(checked.name.unwrap_or(SymId.empty)) != "Itself";
         let requirement = if bound {
             var args = Vec<TermId>.new();
             let iface = infra_impls.trait_head(self, self.child(proposition, 1usize)!, args.ref)!;
@@ -299,7 +299,7 @@ impl:types Binder {
             },
 
             .lit or .lit_conv => self.scalar(node, false),
-            .unary if fc.strings.get(node.token.unwrap_or(SymId.EMPTY)) == "-" => {
+            .unary if fc.strings.get(node.token.unwrap_or(SymId.empty)) == "-" => {
                 let child = input.hir.node(self.child(id, 0usize)!).unwrap();
                 let .expr(arg) = child.element else { return error ElabErr.InvalidType; }
                 return error ElabErr.InvalidType while not (input.hir.expr_tag(arg).unwrap()
@@ -595,7 +595,7 @@ impl:types Binder {
                     fc,
                     input,
                     if applied { self.child(current, 0usize)! } else { current },
-                    leaf.name.unwrap_or(SymId.EMPTY),
+                    leaf.name.unwrap_or(SymId.empty),
                 ) else {
                     return error ElabErr.UnknownName;
                 }
@@ -636,7 +636,7 @@ test open_clause_values_keep_their_declared_domain {
     let invalid = "pure comptime fn wrong() -> bool where n: usize { n }";
     let body = expr_tests.program(direct, code.ref).unwrap();
     std.panic.assert(expr_tests.contains(body.ref, luna_body_ir.RawOp.comptime_value));
-    std.panic.assert_eq(body.ty_of(body.root.unwrap()).unwrap().core, TermId.TY_USIZE);
+    std.panic.assert_eq(body.ty_of(body.root.unwrap()).unwrap().core, TermId.ty_usize);
     let _ = expr_tests.program(inherited, code.ref).unwrap();
     std.panic.assert(expr_tests.program(invalid, code.ref) matches error ElabErr.TypeMismatch);
 }
@@ -645,8 +645,8 @@ test qualified_type_values_before_signature_publication {
     var code = 0u16;
     let nominal = "pure comptime fn Select() -> Type { api.Entry } pub mod api { pub struct Entry {} }";
     let alias = "pure comptime fn Select() -> Type { api.Item } pub mod api { pub typealias Item = u16; }";
-    let record = expr_tests.generate(nominal, TermId.TY_TYPE, code.ref).unwrap();
-    let scalar = expr_tests.generate(alias, TermId.TY_TYPE, code.ref).unwrap();
+    let record = expr_tests.generate(nominal, TermId.ty_type, code.ref).unwrap();
+    let scalar = expr_tests.generate(alias, TermId.ty_type, code.ref).unwrap();
     std.panic.assert(expr_tests.contains(record.ref, luna_body_ir.RawOp.type_value));
     std.panic.assert(expr_tests.contains(scalar.ref, luna_body_ir.RawOp.type_value));
 }

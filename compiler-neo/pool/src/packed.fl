@@ -21,12 +21,12 @@ impl:packed_layout PoolLayoutWorld<.A = A, .allocator = alloc> where A :- Alloca
                 return n.width.as(u32);
             }
             return when {
-                core == TermId.TY_BOOL => 1u32,
-                core == TermId.TY_VOID => 0u32,
-                core == TermId.TY_ISIZE or core == TermId.TY_USIZE => self.pointer_bytes.* * 8u32,
-                core == TermId.TY_BF16 or core == TermId.TY_F16 => 16u32,
-                core == TermId.TY_CHAR or core == TermId.TY_F32 => 32u32,
-                core == TermId.TY_F64 => 64u32,
+                core == TermId.ty_bool => 1u32,
+                core == TermId.ty_void => 0u32,
+                core == TermId.ty_isize or core == TermId.ty_usize => self.pointer_bytes.* * 8u32,
+                core == TermId.ty_bf16 or core == TermId.ty_f16 => 16u32,
+                core == TermId.ty_char or core == TermId.ty_f32 => 32u32,
+                core == TermId.ty_f64 => 64u32,
                 else => error LayoutErr.UnsizedType,
             }
         }
@@ -60,18 +60,18 @@ test nested_bit_records_have_logical_offsets_and_byte_records_have_no_padding {
     let first = pool.alloc_term(RawTermTag.nominal_nullary, inner.raw_u32());
     let second = pool.alloc_term(RawTermTag.nominal_nullary, outer.raw_u32());
     var world = PoolLayoutWorld<>.new(pool.ref);
-    let bits = [TermId.TY_BOOL, pool.integer_type(5u16, false).unwrap()];
+    let bits = [TermId.ty_bool, pool.integer_type(5u16, false).unwrap()];
     world.register(inner, .packed_bit, bits.as_slice());
-    let fields = [first, TermId.TY_BOOL, TermId.TY_BOOL];
+    let fields = [first, TermId.ty_bool, TermId.ty_bool];
     world.register(outer, .packed_bit, fields.as_slice());
     let layout = world.layout_of(second).unwrap();
     std.panic.assert_eq(layout.size, 1u64);
     std.panic.assert_eq(world.field_offset(layout, 1usize), 6u64);
     std.panic.assert_eq(world.field_offset(layout, 2usize), 7u64);
-    let invalid = [TermId.TY_PTR_U8];
+    let invalid = [TermId.ty_ptr_u8];
     world.register(inner, .packed_bit, invalid.as_slice());
     std.panic.assert(world.layout_of(first) matches error LayoutErr.UnsizedType);
-    let bytes = [TermId.TY_U8, TermId.TY_U64];
+    let bytes = [TermId.ty_u8, TermId.ty_u64];
     world.register(inner, .packed_byte, bytes.as_slice());
     let packed = world.layout_of(first).unwrap();
     std.panic.assert_eq(packed.size, 9u64);
@@ -84,7 +84,7 @@ test transparent_nominals_preserve_the_raw_bit_width_and_niche {
     let inner = DeclId.new(0u32).unwrap();
     let first = pool.alloc_term(RawTermTag.nominal_nullary, inner.raw_u32());
     var world = PoolLayoutWorld<>.new(pool.ref);
-    let repr = [TermId.TY_BOOL];
+    let repr = [TermId.ty_bool];
     world.register(inner, .transparent, repr.as_slice());
     std
         .panic

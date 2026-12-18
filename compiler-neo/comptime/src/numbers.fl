@@ -26,7 +26,7 @@ impl:numbers ComptimeArena<.A = A, .allocator = alloc> where A :- Allocator, quo
         if ComptimeVal.from_f64_bits(bits) is v? do {
             return v;
         }
-        self.boxed(ArenaObjKind.BOXED_F64, TermId.TY_F64, bits)
+        self.boxed(ArenaObjKind.BOXED_F64, TermId.ty_f64, bits)
     }
 
     fn signed(*self, n: i64, ty: TermId) -> !ComptimeErr ComptimeVal {

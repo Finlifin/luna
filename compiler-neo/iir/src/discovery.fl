@@ -29,7 +29,7 @@ impl Discovered {
 struct Target {
     decl: DeclId,
     args: Vec<TypeRef> = Vec<TypeRef>.new(),
-    runtime: RuntimeEnvId = RuntimeEnvId.EMPTY,
+    runtime: RuntimeEnvId = RuntimeEnvId.empty,
 }
 
 fn target(body: *BodyIr<>, id: ExprId) -> !MonoErr ?Target {
@@ -259,7 +259,7 @@ impl:expansion MonoQueue<fc> where quote fc: *Fcu {
                     .slice(edge.type_args.start_usize(), edge.type_args.end_usize())
                     .ok_or(MonoErr.InvalidArgument)!;
             let env = if child.env_params_slice().is_empty() {
-                RuntimeEnvId.EMPTY
+                RuntimeEnvId.empty
             } else {
                 edge.subject.env
             }

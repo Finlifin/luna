@@ -162,7 +162,7 @@ impl:goals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         let context = if fc.pool.tag_of(actual.core) == RawTermTag.contextual_closure {
             self.component(actual, self.signature_term(actual.core, 0usize)!)
         } else {
-            TypeRef.pure_core(TermId.VAL_EMPTY_CLOSURE_CTX)
+            TypeRef.pure_core(TermId.val_empty_closure_ctx)
         }
         self.infer_argument(self.signature_term(formal, 0usize)!, context, metas, env)!;
         value
@@ -228,12 +228,12 @@ impl:goals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 let v = self.check_argument(a, null, source)!;
                 let input = self.value_type(v).core;
                 let promoted = when {
-                    input == TermId.TY_F32 => TermId.TY_F64,
-                    input == TermId.TY_I8 or input == TermId.TY_I16 => TermId.TY_I32,
-                    input == TermId.TY_BOOL
-                        or input == TermId.TY_U8
-                        or input == TermId.TY_U16 => TermId.TY_I32,
-                    input == TermId.TY_VOID or input == TermId.TY_UNIT => return error ElabErr.InvalidCall,
+                    input == TermId.ty_f32 => TermId.ty_f64,
+                    input == TermId.ty_i8 or input == TermId.ty_i16 => TermId.ty_i32,
+                    input == TermId.ty_bool
+                        or input == TermId.ty_u8
+                        or input == TermId.ty_u16 => TermId.ty_i32,
+                    input == TermId.ty_void or input == TermId.ty_unit => return error ElabErr.InvalidCall,
                     else => input,
                 }
 
@@ -349,7 +349,7 @@ test numeric_arguments_wait_for_independent_evidence_before_defaulting {
     let body = expr_tests.program(supplied, code.ref)! {
         _ => std.panic.panic("a generic argument was defaulted too early {}", code),
     }
-    let want = [TermId.TY_U128, TermId.TY_F32, TermId.TY_I8, TermId.TY_U8];
+    let want = [TermId.ty_u128, TermId.ty_f32, TermId.ty_i8, TermId.ty_u8];
     for i in 0usize..want.len() {
         var found = false;
         for j in 0usize..body.expr_count() {
@@ -371,8 +371,8 @@ test numeric_arguments_wait_for_independent_evidence_before_defaulting {
     var floats = 0u32;
     for i in 0usize..defaults.expr_count() {
         let item = defaults.ty_of(ExprId.new(i.as(u32)).unwrap()).unwrap();
-        ints += (item.core == TermId.TY_I32).select(1u32, 0u32);
-        floats += (item.core == TermId.TY_F64).select(1u32, 0u32);
+        ints += (item.core == TermId.ty_i32).select(1u32, 0u32);
+        floats += (item.core == TermId.ty_f64).select(1u32, 0u32);
     }
     std.panic.assert_eq(ints, 2u32);
     std.panic.assert_eq(floats, 2u32);

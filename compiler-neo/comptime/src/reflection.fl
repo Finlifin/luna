@@ -101,7 +101,7 @@ impl:reflection Vm {
                     .arena
                     .allocate(
                         ArenaObjKind.SYMBOL,
-                        TermId.TY_SYMBOL,
+                        TermId.ty_symbol,
                         pool.extra_word(subject, 1usize + 2usize * j).unwrap(),
                         0usize,
                         0usize,
@@ -153,7 +153,7 @@ impl:reflection Vm {
         if i.op == 118u8 and selector == 24u32 and mut_input.is_arena_handle() {
             let symbol = self.arena.row(mut_input)!;
             return error ComptimeErr.InvalidValue while symbol.kind != ArenaObjKind.SYMBOL
-                or i.ty != TermId.TY_STR;
+                or i.ty != TermId.ty_str;
             return self.arena.allocate(ArenaObjKind.STR, i.ty, symbol.aux, 0usize, 0usize);
         }
 
@@ -200,7 +200,7 @@ impl:reflection Vm {
                     variant: u32.MAX,
                 }
 
-                let ordinal = self.observed(req, TermId.TY_USIZE)#!;
+                let ordinal = self.observed(req, TermId.ty_usize)#!;
                 let pos = self.index_of(ordinal)!.as(usize);
                 return error ComptimeErr.IndexOutOfBounds while pos >= row.count;
 
@@ -311,12 +311,12 @@ impl:reflection Vm {
         let pool = self.pool.*;
         let view = def.structure(pool).ok_or(ComptimeErr.InvalidValue)!;
         let n = view.fields.len();
-        let object = self.arena.allocate(ArenaObjKind.OBJECT, TermId.TY_OBJECT, 0u32, n, 2usize * n)!;
+        let object = self.arena.allocate(ArenaObjKind.OBJECT, TermId.ty_object, 0u32, n, 2usize * n)!;
         let row = self.arena.row(object)!;
         for i in 0usize..n {
             let name = TermId.from_raw(pool.extra_word(view.names, 3usize + i).unwrap()).unwrap();
             self.arena.data[row.words + i].* = pool.data_of(name);
-            self.arena.data[row.words + n + i].* = TermId.TY_TYPE.raw_u32();
+            self.arena.data[row.words + n + i].* = TermId.ty_type.raw_u32();
             self.arena.replace(object, i, ComptimeVal.from_term_id(view.fields.get(i).unwrap()))!;
         }
         object
@@ -440,10 +440,10 @@ test staged_field_metadata_is_visible_inside_a_generator {
     var table = synth.StagedSynthDefs.new();
     var pool = luna_pool.SemanticPool<>.new();
     var b = execution_tests.builder();
-    let t = TypeRef.pure_core(TermId.TY_TYPE);
+    let t = TypeRef.pure_core(TermId.ty_type);
     let sym = SymId.new(5u32).unwrap();
-    let key = b.push_expr(luna_body_ir.RawOp.lit_sym, 5u64, TypeRef.pure_core(TermId.TY_SYMBOL));
-    let component = b.push_expr(luna_body_ir.RawOp.type_value, TermId.TY_U64.raw_u32().as(u64), t);
+    let key = b.push_expr(luna_body_ir.RawOp.lit_sym, 5u64, TypeRef.pure_core(TermId.ty_symbol));
+    let component = b.push_expr(luna_body_ir.RawOp.type_value, TermId.ty_u64.raw_u32().as(u64), t);
     let words = [luna_body_ir.BodyOperand.symbol(sym), .expr(component)];
     let fields =
         b
@@ -451,7 +451,7 @@ test staged_field_metadata_is_visible_inside_a_generator {
                 luna_body_ir.RawOp.object,
                 .word(1u32),
                 words.as_slice(),
-                TypeRef.pure_core(TermId.TY_OBJECT),
+                TypeRef.pure_core(TermId.ty_object),
             )
             .unwrap();
     let staged =
@@ -460,13 +460,13 @@ test staged_field_metadata_is_visible_inside_a_generator {
     let body = b.finish(check).unwrap();
     var budget = engine.VmBudget.default_budget();
     let result = staged_query(pool.ref, body.ref, table.ref, budget).unwrap();
-    std.panic.assert_eq(result, TermId.TY_U64);
+    std.panic.assert_eq(result, TermId.ty_u64);
     std.panic.assert_eq(table.len(), 1usize);
     let first = table.get(0usize).unwrap();
     let packet = table.definition(0usize).unwrap().packet.unwrap();
     std.panic.assert_eq(pool.tag_of(packet), RawTermTag.val_record);
     std.panic.assert_eq(pool.extra_word(packet, 1usize).unwrap(), sym.raw_u32());
-    std.panic.assert_eq(pool.extra_word(packet, 2usize).unwrap(), TermId.TY_U64.raw_u32());
+    std.panic.assert_eq(pool.extra_word(packet, 2usize).unwrap(), TermId.ty_u64.raw_u32());
     std.panic.assert(first.canonical_hash != luna_base.Digest128.ZERO);
     table.rollback(0usize);
     std.panic.assert(table.definition(0usize).is_none());

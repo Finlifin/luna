@@ -32,7 +32,7 @@ impl:session_ops Vm {
     }
 
     fn string_id(*self, id: SymId) -> !ComptimeErr ComptimeVal {
-        self.arena.allocate(ArenaObjKind.STR, TermId.TY_STR, id.raw_u32(), 0usize, 0usize)
+        self.arena.allocate(ArenaObjKind.STR, TermId.ty_str, id.raw_u32(), 0usize, 0usize)
     }
 
     fn function_info(
@@ -45,8 +45,8 @@ impl:session_ops Vm {
             .iir_func_symbol => self.string_id(fun.symbol.*),
             .iir_func_body_sexpr => self.string_id(fun.body_sexpr.*),
             .iir_func_return_type => self.string_id(fun.return_type.*),
-            .iir_func_op_count => self.arena.unsigned(fun.op_count.*.as(u64), TermId.TY_USIZE),
-            .iir_func_block_count => self.arena.unsigned(fun.block_count.*.as(u64), TermId.TY_USIZE),
+            .iir_func_op_count => self.arena.unsigned(fun.op_count.*.as(u64), TermId.ty_usize),
+            .iir_func_block_count => self.arena.unsigned(fun.block_count.*.as(u64), TermId.ty_usize),
             .iir_func_param_names or .iir_func_param_types => {
                 let count = fun.parameters.len();
                 let list = self.arena.allocate(ArenaObjKind.LIST, domain, u32.MAX, count, 0usize)!;
@@ -70,7 +70,7 @@ impl:session_ops Vm {
     ) -> #comptime_side_effect !ComptimeErr ComptimeVal {
         let flag = op == .iir_verify_handle or op == .iir_emit_artifact;
         return error ComptimeErr.InvalidBody while if flag {
-            ty != TermId.TY_BOOL
+            ty != TermId.ty_bool
         } else {
             self.pool.*.tag_of(ty) != RawTermTag.optional
         }
@@ -89,7 +89,7 @@ impl:session_ops Vm {
                 content: self.name_id(args[3usize].*, false)!,
             }
 
-            return ComptimeVal.FALSE while artifact.name == SymId.EMPTY or artifact.kind == SymId.EMPTY;
+            return ComptimeVal.FALSE while artifact.name == SymId.empty or artifact.kind == SymId.empty;
             let accepted = comptime_side_effect(.emit_artifact(artifact))#!;
             return ComptimeVal.FALSE while accepted != ComptimeVal.TRUE;
             session.artifacts.push(artifact);
@@ -105,8 +105,8 @@ impl:session_ops Vm {
         let expr = session.fragment(id).ok_or(ComptimeErr.InvalidQuote)!;
         let tokens =
             [
-                self.arena.unsigned(session.id(), TermId.TY_U64)!,
-                self.arena.unsigned(id.as(u64), TermId.TY_U32)!,
+                self.arena.unsigned(session.id(), TermId.ty_u64)!,
+                self.arena.unsigned(id.as(u64), TermId.ty_u32)!,
                 ComptimeVal.from_term_id(expr.result.core.*),
             ];
         self.arena.aggregate(ArenaObjKind.TUPLE, ty, u32.MAX, tokens.as_slice())
@@ -128,7 +128,7 @@ impl:session_ops Vm {
         let result = if entry.ty == domain {
             self.arena.thaw_from_term(pool, entry.value, domain)!
         } else {
-            return ComptimeVal.null_of(ty) while entry.ty != TermId.TY_INTEGER;
+            return ComptimeVal.null_of(ty) while entry.ty != TermId.ty_integer;
             let repr = self.layout_integer(domain)#!;
             return ComptimeVal.null_of(ty) while pool.integer_shape(repr).is_none();
             let integer = self.arena.thaw_from_term(pool, entry.value, entry.ty)!;
@@ -179,7 +179,7 @@ impl:session_ops Vm {
         op match {
             .pattern_input_constant_as => self.constant_input(session, ty, id, args[0usize].*)#,
             .code_binding_type => {
-                return error ComptimeErr.InvalidBody while ty != TermId.TY_TYPE;
+                return error ComptimeErr.InvalidBody while ty != TermId.ty_type;
                 ComptimeVal.from_term_id(session.binding(id).ok_or(ComptimeErr.InvalidQuote)!.core)
             },
 
@@ -207,11 +207,11 @@ impl:session_ops Vm {
             .tuple_pat_prep_bind or .tuple_pat_prep_try_bind or .tuple_pat_prep_test => {
                 let (step, binding) =
                     session.prepare(pool, id, op == .tuple_pat_prep_test, op == .tuple_pat_prep_try_bind)!;
-                let sid = self.arena.unsigned(serial, TermId.TY_U64)!;
-                let key = self.arena.unsigned(step.as(u64), TermId.TY_U32)!;
+                let sid = self.arena.unsigned(serial, TermId.ty_u64)!;
+                let key = self.arena.unsigned(step.as(u64), TermId.ty_u32)!;
 
                 if binding is b? do {
-                    let bound = self.arena.unsigned(b.as(u64), TermId.TY_U32)!;
+                    let bound = self.arena.unsigned(b.as(u64), TermId.ty_u32)!;
                     return self
                         .arena
                         .aggregate(ArenaObjKind.TUPLE, ty, u32.MAX, [sid, key, bound].as_slice());

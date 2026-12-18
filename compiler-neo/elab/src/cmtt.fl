@@ -56,9 +56,9 @@ impl:code Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         return error ElabErr.InvalidType while k == RawTermTag.contextual_code
             or k == RawTermTag.code_pattern
             or k == RawTermTag.comptime_function;
-        return error ElabErr.InvalidType while t == TermId.TY_TYPE
-            or t == TermId.TY_INTEGER
-            or t == TermId.TY_FLOAT;
+        return error ElabErr.InvalidType while t == TermId.ty_type
+            or t == TermId.ty_integer
+            or t == TermId.ty_float;
         ty(t)
     }
 
@@ -97,7 +97,7 @@ impl:code Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     -- or the set of ports supplied by a later splice.
     fn quote_snapshot(*self, name: SymId, n: HirNode) -> !ElabErr ?ExprId {
         let scope? = self.quote_scope.* else { return null; }
-        return null while self.scope_start.* != scope.end or name == SymId.EMPTY;
+        return null while self.scope_start.* != scope.end or name == SymId.empty;
         inline if OwnerPhase != exprs.ComptimeOwner {
             return null;
         }
@@ -230,7 +230,7 @@ impl:code Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         -- The code type gives the public port count. Trailing unnamed
         -- bindings describe locals to freeze when constructing this quote.
         for j in scope.captures..self.quote_captures.len() {
-            words.push(.symbol(SymId.EMPTY));
+            words.push(.symbol(SymId.empty));
             words.push(.local(self.quote_captures.get(j).unwrap()));
         }
 
@@ -297,7 +297,7 @@ impl:code Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         self.loop_floor.* = self.loops.len();
         self.holes.* = 0u8;
 
-        let exit = self.declare(SymId.EMPTY, ty(TermId.TY_VOID), false, false)!;
+        let exit = self.declare(SymId.empty, ty(TermId.ty_void), false, false)!;
         self.template_exit.* = exit;
         var steps = Vec<ExprId>.new();
 
@@ -307,11 +307,11 @@ impl:code Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             return error ElabErr.InvalidCall while arg.index >= params.len();
 
             let param = self.node(params[arg.index].*);
-            let name = param.name.unwrap_or(SymId.EMPTY);
+            let name = param.name.unwrap_or(SymId.empty);
             let local = self.declare(name, self.value_type(value), false, false)!;
             steps
                 .push(
-                    self.emit(n, RawOp.let_op, pack2(local.raw_u32(), value.raw_u32()), ty(TermId.TY_VOID)),
+                    self.emit(n, RawOp.let_op, pack2(local.raw_u32(), value.raw_u32()), ty(TermId.ty_void)),
                 );
         }
 
@@ -323,7 +323,7 @@ impl:code Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                     n,
                     RawOp.break_op,
                     pack2(exit.raw_u32(), body.raw_u32() + 1u32),
-                    ty(TermId.TY_NORETURN),
+                    ty(TermId.ty_noreturn),
                 );
         let joined = self.emit(n, RawOp.loop_op, pack2(exit.raw_u32(), jump.raw_u32()), result);
         self.returns.* = old_return;
@@ -356,7 +356,7 @@ test quoted_generator_data_is_frozen_and_runtime_ports_take_precedence {
         let expr = ExprId.new(i.as(u32)).unwrap();
         let view = luna_body_ir.BodyExprView<.body = captured.ref> { id: expr }
         let .constant(.comptime_value(v)) = view else { continue; }
-        std.panic.assert_eq(v.core, TermId.VAL_TRUE);
+        std.panic.assert_eq(v.core, TermId.val_true);
         constants += 1usize;
     }
     std.panic.assert_eq(constants, 1usize);

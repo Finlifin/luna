@@ -13,18 +13,18 @@ test unresolved_requirements_preserve_the_reason_over_a_blanket {
     var unit = Fcu<>.new(TargetSpec.host_x86_64_linux());
     let p = unit.ref.pool;
     let t = p.try_bound(0u32, 0u32, 0u32).unwrap();
-    let target = TermId.TY_U32;
+    let target = TermId.ty_u32;
     let ambiguous = id(10u32);
     let partial = id(11u32);
     let partial_impl = id(12u32);
     let rigid = p.alloc_term(RawTermTag.rigid_type, 1u32);
     let rules =
         [
-            ImplRequirement.equal(TermId.TY_MEMORY_VIEW, TermId.TY_MEMORY_VIEW),
+            ImplRequirement.equal(TermId.ty_memory_view, TermId.ty_memory_view),
             ImplRequirement.satisfies(target, ambiguous),
             ImplRequirement.satisfies(target, partial),
             ImplRequirement.equal(rigid, target),
-            ImplRequirement.satisfies(TermId.TY_MEMORY_EFFECT, partial),
+            ImplRequirement.satisfies(TermId.ty_memory_effect, partial),
         ];
     var index = ImplIndexBuilder.new();
     for i in 0usize..rules.as_slice().len() {
@@ -131,10 +131,10 @@ test trait_arguments_rank_specializations_and_survive_projection {
     std.panic.assert(unit.ref.decls.set_associated(iface, names.as_slice()));
     let p = unit.ref.pool;
     let t = p.try_bound(0u32, 0u32, 0u32).unwrap();
-    let target = TermId.TY_I32;
+    let target = TermId.ty_i32;
     let a = [t];
-    let b = [TermId.TY_U8];
-    let item = [TermId.TY_U64];
+    let b = [TermId.ty_u8];
+    let item = [TermId.ty_u64];
     var index = ImplIndexBuilder.new();
     let generic = index.terms(a.as_slice());
     let exact = index.terms(b.as_slice());
@@ -177,7 +177,7 @@ test trait_arguments_rank_specializations_and_survive_projection {
     var overlay = ImplOverlay<>.new();
     var inf = InferenceArena<>.new();
     var ptc = PtcSolver<>.new();
-    let args = [ty(TermId.TY_U8)];
+    let args = [ty(TermId.ty_u8)];
     let result =
         normalize_assoc_type(
             pt.ref,
@@ -190,7 +190,7 @@ test trait_arguments_rank_specializations_and_survive_projection {
             ptc.ref,
             .trait_args = args.as_slice(),
         );
-    std.panic.assert_eq(result, AssocOutcome.normalized(ty(TermId.TY_U64)));
+    std.panic.assert_eq(result, AssocOutcome.normalized(ty(TermId.ty_u64)));
     let rigid = p.alloc_term(RawTermTag.rigid_type, 9u32);
     let abstract_result =
         normalize_assoc_type(
@@ -205,7 +205,7 @@ test trait_arguments_rank_specializations_and_survive_projection {
             .trait_args = args.as_slice(),
         );
     let .rigid_projection(first) = abstract_result else { std.panic.panic("projection"); }
-    std.panic.assert_eq(p.extra_word(first.core, 4usize), TermId.TY_U8.raw_u32());
+    std.panic.assert_eq(p.extra_word(first.core, 4usize), TermId.ty_u8.raw_u32());
     let nested =
         normalize_assoc_type(
             pt.ref,
@@ -227,7 +227,7 @@ test trait_arguments_contribute_runtime_delivery_classes {
     let p = unit.ref.pool;
     let t = p.try_bound(0u32, 0u32, 2u32).unwrap();
     let iface = id(4u32);
-    let target = TermId.TY_I32;
+    let target = TermId.ty_i32;
     let params = [app(p, t), app(p, t)];
     var index = ImplIndexBuilder.new();
     let inputs = index.terms(params.as_slice());
@@ -254,7 +254,7 @@ test trait_arguments_contribute_runtime_delivery_classes {
     var ptc = PtcSolver<>.new();
     var builder = BodyIrBuilder<>.new(id(8u32));
     let local = LocalMeta {
-        name: SymId.EMPTY,
+        name: SymId.empty,
         ty: ty(target),
         is_mutable: false,
         is_comptime: false,
@@ -312,7 +312,7 @@ test separately_declared_comptime_track_competes_at_the_same_precision {
                     ImplEntry {
                         impl_decl: id(2u32),
                         trait_decl: runtime,
-                        subject: TermId.TY_I32,
+                        subject: TermId.ty_i32,
                         phase: .runtime,
                     },
                 ),
@@ -326,7 +326,7 @@ test separately_declared_comptime_track_competes_at_the_same_precision {
                     ImplEntry {
                         impl_decl: id(3u32),
                         trait_decl: staged,
-                        subject: TermId.TY_I32,
+                        subject: TermId.ty_i32,
                         phase: .compile_time,
                     },
                 ),
@@ -340,7 +340,7 @@ test separately_declared_comptime_track_competes_at_the_same_precision {
                     ImplEntry {
                         impl_decl: id(4u32),
                         trait_decl: runtime,
-                        subject: TermId.TY_BOOL,
+                        subject: TermId.ty_bool,
                         phase: .runtime,
                     },
                 ),
@@ -371,7 +371,7 @@ test separately_declared_comptime_track_competes_at_the_same_precision {
     let hit =
         select_trait_impl(
             pt.ref,
-            ty(TermId.TY_I32),
+            ty(TermId.ty_i32),
             runtime,
             empty.as_slice(),
             .comptime_phase,
@@ -383,7 +383,7 @@ test separately_declared_comptime_track_competes_at_the_same_precision {
     let ordinary =
         select_trait_impl(
             pt.ref,
-            ty(TermId.TY_I32),
+            ty(TermId.ty_i32),
             runtime,
             empty.as_slice(),
             .runtime_phase,
@@ -395,7 +395,7 @@ test separately_declared_comptime_track_competes_at_the_same_precision {
     let miss =
         select_trait_impl(
             pt.ref,
-            ty(TermId.TY_BOOL),
+            ty(TermId.ty_bool),
             runtime,
             empty.as_slice(),
             .comptime_phase,
@@ -410,7 +410,7 @@ test separately_declared_comptime_track_competes_at_the_same_precision {
     let absent =
         select_trait_impl(
             pt.ref,
-            ty(TermId.TY_I32),
+            ty(TermId.ty_i32),
             runtime,
             empty.as_slice(),
             .comptime_phase,
@@ -425,13 +425,13 @@ test later_obligations_share_the_budget_spent_on_earlier_proofs {
     var unit = Fcu<>.new(TargetSpec.host_x86_64_linux());
     let p = unit.ref.pool;
     let iface = id(42u32);
-    let target = TermId.TY_I32;
+    let target = TermId.ty_i32;
     let clauses =
         [
-            ImplRequirement.equal(TermId.TY_U8, TermId.TY_U8),
-            ImplRequirement.equal(TermId.TY_I32, TermId.TY_I32),
-            ImplRequirement.equal(TermId.TY_BOOL, TermId.TY_BOOL),
-            ImplRequirement.equal(TermId.TY_U32, TermId.TY_U32),
+            ImplRequirement.equal(TermId.ty_u8, TermId.ty_u8),
+            ImplRequirement.equal(TermId.ty_i32, TermId.ty_i32),
+            ImplRequirement.equal(TermId.ty_bool, TermId.ty_bool),
+            ImplRequirement.equal(TermId.ty_u32, TermId.ty_u32),
         ];
     var index = ImplIndexBuilder.new();
     let reqs = index.requirements(clauses.as_slice());

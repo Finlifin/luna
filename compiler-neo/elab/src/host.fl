@@ -608,7 +608,7 @@ test dependent_methods_require_real_evidence_for_the_current_field {
             d,
         ) => std.panic.panic("dependent method call {} {}", d.code.number, d.message.as_str()),
     }
-    std.panic.assert_eq(evaluated.unwrap(), TermId.VAL_TRUE);
+    std.panic.assert_eq(evaluated.unwrap(), TermId.val_true);
     let rejected = infra_eval.elaborate_const_val(pt.ref, input, miss)# {
         luna_base.emit_diag(_) => {},
     }

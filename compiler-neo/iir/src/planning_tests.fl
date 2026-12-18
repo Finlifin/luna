@@ -21,7 +21,7 @@ fn plan(reverse: bool, level: u8, .entry: ?DeclId = null, .size: u8 = 0u8) -> St
     var units = Vec<IirUnit<>>.new();
     let order = [1u32, 2u32, 257u32, 2u32, 300u32, 3u32];
     var pool = luna_pool.SemanticPool<>.new();
-    let ty = TypeId.from_term(pool.ref, luna_pool.TermId.TY_U32).unwrap();
+    let ty = TypeId.from_term(pool.ref, luna_pool.TermId.ty_u32).unwrap();
 
     for i in 0usize..6usize {
         let raw = order[if reverse { 5usize - i } else { i }].*;
@@ -78,7 +78,7 @@ impl std.sync.Send for PlanJob {}
 
 impl Task for PlanJob {
     fn run(self, worker: usize) -> Control {
-        std.panic.assert_eq(method_key(self.reverse, TermId.TY_U32), self.expected);
+        std.panic.assert_eq(method_key(self.reverse, TermId.ty_u32), self.expected);
         .proceed
     }
 }
@@ -86,7 +86,7 @@ impl Task for PlanJob {
 fn method_key(reverse: bool, child: TermId) -> Digest256 {
     var pool = SemanticPool<>.new();
     if reverse {
-        let _ = pool.alloc_term(RawTermTag.pointer, TermId.TY_U8.raw_u32());
+        let _ = pool.alloc_term(RawTermTag.pointer, TermId.ty_u8.raw_u32());
     }
 
     let subject = pool.alloc_term(RawTermTag.pointer, child.raw_u32());
@@ -127,8 +127,8 @@ fn method_key(reverse: bool, child: TermId) -> Digest256 {
 }
 
 test cgu_method_keys_use_structural_terms_across_workers {
-    let expected = method_key(false, TermId.TY_U32);
-    std.panic.assert(expected != method_key(false, TermId.TY_U64));
+    let expected = method_key(false, TermId.ty_u32);
+    std.panic.assert(expected != method_key(false, TermId.ty_u64));
     var threads = ThreadPool<PlanJob>.new(4usize)! {
         _ => std.panic.panic("worker startup"),
     }

@@ -501,7 +501,7 @@ fn explicit_cell(
     let take = row.view.ok_or(ElabErr.InvalidExpression)!;
     let target = state.child(row, 0usize)!;
     let role = state.kind(target);
-    let m = ty(TermId.TY_MEMORY_VIEW);
+    let m = ty(TermId.ty_memory_view);
 
     if take.kind == .take_cell {
         return error ElabErr.InvalidExpression while not (role
@@ -543,7 +543,7 @@ fn explicit_cell(
     var at = u32.MAX;
 
     if row.children.len == 2u32 {
-        at = state.check(state.child(row, 1usize)!, ty(TermId.TY_USIZE))!.raw_u32();
+        at = state.check(state.child(row, 1usize)!, ty(TermId.ty_usize))!.raw_u32();
     }
     state.emit(row, RawOp.mem_ref_cell_view, pack2(p.raw_u32(), at), m)
 }
@@ -555,7 +555,7 @@ fn predicate_view(
 ) -> !ElabErr ExprId where quote fc: *Fcu, OwnerPhase: Type {
     return error ElabErr.BudgetExhausted while depth >= 128u32;
     let n = state.node(id);
-    let expected = ty(TermId.TY_BOOL);
+    let expected = ty(TermId.ty_bool);
     if state.kind(id) == .binary and op<fc>(state.input.*, id) == "and" {
         let left = predicate_view(state, state.child(n, 0usize)!, depth + 1u32)!;
         let right = predicate_view(state, state.child(n, 1usize)!, depth + 1u32)!;
@@ -575,7 +575,7 @@ fn view(
     id: HirNodeId,
 ) -> !ElabErr ExprId where quote fc: *Fcu, OwnerPhase: Type {
     let row = state.node(id);
-    let m = ty(TermId.TY_MEMORY_VIEW);
+    let m = ty(TermId.ty_memory_view);
     return explicit_cell(state, id) while state.kind(id) == .take_view;
     if state.kind(id) == .symbol {
         let key? = row.name else { return error ElabErr.InvalidExpression; }
@@ -609,7 +609,7 @@ fn atomic_effect(
             RawOp.mem_effect_atomic,
             .word(kind),
             operands.as_slice(),
-            ty(TermId.TY_MEMORY_EFFECT),
+            ty(TermId.ty_memory_effect),
             .span = state.node(id).span,
         )! {
         _ => return error ElabErr.InvalidExpression,
@@ -623,7 +623,7 @@ fn effect_word(
 ) -> !ElabErr ExprId where quote fc: *Fcu, OwnerPhase: Type {
     return error ElabErr.BudgetExhausted while depth >= 128u32;
     let n = state.node(id);
-    let result = ty(TermId.TY_MEMORY_EFFECT);
+    let result = ty(TermId.ty_memory_effect);
 
     if state.kind(id) == .binary and op<fc>(state.input.*, id) == "and" {
         let a = effect_word(state, state.child(n, 0usize)!, depth + 1u32)!;
@@ -679,7 +679,7 @@ fn effect_word(
                 RawOp.mem_view_union,
                 .word(count.as(u32)),
                 views.as_slice(),
-                ty(TermId.TY_MEMORY_VIEW),
+                ty(TermId.ty_memory_view),
                 .span = n.span,
             )! {
             _ => return error ElabErr.InvalidExpression,
@@ -880,7 +880,7 @@ fn compared_type(
     return null while not local.is_param
         or local.is_mutable
         or not local.is_comptime
-        or local.ty != ty(TermId.TY_TYPE);
+        or local.ty != ty(TermId.ty_type);
     var binder = Binder.open(fc, state.input.*, state.source_owner())! {
         _ => return null,
     }

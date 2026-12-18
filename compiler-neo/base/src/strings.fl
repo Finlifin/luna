@@ -10,7 +10,7 @@
       完全零拷贝并受 Flurry 可达性系统保护。
 
     核心不变量：
-    - `SymId.EMPTY`（0）始终预先驻留为空串 `""`。
+    - `SymId.empty`（0）始终预先驻留为空串 `""`。
     - 相同 UTF-8 字节序列在同一 `StringPool` 中恒返回同一 `SymId`。
     - 遵循运行时依赖 allocator + `DecideAllocErr(allocator)` 范式。
 -}
@@ -240,7 +240,7 @@ where
             return existing;
         }
         let next = self.count();
-        return error BaseErr.SymbolTableOverflow while next >= u32.MAX.as(usize);
+        let id = SymId.from_index(next).ok_or(BaseErr.SymbolTableOverflow)!;
         let total = self.bytes.len() + self.generated_bytes.*;
         return error BaseErr.BufferOverflow while text.len() > u32.MAX.as(usize) - total;
         if (next + 1usize) * 10usize >= self.buckets.len() * 6usize {
@@ -249,7 +249,6 @@ where
         let saved = String<.A = A, .allocator = alloc>.try_from_str(text)!;
         self.generated.try_push(saved)!;
         self.generated_bytes.* += text.len();
-        let id = SymId.new(next.as(u32)).unwrap();
         self.add_slot(id, text);
         id
     }
@@ -273,13 +272,12 @@ where
         }
 
         let next_idx = self.entries.len();
-        return error BaseErr.SymbolTableOverflow while next_idx >= u32.MAX.as(usize);
+        let sym = SymId.from_index(next_idx).ok_or(BaseErr.SymbolTableOverflow)!;
         let raw = str_as_bytes(text);
         let start_u64 = self.bytes.len().as(u64);
         let len_u64 = raw.len().as(u64);
         return error BaseErr.BufferOverflow while start_u64 + len_u64 > u32.MAX.as(u64);
 
-        let sym? = SymId.new(next_idx.as(u32)) else { return error BaseErr.SymbolTableOverflow; }
         let prev_byte_len = self.bytes.len();
         self.bytes.try_reserve(raw.len())!;
 

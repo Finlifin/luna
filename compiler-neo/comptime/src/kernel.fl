@@ -99,7 +99,7 @@ impl Vm {
         let sink? = generated else { return result; }
         sink.* = null;
         let value = result!;
-        return value while ty != TermId.TY_TYPE or value.as_abstract_param().is_none();
+        return value while ty != TermId.ty_type or value.as_abstract_param().is_none();
         for i in 0usize..self.staged.len() {
             let item = self.staged.get(i).unwrap();
             continue while item.key != value;
@@ -212,7 +212,7 @@ impl Vm {
         i: Inst,
         tail: Slice<u32>,
     ) -> #comptime_host_observe !ComptimeErr ComptimeVal {
-        return error ComptimeErr.InvalidBody while i.ty != TermId.TY_TYPE or tail.len() % 2usize != 0usize;
+        return error ComptimeErr.InvalidBody while i.ty != TermId.ty_type or tail.len() % 2usize != 0usize;
         let head = if i.op == RawOp.apply_normal_form.code() {
             self.callable(f, i)!
         } else {
@@ -225,7 +225,7 @@ impl Vm {
             let v = self.get(f, tail[j * 2usize].*)!;
             let domain = TermId.from_raw(tail[j * 2usize + 1usize].*).ok_or(ComptimeErr.InvalidBody)!;
             let value = self.arena.freeze_to_term(pool, v, domain)!;
-            return error ComptimeErr.InvalidValue while domain == TermId.TY_TYPE
+            return error ComptimeErr.InvalidValue while domain == TermId.ty_type
                 and pool.sort(value) != .ty;
             args.push(value);
         }
@@ -398,7 +398,7 @@ impl Vm {
 
         let value = self.external(decl, values.as_slice(), .instance = instance)#!;
         let answer = self.arena.freeze_to_term(pool, value, domain)!;
-        return error ComptimeErr.InvalidValue while domain == TermId.TY_TYPE and pool.sort(answer) != .ty;
+        return error ComptimeErr.InvalidValue while domain == TermId.ty_type and pool.sort(answer) != .ty;
         answer
     }
 
@@ -624,7 +624,7 @@ impl Vm {
                 self.binary(op, a, b, i.ty)
             },
 
-            88u8 if i.ty == TermId.TY_BOOL => ComptimeVal.from_bool(not self.truth(f, x)!),
+            88u8 if i.ty == TermId.ty_bool => ComptimeVal.from_bool(not self.truth(f, x)!),
             97u8 or 98u8 => self.splice_bits(f, i, tail),
             88u8..=90u8 or 92u8..=96u8 => self.vector_op(f, i, tail),
             91u8 => {

@@ -154,8 +154,7 @@ impl Reader {
     }
 
     fn capture(*self) -> ?CaptureExpr {
-        return null while self.x.* == u32.MAX;
-        let key = CaptureIdx { index: self.x.* }
+        let key = CaptureIdx.new(self.x.*)?;
         return .load(key) while (self.op.* matches .capture_read);
         .store { capture: key, value: self.expr(self.y.*)? }
     }

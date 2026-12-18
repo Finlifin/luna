@@ -315,7 +315,7 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             }
 
             var actual: ?TermId = null;
-            let is_type = self.signature_term(sig, 2usize + i)! == TermId.TY_TYPE;
+            let is_type = self.signature_term(sig, 2usize + i)! == TermId.ty_type;
             if is_type or values.get(positions.len()).unwrap_or(false) {
                 any = true;
 
@@ -491,7 +491,7 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             caller: self.source_owner(),
             expression: self.site.*,
             callee: d,
-            domain: TermId.TY_TYPE,
+            domain: TermId.ty_type,
         }
 
         var messages = Vec<luna_base.CompilerDiag<>>.new();
@@ -506,7 +506,7 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     }
 
     fn apply_type(*self, formal: TermId, metas: Slice<InferTermId>, env: RuntimeEnvId) -> ?TypeRef {
-        return ty(formal) while metas.is_empty() and env == RuntimeEnvId.EMPTY;
+        return ty(formal) while metas.is_empty() and env == RuntimeEnvId.empty;
         let head = fc.pool.tag_of(formal);
         if head == RawTermTag.bound or head == RawTermTag.bound_large {
             let (level, index, _) = fc.pool.bound_parts(formal);
@@ -871,7 +871,7 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
 
         -- A MemoryView context requests AsCell adaptation. Its source
         -- type comes from the arguments and generic substitutions.
-        let adapt = want == ty(TermId.TY_MEMORY_VIEW) and self.in_spec_context();
+        let adapt = want == ty(TermId.ty_memory_view) and self.in_spec_context();
         if
             not adapt
                 and not metas.is_empty()
@@ -935,7 +935,7 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         }
 
         var selected = invoke;
-        if invoke.witness.is_none() and (not metas.is_empty() or clauses.env != RuntimeEnvId.EMPTY) {
+        if invoke.witness.is_none() and (not metas.is_empty() or clauses.env != RuntimeEnvId.empty) {
             let decl = target_decl.ok_or(ElabErr.InvalidCall)!;
             selected.callee = self.instance_callee(n, callee, decl, metas, clauses.env)!;
         }
@@ -1138,7 +1138,7 @@ test closed_type_calls_reduce_after_inference_and_before_argument_checks {
     let body = expr_tests.program(specialized, code.ref)! {
         e => std.panic.panic("closed result {} {}", e'tag_name, code),
     }
-    std.panic.assert_eq(body.ty_of(body.root.unwrap()).unwrap().core, TermId.TY_U32);
+    std.panic.assert_eq(body.ty_of(body.root.unwrap()).unwrap().core, TermId.ty_u32);
     let nested =
         "pure comptime fn Family(S:Type,k:Symbol) -> Type { S } pure comptime fn lookup(v:S,k:Symbol) "
         "-> ?Family(S,k) where S; pure comptime fn relay(v:u32) -> ?u32 { lookup(v,.code) }";

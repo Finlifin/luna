@@ -113,7 +113,7 @@ impl:rows Binder {
                 }
             }
 
-            let sort = (local.ty.core == TermId.TY_TYPE).select(0u32, 1u32);
+            let sort = (local.ty.core == TermId.ty_type).select(0u32, 1u32);
             return self.fc.*.pool.try_bound(self.frames.*, slot, sort)! {
                 _ => return error ElabErr.BudgetExhausted,
             }
@@ -376,7 +376,7 @@ impl:rows Binder {
             fc.pool.subst_term(raw_domain, substitutions.as_slice()).core
         }
 
-        return error ElabErr.InvalidType while is_view and domain != TermId.TY_MEMORY_VIEW;
+        return error ElabErr.InvalidType while is_view and domain != TermId.ty_memory_view;
         if invoke {
             requirements.application(self, binder.ref, row.node, substitutions.as_slice())!;
 
@@ -462,7 +462,7 @@ test explicit_value_domain_and_receiver_view_are_recorded_in_the_header {
     std.panic.assert_eq(pool.tag_of(result), RawTermTag.refinement);
     let path = TermId.from_raw(pool.extra_word(result, 2usize).unwrap()).unwrap();
     std.panic.assert_eq(pool.tag_of(path), RawTermTag.comptime_call);
-    std.panic.assert_eq(pool.extra_word(path, 1usize), TermId.TY_MEMORY_VIEW.raw_u32());
+    std.panic.assert_eq(pool.extra_word(path, 1usize), TermId.ty_memory_view.raw_u32());
     let receiver = TermId.from_raw(pool.extra_word(path, 4usize).unwrap()).unwrap();
     std.panic.assert(pool.bound_parts(receiver) matches (0u32, 0u32, 2u32));
 }
