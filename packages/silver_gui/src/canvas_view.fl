@@ -245,6 +245,7 @@ impl CanvasSurface {
     {
         let (w, h) = win.physical_size();
         var surface = Self.new(config, w, h, win.dpi_scale())!;
+        var frame = window_frame.WindowFrame {}
         var resize = false;
         var pending = false;
         while true {
@@ -265,6 +266,7 @@ impl CanvasSurface {
                     _ => surface.input(view, event.ref),
                 }
             }
+            frame.update(win, config.theme)!;
             if (resize or surface.dirty or pending) and win.frame_ready() {
                 if resize {
                     let (width, height) = win.physical_size();

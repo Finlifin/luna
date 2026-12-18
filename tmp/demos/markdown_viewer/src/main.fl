@@ -101,7 +101,7 @@ fn run_bench() -> i32 {
 }
 
 fn run_window_snapshot(out_path: str, scroll_y: f32, with_selection: bool, light: bool, scale: f32) -> i32 {
-    let cfg = window_config { title: "Silver Markdown GPU Viewer", width: 1200u32, height: 800u32 }
+    let cfg = window_config { title: "Silver Markdown", width: 1200u32, height: 800u32 }
     let theme = Theme.from_colors(MarkdownTheme.reading_colors(if light { .light } else { .dark }));
     var app = SilverApp.new_wgpu_fallback(cfg, theme)! {
         _ => return 30i32,
@@ -209,10 +209,10 @@ pub fn main() -> i32 {
         return run_snapshot(path.as_str(), light);
     }
 
-    let win = DesktopWindow.open("Silver Markdown GPU Viewer", 1200u32, 800u32)! {
+    let win = DesktopWindow.open("Silver Markdown", 1200u32, 800u32, .decoration = .client)! {
         _ => return 3i32,
     }
-    let cfg = window_config { title: "Silver Markdown GPU Viewer", width: 1200u32, height: 800u32, target_hz: 240u32 }
+    let cfg = window_config { title: "Silver Markdown", width: 1200u32, height: 800u32, target_hz: 240u32 }
     let app = SilverApp.new_wgpu_fallback(cfg, Theme.from_colors(MarkdownTheme.reading_colors(.dark)))! {
         _ => return 4i32,
     }

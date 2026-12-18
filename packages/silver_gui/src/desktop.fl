@@ -348,6 +348,7 @@ where
         let motion = queue.mount(StackInstance.spawn(WidgetId.from_index(65usize), || model_motion(view, app, state)#), root);
         var routes = Routes { root: root, children: queue.keyed_list(root), bits: Vec<u64>.new(), targets: HashMap<u32, u64>.new() }
         var capture: ?u32 = null;
+        var frame = window_frame.WindowFrame {}
         var scroll_pointer = ScrollPointer {}
         var drag_value: ?f32 = null;
         var hover: ?u32 = null;
@@ -461,6 +462,15 @@ where
                         present = true;
                     },
                     .mouse_move(x, y) => {
+                        -- Native surface leave (including a move onto the caption)
+                        -- must never be interpreted as a drag to the first page.
+                        if x.* == -1i32 and y.* == -1i32 {
+                            scroll_pointer.cancel(queue.ref, routes.ref);
+                            samples.clear();
+                            hover = null;
+                            queue.post(root, WidgetEvent.hover_tag(null));
+                            continue;
+                        }
                         let raw = Vec2.new(x.*.as(f32), y.*.as(f32));
                         let point = app.surface_point(raw);
                         scroll_pointer.point = point;
@@ -609,6 +619,9 @@ where
                 present = true;
             }
 
+            frame.update(win, app.theme())! {
+                err => return driver.finish_session(report("window decoration", err))#,
+            }
             return driver.finish_session(4i32)# while app.raster.broken();
 
             -- Input may prepare the spare arena before this submission

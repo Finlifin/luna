@@ -36,6 +36,10 @@ pub use virtual_grid.{GridCell, VirtualGrid}
 mod raster_port;
 mod controls;
 pub mod desktop;
+mod window_frame;
+
+pub use silver_window.native.WindowDecoration;
+
 pub mod viewport;
 pub mod scroll;
 

@@ -34,7 +34,7 @@ fn snapshot(path: str, dest: str) -> i32 {
 }
 
 fn desktop(path: str) -> i32 {
-    var win = DesktopWindow.open("Silver SVG", 1100u32, 740u32)! {
+    var win = DesktopWindow.open("Silver SVG", 1100u32, 740u32, .decoration = .client)! {
         _ => {
             let _ = std.fmt.println("Silver SVG needs a Wayland display and libsilver_window.so");
             return 1i32;
