@@ -21,15 +21,15 @@ fn op(file: UnitInput, node: HirNodeId) -> str where quote fc: *Fcu {
     fc.strings.get(token).unwrap_or("")
 }
 
-fn is_proposition(file: UnitInput, id: HirNodeId, .depth: u32 = 0u32) -> bool where quote fc: *Fcu {
+fn is_proposition(file: UnitInput, id: HirNodeId, owner: DeclId, .depth: u32 = 0u32) -> bool where quote fc: *Fcu {
     return false while depth >= 128u32;
     let hir = file.hir;
     let .expr(e) = hir.element(id).unwrap() else { return false; }
     return false while hir.expr_tag(e) != .binary;
     let text = op<fc>(file, id);
     if text == "or" or text == "and" {
-        return is_proposition<fc>(file, hir.child(id, 0usize).unwrap(), .depth = depth + 1u32)
-            and is_proposition<fc>(file, hir.child(id, 1usize).unwrap(), .depth = depth + 1u32);
+        return is_proposition<fc>(file, hir.child(id, 0usize).unwrap(), owner, .depth = depth + 1u32)
+            and is_proposition<fc>(file, hir.child(id, 1usize).unwrap(), owner, .depth = depth + 1u32);
     }
     return true while text == ":-";
     return false while text != "==" and text != "!=";
@@ -41,6 +41,17 @@ fn is_proposition(file: UnitInput, id: HirNodeId, .depth: u32 = 0u32) -> bool wh
     while true {
         let .expr(sub) = hir.element(left).unwrap() else { return false; }
         let kind = hir.expr_tag(sub).unwrap();
+        if kind == .path {
+            let name? = hir.node(left).unwrap().name else { return false; }
+            var scope = Binder.open(fc, file, owner)! {
+                _ => return false,
+            }
+            let term = scope.ref.binding(name)! {
+                _ => return false,
+            }
+            let value? = term else { return false; }
+            return fc.pool.sort(value) == .ty;
+        }
         if kind != .projection {
             return kind matches .resolved_clause_param or .ty_ptr or .ty_opt or .ty_fn or .ty_lift or .ty_self or .ty_dyn or .ty_nf_fn;
         }
@@ -143,7 +154,7 @@ fn bind_fact(b: *Binder, unit: *UnitElab<>, file: UnitInput, id: HirNodeId, phas
 
     -- A disjunction does not entitle the body to either individual fact.
     return while text == "or";
-    return while not is_proposition<fc>(file, id);
+    return while not is_proposition<fc>(file, id, b.decl.*);
     let x = b.resolve(b.child(id, 0usize)!)!;
     let target = b.child(id, 1usize)!;
     op<fc>(file, id) match {
@@ -404,7 +415,7 @@ fn lower(state: *Expressions<fc, OwnerPhase>, owner: HirOwnerRecord) -> !ElabErr
                 let parts = conjuncts<fc>(file, item)!;
                 for k in 0usize..parts.len() {
                     let leaf = parts[k].*;
-                    continue while is_proposition<fc>(file, leaf);
+                    continue while is_proposition<fc>(file, leaf, state.unit.*.owner.*);
                     pre.push(predicate_view(state, leaf, 0u32)!);
                 }
             } else {
@@ -473,4 +484,17 @@ test associated_equalities_are_not_runtime_field_predicates {
     std.panic.assert_eq(algebra.contracts.requires_exprs.len, 0u32);
     let runtime = expr_tests.program("struct Point { x:u32, } fn bounded(p:Point) where requires p.x == 4u32 {}", code.ref).unwrap();
     std.panic.assert_eq(runtime.contracts.requires_exprs.len, 1u32);
+}
+
+test bare_trait_item_evidence_discharges_an_applied_projection {
+    var fc = luna_fcu.Fcu<>.new(luna_base.TargetSpec.host_x86_64_linux());
+    let file =
+        expr_tests
+            .frontend(
+                "trait Stream { assoc Element:Type; fn copy(self) -> Copied<Self, Inner> where Inner, requires Element == *Inner; } struct Copied where I :- Stream, Inner, requires I.Element == *Inner { iter:I, }",
+                fc.ref.strings,
+            );
+    let input = UnitInput.new(file.ref, ingest.ingest_file(fc.ref, file.ref)).unwrap();
+    var pt = luna_fcu.PerThread<fc.ref>.new(0u8);
+    infra_tests.register(input, pt.ref);
 }

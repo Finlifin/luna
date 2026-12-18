@@ -108,7 +108,7 @@ impl Requirements<fc> where quote fc: *Fcu {
         }
         return while op != ":-" and op != "==" and op != "!=";
         let left = b.child(id, 0usize)!;
-        if not infra_contracts.is_proposition<fc>(file, id) {
+        if not infra_contracts.is_proposition<fc>(file, id, b.decl.*) {
             let .expr(lhs) = file.hir.element(left).unwrap() else { return; }
             let k = file.hir.expr_tag(lhs).unwrap();
             return while not (k matches .resolved_param or .path or .nf_call or .resolved_def);
@@ -191,7 +191,8 @@ impl Requirements<fc> where quote fc: *Fcu {
                     continue while not (clause.element matches .clause(.requires_clause));
                     for j in 0usize..clause.children.len_usize() {
                         let item = hir.child(edge, j).unwrap();
-                        continue while infra_contracts.op<fc>(file, item) != "or" or not infra_contracts.is_proposition<fc>(file, item);
+                        continue while infra_contracts.op<fc>(file, item) != "or"
+                            or not infra_contracts.is_proposition<fc>(file, item, self.u.*.owner.*);
                         return while self.cases(file, item, goal)!;
                     }
                 }
