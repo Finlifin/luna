@@ -137,6 +137,33 @@ pub fn append_view_root(pool: *SemanticPool<>, path: TermId, words: *Vec<u32>) -
     fact.encode(words);
 }
 
+-- Freeze only the additional input paths justified by the declaration
+-- guard. No solver or local equivalence class survives this barrier.
+pub fn append_parametric_roots(
+    fc: *Fcu<>,
+    id: DeclId,
+    solver: *luna_resolution.PtcSolver<>,
+    words: *Vec<u32>,
+) -> !VerifyErr void {
+    return while not contracts.boundary(fc, id);
+    let sig = Signature.declared(fc, id)!;
+    return while sig.declares_reach;
+    let callable? = sig.function else { return; }
+    if (conformance.requirement(fc, id)!) is method? do {
+        let requirement = Signature.declared(fc, method)!;
+        return while requirement.declares_reach;
+    }
+    let result = term(fc.pool, callable, 0usize)!;
+    let basic = element_origins.transport(fc, result, callable)!;
+    let all = element_origins.transport(fc, result, callable, .proof = solver)!;
+    for i in 0usize..all.len() {
+        let root = all.get(i).unwrap();
+        continue while basic.as_slice().contains(root.ref);
+        let fact = places.Fact { action: .element_source, place: root }
+        fact.encode(words);
+    }
+}
+
 fn make_row(pool: *SemanticPool<>, tag: RawTermTag, items: *Vec<u32>) -> TermId {
     items.set(0usize, items.len().as(u32) - 1u32);
     pool.intern(tag, 0u32, items.as_slice())
@@ -185,7 +212,27 @@ impl Signature {
             sig.returns = closure_origins(fc, result, callable)!;
             let closure = not sig.returns.is_empty();
             let qualified = term(fc.pool, callable, 0usize)!;
-            let transported = element_origins.transport(fc, qualified, callable)!;
+            var transported = element_origins.transport(fc, qualified, callable)!;
+
+            -- Use the same applied signature as the structural walk.
+            -- Only automatic element sources contribute here. Neither
+            -- spec projections nor implementation effects are bounds.
+            let declared = fc.contract_words(member)! {
+                _ => return error VerifyErr.CfgMalformed,
+            }
+            if declared is words? do {
+                let width = places.Fact.WIDTH;
+                return error VerifyErr.CfgMalformed while words.len() % width != 0usize;
+                for i in 0usize..words.len() / width {
+                    let fact =
+                        places.Fact.decode(words.as_slice(), i * width).ok_or(VerifyErr.CfgMalformed)!;
+                    continue while fact.action != .element_source;
+                    let count = fc.pool.extra_word(callable, 1usize).ok_or(VerifyErr.CfgMalformed)!;
+                    return error VerifyErr.CfgMalformed while fact.place.root != .param
+                        or fact.place.ordinal >= count;
+                    transported.push(fact.place);
+                }
+            }
             sig.transports_elements = not transported.is_empty() and not closure;
             sig.returns.extend_from_slice(transported.as_slice());
         }

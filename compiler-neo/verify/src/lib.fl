@@ -17,7 +17,7 @@ use tests;
 pub use contracts.{boundary, checked_public_contract, public_contract}
 pub use drop_effects.drop_method;
 pub use scalar_flow.{ScalarFlow, verify_scalar_flow}
-pub use signatures.append_view_root;
+pub use signatures.{append_parametric_roots, append_view_root}
 use graphs;
 use oracle;
 pub use affine_cleanup.{CleanupPlan, ConcreteCleanup, ConcreteDrop, concrete_cleanup, verify_affine_cleanup}

@@ -6,6 +6,7 @@
 use luna_body_ir.ExprId;
 use luna_fcu.Fcu;
 use luna_pool.{RawTermTag, SemanticPool, TermId, TypeRef}
+use luna_resolution.PtcSolver;
 use passes.VerifyErr;
 use places.Place;
 use signatures.term;
@@ -68,7 +69,7 @@ fn fields(fc: *Fcu<>, t: TermId) -> !VerifyErr Vec<TermId> {
     items
 }
 
-fn parameters(fc: *Fcu<>, result: TermId) -> !VerifyErr Vec<TermId> {
+fn parameters(fc: *Fcu<>, result: TermId, .proof: ?*PtcSolver<> = null) -> !VerifyErr Vec<TermId> {
     var out = Vec<TermId>.new();
     var pending = Vec<TermId>.new();
     var seen = Vec<TermId>.new();
@@ -79,6 +80,11 @@ fn parameters(fc: *Fcu<>, result: TermId) -> !VerifyErr Vec<TermId> {
         seen.push(item);
         if open_parameter(fc.pool, item) {
             out.push(item);
+            if proof is solver? do {
+                if solver.proven_constructor(fc.pool, item) is concrete? do {
+                    pending.push(concrete);
+                }
+            }
             continue;
         }
         let owned = fields(fc, item)!;
@@ -109,9 +115,14 @@ fn carries_element(pool: *SemanticPool<>, input: TermId, keys: Slice<TermId>) ->
     false
 }
 
-fn transport(fc: *Fcu<>, result: TermId, function: TermId) -> !VerifyErr Vec<Place> {
+fn transport(
+    fc: *Fcu<>,
+    result: TermId,
+    function: TermId,
+    .proof: ?*PtcSolver<> = null,
+) -> !VerifyErr Vec<Place> {
     var roots = Vec<Place>.new();
-    let keys = parameters(fc, result)!;
+    let keys = parameters(fc, result, .proof = proof)!;
     return roots while keys.is_empty();
     let pool = fc.pool;
     let count = pool.extra_word(function, 1usize).ok_or(VerifyErr.CfgMalformed)!;
@@ -140,6 +151,23 @@ fn transport(fc: *Fcu<>, result: TermId, function: TermId) -> !VerifyErr Vec<Pla
                 }
                 continue while exact;
             }
+
+            -- A declaration equality can expose fields hidden by the
+            -- parameter's spelling. Dereferencing a proven pointer
+            -- transports the pointee's contents, never its address.
+            if proof is solver? do {
+                if open_parameter(pool, t) {
+                    if solver.proven_constructor(pool, t) is concrete? do {
+                        if pool.tag_of(concrete) == RawTermTag.pointer {
+                            let child =
+                                TermId.from_raw(pool.data_of(concrete)).ok_or(VerifyErr.CfgMalformed)!;
+                            paths.push(Input { ty: child, path: current.path.pointee(site)! });
+                        } else if concrete != t and not open_parameter(pool, concrete) {
+                            paths.push(Input { ty: concrete, path: current.path });
+                        }
+                    }
+                }
+            }
             let tag = pool.tag_of(t);
             let field = tag matches .nominal or .normal_form_type or .record;
             let children = fields(fc, t)!;
@@ -149,7 +177,7 @@ fn transport(fc: *Fcu<>, result: TermId, function: TermId) -> !VerifyErr Vec<Pla
                 -- Reject paths wider than Place only when the omitted
                 -- branch would contribute a real source to the result.
                 if field and (current.path.depth >= Place.MAX_DEPTH or j > 255usize) {
-                    let nested = parameters(fc, child)!;
+                    let nested = parameters(fc, child, .proof = proof)!;
                     for k in 0usize..nested.len() {
                         let key = nested.get(k).unwrap();
                         return error VerifyErr

@@ -224,6 +224,10 @@ enum Action {
     system_event,
     separated,
     returned,
+
+    -- A declaration-only template for opaque element provenance.
+    -- Signature resolution turns it into a concrete return fact.
+    element_source,
     empty,
 }
 
@@ -240,6 +244,7 @@ impl Action {
             .system_event => 5u32,
             .separated => 7u32,
             .returned => 8u32,
+            .element_source => 10u32,
             .empty => 6u32,
         }
     }
@@ -254,6 +259,7 @@ impl Action {
             5u32 => .system_event,
             7u32 => .separated,
             8u32 => .returned,
+            10u32 => .element_source,
             6u32 => .empty,
             _ => null,
         }

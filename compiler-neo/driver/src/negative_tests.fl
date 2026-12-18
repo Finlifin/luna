@@ -1080,3 +1080,23 @@ test text_return_distinguishes_a_local_slot_from_its_stored_descriptor {
         "pub fn data(s:*str) -> &s.* *u8; pub fn text(p:*u8) -> &p str; pub fn relay(x:str) -> &x str { let y=x; text(data(y.ref)) }",
     );
 }
+
+test declaration_equalities_expose_element_sources_without_overriding_explicit_reach {
+    repair(
+        7304u16,
+        "pub fn unwrap(x:T,y:?U) -> &y ?U where T, U, requires T == ?U { x }",
+        "pub fn unwrap(x:T,y:?U) -> ?U where T, U, requires T == ?U { x }",
+    );
+    let declaration = "pub fn extract(x:T) -> ?U where T, U, requires T == ?U; ";
+    repair(
+        7304u16,
+        std
+            .fmt
+            .format("{}{}", declaration, "pub fn caller(p:?*u32) -> ?*u32 { extract<?*u32,*u32>(p) }")
+            .as_str(),
+        std
+            .fmt
+            .format("{}{}", declaration, "pub fn caller(p:?*u32) -> &p ?*u32 { extract<?*u32,*u32>(p) }")
+            .as_str(),
+    );
+}

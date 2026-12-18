@@ -57,6 +57,11 @@ fn register(pt: *PerThread<fc>, input: UnitInput, id: DeclId) -> !DriverErr void
             _ => return error DriverErr.CompilationFailed,
         }
 
+        if not owner.modifiers.is_spec {
+            luna_verify.append_parametric_roots(fc, id, unit.ref.ptc, words.ref)! {
+                _ => return error DriverErr.CompilationFailed,
+            }
+        }
         declared = true;
         break;
     }

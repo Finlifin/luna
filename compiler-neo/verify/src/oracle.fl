@@ -101,6 +101,10 @@ impl Draft {
 
             -- A MemoryView template describes the storage a spec denotes.
             -- It is not a runtime borrow of the spec result itself.
+            if fact.action == .element_source {
+                return error VerifyErr.CfgMalformed while not spec_projection;
+                continue;
+            }
             continue while spec_projection and fact.action == .returned;
             self.facts.push(fact);
         }

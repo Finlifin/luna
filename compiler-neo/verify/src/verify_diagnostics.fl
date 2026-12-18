@@ -241,7 +241,7 @@ impl Context {
             .system_event => String<>.from_str("system()"),
             .connect => std.fmt.format("connect({}, {})", name.as_str(), self.path(f.target).as_str()),
             .separated => std.fmt.format("separated({}, {})", name.as_str(), self.path(f.target).as_str()),
-            .returned => std.fmt.format("&{}", name.as_str()),
+            .returned or .element_source => std.fmt.format("&{}", name.as_str()),
             .empty => String<>.from_str("empty_effect()"),
         }
     }
