@@ -190,7 +190,7 @@ fn process(
             let pkg = project.roots.get(i).unwrap();
             let name = fc.ref.strings.get(project.packages[pkg.index()].name.*).unwrap();
             std.fmt.format_into(payload.ref, "Testing {}\n", name);
-            let outcome = native_build.execute<fc.ref>(host, pkg, null, cmd, req, opts, bindings.ref, payload.ref)! {
+            let outcome = native_build.execute<fc.ref>(host, pkg, null, cmd, req, opts, bindings.ref, payload.ref, .sources = sources.ref)! {
                 .CompilationFailed or .LinkFailed => 1i32,
                 err => return error err,
             }
@@ -200,7 +200,8 @@ fn process(
         }
     } else if code == 0i32 and native and (entry.is_empty() or selected.is_some()) {
         let host = backend.ok_or(DriverErr.InvalidRequest)!;
-        let native_status = native_build.execute<fc.ref>(host, project.primary, selected, cmd, req, opts, bindings.ref, payload.ref);
+        let native_status =
+            native_build.execute<fc.ref>(host, project.primary, selected, cmd, req, opts, bindings.ref, payload.ref, .sources = sources.ref);
         code = native_status! {
             .CompilationFailed or .LinkFailed => 1i32,
             err => return error err,

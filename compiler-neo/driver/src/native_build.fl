@@ -14,6 +14,7 @@ use std.prelude.*;
 
 struct Native {
     host: *LlvmBackend,
+    sources: ?*source_map.SourceMap<> = null,
     pkg: PackageId,
     req: SemanticRequest,
     options: SessionOptions,
@@ -104,6 +105,7 @@ fn execute(
     opts: SessionOptions,
     bindings: *Bindings,
     log: *String<>,
+    .sources: ?*source_map.SourceMap<> = null,
 ) -> !DriverErr i32 where quote fc: *Fcu {
     let abi = host.backend_abi_id();
     if abi == Digest128.ZERO {
@@ -111,7 +113,7 @@ fn execute(
         return error DriverErr.CompilationFailed;
     }
     let cache = codegen_cache.directory(req.cache_dir, opts.no_cache or (cmd matches .dump_cmd(_)))!;
-    let build = Native { host: host, pkg: pkg, req: req, options: opts, bindings: bindings, cache: cache.as_str(), abi: abi }
+    let build = Native { sources: sources, host: host, pkg: pkg, req: req, options: opts, bindings: bindings, cache: cache.as_str(), abi: abi }
     return test_runner.run<fc>(build.ref, log) while cmd == .test_cmd;
     let main = find_main(fc, pkg)!;
     if req.emit_only or (cmd matches .dump_cmd(_) or .build_cmd(.thinlto_bitcode) or .build_cmd(.llvm_ir_text) or .build_cmd(.target_asm)) {
