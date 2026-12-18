@@ -93,14 +93,22 @@ struct Ranking {
 }
 
 impl Ranking {
-    fn ready(*self, unit: *Fcu<>, choice: Candidate, depth: u32, args: Vec<TypeRef>, phase: StagePhase) -> !TrialErr void {
+    fn ready(
+        *self,
+        unit: *Fcu<>,
+        world: *ImplOverlay<.A = A, .allocator = alloc>,
+        choice: Candidate,
+        depth: u32,
+        args: Vec<TypeRef>,
+        phase: StagePhase,
+    ) -> !TrialErr void where A :- Allocator, quote alloc: lift *A {
         let current = self.best.*;
         if current is old? do {
             return while depth < self.depth.*;
             if depth == self.depth.* {
                 let pair =
                     not self.paired.*
-                        and (complementary(unit, old, choice)! {
+                        and (complementary(unit, world, old, choice)! {
                             err => return error TrialErr.InvalidImage(err),
                         });
                 if pair {
@@ -214,7 +222,7 @@ where
             .InvalidImage(e) => return error TrialErr.InvalidImage(e),
             .Allocation => return error TrialErr.Allocation,
         }
-        rank.ready(self.unit.*, cand, shape.depth(), args, query.phase)
+        rank.ready(self.unit.*, self.world.*, cand, shape.depth(), args, query.phase)
     }
 
     fn choose(*self, query: Query, depth: u32) -> Choice {

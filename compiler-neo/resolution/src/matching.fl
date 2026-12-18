@@ -150,7 +150,16 @@ where
             let meta? = slots.get(i).unwrap_or(null) else { return error TrialErr.Pending(.candidate_set(e.impl_decl.raw_u32()), 0u64); }
             inputs.push(self.bound_value(meta)!);
         }
-        self.conjunction(e.lane, e.constraints.start_usize(), e.constraints.end_usize(), inputs.as_slice(), q.phase, depth)!;
+
+        -- A foreign-phase candidate still competes for specificity.
+        -- Its premises belong to the declaration's own phase. The caller
+        -- phase is checked against the winner after coherence ranking.
+        let evidence: luna_base.StagePhase = e.phase match {
+            .runtime => .runtime_phase,
+            .compile_time => .comptime_phase,
+            .two_phase => q.phase,
+        }
+        self.conjunction(e.lane, e.constraints.start_usize(), e.constraints.end_usize(), inputs.as_slice(), evidence, depth)!;
         inputs
     }
 }

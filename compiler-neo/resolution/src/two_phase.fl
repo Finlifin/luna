@@ -3,9 +3,11 @@
     require the same normalized subject, interface instance and conditions.
     Shared associated declarations must agree before pairing.
 -}
-use luna_base.StagePhase;
-use luna_fcu.{Fcu, FlimgErr, ImplEntry, ImplPhase}
-use overlay.Candidate;
+use luna_base.{DeclId, StagePhase}
+use luna_fcu.{Fcu, FlimgErr, ImplEntry, ImplPhase, ImplRequirement}
+use luna_pool.RawTermTag;
+use overlay.{Candidate, ImplOverlay}
+use std.mem.Allocator;
 use std.prelude.*;
 
 fn phase_of(stage: StagePhase) -> ImplPhase {
@@ -17,7 +19,44 @@ fn phase_of(stage: StagePhase) -> ImplPhase {
 
 fn available(phase: ImplPhase, stage: StagePhase) -> bool = phase == ImplPhase.two_phase or phase == phase_of(stage);
 
-fn complementary(unit: *Fcu<>, x: Candidate, y: Candidate) -> !FlimgErr bool {
+-- The corresponding constraints of two interfaces can refer to distinct
+-- declaration identities. Only explicit pairs in this overlay are aliases
+-- for coherence. Their subjects and applied arguments must still agree.
+fn paired_requirement(
+    unit: *Fcu<>,
+    world: *ImplOverlay<.A = A, .allocator = alloc>,
+    runtime: ImplRequirement,
+    staged: ImplRequirement,
+) -> !FlimgErr bool where A :- Allocator, quote alloc: lift *A {
+    return true while runtime == staged;
+    runtime match {
+        .satisfies(subject, iface) => {
+            let .satisfies(other, parallel) = staged else { return false; }
+            subject == other and world.lookup(.comptime_trait(iface)) == parallel
+        },
+        .applied(subject, left) => {
+            let .applied(other, right) = staged else { return false; }
+            return false while subject != other;
+            let pool = unit.pool;
+            return error FlimgErr.InvalidRecord while pool.tag_of(left) != RawTermTag.NOMINAL or pool.tag_of(right) != RawTermTag.NOMINAL;
+            let a = DeclId.new(pool.extra_word(left, 0usize).ok_or(FlimgErr.InvalidRecord)!).ok_or(FlimgErr.InvalidRecord)!;
+            let b = DeclId.new(pool.extra_word(right, 0usize).ok_or(FlimgErr.InvalidRecord)!).ok_or(FlimgErr.InvalidRecord)!;
+            return false while world.lookup(.comptime_trait(a)) != b or pool.extra_slice(left).len != pool.extra_slice(right).len;
+            for i in 1usize..pool.extra_slice(left).len_usize() {
+                return false while pool.extra_word(left, i) != pool.extra_word(right, i);
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
+fn complementary(
+    unit: *Fcu<>,
+    world: *ImplOverlay<.A = A, .allocator = alloc>,
+    x: Candidate,
+    y: Candidate,
+) -> !FlimgErr bool where A :- Allocator, quote alloc: lift *A {
     let a = x.entry;
     let b = y.entry;
     return false while a.phase == b.phase or a.phase == .two_phase or b.phase == .two_phase;
@@ -34,7 +73,8 @@ fn complementary(unit: *Fcu<>, x: Candidate, y: Candidate) -> !FlimgErr bool {
     for i in 0usize..a.constraints.len_usize() {
         let l = unit.impl_requirement(a.lane, a.constraints.start_usize() + i)!;
         let r = unit.impl_requirement(b.lane, b.constraints.start_usize() + i)!;
-        return false while l != r;
+        let aligned = if a.phase == .runtime { paired_requirement(unit, world, l, r)! } else { paired_requirement(unit, world, r, l)! }
+        return false while not aligned;
     }
     for i in 0usize..a.assoc_types.len_usize().min(b.assoc_types.len_usize()) {
         let l = unit.impl_term(a.lane, a.assoc_types.start_usize() + i)!;
@@ -43,4 +83,27 @@ fn complementary(unit: *Fcu<>, x: Candidate, y: Candidate) -> !FlimgErr bool {
         return false while l != r;
     }
     true
+}
+
+test applied_phase_constraints_keep_their_argument_identity {
+    use luna_pool.TermId;
+    var fc = Fcu<>.new(luna_base.TargetSpec.host_x86_64_linux());
+    let runtime = DeclId.new(1u32).unwrap();
+    let staged = DeclId.new(2u32).unwrap();
+    let pool = fc.ref.pool;
+    let subject = pool.try_bound(0u32, 0u32, 0u32).unwrap();
+    let a = pool.application(RawTermTag.NOMINAL, runtime, [TermId.TY_U32].as_slice());
+    let b = pool.application(RawTermTag.NOMINAL, staged, [TermId.TY_U32].as_slice());
+    let c = pool.application(RawTermTag.NOMINAL, staged, [TermId.TY_BOOL].as_slice());
+    let left = ImplRequirement.applied(subject, a);
+    let right = ImplRequirement.applied(subject, b);
+    var overlay = ImplOverlay<>.new();
+    std.panic.assert(not paired_requirement(fc.ref, overlay.ref, left, right).unwrap());
+    let mark = overlay.checkpoint();
+    overlay.register(.comptime_trait(runtime), staged);
+    std.panic.assert(paired_requirement(fc.ref, overlay.ref, left, right).unwrap());
+    std.panic.assert(not paired_requirement(fc.ref, overlay.ref, left, .applied(subject, c)).unwrap());
+    std.panic.assert(not paired_requirement(fc.ref, overlay.ref, left, .applied(TermId.TY_BOOL, b)).unwrap());
+    overlay.rollback(mark);
+    std.panic.assert(not paired_requirement(fc.ref, overlay.ref, left, right).unwrap());
 }
