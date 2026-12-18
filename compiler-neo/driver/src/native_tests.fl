@@ -403,3 +403,7 @@ test impl_quote_captures_preserve_aliases_and_global_identities {
 test nominal_fields_keep_the_source_of_each_runtime_argument {
     native("field_identity.fl", 42i32, .fixtures = "compiler-neo/driver/fixtures/wave7");
 }
+
+test runtime_arguments_use_instantiated_type_domains {
+    native("quote_domain.fl", 42i32, .fixtures = "compiler-neo/driver/fixtures/wave7");
+}

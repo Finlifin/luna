@@ -127,8 +127,9 @@ impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         param: HirNodeId,
         source: HirNodeId,
         defaulted: bool,
-        hole: u16,
+        previous: Slice<RuntimeAtom>,
     ) -> !ElabErr RuntimeAtom {
+        let hole = previous.len().as(u16);
         let input = clauses.input.*;
         let id = input.hir.child(param, 0usize).ok_or(ElabErr.InvalidType)!;
         let formal = sigs.resolve_type(fc, input, decl, id)!;
@@ -193,9 +194,9 @@ impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                         _ => read,
                     }
                     let actual = self.value_type(value);
-                    return error ElabErr.TypeMismatch while not any_carrier
-                        and actual.core != formal
-                        and actual.core != inner;
+                    if not any_carrier {
+                        self.check_carrier(inner, actual, clauses, previous)!;
+                    }
 
                     let _ = self
                         .unit
@@ -226,9 +227,9 @@ impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                 or self.kind(source) != .resolved_clause_param;
             let value = self.check(source, null)!;
             let actual = self.value_type(value);
-            return error ElabErr.TypeMismatch while not any_carrier
-                and actual.core != formal
-                and actual.core != inner;
+            if not any_carrier {
+                self.check_carrier(inner, actual, clauses, previous)!;
+            }
             clauses.values.push(value);
             return RuntimeAtom.inherited(level, index);
         }
@@ -236,11 +237,40 @@ impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         return error ElabErr.InvalidType while fc.pool.tag_of(core) != RawTermTag.runtime_global;
         let global = GlobalRuntimeId.new(fc.pool.data_of(core)).ok_or(ElabErr.InvalidType)!;
         let storage = DeclId.new(global.raw_u32()).ok_or(ElabErr.InvalidType)!;
-        let carrier = self.signature(storage)!;
-        return error ElabErr.TypeMismatch while not any_carrier
-            and inner != carrier
-            and inner != fc.pool.alloc_term(RawTermTag.pointer, carrier.raw_u32());
+        if not any_carrier {
+            let base = self.signature(storage)!;
+            let scope = if defaulted { input } else { self.input.* }
+            let hir = scope.hir;
+            let .expr(e) = hir.element(source).unwrap() else { return error ElabErr.InvalidType; }
+            let actual = if hir.expr_tag(e) == .refer {
+                fc.pool.alloc_term(RawTermTag.pointer, base.raw_u32())
+            } else {
+                -- A named constant can carry the address of a static.
+                -- Its declared domain survives folding to storage identity.
+                let name = hir.node(source).unwrap().name.unwrap_or(SymId.empty);
+                let declaration = sigs.reference(fc, scope, source, name).unwrap_or(storage);
+                self.signature(declaration)!
+            }
+            self.check_carrier(inner, ty(actual), clauses, previous)!;
+        }
         RuntimeAtom.global(global)
+    }
+
+    -- A quote domain can mention preceding type arguments and runtime
+    -- identities. Match under the call substitution before recording the
+    -- delivery. Comparing uninstantiated binder indices captures the caller.
+    fn check_carrier(
+        *self,
+        inner: TermId,
+        actual: TypeRef,
+        clauses: *Clauses,
+        previous: Slice<RuntimeAtom>,
+    ) -> !ElabErr void {
+        var carrier = actual;
+        if fc.pool.tag_of(carrier.core) == RawTermTag.lift_op {
+            carrier.core = TermId.from_raw(fc.pool.data_of(carrier.core)).ok_or(ElabErr.InvalidType)!;
+        }
+        self.infer_argument(inner, carrier, clauses.metas.as_slice(), fc.pool.intern_env(previous))
     }
 
     fn quote_local(*self, local: LocalIdx, parameter: bool) -> !ElabErr RuntimeAtom {
@@ -527,7 +557,7 @@ impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                         );
                     continue;
                 }
-                let a = self.runtime_identity(d, clauses, id, src, defaulted, atoms.len().as(u16))!;
+                let a = self.runtime_identity(d, clauses, id, src, defaulted, atoms.as_slice())!;
                 atoms.push(a);
                 continue;
             }

@@ -1,0 +1,14 @@
+struct Pair where L, quote a: lift *L, R, quote b: lift *R {
+    first: L,
+    second: R,
+}
+
+fn pair(x: L, y: R) -> &(x, y) Pair<L, a, R, b> where L, R, quote a: lift *L, quote b: lift *R {
+    Pair<L, a, R, b> { first: x, second: y }
+}
+
+pub fn main() -> u32 {
+    var x = 5u8;
+    var y = 42u32;
+    pair<u8, u32, x.ref, y.ref>(x, y).second
+}
