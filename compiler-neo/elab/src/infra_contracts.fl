@@ -21,11 +21,16 @@ fn op(file: UnitInput, node: HirNodeId) -> str where quote fc: *Fcu {
     fc.strings.get(token).unwrap_or("")
 }
 
-fn is_proposition(file: UnitInput, id: HirNodeId) -> bool where quote fc: *Fcu {
+fn is_proposition(file: UnitInput, id: HirNodeId, .depth: u32 = 0u32) -> bool where quote fc: *Fcu {
+    return false while depth >= 128u32;
     let hir = file.hir;
     let .expr(e) = hir.element(id).unwrap() else { return false; }
     return false while hir.expr_tag(e) != .binary;
     let text = op<fc>(file, id);
+    if text == "or" or text == "and" {
+        return is_proposition<fc>(file, hir.child(id, 0usize).unwrap(), .depth = depth + 1u32)
+            and is_proposition<fc>(file, hir.child(id, 1usize).unwrap(), .depth = depth + 1u32);
+    }
     return true while text == ":-";
     return false while text != "==" and text != "!=";
     let left? = hir.child(id, 0usize) else { return false; }
@@ -35,6 +40,16 @@ fn is_proposition(file: UnitInput, id: HirNodeId) -> bool where quote fc: *Fcu {
 }
 
 fn assumption(b: *Binder, unit: *UnitElab<>, subject: TermId, request: HirNodeId, phase: StagePhase) -> !ElabErr void {
+    let fc = b.fc.*;
+    let bounds = conjuncts<fc>(b.input.*, request, .join = "+")!;
+    var binder = Binder.open(fc, b.input.*, b.decl.*)!;
+    binder.evidence = unit;
+    for i in 0usize..bounds.len() {
+        assume_trait(binder.ref, unit, subject, bounds[i].*, phase)!;
+    }
+}
+
+fn assume_trait(b: *Binder, unit: *UnitElab<>, subject: TermId, request: HirNodeId, phase: StagePhase) -> !ElabErr void {
     var args = Vec<TermId>.new();
     let iface = trait_head(b, request, args.ref)!;
     let t = TypeRef.pure_core(subject);
@@ -50,6 +65,45 @@ fn assumption(b: *Binder, unit: *UnitElab<>, subject: TermId, request: HirNodeId
     if args.is_empty() {
         let n = unit.overlay.assumption_count().as(u32);
         unit.overlay.push_assumption(luna_resolution.CallerAssumption { assumption_id: n, subject: t, trait_decl: iface, phase: phase });
+    }
+}
+
+fn conjuncts(file: UnitInput, id: HirNodeId, .join: str = "and") -> !ElabErr Vec<HirNodeId> where quote fc: *Fcu {
+    var parts = Vec<HirNodeId>.new();
+    var work = Vec<HirNodeId>.new();
+    work.push(id);
+    while not work.is_empty() {
+        let node = work.pop().unwrap();
+        if op<fc>(file, node) == join {
+            work.push(file.hir.child(node, 1usize).ok_or(ElabErr.InvalidType)!);
+            work.push(file.hir.child(node, 0usize).ok_or(ElabErr.InvalidType)!);
+        } else {
+            parts.push(node);
+        }
+    }
+    parts
+}
+
+fn bind_fact(b: *Binder, unit: *UnitElab<>, file: UnitInput, id: HirNodeId, phase: StagePhase) -> !ElabErr void where quote fc: *Fcu {
+    let text = op<fc>(file, id);
+
+    -- A disjunction does not entitle the body to either individual fact.
+    return while text == "or";
+    return while not is_proposition<fc>(file, id);
+    let x = b.resolve(b.child(id, 0usize)!)!;
+    let target = b.child(id, 1usize)!;
+    op<fc>(file, id) match {
+        ":-" => assumption(b, unit, x, target, phase)!,
+        "==" => {
+            let y = b.resolve(target)!;
+            if fc.pool.sort(x) == .ty {
+                unit.ptc.assume(.ty_eq(x, y));
+            } else {
+                unit.ptc.assume(.val_eq(x, y));
+            }
+        },
+        "!=" => unit.ptc.assume(.ty_neq(x, b.resolve(target)!)),
+        _ => return error ElabErr.Unsupported,
     }
 }
 
@@ -72,21 +126,9 @@ fn bind(unit: *UnitElab<>, file: UnitInput, decl: DeclId) -> !ElabErr void where
         continue while not (node.element matches .clause(.requires_clause));
         for j in 0usize..node.children.len_usize() {
             let id = b.child(child, j)!;
-            continue while not is_proposition<fc>(file, id);
-            let x = b.resolve(b.child(id, 0usize)!)!;
-            let target = b.child(id, 1usize)!;
-            op<fc>(file, id) match {
-                ":-" => assumption(b.ref, unit, x, target, phase)!,
-                "==" => {
-                    let y = b.resolve(target)!;
-                    if fc.pool.sort(x) == .ty {
-                        unit.ptc.assume(.ty_eq(x, y));
-                    } else {
-                        unit.ptc.assume(.val_eq(x, y));
-                    }
-                },
-                "!=" => unit.ptc.assume(.ty_neq(x, b.resolve(target)!)),
-                _ => return error ElabErr.Unsupported,
+            let parts = conjuncts<fc>(file, id)!;
+            for k in 0usize..parts.len() {
+                bind_fact<fc>(b.ref, unit, file, parts[k].*, phase)!;
             }
         }
     }
@@ -287,12 +329,15 @@ fn lower(state: *Expressions<fc, OwnerPhase>, owner: HirOwnerRecord) -> !ElabErr
                 effects.push(effect_word(state, item, 0u32)!);
                 continue;
             }
-            continue while role == .requires_clause and is_proposition<fc>(file, item);
-            let term = predicate_view(state, item, 0u32)!;
             if role == .requires_clause {
-                pre.push(term);
+                let parts = conjuncts<fc>(file, item)!;
+                for k in 0usize..parts.len() {
+                    let leaf = parts[k].*;
+                    continue while is_proposition<fc>(file, leaf);
+                    pre.push(predicate_view(state, leaf, 0u32)!);
+                }
             } else {
-                post.push(term);
+                post.push(predicate_view(state, item, 0u32)!);
             }
         }
     }

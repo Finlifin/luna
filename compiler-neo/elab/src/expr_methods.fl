@@ -21,6 +21,8 @@ struct Invocation {
     callee: ExprId,
     receiver: ?ExprId = null,
     witness: ?WitnessIdx = null,
+    contract: ?DeclId = null,
+    subject: ?TypeRef = null,
     by_ref: bool = false,
 }
 
@@ -201,7 +203,7 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             words.push(.ty(arguments[i].*));
         }
         let method = self.packet(n, RawOp.TRAIT_METHOD, .decl(d), words.as_slice(), ty(sig))!;
-        Invocation { callee: method, receiver: receiver, witness: slot }
+        Invocation { callee: method, receiver: receiver, witness: slot, contract: self.method_id(iface, name), subject: t }
     }
 
     fn inherent_member(*self, t: TypeRef, name: SymId, constant: bool) -> !ElabErr ?DeclId {
@@ -290,7 +292,7 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             let sig = self.inherent_signature(id, t)!;
             let method = self.emit(n, RawOp.FUNCTION, id.raw_u32().as(u64), ty(sig));
             let by_ref = self.input.*.for_decl(id).unwrap().owner(id).unwrap().modifiers.is_comptime;
-            return Invocation { callee: method, receiver: receiver, by_ref: by_ref }
+            return Invocation { callee: method, receiver: receiver, by_ref: by_ref, subject: t }
         }
         self.trait_method(n, t, name, receiver)
     }

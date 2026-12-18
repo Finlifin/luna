@@ -31,23 +31,31 @@ fn trait_head(b: *Binder, id: HirNodeId, args: *Vec<TermId>) -> !ElabErr DeclId 
     decl
 }
 
-fn requirement(b: *Binder, id: HirNodeId) -> !ElabErr ImplRequirement {
-    let h = b.input.hir.*;
-    let row = h.node(id).unwrap();
-    let op? = row.token else { return error ElabErr.Unsupported; }
-    let x = b.resolve(b.child(id, 0usize)!)!;
-    let r = b.child(id, 1usize)!;
-    let text = b.fc.*.strings.get(op).unwrap_or("");
-    text match {
-        "==" => .equal(x, b.resolve(r)!),
-        "!=" => .unequal(x, b.resolve(r)!),
-        ":-" => {
-            var args = Vec<TermId>.new();
-            let d = trait_head(b, r, args.ref)!;
-            return error ElabErr.Unsupported while not args.is_empty();
-            .satisfies(x, d)
-        },
-        _ => error ElabErr.Unsupported,
+fn trait_requirements(b: *Binder, x: TermId, request: HirNodeId, obligations: *Vec<ImplRequirement>) -> !ElabErr void {
+    let fc = b.fc.*;
+    let bounds = infra_contracts.conjuncts<fc>(b.input.*, request, .join = "+")!;
+    for i in 0usize..bounds.len() {
+        var args = Vec<TermId>.new();
+        let trait_decl = trait_head(b, bounds[i].*, args.ref)!;
+        return error ElabErr.Unsupported while not args.is_empty();
+        obligations.push(.satisfies(x, trait_decl));
+    }
+}
+
+fn requirements(b: *Binder, id: HirNodeId, obligations: *Vec<ImplRequirement>) -> !ElabErr void {
+    let fc = b.fc.*;
+    let parts = infra_contracts.conjuncts<fc>(b.input.*, id)!;
+    for i in 0usize..parts.len() {
+        let part = parts[i].*;
+        let text = infra_contracts.op<fc>(b.input.*, part);
+        let x = b.resolve(b.child(part, 0usize)!)!;
+        let r = b.child(part, 1usize)!;
+        text match {
+            "==" => obligations.push(.equal(x, b.resolve(r)!)),
+            "!=" => obligations.push(.unequal(x, b.resolve(r)!)),
+            ":-" => trait_requirements(b, x, r, obligations)!,
+            _ => return error ElabErr.Unsupported,
+        }
     }
 }
 
@@ -78,10 +86,7 @@ fn entry_for(b: *Binder, builder: *ImplIndexBuilder) -> !ElabErr ImplEntry {
             .clause(.clause_parameter) => {
                 if has(node.flags, 1024u16) {
                     let bound = b.fc.*.pool.try_bound(0u32, params, 0u32).unwrap();
-                    var no_args = Vec<TermId>.new();
-                    let d = trait_head(b, b.child(id, 0usize)!, no_args.ref)!;
-                    return error ElabErr.Unsupported while not no_args.is_empty();
-                    obligations.push(.satisfies(bound, d));
+                    trait_requirements(b, bound, b.child(id, 0usize)!, obligations.ref)!;
                 }
                 if not has(node.flags, 1u16) {
                     params += 1u32;
@@ -89,7 +94,7 @@ fn entry_for(b: *Binder, builder: *ImplIndexBuilder) -> !ElabErr ImplEntry {
             },
             .clause(.requires_clause) => {
                 for j in 0usize..node.children.len_usize() {
-                    obligations.push(requirement(b, b.child(id, j)!)!);
+                    requirements(b, b.child(id, j)!, obligations.ref)!;
                 }
             },
             .item(item) => {

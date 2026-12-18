@@ -712,3 +712,94 @@ test guarded_loop_transfers_resolve_targets_and_respect_binder_boundaries {
                 matches error ElabErr.InvalidControlFlow,
         );
 }
+
+test compound_requirements_constrain_calls_and_type_applications {
+    var code = 0u16;
+    let bad = program("fn choose(x:T)->T where T, requires T == u32 or T == f32 { x } fn run()->bool { choose(true) }", code.ref);
+    std.panic.assert(bad matches error ElabErr.TypeMismatch);
+    let ok = program("fn choose(x:T)->T where T, requires T == bool or T == u32 { x } fn run()->u32 { choose(3u32) }", code.ref).unwrap();
+    std.panic.assert(contains(ok.ref, RawOp.FUNCTION_INSTANCE));
+    let nested = program("struct Box where T, requires T != bool and T != u32 { value:T, } fn run() { let n = Box<u32> {value:1}; }", code.ref);
+    std.panic.assert(nested matches error ElabErr.TypeMismatch);
+    let evidence =
+        program(
+            "trait Mark {} fn id(x:T)->T where T :- Mark, requires T != bool { x } fn run(x:T)->T where T, requires T :- Mark and T != bool { id(x) }",
+            code.ref,
+        )
+            .unwrap();
+    std.panic.assert(contains(evidence.ref, RawOp.FUNCTION_INSTANCE));
+}
+
+test ordinary_type_parameters_participate_in_closed_call_checks {
+    var code = 0u16;
+    let ok =
+        program("pure comptime fn check_type(T:Type)->u32 where requires T == u32 { 7u32 } fn run()->u32 { check_type(u32) }", code.ref).unwrap();
+    std.panic.assert(contains(ok.ref, RawOp.COMPTIME_VALUE));
+    let bad = program("pure comptime fn check_type(T:Type)->u32 where requires T == u32 { 7u32 } fn run()->u32 { check_type(bool) }", code.ref);
+    std.panic.assert(bad matches error ElabErr.TypeMismatch);
+}
+
+test witness_dispatch_checks_the_declared_method_contract {
+    var code = 0u16;
+    let bad =
+        program(
+            "struct X {} trait Read { fn read(self)->bool where requires Self != X; } impl Read for X { fn read(self)->bool { true } } fn run(x:X)->bool { x.read() }",
+            code.ref,
+        );
+    std.panic.assert(bad matches error ElabErr.TypeMismatch);
+    let ok =
+        program(
+            "struct X {} trait Read { fn read(self)->bool where requires Self == X; } impl Read for X { fn read(self)->bool { true } } fn run(x:X)->bool { x.read() }",
+            code.ref,
+        )
+            .unwrap();
+    std.panic.assert_eq(ok.ref.witnesses_slice().len(), 1usize);
+}
+
+test caller_alternatives_are_proved_in_isolated_scopes {
+    var code = 0u16;
+    let ok =
+        program(
+            "fn choose(x:T)->T where T, requires T == u32 or T == f32 { x } fn run(x:U)->U where U, requires U == f32 or U == u32 { choose(x) }",
+            code.ref,
+        )
+            .unwrap();
+    std.panic.assert(contains(ok.ref, RawOp.FUNCTION_INSTANCE));
+    let bad =
+        program("fn choose(x:T)->T where T, requires T == u32 { x } fn run(x:U)->U where U, requires U == u32 or U == f32 { choose(x) }", code.ref);
+    std.panic.assert(bad matches error ElabErr.TypeMismatch);
+}
+
+test methods_check_receiver_binders_and_explicit_comptime_inputs {
+    var code = 0u16;
+    let valid =
+        program(
+            "struct Box where T {} impl Box<T> where T { fn only(self)->bool where requires T == u32 { true } } fn run(x:Box<u32>)->bool { x.only() }",
+            code.ref,
+        )
+            .unwrap();
+    std.panic.assert(contains(valid.ref, RawOp.CALL_SIMPLE));
+    let invalid =
+        program(
+            "struct Box where T {} impl Box<T> where T { fn only(self)->bool where requires T == u32 { true } } fn run(x:Box<bool>)->bool { x.only() }",
+            code.ref,
+        );
+    std.panic.assert(invalid matches error ElabErr.TypeMismatch);
+    let bad = program("fn choose(comptime T:Type)->u32 where requires T == u32 { 1u32 } fn run()->u32 { choose(bool) }", code.ref);
+    std.panic.assert(bad matches error ElabErr.TypeMismatch);
+}
+
+test every_trait_in_a_positive_bound_is_required_and_assumed {
+    var code = 0u16;
+    let ok = program("trait A {} trait B {} fn take(x:T)->T where T :- A + B { x } fn run(x:U)->U where U :- A + B { take(x) }", code.ref).unwrap();
+    std.panic.assert(contains(ok.ref, RawOp.FUNCTION_INSTANCE));
+    let bad = program("trait A {} trait B {} impl A for u32 {} fn take(x:T)->T where T :- A + B { x } fn run()->u32 { take(2u32) }", code.ref);
+    std.panic.assert(bad matches error ElabErr.TypeMismatch);
+    let valid =
+        program(
+            "trait A {} trait B {} impl A for u32 {} impl B for u32 {} struct Box where T {} impl Box<T> where T :- A + B { fn ready(self)->bool { true } } fn run(x:Box<u32>)->bool { x.ready() }",
+            code.ref,
+        )
+            .unwrap();
+    std.panic.assert(contains(valid.ref, RawOp.CALL_SIMPLE));
+}
