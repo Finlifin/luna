@@ -207,7 +207,7 @@ where
         Runs `f` with a safe read-only `ArcRef<T>` view into the shared value.
     -}
     pub fn with_view(*self, f: %c fn(ArcRef<T>) -> R) -> &self.pointee() R where R, c: Type.vars.Closure {
-        f(self.as_ref())
+        f(Self.as_ref(self))
     }
 
     {-
@@ -306,8 +306,8 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    pub fn clone_inner(*self) -> T {
-        self.as_ref().clone_value()
+    pub fn clone_inner(*self) -> &self.pointee() T {
+        Self.as_ref(self).clone_value()
     }
 }
 
@@ -319,7 +319,7 @@ where
     quote alloc: lift *A,
 {
     fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
-        let view = self.as_ref();
+        let view = Self.as_ref(self);
         view.as(Debug).write_debug(output)
     }
 }
@@ -332,7 +332,7 @@ where
     quote alloc: lift *A,
 {
     fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void where W :- ByteWriter {
-        let view = self.as_ref();
+        let view = Self.as_ref(self);
         view.as(Display).fmt(output, .format = format)
     }
 }

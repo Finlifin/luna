@@ -888,7 +888,7 @@ impl Ord for SocketAddrV6 {
         let ip_ord = self.addr_ip.as(Ord).cmp(other.addr_ip);
         ip_ord match {
             .equal => self.addr_port.as(Ord).cmp(other.addr_port),
-            _ => ip_ord,
+            other_order => other_order,
         }
     }
 }
@@ -1035,7 +1035,8 @@ impl ToSocketAddrs for Tuple<IpAddr, u16> {
         quote .allocator: lift *A = DefaultAllocator.default,
     {
         var out = Vec<SocketAddr, .A = A, .allocator = allocator>.with_capacity(1)!;
-        let (ip, port) = self.*;
+        let ip = self.elem_ptr(0usize).*;
+        let port = self.elem_ptr(1usize).*;
         out.push(SocketAddr.new(ip, port))!;
         out
     }
@@ -1049,7 +1050,8 @@ impl ToSocketAddrs for Tuple<Ipv4Addr, u16> {
         quote .allocator: lift *A = DefaultAllocator.default,
     {
         var out = Vec<SocketAddr, .A = A, .allocator = allocator>.with_capacity(1)!;
-        let (ip, port) = self.*;
+        let ip = self.elem_ptr(0usize).*;
+        let port = self.elem_ptr(1usize).*;
         out.push(SocketAddr.v4(SocketAddrV4.new(ip, port)))!;
         out
     }
@@ -1063,7 +1065,8 @@ impl ToSocketAddrs for Tuple<Ipv6Addr, u16> {
         quote .allocator: lift *A = DefaultAllocator.default,
     {
         var out = Vec<SocketAddr, .A = A, .allocator = allocator>.with_capacity(1)!;
-        let (ip, port) = self.*;
+        let ip = self.elem_ptr(0usize).*;
+        let port = self.elem_ptr(1usize).*;
         out.push(SocketAddr.v6(SocketAddrV6.new(ip, port, 0, 0)))!;
         out
     }

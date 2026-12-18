@@ -28,8 +28,8 @@ impl Copy for bf16 {}
 -}
 impl Clone for ?T where T :- Clone {
     spec fn clone_view(*self) -> MemoryView {
-        self.* match {
-            value? => T.as(Clone).clone_view(value.ref),
+        self match {
+            value? => value.clone_view(),
             null => empty_view(),
         }
     }
