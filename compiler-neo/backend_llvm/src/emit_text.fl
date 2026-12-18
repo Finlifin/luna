@@ -4,64 +4,69 @@
     No byte is read at the one-past-end boundary.
 -}
 use backend.LlvmBackendErr;
-use emit_fn.Writer;
+use emit_intrinsics.IntrinsicCall;
 use ir_helpers.{Operand, addr_of, kind_of}
 use luna_iir.{IirInstId, IntrinsicOperation}
 use std.prelude.*;
 use types.LlvmTypeKind;
 
-impl:text_intrinsics Writer {
+impl:text_intrinsics IntrinsicCall {
     fn boundary(*self, base: Operand, pos: Operand, len: Operand, absent: cf_builder.BlockRef) {
-        let read = self.fresh();
-        let valid = self.fresh();
-        self.branch(self.ir.cmp(.eq, pos, len), valid, read);
-        self.mark(read);
-        let byte = self.ir.load(.integer(8u32), addr_of(self.ir.gep(addr_of(base), pos)));
-        let prefix = self.ir.math(.bit_and, byte, self.ir.number(kind_of(byte), 192u64));
-        self.branch(self.ir.cmp(.ne, prefix, self.ir.number(kind_of(byte), 128u64)), valid, absent);
-        self.mark(valid);
+        let w = self.writer.*;
+        let read = w.fresh();
+        let valid = w.fresh();
+        w.branch(w.ir.cmp(.eq, pos, len), valid, read);
+        w.mark(read);
+        let byte = w.ir.load(.integer(8u32), addr_of(w.ir.gep(addr_of(base), pos)));
+        let prefix = w.ir.math(.bit_and, byte, w.ir.number(kind_of(byte), 192u64));
+        w.branch(w.ir.cmp(.ne, prefix, w.ir.number(kind_of(byte), 128u64)), valid, absent);
+        w.mark(valid);
     }
 
-    fn string_operation(*self, id: IirInstId, op: IntrinsicOperation, args: Slice<Operand>) -> !LlvmBackendErr Operand {
-        let bits = self.frame.module.*.bits();
+    fn string_operation(*self) -> !LlvmBackendErr Operand {
+        let args = self.arguments.*;
+        let op = self.op.*;
+        let id = self.id.*;
+        let w = self.writer.*;
+        let bits = w.frame.module.*.bits();
         let word = LlvmTypeKind.integer(bits);
         let wide = LlvmTypeKind.integer(64u32);
         let s = args[0usize].*;
         return error LlvmBackendErr.VerificationFailed while kind_of(s).width(bits) != 2u32 * bits;
-        let len = self.ir.take(s, bits, word)!;
-        let length = self.ir.cast(len, wide, false, false)!;
+        let len = w.ir.take(s, bits, word)!;
+        let length = w.ir.cast(len, wide, false, false)!;
         return length while op == .str_byte_length;
-        let ptr = self.ir.take(s, 0u32, .pointer)!;
+        let ptr = w.ir.take(s, 0u32, .pointer)!;
         let lo = args[1usize].*;
         let hi = if op == .str_byte { length } else { args[2usize].* }
         return error LlvmBackendErr.VerificationFailed while kind_of(lo) != wide or kind_of(hi) != wide;
-        let core = self.frame.core(id)!;
-        let slot = self.ir.result_slot(self.frame.kind(id)!);
-        self.ir.store(slot, self.optional_image(core, null)!);
-        let valid = self.fresh();
-        let end = self.fresh();
+        let core = w.frame.core(id)!;
+        let slot = w.ir.alloc_slot(self.ty.*);
+        w.ir.store_slot(slot, w.optional_image(core, null)!);
+        let valid = w.fresh();
+        let end = w.fresh();
         let ok = if op == .str_byte {
-            self.ir.cmp(.ult, lo, length)
+            w.ir.cmp(.ult, lo, length)
         } else {
-            self.ir.math(.bit_and, self.ir.cmp(.ule, lo, hi), self.ir.cmp(.ule, hi, length))
+            w.ir.math(.bit_and, w.ir.cmp(.ule, lo, hi), w.ir.cmp(.ule, hi, length))
         }
-        self.branch(ok, valid, end);
-        self.mark(valid);
-        let start = self.ir.cast(lo, word, false, false)!;
-        let address = self.ir.gep(addr_of(ptr), start);
+        w.branch(ok, valid, end);
+        w.mark(valid);
+        let start = w.ir.cast(lo, word, false, false)!;
+        let address = w.ir.gep(addr_of(ptr), start);
         let result = if op == .str_byte {
-            self.ir.load(.integer(8u32), addr_of(address))
+            w.ir.load(.integer(8u32), addr_of(address))
         } else {
-            let stop = self.ir.cast(hi, word, false, false)!;
+            let stop = w.ir.cast(hi, word, false, false)!;
             self.boundary(ptr, start, len, end);
             self.boundary(ptr, stop, len, end);
-            let head = self.ir.put(self.ir.number(kind_of(s), 0u64), address, 0u32, false)!;
-            self.ir.put(head, self.ir.math(.sub, stop, start), bits, false)!
+            let head = w.ir.put(w.ir.number(kind_of(s), 0u64), address, 0u32, false)!;
+            w.ir.put(head, w.ir.math(.sub, stop, start), bits, false)!
         }
-        self.ir.store(slot, self.optional_image(core, result)!);
-        self.jump(end);
-        self.mark(end);
-        self.ir.load(self.frame.kind(id)!, slot)
+        w.ir.store_slot(slot, w.optional_image(core, result)!);
+        w.jump(end);
+        w.mark(end);
+        w.ir.load_slot(slot)
     }
 }
 
@@ -79,7 +84,12 @@ test string_intrinsics_guard_utf8_boundaries_and_out_of_range_loads {
     let bool_id = TypeId.from_term(pool.ref, TermId.TY_BOOL).unwrap();
     var strings = StringPool<>.new();
     let key = strings.intern("a界").unwrap();
-    var info = CodegenInfo { strings: strings.ref, declarations: Vec<CodegenDecl>.new(), fields: Vec<TermId>.new(), digest: Digest256.ZERO }
+    var info = CodegenInfo {
+        strings: strings.ref,
+        declarations: Vec<CodegenDecl>.new(),
+        fields: Vec<TermId>.new(),
+        digest: Digest256.ZERO,
+    }
     let family = DeclId.new(1u32).unwrap();
     info.intrinsics.push(CodegenIntrinsic { family: family, variant: 1u32, operation: .str_byte });
     info.intrinsics.push(CodegenIntrinsic { family: family, variant: 2u32, operation: .str_slice });
@@ -94,11 +104,13 @@ test string_intrinsics_guard_utf8_boundaries_and_out_of_range_loads {
         let size = u.append(RawIirOp.INTRINSIC, size_data, wide, env, span);
         let slice = i > 1usize;
         let payload = if slice { TermId.TY_STR } else { TermId.TY_U8 }
-        let opt = TypeId.from_term(pool.ref, pool.alloc_term(RawTermTag.OPTIONAL, payload.raw_u32())).unwrap();
+        let opt =
+            TypeId.from_term(pool.ref, pool.alloc_term(RawTermTag.OPTIONAL, payload.raw_u32())).unwrap();
         let args = [text, if i == 1usize { size } else { index }, if i == 3usize { index } else { size }];
         let operation = if slice { IntrinsicOperation.str_slice } else { IntrinsicOperation.str_byte }
         let aux = [1u32, slice.select(2u32, 1u32), operation.code(), 0u32];
-        let data = u.encode(args.as_slice().slice(0usize, slice.select(3usize, 2usize)).unwrap(), aux.as_slice());
+        let data =
+            u.encode(args.as_slice().slice(0usize, slice.select(3usize, 2usize)).unwrap(), aux.as_slice());
         let read = u.append(RawIirOp.INTRINSIC, data, opt, env, span);
         let wanted = if i == 0usize {
             let byte = u.append(RawIirOp.LIT_U64, 97u64, byte_id, env, span);

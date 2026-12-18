@@ -5,8 +5,20 @@ use luna_iir.{Binary, IirInstId, IirInstView}
 use std.prelude.*;
 use types.LlvmTypeKind;
 
+struct CheckedArithmetic {
+    value: Operand,
+    overflow: Operand,
+}
+
 impl:ops Writer {
-    fn checked(*self, op: llvm_kit.Intrinsic, a: Operand, b: Operand) -> !LlvmBackendErr Operand {
+    fn checked_arithmetic(
+        *self,
+        op: llvm_kit.Intrinsic,
+        a: Operand,
+        b: Operand,
+    ) -> !LlvmBackendErr CheckedArithmetic {
+        return error LlvmBackendErr.VerificationFailed while kind_of(a) != kind_of(b)
+            or not (kind_of(a) matches .integer(_));
         let f = self.frame.module.*.ir.*.intrinsic(op, self.ir.ty(kind_of(a)))! {
             _ => return error LlvmBackendErr.UnsupportedIirOp,
         }
@@ -16,8 +28,14 @@ impl:ops Writer {
         }
         let result = self.ir.keep(kind_of(a), self.ir.builder.extract(pair, 0u32).unwrap());
         let overflow = self.ir.keep(.integer(1u32), self.ir.builder.extract(pair, 1u32).unwrap());
-        self.emit_cond_trap(self.ir.cmp(.eq, overflow, self.ir.number(kind_of(overflow), 0u64)));
-        result
+        CheckedArithmetic { value: result, overflow: overflow }
+    }
+
+    fn checked(*self, op: llvm_kit.Intrinsic, a: Operand, b: Operand) -> !LlvmBackendErr Operand {
+        let pair = self.checked_arithmetic(op, a, b)!;
+        let zero = self.ir.number(kind_of(pair.overflow), 0u64);
+        self.emit_cond_trap(self.ir.cmp(.eq, pair.overflow, zero));
+        pair.value
     }
 
     fn address(*self, id: IirInstId) -> !LlvmBackendErr Operand {
@@ -63,7 +81,11 @@ impl:ops Writer {
         }
         self
             .checked(
-                if self.frame.module.*.signed(self.frame.core(id)!) { .ssub_overflow } else { .usub_overflow },
+                if self.frame.module.*.signed(self.frame.core(id)!) {
+                    .ssub_overflow
+                } else {
+                    .usub_overflow
+                },
                 self.ir.number(kind_of(a), 0u64),
                 a,
             )
@@ -89,7 +111,14 @@ impl:ops Writer {
             }
             if signed {
                 let width = kind_of(a).width(self.frame.module.*.bits());
-                let min = self.ir.math(.shl, self.ir.number(kind_of(a), 1u64), self.ir.number(kind_of(a), (width - 1u32).as(u64)));
+                let min =
+                    self
+                        .ir
+                        .math(
+                            .shl,
+                            self.ir.number(kind_of(a), 1u64),
+                            self.ir.number(kind_of(a), (width - 1u32).as(u64)),
+                        );
                 let safe_left = self.ir.cmp(.ne, a, min);
                 let safe_right = self.ir.cmp(.ne, other, self.ir.signed_number(kind_of(other), -1i64));
                 self.emit_cond_trap(self.ir.math(.bit_or, safe_left, safe_right));
@@ -111,7 +140,14 @@ impl:ops Writer {
         self.ir.math(op, a, other)
     }
 
-    fn compare_values(*self, a: Operand, b: Operand, code: u32, signed: bool, core: luna_pool.TermId) -> !LlvmBackendErr Operand {
+    fn compare_values(
+        *self,
+        a: Operand,
+        b: Operand,
+        code: u32,
+        signed: bool,
+        core: luna_pool.TermId,
+    ) -> !LlvmBackendErr Operand {
         if kind_of(a).floating() {
             let pred: llvm_kit.RealPredicate = code match {
                 69u32 or 81u32 or 82u32 or 87u32 => .oeq,
@@ -122,7 +158,16 @@ impl:ops Writer {
                 74u32 or 86u32 => .oge,
                 _ => return error LlvmBackendErr.UnsupportedIirOp,
             }
-            return self.ir.keep(.integer(1u32), self.ir.builder.compare_real(pred, self.ir.resolve_value(a), self.ir.resolve_value(b)).unwrap());
+            return self
+                .ir
+                .keep(
+                    .integer(1u32),
+                    self
+                        .ir
+                        .builder
+                        .compare_real(pred, self.ir.resolve_value(a), self.ir.resolve_value(b))
+                        .unwrap(),
+                );
         }
         let pred: llvm_kit.IntPredicate = code match {
             69u32 or 81u32 or 82u32 or 87u32 => .eq,
@@ -153,7 +198,11 @@ impl:ops Writer {
             self.jump(done);
             self.mark(done);
             let eq = self.ir.load_slot(slot);
-            return if code == 70u32 { self.ir.math(.bit_xor, eq, self.ir.number(kind_of(eq), 1u64)) } else { eq }
+            return if code == 70u32 {
+                self.ir.math(.bit_xor, eq, self.ir.number(kind_of(eq), 1u64))
+            } else {
+                eq
+            }
         }
         self.ir.cmp(pred, a, b)
     }

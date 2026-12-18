@@ -1,0 +1,48 @@
+use backend.LlvmBackendErr;
+use emit_intrinsics.IntrinsicCall;
+use ir_helpers.{Operand, kind_of}
+use std.prelude.*;
+use types.LlvmTypeKind;
+
+impl:math_library IntrinsicCall {
+    fn libm(*self) -> !LlvmBackendErr Operand {
+        let op = self.op.*;
+        let args = self.arguments.*;
+        let w = self.writer.*;
+        let ty = kind_of(args[0usize].*);
+        return error LlvmBackendErr.VerificationFailed while not ty.floating();
+        let side = op == .scalar_lgamma_sign or op == .scalar_remquo_quo;
+        let expected = if side { LlvmTypeKind.integer(32u32) } else { ty }
+        return error LlvmBackendErr.VerificationFailed while self.ty.* != expected;
+
+        let k = if ty == .double { LlvmTypeKind.double } else { LlvmTypeKind.single }
+        var values = Vec<Operand>.new();
+        for i in 0usize..args.len() {
+            return error LlvmBackendErr.VerificationFailed while kind_of(args[i].*) != ty;
+            values.push(w.ir.cast(args[i].*, k, false, false)!);
+        }
+
+        let gamma = op == .scalar_lgamma or op == .scalar_lgamma_sign;
+        let remquo = op == .scalar_remquo_rem or op == .scalar_remquo_quo;
+        let name = when {
+            gamma => "lgamma",
+            remquo => "remquo",
+            else => op.member(),
+        }
+        let symbol =
+            std
+                .fmt
+                .format("{}{}{}", name, if k == .single { "f" } else { "" }, if gamma { "_r" } else { "" });
+        if gamma or remquo {
+            let slot = w.ir.alloc_slot(.integer(32u32));
+            w.ir.store_slot(slot, w.ir.number(.integer(32u32), 0u64));
+            values.push(emit_fn.pointer(slot.ptr));
+            let result = w.simple(k, symbol.as_str(), values.as_slice(), .c)!;
+            if side {
+                return w.ir.load_slot(slot);
+            }
+            return w.ir.cast(result, ty, false, false);
+        }
+        w.ir.cast(w.simple(k, symbol.as_str(), values.as_slice(), .c)!, ty, false, false)
+    }
+}

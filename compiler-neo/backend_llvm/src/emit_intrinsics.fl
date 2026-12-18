@@ -1,12 +1,11 @@
 {-
-    The frozen intrinsic table carries language operations. Only this
-    module chooses an LLVM intrinsic, overload suffix or instruction.
+    The frozen intrinsic table carries language operations. Evaluate operands
+    once before dispatching the operation to its native lowering.
 -}
 use backend.LlvmBackendErr;
 use emit_fn.Writer;
 use ir_helpers.{Operand, kind_of}
 use luna_iir.{Call, IirInstId, IntrinsicOperation}
-use luna_pool.{RawTermTag, TermId}
 use std.prelude.*;
 use types.LlvmTypeKind;
 
@@ -25,110 +24,133 @@ impl:intrinsics Writer {
 
     fn intrinsic(*self, id: IirInstId, c: Call) -> !LlvmBackendErr Operand {
         let op = self.intrinsic_kind(c)!;
-        let k = self.frame.kind(id)!;
+
+        return error LlvmBackendErr.VerificationFailed while c.arguments.len() != op.arity();
+        let ty = self.frame.kind(id)!;
         var args = Vec<Operand>.new();
         for i in 0usize..c.arguments.len() {
-            args.push(self.visit(self.frame.unit.*.input(c.arguments, i).ok_or(LlvmBackendErr.VerificationFailed)!)!);
+            let input = self.frame.unit.*.input(c.arguments, i).ok_or(LlvmBackendErr.VerificationFailed)!;
+            args.push(self.visit(input)!);
+            return null while self.ir.terminated.*;
         }
-        return error LlvmBackendErr.VerificationFailed while args.len() != op.arity();
-        if op.family() == "Memory" {
-            return self.memory_operation(id, op, args.as_slice());
-        }
-        if op.family() == "Atomic" {
-            return self.atomic_operation(op, k, c, args.as_slice());
-        }
-        if op == .str_byte_length or op == .str_byte or op == .str_slice {
-            return self.string_operation(id, op, args.as_slice());
-        }
-        if op == .abort {
-            self.trap();
-            return null;
-        }
-        let first = args.get(0usize).ok_or(LlvmBackendErr.VerificationFailed)!;
-        let m = self.frame.module.*;
-        if op == .try_integer_convert {
-            let input = self.frame.unit.*.input(c.arguments, 0usize).ok_or(LlvmBackendErr.VerificationFailed)!;
-            let source = self.frame.core(input)!;
-            let core = self.frame.core(id)!;
-            return error LlvmBackendErr.VerificationFailed while m.pool.*.tag_of(core) != RawTermTag.OPTIONAL;
-            let target = TermId.from_raw(m.pool.*.data_of(core)).ok_or(LlvmBackendErr.VerificationFailed)!;
-            let narrowed = self.ir.cast(first, m.kind(target)!, m.signed(source), m.signed(target))!;
-            let back = self.ir.cast(narrowed, kind_of(first), m.signed(target), m.signed(source))!;
-            var valid = self.ir.cmp(.eq, first, back);
 
-            -- A round trip alone accepts the high half across sign changes.
-            if m.signed(source) != m.signed(target) {
-                let signed = if m.signed(source) { first } else { narrowed }
-                valid = self.ir.math(.bit_and, valid, self.ir.cmp(.sge, signed, self.ir.number(kind_of(signed), 0u64)));
-            }
-            if target == TermId.TY_CHAR {
-                let below = self.ir.cmp(.ult, narrowed, self.ir.number(kind_of(narrowed), 0xd800u64));
-                let above = self.ir.cmp(.ugt, narrowed, self.ir.number(kind_of(narrowed), 0xdfffu64));
-                let bounded = self.ir.cmp(.ule, narrowed, self.ir.number(kind_of(narrowed), 0x10ffffu64));
-                valid = self.ir.math(.bit_and, valid, self.ir.math(.bit_and, bounded, self.ir.math(.bit_or, below, above)));
-            }
-            return self.ir.choose(valid, self.optional_image(core, narrowed)!, self.optional_image(core, null)!);
+        let call = IntrinsicCall {
+            writer: self,
+            site: c,
+            id: id,
+            op: op,
+            ty: ty,
+            arguments: args.as_slice(),
         }
-        if op == .wrapping_add or op == .wrapping_sub or op == .wrapping_mul {
-            let other = args.get(1usize).unwrap();
-            return error LlvmBackendErr.VerificationFailed while not (k matches .integer(_)) or kind_of(first) != k or kind_of(other) != k;
-            let which: llvm_kit.Arithmetic = op match {
-                .wrapping_add => .add,
-                .wrapping_sub => .sub,
-                _ => .mul,
-            }
-            return self.ir.math(which, first, other);
+        call.emit()
+    }
+}
+
+struct IntrinsicCall {
+    writer: *Writer,
+    site: Call,
+    id: IirInstId,
+    op: IntrinsicOperation,
+    ty: LlvmTypeKind,
+    arguments: Slice<Operand>,
+
+    impl use @emit_scalar.scalar;
+    impl use @emit_text.text_intrinsics;
+    impl use @emit_atomic.atomic_intrinsics;
+    impl use @emit_memory.memory_intrinsics;
+    impl use @emit_integer.numeric;
+    impl use @emit_libm.math_library;
+}
+
+impl IntrinsicCall {
+    fn input_core(*self, index: usize) -> !LlvmBackendErr luna_pool.TermId {
+        let w = self.writer.*;
+        let args = self.site.arguments.*;
+        let input = w.frame.unit.*.input(args, index).ok_or(LlvmBackendErr.VerificationFailed)!;
+        w.frame.core(input)
+    }
+
+    fn emit(*self) -> !LlvmBackendErr Operand {
+        let op = self.op.*;
+        op match {
+            .abort => {
+                self.writer.*.trap();
+                null
+            },
+            .str_byte_length or .str_byte or .str_slice => self.string_operation(),
+            .atomic_load
+            or .atomic_store
+            or .atomic_swap
+            or .atomic_fetch_add
+            or .atomic_fetch_sub
+            or .atomic_fetch_and
+            or .atomic_fetch_or
+            or .atomic_fetch_xor
+            or .atomic_fetch_min
+            or .atomic_fetch_max
+            or .atomic_cmpxchg
+            or .atomic_cmpxchg_weak
+            or .atomic_fence
+            or .atomic_compiler_fence => self.atomic_operation(),
+            .mem_zeroed
+            or .mem_uninit
+            or .mem_manually_drop_wrap
+            or .mem_manually_drop_unwrap
+            or .mem_raw_ptr
+            or .mem_borrow_str
+            or .mem_ptr_addr
+            or .mem_representation_byte
+            or .mem_raw_read
+            or .mem_raw_write
+            or .mem_volatile_read
+            or .mem_volatile_write
+            or .mem_ptr_read
+            or .mem_ptr_write
+            or .mem_read_unaligned
+            or .mem_write_unaligned
+            or .mem_compare_bytes
+            or .copy_memory
+            or .move_memory
+            or .fill_memory => self.memory_operation(),
+            _ => self.scalar_operation(),
         }
-        if op == .wrapping_shl or op == .wrapping_shr {
-            let other = args.get(1usize).unwrap();
-            return error LlvmBackendErr.VerificationFailed while not (k matches .integer(_))
-                or kind_of(first) != k
-                or not (kind_of(other) matches .integer(_));
-            let input = self.frame.unit.*.input(c.arguments, 0usize).ok_or(LlvmBackendErr.VerificationFailed)!;
-            let signed = m.signed(self.frame.core(input)!);
-            let width = k.width(m.bits());
-            let count = self.ir.cast(other, .integer(64u32), false, false)!;
-            let adjusted = self.ir.math(.urem, count, self.ir.number(kind_of(count), width.as(u64)));
-            let which: llvm_kit.Arithmetic = when {
-                op == .wrapping_shl => .shl,
-                signed => .ashr,
-                else => .lshr,
-            }
-            return self.ir.math(which, first, self.ir.cast(adjusted, k, false, false)!);
-        }
-        let shift = op == .bit_left or op == .bit_right or op == .bit_signed_right;
-        if op == .bit_and or op == .bit_or or op == .bit_xor or shift {
-            let other = args.get(1usize).unwrap();
-            if shift and self.frame.unit.*.extra_slice()[c.bindings.start_usize() + 3usize].* == 0u32 {
-                let _ = self.selection(other, null, 1u32, kind_of(first).width(m.bits()))!;
-            }
-            let right = self.ir.cast(other, kind_of(first), false, false)!;
-            let which: llvm_kit.Arithmetic = op match {
-                .bit_and => .bit_and,
-                .bit_or => .bit_or,
-                .bit_xor => .bit_xor,
-                .bit_left => .shl,
-                .bit_right => .lshr,
-                _ => .ashr,
-            }
-            return self.ir.math(which, first, right);
-        }
-        let input = self.frame.unit.*.input(c.arguments, 0usize).ok_or(LlvmBackendErr.VerificationFailed)!;
-        let signed = m.signed(self.frame.core(input)!);
-        let overflow = op matches .scalar_add_overflow or .scalar_sub_overflow or .scalar_mul_overflow;
-        let which: llvm_kit.Intrinsic = op match {
-            .scalar_isnan or .scalar_isinf or .scalar_isfinite or .scalar_isnormal or .scalar_issubnormal or .scalar_signbit => {
+    }
+
+    fn scalar_operation(*self) -> !LlvmBackendErr Operand {
+        let op = self.op.*;
+        let k = self.ty.*;
+        let args = self.arguments.*;
+        return error LlvmBackendErr.VerificationFailed while args.len() == 0usize;
+        let first = args[0usize].*;
+        op match {
+            .try_integer_convert => self.convert(first),
+            .wrapping_add or .wrapping_sub or .wrapping_mul => self.wrapping(first, args[1usize].*),
+            .wrapping_shl or .wrapping_shr => self.wrapping_shift(first, args[1usize].*),
+            .bit_and
+            or .bit_or
+            or .bit_xor
+            or .bit_left
+            or .bit_right
+            or .bit_signed_right => self.bitwise(first, args[1usize].*),
+            .scalar_isnan
+            or .scalar_isinf
+            or .scalar_isfinite
+            or .scalar_isnormal
+            or .scalar_issubnormal
+            or .scalar_signbit => {
                 return error LlvmBackendErr.VerificationFailed while k != .integer(1u32);
-                return self.classify_float(op, first);
+                self.classify_float(op, first)
             },
             .scalar_minimum or .scalar_maximum or .float_min or .float_max or .scalar_nextafter => {
                 return error LlvmBackendErr.VerificationFailed while k != kind_of(first);
-                return self.compare_float(op, first, args.get(1usize).unwrap());
+                self.compare_float(op, first, args[1usize].*)
             },
             .scalar_mul_high => {
                 return error LlvmBackendErr.VerificationFailed while k != kind_of(first);
-                return self.mul_high(first, args.get(1usize).unwrap(), signed);
+                let signed = self.writer.*.frame.module.*.signed(self.input_core(0usize)!);
+                self.mul_high(first, args[1usize].*, signed)
             },
+            .scalar_add_overflow or .scalar_sub_overflow or .scalar_mul_overflow => self.overflow(first),
             .scalar_tan
             or .scalar_asin
             or .scalar_acos
@@ -151,12 +173,17 @@ impl:intrinsics Writer {
             or .scalar_lgamma
             or .scalar_lgamma_sign
             or .scalar_remquo_rem
-            or .scalar_remquo_quo => {
-                let side = op == .scalar_lgamma_sign or op == .scalar_remquo_quo;
-                let expected = if side { LlvmTypeKind.integer(32u32) } else { kind_of(first) }
-                return error LlvmBackendErr.VerificationFailed while k != expected;
-                return self.libm(op, args.as_slice());
-            },
+            or .scalar_remquo_quo => self.libm(),
+            _ => self.native_intrinsic(first),
+        }
+    }
+
+    fn native_intrinsic(*self, first: Operand) -> !LlvmBackendErr Operand {
+        let w = self.writer.*;
+        let m = w.frame.module.*;
+        let signed = m.signed(self.input_core(0usize)!);
+        let op = self.op.*;
+        let which: llvm_kit.Intrinsic = op match {
             .scalar_powi => .powi,
             .scalar_ldexp => .ldexp,
             .scalar_fshl => .fshl,
@@ -166,9 +193,6 @@ impl:intrinsics Writer {
             .scalar_sub_sat => if signed { .ssub_sat } else { .usub_sat },
             .scalar_min => if signed { .smin } else { .umin },
             .scalar_max => if signed { .smax } else { .umax },
-            .scalar_add_overflow => if signed { .sadd_overflow } else { .uadd_overflow },
-            .scalar_sub_overflow => if signed { .ssub_overflow } else { .usub_overflow },
-            .scalar_mul_overflow => if signed { .smul_overflow } else { .umul_overflow },
             .count_ones => .ctpop,
             .leading_zeros => .ctlz,
             .trailing_zeros => .cttz,
@@ -193,21 +217,27 @@ impl:intrinsics Writer {
             .float_pow => .pow,
             _ => return error LlvmBackendErr.UnsupportedIirOp,
         }
-        let target = m.ir.*.intrinsic(which, self.ir.ty(kind_of(first)))! {
+        let result = self.invoke(which, first)!;
+        w.ir.cast(result, self.ty.*, false, false)
+    }
+
+    fn invoke(*self, which: llvm_kit.Intrinsic, first: Operand) -> !LlvmBackendErr Operand {
+        let w = self.writer.*;
+        let m = w.frame.module.*;
+        let target = m.ir.*.intrinsic(which, w.ir.ty(kind_of(first)))! {
             _ => return error LlvmBackendErr.UnsupportedIirOp,
         }
-        var inputs = self.operands(args.as_slice());
+        let op = self.op.*;
+        var inputs = w.operands(self.arguments.*);
         if op == .leading_zeros or op == .trailing_zeros or op == .scalar_abs {
-            inputs.push(self.ir.f.*.boolean(false));
+            -- ctlz / cttz must define zero, and abs must define INT_MIN.
+            inputs.push(w.ir.f.*.boolean(false));
         }
-        let result = self.ir.builder.call(target, inputs.as_slice())! {
+
+        let result = w.ir.builder.call(target, inputs.as_slice())! {
             _ => return error LlvmBackendErr.VerificationFailed,
         }
-        if overflow {
-            return error LlvmBackendErr.VerificationFailed while k != .integer(1u32);
-            return self.ir.keep(k, self.ir.builder.extract(result, 1u32).unwrap());
-        }
-        self.ir.cast(self.ir.keep(kind_of(first), result), k, false, false)
+        w.ir.keep(kind_of(first), result)
     }
 }
 
@@ -217,7 +247,12 @@ use luna_pool.{RuntimeEnvId, SemanticPool, TermId}
 
 test intrinsic_family_is_selected_by_declaration_and_variant {
     var strings = StringPool<>.new();
-    var info = CodegenInfo { strings: strings.ref, declarations: Vec<CodegenDecl>.new(), fields: Vec<TermId>.new(), digest: Digest256.ZERO }
+    var info = CodegenInfo {
+        strings: strings.ref,
+        declarations: Vec<CodegenDecl>.new(),
+        fields: Vec<TermId>.new(),
+        digest: Digest256.ZERO,
+    }
     let family = DeclId.new(1u32).unwrap();
     info.intrinsics.push(CodegenIntrinsic { family: family, variant: 1u32, operation: .leading_zeros });
     info.intrinsics.push(CodegenIntrinsic { family: family, variant: 2u32, operation: .count_ones });
@@ -235,7 +270,12 @@ test intrinsic_family_is_selected_by_declaration_and_variant {
 test wrapping_intrinsics_reduce_counts_before_native_shifts {
     var pool = SemanticPool<>.new();
     var strings = StringPool<>.new();
-    var info = CodegenInfo { strings: strings.ref, declarations: Vec<CodegenDecl>.new(), fields: Vec<TermId>.new(), digest: Digest256.ZERO }
+    var info = CodegenInfo {
+        strings: strings.ref,
+        declarations: Vec<CodegenDecl>.new(),
+        fields: Vec<TermId>.new(),
+        digest: Digest256.ZERO,
+    }
     let family = DeclId.new(1u32).unwrap();
     info.intrinsics.push(CodegenIntrinsic { family: family, variant: 7u32, operation: .wrapping_shl });
     info.intrinsics.push(CodegenIntrinsic { family: family, variant: 3u32, operation: .wrapping_add });

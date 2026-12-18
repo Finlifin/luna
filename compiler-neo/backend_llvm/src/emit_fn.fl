@@ -108,10 +108,6 @@ struct Writer {
     impl use @emit_drop.drops;
     impl use @emit_calls.calls;
     impl use @emit_intrinsics.intrinsics;
-    impl use @emit_scalar.scalar;
-    impl use @emit_text.text_intrinsics;
-    impl use @emit_atomic.atomic_intrinsics;
-    impl use @emit_memory.memory_intrinsics;
     impl use @emit_dyn.dynamic;
     impl use @emit_globals.globals;
     impl use @emit_patterns.patterns;
@@ -146,7 +142,11 @@ impl Writer {
     }
 }
 
-fn function(unit: *IirUnit<>, module: *Program, .debug: ?*llvm_kit.DebugInfo = null) -> !LlvmBackendErr void {
+fn function(
+    unit: *IirUnit<>,
+    module: *Program,
+    .debug: ?*llvm_kit.DebugInfo = null,
+) -> !LlvmBackendErr void {
     let name = module.symbol(unit.physical_key.*);
     let link = unit.link_attrs.*;
     let target = abi.target_abi(module.cfg.*.target.*, link.call_conv);
@@ -281,7 +281,11 @@ fn function(unit: *IirUnit<>, module: *Program, .debug: ?*llvm_kit.DebugInfo = n
         abi.parameter(module.ctx.*, plan, target, index, f, null)!;
         let arg = w.ir.param(plan.wire_ty, index);
         let ty = types.get(i).unwrap();
-        let value = if plan.class == .indirect_byval { w.ir.load(ty, addr_of(arg)) } else { w.ir.transfer(arg, ty) }
+        let value = if plan.class == .indirect_byval {
+            w.ir.load(ty, addr_of(arg))
+        } else {
+            w.ir.transfer(arg, ty)
+        }
         w.ir.store_slot(w.frame.slot(slots.get(i).unwrap())!, value);
     }
     let result = w.visit(root)!;
@@ -290,13 +294,23 @@ fn function(unit: *IirUnit<>, module: *Program, .debug: ?*llvm_kit.DebugInfo = n
         w.finish(result);
     }
     return while module.cfg.*.entry.* != unit.key.decl.*;
-    return error LlvmBackendErr.UnsupportedIirOp while not params.is_empty() and (not indirect or params.len() != 1usize);
+    return error LlvmBackendErr.UnsupportedIirOp while not params.is_empty()
+        and (not indirect or params.len() != 1usize);
     let status_ty = LlvmTypeKind.integer(32u32);
     let entry = module.declare("main", status_ty, Slice<LlvmTypeKind>.empty(), .c)!;
     var main_writer = Writer.new(unit, module, entry);
     let status =
         main_writer
-            .invoke_abi(null, name.as_str(), link.call_conv, null, result_type, Slice<Operand>.empty(), Slice<backend.CAbiParamPlan>.empty(), null)!;
+            .invoke_abi(
+                null,
+                name.as_str(),
+                link.call_conv,
+                null,
+                result_type,
+                Slice<Operand>.empty(),
+                Slice<backend.CAbiParamPlan>.empty(),
+                null,
+            )!;
     let code = when {
         ret == .unit_type => main_writer.ir.number(status_ty, 0u64),
         errors != TermId.VAL_EMPTY_ERROR_ROW => {
@@ -338,7 +352,10 @@ impl Writer {
             .lit_char(c) => self.ir.number(self.frame.kind(id)!, c.as(u64)),
             .lit_u64(x) => self.ir.number(self.frame.kind(id)!, x),
             .lit_i64(x) => self.ir.signed_number(self.frame.kind(id)!, x),
-            .lit_f16(bits) or .lit_bf16(bits) or .lit_f32(bits) or .lit_f64(bits) => self.ir.number(self.frame.kind(id)!, bits),
+            .lit_f16(bits)
+            or .lit_bf16(bits)
+            or .lit_f32(bits)
+            or .lit_f64(bits) => self.ir.number(self.frame.kind(id)!, bits),
             .lit_term(t) => self.frozen(t, self.frame.core(id)!, 0u32)!,
             .lit_str(s) or .lit_sym(s) => self.string_image(self.frame.kind(id)!, s)!,
             .optional_absent => self.optional(id, null)!,
@@ -354,7 +371,10 @@ impl Writer {
             .let_pattern(b) => self.bind(id, b)!,
             .static_addr(d) => {
                 let p = self.frame.module.*.pool.*;
-                let ty = TermId.from_raw(p.data_of(self.frame.core(id)!)).ok_or(LlvmBackendErr.VerificationFailed)!;
+                let ty =
+                    TermId
+                        .from_raw(p.data_of(self.frame.core(id)!))
+                        .ok_or(LlvmBackendErr.VerificationFailed)!;
                 self.static_ptr(d, null, ty)!
             },
             .const_addr(c) => self.static_ptr(c.decl, c.value, self.frame.core(c.value)!)!,
@@ -375,7 +395,8 @@ impl Writer {
                 var result: Operand = null;
                 for i in 0usize..b.statements.len() {
                     break while self.ir.terminated.*;
-                    result = self.visit(unit.input(b.statements, i).ok_or(LlvmBackendErr.VerificationFailed)!)!;
+                    result =
+                        self.visit(unit.input(b.statements, i).ok_or(LlvmBackendErr.VerificationFailed)!)!;
                 }
                 if b.has_result { result } else { null }
             },
@@ -428,7 +449,12 @@ impl Writer {
             .effect_handle(h) => self.handle(id, h)!,
             .effect_run(
                 h,
-            ) => if h.stack_pool is installation? do { self.using_pool(installation, h.computation)! } else { self.visit(h.computation)! },
+            ) =>
+                if h.stack_pool is installation? do {
+                    self.using_pool(installation, h.computation)!
+                } else {
+                    self.visit(h.computation)!
+                },
             .effect_request(r) => self.request(id, r)!,
             .effect_resume(t) => self.resume_effect(id, t)!,
             .effect_computation(h) => self.visit(h.computation)!,

@@ -1,0 +1,118 @@
+use backend.LlvmBackendErr;
+use emit_intrinsics.IntrinsicCall;
+use ir_helpers.{Operand, kind_of}
+use luna_pool.{RawTermTag, TermId}
+use std.prelude.*;
+use types.LlvmTypeKind;
+
+impl:numeric IntrinsicCall {
+    fn convert(*self, first: Operand) -> !LlvmBackendErr Operand {
+        let w = self.writer.*;
+        let m = w.frame.module.*;
+        let source = self.input_core(0usize)!;
+        let core = w.frame.core(self.id.*)!;
+        return error LlvmBackendErr.VerificationFailed while m.pool.*.tag_of(core) != RawTermTag.OPTIONAL;
+        let target = TermId.from_raw(m.pool.*.data_of(core)).ok_or(LlvmBackendErr.VerificationFailed)!;
+        let narrowed = w.ir.cast(first, m.kind(target)!, m.signed(source), m.signed(target))!;
+        let back = w.ir.cast(narrowed, kind_of(first), m.signed(target), m.signed(source))!;
+        var valid = w.ir.cmp(.eq, first, back);
+
+        -- Round trips alone accept the high half across sign changes.
+        if m.signed(source) != m.signed(target) {
+            let signed = if m.signed(source) { first } else { narrowed }
+            let non_negative = w.ir.cmp(.sge, signed, w.ir.number(kind_of(signed), 0u64));
+            valid = w.ir.math(.bit_and, valid, non_negative);
+        }
+        if target == TermId.TY_CHAR {
+            let below = w.ir.cmp(.ult, narrowed, w.ir.number(kind_of(narrowed), 0xd800u64));
+            let above = w.ir.cmp(.ugt, narrowed, w.ir.number(kind_of(narrowed), 0xdfffu64));
+            let bounded = w.ir.cmp(.ule, narrowed, w.ir.number(kind_of(narrowed), 0x10ffffu64));
+            let scalar = w.ir.math(.bit_and, bounded, w.ir.math(.bit_or, below, above));
+            valid = w.ir.math(.bit_and, valid, scalar);
+        }
+
+        w.ir.choose(valid, w.optional_image(core, narrowed)!, w.optional_image(core, null)!)
+    }
+
+    fn wrapping(*self, first: Operand, other: Operand) -> !LlvmBackendErr Operand {
+        let k = self.ty.*;
+        return error LlvmBackendErr.VerificationFailed while not (k matches .integer(_))
+            or kind_of(first) != k
+            or kind_of(other) != k;
+        let which: llvm_kit.Arithmetic = self.op.* match {
+            .wrapping_add => .add,
+            .wrapping_sub => .sub,
+            .wrapping_mul => .mul,
+            _ => return error LlvmBackendErr.UnsupportedIirOp,
+        }
+        self.writer.*.ir.math(which, first, other)
+    }
+
+    fn wrapping_shift(*self, first: Operand, other: Operand) -> !LlvmBackendErr Operand {
+        let k = self.ty.*;
+        return error LlvmBackendErr.VerificationFailed while not (k matches .integer(_))
+            or kind_of(first) != k
+            or not (kind_of(other) matches .integer(_));
+        let w = self.writer.*;
+        let m = w.frame.module.*;
+        let signed = m.signed(self.input_core(0usize)!);
+        let width = k.width(m.bits());
+        let count = w.ir.cast(other, .integer(64u32), false, false)!;
+        let adjusted = w.ir.math(.urem, count, w.ir.number(kind_of(count), width.as(u64)));
+        let which: llvm_kit.Arithmetic = when {
+            self.op.* == .wrapping_shl => .shl,
+            signed => .ashr,
+            else => .lshr,
+        }
+        w.ir.math(which, first, w.ir.cast(adjusted, k, false, false)!)
+    }
+
+    fn bitwise(*self, first: Operand, other: Operand) -> !LlvmBackendErr Operand {
+        let w = self.writer.*;
+        let op = self.op.*;
+        let shift = op == .bit_left or op == .bit_right or op == .bit_signed_right;
+        let offset = self.site.bindings.start_usize() + 3usize;
+        if shift and w.frame.unit.*.extra_slice()[offset].* == 0u32 {
+            let width = kind_of(first).width(w.frame.module.*.bits());
+            let _ = w.selection(other, null, 1u32, width)!;
+        }
+
+        let right = w.ir.cast(other, kind_of(first), false, false)!;
+        let which: llvm_kit.Arithmetic = op match {
+            .bit_and => .bit_and,
+            .bit_or => .bit_or,
+            .bit_xor => .bit_xor,
+            .bit_left => .shl,
+            .bit_right => .lshr,
+            .bit_signed_right => .ashr,
+            _ => return error LlvmBackendErr.UnsupportedIirOp,
+        }
+        w.ir.math(which, first, right)
+    }
+
+    fn overflow(*self, first: Operand) -> !LlvmBackendErr Operand {
+        let w = self.writer.*;
+        return error LlvmBackendErr.VerificationFailed while self.ty.* != .integer(1u32);
+        let signed = w.frame.module.*.signed(self.input_core(0usize)!);
+        let op: llvm_kit.Intrinsic = self.op.* match {
+            .scalar_add_overflow => if signed { .sadd_overflow } else { .uadd_overflow },
+            .scalar_sub_overflow => if signed { .ssub_overflow } else { .usub_overflow },
+            .scalar_mul_overflow => if signed { .smul_overflow } else { .umul_overflow },
+            _ => return error LlvmBackendErr.UnsupportedIirOp,
+        }
+        let pair = w.checked_arithmetic(op, first, self.arguments.*[1usize].*)!;
+        pair.overflow
+    }
+
+    fn mul_high(*self, a: Operand, b: Operand, signed: bool) -> !LlvmBackendErr Operand {
+        let w = self.writer.*;
+        return error LlvmBackendErr.VerificationFailed while kind_of(a) != kind_of(b)
+            or not (kind_of(a) matches .integer(_));
+        let width = kind_of(a).width(w.frame.module.*.bits());
+        return error LlvmBackendErr.VerificationFailed while width > 128u32;
+        let wide = LlvmTypeKind.integer(width * 2u32);
+        let product =
+            w.ir.math(.mul, w.ir.cast(a, wide, signed, signed)!, w.ir.cast(b, wide, signed, signed)!);
+        w.ir.cast(w.ir.math(.lshr, product, w.ir.number(wide, width.as(u64))), kind_of(a), false, false)
+    }
+}
