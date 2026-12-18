@@ -431,7 +431,11 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         }
         let explicit = self.kind(candidate) == .nf_call;
         let target = if explicit { self.child(head, 0usize)! } else { candidate }
-        let invoke = if self.kind(target) == .projection { self.method(target)! } else { Invocation { callee: self.check(target, null)! } }
+        let invoke = if self.kind(target) == .projection and not has(n.flags, 1u16) {
+            self.method(target)!
+        } else {
+            Invocation { callee: self.check(target, null)! }
+        }
         if invoke.dynamic {
             return error ElabErr.InvalidCall while explicit or trailing.is_some();
             return self.dynamic_call(n, self.node(target), invoke.callee);
@@ -671,4 +675,17 @@ test positional_type_arguments_bind_the_signature_in_declaration_order {
         _ => std.panic.panic("receiver position lost, {}", code),
     }
     std.panic.assert(expr_tests.program(unrelated, code.ref) matches error ElabErr.TypeMismatch);
+}
+
+test parentheses_preserve_field_invocation_over_a_same_named_method {
+    var code = 0u16;
+    let field = "struct Ops { step: fn(u32) -> u32, } impl Ops { fn step(self, n:bool) -> bool { n } } fn invoke(o:Ops) -> u32 { (o.step)(7u32) }";
+    let method = "struct Ops { step: fn(u32) -> u32, } impl Ops { fn step(self, n:bool) -> bool { n } } fn invoke(o:Ops) -> bool { o.step(true) }";
+    let f = expr_tests.program(field, code.ref).unwrap();
+    std.panic.assert(expr_tests.contains(f.ref, RawOp.FIELD));
+    let m = expr_tests.program(method, code.ref).unwrap();
+    std.panic.assert(not expr_tests.contains(m.ref, RawOp.FIELD));
+    let staged = "struct Ops { step: comptime fn(u32) -> u32, } comptime fn invoke(o:Ops) -> u32 { (o.step)(7u32) }";
+    let ct = expr_tests.program(staged, code.ref).unwrap();
+    std.panic.assert(expr_tests.contains(ct.ref, RawOp.FIELD));
 }

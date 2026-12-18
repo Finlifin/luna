@@ -75,6 +75,12 @@ where
         }
         frame.tag match {
             .expr_return or .expr_resume or .expr_continue or .expr_break => ast.focus_token(frame.node).is_some().select(1u16, 0u16),
+            -- Parentheses normally disappear during lowering. On a call
+            -- they distinguish a projected function value from a method.
+            .expr_call => {
+                let callee? = ast.child(frame.node, 0usize) else { return 0u16; }
+                (ast.tag(callee) == AstTag.expr_paren).select(1u16, 0u16)
+            },
             .expr_range or .pat_range => self.range_flags(frame.node),
             .param_node or .clause_param => {
                 let mode = self.parameter_mode(frame.node);
