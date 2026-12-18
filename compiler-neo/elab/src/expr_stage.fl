@@ -58,6 +58,31 @@ where
     }
 }
 
+-- Contract lowering also runs at the declaration barrier, before either
+-- argument slots or generic binders have values. A call owns the postorder
+-- interval since its mark. Inspect only that interval so earlier predicates
+-- cannot inhibit folding an independent, closed call.
+fn open_contract_call(fc: *Fcu<>, body: *BodyIr<>, mark: luna_body_ir.BodyMark) -> bool {
+    var dependent = false;
+    for i in mark.expr_len..body.expr_count() {
+        let id = ExprId.new(i.as(u32)).unwrap();
+        let view = BodyExprView<.body = body> { id: id }
+        view match {
+            .local_read(slot) => {
+                continue while slot.index() >= mark.local_len;
+                let local = body.locals_slice()[slot.index()].*;
+                return false while not local.is_param or not local.is_comptime;
+                dependent = true;
+            },
+            .constant(.type_value(t) or .comptime_value(t)) => {
+                dependent = dependent or not infra_rows.all_closed(fc.pool, [t.core].as_slice());
+            },
+            _ => {},
+        }
+    }
+    dependent
+}
+
 impl:staged Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     fn record_events(*self, events: *Vec<host.Event>) -> !ElabErr void {
         let u = self.unit.*;
@@ -100,6 +125,7 @@ impl:staged Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         let t = self.value_type(root);
         return error ElabErr.InvalidCall while t.has_runtime_env();
         return root while self.checking_inline.*;
+        return root while self.checking_contract.* and open_contract_call(fc, self.unit.*.body.body, mark);
         let term = self.fold_term(root)!;
         let u = self.unit.*;
 
