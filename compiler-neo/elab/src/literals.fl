@@ -215,6 +215,11 @@ impl:literals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         }
         if tag == .symbol {
             let sym? = n.name else { return error ElabErr.InvalidExpression; }
+            if want is t? do {
+                if self.nominal(t.core).is_some() {
+                    return self.constructor(n, t, sym, null);
+                }
+            }
             return self.emit(n, RawOp.LIT_SYM, sym.raw_u32().as(u64), ty(TermId.TY_SYMBOL));
         }
         let sym? = n.token else { return error ElabErr.InvalidExpression; }

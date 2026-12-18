@@ -54,6 +54,7 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         if end > 2usize and kind != HirPatTag.binding and self.kind(self.child(n, end - 1usize)!) == .block_expr {
             end -= 1usize;
             otherwise = self.check(self.child(n, end)!, null)!;
+            return error ElabErr.TypeMismatch while self.value_type(otherwise.unwrap()).core != TermId.TY_NORETURN;
         }
         return error ElabErr.InvalidDeclaration while end < 2usize or end > 3usize;
         var annotation: ?TypeRef = null;

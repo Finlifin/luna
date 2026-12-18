@@ -157,14 +157,14 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         }
         let id = self.child(n, 0usize)!;
         let (local, target) = self.writable_local(id)!;
+        let capture = self.capture(local);
         var value = self.check(self.child(n, 1usize)!, target)!;
         if tag == .assign_op {
-            let read = self.unit.*.body.local_read(local, .span = self.node(id).span)! {
-                _ => return error ElabErr.UnknownName,
-            }
+            let read = self.reference(id, self.node(id))!;
             value = self.apply_binary(n, read, value)!;
         }
-        self.emit(n, RawOp.ASSIGN_LOCAL, pack2(local.raw_u32(), value.raw_u32()), ty(TermId.TY_VOID))
+        let op = if capture.is_some() { RawOp.ASSIGN_CAPTURE } else { RawOp.ASSIGN_LOCAL }
+        self.emit(n, op, pack2(capture.unwrap_or(local.raw_u32()), value.raw_u32()), ty(TermId.TY_VOID))
     }
 }
 

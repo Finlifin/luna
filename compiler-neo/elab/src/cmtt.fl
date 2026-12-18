@@ -174,7 +174,11 @@ impl:code Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
 
     fn instantiate_quote(*self, n: HirNode, decl: DeclId, params: Slice<HirNodeId>, args: Slice<Argument>, result: TypeRef) -> !ElabErr ExprId {
         self.hole()!;
-        let entry = self.input.*.owner(decl).unwrap();
+        let previous = self.input.*;
+        var scope = previous.for_decl(decl).ok_or(ElabErr.InvalidDeclaration)!;
+        scope.default_owner = decl;
+        self.input.* = scope;
+        let entry = scope.owner(decl).unwrap();
         let source? = entry.body else { return error ElabErr.InvalidDeclaration; }
         let mark = self.unit.*.slots.len();
         let old_scope = self.scope_start.*;
@@ -199,6 +203,7 @@ impl:code Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             steps.push(self.emit(n, RawOp.LET, pack2(local.raw_u32(), value.raw_u32()), ty(TermId.TY_VOID)));
         }
         let body = self.check(source, result)!;
+        self.input.* = previous;
         let jump = self.emit(n, RawOp.BREAK, pack2(exit.raw_u32(), body.raw_u32() + 1u32), ty(TermId.TY_NORETURN));
         let joined = self.emit(n, RawOp.LOOP, pack2(exit.raw_u32(), jump.raw_u32()), result);
         self.returns.* = old_return;

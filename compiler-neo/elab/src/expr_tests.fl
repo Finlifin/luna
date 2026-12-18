@@ -466,3 +466,62 @@ test qualified_method_passes_interface_arguments_to_selection {
     std.panic.assert_eq(b.witnesses_slice().len(), 1usize);
     std.panic.assert(contains(b.ref, RawOp.CALL_TRAIT_WITNESS));
 }
+
+test alternative_slots_payload_names_and_diverging_let_else {
+    var code = 0u16;
+    let good =
+        program(
+            "enum Choice where T { one(T), two(T), } fn run() -> i32 { let a: Choice<i32> = .two(5); a match { .one(x) or .two(x) => x, } }",
+            code.ref,
+        )
+            .unwrap();
+    std.panic.assert_eq(good.locals_slice().len(), 2usize);
+    let missing = program("enum Choice { one(u32), two(u32), } fn run(a: Choice) -> u32 { a match { .one(x) or .two(y) => x, } }", code.ref);
+    std.panic.assert(missing matches error ElabErr.InvalidPattern);
+    let wrong = program("enum Choice { one(u32), two(bool), } fn run(a: Choice) -> u32 { a match { .one(x) or .two(x) => x, } }", code.ref);
+    std.panic.assert(wrong matches error ElabErr.TypeMismatch);
+    let named =
+        program(
+            "enum Choice where T { pair { x: bool, y: T, z: i32, }, } fn run() -> u32 { let a: Choice<u32> = .pair { y: 5, z: 3, x: true }; a match { .pair { z: _, y: n } => n, } }",
+            code.ref,
+        )
+            .unwrap();
+    std.panic.assert(contains(named.ref, RawOp.VARIANT));
+    let no = program("fn run(x: ?u32) -> u32 { let n? = x else { 0u32 }; n }", code.ref);
+    std.panic.assert(no matches error ElabErr.TypeMismatch);
+}
+
+test capture_writes_use_the_closure_slot {
+    var code = 0u16;
+    let body = program("fn run() -> u32 { var x = 3u32; let add = |y: u32| -> u32 { x += y; x }; add(1u32) }", code.ref).unwrap();
+    std.panic.assert(contains(body.ref, RawOp.CAPTURE_READ));
+    std.panic.assert(contains(body.ref, RawOp.ASSIGN_CAPTURE));
+    std.panic.assert(not contains(body.ref, RawOp.ASSIGN_LOCAL));
+}
+
+test comptime_receiver_writes_require_a_mutable_root {
+    var code = 0u16;
+    let bad =
+        program(
+            "struct Counter { n: u32, } impl Counter { comptime fn tick(self) { self.n += 1; } } comptime fn run() { let c = Counter { n: 0 }; c.tick(); }",
+            code.ref,
+        );
+    std.panic.assert(bad matches error ElabErr.InvalidExpression);
+    let good =
+        program(
+            "struct Counter { n: u32, } impl Counter { comptime fn read(self) -> u32 { self.n } } comptime fn run() -> u32 { let c = Counter { n: 4 }; c.read() }",
+            code.ref,
+        )
+            .unwrap();
+    std.panic.assert_eq(good.ty_of(good.root.unwrap()).unwrap().core, TermId.TY_U32);
+}
+
+test prefix_catch_does_not_supply_a_fallback {
+    var code = 0u16;
+    let missing =
+        program(
+            "enum ReadErr { Empty, Bad, } fn read() -> !ReadErr u32 { 1 } fn run() -> u32 { read()! { catch _ => 7u32, ReadErr.Empty => 0, } }",
+            code.ref,
+        );
+    std.panic.assert(missing matches error ElabErr.NotExhaustive);
+}

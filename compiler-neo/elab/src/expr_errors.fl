@@ -1,7 +1,7 @@
 {-
     Error elimination evaluates a successful input directly. An error
-    runs the optional prefix catch, then the payload plan, then the suffix
-    catch on normal completion. Both catches bind the full input result.
+    runs the optional prefix catch, then the payload plan or a suffix
+    catch if no arm matches. Both catches bind the full input result.
     Packet: [pre_pat?,pre_body?,post_pat?,post_body?,count,(error,plan?)...].
     A failed plan without a suffix catch propagates to the checked return row.
 -}
@@ -47,14 +47,32 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             var words = Vec<BodyOperand>.new();
             words.push(.word(index));
             words.push(.word(count.as(u32)));
+            var values = Vec<?ExprId>.new();
+            var steps = Vec<ExprId>.new();
             for i in 0usize..count {
-                let file = self.input.*.for_decl(id).ok_or(ElabErr.UnknownName)!;
-                let field = file.hir.edge(entry.children, i).ok_or(ElabErr.InvalidCall)!;
-                let kind = ty(patterns.payload_type(fc, file, id, field)!);
-                let value = self.check(self.child(call, i + 1usize)!, kind)!;
-                words.push(.expr(value));
+                values.push(null);
             }
-            return self.packet(n, RawOp.VARIANT, .decl(id), words.as_slice(), t);
+            for i in 0usize..count {
+                var source = self.child(call, i + 1usize)!;
+                var at = i;
+                if entry.flags == 2u16 {
+                    let field = self.node(source);
+                    at = self.payload_index(id, entry, field.name.ok_or(ElabErr.InvalidCall)!)!;
+                    source = self.child(field, 0usize)!;
+                }
+                return error ElabErr.InvalidCall while values.get(at).unwrap().is_some();
+                let kind = self.payload_field(t, id, entry, at)!;
+                var value = self.check(source, kind)!;
+                if entry.flags == 2u16 {
+                    value = self.materialize(n, value)!.append(steps.ref);
+                }
+                values[at].* = value;
+            }
+            for i in 0usize..count {
+                words.push(.expr(values.get(i).unwrap().ok_or(ElabErr.InvalidCall)!));
+            }
+            let value = self.packet(n, RawOp.VARIANT, .decl(id), words.as_slice(), t)!;
+            return self.finish_steps(n, steps.as_slice(), value);
         }
         return error ElabErr.InvalidCall while count != 0usize;
         self.emit(n, RawOp.VARIANT_UNIT, pack2(id.raw_u32(), index), t)
@@ -121,7 +139,8 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         return error ElabErr.InvalidType while fc.pool.tag_of(row.core) != RawTermTag.ERROR_QUALIFIED;
         let out = self.operand_type(row).unwrap();
         let end = n.children.len_usize();
-        var catches = Vec<HirNodeId>.new();
+        var before: ?HirNodeId = null;
+        var post: ?HirNodeId = null;
         var indices = Vec<HirNodeId>.new();
         var predicates = Vec<?DeclId>.new();
         for i in 1usize..end {
@@ -129,7 +148,11 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             let arm = self.node(arm_id);
             if arm.element matches .clause(.catch_arm) {
                 return error ElabErr.InvalidPattern while i != 1usize and i + 1usize != end;
-                catches.push(arm_id);
+                if i + 1usize == end {
+                    post = arm_id;
+                } else {
+                    before = arm_id;
+                }
                 continue;
             }
             let filter_decl = self.error_head(self.child(arm, 0usize)!)!;
@@ -140,8 +163,7 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             predicates.push(filter_decl);
         }
         var packet = Vec<BodyOperand>.new();
-        let post = catches.pop();
-        self.catch_arm(catches.pop(), row, null, packet.ref)!;
+        self.catch_arm(before, row, null, packet.ref)!;
         self.catch_arm(post, row, out, packet.ref)!;
         let count = fc.pool.extra_slice(row.core).len_usize();
         packet.push(.word((count - 2usize).as(u32)));
@@ -156,8 +178,7 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 continue while named.is_some() and named != decl;
                 let arm = self.node(indices.get(j).unwrap());
                 let p = self.pattern(self.child(arm, 0usize)!, ty(error_type), domains.ref)!;
-                let target: ?TypeRef = if post.is_some() { null } else { out }
-                let body = self.check(self.child(arm, 1usize)!, target)!;
+                let body = self.check(self.child(arm, 1usize)!, out)!;
                 branches.push(MatchArm { pattern: p, body: body });
                 self.unit.*.slots.truncate(mark);
             }

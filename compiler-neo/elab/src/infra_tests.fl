@@ -693,3 +693,26 @@ test pure_calls_require_concrete_arguments_and_respect_explicit_defer {
     let result = TermId.from_raw(pool.extra_word(pending, 0usize).unwrap()).unwrap();
     std.panic.assert_eq(pool.tag_of(result), RawTermTag.COMPTIME_CALL);
 }
+
+test effect_and_quote_lookup_switch_to_the_defining_file {
+    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var files = Vec<luna_hir.FileHir<>>.new();
+    files.push(frontend("pub fn run() -> #ask u32 { twice(ask(1)#) }", fc.ref.strings));
+    files.push(frontend("pub effect ask(n:u32) -> u32; pub quote fn twice(x:u32) -> u32 { x + x }", fc.ref.strings));
+    var ranges = Vec<luna_base.ExtraSlice>.new();
+    for i in 0usize..files.len() {
+        ranges.push(ingest_file(fc.ref, files[i]));
+    }
+    var input = UnitInput.new(files[0usize], ranges.get(0usize).unwrap()).unwrap();
+    input.files = files.as_slice();
+    input.ranges = ranges.as_slice();
+    var pt = PerThread<fc.ref>.new(0u8);
+    register(input.for_decl(DeclId.new(ranges.get(1usize).unwrap().start).unwrap()).unwrap(), pt.ref);
+    register(input, pt.ref);
+    let body = freeze.elaborate_fn_body(pt.ref, input, input.decl(0usize).unwrap())# {
+        emit_diag(_) => std.panic.panic("cross-file elaboration"),
+    }
+    let ir = body.unwrap();
+    std.panic.assert(expr_tests.contains(ir.ref, luna_body_ir.RawOp.EFFECT_REQUEST));
+    std.panic.assert(expr_tests.contains(ir.ref, luna_body_ir.RawOp.INT_ADD));
+}

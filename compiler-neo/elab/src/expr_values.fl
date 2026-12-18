@@ -114,7 +114,11 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         keys
     }
 
-    fn product(*self, n: HirNode) -> !ElabErr ExprId {
+    fn product(*self, n: HirNode, want: ?TypeRef) -> !ElabErr ExprId {
+        let head = self.child(n, 0usize)!;
+        if self.kind(head) == .symbol {
+            return self.constructor(n, want.ok_or(ElabErr.InvalidType)!, self.node(head).name.ok_or(ElabErr.InvalidCall)!, n);
+        }
         let annotation = self.local_type(self.child(n, 0usize)!)!;
         self.record(n, 1usize, annotation)
     }

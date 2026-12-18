@@ -1,7 +1,7 @@
 use exprs.{Expressions, encoded, ty}
 use literals.{character, int_info, integer}
 use luna_base.{DeclId, SymId}
-use luna_body_ir.{BodyOperand, ExprId, MatchArm, PatId, RawOp, RawPatOp, VariantDomain, WitnessIdx, pack2, pack_sub}
+use luna_body_ir.{BodyOperand, ExprId, LocalIdx, MatchArm, PatId, RawOp, RawPatOp, VariantDomain, WitnessIdx, pack2, pack_sub}
 use luna_fcu.Fcu;
 use luna_hir.{HirExprTag, HirNode, HirNodeId, HirPatTag}
 use luna_pool.{RawTermTag, TermId, TypeRef}
@@ -19,7 +19,78 @@ fn payload_type(fc: *Fcu<>, file: input.UnitInput, decl: DeclId, edge: HirNodeId
     sigs.resolve_type(fc, file, decl, node)
 }
 
+-- The first alternative owns the locals. Later alternatives rebind
+-- those slots in their own lexical order and must use each exactly once.
+struct Alternatives {
+    start: usize,
+    end: usize,
+}
+
+derive Copy, Clone for Alternatives;
+
 impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
+    fn pattern_slot(*self, name: SymId, subject: TypeRef) -> !ElabErr LocalIdx {
+        let scope? = self.alternatives.* else { return self.declare(name, subject, false, false); }
+        let u = self.unit.*;
+
+        for i in scope.start..scope.end {
+            let slot = u.slots.get(i).unwrap();
+            let meta = u.body.body.locals_slice()[slot.index()].*;
+            continue while meta.name != name;
+            return error ElabErr.TypeMismatch while meta.ty != subject;
+            for j in scope.end..u.slots.len() {
+                return error ElabErr.InvalidPattern while u.slots.get(j) == slot;
+            }
+            u.slots.push(slot);
+            return slot;
+        }
+        error ElabErr.InvalidPattern
+    }
+
+    fn alternatives_pattern(*self, n: HirNode, subject: TypeRef, domains: *Vec<VariantDomain>) -> !ElabErr PatId {
+        let u = self.unit.*;
+        let outer = self.alternatives.*;
+        let start = u.slots.len();
+        var parts = Vec<PatId>.new();
+        parts.push(self.pattern(self.child(n, 0usize)!, subject, domains)!);
+        let end = u.slots.len();
+        let locals = u.body.body.locals_slice();
+        for i in start..end {
+            let name = locals[u.slots.get(i).unwrap().index()].name.*;
+            for j in start..i {
+                return error ElabErr.InvalidPattern while locals[u.slots.get(j).unwrap().index()].name.* == name;
+            }
+        }
+        self.alternatives.* = Alternatives { start: start, end: end }
+        for i in 1usize..n.children.len_usize() {
+            let part = self.pattern(self.child(n, i)!, subject, domains)!;
+            return error ElabErr.InvalidPattern while u.slots.len() - end != end - start;
+            u.slots.truncate(end);
+            parts.push(part);
+        }
+        self.alternatives.* = outer;
+        u.body.or_pattern(parts.as_slice(), .span = n.span)! {
+            _ => return error ElabErr.InvalidPattern,
+        }
+    }
+
+    fn payload_field(*self, t: TypeRef, decl: DeclId, v: HirNode, index: usize) -> !ElabErr TypeRef {
+        let source = self.input.*.for_decl(decl).ok_or(ElabErr.UnknownName)!;
+        let field = source.hir.edge(v.children, index).ok_or(ElabErr.InvalidPattern)!;
+        let raw = payload_type(fc, source, decl, field)!;
+        let args = self.nominal_arguments(t)!;
+        fc.pool.try_instantiate(TypeRef.with_env(raw, t.env), args.as_slice()).unwrap()
+    }
+
+    fn payload_index(*self, decl: DeclId, v: HirNode, key: SymId) -> !ElabErr usize {
+        let source = self.input.*.for_decl(decl).ok_or(ElabErr.UnknownName)!;
+        for i in 0usize..v.children.len_usize() {
+            let field = source.hir.edge(v.children, i).ok_or(ElabErr.InvalidPattern)!;
+            return i while source.hir.node(field).unwrap().name == key;
+        }
+        error ElabErr.InvalidPattern
+    }
+
     fn nominal(*self, value: TermId) -> ?DeclId {
         let head = fc.pool.tag_of(value);
         return DeclId.new(fc.pool.data_of(value)) while head == RawTermTag.NOMINAL_NULLARY;
@@ -129,16 +200,38 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         if not found {
             domains.push(VariantDomain { decl: decl, tag_count: count, witness: witness, stable: stable });
         }
-        let source = self.input.*.for_decl(decl).unwrap();
-        var args = Vec<PatId>.new();
-        for i in 1usize..n.children.len_usize() {
-            let field = source.hir.edge(v.children, i - 1usize).ok_or(ElabErr.InvalidPattern)!;
-            let field_type = payload_type(fc, source, decl, field)!;
-            let child = self.child(n, i)!;
-            let p = self.pattern(child, ty(field_type), domains)!;
-            args.push(p);
+        let named = kind == .app_struct;
+        return error ElabErr.InvalidPattern while named != (v.flags == 2u16);
+        var fields = Vec<?PatId>.new();
+        for i in 0usize..v.children.len_usize() {
+            fields.push(null);
         }
-        return error ElabErr.InvalidPattern while args.len() != v.children.len_usize();
+        for i in 1usize..n.children.len_usize() {
+            var child = self.child(n, i)!;
+            var at = i - 1usize;
+            if named {
+                let property = self.node(child);
+                let .pattern(p) = property.element else { return error ElabErr.InvalidPattern; }
+                let tag = self.input.hir.*.pat_tag(p).unwrap();
+                continue while tag == .struct_rest and property.children.is_empty();
+                at = self.payload_index(decl, v, property.name.ok_or(ElabErr.InvalidPattern)!)!;
+                if tag == .property {
+                    child = self.child(property, 0usize)!;
+                }
+            }
+            return error ElabErr.InvalidPattern while at >= fields.len() or fields.get(at).unwrap().is_some();
+            let t = self.payload_field(tags, decl, v, at)!;
+            fields[at].* = self.pattern(child, t, domains)!;
+        }
+        var args = Vec<PatId>.new();
+        for i in 0usize..fields.len() {
+            if fields.get(i).unwrap() is item? do {
+                args.push(item);
+            } else {
+                return error ElabErr.InvalidPattern while not named;
+                args.push(self.unit.*.body.push_pattern(RawPatOp.WILD, 0u64, .span = n.span));
+            }
+        }
         self.unit.*.body.variant_pattern(decl, index, args.as_slice(), .span = n.span)! {
             _ => return error ElabErr.InvalidPattern,
         }
@@ -180,7 +273,7 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
             .wild => self.unit.*.body.push_pattern(RawPatOp.WILD, 0u64, .span = n.span),
             .binding or .as_bind => {
                 let name? = n.name else { return error ElabErr.InvalidPattern; }
-                let slot = self.declare(name, subject, false, false)!;
+                let slot = self.pattern_slot(name, subject)!;
                 let inner = if n.children.is_empty() {
                     self.unit.*.body.push_pattern(RawPatOp.WILD, 0u64, .span = n.span)
                 } else {
@@ -202,16 +295,7 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
             .const_pat => self.constant_pattern(n, subject)!,
             .projection => { self.variant_pattern(n, .symbol, subject, domains)! },
             .symbol or .app_tuple or .app_struct => self.variant_pattern(n, kind, subject, domains)!,
-            .or_pat => {
-                var parts = Vec<PatId>.new();
-                for i in 0usize..n.children.len_usize() {
-                    let part = self.pattern(self.child(n, i)!, subject, domains)!;
-                    parts.push(part);
-                }
-                self.unit.*.body.or_pattern(parts.as_slice(), .span = n.span)! {
-                    _ => return error ElabErr.InvalidPattern,
-                }
-            },
+            .or_pat => self.alternatives_pattern(n, subject, domains)!,
             .guard_pat => {
                 let inner = self.pattern(self.child(n, 0usize)!, subject, domains)!;
                 let guard = self.check(self.child(n, 1usize)!, ty(TermId.TY_BOOL))!;

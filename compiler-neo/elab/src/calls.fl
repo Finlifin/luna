@@ -64,6 +64,21 @@ fn temporary_receiver(body: *BodyIr<>, id: ExprId) -> !ElabErr bool {
     error ElabErr.InvalidCall
 }
 
+-- A comptime receiver is a value reference. Require a writable root
+-- when the method assigns that reference or any of its projections.
+fn receiver_place(file: UnitInput, id: HirNodeId) -> bool {
+    var cur = id;
+    while true {
+        let .expr(e) = file.hir.element(cur).unwrap() else { return false; }
+        let tag = file.hir.expr_tag(e).unwrap();
+        return true while tag == .self_value;
+        return false while tag != .projection and tag != .index_expr;
+        let child? = file.hir.child(cur, 0usize) else { return false; }
+        cur = child;
+    }
+    false
+}
+
 fn parameter_at(items: Slice<Argument>, index: usize) -> bool {
     for i in 0usize..items.len() {
         return true while items[i].index.* == index;
@@ -82,6 +97,67 @@ fn await_solution(inf: *InferenceArena<>, meta: MetaId, key: WaitKey, seen: u64)
 }
 
 impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
+    fn mutates_receiver(*self, file: UnitInput, id: HirNodeId, parent: ?DeclId, seen: *Vec<DeclId>, depth: u32) -> !ElabErr bool {
+        self.unit.*.budgets.spend(1u64)!;
+        return error ElabErr.BudgetExhausted while depth >= 256u32;
+        let n = file.hir.node(id).ok_or(ElabErr.InvalidDeclaration)!;
+        if n.element is .expr(e) do {
+            let tag = file.hir.expr_tag(e).unwrap();
+            if tag == .assign or tag == .assign_op {
+                return true while receiver_place(file, file.hir.child(id, 0usize).unwrap());
+            }
+            if tag == .call and parent.is_some() {
+                let head = file.hir.child(id, 0usize).unwrap();
+                if file.hir.element(head) is .expr(p)? do {
+                    if file.hir.expr_tag(p) == .projection and receiver_place(file, file.hir.child(head, 0usize).unwrap()) {
+                        let name = file.hir.node(head).unwrap().name.ok_or(ElabErr.InvalidCall)!;
+                        if self.method_id(parent.unwrap(), name) is method? do {
+                            return true while self.writes_self(method, seen, depth + 1u32)!;
+                        }
+                    }
+                }
+            }
+        }
+        for i in 0usize..n.children.len_usize() {
+            let child = file.hir.child(id, i).ok_or(ElabErr.InvalidDeclaration)!;
+            return true while self.mutates_receiver(file, child, parent, seen, depth + 1u32)!;
+        }
+        false
+    }
+
+    fn writes_self(*self, id: DeclId, seen: *Vec<DeclId>, depth: u32) -> !ElabErr bool {
+        for j in 0usize..seen.len() {
+            return false while seen.get(j) == id;
+        }
+        seen.push(id);
+        let file = self.input.*.for_decl(id).ok_or(ElabErr.InvalidDeclaration)!;
+        let owner = file.owner(id).unwrap();
+        let body? = owner.body else { return true; }
+        let parent = if owner.lexical_parent is p? do { file.relocate(p) } else { null }
+        self.mutates_receiver(file, body, parent, seen, depth)
+    }
+
+    fn require_writable_receiver(*self, receiver: ExprId, id: DeclId) -> !ElabErr void {
+        let body = self.unit.*.body.body;
+        var place = receiver;
+        while true {
+            let view = BodyExprView<.body = body> { id: place }
+            place = view match {
+                .local_read(local) => {
+                    let meta = body.locals_slice()[local.index()].*;
+                    return while meta.is_mutable or (meta.is_param and meta.is_comptime and fc.strings.get(meta.name) == "self");
+                    var seen = Vec<DeclId>.new();
+                    return error ElabErr.InvalidExpression while self.writes_self(id, seen.ref, 0u32)!;
+                    return;
+                },
+                .aggregate(.field { op: _, value, index: _ })
+                or .aggregate(.named { value, name: _ })
+                or .memory(.index { value, index: _ }) => value,
+                _ => return,
+            }
+        }
+    }
+
     fn signature_term(*self, sig: TermId, slot: usize) -> !ElabErr TermId {
         let raw? = fc.pool.extra_word(sig, slot) else { return error ElabErr.InvalidCall; }
         TermId.from_raw(raw).ok_or(ElabErr.InvalidType)
@@ -290,6 +366,9 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     fn call(*self, n: HirNode, want: ?TypeRef, trailing: ?HirNodeId) -> !ElabErr ExprId {
         let candidate = self.child(n, 0usize)!;
         let head = self.node(candidate);
+        if self.kind(candidate) == .symbol {
+            return self.constructor(n, want.ok_or(ElabErr.InvalidType)!, head.name.ok_or(ElabErr.InvalidCall)!, n);
+        }
         let explicit = self.kind(candidate) == .nf_call;
         let target = if explicit { self.child(head, 0usize)! } else { candidate }
         let invoke = if self.kind(target) == .projection { self.method(self.node(target))! } else { Invocation { callee: self.check(target, null)! } }
@@ -314,6 +393,9 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             return error ElabErr.InvalidCall while count == 0usize;
             let formal = self.signature_term(sig, 2usize)!;
             self.infer_argument(formal, self.value_type(receiver), metas, env)!;
+            if invoke.by_ref {
+                self.require_writable_receiver(receiver, target_decl.ok_or(ElabErr.InvalidCall)!)!;
+            }
             args.push(Argument { source: target, index: 0usize, value: receiver, by_ref: invoke.by_ref });
         }
         if trailing is closure? do {
@@ -376,7 +458,7 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         let out? = self.apply_type(result, metas, env) else { return error ElabErr.UnresolvedMandatoryObligation; }
         if target_decl.is_some() and invoke.witness.is_none() {
             let decl = target_decl.unwrap();
-            if self.input.*.owner(decl) is item? do {
+            if clauses.input.owner(decl) is item? do {
                 if item.modifiers.is_quote {
                     return self.instantiate_quote(n, decl, params, args.as_slice(), out);
                 }

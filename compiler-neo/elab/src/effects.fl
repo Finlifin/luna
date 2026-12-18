@@ -59,7 +59,7 @@ fn operation_shape(fc: *Fcu<>, input: UnitInput, id: DeclId) -> !ElabErr Tuple<u
 
 impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     fn operation(*self, id: DeclId) -> !ElabErr Operation {
-        let item? = self.input.*.owner(id) else { return error ElabErr.InvalidDeclaration; }
+        let item? = self.input.*.for_decl(id).ok_or(ElabErr.InvalidDeclaration)!.owner(id) else { return error ElabErr.InvalidDeclaration; }
         return error ElabErr.InvalidCall while item.item_tag != .effect_def;
         let sig? = self.callable(self.signature(id)!) else { return error ElabErr.InvalidType; }
         let (abi, count, continuation) = operation_shape(fc, self.input.*.for_decl(id).ok_or(ElabErr.InvalidDeclaration)!, id)!;
@@ -142,7 +142,8 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         let name = self.node(head).name.unwrap_or(SymId.EMPTY);
         return null while self.local(name).is_some();
         let d? = sigs.reference(fc, self.input.*, head, name) else { return null; }
-        let owner? = self.input.*.owner(d) else { return null; }
+        let scope? = self.input.*.for_decl(d) else { return null; }
+        let owner? = scope.owner(d) else { return null; }
         return null while owner.item_tag != .effect_def;
         self.operation(d)!
     }
