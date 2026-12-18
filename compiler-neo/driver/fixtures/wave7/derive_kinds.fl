@@ -1,0 +1,31 @@
+trait Code {
+    fn code(*self) -> usize;
+}
+
+derive fn by_kind for Code
+where
+    requires Type.predicates.is_struct(Self) or Type.predicates.is_enum(Self),
+{
+    fn code(*self) -> usize {
+        inline if Type.predicates.is_struct(Self) { 41usize } else { meta.enum_variant_index(self) }
+    }
+}
+
+struct Record {
+    n: i32,
+}
+
+enum Choice {
+    first,
+    second,
+}
+
+derive Code.use(by_kind) for Record;
+derive Code.use(by_kind) for Choice;
+
+pub fn main() -> i32 {
+    let r = Record { n: 1i32 }
+    let c = Choice.second;
+    let value = r.code() + c.code();
+    value.as(i32)
+}

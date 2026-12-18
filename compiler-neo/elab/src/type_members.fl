@@ -19,6 +19,7 @@ enum TypeMember {
 
 derive Clone, Copy, Eq for TypeMember;
 
+const ENUM_KIND: u32 = 24u32;
 const PRODUCT: u32 = 29u32;
 
 fn type_receiver(b: *Binder, root: HirNodeId) -> !ElabErr bool {
@@ -48,7 +49,7 @@ fn predicate_axis(s: str) -> ?u32 {
         "is_unsigned_integer" => 21u32,
         "is_float" => 22u32,
         "is_struct" => 23u32,
-        "is_enum" => 24u32,
+        "is_enum" => ENUM_KIND,
         "is_newtype" => 25u32,
         "is_anonymous_record" => 26u32,
         "is_union" => 27u32,

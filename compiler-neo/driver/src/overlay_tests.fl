@@ -518,3 +518,20 @@ test opaque_closure_results_keep_only_their_declared_or_owned_origins {
         }
     }
 }
+
+test inline_deriver_cannot_apply_subject_guards_to_unrelated_operands {
+    let path = std.fmt.format("/tmp/luna-shape-guard-{}.fl", std.process.id());
+    let req = SemanticRequest { path: path.as_str(), sysroot: "compiler-neo/driver/fixtures/wave5/sysroot" }
+    var engine = DriverEngine<>.new(SessionOptions.default_options());
+    let source =
+        "trait Code { fn code(*self) -> usize; } "
+        "derive fn by_kind for Code where requires Type.predicates.is_struct(Self) or "
+        "Type.predicates.is_enum(Self) { fn code(*self) -> usize { "
+        "inline if Type.predicates.is_struct(Self) { 42usize } else { "
+        "meta.enum_variant_index((1i32).ref) } } } "
+        "struct Record {} derive Code.use(by_kind) for Record;";
+    engine.set_overlay(req.path, source).unwrap();
+    let rejected = engine.execute_semantic(.check_cmd, req).unwrap();
+    std.panic.assert_eq(rejected.exit_code, 1i32);
+    std.panic.assert_eq(rejected.diagnostics[0usize].code.*.number, 2202u16);
+}

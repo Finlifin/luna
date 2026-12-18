@@ -1193,6 +1193,18 @@ fn check_branch(
             state.tuple_domains.truncate(depth);
             return branch;
         }
+        if state.observing_inline.* and op == RawOp.type_kind {
+            let subject? = compared_type(state, operand) else { return state.check(item, want); }
+            let depth = state.shape_tests.len();
+            state
+                .shape_tests
+                .push(
+                    shape_guards.Test { subject: subject, axis: selector.as(u32) + 16u32, positive: truth },
+                );
+            let branch = state.check(item, want);
+            state.shape_tests.truncate(depth);
+            return branch;
+        }
     }
 
     if state.predicate_comparison(condition) is comparison? do {

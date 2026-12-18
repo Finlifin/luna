@@ -1,0 +1,91 @@
+{-
+    Definition checking visits both arms of an inline selector. A deriver
+    is checked under its admitted subject kinds, even though its method
+    already has a concrete receiver. Eliminate alternatives excluded by
+    the selector only for the duration of that observation.
+-}
+use exprs.Expressions;
+use luna_fcu.Fcu;
+use luna_hir.HirNodeId;
+use luna_pool.TermId;
+use sigs.Binder;
+use std.prelude.*;
+
+struct Test {
+    subject: TermId,
+    axis: u32,
+    positive: bool,
+}
+
+derive Clone, Copy for Test;
+
+enum Evidence {
+    excluded,
+    implied,
+    unknown,
+}
+
+derive Clone, Copy, Eq for Evidence;
+
+fn remaining(b: *Binder, id: HirNodeId, fact: Test, target: u32, depth: u32) -> Evidence {
+    return .unknown while depth >= 64u32;
+    let file = b.input.*;
+    let .expr(e)? = file.hir.element(id) else { return .unknown; }
+    let h = file.hir;
+    if h.expr_tag(e) == .binary {
+        let token? = h.node(id).unwrap().token else { return .unknown; }
+        let op = b.fc.*.strings.get(token).unwrap_or("");
+        return .unknown while op != "or" and op != "and";
+        let lhs? = h.child(id, 0usize) else { return .unknown; }
+        let rhs? = h.child(id, 1usize) else { return .unknown; }
+        let left = remaining(b, lhs, fact, target, depth + 1u32);
+        let right = remaining(b, rhs, fact, target, depth + 1u32);
+        if op == "or" {
+            return right while left == .excluded;
+            return left while right == .excluded or left == right;
+            return .unknown;
+        }
+        return .excluded while left == .excluded or right == .excluded;
+        return .implied while left == .implied or right == .implied;
+        return .unknown;
+    }
+    return .unknown while h.expr_tag(e) != .call;
+    let head? = h.child(id, 0usize) else { return .unknown; }
+    let member = type_members.resolve(b, head)! {
+        _ => return .unknown,
+    }
+    let .test_type(axis)? = member else { return .unknown; }
+    let child? = h.child(id, 1usize) else { return .unknown; }
+    return .unknown while b.resolve(child).ok() != fact.subject;
+    return .excluded while axis == fact.axis and not fact.positive;
+    if axis == target { .implied } else { .unknown }
+}
+
+fn admits(
+    state: *Expressions<fc, Phase>,
+    subject: TermId,
+    axis: u32,
+) -> bool where quote fc: *Fcu, Phase: Type {
+    return false while not state.observing_inline.*;
+    let file = state.input.*;
+    let method? = file.owner(state.source_owner()) else { return false; }
+    let outer? = method.lexical_parent else { return false; }
+    let parent? = file.relocate(outer) else { return false; }
+    var binder = Binder.open(fc, file, parent)! {
+        _ => return false,
+    }
+    let root = binder.owner.node;
+    for i in 0usize..state.shape_tests.len() {
+        let fact = state.shape_tests.get(i).unwrap();
+        continue while fact.subject != subject;
+        for j in 0usize..file.hir.node(root).unwrap().children.len_usize() {
+            let guard = file.hir.child(root, j).unwrap();
+            continue while not (file.hir.element(guard) matches .clause(.derivation_guard)?);
+            for k in 0usize..file.hir.node(guard).unwrap().children.len_usize() {
+                let p = file.hir.child(guard, k).unwrap();
+                return true while remaining(binder.ref, p, fact, axis, 0u32) == .implied;
+            }
+        }
+    }
+    false
+}

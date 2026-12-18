@@ -36,6 +36,7 @@ struct Expressions where quote fc: *Fcu, OwnerPhase: Type {
     resume_type: ?TypeRef = null,
     site: HirNodeId,
     indices: Vec<expr_iteration.InlineIndex> = Vec<expr_iteration.InlineIndex>.new(),
+    shape_tests: Vec<shape_guards.Test> = Vec<shape_guards.Test>.new(),
     tuple_domains: Vec<TermId> = Vec<TermId>.new(),
     field_defaults: Vec<Tuple<TypeRef, SymId>> = Vec<Tuple<TypeRef, SymId>>.new(),
     quote_scope: ?cmtt.QuoteScope = null,

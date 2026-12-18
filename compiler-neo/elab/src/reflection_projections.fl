@@ -137,7 +137,8 @@ fn variant_index(
         let decl = state.nominal(owner.core).ok_or(ElabErr.TypeMismatch)!;
         let file = state.input.*.for_decl(decl).ok_or(ElabErr.InvalidDeclaration)!;
         let item = file.owner(decl).ok_or(ElabErr.InvalidDeclaration)!;
-        return error ElabErr.TypeMismatch while item.item_tag != .enum_def;
+        return error ElabErr.TypeMismatch while item.item_tag != .enum_def
+            and not shape_guards.admits(state, owner.core, type_members.ENUM_KIND);
     }
     let data = luna_body_ir.pack_sub(RawOp.ENUM_VARIANT_INDEX_PTR, ptr.raw_u32());
     state.emit(n, RawOp.reflect_unary, data, result)
