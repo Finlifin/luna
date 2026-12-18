@@ -142,6 +142,88 @@ impl:bits Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         (lo, hi)
     }
 
+    -- A writable selection is rooted at its original place. In contrast,
+    -- assigning through a saved BitVec can only change the saved local.
+    fn bit_store(*self, n: HirNode, access: HirNode, root: HirNodeId) -> !ElabErr ExprId {
+        return error ElabErr.InvalidExpression while access.children.len != 2u32;
+        let index = self.child(access, 1usize)!;
+        var fields = Vec<expr_values.Field>.new();
+        var local: ?luna_body_ir.LocalIdx = null;
+        var pointer: ?ExprId = null;
+        let storage = if self.kind(root) == .deref {
+            let value = self.check(self.child(self.node(root), 0usize)!, null)!;
+            pointer = value;
+            self.pointee(self.value_type(value)).ok_or(ElabErr.InvalidExpression)!
+        } else {
+            let (slot, t) = if self.kind(root) == .projection { self.place_root(root, fields.ref)! } else { self.writable_local(root)! }
+            return error ElabErr.InvalidExpression while self.capture(slot).is_some();
+            local = slot;
+            t
+        }
+        return error ElabErr.InvalidType while storage.core == TermId.TY_CHAR or storage.has_runtime_env();
+        if self.nominal(storage.core).is_some() {
+            let owner = self.input.*.owner(self.source_owner()).ok_or(ElabErr.InvalidDeclaration)!;
+            return error ElabErr.InvalidExpression while self.unsafe_scope.* != self.frames.len()
+                and not (owner.modifiers.is_unsafe and self.frames.is_empty());
+        }
+        let width = self.bit_width(storage)!;
+        var dynamic: ?ExprId = null;
+        let (lo, hi) = if self.kind(index) == .range_expr {
+            self.bit_slice(self.node(index), width)!
+        } else {
+            let offset = self.check(index, ty(TermId.TY_USIZE))!;
+            if literals.literal_index(self.unit.*.body.body, offset) is i? do {
+                return error ElabErr.InvalidExpression while i >= width.as(u64);
+                (i.as(u32), i.as(u32) + 1u32)
+            } else {
+                dynamic = offset;
+                (0u32, 1u32)
+            }
+        }
+        let rhs = self.check(self.child(n, 1usize)!, self.bit_domain(hi - lo))!;
+        var words = Vec<BodyOperand>.new();
+        let out = ty(TermId.TY_VOID);
+        if local is slot? do {
+            words.push(.ty(storage));
+            if dynamic.is_none() {
+                words.push(.word(lo));
+                words.push(.word(hi));
+            }
+            words.push(.local(slot));
+            words.push(.word(fields.len().as(u32)));
+            if dynamic.is_some() {
+                words.push(.word(1u32));
+            }
+            for i in 0usize..fields.len() {
+                let field = fields.get(i).unwrap();
+                if field.decl is d? do {
+                    words.push(.decl(d));
+                } else {
+                    words.push(.absent);
+                }
+                words.push(.word(field.index.as(u32)));
+            }
+            if dynamic.is_none() {
+                return self.packet(n, RawOp.BIT_ASSIGN, .expr(rhs), words.as_slice(), out);
+            }
+        } else {
+            words.push(.expr(rhs));
+            words.push(.word(1u32));
+        }
+        if dynamic is offset? do {
+            words.push(.word(1u32));
+            words.push(.expr(offset));
+        } else {
+            words.push(.word(0u32));
+            words.push(.word(lo));
+            words.push(.word(hi));
+        }
+        if pointer is p? do {
+            return self.packet(n, RawOp.BIT_WRITE_PTR, .expr(p), words.as_slice(), out);
+        }
+        self.packet(n, RawOp.BIT_UPDATE, .expr(rhs), words.as_slice(), out)
+    }
+
     fn bit_access(*self, n: HirNode, base: ExprId) -> !ElabErr ExprId {
         let position = self.child(n, 1usize)!;
         let width = fc.pool.data_of(self.value_type(base).core);
@@ -180,4 +262,22 @@ test bitvec_zero_extension_and_reinterpretation_reach_the_vm {
     var code = 0u16;
     let body = expr_tests.program("fn run() -> u32 { inline if 0xFAu8'bitvec[0..4].as(u16) == 10u16 { 42u32 } else { 0u32 } }", code.ref).unwrap();
     std.panic.assert_eq(literals.literal_index(body.ref, ExprId.new(0u32).unwrap()).unwrap(), 42u64);
+}
+
+test bitvec_writes_preserve_snapshots_and_check_place_authority {
+    var code = 0u16;
+    let body =
+        expr_tests
+            .program(
+                "fn run() -> u32 { inline if comptime { var x = 0x1234u16; x'bitvec[4..12] = x'bitvec[0..8]; x } == 0x1344u16 {42u32} else {0u32} }",
+                code.ref,
+            )
+            .unwrap();
+    std.panic.assert_eq(literals.literal_index(body.ref, ExprId.new(0u32).unwrap()).unwrap(), 42u64);
+    let write = expr_tests.program("fn set(p:*u16, i:usize) { p.*'bitvec[1..5] = 3; var bits = p.*'bitvec; bits[i] = 1; }", code.ref).unwrap();
+    std.panic.assert(expr_tests.contains(write.ref, RawOp.BIT_WRITE_PTR));
+    std.panic.assert(expr_tests.contains(write.ref, RawOp.BIT_UPDATE));
+    std.panic.assert(expr_tests.program("fn bad() { let n = 1u8; n'bitvec[0] = 1; }", code.ref) matches error ElabErr.InvalidExpression);
+    std.panic.assert(expr_tests.program("fn bad() { var n = 1u8; n'bitvec[0] = 2; }", code.ref) matches error ElabErr.TypeMismatch);
+    std.panic.assert(expr_tests.program("fn bad(c:*char) { c.*'bitvec[0] = 1; }", code.ref) matches error ElabErr.InvalidType);
 }

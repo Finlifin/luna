@@ -181,6 +181,23 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
 
     fn assign(*self, n: HirNode, tag: HirExprTag) -> !ElabErr ExprId {
         let id = self.child(n, 0usize)!;
+        if self.kind(id) == .index_expr {
+            let access = self.node(id);
+            let base = self.child(access, 0usize)!;
+            let operand = self.node(base);
+            if operand.view is view? do {
+                if view.kind == .take_bitvec {
+                    return error ElabErr.InvalidExpression while tag == .assign_op;
+                    return self.bit_store(n, access, self.child(operand, 0usize)!);
+                }
+            }
+            if self.kind(base) matches .resolved_local or .path or .projection or .deref {
+                if self.bit_vector(self.observe_type(base, null)!) {
+                    return error ElabErr.InvalidExpression while tag == .assign_op;
+                    return self.bit_store(n, access, base);
+                }
+            }
+        }
         var root = id;
         var indexed = false;
         while self.kind(root) matches .index_expr or .projection {
