@@ -161,16 +161,24 @@ fn receiver_inputs(b: *Binder, t: luna_pool.TypeRef) -> !ElabErr Vec<luna_pool.T
     var inputs = Vec<luna_pool.TypeRef>.new();
     var arena = luna_pool.InferenceArena<>.new();
     var formals = Vec<luna_pool.InferTermId>.new();
+    var origins = Vec<luna_pool.InferTermId>.new();
     for j in 0usize..hir.node(row.node).unwrap().children.len_usize() {
         let node = b.child(row.node, j)!;
         let item = hir.node(node).unwrap();
         continue while not (item.element matches .clause(.clause_parameter));
         let sort = b.domain_sort(node, item);
-        continue while sort == 2u32;
+        if sort == 2u32 {
+            if row.item_tag matches .impl_def or .impl_trait_def {
+                let m = arena.ref.fresh_meta(.runtime_val, item.span);
+                origins.push(arena.ref.try_intern_term(.meta(m)).unwrap());
+            }
+            continue;
+        }
         let kind: luna_pool.Sort = if sort == 0u32 { .ty } else { .comptime_val }
         let m = arena.ref.fresh_meta(kind, item.span);
         formals.push(arena.ref.try_intern_term(.meta(m)).unwrap());
     }
+    formals.extend_from_slice(origins.as_slice());
     return inputs while formals.is_empty();
     let formal = b.receiver()!;
     let receiver_pattern = arena.ref.try_instantiate(formal, t.env, formals.as_slice()).unwrap();
@@ -188,4 +196,109 @@ fn receiver_inputs(b: *Binder, t: luna_pool.TypeRef) -> !ElabErr Vec<luna_pool.T
             );
     }
     inputs
+}
+
+test impl_quote_binders_select_global {
+    var code = 0u16;
+    let direct = expr_tests
+        .program(
+            "static g: u32 = 1u32; struct Cell where T, quote .p: lift u32 = g {} trait Tag {} impl Tag for Cell<T, .p = a> where T, quote a: lift u32 {} fn accept(x: T) -> T where T :- Tag { x } fn run(x: Cell<u8>) -> Cell<u8> { accept(x) }",
+            code.ref,
+        )! {
+        e => std.panic.panic("elab failed {} {}", e'tag_name, code),
+    }
+    std.panic.assert(not direct.ty_of(direct.root.unwrap()).unwrap().has_runtime_env());
+}
+
+test impl_quote_binders_via_method {
+    var code = 0u16;
+    let via_method = expr_tests
+        .program(
+            "static g: u32 = 1u32; struct Cell where T, quote .p: lift u32 = g {} trait Keep { fn keep(self) -> Self; } impl Keep for Cell<T, .p = a> where quote a: lift u32, T { fn keep(self) -> Self { self } } fn run(x: Cell<u8>) -> Cell<u8> { x.keep() }",
+            code.ref,
+        )! {
+        e => std.panic.panic("elab failed {} {}", e'tag_name, code),
+    }
+    std.panic.assert_eq(via_method.witnesses_slice().len(), 1usize);
+    std.panic.assert_eq(via_method.deliveries_slice().len(), 0usize);
+}
+
+test impl_quote_binders_via_local {
+    var code = 0u16;
+    let via_local = expr_tests
+        .program(
+            "struct Cell where T, quote .p: lift u32 = default {} impl Cell<T, .p = a> where quote a: lift u32, T { fn keep(self) -> Self { self } } fn run(x: Cell<u8, .p = p>) -> Cell<u8, .p = p> where quote p: lift u32 { x.keep() }",
+            code.ref,
+        )! {
+        e => std.panic.panic("elab failed {} {}", e'tag_name, code),
+    }
+    std.panic.assert_eq(via_local.ty_of(via_local.root.unwrap()).unwrap(), via_local.locals_slice()[0usize].ty.*);
+}
+
+test impl_quote_binders_require_matching_repeated_origins {
+    var code = 0u16;
+    let good = expr_tests
+        .program(
+            "static g: u32 = 1u32; struct Pair where quote a: lift u32, quote b: lift u32 {} trait Tag {} impl Tag for Pair<q, q> where quote q: lift u32 {} fn accept(x: T) -> T where T :- Tag { x } fn run(x: Pair<g,g>) -> Pair<g,g> { accept(x) }",
+            code.ref,
+        )! {
+        e => std.panic.panic("elab failed {} {}", e'tag_name, code),
+    }
+    std.panic.assert_eq(good.ty_of(good.root.unwrap()).unwrap(), good.locals_slice()[0usize].ty.*);
+    let other =
+        expr_tests
+            .program(
+                "static g: u32 = 1u32; static h: u32 = 1u32; struct Pair where quote a: lift u32, quote b: lift u32 {} trait Tag {} impl Tag for Pair<q, q> where quote q: lift u32 {} fn accept(x: T) -> T where T :- Tag { x } fn run(x: Pair<g,h>) -> Pair<g,h> { accept(x) }",
+                code.ref,
+            );
+    std.panic.assert(other matches error ElabErr.TypeMismatch);
+}
+
+test impl_quote_binders_compose_receiver_and_method_environments {
+    var code = 0u16;
+    let result = expr_tests
+        .program(
+            "struct Token where quote .a: lift u32 = default {} impl Token<.a = t> where quote t: lift u32 { fn choose(self, other: Token<.a = q>) -> Token<.a = q> where quote q: lift u32 { other } } fn run(x: Token<.a = p>, y: Token<.a = q>) -> Token<.a = q> where quote p: lift u32, quote q: lift u32 { x.choose<q>(y) }",
+            code.ref,
+        )! {
+        e => std.panic.panic("mixed quote origins failed {} {}", e'tag_name, code),
+    }
+    std.panic.assert_eq(result.ty_of(result.root.unwrap()).unwrap(), result.locals_slice()[1usize].ty.*);
+    std.panic.assert(result.locals_slice()[0usize].ty.* != result.locals_slice()[1usize].ty.*);
+    std.panic.assert_eq(result.deliveries_slice().len(), 1usize);
+    std.panic.assert(result.deliveries_slice()[0usize].source.* matches .from_env_param(1u16));
+}
+
+test impl_quote_binders_preserve_witness_environment {
+    var code = 0u16;
+    let result = expr_tests
+        .program(
+            "struct Token where quote .a: lift u32 = default {} trait Keep { fn keep(self) -> Self; } impl Keep for Token<.a = t> where quote t: lift u32 { fn keep(self) -> Self { self } } fn run(x: Token<.a = p>) -> Token<.a = p> where quote p: lift u32 { x.keep() }",
+            code.ref,
+        )! {
+        e => std.panic.panic("witness quote failed {} {}", e'tag_name, code),
+    }
+    std.panic.assert_eq(result.ty_of(result.root.unwrap()).unwrap(), result.locals_slice()[0usize].ty.*);
+    std.panic.assert_eq(result.witnesses_slice().len(), 1usize);
+    std.panic.assert_eq(result.deliveries_slice().len(), 1usize);
+    std.panic.assert(result.deliveries_slice()[0usize].source.* matches .from_env_param(0u16));
+}
+
+test impl_quote_binders_resolve_reachability_paths_against_the_declared_carrier {
+    var fc = luna_fcu.Fcu<>.new(luna_base.TargetSpec.host_x86_64_linux());
+    let text =
+        "struct Store { data: u32, } struct Ticket where quote x: lift *Store {} impl Ticket<x> where quote x: lift *Store { fn read() -> &x.data *u32; }";
+    let hir = expr_tests.frontend(text, fc.ref.strings);
+    let input = input.UnitInput.new(hir.ref, ingest.ingest_file(fc.ref, hir.ref)).unwrap();
+    var pt = luna_fcu.PerThread<fc.ref>.new(0u8);
+    infra_tests.register(input, pt.ref);
+    let owner = input.decl(input.range.len_usize() - 1usize).unwrap();
+    let id = infra_scopes.child_named(input, owner, fc.ref.strings.lookup("read").unwrap()).unwrap();
+    let signature = fc.ref.decls.signature(id).unwrap().term();
+    let pool = fc.ref.pool;
+    let result = TermId.from_raw(pool.extra_word(signature, 0usize).unwrap()).unwrap();
+    let path = TermId.from_raw(pool.extra_word(result, 2usize).unwrap()).unwrap();
+    std.panic.assert_eq(pool.tag_of(path), RawTermTag.RUNTIME_FIELD);
+    let origin = TermId.from_raw(pool.extra_word(path, 0usize).unwrap()).unwrap();
+    std.panic.assert(pool.bound_parts(origin) matches (0u32, 0u32, 2u32));
 }

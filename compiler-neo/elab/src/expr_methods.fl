@@ -166,9 +166,26 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         signature.ref.has_method_frame()
     }
 
-    fn member_signature(*self, original: TermId, iface: DeclId, t: TypeRef, args: Slice<TypeRef>, .member: ?DeclId = null) -> !ElabErr TermId {
-        let nested = member.is_some() and self.member_binder(member.unwrap())!;
-        infra_methods.specialize(fc, original, iface, t, args, nested)
+    fn member_signature(*self, original: TermId, iface: DeclId, t: TypeRef, args: Slice<TypeRef>) -> !ElabErr TermId {
+        infra_methods.specialize(fc, original, iface, t, args, false)
+    }
+
+    -- Method quote slots are bound at the call. Receiver origins, in
+    -- contrast, have already been fixed by the selected implementation.
+    fn instance_signature(*self, original: TermId, iface: DeclId, t: TypeRef, args: Slice<TypeRef>, member: DeclId) -> !ElabErr TypeRef {
+        let nested = self.member_binder(member)!;
+        var formals = Vec<luna_pool.RuntimeAtom>.new();
+        if self.input.*.for_decl(member) is source? do {
+            let id = source.owner(member).ok_or(ElabErr.InvalidDeclaration)!.node;
+            let root = source.hir.node(id).unwrap();
+            for i in 0usize..root.children.len_usize() {
+                let n = source.hir.node(source.hir.child(id, i).unwrap()).unwrap();
+                continue while not (n.element matches .clause(.clause_parameter)) or not infra_binders.has(n.flags, 1u16);
+                formals.push(luna_pool.RuntimeAtom { kind: .bound_var, payload_a: formals.len().as(u32), payload_b: 0u32 });
+            }
+        }
+        let signature = TypeRef.with_env(original, fc.pool.intern_env(formals.as_slice()));
+        infra_methods.specialize_ref(fc, signature, iface, t, args, nested)
     }
 
     fn visible_trait(*self, iface: DeclId) -> bool {
@@ -336,7 +353,7 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         let original = self.signature(d)!;
         let inputs = self.witness_inputs(record)!;
         let subst = if contract == d { arguments } else { inputs.as_slice() }
-        let sig = self.member_signature(original, interface, t, subst, .member = d)!;
+        let sig = self.instance_signature(original, interface, t, subst, d)!;
         self.method_packet(n, record, slot, d, sig, receiver, contract, arguments)
     }
 
@@ -346,7 +363,7 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         record: BodyWitnessRecord,
         slot: WitnessIdx,
         d: DeclId,
-        sig: TermId,
+        sig: TypeRef,
         receiver: ?ExprId,
         contract: ?DeclId,
         arguments: Slice<TypeRef>,
@@ -361,7 +378,7 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         for i in 0usize..arguments.len() {
             words.push(.ty(arguments[i].*));
         }
-        let method = self.packet(n, RawOp.TRAIT_METHOD, .decl(d), words.as_slice(), ty(sig))!;
+        let method = self.packet(n, RawOp.TRAIT_METHOD, .decl(d), words.as_slice(), sig)!;
         Invocation {
             callee: method,
             receiver: receiver,
@@ -450,7 +467,7 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         picked
     }
 
-    fn inherent_signature(*self, member: *Inherent, t: TypeRef) -> !ElabErr TermId {
+    fn inherent_signature(*self, member: *Inherent, t: TypeRef) -> !ElabErr TypeRef {
         let sig = self.signature(member.id.*)!;
         let parent = member.parent.*;
         let inputs = member.inputs.as_slice();
@@ -459,8 +476,7 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             owner.evidence = self.unit.*;
             requirements.check(self.pt.*, self.unit.*, owner.ref, owner.owner.node, inputs)!;
         }
-        return sig while inputs.is_empty();
-        self.member_signature(sig, parent, t, inputs, .member = member.id.*)
+        self.instance_signature(sig, parent, t, inputs, member.id.*)
     }
 
     -- A trait qualifier restricts lookup without converting the receiver.
@@ -539,7 +555,7 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                 let file = self.input.*.for_decl(member).ok_or(ElabErr.UnknownName)!;
                 let declared = file.owner(member).ok_or(ElabErr.InvalidDeclaration)!;
                 return error ElabErr.InvalidCall while not declared.modifiers.is_comptime;
-                let sig = self.member_signature(self.signature(member)!, iface, t, arguments, .member = member)!;
+                let sig = self.instance_signature(self.signature(member)!, iface, t, arguments, member)!;
                 let pending = BodyWitnessRecord {
                     kind: .dependent_member(member),
                     trait_decl: iface,
@@ -560,11 +576,11 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         let picked = self.inherent_member(t, name, false)!;
         if picked is member? do {
             let sig = self.inherent_signature(member.ref, t)!;
-            let method = self.emit(n, RawOp.FUNCTION, member.id.raw_u32().as(u64), ty(sig));
+            let method = self.emit(n, RawOp.FUNCTION, member.id.raw_u32().as(u64), sig);
             let by_ref = if self.input.*.for_decl(member.id) is f? do {
                 f.owner(member.id).unwrap().modifiers.is_comptime
             } else {
-                fc.pool.tag_of(sig) == RawTermTag.COMPTIME_FUNCTION
+                fc.pool.tag_of(sig.core) == RawTermTag.COMPTIME_FUNCTION
             }
             return Invocation { callee: method, receiver: receiver, by_ref: by_ref, subject: t }
         }
@@ -579,7 +595,7 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                 let inputs = infra_inherent.receiver_inputs(head.ref, t)!;
                 let member = Inherent { id: id, parent: parent, inputs: inputs }
                 let sig = self.inherent_signature(member.ref, t)!;
-                let method = self.emit(n, RawOp.FUNCTION, id.raw_u32().as(u64), ty(sig));
+                let method = self.emit(n, RawOp.FUNCTION, id.raw_u32().as(u64), sig);
                 return Invocation { callee: method, receiver: receiver, by_ref: true, subject: t }
             }
         }

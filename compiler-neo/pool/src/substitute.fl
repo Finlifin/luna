@@ -36,6 +36,7 @@ impl Rewrite<A, alloc> where A :- Allocator, quote alloc: lift *A {
         args: Slice<TypeRef>,
         depth: u32,
         .receiver: ?Tuple<DeclId, TypeRef> = null,
+        .open_function: bool = false,
     ) -> !AllocErr TermId {
         let id = ty.core;
         let tag = pool.tag_of(id);
@@ -76,7 +77,7 @@ impl Rewrite<A, alloc> where A :- Allocator, quote alloc: lift *A {
         }
         let n = pool.extra_slice(id).len_usize();
         return id while n == 0usize;
-        let inner_depth = if tag == RawTermTag.FUNCTION { depth + 1u32 } else { depth }
+        let inner_depth = if tag == RawTermTag.FUNCTION and not open_function { depth + 1u32 } else { depth }
         var words = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(n)!;
         var fields = Roles { tag: tag }
         var changed = false;
@@ -166,6 +167,7 @@ impl:substitutions SemanticPool<.A = A, .allocator = alloc> where A :- Allocator
         args: Slice<TypeRef>,
         .receiver: ?Tuple<DeclId, TypeRef> = null,
         .under: u32 = 0u32,
+        .open_function: bool = false,
     ) -> !AllocErr TypeRef
     where
         outcomes
@@ -176,7 +178,10 @@ impl:substitutions SemanticPool<.A = A, .allocator = alloc> where A :- Allocator
                 and system(),
     {
         var map = Rewrite<A, alloc>.new(false);
-        let core = map.run(self, ty, args, under, .receiver = receiver)!;
+
+        -- An outer callable without its own generic frame uses the caller's
+        -- slots. Nested function types still introduce their own binder.
+        let core = map.run(self, ty, args, under, .receiver = receiver, .open_function = open_function)!;
         TypeRef.with_env(core, self.try_intern_env(map.atoms.as_slice())!)
     }
 

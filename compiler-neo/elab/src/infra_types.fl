@@ -1,6 +1,6 @@
 {-
     Lexical type lookup. Bound variables refer to the enclosing binder,
-    while a quote parameter denotes a hole in the runtime substitution.
+    while an instantiated quote dependency denotes a runtime origin.
     Only aliases reduce. A function used as a normal-form head never does.
 -}
 use luna_base.{DeclId, FnModifiers, SymId}
@@ -309,12 +309,18 @@ impl:types Binder {
         let hir = self.input.hir.*;
         var position = 0u32;
         var quote_slot = 0u16;
+        var origin: ?u16 = null;
         let owner = self.owner.node.*;
         for i in 0usize..hir.node(owner).unwrap().children.len_usize() {
             let child = hir.node(hir.child(owner, i).unwrap()).unwrap();
             continue while not (child.element matches .clause(.clause_parameter));
             if builtin.math.bit_and(child.flags, 1u16) != 0u16 {
-                return self.fc.*.pool.runtime_hole(quote_slot) while child.name == name;
+                if child.name == name {
+                    if not (self.owner.item_tag.* matches .impl_def or .impl_trait_def) {
+                        return self.fc.*.pool.runtime_hole(quote_slot);
+                    }
+                    origin = quote_slot;
+                }
                 quote_slot += 1u16;
                 continue;
             }
@@ -323,6 +329,14 @@ impl:types Binder {
                 return self.formal_term(position, sort)!;
             }
             position += 1u32;
+        }
+
+        -- A quote binder in an impl head must match an identity, including a
+        -- global singleton. A hole in an actual type is already an identity
+        -- under its environment. Only bind the former. Keep ordinary slots
+        -- contiguous for associated functions and their comptime captures.
+        if origin is i? do {
+            return self.formal_term(position + i.as(u32), 2u32)!;
         }
         if self.self_projection(name)! is projection? do {
             return projection;

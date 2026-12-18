@@ -509,7 +509,10 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         } else {
             return error ElabErr.InvalidCall while explicit;
         }
-        let env = clauses.env;
+
+        -- A specialized method retains the origins fixed by its receiver.
+        -- Only the method's own quote slots need new argument deliveries.
+        let env = fc.pool.compose_env(self.value_type(callee).env, clauses.env);
         let metas = clauses.metas.as_slice();
         let params = clauses.params.as_slice();
         if invoke.receiver is receiver? do {
@@ -605,11 +608,11 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             }
         }
         var selected = invoke;
-        if invoke.witness.is_none() and (not metas.is_empty() or env != RuntimeEnvId.EMPTY) {
+        if invoke.witness.is_none() and (not metas.is_empty() or clauses.env != RuntimeEnvId.EMPTY) {
             let decl = target_decl.ok_or(ElabErr.InvalidCall)!;
             var words = Vec<BodyOperand>.new();
             words.push(.word(metas.len().as(u32)));
-            words.push(.env(env));
+            words.push(.env(clauses.env));
             for i in 0usize..metas.len() {
                 let actual = self.unit.*.inf.freeze_to_type_ref(fc.pool, metas[i].*, self.unit.*.body.body.locals_slice().len().as(u32))! {
                     _ => return error ElabErr.UnresolvedMandatoryObligation,
@@ -618,7 +621,7 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             }
             selected.callee = self.packet(n, RawOp.FUNCTION_INSTANCE, .decl(decl), words.as_slice(), self.value_type(callee))!;
         }
-        let call = self.emit_call(n, selected, args.as_slice(), clauses.values.as_slice(), out, env)!;
+        let call = self.emit_call(n, selected, args.as_slice(), clauses.values.as_slice(), out, clauses.env)!;
         if self.phase() == .runtime_phase and target_decl.is_some() {
             let decl = target_decl.unwrap();
             if clauses.input.owner(decl) is owner? do {

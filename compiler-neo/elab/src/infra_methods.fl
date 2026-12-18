@@ -16,27 +16,20 @@ use unit_elab.ElabErr;
 use unit_elab.UnitElab;
 
 fn specialize(fc: *Fcu<>, original: TermId, iface: DeclId, t: TypeRef, args: Slice<TypeRef>, nested: bool) -> !ElabErr TermId {
-    -- A method binder protects its own parameters while the outer
-    -- receiver substitution crosses the entire function signature.
-    let specialized = if nested {
-        fc.pool.try_instantiate(TypeRef.with_env(original, t.env), args, .receiver = (iface, t)).unwrap().core
-    } else {
-        original
-    }
-    let sig? = sigs.function_core(fc, specialized) else { return error ElabErr.InvalidCall; }
+    specialize_ref(fc, TypeRef.with_env(original, t.env), iface, t, args, nested)!.core
+}
+
+-- A single substitution for the complete function gives all argument and
+-- result holes the same numbering, even if they occur in different orders.
+fn specialize_ref(fc: *Fcu<>, original: TypeRef, iface: DeclId, t: TypeRef, args: Slice<TypeRef>, nested: bool) -> !ElabErr TypeRef {
+    let raw = sigs.function_core(fc, original.core).ok_or(ElabErr.InvalidCall)!;
+    let actual = fc.pool.try_instantiate(TypeRef.with_env(raw, original.env), args, .receiver = (iface, t), .open_function = not nested).unwrap();
+    let sig = actual.core;
     let count = fc.pool.extra_word(sig, 1usize).unwrap().as(usize);
     var words = Vec<u32>.new();
     var changed = false;
     for i in 0usize..fc.pool.extra_slice(sig).len_usize() {
-        let raw = fc.pool.extra_word(sig, i).unwrap();
-        var word = raw;
-        if not nested and (i == 0usize or (i >= 2usize and i < count + 2usize)) {
-            let part = TermId.from_raw(raw).ok_or(ElabErr.InvalidType)!;
-            let actual = fc.pool.try_instantiate(TypeRef.with_env(part, t.env), args, .receiver = (iface, t)).unwrap();
-            word = actual.core.raw_u32();
-            changed = changed or raw != word;
-        }
-        words.push(word);
+        words.push(fc.pool.extra_word(sig, i).unwrap());
     }
 
     -- A generic parameter, including Self, may specialize to Type.
@@ -50,14 +43,20 @@ fn specialize(fc: *Fcu<>, original: TermId, iface: DeclId, t: TypeRef, args: Sli
         words.set(i, value);
         changed = changed or value != prior;
     }
-    return specialized while not changed;
-    let rebuilt = fc.pool.intern(RawTermTag.FUNCTION, 0u32, words.as_slice());
-    wrap_signature(fc, specialized, rebuilt)
+    let rebuilt = if changed { fc.pool.intern(RawTermTag.FUNCTION, 0u32, words.as_slice()) } else { sig }
+    TypeRef.with_env(wrap_signature(fc, original.core, rebuilt)!, actual.env)
 }
 
 fn wrap_signature(fc: *Fcu<>, original: TermId, sig: TermId) -> !ElabErr TermId {
     let tag = fc.pool.tag_of(original);
     return sig while tag == RawTermTag.FUNCTION;
+    if tag == RawTermTag.NF_FUNCTION_COLLECTED {
+        let raw = fc.pool.extra_word(original, 0usize).ok_or(ElabErr.InvalidType)!;
+        let child = TermId.from_raw(raw).ok_or(ElabErr.InvalidType)!;
+        let slot = fc.pool.extra_word(original, 1usize).ok_or(ElabErr.InvalidType)!;
+        let wrapper = [wrap_signature(fc, child, sig)!.raw_u32(), slot];
+        return fc.pool.intern(tag, 0u32, wrapper.as_slice());
+    }
     return error ElabErr.InvalidType while tag.raw < RawTermTag.COMPTIME_FUNCTION.raw or tag.raw > RawTermTag.NF_FUNCTION.raw;
     let child = TermId.from_raw(fc.pool.data_of(original)).ok_or(ElabErr.InvalidType)!;
     let wrapped = wrap_signature(fc, child, sig)!;
