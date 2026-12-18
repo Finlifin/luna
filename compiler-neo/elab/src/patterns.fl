@@ -54,12 +54,21 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         n: HirNode,
         subject: TypeRef,
         domains: *Vec<VariantDomain>,
+        selected: ?expr_errors.ErrorCase,
     ) -> !ElabErr PatId {
         let u = self.unit.*;
         let outer = self.alternatives.*;
         let start = u.slots.len();
         var parts = Vec<PatId>.new();
-        parts.push(self.pattern(self.child(n, 0usize)!, subject, domains)!);
+        var first = 0usize;
+        if selected is scope? do {
+            while first < n.children.len_usize() {
+                break while self.accepts_pattern(self.child(n, first)!, scope, 0u32)!;
+                first += 1usize;
+            }
+        }
+        return error ElabErr.InvalidPattern while first == n.children.len_usize();
+        parts.push(self.pattern(self.child(n, first)!, subject, domains, .selected = selected)!);
 
         let end = u.slots.len();
         let locals = u.body.body.locals_slice();
@@ -73,14 +82,19 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         }
 
         self.alternatives.* = Alternatives { start: start, end: end }
-        for i in 1usize..n.children.len_usize() {
-            let part = self.pattern(self.child(n, i)!, subject, domains)!;
+        for i in (first + 1usize)..n.children.len_usize() {
+            let child = self.child(n, i)!;
+            if selected is scope? do {
+                continue while not self.accepts_pattern(child, scope, 0u32)!;
+            }
+            let part = self.pattern(child, subject, domains, .selected = selected)!;
             return error ElabErr.InvalidPattern while u.slots.len() - end != end - start;
             u.slots.truncate(end);
             parts.push(part);
         }
 
         self.alternatives.* = outer;
+        return parts.get(0usize).unwrap() while parts.len() == 1usize;
         u.body.or_pattern(parts.as_slice(), .span = n.span)! {
             _ => return error ElabErr.InvalidPattern,
         }
@@ -319,20 +333,27 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                 .push_pattern(RawPatOp.error_result, pack2(inner.raw_u32(), u32.MAX), .span = n.span);
         }
 
-        let head = self.error_head(child, subject)!;
-        let .pattern(payload) = self.node(child).element else { return error ElabErr.InvalidPattern; }
-        let any = self.input.hir.*.pat_tag(payload) == .wild;
+        let outer = self.alternatives.*;
+        let slots = self.unit.*.slots;
+        let start = slots.len();
+        var end = start;
         var alternatives = Vec<PatId>.new();
-
         for i in 2usize..fc.pool.extra_slice(subject.core).len_usize() {
             let label = self.signature_term(subject.core, i)!;
-            continue while head.is_some() and head != label;
-
-            -- A named binding has one static payload type. A wildcard can
-            -- cover multiple unrelated error types without binding them.
-            return error ElabErr.InvalidPattern while not any and not alternatives.is_empty();
-
-            let inner = self.pattern(child, self.component(subject, label), domains)!;
+            let selected = expr_errors.ErrorCase { row: subject, key: label }
+            continue while not self.accepts_pattern(child, selected, 0u32)!;
+            if not alternatives.is_empty() {
+                self.alternatives.* = Alternatives { start: start, end: end }
+            }
+            let result = self.pattern(child, self.component(subject, label), domains, .selected = selected);
+            self.alternatives.* = outer;
+            let inner = result!;
+            if alternatives.is_empty() {
+                end = slots.len();
+            } else {
+                return error ElabErr.InvalidPattern while slots.len() - end != end - start;
+                slots.truncate(end);
+            }
             alternatives
                 .push(
                     self
@@ -652,7 +673,13 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
             .push_pattern(RawPatOp.guard, pack2(binding.raw_u32(), condition.raw_u32()), .span = n.span)
     }
 
-    fn pattern(*self, id: HirNodeId, subject: TypeRef, domains: *Vec<VariantDomain>) -> !ElabErr PatId {
+    fn pattern(
+        *self,
+        id: HirNodeId,
+        subject: TypeRef,
+        domains: *Vec<VariantDomain>,
+        .selected: ?expr_errors.ErrorCase = null,
+    ) -> !ElabErr PatId {
         self.unit.*.budgets.spend(1u64)!;
         self.site.* = id;
         let n = self.node(id);
@@ -705,7 +732,7 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                 let inner = if n.children.is_empty() {
                     self.unit.*.body.push_pattern(RawPatOp.wild, 0u64, .span = n.span)
                 } else {
-                    self.pattern(self.child(n, 0usize)!, subject, domains)!
+                    self.pattern(self.child(n, 0usize)!, subject, domains, .selected = selected)!
                 }
 
                 self.unit.*.body.bind_pattern(slot, inner, .span = n.span)! {
@@ -761,7 +788,7 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
             .range_pat => self.range_pattern(n, subject)!,
             .not_pat => self.negated_pattern(n, subject)!,
             .then_pat => {
-                let first = self.pattern(self.child(n, 0usize)!, subject, domains)!;
+                let first = self.pattern(self.child(n, 0usize)!, subject, domains, .selected = selected)!;
                 let value = self.check(self.child(n, 1usize)!, null)!;
 
                 -- The second expression is a fresh subject and can be
@@ -772,9 +799,9 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                 }
             },
 
-            .or_pat => self.alternatives_pattern(n, subject, domains)!,
+            .or_pat => self.alternatives_pattern(n, subject, domains, selected)!,
             .guard_pat => {
-                let inner = self.pattern(self.child(n, 0usize)!, subject, domains)!;
+                let inner = self.pattern(self.child(n, 0usize)!, subject, domains, .selected = selected)!;
                 let guard = self.check(self.child(n, 1usize)!, ty(TermId.ty_bool))!;
                 self
                     .unit
@@ -786,7 +813,7 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
             .typed_pat => {
                 let declared = self.type_at(self.child(n, 1usize)!)!;
                 return error ElabErr.TypeMismatch while subject.core != declared;
-                self.pattern(self.child(n, 0usize)!, subject, domains)!
+                self.pattern(self.child(n, 0usize)!, subject, domains, .selected = selected)!
             },
 
             _ => error ElabErr.InvalidPattern,

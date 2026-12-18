@@ -7,12 +7,21 @@
 -}
 use exprs.{Expressions, ty}
 use luna_base.{DeclId, SymId}
-use luna_body_ir.{BodyOperand, ExprId, MatchArm, RawOp, VariantDomain, pack2, pack_sub}
+use luna_body_ir.{BodyOperand, ExprId, LocalIdx, MatchArm, RawOp, VariantDomain, pack2, pack_sub}
 use luna_fcu.Fcu;
 use luna_hir.{HirNode, HirNodeId}
 use luna_pool.{RawTermTag, TermId, TypeRef}
 use std.prelude.*;
 use unit_elab.ElabErr;
+
+-- One handler arm may contain alternatives from several distinct
+-- members of an error row. Each decision plan sees only its own subset.
+struct ErrorCase {
+    row: TypeRef,
+    key: TermId,
+}
+
+derive Copy, Clone for ErrorCase;
 
 impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     fn accepts_error(*self, row: ?TypeRef, t: TermId) -> bool {
@@ -302,6 +311,48 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         error ElabErr.InvalidPattern
     }
 
+    fn accepts_pattern(*self, id: HirNodeId, selected: ErrorCase, depth: u32) -> !ElabErr bool {
+        return error ElabErr.BudgetExhausted while depth >= 128u32;
+        self.unit.*.budgets.spend(1u64)!;
+        let n = self.node(id);
+        let .pattern(p) = n.element else { return error ElabErr.InvalidPattern; }
+        let kind = self.input.hir.*.pat_tag(p).unwrap();
+        if kind == .or_pat {
+            for i in 0usize..n.children.len_usize() {
+                return true while self.accepts_pattern(self.child(n, i)!, selected, depth + 1u32)!;
+            }
+            return false;
+        }
+        if kind matches .as_bind or .guard_pat or .then_pat {
+            return self.accepts_pattern(self.child(n, 0usize)!, selected, depth + 1u32);
+        }
+        let owner = self.error_head(id, selected.row)!;
+        owner.is_none() or owner == selected.key
+    }
+
+    -- Rebind the same local slots across all plans for this arm. Thus a
+    -- mismatched name, payload type or missing export is rejected even
+    -- when two alternatives can never appear in the same member plan.
+    fn shared_handler_pattern(
+        *self,
+        root: HirNodeId,
+        selected: ErrorCase,
+        domains: *Vec<VariantDomain>,
+        start: usize,
+    ) -> !ElabErr luna_body_ir.PatId {
+        let slots = self.unit.*.slots;
+        let end = slots.len();
+        let outer = self.alternatives.*;
+        self.alternatives.* = patterns.Alternatives { start: start, end: end }
+        let member = self.component(selected.row, selected.key);
+        let result = self.pattern(root, member, domains, .selected = selected);
+        self.alternatives.* = outer;
+        let checked = result!;
+        return error ElabErr.InvalidPattern while slots.len() - end != end - start;
+        slots.truncate(end);
+        checked
+    }
+
     fn catch_arm(
         *self,
         id: ?HirNodeId,
@@ -351,7 +402,8 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         var before: ?HirNodeId = null;
         var post: ?HirNodeId = null;
         var indices = Vec<HirNodeId>.new();
-        var predicates = Vec<?TermId>.new();
+        var bindings = Vec<?patterns.Alternatives>.new();
+        var exports = Vec<LocalIdx>.new();
 
         for i in 1usize..end {
             let arm_id = self.child(n, i)!;
@@ -367,9 +419,8 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 continue;
             }
 
-            let key = self.error_head(self.child(arm, 0usize)!, row)!;
             indices.push(arm_id);
-            predicates.push(key);
+            bindings.push(null);
         }
 
         var packet = Vec<BodyOperand>.new();
@@ -385,12 +436,25 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             var domains = Vec<VariantDomain>.new();
             var branches = Vec<MatchArm>.new();
 
+            let selected = ErrorCase { row: row, key: error_type }
             for j in 0usize..indices.len() {
-                let named = predicates.get(j).unwrap();
-                continue while named.is_some() and named != error_type;
-
                 let arm = self.node(indices.get(j).unwrap());
-                let p = self.pattern(self.child(arm, 0usize)!, member, domains.ref)!;
+                let root = self.child(arm, 0usize)!;
+                continue while not self.accepts_pattern(root, selected, 0u32)!;
+                let p = if bindings.get(j).unwrap() is range? do {
+                    for k in range.start..range.end {
+                        self.unit.*.slots.push(exports.get(k).unwrap());
+                    }
+                    self.shared_handler_pattern(root, selected, domains.ref, mark)!
+                } else {
+                    let checked = self.pattern(root, member, domains.ref, .selected = selected)!;
+                    let start = exports.len();
+                    for k in mark..self.unit.*.slots.len() {
+                        exports.push(self.unit.*.slots.get(k).unwrap());
+                    }
+                    bindings[j].* = patterns.Alternatives { start: start, end: exports.len() }
+                    checked
+                }
                 let body = self.check(self.child(arm, 1usize)!, out)!;
                 branches.push(MatchArm { pattern: p, body: body });
                 self.unit.*.slots.truncate(mark);
@@ -615,6 +679,65 @@ test error_pattern_owners_also_filter_handlers_by_the_full_member {
         .panic
         .assert(
             expr_tests.program(std.fmt.format("{}{}", defs, bad).as_str(), code.ref)
+                matches error ElabErr.InvalidPattern,
+        );
+}
+
+test error_alternatives_are_selected_per_member_without_losing_the_remainder {
+    var code = 0u16;
+    let defs = "enum LeftErr { First, Second, } enum RightErr { Third, } ";
+    let ok =
+        "fn relay(x:![LeftErr,RightErr] u32) -> !RightErr u32 { "
+        "x! { LeftErr.First or LeftErr.Second => 0u32, } }";
+    let body = expr_tests.program(std.fmt.format("{}{}", defs, ok).as_str(), code.ref).unwrap();
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.error_elim));
+    let incomplete =
+        "fn relay(x:![LeftErr,RightErr] u32) -> u32 { "
+        "x! { LeftErr.First or LeftErr.Second => 0u32, } }";
+    std
+        .panic
+        .assert(
+            expr_tests.program(std.fmt.format("{}{}", defs, incomplete).as_str(), code.ref)
+                matches error ElabErr.NotExhaustive,
+        );
+    let wrong =
+        "fn relay(x:!LeftErr u32) -> u32 { x! { LeftErr.First or RightErr.Third => 1u32, _ => 0u32, } }";
+    std
+        .panic
+        .assert(
+            expr_tests.program(std.fmt.format("{}{}", defs, wrong).as_str(), code.ref)
+                matches error ElabErr.InvalidPattern,
+        );
+}
+
+test error_alternatives_across_members_share_only_compatible_bindings {
+    var code = 0u16;
+    let defs = "enum LeftErr { First(u32), } enum RightErr { Second(u32), } ";
+    let handler =
+        "fn run(x:![LeftErr,RightErr] u32) -> u32 { "
+        "x! { LeftErr.First(v) or RightErr.Second(v) => v, } }";
+    let body = expr_tests.program(std.fmt.format("{}{}", defs, handler).as_str(), code.ref).unwrap();
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.error_elim));
+    let ordinary =
+        "fn run(x:![LeftErr,RightErr] u32) -> u32 { "
+        "x match { v! => v, error (LeftErr.First(v) or RightErr.Second(v)) => v, } }";
+    std
+        .panic
+        .assert(expr_tests.program(std.fmt.format("{}{}", defs, ordinary).as_str(), code.ref) matches _!);
+    let type_bad = "enum LeftErr { First(u32), } enum RightErr { Second(bool), } ";
+    std
+        .panic
+        .assert(
+            expr_tests.program(std.fmt.format("{}{}", type_bad, handler).as_str(), code.ref)
+                matches error ElabErr.TypeMismatch,
+        );
+    let names =
+        "fn run(x:![LeftErr,RightErr] u32) -> u32 { "
+        "x! { LeftErr.First(v) or RightErr.Second(w) => 0u32, } }";
+    std
+        .panic
+        .assert(
+            expr_tests.program(std.fmt.format("{}{}", defs, names).as_str(), code.ref)
                 matches error ElabErr.InvalidPattern,
         );
 }
