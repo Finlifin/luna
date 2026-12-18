@@ -312,7 +312,7 @@ comptime impl ExtendedVariadicCollector for Map<Symbol, V> where V {
     comptime fn comptime_extended_variadic_collect(properties: Ps) -> Map<Symbol, V> where Ps {
         var out = Map<Symbol, V>.empty();
         let obj = Object.as(ExtendedVariadicCollector).comptime_extended_variadic_collect(properties);
-        let count = obj.length();
+        let count = obj.len();
         var index: Integer = 0;
         while index < count {
             obj.key(index) match {

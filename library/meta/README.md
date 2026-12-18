@@ -19,7 +19,7 @@ Object 的查询与编辑定义在固有 `impl Object` 中，可以通过接收�
 整数运算、struct builder 与 enum builder 分别位于 `data/object.fl`、`data/integer.fl`、
 `definitions/structs.fl`、`definitions/enums.fl`。
 
-列表操作使用接收者调用，例如 `values.length()`、`values.map(transform)`、
+列表操作使用接收者调用，例如 `values.len()`、`values.map(transform)`、
 `values.fold(initial, combine)`。`append` 使用值引用 `self`，通过 `values.append(value)`
 修改原列表位置，支持结构字段及跨方法转发，不需要取址或解引用。整体更新需要可重新绑定的位置；`let` 列表的查询仍可调用。带回调的遍历显式保存输入快照。需要显式元素类型时可使用
 `meta.List<T>.concat(left, right)`。旧的 `meta.length(values)` 等自由函数不再导出。
@@ -140,7 +140,7 @@ fn example() {}
 
 | 接口 | 结果 |
 | --- | --- |
-| `Object.length(object)` | 条目总数，包括重复键和普通项 |
+| `Object.len(object)` | 条目总数，包括重复键和普通项 |
 | `Object.key(object, index)` | 命名项返回 `?Symbol` 的存在值，普通项返回 null |
 | `Object.EntryType(object, index)` | 条目原始 Type 身份 |
 | `Object.value<T>(object, index)` | 类型与 T 相同时返回存在的值，否则返回 null |
@@ -233,7 +233,7 @@ comptime fn configured() -> bool {
     let extended = meta.Object.append(source, false, .key = .flag);
     let replaced = meta.Object.replace(extended, 1, true);
     let result = meta.Object.remove(replaced, 2);
-    meta.Object.length(result) == 2
+    meta.Object.len(result) == 2
         and meta.Object.EntryType(source, 1) == char
         and meta.Object.EntryType(result, 1) == bool
 }
@@ -533,8 +533,8 @@ comptime fn example() -> bool {
     let input: meta.List<Integer> = [1, 2, 3];
     let selected = input.filter_map(select);
     let expanded = input.flat_map(expand);
-    selected.length() == 2 and selected[0] == 10 and selected[1] == 30
-        and expanded.length() == 4 and expanded[2] == 3
+    selected.len() == 2 and selected[0] == 10 and selected[1] == 30
+        and expanded.len() == 4 and expanded[2] == 3
 }
 ```
 
@@ -726,7 +726,7 @@ comptime fn offsets() -> bool {
     let indexed = widths.map_indexed(|index, width| index * 100 + width);
     let selected = widths.zip_with(enabled, |width, flag| if flag {width} else {0});
     let first_wide = widths.position(|width| width >= 16);
-    indexed[2] == 232 and selected.length() == 2 and selected[1] == 0
+    indexed[2] == 232 and selected.len() == 2 and selected[1] == 0
         and (first_wide match { index? => index == 1, null => false })
 }
 ```

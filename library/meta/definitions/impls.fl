@@ -88,7 +88,7 @@ impl ImplBuilder {
             },
             null => {},
         }
-        if self.assoc_bindings.length() != 0 {
+        if self.assoc_bindings.len() != 0 {
             return error BuildErr.UnsupportedDeclaration;
         }
         let ok = bindings.TryBuildImpl(self.target_type, self.methods) match {

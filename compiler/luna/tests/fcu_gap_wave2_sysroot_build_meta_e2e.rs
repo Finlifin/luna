@@ -203,7 +203,7 @@ comptime fn check_comptime_data() -> u32 {
         null => 0u32,
     };
     let tup_arity: usize = Tuple<u32, bool, u8>.arity();
-    if xs.len() == 3 and obj.length() == 2 and a == 7u32 and tup_arity == 3usize {
+    if xs.len() == 3 and obj.len() == 2 and a == 7u32 and tup_arity == 3usize {
         1u32
     } else {
         0u32

@@ -13,7 +13,7 @@ comptime fn configured() -> < |- bool > {
     let removed = meta.Object.remove(replaced, 2);
     let combined = meta.Object.concat(removed, original);
     let result =
-        meta.Object.length(combined) == 4
+        meta.Object.len(combined) == 4
             and meta.Object.EntryType(original, 1) == Symbol
             and meta.Object.EntryType(combined, 1) == Type
             and (meta.Object.value<Type>(combined, 1) match {

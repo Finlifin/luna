@@ -77,12 +77,12 @@ comptime fn observations() -> bool {
     serial == 0
         and (numbered.value<Integer>(0) matches 1?)
         and (numbered.value<Integer>(2) matches 2?)
-        and input.length() == 5
-        and saved.length() == 5
-        and selected.length() == 2
-        and doubled.length() == 4
+        and input.len() == 5
+        and saved.len() == 5
+        and selected.len() == 2
+        and doubled.len() == 4
         and order == 1122
-        and rebuilt.length() == 5
+        and rebuilt.len() == 5
         and (rebuilt.key(1) matches null)
         and (rebuilt.get<bool>(.flag) matches false?)
         and (rebuilt.get<?bool>(.absent) match {
@@ -93,8 +93,8 @@ comptime fn observations() -> bool {
             T? => T == Identity<bool>,
             null => false,
         })
-        and empty_filter.length() == 0
-        and empty_map.length() == 0
+        and empty_filter.len() == 0
+        and empty_map.len() == 0
         and (seed matches null)
 }
 

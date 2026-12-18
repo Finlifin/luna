@@ -21,7 +21,7 @@ comptime fn run() -> bool {
                 },
             );
     let rebuilt = input.try_fold({}, |acc: Object, entry: Object| -> !Integer Object { acc.concat(entry) });
-    let total = input.try_fold(0, |acc: Integer, entry: Object| -> !Integer Integer { acc + entry.length() });
+    let total = input.try_fold(0, |acc: Integer, entry: Object| -> !Integer Integer { acc + entry.len() });
     let visited =
         input
             .try_foreach(
@@ -31,7 +31,7 @@ comptime fn run() -> bool {
             );
     (doubled match {
         value! =>
-            value.length() == 8
+            value.len() == 8
                 and (value.key(0) matches .key?)
                 and (value.key(3) matches .key?)
                 and (value.value<bool>(0) matches true?)
@@ -47,12 +47,12 @@ comptime fn run() -> bool {
         error _ => false,
     })
         and (rebuilt match {
-            value! => value.length() == 5 and (value.key(1) matches null) and (value.value<char>(1) matches 'x'?),
+            value! => value.len() == 5 and (value.key(1) matches null) and (value.value<char>(1) matches 'x'?),
             error _ => false,
         })
         and (total matches 5!)
         and (visited matches _!)
-        and input.length() == 5
+        and input.len() == 5
         and failures()
         and empty_inputs()
 }
@@ -61,7 +61,7 @@ comptime fn failures() -> bool {
     let input: Object = { 1, 2, 3 }
     var trace: Integer = 0;
     let visitor = |entry: Object| -> !Integer void {
-        if entry.length() == 0 {
+        if entry.len() == 0 {
             return error trace;
         }
         let n = entry.value<Integer>(0) match {
@@ -91,7 +91,7 @@ comptime fn failures() -> bool {
                 },
             );
     let mapper = |entry: Object| -> !Integer Object {
-        if entry.length() == 0 {
+        if entry.len() == 0 {
             return error trace;
         }
         let n = entry.value<Integer>(0) match {
@@ -114,7 +114,7 @@ comptime fn failures() -> bool {
         and (mapped_trace matches error 12)
         and trace == 0
         and (input.value<Integer>(0) matches 1?)
-        and input.length() == 3
+        and input.len() == 3
 }
 
 comptime fn empty_inputs() -> bool {
@@ -133,7 +133,7 @@ comptime fn empty_inputs() -> bool {
             );
     (walked matches _!)
         and (mapped match {
-            v! => v.length() == 0,
+            v! => v.len() == 0,
             error _ => false,
         })
         and (folded match {

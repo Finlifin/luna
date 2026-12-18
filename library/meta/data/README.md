@@ -132,7 +132,7 @@ IIR。带有尚未绑定的 comptime 输入的通用函数体不是完成实例�
 
 `object.slice(start, end)` 返回半开区间 `[start, end)` 内的条目。
 `object.replace_range(start, end, replacement)` 用 replacement 的全部条目替换该区间。
-索引是精确 Integer，必须满足 `0 <= start <= end <= object.length()`；
+索引是精确 Integer，必须满足 `0 <= start <= end <= object.len()`；
 负数、逆序和越界都会使 invocation 失败，与现有 Object 单项编辑一致。
 长度位置上的空区间合法；空区间替换用于插入，空 Object 替换用于删除。
 

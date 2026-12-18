@@ -44,7 +44,7 @@ comptime fn checked_reflection() -> bool {
     let row_copy = fields;
     let edited = fields.replace(1, u8);
     selections == 1
-        and fields.length() == 2
+        and fields.len() == 2
         and (fields.key(0) matches .item?)
         and (fields.key(1) matches .ready?)
         and (fields.value<Type>(0) match {
@@ -59,10 +59,10 @@ comptime fn checked_reflection() -> bool {
             value? => value == u8,
             null => false,
         })
-        and Empty.struct_fields().length() == 0
-        and variants.length() == 3
-        and variants[0].length() == 0
-        and variants[1].length() == 2
+        and Empty.struct_fields().len() == 0
+        and variants.len() == 3
+        and variants[0].len() == 0
+        and variants[1].len() == 2
         and (variants[1].key(0) matches null)
         and (variants[1].value<Type>(0) match {
             value? => value == Identity<bool>,

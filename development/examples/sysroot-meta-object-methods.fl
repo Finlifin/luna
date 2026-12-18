@@ -4,8 +4,8 @@ comptime fn run() -> bool {
     let appended = source.append(true, .key = .flag);
     let changed = appended.replace(1, false);
     let result = changed.remove(0).concat({ tail: true });
-    source.length() == 3
-        and result.length() == 4
+    source.len() == 3
+        and result.len() == 4
         and (source.get<bool>(.flag) matches false?)
         and (appended.get<bool>(.flag) matches true?)
         and (source.key(1) matches null)
@@ -39,8 +39,8 @@ comptime fn callbacks() -> bool {
         and (queries[0](bool, object, .missing) matches null)
         and (numbers.value<Integer>(2) matches 9?)
         and (chars.value<char>(3) matches 'x'?)
-        and object.length() == 2
-        and numbers.length() == 3
+        and object.len() == 2
+        and numbers.len() == 3
 }
 
 struct Draft {
@@ -64,7 +64,7 @@ comptime fn mutable_entries() -> bool {
     (saved.value<bool>(0) matches false?)
         and (draft.value<bool>(0) matches true?)
         and (draft.get<char>(.flag) matches 'x'?)
-        and holder.entries.length() == 1
+        and holder.entries.len() == 1
         and (holder.entries.get<bool>(.fresh) matches true?)
 }
 
@@ -88,8 +88,8 @@ comptime fn nominal_storage() -> bool {
             v? => not v.flag,
             null => false,
         })
-        and old_items.length() == 1
-        and items.length() == 2
+        and old_items.len() == 1
+        and items.len() == 2
 }
 
 {- Checked comptime observations can feed a native program through staging. -}
@@ -113,8 +113,8 @@ comptime fn ranges() -> bool {
     let changed = source.replace_range(1, 3, replacement);
     let inserted = source.replace_range(5, 5, replacement);
     let removed = source.replace_range(0, 5, {});
-    source.length() == 5
-        and middle.length() == 3
+    source.len() == 5
+        and middle.len() == 3
         and (middle.key(0) matches null)
         and middle.EntryType(0) == char
         and (middle.get<bool>(.flag) matches false?)
@@ -123,16 +123,16 @@ comptime fn ranges() -> bool {
             null => false,
         })
         and (source.get<bool>(.flag) matches false?)
-        and changed.length() == 5
+        and changed.len() == 5
         and (changed.get<char>(.flag) matches 'y'?)
         and (changed.get<bool>(.flag) matches null)
         and (changed.get<Type>(.kind) match {
             T? => T == Identity<bool>,
             null => false,
         })
-        and inserted.length() == 7
-        and removed.length() == 0
-        and source.slice(0, 0).length() == 0
-        and source.slice(5, 5).length() == 0
-        and replacement.length() == 2
+        and inserted.len() == 7
+        and removed.len() == 0
+        and source.slice(0, 0).len() == 0
+        and source.slice(5, 5).len() == 0
+        and replacement.len() == 2
 }

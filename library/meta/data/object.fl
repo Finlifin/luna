@@ -32,7 +32,7 @@ impl Object {
     -}
     pub comptime fn foreach(self, visit: %c comptime fn(Object)) where c: Type.vars.Closure {
         let input = self;
-        let count = input.length();
+        let count = input.len();
         var index: Integer = 0;
         while index < count {
             visit(input.slice(index, index + 1));
@@ -42,7 +42,7 @@ impl Object {
 
     pub comptime fn fold(self, initial: A, combine: %c comptime fn(A, Object) -> A) -> A where A, c: Type.vars.Closure {
         let input = self;
-        let count = input.length();
+        let count = input.len();
         var accumulator = initial;
         var index: Integer = 0;
         while index < count {
@@ -60,7 +60,7 @@ impl Object {
     -}
     pub comptime fn try_foreach(self, visit: %c comptime fn(Object) -> !E void) -> !E void where E, c: Type.vars.Closure {
         let input = self;
-        let count = input.length();
+        let count = input.len();
         var index: Integer = 0;
         while index < count {
             visit(input.slice(index, index + 1)) match {
@@ -75,7 +75,7 @@ impl Object {
 
     pub comptime fn try_fold(self, initial: A, combine: %c comptime fn(A, Object) -> !E A) -> !E A where A, E, c: Type.vars.Closure {
         let input = self;
-        let count = input.length();
+        let count = input.len();
         var accumulator = initial;
         var index: Integer = 0;
         while index < count {
@@ -92,7 +92,7 @@ impl Object {
 
     pub comptime fn try_flat_map(self, transform: %c comptime fn(Object) -> !E Object) -> !E Object where E, c: Type.vars.Closure {
         let input = self;
-        let count = input.length();
+        let count = input.len();
         var output: Object = {}
         var index: Integer = 0;
         while index < count {
@@ -112,7 +112,7 @@ impl Object {
     {- Retain complete entries, in order, without reinterpreting their values. -}
     pub comptime fn filter(self, pred: %c comptime fn(Object) -> bool) -> Object where c: Type.vars.Closure {
         let input = self;
-        let count = input.length();
+        let count = input.len();
         var output: Object = {}
         var index: Integer = 0;
         while index < count {
@@ -133,7 +133,7 @@ impl Object {
     -}
     pub comptime fn flat_map(self, transform: %c comptime fn(Object) -> Object) -> Object where c: Type.vars.Closure {
         let input = self;
-        let count = input.length();
+        let count = input.len();
         var output: Object = {}
         var index: Integer = 0;
         while index < count {
@@ -149,7 +149,7 @@ impl Object {
         checked; an out-of-range index fails the invocation. A positional entry
         has no key. Typed reads return null only for a domain mismatch.
     -}
-    pub pure comptime fn length(self) -> Integer {
+    pub pure comptime fn len(self) -> Integer {
         compiler_object_length(self)
     }
 
@@ -215,7 +215,7 @@ impl Object {
     }
 
     pub comptime fn set_at(self, index: Integer, value: T) -> bool where T {
-        if index < 0 or index >= self.length() {
+        if index < 0 or index >= self.len() {
             return false;
         }
         self = compiler_object_replace(T, self, index, value);
@@ -223,7 +223,7 @@ impl Object {
     }
 
     pub comptime fn remove_at(self, index: Integer) -> bool {
-        if index < 0 or index >= self.length() {
+        if index < 0 or index >= self.len() {
             return false;
         }
         self = compiler_object_remove(self, index);
@@ -241,7 +241,7 @@ impl Object {
 
     {-
         Select the half-open interval [start, end), preserving every entry's
-        name, domain and value. Empty ranges are valid, including at length().
+        name, domain and value. Empty ranges are valid, including at len().
         Negative, reversed or out-of-range bounds fail the invocation.
     -}
     pub pure comptime fn slice(self, start: Integer, end: Integer) -> Object {
@@ -256,15 +256,15 @@ impl Object {
     pub pure comptime fn replace_range(self, start: Integer, end: Integer, replacement: Object) -> Object {
         -- Validate the entire interval before constructing the result.
         self.slice(start, end);
-        self.slice(0, start).concat(replacement).concat(self.slice(end, self.length()))
+        self.slice(0, start).concat(replacement).concat(self.slice(end, self.len()))
     }
 
     pub pure comptime fn is_empty(self) -> bool {
-        self.length() == 0
+        self.len() == 0
     }
 
     pub pure comptime fn has_key(self, target: Symbol) -> bool {
-        let count = self.length();
+        let count = self.len();
         var index: Integer = 0;
         while index < count {
             self.key(index) match {
@@ -281,7 +281,7 @@ impl Object {
     }
 
     pub pure comptime fn keys(self) -> List<Symbol> {
-        let count = self.length();
+        let count = self.len();
         var result: List<Symbol> = [];
         var index: Integer = 0;
         while index < count {
@@ -303,7 +303,7 @@ impl Object {
     -}
     pub pure comptime fn merge(self, right: Object) -> Object {
         let combined = self.concat(right);
-        let count = combined.length();
+        let count = combined.len();
         var result: Object = {}
         var index: Integer = 0;
         while index < count {

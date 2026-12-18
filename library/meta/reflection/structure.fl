@@ -546,7 +546,7 @@ impl NewtypeInfo {
 {- Inspect every entry in `subject'attribute` in declaration/merge order. -}
 pub pure comptime fn attributes_of(subject: Type) -> List<AttributeInfo> {
     let raw = subject'attribute;
-    let count = raw.length();
+    let count = raw.len();
     var out: List<AttributeInfo> = [];
     var index: Integer = 0;
     while index < count {
