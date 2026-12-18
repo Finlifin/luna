@@ -1,0 +1,13 @@
+use std.prelude.*;
+use std.sync.RwLock;
+
+pub struct Store {
+    data: RwLock<Vec<u32>>,
+}
+
+impl Store {
+    fn append(*self, n: u32) {
+        let guard = self.data.write();
+        guard.as_ptr().push(n);
+    }
+}
