@@ -20,6 +20,7 @@ impl Sync for DeclColumns {}
 
 struct DeclColumns {
     base: u32,
+    vector_storage: ?DeclId = null,
     synth: Vec<SynthDefinition>,
     generated: Vec<synth.Generated>,
     meta: Vec<DeclMeta>,
@@ -186,6 +187,15 @@ impl DeclColumns {
     {
         let i? = self.local_index(id) else { return false; }
         let r? = ExtraSlice.new(self.fields.len().as(u32), fields.len().as(u32)) else { return false; }
+
+        -- A trusted storage role cannot be shadowed or repurposed.
+        if kind == .vector {
+            return false while not fields.is_empty()
+                or (self.vector_storage.*.is_some() and self.vector_storage.* != id);
+            self.vector_storage.* = id;
+        } else {
+            return false while self.vector_storage.* == id;
+        }
         self.fields.extend_from_slice(fields);
         self.meta[i].fields.* = r;
         self.meta[i].kind.* = kind;

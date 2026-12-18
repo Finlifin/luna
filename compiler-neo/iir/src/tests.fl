@@ -254,6 +254,35 @@ test diagnose_distinct_storage_and_control_failures {
     reject_code(ir.ref, pool.ref, diag_codes.E8100);
 }
 
+test simd_gate_rechecks_closed_storage_identity_and_scalar_lanes {
+    var pool = SemanticPool<>.new();
+    let storage = DeclId.new(5u32).unwrap();
+    let count = pool.alloc_term(RawTermTag.val_int, 4u32);
+    let args = [TermId.ty_u64, count];
+    let t = pool.application(RawTermTag.normal_form_type, storage, args.as_slice());
+    let vector = TypeId.from_term(pool.ref, t).unwrap();
+    let lane = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
+    let env = RuntimeEnvId.empty;
+    var ir = empty(vector);
+    let scalar = ir.append(RawIirOp.lit_u64, 42u64, lane, env, origin());
+    let values = [scalar];
+    let binding = [1u32, 0u32, luna_body_ir.IntrinsicOperation.simd_splat.code(), 0u32];
+    let packet = ir.encode(values.as_slice(), binding.as_slice());
+    let call = ir.append(RawIirOp.intrinsic_op, packet, vector, env, origin());
+    let child = [call];
+    let block = ir.encode(child.as_slice(), Slice<u32>.empty());
+    ir.root = ir.append(RawIirOp.unsafe_scope, block, vector, env, origin());
+    must_reject(ir.ref, pool.ref, IirVerifyErr.UnverifiedSafety);
+    ir.simd_storage = DeclId.new(6u32);
+    must_reject(ir.ref, pool.ref, IirVerifyErr.UnverifiedSafety);
+    ir.simd_storage = storage;
+    verify_iir_unit(ir.ref, pool.ref).unwrap();
+    let bad = [1u32, 0u32, luna_body_ir.IntrinsicOperation.simd_reverse.code(), 0u32];
+    let changed = ir.encode(values.as_slice(), bad.as_slice());
+    ir.rewrite(call, RawIirOp.intrinsic_op, changed);
+    must_reject(ir.ref, pool.ref, IirVerifyErr.UnverifiedSafety);
+}
+
 test reject_uncertified_intrinsics_and_effects_at_their_source {
     var pool = SemanticPool<>.new();
     let ty = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();

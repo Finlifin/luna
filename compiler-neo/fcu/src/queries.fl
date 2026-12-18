@@ -77,6 +77,11 @@ impl:frozen_queries Fcu<.A = A, .allocator = alloc> where A :- Allocator, quote 
 }
 
 impl:decl_queries Fcu<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn simd_storage(*self) -> ?DeclId {
+        let guard = self.decls.storage.read();
+        guard.as_ptr().vector_storage.*
+    }
+
     pub fn upstream(*self, id: DeclId) -> &self ?*MappedFlimg {
         return null while id.raw_u32() >= self.decls.first_local();
         for i in 0usize..self.mounted_images.len() {

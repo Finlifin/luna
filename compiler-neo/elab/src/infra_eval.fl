@@ -200,6 +200,7 @@ fn builtin_kind(symbol: str) -> ?NominalKind {
     symbol match {
         "Array" => .array,
         "Tuple" => .product,
+        "SimdStorage" => .vector,
         _ => null,
     }
 }
@@ -368,4 +369,34 @@ test invalid_structure_fields_do_not_allocate_declarations {
     std.panic.assert(diagnosed and result matches error ElabErr.ComptimeFailed);
     std.panic.assert_eq(fc.ref.decls.len(), before);
     std.panic.assert_eq(fc.ref.decls.synth_count(), 0usize);
+}
+
+test vector_layout_follows_only_a_unique_trusted_constructor_binding {
+    var fc = Fcu<>.new(luna_base.TargetSpec.host_x86_64_linux());
+    let hir =
+        expr_tests
+            .frontend(
+                "pub const Storage: pure comptime fn<T: Type, N: usize> -> Type = .SimdStorage'builtin; "
+                "struct SimdStorage where T, N:usize {}",
+                fc.ref.strings,
+            );
+    var source = input.UnitInput.new(hir.ref, ingest.ingest_file(fc.ref, hir.ref)).unwrap();
+    let id = source.decl(0usize).unwrap();
+    let body = source.owner(id).unwrap().body.unwrap();
+    std.panic.assert(builtin_value(fc.ref, source, id, body).is_err());
+    std.panic.assert(fc.ref.simd_storage().is_none());
+    source.builtin_root = hir.module;
+    var pt = luna_fcu.PerThread<fc.ref>.new(0u8);
+    infra_tests.register(source, pt.ref);
+    let _ = builtin_value(fc.ref, source, id, body).unwrap();
+    std.panic.assert_eq(fc.ref.simd_storage(), id);
+    std.panic.assert_eq(fc.ref.metadata(id).unwrap().kind, NominalKind.vector);
+    std
+        .panic
+        .assert(
+            not fc
+                .ref
+                .decls
+                .set_fields(source.decl(1usize).unwrap(), Slice<TermId>.empty(), .kind = .vector),
+        );
 }

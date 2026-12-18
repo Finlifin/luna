@@ -335,6 +335,7 @@ where
     let root = body.root.*.ok_or(IirVerifyErr.InvalidControlTarget)!;
     let ty = TypeId.from_term(fc.pool, TermId.ty_unit).unwrap();
     var ir = IirUnit<>.new(key, physical, ty);
+    ir.simd_storage = fc.simd_storage();
     ir.root =
         materialize(
             ir.ref,

@@ -37,6 +37,7 @@ fn role(kind: NominalKind) -> u32 {
         .packed_bit => 5u32,
         .shared_storage => 6u32,
         .transparent => 7u32,
+        .vector => 8u32,
     }
 }
 
@@ -380,6 +381,7 @@ impl:decl_access MappedFlimg {
             5u32 => .packed_bit,
             6u32 => .shared_storage,
             7u32 => .transparent,
+            8u32 => .vector,
             _ => return error FlimgErr.InvalidRecord,
         }
 

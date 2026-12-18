@@ -21,6 +21,7 @@ pub enum NominalKind {
     packed_bit,
     shared_storage,
     transparent,
+    vector,
 }
 
 derive Clone, Copy, Eq, Debug for NominalKind;
@@ -249,6 +250,30 @@ impl PoolLayoutWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
         result
     }
 
+    -- A fixed vector has no per-lane padding. Its ABI alignment is its
+    -- power-of-two byte width capped at the target vector ABI ceiling.
+    fn vector_layout(*self, id: TermId) -> !LayoutErr TypeLayout {
+        let p = self.pool.*;
+        return error LayoutErr.UnsupportedIncompleteType while p.tag_of(id) != RawTermTag.normal_form_type
+            or p.extra_slice(id).len != 4u32
+            or p.extra_word(id, 1usize) != 2u32;
+        let element = self.extra(id, 2usize)!;
+        let count = self.extra(id, 3usize)!;
+        let bytes = element match {
+            .ty_i8 or .ty_u8 => 1u32,
+            .ty_i16 or .ty_u16 => 2u32,
+            .ty_i32 or .ty_u32 or .ty_f32 => 4u32,
+            .ty_i64 or .ty_u64 or .ty_f64 => 8u32,
+            _ => return error LayoutErr.UnsupportedIncompleteType,
+        }
+        return error LayoutErr.UnsupportedIncompleteType while p.tag_of(count) != RawTermTag.val_int;
+        let n = p.data_of(count);
+        return error LayoutErr.UnsupportedIncompleteType while not (n
+            matches 2u32 or 4u32 or 8u32 or 16u32 or 32u32 or 64u32);
+        let size = bytes * n;
+        scalar(size.as(u64), size.min(64u32))
+    }
+
     fn array_layout(*self, id: TermId) -> ![AllocErr, LayoutErr] TypeLayout {
         let element = self.extra(id, 2usize)!;
         let count = self.extra(id, 3usize)!;
@@ -287,6 +312,7 @@ impl PoolLayoutWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
             return error LayoutErr.UnsupportedIncompleteType;
         }
 
+        return self.vector_layout(id) while def.kind == .vector;
         return self.array_layout(id) while def.kind == .array;
         var fields = Vec<TermId, .A = A, .allocator = alloc>.new();
         var args = Vec<TypeRef, .A = A, .allocator = alloc>.new();
@@ -510,4 +536,23 @@ impl:products SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quo
         deliver_domain_alloc<alloc>(LayoutErr, self.collect_product(arg, items.ref, 0usize))!;
         items
     }
+}
+
+test fixed_vector_layout_uses_only_registered_declarations_and_rejects_open_widths {
+    var pool = SemanticPool<>.new();
+    var world = PoolLayoutWorld<>.new(pool.ref);
+    let head = DeclId.new(12u32).unwrap();
+    world.register(head, .vector, Slice<TermId>.empty());
+    let count = pool.alloc_term(RawTermTag.val_int, 16u32);
+    let pack = pool.application(.normal_form_type, head, [TermId.ty_i32, count].as_slice());
+    let shape = world.layout_of(pack).unwrap();
+    std.panic.assert_eq(shape.size, 64u64);
+    std.panic.assert_eq(shape.align, 64u32);
+    let wide = pool.application(.normal_form_type, head, [TermId.ty_f64, count].as_slice());
+    let w = world.layout_of(wide).unwrap();
+    std.panic.assert_eq(w.size, 128u64);
+    std.panic.assert_eq(w.align, 64u32);
+    let n = pool.try_bound(0u32, 0u32, 1u32).unwrap();
+    let open = pool.application(.normal_form_type, head, [TermId.ty_u8, n].as_slice());
+    std.panic.assert(world.layout_of(open) matches error LayoutErr.UnsupportedIncompleteType);
 }

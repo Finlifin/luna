@@ -349,6 +349,18 @@ fn check_instructions(
                 let checked =
                     luna_body_ir.IntrinsicOperation.from_code(code).ok_or(IirVerifyErr.UnverifiedSafety)!;
                 return error IirVerifyErr.UnverifiedSafety while checked.arity() != call.arguments.len();
+                if checked.simd_signature() is signature? do {
+                    let storage = unit.simd_storage.*.ok_or(IirVerifyErr.UnverifiedSafety)!;
+                    var operands = Vec<TypeRef>.new();
+                    for j in 0usize..call.arguments.len() {
+                        let child = unit.input(call.arguments, j).ok_or(IirVerifyErr.InvalidInstruction)!;
+                        let t = unit.ty_of(child).ok_or(IirVerifyErr.MalformedTypeRef)!;
+                        let e = unit.env_of(child).ok_or(IirVerifyErr.DanglingRuntimeEnv)!;
+                        operands.push(TypeRef.with_env(t.term(), e));
+                    }
+                    return error IirVerifyErr.UnverifiedSafety while not signature
+                        .accepts(pool, storage, operands.as_slice(), TypeRef.with_env(ty, env));
+                }
             },
 
             .call_direct(_) or .call_indirect(_) => {
