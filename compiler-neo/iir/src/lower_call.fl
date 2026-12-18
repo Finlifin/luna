@@ -150,11 +150,26 @@ impl:calls Lower {
                 self.inputs(p.ref, inputs)!;
                 RawIirOp.INTRINSIC
             },
-            .dyn_cast { value, iface, subject, by_pointer, env_args, env_terms } => {
+            .dyn_cast { value, iface, witness, subject, by_pointer, env_args, env_terms } => {
+                let w = self.body.*.witness_of(witness).ok_or(IirVerifyErr.UnresolvedMetaOrEvidence)!;
+                return error IirVerifyErr.UnresolvedMetaOrEvidence while w.trait_decl != iface
+                    or w.subject != subject
+                    or w.impl_subst.len % 2u32 != 0u32
+                    or w.phase != .runtime_phase;
+                let selected = w.kind match {
+                    .frozen_impl(d) or .mounted_named_impl(d) => d,
+                    .local_impl(i) => DeclId.new(i).ok_or(IirVerifyErr.UnresolvedMetaOrEvidence)!,
+                    _ => return error IirVerifyErr.UnresolvedMetaOrEvidence,
+                }
                 p.push(self.visit(value)!);
                 p.word(iface.raw_u32());
                 p.ty(self.specialize(subject)!);
                 p.word(by_pointer.select(1u32, 0u32));
+                p.word(selected.raw_u32());
+                p.word(w.impl_subst.len / 2u32);
+                for i in 0usize..w.impl_subst.len_usize() / 2usize {
+                    p.ty(self.type_at(w.impl_subst.start_usize() + i * 2usize)!);
+                }
                 self.inputs(p.ref, env_args)!;
                 self.fields(p.ref, env_terms)!;
                 RawIirOp.DYN_CAST

@@ -52,7 +52,7 @@ impl:dynamic Writer {
         f
     }
 
-    fn vtable(*self, iface: DeclId, subject: TermId) -> !LlvmBackendErr Value {
+    fn vtable(*self, iface: DeclId, subject: TermId, selected: DeclId) -> !LlvmBackendErr Value {
         let m = self.module.*;
         let info = m.cfg.*.info.*.ok_or(LlvmBackendErr.UnsupportedIirOp)!;
         var count = 0usize;
@@ -65,7 +65,7 @@ impl:dynamic Writer {
             while entries.len() <= at {
                 entries.push(null);
             }
-            continue while row.subject != subject;
+            continue while row.subject != subject or row.impl_decl != selected;
             return error LlvmBackendErr.VerificationFailed while entries.get(at).unwrap().is_some();
             entries.set(at, row);
             count += 1usize;
@@ -90,13 +90,15 @@ impl:dynamic Writer {
         let u = self.unit.*;
         let m = self.module.*;
         let base = c.bindings.start_usize();
-        return error LlvmBackendErr.UnsupportedIirOp while c.bindings.len != 4u32 or c.arguments.len() != 1usize;
+        return error LlvmBackendErr.UnsupportedIirOp while c.bindings.len < 6u32 or c.arguments.len() != 1usize;
+        let selected = DeclId.new(u.extra_slice()[base + 4usize].*).ok_or(LlvmBackendErr.VerificationFailed)!;
+        return error LlvmBackendErr.VerificationFailed while c.bindings.len_usize() != 6usize + 2usize * u.extra_slice()[base + 5usize].*.as(usize);
         let core = TermId.from_raw(u.extra_slice()[base + 1usize].*).ok_or(LlvmBackendErr.VerificationFailed)!;
         let arg = u.input(c.arguments, 0usize).ok_or(LlvmBackendErr.VerificationFailed)!;
         let by_pointer = u.extra_slice()[base + 3usize].* != 0u32;
         let data = if by_pointer { self.visit(arg)! } else { self.address(arg)! }
         return error LlvmBackendErr.VerificationFailed while data.ty != .pointer;
-        let table = self.vtable(c.target, core)!;
+        let table = self.vtable(c.target, core, selected)!;
         let value = self.put(self.number(self.kind(id)!, 0u64), data, 0u32, false)!;
         self.put(value, table, m.bits(), false)
     }
@@ -172,7 +174,12 @@ test dynamic_pointer_self_and_reference_self_keep_distinct_indirections {
     check_receiver(true, true);
 }
 
+test borrowed_dynamic_view_passes_the_original_address {
+    check_receiver(false, true);
+}
+
 fn check_receiver(pointer_value: bool, borrow: bool) {
+    let view = borrow and not pointer_value;
     var pool = SemanticPool<>.new();
     var strings = StringPool<>.new();
     var info = CodegenInfo { strings: strings.ref, declarations: Vec<CodegenDecl>.new(), fields: Vec<TermId>.new(), digest: Digest256.ZERO }
@@ -187,23 +194,26 @@ fn check_receiver(pointer_value: bool, borrow: bool) {
     }
     let ty = if pointer_value { pool.alloc_term(RawTermTag.POINTER, TermId.TY_U32.raw_u32()) } else { TermId.TY_U32 }
     let first = if borrow { pool.alloc_term(RawTermTag.POINTER, ty.raw_u32()) } else { ty }
-    let object = pool.alloc_term(RawTermTag.TRAIT_OBJECT_NULLARY, iface.raw_u32());
+    let iface_ty = pool.alloc_term(RawTermTag.TRAIT_OBJECT_NULLARY, iface.raw_u32());
+    let object = if view { pool.alloc_term(RawTermTag.POINTER, iface_ty.raw_u32()) } else { iface_ty }
     let words = [TermId.TY_U32.raw_u32(), 2u32, first.raw_u32(), TermId.TY_U32.raw_u32(), 10u32];
     let signature = pool.intern(RawTermTag.FUNCTION, 0u32, words.as_slice());
-    info.methods.push(CodegenMethod { iface: iface, member: member, subject: ty, target: target, signature: signature, slot: 1u32 });
+    info
+        .methods
+        .push(CodegenMethod { impl_decl: target.decl, iface: iface, member: member, subject: ty, target: target, signature: signature, slot: 1u32 });
     let span = ItemRelSpan.direct(1u32, 1u32).unwrap();
     let env = RuntimeEnvId.EMPTY;
-    let a = if pointer_value {
+    let a = if pointer_value or view {
         let initial = pool.alloc_term(RawTermTag.VAL_INT, 39u32);
         info
             .declarations
             .push(CodegenDecl { name: luna_base.SymId.EMPTY, kind: .structure, fields: ExtraSlice.EMPTY, signature: TermId.TY_U32, value: initial });
-        u.append(RawIirOp.STATIC_ADDR, 0u64, TypeId.from_term(pool.ref, ty).unwrap(), env, span)
+        u.append(RawIirOp.STATIC_ADDR, 0u64, TypeId.from_term(pool.ref, if view { first } else { ty }).unwrap(), env, span)
     } else {
         u.append(RawIirOp.LIT_U64, 39u64, u.return_ty, env, span)
     }
     let values = [a];
-    let cast = [iface.raw_u32(), ty.raw_u32(), 0u32, 0u32];
+    let cast = [iface.raw_u32(), ty.raw_u32(), 0u32, view.select(1u32, 0u32), target.decl.raw_u32(), 0u32];
     let encoded = u.encode(values.as_slice(), cast.as_slice());
     let subject = u.append(RawIirOp.DYN_CAST, encoded, TypeId.from_term(pool.ref, object).unwrap(), env, span);
     let offset = u.append(RawIirOp.LIT_U64, 3u64, u.return_ty, env, span);
@@ -224,7 +234,7 @@ fn check_receiver(pointer_value: bool, borrow: bool) {
         let ctx = llvm_kit.Context.new(api.ref);
         let ir = ctx.module("method_test").unwrap();
         let name = tests.companion_symbol(ctx.ref, ir.ref, plan.groups[0usize], pool.ref, cfg.ref, target);
-        method_object(ctx.ref, ir.ref, name.as_str(), pointer_value, borrow);
+        method_object(ctx.ref, ir.ref, name.as_str(), pointer_value or view, borrow and not view);
         let obj = backend.compile_cgu(plan.groups[0usize], pool.ref, cfg.ref).unwrap();
         let companion = session.compile(api.ref, ir, cfg.ref).unwrap();
         std.panic.assert_eq(tests.run(obj.as_slice(), .runtime = companion.as_slice()), 42i32);

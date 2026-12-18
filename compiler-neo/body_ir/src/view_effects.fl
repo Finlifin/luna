@@ -70,7 +70,12 @@ impl:compound Reader {
             },
             43u8 => {
                 let n = self.count(5usize)?;
+                let evidence = self.word(1usize)?;
+                return null while evidence == 0u32;
+                let slot = WitnessIdx.new(evidence - 1u32)?;
+                return null while slot.index() >= self.witnesses.*;
                 .dyn_cast {
+                    witness: slot,
                     value: self.expr(x)?,
                     iface: DeclId.new(self.word(0usize)?)?,
                     subject: self.ty(2usize)?,

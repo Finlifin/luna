@@ -63,7 +63,7 @@ pub enum CallExpr {
     simple { callee: ExprId, arguments: ExtraSlice },
     general { callee: ExprId, arguments: ExtraSlice, environments: ExtraSlice, bindings: ExtraSlice },
     intrinsic { family: DeclId, variant: u32, checked_op: ?u32, inputs: ExtraSlice },
-    dyn_cast { value: ExprId, iface: DeclId, subject: TypeRef, by_pointer: bool, env_args: ExtraSlice, env_terms: ExtraSlice },
+    dyn_cast { value: ExprId, iface: DeclId, witness: WitnessIdx, subject: TypeRef, by_pointer: bool, env_args: ExtraSlice, env_terms: ExtraSlice },
     dyn_call { receiver: ExprId, iface: DeclId, member: DeclId, by_value: bool, arguments: ExtraSlice, bindings: ExtraSlice },
     function { decl: DeclId, arguments: InstanceArgs },
     method { member: DeclId, iface: DeclId, subject: TypeRef, interface_arguments: ExtraSlice, method_arguments: ?ExtraSlice },

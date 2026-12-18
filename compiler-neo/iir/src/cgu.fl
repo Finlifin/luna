@@ -67,6 +67,7 @@ fn digest(group: *CguUnit<>, cfg: CodegenConfig, pool: *luna_pool.SemanticPool<>
         for i in 0usize..data.methods.len() {
             let row = data.methods.get(i).unwrap();
             hash.write_u32(row.iface.raw_u32());
+            hash.write_u32(row.impl_decl.raw_u32());
             hash.write_u32(if row.member is member? do { member.raw_u32() } else { u32.MAX });
             hash.write_u32(row.slot);
             hash.write_u64(pool.content_hash(row.subject));

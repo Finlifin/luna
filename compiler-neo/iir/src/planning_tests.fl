@@ -92,7 +92,19 @@ fn method_key(reverse: bool, child: TermId) -> Digest256 {
     var u = tests.empty(TypeId.from_term(pool.ref, subject).unwrap());
     u.refresh_hash(pool.ref);
     let iface = DeclId.new(1u32).unwrap();
-    info.methods.push(CodegenMethod { iface: iface, member: null, slot: 0u32, subject: subject, signature: sig, target: u.physical_key });
+    info
+        .methods
+        .push(
+            CodegenMethod {
+                impl_decl: u.physical_key.decl,
+                iface: iface,
+                member: null,
+                slot: 0u32,
+                subject: subject,
+                signature: sig,
+                target: u.physical_key,
+            },
+        );
     var config = configured(2u8);
     config.info = info.ref;
     var units = Vec<IirUnit<>>.new();

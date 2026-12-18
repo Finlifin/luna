@@ -864,3 +864,26 @@ test variadic_arity_keeps_the_fixed_abi_and_validates_the_marker {
     let corrupt = [TermId.TY_U8.raw_u32(), 1u32, TermId.TY_U16.raw_u32(), 2u32, 73u32, 2u32];
     std.panic.assert(p.intern_checked(RawTermTag.FUNCTION, 0u32, corrupt.as_slice()) matches error PoolErr.InvalidPayload);
 }
+
+test borrowed_dynamic_views_preserve_the_null_niche_and_reference_depth {
+    var pool = SemanticPool<>.new();
+    let head = DeclId.new(41u32).unwrap();
+    let args = [TermId.TY_U32];
+    let iface = pool.alloc_term(RawTermTag.TRAIT_OBJECT_NULLARY, head.raw_u32());
+    let instance = pool.application(RawTermTag.TRAIT_OBJECT, head, args.as_slice());
+    let subjects = [iface, instance];
+    var wide = PoolLayoutWorld<>.new(pool.ref);
+    var narrow = PoolLayoutWorld<>.new(pool.ref, .pointer_bytes = 4u32);
+    for i in 0usize..subjects.len() {
+        let view = pool.alloc_term(RawTermTag.POINTER, subjects[i].*.raw_u32());
+        let ptr = pool.alloc_term(RawTermTag.POINTER, view.raw_u32());
+        let optional = pool.alloc_term(RawTermTag.OPTIONAL, view.raw_u32());
+        std.panic.assert_eq(wide.layout_of(view).unwrap().size, 16u64);
+        std.panic.assert_eq(narrow.layout_of(view).unwrap().size, 8u64);
+        std.panic.assert_eq(wide.layout_of(ptr).unwrap().size, 8u64);
+        std.panic.assert_eq(narrow.layout_of(ptr).unwrap().size, 4u64);
+        std.panic.assert_eq(wide.layout_of(optional).unwrap().size, 16u64);
+        std.panic.assert_eq(narrow.layout_of(optional).unwrap().size, 8u64);
+        std.panic.assert_eq(wide.layout_of(optional).unwrap().niche, NicheKind.none);
+    }
+}

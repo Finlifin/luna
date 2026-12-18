@@ -58,7 +58,11 @@ fn role(op: RawIirOp, words: Slice<u32>, j: usize) -> Role {
             return .plain while j > end;
             if (j - head) % 2usize == 1usize { .term } else { .env }
         },
-        op == RawIirOp.DYN_CAST and j >= 4usize => .term,
+        op == RawIirOp.DYN_CAST and j >= 6usize => {
+            let end = 6usize + words[5usize].*.as(usize) * 2usize;
+            return .term while j >= end;
+            if j % 2usize == 0usize { .term } else { .env }
+        },
         op == RawIirOp.BIT_ASSIGN or op == RawIirOp.BIT_UPDATE or op == RawIirOp.DYN_CAST => term_pair(1usize, j),
         op == RawIirOp.EFFECT_REQUEST => term_pair(4usize, j),
         op == RawIirOp.CLOSURE and not words.is_empty() => {

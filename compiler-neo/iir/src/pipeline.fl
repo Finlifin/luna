@@ -79,6 +79,7 @@ derive Clone, Copy for CodegenDecl;
 -- A concrete entry references the already selected, erased callable. No
 -- backend is permitted to repeat trait selection.
 pub struct CodegenMethod {
+    pub impl_decl: DeclId,
     pub iface: DeclId,
     pub member: ?DeclId,
     pub slot: u32,
