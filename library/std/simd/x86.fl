@@ -202,7 +202,7 @@ pub unsafe fn storea_256(addr: usize, v: u8x32) {
 }
 
 pub pure unsafe fn splat_epi8_256(b: u8) -> u8x32 {
-    X86.avx2.splat_epi8_256'intrinsic(b).as(u8x32)
+    X86.avx2.splat_epi8'intrinsic(b).as(u8x32)
 }
 
 pub pure unsafe fn vpcmpeqb_256(a: u8x32, b: u8x32) -> u8x32 {
