@@ -672,7 +672,6 @@ fn run_async_task_box(box_addr: usize) -> #AsyncRuntimeOps void where Y, c: Type
         return;
     }
     let result = work();
-    raw.forget(work);
     cancel_guard.slot_addr = 0usize;
     async_slot_complete<Y>(slot_addr, result);
 }
