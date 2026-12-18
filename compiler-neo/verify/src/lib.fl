@@ -3,7 +3,7 @@ pub use cfg.{Cfg, Edge, EdgeKind, Region, build_cfg}
 pub use passes.{CleanupKind, CleanupSite, MAX_SCC_FIXPOINT_ROUNDS, VerifyErr, VerifyOutput, cleanup_count, cleanup_site}
 use places;
 use tests;
-pub use contracts.{boundary, public_contract}
+pub use contracts.{boundary, checked_public_contract, public_contract}
 use signatures;
 pub use drop_effects.drop_method;
 pub use scalar_flow.{ScalarFlow, verify_scalar_flow}

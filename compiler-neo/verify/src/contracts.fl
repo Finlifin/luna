@@ -3,7 +3,7 @@
     before any implementation summary is available. Private body effects
     are inferred separately. A declared empty() is distinct from absence.
 -}
-use luna_base.{DeclId, ExtraSlice}
+use luna_base.{DeclId, ExtraSlice, emit_diag}
 use luna_body_ir.{BodyExprView, BodyIr, ExprId, RawOp}
 use luna_fcu.Fcu;
 use passes.VerifyErr;
@@ -130,6 +130,14 @@ fn declared(body: *BodyIr<>) -> !VerifyErr Vec<Fact> {
         facts.push(Fact { action: .empty, place: Place.EXTERNAL });
     }
     facts
+}
+
+-- Report only at the declaration barrier. Speculative verifications
+-- use the fallible decoder directly and do not publish diagnostics.
+pub fn checked_public_contract(body: *BodyIr<>) -> #emit_diag !VerifyErr Vec<u32> where quote fc: *Fcu {
+    public_contract(body)! {
+        err => return error verify_diagnostics.diagnostic(fc, body, err)#,
+    }
 }
 
 pub fn public_contract(body: *BodyIr<>) -> !VerifyErr Vec<u32> {

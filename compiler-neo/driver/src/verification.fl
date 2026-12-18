@@ -19,13 +19,31 @@ fn register(pt: *PerThread<fc>, input: UnitInput, id: DeclId) -> !DriverErr void
         let child = h.child(owner.node, i).unwrap();
         continue while not (h.node(child).unwrap().element matches .clause(.outcomes_clause) or .clause(.requires_clause));
         var unit = UnitElab<>.new(id);
+        var reported = false;
         let checked = luna_elab.elaborate_contract(pt, input, unit.ref)# {
-            emit_diag(d) => fc.report(d),
+            emit_diag(d) => {
+                if d.severity == .error_sev {
+                    reported = true;
+                }
+                fc.report(d);
+            },
         }
         checked! {
-            _ => return error DriverErr.CompilationFailed,
+            err => {
+                if not reported {
+                    fc.report(err.diagnostic(input.span(child)));
+                }
+                return error DriverErr.CompilationFailed;
+            },
         }
-        let words = luna_verify.public_contract(unit.ref.body.body)! {
+        var diagnostics = Vec<luna_base.CompilerDiag<>>.new();
+        let encoded = luna_verify.checked_public_contract<fc>(unit.ref.body.body)# {
+            emit_diag(d) => frontend.record(diagnostics.ref, d),
+        }
+        while diagnostics.pop() is d? do {
+            fc.report(d);
+        }
+        let words = encoded! {
             _ => return error DriverErr.CompilationFailed,
         }
         return error DriverErr.CompilationFailed while not fc.decls.set_contract(id, words.as_slice());
@@ -117,4 +135,16 @@ fn publish(
             return error DriverErr.CompilationFailed while not fc.decls.discard_body(id);
         }
     }
+}
+
+test independent_contract_failures_retain_their_declaration_spans {
+    let path = std.fmt.format("/tmp/contract-failures-{}.fl", std.process.id());
+    let req = requests.SemanticRequest { path: path.as_str() }
+    var compiler = engine.DriverEngine<>.new(requests.SessionOptions.default_options());
+    let source = "fn a(p:*u32) where outcomes connect(p'cell,.external) {}\nfn b(p:*u32) where outcomes connect(p'cell,.external) {}";
+    compiler.set_overlay(req.path, source).unwrap();
+    let failed = compiler.execute_semantic(.check_cmd, req).unwrap();
+    std.panic.assert_eq(failed.exit_code, 1i32);
+    std.panic.assert_eq(failed.diagnostics.len(), 2usize);
+    std.panic.assert(failed.diagnostics[0usize].primary.start.* < failed.diagnostics[1usize].primary.start.*);
 }
