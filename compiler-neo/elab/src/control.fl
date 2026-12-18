@@ -449,6 +449,25 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         let view = luna_body_ir.BodyExprView<.body = body> { id: value }
         return value while fc.pool.tag_of(self.value_type(value).core) == RawTermTag.contextual_code;
         return value while view matches .constant(.type_value(_) or .function(_)) or .quote_op(_);
+
+        -- An observation must check the call but cannot execute it. Keep
+        -- its pure type application as the value of the immutable local,
+        -- so later uses share the same open arguments as a signature.
+        -- The entire observation, including this binding, is rolled back.
+        if
+            self.observing_inline.*
+                and self.value_type(value) == ty(TermId.ty_type)
+                and self.kind(id) == .call
+        {
+            if self.type_at(id).ok() is term? do {
+                if
+                    fc.pool.tag_of(term) == RawTermTag.comptime_call and (self.frame_dependent(term, 0u32)!)
+                {
+                    return self
+                        .emit(self.node(id), RawOp.type_value, term.raw_u32().as(u64), ty(TermId.ty_type));
+                }
+            }
+        }
         self.fold_call(self.node(id), value, mark)
     }
 
