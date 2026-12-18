@@ -1,6 +1,6 @@
 {-
-    Paths are UTF-8. Only the LSP boundary speaks file URIs and UTF-16
-    positions. Never round an edit across a split surrogate or CRLF pair.
+    Paths are UTF-8. The LSP boundary speaks file URIs. Editor and
+    query columns use UTF-16. Never round an edit across a split surrogate or CRLF pair.
 -}
 use json_output.json_quote;
 use luna_base.str_as_bytes;
@@ -102,6 +102,11 @@ fn utf16_to_byte(map: *SourceMap<>, file: FileId, pos: Position) -> ?usize {
 
 fn position(json: *Json, id: usize) -> ?Position {
     Position { line: json.natural(id, "line")?, column: json.natural(id, "character")? }
+}
+
+pub fn query_offset(text: str, line: usize, column: usize) -> ?usize {
+    return null while line == 0usize or column == 0usize;
+    offset(text, Position { line: line - 1usize, column: column - 1usize })
 }
 
 fn offset(text: str, position: Position) -> ?usize {
@@ -269,4 +274,11 @@ test diagnostics_keep_secondary_files_byte_offsets_and_utf16_ranges {
     std.panic.assert(agent.as_str().contains("\"start\":5,\"length\":1,\"primary\":false,\"expansion\":3"));
     std.panic.assert(agent.as_str().contains("\"helps\":[\"choose another name\"]"));
     std.panic.assert_eq(diagnostics(reply.ref, "/b B.fl", 1usize).as_str(), "[]");
+}
+
+test one_based_query_columns_respect_surrogates_and_crlf {
+    let text = "ab\r\n😃x";
+    std.panic.assert_eq(query_offset(text, 2usize, 3usize), 8usize);
+    std.panic.assert(query_offset(text, 2usize, 2usize).is_none());
+    std.panic.assert(query_offset(text, 1usize, 0usize).is_none());
 }

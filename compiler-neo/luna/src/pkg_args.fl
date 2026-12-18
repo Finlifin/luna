@@ -7,13 +7,13 @@ struct Command {
     request: SemanticRequest,
 }
 
-fn parse(kind: PkgOpKind, args: *Vec<String<>>) -> &args ?Command {
+fn parse(kind: PkgOpKind, args: *Vec<String<>>, .options: SessionOptions = SessionOptions.default_options()) -> &args ?Command {
     let init = kind matches .init_pkg or .new_pkg;
-    var opts = SessionOptions.default_options();
+    var opts = options;
     var req = SemanticRequest { path: "" }
     var target = false;
     var ns = false;
-    var fmt = false;
+    return null while opts.locked and not (kind matches .lock_file or .tree_view or .metadata_view);
     var literal = false;
     var i = 2usize;
     while i < args.len() {
@@ -45,8 +45,6 @@ fn parse(kind: PkgOpKind, args: *Vec<String<>>) -> &args ?Command {
             "--workspace" if kind == .tree_view and not opts.workspace_all => opts.workspace_all = true,
             "--duplicates" if kind == .tree_view and not req.package.duplicates => req.package.duplicates = true,
             "--check" if kind == .lock_file and not req.package.check => req.package.check = true,
-            "--locked" if not opts.locked and (kind matches .lock_file or .tree_view or .metadata_view) => opts.locked = true,
-            "--no-ansi" => {},
             _ => {
                 let (key, value) = if arg.split_once("=") is pair? do {
                     pair
@@ -72,16 +70,6 @@ fn parse(kind: PkgOpKind, args: *Vec<String<>>) -> &args ?Command {
                             _ => return null,
                         }
                     },
-                    "--format" if not fmt => {
-                        fmt = true;
-                        opts.format = value match {
-                            "json" => .json,
-                            "jsonl" => .jsonl,
-                            "text" => .text,
-                            "concise" => .concise,
-                            _ => return null,
-                        }
-                    },
                     _ => return null,
                 }
             },
@@ -92,9 +80,6 @@ fn parse(kind: PkgOpKind, args: *Vec<String<>>) -> &args ?Command {
     if req.path.is_empty() {
         return null while kind == .new_pkg;
         req.path = ".";
-    }
-    if kind == .metadata_view and not fmt {
-        opts.format = .json;
     }
     Command { opts: opts, request: req }
 }
@@ -111,7 +96,7 @@ fn usage(kind: PkgOpKind) -> str {
     }
 }
 
-fn dispatch(kind: PkgOpKind, args: *Vec<String<>>) -> i32 {
+fn dispatch(kind: PkgOpKind, args: *Vec<String<>>, engine: *DriverEngine<>) -> i32 {
     for i in 2usize..args.len() {
         let arg = args.get_ref(i).unwrap().as_str();
         break while arg == "--";
@@ -122,13 +107,13 @@ fn dispatch(kind: PkgOpKind, args: *Vec<String<>>) -> i32 {
             return EXIT_OK;
         }
     }
-    let cmd? = parse(kind, args) else {
+    let cmd? = parse(kind, args, .options = engine.options.*) else {
         eprintln("usage: {}", usage(kind))! {
             _ => return EXIT_USAGE,
         }
         return EXIT_USAGE;
     }
-    var engine = DriverEngine<>.new(cmd.opts);
+    engine.options = cmd.opts;
     let result = engine.execute_semantic(.pkg_op_cmd(kind), cmd.request)! {
         err => return file_args.failure(cmd.request.path, err),
     }
@@ -138,7 +123,7 @@ fn dispatch(kind: PkgOpKind, args: *Vec<String<>>) -> i32 {
         }
         return result.exit_code;
     }
-    file_args.show(result)
+    common.show(result, cmd.opts)
 }
 
 test package_cli_options_reject_conflicts_and_duplicates {

@@ -1,5 +1,5 @@
 {-
-    `luna_driver.requests` — CLI / `serve rpc` / `serve packages-v1` / `lsp` / `mcp` 共享的统一请求/响应契约。
+    `luna_driver.requests` — CLI / `serve rpc` / `lsp` / `mcp` 共享的统一请求/响应契约。
 
     核心架构（消除 Stage-0 在 `main.rs`/`anar`/`mcp`/`serve_rpc` 中重复编排与双分析器分裂）：
     - 所有前端仅做传输编解码与展示渲染，全部语义与构建请求经 `DriverEngine.execute(req)` 进入同一流水线。
@@ -51,8 +51,6 @@ derive Clone, Copy, Eq, Debug for InspectKind;
 
 pub enum EvalMode {
     comptime_eval,
-    runtime_eval,
-    layout_eval,
 }
 
 derive Clone, Copy, Eq, Debug for EvalMode;

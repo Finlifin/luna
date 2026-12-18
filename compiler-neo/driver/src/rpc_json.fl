@@ -28,6 +28,11 @@ struct Token {
 
 derive Clone, Copy for Token;
 
+pub struct Overlay {
+    pub path: String<>,
+    pub text: String<>,
+}
+
 pub struct Json {
     tokens: Vec<Token>,
     strings: Vec<String<>>,
@@ -41,6 +46,30 @@ impl Json {
         input.space();
         return null while input.at != text.len();
         result
+    }
+
+    -- Decode once before editing the VFS. Accept both historical spellings
+    -- for the source field, but reject ambiguous or malformed entries.
+    pub fn overlays(*self, root: usize) -> ?Vec<Overlay> {
+        var entries = Vec<Overlay>.new();
+        let object = self.kind(root) == .object;
+        return null while not object and self.kind(root) != .array;
+        var item = self.first(root);
+        while item is i? do {
+            let path = if object { self.key(i)? } else { self.text(i, "path")? }
+            return null while path.is_empty() or path.contains("\0");
+            let text = if object {
+                self.string(i)?
+            } else {
+                let current = self.field(i, "text");
+                let previous = self.field(i, "content");
+                return null while current.is_some() == previous.is_some();
+                self.string(if current is id? do { id } else { previous? })?
+            }
+            entries.push(Overlay { path: String<>.from_str(path), text: String<>.from_str(text) });
+            item = self.next(root, i);
+        }
+        entries
     }
 
     fn kind(*self, id: usize) -> ?Kind = self.tokens.get(id)?.kind;
@@ -271,5 +300,19 @@ test rpc_json_requires_unambiguous_values_and_unicode_scalars {
     let bad = ["01", "1e", "null x", "[1,]", "{\"x\":1,\"\\u0078\":2}", "\"\\uD800\"", "\"\\udc00\"", "[]]"];
     for i in 0usize..bad.len() {
         std.panic.assert(Json.parse(bad[i].*).is_none());
+    }
+}
+
+test overlay_shapes_share_the_same_validation {
+    let raw = ["{\"p.fl\":\"body\"}", "[{\"path\":\"p.fl\",\"content\":\"body\"}]", "[{\"path\":\"p.fl\",\"text\":\"body\"}]"];
+    for i in 0usize..raw.len() {
+        let entries = Json.parse(raw[i].*).unwrap().overlays(0usize).unwrap();
+        std.panic.assert_eq(entries.len(), 1usize);
+        std.panic.assert_eq(entries[0usize].path.as_str(), "p.fl");
+        std.panic.assert_eq(entries[0usize].text.as_str(), "body");
+    }
+    let invalid = ["[{\"path\":\"x\",\"text\":\"\",\"content\":\"x\"}]", "{\"\":\"x\"}", "[{\"path\":\"x\",\"text\":1}]"];
+    for i in 0usize..invalid.len() {
+        std.panic.assert(Json.parse(invalid[i].*).unwrap().overlays(0usize).is_none());
     }
 }

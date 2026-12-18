@@ -5,15 +5,9 @@ use requests.{DriverErr, OutputFormat}
 use source_map.{FileId, SourceMap}
 use std.prelude.*;
 
-fn coordinate(map: *SourceMap<>, file: FileId, offset: usize) -> !DriverErr Tuple<usize, usize> {
-    let line = map.byte_line_index(file, offset).ok_or(DriverErr.InvalidRequest)!;
-    let start = map.line(file, line).ok_or(DriverErr.InvalidRequest)!.byte_start;
-    let prefix = map.slice_bytes(file, start, offset).ok_or(DriverErr.InvalidRequest)!;
-    var column = 0usize;
-    for c in prefix.chars() {
-        column += if c'bitvec.as(u32) > 65535u32 { 2usize } else { 1usize }
-    }
-    (line, column)
+pub fn coordinate(map: *SourceMap<>, file: FileId, offset: usize) -> !DriverErr Tuple<usize, usize> {
+    let p = rpc_text.byte_to_utf16(map, file, offset).ok_or(DriverErr.InvalidRequest)!;
+    (p.line, p.column)
 }
 
 fn text(map: *SourceMap<>, span: DiagSpan) -> &map.buffer() str {

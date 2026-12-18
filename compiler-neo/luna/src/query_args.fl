@@ -3,7 +3,6 @@
 use cli.{EXIT_FAIL, EXIT_OK, EXIT_USAGE}
 use luna_base.str_as_bytes;
 use luna_driver.{DriverCommand, DriverEngine, SemanticRequest, SessionOptions}
-use source_map.SourceMap;
 use std.io.Reader;
 use std.prelude.*;
 
@@ -38,18 +37,14 @@ fn position(text: str) -> &text ?Location {
         _ => return null,
     }
     return null while line == 0usize or col == 0usize;
-    Location { file: file, line: line - 1usize, column: col - 1usize }
+    Location { file: file, line: line, column: col }
 }
 
 fn location(engine: *DriverEngine<>, pos: Location) -> ?usize {
     let text = engine.read_text(pos.file)! {
         _ => return null,
     }
-    var map = SourceMap<>.new();
-    let file = map.add(pos.file, text.as_str());
-    let line = map.line(file, pos.line)?;
-    return null while pos.column > line.char_end - line.char_start;
-    map.char_to_byte(file, line.char_start + pos.column)
+    luna_driver.query_offset(text.as_str(), pos.line, pos.column)
 }
 
 struct Command {
@@ -222,10 +217,8 @@ fn decode(engine: *DriverEngine<>, c: *Command) -> i32 {
     EXIT_OK
 }
 
-fn dispatch(cmd: DriverCommand, args: *Vec<String<>>) -> i32 {
-    var engine = DriverEngine<>.new(SessionOptions.default_options());
-    let shared? = common.shared(args, engine.ref) else { return EXIT_USAGE; }
-    let c? = parse(cmd, shared.ref.args, shared.options) else {
+fn dispatch(cmd: DriverCommand, args: *Vec<String<>>, engine: *DriverEngine<>) -> i32 {
+    let c? = parse(cmd, args, engine.options.*) else {
         eprintln("luna: invalid arguments for {}", args.get_ref(1usize).unwrap().as_str())! {
             _ => return EXIT_USAGE,
         }
@@ -233,12 +226,12 @@ fn dispatch(cmd: DriverCommand, args: *Vec<String<>>) -> i32 {
     }
     engine.options = c.opts;
     if cmd == .demangle_cmd {
-        return decode(engine.ref, c.ref);
+        return decode(engine, c.ref);
     }
     var req = c.req;
     if not req.file.is_empty() {
         let pos = position(c.args.get(0usize).unwrap()).unwrap();
-        req.offset = location(engine.ref, pos);
+        req.offset = location(engine, pos);
         if req.offset.is_none() {
             eprintln("luna: file unavailable or position out of range: {}", pos.file)! {
                 _ => return EXIT_FAIL,
@@ -260,7 +253,7 @@ fn dispatch(cmd: DriverCommand, args: *Vec<String<>>) -> i32 {
 test rightmost_line_and_column {
     let p = position("part:name.fl:2:7").unwrap();
     std.panic.assert_eq(p.file, "part:name.fl");
-    std.panic.assert_eq(p.line, 1usize);
-    std.panic.assert_eq(p.column, 6usize);
+    std.panic.assert_eq(p.line, 2usize);
+    std.panic.assert_eq(p.column, 7usize);
     std.panic.assert(position("x.fl:2:0").is_none());
 }

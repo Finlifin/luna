@@ -24,7 +24,6 @@ fn dispatch(protocol: ServeProtocol, args: *Vec<String<>>) -> i32 {
             index += 1usize;
             "rpc"
         },
-        .packages_v1 => return usage(),
     }
     var cache = "";
     var sysroot = "";
@@ -34,7 +33,8 @@ fn dispatch(protocol: ServeProtocol, args: *Vec<String<>>) -> i32 {
         let key = args.get_ref(index).unwrap().as_str();
         index += 1usize;
         key match {
-            "--stdio" or "--no-ansi" => {},
+            "--stdio" => {},
+            "--no-ansi" => opts.no_ansi = true,
             "--no-cache" => opts.no_cache = true,
             "--no-sysroot" => opts.no_sysroot = true,
             "--locked" => opts.locked = true,

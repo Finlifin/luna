@@ -3,7 +3,7 @@
     produces the formatted text or diff before a transport writes any bytes.
 -}
 use cli.{EXIT_FAIL, EXIT_USAGE}
-use luna_driver.{DriverCommand, DriverEngine, DriverErr, FormatMode, SessionOptions}
+use luna_driver.{DriverCommand, DriverEngine, DriverErr, FormatMode}
 use std.prelude.*;
 
 struct FileArgs {
@@ -19,9 +19,13 @@ fn parse_file_args(cmd: DriverCommand, args: *Vec<String<>>) -> &args ?FileArgs 
     while i < args.len() {
         let arg = args.get_ref(i).unwrap().as_str();
         i += 1usize;
-        if arg == "--emit" {
-            let value = args.get_ref(i)?.as_str();
-            i += 1usize;
+        if arg == "--emit" or arg.starts_with("--emit=") {
+            let value = if arg == "--emit" {
+                i += 1usize;
+                args.get_ref(i - 1usize)?.as_str()
+            } else {
+                arg.strip_prefix("--emit=")?
+            }
             return null while selected;
             result = emission(result, value)?;
             selected = true;
@@ -44,22 +48,10 @@ fn parse_file_args(cmd: DriverCommand, args: *Vec<String<>>) -> &args ?FileArgs 
 
 fn emission(request: FileArgs, value: str) -> &request ?FileArgs {
     var result = request;
-    let cmd = result.cmd;
-    cmd match {
-        .dump_cmd(
-            _,
-        ) =>
-            result.cmd = value match {
-                "ast" => DriverCommand.dump_cmd(.ast),
-                "hir" => DriverCommand.dump_cmd(.hir),
-                _ => return null,
-            },
-        .format_cmd =>
-            result.mode = value match {
-                "stdout" => .stdout,
-                "check" => .check,
-                _ => return null,
-            },
+    return null while result.cmd != .format_cmd;
+    result.mode = value match {
+        "stdout" => .stdout,
+        "check" => .check,
         _ => return null,
     }
     result
@@ -72,12 +64,9 @@ fn failure(path: str, reason: DriverErr) -> i32 {
     EXIT_FAIL
 }
 
-fn dispatch(cmd: DriverCommand, args: *Vec<String<>>) -> i32 {
-    var engine = DriverEngine<>.new(SessionOptions.default_options());
-    let shared? = common.shared(args, engine.ref) else { return EXIT_USAGE; }
-    engine.options = shared.options;
-    let request? = parse_file_args(cmd, shared.ref.args) else {
-        eprintln("usage: luna dump [--emit ast|hir] FILE | luna fmt [--emit stdout|--check|-l] FILE")! {
+fn dispatch(cmd: DriverCommand, args: *Vec<String<>>, engine: *DriverEngine<>) -> i32 {
+    let request? = parse_file_args(cmd, args) else {
+        eprintln("usage: luna dump [--emit] ast|hir|iir|llvm|asm FILE | luna fmt [--emit stdout|--check|-l] FILE")! {
             _ => return EXIT_USAGE,
         }
         return EXIT_USAGE;
@@ -85,11 +74,7 @@ fn dispatch(cmd: DriverCommand, args: *Vec<String<>>) -> i32 {
     let result = engine.execute_file(request.cmd, request.path, request.mode)! {
         err => return failure(request.path, err),
     }
-    common.show_report(result, shared.options)
-}
-
-fn show(result: luna_driver.DriverResponse<>) -> i32 {
-    common.show(result, SessionOptions.default_options())
+    common.show_report(result, engine.options.*)
 }
 
 fn arguments(tail: Array<str, N>) -> Vec<String<>> where N: usize {
@@ -103,17 +88,17 @@ fn arguments(tail: Array<str, N>) -> Vec<String<>> where N: usize {
 
 test read_only_file_options {
     let ast = arguments(["dump", "path.fl", "--emit", "ast"]);
-    let request = parse_file_args(DriverCommand.dump_cmd(.ast), ast.ref).unwrap();
+    let request = parse_file_args(DriverCommand.dump_cmd(main.select_dump(ast.ref).unwrap()), ast.ref).unwrap();
     std.panic.assert_eq(request.path, "path.fl");
     std.panic.assert(request.cmd matches .dump_cmd(.ast));
     let hir = arguments(["dump", "--emit", "hir", "path.fl"]);
-    std.panic.assert(parse_file_args(DriverCommand.dump_cmd(.ast), hir.ref).unwrap().cmd matches .dump_cmd(.hir));
+    std.panic.assert(parse_file_args(DriverCommand.dump_cmd(main.select_dump(hir.ref).unwrap()), hir.ref).unwrap().cmd matches .dump_cmd(.hir));
     let list = arguments(["fmt", "--check", "-l", "a.fl"]);
     std.panic.assert(parse_file_args(.format_cmd, list.ref).unwrap().mode == .list);
     let conflict = arguments(["fmt", "--emit", "stdout", "-l", "a.fl"]);
     std.panic.assert(parse_file_args(.format_cmd, conflict.ref).is_none());
     let missing = arguments(["dump", "--emit"]);
-    std.panic.assert(parse_file_args(DriverCommand.dump_cmd(.ast), missing.ref).is_none());
+    std.panic.assert(main.select_dump(missing.ref).is_none());
     let extra = arguments(["fmt", "a.fl", "b.fl"]);
     std.panic.assert(parse_file_args(.format_cmd, extra.ref).is_none());
 }

@@ -17,6 +17,15 @@ pub fn main() -> i32 {
     let program = argv.get_ref(1usize).unwrap().as_str();
     let root = "compiler-neo/driver/fixtures/wave6_query";
     let source = "compiler-neo/driver/fixtures/wave6_query/src/lib.fl:6:6";
+    let pipeline = "compiler-neo/driver/fixtures/wave4/pipeline.fl";
+    let dump = run(program, ["dump", "--format", "json", "iir", pipeline]);
+    std.panic.assert(dump.contains("\"output\":\"(iir-program"));
+    let emitted = run(program, ["dump", pipeline, "--emit", "iir", "--format=json"]);
+    std.panic.assert_eq(dump.as_str(), emitted.as_str());
+    let summary = run(program, ["inspect", "--format", "json", "summary", "entry", pipeline]);
+    std.panic.assert(summary.contains("\"output\":\"(summary"));
+    let tree = run(program, ["tree", "--format", "json", "--no-ansi", root]);
+    std.panic.assert(tree.contains("\"ok\":true") and tree.contains("sample"));
     let symbols = run(program, ["outline", root, "--format", "json"]);
     std.panic.assert(symbols.contains("\"name\":\"load\""));
     let definition = run(program, ["query", "def", source, "--format=concise"]);

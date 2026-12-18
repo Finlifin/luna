@@ -32,7 +32,7 @@ Layer 3 — 验证、高阶 IIR 与严格隔离后端
 
 Layer 4 — 统一请求引擎与单二进制入口
   driver (luna_driver)         -> 全管线 + backend_llvm (统一 DriverEngine + 18 种请求 + 缓存/锁/链接)
-  luna (bin)                   -> base, fmt, driver (CLI / fmt / serve rpc / packages-v1 / lsp / mcp)
+  luna (bin)                   -> base, fmt, driver (CLI / fmt / serve rpc / lsp / mcp)
 ```
 
 ## 单文件前端
@@ -62,6 +62,7 @@ Layer 4 — 统一请求引擎与单二进制入口
   清单对象的显式字段优先于展开的默认值，重复显式字段报错。工作区成员逐段检查规范路径是否仍在根目录内。
   模块树可以从 VFS 快照构建。包级解析要求导入全部解析，单文件分析允许报告缺失导入后继续。
   当前宏展开覆盖包含文件和 `define` 模板，包括具名、定长和重复捕获的嵌套调用。尚未接通二类构造宏的 PEG 求值。
+- `dump` 的五个阶段均可写为位置参数、`--emit STAGE` 或 `--emit=STAGE`。省略阶段选择时默认输出 AST。
 - `dump --emit hir` 按单文件建立包根与作用域，并将声明、局部绑定、模式和 13 种 Take View 降级到扁平 HIR。
   限定名只查询目标模块可见成员。单文件 HIR 快照不加载外部包，遇到缺失模块或导入时报告 E4002 或 E4005，
   输出可用的本地 HIR 并返回 1。词法或语法出错时可用 `--emit ast` 查看恢复后的树。
@@ -89,8 +90,8 @@ mkdir "$dir/app"
 "$tool" clean --cache-dir "$dir/cache"
 ```
 
-查询位置使用从 1 开始的行列号。重命名输出跨文件补丁，源文件保持原样。
-`--overlay` 从另一个文件读入替代内容，`--overlay-json` 接收路径到源码字符串的 JSON 对象文件。
+CLI 与 MCP/RPC 查询输入使用从 1 开始的行列号，列按 UTF-16 代码单元计算。JSON 结果中的 `line` 和 `character` 与 LSP 一样从 0 开始。重命名输出跨文件补丁，源文件保持原样。
+`--overlay` 从另一个文件读入替代内容，`--overlay-json` 文件与 MCP/RPC 的 `overlays` 字段均接受路径到源码字符串的 JSON 对象或 `[{"path":"a.fl","text":"…"}]` 数组。兼容 `content` 作为 `text` 的别名，两者不可同时提供。
 `explain` 对未单独收录的诊断码给出所属阶段的概述。
 
 ```sh

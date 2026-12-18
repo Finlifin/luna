@@ -41,20 +41,10 @@ fn apply_overlay(engine: *DriverEngine<>, flag: str, value: str) -> bool {
     let text = raw.as_str().trim();
     let data? = Json.parse(text) else { return false; }
     return true while text == "null";
-    return false while not text.starts_with("[") and not text.starts_with("{");
-    var child = data.first(0usize);
-    while child is i? do {
-        if data.key(i) is path? do {
-            let content? = data.string(i) else { return false; }
-            return false while not install(engine, path, content);
-        } else {
-            let p? = data.field(i, "path") else { return false; }
-            let c? = data.field(i, "content") else { return false; }
-            let path? = data.string(p) else { return false; }
-            let content? = data.string(c) else { return false; }
-            return false while not install(engine, path, content);
-        }
-        child = data.next(0usize, i);
+    let entries? = data.overlays(0usize) else { return false; }
+    for i in 0usize..entries.len() {
+        let entry = entries[i];
+        return false while not install(engine, entry.path.as_str(), entry.text.as_str());
     }
     true
 }
@@ -119,8 +109,9 @@ fn diagnostic(result: *DriverResponse<>, i: usize, concise: bool) -> String<> {
     let diag = result.diagnostics[i];
     let span = diag.primary.*;
     let path = result.sources.name(span.file).unwrap_or("");
-    let line = result.sources.byte_line_index(span.file, span.start.as(usize)).unwrap_or(0usize);
-    let col = result.sources.display_column(span.file, span.start.as(usize)).unwrap_or(0usize);
+    let (line, col) = luna_driver.coordinate(result.sources, span.file, span.start.as(usize))! {
+        _ => (0usize, 0usize),
+    }
     let code = diag.code.number.*;
     if concise {
         return std.fmt.format("{}:{}:{}: E{}: {}", path, line + 1usize, col + 1usize, code, diag.message.as_str());

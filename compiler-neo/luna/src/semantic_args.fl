@@ -11,16 +11,16 @@ struct CommandLine {
     run_args: Vec<str>,
 }
 
-fn parse(cmd: DriverCommand, args: *Vec<String<>>) -> &args ?CommandLine {
+fn parse(cmd: DriverCommand, args: *Vec<String<>>, .options: SessionOptions = SessionOptions.default_options()) -> &args ?CommandLine {
     var req = SemanticRequest { path: "" }
-    var opts = SessionOptions.default_options();
+    var opts = options;
     let dump = cmd matches .dump_cmd(_);
     let build = cmd matches .build_cmd(_);
     let native = build or (cmd matches .run_cmd or .test_cmd or .dump_cmd(.llvm) or .dump_cmd(.asm));
     var command = cmd;
     var link_args = Vec<str>.new();
     var run_args = Vec<str>.new();
-    var i = dump.select(3usize, 2usize);
+    var i = 2usize;
     var opt = false;
     var positional = false;
     var literal = false;
@@ -198,8 +198,11 @@ fn parse(cmd: DriverCommand, args: *Vec<String<>>) -> &args ?CommandLine {
         cmd match {
             .eval_cmd(_) => req.expression = arg,
             .inspect_cmd(_) => {
-                let keyword = if cmd == .inspect_cmd(.verify_insp) { "summary" } else { "item" }
-                return null while arg != keyword;
+                command = arg match {
+                    "summary" => .inspect_cmd(.verify_insp),
+                    "item" => .inspect_cmd(.item_insp),
+                    _ => return null,
+                }
                 req.entry = args.get_ref(i)?.as_str();
                 i += 1usize;
                 req.path = args.get_ref(i)?.as_str();
@@ -223,20 +226,14 @@ fn parse(cmd: DriverCommand, args: *Vec<String<>>) -> &args ?CommandLine {
     CommandLine { req: req, opts: opts, command: command, link_args: link_args, run_args: run_args }
 }
 
-fn dispatch_semantic(cmd: DriverCommand, args: *Vec<String<>>) -> i32 {
-    var engine = DriverEngine<>.new(SessionOptions.default_options());
-    let shared? = common.shared(args, engine.ref) else { return EXIT_USAGE; }
-    let cli? = parse(cmd, shared.ref.args) else {
+fn dispatch_semantic(cmd: DriverCommand, args: *Vec<String<>>, engine: *DriverEngine<>) -> i32 {
+    let cli? = parse(cmd, args, .options = engine.options.*) else {
         eprintln("luna: invalid arguments for {} (try luna --help)", args.get_ref(1usize).unwrap().as_str())! {
             _ => return EXIT_USAGE,
         }
         return EXIT_USAGE;
     }
-    var opts = cli.opts;
-    opts.no_ansi = shared.options.no_ansi;
-    opts.format = shared.options.format;
-    opts.locked = shared.options.locked;
-    opts.max_diagnostics = shared.options.max_diagnostics;
+    let opts = cli.opts;
     engine.options = opts;
     var request = cli.req;
     request.link_args = cli.link_args.as_slice();
@@ -260,12 +257,12 @@ test semantic_command_line {
 
 test inspect_and_codegen_arguments {
     let input = file_args.arguments(["dump", "iir", "a.fl", "--opt-level=2", "--entry", "emit", "-j", "4"]);
-    let cmd = parse(.dump_cmd(.iir), input.ref).unwrap();
+    let cmd = parse(.dump_cmd(main.select_dump(input.ref).unwrap()), input.ref).unwrap();
     std.panic.assert_eq(cmd.opts.opt_level, 2u8);
     std.panic.assert_eq(cmd.opts.jobs, 4u16);
     std.panic.assert_eq(cmd.req.entry, "emit");
     let bad = file_args.arguments(["dump", "iir", "a.fl", "--opt-level", "4"]);
-    std.panic.assert(parse(.dump_cmd(.iir), bad.ref).is_none());
+    std.panic.assert(parse(.dump_cmd(main.select_dump(bad.ref).unwrap()), bad.ref).is_none());
     let inspect = file_args.arguments(["inspect", "summary", "choose", "a.fl"]);
     let parsed = parse(.inspect_cmd(.verify_insp), inspect.ref).unwrap();
     std.panic.assert_eq(parsed.req.entry, "choose");

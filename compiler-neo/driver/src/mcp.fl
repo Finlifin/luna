@@ -7,9 +7,9 @@ use engine.DriverEngine;
 use json_output.json_quote;
 use requests.{DriverCommand, DriverResponse, QueryKind, SemanticRequest}
 use rpc.Session;
-use rpc_json.{Json, Kind}
+use rpc_json.{Json, Kind, Overlay}
 use rpc_status.RpcErr;
-use rpc_text.{Position, diagnostics, offset}
+use rpc_text.{diagnostics, query_offset}
 use std.prelude.*;
 
 fn initialize(json: *Json, params: ?usize, protocol: str) -> String<> {
@@ -41,7 +41,7 @@ fn tool(out: *String<>, name: str, description: str, extra: str) {
     json_quote(out, description);
     out
         .push_str(
-            ",\"annotations\":{\"readOnlyHint\":true},\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"file\":{\"type\":\"string\"},\"overlays\":{\"type\":[\"array\",\"object\"]}",
+            ",\"annotations\":{\"readOnlyHint\":true},\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"file\":{\"type\":\"string\"},\"overlays\":{\"type\":[\"array\",\"object\"],\"description\":\"Path to source map or entries with path and text (content alias).\"}",
         );
     out.push_str(extra);
     out.push_str("}}}");
@@ -49,13 +49,13 @@ fn tool(out: *String<>, name: str, description: str, extra: str) {
 
 fn tools() -> String<> {
     let query =
-        ",\"kind\":{\"enum\":[\"def\",\"refs\",\"symbol\",\"type\",\"impls\"]},\"pattern\":{\"type\":\"string\"},\"target\":{\"type\":\"string\"},\"line\":{\"type\":\"integer\",\"minimum\":1},\"col\":{\"type\":\"integer\",\"minimum\":1},\"offset\":{\"type\":\"integer\",\"minimum\":0}";
+        ",\"kind\":{\"enum\":[\"def\",\"refs\",\"symbol\",\"type\",\"impls\"]},\"pattern\":{\"type\":\"string\"},\"target\":{\"type\":\"string\"},\"line\":{\"type\":\"integer\",\"minimum\":1},\"col\":{\"type\":\"integer\",\"minimum\":1,\"description\":\"One-based UTF-16 code unit column.\"},\"offset\":{\"type\":\"integer\",\"minimum\":0}";
     let inspect = ",\"item\":{\"type\":\"string\"},\"kind\":{\"enum\":[\"item\",\"verify\"]}";
     var out = String<>.from_str("{\"tools\":[");
     tool(out.ref, "flurry_check", "Check a file or project and report diagnostics.", ",\"max_diagnostics\":{\"type\":\"integer\",\"minimum\":0}");
     tool(out.ref, "flurry_outline", "List declarations.", ",\"max_items\":{\"type\":\"integer\",\"minimum\":0}");
     tool(out.ref, "flurry_query", "Query symbols, definitions, references, types or implementations.", query);
-    tool(out.ref, "flurry_query_def", "Locate a definition at a one-based line and column.", query);
+    tool(out.ref, "flurry_query_def", "Locate a definition at a one-based line and UTF-16 column.", query);
     tool(out.ref, "flurry_query_refs", "List references to a declaration.", query);
     tool(out.ref, "flurry_query_impls", "List implementations of a declaration.", query);
     tool(out.ref, "flurry_query_type", "Get an expression type.", query);
@@ -119,28 +119,6 @@ fn command(tool: str, json: *Json, args: usize) -> !RpcErr DriverCommand {
     }
 }
 
-struct Overlay {
-    path: String<>,
-    text: String<>,
-}
-
-fn overlays(json: *Json, args: usize) -> !RpcErr Vec<Overlay> {
-    var result = Vec<Overlay>.new();
-    let root? = json.field(args, "overlays") else { return result; }
-    let object = json.kind(root) == .object;
-    return error RpcErr.InvalidParams while not object and json.kind(root) != .array;
-    var item = json.first(root);
-    while item is i? do {
-        let path = if object { json.key(i) } else { json.text(i, "path") }
-        let text = if object { json.string(i) } else { json.text(i, "text") }
-        let file = path.ok_or(RpcErr.InvalidParams)!;
-        return error RpcErr.InvalidParams while file.is_empty() or file.contains("\0");
-        result.push(Overlay { path: String<>.from_str(file), text: String<>.from_str(text.ok_or(RpcErr.InvalidParams)!) });
-        item = json.next(root, i);
-    }
-    result
-}
-
 fn report(reply: *DriverResponse<>, structured: bool, limit: usize) -> String<> {
     var out = String<>.from_str("{\"ok\":");
     out.push_str(if reply.exit_code.* == 0i32 { "true" } else { "false" });
@@ -196,13 +174,16 @@ fn invoke(session: *Session, engine: *DriverEngine<>, json: *Json, args: usize, 
     req.limit = json.natural(args, "max_results").unwrap_or(json.natural(args, "max_items").unwrap_or(usize.MAX));
     req.offset = json.natural(args, "offset");
     req.replacement = json.text(args, "new_name").unwrap_or("");
-    if json.natural(args, "line") is line? do {
-        let col = json.natural(args, "col").ok_or(RpcErr.InvalidParams)!;
+    let row = json.natural(args, "line");
+    let column = json.natural(args, "col");
+    return error RpcErr.InvalidParams while row.is_some() != column.is_some() or (row.is_some() and req.offset.is_some());
+    if row is line? do {
+        let col = column.unwrap();
         return error RpcErr.InvalidParams while line == 0usize or col == 0usize;
         let text = engine.read_text(if file.is_empty() { selected } else { file })! {
             _ => return error RpcErr.RequestFailed,
         }
-        req.offset = offset(text.as_str(), Position { line: line - 1usize, column: col - 1usize }).ok_or(RpcErr.InvalidParams)!;
+        req.offset = query_offset(text.as_str(), line, col).ok_or(RpcErr.InvalidParams)!;
     }
     cmd match {
         .explain_cmd => {
@@ -242,7 +223,7 @@ fn invoke(session: *Session, engine: *DriverEngine<>, json: *Json, args: usize, 
 fn call(session: *Session, engine: *DriverEngine<>, json: *Json, args: usize, cmd: DriverCommand) -> !RpcErr String<> {
     -- The read-only server has no persistent editor overlays. Revert each
     -- temporary buffer on every exit, including an invalid later argument.
-    let changes = overlays(json, args)!;
+    let changes = if json.field(args, "overlays") is root? do { json.overlays(root).ok_or(RpcErr.InvalidParams)! } else { Vec<Overlay>.new() }
     var applied = 0usize;
     for i in 0usize..changes.len() {
         let overlay = changes.get_ref(i).unwrap();

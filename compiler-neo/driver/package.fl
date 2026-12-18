@@ -1,6 +1,6 @@
 {-
     `luna_driver`: Unified stateful DriverEngine shared across CLI, `serve rpc`,
-    `serve packages-v1`, `lsp` and `mcp`.
+    `lsp` and `mcp`.
     Owns VFS overlays, sysroot discovery, `luna.lock` v1 verification, content-addressed
     `.flimg`/`.flres`/`.flobj`/`.flbc` disk cache, parallel CGU compilation, linking, and test execution.
 -}

@@ -6,6 +6,7 @@ pub use frontend.FormatMode;
 pub use json_output.{diagnostic_details, json_quote}
 pub use luna_iir.ArtifactKind;
 pub use package_options.{InitKind, PackageOptions}
+pub use query_output.coordinate;
 pub use requests.{
     DriverCommand,
     DriverErr,
@@ -21,7 +22,8 @@ pub use requests.{
 }
 pub use resident.CheckStats;
 pub use rpc.serve_stdio;
-pub use rpc_json.Json;
+pub use rpc_json.{Json, Overlay}
+pub use rpc_text.query_offset;
 
 use hir_units;
 use layer_tests;
