@@ -157,3 +157,27 @@ test framebuffer_span_matches_individual_pixels {
         check(span.rgba_bytes()[i].* == reference.rgba_bytes()[i].*);
     }
 }
+
+test framebuffer_preserves_the_scalar_srgb_transfer {
+    var fb = Framebuffer.new(256u32, 1u32);
+    check(Framebuffer.new(0u32, 23u32).rgba_bytes().len() == 0usize);
+    for i in 0u32..256u32 {
+        let dst = LinearColor.from_srgb_u8(i.as(u8), (255u32 - i).as(u8), (i * 17u32 % 256u32).as(u8), 173u8);
+        fb.clear_rect(i, 0u32, 1u32, 1u32, dst);
+        let src = LinearColor.from_hex(0x7733afu32, 0.41f32 + i.as(f32) / 65536.0f32);
+        fb.blend_pixel(i.as(i32), 0i32, src);
+        let weight = dst.a * (1.0f32 - src.a);
+        let alpha = src.a + weight;
+        let expected =
+            LinearColor
+                .new(
+                    (src.r * src.a + dst.r * weight) / alpha,
+                    (src.g * src.a + dst.g * weight) / alpha,
+                    (src.b * src.a + dst.b * weight) / alpha,
+                    alpha,
+                );
+        let (r, g, b, a) = expected.to_srgb_u8();
+        let (red, green, blue, opacity) = fb.pixel_rgba(i, 0u32);
+        check(r == red and g == green and b == blue and a == opacity);
+    }
+}
