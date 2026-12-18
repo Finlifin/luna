@@ -1,4 +1,6 @@
 use atlas.{GlyphAtlas, GlyphEntryFlags, apply_stem_darkening, quantize_subpixel_x}
+use fonts;
+use outline;
 use pipeline.{ScriptKind, TextRunFlags, TextShaper, TextStyle}
 use rope.TextRope;
 use sfnt.{FontErr, GlyphId, SfntDirectory, sfnt_tag}
@@ -418,4 +420,73 @@ test fallback_and_index_growth_keep_atlas_pixel_views_live {
     let row = wide.atlas_y.as(usize) * atlas.r8_width().as(usize);
     check(mask[row + wide.atlas_x.as(usize)].* == atlas.sample_r8(wide.atlas_x, wide.atlas_y));
     check(color[0usize].* == 0u8);
+}
+
+test collection_faces_use_absolute_shared_table_offsets {
+    -- TTC v1 with two face directories at 20 and 48 and one shared head.
+    var bytes = Vec<u8>.new();
+    for _ in 0usize..130usize {
+        bytes.push(0u8);
+    }
+    bytes[0].* = 116u8;
+    bytes[1].* = 116u8;
+    bytes[2].* = 99u8;
+    bytes[3].* = 102u8;
+    bytes[5].* = 1u8;
+    bytes[11].* = 2u8;
+    bytes[15].* = 20u8;
+    bytes[19].* = 48u8;
+    for i in 0usize..2usize {
+        let base = 20usize + i * 28usize;
+        bytes[base + 1usize].* = 1u8;
+        bytes[base + 5usize].* = 1u8;
+        bytes[base + 12usize].* = 104u8;
+        bytes[base + 13usize].* = 101u8;
+        bytes[base + 14usize].* = 97u8;
+        bytes[base + 15usize].* = 100u8;
+        bytes[base + 23usize].* = 76u8;
+        bytes[base + 27usize].* = 54u8;
+    }
+    bytes[94].* = 4u8;
+    let count = SfntDirectory.face_count(bytes.as_slice())! {
+        _ => builtin.control.runtime_abort(),
+    }
+    check(count == 2u32);
+    for i in 0u32..count {
+        let dir = SfntDirectory.parse_face(bytes.as_slice(), i)! {
+            _ => builtin.control.runtime_abort(),
+        }
+        let head = dir.parse_head(bytes.as_slice())! {
+            _ => builtin.control.runtime_abort(),
+        }
+        check(head.units_per_em == 1024u16);
+    }
+    check(SfntDirectory.parse_face(bytes.as_slice(), count) matches error FontErr.InvalidTableOffset);
+    bytes[19].* = 126u8;
+    check(SfntDirectory.parse_face(bytes.as_slice(), 1u32) matches error FontErr.TruncatedTable);
+    bytes[19].* = 0u8;
+    check(SfntDirectory.parse_face(bytes.as_slice(), 1u32) matches error FontErr.InvalidTableOffset);
+    bytes[5].* = 2u8;
+    check(SfntDirectory.parse(bytes.as_slice()) matches error FontErr.InvalidTableOffset);
+    bytes[8].* = 255u8;
+    check(SfntDirectory.face_count(bytes.as_slice()) matches error FontErr.TruncatedTable);
+}
+
+test font_cascade_uses_actual_coverage {
+    -- Exercise an explicit cascade independently of the host's default family.
+    -- Skip the system fixture on hosts without these fonts.
+    let primary = "/usr/share/fonts/noto/NotoSans-Regular.ttf";
+    let secondary = "/usr/share/fonts/sarasa-gothic/Sarasa-Regular.ttc";
+    return while not std.fs.path_exists(primary) or not std.fs.path_exists(secondary);
+    let latin? = outline.TrueType.load(primary, 0u32) else { builtin.control.runtime_abort(); }
+    let collection? = outline.TrueType.load(secondary, 12u32) else { builtin.control.runtime_abort(); }
+    var faces = Vec<fonts.CachedFace>.new();
+    faces.push(fonts.CachedFace { rank: 0usize, font: latin });
+    faces.push(fonts.CachedFace { rank: 1usize, font: collection });
+    var cascade = fonts.FontCascade { catalog: null, faces: faces }
+    check(cascade.faces[0].render(0x4E2Du32, 16.0f32, 0u8) matches null);
+    let middle? = cascade.render(0x4E2Du32, 16.0f32, 0u8) else { builtin.control.runtime_abort(); }
+    let writing? = cascade.render(0x6587u32, 16.0f32, 0u8) else { builtin.control.runtime_abort(); }
+    check(middle.gid != writing.gid and middle.w > 0usize and writing.w > 0usize);
+    check(cascade.render(0x10FFFFu32, 16.0f32, 0u8) matches null);
 }

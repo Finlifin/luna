@@ -4,7 +4,8 @@
     analytic stem darkening for thin strokes on linear-light displays.
 -}
 use builtin.math.{bit_and, bit_xor, floor, sqrt}
-use outline.{Mask, TrueType}
+use fonts.FontCascade;
+use outline.Mask;
 use sfnt.{FontErr, GlyphId}
 use silver_layout.{f32_abs, f32_clamp, f32_max, f32_min}
 use std.collections.Vec;
@@ -179,9 +180,7 @@ where
     rgba_pixels: Vec<u8, .A = A, .allocator = allocator>,
     entries: Vec<GlyphEntry, .A = A, .allocator = allocator>,
     buckets: Vec<?EntryIndex, .A = A, .allocator = allocator>,
-    font: TrueType,
-    fallback: TrueType,
-    tried_fallback: bool,
+    fonts: FontCascade,
 }
 
 -- Analytic distance to a line segment `ab` for crisp vector glyph strokes
@@ -315,9 +314,7 @@ where
             rgba_pixels: rgba_pixels,
             entries: Vec<GlyphEntry, .A = A, .allocator = alloc>.new(),
             buckets: Vec<?EntryIndex, .A = A, .allocator = alloc>.new(),
-            font: TrueType.system(),
-            fallback: TrueType.empty(),
-            tried_fallback: false,
+            fonts: FontCascade.system(),
         }
     }
 
@@ -379,18 +376,6 @@ where
         [self.rgba_pixels[base].*, self.rgba_pixels[base + 1usize].*, self.rgba_pixels[base + 2usize].*, self.rgba_pixels[base + 3usize].*]
     }
 
-    fn outline(*self, cp: u32, px: f32, phase: u8) -> ?Mask {
-        let primary? = self.font.render(cp, px, phase) else {
-            return null while not is_wide_codepoint(cp);
-            if not self.tried_fallback.* {
-                self.fallback.* = TrueType.fallback();
-                self.tried_fallback.* = true;
-            }
-            return self.fallback.render(cp, px, phase);
-        }
-        primary
-    }
-
     ^attrs.compilation.inline_always
     pub fn get_or_rasterize(*self, codepoint: u32, font_px: u16, subpixel_phase: u8) -> !FontErr GlyphEntry
     where
@@ -401,7 +386,7 @@ where
                 and kill(.heap)
                 and kill(self.entries.buffer())
                 and kill(self.buckets.buffer())
-                and kill(self.fallback.data.buffer())
+                and kill(self.fonts.faces.buffer())
                 and system(),
     {
         let phase = subpixel_phase % 4u8;
@@ -462,7 +447,7 @@ where
                 and kill(.heap)
                 and kill(self.entries.buffer())
                 and kill(self.buckets.buffer())
-                and kill(self.fallback.data.buffer())
+                and kill(self.fonts.faces.buffer())
                 and system(),
     {
         let index = self.entries.len();
@@ -489,13 +474,13 @@ where
                 and read(.heap)
                 and write(.heap)
                 and kill(.heap)
-                and kill(self.fallback.data.buffer())
+                and kill(self.fonts.faces.buffer())
                 and system(),
     {
         let px_f = f32_max(6.0f32, font_px.as(f32));
         let wide = is_wide_codepoint(codepoint);
 
-        let bitmap: ?Mask = if color { null } else { self.outline(codepoint, px_f, eff_phase) }
+        let bitmap: ?Mask = if color { null } else { self.fonts.render(codepoint, px_f, eff_phase) }
         bitmap match {
             mask? => {
                 var ink = mask;

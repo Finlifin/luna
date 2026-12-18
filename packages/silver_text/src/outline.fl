@@ -4,6 +4,7 @@ use sfnt;
 use sfnt.{SfntDirectory, SfntTableRecord}
 use silver_layout.{f32_abs, f32_clamp, f32_max, f32_min}
 use std.collections.Vec;
+use std.os.linux;
 use std.prelude.*;
 
 fn byte(d: Slice<u8>, i: usize) -> u32 {
@@ -28,8 +29,8 @@ struct Face {
 derive Clone, Copy for Face;
 
 impl Face {
-    fn parse(d: Slice<u8>) -> ?Face {
-        var dir = SfntDirectory.parse(d)! {
+    fn parse(d: Slice<u8>, index: u32) -> ?Face {
+        var dir = SfntDirectory.parse_face(d, index)! {
             _ => return null,
         }
         let head = dir.parse_head(d)! {
@@ -40,24 +41,35 @@ impl Face {
         let glyf? = dir.find_table(0x676c7966u32) else { return null; }
         let hhea? = dir.find_table(0x68686561u32) else { return null; }
         let hmtx? = dir.find_table(0x686d7478u32) else { return null; }
+        return null while hhea.length < 36u32 or cmap.length < 4u32;
+        return null while head.index_to_loc_format != 0i16 and head.index_to_loc_format != 1i16;
         let count = word(d, hhea.offset.as(usize) + 34usize).as(usize);
         if count == 0usize or count * 4usize > hmtx.length.as(usize) or head.units_per_em < 16u16 {
             return null;
         }
         let base = cmap.offset.as(usize);
+        let limit = base + cmap.length.as(usize);
+        let records = word(d, base + 2usize).as(usize);
+        return null while 4usize + 8usize * records > cmap.length.as(usize);
         var selected: ?usize = null;
-        for i in 0usize..word(d, base + 2usize).as(usize) {
+        for i in 0usize..records {
             let pos = base + 4usize + i * 8usize;
             let platform = word(d, pos);
             if platform != 0u32 and platform != 3u32 {
                 continue;
             }
             let ptr = base + long_word(d, pos + 4usize).as(usize);
+            continue while ptr + 4usize > limit;
             let fmt = word(d, ptr);
             if fmt == 4u32 {
+                let len = word(d, ptr + 2usize).as(usize);
+                continue while len < 16usize or ptr + len > limit or 16usize + 4usize * word(d, ptr + 6usize).as(usize) > len;
                 selected = ptr;
             }
             if fmt == 12u32 {
+                continue while ptr + 16usize > limit;
+                let len = long_word(d, ptr + 4usize).as(usize);
+                continue while ptr + len > limit or 16usize + 12usize * long_word(d, ptr + 12usize).as(usize) > len;
                 selected = ptr;
                 break;
             }
@@ -110,7 +122,9 @@ impl Face {
             if off == 0u32 {
                 return (cp + delta) % 65536u32;
             }
-            let id = word(d, r + off.as(usize) + (cp - first).as(usize) * 2usize);
+            let loc = r + off.as(usize) + (cp - first).as(usize) * 2usize;
+            return 0u32 while loc + 2usize > m + word(d, m + 2usize).as(usize);
+            let id = word(d, loc);
             if id == 0u32 {
                 return 0u32;
             }
@@ -237,53 +251,57 @@ impl Mask {
     }
 }
 
+-- A face owns its read-only mapping. File descriptors need not stay open.
+struct MappedFont {
+    address: usize,
+    size: usize,
+}
+
+impl MappedFont {
+    fn open(path: str) -> ?Self {
+        let fd = linux.open_str(path, 0i32, 0u32);
+        return null while fd < 0i64;
+        let size = linux.lseek(fd.as(i32), 0i64, linux.SEEK_END);
+        if size <= 0i64 {
+            let _ = linux.close(fd.as(i32));
+            return null;
+        }
+        let address = unsafe { linux.mmap(0usize, size.as(usize), linux.PROT_READ, linux.MAP_PRIVATE, fd.as(i32), 0i64) }
+        let _ = linux.close(fd.as(i32));
+        return null while address < 0i64;
+        MappedFont { address: address.as(usize), size: size.as(usize) }
+    }
+
+    fn bytes(*self) -> &self Slice<u8> {
+        -- The mapping stays live until Drop. No mutable views escape.
+        unsafe { Slice<u8>.from_raw_parts(self.address.*, self.size.*) }
+    }
+}
+
+impl Drop for MappedFont {
+    fn drop(*self) {
+        let _ = unsafe { linux.munmap(self.address.*, self.size.*) }
+    }
+}
+
 struct TrueType {
-    data: Vec<u8>,
-    face: ?Face,
+    data: MappedFont,
+    face: Face,
 }
 
 impl TrueType {
-    fn empty() -> Self = TrueType { data: Vec<u8>.new(), face: null }
-
-    fn load(path: str) -> ?Self {
-        var data = std.fs.read_str(path)! {
-            _ => return null,
+    fn load(path: str, index: u32) -> ?Self {
+        var data = MappedFont.open(path) match {
+            file? => file,
+            null => return null,
         }
-        let face? = Face.parse(data.as_slice()) else { return null; }
+        let face? = Face.parse(data.bytes(), index) else { return null; }
         TrueType { data: data, face: face }
     }
 
-    fn system() -> Self {
-        let paths =
-            [
-                "/usr/share/fonts/TTF/DejaVuSans.ttf",
-                "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-                "/usr/share/fonts/TTF/LiberationSans-Regular.ttf",
-            ];
-        for i in 0usize..3usize {
-            let font? = Self.load(paths[i].*) else { continue; }
-            return font;
-        }
-        Self.empty()
-    }
-
-    fn fallback() -> Self {
-        let paths =
-            [
-                "/usr/share/fonts/TTF/NotoSansSC-Regular.ttf",
-                "/usr/share/fonts/truetype/yrdzst-free/YRDZST-Regular.ttf",
-                "/usr/share/fonts/truetype/zcool-free/Zcool-KuHei-Regular.ttf",
-            ];
-        for i in 0usize..3usize {
-            let font? = Self.load(paths[i].*) else { continue; }
-            return font;
-        }
-        Self.empty()
-    }
-
     fn render(*self, cp: u32, px: f32, phase: u8) -> ?Mask {
-        let face? = self.face.* else { return null; }
-        let d = self.data.as_slice();
+        let face = self.face.*;
+        let d = self.data.bytes();
         let id = face.glyph(d, cp);
         return null while id == 0u32;
         let pos = face.location(d, id);
@@ -292,7 +310,10 @@ impl TrueType {
         let shift = phase.as(f32) * 0.25f32;
         let metric = face.metrics + id.as(usize).min(face.count - 1usize) * 4usize;
         let advance = word(d, metric).as(f32) * scale;
-        if pos == end and cp == 32u32 {
+
+        -- Empty mapped glyphs (including non-breaking space) carry advance.
+        return null while end > face.glyf.offset.as(usize) + face.glyf.length.as(usize) or pos >= d.len();
+        if pos == end {
             return Mask { gid: id, left: 0.0f32, top: 0.0f32, advance: advance, w: 0usize, h: 0usize, alpha: Vec<f32>.new() }
         }
         return null while pos + 10usize > end or end > d.len();

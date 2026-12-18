@@ -16,6 +16,7 @@ mod tests;
 pub use atlas.{GlyphAtlas, GlyphChannel, GlyphEntry, GlyphEntryFlags, apply_stem_darkening, quantize_subpixel_x}
 pub use pipeline.{ClusterEntry, InkSpans, PositionedGlyph, ScriptKind, TextLayout, TextLineMetrics, TextRunFlags, TextShaper, TextStyle}
 pub use rope.TextRope;
-pub use sfnt.{FontErr, FontHeadMetrics, GlyphId, SFNT_OPENTYPE_MAGIC, SFNT_TRUETYPE_MAGIC, SfntDirectory, SfntTableRecord, sfnt_tag}
+pub use sfnt.{FontErr, FontHeadMetrics, GlyphId, SFNT_OPENTYPE_MAGIC, SFNT_TRUETYPE_MAGIC, SfntDirectory, SfntTableRecord, TTC_MAGIC, sfnt_tag}
 
 mod outline;
+mod fonts;

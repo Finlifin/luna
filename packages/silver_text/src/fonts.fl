@@ -1,0 +1,163 @@
+-- Fontconfig supplies the user's ordered sans-serif cascade. Keep the set alive
+-- for its patterns and query coverage before touching a candidate's font file.
+use outline.{Mask, TrueType}
+use std.collections.Vec;
+use std.ffi.c.DynamicLink;
+use std.prelude.*;
+
+const Fc: Type = DynamicLink {
+    FcNameParse: fn(usize) -> usize,
+    FcConfigSubstitute: fn(usize, usize, i32) -> i32,
+    FcDefaultSubstitute: fn(usize) -> void,
+    FcFontSort: fn(usize, usize, i32, usize, *i32) -> usize,
+    FcPatternDestroy: fn(usize) -> void,
+    FcFontSetDestroy: fn(usize) -> void,
+    FcPatternGetCharSet: fn(usize, usize, i32, *usize) -> i32,
+    FcPatternGetString: fn(usize, usize, i32, *usize) -> i32,
+    FcPatternGetInteger: fn(usize, usize, i32, *i32) -> i32,
+    FcCharSetHasChar: fn(usize, u32) -> i32,
+} match {
+    t! => t,
+    error _ => builtin.compiler.compile_error("invalid Fontconfig descriptor"),
+}
+
+^attrs.packed.byte
+struct FontSet {
+    count: i32,
+    capacity: i32,
+    fonts: usize,
+}
+
+struct Catalog {
+    api: Fc,
+    handle: usize,
+}
+
+impl Catalog {
+    fn system() -> ?Self {
+        let api = Fc.instantiate("libfontconfig.so.1")! {
+            _ => return null,
+        }
+        let pattern = unsafe { api.FcNameParse(builtin.mem.ptr_addr("sans-serif\0".ptr())) }
+        return null while pattern == 0usize;
+        var result = 0i32;
+
+        -- Do not trim by coverage. A CFF face might shadow a usable glyf face.
+        let set = unsafe {
+            let ok = api.FcConfigSubstitute(0usize, pattern, 0i32);
+            api.FcDefaultSubstitute(pattern);
+            let handle = if ok != 0i32 { api.FcFontSort(0usize, pattern, 0i32, 0usize, result.ref) } else { 0usize }
+            api.FcPatternDestroy(pattern);
+            handle
+        }
+        return null while set == 0usize;
+        Catalog { api: api, handle: set }
+    }
+
+    fn load(*self, pattern: usize) -> ?TrueType {
+        var file = 0usize;
+        var index = 0i32;
+        let found = unsafe {
+            self.api.FcPatternGetString(pattern, builtin.mem.ptr_addr("file\0".ptr()), 0i32, file.ref) == 0i32
+                and self.api.FcPatternGetInteger(pattern, builtin.mem.ptr_addr("index\0".ptr()), 0i32, index.ref) == 0i32
+        }
+        return null while not found or file == 0usize or index < 0i32;
+
+        -- Fontconfig owns this terminated path until the set is destroyed.
+        let view = unsafe { std.ffi.CStr.from_ptr(builtin.mem.raw_ptr(u8, file)) }
+        let path = String.from_utf8_lossy(view.to_bytes());
+
+        -- Upper bits select a variable font instance. Use the default axes.
+        TrueType.load(path.as_str(), index.as(u32) % 65536u32)
+    }
+
+    fn render(*self, cache: *Vec<CachedFace>, cp: u32, px: f32, phase: u8) -> ?Mask {
+        -- FcFontSort returns a counted array of pattern pointers.
+        let set = unsafe { builtin.mem.raw_ptr(FontSet, self.handle.*) }
+        return null while set.count.* <= 0i32;
+        let fonts = unsafe { Slice<usize>.from_raw_parts(set.fonts.*, set.count.*.as(usize)) }
+        var at = 0usize;
+        for i in 0usize..fonts.len() {
+            let pattern = fonts[i].*;
+            var charset = 0usize;
+            let covered = unsafe {
+                self.api.FcPatternGetCharSet(pattern, builtin.mem.ptr_addr("charset\0".ptr()), 0i32, charset.ref) == 0i32
+                    and self.api.FcCharSetHasChar(charset, cp) != 0i32
+            }
+            continue while not covered;
+            while at < cache.len() and cache[at].rank.* < i {
+                at += 1usize;
+            }
+            if at == cache.len() or cache[at].rank.* != i {
+                return null while not cache.insert(at, CachedFace { rank: i, font: self.load(pattern) });
+            }
+            if cache[at].render(cp, px, phase) is mask? do {
+                return mask;
+            }
+        }
+        null
+    }
+}
+
+impl Drop for Catalog {
+    fn drop(*self) {
+        unsafe {
+            self.api.FcFontSetDestroy(self.handle.*);
+        }
+    }
+}
+
+struct CachedFace {
+    rank: usize,
+    font: ?TrueType,
+}
+
+impl CachedFace {
+    fn render(*self, cp: u32, px: f32, phase: u8) -> ?Mask {
+        self.font match {
+            font? => font.render(cp, px, phase),
+            null => null,
+        }
+    }
+}
+
+struct FontCascade {
+    catalog: ?Catalog,
+    faces: Vec<CachedFace>,
+}
+
+impl FontCascade {
+    fn system() -> Self {
+        let catalog = Catalog.system();
+        var faces = Vec<CachedFace>.new();
+        if catalog matches null {
+            -- Minimal installations without Fontconfig can still use stock fonts.
+            let paths =
+                [
+                    "/usr/share/fonts/TTF/DejaVuSans.ttf",
+                    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+                    "/usr/share/fonts/TTF/LiberationSans-Regular.ttf",
+                    "/usr/share/fonts/TTF/NotoSansSC-Regular.ttf",
+                    "/usr/share/fonts/truetype/yrdzst-free/YRDZST-Regular.ttf",
+                    "/usr/share/fonts/truetype/zcool-free/Zcool-KuHei-Regular.ttf",
+                ];
+            for i in 0usize..paths.len() {
+                faces.push(CachedFace { rank: i, font: TrueType.load(paths[i].*, 0u32) });
+            }
+        }
+        FontCascade { catalog: catalog, faces: faces }
+    }
+
+    fn render(*self, cp: u32, px: f32, phase: u8) -> ?Mask {
+        self.catalog match {
+            available? => available.render(self.faces, cp, px, phase),
+            null => {
+                for i in 0usize..self.faces.len() {
+                    let mask? = self.faces[i].render(cp, px, phase) else { continue; }
+                    return mask;
+                }
+                null
+            },
+        }
+    }
+}
