@@ -133,12 +133,18 @@ static bool create_pipeline(Web *w) {
   w->layout = wgpuRenderPipelineGetBindGroupLayout(w->pipeline, 0);
   return w->layout && !w->failed;
 }
-static void *web_open(struct wl_display *display, struct wl_surface *surface) {
+static Web *open_backend(struct wl_display *display, struct wl_surface *surface,
+                         WGPUInstanceBackend backends) {
   Web *w = calloc(1, sizeof *w);
   if (!w)
     return NULL;
   atomic_init(&w->failed, false);
   WGPUInstanceDescriptor instance = WGPU_INSTANCE_DESCRIPTOR_INIT;
+  WGPUInstanceExtras extras = {0};
+  extras.chain.sType = (WGPUSType)WGPUSType_InstanceExtras;
+  extras.backends = backends;
+  extras.flags = WGPUInstanceFlag_Default;
+  instance.nextInChain = &extras.chain;
   w->instance = wgpuCreateInstance(&instance);
   if (!w->instance)
     goto fail;
@@ -208,6 +214,13 @@ static void *web_open(struct wl_display *display, struct wl_surface *surface) {
 fail:
   web_close(w);
   return NULL;
+}
+
+static void *web_open(struct wl_display *display, struct wl_surface *surface) {
+  // Avoid initializing a second graphics stack on Vulkan-capable desktops.
+  // Retain adapter discovery on machines without a usable Vulkan device.
+  Web *w = open_backend(display, surface, WGPUInstanceBackend_Vulkan);
+  return w ? w : open_backend(display, surface, WGPUInstanceBackend_All);
 }
 
 // Queue writes are ordered against previous submissions. Keep bindings stable

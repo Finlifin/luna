@@ -444,7 +444,9 @@ static bool create_swap(Gpu *g, uint32_t w, uint32_t h) {
   VkSurfaceCapabilitiesKHR caps;
   CHECK(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(g->physical, g->surface,
                                                   &caps));
-  uint32_t count = caps.minImageCount + 1;
+  // FIFO with two flight slots needs no extra image when WSI already
+  // requires triple buffering or more. Respect a smaller advertised cap.
+  uint32_t count = caps.minImageCount < 3 ? 3 : caps.minImageCount;
   if (caps.maxImageCount && count > caps.maxImageCount)
     count = caps.maxImageCount;
   if (w < caps.minImageExtent.width || h < caps.minImageExtent.height ||
