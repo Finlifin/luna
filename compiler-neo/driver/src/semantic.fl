@@ -123,7 +123,9 @@ fn compile_resolved(
         ranges.push(range);
         inputs.push(input);
     }
+    let source_names = luna_elab.SourceNames.collect(files.as_slice(), ranges.as_slice());
     for i in 0usize..inputs.len() {
+        inputs[i].source_names.* = source_names.ref;
         inputs[i].links.* = links.ref;
         inputs[i].memo.* = memo.ref;
         inputs[i].files.* = files.as_slice();

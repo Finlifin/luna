@@ -49,6 +49,58 @@ fn primitive(name: str) -> ?TermId {
     }
 }
 
+use std.collections.HashMap;
+
+struct NameEntry {
+    decl: DeclId,
+    module: u32,
+    exported: bool,
+    next: ?usize,
+}
+
+derive Clone, Copy for NameEntry;
+
+-- Lookup order must agree with the dense FCU fallback. Resolved references
+-- bypass this table. Mounted rows stay lazy and are queried only as needed.
+pub struct SourceNames {
+    heads: HashMap<SymId, usize>,
+    entries: Vec<NameEntry>,
+}
+
+impl SourceNames {
+    pub fn collect(files: Slice<luna_hir.FileHir<>>, ranges: Slice<luna_base.ExtraSlice>) -> Self {
+        var index = Self { heads: HashMap<SymId, usize>.new(), entries: Vec<NameEntry>.new() }
+        for k in 0usize..files.len() {
+            let i = files.len() - k - 1usize;
+            let owners = files[i].owners_slice();
+            for j in 0usize..owners.len() {
+                let ordinal = owners.len() - j - 1usize;
+                let row = owners[ordinal].*;
+                continue while row.lexical_parent.is_some() or row.name == SymId.EMPTY;
+                let id = DeclId.new(ranges[i].start.* + ordinal.as(u32)).unwrap();
+                let next = index.heads.insert(row.name, index.entries.len());
+                index.entries.push(NameEntry { decl: id, module: row.module.raw_u32(), exported: row.visibility == .public, next: next });
+            }
+        }
+        index
+    }
+
+    fn find(*self, input: UnitInput, name: SymId, upstream: ?DeclId) -> ?DeclId {
+        var cursor = self.heads.get(name);
+        var found = upstream;
+        while cursor is i? do {
+            let row = self.entries.get(i).unwrap();
+            cursor = row.next;
+            continue while input.owner(row.decl).is_some();
+            return row.decl while row.module == input.hir.module.*.raw_u32();
+            continue while not row.exported;
+            return null while found.is_some();
+            found = row.decl;
+        }
+        found
+    }
+}
+
 fn lookup(fc: *Fcu<>, input: UnitInput, name: SymId) -> ?DeclId {
     return null while name == SymId.EMPTY;
     for i in 0usize..input.range.len_usize() {
@@ -57,7 +109,8 @@ fn lookup(fc: *Fcu<>, input: UnitInput, name: SymId) -> ?DeclId {
     }
     var found: ?DeclId = null;
     let boundary = fc.decls.first_local().as(usize);
-    for i in 0usize..boundary + fc.decls.len() {
+    let end = if input.source_names.is_some() { boundary } else { boundary + fc.decls.len() }
+    for i in 0usize..end {
         let id = DeclId.new(i.as(u32))?;
         continue while input.owner(id).is_some();
         let row = fc.metadata(id)! {
@@ -72,6 +125,9 @@ fn lookup(fc: *Fcu<>, input: UnitInput, name: SymId) -> ?DeclId {
         continue while not row.exported;
         return null while found.is_some();
         found = id;
+    }
+    if input.source_names is index? do {
+        return index.find(input, name, found);
     }
     found
 }

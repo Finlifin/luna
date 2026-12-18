@@ -138,3 +138,27 @@ test inferred_compiler_signatures_use_bound_symbols_and_preserve_optional_result
     }
     std.panic.assert(unknown matches error unit_elab.ElabErr.UnknownName);
 }
+
+test dense_name_index_matches_lexical_and_export_lookup {
+    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var files = Vec<luna_hir.FileHir<>>.new();
+    files.push(frontend("struct Local {} struct Nested { const hidden = 4; }", fc.ref.strings));
+    files.push(frontend("pub struct Remote {} pub struct Local {} struct Neighbor {}", fc.ref.strings));
+    var ranges = Vec<luna_base.ExtraSlice>.new();
+    for i in 0usize..files.len() {
+        ranges.push(ingest_file(fc.ref, files[i]));
+    }
+    var input = UnitInput.new(files[0usize], ranges.get(0usize).unwrap()).unwrap();
+    input.files = files.as_slice();
+    input.ranges = ranges.as_slice();
+    let index = sigs.SourceNames.collect(files.as_slice(), ranges.as_slice());
+    var fast = input;
+    fast.source_names = index.ref;
+    let names = ["Local", "Remote", "Neighbor", "hidden", "Missing"];
+    for i in 0usize..names.len() {
+        let key = fc.ref.strings.intern(names[i].*).unwrap();
+        std.panic.assert_eq(sigs.lookup(fc.ref, input, key), sigs.lookup(fc.ref, fast, key));
+    }
+    std.panic.assert_eq(sigs.lookup(fc.ref, fast, fc.ref.strings.lookup("Local").unwrap()), input.decl(0usize));
+    std.panic.assert(sigs.lookup(fc.ref, fast, fc.ref.strings.lookup("hidden").unwrap()).is_none());
+}

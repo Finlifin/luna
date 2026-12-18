@@ -16,6 +16,7 @@ pub struct UnitInput {
     pub attrs_root: ?ModuleId = null,
     pub builtin_root: ?ModuleId = null,
     pub sysroot_count: usize = 0usize,
+    pub source_names: ?*sigs.SourceNames = null,
     pub language_items: ?*ingest.LanguageItems = null,
     pub package_name: ?SymId = null,
     pub module_name: ?SymId = null,

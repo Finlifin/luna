@@ -18,5 +18,5 @@ use tests;
 pub use infra_eval.{elaborate_const_val, eval_frozen}
 use infra_host_tests;
 pub use literals.prepare_literals;
-pub use sigs.{initializer_reference, reference}
+pub use sigs.{SourceNames, initializer_reference, reference}
 use binder_tests;
