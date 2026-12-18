@@ -105,6 +105,20 @@ test recursive_effect_propagation_hits_the_round_budget {
     repair(7309u16, slow.as_str(), fast.as_str());
 }
 
+test specification_calls_preserve_stable_reads_across_a_public_boundary {
+    let valid = "pub spec fn inspect(p:*u32) -> u32 { p.* } spec fn observe(p:*u32) -> u32 { inspect(p) }";
+    repair(
+        7501u16,
+        "pub fn inspect(p:*u32) -> u32 { p.* } spec fn observe(p:*u32) -> u32 { inspect(p) }",
+        valid,
+    );
+    repair(
+        7501u16,
+        "pub spec fn inspect(p:*u32) -> u32 { p.* } pure fn observe(p:*u32) -> u32 { inspect(p) }",
+        valid,
+    );
+}
+
 test pure_code_can_read_private_but_not_caller_storage {
     repair(7501u16, "pure fn peek(p:*u32) -> u32 { p.* }", "pure fn observe(n:u32) -> u32 { n.ref.* }");
 }

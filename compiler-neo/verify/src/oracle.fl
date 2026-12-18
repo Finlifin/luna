@@ -93,6 +93,16 @@ impl Draft {
     fn from_declaration(fc: *Fcu<>, id: DeclId) -> !VerifyErr Self {
         let sig = Signature.read(fc, id)!;
         var d = Self { behavior: Behavior { purity: sig.pure_call.select(4u8, 0u8), stack: null } }
+
+        -- A specification member promises stable observations even
+        -- before its default or selected implementation is checked.
+        -- This is P3, weaker than a pure function's P4 contract.
+        if fc.decls.source(id) is src? do {
+            if src.owner.modifiers.is_spec {
+                d.behavior.flags.is_spec = true;
+                d.behavior.purity = d.behavior.purity.max(3u8);
+            }
+        }
         let contract = fc.contract_words(id)! {
             _ => return error VerifyErr.CfgMalformed,
         }

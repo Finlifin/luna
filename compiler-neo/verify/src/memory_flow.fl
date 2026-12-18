@@ -175,6 +175,7 @@ impl:origins Analysis {
         actual: ExprId,
         unknown_contract: bool,
         .receiver: bool = false,
+        .observe: bool = false,
     ) -> !VerifyErr void {
         let body = self.body.*;
         let t = body.ty_of(actual).ok_or(VerifyErr.CfgMalformed)!;
@@ -193,12 +194,14 @@ impl:origins Analysis {
             let p = paths.get(i).unwrap();
             self.output.resources.record(Fact { action: .read, place: p }, id)!;
 
-            if p.root != .constant or self.fc.*.pool.tag_of(t.core) == RawTermTag.pointer {
+            if
+                not observe and (p.root != .constant or self.fc.*.pool.tag_of(t.core) == RawTermTag.pointer)
+            {
                 self.output.resources.record(Fact { action: .write, place: p }, id)!;
                 graph.invalidate(p, .layout_only = true);
             }
 
-            if may_escape {
+            if not observe and may_escape {
                 self
                     .output
                     .resources
