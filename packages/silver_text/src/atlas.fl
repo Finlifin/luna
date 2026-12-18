@@ -11,6 +11,15 @@ use silver_layout.{f32_abs, f32_clamp, f32_max, f32_min}
 use std.collections.Vec;
 use std.mem.{Allocator, DefaultAllocator}
 use std.prelude.*;
+use std.sync.atomics.static_atomic_u64;
+use std.sync.{AtomicOrdering, AtomicU64}
+
+-- A recycled allocation can have the same address, generation and glyph count.
+static next_atlas: AtomicU64 = static_atomic_u64(1u64);
+
+fn atlas_id() -> u64 {
+    next_atlas.fetch_update(AtomicOrdering.relaxed, AtomicOrdering.relaxed, |id| id.checked_add(1u64)).expect("atlas identity space exhausted")
+}
 
 pub enum GlyphChannel {
     alpha_r8,
@@ -173,6 +182,7 @@ where
     requires A :- Allocator,
     quote .allocator: lift *A = DefaultAllocator.default,
 {
+    identity: u64,
     generation: u32,
     r8_packer: ShelfPacker,
     r8_pixels: Vec<u8, .A = A, .allocator = allocator>,
@@ -307,6 +317,7 @@ where
         let r8_pixels = Self.pixels(r8_w, r8_h, 1usize)!;
         let rgba_pixels = Self.pixels(rgba_w, rgba_h, 4usize)!;
         GlyphAtlas<.A = A, .allocator = alloc> {
+            identity: atlas_id(),
             generation: 0u32,
             r8_packer: ShelfPacker.new(r8_w, r8_h),
             r8_pixels: r8_pixels,
@@ -352,6 +363,10 @@ where
     pub fn generation(*self) -> u32 = self.generation.*;
     pub fn mask_bytes(*self) -> &self.r8_pixels.buffer() Slice<u8> = self.r8_pixels.as_slice();
     pub fn color_bytes(*self) -> &self.rgba_pixels.buffer() Slice<u8> = self.rgba_pixels.as_slice();
+
+    -- Bitmaps are immutable in insertion order until reset.
+    pub fn identity(*self) -> u64 = self.identity.*;
+    pub fn entry_at(*self, index: usize) -> ?GlyphEntry = self.entries.get(index);
 
     pub fn entry_count(*self) -> usize {
         self.entries.len()

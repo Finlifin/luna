@@ -359,7 +359,7 @@ Gpu *sw_webgpu_open(Window *w) {
   if (!g->module)
     g->module = dlopen("libsilver_webgpu.so", RTLD_NOW | RTLD_LOCAL);
   if (g->module)
-    g->api = dlsym(g->module, "silver_webgpu_v1");
+    g->api = dlsym(g->module, "silver_webgpu_v2");
   if (!g->api) {
     fprintf(stderr, "Silver WebGPU module unavailable: %s\n", dlerror());
     gpu_drop(g);

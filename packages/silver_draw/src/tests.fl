@@ -420,3 +420,57 @@ test glyph_ink_is_per_instance_and_resets_when_reusing_a_line {
     frame.capture(stream.ref, atlas.ref, 128u32, 64u32, 1.0f32);
     check(frame.batch.instance_at(1usize).color_a[1usize].* == 1.0f32);
 }
+
+fn check_capture(arena: *FrameArena, atlas: *GlyphAtlas) {
+    var stream = PrimitiveStream.new();
+    arena.capture(stream.ref, atlas, 100u32, 100u32, 1.0f32);
+    let mask = atlas.mask_bytes();
+    let color = atlas.color_bytes();
+    check(arena.regions.len() == atlas.entry_count());
+    check(arena.mask.len() == mask.len() and arena.color.len() == color.len());
+    for i in 0usize..mask.len() {
+        check(arena.mask[i].* == mask[i].*);
+    }
+    for i in 0usize..color.len() {
+        check(arena.color[i].* == color[i].*);
+    }
+}
+
+fn add_glyph(atlas: *GlyphAtlas, cp: u32) {
+    let _ = atlas.get_or_rasterize(cp, 14u16, 0u8)! {
+        _ => builtin.control.runtime_abort(),
+    }
+}
+
+test atlas_snapshots_follow_each_consumer_independently {
+    var first = FrameArena.new();
+    var second = FrameArena.new();
+    var atlas = GlyphAtlas.new(128u32, 128u32, 64u32, 64u32)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    check_capture(first.ref, atlas.ref);
+    add_glyph(atlas.ref, 65u32);
+    check_capture(second.ref, atlas.ref);
+    add_glyph(atlas.ref, 32u32);
+    add_glyph(atlas.ref, 0x1F680u32);
+    check_capture(first.ref, atlas.ref);
+    add_glyph(atlas.ref, 87u32);
+    check_capture(second.ref, atlas.ref);
+    check_capture(first.ref, atlas.ref);
+    check_capture(first.ref, atlas.ref);
+
+    var other = GlyphAtlas.new(128u32, 128u32, 64u32, 64u32)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    for cp in 74u32..78u32 {
+        add_glyph(other.ref, cp);
+    }
+    check(atlas.identity() != other.identity());
+    check_capture(first.ref, other.ref);
+    atlas.reset();
+    for cp in 80u32..84u32 {
+        add_glyph(atlas.ref, cp);
+    }
+    check_capture(second.ref, atlas.ref);
+    check_capture(first.ref, atlas.ref);
+}

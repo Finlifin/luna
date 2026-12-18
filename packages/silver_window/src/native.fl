@@ -104,7 +104,7 @@ const Native: Type = DynamicLink {
     sw_viewport_open: fn(usize) -> i32,
     sw_viewport: fn(usize, usize, u32, u32, i32) -> i32,
     sw_gpu_active: fn(usize) -> i32,
-    sw_gpu_draw: fn(usize, usize) -> i32,
+    sw_gpu_draw_v2: fn(usize, usize) -> i32,
     sw_gpu_interrupt: fn(usize) -> void,
     sw_gpu_wait: fn(usize) -> i32,
     sw_gpu_present: fn(usize) -> i32,
@@ -177,7 +177,7 @@ impl GpuQueue {
 
     pub unsafe fn wait_frame(*self) -> bool = self.api.sw_gpu_wait(self.device.*) != 0i32;
     pub unsafe fn present(*self) -> bool = self.api.sw_gpu_present(self.device.*) != 0i32;
-    pub unsafe fn submit(*self, frame: usize) -> bool = self.api.sw_gpu_draw(self.device.*, frame) != 0i32;
+    pub unsafe fn submit(*self, frame: usize) -> bool = self.api.sw_gpu_draw_v2(self.device.*, frame) != 0i32;
 }
 
 pub struct DesktopWindow {

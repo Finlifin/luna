@@ -35,7 +35,7 @@ typedef struct {
   Upload data[4];
   DmaImage dma;
   uint64_t commit, overlay;
-  uint32_t generation, entries;
+  AtlasCursor atlas;
 } Flight;
 typedef struct {
   VkImage image;
@@ -558,6 +558,35 @@ static void barrier(VkCommandBuffer cmd, VkImage image, bool present) {
 }
 
 #include "viewport.h"
+// The slot fence has signalled and these mappings are host coherent.
+static bool upload_atlas(Gpu *g, Flight *f, const GpuFrame *frame) {
+  if (!atlas_continues(f->atlas, frame)) {
+    f->atlas = (AtlasCursor){0};
+    if (!upload(g, f, 1, frame->mask, (size_t)frame->mask_w * frame->mask_h) ||
+        !upload(g, f, 2, frame->color,
+                (size_t)frame->color_w * frame->color_h * 4))
+      return false;
+  } else {
+    for (uint32_t i = f->atlas.entries; i < frame->entries; ++i) {
+      AtlasRegion r = frame->regions[i];
+      if (!r.w || !r.h)
+        continue;
+      AtlasPatch p;
+      if (!atlas_patch(frame, r, &p))
+        return false;
+      Upload *b = &f->data[p.binding];
+      if (p.offset + (p.rows - 1) * p.stride + p.bytes > b->size)
+        return false;
+      for (size_t row = 0; row < p.rows; ++row) {
+        size_t off = p.offset + row * p.stride;
+        memcpy((uint8_t *)b->map + off, p.src + off, p.bytes);
+      }
+    }
+  }
+  f->atlas = atlas_cursor(frame);
+  return true;
+}
+
 uint64_t sw_now_ns(void);
 int sw_gpu_wait(Gpu *g);
 
@@ -581,7 +610,7 @@ static int draw_frame(Gpu *g, const GpuFrame *frame,
     if (!viewport_upload(g, f, mesh))
       return 0;
     f->commit = 0;
-    f->generation = f->entries = 0;
+    f->atlas = (AtlasCursor){0};
   } else {
     f->overlay = 0;
     // Two fence-backed slots each upload the immutable scene once per commit.
@@ -592,18 +621,8 @@ static int draw_frame(Gpu *g, const GpuFrame *frame,
     }
     if (!upload(g, f, 3, frame->layers, (size_t)frame->layer_count * 48))
       return 0;
-    // The window owns one append-only atlas. Reset increments generation.
-    // Each fence-protected slot uploads a new atlas version exactly once.
-    if (!f->data[1].buffer || f->generation != frame->generation ||
-        f->entries != frame->entries) {
-      if (!upload(g, f, 1, frame->mask,
-                  (size_t)frame->mask_w * frame->mask_h) ||
-          !upload(g, f, 2, frame->color,
-                  (size_t)frame->color_w * frame->color_h * 4))
-        return 0;
-      f->generation = frame->generation;
-      f->entries = frame->entries;
-    }
+    if (!upload_atlas(g, f, frame))
+      return 0;
     if (g->source && !dma_update(g, f))
       return 0;
     video = f->dma.frame.serial != 0;
@@ -732,7 +751,15 @@ static int draw_frame(Gpu *g, const GpuFrame *frame,
             frame->width, frame->height, frame->count);
   return 1;
 }
-int sw_gpu_draw(Gpu *g, const GpuFrame *frame) {
+// Old clients borrow only the original prefix and always supply full planes.
+int sw_gpu_draw(Gpu *g, const void *prefix) {
+  GpuFrame frame = {0};
+  if (!prefix)
+    return 0;
+  memcpy(&frame, prefix, offsetof(GpuFrame, atlas_id));
+  return draw_frame(g, &frame, NULL);
+}
+int sw_gpu_draw_v2(Gpu *g, const GpuFrame *frame) {
   return draw_frame(g, frame, NULL);
 }
 static bool gpu_present(Gpu *g) {

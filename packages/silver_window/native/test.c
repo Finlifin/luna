@@ -64,7 +64,9 @@ int main(void) {
     Gpu *gpu = web ? sw_webgpu_open(w) : sw_gpu_open(w);
     assert(gpu && sw_gpu_active(w) == !web);
     assert((web ? sw_gpu_open(w) : sw_webgpu_open(w)) == NULL);
-    uint32_t data[36] = {0}, texel = 0xffffffff;
+    uint32_t data[36] = {0}, color[4] = {0};
+    uint8_t mask[12] = {0};
+    const AtlasRegion regions[] = {{1, 1, 2, 2, 0}, {1, 0, 1, 2, 1}};
     float quad[24] = {8, 8, 100, 60, 0, 0, 0, 0, 0.3f, 0.6f, 0.9f, 1,
                       0, 0, 0,   0,  0, 0, 0, 0, 0,    0,    320,  180};
     memcpy(data, quad, sizeof quad);
@@ -76,20 +78,37 @@ int main(void) {
         while (sw_poll(w, &e))
           assert(!w->closed);
       }
+      // Both slots start empty, then one skips a mask-only update. Reuse
+      // the entry count across a replacement and a generation change.
+      if (i == 2)
+        mask[5] = mask[6] = mask[9] = mask[10] = 0xff;
+      if (i == 3)
+        color[1] = color[3] = 0xff001122;
+      if (i >= 4)
+        mask[5] = i;
       GpuFrame frame = {.instances = data,
                         .count = 1,
                         .width = sw_width(w),
                         .height = sw_height(w),
-                        .mask = &texel,
-                        .color = &texel,
+                        .mask = mask,
+                        .color = color,
                         .mask_w = 4,
-                        .mask_h = 1,
-                        .color_w = 1,
-                        .color_h = 1,
+                        .mask_h = 3,
+                        .color_w = 2,
+                        .color_h = 2,
+                        .atlas_id = i == 4 ? 2 : 1,
+                        .generation = i == 5,
+                        .entries = i < 2 ? 0 : i == 2 ? 1 : 2,
+                        .regions = regions,
                         .clear = {0, 0, 0, 1}};
       if (i % 2 == 0)
         assert(sw_gpu_wait(gpu));
-      assert(sw_gpu_draw(gpu, &frame));
+      assert(sw_gpu_draw_v2(gpu, &frame));
+      if (!web) {
+        Flight *slot = &gpu->flights[gpu->slot];
+        assert(!memcmp(slot->data[1].map, mask, sizeof mask));
+        assert(!memcmp(slot->data[2].map, color, sizeof color));
+      }
       assert(gpu->pending);
       if (gpu->tick)
         assert(!sw_gpu_present(gpu) && gpu->pending);
