@@ -326,7 +326,15 @@ impl:goals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
 
             let value = self.check_argument(a, expected, source)!;
             if expected.is_none() {
-                self.infer_argument(formal, self.value_type(value), metas, env)!;
+                -- Infer the value type, keeping the original expression
+                -- and its reachability evidence for call verification.
+                let actual = self.value_type(value);
+                let argument = if fc.pool.tag_of(formal) == RawTermTag.refinement {
+                    actual
+                } else {
+                    self.value_operand(actual).ok_or(ElabErr.InvalidType)!
+                }
+                self.infer_argument(formal, argument, metas, env)!;
             }
 
             args[i].value.* = value;
@@ -439,4 +447,19 @@ test result_injection_waits_for_argument_types {
     var code = 0u16;
     let bad = expr_tests.program("fn id(a:T) -> T where T { a } fn run(x:u32) -> ?u8 { id(x) }", code.ref);
     std.panic.assert(bad matches error ElabErr.TypeMismatch);
+}
+
+test infer_pointer_arguments_through_a_borrowed_method_result {
+    let source =
+        "struct Cell where T { value:T, } impl Cell<T> where T { fn ptr(*self) -> &self *T { "
+        "self.value } } fn addr(p:*T) -> usize where T { 0usize } "
+        "fn run() -> usize { var buf = Cell<u32> { value:1u32 }; addr(buf.ptr()) }";
+    var code = 0u16;
+    let body = expr_tests.program(source, code.ref).unwrap();
+    std.panic.assert(expr_tests.contains(body.ref, luna_body_ir.RawOp.call_simple));
+    let bad =
+        "struct Cell where T { value:T, } impl Cell<T> where T { fn ptr(*self) -> &self *T { "
+        "self.value } } fn same(p:*T,q:*T) -> usize where T { 0usize } "
+        "fn run(other:*bool) -> usize { var buf = Cell<u32> { value:1u32 }; same(buf.ptr(),other) }";
+    std.panic.assert(expr_tests.program(bad, code.ref) matches error _);
 }
