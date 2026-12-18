@@ -125,6 +125,7 @@ pub enum HostObserveReply {
     symbol(SymId),
     ready(ComptimeVal),
     items(Vec<ComptimeVal>),
+    groups(Vec<Vec<ComptimeVal>>),
     bytecode(ComptimeBc<>),
     observed_body { code: ComptimeBc<>, header: Digest128, body: Digest128 },
     failed(DiagCode),

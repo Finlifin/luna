@@ -208,6 +208,65 @@ fn members(fc: *Fcu<>, t: TermId, names: bool, input: ?UnitInput) -> ?Vec<Compti
     fields
 }
 
+-- A single positional field can itself be a record or unit. Inspect
+-- the declaration shape before interpreting the substituted payload.
+fn variant_fields(
+    fc: *Fcu<>,
+    file: UnitInput,
+    id: luna_hir.HirNodeId,
+    part: TermId,
+    names: bool,
+) -> ?Vec<ComptimeVal> {
+    let node = file.hir.node(id)?;
+    var fields = Vec<ComptimeVal>.new();
+    return fields while node.children.is_empty() or node.flags == 5u16;
+    if file.hir.element(file.hir.child(id, 0usize)?)? matches .expr(_) {
+        -- Positional names are decimal ordinals, independent of any
+        -- identifiers occurring in the payload's type expression.
+        if names {
+            for i in 0usize..node.children.len_usize() {
+                let text = std.fmt.format("{}", i);
+                let key = fc.strings.intern(text.as_str())! {
+                    _ => return null,
+                }
+                let value = fc.pool.alloc_term(RawTermTag.val_symbol, key.raw_u32());
+                fields.push(ComptimeVal.from_term_id(value));
+            }
+            return fields;
+        }
+        if node.children.len_usize() == 1usize {
+            fields.push(ComptimeVal.from_term_id(part));
+            return fields;
+        }
+    }
+    return fields while part == TermId.ty_unit;
+    return null while fc.pool.tag_of(part) != RawTermTag.record;
+    members(fc, part, names, file)
+}
+
+fn variant_groups(
+    fc: *Fcu<>,
+    input: UnitInput,
+    owner: DeclId,
+    variants: Slice<ComptimeVal>,
+    names: bool,
+) -> ?Vec<Vec<ComptimeVal>> {
+    let file = input.for_decl(owner)?;
+    let header = file.owner(owner)?;
+    return null while header.item_tag != .enum_def;
+    var leaves = Vec<luna_hir.HirNodeId>.new();
+    infra_headers.leaves(file, header.node, leaves.ref, 0u32)! {
+        _ => return null,
+    }
+    return null while leaves.len() != variants.len();
+    var groups = Vec<Vec<ComptimeVal>>.new();
+    for i in 0usize..leaves.len() {
+        let part = variants[i].*.as_term_id()?;
+        groups.push(variant_fields(fc, file, leaves.get(i)?, part, names)?);
+    }
+    groups
+}
+
 fn type_id(fc: *Fcu<>, id: TermId) -> ?TermId {
     var world = PoolTypeIdWorld<>.new(fc.pool);
     let hash = world.try_abi_type_id(TypeRef.pure_core(id))! {
@@ -309,6 +368,14 @@ fn query(
     if op == RawOp.enum_structure.code() or op == RawOp.variant_field_type.code() {
         let owner? = d else { return failed(); }
         let variants? = members(fc, t, false, input) else { return failed(); }
+        if op == RawOp.enum_structure.code() and variant == u32.MAX {
+            let scope? = input else { return failed(); }
+            return failed() while selector != 3u32 and selector != 4u32;
+            let rows? = variant_groups(fc, scope, owner, variants.as_slice(), selector == 3u32) else {
+                return failed();
+            }
+            return HostObserveReply.groups(rows);
+        }
         let selected? = variants.get(variant.as(usize)) else { return failed(); }
         let part? = selected.as_term_id() else { return failed(); }
 

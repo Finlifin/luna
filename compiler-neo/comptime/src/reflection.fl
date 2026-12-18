@@ -252,6 +252,20 @@ impl:reflection Vm {
         self.observed(req, i.ty)#
     }
 
+    -- Only this VM may create references for a nested aggregate.
+    fn observed_items(*self, ty: TermId, values: Slice<ComptimeVal>) -> !ComptimeErr ComptimeVal {
+        for j in 0usize..values.len() {
+            let v = values[j].*;
+            return error ComptimeErr.EscapingReference while v.is_arena_handle()
+                or v.as_slot_ref().is_some()
+                or v.as_code().is_some();
+            if v.as_term_id() is term? do {
+                return error ComptimeErr.InvalidValue while not self.pool.*.contains(term);
+            }
+        }
+        self.arena.aggregate(ArenaObjKind.LIST, ty, u32.MAX, values)
+    }
+
     fn observed(*self, req: HostObserveReq, ty: TermId) -> #comptime_host_observe !ComptimeErr ComptimeVal {
         self.replayable.* = false;
         let pool = self.pool.*;
@@ -271,15 +285,20 @@ impl:reflection Vm {
 
                 v
             },
-            .items(values) => {
-                for j in 0usize..values.len() {
-                    let v = values.get(j).unwrap();
-                    return error ComptimeErr.EscapingReference while v.is_arena_handle()
-                        or v.as_slot_ref().is_some()
-                        or v.as_code().is_some();
+            .items(values) => self.observed_items(ty, values.as_slice()),
+            .groups(rows) => {
+                return error ComptimeErr.InvalidValue while pool.tag_of(ty) != RawTermTag.normal_form_type
+                    or pool.extra_word(ty, 1usize) != 1u32;
+                let raw = pool.extra_word(ty, 2usize).ok_or(ComptimeErr.InvalidValue)!;
+                let inner = TermId.from_raw(raw).ok_or(ComptimeErr.InvalidValue)!;
+                return error ComptimeErr.InvalidValue while not pool.contains(inner);
+                let outer = self.arena.allocate(ArenaObjKind.LIST, ty, u32.MAX, rows.len(), 0usize)!;
+                for j in 0usize..rows.len() {
+                    let row = rows.get_ref(j).unwrap();
+                    let items = self.observed_items(inner, row.as_slice())!;
+                    self.arena.replace(outer, j, items)!;
                 }
-
-                self.arena.aggregate(ArenaObjKind.LIST, ty, u32.MAX, values.as_slice())
+                outer
             },
             _ => error ComptimeErr.HostFailed,
         }

@@ -400,15 +400,19 @@ impl:intrinsic_calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
         let arg = self.child(n, 1usize)!;
         let before = self.staging.*;
         self.staging.* = true;
-        let domain = self.list_element(result);
+        let grouped = selector == 3u8 or selector == 4u8;
+        var domain = self.list_element(result);
+        if grouped and domain.is_some() {
+            domain = self.list_element(domain.unwrap());
+        }
         let source = self.check(arg, ty(TermId.ty_type));
         self.staging.* = before;
         let subject = source!;
-        let names = selector == 7u8 or selector == 9u8;
+        let names = selector == 3u8 or selector == 7u8 or selector == 9u8;
         let element = names.select(TermId.ty_symbol, TermId.ty_type);
         return error ElabErr.InvalidDeclaration while domain != ty(element);
-        let call =
-            self.emit(n, RawOp.reflect_unary, luna_body_ir.pack_sub(selector, subject.raw_u32()), result);
+        let op = if grouped { RawOp.enum_structure } else { RawOp.reflect_unary }
+        let call = self.emit(n, op, luna_body_ir.pack_sub(selector, subject.raw_u32()), result);
         if runtime { self.fold_call(n, call, mark) } else { call }
     }
 
@@ -582,6 +586,8 @@ impl:intrinsic_calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
         let name = fc.strings.get(key).ok_or(ElabErr.InvalidDeclaration)!;
         return self.build_structure(n, d) while name == "build_struct";
         name match {
+            "enum_variant_field_names" => return self.field_list_call(n, d, 3u8),
+            "enum_variant_field_types" => return self.field_list_call(n, d, 4u8),
             "struct_field_types" => return self.field_list_call(n, d, 6u8),
             "struct_field_names" => return self.field_list_call(n, d, 7u8),
             "record_field_types" => return self.field_list_call(n, d, 8u8),
