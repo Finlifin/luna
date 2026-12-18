@@ -90,3 +90,13 @@ test completed_control_statements_do_not_call_the_following_group {
     let value = render("fn f() { let y = if ok { f } else { g }(x); }");
     std.panic.assert(value.contains("(expr_call (token \"(\") (expr_if"));
 }
+
+test loop_statements_end_before_a_symbol_or_case_constructor {
+    let ordinary = render("fn f() { while ready { step(); } .done }");
+    std.panic.assert(ordinary.contains("(expr_symbol (name \"done\")"));
+    std.panic.assert(not ordinary.contains("(expr_projection (name \"done\")"));
+    let unrolled = render("fn f() { inline for x in items { step(x); } .done(x) }");
+    std.panic.assert(unrolled.contains("(expr_call (token \"(\") (expr_symbol (name \"done\")"));
+    let conditional = render("fn f() { if ok { x } else { y }.done() }");
+    std.panic.assert(conditional.contains("(expr_projection (name \"done\") (expr_if "));
+}

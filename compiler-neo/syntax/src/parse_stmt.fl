@@ -95,8 +95,19 @@ where
     }
 
     fn assignment(*self, cp: ParseCheckpoint) -> !AllocErr void {
-        let head = if self.peek() == TokenKind.kw_inline { self.ahead(1usize) } else { self.peek() }
-        let control = head matches .kw_if or .kw_for or .kw_while or .kw_when;
+        let offset = (self.peek() == TokenKind.kw_inline).select(1usize, 0usize);
+        let head = self.ahead(offset);
+
+        -- A loop is a complete statement. The next token can begin an
+        -- expression, including a leading dot. A for<...> binder is a type.
+        if head == TokenKind.kw_while or (head == TokenKind.kw_for and self.ahead(offset + 1usize) != TokenKind.punct_lt) {
+            let entered = self.enter()!;
+            return while not entered;
+            self.control(.unrestricted)!;
+            self.leave();
+            return;
+        }
+        let control = head matches .kw_if or .kw_when;
         self.expr(0u8, .unrestricted, .control_statement = control)!;
         let tag = self.peek() match {
             .punct_eq => AstTag.expr_assign,
