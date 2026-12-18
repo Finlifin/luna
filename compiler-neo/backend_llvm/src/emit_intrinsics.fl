@@ -35,11 +35,50 @@ impl:intrinsics Writer {
         let first = args.get(0usize).ok_or(LlvmBackendErr.VerificationFailed)!;
         let n = op match {
             .float_fma or .copy_memory or .move_memory or .fill_memory => 3usize,
-            .float_pow or .float_min or .float_max or .bit_and or .bit_or or .bit_xor or .bit_left or .bit_right or .bit_signed_right => 2usize,
+            .wrapping_add
+            or .wrapping_sub
+            or .wrapping_mul
+            or .wrapping_shl
+            or .wrapping_shr
+            or .float_copysign
+            or .float_pow
+            or .float_min
+            or .float_max
+            or .bit_and
+            or .bit_or
+            or .bit_xor
+            or .bit_left
+            or .bit_right
+            or .bit_signed_right => 2usize,
             _ => 1usize,
         }
         return error LlvmBackendErr.VerificationFailed while args.len() != n;
         let m = self.module.*;
+        if op == .wrapping_add or op == .wrapping_sub or op == .wrapping_mul {
+            let other = args.get(1usize).unwrap();
+            return error LlvmBackendErr.VerificationFailed while not (k matches .integer(_)) or first.ty != k or other.ty != k;
+            let which: llvm_kit.Arithmetic = op match {
+                .wrapping_add => .add,
+                .wrapping_sub => .sub,
+                _ => .mul,
+            }
+            return self.math(which, first, other);
+        }
+        if op == .wrapping_shl or op == .wrapping_shr {
+            let other = args.get(1usize).unwrap();
+            return error LlvmBackendErr.VerificationFailed while not (k matches .integer(_)) or first.ty != k or not (other.ty matches .integer(_));
+            let input = self.unit.*.input(c.arguments, 0usize).ok_or(LlvmBackendErr.VerificationFailed)!;
+            let signed = m.signed(self.core(input)!);
+            let width = k.width(m.bits());
+            let count = self.cast(other, .integer(64u32), false, false)!;
+            let adjusted = self.math(.urem, count, self.number(count.ty, width.as(u64)));
+            let which: llvm_kit.Arithmetic = when {
+                op == .wrapping_shl => .shl,
+                signed => .ashr,
+                else => .lshr,
+            }
+            return self.math(which, first, self.cast(adjusted, k, false, false)!);
+        }
         let shift = op == .bit_left or op == .bit_right or op == .bit_signed_right;
         if op == .bit_and or op == .bit_or or op == .bit_xor or shift {
             let other = args.get(1usize).unwrap();
@@ -90,6 +129,8 @@ impl:intrinsics Writer {
             .float_floor => .floor,
             .float_ceil => .ceil,
             .float_round => .round,
+            .float_copysign => .copysign,
+            .float_roundeven => .roundeven,
             .float_trunc => .trunc,
             .float_fma => .fma,
             .float_pow => .pow,
@@ -130,4 +171,27 @@ test intrinsic_family_is_selected_by_declaration_and_variant {
     let data = u.encode(inputs.as_slice(), aux.as_slice());
     u.root = u.append(RawIirOp.INTRINSIC, data, u.return_ty, RuntimeEnvId.EMPTY, origin);
     emit_data.execute(pool.ref, u, 3i32, .info = info.ref);
+}
+
+test wrapping_intrinsics_reduce_counts_before_native_shifts {
+    var pool = SemanticPool<>.new();
+    var strings = StringPool<>.new();
+    var info = CodegenInfo { strings: strings.ref, declarations: Vec<CodegenDecl>.new(), fields: Vec<TermId>.new(), digest: Digest256.ZERO }
+    let family = DeclId.new(1u32).unwrap();
+    info.intrinsics.push(CodegenIntrinsic { family: family, variant: 7u32, operation: .wrapping_shl });
+    info.intrinsics.push(CodegenIntrinsic { family: family, variant: 3u32, operation: .wrapping_add });
+    var u = emit_data.test_unit(pool.ref);
+    let span = ItemRelSpan.direct(1u32, 1u32).unwrap();
+    let a = u.append(RawIirOp.LIT_U64, 0xffff_ffffu64, u.return_ty, RuntimeEnvId.EMPTY, span);
+    let b = u.append(RawIirOp.LIT_U64, 22u64, u.return_ty, RuntimeEnvId.EMPTY, span);
+    let count = u.append(RawIirOp.LIT_U64, 33u64, u.return_ty, RuntimeEnvId.EMPTY, span);
+    let sum = [a, b];
+    let add = [1u32, 3u32, IntrinsicOperation.wrapping_add.code(), 0u32];
+    let left = u.encode(sum.as_slice(), add.as_slice());
+    let n = u.append(RawIirOp.INTRINSIC, left, u.return_ty, RuntimeEnvId.EMPTY, span);
+    let inputs = [n, count];
+    let shift = [1u32, 7u32, IntrinsicOperation.wrapping_shl.code(), 0u32];
+    let data = u.encode(inputs.as_slice(), shift.as_slice());
+    u.root = u.append(RawIirOp.INTRINSIC, data, u.return_ty, RuntimeEnvId.EMPTY, span);
+    emit_data.execute(pool.ref, u, 42i32, .info = info.ref);
 }

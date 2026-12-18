@@ -4,7 +4,7 @@
 -}
 use luna_base.{Blake3Hasher, DeclId, ExtraSlice}
 use luna_fcu.Fcu;
-use luna_iir.{CodegenDecl, CodegenInfo}
+use luna_iir.{CodegenDecl, CodegenInfo, CodegenIntrinsic, IirInstId, IirInstView, IirUnit, IntrinsicOperation, RawIirOp}
 use luna_pool.{NicheKind, TermId}
 use requests.DriverErr;
 use std.prelude.*;
@@ -84,7 +84,9 @@ fn snapshot(
         }
         decls.push(row);
     }
+    var intrinsics = Vec<CodegenIntrinsic>.new();
     for i in 0usize..units.len() {
+        collect_intrinsics(units[i], intrinsics.ref)!;
         let decl = units[i].key.decl.*.index();
         decls[decl].link.* = units[i].link_attrs.*;
     }
@@ -105,7 +107,7 @@ fn snapshot(
         option_cases.check_targets(fc, units, row)!;
         hash.write_u64(fc.pool.content_hash(row.subject));
     }
-    CodegenInfo { option_cases: cases, strings: fc.strings, declarations: decls, fields: fields, digest: hash.finish_256() }
+    CodegenInfo { intrinsics: intrinsics, option_cases: cases, strings: fc.strings, declarations: decls, fields: fields, digest: hash.finish_256() }
 }
 
 test variadic_declarations_change_the_codegen_contract {
@@ -124,4 +126,67 @@ test variadic_declarations_change_the_codegen_contract {
     let link = info.declarations[id.index()].link.*.unwrap();
     std.panic.assert(link.is_variadic and link.call_conv == .c_abi);
     std.panic.assert(info.digest != fixed);
+}
+
+-- Discovery order varies across workers. Freeze one checked operation
+-- per declaration and ordinal, sorted by identity before CGU hashing.
+fn collect_intrinsics(unit: *IirUnit<>, out: *Vec<CodegenIntrinsic>) -> !DriverErr void {
+    for i in 0usize..unit.inst_count() {
+        let id = IirInstId.new(i.as(u32)).unwrap();
+        continue while unit.op_of(id) != RawIirOp.INTRINSIC;
+        let view = IirInstView<.unit = unit> { id: id }
+        let .intrinsic(call) = view else { return error DriverErr.CompilationFailed; }
+        return error DriverErr.CompilationFailed while call.bindings.len != 4u32;
+        let start = call.bindings.start_usize();
+        let variant = unit.extra_slice()[start + 1usize].*;
+        let code = unit.extra_slice()[start + 2usize].*;
+        let operation = IntrinsicOperation.from_code(code).ok_or(DriverErr.CompilationFailed)!;
+        let row = CodegenIntrinsic { family: call.target, variant: variant, operation: operation }
+        var at = 0usize;
+        while at < out.len() {
+            let item = out.get(at).unwrap();
+            break while item.family > call.target or (item.family == call.target and item.variant >= variant);
+            at += 1usize;
+        }
+        if out.get(at) is item? do {
+            if item.family == call.target and item.variant == variant {
+                return error DriverErr.CompilationFailed while item.operation != operation;
+                continue;
+            }
+        }
+        return error DriverErr.CompilationFailed while not out.insert(at, row);
+    }
+}
+
+test resolved_intrinsics_collapse_duplicates_and_reject_conflicting_bindings {
+    var pool = luna_pool.SemanticPool<>.new();
+    let id = DeclId.new(0u32).unwrap();
+    let key = luna_iir.MonoKey { decl: id, type_args: ExtraSlice.EMPTY, env_shape: luna_iir.RuntimeEnvShapeId.EMPTY }
+    let physical = luna_iir.PhysicalCodegenKey {
+        decl: id,
+        erased_abi_args: luna_base.Digest128.ZERO,
+        env_abi_kind: .zero_default_alloc,
+        dispatch_hash: luna_base.Digest128.ZERO,
+    }
+    let ty = luna_pool.TypeId.from_term(pool.ref, TermId.TY_U32).unwrap();
+    var unit = IirUnit<>.new(key, physical, ty);
+    let env = luna_pool.RuntimeEnvId.EMPTY;
+    let span = luna_base.ItemRelSpan.direct(1u32, 1u32).unwrap();
+    let values = [unit.append(RawIirOp.LIT_U64, 47u64, ty, env, span)];
+    let variants = [5u32, 2u32, 5u32, 5u32];
+    for i in 0usize..variants.len() {
+        let op = if i == 0usize or i == 2usize { IntrinsicOperation.count_ones } else { IntrinsicOperation.leading_zeros }
+        let packet = [7u32, variants[i].*, op.code(), 0u32];
+        let data = unit.encode(values.as_slice(), packet.as_slice());
+        unit.root = unit.append(RawIirOp.INTRINSIC, data, ty, env, span);
+        var rows = Vec<CodegenIntrinsic>.new();
+        let result = collect_intrinsics(unit.ref, rows.ref);
+        if i == 3usize {
+            std.panic.assert(result matches error DriverErr.CompilationFailed);
+        } else {
+            result.unwrap();
+            std.panic.assert_eq(rows.len(), (i + 1usize).min(2usize));
+            std.panic.assert_eq(rows[rows.len() - 1usize].operation.*, IntrinsicOperation.count_ones);
+        }
+    }
 }
