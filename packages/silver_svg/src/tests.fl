@@ -1,0 +1,86 @@
+use reader.SvgErr;
+use silver_layout.Rect;
+use silver_raster.RasterCanvas;
+use std.prelude.*;
+use svg.{render_into, render_svg}
+
+fn image(s: str) -> RasterCanvas {
+    render_svg(s, 64u32, 64u32)! {
+        _ => builtin.control.runtime_abort(),
+    }
+}
+
+fn at(canvas: *RasterCanvas, x: u32, y: u32, channel: usize) -> u8 {
+    let rgba = canvas.pixel_srgb(x, y);
+    rgba[channel].*
+}
+
+test viewbox_and_style {
+    var canvas =
+        image(
+            "<?xml version='1.0'?><svg viewBox='0 0 8 4'><!-- background --><rect width='8' height='4' fill='#fb2'/><g transform='translate(2 1)' color='red'><rect width='2' height='2' style='fill:currentColor;'/></g></svg>",
+        );
+    assert(at(canvas.ref, 12u32, 10u32, 3usize) == 0u8);
+    assert(at(canvas.ref, 12u32, 18u32, 1usize) == 187u8);
+    assert(at(canvas.ref, 24u32, 32u32, 0usize) == 255u8);
+    assert(at(canvas.ref, 24u32, 32u32, 1usize) == 0u8);
+}
+
+test holes_and_closure {
+    var canvas = image("<svg><path d='M4 4H60V60H4z M12 12h40v40H12z' fill='blue' fill-rule='evenodd'/></svg>");
+    assert(at(canvas.ref, 8u32, 8u32, 2usize) == 255u8);
+    assert(at(canvas.ref, 24u32, 24u32, 3usize) == 0u8);
+    var other = image("<svg><path d='M4 4H60V60H4z M12 12h40v40H12'/></svg>");
+    assert(at(other.ref, 24u32, 24u32, 3usize) == 255u8);
+}
+
+test arc_and_curve {
+    var canvas =
+        image(
+            "<svg><path d='M12,32a20 20 0 0 1 40 0z' fill='rgb(255,0,0)'/><path d='M10 50Q16 40 22 50t12 0C40 60 44 60 48 50s6-5 8 0' stroke='#0f0' stroke-width='3' fill='none'/></svg>",
+        );
+    assert(at(canvas.ref, 32u32, 20u32, 0usize) == 255u8);
+    assert(at(canvas.ref, 32u32, 34u32, 3usize) == 0u8);
+    assert(at(canvas.ref, 16u32, 45u32, 1usize) == 255u8);
+}
+
+test transform_and_alpha {
+    var canvas = image("<svg><g transform='translate(32 32) rotate(90) scale(2)'><ellipse cx='8' cy='0' rx='4' ry='2' fill='#00ff0080'/></g></svg>");
+    assert(at(canvas.ref, 32u32, 48u32, 3usize) == 128u8);
+    assert(at(canvas.ref, 40u32, 48u32, 3usize) == 0u8);
+}
+
+test clipping_and_antialiasing {
+    var canvas = image("<svg/>");
+    canvas.push_clip(Rect.new(10.0f32, 10.0f32, 20.0f32, 20.0f32));
+    render_into("<svg><rect width='20.5' height='24'/></svg>", canvas.ref)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    assert(at(canvas.ref, 9u32, 12u32, 3usize) == 0u8);
+    assert(at(canvas.ref, 10u32, 12u32, 3usize) == 255u8);
+    assert(at(canvas.ref, 20u32, 12u32, 3usize) == 128u8);
+}
+
+test invalid_inputs {
+    var canvas = image("<svg/>");
+    assert(render_into("<svg></g>", canvas.ref) matches error SvgErr.Syntax);
+    assert(render_into("<svg><script/></svg>", canvas.ref) matches error SvgErr.Unsupported);
+    assert(render_into("<svg><path d='M0 0z 2 3'/></svg>", canvas.ref) matches error SvgErr.Syntax);
+    assert(render_into("<svg><rect fill='#xyy'/></svg>", canvas.ref) matches error SvgErr.InvalidColor);
+    assert(render_into("<svg><path d='M3.2e-'/></svg>", canvas.ref) matches error SvgErr.InvalidNumber);
+    assert(render_into("<svg viewBox='0 0 0 42'/>", canvas.ref) matches error SvgErr.InvalidViewport);
+    assert(render_svg("<svg/>", 0u32, 4u32) matches error SvgErr.InvalidViewport);
+    assert(render_svg("<svg/>", 4294967295u32, 4294967295u32) matches error SvgErr.LimitExceeded);
+}
+
+test primitives {
+    var canvas =
+        image(
+            "<svg><rect width='12' height='52' rx='24'/><polygon points='20,10 32,32 44,10' fill='red'/><polyline points='20,40 40,40 40,60' stroke='blue' fill='none' stroke-linecap='round' stroke-width='6'/><line x1='50' y1='8' x2='50' y2='36' stroke='red' stroke-width='4'/></svg>",
+        );
+    assert(at(canvas.ref, 0u32, 8u32, 3usize) == 0u8);
+    assert(at(canvas.ref, 5u32, 8u32, 3usize) == 255u8);
+    assert(at(canvas.ref, 32u32, 20u32, 0usize) == 255u8);
+    assert(at(canvas.ref, 18u32, 40u32, 2usize) == 255u8);
+    assert(at(canvas.ref, 50u32, 12u32, 0usize) == 255u8);
+}

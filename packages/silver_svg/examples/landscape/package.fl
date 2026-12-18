@@ -1,0 +1,8 @@
+pub const PACKAGE = {
+    namespace: "lang.flurry.examples",
+    name: "landscape",
+    version: "0.1.0",
+    entry: "src/main.fl",
+    implicit_prelude: false,
+    dependencies: { std: { namespace: "lang.flurry" }, silver_svg: { namespace: "lang.flurry.packages", version: "^0.1.0", path: "../.." } },
+}
