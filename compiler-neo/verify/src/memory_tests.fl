@@ -957,3 +957,56 @@ test an_empty_result_projection_does_not_erase_opaque_call_effects {
     std.panic.assert(result_from_view(false) matches error VerifyErr.UndeclaredReachability(_));
     result_from_view(true).unwrap();
 }
+
+fn optional_alias(replace: bool) -> !VerifyErr void {
+    var unit = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let fc = unit.ref;
+    let num = TypeRef.pure_core(TermId.ty_u32);
+    let opt = fc.pool.alloc_term(RawTermTag.optional, num.core.raw_u32());
+    let base = TypeRef.pure_core(fc.pool.alloc_term(RawTermTag.pointer, opt.raw_u32()));
+    let ptr = TypeRef.pure_core(fc.pool.alloc_term(RawTermTag.pointer, num.core.raw_u32()));
+    let empty = TypeRef.pure_core(TermId.ty_void);
+    var b = BodyIrBuilder<>.new(fc.decls.add());
+    let p = b.push_local(param(base)).unwrap();
+    var local = param(ptr);
+    local.is_param = false;
+    let alias = b.push_local(local).unwrap();
+    let source = b.local_read(p).unwrap();
+    let wildcard = b.push_pattern(RawPatOp.wild, 0u64);
+    let binding = b.bind_pattern(alias, wildcard).unwrap();
+    let some = b.push_pattern(RawPatOp.optional_present, binding.raw_u32().as(u64));
+    let none = b.push_pattern(RawPatOp.optional_absent, 0u64);
+    let target = b.local_read(if replace { p } else { alias }).unwrap();
+    let value = if replace {
+        b.push_expr(RawOp.optional_absent, 0u64, TypeRef.pure_core(opt))
+    } else {
+        b.push_expr(RawOp.lit_u64, 42u64, num)
+    }
+    let write = b.push_expr(RawOp.write_ptr, pack2(target.raw_u32(), value.raw_u32()), empty);
+    let saved = b.local_read(alias).unwrap();
+    let read = b.push_expr(RawOp.read_ptr, saved.raw_u32().as(u64), num);
+    let yes = b.block([write].as_slice(), read, num).unwrap();
+    let no = b.push_expr(RawOp.lit_u64, 0u64, num);
+    let arms =
+        [
+            luna_body_ir.MatchArm { pattern: some, body: yes },
+            luna_body_ir.MatchArm { pattern: none, body: no },
+        ];
+    let plan = b.compile_match(base, arms.as_slice()).unwrap();
+    let root = b.match_expr(source, plan, num).unwrap();
+    let body = b.finish(root).unwrap();
+    let cfg = build_cfg(body.ref).unwrap();
+    let facts = verify_memory_effects(fc, body.ref, cfg.ref, Slice<CleanupSite>.empty())!;
+    let formal = Place { root: .param, ordinal: 0u32 }
+    var selector = false;
+    for i in 0usize..facts.ref.fact_count() {
+        let fact = facts.ref.resources.facts.get(i).unwrap();
+        selector = selector or (fact.action == .read and fact.place == formal);
+    }
+    std.panic.assert(selector);
+}
+
+test matching_borrowed_optionals_records_reads_and_replacement_invalidates_payload {
+    optional_alias(false).unwrap();
+    std.panic.assert(optional_alias(true) matches error VerifyErr.LayoutInvalidated(_));
+}

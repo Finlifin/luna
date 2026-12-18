@@ -4,7 +4,7 @@
 -}
 use backend.LlvmBackendErr;
 use emit_fn.Writer;
-use ir_helpers.{Operand, kind_of}
+use ir_helpers.{Operand, addr_of, kind_of}
 use luna_base.ExtraSlice;
 use luna_body_ir.{Projection, RawPatOp}
 use luna_iir.IirInstId;
@@ -77,11 +77,49 @@ impl:tagged Writer {
         self.frame.error_tag(row, TermId.from_raw(raw).ok_or(LlvmBackendErr.VerificationFailed)!)
     }
 
+    -- Both the decision DAG and sequential let-else use the same
+    -- projection. A borrowed payload is an address in the original
+    -- object, never a temporary copy of the optional or of T.
+    fn optional_payload(*self, v: Operand, t: TermId) -> !LlvmBackendErr Tuple<Operand, TermId> {
+        let m = self.frame.module.*;
+        let pool = m.pool.*;
+        let borrowed = pool.tag_of(t) == RawTermTag.pointer;
+        let opt = if borrowed {
+            TermId.from_raw(pool.data_of(t)).ok_or(LlvmBackendErr.VerificationFailed)!
+        } else {
+            t
+        }
+        return error LlvmBackendErr.VerificationFailed while pool.tag_of(opt) != RawTermTag.optional;
+        let inner = TermId.from_raw(pool.data_of(opt)).ok_or(LlvmBackendErr.VerificationFailed)!;
+        let layout = m.layout(inner)!;
+        let offset = if layout.niche == .none { layout.align } else { 0u32 }
+        if borrowed {
+            return error LlvmBackendErr.VerificationFailed while kind_of(v) != .pointer;
+            let address = emit_fn.pointer(self.ir.at_offset(addr_of(v), offset));
+            return (address, pool.alloc_term(RawTermTag.pointer, inner.raw_u32()));
+        }
+        (self.ir.take(v, offset * 8u32, m.kind(inner)!)!, inner)
+    }
+
     fn tag_value(*self, input: Operand, core: TermId, domain: u32) -> !LlvmBackendErr Operand {
         let m = self.frame.module.*;
         let tag = m.pool.*.tag_of(core);
         if tag == RawTermTag.error_qualified {
             return self.ir.take(input, 0u32, .integer(self.frame.tag_width(core)));
+        }
+
+        if tag == RawTermTag.pointer {
+            return error LlvmBackendErr.VerificationFailed while kind_of(input) != .pointer;
+            let opt = TermId.from_raw(m.pool.*.data_of(core)).ok_or(LlvmBackendErr.VerificationFailed)!;
+            return error LlvmBackendErr.VerificationFailed while m.pool.*.tag_of(opt)
+                != RawTermTag.optional;
+            let child = TermId.from_raw(m.pool.*.data_of(opt)).ok_or(LlvmBackendErr.VerificationFailed)!;
+
+            -- The absent tagged form need not have initialized payload
+            -- bytes. Only a niche makes the payload itself the selector.
+            let ptr = addr_of(input);
+            return self.ir.load(.integer(8u32), ptr) while m.layout(child)!.niche == .none;
+            return self.tag_value(self.ir.load(m.kind(opt)!, ptr), opt, domain);
         }
 
         if tag == RawTermTag.optional {
@@ -160,12 +198,9 @@ impl:tagged Writer {
                     continue;
                 }
                 if op == RawPatOp.optional_present {
-                    let inner =
-                        TermId.from_raw(m.pool.*.data_of(t)).ok_or(LlvmBackendErr.VerificationFailed)!;
-                    let layout = m.layout(inner)!;
-                    let offset = if layout.niche == .none { layout.align * 8u32 } else { 0u32 }
-                    v = self.ir.take(v, offset, m.kind(inner)!)!;
-                    t = inner;
+                    let (value, child) = self.optional_payload(v, t)!;
+                    v = value;
+                    t = child;
                     continue;
                 }
                 if op == RawPatOp.variant_op {

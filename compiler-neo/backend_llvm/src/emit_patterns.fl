@@ -32,7 +32,6 @@ impl:patterns Writer {
         depth: u32,
     ) -> !LlvmBackendErr void {
         let u = self.frame.unit.*;
-        let m = self.frame.module.*;
         return error LlvmBackendErr.VerificationFailed while depth > 256u32;
 
         let op = u.pattern_op(id).ok_or(LlvmBackendErr.VerificationFailed)!;
@@ -93,11 +92,7 @@ impl:patterns Writer {
                 let ok = self.ir.cmp(.eq, tag, self.ir.number(kind_of(tag), some.select(1u64, 0u64)));
                 self.test_pattern(ok, fail);
                 if some {
-                    let inner =
-                        TermId.from_raw(m.pool.*.data_of(t)).ok_or(LlvmBackendErr.VerificationFailed)!;
-                    let layout = m.layout(inner)!;
-                    let offset = if layout.niche == .none { layout.align * 8u32 } else { 0u32 }
-                    let payload = self.ir.take(v, offset, m.kind(inner)!)!;
+                    let (payload, inner) = self.optional_payload(v, t)!;
                     self.pattern(self.child_pattern(lo, id)!, payload, inner, fail, depth + 1u32)!;
                 }
             },

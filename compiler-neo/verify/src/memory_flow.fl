@@ -72,6 +72,34 @@ impl:origins Analysis {
         }
     }
 
+    -- A borrowed optional reads the selector at the owner. The interior
+    -- pointer remains valid through writes to T, but not replacement of
+    -- the owner (or any enclosing optional).
+    fn optional_origin(
+        *self,
+        graph: *DependencyGraph,
+        source: ExprId,
+        layers: usize,
+        slot: ?Slot,
+    ) -> !VerifyErr void {
+        let roots = graph.origins(.register(source), source)!;
+        for i in 0usize..roots.len() {
+            var owner = roots.get(i).unwrap();
+            for _ in 0usize..layers {
+                owner = owner.project(0u32, source)!;
+            }
+            if slot is local? do {
+                graph.depend(local, owner.project(0u32, source)!, .layout_owner = owner, .created = source);
+            } else {
+                let direct = owner.root == .param and memory_effects.direct_receiver(self.body.*, source);
+                self
+                    .output
+                    .resources
+                    .record(Fact { action: .read, place: owner }, source, .receiver_read = direct)!;
+            }
+        }
+    }
+
     fn bind(
         *self,
         graph: *DependencyGraph,
@@ -79,10 +107,36 @@ impl:origins Analysis {
         source: ExprId,
         depth: usize,
         .payload: ?u32 = null,
+        .carrier: ?TermId = null,
+        .borrowed: usize = 0usize,
     ) -> !VerifyErr void {
         return error VerifyErr.MemoryBudgetExceeded(source) while depth >= 256usize;
         let body = self.body.*;
         let node = pattern_tree.Node.read(body, pattern)!;
+        let pool = self.fc.*.pool;
+        var subject = carrier;
+        if depth == 0usize {
+            subject = body.ty_of(source).ok_or(VerifyErr.CfgMalformed)!.core;
+        }
+        var layers = borrowed;
+        if node.op matches .optional_present or .optional_absent {
+            if subject is t? do {
+                var core = argument_carrier(pool, t)!;
+                let indirect = layers != 0usize or pool.tag_of(core) == RawTermTag.pointer;
+                if indirect {
+                    if layers == 0usize {
+                        core = TermId.from_raw(pool.data_of(core)).ok_or(VerifyErr.CfgMalformed)!;
+                        core = argument_carrier(pool, core)!;
+                    }
+                    self.optional_origin(graph, source, layers, null)!;
+                    layers += 1usize;
+                }
+                return error VerifyErr.CfgMalformed while pool.tag_of(core) != RawTermTag.optional;
+                subject = TermId.from_raw(pool.data_of(core)).ok_or(VerifyErr.CfgMalformed)!;
+            }
+        } else if not (node.op matches .observe or .binding or .guard or .or_op) {
+            subject = null;
+        }
         if node.local is local? do {
             let storage = Slot.payload(local);
             graph.reset(storage);
@@ -93,7 +147,11 @@ impl:origins Analysis {
             let t = body.locals_slice()[local.index()].ty.*;
             if carries_view(self.fc.*, t, 0u32) {
                 graph.reset(.local(local));
-                graph.transfer(.register(source), .local(local), source)!;
+                if layers != 0usize {
+                    self.optional_origin(graph, source, layers - 1usize, Slot.local(local))!;
+                } else {
+                    graph.transfer(.register(source), .local(local), source)!;
+                }
             }
         }
         for i in 0usize..node.children {
@@ -101,7 +159,16 @@ impl:origins Analysis {
             if node.op == luna_body_ir.RawPatOp.variant_op and payload.is_none() {
                 field = i.as(u32);
             }
-            self.bind(graph, node.child(body, i)!, source, depth + 1usize, .payload = field)!;
+            self
+                .bind(
+                    graph,
+                    node.child(body, i)!,
+                    source,
+                    depth + 1usize,
+                    .payload = field,
+                    .carrier = subject,
+                    .borrowed = layers,
+                )!;
         }
     }
 

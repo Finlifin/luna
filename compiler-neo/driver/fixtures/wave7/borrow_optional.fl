@@ -1,0 +1,27 @@
+fn modify(x: *?u32) -> i32 {
+    x match {
+        n? => {
+            n.* += 2u32;
+            0i32
+        },
+        null => 1i32,
+    }
+}
+
+fn bit(x: *?bool) -> bool {
+    let n? = x else { return false; }
+    n.*
+}
+
+fn main() -> i32 {
+    var value: ?u32 = 40u32;
+    var flag: ?bool = true;
+    var absent: ?bool = null;
+    if modify(value.ref) != 0 or not bit(flag.ref) or bit(absent.ref) {
+        return 1;
+    }
+    value match {
+        n? => n.as(i32),
+        null => 2i32,
+    }
+}

@@ -408,6 +408,10 @@ test runtime_arguments_use_instantiated_type_domains {
     native("quote_domain.fl", 42i32, .fixtures = "compiler-neo/driver/fixtures/wave7");
 }
 
+test matching_borrowed_optionals_updates_tagged_and_niche_storage {
+    native("borrow_optional.fl", 42i32, .fixtures = "compiler-neo/driver/fixtures/wave7");
+}
+
 test generic_integer_literal_uses_the_instance_width {
     native("typed_value.fl", 42i32, .fixtures = "compiler-neo/driver/fixtures/wave7");
 }

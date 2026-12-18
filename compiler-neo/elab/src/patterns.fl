@@ -714,14 +714,20 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
 
             .err_ok or .err_err => self.error_pattern(n, subject, kind == .err_ok, domains)!,
             .opt_some or .opt_null => {
-                let shape = self.value_operand(subject).ok_or(ElabErr.InvalidType)!;
+                -- A single pointer step borrows the payload in place. Do
+                -- not read or move T, even if the caller has Copy evidence.
+                let borrowed = self.pointee(subject);
+                return error self
+                    .pointer_at_comptime() while borrowed.is_some() and self.phase() == .comptime_phase;
+                let shape = self.value_operand(borrowed.unwrap_or(subject)).ok_or(ElabErr.InvalidType)!;
                 return error ElabErr.InvalidPattern while fc.pool.tag_of(shape.core) != RawTermTag.optional;
                 if kind == .opt_null {
                     return self.unit.*.body.push_pattern(RawPatOp.optional_absent, 0u64, .span = n.span);
                 }
 
-                let inner =
-                    self.pattern(self.child(n, 0usize)!, self.operand_type(subject).unwrap(), domains)!;
+                let payload = self.operand_type(shape).ok_or(ElabErr.InvalidType)!;
+                let field = if borrowed.is_some() { self.pointer_to(payload) } else { payload }
+                let inner = self.pattern(self.child(n, 0usize)!, field, domains)!;
                 self
                     .unit
                     .*
@@ -1301,4 +1307,21 @@ test encoded_variant_lookup_sees_the_nominal_under_reachability {
         "fn run(x:*i32) -> &x *i32 { borrow(x) match { .some(p) => p, .none => x, } }";
     let body = expr_tests.program(text, code.ref).unwrap();
     std.panic.assert(expr_tests.contains(body.ref, RawOp.match_op));
+}
+
+test matching_borrowed_optionals_keeps_the_address_of_the_payload {
+    var code = 0u16;
+    let yes = "fn run(x:*?u32) -> u32 { x match { n? => n.*, null => 0, } }";
+    let body = expr_tests.program(yes, code.ref).unwrap();
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.read_ptr));
+    let absent = "fn run(x:*?bool) -> bool { let n? = x else { return false; } n.* }";
+    std.panic.assert(expr_tests.program(absent, code.ref) matches _!);
+    let nested = "fn run(x:*??u8) -> bool { x matches _?? }";
+    std.panic.assert(expr_tests.program(nested, code.ref) matches _!);
+    let plain = "fn run(x:*u32) -> bool { x matches _? }";
+    std.panic.assert(expr_tests.program(plain, code.ref) matches error ElabErr.InvalidPattern);
+    let double = "fn run(x:**?u8) -> bool { x matches _? }";
+    std.panic.assert(expr_tests.program(double, code.ref) matches error ElabErr.InvalidPattern);
+    let no = "fn run(x:?u32) -> u32 { x match { n? => n.*, null => 0, } }";
+    std.panic.assert(expr_tests.program(no, code.ref) matches error _);
 }
