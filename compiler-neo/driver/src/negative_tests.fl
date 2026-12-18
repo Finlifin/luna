@@ -52,6 +52,16 @@ test possible_kill_across_a_join_invalidates_only_overlapping_views {
     );
 }
 
+test a_single_footprint_resolves_overlapping_actuals_before_invalidation {
+    repair(
+        7302u16,
+        "pub fn end(a:*u32,b:*u32) where outcomes kill(a,b) {} "
+        "fn bad(n:u32) -> u32 { let p = n.ref; end(n.ref,n.ref); p.* }",
+        "pub fn end(a:*u32,b:*u32) where outcomes kill(a,b) {} "
+        "fn valid(n:u32) { end(n.ref,n.ref); }",
+    );
+}
+
 test private_borrow_inference_does_not_cross_a_public_boundary {
     repair(7304u16, "pub fn borrow(p:*u32) -> *u32 { p }", "fn borrow(p:*u32) -> *u32 { p }");
 }

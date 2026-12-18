@@ -494,7 +494,14 @@ impl Analysis {
         out
     }
 
-    fn relocate(*self, graph: *DependencyGraph, site: Call, id: ExprId, f: Fact) -> !VerifyErr void {
+    fn relocate(
+        *self,
+        graph: *DependencyGraph,
+        site: Call,
+        id: ExprId,
+        f: Fact,
+        pending: *Vec<Fact>,
+    ) -> !VerifyErr void {
         return while f.action == .empty;
         let from = self.origins(graph, site, id, f.place)!;
         let to = self.origins(graph, site, id, f.target)!;
@@ -529,7 +536,9 @@ impl Analysis {
                         );
                 let relocated = Fact { action: f.action, place: p, target: t }
                 self.output.resources.record(relocated, id, .receiver_read = direct)!;
-                graph.apply(relocated)!;
+                if relocated.action matches .write or .move or .kill or .connect {
+                    pending.push(relocated);
+                }
             }
         }
     }
@@ -579,13 +588,19 @@ impl Analysis {
             }
         }
 
-        -- Check preconditions on the entry generation before applying
-        -- kills. All effects of one call are simultaneous upper bounds.
+        -- Resolve every formal against the entry generation. Two kills
+        -- in a single footprint may designate overlapping actuals.
+        var pending = Vec<Fact>.new();
+        for i in 0usize..d.facts.len() {
+            self.relocate(graph, site, id, d.facts.get(i).unwrap(), pending.ref)!;
+        }
+
+        -- Include newly connected dependencies in invalidation.
         for pass in 0usize..2usize {
-            for i in 0usize..d.facts.len() {
-                let f = d.facts.get(i).unwrap();
+            for i in 0usize..pending.len() {
+                let f = pending.get(i).unwrap();
                 continue while pass == 1usize != (f.action matches .kill or .move);
-                self.relocate(graph, site, id, f)!;
+                graph.apply(f)!;
             }
         }
     }
