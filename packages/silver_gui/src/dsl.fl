@@ -168,6 +168,10 @@ pub struct UiProps {
     radius: ?f32,
     squircle: ?bool,
     elevated: bool,
+
+    -- Fixed document runs keep logical metrics and snap to the device grid.
+    -- The optional offset is in physical pixels, after snapping.
+    snapped_text_dx: ?u32,
     single_line: bool,
     text_align: f32,
     font_px: u16,
@@ -195,6 +199,7 @@ impl UiProps {
             radius: null,
             squircle: null,
             elevated: false,
+            snapped_text_dx: null,
             single_line: false,
             text_align: 0.0f32,
             font_px: 14u16,
@@ -269,7 +274,11 @@ impl ExtendedVariadicCollector for WidgetProps<kind> where kind: Symbol {
                 inline if key == .grid_cols and kind != .grid {
                     meta.compilation.err("grid_cols requires a grid")
                 }
-                inline if (key == .single_line or key == .text_align or key == .font_px or key == .color) and kind != .label and kind != .button {
+                inline if
+                    (key == .snapped_text_dx or key == .single_line or key == .text_align or key == .font_px or key == .color)
+                        and kind != .label
+                        and kind != .button
+                {
                     meta.compilation.err("text properties require a label or button")
                 }
                 inline if key == .value or key == .progress_value {

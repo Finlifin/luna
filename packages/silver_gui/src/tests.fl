@@ -2171,3 +2171,32 @@ test ink_ranges_keep_utf8_geometry_and_expire_on_plain_reuse {
     }
     check(app.layout_passes() == 1u64);
 }
+
+test snapped_runs_have_integer_device_origins {
+    let theme = Theme.silver_light();
+    let cfg = window_config { title: "Document", width: 192u32, height: 32u32 }
+    var app = SilverApp.new_wgpu_fallback(cfg, theme)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    app.fit_surface(240u32, 40u32)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    var first = 0.0f32;
+    for dx in [0u32, 1u32] {
+        let child = label { "A", snapped_text_dx: dx, width: 80px, height: 24px }# {
+            theme_ctx() => theme,
+        }
+        let root = hbox { width: 192px, height: 32px, padding: 3.0f32, child }
+        let _ = app.render_tree(root, null)! {
+            _ => builtin.control.runtime_abort(),
+        }
+        let batch = app.backend.last_sdf_batch();
+        let x = batch.instance_at(batch.instance_count() - 1usize).bounds_x();
+        check(x == x.round());
+        if dx == 0u32 {
+            first = x;
+        } else {
+            check(x == first + 1.0f32);
+        }
+    }
+}

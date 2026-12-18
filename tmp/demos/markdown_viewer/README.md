@@ -16,6 +16,7 @@ tmp/demos/markdown_viewer/run.sh --cpu
 ./target/release/luna build tmp/demos/markdown_viewer --sysroot library --release
 ./tmp/demos/markdown_viewer/target/luna/markdown_viewer --bench
 ./tmp/demos/markdown_viewer/target/luna/markdown_viewer --snapshot /tmp/silver_markdown.ppm
+./tmp/demos/markdown_viewer/target/luna/markdown_viewer --window-snapshot /tmp/reading.ppm --scale 1.4
 ```
 
 ## Features

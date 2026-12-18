@@ -160,7 +160,8 @@ pub fn render_scene_ui(
                         width: px(tw),
                         height: px(th),
                         flex_shrink: 0.0f32,
-                        margin: LogicalInsets.new(tx + 0.55f32, ty, 0.0f32, 0.0f32 - (ty + th)),
+                        snapped_text_dx: 1u32,
+                        margin: LogicalInsets.new(tx, ty, 0.0f32, 0.0f32 - (ty + th)),
                         font_px: run.font_px.*,
                         color: col.with_alpha(col.a * 0.72f32),
                     }#;
@@ -174,6 +175,7 @@ pub fn render_scene_ui(
                     width: px(tw),
                     height: px(th),
                     flex_shrink: 0.0f32,
+                    snapped_text_dx: 0u32,
                     margin: LogicalInsets.new(tx, ty, 0.0f32, 0.0f32 - (ty + th)),
                     font_px: run.font_px.*,
                     color: col,

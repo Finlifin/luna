@@ -254,6 +254,7 @@ pure fn props_visual_eq(a: UiProps, b: UiProps) -> bool {
         and same_visual(a.visual, b.visual)
         and opt_u32_eq(a.motion_slot, b.motion_slot)
         and a.editing == b.editing
+        and opt_u32_eq(a.snapped_text_dx, b.snapped_text_dx)
         and a.single_line == b.single_line
         and a.text_align == b.text_align
         and a.font_px == b.font_px
@@ -1981,10 +1982,13 @@ impl SilverApp {
                 null => t.text_primary,
             }
             let dy = props.visual.y * scale;
-            if not props.single_line or not self.stream.reuse_line(txt, px, rect, props.text_align, dy, tc) {
-                let tstyle = TextStyle.new(px).with_direction(self.direction.*);
-                let wrap = if props.single_line { 0.0f32 } else { rect.width }
-                var tl = self.shaper.layout_text(self.atlas, self.mounted[idx].text.as_str(), tstyle, wrap)! {
+            let snap = props.snapped_text_dx matches _?;
+            let fixed = not props.single_line and snap;
+            if snap or not props.single_line or not self.stream.reuse_line(txt, px, rect, props.text_align, dy, tc) {
+                let raster_scale = fixed.select(scale, 1.0f32);
+                let tstyle = TextStyle.new(fixed.select(props.font_px, px)).with_direction(self.direction.*);
+                let wrap = if props.single_line { 0.0f32 } else { rect.width / raster_scale }
+                var tl = self.shaper.layout_text(self.atlas, self.mounted[idx].text.as_str(), tstyle, wrap, .raster_scale = raster_scale)! {
                     e => return error GuiErr.FontFailed(e),
                 }
                 if props.single_line and tl.bounds().width > rect.width {
@@ -2010,7 +2014,10 @@ impl SilverApp {
                     .stream
                     .emit_text(
                         tl,
-                        text_origin,
+                        props.snapped_text_dx match {
+                            dx? => Vec2.new(text_origin.x.round() + dx.as(f32), text_origin.y),
+                            null => text_origin,
+                        },
                         tc,
                         .offset_y = props.single_line.select(dy, 0.0f32),
                         .line = if props.single_line { self.mounted[idx].text.as_str() } else { "" },

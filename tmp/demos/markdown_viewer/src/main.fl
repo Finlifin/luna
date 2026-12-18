@@ -100,10 +100,13 @@ fn run_bench() -> i32 {
     0i32
 }
 
-fn run_window_snapshot(out_path: str, scroll_y: f32, with_selection: bool, light: bool) -> i32 {
+fn run_window_snapshot(out_path: str, scroll_y: f32, with_selection: bool, light: bool, scale: f32) -> i32 {
     let cfg = window_config { title: "Silver Markdown GPU Viewer", width: 1200u32, height: 800u32 }
     let theme = if light { Theme.silver_light() } else { Theme.silver_dark() }
     var app = SilverApp.new_wgpu_fallback(cfg, theme)! {
+        _ => return 30i32,
+    }
+    app.fit_surface((1200.0f32 * scale).round().as(u32), (800.0f32 * scale).round().as(u32))! {
         _ => return 30i32,
     }
     var v = Viewer.new("Vulkan");
@@ -158,6 +161,7 @@ pub fn main() -> i32 {
     var bench = false;
     var light = false;
     var select_demo = false;
+    var scale = 1.0f32;
     var scroll_y = 0.0f32;
     var snapshot_path: ?String = null;
     var window_snapshot_path: ?String = null;
@@ -171,6 +175,13 @@ pub fn main() -> i32 {
             arg == "--vulkan" => backend = BackendKind.vulkan_native,
             arg == "--profile" => trace = true,
             arg == "--bench" => bench = true,
+            arg == "--scale" and i + 1usize < args.len() => {
+                i += 1usize;
+                scale = f32.from_str(args[i].as_str())! {
+                    _ => return 2i32,
+                }
+                return 2i32 while not scale.is_finite() or scale < 0.5f32 or scale > 4.0f32;
+            },
             arg == "--light" => light = true,
             arg == "--select" => select_demo = true,
             arg == "--scroll" => scroll_y = 240.0f32,
@@ -191,7 +202,7 @@ pub fn main() -> i32 {
         return run_bench();
     }
     if window_snapshot_path is path? do {
-        return run_window_snapshot(path.as_str(), scroll_y, select_demo, light);
+        return run_window_snapshot(path.as_str(), scroll_y, select_demo, light, scale);
     }
     if snapshot_path is path? do {
         return run_snapshot(path.as_str(), light);

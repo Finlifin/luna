@@ -225,19 +225,19 @@ fn emit_scene_inner(
             let run = scene.text_runs[ti];
             let txt = run.text.as_str();
             continue while txt.len() == 0usize;
-            let px = (run.font_px.*.as(f32) * scale).round().as(u16).max(1u16);
+            let px = run.font_px.*;
             let tstyle = TextStyle.new(px).with_direction(run.direction.*);
-            let wrap = run.max_width.* * scale;
+            let wrap = run.max_width.*;
             var tl = shaper.layout_text(atlas, txt, tstyle, wrap).use(font_to_markdown_err)!;
             tl.set_inks(run.inks);
-            let pos = Vec2.new((ox + run.origin.x.*) * scale, (oy + run.origin.y.*) * scale);
+            let pos = Vec2.new(((ox + run.origin.x.*) * scale).round(), (oy + run.origin.y.*) * scale);
             let col = run.color.*;
 
-            -- Synthetic GPU bold: subpixel horizontal reinforcement when bold is active.
+            -- Synthetic GPU bold: one device pixel of reinforcement when bold is active.
             if run.synthetic_bold.* {
                 var bold_tl = shaper.layout_text(atlas, txt, tstyle, wrap).use(font_to_markdown_err)!;
                 bold_tl.set_inks(run.inks);
-                stream.emit_text(bold_tl, Vec2.new(pos.x + 0.55f32 * scale, pos.y), col.with_alpha(col.a * 0.72f32));
+                stream.emit_text(bold_tl, Vec2.new(pos.x + 1.0f32, pos.y), col.with_alpha(col.a * 0.72f32));
                 emitted_texts += 1usize;
             }
             stream.emit_text(tl, pos, col);

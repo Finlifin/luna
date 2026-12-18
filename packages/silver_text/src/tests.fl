@@ -563,3 +563,35 @@ test generic_selection_clips_geometry_to_requested_runs {
     check(hit == TextPos.new(2usize, 0usize));
     check(TextPos.hit_test(doc.ref, RunRange.new(1usize, 2usize), Vec2.new(10.0f32, 31.0f32), shaper.ref, atlas.ref) matches null);
 }
+
+test raster_scale_preserves_wrap_and_caret_geometry {
+    var atlas = GlyphAtlas.new(512u32, 512u32, 32u32, 32u32)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    var shaper = TextShaper.new(128usize)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    let text = "Silver 文字 Silver text";
+    let style = TextStyle.new(15u16);
+    let logical = shaper.layout_text(atlas.ref, text, style, 71.0f32)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    check(logical.line_count() > 1usize);
+    for scale in [1.25f32, 1.4f32, 2.0f32] {
+        let device = shaper.layout_text(atlas.ref, text, style, 71.0f32, .raster_scale = scale)! {
+            _ => builtin.control.runtime_abort(),
+        }
+        check(device.glyph_at(0usize).entry.font_px == (15.0f32 * scale).round().as(u16));
+        check(device.line_count() == logical.line_count());
+        check(device.cluster_count() == logical.cluster_count());
+        for i in 0usize..logical.cluster_count() {
+            let a = logical.cluster_at(i);
+            let b = device.cluster_at(i);
+            check(b.line_index == a.line_index and b.byte_start == a.byte_start);
+            check(b.x == a.x * scale and b.width == a.width * scale);
+            let y = (a.line_index.as(f32) + 0.5f32) * logical.line_height();
+            let x = a.x + a.width * 0.25f32;
+            check(device.hit_test_caret(x * scale, y * scale) == logical.hit_test_caret(x, y));
+        }
+    }
+}
