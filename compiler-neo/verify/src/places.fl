@@ -17,6 +17,7 @@ enum Root {
     param,
     env_param,
     temporary,
+    impl_quote,
 }
 
 derive Clone, Copy, Eq, Debug for Root;
@@ -33,6 +34,7 @@ impl Root {
             .param => 6u32,
             .env_param => 7u32,
             .temporary => 8u32,
+            .impl_quote => 9u32,
         }
     }
 
@@ -47,6 +49,7 @@ impl Root {
             6u32 => .param,
             7u32 => .env_param,
             8u32 => .temporary,
+            9u32 => .impl_quote,
             _ => null,
         }
     }

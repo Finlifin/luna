@@ -129,12 +129,13 @@ fn truth(body: *BodyIr<>, id: ExprId, facts: Slice<Predicate>, depth: u32) -> ?b
 }
 
 struct Entry {
+    pool: ?*luna_pool.SemanticPool<> = null,
     facts: Vec<Predicate> = Vec<Predicate>.new(),
 }
 
 impl Entry {
-    fn new(body: *BodyIr<>) -> !VerifyErr Self {
-        var entry = Self {}
+    fn new(body: *BodyIr<>, .pool: ?*luna_pool.SemanticPool<> = null) -> !VerifyErr Self {
+        var entry = Self { pool: pool }
         let pre = body.contracts.requires_exprs.*;
         for i in 0usize..pre.len_usize() {
             assume(body, contracts.extra_expr(body, pre, i)!, true, entry.ref.facts, 0u32)!;
@@ -173,14 +174,14 @@ impl Entry {
             return error VerifyErr.MemoryBudgetExceeded(cursor) while level >= 128u32;
             let v = BodyExprView<.body = body> { id: cursor }
             let .control_flow(.branch { condition, yes, no }) = v else {
-                alternative(body, cursor, out, level, start, restrict)!;
+                alternative(self.pool.*, body, cursor, out, level, start, restrict)!;
                 break;
             }
 
             level += 1u32;
             let selected = truth(body, condition, self.facts.as_slice(), 0u32);
             if selected != false {
-                alternative(body, yes, out, level, start, restrict)!;
+                alternative(self.pool.*, body, yes, out, level, start, restrict)!;
                 restrict = implementation;
             }
             break while selected == true;
@@ -194,8 +195,14 @@ impl Entry {
     }
 }
 
-fn collect(body: *BodyIr<>, id: ExprId, out: *Vec<Fact>, depth: u32) -> !VerifyErr void {
-    var entry = Entry.new(body)!;
+fn collect(
+    pool: ?*luna_pool.SemanticPool<>,
+    body: *BodyIr<>,
+    id: ExprId,
+    out: *Vec<Fact>,
+    depth: u32,
+) -> !VerifyErr void {
+    var entry = Entry.new(body, .pool = pool)!;
     entry.ref.append(body, id, out, depth)
 }
 
@@ -208,6 +215,7 @@ fn intersection(a: Place, b: Place) -> ?Place {
 -- A caller must account for every possible effect. To allow an operation
 -- in the implementation we must prove that every applicable case permits it.
 fn alternative(
+    pool: ?*luna_pool.SemanticPool<>,
     body: *BodyIr<>,
     id: ExprId,
     out: *Vec<Fact>,
@@ -215,9 +223,9 @@ fn alternative(
     start: usize,
     restrict: bool,
 ) -> !VerifyErr void {
-    return contracts.collect(body, id, out, depth, false) while not restrict;
+    return contracts.collect(pool, body, id, out, depth, false) while not restrict;
     var other = Vec<Fact>.new();
-    contracts.collect(body, id, other.ref, depth, false)!;
+    contracts.collect(pool, body, id, other.ref, depth, false)!;
     var common = Vec<Fact>.new();
     return error VerifyErr.MemoryBudgetExceeded(id) while (out.len() - start) * other.len() > 65536usize;
     for i in start..out.len() {
@@ -246,12 +254,17 @@ struct Bounds {
 }
 
 impl Bounds {
-    fn prepare(*self, body: *BodyIr<>, declared: Slice<Fact>) -> !VerifyErr void {
+    fn prepare(
+        *self,
+        body: *BodyIr<>,
+        declared: Slice<Fact>,
+        .pool: ?*luna_pool.SemanticPool<> = null,
+    ) -> !VerifyErr void {
         let list = body.contracts.outcomes_exprs.*;
         for i in 0usize..list.len_usize() {
             let id = contracts.extra_expr(body, list, i)!;
             continue while body.op_of(id) != RawOp.if_op;
-            self.entry.* = Entry.new(body)!;
+            self.entry.* = Entry.new(body, .pool = pool)!;
             self.original.extend_from_slice(declared);
             self.active.* = true;
             break;

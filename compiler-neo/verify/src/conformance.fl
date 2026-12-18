@@ -104,13 +104,13 @@ fn check_bounds(resources: *ResourceGraph, contract: *Draft, root: ExprId) -> !V
     for i in 0usize..resources.facts.len() {
         let access = resources.facts.get(i).unwrap();
         if access.action == .returned {
-            continue while not (access.place.root matches .param or .env_param);
+            continue while not (access.place.root matches .param or .env_param or .impl_quote);
         } else {
             -- The signature default permits a read or mutation of the
             -- borrowed input. Retaining its address needs an explicit edge.
             continue while contract.default_bound.*
                 and not (access.action == .connect
-                    and (access.place.root matches .param or .env_param)
+                    and (access.place.root matches .param or .env_param or .impl_quote)
                     and access.place.indirect == 0u32);
         }
         return error VerifyErr.TraitContract(root) while not access.permits(required);

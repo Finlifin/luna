@@ -1,0 +1,163 @@
+{-
+    Impl quote binders occupy substitution positions after ordinary
+    parameters. They do not number physical environment arguments.
+    Resolve them at the call or destructor site before applying a fact.
+-}
+use graphs.DependencyGraph;
+use luna_body_ir.{BodyIr, ExprId, InstanceArgs, LocalIdx}
+use luna_pool.{RawTermTag, SemanticPool, TermId, TypeRef}
+use passes.VerifyErr;
+use places.Place;
+use std.prelude.*;
+
+fn formal(pool: *SemanticPool<>, term: TermId) -> !VerifyErr Place {
+    return error VerifyErr.CfgMalformed while not pool.contains(term);
+    pool.tag_of(term) match {
+        .runtime_global => Place { root: .global, ordinal: pool.data_of(term) },
+        .bound or .bound_large => {
+            let (depth, index, sort) = pool.bound_parts(term);
+            return error VerifyErr.CfgMalformed while depth != 0u32 or sort != 2u32;
+            Place { root: .impl_quote, ordinal: index }
+        },
+        _ => error VerifyErr.CfgMalformed,
+    }
+}
+
+fn instantiate(
+    body: *BodyIr<>,
+    pool: *SemanticPool<>,
+    graph: *DependencyGraph,
+    id: ExprId,
+    p: Place,
+    args: InstanceArgs,
+) -> !VerifyErr Vec<Place> {
+    return error VerifyErr.CfgMalformed while args.types.len % 2u32 != 0u32;
+    let actual = args.get(body.extra_slice(), p.ordinal.as(usize)).ok_or(VerifyErr.CfgMalformed)!;
+    resolve(body, pool, graph, id, p, actual)
+}
+
+fn resolve(
+    body: *BodyIr<>,
+    pool: *SemanticPool<>,
+    graph: *DependencyGraph,
+    id: ExprId,
+    p: Place,
+    actual: TypeRef,
+) -> !VerifyErr Vec<Place> {
+    var result = Vec<Place>.new();
+    let t = actual.core;
+    return error VerifyErr.CfgMalformed while not pool.contains(t) or pool.sort(t) != .runtime_val;
+    if pool.tag_of(t) != RawTermTag.hole {
+        result.push(p.rebase(formal(pool, t)!, id)!);
+        return result;
+    }
+
+    let hole = pool.data_of(t)'bitvec[0..16].as(usize);
+    let atom = pool.env_atom(actual.env, hole).ok_or(VerifyErr.CfgMalformed)!;
+    let slot = atom.payload_a;
+    let base = atom.kind match {
+        .global_singleton => Place { root: .global, ordinal: slot },
+        .rigid_param => {
+            return error VerifyErr.CfgMalformed while slot != body.owner.*.raw_u32();
+            Place { root: .env_param, ordinal: atom.payload_b }
+        },
+        .bound_var => Place { root: .env_param, ordinal: slot },
+        .local_slot or .field_proj => {
+            let local = LocalIdx.new(slot).ok_or(VerifyErr.CfgMalformed)!;
+            return error VerifyErr.CfgMalformed while local.index() >= body.locals_slice().len();
+            if atom.kind == .local_slot and atom.payload_b == 1u32 {
+                result.push(p.rebase(Place { root: .stack, ordinal: slot }, id)!);
+                return result;
+            }
+
+            return error VerifyErr.CfgMalformed while atom.kind == .local_slot and atom.payload_b != 0u32;
+            let paths = graph.origins(.local(local), id)!;
+            return error VerifyErr.CfgMalformed while paths.is_empty();
+            for i in 0usize..paths.len() {
+                var origin = paths.get(i).unwrap();
+                if atom.kind == .field_proj {
+                    origin = origin.project(atom.payload_b, id)!;
+                }
+                result.push(p.rebase(origin, id)!);
+            }
+            return result;
+        },
+    }
+    result.push(p.rebase(base, id)!);
+    result
+}
+
+use luna_base.{DeclId, ExtraSlice}
+use luna_body_ir.{BodyContracts, BodyIrBuilder, BodyOperand, BodyWitnessRecord, RawOp, RuntimeDelivery}
+use luna_pool.RuntimeAtom;
+use places.Fact;
+
+test inherited_quote_contract_retains_formal_index_until_witness_substitution {
+    var pool = SemanticPool<>.new();
+    let owner = DeclId.new(5u32).unwrap();
+    var b = BodyIrBuilder<>.new(owner);
+    let bound = pool.try_bound(0u32, 1u32, 2u32).unwrap();
+    let ptr = TypeRef.pure_core(TermId.ty_ptr_u8);
+    let value = b.push_expr(RawOp.lit_term, bound.raw_u32().as(u64), ptr);
+    let words = [BodyOperand.expr(value), .word(u32.MAX)];
+    let write =
+        b
+            .packet_expr(
+                RawOp.mem_effect_atomic,
+                .word(1u32),
+                words.as_slice(),
+                TypeRef.pure_core(TermId.ty_memory_effect),
+            )
+            .unwrap();
+    var contract = BodyContracts.EMPTY;
+    let effects = [write];
+    contract.outcomes_exprs = b.push_exprs(effects.as_slice()).unwrap();
+    b.set_contracts(contract).unwrap();
+    let witness = BodyWitnessRecord {
+        kind: .frozen_impl(owner),
+        trait_decl: owner,
+        phase: .runtime_phase,
+        subject: ptr,
+        impl_subst: ExtraSlice.EMPTY,
+        env_deliveries: ExtraSlice.EMPTY,
+    }
+    let global = pool.alloc_term(RawTermTag.runtime_global, 42u32);
+    let subst = [ptr, TypeRef.pure_core(global)];
+    let slot = b.install_witness(witness, subst.as_slice(), Slice<RuntimeDelivery>.empty()).unwrap();
+    let body = b.finish(value).unwrap();
+    let encoded = contracts.public_contract(body.ref, .pool = pool.ref).unwrap();
+    let fact = Fact.decode(encoded.as_slice(), 0usize).unwrap();
+    std.panic.assert_eq(fact.place, Place { root: .impl_quote, ordinal: 1u32 });
+    let site = calls.Call { arguments: ExtraSlice.EMPTY, witness: slot }
+    let args = site.instance_args(body.ref).unwrap();
+    var graph = DependencyGraph {}
+    let places = instantiate(body.ref, pool.ref, graph.ref, value, fact.place, args).unwrap();
+    std.panic.assert_eq(places.get(0usize).unwrap(), Place { root: .global, ordinal: 42u32 });
+    std.panic.assert(formal(pool.ref, TermId.ty_u8) matches error VerifyErr.CfgMalformed);
+    let other = pool.try_bound(1u32, 1u32, 2u32).unwrap();
+    std.panic.assert(formal(pool.ref, other) matches error VerifyErr.CfgMalformed);
+}
+
+test inherited_quote_preserves_local_storage_and_rejects_unbound_holes {
+    var pool = SemanticPool<>.new();
+    let owner = DeclId.new(3u32).unwrap();
+    var b = BodyIrBuilder<>.new(owner);
+    let local = b.push_local(memory_tests.param(TypeRef.pure_core(TermId.ty_ptr_u8))).unwrap();
+    let id = b.local_read(local).unwrap();
+    let body = b.finish(id).unwrap();
+    var graph = DependencyGraph {}
+    let source = Place { root: .param, ordinal: 0u32 }
+    graph.depend(.local(local), source);
+    let p = Place { root: .impl_quote, ordinal: 2u32 }.project(5u32, id).unwrap();
+    let hole = pool.runtime_hole(0u16);
+    let atoms = [RuntimeAtom.local_slot(local.raw_u32())];
+    let open = TypeRef.with_env(hole, pool.intern_env(atoms.as_slice()));
+    let paths = resolve(body.ref, pool.ref, graph.ref, id, p, open).unwrap();
+    std.panic.assert_eq(paths.get(0usize).unwrap(), source.project(5u32, id).unwrap());
+    let addresses = [RuntimeAtom { kind: .local_slot, payload_a: local.raw_u32(), payload_b: 1u32 }];
+    let addr = TypeRef.with_env(hole, pool.intern_env(addresses.as_slice()));
+    let direct = resolve(body.ref, pool.ref, graph.ref, id, p, addr).unwrap();
+    std.panic.assert(direct.get(0usize).unwrap().private_storage());
+    let bad = resolve(body.ref, pool.ref, graph.ref, id, p, TypeRef.pure_core(hole));
+    std.panic.assert(bad matches error VerifyErr.CfgMalformed);
+}

@@ -41,7 +41,7 @@ impl ResourceGraph {
         if
             fact.action == .returned
                 and (self.interface.* or self.explicit_return.*)
-                and (p.root matches .param or .env_param)
+                and (p.root matches .param or .env_param or .impl_quote)
         {
             return error VerifyErr
                 .UndeclaredReachability(id) while not fact.permits(self.obligations.as_slice());

@@ -244,6 +244,9 @@ impl Analysis {
 
         let v = BodyExprView<.body = body> { id: id }
         v match {
+            .constant(.term(term)) if self.fc.*.pool.sort(term) == .runtime_val => {
+                graph.depend(reg, quote_origins.formal(self.fc.*.pool, term)!);
+            },
             .local_read(l) => graph.transfer(.local(l), reg, id)!,
             .capture(.load(idx)) => graph.transfer(.local(self.capture(idx.raw_u32())!), reg, id)!,
             .capture(.store { capture, value }) => {
@@ -436,6 +439,10 @@ impl Analysis {
     fn origins(*self, graph: *DependencyGraph, site: Call, id: ExprId, p: Place) -> !VerifyErr Vec<Place> {
         let body = self.body.*;
         var out = Vec<Place>.new();
+        if p.root == .impl_quote {
+            let args = site.instance_args(body)!;
+            return quote_origins.instantiate(body, self.fc.*.pool, graph, id, p, args);
+        }
         if not (p.root matches .param or .env_param) {
             out.push(p);
 
@@ -722,7 +729,7 @@ fn run_region(
     var bounds = outcome_cases.Bounds {}
 
     if region.closure.is_none() {
-        bounds.ref.prepare(body, ctx.output.resources.obligations.as_slice())!;
+        bounds.ref.prepare(body, ctx.output.resources.obligations.as_slice(), .pool = fc.pool)!;
     }
 
     let entry = region.entry.index();
@@ -777,7 +784,7 @@ fn analyze(
     paths: Slice<u32>,
     sig: *Signature,
 ) -> !VerifyErr MemoryEffects {
-    let bounds = declared(body)!;
+    let bounds = declared(body, .pool = fc.pool)!;
     let id = body.owner.*;
     let source = fc.decls.source(id);
     var trait_method = false;

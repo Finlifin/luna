@@ -105,6 +105,11 @@ impl DropTarget {
         deps: *DependencyGraph,
         p: Place,
     ) -> !VerifyErr Vec<Place> {
+        if p.root == .impl_quote {
+            let args = luna_body_ir.InstanceArgs { types: self.witness.impl_subst, runtime: self.env }
+            return quote_origins.instantiate(body, pool, deps, self.at, p, args);
+        }
+
         var result = Vec<Place>.new();
         if p.root == .env_param {
             let atom = pool.env_atom(self.env, p.ordinal.as(usize));

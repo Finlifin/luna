@@ -10,6 +10,7 @@ use std.prelude.*;
 
 struct Call {
     callee: ?DeclId = null,
+    function: ?ExprId = null,
     witness: ?WitnessIdx = null,
     receiver: ?ExprId = null,
     arguments: ExtraSlice,
@@ -49,6 +50,7 @@ impl Call {
             ) =>
                 Self {
                     callee: target(body, callee),
+                    function: callee,
                     arguments: arguments,
                     runtime: runtime_for(body, callee),
                 },
@@ -58,6 +60,7 @@ impl Call {
             ) =>
                 Self {
                     callee: target(body, callee),
+                    function: callee,
                     arguments: arguments,
                     environments: environments,
                     indexed: true,
@@ -92,6 +95,18 @@ impl Call {
             .invalid or .other(_) => return error VerifyErr.CfgMalformed,
             _ => null,
         }
+    }
+
+    fn instance_args(self, body: *BodyIr<>) -> !VerifyErr luna_body_ir.InstanceArgs {
+        if self.witness is slot? do {
+            let record = body.witness_of(slot).ok_or(VerifyErr.MissingWitness)!;
+            return luna_body_ir.InstanceArgs { types: record.impl_subst, runtime: record.subject.env }
+        }
+
+        let id = self.function.ok_or(VerifyErr.CfgMalformed)!;
+        let view = BodyExprView<.body = body> { id: id }
+        let .call(.function { arguments, ... }) = view else { return error VerifyErr.CfgMalformed; }
+        arguments
     }
 
     fn count(self) -> usize =
