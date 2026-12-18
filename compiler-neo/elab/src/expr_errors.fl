@@ -213,7 +213,11 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 atoms.push(origin);
             } else {
                 let .constant(.term(term)) = value else { return null; }
-                return null while fc.pool.tag_of(term) != .runtime_global;
+
+                -- Impl-level quotes are rigid bound identities, not
+                -- function environment slots. Preserve their binder depth.
+                return null while fc.pool.sort(term) != .runtime_val
+                    or not (fc.pool.tag_of(term) matches .runtime_global or .bound or .bound_large);
                 actuals.push(ty(term));
             }
         }

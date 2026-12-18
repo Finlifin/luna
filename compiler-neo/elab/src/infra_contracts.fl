@@ -1426,3 +1426,43 @@ test conditional_error_row_through_a_pure_predicate {
         std.panic.assert(result matches error ElabErr.TypeMismatch);
     }
 }
+
+test conditional_error_row_in_an_enclosing_quote_frame {
+    var code = 0u16;
+    let defs =
+        "pub const Group: pure comptime fn<T: Type> -> Type = .List'builtin; "
+        "enum RetryErr { Busy, } enum OtherErr { Fatal, } static special:u32 = 1u32; "
+        "struct Key where quote token: lift Type.vars.Any {} "
+        "pure comptime fn choices(quote t:lift Type.vars.Any) -> Group<Type> { "
+        "if Key<t> == Key<special.ref> { [] } else { [RetryErr] } } "
+        "pure comptime fn same(quote token:lift Type.vars.Any) -> bool { Key<token> == Key<special.ref> } "
+        "fn next() -> ![RetryErr, OtherErr] u32; "
+        "struct Pair where quote x:lift *u32, quote y:lift *u32 {} "
+        "impl Pair<t,u> where quote t:lift *u32, quote u:lift *u32 { "
+        "fn run(*self) -> !choices(t) !OtherErr u32 { ";
+    let ok = "inline if same(t) { 0u32 } else { next() } } }";
+    let wrong = "inline if same(t) { next() } else { 0u32 } } }";
+    let other = "inline if same(u) { 0u32 } else { next() } } }";
+    let body =
+        expr_tests
+            .program(
+                std.fmt.format("{}{}", defs, ok).as_str(),
+                code.ref,
+                .nested_owner = true,
+                .builtin_protocols = true,
+            )
+            .unwrap();
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.inline_control));
+    let bad = [wrong, other, "next() } }"];
+    for i in 0usize..bad.as_slice().len() {
+        let result =
+            expr_tests
+                .program(
+                    std.fmt.format("{}{}", defs, bad[i].*).as_str(),
+                    code.ref,
+                    .nested_owner = true,
+                    .builtin_protocols = true,
+                );
+        std.panic.assert(result matches error ElabErr.TypeMismatch);
+    }
+}

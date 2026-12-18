@@ -117,6 +117,7 @@ fn program(
     .standard_runtime: bool = false,
     .load_bindings: bool = false,
     .resumed: ?*u64 = null,
+    .nested_owner: bool = false,
 ) -> !ElabErr BodyIr<> {
     var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
     let hir = frontend(text, fc.ref.strings);
@@ -202,7 +203,14 @@ fn program(
     }
 
     var target = range.len_usize() - 1usize;
-    while target > 0usize and hir.owners_slice()[target].lexical_parent.*.is_some() {
+    while target > 0usize {
+        let owner = hir.owners_slice()[target].*;
+        let selected = if nested_owner {
+            owner.item_tag == .fn_def and owner.lexical_parent.is_some()
+        } else {
+            owner.lexical_parent.is_none()
+        }
+        break while selected;
         target -= 1usize;
     }
 
