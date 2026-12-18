@@ -477,6 +477,30 @@ typealias LLVMDIBuilderCreateFunctionFn =
 typealias LLVMDIBuilderCreateDebugLocationFn =
     ^attrs.abi(.c)
     unsafe fn(Handle, u32, u32, Handle, ?Handle) -> Handle;
+typealias LLVMDIScopeGetFileFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle) -> ?Handle;
+typealias LLVMDIBuilderCreatePointerTypeFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, ?Handle, u64, u32, u32, *u8, usize) -> Handle;
+typealias LLVMDIBuilderCreateUnspecifiedTypeFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, *u8, usize) -> Handle;
+typealias LLVMDIBuilderCreateAutoVariableFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, Handle, *u8, usize, Handle, u32, Handle, i32, i32, u32) -> Handle;
+typealias LLVMDIBuilderCreateParameterVariableFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, Handle, *u8, usize, u32, Handle, u32, Handle, i32, i32) -> Handle;
+typealias LLVMDIBuilderCreateExpressionFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, ?*u64, usize) -> Handle;
+typealias LLVMIsNewDbgInfoFormatFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle) -> i32;
+typealias LLVMDIBuilderInsertDeclareRecordAtEndFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, Handle, Handle, Handle, Handle, Handle) -> ?Handle;
 typealias LLVMGetSubprogramFn =
     ^attrs.abi(.c)
     unsafe fn(Handle) -> ?Handle;
@@ -656,6 +680,14 @@ pub struct Llvm {
     LLVMDIBuilderCreateBasicType: Binding<LLVMDIBuilderCreateBasicTypeFn>,
     LLVMDIBuilderCreateFunction: Binding<LLVMDIBuilderCreateFunctionFn>,
     LLVMDIBuilderCreateDebugLocation: Binding<LLVMDIBuilderCreateDebugLocationFn>,
+    LLVMDIScopeGetFile: Binding<LLVMDIScopeGetFileFn>,
+    LLVMDIBuilderCreatePointerType: Binding<LLVMDIBuilderCreatePointerTypeFn>,
+    LLVMDIBuilderCreateUnspecifiedType: Binding<LLVMDIBuilderCreateUnspecifiedTypeFn>,
+    LLVMDIBuilderCreateAutoVariable: Binding<LLVMDIBuilderCreateAutoVariableFn>,
+    LLVMDIBuilderCreateParameterVariable: Binding<LLVMDIBuilderCreateParameterVariableFn>,
+    LLVMDIBuilderCreateExpression: Binding<LLVMDIBuilderCreateExpressionFn>,
+    LLVMIsNewDbgInfoFormat: Binding<LLVMIsNewDbgInfoFormatFn>,
+    LLVMDIBuilderInsertDeclareRecordAtEnd: Binding<LLVMDIBuilderInsertDeclareRecordAtEndFn>,
     LLVMGetSubprogram: Binding<LLVMGetSubprogramFn>,
     LLVMSetSubprogram: Binding<LLVMSetSubprogramFn>,
     LLVMInstructionSetDebugLoc: Binding<LLVMInstructionSetDebugLocFn>,
@@ -959,6 +991,30 @@ impl Llvm {
                 _ => return error LlvmErr.Symbol,
             },
             LLVMDIBuilderCreateDebugLocation: lib.require("LLVMDIBuilderCreateDebugLocation", LLVMDIBuilderCreateDebugLocationFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMDIScopeGetFile: lib.require("LLVMDIScopeGetFile", LLVMDIScopeGetFileFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMDIBuilderCreatePointerType: lib.require("LLVMDIBuilderCreatePointerType", LLVMDIBuilderCreatePointerTypeFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMDIBuilderCreateUnspecifiedType: lib.require("LLVMDIBuilderCreateUnspecifiedType", LLVMDIBuilderCreateUnspecifiedTypeFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMDIBuilderCreateAutoVariable: lib.require("LLVMDIBuilderCreateAutoVariable", LLVMDIBuilderCreateAutoVariableFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMDIBuilderCreateParameterVariable: lib.require("LLVMDIBuilderCreateParameterVariable", LLVMDIBuilderCreateParameterVariableFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMDIBuilderCreateExpression: lib.require("LLVMDIBuilderCreateExpression", LLVMDIBuilderCreateExpressionFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMIsNewDbgInfoFormat: lib.require("LLVMIsNewDbgInfoFormat", LLVMIsNewDbgInfoFormatFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMDIBuilderInsertDeclareRecordAtEnd: lib.require("LLVMDIBuilderInsertDeclareRecordAtEnd", LLVMDIBuilderInsertDeclareRecordAtEndFn)! {
                 _ => return error LlvmErr.Symbol,
             },
             LLVMGetSubprogram: lib.require("LLVMGetSubprogram", LLVMGetSubprogramFn)! {

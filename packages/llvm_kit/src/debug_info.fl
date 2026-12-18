@@ -3,7 +3,7 @@
     metadata before verification. LLVM owns the resulting file and subprograms.
 -}
 use bindings.Handle;
-use ir.{Builder, LlvmErr, Module}
+use ir.{Builder, LlvmErr, Module, StackSlot}
 use std.ffi.with_cstr;
 use std.prelude.*;
 
@@ -82,7 +82,7 @@ impl:debug Module {
 }
 
 impl DebugInfo {
-    fn scalar(*self, ty: Handle) -> ?Handle {
+    fn scalar(*self, ty: Handle, .signed: bool = false) -> ?Handle {
         let api = self.module.*.context.*.api.*;
         let kind = unsafe { api.LLVMGetTypeKind.get()(ty) }
         let (name, bits, encoding) = kind match {
@@ -92,7 +92,11 @@ impl DebugInfo {
             3i32 => (String<>.from_str("f64"), 64u64, 4u32),
             8i32 => {
                 let width = unsafe { api.LLVMGetIntTypeWidth.get()(ty) }
-                if width == 1u32 { (String<>.from_str("bool"), 1u64, 2u32) } else { (std.fmt.format("bits{}", width), width.as(u64), 7u32) }
+                if width == 1u32 {
+                    (String<>.from_str("bool"), 1u64, 2u32)
+                } else {
+                    (std.fmt.format("{}{}", if signed { "i" } else { "u" }, width), width.as(u64), signed.select(5u32, 7u32))
+                }
             },
             _ => return null,
         }
@@ -182,6 +186,60 @@ impl:location Builder {
         unsafe {
             let loc = api.LLVMDIBuilderCreateDebugLocation.get()(ctx.raw.*, line, column, sub, null);
             api.LLVMSetCurrentDebugLocation2.get()(self.raw.*, loc);
+        }
+    }
+}
+
+impl DebugInfo {
+    -- StackSlot proves storage type and function identity. Only a live
+    -- insertion point within that same function can receive the record.
+    -- Argument numbers use the 1-based DWARF convention.
+    pub fn declare_local(
+        *self,
+        builder: *Builder,
+        slot: StackSlot,
+        name: str,
+        line: u32,
+        .column: u32 = 0u32,
+        .argument: ?u32 = null,
+        .signed: bool = false,
+        .pointer_bits: u32 = 0u32,
+        .type_name: str = "",
+    ) -> !LlvmErr void {
+        let module = self.module.*;
+        return error LlvmErr.ContextMismatch while slot.module != module;
+        return error LlvmErr.InvalidName while name.is_empty();
+        return error LlvmErr.Parameter while self.detail.* != .full or argument == 0u32;
+        builder.check_slot(slot)!;
+        let api = module.context.*.api.*;
+        let modern = api.LLVMIsNewDbgInfoFormat;
+        let insert = api.LLVMDIBuilderInsertDeclareRecordAtEnd;
+        return error LlvmErr.Unsupported while unsafe { modern.get()(module.raw.*) } == 0i32;
+        let scope? = unsafe { api.LLVMGetSubprogram.get()(slot.function) } else { return error LlvmErr.Parameter; }
+        let file? = unsafe { api.LLVMDIScopeGetFile.get()(scope) } else { return error LlvmErr.Parameter; }
+        let ty = if self.scalar(slot.ty, .signed = signed) is scalar_type? do {
+            scalar_type
+        } else if unsafe { api.LLVMGetTypeKind.get()(slot.ty) } == 12i32 {
+            return error LlvmErr.Width while pointer_bits != 32u32 and pointer_bits != 64u32;
+            unsafe {
+                api.LLVMDIBuilderCreatePointerType.get()(self.raw.*, null, pointer_bits.as(u64), pointer_bits, 0u32, type_name.ptr(), type_name.len())
+            }
+        } else {
+            return error LlvmErr.InvalidName while type_name.is_empty();
+            unsafe { api.LLVMDIBuilderCreateUnspecifiedType.get()(self.raw.*, type_name.ptr(), type_name.len()) }
+        }
+
+        -- The metadata, scope and basic block all belong to the same
+        -- module. LLVM copies the name and owns the completed declaration.
+        unsafe {
+            let variable = if argument is n? do {
+                api.LLVMDIBuilderCreateParameterVariable.get()(self.raw.*, scope, name.ptr(), name.len(), n, file, line, ty, 1i32, 0i32)
+            } else {
+                api.LLVMDIBuilderCreateAutoVariable.get()(self.raw.*, scope, name.ptr(), name.len(), file, line, ty, 1i32, 0i32, 0u32)
+            }
+            let expr = api.LLVMDIBuilderCreateExpression.get()(self.raw.*, null, 0usize);
+            let loc = api.LLVMDIBuilderCreateDebugLocation.get()(module.context.*.raw.*, line, column, scope, null);
+            let _ = insert.get()(self.raw.*, slot.raw, variable, expr, loc, builder.block.raw.*).ok_or(LlvmErr.Emit)!;
         }
     }
 }

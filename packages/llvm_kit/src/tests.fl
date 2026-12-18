@@ -890,3 +890,41 @@ test uninitialized_storage_requires_a_local_type_and_does_not_imply_zero {
     let ir = m.ir();
     expect(ir.as_str().unwrap().contains("store i32 undef"));
 }
+
+test debug_declarations_follow_the_storage_function_and_scope {
+    let lib = Llvm.system_library().unwrap();
+    let api = unsafe { Llvm.load(lib.ref) }.unwrap();
+    let ctx = Context.new(api.ref);
+    let m = ctx.module("debug_locals").unwrap();
+    let word = ctx.integer(32u32).unwrap();
+    let compute = m.function("compute", word, 1u32).unwrap();
+    let other = m.function("other", word, 1u32).unwrap();
+    let b = compute.entry().builder();
+    let foreign = other.entry().builder();
+    let x = compute.stack_slot(word).unwrap();
+    let y = compute.stack_slot(word).unwrap();
+    do {
+        let debug = m.debug_info("unit.fl", ".", .full, false).unwrap();
+        expect(debug.declare_local(b.ref, x, "x", 3u32) matches error LlvmErr.Parameter);
+        debug.annotate("compute", 3u32).unwrap();
+        expect(debug.declare_local(foreign.ref, x, "x", 3u32) matches error LlvmErr.FunctionMismatch);
+        expect(debug.declare_local(b.ref, x, "x", 3u32, .argument = 0u32) matches error LlvmErr.Parameter);
+        debug.declare_local(b.ref, x, "x", 3u32, .argument = 1u32, .signed = true).unwrap();
+        b.set_location(4u32, 5u32).unwrap();
+        b.store(x, compute.parameter(0u32).unwrap()).unwrap();
+        debug.declare_local(b.ref, y, "result", 4u32, .column = 9u32, .signed = true).unwrap();
+        b.store(y, b.load(x).unwrap()).unwrap();
+        b.set_location(5u32, 5u32).unwrap();
+        b.ret(b.load(y).unwrap()).unwrap();
+        expect(debug.declare_local(b.ref, y, "late", 6u32) matches error LlvmErr.Terminated);
+        foreign.ret(other.parameter(0u32).unwrap()).unwrap();
+        debug.annotate_all().unwrap();
+    }
+    m.verify().unwrap();
+    let ir = m.ir();
+    let text = ir.as_str().unwrap();
+    expect(text.contains("DILocalVariable(name: \"x\", arg: 1"));
+    expect(text.contains("DILocalVariable(name: \"result\""));
+    expect(text.contains("DILocation(line: 5, column: 5"));
+    expect(text.contains("DW_ATE_signed"));
+}
