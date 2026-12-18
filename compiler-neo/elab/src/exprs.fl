@@ -40,6 +40,7 @@ struct Expressions where quote fc: *Fcu, OwnerPhase: Type {
     field_defaults: Vec<Tuple<TypeRef, SymId>> = Vec<Tuple<TypeRef, SymId>>.new(),
     quote_scope: ?cmtt.QuoteScope = null,
     quote_captures: Vec<LocalIdx> = Vec<LocalIdx>.new(),
+    quote_step: ?ExprId = null,
     loops: Vec<control.LoopScope> = Vec<control.LoopScope>.new(),
     loop_floor: usize = 0usize,
     issues: Vec<CompilerDiag<>> = Vec<CompilerDiag<>>.new(),

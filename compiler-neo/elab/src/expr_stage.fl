@@ -303,6 +303,7 @@ impl:staged Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         var remap = Remap {
             source: src,
             witness: proof.ref,
+            unit: fc,
             dest: dest,
             plan: plan.ref,
             span: n.span,
@@ -316,32 +317,43 @@ impl:staged Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     }
 
     fn expand(*self, n: HirNode, w: *CodeWitness, ports: Slice<CodePort>) -> !ElabErr ExprId {
-        return error ElabErr.InvalidType while w.is_pattern.*;
-        let dest = self.unit.*.body;
-        let base = dest.body.locals_slice().len().as(u32);
-        let plan = w.bind(dest.body, ports, base)! {
-            _ => return error ElabErr.TypeMismatch,
-        }
-        let frozen? = fc.decls.body(w.owner.*) else { return error ElabErr.InvalidDeclaration; }
-        let src = frozen.view();
-        var remap = Remap {
-            source: src,
-            witness: w,
-            dest: dest,
-            plan: plan.ref,
-            span: n.span,
-            cache: Vec<?ExprId>.new(),
-        }
-        for i in 0usize..src.expr_count() {
-            remap.cache.push(null);
-        }
-        let root = remap.copy_node(w.root.*)!;
-        return error ElabErr.TypeMismatch while dest.body.ty_of(root) != ty(w.result.*);
-        root
+        expand_fragment(fc, self.unit.*.body, n.span, w, ports)
     }
 }
 
+fn expand_fragment(
+    fc: *Fcu<>,
+    dest: *BodyIrBuilder<>,
+    span: ItemRelSpan,
+    w: *CodeWitness,
+    ports: Slice<CodePort>,
+) -> !ElabErr ExprId {
+    return error ElabErr.InvalidType while w.is_pattern.*;
+    let base = dest.body.locals_slice().len().as(u32);
+    let plan = w.bind(dest.body, ports, base)! {
+        _ => return error ElabErr.TypeMismatch,
+    }
+    let frozen? = fc.decls.body(w.owner.*) else { return error ElabErr.InvalidDeclaration; }
+    let src = frozen.view();
+    var remap = Remap {
+        source: src,
+        witness: w,
+        unit: fc,
+        dest: dest,
+        plan: plan.ref,
+        span: span,
+        cache: Vec<?ExprId>.new(),
+    }
+    for i in 0usize..src.expr_count() {
+        remap.cache.push(null);
+    }
+    let root = remap.copy_node(w.root.*)!;
+    return error ElabErr.TypeMismatch while dest.body.ty_of(root) != ty(w.result.*);
+    root
+}
+
 struct Remap {
+    unit: *Fcu<>,
     source: *BodyIr<>,
     witness: *CodeWitness,
     dest: *BodyIrBuilder<>,
@@ -418,10 +430,32 @@ impl Remap {
         self.moved(e)
     }
 
+    fn insert_splice(*self, code: ExprId, ports: ExtraSlice, result: TypeRef) -> !ElabErr ExprId {
+        let src = self.source.*;
+        let binding = BodyExprView<.body = src> { id: code }
+        let .local_read(slot) = binding else { return error ElabErr.InvalidExpression; }
+        let witness = self.witness.*;
+        return error ElabErr.InvalidExpression while witness.splice_slot.* != slot;
+        var actuals = Vec<CodePort>.new();
+        for i in 0usize..ports.len_usize() / 2usize {
+            let at = ports.start_usize() + 2usize * i;
+            let key = SymId.new(self.extra(at)!).ok_or(ElabErr.InvalidExpression)!;
+            let local =
+                LocalIdx.new(self.local(self.extra(at + 1usize)!)!).ok_or(ElabErr.InvalidExpression)!;
+            let actual = self.dest.*.body.locals_slice()[local.index()].ty.*;
+            actuals.push(CodePort { name: key, local: local, ty: actual });
+        }
+        let child? = witness.nested.get_ref(0usize) else { return error ElabErr.InvalidExpression; }
+        return error ElabErr.TypeMismatch while src.ty_of(code) != ty(child.ty.*)
+            or (result.core != TermId.ty_any and result != ty(child.result.*));
+        expand_fragment(self.unit.*, self.dest.*, self.span.*, child, actuals.as_slice())
+    }
+
     fn emit(*self, id: ExprId, op: RawOp, t: TypeRef) -> !ElabErr ExprId {
         let src = self.source.*;
         let view = BodyExprView<.body = src> { id: id }
         let mapped: u64 = view match {
+            .splice(s) => return self.insert_splice(s.code, s.ports, t),
             .invalid or .other(_) => return error ElabErr.InvalidExpression,
             .unit_val => 0u64,
             .constant(

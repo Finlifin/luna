@@ -41,6 +41,11 @@ pub struct CodeWitness {
     pub ports: Vec<CodePort>,
     local_count: usize,
     snapshots: Vec<Snapshot>,
+
+    -- One expression hole per quotation. Its code is owned by this
+    -- witness after evaluation. No VM handle crosses the arena boundary.
+    pub splice_slot: ?LocalIdx,
+    pub nested: Vec<CodeWitness>,
 }
 
 pub struct SplicePlan {
@@ -145,7 +150,8 @@ impl:quotes Walk<A, a> where A :- Allocator, quote a: lift *A {
 }
 
 impl:code Vm {
-    fn witness(*self, v: ComptimeVal) -> !ComptimeErr CodeWitness {
+    fn witness(*self, v: ComptimeVal, .depth: usize = 0usize) -> !ComptimeErr CodeWitness {
+        return error ComptimeErr.InvalidQuote while depth >= 128usize;
         let index? = v.as_code() else { return error ComptimeErr.InvalidQuote; }
         return error ComptimeErr.InvalidQuote while index == 0u32 or index.as(usize) > self.arena.objects.*;
         let row = self.arena.rows.get(index.as(usize) - 1usize).unwrap();
@@ -175,6 +181,8 @@ impl:code Vm {
 
         var ports = Vec<CodePort>.new();
         var snapshots = Vec<Snapshot>.new();
+        var nested = Vec<CodeWitness>.new();
+        var splice_slot: ?LocalIdx = null;
         for j in 0usize..(row.width - 5usize) / 4usize {
             let at = row.words + 5usize + j * 4usize;
             let name? = SymId.new(self.arena.data.get(at).unwrap()) else {
@@ -195,8 +203,17 @@ impl:code Vm {
                 let env = RuntimeEnvId.new(last).ok_or(ComptimeErr.InvalidQuote)!;
                 ports.push(CodePort { name: name, local: local, ty: TypeRef { core: core, env: env } });
             } else {
+                return error ComptimeErr.InvalidQuote while name != SymId.empty or not pool.contains(core);
+                if pool.tag_of(core) == RawTermTag.contextual_code {
+                    return error ComptimeErr.InvalidQuote while splice_slot.is_some() or last >= index;
+                    let child = self.witness(ComptimeVal.from_code(last), .depth = depth + 1usize)!;
+                    return error ComptimeErr.InvalidQuote while child.is_pattern or child.ty != core;
+                    splice_slot = local;
+                    nested.push(child);
+                    continue;
+                }
                 let term = TermId.from_raw(last).ok_or(ComptimeErr.InvalidQuote)!;
-                return error ComptimeErr.InvalidQuote while name != SymId.empty or not pool.contains(term);
+                return error ComptimeErr.InvalidQuote while not pool.contains(term);
                 snapshots.push(Snapshot { local: local, ty: core, value: term });
             }
         }
@@ -210,6 +227,8 @@ impl:code Vm {
             ports: ports,
             local_count: locals,
             snapshots: snapshots,
+            splice_slot: splice_slot,
+            nested: nested,
         }
     }
 
@@ -313,9 +332,16 @@ impl:code Vm {
             self.check_phase(actual, actual)!;
 
             let value = self.slots.read(slot)!;
-            let term = self.arena.freeze_to_term(pool, value, actual)!;
+            let payload = if pool.tag_of(actual) == RawTermTag.contextual_code {
+                let child = value.as_code().ok_or(ComptimeErr.InvalidQuote)!;
+                return error ComptimeErr.InvalidQuote while child == 0u32
+                    or child >= v.arena_index().unwrap();
+                child
+            } else {
+                self.arena.freeze_to_term(pool, value, actual)!.raw_u32()
+            }
             self.arena.data[row.words + at + 2usize].* = actual.raw_u32();
-            self.arena.data[row.words + at + 3usize].* = term.raw_u32();
+            self.arena.data[row.words + at + 3usize].* = payload;
         }
         ComptimeVal.from_code(v.arena_index().unwrap())
     }

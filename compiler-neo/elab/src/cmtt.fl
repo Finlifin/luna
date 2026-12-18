@@ -216,6 +216,8 @@ impl:code Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     fn quote_code(*self, n: HirNode, pattern: bool, want: ?TypeRef) -> !ElabErr ExprId {
         return error ElabErr.InvalidExpression while self.phase() != .comptime_phase;
         let outer = self.quote_scope.*;
+        let previous_step = self.quote_step.*;
+        self.quote_step.* = null;
         let holes = self.holes.*;
         let stage = self.staging.*;
         let scope = QuoteScope {
@@ -229,6 +231,7 @@ impl:code Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         self.staging.* = false;
         let result = self.quote_fragment(n, pattern, want, scope);
         self.quote_scope.* = outer;
+        self.quote_step.* = previous_step;
         self.staging.* = stage;
         self.holes.* = holes;
         self.scope_start.* = scope.start;
@@ -337,7 +340,11 @@ impl:code Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         }
 
         words.set(0usize, .word(((words.len() - 1usize) / 2usize).as(u32)));
-        self.packet(n, RawOp.quote_expr, head, words.as_slice(), context.unwrap())
+        let fragment = self.packet(n, RawOp.quote_expr, head, words.as_slice(), context.unwrap())!;
+        let step? = self.quote_step.* else { return fragment; }
+        self.unit.*.body.block([step].as_slice(), fragment, context.unwrap(), .span = n.span)! {
+            _ => return error ElabErr.InvalidExpression,
+        }
     }
 
     fn hole(*self) -> !ElabErr void {
@@ -345,6 +352,47 @@ impl:code Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             return error ElabErr.InvalidExpression while count != 0u8;
             self.holes.* = 1u8;
         }
+    }
+
+    -- The source of a splice belongs to the enclosing generator. Hide
+    -- the quote's runtime locals while checking it, then restore them
+    -- before resolving the explicit port substitutions.
+    fn splice_input(*self, at: HirNodeId) -> !ElabErr ExprId {
+        let scope? = self.quote_scope.* else { return self.check(at, null); }
+        let start = self.scope_start.*;
+        let slots = self.unit.*.slots;
+        var runtime = Vec<LocalIdx>.new();
+        for i in scope.end..slots.len() {
+            runtime.push(slots.get(i).unwrap());
+        }
+        slots.truncate(scope.end);
+        self.scope_start.* = scope.start;
+        self.quote_scope.* = null;
+        let checked = self.check(at, null);
+        self.quote_scope.* = scope;
+        self.scope_start.* = start;
+        slots.truncate(scope.end);
+        slots.extend_from_slice(runtime.as_slice());
+        checked
+    }
+
+    fn capture_splice(*self, n: HirNode, code: ExprId, ports: Slice<CodePort>) -> !ElabErr ExprId {
+        let t = self.value_type(code);
+        let slot = self.declare(SymId.empty, t, false, true)!;
+        self.quote_step.* =
+            self.emit(n, RawOp.let_op, pack2(slot.raw_u32(), code.raw_u32()), ty(TermId.ty_void));
+        self.quote_captures.push(slot);
+        let local = self.unit.*.body.local_read(slot, .span = n.span)! {
+            _ => return error ElabErr.InvalidExpression,
+        }
+        var words = Vec<BodyOperand>.new();
+        words.push(.word(ports.len().as(u32)));
+        for i in 0usize..ports.len() {
+            words.push(.symbol(ports[i].name.*));
+            words.push(.local(ports[i].local.*));
+        }
+        let result = self.runtime_port(self.signature_term(t.core, 0usize)!)!;
+        self.packet(n, RawOp.splice_expr, .expr(local), words.as_slice(), result)
     }
 
     fn splice_code(*self, n: HirNode) -> !ElabErr ExprId {
@@ -355,7 +403,7 @@ impl:code Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         let site = self.site.*;
         self.staging.* = true;
 
-        let checked = self.check(at, null);
+        let checked = self.splice_input(at);
         self.staging.* = before;
         self.site.* = site;
 
@@ -388,6 +436,9 @@ impl:code Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             actuals.push(CodePort { name: self.port_name(t.core, i)!, local: slot, ty: actual });
         }
 
+        if self.quote_scope.*.is_some() {
+            return self.capture_splice(n, code, actuals.as_slice());
+        }
         let proof = self.generator(code)!;
         self.unit.*.body.rollback(mark);
         return error ElabErr.TypeMismatch while proof.ty != t.core;
@@ -545,4 +596,48 @@ test gradual_quotes_keep_the_result_of_the_selected_fragment {
                 code.ref,
             );
     std.panic.assert(invalid matches error ElabErr.TypeMismatch);
+}
+
+test nested_quotes_rebind_runtime_ports_and_keep_generated_locals_private {
+    var code = 0u16;
+    let body =
+        expr_tests
+            .program(
+                "comptime fn emit() -> <y:u32 |- u32> { "
+                "let first: <x:u32 |- u32> = '(x + 1u32); '(~[x = y]<first> + 1u32) } "
+                "fn run(arg:u32) -> u32 { ~[y = arg]<emit()> }",
+                code.ref,
+            )
+            .unwrap();
+    std.panic.assert_eq(body.locals_slice().len(), 1usize);
+    std.panic.assert(not expr_tests.contains(body.ref, RawOp.splice_expr));
+    std.panic.assert(not expr_tests.contains(body.ref, RawOp.quote_expr));
+    let invalid =
+        expr_tests
+            .program(
+                "comptime fn emit() -> <y:u32 |- bool> { "
+                "let first: <x:bool |- bool> = '(x); '(~[x = y]<first>) } fn run() {}",
+                code.ref,
+            );
+    std.panic.assert(invalid matches error ElabErr.TypeMismatch);
+}
+
+test loop_generated_quotes_capture_each_preceding_value {
+    var code = 0u16;
+    let body =
+        expr_tests
+            .program(
+                "comptime fn emit() -> <|- u32> { var acc: <|-u32> = '(40u32); var n = 0u32; "
+                "while n < 2u32 { let previous = acc; acc = '(~<previous> + 1u32); n = n + 1u32; } acc } "
+                "fn run() -> u32 { ~<emit()> }",
+                code.ref,
+            )
+            .unwrap();
+    var additions = 0usize;
+    for i in 0usize..body.expr_count() {
+        if body.ops_slice()[i].* == RawOp.int_add {
+            additions += 1usize;
+        }
+    }
+    std.panic.assert_eq(additions, 2usize);
 }
