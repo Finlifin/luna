@@ -2054,6 +2054,24 @@ impl SilverApp {
         }
     }
 
+    -- Only an opaque rectangular software canvas can be restored with
+    -- a clear. Reject bindings to other controls and translucent fills.
+    fn canvas_region(*self, tag: u32) -> !GuiErr Tuple<Rect, LinearColor> {
+        for i in 0usize..self.mounted.len() {
+            let entry = self.mounted[i];
+            continue while entry.props.tag.* != tag;
+            return error GuiErr.InvalidBinding(tag) while entry.kind.* != UiNodeKind.canvas;
+            let fill? = entry.props.fill.* else { return error GuiErr.InvalidBinding(tag); }
+            let color = fill match {
+                .solid(c) if c.a == 1.0f32 => c,
+                _ => return error GuiErr.InvalidBinding(tag),
+            }
+            let rect? = self.scene.computed_rect(entry.layout_id.*) else { return error GuiErr.NotMounted; }
+            return (rect, color);
+        }
+        return error GuiErr.MissingBinding(tag);
+    }
+
     pub fn rect_of_tag(*self, target_tag: u32) -> ?Rect {
         for i in 0usize..self.mounted.len() {
             let p = self.mounted[i].props.*;

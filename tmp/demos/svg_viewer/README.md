@@ -2,7 +2,9 @@
 
 A Silver GUI desktop demo for viewing local SVG files on Linux and Wayland.
 The toolbar and status bar use Silver widgets. The drawing area renders
-vector paths into the software canvas at the display scale.
+vector paths into the software canvas at the display scale. The shared
+[CanvasSurface and Viewport](../../../packages/silver_gui/MOUNTING.md) own
+input capture, zoom anchoring, invalidation and clipped background restoration.
 
 ## Run
 

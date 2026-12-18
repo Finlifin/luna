@@ -36,6 +36,11 @@ pub use virtual_grid.{GridCell, VirtualGrid}
 mod raster_port;
 mod controls;
 pub mod desktop;
+pub mod viewport;
+pub mod canvas_view;
+
+pub use canvas_view.{CanvasConfig, CanvasEvent, CanvasFrame, CanvasSurface, CanvasView}
+pub use viewport.Viewport;
 
 pub use desktop.{DesktopController, DesktopSession}
 pub use scheduler.{FrameScheduler, KeyedList, ListId, SlotId, VirtualWindow}
@@ -82,6 +87,7 @@ pub use dsl.{
     Visual,
     branch,
     button,
+    canvas,
     card,
     components,
     each,

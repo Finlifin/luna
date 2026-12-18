@@ -1,19 +1,22 @@
-use camera.Camera;
 use files.{Document, OpenErr, choose}
-use silver_desktop.{DesktopEvent, DesktopKey, KeyMod}
+use silver_desktop.{DesktopKey, KeyMod}
 use silver_gui.style.linear_rgb;
 use silver_gui.{
     AlignItems,
+    CanvasConfig,
+    CanvasEvent,
+    CanvasFrame,
+    CanvasView,
+    Component,
     Dimension,
-    GuiErr,
     Rect,
-    SilverApp,
     Size,
     Theme,
     UiNode,
     Vec2,
+    Viewport,
     button,
-    framebuffer,
+    canvas,
     hbox,
     label,
     theme_ctx,
@@ -34,37 +37,24 @@ const FIT: u32 = 4u32;
 const ACTUAL: u32 = 5u32;
 const GRID: u32 = 6u32;
 
-struct Surface {
-    app: SilverApp,
-    width: u32,
-    height: u32,
-    scale: f32,
+const STAGE: u32 = 7u32;
+
+fn config() -> CanvasConfig {
+    CanvasConfig { tag: STAGE, minimum: Size.new(500.0f32, 240.0f32), theme: Theme.silver_dark() }
 }
 
-impl Surface {
-    fn new(w: u32, h: u32, dpi: f32) -> !GuiErr Self {
-        let scale = dpi.min(w.as(f32) / 500.0f32).min(h.as(f32) / 240.0f32).max(0.25f32);
-        let cfg = window_config { title: "Silver SVG", width: w, height: h, scale_factor: scale }
-        var app = SilverApp.new_wgpu_fallback(cfg, Theme.silver_dark())!;
-        app.fit_surface(w, h)!;
-        Surface { app: app, width: w, height: h, scale: scale }
-    }
-
-    fn stage(*self) -> Rect {
-        Rect.new(0.0f32, BAR, self.width.*.as(f32) / self.scale.*, self.height.*.as(f32) / self.scale.* - BAR - FOOT)
-    }
+fn stage(size: Size) -> Rect {
+    Rect.new(0.0f32, BAR, size.width, (size.height - BAR - FOOT).max(1.0f32))
 }
 
 struct Viewer {
     doc: Document,
-    camera: Camera,
+    camera: Viewport,
     status: str = "",
     render_failed: bool = false,
     grid: bool = true,
     hover: ?u32 = null,
     pressed: ?u32 = null,
-    pointer: Vec2,
-    dragging: bool = false,
 }
 
 fn svg_message(e: SvgErr) -> str {
@@ -79,9 +69,9 @@ fn svg_message(e: SvgErr) -> str {
 fn px(v: f32) -> Dimension = Dimension.px(v.max(0.0f32));
 
 impl Viewer {
-    fn new(stage: Rect) -> Self {
+    fn new() -> Self {
         let size = Size.new(300.0f32, 150.0f32);
-        Viewer { doc: Document { path: String.new(), source: String.new(), size: size }, camera: Camera.new(size, stage), pointer: stage.center() }
+        Viewer { doc: Document { path: String.new(), source: String.new(), size: size }, camera: Viewport.new(size, Rect.zero()) }
     }
 
     fn open(*self, path: str) {
@@ -96,15 +86,13 @@ impl Viewer {
                 return;
             },
         }
-        self.camera.* = Camera.new(doc.size, self.camera.stage.*);
+        self.camera.* = Viewport.new(doc.size, self.camera.stage.*);
         self.doc.* = doc;
         self.status.* = "";
-        self.dragging.* = false;
     }
 
     fn pick(*self) {
         self.pressed.* = null;
-        self.dragging.* = false;
         let selection = choose(true)! {
             _ =>
                 choose(false)! {
@@ -150,8 +138,10 @@ impl Viewer {
             font_px: if tag == OUT or tag == IN { 21u16 } else { 14u16 },
         }#
     }
+}
 
-    fn ui(*self) -> #[theme_ctx] UiNode {
+impl Component for Viewer {
+    fn view(*self) -> #[theme_ctx] UiNode {
         let stage = self.camera.stage.*;
         let w = stage.width;
         let name = if self.doc.source.is_empty() { "Silver SVG" } else { self.doc.name() }
@@ -224,74 +214,9 @@ impl Viewer {
             width: px(w),
             height: px(stage.height + BAR + FOOT),
             bar,
-            framebuffer { width: px(w), height: px(stage.height), bg: linear_rgb(STAGE_BG) },
+            canvas { tag: STAGE, width: px(w), height: px(stage.height), bg: linear_rgb(STAGE_BG) },
             footer,
         }
-    }
-
-    fn chrome(*self, surface: *Surface) -> !GuiErr void {
-        let tree = self.ui()# {
-            theme_ctx() => Theme.silver_dark(),
-        }
-        let _ = surface.app.render_tree(tree, null)!;
-    }
-
-    fn draw(*self, surface: *Surface) -> !GuiErr void {
-        if self.render_failed.* {
-            self.status.* = "";
-            self.render_failed.* = false;
-        }
-        self.chrome(surface)!;
-        return while self.doc.source.is_empty();
-        let canvas? = surface.app.software_canvas() else { return; }
-        let s = surface.scale.*;
-        let r = self.camera.bounds();
-        let viewport = Rect.new(r.x * s, r.y * s, r.width * s, r.height * s);
-        let stage = self.camera.stage.*;
-        let clip = Rect.new(0.0f32, (stage.y * s).round(), surface.width.*.as(f32), (stage.bottom() * s).round() - (stage.y * s).round());
-        canvas.set_damage_rect(clip);
-
-        -- A pan can reuse the entire widget tree. Restore the stage before
-        -- compositing the new paper bounds and translucent SVG edge pixels.
-        canvas.clear(linear_rgb(STAGE_BG));
-        paint_paper(canvas, viewport, self.grid.*, s);
-        render_in(self.doc.source.as_str(), canvas, viewport)! {
-            e => {
-                self.status.* = svg_message(e);
-                self.render_failed.* = true;
-            },
-        }
-        canvas.clear_damage_rect();
-
-        -- Discard partial pixels and display the error in this same frame.
-        if self.render_failed.* {
-            self.chrome(surface)!;
-        }
-    }
-}
-
-fn paint_paper(canvas: *RasterCanvas, viewport: Rect, grid: bool, scale: f32) {
-    let r? = canvas.active_clip().intersect(viewport) else { return; }
-    let x0 = r.x.ceil().max(0.0f32).as(u32);
-    let y0 = r.y.ceil().max(0.0f32).as(u32);
-    let x1 = r.right().floor().as(u32);
-    let y1 = r.bottom().floor().as(u32);
-    return while x1 <= x0 or y1 <= y0;
-    let fb = canvas.framebuffer();
-    fb.clear_rect(x0, y0, x1 - x0, y1 - y0, linear_rgb(0xffffffu32));
-    return while not grid;
-    let tile = (14.0f32 * scale).round().as(u32).max(1u32);
-    let gray = linear_rgb(0xe5e8edu32);
-    var y = y0;
-    while y < y1 {
-        var x = x0;
-        while x < x1 {
-            if ((x - x0) / tile + (y - y0) / tile) % 2u32 == 0u32 {
-                fb.clear_rect(x, y, tile.min(x1 - x), tile.min(y1 - y), gray);
-            }
-            x += tile;
-        }
-        y += tile;
     }
 }
 
@@ -335,67 +260,50 @@ impl Viewer {
         }
         true
     }
+}
 
-    fn release(*self) {
-        self.pressed.* = null;
-        self.dragging.* = false;
-        self.hover.* = null;
+impl CanvasView for Viewer {
+    fn prepare(*self, size: Size) {
+        if self.render_failed.* {
+            self.status.* = "";
+            self.render_failed.* = false;
+        }
+        self.camera.resize(stage(size));
     }
 
-    fn input(*self, event: *DesktopEvent, app: *SilverApp) -> bool {
+    fn canvas_event(*self, event: CanvasEvent) -> bool {
         event match {
-            .key_down(key, mods) => self.keyboard(key.*, mods.*),
-            .focus_lost => {
-                self.release();
-                true
-            },
-            .mouse_wheel(steps) => {
-                let point = self.pointer.*;
-                return false while not self.camera.stage.*.contains(point) or steps.* == 0i32;
-                let k = if steps.* > 0i32 { 1.2f32 } else { 1.0f32 / 1.2f32 }
-                self.camera.zoom_at(point, self.camera.zoom.* * k);
-                true
-            },
-            .mouse_down(x, y, b) => {
-                return false while b.* != 1u8 and b.* != 2u8;
-                let point = app.surface_point(Vec2.new(x.*.as(f32), y.*.as(f32)));
-                self.pointer.* = point;
-                self.dragging.* = self.camera.stage.*.contains(point);
-                if b.* == 1u8 and not self.dragging.* {
-                    self.pressed.* = app.hit_test_tag(point);
-                }
-                true
-            },
-            .mouse_move(x, y) => {
-                if x.* < 0i32 or y.* < 0i32 {
-                    self.release();
-                    self.pointer.* = Vec2.new(-1.0f32, -1.0f32);
-                    return true;
-                }
-                let point = app.surface_point(Vec2.new(x.*.as(f32), y.*.as(f32)));
-                let delta = point.sub(self.pointer.*);
-                self.pointer.* = point;
-                if self.dragging.* {
-                    self.camera.translate(delta);
-                    return true;
-                }
-                let next = app.hit_test_tag(point);
-                let changed = self.hover.* != next;
-                self.hover.* = next;
+            .controls(hover, pressed) => {
+                let changed = self.hover.* != hover or self.pressed.* != pressed;
+                self.hover.* = hover;
+                self.pressed.* = pressed;
                 changed
             },
-            .mouse_up(x, y, b) => {
-                return false while b.* != 1u8 and b.* != 2u8;
-                let point = app.surface_point(Vec2.new(x.*.as(f32), y.*.as(f32)));
-                let pressed = self.pressed.*;
-                self.release();
-                let tag? = pressed else { return true; }
-                if app.hit_test_tag(point) == tag {
-                    return self.action(tag);
-                }
+            .activate(tag) => self.action(tag),
+            .key(key, mods) => self.keyboard(key, mods),
+            .wheel(point, steps) => {
+                self.camera.wheel(point, steps);
                 true
             },
-            _ => false,
+            .drag(delta) => {
+                self.camera.translate(delta);
+                true
+            },
         }
+    }
+
+    fn paint(*self, target: *RasterCanvas, frame: CanvasFrame) -> bool {
+        return true while self.doc.source.is_empty();
+        let viewport = frame.pixels(self.camera.bounds());
+        let gray: ?u32 = if self.grid.* { 0xe5e8edu32 } else { null }
+        frame.backdrop(target, viewport, 0xffffffu32, .alternate = gray);
+        render_in(self.doc.source.as_str(), target, viewport)! {
+            e => {
+                self.status.* = svg_message(e);
+                self.render_failed.* = true;
+                return false;
+            },
+        }
+        true
     }
 }

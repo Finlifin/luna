@@ -2200,3 +2200,81 @@ test snapped_runs_have_integer_device_origins {
         }
     }
 }
+
+use canvas_view.{CanvasConfig, CanvasEvent, CanvasFrame, CanvasSurface, CanvasView}
+use dsl.canvas;
+use silver_layout.{CornerRadii, Rect, Size}
+use silver_raster.{FillStyle, RasterCanvas}
+use style.linear_rgb;
+
+struct CanvasProbe {
+    x: f32,
+    complete: bool,
+    paints: u32,
+}
+
+impl Component for CanvasProbe {
+    fn view(*self) -> #[theme_ctx] UiNode {
+        vbox {
+            width: 80px,
+            height: 48px,
+            hbox { width: 80px, height: 8px, bg: linear_rgb(0x00ff00u32) },
+            canvas { tag: 12u32, width: 80px, height: 40px, bg: linear_rgb(0u32) },
+        }
+    }
+}
+
+impl CanvasView for CanvasProbe {
+    fn prepare(*self, size: Size) {}
+
+    fn canvas_event(*self, event: CanvasEvent) -> bool = false;
+
+    fn paint(*self, target: *RasterCanvas, frame: CanvasFrame) -> bool {
+        self.paints.* += 1u32;
+        let red = linear_rgb(0xff0000u32);
+        target
+            .fill_rounded_rect(
+                frame.pixels(Rect.new(self.x.*, 0.0f32, 24.0f32, 40.0f32)),
+                CornerRadii.uniform(0.0f32),
+                FillStyle.solid(red.with_alpha(0.5f32)),
+                0.0f32,
+                red,
+                false,
+            );
+        self.complete.*
+    }
+}
+
+test canvas_is_invalidated_independently_of_component_patches {
+    let cfg = CanvasConfig { tag: 12u32, minimum: Size.new(80.0f32, 48.0f32), theme: Theme.silver_light() }
+    var surface = CanvasSurface.new(cfg, 100u32, 60u32, 1.25f32)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    var probe = CanvasProbe { x: 0.0f32, complete: true, paints: 0u32 }
+    let first = surface.draw(probe.ref)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    let idle = surface.draw(probe.ref)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    check(first and not idle and probe.paints == 1u32);
+    let original = surface.app.pixel_srgb(22u32, 20u32);
+    check(original[0usize].* > 0u8 and original[0usize].* < 255u8);
+    probe.x = 12.0f32;
+    surface.request_repaint();
+    surface.request_repaint();
+    let _ = surface.draw(probe.ref)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    check(probe.paints == 2u32);
+    check(surface.app.pixel_srgb(5u32, 20u32)[0usize].* == 0u8);
+    check(surface.app.pixel_srgb(22u32, 20u32)[0usize].* == original[0usize].*);
+    check(surface.app.pixel_srgb(22u32, 4u32)[1usize].* == 255u8);
+    probe.complete = false;
+    surface.request_repaint();
+    let _ = surface.draw(probe.ref)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    check(surface.app.pixel_srgb(22u32, 20u32)[0usize].* == 0u8);
+    check(surface.app.pixel_srgb(22u32, 4u32)[1usize].* == 255u8);
+}

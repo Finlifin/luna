@@ -1,25 +1,25 @@
 mod tests;
-mod camera;
 mod files;
 mod viewer;
 
-use silver_desktop.{DesktopKey, DesktopWindow}
+use silver_desktop.DesktopWindow;
+use silver_gui.CanvasSurface;
 use std.prelude.*;
-use viewer.{Surface, Viewer}
+use viewer.{Viewer, config}
 
 const SAMPLE: str = "packages/silver_svg/examples/landscape/valley.svg";
 
 fn snapshot(path: str, dest: str) -> i32 {
-    var surface = Surface.new(1100u32, 740u32, 1.0f32)! {
+    var surface = CanvasSurface.new(config(), 1100u32, 740u32, 1.0f32)! {
         _ => return 1i32,
     }
-    var viewer = Viewer.new(surface.stage());
+    var viewer = Viewer.new();
     viewer.open(path);
     if viewer.doc.source.is_empty() {
         let _ = std.fmt.println("{}", viewer.status);
         return 2i32;
     }
-    viewer.draw(surface.ref)! {
+    let _ = surface.draw(viewer.ref)! {
         _ => return 3i32,
     }
     if viewer.render_failed {
@@ -40,51 +40,10 @@ fn desktop(path: str) -> i32 {
             return 1i32;
         },
     }
-    let (w, h) = win.physical_size();
-    var surface = Surface.new(w, h, win.dpi_scale())! {
-        _ => return 2i32,
-    }
-    var viewer = Viewer.new(surface.stage());
+    var viewer = Viewer.new();
     viewer.open(path);
-    var dirty = true;
-    var resize = false;
-    while true {
-        for _ in 0usize..128usize {
-            let event? = win.poll_event() else { break; }
-            event.ref match {
-                .quit => return 0i32,
-                .backend_failed => return 3i32,
-                .key_down(key, _) if key.* == DesktopKey.escape => return 0i32,
-                .resized(_, _) => {
-                    resize = true;
-                    dirty = true;
-                },
-                .exposed => {
-                    dirty = true;
-                },
-                _ => {
-                    if viewer.input(event.ref, surface.app.ref) {
-                        dirty = true;
-                    }
-                },
-            }
-        }
-        if dirty and win.frame_ready() {
-            if resize {
-                let (width, height) = win.physical_size();
-                surface = Surface.new(width, height, win.dpi_scale())! {
-                    _ => return 4i32,
-                }
-                viewer.camera.resize(surface.stage());
-                viewer.release();
-                resize = false;
-            }
-            viewer.draw(surface.ref)! {
-                _ => return 5i32,
-            }
-            dirty = not win.present_bytes(surface.app.rgba_bytes());
-        }
-        win.wait_event();
+    CanvasSurface.run(win.ref, config(), viewer.ref)! {
+        _ => return 2i32,
     }
     0i32
 }
