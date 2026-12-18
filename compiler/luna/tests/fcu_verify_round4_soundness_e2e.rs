@@ -880,3 +880,110 @@ fn main() -> i32 {
         51
     );
 }
+
+#[test]
+fn issue_0385_cold_vs_warm_mutex_field_and_soundness() {
+    let dir = fresh_temp_dir("issue-0385-cold-mutex-field");
+    let sysroot = repo_root().join("library");
+    // Use a dedicated fresh cache directory so Run 1 is genuinely cold (builds sysroot `.flimg`)
+    // and Run 2 is genuinely warm (mounts sysroot `.flimg` from disk).
+    let fresh_cache = dir.join("cache");
+    fs::create_dir_all(&fresh_cache).unwrap();
+
+    // 1. Disjoint sibling field (`self.gate.lock()` + `self.items.push(value)`) MUST pass
+    //    identically on both cold cache (Run 1) and warm cache (Run 2).
+    let disjoint_ok_src = r#"use std.prelude.*;
+use std.sync.Mutex;
+
+pub struct Queue {
+    gate: Mutex<u8>,
+    items: Vec<u32>,
+}
+
+impl Queue {
+    pub fn send(*self, value: u32)
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.items.buffer(), .heap) and system(),
+    {
+        let guard = self.gate.lock();
+        self.items.push(value);
+    }
+}
+"#;
+    let ok_path = dir.join("repro_ok.fl");
+    fs::write(&ok_path, disjoint_ok_src).unwrap();
+
+    let cold_ok = check_path_fcu(&ok_path, &sysroot, &fresh_cache, 1).expect("cold check");
+    assert_eq!(
+        cold_ok.error_count,
+        0,
+        "Issue 0385 cold cache must accept disjoint Mutex/Vec fields, got:\n{}",
+        cold_ok.diagnostics.join("\n")
+    );
+
+    let warm_ok = check_path_fcu(&ok_path, &sysroot, &fresh_cache, 1).expect("warm check");
+    assert_eq!(
+        warm_ok.error_count,
+        0,
+        "Issue 0385 warm cache must accept disjoint Mutex/Vec fields, got:\n{}",
+        warm_ok.diagnostics.join("\n")
+    );
+
+    // 2. Negative soundness check (warm & cold): holding a `MutexGuard` whose backing
+    //    `Mutex` lives in a `Vec` buffer and then calling `v.push(...)` MUST be rejected
+    //    with `E7302` at implicit `MutexGuard.drop` on BOTH warm and cold caches.
+    let bad_mutex_in_vec_src = r#"use std.prelude.*;
+use std.sync.Mutex;
+
+pub fn bad_mutex_in_vec(v: *Vec<Mutex<u8>>, extra: Mutex<u8>)
+where
+    outcomes modify(v) and read(.heap) and write(.heap) and kill(v.buffer(), .heap) and system(),
+{
+    let guard = v.as_ptr().lock();
+    v.push(extra);
+}
+"#;
+    let bad_vec_path = dir.join("bad_mutex_in_vec.fl");
+    fs::write(&bad_vec_path, bad_mutex_in_vec_src).unwrap();
+
+    // Warm cache check (reuses `fresh_cache` populated above, where `MutexGuard.drop` is demand-paged).
+    let warm_bad = check_path_fcu(&bad_vec_path, &sysroot, &fresh_cache, 1).expect("warm bad check");
+    let warm_bad_diag = warm_bad.diagnostics.join("\n");
+    assert!(
+        warm_bad.error_count > 0 && warm_bad_diag.contains("E7302"),
+        "Issue 0385 warm cache must NOT skip MutexGuard dropck E7302, got (errors={}):\n{warm_bad_diag}",
+        warm_bad.error_count
+    );
+
+    // 3. Negative soundness check: killing the SAME field (`self.items.push`) while holding a
+    //    slice into `self.items` MUST still emit `E7302`.
+    let bad_same_field_src = r#"use std.prelude.*;
+use std.sync.Mutex;
+
+pub struct Queue {
+    gate: Mutex<u8>,
+    items: Vec<u32>,
+}
+
+impl Queue {
+    pub fn bad_same_field(*self, value: u32) -> usize
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.items.buffer(), .heap),
+    {
+        let s = self.items.as_slice();
+        self.items.push(value);
+        s.len()
+    }
+}
+"#;
+    let bad_same_path = dir.join("bad_same_field.fl");
+    fs::write(&bad_same_path, bad_same_field_src).unwrap();
+
+    let same_bad = check_path_fcu(&bad_same_path, &sysroot, &fresh_cache, 1).expect("same field check");
+    let same_bad_diag = same_bad.diagnostics.join("\n");
+    assert!(
+        same_bad.error_count > 0 && same_bad_diag.contains("E7302"),
+        "Issue 0385 must still reject same-field kill with E7302, got (errors={}):\n{same_bad_diag}",
+        same_bad.error_count
+    );
+}

@@ -610,6 +610,7 @@ struct ResourceNode {
     interior_generation: u32,
     nested_generation: u32,
     interior_gen_bump_expr: ExprId,
+    interior_kills: Vec<(Projection, u32, bool, ExprId)>,
     /// Whole-value overwrite/rebind epoch (bumped on `AssignLocal`/`AssignPlace`/`WritePtr`
     /// overwriting a `Drop`-owning resource or whole-slot `kill`, NOT on interior buffer
     /// reallocations like `ArenaAllocator.allocate` during `String.push_str`; Issue 0089).
@@ -633,6 +634,64 @@ impl ResourceNode {
             self.nested_generation
         } else {
             self.interior_generation
+        }
+    }
+
+    // Track interior buffer kills per projected field so reallocating one sibling
+    // field (e.g. `self.items.push(...)`) does not invalidate views of a disjoint
+    // inline sibling field (e.g. `self.gate.lock()`), while keeping whole-node and
+    // loaded/aliasing kills conservative (issues/0385).
+    fn record_interior_kill(
+        &mut self,
+        field: &Projection,
+        epoch: u32,
+        affects_nested: bool,
+        site: ExprId,
+    ) {
+        self.interior_generation = self.interior_generation.max(epoch);
+        if affects_nested {
+            self.nested_generation = self.nested_generation.max(epoch);
+        }
+        self.interior_gen_bump_expr = site;
+        self.reallocated = true;
+        if let Some((_, previous, _, cause)) = self
+            .interior_kills
+            .iter_mut()
+            .find(|(f, _, n, _)| f == field && *n == affects_nested)
+        {
+            if epoch > *previous {
+                *previous = epoch;
+                *cause = site;
+            }
+        } else {
+            self.interior_kills
+                .push((field.clone(), epoch, affects_nested, site));
+        }
+    }
+
+    fn interior_invalidation(&self, dep: &ViewDep) -> Option<ExprId> {
+        let ig = dep.interior_generation?;
+        if ig == self.view_generation(dep) {
+            return None;
+        }
+        let can_use_field = !dep.loaded_ptr && !matches!(dep.field, Projection::DerefPath(_));
+        let matched = self
+            .interior_kills
+            .iter()
+            .filter(|(field, epoch, affects_nested, _)| {
+                *epoch > ig
+                    && (!dep.nested || *affects_nested)
+                    && (!can_use_field || !field.disjoint(&dep.field))
+            })
+            .max_by_key(|(_, epoch, _, _)| *epoch)
+            .map(|(_, _, _, site)| *site);
+        if matched.is_some() {
+            return matched;
+        }
+        if self.interior_kills.is_empty() {
+            Some(self.interior_gen_bump_expr)
+        } else {
+            None
         }
     }
 
@@ -795,9 +854,7 @@ fn snapshot_dep_validity(
                 return (false, false, false);
             };
             let gen_ok = node.alive == AliveState::Alive && d.generation == node.generation;
-            let int_ok = d
-                .interior_generation
-                .is_none_or(|ig| ig == node.view_generation(d))
+            let int_ok = node.interior_invalidation(d).is_none()
                 && d.rebind_generation
                     .is_none_or(|rg| rg == node.rebind_generation);
             let lay_ok = node.layout_invalidation(d).is_none();
@@ -889,6 +946,7 @@ impl TwoGraphState {
                 interior_generation: 0,
                 nested_generation: 0,
                 interior_gen_bump_expr: ExprId::NONE,
+                interior_kills: Vec::new(),
                 rebind_generation: 0,
                 rebind_bump_expr: ExprId::NONE,
                 reallocated: false,
@@ -1058,6 +1116,7 @@ impl TwoGraphState {
             interior_generation: 0,
             nested_generation: 0,
             interior_gen_bump_expr: ExprId::NONE,
+            interior_kills: Vec::new(),
             rebind_generation: 0,
             rebind_bump_expr: ExprId::NONE,
             reallocated: false,
@@ -1086,6 +1145,7 @@ impl TwoGraphState {
             interior_generation: 0,
             nested_generation: 0,
             interior_gen_bump_expr: ExprId::NONE,
+            interior_kills: Vec::new(),
             rebind_generation: 0,
             rebind_bump_expr: ExprId::NONE,
             reallocated: false,
@@ -1114,6 +1174,7 @@ impl TwoGraphState {
             interior_generation: 0,
             nested_generation: 0,
             interior_gen_bump_expr: ExprId::NONE,
+            interior_kills: Vec::new(),
             rebind_generation: 0,
             rebind_bump_expr: ExprId::NONE,
             reallocated: false,
@@ -1144,6 +1205,7 @@ impl TwoGraphState {
             interior_generation: 0,
             nested_generation: 0,
             interior_gen_bump_expr: ExprId::NONE,
+            interior_kills: Vec::new(),
             rebind_generation: 0,
             rebind_bump_expr: ExprId::NONE,
             reallocated: false,
@@ -1170,6 +1232,7 @@ impl TwoGraphState {
             interior_generation: 0,
             nested_generation: 0,
             interior_gen_bump_expr: ExprId::NONE,
+            interior_kills: Vec::new(),
             rebind_generation: 0,
             rebind_bump_expr: ExprId::NONE,
             reallocated: false,
@@ -1195,9 +1258,8 @@ impl TwoGraphState {
             if let Some(node) = self.nodes.get_mut(cur.0 as usize) {
                 node.generation = node.generation.wrapping_add(1);
                 node.gen_bump_expr = cause_expr;
-                node.interior_generation = node.interior_generation.wrapping_add(1);
-                node.nested_generation = node.nested_generation.wrapping_add(1);
-                node.interior_gen_bump_expr = cause_expr;
+                let next_int = node.interior_generation.wrapping_add(1);
+                node.record_interior_kill(&Projection::Whole, next_int, true, cause_expr);
                 node.rebind_generation = node.rebind_generation.wrapping_add(1);
                 node.rebind_bump_expr = cause_expr;
                 node.reallocated = true;
@@ -1228,20 +1290,31 @@ impl TwoGraphState {
     }
 
     fn bump_interior_generation(&mut self, id: ResourceNodeId, cause_expr: ExprId) {
-        let mut worklist = SmallVec::<[ResourceNodeId; 8]>::new();
-        worklist.push(id);
+        self.bump_interior_generation_at(id, &Projection::Whole, true, cause_expr);
+    }
+
+    fn bump_interior_generation_at(
+        &mut self,
+        id: ResourceNodeId,
+        field: &Projection,
+        affects_nested: bool,
+        cause_expr: ExprId,
+    ) {
+        let mut worklist = SmallVec::<[(ResourceNodeId, bool); 8]>::new();
+        worklist.push((id, true));
         let mut visited = FxHashSet::default();
-        while let Some(cur) = worklist.pop() {
+        while let Some((cur, is_root)) = worklist.pop() {
             if !visited.insert(cur) {
                 continue;
             }
             if let Some(node) = self.nodes.get_mut(cur.0 as usize) {
-                node.interior_generation = node.interior_generation.wrapping_add(1);
-                node.nested_generation = node.nested_generation.wrapping_add(1);
-                node.interior_gen_bump_expr = cause_expr;
-                node.reallocated = true;
-                for &child in &node.contains {
-                    worklist.push(child);
+                let next_int = node.interior_generation.wrapping_add(1);
+                let proj = if is_root { field } else { &Projection::Whole };
+                node.record_interior_kill(proj, next_int, affects_nested, cause_expr);
+                if affects_nested {
+                    for &child in &node.contains {
+                        worklist.push((child, false));
+                    }
                 }
             }
         }
@@ -1259,9 +1332,8 @@ impl TwoGraphState {
                 node.alive = AliveState::Dead { kill_expr, reason };
                 node.generation = node.generation.wrapping_add(1);
                 node.gen_bump_expr = kill_expr;
-                node.interior_generation = node.interior_generation.wrapping_add(1);
-                node.nested_generation = node.nested_generation.wrapping_add(1);
-                node.interior_gen_bump_expr = kill_expr;
+                let next_int = node.interior_generation.wrapping_add(1);
+                node.record_interior_kill(&Projection::Whole, next_int, true, kill_expr);
                 for &child in &node.contains {
                     worklist.push(child);
                 }
@@ -1339,6 +1411,9 @@ impl TwoGraphState {
                 self.nodes[i].rebind_generation = other.nodes[i].rebind_generation;
                 self.nodes[i].rebind_bump_expr = other.nodes[i].rebind_bump_expr;
                 self.nodes[i].reallocated |= other.nodes[i].reallocated;
+            }
+            for (field, epoch, affects_nested, site) in &other.nodes[i].interior_kills {
+                self.nodes[i].record_interior_kill(field, *epoch, *affects_nested, *site);
             }
             for (field, epoch, site) in &other.nodes[i].layout_writes {
                 self.nodes[i].record_layout_write(field, *epoch, *site);
@@ -2808,6 +2883,19 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                     _ => false,
                                 }
                             };
+                            let drop_mem = self
+                                .pt
+                                .fcu
+                                .decls
+                                .verify_summaries
+                                .get(drop_fn.0)
+                                .and_then(|sid| self.pt.fcu.summaries.get(*sid))
+                                .and_then(|s| MemoryEffect::from_u8(s.memory_effect));
+                            let carries_view = type_may_carry_view(
+                                self.pt.fcu,
+                                ty,
+                                &self.view_protocol_traits,
+                            );
                             for i in 0..b.node_count() {
                                 let eid = ExprId(i as u32);
                                 match b.expr_view(eid) {
@@ -2817,6 +2905,16 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                             found = true;
                                             break;
                                         }
+                                    }
+                                    ExprView::Call { .. }
+                                    | ExprView::CallSimple { .. }
+                                    | ExprView::DynCall { .. }
+                                    | ExprView::Intrinsic { .. }
+                                        if carries_view
+                                            && !matches!(drop_mem, Some(MemoryEffect::None)) =>
+                                    {
+                                        found = true;
+                                        break;
                                     }
                                     _ => {}
                                 }
@@ -3857,48 +3955,45 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             return;
         }
         if self.unsafe_depth == 0
-            && let Some(ig) = dep.interior_generation
+            && let Some(cause_expr) = node.interior_invalidation(dep)
         {
-            if ig != node.view_generation(dep) {
-                if !self.try_mark_reported(diag_code::USE_AFTER_KILL, use_expr, dep.node.0) {
-                    return;
-                }
-                let cause_expr = node.interior_gen_bump_expr;
-                let msg = format!(
-                    "use of invalidated memory view: backing storage of {target_desc} may have been reallocated or killed"
-                );
-                let mut notes = Vec::new();
-                if let Some(osp) = self.valid_expr_span(dep.origin_expr)
-                    && osp != use_span
-                {
-                    self.push_note_span(
-                        &mut notes,
-                        osp,
-                        format!("memory view into {target_desc} created here"),
-                    );
-                }
-                if let Some(csp) = self.valid_expr_span(cause_expr)
-                    && csp != use_span
-                {
-                    self.push_note_span(
-                        &mut notes,
-                        csp,
-                        format!(
-                            "backing storage of {target_desc} may be reallocated or cleared here"
-                        ),
-                    );
-                }
-                if let Some(name) = short_ident {
-                    self.push_help(
-                        &mut notes,
-                        format!(
-                            "help: re-acquire the view from `{name}` after modifying its backing buffer"
-                        ),
-                    );
-                }
-                self.emit_error_with_notes(use_expr, None, diag_code::USE_AFTER_KILL, msg, notes);
+            if !self.try_mark_reported(diag_code::USE_AFTER_KILL, use_expr, dep.node.0) {
                 return;
             }
+            let msg = format!(
+                "use of invalidated memory view: backing storage of {target_desc} may have been reallocated or killed"
+            );
+            let mut notes = Vec::new();
+            if let Some(osp) = self.valid_expr_span(dep.origin_expr)
+                && osp != use_span
+            {
+                self.push_note_span(
+                    &mut notes,
+                    osp,
+                    format!("memory view into {target_desc} created here"),
+                );
+            }
+            if let Some(csp) = self.valid_expr_span(cause_expr)
+                && csp != use_span
+            {
+                self.push_note_span(
+                    &mut notes,
+                    csp,
+                    format!(
+                        "backing storage of {target_desc} may be reallocated or cleared here"
+                    ),
+                );
+            }
+            if let Some(name) = short_ident {
+                self.push_help(
+                    &mut notes,
+                    format!(
+                        "help: re-acquire the view from `{name}` after modifying its backing buffer"
+                    ),
+                );
+            }
+            self.emit_error_with_notes(use_expr, None, diag_code::USE_AFTER_KILL, msg, notes);
+            return;
         }
         if self.unsafe_depth == 0
             && let Some(rg) = dep.rebind_generation
@@ -4983,9 +5078,8 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             if d.node != own_node {
                                 if let Some(n) = state.nodes.get(d.node.0 as usize) {
                                     let gen_stale = d.generation != n.generation;
-                                    let int_stale = has_slot_layout
-                                        && d.interior_generation
-                                            .is_some_and(|ig| ig != n.view_generation(d));
+                                    let int_stale =
+                                        has_slot_layout && n.interior_invalidation(d).is_some();
                                     if n.reallocated && (gen_stale || int_stale) {
                                         self.check_dep_valid(state, d, expr);
                                     }
@@ -8929,8 +9023,18 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             .get(callee_decl.0)
             .map(|sig| self.pt.fcu.pool.extra_slice(sig.result_guarantees))
             .unwrap_or(&[]);
-        let mut direct_kills = SmallVec::<[ResourceNodeId; 4]>::new();
-        let mut nodes_to_bump_interior_gen: SmallVec<[ResourceNodeId; 4]> = SmallVec::new();
+        let mut nodes_to_bump_interior_gen: SmallVec<[(ResourceNodeId, Projection, bool); 4]> =
+            SmallVec::new();
+        let push_interior_bump = |list: &mut SmallVec<[(ResourceNodeId, Projection, bool); 4]>,
+                                  nid: ResourceNodeId,
+                                  proj: Projection,
+                                  affects_nested: bool| {
+            if let Some(existing) = list.iter_mut().find(|(n, p, _)| *n == nid && *p == proj) {
+                existing.2 |= affects_nested;
+            } else {
+                list.push((nid, proj, affects_nested));
+            }
+        };
         let mut writes = CallWrites::default();
         // Issue 0163: `(view_local, backing_node, pre_bump_interior_gen)` records view-carrier
         // locals (like `var s = v.as_slice()`) that underwent an in-place interior kill
@@ -9334,19 +9438,27 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             if fp.kind == FootprintKind::Kill {
                                 let is_interior = fp.field_or_target == INTERIOR_SUBVIEW_FIELD;
                                 if is_interior {
-                                    if adep.interior_generation.is_none() && !adep.indirect_deref
+                                    let is_direct = adep.interior_generation.is_none()
+                                        && !adep.indirect_deref
                                         && SignatureGuarantee::decode(guarantees).any(|g| {
                                             matches!(g, SignatureGuarantee::KillAllocation(slot) if slot == fp.slot)
                                         })
                                         && !SignatureGuarantee::decode(guarantees).any(|g| {
                                             matches!(g, SignatureGuarantee::KillInterior(_) | SignatureGuarantee::Kill(_))
-                                        })
+                                        });
+                                    let kill_proj = if !adep.loaded_ptr
+                                        && !matches!(adep.field, Projection::DerefPath(_))
                                     {
-                                        direct_kills.push(adep.node);
-                                    }
-                                    if !nodes_to_bump_interior_gen.contains(&adep.node) {
-                                        nodes_to_bump_interior_gen.push(adep.node);
-                                    }
+                                        adep.field.clone()
+                                    } else {
+                                        Projection::Whole
+                                    };
+                                    push_interior_bump(
+                                        &mut nodes_to_bump_interior_gen,
+                                        adep.node,
+                                        kill_proj,
+                                        !is_direct,
+                                    );
                                     // Issue 0163: when `kill(self.*)` runs on a non-owning view
                                     // carrier local (`*Slice<T>`, `*str`, `**T`), `s.ref` carries
                                     // `s_node` while `s`'s backing container (`v_node` / `arr_node`)
@@ -9377,9 +9489,12 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                             if cdep.from_connect {
                                                 continue;
                                             }
-                                            if !nodes_to_bump_interior_gen.contains(&cdep.node) {
-                                                nodes_to_bump_interior_gen.push(cdep.node);
-                                            }
+                                            push_interior_bump(
+                                                &mut nodes_to_bump_interior_gen,
+                                                cdep.node,
+                                                Projection::Whole,
+                                                true,
+                                            );
                                             if let Some(cnode) =
                                                 state.nodes.get(cdep.node.0 as usize)
                                                 && cdep.interior_generation
@@ -9455,8 +9570,13 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                                 if !nodes_to_bump_gen.contains(&q_nid) {
                                                     nodes_to_bump_gen.push(q_nid);
                                                 }
-                                            } else if !nodes_to_bump_interior_gen.contains(&q_nid) {
-                                                nodes_to_bump_interior_gen.push(q_nid);
+                                            } else {
+                                                push_interior_bump(
+                                                    &mut nodes_to_bump_interior_gen,
+                                                    q_nid,
+                                                    Projection::Whole,
+                                                    true,
+                                                );
                                             }
                                         }
                                     }
@@ -9632,9 +9752,12 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         && let Some(pdeps) = arg_deps.get(pi)
                     {
                         for adep in pdeps {
-                            if !nodes_to_bump_interior_gen.contains(&adep.node) {
-                                nodes_to_bump_interior_gen.push(adep.node);
-                            }
+                            push_interior_bump(
+                                &mut nodes_to_bump_interior_gen,
+                                adep.node,
+                                Projection::Whole,
+                                true,
+                            );
                         }
                     }
                 }
@@ -9643,15 +9766,8 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         for nid in nodes_to_bump_gen {
             state.bump_generation(nid, call_expr);
         }
-        for nid in nodes_to_bump_interior_gen {
-            if direct_kills.contains(&nid) {
-                let node = &mut state.nodes[nid.0 as usize];
-                node.interior_generation = node.interior_generation.wrapping_add(1);
-                node.interior_gen_bump_expr = call_expr;
-                node.reallocated = true;
-            } else {
-                state.bump_interior_generation(nid, call_expr);
-            }
+        for (nid, proj, affects_nested) in nodes_to_bump_interior_gen {
+            state.bump_interior_generation_at(nid, &proj, affects_nested, call_expr);
         }
         // Issue 0163: re-anchor only the view-carrier local (`s`) whose elements were overwritten
         // in place (`s.fill(...)`), and ONLY when its carried dep was already valid prior to the
