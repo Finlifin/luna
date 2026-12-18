@@ -610,6 +610,27 @@ impl Remap<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 self.local(slot.raw_u32())!.as(u64)
             },
             .spec_op(.condition_check { role, condition }) => pack_sub(role.code(), self.moved(condition)!),
+            .spec_op(item) => {
+                return error ElabErr.InvalidCall while not self.caller.*.in_spec_context();
+                item match {
+                    .root { empty, kind } => pack_sub(empty.select(1u8, 0u8), kind),
+                    .unary { kind, operand } => pack_sub(kind, self.moved(operand)!),
+                    .cell { target, range } => pack2(self.moved(target)!, self.maybe(range)!),
+                    .binary { op: _, left, right } => pack2(self.moved(left)!, self.moved(right)!),
+                    .reach_static(value) => self.moved(value)!.as(u64),
+                    .reach_subset { value, bound } => pack2(self.moved(value)!, self.moved(bound)!),
+                    .atomic_effect { kind, view, target } => {
+                        let words = [BodyOperand.word(self.maybe(view)!), .word(self.maybe(target)!)];
+                        return self.packet(op, .word(kind.as(u32)), words.as_slice(), t);
+                    },
+                    .union_views(items) => {
+                        var words = Vec<BodyOperand>.new();
+                        self.append_children(items, words.ref)!;
+                        return self.packet(op, .word(items.len), words.as_slice(), t);
+                    },
+                    _ => return error ElabErr.Unsupported,
+                }
+            },
             .local_write(
                 change,
             ) =>

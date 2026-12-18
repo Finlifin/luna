@@ -171,6 +171,8 @@ impl:forms Reader {
 
             .mem_effect_join
             or .mem_separated => .binary { op: op, left: self.expr(x)?, right: self.expr(y)? },
+            .mem_reach_static if y == 0u32 => .reach_static(self.expr(x)?),
+            .mem_reach_subset => .reach_subset { value: self.expr(x)?, bound: self.expr(y)? },
             .assert_reachability =>
                 .reachable { value: self.expr(x)?, targets: self.series(1usize, self.count(0usize)?)? },
             _ => null,

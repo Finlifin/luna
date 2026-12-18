@@ -1,0 +1,219 @@
+{-
+    Authenticated compiler operations construct specification expressions.
+    Their callable schemas still describe the exact formal/result domains,
+    but a specification has no executable target and no runtime purity ABI.
+-}
+use exprs.{Expressions, ty}
+use luna_base.DeclId;
+use luna_body_ir.{BodyOperand, ExprId, RawOp, pack2, pack_sub}
+use luna_fcu.Fcu;
+use luna_hir.HirNode;
+use luna_pool.{RawTermTag, TermId, TypeRef}
+use operation_signatures.callable;
+use std.prelude.*;
+use unit_elab.ElabErr;
+
+enum Operation {
+    read,
+    write,
+    kill,
+    move,
+    connect,
+    system,
+    empty_effect,
+    empty_view,
+    union_view,
+    str_view,
+    separated,
+    reach_static,
+    reach_subset,
+    addr_ptr,
+}
+
+derive Clone, Copy, Eq for Operation;
+
+impl Operation {
+    fn lookup(symbol: str) -> ?Self {
+        symbol match {
+            "mem_read" => .read,
+            "mem_write" => .write,
+            "mem_kill" => .kill,
+            "mem_move" => .move,
+            "mem_connect" => .connect,
+            "mem_system" => .system,
+            "mem_empty_effect" => .empty_effect,
+            "mem_empty_view" => .empty_view,
+            "mem_union_view" => .union_view,
+            "mem_str_view" => .str_view,
+            "mem_separated" => .separated,
+            "mem_reach_static" => .reach_static,
+            "mem_reach_subset" => .reach_subset,
+            "mem_addr_ptr" => .addr_ptr,
+            _ => null,
+        }
+    }
+
+    fn signature(self, fc: *Fcu<>) -> TermId {
+        let view = TermId.ty_memory_view;
+        let effects = TermId.ty_memory_effect;
+        let empty = Slice<TermId>.empty();
+        self match {
+            .read or .write or .kill or .move => callable(fc, effects, [view].as_slice()),
+            .connect => callable(fc, effects, [view, view].as_slice()),
+            .system or .empty_effect => callable(fc, effects, empty),
+            .empty_view => callable(fc, view, empty),
+            .union_view => callable(fc, view, [view].as_slice()),
+            .str_view => callable(fc, view, [TermId.ty_str].as_slice()),
+            .separated => callable(fc, TermId.ty_bool, [view, view].as_slice()),
+            .reach_static or .reach_subset or .addr_ptr => {
+                let first = fc.pool.try_bound(0u32, 0u32, 0u32).unwrap();
+                let second = fc.pool.try_bound(0u32, 1u32, 0u32).unwrap();
+                if self == .addr_ptr {
+                    let pointer = fc.pool.alloc_term(RawTermTag.pointer, second.raw_u32());
+                    return callable(fc, pointer, [first].as_slice());
+                }
+
+                return callable(fc, TermId.ty_bool, [first].as_slice()) while self == .reach_static;
+                callable(fc, TermId.ty_bool, [first, second].as_slice())
+            },
+        }
+    }
+
+    fn effect_kind(self) -> ?u32 {
+        self match {
+            .read => 0u32,
+            .write => 1u32,
+            .kill => 2u32,
+            .move => 3u32,
+            .connect => 4u32,
+            .system => 5u32,
+            .empty_effect => 6u32,
+            _ => null,
+        }
+    }
+}
+
+fn lower(
+    state: *Expressions<fc, OwnerPhase>,
+    n: HirNode,
+    decl: DeclId,
+    op: Operation,
+    want: ?TypeRef,
+) -> !ElabErr ExprId where quote fc: *Fcu, OwnerPhase: Type {
+    if not state.in_spec_context() or not state.frames.is_empty() or state.quote_scope.*.is_some() {
+        return error state
+            .reject(
+                .InvalidCall,
+                luna_base.diag_codes.E2253,
+                "a memory specification operation requires a specification context",
+                .hint = "use this operation in a specification or a contract",
+            );
+    }
+
+    let sig = op.signature(fc);
+    return error ElabErr.InvalidDeclaration while state.signature(decl)! != sig;
+    let arity = fc.pool.extra_word(sig, 1usize).ok_or(ElabErr.InvalidDeclaration)!;
+    return error ElabErr.InvalidCall while n.children.len != arity + 1u32;
+    let result = ty(state.signature_term(sig, 0usize)!);
+
+    -- Anonymous compiler binders are local to this schema. In particular
+    -- their indices must not capture a generic wrapper's own parameters.
+    var args = Vec<ExprId>.new();
+    for i in 0usize..arity.as(usize) {
+        let formal = state.signature_term(sig, 2usize + i)!;
+        let domain: ?TypeRef = if fc.pool.tag_of(formal) == RawTermTag.bound { null } else { ty(formal) }
+        args.push(state.check(state.child(n, i + 1usize)!, domain)!);
+    }
+    let x = exprs.encoded(args.get(0usize));
+    let y = exprs.encoded(args.get(1usize));
+    if op.effect_kind() is kind? do {
+        let operands = [BodyOperand.word(x), .word(y)];
+        return state.packet(n, RawOp.mem_effect_atomic, .word(kind), operands.as_slice(), result);
+    }
+
+    op match {
+        .empty_view => state.emit(n, RawOp.mem_spec_nullary, pack_sub(1u8, 0u32), result),
+        .union_view => {
+            let items = [BodyOperand.expr(args.get(0usize).unwrap())];
+            state.packet(n, RawOp.mem_view_union, .word(1u32), items.as_slice(), result)
+        },
+        .str_view => state.emit(n, RawOp.mem_spec_unary, pack_sub(2u8, x), result),
+        .separated => state.emit(n, RawOp.mem_separated, pack2(x, y), result),
+        .reach_static => state.emit(n, RawOp.mem_reach_static, x.as(u64), result),
+        .reach_subset => state.emit(n, RawOp.mem_reach_subset, pack2(x, y), result),
+        .addr_ptr => {
+            let source = state.value_type(args.get(0usize).unwrap());
+            let carrier = state.value_operand(source).ok_or(ElabErr.InvalidType)!;
+            return error ElabErr.TypeMismatch while carrier.core != TermId.ty_usize
+                and state.pointee(carrier).is_none();
+            let output = want.ok_or(ElabErr.InvalidType)!;
+            return error ElabErr.TypeMismatch while state.pointee(output).is_none();
+            state.emit(n, RawOp.mem_spec_unary, pack_sub(1u8, x), output)
+        },
+        _ => error ElabErr.InvalidCall,
+    }
+}
+
+fn expect(source: str, op: RawOp) {
+    var code = 0u16;
+    let body = expr_tests.program(source, code.ref, .builtin_protocols = true).unwrap();
+    std.panic.assert(expr_tests.contains(body.ref, op));
+    std.panic.assert(not expr_tests.contains(body.ref, RawOp.call_simple));
+}
+
+test authenticated_spec_operations_lower_without_executable_calls {
+    expect(
+        "const observe = .mem_read'builtin; "
+        "spec fn access(...xs:MemoryView) -> MemoryEffect { observe(xs) }",
+        .mem_effect_atomic,
+    );
+    expect(
+        "const see = .mem_str_view'builtin; spec fn observe(x:str) -> MemoryView { see(x) }",
+        .mem_spec_unary,
+    );
+    expect(
+        "const compare = .mem_separated'builtin; "
+        "spec fn disjoint(a:MemoryView, b:MemoryView) -> bool { compare(a, b) }",
+        .mem_separated,
+    );
+    expect(
+        "const static_roots = .mem_reach_static'builtin; "
+        "spec fn check(x:T) -> bool where T { static_roots(x) }",
+        .mem_reach_static,
+    );
+    expect(
+        "const subset = .mem_reach_subset'builtin; "
+        "spec fn check(x:B,y:A) -> bool where A,B { subset(x,y) }",
+        .mem_reach_subset,
+    );
+    expect(
+        "const convert = .mem_addr_ptr'builtin; "
+        "spec fn address(x:usize) -> *T where T { convert(x) }",
+        .mem_spec_unary,
+    );
+    expect(
+        "const convert = .mem_addr_ptr'builtin; "
+        "spec fn cast(x:*A) -> &x *B where A,B { convert(x) }",
+        .mem_spec_unary,
+    );
+}
+
+test authenticated_spec_operations_reject_invalid_domains_and_runtime_use {
+    var code = 0u16;
+    let bad =
+        [
+            "const test_arg = .mem_addr_ptr'builtin; spec fn bad(x:bool) -> *u8 { test_arg(x) }",
+            "const test_arg = .mem_addr_ptr'builtin; spec fn bad(x:usize) -> u32 { test_arg(x) }",
+            "const test_arg = .mem_reach_subset'builtin; spec fn bad(x:u32) -> bool { test_arg(x) }",
+            "const test_arg = .mem_reach_static'builtin; fn bad(x:u32) -> bool { test_arg(x) }",
+            "const test_arg = .mem_system'builtin; fn bad() { let f = test_arg; }",
+            "const test_arg:fn(u32)->bool = .mem_read'builtin; spec fn bad(x:u32) -> bool { test_arg(x) }",
+        ];
+    for i in 0usize..bad.len() {
+        std.panic.assert(expr_tests.program(bad[i].*, code.ref, .builtin_protocols = true).is_err());
+    }
+    let ordinary = "fn mem_read(x:u32) -> u32 { x } spec fn run(x:u32) -> u32 { mem_read(x) }";
+    let body = expr_tests.program(ordinary, code.ref, .builtin_protocols = true).unwrap();
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.call_simple));
+    std.panic.assert(not expr_tests.contains(body.ref, RawOp.mem_effect_atomic));
+}

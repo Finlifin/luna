@@ -430,6 +430,32 @@ fn representation_access(index_type: TermId) -> !VerifyErr u8 {
     facts.ref.memory_kind()
 }
 
+test spec_operations_do_not_certify_unknown_operand_calls {
+    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let t = TypeRef.pure_core(TermId.ty_u32);
+    let ext = fc.decls.add(.exported = true);
+    let sig = fc.pool.intern(RawTermTag.function, 0u32, [TermId.ty_u32.raw_u32(), 0u32].as_slice());
+    std.panic.assert(fc.decls.set_signature(ext, luna_pool.TypeId.from_term(fc.pool.ref, sig).unwrap()));
+    for external in 0u32..2u32 {
+        var b = BodyIrBuilder<>.new(fc.decls.add());
+        let child = if external == 0u32 {
+            b.push_expr(RawOp.lit_u64, 1u64, t)
+        } else {
+            let target = b.push_expr(RawOp.function, ext.raw_u32().as(u64), TypeRef.pure_core(sig));
+            b.call(target, Slice<luna_body_ir.ExprId>.empty(), t).unwrap()
+        }
+        let root =
+            b.push_expr(RawOp.mem_reach_static, child.raw_u32().as(u64), TypeRef.pure_core(TermId.ty_bool));
+        let body = b.finish(root).unwrap();
+        let graph = build_cfg(body.ref).unwrap();
+        let flow = scalar_flow.verify_scalar_flow(fc.pool.ref, body.ref, graph.ref).unwrap();
+        let facts = verify_memory_effects(fc.ref, body.ref, graph.ref, Slice<CleanupSite>.empty()).unwrap();
+        let proof =
+            purity_stack.verify_purity_and_stack(fc.ref, body.ref, graph.ref, flow.ref, facts.ref).unwrap();
+        std.panic.assert_eq(proof.flags.is_pure, external == 0u32);
+    }
+}
+
 test checked_scalar_calls_preserve_purity_without_certifying_foreign_stack_use {
     var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
     let t = TypeRef.pure_core(TermId.ty_u32);

@@ -189,6 +189,7 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
 
         let sig = self.signature(d)!;
         if sigs.function_core(fc, sig).is_some() {
+            self.check_callable_value(d)!;
             return self.emit(n, RawOp.function, d.raw_u32().as(u64), ty(sig));
         }
         self.constant_value(n, d, sig)!.ok_or(ElabErr.InvalidDeclaration)

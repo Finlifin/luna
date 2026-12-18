@@ -489,7 +489,31 @@ impl Builder {
             .capture(.store { capture: _, value }) => self.append(value)!,
             .splice(s) => self.append(s.code)!,
             .spec_op(.condition_check { role: _, condition }) => self.append(condition)!,
-            .spec_op(.reachable { value, targets: _ }) => self.append(value)!,
+            -- A spec primitive constructs a value. Its operands still
+            -- execute in this region and must pass purity verification.
+            .spec_op(.unary { kind: _, operand: x })
+            or .spec_op(.reach_static(x))
+            or .spec_op(.reachable { value: x, targets: _ }) => self.append(x)!,
+            .spec_op(.reach_subset { value: x, bound: y })
+            or .spec_op(.binary { op: _, left: x, right: y }) => {
+                self.append(x)!;
+                self.append(y)!;
+            },
+            .spec_op(.cell { target, range }) => {
+                self.append(target)!;
+                if range is r? do {
+                    self.append(r)!;
+                }
+            },
+            .spec_op(.atomic_effect { kind: _, view, target }) => {
+                if view is x? do {
+                    self.append(x)!;
+                }
+                if target is y? do {
+                    self.append(y)!;
+                }
+            },
+            .spec_op(.union_views(items)) => self.series(body, items, 1usize)!,
             _ => {},
         }
 
@@ -851,4 +875,17 @@ test cfg_enters_then_subject_after_left_guard_before_matching_the_right {
     std.panic.assert_eq(graph.outgoing(guard)[0usize].to.*, subject);
     std.panic.assert_eq(graph.outgoing(subject)[0usize].to.*, yes);
     std.panic.assert_eq(graph.outgoing(subject)[1usize].to.*, no);
+}
+
+test cfg_preserves_nested_calls_in_spec_operands {
+    var b = BodyIrBuilder<>.new(DeclId.new(1u32).unwrap());
+    let ty = TypeRef.pure_core(TermId.ty_i32);
+    let callee = b.push_expr(RawOp.function, 2u64, ty);
+    let call = b.call(callee, Slice<ExprId>.empty(), ty).unwrap();
+    let guard =
+        b.push_expr(RawOp.mem_reach_static, call.raw_u32().as(u64), TypeRef.pure_core(TermId.ty_bool));
+    let body = b.finish(guard).unwrap();
+    let graph = build_cfg(body.ref).unwrap();
+    std.panic.assert(graph.reachable(call));
+    std.panic.assert_eq(graph.parent(call), guard);
 }

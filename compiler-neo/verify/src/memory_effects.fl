@@ -379,7 +379,10 @@ impl Analysis {
                 }
             },
 
-            .effect_op(.computation { body: x, ... })
+            -- A specification pointer conversion preserves its argument's
+            -- roots even when the requested pointee type changes.
+            .spec_op(.unary { kind: 1u8, operand: x })
+            or .effect_op(.computation { body: x, ... })
             or .effect_op(.run { computation: x, ... })
             or .effect_op(.using_pool { computation: x, ... })
             or .effect_op(.resume_with(x))

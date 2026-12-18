@@ -586,6 +586,14 @@ impl:intrinsic_calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
         self.emit(n, RawOp.build_nominal, luna_body_ir.pack_sub(0u8, packet.raw_u32()), ty(TermId.ty_type))
     }
 
+    -- An inferred callable schema is not a runtime ABI. Only the direct,
+    -- checked application below may consume a specification primitive.
+    fn check_callable_value(*self, d: DeclId) -> !ElabErr void {
+        let key? = self.bound_symbol(d)! else { return; }
+        let name = fc.strings.get(key).ok_or(ElabErr.InvalidDeclaration)!;
+        return error ElabErr.InvalidCall while spec_bindings.Operation.lookup(name).is_some();
+    }
+
     fn plain_call(*self, n: HirNode, want: ?TypeRef) -> !ElabErr ExprId {
         let head = self.child(n, 0usize)!;
         if self.kind(head) == .take_view {
@@ -615,6 +623,9 @@ impl:intrinsic_calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
             return self.call(n, want, null);
         }
         let name = fc.strings.get(key).ok_or(ElabErr.InvalidDeclaration)!;
+        if spec_bindings.Operation.lookup(name) is operation? do {
+            return spec_bindings.lower(self, n, d, operation, want);
+        }
         return self.build_structure(n, d) while name == "build_struct";
         name match {
             "type_name" or "type_id" => return self.type_identity_call(n, d, name == "type_name"),

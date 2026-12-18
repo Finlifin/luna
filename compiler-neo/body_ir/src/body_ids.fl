@@ -471,6 +471,8 @@ pub enum RawOp {
     effect_using = 168,
     field_offset_of = 169,
     trait_test = 170,
+    mem_reach_static = 171,
+    mem_reach_subset = 172,
 }
 
 ^attrs.layout.base_type(u8)
@@ -764,6 +766,8 @@ impl RawOp {
             .effect_using => "effect_using",
             .field_offset_of => "field_offset_of",
             .trait_test => "trait_test",
+            .mem_reach_static => "mem_reach_static",
+            .mem_reach_subset => "mem_reach_subset",
         }
     }
 }

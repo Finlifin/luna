@@ -329,6 +329,10 @@ pub enum SpecExpr {
     union_views(ExtraSlice),
     atomic_effect { kind: u8, view: ?ExprId, target: ?ExprId },
     binary { op: RawOp, left: ExprId, right: ExprId },
+
+    -- Boolean observations, distinct from an assertion about its value.
+    reach_static(ExprId),
+    reach_subset { value: ExprId, bound: ExprId },
     reachable { value: ExprId, targets: ExtraSlice },
 }
 

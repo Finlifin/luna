@@ -281,6 +281,7 @@ impl Print<A, alloc> where A :- Allocator, quote alloc: lift *A {
             or .not_op
             or .address_of
             or .read_ptr
+            or .mem_reach_static
             or .splice_expr => format_into(self.line, " (child {})", lo)!,
             .error_convert
             or .unary_conv
@@ -373,6 +374,7 @@ impl Print<A, alloc> where A :- Allocator, quote alloc: lift *A {
             or .field_offset_of
             or .construct_enum
             or .mem_effect_join
+            or .mem_reach_subset
             or .mem_separated
             or .index => format_into(self.line, " (children {} {})", lo, hi)!,
             _ => {},

@@ -1008,17 +1008,41 @@ test trait_test_relocates_interface_subject_and_arguments {
     std.panic.assert_eq(words[41usize].*, 10_000u32 + TermId.ty_bool.raw_u32());
 }
 
+test reachability_predicates_keep_local_expression_indices {
+    var b = BodyIrBuilder<>.new(owner());
+    let boolean = TypeRef.pure_core(TermId.ty_bool);
+    let x = b.push_expr(RawOp.lit_i64, 3u64, num());
+    let y = b.push_expr(RawOp.lit_i64, 5u64, num());
+    let a = b.push_expr(RawOp.mem_reach_static, y.raw_u32().as(u64), boolean);
+    let pair = b.binary(RawOp.mem_reach_subset, x, y, boolean).unwrap();
+    let body = b.finish(pair).unwrap();
+    let first = BodyExprView<.body = body.ref> { id: a }
+    let second = BodyExprView<.body = body.ref> { id: pair }
+    let .spec_op(.reach_static(observed)) = first else { std.panic.panic("missing operand"); }
+    let .spec_op(.reach_subset { value, bound }) = second else { std.panic.panic("missing pair"); }
+    std.panic.assert(observed == y and value == x and bound == y);
+    var sink = Words { words: Vec<u32>.new() }
+    body.write_words(sink.ref).unwrap();
+
+    var malformed = BodyIrBuilder<>.new(owner());
+    let bad = malformed.push_expr(RawOp.mem_reach_subset, 0u64, boolean);
+    let cycle = malformed.finish(bad).unwrap();
+    std.panic.assert(cycle.write_words(sink.ref) matches error BodyErr.InvalidWireData);
+}
+
 test checked_rawop_wire_codes {
     std.panic.assert_eq(Type.size_of(RawOp), 1usize);
     std.panic.assert_eq(RawOp.field_offset_of.code(), 169u8);
     std.panic.assert_eq(RawOp.trait_test.code(), 170u8);
+    std.panic.assert_eq(RawOp.mem_reach_static.code(), 171u8);
+    std.panic.assert_eq(RawOp.mem_reach_subset.code(), 172u8);
     for i in 0usize..256usize {
         let code = i.as(u8);
         if RawOp.try_from(code) is op? do {
-            std.panic.assert(i < 171usize);
+            std.panic.assert(i < 173usize);
             std.panic.assert_eq(op.code(), code);
         } else {
-            std.panic.assert(i >= 171usize);
+            std.panic.assert(i >= 173usize);
         }
     }
 }
