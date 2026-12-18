@@ -343,6 +343,7 @@ fn query(
         },
 
         6u32..=9u32 => {
+            return failed() while selector >= 8u32 and fc.pool.tag_of(t) != RawTermTag.record;
             let fields? = members(fc, t, selector == 7u32 or selector == 9u32, input) else {
                 return failed();
             }

@@ -389,6 +389,29 @@ impl:intrinsic_calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
         sig
     }
 
+    -- The operation is selected by the resolved compiler binding. Its
+    -- result uses the declared collection constructor and element domain.
+    fn field_list_call(*self, n: HirNode, d: DeclId, selector: u8) -> !ElabErr ExprId {
+        let sig = self.staged_signature(n, d, 1usize)!;
+        let result = ty(self.signature_term(sig, 0usize)!);
+        return error ElabErr.InvalidDeclaration while self.signature_term(sig, 2usize)! != TermId.ty_type;
+        let mark = self.unit.*.body.checkpoint();
+        let runtime = self.phase() == .runtime_phase;
+        let arg = self.child(n, 1usize)!;
+        let before = self.staging.*;
+        self.staging.* = true;
+        let domain = self.list_element(result);
+        let source = self.check(arg, ty(TermId.ty_type));
+        self.staging.* = before;
+        let subject = source!;
+        let names = selector == 7u8 or selector == 9u8;
+        let element = names.select(TermId.ty_symbol, TermId.ty_type);
+        return error ElabErr.InvalidDeclaration while domain != ty(element);
+        let call =
+            self.emit(n, RawOp.reflect_unary, luna_body_ir.pack_sub(selector, subject.raw_u32()), result);
+        if runtime { self.fold_call(n, call, mark) } else { call }
+    }
+
     fn text_call(*self, n: HirNode, d: DeclId, op: IntrinsicOperation) -> !ElabErr ExprId {
         let sig = self.staged_signature(n, d, op.arity())!;
         let source = op match {
@@ -558,6 +581,13 @@ impl:intrinsic_calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
         }
         let name = fc.strings.get(key).ok_or(ElabErr.InvalidDeclaration)!;
         return self.build_structure(n, d) while name == "build_struct";
+        name match {
+            "struct_field_types" => return self.field_list_call(n, d, 6u8),
+            "struct_field_names" => return self.field_list_call(n, d, 7u8),
+            "record_field_types" => return self.field_list_call(n, d, 8u8),
+            "record_field_names" => return self.field_list_call(n, d, 9u8),
+            _ => {},
+        }
 
         if IntrinsicOperation.from_names("text", name) is op? do {
             -- Symbol byte operations also have runtime bindings.

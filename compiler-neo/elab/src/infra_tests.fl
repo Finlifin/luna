@@ -1554,3 +1554,51 @@ test normal_form_pattern_exposes_arguments_without_expanding_the_head {
     std.panic.assert_eq(registered_signature(fc.ref, input, "Hit"), TermId.ty_bool);
     std.panic.assert_eq(registered_signature(fc.ref, input, "Miss"), TermId.ty_u8);
 }
+
+test field_list_bindings_preserve_order_and_generic_field_types {
+    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let file =
+        frontend(
+            "pub const Seq: pure comptime fn<T: Type> -> Type = .List'builtin; "
+            "const names: comptime fn(Type) -> Seq<Symbol> = .struct_field_names'builtin; "
+            "const types: comptime fn(Type) -> Seq<Type> = .struct_field_types'builtin; "
+            "struct Data where T { ready:bool, value:T, } "
+            "pure comptime fn Field(S:Type,k:Symbol) -> Type { .struct_field_type'builtin(S,k) } "
+            "comptime fn Pick() -> Type { let ns = names(Data<u32>); let ts = types(Data<u32>); "
+            "if ts[0] == bool { Field(Data<u32>,ns[1]) } else { u8 } } "
+            "const result: Type = Pick();",
+            fc.ref.strings,
+        );
+    var input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
+    input.builtin_root = file.module;
+    literals.prepare_literals(fc.ref, input);
+    var pt = PerThread<fc.ref>.new(0u8);
+    register(input, pt.ref);
+    let functions = ["Field", "Pick"];
+    for i in 0usize..functions.len() {
+        let id = find(fc.ref, input, functions[i].*);
+        let body = freeze.elaborate_and_publish_body(pt.ref, input, id)# {
+            emit_diag(d) => std.panic.panic("field list function {} {}", i, d.message.as_str()),
+        }
+        body.unwrap();
+    }
+    let id = find(fc.ref, input, "result");
+    let value = infra_eval.elaborate_const_val(pt.ref, input, id)# {
+        emit_diag(d) => std.panic.panic("field list evaluation {}", d.message.as_str()),
+    }
+    std.panic.assert_eq(value.unwrap(), TermId.ty_u32);
+}
+
+test reflection_bindings_validate_collection_domains {
+    var code = 0u16;
+    let invalid =
+        expr_tests
+            .program(
+                "pub const Seq: pure comptime fn<T: Type> -> Type = .List'builtin; "
+                "const broken: comptime fn(Type) -> Seq<Type> = .struct_field_names'builtin; "
+                "comptime fn inspect(S:Type) -> Seq<Type> { broken(S) }",
+                code.ref,
+                .builtin_protocols = true,
+            );
+    std.panic.assert(invalid matches error ElabErr.InvalidDeclaration);
+}
