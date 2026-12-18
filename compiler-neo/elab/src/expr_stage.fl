@@ -16,6 +16,7 @@ use luna_body_ir.{
     PatId,
     RawOp,
     RawPatOp,
+    WitnessIdx,
     pack2,
     pack_sub,
 }
@@ -300,10 +301,10 @@ impl:staged Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
 
         let frozen? = fc.decls.body(proof.owner) else { return error ElabErr.InvalidDeclaration; }
         let src = frozen.view();
-        var remap = Remap {
+        var remap = Remap<fc, OwnerPhase> {
             source: src,
             witness: proof.ref,
-            unit: fc,
+            caller: self,
             dest: dest,
             plan: plan.ref,
             span: n.span,
@@ -316,6 +317,25 @@ impl:staged Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         remap.copy_pattern(proof.root, 0u32)
     }
 
+    -- Type values captured during construction are immutable semantic
+    -- identities. Runtime locals and open outer binders cannot supply them.
+    fn captured_type(*self, proof: *CodeWitness, t: TypeRef) -> !ElabErr TypeRef {
+        return t while not (fc.pool.tag_of(t.core) matches .bound or .bound_large);
+        let (level, index, sort) = fc.pool.bound_parts(t.core);
+        return t while level != 0u32 or sort != 0u32;
+        let owner = proof.owner.*;
+        let file = self.input.*.for_decl(owner).ok_or(ElabErr.InvalidDeclaration)!;
+        let base = infra_rows.frame_base(file, owner)!;
+        return t while index < base;
+        let slot = LocalIdx.new(index - base).ok_or(ElabErr.InvalidExpression)!;
+        let captured = proof.snapshot(slot, ty(TermId.ty_type))! {
+            _ => return error ElabErr.InvalidType,
+        }
+        let value? = captured else { return t; }
+        return error ElabErr.InvalidType while t.has_runtime_env() or fc.pool.sort(value) != .ty;
+        ty(value)
+    }
+
     -- Evaluate the initializer once. Copy only the selected runtime
     -- fragment before dropping all temporary generator rows and slots.
     fn bind_fragment(
@@ -326,7 +346,7 @@ impl:staged Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         value: ExprId,
         mark: luna_body_ir.BodyMark,
     ) -> !ElabErr ExprId {
-        let proof = self.generator(value)!;
+        var proof = self.generator(value)!;
         return error ElabErr.TypeMismatch while proof.ty != t.core or t.has_runtime_env();
         let u = self.unit.*;
         var buffer = BodyIrBuilder<>.new(u.owner.*);
@@ -349,10 +369,11 @@ impl:staged Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             ports.push(port);
         }
         let root =
-            expand_fragment(fc, buffer.ref, n.span, proof.ref, ports.as_slice(), .active = u.body.body)!;
+            expand_fragment(self, buffer.ref, n.span, proof.ref, ports.as_slice(), .active = u.body.body)!;
         let body = buffer.finish(root)! {
             _ => return error ElabErr.InvalidExpression,
         }
+        proof.result = self.captured_type(proof.ref, ty(proof.result))!.core;
         let saved = proof.relocated(body.ref, ports)! {
             _ => return error ElabErr.InvalidExpression,
         }
@@ -363,7 +384,7 @@ impl:staged Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     }
 
     fn expand(*self, n: HirNode, w: *CodeWitness, ports: Slice<CodePort>) -> !ElabErr ExprId {
-        expand_fragment(fc, self.unit.*.body, n.span, w, ports)
+        expand_fragment(self, self.unit.*.body, n.span, w, ports)
     }
 }
 
@@ -374,39 +395,39 @@ struct LocalFragment {
 }
 
 fn expand_fragment(
-    fc: *Fcu<>,
+    caller: *Expressions<fc, OwnerPhase>,
     dest: *BodyIrBuilder<>,
     span: ItemRelSpan,
     w: *CodeWitness,
     ports: Slice<CodePort>,
     .active: ?*BodyIr<> = null,
-) -> !ElabErr ExprId {
+) -> !ElabErr ExprId where quote fc: *Fcu, OwnerPhase: Type {
     return error ElabErr.InvalidType while w.is_pattern.*;
     if active is body? do {
         if w.owner.* == body.owner.* {
-            return copy_fragment(fc, dest, span, w, ports, body);
+            return copy_fragment(caller, dest, span, w, ports, body);
         }
     }
     let frozen? = fc.decls.body(w.owner.*) else { return error ElabErr.InvalidDeclaration; }
-    copy_fragment(fc, dest, span, w, ports, frozen.view())
+    copy_fragment(caller, dest, span, w, ports, frozen.view())
 }
 
 fn copy_fragment(
-    fc: *Fcu<>,
+    caller: *Expressions<fc, OwnerPhase>,
     dest: *BodyIrBuilder<>,
     span: ItemRelSpan,
     w: *CodeWitness,
     ports: Slice<CodePort>,
     src: *BodyIr<>,
-) -> !ElabErr ExprId {
+) -> !ElabErr ExprId where quote fc: *Fcu, OwnerPhase: Type {
     let base = dest.body.locals_slice().len().as(u32);
     let plan = w.bind(dest.body, ports, base)! {
         _ => return error ElabErr.TypeMismatch,
     }
-    var remap = Remap {
+    var remap = Remap<fc, OwnerPhase> {
         source: src,
         witness: w,
-        unit: fc,
+        caller: caller,
         dest: dest,
         plan: plan.ref,
         span: span,
@@ -416,12 +437,13 @@ fn copy_fragment(
         remap.cache.push(null);
     }
     let root = remap.copy_node(w.root.*)!;
-    return error ElabErr.TypeMismatch while dest.body.ty_of(root) != ty(w.result.*);
+    return error ElabErr.TypeMismatch while dest.body.ty_of(root)
+        != caller.captured_type(w, ty(w.result.*))!;
     root
 }
 
-struct Remap {
-    unit: *Fcu<>,
+struct Remap where quote fc: *Fcu, OwnerPhase: Type {
+    caller: *Expressions<fc, OwnerPhase>,
     source: *BodyIr<>,
     witness: *CodeWitness,
     dest: *BodyIrBuilder<>,
@@ -432,7 +454,7 @@ struct Remap {
     depth: usize = 0usize,
 }
 
-impl Remap {
+impl Remap<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     -- Only declarations in the reachable fragment become runtime
     -- locals. Generator parameters and its other comptime state stay out
     -- of the receiving body's layout and resource obligations.
@@ -447,11 +469,12 @@ impl Remap {
                 return previous.raw_u32();
             }
         }
-        let meta = self.source.*.locals_slice().get(idx.index()).ok_or(ElabErr.InvalidExpression)!;
+        var meta = self.source.*.locals_slice().get(idx.index()).ok_or(ElabErr.InvalidExpression)!;
         let frozen = self.witness.*.snapshot(idx, meta.ty)! {
             _ => return error ElabErr.TypeMismatch,
         }
         return error ElabErr.InvalidExpression while frozen.is_some() or meta.is_param or meta.is_env_param;
+        meta.ty = self.caller.*.captured_type(self.witness.*, meta.ty)!;
         let dest = self.dest.*.push_local(meta)! {
             _ => return error ElabErr.InvalidDeclaration,
         }
@@ -478,7 +501,7 @@ impl Remap {
         self.depth.* += 1usize;
         let src = self.source.*;
         let op = src.op_of(id).ok_or(ElabErr.InvalidExpression)!;
-        let t = src.ty_of(id).unwrap();
+        let t = self.caller.*.captured_type(self.witness.*, src.ty_of(id).unwrap())!;
         let result = self.emit(id, op, t);
         self.depth.* -= 1usize;
         let out = result!;
@@ -515,8 +538,9 @@ impl Remap {
         }
         let child? = witness.nested.get_ref(0usize) else { return error ElabErr.InvalidExpression; }
         return error ElabErr.TypeMismatch while src.ty_of(code) != ty(child.ty.*)
-            or (result.core != TermId.ty_any and result != ty(child.result.*));
-        expand_fragment(self.unit.*, self.dest.*, self.span.*, child, actuals.as_slice(), .active = src)
+            or (result.core != TermId.ty_any
+                and result != self.caller.*.captured_type(child, ty(child.result.*))!);
+        expand_fragment(self.caller.*, self.dest.*, self.span.*, child, actuals.as_slice(), .active = src)
     }
 
     fn emit(*self, id: ExprId, op: RawOp, t: TypeRef) -> !ElabErr ExprId {
@@ -537,9 +561,11 @@ impl Remap {
                     .text(s) or .symbol(s) => s.raw_u32().as(u64),
                     .term(term) => term.raw_u32().as(u64),
                     .function(d) => d.raw_u32().as(u64),
-                    .type_value(v)
-                    or .comptime_value(v)
-                    or .staged_value(v) => pack2(v.core.raw_u32(), v.env.raw_u32()),
+                    .type_value(v) => {
+                        let value = self.caller.*.captured_type(self.witness.*, v)!;
+                        pack2(value.core.raw_u32(), value.env.raw_u32())
+                    },
+                    .comptime_value(v) or .staged_value(v) => pack2(v.core.raw_u32(), v.env.raw_u32()),
                     .present(child) => self.moved(child)!.as(u64),
                     .absent => 0u64,
                     .pending { flags: _, spelling: _ } => return error ElabErr.InvalidExpression,
@@ -688,13 +714,82 @@ impl Remap {
         self.dest.*.push_expr(op, mapped, t, .span = self.span.*)
     }
 
+    -- Select once the generator has supplied the receiver. Use the same
+    -- overlay and phase as ordinary runtime calls. The receiving builder
+    -- owns both the selected witness and its substitution ranges.
+    fn select_captured(
+        *self,
+        call: luna_body_ir.WitnessCall,
+        proof: luna_body_ir.BodyWitnessRecord,
+        member: DeclId,
+    ) -> !ElabErr WitnessIdx {
+        let source = self.source.*;
+        let caller = self.caller.*;
+        let subject = self.caller.*.captured_type(self.witness.*, proof.subject)!;
+        return error ElabErr.InvalidType while proof.phase != .runtime_phase or subject == proof.subject;
+        let method = ExprId.new(self.extra(call.arguments.start_usize())!).ok_or(ElabErr.InvalidCall)!;
+        let view = BodyExprView<.body = source> { id: method }
+        let .call(
+            .method { member: original, iface, subject: abstract, interface_arguments, method_arguments },
+        ) = view else {
+            return error ElabErr.InvalidCall;
+        }
+        return error ElabErr.InvalidCall while original != member
+            or abstract != proof.subject
+            or iface != proof.trait_decl
+            or method_arguments.ok_or(ElabErr.InvalidCall)!.len != 0u32;
+        let args = expr_methods.type_arguments(source, interface_arguments)!;
+        let unit = caller.unit.*;
+        let slot =
+            WitnessIdx.new(self.dest.*.body.witnesses_slice().len().as(u32)).ok_or(ElabErr.InvalidCall)!;
+        let answer =
+            luna_resolution
+                .select_trait_impl(
+                    caller.pt.*,
+                    subject,
+                    iface,
+                    args.as_slice(),
+                    .runtime_phase,
+                    unit.overlay,
+                    unit.inf,
+                    unit.ptc,
+                    .builder = self.dest.*,
+                );
+        let .selected(w) = answer else { return error ElabErr.UnresolvedMandatoryObligation; }
+        let implementation = w.kind match {
+            .frozen_impl(d) or .mounted_named_impl(d) => d,
+            .local_impl(i) => DeclId.new(i).ok_or(ElabErr.InvalidDeclaration)!,
+            _ => return error ElabErr.UnresolvedMandatoryObligation,
+        }
+        let scope = caller.input.*.for_decl(member).ok_or(ElabErr.InvalidDeclaration)!;
+        let contract = scope.owner(member).ok_or(ElabErr.InvalidDeclaration)!;
+        let target = caller.method_id(implementation, contract.name).unwrap_or(member);
+        return error ElabErr.InvalidCall while target == member and contract.body.is_none();
+        let inputs = expr_methods.type_arguments(self.dest.*.body, w.impl_subst)!;
+        let subst = if target == member { args.as_slice() } else { inputs.as_slice() }
+        let sig = caller.instance_signature(caller.signature(target)!, iface, subject, subst, target)!;
+        var words = Vec<BodyOperand>.new();
+        words.push(.decl(iface));
+        words.push(.word(args.len().as(u32)));
+        words.push(.word(0u32));
+        words.push(.ty(subject));
+        for i in 0usize..args.len() {
+            words.push(.ty(args.get(i).unwrap()));
+        }
+        let emitted = self.packet(RawOp.trait_method, .decl(target), words.as_slice(), sig)!;
+        self.cache[method.index()].* = emitted;
+        slot
+    }
+
     -- Rehome evidence with its own substitution and delivery ranges.
     -- Local addresses refer to the fragment's renamed runtime slots.
-    fn witness_call(*self, call: luna_body_ir.WitnessCall, t: TypeRef) -> !ElabErr ExprId {
+    fn import_witness(*self, call: luna_body_ir.WitnessCall) -> !ElabErr WitnessIdx {
         let src = self.source.*;
         let proof = src.witness_of(call.witness).ok_or(ElabErr.InvalidCall)!;
-        return error ElabErr.InvalidCall while proof.kind
-            matches .caller_assumption(_) or .dependent_member(_);
+        if proof.kind is .dependent_member(member) do {
+            return self.select_captured(call, proof, member);
+        }
+        return error ElabErr.InvalidCall while proof.kind matches .caller_assumption(_);
         let types = expr_methods.type_arguments(src, proof.impl_subst)!;
         var deliveries = Vec<luna_body_ir.RuntimeDelivery>.new();
         let range = proof.env_deliveries;
@@ -708,9 +803,13 @@ impl Remap {
             }
             deliveries.push(delivery);
         }
-        let slot = self.dest.*.install_witness(proof, types.as_slice(), deliveries.as_slice())! {
+        self.dest.*.install_witness(proof, types.as_slice(), deliveries.as_slice())! {
             _ => return error ElabErr.InvalidCall,
         }
+    }
+
+    fn witness_call(*self, call: luna_body_ir.WitnessCall, t: TypeRef) -> !ElabErr ExprId {
+        let slot = self.import_witness(call)!;
         var words = Vec<BodyOperand>.new();
         let args = call.arguments;
         if call.indexed {
@@ -752,7 +851,7 @@ impl Remap {
     }
 }
 
-impl Remap {
+impl Remap<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     fn pat_word(*self, i: usize) -> !ElabErr u32 {
         let words = self.source.*.pat_extra_slice();
         return error ElabErr.InvalidPattern while i >= words.len();

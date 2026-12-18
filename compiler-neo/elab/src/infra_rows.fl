@@ -13,6 +13,21 @@ use std.collections.HashSet;
 use std.prelude.*;
 use unit_elab.ElabErr;
 
+-- VM frame arguments precede the physical slots in the owner's body.
+-- Both producing and consuming captured types use this same offset.
+fn frame_base(file: input.UnitInput, decl: DeclId) -> !ElabErr u32 {
+    let owner = file.owner(decl).ok_or(ElabErr.InvalidDeclaration)!;
+    let hir = file.hir;
+    var base = 0u32;
+    for i in 0usize..hir.node(owner.node).unwrap().children.len_usize() {
+        let param = hir.node(hir.child(owner.node, i).unwrap()).unwrap();
+        if (param.element matches .clause(.clause_parameter)) and not has(param.flags, 1u16) {
+            base += 1u32;
+        }
+    }
+    base
+}
+
 struct ArgumentScope {
     pool: *SemanticPool<>,
     seen: HashSet<u64>,
@@ -110,16 +125,7 @@ impl:rows Binder {
             continue while local.name != name;
             return error ElabErr.InvalidType while local.is_mutable or local.ty.has_runtime_env();
 
-            var slot = idx.raw_u32();
-            let hir = self.input.hir.*;
-            for i in 0usize..hir.node(owner.node).unwrap().children.len_usize() {
-                let param = hir.node(self.child(owner.node, i)!).unwrap();
-
-                if (param.element matches .clause(.clause_parameter)) and not has(param.flags, 1u16) {
-                    slot += 1u32;
-                }
-            }
-
+            let slot = idx.raw_u32() + frame_base(self.input.*, self.decl.*)!;
             let sort = (local.ty.core == TermId.ty_type).select(0u32, 1u32);
             return self.fc.*.pool.try_bound(self.frames.*, slot, sort)! {
                 _ => return error ElabErr.BudgetExhausted,

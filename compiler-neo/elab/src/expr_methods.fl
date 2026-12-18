@@ -412,26 +412,13 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             let (level, index, sort) = pool.bound_parts(term);
             return false while level != 0u32 or sort > 1u32;
 
-            let owner = self.input.*.owner(self.source_owner()).ok_or(ElabErr.InvalidDeclaration)!;
-            let hir = self.input.hir.*;
-            var base = 0u32;
-
-            for i in 0usize..hir.node(owner.node).unwrap().children.len_usize() {
-                let param = hir.node(hir.child(owner.node, i).unwrap()).unwrap();
-                if
-                    (param.element matches .clause(.clause_parameter))
-                        and not infra_binders.has(param.flags, 1u16)
-                {
-                    base += 1u32;
-                }
-            }
-
+            let base = infra_rows.frame_base(self.input.*, self.source_owner())!;
             return false while index < base;
             let slot? = self.unit.*.body.body.locals_slice().get((index - base).as(usize)) else {
                 return false;
             }
 
-            return not slot.is_mutable and not slot.is_param;
+            return not slot.is_mutable and (not slot.is_param or self.quote_scope.*.is_some());
         }
         return false while tag == RawTermTag.function;
 
@@ -785,20 +772,21 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
     ) -> !ElabErr ?Invocation {
         if qualified is iface? do {
             if
-                self.phase() == .comptime_phase
+                (self.phase() == .comptime_phase or self.quote_scope.*.is_some())
                     and not t.has_runtime_env()
                     and (self.frame_dependent(t.core, 0u32)!)
             {
                 let member = self.method_id(iface, name).ok_or(ElabErr.UnknownName)!;
                 let file = self.input.*.for_decl(member).ok_or(ElabErr.UnknownName)!;
                 let declared = file.owner(member).ok_or(ElabErr.InvalidDeclaration)!;
-                return error ElabErr.InvalidCall while not declared.modifiers.is_comptime;
+                return error ElabErr.InvalidCall while declared.modifiers.is_comptime
+                    != (self.phase() == .comptime_phase);
 
                 let sig = self.instance_signature(self.signature(member)!, iface, t, arguments, member)!;
                 let pending = BodyWitnessRecord {
                     kind: .dependent_member(member),
                     trait_decl: iface,
-                    phase: .comptime_phase,
+                    phase: self.phase(),
                     subject: t,
                     impl_subst: luna_base.ExtraSlice.EMPTY,
                     env_deliveries: luna_base.ExtraSlice.EMPTY,

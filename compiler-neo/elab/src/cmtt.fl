@@ -207,7 +207,10 @@ impl:code Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 }
             }
 
-            let _ = self.runtime_port(meta.ty.core)!;
+            let is_type = meta.ty == ty(TermId.ty_type) and not meta.is_mutable;
+            if not is_type {
+                let _ = self.runtime_port(meta.ty.core)!;
+            }
             var captured = false;
             for j in scope.captures..self.quote_captures.len() {
                 captured = captured or self.quote_captures.get(j) == slot;
@@ -217,6 +220,13 @@ impl:code Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 self.quote_captures.push(slot);
             }
 
+            if is_type {
+                let index = infra_rows.frame_base(self.input.*, self.source_owner())! + slot.raw_u32();
+                let term = fc.pool.try_bound(0u32, index, 0u32)! {
+                    _ => return error ElabErr.BudgetExhausted,
+                }
+                return self.emit(n, RawOp.type_value, term.raw_u32().as(u64), meta.ty);
+            }
             return unit.body.local_read(slot, .span = n.span)! {
                 _ => return error ElabErr.InvalidExpression,
             }
@@ -472,7 +482,7 @@ impl:code Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 let frozen = self.fragments.get_ref(i).unwrap();
                 return expr_stage
                     .copy_fragment(
-                        fc,
+                        self,
                         self.unit.*.body,
                         n.span,
                         frozen.proof,
@@ -736,4 +746,57 @@ test block_local_code_rebinds_each_splice_and_discards_generator_rows {
             );
     std.panic.assert(invalid.is_err());
     std.panic.assert_eq(diag, diag_codes.E2202.number);
+}
+
+test computed_type_snapshots_select_distinct_runtime_impls_per_activation {
+    var diag = 0u16;
+    let body =
+        expr_tests
+            .program(
+                "trait Tag { fn give() -> u32; } "
+                "impl Tag for u32 { fn give() -> u32 { 20u32 } } "
+                "impl Tag for bool { fn give() -> u32 { 22u32 } } "
+                "pure comptime fn Choose(flag:bool) -> Type { if flag { u32 } else { bool } } "
+                "comptime fn emit(flag:bool) -> <|-u32> { const t = Choose(flag); '(t.as(Tag).give()) } "
+                "fn run() -> u32 { ~<emit(true)> + ~<emit(false)> }",
+                diag.ref,
+            )
+            .unwrap();
+    let proofs = body.witnesses_slice();
+    std.panic.assert_eq(proofs.len(), 2usize);
+    std.panic.assert_eq(proofs[0usize].subject.*, ty(TermId.ty_u32));
+    std.panic.assert_eq(proofs[1usize].subject.*, ty(TermId.ty_bool));
+    std.panic.assert(not expr_tests.contains(body.ref, RawOp.type_value));
+    std.panic.assert(not expr_tests.contains(body.ref, RawOp.splice_expr));
+
+    let absent =
+        expr_tests
+            .program(
+                "trait Tag { fn give() -> u32; } "
+                "impl Tag for u32 { fn give() -> u32 { 42u32 } } "
+                "pure comptime fn Choose(flag:bool) -> Type { if flag { u32 } else { bool } } "
+                "comptime fn emit(flag:bool) -> <|-u32> { const t = Choose(flag); '(t.as(Tag).give()) } "
+                "fn run() -> u32 { ~<emit(true)> + ~<emit(false)> }",
+                diag.ref,
+            );
+    std.panic.assert(absent.is_err());
+    std.panic.assert_eq(diag, diag_codes.E2902.number);
+}
+
+test computed_self_survives_gradual_code_relocation {
+    var diag = 0u16;
+    let body =
+        expr_tests
+            .program(
+                "trait Tag { fn give() -> Self; } "
+                "impl Tag for u32 { fn give() -> u32 { 42u32 } } "
+                "pure comptime fn Choose(flag:bool) -> Type { if flag { u32 } else { bool } } "
+                "comptime fn emit(flag:bool) -> <|-Type.vars.Any> { const t = Choose(flag); '(t.as(Tag).give()) } "
+                "fn run() -> u32 { const c: <|-Type.vars.Any> = emit(true); ~<c> }",
+                diag.ref,
+            )
+            .unwrap();
+    std.panic.assert_eq(body.ty_of(body.root.unwrap()).unwrap(), ty(TermId.ty_u32));
+    std.panic.assert(not expr_tests.contains(body.ref, RawOp.quote_expr));
+    std.panic.assert(not expr_tests.contains(body.ref, RawOp.splice_expr));
 }
