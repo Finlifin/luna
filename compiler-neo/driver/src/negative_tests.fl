@@ -251,6 +251,23 @@ test grouped_effects_keep_distinct_members_and_slots {
     );
 }
 
+test spec_values_are_observed_without_runtime_moves_or_implicit_drop {
+    repair(
+        7402u16,
+        "struct Packet { value:u32, } fn read(item:Packet) -> u32 { item.value } "
+        "fn twice(item:Packet) -> u32 { read(item) + read(item) }",
+        "struct Packet { value:u32, } spec fn read(item:Packet) -> u32 { item.value } "
+        "spec fn twice(item:Packet) -> u32 { read(item) + read(item) }",
+    );
+    repair(
+        7501u16,
+        "pub fn disturb(p:*u32) -> bool { p.* = 1u32; true } "
+        "spec fn observe(p:*u32) -> bool { disturb(p) }",
+        "trait Observe { spec fn inspect(self) -> bool { true } } "
+        "spec fn check_item(item:T) -> bool where T { true }",
+    );
+}
+
 test specification_calls_preserve_stable_reads_across_a_public_boundary {
     let valid = "pub spec fn inspect(p:*u32) -> u32 { p.* } spec fn observe(p:*u32) -> u32 { inspect(p) }";
     repair(

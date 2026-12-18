@@ -47,6 +47,7 @@ struct Slot {
     drop: bool,
     witness: ?WitnessIdx = null,
     dynamic: bool = false,
+    observational: bool = false,
     retained: State = State.absent,
     param: bool,
 }
@@ -57,6 +58,9 @@ impl Slot {
     fn action(self, event: Event) -> Transfer {
         if event.local != self.local {
             return .none;
+        }
+        if self.observational and (event.action matches .move or .invoke) {
+            return .borrow;
         }
         if event.action == Transfer.invoke {
             return if self.retained == State.live { Transfer.borrow } else { Transfer.move }
@@ -732,6 +736,8 @@ pub fn verify_affine_cleanup(
         m.backedge.push(false);
     }
 
+    let is_spec = if fc.decls.source(body.owner.*) is src? do { src.owner.modifiers.is_spec } else { false }
+
     -- Process children before their lexical parents. Captured storage
     -- outlives one call; its owner performs the final cleanup.
     var ownership = Captures {}
@@ -741,6 +747,30 @@ pub fn verify_affine_cleanup(
         index -= 1usize;
         let region = graph.regions[index].*;
         let program = Program.new(fc, body, graph, region)!;
+
+        -- Spec bodies observe values without acquiring runtime ownership.
+        -- Still check initialization on every path. Calls, memory effects
+        -- and purity remain obligations of the other verification passes.
+        if is_spec and region.closure.is_none() {
+            for i in 0usize..locals.len() {
+                let meta = locals[i].*;
+                let life = program.locals.get(i).unwrap();
+                continue while meta.is_comptime or meta.is_env_param or life.observed or not life.active;
+                let slot = Slot {
+                    local: LocalIdx.new(i.as(u32)).unwrap(),
+                    ty: meta.ty,
+                    life: life,
+                    param: life.param,
+                    observational: true,
+                    linear: false,
+                    copy: false,
+                    drop: false,
+                }
+                let _ = m.run(slot, graph, program.ref)!;
+            }
+            continue;
+        }
+
         let context = ownership.begin(program.ref);
         var cursor = n;
 
