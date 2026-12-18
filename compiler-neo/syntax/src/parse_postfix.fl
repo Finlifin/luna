@@ -48,14 +48,16 @@ where
                 self.finish(cp, .expr_post_lambda, .focus = focus)
             },
             .punct_bang or .punct_hash or .punct_question => {
-                let elim = self.peek() == TokenKind.punct_lbrace and op != TokenKind.punct_question;
+                -- A question mark ending a control condition still belongs
+                -- to the operand. Its following block is the control body.
+                let elim = self.peek() == TokenKind.punct_lbrace and (op != TokenKind.punct_question or b != ParseBoundary.stop_before_outer_block);
                 if elim {
                     self.arms(.aux_match_arm)!;
                 }
                 let tag = op match {
                     .punct_bang => elim.select(AstTag.expr_error_elim, AstTag.expr_error_prop),
                     .punct_hash => elim.select(AstTag.expr_effect_elim, AstTag.expr_effect_prop),
-                    _ => AstTag.expr_opt_prop,
+                    _ => elim.select(AstTag.expr_opt_elim, AstTag.expr_opt_prop),
                 }
                 self.finish(cp, tag, .focus = focus)
             },

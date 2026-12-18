@@ -1,9 +1,9 @@
 use exprs.{Expressions, encoded, ty}
 use luna_base.SymId;
-use luna_body_ir.{BodyOperand, ExprId, LocalIdx, RawOp, pack2}
+use luna_body_ir.{BodyOperand, ExprId, LocalIdx, MatchArm, RawOp, RawPatOp, VariantDomain, pack2}
 use luna_fcu.Fcu;
 use luna_hir.{HirExprTag, HirNode, HirNodeId, HirPatTag}
-use luna_pool.{TermId, TypeRef}
+use luna_pool.{RawTermTag, TermId, TypeRef}
 use std.prelude.*;
 use unit_elab.ElabErr;
 
@@ -131,6 +131,38 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         result.ok_or(ElabErr.InvalidControlFlow)
     }
 
+    -- Propagation transfers absence at the function's optional result type.
+    -- A match binds the payload once, independent of its physical niche.
+    fn optional_exit(*self, n: HirNode) -> !ElabErr ExprId {
+        let result = self.value_operand(self.returns.*.ok_or(ElabErr.InvalidControlFlow)!).ok_or(ElabErr.InvalidType)!;
+        return error ElabErr.TypeMismatch while fc.pool.tag_of(result.core) != RawTermTag.OPTIONAL;
+        let value = self.check(self.child(n, 0usize)!, null)!;
+        let subject = self.value_type(value);
+        return error ElabErr.TypeMismatch while fc.pool.tag_of(subject.core) != RawTermTag.OPTIONAL;
+        let inner = self.operand_type(subject).ok_or(ElabErr.InvalidType)!;
+        let slot = self.declare(SymId.EMPTY, inner, false, false)!;
+        let _ = self.unit.*.slots.pop();
+        let b = self.unit.*.body;
+        let wild = b.push_pattern(RawPatOp.WILD, 0u64, .span = n.span);
+        let bind = b.bind_pattern(slot, wild, .span = n.span)! {
+            _ => return error ElabErr.InvalidPattern,
+        }
+        let some = b.push_pattern(RawPatOp.OPTIONAL_PRESENT, bind.raw_u32().as(u64), .span = n.span);
+        let none = b.push_pattern(RawPatOp.OPTIONAL_ABSENT, 0u64, .span = n.span);
+        let payload = b.local_read(slot, .span = n.span)! {
+            _ => return error ElabErr.InvalidExpression,
+        }
+        let missing = self.emit(n, RawOp.OPTIONAL_ABSENT, 0u64, result);
+        let never = ty(TermId.TY_NORETURN);
+        let exit = if self.template_exit.* is label? do {
+            self.emit(n, RawOp.BREAK, pack2(label.raw_u32(), missing.raw_u32() + 1u32), never)
+        } else {
+            self.emit(n, RawOp.RETURN, missing.raw_u32().as(u64), never)
+        }
+        let arms = [MatchArm { pattern: some, body: payload }, MatchArm { pattern: none, body: exit }];
+        self.finish_match(n, value, arms.as_slice(), Slice<VariantDomain>.empty(), inner, false)
+    }
+
     fn jump(*self, n: HirNode, tag: HirExprTag) -> !ElabErr ExprId {
         -- The HIR flag distinguishes a bare transfer with a guard from
         -- one with an unconditional operand. Only the true branch owns
@@ -216,4 +248,22 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         self.unit.*.slots.truncate(mark);
         self.emit(n, RawOp.LOOP, pack2(label.raw_u32(), body.raw_u32()), result)
     }
+}
+
+test optional_propagation_checks_both_carriers_and_extracts_once {
+    var code = 0u16;
+    let b = expr_tests.program("fn read() -> ?u32 { 4u32 } fn run() -> ?bool { let n = read()?; n == 4u32 }", code.ref).unwrap();
+    std.panic.assert(expr_tests.contains(b.ref, RawOp.OPTIONAL_ABSENT));
+    std.panic.assert(expr_tests.contains(b.ref, RawOp.RETURN));
+    std.panic.assert(expr_tests.contains(b.ref, RawOp.MATCH));
+    std.panic.assert(expr_tests.program("fn f(n:u32) -> ?u32 { n? }", code.ref) matches error ElabErr.TypeMismatch);
+    std.panic.assert(expr_tests.program("fn f(n:?u32) -> u32 { n? }", code.ref) matches error ElabErr.TypeMismatch);
+}
+
+test optional_handlers_use_the_typed_exhaustiveness_matrix {
+    var code = 0u16;
+    let b = expr_tests.program("fn f(n:?u32) -> u32 { n? { x? => x, null => 2u32, } }", code.ref).unwrap();
+    std.panic.assert(expr_tests.contains(b.ref, RawOp.MATCH));
+    std.panic.assert(expr_tests.program("fn f(n:?u32) -> u32 { n? { x? => x, } }", code.ref) matches error ElabErr.NotExhaustive);
+    std.panic.assert(expr_tests.program("fn f(n:u32) -> u32 { n? { _ => 2u32, } }", code.ref) matches error ElabErr.TypeMismatch);
 }

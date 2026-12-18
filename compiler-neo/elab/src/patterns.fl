@@ -366,6 +366,7 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
     fn match_node(*self, n: HirNode, tag: HirExprTag, want: ?TypeRef) -> !ElabErr ExprId {
         let value = self.check(self.child(n, 0usize)!, null)!;
         let subject = self.value_type(value);
+        return error ElabErr.TypeMismatch while tag == .opt_handle and fc.pool.tag_of(subject.core) != RawTermTag.OPTIONAL;
         let mark = self.unit.*.slots.len();
         var arms = Vec<MatchArm>.new();
         var domains = Vec<VariantDomain>.new();

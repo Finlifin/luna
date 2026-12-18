@@ -476,3 +476,8 @@ test modifiers_belong_to_their_own_signature {
     std.panic.assert(flags.is_pure and flags.is_comptime);
     std.panic.assert_eq(flags.to_u16(), 3u16);
 }
+
+test optional_arms_preserve_the_outer_control_block {
+    let expected = [AstTag.expr_opt_elim, AstTag.expr_opt_prop];
+    check_tags("fn run(a:?u32, b:?bool) -> ?u32 { let n=a? { x? => x, null => 0u32, } if b? { return n; } null }", expected.as_slice());
+}
