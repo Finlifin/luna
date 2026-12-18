@@ -18,3 +18,7 @@ pub trait Drop {
 }
 
 pub const Any: Type = .Any'builtin;
+
+pub const try_scalar: pure fn(u32) -> ?char = .try_integer_convert'builtin;
+pub const try_signed: pure fn(u8) -> ?i8 = .try_integer_convert'builtin;
+pub const try_byte: pure fn(i16) -> ?u8 = .try_integer_convert'builtin;

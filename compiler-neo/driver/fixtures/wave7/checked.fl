@@ -1,0 +1,13 @@
+use builtin.{try_byte, try_scalar, try_signed}
+
+pub fn main() -> u32 {
+    let null = try_byte(-1i16) else { return 1u32; }
+    let null = try_byte(256i16) else { return 2u32; }
+    let null = try_signed(255u8) else { return 3u32; }
+    let null = try_scalar(55296u32) else { return 4u32; }
+    let null = try_scalar(57343u32) else { return 5u32; }
+    let null = try_scalar(1114112u32) else { return 6u32; }
+    let _? = try_scalar(1114111u32) else { return 7u32; }
+    let n? = try_byte(42i16) else { return 8u32; }
+    n.as(u32)
+}

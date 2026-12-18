@@ -5,6 +5,7 @@
 use backend.LlvmBackendErr;
 use emit_fn.{Value, Writer}
 use luna_iir.{Call, IirInstId, IntrinsicOperation}
+use luna_pool.{RawTermTag, TermId}
 use std.prelude.*;
 use types.LlvmTypeKind;
 
@@ -44,6 +45,29 @@ impl:intrinsics Writer {
         }
         let first = args.get(0usize).ok_or(LlvmBackendErr.VerificationFailed)!;
         let m = self.module.*;
+        if op == .try_integer_convert {
+            let input = self.unit.*.input(c.arguments, 0usize).ok_or(LlvmBackendErr.VerificationFailed)!;
+            let source = self.core(input)!;
+            let core = self.core(id)!;
+            return error LlvmBackendErr.VerificationFailed while m.pool.*.tag_of(core) != RawTermTag.OPTIONAL;
+            let target = TermId.from_raw(m.pool.*.data_of(core)).ok_or(LlvmBackendErr.VerificationFailed)!;
+            let narrowed = self.cast(first, m.kind(target)!, m.signed(source), m.signed(target))!;
+            let back = self.cast(narrowed, first.ty, m.signed(target), m.signed(source))!;
+            var valid = self.cmp(.eq, first, back);
+
+            -- A round trip alone accepts the high half across sign changes.
+            if m.signed(source) != m.signed(target) {
+                let signed = if m.signed(source) { first } else { narrowed }
+                valid = self.math(.bit_and, valid, self.cmp(.sge, signed, self.number(signed.ty, 0u64)));
+            }
+            if target == TermId.TY_CHAR {
+                let below = self.cmp(.ult, narrowed, self.number(narrowed.ty, 0xd800u64));
+                let above = self.cmp(.ugt, narrowed, self.number(narrowed.ty, 0xdfffu64));
+                let bounded = self.cmp(.ule, narrowed, self.number(narrowed.ty, 0x10ffffu64));
+                valid = self.math(.bit_and, valid, self.math(.bit_and, bounded, self.math(.bit_or, below, above)));
+            }
+            return self.choose(valid, self.optional_image(core, narrowed)!, self.optional_image(core, null)!);
+        }
         if op == .wrapping_add or op == .wrapping_sub or op == .wrapping_mul {
             let other = args.get(1usize).unwrap();
             return error LlvmBackendErr.VerificationFailed while not (k matches .integer(_)) or first.ty != k or other.ty != k;

@@ -24,6 +24,10 @@ fn callable(fc: *Fcu<>, result: TermId, params: Slice<TermId>, .pure_value: bool
     if pure_value { fc.pool.alloc_term(RawTermTag.PURE_FUNCTION, sig.raw_u32()) } else { sig }
 }
 
+fn integer(fc: *Fcu<>, t: TermId) -> bool {
+    t == TermId.TY_USIZE or t == TermId.TY_ISIZE or fc.pool.integer_shape(t).is_some()
+}
+
 fn schema(fc: *Fcu<>, name: str) -> !ElabErr TermId {
     let view = TermId.TY_MEMORY_VIEW;
     let mem_effect = TermId.TY_MEMORY_EFFECT;

@@ -4,11 +4,12 @@
     No host address or raw runtime call may enter the VM.
 -}
 use apint.APInt;
+use arena.ArenaObjKind;
 use bytecode.Inst;
-use engine.ComptimeErr;
+use engine.{ComptimeErr, comptime_host_observe}
 use kernel.{Frame, Vm}
 use luna_body_ir.IntrinsicOperation;
-use luna_pool.TermId;
+use luna_pool.{RawTermTag, TermId}
 use std.prelude.*;
 use val.ComptimeVal;
 
@@ -26,9 +27,39 @@ impl:target_ops Vm {
         self.store_number(n.ref, ty)
     }
 
-    fn intrinsic(*self, f: Frame, i: Inst, tail: Slice<u32>) -> !ComptimeErr ComptimeVal {
+    fn convert_integer(*self, input: ComptimeVal, out: TermId) -> #[comptime_host_observe] !ComptimeErr ComptimeVal {
+        return error ComptimeErr.InvalidBody while self.pool.*.tag_of(out) != RawTermTag.OPTIONAL;
+        var dest = TermId.from_raw(self.pool.*.data_of(out)).ok_or(ComptimeErr.InvalidBody)!;
+        let n = self.big(input)!;
+        let none = ComptimeVal.null_of(out);
+        if dest == TermId.TY_USIZE or dest == TermId.TY_ISIZE {
+            self.replayable.* = false;
+            let .ready(size) = comptime_host_observe(.type_layout(dest))# else { return error ComptimeErr.HostFailed; }
+            let bytes = self.arena.int_value(size).ok_or(ComptimeErr.HostFailed)!;
+            return error ComptimeErr.HostFailed while bytes <= 0i128 or bytes > 16i128;
+            dest = self.pool.*.integer_type(bytes.as(u16) * 8u16, dest == TermId.TY_ISIZE).ok_or(ComptimeErr.InvalidValue)!;
+        }
+        let value = if dest == TermId.TY_CHAR {
+            return none while n.is_negative() or n.bit_len() > 21usize;
+            let scalar? = ComptimeVal.from_char(n.magnitude_word(0usize)) else { return none; }
+            scalar
+        } else {
+            return error ComptimeErr.InvalidValue while self.pool.*.integer_shape(dest).is_none();
+            self.store_number(n.ref, dest)! {
+                .IntegerOverflow => return none,
+                e => return error e,
+            }
+        }
+        self.arena.aggregate(ArenaObjKind.OPTIONAL, out, u32.MAX, [value].as_slice())
+    }
+
+    fn intrinsic(*self, f: Frame, i: Inst, tail: Slice<u32>) -> #[comptime_host_observe] !ComptimeErr ComptimeVal {
         let op = IntrinsicOperation.from_code(i.x).ok_or(ComptimeErr.UnsupportedOp)!;
         return error ComptimeErr.PhaseMismatch while op.family() == "Atomic" or op.family() == "Memory";
+        if op == .try_integer_convert {
+            return error ComptimeErr.InvalidBody while tail.len() != 1usize;
+            return self.convert_integer(self.get(f, tail[0usize].*)!, i.ty)#;
+        }
         let arity = op match {
             .count_ones or .leading_zeros or .trailing_zeros or .reverse_bits or .swap_bytes => 1usize,
             .bit_and

@@ -80,6 +80,7 @@ pub enum IntrinsicOperation {
     mem_manually_drop_wrap,
     mem_manually_drop_unwrap,
     mem_representation_byte,
+    try_integer_convert,
 }
 
 derive Clone, Copy, Eq, Debug for IntrinsicOperation;
@@ -92,7 +93,7 @@ struct Binding {
 
 derive Clone, Copy for Binding;
 
-static BINDINGS: Array<Binding, 73usize> =
+static BINDINGS: Array<Binding, 74usize> =
     [
         Binding { family: "Scalar", member: "ctpop", op: .count_ones },
         Binding { family: "Scalar", member: "ctlz", op: .leading_zeros },
@@ -167,6 +168,7 @@ static BINDINGS: Array<Binding, 73usize> =
         Binding { family: "Memory", member: "manually_drop_wrap", op: .mem_manually_drop_wrap },
         Binding { family: "Memory", member: "manually_drop_unwrap", op: .mem_manually_drop_unwrap },
         Binding { family: "Memory", member: "representation_byte", op: .mem_representation_byte },
+        Binding { family: "builtin", member: "try_integer_convert", op: .try_integer_convert },
     ];
 
 impl IntrinsicOperation {

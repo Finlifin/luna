@@ -124,7 +124,18 @@ impl:intrinsic_calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
         let ct = fc.pool.tag_of(unqualified) == RawTermTag.COMPTIME_FUNCTION;
         return error ElabErr.InvalidCall while self.phase() == .comptime_phase and not ct;
         let core = sigs.function_core(fc, declared).ok_or(ElabErr.InvalidCall)!;
-        let schema = sigs.function_core(fc, operation_signatures.schema(fc, name)!).ok_or(ElabErr.InvalidDeclaration)!;
+        let schema = if op == .try_integer_convert {
+            return error ElabErr.TypeMismatch while fc.pool.extra_word(core, 1usize) != 1u32;
+            let out = self.signature_term(core, 0usize)!;
+            let source = self.signature_term(core, 2usize)!;
+            return error ElabErr.TypeMismatch while fc.pool.tag_of(out) != RawTermTag.OPTIONAL;
+            let target = TermId.from_raw(fc.pool.data_of(out)).ok_or(ElabErr.TypeMismatch)!;
+            return error ElabErr.TypeMismatch while not operation_signatures.integer(fc, source)
+                or not (operation_signatures.integer(fc, target) or target == TermId.TY_CHAR);
+            core
+        } else {
+            sigs.function_core(fc, operation_signatures.schema(fc, name)!).ok_or(ElabErr.InvalidDeclaration)!
+        }
         let count = op.arity();
         return error ElabErr.InvalidCall while n.children.len_usize() != count + 1usize;
         return error ElabErr.TypeMismatch while fc.pool.extra_word(core, 1usize) != count.as(u32)
@@ -185,4 +196,12 @@ test intrinsic_enum_uses_owner_attribute_and_requires_unsafe_call {
         .assert(expr_tests.program(missing_output, code.ref, .builtin_protocols = true, .attrs_protocols = true) matches error ElabErr.TypeMismatch);
     let unmarked = "enum Scalar { ctpop, } unsafe fn read(x:u32) -> u32 { Scalar.ctpop'intrinsic(x).as(u32) }";
     std.panic.assert(expr_tests.program(unmarked, code.ref, .builtin_protocols = true, .attrs_protocols = true) matches error ElabErr.InvalidCall);
+}
+
+test checked_conversions_validate_both_sides_of_the_binding {
+    var code = 0u16;
+    let bad_source = "const convert: pure fn(bool) -> ?i8 = .try_integer_convert'builtin; fn f() -> ?i8 { convert(false) }";
+    let bad_dest = "const convert: pure fn(i8) -> ?bool = .try_integer_convert'builtin; fn f() -> ?bool { convert(0i8) }";
+    std.panic.assert(expr_tests.program(bad_source, code.ref, .builtin_protocols = true) matches error ElabErr.TypeMismatch);
+    std.panic.assert(expr_tests.program(bad_dest, code.ref, .builtin_protocols = true) matches error ElabErr.TypeMismatch);
 }

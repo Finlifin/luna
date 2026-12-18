@@ -99,3 +99,32 @@ test type_member_calls_use_the_vm_and_the_selected_target {
         std.panic.assert_eq(result.unwrap(), expected[i].*);
     }
 }
+
+test checked_conversions_freeze_scalars_and_reject_invalid_ranges {
+    var target = TargetSpec.host_x86_64_linux();
+    target.pointer_bits = 32u8;
+    var fc = Fcu<>.new(target);
+    let file =
+        frontend(
+            "const scalar: comptime fn(u32) -> ?char = .try_integer_convert'builtin; const signed: comptime fn(u32) -> ?i8 = .try_integer_convert'builtin; const offset: comptime fn(u64) -> ?usize = .try_integer_convert'builtin; const max = scalar(1114111u32); const surrogate = scalar(55296u32); const limit = scalar(1114112u32); const valid = signed(127u32); const invalid = signed(128u32); const fits = offset(4294967295u64); const over = offset(4294967296u64);",
+            fc.ref.strings,
+        );
+    var input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
+    input.builtin_root = file.module;
+    var pt = PerThread<fc.ref>.new(0u8);
+    register(input, pt.ref);
+    let names = ["max", "surrogate", "limit", "valid", "invalid", "fits", "over"];
+    for i in 0usize..names.len() {
+        let id = infra_tests.find(fc.ref, input, names[i].*);
+        let result = elaborate_const_val(pt.ref, input, id)# {
+            emit_diag(_) => std.panic.panic("integer conversion failed at {}", i),
+        }
+        let value = result.unwrap();
+        let some = i == 0usize or i == 3usize or i == 5usize;
+        std.panic.assert_eq(fc.ref.pool.tag_of(value), if some { RawTermTag.VAL_OPT_SOME } else { RawTermTag.VAL_OPT_NONE });
+        if i == 0usize {
+            let child = TermId.from_raw(fc.ref.pool.extra_word(value, 1usize).unwrap()).unwrap();
+            std.panic.assert_eq(child, fc.ref.pool.alloc_term(RawTermTag.VAL_CHAR, 1114111u32));
+        }
+    }
+}
