@@ -25,6 +25,71 @@ fn constrained(file: UnitInput, owner: HirNodeId) -> bool {
     false
 }
 
+fn bind_branch(scope: *Binder, unit: *UnitElab<>, file: UnitInput, terms: Slice<HirNodeId>, phase: StagePhase) -> !ElabErr void where quote fc: *Fcu {
+    for pos in 0usize..terms.len() {
+        infra_contracts.bind_fact<fc>(scope, unit, file, terms[pos].*, phase)!;
+    }
+}
+
+-- A requirement visible from a method can be inherited from an enclosing
+-- trait or impl. Resolve its names there, retaining the de Bruijn depth of
+-- the caller. Every alternative has a separate trial, including failures.
+fn by_cases(
+    source: UnitInput,
+    unit: *UnitElab<>,
+    frames: u32,
+    lambda prove: %c fn() -> !ElabErr bool,
+) -> !ElabErr bool where quote fc: *Fcu, c: Type.vars.Closure {
+    let file? = source.for_decl(unit.owner.*) else { return false; }
+    let hir = file.hir;
+    var owner = unit.owner.*;
+    var level = frames;
+    for _ in 0usize..128usize {
+        var scope = Binder.open(fc, file, owner)!;
+        scope.evidence = unit;
+        scope.frames = level;
+        let root = scope.owner.node;
+        let phase: StagePhase = if scope.owner.modifiers.is_comptime { .comptime_phase } else { .runtime_phase }
+        for i in 0usize..hir.node(root).unwrap().children.len_usize() {
+            let edge = hir.child(root, i).unwrap();
+            let clause = hir.node(edge).unwrap();
+            continue while not (clause.element matches .clause(.requires_clause));
+            for j in 0usize..clause.children.len_usize() {
+                let item = hir.child(edge, j).unwrap();
+                let goals = infra_contracts.conjuncts<fc>(file, item)!;
+                for k in 0usize..goals.len() {
+                    let goal = goals.get(k).unwrap();
+                    continue while infra_contracts.op<fc>(file, goal) != "or" or not infra_contracts.is_proposition<fc>(file, goal, owner);
+                    let branches = infra_contracts.conjuncts<fc>(file, goal, .join = "or")!;
+                    var all = true;
+                    for index in 0usize..branches.len() {
+                        unit.budgets.spend(1u64)!;
+                        let terms = infra_contracts.conjuncts<fc>(file, branches.get(index).unwrap())!;
+                        let tx = unit.begin_trial();
+                        let bound = bind_branch<fc>(scope.ref, unit, file, terms.as_slice(), phase);
+                        var verdict: !ElabErr bool = false;
+                        if bound matches _! {
+                            verdict = prove();
+                        }
+                        unit.rollback_trial(tx);
+                        bound!;
+                        all = verdict!;
+                        break while not all;
+                    }
+                    return true while all;
+                }
+            }
+        }
+        let parent? = scope.ref.parent() else { return false; }
+        let outer = file.owner(parent).ok_or(ElabErr.InvalidDeclaration)!;
+        return false while not (outer.item_tag
+            matches .impl_def or .impl_trait_def or .trait_def or .struct_def or .enum_def or .newtype_def or .union_def);
+        level = scope.ref.outer_frames();
+        owner = parent;
+    }
+    error ElabErr.BudgetExhausted
+}
+
 struct Requirements where quote fc: *Fcu {
     pt: *PerThread<fc>,
     u: *UnitElab<>,
@@ -32,6 +97,7 @@ struct Requirements where quote fc: *Fcu {
     inputs: Slice<TypeRef>,
     receiver: ?TypeRef = null,
     phase: StagePhase,
+    caller_frames: u32 = 0u32,
 }
 
 impl Requirements<fc> where quote fc: *Fcu {
@@ -142,61 +208,17 @@ impl Requirements<fc> where quote fc: *Fcu {
         }
     }
 
-    fn alternative(*self, file: UnitInput, leaf: HirNodeId, goal: HirNodeId) -> !ElabErr void {
-        let u = self.u.*;
-        var caller = Binder.open(fc, file, u.owner.*)!;
-        caller.evidence = u;
-        let phase: StagePhase = if caller.owner.modifiers.is_comptime { .comptime_phase } else { .runtime_phase }
-        let parts = infra_contracts.conjuncts<fc>(file, leaf)!;
-        for i in 0usize..parts.len() {
-            infra_contracts.bind_fact<fc>(caller.ref, u, file, parts[i].*, phase)!;
-        }
-        self.clause(goal, 0u32)
-    }
-
-    -- To forward a caller's finite disjunction the goal must follow
-    -- independently from every possible branch. Never publish branch facts.
-    fn cases(*self, file: UnitInput, source: HirNodeId, goal: HirNodeId) -> !ElabErr bool {
-        var pending = Vec<HirNodeId>.new();
-        pending.push(source);
-        while not pending.is_empty() {
-            self.u.*.budgets.spend(1u64)!;
-            let leaf = pending.pop().unwrap();
-            if infra_contracts.op<fc>(file, leaf) == "or" {
-                pending.push(file.hir.child(leaf, 1usize).ok_or(ElabErr.InvalidType)!);
-                pending.push(file.hir.child(leaf, 0usize).ok_or(ElabErr.InvalidType)!);
-                continue;
-            }
-            let tx = self.u.*.begin_trial();
-            let outcome = self.alternative(file, leaf, goal);
-            self.u.*.rollback_trial(tx);
-            outcome! {
-                .TypeMismatch => return false,
-                e => return error e,
-            }
-        }
-        true
-    }
-
     fn discharge(*self, goal: HirNodeId) -> !ElabErr void {
         self.clause(goal, 0u32)! {
             .TypeMismatch => {
-                let id = self.u.*.owner.*;
-                let file = self.binder.*.input.*.for_decl(id).ok_or(ElabErr.TypeMismatch)!;
-                let root = file.owner(id).ok_or(ElabErr.TypeMismatch)!.node;
-                let hir = file.hir;
-                for i in 0usize..hir.node(root).unwrap().children.len_usize() {
-                    let edge = hir.child(root, i).unwrap();
-                    let clause = hir.node(edge).unwrap();
-                    continue while not (clause.element matches .clause(.requires_clause));
-                    for j in 0usize..clause.children.len_usize() {
-                        let item = hir.child(edge, j).unwrap();
-                        continue while infra_contracts.op<fc>(file, item) != "or"
-                            or not infra_contracts.is_proposition<fc>(file, item, self.u.*.owner.*);
-                        return while self.cases(file, item, goal)!;
+                let forwarded = by_cases<fc>(self.binder.*.input.*, self.u.*, self.caller_frames.*) do || -> !ElabErr bool {
+                    self.clause(goal, 0u32)! {
+                        .TypeMismatch => return false,
+                        e => return error e,
                     }
+                    true
                 }
-                return error ElabErr.TypeMismatch;
+                return error ElabErr.TypeMismatch while not forwarded!;
             },
             e => return error e,
         }
@@ -257,13 +279,13 @@ impl TraitQuery<fc> where quote fc: *Fcu {
     }
 }
 
-fn check(pt: *PerThread<fc>, u: *UnitElab<>, b: *Binder, owner: HirNodeId, args: Slice<TypeRef>) -> !ElabErr void
+fn check(pt: *PerThread<fc>, u: *UnitElab<>, b: *Binder, owner: HirNodeId, args: Slice<TypeRef>, .frames: u32 = 0u32) -> !ElabErr void
 where
     quote fc: *Fcu,
     outcomes modify(pt, u, b, fc) and read(args, .heap, .external) and write(.heap, .external) and kill(.heap, .external) and system(),
 {
     let phase: StagePhase = if b.owner.modifiers.is_comptime.* { .comptime_phase } else { .runtime_phase }
-    var req = Requirements<fc> { pt: pt, u: u, binder: b, inputs: args, phase: phase }
+    var req = Requirements<fc> { pt: pt, u: u, binder: b, inputs: args, phase: phase, caller_frames: frames }
     req.check(owner)
 }
 
@@ -275,11 +297,11 @@ where
     let fc = caller.fc.*;
     var pt = PerThread<fc>.new(0u8);
     if caller.evidence.* is live? do {
-        return check(pt.ref, live, callee, owner, args);
+        return check(pt.ref, live, callee, owner, args, .frames = caller.frames.*);
     }
     var unit = UnitElab<>.new(caller.decl.*);
     infra_contracts.bind<fc>(unit.ref, caller.input.*, caller.decl.*, .frames = caller.frames.*)!;
-    check(pt.ref, unit.ref, callee, owner, args)
+    check(pt.ref, unit.ref, callee, owner, args, .frames = caller.frames.*)
 }
 
 fn dynamic(pt: *PerThread<fc>, unit: *UnitElab<>, file: UnitInput, id: DeclId, term: TermId) -> !ElabErr void where quote fc: *Fcu {
@@ -363,4 +385,16 @@ fn append_formals(b: *Binder, body: *luna_body_ir.BodyIr<>, args: Slice<calls.Ar
         }
         inputs.push(actual);
     }
+}
+
+test generic_methods_forward_their_enclosing_disjunction_to_inherent_heads {
+    var code = 0u16;
+    let inherited =
+        "struct Wrap where T { value:T, } impl Wrap<T> where T, requires T == u32 or T == bool { comptime fn read(self) -> T { self.value } } impl Wrap<V> where V, requires V == bool or V == u32 { comptime fn forward(self) -> V { self.read() } } fn run() {}";
+    let _ = expr_tests.program(inherited, code.ref)! {
+        _ => std.panic.panic("a default method could not forward its enclosing requirement {}", code),
+    }
+    let partial =
+        "struct Wrap where T { value:T, } impl Wrap<T> where T, requires T == u32 or T == bool { comptime fn read(self) -> T { self.value } } impl Wrap<V> where V, requires V == bool or V == u64 { comptime fn forward(self) -> V { self.read() } } fn run() {}";
+    std.panic.assert(expr_tests.program(partial, code.ref) matches error ElabErr.UnresolvedMandatoryObligation);
 }
