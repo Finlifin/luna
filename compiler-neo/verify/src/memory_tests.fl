@@ -1010,3 +1010,36 @@ test matching_borrowed_optionals_records_reads_and_replacement_invalidates_paylo
     optional_alias(false).unwrap();
     std.panic.assert(optional_alias(true) matches error VerifyErr.LayoutInvalidated(_));
 }
+
+test reflection_construction_keeps_the_field_pack_origin {
+    for tagged in [false, true] {
+        let unit = Fcu<>.new(TargetSpec.host_x86_64_linux());
+        let fc = unit.ref;
+        let ptr = fc.pool.alloc_term(RawTermTag.pointer, TermId.ty_u32.raw_u32());
+        let shape = fc.decls.add();
+        let members = [ptr];
+        let style = if tagged { luna_pool.NominalKind.enumeration } else { luna_pool.NominalKind.structure }
+        std.panic.assert(fc.decls.set_fields(shape, members.as_slice(), .kind = style));
+        let result = TypeRef.pure_core(fc.pool.alloc_term(RawTermTag.nominal_nullary, shape.raw_u32()));
+        let product = fc.decls.add();
+        std.panic.assert(fc.decls.set_fields(product, Slice<TermId>.empty(), .kind = .product));
+        let pack = TypeRef.pure_core(fc.pool.application(.normal_form_type, product, members.as_slice()));
+        var b = BodyIrBuilder<>.new(fc.decls.add(.exported = true));
+        let local = b.push_local(param(pack)).unwrap();
+        let fields = b.local_read(local).unwrap();
+        let root = if tagged {
+            let ordinal = b.push_expr(RawOp.lit_u64, 0u64, TypeRef.pure_core(TermId.ty_usize));
+            b.push_expr(RawOp.construct_enum, pack2(ordinal.raw_u32(), fields.raw_u32()), result)
+        } else {
+            b.push_expr(RawOp.construct_struct, fields.raw_u32().as(u64), result)
+        }
+        let body = b.finish(root).unwrap();
+        let graph = build_cfg(body.ref).unwrap();
+        std
+            .panic
+            .assert(
+                verify_memory_effects(fc, body.ref, graph.ref, Slice<CleanupSite>.empty())
+                    matches error VerifyErr.UndeclaredReachability(_),
+            );
+    }
+}

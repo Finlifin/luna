@@ -389,7 +389,7 @@ pub pure comptime fn comptime_tuple_append(tuple: T, element: E) -> TupleAppend(
     .tuple_append'builtin(tuple, element)
 }
 
-pub fn construct_struct(comptime S: Type, fields: F) -> S where F: Type {
+pub fn construct_struct(comptime S: Type, fields: F) -> &fields S where F: Type {
     .construct_struct'builtin(S, fields)
 }
 
@@ -489,7 +489,7 @@ pub pure fn enum_variant_field_ptr(comptime E: Type, ptr: *E, comptime v: usize,
     .enum_variant_field_ptr'builtin(E, ptr, v, f)
 }
 
-pub fn construct_enum(comptime E: Type, comptime v: usize, fields: F) -> E where F: Type {
+pub fn construct_enum(comptime E: Type, comptime v: usize, fields: F) -> &fields E where F: Type {
     .construct_enum'builtin(E, v, fields)
 }
 

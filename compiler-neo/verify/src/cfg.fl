@@ -473,6 +473,12 @@ impl Builder {
 
             .effect_op(e) => self.visit_effect_op(body, e)!,
 
+            .reflection(.unary { op: .construct_struct, value }) => self.append(value)!,
+            .reflection(.binary { op: .construct_enum, left, right }) => {
+                self.append(left)!;
+                self.append(right)!;
+            },
+
             .reflection(.projection { op, subject, variant, field })
                 if op == RawOp.enum_variant_field_ptr => {
                 self.append(subject)!;

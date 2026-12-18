@@ -1,0 +1,176 @@
+{-
+    Preserve checked construction in an open binding. Once the type,
+    field pack and optional variant are known, destructure the product
+    exactly once. The ordinary aggregate, move and cleanup paths then
+    own each field independently, including non-Copy values.
+-}
+use calls.Argument;
+use exprs.{Expressions, ty}
+use luna_base.SymId;
+use luna_body_ir.{BodyOperand, ExprId, PatId, RawOp, RawPatOp, pack2}
+use luna_fcu.Fcu;
+use luna_hir.{HirNode, HirNodeId}
+use luna_pool.{RawTermTag, TermId, TypeRef}
+use reflection_projections.{argument, ordinal}
+use std.prelude.*;
+use unit_elab.ElabErr;
+
+fn definition(
+    state: *Expressions<fc, Phase>,
+    n: HirNode,
+    tagged: bool,
+    out: TypeRef,
+) -> !ElabErr ExprId where quote fc: *Fcu, Phase: Type {
+    let count = tagged.select(3usize, 2usize);
+    return error ElabErr.InvalidCall while n.children.len_usize() != count + 1usize;
+    let target = state.type_at(state.child(n, 1usize)!)!;
+    return error ElabErr.TypeMismatch while target != out.core;
+    if tagged {
+        let tag = state.check(state.child(n, 2usize)!, ty(TermId.ty_usize))!;
+        let fields = state.check(state.child(n, 3usize)!, null)!;
+        return state.emit(n, RawOp.construct_enum, pack2(tag.raw_u32(), fields.raw_u32()), out);
+    }
+    let fields = state.check(state.child(n, 2usize)!, null)!;
+    state.emit(n, RawOp.construct_struct, fields.raw_u32().as(u64), out)
+}
+
+fn schema(
+    state: *Expressions<fc, Phase>,
+    out: TypeRef,
+    variant: ?usize,
+) -> !ElabErr Vec<TypeRef> where quote fc: *Fcu, Phase: Type {
+    var types = Vec<TypeRef>.new();
+    if variant is index? do {
+        let decl = state.nominal(out.core).ok_or(ElabErr.InvalidType)!;
+        let input = state.input.*.for_decl(decl).ok_or(ElabErr.InvalidDeclaration)!;
+        let item = input.owner(decl).ok_or(ElabErr.InvalidDeclaration)!;
+        return error ElabErr.InvalidType while item.item_tag != .enum_def;
+        var cases = Vec<HirNodeId>.new();
+        infra_headers.leaves(input, item.node, cases.ref, 0u32)!;
+        let member = cases.get(index).ok_or(ElabErr.InvalidCall)!;
+        let payload = infra_headers.variant_payload(input, member)!;
+        for i in 0usize..payload.children.len() {
+            types.push(state.payload_field(out, decl, payload.ref, i)!);
+        }
+    } else {
+        let names = state.field_names(out)!;
+        for i in 0usize..names.len() {
+            types.push(state.field(out, names.get(i).unwrap(), .constructing = true)!.t);
+        }
+    }
+    types
+}
+
+fn unpack(
+    state: *Expressions<fc, Phase>,
+    n: HirNode,
+    fields: ExprId,
+    types: Slice<TypeRef>,
+    output: *Vec<BodyOperand>,
+) -> !ElabErr ExprId where quote fc: *Fcu, Phase: Type {
+    let source = state.value_type(fields);
+    if source.core == TermId.ty_unit or source.core == TermId.ty_void {
+        return error ElabErr.TypeMismatch while not types.is_empty();
+        return fields;
+    }
+
+    let shape = state.shape(source)!;
+    return error ElabErr.TypeMismatch while shape.element.is_some() or shape.len != types.len();
+    let unit = state.unit.*;
+    var pieces = Vec<PatId>.new();
+    for i in 0usize..types.len() {
+        let t = types[i].*;
+        return error ElabErr.TypeMismatch while shape.ref.at(i) != t;
+        let slot = state.declare(SymId.empty, t, false, false)!;
+        let _ = unit.slots.pop();
+        let wild = unit.body.push_pattern(RawPatOp.wild, 0u64, .span = n.span);
+        let binding = unit.body.bind_pattern(slot, wild, .span = n.span)! {
+            _ => return error ElabErr.InvalidPattern,
+        }
+        let use_site = unit.body.local_read(slot, .span = n.span)! {
+            _ => return error ElabErr.InvalidExpression,
+        }
+        pieces.push(binding);
+        output.push(.expr(use_site));
+    }
+    let product = unit.body.tuple_pattern(pieces.as_slice(), .span = n.span)! {
+        _ => return error ElabErr.InvalidPattern,
+    }
+    let words = [BodyOperand.expr(fields), BodyOperand.absent, BodyOperand.absent];
+    state.packet(n, RawOp.let_pattern, .pat(product), words.as_slice(), ty(TermId.ty_void))
+}
+
+fn specialize(
+    state: *Expressions<fc, Phase>,
+    n: HirNode,
+    args: Slice<Argument>,
+    tagged: bool,
+    out: TypeRef,
+) -> !ElabErr ?ExprId where quote fc: *Fcu, Phase: Type {
+    let fields = argument(args, tagged.select(2usize, 1usize))!;
+    let target = fc.pool.tag_of(out.core);
+    let source = fc.pool.tag_of(state.value_type(fields).core);
+    return null while target matches .bound or .bound_large or .comptime_call;
+    return null while source matches .bound or .bound_large or .comptime_call;
+    var variant: ?usize = null;
+    var words = Vec<BodyOperand>.new();
+    if tagged {
+        let index? = ordinal(state, argument(args, 1usize)!) else { return null; }
+        variant = index;
+        words.push(.word(index.as(u32)));
+    }
+    let types = schema(state, out, variant)!;
+    let decl = state.nominal(out.core);
+    if decl.is_some() {
+        words.push(.word(types.len().as(u32)));
+    }
+    let step = unpack(state, n, fields, types.as_slice(), words.ref)!;
+    let value = if decl is d? do {
+        let op = if tagged { RawOp.variant_op } else { RawOp.record }
+        state.packet(n, op, .decl(d), words.as_slice(), out)!
+    } else {
+        state.packet(n, RawOp.anon_record, .word(types.len().as(u32)), words.as_slice(), out)!
+    }
+    state.finish_steps(n, [step].as_slice(), value)!
+}
+
+test reflection_construction_checks_both_runtime_bindings {
+    var code = 0u16;
+    let a =
+        "fn build(comptime S:Type, fields:F) -> &fields S where F { "
+        ".construct_struct'builtin(S,fields) }";
+    let b =
+        "fn build(comptime E:Type, comptime v:usize, fields:F) -> &fields E where F { "
+        ".construct_enum'builtin(E,v,fields) }";
+    let rec = expr_tests.program(a, code.ref, .builtin_protocols = true).unwrap();
+    let tag = expr_tests.program(b, code.ref, .builtin_protocols = true).unwrap();
+    std.panic.assert(expr_tests.contains(rec.ref, RawOp.construct_struct));
+    std.panic.assert(expr_tests.contains(tag.ref, RawOp.construct_enum));
+    let bad =
+        "fn build(comptime E:Type, v:usize, fields:F) -> &fields E where F { "
+        ".construct_enum'builtin(E,v,fields) }";
+    std
+        .panic
+        .assert(
+            expr_tests.program(bad, code.ref, .builtin_protocols = true)
+                matches error ElabErr.InvalidDeclaration,
+        );
+}
+
+test reflection_construction_materializes_the_checked_field_pack_once {
+    let defs =
+        "struct Pair { a:bool, b:u32, } "
+        "fn build(comptime S:Type, fields:Product<bool,u32>) -> &fields S { "
+        ".construct_struct'builtin(S,fields) } ";
+    let ok = "fn run() -> Pair { build(Pair, (true, 42u32)) }";
+    let body = expr_iteration.loop_source(std.fmt.format("{}{}", defs, ok).as_str()).unwrap();
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.let_pattern));
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.record));
+    let wrong = "struct Wrong { a:u32, b:bool, } fn run() -> Wrong { build(Wrong, (true, 42u32)) }";
+    std
+        .panic
+        .assert(
+            expr_iteration.loop_source(std.fmt.format("{}{}", defs, wrong).as_str())
+                matches error ElabErr.TypeMismatch,
+        );
+}

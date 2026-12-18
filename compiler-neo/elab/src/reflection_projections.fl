@@ -19,12 +19,16 @@ enum Projection {
     record,
     product,
     variant,
+    construct_struct,
+    construct_enum,
 }
 
 derive Copy, Clone, Eq for Projection;
 
 fn operation(symbol: str) -> ?Projection {
     symbol match {
+        "construct_struct" => .construct_struct,
+        "construct_enum" => .construct_enum,
         "field_ptr" => .record,
         "tuple_elem_ptr" => .product,
         "enum_variant_field_ptr" => .variant,
@@ -52,8 +56,16 @@ fn binding(fc: *Fcu<>, file: UnitInput, item: HirOwnerRecord) -> ?Projection {
     let head = h.child(call, 0usize)?;
     return null while h.node(head)?.view?.kind != .builtin_sym;
     let kind = operation(fc.strings.get(h.node(h.child(head, 0usize)?)?.name?)?)?;
-    let ptr = (kind == .variant).select(1usize, 0usize);
-    let arity = (kind == .variant).select(4usize, 2usize);
+    let constructs = kind matches .construct_struct or .construct_enum;
+    let arity = kind match {
+        .construct_enum => 3usize,
+        .variant => 4usize,
+        _ => 2usize,
+    }
+
+    -- Constructors take the field pack last. Pointer operations
+    -- instead take a borrowed base, after any explicit type input.
+    let runtime = if constructs { arity - 1usize } else { (kind == .variant).select(1usize, 0usize) }
     return null while h.node(call)?.children.len_usize() != arity + 1usize;
 
     var index = 0usize;
@@ -76,13 +88,13 @@ fn binding(fc: *Fcu<>, file: UnitInput, item: HirOwnerRecord) -> ?Projection {
         let .expr(use_site)? = h.element(arg) else { return null; }
         return null while h.expr_tag(use_site) != .resolved_param
             or h.node(arg)?.name != formal
-            or infra_binders.has(node.flags, 2u16) != (index != ptr);
-        if index == ptr {
+            or infra_binders.has(node.flags, 2u16) != (index != runtime);
+        if index == runtime {
             origin = formal;
         }
         index += 1usize;
     }
-    return null while index != arity or origin.is_none() or borrow != origin;
+    return null while index != arity or borrow != origin;
     kind
 }
 
@@ -116,6 +128,10 @@ fn definition(
     let file = state.input.*;
     let item = file.owner(state.source_owner()).ok_or(ElabErr.InvalidDeclaration)!;
     return error ElabErr.InvalidDeclaration while binding(fc, file, item) != op;
+    if op matches .construct_struct or .construct_enum {
+        let value = state.value_operand(out).ok_or(ElabErr.InvalidType)!;
+        return reflection_construction.definition(state, n, op == .construct_enum, value);
+    }
     let pos = (op == .variant).select(2usize, 1usize);
     let ptr = state.check(state.child(n, pos)!, null)!;
     let owner = state.pointee(state.value_type(ptr)).ok_or(ElabErr.TypeMismatch)!;
@@ -169,6 +185,10 @@ fn specialize(
     out: TypeRef,
 ) -> !ElabErr ?ExprId where quote fc: *Fcu, Phase: Type {
     let op? = binding(fc, file, item) else { return null; }
+    if op matches .construct_struct or .construct_enum {
+        let value = state.value_operand(out).ok_or(ElabErr.InvalidType)!;
+        return reflection_construction.specialize(state, n, args, op == .construct_enum, value);
+    }
     let tagged = op == .variant;
     let ptr = argument(args, tagged.select(1usize, 0usize))!;
     let owner = state.pointee(state.value_type(ptr)).ok_or(ElabErr.TypeMismatch)!;
@@ -179,6 +199,7 @@ fn specialize(
     var variant: ?ExprId = null;
     var index = 0usize;
     let field = op match {
+        .construct_struct or .construct_enum => return error ElabErr.InvalidCall,
         .record => {
             let raw? = constant(state, selector, RawTermTag.val_symbol) else { return null; }
             let name = SymId.new(raw).ok_or(ElabErr.InvalidType)!;
