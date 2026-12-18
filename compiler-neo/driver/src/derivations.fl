@@ -10,6 +10,17 @@ use luna_hir.{Derivation, FileHir, HirExprTag, HirNodeId, HirOwnerRecord}
 use requests.DriverErr;
 use std.prelude.*;
 
+-- An item written inside a strategy is a template. Its signature is
+-- available for declaration checks, but its body has no receiver until
+-- Derivation.instantiate reparents it under the generated impl. Only
+-- that owner can provide the fields, witnesses and origins of Self.
+fn template_member(input: luna_elab.UnitInput, owner: HirOwnerRecord) -> !DriverErr bool {
+    let parent? = owner.lexical_parent else { return false; }
+    let id = input.relocate(parent).ok_or(DriverErr.CompilationFailed)!;
+    let enclosing = input.owner(id).ok_or(DriverErr.CompilationFailed)!;
+    enclosing.item_tag == .deriver_def
+}
+
 struct Strategy {
     file: usize,
     owner: HirOwnerRecord,

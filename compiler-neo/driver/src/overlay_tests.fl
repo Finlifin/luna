@@ -437,3 +437,21 @@ test derivation_proofs_relocate_the_enclosing_module {
             "derivation strategy requirement is not satisfied",
         );
 }
+
+test strategy_members_check_fields_and_results_under_each_generated_owner {
+    let path = std.fmt.format("/tmp/derive-owner-{}.fl", std.process.id());
+    let req = SemanticRequest { path: path.as_str() }
+    var engine = DriverEngine<>.new(SessionOptions.default_options());
+    let defs =
+        "trait Report { fn report_value(*self) -> u32; } "
+        "derive fn inspect for Report { fn report_value(*self) -> u32 { self.code.* } } "
+        "struct Request { code:u32, } derive Report.use(inspect) for Request; ";
+    engine.set_overlay(req.path, defs).unwrap();
+    std.panic.assert_eq(engine.execute_semantic(.check_cmd, req).unwrap().exit_code, 0i32);
+    let bad = std.fmt.format("{}struct Other {{ cost:u32, }} derive Report.use(inspect) for Other;", defs);
+    engine.set_overlay(req.path, bad.as_str()).unwrap();
+    let rejected = engine.execute_semantic(.check_cmd, req).unwrap();
+    std.panic.assert_eq(rejected.exit_code, 1i32);
+    std.panic.assert_eq(rejected.diagnostics.len(), 1usize);
+    std.panic.assert_eq(rejected.diagnostics[0usize].code.*.number, luna_base.diag_codes.E2201.number);
+}

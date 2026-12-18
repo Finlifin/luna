@@ -199,6 +199,7 @@ fn analyze(
             let owner = input.hir.owners_slice()[j].*;
             continue while not (owner.item_tag
                 matches .fn_def or .fn_decl or .test_def or .case_def or .predicate_def);
+            continue while derivations.template_member(input, owner)!;
             let id = input.decl(j).unwrap();
             verification.register(pt.ref, input, id)! {
                 .CompilationFailed => {
