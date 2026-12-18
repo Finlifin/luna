@@ -418,10 +418,12 @@ impl:effects Writer {
         return error LlvmBackendErr.VerificationFailed while kind_of(owner) != .pointer;
         let acquire = self.stack_callback(s.acquire, true)!;
         let release = self.stack_callback(s.release, false)!;
-        let table = self.effect_array(3usize);
-        self.ir.store(table, acquire);
-        self.ir.store(self.ir.at_offset(table, 8u32), release);
-        self.ir.store(self.ir.at_offset(table, 16u32), owner);
+        let table = self.ir.allocate_record(self.rt.types.pool.*);
+        let fields = self.rt.types.*.stack_pool(self.ir.builder, self.ir.get(table)).unwrap();
+        self.ir.write_field(fields.acquire().unwrap(), acquire);
+        self.ir.write_field(fields.release().unwrap(), release);
+        self.ir.write_field(fields.owner().unwrap(), owner);
+
         let saved = self.rt.active.*;
 
         let ctx = if saved is current? do { current } else { self.root_context() }

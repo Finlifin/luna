@@ -154,6 +154,21 @@ use types.LlvmTypeKind;
 -- The bridge owner holds the actual pool, its two C callbacks and the
 -- per-installation call counts. Keeping each count beside its owner also
 -- detects accidental allocation through the system pool.
+^attrs.layout.base_type(u8)
+^attrs.layout.width(8)
+^attrs.layout.discrete_tag
+enum BridgeWord {
+    owner = 0,
+    acquire_fn = 1,
+    release_fn = 2,
+    acquired = 3,
+    released = 4,
+}
+
+impl BridgeWord {
+    fn bytes(self) -> u32 = self'bitvec.as(u32) * Type.size_of(u64).as(u32);
+}
+
 fn forward_callback(program: *Program, ir: *IirUnit<>, name: str, acquire: bool) {
     let ptr = LlvmTypeKind.pointer;
     let word = LlvmTypeKind.integer(64u32);
@@ -162,12 +177,14 @@ fn forward_callback(program: *Program, ir: *IirUnit<>, name: str, acquire: bool)
     let f = program.declare(name, ret, args.as_slice(), .c).unwrap();
     var b = Writer.new(ir, program, f);
     let state = b.ir.param(ptr, 0u32);
-    let code = b.ir.load(ptr, b.ir.at_offset(addr_of(state), if acquire { 8u32 } else { 16u32 }));
-    let slot = b.ir.at_offset(addr_of(state), if acquire { 24u32 } else { 32u32 });
+    let callback = if acquire { BridgeWord.acquire_fn } else { BridgeWord.release_fn }
+    let count = if acquire { BridgeWord.acquired } else { BridgeWord.released }
+    let code = b.ir.load(ptr, b.ir.at_offset(addr_of(state), callback.bytes()));
+    let slot = b.ir.at_offset(addr_of(state), count.bytes());
     b.ir.store(slot, b.ir.math(.add, b.ir.load(word, slot), b.ir.number(word, 1u64)));
     let inputs =
         [
-            b.ir.load(ptr, addr_of(state)),
+            b.ir.load(ptr, b.ir.at_offset(addr_of(state), BridgeWord.owner.bytes())),
             b.ir.param(args[1usize].*, 1u32),
             b.ir.param(args[2usize].*, 2u32),
             b.ir.param(ptr, 3u32),
@@ -294,24 +311,42 @@ fn compile_scope(program: Program, ir: *IirUnit<>) {
 
     var w = Writer.new(ir, program.ref, f);
     let state = w.effect_array(5usize);
-    w.ir.store(state, w.ir.param(ptr, 2u32));
-    w.ir.store(w.ir.at_offset(state, 8u32), w.ir.param(ptr, 0u32));
-    w.ir.store(w.ir.at_offset(state, 16u32), w.ir.param(ptr, 1u32));
+    w.ir.store(w.ir.at_offset(state, BridgeWord.owner.bytes()), w.ir.param(ptr, 2u32));
+    w.ir.store(w.ir.at_offset(state, BridgeWord.acquire_fn.bytes()), w.ir.param(ptr, 0u32));
+    w.ir.store(w.ir.at_offset(state, BridgeWord.release_fn.bytes()), w.ir.param(ptr, 1u32));
     let word = LlvmTypeKind.integer(64u32);
-    w.ir.store(w.ir.at_offset(state, 24u32), w.ir.number(word, 0u64));
-    w.ir.store(w.ir.at_offset(state, 32u32), w.ir.number(word, 0u64));
+    w.ir.store(w.ir.at_offset(state, BridgeWord.acquired.bytes()), w.ir.number(word, 0u64));
+    w.ir.store(w.ir.at_offset(state, BridgeWord.released.bytes()), w.ir.number(word, 0u64));
 
     let local = w.ir.alloc_slot(ptr);
     w.ir.store_slot(local, pointer(state));
     w.frame.locals.push(local);
     w.rt.active = w.root_context();
-    let previous = w.effect_array(3usize);
+    let previous = w.ir.allocate_record(w.rt.types.pool);
     let field = w.ir.struct_field_ptr(w.rt.context(w.ir.ref, w.rt.active.unwrap()).pool().unwrap());
     w.ir.store(field, pointer(previous));
 
     let result = w.visit(ir.root.*.unwrap()).unwrap();
     w.emit_cond_trap(w.ir.cmp(.eq, w.ir.load(ptr, field), pointer(previous)));
-    w.emit_cond_trap(w.ir.cmp(.eq, w.ir.load(word, w.ir.at_offset(state, 24u32)), w.ir.number(word, 1u64)));
-    w.emit_cond_trap(w.ir.cmp(.eq, w.ir.load(word, w.ir.at_offset(state, 32u32)), w.ir.number(word, 1u64)));
+    w
+        .emit_cond_trap(
+            w
+                .ir
+                .cmp(
+                    .eq,
+                    w.ir.load(word, w.ir.at_offset(state, BridgeWord.acquired.bytes())),
+                    w.ir.number(word, 1u64),
+                ),
+        );
+    w
+        .emit_cond_trap(
+            w
+                .ir
+                .cmp(
+                    .eq,
+                    w.ir.load(word, w.ir.at_offset(state, BridgeWord.released.bytes())),
+                    w.ir.number(word, 1u64),
+                ),
+        );
     w.finish(result);
 }
