@@ -1,0 +1,17 @@
+use std.prelude.*;
+
+^attrs.layout.base_type(u32)
+^attrs.layout.width(32)
+^attrs.layout.discrete_tag
+enum Ticket {
+    at: 0b0 (index: BitVec<31>),
+}
+
+test unused_prefix_as_optional_niche {
+    std.panic.assert(Ticket.try_from(0x8000_0000u32).is_none());
+    let plain = Type.size_of(Ticket);
+    let optional = Type.size_of(?Ticket);
+    std.panic.assert_eq(plain, 4usize);
+    std.fmt.eprintln("plain {} optional {}", plain, optional).unwrap();
+    std.panic.assert_eq(optional, plain);
+}
