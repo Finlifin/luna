@@ -283,6 +283,7 @@ pub fn verify_iir_unit(fcu: &Fcu, unit: &IirUnit) -> Result<(), Vec<IirVerifyErr
         active_env_len: 0,
         active_shape_holes: None,
         active_effect_row: unit.effect_row,
+        async_work: None,
     };
     ctx.run();
     if ctx.errors.is_empty() {
@@ -351,6 +352,8 @@ struct VerifyCtx<'a> {
     active_shape_holes: Option<SmallVec<[u32; 4]>>,
     /// Effect row of the currently walked function or closure body (issues/0366).
     active_effect_row: TermId,
+    /// Only the work closure of the current async arm receives an ancestor snapshot.
+    async_work: Option<IirId>,
 }
 
 impl<'a> VerifyCtx<'a> {
@@ -2085,6 +2088,11 @@ impl<'a> VerifyCtx<'a> {
                             in_handler_arm,
                             visiting,
                         );
+                        let previous_work = self.async_work;
+                        self.async_work = match hd.abi {
+                            EffectAbi::Async => self.async_arm_work(arm.body),
+                            _ => None,
+                        };
                         self.walk_scopes(
                             arm.body,
                             active_loops,
@@ -2093,6 +2101,7 @@ impl<'a> VerifyCtx<'a> {
                             in_handler_arm,
                             visiting,
                         );
+                        self.async_work = previous_work;
                     }
                 }
                 *in_handler_arm = prev_arm;
@@ -2164,11 +2173,18 @@ impl<'a> VerifyCtx<'a> {
                         visiting,
                     );
                 }
-                // Closure body starts a fresh loop-label stack, fresh handler-arm scope,
-                // fresh active effect handler stack, and uses its own declared effect row
-                // (issues/0366: lifted closures supply evidence from their own callable signature).
+                // Loop labels and resume never cross a closure boundary. The spawned
+                // task receives outer evidence in addition to its runtime ABI row.
+                // The handler being installed was already popped before walking arms.
                 let mut closure_loops = Vec::new();
                 let mut closure_handlers = Vec::new();
+                if self.async_work == Some(id) {
+                    closure_handlers.extend_from_slice(active_effect_handlers);
+                    closure_handlers.extend(
+                        crate::unit::effect_operations(self.fcu, self.active_effect_row)
+                            .map(|op| op.decl),
+                    );
+                }
                 let mut closure_arm: Option<EffectAbi> = None;
                 let prev_effect_row = self.active_effect_row;
                 self.active_effect_row = self
@@ -2301,6 +2317,31 @@ impl<'a> VerifyCtx<'a> {
         }
 
         visiting.remove(&id);
+    }
+
+    fn async_arm_work(&self, mut body: IirId) -> Option<IirId> {
+        // Elaboration delivers the work to the registered spawn operation. Follow
+        // only the arm's result, never arbitrary calls or closure captures in it.
+        for _ in 0..self.unit.ops.len() {
+            match self.unit.inst_view(body)? {
+                IirInstView::CleanupScope { body: inner, .. }
+                | IirInstView::EffectRun {
+                    computation: inner, ..
+                } => body = inner,
+                IirInstView::CallDirect {
+                    callee_idx, args, ..
+                } if self.unit.callees.get(callee_idx as usize)?.decl
+                    == self.fcu.protocols.async_spawn_task_fn? =>
+                {
+                    return args.get(1).copied();
+                }
+                IirInstView::Closure { .. } if self.fcu.protocols.async_spawn_task_fn.is_none() => {
+                    return Some(body);
+                }
+                _ => return None,
+            }
+        }
+        None
     }
 
     fn effect_in_row(&self, mut cur: TermId, op_decl: DeclId) -> bool {

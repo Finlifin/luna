@@ -144,3 +144,23 @@ pub fn main() -> i32 {
         "expected unhandled AsyncRuntimeOps error when `.use(runtime)` is omitted, got:\n{err}"
     );
 }
+
+#[test]
+fn ordinary_closure_inside_an_async_arm_needs_its_own_effect_row() {
+    let err = check_single_file_err(
+        "async-nested-closure",
+        r#"
+effect offset() -> u32;
+async effect fetch_one(n: u32) -> u32;
+fn apply(g: %c fn() -> u32) -> u32 where c: Type.vars.Closure {
+    g()
+}
+pub fn fetch_with_offset(value: u32) -> #[builtin.AsyncRuntimeOps, offset] u32 {
+    do { fetch_one(value)#.await }# {
+        async fetch_one(x) => x + apply(|| -> u32 { offset()# }),
+    }
+}
+"#,
+    );
+    assert!(err.contains("E2243") && err.contains("offset"), "{err}");
+}

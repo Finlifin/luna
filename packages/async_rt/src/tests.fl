@@ -76,6 +76,25 @@ async effect produce_oneshot(tx: OneshotSender<u32>) -> bool;
 
 async effect produce_channel(tx: Sender<u32>);
 
+effect offset() -> u32;
+
+fn fetch_with_offset(value: u32) -> #[builtin.AsyncRuntimeOps, offset] u32 {
+    do { fetch_one(value)#.await }# {
+        async fetch_one(x) => x + offset()#,
+    }
+}
+
+test async_handler_inherits_callers_effect_evidence {
+    var rt = LocalRuntime.new();
+    let result =
+        (fetch_with_offset(40u32)# {
+            offset() => 2u32,
+        })
+            .use(rt);
+    check_eq_u32(result, 42u32);
+    check_eq_u64(rt.tasks_completed(), 1u64);
+}
+
 test async_effect_double_concurrent_submit_then_await {
     var submitted = false;
     var ran_count: u32 = 0u32;
