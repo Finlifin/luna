@@ -342,8 +342,21 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         var concrete: ?DeclId = null;
         let boundary = fc.decls.first_local().as(usize);
 
-        for i in 0usize..boundary + fc.decls.len() {
-            let iface = DeclId.new(i.as(u32)).unwrap();
+        let index = self.input.source_names.*;
+        var local = Vec<DeclId>.new();
+        if index is names? do {
+            local.extend_from_slice(names.traits_for(name));
+        }
+        let end = if index.is_some() { boundary } else { boundary + fc.decls.len() }
+
+        -- Mounted declarations remain lazy. Local buckets were collected
+        -- in reverse declaration order, like the ordinary name chains.
+        for i in 0usize..end + local.len() {
+            let iface = if i < end {
+                DeclId.new(i.as(u32)).unwrap()
+            } else {
+                local[local.len() - 1usize - (i - end)].*
+            }
             continue while self.method_id(iface, name).is_none() or not self.visible_trait(iface);
 
             let comptime_source = if fc.decls.source(iface) is row? do {

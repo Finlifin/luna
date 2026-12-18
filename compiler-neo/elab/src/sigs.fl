@@ -65,6 +65,7 @@ derive Clone, Copy for NameEntry;
 pub struct SourceNames {
     heads: HashMap<SymId, usize>,
     entries: Vec<NameEntry>,
+    methods: HashMap<SymId, Vec<DeclId>> = HashMap<SymId, Vec<DeclId>>.new(),
 }
 
 impl SourceNames {
@@ -76,8 +77,11 @@ impl SourceNames {
             for j in 0usize..owners.len() {
                 let ordinal = owners.len() - j - 1usize;
                 let row = owners[ordinal].*;
-                continue while row.lexical_parent.is_some() or row.name == SymId.empty;
                 let id = DeclId.new(ranges[i].start.* + ordinal.as(u32)).unwrap();
+                if row.item_tag == .trait_def {
+                    index.record_methods(files[i], row, id);
+                }
+                continue while row.lexical_parent.is_some() or row.name == SymId.empty;
                 let next = index.heads.insert(row.name, index.entries.len());
                 index
                     .entries
@@ -92,6 +96,33 @@ impl SourceNames {
             }
         }
         index
+    }
+
+    -- Index declaration membership only. Visibility, phase and applicable
+    -- implementations are properties of the caller's lookup context.
+    fn record_methods(*self, file: *luna_hir.FileHir<>, row: HirOwnerRecord, id: DeclId) {
+        let root = file.node(row.node).unwrap();
+        for i in 0usize..root.children.len_usize() {
+            let node = file.edge(root.children, i).unwrap();
+            let .item(item) = file.element(node).unwrap() else { continue; }
+            let member = file.owner(item).unwrap();
+            continue while not (member.item_tag matches .fn_def or .fn_decl);
+            let key = member.name;
+            if self.methods.get_mut(key.ref) is bucket? do {
+                if bucket.get(bucket.len() - 1usize) != id {
+                    bucket.push(id);
+                }
+            } else {
+                var group = Vec<DeclId>.new();
+                group.push(id);
+                let _ = self.methods.insert(key, group);
+            }
+        }
+    }
+
+    fn traits_for(*self, name: SymId) -> &self Slice<DeclId> {
+        let bucket? = self.methods.get_ptr(name.ref) else { return Slice<DeclId>.empty(); }
+        bucket.as_slice()
     }
 
     fn find(*self, input: UnitInput, name: SymId, upstream: ?DeclId) -> ?DeclId {

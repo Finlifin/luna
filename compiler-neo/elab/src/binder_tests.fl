@@ -195,6 +195,35 @@ test dense_name_index_matches_lexical_and_export_lookup {
     std.panic.assert(sigs.lookup(fc.ref, fast, fc.ref.strings.lookup("hidden").unwrap()).is_none());
 }
 
+test method_index_keeps_distinct_traits_and_excludes_inherent_members {
+    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var files = Vec<luna_hir.FileHir<>>.new();
+    files
+        .push(
+            frontend(
+                "trait First { fn read(*self); } struct Item {} impl Item { fn read(*self) {} }",
+                fc.ref.strings,
+            ),
+        );
+    files.push(frontend("pub trait Second { fn read(*self) {} fn write(*self); }", fc.ref.strings));
+    var ranges = Vec<luna_base.ExtraSlice>.new();
+    for i in 0usize..files.len() {
+        ranges.push(ingest_file(fc.ref, files[i]));
+    }
+    let index = sigs.SourceNames.collect(files.as_slice(), ranges.as_slice());
+    let read = index.ref.traits_for(fc.ref.strings.lookup("read").unwrap());
+    std.panic.assert_eq(read.len(), 2usize);
+    let first = UnitInput.new(files[0usize], ranges.get(0usize).unwrap()).unwrap();
+    let second = UnitInput.new(files[1usize], ranges.get(1usize).unwrap()).unwrap();
+    std.panic.assert_eq(first.owner(read[1usize].*).unwrap().name, fc.ref.strings.lookup("First").unwrap());
+    std
+        .panic
+        .assert_eq(second.owner(read[0usize].*).unwrap().name, fc.ref.strings.lookup("Second").unwrap());
+    let write = index.ref.traits_for(fc.ref.strings.lookup("write").unwrap());
+    std.panic.assert_eq(write.len(), 1usize);
+    std.panic.assert_eq(write[0usize].*, read[0usize].*);
+}
+
 test nominal_and_alias_bindings_shadow_primitive_spellings {
     var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
     let file =
