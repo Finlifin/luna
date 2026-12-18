@@ -231,10 +231,13 @@ impl:staged Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         var events = Vec<host.Event>.new();
         let answer =
             evaluate<fc, pt, unit, body>(root, args.as_slice(), budget.ref, events.ref, self.input.*);
-        self.record_events(events.ref)!;
         self.unit.*.budgets.steps.* = budget.max_steps;
+        self.record_events(events.ref)!;
         answer! {
-            _ => return error ElabErr.ComptimeFailed,
+            cause => {
+                let code = infra_eval.failure_code(cause, luna_base.diag_codes.E2501);
+                return error self.reject(.ComptimeFailed, code, host.failure(cause));
+            },
         }
     }
 

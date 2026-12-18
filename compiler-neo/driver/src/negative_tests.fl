@@ -477,3 +477,20 @@ test forwarding_reachable_views_keeps_the_carrier_and_checks_external_capture {
         "impl Visit for Item { fn visit(self, x:str) { helper(borrow(x)); } }",
     );
 }
+
+test splice_reports_the_generator_failure_once_at_the_use_site {
+    let path = std.fmt.format("/tmp/code-generator-{}.fl", std.process.id());
+    let req = requests.SemanticRequest { path: path.as_str() }
+    var compiler = engine.DriverEngine<>.new(requests.SessionOptions.default_options());
+    let source =
+        "comptime fn emit(x:u32) -> <|-u32> { let n = 42u32 / x; '(n) }\n"
+        "pub fn main() -> u32 { ~<emit(0u32)> }";
+    compiler.set_overlay(req.path, source).unwrap();
+    let failed = compiler.execute_semantic(.check_cmd, req).unwrap();
+    std.panic.assert_eq(failed.exit_code, 1i32);
+    std.panic.assert_eq(failed.diagnostics.len(), 1usize);
+    let d = failed.diagnostics[0usize];
+    std.panic.assert_eq(d.code.number.*, 2501u16);
+    std.panic.assert(d.message.as_str().contains("division by zero"));
+    std.panic.assert_eq(d.primary.start.*.as(u64), source.find("~<").unwrap());
+}
