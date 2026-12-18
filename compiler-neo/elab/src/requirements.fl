@@ -52,27 +52,8 @@ impl Requirements<fc> where quote fc: *Fcu {
         for i in 0usize..formal.len() {
             args.push(fc.pool.subst_term(formal.get(i).unwrap(), self.inputs.*));
         }
-        let u = self.u.*;
-        let mark = u.ptc.checkpoint();
-        let range = u.ptc.arguments(args.as_slice());
-        let prop = PtcProp.trait_sat { subject: subject, trait_decl: iface, args: range, phase: self.phase.* }
-        let proof = u.ptc.prove(prop, .pool = fc.pool);
-        u.ptc.rollback(mark);
-        proof match {
-            .proved(_) => return,
-            .unknown(.unprovable) => {},
-            .blocked { ... } => return error ElabErr.UnresolvedMandatoryObligation,
-            .unknown(.budget_exhausted) => return error ElabErr.BudgetExhausted,
-            _ => return error ElabErr.TypeMismatch,
-        }
-        let answer = select_trait_impl(self.pt.*, subject, iface, args.as_slice(), self.phase.*, u.overlay, u.inf, u.ptc);
-        answer match {
-            .selected(_) => {},
-            .blocked { ... } => return error ElabErr.UnresolvedMandatoryObligation,
-            .ambiguous { ... } => return error ElabErr.Ambiguous,
-            .budget_exceeded => return error ElabErr.BudgetExhausted,
-            _ => return error ElabErr.TypeMismatch,
-        }
+        var query = TraitQuery<fc> { pt: self.pt.*, u: self.u.* }
+        query.check_trait(subject, iface, args.as_slice(), self.phase.*)
     }
 
     fn clause(*self, id: HirNodeId) -> !ElabErr void {
@@ -130,6 +111,37 @@ impl Requirements<fc> where quote fc: *Fcu {
             for j in 0usize..n.children.len_usize() {
                 self.clause(b.child(edge, j)!)!;
             }
+        }
+    }
+}
+
+struct TraitQuery where quote fc: *Fcu {
+    pt: *PerThread<fc>,
+    u: *UnitElab<>,
+}
+
+impl TraitQuery<fc> where quote fc: *Fcu {
+    fn check_trait(*self, subject: TypeRef, iface: DeclId, args: Slice<TypeRef>, phase: StagePhase) -> !ElabErr void {
+        let u = self.u.*;
+        let mark = u.ptc.checkpoint();
+        let range = u.ptc.arguments(args);
+        let prop = PtcProp.trait_sat { subject: subject, trait_decl: iface, args: range, phase: phase }
+        let proof = u.ptc.prove(prop, .pool = fc.pool);
+        u.ptc.rollback(mark);
+        proof match {
+            .proved(_) => return,
+            .unknown(.unprovable) => {},
+            .blocked { ... } => return error ElabErr.UnresolvedMandatoryObligation,
+            .unknown(.budget_exhausted) => return error ElabErr.BudgetExhausted,
+            _ => return error ElabErr.TypeMismatch,
+        }
+        let answer = select_trait_impl(self.pt.*, subject, iface, args, phase, u.overlay, u.inf, u.ptc);
+        answer match {
+            .selected(_) => {},
+            .blocked { ... } => return error ElabErr.UnresolvedMandatoryObligation,
+            .ambiguous { ... } => return error ElabErr.Ambiguous,
+            .budget_exceeded => return error ElabErr.BudgetExhausted,
+            _ => return error ElabErr.TypeMismatch,
         }
     }
 }

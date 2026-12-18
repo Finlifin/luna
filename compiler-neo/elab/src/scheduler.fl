@@ -26,7 +26,16 @@ derive Clone, Copy, Eq, Debug for WakeOutcome;
 
 pub effect await_fact(key: WaitKey, observed_gen: u64, catch k: builtin.Continuation) -> WakeOutcome;
 
+struct Answer {
+    index: usize,
+    value: luna_body_ir.ExprId,
+}
+
+derive Clone, Copy for Answer;
+
 pub enum GoalStep {
+    argument { index: usize, value: luna_body_ir.ExprId },
+    rejected(unit_elab.ElabErr),
     parked { key: WaitKey, observed_gen: u64, cont: TypedContinuation<WakeOutcome, GoalStep> },
     completed,
     aborted,
@@ -78,6 +87,7 @@ where
 
 pub enum ScheduleErr {
     NoStack,
+    Rejected(unit_elab.ElabErr),
     ProducerFailed,
     GoalAborted,
     Deadlock,
@@ -103,6 +113,7 @@ struct Waiter {
 pub struct ScheduleMark {
     publications: usize,
     waiters: usize,
+    answers: usize,
     floor: usize,
 }
 
@@ -111,17 +122,19 @@ derive Clone, Copy for ScheduleMark;
 -- One stable, lazily allocated slab owner. Waiting continuations drop
 -- before the pool even if a region unwinds without reaching drain().
 pub struct LocalScheduler {
-    pools: Vec<BoundedStackPool<65536usize>>,
+    pools: Vec<BoundedStackPool<524288usize>>,
     publications: Vec<Publication>,
     floor: usize,
     waiters: Vec<Waiter>,
+    answers: Vec<Answer> = Vec<Answer>.new(),
     pub fuel: u64,
+    resumed: u64 = 0u64,
 }
 
 impl LocalScheduler {
     pub fn new() -> Self {
         Self {
-            pools: Vec<BoundedStackPool<65536usize>>.new(),
+            pools: Vec<BoundedStackPool<524288usize>>.new(),
             publications: Vec<Publication>.new(),
             floor: 0usize,
             waiters: Vec<Waiter>.new(),
@@ -129,7 +142,7 @@ impl LocalScheduler {
         }
     }
 
-    fn pool(*self) -> &self.pools.buffer() *BoundedStackPool<65536usize> {
+    fn pool(*self) -> &self.pools.buffer() *BoundedStackPool<524288usize> {
         self.pools.get_ref(0usize).unwrap()
     }
 
@@ -138,6 +151,13 @@ impl LocalScheduler {
     }
 
     pub fn pending(*self) -> usize = self.waiters.len();
+
+    fn waiting_for(*self, key: WaitKey) -> bool {
+        for i in self.floor.*..self.waiters.len() {
+            return true while self.waiters.get_ref(i).unwrap().key.* == key;
+        }
+        false
+    }
 
     fn latest(*self, key: WaitKey) -> Publication {
         var i = self.publications.len();
@@ -175,6 +195,8 @@ impl LocalScheduler {
             .parked { key, observed_gen, cont } => {
                 self.waiters.push(Waiter { key: key, observed: observed_gen, cont: cont });
             },
+            .argument { index, value } => self.answers.push(Answer { index: index, value: value }),
+            .rejected(err) => return error ScheduleErr.Rejected(err),
             .completed => {},
             .aborted => return error ScheduleErr.GoalAborted,
         }
@@ -197,13 +219,14 @@ impl LocalScheduler {
                 return error ScheduleErr.ProducerFailed;
             }
             let step = resume_goal_step(self.pool(), waiter.cont, wake);
+            self.resumed.* += 1u64;
             self.park(step)!;
             i = self.floor.*;
         }
     }
 
     pub spec fn state_view(*self) -> MemoryView {
-        union_view(self.waiters.buffer(), union_view(self.pools.buffer(), self.publications.buffer()))
+        union_view(self.answers.buffer(), union_view(self.waiters.buffer(), union_view(self.pools.buffer(), self.publications.buffer())))
     }
 
     pub fn submit(*self, entry: %c fn() -> #await_fact GoalStep) -> !ScheduleErr void
@@ -220,7 +243,7 @@ impl LocalScheduler {
     {
         self.spend()!;
         if self.pools.is_empty() {
-            let pool = BoundedStackPool<65536usize>.new(4usize)! {
+            let pool = BoundedStackPool<524288usize>.new(4usize)! {
                 _ => return error ScheduleErr.NoStack,
             }
             self.pools.push(pool);
@@ -270,13 +293,19 @@ impl LocalScheduler {
     }
 
     fn checkpoint(*self) -> ScheduleMark {
-        let mark = ScheduleMark { publications: self.publications.len(), waiters: self.waiters.len(), floor: self.floor.* }
+        let mark = ScheduleMark {
+            answers: self.answers.len(),
+            publications: self.publications.len(),
+            waiters: self.waiters.len(),
+            floor: self.floor.*,
+        }
         self.floor.* = mark.waiters;
         mark
     }
 
     fn rollback(*self, mark: ScheduleMark) {
         self.waiters.truncate(mark.waiters);
+        self.answers.truncate(mark.answers);
         self.publications.truncate(mark.publications);
         self.floor.* = mark.floor;
     }

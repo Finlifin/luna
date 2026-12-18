@@ -101,7 +101,7 @@ test bidirectional_literal_bounds_and_lifting {
     std.panic.assert(unrelated matches error ElabErr.TypeMismatch);
 }
 
-fn program(text: str, code: *u16, .builtin_protocols: bool = false) -> !ElabErr BodyIr<> {
+fn program(text: str, code: *u16, .builtin_protocols: bool = false, .resumed: ?*u64 = null) -> !ElabErr BodyIr<> {
     var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
     let hir = frontend(text, fc.ref.strings);
     let range = fc.ref.decls.register_hir(hir.ref);
@@ -154,7 +154,11 @@ fn program(text: str, code: *u16, .builtin_protocols: bool = false) -> !ElabErr 
             code.* = d.code.number;
         },
     }
+    if resumed is count? do {
+        count.* = unit.ref.scheduler.resumed.*;
+    }
     std.panic.assert_eq(unit.ref.scheduler.pending(), 0usize);
+    std.panic.assert(unit.ref.scheduler.answers.is_empty());
     std.panic.assert_eq(unit.ref.scheduler.active_slots(), 0usize);
     let root = expr!;
     unit.body.finish(root).unwrap()
@@ -572,4 +576,57 @@ test nominal_application_discharges_constraints_even_without_a_call {
     let accepted =
         program("trait Mark {} struct Box where T :- Mark { x:T, } fn run(n:U) where U :- Mark { let a = Box<U> { x:n }; }", code.ref).unwrap();
     std.panic.assert(contains(accepted.ref, RawOp.RECORD));
+}
+
+test open_trait_goals_and_contextual_closures_resume_after_inference {
+    var count = 0u64;
+    var code = 0u16;
+    let accepted =
+        program(
+            "trait Mark {} impl Mark for i32 {} fn use_it(f:fn(T) -> T, v:T) -> T where T :- Mark { f(v) } fn run() -> i32 { let n = use_it(|x| x + 1, 2i32); n }",
+            code.ref,
+            .resumed = count.ref,
+        )
+            .unwrap();
+    std.panic.assert(contains(accepted.ref, RawOp.CLOSURE));
+    std.panic.assert_eq(count, 2u64);
+    let no =
+        program(
+            "trait Mark {} impl Mark for i32 {} fn use_it(v:T) -> T where T, requires T :- Mark { v } fn run() { let n = use_it(true); }",
+            code.ref,
+            .resumed = count.ref,
+        );
+    std.panic.assert(no matches error ElabErr.TypeMismatch);
+    std.panic.assert_eq(count, 1u64);
+    let invalid =
+        program("fn use_it(f:fn(T) -> T, v:T) -> T where T { f(v) } fn run() { let n = use_it(|x| bogus, 2i32); }", code.ref, .resumed = count.ref);
+    std.panic.assert(invalid matches error ElabErr.UnknownName);
+    std.panic.assert_eq(count, 1u64);
+}
+
+test nested_closure_goals_use_their_own_answers_and_cancel_failed_producers {
+    var count = 0u64;
+    var code = 0u16;
+    let nested =
+        program(
+            "fn pass(f:fn(T) -> T, v:T) -> T where T { f(v) } fn run() -> i32 { let n = pass(|x| { let y = pass(|z| z, x); y }, 2i32); n }",
+            code.ref,
+            .resumed = count.ref,
+        )
+            .unwrap();
+    std.panic.assert(contains(nested.ref, RawOp.CLOSURE));
+    std.panic.assert_eq(count, 2u64);
+    let invalid =
+        program("fn pass(f:fn(T) -> T, v:T) -> T where T { f(v) } fn run() { let n = pass(|x| x, bogus); }", code.ref, .resumed = count.ref);
+    std.panic.assert(invalid matches error ElabErr.UnknownName);
+    std.panic.assert_eq(count, 0u64);
+    let evidence =
+        program(
+            "trait Mark {} impl Mark for i32 {} fn id(v:T) -> T where T :- Mark { v } fn run(u:U) -> U where U :- Mark { let n = id(u); n }",
+            code.ref,
+            .resumed = count.ref,
+        )
+            .unwrap();
+    std.panic.assert(contains(evidence.ref, RawOp.FUNCTION_INSTANCE));
+    std.panic.assert_eq(count, 1u64);
 }

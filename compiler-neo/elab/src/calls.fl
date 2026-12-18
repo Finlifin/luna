@@ -12,11 +12,7 @@ use luna_base.{DeclId, SymId}
 use luna_body_ir.{BodyExprView, BodyIr, BodyOperand, ExprId, RawOp}
 use luna_fcu.Fcu;
 use luna_hir.{HirNode, HirNodeId}
-use luna_pool.RuntimeEnvId;
-use luna_pool.{InferTermId, MetaId, RawTermTag, TermId, TypeRef}
-use luna_pool.{InferenceArena, data_is_term}
-use luna_resolution.WaitKey;
-use scheduler.{GoalStep, await_fact}
+use luna_pool.{InferTermId, MetaId, RawTermTag, RuntimeEnvId, TermId, TypeRef, data_is_term}
 use std.prelude.*;
 use unit_elab.ElabErr;
 
@@ -84,16 +80,6 @@ fn parameter_at(items: Slice<Argument>, index: usize) -> bool {
         return true while items[i].index.* == index;
     }
     false
-}
-
--- A blocked closure needs the producer's actual solution. Observe again
--- on the captured stack after resumption and hand back the resolved term.
-fn await_solution(inf: *InferenceArena<>, meta: MetaId, key: WaitKey, seen: u64) -> #await_fact GoalStep {
-    if inf.solution(meta).is_none() {
-        let .changed(_) = await_fact(key, seen)# else { return .aborted; }
-    }
-    let _? = inf.solution(meta) else { return .aborted; }
-    .completed
 }
 
 impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
@@ -414,7 +400,17 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             let expected = want.unwrap();
             self.infer_argument(result, expected, metas, env)!;
         }
-        args = self.check_args(sig, metas, env, clauses.input, args, 0usize)!;
+        let region = self.unit.*.scheduler.checkpoint();
+        self.gather(sig, metas, env, clauses.input, target_decl, args.ref)! {
+            err => {
+                self.unit.*.scheduler.rollback(region);
+                return error err;
+            },
+        }
+
+        -- These metas and their publications are owned by this call.
+        -- The checked arguments have already left the drained region.
+        self.unit.*.scheduler.rollback(region);
 
         if target_decl is d? do {
             if clauses.input.owner(d) is owner? do {
@@ -529,61 +525,5 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         self.input.* = previous;
         self.scope_start.* = mark;
         result
-    }
-
-    fn check_args(
-        *self,
-        sig: TermId,
-        metas: Slice<InferTermId>,
-        env: RuntimeEnvId,
-        input: UnitInput,
-        supplied: Vec<Argument>,
-        start: usize,
-    ) -> !ElabErr Vec<Argument> {
-        var args = supplied;
-        for i in start..args.len() {
-            let a = args.get(i).unwrap();
-            continue while a.value.is_some() or a.via_protocol;
-            let formal = self.signature_term(sig, 2usize + a.index)!;
-            var expected = self.apply_type(formal, metas, env);
-            if expected.is_none() and self.kind(a.source) == .closure {
-                let m? = self.producer(metas) else { return error ElabErr.UnresolvedMandatoryObligation; }
-                let key = WaitKey.meta_var(m);
-                let schedule = self.unit.*.scheduler;
-                let seen = schedule.generation(key);
-                let inf = self.unit.*.inf;
-                schedule.submit(|| -> #await_fact GoalStep { await_solution(inf, m, key, seen)# })! {
-                    _ => return error ElabErr.BudgetExhausted,
-                }
-                args = self.check_args(sig, metas, env, input, args, i + 1usize)! {
-                    err => {
-                        schedule.producer_failed(key)! {
-                            _ => schedule.cancel(),
-                        }
-                        return error err;
-                    },
-                }
-                if inf.solution(m).is_none() {
-                    schedule.producer_failed(key)! {
-                        _ => schedule.cancel(),
-                    }
-                    return error ElabErr.UnresolvedMandatoryObligation;
-                }
-                schedule.publish(key)! {
-                    _ => {
-                        schedule.cancel();
-                        return error ElabErr.UnresolvedMandatoryObligation;
-                    },
-                }
-                return error ElabErr.UnresolvedMandatoryObligation while inf.solution(m).is_none();
-                expected = self.apply_type(formal, metas, env);
-            }
-            let value = self.check_argument(a, expected, input)!;
-            if expected.is_none() {
-                self.infer_argument(formal, self.value_type(value), metas, env)!;
-            }
-            args[i].value.* = value;
-        }
-        args
     }
 }

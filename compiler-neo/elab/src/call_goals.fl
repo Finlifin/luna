@@ -1,0 +1,177 @@
+{-
+    An argument region owns suspended checks until its source arguments
+    have supplied all available facts. Only resumed goals may publish a
+    checked closure or settle a previously blocked implementation choice.
+    Failed producers and errors discard this region before leaving the call.
+-}
+use calls.Argument;
+use exprs.Expressions;
+use infra_binders.has;
+use input.UnitInput;
+use luna_base.{DeclId, StagePhase}
+use luna_fcu.{Fcu, PerThread}
+use luna_hir.HirNodeId;
+use luna_pool.{InferTermId, RawTermTag, RuntimeEnvId, TermId, TypeRef}
+use luna_resolution.{WaitKey, select_infer_impl}
+use scheduler.{GoalStep, ScheduleErr, await_fact}
+use sigs.Binder;
+use std.prelude.*;
+use unit_elab.{ElabErr, UnitElab}
+
+fn failed(cause: ScheduleErr) -> ElabErr {
+    cause match {
+        .Rejected(e) => e,
+        .NoStack or .BudgetExhausted => .BudgetExhausted,
+        _ => .UnresolvedMandatoryObligation,
+    }
+}
+
+struct Bound {
+    subject: InferTermId,
+    iface: DeclId,
+    phase: StagePhase,
+}
+
+derive Clone, Copy for Bound;
+
+fn resume_bound(pt: *PerThread<fc>, u: *UnitElab<>, goal: Bound, wait: WaitKey, seen: u64) -> #await_fact GoalStep where quote fc: *Fcu {
+    let .changed(_) = await_fact(wait, seen)# else { return .aborted; }
+    let subject = u.inf.freeze_to_type_ref(fc.pool, goal.subject, u.body.body.locals_slice().len().as(u32))! {
+        _ => return .rejected(.UnresolvedMandatoryObligation),
+    }
+    var query = requirements.TraitQuery<fc> { pt: pt, u: u }
+    query.check_trait(subject, goal.iface, Slice<TypeRef>.empty(), goal.phase)! {
+        e => return .rejected(e),
+    }
+    return GoalStep.completed;
+}
+
+impl:goals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
+    fn wait_for_bound(*self, b: *Binder, metas: Slice<InferTermId>, subject: TermId, request: HirNodeId) -> !ElabErr void {
+        let tag = fc.pool.tag_of(subject);
+        return while tag != RawTermTag.BOUND and tag != RawTermTag.BOUND_LARGE;
+        let (level, index, _) = fc.pool.bound_parts(subject);
+        return while level != 0u32 or index.as(usize) >= metas.len();
+        let open = metas[index.as(usize)].*;
+        let u = self.unit.*;
+        let .meta(m) = u.inf.term(open).unwrap() else { return; }
+        return while u.inf.solution(m).is_some();
+
+        -- Compound and parameterized predicates are discharged as a whole
+        -- once their complete substitution is available.
+        return while not b.input.hir.*.node(request).unwrap().children.is_empty();
+        var args = Vec<TermId>.new();
+        let iface = infra_impls.trait_head(b, request, args.ref)!;
+        let pt = self.pt.*;
+        let phase: StagePhase = if b.owner.modifiers.is_comptime.* { .comptime_phase } else { .runtime_phase }
+        let query = Bound { subject: open, iface: iface, phase: phase }
+        let answer = select_infer_impl(pt, open, iface, Slice<TypeRef>.empty(), phase, u.overlay, u.inf, u.ptc);
+        let .blocked { wait_key, observed_gen, ... } = answer else { return; }
+        u.scheduler.submit(|| -> #await_fact GoalStep { resume_bound(pt, u, query, wait_key, observed_gen)# })! {
+            e => return error failed(e),
+        }
+    }
+
+    fn schedule_bounds(*self, source: UnitInput, decl: DeclId, metas: Slice<InferTermId>) -> !ElabErr void {
+        return while metas.is_empty();
+        let owner? = source.owner(decl) else { return; }
+        return while not requirements.constrained(source, owner.node);
+        var b = Binder.open(fc, source, decl)!;
+        b.evidence = self.unit.*;
+        let hir = source.hir;
+        for i in 0usize..hir.node(owner.node).unwrap().children.len_usize() {
+            let edge = b.child(owner.node, i)!;
+            let node = hir.node(edge).unwrap();
+            if node.element matches .clause(.clause_parameter) {
+                continue while not has(node.flags, 1024u16);
+                let subject = b.ref.binding(node.name.ok_or(ElabErr.InvalidType)!)!.ok_or(ElabErr.InvalidType)!;
+                self.wait_for_bound(b.ref, metas, subject, b.child(edge, 0usize)!)!;
+                continue;
+            }
+            continue while not (node.element matches .clause(.requires_clause));
+            for j in 0usize..node.children.len_usize() {
+                let id = b.child(edge, j)!;
+                continue while infra_contracts.op<fc>(source, id) != ":-";
+                let subject = b.resolve(b.child(id, 0usize)!)!;
+                self.wait_for_bound(b.ref, metas, subject, b.child(id, 1usize)!)!;
+            }
+        }
+    }
+
+    fn resume_closure(
+        *self,
+        arg: Argument,
+        position: usize,
+        formal: TermId,
+        metas: Slice<InferTermId>,
+        env: RuntimeEnvId,
+        input: UnitInput,
+        key: WaitKey,
+        seen: u64,
+    ) -> #await_fact GoalStep {
+        let .changed(_) = await_fact(key, seen)# else { return .aborted; }
+        let expected? = self.apply_type(formal, metas, env) else { return .rejected(.UnresolvedMandatoryObligation); }
+        let checked = self.check_argument(arg, expected, input)! {
+            e => return GoalStep.rejected(e),
+        }
+        GoalStep.argument { index: position, value: checked }
+    }
+
+    fn gather(
+        *self,
+        sig: TermId,
+        metas: Slice<InferTermId>,
+        env: RuntimeEnvId,
+        source: UnitInput,
+        target: ?DeclId,
+        args: *Vec<Argument>,
+    ) -> !ElabErr void {
+        let u = self.unit.*;
+        let schedule = u.scheduler;
+        let first = schedule.answers.len();
+        if target is d? do {
+            self.schedule_bounds(source, d, metas)!;
+        }
+        for i in 0usize..args.len() {
+            let a = args.get(i).unwrap();
+            continue while a.value.is_some() or a.via_protocol;
+            let formal = self.signature_term(sig, 2usize + a.index)!;
+            let expected = self.apply_type(formal, metas, env);
+            if expected.is_none() and not a.defaulted and self.kind(a.source) == .closure {
+                let m? = self.producer(metas) else { return error ElabErr.UnresolvedMandatoryObligation; }
+                let key = WaitKey.meta_var(m);
+                let seen = schedule.generation(key);
+                schedule.submit(|| -> #await_fact GoalStep { self.resume_closure(a, i, formal, metas, env, source, key, seen)# })! {
+                    err => return error failed(err),
+                }
+                continue;
+            }
+            let value = self.check_argument(a, expected, source)!;
+            if expected.is_none() {
+                self.infer_argument(formal, self.value_type(value), metas, env)!;
+            }
+            args[i].value.* = value;
+        }
+        for j in 0usize..metas.len() {
+            let .meta(m) = u.inf.term(metas[j].*).unwrap() else { continue; }
+            let key = WaitKey.meta_var(m);
+            if u.inf.solution(m).is_none() {
+                schedule.producer_failed(key)! {
+                    err => return error failed(err),
+                }
+                return error ElabErr.UnresolvedMandatoryObligation;
+            }
+            continue while not schedule.waiting_for(key);
+            schedule.publish(key)! {
+                err => return error failed(err),
+            }
+        }
+        schedule.drain()! {
+            err => return error failed(err),
+        }
+        while schedule.answers.len() > first {
+            let result = schedule.answers.pop().unwrap();
+            args[result.index].value.* = result.value;
+        }
+    }
+}
