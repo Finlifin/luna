@@ -116,3 +116,18 @@ test refined_variadic_fields_are_checked_before_packing_their_actual_types {
     std.panic.assert(contains(body.ref, RawOp.tuple));
     std.panic.assert(program(bad.as_str(), code.ref, .builtin_protocols = true).is_err());
 }
+
+test empty_product_literal_respects_the_context_without_aliasing_void {
+    var code = 0u16;
+    let defs =
+        "struct List where T {} pub const Product: pure comptime fn<...Es: List<Type>> -> Type = "
+        ".Tuple'builtin; ";
+    let good = std.fmt.format("{}{}", defs, "fn empty() -> Product<> { () }");
+    let body = program(good.as_str(), code.ref, .builtin_protocols = true).unwrap();
+    std.panic.assert(contains(body.ref, RawOp.tuple));
+    let bad = std.fmt.format("{}{}", defs, "fn invalid() -> Product<u32> { () }");
+    std.panic.assert(program(bad.as_str(), code.ref, .builtin_protocols = true).is_err());
+    let wrong = std.fmt.format("{}{}", defs, "fn unit() {} fn invalid() -> Product<> { unit() }");
+    std.panic.assert(program(wrong.as_str(), code.ref, .builtin_protocols = true).is_err());
+    std.panic.assert(contains(program("fn unit() { () }", code.ref).unwrap().ref, RawOp.unit));
+}

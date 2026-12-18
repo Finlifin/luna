@@ -263,6 +263,34 @@ impl:sequences Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         }
     }
 
+    fn sequence_hint(*self, t: TypeRef) -> TypeRef {
+        -- Use the active type equation only to obtain element
+        -- hints. The final coercion still checks the original
+        -- target and the complete runtime environment.
+        let tag = fc.pool.tag_of(t.core);
+        if
+            not t.has_runtime_env()
+                and (tag matches .associated_type or .bound or .bound_large or .rigid_type)
+        {
+            ty(self.unit.*.ptc.proven_constructor(fc.pool, t.core).unwrap_or(t.core))
+        } else {
+            t
+        }
+    }
+
+    -- Parentheses can denote the empty product in a product context.
+    -- Keep a statement's void result distinct from the nominal carrier.
+    fn empty_literal(*self, n: HirNode, want: ?TypeRef) -> !ElabErr ExprId {
+        if self.operand_type(want) is expected? do {
+            let domain = self.sequence_hint(expected);
+            if self.product_fields(domain)! is shape? do {
+                return error ElabErr.TypeMismatch while shape.len != 0usize;
+                return self.sequence_literal(n, false, domain);
+            }
+        }
+        self.emit(n, RawOp.unit, 0u64, ty(TermId.ty_void))
+    }
+
     fn sequence_literal(*self, n: HirNode, array: bool, want: ?TypeRef) -> !ElabErr ExprId {
         var expected = Sequence { len: 0usize, fields: Vec<TypeRef>.new() }
         let target = self.operand_type(want);
@@ -274,19 +302,7 @@ impl:sequences Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
             }
 
             if list.is_none() {
-                -- Use the active type equation only to obtain element
-                -- hints. The final coercion still checks the original
-                -- target and the complete runtime environment.
-                let tag = fc.pool.tag_of(t.core);
-                let hint = if
-                    not t.has_runtime_env()
-                        and (tag matches .associated_type or .bound or .bound_large or .rigid_type)
-                {
-                    ty(self.unit.*.ptc.proven_constructor(fc.pool, t.core).unwrap_or(t.core))
-                } else {
-                    t
-                }
-                expected = self.shape(hint)!;
+                expected = self.shape(self.sequence_hint(t))!;
                 return error ElabErr.TypeMismatch while expected.element.is_some() != array;
             }
         }
