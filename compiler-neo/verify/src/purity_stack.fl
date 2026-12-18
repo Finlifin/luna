@@ -112,10 +112,30 @@ fn frame_bytes(fc: *Fcu<>, body: *BodyIr<>) -> ?u32 {
 
 -- The checked operation is the resolved intrinsic identity. The
 -- declaration-local variant ordinal has no cross-enum meaning.
-fn value_operation(code: ?u32, count: usize) -> bool {
+fn value_operation(code: ?u32, count: usize, .variant: u32 = 0u32) -> bool {
     let raw? = code else { return false; }
     let op? = luna_body_ir.IntrinsicOperation.from_code(raw) else { return false; }
-    (op.family() == "Scalar" or op.register_operation()) and op.arity() == count
+    return false while op.arity() != count;
+    op match {
+        -- These direct compiler bindings observe immutable values. A
+        -- grouped selector cannot borrow a direct binding's contract.
+        .str_byte_length or .str_byte or .str_slice or .try_integer_convert => variant == 0u32,
+        _ => op.family() == "Scalar" or op.register_operation(),
+    }
+}
+
+test direct_value_operations_require_both_a_valid_selector_and_arity {
+    let length = luna_body_ir.IntrinsicOperation.str_byte_length.code();
+    let byte = luna_body_ir.IntrinsicOperation.str_byte.code();
+    let slice = luna_body_ir.IntrinsicOperation.str_slice.code();
+    let convert = luna_body_ir.IntrinsicOperation.try_integer_convert.code();
+    std.panic.assert(value_operation(length, 1usize));
+    std.panic.assert(value_operation(byte, 2usize));
+    std.panic.assert(value_operation(slice, 3usize));
+    std.panic.assert(value_operation(convert, 1usize));
+    std.panic.assert(not value_operation(byte, 1usize));
+    std.panic.assert(not value_operation(slice, 3usize, .variant = 1u32));
+    std.panic.assert(not value_operation(luna_body_ir.IntrinsicOperation.copy_memory.code(), 3usize));
 }
 
 test register_intrinsic_effects_exclude_memory_and_wrong_arities {
@@ -191,8 +211,8 @@ fn controls(body: *BodyIr<>, graph: *Cfg, scalar: *ScalarFlow, behavior: *Behavi
             -- Register operations compute values. An implementation
             -- may use a math library, so this grants neither a stack bound
             -- nor a proof that the call cannot trap.
-            .call(.intrinsic { checked_op, inputs, ... })
-                if value_operation(checked_op, inputs.len_usize()) => {
+            .call(.intrinsic { checked_op, variant, inputs, ... })
+                if value_operation(checked_op, inputs.len_usize(), .variant = variant) => {
                 flags.no_trap_or_unwind = false;
                 behavior.stack.* = null;
             },
