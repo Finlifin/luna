@@ -110,9 +110,6 @@ impl:rows Binder {
     -- locals follow in declaration order, then immutable local snapshots.
     -- Use the body's physical slot, never a name or a VM storage address.
     fn local_term(*self, name: SymId) -> !ElabErr TermId {
-        let owner = self.owner.*;
-        return error ElabErr.InvalidType while not owner.modifiers.is_comptime
-            and owner.item_tag != .const_def;
         let unit = self.evidence.*.ok_or(ElabErr.InvalidType)!;
         return error ElabErr.InvalidType while unit.owner.* != self.decl.*;
 
@@ -124,6 +121,25 @@ impl:rows Binder {
             let local = unit.body.body.locals_slice()[idx.index()].*;
             continue while local.name != name;
             return error ElabErr.InvalidType while local.is_mutable or local.ty.has_runtime_env();
+
+            -- Runtime owners can also contain a generator frame. Only
+            -- immutable comptime bindings are visible to type formation.
+            -- Reuse a completed value directly instead of manufacturing
+            -- an open slot for each reference to the same constant.
+            return error ElabErr.InvalidType while not local.is_comptime;
+            if not local.is_param {
+                let body = unit.body.body;
+                if expr_stage.local_binding(body, idx, body.expr_count()) is pair? do {
+                    let (_, init) = pair;
+                    let view = luna_body_ir.BodyExprView<.body = body> { id: init }
+                    if view is .constant(.comptime_value(v) or .type_value(v)) do {
+                        return error ElabErr.InvalidType while v.has_runtime_env();
+                        return self.fc.*.pool.try_lift_under_binders(v.core, self.frames.*)! {
+                            _ => return error ElabErr.BudgetExhausted,
+                        }
+                    }
+                }
+            }
 
             let slot = idx.raw_u32() + frame_base(self.input.*, self.decl.*)!;
             let sort = (local.ty.core == TermId.ty_type).select(0u32, 1u32);
@@ -530,4 +546,35 @@ test signature_views_reject_unrelated_and_ambiguous_providers {
             std.panic.assert(result matches error ElabErr.Ambiguous);
         }
     }
+}
+
+test local_constants_feed_dependent_positional_signatures {
+    var diag = 0u16;
+    let body =
+        expr_tests
+            .program(
+                "pure comptime fn Choose(flag:bool) -> Type { if flag { u32 } else { bool } } "
+                "fn accept(comptime flag:bool, value:Choose(flag)) -> u32 { 42u32 } "
+                "fn run() -> u32 { const flag = true; accept(flag, 8u32) }",
+                diag.ref,
+            );
+    std.panic.assert(not body.is_err());
+    let wrong =
+        expr_tests
+            .program(
+                "pure comptime fn Choose(flag:bool) -> Type { if flag { u32 } else { bool } } "
+                "fn accept(comptime flag:bool, value:Choose(flag)) -> u32 { 42u32 } "
+                "fn run() -> u32 { const flag = false; accept(flag, 8u32) }",
+                diag.ref,
+            );
+    std.panic.assert(wrong.is_err());
+    let dynamic =
+        expr_tests
+            .program(
+                "pure comptime fn Choose(flag:bool) -> Type { if flag { u32 } else { bool } } "
+                "fn accept(comptime flag:bool, value:Choose(flag)) -> u32 { 42u32 } "
+                "fn run(flag:bool) -> u32 { let dynamic = flag; accept(dynamic, 8u32) }",
+                diag.ref,
+            );
+    std.panic.assert(dynamic.is_err());
 }
