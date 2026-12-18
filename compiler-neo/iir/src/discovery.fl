@@ -12,6 +12,27 @@ use luna_verify.{cleanup_site, drop_method}
 use mono.{Instance, MonoErr, MonoQueue}
 use std.prelude.*;
 
+-- Substitute the receiver under the method binder before discharging
+-- that binder. The same slot number can occur in both lexical frames.
+fn instantiate(
+    pool: *SemanticPool<>,
+    body: *BodyIr<>,
+    ty: TypeRef,
+    args: Slice<TypeRef>,
+    receiver: ?Tuple<DeclId, TypeRef>,
+) -> ?TypeRef {
+    if body.impl_frame.* is frame? do {
+        let n = frame.prefix();
+        if frame.nested and n != 0usize {
+            let prefix = args.slice(0usize, n)?;
+            let suffix = args.slice(n, args.len())?;
+            let inner = pool.try_instantiate(ty, prefix, .under = 1u32).unwrap();
+            return pool.try_instantiate(inner, suffix, .receiver = receiver).unwrap();
+        }
+    }
+    pool.try_instantiate(ty, args, .receiver = receiver).unwrap()
+}
+
 -- One transient index per expression, followed by one per cleanup
 -- record. u32.MAX denotes a dynamic call, an import or a non-call.
 pub struct Discovered {
@@ -248,17 +269,16 @@ impl:expansion MonoQueue<fc> where quote fc: *Fcu {
             let rewritten = TypeRef.with_env(item.core, rename<fc>(item.env, parent, types)!);
             args
                 .push(
-                    fc
-                        .pool
-                        .try_instantiate(rewritten, types, .receiver = parent.key.self_binding())
-                        .unwrap(),
+                    instantiate(fc.pool, body, rewritten, types, parent.key.self_binding())
+                        .ok_or(MonoErr.InvalidArgument)!,
                 );
         }
         var receiver: ?keys.MethodReceiver = null;
         if t.receiver.* is r? do {
             let actual = TypeRef.with_env(r.subject.core, rename<fc>(r.subject.env, parent, types)!);
             let subject =
-                fc.pool.try_instantiate(actual, types, .receiver = parent.key.self_binding()).unwrap();
+                instantiate(fc.pool, body, actual, types, parent.key.self_binding())
+                    .ok_or(MonoErr.InvalidArgument)!;
             receiver = keys.MethodReceiver { iface: r.iface, subject: subject }
         }
         let env = rename<fc>(t.runtime.*, parent, types)!;

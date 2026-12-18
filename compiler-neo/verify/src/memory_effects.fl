@@ -283,7 +283,7 @@ impl Analysis {
         let v = BodyExprView<.body = body> { id: id }
         v match {
             .constant(.term(term)) if self.fc.*.pool.sort(term) == .runtime_val => {
-                graph.depend(reg, quote_origins.formal(self.fc.*.pool, term)!);
+                graph.depend(reg, quote_origins.body_origin(body, self.fc.*.pool, term)!);
             },
             .local_read(l) => graph.transfer(.local(l), reg, id)!,
             .capture(.load(idx)) => graph.transfer(.local(self.capture(idx.raw_u32())!), reg, id)!,

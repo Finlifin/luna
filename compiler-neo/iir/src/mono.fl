@@ -306,7 +306,16 @@ impl MonoQueue<fc> where quote fc: *Fcu {
 
                 for i in 0usize..fc.pool.env_len(caller.runtime) {
                     continue while fc.pool.env_atom(caller.runtime, i) != a;
-                    return fc.pool.subst_term(body.env_params_slice()[i].ty.*, arguments).core;
+                    return discovery
+                        .instantiate(
+                            fc.pool,
+                            body,
+                            TypeRef.pure_core(body.env_params_slice()[i].ty.*),
+                            arguments,
+                            receiver,
+                        )
+                        .ok_or(MonoErr.InvalidArgument)!
+                        .core;
                 }
 
                 return error MonoErr.DanglingEnvironment;
@@ -319,7 +328,10 @@ impl MonoQueue<fc> where quote fc: *Fcu {
         }
 
         let local = body.locals_slice().get(a.payload_a.as(usize)).ok_or(MonoErr.DanglingEnvironment)!;
-        let owner = fc.pool.try_instantiate(local.ty, arguments, .receiver = receiver).unwrap();
+        let owner =
+            discovery
+                .instantiate(fc.pool, body, local.ty, arguments, receiver)
+                .ok_or(MonoErr.InvalidArgument)!;
         a.kind match {
             .field_proj =>
                 projection.field_type(fc, owner, a.payload_b).ok_or(MonoErr.DanglingEnvironment)!.core,
@@ -382,7 +394,12 @@ impl MonoQueue<fc> where quote fc: *Fcu {
         for i in 0usize..params.len() {
             let param = TypeRef.pure_core(params[i].ty.*);
             carriers
-                .push(fc.pool.try_instantiate(param, args.as_slice(), .receiver = binding).unwrap().core);
+                .push(
+                    discovery
+                        .instantiate(fc.pool, body, param, args.as_slice(), binding)
+                        .ok_or(MonoErr.InvalidArgument)!
+                        .core,
+                );
             if env.is_empty() {
                 atoms
                     .push(

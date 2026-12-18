@@ -1,0 +1,25 @@
+static base: u32 = 6u32;
+
+struct Pair where T, quote a: lift *u32, quote b: lift *u32 {
+    field: T,
+}
+
+fn read() -> u32 where quote source: lift *u32 {
+    source.*
+}
+
+impl Pair<T, a, b> where T, quote a: lift *u32, quote b: lift *u32 {
+    fn sum(self, item: U) -> u32 where U {
+        read<a>() + read<b>()
+    }
+}
+
+pub fn main() -> u32 {
+    var x = 3u32;
+    var y = 12u32;
+    let distinct = Pair<u8, x.ref, y.ref> { field: 1u8 }
+    let shared = Pair<u8, x.ref, x.ref> { field: 2u8 }
+    let fixed = Pair<u8, base.ref, base.ref> { field: 3u8 }
+    let mixed = Pair<u8, x.ref, base.ref> { field: 4u8 }
+    distinct.sum(0u8) + shared.sum(0u8) + fixed.sum(0u8) + mixed.sum(0u8)
+}

@@ -396,6 +396,7 @@ test impl_quote_captures_preserve_aliases_and_global_identities {
     native("impl_mixed.fl", 42i32, .fixtures = dir);
     native("impl_trait.fl", 42i32, .fixtures = dir);
     native("impl_any.fl", 42i32, .fixtures = dir);
+    native("impl_frame.fl", 42i32, .fixtures = dir);
     native("impl_method.fl", 42i32, .fixtures = dir);
     native("impl_infer.fl", 42i32, .fixtures = dir);
 }

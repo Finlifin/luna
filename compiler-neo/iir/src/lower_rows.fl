@@ -164,7 +164,9 @@ impl:rows Lower {
         let ty = if env.is_empty() and self.args.*.is_empty() and receiver.is_none() {
             TypeRef.pure_core(core)
         } else {
-            pool.try_instantiate(TypeRef.with_env(core, env), self.args.*, .receiver = receiver).unwrap()
+            discovery
+                .instantiate(pool, self.body.*, TypeRef.with_env(core, env), self.args.*, receiver)
+                .ok_or(IirVerifyErr.MalformedTypeRef)!
         }
         if self.allocation.* is policy? do {
             return policy.resolve(pool, ty);

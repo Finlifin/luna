@@ -360,6 +360,26 @@ fn bind_parameters(input: UnitInput, unit: *UnitElab<>) -> !ElabErr void where q
     let item = binder.owner;
     let hir = input.hir;
     let root = hir.node(item.node).unwrap();
+    if binder.ref.parent() is parent? do {
+        let outer = input.owner(parent).ok_or(ElabErr.InvalidDeclaration)!;
+        if outer.item_tag matches .impl_def or .impl_trait_def {
+            var frame = luna_body_ir.ImplFrame {
+                ordinary: 0u32,
+                quotes: 0u32,
+                nested: binder.ref.has_method_frame(),
+            }
+            for i in 0usize..hir.node(outer.node).unwrap().children.len_usize() {
+                let n = hir.node(hir.child(outer.node, i).unwrap()).unwrap();
+                continue while not (n.element matches .clause(.clause_parameter));
+                if has(n.flags, 1u16) {
+                    frame.quotes += 1u32;
+                } else {
+                    frame.ordinary += 1u32;
+                }
+            }
+            unit.body.body.impl_frame.* = frame;
+        }
+    }
     ingest.register_protocols<fc>(input, unit);
     infra_contracts.bind<fc>(unit, input, decl)!;
 

@@ -214,7 +214,16 @@ impl:types Lower {
 
             if slot == ordered.len() {
                 ordered.push(atom);
-                let carrier = pool.subst_term(entry.ty, self.args.*);
+                let carrier =
+                    discovery
+                        .instantiate(
+                            pool,
+                            body,
+                            TypeRef.pure_core(entry.ty),
+                            self.args.*,
+                            self.out.*.key.*.self_binding(),
+                        )
+                        .ok_or(IirVerifyErr.MalformedTypeRef)!;
                 self
                     .out
                     .*

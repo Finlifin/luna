@@ -261,6 +261,27 @@ pub struct BodyMark {
 
 derive Clone, Copy, Eq for BodyMark;
 
+-- The call packet is flat, but terms in a generic method can refer
+-- to two distinct binder levels. Keep the receiver prefix separate
+-- from the method suffix, including non-physical quote identities.
+pub struct ImplFrame {
+    pub ordinary: u32,
+    pub quotes: u32,
+    pub nested: bool,
+}
+
+derive Clone, Copy for ImplFrame;
+
+impl ImplFrame {
+    pub pure fn owns_quote(self, depth: u32, index: u32) -> bool =
+        depth <= 1u32
+            and depth == 1u32 == self.nested
+            and index >= self.ordinary
+            and index - self.ordinary < self.quotes;
+
+    pub pure fn prefix(self) -> usize = self.ordinary.as(usize) + self.quotes.as(usize);
+}
+
 pub struct BodyIr
 where
     .A: Type = DefaultAllocator,
@@ -268,6 +289,7 @@ where
     quote .allocator: lift *A = DefaultAllocator.default,
 {
     pub owner: DeclId,
+    pub impl_frame: ?ImplFrame = null,
     pub flags: BodyFlags,
     pub root: ?ExprId,
     pub param_count: u16,

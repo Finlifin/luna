@@ -23,6 +23,20 @@ fn formal(pool: *SemanticPool<>, term: TermId) -> !VerifyErr Place {
     }
 }
 
+-- Contracts already use the flat receiver substitution. Executable
+-- terms retain their lexical depth until monomorphization.
+fn body_origin(body: *BodyIr<>, pool: *SemanticPool<>, term: TermId) -> !VerifyErr Place {
+    return error VerifyErr.CfgMalformed while not pool.contains(term);
+    if body.impl_frame.* is frame? do {
+        if pool.tag_of(term) matches .bound or .bound_large {
+            let (depth, slot, sort) = pool.bound_parts(term);
+            return error VerifyErr.CfgMalformed while sort != 2u32 or not frame.owns_quote(depth, slot);
+            return Place { root: .impl_quote, ordinal: slot }
+        }
+    }
+    formal(pool, term)
+}
+
 fn instantiate(
     body: *BodyIr<>,
     pool: *SemanticPool<>,
@@ -48,7 +62,7 @@ fn resolve(
     let t = actual.core;
     return error VerifyErr.CfgMalformed while not pool.contains(t) or pool.sort(t) != .runtime_val;
     if pool.tag_of(t) != RawTermTag.hole {
-        result.push(p.rebase(formal(pool, t)!, id)!);
+        result.push(p.rebase(body_origin(body, pool, t)!, id)!);
         return result;
     }
 
@@ -60,6 +74,11 @@ fn resolve(
         .rigid_param => {
             return error VerifyErr.CfgMalformed while slot != body.owner.*.raw_u32();
             Place { root: .env_param, ordinal: atom.payload_b }
+        },
+        .bound_var if atom.inherited_slot().is_some() => {
+            let frame = body.impl_frame.*.ok_or(VerifyErr.CfgMalformed)!;
+            return error VerifyErr.CfgMalformed while not frame.owns_quote(atom.payload_b - 1u32, slot);
+            Place { root: .impl_quote, ordinal: slot }
         },
         .bound_var => Place { root: .env_param, ordinal: slot },
         .local_slot or .field_proj => {

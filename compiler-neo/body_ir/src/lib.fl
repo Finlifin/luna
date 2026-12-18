@@ -8,6 +8,7 @@ pub use body.{
     BodyMark,
     BodyWitnessRecord,
     CompactMatchPlan,
+    ImplFrame,
     LocalMeta,
     PatHotRow,
     PatternStore,
