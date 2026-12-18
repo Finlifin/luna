@@ -272,9 +272,9 @@ impl:drops Writer {
         let _ = self.call_ptr(.unit_type, pointer(frame.callback), args.as_slice(), self.module.*.call_cc(.cold_cc)).unwrap();
     }
 
-    fn finish_drops(*self, depth: usize, leaving: bool) {
+    fn finish_drops(*self, depth: usize, leaving: bool, .top: ?usize = null) {
         return while self.terminated.*;
-        var n = self.cleanup_frames.len();
+        var n = top.unwrap_or(self.cleanup_frames.len());
         while n > depth {
             n -= 1usize;
             let frame = self.cleanup_frames.get(n).unwrap();
@@ -287,8 +287,19 @@ impl:drops Writer {
         }
     }
 
-    fn flush(*self, depth: usize) {
-        self.finish_drops(depth, true);
+    -- Generate an exit path without mutating the lexical stacks used
+    -- when the other branches are subsequently emitted.
+    fn flush(*self, depth: usize, .handlers: usize = 0usize) {
+        var top = self.cleanup_frames.len();
+        var i = self.handlers.len();
+        while i > handlers {
+            i -= 1usize;
+            let scope = self.handlers.get(i).unwrap();
+            self.finish_drops(scope.depth, true, .top = top);
+            self.restore_handler(scope);
+            top = scope.depth;
+        }
+        self.finish_drops(depth, true, .top = top);
     }
 
     fn cleanup(*self, id: IirInstId, scope: Cleanup) -> !LlvmBackendErr Value {

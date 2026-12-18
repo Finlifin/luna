@@ -5,7 +5,7 @@
     Direct passing evaluates its zero-argument arm exactly once.
 -}
 use backend.LlvmBackendErr;
-use emit_fn.{Value, Writer, pointer}
+use emit_fn.{HandlerScope, Value, Writer, pointer}
 use luna_body_ir.{PatId, RawPatOp}
 use luna_iir.{EffectAbi, EffectRequest, EffectSlot, Handler, IirInstId}
 use luna_pool.TermId;
@@ -314,6 +314,13 @@ impl:effects Writer {
         ctx
     }
 
+    fn restore_handler(*self, scope: HandlerScope) {
+        return while self.terminated.*;
+        self.store(scope.head, scope.outer);
+        let word = self.storage(scope.flags, scope.busy.ty);
+        let _ = self.builder.atomic_rmw(.bit_or, word, self.get(scope.busy.id), .monotonic).unwrap();
+    }
+
     fn handle(*self, id: IirInstId, h: Handler) -> !LlvmBackendErr Value {
         let size = self.unit.*.extra_slice().get(h.slots.start_usize()).ok_or(LlvmBackendErr.VerificationFailed)!.as(usize);
         let saved = self.ctx.*;
@@ -323,8 +330,13 @@ impl:effects Writer {
         let head = self.at_offset(ctx, 48u32);
         let outer = self.load(.pointer, head);
         let flags = self.at_offset(ctx, 24u32);
-        let state = self.load(.integer(32u32), flags);
-        self.store(flags, self.math(.bit_and, state, self.signed_number(state.ty, -3i64)));
+
+        -- Only the cancellation bit is scoped. The active continuation,
+        -- unwind chain, C barriers and other runtime flags stay live.
+        let word = LlvmTypeKind.integer(32u32);
+        let clear = self.signed_number(word, -3i64);
+        let state = self.keep(word, self.builder.atomic_rmw(.bit_and, self.storage(flags, word), self.get(clear.id), .monotonic).unwrap());
+        let busy = self.math(.bit_and, state, self.number(word, 2u64));
         var installed = outer;
         var capturing = false;
         let output = self.kind(id)!;
@@ -358,11 +370,12 @@ impl:effects Writer {
             installed = pointer(binding);
         }
         self.store(head, installed);
+        self.handlers.push(HandlerScope { depth: self.cleanup_frames.len(), head: head, outer: outer, flags: flags, busy: busy });
         self.ctx.* = ctx;
         let value = if capturing { self.capture(h, output, ctx, frame)! } else { self.visit(h.computation)! }
         self.ctx.* = saved;
-        self.store(head, outer);
-        self.store(flags, state);
+        let scope = self.handlers.pop().unwrap();
+        self.restore_handler(scope);
         return error LlvmBackendErr.VerificationFailed while not self.terminated.* and self.kind(id)! != value.ty;
         value
     }

@@ -16,7 +16,18 @@ impl Value {
     const EMPTY: Self = Self { ty: .unit_type, id: 0u32 }
 }
 
+struct HandlerScope {
+    depth: usize,
+    head: u32,
+    outer: Value,
+    flags: u32,
+    busy: Value,
+}
+
+derive Clone, Copy for HandlerScope;
+
 struct LoopTarget {
+    handlers: usize,
     depth: usize,
     local: usize,
     repeat: u32,
@@ -36,6 +47,7 @@ struct Writer {
     values: Vec<llvm_kit.Value> = Vec<llvm_kit.Value>.new(),
     blocks: Vec<llvm_kit.BasicBlock> = Vec<llvm_kit.BasicBlock>.new(),
     locals: Vec<u32> = Vec<u32>.new(),
+    handlers: Vec<HandlerScope> = Vec<HandlerScope>.new(),
     loops: Vec<LoopTarget> = Vec<LoopTarget>.new(),
     ctx: u32 = 0u32,
     cont: u32 = 0u32,

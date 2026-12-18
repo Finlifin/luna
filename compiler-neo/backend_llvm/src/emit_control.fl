@@ -141,7 +141,18 @@ impl:control Writer {
         -- All fixed stack slots belong to the entry block. Backedges reuse them.
         let body = self.fresh();
         let end = self.fresh();
-        self.loops.push(LoopTarget { depth: self.cleanup_frames.len(), local: l.label.index(), repeat: body, end: end, slot: slot });
+        self
+            .loops
+            .push(
+                LoopTarget {
+                    handlers: self.handlers.len(),
+                    depth: self.cleanup_frames.len(),
+                    local: l.label.index(),
+                    repeat: body,
+                    end: end,
+                    slot: slot,
+                },
+            );
         self.jump(body);
         self.mark(body);
         let _ = self.visit(l.body)!;
@@ -164,7 +175,7 @@ impl:control Writer {
                     self.store(target.slot, v);
                 }
             }
-            self.flush(target.depth);
+            self.flush(target.depth, .handlers = target.handlers);
             self.jump(again.select(target.repeat, target.end));
             return Value.EMPTY;
         }
