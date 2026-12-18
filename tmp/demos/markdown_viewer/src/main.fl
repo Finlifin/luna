@@ -100,6 +100,55 @@ fn run_bench() -> i32 {
     0i32
 }
 
+fn run_window_snapshot(out_path: str, scroll_y: f32, with_selection: bool, light: bool) -> i32 {
+    let cfg = window_config { title: "Silver Markdown GPU Viewer", width: 1200u32, height: 800u32 }
+    let theme = if light { Theme.silver_light() } else { Theme.silver_dark() }
+    var app = SilverApp.new_wgpu_fallback(cfg, theme)! {
+        _ => return 30i32,
+    }
+    var v = Viewer.new("Vulkan");
+    if light {
+        v.dark = false;
+    }
+    let _ = v.md.ensure_layout(v.current_md_theme());
+    if scroll_y > 0.0f32 {
+        v.scroll_px(scroll_y);
+    }
+    if with_selection {
+        let _ = v.md.begin_selection(silver_gui.Vec2.new(30.0f32, 76.0f32));
+        let _ = v.md.extend_selection(silver_gui.Vec2.new(420.0f32, 102.0f32));
+        let s = v.md.selected_text();
+        v.status = std.fmt.format("Selected {} bytes — press Ctrl+C to copy", s.len());
+    }
+    var scope = viewer.Scope.new();
+    let tree = v.build_ui(scope.ref)# {
+        silver_gui.theme_ctx() => theme,
+    }
+    let root = scope.mount(v.ref, tree)# {
+        silver_gui.theme_ctx() => theme,
+    }
+    let frame = app.render_tree(root, null)! {
+        _ => return 31i32,
+    }
+    let ppm = app.encode_ppm_rgb();
+    std.fs.write_bytes(out_path, ppm.ref)! {
+        _ => return 32i32,
+    }
+    std
+        .fmt
+        .println(
+            "Wrote window snapshot {} ({} bytes): scroll_y={}, sdf_instances={}, draw_calls={}",
+            out_path,
+            ppm.len(),
+            scroll_y.round().as(u32),
+            frame.instanced_sdf_count,
+            frame.instanced_draw_calls,
+        )! {
+        _ => {},
+    }
+    0i32
+}
+
 pub fn main() -> i32 {
     let args = std.env.args()! {
         _ => return 1i32,
@@ -108,7 +157,10 @@ pub fn main() -> i32 {
     var trace = false;
     var bench = false;
     var light = false;
+    var select_demo = false;
+    var scroll_y = 0.0f32;
     var snapshot_path: ?String = null;
+    var window_snapshot_path: ?String = null;
 
     var i = 1usize;
     while i < args.len() {
@@ -120,9 +172,15 @@ pub fn main() -> i32 {
             arg == "--profile" => trace = true,
             arg == "--bench" => bench = true,
             arg == "--light" => light = true,
+            arg == "--select" => select_demo = true,
+            arg == "--scroll" => scroll_y = 240.0f32,
             arg == "--snapshot" and i + 1usize < args.len() => {
                 i += 1usize;
                 snapshot_path = String.from_str(args[i].as_str());
+            },
+            arg == "--window-snapshot" and i + 1usize < args.len() => {
+                i += 1usize;
+                window_snapshot_path = String.from_str(args[i].as_str());
             },
             else => return 2i32,
         }
@@ -131,6 +189,9 @@ pub fn main() -> i32 {
 
     if bench {
         return run_bench();
+    }
+    if window_snapshot_path is path? do {
+        return run_window_snapshot(path.as_str(), scroll_y, select_demo, light);
     }
     if snapshot_path is path? do {
         return run_snapshot(path.as_str(), light);

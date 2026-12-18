@@ -61,12 +61,14 @@ pub fn emit_scene_to_stream(
     theme: MarkdownTheme,
     .scale: f32 = 1.0f32,
     .hovered: ?HitRegion = null,
+    .selection_rects: Slice<Rect> = Slice<Rect>.empty(),
     .draw_background: bool = true,
     .draw_scrollbar: bool = true,
 ) -> !MarkdownErr GpuRenderStats
 where
     outcomes
         modify(scene, stream, shaper, atlas)
+            and read(selection_rects)
             and read(.heap)
             and write(.heap)
             and kill(stream)
@@ -75,7 +77,7 @@ where
             and kill(.heap)
             and system(),
 {
-    emit_scene_inner(scene, stream, shaper, atlas, viewport, scroll_y, theme, scale, hovered, draw_background, draw_scrollbar)
+    emit_scene_inner(scene, stream, shaper, atlas, viewport, scroll_y, theme, scale, hovered, selection_rects, draw_background, draw_scrollbar)
 }
 
 fn emit_scene_inner(
@@ -88,6 +90,7 @@ fn emit_scene_inner(
     theme: MarkdownTheme,
     scale: f32,
     hovered: ?HitRegion,
+    selection_rects: Slice<Rect>,
     draw_background: bool,
     draw_scrollbar: bool,
 ) -> !MarkdownErr GpuRenderStats {
@@ -194,6 +197,25 @@ fn emit_scene_inner(
             emitted_quads += 1usize;
         }
 
+        -- 2b. Translucent selection highlight rectangles intersecting this block (drawn behind text!)
+        for sri in 0usize..selection_rects.len() {
+            let sr = selection_rects[sri].*;
+            continue while sr.bottom() <= blk.y_top or sr.y >= blk.y_bottom;
+            stream
+                .emit_quad(
+                    QuadPrimitive {
+                        bounds: Rect.new((ox + sr.x) * scale, (oy + sr.y) * scale, sr.width * scale, sr.height * scale),
+                        radii: CornerRadii.uniform(3.0f32 * scale),
+                        fill: FillStyle.solid(linear_rgb(theme.selection_bg).with_alpha(if theme.dark { 0.75f32 } else { 0.88f32 })),
+                        border_width: 0.0f32,
+                        border_color: LinearColor.transparent(),
+                        flags: LayerFlags.standard(),
+                        spring_slot: null,
+                    },
+                );
+            emitted_quads += 1usize;
+        }
+
         -- 3. Shaped glyph runs with per-byte syntax/inline `InkSpans`
         for ti in blk.text_start..blk.text_end {
             let run = scene.text_runs[ti];
@@ -276,6 +298,7 @@ pub struct MarkdownGpuRenderer {
     scale: f32,
     scroll_y: f32,
     hovered: ?HitRegion,
+    sel_rects: Vec<Rect>,
     frame_number: u64,
     last_stats: GpuRenderStats,
 }
@@ -310,6 +333,7 @@ impl MarkdownGpuRenderer {
             scale: scale,
             scroll_y: 0.0f32,
             hovered: null,
+            sel_rects: Vec<Rect>.new(),
             frame_number: 0u64,
             last_stats: GpuRenderStats {
                 visible_blocks: 0usize,
@@ -354,6 +378,20 @@ impl MarkdownGpuRenderer {
 
     pub fn set_hovered(*self, region: ?HitRegion) {
         self.hovered.* = region;
+    }
+
+    pub fn set_selection_rects(*self, rects: Vec<Rect>)
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.sel_rects.buffer()) and kill(.heap) and system(),
+    {
+        self.sel_rects.* = rects;
+    }
+
+    pub fn clear_selection(*self)
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.sel_rects.buffer()) and kill(.heap) and system(),
+    {
+        self.sel_rects.clear();
     }
 
     pub fn hit_test(*self, point: Vec2) -> ?HitRegion = self.scene.hit_test(point, self.scroll_y.*);
@@ -409,6 +447,7 @@ impl MarkdownGpuRenderer {
                 self.theme.*,
                 self.scale.*,
                 self.hovered.*,
+                self.sel_rects.as_slice(),
                 true,
                 true,
             )!;

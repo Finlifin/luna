@@ -1,0 +1,357 @@
+{-
+    Full interactive text selection engine for `MarkdownScene`:
+    - `TextPos` (run index + UTF-8 byte boundary) & `TextSelection` (anchor..focus)
+    - `hit_test_caret`: maps any viewport `(x, y)` + `scroll_y` to the exact UTF-8
+      character boundary using `silver_text.TextLayout.hit_test_caret`, handling
+      multi-line paragraphs, code blocks, tables, CJK, and clicks in margins.
+    - `selection_rects`: computes exact per-line GPU highlight rectangles across
+      single-line and multi-line wrapped runs using `TextLayout.caret_rect` and
+      `TextLayout.line_at`.
+    - `extract_text`: reconstructs clean plain UTF-8 text (preserving block/line
+      breaks) for clipboard copy (`Ctrl+C`) or custom actions.
+    - `select_word_at`, `select_block_at`, and `select_all` (`Ctrl+A`).
+-}
+use gpu_layout.{MarkdownScene, SceneTextRun}
+use silver_layout.{Rect, Vec2, f32_abs, f32_max, f32_min}
+use silver_text.{GlyphAtlas, TextShaper, TextStyle}
+use std.collections.Vec;
+use std.prelude.*;
+use types.str_bytes;
+
+pub struct TextPos {
+    pub run: usize,
+    pub byte: usize,
+}
+
+derive Clone, Copy, Eq, Debug for TextPos;
+
+impl TextPos {
+    pub pure fn new(run: usize, byte: usize) -> Self = TextPos { run: run, byte: byte }
+
+    pub pure fn less_than(self, other: Self) -> bool {
+        self.run < other.run or (self.run == other.run and self.byte < other.byte)
+    }
+
+    pub pure fn less_or_eq(self, other: Self) -> bool {
+        self.run < other.run or (self.run == other.run and self.byte <= other.byte)
+    }
+}
+
+pub struct TextSelection {
+    pub anchor: TextPos,
+    pub focus: TextPos,
+}
+
+derive Clone, Copy, Eq, Debug for TextSelection;
+
+impl TextSelection {
+    pub pure fn collapsed(pos: TextPos) -> Self = TextSelection { anchor: pos, focus: pos }
+    pub pure fn range(start: TextPos, end: TextPos) -> Self = TextSelection { anchor: start, focus: end }
+    pub pure fn is_empty(self) -> bool = self.anchor == self.focus;
+
+    pub pure fn ordered(self) -> Tuple<TextPos, TextPos> {
+        if self.focus.less_than(self.anchor) { (self.focus, self.anchor) } else { (self.anchor, self.focus) }
+    }
+}
+
+-- Classify UTF-8 byte for double-click word boundary selection.
+fn word_class(bytes: Slice<u8>, idx: usize) -> u8 {
+    return 0u8 while idx >= bytes.len();
+    let b = bytes[idx].*;
+    when {
+        b == 32u8 or b == 9u8 or b == 10u8 or b == 13u8 => 0u8,
+        (b >= 97u8 and b <= 122u8) or (b >= 65u8 and b <= 90u8) or (b >= 48u8 and b <= 57u8) or b == 95u8 => 1u8,
+        b >= 0x80u8 => 2u8,
+        else => 3u8,
+    }
+}
+
+fn prev_char_boundary(bytes: Slice<u8>, pos: usize) -> usize {
+    return 0usize while pos == 0usize;
+    var i = pos - 1usize;
+    while i > 0usize and builtin.math.bit_and(bytes[i].*, 0xC0u8) == 0x80u8 {
+        i -= 1usize;
+    }
+    i
+}
+
+fn next_char_boundary(bytes: Slice<u8>, pos: usize) -> usize {
+    let n = bytes.len();
+    return n while pos >= n;
+    var i = pos + 1usize;
+    while i < n and builtin.math.bit_and(bytes[i].*, 0xC0u8) == 0x80u8 {
+        i += 1usize;
+    }
+    i
+}
+
+-- Map a viewport-local point `(x, y)` at `scroll_y` to the closest selectable `TextPos`.
+pub fn hit_test_caret(scene: *MarkdownScene, point: Vec2, scroll_y: f32, shaper: *TextShaper, atlas: *GlyphAtlas) -> ?TextPos
+where
+    outcomes modify(scene, shaper, atlas) and read(.heap) and write(.heap) and kill(shaper) and kill(atlas) and kill(.heap) and system(),
+{
+    hit_test_caret_inner(scene, point, scroll_y, shaper, atlas)
+}
+
+fn hit_test_caret_inner(scene: *MarkdownScene, point: Vec2, scroll_y: f32, shaper: *TextShaper, atlas: *GlyphAtlas) -> ?TextPos {
+    let n = scene.text_runs.len();
+    return null while n == 0usize;
+
+    let doc_x = point.x;
+    let doc_y = point.y + scroll_y;
+
+    -- Search blocks near `doc_y` first, falling back to full scan if clicking above/below content.
+    let (mut_first, mut_end) = scene.visible_block_range(doc_y - 120.0f32, doc_y + 120.0f32);
+    var t_lo = 0usize;
+    var t_hi = n;
+    if mut_first < mut_end {
+        t_lo = scene.blocks[mut_first].text_start.*;
+        t_hi = scene.blocks[mut_end - 1usize].text_end.*;
+    }
+
+    var best_run: ?usize = null;
+    var best_score = 1.0e30f32;
+    for ti in t_lo..t_hi {
+        let run = scene.text_runs[ti];
+        continue while not run.selectable.* or run.text.len() == 0usize;
+        let rx = run.origin.x.*;
+        let ry = run.origin.y.*;
+        let rw = f32_max(1.0f32, run.bounds.width.*);
+        let rh = f32_max(TextStyle.new(run.font_px.*).line_height(), run.bounds.height.*);
+
+        let dy = when {
+            doc_y < ry => ry - doc_y,
+            doc_y > ry + rh => doc_y - (ry + rh),
+            else => 0.0f32,
+        }
+        let dx = when {
+            doc_x < rx => rx - doc_x,
+            doc_x > rx + rw => doc_x - (rx + rw),
+            else => 0.0f32,
+        }
+
+        -- Heavily prioritize matching vertical line band over horizontal distance.
+        let score = dy * 8.0f32 + dx;
+        if score < best_score {
+            best_score = score;
+            best_run = ti;
+        }
+    }
+
+    let ridx? = best_run else { return null; }
+    let run = scene.text_runs[ridx];
+    let rx = run.origin.x.*;
+    let ry = run.origin.y.*;
+    let txt = run.text.as_str();
+    let style = TextStyle.new(run.font_px.*).with_direction(run.direction.*);
+    let tl = shaper.layout_text(atlas, txt, style, run.max_width.*) match {
+        layout! => layout,
+        error _ => return TextPos.new(ridx, 0usize),
+    }
+    let byte_off = tl.hit_test_caret(doc_x - rx, doc_y - ry).min(txt.len());
+    TextPos.new(ridx, byte_off)
+}
+
+-- Compute exact document-space highlight rectangles for `sel`.
+pub fn selection_rects(scene: *MarkdownScene, sel: TextSelection, shaper: *TextShaper, atlas: *GlyphAtlas) -> Vec<Rect>
+where
+    outcomes modify(scene, shaper, atlas) and read(.heap) and write(.heap) and kill(shaper) and kill(atlas) and kill(.heap) and system(),
+{
+    selection_rects_inner(scene, sel, shaper, atlas)
+}
+
+fn selection_rects_inner(scene: *MarkdownScene, sel: TextSelection, shaper: *TextShaper, atlas: *GlyphAtlas) -> Vec<Rect> {
+    var rects = Vec<Rect>.new();
+    return rects while sel.is_empty();
+    let n = scene.text_runs.len();
+    return rects while n == 0usize;
+
+    let (start, end) = sel.ordered();
+    let r_start = start.run.min(n - 1usize);
+    let r_end = end.run.min(n - 1usize);
+
+    for ti in r_start..(r_end + 1usize) {
+        let run = scene.text_runs[ti];
+        continue while not run.selectable.* or run.text.len() == 0usize;
+        let txt = run.text.as_str();
+        let lo = if ti == r_start { start.byte.min(txt.len()) } else { 0usize }
+        let hi = if ti == r_end { end.byte.min(txt.len()) } else { txt.len() }
+        continue while lo >= hi;
+
+        let rx = run.origin.x.*;
+        let ry = run.origin.y.*;
+        let style = TextStyle.new(run.font_px.*).with_direction(run.direction.*);
+        let tl = shaper.layout_text(atlas, txt, style, run.max_width.*) match {
+            layout! => layout,
+            error _ => continue,
+        }
+        let lh = f32_max(1.0f32, tl.line_height());
+        let lcount = tl.line_count();
+        continue while lcount == 0usize;
+
+        let c0 = tl.caret_rect(lo);
+        let c1 = tl.caret_rect(hi);
+
+        -- Fast path: selection stays on a single visual line!
+        if f32_abs(c0.y - c1.y) < lh * 0.5f32 {
+            let x0 = f32_min(c0.x, c1.x);
+            let x1 = f32_max(c0.x, c1.x);
+            let w = f32_max(4.0f32, x1 - x0);
+            rects.push(Rect.new(rx + x0, ry + c0.y, w, lh));
+            continue;
+        }
+
+        -- Multi-line wrapped paragraph / code block: group `PositionedGlyph`s by `line_index`
+        -- (all `PositionedGlyph` fields are `pub`) and anchor start/end via `caret_rect`.
+        let gcount = tl.glyph_count();
+        let start_line = (c0.y / lh).round().as(u32);
+        let end_line = (c1.y / lh).round().as(u32);
+        var li = start_line;
+        while li <= end_line {
+            var min_x = 1.0e30f32;
+            var max_x = -1.0e30f32;
+            for gi in 0usize..gcount {
+                let g = tl.glyph_at(gi);
+                continue while g.line_index != li or g.byte_offset < lo or g.byte_offset >= hi;
+                let gx0 = g.x - g.entry.bearing_x;
+                let gx1 = gx0 + f32_max(g.entry.advance, g.entry.width.as(f32));
+                min_x = f32_min(min_x, gx0);
+                max_x = f32_max(max_x, gx1);
+            }
+            if li == start_line {
+                min_x = f32_min(min_x, c0.x);
+            }
+            if li == end_line {
+                max_x = f32_max(max_x, c1.x);
+                if min_x > 1.0e20f32 {
+                    min_x = 0.0f32;
+                }
+            }
+            if max_x > min_x and min_x < 1.0e20f32 {
+                rects.push(Rect.new(rx + min_x, ry + li.as(f32) * lh, f32_max(4.0f32, max_x - min_x), lh));
+            } else if li > start_line and li < end_line {
+                -- Blank line inside multi-line selection (e.g. blank line in code block).
+                rects.push(Rect.new(rx, ry + li.as(f32) * lh, 8.0f32, lh));
+            }
+            li += 1u32;
+        }
+    }
+    rects
+}
+
+-- Extract clean UTF-8 plain text covered by `sel` in reading order.
+pub fn extract_selected_text(scene: *MarkdownScene, sel: TextSelection) -> String {
+    var out = String.new();
+    return out while sel.is_empty();
+    let n = scene.text_runs.len();
+    return out while n == 0usize;
+
+    let (start, end) = sel.ordered();
+    let r_start = start.run.min(n - 1usize);
+    let r_end = end.run.min(n - 1usize);
+
+    var prev_y: ?f32 = null;
+    var prev_block: ?usize = null;
+
+    for ti in r_start..(r_end + 1usize) {
+        let run = scene.text_runs[ti];
+        continue while not run.selectable.* or run.text.len() == 0usize;
+        let txt = run.text.as_str();
+        let lo = if ti == r_start { start.byte.min(txt.len()) } else { 0usize }
+        let hi = if ti == r_end { end.byte.min(txt.len()) } else { txt.len() }
+        continue while lo >= hi;
+
+        if out.len() > 0usize {
+            let cur_blk = find_block_for_run(scene, ti);
+            if prev_block is pb? do {
+                if cur_blk != pb {
+                    out.push_str("\n\n");
+                } else if prev_y is py? do {
+                    if f32_abs(run.origin.y.* - py) > 6.0f32 {
+                        out.push_str("\n");
+                    }
+                }
+            }
+            prev_block = cur_blk;
+        } else {
+            prev_block = find_block_for_run(scene, ti);
+        }
+        prev_y = run.origin.y.*;
+
+        if txt.slice(lo.as(u64), hi.as(u64)) is sub? do {
+            out.push_str(sub);
+        }
+    }
+    out
+}
+
+fn find_block_for_run(scene: *MarkdownScene, run_idx: usize) -> usize {
+    for bi in 0usize..scene.blocks.len() {
+        let blk = scene.blocks[bi].*;
+        if run_idx >= blk.text_start and run_idx < blk.text_end {
+            return bi;
+        }
+    }
+    0usize
+}
+
+-- Select the whole word (or CJK character group) containing `pos`.
+pub fn select_word_at(scene: *MarkdownScene, pos: TextPos) -> TextSelection {
+    return TextSelection.collapsed(pos) while pos.run >= scene.text_runs.len();
+    let run = scene.text_runs[pos.run];
+    let bytes = str_bytes(run.text.as_str());
+    let n = bytes.len();
+    return TextSelection.collapsed(pos) while n == 0usize;
+
+    let probe = if pos.byte >= n { prev_char_boundary(bytes, n) } else { pos.byte }
+    let cls = word_class(bytes, probe);
+
+    var lo = probe;
+    while lo > 0usize {
+        let prev = prev_char_boundary(bytes, lo);
+        break while word_class(bytes, prev) != cls;
+        lo = prev;
+    }
+    var hi = next_char_boundary(bytes, probe);
+    while hi < n and word_class(bytes, hi) == cls {
+        hi = next_char_boundary(bytes, hi);
+    }
+    TextSelection.range(TextPos.new(pos.run, lo), TextPos.new(pos.run, hi))
+}
+
+-- Select the entire top-level block containing `pos`.
+pub fn select_block_at(scene: *MarkdownScene, pos: TextPos) -> TextSelection {
+    let bi = find_block_for_run(scene, pos.run);
+    return TextSelection.collapsed(pos) while bi >= scene.blocks.len();
+    let blk = scene.blocks[bi].*;
+    var first_sel: ?usize = null;
+    var last_sel: ?usize = null;
+    for ti in blk.text_start..blk.text_end {
+        if scene.text_runs[ti].selectable.* and scene.text_runs[ti].text.len() > 0usize {
+            if first_sel matches null {
+                first_sel = ti;
+            }
+            last_sel = ti;
+        }
+    }
+    let lo_run? = first_sel else { return TextSelection.collapsed(pos); }
+    let hi_run? = last_sel else { return TextSelection.collapsed(pos); }
+    TextSelection.range(TextPos.new(lo_run, 0usize), TextPos.new(hi_run, scene.text_runs[hi_run].text.len()))
+}
+
+-- Select all selectable text across the entire document (`Ctrl+A`).
+pub fn select_all(scene: *MarkdownScene) -> ?TextSelection {
+    var first_sel: ?usize = null;
+    var last_sel: ?usize = null;
+    for ti in 0usize..scene.text_runs.len() {
+        if scene.text_runs[ti].selectable.* and scene.text_runs[ti].text.len() > 0usize {
+            if first_sel matches null {
+                first_sel = ti;
+            }
+            last_sel = ti;
+        }
+    }
+    let lo_run? = first_sel else { return null; }
+    let hi_run? = last_sel else { return null; }
+    TextSelection.range(TextPos.new(lo_run, 0usize), TextPos.new(hi_run, scene.text_runs[hi_run].text.len()))
+}

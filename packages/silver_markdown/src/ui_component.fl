@@ -1,25 +1,40 @@
 {-
-    Declarative `silver_gui` Component & `UiNode` integration (`MarkdownView`):
-    - Follows ambient `#theme_ctx` (`Theme` / `ColorScheme`) automatically.
-    - Builds crisp GPU-rendered `UiNode` subtrees (headings with dividers,
-      rich colored paragraphs with per-byte `add_ink` styling, syntax-highlighted
-      fenced code cards with language badges & copy buttons, GFM tables via
-      `silver_layout` Grid, blockquotes, GitHub callouts, ordered/unordered/task
-      lists, math cards, thematic breaks, and footnotes).
-    - Supports virtualized block windowing (`first_block`, `visible_blocks`) so
-      enormous Markdown documents stay instantaneous inside `SilverApp` and
-      `DesktopSession`, plus deterministic interactive `tag` ranges for links,
-      task checkboxes, and code-copy buttons!
+    Zero-distortion GPU `MarkdownScene` -> `silver_gui.UiNode` projection:
+    - Projects pre-laid-out `MarkdownScene` primitives (`SceneQuad`, selection
+      highlight rectangles, hover highlights, `SceneTextRun` with per-byte
+      `InkSpans`, synthetic GPU bold, and smooth overlay scrollbar) directly
+      into exact viewport coordinates using 0-sum positioning margins and
+      `flex_shrink: 0.0f32`.
+    - Eliminates flexbox compression/warping during scrolling and guarantees
+      pixel-identical visual quality between `MarkdownGpuRenderer` and live
+      `SilverApp` / `DesktopSession` Vulkan 1.3 / WebGPU windows.
+    - Supports smooth pixel scrolling (`scroll_y: f32`), O(log N) viewport
+      culling, translucent selection rectangles, and unified canvas pointer
+      capture (`canvas_tag`) for drag-selection, double-click word selection,
+      and click hit-testing (links, checkboxes, code-copy, footnotes).
 -}
-use highlight.{detect_language, highlight_code}
+use errors.{MarkdownErr, font_to_markdown_err}
+use gpu_layout.{HitRegion, MarkdownScene, layout_markdown_inner}
+use selection.{
+    TextPos,
+    TextSelection,
+    extract_selected_text,
+    hit_test_caret_inner,
+    select_all,
+    select_block_at,
+    select_word_at,
+    selection_rects_inner,
+}
 use silver_gui.style.linear_rgb;
-use silver_gui.{AlignItems, Component, LogicalInsets, UiChildren, UiNode, button, grid, hbox, label, theme_ctx, vbox}
-use silver_layout.{Dimension, f32_max}
+use silver_gui.{AlignItems, Component, LogicalInsets, UiChildren, UiNode, hbox, label, theme_ctx, vbox}
+use silver_i18n.Direction;
+use silver_layout.{Dimension, Rect, Vec2, f32_clamp, f32_max}
+use silver_text.{GlyphAtlas, TextShaper, TextStyle}
 use std.collections.Vec;
 use std.mem.{Allocator, DefaultAllocator}
 use std.prelude.*;
 use theme.{MarkdownMetrics, MarkdownTheme}
-use types.{BlockId, BlockKind, CalloutKind, InlineKind, InlineStyleBits, LinkMetaId, ListKind, MarkdownDoc, TableAlign, TableId, TaskState, str_bytes}
+use types.{BlockId, MarkdownDoc, TaskState, str_bytes}
 
 pure fn px(n: f32) -> Dimension = Dimension.px(f32_max(0.0f32, n));
 
@@ -35,589 +50,535 @@ impl UiTagConfig {
     pub pure fn none() -> Self = UiTagConfig { link_base_tag: null, checkbox_base_tag: null, copy_base_tag: null }
 }
 
--- Reusable `silver_gui.Component` wrapper holding a parsed `MarkdownDoc`,
--- viewport width, virtualized block window, and optional tag routing.
-pub struct MarkdownView {
-    pub doc: MarkdownDoc,
-    pub width: f32,
-    pub first_block: usize,
-    pub max_blocks: usize,
-    pub metrics: MarkdownMetrics,
-    pub tags: UiTagConfig,
-}
+-- ── Exact Zero-Distortion Scene Projection into Silver GPU `UiNode` ──────────
+-- Places every visible quad, selection highlight, syntax-colored text run, and
+-- overlay scrollbar at its EXACT pre-laid-out pixel coordinate `(vx, vy, vw, vh)`
+-- inside a clipped `vbox`. Because each child uses `flex_shrink: 0.0f32` and a
+-- 0-sum vertical margin (`top = vy, bottom = -(vy + vh)`), `LayoutScene` keeps
+-- `main_cursor == 0.0` and `total_base_main == 0.0`: ZERO flexbox squashing,
+-- ZERO layout drift on scroll, and ZERO duplicate `measure_content` passes!
+pub fn render_scene_ui(
+    scene: *MarkdownScene,
+    viewport_w: f32,
+    viewport_h: f32,
+    scroll_y: f32,
+    md_theme: MarkdownTheme,
+    .canvas_tag: ?u32 = null,
+    .selection_rects: Slice<Rect> = Slice<Rect>.empty(),
+    .hovered: ?HitRegion = null,
+    .draw_scrollbar: bool = true,
+) -> #[theme_ctx] UiNode {
+    let w = f32_max(64.0f32, viewport_w);
+    let h = f32_max(32.0f32, viewport_h);
+    let clamped_scroll = f32_clamp(scroll_y, 0.0f32, scene.max_scroll_y(h));
+    let (first, end) = scene.visible_block_range(clamped_scroll, clamped_scroll + h);
 
-impl MarkdownView {
-    pub fn new(doc: MarkdownDoc, width: f32) -> Self {
-        MarkdownView {
-            doc: doc,
-            width: f32_max(120.0f32, width),
-            first_block: 0usize,
-            max_blocks: 256usize,
-            metrics: MarkdownMetrics.standard(),
-            tags: UiTagConfig.none(),
+    var children = UiChildren.new();
+
+    -- Optional hover highlight behind hovered link/button
+    if hovered is hr? do {
+        let hx = hr.rect.x - 2.0f32;
+        let hy = hr.rect.y - clamped_scroll - 1.0f32;
+        let hw = hr.rect.width + 4.0f32;
+        let hh = hr.rect.height + 2.0f32;
+        if hy + hh > 0.0f32 and hy < h {
+            children
+                .push(
+                    hbox {
+                        width: px(hw),
+                        height: px(hh),
+                        flex_shrink: 0.0f32,
+                        margin: LogicalInsets.new(hx, hy, 0.0f32, 0.0f32 - (hy + hh)),
+                        radius: 4.0f32,
+                        bg: linear_rgb(md_theme.link_hover_bg),
+                    },
+                );
         }
     }
 
-    pub fn with_window(self, first_block: usize, max_blocks: usize) -> Self {
-        var v = self;
-        v.first_block = first_block;
-        v.max_blocks = max_blocks.max(1usize);
-        v
+    for bi in first..end {
+        let blk = scene.blocks[bi].*;
+
+        -- 1. Pre-laid-out GPU Analytic-SDF quads (cards, callouts, pills, tables, dividers, checkboxes)
+        for qi in blk.quad_start..blk.quad_end {
+            let q = scene.quads[qi].*;
+            let qx = q.bounds.x;
+            let qy = q.bounds.y - clamped_scroll;
+            let qw = q.bounds.width;
+            let qh = q.bounds.height;
+            continue while qy + qh <= 0.0f32 or qy >= h or qw <= 0.0f32 or qh <= 0.0f32;
+            let r = q.radii.top_left;
+            children
+                .push(
+                    hbox {
+                        width: px(qw),
+                        height: px(qh),
+                        flex_shrink: 0.0f32,
+                        margin: LogicalInsets.new(qx, qy, 0.0f32, 0.0f32 - (qy + qh)),
+                        radius: r,
+                        squircle: q.use_squircle,
+                        bg: q.fill,
+                        border_width: q.border_width,
+                        border_color: q.border_color,
+                    },
+                );
+        }
+
+        -- 2. Translucent GPU selection highlight rectangles (rendered cleanly behind text!)
+        for sri in 0usize..selection_rects.len() {
+            let sr = selection_rects[sri].*;
+            continue while sr.bottom() <= blk.y_top or sr.y >= blk.y_bottom;
+            let sx = sr.x;
+            let sy = sr.y - clamped_scroll;
+            let sw = sr.width;
+            let sh = sr.height;
+            continue while sy + sh <= 0.0f32 or sy >= h or sw <= 0.0f32 or sh <= 0.0f32;
+            children
+                .push(
+                    hbox {
+                        width: px(sw),
+                        height: px(sh),
+                        flex_shrink: 0.0f32,
+                        margin: LogicalInsets.new(sx, sy, 0.0f32, 0.0f32 - (sy + sh)),
+                        radius: 3.0f32,
+                        bg: linear_rgb(md_theme.selection_bg).with_alpha(if md_theme.dark { 0.75f32 } else { 0.88f32 }),
+                    },
+                );
+        }
+
+        -- 3. Pre-laid-out glyph runs with exact UTF-8 `InkSpans` and synthetic GPU bold
+        for ti in blk.text_start..blk.text_end {
+            let run = scene.text_runs[ti];
+            let txt = run.text.as_str();
+            continue while txt.len() == 0usize;
+            let lh = TextStyle.new(run.font_px.*).line_height();
+            let tx = run.origin.x.*;
+            let ty = run.origin.y.* - clamped_scroll;
+            let tw = f32_max(run.bounds.width.* + 2.0f32, run.max_width.*);
+            let th = f32_max(lh, run.bounds.height.*) + 2.0f32;
+            continue while ty + th <= 0.0f32 or ty >= h;
+
+            let col = run.color.*;
+            if run.synthetic_bold.* {
+                var bold_node =
+                    label {
+                        txt,
+                        width: px(tw),
+                        height: px(th),
+                        flex_shrink: 0.0f32,
+                        margin: LogicalInsets.new(tx + 0.55f32, ty, 0.0f32, 0.0f32 - (ty + th)),
+                        font_px: run.font_px.*,
+                        color: col.with_alpha(col.a * 0.72f32),
+                    }#;
+                apply_inks_to_label(bold_node.ref, txt, run.inks);
+                children.push(bold_node);
+            }
+
+            var text_node =
+                label {
+                    txt,
+                    width: px(tw),
+                    height: px(th),
+                    flex_shrink: 0.0f32,
+                    margin: LogicalInsets.new(tx, ty, 0.0f32, 0.0f32 - (ty + th)),
+                    font_px: run.font_px.*,
+                    color: col,
+                }#;
+            apply_inks_to_label(text_node.ref, txt, run.inks);
+            children.push(text_node);
+        }
     }
 
-    pub fn with_tags(self, tags: UiTagConfig) -> Self {
+    -- 4. Smooth overlay scrollbar thumb when content exceeds viewport height
+    if draw_scrollbar and scene.content_height.* > h + 1.0f32 {
+        let track_h = f32_max(16.0f32, h - 12.0f32);
+        let ratio = f32_clamp(h / scene.content_height.*, 0.08f32, 1.0f32);
+        let thumb_h = f32_max(24.0f32, track_h * ratio);
+        let max_scroll = scene.max_scroll_y(h);
+        let scroll_frac = if max_scroll > 0.0f32 { clamped_scroll / max_scroll } else { 0.0f32 }
+        let thumb_y = 6.0f32 + (track_h - thumb_h) * scroll_frac;
+        let thumb_w = 6.0f32;
+        let thumb_x = w - thumb_w - 4.0f32;
+        children
+            .push(
+                hbox {
+                    width: px(thumb_w),
+                    height: px(thumb_h),
+                    flex_shrink: 0.0f32,
+                    margin: LogicalInsets.new(thumb_x, thumb_y, 0.0f32, 0.0f32 - (thumb_y + thumb_h)),
+                    radius: thumb_w * 0.5f32,
+                    bg: linear_rgb(md_theme.muted).with_alpha(0.45f32),
+                },
+            );
+    }
+
+    vbox {
+        width: px(w),
+        height: px(h),
+        flex_shrink: 0.0f32,
+        align_items: AlignItems.start,
+        bg: linear_rgb(md_theme.surface),
+        clip: true,
+        tag: canvas_tag,
+        children,
+    }
+}
+
+fn apply_inks_to_label(node: *UiNode, text: str, inks: *silver_text.InkSpans) {
+    let bytes = str_bytes(text);
+    let n = bytes.len();
+    var starts = Vec<usize>.new();
+    var ends = Vec<usize>.new();
+    var rgbs = Vec<u32>.new();
+    var pos = 0usize;
+    while pos < n {
+        if inks.at(pos) is rgb? do {
+            var end_pos = pos + 1usize;
+            while end_pos < n and inks.at(end_pos).contains(rgb) {
+                end_pos += 1usize;
+            }
+            starts.push(pos);
+            ends.push(end_pos);
+            rgbs.push(rgb);
+            pos = end_pos;
+        } else {
+            pos += 1usize;
+        }
+    }
+    for i in 0usize..starts.len() {
+        let _ = node.add_ink(starts[i].*, ends[i].*, rgbs[i].*);
+    }
+}
+
+-- Stateless convenience builder (uses a fresh layout pass for quick embedding).
+-- For interactive scrolling & text selection at 120–240 FPS, prefer `MarkdownView`
+-- or `render_scene_ui` with a cached `MarkdownScene`.
+pub fn render_markdown_ui(
+    doc: *MarkdownDoc<.A = A, .allocator = alloc>,
+    width: f32,
+    md_theme: MarkdownTheme,
+    .height: f32 = 800.0f32,
+    .scroll_y: f32 = 0.0f32,
+    .canvas_tag: ?u32 = null,
+) -> #[theme_ctx] UiNode
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let w = f32_max(120.0f32, width);
+    var atlas = GlyphAtlas.new(512u32, 512u32, 32u32, 32u32)! {
+        _ => return vbox { width: px(w), height: px(height), bg: linear_rgb(md_theme.surface) },
+    }
+    var shaper = TextShaper.new(1024usize)! {
+        _ => return vbox { width: px(w), height: px(height), bg: linear_rgb(md_theme.surface) },
+    }
+    var scene = MarkdownScene.new();
+    layout_markdown_inner(doc, w, md_theme, shaper.ref, atlas.ref, scene.ref, Direction.ltr)! {
+        _ => return vbox { width: px(w), height: px(height), bg: linear_rgb(md_theme.surface) },
+    }
+    render_scene_ui(scene.ref, w, height, scroll_y, md_theme, .canvas_tag = canvas_tag)#
+}
+
+-- ── Full Interactive `silver_gui.Component` (`MarkdownView`) ─────────────────
+-- Owns a cached `MarkdownScene`, reusable `TextShaper` + `GlyphAtlas`, smooth
+-- pixel `scroll_y`, interactive `TextSelection` + `sel_rects`, and hover state.
+pub struct MarkdownView {
+    pub doc: MarkdownDoc,
+    scene: MarkdownScene,
+    shaper: TextShaper,
+    atlas: GlyphAtlas,
+    pub width: f32,
+    pub height: f32,
+    pub scroll_y: f32,
+    pub metrics: MarkdownMetrics,
+    pub canvas_tag: ?u32,
+    selection: ?TextSelection,
+    sel_rects: Vec<Rect>,
+    hovered: ?HitRegion,
+    layout_dirty: bool,
+    last_theme_dark: bool,
+    last_theme_accent: u32,
+    last_layout_w: f32,
+}
+
+impl MarkdownView {
+    pub fn new(doc: MarkdownDoc, width: f32, .height: f32 = 760.0f32) -> Self {
+        let atlas = GlyphAtlas.new(1024u32, 1024u32, 64u32, 64u32)! {
+            _ => builtin.control.runtime_abort(),
+        }
+        let shaper = TextShaper.new(2048usize)! {
+            _ => builtin.control.runtime_abort(),
+        }
+        MarkdownView {
+            doc: doc,
+            scene: MarkdownScene.new(),
+            shaper: shaper,
+            atlas: atlas,
+            width: f32_max(120.0f32, width),
+            height: f32_max(64.0f32, height),
+            scroll_y: 0.0f32,
+            metrics: MarkdownMetrics.standard(),
+            canvas_tag: null,
+            selection: null,
+            sel_rects: Vec<Rect>.new(),
+            hovered: null,
+            layout_dirty: true,
+            last_theme_dark: false,
+            last_theme_accent: 0u32,
+            last_layout_w: 0.0f32,
+        }
+    }
+
+    pub fn with_canvas_tag(self, tag: u32) -> Self {
         var v = self;
-        v.tags = tags;
+        v.canvas_tag = tag;
         v
     }
 
     pub fn with_metrics(self, metrics: MarkdownMetrics) -> Self {
         var v = self;
         v.metrics = metrics;
+        v.layout_dirty = true;
         v
     }
 
-    pub fn set_width(*self, width: f32) {
-        self.width.* = f32_max(120.0f32, width);
+    pub fn set_doc(*self, doc: MarkdownDoc)
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.doc) and kill(self.sel_rects.buffer()) and kill(.heap) and system(),
+    {
+        self.doc.* = doc;
+        self.scroll_y.* = 0.0f32;
+        self.selection.* = null;
+        self.sel_rects.clear();
+        self.hovered.* = null;
+        self.layout_dirty.* = true;
     }
 
-    pub fn scroll_blocks(*self, delta: i32) {
-        let total = self.doc.top_block_count();
-        let next = if delta < 0i32 {
-            self.first_block.*.saturating_sub((0i64 - delta.as(i64)).as(usize))
-        } else {
-            self.first_block.*.saturating_add(delta.as(usize))
+    pub fn set_viewport(*self, width: f32, height: f32) {
+        let w = f32_max(120.0f32, width);
+        let h = f32_max(64.0f32, height);
+        if w != self.width.* {
+            self.width.* = w;
+            self.layout_dirty.* = true;
         }
-        self.first_block.* = next.min(total.saturating_sub(1usize));
+        self.height.* = h;
+        self.clamp_scroll();
     }
 
-    pub fn toggle_task(*self, bid: BlockId) -> ?TaskState = self.doc.toggle_task_item(bid);
+    pub fn ensure_layout(*self, md_theme: MarkdownTheme) -> !MarkdownErr void
+    where
+        outcomes
+            modify(self)
+                and read(.heap)
+                and write(.heap)
+                and kill(self.scene)
+                and kill(self.shaper)
+                and kill(self.atlas)
+                and kill(self.sel_rects.buffer())
+                and kill(.heap)
+                and system(),
+    {
+        let need =
+            self.layout_dirty.*
+                or self.last_layout_w.* != self.width.*
+                or self.last_theme_dark.* != md_theme.dark
+                or self.last_theme_accent.* != md_theme.accent;
+        return while not need;
+        layout_markdown_inner(self.doc, self.width.*, md_theme, self.shaper, self.atlas, self.scene, Direction.ltr)!;
+        self.layout_dirty.* = false;
+        self.last_layout_w.* = self.width.*;
+        self.last_theme_dark.* = md_theme.dark;
+        self.last_theme_accent.* = md_theme.accent;
+        self.clamp_scroll();
+        self.refresh_selection_rects();
+    }
+
+    pub fn scene(*self) -> &self *MarkdownScene = self.scene;
+    pub fn scroll_y(*self) -> f32 = self.scroll_y.*;
+    pub fn max_scroll_y(*self) -> f32 = self.scene.max_scroll_y(self.height.*);
+    pub fn selection(*self) -> ?TextSelection = self.selection.*;
+
+    pub fn has_selection(*self) -> bool {
+        self.selection.* match {
+            sel? => not sel.is_empty(),
+            null => false,
+        }
+    }
+
+    pub fn clamp_scroll(*self) {
+        self.scroll_y.* = f32_clamp(self.scroll_y.*, 0.0f32, self.scene.max_scroll_y(self.height.*));
+    }
+
+    pub fn scroll_by(*self, delta_px: f32) {
+        self.scroll_y.* = f32_clamp(self.scroll_y.* + delta_px, 0.0f32, self.scene.max_scroll_y(self.height.*));
+    }
+
+    pub fn scroll_to_y(*self, y: f32) {
+        self.scroll_y.* = f32_clamp(y, 0.0f32, self.scene.max_scroll_y(self.height.*));
+    }
+
+    pub fn scroll_to_slug(*self, slug: str) -> bool {
+        let target? = self.scene.scroll_y_for_slug(slug) else { return false; }
+        self.scroll_to_y(target);
+        true
+    }
+
+    pub fn toggle_task(*self, bid: BlockId) -> ?TaskState {
+        let res? = self.doc.toggle_task_item(bid) else { return null; }
+        self.layout_dirty.* = true;
+        res
+    }
+
+    pub fn hit_test(*self, local_point: Vec2) -> ?HitRegion = self.scene.hit_test(local_point, self.scroll_y.*);
+
+    pub fn begin_selection(*self, local_point: Vec2) -> bool
+    where
+        outcomes
+            modify(self)
+                and read(.heap)
+                and write(.heap)
+                and kill(self.shaper)
+                and kill(self.atlas)
+                and kill(self.sel_rects.buffer())
+                and kill(.heap)
+                and system(),
+    {
+        let pos? = hit_test_caret_inner(self.scene, local_point, self.scroll_y.*, self.shaper, self.atlas) else {
+            self.clear_selection();
+            return false;
+        }
+        self.selection.* = TextSelection.collapsed(pos);
+        self.sel_rects.clear();
+        true
+    }
+
+    pub fn extend_selection(*self, local_point: Vec2) -> bool
+    where
+        outcomes
+            modify(self)
+                and read(.heap)
+                and write(.heap)
+                and kill(self.shaper)
+                and kill(self.atlas)
+                and kill(self.sel_rects.buffer())
+                and kill(.heap)
+                and system(),
+    {
+        let cur? = self.selection.* else { return false; }
+        let pos? = hit_test_caret_inner(self.scene, local_point, self.scroll_y.*, self.shaper, self.atlas) else { return false; }
+        return false while cur.focus == pos;
+        self.selection.* = TextSelection { anchor: cur.anchor, focus: pos }
+        self.refresh_selection_rects();
+        true
+    }
+
+    pub fn select_word_at_point(*self, local_point: Vec2) -> bool
+    where
+        outcomes
+            modify(self)
+                and read(.heap)
+                and write(.heap)
+                and kill(self.shaper)
+                and kill(self.atlas)
+                and kill(self.sel_rects.buffer())
+                and kill(.heap)
+                and system(),
+    {
+        let pos? = hit_test_caret_inner(self.scene, local_point, self.scroll_y.*, self.shaper, self.atlas) else { return false; }
+        self.selection.* = select_word_at(self.scene, pos);
+        self.refresh_selection_rects();
+        true
+    }
+
+    pub fn select_block_at_point(*self, local_point: Vec2) -> bool
+    where
+        outcomes
+            modify(self)
+                and read(.heap)
+                and write(.heap)
+                and kill(self.shaper)
+                and kill(self.atlas)
+                and kill(self.sel_rects.buffer())
+                and kill(.heap)
+                and system(),
+    {
+        let pos? = hit_test_caret_inner(self.scene, local_point, self.scroll_y.*, self.shaper, self.atlas) else { return false; }
+        self.selection.* = select_block_at(self.scene, pos);
+        self.refresh_selection_rects();
+        true
+    }
+
+    pub fn select_all_text(*self) -> bool
+    where
+        outcomes
+            modify(self)
+                and read(.heap)
+                and write(.heap)
+                and kill(self.shaper)
+                and kill(self.atlas)
+                and kill(self.sel_rects.buffer())
+                and kill(.heap)
+                and system(),
+    {
+        let sel? = select_all(self.scene) else { return false; }
+        self.selection.* = sel;
+        self.refresh_selection_rects();
+        true
+    }
+
+    pub fn clear_selection(*self)
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.sel_rects.buffer()) and kill(.heap) and system(),
+    {
+        self.selection.* = null;
+        self.sel_rects.clear();
+    }
+
+    pub fn selected_text(*self) -> String {
+        let sel? = self.selection.* else { return String.new(); }
+        extract_selected_text(self.scene, sel)
+    }
+
+    fn refresh_selection_rects(*self) {
+        self.sel_rects.clear();
+        if self.selection.* is sel? do {
+            if not sel.is_empty() {
+                self.sel_rects.* = selection_rects_inner(self.scene, sel, self.shaper, self.atlas);
+            }
+        }
+    }
+
+    pub fn build_node(*self, md_theme: MarkdownTheme) -> #[theme_ctx] UiNode
+    where
+        outcomes
+            modify(self)
+                and read(.heap)
+                and write(.heap)
+                and kill(self.scene)
+                and kill(self.shaper)
+                and kill(self.atlas)
+                and kill(self.sel_rects.buffer())
+                and kill(.heap)
+                and system(),
+    {
+        let _ = self.ensure_layout(md_theme);
+        render_scene_ui(
+            self.scene,
+            self.width.*,
+            self.height.*,
+            self.scroll_y.*,
+            md_theme,
+            .canvas_tag = self.canvas_tag.*,
+            .selection_rects = self.sel_rects.as_slice(),
+            .hovered = self.hovered.*,
+        )#
+    }
 }
 
 impl Component for MarkdownView {
     fn view(*self) -> #[theme_ctx] UiNode {
         let md_theme = MarkdownTheme.from_theme(theme_ctx()#, .metrics = self.metrics.*);
-        render_markdown_ui(self.doc, self.width.*, md_theme, .first_block = self.first_block.*, .max_blocks = self.max_blocks.*, .tags = self.tags.*)#
-    }
-}
-
--- Direct `#theme_ctx` builder turning any `MarkdownDoc` into a GPU-rendered `UiNode` tree.
-pub fn render_markdown_ui(
-    doc: *MarkdownDoc<.A = A, .allocator = alloc>,
-    width: f32,
-    md_theme: MarkdownTheme,
-    .first_block: usize = 0usize,
-    .max_blocks: usize = 256usize,
-    .tags: UiTagConfig = UiTagConfig.none(),
-) -> #[theme_ctx] UiNode
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
-{
-    let pad = md_theme.metrics.content_padding;
-    let inner_w = f32_max(64.0f32, width - pad * 2.0f32);
-    let total = doc.top_block_count();
-    let start = first_block.min(total);
-    let end = start.saturating_add(max_blocks).min(total);
-
-    var children = UiChildren.with_capacity(end - start);
-    for i in start..end {
-        let bid = doc.top_block_at(i);
-        children.push(build_block_ui(doc, bid, inner_w, md_theme, md_theme.ink, tags)#);
-    }
-
-    vbox { width: px(width), padding: pad, gap: md_theme.metrics.block_gap, bg: linear_rgb(md_theme.surface), children }
-}
-
--- Flatten inline spans into a single UTF-8 string + sorted `(start, end, rgb)` ink ranges
--- so Silver's GPU text shaper lays out the full paragraph smoothly with BiDi & Kinsoku wrapping.
-struct FlattenedInlines {
-    text: String,
-    starts: Vec<usize>,
-    ends: Vec<usize>,
-    colors: Vec<u32>,
-    first_link: ?LinkMetaId,
-}
-
-fn flatten_inlines(
-    doc: *MarkdownDoc<.A = A, .allocator = alloc>,
-    start: usize,
-    count: usize,
-    md_theme: MarkdownTheme,
-    base_ink: u32,
-) -> FlattenedInlines
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
-{
-    var out = String.new();
-    var starts = Vec<usize>.new();
-    var ends = Vec<usize>.new();
-    var colors = Vec<u32>.new();
-    var first_link: ?LinkMetaId = null;
-
-    for idx in start..(start + count) {
-        let sp = doc.inline_at(idx);
-        let lo = out.len();
-        var col: ?u32 = null;
-
-        sp.kind match {
-            .soft_break => out.push_str(" "),
-            .hard_break => out.push_str("\n"),
-            .code_span => {
-                out.push_str("`");
-                out.push_str(doc.slice_str(sp.text));
-                out.push_str("`");
-                col = if sp.style.link { md_theme.link } else { md_theme.inline_code_ink }
-            },
-            .math_inline => {
-                out.push_str(doc.slice_str(sp.text));
-                col = md_theme.accent;
-            },
-            .footnote_ref(num) => {
-                let s = std.fmt.format("[{}]", num);
-                out.push_str(s.as_str());
-                col = md_theme.link;
-            },
-            .image(lid) => {
-                let alt = doc.slice_str(sp.text);
-                let label_s = if alt.len() > 0usize { alt } else { doc.slice_str(doc.link_meta(lid).url) }
-                out.push_str("[Image: ");
-                out.push_str(label_s);
-                out.push_str("]");
-                col = md_theme.muted;
-                if first_link matches null {
-                    first_link = lid;
-                }
-            },
-            .text => {
-                out.push_str(doc.slice_str(sp.text));
-                when {
-                    sp.style.link => col = md_theme.link,
-                    sp.style.highlight => col = md_theme.accent,
-                    sp.style.code => col = md_theme.inline_code_ink,
-                    sp.style.strikethrough => col = md_theme.muted,
-                    sp.style.italic => col = if base_ink == md_theme.ink { md_theme.muted } else { base_ink },
-                    else => {},
-                }
-            },
-        }
-
-        if first_link matches null {
-            if sp.link is lid? do {
-                first_link = lid;
-            }
-        }
-        let hi = out.len();
-        if hi > lo {
-            if col is rgb? do {
-                starts.push(lo);
-                ends.push(hi);
-                colors.push(rgb);
-            }
-        }
-    }
-
-    FlattenedInlines { text: out, starts: starts, ends: ends, colors: colors, first_link: first_link }
-}
-
-fn build_rich_label(
-    doc: *MarkdownDoc<.A = A, .allocator = alloc>,
-    start: usize,
-    count: usize,
-    width: f32,
-    font_px: u16,
-    base_ink: u32,
-    align: f32,
-    md_theme: MarkdownTheme,
-    tags: UiTagConfig,
-) -> #[theme_ctx] UiNode
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
-{
-    let flat = flatten_inlines(doc, start, count, md_theme, base_ink);
-    let tag: ?u32 = tags.link_base_tag match {
-        base? =>
-            flat.first_link match {
-                lid? => base + lid.index().as(u32),
-                null => null,
-            },
-        null => null,
-    }
-    var node = label { flat.text.as_str(), width: px(width), font_px: font_px, color: linear_rgb(base_ink), text_align: align, tag: tag }#;
-    for i in 0usize..flat.starts.len() {
-        let _ = node.add_ink(flat.starts[i].*, flat.ends[i].*, flat.colors[i].*);
-    }
-    node
-}
-
-fn build_block_ui(
-    doc: *MarkdownDoc<.A = A, .allocator = alloc>,
-    bid: BlockId,
-    width: f32,
-    md_theme: MarkdownTheme,
-    base_ink: u32,
-    tags: UiTagConfig,
-) -> #[theme_ctx] UiNode
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
-{
-    let blk = doc.block(bid);
-    let m = md_theme.metrics;
-
-    blk.kind match {
-        .heading(level) => {
-            let h_node =
-                build_rich_label(
-                    doc,
-                    blk.inline_start.as(usize),
-                    blk.inline_count.as(usize),
-                    width,
-                    m.heading_px(level),
-                    md_theme.heading_ink,
-                    0.0f32,
-                    md_theme,
-                    tags,
-                )#;
-            if level <= 2u8 {
-                vbox { width: px(width), gap: 6.0f32, h_node, hbox { width: px(width), height: 1px, bg: linear_rgb(md_theme.hr_color) } }
-            } else {
-                h_node
-            }
-        },
-        .paragraph =>
-            build_rich_label(doc, blk.inline_start.as(usize), blk.inline_count.as(usize), width, m.body_px, base_ink, 0.0f32, md_theme, tags)#,
-        .thematic_break => hbox { width: px(width), height: 2px, radius: 1.0f32, bg: linear_rgb(md_theme.hr_color) },
-        .code_block => build_code_ui(doc, bid, blk.text, blk.info, width, md_theme, tags)#,
-        .html_block => build_code_ui(doc, bid, blk.text, types.TextSlice.empty(), width, md_theme, tags)#,
-        .math_block => {
-            let formula = doc.slice_str(blk.text);
-            vbox {
-                width: px(width),
-                padding: 14.0f32,
-                radius: 10.0f32,
-                bg: linear_rgb(md_theme.math_bg),
-                border_width: 1.0f32,
-                border_color: linear_rgb(md_theme.edge),
-                label {
-                    formula,
-                    width: px(f32_max(32.0f32, width - 28.0f32)),
-                    font_px: m.body_px + 2u16,
-                    color: linear_rgb(md_theme.math_ink),
-                    text_align: 0.5f32,
-                }#,
-            }
-        },
-        .blockquote => {
-            let inner_w = f32_max(32.0f32, width - 32.0f32);
-            var inner = UiChildren.new();
-            var child = blk.first_child;
-            while child is cid? do {
-                inner.push(build_block_ui(doc, cid, inner_w, md_theme, md_theme.quote_ink, tags)#);
-                child = doc.block(cid).next_sibling;
-            }
-            hbox {
-                width: px(width),
-                radius: 8.0f32,
-                bg: linear_rgb(md_theme.quote_bg),
-                padding: 10.0f32,
-                gap: 12.0f32,
-                vbox { width: 4px, bg: linear_rgb(md_theme.quote_bar), radius: 2.0f32 },
-                vbox { width: px(inner_w), gap: m.paragraph_gap, inner },
-            }
-        },
-        .callout(ckind) => {
-            let (acc_rgb, bg_rgb) = md_theme.callout_colors(ckind);
-            let inner_w = f32_max(32.0f32, width - 36.0f32);
-            let custom = doc.slice_str(blk.text);
-            let title = if custom.len() > 0usize { custom } else { MarkdownTheme.callout_label(ckind) }
-            var inner = UiChildren.new();
-            inner.push(label { title, width: px(inner_w), font_px: m.body_px, color: linear_rgb(acc_rgb), single_line: true }#);
-            var child = blk.first_child;
-            while child is cid? do {
-                inner.push(build_block_ui(doc, cid, inner_w, md_theme, md_theme.ink, tags)#);
-                child = doc.block(cid).next_sibling;
-            }
-            hbox {
-                width: px(width),
-                radius: m.callout_radius,
-                bg: linear_rgb(bg_rgb),
-                border_width: 1.0f32,
-                border_color: linear_rgb(acc_rgb).with_alpha(0.35f32),
-                padding: 12.0f32,
-                gap: 12.0f32,
-                vbox { width: 4px, bg: linear_rgb(acc_rgb), radius: 2.0f32 },
-                vbox { width: px(inner_w), gap: 6.0f32, inner },
-            }
-        },
-        .list(lkind, is_tight) => {
-            var items = UiChildren.new();
-            var child = blk.first_child;
-            var idx = 0u32;
-            while child is cid? do {
-                items.push(build_list_item_ui(doc, cid, lkind, idx, width, md_theme, base_ink, tags)#);
-                idx += 1u32;
-                child = doc.block(cid).next_sibling;
-            }
-            vbox { width: px(width), gap: if is_tight { 5.0f32 } else { m.paragraph_gap }, items }
-        },
-        .list_item(_) => build_list_item_ui(doc, bid, ListKind.unordered(45u8), 0u32, width, md_theme, base_ink, tags)#,
-        .table(tid) => build_table_ui(doc, tid, width, md_theme, tags)#,
-        .footnote_def(num) => {
-            let tag_str = std.fmt.format("[{}]", num);
-            let body_w = f32_max(32.0f32, width - 36.0f32);
-            var inner = UiChildren.new();
-            var child = blk.first_child;
-            while child is cid? do {
-                inner.push(build_block_ui(doc, cid, body_w, md_theme, md_theme.muted, tags)#);
-                child = doc.block(cid).next_sibling;
-            }
-            hbox {
-                width: px(width),
-                gap: 8.0f32,
-                label { tag_str.as_str(), width: 28px, font_px: m.small_px, color: linear_rgb(md_theme.accent), single_line: true }#,
-                vbox { width: px(body_w), gap: 4.0f32, inner },
-            }
-        },
-    }
-}
-
-fn build_list_item_ui(
-    doc: *MarkdownDoc<.A = A, .allocator = alloc>,
-    item_id: BlockId,
-    lkind: ListKind,
-    index: u32,
-    width: f32,
-    md_theme: MarkdownTheme,
-    base_ink: u32,
-    tags: UiTagConfig,
-) -> #[theme_ctx] UiNode
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
-{
-    let blk = doc.block(item_id);
-    let m = md_theme.metrics;
-    let body_w = f32_max(32.0f32, width - m.indent_step - 6.0f32);
-
-    let marker_node: UiNode = blk.kind match {
-        .list_item(ts?) => {
-            let filled = ts != TaskState.unchecked;
-            let glyph = ts match {
-                .checked => "✓",
-                .mixed => "−",
-                .unchecked => "",
-            }
-            let cb_tag: ?u32 = tags.checkbox_base_tag match {
-                base? => base + item_id.raw_id(),
-                null => null,
-            }
-            label {
-                glyph,
-                width: 18px,
-                height: 18px,
-                radius: 4.0f32,
-                font_px: 12u16,
-                single_line: true,
-                text_align: 0.5f32,
-                bg: linear_rgb(if filled { md_theme.checkbox_fill } else { md_theme.surface }),
-                color: linear_rgb(md_theme.checkbox_tick),
-                border_width: 1.5f32,
-                border_color: linear_rgb(if filled { md_theme.checkbox_fill } else { md_theme.checkbox_border }),
-                tag: cb_tag,
-            }#
-        },
-        _ => {
-            let txt: String = lkind match {
-                .unordered(_) => String.from_str("•"),
-                .ordered(start_num, delim) => {
-                    let n = start_num + index;
-                    if delim == 41u8 { std.fmt.format("{})", n) } else { std.fmt.format("{}.", n) }
-                },
-            }
-            label { txt.as_str(), width: px(m.indent_step), font_px: m.body_px, color: linear_rgb(md_theme.accent), single_line: true }#
-        },
-    }
-
-    var body = UiChildren.new();
-    var child = blk.first_child;
-    while child is cid? do {
-        body.push(build_block_ui(doc, cid, body_w, md_theme, base_ink, tags)#);
-        child = doc.block(cid).next_sibling;
-    }
-
-    hbox { width: px(width), gap: 6.0f32, align_items: AlignItems.start, marker_node, vbox { width: px(body_w), gap: 6.0f32, body } }
-}
-
-fn build_code_ui(
-    doc: *MarkdownDoc<.A = A, .allocator = alloc>,
-    bid: BlockId,
-    code_slice: types.TextSlice,
-    info_slice: types.TextSlice,
-    width: f32,
-    md_theme: MarkdownTheme,
-    tags: UiTagConfig,
-) -> #[theme_ctx] UiNode
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
-{
-    let m = md_theme.metrics;
-    let code_str = doc.slice_str(code_slice);
-    let info_str = doc.slice_str(info_slice);
-    let lang = detect_language(info_str);
-    let inks = highlight_code(code_str, lang, md_theme.syntax);
-    let inner_w = f32_max(32.0f32, width - m.code_padding_x * 2.0f32);
-
-    var code_label = label { code_str, width: px(inner_w), font_px: m.code_px, color: linear_rgb(md_theme.syntax.plain) }#;
-
-    -- Transfer highlighted UTF-8 ink spans onto the GPU label node.
-    let cb = str_bytes(code_str);
-    var pos = 0usize;
-    while pos < cb.len() {
-        if inks.at(pos) is rgb? do {
-            var end_pos = pos + 1usize;
-            while end_pos < cb.len() and inks.at(end_pos).contains(rgb) {
-                end_pos += 1usize;
-            }
-            let _ = code_label.add_ink(pos, end_pos, rgb);
-            pos = end_pos;
-        } else {
-            pos += 1usize;
-        }
-    }
-
-    var parts = UiChildren.new();
-    if info_str.len() > 0usize {
-        let copy_tag: ?u32 = tags.copy_base_tag match {
-            base? => base + bid.raw_id(),
-            null => null,
-        }
-        parts
-            .push(
-                hbox {
-                    width: px(width),
-                    height: 30px,
-                    padding: LogicalInsets.symmetric(m.code_padding_x, 4.0f32),
-                    bg: linear_rgb(md_theme.code_header_bg),
-                    align_items: AlignItems.center,
-                    label {
-                        info_str,
-                        width: px(f32_max(32.0f32, width - 86.0f32)),
-                        font_px: m.small_px,
-                        color: linear_rgb(md_theme.muted),
-                        single_line: true,
-                    }#,
-                    button {
-                        "Copy",
-                        width: 52px,
-                        height: 22px,
-                        font_px: 11u16,
-                        single_line: true,
-                        bg: linear_rgb(md_theme.surface),
-                        color: linear_rgb(md_theme.muted),
-                        border_width: 1.0f32,
-                        border_color: linear_rgb(md_theme.code_border),
-                        radius: 6.0f32,
-                        padding: 2.0f32,
-                        tag: copy_tag,
-                    }#,
-                },
-            );
-        parts.push(hbox { width: px(width), height: 1px, bg: linear_rgb(md_theme.code_border) });
-    }
-    parts.push(vbox { width: px(width), padding: LogicalInsets.symmetric(m.code_padding_x, m.code_padding_y), code_label });
-
-    vbox {
-        width: px(width),
-        radius: m.code_radius,
-        bg: linear_rgb(md_theme.code_block_bg),
-        border_width: 1.0f32,
-        border_color: linear_rgb(md_theme.code_border),
-        clip: true,
-        parts,
-    }
-}
-
-fn build_table_ui(
-    doc: *MarkdownDoc<.A = A, .allocator = alloc>,
-    tid: TableId,
-    width: f32,
-    md_theme: MarkdownTheme,
-    tags: UiTagConfig,
-) -> #[theme_ctx] UiNode
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
-{
-    let td = doc.table_data(tid);
-    let cols = td.col_count.as(usize);
-    let rows = td.row_count.as(usize);
-    let m = md_theme.metrics;
-    return vbox { width: px(width) } while cols == 0usize or rows == 0usize;
-
-    let col_w = width / cols.as(f32);
-    let cell_w = f32_max(20.0f32, col_w - m.table_cell_pad_x * 2.0f32);
-    var cells = UiChildren.with_capacity(cols * rows);
-
-    for r in 0usize..rows {
-        let is_header = r == 0usize;
-        let row_bg = if is_header {
-            md_theme.table_header_bg
-        } else if (r % 2usize) == 0usize {
-            md_theme.table_stripe_bg
-        } else {
-            md_theme.surface
-        }
-        for c in 0usize..cols {
-            let cell = doc.table_cell_at(td.cell_start.as(usize) + r * cols + c);
-            let align_f = doc.table_align_at(td.align_start.as(usize) + c) match {
-                .center => 0.5f32,
-                .right => 1.0f32,
-                _ => 0.0f32,
-            }
-            let txt_node =
-                build_rich_label(
-                    doc,
-                    cell.inline_start.as(usize),
-                    cell.inline_count.as(usize),
-                    cell_w,
-                    m.table_px,
-                    md_theme.ink,
-                    align_f,
-                    md_theme,
-                    tags,
-                )#;
-            cells
-                .push(
-                    vbox {
-                        width: px(col_w),
-                        padding: LogicalInsets.symmetric(m.table_cell_pad_x, m.table_cell_pad_y),
-                        bg: linear_rgb(row_bg),
-                        border_width: 0.5f32,
-                        border_color: linear_rgb(md_theme.table_border),
-                        txt_node,
-                    },
-                );
-        }
-    }
-
-    grid {
-        width: px(width),
-        grid_cols: cols.as(u16),
-        radius: 8.0f32,
-        border_width: 1.0f32,
-        border_color: linear_rgb(md_theme.table_border),
-        clip: true,
-        cells,
+        self.build_node(md_theme)#
     }
 }

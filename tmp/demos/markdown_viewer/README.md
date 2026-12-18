@@ -21,6 +21,7 @@ tmp/demos/markdown_viewer/run.sh --cpu
 ## Features
 
 - Switch between **Showcase (GFM)**, **Architecture (CJK)**, and **Stress (300 Blocks)**.
-- Click headings in the left **Outline** to jump directly to sections.
+- **Full interactive text selection**: drag across paragraphs, tables, and code blocks to highlight and select text; double-click selects a word; triple-click selects a block; press `Ctrl+A` to select all and `Ctrl+C` (or click **Copy Selection**) to copy to clipboard.
+- **Smooth pixel scrolling** with zero layout distortion (`mouse wheel`, `Up`/`Down`, `PageUp`/`PageDown`, `Home`/`End`, or click headings in **Outline**).
 - Click GFM task checkboxes to toggle completion live, click `Copy` on code blocks to copy to clipboard, and click links to inspect URL sanitization.
 - Switch **Light / Dark** mode and **4 OKLCH Accent Swatches** in real time.

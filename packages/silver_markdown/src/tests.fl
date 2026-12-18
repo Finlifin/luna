@@ -372,7 +372,7 @@ test silver_gui_component_and_app_integration {
             return;
         },
     }
-    var view = MarkdownView.new(doc, 600.0f32).with_tags(UiTagConfig { link_base_tag: 1000u32, checkbox_base_tag: 2000u32, copy_base_tag: 3000u32 });
+    var view = MarkdownView.new(doc, 600.0f32, .height = 480.0f32).with_canvas_tag(9001u32);
 
     let cfg = window_config { title: "Silver Markdown Test", width: 640u32, height: 480u32 }
     var app = SilverApp.new_wgpu_fallback(cfg, Theme.silver_dark())! {
@@ -389,4 +389,34 @@ test silver_gui_component_and_app_integration {
     }
     assert(frame.instanced_draw_calls == 1u32);
     assert(frame.instanced_sdf_count > 10usize);
+
+    -- Verify text selection (Ctrl+A, word select, drag select, text extraction)!
+    assert(view.select_all_text());
+    assert(view.has_selection());
+    let all_text = view.selected_text();
+    assert(all_text.as_str().contains("SilverApp Integration"));
+    assert(all_text.as_str().contains("println!"));
+
+    -- Non-selectable chrome like "Copy" must NOT pollute selected text!
+    assert(not all_text.as_str().contains("Copy"));
+
+    -- Verify pointer-based caret hit-test & drag selection across heading!
+    let first_origin = view.scene().text_runs[0usize].origin.*;
+    assert(view.begin_selection(Vec2.new(first_origin.x + 2.0f32, first_origin.y + 8.0f32)));
+    assert(view.extend_selection(Vec2.new(first_origin.x + 140.0f32, first_origin.y + 8.0f32)));
+    assert(view.has_selection());
+    let dragged = view.selected_text();
+    assert(dragged.len() > 2usize);
+
+    -- Verify smooth pixel scrolling preserves exact layout geometry with zero distortion!
+    let total_h_before = view.scene().total_height();
+    view.scroll_by(80.0f32);
+    let frame2 = app.render_component(view.ref)! {
+        _ => {
+            assert(false);
+            return;
+        },
+    }
+    assert(frame2.instanced_draw_calls == 1u32);
+    assert(view.scene().total_height() == total_h_before);
 }

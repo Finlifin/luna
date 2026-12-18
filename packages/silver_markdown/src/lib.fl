@@ -16,6 +16,7 @@ pub mod gpu_layout;
 pub mod gpu_render;
 pub mod highlight;
 pub mod parser;
+pub mod selection;
 pub mod theme;
 pub mod types;
 pub mod ui_component;
@@ -46,6 +47,7 @@ pub use gpu_layout.{
 pub use gpu_render.{GpuRenderStats, MarkdownGpuRenderer, emit_scene_to_stream}
 pub use highlight.{SyntaxLang, detect_language, highlight_code}
 pub use parser.{MarkdownParser, parse_markdown}
+pub use selection.{TextPos, TextSelection, extract_selected_text, hit_test_caret, select_all, select_block_at, select_word_at, selection_rects}
 pub use theme.{MarkdownMetrics, MarkdownTheme, SyntaxPalette}
 pub use types.{
     BlockId,
@@ -73,4 +75,4 @@ pub use types.{
     TextOrigin,
     TextSlice,
 }
-pub use ui_component.{MarkdownView, UiTagConfig, render_markdown_ui}
+pub use ui_component.{MarkdownView, UiTagConfig, render_markdown_ui, render_scene_ui}

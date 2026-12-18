@@ -1,9 +1,15 @@
 {-
     Interactive Silver Desktop GPU Markdown Viewer (`Viewer` + `MountableView`):
-    - Left sidebar: document switcher, live TOC from parsed headings, theme mode
-      & accent color swatches, scroll buttons.
-    - Main viewport: virtualized `MarkdownView` rendered on GPU via `SilverApp`
-      with interactive task-list toggling, clipboard code-copy, and link status!
+    - Uses `MarkdownView`'s pre-laid-out `MarkdownScene` exact 0-sum GPU projection
+      so every heading, inline code pill, highlight pill, strikethrough, link
+      underline, callout card, syntax-highlighted code block with line numbers,
+      and aligned GFM table renders with zero overlap and zero scroll distortion.
+    - Smooth pixel scrolling (wheel, Up/Down, PageUp/PageDown, Home/End, Outline jump).
+    - Full interactive text selection & operations:
+      * Mouse drag selection with translucent GPU highlight rectangles
+      * Double-click selects whole word; triple-click selects entire block
+      * Ctrl+A selects entire document; Ctrl+C or "Copy Selection" copies to clipboard
+      * Click task checkboxes to toggle live, click Copy on code blocks, click links/footnotes
 -}
 use docs.{architecture_markdown, showcase_markdown, stress_markdown}
 use silver_desktop.DesktopWindow;
@@ -22,22 +28,27 @@ use silver_gui.{
     Theme,
     UiChildren,
     UiNode,
+    Vec2,
     Visual,
     WidgetEvent,
     hbox,
-    label,
     theme_ctx,
     vbox,
 }
-use silver_markdown.{BlockId, MarkdownDoc, MarkdownTheme, UiTagConfig, parse_markdown, render_markdown_ui}
+use silver_markdown.{BlockId, HitKind, MarkdownDoc, MarkdownTheme, MarkdownView, parse_markdown}
 use silver_widgets.{ActionStyle, Palette, Tone}
 use std.prelude.*;
 
 const ACCENTS: Array<Accent, 4> = [Accent.violet, Accent.teal, Accent.rose, Accent.blue];
 
-const LINK_TAG_BASE: u32 = 10000u32;
-const CHECKBOX_TAG_BASE: u32 = 20000u32;
-const COPY_TAG_BASE: u32 = 30000u32;
+const SIDEBAR_W: f32 = 248.0f32;
+const WINDOW_W: f32 = 1200.0f32;
+const WINDOW_H: f32 = 800.0f32;
+const MAIN_W: f32 = 952.0f32;
+const STATUS_H: f32 = 38.0f32;
+const VIEWPORT_H: f32 = 762.0f32;
+
+const CANVAS_TAG: u32 = 50000u32;
 
 pub enum DocTab {
     showcase,
@@ -57,8 +68,11 @@ pub enum Command {
     select_doc(DocTab),
     toggle_dark,
     accent(usize),
-    scroll(i32),
-    jump_block(usize),
+    scroll(f32),
+    jump_slug(usize),
+    copy_selection,
+    select_all,
+    clear_selection,
 }
 
 derive Clone, Copy for Command;
@@ -68,13 +82,19 @@ pub typealias Mounted = MountedState<Viewer, Change, Command>;
 
 pure fn px(n: f32) -> Dimension = Dimension.px(if n < 0.0f32 { 0.0f32 } else { n });
 
+pure fn abs_f32(x: f32) -> f32 = if x < 0.0f32 { 0.0f32 - x } else { x }
+
 pub struct Viewer {
     tab: DocTab,
-    doc: MarkdownDoc,
+    md: MarkdownView,
     dark: bool,
     accent_idx: usize,
-    first_block: usize,
-    visible_blocks: usize,
+    dragging: bool,
+    drag_start: Vec2,
+    drag_moved: bool,
+    last_click_pos: Vec2,
+    last_click_ns: u64,
+    click_streak: u8,
     status: String,
     backend: String,
 }
@@ -85,14 +105,19 @@ impl Viewer {
         let doc = parse_markdown(raw.as_str())! {
             _ => MarkdownDoc.new(),
         }
+        let md = MarkdownView.new(doc, MAIN_W, .height = VIEWPORT_H).with_canvas_tag(CANVAS_TAG);
         Viewer {
             tab: DocTab.showcase,
-            doc: doc,
+            md: md,
             dark: true,
             accent_idx: 0usize,
-            first_block: 0usize,
-            visible_blocks: 16usize,
-            status: String.from_str("Ready — GPU Single-Pass Analytic-SDF Renderer"),
+            dragging: false,
+            drag_start: Vec2.zero(),
+            drag_moved: false,
+            last_click_pos: Vec2.zero(),
+            last_click_ns: 0u64,
+            click_streak: 0u8,
+            status: String.from_str("Drag to select text • Ctrl+C copy • Ctrl+A select all • Click tasks/links"),
             backend: String.from_str(backend),
         }
     }
@@ -102,179 +127,217 @@ impl Viewer {
         ColorScheme.new(mode, .accent = ACCENTS[self.accent_idx.*].*)
     }
 
+    fn current_md_theme(*self) -> MarkdownTheme = MarkdownTheme.from_colors(self.scheme());
+
     fn load_tab(*self, tab: DocTab) {
         self.tab.* = tab;
-        self.first_block.* = 0usize;
+        self.dragging.* = false;
+        self.drag_moved.* = false;
         let src = tab match {
             .showcase => showcase_markdown(),
             .architecture => architecture_markdown(),
             .stress => stress_markdown(),
         }
-        self.doc.* = parse_markdown(src.as_str())! {
+        let doc = parse_markdown(src.as_str())! {
             _ => MarkdownDoc.new(),
         }
+        self.md.set_doc(doc);
+        let _ = self.md.ensure_layout(self.current_md_theme());
         self.status.* =
-            std.fmt.format("Loaded {} blocks, {} headings, {} tables", self.doc.top_block_count(), self.doc.heading_count(), self.doc.table_count());
+            std
+                .fmt
+                .format(
+                    "Loaded {} blocks, {} headings ({}px total height)",
+                    self.md.doc.top_block_count(),
+                    self.md.doc.heading_count(),
+                    self.md.scene().total_height().round().as(u32),
+                );
     }
 
-    fn scroll(*self, delta: i32) {
-        let total = self.doc.top_block_count();
-        let next = if delta < 0i32 {
-            self.first_block.*.saturating_sub((0i64 - delta.as(i64)).as(usize))
+    fn scroll_px(*self, delta: f32) {
+        self.md.scroll_by(delta);
+    }
+
+    fn canvas_local(window_pt: Vec2) -> Vec2 = Vec2.new(window_pt.x - SIDEBAR_W, window_pt.y);
+
+    fn copy_current_selection(*self, win: *DesktopWindow) -> bool {
+        return false while not self.md.has_selection();
+        let text = self.md.selected_text();
+        return false while text.len() == 0usize;
+        let ok = win.set_clipboard(text.as_str());
+        self
+            .status
+            .* = if ok {
+            std.fmt.format("Copied {} bytes to clipboard", text.len())
         } else {
-            self.first_block.*.saturating_add(delta.as(usize))
+            std.fmt.format("Selected {} bytes (clipboard unavailable)", text.len())
         }
-        self.first_block.* = next.min(total.saturating_sub(1usize));
+        true
     }
 
-    fn handle_markdown_tag(*self, tag: u32, win: *DesktopWindow) -> bool {
-        if tag >= COPY_TAG_BASE {
-            let bid = BlockId.new((tag - COPY_TAG_BASE).as(usize));
-            if bid.index() < self.doc.block_count() {
-                let code = self.doc.slice_str(self.doc.block(bid).text);
-                let ok = win.set_clipboard(code);
-                self.status.* = if ok { String.from_str("Copied code block to clipboard") } else { String.from_str("Code block selected") }
-                return true;
-            }
-        } else if tag >= CHECKBOX_TAG_BASE {
-            let bid = BlockId.new((tag - CHECKBOX_TAG_BASE).as(usize));
-            if self.doc.toggle_task_item(bid) is next? do {
-                let label_s = next match {
-                    .checked => "checked",
-                    .unchecked => "unchecked",
-                    .mixed => "mixed",
+    fn handle_canvas_click(*self, local_pt: Vec2, win: *DesktopWindow) -> bool {
+        let hit? = self.md.hit_test(local_pt) else { return false; }
+        hit.kind match {
+            .checkbox(bid) => {
+                if self.md.toggle_task(bid) is next? do {
+                    let state_s = next match {
+                        .checked => "checked",
+                        .unchecked => "unchecked",
+                        .mixed => "mixed",
+                    }
+                    self.status.* = std.fmt.format("Toggled task checkbox -> {}", state_s);
+                    return true;
                 }
-                self.status.* = std.fmt.format("Toggled task checkbox -> {}", label_s);
-                return true;
-            }
-        } else if tag >= LINK_TAG_BASE {
-            let lidx = (tag - LINK_TAG_BASE).as(usize);
-            if lidx < self.doc.link_count() {
-                let lm = self.doc.link_meta(silver_markdown.LinkMetaId.new(lidx));
-                let url = self.doc.slice_str(lm.url);
-                self.status.* = if lm.safe { std.fmt.format("Link clicked: {}", url) } else { std.fmt.format("Blocked unsafe URL scheme: {}", url) }
-                return true;
-            }
+                false
+            },
+            .code_copy(bid) => {
+                if bid.index() < self.md.doc.block_count() {
+                    let code = self.md.doc.slice_str(self.md.doc.block(bid).text);
+                    let ok = win.set_clipboard(code);
+                    self
+                        .status
+                        .* = if ok {
+                        std.fmt.format("Copied code block ({} bytes) to clipboard", code.len())
+                    } else {
+                        String.from_str("Selected code block")
+                    }
+                    return true;
+                }
+                false
+            },
+            .link(lid) => {
+                if lid.index() < self.md.doc.link_count() {
+                    let lm = self.md.doc.link_meta(lid);
+                    let url = self.md.doc.slice_str(lm.url);
+                    if lm.safe {
+                        let _ = win.set_clipboard(url);
+                        self.status.* = std.fmt.format("Link: {} (URL copied)", url);
+                    } else {
+                        self.status.* = std.fmt.format("Blocked unsafe URL scheme: {}", url);
+                    }
+                    return true;
+                }
+                false
+            },
+            .footnote(num) => {
+                -- Jump to bottom where footnote definitions live.
+                self.md.scroll_to_y(self.md.max_scroll_y());
+                self.status.* = std.fmt.format("Jumped to footnote [{}]", num);
+                true
+            },
+            .image(lid) => {
+                let url = self.md.doc.slice_str(self.md.doc.link_meta(lid).url);
+                self.status.* = std.fmt.format("Image source: {}", url);
+                true
+            },
+            .heading(_) => false,
         }
-        false
     }
 
     fn build_ui(*self, scope: *Scope) -> #[theme_ctx] UiNode {
         let p = Palette.current()#;
         let md_theme = MarkdownTheme.from_theme(theme_ctx()#);
-        let side_w = 248.0f32;
-        let main_w = 1200.0f32 - side_w;
 
-        -- Snapshot `self` fields and build read-only document/status views BEFORE
-        -- registering interactive actions on `scope` (satisfies two-graph aliasing!).
+        -- Snapshot `self` fields and build the exact GPU-projected `MarkdownView`
+        -- BEFORE registering actions on `scope` (satisfies two-graph aliasing!).
         let tab = self.tab.*;
         let dark = self.dark.*;
         let accent_idx = self.accent_idx.*;
-        let first_block = self.first_block.*;
-        let visible_blocks = self.visible_blocks.*;
-        let total_blocks = self.doc.top_block_count();
+        let has_sel = self.md.has_selection();
+        let doc_view = self.md.build_node(md_theme)#;
 
-        let tags = UiTagConfig { link_base_tag: LINK_TAG_BASE, checkbox_base_tag: CHECKBOX_TAG_BASE, copy_base_tag: COPY_TAG_BASE }
-        let doc_view = render_markdown_ui(self.doc, main_w, md_theme, .first_block = first_block, .max_blocks = visible_blocks, .tags = tags)#;
-
+        let scroll_pct = if self.md.max_scroll_y() > 0.5f32 { (self.md.scroll_y() / self.md.max_scroll_y() * 100.0f32).round().as(u32) } else { 0u32 }
         let pos_label =
             std
                 .fmt
                 .format(
-                    "Blocks {}..{} / {} ({})",
-                    first_block + 1usize,
-                    (first_block + visible_blocks).min(total_blocks),
-                    total_blocks,
+                    "{}px / {}px ({}%) • {}",
+                    self.md.scroll_y().round().as(u32),
+                    self.md.scene().total_height().round().as(u32),
+                    scroll_pct,
                     self.backend.as_str(),
                 );
-        let status_bar = hbox {
-            width: px(main_w),
-            height: 36px,
-            padding: LogicalInsets.symmetric(16.0f32, 6.0f32),
-            bg: linear_rgb(p.canvas),
-            border_width: 1.0f32,
-            border_color: linear_rgb(p.edge),
-            align_items: AlignItems.center,
-            p.text(self.status.as_str(), main_w - 250.0f32, 24.0f32, .size = 12u16, .ink = p.muted)#,
-            p.text(pos_label.as_str(), 218.0f32, 24.0f32, .size = 12u16, .ink = p.accent, .align = 1.0f32)#,
-        }
+        let status_text = String.from_str(self.status.as_str());
 
-        -- Collect TOC entries from parsed headings before mutating `scope`.
-        let toc_count = self.doc.heading_count().min(6usize);
+        let toc_count = self.md.doc.heading_count().min(6usize);
         var toc_titles = std.collections.Vec<String>.with_capacity(toc_count);
-        var toc_indices = std.collections.Vec<usize>.with_capacity(toc_count);
         for hi in 0usize..toc_count {
-            let h = self.doc.heading_at(hi);
-            toc_titles.push(String.from_str(self.doc.slice_str(h.title)));
-            var top_idx = 0usize;
-            for ti in 0usize..total_blocks {
-                if self.doc.top_block_at(ti) == h.block {
-                    top_idx = ti;
-                    break;
-                }
-            }
-            toc_indices.push(top_idx);
+            let h = self.md.doc.heading_at(hi);
+            toc_titles.push(String.from_str(self.md.doc.slice_str(h.title)));
         }
 
-        -- Register interactive actions on `scope`.
-        let nav_showcase = scope.on(Command.select_doc(.showcase), p.nav_item("Showcase (GFM)", tab == DocTab.showcase, side_w - 28.0f32)#);
-        let nav_arch = scope.on(Command.select_doc(.architecture), p.nav_item("Architecture (CJK)", tab == DocTab.architecture, side_w - 28.0f32)#);
-        let nav_stress = scope.on(Command.select_doc(.stress), p.nav_item("Stress (300 Blocks)", tab == DocTab.stress, side_w - 28.0f32)#);
+        -- Register interactive sidebar & toolbar actions on `scope`.
+        let nav_showcase = scope.on(Command.select_doc(.showcase), p.nav_item("Showcase (GFM)", tab == DocTab.showcase, SIDEBAR_W - 28.0f32)#);
+        let nav_arch =
+            scope.on(Command.select_doc(.architecture), p.nav_item("Architecture (CJK)", tab == DocTab.architecture, SIDEBAR_W - 28.0f32)#);
+        let nav_stress = scope.on(Command.select_doc(.stress), p.nav_item("Stress (300 Blocks)", tab == DocTab.stress, SIDEBAR_W - 28.0f32)#);
 
-        let mode_btn = scope.on(Command.toggle_dark, p.action(if dark { "Light Mode" } else { "Dark Mode" }, ActionStyle.outline, side_w - 28.0f32)#);
+        let mode_btn =
+            scope.on(Command.toggle_dark, p.action(if dark { "Light Mode" } else { "Dark Mode" }, ActionStyle.outline, SIDEBAR_W - 28.0f32)#);
         var swatches = UiChildren.with_capacity(4usize);
         for i in 0usize..4usize {
             let rgb = ACCENTS[i].*.resolve(if dark { SchemeMode.dark } else { SchemeMode.light });
             swatches.push(scope.on(Command.accent(i), p.swatch(rgb, accent_idx == i)));
         }
 
-        let up_btn = scope.on(Command.scroll(-3i32), p.action("Scroll Up", ActionStyle.secondary, (side_w - 36.0f32) * 0.5f32)#);
-        let dn_btn = scope.on(Command.scroll(3i32), p.action("Scroll Down", ActionStyle.secondary, (side_w - 36.0f32) * 0.5f32)#);
+        let up_btn = scope.on(Command.scroll(-140.0f32), p.action("Scroll Up", ActionStyle.secondary, (SIDEBAR_W - 36.0f32) * 0.5f32)#);
+        let dn_btn = scope.on(Command.scroll(140.0f32), p.action("Scroll Down", ActionStyle.secondary, (SIDEBAR_W - 36.0f32) * 0.5f32)#);
+
+        let copy_btn =
+            scope
+                .on(
+                    Command.copy_selection,
+                    p.action("Copy Selection", if has_sel { ActionStyle.primary } else { ActionStyle.outline }, (SIDEBAR_W - 36.0f32) * 0.58f32)#,
+                );
+        let all_btn = scope.on(Command.select_all, p.action("Select All", ActionStyle.secondary, (SIDEBAR_W - 36.0f32) * 0.42f32)#);
 
         var toc_items = UiChildren.with_capacity(toc_count);
         for hi in 0usize..toc_count {
             toc_items
-                .push(
-                    scope
-                        .on(
-                            Command.jump_block(toc_indices[hi].*),
-                            p.text(toc_titles[hi].as_str(), side_w - 28.0f32, 26.0f32, .size = 13u16, .ink = p.muted)#,
-                        ),
-                );
+                .push(scope.on(Command.jump_slug(hi), p.text(toc_titles[hi].as_str(), SIDEBAR_W - 28.0f32, 26.0f32, .size = 13u16, .ink = p.muted)#));
         }
 
         let sidebar = vbox {
-            width: px(side_w),
-            height: 800px,
+            width: px(SIDEBAR_W),
+            height: px(WINDOW_H),
+            flex_shrink: 0.0f32,
             padding: 14.0f32,
             gap: 10.0f32,
             bg: linear_rgb(p.canvas),
             border_width: 1.0f32,
             border_color: linear_rgb(p.edge),
-            p.text("Silver Markdown", side_w - 28.0f32, 28.0f32, .size = 18u16)#,
+            p.text("Silver Markdown", SIDEBAR_W - 28.0f32, 28.0f32, .size = 18u16)#,
             p.badge("GPU SDF", Tone.accent, 84.0f32)#,
-            p.divider(side_w - 28.0f32),
+            p.divider(SIDEBAR_W - 28.0f32),
             nav_showcase,
             nav_arch,
             nav_stress,
-            p.divider(side_w - 28.0f32),
+            p.divider(SIDEBAR_W - 28.0f32),
             mode_btn,
-            hbox { width: px(side_w - 28.0f32), height: 34px, gap: 10.0f32, swatches },
-            hbox { width: px(side_w - 28.0f32), height: 36px, gap: 8.0f32, up_btn, dn_btn },
-            p.divider(side_w - 28.0f32),
-            p.caption("OUTLINE", side_w - 28.0f32)#,
-            vbox { width: px(side_w - 28.0f32), gap: 2.0f32, toc_items },
+            hbox { width: px(SIDEBAR_W - 28.0f32), height: 34px, gap: 10.0f32, swatches },
+            hbox { width: px(SIDEBAR_W - 28.0f32), height: 36px, gap: 8.0f32, up_btn, dn_btn },
+            hbox { width: px(SIDEBAR_W - 28.0f32), height: 36px, gap: 8.0f32, copy_btn, all_btn },
+            p.divider(SIDEBAR_W - 28.0f32),
+            p.caption("OUTLINE", SIDEBAR_W - 28.0f32)#,
+            vbox { width: px(SIDEBAR_W - 28.0f32), gap: 2.0f32, toc_items },
         }
 
-        let main_pane = vbox {
-            width: px(main_w),
-            height: 800px,
-            bg: linear_rgb(p.surface),
-            vbox { width: px(main_w), height: 764px, clip: true, doc_view },
-            status_bar,
+        let status_bar = hbox {
+            width: px(MAIN_W),
+            height: px(STATUS_H),
+            flex_shrink: 0.0f32,
+            padding: LogicalInsets.symmetric(16.0f32, 6.0f32),
+            bg: linear_rgb(p.canvas),
+            border_width: 1.0f32,
+            border_color: linear_rgb(p.edge),
+            align_items: AlignItems.center,
+            p.text(status_text.as_str(), MAIN_W - 270.0f32, 24.0f32, .size = 12u16, .ink = p.muted)#,
+            p.text(pos_label.as_str(), 238.0f32, 24.0f32, .size = 12u16, .ink = p.accent, .align = 1.0f32)#,
         }
 
-        hbox { width: 1200px, height: 800px, bg: linear_rgb(p.surface), sidebar, main_pane }
+        let main_pane = vbox { width: px(MAIN_W), height: px(WINDOW_H), flex_shrink: 0.0f32, bg: linear_rgb(p.surface), doc_view, status_bar }
+
+        hbox { width: px(WINDOW_W), height: px(WINDOW_H), bg: linear_rgb(p.surface), sidebar, main_pane }
     }
 }
 
@@ -288,6 +351,80 @@ impl MountableView<Change, Command> for Viewer {
 
     fn receive(*self, event: WidgetEvent, win: *DesktopWindow, scope: *Scope) -> bool {
         event match {
+            .pointer_down(pt) => {
+                -- Start text selection when pressing inside the Markdown canvas area.
+                if pt.x >= SIDEBAR_W and pt.y < VIEWPORT_H {
+                    let local = Self.canvas_local(pt);
+                    let now = win.now_ns();
+                    let close_in_time = now.saturating_sub(self.last_click_ns.*) < 400000000u64;
+                    let close_in_pos = abs_f32(local.x - self.last_click_pos.*.x) < 6.0f32 and abs_f32(local.y - self.last_click_pos.*.y) < 6.0f32;
+                    let streak: u8 = if close_in_time and close_in_pos { (self.click_streak.* % 3u8) + 1u8 } else { 1u8 }
+                    self.click_streak.* = streak;
+                    self.last_click_ns.* = now;
+                    self.last_click_pos.* = local;
+                    self.drag_start.* = local;
+                    self.drag_moved.* = false;
+
+                    if streak == 2u8 {
+                        -- Double-click: select whole word!
+                        self.dragging.* = false;
+                        if self.md.select_word_at_point(local) {
+                            let s = self.md.selected_text();
+                            self.status.* = std.fmt.format("Selected word ({} bytes) — Ctrl+C to copy", s.len());
+                            scope.refresh();
+                        }
+                    } else if streak >= 3u8 {
+                        -- Triple-click: select entire block!
+                        self.dragging.* = false;
+                        if self.md.select_block_at_point(local) {
+                            let s = self.md.selected_text();
+                            self.status.* = std.fmt.format("Selected block ({} bytes) — Ctrl+C to copy", s.len());
+                            scope.refresh();
+                        }
+                    } else {
+                        self.dragging.* = true;
+                        let _ = self.md.begin_selection(local);
+                        scope.refresh();
+                    }
+                }
+            },
+            .pointer_move(pt) => {
+                if self.dragging.* {
+                    let local = Self.canvas_local(pt);
+                    let dx = abs_f32(local.x - self.drag_start.*.x);
+                    let dy = abs_f32(local.y - self.drag_start.*.y);
+                    if dx >= 3.0f32 or dy >= 3.0f32 {
+                        self.drag_moved.* = true;
+
+                        -- Auto-scroll smoothly when dragging near top/bottom edge.
+                        if local.y < 24.0f32 {
+                            self.scroll_px(-18.0f32);
+                        } else if local.y > VIEWPORT_H - 24.0f32 {
+                            self.scroll_px(18.0f32);
+                        }
+                        if self.md.extend_selection(local) {
+                            let s = self.md.selected_text();
+                            self.status.* = std.fmt.format("Selected {} bytes — press Ctrl+C to copy", s.len());
+                            scope.refresh();
+                        }
+                    }
+                }
+            },
+            .pointer_up(pt) => {
+                if self.dragging.* {
+                    self.dragging.* = false;
+                    let local = Self.canvas_local(pt);
+                    if not self.drag_moved.* {
+                        -- Plain click (not a drag): route to interactive Markdown targets!
+                        self.md.clear_selection();
+                        let _ = self.handle_canvas_click(local, win);
+                        scope.refresh();
+                    } else {
+                        let _ = self.md.extend_selection(local);
+                        scope.refresh();
+                    }
+                }
+            },
             .action(tag) => {
                 if scope.message(tag) is cmd? do {
                     cmd match {
@@ -304,43 +441,96 @@ impl MountableView<Change, Command> for Viewer {
                             scope.set_colors(self.scheme());
                         },
                         .scroll(delta) => {
-                            self.scroll(delta);
+                            self.scroll_px(delta);
                             scope.refresh();
                         },
-                        .jump_block(idx) => {
-                            self.first_block.* = idx;
+                        .jump_slug(idx) => {
+                            if idx < self.md.doc.heading_count() {
+                                let slug = String.from_str(self.md.doc.slice_str(self.md.doc.heading_at(idx).slug));
+                                if self.md.scroll_to_slug(slug.as_str()) {
+                                    self.status.* = std.fmt.format("Jumped to #{}", slug.as_str());
+                                    scope.refresh();
+                                }
+                            }
+                        },
+                        .copy_selection => {
+                            if not self.copy_current_selection(win) {
+                                self.status.* = String.from_str("Nothing selected — drag across text or press Ctrl+A");
+                            }
+                            scope.refresh();
+                        },
+                        .select_all => {
+                            if self.md.select_all_text() {
+                                let s = self.md.selected_text();
+                                self.status.* = std.fmt.format("Selected all ({} bytes) — press Ctrl+C to copy", s.len());
+                                scope.refresh();
+                            }
+                        },
+                        .clear_selection => {
+                            self.md.clear_selection();
                             scope.refresh();
                         },
                     }
-                } else if self.handle_markdown_tag(tag, win) {
-                    scope.refresh();
                 }
             },
             .wheel(n) => {
-                self.scroll(0i32 - n);
+                -- Smooth pixel scrolling: 56px per wheel notch, zero distortion!
+                self.scroll_px((0i32 - n).as(f32) * 56.0f32);
                 scope.refresh();
             },
-            .desktop_key(key, _) => {
+            .desktop_key(key, mods) => {
+                if mods.ctrl {
+                    key match {
+                        .char(code) => {
+                            let ch = code.as(char);
+                            if ch == 'c' or ch == 'C' {
+                                if self.copy_current_selection(win) {
+                                    scope.refresh();
+                                }
+                            } else if ch == 'a' or ch == 'A' {
+                                if self.md.select_all_text() {
+                                    let s = self.md.selected_text();
+                                    self.status.* = std.fmt.format("Selected all ({} bytes) — press Ctrl+C to copy", s.len());
+                                    scope.refresh();
+                                }
+                            }
+                        },
+                        _ => {},
+                    }
+                    return true;
+                }
                 key match {
-                    .escape => return false,
+                    .escape => {
+                        if self.md.has_selection() {
+                            self.md.clear_selection();
+                            self.status.* = String.from_str("Selection cleared");
+                            scope.refresh();
+                            return true;
+                        }
+                        return false;
+                    },
                     .down => {
-                        self.scroll(1i32);
+                        self.scroll_px(48.0f32);
                         scope.refresh();
                     },
                     .up => {
-                        self.scroll(-1i32);
+                        self.scroll_px(-48.0f32);
                         scope.refresh();
                     },
                     .page_down => {
-                        self.scroll(8i32);
+                        self.scroll_px(VIEWPORT_H * 0.85f32);
                         scope.refresh();
                     },
                     .page_up => {
-                        self.scroll(-8i32);
+                        self.scroll_px(0.0f32 - VIEWPORT_H * 0.85f32);
                         scope.refresh();
                     },
                     .home => {
-                        self.first_block.* = 0usize;
+                        self.md.scroll_to_y(0.0f32);
+                        scope.refresh();
+                    },
+                    .end => {
+                        self.md.scroll_to_y(self.md.max_scroll_y());
                         scope.refresh();
                     },
                     _ => {},
