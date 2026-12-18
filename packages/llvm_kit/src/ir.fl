@@ -416,7 +416,13 @@ impl Function {
     pub fn constant_of(self, ty: LlvmType, bits: u64) -> &self !LlvmErr Value {
         return error LlvmErr.ContextMismatch while ty.context.raw.* != self.module.context.*.raw.*;
         require_integer(self.module.context.*.api.*, ty.raw)!;
-        let raw = unsafe { self.module.context.*.api.*.LLVMConstInt.get()(ty.raw, bits, 0i32) }
+
+        -- LLVM folds comparisons on the APInt storage. Discard unused
+        -- sign bits before uniquing a narrow integer constant.
+        let api = self.module.context.*.api.*;
+        let width = unsafe { api.LLVMGetIntTypeWidth.get()(ty.raw) }
+        let low = if width < 64u32 { bits % 1u64.wrapping_shl(width) } else { bits }
+        let raw = unsafe { api.LLVMConstInt.get()(ty.raw, low, 0i32) }
         Value { module: self.module, function: self.raw, raw: raw }
     }
 

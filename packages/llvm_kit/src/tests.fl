@@ -849,3 +849,20 @@ test callsite_attributes_late_alloca_and_late_phi {
     expect(ir.contains("call void @copy(ptr sret(i32)") and ir.contains("byval(i32) align 4"));
     expect(ir.contains("minsize") and ir.contains("optsize") and ir.contains("icmp eq <2 x i32>"));
 }
+
+test narrow_constants_compare_by_their_stored_bits {
+    let lib = Llvm.system_library().unwrap();
+    let api = unsafe { Llvm.load(lib.ref) }.unwrap();
+    let ctx = Context.new(api.ref);
+    let m = ctx.module("narrow").unwrap();
+    let f = m.function("equal", ctx.integer(1u32).unwrap(), 0u32).unwrap();
+    let b = f.entry().builder();
+    let word = ctx.integer(32u32).unwrap();
+    let wide = -2147483648i64;
+    let a = f.constant_of(word, wide'bitvec.as(u64)).unwrap();
+    let c = f.constant_of(word, 2147483648u64).unwrap();
+    b.ret(b.compare(.eq, a, c).unwrap()).unwrap();
+    m.verify().unwrap();
+    let ir = m.ir();
+    expect(ir.as_str().unwrap().contains("ret i1 true"));
+}

@@ -68,7 +68,7 @@ fn run(object: Slice<u8>, .runtime: Slice<u8> = Slice<u8>.empty()) -> i32 {
         std.fs.remove_file(support.as_str()).unwrap();
     }
     std.fs.remove_dir(path.as_str()).unwrap();
-    status.code().unwrap()
+    status.code().unwrap_or(128i32 + status.signal().unwrap_or(0i32))
 }
 
 test compile_link_and_execute_cgu {
@@ -142,4 +142,32 @@ fn companion_symbol(
     var world = luna_pool.PoolLayoutWorld<>.new(pool);
     let program = emit.Program { ctx: ctx, ir: ir, cgu: cgu, pool: pool, cfg: cfg, world: world.ref }
     program.symbol(key)
+}
+
+-- LLVM lowers trap to ud2 on the Linux x86-64 target used by this harness.
+-- An unchecked idiv would instead deliver SIGFPE, or turn into poison at O2.
+fn signed_operation(op: u32, x: i64, y: i64, expected: i32) {
+    var pool = SemanticPool<>.new();
+    var u = emit_data.test_unit(pool.ref);
+    u.return_ty = TypeId.from_term(pool.ref, TermId.TY_I32).unwrap();
+    u.behavior.terminates = true;
+    let span = ItemRelSpan.direct(1u32, 1u32).unwrap();
+    let a = u.append(RawIirOp.LIT_I64, x'bitvec.as(u64), u.return_ty, RuntimeEnvId.EMPTY, span);
+    let b = u.append(RawIirOp.LIT_I64, y'bitvec.as(u64), u.return_ty, RuntimeEnvId.EMPTY, span);
+    let args = [a, b];
+    let flags = [op, 0u32];
+    let data = u.encode(args.as_slice(), flags.as_slice());
+    u.root = u.append(RawIirOp.INT_BINARY, data, u.return_ty, RuntimeEnvId.EMPTY, span);
+    emit_data.execute(pool.ref, u, expected);
+}
+
+test checked_integers_trap_at_both_optimization_levels {
+    for op in 67u32..69u32 {
+        signed_operation(op, 42i64, 0i64, 132i32);
+        signed_operation(op, -2147483648i64, -1i64, 132i32);
+    }
+    signed_operation(64u32, 2147483647i64, 1i64, 132i32);
+    signed_operation(65u32, -2147483648i64, 1i64, 132i32);
+    signed_operation(66u32, 1073741824i64, 2i64, 132i32);
+    signed_operation(67u32, -84i64, -2i64, 42i32);
 }
