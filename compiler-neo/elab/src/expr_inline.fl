@@ -42,8 +42,67 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
         self.value_type(e)
     }
 
+    -- A tag-name lookup still evaluates the operand. Construct the
+    -- ordinary exhaustive dispatch plan so payload effects and ownership
+    -- checks occur exactly as they do for an explicit match expression.
+    fn tag_text(*self, n: HirNode) -> !ElabErr ExprId {
+        let id = self.child(n, 0usize)!;
+        let text = ty(TermId.TY_STR);
+        if self.kind(id) == .symbol {
+            let name = self.node(id).name.ok_or(ElabErr.InvalidExpression)!;
+            return self.emit(n, RawOp.LIT_STR, name.raw_u32().as(u64), text);
+        }
+        let source = self.check(id, null)!;
+        let t = self.value_type(source);
+        return source while t.core == TermId.TY_NORETURN;
+        if t.core == TermId.TY_SYMBOL {
+            if self.phase() == .runtime_phase {
+                return self.emit(n, RawOp.UNARY_CONV, luna_body_ir.pack_sub(0u8, source.raw_u32()), text);
+            }
+            return self.emit(n, RawOp.REFLECT_UNARY, pack2(24u32, source.raw_u32()), text);
+        }
+        let decl = self.nominal(t.core).ok_or(ElabErr.InvalidType)!;
+        let file = self.input.*.for_decl(decl).ok_or(ElabErr.UnknownName)!;
+        let owner = file.owner(decl).ok_or(ElabErr.InvalidDeclaration)!;
+        return error ElabErr.InvalidType while owner.item_tag != .enum_def;
+        var variants = Vec<HirNodeId>.new();
+        infra_headers.leaves(file, owner.node, variants.ref, 0u32)!;
+        return error ElabErr.InvalidType while variants.is_empty();
+        var arms = Vec<luna_body_ir.MatchArm>.new();
+        for i in 0usize..variants.len() {
+            let key = variants.get(i).unwrap();
+            let item = file.hir.node(key).unwrap();
+            let symbol = item.name.ok_or(ElabErr.InvalidDeclaration)!;
+            let arity = item.flags match {
+                5u16 => 0usize,
+                4u16 => file.hir.node(file.hir.child(key, 0usize).ok_or(ElabErr.InvalidDeclaration)!).unwrap().children.len_usize(),
+                _ => item.children.len_usize(),
+            }
+            self.unit.*.budgets.spend(1u64 + arity.as(u64))!;
+            var fields = Vec<luna_body_ir.PatId>.new();
+            for j in 0usize..arity {
+                fields.push(self.unit.*.body.push_pattern(luna_body_ir.RawPatOp.WILD, 0u64, .span = n.span));
+            }
+            let pat = self.unit.*.body.variant_pattern(decl, i.as(u32), fields.as_slice(), .span = n.span)! {
+                _ => return error ElabErr.InvalidPattern,
+            }
+            let name = self.emit(n, RawOp.LIT_STR, symbol.raw_u32().as(u64), text);
+            arms.push(luna_body_ir.MatchArm { pattern: pat, body: name });
+        }
+        let domains = [luna_body_ir.VariantDomain { decl: decl, tag_count: variants.len().as(u32), stable: true, witness: null }];
+        self.finish_match(n, source, arms.as_slice(), domains.as_slice(), text, false)
+    }
+
     fn take_view(*self, n: HirNode) -> !ElabErr ExprId {
         let view = n.view.ok_or(ElabErr.InvalidExpression)!;
+        if view.kind == .take_tag_name {
+            return self.tag_text(n);
+        }
+        if view.kind == .take_cell or view.kind == .take_ref_cell {
+            let owner = self.input.*.owner(self.source_owner()).ok_or(ElabErr.InvalidDeclaration)!;
+            return error ElabErr.InvalidExpression while not owner.modifiers.is_spec;
+            return infra_contracts.explicit_cell(self, self.site.*);
+        }
         if view.kind == .take_bitvec {
             return self.take_bits(n);
         }
@@ -137,4 +196,43 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
         }
         self.emit(n, RawOp.UNIT, 0u64, ty(TermId.TY_VOID))
     }
+}
+
+test cell_views_are_spec_only_and_validate_their_place {
+    var code = 0u16;
+    let place = expr_tests.program("spec fn spot(n:u32) -> MemoryView { n'cell }", code.ref).unwrap();
+    std.panic.assert(expr_tests.contains(place.ref, RawOp.MEM_SPEC_UNARY));
+    let address = expr_tests.program("spec fn spot(p:*u32) -> MemoryView { p'refcell }", code.ref).unwrap();
+    std.panic.assert(expr_tests.contains(address.ref, RawOp.MEM_REF_CELL_VIEW));
+    std.panic.assert(expr_tests.program("spec fn bad(n:u32) -> MemoryView { n'refcell }", code.ref) matches error ElabErr.InvalidType);
+    std.panic.assert(expr_tests.program("fn bad(n:u32) -> MemoryView { n'cell }", code.ref) matches error ElabErr.InvalidExpression);
+}
+
+test enum_tag_names_preserve_payload_evaluation_and_declaration_identity {
+    var code = 0u16;
+    let body = expr_tests.program("enum Event { empty, number(u32), } fn name(x:Event) -> str { x'tag_name }", code.ref).unwrap();
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.MATCH));
+    let checked =
+        expr_tests
+            .program(
+                "enum Event { empty, number(u32), } fn run() -> u32 { inline if Event.number(4u32)'tag_name == \"number\" {42u32} else {0u32} }",
+                code.ref,
+            )
+            .unwrap();
+    std.panic.assert_eq(literals.literal_index(checked.ref, ExprId.new(0u32).unwrap()).unwrap(), 42u64);
+    std.panic.assert(expr_tests.program("fn bad(n:u32) -> str { n'tag_name }", code.ref) matches error ElabErr.InvalidType);
+}
+
+test symbol_tag_name_is_text_for_a_comptime_parameter {
+    var code = 0u16;
+    let runtime = expr_tests.program("fn public_label(s:Symbol) -> str {s'tag_name}", code.ref).unwrap();
+    std.panic.assert(expr_tests.contains(runtime.ref, RawOp.UNARY_CONV));
+    let converted =
+        expr_tests
+            .program(
+                "comptime fn as_text(s:Symbol) -> str { s'tag_name } fn run() -> u32 { inline if as_text(.ready) == \"ready\" {42u32} else {0u32} }",
+                code.ref,
+            )
+            .unwrap();
+    std.panic.assert_eq(literals.literal_index(converted.ref, ExprId.new(0u32).unwrap()).unwrap(), 42u64);
 }

@@ -92,6 +92,14 @@ impl:reflection Vm {
         } else {
             input
         }
+
+        -- Symbol literals in the current invocation are arena objects.
+        -- Their names already identify interned immutable string bytes.
+        if i.op == 118u8 and selector == 24u32 and mut_input.is_arena_handle() {
+            let symbol = self.arena.row(mut_input)!;
+            return error ComptimeErr.InvalidValue while symbol.kind != ArenaObjKind.SYMBOL or i.ty != TermId.TY_STR;
+            return self.arena.allocate(ArenaObjKind.STR, i.ty, symbol.aux, 0usize, 0usize);
+        }
         var key = u32.MAX;
         var variant = u32.MAX;
         if i.op == 137u8 {
