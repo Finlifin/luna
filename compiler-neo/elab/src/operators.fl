@@ -194,6 +194,13 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         -- Arbitrary conversions would preempt heterogeneous overloads.
         let b = if t == rhs { right } else { self.equal_operand(n, right, rhs, t)!.unwrap_or(right) }
         let symbol = fc.strings.get(n.token.unwrap_or(SymId.empty)).unwrap_or("");
+        if symbol == "and" and t == ty(TermId.ty_memory_effect) and self.value_type(b) == t {
+            let owner = self.input.*.owner(self.source_owner()).ok_or(ElabErr.InvalidDeclaration)!;
+            if owner.modifiers.is_spec or self.checking_contract.* {
+                return self.emit(n, RawOp.mem_effect_join, pack2(a.raw_u32(), b.raw_u32()), t);
+            }
+        }
+
         if self.bit_vector(t) and (symbol matches "++" or "and" or "or" or "==" or "!=") {
             return self.bit_binary(n, a, b, symbol);
         }

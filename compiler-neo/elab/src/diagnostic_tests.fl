@@ -490,3 +490,8 @@ test conflicting_ownership_evidence_identifies_the_rejected_subject {
     std.panic.assert(errors[0usize].message.as_str().contains("`Token`"));
     std.panic.assert(errors[0usize].message.as_str().contains("Copy"));
 }
+
+test effect_conjunction_rejects_disjunction_and_mixed_operands {
+    expect("spec fn join(a:MemoryEffect,b:MemoryEffect) -> MemoryEffect { a or b }", diag_codes.E2269);
+    expect("spec fn join(a:MemoryEffect,b:bool) -> MemoryEffect { a and b }", diag_codes.E2269);
+}
