@@ -78,7 +78,11 @@ impl:coercions Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         -- Equality of the complete carriers takes precedence over
         -- wrapping a payload. The proof never erases a runtime origin.
         if target.env == actual.env and self.unit.*.ptc.prove(.ty_eq(actual.core, target.core), .pool = fc.pool) matches .proved(_) {
-            return e;
+            -- Preserve the proven type on the result even after the
+            -- supporting branch assumption has left scope.
+            return self.unit.*.body.block(Slice<ExprId>.empty(), e, target, .span = n.span)! {
+                _ => return error ElabErr.InvalidExpression,
+            }
         }
         if fc.pool.tag_of(actual.core) == RawTermTag.POINTER and self.phase() == .runtime_phase {
             if self.read_target(n, e, actual, target)! is value? do {

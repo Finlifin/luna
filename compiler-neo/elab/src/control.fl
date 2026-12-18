@@ -192,7 +192,7 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         let condition = self.check(condition_id, ty(TermId.TY_BOOL))!;
         let two = n.children.len_usize() == 3usize;
         let expected = if two { want } else { null }
-        let yes = self.check(success, expected)!;
+        let yes = infra_contracts.check_branch(self, condition, true, success, expected)!;
         var no: ?ExprId = null;
         if two {
             var other = want;
@@ -200,7 +200,7 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             if other.is_none() and a.core != TermId.TY_NORETURN {
                 other = a;
             }
-            no = self.check(self.child(n, 2usize)!, other)!;
+            no = infra_contracts.check_branch(self, condition, false, self.child(n, 2usize)!, other)!;
         }
         self.branch(n, condition, yes, no)
     }
@@ -217,7 +217,7 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                 continue;
             }
             let condition = self.check(self.child(arm, 0usize)!, ty(TermId.TY_BOOL))!;
-            let yes = self.check(self.child(arm, 1usize)!, want)!;
+            let yes = infra_contracts.check_branch(self, condition, true, self.child(arm, 1usize)!, want)!;
             result = self.branch(arm, condition, yes, result)!;
         }
         result.ok_or(ElabErr.InvalidControlFlow)

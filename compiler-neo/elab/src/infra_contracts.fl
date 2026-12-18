@@ -499,3 +499,73 @@ test bare_trait_item_evidence_discharges_an_applied_projection {
     var pt = luna_fcu.PerThread<fc.ref>.new(0u8);
     infra_tests.register(input, pt.ref);
 }
+
+-- Only identity tests on type values can add branch facts. A comparison
+-- through an overloaded Eq, or a mutable local shadowing a type parameter,
+-- is an ordinary program condition.
+fn compared_type(state: *Expressions<fc, OwnerPhase>, id: ExprId) -> ?TermId where quote fc: *Fcu, OwnerPhase: Type {
+    let body = state.unit.*.body.body;
+    let view = luna_body_ir.BodyExprView<.body = body> { id: id }
+    if view is .constant(.type_value(t)) do {
+        return null while t.has_runtime_env();
+        return t.core;
+    }
+    let .local_read(slot) = view else { return null; }
+    let local = body.locals_slice()[slot.index()].*;
+    return null while not local.is_param or local.is_mutable or not local.is_comptime or local.ty != ty(TermId.TY_TYPE);
+    var binder = Binder.open(fc, state.input.*, state.source_owner())! {
+        _ => return null,
+    }
+    binder.ref.formal(local.name)! {
+        _ => return null,
+    }
+}
+
+fn check_branch(
+    state: *Expressions<fc, OwnerPhase>,
+    condition: ExprId,
+    truth: bool,
+    item: HirNodeId,
+    want: ?TypeRef,
+) -> !ElabErr ExprId where quote fc: *Fcu, OwnerPhase: Type {
+    let body = state.unit.*.body.body;
+    let view = luna_body_ir.BodyExprView<.body = body> { id: condition }
+    if view is .arithmetic(.unary { op, value }) do {
+        if op == RawOp.NOT {
+            return check_branch(state, value, not truth, item, want);
+        }
+    }
+    let .type_op(.binary { op, left, right }) = view else { return state.check(item, want); }
+    return state.check(item, want) while op != RawOp.TYPE_EQUAL;
+    let a? = compared_type(state, left) else { return state.check(item, want); }
+    let b? = compared_type(state, right) else { return state.check(item, want); }
+    let mark = state.unit.*.ptc.checkpoint();
+    if truth {
+        state.unit.*.ptc.assume(.ty_eq(a, b));
+    } else {
+        state.unit.*.ptc.assume(.ty_neq(a, b));
+    }
+    let result = state.check(item, want);
+    state.unit.*.ptc.rollback(mark);
+    result
+}
+
+test branches_refine_only_the_guarded_type_equality {
+    var code = 0u16;
+    let yes = "comptime fn pick(comptime T:Type, x:T) -> T { if T == u32 { return 7u32; } x }";
+    let no = "comptime fn pick(comptime T:Type, x:T) -> T { if T != u32 { x } else { 7u32 } }";
+    let arms = "comptime fn pick(comptime T:Type, x:T) -> T { when { T == bool => return false, T == u32 => return 7u32, else => return x, } }";
+    let leak = "comptime fn pick(comptime T:Type, x:T) -> T { if T == u32 { return 7u32; } 8u32 }";
+    let wrong = "comptime fn pick(comptime T:Type, x:T) -> T { if T != u32 { return 7u32; } x }";
+    let _ = expr_tests.program(yes, code.ref)! {
+        _ => std.panic.panic("yes failed {}", code),
+    }
+    let _ = expr_tests.program(no, code.ref)! {
+        _ => std.panic.panic("no failed {}", code),
+    }
+    let _ = expr_tests.program(arms, code.ref)! {
+        _ => std.panic.panic("arms failed {}", code),
+    }
+    std.panic.assert(expr_tests.program(leak, code.ref) matches error ElabErr.TypeMismatch);
+    std.panic.assert(expr_tests.program(wrong, code.ref) matches error ElabErr.TypeMismatch);
+}
