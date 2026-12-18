@@ -630,3 +630,85 @@ test nested_closure_goals_use_their_own_answers_and_cancel_failed_producers {
     std.panic.assert(contains(evidence.ref, RawOp.FUNCTION_INSTANCE));
     std.panic.assert_eq(count, 1u64);
 }
+
+fn guarded(body: *BodyIr<>, kind: RawOp) -> luna_body_ir.ExprId {
+    for i in 0usize..body.expr_count() {
+        let id = luna_body_ir.ExprId.new(i.as(u32)).unwrap();
+        let view = luna_body_ir.BodyExprView<.body = body> { id: id }
+        let .control_flow(.branch { condition, yes, no: null }) = view else { continue; }
+        continue while body.ops_slice()[yes.index()].* != kind;
+        std.panic.assert_eq(body.ty_of(condition).unwrap().core, TermId.TY_BOOL);
+        std.panic.assert_eq(body.ty_of(yes).unwrap().core, TermId.TY_NORETURN);
+        std.panic.assert_eq(body.ty_of(id).unwrap().core, TermId.TY_VOID);
+        std.panic.assert(condition.index() < yes.index());
+        return yes;
+    }
+    std.panic.panic("missing guarded transfer")
+}
+
+test return_guard_owns_the_error_payload_and_keeps_the_fallthrough {
+    var code = 0u16;
+    let body =
+        program("enum ReadErr { Missing, } fn read(code:u32)->!ReadErr u32 { return error ReadErr.Missing while code == 0u32; code }", code.ref)
+            .unwrap();
+    let ret = luna_body_ir.BodyExprView<.body = body.ref> { id: guarded(body.ref, RawOp.RETURN) }
+    let .control_flow(.ret(value)) = ret else { std.panic.panic("missing return"); }
+    let v? = value else { std.panic.panic("missing payload"); }
+    std.panic.assert_eq(body.ref.ops_slice()[v.index()].*, RawOp.ERROR_CONVERT);
+    let bare = program("fn stop(b:bool){ return while b; }", code.ref).unwrap();
+    let empty = luna_body_ir.BodyExprView<.body = bare.ref> { id: guarded(bare.ref, RawOp.RETURN) }
+    std.panic.assert(empty matches .control_flow(.ret(null)));
+    std.panic.assert(program("fn reject()->u32 { return 7u32 while 1u32; 2u32 }", code.ref) matches error ElabErr.TypeMismatch);
+    std.panic.assert(program("fn reject(b:bool)->bool { return while b; false }", code.ref) matches error ElabErr.TypeMismatch);
+    std.panic.assert(program("fn missing(b:bool)->u32 { return 7u32 while b; }", code.ref) matches error ElabErr.TypeMismatch);
+}
+
+test guarded_resumptions_use_the_operations_result_type {
+    var code = 0u16;
+    let body =
+        program(
+            "effect ask(x:u32, catch k:Continuation) -> u32; fn answer()->u32 { ask(1)# { ask(x,k) => do { resume x while x > 0; resume 7; }, } }",
+            code.ref,
+        )
+            .unwrap();
+    let resuming = luna_body_ir.BodyExprView<.body = body.ref> { id: guarded(body.ref, RawOp.EFFECT_RESUME) }
+    let .effect_op(.resume_with(v)) = resuming else { std.panic.panic("missing resume"); }
+    std.panic.assert_eq(body.ref.ty_of(v).unwrap().core, TermId.TY_U32);
+    let bare =
+        program(
+            "effect tick(x:bool, catch k:Continuation) -> void; fn answer() { tick(true)# { tick(x,k) => do { resume while x; resume; }, } }",
+            code.ref,
+        )
+            .unwrap();
+    let empty = luna_body_ir.BodyExprView<.body = bare.ref> { id: guarded(bare.ref, RawOp.EFFECT_RESUME) }
+    let .effect_op(.resume_with(u)) = empty else { std.panic.panic("missing void resume"); }
+    std.panic.assert_eq(bare.ref.ops_slice()[u.index()].*, RawOp.UNIT);
+}
+
+test guarded_loop_transfers_resolve_targets_and_respect_binder_boundaries {
+    var code = 0u16;
+    let body = program("fn run(b:bool){ while:outer true { while true { continue outer while b; break outer while not b; } } }", code.ref).unwrap();
+    let stop = luna_body_ir.BodyExprView<.body = body.ref> { id: guarded(body.ref, RawOp.BREAK) }
+    let next = luna_body_ir.BodyExprView<.body = body.ref> { id: guarded(body.ref, RawOp.CONTINUE) }
+    let .control_flow(.leave { label, value: null }) = stop else { std.panic.panic("expected break"); }
+    let .control_flow(.repeat(target)) = next else { std.panic.panic("expected continue"); }
+    std.panic.assert_eq(target, label);
+    var cycles = 0usize;
+    for i in 0usize..body.expr_count() {
+        let view = luna_body_ir.BodyExprView<.body = body.ref> { id: luna_body_ir.ExprId.new(i.as(u32)).unwrap() }
+        let .control_flow(.cycle { label: here, ... }) = view else { continue; }
+        std.panic.assert_eq(here == label, cycles == 1usize);
+        cycles += 1usize;
+    }
+    std.panic.assert_eq(cycles, 2usize);
+    let bare = program("fn run(b:bool) { while true { continue while b; break while not b; } }", code.ref).unwrap();
+    let _ = guarded(bare.ref, RawOp.CONTINUE);
+    let _ = guarded(bare.ref, RawOp.BREAK);
+    std.panic.assert(program("fn reject() { while true { break missing while true; } }", code.ref) matches error ElabErr.InvalidControlFlow);
+    std
+        .panic
+        .assert(
+            program("fn reject() { while:outer true { let f = || { continue outer while true; }; } }", code.ref)
+                matches error ElabErr.InvalidControlFlow,
+        );
+}

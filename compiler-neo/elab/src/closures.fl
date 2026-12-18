@@ -66,14 +66,14 @@ impl:closures Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
     fn closure(*self, n: HirNode, want: ?TypeRef) -> !ElabErr ExprId {
         let mark = self.unit.*.slots.len();
         let outer_result = self.returns.*;
-        let outer_loop = self.label.*;
+        let outer_loop = self.loop_floor.*;
         let outer_effects = self.ambient.*;
         let outer_exit = self.template_exit.*;
         self.template_exit.* = null;
         let outer_resume = self.resume_type.*;
         self.resume_type.* = null;
         self.ambient.* = null;
-        self.label.* = null;
+        self.loop_floor.* = self.loops.len();
         let base = self.unit.*.body.body.locals_slice().len();
         self.frames.push(Frame { base: base, captures: Vec<LocalIdx>.new() });
         var signature: ?TermId = null;
@@ -127,7 +127,7 @@ impl:closures Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         self.resume_type.* = outer_resume;
         self.template_exit.* = outer_exit;
         self.returns.* = outer_result;
-        self.label.* = outer_loop;
+        self.loop_floor.* = outer_loop;
         self.unit.*.slots.truncate(mark);
         let frame = self.frames.pop().unwrap();
         var packet = Vec<BodyOperand>.new();

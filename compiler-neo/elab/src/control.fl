@@ -7,6 +7,14 @@ use luna_pool.{TermId, TypeRef}
 use std.prelude.*;
 use unit_elab.ElabErr;
 
+struct LoopScope {
+    name: ?SymId,
+    label: LocalIdx,
+    has_exit: bool,
+}
+
+derive Clone, Copy for LoopScope;
+
 impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     fn block(*self, n: HirNode, tag: HirExprTag, want: ?TypeRef) -> !ElabErr ExprId {
         let mark = self.unit.*.slots.len();
@@ -124,21 +132,37 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
     }
 
     fn jump(*self, n: HirNode, tag: HirExprTag) -> !ElabErr ExprId {
+        -- The HIR flag distinguishes a bare transfer with a guard from
+        -- one with an unconditional operand. Only the true branch owns
+        -- the payload. The false branch falls through as void.
+        let guarded = n.flags == 1u16;
+        let count = n.children.len_usize();
+        return error ElabErr.InvalidControlFlow while guarded and count == 0usize;
+        let operands = count - guarded.select(1usize, 0usize);
+        return error ElabErr.InvalidControlFlow while operands > 1usize;
+        let payload = if operands == 1usize { self.child(n, 0usize)! } else { null }
+        return self.transfer(n, tag, payload) while not guarded;
+        let guard = self.check(self.child(n, operands)!, ty(TermId.TY_BOOL))!;
+        let taken = self.transfer(n, tag, payload)!;
+        self.branch(n, guard, taken, null)
+    }
+
+    fn transfer(*self, n: HirNode, tag: HirExprTag, operand: ?HirNodeId) -> !ElabErr ExprId {
         let never = ty(TermId.TY_NORETURN);
         if tag == .resume_expr {
             let expected? = self.resume_type.* else { return error ElabErr.InvalidControlFlow; }
-            let payload = if n.children.len == 0u32 {
+            let payload = if operand.is_none() {
                 return error ElabErr.TypeMismatch while expected.core != TermId.TY_VOID;
                 self.emit(n, RawOp.UNIT, 0u64, expected)
             } else {
-                self.check(self.child(n, 0usize)!, expected)!
+                self.check(operand.unwrap(), expected)!
             }
             return self.emit(n, RawOp.EFFECT_RESUME, payload.raw_u32().as(u64), never);
         }
         if tag == .return_expr {
             var value: ?ExprId = null;
-            if n.children.len > 0u32 {
-                value = self.check(self.child(n, 0usize)!, self.returns.*)!;
+            if operand is payload? do {
+                value = self.check(payload, self.returns.*)!;
             } else {
                 if self.returns.* is required? do {
                     return error ElabErr.TypeMismatch while required.core != TermId.TY_VOID;
@@ -150,41 +174,45 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             }
             return self.emit(n, RawOp.RETURN, encoded(value).as(u64), never);
         }
-        let label? = self.label.* else { return error ElabErr.InvalidControlFlow; }
-        if tag == .continue_expr {
-            return self.emit(n, RawOp.CONTINUE, label.raw_u32().as(u64), never);
+
+        -- Source break / continue accept a label, never a value. A
+        -- value-bearing BREAK is reserved for internal template exits.
+        var name: ?SymId = null;
+        if operand is target? do {
+            let node = self.node(target);
+            return error ElabErr.InvalidControlFlow while not node.children.is_empty();
+            return error ElabErr.InvalidControlFlow while not (self.kind(target)
+                matches .path or .resolved_local or .resolved_param or .resolved_def or .resolved_clause_param);
+            name = node.name.ok_or(ElabErr.InvalidControlFlow)!;
         }
-        var high = 0u32;
-        var out = ty(TermId.TY_VOID);
-        if n.children.len > 0u32 {
-            let e = self.check(self.child(n, 0usize)!, self.break_type.*)!;
-            high = e.raw_u32() + 1u32;
-            out = self.value_type(e);
+        var i = self.loops.len();
+        while i > self.loop_floor.* {
+            i -= 1usize;
+            let scope = self.loops.get_ref(i).unwrap();
+            continue while name.is_some() and scope.name.* != name;
+            let label = scope.label.*.raw_u32();
+            if tag == .continue_expr {
+                return self.emit(n, RawOp.CONTINUE, label.as(u64), never);
+            }
+            scope.has_exit.* = true;
+            return self.emit(n, RawOp.BREAK, pack2(label, 0u32), never);
         }
-        if self.break_type.* is known? do {
-            return error ElabErr.TypeMismatch while out != known;
-        }
-        self.break_type.* = out;
-        self.emit(n, RawOp.BREAK, pack2(label.raw_u32(), high), never)
+        error ElabErr.InvalidControlFlow
     }
 
     fn loop_node(*self, n: HirNode, want: ?TypeRef) -> !ElabErr ExprId {
         let mark = self.unit.*.slots.len();
-        let outer = self.label.*;
-        let outer_ty = self.break_type.*;
         let label = self.declare(SymId.EMPTY, ty(TermId.TY_VOID), false, false)!;
-        self.label.* = label;
+        self.loops.push(LoopScope { name: n.name, label: label, has_exit: false });
         let cond = self.check(self.child(n, 0usize)!, ty(TermId.TY_BOOL))!;
         let forever = literals.is_true(self.unit.*.body.body, cond);
-        self.break_type.* = if forever { want } else { ty(TermId.TY_VOID) }
         var body = self.check(self.child(n, 1usize)!, null)!;
         if not forever {
             let stop = self.emit(n, RawOp.BREAK, label.raw_u32().as(u64), ty(TermId.TY_NORETURN));
             body = self.branch(n, cond, body, stop)!;
         }
-        let result = self.break_type.*.unwrap_or(ty(TermId.TY_NORETURN));
-        self.label.* = outer;
-        self.break_type.* = outer_ty;
+        let scope = self.loops.pop().unwrap();
+        let result = if forever and not scope.has_exit { ty(TermId.TY_NORETURN) } else { ty(TermId.TY_VOID) }
         self.unit.*.slots.truncate(mark);
         self.emit(n, RawOp.LOOP, pack2(label.raw_u32(), body.raw_u32()), result)
     }

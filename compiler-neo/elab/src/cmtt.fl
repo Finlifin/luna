@@ -183,12 +183,12 @@ impl:code Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         let mark = self.unit.*.slots.len();
         let old_scope = self.scope_start.*;
         let old_return = self.returns.*;
-        let old_loop = self.label.*;
+        let old_loop = self.loop_floor.*;
         let old_exit = self.template_exit.*;
         let old_holes = self.holes.*;
         self.scope_start.* = mark;
         self.returns.* = result;
-        self.label.* = null;
+        self.loop_floor.* = self.loops.len();
         self.holes.* = 0u8;
         let exit = self.declare(SymId.EMPTY, ty(TermId.TY_VOID), false, false)!;
         self.template_exit.* = exit;
@@ -208,7 +208,7 @@ impl:code Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         let joined = self.emit(n, RawOp.LOOP, pack2(exit.raw_u32(), jump.raw_u32()), result);
         self.returns.* = old_return;
         self.scope_start.* = old_scope;
-        self.label.* = old_loop;
+        self.loop_floor.* = old_loop;
         self.template_exit.* = old_exit;
         self.holes.* = old_holes;
         self.unit.*.slots.truncate(mark);
