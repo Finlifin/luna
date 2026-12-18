@@ -10579,11 +10579,26 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                             if matches!(self.body.expr_view(ae), ExprView::Local(l) if l == loc)
                                     )
                                 });
+                            // An inline allocation view retains the owner's field
+                            // path for invalidation, not the caller's permissions.
+                            let direct_allocation = arg_is_ptr
+                                && !is_parametric
+                                && !adep.loaded_ptr
+                                && !adep.indirect_deref
+                                && !adep.field_aliased
+                                && !adep.from_connect
+                                && SignatureGuarantee::decode(guarantees).any(|g| {
+                                    matches!(g, SignatureGuarantee::ReachAllocation(slot, path)
+                                        if slot == edge.param_slot
+                                            && !edge.field_index.is_deref_value()
+                                            && edge.field_index.indices() == Some(path))
+                                });
                             if (is_parametric
                                 || edge.field_index != ReachabilityEdge::WHOLE_SLOT
                                 || !arg_is_ptr)
                                 && adep.interior_generation.is_none()
                                 && !by_val_is_carried_view
+                                && !direct_allocation
                             {
                                 propagated.field_aliased = true;
                             }
@@ -13092,10 +13107,15 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 declared.push((0, Projection::Whole));
             }
             let mut declared_any_external = false;
+            let signature = self.provider.resolve_decl_sig(self.pt, self.body.header.decl);
+            let direct_allocation = signature.as_ref().is_some_and(|sig| {
+                SignatureGuarantee::decode(self.pt.fcu.pool.extra_slice(sig.result_guarantees))
+                    .any(|g| matches!(g, SignatureGuarantee::ReachAllocation(..)))
+            });
             for entry in self.body.contracts.reachability_targets(self.body.extra) {
                 existing_reach_spans.push(entry.source);
                 let mut roots = Vec::new();
-                self.collect_spec_view_roots(state, entry.view, &mut roots);
+                self.collect_spec_view_roots_inner(state, entry.view, direct_allocation, &mut roots);
                 for (rk, slot, path) in roots {
                     if rk == FootprintRootKind::Param {
                         if !declared.iter().any(|(s, p)| *s == slot && *p == path) {
@@ -13110,20 +13130,14 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             }
             // Also include signature-level `SignatureGuarantee::Reach` / `ReachDeref` entries
             // (e.g. declared via `meta.FunctionBuilder.add_return_reach`).
-            if let Some(sig) = self
-                .provider
-                .resolve_decl_sig(self.pt, self.body.header.decl)
+            if let Some(sig) = signature
                 && !sig.result_guarantees.is_empty()
             {
                 let words = self.pt.fcu.pool.extra_slice(sig.result_guarantees);
                 for g in SignatureGuarantee::decode(words) {
                     let entry = match g {
                         SignatureGuarantee::Reach(slot, path) => {
-                            let proj = if path.is_empty() {
-                                Projection::Whole
-                            } else {
-                                Projection::Path(path.into())
-                            };
+                            let proj = Projection::fields(path);
                             Some((slot, proj))
                         }
                         SignatureGuarantee::ReachDeref(slot, path) => {

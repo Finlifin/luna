@@ -9824,10 +9824,12 @@ fn collect_sig_outcome_guarantees(
                                         if let OwnedExprKind::Projection(recv, _) =
                                             &file.expr(*head).kind
                                         {
-                                            sig_param_path(exec, pt, file, *recv, params, domains)
-                                                .filter(|(s, _)| *s == slot)
-                                                .map(|(_, p)| p)
-                                                .unwrap_or_default()
+                                            sig_param_path_inner(
+                                                exec, pt, file, *recv, params, domains, true,
+                                            )
+                                            .filter(|(s, _)| *s == slot)
+                                            .map(|(_, p)| p)
+                                            .unwrap_or_default()
                                         } else {
                                             SmallVec::new()
                                         }
@@ -9878,9 +9880,21 @@ fn sig_param_path(
     exec: &FcuElabExecutor,
     pt: &mut PerThread<'_>,
     file: &OwnedFileHir,
+    expr: OwnedExprId,
+    params: &[&str],
+    domains: &[TermId],
+) -> Option<(u32, SmallVec<[u32; 4]>)> {
+    sig_param_path_inner(exec, pt, file, expr, params, domains, false)
+}
+
+fn sig_param_path_inner(
+    exec: &FcuElabExecutor,
+    pt: &mut PerThread<'_>,
+    file: &OwnedFileHir,
     mut expr: OwnedExprId,
     params: &[&str],
     domains: &[TermId],
+    inline_only: bool,
 ) -> Option<(u32, SmallVec<[u32; 4]>)> {
     let mut names = SmallVec::<[&str; 4]>::new();
     while !expr.is_none() {
@@ -9889,6 +9903,7 @@ fn sig_param_path(
                 names.push(name);
                 expr = *base;
             }
+            _ if inline_only => break,
             OwnedExprKind::TakeCell(base)
             | OwnedExprKind::TakeRefCell { target: base, .. }
             | OwnedExprKind::Ref(base)
@@ -9897,11 +9912,30 @@ fn sig_param_path(
             _ => break,
         }
     }
+    if inline_only
+        && (expr.is_none()
+            || !matches!(
+                file.expr(expr).kind,
+                OwnedExprKind::SelfValue
+                    | OwnedExprKind::UnresolvedIdent(_)
+                    | OwnedExprKind::ResolvedFnParam(..)
+                    | OwnedExprKind::ResolvedLocal(..)
+            ))
+    {
+        return None;
+    }
     let slot = sig_expr_root_param(file, expr, params)?;
     let mut ty = *domains.get(slot as usize)?;
     let mut path = SmallVec::new();
+    let mut through_pointer = false;
     for name in names.into_iter().rev() {
         while let TermData::Pointer(inner) | TermData::Lift(inner) = pt.fcu.pool.view(ty) {
+            if inline_only && matches!(pt.fcu.pool.view(ty), TermData::Pointer(_)) {
+                if through_pointer || !path.is_empty() {
+                    return None;
+                }
+                through_pointer = true;
+            }
             ty = inner;
         }
         let TermData::Nominal { decl, args } = pt.fcu.pool.view(ty) else {
@@ -9918,6 +9952,10 @@ fn sig_param_path(
             .find(|(_, field)| pt.fcu.pool.sym_str(fcu::SymId(field[0])) == name)?;
         path.push(index as u32);
         ty = semantic_pool::subst_term(&pt.fcu.pool, pt.tid, TermId(field[1]), 0, &args);
+    }
+    if inline_only && (path.is_empty() || !matches!(pt.fcu.pool.view(ty), TermData::Nominal { .. }))
+    {
+        return None;
     }
     Some((slot, path))
 }
@@ -10398,19 +10436,30 @@ fn collect_sig_return_reachability(
                         if matches!(file.expr(t).kind, OwnedExprKind::Deref(_)) {
                             SignatureGuarantee::ReachDeref(slot, &path).encode(out);
                         } else {
-                            SignatureGuarantee::Reach(slot, &path).encode(out);
-                            if targets.len() == 1
-                                && storage_depth(
-                                    exec,
-                                    pt,
-                                    file,
-                                    t,
-                                    params,
-                                    domains,
-                                    &mut Vec::new(),
-                                ) == Some(StorageDepth::Nested)
+                            let depth = if targets.len() == 1 {
+                                storage_depth(exec, pt, file, t, params, domains, &mut Vec::new())
+                            } else {
+                                None
+                            };
+                            // A spec view of an inline allocation has a stable owner
+                            // path. A pointer field, index or additional input may
+                            // instead lead back to a sibling allocation.
+                            if depth == Some(StorageDepth::Direct)
+                                && let OwnedExprKind::Application(head, args) = &file.expr(t).kind
+                                && args.is_empty()
+                                && let OwnedExprKind::Projection(receiver, _) =
+                                    file.expr(*head).kind
+                                && let Some((_, owner)) = sig_param_path_inner(
+                                    exec, pt, file, receiver, params, domains, true,
+                                )
                             {
-                                SignatureGuarantee::ReachNested(slot).encode(out);
+                                SignatureGuarantee::Reach(slot, &owner).encode(out);
+                                SignatureGuarantee::ReachAllocation(slot, &owner).encode(out);
+                            } else {
+                                SignatureGuarantee::Reach(slot, &path).encode(out);
+                                if depth == Some(StorageDepth::Nested) {
+                                    SignatureGuarantee::ReachNested(slot).encode(out);
+                                }
                             }
                         }
                     }
