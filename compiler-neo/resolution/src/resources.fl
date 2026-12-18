@@ -78,7 +78,7 @@ where
     PA :- Allocator,
     quote pa: lift *PA,
 {
-    fn evidence(*self, subject: TypeRef, key: ResourceKind) -> !ResourceErr bool {
+    fn evidence(*self, subject: TypeRef, key: ResourceKind, .caller: ?*bool = null) -> !ResourceErr bool {
         let id? = self.search.world.*.lookup(.resource(key)) else {
             -- In standalone mode the builtin package is absent. Supply only
             -- its primitive descriptor contracts. No aggregate derives Copy
@@ -110,7 +110,12 @@ where
 
         let result = self.search.choose(query, 0u32);
         result.outcome match {
-            .selected(_) => true,
+            .selected(w) => {
+                if caller is slot? do {
+                    slot.* = w.kind matches .caller_assumption(_);
+                }
+                true
+            },
             -- Classification asks whether a value can be duplicated at
             -- runtime. A comptime-only witness grants no such permission.
             -- Actual invocations still report the missing winning phase.
@@ -231,7 +236,14 @@ where
 
         -- The root is visited last. Keep its own obligation distinct
         -- from aggregate obligations discharged by consuming fields.
-        self.declared_linear.* = self.evidence(subject, .linear)!;
+        -- Once entails the transfer capability Linear. A caller that
+        -- also supplies Once can discharge that obligation by cleanup.
+        -- A blanket Once impl cannot relax an explicit linear resource.
+        var linear_bound = false;
+        var once_bound = false;
+        let transfer = self.evidence(subject, .linear, .caller = linear_bound.ref)!;
+        let once = self.evidence(subject, .once, .caller = once_bound.ref)!;
+        self.declared_linear.* = transfer and not (linear_bound and once_bound);
 
         let linear = self.declared_linear.* or fields.must_consume;
         let custom = self.evidence(subject, .drop)!;
@@ -248,7 +260,6 @@ where
             and (custom or fields.drop_fields or not fields.copy or not clone);
         let send = self.evidence(subject, .send)!;
         let sync = self.evidence(subject, .sync)!;
-        let once = self.evidence(subject, .once)!;
         ResourceTraits {
             is_copy: copy,
             is_clone: clone,

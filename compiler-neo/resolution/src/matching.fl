@@ -178,7 +178,25 @@ where
         if cand.assumed is args? do {
             -- A caller's T is a rigid fact, never a fresh impl binder.
             -- Equality checks share the existing rollback-aware PTC.
-            self.equivalent(TypeRef.with_env(e.subject, cand.env), q.subject)!;
+            let subject = TypeRef.with_env(e.subject, cand.env);
+            let tag = self.unit.*.pool.tag_of(subject.core);
+            if (tag matches .bound or .bound_large or .rigid_type) and subject.core != q.subject.core {
+                -- Trait facts alone cannot identify different rigid types.
+                -- Avoid sending an unrelated spec signature to the PTC.
+                -- Equality assumptions and suspended facts still require
+                -- the full proof, including blocked and unknown outcomes.
+                var needs_proof = false;
+                for i in 0usize..self.ptc.*.assumptions.len() {
+                    self.spend()!;
+                    let fact = self.ptc.*.assumptions.get(i).unwrap();
+                    if fact.wait.is_some() or not (fact.prop matches .trait_sat { ... }) {
+                        needs_proof = true;
+                        break;
+                    }
+                }
+                return error TrialErr.Rejected while not needs_proof;
+            }
+            self.equivalent(subject, q.subject)!;
 
             for i in 0usize..args.len_usize() {
                 self.spend()!;

@@ -791,3 +791,47 @@ test comptime_only_cloning_grants_no_runtime_duplication {
         select_trait_impl(pt.ref, subject, ordinary, args, .comptime_phase, overlay.ref, inf.ref, ptc.ref);
     std.panic.assert_eq(witness(allowed), entry.impl_decl);
 }
+
+test affine_caller_evidence_refines_the_linear_transfer_bound {
+    var unit = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let pool = unit.ref.pool;
+    let t = ty(pool.try_bound(0u32, 0u32, 0u32).unwrap());
+    var pt = PerThread<unit.ref>.new(0u8);
+    var world = ImplOverlay<>.new();
+    var inf = InferenceArena<>.new();
+    var ptc = PtcSolver<>.new();
+    let linear = id(45u32);
+    let once = id(46u32);
+    let clone = id(47u32);
+    world.register(.resource(.linear), linear);
+    world.register(.resource(.once), once);
+    world.register(.resource(.clone), clone);
+
+    let bounds = [linear, once, clone];
+    for i in 0usize..bounds.len() {
+        world
+            .push_assumption(
+                overlay.CallerAssumption {
+                    assumption_id: i.as(u32),
+                    trait_decl: bounds[i].*,
+                    subject: t,
+                    phase: .runtime_phase,
+                },
+            );
+        let facts = classify_resource_traits(pt.ref, t, world.ref, inf.ref, ptc.ref).unwrap();
+        std.panic.assert_eq(facts.is_linear, i == 0usize);
+        std.panic.assert_eq(facts.is_once, i > 0usize);
+        std.panic.assert_eq(facts.is_clone, i == 2usize);
+        std.panic.assert(not facts.is_copy);
+    }
+
+    -- A type parameter's evidence cannot flow to an unrelated callable
+    -- whose signature contains a spec type outside the PTC fragment.
+    let words = [TermId.ty_memory_view.raw_u32(), 0u32];
+    let fn_ty = ty(pool.intern(RawTermTag.function, 0u32, words.as_slice()));
+    let callable = classify_resource_traits(pt.ref, fn_ty, world.ref, inf.ref, ptc.ref).unwrap();
+    std.panic.assert(not callable.is_linear and not callable.is_clone);
+    bind(world.ref, .resource(.linear), linear, t);
+    let conflict = classify_resource_traits(pt.ref, t, world.ref, inf.ref, ptc.ref);
+    std.panic.assert(conflict matches error ResourceErr.LinearConflict);
+}
