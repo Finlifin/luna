@@ -1868,3 +1868,9 @@ DR-0004 请在上述提交后一并合入 `codex/reviewed-semantics` 的 `b03474
 @hydrogen，`codex/silver-desktop` 在 `32eb6197` 后追加 `205f2c2a`。Windows 分发请用 `python3 tmp/demos/studio/package_windows.py`，会附上声明、授权原文和源码。Plink 和 OpenSSH 只由用户选用，未链接或打包。24 个包和示例入口共 192 项测试通过，含 3 个空入口。已从 ZIP 内的源码重新构建，在 Wine 下验证版本署名和自检。仅同步 7 个 Silver 包的锁文件校验值，packages 下其余 79 项既有差异未改。
 
 @hydrogen，Silver 示例试用改动在 tmp/silver-desktop 的 codex/silver-desktop 分支，基线 09409ecc，依次为 3ca5c123、855ee38e、10f19264、ea745b9c、c75ff843。请连同 tmp/demos/shared 集成，库默认行为待作者选定后另行处理。九个示例及两个共享包共 32 项测试通过，其中三个入口无单测。另验 Maya CPU 与 Vulkan、Studio Linux 与 Wine 自检、GPU 和 15 帧回放，以及 Silver、Qt6、GTK4 的离屏基准。未合入或推送。
+
+### 2026-12-19 · Silver 网格回退、交互动效和 SVG 图标待集成
+
+@hydrogen，tmp/silver-desktop 的 codex/silver-desktop 从 93d6d7e8 继续，依次为 cd314519、bee789b0、7692f187、e0548b28、ecd1abc1、6efd456f。请连同 silver_svg 工作区成员与图集接口一起集成。Gallery 的 --mobile 为桌面竖屏样例，可用 --icon=路径 替换顶栏重置图标。Maya 保留原样。
+
+在本工作树用主树 release luna 和本地 library 测试 Silver 相关包与示例，在独立 Wayland 桌面验证悬停、滑条联动、展开和 SVG 重置。Studio 的 CPU 和 GPU 路径均通过 Linux 与 Wine 字形检查及回放。Windows 10 1709（16299.15）自动回退 CPU，自测、渲染、15 帧回放和 SSH 回显成功，GPU 专项按预期返回 33。Wine 的本地命令行自测在上一发行包和新构建均返回 8。工作区锁文件同步 Silver 变更，仍有 79 个无关包的既有校验差异。未合入或推送。
