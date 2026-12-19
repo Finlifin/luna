@@ -426,9 +426,9 @@ impl:code Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         self.splice_packet(n, local, ports)
     }
 
-    -- A probe cannot execute the generator. A direct quote still has
-    -- checked result evidence underneath its gradual container. Follow
-    -- only immutable aliases and block tails, never guess from context.
+    -- Probing and residualizing an open selector both postpone execution.
+    -- Follow immutable aliases and block tails to the checked fragment
+    -- inside a gradual container. Never guess a type from context.
     fn observed_result(*self, code: ExprId) -> ?TypeRef {
         let body = self.unit.*.body.body;
         var current = code;
@@ -458,7 +458,7 @@ impl:code Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             words.push(.local(ports[i].local.*));
         }
         var result = self.runtime_port(self.signature_term(t.core, 0usize)!)!;
-        if self.observing_inline.* and result == ty(TermId.ty_any) {
+        if self.checking_inline.* and result == ty(TermId.ty_any) {
             result = self.observed_result(code).unwrap_or(result);
         }
         self.packet(n, RawOp.splice_expr, .expr(code), words.as_slice(), result)
@@ -899,6 +899,31 @@ test inline_probe_recovers_a_gradual_quote_through_immutable_bindings {
             .program(
                 "fn run() -> u32 { inline if false { const code: <|-Type.vars.Any> = do { "
                 "let a: <|-Type.vars.Any> = '(false); a }; ~<code> } else { 0u32 } }",
+                diag.ref,
+            );
+    std.panic.assert(wrong.is_err());
+    std.panic.assert_eq(diag, diag_codes.E2202.number);
+}
+
+test deferred_inline_selectors_keep_checked_gradual_splice_results {
+    var diag = 0u16;
+    let body =
+        expr_tests
+            .program(
+                "fn run(comptime flag: bool) -> u32 { inline if flag { "
+                "const code: <|- Type.vars.Any> = do { '(42u32) }; ~<code> } else { 0u32 } }",
+                diag.ref,
+            )
+            .unwrap();
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.inline_control));
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.splice_expr));
+    std.panic.assert_eq(body.ty_of(body.root.unwrap()).unwrap().core, TermId.ty_u32);
+
+    let wrong =
+        expr_tests
+            .program(
+                "fn run(comptime flag: bool) -> u32 { inline if flag { "
+                "const code: <|- Type.vars.Any> = do { '(false) }; ~<code> } else { 0u32 } }",
                 diag.ref,
             );
     std.panic.assert(wrong.is_err());
