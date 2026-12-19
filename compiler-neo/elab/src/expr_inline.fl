@@ -142,14 +142,25 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
     ) -> !ElabErr ?TermId {
         let before = self.staging.*;
         let mark = self.unit.*.body.checkpoint();
+        let outer = self.open_selector.*;
+        self.open_selector.* = false;
         self.staging.* = true;
         let checked = self.check(id, domain);
+        let unresolved = self.open_selector.*;
+        self.open_selector.* = outer;
         self.staging.* = before;
         let expression = checked! {
             err => {
                 self.unit.*.body.rollback(mark);
                 return error err;
             },
+        }
+
+        -- A shape proof selects a head but supplies no actuals for
+        -- the method body. Do not run the VM with an empty frame.
+        if unresolved {
+            self.unit.*.body.rollback(mark);
+            return null;
         }
         var bindings = Vec<ExprId>.new();
         if
