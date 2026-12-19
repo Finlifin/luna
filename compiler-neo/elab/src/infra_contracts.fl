@@ -102,6 +102,18 @@ fn is_proposition(
             return target.item_tag
                 matches .struct_def or .enum_def or .newtype_def or .union_def or .typealias_def;
         }
+
+        -- A qualified projection and a conversion both contain a cast.
+        -- Only a resolved associated type supplies a type operand here.
+        if kind == .cast_expr and left != operand {
+            var scope = Binder.open(fc, file, owner)! {
+                _ => return false,
+            }
+            let projected = scope.ref.resolve(operand)! {
+                _ => return false,
+            }
+            return fc.pool.sort(projected) == .ty;
+        }
         if kind != .projection {
             return kind
                 matches .resolved_clause_param
@@ -1106,6 +1118,18 @@ test associated_equalities_are_not_runtime_field_predicates {
             .program("struct Point { x:u32, } fn bounded(p:Point) where requires p.x == 4u32 {}", code.ref)
             .unwrap();
     std.panic.assert_eq(runtime.contracts.requires_exprs.len, 1u32);
+}
+
+test qualified_associated_names_remain_type_operands {
+    var code = 0u16;
+    let head =
+        "trait Source { assoc Item: Type; } struct Box {} "
+        "impl Source for Box { assoc Item: Type = u32; } "
+        "fn take(x:T) -> T where T, requires Box.as(Source).Item == T { x } ";
+    let good = std.fmt.format("{}{}", head, "fn run() -> u32 { take(1u32) }");
+    let _ = expr_tests.program(good.as_str(), code.ref).unwrap();
+    let bad = std.fmt.format("{}{}", head, "fn run() -> u8 { take(1u8) }");
+    std.panic.assert(expr_tests.program(bad.as_str(), code.ref) matches error ElabErr.TypeMismatch);
 }
 
 test bare_trait_item_evidence_discharges_an_applied_projection {
