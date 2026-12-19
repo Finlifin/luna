@@ -1,0 +1,11 @@
+-- E7302: the old element still borrows its original string storage.
+use std.prelude.*;
+
+pub fn main() -> i32 {
+    var s = String.from_str("before");
+    var v = Vec<str>.new();
+    v.push(s.as_str());
+    let old = v.replace(0usize, "after").unwrap();
+    s.push_str("extra");
+    old.len().as(i32)
+}

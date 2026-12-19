@@ -1,0 +1,17 @@
+use std.collections.{HashMap, Vec, VecDeque}
+
+pub fn main() -> i32 {
+    var a = Vec<str>.new();
+    var b = VecDeque<str>.new();
+    var c = HashMap<u32, str>.new();
+    a.push("a");
+    b.push_back("b");
+    let _ = c.insert(0u32, "c");
+    let va = a.replace(0usize, "x").unwrap();
+    let vb = b.replace(0usize, "y").unwrap();
+    let vc = c.insert(0u32, "z").unwrap();
+    a.push("more");
+    b.push_back("more");
+    let _ = c.insert(1u32, "more");
+    if va == "a" and vb == "b" and vc == "c" { 42i32 } else { 1i32 }
+}

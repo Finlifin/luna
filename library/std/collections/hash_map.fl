@@ -590,7 +590,7 @@ where
         self.rehash_to(doubled)
     }
 
-    pub fn try_insert(*self, key: K, value: V) -> !AllocErr ?V
+    pub fn try_insert(*self, key: K, value: V) -> &self.* !AllocErr ?V
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
@@ -666,7 +666,7 @@ where
         null
     }
 
-    pub fn insert(*self, key: K, value: V) -> !DecideAllocErr(alloc) ?V
+    pub fn insert(*self, key: K, value: V) -> &self.* !DecideAllocErr(alloc) ?V
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
