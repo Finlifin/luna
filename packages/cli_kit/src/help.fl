@@ -103,6 +103,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
+    requires separated(cmd_spec, out.buffer()),
 {
     var chain = Vec<usize, .A = A, .allocator = alloc>.new();
     var cur: ?usize = node_idx;
@@ -239,6 +240,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
+    requires separated(cmd_spec, out.buffer()),
 {
     out.write_str("\nCommands:\n")!;
     var cmd_max_w: usize = 4usize;
@@ -270,6 +272,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
+    requires separated(cmd_spec, out.buffer()),
 {
     let node? = cmd_spec.nodes.get_ref(node_idx) else { return error AllocErr.InvalidLayout; }
     let m = measure_node_layout(node);

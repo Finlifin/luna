@@ -1,0 +1,9 @@
+use std.prelude.*;
+
+pub fn main() -> i32 {
+    var list = Vec<i32>.new();
+    list.push(20i32);
+    list.push(22i32);
+    let rendered = std.fmt.format("{format: .debug}", list);
+    if rendered.equals_str("[20, 22]") { 42i32 } else { 1i32 }
+}

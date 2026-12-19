@@ -270,7 +270,15 @@ where
 {
     assoc Err: Type = R.Err;
 
-    unsafe fn read_raw(*self, dst: usize, len: usize) -> !R.Err usize {
+    unsafe fn read_raw(*self, dst: usize, len: usize) -> !R.Err usize
+    where
+        outcomes
+            modify(self)
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
         if len == 0 {
             return 0;
         }
@@ -321,7 +329,15 @@ where
         to_copy
     }
 
-    fn read_byte(*self) -> !R.Err ?u8 {
+    fn read_byte(*self) -> !R.Err ?u8
+    where
+        outcomes
+            modify(self)
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
         let pos = self.pos.*;
         let filled = self.buf.len();
         if pos < filled {
@@ -459,6 +475,9 @@ where
         B: Type,
         requires B :- Allocator,
         quote b: lift *B,
+        outcomes
+            modify(self) and read(bytes, .heap, .external) and write(.external)
+                and kill(self.buf.buffer(), .external) and system(),
     {
         let len = bytes.len();
         if len == 0 {
@@ -467,7 +486,12 @@ where
         unsafe { self.as(Write).write_all_raw(bytes.as_addr(), len) }
     }
 
-    pub fn write_slice(*self, data: Slice<u8>) -> !W.Err void {
+    pub fn write_slice(*self, data: Slice<u8>) -> !W.Err void
+    where
+        outcomes
+            modify(self) and read(data, .heap, .external) and write(.external)
+                and kill(self.buf.buffer(), .external) and system(),
+    {
         let len = data.len();
         if len == 0 {
             return;
@@ -480,6 +504,9 @@ where
         B: Type,
         requires B :- Allocator,
         quote b: lift *B,
+        outcomes
+            modify(self) and read(text, .heap, .external) and write(.external)
+                and kill(self.buf.buffer(), .external) and system(),
     {
         let len = text.len();
         if len == 0 {
@@ -497,7 +524,15 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    fn drop(*self) {
+    fn drop(*self)
+    where
+        outcomes
+            modify(self)
+                and read(.heap, .external)
+                and write(.external)
+                and kill(self.buf.buffer(), .external)
+                and system(),
+    {
         let _ = self.flush_buf();
     }
 }
@@ -512,7 +547,15 @@ where
 {
     assoc Err: Type = W.Err;
 
-    unsafe fn write_raw(*self, src: usize, len: usize) -> !W.Err usize {
+    unsafe fn write_raw(*self, src: usize, len: usize) -> !W.Err usize
+    where
+        outcomes
+            modify(self)
+                and read(.heap, .external)
+                and write(.external)
+                and kill(self.buf.buffer(), .external)
+                and system(),
+    {
         if len == 0 {
             return 0;
         }
@@ -535,7 +578,15 @@ where
         len
     }
 
-    unsafe fn write_all_raw(*self, src: usize, len: usize) -> !W.Err void {
+    unsafe fn write_all_raw(*self, src: usize, len: usize) -> !W.Err void
+    where
+        outcomes
+            modify(self)
+                and read(.heap, .external)
+                and write(.external)
+                and kill(self.buf.buffer(), .external)
+                and system(),
+    {
         if len == 0 {
             return;
         }
@@ -557,7 +608,15 @@ where
         self.buf.set_len(new_len);
     }
 
-    fn flush(*self) -> !W.Err void {
+    fn flush(*self) -> !W.Err void
+    where
+        outcomes
+            modify(self)
+                and read(.heap, .external)
+                and write(.external)
+                and kill(self.buf.buffer(), .external)
+                and system(),
+    {
         self.flush_buf()!;
         self.inner.as(Write).flush()
     }
@@ -573,15 +632,40 @@ where
 {
     assoc Err: Type = W.Err;
 
-    fn write_byte(*self, byte: u8) -> !W.Err void {
+    fn write_byte(*self, byte: u8) -> !W.Err void
+    where
+        outcomes
+            modify(self)
+                and read(.heap, .external)
+                and write(.external)
+                and kill(self.buf.buffer(), .external)
+                and system(),
+    {
         self.buffer_byte(byte)
     }
 
-    unsafe fn write_raw_bytes(*self, src: usize, len: usize) -> !W.Err void {
+    unsafe fn write_raw_bytes(*self, src: usize, len: usize) -> !W.Err void
+    where
+        outcomes
+            modify(self)
+                and read(.heap, .external)
+                and write(.external)
+                and kill(self.buf.buffer(), .external)
+                and system(),
+    {
         self.as(Write).write_all_raw(src, len)
     }
 
-    fn write_str(*self, text: str) -> !W.Err void {
+    fn write_str(*self, text: str) -> !W.Err void
+    where
+        outcomes
+            modify(self)
+                and read(text)
+                and read(.heap, .external)
+                and write(.external)
+                and kill(self.buf.buffer(), .external)
+                and system(),
+    {
         let len_u64 = builtin.compiler.str_byte_length(text);
         if len_u64 == 0 {
             return;

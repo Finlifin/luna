@@ -1013,20 +1013,53 @@ where
 {
     assoc Err: Type = AllocErr;
 
-    fn write_byte(*self, byte: u8) -> !AllocErr void {
+    fn write_byte(*self, byte: u8) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
         self.push_raw(byte)
     }
 
-    unsafe fn write_raw_bytes(*self, src: usize, len: usize) -> !AllocErr void {
+    unsafe fn write_raw_bytes(*self, src: usize, len: usize) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
         self.extend_from_raw(src, len)
     }
 
-    fn write_str(*self, text: str) -> !AllocErr void {
+    fn write_str(*self, text: str) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(text)
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
         self.try_extend_from_str(text)
     }
 
     ^attrs.experimental
-    unsafe fn reserve_spare(*self, min_bytes: usize) -> !AllocErr bool {
+    unsafe fn reserve_spare(*self, min_bytes: usize) -> !AllocErr bool
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
         self.try_reserve(min_bytes)!;
         true
     }
@@ -1051,17 +1084,13 @@ where
 {
     fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
         output.write_byte(0x5Bu8)!; -- '['
-        var first = true;
-        self
-            .try_for_each_ref(
-                |elem| {
-                    if not first {
-                        output.write_str(", ")!;
-                    }
-                    first = false;
-                    T.as(Debug).write_debug(elem, output)
-                },
-            )!;
+        for i in 0usize..self.len() {
+            let elem? = self.get_ref(i) else { break; }
+            if i != 0usize {
+                output.write_str(", ")!;
+            }
+            T.as(Debug).write_debug(elem, output)!;
+        }
         output.write_byte(0x5Du8) -- ']'
     }
 }

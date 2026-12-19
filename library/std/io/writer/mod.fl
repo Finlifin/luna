@@ -202,7 +202,15 @@ where
 {
     assoc Err: Type = AllocErr;
 
-    unsafe fn write_raw(*self, src: usize, len: usize) -> !AllocErr usize {
+    unsafe fn write_raw(*self, src: usize, len: usize) -> !AllocErr usize
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
         if len == 0 {
             return 0;
         }
@@ -215,7 +223,15 @@ where
         len
     }
 
-    unsafe fn write_all_raw(*self, src: usize, len: usize) -> !AllocErr void {
+    unsafe fn write_all_raw(*self, src: usize, len: usize) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
         let _ = self.write_raw(src, len)!;
     }
 }

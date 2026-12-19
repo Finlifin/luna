@@ -684,15 +684,40 @@ where
 {
     assoc Err: Type = AllocErr;
 
-    fn write_byte(*self, byte: u8) -> !AllocErr void {
+    fn write_byte(*self, byte: u8) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(a))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
         self.bytes.try_push(byte)
     }
 
-    unsafe fn write_raw_bytes(*self, src: usize, len: usize) -> !AllocErr void {
+    unsafe fn write_raw_bytes(*self, src: usize, len: usize) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(a))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
         self.bytes.extend_from_raw(src, len)
     }
 
-    fn write_str(*self, text: str) -> !AllocErr void {
+    fn write_str(*self, text: str) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(a))
+                and read(text)
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
         self.try_push_str(text)
     }
 }
