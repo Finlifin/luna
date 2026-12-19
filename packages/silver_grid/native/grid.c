@@ -281,12 +281,14 @@ API int sg_frame(Grid *g, const Cell *cells, int cols, int rows, int width,
   if (verify) {
     // Only tests read back pixels. The first cell is a white glyph on black.
     uint8_t pixels[128 * 64 * 4];
-    int ink = 0, empty = 0;
+    int ink = 0, empty = 0, solid = 0;
     if (h < 2 * width || w < width)
       return 0;
     glReadPixels(0, h - 2 * width, width, 2 * width, GL_RGBA, GL_UNSIGNED_BYTE,
                  pixels);
     for (int i = 0; i < 2 * width * width; i++) {
+      if (pixels[i * 4] >= 240)
+        solid++;
       if (pixels[i * 4] > 96)
         ink++;
       if (pixels[i * 4] < 16)
@@ -294,6 +296,8 @@ API int sg_frame(Grid *g, const Cell *cells, int cols, int rows, int width,
     }
     fprintf(stderr, "GPU glyph: %d ink pixels, %d background, %u cached jobs\n",
             ink, empty, g->dispatched);
+    fprintf(stderr, "Grid: %dx%d, scale %d/120, cell %dx%d, solid %d\n",
+            w, h, g->window.scale, width, 2 * width, solid);
     if (!ink || !empty)
       return 0;
   }

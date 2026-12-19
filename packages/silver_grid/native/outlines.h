@@ -69,6 +69,16 @@ static void fit(Path *p, int width, int height, float advance, bool mark) {
   float ox = (width - span * scale) * 0.5f - ax * scale;
   float oy = fmaxf(ymax * scale + .5f,
                    fminf(height * .78f, height - .5f + ymin * scale));
+#ifdef _WIN32
+  // Preserve GDI's hinted stem positions and baseline in device pixels.
+  // A fractional translation or re-fitting the advance undoes hinting.
+  if (!mark && xmax - xmin <= width && ymax - ymin <= height) {
+    scale = 1.f;
+    ox = roundf((width - advance) * .5f);
+    ox = fminf(width - xmax, fmaxf(-xmin, ox));
+    oy = fminf(height + ymin, fmaxf(ymax, roundf(height * .78f)));
+  }
+#endif
   for (size_t i = p->first; i < p->count; i++) {
     Edge *e = &p->edges[i];
     e->a = (Point){ox + scale * e->a.x, oy - scale * e->a.y};
@@ -102,7 +112,7 @@ static bool outline(Fonts *f, Platform *w, Path *p, uint32_t cp, int width,
   (void)f;
   MAT2 m = {.eM11.value = 1, .eM22.value = 1};
   GLYPHMETRICS gm;
-  UINT format = GGO_NATIVE | GGO_UNHINTED;
+  UINT format = GGO_NATIVE;
   if (cp > 65535)
     cp = 0xfffd;
   DWORD len = GetGlyphOutlineW(w->dc, cp, format, &gm, 0, NULL, &m);

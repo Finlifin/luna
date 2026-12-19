@@ -13,6 +13,7 @@ tmp/demos/studio/run.sh --wine --terminal
 脚本使用本工作树的 library 和 release 版 luna，可用 LUNA 指定编译器。
 需要 OpenGL 4.3、glslangValidator、C 编译器和 OpenGL 开发头文件。
 Linux 使用 Wayland、EGL、FreeType、Fontconfig 及 silver_window 的原生构建依赖。
+Wine 在 Wayland 下优先使用原生 Wayland 驱动，若可用则从 wlr-randr 读取统一缩放。多屏比例不一致时可传入 `SILVER_GRID_DPI=134`（约 140%）。可用 `SILVER_WINE_X11=1` 保留 X11 驱动。
 Windows x64 从 Linux 用 Zig 交叉编译，运行需要 Wine。只构建时在可选的
 `--wine` 后加 `--build-only`。产物在本目录的 target/luna 下，运行时请保留同目录动态库。
 

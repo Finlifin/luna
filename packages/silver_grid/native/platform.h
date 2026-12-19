@@ -71,6 +71,15 @@ static LRESULT CALLBACK dispatch(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
   case WM_CLOSE:
     post(p, 1, 0, 0, 0);
     return 0;
+  case WM_DPICHANGED: {
+    RECT *bounds = (RECT *)l;
+    p->scale = MulDiv(HIWORD(w), 120, 96);
+    SetWindowPos(hwnd, NULL, bounds->left, bounds->top,
+                 bounds->right - bounds->left, bounds->bottom - bounds->top,
+                 SWP_NOACTIVATE | SWP_NOZORDER);
+    post(p, 2, p->width, p->height, 0);
+    return 0;
+  }
   case WM_SIZE:
     if (w != SIZE_MINIMIZED) {
       p->width = LOWORD(l);
@@ -128,7 +137,13 @@ static LRESULT CALLBACK dispatch(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
   return DefWindowProcW(hwnd, msg, w, l);
 }
 static bool platform_open(Platform *p, const char *title, bool decorated) {
-  SetProcessDPIAware();
+  HMODULE user = GetModuleHandleW(L"user32.dll");
+  BOOL(WINAPI *aware)(HANDLE) =
+      (void *)GetProcAddress(user, "SetProcessDpiAwarenessContext");
+  UINT(WINAPI *dpi_for_window)(HWND) =
+      (void *)GetProcAddress(user, "GetDpiForWindow");
+  if (!aware || !aware((HANDLE)(intptr_t)-4)) // PER_MONITOR_AWARE_V2
+    SetProcessDPIAware();
   HINSTANCE instance = GetModuleHandleW(NULL);
   WNDCLASSW cls = {.style = CS_OWNDC,
                    .lpfnWndProc = dispatch,
@@ -149,7 +164,23 @@ static bool platform_open(Platform *p, const char *title, bool decorated) {
   p->dc = GetDC(p->hwnd);
   if (!p->dc)
     return false;
-  p->scale = GetDeviceCaps(p->dc, LOGPIXELSX) * 120 / 96;
+  UINT dpi = dpi_for_window ? dpi_for_window(p->hwnd) : 0;
+  if (!dpi)
+    dpi = GetDeviceCaps(p->dc, LOGPIXELSX);
+  // Wine Wayland can expose a 96-DPI desktop while mapping the client
+  // area 1:1 to physical pixels on a fractional-scale display.
+  WCHAR hint[16];
+  DWORD len = GetEnvironmentVariableW(L"SILVER_GRID_DPI", hint, 16);
+  if (len && len < 16) {
+    WCHAR *end;
+    long requested = wcstol(hint, &end, 10);
+    if (!*end && requested >= 72 && requested <= 384)
+      dpi = (UINT)requested;
+  }
+  p->scale = MulDiv(dpi, 120, 96);
+  if (dpi != 96)
+    SetWindowPos(p->hwnd, NULL, 0, 0, MulDiv(1100, dpi, 96),
+                 MulDiv(760, dpi, 96), SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOZORDER);
   PIXELFORMATDESCRIPTOR pf = {.nSize = sizeof(pf),
                               .nVersion = 1,
                               .dwFlags = PFD_DRAW_TO_WINDOW |

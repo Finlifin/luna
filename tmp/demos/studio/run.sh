@@ -32,6 +32,31 @@ if "$build_only"; then
 fi
 cd "$base"
 if [ "$os" = windows ]; then
+    # Prefer a physical-pixel Wayland surface to XWayland bitmap scaling.
+    # Do not change the user's Wine registry or guess across mixed outputs.
+    if [ -n "${WAYLAND_DISPLAY:-}" ] && [ "${SILVER_WINE_X11:-0}" != 1 ]; then
+        if (
+            unset DISPLAY
+            if [ -z "${SILVER_GRID_DPI:-}" ] && command -v wlr-randr >/dev/null; then
+                SILVER_GRID_DPI=$(LC_ALL=C wlr-randr 2>/dev/null | awk '
+                    $1 == "Enabled:" { active = $2 == "yes" }
+                    active && $1 == "Scale:" {
+                        value = int($2 * 96 + 0.5)
+                        if (dpi && value != dpi) mixed = 1
+                        dpi = value
+                    }
+                    END { if (dpi && !mixed) print dpi }')
+                export SILVER_GRID_DPI
+            fi
+            exec wine "$out/$exe" "$@"
+        ); then
+            exit 0
+        else
+            # A running X11 wineserver may have locked the display driver.
+            rc=$?
+            case "$rc" in 33|41) ;; *) exit "$rc" ;; esac
+        fi
+    fi
     exec wine "$out/$exe" "$@"
 fi
 exec "$out/$exe" "$@"
