@@ -1,7 +1,7 @@
 # Issue 0241: `std.mem.CursorAllocator` Safe `reset()` Causes Type-Confusion `SIGSEGV`, `allocate()` Alignment Wraparound Returns NULL `0x0`, and 32-Bit Size Truncation
 
 - **Severity**: **Sev-0 (Critical Memory-Safety Soundness in `std.mem`)**
-- **Status**: `Open` on `luna-s1-wave18` (`dev@ba924ba9`)
+- **Status**: Resolved on branch `swarm/fix-stdlib` (commit `dbfb9fb3`, merged to `dev@59fa191b`, DR-0012) — gated `CursorAllocator.reset` behind `pub unsafe fn` and fixed alignment wraparound (`align_up_usize` + `checked_add_usize`), `from_raw_parts` end overflow, ZST `RawBlock.dangling`, and 32-bit `byte_size_usize`.
 - **Affected Subsystem**:
   - `library/std/mem/cursor.fl:16-22` (`CursorAllocator.from_raw_parts`, safe `pub fn reset(*self)`)
   - `library/std/mem/cursor.fl:42-53` (`CursorAllocator.allocate` unsigned alignment wraparound & `.as(usize)` truncation)

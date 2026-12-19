@@ -1,7 +1,7 @@
 # Issue 0220: `VecDeque<Zst>[idx]` Unconditionally Traps with `SIGILL` (`assumes cap > 0usize`) and `as_slices()` Forges NULL `Slice<Zst>`
 
 - **Severity**: Sev-1 (100% of valid `d[idx]` indexing operations on any ZST `VecDeque<Zst>` crash at runtime with `SIGILL`; `as_slices()` violates non-null slice pointer invariant)
-- **Status**: Open on `dev@ba924ba9` (`luna-s1-wave18`)
+- **Status**: Resolved on branch `swarm/fix-stdlib` (commit `e4a1cde1`, merged to `dev@59fa191b`) — fixed `VecDeque<Zst>` indexing `assumes` bounds and used `Type.align_of(T)` dangling pointer in `as_slices`.
 - **Affected Subsystem**:
   - `library/std/collections/vec_deque.fl`:
     - line 724 (`impl Index<usize> for VecDeque`: `assumes idx < len and cap > 0usize;`)

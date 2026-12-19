@@ -1,7 +1,7 @@
 # Issue 0104: `IoSlice`/`IoSliceMut` Expose Safe `from_raw_parts` and Untracked `from_slice`/`from_str`, Enabling 100%-Safe Arbitrary Process Memory Read/Write and Dangling Heap UAF via `read_vectored`/`write_vectored`
 
 - **Severity**: Sev-0 (100%-safe arbitrary process memory write and arbitrary process memory read + safe dangling heap UAF)
-- **Status**: Open on `dev@84a05d05` / `luna-s1-w12` (`sound/fixes@5992ce01`)
+- **Status**: Resolved on branch `swarm/fix-stdlib` (commit `68ba0b9f`, merged to `dev@59fa191b`) — backed `IoSlice`/`IoSliceMut` with `Slice<u8>` (preserving `iovec` ABI and view reachability), kept `from_raw_parts` `unsafe fn`, and removed raw `str` fat-pointer reinterpretation in `IoSlice.from_str`.
 - **Affected Subsystem**:
   - `library/std/io/vectored.fl:11-83` (`IoSlice` & `IoSliceMut` definitions and constructors)
   - `library/std/fs/file.fl:152-162` (`File.{write_vectored, write_all_vectored, read_vectored}`)

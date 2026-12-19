@@ -1,7 +1,7 @@
 # Issue 0130: Safe `impl Send` / `impl Sync` Can Be Forged Without `unsafe` for `Rc<Local>`, `*Local`, `MutexGuard<Local>`, and Struct Wrappers Around `!Send` Fields — 100% Safe Cross-Thread Data Race & Stack UAF
 
 - **Severity**: Sev-0 (Total Collapse of Thread Safety: 100% Safe Cross-Thread `Rc` Data Race / Double-Free, Cross-Thread Stack Pointer UAF, and Cross-Thread `MutexGuard` Unlock UB)
-- **Status**: Open (reproduced on `sound/fixes@99431fc7` / `luna-s1-w5` + `library-s1-w5`)
+- **Status**: Resolved on branch `swarm/fix-stdlib` (commit `7f448b35`, merged to `dev@59fa191b`, DR-0014) — marked `std.sync.{Send, Sync}` as `pub unsafe trait` and migrated all stdlib, package, and test implementations to `unsafe impl`.
 - **Affected Subsystem**:
   - `library/std/sync/marker.fl:33-35` (`pub trait Send {}` and `pub trait Sync {}` are safe marker traits, with no `unsafe` requirement)
   - `compiler/fcu_elab/src/sigs.rs` (`impl Send` / `impl Sync` performs zero structural field verification — unlike `impl Copy`, which checks all fields — and allows downstream user packages to implement `Send`/`Sync` for `*Local`, `Rc<Local>`, `MutexGuard<Local>`, and structs containing `Rc<i32>` or `*i32`!)

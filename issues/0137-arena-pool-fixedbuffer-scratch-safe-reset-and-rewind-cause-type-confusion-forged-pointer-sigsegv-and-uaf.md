@@ -1,7 +1,7 @@
 # Issue 0137: `ArenaAllocator`, `PoolAllocator`, `FixedBufferAllocator`, and `ScratchAllocator` Expose Safe `reset`/`reset_retain`/`rewind`, Enabling 100%-Safe Type Confusion, Forged-Pointer `SIGSEGV`, and Heap UAF
 
 - **Severity**: **Sev-0 (Critical Memory-Safety Soundness Bug — 100%-Safe Arbitrary Pointer Forgery & Type Confusion)**
-- **Status**: `Open` on `sound/fixes@f43fa7a2` (`luna-s1-w6`, `--sysroot library-s1-w6`)
+- **Status**: Resolved on branch `swarm/fix-stdlib` (commit `dbfb9fb3`, merged to `dev@59fa191b`, DR-0012) — gated bulk `reset`/`reset_retain`/`rewind` on `ArenaAllocator`, `FixedBufferAllocator`, `PoolAllocator`, and `ScratchAllocator` behind `pub unsafe fn` and marked `Allocator` `pub unsafe trait`.
 - **Affected Subsystem**:
   - `library/std/mem/arena.fl`:
     - `FixedBufferAllocator.rewind` (L107), `FixedBufferAllocator.reset` (L114)

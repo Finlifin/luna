@@ -1,7 +1,7 @@
 # Issue 0071: `Rc<T>.as_ptr`/`with_ref` Safe Single-Threaded Heap UAF and `Arc<T>.get_mut` + `clone()` Safe Data Race
 
 - **Severity**: Critical
-- **Status**: Open (verified on `dev@84a05d05`)
+- **Status**: Resolved on branch `swarm/fix-stdlib` (commit `fc32081f`, merged to `dev@59fa191b`) — gated `Rc.{as_ptr, with_ref}` behind `pub unsafe fn`, added safe `RcRef<T>`/`as_ref`/`with_view`/`clone_inner`/`get_mut` and `kill(self.pointee())` on `Rc.clone`.
 - **Affected Subsystem**:
   - `library/std/mem/rc.fl` (`Rc.as_ptr` `L122–125`, `Rc.with_ref` `L127–130`)
   - `library/std/mem/arc.fl` (`Arc.get_mut` `L240–250`)

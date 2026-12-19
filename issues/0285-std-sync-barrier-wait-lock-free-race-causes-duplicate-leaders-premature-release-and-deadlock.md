@@ -1,7 +1,7 @@
 # Issue 0285: `std.sync.Barrier.wait` Lock-Free Race Causes Duplicate Leaders, Premature Release, and Permanent Deadlock
 
 - **Severity**: Sev-0 (100%-reproducible permanent deadlock at both `-O0` and `-O2`, duplicate `is_leader() == true` per generation, and premature barrier fall-through in `std.sync.Barrier.wait`)
-- **Status**: Open on `luna-s1-astra2` (`dev@f5b1ca64`, `library-s1-astra2`)
+- **Status**: Resolved on branch `swarm/fix-stdlib` (commit `0151ea9f`, merged to `dev@59fa191b`) — replaced lock-free `std.sync.Barrier.wait` with `Mutex<BarrierState>` + `Condvar` generation handoff.
 - **Affected Subsystem**:
   - `library/std/sync/locks.fl:907-941` (`Barrier` and `Barrier.wait`)
 

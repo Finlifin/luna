@@ -1,7 +1,7 @@
 # Issue 0174: Safe bulk `reset` / `reset_retain` / `rewind` methods on `std.mem` allocators enable 100%-safe arbitrary pointer forgery, type confusion, and heap UAF (`SIGSEGV`)
 
 - **Severity**: **Sev-0** (100%-safe arbitrary pointer forgery, live typed-allocation aliasing / type confusion, heap use-after-free, double-free, and deterministic `SIGSEGV` at both `-O0` and `-O2`)
-- **Status**: Open (reproduced on `luna-s1-wave15`, `sound/fixes@3cfbb86c`)
+- **Status**: Resolved on branch `swarm/fix-stdlib` (commit `dbfb9fb3`, merged to `dev@59fa191b`, DR-0012) — gated bulk `reset`/`reset_retain`/`rewind` across `std.mem` bump/pool/scratch/cursor allocators behind `pub unsafe fn`.
 - **Affected Subsystem**:
   - `library/std/mem/arena.fl:107-117` (`FixedBufferAllocator.rewind(*self, saved)`, `FixedBufferAllocator.reset(*self)`)
   - `library/std/mem/arena.fl:455-599` (`ArenaAllocator.rewind(*self, saved)`, `ArenaAllocator.reset_retain(*self)`, `ArenaAllocator.reset(*self)`)

@@ -1,7 +1,7 @@
 # Issue 0199: Safe `Vec.as_ptr`, `Slice.as_ptr`, and `Slice.as_ptr_range` Return Null, Uninitialized/Freed, and One-Past-The-End `*T` Pointers, Enabling Safe `SIGSEGV`, OOB Write, and Double-Free
 
 - **Severity**: Sev-0 (100%-safe NULL pointer dereference `SIGSEGV`, 100%-safe out-of-bounds stack/heap memory write, and 100%-safe double-drop / double-free)
-- **Status**: `Open` (reproduced on `luna-s1-wave18` / `dev@ba924ba9`)
+- **Status**: Resolved on branch `swarm/fix-stdlib` (commit `977ff545`, merged to `dev@59fa191b`) — gated `Vec.as_ptr` and `Slice.{ptr, as_ptr, as_ptr_range}` behind `pub unsafe fn`.
 - **Affected Subsystem**:
   - `library/std/collections/vec.fl:148-150` (`pub fn as_ptr(*self) -> &self *T`)
   - `library/builtin/mem/slice.fl:495-504` (`pub fn as_ptr(*self) -> &self.* *T` and `pub fn as_ptr_range(*self) -> &self.* Tuple<*T, *T>`)

@@ -1,7 +1,7 @@
 # Issue 0240: Public Safe `builtin.mem.VariadicArrayBuffer` Allows 100%-Safe Arbitrary Pointer Forgery (`SIGSEGV`), `Vec` Double-Free / Heap UAF, and Silent `Drop` Leaks
 
 - **Severity**: **Sev-0 (Critical Memory-Safety Soundness in `builtin`)**
-- **Status**: `Open` on `luna-s1-wave18` (`dev@ba924ba9`)
+- **Status**: Resolved on branch `swarm/fix-stdlib` (commit `f25f2f72`, merged to `dev@59fa191b`) — replaced arbitrary-index `VariadicArrayBuffer.write_slot` with sequential `push` and consuming `into_array(self) -> &self Array<T, N>` with `move`/`read` outcomes and partial-init `Drop` cleanup.
 - **Affected Subsystem**:
   - `library/builtin/mem/array.fl:61-96` (`pub struct VariadicArrayBuffer` and its `pub fn` methods)
   - `library/builtin/mem/mod.fl:2` (`pub use array.{Array, ArrayIter, VariadicArrayBuffer};`)
