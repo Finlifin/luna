@@ -96,6 +96,22 @@ impl:overloads Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
     ) -> !ElabErr ExprId {
         let iface = ingest.builtin_trait(fc, self.input.*, op.protocol).ok_or(ElabErr.TypeMismatch)!;
         let arguments = self.operator_parameters(op, right)!;
+        let target = self.value_type(left);
+        if op.comparison and op.rhs and fc.pool.tag_of(target.core) == RawTermTag.optional {
+            let operand = right.ok_or(ElabErr.InvalidCall)!;
+
+            -- Probe the original heterogeneous comparison first. Only a
+            -- definitive miss permits using Self as the RHS destination.
+            -- Reuse the evaluated operand and preserve nested nulls.
+            if
+                self.operand_type(target) == self.value_type(operand)
+                    and self.trial_method(target, iface, arguments.as_slice(), false)!.is_none()
+                    and self.trial_method(target, iface, [target].as_slice(), false)!.is_some()
+            {
+                let present = self.coerce(n, operand, target)!;
+                return self.invoke_operator(n, iface, op, left, present, [target].as_slice());
+            }
+        }
         self.invoke_operator(n, iface, op, left, right, arguments.as_slice())
     }
 
@@ -191,6 +207,35 @@ test binary_protocols_use_the_selected_impl_and_actual_rhs {
                 )
                 matches error ElabErr.InvalidCall,
         );
+}
+
+test optional_equality_injects_only_when_the_exact_rhs_has_no_witness {
+    var code = 0u16;
+    let base =
+        "trait Eq where .Rhs: Type = Self { fn eq(*self, other:*Rhs) -> bool; } "
+        "impl Eq for ?u32 { fn eq(*self, other:*Self) -> bool { true } } ";
+    let compare = "fn compare(x:?u32,y:u32)->bool { x == y }";
+    let source = std.fmt.format("{}{}", base, compare);
+    let value = expr_tests.program(source.as_str(), code.ref, .builtin_protocols = true).unwrap();
+    std.panic.assert(expr_tests.contains(value.ref, RawOp.optional_present));
+    std.panic.assert_eq(value.witnesses_slice().len(), 1usize);
+
+    let exact = "impl Eq<.Rhs=u32> for ?u32 { fn eq(*self, other:*u32)->bool { false } } ";
+    let both = std.fmt.format("{}{}{}", base, exact, compare);
+    let direct = expr_tests.program(both.as_str(), code.ref, .builtin_protocols = true).unwrap();
+    std.panic.assert(not expr_tests.contains(direct.ref, RawOp.optional_present));
+    std.panic.assert_eq(direct.witnesses_slice().len(), 1usize);
+
+    for
+        invalid in [
+            "fn compare(x:?u32,y:u32)->bool { y == x }",
+            "fn compare(x:?u32,y:i32)->bool { x == y }",
+        ]
+    {
+        let rejected = std.fmt.format("{}{}", base, invalid);
+        let result = expr_tests.program(rejected.as_str(), code.ref, .builtin_protocols = true);
+        std.panic.assert(result matches error _);
+    }
 }
 
 test comparison_protocols_borrow_arguments_and_keep_the_selected_witness {
