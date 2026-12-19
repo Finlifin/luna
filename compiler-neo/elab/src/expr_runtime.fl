@@ -243,18 +243,27 @@ impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         let global = GlobalRuntimeId.new(fc.pool.data_of(core)).ok_or(ElabErr.InvalidType)!;
         let storage = DeclId.new(global.raw_u32()).ok_or(ElabErr.InvalidType)!;
         if not any_carrier {
-            let base = self.signature(storage)!;
             let scope = if defaulted { input } else { self.input.* }
             let hir = scope.hir;
             let .expr(e) = hir.element(source).unwrap() else { return error ElabErr.InvalidType; }
             let actual = if hir.expr_tag(e) == .refer {
+                let base = self.signature(storage)!;
                 fc.pool.alloc_term(RawTermTag.pointer, base.raw_u32())
-            } else {
-                -- A named constant can carry the address of a static.
-                -- Its declared domain survives folding to storage identity.
-                let name = hir.node(source).unwrap().name.unwrap_or(SymId.empty);
-                let declaration = sigs.reference(fc, scope, source, name).unwrap_or(storage);
+            } else if sigs.initializer_reference(fc, scope, source) is declaration? do {
+                -- Folding a named address retains the identity of its storage,
+                -- but the carrier has the type of the referenced constant.
                 self.signature(declaration)!
+            } else if hir.expr_tag(e) == .projection {
+                -- A qualified owner can itself be a projection through a module.
+                let owner = if defaulted { decl } else { self.source_owner() }
+                var binder = sigs.Binder.open(fc, scope, owner)!;
+                let root = hir.child(source, 0usize).ok_or(ElabErr.InvalidType)!;
+                let base = if defaulted { binder.resolve(root)! } else { self.type_at(root)! }
+                let head = infra_reflect.head(fc, base).ok_or(ElabErr.UnknownName)!;
+                let name = hir.node(source).unwrap().name.ok_or(ElabErr.InvalidType)!;
+                self.signature(binder.member(head, name).ok_or(ElabErr.UnknownName)!)!
+            } else {
+                self.signature(storage)!
             }
             self.check_carrier(inner, ty(actual), clauses, previous)!;
         }
@@ -748,5 +757,37 @@ test implicit_quotes_retain_global_identity_without_delivery {
                 code.ref,
             )
             .unwrap();
+    std.panic.assert(body.deliveries_slice().is_empty());
+}
+
+test quote_carrier_uses_the_selected_constant_signature {
+    let declarations =
+        "const chosen:bool=false; "
+        "struct Origin { const storage:Origin=Origin {} pub const chosen:*Origin=storage.ref; } "
+        "typealias Alias=Origin; ";
+    var code = 0u16;
+    let ok =
+        "fn target() where quote .key:lift *Origin=Alias.chosen {} "
+        "fn run() { target(); target<.key=Origin.chosen>(); }";
+    let body = expr_tests.program(std.fmt.format("{}{}", declarations, ok).as_str(), code.ref).unwrap();
+    std.panic.assert(body.deliveries_slice().is_empty());
+
+    let invalid =
+        "fn target() where quote .key:lift Origin=Origin.chosen {} "
+        "fn run() { target(); }";
+    let rejected = expr_tests.program(std.fmt.format("{}{}", declarations, invalid).as_str(), code.ref);
+    std.panic.assert(rejected matches error ElabErr.TypeMismatch);
+}
+
+test closure_inputs_share_the_global_quote_default_of_the_call {
+    let source =
+        "struct Origin { const storage:Origin=Origin {} pub const chosen:*Origin=storage.ref; } "
+        "struct Slot where .A:Type=Origin, quote .key:lift *A=Origin.chosen {} "
+        "enum ReadErr { Failed, } "
+        "fn invoke(f:%c fn(*Slot<.A=A,.key=key>) -> !ReadErr R) -> R "
+        "where R, c:Type.vars.Closure, .A:Type=Origin, quote .key:lift *A=Origin.chosen; "
+        "fn run() -> i32 { invoke(|p:*Slot| -> !ReadErr i32 { 7i32 }) }";
+    var code = 0u16;
+    let body = expr_tests.program(source, code.ref).unwrap();
     std.panic.assert(body.deliveries_slice().is_empty());
 }
