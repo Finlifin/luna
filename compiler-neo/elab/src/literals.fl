@@ -381,7 +381,10 @@ impl:literals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
     -- path will construct the outer success after checking the payload.
     fn literal_context(*self, want: ?TypeRef) -> ?TypeRef {
         let t = self.value_operand(want?)?;
-        return self.operand_type(t) while fc.pool.tag_of(t.core) == RawTermTag.error_qualified;
+        return self
+            .operand_type(
+                t,
+            ) while fc.pool.tag_of(t.core) matches .error_qualified or .deferred_error_result;
         t
     }
 
@@ -467,6 +470,27 @@ test fallible_literals_preserve_the_optional_success_carrier {
         .panic
         .assert(
             expr_tests.program("fn run() -> !E u8 where E { null }", code.ref)
+                matches error ElabErr.TypeMismatch,
+        );
+}
+
+test deferred_error_rows_preserve_optional_literal_context {
+    let row =
+        "pub const Group: pure comptime fn<T: Type> -> Type = .List'builtin; enum RetryErr { Busy, } "
+        "pure comptime fn choices(quote t:lift Type.vars.Any) -> Group<Type> "
+        "{ if true { [] } else { [RetryErr] } } ";
+    let accept =
+        std.fmt.format("{}{}", row, "fn run() -> !choices(t) ?u8 where quote t:lift *u32 { return null; }");
+    var code = 0u16;
+    let body = expr_tests.program(accept.as_str(), code.ref, .builtin_protocols = true).unwrap();
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.optional_absent));
+    std.panic.assert(not expr_tests.contains(body.ref, RawOp.optional_present));
+    let reject =
+        std.fmt.format("{}{}", row, "fn run() -> !choices(t) u8 where quote t:lift *u32 { return null; }");
+    std
+        .panic
+        .assert(
+            expr_tests.program(reject.as_str(), code.ref, .builtin_protocols = true)
                 matches error ElabErr.TypeMismatch,
         );
 }
