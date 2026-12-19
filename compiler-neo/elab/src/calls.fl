@@ -485,7 +485,7 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         for i in 2usize..count {
             let member = self.component(result, self.signature_term(result.core, i)!);
             let actual = if pool.tag_of(member.core) == RawTermTag.associated_type {
-                infra_methods.resolve_projection_ref(scope.ref, self.unit.*, member, self.phase())!
+                infra_methods.resolve_projection_ref(scope.ref, self.unit.*, member)!
             } else {
                 member
             }

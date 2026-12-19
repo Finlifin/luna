@@ -22,6 +22,22 @@ struct Projection {
     original: ?TypeRef = null,
 }
 
+-- A type in a signature can depend on an associated slot of another
+-- phase. The slot belongs to the declaring interface, independently of
+-- the phase of an implementation whose constraint mentions it.
+fn slot_phase(unit: *Fcu<>, projection: *Projection) -> !FlimgErr StagePhase {
+    let member = unit.associated(projection.iface.*, projection.index.*)!;
+    signature_phase(unit, projection.iface.*, member)
+}
+
+pub fn signature_phase(unit: *Fcu<>, iface: DeclId, member: DeclId) -> !FlimgErr StagePhase {
+    if unit.decls.source(iface) is source? do {
+        return .comptime_phase while source.owner.modifiers.is_comptime;
+    }
+    let meta = unit.metadata(member)!;
+    if meta.comptime_phase { .comptime_phase } else { .runtime_phase }
+}
+
 -- Aligned substitutions retain an unresolved self projection for method
 -- positions and slots belonging only to the complementary phase.
 fn unassigned(unit: *Fcu<>, entry: ImplEntry, index: usize, term: TermId) -> !FlimgErr bool {
@@ -137,7 +153,6 @@ where
         ia,
         PA,
         pa> { unit: fcu, world: overlay, inf: inf, ptc: ptc, fuel: fuel }
-    var path = Vec<TypeRef>.new();
     var current = Projection {
         subject: subject,
         iface: trait_decl,
@@ -149,50 +164,5 @@ where
         current.ref.args.extend_from_slice(args);
     }
 
-    for _ in 0usize..64usize {
-        let query = Query {
-            subject: current.subject,
-            trait_decl: current.iface,
-            args: current.args.as_slice(),
-            phase: phase,
-        }
-
-        let pick = search.choose(query, 0u32);
-        pick.outcome match {
-            .selected(_) => {},
-            .blocked {
-                wait_key,
-                observed_gen,
-                ...,
-            } => return .blocked { wait_key: wait_key, observed_gen: observed_gen },
-
-            .no_matching_impl => return preserve(fcu, current.ref),
-            .budget_exceeded => return .budget_exceeded,
-            _ => return .selection_failed(pick.outcome),
-        }
-
-        let e? = pick.entry else { return .not_found; }
-        return preserve(fcu, current.ref) while current.index >= e.assoc_types.len_usize();
-        let slot = e.assoc_types.start_usize() + current.index;
-        let term = fcu.impl_term(e.lane, slot)! {
-            err => return .selection_failed(.invalid_image(err)),
-        }
-
-        let vacant = unassigned(fcu, e, current.index, term)! {
-            err => return .selection_failed(.invalid_image(err)),
-        }
-
-        return .not_found while vacant;
-        let result = fcu.pool.subst_term(term, pick.inputs.as_slice());
-        return .normalized(result) while fcu.pool.tag_of(result.core) != RawTermTag.associated_type;
-
-        for i in 0usize..path.len() {
-            return .cycle while path.get(i) == result;
-        }
-
-        path.push(result);
-        let next? = decode(fcu, result) else { return .not_found; }
-        current = next;
-    }
-    AssocOutcome.budget_exceeded
+    search.ref.normalize_in<fcu>(current, phase, 0u32)
 }

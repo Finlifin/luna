@@ -4,7 +4,7 @@
     waiting for evidence cannot silently eliminate the specialization.
 -}
 use luna_base.{DeclId, ExtraSlice, StagePhase}
-use luna_fcu.ImplRequirement;
+use luna_fcu.{Fcu, ImplRequirement}
 use luna_pool.{TermId, TypeRef}
 use ptc.{Evidence, PtcProp}
 use search.{Query, Search, TrialErr}
@@ -204,6 +204,126 @@ where
         subject
     }
 
+    -- Public queries and speculative requirements share a single projection
+    -- walker. A nested lookup must retain the trial's fuel, phase and overlay.
+    fn normalize_in(
+        *self,
+        initial: associated.Projection,
+        phase: ?StagePhase,
+        depth: u32,
+    ) -> solver.AssocOutcome where quote fcu: *Fcu {
+        var current = initial;
+        var path = Vec<TypeRef>.new();
+        for _ in 0usize..64usize {
+            -- An explicit public query selects its requested phase. All
+            -- embedded projections use their own declared slot phase.
+            let required = if path.is_empty() and phase.is_some() {
+                phase.unwrap()
+            } else {
+                associated.slot_phase(fcu, current.ref)! {
+                    err => return .selection_failed(.invalid_image(err)),
+                }
+            }
+            let query = Query {
+                subject: current.subject,
+                trait_decl: current.iface,
+                args: current.args.as_slice(),
+                phase: required,
+            }
+
+            let pick = self.choose(query, depth);
+            pick.outcome match {
+                .selected(_) => {},
+                .blocked {
+                    wait_key,
+                    observed_gen,
+                    ...,
+                } => return .blocked { wait_key: wait_key, observed_gen: observed_gen },
+
+                .no_matching_impl => return associated.preserve(fcu, current.ref),
+                .budget_exceeded => return .budget_exceeded,
+                _ => return .selection_failed(pick.outcome),
+            }
+
+            let e? = pick.entry else { return .not_found; }
+            return associated.preserve(fcu, current.ref) while current.index >= e.assoc_types.len_usize();
+            let slot = e.assoc_types.start_usize() + current.index;
+            let term = fcu.impl_term(e.lane, slot)! {
+                err => return .selection_failed(.invalid_image(err)),
+            }
+
+            let vacant = associated.unassigned(fcu, e, current.index, term)! {
+                err => return .selection_failed(.invalid_image(err)),
+            }
+
+            return .not_found while vacant;
+            let result = fcu.pool.subst_term(term, pick.inputs.as_slice());
+            return .normalized(
+                result,
+            ) while fcu.pool.tag_of(result.core) != luna_pool.RawTermTag.associated_type;
+
+            for i in 0usize..path.len() {
+                return .cycle while path.get(i) == result;
+            }
+
+            path.push(result);
+            let next? = associated.decode(fcu, result) else { return .not_found; }
+            current = next;
+        }
+        solver.AssocOutcome.budget_exceeded
+    }
+
+    -- Selection and structural resource classification must inspect the
+    -- same representation, including the projection's declaration phase.
+    fn normalize_projection(*self, value: TypeRef, depth: u32) -> solver.AssocOutcome {
+        let unit = self.unit.*;
+        let projection? = associated.decode(unit, value) else {
+            return .selection_failed(.invalid_image(.InvalidRecord));
+        }
+        let resolved = self.normalize_in<unit>(projection, null, depth);
+        let .rigid_projection(slot) = resolved else { return resolved; }
+        return resolved while slot.has_runtime_env() or self.ptc.*.assumptions.is_empty();
+
+        -- A caller equality can determine the representation even when the
+        -- implementation itself is still abstract. Consult the same scoped
+        -- proof as constructor matching without retaining it across trials.
+        let proof = self.prove(.ty_eq(slot.core, slot.core));
+        proof.outcome match {
+            .proved(_) => {
+                if proof.representative is concrete? do {
+                    return .normalized(TypeRef.pure_core(concrete));
+                }
+                resolved
+            },
+            .blocked {
+                wait_key,
+                observed_gen,
+            } => .blocked { wait_key: wait_key, observed_gen: observed_gen },
+            .unknown(.budget_exhausted) => .budget_exceeded,
+            .unknown(.allocation_failed) => .selection_failed(.allocation_failed),
+            _ => resolved,
+        }
+    }
+
+    -- A concrete substitution can make a rigid projection reducible.
+    -- Resolve its declared interface and member under the current trial
+    -- before testing the candidate's type, equality or trait predicate.
+    fn requirement_term(*self, term: TermId, inputs: Slice<TypeRef>, depth: u32) -> !TrialErr TypeRef {
+        let unit = self.unit.*;
+        let value = unit.pool.subst_term(term, inputs);
+        return value while unit.pool.tag_of(value.core) != luna_pool.RawTermTag.associated_type;
+        self.spend()!;
+        self.normalize_projection(value, depth + 1u32) match {
+            .normalized(t) or .rigid_projection(t) => t,
+            .not_found => error TrialErr.Rejected,
+            .cycle or .budget_exceeded => error TrialErr.Budget,
+            .blocked { wait_key, observed_gen } => error TrialErr.Pending(wait_key, observed_gen),
+            .selection_failed(.invalid_image(err)) => error TrialErr.InvalidImage(err),
+            .selection_failed(.allocation_failed) => error TrialErr.Allocation,
+            .selection_failed(reason) => error TrialErr.Failed(reason),
+        }
+    }
+
     fn requirement(
         *self,
         clause: ImplRequirement,
@@ -215,7 +335,7 @@ where
         let fact: PtcProp = clause match {
             .either(_, _) => return error TrialErr.InvalidImage(.InvalidRecord),
             .test_type(t, code) => {
-                let value = pool.subst_term(t, inputs);
+                let value = self.requirement_term(t, inputs, depth)!;
                 let subject = value.core;
                 let raw = if overlay.abstract_head(pool.tag_of(subject)) {
                     self.constructor_of(subject)!.unwrap_or(subject)
@@ -249,8 +369,8 @@ where
             },
 
             .equal(a, b) or .unequal(a, b) => {
-                let x = pool.subst_term(a, inputs);
-                let y = pool.subst_term(b, inputs);
+                let x = self.requirement_term(a, inputs, depth)!;
+                let y = self.requirement_term(b, inputs, depth)!;
                 let unequal = clause matches .unequal(_, _);
 
                 if x.env != y.env {
@@ -269,7 +389,7 @@ where
             },
 
             .satisfies(a, _) or .applied(a, _) => {
-                let captured = pool.subst_term(a, inputs);
+                let captured = self.requirement_term(a, inputs, depth)!;
                 var arguments = Vec<TypeRef>.new();
                 let id = clause match {
                     .satisfies(_, iface) => iface,
@@ -287,7 +407,7 @@ where
                                     .extra_word(head, 2usize + i)
                                     .ok_or(TrialErr.InvalidImage(.InvalidRecord))!;
                             let term = TermId.from_raw(raw).ok_or(TrialErr.InvalidImage(.InvalidRecord))!;
-                            arguments.push(pool.subst_term(term, inputs));
+                            arguments.push(self.requirement_term(term, inputs, depth)!);
                         }
 
                         DeclId

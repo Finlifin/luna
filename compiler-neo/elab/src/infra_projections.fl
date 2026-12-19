@@ -5,7 +5,7 @@
 -}
 use infra_impls.trait_head;
 use luna_base.{DeclId, SymId}
-use luna_hir.HirNodeId;
+use luna_hir.{HirNodeId, HirOwnerRecord}
 use luna_pool.{RawTermTag, TermId, TypeRef}
 use sigs.Binder;
 use std.prelude.*;
@@ -17,6 +17,11 @@ fn merge(left: ?TermId, right: ?TermId) -> !ElabErr ?TermId {
         return error ElabErr.Ambiguous while a != b;
     }
     b
+}
+
+fn projection_member(item: HirOwnerRecord, spec_method: bool) -> bool {
+    return item.item_tag == .assoc_decl while not spec_method;
+    item.modifiers.is_spec and (item.item_tag matches .fn_def or .fn_decl)
 }
 
 impl:projections Binder {
@@ -37,12 +42,8 @@ impl:projections Binder {
             let item = file.owner(member).ok_or(ElabErr.InvalidDeclaration)!;
             var tag = RawTermTag.associated_value;
 
-            if spec_method {
-                return null while not item.modifiers.is_spec
-                    or not (item.item_tag matches .fn_def or .fn_decl);
-            } else {
-                return null while item.item_tag != .assoc_decl;
-
+            return null while not projection_member(item, spec_method);
+            if not spec_method {
                 var declaration = self.nested(member)!;
                 let annotation = declaration.expression(item.node, 0usize).ok_or(ElabErr.InvalidType)!;
                 let .expr(e) = h.element(annotation).unwrap() else { return error ElabErr.InvalidType; }
@@ -84,6 +85,47 @@ impl:projections Binder {
         parent
     }
 
+    -- Eliminate only impossible providers. Keep all matching paths for
+    -- interface_member to instantiate and merge, including inherited ones.
+    fn can_provide(*self, iface: DeclId, name: SymId, spec_method: bool) -> !ElabErr bool {
+        let fc = self.fc.*;
+        let input = self.input.*;
+        var pending = Vec<DeclId>.new();
+        pending.push(iface);
+        var cursor = 0usize;
+        while cursor < pending.len() {
+            let current = pending.get(cursor).unwrap();
+            cursor += 1usize;
+            let file? = input.for_decl(current) else { return true; }
+            if self.member(current, name) is candidate? do {
+                let item = file.owner(candidate).ok_or(ElabErr.InvalidDeclaration)!;
+                return true while projection_member(item, spec_method);
+                continue;
+            }
+            let owner = file.owner(current).ok_or(ElabErr.InvalidDeclaration)!;
+            let h = file.hir;
+            for i in 0usize..h.node(owner.node).unwrap().children.len_usize() {
+                let edge = h.child(owner.node, i).unwrap();
+                continue while not (h.element(edge) matches .expr(_)?);
+                let bounds = infra_contracts.conjuncts<fc>(file, edge, .join = "+")!;
+                for j in 0usize..bounds.len() {
+                    let (parent, _) = infra_impls.trait_target(fc, file, bounds.get(j).unwrap())!;
+                    var known = false;
+                    for k in 0usize..pending.len() {
+                        if pending.get(k) == parent {
+                            known = true;
+                            break;
+                        }
+                    }
+                    if not known {
+                        pending.push(parent);
+                    }
+                }
+            }
+        }
+        false
+    }
+
     fn constraint_member(
         *self,
         bound: HirNodeId,
@@ -115,6 +157,8 @@ impl:projections Binder {
             }
         }
 
+        let (target, applied) = infra_impls.trait_target(self.fc.*, self.input.*, bound)!;
+        return null while applied and not (self.can_provide(target, name, spec_method)!);
         var args = Vec<TermId>.new();
         let iface = trait_head(self, bound, args.ref, .subject = base)!;
         self.interface_member(iface, args.as_slice(), base, name, .spec_method = spec_method)
@@ -279,4 +323,19 @@ impl:projections Binder {
         }
         pool.intern(RawTermTag.associated_type_call, 0u32, words.as_slice())
     }
+}
+
+test projection_arguments_do_not_reenter_unrelated_applied_bounds {
+    let provider =
+        "trait Build { assoc Product: Type; } "
+        "trait Finish where T { pure comptime fn Product() -> Type { T } } "
+        "struct Factory {} struct Ready {} impl Build for Factory { assoc Product: Type = Ready; } "
+        "struct Table where B {} impl Table<B> where B, requires B :- Build, "
+        "requires B :- Finish<B.Product> { fn size(*self) -> u32 { 1u32 } } ";
+    let call = "fn count(t:*Table<Factory>) -> u32 { t.size() }";
+    let valid = std.fmt.format("{}{}{}", provider, "impl Finish<Ready> for Factory {} ", call);
+    var code = 0u16;
+    let _ = expr_tests.program(valid.as_str(), code.ref).unwrap();
+    let wrong = std.fmt.format("{}{}{}", provider, "impl Finish<Factory> for Factory {} ", call);
+    std.panic.assert(expr_tests.program(wrong.as_str(), code.ref) matches error _);
 }

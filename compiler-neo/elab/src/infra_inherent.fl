@@ -263,6 +263,26 @@ fn receiver_inputs(b: *Binder, t: luna_pool.TypeRef) -> !ElabErr Vec<luna_pool.T
     inputs
 }
 
+test inherent_requirements_normalize_associated_types_after_receiver_substitution {
+    let api =
+        "trait Build { assoc Product: Type; } trait Finish {} struct Factory {} struct Ready {} "
+        "impl Build for Factory { assoc Product: Type = Ready; } struct Table where B {} "
+        "impl Table<B> where B, requires B :- Build, requires B.Product :- Finish "
+        "{ fn size(*self) -> u32 { 1u32 } } ";
+    let call = "fn count(t:*Table<Factory>) -> u32 { t.size() }";
+    let missing = std.fmt.format("{}{}", api, call);
+    var code = 0u16;
+    std.panic.assert(expr_tests.program(missing.as_str(), code.ref) matches error _);
+    let concrete = std.fmt.format("{}{}{}", api, "impl Finish for Ready {} ", call);
+    let _ = expr_tests.program(concrete.as_str(), code.ref).unwrap();
+
+    let forwarded =
+        "fn count(t:*Table<B>) -> u32 where B, requires B :- Build, "
+        "requires B.Product :- Finish { t.size() }";
+    let rigid = std.fmt.format("{}{}", api, forwarded);
+    let _ = expr_tests.program(rigid.as_str(), code.ref).unwrap();
+}
+
 test impl_quote_binders_select_global {
     var code = 0u16;
     let direct = expr_tests

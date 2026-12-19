@@ -571,6 +571,7 @@ fn holds_operands(body: *BodyIr<>, parent: ExprId) -> bool {
 }
 
 struct Classification {
+    representation: TypeRef,
     traits: ResourceTraits,
     declared_linear: bool,
     has_destructor: bool,
@@ -598,6 +599,7 @@ impl Evidence {
             _ => return error VerifyErr.MissingWitness,
         }
         let r = Classification {
+            representation: report.representation,
             traits: report.traits,
             declared_linear: report.declared_linear,
             has_destructor: not report.custom_drops.is_empty(),
@@ -673,7 +675,10 @@ impl Shape {
 
         while pending.pop() is next? do {
             let info = evidence.get(pt, overlay, next.ty)!;
-            let members = owned.Members.of(fc, next.ty)!;
+
+            -- Use the exact subject selected during classification for
+            -- both field expansion and the installed Drop witness.
+            let members = owned.Members.of(fc, info.representation)!;
 
             -- An unresolved array can use one conservative open obligation.
             -- Never erase an already-known destructor and its contract.
@@ -698,7 +703,7 @@ impl Shape {
                 .nodes
                 .push(
                     Piece {
-                        ty: next.ty,
+                        ty: info.representation,
                         path: range,
                         info: info,
                         parent: next.parent,

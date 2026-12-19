@@ -45,11 +45,30 @@ fn selection_reason(choice: SelectOutcome) -> str =
 fn resource_reason(failure: ResourceErr) -> str =
     failure match {
         .LinearConflict => "a linear obligation conflicts with Drop, Copy or Clone",
-        .InvalidCopy => "Copy requires Clone and copyable fields with no destructor",
+        .InvalidCopy(
+            _,
+            conflict,
+        ) =>
+            conflict match {
+                .destructor => "Copy conflicts with a custom destructor",
+                .field_destructor => "Copy conflicts with an owned field requiring cleanup",
+                .affine_field => "Copy requires every owned field to implement Copy",
+                .missing_clone => "Copy requires a matching runtime Clone implementation",
+            },
         .RecursiveByValue => "an owned field contains its enclosing type by value",
         .MissingLayout => "the layout of an owned value is unavailable",
         .BudgetExceeded => "resource classification exceeded its search budget",
         .Unresolved(_, _, choice) => selection_reason(choice),
+        .UnresolvedProjection(
+            _,
+            outcome,
+        ) =>
+            outcome match {
+                .cycle => "an associated type recursively projects itself",
+                .blocked { ... } => "an associated type depends on unresolved arguments",
+                .selection_failed(choice) => selection_reason(choice),
+                _ => "the associated type has no available representation",
+            },
     }
 
 fn capability(kind: luna_resolution.ResourceKind) -> str =
@@ -92,6 +111,13 @@ fn collect(pt: *PerThread<fc>, u: *UnitElab<>) -> !EvidenceErr void where quote 
                 if err is .Unresolved(subject, key, choice) do {
                     return error EvidenceErr
                         .Missing(subject, cause, capability(key), selection_reason(choice));
+                }
+                if err is .InvalidCopy(subject, _) do {
+                    return error EvidenceErr.Missing(subject, cause, "Copy", resource_reason(err));
+                }
+                if err is .UnresolvedProjection(subject, _) do {
+                    return error EvidenceErr
+                        .Missing(subject, cause, "associated type", resource_reason(err));
                 }
                 return error EvidenceErr.Missing(t, cause, "resource", resource_reason(err));
             },
@@ -140,11 +166,8 @@ fn collect(pt: *PerThread<fc>, u: *UnitElab<>) -> !EvidenceErr void where quote 
     }
 }
 
-test nested_drop_obligations_share_one_frozen_witness {
+fn frozen_drop_count(code: str, .total: ?usize = null) -> usize {
     var fc = Fcu<>.new(luna_base.TargetSpec.host_x86_64_linux());
-    let code =
-        "trait Drop { fn drop(*self); } struct A {} impl Drop for A { fn drop(*self) {} } struct Pair "
-        "{ a: A, b: A, } fn run(x: Pair) {}";
     let hir = expr_tests.frontend(code, fc.ref.strings);
     var input = input.UnitInput.new(hir.ref, ingest.ingest_file(fc.ref, hir.ref)).unwrap();
     input.builtin_root = hir.module;
@@ -164,8 +187,57 @@ test nested_drop_obligations_share_one_frozen_witness {
         emit_diag(_) => std.panic.panic("freeze"),
     }
     let body = result.unwrap();
-    std.panic.assert_eq(body.witnesses_slice().len(), 1usize);
-    std
-        .panic
-        .assert_eq(body.witnesses_slice()[0usize].trait_decl.*, infra_tests.find(fc.ref, input, "Drop"));
+    if total is expected? do {
+        std.panic.assert_eq(body.witnesses_slice().len(), expected);
+    }
+    let drop = infra_tests.find(fc.ref, input, "Drop");
+    var count = 0usize;
+    for i in 0usize..body.witnesses_slice().len() {
+        if body.witnesses_slice()[i].trait_decl.* == drop {
+            count += 1usize;
+        }
+    }
+    count
+}
+
+test nested_drop_obligations_share_one_frozen_witness {
+    let code =
+        "trait Drop { fn drop(*self); } struct A {} impl Drop for A { fn drop(*self) {} } struct Pair "
+        "{ a: A, b: A, } fn run(x: Pair) {}";
+    std.panic.assert_eq(frozen_drop_count(code, .total = 1usize), 1usize);
+}
+
+test optional_projected_fields_share_candidate_resource_evidence {
+    let code =
+        "trait Drop { fn drop(*self); } trait Clone {} trait Copy :- Clone {} "
+        "impl Clone for *T where T {} impl Copy for *T where T {} "
+        "impl Clone for ?T where T :- Clone {} impl Copy for ?T where T :- Copy {} "
+        "trait Make { assoc Item: Type; } struct Builder where T {} "
+        "impl Make for Builder<T> where T { assoc Item: Type = *T; } "
+        "fn run(t:?Builder<T>.as(Make).Item) where T {}";
+    std.panic.assert_eq(frozen_drop_count(code), 0usize);
+
+    let custom =
+        "trait Drop { fn drop(*self); } struct Token {} impl Drop for Token { fn drop(*self) {} } "
+        "trait Make { assoc Item: Type; } struct Builder where T {} "
+        "impl Make for Builder<T> where T { assoc Item: Type = Token; } "
+        "fn run(t:?Builder<T>.as(Make).Item) where T {}";
+    std.panic.assert_eq(frozen_drop_count(custom), 1usize);
+}
+
+test rigid_projection_uses_owned_fields_of_the_proven_constructor {
+    let source =
+        "trait Drop { fn drop(*self); } "
+        "struct Token where T { value: T, } impl Drop for Token<T> where T { fn drop(*self) {} } "
+        "struct Pair where T { value: Token<T>, } trait Make { assoc Item: Type; } ";
+    let owned =
+        std
+            .fmt
+            .format("{}{}", source, "fn run(t:?B.Item) where T, B :- Make, requires B.Item == Pair<T> {}");
+    std.panic.assert_eq(frozen_drop_count(owned.as_str()), 1usize);
+    let pointer =
+        std
+            .fmt
+            .format("{}{}", source, "fn run(t:?B.Item) where T, B :- Make, requires B.Item == *Pair<T> {}");
+    std.panic.assert_eq(frozen_drop_count(pointer.as_str()), 0usize);
 }

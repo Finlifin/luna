@@ -14,15 +14,22 @@ use sigs.{Binder, reference}
 use std.prelude.*;
 use unit_elab.ElabErr;
 
-fn trait_head(b: *Binder, id: HirNodeId, args: *Vec<TermId>, .subject: ?TermId = null) -> !ElabErr DeclId {
-    let input = b.input.*;
+-- Resolve just the declaration when checking which bounds could
+-- introduce a member. Actual arguments may themselves project that name.
+fn trait_target(fc: *Fcu<>, input: UnitInput, id: HirNodeId) -> !ElabErr Tuple<DeclId, bool> {
     let h = input.hir;
     let row = h.node(id).unwrap();
     let .expr(e) = row.element else { return error ElabErr.InvalidType; }
     let call = h.expr_tag(e).unwrap() == .nf_call;
-    let head = if call { b.child(id, 0usize)! } else { id }
+    let head = if call { h.child(id, 0usize).ok_or(ElabErr.InvalidType)! } else { id }
     let name? = h.node(head).unwrap().name else { return error ElabErr.UnknownName; }
-    let decl? = reference(b.fc.*, input, head, name) else { return error ElabErr.UnknownName; }
+    let decl? = reference(fc, input, head, name) else { return error ElabErr.UnknownName; }
+    (decl, call)
+}
+
+fn trait_head(b: *Binder, id: HirNodeId, args: *Vec<TermId>, .subject: ?TermId = null) -> !ElabErr DeclId {
+    let input = b.input.*;
+    let (decl, call) = trait_target(b.fc.*, input, id)!;
     var positional = Vec<TermId>.new();
     var names = Vec<SymId>.new();
     var named = Vec<TermId>.new();
