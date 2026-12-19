@@ -1,7 +1,7 @@
 # Issue 0278: `OwnedPatternKind::Then` and `OwnedPatternKind::Guard` Drop Effect Rows, Bypassing Both `E2243` and `fcu_iir::verify` (`unverified-effect-obligation`) — Safe Unhandled-Effect `SIGSEGV`
 
 - **Severity**: Sev-0 (Complete soundness bypass of Flurry's algebraic effect system: any function with an empty effect row `()` can invoke arbitrary undeclared, unhandled effects inside `PatView::Then` or nested `PatView::Guard`, passing BOTH `luna check` and `fcu_iir::verify` and crashing at runtime with `SIGSEGV`)
-- **Status**: Open on `luna-s1-astra2` (`dev@f5b1ca64`)
+- **Status**: Partial — `fcu_elab` effect-row checking and pattern effect collection (`E2243` + `collect_body_unhandled_effects`) landed on `swarm/fix-elab`; `fcu_iir/src/verify.rs` pattern walk handed off to `@fixer-backend`
 - **Affected Subsystem**:
   - `compiler/fcu_elab/src/patterns.rs:2540-2546` (`OwnedPatternKind::Then`: elaborates `expr_id` without checking `check_effect_ops_allowed` or propagating `TermData::Computation` effects into the enclosing expression)
   - `compiler/fcu_elab/src/patterns.rs:2908-2921` (`OwnedPatternKind::Guard`: elaborates `guard_expr` and discards the returned type `_`, omitting `check_effect_ops_allowed` and effect propagation)

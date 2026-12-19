@@ -1469,6 +1469,36 @@ fn main() -> i32 {
 "#,
         &["E2271", "id", "private"],
     );
+    // Second-order bypasses via `as whole` wrapping `and ... is ...`, `not`, or guard expressions.
+    assert_check_rejects(
+        "owning_linear_struct_under_as_whole_then",
+        r#"
+mod secret {
+    pub struct TxToken { private id: i32 }
+    impl Linear for TxToken {}
+    pub fn mint() -> TxToken { TxToken { id: 99i32 } }
+}
+fn main() -> i32 {
+    let tok = secret.mint();
+    let (_ and tok is secret.TxToken {}) as _w = 0i32;
+    42i32
+}
+"#,
+        &["E2271", "id", "private"],
+    );
+    assert_check_rejects(
+        "owning_linear_struct_under_as_whole_guard",
+        r#"
+struct TxToken { id: i32 }
+impl Linear for TxToken {}
+fn main() -> i32 {
+    let tok = TxToken { id: 99i32 };
+    let (_ if do { let TxToken {} = tok; true }) as _w = 0i32;
+    42i32
+}
+"#,
+        &["E7409", "cannot omit field `id`"],
+    );
 
     // 3. Positive control (DR-0020 Option A): observational patterns (`as whole` and `*S`)
     //    allow matching public fields while omitting private fields on both plain and Linear structs.
@@ -1572,5 +1602,177 @@ fn main() -> i32 {
 }
 "#,
         &["E2272", "union `EvilPtr`", "unsafe"],
+    );
+}
+
+#[test]
+fn issue_0272_inherent_method_resolution_enforces_visibility() {
+    assert_check_rejects(
+        "oncelock_package_private_finish_init",
+        r#"
+use std.sync.OnceLock;
+fn main() -> i32 {
+    let cell = OnceLock<u64>.new();
+    cell.finish_init(2u32);
+    0i32
+}
+"#,
+        &["E2271", "finish_init", "package-private"],
+    );
+    assert_check_rejects(
+        "private_static_inherent_method",
+        r#"
+mod vault {
+    pub struct Secret { private val: u64 }
+    impl Secret {
+        private fn make_secret() -> Self { Secret { val: 42u64 } }
+    }
+}
+fn main() -> i32 {
+    let _ = vault.Secret.make_secret();
+    0i32
+}
+"#,
+        &["E2271", "make_secret", "private"],
+    );
+    assert_check_rejects(
+        "private_receiver_inherent_method",
+        r#"
+mod vault {
+    pub struct Secret { private val: u64 }
+    impl Secret {
+        pub fn make() -> Self { Secret { val: 42u64 } }
+        private fn read_secret(*self) -> u64 { self.val.* }
+    }
+}
+fn main() -> i32 {
+    let s = vault.Secret.make();
+    s.read_secret().as(i32)
+}
+"#,
+        &["E2271", "read_secret", "private"],
+    );
+    assert_check_rejects(
+        "vec_package_private_reserve_slow",
+        r#"
+use std.collections.Vec;
+fn main() -> i32 {
+    var v = Vec<u64>.new();
+    let _ = v.reserve_slow(0usize, 0usize, 4usize) ! { _ => {} };
+    0i32
+}
+"#,
+        &["E2271", "reserve_slow", "package-private"],
+    );
+}
+
+#[test]
+fn issue_0278_pattern_then_and_guard_check_and_propagate_effect_rows() {
+    assert_check_rejects(
+        "then_pattern_undeclared_effect",
+        r#"
+effect ping() -> i32;
+fn supposedly_pure() -> i32 {
+    1i32 match {
+        _ and do { let x = ping(); x > 0i32 } is _ => 42i32,
+    }
+}
+fn main() -> i32 { supposedly_pure() }
+"#,
+        &["E2243", "ping"],
+    );
+    assert_check_rejects(
+        "nested_guard_undeclared_effect",
+        r#"
+effect ping() -> i32;
+fn bad() -> i32 {
+    (1i32, 2i32) match {
+        (1i32, _ if do { let _ = ping(); true }) => 42i32,
+        _ => 1i32,
+    }
+}
+fn main() -> i32 { bad() }
+"#,
+        &["E2243", "ping"],
+    );
+    assert_check_rejects(
+        "let_then_undeclared_effect",
+        r#"
+effect ping() -> i32;
+fn bad() -> i32 {
+    let _ and do { let _ = ping(); true } is _ = 1i32;
+    42i32
+}
+fn main() -> i32 { bad() }
+"#,
+        &["E2243", "ping"],
+    );
+    assert_check_rejects(
+        "top_level_guard_undeclared_effect",
+        r#"
+effect ping() -> i32;
+fn bad() -> i32 {
+    1i32 match {
+        _ if do { let _ = ping(); true } => 42i32,
+        _ => 0i32,
+    }
+}
+fn main() -> i32 { bad() }
+"#,
+        &["E2243", "ping"],
+    );
+    // Positive control: handled effect inside `Then` pattern runs under `# { ping() => resume(...) }`.
+    let positive = r#"
+effect ping() -> i32;
+fn main() -> i32 {
+    do {
+        1i32 match {
+            _ and do { let x = ping(); x > 0i32 } is true => 42i32,
+            _ => 0i32,
+        }
+    }# {
+        ping() => resume(1i32),
+    }
+}
+"#;
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        assert_eq!(build_and_run_opt("handled_then_pattern_effect", positive, opt), 42);
+    }
+}
+
+#[test]
+fn issue_0290_const_and_static_reject_linear_types() {
+    assert_check_rejects(
+        "module_const_linear",
+        r#"
+struct MustUse { tag: i32 }
+impl Linear for MustUse {}
+const C_LIN: MustUse = MustUse { tag: 21i32 };
+fn main() -> i32 { 0i32 }
+"#,
+        &["E7404", "Linear"],
+    );
+    assert_check_rejects(
+        "module_static_linear",
+        r#"
+struct MustUse { tag: i32 }
+impl Linear for MustUse {}
+static S_LIN: MustUse = MustUse { tag: 99i32 };
+fn main() -> i32 { 0i32 }
+"#,
+        &["E7404", "Linear"],
+    );
+    assert_check_rejects(
+        "local_const_linear",
+        r#"
+struct MustUse { tag: i32 }
+impl Linear for MustUse {}
+fn main() -> i32 {
+    const L_LIN: MustUse = MustUse { tag: 7i32 };
+    let MustUse { tag } = L_LIN;
+    tag
+}
+"#,
+        &["E7404", "Linear"],
     );
 }

@@ -1,7 +1,7 @@
 # Issue 0290: `const` and `static` Declarations Permit `Linear` Types — Arbitrary `Linear` Duplication and Permanent Abandonment
 
 - **Severity**: Sev-0 (Complete violation of `Linear` exact-once resource semantics: a single `const C: MustUse` can be consumed 0, 2, or N times, and `static S: MustUse` permanently abandons a `Linear` value with zero diagnostics)
-- **Status**: Open on `luna-s1-astra2` (`dev@f5b1ca64`)
+- **Status**: Resolved on `swarm/fix-elab` (rejected `Linear` types in module `const`, `static`, and local `const` declarations with `E7404`)
 - **Affected Subsystem**:
   - `compiler/fcu_elab/src/sigs.rs` / `compiler/fcu_elab/src/pipeline.rs` (`const` and `static` item validation omits checking whether the declared type is `Linear` / structurally `Linear`)
 

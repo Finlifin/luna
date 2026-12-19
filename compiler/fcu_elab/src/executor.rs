@@ -832,6 +832,24 @@ impl FcuElabExecutor {
             ty: resolved_ty,
             val: frozen_val,
         };
+        if resolved_ty != TermId::ANY_TYPE {
+            pt.ensure_protocol_impl_headers_for_term(resolved_ty, self);
+            if crate::sigs::is_type_linear(pt.fcu, resolved_ty, 0) {
+                let ty_str = crate::type_display::format_term(pt.fcu, resolved_ty);
+                let diag = pt.fcu.diags.emit(
+                    unit,
+                    file.file_id,
+                    item.span,
+                    Severity::Error,
+                    Some(7404),
+                    format!(
+                        "`const` declaration `{}` cannot have `Linear` type `{ty_str}`",
+                        item.name
+                    ),
+                );
+                return Err(ElabError::Failed(diag));
+            }
+        }
         pt.fcu.decls.consts.publish(decl.0, cv);
         pt.fcu.deps.set_fingerprint(
             Dependee::ConstVal(decl),
@@ -853,6 +871,24 @@ impl FcuElabExecutor {
         };
         let scope = TypeEvalScope::new();
         let static_ty = eval_type_expr(self, pt, &file, *ty, &scope)?;
+        if static_ty != TermId::ANY_TYPE {
+            pt.ensure_protocol_impl_headers_for_term(static_ty, self);
+            if crate::sigs::is_type_linear(pt.fcu, static_ty, 0) {
+                let ty_str = crate::type_display::format_term(pt.fcu, static_ty);
+                let diag = pt.fcu.diags.emit(
+                    unit,
+                    file.file_id,
+                    item.span,
+                    Severity::Error,
+                    Some(7404),
+                    format!(
+                        "`static` declaration `{}` cannot have `Linear` type `{ty_str}`",
+                        item.name
+                    ),
+                );
+                return Err(ElabError::Failed(diag));
+            }
+        }
 
         // Register canonical global runtime origin for `&STATIC`.
         let _gid = pt

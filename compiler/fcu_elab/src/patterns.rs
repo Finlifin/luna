@@ -2610,10 +2610,28 @@ pub fn elaborate_pattern(
         }
         OwnedPatternKind::Then(p1, expr_id, p2) => {
             let e1 = elaborate_pattern(exec, elab, file, *p1, scrutinee_ty, mutable)?;
-            let (ir_e, next_ty) = elaborate_expr(exec, elab, file, *expr_id, None)?;
-            let e2 = elaborate_pattern(exec, elab, file, *p2, next_ty, mutable)?;
-            let pat_ir = elab.body.pat_then(e1.pat_id, ir_e, e2.pat_id, span);
-            Ok(ElabPattern::approx(pat_ir, e1.pa_pat))
+            // The computed expression and subsequent sub-pattern operate on a fresh value,
+            // never on an outer `as whole` observational scrutinee (DR-0020).
+            let prev_whole = std::mem::replace(&mut elab.pattern_whole_binding_depth, 0);
+            let then_res = (|| -> ElabResult<ElabPattern> {
+                let (ir_e, next_ty) = elaborate_expr(exec, elab, file, *expr_id, None)?;
+                let (val_ty, req_ops, _) =
+                    crate::exprs::collect_computation_effects_and_result(elab.pool(), next_ty);
+                if !req_ops.is_empty()
+                    && !(elab.expected_return_ty.is_none() && !elab.captures.is_empty())
+                {
+                    crate::exprs::check_effect_ops_allowed(
+                        elab,
+                        &req_ops,
+                        file.expr(*expr_id).span,
+                    )?;
+                }
+                let e2 = elaborate_pattern(exec, elab, file, *p2, val_ty, mutable)?;
+                let pat_ir = elab.body.pat_then(e1.pat_id, ir_e, e2.pat_id, span);
+                Ok(ElabPattern::approx(pat_ir, e1.pa_pat))
+            })();
+            elab.pattern_whole_binding_depth = prev_whole;
+            then_res
         }
         OwnedPatternKind::Not(inner_id) => {
             let tmp_loc = elab.alloc_local(
@@ -2993,13 +3011,29 @@ pub fn elaborate_pattern(
         OwnedPatternKind::Guard(inner_id, guard_expr) => {
             let inner = elaborate_pattern(exec, elab, file, *inner_id, scrutinee_ty, mutable)?;
             let boolean = TypeRef::from_closed(TermId::BOOL);
-            let (g_expr, guard_ty) = elaborate_expr(exec, elab, file, *guard_expr, Some(boolean))?;
-            let value_ty = crate::exprs::unwrap_computation(elab.pool(), guard_ty);
-            crate::exprs::unify_expected(elab, value_ty, boolean, file.expr(*guard_expr).span)?;
-            Ok(ElabPattern::approx(
-                elab.body.pat_guard(inner.pat_id, g_expr, span),
-                inner.pa_pat,
-            ))
+            let prev_whole = std::mem::replace(&mut elab.pattern_whole_binding_depth, 0);
+            let guard_res = (|| -> ElabResult<ElabPattern> {
+                let (g_expr, guard_ty) =
+                    elaborate_expr(exec, elab, file, *guard_expr, Some(boolean))?;
+                let (value_ty, req_ops, _) =
+                    crate::exprs::collect_computation_effects_and_result(elab.pool(), guard_ty);
+                if !req_ops.is_empty()
+                    && !(elab.expected_return_ty.is_none() && !elab.captures.is_empty())
+                {
+                    crate::exprs::check_effect_ops_allowed(
+                        elab,
+                        &req_ops,
+                        file.expr(*guard_expr).span,
+                    )?;
+                }
+                crate::exprs::unify_expected(elab, value_ty, boolean, file.expr(*guard_expr).span)?;
+                Ok(ElabPattern::approx(
+                    elab.body.pat_guard(inner.pat_id, g_expr, span),
+                    inner.pa_pat,
+                ))
+            })();
+            elab.pattern_whole_binding_depth = prev_whole;
+            guard_res
         }
         OwnedPatternKind::Ref(inner_id) => {
             let pointee = ref_pattern_pointee(exec, elab, scrutinee_ty, pat.span)?;

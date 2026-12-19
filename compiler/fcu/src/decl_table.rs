@@ -476,6 +476,8 @@ bitflags! {
         const IS_LOCAL_IMPL              = 1 << 26;
         /// Function signature implemented by case arms in its lexical scope.
         const HAS_CASE_BODY              = 1 << 27;
+        /// Declaration explicitly marked `private` (restricted to declaring module subtree).
+        const IS_PRIVATE                 = 1 << 28;
     }
 }
 

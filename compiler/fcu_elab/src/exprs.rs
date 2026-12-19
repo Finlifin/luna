@@ -150,7 +150,7 @@ pub(crate) fn unwrap_computation(pool: &semantic_pool::SemanticPool, tr: TypeRef
 /// Walk all adjacent `Computation` layers of `tr` without a fixed depth cap, preserving every
 /// full `(DeclId, args)` occurrence (without deduplication) and stopping at any non-`Computation`
 /// qualifier or type (such as `ErrorResult`, `Optional`, or `Function`).
-fn collect_computation_effects_and_result(
+pub(crate) fn collect_computation_effects_and_result(
     pool: &semantic_pool::SemanticPool,
     tr: TypeRef,
 ) -> (
@@ -1009,8 +1009,9 @@ pub fn elaborate_expr(
         return Err(ElabError::Failed(diag));
     }
     elab.expr_depth += 1;
-    // Patterns in a guard or embedded expression have their own bindings.
+    // Patterns in a guard or embedded expression have their own bindings and ownership context.
     let enclosing_alternatives = elab.or_pat_bindings.take();
+    let enclosing_whole_depth = std::mem::replace(&mut elab.pattern_whole_binding_depth, 0);
     let inner_expected = expected.map(|exp| {
         let unwrapped = unwrap_computation(elab.pool(), exp);
         if matches!(
@@ -1023,6 +1024,7 @@ pub fn elaborate_expr(
         }
     });
     let res = elaborate_expr_guarded(exec, elab, file, expr_id, inner_expected);
+    elab.pattern_whole_binding_depth = enclosing_whole_depth;
     elab.or_pat_bindings = enclosing_alternatives;
     elab.expr_depth -= 1;
     // Specification expressions still owe AsCell at a view boundary.
@@ -1961,6 +1963,23 @@ fn elaborate_expr_guarded(
                     .filter(|t| t.core != TermId::ANY_TYPE)
                     .unwrap_or(init_val_ty)
             };
+            if decl.comptime && !elab.undo.in_speculative_probe() && bind_ty.core != TermId::ANY_TYPE {
+                elab.pt
+                    .ensure_protocol_impl_headers_for_term(bind_ty.core, exec);
+                let local_linear = matches!(elab.pool().view(bind_ty.core), TermData::Nominal { decl: nd, .. }
+                    if elab.pt.fcu.protocols.linear_trait.is_some_and(|lt| {
+                        !elab.local_impl_overlay.candidates(lt, fcu::TypeHeadKey::nominal(nd)).is_empty()
+                    }));
+                if local_linear || crate::sigs::is_type_linear(elab.pt.fcu, bind_ty.core, 0) {
+                    let ty_str = elab.format_type_ref(bind_ty);
+                    let diag = elab.emit_error(
+                        span,
+                        Some(7404),
+                        format!("local `const` binding cannot have `Linear` type `{ty_str}`"),
+                    );
+                    return Err(ElabError::Failed(diag));
+                }
+            }
             // Reject runtime `let`/`var` bindings holding comptime-only types
             // (`Type`, `Integer`, `meta.*`, CMTT code values `< ... |- ... >`, comptime-only
             // structs/newtypes, etc.), including when erased into `Any` (`var q: Any = get_code()`).
@@ -2120,13 +2139,29 @@ fn elaborate_expr_guarded(
                     let uninit_before_pat_extras = elab.uninit_locals.clone();
                     let guard_e = match decl.guard {
                         Some(g) => {
-                            let (ge, _) = elaborate_expr(
+                            let (ge, gty) = elaborate_expr(
                                 exec,
                                 elab,
                                 file,
                                 g,
                                 Some(TypeRef::from_closed(TermId::BOOL)),
                             )?;
+                            if !elab.undo.in_speculative_probe() {
+                                let (gval_ty, req_ops, _) =
+                                    collect_computation_effects_and_result(elab.pool(), gty);
+                                if !req_ops.is_empty()
+                                    && !(elab.expected_return_ty.is_none()
+                                        && !elab.captures.is_empty())
+                                {
+                                    check_effect_ops_allowed(elab, &req_ops, file.expr(g).span)?;
+                                }
+                                unify_expected(
+                                    elab,
+                                    gval_ty,
+                                    TypeRef::from_closed(TermId::BOOL),
+                                    file.expr(g).span,
+                                )?;
+                            }
                             ge
                         }
                         None => ExprId::NONE,
@@ -6754,7 +6789,13 @@ fn elaborate_match_expr(
                     Some(TypeRef::from_closed(TermId::BOOL)),
                 )?;
                 if !elab.undo.in_speculative_probe() {
-                    let gval_ty = unwrap_computation(elab.pool(), gty);
+                    let (gval_ty, req_ops, _) =
+                        collect_computation_effects_and_result(elab.pool(), gty);
+                    if !req_ops.is_empty()
+                        && !(elab.expected_return_ty.is_none() && !elab.captures.is_empty())
+                    {
+                        check_effect_ops_allowed(elab, &req_ops, file.expr(g).span)?;
+                    }
                     unify_expected(
                         elab,
                         gval_ty,
@@ -7918,7 +7959,7 @@ fn effect_ops_fit_in(
     Ok(())
 }
 
-fn check_effect_ops_allowed(
+pub(crate) fn check_effect_ops_allowed(
     elab: &mut UnitElab<'_, '_, '_>,
     req_ops: &[(DeclId, SmallVec<[TermId; 4]>)],
     span: SourceSpan,
@@ -7930,10 +7971,21 @@ fn check_effect_ops_allowed(
         elab.handled_effect_ops.iter().cloned().collect();
     let mut has_symbolic_row = false;
     if let Some(exp_ret) = elab.expected_return_ty {
-        let (_, ret_ops, sym_tail) = collect_computation_effects_and_result(elab.pool(), exp_ret);
-        has_symbolic_row = sym_tail;
-        for (decl, args) in ret_ops {
-            allowed_ops.push(crate::unit_elab::HandledEffectEntry::exact(decl, args));
+        let mut cur = exp_ret;
+        for _ in 0..8 {
+            let (inner, ret_ops, sym_tail) =
+                collect_computation_effects_and_result(elab.pool(), cur);
+            has_symbolic_row |= sym_tail;
+            for (decl, args) in ret_ops {
+                allowed_ops.push(crate::unit_elab::HandledEffectEntry::exact(decl, args));
+            }
+            match elab.pool().view(inner.core) {
+                TermData::ErrorResult { result, .. }
+                | TermData::DeferredErrorResult { result, .. } => {
+                    cur = TypeRef::new(result, inner.env);
+                }
+                _ => break,
+            }
         }
     }
     if has_symbolic_row {
@@ -8070,6 +8122,59 @@ fn collect_comp_effects_from_term(
     join_effect_occurrences(out, &ops);
 }
 
+fn push_pattern_exprs_for_effects<'a, A: smallvec::Array<Item = ExprId>>(
+    pat_view: impl Fn(body_ir::PatId) -> body_ir::PatView<'a>,
+    pat: body_ir::PatId,
+    stack: &mut SmallVec<A>,
+) {
+    if pat.is_none() {
+        return;
+    }
+    let mut pats: SmallVec<[body_ir::PatId; 16]> = smallvec::smallvec![pat];
+    while let Some(p) = pats.pop() {
+        if p.is_none() {
+            continue;
+        }
+        match pat_view(p) {
+            body_ir::PatView::Then { first, value, next } => {
+                stack.push(value);
+                pats.push(first);
+                pats.push(next);
+            }
+            body_ir::PatView::Guard { pattern, condition } => {
+                stack.push(condition);
+                pats.push(pattern);
+            }
+            body_ir::PatView::Binding { inner, .. }
+            | body_ir::PatView::Observe { inner, .. }
+            | body_ir::PatView::OptionalPresent(inner)
+            | body_ir::PatView::ErrorResult { inner, .. }
+            | body_ir::PatView::Remap { pattern: inner, .. } => {
+                pats.push(inner);
+            }
+            body_ir::PatView::Tuple(items)
+            | body_ir::PatView::TypeTuple(items)
+            | body_ir::PatView::Or(items)
+            | body_ir::PatView::Record { fields: items, .. }
+            | body_ir::PatView::Variant { fields: items, .. }
+            | body_ir::PatView::NominalType { fields: items, .. }
+            | body_ir::PatView::NormalForm {
+                arguments: items, ..
+            } => {
+                for item in items.iter() {
+                    pats.push(item);
+                }
+            }
+            body_ir::PatView::AnonRecord(fields) => {
+                for (_, item) in fields.iter() {
+                    pats.push(item);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 fn collect_body_unhandled_effects(
     body: &body_ir::BodyIrBuilder,
     fcu: &fcu::Fcu,
@@ -8139,6 +8244,7 @@ fn collect_body_unhandled_effects(
                 join_effect_occurrences(out, &residual);
                 for h in handlers.iter() {
                     for arm in h.arms() {
+                        push_pattern_exprs_for_effects(|p| body.pat_view(p), arm.pattern, &mut stack);
                         stack.push(arm.guard);
                         stack.push(arm.body);
                     }
@@ -8190,9 +8296,16 @@ fn collect_body_unhandled_effects(
             } => {
                 stack.push(value);
                 for arm in body_ir::ExprView::match_arms(arms_raw) {
+                    push_pattern_exprs_for_effects(|p| body.pat_view(p), arm.pattern, &mut stack);
                     stack.push(arm.guard);
                     stack.push(arm.body);
                 }
+            }
+            body_ir::ExprView::CallPrep { statements, result } => {
+                for s in statements.iter() {
+                    stack.push(s);
+                }
+                stack.push(result);
             }
             body_ir::ExprView::CallSimple { callee, arguments } => {
                 collect_comp_effects_from_term(pool, body.expr_ty(e).core, out);
@@ -8228,11 +8341,12 @@ fn collect_body_unhandled_effects(
                 }
             }
             body_ir::ExprView::LetPattern {
+                pattern,
                 value,
                 guard,
                 otherwise,
-                ..
             } => {
+                push_pattern_exprs_for_effects(|p| body.pat_view(p), pattern, &mut stack);
                 stack.push(value);
                 stack.push(guard);
                 stack.push(otherwise);
@@ -8570,7 +8684,13 @@ fn elaborate_effect_handle_expr(
                     Some(TypeRef::from_closed(TermId::BOOL)),
                 )?;
                 if !elab.undo.in_speculative_probe() {
-                    let gval_ty = unwrap_computation(elab.pool(), gty);
+                    let (gval_ty, req_ops, _) =
+                        collect_computation_effects_and_result(elab.pool(), gty);
+                    if !req_ops.is_empty()
+                        && !(elab.expected_return_ty.is_none() && !elab.captures.is_empty())
+                    {
+                        check_effect_ops_allowed(elab, &req_ops, file.expr(g).span)?;
+                    }
                     unify_expected(
                         elab,
                         gval_ty,
@@ -12501,10 +12621,31 @@ fn elaborate_call_expr(
 
             let target_inf = elab.inf.frozen(TypeRef::from_closed(target_ty));
             let inherent = inherent_members(elab, target_inf, method_sym);
-            let inherent_method =
-                select_inherent_member_matching_phase(exec, elab, &inherent, target_ty, span)?;
+            let visible_inherent: Vec<DeclId> = inherent
+                .iter()
+                .copied()
+                .filter(|&m| is_inherent_member_visible(elab, m))
+                .collect();
+            let invisible_inherent_candidate =
+                if visible_inherent.len() < inherent.len() {
+                    let invisible: Vec<DeclId> = inherent
+                        .iter()
+                        .copied()
+                        .filter(|&m| !is_inherent_member_visible(elab, m))
+                        .collect();
+                    select_inherent_member(exec, elab, &invisible, target_ty, span)?
+                } else {
+                    None
+                };
+            let inherent_method = select_inherent_member_matching_phase(
+                exec,
+                elab,
+                &visible_inherent,
+                target_ty,
+                span,
+            )?;
             let inherent_any_phase = if inherent_method.is_none() {
-                select_inherent_member(exec, elab, &inherent, target_ty, span)?
+                select_inherent_member(exec, elab, &visible_inherent, target_ty, span)?
             } else {
                 inherent_method
             };
@@ -12652,6 +12793,11 @@ fn elaborate_call_expr(
                 )?
                 .or(inherent_any_phase),
             };
+            if target_method.is_none()
+                && let Some(invis) = invisible_inherent_candidate
+            {
+                check_inherent_member_visibility(elab, invis, span)?;
+            }
             // Lexical capability lookup for generic type parameters (`T.decode_json_raw(...)`
             // where `requires T :- JsonDecode`): resolve associated methods on bounded traits!
             let mut rigid_self_override: Option<TermId> = None;
@@ -13156,6 +13302,7 @@ fn elaborate_call_expr(
         let mut search_ty = recv_ty.core;
         let mut target_method = None;
         let mut wrong_phase_inherent: Option<(DeclId, TermId)> = None;
+        let mut invisible_inherent_match: Option<DeclId> = None;
         let source = elab.trait_sources.get(&(range, method_sym)).copied();
         if let Some(interface) = source {
             let phase = if elab.modal.contains(UnitModalFlags::IN_COMPTIME) {
@@ -13294,14 +13441,33 @@ fn elaborate_call_expr(
             }
             let search_inf = elab.inf.frozen(TypeRef::from_closed(search_ty));
             let inherent = inherent_members(elab, search_inf, method_sym);
-            if let Some(m) =
-                select_inherent_member_matching_phase(exec, elab, &inherent, search_ty, span)?
-            {
+            let visible_inherent: Vec<DeclId> = inherent
+                .iter()
+                .copied()
+                .filter(|&m| is_inherent_member_visible(elab, m))
+                .collect();
+            if invisible_inherent_match.is_none() && visible_inherent.len() < inherent.len() {
+                let invisible: Vec<DeclId> = inherent
+                    .iter()
+                    .copied()
+                    .filter(|&m| !is_inherent_member_visible(elab, m))
+                    .collect();
+                invisible_inherent_match =
+                    select_inherent_member(exec, elab, &invisible, search_ty, span)?;
+            }
+            if let Some(m) = select_inherent_member_matching_phase(
+                exec,
+                elab,
+                &visible_inherent,
+                search_ty,
+                span,
+            )? {
                 target_method = Some(m);
                 break;
             }
             if wrong_phase_inherent.is_none()
-                && let Some(m) = select_inherent_member(exec, elab, &inherent, search_ty, span)?
+                && let Some(m) =
+                    select_inherent_member(exec, elab, &visible_inherent, search_ty, span)?
             {
                 wrong_phase_inherent = Some((m, search_ty));
             }
@@ -13332,6 +13498,11 @@ fn elaborate_call_expr(
         {
             target_method = Some(m);
             search_ty = matched_ty;
+        }
+        if target_method.is_none()
+            && let Some(invis) = invisible_inherent_match
+        {
+            check_inherent_member_visibility(elab, invis, span)?;
         }
 
         if let Some(method_decl) = target_method {
@@ -18573,6 +18744,13 @@ fn finish_decl_call_with_positionals(
     // Direct algebraic effect operation invocation (`pub effect op(...) -> R;`):
     // emit `BodyIr::EffectRequest` instead of a function call!
     if meta.is_some_and(|m| matches!(m.kind, DeclKind::Effect | DeclKind::EffectOp)) {
+        if !elab.undo.in_speculative_probe()
+            && !elab.modal.contains(UnitModalFlags::IN_COMPTIME)
+            && !(elab.expected_return_ty.is_none() && !elab.captures.is_empty())
+        {
+            let req_args: SmallVec<[TermId; 4]> = frozen_core_inputs.iter().copied().collect();
+            check_effect_ops_allowed(elab, &[(decl, req_args)], span)?;
+        }
         elab.body.header.flags |= BodyFlags::HAS_EFFECTS;
         let arg_exprs: SmallVec<[ExprId; 8]> = pre_args.iter().map(|&(e, _)| e).collect();
         let op_args = elab
@@ -20520,12 +20698,33 @@ fn elaborate_projection_inner(
         }
         let target_inf = elab.inf.frozen(TypeRef::from_closed(target_ty));
         let inherent = inherent_members(elab, target_inf, field_sym);
-        let assoc_decl = match select_inherent_member(exec, elab, &inherent, target_ty, span)? {
+        let visible_inherent: Vec<DeclId> = inherent
+            .iter()
+            .copied()
+            .filter(|&m| is_inherent_member_visible(elab, m))
+            .collect();
+        let invisible_inherent_candidate = if visible_inherent.len() < inherent.len() {
+            let invisible: Vec<DeclId> = inherent
+                .iter()
+                .copied()
+                .filter(|&m| !is_inherent_member_visible(elab, m))
+                .collect();
+            select_inherent_member(exec, elab, &invisible, target_ty, span)?
+        } else {
+            None
+        };
+        let assoc_decl = match select_inherent_member(exec, elab, &visible_inherent, target_ty, span)?
+        {
             Some(m) => Some(m),
             None => {
                 resolve_trait_member(exec, elab, target_inf, field_sym, Some((target_ty, span)))?
             }
         };
+        if assoc_decl.is_none()
+            && let Some(invis) = invisible_inherent_candidate
+        {
+            check_inherent_member_visibility(elab, invis, span)?;
+        }
         if let Some(member_decl) = assoc_decl {
             return elaborate_decl_ref(exec, elab, member_decl, expected, span);
         }
@@ -21940,6 +22139,59 @@ pub(crate) fn check_union_access(
         Some(2272),
         format!("{action} requires an `unsafe` block or function"),
     );
+    Err(ElabError::Failed(diag))
+}
+
+/// Returns `true` when inherent member `decl` is accessible from `(elab.pkg, elab.module)`
+/// under Flurry's three-tier visibility model (`pub`, default package-private, `private`).
+pub(crate) fn is_inherent_member_visible(elab: &UnitElab<'_, '_, '_>, decl: DeclId) -> bool {
+    let Some(meta) = elab.pt.fcu.decls.meta(decl) else {
+        return true;
+    };
+    if meta.flags.contains(DeclFlags::IS_PUBLIC)
+        || meta.flags.contains(DeclFlags::IS_SYNTHETIC)
+        || meta.flags.contains(DeclFlags::IS_LOCAL_IMPL)
+    {
+        return true;
+    }
+    if meta.flags.contains(DeclFlags::IS_PRIVATE) {
+        elab.pkg == meta.pkg && is_module_within_subtree(elab.pt.fcu, elab.module, meta.module)
+    } else {
+        elab.pkg == meta.pkg
+    }
+}
+
+/// Emit `E2271` if inherent member `decl` is not accessible from `(elab.pkg, elab.module)`.
+pub(crate) fn check_inherent_member_visibility(
+    elab: &mut UnitElab<'_, '_, '_>,
+    decl: DeclId,
+    span: SourceSpan,
+) -> ElabResult<()> {
+    if elab.undo.in_speculative_probe() || is_inherent_member_visible(elab, decl) {
+        return Ok(());
+    }
+    let Some(meta) = elab.pt.fcu.decls.meta(decl).copied() else {
+        return Ok(());
+    };
+    let member_name = elab.pool().sym_str(meta.name).to_string();
+    let message = if meta.flags.contains(DeclFlags::IS_PRIVATE) {
+        format!("inherent member `{member_name}` is private")
+    } else {
+        let pkg_name = elab
+            .pt
+            .fcu
+            .packages
+            .package_name(meta.pkg)
+            .and_then(|s| elab.pool().try_sym_str(s))
+            .map(str::to_string);
+        match pkg_name {
+            Some(pkg) => {
+                format!("inherent member `{member_name}` is package-private to package `{pkg}`")
+            }
+            None => format!("inherent member `{member_name}` is package-private"),
+        }
+    };
+    let diag = elab.emit_error(span, Some(2271), message);
     Err(ElabError::Failed(diag))
 }
 
@@ -33348,9 +33600,16 @@ fn infer_open_instance_return_ty(
             } => {
                 stack.push(value);
                 for arm in body_ir::ExprView::match_arms(arms_raw) {
+                    push_pattern_exprs_for_effects(|p| body.pat_view(p), arm.pattern, &mut stack);
                     stack.push(arm.guard);
                     stack.push(arm.body);
                 }
+            }
+            body_ir::ExprView::CallPrep { statements, result } => {
+                for s in statements.iter() {
+                    stack.push(s);
+                }
+                stack.push(result);
             }
             body_ir::ExprView::EffectHandle {
                 computation,
@@ -33360,6 +33619,7 @@ fn infer_open_instance_return_ty(
                 stack.push(computation);
                 for h in handlers.iter() {
                     for arm in h.arms() {
+                        push_pattern_exprs_for_effects(|p| body.pat_view(p), arm.pattern, &mut stack);
                         stack.push(arm.guard);
                         stack.push(arm.body);
                     }
@@ -34888,6 +35148,7 @@ fn body_expr_may_exit_early(body: &body_ir::BodyIrBuilder, root: ExprId) -> bool
                 stack.push(computation);
                 for h in handlers.iter() {
                     for arm in h.arms() {
+                        push_pattern_exprs_for_effects(|p| body.pat_view(p), arm.pattern, &mut stack);
                         stack.push(arm.guard);
                         stack.push(arm.body);
                     }

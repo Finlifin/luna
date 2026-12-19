@@ -358,6 +358,7 @@ pub fn ingest_packages_into(
                         let name_str = item.ident.name.to_string();
                         let name_sym = fcu.pool.intern_sym(ThreadId::MAIN, &name_str);
                         let is_public = file_in.hir.is_public(ow);
+                        let is_private = file_in.hir.is_private(ow);
                         let is_raw_named_impl = file_in.hir.impl_name(ow).is_some()
                             || file_in.hir.derive_name(ow).is_some();
                         let mounted_target_mod = if is_raw_named_impl && !is_public {
@@ -381,6 +382,7 @@ pub fn ingest_packages_into(
                         let (kind, mut flags, boundary) = classify_hir_item(
                             item,
                             is_public,
+                            is_private,
                             is_named_impl,
                             parent_raw.is_some(),
                             parent_is_trait,
@@ -1295,6 +1297,7 @@ fn compute_file_owner_modules<'hir>(
 fn classify_hir_item(
     item: &hir::Item<'_>,
     is_public: bool,
+    is_private: bool,
     is_named_impl: bool,
     has_parent: bool,
     parent_is_trait: bool,
@@ -1303,6 +1306,9 @@ fn classify_hir_item(
     let mut flags = DeclFlags::empty();
     if is_public {
         flags |= DeclFlags::IS_PUBLIC;
+    }
+    if is_private {
+        flags |= DeclFlags::IS_PRIVATE;
     }
     if is_named_impl {
         flags |= DeclFlags::NAMED_IMPL;
