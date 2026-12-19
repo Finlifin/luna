@@ -51,7 +51,7 @@ pub use scroll.{ScrollAxis, ScrollBar, ScrollGeometry, ScrollInput, ScrollState,
 
 pub mod canvas_view;
 
-pub use canvas_view.{CanvasConfig, CanvasEvent, CanvasFrame, CanvasSurface, CanvasView}
+pub use canvas_view.{CanvasConfig, CanvasEvent, CanvasFrame, CanvasSurface, CanvasView, Image, ImageFit}
 pub use viewport.Viewport;
 
 pub use desktop.{DesktopController, DesktopSession}
@@ -156,3 +156,6 @@ pub use silver_text.{GlyphAtlas, TextRope, TextShaper, TextStyle}
 pub use silver_window.{KeyCode, KeyModifiers, PlatformKind, PointerButton, WindowConfig, WindowEvent, WindowId, WindowManager, window_config}
 
 pub use wgpu_kit.LinearColor;
+
+pub mod workspace;
+pub use workspace.{PageStack, Splitter}

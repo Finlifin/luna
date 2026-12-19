@@ -6,7 +6,7 @@ pub mod data;
 pub use calendar.{Date, Month}
 pub use data.{Bars, Viewport}
 pub use forms.{Edit, EditBuffer, FieldKind}
-pub use widgets.{ActionStyle, Mark, Metrics, Palette, SegmentStyle, Tone}
+pub use widgets.{ActionStyle, Icon, Mark, Metrics, Palette, SegmentStyle, Tone}
 
 pub mod popups;
 pub use popups.{ComboBox, Menu}

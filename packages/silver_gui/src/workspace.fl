@@ -1,0 +1,144 @@
+use dsl.{UiChildren, UiNode, hbox, vbox}
+use interaction.Interaction;
+use runtime.WidgetEvent;
+use scroll.ScrollAxis;
+use silver_layout.{Dimension, Size, Vec2}
+use std.prelude.*;
+use wgpu_kit.LinearColor;
+
+pub struct Splitter {
+    pub axis: ScrollAxis,
+    pub ratio: f32 = 0.5f32,
+    pub minimum: f32 = 48.0f32,
+    pub thickness: f32 = 6.0f32,
+    drag: ?Vec2 = null,
+    armed: bool = false,
+}
+
+derive Clone, Copy for Splitter;
+
+impl Splitter {
+    pub pure fn new(axis: ScrollAxis, .minimum: f32 = 48.0f32, .ratio: f32 = 0.5f32) -> Self {
+        Splitter { axis: axis, minimum: minimum, ratio: ratio }
+    }
+    pub pure fn extent(self, size: Size) -> f32 {
+        let room = (self.axis.length(size) - self.thickness.max(0.0f32)).max(0.0f32);
+        let min = self.minimum.max(0.0f32).min(room * 0.5f32);
+        (room * self.ratio).max(min).min(room - min)
+    }
+
+    -- Feed press_tag before pointer_down. Movement remains relative to the
+    -- grab point, even if the split is nested in a translated viewport.
+    pub fn input(*self, tag: u32, size: Size, event: WidgetEvent) -> bool {
+        event match {
+            .press_tag(id) => {
+                self.armed.* = id.contains(tag);
+                self.drag.* = null;
+            },
+            .pointer_down(pos) if self.armed.* => {
+                self.drag.* = Vec2.new(self.axis.*.along(pos), self.*.extent(size));
+            },
+            .pointer_move(pos) => {
+                let start? = self.drag.* else { return false; }
+                let room = self.axis.*.length(size) - self.thickness.*.max(0.0f32);
+                return false while room <= 0.0f32;
+                let old = self.*.extent(size);
+                self.ratio.* = (start.y + self.axis.*.along(pos) - start.x) / room;
+                let now = self.*.extent(size);
+                self.ratio.* = now / room;
+                return old != now;
+            },
+            .pointer_up(_) => {
+                self.drag.* = null;
+                self.armed.* = false;
+            },
+            _ => {},
+        }
+        false
+    }
+
+    pub fn panes(self, tag: u32, size: Size, ink: LinearColor, a: UiNode, b: UiNode) -> &a &b UiNode {
+        let w = Dimension.px(size.width);
+        let h = Dimension.px(size.height);
+        let n = self.extent(size);
+        let gap = self.thickness.max(0.0f32).min(self.axis.length(size));
+        let tail = Dimension.px((self.axis.length(size) - gap - n).max(0.0f32));
+        let rule = Interaction { role: .separator, focusable: false }
+        if self.axis == .horizontal {
+            return hbox {
+                width: w,
+                height: h,
+                vbox { width: Dimension.px(n), height: h, clip: true, a },
+                hbox { width: Dimension.px(gap), height: h, tag: tag, bg: ink, interaction: rule },
+                vbox { width: tail, height: h, clip: true, b },
+            }
+        }
+        vbox {
+            width: w,
+            height: h,
+            vbox { height: Dimension.px(n), width: w, clip: true, a },
+            hbox { height: Dimension.px(gap), width: w, tag: tag, bg: ink, interaction: rule },
+            vbox { height: tail, width: w, clip: true, b },
+        }
+    }
+}
+
+pub struct PageStack {
+    pub index: usize = 0usize,
+    back: Vec<usize>,
+    forward: Vec<usize>,
+}
+
+impl PageStack {
+    pub fn new() -> Self = PageStack { back: Vec<usize>.new(), forward: Vec<usize>.new() }
+
+    pub fn show(*self, page: usize)
+    where
+        outcomes
+            modify(self) and read(.heap) and write(.heap) and kill(.heap) and kill(self.back.buffer()) and kill(self.forward.buffer()) and system(),
+    {
+        return while page == self.index.*;
+        self.forward.clear();
+        self.back.push(self.index.*);
+        self.index.* = page;
+    }
+
+    pub fn navigate(*self, forward: bool) -> bool
+    where
+        outcomes
+            modify(self) and read(.heap) and write(.heap) and kill(.heap) and kill(self.back.buffer()) and kill(self.forward.buffer()) and system(),
+    {
+        let page? = if forward { self.forward.pop() } else { self.back.pop() } else { return false; }
+        if forward {
+            self.back.push(self.index.*);
+        } else {
+            self.forward.push(self.index.*);
+        }
+        self.index.* = page;
+        true
+    }
+
+    pub fn active(*self, pages: UiChildren) -> &pages ?UiNode {
+        var nodes = pages;
+        nodes.items.swap_remove(self.index.*)
+    }
+}
+
+test split_drag_and_page_history {
+    var split = Splitter { axis: .horizontal }
+    let size = Size.new(306.0f32, 60.0f32);
+    let _ = split.input(4u32, size, .press_tag(4u32));
+    let _ = split.input(4u32, size, .pointer_down(Vec2.new(418.0f32, 10.0f32)));
+    assert(split.input(4u32, size, .pointer_move(Vec2.new(28.0f32, 20.0f32))));
+    assert(split.extent(size) == 48.0f32);
+    let _ = split.input(4u32, size, .pointer_up(Vec2.new(28.0f32, 20.0f32)));
+    assert(not split.input(4u32, size, .pointer_move(Vec2.new(28.0f32, 20.0f32))));
+    var pages = PageStack.new();
+    pages.show(3usize);
+    pages.show(10usize);
+    assert(pages.navigate(false) and pages.index == 3usize);
+    assert(pages.navigate(true) and pages.index == 10usize);
+    assert(pages.navigate(false));
+    pages.show(8usize);
+    assert(not pages.navigate(true));
+}

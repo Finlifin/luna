@@ -558,3 +558,92 @@ impl Palette {
         Overlay.dialog(viewport, Size.new(width, 184.0f32), cancel.id).wrap(base, body, .scrim = linear_rgb(0u32).with_alpha(0.46f32))
     }
 }
+
+pub enum Icon {
+    back,
+    forward,
+    up,
+    down,
+    close,
+    more,
+    add,
+    remove,
+    check,
+    search,
+    refresh,
+    star,
+}
+
+derive Clone, Copy, Eq for Icon;
+
+impl Icon {
+    pub pure fn glyph(self) -> str =
+        self match {
+            .back => "←",
+            .forward => "→",
+            .up => "↑",
+            .down => "↓",
+            .close => "×",
+            .more => "…",
+            .add => "+",
+            .remove => "−",
+            .check => "✓",
+            .search => "⌕",
+            .refresh => "↻",
+            .star => "★",
+        }
+}
+
+impl Palette {
+    pub fn icon(self, icon: Icon, size: u16) -> #[theme_ctx] UiNode {
+        label {
+            icon.glyph(),
+            width: px(size.as(f32) * 1.5f32),
+            height: px(size.as(f32) * 1.5f32),
+            font_px: size,
+            single_line: true,
+            text_align: 0.5f32,
+            color: linear_rgb(self.ink),
+            interaction: Interaction { role: .image },
+        }#
+    }
+
+    pub fn toolbar(self, width: f32, items: UiChildren) -> &items UiNode {
+        hbox {
+            width: px(width),
+            height: px(self.metrics.height + 12.0f32),
+            gap: 6.0f32,
+            padding: 6.0f32,
+            bg: linear_rgb(self.subtle),
+            align_items: AlignItems.center,
+            clip: true,
+            items,
+        }
+    }
+
+    pub fn tab_view(self, titles: Slice<str>, selected: usize, width: f32, height: f32, first: u32, page: UiNode) -> #[theme_ctx] &page UiNode {
+        let mut_width = width / titles.len().max(1usize).as(f32);
+        var tabs = UiChildren.new();
+        for i in 0usize..titles.len() {
+            let tab = self.action(titles[i].*, if selected == i { .secondary } else { .plain }, mut_width, .tag = first + i.as(u32))#;
+            tabs.push(tab.interactive(Interaction { role: .tab, checked: selected == i }));
+        }
+        vbox {
+            width: px(width),
+            height: px(height),
+            gap: 8.0f32,
+            clip: true,
+            hbox { width: px(width), height: px(self.metrics.height), interaction: Interaction { scope: true }, tabs },
+            page,
+        }
+    }
+
+    pub fn spinner(self, elapsed_ms: u64, diameter: f32) -> UiNode {
+        let step = elapsed_ms / 100u64 % 3u64;
+        var dots = UiChildren.new();
+        for i in 0u64..3u64 {
+            dots.push(self.dot(if i == step { .accent } else { .neutral }, .size = diameter));
+        }
+        hbox { width: px(5.0f32 * diameter), height: px(diameter), gap: diameter, dots }
+    }
+}

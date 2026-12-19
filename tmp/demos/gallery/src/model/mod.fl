@@ -56,6 +56,7 @@ enum Command {
     activate,
     mark,
     pick(usize),
+    history(bool),
     rate(usize),
     step(i32),
     toggle,
@@ -97,6 +98,8 @@ struct Gallery {
     enabled: bool,
     mark: Mark,
     expanded: bool,
+    pages: silver_gui.PageStack,
+    split: silver_gui.Splitter,
     pick: usize,
     rating: usize,
     count: i32,
@@ -124,6 +127,8 @@ impl Gallery {
             enabled: true,
             mark: Mark.on,
             expanded: false,
+            pages: silver_gui.PageStack.new(),
+            split: silver_gui.Splitter.new(.horizontal, .minimum = 120.0f32),
             pick: 0usize,
             rating: 4usize,
             count: 3i32,
@@ -192,7 +197,17 @@ impl Gallery {
                 scope.publish(Change.mark);
                 return;
             },
-            .pick(i) => self.pick.* = i,
+            .pick(i) => {
+                if self.page.* == .navigation {
+                    self.pages.show(i);
+                }
+                self.pick.* = i;
+            },
+            .history(forward) => {
+                if self.pages.navigate(forward) {
+                    self.pick.* = self.pages.index.*;
+                }
+            },
             .rate(n) => self.rating.* = n,
             .activate => self.count.* = self.count.*.saturating_add(1i32),
             .step(n) => self.count.* = self.count.*.saturating_add(n).max(0i32),
@@ -231,6 +246,12 @@ impl MountableView<Change, Command> for Gallery {
     fn tick(*self, dt: f32) -> bool = false;
 
     fn receive(*self, event: WidgetEvent, win: *DesktopWindow, scope: *Scope) -> bool {
+        if self.page.* == .navigation {
+            if self.split.input(490u32, silver_gui.Size.new(520.0f32, 120.0f32), event) {
+                scope.refresh();
+                return true;
+            }
+        }
         if event is .focus_changed(target) do {
             if self.focused.* is old? do {
                 self.field(old).set_preedit("", 0i32);

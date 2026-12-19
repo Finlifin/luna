@@ -1457,8 +1457,9 @@ impl SilverApp {
         self.focused.* = id;
     }
 
-    pub fn focus_next(*self, .reverse: bool = false) -> ?u32 {
-        let root? = self.focus_root() else { return null; }
+    pub fn focus_next(*self, .reverse: bool = false, .within: bool = true) -> ?u32 {
+        let origin = if within or (self.dismissed_by.* matches _?) { self.focus_root() } else { self.root_node.* }
+        let root? = origin else { return null; }
         var next: ?NodeId = root;
         var first: ?NodeId = null;
         var last: ?NodeId = null;
@@ -1558,7 +1559,7 @@ impl SilverApp {
             }
         }
         if key == .tab and not mods.ctrl and not mods.alt {
-            return KeyResponse.focus(self.focus_next(.reverse = mods.shift));
+            return KeyResponse.focus(self.focus_next(.reverse = mods.shift, .within = false));
         }
 
         -- Window shortcuts are resolved in visual order, scoped by focus.

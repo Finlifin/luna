@@ -20,3 +20,7 @@
 
 `EditBuffer.new(.multiline)` 配合 `field(..., .height = 140.0f32)` 提供自动换行、换行输入、纵向光标跟随和拖选。上下键按逻辑行移动。编辑器每次重排当前字段，适用于表单和中小文本。
 启用 `session.enable_navigation()` 后，按 `focus_changed` 切换字段，把事件交给活动字段的 `input`，编辑后调用 `sync_context`。预编辑内容不进入撤销栈，密码不发送周边文本。详见 Gallery 的 Text input 页面。
+
+## 导航和画布
+
+Gallery 的 Navigation 页用 `PageStack` 保存前进和后退历史，用 `Palette.toolbar` 和 `tab_view` 组合当前页。给 `Splitter.input` 和 `panes` 传相同的标签和尺寸，拖动时只更新比例，子树按各自面板裁剪。`Icon` 使用当前字体绘制符号。`Image.rgba` 接收连续 RGBA8，可在软件画布按 contain、cover 或 stretch 缩放绘制。

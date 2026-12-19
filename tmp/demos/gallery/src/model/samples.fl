@@ -156,23 +156,40 @@ impl Gallery {
     }
 
     fn navigation(*self, s: *Scope, p: Palette) -> #[theme_ctx] UiNode {
-        let pick = self.pick.*;
+        let page = self.pages.index.*;
+        let split = self.split.*;
         let names = ["Overview", "Activity", "Members"];
-        for i in 0usize..12usize {
+        let headings = ["Workspace", "Recent changes", "Contributors"];
+        let details = ["Drag the divider to resize the two panes.", "Use the arrows to revisit a page.", "Select a tab with the keyboard."];
+        let active = page % 3usize;
+        let size = silver_gui.Size.new(520.0f32, 120.0f32);
+        let left = split.extent(size);
+        let pane =
+            split
+                .panes(
+                    490u32,
+                    size,
+                    linear_rgb(p.edge),
+                    p.text(headings[active].*, left, 56.0f32, .size = 16u16)#,
+                    p.text(details[active].*, size.width - left - split.thickness, 98.0f32)#,
+                );
+        for i in 0usize..3usize {
             let _ = s.action(300u32 + i.as(u32), Command.pick(i));
         }
-        let page = pick;
-        let title = std.fmt.format("Page {} of 12", page + 1usize);
+        let _ = s.action(400u32, Command.history(false));
+        let _ = s.action(401u32, Command.history(true));
+        var controls = UiChildren.new();
+        controls.push(p.action(silver_widgets.Icon.back.glyph(), .outline, 40.0f32, .tag = 400u32)#);
+        controls.push(p.action(silver_widgets.Icon.forward.glyph(), .outline, 40.0f32, .tag = 401u32)#);
+        controls.push(p.icon(.star, 16u16)#);
+        controls.push(p.text(names[active].*, 200.0f32, 28.0f32)#);
         vbox {
             width: 544px,
             height: 332px,
             gap: 18.0f32,
-            p.segments(names.as_slice(), page % 3usize, 520.0f32, .tabs, 300u32)#,
-            p.segments(names.as_slice(), page % 3usize, 520.0f32, .compact, 300u32)#,
-            p.segments(names.as_slice(), page % 3usize, 420.0f32, .pill, 300u32)#,
-            p.divider(544.0f32),
-            p.caption(title.as_str(), 500.0f32)#,
-            p.pager(page, 12usize, 300u32)#,
+            p.toolbar(520.0f32, controls),
+            p.tab_view(names.as_slice(), active, 520.0f32, 166.0f32, 300u32, pane)#,
+            p.caption("Back and forward keep the current split position.", 520.0f32)#,
         }
     }
 
