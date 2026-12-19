@@ -1,0 +1,24 @@
+{-
+    `luna_egraph`: Embedded equality saturation engine over `luna_flow_ir`:
+    -O1 append-only acyclic ægraph, max-opt bounded egglog + Slotted E-Graphs +
+    OOPSLA '26 Statewalk DP effectful extraction, SMT ProofCert verification bridge,
+    Tier 0/1(WASM)/2(Host) rule package loader, and Lisp S-expression Display.
+-}
+pub const PACKAGE = {
+    namespace: "lang.flurry.compiler",
+    name: "luna_egraph",
+    version: "0.1.0",
+    entry: "src/lib.fl",
+    description: "Embedded ægraph, bounded egglog + Slotted E-Graphs, Statewalk DP extractor, "
+        ++ "SMT ProofCert bridge, and Tier 0/1/2 rule package loader",
+    dependencies: {
+        std: { namespace: "lang.flurry" },
+        luna_base: { path: "../base" },
+        luna_pool: { path: "../pool" },
+        luna_pipeline: { path: "../pipeline" },
+        luna_flow_ir: { path: "../flow_ir" },
+        soa_kit: { path: "../../packages/soa_kit" },
+        index_vec: { path: "../../packages/index_vec" },
+        crypto_hash: { path: "../../packages/crypto_hash" },
+    },
+}

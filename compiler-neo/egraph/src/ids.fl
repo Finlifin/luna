@@ -1,0 +1,241 @@
+{-
+    `luna_egraph.ids` — `discrete_tag` 零开销 Niche 句柄家族。
+
+    核心不变量（`flurry-dod-programming` §1）：
+    - `Type.size_of(?AeNodeId) == 4usize`
+    - `Type.size_of(?EClassId) == 4usize`
+    - `Type.size_of(?ENodeId) == 4usize`
+    - `Type.size_of(?SlotId) == 2usize`（16-bit 句柄，高 1 位作 `?SlotId` niche）
+-}
+use builtin.fmt.{ByteWriter, Debug}
+use std.hash.{Hash, Hasher}
+use std.prelude.*;
+use std.sync.{Send, Sync}
+
+^attrs.layout.base_type(u32)
+^attrs.layout.width(32)
+^attrs.layout.discrete_tag
+pub enum AeNodeId {
+    at: 0b0 (index: BitVec<31>),
+}
+
+impl Clone for AeNodeId {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for AeNodeId {}
+
+impl Eq for AeNodeId {
+    fn eq(*self, other: *Self) -> bool = self.*.raw_u32() == other.*.raw_u32();
+}
+
+impl Ord for AeNodeId {
+    fn cmp(*self, other: *Self) -> Order {
+        let a = self.*.raw_u32();
+        let b = other.*.raw_u32();
+        a.cmp(b.ref)
+    }
+}
+
+impl Hash for AeNodeId {
+    fn hash(*self, state: *H) where H :- Hasher {
+        state.write_u32(self.*.raw_u32());
+    }
+}
+
+impl Debug for AeNodeId {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
+        output.write_str("AeNodeId(")!;
+        let bits = self.*.raw_u32();
+        bits.as(Debug).write_debug(output)!;
+        output.write_str(")")
+    }
+}
+
+unsafe impl Send for AeNodeId {}
+
+unsafe impl Sync for AeNodeId {}
+
+impl AeNodeId {
+    pub pure fn new(raw: u32) -> ?Self = Self.try_from(raw);
+
+    pub pure fn from_index(i: usize) -> ?Self {
+        return null while i >= 0x8000_0000usize;
+        Self.try_from(i.as(u32))
+    }
+
+    pub pure fn raw_u32(self) -> u32 = self'bitvec.as(u32);
+
+    pub pure fn index(self) -> usize = self'bitvec.as(usize);
+}
+
+^attrs.layout.base_type(u32)
+^attrs.layout.width(32)
+^attrs.layout.discrete_tag
+pub enum EClassId {
+    at: 0b0 (index: BitVec<31>),
+}
+
+impl Clone for EClassId {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for EClassId {}
+
+impl Eq for EClassId {
+    fn eq(*self, other: *Self) -> bool = self.*.raw_u32() == other.*.raw_u32();
+}
+
+impl Ord for EClassId {
+    fn cmp(*self, other: *Self) -> Order {
+        let a = self.*.raw_u32();
+        let b = other.*.raw_u32();
+        a.cmp(b.ref)
+    }
+}
+
+impl Hash for EClassId {
+    fn hash(*self, state: *H) where H :- Hasher {
+        state.write_u32(self.*.raw_u32());
+    }
+}
+
+impl Debug for EClassId {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
+        output.write_str("EClassId(")!;
+        let bits = self.*.raw_u32();
+        bits.as(Debug).write_debug(output)!;
+        output.write_str(")")
+    }
+}
+
+unsafe impl Send for EClassId {}
+
+unsafe impl Sync for EClassId {}
+
+impl EClassId {
+    pub pure fn new(raw: u32) -> ?Self = Self.try_from(raw);
+
+    pub pure fn from_index(i: usize) -> ?Self {
+        return null while i >= 0x8000_0000usize;
+        Self.try_from(i.as(u32))
+    }
+
+    pub pure fn raw_u32(self) -> u32 = self'bitvec.as(u32);
+
+    pub pure fn index(self) -> usize = self'bitvec.as(usize);
+}
+
+^attrs.layout.base_type(u32)
+^attrs.layout.width(32)
+^attrs.layout.discrete_tag
+pub enum ENodeId {
+    at: 0b0 (index: BitVec<31>),
+}
+
+impl Clone for ENodeId {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for ENodeId {}
+
+impl Eq for ENodeId {
+    fn eq(*self, other: *Self) -> bool = self.*.raw_u32() == other.*.raw_u32();
+}
+
+impl Ord for ENodeId {
+    fn cmp(*self, other: *Self) -> Order {
+        let a = self.*.raw_u32();
+        let b = other.*.raw_u32();
+        a.cmp(b.ref)
+    }
+}
+
+impl Hash for ENodeId {
+    fn hash(*self, state: *H) where H :- Hasher {
+        state.write_u32(self.*.raw_u32());
+    }
+}
+
+impl Debug for ENodeId {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
+        output.write_str("ENodeId(")!;
+        let bits = self.*.raw_u32();
+        bits.as(Debug).write_debug(output)!;
+        output.write_str(")")
+    }
+}
+
+unsafe impl Send for ENodeId {}
+
+unsafe impl Sync for ENodeId {}
+
+impl ENodeId {
+    pub pure fn new(raw: u32) -> ?Self = Self.try_from(raw);
+
+    pub pure fn from_index(i: usize) -> ?Self {
+        return null while i >= 0x8000_0000usize;
+        Self.try_from(i.as(u32))
+    }
+
+    pub pure fn raw_u32(self) -> u32 = self'bitvec.as(u32);
+
+    pub pure fn index(self) -> usize = self'bitvec.as(usize);
+}
+
+^attrs.layout.base_type(u16)
+^attrs.layout.width(16)
+^attrs.layout.discrete_tag
+pub enum SlotId {
+    at: 0b0 (index: BitVec<15>),
+}
+
+impl Clone for SlotId {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for SlotId {}
+
+impl Eq for SlotId {
+    fn eq(*self, other: *Self) -> bool = self.*.raw_u16() == other.*.raw_u16();
+}
+
+impl Ord for SlotId {
+    fn cmp(*self, other: *Self) -> Order {
+        let a = self.*.raw_u16();
+        let b = other.*.raw_u16();
+        a.cmp(b.ref)
+    }
+}
+
+impl Hash for SlotId {
+    fn hash(*self, state: *H) where H :- Hasher {
+        state.write_u16(self.*.raw_u16());
+    }
+}
+
+impl Debug for SlotId {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
+        output.write_str("SlotId(")!;
+        let bits = self.*.raw_u16();
+        bits.as(Debug).write_debug(output)!;
+        output.write_str(")")
+    }
+}
+
+unsafe impl Send for SlotId {}
+
+unsafe impl Sync for SlotId {}
+
+impl SlotId {
+    pub pure fn new(raw: u16) -> ?Self = Self.try_from(raw);
+
+    pub pure fn from_index(i: usize) -> ?Self {
+        return null while i >= 0x8000usize;
+        Self.try_from(i.as(u16))
+    }
+
+    pub pure fn raw_u16(self) -> u16 = self'bitvec.as(u16);
+
+    pub pure fn index(self) -> usize = self'bitvec.as(usize);
+}

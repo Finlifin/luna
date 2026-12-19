@@ -1,0 +1,148 @@
+{-
+    `luna_egraph.proof_cert` — SMT 等价精化验证证书（`ProofCert`）与内置 Tier-0 定宽 BV 验真器。
+
+    核心语义契约（对齐 Proposal 0001 / 0007 / 0008）：
+    - 每条后验重写规则必须满足：
+      `forall x. P(x) => defined(rhs, x) and rhs(x) == lhs(x)`
+    - 依托 Flurry 零 `undef` / 零 `poison` 的精确 `BitVec<N>` 语义：
+      * 内置 Tier-0 验真器对 `<= 8` 位（如字节分类、Proposal 0008 JSON `vpmaxub + vpshufb` 单表规则、
+        UTF-8 查表规则）在 256 态上执行穷举精化判定，发现反例立即返回 `RulePkgErr.CounterexampleFound`；
+      * 为重型位宽规则导出独立标准 `QF_BV` SMT-LIB2 验证条件供 Tier-2 `z3`/`bitwuzla` 核验。
+-}
+use errors.RulePkgErr;
+use luna_base.{Blake3Hasher, Digest128, Digest256, SymId}
+use luna_pipeline.IsaFeatureMask;
+use std.prelude.*;
+use std.sync.{Send, Sync}
+
+pub enum SmtSolverKind {
+    builtin_bv_decider,
+    external_z3,
+    external_bitwuzla,
+}
+
+derive Clone, Copy, Eq, Ord, Hash, Debug for SmtSolverKind;
+
+unsafe impl Send for SmtSolverKind {}
+
+unsafe impl Sync for SmtSolverKind {}
+
+impl SmtSolverKind {
+    pub pure fn name(self) -> str {
+        self match {
+            .builtin_bv_decider => "builtin_bv_decider",
+            .external_z3 => "external_z3",
+            .external_bitwuzla => "external_bitwuzla",
+        }
+    }
+}
+
+pub struct ProofCert {
+    pub rule_name: SymId,
+    pub rule_digest: Digest256,
+    pub solver: SmtSolverKind,
+    pub smt_query_hash: Digest256,
+    pub cert_digest: Digest128,
+    pub target_features: IsaFeatureMask,
+    pub preserves_constant_time: bool,
+    pub verified_bitwidth_max: u16,
+}
+
+derive Clone, Copy, Eq, Hash, Debug for ProofCert;
+
+unsafe impl Send for ProofCert {}
+
+unsafe impl Sync for ProofCert {}
+
+impl ProofCert {
+    pub fn compute_expected_digest(*self) -> Digest128 {
+        var h = Blake3Hasher.new();
+        h.write_str("FLPC1.proof-cert");
+        h.write_u32(self.rule_name.*.raw_u32());
+        let rd = self.rule_digest.*.bytes;
+        h.write_bytes(rd.as_slice());
+        h.write_str(self.solver.*.name());
+        let qh = self.smt_query_hash.*.bytes;
+        h.write_bytes(qh.as_slice());
+        h.write_u64(self.target_features.*'bitvec.as(u64));
+        h.write_u32(if self.preserves_constant_time.* { 1u32 } else { 0u32 });
+        h.write_u32(self.verified_bitwidth_max.*.as(u32));
+        h.finish_128()
+    }
+
+    pub fn verify_integrity(*self) -> !RulePkgErr void {
+        let expected = self.compute_expected_digest();
+        return error RulePkgErr.InvalidProofCert while self.cert_digest.* != expected;
+        return error RulePkgErr.InvalidProofCert while self.verified_bitwidth_max.* == 0u16;
+    }
+}
+
+-- Tier-0 内置 8-bit 穷举精化验真器（零外部进程！用于验证 256 态字节/SIMD 单表规则）
+-- 要求对全部 x ∈ [0..255]：若 precond(x) 成立，则 lhs(x) == rhs(x)；否则立即返回反例 witness！
+pub fn verify_bv8_predicate_rule(
+    rule_name: SymId,
+    rule_digest: Digest256,
+    target_features: IsaFeatureMask,
+    preserves_constant_time: bool,
+    precond: %c1 fn(u8) -> bool,
+    lhs: %c2 fn(u8) -> bool,
+    rhs: %c3 fn(u8) -> bool,
+) -> !RulePkgErr ProofCert
+where
+    c1: Type.vars.Closure,
+    c2: Type.vars.Closure,
+    c3: Type.vars.Closure,
+    requires repeatable(precond),
+    requires repeatable(lhs),
+    requires repeatable(rhs),
+{
+    var qh = Blake3Hasher.new();
+    qh.write_str("FLBV8.exhaustive-256");
+    let rd_bytes = rule_digest.bytes;
+    qh.write_bytes(rd_bytes.as_slice());
+
+    for raw in 0u32..256u32 {
+        let b = raw.as(u8);
+        continue while not precond(b);
+        let lv = lhs(b);
+        let rv = rhs(b);
+        if lv != rv {
+            return error RulePkgErr.CounterexampleFound { witness: raw.as(u64) }
+        }
+        qh.write_u32(if lv { 1u32 } else { 0u32 });
+    }
+
+    let query_hash = qh.finish_256();
+    var cert = ProofCert {
+        rule_name: rule_name,
+        rule_digest: rule_digest,
+        solver: .builtin_bv_decider,
+        smt_query_hash: query_hash,
+        cert_digest: Digest128.ZERO,
+        target_features: target_features,
+        preserves_constant_time: preserves_constant_time,
+        verified_bitwidth_max: 8u16,
+    }
+    cert.cert_digest = cert.compute_expected_digest();
+    cert
+}
+
+-- 导出标准 QF_BV SMT-LIB2 精化验真脚本（供 Tier-2 z3 / bitwuzla 离线验证大位宽规则）
+pub fn export_rule_smtlib2(
+    rule_label: str,
+    bitwidth: u16,
+    precond_smt: str,
+    lhs_smt: str,
+    rhs_smt: str,
+) -> String<> {
+    std
+        .fmt
+        .format(
+            "; Flurry Posterior Superopt ProofCert Query: {}\n(set-logic QF_BV)\n(declare-const x (_ BitVec {}))\n(assert {})\n(assert (not (= {} {})))\n(check-sat)\n",
+            rule_label,
+            bitwidth,
+            precond_smt,
+            lhs_smt,
+            rhs_smt,
+        )
+}

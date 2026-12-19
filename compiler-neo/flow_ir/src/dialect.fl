@@ -1,0 +1,151 @@
+{-
+    `luna_flow_ir.dialect` — POPL '25 *MimIR* 风格强类型第三方方言扩展协议。
+
+    核心不变量（对齐 MimIR `arXiv:2411.07443` 与 Design Spec 02 §8.2）：
+    - 第三方方言无需 TableGen、无需修改编译器内核，只需注册带强类型元数据的 `DialectOpSpec`；
+    - 内核 O(1) 校验每条方言操作不违反纯度单调性（实测纯度不得高于 `max_purity`）、
+      不违反输入/输出元数边界、且有写状态时必连线性状态边；
+    - 强制基准降码契约（`lower_to_core`）：任何不支持该方言的通用后端（TPDE / llvm.oracle）
+      均可无损降回核心 `FlowIR` 原语。
+-}
+use errors.FlowErr;
+use graph.FlowGraph;
+use ids.{DialectOpId, FlowNodeId}
+use luna_base.{Digest128, PurityTier, SymId}
+use luna_pool.TypeId;
+use ops.{FlowOpKind, purity_rank}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.prelude.*;
+use std.sync.{Send, Sync}
+
+pub struct DialectOpSpec {
+    pub op_id: DialectOpId,
+    pub name: SymId,
+    pub max_purity: PurityTier,
+    pub reads_state: bool,
+    pub writes_state: bool,
+    pub may_trap: bool,
+    pub is_commutative: bool,
+    pub min_val_inputs: u16,
+    pub max_val_inputs: u16,
+    pub val_outputs: u16,
+    pub spec_digest: Digest128,
+}
+
+derive Clone, Copy, Eq, Debug for DialectOpSpec;
+
+unsafe impl Send for DialectOpSpec {}
+
+unsafe impl Sync for DialectOpSpec {}
+
+pub trait FlowDialect {
+    fn dialect_name(*self) -> str;
+
+    fn dialect_abi_hash(*self) -> Digest128;
+
+    fn op_specs(*self) -> Slice<DialectOpSpec>;
+
+    fn verify_op_types(
+        *self,
+        op_id: DialectOpId,
+        in_tys: Slice<TypeId>,
+        out_tys: Slice<TypeId>,
+    ) -> !FlowErr void;
+
+    fn lower_to_core(*self, graph: *FlowGraph<>, node: FlowNodeId) -> !FlowErr void;
+}
+
+-- 扁平只追加方言操作元数据注册表（供核心校验器 O(1)/O(k) 核验方言节点）
+pub struct DialectRegistry
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    specs: Vec<DialectOpSpec, .A = A, .allocator = allocator>,
+}
+
+impl DialectRegistry<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub spec fn specs_view(*self) -> MemoryView = self.specs.buffer();
+
+    pub fn new() -> Self {
+        Self { specs: Vec<DialectOpSpec, .A = A, .allocator = alloc>.new() }
+    }
+
+    pub fn len(*self) -> usize = self.specs.len();
+
+    pub fn try_register_spec(*self, op_spec: DialectOpSpec) -> ![AllocErr, FlowErr] void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.specs_view(), .heap)
+                and system(),
+    {
+        -- dialect == 0 保留给核心 FlowIR，禁止第三方抢占
+        return error FlowErr.DialectVerificationFailed while op_spec.op_id.dialect_u16() == 0u16;
+        return error FlowErr.DialectVerificationFailed while op_spec.min_val_inputs
+            > op_spec.max_val_inputs;
+        for i in 0usize..self.specs.len() {
+            let existing = self.specs[i].*;
+            return error FlowErr.DialectVerificationFailed while existing.op_id.raw_u32()
+                == op_spec.op_id.raw_u32();
+        }
+        self.specs.try_push(op_spec)!;
+    }
+
+    pub fn lookup(*self, op_id: DialectOpId) -> ?DialectOpSpec {
+        let raw = op_id.raw_u32();
+        for i in 0usize..self.specs.len() {
+            let entry = self.specs[i].*;
+            return entry while entry.op_id.raw_u32() == raw;
+        }
+        null
+    }
+
+    -- 内核强制静态校验方言节点：纯度单调性 + 线性状态边存在性 + 输入输出元数边界
+    pub fn verify_dialect_node(
+        *self,
+        graph: *FlowGraph<.A = GA, .allocator = ga>,
+        node: FlowNodeId,
+    ) -> !FlowErr void
+    where
+        GA: Type,
+        requires GA :- Allocator,
+        quote ga: lift *GA,
+    {
+        let hot? = graph.hot_row(node) else { return error FlowErr.InvalidNodeId; }
+        return error FlowErr.UnknownDialectOp while hot.op.code() != FlowOpKind.dialect_ext.code();
+        let cold? = graph.cold_row(node) else { return error FlowErr.InvalidNodeId; }
+        let dop? = cold.dialect_op else { return error FlowErr.UnknownDialectOp; }
+        let op_spec? = self.lookup(dop) else { return error FlowErr.UnknownDialectOp; }
+
+        -- 1. 纯度单调性硬门禁：节点声明纯度绝不得高于方言契约 max_purity！
+        return error FlowErr.PurityMonotonicityViolation while purity_rank(hot.flags.purity())
+            > purity_rank(op_spec.max_purity);
+
+        -- 2. 写状态方言操作必须接入线性状态边（禁止隐式绕过 HO-DOSL 状态链）
+        return error FlowErr.StateEdgeNotLinear while op_spec.writes_state and not hot.flags.has_state_edge;
+
+        -- 3. 校验 Packet 元数与状态输出完整性
+        if hot.flags.is_packet {
+            let pkt? = graph.decode_packet(node) else { return error FlowErr.MalformedPacket; }
+            let n_in = pkt.val_in.len_usize();
+            return error FlowErr.DialectVerificationFailed while n_in < op_spec.min_val_inputs.as(usize)
+                or n_in > op_spec.max_val_inputs.as(usize);
+            return error FlowErr.DialectVerificationFailed while pkt.val_out_tys.len_usize()
+                != op_spec.val_outputs.as(usize);
+            return error FlowErr.StateEdgeNotLinear while op_spec.writes_state
+                and (pkt.state_in.is_empty() or pkt.state_out.is_empty());
+        } else {
+            return error FlowErr.DialectVerificationFailed while op_spec.min_val_inputs > 0u16;
+            return error FlowErr.StateEdgeNotLinear while op_spec.writes_state;
+        }
+    }
+}

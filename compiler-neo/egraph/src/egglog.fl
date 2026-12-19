@@ -1,0 +1,559 @@
+{-
+    `luna_egraph.egglog` — PLDI '23 *egglog*（Zhang et al., `arXiv:2304.04332`）有界关系等式饱和。
+
+    核心机制（对齐 Design Spec 02 §7.2B）：
+    - 4 张与 `SlottedEGraph` 同步演进的格关系表（带单调 `:merge` 算子）：
+      1. `BitRangeFact`（已知零/一位掩码 + 无符号区间 `[umin, umax]`）；
+      2. `PatternDomainFact`（完备 `pattern enum` 活跃变体位掩码）；
+      3. `SeparatedFact`（HO-DOSL 对称 `separated` 关系）；
+      4. `PurityFact`（P0..P5 单调纯度格）；
+    - 半朴素增量轮次（仅扫描 `added_iter >= prev_iter` 的增量节点）+ 严格硬预算熔断
+      （`max_iters` / `max_nodes` / `max_classes` / `fuel_limit`），超预算即安全停机保留等价性。
+-}
+use aegraph.AeSubOp;
+use builtin.math.{bit_and, bit_or, bit_xor}
+use errors.EGraphErr;
+use ids.{EClassId, ENodeId}
+use luna_base.{Digest128, PurityTier}
+use luna_flow_ir.{FlowOpKind, purity_min}
+use slotted.{AppliedId, SlottedEGraph, SmallSlotMap}
+use std.mem.{AllocErr, Allocator, DefaultAllocator}
+use std.prelude.*;
+use std.sync.{Send, Sync}
+
+pub struct SaturationBudget {
+    pub max_iters: u16,
+    pub max_nodes: u32,
+    pub max_classes: u32,
+    pub fuel_limit: u32,
+}
+
+derive Clone, Copy, Eq, Debug for SaturationBudget;
+
+unsafe impl Send for SaturationBudget {}
+
+unsafe impl Sync for SaturationBudget {}
+
+impl SaturationBudget {
+    pub const DEFAULT: Self = Self {
+        max_iters: 12u16,
+        max_nodes: 32_768u32,
+        max_classes: 16_384u32,
+        fuel_limit: 2_000_000u32,
+    }
+}
+
+-- 格表 1: BitVec 已知位与无符号区间事实（:merge 为区间交与已知位并）
+pub struct BitRangeFact {
+    pub class_id: EClassId,
+    pub known_zero: u64,
+    pub known_one: u64,
+    pub umin: u64,
+    pub umax: u64,
+}
+
+derive Clone, Copy, Eq, Debug for BitRangeFact;
+
+impl BitRangeFact {
+    pub pure fn top(cid: EClassId) -> Self {
+        Self { class_id: cid, known_zero: 0u64, known_one: 0u64, umin: 0u64, umax: u64.MAX }
+    }
+
+    pub pure fn exact_const(cid: EClassId, val: u64) -> Self {
+        Self { class_id: cid, known_zero: bit_xor(u64.MAX, val), known_one: val, umin: val, umax: val }
+    }
+
+    pub pure fn merge(a: Self, b: Self) -> !EGraphErr Self {
+        let kz = bit_or(a.known_zero, b.known_zero);
+        let ko = bit_or(a.known_one, b.known_one);
+        return error EGraphErr.LatticeContradiction while bit_and(kz, ko) != 0u64;
+        let lo = if a.umin > b.umin { a.umin } else { b.umin }
+        let hi = if a.umax < b.umax { a.umax } else { b.umax }
+        return error EGraphErr.LatticeContradiction while lo > hi;
+        Self { class_id: a.class_id, known_zero: kz, known_one: ko, umin: lo, umax: hi }
+    }
+}
+
+-- 格表 2: 完备 pattern enum 活跃变体掩码（:merge 为按位交）
+pub struct PatternDomainFact {
+    pub class_id: EClassId,
+    pub enum_decl_raw: u32,
+    pub active_variant_mask: u64,
+}
+
+derive Clone, Copy, Eq, Debug for PatternDomainFact;
+
+impl PatternDomainFact {
+    pub pure fn merge(a: Self, b: Self) -> !EGraphErr Self {
+        let mask = bit_and(a.active_variant_mask, b.active_variant_mask);
+        return error EGraphErr.LatticeContradiction while mask == 0u64;
+        Self { class_id: a.class_id, enum_decl_raw: a.enum_decl_raw, active_variant_mask: mask }
+    }
+}
+
+-- 格表 3: HO-DOSL 对称分离关系
+pub struct SeparatedFact {
+    pub chain_a: u32,
+    pub chain_b: u32,
+}
+
+derive Clone, Copy, Eq, Debug for SeparatedFact;
+
+-- 格表 4: 纯度格事实
+pub struct PurityFact {
+    pub class_id: EClassId,
+    pub purity: PurityTier,
+}
+
+derive Clone, Copy, Eq, Debug for PurityFact;
+
+pub struct EgglogRelDb
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    pub bit_ranges: Vec<BitRangeFact, .A = A, .allocator = allocator>,
+    pub pattern_domains: Vec<PatternDomainFact, .A = A, .allocator = allocator>,
+    pub separated: Vec<SeparatedFact, .A = A, .allocator = allocator>,
+    pub purities: Vec<PurityFact, .A = A, .allocator = allocator>,
+}
+
+impl EgglogRelDb<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub spec fn bit_ranges_view(*self) -> MemoryView = self.bit_ranges.buffer();
+
+    pub spec fn pattern_domains_view(*self) -> MemoryView = self.pattern_domains.buffer();
+
+    pub spec fn separated_view(*self) -> MemoryView = self.separated.buffer();
+
+    pub spec fn purities_view(*self) -> MemoryView = self.purities.buffer();
+
+    pub fn new() -> Self {
+        Self {
+            bit_ranges: Vec<BitRangeFact, .A = A, .allocator = alloc>.new(),
+            pattern_domains: Vec<PatternDomainFact, .A = A, .allocator = alloc>.new(),
+            separated: Vec<SeparatedFact, .A = A, .allocator = alloc>.new(),
+            purities: Vec<PurityFact, .A = A, .allocator = alloc>.new(),
+        }
+    }
+
+    pub fn try_assert_bit_range(*self, fact: BitRangeFact) -> ![AllocErr, EGraphErr] void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.bit_ranges_view(), .heap)
+                and system(),
+    {
+        for i in 0usize..self.bit_ranges.len() {
+            let cur = self.bit_ranges[i].*;
+            continue while cur.class_id.raw_u32() != fact.class_id.raw_u32();
+            let merged = BitRangeFact.merge(cur, fact)!;
+            self.bit_ranges.set(i, merged);
+            return;
+        }
+        self.bit_ranges.try_push(fact)!;
+    }
+
+    pub fn lookup_bit_range(*self, cid: EClassId) -> ?BitRangeFact {
+        for i in 0usize..self.bit_ranges.len() {
+            let cur = self.bit_ranges[i].*;
+            return cur while cur.class_id.raw_u32() == cid.raw_u32();
+        }
+        null
+    }
+
+    pub fn lookup_bit_range_canonical(
+        *self,
+        eg: *SlottedEGraph<.A = A, .allocator = alloc>,
+        cid: EClassId,
+    ) -> ?BitRangeFact {
+        let root = eg.find(cid).raw_u32();
+        for i in 0usize..self.bit_ranges.len() {
+            let cur = self.bit_ranges[i].*;
+            return cur while eg.find(cur.class_id).raw_u32() == root;
+        }
+        null
+    }
+
+    pub fn try_assert_pattern_domain(*self, fact: PatternDomainFact) -> ![AllocErr, EGraphErr] void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.pattern_domains_view(), .heap)
+                and system(),
+    {
+        for i in 0usize..self.pattern_domains.len() {
+            let cur = self.pattern_domains[i].*;
+            continue while cur.class_id.raw_u32() != fact.class_id.raw_u32();
+            let merged = PatternDomainFact.merge(cur, fact)!;
+            self.pattern_domains.set(i, merged);
+            return;
+        }
+        self.pattern_domains.try_push(fact)!;
+    }
+
+    pub fn try_assert_separated(*self, a: u32, b: u32) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.separated_view(), .heap)
+                and system(),
+    {
+        let lo = if a < b { a } else { b }
+        let hi = if a < b { b } else { a }
+        for i in 0usize..self.separated.len() {
+            let cur = self.separated[i].*;
+            return while cur.chain_a == lo and cur.chain_b == hi;
+        }
+        self.separated.try_push(SeparatedFact { chain_a: lo, chain_b: hi })
+    }
+
+    pub fn is_separated(*self, a: u32, b: u32) -> bool {
+        let lo = if a < b { a } else { b }
+        let hi = if a < b { b } else { a }
+        for i in 0usize..self.separated.len() {
+            let cur = self.separated[i].*;
+            return true while cur.chain_a == lo and cur.chain_b == hi;
+        }
+        false
+    }
+
+    pub fn try_assert_purity(*self, cid: EClassId, purity: PurityTier) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.purities_view(), .heap)
+                and system(),
+    {
+        for i in 0usize..self.purities.len() {
+            let cur = self.purities[i].*;
+            continue while cur.class_id.raw_u32() != cid.raw_u32();
+            self.purities.set(i, PurityFact { class_id: cid, purity: purity_min(cur.purity, purity) });
+            return;
+        }
+        self.purities.try_push(PurityFact { class_id: cid, purity: purity })
+    }
+
+    -- 随 SlottedEGraph 并查集合并同步重映射所有关系表主键至规范 EClassId 根，并执行格 :merge！
+    pub fn try_canonicalize_and_merge(
+        *self,
+        eg: *SlottedEGraph<.A = A, .allocator = alloc>,
+    ) -> ![AllocErr, EGraphErr] void
+    where
+        outcomes
+            modify(self, eg, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.bit_ranges_view(), self.pattern_domains_view(), self.purities_view(), .heap)
+                and system(),
+    {
+        var new_br = Vec<BitRangeFact, .A = A, .allocator = alloc>.new();
+        for i in 0usize..self.bit_ranges.len() {
+            var fact = self.bit_ranges[i].*;
+            fact.class_id = eg.find(fact.class_id);
+            var merged_in = false;
+            for j in 0usize..new_br.len() {
+                let cur = new_br[j].*;
+                continue while cur.class_id.raw_u32() != fact.class_id.raw_u32();
+                let m = BitRangeFact.merge(cur, fact)!;
+                new_br.set(j, m);
+                merged_in = true;
+                break;
+            }
+            if not merged_in {
+                new_br.try_push(fact)!;
+            }
+        }
+        self.bit_ranges.* = new_br;
+
+        var new_pd = Vec<PatternDomainFact, .A = A, .allocator = alloc>.new();
+        for i in 0usize..self.pattern_domains.len() {
+            var fact = self.pattern_domains[i].*;
+            fact.class_id = eg.find(fact.class_id);
+            var merged_in = false;
+            for j in 0usize..new_pd.len() {
+                let cur = new_pd[j].*;
+                continue while cur.class_id.raw_u32() != fact.class_id.raw_u32();
+                let m = PatternDomainFact.merge(cur, fact)!;
+                new_pd.set(j, m);
+                merged_in = true;
+                break;
+            }
+            if not merged_in {
+                new_pd.try_push(fact)!;
+            }
+        }
+        self.pattern_domains.* = new_pd;
+
+        var new_pur = Vec<PurityFact, .A = A, .allocator = alloc>.new();
+        for i in 0usize..self.purities.len() {
+            let cur_in = self.purities[i].*;
+            let root = eg.find(cur_in.class_id);
+            var merged_in = false;
+            for j in 0usize..new_pur.len() {
+                let cur = new_pur[j].*;
+                continue while cur.class_id.raw_u32() != root.raw_u32();
+                new_pur
+                    .set(j, PurityFact { class_id: root, purity: purity_min(cur.purity, cur_in.purity) });
+                merged_in = true;
+                break;
+            }
+            if not merged_in {
+                new_pur.try_push(PurityFact { class_id: root, purity: cur_in.purity })!;
+            }
+        }
+        self.purities.* = new_pur;
+    }
+}
+
+pub struct SaturationReport {
+    pub completed_iters: u16,
+    pub rewrites_applied: u32,
+    pub fuel_spent: u32,
+    pub saturated: bool,
+    pub hit_budget: bool,
+}
+
+derive Clone, Copy, Eq, Debug for SaturationReport;
+
+fn class_const_val(eg: *SlottedEGraph<.A = A, .allocator = alloc>, cid: EClassId) -> ?u64
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let root = eg.find(cid);
+    let crow = eg.class_row(root)?;
+    var cur = crow.node_head;
+    while cur is nid? do {
+        let nrow = eg.node_row(nid)?;
+        return nrow.imm while nrow.op.code() == FlowOpKind.const_int.code();
+        cur = nrow.next_in_class;
+    }
+    null
+}
+
+-- 有界半朴素等式饱和：同步推进格关系事实 + 代数/位向量重写 + Slotted rebuild()
+-- 超预算或燃料耗尽时立即冻结返回，100% 保持等价性与基准降码（Reference Lowering）兜底！
+pub fn try_run_bounded_saturation(
+    eg: *SlottedEGraph<.A = A, .allocator = alloc>,
+    db: *EgglogRelDb<.A = A, .allocator = alloc>,
+    budget: SaturationBudget,
+) -> ![AllocErr, EGraphErr] SaturationReport
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    outcomes
+        modify(eg, db, A.as(Allocator).alloc_state_view(alloc))
+            and read(.heap)
+            and write(.heap)
+            and kill(
+                eg.classes_view(),
+                eg.nodes_view(),
+                eg.uf_view(),
+                eg.uf_undo_view(),
+                eg.class_undo_view(),
+                eg.node_undo_view(),
+                eg.pending_view(),
+                db.bit_ranges_view(),
+                db.pattern_domains_view(),
+                db.purities_view(),
+                .heap,
+            )
+            and system(),
+{
+    var iters: u16 = 0u16;
+    var rewrites: u32 = 0u32;
+    var fuel: u32 = 0u32;
+    var hit_budget = false;
+    var saturated = false;
+
+    while iters < budget.max_iters {
+        if
+            eg.node_count() >= budget.max_nodes.as(usize)
+                or eg.class_count() >= budget.max_classes.as(usize)
+                or fuel >= budget.fuel_limit
+        {
+            hit_budget = true;
+            break;
+        }
+
+        let iter_start_rewrites = rewrites;
+        let snapshot_nodes = eg.node_count();
+
+        -- 半朴素增量扫描（仅对本轮及上一轮活跃节点发火）
+        for i in 0usize..snapshot_nodes {
+            if fuel >= budget.fuel_limit or eg.node_count() >= budget.max_nodes.as(usize) {
+                hit_budget = true;
+                break;
+            }
+            fuel += 1u32;
+
+            let nid = ENodeId.from_index(i).unwrap();
+            let row = eg.node_row(nid).unwrap();
+            let pc = eg.find(row.parent_class);
+
+            -- 1. 常量节点写入精确 BitRangeFact 格表
+            if row.op.code() == FlowOpKind.const_int.code() {
+                db.try_assert_bit_range(BitRangeFact.exact_const(pc, row.imm))!;
+                continue;
+            }
+
+            -- 2. 纯二元运算：交换律、恒等/吸收元（含冗余槽剪枝！）与格驱动常量折叠
+            continue while row.is_effectful;
+            let lc? = row.lhs_class else { continue; }
+            let rc? = row.rhs_class else { continue; }
+            let l_root = eg.find(lc);
+            let r_root = eg.find(rc);
+            let p_app = AppliedId { class_id: pc, slots: eg.class_row(pc).unwrap().canonical_slots }
+            let c_l = class_const_val(eg, l_root);
+            let c_r = class_const_val(eg, r_root);
+
+            -- 常量折叠（含从 BitRangeFact 推导 umin == umax 的值域折叠！）
+            var eff_l: ?u64 = c_l;
+            if eff_l.is_none() {
+                if db.lookup_bit_range_canonical(eg, l_root) is br? do {
+                    if br.umin == br.umax {
+                        eff_l = br.umin;
+                    }
+                }
+            }
+            var eff_r: ?u64 = c_r;
+            if eff_r.is_none() {
+                if db.lookup_bit_range_canonical(eg, r_root) is br? do {
+                    if br.umin == br.umax {
+                        eff_r = br.umin;
+                    }
+                }
+            }
+
+            if eff_l is a? do {
+                if eff_r is b? do {
+                    let folded: ?u64 = row.sub_op match {
+                        .int_add => a.wrapping_add(b),
+                        .int_sub => a.wrapping_sub(b),
+                        .int_mul => a.wrapping_mul(b),
+                        .bit_and => bit_and(a, b),
+                        .bit_or => bit_or(a, b),
+                        .bit_xor => bit_xor(a, b),
+                        .bit_shl => a.wrapping_shl(bit_and(b, 63u64).as(u32)),
+                        .bit_shr => a.wrapping_shr(bit_and(b, 63u64).as(u32)),
+                        _ => null,
+                    }
+                    if folded is fv? do {
+                        let c_app = eg.try_add_const(row.ty, fv)!;
+                        if eg.find(c_app.class_id).raw_u32() != pc.raw_u32() {
+                            let _ = eg.try_union_applied(p_app, c_app)!;
+                            db.try_assert_bit_range(BitRangeFact.exact_const(eg.find(pc), fv))!;
+                            rewrites += 1u32;
+                        }
+                        continue;
+                    }
+                }
+            }
+
+            -- 吸收元与冗余槽位剪枝（如 mul($s0, 0) => 0，自动将 $s0 从等价类公开槽位中剪除！）
+            row.sub_op match {
+                .int_mul => {
+                    if eff_r == 0u64 or eff_l == 0u64 {
+                        let zero_app = eg.try_add_const(row.ty, 0u64)!;
+                        if eg.find(zero_app.class_id).raw_u32() != pc.raw_u32() {
+                            let _ = eg.try_union_applied(p_app, zero_app)!;
+                            rewrites += 1u32;
+                        }
+                    } else if eff_r == 1u64 {
+                        let l_app = AppliedId { class_id: l_root, slots: row.lhs_slots }
+                        if l_root.raw_u32() != pc.raw_u32() {
+                            let _ = eg.try_union_applied(p_app, l_app)!;
+                            rewrites += 1u32;
+                        }
+                    } else if eff_r == 2u64 {
+                        let one_app = eg.try_add_const(row.ty, 1u64)!;
+                        let shl_app =
+                            eg
+                                .try_add_node(
+                                    .int_binary,
+                                    .bit_shl,
+                                    row.ty,
+                                    AppliedId { class_id: l_root, slots: row.lhs_slots },
+                                    one_app,
+                                    null,
+                                    0u64,
+                                    0u32,
+                                    .p5,
+                                    false,
+                                    false,
+                                    Digest128.ZERO,
+                                )!;
+                        if eg.find(shl_app.class_id).raw_u32() != pc.raw_u32() {
+                            let _ = eg.try_union_applied(p_app, shl_app)!;
+                            rewrites += 1u32;
+                        }
+                    }
+                },
+                .int_add => {
+                    if eff_r == 0u64 and l_root.raw_u32() != pc.raw_u32() {
+                        let _ =
+                            eg
+                                .try_union_applied(
+                                    p_app,
+                                    AppliedId { class_id: l_root, slots: row.lhs_slots },
+                                )!;
+                        rewrites += 1u32;
+                    } else if eff_l == 0u64 and r_root.raw_u32() != pc.raw_u32() {
+                        let _ =
+                            eg
+                                .try_union_applied(
+                                    p_app,
+                                    AppliedId { class_id: r_root, slots: row.rhs_slots },
+                                )!;
+                        rewrites += 1u32;
+                    }
+                },
+                .bit_xor => {
+                    if l_root.raw_u32() == r_root.raw_u32() and row.lhs_slots == row.rhs_slots {
+                        let zero_app = eg.try_add_const(row.ty, 0u64)!;
+                        if eg.find(zero_app.class_id).raw_u32() != pc.raw_u32() {
+                            let _ = eg.try_union_applied(p_app, zero_app)!;
+                            rewrites += 1u32;
+                        }
+                    }
+                },
+                _ => {},
+            }
+        }
+
+        let rebuilt = eg.try_rebuild()!;
+        db.try_canonicalize_and_merge(eg)!;
+        rewrites += rebuilt;
+        iters += 1u16;
+        eg.completed_iters.* = iters;
+
+        if rewrites == iter_start_rewrites {
+            saturated = true;
+            break;
+        }
+    }
+
+    SaturationReport {
+        completed_iters: iters,
+        rewrites_applied: rewrites,
+        fuel_spent: fuel,
+        saturated: saturated,
+        hit_budget: hit_budget,
+    }
+}

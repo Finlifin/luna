@@ -1,0 +1,1174 @@
+{-
+    `luna_flow_ir.tests` — 全方位单元测试套件：
+    1. 零 Niche `discrete_tag` 4B 句柄与边界拒绝；
+    2. 热/冷 `SoaVec`、懒列 `envs` 与 4B `StableVariantPatternView`（含坏包 `.invalid` 折叠）；
+    3. `FlowTx` `Linear` 提交/回滚、懒列归零释放与嵌套提交后外层回滚的 `epoch` 严格单调性；
+    4. `FlowDisplay` 纯 Lisp S-expression 平衡括号与字符串转义；
+    5. 全 84 条 `RawIirOp` (`0..=83`) 映射与 `IirUnit -> FlowGraph` 降级 + 结构校验；
+    6. HO-DOSL `separated`/`noalias`/`ReadOnly` 状态链拆分；
+    7. 跨 CGU `InlineSummary` 5 门禁（DR-0017 ISA、`CertifiedBound`、cold/never）+ RVSDG `Lambda` 拼接与 DropNode 合并；
+    8. PLDI '26 `NestingTree` 自由变量祖先不变量与 `earliest_scope`；
+    9. SPL 两遍 $O(n)$ 非迭代活跃分析（含循环回边、`break`/`continue`、早退 `L(R) = ∅`）；
+    10. 寄存器压力感知 LOSPRE（低压外提 vs 高压拒提防 spill vs P1+ 不可推测安全门禁）；
+    11. `Exo 2` `FlowCursor` 转发/失效、`hoist_cold_arm`/`tile_theta`/`fuse_thetas`/`hoist_invariant` 与拒绝回滚；
+    12. `MimIR` `DialectRegistry` 注册、纯度单调性拦截与元数校验。
+-}
+use cursor.{CursorForwardMap, FlowCursor}
+use dialect.{DialectOpSpec, DialectRegistry}
+use display.{FlowDisplay, dump_flow_graph, write_sexpr_str}
+use errors.{CursorErr, FlowErr, SplErr}
+use graph.{FlowGraph, FlowNodeColdRow, FlowNodeHotRow, FlowRegionRow}
+use ho_dosl.{MemRootAccess, build_state_partition}
+use ids.{DialectOpId, FlowNodeId, FlowRegionId, FlowValId, NestNodeId, SplNodeId, StateChainId}
+use inline_summary.{
+    FrameBudget,
+    InlineGateConfig,
+    InlineHint,
+    IsaFeatureMask,
+    build_inline_summary,
+    check_inline_gates,
+    try_splice_lambda_into_call,
+}
+use lospre.{
+    LOSPRE_INF,
+    LospreCandidate,
+    LospreConfig,
+    LospreDpScratch,
+    VertexCandFlags,
+    apply_pressure_delta,
+    solve_lospre_candidate,
+}
+use lower_iir.{lower_iir_to_flow, map_raw_iir_op, verify_flow_graph}
+use luna_base.{DeclId, Digest128, ExtraSlice, ItemRelSpan, PurityTier, StringPool, SymId}
+use luna_body_ir.LocalIdx;
+use luna_fcu.{FnVerificationSummary, VerifyFlags}
+use luna_iir.{
+    BehaviorAttributes,
+    EnvAbiKind,
+    IirParam,
+    IirUnit,
+    MonoKey,
+    PhysicalCodegenKey,
+    PointerParamAttrs,
+    RawIirOp,
+    RuntimeEnvShapeId,
+}
+use luna_pool.{EffectRowId, ErrorRowId, RuntimeEnvId, SemanticPool, TermId, TypeId}
+use nesting.{NestingTreeDisplay, build_nesting_tree}
+use ops.{FlowNodeFlags, FlowOpKind, RegionKind, StateChainKind}
+use spl_liveness.{
+    AtomGenDef,
+    PressurePoint,
+    RegClass,
+    SplNodeKind,
+    SplSkeleton,
+    SplSkeletonDisplay,
+    run_spl_liveness,
+    try_project_flow_to_spl,
+}
+use std.mem.AllocErr;
+use std.prelude.*;
+use views.FlowNodeView;
+
+fn test_phys_key(decl_raw: u32) -> PhysicalCodegenKey {
+    PhysicalCodegenKey {
+        decl: DeclId.new(decl_raw).unwrap(),
+        erased_abi_args: Digest128.ZERO,
+        env_abi_kind: EnvAbiKind.zero_default_alloc,
+        dispatch_hash: Digest128.ZERO,
+    }
+}
+
+fn test_mono_key(decl_raw: u32) -> MonoKey {
+    MonoKey {
+        receiver: null,
+        decl: DeclId.new(decl_raw).unwrap(),
+        type_args: ExtraSlice.EMPTY,
+        env_shape: RuntimeEnvShapeId.empty,
+    }
+}
+
+fn test_type_i32(pool: *SemanticPool<>) -> TypeId = TypeId.from_term(pool, TermId.ty_i32).unwrap();
+
+fn test_type_bool(pool: *SemanticPool<>) -> TypeId = TypeId.from_term(pool, TermId.ty_bool).unwrap();
+
+fn expect_spl_id(res: ![AllocErr, SplErr] SplNodeId) -> SplNodeId {
+    res match {
+        id! => id,
+        error _ => std.panic.panic("unexpected SplErr/AllocErr"),
+    }
+}
+
+fn expect_flow_void(res: ![AllocErr, FlowErr] void) {
+    res match {
+        _! => {},
+        error _ => std.panic.panic("unexpected FlowErr/AllocErr"),
+    }
+}
+
+test zero_niche_handles_and_layout_invariants {
+    std.panic.assert_eq(Type.size_of(?FlowNodeId), 4usize);
+    std.panic.assert_eq(Type.size_of(?FlowRegionId), 4usize);
+    std.panic.assert_eq(Type.size_of(?FlowValId), 4usize);
+    std.panic.assert_eq(Type.size_of(?StateChainId), 4usize);
+    std.panic.assert_eq(Type.size_of(?DialectOpId), 4usize);
+    std.panic.assert_eq(Type.size_of(?NestNodeId), 4usize);
+    std.panic.assert_eq(Type.size_of(?SplNodeId), 4usize);
+    std.panic.assert_eq(Type.size_of(FlowNodeFlags), 2usize);
+
+    -- 最高位 niche 必须被 try_from / new 拒绝
+    std.panic.assert(FlowNodeId.new(0x8000_0000u32).is_none());
+    std.panic.assert(FlowRegionId.new(0xFFFF_FFFFu32).is_none());
+    std.panic.assert(FlowValId.new(0x8000_0000u32).is_none());
+    std.panic.assert(StateChainId.new(0x8000_0000u32).is_none());
+    std.panic.assert(DialectOpId.make(0x8000u16, 1u16).is_none());
+
+    -- FlowValId 次高位精确区分 region_arg 与 node_out
+    let arg = FlowValId.arg_at(7u32).unwrap();
+    let out = FlowValId.out_at(9u32).unwrap();
+    std.panic.assert(arg.is_region_arg());
+    std.panic.assert(not arg.is_node_out());
+    std.panic.assert_eq(arg.slot_index(), 7usize);
+    std.panic.assert(out.is_node_out());
+    std.panic.assert_eq(out.slot_index(), 9usize);
+
+    -- DialectOpId 15+16 位段往返无损
+    let dop = DialectOpId.make(12u16, 345u16).unwrap();
+    std.panic.assert_eq(dop.dialect_u16(), 12u16);
+    std.panic.assert_eq(dop.opcode_u16(), 345u16);
+}
+
+test flow_tx_commit_rollback_monotonic_epoch_and_lazy_envs {
+    var pool = SemanticPool<>.new();
+    let ty_i32 = test_type_i32(pool.ref);
+    var g = FlowGraph<>.new(test_phys_key(1u32), SymId.empty);
+    let r0 =
+        g
+            .append_region(
+                FlowRegionRow {
+                    kind: .fn_region,
+                    purity_bound: .p5,
+                    owner_node: null,
+                    parent: null,
+                    args: ExtraSlice.EMPTY,
+                    results: ExtraSlice.EMPTY,
+                    state_in: ExtraSlice.EMPTY,
+                    state_out: ExtraSlice.EMPTY,
+                    nodes: ExtraSlice.EMPTY,
+                },
+            );
+    g.root_region = r0;
+    std.panic.assert_eq(g.epoch, 0u64);
+    std.panic.assert_eq(g.env_column_len(), 0usize);
+
+    -- 1. 外层事务开启（epoch=0），内层事务提交（epoch=1），外层回滚（epoch 必须单调变为 2，绝不倒退回 1！）
+    let outer_tx = g.begin_tx();
+    let inner_tx = g.begin_tx();
+    let _n0 =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .const_int,
+                    flags: FlowNodeFlags.PURE_INLINE,
+                    region: r0,
+                    result_ty: ty_i32,
+                    data: 42u64,
+                },
+                FlowNodeColdRow {
+                    span: ItemRelSpan.SYNTHETIC,
+                    origin_inst: null,
+                    dialect_op: null,
+                    proof_tag: 0u32,
+                },
+                RuntimeEnvId.new(1u32).unwrap(),
+            );
+    std.panic.assert_eq(g.node_count(), 1usize);
+    std.panic.assert_eq(g.env_column_len(), 1usize);
+    inner_tx.commit(g.ref);
+    std.panic.assert_eq(g.epoch, 1u64);
+
+    outer_tx.rollback(g.ref);
+    std.panic.assert_eq(g.node_count(), 0usize);
+    std.panic.assert_eq(g.env_column_len(), 0usize);
+    std.panic.assert_eq(g.epoch, 2u64);
+}
+
+test stable_variant_pattern_view_and_malformed_packet_folding {
+    var pool = SemanticPool<>.new();
+    let ty_i32 = test_type_i32(pool.ref);
+    var g = FlowGraph<>.new(test_phys_key(2u32), SymId.empty);
+    let r0 =
+        g
+            .append_region(
+                FlowRegionRow {
+                    kind: .fn_region,
+                    purity_bound: .p5,
+                    owner_node: null,
+                    parent: null,
+                    args: ExtraSlice.EMPTY,
+                    results: ExtraSlice.EMPTY,
+                    state_in: ExtraSlice.EMPTY,
+                    state_out: ExtraSlice.EMPTY,
+                    nodes: ExtraSlice.EMPTY,
+                },
+            );
+    g.root_region = r0;
+
+    let n_const =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .const_int,
+                    flags: FlowNodeFlags.PURE_INLINE,
+                    region: r0,
+                    result_ty: ty_i32,
+                    data: 99u64,
+                },
+                FlowNodeColdRow {
+                    span: ItemRelSpan.SYNTHETIC,
+                    origin_inst: null,
+                    dialect_op: null,
+                    proof_tag: 0u32,
+                },
+                RuntimeEnvId.empty,
+            );
+
+    -- 故意构造非法越界 Packet 偏移与非 Packet 算术节点，验证视图统一收口折叠为 .invalid（零 unwrap panic！）
+    let n_bad =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .int_binary,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: r0,
+                    result_ty: ty_i32,
+                    data: 0x00FF_FFFF_0000_0000u64,
+                },
+                FlowNodeColdRow {
+                    span: ItemRelSpan.SYNTHETIC,
+                    origin_inst: null,
+                    dialect_op: null,
+                    proof_tag: 0u32,
+                },
+                RuntimeEnvId.empty,
+            );
+    let n_missing_pkt =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .int_binary,
+                    flags: FlowNodeFlags.PURE_INLINE,
+                    region: r0,
+                    result_ty: ty_i32,
+                    data: 0u64,
+                },
+                FlowNodeColdRow {
+                    span: ItemRelSpan.SYNTHETIC,
+                    origin_inst: null,
+                    dialect_op: null,
+                    proof_tag: 0u32,
+                },
+                RuntimeEnvId.empty,
+            );
+
+    let v_ok = FlowNodeView<.graph = g.ref> { id: n_const }
+    let got_const = v_ok match {
+        .const_val(p) => p.raw_data,
+        _ => 0u64,
+    }
+    std.panic.assert_eq(got_const, 99u64);
+
+    let v_bad = FlowNodeView<.graph = g.ref> { id: n_bad }
+    let is_invalid = v_bad match {
+        .invalid => true,
+        _ => false,
+    }
+    std.panic.assert(is_invalid);
+
+    let v_missing = FlowNodeView<.graph = g.ref> { id: n_missing_pkt }
+    let is_missing_invalid = v_missing match {
+        .invalid => true,
+        _ => false,
+    }
+    std.panic.assert(is_missing_invalid);
+}
+
+test sexpr_display_escaping_and_pure_lisp_formatting {
+    var escaped = String<>.new();
+    write_sexpr_str(escaped.ref, "a\"b\\c\nd").unwrap();
+    std.panic.assert_eq(escaped.as_str(), "\"a\\\"b\\\\c\\nd\"");
+
+    var pool = SemanticPool<>.new();
+    let ty_i32 = test_type_i32(pool.ref);
+    var strings = StringPool<>.new();
+    let sym = strings.intern("validate_\"utf8\"").unwrap();
+    var g = FlowGraph<>.new(test_phys_key(108u32), sym);
+    let s1 = g.push_state_chain(StateChainKind.mem_disjoint(0u32));
+    let s2 = g.push_state_chain(StateChainKind.unwind_drop_state);
+    let sin = g.push_extra_words([s1.raw_u32(), s2.raw_u32()].as_slice());
+    let r0 =
+        g
+            .append_region(
+                FlowRegionRow {
+                    kind: .fn_region,
+                    purity_bound: .p4,
+                    owner_node: null,
+                    parent: null,
+                    args: ExtraSlice.EMPTY,
+                    results: ExtraSlice.EMPTY,
+                    state_in: sin,
+                    state_out: sin,
+                    nodes: ExtraSlice.EMPTY,
+                },
+            );
+    g.root_region = r0;
+    let n0 =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .const_int,
+                    flags: FlowNodeFlags.PURE_INLINE,
+                    region: r0,
+                    result_ty: ty_i32,
+                    data: 7u64,
+                },
+                FlowNodeColdRow {
+                    span: ItemRelSpan.SYNTHETIC,
+                    origin_inst: null,
+                    dialect_op: null,
+                    proof_tag: 0u32,
+                },
+                RuntimeEnvId.empty,
+            );
+    let nodes_s = g.push_extra_words([n0.raw_u32()].as_slice());
+    var rrow = g.region_row(r0).unwrap();
+    rrow.nodes = nodes_s;
+    expect_flow_void(g.try_update_region_row(r0, rrow));
+
+    let text = dump_flow_graph(g.ref, pool.ref, strings.ref);
+
+    -- 验证纯 Lisp S-expr 平衡括号与规范原子格式（无 C 风格后缀）
+    var depth: i32 = 0i32;
+    let bytes = luna_base.str_as_bytes(text.as_str());
+    var in_str = false;
+    var esc = false;
+    for i in 0usize..bytes.len() {
+        let b = bytes[i].*;
+        if in_str {
+            if esc {
+                esc = false;
+            } else if b == 0x5Cu8 {
+                esc = true;
+            } else if b == 0x22u8 {
+                in_str = false;
+            }
+            continue;
+        }
+        if b == 0x22u8 {
+            in_str = true;
+        } else if b == 0x28u8 {
+            depth += 1i32;
+        } else if b == 0x29u8 {
+            depth -= 1i32;
+            std.panic.assert(depth >= 0i32);
+        }
+    }
+    std.panic.assert_eq(depth, 0i32);
+    std.panic.assert(text.contains("(s1 (mem_disjoint 0))"));
+    std.panic.assert(text.contains("(s2 unwind_drop_state)"));
+    std.panic.assert(text.contains("\"validate_\\\"utf8\\\"\""));
+}
+
+test all_84_raw_iir_ops_mapping_and_lowering {
+    var pool = SemanticPool<>.new();
+    let ty_i32 = test_type_i32(pool.ref);
+
+    -- 验证全部 84 条 RawIirOp (0..=83) 均可无遗漏映射到合法 FlowOpKind
+    for code in 0u8..84u8 {
+        let raw_op = RawIirOp.try_from(code).unwrap();
+        let mapped = map_raw_iir_op(raw_op);
+        std.panic.assert(FlowOpKind.decode(mapped.code()).is_some());
+    }
+
+    -- 构造含分离指针参数 + 非分离只读参数（防误纯化回归）+ 内存读写的真实 IirUnit 执行端到端降级
+    var unit = IirUnit<>.new(test_mono_key(55u32), test_phys_key(55u32), ty_i32);
+    unit
+        .params
+        .push(
+            IirParam {
+                local: LocalIdx.from_index(0usize),
+                ty: ty_i32,
+                env: RuntimeEnvId.empty,
+                ptr_attrs: PointerParamAttrs {
+                    noalias: true,
+                    readonly: true,
+                    writeonly: false,
+                    nocapture: true,
+                    nonnull: true,
+                    dereferenceable: true,
+                    _pad: 0u2,
+                },
+                by_move: false,
+            },
+        );
+    unit
+        .params
+        .push(
+            IirParam {
+                local: LocalIdx.from_index(1usize),
+                ty: ty_i32,
+                env: RuntimeEnvId.empty,
+                ptr_attrs: PointerParamAttrs {
+                    noalias: true,
+                    readonly: false,
+                    writeonly: false,
+                    nocapture: true,
+                    nonnull: true,
+                    dereferenceable: true,
+                    _pad: 0u2,
+                },
+                by_move: false,
+            },
+        );
+    unit
+        .params
+        .push(
+            IirParam {
+                local: LocalIdx.from_index(2usize),
+                ty: ty_i32,
+                env: RuntimeEnvId.empty,
+                ptr_attrs: PointerParamAttrs {
+                    noalias: true,
+                    readonly: false,
+                    writeonly: false,
+                    nocapture: true,
+                    nonnull: true,
+                    dereferenceable: true,
+                    _pad: 0u2,
+                },
+                by_move: false,
+            },
+        );
+
+    -- param 3: 仅 readonly 但无 noalias（在含写函数内可能与其他可变参数别名，绝不可脱链为 pure_readonly！）
+    unit
+        .params
+        .push(
+            IirParam {
+                local: LocalIdx.from_index(3usize),
+                ty: ty_i32,
+                env: RuntimeEnvId.empty,
+                ptr_attrs: PointerParamAttrs {
+                    noalias: false,
+                    readonly: true,
+                    writeonly: false,
+                    nocapture: false,
+                    nonnull: true,
+                    dereferenceable: true,
+                    _pad: 0u2,
+                },
+                by_move: false,
+            },
+        );
+
+    let p0 = unit.append(RawIirOp.local, 0u64, ty_i32, RuntimeEnvId.empty, ItemRelSpan.SYNTHETIC);
+    let p1 = unit.append(RawIirOp.local, 1u64, ty_i32, RuntimeEnvId.empty, ItemRelSpan.SYNTHETIC);
+    let p2 = unit.append(RawIirOp.local, 2u64, ty_i32, RuntimeEnvId.empty, ItemRelSpan.SYNTHETIC);
+    let rd_pkt = unit.encode([p0].as_slice(), Slice<u32>.empty());
+    let rd = unit.append(RawIirOp.read_ptr, rd_pkt, ty_i32, RuntimeEnvId.empty, ItemRelSpan.SYNTHETIC);
+    let w1_pkt = unit.encode([p1, rd].as_slice(), Slice<u32>.empty());
+    let _w1 = unit.append(RawIirOp.write_ptr, w1_pkt, ty_i32, RuntimeEnvId.empty, ItemRelSpan.SYNTHETIC);
+    let w2_pkt = unit.encode([p2, rd].as_slice(), Slice<u32>.empty());
+    let w2 = unit.append(RawIirOp.write_ptr, w2_pkt, ty_i32, RuntimeEnvId.empty, ItemRelSpan.SYNTHETIC);
+    unit.root = w2;
+
+    let res = lower_iir_to_flow(unit.ref, null, Slice<u32>.empty()).unwrap();
+    std.panic.assert_eq(res.lowered_insts, 6u32);
+    verify_flow_graph(res.graph.ref).unwrap();
+
+    -- HO-DOSL 状态拆分验证：param 0 (noalias+readonly) 纯化，param 1/2 独立链，param 3 (无 noalias) 必须保守落入 shared_mutable！
+    std.panic.assert(res.state_plan.access_for_param(0u32) matches .pure_readonly?);
+    std.panic.assert(res.state_plan.access_for_param(3u32) matches .shared_mutable(_)?);
+    std.panic.assert(res.state_plan.are_params_separated(0u32, 1u32));
+    std.panic.assert(res.state_plan.are_params_separated(1u32, 2u32));
+    let rd_node = FlowNodeId.from_index(3usize).unwrap();
+    std.panic.assert(not res.graph.flags_of(rd_node).unwrap().has_state_edge);
+}
+
+test cross_cgu_inline_gates_and_lambda_splicing_with_drop_merge {
+    var pool = SemanticPool<>.new();
+    let ty_i32 = test_type_i32(pool.ref);
+    let ty_bool = test_type_bool(pool.ref);
+
+    -- 构造被调方函数（含 1 个带类型 bool 的 Packet 计算节点 + 1 个 osdc_drop_node）
+    var callee_g = FlowGraph<>.new(test_phys_key(20u32), SymId.empty);
+    let cr =
+        callee_g
+            .append_region(
+                FlowRegionRow {
+                    kind: .fn_region,
+                    purity_bound: .p4,
+                    owner_node: null,
+                    parent: null,
+                    args: ExtraSlice.EMPTY,
+                    results: ExtraSlice.EMPTY,
+                    state_in: ExtraSlice.EMPTY,
+                    state_out: ExtraSlice.EMPTY,
+                    nodes: ExtraSlice.EMPTY,
+                },
+            );
+    callee_g.root_region = cr;
+    let c_arg = callee_g.alloc_region_arg_val().unwrap();
+    let c_pkt =
+        callee_g
+            .encode_packet(
+                [c_arg].as_slice(),
+                Slice<StateChainId>.empty(),
+                [ty_bool].as_slice(),
+                Slice<StateChainId>.empty(),
+                [7u32].as_slice(),
+            );
+    let _c1 =
+        callee_g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .scalar_cmp,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: cr,
+                    result_ty: ty_bool,
+                    data: c_pkt,
+                },
+                FlowNodeColdRow {
+                    span: ItemRelSpan.SYNTHETIC,
+                    origin_inst: null,
+                    dialect_op: null,
+                    proof_tag: 0u32,
+                },
+                RuntimeEnvId.empty,
+            );
+    let _c2 =
+        callee_g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .osdc_drop_node,
+                    flags: FlowNodeFlags.STATEFUL_PACKET,
+                    region: cr,
+                    result_ty: ty_i32,
+                    data: 0u64,
+                },
+                FlowNodeColdRow {
+                    span: ItemRelSpan.SYNTHETIC,
+                    origin_inst: null,
+                    dialect_op: null,
+                    proof_tag: 0u32,
+                },
+                RuntimeEnvId.empty,
+            );
+
+    let avx2 = IsaFeatureMask { bits: 0b100u64 }
+    let summary = build_inline_summary(callee_g.ref, .normal, avx2, 64u32, false, 64u32);
+    std.panic.assert_eq(summary.inst_cost, 2u32);
+    std.panic.assert(summary.has_drop_across_unwind);
+
+    -- 门禁 1 拒绝：调用方不具备 AVX2 特性（DR-0017）
+    let bad_isa_cfg = InlineGateConfig {
+        caller_features: IsaFeatureMask.BASELINE,
+        caller_budget: FrameBudget { current_est_bytes: 128u32, certified_max_bytes: 512u32 },
+        caller_is_cold: false,
+        current_depth: 0u32,
+        cost_budget: 128u32,
+    }
+    let isa_res = check_inline_gates(summary.ref, bad_isa_cfg);
+    std.panic.assert(isa_res.contains_err(FlowErr.IsaFeatureMismatch));
+
+    -- 门禁 2 拒绝：内联后 480 + 64 = 544 > CertifiedBound 512
+    let bad_bound_cfg = InlineGateConfig {
+        caller_features: avx2,
+        caller_budget: FrameBudget { current_est_bytes: 480u32, certified_max_bytes: 512u32 },
+        caller_is_cold: false,
+        current_depth: 0u32,
+        cost_budget: 128u32,
+    }
+    let bound_res = check_inline_gates(summary.ref, bad_bound_cfg);
+    std.panic.assert(bound_res.contains_err(FlowErr.FrameBoundExceeded));
+
+    -- 门禁通过：在调用方执行零 Phi 修复 RVSDG 拼接并合并 OSDC DropNode
+    var caller_g = FlowGraph<>.new(test_phys_key(21u32), SymId.empty);
+    let r0 =
+        caller_g
+            .append_region(
+                FlowRegionRow {
+                    kind: .fn_region,
+                    purity_bound: .p4,
+                    owner_node: null,
+                    parent: null,
+                    args: ExtraSlice.EMPTY,
+                    results: ExtraSlice.EMPTY,
+                    state_in: ExtraSlice.EMPTY,
+                    state_out: ExtraSlice.EMPTY,
+                    nodes: ExtraSlice.EMPTY,
+                },
+            );
+    caller_g.root_region = r0;
+    let apply_id =
+        caller_g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .apply_direct,
+                    flags: FlowNodeFlags.PURE_INLINE,
+                    region: r0,
+                    result_ty: ty_i32,
+                    data: 20u64,
+                },
+                FlowNodeColdRow {
+                    span: ItemRelSpan.SYNTHETIC,
+                    origin_inst: null,
+                    dialect_op: null,
+                    proof_tag: 0u32,
+                },
+                RuntimeEnvId.empty,
+            );
+    let ok_cfg = InlineGateConfig {
+        caller_features: avx2,
+        caller_budget: FrameBudget { current_est_bytes: 128u32, certified_max_bytes: 512u32 },
+        caller_is_cold: false,
+        current_depth: 0u32,
+        cost_budget: 128u32,
+    }
+    let report = try_splice_lambda_into_call(caller_g.ref, apply_id, summary.ref, ok_cfg, true) match {
+        r! => r,
+        error _ => std.panic.panic("splice failed"),
+    }
+    std.panic.assert_eq(report.spliced_nodes, 1u32);
+    std.panic.assert_eq(report.merged_drop_nodes, 1u32);
+    std.panic.assert(caller_g.flags_of(apply_id).unwrap().is_dead);
+
+    -- 验证被拼接节点保留了自有类型 ty_bool、Packet 数据区与 r0.nodes 归属！
+    let spliced_id = report.result_node.unwrap();
+    std
+        .panic
+        .assert_eq(caller_g.result_ty_of(spliced_id).unwrap().term().raw_u32(), ty_bool.term().raw_u32());
+    std.panic.assert(caller_g.decode_packet(spliced_id).is_some());
+    std.panic.assert_eq(caller_g.region_row(r0).unwrap().nodes.len, 1u32);
+}
+
+test nesting_tree_free_vars_and_earliest_scope {
+    var pool = SemanticPool<>.new();
+    let ty_i32 = test_type_i32(pool.ref);
+    var g = FlowGraph<>.new(test_phys_key(30u32), SymId.empty);
+    let v_outer = g.alloc_region_arg_val().unwrap();
+    let v_inner = g.alloc_region_arg_val().unwrap();
+    let a0 = g.push_extra_words([v_outer.raw_u32()].as_slice());
+    let a1 = g.push_extra_words([v_inner.raw_u32()].as_slice());
+
+    let r0 =
+        g
+            .append_region(
+                FlowRegionRow {
+                    kind: .fn_region,
+                    purity_bound: .p5,
+                    owner_node: null,
+                    parent: null,
+                    args: a0,
+                    results: ExtraSlice.EMPTY,
+                    state_in: ExtraSlice.EMPTY,
+                    state_out: ExtraSlice.EMPTY,
+                    nodes: ExtraSlice.EMPTY,
+                },
+            );
+    let r1 =
+        g
+            .append_region(
+                FlowRegionRow {
+                    kind: .theta,
+                    purity_bound: .p5,
+                    owner_node: null,
+                    parent: r0,
+                    args: a1,
+                    results: ExtraSlice.EMPTY,
+                    state_in: ExtraSlice.EMPTY,
+                    state_out: ExtraSlice.EMPTY,
+                    nodes: ExtraSlice.EMPTY,
+                },
+            );
+    let pkt =
+        g
+            .encode_packet(
+                [v_outer, v_inner].as_slice(),
+                Slice<StateChainId>.empty(),
+                [ty_i32].as_slice(),
+                Slice<StateChainId>.empty(),
+                Slice<u32>.empty(),
+            );
+    let n_add =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .int_binary,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: r1,
+                    result_ty: ty_i32,
+                    data: pkt,
+                },
+                FlowNodeColdRow {
+                    span: ItemRelSpan.SYNTHETIC,
+                    origin_inst: null,
+                    dialect_op: null,
+                    proof_tag: 0u32,
+                },
+                RuntimeEnvId.empty,
+            );
+    var r1_row = g.region_row(r1).unwrap();
+    r1_row.nodes = g.push_extra_words([n_add.raw_u32()].as_slice());
+    expect_flow_void(g.try_update_region_row(r1, r1_row));
+    g.root_region = r0;
+
+    let tree = build_nesting_tree(g.ref);
+    tree.verify_invariants().unwrap();
+    let n0 = tree.nest_for_region(r0).unwrap();
+    let n1 = tree.nest_for_region(r1).unwrap();
+    std.panic.assert(tree.is_ancestor(n0, n1));
+
+    -- 节点输出值本身也必须被登记在所属区域 r1 的 binders 中（绝不误判为外部自由变量！）
+    let n_add_out = FlowValId.out_at(n_add.raw_u32()).unwrap();
+    std.panic.assert_eq(tree.def_scope_of(n_add_out).unwrap().raw_u32(), n1.raw_u32());
+
+    -- 仅依赖 v_outer 的纯表达式可合法外提到 r0 (n0)；同时依赖 v_inner 的必须留在 r1 (n1)
+    std.panic.assert_eq(tree.earliest_scope([v_outer].as_slice()).unwrap().raw_u32(), n0.raw_u32());
+    std
+        .panic
+        .assert_eq(tree.earliest_scope([v_outer, v_inner].as_slice()).unwrap().raw_u32(), n1.raw_u32());
+
+    -- 尝试把依赖 v_inner (定义在 r1) 的 n_add 外提到 r0 -> 必须被 hoist_invariant 拒绝！
+    let c_add = FlowCursor<.graph = g.ref>.at(n_add).unwrap();
+    let hoist_bad = c_add.hoist_invariant(r0, tree.ref) match {
+        error CursorErr.NestingViolation => true,
+        _ => false,
+    }
+    std.panic.assert(hoist_bad);
+}
+
+test spl_two_pass_non_iterative_liveness_with_loop_and_early_exit {
+    -- 构造结构化程序：
+    --   def v0, v1;
+    --   while (cond uses v0) {
+    --     if (c) { use v1; break; } else { use v2; }
+    --   }
+    --   return v0;
+    var skel = SplSkeleton<>.new();
+    let s_init = skel.push_atom(.atom_eps, 0u16, false, null);       -- idx 0: def v0, v1
+    let s_brk_body = skel.push_atom(.atom_break, 1u16, false, null); -- idx 1: use v1, break
+    let s_else_body = skel.push_atom(.atom_eps, 1u16, false, null);  -- idx 2: use v2
+    let s_if = expect_spl_id(skel.try_push_parallel(s_brk_body, s_else_body, 1u16, null)); -- idx 3
+    let s_loop =
+        expect_spl_id(
+            skel.try_push_loop(s_if, false, 0u16, null),
+        );                                                                                 -- idx 4: cond uses v0
+    let s_seq1 = expect_spl_id(skel.try_push_series(s_init, s_loop, 0u16));                -- idx 5
+    let s_ret = skel.push_atom(.atom_return, 0u16, false, null);                           -- idx 6: ret v0
+    let _s_root = expect_spl_id(skel.try_push_series(s_seq1, s_ret, 0u16));                -- idx 7
+
+    -- 变量位图：bit 0 = v0 (gpr), bit 1 = v1 (gpr), bit 2 = v2 (vec), bit 3 = state (ignored!)
+    let classes = [RegClass.gpr, RegClass.gpr, RegClass.vec, RegClass.ignored_zst_or_state];
+    let gd =
+        [
+            AtomGenDef { gen_mask: 0u64, def_mask: 0b0011u64, cond_use_mask: 0u64, ret_use_mask: 0u64 },
+            AtomGenDef { gen_mask: 0b1010u64, def_mask: 0u64, cond_use_mask: 0u64, ret_use_mask: 0u64 },
+            AtomGenDef { gen_mask: 0b0100u64, def_mask: 0u64, cond_use_mask: 0u64, ret_use_mask: 0u64 },
+            AtomGenDef.EMPTY,
+            AtomGenDef { gen_mask: 0u64, def_mask: 0u64, cond_use_mask: 0b0001u64, ret_use_mask: 0u64 },
+            AtomGenDef.EMPTY,
+            AtomGenDef { gen_mask: 0u64, def_mask: 0u64, cond_use_mask: 0u64, ret_use_mask: 0b0001u64 },
+            AtomGenDef.EMPTY,
+        ];
+
+    let live = run_spl_liveness(skel.ref, gd.as_slice(), classes.as_slice()).unwrap();
+
+    -- 循环头 (s_loop=4) 必含 v0 (cond & post-loop ret)、v1 (break臂)、v2 (else臂)、v3 (state)
+    std.panic.assert_eq(live.live_in.get_word(4usize, 0usize), 0b1111u64);
+
+    -- 早退 return (s_ret=6) 出口活跃集恒为空 L(R) = 0！
+    std.panic.assert_eq(live.live_out.get_word(6usize, 0usize), 0u64);
+
+    -- else 分支出口经循环回边必包含循环头活跃集 0b1111；break 分支出口直达循环外仅需 v0 (0b0001)！
+    std.panic.assert_eq(live.live_out.get_word(2usize, 0usize), 0b1111u64);
+    std.panic.assert_eq(live.live_out.get_word(1usize, 0usize), 0b0001u64);
+
+    -- 寄存器压力统计必须剔除 bit 3 (ignored_zst_or_state)：gpr 峰值 = 2，vec 峰值 = 1
+    std.panic.assert_eq(live.peak_gpr, 2u16);
+    std.panic.assert_eq(live.peak_vec, 1u16);
+}
+
+test lospre_pressure_aware_hoisting_vs_spill_avoidance_and_trap_safety {
+    -- 构造：入口原子 preheader -> 循环体 (loop_theta，深度 1，体包含一个高频使用点 U)
+    var skel = SplSkeleton<>.new();
+    let s_pre = skel.push_atom(.atom_eps, 0u16, false, null);
+    let s_body = skel.push_atom(.atom_eps, 1u16, false, null);
+    let s_loop = expect_spl_id(skel.try_push_loop(s_body, true, 0u16, null));
+    let _s_root = expect_spl_id(skel.try_push_series(s_pre, s_loop, 0u16));
+
+    let vcount = skel.vertex_count.as(usize);
+    let body_bnd = skel.bounds_row(s_body).unwrap();
+    let loop_bnd = skel.bounds_row(s_loop).unwrap();
+    let pre_bnd = skel.bounds_row(s_pre).unwrap();
+
+    var v_flags = Vec<VertexCandFlags>.new();
+    var v_freq = Vec<u32>.new();
+    var low_pressure = Vec<PressurePoint>.new();
+    var high_pressure = Vec<PressurePoint>.new();
+    for v in 0usize..vcount {
+        var vf = VertexCandFlags.NONE;
+
+        -- 循环体尾点使用表达式（且向下必用）；入口点操作数尚未就绪，不可保活
+        if v == body_bnd.v_t.as(usize) {
+            vf.used = true;
+            vf.anticipable = true;
+        }
+        if v == pre_bnd.v_s.as(usize) {
+            vf.allowed_live = false;
+        }
+        v_flags.push(vf);
+        let fq = if v == body_bnd.v_s.as(usize) or v == body_bnd.v_t.as(usize) { 2560u32 } else { 256u32 }
+        v_freq.push(fq);
+        low_pressure.push(PressurePoint { gpr_live: 4u16, vec_live: 0u16 });
+        high_pressure.push(PressurePoint { gpr_live: 14u16, vec_live: 0u16 });
+    }
+
+    -- 廉价循环不变表达式（eval_cost = 1.0 = 256 Q8）
+    let cand = LospreCandidate {
+        expr_id: 1u32,
+        reg_class: .gpr,
+        eval_cost_q8: 256u64,
+        is_speculatable: true,
+    }
+    var scratch = LospreDpScratch<>.new();
+
+    -- 场景 A（低压 4 < 13）：外提到循环前导（循环头 loop_bnd.v_s 保活 = true），总代价远低于循环内重算
+    let sol_low =
+        solve_lospre_candidate(
+            skel.ref,
+            v_flags.as_slice(),
+            v_freq.as_slice(),
+            low_pressure.as_slice(),
+            cand,
+            LospreConfig.X86_64_DEFAULT,
+            scratch.ref,
+        )
+            .unwrap();
+    std.panic.assert(sol_low.vertex_live.get(loop_bnd.v_s.as(usize)).unwrap());
+
+    -- 场景 B（高压 14 >= 13）：外提会诱发循环内栈 spill，LOSPRE 必须拒绝在循环内保活！
+    let sol_high =
+        solve_lospre_candidate(
+            skel.ref,
+            v_flags.as_slice(),
+            v_freq.as_slice(),
+            high_pressure.as_slice(),
+            cand,
+            LospreConfig.X86_64_DEFAULT,
+            scratch.ref,
+        )
+            .unwrap();
+    std.panic.assert(not sol_high.vertex_live.get(body_bnd.v_s.as(usize)).unwrap());
+
+    -- 增量压力同步验证
+    apply_pressure_delta(low_pressure.ref, sol_low.ref, .gpr);
+    std.panic.assert_eq(low_pressure.get(loop_bnd.v_s.as(usize)).unwrap().gpr_live, 5u16);
+
+    -- 场景 C（P1+ 不可推测陷阱表达式）：若 body_bnd.v_s 不可向下必用，严禁跨不可推测边外提
+    let non_spec_cand = LospreCandidate {
+        expr_id: 2u32,
+        reg_class: .gpr,
+        eval_cost_q8: 1024u64,
+        is_speculatable: false,
+    }
+    let sol_safe =
+        solve_lospre_candidate(
+            skel.ref,
+            v_flags.as_slice(),
+            v_freq.as_slice(),
+            low_pressure.as_slice(),
+            non_spec_cand,
+            LospreConfig.X86_64_DEFAULT,
+            scratch.ref,
+        )
+            .unwrap();
+    std.panic.assert(sol_safe.optimal_cost < LOSPRE_INF);
+    std.panic.assert(not sol_safe.vertex_live.get(loop_bnd.v_s.as(usize)).unwrap());
+}
+
+test exo2_cursor_forwarding_invalidation_and_aliasing_guards {
+    var pool = SemanticPool<>.new();
+    let ty_i32 = test_type_i32(pool.ref);
+    var g = FlowGraph<>.new(test_phys_key(40u32), SymId.empty);
+    let s1 = g.push_state_chain(StateChainKind.mem_disjoint(0u32));
+    let s2 = g.push_state_chain(StateChainKind.mem_disjoint(1u32));
+    let r0 =
+        g
+            .append_region(
+                FlowRegionRow {
+                    kind: .fn_region,
+                    purity_bound: .p4,
+                    owner_node: null,
+                    parent: null,
+                    args: ExtraSlice.EMPTY,
+                    results: ExtraSlice.EMPTY,
+                    state_in: ExtraSlice.EMPTY,
+                    state_out: ExtraSlice.EMPTY,
+                    nodes: ExtraSlice.EMPTY,
+                },
+            );
+    let r1 =
+        g
+            .append_region(
+                FlowRegionRow {
+                    kind: .theta,
+                    purity_bound: .p4,
+                    owner_node: null,
+                    parent: r0,
+                    args: ExtraSlice.EMPTY,
+                    results: ExtraSlice.EMPTY,
+                    state_in: ExtraSlice.EMPTY,
+                    state_out: ExtraSlice.EMPTY,
+                    nodes: ExtraSlice.EMPTY,
+                },
+            );
+    g.root_region = r0;
+
+    let pkt_s1 =
+        g
+            .encode_packet(
+                Slice<FlowValId>.empty(),
+                [s1].as_slice(),
+                [ty_i32].as_slice(),
+                [s1].as_slice(),
+                Slice<u32>.empty(),
+            );
+    let pkt_s2 =
+        g
+            .encode_packet(
+                Slice<FlowValId>.empty(),
+                [s2].as_slice(),
+                [ty_i32].as_slice(),
+                [s2].as_slice(),
+                Slice<u32>.empty(),
+            );
+
+    let theta_a =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .theta_loop,
+                    flags: FlowNodeFlags.STATEFUL_PACKET,
+                    region: r0,
+                    result_ty: ty_i32,
+                    data: pkt_s1,
+                },
+                FlowNodeColdRow {
+                    span: ItemRelSpan.SYNTHETIC,
+                    origin_inst: null,
+                    dialect_op: null,
+                    proof_tag: 0u32,
+                },
+                RuntimeEnvId.empty,
+            );
+    let theta_b_alias =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .theta_loop,
+                    flags: FlowNodeFlags.STATEFUL_PACKET,
+                    region: r0,
+                    result_ty: ty_i32,
+                    data: pkt_s1,
+                },
+                FlowNodeColdRow {
+                    span: ItemRelSpan.SYNTHETIC,
+                    origin_inst: null,
+                    dialect_op: null,
+                    proof_tag: 0u32,
+                },
+                RuntimeEnvId.empty,
+            );
+    let theta_c_disjoint =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .theta_loop,
+                    flags: FlowNodeFlags.STATEFUL_PACKET,
+                    region: r0,
+                    result_ty: ty_i32,
+                    data: pkt_s2,
+                },
+                FlowNodeColdRow {
+                    span: ItemRelSpan.SYNTHETIC,
+                    origin_inst: null,
+                    dialect_op: null,
+                    proof_tag: 0u32,
+                },
+                RuntimeEnvId.empty,
+            );
+    let pure_inv =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .const_int,
+                    flags: FlowNodeFlags.PURE_INLINE,
+                    region: r1,
+                    result_ty: ty_i32,
+                    data: 5u64,
+                },
+                FlowNodeColdRow {
+                    span: ItemRelSpan.SYNTHETIC,
+                    origin_inst: null,
+                    dialect_op: null,
+                    proof_tag: 0u32,
+                },
+                RuntimeEnvId.empty,
+            );
+
+    let ca = FlowCursor<.graph = g.ref>.at(theta_a).unwrap();
+    let cb = FlowCursor<.graph = g.ref>.at(theta_b_alias).unwrap();
+    let cc = FlowCursor<.graph = g.ref>.at(theta_c_disjoint).unwrap();
+    let cinv = FlowCursor<.graph = g.ref>.at(pure_inv).unwrap();
+
+    -- 1. 共享状态链 s1 的循环融合必须被 HO-DOSL 守卫拒绝（StateAliasing）且 epoch 不变
+    let alias_rejected = ca.fuse_thetas(cb) match {
+        error CursorErr.StateAliasing => true,
+        _ => false,
+    }
+    std.panic.assert(alias_rejected);
+    std.panic.assert_eq(g.epoch, 0u64);
+
+    -- 2. 分离状态链 s1 vs s2 融合成功，旧游标必须立即失效（StaleCursor），经 ForwardMap 转发后存活/删除精准区分
+    let (fused, fmap) = ca.fuse_thetas(cc) match {
+        ok! => ok,
+        error _ => std.panic.panic("fuse_thetas failed"),
+    }
+    std.panic.assert(ca.ensure_fresh().contains_err(CursorErr.StaleCursor));
+    let forwarded_a = fmap.forward(ca).unwrap();
+    std.panic.assert_eq(forwarded_a.node.raw_u32(), fused.node.raw_u32());
+    std.panic.assert(fmap.forward(cc).contains_err(CursorErr.StaleCursor));
+
+    -- 3. 转发外提纯不变量并验证 NestingTree 合法性
+    let nesting = build_nesting_tree(g.ref);
+    let cinv_fresh = fmap.forward(cinv).unwrap();
+    let (hoisted, _fmap2) = cinv_fresh.hoist_invariant(r0, nesting.ref) match {
+        ok! => ok,
+        error _ => std.panic.panic("hoist_invariant failed"),
+    }
+    std.panic.assert_eq(hoisted.region().unwrap().raw_u32(), r0.raw_u32());
+}
+
+test mimir_dialect_registry_purity_monotonicity_and_arity_checks {
+    var reg = DialectRegistry<>.new();
+    let op_id = DialectOpId.make(1u16, 7u16).unwrap();
+    let op_spec = DialectOpSpec {
+        op_id: op_id,
+        name: SymId.empty,
+        max_purity: .p3,
+        reads_state: true,
+        writes_state: false,
+        may_trap: false,
+        is_commutative: true,
+        min_val_inputs: 1u16,
+        max_val_inputs: 2u16,
+        val_outputs: 1u16,
+        spec_digest: Digest128.ZERO,
+    }
+    expect_flow_void(reg.try_register_spec(op_spec));
+
+    -- dialect == 0 为核心保留域，注册必拒
+    let core_bad = DialectOpSpec {
+        op_id: DialectOpId.make(0u16, 1u16).unwrap(),
+        name: SymId.empty,
+        max_purity: .p5,
+        reads_state: false,
+        writes_state: false,
+        may_trap: false,
+        is_commutative: false,
+        min_val_inputs: 0u16,
+        max_val_inputs: 0u16,
+        val_outputs: 0u16,
+        spec_digest: Digest128.ZERO,
+    }
+    let core_rejected = reg.try_register_spec(core_bad) match {
+        error FlowErr.DialectVerificationFailed => true,
+        _ => false,
+    }
+    std.panic.assert(core_rejected);
+
+    var pool = SemanticPool<>.new();
+    let ty_i32 = test_type_i32(pool.ref);
+    var g = FlowGraph<>.new(test_phys_key(50u32), SymId.empty);
+    let r0 =
+        g
+            .append_region(
+                FlowRegionRow {
+                    kind: .fn_region,
+                    purity_bound: .p5,
+                    owner_node: null,
+                    parent: null,
+                    args: ExtraSlice.EMPTY,
+                    results: ExtraSlice.EMPTY,
+                    state_in: ExtraSlice.EMPTY,
+                    state_out: ExtraSlice.EMPTY,
+                    nodes: ExtraSlice.EMPTY,
+                },
+            );
+    g.root_region = r0;
+    let v0 = g.alloc_region_arg_val().unwrap();
+    let pkt =
+        g
+            .encode_packet(
+                [v0].as_slice(),
+                Slice<StateChainId>.empty(),
+                [ty_i32].as_slice(),
+                Slice<StateChainId>.empty(),
+                Slice<u32>.empty(),
+            );
+
+    -- 节点声明 P5 高于方言契约 max_purity = P3 -> 必须被纯度单调门禁拦截！
+    let bad_node =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .dialect_ext,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: r0,
+                    result_ty: ty_i32,
+                    data: pkt,
+                },
+                FlowNodeColdRow {
+                    span: ItemRelSpan.SYNTHETIC,
+                    origin_inst: null,
+                    dialect_op: op_id,
+                    proof_tag: 0u32,
+                },
+                RuntimeEnvId.empty,
+            );
+    std
+        .panic
+        .assert(reg.verify_dialect_node(g.ref, bad_node).contains_err(FlowErr.PurityMonotonicityViolation));
+
+    -- 修正为合法纯度 P3 -> 校验通过！
+    let ok_node =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .dialect_ext,
+                    flags: FlowNodeFlags.PURE_PACKET.with_purity(.p3),
+                    region: r0,
+                    result_ty: ty_i32,
+                    data: pkt,
+                },
+                FlowNodeColdRow {
+                    span: ItemRelSpan.SYNTHETIC,
+                    origin_inst: null,
+                    dialect_op: op_id,
+                    proof_tag: 0u32,
+                },
+                RuntimeEnvId.empty,
+            );
+    reg.verify_dialect_node(g.ref, ok_node).unwrap();
+}

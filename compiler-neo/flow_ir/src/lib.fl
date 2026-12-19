@@ -1,0 +1,100 @@
+{-
+    `luna_flow_ir` — 唯一中端 IR（RVSDG + HO-DOSL 状态拆分 + NestingTree + 跨 CGU 内联 +
+    SPL-PCSP $O(n)$ 活跃分析与 LOSPRE + Exo 2 Cursor + MimIR 方言 + Lisp S-expr Display）
+    显式公开导出入口（严禁 `pub use m.*;`）。
+-}
+pub use cursor.{CursorForwardMap, FlowCursor}
+pub use dialect.{DialectOpSpec, DialectRegistry, FlowDialect}
+pub use display.{FlowDisplay, dump_flow_graph, write_flow_graph_sexpr, write_sexpr_str}
+pub use errors.{CursorErr, FlowErr, SplErr}
+pub use graph.{FlowGraph, FlowNodeColdRow, FlowNodeHotRow, FlowRegionRow, FlowUndoEntry}
+pub use ho_dosl.{
+    MAX_DISJOINT_MEM_CHAINS,
+    MemRootAccess,
+    ParamMemPartition,
+    StatePartitionPlan,
+    build_state_partition,
+    ensure_volatile_chain,
+    try_build_state_partition,
+}
+pub use ids.{DialectOpId, FlowNodeId, FlowRegionId, FlowValId, NestNodeId, SplNodeId, StateChainId}
+pub use inline_summary.{
+    DEFAULT_INLINE_COST_BUDGET,
+    FrameBudget,
+    FrozenFlowNode,
+    FrozenFlowSlice,
+    InlineGateConfig,
+    InlineHint,
+    InlineSummary,
+    IsaFeatureMask,
+    MAX_INLINE_DEPTH,
+    SpliceReport,
+    build_inline_summary,
+    check_inline_gates,
+    try_build_inline_summary,
+    try_splice_lambda_into_call,
+}
+pub use lospre.{
+    LOSPRE_INF,
+    LospreCandidate,
+    LospreConfig,
+    LospreDpScratch,
+    LospreDpTable,
+    LospreSolution,
+    LospreTraceRow,
+    MAX_LOSPRE_CANDIDATES,
+    Q8_EPS_BASE,
+    Q8_SPILL_COST,
+    Q8_WARN_COEFF,
+    VertexCandFlags,
+    apply_pressure_delta,
+    lifetime_cost_q8,
+    solve_lospre_candidate,
+    try_solve_lospre_candidate,
+}
+pub use lower_iir.{LowerResult, lower_iir_to_flow, map_raw_iir_op, try_lower_iir_to_flow, verify_flow_graph}
+pub use nesting.{NestNodeRow, NestingTree, NestingTreeDisplay, build_nesting_tree, try_build_nesting_tree}
+pub use ops.{
+    EarlyExitKind,
+    FlowNodeFlags,
+    FlowOpKind,
+    FlowPacket,
+    OverflowMode,
+    RegionKind,
+    StateChainKind,
+    purity_from_u3,
+    purity_min,
+    purity_name,
+    purity_rank,
+    purity_to_u3,
+}
+pub use spl_liveness.{
+    AtomGenDef,
+    LivenessResult,
+    MAX_LABELED_BREAK_DEPTH,
+    PressurePoint,
+    RegClass,
+    SlabBitset,
+    SplBoundaryRow,
+    SplHotRow,
+    SplNodeFlags,
+    SplNodeKind,
+    SplSkeleton,
+    SplSkeletonDisplay,
+    run_spl_liveness,
+    static_freq_q8,
+    try_project_flow_to_spl,
+    try_run_spl_liveness,
+}
+pub use tx.{FlowMark, FlowTx}
+pub use views.{
+    ConstNodePayload,
+    DialectNodePayload,
+    FlowNodeView,
+    FlowNodeViewPayload,
+    FlowNodeViewTag,
+    PacketNodePayload,
+    RegionNodePayload,
+}
+
+use tests;

@@ -1,0 +1,204 @@
+{-
+    `luna_egraph.display` — 纯 Lisp 风格 S-expression `Display` 上下文适配器（`AGENTS.md` §5）。
+
+    覆盖：
+    - `EGraphDisplay`（`SlottedEGraph`：含槽位 `$s0..`、等价类、基准 `ref`、状态掩码与 `ProofCert` 指纹）；
+    - `AeGraphDisplay`（`-O1` `AeGraph`：含无环 `union_next` 链与 `best_rep`/`best_cost`）；
+    - `ProofCertDisplay`（`ProofCert` 结构化摘要）。
+-}
+use aegraph.AeGraph;
+use builtin.fmt.{ByteWriter, Display}
+use ids.{AeNodeId, EClassId, ENodeId}
+use luna_base.StringPool;
+use luna_flow_ir.purity_name;
+use luna_pipeline.write_sexpr_str;
+use luna_pool.SemanticPool;
+use proof_cert.ProofCert;
+use slotted.{SlottedEGraph, SmallSlotMap}
+use std.prelude.*;
+
+pub struct EGraphDisplay {
+    pub egraph: *SlottedEGraph<>,
+    pub pool: *SemanticPool<>,
+    pub strings: *StringPool<>,
+}
+
+fn write_slot_map_sexpr(output: *W, smap: SmallSlotMap) -> !W.Err void where W :- ByteWriter {
+    output.write_str("(slots")!;
+    for i in 0usize..smap.len_usize() {
+        output.write_str(" ")!;
+        output.write_byte(36u8)!;
+        let s = std.fmt.format("s{}", smap.slots[i].*);
+        output.write_str(s.as_str())!;
+    }
+    output.write_str(")")
+}
+
+pub fn write_slotted_egraph_sexpr(
+    eg: *SlottedEGraph<>,
+    pool: *SemanticPool<>,
+    output: *W,
+) -> !W.Err void where W :- ByteWriter {
+    let head =
+        std
+            .fmt
+            .format(
+                "(slotted-egraph (classes {}) (nodes {}) (iters {})",
+                eg.class_count(),
+                eg.node_count(),
+                eg.completed_iters(),
+            );
+    output.write_str(head.as_str())!;
+
+    for c in 0usize..eg.class_count() {
+        let cid = EClassId.from_index(c).unwrap();
+
+        -- 只打印规范根等价类，避免 union 后的别名类重复输出
+        continue while eg.find(cid).raw_u32() != cid.raw_u32();
+        let crow = eg.class_row(cid).unwrap();
+        let c_head =
+            std
+                .fmt
+                .format(
+                    "\n  (eclass e{} (purity {}) (state-mask {}) (sym {}) (ref n{}) ",
+                    c,
+                    purity_name(crow.min_purity),
+                    crow.state_footprint,
+                    crow.sym_swap_mask,
+                    crow.ref_node.index(),
+                );
+        output.write_str(c_head.as_str())!;
+        write_slot_map_sexpr(output, crow.canonical_slots)!;
+
+        var cur = crow.node_head;
+        var guard: usize = 0usize;
+        while cur is nid? do {
+            let nrow = eg.node_row(nid).unwrap();
+            let ty_h = pool.content_hash(nrow.ty.term());
+            let n_head =
+                std
+                    .fmt
+                    .format(
+                        "\n    (enode n{} (op {}) (ty {}) (state {})",
+                        nid.index(),
+                        nrow.op.name(),
+                        ty_h,
+                        nrow.state_mask,
+                    );
+            output.write_str(n_head.as_str())!;
+            if nrow.lhs_class is lc? do {
+                let ls = std.fmt.format(" (lhs e{})", eg.find(lc).index());
+                output.write_str(ls.as_str())!;
+            }
+            if nrow.rhs_class is rc? do {
+                let rs = std.fmt.format(" (rhs e{})", eg.find(rc).index());
+                output.write_str(rs.as_str())!;
+            }
+            if nrow.op.is_inline_const() {
+                let ims = std.fmt.format(" (imm {})", nrow.imm);
+                output.write_str(ims.as_str())!;
+            }
+            output.write_str(")")!;
+            cur = nrow.next_in_class;
+            guard += 1usize;
+            break while guard > eg.node_count();
+        }
+        output.write_str(")")!;
+    }
+    output.write_str(")")
+}
+
+impl Display for EGraphDisplay {
+    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void where W :- ByteWriter {
+        let _ = self.strings.*;
+        write_slotted_egraph_sexpr(self.egraph.*, self.pool.*, output)
+    }
+}
+
+pub fn dump_slotted_egraph(eg: *SlottedEGraph<>, pool: *SemanticPool<>) -> String<> {
+    var out = String<>.new();
+    let _ = write_slotted_egraph_sexpr(eg, pool, out.ref);
+    out
+}
+
+pub struct AeGraphDisplay {
+    pub aegraph: *AeGraph<>,
+    pub pool: *SemanticPool<>,
+}
+
+pub fn write_aegraph_sexpr(
+    ae: *AeGraph<>,
+    pool: *SemanticPool<>,
+    output: *W,
+) -> !W.Err void where W :- ByteWriter {
+    let head =
+        std
+            .fmt
+            .format(
+                "(aegraph (nodes {}) (rewrites {}) (budget-hit {})",
+                ae.node_count(),
+                ae.rewrites_applied.*,
+                ae.hit_node_budget.*,
+            );
+    output.write_str(head.as_str())!;
+    for i in 0usize..ae.node_count() {
+        let id = AeNodeId.from_index(i).unwrap();
+        let row = ae.row(id).unwrap();
+        let ty_h = pool.content_hash(row.ty.term());
+        let line =
+            std
+                .fmt
+                .format(
+                    "\n  (ae a{} (op {}) (ty {}) (cost {}) (best a{} {})",
+                    i,
+                    row.op.name(),
+                    ty_h,
+                    row.cost,
+                    row.best_rep.index(),
+                    row.best_cost,
+                );
+        output.write_str(line.as_str())!;
+        if row.union_next is un? do {
+            let ustr = std.fmt.format(" (union-next a{})", un.index());
+            output.write_str(ustr.as_str())!;
+        }
+        output.write_str(")")!;
+    }
+    output.write_str(")")
+}
+
+impl Display for AeGraphDisplay {
+    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void where W :- ByteWriter {
+        write_aegraph_sexpr(self.aegraph.*, self.pool.*, output)
+    }
+}
+
+pub fn dump_aegraph(ae: *AeGraph<>, pool: *SemanticPool<>) -> String<> {
+    var out = String<>.new();
+    let _ = write_aegraph_sexpr(ae, pool, out.ref);
+    out
+}
+
+pub struct ProofCertDisplay {
+    pub cert: *ProofCert,
+    pub strings: *StringPool<>,
+}
+
+impl Display for ProofCertDisplay {
+    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void where W :- ByteWriter {
+        let c = self.cert.*;
+        let s = self.strings.*;
+        output.write_str("(proof-cert (rule ")!;
+        write_sexpr_str(output, s.get(c.rule_name.*).unwrap_or(""))!;
+        let tail =
+            std
+                .fmt
+                .format(
+                    ") (solver {}) (max-bits {}) (const-time {}))",
+                    c.solver.*.name(),
+                    c.verified_bitwidth_max.*,
+                    c.preserves_constant_time.*,
+                );
+        output.write_str(tail.as_str())
+    }
+}

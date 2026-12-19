@@ -1,0 +1,498 @@
+{-
+    `luna_flow_ir.ops` — FlowIR 操作码、区域种类、溢出语义、紧凑位标志与状态链分类。
+
+    核心不变量：
+    - 零 `undef` / 零 `poison`：所有整数运算显式携带 `OverflowMode`；
+    - 错误行 (`err_wrap` / `err_elim`) 与代数效应 (`handle_scope` / `eff_request` / `eff_resume`)
+      严格保持独立操作码与独立 ABI；
+    - `FlowNodeFlags` 为 2B `^attrs.packed.bit`，`Eq` 走单字 `'bitvec.as(u16)` 比较。
+-}
+use builtin.fmt.{ByteWriter, Debug}
+use luna_base.{ExtraSlice, PurityTier}
+use std.hash.{Hash, Hasher}
+use std.prelude.*;
+use std.sync.{Send, Sync}
+
+pub enum RegionKind {
+    seq,
+    gamma,
+    theta,
+    fn_region,
+    handle,
+}
+
+derive Clone, Copy, Eq, Ord, Hash, Debug for RegionKind;
+
+unsafe impl Send for RegionKind {}
+
+unsafe impl Sync for RegionKind {}
+
+impl RegionKind {
+    pub pure fn name(self) -> str {
+        self match {
+            .seq => "seq",
+            .gamma => "gamma",
+            .theta => "theta",
+            .fn_region => "lambda",
+            .handle => "handle",
+        }
+    }
+}
+
+pub enum OverflowMode {
+    checked_trap,
+    wrapping,
+    saturating,
+    elided_proven,
+}
+
+derive Clone, Copy, Eq, Ord, Hash, Debug for OverflowMode;
+
+unsafe impl Send for OverflowMode {}
+
+unsafe impl Sync for OverflowMode {}
+
+impl OverflowMode {
+    pub pure fn code(self) -> u32 {
+        self match {
+            .checked_trap => 0u32,
+            .wrapping => 1u32,
+            .saturating => 2u32,
+            .elided_proven => 3u32,
+        }
+    }
+
+    pub pure fn decode(raw: u32) -> ?Self {
+        raw match {
+            0u32 => .checked_trap,
+            1u32 => .wrapping,
+            2u32 => .saturating,
+            3u32 => .elided_proven,
+            _ => null,
+        }
+    }
+}
+
+pub enum EarlyExitKind {
+    ret_val,
+    break_loop,
+    continue_loop,
+    err_propagate,
+}
+
+derive Clone, Copy, Eq, Ord, Hash, Debug for EarlyExitKind;
+
+unsafe impl Send for EarlyExitKind {}
+
+unsafe impl Sync for EarlyExitKind {}
+
+impl EarlyExitKind {
+    pub pure fn code(self) -> u32 {
+        self match {
+            .ret_val => 0u32,
+            .break_loop => 1u32,
+            .continue_loop => 2u32,
+            .err_propagate => 3u32,
+        }
+    }
+
+    pub pure fn decode(raw: u32) -> ?Self {
+        raw match {
+            0u32 => .ret_val,
+            1u32 => .break_loop,
+            2u32 => .continue_loop,
+            3u32 => .err_propagate,
+            _ => null,
+        }
+    }
+}
+
+^attrs.layout.base_type(u8)
+^attrs.layout.width(8)
+^attrs.layout.discrete_tag
+pub enum FlowOpKind {
+    -- 结构化区域与控制操作 (0..11)
+    seq_node = 0,
+    gamma_branch = 1,
+    gamma_switch = 2,
+    theta_loop = 3,
+    lambda_fn = 4,
+    handle_scope = 5,
+    apply_direct = 6,
+    apply_indirect = 7,
+    apply_dyn = 8,
+    intrinsic_call = 9,
+    early_exit = 10,
+
+    -- 常量与地址 (16..25)
+    const_unit = 16,
+    const_int = 17,
+    const_float = 18,
+    const_str = 19,
+    const_sym = 20,
+    const_term = 21,
+    fn_addr = 22,
+    static_addr = 23,
+    const_addr = 24,
+    stack_slot = 25,
+
+    -- 算术、比较与零 poison 位向量 (28..40)
+    int_unary = 28,
+    int_binary = 29,
+    float_unary = 30,
+    float_binary = 31,
+    scalar_cmp = 32,
+    bool_logic = 33,
+    scalar_conv = 34,
+    bit_eq = 35,
+    bit_index = 36,
+    bit_concat = 37,
+    bit_slice = 38,
+    bit_window = 39,
+    bit_update = 40,
+
+    -- 聚合与内存 (46..58)
+    tuple_make = 46,
+    array_make = 47,
+    record_make = 48,
+    variant_make = 49,
+    union_make = 50,
+    field_get = 51,
+    enum_tag_get = 52,
+    ptr_field = 53,
+    ptr_elem = 54,
+    mem_load = 55,
+    mem_store = 56,
+    bit_mem_write = 57,
+    dyn_cast = 58,
+
+    -- 可选、错误行、代数效应与 OSDC 展开 (59..68)
+    opt_some = 59,
+    opt_none = 60,
+    err_wrap = 61,
+    err_elim = 62,
+    eff_request = 63,
+    eff_resume = 64,
+    eff_stack_pool = 65,
+    osdc_drop_node = 66,
+    osdc_drop_call = 67,
+    runtime_trap = 68,
+
+    -- 第三方方言扩展与中端模式原语 (72..73)
+    byte_scan_vec = 72,
+    dialect_ext = 73,
+}
+
+impl Clone for FlowOpKind {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for FlowOpKind {}
+
+impl Eq for FlowOpKind {
+    fn eq(*self, other: *Self) -> bool = self.*.code() == other.*.code();
+}
+
+impl Ord for FlowOpKind {
+    fn cmp(*self, other: *Self) -> Order {
+        let a = self.*.code();
+        let b = other.*.code();
+        a.cmp(b.ref)
+    }
+}
+
+impl Hash for FlowOpKind {
+    fn hash(*self, state: *H) where H :- Hasher {
+        state.write_u8(self.*.code());
+    }
+}
+
+impl Debug for FlowOpKind {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
+        output.write_str(self.*.name())
+    }
+}
+
+unsafe impl Send for FlowOpKind {}
+
+unsafe impl Sync for FlowOpKind {}
+
+impl FlowOpKind {
+    pub pure fn code(self) -> u8 = self'bitvec.as(u8);
+
+    pub pure fn decode(raw: u8) -> ?Self = Self.try_from(raw);
+
+    pub pure fn name(self) -> str {
+        self match {
+            .seq_node => "seq_node",
+            .gamma_branch => "gamma_branch",
+            .gamma_switch => "gamma_switch",
+            .theta_loop => "theta_loop",
+            .lambda_fn => "lambda_fn",
+            .handle_scope => "handle_scope",
+            .apply_direct => "apply_direct",
+            .apply_indirect => "apply_indirect",
+            .apply_dyn => "apply_dyn",
+            .intrinsic_call => "intrinsic_call",
+            .early_exit => "early_exit",
+            .const_unit => "const_unit",
+            .const_int => "const_int",
+            .const_float => "const_float",
+            .const_str => "const_str",
+            .const_sym => "const_sym",
+            .const_term => "const_term",
+            .fn_addr => "fn_addr",
+            .static_addr => "static_addr",
+            .const_addr => "const_addr",
+            .stack_slot => "stack_slot",
+            .int_unary => "int_unary",
+            .int_binary => "int_binary",
+            .float_unary => "float_unary",
+            .float_binary => "float_binary",
+            .scalar_cmp => "scalar_cmp",
+            .bool_logic => "bool_logic",
+            .scalar_conv => "scalar_conv",
+            .bit_eq => "bit_eq",
+            .bit_index => "bit_index",
+            .bit_concat => "bit_concat",
+            .bit_slice => "bit_slice",
+            .bit_window => "bit_window",
+            .bit_update => "bit_update",
+            .tuple_make => "tuple_make",
+            .array_make => "array_make",
+            .record_make => "record_make",
+            .variant_make => "variant_make",
+            .union_make => "union_make",
+            .field_get => "field_get",
+            .enum_tag_get => "enum_tag_get",
+            .ptr_field => "ptr_field",
+            .ptr_elem => "ptr_elem",
+            .mem_load => "mem_load",
+            .mem_store => "mem_store",
+            .bit_mem_write => "bit_mem_write",
+            .dyn_cast => "dyn_cast",
+            .opt_some => "opt_some",
+            .opt_none => "opt_none",
+            .err_wrap => "err_wrap",
+            .err_elim => "err_elim",
+            .eff_request => "eff_request",
+            .eff_resume => "eff_resume",
+            .eff_stack_pool => "eff_stack_pool",
+            .osdc_drop_node => "osdc_drop_node",
+            .osdc_drop_call => "osdc_drop_call",
+            .runtime_trap => "runtime_trap",
+            .byte_scan_vec => "byte_scan_vec",
+            .dialect_ext => "dialect_ext",
+        }
+    }
+
+    pub pure fn is_inline_const(self) -> bool {
+        self match {
+            .const_unit
+            or .const_int
+            or .const_float
+            or .const_str
+            or .const_sym
+            or .const_term
+            or .fn_addr
+            or .static_addr
+            or .const_addr
+            or .opt_none => true,
+            _ => false,
+        }
+    }
+
+    pub pure fn is_structural(self) -> bool {
+        self match {
+            .seq_node
+            or .gamma_branch
+            or .gamma_switch
+            or .theta_loop
+            or .lambda_fn
+            or .handle_scope => true,
+            _ => false,
+        }
+    }
+}
+
+pub pure fn purity_to_u3(p: PurityTier) -> u3 {
+    p match {
+        .p0 => 0u3,
+        .p1 => 1u3,
+        .p2 => 2u3,
+        .p3 => 3u3,
+        .p4 => 4u3,
+        .p5 => 5u3,
+    }
+}
+
+pub pure fn purity_from_u3(bits: u3) -> PurityTier {
+    bits.as(u8) match {
+        0u8 => .p0,
+        1u8 => .p1,
+        2u8 => .p2,
+        3u8 => .p3,
+        4u8 => .p4,
+        _ => .p5,
+    }
+}
+
+pub pure fn purity_name(p: PurityTier) -> str {
+    p match {
+        .p0 => "p0",
+        .p1 => "p1",
+        .p2 => "p2",
+        .p3 => "p3",
+        .p4 => "p4",
+        .p5 => "p5",
+    }
+}
+
+pub pure fn purity_rank(p: PurityTier) -> u8 = purity_to_u3(p).as(u8);
+
+pub pure fn purity_min(a: PurityTier, b: PurityTier) -> PurityTier {
+    if purity_rank(a) <= purity_rank(b) { a } else { b }
+}
+
+^attrs.packed.bit
+pub struct FlowNodeFlags {
+    pub purity_bits: u3,
+    pub is_packet: bool,
+    pub has_state_edge: bool,
+    pub no_trap: bool,
+    pub terminates: bool,
+    pub is_cold: bool,
+    pub is_volatile: bool,
+    pub is_vector_hint: bool,
+    pub has_dialect_ext: bool,
+    pub is_dead: bool,
+    pub _reserved: u4,
+}
+
+impl Clone for FlowNodeFlags {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for FlowNodeFlags {}
+
+impl Eq for FlowNodeFlags {
+    fn eq(*self, other: *Self) -> bool = self.*'bitvec.as(u16) == other.*'bitvec.as(u16);
+}
+
+impl Debug for FlowNodeFlags {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
+        output.write_str("FlowNodeFlags(")!;
+        let bits = self.*'bitvec.as(u16);
+        bits.as(Debug).write_debug(output)!;
+        output.write_str(")")
+    }
+}
+
+unsafe impl Send for FlowNodeFlags {}
+
+unsafe impl Sync for FlowNodeFlags {}
+
+impl FlowNodeFlags {
+    pub const PURE_INLINE: Self = Self {
+        purity_bits: 5u3,
+        is_packet: false,
+        has_state_edge: false,
+        no_trap: true,
+        terminates: true,
+        is_cold: false,
+        is_volatile: false,
+        is_vector_hint: false,
+        has_dialect_ext: false,
+        is_dead: false,
+        _reserved: 0u4,
+    }
+
+    pub const PURE_PACKET: Self = Self {
+        purity_bits: 5u3,
+        is_packet: true,
+        has_state_edge: false,
+        no_trap: true,
+        terminates: true,
+        is_cold: false,
+        is_volatile: false,
+        is_vector_hint: false,
+        has_dialect_ext: false,
+        is_dead: false,
+        _reserved: 0u4,
+    }
+
+    pub const STATEFUL_PACKET: Self = Self {
+        purity_bits: 1u3,
+        is_packet: true,
+        has_state_edge: true,
+        no_trap: false,
+        terminates: false,
+        is_cold: false,
+        is_volatile: false,
+        is_vector_hint: false,
+        has_dialect_ext: false,
+        is_dead: false,
+        _reserved: 0u4,
+    }
+
+    pub pure fn purity(self) -> PurityTier = purity_from_u3(self.purity_bits);
+
+    pub pure fn with_purity(self, tier: PurityTier) -> Self {
+        var out = self;
+        out.purity_bits = purity_to_u3(tier);
+        out
+    }
+
+    pub pure fn with_cold(self, cold: bool) -> Self {
+        var out = self;
+        out.is_cold = cold;
+        out
+    }
+
+    pub pure fn with_dead(self, dead: bool) -> Self {
+        var out = self;
+        out.is_dead = dead;
+        out
+    }
+
+    pub pure fn with_volatile(self, vol: bool) -> Self {
+        var out = self;
+        out.is_volatile = vol;
+        if vol {
+            out.purity_bits = 0u3;
+            out.has_state_edge = true;
+        }
+        out
+    }
+
+    pub pure fn to_u16(self) -> u16 = self'bitvec.as(u16);
+}
+
+pub enum StateChainKind {
+    system_io,
+    volatile_mmio,
+    mem_disjoint(u32),
+    effect_token(u32),
+    unwind_drop_state,
+}
+
+derive Clone, Copy, Eq, Ord, Hash, Debug for StateChainKind;
+
+unsafe impl Send for StateChainKind {}
+
+unsafe impl Sync for StateChainKind {}
+
+-- 自描述 4 字 Packet 头解析结果（全字段指向共享 extra: Vec<u32> 的连续分区）
+pub struct FlowPacket {
+    pub val_in: ExtraSlice,
+    pub state_in: ExtraSlice,
+    pub val_out_tys: ExtraSlice,
+    pub state_out: ExtraSlice,
+    pub aux: ExtraSlice,
+}
+
+derive Clone, Copy, Eq, Debug for FlowPacket;
+
+unsafe impl Send for FlowPacket {}
+
+unsafe impl Sync for FlowPacket {}

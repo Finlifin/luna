@@ -1,0 +1,968 @@
+{-
+    `luna_egraph.slotted` — PLDI '25 *Slotted E-Graphs*（Schneider et al., DOI `10.1145/3729326`）。
+
+    核心机制与不变量（对齐 `midend-rvsdg-egraph-cursor.md` §5.2B 与 Design Spec 02 §7.2A）：
+    - `SmallSlotMap` 内联支持 `<= 8` 个自由/绑定槽位（覆盖 99%+ 区域与绑定器，零每节点堆分配）；
+    - `AppliedId = (class_id, slots)`：所有 E-Node 引用子 E-Class 时携带局部槽位映射；
+    - **从左到右规范形归一化（Left-to-Right Canonicalization）**：插入哈希表前按首次出现次序
+      重命名自由槽位，使 `α`-等价项（如 `λ x. x + 1` 与 `λ y. y + 1`）自动归入同一 `EClassId`；
+    - **冗余槽位剪枝（Redundant Slot Pruning）**：合并两类时取公开槽位交集（如 `x * 0 == 0` 剪掉冗余槽 `x`）；
+    - **对称置换记录（Symmetry Tracking）**：记录可交换槽位对称掩码，实现模重命名同余闭包；
+    - **`impl Linear for EGraphTx`**：显式解构履行线性义务，O(1)/O(writes) 回滚类/节点与并查集状态。
+-}
+use aegraph.AeSubOp;
+use builtin.math.bit_or;
+use errors.EGraphErr;
+use ids.{EClassId, ENodeId, SlotId}
+use luna_base.{Blake3Hasher, Digest128, ExtraSlice, PurityTier, deliver_domain_alloc}
+use luna_flow_ir.{FlowOpKind, purity_min}
+use luna_pool.TypeId;
+use soa_kit.{SoaRecord, SoaVec}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.prelude.*;
+use std.sync.{Send, Sync}
+
+pub const MAX_INLINE_SLOTS: usize = 8usize;
+
+pub const SLOT_UNMAPPED: u8 = 0xFFu8;
+
+-- 紧凑内联槽位映射（9B 零堆分配：map[i] = 绑定到子槽 i 的父槽位编号）
+pub struct SmallSlotMap {
+    pub len: u8,
+    pub slots: Array<u8, 8usize>,
+}
+
+derive Clone, Copy, Eq, Hash, Debug for SmallSlotMap;
+
+unsafe impl Send for SmallSlotMap {}
+
+unsafe impl Sync for SmallSlotMap {}
+
+impl SmallSlotMap {
+    pub const EMPTY: Self = Self {
+        len: 0u8,
+        slots: [
+            SLOT_UNMAPPED,
+            SLOT_UNMAPPED,
+            SLOT_UNMAPPED,
+            SLOT_UNMAPPED,
+            SLOT_UNMAPPED,
+            SLOT_UNMAPPED,
+            SLOT_UNMAPPED,
+            SLOT_UNMAPPED,
+        ],
+    }
+
+    pub fn identity(arity: u8) -> Self {
+        var out = Self.EMPTY;
+        let clamped = if arity > 8u8 { 8u8 } else { arity }
+        out.len = clamped;
+        for i in 0u8..clamped {
+            out.slots[i.as(usize)].* = i;
+        }
+        out
+    }
+
+    pub fn from_single(slot: u8) -> Self {
+        var out = Self.EMPTY;
+        out.len = 1u8;
+        out.slots[0usize].* = slot;
+        out
+    }
+
+    pub fn from_pair(a: u8, b: u8) -> Self {
+        var out = Self.EMPTY;
+        out.len = 2u8;
+        out.slots[0usize].* = a;
+        out.slots[1usize].* = b;
+        out
+    }
+
+    pub pure fn len_usize(self) -> usize = self.len.as(usize);
+
+    pub fn get(self, i: usize) -> ?u8 {
+        return null while i >= self.len.as(usize);
+        self.slots[i].*
+    }
+
+    pub fn contains_slot(self, s: u8) -> bool {
+        for i in 0usize..self.len.as(usize) {
+            return true while self.slots[i].* == s;
+        }
+        false
+    }
+
+    -- 槽位映射复合（capture-avoiding renaming）：out[i] = outer[inner[i]]
+    pub fn compose(outer: Self, inner: Self) -> Self {
+        var out = Self.EMPTY;
+        out.len = inner.len;
+        for i in 0usize..inner.len.as(usize) {
+            let mid = inner.slots[i].*;
+            if mid.as(usize) < outer.len.as(usize) {
+                out.slots[i].* = outer.slots[mid.as(usize)].*;
+            } else {
+                out.slots[i].* = mid;
+            }
+        }
+        out
+    }
+
+    -- 冗余槽位求交（用于合并 (mul $s0 0) 与 0 时剪枝冗余槽 $s0）
+    pub fn intersect(a: Self, b: Self) -> Self {
+        var out = Self.EMPTY;
+        var n: usize = 0usize;
+        for i in 0usize..a.len.as(usize) {
+            let s = a.slots[i].*;
+            continue while not b.contains_slot(s);
+            if n < MAX_INLINE_SLOTS {
+                out.slots[n].* = s;
+                n += 1usize;
+            }
+        }
+        out.len = n.as(u8);
+        out
+    }
+
+    -- 从左到右 α-等价规范化：将任意自由槽位序列映射为 (0, 1, ..., k-1) 并返回逆映射
+    pub fn canonicalize(self) -> Tuple<Self, Self> {
+        var canon = Self.EMPTY;
+        var remap = Self.EMPTY;
+        var next_id: u8 = 0u8;
+        canon.len = self.len;
+        for i in 0usize..self.len.as(usize) {
+            let orig = self.slots[i].*;
+            var assigned: u8 = SLOT_UNMAPPED;
+            for j in 0usize..next_id.as(usize) {
+                if remap.slots[j].* == orig {
+                    assigned = j.as(u8);
+                    break;
+                }
+            }
+            if assigned == SLOT_UNMAPPED {
+                assigned = next_id;
+                remap.slots[next_id.as(usize)].* = orig;
+                next_id += 1u8;
+            }
+            canon.slots[i].* = assigned;
+        }
+        remap.len = next_id;
+        (canon, remap)
+    }
+}
+
+pub struct AppliedId {
+    pub class_id: EClassId,
+    pub slots: SmallSlotMap,
+}
+
+derive Clone, Copy, Eq, Hash, Debug for AppliedId;
+
+unsafe impl Send for AppliedId {}
+
+unsafe impl Sync for AppliedId {}
+
+pub struct ENodeRow {
+    pub op: FlowOpKind,
+    pub sub_op: AeSubOp,
+    pub state_mask: u32,
+    pub ty: TypeId,
+    pub parent_class: EClassId,
+    pub next_in_class: ?ENodeId,
+    pub lhs_class: ?EClassId,
+    pub rhs_class: ?EClassId,
+    pub lhs_slots: SmallSlotMap,
+    pub rhs_slots: SmallSlotMap,
+    pub bound_slot: ?SlotId,
+    pub imm: u64,
+    pub added_iter: u16,
+    pub is_effectful: bool,
+    pub is_barrier: bool,
+    pub cert_digest: Digest128,
+}
+
+derive Clone, Copy, Eq, Debug, SoaRecord for ENodeRow;
+
+unsafe impl Send for ENodeRow {}
+
+unsafe impl Sync for ENodeRow {}
+
+pub struct EClassRow {
+    pub canonical_slots: SmallSlotMap,
+    pub state_footprint: u32,
+    pub min_purity: PurityTier,
+    pub sym_swap_mask: u8,
+    pub node_head: ?ENodeId,
+    pub ref_node: ENodeId,
+}
+
+derive Clone, Copy, Eq, Debug, SoaRecord for EClassRow;
+
+unsafe impl Send for EClassRow {}
+
+unsafe impl Sync for EClassRow {}
+
+pub struct UfUndoEntry {
+    pub child: usize,
+    pub prev_parent: u32,
+}
+
+derive Clone, Copy, Eq, Debug for UfUndoEntry;
+
+pub struct ClassUndoEntry {
+    pub class_idx: usize,
+    pub prev: EClassRow,
+}
+
+derive Clone, Copy, Eq, Debug for ClassUndoEntry;
+
+pub struct NodeLinkUndoEntry {
+    pub node_idx: usize,
+    pub prev_parent_class: EClassId,
+    pub prev_next_in_class: ?ENodeId,
+    pub prev_lhs_class: ?EClassId,
+    pub prev_rhs_class: ?EClassId,
+}
+
+derive Clone, Copy, Eq, Debug for NodeLinkUndoEntry;
+
+pub struct EGraphMark {
+    pub class_len: usize,
+    pub node_len: usize,
+    pub uf_undo_len: usize,
+    pub class_undo_len: usize,
+    pub node_undo_len: usize,
+    pub completed_iters: u16,
+}
+
+derive Clone, Copy, Eq, Debug for EGraphMark;
+
+-- Linear 事务凭证：编译期强制 commit 或 rollback 并显式解构 self（E7409）
+pub struct EGraphTx {
+    mark: EGraphMark,
+}
+
+impl Linear for EGraphTx {}
+
+pub struct SlottedEGraph
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    pub completed_iters: u16,
+    tx_depth: u32,
+    classes: SoaVec<EClassRow, .A = A, .allocator = allocator>,
+    nodes: SoaVec<ENodeRow, .A = A, .allocator = allocator>,
+    uf_parent: Vec<u32, .A = A, .allocator = allocator>,
+    uf_undo: Vec<UfUndoEntry, .A = A, .allocator = allocator>,
+    class_undo: Vec<ClassUndoEntry, .A = A, .allocator = allocator>,
+    node_undo: Vec<NodeLinkUndoEntry, .A = A, .allocator = allocator>,
+    pending_unions: Vec<Tuple<EClassId, EClassId>, .A = A, .allocator = allocator>,
+}
+
+impl EGraphTx {
+    pub fn commit(self, eg: *SlottedEGraph<.A = A, .allocator = alloc>)
+    where
+        A: Type,
+        requires A :- Allocator,
+        quote alloc: lift *A,
+        outcomes
+            modify(eg)
+                and read(.heap)
+                and write(.heap)
+                and kill(eg.uf_undo_view(), eg.class_undo_view(), eg.node_undo_view(), .heap)
+                and system(),
+    {
+        let EGraphTx { mark } = self;
+        let _ = mark;
+        if eg.tx_depth.* > 0u32 {
+            eg.tx_depth.* -= 1u32;
+        }
+        if eg.tx_depth.* == 0u32 {
+            eg.uf_undo.truncate(0usize);
+            eg.class_undo.truncate(0usize);
+            eg.node_undo.truncate(0usize);
+        }
+    }
+
+    pub fn rollback(self, eg: *SlottedEGraph<.A = A, .allocator = alloc>)
+    where
+        A: Type,
+        requires A :- Allocator,
+        quote alloc: lift *A,
+        outcomes
+            modify(eg)
+                and read(.heap)
+                and write(.heap)
+                and kill(
+                    eg.classes_view(),
+                    eg.nodes_view(),
+                    eg.uf_view(),
+                    eg.uf_undo_view(),
+                    eg.class_undo_view(),
+                    eg.node_undo_view(),
+                    eg.pending_view(),
+                    .heap,
+                )
+                and system(),
+    {
+        let EGraphTx { mark } = self;
+        if eg.tx_depth.* > 0u32 {
+            eg.tx_depth.* -= 1u32;
+        }
+        while eg.node_undo.len() > mark.node_undo_len {
+            let entry = eg.node_undo.pop().unwrap();
+            if entry.node_idx < mark.node_len {
+                std.panic.assert(eg.nodes.col_set(.parent_class, entry.node_idx, entry.prev_parent_class));
+                std
+                    .panic
+                    .assert(eg.nodes.col_set(.next_in_class, entry.node_idx, entry.prev_next_in_class));
+                std.panic.assert(eg.nodes.col_set(.lhs_class, entry.node_idx, entry.prev_lhs_class));
+                std.panic.assert(eg.nodes.col_set(.rhs_class, entry.node_idx, entry.prev_rhs_class));
+            }
+        }
+        while eg.class_undo.len() > mark.class_undo_len {
+            let entry = eg.class_undo.pop().unwrap();
+            if entry.class_idx < mark.class_len {
+                std
+                    .panic
+                    .assert(
+                        eg.classes.col_set(.canonical_slots, entry.class_idx, entry.prev.canonical_slots),
+                    );
+                std
+                    .panic
+                    .assert(
+                        eg.classes.col_set(.state_footprint, entry.class_idx, entry.prev.state_footprint),
+                    );
+                std.panic.assert(eg.classes.col_set(.min_purity, entry.class_idx, entry.prev.min_purity));
+                std
+                    .panic
+                    .assert(eg.classes.col_set(.sym_swap_mask, entry.class_idx, entry.prev.sym_swap_mask));
+                std.panic.assert(eg.classes.col_set(.node_head, entry.class_idx, entry.prev.node_head));
+                std.panic.assert(eg.classes.col_set(.ref_node, entry.class_idx, entry.prev.ref_node));
+            }
+        }
+        while eg.uf_undo.len() > mark.uf_undo_len {
+            let entry = eg.uf_undo.pop().unwrap();
+            if entry.child < mark.class_len {
+                eg.uf_parent.set(entry.child, entry.prev_parent);
+            }
+        }
+        eg.classes.truncate(mark.class_len);
+        eg.nodes.truncate(mark.node_len);
+        eg.uf_parent.truncate(mark.class_len);
+        eg.pending_unions.truncate(0usize);
+        eg.completed_iters.* = mark.completed_iters;
+    }
+}
+
+impl SlottedEGraph<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub spec fn classes_view(*self) -> MemoryView = self.classes.buffer();
+
+    pub spec fn nodes_view(*self) -> MemoryView = self.nodes.buffer();
+
+    pub spec fn uf_view(*self) -> MemoryView = self.uf_parent.buffer();
+
+    pub spec fn uf_undo_view(*self) -> MemoryView = self.uf_undo.buffer();
+
+    pub spec fn class_undo_view(*self) -> MemoryView = self.class_undo.buffer();
+
+    pub spec fn node_undo_view(*self) -> MemoryView = self.node_undo.buffer();
+
+    pub spec fn pending_view(*self) -> MemoryView = self.pending_unions.buffer();
+
+    pub fn new() -> Self {
+        Self {
+            completed_iters: 0u16,
+            tx_depth: 0u32,
+            classes: SoaVec<EClassRow, .A = A, .allocator = alloc>.new(),
+            nodes: SoaVec<ENodeRow, .A = A, .allocator = alloc>.new(),
+            uf_parent: Vec<u32, .A = A, .allocator = alloc>.new(),
+            uf_undo: Vec<UfUndoEntry, .A = A, .allocator = alloc>.new(),
+            class_undo: Vec<ClassUndoEntry, .A = A, .allocator = alloc>.new(),
+            node_undo: Vec<NodeLinkUndoEntry, .A = A, .allocator = alloc>.new(),
+            pending_unions: Vec<Tuple<EClassId, EClassId>, .A = A, .allocator = alloc>.new(),
+        }
+    }
+
+    pub fn class_count(*self) -> usize = self.classes.len();
+
+    pub fn node_count(*self) -> usize = self.nodes.len();
+
+    pub fn completed_iters(*self) -> u16 = self.completed_iters.*;
+
+    pub fn begin_tx(*self) -> EGraphTx {
+        self.tx_depth.* += 1u32;
+        EGraphTx {
+            mark: EGraphMark {
+                class_len: self.classes.len(),
+                node_len: self.nodes.len(),
+                uf_undo_len: self.uf_undo.len(),
+                class_undo_len: self.class_undo.len(),
+                node_undo_len: self.node_undo.len(),
+                completed_iters: self.completed_iters.*,
+            },
+        }
+    }
+
+    pub fn find(*self, id: EClassId) -> EClassId {
+        var cur = id.raw_u32();
+        var hops: usize = 0usize;
+        while cur.as(usize) < self.uf_parent.len() {
+            let p = self.uf_parent.get(cur.as(usize)).unwrap();
+            break while p == cur;
+            cur = p;
+            hops += 1usize;
+            break while hops > self.uf_parent.len();
+        }
+        EClassId.new(cur).unwrap_or(id)
+    }
+
+    pub fn class_row(*self, id: EClassId) -> ?EClassRow {
+        let root = self.find(id);
+        let idx = root.index();
+        return null while idx >= self.classes.len();
+        EClassRow {
+            canonical_slots: self.classes.col_get(.canonical_slots, idx)?,
+            state_footprint: self.classes.col_get(.state_footprint, idx)?,
+            min_purity: self.classes.col_get(.min_purity, idx)?,
+            sym_swap_mask: self.classes.col_get(.sym_swap_mask, idx)?,
+            node_head: self.classes.col_get(.node_head, idx)?,
+            ref_node: self.classes.col_get(.ref_node, idx)?,
+        }
+    }
+
+    pub fn node_row(*self, id: ENodeId) -> ?ENodeRow {
+        let idx = id.index();
+        return null while idx >= self.nodes.len();
+        ENodeRow {
+            op: self.nodes.col_get(.op, idx)?,
+            sub_op: self.nodes.col_get(.sub_op, idx)?,
+            state_mask: self.nodes.col_get(.state_mask, idx)?,
+            ty: self.nodes.col_get(.ty, idx)?,
+            parent_class: self.nodes.col_get(.parent_class, idx)?,
+            next_in_class: self.nodes.col_get(.next_in_class, idx)?,
+            lhs_class: self.nodes.col_get(.lhs_class, idx)?,
+            rhs_class: self.nodes.col_get(.rhs_class, idx)?,
+            lhs_slots: self.nodes.col_get(.lhs_slots, idx)?,
+            rhs_slots: self.nodes.col_get(.rhs_slots, idx)?,
+            bound_slot: self.nodes.col_get(.bound_slot, idx)?,
+            imm: self.nodes.col_get(.imm, idx)?,
+            added_iter: self.nodes.col_get(.added_iter, idx)?,
+            is_effectful: self.nodes.col_get(.is_effectful, idx)?,
+            is_barrier: self.nodes.col_get(.is_barrier, idx)?,
+            cert_digest: self.nodes.col_get(.cert_digest, idx)?,
+        }
+    }
+
+    -- 按左到右规范形查找同构 E-Node（自动识别 α-等价与绑定器重命名，并严格区分 TypeId！）
+    fn lookup_canonical_node(
+        *self,
+        op: FlowOpKind,
+        sub_op: AeSubOp,
+        ty: TypeId,
+        lhs_c: ?EClassId,
+        rhs_c: ?EClassId,
+        lhs_s: SmallSlotMap,
+        rhs_s: SmallSlotMap,
+        has_binder: bool,
+        imm: u64,
+        state_mask: u32,
+    ) -> ?EClassId {
+        let ty_raw = ty.term().raw_u32();
+        for i in 0usize..self.nodes.len() {
+            let nid = ENodeId.from_index(i).unwrap();
+            let row = self.node_row(nid).unwrap();
+            continue while row.op.code() != op.code()
+                or row.sub_op.code() != sub_op.code()
+                or row.ty.term().raw_u32() != ty_raw
+                or row.imm != imm
+                or row.state_mask != state_mask
+                or row.bound_slot.is_some() != has_binder;
+            let row_lc = if row.lhs_class is c? do { self.find(c) } else { null }
+            let row_rc = if row.rhs_class is c? do { self.find(c) } else { null }
+            let l_same = (row_lc, lhs_c) match {
+                (a?, b?) => a.raw_u32() == b.raw_u32(),
+                (null, null) => true,
+                _ => false,
+            }
+            continue while not l_same;
+            let r_same = (row_rc, rhs_c) match {
+                (a?, b?) => a.raw_u32() == b.raw_u32(),
+                (null, null) => true,
+                _ => false,
+            }
+            continue while not r_same;
+            continue while not (row.lhs_slots == lhs_s) or not (row.rhs_slots == rhs_s);
+            return self.find(row.parent_class);
+        }
+        null
+    }
+
+    -- 添加槽位化 E-Node（自动执行从左到右 α-等价规范化并合并等价类！）
+    pub fn try_add_node(
+        *self,
+        op: FlowOpKind,
+        sub_op: AeSubOp,
+        ty: TypeId,
+        lhs: ?AppliedId,
+        rhs: ?AppliedId,
+        bound_slot: ?SlotId,
+        imm: u64,
+        state_mask: u32,
+        purity: PurityTier,
+        is_effectful: bool,
+        is_barrier: bool,
+        cert: Digest128,
+    ) -> ![AllocErr, EGraphErr] AppliedId
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.classes_view(), self.nodes_view(), self.uf_view(), .heap)
+                and system(),
+    {
+        -- 1. 收集所有自由槽位并按左到右次序规范化（绑定槽位单独编号为 0xFE 隔离，零变量捕获！）
+        var free_order = SmallSlotMap.EMPTY;
+        var n_free: usize = 0usize;
+        let bound_u8: u8 = if bound_slot is b? do { b.raw_u16().as(u8) } else { SLOT_UNMAPPED }
+
+        var norm_l = SmallSlotMap.EMPTY;
+        var norm_r = SmallSlotMap.EMPTY;
+
+        if lhs is l? do {
+            norm_l.len = l.slots.len;
+            for i in 0usize..l.slots.len_usize() {
+                let s = l.slots.slots[i].*;
+                if bound_slot.is_some() and s == bound_u8 {
+                    norm_l.slots[i].* = 0xFEu8;
+                } else {
+                    var pos: u8 = SLOT_UNMAPPED;
+                    for j in 0usize..n_free {
+                        if free_order.slots[j].* == s {
+                            pos = j.as(u8);
+                            break;
+                        }
+                    }
+                    if pos == SLOT_UNMAPPED {
+                        return error EGraphErr.SlotArityOverflow while n_free >= MAX_INLINE_SLOTS;
+                        pos = n_free.as(u8);
+                        free_order.slots[n_free].* = s;
+                        n_free += 1usize;
+                    }
+                    norm_l.slots[i].* = pos;
+                }
+            }
+        }
+        if rhs is r? do {
+            norm_r.len = r.slots.len;
+            for i in 0usize..r.slots.len_usize() {
+                let s = r.slots.slots[i].*;
+                if bound_slot.is_some() and s == bound_u8 {
+                    norm_r.slots[i].* = 0xFEu8;
+                } else {
+                    var pos: u8 = SLOT_UNMAPPED;
+                    for j in 0usize..n_free {
+                        if free_order.slots[j].* == s {
+                            pos = j.as(u8);
+                            break;
+                        }
+                    }
+                    if pos == SLOT_UNMAPPED {
+                        return error EGraphErr.SlotArityOverflow while n_free >= MAX_INLINE_SLOTS;
+                        pos = n_free.as(u8);
+                        free_order.slots[n_free].* = s;
+                        n_free += 1usize;
+                    }
+                    norm_r.slots[i].* = pos;
+                }
+            }
+        }
+        free_order.len = n_free.as(u8);
+
+        let lc = if lhs is l? do { self.find(l.class_id) } else { null }
+        let rc = if rhs is r? do { self.find(r.class_id) } else { null }
+
+        -- 2. 若规范形已存在（含 α-等价项！），直接返回复用已有 EClassId + 槽位映射 free_order
+        if
+            self
+                .lookup_canonical_node(
+                    op,
+                    sub_op,
+                    ty,
+                    lc,
+                    rc,
+                    norm_l,
+                    norm_r,
+                    bound_slot.is_some(),
+                    imm,
+                    state_mask,
+                ) is hit_cid? do
+        {
+            return AppliedId { class_id: hit_cid, slots: free_order }
+        }
+
+        -- 3. 创建新 EClass 与 ENode（首节点自动设为 ref_node 基准降码兜底）
+        let cid_idx = self.classes.len();
+        let nid_idx = self.nodes.len();
+        let cid = EClassId.from_index(cid_idx).ok_or(AllocErr.InvalidLayout)!;
+        let nid = ENodeId.from_index(nid_idx).ok_or(AllocErr.InvalidLayout)!;
+
+        self.classes.try_reserve(1usize)!;
+        self.nodes.try_reserve(1usize)!;
+        self.uf_parent.try_reserve(1usize)!;
+
+        let norm_bound = if bound_slot.is_some() { SlotId.new(0u16) } else { null }
+        self
+            .nodes
+            .try_push(
+                ENodeRow {
+                    op: op,
+                    sub_op: sub_op,
+                    state_mask: state_mask,
+                    ty: ty,
+                    parent_class: cid,
+                    next_in_class: null,
+                    lhs_class: lc,
+                    rhs_class: rc,
+                    lhs_slots: norm_l,
+                    rhs_slots: norm_r,
+                    bound_slot: norm_bound,
+                    imm: imm,
+                    added_iter: self.completed_iters.*,
+                    is_effectful: is_effectful,
+                    is_barrier: is_barrier,
+                    cert_digest: cert,
+                },
+            )!;
+        self
+            .classes
+            .try_push(
+                EClassRow {
+                    canonical_slots: SmallSlotMap.identity(n_free.as(u8)),
+                    state_footprint: state_mask,
+                    min_purity: purity,
+                    sym_swap_mask: 0u8,
+                    node_head: nid,
+                    ref_node: nid,
+                },
+            )!;
+        self.uf_parent.try_push(cid.raw_u32())!;
+
+        AppliedId { class_id: cid, slots: free_order }
+    }
+
+    pub fn try_add_slot_var(*self, ty: TypeId, slot: u8) -> ![AllocErr, EGraphErr] AppliedId
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(
+                    self.classes_view(),
+                    self.nodes_view(),
+                    self.uf_view(),
+                    self.class_undo_view(),
+                    .heap,
+                )
+                and system(),
+    {
+        let base =
+            self
+                .try_add_node(
+                    .stack_slot,
+                    .none,
+                    ty,
+                    null,
+                    null,
+                    null,
+                    0u64,
+                    0u32,
+                    .p5,
+                    false,
+                    false,
+                    Digest128.ZERO,
+                )!;
+
+        -- 强制更新该类的公开槽位为 1 个自由槽 $s0，返回映射到调用方槽位 `slot` 的 AppliedId
+        if self.tx_depth.* > 0u32 {
+            if self.class_row(base.class_id) is prev_row? do {
+                self
+                    .class_undo
+                    .try_push(ClassUndoEntry { class_idx: base.class_id.index(), prev: prev_row })!;
+            }
+        }
+        std
+            .panic
+            .assert(
+                self.classes.col_set(.canonical_slots, base.class_id.index(), SmallSlotMap.identity(1u8)),
+            );
+        AppliedId { class_id: base.class_id, slots: SmallSlotMap.from_single(slot) }
+    }
+
+    pub fn try_add_const(*self, ty: TypeId, val: u64) -> ![AllocErr, EGraphErr] AppliedId
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.classes_view(), self.nodes_view(), self.uf_view(), .heap)
+                and system(),
+    {
+        self
+            .try_add_node(
+                .const_int,
+                .none,
+                ty,
+                null,
+                null,
+                null,
+                val,
+                0u32,
+                .p5,
+                false,
+                false,
+                Digest128.ZERO,
+            )
+    }
+
+    -- 合并两个 AppliedId：执行冗余槽位剪枝（交集）与对称置换记录，保留基准 ref_node
+    pub fn try_union_applied(*self, a: AppliedId, b: AppliedId) -> ![AllocErr, EGraphErr] EClassId
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(
+                    self.classes_view(),
+                    self.nodes_view(),
+                    self.uf_view(),
+                    self.uf_undo_view(),
+                    self.class_undo_view(),
+                    self.node_undo_view(),
+                    self.pending_view(),
+                    .heap,
+                )
+                and system(),
+    {
+        let ra = self.find(a.class_id);
+        let rb = self.find(b.class_id);
+        if ra.raw_u32() == rb.raw_u32() {
+            -- 同一类下不同槽位排列（如 add($s0, $s1) == add($s1, $s0)）：记录对称置换掩码！
+            if not (a.slots == b.slots) {
+                if self.tx_depth.* > 0u32 {
+                    if self.class_row(ra) is prev_row? do {
+                        self.class_undo.try_push(ClassUndoEntry { class_idx: ra.index(), prev: prev_row })!;
+                    }
+                }
+                let prev_sym = self.classes.col_get(.sym_swap_mask, ra.index()).unwrap_or(0u8);
+                std.panic.assert(self.classes.col_set(.sym_swap_mask, ra.index(), bit_or(prev_sym, 1u8)));
+            }
+            return ra;
+        }
+
+        let row_a = self.class_row(ra).ok_or(EGraphErr.InvalidClassId)!;
+        let row_b = self.class_row(rb).ok_or(EGraphErr.InvalidClassId)!;
+
+        -- 记录并查集、EClassRow 与链表尾节点撤销日志，支持 EGraphTx.rollback 100% 精确还原
+        var splice_tail: ?ENodeId = null;
+        if row_b.node_head is b_head? do {
+            var tail = b_head;
+            while self.nodes.col_get(.next_in_class, tail.index()).unwrap_or(null) is nxt? do {
+                tail = nxt;
+            }
+            splice_tail = tail;
+        }
+
+        if self.tx_depth.* > 0u32 {
+            self
+                .uf_undo
+                .try_push(
+                    UfUndoEntry { child: rb.index(), prev_parent: self.uf_parent.get(rb.index()).unwrap() },
+                )!;
+            self.class_undo.try_push(ClassUndoEntry { class_idx: ra.index(), prev: row_a })!;
+            if splice_tail is tail? do {
+                let tail_row = self.node_row(tail).unwrap();
+                self
+                    .node_undo
+                    .try_push(
+                        NodeLinkUndoEntry {
+                            node_idx: tail.index(),
+                            prev_parent_class: tail_row.parent_class,
+                            prev_next_in_class: tail_row.next_in_class,
+                            prev_lhs_class: tail_row.lhs_class,
+                            prev_rhs_class: tail_row.rhs_class,
+                        },
+                    )!;
+            }
+        }
+        self.pending_unions.try_reserve(1usize)!;
+        self.uf_parent.set(rb.index(), ra.raw_u32());
+
+        -- 冗余槽位剪枝：合并后公开槽位取交集（如 (mul $s0 0) == 0 剪去冗余槽 $s0！）
+        let pruned_slots = SmallSlotMap.intersect(a.slots, b.slots);
+        let (canon_pruned, _) = pruned_slots.canonicalize();
+        std.panic.assert(self.classes.col_set(.canonical_slots, ra.index(), canon_pruned));
+        std
+            .panic
+            .assert(
+                self
+                    .classes
+                    .col_set(
+                        .state_footprint,
+                        ra.index(),
+                        bit_or(row_a.state_footprint, row_b.state_footprint),
+                    ),
+            );
+        std
+            .panic
+            .assert(
+                self
+                    .classes
+                    .col_set(.min_purity, ra.index(), purity_min(row_a.min_purity, row_b.min_purity)),
+            );
+
+        -- 将 rb 的 E-Node 链表拼接到 ra 链表头部（ra.ref_node 基准降码始终受保护）
+        if row_b.node_head is b_head? do {
+            let tail = splice_tail.unwrap();
+            std.panic.assert(self.nodes.col_set(.next_in_class, tail.index(), row_a.node_head));
+            std.panic.assert(self.classes.col_set(.node_head, ra.index(), b_head));
+        }
+        self.pending_unions.try_push((ra, rb))!;
+        ra
+    }
+
+    -- 重建阶段：规范化全部节点引用并传播同余闭包
+    pub fn try_rebuild(*self) -> ![AllocErr, EGraphErr] u32
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(
+                    self.classes_view(),
+                    self.nodes_view(),
+                    self.uf_view(),
+                    self.uf_undo_view(),
+                    self.class_undo_view(),
+                    self.node_undo_view(),
+                    self.pending_view(),
+                    .heap,
+                )
+                and system(),
+    {
+        var merged: u32 = 0u32;
+        while not self.pending_unions.is_empty() {
+            self.pending_unions.truncate(0usize);
+            for i in 0usize..self.nodes.len() {
+                let nid = ENodeId.from_index(i).unwrap();
+                let row = self.node_row(nid).unwrap();
+                let new_p = self.find(row.parent_class);
+                let new_l = if row.lhs_class is lc? do { self.find(lc) } else { null }
+                let new_r = if row.rhs_class is rc? do { self.find(rc) } else { null }
+                let p_changed = new_p.raw_u32() != row.parent_class.raw_u32();
+                let l_changed = (row.lhs_class, new_l) match {
+                    (a?, b?) => a.raw_u32() != b.raw_u32(),
+                    _ => false,
+                }
+                let r_changed = (row.rhs_class, new_r) match {
+                    (a?, b?) => a.raw_u32() != b.raw_u32(),
+                    _ => false,
+                }
+                if p_changed or l_changed or r_changed {
+                    if self.tx_depth.* > 0u32 {
+                        self
+                            .node_undo
+                            .try_push(
+                                NodeLinkUndoEntry {
+                                    node_idx: i,
+                                    prev_parent_class: row.parent_class,
+                                    prev_next_in_class: row.next_in_class,
+                                    prev_lhs_class: row.lhs_class,
+                                    prev_rhs_class: row.rhs_class,
+                                },
+                            )!;
+                    }
+                    std.panic.assert(self.nodes.col_set(.parent_class, i, new_p));
+                    if new_l is nl? do {
+                        std.panic.assert(self.nodes.col_set(.lhs_class, i, nl));
+                    }
+                    if new_r is nr? do {
+                        std.panic.assert(self.nodes.col_set(.rhs_class, i, nr));
+                    }
+                }
+            }
+
+            -- 检测同余节点并合并其父 E-Class（严格核验 TypeId 与 bound_slot 存在性！）
+            for i in 0usize..self.nodes.len() {
+                let ni = self.node_row(ENodeId.from_index(i).unwrap()).unwrap();
+                let pi = self.find(ni.parent_class);
+                for j in (i + 1usize)..self.nodes.len() {
+                    let nj = self.node_row(ENodeId.from_index(j).unwrap()).unwrap();
+                    let pj = self.find(nj.parent_class);
+                    continue while pi.raw_u32() == pj.raw_u32();
+                    continue while ni.op.code() != nj.op.code()
+                        or ni.sub_op.code() != nj.sub_op.code()
+                        or ni.ty.term().raw_u32() != nj.ty.term().raw_u32()
+                        or ni.bound_slot.is_some() != nj.bound_slot.is_some()
+                        or ni.imm != nj.imm
+                        or ni.state_mask != nj.state_mask;
+                    let l_eq = (ni.lhs_class, nj.lhs_class) match {
+                        (a?, b?) => self.find(a).raw_u32() == self.find(b).raw_u32(),
+                        (null, null) => true,
+                        _ => false,
+                    }
+                    let r_eq = (ni.rhs_class, nj.rhs_class) match {
+                        (a?, b?) => self.find(a).raw_u32() == self.find(b).raw_u32(),
+                        (null, null) => true,
+                        _ => false,
+                    }
+                    if l_eq and r_eq and ni.lhs_slots == nj.lhs_slots and ni.rhs_slots == nj.rhs_slots {
+                        let a_app = AppliedId {
+                            class_id: pi,
+                            slots: self.class_row(pi).unwrap().canonical_slots,
+                        }
+                        let b_app = AppliedId {
+                            class_id: pj,
+                            slots: self.class_row(pj).unwrap().canonical_slots,
+                        }
+                        let _ = self.try_union_applied(a_app, b_app)!;
+                        merged += 1u32;
+                    }
+                }
+            }
+        }
+        merged
+    }
+
+    -- 无捕获替换（Capture-Avoiding Substitution）：将 body 中的自由槽 `target_slot` 替换为 `replacement`
+    -- 当 replacement 为无自由槽闭合常量时直接移除 target_slot，绝不回落为 $s0 造成错误变量捕获！
+    pub fn substitute_slot(body: AppliedId, target_slot: u8, replacement: AppliedId) -> AppliedId {
+        var out = SmallSlotMap.EMPTY;
+        var n: usize = 0usize;
+        for i in 0usize..body.slots.len_usize() {
+            let s = body.slots.slots[i].*;
+            if s == target_slot {
+                for j in 0usize..replacement.slots.len_usize() {
+                    if n < MAX_INLINE_SLOTS {
+                        out.slots[n].* = replacement.slots.slots[j].*;
+                        n += 1usize;
+                    }
+                }
+            } else {
+                if n < MAX_INLINE_SLOTS {
+                    out.slots[n].* = s;
+                    n += 1usize;
+                }
+            }
+        }
+        out.len = n.as(u8);
+        AppliedId { class_id: body.class_id, slots: out }
+    }
+}

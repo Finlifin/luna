@@ -1,0 +1,1033 @@
+{-
+    `luna_flow_ir.spl_liveness` — 后序扁平 SPL 文法分解骨架与 $O(n)$ 非迭代两遍活跃分析。
+
+    核心理论与不变量（对齐 ASPLOS '25 `hal-04672403`、Brandner-Boissinot 两遍 SSA 活跃定理与
+    `midend-spl-pcsp-lospre.md` §1–§2）：
+    - 严格后序分配 `SplNodeId`：`lhs < self` 且 `rhs < self`，零递归、零栈溢出；
+    - 活跃分析采用「Pass 1 自底向上汇总 + Pass 2 自顶向下下推」两遍线性遍历（零不动点迭代！），
+      在 `Theta`/`While` 节点一步精确闭合回边活跃集；
+    - 早退 `atom_return`（`return` 与 `!E` 错误早退）出口活跃集恒为空（`L(R) = ∅`），零额外维度；
+    - `PressureMap` 分 `gpr`/`vec` 寄存器类统计活跃数，并严格剔除 ZST 与 `StateChainId`。
+-}
+use builtin.fmt.{ByteWriter, Display}
+use builtin.math.{bit_and, bit_or, bit_xor}
+use errors.SplErr;
+use graph.FlowGraph;
+use ids.{FlowNodeId, FlowRegionId, SplNodeId}
+use luna_base.deliver_domain_alloc;
+use ops.{EarlyExitKind, FlowOpKind, RegionKind}
+use soa_kit.{SoaRecord, SoaVec}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.prelude.*;
+use std.sync.{Send, Sync}
+
+pub const MAX_LABELED_BREAK_DEPTH: u8 = 4u8;
+
+^attrs.layout.base_type(u8)
+^attrs.layout.width(8)
+^attrs.layout.discrete_tag
+pub enum SplNodeKind {
+    atom_eps = 0,
+    atom_break = 1,
+    atom_continue = 2,
+    atom_return = 3,
+    series = 4,
+    parallel = 5,
+    loop_while = 6,
+    loop_theta = 7,
+}
+
+impl Clone for SplNodeKind {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for SplNodeKind {}
+
+impl Eq for SplNodeKind {
+    fn eq(*self, other: *Self) -> bool = self.*.code() == other.*.code();
+}
+
+unsafe impl Send for SplNodeKind {}
+
+unsafe impl Sync for SplNodeKind {}
+
+impl SplNodeKind {
+    pub pure fn code(self) -> u8 = self'bitvec.as(u8);
+
+    pub pure fn name(self) -> str {
+        self match {
+            .atom_eps => "atom-eps",
+            .atom_break => "atom-break",
+            .atom_continue => "atom-continue",
+            .atom_return => "atom-return",
+            .series => "series",
+            .parallel => "parallel",
+            .loop_while => "loop-while",
+            .loop_theta => "loop-theta",
+        }
+    }
+}
+
+^attrs.packed.bit
+pub struct SplNodeFlags {
+    pub reach_t: bool,
+    pub reach_b: bool,
+    pub reach_c: bool,
+    pub is_cold: bool,
+    pub has_labeled_jump: bool,
+    pub _reserved: u3,
+}
+
+impl Clone for SplNodeFlags {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for SplNodeFlags {}
+
+impl Eq for SplNodeFlags {
+    fn eq(*self, other: *Self) -> bool = self.*'bitvec.as(u8) == other.*'bitvec.as(u8);
+}
+
+unsafe impl Send for SplNodeFlags {}
+
+unsafe impl Sync for SplNodeFlags {}
+
+impl SplNodeFlags {
+    pub const EMPTY: Self = Self {
+        reach_t: false,
+        reach_b: false,
+        reach_c: false,
+        is_cold: false,
+        has_labeled_jump: false,
+        _reserved: 0u3,
+    }
+}
+
+pub struct SplHotRow {
+    pub kind: SplNodeKind,
+    pub flags: SplNodeFlags,
+    pub loop_depth: u16,
+    pub lhs: ?SplNodeId,
+    pub rhs: ?SplNodeId,
+    pub flow_anchor: ?FlowNodeId,
+    pub freq_q8: u32,
+}
+
+derive Clone, Copy, Eq, Debug, SoaRecord for SplHotRow;
+
+unsafe impl Send for SplHotRow {}
+
+unsafe impl Sync for SplHotRow {}
+
+pub struct SplBoundaryRow {
+    pub v_s: u32,
+    pub v_t: u32,
+    pub v_b: u32,
+    pub v_c: u32,
+    pub v_mid: u32,
+}
+
+derive Clone, Copy, Eq, Debug, SoaRecord for SplBoundaryRow;
+
+unsafe impl Send for SplBoundaryRow {}
+
+unsafe impl Sync for SplBoundaryRow {}
+
+pub struct SplSkeleton
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    hot: SoaVec<SplHotRow, .A = A, .allocator = allocator>,
+    bounds: SoaVec<SplBoundaryRow, .A = A, .allocator = allocator>,
+    v_parent: Vec<u32, .A = A, .allocator = allocator>,
+    pub root: ?SplNodeId,
+    pub vertex_count: u32,
+    pub max_loop_depth: u16,
+    pub max_labeled_depth: u8,
+    pub tier_a_eligible: bool,
+}
+
+pub pure fn static_freq_q8(loop_depth: u16, is_cold: bool) -> u32 {
+    let clamped = if loop_depth > 5u16 { 5u16 } else { loop_depth }
+    var f: u32 = 256u32;
+    for _ in 0u16..clamped {
+        f = f.saturating_mul(10u32);
+    }
+    if is_cold {
+        let cold_f = f / 20u32;
+        if cold_f == 0u32 { 1u32 } else { cold_f }
+    } else {
+        f
+    }
+}
+
+impl SplSkeleton<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub spec fn hot_view(*self) -> MemoryView = self.hot.buffer();
+
+    pub spec fn bounds_view(*self) -> MemoryView = self.bounds.buffer();
+
+    pub spec fn parent_view(*self) -> MemoryView = self.v_parent.buffer();
+
+    pub fn new() -> Self {
+        Self {
+            hot: SoaVec<SplHotRow, .A = A, .allocator = alloc>.new(),
+            bounds: SoaVec<SplBoundaryRow, .A = A, .allocator = alloc>.new(),
+            v_parent: Vec<u32, .A = A, .allocator = alloc>.new(),
+            root: null,
+            vertex_count: 0u32,
+            max_loop_depth: 0u16,
+            max_labeled_depth: 0u8,
+            tier_a_eligible: true,
+        }
+    }
+
+    pub fn node_count(*self) -> usize = self.hot.len();
+
+    -- 返回经 Series/Parallel 边界顶点统一后的规范顶点 ID
+    pub fn canon_vertex(*self, v: u32) -> u32 {
+        var cur = v;
+        var hops: usize = 0usize;
+        let limit = self.v_parent.len();
+        while cur.as(usize) < limit {
+            let p = self.v_parent.get(cur.as(usize)).unwrap_or(cur);
+            break while p == cur;
+            cur = p;
+            hops += 1usize;
+            break while hops >= limit;
+        }
+        cur
+    }
+
+    fn unify_vertices(*self, a: u32, b: u32) -> u32 {
+        let ra = self.canon_vertex(a);
+        let rb = self.canon_vertex(b);
+        return ra while ra == rb;
+        if ra < rb {
+            self.v_parent.set(rb.as(usize), ra);
+            ra
+        } else {
+            self.v_parent.set(ra.as(usize), rb);
+            rb
+        }
+    }
+
+    pub fn hot_row(*self, id: SplNodeId) -> ?SplHotRow {
+        let idx = id.index();
+        return null while idx >= self.hot.len();
+        SplHotRow {
+            kind: self.hot.col_get(.kind, idx)?,
+            flags: self.hot.col_get(.flags, idx)?,
+            loop_depth: self.hot.col_get(.loop_depth, idx)?,
+            lhs: self.hot.col_get(.lhs, idx)?,
+            rhs: self.hot.col_get(.rhs, idx)?,
+            flow_anchor: self.hot.col_get(.flow_anchor, idx)?,
+            freq_q8: self.hot.col_get(.freq_q8, idx)?,
+        }
+    }
+
+    pub fn bounds_row(*self, id: SplNodeId) -> ?SplBoundaryRow {
+        let idx = id.index();
+        return null while idx >= self.bounds.len();
+        SplBoundaryRow {
+            v_s: self.canon_vertex(self.bounds.col_get(.v_s, idx)?),
+            v_t: self.canon_vertex(self.bounds.col_get(.v_t, idx)?),
+            v_b: self.canon_vertex(self.bounds.col_get(.v_b, idx)?),
+            v_c: self.canon_vertex(self.bounds.col_get(.v_c, idx)?),
+            v_mid: self.canon_vertex(self.bounds.col_get(.v_mid, idx)?),
+        }
+    }
+
+    fn try_alloc_vertex(*self) -> !AllocErr u32 {
+        let v = self.vertex_count.*;
+        self.v_parent.try_push(v)!;
+        self.vertex_count.* = v + 1u32;
+        v
+    }
+
+    fn try_push_raw(*self, hot: SplHotRow, bounds: SplBoundaryRow) -> !AllocErr SplNodeId {
+        let idx = self.hot.len();
+        let id = SplNodeId.from_index(idx).ok_or(AllocErr.InvalidLayout)!;
+        self.hot.try_reserve(1usize)!;
+        self.bounds.try_reserve(1usize)!;
+        self.hot.try_push(hot)!;
+        self.bounds.try_push(bounds)!;
+        if hot.loop_depth > self.max_loop_depth.* {
+            self.max_loop_depth.* = hot.loop_depth;
+        }
+        self.root.* = id;
+        id
+    }
+
+    pub fn try_push_atom(
+        *self,
+        kind: SplNodeKind,
+        loop_depth: u16,
+        is_cold: bool,
+        anchor: ?FlowNodeId,
+    ) -> !AllocErr SplNodeId
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.hot_view(), self.bounds_view(), self.parent_view(), .heap)
+                and system(),
+    {
+        let vs = self.try_alloc_vertex()!;
+        let vt = self.try_alloc_vertex()!;
+        let vb = self.try_alloc_vertex()!;
+        let vc = self.try_alloc_vertex()!;
+        var flags = SplNodeFlags.EMPTY;
+        flags.is_cold = is_cold;
+        kind match {
+            .atom_eps => {
+                flags.reach_t = true;
+            },
+            .atom_break => {
+                flags.reach_b = true;
+            },
+            .atom_continue => {
+                flags.reach_c = true;
+            },
+            _ => {},
+        }
+        self
+            .try_push_raw(
+                SplHotRow {
+                    kind: kind,
+                    flags: flags,
+                    loop_depth: loop_depth,
+                    lhs: null,
+                    rhs: null,
+                    flow_anchor: anchor,
+                    freq_q8: static_freq_q8(loop_depth, is_cold),
+                },
+                SplBoundaryRow { v_s: vs, v_t: vt, v_b: vb, v_c: vc, v_mid: vt },
+            )
+    }
+
+    pub fn push_atom(
+        *self,
+        kind: SplNodeKind,
+        loop_depth: u16,
+        is_cold: bool,
+        anchor: ?FlowNodeId,
+    ) -> !DecideAllocErr(alloc) SplNodeId
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.hot_view(), self.bounds_view(), self.parent_view(), .heap)
+                and system(),
+    {
+        deliver_alloc<alloc>(self.try_push_atom(kind, loop_depth, is_cold, anchor))
+    }
+
+    pub fn try_push_series(
+        *self,
+        lhs: SplNodeId,
+        rhs: SplNodeId,
+        loop_depth: u16,
+    ) -> ![AllocErr, SplErr] SplNodeId
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.hot_view(), self.bounds_view(), self.parent_view(), .heap)
+                and system(),
+    {
+        let n = self.hot.len();
+        return error SplErr.InvalidPostOrder while lhs.index() >= n or rhs.index() >= n;
+        let hl = self.hot_row(lhs).unwrap();
+        let hr = self.hot_row(rhs).unwrap();
+        let bl = self.bounds_row(lhs).unwrap();
+        let br = self.bounds_row(rhs).unwrap();
+
+        -- Series 顶点统一：T(lhs) == S(rhs) == v_mid，B(lhs) == B(rhs)，C(lhs) == C(rhs)
+        let v_mid = self.unify_vertices(bl.v_t, br.v_s);
+        let v_b = self.unify_vertices(bl.v_b, br.v_b);
+        let v_c = self.unify_vertices(bl.v_c, br.v_c);
+        let v_s = self.canon_vertex(bl.v_s);
+        let v_t = self.canon_vertex(br.v_t);
+        let flags = SplNodeFlags {
+            reach_t: hl.flags.reach_t and hr.flags.reach_t,
+            reach_b: hl.flags.reach_b or (hl.flags.reach_t and hr.flags.reach_b),
+            reach_c: hl.flags.reach_c or (hl.flags.reach_t and hr.flags.reach_c),
+            is_cold: hl.flags.is_cold and hr.flags.is_cold,
+            has_labeled_jump: hl.flags.has_labeled_jump or hr.flags.has_labeled_jump,
+            _reserved: 0u3,
+        }
+        let bounds = SplBoundaryRow { v_s: v_s, v_t: v_t, v_b: v_b, v_c: v_c, v_mid: v_mid }
+        self
+            .try_push_raw(
+                SplHotRow {
+                    kind: .series,
+                    flags: flags,
+                    loop_depth: loop_depth,
+                    lhs: lhs,
+                    rhs: rhs,
+                    flow_anchor: null,
+                    freq_q8: static_freq_q8(loop_depth, flags.is_cold),
+                },
+                bounds,
+            )!
+    }
+
+    pub fn try_push_parallel(
+        *self,
+        lhs: SplNodeId,
+        rhs: SplNodeId,
+        loop_depth: u16,
+        anchor: ?FlowNodeId,
+    ) -> ![AllocErr, SplErr] SplNodeId
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.hot_view(), self.bounds_view(), self.parent_view(), .heap)
+                and system(),
+    {
+        let n = self.hot.len();
+        return error SplErr.InvalidPostOrder while lhs.index() >= n or rhs.index() >= n;
+        let hl = self.hot_row(lhs).unwrap();
+        let hr = self.hot_row(rhs).unwrap();
+        let bl = self.bounds_row(lhs).unwrap();
+        let br = self.bounds_row(rhs).unwrap();
+
+        -- Parallel 顶点统一：双臂共享 (S, T, B, C) 全部 4 个区分边界顶点
+        let v_s = self.unify_vertices(bl.v_s, br.v_s);
+        let v_t = self.unify_vertices(bl.v_t, br.v_t);
+        let v_b = self.unify_vertices(bl.v_b, br.v_b);
+        let v_c = self.unify_vertices(bl.v_c, br.v_c);
+        let flags = SplNodeFlags {
+            reach_t: hl.flags.reach_t or hr.flags.reach_t,
+            reach_b: hl.flags.reach_b or hr.flags.reach_b,
+            reach_c: hl.flags.reach_c or hr.flags.reach_c,
+            is_cold: hl.flags.is_cold and hr.flags.is_cold,
+            has_labeled_jump: hl.flags.has_labeled_jump or hr.flags.has_labeled_jump,
+            _reserved: 0u3,
+        }
+        self
+            .try_push_raw(
+                SplHotRow {
+                    kind: .parallel,
+                    flags: flags,
+                    loop_depth: loop_depth,
+                    lhs: lhs,
+                    rhs: rhs,
+                    flow_anchor: anchor,
+                    freq_q8: static_freq_q8(loop_depth, flags.is_cold),
+                },
+                SplBoundaryRow { v_s: v_s, v_t: v_t, v_b: v_b, v_c: v_c, v_mid: v_s },
+            )!
+    }
+
+    pub fn try_push_loop(
+        *self,
+        body: SplNodeId,
+        is_theta: bool,
+        outer_depth: u16,
+        anchor: ?FlowNodeId,
+    ) -> ![AllocErr, SplErr] SplNodeId
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.hot_view(), self.bounds_view(), self.parent_view(), .heap)
+                and system(),
+    {
+        let n = self.hot.len();
+        return error SplErr.InvalidPostOrder while body.index() >= n;
+        let hb = self.hot_row(body).unwrap();
+        let vs = self.try_alloc_vertex()!;
+        let vt = self.try_alloc_vertex()!;
+        let vb = self.try_alloc_vertex()!;
+        let vc = self.try_alloc_vertex()!;
+        let flags = SplNodeFlags {
+            reach_t: true,
+            reach_b: false,
+            reach_c: false,
+            is_cold: hb.flags.is_cold,
+            has_labeled_jump: hb.flags.has_labeled_jump,
+            _reserved: 0u3,
+        }
+        let kind = if is_theta { SplNodeKind.loop_theta } else { SplNodeKind.loop_while }
+        self
+            .try_push_raw(
+                SplHotRow {
+                    kind: kind,
+                    flags: flags,
+                    loop_depth: outer_depth,
+                    lhs: body,
+                    rhs: null,
+                    flow_anchor: anchor,
+                    freq_q8: static_freq_q8(outer_depth, flags.is_cold),
+                },
+                SplBoundaryRow { v_s: vs, v_t: vt, v_b: vb, v_c: vc, v_mid: vs },
+            )!
+    }
+}
+
+-- 从 FlowGraph 直接零图分解税投影出后序 SplSkeleton
+pub fn try_project_flow_to_spl(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+) -> ![AllocErr, SplErr] SplSkeleton<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    var skel = SplSkeleton<.A = A, .allocator = alloc>.new();
+    let root_r? = graph.root_region.* else { return skel; }
+    let rrow? = graph.region_row(root_r) else { return skel; }
+
+    var acc: ?SplNodeId = null;
+    for i in 0usize..rrow.nodes.len_usize() {
+        let nw? = graph.extra_word(rrow.nodes.start_usize() + i) else { continue; }
+        let nid? = FlowNodeId.new(nw) else { continue; }
+        let hot? = graph.hot_row(nid) else { continue; }
+        continue while hot.flags.is_dead;
+
+        let item_id = hot.op match {
+            .theta_loop => {
+                let body = skel.try_push_atom(.atom_eps, 1u16, hot.flags.is_cold, nid)!;
+                skel.try_push_loop(body, true, 0u16, nid)!
+            },
+            .gamma_branch or .gamma_switch => {
+                let left = skel.try_push_atom(.atom_eps, 0u16, false, nid)!;
+                let right = skel.try_push_atom(.atom_eps, 0u16, hot.flags.is_cold, nid)!;
+                skel.try_push_parallel(left, right, 0u16, nid)!
+            },
+            .early_exit => {
+                let exit_kind = if graph.decode_packet(nid) is pkt? do {
+                    if graph.packet_aux(pkt, 0usize) is raw? do {
+                        EarlyExitKind.decode(raw).unwrap_or(EarlyExitKind.ret_val)
+                    } else {
+                        EarlyExitKind.ret_val
+                    }
+                } else {
+                    EarlyExitKind.ret_val
+                }
+                let akind = exit_kind match {
+                    .break_loop => SplNodeKind.atom_break,
+                    .continue_loop => SplNodeKind.atom_continue,
+                    _ => SplNodeKind.atom_return,
+                }
+                skel.try_push_atom(akind, 0u16, hot.flags.is_cold, nid)!
+            },
+            _ => skel.try_push_atom(.atom_eps, 0u16, hot.flags.is_cold, nid)!,
+        }
+
+        if acc is prev? do {
+            acc = skel.try_push_series(prev, item_id, 0u16)!;
+        } else {
+            acc = item_id;
+        }
+    }
+    skel
+}
+
+-- ============================================================================
+-- O(n) 非迭代两遍 SPL 活跃分析（扁平 SlabBitset + 分寄存器类 PressureMap）
+-- ============================================================================
+pub enum RegClass {
+    gpr,
+    vec,
+    ignored_zst_or_state,
+}
+
+derive Clone, Copy, Eq, Debug for RegClass;
+
+pub struct PressurePoint {
+    pub gpr_live: u16,
+    pub vec_live: u16,
+}
+
+derive Clone, Copy, Eq, Debug for PressurePoint;
+
+pub struct AtomGenDef {
+    pub gen_mask: u64,
+    pub def_mask: u64,
+    pub cond_use_mask: u64,
+    pub ret_use_mask: u64,
+}
+
+derive Clone, Copy, Eq, Debug for AtomGenDef;
+
+impl AtomGenDef {
+    pub const EMPTY: Self = Self { gen_mask: 0u64, def_mask: 0u64, cond_use_mask: 0u64, ret_use_mask: 0u64 }
+}
+
+-- 扁平定宽位集 Slab（支持任意变量数，单次分配零每节点 Vec 指针！）
+pub struct SlabBitset
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    pub rows: usize,
+    pub stride: usize,
+    words: Vec<u64, .A = A, .allocator = allocator>,
+}
+
+impl SlabBitset<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub spec fn words_view(*self) -> MemoryView = self.words.buffer();
+
+    pub fn try_new(rows: usize, n_vars: usize) -> !AllocErr Self {
+        let stride = if n_vars == 0usize { 1usize } else { (n_vars + 63usize) / 64usize }
+        let total = rows * stride;
+        var words = Vec<u64, .A = A, .allocator = alloc>.try_with_capacity(total)!;
+        for _ in 0usize..total {
+            words.try_push(0u64)!;
+        }
+        Self { rows: rows, stride: stride, words: words }
+    }
+
+    pub fn set_word(*self, row: usize, w_idx: usize, val: u64)
+    where
+        outcomes
+            modify(self) and kill(self.words_view(), .heap) and read(.heap) and write(.heap) and system(),
+    {
+        self.words.set(row * self.stride.* + w_idx, val);
+    }
+
+    pub fn get_word(*self, row: usize, w_idx: usize) -> u64 {
+        self.words.get(row * self.stride.* + w_idx).unwrap_or(0u64)
+    }
+
+    pub fn set_bit(*self, row: usize, bit: usize)
+    where
+        outcomes
+            modify(self) and kill(self.words_view(), .heap) and read(.heap) and write(.heap) and system(),
+    {
+        let w = bit / 64usize;
+        let b = (bit % 64usize).as(u32);
+        return while w >= self.stride.*;
+        let idx = row * self.stride.* + w;
+        let cur = self.words.get(idx).unwrap_or(0u64);
+        self.words.set(idx, bit_or(cur, 1u64.wrapping_shl(b)));
+    }
+
+    pub fn test_bit(*self, row: usize, bit: usize) -> bool {
+        let w = bit / 64usize;
+        let b = (bit % 64usize).as(u32);
+        return false while w >= self.stride.*;
+        bit_and(self.get_word(row, w), 1u64.wrapping_shl(b)) != 0u64
+    }
+
+    pub fn popcount_row(*self, row: usize) -> u16 {
+        var total: u32 = 0u32;
+        for w in 0usize..self.stride.* {
+            total += self.get_word(row, w).count_ones();
+        }
+        total.as(u16)
+    }
+}
+
+pub struct LivenessResult
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    pub live_in: SlabBitset<.A = A, .allocator = allocator>,
+    pub live_out: SlabBitset<.A = A, .allocator = allocator>,
+    pub vertex_live: SlabBitset<.A = A, .allocator = allocator>,
+    pub pressure: Vec<PressurePoint, .A = A, .allocator = allocator>,
+    pub peak_gpr: u16,
+    pub peak_vec: u16,
+}
+
+fn count_pressure_u64(mask: u64, var_classes: Slice<RegClass>) -> PressurePoint {
+    var gpr: u16 = 0u16;
+    var vec: u16 = 0u16;
+    let limit = if var_classes.len() < 64usize { var_classes.len() } else { 64usize }
+    for b in 0usize..limit {
+        continue while bit_and(mask, 1u64.wrapping_shl(b.as(u32))) == 0u64;
+        var_classes[b].* match {
+            .gpr => {
+                gpr += 1u16;
+            },
+            .vec => {
+                vec += 1u16;
+            },
+            .ignored_zst_or_state => {},
+        }
+    }
+    PressurePoint { gpr_live: gpr, vec_live: vec }
+}
+
+-- 精确两遍 O(n) 非迭代 SPL 活跃分析（快速 64-var 寄存器字路径，零不动点循环！）
+pub fn try_run_spl_liveness(
+    skel: *SplSkeleton<.A = A, .allocator = alloc>,
+    gen_def: Slice<AtomGenDef>,
+    var_classes: Slice<RegClass>,
+) -> ![AllocErr, SplErr] LivenessResult<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let n = skel.node_count();
+    let vcount = skel.vertex_count.*.as(usize);
+    let n_vars = if var_classes.len() > 64usize { 64usize } else { var_classes.len() }
+
+    var live_in = SlabBitset<.A = A, .allocator = alloc>.try_new(n, n_vars)!;
+    var live_out = SlabBitset<.A = A, .allocator = alloc>.try_new(n, n_vars)!;
+    var vertex_live = SlabBitset<.A = A, .allocator = alloc>.try_new(vcount, n_vars)!;
+    var pressure = Vec<PressurePoint, .A = A, .allocator = alloc>.try_with_capacity(vcount)!;
+    for _ in 0usize..vcount {
+        pressure.try_push(PressurePoint { gpr_live: 0u16, vec_live: 0u16 })!;
+    }
+
+    -- 精确四元组线性传递函数 (UE, PassT, PassB, PassC)：
+    --   LiveIn(G; O_T, O_B, O_C) = UE(G) ∪ (PassT(G) ∩ O_T) ∪ (PassB(G) ∩ O_B) ∪ (PassC(G) ∩ O_C)
+    var ue = Vec<u64, .A = A, .allocator = alloc>.try_with_capacity(n)!;
+    var pass_t = Vec<u64, .A = A, .allocator = alloc>.try_with_capacity(n)!;
+    var pass_b = Vec<u64, .A = A, .allocator = alloc>.try_with_capacity(n)!;
+    var pass_c = Vec<u64, .A = A, .allocator = alloc>.try_with_capacity(n)!;
+    for _ in 0usize..n {
+        ue.try_push(0u64)!;
+        pass_t.try_push(0u64)!;
+        pass_b.try_push(0u64)!;
+        pass_c.try_push(0u64)!;
+    }
+
+    -- Pass 1 (后序自底向上): 精确聚合每个 SPL 子树的 (UE, PassT, PassB, PassC)
+    for i in 0usize..n {
+        let id = SplNodeId.from_index(i).unwrap();
+        let hot = skel.hot_row(id).unwrap();
+        let gd = gen_def.get(i).unwrap_or(AtomGenDef.EMPTY);
+        let not_def = bit_xor(u64.MAX, gd.def_mask);
+        hot.kind match {
+            .atom_eps => {
+                ue.set(i, gd.gen_mask);
+                pass_t.set(i, not_def);
+                pass_b.set(i, 0u64);
+                pass_c.set(i, 0u64);
+            },
+            .atom_break => {
+                ue.set(i, gd.gen_mask);
+                pass_t.set(i, 0u64);
+                pass_b.set(i, not_def);
+                pass_c.set(i, 0u64);
+            },
+            .atom_continue => {
+                ue.set(i, gd.gen_mask);
+                pass_t.set(i, 0u64);
+                pass_b.set(i, 0u64);
+                pass_c.set(i, not_def);
+            },
+            .atom_return => {
+                ue.set(i, bit_or(gd.gen_mask, gd.ret_use_mask));
+                pass_t.set(i, 0u64);
+                pass_b.set(i, 0u64);
+                pass_c.set(i, 0u64);
+            },
+            .series => {
+                let l = hot.lhs.unwrap().index();
+                let r = hot.rhs.unwrap().index();
+                let u_l = ue.get(l).unwrap();
+                let pt_l = pass_t.get(l).unwrap();
+                let pb_l = pass_b.get(l).unwrap();
+                let pc_l = pass_c.get(l).unwrap();
+                let u_r = ue.get(r).unwrap();
+                let pt_r = pass_t.get(r).unwrap();
+                let pb_r = pass_b.get(r).unwrap();
+                let pc_r = pass_c.get(r).unwrap();
+                ue.set(i, bit_or(u_l, bit_and(pt_l, u_r)));
+                pass_t.set(i, bit_and(pt_l, pt_r));
+                pass_b.set(i, bit_or(pb_l, bit_and(pt_l, pb_r)));
+                pass_c.set(i, bit_or(pc_l, bit_and(pt_l, pc_r)));
+            },
+            .parallel => {
+                let l = hot.lhs.unwrap().index();
+                let r = hot.rhs.unwrap().index();
+                ue.set(i, bit_or(gd.cond_use_mask, bit_or(ue.get(l).unwrap(), ue.get(r).unwrap())));
+                pass_t.set(i, bit_or(pass_t.get(l).unwrap(), pass_t.get(r).unwrap()));
+                pass_b.set(i, bit_or(pass_b.get(l).unwrap(), pass_b.get(r).unwrap()));
+                pass_c.set(i, bit_or(pass_c.get(l).unwrap(), pass_c.get(r).unwrap()));
+            },
+            .loop_while => {
+                let b = hot.lhs.unwrap().index();
+                ue.set(i, bit_or(gd.cond_use_mask, ue.get(b).unwrap()));
+
+                -- while 存在 0 次跳过边 S -> T，所有变量可无定义穿透至 T
+                pass_t.set(i, u64.MAX);
+                pass_b.set(i, 0u64);
+                pass_c.set(i, 0u64);
+            },
+            .loop_theta => {
+                let b = hot.lhs.unwrap().index();
+                let u_b = ue.get(b).unwrap();
+                let pt_b = pass_t.get(b).unwrap();
+                let pb_b = pass_b.get(b).unwrap();
+
+                -- theta 至少执行 1 次并在尾部求值条件；可经 T1 或 B1 退出至外层 T
+                ue.set(i, bit_or(u_b, bit_and(pt_b, gd.cond_use_mask)));
+                pass_t.set(i, bit_or(pt_b, pb_b));
+                pass_b.set(i, 0u64);
+                pass_c.set(i, 0u64);
+            },
+        }
+    }
+
+    -- Pass 2 (前序自顶向下): 一次性下推 (OutT, OutB, OutC)，在 Loop 节点一步精确闭合全部回边！
+    var out_t = Vec<u64, .A = A, .allocator = alloc>.try_with_capacity(n)!;
+    var out_b = Vec<u64, .A = A, .allocator = alloc>.try_with_capacity(n)!;
+    var out_c = Vec<u64, .A = A, .allocator = alloc>.try_with_capacity(n)!;
+    for _ in 0usize..n {
+        out_t.try_push(0u64)!;
+        out_b.try_push(0u64)!;
+        out_c.try_push(0u64)!;
+    }
+
+    var idx_rev = n;
+    while idx_rev > 0usize {
+        idx_rev -= 1usize;
+        let i = idx_rev;
+        let id = SplNodeId.from_index(i).unwrap();
+        let hot = skel.hot_row(id).unwrap();
+        let bnd = skel.bounds_row(id).unwrap();
+        let gd = gen_def.get(i).unwrap_or(AtomGenDef.EMPTY);
+        let ot = out_t.get(i).unwrap();
+        let ob = out_b.get(i).unwrap();
+        let oc = out_c.get(i).unwrap();
+        let not_def = bit_xor(u64.MAX, gd.def_mask);
+
+        hot.kind match {
+            .atom_eps => {
+                let lin = bit_or(bit_and(ot, not_def), gd.gen_mask);
+                live_out.set_word(i, 0usize, ot);
+                live_in.set_word(i, 0usize, lin);
+                vertex_live.set_word(bnd.v_s.as(usize), 0usize, lin);
+                vertex_live.set_word(bnd.v_t.as(usize), 0usize, ot);
+            },
+            .atom_break => {
+                let lin = bit_or(bit_and(ob, not_def), gd.gen_mask);
+                live_out.set_word(i, 0usize, ob);
+                live_in.set_word(i, 0usize, lin);
+                vertex_live.set_word(bnd.v_s.as(usize), 0usize, lin);
+                vertex_live.set_word(bnd.v_b.as(usize), 0usize, ob);
+            },
+            .atom_continue => {
+                let lin = bit_or(bit_and(oc, not_def), gd.gen_mask);
+                live_out.set_word(i, 0usize, oc);
+                live_in.set_word(i, 0usize, lin);
+                vertex_live.set_word(bnd.v_s.as(usize), 0usize, lin);
+                vertex_live.set_word(bnd.v_c.as(usize), 0usize, oc);
+            },
+            .atom_return => {
+                -- 早退 return / !E: 出口活跃集恒为空（仅消费 ret_use_mask）
+                let lin = bit_or(gd.gen_mask, gd.ret_use_mask);
+                live_out.set_word(i, 0usize, 0u64);
+                live_in.set_word(i, 0usize, lin);
+                vertex_live.set_word(bnd.v_s.as(usize), 0usize, lin);
+                vertex_live.set_word(bnd.v_t.as(usize), 0usize, 0u64);
+            },
+            .series => {
+                let l = hot.lhs.unwrap().index();
+                let r = hot.rhs.unwrap().index();
+                out_t.set(r, ot);
+                out_b.set(r, ob);
+                out_c.set(r, oc);
+
+                -- 右子树精确 LiveIn(S2) = UE(R) ∪ (PassT(R) ∩ ot) ∪ (PassB(R) ∩ ob) ∪ (PassC(R) ∩ oc)
+                let r_in =
+                    bit_or(
+                        ue.get(r).unwrap(),
+                        bit_or(
+                            bit_and(pass_t.get(r).unwrap(), ot),
+                            bit_or(
+                                bit_and(pass_b.get(r).unwrap(), ob),
+                                bit_and(pass_c.get(r).unwrap(), oc),
+                            ),
+                        ),
+                    );
+                out_t.set(l, r_in);
+                out_b.set(l, ob);
+                out_c.set(l, oc);
+                let l_in =
+                    bit_or(
+                        ue.get(l).unwrap(),
+                        bit_or(
+                            bit_and(pass_t.get(l).unwrap(), r_in),
+                            bit_or(
+                                bit_and(pass_b.get(l).unwrap(), ob),
+                                bit_and(pass_c.get(l).unwrap(), oc),
+                            ),
+                        ),
+                    );
+                live_out.set_word(i, 0usize, ot);
+                live_in.set_word(i, 0usize, l_in);
+                vertex_live.set_word(bnd.v_mid.as(usize), 0usize, r_in);
+            },
+            .parallel => {
+                let l = hot.lhs.unwrap().index();
+                let r = hot.rhs.unwrap().index();
+                out_t.set(l, ot);
+                out_b.set(l, ob);
+                out_c.set(l, oc);
+                out_t.set(r, ot);
+                out_b.set(r, ob);
+                out_c.set(r, oc);
+                let l_in =
+                    bit_or(
+                        ue.get(l).unwrap(),
+                        bit_or(
+                            bit_and(pass_t.get(l).unwrap(), ot),
+                            bit_or(
+                                bit_and(pass_b.get(l).unwrap(), ob),
+                                bit_and(pass_c.get(l).unwrap(), oc),
+                            ),
+                        ),
+                    );
+                let r_in =
+                    bit_or(
+                        ue.get(r).unwrap(),
+                        bit_or(
+                            bit_and(pass_t.get(r).unwrap(), ot),
+                            bit_or(
+                                bit_and(pass_b.get(r).unwrap(), ob),
+                                bit_and(pass_c.get(r).unwrap(), oc),
+                            ),
+                        ),
+                    );
+                let p_in = bit_or(gd.cond_use_mask, bit_or(l_in, r_in));
+                live_out.set_word(i, 0usize, ot);
+                live_in.set_word(i, 0usize, p_in);
+                vertex_live.set_word(bnd.v_s.as(usize), 0usize, p_in);
+                vertex_live.set_word(bnd.v_t.as(usize), 0usize, ot);
+            },
+            .loop_while => {
+                let b = hot.lhs.unwrap().index();
+
+                -- 单步回边闭合：while 循环头活跃集 = 条件使用 ∪ 出口活变量 ∪ 循环体向上暴露使用
+                let header_live = bit_or(gd.cond_use_mask, bit_or(ot, ue.get(b).unwrap()));
+                out_t.set(b, header_live);
+                out_c.set(b, header_live);
+                out_b.set(b, ot);
+                live_out.set_word(i, 0usize, ot);
+                live_in.set_word(i, 0usize, header_live);
+                vertex_live.set_word(bnd.v_s.as(usize), 0usize, header_live);
+                vertex_live.set_word(bnd.v_t.as(usize), 0usize, ot);
+            },
+            .loop_theta => {
+                let b = hot.lhs.unwrap().index();
+
+                -- 单步回边闭合：theta 尾部求值条件，最小不动点 H = UE(b) ∪ (PassT(b)∩(ot|cond)) ∪ (PassB(b)∩ot)
+                let tail_exit = bit_or(ot, gd.cond_use_mask);
+                let header_live =
+                    bit_or(
+                        ue.get(b).unwrap(),
+                        bit_or(
+                            bit_and(pass_t.get(b).unwrap(), tail_exit),
+                            bit_and(pass_b.get(b).unwrap(), ot),
+                        ),
+                    );
+                out_t.set(b, bit_or(tail_exit, header_live));
+                out_c.set(b, header_live);
+                out_b.set(b, ot);
+                live_out.set_word(i, 0usize, ot);
+                live_in.set_word(i, 0usize, header_live);
+                vertex_live.set_word(bnd.v_s.as(usize), 0usize, header_live);
+                vertex_live.set_word(bnd.v_t.as(usize), 0usize, ot);
+            },
+        }
+    }
+
+    -- 计算每顶点精确寄存器压力与全函数峰值
+    var peak_gpr: u16 = 0u16;
+    var peak_vec: u16 = 0u16;
+    for v in 0usize..vcount {
+        let m = vertex_live.get_word(v, 0usize);
+        let p = count_pressure_u64(m, var_classes);
+        pressure.set(v, p);
+        if p.gpr_live > peak_gpr {
+            peak_gpr = p.gpr_live;
+        }
+        if p.vec_live > peak_vec {
+            peak_vec = p.vec_live;
+        }
+    }
+
+    LivenessResult<.A = A, .allocator = alloc> {
+        live_in: live_in,
+        live_out: live_out,
+        vertex_live: vertex_live,
+        pressure: pressure,
+        peak_gpr: peak_gpr,
+        peak_vec: peak_vec,
+    }
+}
+
+pub fn run_spl_liveness(
+    skel: *SplSkeleton<.A = A, .allocator = alloc>,
+    gen_def: Slice<AtomGenDef>,
+    var_classes: Slice<RegClass>,
+) -> !DecideAllocErr(alloc) !SplErr LivenessResult<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    deliver_domain_alloc<alloc>(SplErr, try_run_spl_liveness(skel, gen_def, var_classes))
+}
+
+pub struct SplSkeletonDisplay {
+    pub skel: *SplSkeleton<>,
+}
+
+impl Display for SplSkeletonDisplay {
+    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void where W :- ByteWriter {
+        let s = self.skel.*;
+        let head =
+            std
+                .fmt
+                .format(
+                    "(spl-skeleton (nodes {}) (vertices {}) (max-loop-depth {}) (tier-a-eligible {})",
+                    s.node_count(),
+                    s.vertex_count.*,
+                    s.max_loop_depth.*,
+                    s.tier_a_eligible.*,
+                );
+        output.write_str(head.as_str())!;
+        for i in 0usize..s.node_count() {
+            let id = SplNodeId.from_index(i).unwrap();
+            let hot = s.hot_row(id).unwrap();
+            let bnd = s.bounds_row(id).unwrap();
+            let line =
+                std
+                    .fmt
+                    .format(
+                        "\n  ({} s{} (depth {}) (freq-q8 {}) (bounds (S {}) (T {}) (B {}) (C {})))",
+                        hot.kind.name(),
+                        i,
+                        hot.loop_depth,
+                        hot.freq_q8,
+                        bnd.v_s,
+                        bnd.v_t,
+                        bnd.v_b,
+                        bnd.v_c,
+                    );
+            output.write_str(line.as_str())!;
+        }
+        output.write_str(")")
+    }
+}

@@ -1,0 +1,476 @@
+{-
+    `luna_flow_ir.inline_summary` — 跨 CGU 里程碑冻结 `InlineSummary` 与零 Phi 修复 RVSDG 内联。
+
+    核心不变量（对齐 Design Spec 02 §5）：
+    - 强制通过 5 条硬门禁：① DR-0017 ISA 特性超集门禁；② `CertifiedBound` 单调帧上界守卫；
+      ③ 显式 `never`/`cold`/递归深度上限；④ 内容哈希 `summary_hash` 缓存依赖登记；
+      ⑤ `FlowTx` 事务内直接拼接 `Lambda` 子图（零 CFG 拆分、零 Phi 修复）并合并 OSDC `DropNode`。
+-}
+use builtin.math.bit_and;
+use errors.FlowErr;
+use graph.{FlowGraph, FlowNodeColdRow, FlowNodeHotRow}
+use ids.{FlowNodeId, FlowRegionId, FlowValId, StateChainId}
+use luna_base.{Blake3Hasher, Digest128, ExtraSlice, ItemRelSpan, PurityTier}
+use luna_body_ir.pack2;
+use luna_iir.PhysicalCodegenKey;
+use luna_pool.TypeId;
+use ops.{FlowNodeFlags, FlowOpKind, purity_rank}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.prelude.*;
+use std.sync.{Send, Sync}
+
+pub const MAX_INLINE_DEPTH: u32 = 4u32;
+
+pub const DEFAULT_INLINE_COST_BUDGET: u32 = 128u32;
+
+pub enum InlineHint {
+    normal,
+    always,
+    never,
+    cold,
+}
+
+derive Clone, Copy, Eq, Ord, Hash, Debug for InlineHint;
+
+unsafe impl Send for InlineHint {}
+
+unsafe impl Sync for InlineHint {}
+
+-- 目标 ISA 特性位图（独立解耦于 luna_pipeline，后续可直接同构桥接）
+pub struct IsaFeatureMask {
+    pub bits: u64,
+}
+
+derive Clone, Copy, Eq, Ord, Hash, Debug for IsaFeatureMask;
+
+unsafe impl Send for IsaFeatureMask {}
+
+unsafe impl Sync for IsaFeatureMask {}
+
+impl IsaFeatureMask {
+    pub const BASELINE: Self = Self { bits: 0u64 }
+
+    pub pure fn is_subset_of(self, superset: Self) -> bool = bit_and(self.bits, superset.bits) == self.bits;
+}
+
+-- 前端反射签发的单调上界预算（与 luna_mach_ir / luna_pipeline 契约对齐）
+pub struct FrameBudget {
+    pub current_est_bytes: u32,
+    pub certified_max_bytes: ?u32,
+}
+
+derive Clone, Copy, Eq, Debug for FrameBudget;
+
+unsafe impl Send for FrameBudget {}
+
+unsafe impl Sync for FrameBudget {}
+
+pub struct FrozenFlowNode {
+    pub op: FlowOpKind,
+    pub flags: FlowNodeFlags,
+    pub result_ty: TypeId,
+    pub data: u64,
+    pub packet_extra: ExtraSlice,
+    pub is_drop_node: bool,
+}
+
+derive Clone, Copy, Eq, Debug for FrozenFlowNode;
+
+unsafe impl Send for FrozenFlowNode {}
+
+unsafe impl Sync for FrozenFlowNode {}
+
+pub struct FrozenFlowSlice
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    pub root_region: FlowRegionId,
+    pub node_count: u32,
+    pub region_count: u32,
+    pub state_chain_count: u32,
+    pub nodes: Vec<FrozenFlowNode, .A = A, .allocator = allocator>,
+    pub extra: Vec<u32, .A = A, .allocator = allocator>,
+}
+
+pub struct InlineSummary
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    pub callee_key: PhysicalCodegenKey,
+    pub summary_hash: Digest128,
+    pub inst_cost: u32,
+    pub est_frame_delta_bytes: u32,
+    pub purity: PurityTier,
+    pub hint: InlineHint,
+    pub required_features: IsaFeatureMask,
+    pub has_capturing_effect: bool,
+    pub has_drop_across_unwind: bool,
+    pub is_recursive: bool,
+    pub has_body_slice: bool,
+    pub body_slice: FrozenFlowSlice<.A = A, .allocator = allocator>,
+}
+
+pub struct InlineGateConfig {
+    pub caller_features: IsaFeatureMask,
+    pub caller_budget: FrameBudget,
+    pub caller_is_cold: bool,
+    pub current_depth: u32,
+    pub cost_budget: u32,
+}
+
+derive Clone, Copy, Eq, Debug for InlineGateConfig;
+
+pub struct SpliceReport {
+    pub spliced_nodes: u32,
+    pub merged_drop_nodes: u32,
+    pub dep_summary_hash: Digest128,
+    pub result_node: ?FlowNodeId,
+}
+
+derive Clone, Copy, Eq, Debug for SpliceReport;
+
+pub fn try_build_inline_summary(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    hint: InlineHint,
+    required_features: IsaFeatureMask,
+    est_frame_delta_bytes: u32,
+    is_recursive: bool,
+    max_slice_nodes: u32,
+) -> !AllocErr InlineSummary<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    var live_count: u32 = 0u32;
+    var has_cap = false;
+    var has_drop = false;
+    var min_p = PurityTier.p5;
+    var h = Blake3Hasher.new();
+    h.write_str("FLIR1.inline-summary");
+    h.write_u32(graph.physical_key.decl.*.raw_u32());
+    h.write_u64(required_features.bits);
+    h.write_u32(est_frame_delta_bytes);
+
+    for i in 0usize..graph.node_count() {
+        let nid = FlowNodeId.from_index(i).unwrap();
+        let hot = graph.hot_row(nid).unwrap();
+        continue while hot.flags.is_dead;
+        live_count += 1u32;
+        if purity_rank(hot.flags.purity()) < purity_rank(min_p) {
+            min_p = hot.flags.purity();
+        }
+        if
+            hot.op.code() == FlowOpKind.eff_request.code()
+                or hot.op.code() == FlowOpKind.handle_scope.code()
+        {
+            has_cap = true;
+        }
+        if hot.op.code() == FlowOpKind.osdc_drop_node.code() {
+            has_drop = true;
+        }
+        h.write_u32(hot.op.code().as(u32));
+        h.write_u32(hot.flags.to_u16().as(u32));
+        h.write_u64(hot.data);
+    }
+
+    let summary_hash = h.finish_128();
+    let keep_slice = not (hint matches .never) and live_count <= max_slice_nodes;
+
+    var has_slice = false;
+    var frozen = Vec<FrozenFlowNode, .A = A, .allocator = alloc>.new();
+    var frozen_extra = Vec<u32, .A = A, .allocator = alloc>.new();
+    var slice_root = FlowRegionId.from_index(0usize).unwrap();
+    if keep_slice {
+        if graph.root_region.* is root_r? do {
+            slice_root = root_r;
+            has_slice = true;
+            frozen.try_reserve(live_count.as(usize))!;
+            for i in 0usize..graph.node_count() {
+                let nid = FlowNodeId.from_index(i).unwrap();
+                let hot = graph.hot_row(nid).unwrap();
+                continue while hot.flags.is_dead;
+                let is_drop = hot.op.code() == FlowOpKind.osdc_drop_node.code();
+                var pkt_slice = ExtraSlice.EMPTY;
+                if hot.flags.is_packet {
+                    let p_start = hot.data'bitvec[0..32].as(u32);
+                    let p_len = hot.data'bitvec[32..64].as(u32);
+                    if p_len > 0u32 {
+                        let dst_start = frozen_extra.len();
+                        var copied: u32 = 0u32;
+                        for j in 0usize..p_len.as(usize) {
+                            if graph.extra_word(p_start.as(usize) + j) is w? do {
+                                frozen_extra.try_push(w)!;
+                                copied += 1u32;
+                            }
+                        }
+                        if copied > 0u32 {
+                            pkt_slice =
+                                ExtraSlice.new(dst_start.as(u32), copied).ok_or(AllocErr.InvalidLayout)!;
+                        }
+                    }
+                }
+                frozen
+                    .try_push(
+                        FrozenFlowNode {
+                            op: hot.op,
+                            flags: hot.flags,
+                            result_ty: hot.result_ty,
+                            data: hot.data,
+                            packet_extra: pkt_slice,
+                            is_drop_node: is_drop,
+                        },
+                    )!;
+            }
+        }
+    }
+
+    let body_slice = FrozenFlowSlice<.A = A, .allocator = alloc> {
+        root_region: slice_root,
+        node_count: if has_slice { live_count } else { 0u32 },
+        region_count: if has_slice { graph.region_count().as(u32) } else { 0u32 },
+        state_chain_count: if has_slice { graph.state_chain_count().as(u32) } else { 0u32 },
+        nodes: frozen,
+        extra: frozen_extra,
+    }
+
+    InlineSummary<.A = A, .allocator = alloc> {
+        callee_key: graph.physical_key.*,
+        summary_hash: summary_hash,
+        inst_cost: live_count,
+        est_frame_delta_bytes: est_frame_delta_bytes,
+        purity: min_p,
+        hint: hint,
+        required_features: required_features,
+        has_capturing_effect: has_cap,
+        has_drop_across_unwind: has_drop,
+        is_recursive: is_recursive,
+        has_body_slice: has_slice,
+        body_slice: body_slice,
+    }
+}
+
+pub fn build_inline_summary(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    hint: InlineHint,
+    required_features: IsaFeatureMask,
+    est_frame_delta_bytes: u32,
+    is_recursive: bool,
+    max_slice_nodes: u32,
+) -> !DecideAllocErr(alloc) InlineSummary<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    deliver_alloc<alloc>(
+        try_build_inline_summary(
+            graph,
+            hint,
+            required_features,
+            est_frame_delta_bytes,
+            is_recursive,
+            max_slice_nodes,
+        ),
+    )
+}
+
+-- 校验 5 条跨 CGU 内联硬门禁（DR-0017 ISA 超集、CertifiedBound 帧上界、提示/递归/预算）
+pub fn check_inline_gates(
+    summary: *InlineSummary<.A = A, .allocator = alloc>,
+    cfg: InlineGateConfig,
+) -> !FlowErr void
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    -- 门禁 1: DR-0017 ISA 特性超集门禁
+    return error FlowErr.IsaFeatureMismatch while not summary
+        .required_features
+        .*
+        .is_subset_of(cfg.caller_features);
+
+    -- 门禁 2: CertifiedBound 单调帧上界守卫
+    if cfg.caller_budget.certified_max_bytes is max_b? do {
+        let projected = cfg.caller_budget.current_est_bytes.saturating_add(summary.est_frame_delta_bytes.*);
+        return error FlowErr.FrameBoundExceeded while projected > max_b;
+    }
+
+    -- 门禁 3: 显式提示、冷路径与递归深度守卫
+    summary.hint.* match {
+        .never => return error FlowErr.InlineRejected,
+        .cold if not cfg.caller_is_cold => return error FlowErr.InlineRejected,
+        _ => {},
+    }
+    return error FlowErr.InlineRejected while summary.is_recursive.*
+        and cfg.current_depth >= MAX_INLINE_DEPTH;
+
+    -- 门禁 4: 体积预算与只读切片存在性
+    let over_budget = not (summary.hint.* matches .always) and summary.inst_cost.* > cfg.cost_budget;
+    return error FlowErr.InlineRejected while over_budget;
+    return error FlowErr.InvalidSummary while not summary.has_body_slice.*;
+}
+
+fn try_splice_lambda_body(
+    caller: *FlowGraph<.A = A, .allocator = alloc>,
+    apply_node: FlowNodeId,
+    apply_hot: FlowNodeHotRow,
+    callee: *InlineSummary<.A = A, .allocator = alloc>,
+    caller_has_drop_node: bool,
+) -> ![AllocErr, FlowErr] SpliceReport
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let target_region = apply_hot.region;
+    let slice_ref = callee.body_slice;
+
+    var spliced: u32 = 0u32;
+    var merged_drops: u32 = 0u32;
+    var last_node: ?FlowNodeId = null;
+    var spliced_ids = Vec<u32, .A = A, .allocator = alloc>.new();
+
+    for i in 0usize..slice_ref.nodes.len() {
+        let fnode = slice_ref.nodes[i].*;
+
+        -- Proposal 0004 §3.3: 双侧均含 OSDC DropNode 时合并进调用方单个 DropNode（零额外入出链！）
+        if fnode.is_drop_node and caller_has_drop_node {
+            merged_drops += 1u32;
+            continue;
+        }
+        var mapped_data = fnode.data;
+        var mapped_is_packet = false;
+        if fnode.flags.is_packet and fnode.packet_extra.len > 0u32 {
+            let p_start = fnode.packet_extra.start_usize();
+            let p_end = fnode.packet_extra.end_usize();
+            var pkt_words = Vec<u32, .A = A, .allocator = alloc>.new();
+            for j in p_start..p_end {
+                if slice_ref.extra.get(j) is w? do {
+                    pkt_words.try_push(w)!;
+                }
+            }
+            let es = caller.try_push_extra_words(pkt_words.as_slice())!;
+            mapped_data = pack2(es.start, es.len);
+            mapped_is_packet = true;
+        }
+        let cloned_flags = FlowNodeFlags {
+            purity_bits: fnode.flags.purity_bits,
+            is_packet: mapped_is_packet,
+            has_state_edge: fnode.flags.has_state_edge,
+            no_trap: fnode.flags.no_trap,
+            terminates: fnode.flags.terminates,
+            is_cold: fnode.flags.is_cold,
+            is_volatile: fnode.flags.is_volatile,
+            is_vector_hint: fnode.flags.is_vector_hint,
+            has_dialect_ext: fnode.flags.has_dialect_ext,
+            is_dead: false,
+            _reserved: 0u4,
+        }
+        let pushed =
+            caller
+                .try_append_node(
+                    FlowNodeHotRow {
+                        op: fnode.op,
+                        flags: cloned_flags,
+                        region: target_region,
+                        result_ty: fnode.result_ty,
+                        data: mapped_data,
+                    },
+                    FlowNodeColdRow {
+                        span: ItemRelSpan.SYNTHETIC,
+                        origin_inst: null,
+                        dialect_op: null,
+                        proof_tag: 0u32,
+                    },
+                    luna_pool.RuntimeEnvId.empty,
+                )!;
+        spliced_ids.try_push(pushed.raw_u32())!;
+        last_node = pushed;
+        spliced += 1u32;
+    }
+
+    -- 将新拼接节点追加进 target_region.nodes 列表（保证区域节点表与新节点一致）
+    if not spliced_ids.is_empty() {
+        if caller.region_row(target_region) is prev_rrow? do {
+            var merged_nodes = Vec<u32, .A = A, .allocator = alloc>.new();
+            for k in 0usize..prev_rrow.nodes.len_usize() {
+                if caller.extra_word(prev_rrow.nodes.start_usize() + k) is w? do {
+                    merged_nodes.try_push(w)!;
+                }
+            }
+            for k in 0usize..spliced_ids.len() {
+                merged_nodes.try_push(spliced_ids[k].*)!;
+            }
+            let new_nodes_slice = caller.try_push_extra_words(merged_nodes.as_slice())!;
+            var next_rrow = prev_rrow;
+            next_rrow.nodes = new_nodes_slice;
+            caller.try_update_region_row(target_region, next_rrow)!;
+        }
+    }
+
+    -- 标死原 apply_direct 节点（零 CFG 拆分、零 Phi 节点修改）
+    var dead_apply = apply_hot;
+    dead_apply.flags = apply_hot.flags.with_dead(true);
+    caller.try_update_hot_row(apply_node, dead_apply)!;
+
+    SpliceReport {
+        spliced_nodes: spliced,
+        merged_drop_nodes: merged_drops,
+        dep_summary_hash: callee.summary_hash.*,
+        result_node: last_node,
+    }
+}
+
+-- 零基本块拆分、零 Phi 修复的 RVSDG 直接 Lambda 区域拼接（内部走 FlowTx 事务）
+pub fn try_splice_lambda_into_call(
+    caller: *FlowGraph<.A = A, .allocator = alloc>,
+    apply_node: FlowNodeId,
+    callee: *InlineSummary<.A = A, .allocator = alloc>,
+    cfg: InlineGateConfig,
+    caller_has_drop_node: bool,
+) -> ![AllocErr, FlowErr] SpliceReport
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    outcomes
+        modify(caller, callee, A.as(Allocator).alloc_state_view(alloc))
+            and read(.heap)
+            and write(.heap)
+            and kill(
+                caller.hot_view(),
+                caller.cold_view(),
+                caller.region_view(),
+                caller.extra_view(),
+                caller.state_view(),
+                caller.undo_view(),
+                caller.env_view(),
+                .heap,
+            )
+            and system(),
+{
+    check_inline_gates(callee, cfg)!;
+    let apply_hot? = caller.hot_row(apply_node) else { return error FlowErr.InvalidNodeId; }
+    return error FlowErr.InlineRejected while apply_hot.flags.is_dead;
+    let is_apply = apply_hot.op.code() == FlowOpKind.apply_direct.code();
+    return error FlowErr.InlineRejected while not is_apply;
+
+    let tx = caller.begin_tx();
+    let res = try_splice_lambda_body(caller, apply_node, apply_hot, callee, caller_has_drop_node);
+    res match {
+        report! => {
+            tx.commit(caller);
+            report
+        },
+        error e => {
+            tx.rollback(caller);
+            error e
+        },
+    }
+}

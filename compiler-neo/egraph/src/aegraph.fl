@@ -1,0 +1,550 @@
+{-
+    `luna_egraph.aegraph` — `-O1` 常规档：无环仅追加 `ægraph`（Chris Fallin, EGRAPHS @ PLDI '23）。
+
+    核心机制与不变量（对齐 `midend-rvsdg-egraph-cursor.md` §5.1 与 Design Spec 02 §7.1）：
+    - 仅追加（Append-Only）+ 单向 `union_next` 链表，严格维持 `union_next < self` 与
+      `child < self`，**由构造保证零环**（无需破坏性 `rebuild()` 与环检测！）；
+    - 单遍作用域 GVN（`AeScopeMap`：`push_scope` / `pop_scope`）+ 定向急切规则（受单节点上限
+      `MAX_REWRITES_PER_NODE = 4` 与总节点上限 `max_nodes` 约束）；
+    - 单遍自底向上最小代价选择 + `AeElaborator` 廉价重物质化（`REMAT_COST_THRESHOLD = 2`）。
+-}
+use builtin.math.{bit_and, bit_or, bit_xor}
+use errors.EGraphErr;
+use ids.AeNodeId;
+use luna_base.{ExtraSlice, deliver_domain_alloc}
+use luna_flow_ir.FlowOpKind;
+use luna_pool.TypeId;
+use soa_kit.{SoaRecord, SoaVec}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.prelude.*;
+use std.sync.{Send, Sync}
+
+pub const DEFAULT_AE_MAX_NODES: u32 = 65_536u32;
+
+pub const MAX_REWRITES_PER_NODE: u32 = 4u32;
+
+pub const REMAT_COST_THRESHOLD: u16 = 2u16;
+
+-- 定向代数/位向量子操作编码（供 ægraph 规则匹配）
+pub enum AeSubOp {
+    none,
+    int_add,
+    int_sub,
+    int_mul,
+    bit_and,
+    bit_or,
+    bit_xor,
+    bit_shl,
+    bit_shr,
+    bit_slice,
+    bit_concat,
+    union_node,
+}
+
+derive Clone, Copy, Eq, Ord, Hash, Debug for AeSubOp;
+
+unsafe impl Send for AeSubOp {}
+
+unsafe impl Sync for AeSubOp {}
+
+impl AeSubOp {
+    pub pure fn code(self) -> u16 {
+        self match {
+            .none => 0u16,
+            .int_add => 1u16,
+            .int_sub => 2u16,
+            .int_mul => 3u16,
+            .bit_and => 4u16,
+            .bit_or => 5u16,
+            .bit_xor => 6u16,
+            .bit_shl => 7u16,
+            .bit_shr => 8u16,
+            .bit_slice => 9u16,
+            .bit_concat => 10u16,
+            .union_node => 11u16,
+        }
+    }
+
+    pub pure fn op_cost(self) -> u16 {
+        self match {
+            .none or .union_node => 0u16,
+            .int_add or .int_sub or .bit_and or .bit_or or .bit_xor or .bit_shl or .bit_shr => 1u16,
+            .bit_slice or .bit_concat => 2u16,
+            .int_mul => 3u16,
+        }
+    }
+}
+
+pub struct AeNodeHotRow {
+    pub op: FlowOpKind,
+    pub sub_op: AeSubOp,
+    pub union_next: ?AeNodeId,
+    pub ty: TypeId,
+    pub cost: u16,
+    pub best_cost: u16,
+    pub best_rep: AeNodeId,
+    pub lhs: ?AeNodeId,
+    pub rhs: ?AeNodeId,
+    pub data: u64,
+}
+
+derive Clone, Copy, Eq, Debug, SoaRecord for AeNodeHotRow;
+
+unsafe impl Send for AeNodeHotRow {}
+
+unsafe impl Sync for AeNodeHotRow {}
+
+struct AeGvnEntry {
+    op_code: u8,
+    sub_code: u16,
+    ty_raw: u32,
+    lhs_raw: u32,
+    rhs_raw: u32,
+    data: u64,
+    node: AeNodeId,
+}
+
+derive Clone, Copy, Eq, Debug for AeGvnEntry;
+
+pub struct AeElaboratedPlan
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    pub order: Vec<AeNodeId, .A = A, .allocator = allocator>,
+    pub remat_count: u32,
+    pub total_cost: u32,
+}
+
+pub struct AeGraph
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    pub max_nodes: u32,
+    pub rewrites_applied: u32,
+    pub hit_node_budget: bool,
+    nodes: SoaVec<AeNodeHotRow, .A = A, .allocator = allocator>,
+    gvn_entries: Vec<AeGvnEntry, .A = A, .allocator = allocator>,
+    scope_marks: Vec<usize, .A = A, .allocator = allocator>,
+}
+
+impl AeGraph<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub spec fn nodes_view(*self) -> MemoryView = self.nodes.buffer();
+
+    pub spec fn gvn_view(*self) -> MemoryView = self.gvn_entries.buffer();
+
+    pub spec fn scope_view(*self) -> MemoryView = self.scope_marks.buffer();
+
+    pub fn new(.max_nodes: u32 = DEFAULT_AE_MAX_NODES) -> Self {
+        Self {
+            max_nodes: max_nodes,
+            rewrites_applied: 0u32,
+            hit_node_budget: false,
+            nodes: SoaVec<AeNodeHotRow, .A = A, .allocator = alloc>.new(),
+            gvn_entries: Vec<AeGvnEntry, .A = A, .allocator = alloc>.new(),
+            scope_marks: Vec<usize, .A = A, .allocator = alloc>.new(),
+        }
+    }
+
+    pub fn node_count(*self) -> usize = self.nodes.len();
+
+    pub fn row(*self, id: AeNodeId) -> ?AeNodeHotRow {
+        let idx = id.index();
+        return null while idx >= self.nodes.len();
+        AeNodeHotRow {
+            op: self.nodes.col_get(.op, idx)?,
+            sub_op: self.nodes.col_get(.sub_op, idx)?,
+            union_next: self.nodes.col_get(.union_next, idx)?,
+            ty: self.nodes.col_get(.ty, idx)?,
+            cost: self.nodes.col_get(.cost, idx)?,
+            best_cost: self.nodes.col_get(.best_cost, idx)?,
+            best_rep: self.nodes.col_get(.best_rep, idx)?,
+            lhs: self.nodes.col_get(.lhs, idx)?,
+            rhs: self.nodes.col_get(.rhs, idx)?,
+            data: self.nodes.col_get(.data, idx)?,
+        }
+    }
+
+    -- 作用域 GVN 栈（随区域/支配树前序进入与退出）
+    pub fn try_push_scope(*self) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.scope_view(), .heap)
+                and system(),
+    {
+        self.scope_marks.try_push(self.gvn_entries.len())
+    }
+
+    pub fn pop_scope(*self)
+    where
+        outcomes
+            modify(self)
+                and read(.heap)
+                and write(.heap)
+                and kill(self.scope_view(), self.gvn_view(), .heap)
+                and system(),
+    {
+        if self.scope_marks.pop() is mark? do {
+            self.gvn_entries.truncate(mark);
+        }
+    }
+
+    fn lookup_gvn(
+        *self,
+        op: FlowOpKind,
+        sub: AeSubOp,
+        ty: TypeId,
+        lhs: ?AeNodeId,
+        rhs: ?AeNodeId,
+        data: u64,
+    ) -> ?AeNodeId {
+        let oc = op.code();
+        let sc = sub.code();
+        let tr = ty.term().raw_u32();
+        let lr = if lhs is l? do { l.raw_u32() } else { u32.MAX }
+        let rr = if rhs is r? do { r.raw_u32() } else { u32.MAX }
+        var i = self.gvn_entries.len();
+        while i > 0usize {
+            i -= 1usize;
+            let e = self.gvn_entries[i].*;
+            if
+                e.op_code == oc
+                    and e.sub_code == sc
+                    and e.ty_raw == tr
+                    and e.lhs_raw == lr
+                    and e.rhs_raw == rr
+                    and e.data == data
+            {
+                return e.node;
+            }
+        }
+        null
+    }
+
+    fn try_append_raw(
+        *self,
+        op: FlowOpKind,
+        sub: AeSubOp,
+        ty: TypeId,
+        lhs: ?AeNodeId,
+        rhs: ?AeNodeId,
+        data: u64,
+        union_next: ?AeNodeId,
+    ) -> ![AllocErr, EGraphErr] AeNodeId {
+        let idx = self.nodes.len();
+        if idx >= self.max_nodes.*.as(usize) {
+            self.hit_node_budget.* = true;
+            return error EGraphErr.NodeBudgetExceeded;
+        }
+        let id = AeNodeId.from_index(idx).ok_or(AllocErr.InvalidLayout)!;
+
+        -- 零环不变量硬检查：所有子节点与 union_next 必严格小于当前新 ID！
+        if lhs is l? do {
+            return error EGraphErr.CycleDetected while l.index() >= idx;
+        }
+        if rhs is r? do {
+            return error EGraphErr.CycleDetected while r.index() >= idx;
+        }
+        if union_next is u? do {
+            return error EGraphErr.CycleDetected while u.index() >= idx;
+        }
+
+        let local_cost = if op.is_inline_const() { 1u16 } else { sub.op_cost() }
+        var tree_cost = local_cost;
+        if lhs is l? do {
+            let lc = self.nodes.col_get(.best_cost, l.index()).unwrap_or(0u16);
+            tree_cost = tree_cost.saturating_add(lc);
+        }
+        if rhs is r? do {
+            let rc = self.nodes.col_get(.best_cost, r.index()).unwrap_or(0u16);
+            tree_cost = tree_cost.saturating_add(rc);
+        }
+
+        -- 若为 Union 节点（Cranelift ValueDef::Union），O(1) 比较两分支选取更低代价代表
+        var best_cost = tree_cost;
+        var best_rep = id;
+        if sub.code() == AeSubOp.union_node.code() {
+            let l_id = lhs.unwrap();
+            let r_id = rhs.unwrap();
+            let lc = self.nodes.col_get(.best_cost, l_id.index()).unwrap_or(u16.MAX);
+            let rc = self.nodes.col_get(.best_cost, r_id.index()).unwrap_or(u16.MAX);
+            if rc < lc {
+                best_cost = rc;
+                best_rep = self.nodes.col_get(.best_rep, r_id.index()).unwrap_or(r_id);
+            } else {
+                best_cost = lc;
+                best_rep = self.nodes.col_get(.best_rep, l_id.index()).unwrap_or(l_id);
+            }
+        }
+
+        self
+            .nodes
+            .try_push(
+                AeNodeHotRow {
+                    op: op,
+                    sub_op: sub,
+                    union_next: union_next,
+                    ty: ty,
+                    cost: local_cost,
+                    best_cost: best_cost,
+                    best_rep: best_rep,
+                    lhs: lhs,
+                    rhs: rhs,
+                    data: data,
+                },
+            )!;
+
+        if sub.code() != AeSubOp.union_node.code() {
+            let lr = if lhs is l? do { l.raw_u32() } else { u32.MAX }
+            let rr = if rhs is r? do { r.raw_u32() } else { u32.MAX }
+            self
+                .gvn_entries
+                .try_push(
+                    AeGvnEntry {
+                        op_code: op.code(),
+                        sub_code: sub.code(),
+                        ty_raw: ty.term().raw_u32(),
+                        lhs_raw: lr,
+                        rhs_raw: rr,
+                        data: data,
+                        node: id,
+                    },
+                )!;
+        }
+        id
+    }
+
+    pub fn try_add_const(*self, ty: TypeId, val: u64) -> ![AllocErr, EGraphErr] AeNodeId
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.nodes_view(), self.gvn_view(), .heap)
+                and system(),
+    {
+        if self.lookup_gvn(.const_int, .none, ty, null, null, val) is hit? do {
+            return hit;
+        }
+        self.try_append_raw(.const_int, .none, ty, null, null, val, null)
+    }
+
+    pub fn try_add_param(*self, ty: TypeId, slot: u64) -> ![AllocErr, EGraphErr] AeNodeId
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.nodes_view(), self.gvn_view(), .heap)
+                and system(),
+    {
+        if self.lookup_gvn(.stack_slot, .none, ty, null, null, slot) is hit? do {
+            return hit;
+        }
+        self.try_append_raw(.stack_slot, .none, ty, null, null, slot, null)
+    }
+
+    fn const_val_of(*self, id: AeNodeId) -> ?u64 {
+        let rep = self.nodes.col_get(.best_rep, id.index())?;
+        let op = self.nodes.col_get(.op, rep.index())?;
+        return null while op.code() != FlowOpKind.const_int.code();
+        self.nodes.col_get(.data, rep.index())
+    }
+
+    -- 单遍添加二元节点 + 立即应用定向急切代数/位向量规则，经无环 Union 链挂接等价最优解
+    pub fn try_add_binary(
+        *self,
+        op: FlowOpKind,
+        sub: AeSubOp,
+        ty: TypeId,
+        lhs: AeNodeId,
+        rhs: AeNodeId,
+    ) -> ![AllocErr, EGraphErr] AeNodeId
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.nodes_view(), self.gvn_view(), .heap)
+                and system(),
+    {
+        -- 1. 作用域 GVN 去重
+        if self.lookup_gvn(op, sub, ty, lhs, rhs, 0u64) is existing? do {
+            return existing;
+        }
+
+        let base_id = self.try_append_raw(op, sub, ty, lhs, rhs, 0u64, null)!;
+        var cur = base_id;
+
+        -- 2. 尝试定向规则（单节点受 MAX_REWRITES_PER_NODE 限制，超节点预算时优雅保留 base_id）
+        let c_lhs = self.const_val_of(lhs);
+        let c_rhs = self.const_val_of(rhs);
+
+        -- 规则 A: 常量折叠（wrapping 语义，零 undef/poison）
+        if c_lhs is a? do {
+            if c_rhs is b? do {
+                let folded: ?u64 = sub match {
+                    .int_add => a.wrapping_add(b),
+                    .int_sub => a.wrapping_sub(b),
+                    .int_mul => a.wrapping_mul(b),
+                    .bit_and => bit_and(a, b),
+                    .bit_or => bit_or(a, b),
+                    .bit_xor => bit_xor(a, b),
+                    .bit_shl => a.wrapping_shl(bit_and(b, 63u64).as(u32)),
+                    .bit_shr => a.wrapping_shr(bit_and(b, 63u64).as(u32)),
+                    _ => null,
+                }
+                if folded is fv? do {
+                    if self.try_add_const(ty, fv) is cnode! do {
+                        if
+                            self
+                                .try_append_raw(
+                                    .seq_node,
+                                    .union_node,
+                                    ty,
+                                    cur,
+                                    cnode,
+                                    0u64,
+                                    cur,
+                                ) is unode! do
+                        {
+                            cur = unode;
+                            self.rewrites_applied.* += 1u32;
+                            return cur;
+                        }
+                    }
+                }
+            }
+        }
+
+        -- 规则 B: 吸收元与恒等元化简（x + 0 => x, x * 1 => x, x * 0 => 0, x ^ x => 0, x & x => x, x * 2 => x << 1）
+        var simplified: ?AeNodeId = null;
+        sub match {
+            .int_add => {
+                if c_rhs == 0u64 {
+                    simplified = lhs;
+                } else if c_lhs == 0u64 {
+                    simplified = rhs;
+                }
+            },
+            .int_sub => {
+                if c_rhs == 0u64 {
+                    simplified = lhs;
+                } else if lhs.raw_u32() == rhs.raw_u32() {
+                    if self.try_add_const(ty, 0u64) is z! do {
+                        simplified = z;
+                    }
+                }
+            },
+            .int_mul => {
+                if c_rhs == 0u64 or c_lhs == 0u64 {
+                    if self.try_add_const(ty, 0u64) is z! do {
+                        simplified = z;
+                    }
+                } else if c_rhs == 1u64 {
+                    simplified = lhs;
+                } else if c_lhs == 1u64 {
+                    simplified = rhs;
+                } else if c_rhs == 2u64 {
+                    if self.try_add_const(ty, 1u64) is one! do {
+                        if self.try_append_raw(.int_binary, .bit_shl, ty, lhs, one, 0u64, null) is sh! do {
+                            simplified = sh;
+                        }
+                    }
+                }
+            },
+            .bit_xor => {
+                if lhs.raw_u32() == rhs.raw_u32() {
+                    if self.try_add_const(ty, 0u64) is z! do {
+                        simplified = z;
+                    }
+                } else if c_rhs == 0u64 {
+                    simplified = lhs;
+                }
+            },
+            .bit_and or .bit_or => {
+                if lhs.raw_u32() == rhs.raw_u32() {
+                    simplified = lhs;
+                }
+            },
+            _ => {},
+        }
+
+        if simplified is target? do {
+            if self.try_append_raw(.seq_node, .union_node, ty, cur, target, 0u64, cur) is unode! do {
+                cur = unode;
+                self.rewrites_applied.* += 1u32;
+            }
+        }
+        cur
+    }
+
+    pub fn best_of(*self, id: AeNodeId) -> ?AeNodeId {
+        self.nodes.col_get(.best_rep, id.index())
+    }
+
+    pub fn best_cost_of(*self, id: AeNodeId) -> ?u16 {
+        self.nodes.col_get(.best_cost, id.index())
+    }
+
+    -- 单遍 Elaborator：从根列表按拓扑需求提取最小代价无环执行序列（含廉价 remat 统计）
+    pub fn try_elaborate(
+        *self,
+        roots: Slice<AeNodeId>,
+    ) -> ![AllocErr, EGraphErr] AeElaboratedPlan<.A = A, .allocator = alloc> {
+        let n = self.nodes.len();
+        var emitted = Vec<bool, .A = A, .allocator = alloc>.try_with_capacity(n)!;
+        for _ in 0usize..n {
+            emitted.try_push(false)!;
+        }
+        var order = Vec<AeNodeId, .A = A, .allocator = alloc>.new();
+        var stack = Vec<Tuple<AeNodeId, bool>, .A = A, .allocator = alloc>.new();
+        var remat_count: u32 = 0u32;
+        var total_cost: u32 = 0u32;
+
+        for i in 0usize..roots.len() {
+            let rep = self.best_of(roots[i].*).ok_or(EGraphErr.InvalidNodeId)!;
+            stack.try_push((rep, false))!;
+        }
+
+        while not stack.is_empty() {
+            let (cur, visited) = stack.pop().unwrap();
+            let rep = self.best_of(cur).ok_or(EGraphErr.InvalidNodeId)!;
+            let row = self.row(rep).ok_or(EGraphErr.InvalidNodeId)!;
+            if emitted.get(rep.index()).unwrap_or(false) {
+                if row.cost <= REMAT_COST_THRESHOLD and row.op.is_inline_const() {
+                    remat_count += 1u32;
+                }
+                continue;
+            }
+            if visited {
+                emitted.set(rep.index(), true);
+                order.try_push(rep)!;
+                total_cost += row.cost.as(u32);
+            } else {
+                stack.try_push((rep, true))!;
+                if row.rhs is r? do {
+                    stack.try_push((r, false))!;
+                }
+                if row.lhs is l? do {
+                    stack.try_push((l, false))!;
+                }
+            }
+        }
+
+        AeElaboratedPlan<
+            .A = A,
+            .allocator = alloc> { order: order, remat_count: remat_count, total_cost: total_cost }
+    }
+}

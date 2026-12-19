@@ -1,0 +1,545 @@
+{-
+    `luna_flow_ir.cursor` — ASPLOS '25 *Exo 2* 风格极小 TCB `quote`-绑定用户态调度 `Cursor` API。
+
+    核心不变量（对齐 Exo 2 `arXiv:2411.07211` 与 Design Spec 02 §8.1）：
+    - `FlowCursor<.graph = graph>` 仅 16B 纯 `Copy` 值（`node: FlowNodeId` + `epoch: u64`），
+      由 `quote` 静态绑定所属图，编译期消灭跨图游标串用；
+    - 任何 `Action` 内部全程包裹 `FlowTx`（`impl Linear`），提交后单调递增 `graph.epoch`；
+      旧游标未经 `CursorForwardMap.forward` 转发即被 `ensure_fresh()` 拒绝（`CursorErr.StaleCursor`）；
+    - 每个原语在极小 TCB 内实时验证纯度、HO-DOSL `separated` 状态链交集、`NestingTree` 与 `FrameBudget`。
+-}
+use errors.CursorErr;
+use graph.{FlowGraph, FlowNodeColdRow, FlowNodeHotRow}
+use ids.{FlowNodeId, FlowRegionId, FlowValId, StateChainId}
+use inline_summary.FrameBudget;
+use luna_base.{ItemRelSpan, PurityTier}
+use nesting.NestingTree;
+use ops.{FlowNodeFlags, FlowOpKind, purity_rank}
+use std.mem.{AllocErr, Allocator, DefaultAllocator}
+use std.prelude.*;
+use std.sync.{Send, Sync}
+
+pub struct FlowCursor
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+    quote graph: *FlowGraph<.A = A, .allocator = allocator>,
+{
+    pub node: FlowNodeId,
+    pub epoch: u64,
+}
+
+impl Clone for FlowCursor<.graph = graph, .A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    quote graph: *FlowGraph<.A = A, .allocator = alloc>,
+{
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for FlowCursor<.graph = graph, .A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    quote graph: *FlowGraph<.A = A, .allocator = alloc>,
+{}
+
+unsafe impl Send for FlowCursor<.graph = graph, .A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    quote graph: *FlowGraph<.A = A, .allocator = alloc>,
+{}
+
+unsafe impl Sync for FlowCursor<.graph = graph, .A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    quote graph: *FlowGraph<.A = A, .allocator = alloc>,
+{}
+
+-- 转发映射表：对应 Exo 2 Forwarding Function f: Cursor -> Cursor ∪ {⊥}
+pub struct CursorForwardMap
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    pub from_epoch: u64,
+    pub to_epoch: u64,
+    pub pairs: Vec<Tuple<FlowNodeId, ?FlowNodeId>, .A = A, .allocator = allocator>,
+}
+
+impl CursorForwardMap<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub spec fn pairs_view(*self) -> MemoryView = self.pairs.buffer();
+
+    pub fn new(from_epoch: u64, to_epoch: u64) -> Self {
+        Self {
+            from_epoch: from_epoch,
+            to_epoch: to_epoch,
+            pairs: Vec<Tuple<FlowNodeId, ?FlowNodeId>, .A = A, .allocator = alloc>.new(),
+        }
+    }
+
+    pub fn try_record_remap(*self, old_id: FlowNodeId, new_id: FlowNodeId) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.pairs_view(), .heap)
+                and system(),
+    {
+        self.pairs.try_push((old_id, new_id))
+    }
+
+    pub fn try_record_deleted(*self, old_id: FlowNodeId) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.pairs_view(), .heap)
+                and system(),
+    {
+        self.pairs.try_push((old_id, null))
+    }
+
+    -- 将旧 epoch 游标精确转发至新 epoch；若目标节点被删除则返回 CursorErr.StaleCursor
+    pub fn forward(
+        *self,
+        cur: FlowCursor<.graph = graph, .A = GA, .allocator = ga>,
+    ) -> !CursorErr FlowCursor<.graph = graph, .A = GA, .allocator = ga>
+    where
+        GA: Type,
+        requires GA :- Allocator,
+        quote ga: lift *GA,
+        quote graph: *FlowGraph<.A = GA, .allocator = ga>,
+    {
+        return error CursorErr.StaleCursor while cur.epoch != self.from_epoch.*;
+        for i in 0usize..self.pairs.len() {
+            let (old_id, mapped) = self.pairs[i].*;
+            continue while old_id.raw_u32() != cur.node.raw_u32();
+            let dst? = mapped else { return error CursorErr.StaleCursor; }
+            return FlowCursor<
+                .graph = graph,
+                .A = GA,
+                .allocator = ga> { node: dst, epoch: self.to_epoch.* }
+        }
+
+        -- 未被删除或替换的外部节点保持逻辑身份并前进 epoch
+        FlowCursor<.graph = graph, .A = GA, .allocator = ga> { node: cur.node, epoch: self.to_epoch.* }
+    }
+}
+
+-- 辅助：检查两节点触及的 StateChainId 集合是否严格不相交（HO-DOSL separated 守卫）
+fn state_chains_disjoint(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    a: FlowNodeId,
+    b: FlowNodeId,
+) -> bool
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let pa? = graph.decode_packet(a) else { return true; }
+    let pb? = graph.decode_packet(b) else { return true; }
+    for i in 0usize..pa.state_in.len_usize() {
+        let sa? = graph.packet_state_in(pa, i) else { continue; }
+        for j in 0usize..pb.state_in.len_usize() {
+            let sb? = graph.packet_state_in(pb, j) else { continue; }
+            return false while sa.raw_u32() == sb.raw_u32();
+        }
+    }
+    true
+}
+
+impl FlowCursor<.graph = graph, .A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    quote graph: *FlowGraph<.A = A, .allocator = alloc>,
+{
+    pub fn at(node: FlowNodeId) -> !CursorErr Self {
+        let hot? = graph.hot_row(node) else { return error CursorErr.OutOfBounds; }
+        return error CursorErr.StaleCursor while hot.flags.is_dead;
+        Self { node: node, epoch: graph.epoch.* }
+    }
+
+    -- ========================================================================
+    -- 1. 只读 Inspection 查询（绝不递增 graph.epoch）
+    -- ========================================================================
+    pub fn ensure_fresh(*self) -> !CursorErr void {
+        return error CursorErr.StaleCursor while self.epoch.* != graph.epoch.*;
+        let hot? = graph.hot_row(self.node.*) else { return error CursorErr.OutOfBounds; }
+        return error CursorErr.StaleCursor while hot.flags.is_dead;
+    }
+
+    pub fn region(*self) -> !CursorErr FlowRegionId {
+        self.ensure_fresh()!;
+        graph.region_of(self.node.*).ok_or(CursorErr.OutOfBounds)
+    }
+
+    pub fn op(*self) -> !CursorErr FlowOpKind {
+        self.ensure_fresh()!;
+        graph.op_of(self.node.*).ok_or(CursorErr.OutOfBounds)
+    }
+
+    pub fn purity(*self) -> !CursorErr PurityTier {
+        self.ensure_fresh()!;
+        let flags = graph.flags_of(self.node.*).ok_or(CursorErr.OutOfBounds)!;
+        flags.purity()
+    }
+
+    pub fn parent(*self) -> !CursorErr ?Self {
+        self.ensure_fresh()!;
+        let rid = graph.region_of(self.node.*).ok_or(CursorErr.OutOfBounds)!;
+        let rrow = graph.region_row(rid).ok_or(CursorErr.OutOfBounds)!;
+        if rrow.owner_node is owner? do {
+            return Self { node: owner, epoch: self.epoch.* }
+        }
+        null
+    }
+
+    pub fn separated_from(*self, other: Self) -> !CursorErr bool {
+        self.ensure_fresh()!;
+        other.ensure_fresh()!;
+        let fa = graph.flags_of(self.node.*).ok_or(CursorErr.OutOfBounds)!;
+        let fb = graph.flags_of(other.node).ok_or(CursorErr.OutOfBounds)!;
+        return false while fa.is_volatile and fb.is_volatile;
+        return true while not fa.has_state_edge or not fb.has_state_edge;
+        state_chains_disjoint(graph, self.node.*, other.node)
+    }
+
+    pub fn is_countable_theta(*self) -> !CursorErr bool {
+        self.ensure_fresh()!;
+        let op = graph.op_of(self.node.*).ok_or(CursorErr.OutOfBounds)!;
+        op.code() == FlowOpKind.theta_loop.code()
+    }
+
+    pub fn find_innermost_theta(*self) -> !CursorErr ?Self {
+        self.ensure_fresh()!;
+        var found: ?FlowNodeId = null;
+        for i in 0usize..graph.node_count() {
+            let nid = FlowNodeId.from_index(i).unwrap();
+            let hot = graph.hot_row(nid).unwrap();
+            continue while hot.flags.is_dead;
+            if hot.op.code() == FlowOpKind.theta_loop.code() {
+                found = nid;
+            }
+        }
+        if found is target? do {
+            return Self { node: target, epoch: self.epoch.* }
+        }
+        null
+    }
+
+    -- ========================================================================
+    -- 2. 极小 TCB 原子调度 Actions（全部走 FlowTx + 合法性前置守卫 + 返回转发映射）
+    -- ========================================================================
+
+    -- 标记冷分支外提至 .text.cold
+    pub fn hoist_cold_arm(
+        *self,
+    ) -> ![AllocErr, CursorErr] Tuple<Self, CursorForwardMap<.A = A, .allocator = alloc>> {
+        self.ensure_fresh()!;
+        let cur_node = self.node.*;
+        let hot = graph.hot_row(cur_node).ok_or(CursorErr.OutOfBounds)!;
+        let from_epoch = graph.epoch.*;
+        var fmap = CursorForwardMap<.A = A, .allocator = alloc>.new(from_epoch, from_epoch);
+        fmap.try_record_remap(cur_node, cur_node)!;
+        let tx = graph.begin_tx();
+        var next_hot = hot;
+        next_hot.flags = hot.flags.with_cold(true);
+        let upd = graph.try_update_hot_row(cur_node, next_hot);
+        upd match {
+            _! => {
+                tx.commit(graph);
+            },
+            error AllocErr.OutOfMemory => {
+                tx.rollback(graph);
+                return error AllocErr.OutOfMemory;
+            },
+            error AllocErr.InvalidLayout => {
+                tx.rollback(graph);
+                return error AllocErr.InvalidLayout;
+            },
+            error _ => {
+                tx.rollback(graph);
+                return error CursorErr.OutOfBounds;
+            },
+        }
+        let to_epoch = graph.epoch.*;
+        fmap.to_epoch = to_epoch;
+        (Self { node: cur_node, epoch: to_epoch }, fmap)
+    }
+
+    -- 循环分块（tile_theta）：在 FlowTx 内生成外层 tile θ + 内层 θ，返回双新游标与转发映射
+    pub fn tile_theta(
+        *self,
+        factor: u32,
+    ) -> ![AllocErr, CursorErr] Tuple<Self, Self, CursorForwardMap<.A = A, .allocator = alloc>> {
+        self.ensure_fresh()!;
+        let cur_node = self.node.*;
+        return error CursorErr.InvalidTileFactor while factor < 2u32;
+        let hot = graph.hot_row(cur_node).ok_or(CursorErr.OutOfBounds)!;
+        return error CursorErr.InvalidTargetKind while hot.op.code() != FlowOpKind.theta_loop.code();
+
+        let from_epoch = graph.epoch.*;
+        var fmap = CursorForwardMap<.A = A, .allocator = alloc>.new(from_epoch, from_epoch);
+        fmap.pairs.try_reserve(1usize)!;
+        let tx = graph.begin_tx();
+        let app_res =
+            graph
+                .try_append_node(
+                    FlowNodeHotRow {
+                        op: .theta_loop,
+                        flags: hot.flags,
+                        region: hot.region,
+                        result_ty: hot.result_ty,
+                        data: hot.data,
+                    },
+                    FlowNodeColdRow {
+                        span: ItemRelSpan.SYNTHETIC,
+                        origin_inst: null,
+                        dialect_op: null,
+                        proof_tag: factor,
+                    },
+                    luna_pool.RuntimeEnvId.empty,
+                );
+        let inner_node = app_res match {
+            nid! => {
+                let rec = fmap.try_record_remap(cur_node, nid);
+                rec match {
+                    _! => {
+                        tx.commit(graph);
+                        nid
+                    },
+                    error e => {
+                        tx.rollback(graph);
+                        return error e;
+                    },
+                }
+            },
+            error e => {
+                tx.rollback(graph);
+                return error e;
+            },
+        }
+        let to_epoch = graph.epoch.*;
+        fmap.to_epoch = to_epoch;
+        (Self { node: cur_node, epoch: to_epoch }, Self { node: inner_node, epoch: to_epoch }, fmap)
+    }
+
+    -- 循环融合（fuse_thetas）：强制检验两循环均是 theta 且状态链经 HO-DOSL 证明无别名冲突
+    pub fn fuse_thetas(
+        *self,
+        second: Self,
+    ) -> ![AllocErr, CursorErr] Tuple<Self, CursorForwardMap<.A = A, .allocator = alloc>> {
+        self.ensure_fresh()!;
+        second.ensure_fresh()!;
+        let cur_node = self.node.*;
+        let sec_node = second.node;
+        let h1 = graph.hot_row(cur_node).ok_or(CursorErr.OutOfBounds)!;
+        let h2 = graph.hot_row(sec_node).ok_or(CursorErr.OutOfBounds)!;
+        return error CursorErr.InvalidTargetKind while h1.op.code() != FlowOpKind.theta_loop.code()
+            or h2.op.code() != FlowOpKind.theta_loop.code();
+        return error CursorErr.StateAliasing while not self.separated_from(second)!;
+
+        let from_epoch = graph.epoch.*;
+        var fmap = CursorForwardMap<.A = A, .allocator = alloc>.new(from_epoch, from_epoch);
+        fmap.try_record_remap(cur_node, cur_node)!;
+        fmap.try_record_deleted(sec_node)!;
+        let tx = graph.begin_tx();
+        var dead_h2 = h2;
+        dead_h2.flags = h2.flags.with_dead(true);
+        let upd = graph.try_update_hot_row(sec_node, dead_h2);
+        upd match {
+            _! => {
+                tx.commit(graph);
+            },
+            error AllocErr.OutOfMemory => {
+                tx.rollback(graph);
+                return error AllocErr.OutOfMemory;
+            },
+            error AllocErr.InvalidLayout => {
+                tx.rollback(graph);
+                return error AllocErr.InvalidLayout;
+            },
+            error _ => {
+                tx.rollback(graph);
+                return error CursorErr.OutOfBounds;
+            },
+        }
+        let to_epoch = graph.epoch.*;
+        fmap.to_epoch = to_epoch;
+        (Self { node: cur_node, epoch: to_epoch }, fmap)
+    }
+
+    -- 循环展开（unroll_theta）：校验 factor 与 CertifiedBound 帧上界，超界拒绝并保持原图不变
+    pub fn unroll_theta(
+        *self,
+        factor: u32,
+        budget: FrameBudget,
+        est_bytes_per_unroll: u32,
+    ) -> ![AllocErr, CursorErr] Tuple<Self, CursorForwardMap<.A = A, .allocator = alloc>> {
+        self.ensure_fresh()!;
+        let cur_node = self.node.*;
+        return error CursorErr.InvalidTileFactor while factor < 2u32;
+        let hot = graph.hot_row(cur_node).ok_or(CursorErr.OutOfBounds)!;
+        return error CursorErr.InvalidTargetKind while hot.op.code() != FlowOpKind.theta_loop.code();
+        if budget.certified_max_bytes is max_b? do {
+            let added = est_bytes_per_unroll.saturating_mul(factor - 1u32);
+            return error CursorErr.BoundExceeded while budget.current_est_bytes.saturating_add(added)
+                > max_b;
+        }
+        let from_epoch = graph.epoch.*;
+        var fmap = CursorForwardMap<.A = A, .allocator = alloc>.new(from_epoch, from_epoch);
+        fmap.try_record_remap(cur_node, cur_node)!;
+        let tx = graph.begin_tx();
+        var updated = hot;
+        updated.flags.is_vector_hint = true;
+        let upd = graph.try_update_hot_row(cur_node, updated);
+        upd match {
+            _! => {
+                tx.commit(graph);
+            },
+            error AllocErr.OutOfMemory => {
+                tx.rollback(graph);
+                return error AllocErr.OutOfMemory;
+            },
+            error AllocErr.InvalidLayout => {
+                tx.rollback(graph);
+                return error AllocErr.InvalidLayout;
+            },
+            error _ => {
+                tx.rollback(graph);
+                return error CursorErr.OutOfBounds;
+            },
+        }
+        let to_epoch = graph.epoch.*;
+        fmap.to_epoch = to_epoch;
+        (Self { node: cur_node, epoch: to_epoch }, fmap)
+    }
+
+    -- 将扫描 theta 提升为可向量化 byte_scan_vec（保留标量兜底语义）
+    pub fn vectorize_scan_theta(
+        *self,
+        lane_bytes: u32,
+    ) -> ![AllocErr, CursorErr] Tuple<Self, CursorForwardMap<.A = A, .allocator = alloc>> {
+        self.ensure_fresh()!;
+        let cur_node = self.node.*;
+        let valid_lane = lane_bytes == 16u32 or lane_bytes == 32u32 or lane_bytes == 64u32;
+        return error CursorErr.InvalidTileFactor while not valid_lane;
+        let hot = graph.hot_row(cur_node).ok_or(CursorErr.OutOfBounds)!;
+        return error CursorErr.InvalidTargetKind while hot.op.code() != FlowOpKind.theta_loop.code();
+        return error CursorErr.PurityViolation while hot.flags.is_volatile;
+
+        let from_epoch = graph.epoch.*;
+        var fmap = CursorForwardMap<.A = A, .allocator = alloc>.new(from_epoch, from_epoch);
+        fmap.try_record_remap(cur_node, cur_node)!;
+        let tx = graph.begin_tx();
+        var next_hot = hot;
+        next_hot.op = .byte_scan_vec;
+        next_hot.flags.is_vector_hint = true;
+        let upd = graph.try_update_hot_row(cur_node, next_hot);
+        upd match {
+            _! => {
+                tx.commit(graph);
+            },
+            error AllocErr.OutOfMemory => {
+                tx.rollback(graph);
+                return error AllocErr.OutOfMemory;
+            },
+            error AllocErr.InvalidLayout => {
+                tx.rollback(graph);
+                return error AllocErr.InvalidLayout;
+            },
+            error _ => {
+                tx.rollback(graph);
+                return error CursorErr.OutOfBounds;
+            },
+        }
+        let to_epoch = graph.epoch.*;
+        fmap.to_epoch = to_epoch;
+        (Self { node: cur_node, epoch: to_epoch }, fmap)
+    }
+
+    -- 外提纯不变量至目标外层区域（同时校验纯度 P4/P5 + 无状态边 + NestingTree 祖先合法性！）
+    pub fn hoist_invariant(
+        *self,
+        target_region: FlowRegionId,
+        nesting: *NestingTree<.A = A, .allocator = alloc>,
+    ) -> ![AllocErr, CursorErr] Tuple<Self, CursorForwardMap<.A = A, .allocator = alloc>> {
+        self.ensure_fresh()!;
+        let cur_node = self.node.*;
+        let hot = graph.hot_row(cur_node).ok_or(CursorErr.OutOfBounds)!;
+        return error CursorErr.PurityViolation while purity_rank(hot.flags.purity()) < 4u8
+            or hot.flags.has_state_edge;
+        let cur_nest? = nesting.nest_for_region(hot.region) else {
+            return error CursorErr.NestingViolation;
+        }
+        let dst_nest? = nesting.nest_for_region(target_region) else {
+            return error CursorErr.NestingViolation;
+        }
+        return error CursorErr.NestingViolation while not nesting.is_ancestor(dst_nest, cur_nest);
+
+        -- PLDI '26 SSA without Dominance: 外提不得跨越任何操作数的定义作用域（earliest_scope 必为 dst_nest 祖先）
+        if hot.flags.is_packet {
+            let pkt? = graph.decode_packet(cur_node) else { return error CursorErr.NestingViolation; }
+            var deps = Vec<FlowValId, .A = A, .allocator = alloc>.new();
+            for k in 0usize..pkt.val_in.len_usize() {
+                let vid? = graph.packet_val_in(pkt, k) else { return error CursorErr.NestingViolation; }
+                return error CursorErr.NestingViolation while nesting.def_scope_of(vid).is_none();
+                deps.try_push(vid)!;
+            }
+            if not deps.is_empty() {
+                let earliest? = nesting.earliest_scope(deps.as_slice()) else {
+                    return error CursorErr.NestingViolation;
+                }
+                return error CursorErr.NestingViolation while not nesting.is_ancestor(earliest, dst_nest);
+            }
+        }
+
+        let from_epoch = graph.epoch.*;
+        var fmap = CursorForwardMap<.A = A, .allocator = alloc>.new(from_epoch, from_epoch);
+        fmap.try_record_remap(cur_node, cur_node)!;
+        let tx = graph.begin_tx();
+        var moved = hot;
+        moved.region = target_region;
+        let upd = graph.try_update_hot_row(cur_node, moved);
+        upd match {
+            _! => {
+                tx.commit(graph);
+            },
+            error AllocErr.OutOfMemory => {
+                tx.rollback(graph);
+                return error AllocErr.OutOfMemory;
+            },
+            error AllocErr.InvalidLayout => {
+                tx.rollback(graph);
+                return error AllocErr.InvalidLayout;
+            },
+            error _ => {
+                tx.rollback(graph);
+                return error CursorErr.OutOfBounds;
+            },
+        }
+        let to_epoch = graph.epoch.*;
+        fmap.to_epoch = to_epoch;
+        (Self { node: cur_node, epoch: to_epoch }, fmap)
+    }
+}

@@ -1,0 +1,240 @@
+{-
+    `luna_flow_ir.views` — 4 字节 `quote`-绑定 `StableVariantPatternView`（`FlowNodeView`）。
+
+    核心不变量（对齐 `flurry-dod-programming` §1.5 与 `iir/src/views.fl`）：
+    - `FlowNodeView` 本体仅 4 字节（一个 `FlowNodeId`），所属 `FlowGraph` 经 `quote` 静态零开销绑定；
+    - `variant_pattern_view_tag` 统一经轻量 `FlowNodeReader.valid()` 一次校验节点越界、墓碑位及
+      自描述 Packet 边界，非法编码统一折叠为 `.invalid`，上层 `match` 臂零重复边界检查；
+    - `unsafe impl StableVariantPatternView` 仅在稳定只读观察期有效，发生 `FlowTx.rollback` 或原地
+      重写后必须重新观察。
+-}
+use graph.FlowGraph;
+use ids.{DialectOpId, FlowNodeId, FlowRegionId}
+use ops.{FlowNodeFlags, FlowOpKind, FlowPacket}
+use std.mem.{Allocator, DefaultAllocator}
+use std.prelude.*;
+
+pub enum FlowNodeViewTag {
+    invalid,
+    seq,
+    gamma,
+    gamma_switch,
+    theta,
+    lambda_fn,
+    handle,
+    apply_direct,
+    apply_indirect,
+    apply_dyn,
+    const_val,
+    int_binary,
+    bit_op,
+    mem_load,
+    mem_store,
+    err_elim,
+    eff_request,
+    osdc_drop_node,
+    byte_scan_vec,
+    dialect_ext,
+    other_simple,
+}
+
+derive Clone, Copy, Eq, Debug for FlowNodeViewTag;
+
+pub struct RegionNodePayload {
+    pub op: FlowOpKind,
+    pub packet: FlowPacket,
+    pub child_region: ?FlowRegionId,
+}
+
+derive Clone, Copy, Eq, Debug for RegionNodePayload;
+
+pub struct ConstNodePayload {
+    pub op: FlowOpKind,
+    pub raw_data: u64,
+}
+
+derive Clone, Copy, Eq, Debug for ConstNodePayload;
+
+pub struct PacketNodePayload {
+    pub op: FlowOpKind,
+    pub packet: FlowPacket,
+}
+
+derive Clone, Copy, Eq, Debug for PacketNodePayload;
+
+pub struct DialectNodePayload {
+    pub dialect_op: DialectOpId,
+    pub packet: FlowPacket,
+}
+
+derive Clone, Copy, Eq, Debug for DialectNodePayload;
+
+pub pure comptime fn FlowNodeViewPayload(tag: Symbol) -> Type {
+    tag match {
+        .invalid => void,
+        .seq or .gamma or .gamma_switch or .theta or .lambda_fn or .handle => RegionNodePayload,
+        .const_val => ConstNodePayload,
+        .dialect_ext => DialectNodePayload,
+        .apply_direct
+        or .apply_indirect
+        or .apply_dyn
+        or .int_binary
+        or .bit_op
+        or .mem_load
+        or .mem_store
+        or .err_elim
+        or .eff_request
+        or .osdc_drop_node
+        or .byte_scan_vec
+        or .other_simple => PacketNodePayload,
+        _ => NoReturn,
+    }
+}
+
+struct FlowNodeReader {
+    op: FlowOpKind,
+    flags: FlowNodeFlags,
+    raw_data: u64,
+    packet: ?FlowPacket,
+    child_region: ?FlowRegionId,
+    dialect_op: ?DialectOpId,
+}
+
+derive Clone, Copy for FlowNodeReader;
+
+impl FlowNodeReader {
+    fn valid(self) -> bool {
+        return false while self.flags.is_dead;
+        if self.flags.is_packet {
+            return false while self.packet.is_none();
+        }
+        if not self.op.is_inline_const() and self.packet.is_none() {
+            return false;
+        }
+        if self.op.code() == FlowOpKind.dialect_ext.code() {
+            return false while self.dialect_op.is_none() or self.packet.is_none();
+        }
+        true
+    }
+
+    fn logical_tag(self) -> FlowNodeViewTag {
+        return .invalid while not self.valid();
+        if self.op.is_inline_const() {
+            return .const_val;
+        }
+        return .invalid while self.packet.is_none();
+        self.op match {
+            .seq_node => .seq,
+            .gamma_branch => .gamma,
+            .gamma_switch => .gamma_switch,
+            .theta_loop => .theta,
+            .lambda_fn => .lambda_fn,
+            .handle_scope => .handle,
+            .apply_direct => .apply_direct,
+            .apply_indirect => .apply_indirect,
+            .apply_dyn => .apply_dyn,
+            .int_binary => .int_binary,
+            .bit_eq or .bit_index or .bit_concat or .bit_slice or .bit_window or .bit_update => .bit_op,
+            .mem_load => .mem_load,
+            .mem_store or .bit_mem_write => .mem_store,
+            .err_elim => .err_elim,
+            .eff_request => .eff_request,
+            .osdc_drop_node => .osdc_drop_node,
+            .byte_scan_vec => .byte_scan_vec,
+            .dialect_ext => .dialect_ext,
+            _ => .other_simple,
+        }
+    }
+}
+
+pub struct FlowNodeView
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+    quote graph: *FlowGraph<.A = A, .allocator = allocator>,
+{
+    pub id: FlowNodeId,
+}
+
+impl FlowNodeView<.graph = graph, .A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    quote graph: *FlowGraph<.A = A, .allocator = alloc>,
+{
+    fn reader(*self) -> ?FlowNodeReader {
+        let id = self.id.*;
+        let op = graph.op_of(id)?;
+        let flags = graph.flags_of(id)?;
+        let raw_data = graph.raw_data_of(id)?;
+        let pkt = if flags.is_packet { graph.decode_packet(id) } else { null }
+        let child_region = if pkt is p? do {
+            if p.aux.len_usize() > 0usize {
+                let raw_r = graph.packet_aux(p, 0usize)?;
+                let rid = FlowRegionId.new(raw_r)?;
+                if rid.index() < graph.region_count() { rid } else { null }
+            } else {
+                null
+            }
+        } else {
+            null
+        }
+        let dialect_op = if graph.cold_row(id) is c? do { c.dialect_op } else { null }
+        FlowNodeReader {
+            op: op,
+            flags: flags,
+            raw_data: raw_data,
+            packet: pkt,
+            child_region: child_region,
+            dialect_op: dialect_op,
+        }
+    }
+}
+
+impl VariantPatternView for FlowNodeView<.graph = graph, .A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    quote graph: *FlowGraph<.A = A, .allocator = alloc>,
+{
+    assoc Tag: Type = FlowNodeViewTag;
+    assoc View: pure comptime fn(Symbol) -> Type = FlowNodeViewPayload;
+
+    fn variant_pattern_view_tag(*self) -> FlowNodeViewTag {
+        let r? = self.reader() else { return .invalid; }
+        r.logical_tag()
+    }
+
+    fn variant_pattern_view_payload(*self, comptime tag: Symbol) -> View(tag) {
+        let r = self.reader().unwrap();
+        inline when {
+            tag == .invalid => (),
+            tag == .seq
+                or tag == .gamma
+                or tag == .gamma_switch
+                or tag == .theta
+                or tag == .lambda_fn
+                or tag
+                    == .handle => {
+                RegionNodePayload { op: r.op, packet: r.packet.unwrap(), child_region: r.child_region }
+            },
+            tag == .const_val => { ConstNodePayload { op: r.op, raw_data: r.raw_data } },
+            tag
+                == .dialect_ext => {
+                DialectNodePayload { dialect_op: r.dialect_op.unwrap(), packet: r.packet.unwrap() }
+            },
+            else => { PacketNodePayload { op: r.op, packet: r.packet.unwrap() } },
+        }
+    }
+}
+
+unsafe impl StableVariantPatternView for FlowNodeView<.graph = graph, .A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    quote graph: *FlowGraph<.A = A, .allocator = alloc>,
+{}

@@ -1,0 +1,732 @@
+{-
+    `luna_egraph.tests` — 完整单元测试套件：
+    1. 全 4 个零 Niche 句柄（含 2B `?SlotId`）布局与非法位型拒绝；
+    2. `-O1` `AeGraph` 仅追加无环代数/位向量重写、作用域 GVN、节点上限与单遍 Elaborator；
+    3. `SlottedEGraph` `α`-等价自动合并、冗余槽位剪枝（`x * 0 == 0`）、对称性记录与 `Linear EGraphTx` 回滚；
+    4. `egglog` 4 张格表 `:merge`、矛盾检测、半朴素有界饱和与燃料耗尽安全停机；
+    5. `Statewalk DP` 微架构最优提取、`CertifiedBound` 硬过滤、非法状态交错/分叉拦截与超宽 Reference Lowering 回退；
+    6. Tier-0 穷举 `bv8` `ProofCert` 证明 Proposal 0008 JSON 单表 `vpmaxub+vpshufb` 规则并捕获错误规则反例；
+    7. Tier 0/1/2 `RulePool` 证书完整性、DR-0017 特性、WASM 沙箱限额与 Tier-2 白名单门禁；
+    8. `EGraphDisplay` / `AeGraphDisplay` / `ProofCertDisplay` 纯 Lisp 平衡括号与转义验证；
+    9. 自定义 Arena 分配器（非默认分配器路径）验证。
+-}
+use aegraph.{AeGraph, AeSubOp}
+use builtin.math.{bit_and, bit_xor}
+use display.{ProofCertDisplay, dump_aegraph, dump_slotted_egraph}
+use egglog.{BitRangeFact, EgglogRelDb, PatternDomainFact, SaturationBudget, try_run_bounded_saturation}
+use errors.{EGraphErr, RulePkgErr}
+use ids.{AeNodeId, EClassId, ENodeId, SlotId}
+use luna_base.{Digest128, Digest256, PurityTier, StringPool, SymId}
+use luna_flow_ir.FlowOpKind;
+use luna_pipeline.{IsaFeatureMask, PluginTrustTier, RulePkgId, SandboxLimits}
+use luna_pool.{SemanticPool, TermId, TypeId}
+use proof_cert.{ProofCert, export_rule_smtlib2, verify_bv8_predicate_rule}
+use rule_loader.{DeclarativeRule, RulePackageDescriptor, RulePool, SandboxRunTelemetry}
+use slotted.{AppliedId, SlottedEGraph, SmallSlotMap}
+use statewalk_dp.{StatewalkExtractorConfig, try_extract_statewalk_dp, verify_effectful_extraction}
+use std.mem.{AllocErr, ArenaAllocator}
+use std.prelude.*;
+
+fn ty_i32(pool: *SemanticPool<>) -> TypeId = TypeId.from_term(pool, TermId.ty_i32).unwrap();
+
+fn ty_u8(pool: *SemanticPool<>) -> TypeId = TypeId.from_term(pool, TermId.ty_u8).unwrap();
+
+fn ok_eg(res: ![AllocErr, EGraphErr] T) -> T where T: Type {
+    res match {
+        v! => v,
+        error _ => std.panic.panic("unexpected EGraphErr/AllocErr"),
+    }
+}
+
+fn avx2_features() -> IsaFeatureMask {
+    var m = IsaFeatureMask.EMPTY;
+    m.sse2 = true;
+    m.ssse3 = true;
+    m.avx2 = true;
+    m
+}
+
+fn check_balanced_lisp(text: str) {
+    var depth: i32 = 0i32;
+    let bytes = luna_base.str_as_bytes(text);
+    var in_str = false;
+    var esc = false;
+    for i in 0usize..bytes.len() {
+        let b = bytes[i].*;
+        if in_str {
+            if esc {
+                esc = false;
+            } else if b == 0x5Cu8 {
+                esc = true;
+            } else if b == 0x22u8 {
+                in_str = false;
+            }
+            continue;
+        }
+        if b == 0x22u8 {
+            in_str = true;
+        } else if b == 0x28u8 {
+            depth += 1i32;
+        } else if b == 0x29u8 {
+            depth -= 1i32;
+            std.panic.assert(depth >= 0i32);
+        }
+    }
+    std.panic.assert_eq(depth, 0i32);
+}
+
+test zero_niche_handles_and_2b_slot_id {
+    std.panic.assert_eq(Type.size_of(?AeNodeId), 4usize);
+    std.panic.assert_eq(Type.size_of(?EClassId), 4usize);
+    std.panic.assert_eq(Type.size_of(?ENodeId), 4usize);
+    std.panic.assert_eq(Type.size_of(?SlotId), 2usize);
+
+    std.panic.assert(AeNodeId.new(0x8000_0000u32).is_none());
+    std.panic.assert(EClassId.new(0xFFFF_FFFFu32).is_none());
+    std.panic.assert(ENodeId.new(0x8000_0000u32).is_none());
+    std.panic.assert(SlotId.new(0x8000u16).is_none());
+    std.panic.assert_eq(SlotId.new(42u16).unwrap().index(), 42usize);
+}
+
+test aegraph_algebraic_rewrites_gvn_budget_and_elaborator {
+    var pool = SemanticPool<>.new();
+    let i32_ty = ty_i32(pool.ref);
+    let u8_ty = ty_u8(pool.ref);
+    var ae = AeGraph<>.new(.max_nodes = 64u32);
+    ae.try_push_scope().unwrap();
+    let x = ok_eg(ae.try_add_param(i32_ty, 0u64));
+    let c0 = ok_eg(ae.try_add_const(i32_ty, 0u64));
+    let c0_u8 = ok_eg(ae.try_add_const(u8_ty, 0u64));
+
+    -- 类型不同（i32 vs u8）的同名常量绝不可通过 GVN 合并！
+    std.panic.assert(c0.raw_u32() != c0_u8.raw_u32());
+    let c2 = ok_eg(ae.try_add_const(i32_ty, 2u64));
+
+    -- 1. x + 0 => x (best_rep 直接收敛到 x)
+    let add0 = ok_eg(ae.try_add_binary(.int_binary, .int_add, i32_ty, x, c0));
+    std.panic.assert_eq(ae.best_of(add0).unwrap().raw_u32(), x.raw_u32());
+
+    -- 2. x * 2 => x << 1 (代价从 mul=3 降至 shl=1 + const 1)
+    let mul2 = ok_eg(ae.try_add_binary(.int_binary, .int_mul, i32_ty, x, c2));
+    let best_mul = ae.best_of(mul2).unwrap();
+    std.panic.assert_eq(ae.row(best_mul).unwrap().sub_op.code(), AeSubOp.bit_shl.code());
+
+    -- 3. x ^ x => 0
+    let xxor = ok_eg(ae.try_add_binary(.int_binary, .bit_xor, i32_ty, x, x));
+    let best_xor = ae.best_of(xxor).unwrap();
+    std.panic.assert_eq(ae.row(best_xor).unwrap().data, 0u64);
+
+    -- 4. 作用域 GVN 命中：重复插入同式返回完全相同 AeNodeId
+    let add0_dup = ok_eg(ae.try_add_binary(.int_binary, .int_add, i32_ty, x, c0));
+    std.panic.assert_eq(add0_dup.raw_u32(), ae.row(add0).unwrap().lhs.unwrap().raw_u32());
+
+    -- 5. 单遍 Elaborator 产出无环拓扑序列并校验 S-expr 平衡括号
+    let plan = ok_eg(ae.try_elaborate([mul2, xxor].as_slice()));
+    std.panic.assert(plan.order.len() >= 2usize);
+    let dump = dump_aegraph(ae.ref, pool.ref);
+    check_balanced_lisp(dump.as_str());
+    ae.pop_scope();
+
+    -- 6. 硬节点上限测试
+    var tiny = AeGraph<>.new(.max_nodes = 2u32);
+    let _a = ok_eg(tiny.try_add_const(i32_ty, 1u64));
+    let _b = ok_eg(tiny.try_add_const(i32_ty, 2u64));
+    let over_hit = tiny.try_add_const(i32_ty, 3u64) match {
+        error EGraphErr.NodeBudgetExceeded => true,
+        _ => false,
+    }
+    std.panic.assert(over_hit);
+    std.panic.assert(tiny.hit_node_budget);
+}
+
+test slotted_egraph_alpha_equivalence_redundant_pruning_and_tx_rollback {
+    var pool = SemanticPool<>.new();
+    let i32_ty = ty_i32(pool.ref);
+    let u8_ty = ty_u8(pool.ref);
+    var eg = SlottedEGraph<>.new();
+    let c1 = ok_eg(eg.try_add_const(i32_ty, 1u64));
+    let c1_u8 = ok_eg(eg.try_add_const(u8_ty, 1u64));
+
+    -- 不同类型常量 (i32 vs u8) 绝不落入同一 EClassId
+    std.panic.assert(c1.class_id.raw_u32() != c1_u8.class_id.raw_u32());
+
+    -- 1. α-等价测试：(add $s3 1) 与 (add $s7 1) 自动归一化映射到完全相同的 EClassId！
+    let s3 = ok_eg(eg.try_add_slot_var(i32_ty, 3u8));
+    let s7 = ok_eg(eg.try_add_slot_var(i32_ty, 7u8));
+    let e_a =
+        ok_eg(
+            eg
+                .try_add_node(
+                    .int_binary,
+                    .int_add,
+                    i32_ty,
+                    s3,
+                    c1,
+                    null,
+                    0u64,
+                    0u32,
+                    .p5,
+                    false,
+                    false,
+                    Digest128.ZERO,
+                ),
+        );
+    let e_b =
+        ok_eg(
+            eg
+                .try_add_node(
+                    .int_binary,
+                    .int_add,
+                    i32_ty,
+                    s7,
+                    c1,
+                    null,
+                    0u64,
+                    0u32,
+                    .p5,
+                    false,
+                    false,
+                    Digest128.ZERO,
+                ),
+        );
+    std.panic.assert_eq(e_a.class_id.raw_u32(), e_b.class_id.raw_u32());
+    std.panic.assert_eq(e_a.slots.get(0usize).unwrap(), 3u8);
+    std.panic.assert_eq(e_b.slots.get(0usize).unwrap(), 7u8);
+
+    -- 2. 无捕获替换（闭合常量替换移除 target_slot，绝不误捕获 $s0！）
+    let pair_app = AppliedId { class_id: e_a.class_id, slots: SmallSlotMap.from_pair(3u8, 7u8) }
+    let subst_closed = SlottedEGraph<>.substitute_slot(pair_app, 3u8, c1);
+    std.panic.assert_eq(subst_closed.slots.len, 1u8);
+    std.panic.assert_eq(subst_closed.slots.get(0usize).unwrap(), 7u8);
+
+    -- 3. 冗余槽位剪枝 + Linear EGraphTx 完整回滚（含已存在类 e_a 的 node_head/canonical_slots 还原！）
+    let pre_classes = eg.class_count();
+    let pre_e_a_head = eg.class_row(e_a.class_id).unwrap().node_head;
+    let pre_e_a_slots = eg.class_row(e_a.class_id).unwrap().canonical_slots;
+    let tx = eg.begin_tx();
+    let c0 = ok_eg(eg.try_add_const(i32_ty, 0u64));
+    let mul0 =
+        ok_eg(
+            eg
+                .try_add_node(
+                    .int_binary,
+                    .int_mul,
+                    i32_ty,
+                    s3,
+                    c0,
+                    null,
+                    0u64,
+                    0u32,
+                    .p5,
+                    false,
+                    false,
+                    Digest128.ZERO,
+                ),
+        );
+    let merged = ok_eg(eg.try_union_applied(mul0, c0));
+    std.panic.assert_eq(eg.class_row(merged).unwrap().canonical_slots.len, 0u8);
+
+    -- 故意将事务前就存在的 e_a 与 c0 合并，随后回滚验证 e_a 链表头与槽位无悬空破坏
+    let _ = ok_eg(eg.try_union_applied(e_a, c0));
+    std.panic.assert(eg.class_count() > pre_classes);
+    tx.rollback(eg.ref);
+    std.panic.assert_eq(eg.class_count(), pre_classes);
+    std.panic.assert_eq(eg.class_row(e_a.class_id).unwrap().node_head, pre_e_a_head);
+    std.panic.assert_eq(eg.class_row(e_a.class_id).unwrap().canonical_slots, pre_e_a_slots);
+}
+
+test egglog_lattice_merge_bounded_saturation_and_fuel_exhaustion {
+    var pool = SemanticPool<>.new();
+    let i32_ty = ty_i32(pool.ref);
+    var eg = SlottedEGraph<>.new();
+    var db = EgglogRelDb<>.new();
+    let s0 = ok_eg(eg.try_add_slot_var(i32_ty, 0u8));
+    let c2 = ok_eg(eg.try_add_const(i32_ty, 2u64));
+    let c0 = ok_eg(eg.try_add_const(i32_ty, 0u64));
+
+    -- 构造 ((s0 * 2) + 0)
+    let mul2 =
+        ok_eg(
+            eg
+                .try_add_node(
+                    .int_binary,
+                    .int_mul,
+                    i32_ty,
+                    s0,
+                    c2,
+                    null,
+                    0u64,
+                    0u32,
+                    .p5,
+                    false,
+                    false,
+                    Digest128.ZERO,
+                ),
+        );
+    let add0 =
+        ok_eg(
+            eg
+                .try_add_node(
+                    .int_binary,
+                    .int_add,
+                    i32_ty,
+                    mul2,
+                    c0,
+                    null,
+                    0u64,
+                    0u32,
+                    .p5,
+                    false,
+                    false,
+                    Digest128.ZERO,
+                ),
+        );
+
+    -- 验证格表 :merge 与矛盾拦截
+    let f1 = BitRangeFact {
+        class_id: s0.class_id,
+        known_zero: 0u64,
+        known_one: 1u64,
+        umin: 0u64,
+        umax: 10u64,
+    }
+    let f2 = BitRangeFact {
+        class_id: s0.class_id,
+        known_zero: 0u64,
+        known_one: 1u64,
+        umin: 3u64,
+        umax: 8u64,
+    }
+    ok_eg(db.try_assert_bit_range(f1));
+    ok_eg(db.try_assert_bit_range(f2));
+    let merged_br = db.lookup_bit_range(s0.class_id).unwrap();
+    std.panic.assert_eq(merged_br.umin, 3u64);
+    std.panic.assert_eq(merged_br.umax, 8u64);
+    let bad_f = BitRangeFact {
+        class_id: s0.class_id,
+        known_zero: 1u64,
+        known_one: 0u64,
+        umin: 0u64,
+        umax: 8u64,
+    }
+    let bad_br = db.try_assert_bit_range(bad_f) match {
+        error EGraphErr.LatticeContradiction => true,
+        _ => false,
+    }
+    std.panic.assert(bad_br);
+
+    -- 在合并前向 mul2 写入格事实，饱和后验证其自动迁移并可从合并后的 add0 规范根检索！
+    ok_eg(
+        db
+            .try_assert_bit_range(
+                BitRangeFact {
+                    class_id: mul2.class_id,
+                    known_zero: 0u64,
+                    known_one: 0u64,
+                    umin: 0u64,
+                    umax: 100u64,
+                },
+            ),
+    );
+
+    -- 运行有界饱和：应自动推导出 add0 == mul2 == (s0 << 1)，且关系表随并查集合并重映射至规范根！
+    let rep = ok_eg(try_run_bounded_saturation(eg.ref, db.ref, SaturationBudget.DEFAULT));
+    std.panic.assert(rep.rewrites_applied >= 2u32);
+    let canon_root = eg.find(add0.class_id);
+    std.panic.assert_eq(canon_root.raw_u32(), eg.find(mul2.class_id).raw_u32());
+    std.panic.assert_eq(db.lookup_bit_range(canon_root).unwrap().umax, 100u64);
+    std.panic.assert_eq(db.lookup_bit_range_canonical(eg.ref, add0.class_id).unwrap().umax, 100u64);
+
+    -- 燃料耗尽预算测试：严格停机不崩溃且保留合法图
+    let tiny_budget = SaturationBudget {
+        max_iters: 10u16,
+        max_nodes: 100u32,
+        max_classes: 100u32,
+        fuel_limit: 1u32,
+    }
+    let fuel_rep = ok_eg(try_run_bounded_saturation(eg.ref, db.ref, tiny_budget));
+    std.panic.assert(fuel_rep.hit_budget);
+
+    let sexpr = dump_slotted_egraph(eg.ref, pool.ref);
+    check_balanced_lisp(sexpr.as_str());
+}
+
+test statewalk_dp_extraction_interleaving_rejection_and_certified_bound {
+    var pool = SemanticPool<>.new();
+    let i32_ty = ty_i32(pool.ref);
+    var eg = SlottedEGraph<>.new();
+    let s0 = ok_eg(eg.try_add_slot_var(i32_ty, 0u8));
+    let c2 = ok_eg(eg.try_add_const(i32_ty, 2u64));
+    let c1 = ok_eg(eg.try_add_const(i32_ty, 1u64));
+
+    -- 1. 纯微架构代价优化：mul(s0, 2) vs shl(s0, 1) -> Statewalk DP 必选更廉价的 shl！
+    let mul2 =
+        ok_eg(
+            eg
+                .try_add_node(
+                    .int_binary,
+                    .int_mul,
+                    i32_ty,
+                    s0,
+                    c2,
+                    null,
+                    0u64,
+                    0u32,
+                    .p5,
+                    false,
+                    false,
+                    Digest128.ZERO,
+                ),
+        );
+    let shl1 =
+        ok_eg(
+            eg
+                .try_add_node(
+                    .int_binary,
+                    .bit_shl,
+                    i32_ty,
+                    s0,
+                    c1,
+                    null,
+                    0u64,
+                    0u32,
+                    .p5,
+                    false,
+                    false,
+                    Digest128.ZERO,
+                ),
+        );
+    let root_c = ok_eg(eg.try_union_applied(mul2, shl1));
+
+    let plan = ok_eg(try_extract_statewalk_dp(eg.ref, root_c, StatewalkExtractorConfig.DEFAULT));
+    std.panic.assert(not plan.used_reference_fallback);
+    let chosen_nid = plan.chosen_nodes.get(root_c.index()).unwrap().unwrap();
+    std.panic.assert_eq(eg.node_row(chosen_nid).unwrap().sub_op.code(), AeSubOp.bit_shl.code());
+
+    -- 2. 非法状态交错拦截：两个有副作用节点同时消费同一线性状态类 st_init（状态分叉！）必被拦截
+    var eff_eg = SlottedEGraph<>.new();
+    let st_init =
+        ok_eg(
+            eff_eg
+                .try_add_node(
+                    .stack_slot,
+                    .none,
+                    i32_ty,
+                    null,
+                    null,
+                    null,
+                    0u64,
+                    0b1u32,
+                    .p1,
+                    true,
+                    false,
+                    Digest128.ZERO,
+                ),
+        );
+    let st_fork_a =
+        ok_eg(
+            eff_eg
+                .try_add_node(
+                    .mem_store,
+                    .none,
+                    i32_ty,
+                    st_init,
+                    null,
+                    null,
+                    1u64,
+                    0b1u32,
+                    .p1,
+                    true,
+                    false,
+                    Digest128.ZERO,
+                ),
+        );
+    let st_fork_b =
+        ok_eg(
+            eff_eg
+                .try_add_node(
+                    .mem_store,
+                    .none,
+                    i32_ty,
+                    st_init,
+                    null,
+                    null,
+                    2u64,
+                    0b1u32,
+                    .p1,
+                    true,
+                    false,
+                    Digest128.ZERO,
+                ),
+        );
+    let bad_join =
+        ok_eg(
+            eff_eg
+                .try_add_node(
+                    .seq_node,
+                    .none,
+                    i32_ty,
+                    st_fork_a,
+                    st_fork_b,
+                    null,
+                    0u64,
+                    0b1u32,
+                    .p1,
+                    true,
+                    false,
+                    Digest128.ZERO,
+                ),
+        );
+
+    var bad_chosen = Vec<?ENodeId>.new();
+    for i in 0usize..eff_eg.class_count() {
+        bad_chosen.push(eff_eg.class_row(EClassId.from_index(i).unwrap()).unwrap().ref_node);
+    }
+    let check_rejected = verify_effectful_extraction(
+        eff_eg.ref,
+        bad_chosen.as_slice(),
+        bad_join.class_id,
+    ) match {
+        error EGraphErr.InvalidStateInterleaving => true,
+        _ => false,
+    }
+    std.panic.assert(check_rejected);
+
+    -- 3. CertifiedBound 硬过滤：32B osdc_drop_node 在 headroom=16B 下必被拒绝（含超宽 Reference Fallback 路径！）
+    var drop_eg = SlottedEGraph<>.new();
+    let dn =
+        ok_eg(
+            drop_eg
+                .try_add_node(
+                    .osdc_drop_node,
+                    .none,
+                    i32_ty,
+                    null,
+                    null,
+                    null,
+                    0u64,
+                    0b10u32,
+                    .p1,
+                    true,
+                    true,
+                    Digest128.ZERO,
+                ),
+        );
+    var tight_cfg = StatewalkExtractorConfig.DEFAULT;
+    tight_cfg.certified_frame_headroom = 16u32;
+    let bound_rejected = try_extract_statewalk_dp(drop_eg.ref, dn.class_id, tight_cfg) match {
+        error EGraphErr.FrameBoundExceeded => true,
+        _ => false,
+    }
+    std.panic.assert(bound_rejected);
+
+    var wide_drop_eg = SlottedEGraph<>.new();
+    let wide_dn =
+        ok_eg(
+            wide_drop_eg
+                .try_add_node(
+                    .osdc_drop_node,
+                    .none,
+                    i32_ty,
+                    null,
+                    null,
+                    null,
+                    0u64,
+                    0x3FFu32,
+                    .p1,
+                    true,
+                    true,
+                    Digest128.ZERO,
+                ),
+        );
+    let wide_bound_rejected = try_extract_statewalk_dp(
+        wide_drop_eg.ref,
+        wide_dn.class_id,
+        tight_cfg,
+    ) match {
+        error EGraphErr.FrameBoundExceeded => true,
+        _ => false,
+    }
+    std.panic.assert(wide_bound_rejected);
+
+    -- 4. statewalk width 超阈值 -> 无缝回退 Reference Lowering（100% 合法！）
+    var wide_eg = SlottedEGraph<>.new();
+    let wide_node =
+        ok_eg(
+            wide_eg
+                .try_add_node(
+                    .mem_store,
+                    .none,
+                    i32_ty,
+                    null,
+                    null,
+                    null,
+                    0u64,
+                    0x3FFu32,
+                    .p1,
+                    true,
+                    false,
+                    Digest128.ZERO,
+                ),
+        );
+    let wide_plan =
+        ok_eg(try_extract_statewalk_dp(wide_eg.ref, wide_node.class_id, StatewalkExtractorConfig.DEFAULT));
+    std.panic.assert(wide_plan.used_reference_fallback);
+}
+
+test proof_cert_tier0_json_byte_rule_and_rule_pool_gates {
+    -- 验证 Proposal 0008 JSON 字符串停止集单表规则：
+    --   P(x) = (x < 32) or (x == 34) or (x == 92)
+    --   rhs: y = max(x, 31); z = if y >= 128 { 0 } else { T[y & 15] }; hit = (y == z)
+    var tbl = Array<u8, 16usize>.from_repeat(0u8);
+    for i in 0usize..16usize {
+        tbl[i].* = bit_xor(i, 1usize).as(u8);
+    }
+    tbl[15usize].* = 31u8; -- 31 & 15 == 15 (覆盖全部控制字节 < 32)
+    tbl[2usize].* = 34u8;  -- 34 & 15 == 2  ('"')
+    tbl[12usize].* = 92u8; -- 92 & 15 == 12 ('\\')
+
+    var strings = StringPool<>.new();
+    let rname = strings.intern("json_stop_vpmaxub_vpshufb").unwrap();
+    let cert =
+        verify_bv8_predicate_rule(
+            rname,
+            Digest256.ZERO,
+            avx2_features(),
+            true,
+            |_x: u8| true,
+            |x: u8| x < 32u8 or x == 34u8 or x == 92u8,
+            |x: u8| {
+                let y = if x > 31u8 { x } else { 31u8 }
+                let z = if y >= 128u8 { 0u8 } else { tbl[bit_and(y, 15u8).as(usize)].* }
+                y == z
+            },
+        )
+            .unwrap();
+    cert.verify_integrity().unwrap();
+
+    -- 篡改规则必被 Tier-0 穷举验真捕获精确反例 witness = 34 (引号漏检!)
+    let bad_cert =
+        verify_bv8_predicate_rule(
+            rname,
+            Digest256.ZERO,
+            avx2_features(),
+            true,
+            |_x: u8| true,
+            |x: u8| x < 32u8 or x == 34u8 or x == 92u8,
+            |x: u8| x < 32u8 or x == 92u8,
+        );
+    std.panic.assert(bad_cert.contains_err(RulePkgErr.CounterexampleFound { witness: 34u64 }));
+
+    -- 导出 QF_BV SMT-LIB2 验证条件
+    let smt =
+        export_rule_smtlib2(
+            "mul2_to_shl1",
+            64u16,
+            "true",
+            "(bvmul x #x0000000000000002)",
+            "(bvshl x #x0000000000000001)",
+        );
+    std.panic.assert(smt.contains("(set-logic QF_BV)"));
+
+    -- ProofCert Lisp S-expr 输出平衡验证
+    var cert_s = String<>.new();
+    let disp = ProofCertDisplay { cert: cert.ref, strings: strings.ref }
+    std.fmt.format_into(cert_s.ref, "{}", disp);
+    check_balanced_lisp(cert_s.as_str());
+
+    -- RulePool 三层安全门禁测试
+    var pool_avx2 =
+        RulePool<>.new(avx2_features(), .tier2_authorized = false, .require_constant_time = true);
+
+    -- 1. 无 ProofCert 规则必拒
+    let uncertified = DeclarativeRule {
+        rule_name: rname,
+        match_op: .int_mul,
+        replace_op: .bit_shl,
+        imm_mask: 2u64,
+        cost_delta: -2i16,
+        cert: null,
+    }
+    std.panic.assert(pool_avx2.admit_rule(uncertified).contains_err(RulePkgErr.MissingProofCert));
+
+    -- 2. 已认证 AVX2 + constant-time 规则准入成功
+    let ok_rule = DeclarativeRule {
+        rule_name: rname,
+        match_op: .int_mul,
+        replace_op: .bit_shl,
+        imm_mask: 2u64,
+        cost_delta: -2i16,
+        cert: cert,
+    }
+    pool_avx2.admit_rule(ok_rule).unwrap();
+
+    -- 3. 未授权 Tier-2 包必拒
+    let t2_desc = RulePackageDescriptor {
+        pkg_id: RulePkgId.new(1u32).unwrap(),
+        pkg_name: rname,
+        pkg_digest: Digest256.ZERO,
+        tier: PluginTrustTier.tier2_trusted_host,
+        limits: SandboxLimits.standard(),
+        target_features: avx2_features(),
+        rule_count: 1u32,
+        all_rules_certified: true,
+    }
+    std.panic.assert(pool_avx2.load_package(t2_desc, null).contains_err(RulePkgErr.Tier2Unauthorized));
+
+    -- 4. Tier-1 WASM 沙箱超燃料必拒
+    let t1_desc = RulePackageDescriptor {
+        pkg_id: RulePkgId.new(2u32).unwrap(),
+        pkg_name: rname,
+        pkg_digest: Digest256.ZERO,
+        tier: PluginTrustTier.tier1_wasm_sandbox,
+        limits: SandboxLimits {
+            fuel_budget: 1000u64,
+            max_linear_mem_bytes: 65536u32,
+            wall_timeout_ms: 500u32,
+        },
+        target_features: avx2_features(),
+        rule_count: 1u32,
+        all_rules_certified: true,
+    }
+    let over_fuel = SandboxRunTelemetry {
+        fuel_used: 2000u64,
+        peak_linear_mem_bytes: 1024u32,
+        elapsed_ms: 10u32,
+    }
+    std
+        .panic
+        .assert(pool_avx2.load_package(t1_desc, over_fuel).contains_err(RulePkgErr.SandboxFuelExceeded));
+}
+
+test custom_arena_allocator_path {
+    var pool = SemanticPool<>.new();
+    let i32_ty = ty_i32(pool.ref);
+    var arena = ArenaAllocator<>.with_chunk_size(65_536usize);
+    var eg = SlottedEGraph<.A = ArenaAllocator<>, .allocator = arena.ref>.new();
+    let c10 = ok_eg(eg.try_add_const(i32_ty, 10u64));
+    let c20 = ok_eg(eg.try_add_const(i32_ty, 20u64));
+    let sum =
+        ok_eg(
+            eg
+                .try_add_node(
+                    .int_binary,
+                    .int_add,
+                    i32_ty,
+                    c10,
+                    c20,
+                    null,
+                    0u64,
+                    0u32,
+                    .p5,
+                    false,
+                    false,
+                    Digest128.ZERO,
+                ),
+        );
+    var db = EgglogRelDb<.A = ArenaAllocator<>, .allocator = arena.ref>.new();
+    let _rep = ok_eg(try_run_bounded_saturation(eg.ref, db.ref, SaturationBudget.DEFAULT));
+    let plan = ok_eg(try_extract_statewalk_dp(eg.ref, sum.class_id, StatewalkExtractorConfig.DEFAULT));
+    let chosen = plan.chosen_nodes.get(eg.find(sum.class_id).index()).unwrap().unwrap();
+    std.panic.assert_eq(eg.node_row(chosen).unwrap().imm, 30u64);
+}

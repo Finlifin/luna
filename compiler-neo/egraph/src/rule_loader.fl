@@ -1,0 +1,202 @@
+{-
+    `luna_egraph.rule_loader` — Proposal 0001 / 0002 / 0007 / 0008 Tier 0 / 1 / 2 规则包加载器。
+
+    三层执行信任模型与硬安全门禁（对齐 Design Spec 02 §7.3）：
+    - **Tier 0 (`tier0_declarative`)**：纯声明式 `comptime` 规则 + 必过 `ProofCert.verify_integrity()`；
+    - **Tier 1 (`tier1_wasm_sandbox`)**：经 `target_wasm` 编译的 WASM 沙箱插件，强制核验
+      `SandboxLimits.{fuel_budget, max_linear_mem_bytes}` 与候选 `ProofCert`；
+    - **Tier 2 (`tier2_trusted_host`)**：仅当工程显式白名单授权（`tier2_authorized == true`）才允许加载；
+    - 所有规则强制满足目标特性子集检查（DR-0017：`rule.target_features ⊆ active_features`）。
+-}
+use aegraph.AeSubOp;
+use builtin.math.bit_and;
+use errors.RulePkgErr;
+use luna_base.{Digest128, Digest256, SymId, deliver_domain_alloc}
+use luna_pipeline.{IsaFeatureMask, PluginTrustTier, RulePkgId, SandboxLimits}
+use proof_cert.ProofCert;
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator}
+use std.prelude.*;
+use std.sync.{Send, Sync}
+
+pub struct RulePackageDescriptor {
+    pub pkg_id: RulePkgId,
+    pub pkg_name: SymId,
+    pub pkg_digest: Digest256,
+    pub tier: PluginTrustTier,
+    pub limits: SandboxLimits,
+    pub target_features: IsaFeatureMask,
+    pub rule_count: u32,
+    pub all_rules_certified: bool,
+}
+
+derive Clone, Copy, Eq, Debug for RulePackageDescriptor;
+
+unsafe impl Send for RulePackageDescriptor {}
+
+unsafe impl Sync for RulePackageDescriptor {}
+
+pub struct DeclarativeRule {
+    pub rule_name: SymId,
+    pub match_op: AeSubOp,
+    pub replace_op: AeSubOp,
+    pub imm_mask: u64,
+    pub cost_delta: i16,
+    pub cert: ?ProofCert,
+}
+
+derive Clone, Copy, Eq, Debug for DeclarativeRule;
+
+unsafe impl Send for DeclarativeRule {}
+
+unsafe impl Sync for DeclarativeRule {}
+
+pub struct SandboxRunTelemetry {
+    pub fuel_used: u64,
+    pub peak_linear_mem_bytes: u32,
+    pub elapsed_ms: u32,
+}
+
+derive Clone, Copy, Eq, Debug for SandboxRunTelemetry;
+
+pub pure fn features_supported(required: IsaFeatureMask, active: IsaFeatureMask) -> bool {
+    let req = required'bitvec.as(u64);
+    let act = active'bitvec.as(u64);
+    bit_and(req, act) == req
+}
+
+pub pure fn verify_sandbox_telemetry(
+    limits: SandboxLimits,
+    telemetry: SandboxRunTelemetry,
+) -> !RulePkgErr void {
+    return error RulePkgErr.SandboxFuelExceeded while telemetry.fuel_used > limits.fuel_budget;
+    return error RulePkgErr.SandboxMemoryExceeded while telemetry.peak_linear_mem_bytes
+        > limits.max_linear_mem_bytes;
+    return error RulePkgErr.SolverTimeout while telemetry.elapsed_ms > limits.wall_timeout_ms;
+}
+
+pub struct RulePool
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    pub active_features: IsaFeatureMask,
+    pub tier2_authorized: bool,
+    pub require_constant_time: bool,
+    packages: Vec<RulePackageDescriptor, .A = A, .allocator = allocator>,
+    rules: Vec<DeclarativeRule, .A = A, .allocator = allocator>,
+}
+
+impl RulePool<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub spec fn packages_view(*self) -> MemoryView = self.packages.buffer();
+
+    pub spec fn rules_view(*self) -> MemoryView = self.rules.buffer();
+
+    pub fn new(
+        active_features: IsaFeatureMask,
+        .tier2_authorized: bool = false,
+        .require_constant_time: bool = false,
+    ) -> Self {
+        Self {
+            active_features: active_features,
+            tier2_authorized: tier2_authorized,
+            require_constant_time: require_constant_time,
+            packages: Vec<RulePackageDescriptor, .A = A, .allocator = alloc>.new(),
+            rules: Vec<DeclarativeRule, .A = A, .allocator = alloc>.new(),
+        }
+    }
+
+    pub fn package_count(*self) -> usize = self.packages.len();
+
+    pub fn rule_count(*self) -> usize = self.rules.len();
+
+    -- 校验并准入规则包描述符（含 Tier-2 白名单、DR-0017 特性超集与 Tier-1 沙箱遥测门禁）
+    pub fn try_load_package(
+        *self,
+        desc: RulePackageDescriptor,
+        sandbox_telemetry: ?SandboxRunTelemetry,
+    ) -> ![AllocErr, RulePkgErr] void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.packages_view(), .heap)
+                and system(),
+    {
+        if desc.tier matches .tier2_trusted_host {
+            return error RulePkgErr.Tier2Unauthorized while not self.tier2_authorized.*;
+        }
+        return error RulePkgErr.TargetFeatureUnsupported while not features_supported(
+            desc.target_features,
+            self.active_features.*,
+        );
+        return error RulePkgErr.MissingProofCert while not desc.all_rules_certified;
+
+        if desc.tier matches .tier1_wasm_sandbox {
+            if sandbox_telemetry is tele? do {
+                verify_sandbox_telemetry(desc.limits, tele)!;
+            }
+        }
+        self.packages.try_push(desc)!;
+    }
+
+    pub fn load_package(
+        *self,
+        desc: RulePackageDescriptor,
+        sandbox_telemetry: ?SandboxRunTelemetry,
+    ) -> !DecideAllocErr(alloc) !RulePkgErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.packages_view(), .heap)
+                and system(),
+    {
+        deliver_domain_alloc<alloc>(RulePkgErr, self.try_load_package(desc, sandbox_telemetry))
+    }
+
+    -- 逐条校验并准入规则（拒绝无证规则、篡改证书、特性不匹配、破坏 constant-time 与重复名）
+    pub fn try_admit_rule(*self, rule: DeclarativeRule) -> ![AllocErr, RulePkgErr] void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.rules_view(), .heap)
+                and system(),
+    {
+        let cert? = rule.cert else { return error RulePkgErr.MissingProofCert; }
+        cert.verify_integrity()!;
+        return error RulePkgErr.TargetFeatureUnsupported while not features_supported(
+            cert.target_features,
+            self.active_features.*,
+        );
+        return error RulePkgErr.InvalidProofCert while self.require_constant_time.*
+            and not cert.preserves_constant_time;
+        for i in 0usize..self.rules.len() {
+            let existing = self.rules[i].*;
+            return error RulePkgErr.DuplicateRule while existing.rule_name.raw_u32()
+                == rule.rule_name.raw_u32();
+        }
+        self.rules.try_push(rule)!;
+    }
+
+    pub fn admit_rule(*self, rule: DeclarativeRule) -> !DecideAllocErr(alloc) !RulePkgErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.rules_view(), .heap)
+                and system(),
+    {
+        deliver_domain_alloc<alloc>(RulePkgErr, self.try_admit_rule(rule))
+    }
+}

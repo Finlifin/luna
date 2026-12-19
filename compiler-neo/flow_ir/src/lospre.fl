@@ -1,0 +1,636 @@
+{-
+    `luna_flow_ir.lospre` — Krause (`arXiv:2011.10789`) + SPL-PCSP (`arXiv:2507.16660`, `|D| = 2`)
+    寄存器压力感知的生命周期最优推测部分冗余消除（LOSPRE）。
+
+    核心算法与工程不变量（对齐 `midend-spl-pcsp-lospre.md` §3 & §5.2）：
+    - 二值域 `D = {0, 1}`（0 = 不保活，1 = 保活）：
+      * 每节点 DP 表固定 `Array<u64, 16usize>`（128B = 2 条缓存行），`LOSPRE_INF = 2^56 - 1` 保证
+        Loop 步最多 9 项求和绝不溢出 `u64`；
+      * 回溯表 `LospreTraceRow` 仅 2 字节（`u16`）：Series 16×1b、Loop 4×4b；
+      * 复杂度严格 `O(64 · |G|)` 线性时间（Loop 两步因式分解：`2^2 × 2^4 = 64` 次操作！）；
+    - Q24.8 全整数定点寄存器压力代价曲线 `l(v)` 根治盲目 LICM 撑爆寄存器导致的 spill 风暴；
+    - 严格区分 P0 纯可推测表达式与 P1+ 可能 trap 表达式（非可推测边强制 `+∞` 安全门禁）。
+-}
+use builtin.math.{bit_and, bit_or}
+use errors.SplErr;
+use ids.SplNodeId;
+use luna_base.deliver_domain_alloc;
+use spl_liveness.{PressurePoint, RegClass, SplNodeKind, SplSkeleton}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator}
+use std.prelude.*;
+use std.sync.{Send, Sync}
+
+-- 2^56 - 1：确保 Loop 步 9 项之和 < 2^60，全程零 u64 溢出、零饱和分支
+pub const LOSPRE_INF: u64 = 0x00FF_FFFF_FFFF_FFFFu64;
+
+-- Q24.8 确定性定点权重（避免浮点跨平台舍入漂移）
+pub const Q8_EPS_BASE: u64 = 13u64; -- ~0.05 * 256（低压区鼓励外提与 PRE）
+
+pub const Q8_WARN_COEFF: u64 = 384u64; -- 1.50 * 256（临界警戒区线性爬坡）
+
+pub const Q8_SPILL_COST: u64 = 2048u64; -- 8.00 * 256（高压/必溢区拒绝盲目 LICM）
+
+pub const MAX_LOSPRE_CANDIDATES: usize = 128usize;
+
+pub struct LospreConfig {
+    pub gpr_budget: u16,
+    pub vec_budget: u16,
+    pub pressure_margin: u16,
+}
+
+derive Clone, Copy, Eq, Debug for LospreConfig;
+
+unsafe impl Send for LospreConfig {}
+
+unsafe impl Sync for LospreConfig {}
+
+impl LospreConfig {
+    pub const X86_64_DEFAULT: Self = Self { gpr_budget: 13u16, vec_budget: 14u16, pressure_margin: 2u16 }
+}
+
+-- 单候选表达式每个顶点的 4-bit 特征标志
+^attrs.packed.bit
+pub struct VertexCandFlags {
+    pub used: bool,          -- v ∈ U
+    pub invalidated: bool,   -- v ∈ I
+    pub allowed_live: bool,  -- 操作数已支配且非早退出口
+    pub anticipable: bool,   -- 向下必用（P1+ 非可推测表达式安全门禁）
+    pub _pad: u4,
+}
+
+impl Clone for VertexCandFlags {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for VertexCandFlags {}
+
+impl Eq for VertexCandFlags {
+    fn eq(*self, other: *Self) -> bool = self.*'bitvec.as(u8) == other.*'bitvec.as(u8);
+}
+
+impl VertexCandFlags {
+    pub const NONE: Self = Self {
+        used: false,
+        invalidated: false,
+        allowed_live: true,
+        anticipable: false,
+        _pad: 0u4,
+    }
+}
+
+pub struct LospreCandidate {
+    pub expr_id: u32,
+    pub reg_class: RegClass,
+    pub eval_cost_q8: u64,
+    pub is_speculatable: bool,
+}
+
+derive Clone, Copy, Eq, Debug for LospreCandidate;
+
+pub struct LospreDpTable {
+    pub costs: Array<u64, 16usize>,
+}
+
+derive Clone, Copy, Eq, Debug for LospreDpTable;
+
+impl LospreDpTable {
+    pub fn filled(val: u64) -> Self {
+        Self { costs: Array<u64, 16usize>.from_repeat(val) }
+    }
+}
+
+pub struct LospreTraceRow {
+    pub choice_bits: u16,
+}
+
+derive Clone, Copy, Eq, Debug for LospreTraceRow;
+
+-- 零遍历可重置 DP 暂存竞技场（候选间 O(1) 复用容量）
+pub struct LospreDpScratch
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    tables: Vec<LospreDpTable, .A = A, .allocator = allocator>,
+    traces: Vec<LospreTraceRow, .A = A, .allocator = allocator>,
+}
+
+impl LospreDpScratch<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub spec fn tables_view(*self) -> MemoryView = self.tables.buffer();
+
+    pub spec fn traces_view(*self) -> MemoryView = self.traces.buffer();
+
+    pub fn new() -> Self {
+        Self {
+            tables: Vec<LospreDpTable, .A = A, .allocator = alloc>.new(),
+            traces: Vec<LospreTraceRow, .A = A, .allocator = alloc>.new(),
+        }
+    }
+
+    pub fn reset(*self)
+    where
+        outcomes
+            modify(self)
+                and read(.heap)
+                and write(.heap)
+                and kill(self.tables_view(), self.traces_view(), .heap)
+                and system(),
+    {
+        self.tables.truncate(0usize);
+        self.traces.truncate(0usize);
+    }
+}
+
+pub struct LospreSolution
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    pub optimal_cost: u64,
+    pub vertex_live: Vec<bool, .A = A, .allocator = allocator>,
+    pub compute_edges: Vec<Tuple<u32, u32>, .A = A, .allocator = allocator>,
+}
+
+pure fn idx4(ds: usize, dt: usize, db: usize, dc: usize) -> usize {
+    bit_or(bit_or(ds.wrapping_shl(3u32), dt.wrapping_shl(2u32)), bit_or(db.wrapping_shl(1u32), dc))
+}
+
+fn maybe_push_compute_edge(
+    edges: *Vec<Tuple<u32, u32>, .A = A, .allocator = alloc>,
+    vx: u32,
+    vy: u32,
+    dx: usize,
+    dy: usize,
+    v_flags: Slice<VertexCandFlags>,
+) -> !AllocErr void
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let fx = v_flags.get(vx.as(usize)).unwrap_or(VertexCandFlags.NONE);
+    let fy = v_flags.get(vy.as(usize)).unwrap_or(VertexCandFlags.NONE);
+    if (dx == 0usize or fx.invalidated) and (dy == 1usize or fy.used) {
+        edges.try_push((vx, vy))!;
+    }
+}
+
+-- Q24.8 分段非线性寄存器压力生命期代价 l(v)
+pub pure fn lifetime_cost_q8(
+    freq_q8: u32,
+    pressure: PressurePoint,
+    reg_class: RegClass,
+    cfg: LospreConfig,
+) -> u64 {
+    let (cur_p, budget) = reg_class match {
+        .gpr => (pressure.gpr_live, cfg.gpr_budget),
+        .vec => (pressure.vec_live, cfg.vec_budget),
+        .ignored_zst_or_state => return 0u64,
+    }
+    let freq = freq_q8.as(u64);
+    let warn_start = if budget > cfg.pressure_margin { budget - cfg.pressure_margin } else { 0u16 }
+    if cur_p < warn_start {
+        freq * Q8_EPS_BASE / 256u64
+    } else if cur_p < budget {
+        let step = (cur_p - warn_start + 1u16).as(u64);
+        freq * Q8_WARN_COEFF * step / 256u64
+    } else {
+        freq * Q8_SPILL_COST / 256u64
+    }
+}
+
+-- 顶点一元代价 w_V(v, d)
+fn vertex_unary_cost(
+    v: u32,
+    d: usize,
+    v_flags: Slice<VertexCandFlags>,
+    v_freq: Slice<u32>,
+    pressure: Slice<PressurePoint>,
+    cand: LospreCandidate,
+    cfg: LospreConfig,
+) -> u64 {
+    return 0u64 while d == 0usize;
+    let idx = v.as(usize);
+    let vf = v_flags.get(idx).unwrap_or(VertexCandFlags.NONE);
+    return LOSPRE_INF while not vf.allowed_live;
+    let fq = v_freq.get(idx).unwrap_or(256u32);
+    let pr = pressure.get(idx).unwrap_or(PressurePoint { gpr_live: 0u16, vec_live: 0u16 });
+    lifetime_cost_q8(fq, pr, cand.reg_class, cfg)
+}
+
+-- Krause LOSPRE 边二元代价 w_E((x, y), dx, dy)：
+--   C(U, L, I) = { (x, y) ∈ E | (dx == 0 or x ∈ I) and (dy == 1 or y ∈ U) }
+fn edge_binary_cost(
+    vx: u32,
+    vy: u32,
+    dx: usize,
+    dy: usize,
+    edge_freq_q8: u32,
+    v_flags: Slice<VertexCandFlags>,
+    cand: LospreCandidate,
+) -> u64 {
+    let fx = v_flags.get(vx.as(usize)).unwrap_or(VertexCandFlags.NONE);
+    let fy = v_flags.get(vy.as(usize)).unwrap_or(VertexCandFlags.NONE);
+    let need_compute = (dx == 0usize or fx.invalidated) and (dy == 1usize or fy.used);
+    return 0u64 while not need_compute;
+
+    -- P1+ 不可推测表达式：仅当目标点向下必用（anticipable）或原处本就使用时才允许放置！
+    if not cand.is_speculatable and not fy.used and not fy.anticipable {
+        return LOSPRE_INF;
+    }
+    edge_freq_q8.as(u64) * cand.eval_cost_q8 / 256u64
+}
+
+pub fn try_solve_lospre_candidate(
+    skel: *SplSkeleton<.A = A, .allocator = alloc>,
+    v_flags: Slice<VertexCandFlags>,
+    v_freq: Slice<u32>,
+    pressure: Slice<PressurePoint>,
+    cand: LospreCandidate,
+    cfg: LospreConfig,
+    scratch: *LospreDpScratch<.A = A, .allocator = alloc>,
+) -> ![AllocErr, SplErr] LospreSolution<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    outcomes
+        modify(scratch, skel, A.as(Allocator).alloc_state_view(alloc))
+            and read(v_flags, v_freq, pressure, .heap)
+            and write(.heap)
+            and kill(scratch.tables_view(), scratch.traces_view(), .heap)
+            and system(),
+{
+    let n = skel.node_count();
+    let vcount = skel.vertex_count.*.as(usize);
+    scratch.reset();
+    scratch.tables.try_reserve(n)!;
+    scratch.traces.try_reserve(n)!;
+
+    -- 1. 后序自底向上 SPL-PCSP (|D| = 2) 动态规划：每节点 O(16..64) 常数时间
+    for i in 0usize..n {
+        let id = SplNodeId.from_index(i).unwrap();
+        let hot = skel.hot_row(id).unwrap();
+        let bnd = skel.bounds_row(id).unwrap();
+        var tbl = LospreDpTable.filled(LOSPRE_INF);
+        var trace_bits: u16 = 0u16;
+
+        hot.kind match {
+            .atom_eps or .atom_break or .atom_continue or .atom_return => {
+                let dst = hot.kind match {
+                    .atom_eps => bnd.v_t,
+                    .atom_break => bnd.v_b,
+                    .atom_continue => bnd.v_c,
+                    _ => bnd.v_t,
+                }
+                for ds in 0usize..2usize {
+                    for dt in 0usize..2usize {
+                        for db in 0usize..2usize {
+                            for dc in 0usize..2usize {
+                                let d_dst = hot.kind match {
+                                    .atom_eps => dt,
+                                    .atom_break => db,
+                                    .atom_continue => dc,
+                                    _ => 0usize,
+                                }
+                                let cost =
+                                    edge_binary_cost(bnd.v_s, dst, ds, d_dst, hot.freq_q8, v_flags, cand);
+                                tbl.costs[idx4(ds, dt, db, dc)].* = cost;
+                            }
+                        }
+                    }
+                }
+            },
+            .series => {
+                -- Series: 16 个边界组合 × 2 个 d_M = 32 次操作；恰结算一次 w_V(v_mid, d_M)
+                let l_tbl = scratch.tables[hot.lhs.unwrap().index()].*;
+                let r_tbl = scratch.tables[hot.rhs.unwrap().index()].*;
+                let w_m0 = vertex_unary_cost(bnd.v_mid, 0usize, v_flags, v_freq, pressure, cand, cfg);
+                let w_m1 = vertex_unary_cost(bnd.v_mid, 1usize, v_flags, v_freq, pressure, cand, cfg);
+                for ds in 0usize..2usize {
+                    for dt in 0usize..2usize {
+                        for db in 0usize..2usize {
+                            for dc in 0usize..2usize {
+                                let c0 =
+                                    l_tbl.costs[idx4(ds, 0usize, db, dc)].*
+                                        + r_tbl.costs[idx4(0usize, dt, db, dc)].*
+                                        + w_m0;
+                                let c1 =
+                                    l_tbl.costs[idx4(ds, 1usize, db, dc)].*
+                                        + r_tbl.costs[idx4(1usize, dt, db, dc)].*
+                                        + w_m1;
+                                let slot = idx4(ds, dt, db, dc);
+                                if c1 < c0 {
+                                    tbl.costs[slot].* = if c1 > LOSPRE_INF { LOSPRE_INF } else { c1 }
+                                    trace_bits = bit_or(trace_bits, 1u16.wrapping_shl(slot.as(u32)));
+                                } else {
+                                    tbl.costs[slot].* = if c0 > LOSPRE_INF { LOSPRE_INF } else { c0 }
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            .parallel => {
+                -- Parallel: 16 次饱和相加
+                let l_tbl = scratch.tables[hot.lhs.unwrap().index()].*;
+                let r_tbl = scratch.tables[hot.rhs.unwrap().index()].*;
+                for slot in 0usize..16usize {
+                    let sum = l_tbl.costs[slot].* + r_tbl.costs[slot].*;
+                    tbl.costs[slot].* = if sum > LOSPRE_INF { LOSPRE_INF } else { sum }
+                }
+            },
+            .loop_while or .loop_theta => {
+                -- Loop 两步因式分解：Step 4a 严格 4 × 16 = 64 次操作，Step 4b 16 次广播！
+                let body_id = hot.lhs.unwrap();
+                let b_hot = skel.hot_row(body_id).unwrap();
+                let b_bnd = skel.bounds_row(body_id).unwrap();
+                let b_tbl = scratch.tables[body_id.index()].*;
+                let is_while = hot.kind.code() == SplNodeKind.loop_while.code();
+
+                var inner_best = Array<u64, 4usize>.from_repeat(LOSPRE_INF);
+                for ds in 0usize..2usize {
+                    for dt in 0usize..2usize {
+                        let pair_idx = bit_or(ds.wrapping_shl(1u32), dt);
+                        var best_cost = LOSPRE_INF;
+                        var best_inner: usize = 0usize;
+                        for inner in 0usize..16usize {
+                            let ds1 = bit_and(inner.wrapping_shr(3u32), 1usize);
+                            let dt1 = bit_and(inner.wrapping_shr(2u32), 1usize);
+                            let db1 = bit_and(inner.wrapping_shr(1u32), 1usize);
+                            let dc1 = bit_and(inner, 1usize);
+
+                            let base = b_tbl.costs[inner].*;
+                            continue while base >= LOSPRE_INF;
+
+                            let w_v =
+                                vertex_unary_cost(b_bnd.v_s, ds1, v_flags, v_freq, pressure, cand, cfg)
+                                    + vertex_unary_cost(
+                                        b_bnd.v_t,
+                                        dt1,
+                                        v_flags,
+                                        v_freq,
+                                        pressure,
+                                        cand,
+                                        cfg,
+                                    )
+                                    + vertex_unary_cost(
+                                        b_bnd.v_b,
+                                        db1,
+                                        v_flags,
+                                        v_freq,
+                                        pressure,
+                                        cand,
+                                        cfg,
+                                    )
+                                    + vertex_unary_cost(
+                                        b_bnd.v_c,
+                                        dc1,
+                                        v_flags,
+                                        v_freq,
+                                        pressure,
+                                        cand,
+                                        cfg,
+                                    );
+
+                            -- e1=(S,S1), e3=(T1,S), e4=(C1,S), e5=(B1,T); theta 尾控另含退出边 (T1,T)
+                            let e_enter =
+                                edge_binary_cost(bnd.v_s, b_bnd.v_s, ds, ds1, b_hot.freq_q8, v_flags, cand);
+                            let e_back =
+                                edge_binary_cost(b_bnd.v_t, bnd.v_s, dt1, ds, b_hot.freq_q8, v_flags, cand);
+                            let e_cont = if b_hot.flags.reach_c {
+                                edge_binary_cost(b_bnd.v_c, bnd.v_s, dc1, ds, b_hot.freq_q8, v_flags, cand)
+                            } else {
+                                0u64
+                            }
+                            let e_brk = if b_hot.flags.reach_b {
+                                edge_binary_cost(b_bnd.v_b, bnd.v_t, db1, dt, hot.freq_q8, v_flags, cand)
+                            } else {
+                                0u64
+                            }
+                            let e_tail_exit = if not is_while {
+                                edge_binary_cost(b_bnd.v_t, bnd.v_t, dt1, dt, hot.freq_q8, v_flags, cand)
+                            } else {
+                                0u64
+                            }
+                            let total = base + w_v + e_enter + e_back + e_cont + e_brk + e_tail_exit;
+                            if total < best_cost {
+                                best_cost = total;
+                                best_inner = inner;
+                            }
+                        }
+                        inner_best[pair_idx].* = if best_cost > LOSPRE_INF { LOSPRE_INF } else { best_cost }
+                        trace_bits =
+                            bit_or(
+                                trace_bits,
+                                best_inner.as(u16).wrapping_shl((pair_idx * 4usize).as(u32)),
+                            );
+                    }
+                }
+
+                -- Step 4b: 广播至外层 16 个 (d_S, d_T, d_B, d_C)，while 加上跳过边 e2=(S, T)
+                for ds in 0usize..2usize {
+                    for dt in 0usize..2usize {
+                        let e_skip = if is_while {
+                            edge_binary_cost(bnd.v_s, bnd.v_t, ds, dt, hot.freq_q8, v_flags, cand)
+                        } else {
+                            0u64
+                        }
+                        let sum = inner_best[bit_or(ds.wrapping_shl(1u32), dt)].* + e_skip;
+                        let clamped = if sum > LOSPRE_INF { LOSPRE_INF } else { sum }
+                        for db in 0usize..2usize {
+                            for dc in 0usize..2usize {
+                                tbl.costs[idx4(ds, dt, db, dc)].* = clamped;
+                            }
+                        }
+                    }
+                }
+            },
+        }
+
+        scratch.tables.try_push(tbl)!;
+        scratch.traces.try_push(LospreTraceRow { choice_bits: trace_bits })!;
+    }
+
+    -- 2. 根节点结算最后 4 个根区分顶点并自顶向下 O(|G|) 回溯还原最优生命集 L*
+    var vertex_live = Vec<bool, .A = A, .allocator = alloc>.try_with_capacity(vcount)!;
+    for _ in 0usize..vcount {
+        vertex_live.try_push(false)!;
+    }
+    var compute_edges = Vec<Tuple<u32, u32>, .A = A, .allocator = alloc>.new();
+
+    let root_id? = skel.root.* else {
+        return LospreSolution<
+            .A = A,
+            .allocator = alloc> {
+            optimal_cost: 0u64,
+            vertex_live: vertex_live,
+            compute_edges: compute_edges,
+        }
+    }
+
+    let root_bnd = skel.bounds_row(root_id).unwrap();
+    let root_tbl = scratch.tables[root_id.index()].*;
+    var opt_cost = LOSPRE_INF;
+    var best_root_slot: usize = 0usize;
+    for slot in 0usize..16usize {
+        let ds = bit_and(slot.wrapping_shr(3u32), 1usize);
+        let dt = bit_and(slot.wrapping_shr(2u32), 1usize);
+        let db = bit_and(slot.wrapping_shr(1u32), 1usize);
+        let dc = bit_and(slot, 1usize);
+        let c =
+            root_tbl.costs[slot].*
+                + vertex_unary_cost(root_bnd.v_s, ds, v_flags, v_freq, pressure, cand, cfg)
+                + vertex_unary_cost(root_bnd.v_t, dt, v_flags, v_freq, pressure, cand, cfg)
+                + vertex_unary_cost(root_bnd.v_b, db, v_flags, v_freq, pressure, cand, cfg)
+                + vertex_unary_cost(root_bnd.v_c, dc, v_flags, v_freq, pressure, cand, cfg);
+        if c < opt_cost {
+            opt_cost = c;
+            best_root_slot = slot;
+        }
+    }
+
+    -- 自顶向下迭代显式栈回溯（零递归风险）
+    var stack = Vec<Tuple<SplNodeId, usize>, .A = A, .allocator = alloc>.new();
+    stack.try_push((root_id, best_root_slot))!;
+    while not stack.is_empty() {
+        let (cur_id, slot) = stack.pop().unwrap();
+        let ds = bit_and(slot.wrapping_shr(3u32), 1usize);
+        let dt = bit_and(slot.wrapping_shr(2u32), 1usize);
+        let db = bit_and(slot.wrapping_shr(1u32), 1usize);
+        let dc = bit_and(slot, 1usize);
+        let hot = skel.hot_row(cur_id).unwrap();
+        let bnd = skel.bounds_row(cur_id).unwrap();
+        vertex_live.set(bnd.v_s.as(usize), ds == 1usize);
+        vertex_live.set(bnd.v_t.as(usize), dt == 1usize);
+        vertex_live.set(bnd.v_b.as(usize), db == 1usize);
+        vertex_live.set(bnd.v_c.as(usize), dc == 1usize);
+
+        let tbits = scratch.traces[cur_id.index()].choice_bits.*;
+        hot.kind match {
+            .atom_eps => {
+                maybe_push_compute_edge(compute_edges.ref, bnd.v_s, bnd.v_t, ds, dt, v_flags)!;
+            },
+            .atom_break => {
+                maybe_push_compute_edge(compute_edges.ref, bnd.v_s, bnd.v_b, ds, db, v_flags)!;
+            },
+            .atom_continue => {
+                maybe_push_compute_edge(compute_edges.ref, bnd.v_s, bnd.v_c, ds, dc, v_flags)!;
+            },
+            .atom_return => {
+                maybe_push_compute_edge(compute_edges.ref, bnd.v_s, bnd.v_t, ds, 0usize, v_flags)!;
+            },
+            .series => {
+                let dm = bit_and(tbits.wrapping_shr(slot.as(u32)), 1u16).as(usize);
+                vertex_live.set(bnd.v_mid.as(usize), dm == 1usize);
+                stack.try_push((hot.rhs.unwrap(), idx4(dm, dt, db, dc)))!;
+                stack.try_push((hot.lhs.unwrap(), idx4(ds, dm, db, dc)))!;
+            },
+            .parallel => {
+                stack.try_push((hot.rhs.unwrap(), slot))!;
+                stack.try_push((hot.lhs.unwrap(), slot))!;
+            },
+            .loop_while or .loop_theta => {
+                let pair_idx = bit_or(ds.wrapping_shl(1u32), dt);
+                let inner_slot = bit_and(tbits.wrapping_shr((pair_idx * 4usize).as(u32)), 0xFu16).as(usize);
+                let body_id = hot.lhs.unwrap();
+                let b_hot = skel.hot_row(body_id).unwrap();
+                let b_bnd = skel.bounds_row(body_id).unwrap();
+                let is_while = hot.kind.code() == SplNodeKind.loop_while.code();
+                let ds1 = bit_and(inner_slot.wrapping_shr(3u32), 1usize);
+                let dt1 = bit_and(inner_slot.wrapping_shr(2u32), 1usize);
+                let db1 = bit_and(inner_slot.wrapping_shr(1u32), 1usize);
+                let dc1 = bit_and(inner_slot, 1usize);
+
+                -- 完整回溯 C(U, L, I)：e_enter, e_back, e_cont, e_brk, e_tail_exit / e_skip
+                maybe_push_compute_edge(compute_edges.ref, bnd.v_s, b_bnd.v_s, ds, ds1, v_flags)!;
+                maybe_push_compute_edge(compute_edges.ref, b_bnd.v_t, bnd.v_s, dt1, ds, v_flags)!;
+                if b_hot.flags.reach_c {
+                    maybe_push_compute_edge(compute_edges.ref, b_bnd.v_c, bnd.v_s, dc1, ds, v_flags)!;
+                }
+                if b_hot.flags.reach_b {
+                    maybe_push_compute_edge(compute_edges.ref, b_bnd.v_b, bnd.v_t, db1, dt, v_flags)!;
+                }
+                if not is_while {
+                    maybe_push_compute_edge(compute_edges.ref, b_bnd.v_t, bnd.v_t, dt1, dt, v_flags)!;
+                } else {
+                    maybe_push_compute_edge(compute_edges.ref, bnd.v_s, bnd.v_t, ds, dt, v_flags)!;
+                }
+                stack.try_push((body_id, inner_slot))!;
+            },
+        }
+    }
+
+    LospreSolution<
+        .A = A,
+        .allocator = alloc> {
+        optimal_cost: opt_cost,
+        vertex_live: vertex_live,
+        compute_edges: compute_edges,
+    }
+}
+
+pub fn solve_lospre_candidate(
+    skel: *SplSkeleton<.A = A, .allocator = alloc>,
+    v_flags: Slice<VertexCandFlags>,
+    v_freq: Slice<u32>,
+    pressure: Slice<PressurePoint>,
+    cand: LospreCandidate,
+    cfg: LospreConfig,
+    scratch: *LospreDpScratch<.A = A, .allocator = alloc>,
+) -> !DecideAllocErr(alloc) !SplErr LospreSolution<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    outcomes
+        modify(scratch, skel, A.as(Allocator).alloc_state_view(alloc))
+            and read(v_flags, v_freq, pressure, .heap)
+            and write(.heap)
+            and kill(scratch.tables_view(), scratch.traces_view(), .heap)
+            and system(),
+{
+    deliver_domain_alloc<
+        alloc>(SplErr, try_solve_lospre_candidate(skel, v_flags, v_freq, pressure, cand, cfg, scratch))
+}
+
+-- 将已接纳 LOSPRE 解的保活顶点增量反馈进 PressureMap，避免多候选争抢最后空闲寄存器
+pub fn apply_pressure_delta(
+    pressure: *Vec<PressurePoint, .A = A, .allocator = alloc>,
+    sol: *LospreSolution<.A = A, .allocator = alloc>,
+    reg_class: RegClass,
+)
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    outcomes
+        modify(pressure)
+            and read(sol, .heap)
+            and write(.heap)
+            and kill(pressure.buffer(), .heap)
+            and system(),
+{
+    let n = if pressure.len() < sol.vertex_live.len() { pressure.len() } else { sol.vertex_live.len() }
+    for v in 0usize..n {
+        continue while not sol.vertex_live.get(v).unwrap_or(false);
+        var p = pressure.get(v).unwrap();
+        reg_class match {
+            .gpr => {
+                p.gpr_live = p.gpr_live.saturating_add(1u16);
+            },
+            .vec => {
+                p.vec_live = p.vec_live.saturating_add(1u16);
+            },
+            .ignored_zst_or_state => {},
+        }
+        pressure.set(v, p);
+    }
+}

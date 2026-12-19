@@ -1,0 +1,383 @@
+{-
+    `luna_egraph.statewalk_dp` — OOPSLA '26 *Efficient Extraction for Effectful E-Graphs*
+    （`eggcc` / Statewalk DP, Flatt et al., `arXiv:2609.31887`）。
+
+    核心算法与安全门禁（对齐 `midend-rvsdg-egraph-cursor.md` §5.3 与 Design Spec 02 §7.2C）：
+    - 纯子图（`state_footprint == 0`）先用无环最小代价松弛一次求出最优代价；
+    - 有副作用状态链上沿活跃状态前沿（`StatewalkFrontier`）执行免 ILP 动态规划：
+      1. **非法状态交错门禁（Soundness Gate）**：拦截状态-数据依赖环、线性状态令牌分叉克隆、
+         以及跨 `is_barrier`（`volatile_mmio`/`system_io`/`effect_token`/`unwind_drop_state`）重排；
+      2. **`CertifiedBound` 单调上界过滤**：任何导致 `frame_delta_bytes > certified_frame_headroom`
+         的候选节点在 DP 转移时直接置为不可达；
+      3. **宽度与前沿预算熔断**：一旦 `active_width > max_width`（默认 `MAX_STATEWALK_WIDTH = 8`）
+         或展开状态超 `max_frontier_states`，无缝回退至每个类的 `ref_node`（100% 合法基准降码！）。
+-}
+use aegraph.AeSubOp;
+use builtin.math.bit_or;
+use errors.EGraphErr;
+use ids.{EClassId, ENodeId}
+use luna_flow_ir.FlowOpKind;
+use slotted.{ENodeRow, SlottedEGraph}
+use std.mem.{AllocErr, Allocator, DefaultAllocator}
+use std.prelude.*;
+use std.sync.{Send, Sync}
+
+pub const MAX_STATEWALK_WIDTH: usize = 8usize;
+
+pub const EXTRACT_INF: u64 = 0x00FF_FFFF_FFFF_FFFFu64;
+
+pub struct MicroArchCost {
+    pub latency_x10: u32,
+    pub uops_x10: u32,
+    pub reg_pressure_delta: i16,
+    pub code_bytes: u16,
+    pub frame_delta_bytes: u16,
+}
+
+derive Clone, Copy, Eq, Debug for MicroArchCost;
+
+unsafe impl Send for MicroArchCost {}
+
+unsafe impl Sync for MicroArchCost {}
+
+impl MicroArchCost {
+    pub pure fn scalarize(self, prefer_code_size: bool) -> u64 {
+        let press_pen: u64 = if self.reg_pressure_delta > 0i16 {
+            self.reg_pressure_delta.as(u64) * 15u64
+        } else {
+            0u64
+        }
+        if prefer_code_size {
+            self.code_bytes.as(u64) * 16u64 + self.uops_x10.as(u64) + press_pen
+        } else {
+            self.latency_x10.as(u64) * 4u64
+                + self.uops_x10.as(u64) * 2u64
+                + press_pen
+                + self.code_bytes.as(u64)
+        }
+    }
+}
+
+pub struct StatewalkExtractorConfig {
+    pub max_width: usize,
+    pub max_frontier_states: u32,
+    pub certified_frame_headroom: ?u32,
+    pub prefer_code_size: bool,
+}
+
+derive Clone, Copy, Eq, Debug for StatewalkExtractorConfig;
+
+impl StatewalkExtractorConfig {
+    pub const DEFAULT: Self = Self {
+        max_width: MAX_STATEWALK_WIDTH,
+        max_frontier_states: 4096u32,
+        certified_frame_headroom: null,
+        prefer_code_size: false,
+    }
+}
+
+pub struct ExtractionPlan
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    pub chosen_nodes: Vec<?ENodeId, .A = A, .allocator = allocator>,
+    pub total_cost: u64,
+    pub total_frame_bytes: u32,
+    pub max_width_observed: usize,
+    pub explored_states: u32,
+    pub used_reference_fallback: bool,
+}
+
+-- 默认 x86-64 微架构代价模型（区分算术、乘除、移位、SIMD、内存与展开屏障）
+pub pure fn default_microarch_cost(row: ENodeRow) -> MicroArchCost {
+    if row.op.code() == FlowOpKind.const_int.code() {
+        return MicroArchCost {
+            latency_x10: 5u32,
+            uops_x10: 5u32,
+            reg_pressure_delta: 0i16,
+            code_bytes: 5u16,
+            frame_delta_bytes: 0u16,
+        }
+    }
+    if row.op.code() == FlowOpKind.mem_load.code() or row.op.code() == FlowOpKind.mem_store.code() {
+        return MicroArchCost {
+            latency_x10: 40u32,
+            uops_x10: 15u32,
+            reg_pressure_delta: 1i16,
+            code_bytes: 6u16,
+            frame_delta_bytes: 0u16,
+        }
+    }
+    if row.op.code() == FlowOpKind.osdc_drop_node.code() {
+        return MicroArchCost {
+            latency_x10: 20u32,
+            uops_x10: 20u32,
+            reg_pressure_delta: 0i16,
+            code_bytes: 12u16,
+            frame_delta_bytes: 32u16,
+        }
+    }
+    row.sub_op match {
+        .int_mul =>
+            MicroArchCost {
+                latency_x10: 30u32,
+                uops_x10: 10u32,
+                reg_pressure_delta: 1i16,
+                code_bytes: 4u16,
+                frame_delta_bytes: 0u16,
+            },
+        .bit_shl or .bit_shr or .int_add or .int_sub or .bit_and or .bit_or or .bit_xor => {
+            MicroArchCost {
+                latency_x10: 10u32,
+                uops_x10: 10u32,
+                reg_pressure_delta: 0i16,
+                code_bytes: 3u16,
+                frame_delta_bytes: 0u16,
+            }
+        },
+        _ =>
+            MicroArchCost {
+                latency_x10: 15u32,
+                uops_x10: 15u32,
+                reg_pressure_delta: 0i16,
+                code_bytes: 4u16,
+                frame_delta_bytes: 0u16,
+            },
+    }
+}
+
+-- 检测提取集合是否构成状态-数据依赖环或线性状态令牌分叉（Soundness Gate）
+pub fn verify_effectful_extraction(
+    eg: *SlottedEGraph<.A = A, .allocator = alloc>,
+    chosen: Slice<?ENodeId>,
+    root: EClassId,
+) -> ![AllocErr, EGraphErr] void
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let n_cls = eg.class_count();
+
+    -- 1. 深度优先三色环检测（0 = 未访, 1 = 栈上灰, 2 = 完成黑）
+    var color = Vec<u8, .A = A, .allocator = alloc>.try_with_capacity(n_cls)!;
+    var state_consumers = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(n_cls)!;
+    for _ in 0usize..n_cls {
+        color.try_push(0u8)!;
+        state_consumers.try_push(0u32)!;
+    }
+
+    var stack = Vec<Tuple<EClassId, bool>, .A = A, .allocator = alloc>.new();
+    stack.try_push((eg.find(root), false))!;
+
+    while not stack.is_empty() {
+        let (cid, exiting) = stack.pop().unwrap();
+        let rc = eg.find(cid);
+        let idx = rc.index();
+        return error EGraphErr.InvalidClassId while idx >= n_cls;
+
+        if exiting {
+            color.set(idx, 2u8);
+            continue;
+        }
+        let c = color.get(idx).unwrap_or(0u8);
+        return error EGraphErr.CycleDetected while c == 1u8;
+        continue while c == 2u8;
+
+        color.set(idx, 1u8);
+        stack.try_push((rc, true))!;
+
+        let chosen_nid? = chosen.get(idx).unwrap_or(null) else { return error EGraphErr.InvalidNodeId; }
+        let nrow? = eg.node_row(chosen_nid) else { return error EGraphErr.InvalidNodeId; }
+
+        -- 2. 线性状态令牌唯一消费检查：带写副作用/屏障节点绝不允许分叉消费同一前驱状态类！
+        if nrow.lhs_class is lc? do {
+            let l_root = eg.find(lc);
+            let l_row = eg.class_row(l_root).ok_or(EGraphErr.InvalidClassId)!;
+            if nrow.is_effectful and l_row.state_footprint != 0u32 {
+                let prev_uses = state_consumers.get(l_root.index()).unwrap_or(0u32);
+                return error EGraphErr.InvalidStateInterleaving while prev_uses >= 1u32;
+                state_consumers.set(l_root.index(), prev_uses + 1u32);
+            }
+            stack.try_push((l_root, false))!;
+        }
+        if nrow.rhs_class is rchild? do {
+            let r_root = eg.find(rchild);
+            let r_row = eg.class_row(r_root).ok_or(EGraphErr.InvalidClassId)!;
+            if nrow.is_effectful and r_row.state_footprint != 0u32 {
+                let prev_uses = state_consumers.get(r_root.index()).unwrap_or(0u32);
+                return error EGraphErr.InvalidStateInterleaving while prev_uses >= 1u32;
+                state_consumers.set(r_root.index(), prev_uses + 1u32);
+            }
+            stack.try_push((r_root, false))!;
+        }
+    }
+}
+
+-- 基准降码兜底（Reference Lowering）：每个 E-Class 恒取创建时保留的 ref_node，100% 语义等价无环
+-- 同时严格尊重 CertifiedBound 帧上界（绝不绕过 certified_frame_headroom！）
+pub fn try_extract_reference_fallback(
+    eg: *SlottedEGraph<.A = A, .allocator = alloc>,
+    root: EClassId,
+    cfg: StatewalkExtractorConfig,
+) -> ![AllocErr, EGraphErr] ExtractionPlan<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let n = eg.class_count();
+    var chosen = Vec<?ENodeId, .A = A, .allocator = alloc>.try_with_capacity(n)!;
+    var total_cost: u64 = 0u64;
+    var total_frame: u32 = 0u32;
+    for i in 0usize..n {
+        let cid = EClassId.from_index(i).unwrap();
+        let crow = eg.class_row(cid).unwrap();
+        chosen.try_push(crow.ref_node)!;
+        if eg.find(cid).raw_u32() == cid.raw_u32() {
+            let rnode = eg.node_row(crow.ref_node).unwrap();
+            let mc = default_microarch_cost(rnode);
+            total_cost += mc.scalarize(cfg.prefer_code_size);
+            total_frame = total_frame.saturating_add(mc.frame_delta_bytes.as(u32));
+        }
+    }
+    if cfg.certified_frame_headroom is headroom? do {
+        return error EGraphErr.FrameBoundExceeded while total_frame > headroom;
+    }
+    let _ = root;
+    ExtractionPlan<.A = A, .allocator = alloc> {
+        chosen_nodes: chosen,
+        total_cost: total_cost,
+        total_frame_bytes: total_frame,
+        max_width_observed: 0usize,
+        explored_states: 0u32,
+        used_reference_fallback: true,
+    }
+}
+
+-- Statewalk DP 免 ILP 提取主入口
+pub fn try_extract_statewalk_dp(
+    eg: *SlottedEGraph<.A = A, .allocator = alloc>,
+    root: EClassId,
+    cfg: StatewalkExtractorConfig,
+) -> ![AllocErr, EGraphErr] ExtractionPlan<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let n = eg.class_count();
+    let root_c = eg.find(root);
+    return error EGraphErr.InvalidClassId while root_c.index() >= n;
+
+    -- 1. 估算活跃状态链数量与 statewalk width（跨状态边界依赖宽度）；超阈值直接切 Reference Fallback
+    var state_mask_union: u32 = 0u32;
+    var stateful_classes: usize = 0usize;
+    for i in 0usize..n {
+        let cid = EClassId.from_index(i).unwrap();
+        continue while eg.find(cid).raw_u32() != cid.raw_u32();
+        let crow = eg.class_row(cid).unwrap();
+        if crow.state_footprint != 0u32 {
+            state_mask_union = bit_or(state_mask_union, crow.state_footprint);
+            stateful_classes += 1usize;
+        }
+    }
+    let observed_width = state_mask_union.count_ones().as(usize);
+    if observed_width > cfg.max_width {
+        return try_extract_reference_fallback(eg, root_c, cfg)!;
+    }
+
+    -- 2. 自底向上代价松弛（纯子图 + 状态链保序前沿），强制过滤自环与超 CertifiedBound 候选
+    var best_cost = Vec<u64, .A = A, .allocator = alloc>.try_with_capacity(n)!;
+    var best_frame = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(n)!;
+    var chosen = Vec<?ENodeId, .A = A, .allocator = alloc>.try_with_capacity(n)!;
+    for _ in 0usize..n {
+        best_cost.try_push(EXTRACT_INF)!;
+        best_frame.try_push(0u32)!;
+        chosen.try_push(null)!;
+    }
+
+    var explored: u32 = 0u32;
+    var changed = true;
+    var round: usize = 0usize;
+    let max_rounds = n + 2usize;
+
+    while changed and round < max_rounds {
+        changed = false;
+        round += 1usize;
+        for i in 0usize..eg.node_count() {
+            explored += 1u32;
+            if explored > cfg.max_frontier_states {
+                return try_extract_reference_fallback(eg, root_c, cfg)!;
+            }
+            let nid = ENodeId.from_index(i).unwrap();
+            let row = eg.node_row(nid).unwrap();
+            let pc = eg.find(row.parent_class);
+
+            -- 阻止直接自环
+            if row.lhs_class is lc? do {
+                continue while eg.find(lc).raw_u32() == pc.raw_u32();
+            }
+            if row.rhs_class is rc? do {
+                continue while eg.find(rc).raw_u32() == pc.raw_u32();
+            }
+
+            let mc = default_microarch_cost(row);
+            var c_total = mc.scalarize(cfg.prefer_code_size);
+            var f_total = mc.frame_delta_bytes.as(u32);
+
+            if row.lhs_class is lc? do {
+                let l_root = eg.find(lc);
+                let lc_cost = best_cost.get(l_root.index()).unwrap_or(EXTRACT_INF);
+                continue while lc_cost >= EXTRACT_INF;
+                c_total += lc_cost;
+                f_total = f_total.saturating_add(best_frame.get(l_root.index()).unwrap_or(0u32));
+            }
+            if row.rhs_class is rc? do {
+                let r_root = eg.find(rc);
+                let rc_cost = best_cost.get(r_root.index()).unwrap_or(EXTRACT_INF);
+                continue while rc_cost >= EXTRACT_INF;
+                c_total += rc_cost;
+                f_total = f_total.saturating_add(best_frame.get(r_root.index()).unwrap_or(0u32));
+            }
+
+            -- CertifiedBound 硬过滤：突破帧余量上限的候选直接丢弃！
+            if cfg.certified_frame_headroom is headroom? do {
+                continue while f_total > headroom;
+            }
+
+            if c_total < best_cost.get(pc.index()).unwrap_or(EXTRACT_INF) {
+                best_cost.set(pc.index(), c_total);
+                best_frame.set(pc.index(), f_total);
+                chosen.set(pc.index(), nid);
+                changed = true;
+            }
+        }
+    }
+
+    let root_cost = best_cost.get(root_c.index()).unwrap_or(EXTRACT_INF);
+    if root_cost >= EXTRACT_INF {
+        if cfg.certified_frame_headroom.is_some() {
+            return error EGraphErr.FrameBoundExceeded;
+        }
+        return try_extract_reference_fallback(eg, root_c, cfg)!;
+    }
+
+    -- 3. 事后效应合法性硬门禁：AllocErr 原样传播；非法状态交错/分叉/环路安全回落基准降码（并守卫帧上界）
+    verify_effectful_extraction(eg, chosen.as_slice(), root_c)! {
+        AllocErr.OutOfMemory => return error AllocErr.OutOfMemory,
+        AllocErr.InvalidLayout => return error AllocErr.InvalidLayout,
+        _ => return try_extract_reference_fallback(eg, root_c, cfg)!,
+    }
+
+    ExtractionPlan<.A = A, .allocator = alloc> {
+        chosen_nodes: chosen,
+        total_cost: root_cost,
+        total_frame_bytes: best_frame.get(root_c.index()).unwrap_or(0u32),
+        max_width_observed: observed_width,
+        explored_states: explored,
+        used_reference_fallback: false,
+    }
+}
