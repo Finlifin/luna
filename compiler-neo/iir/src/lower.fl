@@ -111,7 +111,7 @@ impl Lower {
 
     fn push(*self, frame: Frame, op: RawIirOp, data: u64) -> IirInstId {
         let site = self.out.*.append(op, data, frame.ty, frame.env, frame.span);
-        if op == RawIirOp.fn_ref {
+        if op matches .fn_ref or .call_direct {
             if self.edges.* is table? do {
                 table.refs.push((frame.source, site));
             }
@@ -146,7 +146,7 @@ impl Lower {
         self.push(frame, op, data)
     }
 
-    fn bind_target(*self, index: usize, instruction: IirInstId) -> !IirVerifyErr void {
+    fn bind_cleanup(*self, index: usize, instruction: IirInstId) -> !IirVerifyErr void {
         let edges? = self.edges.* else { return; }
         let i = edges.indices.get(index).ok_or(IirVerifyErr.InvalidControlTarget)!;
         return while i == u32.MAX;
@@ -178,10 +178,6 @@ impl Lower {
         self.depth.* += 1usize;
         let raw = self.lower_expr(frame)!;
         self.depth.* -= 1usize;
-
-        if self.out.*.op_of(raw) != RawIirOp.fn_ref {
-            self.bind_target(id.index(), raw)!;
-        }
 
         let result = self.cleanup(frame, raw)!;
         self.emitted.set(id.index(), result);

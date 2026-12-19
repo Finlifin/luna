@@ -843,6 +843,10 @@ test call_targets_follow_emitted_instructions_across_reordering {
             )
             .unwrap();
     let head = b.push_expr(RawOp.function, callee.raw_u32().as(u64), ty, .span = origin());
+
+    -- An unreferenced call occupies a valid BodyIr slot just like a
+    -- contract expression. It must not contribute a runtime callee.
+    let _ = b.call(head, Slice<luna_body_ir.ExprId>.empty(), ty, .span = origin()).unwrap();
     let x = b.call(head, Slice<luna_body_ir.ExprId>.empty(), ty, .span = origin()).unwrap();
     let y = b.call(head, Slice<luna_body_ir.ExprId>.empty(), ty, .span = origin()).unwrap();
     let total = b.binary(RawOp.int_sub, y, x, ty, .span = origin()).unwrap();
@@ -851,10 +855,6 @@ test call_targets_follow_emitted_instructions_across_reordering {
     var first = physical(callee);
     first.erased_abi_args = Digest128.hash_str("first");
     let second = physical(callee);
-    edges.keys.push(first);
-    edges.keys.push(second);
-    let order = [u32.MAX, 0u32, 1u32, u32.MAX];
-    edges.indices.extend_from_slice(order.as_slice());
     let summary = certificate();
     var ir =
         lower_body(
@@ -868,6 +868,13 @@ test call_targets_follow_emitted_instructions_across_reordering {
             .edges = edges.ref,
         )
             .unwrap();
+    std.panic.assert_eq(edges.refs.len(), 2usize);
+    for i in 0usize..edges.refs.len() {
+        let (source, site) = edges.refs.get(i).unwrap();
+        std.panic.assert(source == x or source == y);
+        ir.bind_callee(site, if source == x { first } else { second });
+    }
+    verify_iir_unit(ir.ref, fc.ref.pool).unwrap();
     std.panic.assert_eq(ir.params.len(), 1usize);
     std.panic.assert_eq(ir.params[0usize].local.*.unwrap(), runtime);
     std.panic.assert_eq(ir.callee_for(IirInstId.new(0u32).unwrap()).unwrap(), second);

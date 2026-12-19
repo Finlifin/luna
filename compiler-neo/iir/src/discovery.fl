@@ -24,18 +24,13 @@ fn instantiate(
     body.instance_type(pool, ty, args, .receiver = receiver)
 }
 
--- One transient index per expression, followed by one per cleanup
--- record. u32.MAX denotes a dynamic call, an import or a non-call.
+-- Cleanup indices refer to certificate records. For ordinary calls and
+-- function values, keep only sites that reached the emitted instruction
+-- stream. The body also contains proof-only calls and discarded branches.
 pub struct Discovered {
     pub keys: Vec<PhysicalCodegenKey>,
     indices: Vec<u32>,
     refs: Vec<Tuple<ExprId, unit.IirInstId>> = Vec<Tuple<ExprId, unit.IirInstId>>.new(),
-}
-
-impl Discovered {
-    fn record(*self, previous: usize) {
-        self.indices.push(if previous == self.keys.len() { u32.MAX } else { previous.as(u32) });
-    }
 }
 
 struct Target {
@@ -300,9 +295,9 @@ impl:expansion MonoQueue<fc> where quote fc: *Fcu {
         out.push(next.physical);
     }
 
-    -- Raw generic heads can be superseded during elaboration. Schedule
-    -- only the function values actually emitted, after lowering releases
-    -- its borrows of the queue's argument and runtime carrier storage.
+    -- Resolve emitted sites after lowering releases its borrows of the
+    -- queue's arguments and runtime carrier storage. Witness calls still
+    -- use the substitution and receiver selected by elaboration.
     pub fn discover_references(
         *self,
         parent: Instance,
@@ -320,7 +315,12 @@ impl:expansion MonoQueue<fc> where quote fc: *Fcu {
     {
         for i in 0usize..edges.refs.len() {
             let (source, site) = edges.refs.get(i).unwrap();
-            let t = target(body, source)!.ok_or(MonoErr.InvalidArgument)!;
+            let candidate = ir.op_of(site).ok_or(MonoErr.InvalidArgument)! match {
+                .fn_ref => target(body, source)!,
+                .call_direct => call(fc, body, source)!,
+                _ => return error MonoErr.InvalidArgument,
+            }
+            let t = candidate.ok_or(MonoErr.InvalidArgument)!;
             let before = ir.callees.len();
             self.add_call(parent, body, t.ref, ir.callees)!;
             if ir.callees.len() != before {
@@ -376,15 +376,6 @@ impl:expansion MonoQueue<fc> where quote fc: *Fcu {
     {
         return error MonoErr.InvalidArgument while parent.key.decl != body.owner.*;
         var out = Discovered { keys: Vec<PhysicalCodegenKey>.new(), indices: Vec<u32>.new() }
-        for i in 0usize..body.expr_count() {
-            let before = out.keys.len();
-
-            if call(fc, body, ExprId.new(i.as(u32)).unwrap())! is target? do {
-                self.add_call(parent, body, target.ref, out.ref.keys)!;
-            }
-
-            out.record(before);
-        }
         let words = cert.summary.*.words(cert.words.as_slice(), 3usize).ok_or(MonoErr.InvalidWitness)!;
         let count = luna_verify.cleanup_count(words).ok_or(MonoErr.InvalidWitness)!;
 
@@ -404,7 +395,7 @@ impl:expansion MonoQueue<fc> where quote fc: *Fcu {
             self.add_call(parent, body, t.ref, out.ref.keys)!;
 
             if out.keys.len() > before {
-                out.indices.set(body.expr_count() + i, before.as(u32));
+                out.indices.set(i, before.as(u32));
             }
         }
         out
