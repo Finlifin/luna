@@ -73,6 +73,17 @@ float coverage(ivec2 pt,ivec2 origin,ivec2 size){
  uint i=xy.y*pc.maskWidth+xy.x;
  return float((masks[i>>2]>>((i&3u)*8u))&255u)/255.0;
 }
+float grayTexel(uint i){
+ return float((masks[i>>2]>>((i&3u)*8u))&255u)/255.0;
+}
+float graySample(uint base, uvec2 size, vec2 uv){
+ vec2 pos=clamp(uv*vec2(size)-0.5,vec2(0),vec2(size)-1.0);
+ uvec2 a=uvec2(pos),b=min(a+1u,size-1u);
+ vec2 f=fract(pos);
+ uint top=base+a.y*size.x, bottom=base+b.y*size.x;
+ return mix(mix(grayTexel(top+a.x),grayTexel(top+b.x),f.x),
+            mix(grayTexel(bottom+a.x),grayTexel(bottom+b.x),f.x),f.y);
+}
 vec3 linearize(vec3 c){
  return mix(pow((c+0.055)/1.055,vec3(2.4)),c/12.92,lessThanEqual(c,vec3(0.04045)));
 }
@@ -162,6 +173,20 @@ void main(){
  float alpha=clamp(0.5-d,0,1);
  if(kind==2u&&s.params.y>0.5)alpha=1.0/(1.0+exp(clamp(1.65*d/(s.params.y*0.45),-20,20)));
  if(alpha<=0.0)discard;
+ if(kind==6u){
+    vec2 halfSize=s.box.zw*0.5;
+    float edge=clamp(1.0+d/max(min(halfSize.x,halfSize.y)*0.25,1.0),0.0,1.0);
+    vec2 delta=p-s.box.xy;
+    vec2 shift=(delta-halfSize)/halfSize*(edge*edge*s.params.y);
+    vec2 uv=s.points.xy+s.points.zw*((delta-shift)/s.box.zw);
+    uvec2 size=uvec2(s.params.zw);
+    float l=graySample(s.meta.z,size,uv);
+    if(s.params.x>0.0){
+      uint next=s.meta.z+size.x*size.y;
+      l=mix(l,graySample(next,(size+1u)/2u,uv),s.params.x);
+    }
+    ink=vec4(linearize(mix(s.ink.rgb,s.endInk.rgb,l)),1.0);
+ }
  if((flags&128u)!=0u){
     vec2 uvMesh=clamp((p-s.box.xy)/s.box.zw,0.0,1.0);
     float u=uvMesh.x,v=uvMesh.y;

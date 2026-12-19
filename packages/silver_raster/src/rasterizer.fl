@@ -75,6 +75,11 @@ pub struct RasterCanvas {
     height: u32,
     flags: RasterFlags,
     tone_mapping: ToneMapping,
+
+    -- One fully visible, opaque image can be reused across damage-only draws.
+    image_key: ?monochrome.LumaPaint = null,
+    image_rect: Rect,
+    image_bytes: Vec<u8>,
     clip_stack: Vec<Rect>,
     damage_rect: ?Rect,
 }
@@ -114,6 +119,8 @@ impl RasterCanvas {
             height: height,
             flags: RasterFlags.high_quality(),
             tone_mapping: ToneMapping.aces_filmic,
+            image_rect: Rect.zero(),
+            image_bytes: Vec<u8>.new(),
             clip_stack: Vec<Rect>.new(),
             damage_rect: null,
         }
@@ -519,6 +526,95 @@ impl RasterCanvas {
         return a while fx == 0.0f32;
         let b = if x > 0u32 { atlas.sample_r8(col - 1u32, row).as(f32) } else { 0.0f32 }
         a + fx * (b - a)
+    }
+
+    pub fn blit_luma(*self, atlas: *GlyphAtlas, rect: Rect, radius: f32, paint: monochrome.LumaPaint)
+    where
+        outcomes modify(self, atlas) and read(.heap) and write(.heap) and kill(self.image_bytes.buffer()) and kill(.heap) and system(),
+    {
+        return while not paint.valid(atlas.identity(), atlas.pinned_mask_rows().as(u64) * atlas.r8_width().as(u64))
+            or rect.width <= 0.0f32
+            or rect.height <= 0.0f32;
+        let (x0, y0, x1, y1)? = self.pixel_bounds(rect) else { return; }
+        let cached = self.image_rect.*;
+        let key: ?monochrome.LumaPaint = paint;
+        let flat = radius == 0.0f32 and paint.bend == 0.0f32;
+        if
+            flat
+                and self.image_key.* == key
+                and cached.x == rect.x
+                and cached.y == rect.y
+                and cached.width == rect.width
+                and cached.height == rect.height
+        {
+            let pitch = cached.width.as(usize) * 4usize;
+            let start = (x0 - cached.x.as(u32)).as(usize) * 4usize;
+            let length = (x1 - x0).as(usize) * 4usize;
+            for y in y0..y1 {
+                let off = (y - cached.y.as(u32)).as(usize) * pitch + start;
+                self.fb.write_rgba_span(x0, y, self.image_bytes.as_slice().slice(off, off + length).unwrap());
+            }
+            return;
+        }
+        let bytes = atlas.mask_bytes();
+        let level = paint.source;
+        let next = level.next();
+        let hx = rect.width * 0.5f32;
+        let hy = rect.height * 0.5f32;
+        let corners = CornerRadii.uniform(radius).clamped_to(rect.width, rect.height);
+        let a = paint.dark;
+        let b = paint.light;
+        let r0 = a'bitvec[16..24].as(u8).as(f32);
+        let g0 = a'bitvec[8..16].as(u8).as(f32);
+        let b0 = a'bitvec[0..8].as(u8).as(f32);
+        let dr = (b'bitvec[16..24].as(u8).as(f32) - r0) / 255.0f32;
+        let dg = (b'bitvec[8..16].as(u8).as(f32) - g0) / 255.0f32;
+        let db = (b'bitvec[0..8].as(u8).as(f32) - b0) / 255.0f32;
+        for y in y0..y1 {
+            let dy = y.as(f32) + 0.5f32 - rect.y - hy;
+            for x in x0..x1 {
+                let dx = x.as(f32) + 0.5f32 - rect.x - hx;
+                let d = if radius > 0.0f32 { sd_rounded_box(dx, dy, hx, hy, corners) } else { (dx.abs() - hx).max(dy.abs() - hy) }
+                continue while d >= 0.5f32;
+                let edge = (1.0f32 + d / (hx.min(hy) * 0.25f32).max(1.0f32)).max(0.0f32).min(1.0f32);
+                let shift = paint.bend * edge * edge;
+                let u = paint.x + paint.w * (0.5f32 + dx * (1.0f32 - shift / hx) / rect.width);
+                let v = paint.y + paint.h * (0.5f32 + dy * (1.0f32 - shift / hy) / rect.height);
+                var l = level.sample(bytes, u, v);
+                if paint.blend > 0.0f32 {
+                    l += (next.sample(bytes, u, v) - l) * paint.blend;
+                }
+                let red = (r0 + dr * l + 0.5f32).as(u8);
+                let green = (g0 + dg * l + 0.5f32).as(u8);
+                let blue = (b0 + db * l + 0.5f32).as(u8);
+                if d <= -0.5f32 {
+                    self.fb.write_srgb(x, y, red, green, blue);
+                } else {
+                    self.fb.blend_pixel(x.as(i32), y.as(i32), LinearColor.from_srgb_u8(red, green, blue, 255u8).with_alpha(0.5f32 - d));
+                }
+            }
+        }
+
+        -- Save only an integral, unclipped result. A partial frame must never
+        -- replace the cache with stale pixels outside its damage rectangle.
+        if
+            flat
+                and rect.width * rect.height <= 8388608.0f32
+                and x0.as(f32) == rect.x
+                and y0.as(f32) == rect.y
+                and (x1 - x0).as(f32) == rect.width
+                and (y1 - y0).as(f32) == rect.height
+        {
+            self.image_bytes.clear();
+            let length = (x1 - x0).as(usize) * 4usize;
+            let source = self.fb.rgba_bytes();
+            for y in y0..y1 {
+                let off = (y.as(usize) * self.width.*.as(usize) + x0.as(usize)) * 4usize;
+                self.image_bytes.extend_from_slice(source.slice(off, off + length).unwrap());
+            }
+            self.image_rect.* = rect;
+            self.image_key.* = paint;
+        }
     }
 
     pub fn blit_bitmap(*self, atlas: *GlyphAtlas, rect: Rect, ax: u32, ay: u32) {

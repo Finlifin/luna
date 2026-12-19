@@ -172,6 +172,7 @@ pub struct WideTrack {
 derive Clone, Copy, Debug, Eq for WideTrack;
 
 pub struct UiProps {
+    monochrome: ?silver_raster.LumaPaint = null,
     backdrop: ?silver_raster.BackdropFilter = null,
     icon: ?app.SvgIcon = null,
     track: ?WideTrack = null,
@@ -425,6 +426,13 @@ impl UiNode {
     pub fn strokes(self, paths: Vec<silver_draw.BezierPrimitive>) -> &self &paths Self {
         var node = self;
         node.decorate().strokes.* = Box<Vec<silver_draw.BezierPrimitive>>.new(paths);
+        node
+    }
+
+    -- A persistent, prefiltered image below the node's text and children.
+    pub fn monochrome(self, paint: silver_raster.LumaPaint) -> &self Self {
+        var node = self;
+        node.props.monochrome = paint;
         node
     }
 

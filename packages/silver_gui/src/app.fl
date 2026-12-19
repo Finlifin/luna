@@ -79,6 +79,7 @@ pub enum GuiErr {
     IconReadFailed,
     SvgFailed(silver_svg.SvgErr),
     InvalidIcon,
+    InvalidImage,
     WindowFailed(WindowErr),
     LayoutFailed(LayoutErr),
     FontFailed(FontErr),
@@ -281,6 +282,7 @@ pure fn props_visual_eq(a: UiProps, b: UiProps) -> bool {
         and a.elevated == b.elevated
         and same_visual(a.visual, b.visual)
         and opt_u32_eq(a.motion_slot, b.motion_slot)
+        and a.monochrome == b.monochrome
         and a.backdrop == b.backdrop
         and a.overlay == b.overlay
         and a.interaction == b.interaction
@@ -458,6 +460,16 @@ fn raster_icon(atlas: *GlyphAtlas, source: str, size: u16, scale: f32) -> !GuiEr
 }
 
 impl SilverApp {
+    -- Register immutable image data at startup before creating icons or text.
+    pub fn monochrome(*self, width: u32, height: u32, pixels: Slice<u8>) -> !GuiErr silver_raster.Monochrome
+    where
+        outcomes modify(self) and read(pixels) and read(.heap) and write(.heap) and kill(self.atlas.mask_view()) and kill(.heap) and system(),
+    {
+        silver_raster.Monochrome.load(self.atlas, width, height, pixels)! {
+            e => return error GuiErr.FontFailed(e),
+        }
+    }
+
     -- Load at the application boundary, never inside a per-frame view.
     pub fn load_svg_icon(*self, path: str, .size: u16 = 20u16) -> !GuiErr SvgIcon
     where
@@ -2769,6 +2781,13 @@ impl SilverApp {
                         spring_slot: local,
                     },
                 );
+        }
+        if props.monochrome is source? do {
+            return error GuiErr.InvalidImage while not source
+                .valid(self.atlas.identity(), self.atlas.pinned_mask_rows().as(u64) * self.atlas.r8_width().as(u64));
+            var paint = source;
+            paint.bend *= scale;
+            self.stream.emit_luma(rect, radius * scale, paint);
         }
         if props.icon is icon? do {
             self.emit_icon(icon, rect)!;

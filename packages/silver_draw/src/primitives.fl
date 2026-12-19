@@ -83,6 +83,7 @@ pub enum DrawCmd {
     quad(QuadPrimitive),
     text_run(usize, Vec2, LinearColor),
     bitmap(Rect, u32, u32),
+    luma(Rect, f32, silver_raster.LumaPaint),
     bezier(BezierPrimitive),
 }
 
@@ -623,6 +624,13 @@ where
     {
         self.commands.push(DrawCmd.quad(quad))!;
         self.quad_count.* = self.quad_count.* + 1usize;
+    }
+
+    pub fn emit_luma(*self, rect: Rect, radius: f32, paint: silver_raster.LumaPaint) -> !DecideAllocErr(alloc) void
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.commands.buffer()) and kill(.heap) and system(),
+    {
+        self.commands.push(DrawCmd.luma(rect, radius, paint))!;
     }
 
     pub fn emit_bitmap(*self, entry: silver_text.GlyphEntry, origin: Vec2) -> !DecideAllocErr(alloc) void

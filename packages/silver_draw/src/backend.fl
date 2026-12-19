@@ -291,7 +291,18 @@ impl FrameArena {
     {
         self.commands.* = stream.command_count();
         self.scale.* = scale;
-        let _ = self.batch.compile_stream(stream, width, height, null, 0u64);
+        let _ =
+            self
+                .batch
+                .compile_stream(
+                    stream,
+                    width,
+                    height,
+                    null,
+                    0u64,
+                    .mask_owner = atlas.identity(),
+                    .pinned_bytes = atlas.pinned_mask_rows().as(u64) * atlas.r8_width().as(u64),
+                );
         unsafe {
             self.tracks.set_len(0usize);
         }
@@ -317,7 +328,7 @@ impl FrameArena {
         if not full and first == atlas.entry_count() {
             return;
         }
-        var mask_rows = self.mask_h.*;
+        var mask_rows = self.mask_h.*.max(atlas.pinned_mask_rows());
         var color_rows = self.color_h.*;
         for i in first..atlas.entry_count() {
             let e = atlas.entry_at(i).expect("missing atlas entry");
@@ -727,7 +738,18 @@ impl DualRenderBackend {
         let next_frame = self.frame_counter.* + 1u64;
 
         -- 2. Compile PrimitiveStream into single-pass std430 Instanced Analytic-SDF SSBO batch
-        let sdf_plan = self.sdf_batch.compile_stream(stream, self.canvas.width(), self.canvas.height(), damage_rect, next_frame);
+        let sdf_plan =
+            self
+                .sdf_batch
+                .compile_stream(
+                    stream,
+                    self.canvas.width(),
+                    self.canvas.height(),
+                    damage_rect,
+                    next_frame,
+                    .mask_owner = atlas.identity(),
+                    .pinned_bytes = atlas.pinned_mask_rows().as(u64) * atlas.r8_width().as(u64),
+                );
 
         -- Software and headless submissions never claim GPU execution.
         var enc = CommandEncoder.new();
@@ -784,6 +806,7 @@ impl DualRenderBackend {
                     let tl = stream.text_run_at(run_idx);
                     self.canvas.blit_text_layout(atlas, tl, origin, color, .offset_y = stream.text_offset_y(run_idx));
                 },
+                .luma(rect, radius, paint) => self.canvas.blit_luma(atlas, rect, radius, paint),
                 .bitmap(rect, ax, ay) => self.canvas.blit_bitmap(atlas, rect, ax, ay),
                 .bezier(bz) => {
                     self.canvas.stroke_quad_bezier(bz.a, bz.b, bz.c, bz.stroke_width, bz.color);

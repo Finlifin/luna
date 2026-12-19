@@ -624,3 +624,48 @@ test shaped_stream_reuses_shifted_text_and_invalidates_geometry {
     }
     check(atlas.entry_count() >= 4usize);
 }
+
+test pinned_images_survive_atlas_reset_and_compact_snapshots {
+    var atlas = GlyphAtlas.new(32u32, 128u32, 32u32, 32u32)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    var source = Vec<u8>.new();
+    for i in 0u32..169u32 {
+        source.push(i.as(u8));
+    }
+    let first = silver_raster.Monochrome.load(atlas.ref, 13u32, 13u32, source.as_slice())! {
+        _ => builtin.control.runtime_abort(),
+    }
+    let second = silver_raster.Monochrome.load(atlas.ref, 13u32, 13u32, source.as_slice())! {
+        _ => builtin.control.runtime_abort(),
+    }
+    let uv = Rect.new(0.0f32, 0.0f32, 1.0f32, 1.0f32);
+    let paint = second.paint(uv, .radius = 0.5f32);
+    check(paint.source.base > 168u32 and first.paint(uv).source.base == 0u32);
+    var stream = PrimitiveStream.new();
+    stream.emit_luma(Rect.new(0.0f32, 0.0f32, 24.0f32, 24.0f32), 4.0f32, paint);
+    var frame = FrameArena.new(.compact_atlas = true);
+    for i in 0usize..3usize {
+        if i == 1usize {
+            add_glyph(atlas.ref, 65u32);
+            check(atlas.entry_at(0usize).unwrap().atlas_y > atlas.pinned_mask_rows());
+            check(atlas.pin_mask(source.as_slice()) matches error silver_text.FontErr.AtlasFull);
+        }
+        if i == 2usize {
+            atlas.reset();
+        }
+        frame.capture(stream.ref, atlas.ref, 24u32, 24u32, 1.0f32);
+        check(frame.mask[168usize].* == 168u8 and frame.mask[paint.source.base.as(usize) + 168usize].* == 168u8);
+        let q = frame.batch.instance_at(0usize);
+        check(q.meta[0usize].* == sdf_pipeline.SDF_KIND_LUMA and q.meta[2usize].* == paint.source.base);
+        check(q.params[0usize].* == 0.5f32 and q.params[2usize].* == 13.0f32);
+    }
+    var other = GlyphAtlas.new(32u32, 128u32, 32u32, 32u32)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    let _ = other.pin_mask(atlas.mask_bytes())! {
+        _ => builtin.control.runtime_abort(),
+    }
+    frame.capture(stream.ref, other.ref, 24u32, 24u32, 1.0f32);
+    check(frame.batch.instance_count() == 0usize);
+}

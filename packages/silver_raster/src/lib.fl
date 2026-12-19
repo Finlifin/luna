@@ -12,6 +12,10 @@
     - Clean-room Flurry implementation; see `THIRD_PARTY_NOTICES.md`.
 -}
 pub mod color;
+pub mod monochrome;
+
+pub use monochrome.{LumaPaint, Monochrome}
+
 pub mod rasterizer;
 pub mod sdf;
 mod tests;

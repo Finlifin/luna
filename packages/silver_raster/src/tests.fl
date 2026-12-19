@@ -334,3 +334,38 @@ test mesh_highlights_follow_the_shape_and_survive_translation {
     }
     check(bright > 0usize and bright < 26usize);
 }
+
+test monochrome_odd_levels_damage_and_tint {
+    var atlas = GlyphAtlas.new(8u32, 64u32, 32u32, 32u32)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    var bytes = Vec<u8>.new();
+    for b in [0u8, 100u8, 200u8, 100u8, 200u8, 240u8] {
+        bytes.push(b);
+    }
+    check(monochrome.Monochrome.load(atlas.ref, 2u32, 2u32, bytes.as_slice()) matches error silver_text.FontErr.TruncatedTable);
+    let image = monochrome.Monochrome.load(atlas.ref, 3u32, 2u32, bytes.as_slice())! {
+        _ => builtin.control.runtime_abort(),
+    }
+    let uv = Rect.new(0.0f32, 0.0f32, 1.0f32, 1.0f32);
+    let soft = image.paint(uv, .radius = 1.0f32);
+    check(soft.source.width == 2u32 and soft.source.height == 1u32);
+    check_near(soft.source.sample(atlas.mask_bytes(), 0.0f32, 0.5f32), 100.0f32, 0.01f32);
+    check_near(soft.source.sample(atlas.mask_bytes(), 1.0f32, 0.5f32), 220.0f32, 0.01f32);
+    let last = image.paint(uv, .radius = 100.0f32);
+    check(last.source.width == 1u32 and last.blend == 0.0f32);
+    check_near(last.source.sample(atlas.mask_bytes(), 1.0f32, 0.5f32), 160.0f32, 0.01f32);
+    var canvas = RasterCanvas.new(6u32, 4u32)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    let rect = Rect.new(1.0f32, 1.0f32, 3.0f32, 2.0f32);
+    canvas.blit_luma(atlas.ref, rect, 0.0f32, image.paint(uv));
+    check(canvas.pixel_srgb(3u32, 2u32)[0].* == 240u8);
+    canvas.clear(LinearColor.from_hex(0u32, 1.0f32));
+    canvas.set_damage_rect(Rect.new(2.0f32, 1.0f32, 1.0f32, 1.0f32));
+    canvas.blit_luma(atlas.ref, rect, 0.0f32, image.paint(uv));
+    check(canvas.pixel_srgb(2u32, 1u32)[0].* == 100u8 and canvas.pixel_srgb(3u32, 2u32)[0].* == 0u8);
+    canvas.clear_damage_rect();
+    canvas.blit_luma(atlas.ref, rect, 0.0f32, image.paint(uv, .light = 0xFF0000u32));
+    check(canvas.pixel_srgb(3u32, 2u32)[0].* == 240u8 and canvas.pixel_srgb(3u32, 2u32)[1].* == 0u8);
+}

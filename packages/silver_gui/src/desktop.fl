@@ -23,6 +23,7 @@ fn report(stage: str, err: GuiErr) -> i32 {
         .MissingBinding(_) => "binding is not mounted",
         .InvalidBinding(_) => "invalid label binding",
         .InvalidIcon => "invalid icon handle",
+        .InvalidImage => "invalid image source",
         .IconReadFailed => "cannot read SVG file",
         .SvgFailed(_) => "cannot render SVG",
         .NotMounted => "scene is not mounted",

@@ -219,6 +219,25 @@ impl Framebuffer {
         }
     }
 
+    -- Copy complete, precomposited RGBA texels with the same scissor as draws.
+    pub fn write_rgba_span(*self, x: u32, y: u32, source: Slice<u8>) {
+        let sc = self.scissor.*;
+        return while x >= self.width.* or y >= self.height.* or y.as(i64) < sc.y.as(i64) or y.as(i64) >= sc.bottom();
+        let start = x.max(sc.x.max(0i32).as(u32));
+        let stop = self.width.*.as(i64).min(sc.right()).min(x.as(i64) + (source.len() / 4usize).as(i64));
+        return while stop <= start.as(i64);
+        let dest = (y.as(usize) * self.width.*.as(usize) + start.as(usize)) * 4usize;
+        let offset = (start - x).as(usize) * 4usize;
+        let length = (stop.as(usize) - start.as(usize)) * 4usize;
+        unsafe { builtin.mem.copy_bytes_nonoverlapping(self.pixels.as_addr() + dest, source.as_addr() + offset, length) }
+    }
+
+    -- Already encoded opaque texels need no transfer function round trip.
+    pub fn write_srgb(*self, x: u32, y: u32, r: u8, g: u8, b: u8) {
+        return while x >= self.width.* or y >= self.height.* or not self.scissor.*.contains(x.as(i32), y.as(i32));
+        self.write((y.as(usize) * self.width.*.as(usize) + x.as(usize)) * 4usize, (r, g, b, 255u8));
+    }
+
     pub fn blend_pixel(*self, x: i32, y: i32, src: LinearColor) {
         return while x < 0 or y < 0 or not self.scissor.*.contains(x, y);
         return while x.as(u32) >= self.width.* or y.as(u32) >= self.height.*;

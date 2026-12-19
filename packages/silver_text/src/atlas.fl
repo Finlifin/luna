@@ -186,6 +186,7 @@ where
 {
     identity: u64,
     generation: u32,
+    pinned_rows: u32 = 0u32,
     r8_packer: ShelfPacker,
     r8_pixels: Vec<u8, .A = A, .allocator = allocator>,
     rgba_packer: ShelfPacker,
@@ -343,8 +344,46 @@ where
             self.buckets[i].* = null;
         }
         self.r8_packer.* = ShelfPacker.new(self.r8_width(), self.r8_height());
+        self.r8_packer.cursor_y.* = self.pinned_rows.* + 1u32;
         self.rgba_packer.* = ShelfPacker.new(self.rgba_width(), self.rgba_height());
     }
+
+    -- Reserve immutable R8 rows at the start of the atlas before packing any
+    -- glyphs. Byte offsets survive resets, including DPI and font changes.
+    pub fn pin_mask(*self, pixels: Slice<u8>) -> !FontErr u32
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(pixels)
+                and read(.heap)
+                and write(.heap)
+                and kill(self.r8_pixels.buffer())
+                and kill(.heap)
+                and system(),
+    {
+        let w = self.r8_width();
+        let h = self.r8_height();
+        return error FontErr.AtlasFull while self.entry_count() != 0usize or w == 0u32 or pixels.len() == 0usize;
+        let rows = (pixels.len().as(u64) + w.as(u64) - 1u64) / w.as(u64);
+        return error FontErr.AtlasFull while rows + h.as(u64) > 65535u64 or w > 65535u32;
+        let count = rows.as(u32);
+        let offset = self.pinned_rows.* * w;
+        let next = Self.pixels(w, h + count, 1usize)!;
+        unsafe {
+            if offset != 0u32 {
+                builtin.mem.copy_bytes_nonoverlapping(next.as_addr(), self.r8_pixels.as_addr(), offset.as(usize));
+            }
+            builtin.mem.copy_bytes_nonoverlapping(next.as_addr() + offset.as(usize), pixels.as_addr(), pixels.len());
+        }
+        self.r8_pixels.* = next;
+        self.r8_packer.height.* = h + count;
+        self.pinned_rows.* += count;
+        self.r8_packer.cursor_y.* = self.pinned_rows.* + 1u32;
+        self.generation.* = self.generation.*.wrapping_add(1u32);
+        offset
+    }
+
+    pub fn pinned_mask_rows(*self) -> u32 = self.pinned_rows.*;
 
     pub fn r8_width(*self) -> u32 {
         self.r8_packer.*.width
@@ -362,6 +401,7 @@ where
         self.rgba_packer.*.height
     }
 
+    pub spec fn mask_view(*self) -> MemoryView = self.r8_pixels.buffer();
     pub spec fn entries_view(*self) -> MemoryView = self.entries.buffer();
     pub spec fn buckets_view(*self) -> MemoryView = self.buckets.buffer();
     pub spec fn faces_view(*self) -> MemoryView = self.fonts.faces.buffer();
