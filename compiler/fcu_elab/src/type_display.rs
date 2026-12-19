@@ -525,25 +525,62 @@ fn write_term(
             interface,
             member,
             subject,
-            ..
+            args,
         }
         | TermData::AssociatedValue {
             interface,
             member,
             subject,
-            ..
-        }
-        | TermData::AssociatedTypeCall {
-            interface,
-            member,
-            subject,
-            ..
+            args,
         } => {
             write_term(fcu, clause_scope, subject, depth + 1, out);
             out.push_str(".as(");
             out.push_str(&short_decl_name(fcu, interface));
+            if !args.is_empty() {
+                out.push('<');
+                for (i, a) in args.into_iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    write_term(fcu, clause_scope, a, depth + 1, out);
+                }
+                out.push('>');
+            }
             out.push_str(").");
             out.push_str(&short_decl_name(fcu, member));
+        }
+        TermData::AssociatedTypeCall {
+            interface,
+            member,
+            subject,
+            args,
+            call_args,
+        } => {
+            write_term(fcu, clause_scope, subject, depth + 1, out);
+            out.push_str(".as(");
+            out.push_str(&short_decl_name(fcu, interface));
+            if !args.is_empty() {
+                out.push('<');
+                for (i, a) in args.into_iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    write_term(fcu, clause_scope, a, depth + 1, out);
+                }
+                out.push('>');
+            }
+            out.push_str(").");
+            out.push_str(&short_decl_name(fcu, member));
+            if !call_args.is_empty() {
+                out.push('(');
+                for (i, a) in call_args.into_iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    write_term(fcu, clause_scope, a, depth + 1, out);
+                }
+                out.push(')');
+            }
         }
         TermData::ComptimeCall { decl, args, .. } => {
             out.push_str(&short_decl_name(fcu, decl));

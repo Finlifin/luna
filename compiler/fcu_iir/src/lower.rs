@@ -2127,10 +2127,68 @@ impl<'a> UnitLowerer<'a> {
                 ),
                 _ => return None,
             };
-        for impl_decl in self.fcu.impl_index.lookup_bucket(interface, head_key) {
+        let mut candidates = self.fcu.impl_index.lookup_bucket(interface, head_key);
+        for b in self.fcu.impl_index.lookup_blankets(interface) {
+            if !candidates.contains(&b) {
+                candidates.push(b);
+            }
+        }
+        fn match_pattern_bindings(
+            pool: &semantic_pool::SemanticPool,
+            pat: TermId,
+            actual: TermId,
+            bindings: &mut SmallVec<[TermId; 8]>,
+        ) -> bool {
+            if pat == actual {
+                return true;
+            }
+            match (pool.view(pat), pool.view(actual)) {
+                (TermData::Bound { index, .. }, _) => {
+                    let idx = index as usize;
+                    if idx >= bindings.len() {
+                        bindings.resize(idx + 1, TermId::ANY_TYPE);
+                    }
+                    if bindings[idx] == TermId::ANY_TYPE {
+                        bindings[idx] = actual;
+                        true
+                    } else {
+                        bindings[idx] == actual
+                    }
+                }
+                (TermData::ValInt(a), TermData::ValInt(b)) => a == b,
+                (
+                    TermData::Nominal {
+                        decl: d1,
+                        args: a1,
+                    },
+                    TermData::Nominal {
+                        decl: d2,
+                        args: a2,
+                    },
+                ) if d1 == d2 => {
+                    let v1: SmallVec<[TermId; 4]> = a1.into_iter().collect();
+                    let v2: SmallVec<[TermId; 4]> = a2.into_iter().collect();
+                    v1.len() == v2.len()
+                        && v1
+                            .iter()
+                            .zip(v2.iter())
+                            .all(|(&x, &y)| match_pattern_bindings(pool, x, y, bindings))
+                }
+                (TermData::Pointer(p1), TermData::Pointer(p2))
+                | (TermData::Optional(p1), TermData::Optional(p2)) => {
+                    match_pattern_bindings(pool, p1, p2, bindings)
+                }
+                _ => false,
+            }
+        }
+        for impl_decl in candidates {
             let Some(hdr) = self.fcu.decls.impls.get(impl_decl.0) else {
                 continue;
             };
+            let mut matched_bindings: SmallVec<[TermId; 8]> = SmallVec::new();
+            if !match_pattern_bindings(pool, hdr.subject, subj_inner, &mut matched_bindings) {
+                continue;
+            }
             if !trait_args.is_empty() {
                 // Extract positional `TraitArg` entries (`tag == 1`, `[1, term_id]`) from `hdr.clauses`.
                 let words = pool.extra_slice(hdr.clauses);
@@ -2149,6 +2207,9 @@ impl<'a> UnitLowerer<'a> {
                         3..=5 | 7 if i + 2 < words.len() => {
                             i += 3;
                         }
+                        8 if i + 3 < words.len() => {
+                            i += 4;
+                        }
                         _ => break,
                     }
                 }
@@ -2157,26 +2218,20 @@ impl<'a> UnitLowerer<'a> {
                 }
                 let mut ok = true;
                 for (&it, &qt) in impl_targs.iter().zip(trait_args.iter()) {
-                    let it_inst = if subj_args.is_empty() {
-                        it
-                    } else {
-                        subst_term(pool, self.tid, it, 0, &subj_args)
-                    };
-                    if it_inst != qt {
-                        let same_int = match (pool.view(it_inst), pool.view(qt)) {
-                            (TermData::ValInt(a), TermData::ValInt(b)) => a == b,
-                            _ => false,
-                        };
-                        if !same_int {
-                            ok = false;
-                            break;
-                        }
+                    if !match_pattern_bindings(pool, it, qt, &mut matched_bindings) {
+                        ok = false;
+                        break;
                     }
                 }
                 if !ok {
                     continue;
                 }
             }
+            let effective_args: &[TermId] = if matched_bindings.is_empty() {
+                &subj_args
+            } else {
+                &matched_bindings
+            };
             for &raw_a in pool.extra_slice(hdr.assoc_recipes) {
                 let a_decl = DeclId(raw_a);
                 if self
@@ -2187,8 +2242,8 @@ impl<'a> UnitLowerer<'a> {
                 {
                     if let Some(recipe) = self.fcu.decls.assoc_recipes.get(a_decl.0) {
                         if let Some(mut val) = recipe.equation_term.get() {
-                            if !subj_args.is_empty() {
-                                val = subst_term(pool, self.tid, val, 0, &subj_args);
+                            if !effective_args.is_empty() {
+                                val = subst_term(pool, self.tid, val, 0, effective_args);
                             }
                             if val != TermId::ANY_TYPE {
                                 return Some(val);

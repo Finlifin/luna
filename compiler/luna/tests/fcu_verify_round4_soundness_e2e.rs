@@ -2073,3 +2073,85 @@ pub fn main() -> i32 {
         rep.diagnostics.join("\n")
     );
 }
+
+#[test]
+fn issue_0400_0403_0404_conversion_code_variadic_and_slice_collector() {
+    let dir = TempDir::new("luna_issue_0400_0404");
+    let sysroot = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../library");
+    let fresh_cache = dir.join("cache");
+
+    // 1. Issue 0400: `Into<Value>` & `TryInto<Value>` / `TryInto<i32>` check & codegen cleanly.
+    let src_0400 = r#"use builtin.{Into, TryInto}
+
+struct Value { n: i32 }
+
+pub fn check_into() -> i32 {
+    let x = Value { n: 42i32 }
+    x.as(Into<Value>).into().n
+}
+
+pub fn check_try_into() -> i32 {
+    let x = Value { n: 42i32 }
+    let y = x.as(TryInto<Value>).try_into()! {
+        _ => return 1i32,
+    }
+    let z = 42i32.as(TryInto<i32>).try_into()! {
+        _ => return 2i32,
+    }
+    if y.n == z { 42i32 } else { 3i32 }
+}
+"#;
+    let p_0400 = dir.join("ok_0400.fl");
+    fs::write(&p_0400, src_0400).unwrap();
+    let rep = check_path_fcu(&p_0400, &sysroot, &fresh_cache, 1).expect("0400");
+    assert_eq!(
+        rep.error_count,
+        0,
+        "Issue 0400 Into/TryInto check must pass, got:\n{}",
+        rep.diagnostics.join("\n")
+    );
+
+    // 2. Issue 0403: code generator with empty variadic `meta.List< < |- i32 > >`.
+    let src_0403 = r#"pure comptime fn pick(first: < |- i32 >, ...rest: meta.List< < |- i32 > >) -> < |- i32 > {
+    rest.last() match {
+        code? => code,
+        null => first,
+    }
+}
+
+pub fn main() -> i32 {
+    const result = pick('(42i32));
+    ~<result>
+}
+"#;
+    let p_0403 = dir.join("ok_0403.fl");
+    fs::write(&p_0403, src_0403).unwrap();
+    let rep = check_path_fcu(&p_0403, &sysroot, &fresh_cache, 1).expect("0403");
+    assert_eq!(
+        rep.error_count,
+        0,
+        "Issue 0403 code variadic collector must pass, got:\n{}",
+        rep.diagnostics.join("\n")
+    );
+
+    // 3. Issue 0404: runtime `Slice<i32>` variadic collector.
+    let src_0404 = r#"use builtin.mem.Slice;
+
+fn count(...xs: Slice<i32>) -> i32 {
+    xs.len().as(i32)
+}
+
+pub fn main() -> i32 {
+    count(17i32, 25i32)
+}
+"#;
+    let p_0404 = dir.join("ok_0404.fl");
+    fs::write(&p_0404, src_0404).unwrap();
+    let rep = check_path_fcu(&p_0404, &sysroot, &fresh_cache, 1).expect("0404");
+    assert_eq!(
+        rep.error_count,
+        0,
+        "Issue 0404 runtime Slice variadic collector must pass, got:\n{}",
+        rep.diagnostics.join("\n")
+    );
+}

@@ -1217,8 +1217,24 @@ impl<'a> VerifyCtx<'a> {
             | TermData::RuntimeField { base: a, .. } => {
                 self.check_term(location, a, binder_depth);
             }
-            TermData::Nominal { args, .. }
-            | TermData::TraitObject { args, .. }
+            TermData::Nominal { decl, args } => {
+                if self
+                    .fcu
+                    .decls
+                    .meta(decl)
+                    .is_some_and(|m| m.kind == fcu::DeclKind::AssocType)
+                {
+                    self.errors
+                        .push(IirVerifyError::PendingComptimeComputation {
+                            location: location.to_string(),
+                            kind: "AssocTypeNominal",
+                        });
+                }
+                for a in args {
+                    self.check_term(location, a, binder_depth);
+                }
+            }
+            TermData::TraitObject { args, .. }
             | TermData::ValFunction { args, .. }
             | TermData::ValClosureSnapshot { args, .. } => {
                 for a in args {

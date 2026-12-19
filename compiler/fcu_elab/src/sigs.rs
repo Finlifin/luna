@@ -2794,6 +2794,9 @@ pub fn eval_type_expr(
             }
             let sym = pool.intern_sym(tid, name);
             if let Some(decl) = lookup_module_or_prelude_export(pt, file.module, file.pkg, sym) {
+                if let Some(t) = resolve_impl_assoc_type_in_scope(exec, pt, decl, scope)? {
+                    return Ok(t);
+                }
                 return resolve_decl_as_type_in_scope(exec, pt, decl, &[], scope.self_ty);
             }
             Ok(TermId::ANY_TYPE)
@@ -2803,6 +2806,9 @@ pub fn eval_type_expr(
                 return Ok(t);
             }
             if let Some(decl) = file.resolve_def(def_id.0, def_id.1) {
+                if let Some(t) = resolve_impl_assoc_type_in_scope(exec, pt, decl, scope)? {
+                    return Ok(t);
+                }
                 return resolve_decl_as_type_in_scope(exec, pt, decl, &[], scope.self_ty);
             }
             if let Some(prim) = builtin_name_to_primitive(name) {
@@ -2858,6 +2864,12 @@ pub fn eval_type_expr(
                 .and_then(|(p, i)| file.resolve_def(p, i))
                 .or_else(|| resolve_path_in_fcu(pt, file, segments));
             if let Some(d) = decl {
+                if !has_explicit_app
+                    && raw_args.is_empty()
+                    && let Some(t) = resolve_impl_assoc_type_in_scope(exec, pt, d, scope)?
+                {
+                    return Ok(t);
+                }
                 return resolve_decl_as_type_with_raw_args(
                     exec,
                     pt,
@@ -4546,24 +4558,36 @@ pub(crate) fn eval_assoc_type_closure_app(
         if scope.self_ty.is_none() {
             scope.self_ty = Some(imp.subject);
         }
-        let subj_args = self_ty
-            .map(|s| extract_subject_clause_args(&pt.fcu.pool, s))
-            .unwrap_or_default();
+        let mut matched_bindings: SmallVec<[TermId; 8]> = SmallVec::new();
+        let matched_ok = self_ty.is_some_and(|s| {
+            match_impl_subject_pattern_sigs(&pt.fcu.pool, imp.subject, s, &mut matched_bindings)
+        });
+        let subj_args = if matched_ok {
+            matched_bindings
+        } else {
+            self_ty
+                .map(|s| extract_subject_clause_args(&pt.fcu.pool, s))
+                .unwrap_or_default()
+        };
         let tparams = fcu_tyres::decode_param_decls(&pt.fcu.pool, imp.type_params);
         if let Some((_, pitem)) = exec.load_decl_hir(pt.fcu, parent_decl) {
             if let OwnedItemKind::Impl(imp_def) = &pitem.kind {
                 for (idx, cp) in imp_def.clause_params.iter().enumerate() {
                     let pd = tparams.get(idx).copied().unwrap_or(ParamDecl::ty());
-                    let val = subj_args.get(idx).copied().unwrap_or_else(|| {
-                        pt.fcu.pool.intern_term(
-                            pt.tid,
-                            &TermKey::Bound {
-                                depth: 0,
-                                index: idx as u32,
-                                sort: pd.sort,
-                            },
-                        )
-                    });
+                    let val = subj_args
+                        .get(idx)
+                        .copied()
+                        .filter(|&v| v != TermId::ANY_TYPE)
+                        .unwrap_or_else(|| {
+                            pt.fcu.pool.intern_term(
+                                pt.tid,
+                                &TermKey::Bound {
+                                    depth: 0,
+                                    index: idx as u32,
+                                    sort: pd.sort,
+                                },
+                            )
+                        });
                     scope
                         .params
                         .push((cp.name.clone(), cp.def_id, val, pd.domain, pd.sort));
@@ -4611,7 +4635,8 @@ pub(crate) fn eval_assoc_type_closure_app(
                     args: bound_args,
                 } => {
                     let bound: SmallVec<[RawTypeArg; 8]> = bound_args
-                        .into_iter()
+                        .iter()
+                        .copied()
                         .map(|t| RawTypeArg::Positional(t, span))
                         .collect();
                     let raw_call_args: SmallVec<[RawTypeArg; 8]> = args
@@ -4629,30 +4654,177 @@ pub(crate) fn eval_assoc_type_closure_app(
                         span,
                     )? {
                         result
+                    } else if let Some((fn_file, fn_item)) = exec.load_decl_hir(pt.fcu, fn_decl)
+                        && let OwnedItemKind::Fn(fn_sig, fn_body) = &fn_item.kind
+                        && !fn_body.is_none()
+                    {
+                        // Symbolically beta-reduce single-expression pure comptime helper bodies
+                        // (e.g. `pure comptime fn hash_map_field_type(_p: Symbol) -> Type where V: Type { V }`).
+                        let mut fn_scope = TypeEvalScope::new();
+                        for (idx, cp) in fn_sig.clause_params.iter().enumerate() {
+                            if let Some(&val) = bound_args.get(idx) {
+                                let sort = pt.fcu.pool.sort(val);
+                                let dom = if sort == Sort::Type {
+                                    TermId::TYPE
+                                } else {
+                                    TermId::ANY_TYPE
+                                };
+                                fn_scope
+                                    .params
+                                    .push((cp.name.clone(), cp.def_id, val, dom, sort));
+                            }
+                        }
+                        for (idx, p) in fn_sig.params.iter().enumerate() {
+                            if let Some(&val) = args.get(idx) {
+                                let sort = pt.fcu.pool.sort(val);
+                                let dom = if sort == Sort::Type {
+                                    TermId::TYPE
+                                } else {
+                                    TermId::ANY_TYPE
+                                };
+                                fn_scope
+                                    .params
+                                    .push((p.name.clone(), None, val, dom, sort));
+                            }
+                        }
+                        let raw_b = fn_file.body(*fn_body).value;
+                        let tail_b = match &fn_file.expr(raw_b).kind {
+                            OwnedExprKind::Block(blk) if blk.stmts.is_empty() => blk.expr,
+                            _ => Some(raw_b),
+                        };
+                        if let Some(te) = tail_b
+                            && let Ok(reduced) = eval_type_expr(exec, pt, &fn_file, te, &fn_scope)
+                            && reduced != TermId::ANY_TYPE
+                            && !matches!(pt.fcu.pool.view(reduced), TermData::ComptimeCall { .. })
+                        {
+                            reduced
+                        } else {
+                            return Ok(None);
+                        }
                     } else {
-                        let mut all = bound;
-                        all.extend_from_slice(&raw_call_args);
-                        resolve_decl_as_type_with_raw_args(
-                            exec,
-                            pt,
-                            fn_decl,
-                            &all,
-                            true,
-                            scope.self_ty,
-                            file.file_id,
-                            span,
-                        )?
+                        return Ok(None);
                     }
                 }
                 _ => return Ok(None),
             }
         }
     };
-    if res != TermId::ANY_TYPE && !term_contains_symbolic(&pt.fcu.pool, res, 0) {
+    if res != TermId::ANY_TYPE
+        && !matches!(pt.fcu.pool.view(res), TermData::ComptimeCall { .. })
+        && (parent_kind == DeclKind::Impl || !term_contains_symbolic(&pt.fcu.pool, res, 0))
+    {
         Ok(Some(res))
     } else {
         Ok(None)
     }
+}
+
+/// Resolve an unqualified `DeclKind::AssocType` owned by a `DeclKind::Impl` (e.g. `Err` inside
+/// `impl TryInto<Target> for Source { assoc Err = Target.as(TryFrom<Source>).Err; fn try_into(...) -> !Err Target }`)
+/// using the caller's full `TypeEvalScope` so multi-parameter impls never degrade into trait-less
+/// `FieldType` (Issue #0400).
+fn resolve_impl_assoc_type_in_scope(
+    exec: &FcuElabExecutor,
+    pt: &mut PerThread<'_>,
+    decl: DeclId,
+    scope: &TypeEvalScope,
+) -> ElabResult<Option<TermId>> {
+    let Some(meta) = pt.fcu.decls.meta(decl).copied() else {
+        return Ok(None);
+    };
+    if meta.kind != DeclKind::AssocType {
+        return Ok(None);
+    }
+    let Some(parent_impl) = meta.parent.get() else {
+        return Ok(None);
+    };
+    if !pt
+        .fcu
+        .decls
+        .meta(parent_impl)
+        .is_some_and(|pm| pm.kind == DeclKind::Impl)
+    {
+        return Ok(None);
+    }
+    let Ok(imp) = pt.ensure_impl_header(parent_impl, exec).copied() else {
+        return Ok(None);
+    };
+    let tparams = fcu_tyres::decode_param_decls(&pt.fcu.pool, imp.type_params);
+    let subj_args = scope
+        .self_ty
+        .map(|s| extract_subject_clause_args(&pt.fcu.pool, s))
+        .unwrap_or_default();
+    let mut impl_vals: SmallVec<[TermId; 8]> = SmallVec::with_capacity(tparams.len());
+    if let Some((_, pitem)) = exec.load_decl_hir(pt.fcu, parent_impl)
+        && let OwnedItemKind::Impl(imp_def) = &pitem.kind
+    {
+        for (idx, cp) in imp_def.clause_params.iter().enumerate() {
+            let pd = tparams.get(idx).copied().unwrap_or(ParamDecl::ty());
+            let val = scope
+                .lookup_clause_param(&cp.name, cp.def_id)
+                .or_else(|| subj_args.get(idx).copied())
+                .unwrap_or_else(|| {
+                    pt.fcu.pool.intern_term(
+                        pt.tid,
+                        &TermKey::Bound {
+                            depth: 0,
+                            index: idx as u32,
+                            sort: pd.sort,
+                        },
+                    )
+                });
+            impl_vals.push(val);
+        }
+    }
+    if let Ok(recipe) = pt.ensure_trait_assoc(decl, exec)
+        && let Some(eq_term) = recipe.equation_term.get()
+        && eq_term != TermId::ANY_TYPE
+    {
+        let inst = if impl_vals.is_empty() {
+            eq_term
+        } else {
+            semantic_pool::subst_term(&pt.fcu.pool, pt.tid, eq_term, 0, &impl_vals)
+        };
+        return Ok(Some(normalize_error_result_rec(exec, pt, inst, 0)));
+    }
+    let Some(subj) = scope.self_ty else {
+        return Ok(None);
+    };
+    let trait_member = pt
+        .ensure_trait_header(imp.trait_decl, exec)
+        .ok()
+        .and_then(|th| {
+            pt.fcu
+                .pool
+                .extra_slice(th.members)
+                .iter()
+                .copied()
+                .map(DeclId)
+                .find(|&m| pt.fcu.decls.meta(m).is_some_and(|mm| mm.name == meta.name))
+        })
+        .unwrap_or(decl);
+    let clauses = fcu_tyres::decode_impl_clauses(&pt.fcu.pool, imp.clauses);
+    let inst_trait_args: SmallVec<[TermId; 4]> = clauses
+        .trait_args
+        .iter()
+        .map(|&ta| {
+            if impl_vals.is_empty() {
+                ta
+            } else {
+                semantic_pool::subst_term(&pt.fcu.pool, pt.tid, ta, 0, &impl_vals)
+            }
+        })
+        .collect();
+    let assoc = pt.fcu.pool.intern_term(
+        pt.tid,
+        &TermKey::AssociatedType {
+            interface: imp.trait_decl,
+            member: trait_member,
+            subject: subj,
+            args: &inst_trait_args,
+        },
+    );
+    Ok(Some(normalize_error_result_rec(exec, pt, assoc, 0)))
 }
 
 pub fn resolve_decl_as_type(
@@ -5901,16 +6073,26 @@ pub(crate) fn normalize_error_result_rec(
     ty: TermId,
     depth: u32,
 ) -> TermId {
+    normalize_error_result_with_self(exec, pt, ty, None, depth)
+}
+
+pub(crate) fn normalize_error_result_with_self(
+    exec: &FcuElabExecutor,
+    pt: &mut PerThread<'_>,
+    ty: TermId,
+    self_ty: Option<TermId>,
+    depth: u32,
+) -> TermId {
     if depth > 8 {
         return ty;
     }
     match pt.fcu.pool.view(ty) {
         TermData::ErrorResult { errors, result } => {
-            let norm_res = normalize_error_result_rec(exec, pt, result, depth + 1);
+            let norm_res = normalize_error_result_with_self(exec, pt, result, self_ty, depth + 1);
             let mut changed = norm_res != result;
             let mut norm_errs: SmallVec<[TermId; 4]> = SmallVec::with_capacity(errors.len());
             for e in errors {
-                let ne = normalize_error_result_rec(exec, pt, e, depth + 1);
+                let ne = normalize_error_result_with_self(exec, pt, e, self_ty, depth + 1);
                 if ne != e {
                     changed = true;
                 }
@@ -6068,7 +6250,7 @@ pub(crate) fn normalize_error_result_rec(
             }
         }
         TermData::Optional(inner) => {
-            let ni = normalize_error_result_rec(exec, pt, inner, depth + 1);
+            let ni = normalize_error_result_with_self(exec, pt, inner, self_ty, depth + 1);
             if ni != inner {
                 pt.fcu.pool.intern_term(pt.tid, &TermKey::Optional(ni))
             } else {
@@ -6076,7 +6258,7 @@ pub(crate) fn normalize_error_result_rec(
             }
         }
         TermData::Pointer(inner) => {
-            let ni = normalize_error_result_rec(exec, pt, inner, depth + 1);
+            let ni = normalize_error_result_with_self(exec, pt, inner, self_ty, depth + 1);
             if ni != inner {
                 pt.fcu.pool.intern_term(pt.tid, &TermKey::Pointer(ni))
             } else {
@@ -6135,7 +6317,7 @@ pub(crate) fn normalize_error_result_rec(
             let mut new_args: SmallVec<[TermId; 8]> = SmallVec::with_capacity(args.len());
             let mut changed = false;
             for a in args {
-                let na = normalize_error_result_rec(exec, pt, a, depth + 1);
+                let na = normalize_error_result_with_self(exec, pt, a, self_ty, depth + 1);
                 if na != a {
                     changed = true;
                 }
@@ -6148,9 +6330,9 @@ pub(crate) fn normalize_error_result_rec(
                     .meta(decl)
                     .is_some_and(|m| m.kind == DeclKind::AssocType)
                 && let Ok(Some(reduced)) =
-                    eval_assoc_type_closure_app(exec, pt, decl, &new_args, None)
+                    eval_assoc_type_closure_app(exec, pt, decl, &new_args, self_ty)
             {
-                return normalize_error_result_rec(exec, pt, reduced, depth + 1);
+                return normalize_error_result_with_self(exec, pt, reduced, self_ty, depth + 1);
             }
             if changed {
                 pt.fcu.pool.intern_term(
@@ -6158,6 +6340,126 @@ pub(crate) fn normalize_error_result_rec(
                     &TermKey::Nominal {
                         decl,
                         args: &new_args,
+                    },
+                )
+            } else {
+                ty
+            }
+        }
+        TermData::AssociatedTypeCall {
+            interface,
+            member,
+            subject,
+            args,
+            call_args,
+        } => {
+            let norm_subj = normalize_error_result_rec(exec, pt, subject, depth + 1);
+            let mut norm_targs: SmallVec<[TermId; 4]> = SmallVec::with_capacity(args.len());
+            let mut changed = norm_subj != subject;
+            for a in args {
+                let na = normalize_error_result_rec(exec, pt, a, depth + 1);
+                if na != a {
+                    changed = true;
+                }
+                norm_targs.push(na);
+            }
+            let mut norm_cargs: SmallVec<[TermId; 4]> = SmallVec::with_capacity(call_args.len());
+            for a in call_args {
+                let na = normalize_error_result_rec(exec, pt, a, depth + 1);
+                if na != a {
+                    changed = true;
+                }
+                norm_cargs.push(na);
+            }
+            if !term_contains_any_marker(&pt.fcu.pool, norm_subj, 0)
+                && fcu_tyres::type_head_key_of_term(&pt.fcu.pool, norm_subj).kind
+                    != fcu::TypeHeadKind::Any
+            {
+                let target_assoc = pt
+                    .fcu
+                    .decls
+                    .meta(member)
+                    .map(|m| m.name)
+                    .and_then(|member_name| {
+                        let subj_inner = match pt.fcu.pool.view(norm_subj) {
+                            TermData::Pointer(inner) => inner,
+                            _ => norm_subj,
+                        };
+                        let head_key = fcu_tyres::type_head_key_of_term(&pt.fcu.pool, subj_inner);
+                        let mut cands = pt.fcu.impl_index.lookup_bucket(interface, head_key);
+                        cands.extend(pt.fcu.hir.syntactic_impl_candidates(interface, head_key));
+                        if !term_contains_symbolic(&pt.fcu.pool, subj_inner, 0) {
+                            for b in pt.fcu.impl_index.lookup_blankets(interface) {
+                                if !cands.contains(&b) {
+                                    cands.push(b);
+                                }
+                            }
+                        }
+                        for imp_decl in cands {
+                            let Ok(hdr) = pt.ensure_impl_header(imp_decl, exec).copied() else {
+                                continue;
+                            };
+                            let mut matched = SmallVec::<[TermId; 8]>::new();
+                            if !match_impl_subject_pattern_sigs(
+                                &pt.fcu.pool,
+                                hdr.subject,
+                                subj_inner,
+                                &mut matched,
+                            ) {
+                                continue;
+                            }
+                            let clauses = fcu_tyres::decode_impl_clauses(&pt.fcu.pool, hdr.clauses);
+                            if clauses.trait_args.len() != norm_targs.len()
+                                || !clauses
+                                    .trait_args
+                                    .iter()
+                                    .zip(norm_targs.iter())
+                                    .all(|(&pat, &arg)| {
+                                        terms_equal_comptime_value(&pt.fcu.pool, pat, arg)
+                                            || match_impl_subject_pattern_sigs(
+                                                &pt.fcu.pool,
+                                                pat,
+                                                arg,
+                                                &mut matched,
+                                            )
+                                    })
+                            {
+                                continue;
+                            }
+                            for &raw_a in pt.fcu.pool.extra_slice(hdr.assoc_recipes) {
+                                let ad = DeclId(raw_a);
+                                if pt
+                                    .fcu
+                                    .decls
+                                    .meta(ad)
+                                    .is_some_and(|am| am.name == member_name)
+                                {
+                                    return Some(ad);
+                                }
+                            }
+                        }
+                        None
+                    })
+                    .unwrap_or(member);
+                if let Ok(Some(reduced)) = eval_assoc_type_closure_app(
+                    exec,
+                    pt,
+                    target_assoc,
+                    &norm_cargs,
+                    Some(norm_subj),
+                ) {
+                    return normalize_error_result_rec(exec, pt, reduced, depth + 1);
+                }
+            }
+            if changed {
+                pt.fcu.pool.intern_term(
+                    pt.tid,
+                    &TermKey::AssociatedTypeCall {
+                        interface,
+                        member,
+                        subject: norm_subj,
+                        args: &norm_targs,
+                        call_args: &norm_cargs,
                     },
                 )
             } else {

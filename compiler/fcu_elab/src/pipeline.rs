@@ -1551,6 +1551,8 @@ fn verify_trait_impls_and_coherence(fcu: &Fcu, exec: &FcuElabExecutor, roots: &[
             }
             // Rebase method binders after instantiating trait parameters.
             // An impl binder is universally quantified, never a wildcard.
+            let lifted_impl_subject =
+                semantic_pool::shift_bound(&fcu.pool, ThreadId::MAIN, impl_hdr.subject, 1, 0);
             let mut signature_types = |required, provided| {
                 let expected = trait_subst.apply(required, 1);
                 let actual = method_subst.apply(provided, 1);
@@ -1558,8 +1560,20 @@ fn verify_trait_impls_and_coherence(fcu: &Fcu, exec: &FcuElabExecutor, roots: &[
                     return (expected, actual);
                 }
                 (
-                    crate::sigs::normalize_error_result_rec(exec, &mut pt, expected, 0),
-                    crate::sigs::normalize_error_result_rec(exec, &mut pt, actual, 0),
+                    crate::sigs::normalize_error_result_with_self(
+                        exec,
+                        &mut pt,
+                        expected,
+                        Some(lifted_impl_subject),
+                        0,
+                    ),
+                    crate::sigs::normalize_error_result_with_self(
+                        exec,
+                        &mut pt,
+                        actual,
+                        Some(lifted_impl_subject),
+                        0,
+                    ),
                 )
             };
             let equivalent = |a, b| {

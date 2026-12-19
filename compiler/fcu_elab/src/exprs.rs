@@ -12635,6 +12635,7 @@ fn elaborate_call_expr(
                     let mut search_ty = inner_ty.core;
                     let mut target_method = None;
                     let mut selected_any_impl = false;
+                    let mut selected_subst_args: Option<SmallVec<[TermId; 4]>> = None;
                     for _ in 0..4 {
                         tr_scope.self_ty = Some(search_ty);
                         if let Ok(Some((_, ta))) = crate::sigs::eval_trait_application(
@@ -12711,6 +12712,12 @@ fn elaborate_call_expr(
                                                     .is_some_and(|m| m.name == method_sym)
                                                 {
                                                     target_method = Some(m_decl);
+                                                    selected_subst_args = Some(
+                                                        s.subst_args
+                                                            .iter()
+                                                            .map(|tr| tr.core)
+                                                            .collect(),
+                                                    );
                                                     break;
                                                 }
                                             }
@@ -12819,6 +12826,9 @@ fn elaborate_call_expr(
                             combined_clauses.extend_from_slice(&explicit_clause_terms);
                         } else if is_deriver_member {
                             combined_clauses.push(search_ty);
+                            combined_clauses.extend_from_slice(&explicit_clause_terms);
+                        } else if let Some(ref solved_impl) = selected_subst_args {
+                            combined_clauses.extend_from_slice(solved_impl);
                             combined_clauses.extend_from_slice(&explicit_clause_terms);
                         } else if !explicit_clause_terms.is_empty() {
                             if let Some(mp) = method_parent {
@@ -16413,9 +16423,14 @@ fn finish_decl_call_with_positionals(
                                 let coll_sym =
                                     elab.intern_sym("comptime_extended_variadic_collect");
                                 let target_inf = elab.inf.frozen(TypeRef::from_closed(target_ty));
-                                if let Some(coll_m) =
-                                    find_trait_method_for_receiver(exec, elab, target_inf, coll_sym)
-                                {
+                                let prev_ct = elab.modal.contains(UnitModalFlags::IN_COMPTIME);
+                                elab.modal |= UnitModalFlags::IN_COMPTIME;
+                                let coll_m_opt =
+                                    find_trait_method_for_receiver(exec, elab, target_inf, coll_sym);
+                                if !prev_ct {
+                                    elab.modal.remove(UnitModalFlags::IN_COMPTIME);
+                                }
+                                if let Some(coll_m) = coll_m_opt {
                                     let mut coll_clauses: SmallVec<[TermId; 4]> = SmallVec::new();
                                     if let Some(mp) =
                                         elab.pt.fcu.decls.meta(coll_m).and_then(|m| m.parent.get())
@@ -16555,9 +16570,14 @@ fn finish_decl_call_with_positionals(
                             if is_collector_candidate && use_comptime_collector {
                                 let coll_sym = elab.intern_sym("comptime_variadic_collect");
                                 let target_inf = elab.inf.frozen(TypeRef::from_closed(target_ty));
-                                if let Some(coll_m) =
-                                    find_trait_method_for_receiver(exec, elab, target_inf, coll_sym)
-                                {
+                                let prev_ct = elab.modal.contains(UnitModalFlags::IN_COMPTIME);
+                                elab.modal |= UnitModalFlags::IN_COMPTIME;
+                                let coll_m_opt =
+                                    find_trait_method_for_receiver(exec, elab, target_inf, coll_sym);
+                                if !prev_ct {
+                                    elab.modal.remove(UnitModalFlags::IN_COMPTIME);
+                                }
+                                if let Some(coll_m) = coll_m_opt {
                                     let mut coll_clauses: SmallVec<[TermId; 4]> = SmallVec::new();
                                     if let Some(mp) =
                                         elab.pt.fcu.decls.meta(coll_m).and_then(|m| m.parent.get())
@@ -16592,12 +16612,18 @@ fn finish_decl_call_with_positionals(
                                     );
                                 }
                                 let try_coll_sym = elab.intern_sym("comptime_try_variadic_collect");
-                                if let Some(coll_m) = find_trait_method_for_receiver(
+                                let prev_ct = elab.modal.contains(UnitModalFlags::IN_COMPTIME);
+                                elab.modal |= UnitModalFlags::IN_COMPTIME;
+                                let try_coll_m_opt = find_trait_method_for_receiver(
                                     exec,
                                     elab,
                                     target_inf,
                                     try_coll_sym,
-                                ) {
+                                );
+                                if !prev_ct {
+                                    elab.modal.remove(UnitModalFlags::IN_COMPTIME);
+                                }
+                                if let Some(coll_m) = try_coll_m_opt {
                                     let mut coll_clauses: SmallVec<[TermId; 4]> = SmallVec::new();
                                     if let Some(mp) =
                                         elab.pt.fcu.decls.meta(coll_m).and_then(|m| m.parent.get())
