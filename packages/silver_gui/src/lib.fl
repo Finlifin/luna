@@ -191,3 +191,7 @@ pub mod feedback;
 pub use feedback.DragGesture;
 
 pub use silver_draw.{PathStroke, StrokePattern}
+
+pub mod material;
+
+pub use material.{FloatingPanel, GlassPanel, ImageBackground, Material}

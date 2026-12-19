@@ -192,13 +192,14 @@ void main(){
     float u=uvMesh.x,v=uvMesh.y;
     vec3 end=linearize(unpackUnorm4x8(s.meta.z).bgr);
     vec3 c=mix(mix(s.ink.rgb,s.endInk.rgb,u),mix(s.points.rgb,end,u),v*v);
-    if(s.meta.w!=0u){
+    if((s.meta.w&0x80000000u)!=0u){
       float dx=(u-0.5)*2.0,k=(1.0-dx*dx)*v*v*v;
       c=mix(c,linearize(unpackUnorm4x8(s.meta.w).bgr),k*k);
     }
     // Match MeshGradient.sample_edge, including the local integer noise seed.
     if(s.points.w>0.0 || s.ink.a>0.0){
-      uvec2 xy=uvec2(max(p-s.box.xy,vec2(0.0)));
+      float cell=float(1u+(s.meta.z>>30)+4u*((s.meta.w>>30)&1u));
+      uvec2 xy=uvec2(max(p-s.box.xy,vec2(0.0))/cell);
       uint key=xy.x*0x9E3779B1u+xy.y*0x85EBCA77u;
       uint bits=(key^(key>>16))*0xC2B2AE3Du;
       float n=float(bits>>8)/16777216.0,n2=n*n;
@@ -206,9 +207,11 @@ void main(){
       c=mix(c,vec3(1.0),n2*n2*n2*clamp(s.ink.a,0.0,1.0));
     }
     if(s.endInk.a>0.0){
-      float inset=max(-d,0.0)*110.0/min(s.box.z,s.box.w);
-      float light=0.78/(1.0+inset*inset)+0.22/(1.0+0.05*inset*inset);
-      c=mix(c,vec3(1.0),light*clamp(s.endInk.a,0.0,1.0));
+      float width=float(max(1u,(s.meta.z>>24)&63u));
+      float tail=float((s.meta.w>>24)&63u)*0.02;
+      float inset=max(-d,0.0)*(1760.0/width)/min(s.box.z,s.box.w);
+      float light=(1.0-tail)/(1.0+inset*inset)+tail/(1.0+0.05*inset*inset);
+      c=mix(c,linearize(unpackUnorm4x8(uint(s.params.w)).bgr),light*clamp(s.endInk.a,0.0,1.0));
     }
     ink=vec4(c,1.0);
  }

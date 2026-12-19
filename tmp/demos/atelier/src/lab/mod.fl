@@ -109,6 +109,9 @@ impl Lab {
         }
     }
 
+    fn blur(*self) -> f32 = self.sport.blur.*;
+    fn bend(*self) -> f32 = self.sport.bend.*;
+
     fn panel(*self, index: usize) -> #[theme_ctx] UiNode {
         self.sport.floating_panel(self.icons.*)#
     }
@@ -175,7 +178,21 @@ impl MountableView<usize, u32> for Lab {
             let icons = self.icons.*;
             var sport = self.sport.*;
             let panel = scope.bind(201usize, Lab.panel);
-            let view = sport.view(icons, panel)#;
+            let blur =
+                scope
+                    .value(
+                        201usize,
+                        silver_gui.slider { sport.blur, tag: 205u32, width: 128px, height: 30px, bg: linear_rgb(MINT) }#.named("Blur"),
+                        Lab.blur,
+                    );
+            let bend =
+                scope
+                    .value(
+                        201usize,
+                        silver_gui.slider { sport.bend, tag: 206u32, width: 128px, height: 30px, bg: linear_rgb(MINT) }#.named("Refraction"),
+                        Lab.bend,
+                    );
+            let view = sport.view(icons, panel, blur, bend)#;
             return vbox { width: 1040px, height: 760px, bg: linear_rgb(BG), bar, view }
         }
         let body = if self.page.* == 3usize {
@@ -341,7 +358,7 @@ impl MountableView<usize, u32> for Lab {
             },
             .value_changed(id, v) => {
                 self.sport.adjust(id, v);
-                if id == 204u32 {
+                if id >= 204u32 and id <= 206u32 {
                     s.publish(201usize);
                 } else {
                     s.refresh();

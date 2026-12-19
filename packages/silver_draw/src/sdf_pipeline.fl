@@ -491,6 +491,7 @@ impl SdfInstanceBatch {
                             var ca = [0.0f32, 0.0f32, 0.0f32, 0.0f32];
                             var cb = [0.0f32, 0.0f32, 0.0f32, 0.0f32];
                             var gp = [0.0f32, 0.0f32, 0.0f32, 0.0f32];
+                            var material = pres.opacity;
                             var bottom = 0u32;
                             var glow = 0u32;
                             q.fill match {
@@ -501,10 +502,18 @@ impl SdfInstanceBatch {
                                     ca = color_to_vec4(LinearColor.from_hex(m.top_left, m.white_grain));
                                     cb = color_to_vec4(LinearColor.from_hex(m.top_right, m.halo));
                                     gp = color_to_vec4(LinearColor.from_hex(m.bottom_left, m.grain));
-                                    bottom = m.bottom_right;
+
+                                    -- The high bytes are unused by the two RGB colors.
+                                    -- Preserve the 144-byte instance and both filter lanes.
+                                    let grain = (m.grain_px.max(1u8).min(8u8) - 1u8).as(u32);
+                                    let tail = m.halo_tail.min(50u8).as(u32);
+                                    let width = m.halo_width.max(1u8).min(63u8).as(u32);
+                                    bottom = builtin.math.bit_and(m.bottom_right, 0xFFFFFFu32) + width * 16777216u32 + grain % 4u32 * 1073741824u32;
+                                    glow = tail * 16777216u32 + grain / 4u32 * 1073741824u32;
                                     if m.glow is rgb? do {
-                                        glow = bit_or(rgb, 0xFF000000u32);
+                                        glow += 2147483648u32 + builtin.math.bit_and(rgb, 0xFFFFFFu32);
                                     }
+                                    material = builtin.math.bit_and(m.halo_color, 0xFFFFFFu32).as(f32);
                                 },
                                 .solid(c) => {
                                     if layer == 0u32 and flags == 0u32 and not qf.dma_surface and c.a == 1.0f32 and pres.opacity == 1.0f32 {
@@ -560,7 +569,7 @@ impl SdfInstanceBatch {
                                         border_color: color_to_vec4(q.border_color),
                                         clip_rect: clip,
                                         grad_pts: gp,
-                                        params: [if qf.has_border { q.border_width } else { 0.0f32 }, filter.blur, filter.refraction, pres.opacity],
+                                        params: [if qf.has_border { q.border_width } else { 0.0f32 }, filter.blur, filter.refraction, material],
                                         meta: [kind, flags, bottom, glow],
                                     },
                                 );

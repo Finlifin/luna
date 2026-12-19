@@ -40,4 +40,4 @@ pub use week.{WeekPicker, WeekRange, date_range_navigator}
 
 pub mod metrics;
 
-pub use metrics.MetricCard;
+pub use metrics.{MetricCard, MetricGroup, RulerSlider, comparison}

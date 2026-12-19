@@ -369,3 +369,25 @@ test monochrome_odd_levels_damage_and_tint {
     canvas.blit_luma(atlas.ref, rect, 0.0f32, image.paint(uv, .light = 0xFF0000u32));
     check(canvas.pixel_srgb(3u32, 2u32)[0].* == 240u8 and canvas.pixel_srgb(3u32, 2u32)[1].* == 0u8);
 }
+
+test custom_mesh_grain_and_halo {
+    let gradient = color.MeshGradient {
+        top_left: 0u32,
+        top_right: 0u32,
+        bottom_left: 0u32,
+        bottom_right: 0u32,
+        halo: 1.0f32,
+        halo_color: 0xFF0000u32,
+        white_grain: 0.12f32,
+        grain_px: 3u8,
+    }
+    let a = gradient.prepare();
+    let edge = a.sample_edge(0.5f32, 0.5f32, 0.5f32, 0.5f32, 0.0f32);
+    check(edge.r > 0.99f32 and edge.g < 0.001f32 and edge.b < 0.001f32);
+    let near = a.sample_edge(0.5f32, 0.5f32, 1.5f32, 1.5f32, 0.05f32);
+    let same = a.sample_edge(0.5f32, 0.5f32, 2.5f32, 2.5f32, 0.05f32);
+    check(near.r == same.r and near.r < edge.r);
+    var wide = gradient;
+    wide.halo_width = 32u8;
+    check(wide.prepare().sample_edge(0.5f32, 0.5f32, 1.5f32, 1.5f32, 0.05f32).r > near.r);
+}

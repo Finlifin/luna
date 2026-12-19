@@ -45,40 +45,8 @@ fn unit(i: usize) -> str =
 fn value(v: u32, i: usize) -> String = std.fmt.format("{}.{} {}", v / 10u32, v % 10u32, unit(i));
 
 fn swatch(i: usize) -> FillStyle {
-    let colors =
-        [
-            MeshGradient {
-                top_left: 0x101C30u32,
-                top_right: 0x14182Bu32,
-                bottom_left: 0x266073u32,
-                bottom_right: 0x936B8Bu32,
-                glow: 0x68E7F2u32,
-                grain: 0.40f32,
-                white_grain: 0.036f32,
-                halo: 0.67f32,
-            },
-            MeshGradient {
-                top_left: 0x953795u32,
-                top_right: 0xEA539Au32,
-                bottom_left: 0xFF9B6Au32,
-                bottom_right: 0xA64061u32,
-                glow: 0x513F3Bu32,
-                grain: 0.31f32,
-                white_grain: 0.054f32,
-                halo: 0.78f32,
-            },
-            MeshGradient {
-                top_left: 0x292E53u32,
-                top_right: 0x423886u32,
-                bottom_left: 0x86CBE4u32,
-                bottom_right: 0xD397E2u32,
-                glow: 0x5C7BCFu32,
-                grain: 0.31f32,
-                white_grain: 0.054f32,
-                halo: 0.78f32,
-            },
-        ];
-    FillStyle.mesh(colors[i].*)
+    let materials = [silver_gui.Material.ocean, silver_gui.Material.sunset, silver_gui.Material.twilight];
+    materials[i].*.fill()
 }
 
 impl Week {

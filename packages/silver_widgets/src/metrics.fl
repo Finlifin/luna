@@ -36,3 +36,104 @@ impl MetricCard {
             .motion(silver_gui.feedback.press(.rail = true))
     }
 }
+
+pub struct MetricGroup {
+    pub width: f32,
+    pub height: f32,
+    pub label_width: f32,
+    pub label_ink: u32 = 0xD1D4DBu32,
+}
+
+derive Clone, Copy for MetricGroup;
+
+impl MetricGroup {
+    pub fn row(self, name: str, value: str, unit: str, ink: u32) -> #[theme_ctx] UiNode {
+        let suffix = (unit.byte_length().as(f32) * 7.0f32 + 6.0f32).min((self.width - self.label_width).max(0.0f32));
+        hbox {
+            width: px(self.width),
+            height: 30px,
+            align_items: AlignItems.baseline,
+            compact.caption(name, self.label_width, 30.0f32, .size = 14u16, .color = self.label_ink, .ellipsis = true)#,
+            compact.caption(value, self.width - self.label_width - suffix, 28.0f32, .size = 15u16, .align = 1.0f32, .color = ink, .tabular = true)#,
+            compact.caption(unit, suffix, 26.0f32, .size = 12u16, .align = 1.0f32, .color = ink)#,
+        }
+    }
+
+    pub fn view(self, title: str, rows: UiChildren) -> #[theme_ctx] &rows UiNode {
+        vbox { width: px(self.width), height: px(self.height), compact.caption(title, self.width, 38.0f32, .size = 17u16)#, rows }
+    }
+}
+
+pub fn comparison(width: f32, height: f32, before: UiNode, after: UiNode, .divider: f32 = 40.0f32) -> #[theme_ctx] &before &after UiNode {
+    hbox { width: px(width), height: px(height), before, compact.caption("→", divider, height, .align = 0.5f32, .size = 18u16)#, after }
+}
+
+use silver_gui.style.linear_rgb;
+use silver_gui.{BezierPrimitive, Vec2, WideTrack, wide_slider}
+
+pub struct RulerSlider {
+    pub width: f32,
+    pub intervals: u16,
+    pub major: u16 = 5u16,
+    pub steps: u16 = 0u16,
+    pub accent: u32,
+    pub ink: u32,
+}
+
+derive Clone, Copy for RulerSlider;
+
+impl RulerSlider {
+    pub pure fn snap(self, value: f32) -> f32 {
+        let n = self.steps.as(f32);
+        let v = value.max(0.0f32).min(1.0f32);
+        if self.steps == 0u16 { v } else { (v * n).round() / n }
+    }
+
+    pub fn view(self, tag: u32, value: f32, name: str, formatted: str) -> #[theme_ctx] UiNode {
+        let n = self.intervals.max(1u16).as(usize);
+        let step = if self.steps > 0u16 { 1.0f32 / self.steps.as(f32) } else { 0.01f32 }
+        var ticks = Vec<BezierPrimitive>.with_capacity(n + 1usize);
+        for i in 0usize..(n + 1usize) {
+            let large = i % self.major.max(1u16).as(usize) == 0usize;
+            let half = if large { 6.0f32 } else { 2.0f32 }
+            let x = 1.0f32 + (self.width - 2.0f32) * i.as(f32) / n.as(f32);
+            ticks
+                .push(
+                    BezierPrimitive {
+                        a: Vec2.new(x, 16.0f32 - half),
+                        b: Vec2.new(x, 16.0f32),
+                        c: Vec2.new(x, 16.0f32 + half),
+                        stroke_width: 2.0f32,
+                        color: linear_rgb(self.ink).with_alpha(if large { 0.75f32 } else { 0.35f32 }),
+                    },
+                );
+        }
+        vbox {
+            width: px(self.width),
+            height: 72px,
+            hbox {
+                width: px(self.width),
+                height: 26px,
+                align_items: AlignItems.baseline,
+                compact.caption(name, self.width * 0.7f32, 26.0f32, .size = 14u16, .color = 0xD1D4DBu32)#,
+                compact.caption(formatted, self.width * 0.3f32, 22.0f32, .align = 1.0f32, .color = self.accent, .size = 18u16, .tabular = true)#,
+            },
+            wide_slider {
+                self.snap(value),
+                tag: tag,
+                width: px(self.width),
+                height: 14px,
+                radius: 7.0f32,
+                track: WideTrack { opacity: 0.16f32, key_step: step },
+                bg: linear_rgb(self.accent).with_alpha(0.76f32),
+            }#
+                .named(name),
+            hbox { width: px(self.width), height: 32px }.strokes(ticks),
+        }
+    }
+}
+
+test ruler_snaps_endpoints {
+    let ruler = RulerSlider { width: 320.0f32, intervals: 20u16, steps: 4u16, ink: 0u32, accent: 1u32 }
+    assert(ruler.snap(0.41f32) == 0.5f32 and ruler.snap(-1.0f32) == 0.0f32 and ruler.snap(1.2f32) == 1.0f32);
+}

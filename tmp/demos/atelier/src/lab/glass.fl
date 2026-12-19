@@ -3,8 +3,10 @@
 use lab.{DIM, INK, Icons, MINT, PEACH}
 use silver_gui.style.linear_rgb;
 use silver_gui.{AlignItems, LogicalInsets, Rect, UiChildren, UiNode, Vec2, WideTrack, hbox, svg_button, theme_ctx, vbox, wide_slider}
+use silver_gui.{BackdropFilter, FloatingPanel, GlassPanel, ImageBackground, Size}
 use silver_widgets.compact;
 use silver_widgets.widgets.px;
+use silver_widgets.{MetricGroup, RulerSlider, comparison}
 use std.prelude.*;
 
 struct Sport {
@@ -19,36 +21,31 @@ struct Sport {
 
 derive Clone, Copy for Sport;
 
-fn metric(name: str, value: u32, unit: str, color: u32) -> #[theme_ctx] UiNode {
-    let data = std.fmt.format("{} {}", value, unit);
-    hbox {
-        width: 184px,
-        height: 30px,
-        compact.caption(name, 85.0f32, 30.0f32, .color = 0xD1D4DBu32, .size = 14u16)#,
-        compact.caption(data.as_str(), 99.0f32, 30.0f32, .align = 1.0f32, .color = color)#,
-    }
-}
-
 fn stats(value: u32, goal: bool) -> #[theme_ctx] UiNode {
     let ink = if goal { MINT } else { PEACH }
-    vbox {
-        width: 184px,
-        height: 158px,
-        compact.caption(if goal { "Potential" } else { "Shot speed" }, 184.0f32, 38.0f32, .size = 17u16)#,
-        metric("Pace", value, "km/h", ink)#,
-        metric("Spin", value * 16u32 + 16u32, "rpm", ink)#,
-        metric("Center hit", 54u32 + value / 2u32, "%", INK)#,
-        metric("Stability", 45u32 + value / 2u32, "%", INK)#,
-    }
+    let group = MetricGroup { width: 184.0f32, height: 158.0f32, label_width: 85.0f32 }
+    var rows = UiChildren.new();
+    rows.push(group.row("Pace", std.fmt.format("{}", value).as_str(), "km/h", ink)#);
+    rows.push(group.row("Spin", std.fmt.format("{}", value * 16u32 + 16u32).as_str(), "rpm", ink)#);
+    rows.push(group.row("Center hit", std.fmt.format("{}", 54u32 + value / 2u32).as_str(), "%", INK)#);
+    rows.push(group.row("Stability", std.fmt.format("{}", 45u32 + value / 2u32).as_str(), "%", INK)#);
+    group.view(if goal { "Potential" } else { "Shot speed" }, rows)#
 }
 
 impl Sport {
-    -- Use the same image transform for the court and for the rounded crop
-    -- under the lens. Only the crop samples coarser levels and bends the edge.
-    fn crop(*self, x: f32, y: f32, width: f32, height: f32) -> Rect {
+    fn ruler() -> RulerSlider = RulerSlider { width: 408.0f32, intervals: 40u16, steps: 100u16, ink: INK, accent: MINT }
+    fn bounds() -> FloatingPanel = FloatingPanel { area: Rect.new(8.0f32, 8.0f32, 1024.0f32, 584.0f32), size: Size.new(476.0f32, 390.0f32) }
+
+    fn background(*self, icons: Icons) -> ImageBackground {
         let zoom = [1.0f32, 0.88f32, 0.78f32];
         let k = zoom[self.shot.*].*;
-        Rect.new(0.14f32 * (1.0f32 - k) + k * x / 1040.0f32, 0.27f32 * (1.0f32 - k) + k * y / 692.0f32, k * width / 1040.0f32, k * height / 692.0f32)
+        ImageBackground {
+            image: icons.court.unwrap(),
+            area: Rect.new(0.0f32, 0.0f32, 1040.0f32, 692.0f32),
+            crop: Rect.new(0.14f32 * (1.0f32 - k), 0.27f32 * (1.0f32 - k), k, k),
+            dark: if self.clay.* { 0x160E0Cu32 } else { 0x010204u32 },
+            light: if self.clay.* { 0xFFB286u32 } else { 0xFAFBFCu32 },
+        }
     }
 
     fn action(*self, id: u32) {
@@ -64,7 +61,7 @@ impl Sport {
 
     fn adjust(*self, id: u32, v: f32) {
         if id == 204u32 {
-            self.angle.* = v;
+            self.angle.* = Self.ruler().snap(v);
         }
         if id == 205u32 {
             self.blur.* = v;
@@ -75,34 +72,22 @@ impl Sport {
     }
 
     fn pan(*self, delta: Vec2) {
-        self.x.* = (self.x.* + delta.x).max(8.0f32).min(556.0f32);
-        self.y.* = (self.y.* + delta.y).max(8.0f32).min(202.0f32);
+        let rect = Self.bounds().position(Vec2.new(self.x.*, self.y.*).add(delta));
+        self.x.* = rect.x;
+        self.y.* = rect.y;
     }
 
     fn panel(*self, icons: Icons) -> #[theme_ctx] UiNode {
-        let source = self.crop(self.x.*, self.y.*, 476.0f32, 390.0f32);
-        let lens =
-            icons
-                .court
-                .unwrap()
-                .paint(
-                    source,
-                    .radius = self.blur.* * 86.0f32,
-                    .bend = self.bend.* * 41.0f32,
-                    .dark = if self.clay.* { 0x21191Au32 } else { 0x151619u32 },
-                    .light = if self.clay.* { 0x9A6C58u32 } else { 0xACAFB6u32 },
-                );
+        let lens = GlassPanel {
+            filter: BackdropFilter { blur: self.blur.* * 86.0f32, refraction: self.bend.* * 41.0f32 },
+            dark: if self.clay.* { 0x21191Au32 } else { 0x151619u32 },
+            light: if self.clay.* { 0x9A6C58u32 } else { 0xACAFB6u32 },
+        }
         let angle = (self.angle.* * 100.0f32).round().as(u32);
         let value = 43u32 + angle / 2u32;
         let angle_text = std.fmt.format("{}°", angle);
         let names = ["Forehand", "Backhand", "Serve"];
-        var ticks = UiChildren.new();
-        for i in 0usize..41usize {
-            let large = i % 5usize == 0usize;
-            let h = if large { 14.0f32 } else { 6.0f32 }
-            ticks.push(hbox { width: 2px, height: px(h), radius: 1.0f32, bg: linear_rgb(INK).with_alpha(if large { 0.75f32 } else { 0.35f32 }) });
-        }
-        vbox {
+        let content = vbox {
             width: 476px,
             height: 390px,
             tag: 201u32,
@@ -126,50 +111,18 @@ impl Sport {
                     .motion(silver_gui.feedback.press()),
             },
             hbox { height: 20px },
-            hbox {
-                width: 408px,
-                height: 26px,
-                compact.caption("Contact angle", 316.0f32, 26.0f32, .size = 14u16, .color = 0xD1D4DBu32)#,
-                compact.caption(angle_text.as_str(), 92.0f32, 26.0f32, .color = MINT, .align = 1.0f32, .size = 18u16)#,
-            },
-            wide_slider {
-                self.angle.*,
-                tag: 204u32,
-                width: 408px,
-                height: 14px,
-                radius: 7.0f32,
-                track: WideTrack { opacity: 0.16f32 },
-                bg: linear_rgb(MINT).with_alpha(0.76f32),
-            }#
-                .named("Contact angle"),
-            hbox { width: 408px, height: 32px, align_items: AlignItems.center, gap: 8.15f32, ticks },
+            Self.ruler().view(204u32, self.angle.*, "Contact angle", angle_text.as_str())#,
             hbox { height: 20px },
-            hbox {
-                width: 408px,
-                height: 158px,
-                stats(value, false)#,
-                compact.caption("→", 40.0f32, 158.0f32, .align = 0.5f32, .size = 18u16)#,
-                stats((value + 15u32).min(92u32), true)#,
-            },
+            comparison(408.0f32, 158.0f32, stats(value, false)#, stats((value + 15u32).min(92u32), true)#)#,
         }
-            .monochrome(lens)
-            .named("Move analysis card")
+        lens.apply(content, Self.bounds().position(Vec2.new(self.x.*, self.y.*)), .background = self.background(icons)).named("Move analysis card")
     }
 
     fn floating_panel(*self, icons: Icons) -> #[theme_ctx] UiNode {
-        silver_gui.positioned(self.x.*, self.y.*, 476.0f32, 390.0f32, self.panel(icons)#)
+        Self.bounds().view(Vec2.new(self.x.*, self.y.*), self.panel(icons)#)
     }
 
-    fn view(*self, icons: Icons, panel: UiNode) -> #[theme_ctx] &panel UiNode {
-        let photo =
-            icons
-                .court
-                .unwrap()
-                .paint(
-                    self.crop(0.0f32, 0.0f32, 1040.0f32, 692.0f32),
-                    .dark = if self.clay.* { 0x160E0Cu32 } else { 0x010204u32 },
-                    .light = if self.clay.* { 0xFFB286u32 } else { 0xFAFBFCu32 },
-                );
+    fn view(*self, icons: Icons, panel: UiNode, blur: UiNode, bend: UiNode) -> #[theme_ctx] &panel &blur &bend UiNode {
         let controls = hbox {
             width: 764px,
             height: 64px,
@@ -180,13 +133,19 @@ impl Sport {
             bg: linear_rgb(0x191A1Cu32),
             compact.action(203u32, if self.clay.* { "Clay tone  ↗" } else { "Mono  ↗" }, 122.0f32, .bg = 0x303239u32)#,
             compact.caption("Blur", 38.0f32, 34.0f32, .size = 14u16)#,
-            silver_gui.slider { self.blur.*, tag: 205u32, width: 128px, height: 30px, bg: linear_rgb(MINT) }#.named("Blur"),
+            blur,
             compact.caption("Refraction", 78.0f32, 34.0f32, .size = 14u16)#,
-            silver_gui.slider { self.bend.*, tag: 206u32, width: 128px, height: 30px, bg: linear_rgb(MINT) }#.named("Refraction"),
+            bend,
             compact.caption("Drag the card", 136.0f32, 34.0f32, .size = 14u16, .color = DIM, .align = 1.0f32)#,
         }
-        silver_gui.stack { width: 1040px, height: 692px, clip: true, panel, silver_gui.positioned(138.0f32, 600.0f32, 764.0f32, 64.0f32, controls) }
-            .monochrome(photo)
+        let scene = silver_gui.stack {
+            width: 1040px,
+            height: 692px,
+            clip: true,
+            panel,
+            silver_gui.positioned(138.0f32, 600.0f32, 764.0f32, 64.0f32, controls),
+        }
+        self.background(icons).apply(scene)
     }
 }
 

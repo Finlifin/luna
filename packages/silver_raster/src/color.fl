@@ -111,6 +111,14 @@ pub struct MeshGradient {
     -- Peak white mix for sparse highlights and the inward edge falloff.
     pub white_grain: f32 = 0.0f32,
     pub halo: f32 = 0.0f32,
+
+    -- Noise cell side in pixels (1..8). Halo width is measured in
+    -- sixteenths of the default falloff distance (1..63). Tail is the
+    -- proportion of the broad component in steps of two percent (0..50).
+    pub grain_px: u8 = 1u8,
+    pub halo_width: u8 = 16u8,
+    pub halo_tail: u8 = 11u8,
+    pub halo_color: u32 = 0xFFFFFFu32,
 }
 
 derive Clone, Copy, Eq, Debug for MeshGradient;
@@ -138,6 +146,10 @@ impl MeshGradient {
             grain: f32_clamp(self.grain, 0.0f32, 1.0f32),
             white_grain: f32_clamp(self.white_grain, 0.0f32, 1.0f32),
             halo: f32_clamp(self.halo, 0.0f32, 1.0f32),
+            grain_px: self.grain_px.max(1u8).min(8u8).as(f32),
+            halo_scale: 1760.0f32 / self.halo_width.max(1u8).min(63u8).as(f32),
+            halo_tail: self.halo_tail.min(50u8).as(f32) * 0.02f32,
+            halo_color: LinearColor.from_hex(self.halo_color, 1.0f32),
         }
     }
 }
@@ -151,6 +163,10 @@ pub struct PreparedMesh {
     grain: f32,
     white_grain: f32,
     halo: f32,
+    grain_px: f32,
+    halo_scale: f32,
+    halo_tail: f32,
+    halo_color: LinearColor,
 }
 
 derive Clone, Copy for PreparedMesh;
@@ -168,7 +184,11 @@ impl PreparedMesh {
             color = blend(color, rgb, k * k);
         }
         if self.grain > 0.0f32 or self.white_grain > 0.0f32 {
-            let key = x.max(0.0f32).as(u32).wrapping_mul(0x9E3779B1u32).wrapping_add(y.max(0.0f32).as(u32).wrapping_mul(0x85EBCA77u32));
+            let key =
+                (x.max(0.0f32) / self.grain_px)
+                    .as(u32)
+                    .wrapping_mul(0x9E3779B1u32)
+                    .wrapping_add((y.max(0.0f32) / self.grain_px).as(u32).wrapping_mul(0x85EBCA77u32));
             let bits = builtin.math.bit_xor(key, key.wrapping_shr(16u32)).wrapping_mul(0xC2B2AE3Du32);
             let n = bits.wrapping_shr(8u32).as(f32) / 16777216.0f32;
             let t = (n - 0.5f32) * self.grain;
@@ -177,9 +197,9 @@ impl PreparedMesh {
             color = blend(color, LinearColor.new(1.0f32, 1.0f32, 1.0f32, 1.0f32), n2 * n2 * n2 * self.white_grain);
         }
         if self.halo > 0.0f32 {
-            let d = inset.max(0.0f32) * 110.0f32;
-            let light = 0.78f32 / (1.0f32 + d * d) + 0.22f32 / (1.0f32 + 0.05f32 * d * d);
-            color = blend(color, LinearColor.new(1.0f32, 1.0f32, 1.0f32, 1.0f32), light * self.halo);
+            let d = inset.max(0.0f32) * self.halo_scale;
+            let light = (1.0f32 - self.halo_tail) / (1.0f32 + d * d) + self.halo_tail / (1.0f32 + 0.05f32 * d * d);
+            color = blend(color, self.halo_color, light * self.halo);
         }
         color
     }
