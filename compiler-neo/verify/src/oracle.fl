@@ -131,6 +131,13 @@ impl Draft {
         }
     }
 
+    fn has_outcomes(*self) -> bool {
+        for i in 0usize..self.facts.len() {
+            return true while not (self.facts.get(i).unwrap().action matches .separated or .returned);
+        }
+        false
+    }
+
     fn from_declaration(fc: *Fcu<>, id: DeclId) -> !VerifyErr Self {
         let sig = Signature.read(fc, id)!;
         Self.from_signature(fc, sig, id)
@@ -181,10 +188,23 @@ impl Draft {
             -- Never widen an explicit implementation return constraint.
             d.decode(words.as_slice(), .spec_projection = true)!;
         }
-        var explicit = false;
-        for i in 0usize..d.facts.len() {
-            explicit = explicit or not (d.facts.get(i).unwrap().action matches .separated or .returned);
+
+        -- A concrete member without its own outcomes is still bound
+        -- by the trait contract checked for this exact implementation.
+        -- Keep its own result and preconditions. An absent specialization
+        -- carries no such evidence and keeps the signature default.
+        if not method_bound and not sig.pure_call and not d.has_outcomes() {
+            if fc.decls.contract_words(id, .trait_bound = true) is bound? do {
+                var applied = Self { behavior: d.behavior }
+                applied.decode(bound.as_slice(), .spec_projection = true)!;
+                for i in 0usize..applied.facts.len() {
+                    let fact = applied.facts.get(i).unwrap();
+                    continue while fact.action == .separated;
+                    d.facts.push(fact);
+                }
+            }
         }
+        let explicit = d.has_outcomes();
         let implicit_p4 = sig.pure_call and not (method_bound and sig.comptime_phase);
         d.default_bound = not explicit and not implicit_p4;
 

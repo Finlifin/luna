@@ -1159,3 +1159,31 @@ test effect_overrides_apply_only_to_the_trait_method_being_checked {
         }
     }
 }
+
+test concrete_calls_use_the_selected_spec_effect_without_inventing_writes {
+    let path = std.fmt.format("/tmp/luna-spec-call-{}.fl", std.process.id());
+    let req = requests.SemanticRequest {
+        path: path.as_str(),
+        sysroot: "compiler-neo/driver/fixtures/wave5/sysroot",
+    }
+    let defs =
+        "struct Holder { v:u32, } const SLOT:Holder = Holder { v:5u32 } const PTR:*Holder = SLOT.ref; "
+        "trait Sink { spec fn bound(*self) -> MemoryEffect { write(self'refcell) } "
+        "fn touch(*self) where outcomes Self.as(Sink).bound(self); } "
+        "impl Sink for Holder { spec fn bound(*self) -> MemoryEffect { ";
+    let call = " } fn touch(*self) {} } pub fn run() { PTR.touch(); }";
+    var engine = DriverEngine<>.new(SessionOptions.default_options());
+
+    let bad = std.fmt.format("{}{}{}", defs, "write(self'refcell)", call);
+    engine.set_overlay(req.path, bad.as_str()).unwrap();
+    let rejected = engine.execute_semantic(.check_cmd, req).unwrap();
+    std.panic.assert_eq(rejected.exit_code, 1i32);
+    std.panic.assert_eq(rejected.diagnostics.len(), 1usize);
+    std.panic.assert_eq(rejected.diagnostics[0usize].code.*.number, 7301u16);
+
+    let good = std.fmt.format("{}{}{}", defs, "read(self'refcell)", call);
+    engine.set_overlay(req.path, good.as_str()).unwrap();
+    let accepted = engine.execute_semantic(.check_cmd, req).unwrap();
+    std.panic.assert_eq(accepted.exit_code, 0i32);
+    std.panic.assert(accepted.diagnostics.is_empty());
+}
