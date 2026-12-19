@@ -1,6 +1,7 @@
 use data.{Sheet, sample}
 use editor.Editor;
 use editor.layout.{CELL, INSPECT, mount}
+use silver_gui.EditableModel;
 use std.prelude.*;
 
 test ledger_layout {
@@ -167,4 +168,17 @@ test mounted_grid_updates_only_subscribed_coordinates {
     }
     assert(mounted.scope.cell_updates() == 1u64 + (data.ROWS * data.COLS).as(u64));
     assert(app.layout_passes() == layouts and app.allocated_slots() == slots);
+}
+
+test projected_csv_edit_and_selection {
+    var sheet = data.Sheet.open("z,1\na,2\nb,3\n").unwrap();
+    var order = silver_gui.RowMap.flat(sheet.ref, .sort = silver_gui.SortColumn { index: 0usize }).unwrap();
+    var selection = silver_gui.SelectionModel.new();
+    assert(selection.select(order.ref, 0usize, .replace));
+    let row = order.row(0usize).unwrap();
+    assert(row.source == 1usize);
+    assert(sheet.set_cell(row.source, 0usize, "new"));
+    assert(order.stale(sheet.ref) and selection.contains(row.key));
+    assert(sheet.revert(false) and sheet.current() == "a");
+    assert(not order.stale(sheet.ref));
 }

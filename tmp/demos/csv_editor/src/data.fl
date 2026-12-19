@@ -1,5 +1,5 @@
 use csv_kit.{CsvTable, parse_csv}
-use silver_gui.VirtualGrid;
+use silver_gui.{EditableModel, VirtualGrid}
 use std.prelude.*;
 
 const ROWS: usize = 16usize;
@@ -23,6 +23,14 @@ struct Sheet {
     revision: u64,
     serial: u64,
     saved: u64,
+}
+
+impl silver_gui.ItemModel for Sheet {
+    fn rows(*self) -> usize = self.table.row_count();
+    fn columns(*self) -> usize = self.columns.*;
+    fn key(*self, row: usize) -> u64 = row.as(u64);
+    fn revision(*self) -> u64 = self.revision.*;
+    fn cell(*self, row: usize, column: usize) -> &self ?str = self.table.get(row, column);
 }
 
 impl Sheet {
@@ -72,18 +80,7 @@ impl Sheet {
     }
 
     fn replace(*self, value: str) -> bool {
-        let old = String.from_str(self.current());
-        return true while old.equals_str(value);
-        let ok = self.table.replace_cell(self.row.*, self.col.*, value)! {
-            _ => return false,
-        }
-        return false while not ok;
-        self.viewport.invalidate(self.row.*, self.col.*);
-        self.undo.push(Change { row: self.row.*, col: self.col.*, value: old, revision: self.revision.* });
-        self.redo.clear();
-        self.serial.* += 1u64;
-        self.revision.* = self.serial.*;
-        true
+        self.set_cell(self.row.*, self.col.*, value)
     }
 
     fn revert(*self, forward: bool) -> bool {
@@ -184,4 +181,25 @@ fn preview(text: str, limit: usize) -> String {
         count += 1usize;
     }
     out
+}
+
+impl silver_gui.EditableModel for Sheet {
+    fn set_cell(*self, row: usize, column: usize, value: str) -> bool
+    where
+        outcomes modify(self) and kill(self) and read(value) and read(.heap) and write(.heap) and kill(.heap) and system(),
+    {
+        let current? = self.table.get(row, column) else { return false; }
+        let old = String.from_str(current);
+        return true while old.equals_str(value);
+        let ok = self.table.replace_cell(row, column, value)! {
+            _ => return false,
+        }
+        return false while not ok;
+        self.viewport.invalidate(row, column);
+        self.undo.push(Change { row: row, col: column, value: old, revision: self.revision.* });
+        self.redo.clear();
+        self.serial.* += 1u64;
+        self.revision.* = self.serial.*;
+        true
+    }
 }

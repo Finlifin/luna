@@ -1541,6 +1541,7 @@ impl SilverApp {
                             or role == .menu_item
                             or role == .tab
                             or role == .list_item
+                            or role == .row
                     {
                         return KeyResponse.activate(tag);
                     }
@@ -1553,7 +1554,7 @@ impl SilverApp {
         if not mods.ctrl and not mods.alt and (key == .down or key == .up or key == .left or key == .right) {
             if self.focused.* is id? do {
                 let role = self.role_of(id);
-                if role == .radio or role == .tab or role == .menu_item or role == .list_item {
+                if role == .radio or role == .tab or role == .menu_item or role == .list_item or role == .row {
                     return KeyResponse.focus(self.focus_next(.reverse = key == .up or key == .left));
                 }
             }

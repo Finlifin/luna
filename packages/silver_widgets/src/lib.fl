@@ -4,7 +4,7 @@ pub mod calendar;
 pub mod data;
 
 pub use calendar.{Date, Month}
-pub use data.{Bars, Viewport}
+pub use data.{Bars, ItemView, ViewKind, Viewport}
 pub use forms.{Edit, EditBuffer, FieldKind}
 pub use widgets.{ActionStyle, Icon, Mark, Metrics, Palette, SegmentStyle, Tone}
 

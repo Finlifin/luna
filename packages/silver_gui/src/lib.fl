@@ -159,3 +159,6 @@ pub use wgpu_kit.LinearColor;
 
 pub mod workspace;
 pub use workspace.{PageStack, Splitter}
+
+pub mod model;
+pub use model.{ColumnHeader, EditableModel, Expansion, ItemModel, Record, RowMap, Select, SelectionModel, SortColumn}

@@ -24,3 +24,9 @@
 ## 导航和画布
 
 Gallery 的 Navigation 页用 `PageStack` 保存前进和后退历史，用 `Palette.toolbar` 和 `tab_view` 组合当前页。给 `Splitter.input` 和 `panes` 传相同的标签和尺寸，拖动时只更新比例，子树按各自面板裁剪。`Icon` 使用当前字体绘制符号。`Image.rgba` 接收连续 RGBA8，可在软件画布按 contain、cover 或 stretch 缩放绘制。
+
+## 数据视图
+
+`ItemModel` 提供行列数、稳定行键、单元格文本和修订号。变更后应更新修订号，视图通过 `RowMap.stale` 检测并重建投影。平面投影支持包含过滤和稳定的 UTF-8 字节序排序。树投影按前序层级与 `Expansion` 展开。重复键和跳级数据会被拒绝。
+
+`SelectionModel` 用行键保存选择，支持替换、切换和范围。使用 `ItemView.render` 时只构建传入窗口的行，列顺序由 `ColumnHeader` 数组指定。列表、表格、树分别使用 `.list`、`.table` 和 `.tree`。动作标签匹配当前投影中的位置，编辑前用 `map.row(position)` 取源行。CSV Editor 使用 `EditableModel` 保留原有撤销逻辑，直接将虚拟网格槽映射到源表，不为整表建立索引。

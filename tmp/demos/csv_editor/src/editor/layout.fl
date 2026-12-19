@@ -179,7 +179,7 @@ impl Editor {
 
     fn cell_text(*self, slot: usize) -> String {
         let cell = self.sheet.viewport.cell(slot).unwrap();
-        preview(self.sheet.table.get(cell.row, cell.column).unwrap_or(""), 18usize)
+        preview(silver_gui.RowMap.cell(self.sheet, self.sheet.viewport, cell).unwrap_or(""), 18usize)
     }
 
     fn cell_effect(*self, slot: usize) -> CellEffect {
