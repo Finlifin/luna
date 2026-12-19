@@ -854,7 +854,9 @@ impl Remap<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                     .unary { kind, operand } => pack_sub(kind, self.moved(operand)!),
                     .cell { target, range } => pack2(self.moved(target)!, self.maybe(range)!),
                     .binary { op: _, left, right } => pack2(self.moved(left)!, self.moved(right)!),
-                    .repeatable(value) or .reach_static(value) => self.moved(value)!.as(u64),
+                    .nonescaping_args(value)
+                    or .repeatable(value)
+                    or .reach_static(value) => self.moved(value)!.as(u64),
                     .reach_subset { value, bound } => pack2(self.moved(value)!, self.moved(bound)!),
                     .atomic_effect { kind, view, target } => {
                         let words = [BodyOperand.word(self.maybe(view)!), .word(self.maybe(target)!)];

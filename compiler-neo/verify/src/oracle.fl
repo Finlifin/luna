@@ -70,7 +70,7 @@ struct Draft {
     empty_result: bool = false,
     transports_elements: bool = false,
     renewed_result: ?Place = null,
-    required_callbacks: Vec<u32> = Vec<u32>.new(),
+    required_callbacks: Vec<callbacks.Requirement> = Vec<callbacks.Requirement>.new(),
 }
 
 impl Draft {
@@ -101,9 +101,19 @@ impl Draft {
 
             -- A MemoryView template describes the storage a spec denotes.
             -- It is not a runtime borrow of the spec result itself.
-            if fact.action == .repeatable {
+            if fact.action matches .repeatable or .nonescaping_args {
                 return error VerifyErr.CfgMalformed while not spec_projection or fact.place.root != .param;
-                let _ = callbacks.add(self.required_callbacks, fact.place.ordinal);
+                let kind = if fact.action == .repeatable {
+                    callbacks.Kind.repeatable
+                } else {
+                    callbacks.Kind.nonescaping_args
+                }
+                let _ =
+                    callbacks
+                        .add(
+                            self.required_callbacks,
+                            callbacks.Requirement { ordinal: fact.place.ordinal, kind: kind },
+                        );
                 continue;
             }
             if fact.action == .element_source {

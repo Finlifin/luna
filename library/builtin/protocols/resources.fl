@@ -19,6 +19,10 @@ impl Once for T where T {}
 -- nothing about escaping arguments or duplicating the environment.
 pub spec fn repeatable(f: F) -> bool where F;
 
+-- A separate value requirement. No callback argument dependency may
+-- escape through a result, an error, the environment or external storage.
+pub spec fn nonescaping_args(f: F) -> bool where F;
+
 pub trait Clone :- Once {
     spec fn clone_view(*self) -> MemoryView {
         empty_view()

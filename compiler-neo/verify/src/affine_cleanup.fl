@@ -1006,7 +1006,12 @@ fn check_locals(
                         m.plan.has_drop_across_unwind = unwind;
                         slot.retained = State.live;
                         let checked = m.run(slot, graph, program.ref)!;
-                        let _ = callbacks.add(m.plan.callback_evidence.parameters.ref, ordinal);
+                        let _ =
+                            callbacks
+                                .add(
+                                    m.plan.callback_evidence.parameters.ref,
+                                    callbacks.Requirement { ordinal: ordinal, kind: .repeatable },
+                                );
                         checked
                     },
                     err => return error err,

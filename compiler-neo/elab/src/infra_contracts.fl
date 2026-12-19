@@ -530,7 +530,7 @@ fn bind(
 
 -- A shadowing declaration always remains an ordinary call. In a full
 -- workspace only the prelude's spec bindings supply these primitives.
-fn memory_protocol(
+fn contract_protocol(
     state: *Expressions<fc, OwnerPhase>,
     head: HirNodeId,
 ) -> ?str where quote fc: *Fcu, OwnerPhase: Type {
@@ -658,8 +658,8 @@ fn predicate_view(
     }
     return state.check(id, expected) while state.kind(id) != .call;
     let head = state.child(n, 0usize)!;
-    let protocol = memory_protocol(state, head);
-    if protocol == "repeatable" {
+    let protocol = contract_protocol(state, head);
+    if protocol == "repeatable" or protocol == "nonescaping_args" {
         return error ElabErr.InvalidCall while n.children.len != 2u32;
         let operand = state.synth(state.child(n, 1usize)!, null)!;
         let body = state.unit.*.body.body;
@@ -671,8 +671,14 @@ fn predicate_view(
             or formal.is_env_param
             or formal.is_mutable
             or formal.is_comptime
-            or not (tag matches .contextual_closure or .closure_qualified or .function);
-        return state.emit(n, RawOp.callback_repeatable, operand.raw_u32().as(u64), expected);
+            or (not (tag matches .contextual_closure or .closure_qualified)
+                and fc.pool.function_core(formal.ty.core).is_none());
+        let operation = if protocol == "repeatable" {
+            RawOp.callback_repeatable
+        } else {
+            RawOp.callback_nonescaping_args
+        }
+        return state.emit(n, operation, operand.raw_u32().as(u64), expected);
     }
     return state.check(id, expected) while protocol != "separated";
     return error ElabErr.InvalidCall while n.children.len != 3u32;
@@ -772,7 +778,7 @@ fn effect_word(
     return state.check(id, result) while state.kind(id) != .call;
 
     let head = state.child(n, 0usize)!;
-    let name? = memory_protocol(state, head) else {
+    let name? = contract_protocol(state, head) else {
         return spec_views.effect_result(state, state.check(id, result)!);
     }
     let kind = name match {

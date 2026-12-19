@@ -171,6 +171,7 @@ impl:forms Reader {
 
             .mem_effect_join
             or .mem_separated => .binary { op: op, left: self.expr(x)?, right: self.expr(y)? },
+            .callback_nonescaping_args if y == 0u32 => .nonescaping_args(self.expr(x)?),
             .callback_repeatable if y == 0u32 => .repeatable(self.expr(x)?),
             .mem_reach_static if y == 0u32 => .reach_static(self.expr(x)?),
             .mem_reach_subset => .reach_subset { value: self.expr(x)?, bound: self.expr(y)? },

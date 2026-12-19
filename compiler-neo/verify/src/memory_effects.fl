@@ -21,6 +21,7 @@ use signatures.Signature;
 use std.prelude.*;
 
 pub struct MemoryEffects {
+    scoped: callbacks.ArgumentProofs = callbacks.ArgumentProofs {},
     resources: ResourceGraph,
     calls: Behavior,
     callsite_behaviors: Vec<u32>,
@@ -38,6 +39,7 @@ struct Analysis {
     local_arms: Vec<?ExprId> = Vec<?ExprId>.new(),
     async_arm: ?ExprId = null,
     captures: ExtraSlice = ExtraSlice.EMPTY,
+    escaping_exit: bool = false,
 }
 
 fn borrowed(pool: *SemanticPool<>, ty: TermId) -> bool {
@@ -316,6 +318,9 @@ impl Analysis {
 
             .closure(c) => self.closure(graph, id, c.captures)!,
             .local_write(.bind { local, value }) or .local_write(.assign { local, value }) => {
+                if body.op_of(id) == RawOp.let_op {
+                    self.output.scoped.bind(body, local, value);
+                }
                 let address = Place { root: .stack, ordinal: local.raw_u32() }
 
                 if body.op_of(id) != RawOp.let_op {
@@ -431,8 +436,17 @@ impl Analysis {
             or .constant(.present(x))
             or .control_flow(.scope { op: _, child: x })
             or .take_view(x)
-            or .error_op(.convert { conversion: _, value: x })
-            or .error_op(.propagate(x)) => graph.transfer(.register(x), reg, id)!,
+            or .error_op(.convert { conversion: _, value: x }) => graph.transfer(.register(x), reg, id)!,
+            .error_op(.propagate(x)) => {
+                -- This edge can return before the enclosing tail expression.
+                let origins = graph.origins(.register(x), id)!;
+                for i in 0usize..origins.len() {
+                    if origins.get(i).unwrap().root == .param {
+                        self.escaping_exit.* = true;
+                    }
+                }
+                graph.transfer(.register(x), reg, id)!;
+            },
 
             -- A block returns its final operand unchanged. This includes
             -- the transparent ascription produced by a proven type equality.
@@ -729,6 +743,14 @@ impl Analysis {
 
             -- A dispatched interface method still has a declared signature.
             -- An indirect call with no declaration has no such upper bound.
+            -- A callback contract restricts only the explicit actuals.
+            -- Its environment still uses the ordinary call footprint.
+            var confined = false;
+            if site.callee.is_none() {
+                if site.function is value? do {
+                    confined = self.output.scoped.contains(body, value);
+                }
+            }
             let unknown_contract = not d.declared_bound;
 
             -- An opaque effect bound does not widen a declared return
@@ -750,8 +772,8 @@ impl Analysis {
                         graph,
                         id,
                         site.argument(body, i)!,
-                        unknown_contract,
-                        infer_result,
+                        unknown_contract and not confined,
+                        infer_result and not confined,
                         .observe = observe,
                     )!;
             }
@@ -1074,10 +1096,30 @@ fn analyze(
         ctx.output.callsite_behaviors.push(0u32);
     }
 
+    let evidence = callbacks.declared(body)!;
+    for i in 0usize..evidence.parameters.len() {
+        let item = evidence.parameters.get(i).unwrap();
+        continue while item.kind != .nonescaping_args;
+        for j in 0usize..body.locals_slice().len() {
+            continue while not body.locals_slice()[j].is_param.*;
+            let local = LocalIdx.new(j.as(u32)).ok_or(VerifyErr.CfgMalformed)!;
+            let p = Place.local(body, local)!;
+            if p.root == .param and p.ordinal == item.ordinal {
+                ctx.output.scoped.bindings.push(local);
+                break;
+            }
+        }
+    }
+
     -- Closure bodies have independent entry states. Keep per-call flags
     -- but never charge a latent write to the factory's footprint.
     for i in 1usize..cfg.regions.len() {
-        run_region(ctx.ref, cfg, sites, paths, cfg.regions[i].*, table.ref, work.ref)!;
+        ctx.escaping_exit = false;
+        let region = cfg.regions[i].*;
+        run_region(ctx.ref, cfg, sites, paths, region, table.ref, work.ref)!;
+        if not ctx.escaping_exit and not callbacks.retains(ctx.output.resources.facts.as_slice()) {
+            ctx.output.scoped.literals.push(region.closure.ok_or(VerifyErr.CfgMalformed)!);
+        }
         ctx.output.resources = ResourceGraph {}
         ctx.output.calls = Behavior.identity();
     }

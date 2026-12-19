@@ -233,6 +233,7 @@ impl Context {
             .system_event => String<>.from_str("system()"),
             .connect => std.fmt.format("connect({}, {})", name.as_str(), self.path(f.target).as_str()),
             .separated => std.fmt.format("separated({}, {})", name.as_str(), self.path(f.target).as_str()),
+            .nonescaping_args => std.fmt.format("nonescaping_args({})", name.as_str()),
             .repeatable => std.fmt.format("repeatable({})", name.as_str()),
             .returned or .element_source => std.fmt.format("&{}", name.as_str()),
             .empty => String<>.from_str("empty_effect()"),
@@ -353,6 +354,12 @@ fn ownership(ctx: Context, e: VerifyErr, issue: OwnershipIssue) -> CompilerDiag<
                         "end the borrow's scope before transferring ownership",
                     ),
 
+                .callback_escape =>
+                    (
+                        diag_codes.E7306,
+                        "cannot prove that callback arguments stay local for",
+                        "avoid retaining argument dependencies in a result, error, capture or external store",
+                    ),
                 .callback_consumption =>
                     (
                         diag_codes.E7402,

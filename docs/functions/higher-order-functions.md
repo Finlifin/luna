@@ -122,6 +122,19 @@ where c: Type.vars.Closure, requires repeatable(f)
 
 `repeatable(f)` 不授予 `Copy` 或 `Clone`，不保证回调或参数不逃逸，也不保证纯度。移动 `f` 仍会转移责任。调用者不能从 `Once` 或相同的函数签名推导这个规格。
 
+`requires nonescaping_args(f)` 独立约束每次调用的实参依赖。正常返回值、错误、回调环境和外部存储都不得保留本次实参携带的依赖。回调可以读取实参，具体读写仍受内存契约约束。例如，下面的接口允许回调观察局部值，调用者不能传入把指针存进外部槽位的闭包。
+
+```flurry
+pub fn inspect(f: %c fn(*u32) -> u32) -> u32
+where c: Type.vars.Closure, requires nonescaping_args(f)
+{
+    var x = 42u32;
+    f(x.ref)
+}
+```
+
+这个规格不限制回调值自身能否被保存，也不允许额外调用。若要在循环里把局部地址交给同一回调，应当分别声明 `requires repeatable(f)` 和 `requires nonescaping_args(f)`，并验证两项前提。
+
 设计接口时要分别交代：
 
 | 行为 | 需要保留的关系 |

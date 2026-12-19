@@ -1039,13 +1039,14 @@ test checked_rawop_wire_codes {
     std.panic.assert_eq(RawOp.code_seq.code(), 173u8);
     std.panic.assert_eq(RawOp.code_branch.code(), 174u8);
     std.panic.assert_eq(RawOp.callback_repeatable.code(), 175u8);
+    std.panic.assert_eq(RawOp.callback_nonescaping_args.code(), 176u8);
     for i in 0usize..256usize {
         let code = i.as(u8);
         if RawOp.try_from(code) is op? do {
-            std.panic.assert(i < 176usize);
+            std.panic.assert(i < 177usize);
             std.panic.assert_eq(op.code(), code);
         } else {
-            std.panic.assert(i >= 176usize);
+            std.panic.assert(i >= 177usize);
         }
     }
 }

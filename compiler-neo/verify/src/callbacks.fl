@@ -1,8 +1,7 @@
 {-
-    A repeated invocation needs evidence about the exact callable value.
-    The low four parameter bits encode ordinary memory access. This
-    additional precondition is declared at interface boundaries and can
-    be inferred in private verification groups. It is never a type fact.
+    Callback obligations describe values, not their types. Keep environment
+    preservation separate from argument retention. Parameter words reserve
+    their low four bits for access and encode each obligation above them.
 -}
 use calls.Call;
 use cfg.Cfg;
@@ -15,15 +14,35 @@ use passes.{OwnershipIssue, VerifyErr}
 use places.Place;
 use std.prelude.*;
 
-const PRESERVE_ENV: u32 = 16u32;
+enum Kind {
+    repeatable,
+    nonescaping_args,
+}
+
+derive Clone, Copy, Eq for Kind;
+
+impl Kind {
+    fn mask(self) -> u32 =
+        self match {
+            .repeatable => 16u32,
+            .nonescaping_args => 32u32,
+        }
+}
+
+struct Requirement {
+    ordinal: u32,
+    kind: Kind,
+}
+
+derive Clone, Copy, Eq for Requirement;
 
 struct Evidence {
-    parameters: Vec<u32> = Vec<u32>.new(),
+    parameters: Vec<Requirement> = Vec<Requirement>.new(),
     literals: Vec<ExprId> = Vec<ExprId>.new(),
     bindings: Vec<LocalIdx> = Vec<LocalIdx>.new(),
 }
 
-fn add(out: *Vec<u32>, ordinal: u32) -> bool {
+fn add(out: *Vec<Requirement>, ordinal: Requirement) -> bool {
     return false while out.as_slice().contains(ordinal.ref);
     out.push(ordinal);
     true
@@ -54,7 +73,7 @@ fn collect(body: *BodyIr<>, id: ExprId, out: *Evidence, depth: u32) -> !VerifyEr
             collect(body, right, out, depth + 1u32)!;
         },
         .spec_op(.condition_check { role: _, condition }) => collect(body, condition, out, depth + 1u32)!,
-        .spec_op(.repeatable(value)) => {
+        .spec_op(.repeatable(value)) or .spec_op(.nonescaping_args(value)) => {
             let read = BodyExprView<.body = body> { id: value }
             let .local_read(local) = read else { return error VerifyErr.CfgMalformed; }
             let place = Place.local(body, local)!;
@@ -62,7 +81,13 @@ fn collect(body: *BodyIr<>, id: ExprId, out: *Evidence, depth: u32) -> !VerifyEr
             return error VerifyErr.CfgMalformed while place.root != .param
                 or slot.is_mutable
                 or slot.is_comptime;
-            if add(out.parameters, place.ordinal) {
+            let kind = if body.op_of(id) == luna_body_ir.RawOp.callback_repeatable {
+                Kind.repeatable
+            } else {
+                Kind.nonescaping_args
+            }
+            let item = Requirement { ordinal: place.ordinal, kind: kind }
+            if add(out.parameters, item) and kind == .repeatable {
                 out.bindings.push(local);
             }
         },
@@ -79,7 +104,7 @@ fn declared(body: *BodyIr<>) -> !VerifyErr Evidence {
     out
 }
 
-fn interface(fc: *Fcu<>, target: DeclId) -> !VerifyErr Vec<u32> {
+fn interface(fc: *Fcu<>, target: DeclId) -> !VerifyErr Vec<Requirement> {
     var draft = oracle.Draft.seed();
     let encoded = fc.contract_words(target)! {
         _ => return error VerifyErr.CfgMalformed,
@@ -90,8 +115,8 @@ fn interface(fc: *Fcu<>, target: DeclId) -> !VerifyErr Vec<u32> {
     draft.required_callbacks
 }
 
-fn demands(fc: *Fcu<>, target: DeclId, oracle: *Oracle) -> !VerifyErr Vec<u32> {
-    var out = Vec<u32>.new();
+fn demands(fc: *Fcu<>, target: DeclId, oracle: *Oracle) -> !VerifyErr Vec<Requirement> {
+    var out = Vec<Requirement>.new();
     if oracle.indices.get(target) is index? do {
         let draft = oracle.table.get_ref(index).ok_or(VerifyErr.CfgMalformed)!;
         out.extend_from_slice(draft.required_callbacks.as_slice());
@@ -103,8 +128,8 @@ fn demands(fc: *Fcu<>, target: DeclId, oracle: *Oracle) -> !VerifyErr Vec<u32> {
     published(fc, target)
 }
 
-fn published(fc: *Fcu<>, target: DeclId) -> !VerifyErr Vec<u32> {
-    var out = Vec<u32>.new();
+fn published(fc: *Fcu<>, target: DeclId) -> !VerifyErr Vec<Requirement> {
+    var out = Vec<Requirement>.new();
     let cert = fc.certificate(target)! {
         _ => return error VerifyErr.CfgMalformed,
     }
@@ -116,8 +141,10 @@ fn published(fc: *Fcu<>, target: DeclId) -> !VerifyErr Vec<u32> {
     }
     let words = value.summary.words(value.words.as_slice(), 2usize).ok_or(VerifyErr.CfgMalformed)!;
     for i in 0usize..words.len() {
-        if builtin.math.bit_and(words[i].*, PRESERVE_ENV) != 0u32 {
-            out.push(i.as(u32));
+        for kind in [Kind.repeatable, Kind.nonescaping_args] {
+            if builtin.math.bit_and(words[i].*, kind.mask()) != 0u32 {
+                out.push(Requirement { ordinal: i.as(u32), kind: kind });
+            }
         }
     }
     out
@@ -130,7 +157,7 @@ fn defined(fc: *Fcu<>, target: DeclId) -> bool {
 
 struct Deferred {
     target: DeclId,
-    ordinal: u32,
+    required: Requirement,
     span: ?DiagSpan,
 }
 
@@ -151,16 +178,21 @@ impl CallbackChecks {
         for i in 0usize..self.waiting.len() {
             let item = self.waiting.get(i).unwrap();
             let needed = published(fc, item.target)!;
-            continue while not needed.as_slice().contains(item.ordinal.ref);
+            continue while not needed.as_slice().contains(item.required.ref);
             let span? = item.span else { continue; }
-            let d =
-                CompilerDiag<>
-                    .new(
+            let (code, text) = item.required.kind match {
+                .repeatable =>
+                    (
                         diag_codes.E7402,
-                        .error_sev,
-                        span,
                         "cannot prove callback environment retention across this module boundary",
-                    );
+                    ),
+                .nonescaping_args =>
+                    (
+                        diag_codes.E7306,
+                        "cannot prove callback argument nonescape across this module boundary",
+                    ),
+            }
+            let d = CompilerDiag<>.new(code, .error_sev, span, text);
             emit_diag(d)#;
             failed = true;
         }
@@ -175,6 +207,7 @@ fn defer_use(
     target: DeclId,
     call: ?Call,
     evidence: *Evidence,
+    scoped: *ArgumentProofs,
     oracle: *Oracle,
     checks: ?*CallbackChecks,
 ) -> !VerifyErr bool {
@@ -193,31 +226,76 @@ fn defer_use(
     let count = fc.pool.extra_word(fun, 1usize).ok_or(VerifyErr.CfgMalformed)!.as(usize);
     for i in 0usize..count {
         let input = signatures.term(fc.pool, fun, i + 2usize)!;
-        continue while fc.pool.tag_of(input) != RawTermTag.contextual_closure;
+        continue while not (fc.pool.tag_of(input) matches .contextual_closure or .closure_qualified)
+            and fc.pool.function_core(input).is_none();
 
         -- A public caller consults the sealed parameter word only
         -- for a signature that can carry a retention precondition.
         let sink? = checks else { return false; }
-        var at = site;
-        var checked = false;
-        if call is direct? do {
-            at = direct.argument(body, i)!;
-            checked = proven(body, at, evidence);
+        for kind in [Kind.repeatable, Kind.nonescaping_args] {
+            var at = site;
+            var checked = false;
+            if call is direct? do {
+                at = direct.argument(body, i)!;
+                checked = proven(fc, body, at, kind, evidence, scoped, oracle)!;
+            }
+            if not checked {
+                let needed = Requirement { ordinal: i.as(u32), kind: kind }
+                sink.waiting.push(Deferred { target: target, required: needed, span: ctx.span(at) });
+            }
         }
-        sink
-            .waiting
-            .push(
-                Deferred {
-                    target: target,
-                    ordinal: i.as(u32),
-                    span: if checked { null } else { ctx.span(at) },
-                },
-            );
     }
     true
 }
 
-fn proven(body: *BodyIr<>, actual: ExprId, evidence: *Evidence) -> bool {
+-- Ordinary input dependencies may never be published or returned.
+-- Environment and global roots have separate lifetimes.
+fn retains(facts: Slice<places.Fact>) -> bool {
+    for i in 0usize..facts.len() {
+        let f = facts[i].*;
+        return true while f.place.root == .param and (f.action matches .connect or .returned);
+    }
+    false
+}
+
+struct ArgumentProofs {
+    literals: Vec<ExprId> = Vec<ExprId>.new(),
+    bindings: Vec<LocalIdx> = Vec<LocalIdx>.new(),
+}
+
+impl ArgumentProofs {
+    fn contains(*self, body: *BodyIr<>, actual: ExprId) -> bool {
+        let view = BodyExprView<.body = body> { id: actual }
+        if view is .local_read(local) do {
+            return self.bindings.as_slice().contains(local.ref);
+        }
+        self.literals.as_slice().contains(actual.ref)
+    }
+
+    fn bind(*self, body: *BodyIr<>, local: LocalIdx, value: ExprId) {
+        return while body.locals_slice()[local.index()].is_mutable.*;
+        if self.contains(body, value) and not self.bindings.as_slice().contains(local.ref) {
+            self.bindings.push(local);
+        }
+    }
+}
+
+fn proven(
+    fc: *Fcu<>,
+    body: *BodyIr<>,
+    actual: ExprId,
+    kind: Kind,
+    evidence: *Evidence,
+    scoped: *ArgumentProofs,
+    oracle: *Oracle,
+) -> !VerifyErr bool {
+    if kind == .nonescaping_args {
+        if calls.target(body, actual) is decl? do {
+            let d = oracle.resolve(fc, body.owner.*, decl)!;
+            return not (d.default_bound and not d.declared_bound) and not retains(d.facts.as_slice());
+        }
+        return scoped.contains(body, actual);
+    }
     let view = BodyExprView<.body = body> { id: actual }
     view match {
         .constant(.function(_)) => true,
@@ -226,27 +304,36 @@ fn proven(body: *BodyIr<>, actual: ExprId, evidence: *Evidence) -> bool {
     }
 }
 
-fn unavailable(id: ExprId, local: ?LocalIdx) -> VerifyErr =
-    VerifyErr.UseAfterMove(OwnershipIssue { id: id, local: local, kind: .callback_consumption });
+fn unavailable(id: ExprId, local: ?LocalIdx, kind: Kind) -> VerifyErr {
+    let issue = if kind == .repeatable {
+        passes.MoveKind.callback_consumption
+    } else {
+        passes.MoveKind.callback_escape
+    }
+    VerifyErr.UseAfterMove(OwnershipIssue { id: id, local: local, kind: issue })
+}
 
 fn require_value(
     fc: *Fcu<>,
     body: *BodyIr<>,
     actual: ExprId,
     evidence: *Evidence,
+    scoped: *ArgumentProofs,
+    kind: Kind,
+    oracle: *Oracle,
     forward: bool,
-    out: *Vec<u32>,
+    out: *Vec<Requirement>,
 ) -> !VerifyErr void {
-    return while proven(body, actual, evidence);
+    return while proven(fc, body, actual, kind, evidence, scoped, oracle)!;
     let view = BodyExprView<.body = body> { id: actual }
-    let .local_read(local) = view else { return error unavailable(actual, null); }
+    let .local_read(local) = view else { return error unavailable(actual, null, kind); }
     if forward {
         if (formal(fc, body, local)!) is index? do {
-            let _ = add(out, index);
+            let _ = add(out, Requirement { ordinal: index, kind: kind });
             return;
         }
     }
-    error unavailable(actual, local)
+    error unavailable(actual, local, kind)
 }
 
 fn check(
@@ -254,10 +341,11 @@ fn check(
     body: *BodyIr<>,
     graph: *Cfg,
     evidence: *Evidence,
+    scoped: *ArgumentProofs,
     oracle: *Oracle,
     checks: ?*CallbackChecks,
-) -> !VerifyErr Vec<u32> {
-    var out = Vec<u32>.new();
+) -> !VerifyErr Vec<Requirement> {
+    var out = Vec<Requirement>.new();
     out.extend_from_slice(evidence.parameters.as_slice());
     let owner = body.owner.*;
     let private_group = oracle.indices.get(owner).is_some();
@@ -269,6 +357,7 @@ fn check(
                 return error unavailable(
                     graph.entry.*,
                     null,
+                    ordinal.kind,
                 ) while not allowed.as_slice().contains(ordinal.ref);
             }
         }
@@ -287,20 +376,33 @@ fn check(
                         continue while site.function == id and site.callee == decl;
                     }
                 }
-                continue while defer_use(fc, body, id, decl, null, evidence, oracle, checks)!;
+                continue while defer_use(fc, body, id, decl, null, evidence, scoped, oracle, checks)!;
                 let needed = demands(fc, decl, oracle)!;
-                return error unavailable(id, null) while not needed.is_empty();
+                if needed.get(0usize) is first? do {
+                    return error unavailable(id, null, first.kind);
+                }
             }
         }
 
         let call? = Call.read(body, id)! else { continue; }
         let target? = call.callee else { continue; }
-        continue while defer_use(fc, body, id, target, call, evidence, oracle, checks)!;
+        continue while defer_use(fc, body, id, target, call, evidence, scoped, oracle, checks)!;
         let needed = demands(fc, target, oracle)!;
         for j in 0usize..needed.len() {
-            let index = needed.get(j).unwrap().as(usize);
+            let item = needed.get(j).unwrap();
+            let index = item.ordinal.as(usize);
             let actual = call.argument(body, index)!;
-            require_value(fc, body, actual, evidence, private_group and graph.reachable(id), out.ref)!;
+            require_value(
+                fc,
+                body,
+                actual,
+                evidence,
+                scoped,
+                item.kind,
+                oracle,
+                private_group and graph.reachable(id),
+                out.ref,
+            )!;
         }
     }
     out

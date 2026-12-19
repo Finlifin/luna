@@ -1411,3 +1411,62 @@ test repeatable_witness_checks_the_argument_and_forbids_stronger_requirements {
     let stronger = std.fmt.format("{}{}", head, implementation);
     repair(7402u16, stronger.as_str(), ok.as_str());
 }
+
+test callback_arguments_need_a_separate_nonescaping_proof {
+    let signature = "pub fn inspect(f:%c fn(*u32) -> u32) -> u32 where c:Type.vars.Closure, requires ";
+    let body = "(f) { var x = 42u32; f(x.ref) } ";
+    let read = "pub fn entry() -> u32 { inspect(|p:*u32| -> u32 { p.* }) }";
+    let ok = std.fmt.format("{}nonescaping_args{}{}", signature, body, read);
+    let unproven = std.fmt.format("{}repeatable{}{}", signature, body, read);
+    repair(7306u16, unproven.as_str(), ok.as_str());
+
+    let store = "pub fn entry(slot:**u32) -> u32 { inspect(|p:*u32| -> u32 { slot.* = p; p.* }) }";
+    let leak = std.fmt.format("{}nonescaping_args{}{}", signature, body, store);
+    repair(7306u16, leak.as_str(), ok.as_str());
+}
+
+test a_nonescaping_callback_cannot_return_a_view_of_its_argument {
+    let prefix =
+        "pub fn inspect(f:%c fn(*u32) -> ?*u32) -> ?*u32 "
+        "where c:Type.vars.Closure, requires nonescaping_args(f) { var x = 42u32; f(x.ref) } "
+        "pub fn entry() -> ?*u32 { inspect(|p:*u32| -> ?*u32 { ";
+    let suffix = " }) }";
+    let ok = std.fmt.format("{}null{}", prefix, suffix);
+    let leak = std.fmt.format("{}p{}", prefix, suffix);
+    repair(7306u16, leak.as_str(), ok.as_str());
+}
+
+test callback_argument_proofs_cover_error_payloads_and_captured_slots {
+    let prefix =
+        "enum StopErr { Stopped(*u32), Other, } "
+        "pub fn inspect(f:%c fn(*u32) -> !StopErr u32) -> !StopErr u32 "
+        "where c:Type.vars.Closure, requires nonescaping_args(f) { var x = 42u32; f(x.ref) } "
+        "pub fn entry() -> !StopErr u32 { inspect(|p:*u32| -> !StopErr u32 { "
+        "if p.* == 0u32 { return error StopErr.";
+    let suffix = "; } p.* }) }";
+    let good = std.fmt.format("{}Other{}", prefix, suffix);
+    let bad = std.fmt.format("{}Stopped(p){}", prefix, suffix);
+    repair(7306u16, bad.as_str(), good.as_str());
+
+    let factory =
+        "pub fn inspect(f:%c fn(*u32) -> u32) -> u32 where c:Type.vars.Closure, "
+        "requires nonescaping_args(f) { var x = 42u32; f(x.ref) } "
+        "pub fn entry(original:*u32) -> u32 { var saved = original; inspect(|p:*u32| -> u32 { ";
+    let end = "; p.* }) }";
+    let read = std.fmt.format("{}let _ = saved.*{}", factory, end);
+    let retain = std.fmt.format("{}saved = p{}", factory, end);
+    repair(7306u16, retain.as_str(), read.as_str());
+}
+
+test forwarding_keeps_callback_obligations_independent {
+    let prefix =
+        "pub fn inspect(f:%c fn(*u32) -> u32) -> u32 where c:Type.vars.Closure, "
+        "requires nonescaping_args(f), requires repeatable(f) { var x = 21u32; f(x.ref) + f(x.ref) } "
+        "pub fn relay(g:%d fn(*u32) -> u32) -> u32 where d:Type.vars.Closure, ";
+    let suffix = " { inspect(g) }";
+    let ok = std.fmt.format("{}requires repeatable(g), requires nonescaping_args(g){}", prefix, suffix);
+    let no_escape_proof = std.fmt.format("{}requires repeatable(g){}", prefix, suffix);
+    let no_reuse_proof = std.fmt.format("{}requires nonescaping_args(g){}", prefix, suffix);
+    repair(7306u16, no_escape_proof.as_str(), ok.as_str());
+    repair(7402u16, no_reuse_proof.as_str(), ok.as_str());
+}

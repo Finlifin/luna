@@ -236,6 +236,7 @@ enum Action {
     -- Signature resolution turns it into a concrete return fact.
     element_source,
     repeatable,
+    nonescaping_args,
     empty,
 }
 
@@ -254,6 +255,7 @@ impl Action {
             .returned => 8u32,
             .element_source => 10u32,
             .repeatable => 11u32,
+            .nonescaping_args => 12u32,
             .empty => 6u32,
         }
     }
@@ -270,6 +272,7 @@ impl Action {
             8u32 => .returned,
             10u32 => .element_source,
             11u32 => .repeatable,
+            12u32 => .nonescaping_args,
             6u32 => .empty,
             _ => null,
         }

@@ -36,7 +36,7 @@ struct LocalEvidence {
 struct Certified {
     certification: Certification,
     memory: MemoryEffects,
-    required_callbacks: Vec<u32>,
+    required_callbacks: Vec<callbacks.Requirement>,
 }
 
 fn prepare(
@@ -65,7 +65,6 @@ fn solve(
     cyclic: bool,
     .checks: ?*callbacks.CallbackChecks = null,
 ) -> !VerifyErr Certified {
-    let required = callbacks.check(fc, body, proof.cfg, proof.cleanup.callback_evidence, oracle, checks)!;
     let memory =
         analyze(
             fc,
@@ -76,6 +75,17 @@ fn solve(
             proof.cleanup.paths.as_slice(),
             proof.sig,
         )!;
+    let required =
+        callbacks
+            .check(
+                fc,
+                body,
+                proof.cfg,
+                proof.cleanup.callback_evidence,
+                memory.scoped.ref,
+                oracle,
+                checks,
+            )!;
     var cert = certify(fc, body, proof.cfg, proof.scalar, memory.ref, proof.sig, cyclic)!;
     var flags = cert.flags;
     flags.has_text_provenance = flags.has_text_provenance or proof.text.has_provenance.*;
@@ -171,9 +181,10 @@ fn publish(
 
     var parameters = params(body, facts, f.has_dynamic_call or f.conservative_fallback);
     for i in 0usize..result.required_callbacks.len() {
-        let ordinal = result.required_callbacks.get(i).unwrap().as(usize);
+        let required = result.required_callbacks.get(i).unwrap();
+        let ordinal = required.ordinal.as(usize);
         let bits = parameters.get(ordinal).ok_or(VerifyErr.CfgMalformed)!;
-        parameters.set(ordinal, builtin.math.bit_or(bits, callbacks.PRESERVE_ENV));
+        parameters.set(ordinal, builtin.math.bit_or(bits, required.kind.mask()));
     }
     header.param_contracts = append_words(words.ref, parameters.as_slice())!;
     var sites = Vec<CleanupSite>.new();
