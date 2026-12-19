@@ -189,7 +189,7 @@ pub fn elaborate_nominal_header(
             let mut fields = Vec::with_capacity(s.fields.len());
             let mut has_comptime_only_field = false;
             let file_id = pt.fcu.decls.meta(decl).map_or(fcu::FileId(0), |m| m.file);
-            for f in &s.fields {
+            for (fi, f) in s.fields.iter().enumerate() {
                 let name = pt.fcu.pool.intern_sym(pt.tid, &f.name);
                 if fields.iter().any(|prev: &SynthFieldSpec| prev.name == name) {
                     let diag = pt.fcu.diags.emit(
@@ -210,6 +210,14 @@ pub fn elaborate_nominal_header(
                     pt.active_unit,
                     ty,
                 )?;
+                let call_bits =
+                    crate::sigs::extract_refined_call_contract_bits(exec, pt, &file, f.ty);
+                if call_bits != 0 {
+                    pt.fcu
+                        .field_call_contracts
+                        .write()
+                        .insert((decl, fi as u32), call_bits);
+                }
                 if is_comptime_only_term(&pt.fcu.pool, ty) {
                     has_comptime_only_field = true;
                 }

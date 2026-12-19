@@ -639,6 +639,16 @@ pub enum SignatureGuarantee<'a> {
     WriteView(u32, u32),
     /// Parameter slot requires a repeatable callable (`requires repeatable(f)`).
     Repeatable(u32),
+    /// HO-DOSL view containment between parameter views (`sub_view(a, b)` / `reach_subset(a, b)`).
+    SubView(u32, u32),
+    /// HO-DOSL view containment against a named origin root (`sub_view(a, .immortal)` / `reach_static(a)`).
+    SubViewRoot(u32, u32),
+    /// Parameter slot requires a callable whose arguments never escape (`requires nonescaping_args(f)`).
+    NonescapingArgs(u32),
+    /// Higher-order `outcomes` projection `f(args...)'call_outcomes`: `(fn_slot, arg_slots)`.
+    CallOutcomesParam(u32, &'a [u32]),
+    /// Higher-order return reachability projection `f(args...)'call_view`: `(fn_slot, arg_slots)`.
+    CallViewParam(u32, &'a [u32]),
 }
 
 impl<'a> SignatureGuarantee<'a> {
@@ -653,6 +663,18 @@ impl<'a> SignatureGuarantee<'a> {
             Self::ReadView(slot, view) => out.extend([25, slot, view]),
             Self::WriteView(slot, view) => out.extend([26, slot, view]),
             Self::Repeatable(slot) => out.extend([30, slot]),
+            Self::SubView(a, b) => out.extend([31, a, b]),
+            Self::SubViewRoot(a, root) => out.extend([32, a, root]),
+            Self::NonescapingArgs(slot) => out.extend([33, slot]),
+            Self::CallOutcomesParam(slot, args) | Self::CallViewParam(slot, args) => {
+                let tag = if matches!(self, Self::CallOutcomesParam(..)) {
+                    34
+                } else {
+                    35
+                };
+                out.extend([tag, slot, args.len() as u32]);
+                out.extend_from_slice(args);
+            }
             Self::System => out.push(2),
             Self::Kill(slot) => out.extend([3, slot]),
             Self::Reach(slot, []) => out.extend([4, slot]),
@@ -721,6 +743,18 @@ impl<'a> SignatureGuarantee<'a> {
                         25 => Self::ReadView(slot, *words.split_off_first()?),
                         26 => Self::WriteView(slot, *words.split_off_first()?),
                         30 => Self::Repeatable(slot),
+                        31 => Self::SubView(slot, *words.split_off_first()?),
+                        32 => Self::SubViewRoot(slot, *words.split_off_first()?),
+                        33 => Self::NonescapingArgs(slot),
+                        34 | 35 => {
+                            let n = *words.split_off_first()? as usize;
+                            let args = words.split_off(..n)?;
+                            if tag == 34 {
+                                Self::CallOutcomesParam(slot, args)
+                            } else {
+                                Self::CallViewParam(slot, args)
+                            }
+                        }
                         7 => Self::ReachDeref(slot, &[]),
                         12 => Self::Connect(slot, *words.split_off_first()?),
                         15 => Self::GhostWritable(slot),

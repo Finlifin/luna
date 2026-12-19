@@ -15,6 +15,7 @@ pub mod codec;
 pub mod driver;
 pub mod flow_behavior;
 pub mod formal_osl;
+pub mod ho_dosl;
 pub mod memory_effects;
 pub mod provider;
 pub mod scc;
@@ -42,6 +43,11 @@ pub use formal_osl::{
     Lean4CheckResult, OslCertificate, OslCmd, OslEventSpec, OslExtractionGap, OslFindingStatus,
     OslGradualSite, OslObligation, OslSeparation, OslShare, OslSlot, check_certificate_with_lean4,
     extract_osl_certificate,
+};
+pub use ho_dosl::{
+    CallEffectItem, CallMode, CallSpec, CapKind, CapStore, FIELD_CALL_IMMORTAL_REACH,
+    FIELD_CALL_NONESCAPING, FIELD_CALL_REPEATABLE, SubContractViolation, ViewRelationSolver,
+    ViewSlot, ViewTerm, check_sub_contract,
 };
 pub use memory_effects::{MemoryEffectOutput, verify_memory_effects};
 pub use provider::{

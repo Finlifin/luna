@@ -179,6 +179,7 @@ impl CalleeContractView {
                         | SignatureGuarantee::WriteRegion(_)
                         | SignatureGuarantee::ReadEnv(_)
                         | SignatureGuarantee::WriteEnv(_)
+                        | SignatureGuarantee::CallOutcomesParam(..)
                 )
             });
         let mut footprint = Vec::new();

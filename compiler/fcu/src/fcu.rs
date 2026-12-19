@@ -685,6 +685,11 @@ pub struct Fcu {
     pub param_refinements: parking_lot::RwLock<
         rustc_hash::FxHashMap<(semantic_pool::DeclId, usize), (semantic_pool::FileId, u32)>,
     >,
+    /// Refined callable field contract bits `(struct_decl, field_index) -> bits`:
+    /// bit 0 (`1`): `repeatable(itself)`, bit 1 (`2`): `nonescaping_args(itself)`,
+    /// bit 2 (`4`): `sub_view(itself'reach, .immortal)`.
+    pub field_call_contracts:
+        parking_lot::RwLock<rustc_hash::FxHashMap<(semantic_pool::DeclId, u32), u8>>,
     /// Native libraries requested at comptime (e.g. via `meta.bindings.link_library` / `StaticLink`).
     pub link_libs: parking_lot::RwLock<Vec<String>>,
 
@@ -764,6 +769,7 @@ impl Fcu {
             refinements: RefinementPool::new(),
             pattern_enums: parking_lot::RwLock::new(rustc_hash::FxHashMap::default()),
             param_refinements: parking_lot::RwLock::new(rustc_hash::FxHashMap::default()),
+            field_call_contracts: parking_lot::RwLock::new(rustc_hash::FxHashMap::default()),
             link_libs: parking_lot::RwLock::new(Vec::new()),
             units: UnitTable::new(),
             wait_graph: Mutex::new(WaitGraph::new()),
