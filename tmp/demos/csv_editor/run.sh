@@ -6,7 +6,7 @@ demo=tmp/demos/csv_editor
 out=$demo/target/luna
 binary="$PWD/$out/csv_editor"
 backend=$out/libsilver_window.so
-compiler=target/cargo/release/luna
+compiler=$(sh tmp/demos/compiler.sh)
 
 # Reuse the local build on ordinary launches. Force a clean check after
 # deleting sources or changing build flags with LEDGER_REBUILD=1.
@@ -26,7 +26,7 @@ if needs_build; then
     trap 'rm -f "$lib"' EXIT
     install -m 755 packages/silver_window/target/native/libsilver_window.so "$lib"
     echo 'Ledger: building the csv_editor...' >&2
-    "$compiler" build "$demo" --release
+    "$compiler" build "$demo" --sysroot library --release --cache-dir target/silver-demos
     mv -f "$lib" "$backend"
 fi
 cd "$start"

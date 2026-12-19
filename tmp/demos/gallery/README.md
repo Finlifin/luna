@@ -1,6 +1,6 @@
 # Silver Gallery
 
-在仓库根目录执行以下命令之一。需要已有的 target/cargo/debug/luna 和
+在仓库根目录执行以下命令之一。脚本优先使用 `LUNA` 环境变量指定的编译器，其次查找本工作树和主工作树的 `target/release/luna`。需要
 [silver_window](../../../packages/silver_window/) 所列的 Linux Wayland 开发环境。
 
 ```sh

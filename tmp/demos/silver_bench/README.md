@@ -11,7 +11,7 @@ d=tmp/demos/silver_bench
 out=$(mktemp -d)
 echo "$out"
 SILVER_WEBGPU=1 packages/silver_window/native/build.sh
-target/cargo/debug/luna build "$d" --release --cache-dir "$out/cache"
+target/release/luna build "$d" --release --cache-dir "$out/cache"
 cp "$d/target/luna/silver_bench" "$out/"
 cp packages/silver_window/target/native/{libsilver_window,libsilver_webgpu,libwgpu_native-release}.so "$out/"
 bash "$d/build.sh" "$out"

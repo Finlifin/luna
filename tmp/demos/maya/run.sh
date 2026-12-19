@@ -15,5 +15,6 @@ case "${1:-}" in
     install -m755 packages/silver_window/target/native/libsilver_window.so "$out/libsilver_window.so"
     ;;
 esac
-"${LUNA:-target/release/luna}" build "$dir" --release --cache-dir "$out/cache"
+compiler=$(sh tmp/demos/compiler.sh)
+"$compiler" build "$dir" --sysroot library --release --cache-dir "$out/cache"
 exec "$out/maya" "$@"

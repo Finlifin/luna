@@ -6,7 +6,8 @@ for arg in "$@"; do
 done
 packages/silver_window/native/build.sh
 demo=tmp/demos/gallery
-target/cargo/debug/luna build "$demo" --release
+compiler=$(sh tmp/demos/compiler.sh)
+"$compiler" build "$demo" --sysroot library --release --cache-dir target/silver-demos
 libs=libsilver_window.so
 if [ "${SILVER_WEBGPU:-0}" = 1 ]; then
   libs="$libs libsilver_webgpu.so libwgpu_native-release.so"
