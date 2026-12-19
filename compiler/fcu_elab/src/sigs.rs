@@ -1439,6 +1439,7 @@ fn elaborate_fn_sig_data(
             ret_e,
             &param_names,
             &param_domains,
+            &type_params,
             trait_members,
             parent_trait,
             &mut guarantee_words,
@@ -11653,6 +11654,7 @@ fn collect_sig_return_reach_target(
     t: OwnedExprId,
     params: &[&str],
     domains: &[TermId],
+    clauses: &[ParamDecl],
     bindings: &[(&str, u32)],
     single_target: bool,
     out: &mut Vec<u32>,
@@ -11678,6 +11680,7 @@ fn collect_sig_return_reach_target(
                     tail,
                     params,
                     domains,
+                    clauses,
                     bindings,
                     single_target,
                     out,
@@ -11688,12 +11691,12 @@ fn collect_sig_return_reach_target(
         OwnedExprKind::If(_, tb, eb) => {
             if let Some(tail) = tb.expr {
                 collect_sig_return_reach_target(
-                    exec, pt, file, tail, params, domains, bindings, false, out,
+                    exec, pt, file, tail, params, domains, clauses, bindings, false, out,
                 );
             }
             if let Some(else_e) = eb {
                 collect_sig_return_reach_target(
-                    exec, pt, file, *else_e, params, domains, bindings, false, out,
+                    exec, pt, file, *else_e, params, domains, clauses, bindings, false, out,
                 );
             }
             return;
@@ -11713,6 +11716,7 @@ fn collect_sig_return_reach_target(
                     arm.body,
                     params,
                     domains,
+                    clauses,
                     &arm_bindings,
                     false,
                     out,
@@ -11739,7 +11743,7 @@ fn collect_sig_return_reach_target(
                     | OwnedArg::PostLambda(e) => *e,
                 };
                 collect_sig_return_reach_target(
-                    exec, pt, file, ae, params, domains, bindings, false, out,
+                    exec, pt, file, ae, params, domains, clauses, bindings, false, out,
                 );
             }
             return;
@@ -11778,6 +11782,8 @@ fn collect_sig_return_reach_target(
                 }
             }
         }
+    } else if let Some(env_slot) = sig_env_view(&pt.fcu.pool, file, t, params, clauses) {
+        SignatureGuarantee::ReachEnv(env_slot).encode(out);
     }
 }
 
@@ -11788,6 +11794,7 @@ fn collect_sig_return_reachability(
     mut expr: OwnedExprId,
     params: &[&str],
     domains: &[TermId],
+    clauses: &[ParamDecl],
     trait_members: &[DeclId],
     parent_trait: Option<DeclId>,
     out: &mut Vec<u32>,
@@ -11810,6 +11817,7 @@ fn collect_sig_return_reachability(
                         t,
                         params,
                         domains,
+                        clauses,
                         &[],
                         targets.len() == 1,
                         out,

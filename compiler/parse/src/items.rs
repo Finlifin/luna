@@ -2250,6 +2250,13 @@ impl Parser<'_> {
                     p.next_token_span(),
                 ));
             }
+            let pub_span = if p.peek_next_token().kind == TokenKind::Pub {
+                let s = p.next_token_span();
+                p.eat_tokens(1);
+                Some(s)
+            } else {
+                None
+            };
             let type_expr = p.try_expr_without_extended_call()?;
             if type_expr == 0 {
                 return Err(ParseError::invalid_syntax(
@@ -2263,11 +2270,19 @@ impl Parser<'_> {
             {
                 return Err(err);
             }
+            let repr_node = if let Some(ps) = pub_span {
+                let expr_span = p.ast.get_span(type_expr).unwrap_or(ps);
+                NodeBuilder::new(NodeKind::Pub, ps.to(expr_span))
+                    .add_single_child(type_expr)
+                    .build(&mut p.ast)
+            } else {
+                type_expr
+            };
 
             Ok(NodeBuilder::new(NodeKind::NewtypeDef, p.current_span())
                 .add_single_child(id)
                 .add_multiple_children(params)
-                .add_single_child(type_expr)
+                .add_single_child(repr_node)
                 .build(&mut p.ast))
         })
     }

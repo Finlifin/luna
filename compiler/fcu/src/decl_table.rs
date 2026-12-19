@@ -478,6 +478,8 @@ bitflags! {
         const HAS_CASE_BODY              = 1 << 27;
         /// Declaration explicitly marked `private` (restricted to declaring module subtree).
         const IS_PRIVATE                 = 1 << 28;
+        /// `newtype` whose underlying representation is explicitly public (`= pub T`, DR-0021).
+        const NEWTYPE_PUB_REPR           = 1 << 29;
     }
 }
 
@@ -636,6 +638,8 @@ pub enum SignatureGuarantee<'a> {
     KillRegion(u32),
     ReadEnv(u32),
     WriteEnv(u32),
+    /// Return reachability targeting a `quote` runtime environment parameter slot (`-> &alloc *T`).
+    ReachEnv(u32),
     /// Parameter slot and view member ordinal within the declaring trait.
     ReadView(u32, u32),
     WriteView(u32, u32),
@@ -668,6 +672,7 @@ impl<'a> SignatureGuarantee<'a> {
             Self::KillRegion(root) => out.extend([20, root]),
             Self::ReadEnv(slot) => out.extend([21, slot]),
             Self::WriteEnv(slot) => out.extend([22, slot]),
+            Self::ReachEnv(slot) => out.extend([39, slot]),
             Self::ReadView(slot, view) => out.extend([25, slot, view]),
             Self::WriteView(slot, view) => out.extend([26, slot, view]),
             Self::Repeatable(slot) => out.extend([30, slot]),
@@ -746,6 +751,7 @@ impl<'a> SignatureGuarantee<'a> {
                         20 => Self::KillRegion(slot),
                         21 => Self::ReadEnv(slot),
                         22 => Self::WriteEnv(slot),
+                        39 => Self::ReachEnv(slot),
                         3 => Self::Kill(slot),
                         4 => Self::Reach(slot, &[]),
                         6 => Self::KillInterior(slot),

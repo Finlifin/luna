@@ -13831,6 +13831,16 @@ fn elaborate_call_expr(
                                     exec, elab, nom_decl, fi, &fname, span,
                                 )?;
                             }
+                        } else if hdr.kind == DeclKind::Newtype {
+                            check_newtype_repr_access(
+                                exec,
+                                elab,
+                                nom_decl,
+                                target_ty,
+                                false,
+                                is_in_unsafe_or_exempt(elab),
+                                span,
+                            )?;
                         }
                         if eff_args.is_empty() && !explicit_clause_terms.is_empty() {
                             eff_args.extend_from_slice(&explicit_clause_terms);
@@ -24508,20 +24518,106 @@ fn same_newtype_repr(fcu: &fcu::Fcu, src: TermId, dst: TermId) -> bool {
     false
 }
 
-/// Returns `true` iff `src.as(dst)` traverses a single direct `newtype` representation edge
-/// (`Newtype -> Underlying` or `Underlying -> Newtype`).
-fn is_direct_newtype_cast(fcu: &fcu::Fcu, tid: fcu::ThreadId, src: TermId, dst: TermId) -> bool {
+/// Returns `(newtype_decl, newtype_ty, is_unwrap)` when `src.as(dst)` traverses a single
+/// direct `newtype` representation edge (`Newtype -> Underlying` or `Underlying -> Newtype`).
+fn direct_newtype_cast_info(
+    fcu: &fcu::Fcu,
+    tid: fcu::ThreadId,
+    src: TermId,
+    dst: TermId,
+) -> Option<(DeclId, TermId, bool)> {
     if let Some(under) = newtype_underlying_ty(fcu, tid, src)
         && same_newtype_repr(fcu, under, dst)
+        && let TermData::Nominal { decl, .. } = fcu.pool.view(src)
     {
-        return true;
+        return Some((decl, src, true));
     }
     if let Some(under) = newtype_underlying_ty(fcu, tid, dst)
         && same_newtype_repr(fcu, src, under)
+        && let TermData::Nominal { decl, .. } = fcu.pool.view(dst)
     {
-        return true;
+        return Some((decl, dst, false));
     }
-    false
+    None
+}
+
+/// Returns `true` iff `src.as(dst)` traverses a single direct `newtype` representation edge
+/// (`Newtype -> Underlying` or `Underlying -> Newtype`).
+fn is_direct_newtype_cast(fcu: &fcu::Fcu, tid: fcu::ThreadId, src: TermId, dst: TermId) -> bool {
+    direct_newtype_cast_info(fcu, tid, src, dst).is_some()
+}
+
+/// Enforce DR-0021 Option A visibility and `Linear`/`Drop` resource safety on direct
+/// `newtype` representation wrap/unwrap (`Underlying <-> Newtype`):
+/// - `newtype Name = Underlying` keeps its underlying representation private to its defining
+///   module subtree unless explicitly declared `= pub Underlying`.
+/// - `Linear` newtypes allow representation conversion ONLY inside their defining module subtree.
+/// - `Drop` newtypes forbid unwrapping via `.as(Underlying)` in safe code (skipping `Drop.drop`).
+fn check_newtype_repr_access(
+    exec: &FcuElabExecutor,
+    elab: &mut UnitElab<'_, '_, '_>,
+    nt_decl: DeclId,
+    nt_ty: TermId,
+    is_unwrap: bool,
+    in_unsafe: bool,
+    span: SourceSpan,
+) -> ElabResult<()> {
+    if elab.undo.in_speculative_probe() {
+        return Ok(());
+    }
+    let Some(meta) = elab.pt.fcu.decls.meta(nt_decl).copied() else {
+        return Ok(());
+    };
+    elab.pt.ensure_protocol_impl_headers_for_term(nt_ty, exec);
+    let in_defining_mod =
+        elab.pkg == meta.pkg && is_module_within_subtree(elab.pt.fcu, elab.module, meta.module);
+    let has_pub_repr = meta.flags.contains(DeclFlags::NEWTYPE_PUB_REPR);
+    let is_linear = crate::sigs::is_type_linear(elab.pt.fcu, nt_ty, 0)
+        || elab.pt.fcu.protocols.linear_trait.is_some_and(|lt| {
+            !elab
+                .local_impl_overlay
+                .candidates(lt, fcu::TypeHeadKey::nominal(nt_decl))
+                .is_empty()
+        });
+    let has_drop = elab.pt.fcu.protocols.drop_trait.is_some_and(|dt| {
+        elab.pt.fcu.type_satisfies_trait_impl(dt, nt_ty)
+            || !elab
+                .local_impl_overlay
+                .candidates(dt, fcu::TypeHeadKey::nominal(nt_decl))
+                .is_empty()
+    });
+    let nt_name = elab.pool().sym_str(meta.name).to_string();
+    if is_linear && !in_defining_mod {
+        let diag = elab.emit_error(
+            span,
+            Some(2271),
+            format!(
+                "cannot convert `Linear` newtype `{nt_name}` across module boundaries; use its defining module's interface"
+            ),
+        );
+        return Err(ElabError::Failed(diag));
+    }
+    if !has_pub_repr && !in_defining_mod {
+        let diag = elab.emit_error(
+            span,
+            Some(2271),
+            format!(
+                "representation of newtype `{nt_name}` is private to its defining module; declare `= pub ...` to expose transparent `.as(...)` conversion"
+            ),
+        );
+        return Err(ElabError::Failed(diag));
+    }
+    if is_unwrap && has_drop && !in_unsafe {
+        let diag = elab.emit_error(
+            span,
+            Some(2269),
+            format!(
+                "cannot unwrap `Drop` newtype `{nt_name}` with `.as(...)` in safe code without running `Drop.drop`"
+            ),
+        );
+        return Err(ElabError::Failed(diag));
+    }
+    Ok(())
 }
 
 fn bit_value_has_resources(
@@ -24610,7 +24706,11 @@ fn validate_as_cast(
         let _ = elab.pt.ensure_nominal_header(decl, exec);
     }
     let in_unsafe = is_in_unsafe_or_exempt(elab);
-    let is_direct_newtype = is_direct_newtype_cast(elab.pt.fcu, elab.tid(), base_src, base_dst);
+    let direct_newtype = direct_newtype_cast_info(elab.pt.fcu, elab.tid(), base_src, base_dst);
+    let is_direct_newtype = direct_newtype.is_some();
+    if let Some((nt_decl, nt_ty, is_unwrap)) = direct_newtype {
+        check_newtype_repr_access(exec, elab, nt_decl, nt_ty, is_unwrap, in_unsafe, span)?;
+    }
     let had_body_error = elab.had_body_error.is_some();
     if !in_unsafe
         && !is_direct_newtype

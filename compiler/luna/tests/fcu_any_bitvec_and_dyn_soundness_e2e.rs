@@ -1776,3 +1776,104 @@ fn main() -> i32 {
         &["E7404", "Linear"],
     );
 }
+
+#[test]
+fn issue_0348_dr0021_newtype_repr_visibility_and_linear_drop_safety() {
+    // 1. Default `pub newtype` keeps its representation private to its defining module (`E2271`).
+    assert_check_rejects(
+        "newtype_private_repr_wrap_cross_mod",
+        r#"
+mod ids {
+    pub newtype NonZeroU32 = u32;
+}
+fn main() -> i32 {
+    let _ = 0u32.as(ids.NonZeroU32);
+    0i32
+}
+"#,
+        &["E2271", "NonZeroU32", "private to its defining module"],
+    );
+    assert_check_rejects(
+        "newtype_private_repr_call_ctor_cross_mod",
+        r#"
+mod ids {
+    pub newtype NonZeroU32 = u32;
+}
+fn main() -> i32 {
+    let _ = ids.NonZeroU32(0u32);
+    0i32
+}
+"#,
+        &["E2271", "NonZeroU32", "private to its defining module"],
+    );
+
+    // 2. Cross-module `Linear` newtype cannot be forged or destroyed via `.as(...)`, even with `= pub`.
+    assert_check_rejects(
+        "newtype_linear_forge_cross_mod",
+        r#"
+mod secret {
+    pub newtype TxToken = pub i32;
+    impl Linear for TxToken {}
+    pub fn consume(t: TxToken) -> i32 { t.as(i32) }
+}
+fn main() -> i32 {
+    let forged = 42i32.as(secret.TxToken);
+    secret.consume(forged)
+}
+"#,
+        &["E2271", "Linear", "TxToken"],
+    );
+    assert_check_rejects(
+        "newtype_linear_destroy_cross_mod",
+        r#"
+mod secret {
+    pub newtype TxToken = i32;
+    impl Linear for TxToken {}
+    pub fn mint() -> TxToken { 42i32.as(TxToken) }
+}
+fn main() -> i32 {
+    let tok = secret.mint();
+    tok.as(i32)
+}
+"#,
+        &["E2271", "Linear", "TxToken"],
+    );
+
+    // 3. Safe `.as(Underlying)` unwrap of a `Drop` newtype is rejected (`E2269`).
+    assert_check_rejects(
+        "newtype_drop_safe_unwrap",
+        r#"
+newtype Guard = i32;
+impl Drop for Guard {
+    fn drop(*self) -> void { builtin.control.runtime_abort(); }
+}
+fn main() -> i32 {
+    let g = 42i32.as(Guard);
+    g.as(i32)
+}
+"#,
+        &["E2269", "Drop", "Guard"],
+    );
+
+    // 4. Positive controls: `= pub Underlying` allows cross-module transparent `.as(...)`,
+    //    and defining-module methods can wrap/unwrap a private `Linear` newtype.
+    let positive = r#"
+mod ids {
+    pub newtype UserId = pub u64;
+}
+mod secret {
+    pub newtype TxToken = i32;
+    impl Linear for TxToken {}
+    pub fn mint(v: i32) -> TxToken { v.as(TxToken) }
+    pub fn consume(t: TxToken) -> i32 { t.as(i32) }
+}
+fn main() -> i32 {
+    let uid: ids.UserId = 10u64.as(ids.UserId);
+    let tok = secret.mint(32i32);
+    uid.as(u64).as(i32) + secret.consume(tok)
+}
+"#;
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        assert_eq!(build_and_run_opt("dr0021_newtype_positive", positive, opt), 42);
+    }
+}

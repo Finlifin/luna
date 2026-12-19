@@ -2933,9 +2933,19 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
 
         let id_node = children[0];
         let type_params_multi = children[1];
-        let type_expr_node = children[2];
+        let (type_expr_node, has_pub_repr) = if kind == NodeKind::NewtypeDef
+            && self.ast.get_node_kind(children[2]) == Some(NodeKind::Pub)
+            && let Some(inner) = self.ast.get_children(children[2]).first().copied()
+        {
+            (inner, true)
+        } else {
+            (children[2], false)
+        };
 
         let owner_id = self.package.alloc_owner_id();
+        if has_pub_repr {
+            self.package.mark_newtype_pub_repr(owner_id);
+        }
         let prev_owner = self.current_owner;
         self.current_owner = owner_id;
         self.ensure_owner_counter();

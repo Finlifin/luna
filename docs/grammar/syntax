@@ -385,7 +385,7 @@ effect_variant -> attribute* async? inline? id(parameter*) (-> result)?
 case_def -> case id (parameter*) -> result clauses? block
 const_def -> const id (: expr)? = expr
 static_def -> static id : expr (= expr)?
-newtype_def -> newtype id(<parameter*>)? = expr
+newtype_def -> newtype id(<parameter*>)? = pub? expr
 typealias_def -> typealias id(<parameter*>)? = expr
 -- 无主体的签名声明以分号结束；函数类别与所在上下文决定其合法性。
 trait_def -> (unsafe | pure comptime)? trait id (:- expr)? clauses? { (assoc_decl | definition | statement)* }

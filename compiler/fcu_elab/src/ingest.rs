@@ -389,6 +389,9 @@ pub fn ingest_packages_into(
                             matches!(&item.kind, hir::ItemKind::FnDeclaration(sig)
                                 if case_groups.contains(&case_key(ow, name_str.clone(), sig.params.len()))),
                         );
+                        if file_in.hir.has_pub_newtype_repr(ow) {
+                            flags |= DeclFlags::NEWTYPE_PUB_REPR;
+                        }
                         if lexical_impls.contains(&ow.def_id.raw())
                             || owner_parent_raw
                                 .get(&ow.def_id.raw())
