@@ -1,0 +1,11 @@
+fn accumulate(comptime offset: usize, x: usize) -> usize {
+    x + offset
+}
+
+pub fn main() -> i32 {
+    var sum = 0usize;
+    inline for i in 0usize..513usize {
+        sum = accumulate(i, sum);
+    }
+    if sum == 131328usize { 42i32 } else { 1i32 }
+}
