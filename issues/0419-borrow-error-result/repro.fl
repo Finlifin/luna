@@ -1,0 +1,15 @@
+enum SmallErr {
+    Bad,
+}
+
+fn inspect(value: *!SmallErr i32) -> i32 {
+    value match {
+        x! => x.*,
+        error err => 1i32,
+    }
+}
+
+pub fn main() -> i32 {
+    var x: !SmallErr i32 = 42i32;
+    inspect(x.ref)
+}
