@@ -1,0 +1,13 @@
+fn retry(attempts: u32, f: %c fn() -> u32) -> u32 where c: Type.vars.Closure {
+    var left = attempts;
+    while left != 0u32 {
+        left -= 1u32;
+        continue while left != 0u32;
+        return f();
+    }
+    0u32
+}
+
+pub fn run(attempts: u32, f: %c fn() -> u32) -> u32 where c: Type.vars.Closure {
+    retry(attempts, f)
+}
