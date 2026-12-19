@@ -1400,3 +1400,12 @@ int sw_poll(Window *w, Event *out) {
   w->count--;
   return out->kind;
 }
+
+// Borrow the display and surface for a dedicated EGL client. The client must
+// destroy its EGL surface before sw_close and cannot mix presenters.
+struct wl_display *sw_egl_display(Window *w) { return w->display; }
+struct wl_surface *sw_egl_surface(Window *w) {
+  if (w->gpu || w->frame) return NULL;
+  gpu_configure(w);
+  return w->surface;
+}

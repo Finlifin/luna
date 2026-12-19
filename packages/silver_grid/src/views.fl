@@ -1,0 +1,188 @@
+use silver_editor.{Editor, cluster_end, cluster_width}
+use silver_vterm.{CellSelection, TermGrid, TermPalette}
+use std.prelude.*;
+use surface.{Cell, Surface}
+
+const BG: u32 = 0x11151du32;
+const TEXT: u32 = 0xdce3edu32;
+const MUTED: u32 = 0x788596u32;
+const ACTIVE: u32 = 0x192330u32;
+const SELECTED: u32 = 0x284966u32;
+const GUTTER: usize = 7usize;
+
+-- Return the next token boundary, never starting in a UTF-8 continuation.
+fn word(ch: u8) -> bool = ch == 95u8 or (ch >= 65u8 and ch <= 90u8) or (ch >= 97u8 and ch <= 122u8) or (ch >= 48u8 and ch <= 57u8);
+
+fn token(s: str, at: usize) -> Tuple<usize, u32> {
+    let b = s.byte(at.as(u64)).unwrap();
+    let next = at + 1usize;
+    if b == 45u8 and s.byte(next.as(u64)) == 45u8 {
+        return (s.len(), 0x8192a4u32);
+    }
+    if b == 34u8 {
+        var i = next;
+        while i < s.len() {
+            let c = s.byte(i.as(u64)).unwrap();
+            i += 1usize;
+            break while c == 34u8;
+            if c == 92u8 and i < s.len() {
+                i += 1usize;
+            }
+        }
+        return (i, 0xa7d6a1u32);
+    }
+    return (next, TEXT) while not word(b);
+    var end = next;
+    while end < s.len() and word(s.byte(end.as(u64)).unwrap()) {
+        end += 1usize;
+    }
+    let name = s.slice(at.as(u64), end.as(u64)).unwrap();
+    let color = when {
+        b >= 48u8 and b <= 57u8 => 0xf4be84u32,
+        name == "pub"
+            or name == "fn"
+            or name == "let"
+            or name == "var"
+            or name == "return"
+            or name == "use"
+            or name == "for"
+            or name == "in"
+            or name == "if"
+            or name == "else"
+            or name == "impl"
+            or name == "struct"
+            or name == "match" => 0xd6a8f6u32,
+        b >= 65u8 and b <= 90u8 => 0x80c9e8u32,
+        s.byte(end.as(u64)) == 40u8 => 0x70d6c2u32,
+        else => TEXT,
+    };
+    (end, color)
+}
+
+pub struct EditorView {
+    pub first: usize = 0usize,
+    pub left: usize = 0usize,
+}
+
+impl EditorView {
+    pub fn reveal(*self, doc: *Editor, rows: usize, cols: usize) {
+        let pos = doc.position();
+        let width = cols.saturating_sub(GUTTER).max(1usize);
+        self.first.* = self.first.*.min(pos.line).max((pos.line + 1usize).saturating_sub(rows.max(1usize)));
+        self.left.* = self.left.*.min(pos.column).max((pos.column + 1usize).saturating_sub(width));
+    }
+
+    pub fn hit(*self, doc: *Editor, x: usize, row: usize) -> usize {
+        doc.hit(self.first.* + row, self.left.* + x.saturating_sub(GUTTER))
+    }
+
+    pub fn scroll(*self, doc: *Editor, delta: i32) {
+        let last = doc.line_count() - 1usize;
+        self
+            .first
+            .* = if delta > 0i32 { self.first.*.saturating_sub(delta.as(usize)) } else { (self.first.* + (0i64 - delta.as(i64)).as(usize)).min(last) }
+    }
+
+    pub fn paint(*self, doc: *Editor, screen: *Surface, top: usize, rows: usize, focused: bool) {
+        let active = doc.cursor_line();
+        let sel = doc.selection();
+        for y in 0usize..rows.min(screen.rows().saturating_sub(top)) {
+            let index = self.first.* + y;
+            let current = index == active and focused;
+            let bg = current.select(ACTIVE, BG);
+            screen.band(top + y, bg);
+            let start? = doc.line_start(index) else { continue; }
+            let line = doc.line(index).unwrap();
+            let number = std.fmt.format("{}", index + 1usize);
+            screen.label(5usize.saturating_sub(number.len()), top + y, number.as_str(), current.select(0x79deceu32, MUTED), bg);
+            let text = line.as_str();
+            var i = 0usize;
+            var column = 0usize;
+            var color = TEXT;
+            var until = 0usize;
+            while i < text.len() and column + GUTTER < self.left.* + screen.cols() {
+                let end = cluster_end(text, i);
+                let width = cluster_width(text, i, column);
+                if i >= until {
+                    let (next, ink) = token(text, i);
+                    color = ink;
+                    until = next;
+                }
+                if column >= self.left.* {
+                    let x = GUTTER + column - self.left.*;
+                    let selected = start + i < sel.end() and start + end > sel.start();
+                    let caret = current and start + i <= sel.caret and start + end > sel.caret;
+                    let (ch, after) = builtin.text.decode_utf8_char(text, i.as(u64)).unwrap();
+                    let wide = width == 2usize and ch.as(u32) != 9u32;
+                    let back = selected.select(SELECTED, bg);
+                    var mark = 0u32;
+                    if after.as(usize) < end {
+                        let (cp, _) = builtin.text.decode_utf8_char(text, after).unwrap();
+                        mark = cp.as(u32);
+                    }
+                    screen
+                        .put(
+                            x,
+                            top + y,
+                            Cell { code: ch.as(u32), fg: color, bg: back, mark: mark, flags: caret.select(64u32, 0u32) + wide.select(16u32, 0u32) },
+                        );
+                    for extra in 1usize..width {
+                        screen.put(x + extra, top + y, Cell { code: 32u32, fg: color, bg: back, flags: wide.select(32u32, 0u32) });
+                    }
+                }
+                column += width;
+                i = end;
+            }
+            if current and start + i == sel.caret and column >= self.left.* {
+                screen.put(GUTTER + column - self.left.*, top + y, Cell { code: 32u32, fg: 0x72e1d0u32, bg: bg, flags: 64u32 });
+            }
+        }
+    }
+}
+
+pub struct TerminalView {
+    pub selection: CellSelection,
+    pub palette: TermPalette,
+}
+
+impl TerminalView {
+    pub fn new() -> Self = TerminalView { selection: CellSelection.none(), palette: TermPalette.silver_obsidian() }
+
+    pub fn paint(*self, term: *TermGrid, screen: *Surface, top: usize, focused: bool) {
+        let cursor = term.cursor();
+        let visible = focused and term.modes().cursor_visible and (term.modes().alt_screen or term.offset() == 0usize);
+        for row in 0u16..term.rows() {
+            let y = top + row.as(usize);
+            break while y >= screen.rows();
+            screen.band(y, 0x11141cu32);
+            for col in 0u16..term.cols() {
+                let cell = term.visible_cell(col, row);
+                let a = cell.attrs;
+                let sel = self.selection.*.contains(col, row, term.cols());
+                let cur = visible and cursor.row == row and cursor.col == col;
+                let (fg, bg, _) = self.palette.resolve_cell(cell, sel, cur);
+                let flags =
+                    a.bold.select(1u32, 0u32)
+                        + a.underline.select(2u32, 0u32)
+                        + a.strikethrough.select(4u32, 0u32)
+                        + a.italic.select(8u32, 0u32)
+                        + a.wide_lead.select(16u32, 0u32)
+                        + a.wide_cont.select(32u32, 0u32);
+                let ink = if a.dim { builtin.math.bit_and(fg.rgb().as(u64), 0xfefefeu64).as(u32) / 2u32 } else { fg.rgb() }
+                screen.put(col.as(usize) + 1usize, y, Cell { code: cell.ch, mark: cell.mark, fg: ink, bg: bg.rgb(), flags: flags });
+            }
+        }
+    }
+}
+
+test token_and_scroll {
+    let (n, _) = token("\"a\\\"b\"tail", 0usize);
+    assert(n == 6usize);
+    var view = EditorView {}
+    var doc = Editor.new("abc\n水\nc\nde\nf");
+    doc.navigate(.last);
+    view.reveal(doc.ref, 3usize, 16usize);
+    assert(view.first == 2usize);
+    view.scroll(doc.ref, -1i32);
+    assert(view.first == 3usize and view.hit(doc.ref, 8usize, 0usize) == 11usize);
+}

@@ -6,7 +6,8 @@ pub const PACKAGE = {
     implicit_prelude: false,
     dependencies: {
         std: { namespace: "lang.flurry" },
-        silver_vterm: { namespace: "lang.flurry.packages", version: "^0.1.0", path: "../../../packages/silver_vterm" },
         silver_editor: { namespace: "lang.flurry.packages", version: "^0.1.0", path: "../../../packages/silver_editor" },
+        silver_vterm: { namespace: "lang.flurry.packages", version: "^0.1.0", path: "../../../packages/silver_vterm" },
+        silver_grid: { namespace: "lang.flurry.packages", version: "^0.1.0", path: "../../../packages/silver_grid" },
     },
 }

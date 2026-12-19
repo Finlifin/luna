@@ -3,6 +3,37 @@ use silver_vterm.{Activity, Session, TermColor, TermGrid, VtParser}
 use std.prelude.*;
 
 pub fn main() -> i32 {
+    let args = std.env.args()! {
+        _ => return 31i32,
+    }
+    if args.len() > 1usize and args[1usize].as_str() == "--gpu-test" {
+        var window = silver_grid.Surface.open("Silver GPU")! {
+            _ => return 33i32,
+        }
+        var editor = Editor.new("pub fn sample() -> i32 {\n    42i32\n}");
+        var editor_view = silver_grid.EditorView {}
+        editor_view.paint(editor.ref, window.ref, 1usize, 4usize, true);
+        var term = TermGrid.new(48u16, 4u16, 8usize)! {
+            _ => return 32i32,
+        }
+        var vt = VtParser.new();
+        let text = String.from_str("\x{1b}[1;38;2;88;220;194mFlurry 水\x{1b}[0m\r\n> ");
+        vt.feed_bytes(text.as_bytes(), term.ref);
+        var term_view = silver_grid.TerminalView.new();
+        term_view.paint(term.ref, window.ref, 5usize, true);
+        window.label(0usize, 0usize, "Silver GPU 1234", 0xffffffu32, 0u32);
+        window.present(.verify = true)! {
+            _ => return 34i32,
+        }
+        window.present(.verify = true)! {
+            _ => return 35i32,
+        }
+        return 0i32;
+    }
+    self_test()
+}
+
+fn self_test() -> i32 {
     var e = Editor.new("hello\n水");
     e.navigate(.last);
     e.erase()! {
