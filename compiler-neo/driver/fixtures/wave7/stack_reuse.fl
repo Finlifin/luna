@@ -1,0 +1,18 @@
+use std.runtime.{GuardedStackPool, StackPool}
+
+pub fn main() -> i32 {
+    var pool = GuardedStackPool.new(16384usize)! {
+        _ => return 1i32,
+    }
+    let first = pool.acquire_stack(8192usize)! {
+        _ => return 2i32,
+    }
+    let address = first.base_addr();
+    unsafe { pool.release_stack(first) }
+    let next = pool.acquire_stack(4096usize)! {
+        _ => return 3i32,
+    }
+    let reused = next.base_addr() == address and pool.active_slots() == 1usize;
+    unsafe { pool.release_stack(next) }
+    if reused and pool.active_slots() == 0usize { 42i32 } else { 4i32 }
+}

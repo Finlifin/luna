@@ -553,7 +553,15 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    fn acquire_stack(*self, min_bytes: usize) -> !StackPoolErr StackSlot {
+    fn acquire_stack(*self, min_bytes: usize) -> !StackPoolErr StackSlot
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.free_slots.buffer(), .heap)
+                and system(),
+    {
         let needed = if min_bytes > self.default_stack_bytes.* { min_bytes } else { self.default_stack_bytes.* }
         let guard_bytes = self.guard_bytes.*;
         let align_unit: usize = inline if is_default_allocator(alloc) and build.target.is_linux() and build.target.is_arch(.x86_64) {
@@ -632,7 +640,15 @@ where
         }
     }
 
-    unsafe fn release_stack(*self, slot: StackSlot) {
+    unsafe fn release_stack(*self, slot: StackSlot)
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.free_slots.buffer(), .heap)
+                and system(),
+    {
         if slot.pool_id != self.pool_uid.* {
             panic("StackSlot released to wrong GuardedStackPool");
         }
@@ -674,7 +690,15 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    fn drop(*self) {
+    fn drop(*self)
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.free_slots.buffer(), .heap)
+                and system(),
+    {
         if self.active_count.* != 0 {
             panic("GuardedStackPool dropped with active unreturned StackSlots");
         }
