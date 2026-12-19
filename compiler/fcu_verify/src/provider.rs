@@ -2193,6 +2193,9 @@ fn default_needs_drop_rec(fcu: &Fcu, ty: TermId, env: Option<&BoundEnv<'_>>, dep
             if matches!(fcu.pool.view(sig_res), TermData::TraitObject { .. }) {
                 return true;
             }
+            if matches!(fcu.pool.view(sig_res), TermData::PureFunction(_)) {
+                return false;
+            }
             let (ctx_res, ctx_env) = resolve_bound_in_env(fcu, context, env);
             match fcu.pool.view(ctx_res) {
                 TermData::Primitive(Primitive::Unit) => false,
@@ -2400,6 +2403,9 @@ fn default_needs_drop_tid_rec(pt: &mut PerThread<'_>, ty: TermId, depth: u32) ->
         TermData::ContextualClosure { signature, context } => {
             if matches!(fcu.pool.view(signature), TermData::TraitObject { .. }) {
                 return true;
+            }
+            if matches!(fcu.pool.view(signature), TermData::PureFunction(_)) {
+                return false;
             }
             match fcu.pool.view(context) {
                 TermData::Primitive(Primitive::Unit) => false,

@@ -21411,6 +21411,7 @@ fn elaborate_closure_expr(
         },
     );
     let sig_core = if !matches!(elab.pool().view(sig_result), TermData::Computation { .. })
+        && !env_tys.iter().any(|&ty| type_may_have_implicit_drop(elab, ty))
         && is_closure_body_provably_pure(elab, body_e, outer_cutoff)
     {
         elab.pool()

@@ -2879,6 +2879,33 @@ fn main() -> i32 {
 "#,
         &["E2202"],
     );
+    assert_check_rejects(
+        "issue_0254_captured_impure_drop_rejected_for_pure_closure",
+        r#"
+use std.sync.atomics.{AtomicU64, AtomicOrdering, static_atomic_u64};
+static DROPPED: AtomicU64 = static_atomic_u64(0u64);
+struct ImpureDrop {}
+impl Drop for ImpureDrop {
+    fn drop(*self) {
+        DROPPED.store(1u64, AtomicOrdering.relaxed);
+    }
+}
+pure fn call_pure_closure(f: %c pure fn(u64) -> u64, x: u64) -> u64
+where c: Type.vars.Closure
+{
+    f(x)
+}
+fn main() -> i32 {
+    let g = ImpureDrop {};
+    let _ = call_pure_closure(|x: u64| -> u64 {
+        let _ = g;
+        x + 1u64
+    }, 41u64);
+    0i32
+}
+"#,
+        &["E2202"],
+    );
 
     // 4. Positive controls: genuinely pure lambdas (non-capturing & capturing) satisfy both
     //    plain `pure fn(...)` and `%c pure fn(...)`.
