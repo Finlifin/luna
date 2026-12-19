@@ -58,7 +58,8 @@ fn is_proposition(
     -- A projected associated type stays in the binder's proof world.
     -- Peel its receiver path, keeping projections of ordinary value
     -- parameters in the program contract.
-    var left = hir.child(id, 0usize).unwrap();
+    let operand = hir.child(id, 0usize).unwrap();
+    var left = operand;
 
     while true {
         let .expr(sub) = hir.element(left).unwrap() else { return false; }
@@ -74,13 +75,28 @@ fn is_proposition(
                 _ => return false,
             }
 
-            let value? = term else { return false; }
-            return fc.pool.sort(value) == .ty;
+            if term is value? do {
+                return fc.pool.sort(value) == .ty;
+            }
         }
 
-        if kind == .nf_call {
-            let head? = hir.child(left, 0usize) else { return false; }
-            let decl? = sigs.initializer_reference(fc, file, head) else { return false; }
+        -- A concrete type can lead either side of an equality. Check the
+        -- complete name, not the owner of a value such as Enum.variant.
+        let bare = operand == left and (kind matches .path or .resolved_def);
+        let qualified = if operand == left and kind == .projection {
+            let parent = hir.child(left, 0usize).unwrap();
+            let .expr(base) = hir.element(parent).unwrap() else { return false; }
+            hir.expr_tag(base) == .resolved_module
+        } else {
+            false
+        }
+        if kind == .nf_call or bare or qualified {
+            let head = if kind == .nf_call { hir.child(left, 0usize).unwrap() } else { left }
+            let decl? = sigs.initializer_reference(fc, file, head) else {
+                return false while not bare;
+                let name? = hir.node(left).unwrap().name else { return false; }
+                return sigs.primitive(fc.strings.get(name).unwrap_or("")).is_some();
+            }
             let scope? = file.for_decl(decl) else { return false; }
             let target? = scope.owner(decl) else { return false; }
             return target.item_tag
@@ -1066,6 +1082,25 @@ test associated_equalities_are_not_runtime_field_predicates {
             )
             .unwrap();
     std.panic.assert_eq(algebra.contracts.requires_exprs.len, 0u32);
+    let reversed =
+        expr_tests
+            .program(
+                "trait Stream { assoc Item:Type; } struct Token {} "
+                "fn same(a:J.Item) where J :- Stream, requires Token == J.Item {}",
+                code.ref,
+            )
+            .unwrap();
+    std.panic.assert_eq(reversed.contracts.requires_exprs.len, 0u32);
+    let primitive =
+        expr_tests
+            .program(
+                "trait Stream { assoc Item:Type; } "
+                "fn same(a:J.Item) where J :- Stream, requires u32 != J.Item {}",
+                code.ref,
+            )
+            .unwrap();
+    std.panic.assert_eq(primitive.contracts.requires_exprs.len, 0u32);
+
     let runtime =
         expr_tests
             .program("struct Point { x:u32, } fn bounded(p:Point) where requires p.x == 4u32 {}", code.ref)
