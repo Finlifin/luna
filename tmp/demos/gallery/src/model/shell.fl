@@ -58,6 +58,7 @@ impl Page {
 impl Gallery {
     fn rail(*self, scope: *Scope, p: Palette) -> #[theme_ctx] UiNode {
         let page = self.page.*;
+        let feedback = self.animate.*;
         let name = self.backend.* match {
             .vulkan_native? => "Vulkan",
             .wgpu_native? => "WebGPU",
@@ -69,7 +70,7 @@ impl Gallery {
         for i in 0usize..12usize {
             let item = PAGES[i].*;
             let node = p.nav_item(item.title(), page == item, 188.0f32)#;
-            rows.push(scope.on(Command.visit(item), node));
+            rows.push(scope.on(Command.visit(item), demo_controls.interactive(node, feedback, .rail = true)));
         }
         vbox {
             width: 228px,
@@ -112,7 +113,7 @@ impl Gallery {
         let mode = theme.colors().mode;
         var colors = UiChildren.new();
         for i in 0usize..4usize {
-            colors.push(scope.on(Command.color(i), p.swatch(ACCENTS[i].*.resolve(mode), color == i)));
+            colors.push(scope.on(Command.color(i), p.swatch(demo_controls.scheme(.mode = mode, .accent = ACCENTS[i].*).accent, color == i)));
         }
         let amount = slider { 0.0f32, width: 236px, height: 18px, bg: linear_rgb(p.accent) }#;
         let output = p.text("", 76.0f32, 24.0f32, .align = 1.0f32, .ink = p.accent)#;
@@ -124,7 +125,7 @@ impl Gallery {
             height: 648px,
             padding: 26.0f32,
             gap: 16.0f32,
-            radius: 18.0f32,
+            radius: 12.0f32,
             bg: linear_rgb(p.surface),
             border_width: 1.0f32,
             border_color: linear_rgb(p.edge),
@@ -141,7 +142,7 @@ impl Gallery {
             p.stepper(number.as_str(), 236.0f32, minus, plus)#,
             p.divider(236.0f32),
             p.caption("↑  ↓    Browse components", 236.0f32)#,
-            scope.on(Command.reset, p.action("Reset examples", .outline, 236.0f32)#),
+            scope.on(Command.reset, demo_controls.interactive(p.action("Reset examples", .outline, 236.0f32)#, animate)),
         }
     }
 
@@ -150,6 +151,7 @@ impl Gallery {
         let colors = theme.colors();
         let p = Palette.from_colors(colors);
         let page = self.page.*;
+        let feedback = self.animate.*;
         let title = std.fmt.format("{}/12", self.index() + 1usize);
         var local = scope.fresh();
         let copied = self.copied.*;
@@ -184,7 +186,7 @@ impl Gallery {
                             height: 456px,
                             padding: 28.0f32,
                             gap: 16.0f32,
-                            radius: 18.0f32,
+                            radius: 12.0f32,
                             bg: linear_rgb(p.surface),
                             border_width: 1.0f32,
                             border_color: linear_rgb(p.edge),
@@ -202,18 +204,18 @@ impl Gallery {
                             width: 600px,
                             height: 172px,
                             padding: 24.0f32,
-                            radius: 18.0f32,
+                            radius: 12.0f32,
                             gap: 14.0f32,
-                            bg: linear_rgb(colors.inverse),
+                            bg: linear_rgb(p.subtle),
                             hbox {
                                 width: 552px,
                                 height: 36px,
                                 align_items: AlignItems.center,
-                                p.text("FLURRY", 456.0f32, 24.0f32, .size = 12u16, .ink = colors.inverse_muted)#,
-                                local.on(Command.copy, p.action(if copied { "Copied" } else { "Copy" }, .secondary, 96.0f32)#),
+                                p.text("FLURRY", 456.0f32, 24.0f32, .size = 12u16, .ink = p.muted)#,
+                                local.on(Command.copy, demo_controls.interactive(p.action(if copied { "Copied" } else { "Copy" }, .secondary, 96.0f32)#, feedback)),
                             },
-                            p.text(page.example(), 552.0f32, 40.0f32, .size = 16u16, .ink = colors.inverse_accent)#,
-                            p.text("silver_widgets   /   silver_gui", 552.0f32, 20.0f32, .size = 12u16, .ink = colors.inverse_muted)#,
+                            p.text(page.example(), 552.0f32, 40.0f32, .size = 16u16, .ink = p.accent)#,
+                            p.text("silver_widgets   /   silver_gui", 552.0f32, 20.0f32, .size = 12u16, .ink = p.muted)#,
                         },
                     },
                     inspector,

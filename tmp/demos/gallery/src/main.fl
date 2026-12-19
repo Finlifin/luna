@@ -55,7 +55,7 @@ pub fn main() -> i32 {
     let _ = win.menu_key("Next field", .tab);
     win.accept_text(true);
     let cfg = window_config { title: "Silver Gallery", width: 1200u32, height: 800u32, target_hz: 240u32 }
-    let app = SilverApp.new_wgpu_fallback(cfg, Theme.silver_light())! {
+    let app = SilverApp.new_wgpu_fallback(cfg, demo_controls.theme())! {
         _ => return 4i32,
     }
     var ui = DesktopSession<Mounted>.new(win, app, Mounted.new(Gallery.new(backend)));

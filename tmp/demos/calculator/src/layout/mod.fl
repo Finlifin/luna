@@ -135,7 +135,7 @@ impl Orbit {
         let p = self.palette.*;
         let value = number(self.calc.history[i].*);
         let over = self.input.hovered(Target.history(i));
-        let style = Appearance.empty().rounded(14.0f32).fill(if over { p.raised } else { p.panel });
+        let style = Appearance.empty().rounded(demo_style.RADIUS).fill(if over { p.raised } else { p.panel });
         hbox {
             width: 144px,
             height: 38px,

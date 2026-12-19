@@ -25,7 +25,7 @@ fn run_snapshot(out_path: str, light: bool) -> i32 {
     let doc = parse_markdown(raw.as_str())! {
         _ => return 10i32,
     }
-    let th = if light { MarkdownTheme.light() } else { MarkdownTheme.dark() }
+    let th = MarkdownTheme.from_colors(demo_controls.scheme(.mode = if light { .light } else { .dark }), .metrics = viewer.reading_metrics());
     var gpu = MarkdownGpuRenderer.new_offscreen(1080u32, 820u32, .theme = th)! {
         _ => return 11i32,
     }
@@ -65,7 +65,7 @@ fn run_bench() -> i32 {
     }
     let parse_us = t0.elapsed().as_micros().as(u64);
 
-    var gpu = MarkdownGpuRenderer.new_offscreen(1200u32, 800u32, .theme = MarkdownTheme.dark())! {
+    var gpu = MarkdownGpuRenderer.new_offscreen(1200u32, 800u32, .theme = MarkdownTheme.from_colors(demo_controls.scheme(), .metrics = viewer.reading_metrics()))! {
         _ => return 21i32,
     }
     let t1 = std.time.Instant.now();
@@ -106,7 +106,7 @@ fn run_bench() -> i32 {
 -- Exercise the same label tree and snapped glyphs as the desktop reader.
 fn run_window_bench(scale: f32) -> i32 {
     let cfg = window_config { title: "Silver Markdown", width: 1200u32, height: 800u32 }
-    let theme = Theme.from_colors(MarkdownTheme.reading_colors(.dark));
+    let theme = demo_controls.theme();
     var app = SilverApp.new_wgpu_fallback(cfg, theme)! {
         _ => return 30i32,
     }
@@ -142,7 +142,7 @@ fn run_window_bench(scale: f32) -> i32 {
 
 fn run_window_snapshot(out_path: str, scroll_y: f32, with_selection: bool, light: bool, scale: f32) -> i32 {
     let cfg = window_config { title: "Silver Markdown", width: 1200u32, height: 800u32 }
-    let theme = Theme.from_colors(MarkdownTheme.reading_colors(if light { .light } else { .dark }));
+    let theme = demo_controls.theme(.mode = if light { .light } else { .dark });
     var app = SilverApp.new_wgpu_fallback(cfg, theme)! {
         _ => return 30i32,
     }
@@ -262,7 +262,7 @@ pub fn main() -> i32 {
     let _ = win.menu_key("Clear selection", .char(108u8), .ctrl = true);
     let _ = win.menu_key("Toggle theme", .char(100u8), .ctrl = true);
     let cfg = window_config { title: "Silver Markdown", width: 1200u32, height: 800u32, target_hz: 240u32 }
-    let app = SilverApp.new_wgpu_fallback(cfg, Theme.from_colors(MarkdownTheme.reading_colors(.dark)))! {
+    let app = SilverApp.new_wgpu_fallback(cfg, demo_controls.theme())! {
         _ => return 4i32,
     }
     let name = backend match {
@@ -282,7 +282,7 @@ pub fn main() -> i32 {
 
 test demo_documents_mount_and_render_on_gpu {
     let cfg = window_config { title: "Silver Markdown Demo Test", width: 1200u32, height: 800u32 }
-    let theme = Theme.from_colors(MarkdownTheme.reading_colors(.dark));
+    let theme = demo_controls.theme();
     var app = SilverApp.new_wgpu_fallback(cfg, theme)! {
         _ => {
             assert(false);
@@ -319,4 +319,9 @@ test demo_documents_mount_and_render_on_gpu {
         assert(frame.instanced_draw_calls == 1u32);
         assert(frame.instanced_sdf_count > 10usize);
     }
+}
+
+test demo_colors_match_reader {
+    assert(demo_controls.scheme() == MarkdownTheme.reading_colors(.dark));
+    assert(demo_controls.scheme(.mode = .light) == MarkdownTheme.reading_colors(.light));
 }

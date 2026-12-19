@@ -1,0 +1,108 @@
+-- Copyright (c) 2026 Finlifin
+-- SPDX-License-Identifier: MPL-2.0
+use silver_gui.colors.{Accent, ColorScheme, SchemeMode, foreground, mix, readable}
+use silver_gui.{Motion, Pose, Theme, Transition, UiNode}
+use std.prelude.*;
+
+-- Match the reader without making the other applications load Markdown.
+pub pure fn scheme(.mode: SchemeMode = .dark, .accent: Accent = .teal) -> ColorScheme {
+    let dark = mode == SchemeMode.dark;
+    var c = ColorScheme.new(mode, .accent = accent);
+    c.canvas = if dark { demo_style.CANVAS } else { 0xF2F1ECu32 }
+    c.surface = if dark { demo_style.SURFACE } else { 0xFCFBF7u32 }
+    c.subtle = if dark { demo_style.SUBTLE } else { 0xF0F0EAu32 }
+    c.edge = if dark { demo_style.EDGE } else { 0xDFE1DBu32 }
+    c.ink = if dark { demo_style.INK } else { 0x272F2Du32 }
+    c.muted = if dark { demo_style.MUTED } else { 0x606B68u32 }
+    c.accent = readable(mix(c.accent, c.muted, 0.46f32), c.surface);
+    c.on_accent = foreground(c.accent);
+    c.tint = mix(c.surface, c.accent, 0.14f32);
+    c.on_tint = readable(c.accent, c.tint);
+    c.hover = mix(c.surface, c.accent, 0.08f32);
+    c.pressed = mix(c.surface, c.accent, 0.22f32);
+    c.selected = mix(c.surface, c.accent, 0.38f32);
+    c.stripe = mix(c.surface, c.subtle, 0.45f32);
+    c.positive = if dark { 0x96C6AEu32 } else { 0x346955u32 }
+    c
+}
+
+pub fn theme(.mode: SchemeMode = .dark) -> Theme {
+    var t = Theme.from_colors(scheme(.mode = mode));
+    t.use_squircle = false;
+    t
+}
+
+-- Keep content hit boxes stationary. Only the compositor layer moves.
+pub pure fn press(.rail: bool = false) -> Motion {
+    Motion
+        .new(
+            .hover = if rail { Pose.new(.x = 2.0f32) } else { Pose.new(.y = -1.5f32, .scale = 1.018f32) },
+            .press = Pose.new(.scale = if rail { 0.985f32 } else { 0.95f32 }),
+            .transition = Transition.spring(demo_style.PRESS_K, demo_style.PRESS_D),
+        )
+}
+
+pub pure fn enter(index: usize) -> Motion {
+    var motion = press();
+    motion.initial = Pose.new(.y = 6.0f32, .opacity = 0.0f32);
+    motion.stagger(index, 0.028f32)
+}
+
+pub fn interactive(node: UiNode, enabled: bool, .rail: bool = false) -> &node UiNode {
+    if enabled { node.motion(press(.rail = rail)) } else { node }
+}
+
+test feedback {
+    let motion = press();
+    assert(motion.target(true, true).scale < 1.0f32);
+    assert(motion.target(true, false).y < 0.0f32);
+    assert(motion.target(false, false) == Pose.new());
+    assert(enter(1usize).delay > enter(0usize).delay);
+    assert(press(.rail = true).target(true, false).scale == 1.0f32);
+}
+
+-- Canvas clients keep stable hit boxes and animate only the surface tint.
+pub struct Feedback {
+    spring: silver_gui.SpringState,
+    last: ?u64 = null,
+    running: bool = false,
+}
+
+impl Feedback {
+    pub fn new() -> Self {
+        Self { spring: silver_gui.SpringState.at_rest(0.0f32) }
+    }
+
+    pub fn flash(*self) {
+        self.spring.* = silver_gui.SpringState.at_rest(1.0f32);
+        self.last.* = null;
+        self.running.* = true;
+    }
+
+    pub fn tick(*self, now: u64) -> bool {
+        return false while not self.running.*;
+        let previous = self.last.*.unwrap_or(now);
+        self.last.* = now;
+        self.running.* = self.spring.advance(0.0f32, demo_style.FLASH_K, demo_style.FLASH_D, now.saturating_sub(previous).as(f32) * 0.000000001f32);
+
+        -- Paint the final resting frame too.
+        true
+    }
+
+    pub fn tint(*self, base: u32, accent: u32) -> u32 {
+        mix(base, accent, self.spring.pos().max(0.0f32) * 0.22f32)
+    }
+}
+
+test feedback_settles {
+    var pulse = Feedback.new();
+    assert(not pulse.tick(0u64));
+    pulse.flash();
+    assert(pulse.tick(8000000000u64));
+    assert(pulse.tint(0u32, 0xffffffu32) != 0u32);
+    for i in 1u64..120u64 {
+        let _ = pulse.tick(8000000000u64 + i * 16666667u64);
+    }
+    assert(not pulse.tick(10000000000u64));
+    assert(pulse.tint(0u32, 0xffffffu32) == 0u32);
+}

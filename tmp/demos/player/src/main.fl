@@ -1,6 +1,5 @@
 -- Copyright (c) 2026 Finlifin
 -- SPDX-License-Identifier: MPL-2.0
-
 use silver_desktop.DesktopWindow;
 use silver_gui.style.linear_rgb;
 use silver_gui.{
@@ -11,9 +10,7 @@ use silver_gui.{
     Motion,
     MountableView,
     MountedState,
-    Pose,
     SilverApp,
-    Theme,
     UiNode,
     Visual,
     WidgetEvent,
@@ -21,7 +18,6 @@ use silver_gui.{
     framebuffer,
     hbox,
     label,
-    secondary_button,
     slider,
     theme_ctx,
     toggle_button,
@@ -94,16 +90,16 @@ fn seek_position(fraction: f32, length: u64) -> u64 {
 
 fn transport_style(selected: bool) -> #[theme_ctx] Appearance {
     let colors = theme_ctx()#.colors();
-    let shape = Appearance.empty().rounded(21.0f32).type_size(15u16);
-    if selected { shape.fill(colors.accent).ink(colors.on_accent) } else { shape }
+    let shape = Appearance.empty().rounded(silver_widgets.Metrics {}.radius).type_size(14u16);
+    if selected { shape.fill(colors.accent).ink(colors.on_accent) } else { shape.fill(colors.surface).ink(colors.ink).border(colors.edge, 1.0f32) }
 }
 
 fn transport_motion() -> Motion {
-    Motion.new(.hover = Pose.new(.scale = 1.04f32), .press = Pose.new(.scale = 0.93f32))
+    demo_controls.press()
 }
 
 fn transport(title: str) -> #[theme_ctx] UiNode {
-    secondary_button { title, width: 104px, height: 42px, appearance: transport_style(false)# }#.motion(transport_motion())
+    silver_widgets.Palette.current()#.action(title, .outline, 104.0f32)#.motion(transport_motion())
 }
 
 impl Player {
@@ -131,7 +127,7 @@ impl Player {
             if self.muted.* { "Unmute" } else { "Mute" },
             self.muted.*,
             width: 104px,
-            height: 42px,
+            height: 36px,
             appearance: transport_style(self.muted.*)#,
         }#
     }
@@ -174,14 +170,14 @@ impl MountableView<Change, Command> for Player {
         let colors = theme_ctx()#.colors();
         let title = String.from_str(self.title.as_str());
         let play =
-            button { "", width: 104px, height: 42px, single_line: true, text_align: 0.5f32, appearance: transport_style(true)# }#
+            button { "", width: 104px, height: 36px, single_line: true, text_align: 0.5f32, appearance: transport_style(true)# }#
                 .motion(transport_motion());
         let timeline = slider { 0.0f32, width: 960px, height: 20px, bg: linear_rgb(colors.accent) }#;
         vbox {
             width: 1000px,
             height: 720px,
             padding: 20.0f32,
-            gap: 16.0f32,
+            gap: 11.0f32,
             bg: linear_rgb(colors.canvas),
             hbox {
                 width: 960px,
@@ -210,16 +206,16 @@ impl MountableView<Change, Command> for Player {
             scope.on(Command.scrub, scope.value(Change.position, timeline, Player.fraction)),
             hbox {
                 width: 960px,
-                height: 42px,
+                height: 36px,
                 scope
                     .text(
                         Change.clock,
-                        label { "", width: 198px, height: 42px, single_line: true, font_px: 16u16, color: linear_rgb(colors.ink) }#,
+                        label { "", width: 198px, height: 36px, single_line: true, font_px: 16u16, color: linear_rgb(colors.ink) }#,
                         Player.clock,
                     ),
                 hbox {
                     width: 564px,
-                    height: 42px,
+                    height: 36px,
                     gap: 11.0f32,
                     scope.on(Command.restart, transport("Start")#),
                     scope.on(Command.back, transport("− 10 s")#),
@@ -230,7 +226,7 @@ impl MountableView<Change, Command> for Player {
                 label {
                     "Space   /   ←  →",
                     width: 198px,
-                    height: 42px,
+                    height: 36px,
                     single_line: true,
                     font_px: 14u16,
                     color: linear_rgb(colors.muted),
@@ -322,7 +318,7 @@ fn play(api: *Decoder, handle: usize, path: str) -> i32 {
     let linked = unsafe { win.attach_dma_feed(api.player_feed(handle)) }
     return fail("Vulkan DMA-BUF import unavailable") while not linked;
     let cfg = window_config { title: "Silver Player", width: W, height: H, target_hz: 120u32 }
-    let app = SilverApp.new_wgpu_fallback(cfg, Theme.from_colors(silver_gui.ColorScheme.new(.dark, .accent = .teal)))! {
+    let app = SilverApp.new_wgpu_fallback(cfg, demo_controls.theme())! {
         _ => return fail("Cannot create scene"),
     }
     let name = std.path.Path.new(path).file_name().unwrap_or(path);

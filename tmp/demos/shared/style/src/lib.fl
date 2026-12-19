@@ -1,0 +1,19 @@
+-- Copyright (c) 2026 Finlifin
+-- SPDX-License-Identifier: MPL-2.0
+
+-- Shared by the demo surfaces, including the standalone cell renderer.
+pub const CANVAS: u32 = 0x181c1eu32;
+pub const SURFACE: u32 = 0x202426u32;
+pub const SUBTLE: u32 = 0x2a3032u32;
+pub const EDGE: u32 = 0x373e40u32;
+pub const INK: u32 = 0xe4e5dfu32;
+pub const MUTED: u32 = 0xa4afadu32;
+pub const ACCENT: u32 = 0x89c8bbu32;
+pub const TINT: u32 = 0x2e3838u32;
+pub const RADIUS: f32 = 9.0f32;
+pub const PRESS_K: f32 = 385.0f32;
+pub const PRESS_D: f32 = 25.0f32;
+pub const FLASH_K: f32 = 215.0f32;
+pub const FLASH_D: f32 = 22.0f32;
+pub const NOTICE_K: f32 = 125.0f32;
+pub const NOTICE_D: f32 = 18.0f32;

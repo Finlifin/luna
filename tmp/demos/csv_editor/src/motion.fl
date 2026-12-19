@@ -22,8 +22,8 @@ impl Motion {
     }
 
     fn tick(*self, dt: f32) -> bool {
-        let a = self.pulse.advance(0.0f32, 215.0f32, 22.0f32, dt);
-        let b = self.status.advance(0.0f32, 125.0f32, 18.0f32, dt);
+        let a = self.pulse.advance(0.0f32, demo_style.FLASH_K, demo_style.FLASH_D, dt);
+        let b = self.status.advance(0.0f32, demo_style.NOTICE_K, demo_style.NOTICE_D, dt);
         a or b
     }
 }

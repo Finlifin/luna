@@ -22,7 +22,7 @@ use silver_gui.{
 use silver_widgets.{Date, Edit, EditBuffer, FieldKind, Mark, Month, Palette, Viewport}
 use std.prelude.*;
 
-const ACCENTS: Array<Accent, 4> = [Accent.violet, Accent.teal, Accent.rose, Accent.blue];
+const ACCENTS: Array<Accent, 4> = [Accent.teal, Accent.blue, Accent.violet, Accent.rose];
 
 enum Page {
     selection,
@@ -120,7 +120,7 @@ impl Gallery {
         let month = Month.new(2026u32, 12u32).unwrap();
         Gallery {
             page: Page.selection,
-            dark: false,
+            dark: true,
             color: 0usize,
             animate: true,
             amount: 0.68f32,
@@ -147,7 +147,7 @@ impl Gallery {
 
     fn scheme(*self) -> ColorScheme {
         let mode = if self.dark.* { SchemeMode.dark } else { SchemeMode.light }
-        ColorScheme.new(mode, .accent = ACCENTS[self.color.*].*)
+        demo_controls.scheme(.mode = mode, .accent = ACCENTS[self.color.*].*)
     }
 
     fn fraction(*self) -> f32 = self.amount.*;
@@ -330,7 +330,7 @@ impl MountableView<Change, Command> for Gallery {
 
 fn bench() -> i32 {
     let cfg = window_config { title: "Gallery", width: 1200u32, height: 800u32 }
-    let theme = Theme.silver_light();
+    let theme = demo_controls.theme();
     var app = SilverApp.new_wgpu_fallback(cfg, theme)! {
         _ => return 1i32,
     }
@@ -360,7 +360,7 @@ fn bench() -> i32 {
 
 test every_page_mounts_and_routes_navigation {
     let cfg = window_config { title: "Gallery", width: 1200u32, height: 800u32 }
-    let theme = Theme.silver_light();
+    let theme = demo_controls.theme();
     var app = SilverApp.new_wgpu_fallback(cfg, theme)! {
         _ => builtin.control.runtime_abort(),
     }

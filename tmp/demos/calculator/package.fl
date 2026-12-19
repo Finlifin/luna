@@ -7,6 +7,8 @@ pub const PACKAGE = {
     entry: "src/main.fl",
     implicit_prelude: false,
     dependencies: {
+        demo_controls: { namespace: "lang.flurry.demos", version: "^0.1.0", path: "../shared/controls" },
+        demo_style: { namespace: "lang.flurry.demos", version: "^0.1.0", path: "../shared/style" },
         std: { namespace: "lang.flurry" },
         silver_gui: { namespace: "lang.flurry.packages", version: "^0.1.0", path: "../../../packages/silver_gui" },
         silver_desktop: { namespace: "lang.flurry.packages", version: "^0.1.0", path: "../../../packages/silver_desktop" },

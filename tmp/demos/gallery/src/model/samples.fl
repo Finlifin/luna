@@ -98,7 +98,7 @@ impl Gallery {
 
     fn action(animate: bool, s: *Scope, p: Palette, title: str, style: ActionStyle) -> #[theme_ctx] UiNode {
         let node = p.action(title, style, 160.0f32)#;
-        let target = if animate { node.motion(press_motion()) } else { node }
+        let target = demo_controls.interactive(node, animate);
         s.on(Command.activate, target)
     }
 

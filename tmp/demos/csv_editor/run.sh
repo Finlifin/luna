@@ -13,7 +13,7 @@ compiler=$(sh tmp/demos/compiler.sh)
 needs_build() {
     [ "${LEDGER_REBUILD:-0}" = 1 ] || [ ! -x "$binary" ] || [ ! -f "$backend" ] ||
     [ "$compiler" -nt "$binary" ] ||
-    [ -n "$(find packages library ecosystem "$demo" -name target -prune -o \
+    [ -n "$(find packages library ecosystem "$demo" tmp/demos/shared -name target -prune -o \
         -name '*.fl' -newer "$binary" -print -quit)" ] ||
     [ -n "$(find packages/silver_window/native -type f -newer "$backend" -print -quit)" ]
 }
