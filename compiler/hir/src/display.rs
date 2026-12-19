@@ -860,8 +860,13 @@ impl Display for ExprKind<'_> {
                 }
                 f.write_str("))")
             }
-            Self::ContextualExprType(bindings, result) => {
-                f.write_str("(contextual-expr-type (context")?;
+            Self::ContextualExprType(bindings, result)
+            | Self::UnsafeContextualExprType(bindings, result) => {
+                if matches!(self, Self::UnsafeContextualExprType(..)) {
+                    f.write_str("(unsafe-contextual-expr-type (context")?;
+                } else {
+                    f.write_str("(contextual-expr-type (context")?;
+                }
                 for entry in bindings {
                     write!(
                         f,

@@ -665,6 +665,7 @@ impl<'a> TermFlimgEncoder<'a> {
                     self.push_node(TTAG_CONTEXTUAL_CLOSURE, off)
                 }
                 TermData::CodeExpr { context, result } => {
+                    let is_unsafe = self.fcu.pool.is_code_expr_unsafe(term);
                     let r = self.encode_term(result, depth + 1);
                     let mut pairs = Vec::with_capacity(context.len() * 2);
                     for (sym, cty) in context {
@@ -673,7 +674,8 @@ impl<'a> TermFlimgEncoder<'a> {
                     }
                     let off = self.builder.term_extra.len() as u32;
                     self.builder.term_extra.push(r);
-                    self.builder.term_extra.push((pairs.len() / 2) as u32);
+                    let len_word = ((pairs.len() / 2) as u32) | if is_unsafe { 1 << 31 } else { 0 };
+                    self.builder.term_extra.push(len_word);
                     self.builder.term_extra.extend_from_slice(&pairs);
                     self.push_node(TTAG_CODE_EXPR, off)
                 }
@@ -1441,7 +1443,9 @@ fn decode_flimg_term_table(
                         .get(extra[off] as usize)
                         .copied()
                         .unwrap_or(TermId::ANY_TYPE);
-                    let len = extra[off + 1] as usize;
+                    let len_word = extra[off + 1];
+                    let is_unsafe = (len_word & (1 << 31)) != 0;
+                    let len = (len_word & !(1 << 31)) as usize;
                     let mut context = Vec::with_capacity(len);
                     for j in 0..len {
                         let base = off + 2 + j * 2;
@@ -1455,13 +1459,7 @@ fn decode_flimg_term_table(
                             .unwrap_or(TermId::ANY_TYPE);
                         context.push((sym, cty));
                     }
-                    pool.intern_term(
-                        ThreadId::MAIN,
-                        &TermKey::CodeExpr {
-                            context: &context,
-                            result,
-                        },
-                    )
+                    pool.intern_code_expr(ThreadId::MAIN, &context, result, is_unsafe)
                 } else {
                     TermId::ANY_TYPE
                 }

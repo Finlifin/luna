@@ -139,6 +139,14 @@ pub fn elaborate_decl_sig(
     let item_idx = file.decl_to_item.get(&decl).copied().unwrap_or(0);
     validate_item_attrs(exec, pt, &file, decl, item_idx, &item)?;
     let attrs = eval_item_attr_bits(exec, pt, &file, decl, item_idx);
+    check_target_feature_inline_conflict(
+        pt.fcu,
+        AnalUnit::decl_sig(decl),
+        file.file_id,
+        item.span,
+        decl,
+        attrs,
+    )?;
     if attrs.contains(DeclAttrBits::VALUE_RECEIVER) {
         let trait_method = pt
             .fcu
@@ -2774,7 +2782,12 @@ pub fn eval_type_expr(
             }
             eval_type_expr(exec, pt, file, *target_expr, scope)
         }
-        OwnedExprKind::ContextualExprType(ctx, result) => {
+        OwnedExprKind::ContextualExprType(ctx, result)
+        | OwnedExprKind::UnsafeContextualExprType(ctx, result) => {
+            let is_unsafe = matches!(
+                file.expr(expr_id).kind,
+                OwnedExprKind::UnsafeContextualExprType(..)
+            );
             let mut pairs = SmallVec::<[(fcu::SymId, TermId); 4]>::with_capacity(ctx.len());
             for b in ctx {
                 let bsym = pool.intern_sym(tid, &b.name);
@@ -2784,13 +2797,7 @@ pub fn eval_type_expr(
             }
             let res_ty = eval_type_expr(exec, pt, file, *result, scope)?;
             validate_cmtt_runtime_interface_type(exec, pt, res_ty, file.expr(*result).span)?;
-            Ok(pool.intern_term(
-                tid,
-                &TermKey::CodeExpr {
-                    context: &pairs,
-                    result: res_ty,
-                },
-            ))
+            Ok(pool.intern_code_expr(tid, &pairs, res_ty, is_unsafe))
         }
         OwnedExprKind::ContextualPatternType(subj, ctx) => {
             let subj_ty = eval_type_expr(exec, pt, file, *subj, scope)?;
@@ -6355,12 +6362,11 @@ pub(crate) fn normalize_error_result_with_self(
                 new_ctx.push((s, nct));
             }
             if changed {
-                pt.fcu.pool.intern_term(
+                pt.fcu.pool.intern_code_expr(
                     pt.tid,
-                    &TermKey::CodeExpr {
-                        context: &new_ctx,
-                        result: norm_res,
-                    },
+                    &new_ctx,
+                    norm_res,
+                    pt.fcu.pool.is_code_expr_unsafe(ty),
                 )
             } else {
                 ty
@@ -9019,6 +9025,386 @@ fn extract_target_feature_strings(
     }
 }
 
+/// Parse a single target-feature token (`"+avx2"`, `"sse4.2"`, `"-avx"`) into `(name, enabled)`.
+pub(crate) fn normalize_target_feature_name(raw: &str) -> Result<(&str, bool), ()> {
+    let trimmed = raw.trim();
+    let (name, enabled) = if let Some(rest) = trimmed.strip_prefix('+') {
+        (rest, true)
+    } else if let Some(rest) = trimmed.strip_prefix('-') {
+        (rest, false)
+    } else {
+        (trimmed, true)
+    };
+    if name.is_empty() {
+        return Err(());
+    }
+    Ok((name, enabled))
+}
+
+/// Compile-time allowlist of valid LLVM target feature names per normalized target architecture
+/// (DR-0017 Option A2: reject unknown or wrong-architecture feature names at check time).
+pub(crate) fn is_known_target_feature_for_arch(arch: &str, feat: &str) -> bool {
+    match arch {
+        "x86_64" | "x86" => matches!(
+            feat,
+            "sse"
+                | "sse2"
+                | "sse3"
+                | "ssse3"
+                | "sse4.1"
+                | "sse4.2"
+                | "sse4a"
+                | "avx"
+                | "avx2"
+                | "avx512f"
+                | "avx512dq"
+                | "avx512ifma"
+                | "avx512pf"
+                | "avx512er"
+                | "avx512cd"
+                | "avx512bw"
+                | "avx512vl"
+                | "avx512vbmi"
+                | "avx512vbmi2"
+                | "avx512vnni"
+                | "avx512bitalg"
+                | "avx512vpopcntdq"
+                | "avx512bf16"
+                | "avx512fp16"
+                | "avx512vp2intersect"
+                | "avxvnni"
+                | "avxifma"
+                | "avxneconvert"
+                | "avxvnniint8"
+                | "avxvnniint16"
+                | "fma"
+                | "f16c"
+                | "bmi1"
+                | "bmi2"
+                | "lzcnt"
+                | "popcnt"
+                | "tbm"
+                | "adx"
+                | "aes"
+                | "pclmulqdq"
+                | "sha"
+                | "sha512"
+                | "sm3"
+                | "sm4"
+                | "vaes"
+                | "vpclmulqdq"
+                | "gfni"
+                | "rdrnd"
+                | "rdseed"
+                | "rtm"
+                | "xsave"
+                | "xsaveopt"
+                | "xsavec"
+                | "xsaves"
+                | "movbe"
+                | "fxsr"
+                | "cmpxchg16b"
+                | "lahfsahf"
+                | "ermsb"
+                | "fsgsbase"
+                | "prfchw"
+                | "clflushopt"
+                | "clwb"
+                | "clzero"
+                | "mwaitx"
+                | "waitpkg"
+                | "serialize"
+                | "tsxldtrk"
+                | "amx-tile"
+                | "amx-int8"
+                | "amx-bf16"
+                | "amx-fp16"
+                | "amx-complex"
+                | "kl"
+                | "widekl"
+                | "cmpccxadd"
+                | "raoint"
+                | "x87"
+                | "mmx"
+                | "cx8"
+        ),
+        "aarch64" => matches!(
+            feat,
+            "neon"
+                | "fp"
+                | "fp16"
+                | "fp16fml"
+                | "dotprod"
+                | "i8mm"
+                | "bf16"
+                | "f32mm"
+                | "f64mm"
+                | "sve"
+                | "sve2"
+                | "sve2-aes"
+                | "sve2-bitperm"
+                | "sve2-sha3"
+                | "sve2-sm4"
+                | "sme"
+                | "sme-i16i64"
+                | "sme-f64f64"
+                | "sme2"
+                | "aes"
+                | "sha2"
+                | "sha3"
+                | "sm4"
+                | "pmull"
+                | "crc"
+                | "lse"
+                | "lse2"
+                | "lse128"
+                | "rcpc"
+                | "rcpc2"
+                | "rcpc3"
+                | "rdm"
+                | "fcma"
+                | "jsconv"
+                | "frintts"
+                | "fhm"
+                | "dit"
+                | "dpb"
+                | "dpb2"
+                | "flagm"
+                | "flagm2"
+                | "paca"
+                | "pacg"
+                | "bti"
+                | "mte"
+                | "rand"
+                | "sb"
+                | "ssbs"
+                | "tme"
+                | "wfxt"
+                | "cssc"
+                | "hbc"
+                | "mops"
+                | "pan"
+                | "vh"
+                | "lor"
+        ),
+        "arm" => matches!(
+            feat,
+            "neon"
+                | "vfp2"
+                | "vfp3"
+                | "vfp4"
+                | "fp-armv8"
+                | "fp16"
+                | "dotprod"
+                | "i8mm"
+                | "aes"
+                | "sha2"
+                | "crc"
+                | "dsp"
+                | "thumb2"
+                | "v5te"
+                | "v6"
+                | "v6k"
+                | "v6t2"
+                | "v7"
+                | "v8"
+                | "mclass"
+                | "rclass"
+                | "aclass"
+                | "d32"
+        ),
+        "riscv64" | "riscv32" => matches!(
+            feat,
+            "m" | "a"
+                | "f"
+                | "d"
+                | "c"
+                | "v"
+                | "zba"
+                | "zbb"
+                | "zbc"
+                | "zbs"
+                | "zbkb"
+                | "zbkc"
+                | "zbkx"
+                | "zk"
+                | "zkn"
+                | "zknd"
+                | "zkne"
+                | "zknh"
+                | "zkr"
+                | "zks"
+                | "zksed"
+                | "zksh"
+                | "zkt"
+                | "zfh"
+                | "zfhmin"
+                | "zfinx"
+                | "zdinx"
+                | "zhinx"
+                | "zhinxmin"
+                | "zfa"
+                | "zvfh"
+                | "zvfhmin"
+                | "zve32x"
+                | "zve32f"
+                | "zve64x"
+                | "zve64f"
+                | "zve64d"
+                | "zicond"
+                | "zicbom"
+                | "zicboz"
+                | "zicbop"
+                | "zihintpause"
+                | "zihintntl"
+                | "zawrs"
+                | "ztso"
+        ),
+        "wasm32" | "wasm64" => matches!(
+            feat,
+            "simd128"
+                | "relaxed-simd"
+                | "bulk-memory"
+                | "mutable-globals"
+                | "nontrapping-fptoint"
+                | "sign-ext"
+                | "atomics"
+                | "tail-call"
+                | "multivalue"
+                | "reference-types"
+                | "exception-handling"
+                | "extended-const"
+                | "memory64"
+        ),
+        _ => false,
+    }
+}
+
+fn expand_target_feature_implications(
+    arch: &str,
+    feat: &str,
+    out: &mut rustc_hash::FxHashSet<String>,
+) {
+    if !out.insert(feat.to_string()) {
+        return;
+    }
+    let implied: &[&str] = match (arch, feat) {
+        ("x86_64" | "x86", "avx512fp16") => &["avx512bw", "avx512vl", "avx512dq", "avx512f"],
+        (
+            "x86_64" | "x86",
+            "avx512bw" | "avx512dq" | "avx512vl" | "avx512cd" | "avx512vbmi" | "avx512vbmi2"
+            | "avx512vnni" | "avx512bitalg" | "avx512vpopcntdq" | "avx512bf16" | "avx512ifma",
+        ) => &["avx512f"],
+        ("x86_64" | "x86", "avx512f") => &["avx2", "fma", "f16c"],
+        ("x86_64" | "x86", "avx2" | "fma" | "f16c" | "avxvnni") => &["avx"],
+        ("x86_64" | "x86", "avx") => &["sse4.2"],
+        ("x86_64" | "x86", "sse4.2") => &["sse4.1"],
+        ("x86_64" | "x86", "sse4.1") => &["ssse3"],
+        ("x86_64" | "x86", "ssse3") => &["sse3"],
+        ("x86_64" | "x86", "sse3") => &["sse2"],
+        ("x86_64" | "x86", "sse2") => &["sse"],
+        ("aarch64", "sve2") => &["sve"],
+        ("aarch64", "sve") => &["fp16", "neon"],
+        (
+            "aarch64",
+            "fp16" | "fp16fml" | "dotprod" | "i8mm" | "bf16" | "aes" | "sha2" | "sha3" | "sm4",
+        ) => &["neon"],
+        ("aarch64", "neon") => &["fp"],
+        _ => &[],
+    };
+    for &imp in implied {
+        expand_target_feature_implications(arch, imp, out);
+    }
+}
+
+/// Return the set of target features guaranteed available in every function on `fcu`'s target.
+pub(crate) fn baseline_target_features(fcu: &fcu::Fcu) -> rustc_hash::FxHashSet<String> {
+    let arch = fcu.target_arch.as_str();
+    let mut set = rustc_hash::FxHashSet::default();
+    match arch {
+        "x86_64" => {
+            for base in ["sse", "sse2", "fxsr"] {
+                expand_target_feature_implications(arch, base, &mut set);
+            }
+        }
+        "aarch64" => {
+            for base in ["fp", "neon"] {
+                expand_target_feature_implications(arch, base, &mut set);
+            }
+        }
+        _ => {}
+    }
+    for (fname, enabled) in &fcu.target_features {
+        if let Ok((name, flag)) = normalize_target_feature_name(fname) {
+            if *enabled && flag {
+                expand_target_feature_implications(arch, name, &mut set);
+            } else {
+                set.remove(name);
+            }
+        }
+    }
+    set
+}
+
+/// Return enabled target features required by `callee` that are not satisfied by
+/// `caller.features ∪ target.baseline_features` (DR-0017 Option A + A2).
+pub(crate) fn missing_target_features_for_callee(
+    fcu: &fcu::Fcu,
+    caller: Option<DeclId>,
+    callee: DeclId,
+) -> Vec<String> {
+    let Some(callee_raw) = fcu.decls.target_features(callee) else {
+        return Vec::new();
+    };
+    let arch = fcu.target_arch.as_str();
+    let mut available = baseline_target_features(fcu);
+    if let Some(caller_decl) = caller
+        && let Some(caller_raw) = fcu.decls.target_features(caller_decl)
+    {
+        for part in caller_raw.split(',') {
+            if let Ok((name, true)) = normalize_target_feature_name(part) {
+                expand_target_feature_implications(arch, name, &mut available);
+            }
+        }
+    }
+    let mut missing = Vec::new();
+    for part in callee_raw.split(',') {
+        if let Ok((name, true)) = normalize_target_feature_name(part)
+            && !available.contains(name)
+            && !missing.iter().any(|m| m == name)
+        {
+            missing.push(name.to_string());
+        }
+    }
+    missing
+}
+
+pub(crate) fn check_target_feature_inline_conflict(
+    fcu: &fcu::Fcu,
+    unit: AnalUnit,
+    file_id: fcu::FileId,
+    span: SourceSpan,
+    decl: DeclId,
+    attrs: DeclAttrBits,
+) -> ElabResult<()> {
+    if attrs.contains(DeclAttrBits::INLINE_ALWAYS) {
+        let extra = missing_target_features_for_callee(fcu, None, decl);
+        if !extra.is_empty() {
+            return Err(sig_error(
+                fcu,
+                unit,
+                file_id,
+                span,
+                format!(
+                    "`^attrs.compilation.inline_always` cannot be combined with extra `^attrs.compilation.target_feature` (`{}`)",
+                    extra.join(", ")
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn extract_pipeline_projection_decl(
     pool: &semantic_pool::SemanticPool,
     term: TermId,
@@ -9410,14 +9796,33 @@ pub(crate) fn validate_item_attrs(
                             ));
                         }
                         let mut feats = Vec::new();
-                        if !extract_target_feature_strings(&pt.fcu.pool, vterm, &mut feats) {
+                        if !extract_target_feature_strings(&pt.fcu.pool, vterm, &mut feats)
+                            || feats.is_empty()
+                        {
                             return Err(sig_error(
                                 pt.fcu,
                                 unit,
                                 file.file_id,
                                 attr.span,
-                                "`__flurry_target_feature` value must be a `str` or list of `str` feature names",
+                                "`__flurry_target_feature` value must be a non-empty `str` or list of `str` feature names",
                             ));
+                        }
+                        let arch = pt.fcu.target_arch.as_str();
+                        for raw in &feats {
+                            match normalize_target_feature_name(raw) {
+                                Ok((name, _)) if is_known_target_feature_for_arch(arch, name) => {}
+                                _ => {
+                                    return Err(sig_error(
+                                        pt.fcu,
+                                        unit,
+                                        file.file_id,
+                                        attr.span,
+                                        format!(
+                                            "unknown or unsupported target feature `{raw}` for target architecture `{arch}`"
+                                        ),
+                                    ));
+                                }
+                            }
                         }
                     }
                     if k == "__flurry_pipeline_projection" {

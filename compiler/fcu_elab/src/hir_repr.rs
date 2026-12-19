@@ -859,6 +859,7 @@ pub enum OwnedExprKind {
     CodePatternQuote(OwnedPatId, Vec<OwnedCodeSub>),
     CodeSplice(OwnedExprId, Vec<OwnedCodeSub>),
     ContextualExprType(Vec<OwnedCodeCtxBinding>, OwnedExprId),
+    UnsafeContextualExprType(Vec<OwnedCodeCtxBinding>, OwnedExprId),
     ContextualPatternType(OwnedExprId, Vec<OwnedCodeCtxBinding>),
     Assumes(OwnedExprId),
     Asserts(OwnedExprId),
@@ -1881,6 +1882,19 @@ impl<'a, 'hir> FileHirLowerer<'a, 'hir> {
                     .collect(),
                 self.lower_expr(res),
             ),
+            hir::ExprKind::UnsafeContextualExprType(ctx, res) => {
+                OwnedExprKind::UnsafeContextualExprType(
+                    ctx.iter()
+                        .map(|b| OwnedCodeCtxBinding {
+                            local_id: b.hir_id.local_id.raw(),
+                            name: b.name.name.to_string(),
+                            ty: self.lower_expr(b.ty),
+                            default: b.default.map(|e| self.lower_expr(e)),
+                        })
+                        .collect(),
+                    self.lower_expr(res),
+                )
+            }
             hir::ExprKind::ContextualPatternType(subj, ctx) => {
                 OwnedExprKind::ContextualPatternType(
                     self.lower_expr(subj),
@@ -4675,6 +4689,11 @@ fn enc_expr(e: &mut Enc, ex: &OwnedExpr) {
             enc_code_ctx(e, ctx);
             e.u32(res.0);
         }
+        OwnedExprKind::UnsafeContextualExprType(ctx, res) => {
+            e.u8(107);
+            enc_code_ctx(e, ctx);
+            e.u32(res.0);
+        }
         OwnedExprKind::ContextualPatternType(subj, ctx) => {
             e.u8(54);
             e.u32(subj.0);
@@ -5203,6 +5222,7 @@ fn dec_expr(d: &mut Dec<'_>) -> Result<OwnedExpr, String> {
         104 => OwnedExprKind::TakeReach(OwnedExprId(d.u32()?)),
         105 => OwnedExprKind::TakeCallOutcomes(OwnedExprId(d.u32()?)),
         106 => OwnedExprKind::TakeCallView(OwnedExprId(d.u32()?)),
+        107 => OwnedExprKind::UnsafeContextualExprType(dec_code_ctx(d)?, OwnedExprId(d.u32()?)),
         _ => return Err(format!("invalid expr tag {tag}")),
     };
     Ok(OwnedExpr {

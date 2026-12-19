@@ -10,12 +10,20 @@ use lex::TokenKind as T;
 impl Parser<'_> {
     pub(crate) fn try_contextual_expr_type(&mut self) -> ParseResult {
         self.angle_bracket_depth += 1;
-        let res = self.try_contextual_expr_type_inner();
+        let res = self.try_contextual_expr_type_inner(false);
         self.angle_bracket_depth -= 1;
         res
     }
 
-    fn try_contextual_expr_type_inner(&mut self) -> ParseResult {
+    pub(crate) fn try_unsafe_contextual_expr_type(&mut self) -> ParseResult {
+        self.eat_tokens(1); // consume `unsafe`
+        self.angle_bracket_depth += 1;
+        let res = self.try_contextual_expr_type_inner(true);
+        self.angle_bracket_depth -= 1;
+        res
+    }
+
+    fn try_contextual_expr_type_inner(&mut self, is_unsafe: bool) -> ParseResult {
         let opened_with_turnstile = self.peek_next_token().kind == T::SeparatedLt(OpPostfix::PIPE_MINUS);
         self.eat_tokens(1);
         let mut bindings = Vec::new();
@@ -23,6 +31,13 @@ impl Parser<'_> {
             // Expression contexts start with `name:` or `|-`. Otherwise the
             // first expression is the subject of a pattern interface.
             if self.peek_next_token().kind != T::Pipe && !self.peek(&[T::Id, T::Colon]) {
+                if is_unsafe {
+                    return Err(ParseError::invalid_syntax(
+                        "`unsafe` qualifier is only valid on contextual expression code types `unsafe < ... |- ... >`".into(),
+                        self.peek_next_token().kind,
+                        self.next_token_span(),
+                    ));
+                }
                 return self.contextual_pattern_type();
             }
             while self.peek_next_token().kind != T::Pipe {
@@ -75,12 +90,15 @@ impl Parser<'_> {
         if !self.eat_token(T::Gt) {
             self.code_token(T::SeparatedGt(OpPostfix::EMPTY))?;
         }
-        Ok(
-            NodeBuilder::new(NodeKind::ContextualExprType, self.current_span())
-                .add_single_child(result)
-                .add_multiple_children(bindings)
-                .build(&mut self.ast),
-        )
+        let node_kind = if is_unsafe {
+            NodeKind::UnsafeContextualExprType
+        } else {
+            NodeKind::ContextualExprType
+        };
+        Ok(NodeBuilder::new(node_kind, self.current_span())
+            .add_single_child(result)
+            .add_multiple_children(bindings)
+            .build(&mut self.ast))
     }
 
     fn contextual_pattern_type(&mut self) -> ParseResult {

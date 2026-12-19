@@ -2832,7 +2832,55 @@ fn main() -> i32 {
         &["E2202"],
     );
 
-    // 3. Positive controls: genuinely pure lambdas (non-capturing & capturing) satisfy both
+    // 3. Impure call inside `BitSlice` (`x[0..8]`) and discarded `Drop` temporaries must also be
+    //    rejected for `pure fn` targets (`E2202`).
+    assert_check_rejects(
+        "issue_0254_impure_bitslice_subexpr_rejected",
+        r#"
+use std.sync.atomics.{AtomicU64, AtomicOrdering, static_atomic_u64};
+static SLICED: AtomicU64 = static_atomic_u64(0u64);
+fn impure_bits(x: u64) -> BitVec<64> {
+    SLICED.store(x, AtomicOrdering.relaxed);
+    x.as(BitVec<64>)
+}
+pure fn call_plain_pure(f: pure fn(u64) -> BitVec<8>, x: u64) -> BitVec<8> {
+    f(x)
+}
+fn main() -> i32 {
+    let _ = call_plain_pure(|x: u64| -> BitVec<8> { impure_bits(x)[0..8] }, 7u64);
+    0i32
+}
+"#,
+        &["E2202"],
+    );
+    assert_check_rejects(
+        "issue_0254_discarded_impure_drop_temporary_rejected",
+        r#"
+use std.sync.atomics.{AtomicU64, AtomicOrdering, static_atomic_u64};
+static DROPPED: AtomicU64 = static_atomic_u64(0u64);
+struct ImpureDrop {}
+impl Drop for ImpureDrop {
+    fn drop(*self) {
+        DROPPED.store(1u64, AtomicOrdering.relaxed);
+    }
+}
+pure fn call_pure_closure(f: %c pure fn(u64) -> u64, x: u64) -> u64
+where c: Type.vars.Closure
+{
+    f(x)
+}
+fn main() -> i32 {
+    let _ = call_pure_closure(|x: u64| -> u64 {
+        ImpureDrop {};
+        x + 1u64
+    }, 41u64);
+    0i32
+}
+"#,
+        &["E2202"],
+    );
+
+    // 4. Positive controls: genuinely pure lambdas (non-capturing & capturing) satisfy both
     //    plain `pure fn(...)` and `%c pure fn(...)`.
     let positive = r#"
 pure fn call_plain_pure(f: pure fn(u64) -> u64, x: u64) -> u64 {
@@ -2852,5 +2900,304 @@ fn main() -> i32 {
 "#;
     for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
         assert_eq!(build_and_run_opt("issue_0254_positive_pure_lambdas", positive, opt), 42);
+    }
+}
+
+#[test]
+fn dr0015_volatile_pointer_projection_escape_rejected_and_direct_access_allowed() {
+    // 1. Escaping plain `*i32` from field-level `^attrs.mem.volatile` must fail with `E2263`.
+    assert_check_rejects(
+        "dr0015_volatile_field_ptr_escape",
+        r#"
+struct Regs {
+    ^attrs.mem.volatile
+    ctrl: i32,
+}
+fn leak(r: *Regs) -> *i32 { r.ctrl }
+fn main() -> i32 {
+    var r = Regs { ctrl: 1i32 };
+    let p = leak(r.ref);
+    p.*
+}
+"#,
+        &["E2263"],
+    );
+
+    // 2. Escaping plain `*i32` from struct-level `^attrs.mem.volatile` must fail with `E2263`.
+    assert_check_rejects(
+        "dr0015_volatile_struct_ptr_escape",
+        r#"
+^attrs.mem.volatile
+struct Reg { val: i32 }
+fn leak(r: *Reg) -> *i32 { r.val }
+fn main() -> i32 {
+    var r = Reg { val: 1i32 };
+    let p = leak(r.ref);
+    p.*
+}
+"#,
+        &["E2263"],
+    );
+
+    // 3. Taking `.ref` on a local volatile field or volatile static must fail with `E2263`.
+    assert_check_rejects(
+        "dr0015_volatile_local_field_ref",
+        r#"
+struct Regs {
+    ^attrs.mem.volatile
+    ctrl: i32,
+}
+fn main() -> i32 {
+    var r = Regs { ctrl: 1i32 };
+    let p: *i32 = r.ctrl.ref;
+    p.*
+}
+"#,
+        &["E2263"],
+    );
+    assert_check_rejects(
+        "dr0015_volatile_static_ref",
+        r#"
+^attrs.mem.volatile
+static MMIO: i32 = 7i32;
+fn main() -> i32 {
+    let p: *i32 = MMIO.ref;
+    p.*
+}
+"#,
+        &["E2263"],
+    );
+
+    // 4. Pattern-destructuring `*Reg` to bind a plain `*i32` pointer to a volatile field must fail.
+    assert_check_rejects(
+        "dr0015_volatile_pattern_ptr_escape",
+        r#"
+^attrs.mem.volatile
+struct Reg { val: i32 }
+fn main() -> i32 {
+    var r = Reg { val: 7i32 };
+    r.ref match {
+        Reg { val: p } => p.*,
+    }
+}
+"#,
+        &["E2263"],
+    );
+
+    // 5. Positive controls: direct `r.ctrl.*` / `r.ctrl.* = v`, `*VolatileCell` field projection
+    //    (where the field type itself is `^attrs.mem.volatile`), and explicit `unsafe` escape.
+    let positive = r#"
+^attrs.mem.volatile
+struct VolatileCell { val: i32 }
+
+struct Regs {
+    ^attrs.mem.volatile
+    ctrl: i32,
+    cell: VolatileCell,
+}
+
+fn direct_access(r: *Regs) -> i32 {
+    r.ctrl.* = 20i32;
+    let cell_ptr: *VolatileCell = r.cell;
+    cell_ptr.val.* = 12i32;
+    let via_unsafe = unsafe {
+        let p: *i32 = r.ctrl;
+        p.*
+    };
+    cell_ptr.val.* + via_unsafe + 10i32
+}
+
+fn main() -> i32 {
+    var r = Regs { ctrl: 0i32, cell: VolatileCell { val: 0i32 } };
+    direct_access(r.ref)
+}
+"#;
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        assert_eq!(build_and_run_opt("dr0015_positive_volatile", positive, opt), 42);
+    }
+}
+
+#[test]
+fn dr0017_target_feature_safety_allowlist_inline_always_and_fn_ptr_ban() {
+    let (extra_feat, sub_feat, baseline_feat, wrong_arch_feat) = if cfg!(target_arch = "aarch64") {
+        ("+sve", "+fp16", "+neon", "+avx2")
+    } else {
+        ("+avx2", "+sse4.2", "+sse2", "+neon")
+    };
+
+    // 1. Safe caller calling extra-`target_feature` callee without `unsafe` -> rejected (`E2262`).
+    assert_check_rejects(
+        "dr0017_safe_call_extra_feature",
+        &format!(
+            r#"
+^attrs.compilation.target_feature("{extra_feat}")
+fn fast_add(a: i32, b: i32) -> i32 {{ a + b }}
+fn main() -> i32 {{ fast_add(20i32, 22i32) }}
+"#
+        ),
+        &["E2262"],
+    );
+
+    // 2. Coercing safe extra-`target_feature` fn to plain safe function pointer -> rejected (`E2268`).
+    assert_check_rejects(
+        "dr0017_safe_fn_ptr_coercion_rejected",
+        &format!(
+            r#"
+^attrs.compilation.target_feature("{extra_feat}")
+fn fast_add(a: i32, b: i32) -> i32 {{ a + b }}
+fn main() -> i32 {{
+    let fp: fn(i32, i32) -> i32 = fast_add;
+    fp(20i32, 22i32)
+}}
+"#
+        ),
+        &["E2268"],
+    );
+
+    // 3. Combining `inline_always` with extra `target_feature` -> rejected (`E2001`).
+    assert_check_rejects(
+        "dr0017_inline_always_conflict",
+        &format!(
+            r#"
+^attrs.compilation.target_feature("{extra_feat}")
+^attrs.compilation.inline_always
+fn fast_add(a: i32, b: i32) -> i32 {{ a + b }}
+fn main() -> i32 {{ unsafe {{ fast_add(20i32, 22i32) }} }}
+"#
+        ),
+        &["E2001"],
+    );
+
+    // 4. Unknown feature name and wrong-architecture feature name -> rejected (`E2001`).
+    assert_check_rejects(
+        "dr0017_unknown_feature_rejected",
+        r#"
+^attrs.compilation.target_feature("bogus_nonexistent_feature")
+fn bad_feat(x: i32) -> i32 { x }
+fn main() -> i32 { 0i32 }
+"#,
+        &["E2001"],
+    );
+    assert_check_rejects(
+        "dr0017_wrong_arch_feature_rejected",
+        &format!(
+            r#"
+^attrs.compilation.target_feature("{wrong_arch_feat}")
+fn wrong_arch(x: i32) -> i32 {{ x }}
+fn main() -> i32 {{ 0i32 }}
+"#
+        ),
+        &["E2001"],
+    );
+
+    // 5. Positive controls: baseline feature called safely, superset caller calling implied
+    //    sub-feature callee safely, and `unsafe { ... }` call site.
+    let positive = format!(
+        r#"
+^attrs.compilation.target_feature("{baseline_feat}")
+fn base_add(a: i32, b: i32) -> i32 {{ a + b }}
+
+^attrs.compilation.target_feature("{sub_feat}")
+fn sub_add(a: i32, b: i32) -> i32 {{ a + b }}
+
+^attrs.compilation.target_feature("{extra_feat}")
+fn super_caller(a: i32, b: i32) -> i32 {{
+    sub_add(a, b)
+}}
+
+fn main() -> i32 {{
+    let a = base_add(10i32, 12i32);
+    let b = unsafe {{ sub_add(10i32, 10i32) }};
+    a + b
+}}
+"#
+    );
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        assert_eq!(build_and_run_opt("dr0017_positive_target_feature", &positive, opt), 42);
+    }
+}
+
+#[test]
+fn dr0019_cmtt_quote_unsafe_propagation_and_splice_gate() {
+    // 1. Returning a quote containing `unsafe { ... }` as a safe `< |- i32 >` -> rejected (`E2202`).
+    assert_check_rejects(
+        "dr0019_unsafe_quote_as_safe_type",
+        r#"
+unsafe fn secret() -> i32 { 42i32 }
+comptime fn gen() -> < |- i32 > {
+    '(unsafe { secret() })
+}
+fn main() -> i32 { ~<gen()> }
+"#,
+        &["E2202"],
+    );
+
+    // 2. Splicing `unsafe < |- i32 >` inside a safe function -> rejected (`E2262`).
+    assert_check_rejects(
+        "dr0019_splice_unsafe_code_in_safe_fn",
+        r#"
+unsafe fn secret() -> i32 { 42i32 }
+comptime fn gen() -> unsafe < |- i32 > {
+    '(unsafe { secret() })
+}
+fn main() -> i32 { ~<gen()> }
+"#,
+        &["E2262"],
+    );
+
+    // 3. Direct local quote with `unsafe { ... }` spliced in safe code -> rejected (`E2262`).
+    assert_check_rejects(
+        "dr0019_local_unsafe_quote_spliced_safely",
+        r#"
+unsafe fn secret() -> i32 { 42i32 }
+fn main() -> i32 {
+    const c = '(unsafe { secret() });
+    ~<c>
+}
+"#,
+        &["E2262"],
+    );
+
+    // 4. Multi-stage quote splicing an unsafe quote without `unsafe` -> rejected (`E2262`).
+    assert_check_rejects(
+        "dr0019_multistage_unsafe_splice_without_unsafe",
+        r#"
+unsafe fn secret() -> i32 { 42i32 }
+fn main() -> i32 {
+    const inner = '(unsafe { secret() });
+    const outer = '(~<inner>);
+    unsafe { ~<outer> }
+}
+"#,
+        &["E2262"],
+    );
+
+    // 5. Positive controls: `unsafe < |- i32 >` spliced inside `unsafe { ... }`, safe quote
+    //    widening to `unsafe < |- i32 >`, and safe quote spliced in safe `main()`.
+    let positive = r#"
+unsafe fn secret(x: i32) -> i32 { x + 20i32 }
+
+comptime fn gen_unsafe() -> unsafe < x: i32 |- i32 > {
+    '(unsafe { secret(x) })
+}
+
+comptime fn gen_widened() -> unsafe < |- i32 > {
+    '(12i32)
+}
+
+comptime fn gen_safe() -> < |- i32 > {
+    '(10i32)
+}
+
+fn main() -> i32 {
+    let base = 0i32;
+    let a = unsafe { ~[x = base]<gen_unsafe()> };
+    let b = unsafe { ~<gen_widened()> };
+    let c = ~<gen_safe()>;
+    a + b + c
+}
+"#;
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        assert_eq!(build_and_run_opt("dr0019_positive_unsafe_quote", positive, opt), 42);
     }
 }

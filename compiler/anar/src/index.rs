@@ -2210,6 +2210,7 @@ impl<'a> IndexBuilder<'a> {
                 }
             }
             ExprKind::ContextualExprType(bindings, inner)
+            | ExprKind::UnsafeContextualExprType(bindings, inner)
             | ExprKind::ContextualPatternType(inner, bindings) => {
                 for b in bindings {
                     self.walk_expr(ctx, b.ty, false);

@@ -555,9 +555,16 @@ impl Parser<'_> {
                     }
                 }
                 TokenKind::Unsafe => {
-                    // unsafe { ... } = UnsafeBlock; unsafe fn(...) = fn_type modifier
+                    // unsafe { ... } = UnsafeBlock; unsafe <...|-...> = UnsafeContextualExprType; unsafe fn(...) = fn_type modifier
                     if p.peek(&[TokenKind::Unsafe, TokenKind::LBrace]) {
                         p.try_keyword_block_expr(TokenKind::Unsafe, NodeKind::UnsafeBlock)
+                    } else if matches!(
+                        p.peek_nth_token(2).kind,
+                        TokenKind::Lt
+                            | TokenKind::SeparatedLt(OpPostfix::EMPTY)
+                            | TokenKind::SeparatedLt(OpPostfix::PIPE_MINUS)
+                    ) {
+                        p.try_unsafe_contextual_expr_type()
                     } else {
                         p.try_fn_type()
                     }

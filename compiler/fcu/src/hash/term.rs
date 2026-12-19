@@ -644,6 +644,7 @@ fn expand_term(fcu: &Fcu, term: TermId, work: &mut Work) {
         }
         TermData::CodeExpr { context, result } => {
             work.push(Part::Byte(49));
+            work.push(Part::Byte(u8::from(pool.is_code_expr_unsafe(term))));
             work.push(Part::Word(context.len() as u32));
             for (s, t) in context {
                 work.push(Part::Symbol(s));

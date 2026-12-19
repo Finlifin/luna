@@ -1533,6 +1533,11 @@ impl<'a> HashCtx<'a> {
                 self.slice(bindings, HashCtx::hash_code_ctx_binding);
                 self.hash_expr(result);
             }
+            ExprKind::UnsafeContextualExprType(bindings, result) => {
+                self.tag(b"e:unsafe-ctx-expr-ty");
+                self.slice(bindings, HashCtx::hash_code_ctx_binding);
+                self.hash_expr(result);
+            }
             ExprKind::ContextualPatternType(subject, bindings) => {
                 self.tag(b"e:ctx-pat-ty");
                 self.hash_expr(subject);

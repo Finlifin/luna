@@ -240,6 +240,7 @@ pub fn elaborate_code_quote(
         frag_uninit.insert(port.fragment_local);
     }
     elab.modal.remove(crate::undo::UnitModalFlags::IN_COMPTIME);
+    elab.modal.remove(crate::undo::UnitModalFlags::IN_UNSAFE);
     elab.modal.insert(crate::undo::UnitModalFlags::IN_QUOTE);
     elab.in_comptime_block = false;
     elab.in_const_local_init = false;
@@ -278,6 +279,7 @@ pub fn elaborate_code_quote(
         raw_result_ty
     };
     let mut frag_ir = frag_builder.finish(frag_root);
+    let frag_is_unsafe = fragment_contains_unsafe(elab.pool(), &frag_ir);
     for port in &port_entries {
         if port.default_caller_local.is_none() {
             continue;
@@ -329,12 +331,11 @@ pub fn elaborate_code_quote(
     let code_handle = elab.code_store.insert_expr(Arc::new(fragment.clone()));
     let frag_idx = elab.body.push_quote_fragment(fragment);
 
-    let code_ty_core = elab.pool().intern_term(
+    let code_ty_core = elab.pool().intern_code_expr(
         elab.tid(),
-        &TermKey::CodeExpr {
-            context: &code_ctx_pairs,
-            result: result_ty.core,
-        },
+        &code_ctx_pairs,
+        result_ty.core,
+        frag_is_unsafe,
     );
     let code_ty = TypeRef::from_closed(code_ty_core);
     let expr_id = elab
@@ -489,6 +490,18 @@ pub fn elaborate_code_splice(
     elab.record_quote_hole(span, "explicit splice `~<...>`")?;
 
     let (code_ir, code_ty) = elaborate_expr(exec, elab, file, code_expr, None)?;
+    let code_ty_is_unsafe = elab.pool().is_code_expr_unsafe(code_ty.core);
+    if code_ty_is_unsafe
+        && !crate::exprs::is_in_unsafe_or_exempt(elab)
+        && !elab.undo.in_speculative_probe()
+    {
+        let diag = elab.emit_error(
+            span,
+            Some(2262),
+            "splicing `unsafe` code fragment requires an `unsafe` block or function",
+        );
+        return Err(ElabError::Failed(diag));
+    }
 
     // Validate splice context bindings against `CodeExpr { context, .. }`:
     // Check explicit names first. Remaining ports use their original bindings
@@ -576,6 +589,18 @@ pub fn elaborate_code_splice(
     if !elab.in_symbolic_inline_fallback {
         if let Some(handle) = resolve_expr_code_handle(elab, code_ir) {
             if let Ok(frag) = elab.code_store.get_expr(handle).cloned() {
+                if !code_ty_is_unsafe
+                    && fragment_contains_unsafe(elab.pool(), &frag.ir)
+                    && !crate::exprs::is_in_unsafe_or_exempt(elab)
+                    && !elab.undo.in_speculative_probe()
+                {
+                    let diag = elab.emit_error(
+                        span,
+                        Some(2262),
+                        "splicing `unsafe` code fragment requires an `unsafe` block or function",
+                    );
+                    return Err(ElabError::Failed(diag));
+                }
                 let mut effective_bindings: SmallVec<[PortBinding; 8]> =
                     port_bindings.iter().copied().collect();
                 let mut writes = SmallVec::<[(LocalIdx, body_ir::LocalFlags); 4]>::new();
@@ -778,6 +803,7 @@ pub fn elaborate_code_pattern_quote(
     let mut frag_handled_ops = Vec::new();
     let mut frag_uninit = rustc_hash::FxHashSet::default();
     elab.modal.remove(crate::undo::UnitModalFlags::IN_COMPTIME);
+    elab.modal.remove(crate::undo::UnitModalFlags::IN_UNSAFE);
     elab.modal.insert(crate::undo::UnitModalFlags::IN_QUOTE);
     elab.in_comptime_block = false;
     elab.in_const_local_init = false;
@@ -1215,4 +1241,25 @@ fn collect_fragment_referenced_locals(ir: &body_ir::BodyIr) -> rustc_hash::FxHas
         }
     }
     used
+}
+
+/// Returns `true` if a quoted runtime fragment executes any `unsafe { ... }` scope,
+/// raw intrinsic, or splices an `unsafe` code fragment (DR-0019 item 3).
+pub(crate) fn fragment_contains_unsafe(
+    pool: &semantic_pool::SemanticPool,
+    ir: &body_ir::BodyIr,
+) -> bool {
+    let r = ir.as_ref();
+    for idx in 0..r.node_count() {
+        match r.expr_view(ExprId(idx as u32)) {
+            body_ir::ExprView::UnsafeScope(_) | body_ir::ExprView::Intrinsic { .. } => return true,
+            body_ir::ExprView::SpliceExpr { code, .. }
+                if pool.is_code_expr_unsafe(r.ty(code).core) =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
 }

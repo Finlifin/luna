@@ -323,7 +323,8 @@ pub enum NodeKind {
     SpliceExpr,            // a: comptime operand, N: context substitutions
     SplicePattern,         // a: comptime operand, N: output substitutions
     CodeSubstitution,      // a: interface name, b: source binding name
-    ContextualExprType,    // a: result type, N: ordered runtime bindings
+    ContextualExprType,       // a: result type, N: ordered runtime bindings
+    UnsafeContextualExprType, // a: result type, N: ordered runtime bindings (`unsafe < ... |- ... >`)
     ContextualPatternType, // a: subject type, N: ordered success bindings
     CodeContextBinding,    // a: name, b: type
 
@@ -888,6 +889,7 @@ impl NodeKind {
             SplicePattern,
             CodeSubstitution,
             ContextualExprType,
+            UnsafeContextualExprType,
             ContextualPatternType,
             CodeContextBinding,
             ListOf,
@@ -1366,6 +1368,7 @@ impl NodeKind {
             | SpliceExpr
             | SplicePattern
             | ContextualExprType
+            | UnsafeContextualExprType
             | ContextualPatternType
             | Outcomes => NodeType::SingleWithMultiChildren, // a, N
 

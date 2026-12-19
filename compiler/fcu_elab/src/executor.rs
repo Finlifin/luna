@@ -2936,6 +2936,7 @@ impl FcuElabExecutor {
                 matches!(
                     tpl_file.expr(t).kind,
                     crate::hir_repr::OwnedExprKind::ContextualExprType(..)
+                        | crate::hir_repr::OwnedExprKind::UnsafeContextualExprType(..)
                 )
             }) || cp.name == "body";
             if is_body_port {

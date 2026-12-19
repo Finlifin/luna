@@ -618,6 +618,9 @@ fn write_term(
             out.push(')');
         }
         TermData::CodeExpr { context, result } => {
+            if pool.is_code_expr_unsafe(term) {
+                out.push_str("unsafe ");
+            }
             out.push('<');
             for (i, (sym, cty)) in context.into_iter().enumerate() {
                 if i > 0 {

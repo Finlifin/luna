@@ -1148,7 +1148,9 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
             }
         }
         if let Some(hir::Expr {
-            kind: ExprKind::ContextualExprType(bindings, _),
+            kind:
+                ExprKind::ContextualExprType(bindings, _)
+                | ExprKind::UnsafeContextualExprType(bindings, _),
             ..
         }) = ctx_ret_ty
         {
@@ -1167,7 +1169,9 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
                 kind = inner;
             }
             if let hir::ClauseParamKind::Positional(_, ty) = kind {
-                if let ExprKind::ContextualExprType(entries, _) = &ty.kind {
+                if let ExprKind::ContextualExprType(entries, _)
+                | ExprKind::UnsafeContextualExprType(entries, _) = &ty.kind
+                {
                     let mut names = std::collections::HashSet::new();
                     for entry in entries {
                         if !names.insert(entry.name.name) {
@@ -1194,7 +1198,9 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
                 let hir::common::TyParamKind::Positional(ty) = parameter.ty.kind else {
                     continue;
                 };
-                if let ExprKind::ContextualExprType(entries, _) = &ty.kind {
+                if let ExprKind::ContextualExprType(entries, _)
+                | ExprKind::UnsafeContextualExprType(entries, _) = &ty.kind
+                {
                     let mut names = std::collections::HashSet::new();
                     for entry in entries {
                         if !names.insert(entry.name.name) {
@@ -3120,7 +3126,9 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
                 // The default code expression is checked in its declared
                 // virtual context, just like a contextual const initializer.
                 // These names must not become parameters or escape to later defaults.
-                let code_scope = if let ExprKind::ContextualExprType(bindings, _) = &ty_ref.kind {
+                let code_scope = if let ExprKind::ContextualExprType(bindings, _)
+                | ExprKind::UnsafeContextualExprType(bindings, _) = &ty_ref.kind
+                {
                     let scope = self.local_enter(resolve::RibKind::MatchBody);
                     let parts = self.ast.get_children(children[1]);
                     for (binding, &node) in bindings

@@ -601,6 +601,10 @@ pub enum TermKey<'a> {
         context: &'a [(SymId, TermId)],
         result: TermId,
     },
+    UnsafeCodeExpr {
+        context: &'a [(SymId, TermId)],
+        result: TermId,
+    },
     CodePattern {
         subject: TermId,
         context: &'a [(SymId, TermId)],

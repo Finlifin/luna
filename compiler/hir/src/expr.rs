@@ -50,6 +50,7 @@ pub enum ExprKind<'hir> {
     /// Obtain a comptime code value and connect its runtime interface here.
     CodeSplice(&'hir Expr<'hir>, Vec<CodeSubstitution<'hir>>),
     ContextualExprType(Vec<CodeContextBinding<'hir>>, &'hir Expr<'hir>),
+    UnsafeContextualExprType(Vec<CodeContextBinding<'hir>>, &'hir Expr<'hir>),
     ContextualPatternType(&'hir Expr<'hir>, Vec<CodeContextBinding<'hir>>),
     /// A request for the literal-conversion protocol, selected in elaboration.
     /// The suffix identifies the protocol request, not a resolved value name.

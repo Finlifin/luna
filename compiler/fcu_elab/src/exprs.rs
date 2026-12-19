@@ -2841,6 +2841,19 @@ fn elaborate_expr_guarded(
                     return Err(ElabError::Failed(diag));
                 }
             }
+            // Reject taking a plain pointer to a volatile location (field, volatile struct, or
+            // volatile static) when the pointee type is not itself `^attrs.mem.volatile` (DR-0015).
+            if !is_in_unsafe_or_exempt(elab)
+                && !elab.undo.in_speculative_probe()
+                && expr_projects_volatile_losing_provenance(exec, elab, inner_e, inner_ty.core)
+            {
+                let diag = elab.emit_error(
+                    span,
+                    Some(2263),
+                    "cannot take a plain pointer to a volatile location outside an `unsafe` block or function; access it directly or wrap the pointee in a `^attrs.mem.volatile` type",
+                );
+                return Err(ElabError::Failed(diag));
+            }
             let ptr_core = elab
                 .pool()
                 .intern_term(elab.tid(), &TermKey::Pointer(inner_ty.core));
@@ -4259,6 +4272,7 @@ fn elaborate_expr_guarded(
         }
         OwnedExprKind::TyClosure(..)
         | OwnedExprKind::ContextualExprType(..)
+        | OwnedExprKind::UnsafeContextualExprType(..)
         | OwnedExprKind::ContextualPatternType(..)
         | OwnedExprKind::TyTraitObject(_)
         | OwnedExprKind::RefinedType { .. }
@@ -5834,12 +5848,13 @@ fn elaborate_comptime_block_expr(
             let code_ty = if matches!(elab.pool().view(ty.core), TermData::CodeExpr { .. }) {
                 ty
             } else {
-                let ct_core = elab.pool().intern_term(
+                let is_unsafe =
+                    crate::cmtt_elab::fragment_contains_unsafe(elab.pool(), &frag.ir);
+                let ct_core = elab.pool().intern_code_expr(
                     elab.tid(),
-                    &TermKey::CodeExpr {
-                        context: &[],
-                        result: frag.result_ty.core,
-                    },
+                    &[],
+                    frag.result_ty.core,
+                    is_unsafe,
                 );
                 TypeRef::from_closed(ct_core)
             };
@@ -14987,6 +15002,27 @@ fn finish_decl_call_with_positionals(
         );
         return Err(ElabError::Failed(diag));
     }
+    // DR-0017 (Option A + A2): calling a function with extra `^attrs.compilation.target_feature`
+    // requires `callee.features ⊆ caller.features ∪ target.baseline_features` or an `unsafe` block/fn.
+    if !is_in_unsafe_or_exempt(elab) && !elab.undo.in_speculative_probe() {
+        let caller_decl = elab.captures.is_empty().then_some(elab.owner_decl);
+        let missing =
+            crate::sigs::missing_target_features_for_callee(elab.pt.fcu, caller_decl, decl);
+        if !missing.is_empty() {
+            let fn_name = meta
+                .map(|m| elab.pool().sym_str(m.name).to_string())
+                .unwrap_or_else(|| format!("decl#{}", decl.0));
+            let diag = elab.emit_error(
+                span,
+                Some(2262),
+                format!(
+                    "calling `{fn_name}` with target feature(s) `{}` requires matching `^attrs.compilation.target_feature` on the caller or an `unsafe` block or function",
+                    missing.join(", ")
+                ),
+            );
+            return Err(ElabError::Failed(diag));
+        }
+    }
     let type_param_decls = decode_param_decls(elab.pool(), sig_data.type_params);
     if !explicit_clause_terms.is_empty()
         && self_override.is_none()
@@ -20806,7 +20842,7 @@ fn elaborate_projection_inner(
         }
     }
 
-    let (base_e, base_ty) = if usage == ProjectionUse::Address
+    let (base_e, base_ty) = if matches!(usage, ProjectionUse::Address | ProjectionUse::Deref)
         && let OwnedExprKind::Projection(parent, name) = &file.expr(base_id).kind
     {
         elaborate_projection_inner(
@@ -20872,6 +20908,26 @@ fn elaborate_projection_inner(
                             base_ty.env,
                         );
                         let (e, out_ty) = if is_ptr {
+                            if usage != ProjectionUse::Deref
+                                && !is_in_unsafe_or_exempt(elab)
+                                && !elab.undo.in_speculative_probe()
+                                && (elab.pt.fcu.decls.is_nominal_volatile(decl)
+                                    || elab.pt.fcu.decls.is_field_volatile(
+                                        elab.pool(),
+                                        decl,
+                                        idx as u32,
+                                    ))
+                                && !is_type_self_volatile(exec, elab, fty.core)
+                            {
+                                let diag = elab.emit_error(
+                                    span,
+                                    Some(2263),
+                                    format!(
+                                        "cannot take a plain pointer to volatile field `{field_name}` outside an `unsafe` block or function; access it directly (`*.{field_name}` / `r.{field_name}.*`) or wrap the field in a `^attrs.mem.volatile` type"
+                                    ),
+                                );
+                                return Err(ElabError::Failed(diag));
+                            }
                             let ptr_fty = TypeRef::new(
                                 elab.pool()
                                     .intern_term(elab.tid(), &TermKey::Pointer(fty.core)),
@@ -22026,6 +22082,51 @@ fn elaborate_decl_ref(
                     ),
                 );
                 return Err(ElabError::Failed(diag));
+            }
+            // DR-0017 (Option A + A2): plain safe function pointers strip `^attrs.compilation.target_feature`
+            // preconditions, so coercing a safe function with extra target features to a plain function
+            // pointer MUST be rejected.
+            if !elab.modal.contains(UnitModalFlags::IN_COMPTIME)
+                && !elab.modal.contains(UnitModalFlags::IN_SPEC)
+                && !matches!(
+                    elab.body.header.phase(),
+                    Some(body_ir::FunctionPhase::Comptime | body_ir::FunctionPhase::NormalForm)
+                )
+                && !elab.undo.in_speculative_probe()
+                && matches!(
+                    kind,
+                    DeclKind::Function | DeclKind::Method | DeclKind::OpenFn
+                )
+                && !matches!(elab.pool().view(sig), TermData::UnsafeFunction(_))
+                && !matches!(
+                    elab.pool().view(sig),
+                    TermData::AbiFunction { inner, .. }
+                        if matches!(elab.pool().view(inner), TermData::UnsafeFunction(_))
+                )
+            {
+                let extra = crate::sigs::missing_target_features_for_callee(
+                    elab.pt.fcu,
+                    None,
+                    decl,
+                );
+                if !extra.is_empty() {
+                    let fn_name = elab
+                        .pt
+                        .fcu
+                        .decls
+                        .meta(decl)
+                        .map(|m| elab.pool().sym_str(m.name).to_string())
+                        .unwrap_or_else(|| format!("fn#{}", decl.0));
+                    let diag = elab.emit_error(
+                        span,
+                        Some(2268),
+                        format!(
+                            "cannot coerce `{fn_name}` with extra `target_feature` (`{}`) to a safe function pointer; call it directly or wrap it in an `unsafe` function",
+                            extra.join(", ")
+                        ),
+                    );
+                    return Err(ElabError::Failed(diag));
+                }
             }
             let ty = TypeRef::from_closed(sig);
             let e = elab.body.emit_function(decl, ty, range);
@@ -23316,7 +23417,7 @@ fn commit_assign_place(
     }
 }
 
-fn is_in_unsafe_or_exempt(elab: &UnitElab<'_, '_, '_>) -> bool {
+pub(crate) fn is_in_unsafe_or_exempt(elab: &UnitElab<'_, '_, '_>) -> bool {
     elab.modal.contains(UnitModalFlags::IN_UNSAFE)
         || elab.body.header.safety() == Some(SafetyLevel::Unsafe)
         || elab.modal.contains(UnitModalFlags::IN_SPEC)
@@ -25872,6 +25973,19 @@ fn elaborate_binary_expr(
                                         );
                                     return Err(ElabError::Failed(diag));
                                 }
+                            }
+                            if !is_in_unsafe_or_exempt(elab)
+                                && !elab.undo.in_speculative_probe()
+                                && expr_projects_volatile_losing_provenance(
+                                    exec, elab, r_e, r_ty.core,
+                                )
+                            {
+                                let diag = elab.emit_error(
+                                    SourceSpan::new(range.start, range.end),
+                                    Some(2263),
+                                    "cannot take a plain pointer to a volatile location outside an `unsafe` block or function; access it directly or wrap the pointee in a `^attrs.mem.volatile` type",
+                                );
+                                return Err(ElabError::Failed(diag));
                             }
                             let r_ptr_core = elab
                                 .pool()
@@ -29807,13 +29921,34 @@ fn unify_expected_inner(
                 context: c2,
                 result: r2,
             },
-        ) if (r1 == TermId::ANY_TYPE || r2 == TermId::ANY_TYPE)
-            && c1.len() == c2.len()
-            && c1.iter().zip(c2.iter()).all(|(&(s1, t1), &(s2, t2))| {
-                s1 == s2 && (t1 == t2 || t1 == TermId::ANY_TYPE || t2 == TermId::ANY_TYPE)
-            }) =>
-        {
-            return Ok(());
+        ) => {
+            // DR-0019 item 3: an `unsafe <Ψ |- R>` code fragment cannot unify with a safe
+            // `<Ψ |- R>` expected type; safe `<Ψ |- R>` may widen to `unsafe <Ψ |- R>`.
+            let found_unsafe = elab.pool().is_code_expr_unsafe(found.core);
+            let exp_unsafe = elab.pool().is_code_expr_unsafe(expected.core);
+            if found_unsafe && !exp_unsafe {
+                if elab.undo.in_speculative_probe() {
+                    return Err(ElabError::TransitiveFail);
+                }
+                let exp_str = elab.format_type_ref(expected);
+                let fnd_str = elab.format_type_ref(found);
+                let diag = elab.emit_error(
+                    span,
+                    Some(2202),
+                    format!(
+                        "type mismatch: expected safe code type `{exp_str}`, found `unsafe` code type `{fnd_str}`"
+                    ),
+                );
+                return Err(ElabError::Failed(diag));
+            }
+            if c1.len() == c2.len()
+                && c1.iter().zip(c2.iter()).all(|(&(s1, t1), &(s2, t2))| {
+                    s1 == s2 && (t1 == t2 || t1 == TermId::ANY_TYPE || t2 == TermId::ANY_TYPE)
+                })
+                && (r1 == r2 || r1 == TermId::ANY_TYPE || r2 == TermId::ANY_TYPE)
+            {
+                return Ok(());
+            }
         }
         (TermData::Primitive(Primitive::Void), TermData::NormalForm { head, args, .. })
         | (TermData::NormalForm { head, args, .. }, TermData::Primitive(Primitive::Void))
@@ -33599,6 +33734,127 @@ fn expr_projects_packed_field(
     false
 }
 
+/// Returns `true` if `ty` is itself a `^attrs.mem.volatile` nominal type (`struct`/`newtype`),
+/// so taking `*ty` preserves volatility provenance across pointer escapes (DR-0015).
+pub(crate) fn is_type_self_volatile(
+    exec: &FcuElabExecutor,
+    elab: &mut UnitElab<'_, '_, '_>,
+    ty: TermId,
+) -> bool {
+    match elab.pool().view(ty) {
+        TermData::Nominal { decl, .. } => {
+            let _ = elab.pt.ensure_nominal_header(decl, exec);
+            elab.pt.fcu.decls.is_nominal_volatile(decl)
+        }
+        _ => false,
+    }
+}
+
+/// Returns `true` if `expr` addresses a volatile field, a field of a `^attrs.mem.volatile`
+/// struct, or a `^attrs.mem.volatile` `static`, while `target_pointee_ty` is NOT itself a
+/// `^attrs.mem.volatile` type (so taking `*target_pointee_ty` would strip volatility; DR-0015).
+fn expr_projects_volatile_losing_provenance(
+    exec: &FcuElabExecutor,
+    elab: &mut UnitElab<'_, '_, '_>,
+    mut expr: ExprId,
+    target_pointee_ty: TermId,
+) -> bool {
+    if is_type_self_volatile(exec, elab, target_pointee_ty) {
+        return false;
+    }
+    let nominal_decl_of = |elab: &UnitElab<'_, '_, '_>, ty: TermId| -> Option<DeclId> {
+        let core = match elab.pool().view(ty) {
+            TermData::Pointer(inner) => inner,
+            _ => ty,
+        };
+        match elab.pool().view(core) {
+            TermData::Nominal { decl, .. } => Some(decl),
+            _ => None,
+        }
+    };
+    let is_volatile_decl_or_field =
+        |exec: &FcuElabExecutor, elab: &mut UnitElab<'_, '_, '_>, decl: DeclId, field: Option<u32>| {
+            let _ = elab.pt.ensure_nominal_header(decl, exec);
+            if elab.pt.fcu.decls.is_nominal_volatile(decl) {
+                return true;
+            }
+            field.is_some_and(|fi| elab.pt.fcu.decls.is_field_volatile(elab.pool(), decl, fi))
+        };
+
+    for _ in 0..32 {
+        match elab.body.expr_view(expr) {
+            body_ir::ExprView::Field {
+                value,
+                declaration,
+                index,
+            } => {
+                let decl = declaration
+                    .get()
+                    .or_else(|| nominal_decl_of(elab, elab.body.expr_ty(value).core));
+                if let Some(decl) = decl
+                    && is_volatile_decl_or_field(exec, elab, decl, Some(index))
+                {
+                    return true;
+                }
+                expr = value;
+            }
+            body_ir::ExprView::PtrField {
+                pointer,
+                declaration,
+                index,
+            } => {
+                let decl = declaration
+                    .get()
+                    .or_else(|| nominal_decl_of(elab, elab.body.expr_ty(pointer).core));
+                if let Some(decl) = decl
+                    && is_volatile_decl_or_field(exec, elab, decl, Some(index))
+                {
+                    return true;
+                }
+                expr = pointer;
+            }
+            body_ir::ExprView::AnonField { value, .. }
+            | body_ir::ExprView::NamedField { value, .. } => {
+                if let Some(decl) = nominal_decl_of(elab, elab.body.expr_ty(value).core)
+                    && is_volatile_decl_or_field(exec, elab, decl, None)
+                {
+                    return true;
+                }
+                expr = value;
+            }
+            body_ir::ExprView::PtrAnonField { pointer, .. } => {
+                if let Some(decl) = nominal_decl_of(elab, elab.body.expr_ty(pointer).core)
+                    && is_volatile_decl_or_field(exec, elab, decl, None)
+                {
+                    return true;
+                }
+                expr = pointer;
+            }
+            body_ir::ExprView::StaticAddress(decl) => {
+                return elab.pt.fcu.decls.is_static_volatile(decl);
+            }
+            body_ir::ExprView::AddressOf(inner) => {
+                expr = inner;
+            }
+            body_ir::ExprView::ReadPtr(inner) => {
+                if matches!(
+                    elab.body.expr_view(inner),
+                    body_ir::ExprView::PtrField { .. }
+                        | body_ir::ExprView::PtrAnonField { .. }
+                        | body_ir::ExprView::AddressOf(_)
+                        | body_ir::ExprView::StaticAddress(_)
+                ) {
+                    expr = inner;
+                } else {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
 fn adapt_method_receiver(
     exec: &FcuElabExecutor,
     elab: &mut UnitElab<'_, '_, '_>,
@@ -33695,6 +33951,17 @@ fn adapt_method_receiver_for_subject(
                 );
                 return Err(ElabError::Failed(diag));
             }
+        }
+        if !is_in_unsafe_or_exempt(elab)
+            && !elab.undo.in_speculative_probe()
+            && expr_projects_volatile_losing_provenance(exec, elab, recv_e, recv_ty.core)
+        {
+            let diag = elab.emit_error(
+                SourceSpan::new(range.start, range.end),
+                Some(2263),
+                "cannot take a plain pointer to a volatile location outside an `unsafe` block or function; access it directly or wrap the pointee in a `^attrs.mem.volatile` type",
+            );
+            return Err(ElabError::Failed(diag));
         }
         // Auto-ref receiver (`x.mut_method()` -> `(&x).mut_method()`,
         // and `self.field.mut_method()` unwraps `ReadPtr(PtrField)` directly!).
@@ -35815,11 +36082,30 @@ fn is_closure_body_provably_pure(
                 }
                 stack.push(value);
             }
-            ExprView::AssignPlace { place, value }
-            | ExprView::BitAssign { place, value, .. }
-            | ExprView::BitUpdate { place, value, .. } => {
+            ExprView::AssignPlace { place, value } | ExprView::BitAssign { place, value, .. } => {
                 if place.root.index() < outer_cutoff {
                     return false;
+                }
+                stack.push(value);
+            }
+            ExprView::BitUpdate {
+                place,
+                selections,
+                value,
+                ..
+            } => {
+                if place.root.index() < outer_cutoff {
+                    return false;
+                }
+                for sel in selections {
+                    match sel {
+                        body_ir::BitSelection::Static { .. } => {}
+                        body_ir::BitSelection::Index(idx) => stack.push(idx),
+                        body_ir::BitSelection::Window { start, end, .. } => {
+                            stack.push(start);
+                            stack.push(end);
+                        }
+                    }
                 }
                 stack.push(value);
             }
@@ -35878,9 +36164,14 @@ fn is_closure_body_provably_pure(
                 }
                 stack.push(result);
             }
+            ExprView::Discard(value) => {
+                if type_may_have_implicit_drop(elab, body.expr_ty(value).core) {
+                    return false;
+                }
+                stack.push(value);
+            }
             ExprView::Let { value, .. }
             | ExprView::Return(value)
-            | ExprView::Discard(value)
             | ExprView::AddressOf(value)
             | ExprView::ConstAddress { value, .. }
             | ExprView::ReadPtr(value)
@@ -35889,14 +36180,26 @@ fn is_closure_body_provably_pure(
             | ExprView::Field { value, .. }
             | ExprView::AnonField { value, .. }
             | ExprView::NamedField { value, .. }
+            | ExprView::BitSlice { value, .. }
             | ExprView::OptionalPresent(value)
             | ExprView::ErrorConvert { value, .. }
             | ExprView::AssertReachability { value, .. }
             | ExprView::IntNeg(value)
             | ExprView::FloatNeg(value)
             | ExprView::Not(value)
-            | ExprView::UnaryConv { operand: value, .. } => {
+            | ExprView::UnaryConv { operand: value, .. }
+            | ExprView::TypeUnary { operand: value, .. } => {
                 stack.push(value);
+            }
+            ExprView::BitWindow { value, start, end } => {
+                stack.push(value);
+                stack.push(start);
+                stack.push(end);
+            }
+            ExprView::Object(entries) => {
+                for entry in entries.iter() {
+                    stack.push(entry.value);
+                }
             }
             ExprView::DynCast {
                 value,
@@ -35915,6 +36218,9 @@ fn is_closure_body_provably_pure(
                 otherwise,
                 ..
             } => {
+                if type_may_have_implicit_drop(elab, body.expr_ty(value).core) {
+                    return false;
+                }
                 push_pattern_exprs_for_effects(|p| body.pat_view(p), pattern, &mut stack);
                 stack.push(value);
                 stack.push(guard);
@@ -35932,6 +36238,9 @@ fn is_closure_body_provably_pure(
             ExprView::Match {
                 value, arms_raw, ..
             } => {
+                if type_may_have_implicit_drop(elab, body.expr_ty(value).core) {
+                    return false;
+                }
                 stack.push(value);
                 for arm in ExprView::match_arms(arms_raw) {
                     push_pattern_exprs_for_effects(|p| body.pat_view(p), arm.pattern, &mut stack);
@@ -35955,7 +36264,11 @@ fn is_closure_body_provably_pure(
             | ExprView::ScalarGe(l, r)
             | ExprView::BitEq(l, r)
             | ExprView::BitConcat(l, r)
-            | ExprView::BitIndex(l, r) => {
+            | ExprView::BitIndex(l, r)
+            | ExprView::FunctionResultType {
+                signature: l,
+                result: r,
+            } => {
                 stack.push(l);
                 stack.push(r);
             }
@@ -35963,13 +36276,53 @@ fn is_closure_body_provably_pure(
             | ExprView::Variant { fields, .. }
             | ExprView::Tuple(fields)
             | ExprView::Array(fields)
-            | ExprView::AnonRecord(fields) => {
+            | ExprView::TypeList(fields)
+            | ExprView::AnonRecord(fields)
+            | ExprView::TraitObjectType {
+                arguments: fields, ..
+            }
+            | ExprView::FunctionType {
+                parameters: fields, ..
+            } => {
                 for f in fields.iter() {
                     stack.push(f);
                 }
             }
-            ExprView::EffectHandle { .. } | ExprView::EffectComputation { .. } => return false,
-            _ => {}
+            ExprView::ClosureType {
+                environment,
+                signature,
+            } => {
+                for ev in environment.iter() {
+                    stack.push(ev);
+                }
+                stack.push(signature);
+            }
+            ExprView::Unit
+            | ExprView::LitBool(_)
+            | ExprView::LitChar(_)
+            | ExprView::LitF16(_)
+            | ExprView::LitBf16(_)
+            | ExprView::LitF32(_)
+            | ExprView::LitF64(_)
+            | ExprView::LitI64(_)
+            | ExprView::LitU64(_)
+            | ExprView::LitStr(_)
+            | ExprView::LitSym(_)
+            | ExprView::LitTerm(_)
+            | ExprView::LitPendingNum { .. }
+            | ExprView::Local(_)
+            | ExprView::Function(_)
+            | ExprView::FunctionInstance { .. }
+            | ExprView::TraitMethod { .. }
+            | ExprView::AssociatedValue { .. }
+            | ExprView::VariantUnit { .. }
+            | ExprView::OptionalAbsent
+            | ExprView::Break(_)
+            | ExprView::Continue(_)
+            | ExprView::TypeValue(_)
+            | ExprView::ComptimeValue(_)
+            | ExprView::StagedValue(_) => {}
+            _ => return false,
         }
     }
     true

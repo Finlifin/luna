@@ -1082,13 +1082,7 @@ pub(crate) fn map_children(
             if !changed {
                 orig
             } else {
-                pool.intern_term(
-                    tid,
-                    &TermKey::CodeExpr {
-                        context: &context,
-                        result: nr,
-                    },
-                )
+                pool.intern_code_expr(tid, &context, nr, pool.is_code_expr_unsafe(orig))
             }
         }
         TermData::CodePattern {

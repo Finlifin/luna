@@ -2074,6 +2074,14 @@ pub fn elaborate_pattern(
                     fields,
                     pat.span,
                 )?;
+                check_volatile_ptr_struct_pattern(
+                    exec,
+                    elab,
+                    file,
+                    scrutinee_ty.core,
+                    enum_decl,
+                    fields,
+                )?;
             }
             if !is_enum
                 && let Some(sdecl) = enum_decl
@@ -5422,6 +5430,85 @@ fn check_packed_ptr_struct_pattern(
     Ok(())
 }
 
+/// Enforce `E2263` when pattern-destructuring binds a plain pointer (`*T`) to a
+/// `^attrs.mem.volatile` field or field of a `^attrs.mem.volatile` struct whose field type
+/// is not itself `^attrs.mem.volatile` outside an `unsafe` block or function (DR-0015).
+fn check_volatile_ptr_struct_pattern(
+    exec: &FcuElabExecutor,
+    elab: &mut UnitElab<'_, '_, '_>,
+    file: &OwnedFileHir,
+    scrutinee_core: TermId,
+    nom_decl: Option<DeclId>,
+    fields: &[crate::hir_repr::OwnedFieldPat],
+) -> ElabResult<()> {
+    if elab.undo.in_speculative_probe() || crate::exprs::is_in_unsafe_or_exempt(elab) {
+        return Ok(());
+    }
+    let is_ptr = matches!(elab.pool().view(scrutinee_core), TermData::Pointer(_));
+    let Some(sdecl) = nom_decl else {
+        return Ok(());
+    };
+    let Ok(hdr) = elab.pt.ensure_nominal_header(sdecl, exec).copied() else {
+        return Ok(());
+    };
+    let struct_volatile = elab.pt.fcu.decls.is_nominal_volatile(sdecl);
+    let inner_core = match elab.pool().view(scrutinee_core) {
+        TermData::Pointer(inner) => inner,
+        _ => scrutinee_core,
+    };
+    let type_args: SmallVec<[TermId; 4]> = match elab.pool().view(inner_core) {
+        TermData::Nominal { args, .. } => args,
+        _ => SmallVec::new(),
+    };
+    let decl_fields = comptime_vm::decode_nominal_fields(elab.pool(), hdr.fields);
+    for fp in fields {
+        let takes_plain_ptr = if is_ptr {
+            !matches!(
+                file.pat(fp.pat).kind,
+                OwnedPatternKind::Wild | OwnedPatternKind::Ref(_)
+            )
+        } else {
+            matches!(
+                file.pat(fp.pat).kind,
+                OwnedPatternKind::Binding { by_ref: true, .. }
+            )
+        };
+        if !takes_plain_ptr {
+            continue;
+        }
+        let field_sym = elab.intern_sym(&fp.name);
+        let Some((fi, df)) = decl_fields
+            .iter()
+            .enumerate()
+            .find(|(_, f)| f.name == field_sym)
+        else {
+            continue;
+        };
+        let field_volatile =
+            struct_volatile || elab.pt.fcu.decls.is_field_volatile(elab.pool(), sdecl, fi as u32);
+        if !field_volatile {
+            continue;
+        }
+        let fty = if type_args.is_empty() {
+            df.ty
+        } else {
+            semantic_pool::subst_term(elab.pool(), elab.tid(), df.ty, 0, &type_args)
+        };
+        if !crate::exprs::is_type_self_volatile(exec, elab, fty) {
+            let diag = elab.emit_error(
+                fp.span,
+                Some(2263),
+                format!(
+                    "cannot take a plain pointer to volatile field `{}` in pattern outside an `unsafe` block or function",
+                    fp.name
+                ),
+            );
+            return Err(ElabError::Failed(diag));
+        }
+    }
+    Ok(())
+}
+
 fn resolve_struct_or_variant_fields(
     exec: &FcuElabExecutor,
     elab: &mut UnitElab<'_, '_, '_>,
@@ -7193,6 +7280,14 @@ fn elaborate_struct_payload_fields(
             nom_decl,
             fields,
             pat_span,
+        )?;
+        check_volatile_ptr_struct_pattern(
+            exec,
+            elab,
+            file,
+            view_ty.core,
+            nom_decl,
+            fields,
         )?;
     }
     if !is_enum
