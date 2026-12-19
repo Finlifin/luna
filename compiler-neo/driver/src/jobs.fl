@@ -158,11 +158,7 @@ fn index_impls(fc: *Fcu<>, inputs: Slice<UnitInput>) -> !DriverErr void {
     -- worker can issue a body query until every signature is discharged.
     if not pending.is_empty() {
         providers.validate_signatures(fc, inputs, pending.as_slice())! {
-            _ => {
-                fc.impl_index.* = luna_fcu.FrozenImplIndex.new();
-
-                return error DriverErr.CompilationFailed;
-            },
+            _ => return error DriverErr.CompilationFailed,
         }
     }
 }
@@ -210,8 +206,18 @@ fn analyze(
         signatures(fc, inputs, threads.ref)!;
     } else {
         let indexed = index_impls(fc, inputs);
-        signatures(fc, inputs, threads.ref)!;
-        indexed!;
+
+        -- A failed method obligation does not erase unrelated impl heads.
+        -- Keep the fully collected index through the diagnostic pass, then
+        -- discard it before any body, constant or layout can consume it.
+        let checked = signatures(fc, inputs, threads.ref);
+        indexed! {
+            err => {
+                fc.impl_index.* = luna_fcu.FrozenImplIndex.new();
+                return error err;
+            },
+        }
+        checked!;
     }
 
     check_layouts<fc>(inputs)!;

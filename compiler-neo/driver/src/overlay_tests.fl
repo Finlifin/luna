@@ -167,6 +167,35 @@ test invalid_impl_preserves_independent_signature_diagnostics {
     std.panic.assert(impl_error and sig_error);
 }
 
+test invalid_method_does_not_erase_independent_impl_heads {
+    let path = std.fmt.format("/tmp/luna-method-bounds-{}.fl", std.process.id());
+    let req = SemanticRequest { path: path.as_str() }
+    let rejected =
+        "trait Needs {} impl Needs for i32 {} "
+        "struct Boxed where T, requires T :- Needs { field:T } typealias Good = Boxed<i32>; "
+        "trait Sink { fn push(self, x:i32); } impl Sink for i32 { fn push(self, x:u32) {} }";
+    let repaired =
+        "trait Needs {} impl Needs for i32 {} "
+        "struct Boxed where T, requires T :- Needs { field:T } typealias Good = Boxed<i32>; "
+        "trait Sink { fn push(self, x:i32); } impl Sink for i32 { fn push(self, x:i32) {} }";
+    let jobs = [1u16, 4u16];
+    for i in 0usize..jobs.len() {
+        var opts = SessionOptions.default_options();
+        opts.jobs = jobs[i].*;
+        var engine = DriverEngine<>.new(opts);
+        engine.set_overlay(req.path, rejected).unwrap();
+        let failure = engine.execute_semantic(.check_cmd, req).unwrap();
+        std.panic.assert_eq(failure.exit_code, 1i32);
+        std.panic.assert_eq(failure.diagnostics.len(), 1usize);
+        std.panic.assert_eq(failure.diagnostics[0usize].code.*.number, 2202u16);
+
+        engine.set_overlay(req.path, repaired).unwrap();
+        let clean = engine.execute_semantic(.check_cmd, req).unwrap();
+        std.panic.assert_eq(clean.exit_code, 0i32);
+        std.panic.assert(clean.diagnostics.is_empty());
+    }
+}
+
 test resident_file_revisions_preserve_independent_units_and_refresh_callers {
     let root = "compiler-neo/driver/fixtures/wave65_edit";
     let path = "compiler-neo/driver/fixtures/wave65_edit/src/api.fl";
