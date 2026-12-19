@@ -2781,3 +2781,22 @@ test parametric_results_require_closed_element_storage_to_discharge_a_borrow {
     repair(7304u16, field.as_str(), good.as_str());
     repair(7304u16, variant.as_str(), good.as_str());
 }
+
+test symbolic_view_forwarding_preserves_both_spec_and_receiver {
+    let head =
+        "struct Data { value:u32, count:usize, } impl Data { "
+        "spec fn prefix(*self,n:usize) -> MemoryView { "
+        "if n == 0usize { self.value'refcell } else { self.prefix(n - 1usize) } } "
+        "pub spec fn storage(*self) -> MemoryView { self.prefix(self.count.*) } "
+        "pub spec fn other(*self) -> MemoryView { self.prefix(0usize) } "
+        "pub fn select(*self) -> &self.storage() ?*u32 { null } } "
+        "pub fn forward(x:*Data,y:*Data) -> &";
+    let body = " ?*u32 { x.select() }";
+    let same = assemble(head, "x.storage()", body);
+    let sibling = assemble(head, "y.storage()", body);
+    let distinct = assemble(head, "x.other()", body);
+    let whole = assemble(head, "x.storage()", " ?*u32 { x.value }");
+    repair(7304u16, sibling.as_str(), same.as_str());
+    repair(7304u16, distinct.as_str(), same.as_str());
+    repair(7304u16, whole.as_str(), same.as_str());
+}

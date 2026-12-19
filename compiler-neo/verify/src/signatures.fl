@@ -411,7 +411,31 @@ impl Signature {
                 let _ = unresolved.pop();
             }
         }
-        self.views.* = unresolved;
+
+        -- An opaque unary spec is still the same view when forwarded
+        -- on exactly the same receiver. Preserve its declaration as
+        -- evidence for inclusion only. The underlying receiver remains
+        -- the conservative footprint for aliasing and invalidation.
+        self.views.clear();
+        for i in 0usize..unresolved.len() {
+            let call = unresolved.get(i).unwrap();
+            if
+                pool.tag_of(call) == .comptime_call
+                    and pool.extra_word(call, 1usize) == TermId.ty_memory_view.raw_u32()
+                    and pool.extra_word(call, 2usize) == 0u32
+                    and pool.extra_word(call, 3usize) == 1u32
+            {
+                let arg = term(pool, call, 4usize)!;
+                if (return_root(pool, arg)!) is receiver? do {
+                    let raw = pool.extra_word(call, 0usize).ok_or(VerifyErr.CfgMalformed)!;
+                    var path = receiver;
+                    path.projection = DeclId.new(raw).ok_or(VerifyErr.CfgMalformed)!;
+                    self.returns.push(path);
+                    continue;
+                }
+            }
+            self.views.push(call);
+        }
     }
 
     -- An opaque spec can observe any one of its actuals. This upper
