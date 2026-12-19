@@ -1547,22 +1547,31 @@ impl Debug for PanicInfo {
     `panic` formats and prints the diagnostic via `eprintln`, runs any
     registered panic hook, and then unwinds via `builtin.control.runtime_panic`.
 -}
-static panic_hook_slot: ?fn(*PanicInfo) = null;
+-- PanicInfo is stack-local to each invocation. Keep the argument
+-- lifetime guarantee in the slot, including across take and restore.
+pub typealias PanicHook = refines { nonescaping_args(itself) } (fn(*PanicInfo));
 
-pub fn set_panic_hook(hook: fn(*PanicInfo)) -> void {
-    let wrapped: ?fn(*PanicInfo) = hook;
+static panic_hook_slot: ?PanicHook = null;
+
+pub fn set_panic_hook(hook: fn(*PanicInfo)) -> void
+where requires nonescaping_args(hook)
+{
+    let checked: PanicHook = hook;
+    let wrapped: ?PanicHook = checked;
     unsafe {
         builtin.mem.raw_write(builtin.mem.ptr_addr(panic_hook_slot.ref), wrapped);
     }
 }
 
-pub fn set_hook(hook: fn(*PanicInfo)) -> void {
+pub fn set_hook(hook: fn(*PanicInfo)) -> void
+where requires nonescaping_args(hook)
+{
     set_panic_hook(hook);
 }
 
-pub fn take_hook() -> ?fn(*PanicInfo) {
-    let current = unsafe { builtin.mem.raw_read(?fn(*PanicInfo), builtin.mem.ptr_addr(panic_hook_slot.ref)) }
-    let cleared: ?fn(*PanicInfo) = null;
+pub fn take_hook() -> ?PanicHook {
+    let current = unsafe { builtin.mem.raw_read(?PanicHook, builtin.mem.ptr_addr(panic_hook_slot.ref)) }
+    let cleared: ?PanicHook = null;
     unsafe {
         builtin.mem.raw_write(builtin.mem.ptr_addr(panic_hook_slot.ref), cleared);
     }
@@ -1572,8 +1581,8 @@ pub fn take_hook() -> ?fn(*PanicInfo) {
 pub fn panic_with_location(location: CallerLocation, comptime format: str, ...args: defer Parse(format)) -> NoReturn {
     let info = PanicInfo { raw_message: format, raw_location: location, raw_is_unwind: true }
     let _ = arguments.eprintln_tuple(format, args);
-    let current = unsafe { builtin.mem.raw_read(?fn(*PanicInfo), builtin.mem.ptr_addr(panic_hook_slot.ref)) }
-    let copy_for_restore = unsafe { builtin.mem.raw_read(?fn(*PanicInfo), builtin.mem.ptr_addr(panic_hook_slot.ref)) }
+    let current = unsafe { builtin.mem.raw_read(?PanicHook, builtin.mem.ptr_addr(panic_hook_slot.ref)) }
+    let copy_for_restore = unsafe { builtin.mem.raw_read(?PanicHook, builtin.mem.ptr_addr(panic_hook_slot.ref)) }
     unsafe {
         builtin.mem.raw_write(builtin.mem.ptr_addr(panic_hook_slot.ref), copy_for_restore);
     }
@@ -1587,8 +1596,8 @@ pub fn panic_with_location(location: CallerLocation, comptime format: str, ...ar
 pub fn panic(comptime format: str, ...args: defer Parse(format)) -> NoReturn {
     let info = PanicInfo { raw_message: format, raw_location: null, raw_is_unwind: true }
     let _ = arguments.eprintln_tuple(format, args);
-    let current = unsafe { builtin.mem.raw_read(?fn(*PanicInfo), builtin.mem.ptr_addr(panic_hook_slot.ref)) }
-    let copy_for_restore = unsafe { builtin.mem.raw_read(?fn(*PanicInfo), builtin.mem.ptr_addr(panic_hook_slot.ref)) }
+    let current = unsafe { builtin.mem.raw_read(?PanicHook, builtin.mem.ptr_addr(panic_hook_slot.ref)) }
+    let copy_for_restore = unsafe { builtin.mem.raw_read(?PanicHook, builtin.mem.ptr_addr(panic_hook_slot.ref)) }
     unsafe {
         builtin.mem.raw_write(builtin.mem.ptr_addr(panic_hook_slot.ref), copy_for_restore);
     }

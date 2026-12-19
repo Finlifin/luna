@@ -1,0 +1,13 @@
+use std.prelude.*;
+use std.sync.thread;
+
+fn report(p: *thread.PanicInfo) -> void {}
+
+pub fn main() -> i32 {
+    thread.set_hook(report);
+    let saved? = thread.take_hook() else { return 1i32; }
+    thread.set_panic_hook(saved);
+    return 3i32 while thread.take_hook().is_none();
+    return 2i32 while thread.take_hook().is_some();
+    42i32
+}
