@@ -1,0 +1,9 @@
+use builtin.mem.Slice;
+
+fn count(...xs: Slice<i32>) -> i32 {
+    xs.len().as(i32)
+}
+
+pub fn main() -> i32 {
+    count(17i32, 25i32)
+}
