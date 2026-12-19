@@ -63,7 +63,13 @@ impl:closures Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         sigs.function_core(fc, t)
     }
 
-    fn closure(*self, n: HirNode, want: ?TypeRef, .infer_context: bool = false) -> !ElabErr ExprId {
+    fn closure(
+        *self,
+        n: HirNode,
+        want: ?TypeRef,
+        .infer_context: bool = false,
+        .inputs: ?Slice<TypeRef> = null,
+    ) -> !ElabErr ExprId {
         let mark = self.unit.*.slots.len();
         let outer_result = self.returns.*;
         let outer_loop = self.loop_floor.*;
@@ -116,6 +122,9 @@ impl:closures Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
             if signature is sig? do {
                 return error ElabErr.InvalidCall while i >= count;
                 kind = ty(self.signature_term(sig, i + 2usize)!);
+            } else if inputs is domains? do {
+                return error ElabErr.InvalidCall while i >= domains.len();
+                kind = domains[i].*;
             }
 
             if param.children.len != 0u32 {
@@ -132,6 +141,9 @@ impl:closures Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         }
 
         return error ElabErr.InvalidCall while signature.is_some() and count != locals.len();
+        if inputs is domains? do {
+            return error ElabErr.InvalidCall while domains.len() != locals.len();
+        }
         self.returns.* = result;
         let body = self.body_result(self.child(n, last)!, result)!;
         self.ambient.* = outer_effects;
