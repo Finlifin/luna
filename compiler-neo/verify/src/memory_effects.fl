@@ -810,7 +810,10 @@ impl Analysis {
             var confined = false;
             if site.callee.is_none() {
                 if site.function is value? do {
-                    confined = self.output.scoped.contains(body, value);
+                    let ty = body.ty_of(value).ok_or(VerifyErr.CfgMalformed)!;
+                    confined =
+                        fc.pool.callback_guarantee(ty.core, .nonescaping_args)
+                            or self.output.scoped.contains(body, value);
                 }
             }
             let unknown_contract = not d.declared_bound;

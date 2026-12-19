@@ -15,20 +15,13 @@ use places.Place;
 use std.collections.HashMap;
 use std.prelude.*;
 
-enum Kind {
-    repeatable,
-    nonescaping_args,
-}
+typealias Kind = luna_pool.CallbackPredicate;
 
-derive Clone, Copy, Eq for Kind;
-
-impl Kind {
-    fn mask(self) -> u32 =
-        self match {
-            .repeatable => 16u32,
-            .nonescaping_args => 32u32,
-        }
-}
+fn mask(kind: Kind) -> u32 =
+    kind match {
+        .repeatable => 16u32,
+        .nonescaping_args => 32u32,
+    }
 
 struct Requirement {
     ordinal: u32,
@@ -143,7 +136,7 @@ fn published(fc: *Fcu<>, target: DeclId) -> !VerifyErr Vec<Requirement> {
     let words = value.summary.words(value.words.as_slice(), 2usize).ok_or(VerifyErr.CfgMalformed)!;
     for i in 0usize..words.len() {
         for kind in [Kind.repeatable, Kind.nonescaping_args] {
-            if builtin.math.bit_and(words[i].*, kind.mask()) != 0u32 {
+            if builtin.math.bit_and(words[i].*, mask(kind)) != 0u32 {
                 out.push(Requirement { ordinal: i.as(u32), kind: kind });
             }
         }
@@ -305,6 +298,8 @@ fn proven(
     scoped: *ArgumentProofs,
     oracle: *Oracle,
 ) -> !VerifyErr bool {
+    let ty = body.ty_of(actual).ok_or(VerifyErr.CfgMalformed)!;
+    return true while fc.pool.callback_guarantee(ty.core, kind);
     if kind == .nonescaping_args {
         if calls.target(body, actual) is decl? do {
             let d = oracle.resolve(fc, body.owner.*, decl)!;
@@ -334,7 +329,7 @@ fn unavailable(id: ExprId, local: ?LocalIdx, kind: Kind) -> VerifyErr {
 fn require_value(
     fc: *Fcu<>,
     body: *BodyIr<>,
-    actual: ExprId,
+    operand: ExprId,
     evidence: *Evidence,
     scoped: *ArgumentProofs,
     kind: Kind,
@@ -342,7 +337,19 @@ fn require_value(
     forward: bool,
     out: *Vec<Requirement>,
 ) -> !VerifyErr void {
-    return while proven(fc, body, actual, kind, evidence, scoped, oracle)!;
+    -- Each conjunct introduces a separate identity conversion. Follow
+    -- its operand to check the next obligation against the same source.
+    var actual = operand;
+    while true {
+        return while proven(fc, body, actual, kind, evidence, scoped, oracle)!;
+        let ty = body.ty_of(actual).ok_or(VerifyErr.CfgMalformed)!;
+        break while fc.pool.callback_predicate(ty.core).is_none();
+        let wrapper = BodyExprView<.body = body> { id: actual }
+        let .control_flow(.block { statements, result: value?, ... }) = wrapper else { break; }
+        break while not statements.is_empty();
+        return error VerifyErr.CfgMalformed while value.raw_u32() >= actual.raw_u32();
+        actual = value;
+    }
     let view = BodyExprView<.body = body> { id: actual }
     let .local_read(local) = view else { return error unavailable(actual, null, kind); }
     if forward {
@@ -384,6 +391,25 @@ fn check(
     for i in 0usize..body.expr_count() {
         let id = ExprId.new(i.as(u32)).unwrap();
         continue while not graph.reachable_including_closures(id);
+
+        let ty = body.ty_of(id).ok_or(VerifyErr.CfgMalformed)!;
+        if fc.pool.callback_predicate(ty.core) is guarantee? do {
+            let view = BodyExprView<.body = body> { id: id }
+            if view is .control_flow(.block { result, ... }) do {
+                let input = result.ok_or(VerifyErr.CfgMalformed)!;
+                require_value(
+                    fc,
+                    body,
+                    input,
+                    evidence,
+                    scoped,
+                    guarantee,
+                    oracle,
+                    private_group and graph.reachable(id),
+                    out.ref,
+                )!;
+            }
+        }
 
         -- Taking the address of a constrained function would erase the
         -- precondition. Only a direct invocation can discharge it here.

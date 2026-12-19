@@ -560,7 +560,12 @@ impl TypePrinter {
             out.push_str(" ");
         } else {
             out.push_str("refines {");
-            self.child(out, children, 1usize);
+            if self.fc.pool.callback_predicate(children.parent) is guarantee? do {
+                out.push_str(guarantee.name());
+                out.push_str("(itself)");
+            } else {
+                self.child(out, children, 1usize);
+            }
             out.push_str("} ");
         }
 

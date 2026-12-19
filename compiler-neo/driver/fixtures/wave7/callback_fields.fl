@@ -1,0 +1,22 @@
+struct Runner where c: Type.vars.Closure {
+    f: refines { repeatable(itself) and nonescaping_args(itself) } (%c fn(*u32) -> u32),
+}
+
+fn apply(r: Runner<c>) -> u32 where c: Type.vars.Closure {
+    let f = r.f;
+    var x = 21u32;
+    f(x.ref) + f(x.ref)
+}
+
+pub fn wrap(g: %c fn(*u32) -> u32) -> Runner<c>
+where
+    c: Type.vars.Closure,
+    requires repeatable(g),
+    requires nonescaping_args(g),
+{
+    Runner<c> { f: g }
+}
+
+pub fn main() -> u32 {
+    apply(wrap(|p: *u32| -> u32 { p.* }))
+}

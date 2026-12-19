@@ -225,6 +225,13 @@ impl:coercions Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
                         .ok_or(ElabErr.InvalidType)!,
                 );
         let v = if base.core == TermId.ty_any { e } else { self.coerce(n, e, base)! }
+        if fc.pool.callback_predicate(target.core).is_some() {
+            -- The block preserves a proof boundary in BodyIr even when
+            -- the carrier needs no runtime conversion.
+            return self.unit.*.body.block(Slice<ExprId>.empty(), v, target, .span = n.span)! {
+                _ => return error ElabErr.InvalidExpression,
+            }
+        }
         self.prove_refinement(target, self.value_type(v))!;
 
         -- The constraint authorizes this actual argument. Erasing its
@@ -255,6 +262,9 @@ impl:coercions Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         let actual = self.value_operand(self.value_type(e)).ok_or(ElabErr.InvalidType)!;
         return e while actual == target or actual.core == TermId.ty_noreturn;
 
+        if actual.env == target.env and fc.pool.callback_base(actual.core) == target.core {
+            return e;
+        }
         if self.equal_operand(n, e, actual, target)! is equal? do {
             return equal;
         }

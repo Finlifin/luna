@@ -128,11 +128,13 @@ impl AllocationContract {
 }
 
 -- A reachability path refers to a verified source signature, not
--- an argument of the current monomorphization. Strip only this outer
--- contract before substitution. Ordinary refinements remain intact.
+-- an argument of the current monomorphization. Checked callback
+-- guarantees likewise leave the callable ABI unchanged. Preserve
+-- ordinary type refinements through substitution.
 fn value_core(pool: *SemanticPool<>, term: TermId) -> !IirVerifyErr TermId {
     var core = term;
     for _ in 0usize..128usize {
+        core = pool.callback_base(core);
         return core while pool.tag_of(core) != RawTermTag.refinement
             or pool.extra_slice(core).len != 3u32
             or pool.extra_word(core, 1usize) != TermId.ty_reachability.raw_u32();

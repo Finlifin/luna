@@ -83,7 +83,8 @@ impl:closures Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         captured
     }
 
-    fn callable(*self, t: TermId) -> ?TermId {
+    fn callable(*self, input: TermId) -> ?TermId {
+        let t = fc.pool.callback_base(input);
         let kind = fc.pool.tag_of(t);
         if kind == RawTermTag.contextual_closure or kind == RawTermTag.closure_qualified {
             let slot = (kind == RawTermTag.contextual_closure).select(1usize, 0usize);

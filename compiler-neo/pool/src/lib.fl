@@ -17,7 +17,7 @@ pub use views.{TermPayload, TermView, TermViewPayload, TermViewTag}
 use mapped_tests;
 use page_tests;
 use tests;
-pub use constructors.IntegerShape;
+pub use constructors.{CallbackPredicate, IntegerShape}
 pub use discrete.{BitEncoding, CaptureFields, EncodingTable, EnumRepr}
 pub use identity_scope.{all_closed, closed_identity}
 pub use typed_ids.{EffectRowId, ErrorRowId, FrozenConstant, TypeId, ValId}

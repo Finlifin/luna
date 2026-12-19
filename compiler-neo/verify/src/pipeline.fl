@@ -184,7 +184,7 @@ fn publish(
         let required = result.required_callbacks.get(i).unwrap();
         let ordinal = required.ordinal.as(usize);
         let bits = parameters.get(ordinal).ok_or(VerifyErr.CfgMalformed)!;
-        parameters.set(ordinal, builtin.math.bit_or(bits, required.kind.mask()));
+        parameters.set(ordinal, builtin.math.bit_or(bits, callbacks.mask(required.kind)));
     }
     header.param_contracts = append_words(words.ref, parameters.as_slice())!;
     var sites = Vec<CleanupSite>.new();

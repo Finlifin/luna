@@ -20,6 +20,29 @@ fn decoded_sort(code: u32) -> Sort {
     }
 }
 
+-- Scalar refinement selectors below the high bit describe type
+-- predicates. Value predicates are discharged by program verification.
+pub enum CallbackPredicate {
+    repeatable,
+    nonescaping_args,
+}
+
+derive Clone, Copy, Eq for CallbackPredicate;
+
+impl CallbackPredicate {
+    pub fn selector(self) -> u32 =
+        self match {
+            .repeatable => 0x8000_0000u32,
+            .nonescaping_args => 0x8000_0001u32,
+        }
+
+    pub fn name(self) -> str =
+        self match {
+            .repeatable => "repeatable",
+            .nonescaping_args => "nonescaping_args",
+        }
+}
+
 impl:constructors SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
     -- A pointer to a dynamic interface is a data/table aggregate.
     -- Only direct pointers have the single address ABI and LLVM attributes.
@@ -49,6 +72,34 @@ impl:constructors SemanticPool<.A = A, .allocator = alloc> where A :- Allocator,
             return IntegerShape { width: widths[((word - 14u32) % 5u32).as(usize)].*, signed: word < 19u32 }
         }
         IntegerShape.extended(word)
+    }
+
+    pub fn callback_predicate(*self, t: TermId) -> ?CallbackPredicate {
+        return null while self.tag_of(t) != RawTermTag.refinement or self.extra_slice(t).len != 2u32;
+        let term = TermId.from_raw(self.extra_word(t, 1usize)?)?;
+        return null while self.tag_of(term) != RawTermTag.val_int;
+        let axis = self.data_of(term);
+        for p in [CallbackPredicate.repeatable, CallbackPredicate.nonescaping_args] {
+            return p while axis == p.selector();
+        }
+        null
+    }
+
+    pub fn callback_base(*self, t: TermId) -> TermId {
+        var current = t;
+        while self.callback_predicate(current).is_some() {
+            current = TermId.from_raw(self.extra_word(current, 0usize).unwrap()).unwrap();
+        }
+        current
+    }
+
+    pub fn callback_guarantee(*self, t: TermId, required: CallbackPredicate) -> bool {
+        var current = t;
+        while self.callback_predicate(current) is guarantee? do {
+            return true while guarantee == required;
+            current = TermId.from_raw(self.extra_word(current, 0usize).unwrap()).unwrap();
+        }
+        false
     }
 
     -- Strip signature qualifiers only. A closure owns an environment

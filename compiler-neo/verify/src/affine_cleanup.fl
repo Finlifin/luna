@@ -964,12 +964,13 @@ fn check_locals(
             var shape = Shape.expand(pt, active, meta.ty, m.plan.paths.len(), evidence.ref)!;
             m.plan.paths.extend_from_slice(shape.stack.as_slice());
 
-            let tag = fc.pool.tag_of(meta.ty.core);
+            let tag = fc.pool.tag_of(fc.pool.callback_base(meta.ty.core));
             let contextual = (tag matches .contextual_closure or .closure_qualified);
             var reusable =
                 not contextual
                     or shape.nodes.len() > 1usize
                     or not r.needs_drop
+                    or fc.pool.callback_guarantee(meta.ty.core, .repeatable)
                     or (meta.is_param and m.plan.callback_evidence.bindings.as_slice().contains(local.ref));
 
             if contextual {

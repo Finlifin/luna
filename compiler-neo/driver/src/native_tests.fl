@@ -626,3 +626,7 @@ test splicing_rebinds_generic_method_arguments_alongside_the_witness {
         .sysroot = "compiler-neo/driver/fixtures/wave5/sysroot",
     );
 }
+
+test callback_field_proofs_preserve_the_callable_abi {
+    native("callback_fields.fl", 42i32, .fixtures = "compiler-neo/driver/fixtures/wave7");
+}

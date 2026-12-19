@@ -539,8 +539,18 @@ fn contract_protocol(
     let kind = state.kind(head);
     return null while not (kind matches .path or .resolved_def);
     return null while kind == .path and state.local(key).is_some();
+    declared_protocol(fc, input, head, key, kind == .path)
+}
+
+fn declared_protocol(
+    fc: *Fcu,
+    input: UnitInput,
+    head: HirNodeId,
+    key: luna_base.SymId,
+    path: bool,
+) -> ?str {
     let decl? = sigs.reference(fc, input, head, key) else {
-        return fc.strings.get(key) while kind == .path and input.builtin_root.is_none();
+        return fc.strings.get(key) while path and input.builtin_root.is_none();
         return null;
     }
     let file = input.for_decl(decl)?;

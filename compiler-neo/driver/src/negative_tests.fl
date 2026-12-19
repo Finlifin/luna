@@ -1615,3 +1615,18 @@ test returning_through_a_variant_local_preserves_the_payload_path {
     let sibling = assemble(api, "w.left.ptr.*", body);
     repair(7304u16, sibling.as_str(), actual.as_str(), .detail = "self.wrap.right.ptr.*");
 }
+
+test refined_callback_fields_require_both_proofs_before_reuse {
+    let prefix =
+        "struct Runner where c:Type.vars.Closure { "
+        "f: refines { repeatable(itself) and nonescaping_args(itself) } (%c fn(*u32) -> u32), } "
+        "fn apply(r:Runner<c>) -> u32 where c:Type.vars.Closure { "
+        "let f = r.f; var x = 21u32; f(x.ref) + f(x.ref) } "
+        "pub fn wrap(g:%c fn(*u32) -> u32) -> Runner<c> where c:Type.vars.Closure, ";
+    let suffix = " { Runner<c> { f:g } }";
+    let ok = assemble(prefix, "requires repeatable(g), requires nonescaping_args(g)", suffix);
+    let escaping = assemble(prefix, "requires repeatable(g)", suffix);
+    let consuming = assemble(prefix, "requires nonescaping_args(g)", suffix);
+    repair(7306u16, escaping.as_str(), ok.as_str());
+    repair(7402u16, consuming.as_str(), ok.as_str());
+}

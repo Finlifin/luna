@@ -361,7 +361,11 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         self.depth.* += 1usize;
         let first = self.issues.len();
         let file = self.input.*;
-        let result = self.synth(id, want);
+        var context = want;
+        if want is t? do {
+            context = TypeRef.with_env(fc.pool.callback_base(t.core), t.env);
+        }
+        let result = self.synth(id, context);
         self.depth.* -= 1usize;
 
         let value = result! {

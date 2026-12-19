@@ -68,6 +68,31 @@ impl:types Binder {
         let subject = self.child(proposition, bound.select(0usize, 1usize))!;
         let checked = input.hir.node(subject).unwrap();
         let .expr(obj) = checked.element else { return error ElabErr.InvalidType; }
+        if not bound and input.hir.expr_tag(obj) == .itself_expr {
+            let head = self.child(proposition, 0usize)!;
+            let node = input.hir.node(head).ok_or(ElabErr.InvalidType)!;
+            let .expr(ref_id) = node.element else { return error ElabErr.InvalidType; }
+            let kind = input.hir.expr_tag(ref_id).ok_or(ElabErr.InvalidType)!;
+            return error ElabErr.Unsupported while not (kind matches .path or .resolved_def);
+            let name = node.name.ok_or(ElabErr.InvalidType)!;
+            let proto = infra_contracts.declared_protocol(fc, input, head, name, kind == .path);
+            let operand = pool.callback_base(base);
+            return error ElabErr.InvalidType while not (pool.tag_of(operand)
+                matches .contextual_closure or .closure_qualified)
+                and pool.function_core(operand).is_none();
+            for
+                guarantee in [
+                    luna_pool.CallbackPredicate.repeatable,
+                    luna_pool.CallbackPredicate.nonescaping_args,
+                ]
+            {
+                continue while proto != guarantee.name();
+                let marker = pool.alloc_term(RawTermTag.val_int, guarantee.selector());
+                let words = [base.raw_u32(), marker.raw_u32()];
+                return pool.intern(RawTermTag.refinement, 0u32, words.as_slice());
+            }
+            return error ElabErr.Unsupported;
+        }
         return error ElabErr.InvalidType while input.hir.expr_tag(obj) != .path
             or fc.strings.get(checked.name.unwrap_or(SymId.empty)) != "Itself";
         let requirement = if bound {
