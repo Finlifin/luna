@@ -1,0 +1,9 @@
+fn accept(p: *i32, f: %c fn(i32) -> i32)
+where
+    c: Type.vars.Closure,
+    requires separated(p, f'reach),
+{}
+
+pub fn store(p: *i32) {
+    accept(p, |n: i32| n + p.*);
+}

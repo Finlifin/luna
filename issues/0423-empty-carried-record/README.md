@@ -21,3 +21,16 @@
 在互斥锁保护的队列上调用 `push_back` 时，Stage‑0 无法证明该值与
 队列缓冲区分离。即使给外层入口增加分离前提，经过锁和字段投影后
 仍需证明来源。修复简单记录后，应当分别复核这一复合场景及其调用方。
+
+无捕获回调也能单独复现。以下两个测试只改变闭包是否捕获参数。
+
+```sh
+./target/release/luna check issues/0423-empty-carried-record/closure.fl --sysroot library --no-cache
+./target/release/luna check issues/0423-empty-carried-record/alias.fl --sysroot library --no-cache
+```
+
+第一例应通过，第二例应拒绝 `p` 与闭包所携 `p` 重叠。Stage‑0 两例
+均报 E7307，其中第一例为来源未知。Stage‑1 在 `--no-sysroot` 下
+可以区分两例。[STM 调用](stm.fl) 展示这一区别对实际接口的影响。
+事务的读日志可在加载值时扩容，随后才调用回调。两种 `modify`
+入口都需要保证回调不借用该日志。两次更新后预期进程返回 42。
