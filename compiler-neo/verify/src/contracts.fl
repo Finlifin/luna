@@ -567,6 +567,12 @@ fn collect(
                 collect(pool, body, arm.body, out, depth + 1u32, false, .bindings = scope.as_slice())!;
             }
         },
+        .spec_op(.capability { value, required }) if requirement => {
+            let path = formal_path(pool, body, value, bindings)!;
+            let tag = required.code().ok_or(VerifyErr.CfgMalformed)!;
+            let payload = Place { root: .external, ordinal: tag }
+            out.push(Fact { action: .capability, place: path, target: payload });
+        },
         .spec_op(.unary { kind: 4u8, operand }) if not requirement => {
             let site = (calls.Call.read(body, operand)!).ok_or(VerifyErr.CfgMalformed)!;
             let callback = site.function.ok_or(VerifyErr.CfgMalformed)!;

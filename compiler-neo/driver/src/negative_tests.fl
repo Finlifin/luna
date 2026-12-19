@@ -2052,3 +2052,31 @@ test projected_scalar_payload_keeps_its_arm_and_formal {
     let joined = assemble(contract, "f(if q == 0u32 { q } else { v },q)", end);
     repair(7301u16, joined.as_str(), direct.as_str());
 }
+
+test required_access_keeps_permission_alignment_and_footprint_independent {
+    let head =
+        "pub fn set(p:*u32) where requires p.ghost.mutability == .writable and "
+        "p.ghost.alignment >= 4, outcomes write(p) { p.* = 1u32; } "
+        "pub fn relay(p:*u32) where requires p.ghost.mutability == ";
+    let tail = ", outcomes write(p) { set(p); }";
+    let weak = assemble(head, ".writable and p.ghost.alignment >= 2", tail);
+    let read = assemble(head, ".read_only and p.ghost.alignment >= 8", tail);
+    let write = assemble(head, ".writable and p.ghost.alignment >= 8", tail);
+    repair(7307u16, weak.as_str(), write.as_str());
+    repair(7307u16, read.as_str(), write.as_str());
+
+    repair(
+        7301u16,
+        "pub fn set(p:*u32) where requires p.ghost.mutability == .read_only, outcomes write(p) "
+        "{ p.* = 1u32; }",
+        "pub fn set(p:*u32) where requires p.ghost.mutability == .writable, outcomes write(p) "
+        "{ p.* = 1u32; }",
+    );
+    repair(
+        7301u16,
+        "pub fn peek(p:*u32) -> u32 where requires p.ghost.mutability == .read_only, "
+        "outcomes empty() { p.* }",
+        "pub fn peek(p:*u32) -> u32 where requires p.ghost.mutability == .read_only, "
+        "outcomes read(p) { p.* }",
+    );
+}

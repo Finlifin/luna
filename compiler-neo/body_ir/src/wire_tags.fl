@@ -79,6 +79,10 @@ impl:wire_tags BodyIr<.A = A, .allocator = alloc> where A :- Allocator, quote al
                         or self.number(at)! >= i
                         or self.number(at + 1usize)! >= i;
                 },
+                .mem_capability => {
+                    return error BodyErr.InvalidWireData while data'bitvec[0..32].as(usize) >= i
+                        or view_types.AccessRequirement.decode(at.as(u32)).is_none();
+                },
                 .callback_nonescaping_args
                 or .callback_returns_only
                 or .callback_repeatable

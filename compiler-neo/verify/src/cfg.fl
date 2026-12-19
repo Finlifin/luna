@@ -496,6 +496,7 @@ impl Builder {
             .closure(c) => self.series(body, c.captures, 4usize)!,
             .capture(.store { capture: _, value }) => self.append(value)!,
             .splice(s) => self.append(s.code)!,
+            .spec_op(.capability { ... }) => {},
             .spec_op(.condition_check { role: _, condition }) => self.append(condition)!,
             -- A projected call is type checked but never executed.
             .spec_op(.unary { kind: 4u8, ... }) or .spec_op(.unary { kind: 5u8, ... }) => {},

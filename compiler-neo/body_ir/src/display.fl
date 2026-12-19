@@ -292,6 +292,7 @@ impl Print<A, alloc> where A :- Allocator, quote alloc: lift *A {
             or .callback_nonescaping_args
             or .callback_returns_only
             or .callback_repeatable
+            or .mem_capability
             or .mem_reach_static
             or .splice_expr => format_into(self.line, " (child {})", lo)!,
             .error_convert

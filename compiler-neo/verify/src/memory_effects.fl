@@ -757,6 +757,19 @@ impl Analysis {
         } else {
             self.origins(graph, site, id, f.place)!
         }
+        if f.action == .capability {
+            return error VerifyErr
+                .SeparationUnproven(
+                    passes.MemoryIssue { id: id, fact: f, declaration: site.callee },
+                ) while from.is_empty() and self.oracle.*.final_round.*;
+            for i in 0usize..from.len() {
+                self
+                    .output
+                    .resources
+                    .require_access(self.fc.*, self.body.*, from.get(i).unwrap(), f.target, id)!;
+            }
+            return;
+        }
         let to = self.origins(graph, site, id, f.target)!;
 
         -- A recursive return may still lack its draft origins. Once the
@@ -1269,7 +1282,7 @@ fn analyze(
     for i in 0usize..resources.obligations.len() {
         let f = resources.obligations.get(i).unwrap();
 
-        if f.action matches .separated or .sub_view {
+        if f.action matches .separated or .sub_view or .capability {
             resources.facts.push(f);
             resources.sites.push(cfg.entry.*);
         }

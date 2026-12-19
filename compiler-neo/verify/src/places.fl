@@ -256,6 +256,7 @@ enum Action {
     sub_view,
     call_outcomes,
     call_argument,
+    capability,
     returned,
 
     -- A declaration-only template for opaque element provenance.
@@ -282,6 +283,7 @@ impl Action {
             .sub_view => 14u32,
             .call_outcomes => 15u32,
             .call_argument => 16u32,
+            .capability => 17u32,
             .returned => 8u32,
             .element_source => 10u32,
             .repeatable => 11u32,
@@ -303,6 +305,7 @@ impl Action {
             14u32 => .sub_view,
             15u32 => .call_outcomes,
             16u32 => .call_argument,
+            17u32 => .capability,
             8u32 => .returned,
             10u32 => .element_source,
             11u32 => .repeatable,
@@ -336,6 +339,9 @@ impl Fact {
         let action = Action.decode(words[at].*)?;
         let place = Place.decode(words, at + 1usize)?;
         let target = Place.decode(words, at + 5usize)?;
+        return null while action == .capability
+            and (target.root != .external
+                or luna_body_ir.AccessRequirement.decode(target.ordinal).is_none());
         Self { action: action, place: place, target: target }
     }
 

@@ -48,6 +48,34 @@ fn contains(facts: Slice<Fact>, source: Place, bound: Place) -> bool {
     false
 }
 
+use luna_body_ir.AccessRequirement;
+
+-- Containment preserves permissions. The start address of a contained
+-- view may be shifted, so alignment requires the identical address.
+fn entails(facts: Slice<Fact>, source: Place, required: AccessRequirement) -> bool {
+    return true while required == .alignment(1u32);
+    return true while required == .read_only and source.root == .constant;
+    for i in 0usize..facts.len() {
+        let item = facts[i].*;
+        continue while item.action != .capability;
+        let have? = AccessRequirement.decode(item.target.ordinal) else { continue; }
+        if required is .alignment(bytes) do {
+            if have is .alignment(actual) do {
+                return true while item.place == source and actual >= bytes;
+            }
+            continue;
+        }
+        continue while have matches .alignment(_);
+        return true while (have == .writable or required == .read_only)
+            and contains(facts, source, item.place);
+    }
+    false
+}
+
+fn read_only(facts: Slice<Fact>, source: Place) -> bool {
+    entails(facts, source, .read_only) and not entails(facts, source, .writable)
+}
+
 fn separated(facts: Slice<Fact>, first: Place, second: Place) -> bool {
     for i in 0usize..facts.len() {
         let edge = facts[i].*;
@@ -81,4 +109,29 @@ test containment_preserves_cycles_and_lifetime_roots {
     std.panic.assert(not contains(facts, a, forever));
     std.panic.assert(contains(facts, global, forever));
     std.panic.assert(not contains(facts, heap, forever));
+}
+
+test subviews_inherit_permissions_but_not_alignment {
+    let owner = Place { root: .param, ordinal: 0u32 }
+    let sub = Place { root: .param, ordinal: 1u32 }
+    let write: AccessRequirement = .writable;
+    let read: AccessRequirement = .read_only;
+    let aligned: AccessRequirement = .alignment(16u32);
+    let access = Place { root: .external, ordinal: write.code().unwrap() }
+    let address = Place { root: .external, ordinal: aligned.code().unwrap() }
+    var rules =
+        [
+            Fact { action: .sub_view, place: sub, target: owner },
+            Fact { action: .capability, place: owner, target: access },
+            Fact { action: .capability, place: owner, target: address },
+        ];
+    std.panic.assert(entails(rules.as_slice(), sub, write));
+    std.panic.assert(entails(rules.as_slice(), sub, read));
+    std.panic.assert(entails(rules.as_slice(), owner, .alignment(8u32)));
+    std.panic.assert(not entails(rules.as_slice(), sub, .alignment(8u32)));
+    std.panic.assert(not entails(rules.as_slice(), owner, .alignment(32u32)));
+
+    rules[1usize].target.ordinal.* = read.code().unwrap();
+    std.panic.assert(read_only(rules.as_slice(), sub));
+    std.panic.assert(not entails(rules.as_slice(), sub, write));
 }

@@ -169,6 +169,11 @@ impl DropTarget {
             let place = source.get(i).unwrap();
             for j in 0usize..destinations.len() {
                 let target = destinations.get(j).unwrap();
+                if fact.action == .capability {
+                    resources
+                        .require_access(fc.ok_or(VerifyErr.CfgMalformed)!, body, place, target, self.at)!;
+                    continue;
+                }
                 if fact.action == .sub_view {
                     resources.require_subset(place, target, self.at)!;
                     continue;

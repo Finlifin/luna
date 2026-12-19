@@ -675,6 +675,52 @@ fn explicit_cell(
     state.emit(row, RawOp.mem_ref_cell_view, pack2(p.raw_u32(), at), m)
 }
 
+-- Recognize the two built-in ghost fields on ordinary values. Neither
+-- observation creates a runtime field, type refinement or memory read.
+fn access_requirement(
+    state: *Expressions<fc, OwnerPhase>,
+    id: HirNodeId,
+) -> !ElabErr ?ExprId where quote fc: *Fcu, OwnerPhase: Type {
+    let n = state.node(id);
+    let left = state.child(n, 0usize)!;
+    return null while state.kind(left) != .projection;
+    let field = state.node(left);
+    let selector = state.child(field, 0usize)!;
+    return null while state.kind(selector) != .projection;
+    let prefix = state.node(selector);
+    let key? = prefix.token else { return null; }
+    return null while fc.strings.get(key) != "ghost";
+    let member = fc.strings.get(field.name.ok_or(ElabErr.InvalidExpression)!).unwrap_or("");
+    let actual = state.synth(state.child(prefix, 0usize)!, null)!;
+    let core = state.value_type(actual).core;
+    let pointer = fc.pool.tag_of(core) == luna_pool.RawTermTag.pointer;
+    if not pointer {
+        let slice = ingest.builtin_record(fc, state.input.*, "Slice").ok_or(ElabErr.InvalidType)!;
+        return error ElabErr.InvalidType while state.nominal(core) != slice;
+    }
+    let right = state.child(n, 1usize)!;
+    let rhs = state.node(right);
+    let relation = op<fc>(state.input.*, id);
+    let cap: luna_body_ir.AccessRequirement = when {
+        member == "mutability" and relation == "==" and state.kind(right) == .symbol => {
+            let value = rhs.name.ok_or(ElabErr.InvalidExpression)!;
+            fc.strings.get(value).unwrap_or("") match {
+                "writable" => .writable,
+                "read_only" => .read_only,
+                _ => return error ElabErr.InvalidExpression,
+            }
+        },
+        pointer and member == "alignment" and relation == ">=" and state.kind(right) == .lit => {
+            let value = literals.integer(op<fc>(state.input.*, right))!;
+            return error ElabErr.InvalidExpression while value > u32.MAX.as(u128);
+            .alignment(value.as(u32))
+        },
+        else => return error ElabErr.InvalidExpression,
+    }
+    let data = pack2(actual.raw_u32(), cap.code().ok_or(ElabErr.InvalidExpression)!);
+    state.emit(n, RawOp.mem_capability, data, ty(TermId.ty_bool))
+}
+
 fn predicate_view(
     state: *Expressions<fc, OwnerPhase>,
     id: HirNodeId,
@@ -687,6 +733,11 @@ fn predicate_view(
         let left = predicate_view(state, state.child(n, 0usize)!, depth + 1u32)!;
         let right = predicate_view(state, state.child(n, 1usize)!, depth + 1u32)!;
         return state.emit(n, RawOp.and_op, pack2(left.raw_u32(), right.raw_u32()), expected);
+    }
+    if state.kind(id) == .binary {
+        if (access_requirement(state, id)!) is observation? do {
+            return observation;
+        }
     }
     return state.check(id, expected) while state.kind(id) != .call;
     let head = state.child(n, 0usize)!;
@@ -1603,4 +1654,20 @@ test only_ordinary_associated_lambdas_prove_their_tail_type {
         .assert(
             expr_tests.program(normal, code.ref, .nested_owner = true) matches error ElabErr.TypeMismatch,
         );
+}
+
+test ghost_access_is_a_proof_operand_without_a_runtime_load {
+    var code = 0u16;
+    let body =
+        expr_tests
+            .program(
+                "fn copy(p:*u32) where requires p.ghost.mutability == .read_only and "
+                "p.ghost.alignment >= 4 {}",
+                code.ref,
+            )
+            .unwrap();
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.mem_capability));
+    std.panic.assert(not expr_tests.contains(body.ref, RawOp.read_ptr));
+    let bad = expr_tests.program("fn f(p:*u32) where requires p.ghost.alignment >= 3 {}", code.ref);
+    std.panic.assert(bad matches error ElabErr.InvalidExpression);
 }

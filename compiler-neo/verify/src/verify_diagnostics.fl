@@ -253,6 +253,14 @@ impl Context {
             .nonescaping_args => "nonescaping_args",
             .returns_only => "returns_only",
             .repeatable => "repeatable",
+            .capability => {
+                let required = luna_body_ir.AccessRequirement.decode(f.target.ordinal).unwrap();
+                return required match {
+                    .writable => std.fmt.format("{}.ghost.mutability == .writable", name.as_str()),
+                    .read_only => std.fmt.format("{}.ghost.mutability == .read_only", name.as_str()),
+                    .alignment(n) => std.fmt.format("{}.ghost.alignment >= {}", name.as_str(), n),
+                }
+            },
             .call_argument => "argument",
             .call_outcomes => return std.fmt.format("{}(...)'call_outcomes", name.as_str()),
             .returned or .element_source => return std.fmt.format("&{}", name.as_str()),
@@ -638,7 +646,7 @@ fn memory_advice(ctx: Context, e: VerifyErr, issue: MemoryIssue, action: str, d:
 
         .UndeclaredReachability(_) => reach(ctx, issue, d),
 
-        .ReadOnlyWrite(_) => help(d, "write to mutable storage instead of the constant"),
+        .ReadOnlyWrite(_) => help(d, "use a writable view of mutable storage"),
 
         .LocalReachability(_) => {
             let hint =
@@ -662,6 +670,15 @@ fn memory_advice(ctx: Context, e: VerifyErr, issue: MemoryIssue, action: str, d:
 
             help(d, "return an owned value or store the data in caller-provided storage");
         },
+
+        .SeparationUnproven(_)
+            if fact.action
+                == .capability =>
+            help(d, "prove the required access permission or alignment at the call site"),
+
+        .SeparationUnproven(_)
+            if fact.action
+                == .sub_view => help(d, "prove containment of the two memory views at the call site"),
 
         .SeparationUnproven(_) => {
             let call = calls.Call.read(ctx.body, issue.id)! {
@@ -732,7 +749,7 @@ fn memory(ctx: Context, e: VerifyErr, issue: MemoryIssue) -> CompilerDiag<> {
 
         .ReadOnlyWrite(
             _,
-        ) => (diag_codes.E7301, std.fmt.format("cannot apply `{}` to constant storage", action)),
+        ) => (diag_codes.E7301, std.fmt.format("cannot apply `{}` to read-only storage", action)),
 
         .LocalReachability(
             _,

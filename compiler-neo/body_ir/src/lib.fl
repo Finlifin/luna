@@ -26,6 +26,7 @@ pub use match_plan.{DecisionIdx, DecisionKind, DecisionNode, MatchArm, VariantDo
 pub use operands.BodyOperand;
 pub use projection.Projection;
 pub use view_types.{
+    AccessRequirement,
     AggregateExpr,
     ArithmeticExpr,
     CallExpr,

@@ -169,6 +169,18 @@ fn check_bounds(resources: *ResourceGraph, contract: *Draft, root: ExprId) -> !V
                 ) while not contract.default_bound.* and not call_projections.permits(required, actual, i);
             continue;
         }
+        if obligation.action == .capability {
+            let need =
+                luna_body_ir
+                    .AccessRequirement
+                    .decode(obligation.target.ordinal)
+                    .ok_or(VerifyErr.CfgMalformed)!;
+            return error VerifyErr
+                .TraitContract(
+                    passes.MemoryIssue { id: root, fact: obligation, declaration: resources.requirement.* },
+                ) while not view_relations.entails(required, obligation.place, need);
+            continue;
+        }
         if obligation.action == .sub_view {
             return error VerifyErr
                 .TraitContract(
@@ -186,7 +198,7 @@ fn check_bounds(resources: *ResourceGraph, contract: *Draft, root: ExprId) -> !V
 
     for i in 0usize..resources.facts.len() {
         let access = resources.facts.get(i).unwrap();
-        continue while access.action matches .separated or .sub_view;
+        continue while access.action matches .separated or .sub_view or .capability;
         if access.action == .returned {
             continue while not (access.place.root matches .param or .env_param or .impl_quote);
         } else {

@@ -50,6 +50,7 @@ impl ResourceGraph {
     ) -> !VerifyErr void {
         let p = fact.place;
         let immutable = immutable_storage(fc, p);
+        let restricted = immutable or view_relations.read_only(self.obligations.as_slice(), p);
         let issue = MemoryIssue {
             id: id,
             fact: fact,
@@ -59,7 +60,7 @@ impl ResourceGraph {
         }
 
         return error VerifyErr
-            .ReadOnlyWrite(issue) while immutable and (fact.action matches .write or .move or .kill);
+            .ReadOnlyWrite(issue) while restricted and (fact.action matches .write or .move or .kill);
         return error VerifyErr.StackEscape(issue) while fact.action == .returned and p.private_storage();
 
         return error VerifyErr
@@ -134,6 +135,38 @@ impl ResourceGraph {
         view_relations.separated(self.obligations.as_slice(), a, b)
     }
 
+    fn require_access(
+        *self,
+        fc: *luna_fcu.Fcu<>,
+        body: *luna_body_ir.BodyIr<>,
+        source: Place,
+        encoded: Place,
+        id: ExprId,
+    ) -> !VerifyErr void {
+        let cap = luna_body_ir.AccessRequirement.decode(encoded.ordinal).ok_or(VerifyErr.CfgMalformed)!;
+        let bounds = self.obligations.as_slice();
+        return while view_relations.entails(bounds, source, cap);
+        return while cap == .read_only and immutable_storage(fc, source);
+        if source.root == .stack and source.indirect == 0u32 {
+            let local = body.locals_slice().get(source.ordinal.as(usize)).ok_or(VerifyErr.CfgMalformed)!;
+            return while cap == .read_only;
+            if cap is .writable do {
+                return while local.is_mutable and not view_relations.read_only(bounds, source);
+            }
+            if cap is .alignment(n) do {
+                if source.depth == 0u32 {
+                    let width = fc.target.pointer_bits.*.as(u32) / 8u32;
+                    var world = luna_pool.PoolLayoutWorld<>.new(fc.pool, .pointer_bytes = width);
+                    if purity_stack.layout(fc, world.ref, local.ty.core) is layout? do {
+                        return while layout.align >= n;
+                    }
+                }
+            }
+        }
+        let f = Fact { action: .capability, place: source, target: encoded }
+        return error VerifyErr.SeparationUnproven(MemoryIssue { id: id, fact: f });
+    }
+
     fn require_subset(*self, a: Place, b: Place, id: ExprId) -> !VerifyErr void {
         return while view_relations.contains(self.obligations.as_slice(), a, b);
         let f = Fact { action: .sub_view, place: a, target: b }
@@ -152,7 +185,7 @@ impl ResourceGraph {
         var modifies = false;
         for i in 0usize..self.facts.len() {
             let f = self.facts.get(i).unwrap();
-            continue while f.action matches .returned or .empty or .separated or .sub_view;
+            continue while f.action matches .returned or .empty or .separated or .sub_view or .capability;
             return 4u8 while f.action == .system_event;
             read = true;
             general = general or not (f.place.root matches .param or .env_param);
