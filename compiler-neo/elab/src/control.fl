@@ -569,8 +569,10 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
     fn conditional(*self, n: HirNode, want: ?TypeRef) -> !ElabErr ExprId {
         let condition_id = self.child(n, 0usize)!;
         let success = self.child(n, 1usize)!;
-        if self.node(success).element matches .pattern(_) {
-            return self.pattern_if(n, want)!;
+        self.node(success).element match {
+            .pattern(_) => return self.pattern_if(n, want)!,
+            .clause(.match_arm) => return self.match_node(n, .match_expr, want)!,
+            _ => {},
         }
 
         let condition = self.check(condition_id, ty(TermId.ty_bool))!;
@@ -815,12 +817,29 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         let mark = self.unit.*.slots.len();
         let label = self.declare(SymId.empty, ty(TermId.ty_void), false, false)!;
         self.loops.push(LoopScope { name: n.name, label: label, has_exit: false });
-        let cond = self.check(self.child(n, 0usize)!, ty(TermId.ty_bool))!;
-        let forever = literals.is_true(self.unit.*.body.body, cond);
-        var body = self.check(self.child(n, 1usize)!, null)!;
-        if not forever {
-            let stop = self.emit(n, RawOp.break_op, label.raw_u32().as(u64), ty(TermId.ty_noreturn));
-            body = self.branch(n, cond, body, stop)!;
+        let first = self.node(self.child(n, 1usize)!);
+        var forever = false;
+
+        -- Evaluate the subject once per iteration. Only single-pattern
+        -- loops have an implicit exit. An arm list must be exhaustive.
+        let body = first.element match {
+            .pattern(_) => self.pattern_if(n, ty(TermId.ty_void), .exit = label)!,
+            .clause(.match_arm) => {
+                forever = true;
+                self.match_node(n, .loop_expr, ty(TermId.ty_void))!
+            },
+            _ => {
+                let cond = self.check(self.child(n, 0usize)!, ty(TermId.ty_bool))!;
+                forever = literals.is_true(self.unit.*.body.body, cond);
+                let step = self.check(self.child(n, 1usize)!, null)!;
+                if forever {
+                    step
+                } else {
+                    let stop =
+                        self.emit(n, RawOp.break_op, label.raw_u32().as(u64), ty(TermId.ty_noreturn));
+                    self.branch(n, cond, step, stop)!
+                }
+            },
         }
         let scope = self.loops.pop().unwrap();
         let result = if forever and not scope.has_exit {
@@ -958,4 +977,33 @@ test invocation_checks_stop_false_assumptions_and_non_decreasing_loops {
                 code.ref,
             );
     std.panic.assert(stuck matches error ElabErr.ComptimeFailed);
+}
+
+test pattern_loops_dispatch_once_and_break_on_failure {
+    let cases =
+        [
+            "fn run(a:?u32)->u32 { while a is x? do { return x; } 0u32 }",
+            "fn next()->?u32; fn run() { while next() is x? do { if x == 3u32 { continue; } break; } }",
+            "fn run(a:?u32)->u32 { while a is do { x? => { return x; }, null => { break; }, } 0u32 }",
+            "fn run(a:?u32)->u32 { while a is x? if x > 0u32 do { return x; } 0u32 }",
+        ];
+    var code = 0u16;
+    for i in 0usize..cases.len() {
+        let b = expr_tests.program(cases[i].*, code.ref)! {
+            e => std.panic.panic("pattern loop {} failed {} {}", i, code, e'tag_name),
+        }
+        std.panic.assert(expr_tests.contains(b.ref, RawOp.loop_op));
+        std.panic.assert(expr_tests.contains(b.ref, RawOp.match_op));
+        std.panic.assert(expr_tests.contains(b.ref, RawOp.break_op));
+        if i == 1usize {
+            std.panic.assert(expr_tests.contains(b.ref, RawOp.continue_op));
+        }
+    }
+    let partial = "fn run(a:?u32) { while a is do { x? => { break; }, } }";
+    std.panic.assert(expr_tests.program(partial, code.ref) matches error _);
+    std.panic.assert_eq(code, 2301u16);
+    let wrong = expr_tests.program("fn run(n:u32) { while n is x? do { break; } }", code.ref);
+    std.panic.assert(wrong matches error _);
+    let ordinary = expr_tests.program("fn run(n:?u32) { while n { break; } }", code.ref);
+    std.panic.assert(ordinary matches error ElabErr.TypeMismatch);
 }
