@@ -1,4 +1,4 @@
-use motion.{cluster_end, locate, measure, word_boundary}
+use motion.{cluster_end, cluster_width, locate, measure, word_boundary}
 use rope.{Checkpoint, EditErr, Rope}
 use std.prelude.*;
 
@@ -47,7 +47,22 @@ pub enum Move {
 
 derive Clone, Copy, Eq for Move;
 
+pub struct LineWindow {
+    pub text: String,
+    pub start: usize,
+    pub column: usize,
+    pub clipped: bool,
+}
+
+struct Stop {
+    byte: usize,
+    column: usize,
+}
+
+derive Clone, Copy for Stop;
+
 struct Revision {
+    changed: usize,
     tree: Checkpoint,
     selection: Selection,
     id: u64,
@@ -57,6 +72,9 @@ derive Clone, Copy for Revision;
 
 pub struct Editor {
     text: Rope<>,
+    stops: Vec<Stop>,
+    indexed: ?usize = null,
+    complete: bool = false,
     crlf: bool,
     selection: Selection,
     undo_stack: Vec<Revision>,
@@ -69,17 +87,26 @@ pub struct Editor {
 
 impl Editor {
     pub fn new(text: str) -> Self {
-        let crlf = text.find("\n") match {
-            i? => i > 0u64 and text.byte(i - 1u64) == 13u8,
+        Self.from_string(String.from_str(text))
+    }
+
+    pub fn from_string(text: String) -> Self {
+        let crlf = text.as_str().find("\n") match {
+            i? => i > 0u64 and text.as_str().byte(i - 1u64) == 13u8,
             null => false,
         }
         Editor {
-            text: Rope<>.from_str(text),
+            text: Rope<>.from_string(text),
+            stops: Vec<Stop>.new(),
             crlf: crlf,
             selection: Selection.default(),
             undo_stack: Vec<Revision>.new(),
             redo_stack: Vec<Revision>.new(),
         }
+    }
+
+    pub spec fn display_buffer(*self) -> MemoryView {
+        self.stops.buffer()
     }
 
     pub fn byte_len(*self) -> usize = self.text.byte_len();
@@ -101,17 +128,87 @@ impl Editor {
         }
     pub fn selected(*self) -> String = self.span(self.selection.*.start(), self.selection.*.end());
 
-    pub fn line(*self, index: usize) -> ?String {
-        let start? = self.line_start(index) else { return null; }
+    fn line_end(*self, index: usize, start: usize) -> usize {
         let end = self.line_start(index + 1usize) match {
             next? => next - 1usize,
             null => self.byte_len(),
         }
-        var text = self.span(start, end);
-        if text.as_str().ends_with("\r") {
-            let _ = text.pop_char();
+        if end > start and self.text.byte_at(end - 1usize) == 13u8 { end - 1usize } else { end }
+    }
+
+    pub fn line(*self, index: usize) -> ?String {
+        let start? = self.line_start(index) else { return null; }
+        self.span(start, self.line_end(index, start))
+    }
+
+    -- Keep one sparse display index. Anchor only at cluster boundaries so
+    -- tabs, joined emoji and combining marks survive horizontal clipping.
+    fn index_line(*self, start: usize, end: usize) {
+        if self.indexed.* != start {
+            self.stops.clear();
+            self.indexed.* = start;
+            self.complete.* = false;
         }
-        text
+        return while self.complete.*;
+        if self.stops.is_empty() {
+            self.stops.push(Stop { byte: start, column: 0usize });
+        }
+        let last = self.stops[self.stops.len() - 1usize].*;
+        let suffix = self.span(last.byte, end);
+        let text = suffix.as_str();
+        var i = 0usize;
+        var col = last.column;
+        var checkpoint = 0usize;
+        while i < text.len() {
+            col += cluster_width(text, i, col);
+            i = cluster_end(text, i);
+            if i - checkpoint >= 512usize {
+                self.stops.push(Stop { byte: last.byte + i, column: col });
+                checkpoint = i;
+            }
+        }
+        self.complete.* = true;
+    }
+
+    fn lower(*self, key: usize, columns: bool) -> usize {
+        var lo = 0usize;
+        var hi = self.stops.len();
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2usize;
+            let stop = self.stops[mid].*;
+            if columns.select(stop.column, stop.byte) < key {
+                lo = mid + 1usize;
+            } else {
+                hi = mid;
+            }
+        }
+        lo
+    }
+
+    -- An insertion may extend the cluster just before the edit. Drop the
+    -- checkpoint at that exact byte too, including on undo and redo.
+    fn invalidate(*self, changed: usize) {
+        self.complete.* = false;
+        self.stops.truncate(self.lower(changed, false));
+    }
+
+    fn window(*self, start: usize, end: usize, first: usize, last: usize, columns: bool) -> LineWindow {
+        if end - start <= 4096usize {
+            return LineWindow { text: self.span(start, end), start: start, column: 0usize, clipped: false }
+        }
+        self.index_line(start, end);
+        let a = self.stops[self.lower(first, columns).saturating_sub(1usize)].*;
+        let idx = self.lower(last, columns);
+        let limit = if idx < self.stops.len() { self.stops[idx].byte.* } else { end }
+        LineWindow { text: self.span(a.byte, limit), start: a.byte, column: a.column, clipped: a.byte != start or limit != end }
+    }
+
+    pub fn viewport(*self, index: usize, column: usize, width: usize) -> ?LineWindow
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.stops.buffer()) and kill(.heap) and system(),
+    {
+        let start? = self.line_start(index) else { return null; }
+        self.window(start, self.line_end(index, start), column, column.saturating_add(width.max(1usize)), true)
     }
 
     pub fn select(*self, anchor: usize, caret: usize) -> bool {
@@ -125,77 +222,106 @@ impl Editor {
         let _ = self.select(0usize, self.byte_len());
     }
 
-    pub fn position(*self) -> Position {
+    pub fn position(*self) -> Position
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.stops.buffer()) and kill(.heap) and system(),
+    {
         let index = self.cursor_line();
         let start = self.line_start(index).unwrap();
-        let text = self.line(index).unwrap();
-        let (column, _) = measure(text.as_str(), self.selection.caret.* - start);
+        let at = self.selection.caret.*;
+        let part = self.window(start, self.line_end(index, start), at, at, false);
+        let (column, _) = measure(part.text.as_str(), at - part.start, part.column);
         Position { line: index, column: column }
     }
 
-    pub fn hit(*self, line: usize, column: usize) -> usize {
-        let start? = self.line_start(line) else { return self.byte_len(); }
-        let text = self.line(line).unwrap();
-        start + locate(text.as_str(), column)
+    pub fn hit(*self, line: usize, column: usize) -> usize
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.stops.buffer()) and kill(.heap) and system(),
+    {
+        let part? = self.viewport(line, column, 1usize) else { return self.byte_len(); }
+        part.start + locate(part.text.as_str(), column, part.column)
     }
 
     pub fn move_to(*self, offset: usize, selecting: bool) -> bool {
         self.select(selecting.select(self.selection.anchor.*, offset), offset)
     }
 
-    pub fn navigate(*self, dir: Move, .selecting: bool = false) {
+    pub fn navigate(*self, dir: Move, .selecting: bool = false)
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.stops.buffer()) and kill(.heap) and system(),
+    {
         let sel = self.selection.*;
         let index = self.cursor_line();
         let start = self.line_start(index).unwrap();
-        let text = self.line(index).unwrap();
-        let rel = sel.caret - start;
-        let (column, prev) = measure(text.as_str(), rel);
-        let goal = self.preferred.*.unwrap_or(column);
+        let end = self.line_end(index, start);
+        let vertical = dir == Move.up or dir == Move.down;
+        let goal = if vertical {
+            self.preferred.* match {
+                x? => x,
+                null => self.position().column,
+            }
+        } else {
+            0usize
+        }
         let dest = dir match {
             .first => 0usize,
             .last => self.byte_len(),
             .home => start,
-            .end => start + text.len(),
+            .end => end,
             .up => self.hit(index.saturating_sub(1usize), goal),
             .down => self.hit((index + 1usize).min(self.line_count() - 1usize), goal),
             .word_left =>
-                if rel == 0usize and index > 0usize { self.hit(index - 1usize, usize.MAX) } else { start + word_boundary(text.as_str(), rel, true) },
+                if sel.caret == start and index > 0usize {
+                    self.hit(index - 1usize, usize.MAX)
+                } else {
+                    start + word_boundary(self.line(index).unwrap().as_str(), sel.caret - start, true)
+                },
             .word_right =>
-                if rel >= text.len() {
+                if sel.caret >= end {
                     self.line_start(index + 1usize).unwrap_or(self.byte_len())
                 } else {
-                    start + word_boundary(text.as_str(), rel, false)
+                    start + word_boundary(self.line(index).unwrap().as_str(), sel.caret - start, false)
                 },
             .left =>
                 when {
                     not selecting and not sel.empty() => sel.start(),
-                    rel > 0usize => start + prev,
+                    sel.caret > start => {
+                        let part = self.window(start, end, sel.caret, sel.caret, false);
+                        let (_, prev) = measure(part.text.as_str(), sel.caret - part.start, part.column);
+                        part.start + prev
+                    },
                     index == 0usize => 0usize,
                     else => self.hit(index - 1usize, usize.MAX),
                 },
             .right =>
                 when {
                     not selecting and not sel.empty() => sel.end(),
-                    rel >= text.len() => self.line_start(index + 1usize).unwrap_or(self.byte_len()),
-                    else => start + cluster_end(text.as_str(), rel),
+                    sel.caret >= end => self.line_start(index + 1usize).unwrap_or(self.byte_len()),
+                    else => {
+                        let part = self.window(start, end, sel.caret, sel.caret + 1usize, false);
+                        part.start + cluster_end(part.text.as_str(), sel.caret - part.start)
+                    },
                 },
         }
         let _ = self.move_to(dest, selecting);
-        if dir == Move.up or dir == Move.down {
+        if vertical {
             self.preferred.* = goal;
         }
     }
 
-    fn snapshot(*self) -> Revision = Revision { tree: self.text.checkpoint(), selection: self.selection.*, id: self.current.* }
+    fn snapshot(*self, changed: usize) -> Revision =
+        Revision { changed: changed, tree: self.text.checkpoint(), selection: self.selection.*, id: self.current.* }
 
     fn restore(*self, state: Revision) {
         assert(self.text.restore(state.tree));
+        self.invalidate(state.changed);
         self.selection.* = state.selection;
         self.current.* = state.id;
         self.preferred.* = null;
     }
 
     fn record(*self, before: Revision) {
+        self.invalidate(before.changed);
         self.undo_stack.push(before);
         self.redo_stack.clear();
         self.serial.* += 1u64;
@@ -209,13 +335,14 @@ impl Editor {
             modify(self)
                 and read(.heap)
                 and write(.heap)
+                and kill(self.stops.buffer())
                 and kill(self.undo_stack.buffer())
                 and kill(self.redo_stack.buffer())
                 and kill(.heap)
                 and system(),
     {
         let previous? = self.undo_stack.pop() else { return false; }
-        self.redo_stack.push(self.snapshot());
+        self.redo_stack.push(self.snapshot(previous.changed));
         self.restore(previous);
         true
     }
@@ -226,13 +353,14 @@ impl Editor {
             modify(self)
                 and read(.heap)
                 and write(.heap)
+                and kill(self.stops.buffer())
                 and kill(self.undo_stack.buffer())
                 and kill(self.redo_stack.buffer())
                 and kill(.heap)
                 and system(),
     {
         let next? = self.redo_stack.pop() else { return false; }
-        self.undo_stack.push(self.snapshot());
+        self.undo_stack.push(self.snapshot(next.changed));
         self.restore(next);
         true
     }
@@ -244,6 +372,7 @@ impl Editor {
                 and read(.heap)
                 and write(.heap)
                 and kill(self.text)
+                and kill(self.stops.buffer())
                 and kill(self.undo_stack.buffer())
                 and kill(self.redo_stack.buffer())
                 and kill(.heap)
@@ -261,12 +390,13 @@ impl Editor {
                 and read(value, .heap)
                 and write(.heap)
                 and kill(self.text)
+                and kill(self.stops.buffer())
                 and kill(self.undo_stack.buffer())
                 and kill(self.redo_stack.buffer())
                 and kill(.heap)
                 and system(),
     {
-        let before = self.snapshot();
+        let before = self.snapshot(self.selection.*.start());
         let sel = before.selection;
         return while sel.empty() and value.is_empty();
         self.text.replace(sel.start(), sel.end(), value)!;
@@ -282,6 +412,7 @@ impl Editor {
                 and read(.heap)
                 and write(.heap)
                 and kill(self.text)
+                and kill(self.stops.buffer())
                 and kill(self.undo_stack.buffer())
                 and kill(self.redo_stack.buffer())
                 and kill(.heap)
@@ -327,6 +458,7 @@ impl Editor {
                 and read(.heap)
                 and write(.heap)
                 and kill(self.text)
+                and kill(self.stops.buffer())
                 and kill(self.undo_stack.buffer())
                 and kill(self.redo_stack.buffer())
                 and kill(.heap)
@@ -336,7 +468,7 @@ impl Editor {
         let span = self.whole_lines();
         let start = span.anchor;
         let end = span.caret;
-        let before = self.snapshot();
+        let before = self.snapshot(0usize);
         var result = String.new();
         var dest = start;
         if action == LineEdit.duplicate {
@@ -460,6 +592,7 @@ impl Editor {
                 and read(ranges, text, .heap)
                 and write(.heap)
                 and kill(self.text)
+                and kill(self.stops.buffer())
                 and kill(self.undo_stack.buffer())
                 and kill(self.redo_stack.buffer())
                 and kill(.heap)
@@ -473,7 +606,7 @@ impl Editor {
             return error EditErr.NotBoundary while self.text.byte_to_char(sel.start()) == null or self.text.byte_to_char(sel.end()) == null;
             end = sel.end();
         }
-        let before = self.snapshot();
+        let before = self.snapshot(ranges.get(0usize).unwrap().start());
         var i = ranges.len();
         while i > 0usize {
             i -= 1usize;

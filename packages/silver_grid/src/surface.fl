@@ -110,6 +110,11 @@ impl Surface {
     pub fn pixel_y(*self, row: usize) -> i32 = (row.min(self.height.*) * 2usize * self.unit.*).as(i32);
     pub fn at(*self, x: i32, y: i32) -> Tuple<usize, usize> = (x.max(0i32).as(usize) / self.unit.*, y.max(0i32).as(usize) / (2usize * self.unit.*));
 
+    pub fn cell_at(*self, x: usize, y: usize) -> ?Cell {
+        return null while x >= self.width.* or y >= self.height.*;
+        self.cells[y * self.width.* + x].*
+    }
+
     pub fn put(*self, x: usize, y: usize, cell: Cell) {
         return while x >= self.width.* or y >= self.height.*;
         self.cells[y * self.width.* + x].* = cell;

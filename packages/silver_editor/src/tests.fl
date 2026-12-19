@@ -114,3 +114,36 @@ test multiline_commands {
     }
     assert(doc.contents().equals_str("a\r\n水\r\nlast") and doc.undo() and doc.redo());
 }
+
+test sparse_display_boundaries {
+    var text = String.new();
+    for _ in 0usize..5120usize {
+        text.push_str("a");
+    }
+    text.push_str("\t水é\r\nb");
+    var doc = Editor.from_string(text);
+    let slice = doc.viewport(0usize, 5125usize, 8usize).unwrap();
+    assert(slice.clipped and slice.text.len() < 1024usize);
+    assert(doc.hit(0usize, 5125usize) == 5121usize);
+    assert(doc.hit(0usize, usize.MAX) == 5127usize);
+    assert(doc.move_to(5120usize, false));
+    doc.navigate(.left);
+    assert(doc.position().column == 5119usize);
+    doc.navigate(.right);
+    doc.insert("́")! {
+        _ => builtin.control.runtime_abort(),
+    }
+    assert(doc.position().column == 5120usize);
+    doc.navigate(.left);
+    assert(doc.selection().caret == 5119usize);
+    doc.navigate(.right);
+    assert(doc.selection().caret == 5122usize);
+    assert(doc.undo() and doc.hit(0usize, 5120usize) == 5120usize);
+    assert(doc.redo() and doc.hit(0usize, 5120usize) == 5122usize);
+    assert(doc.move_to(3usize, false));
+    doc.insert("\n")! {
+        _ => builtin.control.runtime_abort(),
+    }
+    assert(doc.hit(1usize, 5117usize) == 5123usize);
+    assert(doc.undo() and doc.hit(0usize, 5120usize) == 5122usize);
+}

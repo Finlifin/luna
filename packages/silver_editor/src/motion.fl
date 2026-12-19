@@ -28,9 +28,9 @@ pub fn cluster_width(text: str, start: usize, column: usize) -> usize {
     if regional(ch.as(u32)) { 2usize } else { scalar_width(ch).max(1usize) }
 }
 
-fn locate(line: str, column: usize) -> usize {
+fn locate(line: str, column: usize, initial: usize) -> usize {
     var pos = 0usize;
-    var x = 0usize;
+    var x = initial;
     while pos < line.len() {
         let w = cluster_width(line, pos, x);
         break while column < x + w;
@@ -40,10 +40,10 @@ fn locate(line: str, column: usize) -> usize {
     pos
 }
 
-fn measure(line: str, end: usize) -> Tuple<usize, usize> {
+fn measure(line: str, end: usize, initial: usize) -> Tuple<usize, usize> {
     var prev = 0usize;
     var pos = 0usize;
-    var x = 0usize;
+    var x = initial;
     while pos < end and pos < line.len() {
         prev = pos;
         x += cluster_width(line, pos, x);

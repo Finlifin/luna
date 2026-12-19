@@ -49,3 +49,21 @@ tmp/demos/studio/run.sh --replay
 连续两帧字形像素回读，以及分屏输入、撤销、焦点切换和命令提交。正常绘制不回读像素。
 
 Linux 上运行 `tmp/demos/studio/test-fish.sh`，通过真实交互式 Fish 检查 Alt+Backspace 回放后提交的命令。
+
+## 极端文档和输出流
+
+在仓库根目录执行以下命令。前四组可无窗口运行，每组使用独立进程。Linux 报告进程耗时和 wait4 峰值 RSS，包含生成输入和启动开销，小样本的 RSS 可能受 Python 启动器的内存下限影响。内部计时仅在 Linux 输出。
+
+```sh
+tmp/demos/studio/run.sh --build-only
+python3 tmp/demos/studio/stress.py lines ascii unicode vterm
+tmp/demos/studio/target/luna/linux/studio --stress-gpu
+tmp/demos/studio/run.sh --wine --stress-gpu
+```
+
+- lines 建立 1000 万个非空行，末行无换行。执行 1 万次分散定位和 1000 组插入、撤销、重做、再撤销，检查行数、内容和末屏点击。
+- ascii 和 unicode 分别测试单行 100 万 ASCII 和 100 万 Unicode 标量。混合样本含汉字、表情和组合音标。分别计时建树、首次定位末尾、20 组视口跟随与命中及左右移动、10 组编辑与历史操作。
+- vterm 向 120×40 终端送入 1000 万行，保留 2048 行滚动历史，检查环形缓冲区换代后新旧数据的交界。计时覆盖解析和网格更新。
+- GPU 测试只绘制千万行末屏与百万标量行的尾部视口。检查提交前网格中的行号、正文、组合音标和光标位置，再回读标题字形像素。
+
+构建中间产物在 target/build 下。target/luna/linux 和 target/luna/windows 只放运行所需的程序及项目动态库。

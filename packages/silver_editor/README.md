@@ -9,3 +9,5 @@ insert 替换当前选区。replace_ranges 对原文中按升序排列、互不�
 word_left 和 word_right 按标识符、标点和空白移动，erase 支持 .word = true。
 whole_lines 排除选区末端刚好到达的下一行。edit_lines 提供缩进、反缩进、切换 Flurry
 行注释、复制和删除整行，每次只进入一次撤销历史。新增换行采用初始文档的首个换行格式。
+
+Editor.from_string 接管已有 String。viewport 返回包含指定列范围的字形簇对齐片段，start 是文档绝对字节位置，column 是行内显示列。超过 4096 字节的行按约 512 字节间距缓存显示列。只缓存最近访问的一条长行，首次访问扫描整行，编辑、撤销和重做保留改动点之前的有效前缀。被裁切的行以纯文本显示。按词移动仍会提取整行。

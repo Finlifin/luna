@@ -8,7 +8,16 @@ const TEXT: u32 = 0xdce3edu32;
 const MUTED: u32 = 0x788596u32;
 const ACTIVE: u32 = 0x192330u32;
 const SELECTED: u32 = 0x284966u32;
-const GUTTER: usize = 7usize;
+
+fn margin(doc: *Editor) -> usize {
+    var count = doc.line_count();
+    var width = 7usize;
+    while count >= 100000usize {
+        count /= 10usize;
+        width += 1usize;
+    }
+    width
+}
 
 -- Return the next token boundary, never starting in a UTF-8 continuation.
 fn word(ch: u8) -> bool = ch == 95u8 or (ch >= 65u8 and ch <= 90u8) or (ch >= 97u8 and ch <= 122u8) or (ch >= 48u8 and ch <= 57u8);
@@ -65,15 +74,21 @@ pub struct EditorView {
 }
 
 impl EditorView {
-    pub fn reveal(*self, doc: *Editor, rows: usize, cols: usize) {
+    pub fn reveal(*self, doc: *Editor, rows: usize, cols: usize)
+    where
+        outcomes modify(self, doc) and read(.heap) and write(.heap) and kill(doc.display_buffer()) and kill(.heap) and system(),
+    {
         let pos = doc.position();
-        let width = cols.saturating_sub(GUTTER).max(1usize);
+        let width = cols.saturating_sub(margin(doc)).max(1usize);
         self.first.* = self.first.*.min(pos.line).max((pos.line + 1usize).saturating_sub(rows.max(1usize)));
         self.left.* = self.left.*.min(pos.column).max((pos.column + 1usize).saturating_sub(width));
     }
 
-    pub fn hit(*self, doc: *Editor, x: usize, row: usize) -> usize {
-        doc.hit(self.first.* + row, self.left.* + x.saturating_sub(GUTTER))
+    pub fn hit(*self, doc: *Editor, x: usize, row: usize) -> usize
+    where
+        outcomes modify(self, doc) and read(.heap) and write(.heap) and kill(doc.display_buffer()) and kill(.heap) and system(),
+    {
+        doc.hit(self.first.* + row, self.left.* + x.saturating_sub(margin(doc)))
     }
 
     pub fn scroll(*self, doc: *Editor, delta: i32) {
@@ -83,7 +98,11 @@ impl EditorView {
             .* = if delta > 0i32 { self.first.*.saturating_sub(delta.as(usize)) } else { (self.first.* + (0i64 - delta.as(i64)).as(usize)).min(last) }
     }
 
-    pub fn paint(*self, doc: *Editor, screen: *Surface, top: usize, rows: usize, focused: bool) {
+    pub fn paint(*self, doc: *Editor, screen: *Surface, top: usize, rows: usize, focused: bool)
+    where
+        outcomes modify(self, doc, screen) and read(.heap) and write(.heap) and kill(doc.display_buffer()) and kill(.heap) and system(),
+    {
+        let gutter = margin(doc);
         let active = doc.cursor_line();
         let sel = doc.selection();
         for y in 0usize..rows.min(screen.rows().saturating_sub(top)) {
@@ -91,25 +110,25 @@ impl EditorView {
             let current = index == active and focused;
             let bg = current.select(ACTIVE, BG);
             screen.band(top + y, bg);
-            let start? = doc.line_start(index) else { continue; }
-            let line = doc.line(index).unwrap();
+            let line? = doc.viewport(index, self.left.*, screen.cols().saturating_sub(gutter)) else { continue; }
+            let start = line.start;
             let number = std.fmt.format("{}", index + 1usize);
-            screen.label(5usize.saturating_sub(number.len()), top + y, number.as_str(), current.select(0x79deceu32, MUTED), bg);
-            let text = line.as_str();
+            screen.label((gutter - 2usize).saturating_sub(number.len()), top + y, number.as_str(), current.select(0x79deceu32, MUTED), bg);
+            let text = line.text.as_str();
             var i = 0usize;
-            var column = 0usize;
+            var column = line.column;
             var color = TEXT;
             var until = 0usize;
-            while i < text.len() and column + GUTTER < self.left.* + screen.cols() {
+            while i < text.len() and column + gutter < self.left.* + screen.cols() {
                 let end = cluster_end(text, i);
                 let width = cluster_width(text, i, column);
-                if i >= until {
+                if not line.clipped and i >= until {
                     let (next, ink) = token(text, i);
                     color = ink;
                     until = next;
                 }
                 if column >= self.left.* {
-                    let x = GUTTER + column - self.left.*;
+                    let x = gutter + column - self.left.*;
                     let selected = start + i < sel.end() and start + end > sel.start();
                     let caret = current and start + i <= sel.caret and start + end > sel.caret;
                     let (ch, after) = builtin.text.decode_utf8_char(text, i.as(u64)).unwrap();
@@ -134,7 +153,7 @@ impl EditorView {
                 i = end;
             }
             if current and start + i == sel.caret and column >= self.left.* {
-                screen.put(GUTTER + column - self.left.*, top + y, Cell { code: 32u32, fg: 0x72e1d0u32, bg: bg, flags: 64u32 });
+                screen.put(gutter + column - self.left.*, top + y, Cell { code: 32u32, fg: 0x72e1d0u32, bg: bg, flags: 64u32 });
             }
         }
     }

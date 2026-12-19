@@ -256,6 +256,19 @@ impl Rope<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A
         self.build(id, 0usize, text.len())
     }
 
+    -- Adopt already-owned input without a second full-size text allocation.
+    fn adopt(text: String<.A = A, .allocator = alloc>) -> !AllocErr Self {
+        var value = Self.new();
+        let len = text.len();
+        if len != 0usize {
+            value.sources.try_push(text)!;
+            value.tree = value.build(0usize, 0usize, len)!;
+        }
+        value
+    }
+
+    pub fn from_string(text: String<.A = A, .allocator = alloc>) -> !DecideAllocErr(alloc) Self = deliver_alloc<alloc>(Self.adopt(text));
+
     pub fn try_from_str(text: str) -> !AllocErr Self {
         var value = Self.new();
         value.tree = value.append_source(text)!;
@@ -296,6 +309,7 @@ impl Rope<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A
     }
 
     pub fn char_to_byte(*self, index: usize) -> ?usize = self.translate(self.tree.*, index, false);
+
     -- Raw lookups may point to continuation bytes, unlike scalar offsets.
     pub fn byte_at(*self, offset: usize) -> ?u8 {
         return null while offset >= self.byte_len();

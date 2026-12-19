@@ -1,4 +1,5 @@
 mod app;
+mod stress;
 
 use silver_editor.Editor;
 use silver_vterm.{Activity, Session, TermColor, TermGrid, VtParser}
@@ -7,6 +8,9 @@ use std.prelude.*;
 pub fn main() -> i32 {
     let args = std.env.args()! {
         _ => return 31i32,
+    }
+    if args.len() == 2usize and args[1usize].as_str().starts_with("--stress-") {
+        return stress.run(args[1usize].as_str());
     }
     if args.len() > 1usize and args[1usize].as_str() == "--gpu-test" {
         var window = silver_grid.Surface.open("Silver GPU")! {
