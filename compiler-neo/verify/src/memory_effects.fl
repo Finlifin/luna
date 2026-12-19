@@ -655,6 +655,7 @@ impl Analysis {
         path: Place,
         fuel: u32,
         .elements: bool = false,
+        .result_view: bool = false,
     ) -> !VerifyErr void {
         if path.root == .stack and path.indirect != 0u32 {
             return error VerifyErr.MemoryBudgetExceeded(id) while fuel == 0u32;
@@ -690,7 +691,12 @@ impl Analysis {
                     -- when its representation has only scalar fields.
                     if meta.is_param or meta.is_env_param {
                         let formal = Place.local(body, local)!;
-                        graph.depend(.register(id), path.tail(suffix, field.rebase(formal, id)!, id)!);
+                        graph
+                            .depend(
+                                .register(id),
+                                path.tail(suffix, field.rebase(formal, id)!, id)!,
+                                .projected_result = result_view,
+                            );
                         return;
                     }
 
@@ -702,12 +708,19 @@ impl Analysis {
                 }
                 for j in 0usize..sources.len() {
                     let base = sources.get(j).unwrap();
-                    self.return_path(graph, id, path.tail(suffix, base, id)!, fuel - 1u32)!;
+                    self
+                        .return_path(
+                            graph,
+                            id,
+                            path.tail(suffix, base, id)!,
+                            fuel - 1u32,
+                            .result_view = result_view,
+                        )!;
                 }
                 return;
             }
         }
-        graph.depend(.register(id), path);
+        graph.depend(.register(id), path, .projected_result = result_view);
     }
 
     fn empty_carried(*self, site: Call, path: Place) -> !VerifyErr bool {
@@ -729,6 +742,7 @@ impl Analysis {
         f: Fact,
         pending: *Vec<Fact>,
         .elements: bool = false,
+        .result_view: bool = false,
     ) -> !VerifyErr void {
         return while f.action == .empty;
         let from = if
@@ -761,7 +775,7 @@ impl Analysis {
         for i in 0usize..from.len() {
             let p = from.get(i).unwrap();
             if f.action == .returned {
-                self.return_path(graph, id, p, 4u32, .elements = elements)!;
+                self.return_path(graph, id, p, 4u32, .elements = elements, .result_view = result_view)!;
                 continue;
             }
 
@@ -857,8 +871,19 @@ impl Analysis {
         let fc = self.fc.*;
         var d = draft;
         if site.callee.is_some() {
-            call_projections.instantiate(fc, self.oracle.*, body, id, site, d.ref)!;
+            call_projections.instantiate(fc, self.oracle.*, self.output.scoped, body, id, site, d.ref)!;
         }
+        let result_view =
+            site.callee.is_none()
+                and call_projections
+                    .result_matches(
+                        fc.pool,
+                        body,
+                        graph,
+                        self.output.scoped,
+                        site,
+                        self.output.resources.result_views.as_slice(),
+                    )!;
         var behavior = d.behavior;
         var flags = behavior.flags;
         flags.has_dynamic_call = flags.has_dynamic_call or site.dynamic or site.callee.is_none();
@@ -872,11 +897,14 @@ impl Analysis {
             let resources = self.output.resources;
             let projected =
                 site.callee.is_none()
-                    and call_projections.matches_site(body, graph, site, resources.obligations.as_slice())!;
-            let result_view =
-                site.callee.is_none()
                     and call_projections
-                        .result_matches(fc.pool, body, graph, site, resources.result_views.as_slice())!;
+                        .matches_site(
+                            body,
+                            graph,
+                            self.output.scoped,
+                            site,
+                            resources.obligations.as_slice(),
+                        )!;
             if not observe and not projected {
                 self
                     .output
@@ -982,7 +1010,16 @@ impl Analysis {
                     continue;
                 }
             }
-            self.relocate(graph, site, id, fact, pending.ref, .elements = d.transports_elements)!;
+            self
+                .relocate(
+                    graph,
+                    site,
+                    id,
+                    fact,
+                    pending.ref,
+                    .elements = d.transports_elements,
+                    .result_view = result_view,
+                )!;
         }
 
         -- Include newly connected dependencies in invalidation.
@@ -1298,8 +1335,9 @@ fn analyze(
         ctx.escaping_exit = false;
         let region = cfg.regions[i].*;
         run_region(ctx.ref, cfg, sites, paths, region, table.ref, work.ref)!;
+        let literal = region.closure.ok_or(VerifyErr.CfgMalformed)!;
+        ctx.output.scoped.save_closure(literal, ctx.output.resources.facts.as_slice(), ctx.output.calls);
         if not callbacks.retains(ctx.output.resources.facts.as_slice(), .allow_result = true) {
-            let literal = region.closure.ok_or(VerifyErr.CfgMalformed)!;
             ctx.output.scoped.result_literals.push(literal);
             if not ctx.escaping_exit and not callbacks.retains(ctx.output.resources.facts.as_slice()) {
                 ctx.output.scoped.literals.push(literal);

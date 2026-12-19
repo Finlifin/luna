@@ -1966,3 +1966,73 @@ test projected_call_survives_private_summary_publication {
         "pub fn run(p:*u32) where outcomes write(p) { wrap(p,touch); }",
     );
 }
+
+test projected_callback_result_follows_the_named_formal_not_all_actuals {
+    let wrapper =
+        "pub fn wrap(a:*u32,b:*u32,f:fn(x:*u32,y:*u32)->&x *u32) -> &f(b,a)'call_view *u32 "
+        "where outcomes f(b,a)'call_outcomes { f(b,a) } "
+        "pub fn first(x:*u32,y:*u32) -> &x *u32 where outcomes read(x) { x } "
+        "pub fn relay(a:*u32,b:*u32) -> ";
+    let body = " *u32 where outcomes read(b) { wrap(a,b,first) }";
+    let bad = assemble(wrapper, "&a", body);
+    let good = assemble(wrapper, "&b", body);
+    repair(7304u16, bad.as_str(), good.as_str());
+}
+
+test projected_callback_effects_follow_immutable_bindings {
+    let wrapper =
+        "pub fn wrap(p:*u32,f:fn(*u32)) where outcomes f(p)'call_outcomes { f(p); } "
+        "pub fn touch(q:*u32) where outcomes write(q) { q.* = 1u32; } "
+        "pub fn caller(p:*u32) where outcomes ";
+    let body = "(p) { let cb = touch; let next = cb; wrap(p,next); }";
+    let bad = assemble(wrapper, "read", body);
+    let good = assemble(wrapper, "write", body);
+    repair(7301u16, bad.as_str(), good.as_str());
+}
+
+test projected_closure_effects_keep_the_environment_separate_from_arguments {
+    let wrapper =
+        "pub fn wrap(p:*u32,f:%c fn(*u32)) where c:Type.vars.Closure, "
+        "outcomes f(p)'call_outcomes { f(p); } "
+        "pub fn relay(p:*u32,v:*u32) where outcomes write(";
+    let argument = ") { wrap(p, |q:*u32| { q.* = 1u32; }); }";
+    let capture = ") { wrap(p, |q:*u32| { v.* = 1u32; }); }";
+    let arg_bad = assemble(wrapper, "v", argument);
+    let arg_ok = assemble(wrapper, "p", argument);
+    repair(7301u16, arg_bad.as_str(), arg_ok.as_str());
+    let env_bad = assemble(wrapper, "p", capture);
+    let env_ok = assemble(wrapper, "v", capture);
+    repair(7301u16, env_bad.as_str(), env_ok.as_str());
+}
+
+test projected_closure_result_uses_its_checked_region {
+    let wrapper =
+        "pub fn wrap(a:*u32,b:*u32,f:%c fn(*u32,*u32)->*u32) -> &f(b,a)'call_view *u32 "
+        "where c:Type.vars.Closure, outcomes f(b,a)'call_outcomes { f(b,a) } "
+        "pub fn relay(a:*u32,b:*u32) -> ";
+    let body = " *u32 where outcomes read(b) { wrap(a,b,|x:*u32,y:*u32| -> *u32 { x }) }";
+    let bad = assemble(wrapper, "&a", body);
+    let good = assemble(wrapper, "&b", body);
+    repair(7304u16, bad.as_str(), good.as_str());
+}
+
+test projected_callback_formal_alias_preserves_both_recipes {
+    let head =
+        "pub fn wrap(p:*u32,q:*u32,f:fn(*u32)->*u32) -> &f(p)'call_view *u32 "
+        "where outcomes f(p)'call_outcomes { let cb = f; cb(";
+    let bad = assemble(head, "q", ") }");
+    let good = assemble(head, "p", ") }");
+    repair(7301u16, bad.as_str(), good.as_str());
+}
+
+test projected_callback_precondition_preserves_carried_formals {
+    repair(
+        7307u16,
+        "pub fn wrap(x:*u32,p:*u32,f:fn(*u32,*u32)) where outcomes f(x,p)'call_outcomes { f(x,p); } "
+        "pub fn touch(x:*u32,p:*u32) where requires separated(carried_view(x),p), outcomes write(p) {} "
+        "pub fn relay(p:*u32) where outcomes write(p) { wrap(p,p,touch); }",
+        "pub fn wrap(x:u32,p:*u32,f:fn(u32,*u32)) where outcomes f(x,p)'call_outcomes { f(x,p); } "
+        "pub fn touch(x:u32,p:*u32) where requires separated(carried_view(x),p), outcomes write(p) {} "
+        "pub fn relay(x:u32,p:*u32) where outcomes write(p) { wrap(x,p,touch); }",
+    );
+}

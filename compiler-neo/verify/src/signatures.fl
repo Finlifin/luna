@@ -381,11 +381,16 @@ impl Signature {
     -- An opaque spec can observe any one of its actuals. This upper
     -- bound is solely for callers. Granting these roots while checking
     -- an implementation would incorrectly accept a sibling projection.
-    fn opaque_view_inputs(*self, pool: *SemanticPool<>) -> !VerifyErr Vec<places.Fact> {
+    fn opaque_view_inputs(
+        *self,
+        pool: *SemanticPool<>,
+        .defer_callbacks: bool = false,
+    ) -> !VerifyErr Vec<places.Fact> {
         var out = Vec<places.Fact>.new();
         var pending = Vec<TermId>.new();
         for i in 0usize..self.views.len() {
             let path = self.views.get(i).unwrap();
+            continue while defer_callbacks and pool.tag_of(path) == .call_view;
             if (projection(pool, path, .caller = true)!) is selected? do {
                 out.push(places.Fact { action: .returned, place: selected });
             } else {

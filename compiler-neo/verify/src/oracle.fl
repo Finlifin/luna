@@ -64,6 +64,10 @@ impl Behavior {
 struct Draft {
     behavior: Behavior,
     facts: Vec<Fact> = Vec<Fact>.new(),
+
+    -- A declaration may project the result of a callback. Its argument
+    -- paths remain symbolic until the caller supplies a concrete target.
+    callback_views: Vec<luna_pool.TermId> = Vec<luna_pool.TermId>.new(),
     default_bound: bool = false,
     declared_bound: bool = false,
     parametric_returns: bool = false,
@@ -170,7 +174,15 @@ impl Draft {
         let method_bound = implementation.is_some();
         var d = Self { behavior: Behavior { purity: sig.pure_call.select(4u8, 0u8), stack: null } }
         if not method_bound and not sig.views.is_empty() {
-            let inputs = sig.opaque_view_inputs(fc.pool)!;
+            if declaration.is_some() {
+                for i in 0usize..sig.views.len() {
+                    let view = sig.views.get(i).unwrap();
+                    if fc.pool.tag_of(view) == .call_view {
+                        d.callback_views.push(view);
+                    }
+                }
+            }
+            let inputs = sig.opaque_view_inputs(fc.pool, .defer_callbacks = declaration.is_some())!;
             d.facts.extend_from_slice(inputs.as_slice());
         }
         let id? = declaration else {
