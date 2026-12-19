@@ -1,0 +1,130 @@
+-- Copyright (c) 2026 Finlifin
+-- SPDX-License-Identifier: MPL-2.0
+use lab.{MINT, at}
+use silver_gui.style.linear_rgb;
+use silver_gui.{
+    AlignItems,
+    BackdropFilter,
+    FillStyle,
+    LogicalInsets,
+    Rect,
+    Size,
+    UiChildren,
+    UiNode,
+    Vec2,
+    WideTrack,
+    button,
+    hbox,
+    label,
+    svg_button,
+    svg_image,
+    theme_ctx,
+    vbox,
+    wide_slider,
+}
+use silver_widgets.widgets.px;
+use silver_widgets.{Outline, Placement}
+use std.prelude.*;
+
+fn tag(key: usize, part: u32) -> u32 = 1000u32 + key.as(u32) * 32u32 + part;
+
+struct Rows {
+    first: usize = 0usize,
+    count: usize,
+    area: Rect,
+    dragging: bool = false,
+    source: usize = 0usize,
+    target: usize = 0usize,
+    place: ?Placement = null,
+}
+
+impl Rows {
+    fn scroll(*self, n: i32, len: usize) {
+        self.first.* = (self.first.*.as(i64) - n.as(i64)).max(0i64).as(usize).min(len.saturating_sub(self.count.*));
+    }
+
+    fn reveal(*self, tree: *Outline<T>, key: usize) where T :- Copy {
+        let vis = tree.visible();
+        self.scroll(0i32, vis.len());
+        for i in 0usize..vis.len() {
+            if tree.row(vis[i].*).unwrap().key == key {
+                self.first.* = self.first.*.min(i).max((i + 1usize).saturating_sub(self.count.*));
+                return;
+            }
+        }
+    }
+
+    fn clear(*self) {
+        self.dragging.* = false;
+        self.place.* = null;
+    }
+
+    fn motion(*self, tree: *Outline<T>, key: usize, p: Vec2, origin: Vec2, finish: bool) -> bool where T :- Copy {
+        let d = p.sub(origin);
+        return false while not self.dragging.* and d.x * d.x + d.y * d.y < 36.0f32;
+        self.source.* = key;
+        self.dragging.* = true;
+        self.place.* = null;
+        let a = self.area.*;
+        if p.x >= a.x and p.x < a.right() and p.y >= a.y and p.y < a.bottom() {
+            let f = (p.y - a.y) * self.count.*.as(f32) / a.height;
+            let vis = tree.visible();
+            if vis.get(self.first.* + f.as(usize)) is idx? do {
+                let id = tree.row(idx).unwrap().key;
+                self.target.* = id;
+                self.place.* = tree.drop_zone(key, id, f - f.floor());
+                if finish and (self.place.* matches _?) {
+                    let dest = self.place.*.unwrap();
+                    self.clear();
+                    return tree.relocate(key, id, dest);
+                }
+            }
+        }
+        if finish {
+            self.clear();
+        }
+        true
+    }
+
+    fn hint(*self, key: usize) -> ?Placement {
+        if self.target.* == key { self.place.* } else { null }
+    }
+}
+
+fn guide(tree: *Outline<T>, index: usize, depth: usize, h: f32, step: f32, color: u32) -> UiNode where T :- Copy {
+    var marks = UiChildren.new();
+    for i in 0usize..depth {
+        let elbow = i + 1usize == depth;
+        let line = if tree.continues(index, i) { h } else { h * 0.5f32 }
+        let ink = linear_rgb(color).with_alpha(if elbow { 0.44f32 } else { 0.18f32 });
+        let x = step * 0.42f32;
+        marks
+            .push(
+                vbox {
+                    width: px(step),
+                    height: px(h),
+                    at(x, 0.0f32, 1.5f32, line, hbox { width: px(1.5f32), height: px(line), bg: ink }),
+                    hbox {
+                        width: px(if elbow { step - x } else { 0.0f32 }),
+                        height: 1px,
+                        margin: LogicalInsets.new(x, h * 0.5f32, 0.0f32, 0.0f32),
+                        bg: ink,
+                    },
+                },
+            );
+    }
+    hbox { width: px(step * depth.as(f32)), height: px(h), marks }
+}
+
+fn marker(place: ?Placement, w: f32, h: f32, content: UiNode) -> &content UiNode {
+    let pos? = place else { return content; }
+    let y = if pos == .after { h - 2.0f32 } else { 0.0f32 }
+    let height = if pos == .inside { h } else { 2.0f32 }
+    let color = linear_rgb(MINT).with_alpha(if pos == .inside { 0.19f32 } else { 1.0f32 });
+    vbox {
+        width: px(w),
+        height: px(h),
+        at(0.0f32, 0.0f32, w, h, content),
+        at(0.0f32, y, w, height, hbox { width: px(w), height: px(height), radius: 10.0f32, bg: color }),
+    }
+}

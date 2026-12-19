@@ -1,0 +1,467 @@
+-- Copyright (c) 2026 Finlifin
+-- SPDX-License-Identifier: MPL-2.0
+use lab.rows.{Rows, guide, marker, tag}
+use lab.{BG, DIM, INK, Icons, MINT, PANEL, PEACH, at, btn, txt}
+use silver_gui.Overlay;
+use silver_gui.style.linear_rgb;
+use silver_gui.{
+    AlignItems,
+    BackdropFilter,
+    FillStyle,
+    LogicalInsets,
+    Rect,
+    Size,
+    UiChildren,
+    UiNode,
+    Vec2,
+    WideTrack,
+    button,
+    hbox,
+    label,
+    svg_button,
+    svg_image,
+    theme_ctx,
+    vbox,
+    wide_slider,
+}
+use silver_widgets.widgets.px;
+use silver_widgets.{Branch, Outline, Placement, Rule}
+use std.prelude.*;
+
+const FIELDS: Array<str, 5> = ["Expense status", "Seniority", "Expense type", "Merchant", "Currency"];
+const OPTIONS: Array<str, 15> =
+    ["Submitted", "Pending", "Paid", "Manager", "Lead", "Member", "Food & drink", "Travel", "Hotel", "Uber", "Rail", "Airbnb", "USD", "EUR", "JPY"];
+const EFFECTS: Array<str, 6> =
+    ["Auto-approve", "Notify contractor", "Add to monthly report", "Assign to manager", "Request a receipt", "Hold payment"];
+const SAMPLES: Array<str, 3> =
+    ["Manager  ·  Travel  ·  Rail  ·  USD", "Member  ·  Hotel  ·  Airbnb  ·  EUR", "Lead  ·  Food & drink  ·  Uber  ·  JPY"];
+
+struct Rules {
+    tree: Outline<Rule>,
+    rows: Rows,
+    sample: usize = 0usize,
+    either: bool = false,
+    menu: u32 = 0u32,
+    point: Vec2,
+    yes: Vec<usize>,
+    no: Vec<usize>,
+    y_start: usize = 0usize,
+    n_start: usize = 0usize,
+}
+
+fn choice(mode: u32, field: usize, i: usize) -> String {
+    if mode == 1u32 {
+        return String.from_str(FIELDS[i].*);
+    }
+    if mode == 2u32 {
+        return String.from_str(if i == 0usize { "Any of" } else { "None of" });
+    }
+    if mode == 3u32 {
+        return String.from_str(OPTIONS[field * 3usize + i].*);
+    }
+    String.from_str(EFFECTS[i].*)
+}
+
+fn effect_tag(active: bool, i: usize) -> u32 = if active { 400u32 + i.as(u32) } else { 410u32 + i.as(u32) }
+
+impl Rules {
+    fn new() -> Self {
+        var tree = Outline<Rule>.new();
+        let _ = tree.append(null, .member(0usize, 1u64, false));
+        let _ = tree.append(null, .member(1usize, 1u64, false));
+        let group = tree.append(null, .group(true), .folder = true).unwrap();
+        let _ = tree.append(group, .member(2usize, 7u64, false));
+        let _ = tree.append(group, .member(3usize, 1u64, false));
+        let _ = tree.append(group, .member(4usize, 1u64, false));
+        var yes = Vec<usize>.new();
+        yes.push(0usize);
+        yes.push(1usize);
+        var no = Vec<usize>.new();
+        no.push(3usize);
+        Rules {
+            tree: tree,
+            rows: Rows { count: 6usize, area: Rect.new(92.0f32, 214.0f32, 856.0f32, 312.0f32) },
+            point: Vec2.new(490.0f32, 300.0f32),
+            yes: yes,
+            no: no,
+        }
+    }
+
+    fn accepts(*self) -> bool {
+        let data = if self.sample.* == 0usize {
+            [0usize, 0usize, 1usize, 1usize, 0usize]
+        } else if self.sample.* == 1usize {
+            [0usize, 2usize, 2usize, 2usize, 1usize]
+        } else {
+            [0usize, 1usize, 0usize, 0usize, 2usize]
+        }
+        Rule.evaluate(self.tree, data.as_slice(), .any = self.either.*)
+    }
+
+    fn add(*self, parent: ?usize, group: bool) {
+        let item = if group { Rule.group(false) } else { Rule.member(2usize, 1u64, false) }
+        let key? = self.tree.append(parent, item, .folder = group) else { return; }
+        self.rows.reveal(self.tree, key);
+    }
+
+    fn toggle_value(*self, key: usize, i: usize) {
+        let row? = self.tree.find(key) else { return; }
+        let .member(f, mask, neg) = row.data else { return; }
+        let _ = self.tree.set(key, .member(f, builtin.math.bit_xor(mask, Rule.bit(i)), neg));
+    }
+
+    fn change(*self, id: u32, i: usize) {
+        if id < 1000u32 {
+            let a = id < 410u32;
+            let j = (id % 10u32).as(usize) + if a { self.y_start.* } else { self.n_start.* }
+            if a {
+                self.yes[j].* = i;
+            } else {
+                self.no[j].* = i;
+            }
+            return;
+        }
+        let key = ((id - 1000u32) / 32u32).as(usize);
+        let row? = self.tree.find(key) else { return; }
+        let .member(f, mask, neg) = row.data else { return; }
+        let mode = (id - 1000u32) % 32u32;
+        if mode == 1u32 {
+            let _ = self.tree.set(key, .member(i, if f == i { mask } else { 1u64 }, neg));
+        }
+        if mode == 2u32 {
+            let _ = self.tree.set(key, .member(f, mask, i == 1usize));
+        }
+        if mode == 3u32 {
+            self.toggle_value(key, i);
+        }
+    }
+
+    fn action(*self, id: u32, point: Vec2) {
+        let prior = self.menu.*;
+        self.menu.* = 0u32;
+        if id == 90u32 {
+            return;
+        }
+        if id >= 500u32 and id < 506u32 and prior != 0u32 {
+            self.change(prior, (id - 500u32).as(usize));
+            return;
+        }
+        if id == 100u32 {
+            self.either.* = not self.either.*;
+        }
+        if id == 101u32 or id == 102u32 {
+            self.add(null, id == 102u32);
+        }
+        if id == 103u32 {
+            self.sample.* = (self.sample.* + 1usize) % 3usize;
+        }
+        if id == 104u32 or id == 105u32 {
+            self.rows.scroll(if id == 104u32 { 1i32 } else { -1i32 }, self.tree.visible().len());
+        }
+        if id >= 400u32 and id < 420u32 {
+            let a = id < 410u32;
+            let list = if a { self.yes } else { self.no }
+            let start = if a { self.y_start } else { self.n_start }
+            let op = id % 10u32;
+            if op < 2u32 {
+                self.menu.* = id;
+                self.point.* = point;
+            } else if op == 2u32 {
+                list.push(2usize);
+                start.* = list.len().saturating_sub(2usize);
+            } else if op == 3u32 {
+                start.* = (start.* + 2usize) % list.len().max(1usize);
+            } else if op == 4u32 or op == 5u32 {
+                let _ = list.remove(start.* + (op - 4u32).as(usize));
+                start.* = start.*.min(list.len().saturating_sub(2usize));
+            } else if op == 6u32 or op == 7u32 {
+                let j = start.* + (op - 6u32).as(usize);
+                let _ = list.swap(j, (j + 1usize) % list.len().max(1usize));
+            }
+            return;
+        }
+        return while id < 1000u32;
+        let key = ((id - 1000u32) / 32u32).as(usize);
+        let row? = self.tree.find(key) else { return; }
+        let part = (id - 1000u32) % 32u32;
+        if part == 0u32 or part == 11u32 {
+            let _ = self.tree.toggle(key);
+        }
+        if part >= 1u32 and part <= 3u32 {
+            self.menu.* = id;
+            self.point.* = point;
+        }
+        if part == 4u32 {
+            let _ = self.tree.erase(key);
+            self.rows.scroll(0i32, self.tree.visible().len());
+        }
+        if part == 5u32 or part == 6u32 {
+            self.add(key, part == 6u32);
+        }
+        if part == 7u32 and (row.data matches .group(_)) {
+            let _ = self.tree.set(key, .group(row.data == Rule.group(false)));
+        }
+        if part >= 8u32 and part <= 10u32 {
+            self.toggle_value(key, (part - 8u32).as(usize));
+        }
+    }
+
+    fn popup(*self, base: UiNode) -> #[theme_ctx] &base UiNode {
+        let id = self.menu.*;
+        return base while id == 0u32;
+        var mode = 0u32;
+        var field = 0usize;
+        var mask = 0u64;
+        if id >= 1000u32 {
+            mode = (id - 1000u32) % 32u32;
+            let row? = self.tree.find(((id - 1000u32) / 32u32).as(usize)) else { return base; }
+            let .member(f, m, neg) = row.data else { return base; }
+            field = f;
+            mask = if mode == 1u32 {
+                Rule.bit(f)
+            } else if mode == 2u32 {
+                if neg { 2u64 } else { 1u64 }
+            } else {
+                m
+            }
+        }
+        let sizes = [6usize, 5usize, 2usize, 3usize];
+        let n = sizes[mode.as(usize)].*;
+        var options = UiChildren.new();
+        for i in 0usize..n {
+            let picked = builtin.math.bit_and(mask, Rule.bit(i)) != 0u64;
+            options
+                .push(
+                    btn(
+                        500u32 + i.as(u32),
+                        choice(mode, field, i).as_str(),
+                        198.0f32,
+                        .h = 38.0f32,
+                        .bg = if picked { 0x35443Cu32 } else { 0x303035u32 },
+                        .ink = if picked { MINT } else { INK },
+                    )#,
+                );
+        }
+        let h = n.as(f32) * 38.0f32 + 16.0f32;
+        let menu = vbox { width: 214px, height: px(h), padding: 8.0f32, bg: linear_rgb(0x303035u32), radius: 16.0f32, elevated: true, options }
+        let pos =
+            Overlay
+                .anchored(
+                    Size.new(1040.0f32, 760.0f32),
+                    Rect.new(self.point.x.* - 42.0f32, self.point.y.*, 8.0f32, 14.0f32),
+                    Size.new(214.0f32, h),
+                    .dismiss = 90u32,
+                );
+        pos.wrap(base, menu)
+    }
+
+    fn row(*self, idx: usize, icons: Icons) -> #[theme_ctx] UiNode {
+        let r = self.tree.row(idx).unwrap();
+        let k = r.key;
+        let d = r.depth.min(5usize);
+        let w = 856.0f32 - d.as(f32) * 28.0f32;
+        let shade = if self.rows.dragging.* and self.rows.source.* == k {
+            0x33413Du32
+        } else if r.folder {
+            0x252728u32
+        } else {
+            PANEL
+        }
+        var parts = UiChildren.new();
+        parts.push(svg_button { icons.grip, "Move row", tag: tag(k, 0u32), width: 36px, height: 40px, bg: linear_rgb(shade), radius: 8.0f32 }#);
+        r.data match {
+            .group(either) => {
+                let title = std.fmt.format("{}   Group  ·  {}", if r.expanded { "⌄" } else { "›" }, self.tree.end_index(idx) - idx - 1usize);
+                parts.push(btn(tag(k, 11u32), title.as_str(), 137.0f32, .bg = shade)#);
+                parts.push(btn(tag(k, 7u32), if either { "OR" } else { "AND" }, 62.0f32, .ink = MINT, .bg = 0x2E3834u32)#);
+                parts.push(hbox { width: px(w - 516.0f32) });
+                parts.push(btn(tag(k, 5u32), "+ Condition", 114.0f32, .bg = shade, .ink = DIM)#);
+                parts.push(btn(tag(k, 6u32), "+ Group", 94.0f32, .bg = shade, .ink = DIM)#);
+            },
+            .member(field, mask, neg) => {
+                let name = std.fmt.format("{}   ⌄", FIELDS[field].*);
+                parts.push(btn(tag(k, 1u32), name.as_str(), 159.0f32, .bg = 0x2A2A2Eu32)#);
+                parts.push(btn(tag(k, 2u32), if neg { "None of   ⌄" } else { "Any of   ⌄" }, 105.0f32, .bg = shade, .ink = DIM)#);
+                var chips = UiChildren.new();
+                for i in 0usize..3usize {
+                    if builtin.math.bit_and(mask, Rule.bit(i)) != 0u64 {
+                        let opts = OPTIONS;
+                        let name = opts[field * 3usize + i].*;
+                        let chip = std.fmt.format("{}  ×", name);
+                        chips
+                            .push(
+                                btn(
+                                    tag(k, 8u32 + i.as(u32)),
+                                    chip.as_str(),
+                                    name.len().as(f32) * 7.0f32 + 39.0f32,
+                                    .h = 29.0f32,
+                                    .bg = 0x323236u32,
+                                    .size = 13u16,
+                                )#,
+                            );
+                    }
+                }
+                chips
+                    .push(
+                        btn(
+                            tag(k, 3u32),
+                            if mask == 0u64 { "Choose  ⌄" } else { "+" },
+                            if mask == 0u64 { 100.0f32 } else { 32.0f32 },
+                            .bg = shade,
+                            .ink = MINT,
+                        )#,
+                    );
+                parts.push(hbox { width: px(w - 385.0f32), height: 38px, gap: 6.0f32, align_items: AlignItems.center, chips });
+            },
+        }
+        parts
+            .push(
+                svg_button { icons.trash, "Delete", tag: tag(k, 4u32), width: 34px, height: 34px, bg: linear_rgb(shade), radius: 9.0f32 }#
+                    .motion(demo_controls.press()),
+            );
+        let line = hbox {
+            width: px(w),
+            height: 46px,
+            padding: LogicalInsets.symmetric(8.0f32, 0.0f32),
+            align_items: AlignItems.center,
+            gap: 6.0f32,
+            bg: linear_rgb(shade),
+            radius: 13.0f32,
+            parts,
+        }
+        hbox {
+            width: 856px,
+            height: 52px,
+            align_items: AlignItems.center,
+            guide(self.tree, idx, d, 52.0f32, 28.0f32, MINT),
+            marker(self.rows.hint(k), w, 46.0f32, line),
+        }
+    }
+
+    fn move_effect(*self, id: u32, pos: Vec2) {
+        return while pos.y < 590.0f32 or pos.y >= 738.0f32 or pos.x < 92.0f32 or pos.x >= 948.0f32;
+        let positive = id < 410u32;
+        let j = (id % 10u32 - 6u32).as(usize) + if positive { self.y_start.* } else { self.n_start.* }
+        let action? = if positive { self.yes.remove(j) } else { self.no.remove(j) } else { return; }
+        let offset = if pos.y < 684.0f32 { 0usize } else { 1usize }
+        if pos.x < 520.0f32 {
+            let _ = self.yes.insert((self.y_start.* + offset).min(self.yes.len()), action);
+        } else {
+            let _ = self.no.insert((self.n_start.* + offset).min(self.no.len()), action);
+        }
+        self.y_start.* = self.y_start.*.min(self.yes.len().saturating_sub(2usize));
+        self.n_start.* = self.n_start.*.min(self.no.len().saturating_sub(2usize));
+    }
+
+    fn lane(*self, yes: bool, active: bool) -> #[theme_ctx] UiNode {
+        let list = if yes { self.yes } else { self.no }
+        let start = if yes { self.y_start.* } else { self.n_start.* }
+        let ink = if yes { MINT } else { PEACH }
+        var items = UiChildren.new();
+        for i in 0usize..2usize {
+            let j? = list.get(start + i) else { break; }
+            items
+                .push(
+                    hbox {
+                        width: 386px,
+                        height: 36px,
+                        align_items: AlignItems.center,
+                        btn(effect_tag(yes, 6usize + i), "↕", 34.0f32, .ink = DIM)#,
+                        btn(effect_tag(yes, i), EFFECTS[j].*, 272.0f32, .bg = 0x2B2B2Eu32)#,
+                        txt("⌄", 42.0f32, 30.0f32, .color = DIM, .align = 0.5f32)#,
+                        btn(effect_tag(yes, 4usize + i), "×", 36.0f32, .ink = DIM)#,
+                    },
+                );
+        }
+        let more = if list.len() > 2usize { btn(effect_tag(yes, 3usize), "More ›", 70.0f32, .ink = DIM)# } else { hbox { width: 70px } }
+        vbox {
+            width: 420px,
+            height: 148px,
+            padding: LogicalInsets.symmetric(16.0f32, 10.0f32),
+            gap: 6.0f32,
+            bg: linear_rgb(PANEL),
+            radius: 18.0f32,
+            hbox {
+                width: 388px,
+                height: 38px,
+                align_items: AlignItems.center,
+                txt(if yes { "If true" } else { "If false" }, 72.0f32, 32.0f32, .color = ink)#,
+                txt(if active { "●   Active" } else { "" }, 144.0f32, 32.0f32, .size = 13u16, .color = ink)#,
+                more,
+                btn(effect_tag(yes, 2usize), "+ Action", 100.0f32, .ink = INK)#,
+            },
+            items,
+        }
+    }
+
+    fn view(*self, icons: Icons) -> #[theme_ctx] UiNode {
+        let pass = self.accepts();
+        let vis = self.tree.visible();
+        var items = UiChildren.new();
+        for i in self.rows.first.*..(self.rows.first.* + 6usize).min(vis.len()) {
+            items.push(self.row(vis[i].*, icons)#);
+        }
+        let total = std.fmt.format("WHEN    ·    {}", vis.len());
+        let sample = std.fmt.format("Sample {}   ↻", self.sample.* + 1usize);
+        vbox {
+            width: 1040px,
+            height: 692px,
+            padding: LogicalInsets.symmetric(92.0f32, 0.0f32),
+            hbox {
+                width: 856px,
+                height: 84px,
+                align_items: AlignItems.center,
+                txt("Expense approval", 580.0f32, 54.0f32, .size = 26u16)#,
+                txt("Drag the handles to move rules", 276.0f32, 38.0f32, .align = 1.0f32, .color = DIM, .size = 14u16)#,
+            },
+            hbox {
+                width: 856px,
+                height: 62px,
+                align_items: AlignItems.center,
+                gap: 8.0f32,
+                txt(total.as_str(), 112.0f32, 32.0f32, .size = 13u16, .color = DIM)#,
+                btn(100u32, if self.either.* { "OR   Match any" } else { "AND   Match all" }, 142.0f32, .ink = MINT)#,
+                hbox { width: 222px },
+                btn(101u32, "+ Condition", 122.0f32)#,
+                btn(102u32, "+ Group", 102.0f32)#,
+                btn(104u32, "↑", 44.0f32, .ink = DIM)#,
+                btn(105u32, "↓", 44.0f32, .ink = DIM)#,
+            },
+            vbox { width: 856px, height: 312px, items },
+            hbox {
+                width: 856px,
+                height: 64px,
+                align_items: AlignItems.center,
+                txt("THEN", 126.0f32, 34.0f32, .size = 13u16, .color = DIM)#,
+                txt(SAMPLES[self.sample.*].*, 585.0f32, 34.0f32, .align = 1.0f32, .color = DIM, .size = 14u16)#,
+                hbox { width: 16px },
+                btn(103u32, sample.as_str(), 129.0f32, .ink = INK)#,
+            },
+            hbox { width: 856px, height: 148px, gap: 16.0f32, self.lane(true, pass)#, self.lane(false, not pass)# },
+        }
+    }
+}
+
+test rule_edits_recompute_and_move {
+    var state = Rules.new();
+    let p = Vec2.new(120.0f32, 286.0f32);
+    assert(state.accepts());
+    state.action(103u32, p);
+    assert(not state.accepts());
+    state.action(tag(2usize, 3u32), p);
+    state.action(502u32, p);
+    assert(state.accepts());
+    assert(state.rows.motion(state.tree.ref, 2usize, Vec2.new(250.0f32, 344.0f32), p, true));
+    assert(state.tree.find(2usize).unwrap().depth == 1usize);
+    state.action(tag(3usize, 6u32), p);
+    assert(state.tree.len() == 7usize);
+    state.action(tag(3usize, 4u32), p);
+    assert(state.tree.len() == 1usize);
+    state.action(402u32, p);
+    assert(state.yes.len() == 3usize);
+    state.action(400u32, p);
+    state.action(505u32, p);
+    assert(state.yes[1usize].* == 5usize);
+    state.move_effect(406u32, Vec2.new(620.0f32, 656.0f32));
+    assert(state.no[0usize].* == 5usize and state.yes.len() == 2usize);
+}

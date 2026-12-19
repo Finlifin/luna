@@ -12,7 +12,7 @@ pub fn main() -> i32 {
         _ => return 1i32,
     }
     var backend: ?BackendKind = null;
-    var page = 2usize;
+    var page = 0usize;
     var trace = false;
     for i in 1usize..args.len() {
         let arg = args[i].as_str();
@@ -22,6 +22,8 @@ pub fn main() -> i32 {
             backend = .vulkan_native;
         } else if arg == "--profile" {
             trace = true;
+        } else if arg == "--rules" {
+            page = 0usize;
         } else if arg == "--glass" {
             page = 2usize;
         } else {

@@ -28,6 +28,8 @@ use silver_desktop.DesktopWindow;
 use silver_gui.{Animator, BindingSet, MountableView, SilverApp, SvgIcon, Theme, Visual, WidgetEvent}
 
 mod glass;
+mod rows;
+mod rules;
 
 const BG: u32 = 0x151516u32;
 const PANEL: u32 = 0x212123u32;
@@ -40,6 +42,9 @@ pub struct Icons {
     reset: SvgIcon,
     next: SvgIcon,
     logo: SvgIcon,
+    grip: SvgIcon,
+    trash: SvgIcon,
+    folder: SvgIcon,
 }
 
 derive Clone, Copy for Icons;
@@ -62,7 +67,25 @@ impl Icons {
                     "<svg viewBox='0 0 30 30'><path d='M2 24 14 3h6L8 24Z' fill='#a6f5bf'/><path d='M12 24 22 7l4 6-7 11Z' fill='#7ac8ad'/><circle cx='25' cy='22' r='3' fill='#f8e3b2'/></svg>",
                     .size = 30u16,
                 )!;
-        Icons { reset: reset, next: next, logo: logo }
+        let grip =
+            app
+                .svg_icon(
+                    "<svg viewBox='0 0 20 20'><path d='M7 5h.1M13 5h.1M7 10h.1M13 10h.1M7 15h.1M13 15h.1' stroke='#96979d' stroke-width='2.6' stroke-linecap='round'/></svg>",
+                    .size = 18u16,
+                )!;
+        let trash =
+            app
+                .svg_icon(
+                    "<svg viewBox='0 0 20 20'><path d='M3 5h14M7 5V3h6v2M5 5l1 12h8l1-12M8 8v6m4-6v6' stroke='#a5a5ac' stroke-width='1.35' fill='none' stroke-linejoin='round'/></svg>",
+                    .size = 17u16,
+                )!;
+        let folder =
+            app
+                .svg_icon(
+                    "<svg viewBox='0 0 20 20'><path d='M1 4h7l2 2h8v10H1Z' fill='#c0b8b6'/><path d='M1 8h17' stroke='#5a5554'/></svg>",
+                    .size = 19u16,
+                )!;
+        Icons { reset: reset, next: next, logo: logo, grip: grip, trash: trash, folder: folder }
     }
 }
 
@@ -88,19 +111,25 @@ pub struct Lab {
     held: u32 = 0u32,
     origin: Vec2,
     sport: glass.Sport,
+    rules: rules.Rules,
+    suppress: bool = false,
 }
 
 impl Lab {
     pub fn new(icons: Icons, page: usize) -> Self {
-        Lab { icons: icons, page: page, origin: Vec2.new(0.0f32, 0.0f32), sport: glass.Sport {} }
+        Lab { icons: icons, page: page, rules: rules.Rules.new(), origin: Vec2.new(0.0f32, 0.0f32), sport: glass.Sport {} }
     }
 
     fn bar(*self) -> #[theme_ctx] UiNode {
-        let names = ["Strike analysis"];
+        let names = ["Rules", "Strike analysis"];
+        let ids = [0usize, 2usize];
         var tabs = UiChildren.new();
         for i in 0usize..names.len() {
-            let on = self.page.* == i + 2usize;
-            tabs.push(btn(12u32 + i.as(u32), names[i].*, 124.0f32, .bg = if on { 0x313133u32 } else { BG }, .ink = if on { INK } else { DIM })#);
+            let on = self.page.* == ids[i].*;
+            tabs
+                .push(
+                    btn(10u32 + ids[i].*.as(u32), names[i].*, 124.0f32, .bg = if on { 0x313133u32 } else { BG }, .ink = if on { INK } else { DIM })#,
+                );
         }
         hbox {
             width: 1040px,
@@ -119,11 +148,19 @@ impl Lab {
 
     fn activate(*self, id: u32) {
         if id == 1u32 {
-            self.sport.* = glass.Sport {}
+            if self.page.* == 0usize {
+                self.rules.* = rules.Rules.new();
+            } else {
+                self.sport.* = glass.Sport {}
+            }
         } else if id >= 10u32 and id < 14u32 {
             self.page.* = (id - 10u32).as(usize);
         } else {
-            self.sport.action(id);
+            if self.page.* == 0usize {
+                self.rules.action(id, self.origin.*);
+            } else {
+                self.sport.action(id);
+            }
         }
     }
 }
@@ -134,15 +171,47 @@ impl Animator for Lab {
 
 impl MountableView<usize, u32> for Lab {
     fn compose(*self, scope: *Scope) -> #[theme_ctx] UiNode {
-        let body = self.sport.view(self.icons.*)#;
-        vbox { width: 1040px, height: 760px, bg: linear_rgb(BG), self.bar()#, body }
+        let body = if self.page.* == 0usize { self.rules.view(self.icons.*)# } else { self.sport.view(self.icons.*)# }
+        let root = vbox { width: 1040px, height: 760px, bg: linear_rgb(BG), self.bar()#, body }
+        if self.page.* == 0usize { self.rules.popup(root)# } else { root }
     }
 
     fn tick(*self, dt: f32) -> bool = false;
 
     fn receive(*self, event: WidgetEvent, win: *DesktopWindow, s: *Scope) -> bool {
         event match {
-            .press_tag(id) => self.held.* = id.unwrap_or(0u32),
+            .press_tag(id) => {
+                self.held.* = id.unwrap_or(0u32);
+                self.suppress.* = false;
+                if self.rules.rows.dragging.* {
+                    self.rules.rows.clear();
+                    s.refresh();
+                }
+            },
+            .wheel(n) if self.page.* == 0usize => {
+                self.rules.rows.scroll(n, self.rules.tree.visible().len());
+                s.refresh();
+            },
+            .pointer_move(p) or .pointer_up(p) if self.held.* >= 1000u32 => {
+                let id = self.held.* - 1000u32;
+                if id % 32u32 == 0u32 {
+                    let done = event matches .pointer_up(_);
+                    let key = (id / 32u32).as(usize);
+                    let changed = self.rules.rows.motion(self.rules.tree, key, p, self.origin.*, done);
+                    if changed {
+                        self.suppress.* = true;
+                        s.refresh();
+                    }
+                }
+            },
+            .pointer_up(p) if self.held.* >= 406u32 and self.held.* <= 417u32 and self.held.* % 10u32 >= 6u32 => {
+                let delta = p.sub(self.origin.*);
+                if delta.x * delta.x + delta.y * delta.y > 36.0f32 {
+                    self.suppress.* = true;
+                    s.refresh();
+                    self.rules.move_effect(self.held.*, p);
+                }
+            },
             .pointer_down(p) => self.origin.* = p,
             .pointer_move(p) or .pointer_up(p) if self.held.* == 201u32 => {
                 self.sport.pan(p.sub(self.origin.*));
@@ -154,8 +223,10 @@ impl MountableView<usize, u32> for Lab {
                 s.refresh();
             },
             .action(id) => {
-                self.activate(id);
                 s.refresh();
+                if not self.suppress.* {
+                    self.activate(id);
+                }
             },
             .desktop_key(.escape, _) => return false,
             _ => {},
