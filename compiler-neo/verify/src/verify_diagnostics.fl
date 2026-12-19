@@ -261,6 +261,7 @@ impl Context {
                     .alignment(n) => std.fmt.format("{}.ghost.alignment >= {}", name.as_str(), n),
                 }
             },
+            .drop_outcomes => return std.fmt.format("{}'drop_outcomes", name.as_str()),
             .call_argument => "argument",
             .call_outcomes => return std.fmt.format("{}(...)'call_outcomes", name.as_str()),
             .returned or .element_source => return std.fmt.format("&{}", name.as_str()),

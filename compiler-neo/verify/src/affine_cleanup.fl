@@ -21,6 +21,9 @@ use std.collections.HashMap;
 use std.prelude.*;
 
 pub struct CleanupPlan {
+    projected_drops: Vec<places.Fact> = Vec<places.Fact>.new(),
+    drop_calls: drop_effects.DropCalls = drop_effects.DropCalls {},
+    track_projections: bool = false,
     pub paths: Vec<u32> = Vec<u32>.new(),
     pub sites: Vec<CleanupSite> = Vec<CleanupSite>.new(),
     pub drop_glue_roots: Vec<TermId> = Vec<TermId>.new(),
@@ -80,6 +83,14 @@ impl Slot {
         event.action
     }
 
+    fn incoming(self, id: ExprId, outgoing: State, edge: cfg.EdgeKind) -> State {
+        edge match {
+            .arm(index) or .guard_miss(index) if self.life.arm == index => .live,
+            .handler(offset) if self.life.handler == offset => .live,
+            _ => if self.life.guard == id and edge != .yes { State.absent } else { outgoing },
+        }
+    }
+
     fn closes(self, id: ExprId, event: Event) -> bool {
         if event.loop_exit is target? do {
             -- A loop-local block precedes its owning loop in postorder.
@@ -132,6 +143,9 @@ impl CleanupPlan {
 
     fn save(*self, site: CleanupSite, ty: TermId) {
         self.sites.push(site);
+        if self.track_projections.* {
+            self.projected_drops.push(places.Fact { action: .empty, place: Place.EXTERNAL });
+        }
         self.has_drop_across_unwind.* = self.has_drop_across_unwind.* or site.runs_on_unwind;
         for i in 0usize..self.drop_glue_roots.len() {
             return while self.drop_glue_roots[i].* == ty;
@@ -293,6 +307,8 @@ impl Captures {
 }
 
 struct Machine {
+    aliases: Vec<?LocalIdx> = Vec<?LocalIdx>.new(),
+    predecessors: CleanupPredecessors = CleanupPredecessors {},
     states: Vec<State>,
     detached: Vec<?ExprId>,
     moved_at: Vec<?ExprId>,
@@ -371,17 +387,7 @@ impl Machine {
             for j in 0usize..edges.len() {
                 let edge = edges[j].*;
                 let k = edge.to.index();
-                var incoming = outgoing;
-
-                if slot.life.guard == id and edge.kind != .yes {
-                    incoming = State.absent;
-                }
-
-                edge.kind match {
-                    .arm(index) or .guard_miss(index) if slot.life.arm == index => incoming = State.live,
-                    .handler(offset) if slot.life.handler == offset => incoming = State.live,
-                    _ => {},
-                }
+                let incoming = slot.incoming(id, outgoing, edge.kind);
 
                 let previous = self.states[k].*;
                 let newly_missing =
@@ -740,6 +746,12 @@ impl Shape {
             return true while node.op == RawPatOp.wild;
             return false while node.local.is_some();
             let item = self.nodes.get(i).unwrap();
+            if node.op == .error_result {
+                let selected = (node.first.as(u32) != u32.MAX).select(1u16, 0u16);
+                return false while item.field != selected;
+                node = pattern_tree.Node.read(body, node.child(body, 0usize)!)!;
+                continue;
+            }
             if item.variant {
                 return false while node.op != RawPatOp.variant_op
                     or body.pat_extra_slice().get(node.first - 2usize) != item.field.as(u32);
@@ -840,6 +852,16 @@ fn check_locals(
     }
 
     m.plan.callback_evidence = callbacks.declared(body)!;
+    if not body.contracts.outcomes_exprs.*.is_empty() {
+        let bounds = contracts.declared(body, .pool = fc.pool)!;
+        for i in 0usize..bounds.len() {
+            if bounds.get(i).unwrap().action == .drop_outcomes {
+                m.plan.track_projections = true;
+                m.aliases = drop_effects.aliases(body, graph);
+                break;
+            }
+        }
+    }
     for i in 0usize..n {
         m.states.push(State.unseen);
         m.detached.push(null);
@@ -1037,6 +1059,9 @@ fn check_locals(
                         let ordinal? = callbacks.formal(fc, body, local)! else { return error rejected; }
 
                         m.plan.sites.truncate(part.start);
+                        if m.plan.track_projections {
+                            m.plan.projected_drops.truncate(part.start);
+                        }
                         m.plan.drop_glue_roots.truncate(roots);
                         m.plan.has_drop_across_unwind = unwind;
                         slot.retained = State.live;
@@ -1056,6 +1081,26 @@ fn check_locals(
                 }
 
                 part.end = m.plan.sites.len();
+                if m.plan.track_projections and region.closure.is_none() {
+                    for k in part.start..part.end {
+                        let site = m.plan.sites.get(k).unwrap();
+                        continue while not site.conditional;
+                        if
+                            m
+                                .ref
+                                .prove_conditional(
+                                    fc,
+                                    body,
+                                    graph,
+                                    program.ref,
+                                    slot,
+                                    site,
+                                )! is permitted? do
+                        {
+                            m.plan.projected_drops.set(k, permitted);
+                        }
+                    }
+                }
                 shape.nodes.set(j, part);
                 var child = part;
 
@@ -1103,6 +1148,27 @@ fn check_locals(
         }
     }
 
+    if m.plan.track_projections {
+        for i in 0usize..m.plan.sites.len() {
+            let site = m.plan.sites.get(i).unwrap();
+            continue while site.conditional or not graph.reachable(site.site_expr);
+            if
+                drop_effects
+                    .permission(
+                        fc,
+                        body,
+                        graph,
+                        site,
+                        m.plan.paths.as_slice(),
+                        m.aliases.as_slice(),
+                        site.site_expr,
+                    )! is permitted? do
+            {
+                m.plan.projected_drops.set(i, permitted);
+            }
+        }
+    }
+    projected_calls(pt, body, graph, active, evidence.ref, m.plan.drop_calls.ref)!;
     m.plan.compact_paths();
     m.plan
 }
@@ -1172,6 +1238,164 @@ impl Machine {
                     }
                     pending.push(next);
                 }
+            }
+        }
+    }
+}
+
+-- Store one reverse index for all conditional sites in the body.
+-- Generation marks prevent revisiting loop headers during one proof.
+struct CleanupPredecessors {
+    first: Vec<?usize> = Vec<?usize>.new(),
+    next: Vec<?usize> = Vec<?usize>.new(),
+    sources: Vec<cfg.Edge> = Vec<cfg.Edge>.new(),
+    seen: Vec<usize> = Vec<usize>.new(),
+    generation: usize = 0usize,
+}
+
+impl CleanupPredecessors {
+    fn prepare(*self, graph: *Cfg, count: usize) {
+        self.generation.* += 1usize;
+        return while not self.first.is_empty();
+        for _ in 0usize..count {
+            self.first.push(null);
+            self.seen.push(0usize);
+        }
+        for i in 0usize..count {
+            let id = ExprId.new(i.as(u32)).unwrap();
+            continue while not graph.reachable(id);
+            let edges = graph.outgoing(id);
+            for j in 0usize..edges.len() {
+                let edge = edges[j].*;
+                let k = edge.to.index();
+                self.next.push(self.first.get(k).unwrap());
+                self.first.set(k, self.sources.len());
+                self.sources.push(cfg.Edge { to: id, kind: edge.kind });
+            }
+        }
+    }
+
+    fn visit(*self, id: ExprId) -> bool {
+        return false while self.seen.get(id.index()) == self.generation.*;
+        self.seen.set(id.index(), self.generation.*);
+        true
+    }
+}
+
+-- Retain proofs only, never rewrite the executable cleanup order. On a
+-- join a drop flag can be live on just a subset of the predecessors.
+-- Inspect every live predecessor using the solved ownership state for
+-- this very slot. An absent predecessor needs no destructor permission.
+impl Machine {
+    fn prove_conditional(
+        *self,
+        fc: *Fcu<>,
+        body: *BodyIr<>,
+        graph: *Cfg,
+        program: *Program,
+        slot: Slot,
+        site: CleanupSite,
+    ) -> !VerifyErr ?places.Fact {
+        self.predecessors.prepare(graph, body.expr_count());
+        var anchors = Vec<ExprId>.new();
+        let _ = self.predecessors.visit(site.site_expr);
+        anchors.push(site.site_expr);
+        var result: ?places.Fact = null;
+        var fuel = 64usize * body.expr_count() + 1024usize;
+        while anchors.pop() is target? do {
+            var prev = self.predecessors.first.get(target.index()).unwrap();
+            while prev is k? do {
+                return error VerifyErr.MemoryBudgetExceeded(target) while fuel == 0usize;
+                fuel -= 1usize;
+                prev = self.predecessors.next.get(k).unwrap();
+                let edge = self.predecessors.sources.get(k).unwrap();
+                let id = edge.to;
+                let i = id.index();
+                let before = self.states.get(i).unwrap();
+                continue while before == .unseen;
+                let event = self.event(program, i, slot);
+                let incoming = slot.incoming(id, slot.apply(id, event, before), edge.kind);
+                if incoming == .conditional {
+                    if self.predecessors.visit(id) {
+                        anchors.push(id);
+                    }
+                    continue;
+                }
+                continue while incoming != .live;
+                let permitted? = drop_effects
+                    .permission(
+                        fc,
+                        body,
+                        graph,
+                        site,
+                        self.plan.paths.as_slice(),
+                        self.aliases.as_slice(),
+                        id,
+                    )! else {
+                    return null;
+                }
+                return null while result.is_some() and result != permitted;
+                result = permitted;
+            }
+        }
+        result
+    }
+}
+
+-- Cache drop classification for explicit projections using the very
+-- same overlay, witnesses and type substitutions as ordinary cleanup.
+fn projected_calls(
+    pt: *PerThread<fc>,
+    body: *BodyIr<>,
+    graph: *Cfg,
+    overlay: *ImplOverlay<>,
+    evidence: *Evidence,
+    out: *drop_effects.DropCalls,
+) -> !VerifyErr void where quote fc: *Fcu {
+    for i in 0usize..body.expr_count() {
+        let id = ExprId.new(i.as(u32)).unwrap();
+        continue while not graph.reachable_including_closures(id);
+        let call? = calls.Call.read(body, id)! else { continue; }
+        let decl? = call.callee else { continue; }
+        let contract = fc.contract_words(decl)! {
+            _ => return error VerifyErr.CfgMalformed,
+        }
+        let words? = contract else { continue; }
+        let width = places.Fact.WIDTH;
+        return error VerifyErr.CfgMalformed while words.len() % width != 0usize;
+        for j in 0usize..words.len() / width {
+            continue while words.get(j * width) != places.Action.drop_outcomes.tag();
+            let item = places.Fact.decode(words.as_slice(), j * width).ok_or(VerifyErr.CfgMalformed)!;
+            continue while out.lookup(id, item.place).is_some();
+            let actual = call.argument(body, item.place.ordinal.as(usize))!;
+            let input = body.ty_of(actual).ok_or(VerifyErr.CfgMalformed)!;
+            let ty? = drop_effects.subject(fc, input, item.place)! else { continue; }
+            let info = evidence.get(pt, overlay, ty)!;
+            out.begin(id, item.place);
+            if not info.traits.needs_drop {
+                return error VerifyErr
+                    .UnconsumedLinear(OwnershipIssue { id: actual }) while info.traits.is_linear;
+                continue;
+            }
+            let shape = Shape.expand(pt, overlay, ty, out.fields.len(), evidence)!;
+            out.fields.extend_from_slice(shape.stack.as_slice());
+            for k in 0usize..shape.nodes.len() {
+                let part = shape.nodes.get(k).unwrap();
+                continue while not part.drops();
+                let selected = witness(body, overlay, part.ty, part.info.traits.has_custom_drop)! {
+                    _ => null,
+                }
+                out
+                    .sites
+                    .push(
+                        CleanupSite {
+                            site_expr: id,
+                            kind: .drop_temporary(actual),
+                            path: part.path,
+                            runs_on_unwind: false,
+                            witness: selected,
+                        },
+                    );
             }
         }
     }

@@ -1,0 +1,292 @@
+--- a/library/builtin/types/optional_ops.fl
++++ b/library/builtin/types/optional_ops.fl
+@@ -21,5 +21,5 @@
+             self match {
+                 value? => pred(value)'call_outcomes,
+-                null => empty_effect(),
++                null => pred'drop_outcomes,
+             };
+     fn is_none_or(self, pred: %c fn(T) -> bool) -> bool
+@@ -29,5 +29,5 @@
+             self match {
+                 value? => pred(value)'call_outcomes,
+-                null => empty_effect(),
++                null => pred'drop_outcomes,
+             };
+     fn contains(self, expected: T) -> bool
+@@ -41,5 +41,5 @@
+         outcomes
+             self match {
+-                _? => empty_effect(),
++                _? => fallback'drop_outcomes,
+                 null => fallback()'call_outcomes,
+             };
+@@ -60,5 +60,5 @@
+             self match {
+                 value? => f(value)'call_outcomes,
+-                null => empty_effect(),
++                null => f'drop_outcomes,
+             };
+     fn map_or(
+@@ -74,6 +74,6 @@
+         outcomes
+             self match {
+-                value? => f(value)'call_outcomes,
+-                null => empty_effect(),
++                value? => f(value)'call_outcomes and default_val'drop_outcomes,
++                null => f'drop_outcomes,
+             };
+     fn map_or_else(
+@@ -89,6 +89,6 @@
+         outcomes
+             self match {
+-                value? => f(value)'call_outcomes,
+-                null => default_fn()'call_outcomes,
++                value? => f(value)'call_outcomes and default_fn'drop_outcomes,
++                null => default_fn()'call_outcomes and f'drop_outcomes,
+             };
+
+@@ -105,5 +105,5 @@
+             self match {
+                 value? => f(value)'call_outcomes,
+-                null => empty_effect(),
++                null => f'drop_outcomes,
+             };
+     fn or_opt(self, fallback: ?T) -> ?T;
+@@ -113,5 +113,5 @@
+         outcomes
+             self match {
+-                _? => empty_effect(),
++                _? => fallback'drop_outcomes,
+                 null => fallback()'call_outcomes,
+             };
+@@ -142,7 +142,7 @@
+                     other match {
+                         right? => combine(left, right)'call_outcomes,
+-                        null => empty_effect(),
++                        null => left'drop_outcomes and combine'drop_outcomes,
+                     },
+-                null => empty_effect(),
++                null => other'drop_outcomes and combine'drop_outcomes,
+             };
+     fn unzip(self) -> Tuple<?A, ?B>
+@@ -183,5 +183,5 @@
+         outcomes
+             self match {
+-                _? => empty_effect(),
++                _? => err'drop_outcomes,
+                 null => err()'call_outcomes,
+             };
+@@ -224,5 +224,5 @@
+             self match {
+                 value? => pred(value)'call_outcomes,
+-                null => empty_effect(),
++                null => pred'drop_outcomes,
+             },
+     =
+@@ -238,5 +238,5 @@
+             self match {
+                 value? => pred(value)'call_outcomes,
+-                null => empty_effect(),
++                null => pred'drop_outcomes,
+             },
+     =
+@@ -266,5 +266,5 @@
+         outcomes
+             self match {
+-                _? => empty_effect(),
++                _? => fallback'drop_outcomes,
+                 null => fallback()'call_outcomes,
+             },
+@@ -295,5 +295,5 @@
+             self match {
+                 value? => f(value)'call_outcomes,
+-                null => empty_effect(),
++                null => f'drop_outcomes,
+             },
+     =
+@@ -315,6 +315,6 @@
+         outcomes
+             self match {
+-                value? => f(value)'call_outcomes,
+-                null => empty_effect(),
++                value? => f(value)'call_outcomes and default_val'drop_outcomes,
++                null => f'drop_outcomes,
+             },
+     =
+@@ -336,6 +336,6 @@
+         outcomes
+             self match {
+-                value? => f(value)'call_outcomes,
+-                null => default_fn()'call_outcomes,
++                value? => f(value)'call_outcomes and default_fn'drop_outcomes,
++                null => default_fn()'call_outcomes and f'drop_outcomes,
+             },
+     {
+@@ -358,5 +358,5 @@
+             self match {
+                 value? => f(value)'call_outcomes,
+-                null => empty_effect(),
++                null => f'drop_outcomes,
+             },
+     =
+@@ -378,5 +378,5 @@
+         outcomes
+             self match {
+-                _? => empty_effect(),
++                _? => fallback'drop_outcomes,
+                 null => fallback()'call_outcomes,
+             },
+@@ -448,7 +448,7 @@
+                     other match {
+                         right? => combine(left, right)'call_outcomes,
+-                        null => empty_effect(),
++                        null => left'drop_outcomes and combine'drop_outcomes,
+                     },
+-                null => empty_effect(),
++                null => other'drop_outcomes and combine'drop_outcomes,
+             },
+     {
+@@ -546,5 +546,5 @@
+         outcomes
+             self match {
+-                _? => empty_effect(),
++                _? => err'drop_outcomes,
+                 null => err()'call_outcomes,
+             },
+--- a/library/builtin/types/error_result_ops.fl
++++ b/library/builtin/types/error_result_ops.fl
+@@ -19,5 +19,5 @@
+             self match {
+                 value! => pred(value)'call_outcomes,
+-                error _ => empty_effect(),
++                error failure => failure'drop_outcomes and pred'drop_outcomes,
+             };
+     fn is_err_and(self, pred: %c fn(E) -> bool) -> bool
+@@ -26,5 +26,5 @@
+         outcomes
+             self match {
+-                _! => empty_effect(),
++                value! => value'drop_outcomes and pred'drop_outcomes,
+                 error failure => pred(failure)'call_outcomes,
+             };
+@@ -51,5 +51,5 @@
+         outcomes
+             self match {
+-                _! => empty_effect(),
++                _! => fallback'drop_outcomes,
+                 error failure => fallback(failure)'call_outcomes,
+             };
+@@ -70,5 +70,5 @@
+             self match {
+                 value! => f(value)'call_outcomes,
+-                error _ => empty_effect(),
++                error _ => f'drop_outcomes,
+             };
+     fn map_err(
+@@ -83,5 +83,5 @@
+         outcomes
+             self match {
+-                _! => empty_effect(),
++                _! => f'drop_outcomes,
+                 error failure => f(failure)'call_outcomes,
+             };
+@@ -98,6 +98,6 @@
+         outcomes
+             self match {
+-                value! => f(value)'call_outcomes,
+-                error _ => empty_effect(),
++                value! => f(value)'call_outcomes and default_val'drop_outcomes,
++                error failure => failure'drop_outcomes and f'drop_outcomes,
+             };
+     fn map_or_else(
+@@ -113,6 +113,6 @@
+         outcomes
+             self match {
+-                value! => f(value)'call_outcomes,
+-                error failure => fallback(failure)'call_outcomes,
++                value! => f(value)'call_outcomes and fallback'drop_outcomes,
++                error failure => fallback(failure)'call_outcomes and f'drop_outcomes,
+             };
+
+@@ -129,5 +129,5 @@
+             self match {
+                 value! => f(value)'call_outcomes,
+-                error _ => empty_effect(),
++                error _ => f'drop_outcomes,
+             };
+     fn or_else(
+@@ -142,5 +142,5 @@
+         outcomes
+             self match {
+-                _! => empty_effect(),
++                _! => f'drop_outcomes,
+                 error failure => f(failure)'call_outcomes,
+             };
+@@ -202,5 +202,5 @@
+             self match {
+                 value! => pred(value)'call_outcomes,
+-                error _ => empty_effect(),
++                error failure => failure'drop_outcomes and pred'drop_outcomes,
+             },
+     =
+@@ -215,5 +215,5 @@
+         outcomes
+             self match {
+-                _! => empty_effect(),
++                value! => value'drop_outcomes and pred'drop_outcomes,
+                 error failure => pred(failure)'call_outcomes,
+             },
+@@ -269,5 +269,5 @@
+         outcomes
+             self match {
+-                _! => empty_effect(),
++                _! => fallback'drop_outcomes,
+                 error failure => fallback(failure)'call_outcomes,
+             },
+@@ -322,5 +322,5 @@
+             self match {
+                 value! => f(value)'call_outcomes,
+-                error _ => empty_effect(),
++                error _ => f'drop_outcomes,
+             },
+     =
+@@ -341,5 +341,5 @@
+         outcomes
+             self match {
+-                _! => empty_effect(),
++                _! => f'drop_outcomes,
+                 error failure => f(failure)'call_outcomes,
+             },
+@@ -362,6 +362,6 @@
+         outcomes
+             self match {
+-                value! => f(value)'call_outcomes,
+-                error _ => empty_effect(),
++                value! => f(value)'call_outcomes and default_val'drop_outcomes,
++                error failure => failure'drop_outcomes and f'drop_outcomes,
+             },
+     =
+@@ -383,6 +383,6 @@
+         outcomes
+             self match {
+-                value! => f(value)'call_outcomes,
+-                error failure => fallback(failure)'call_outcomes,
++                value! => f(value)'call_outcomes and fallback'drop_outcomes,
++                error failure => fallback(failure)'call_outcomes and f'drop_outcomes,
+             },
+     {
+@@ -405,5 +405,5 @@
+             self match {
+                 value! => f(value)'call_outcomes,
+-                error _ => empty_effect(),
++                error _ => f'drop_outcomes,
+             },
+     =
+@@ -424,5 +424,5 @@
+         outcomes
+             self match {
+-                _! => empty_effect(),
++                _! => f'drop_outcomes,
+                 error failure => f(failure)'call_outcomes,
+             },

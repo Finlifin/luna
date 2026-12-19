@@ -28,6 +28,7 @@ pub struct MemoryEffects {
 }
 
 struct Analysis {
+    drop_calls: ?*drop_effects.DropCalls = null,
     frontier: ?ExprId = null,
 
     impl use @memory_flow.origins;
@@ -863,6 +864,59 @@ impl Analysis {
         self.apply_call(graph, id, site, d, .result_view = result_view)
     }
 
+    -- The permission travels with the actual value. It never authorizes
+    -- an unrelated effect of the callee or a drop of a sibling argument.
+    fn instantiate_drop(
+        *self,
+        graph: *DependencyGraph,
+        id: ExprId,
+        site: Call,
+        path: Place,
+    ) -> !VerifyErr void {
+        let body = self.body.*;
+        let actual = site.argument(body, path.ordinal.as(usize))!;
+        let resources = self.output.resources;
+        let planned = if self.drop_calls.* is entries? do { entries.lookup(id, path) } else { null }
+        if planned is known? do {
+            return while known.is_empty();
+        }
+        var projected = false;
+        if self.output.scoped.formal_value(body, actual)! is base? do {
+            let mapped = path.rebase(base, id)!;
+            if mapped.root == .param and mapped.indirect == 0u32 and not mapped.carried {
+                let fact = Fact { action: .drop_outcomes, place: mapped }
+                projected = fact.permits(resources.obligations.as_slice());
+                if projected {
+                    resources.record(fact, id)!;
+                }
+            }
+        }
+        let sites? = planned else {
+            return drop_effects
+                .opaque_drop(resources, self.output.calls, id, false, .projected = projected);
+        }
+        let fields = self.drop_calls.*.unwrap().fields.as_slice();
+        for i in 0usize..sites.len() {
+            let cleanup = sites[i].*;
+            let idx? = cleanup.witness else {
+                drop_effects.opaque_drop(resources, self.output.calls, id, false, .projected = projected)!;
+                continue;
+            }
+            implicit_drop(
+                self.fc.*,
+                body,
+                self.oracle.*,
+                resources,
+                graph,
+                self.output.calls,
+                cleanup,
+                idx,
+                fields,
+                .projected = projected,
+            )!;
+        }
+    }
+
     fn apply_case(
         *self,
         graph: *DependencyGraph,
@@ -1024,6 +1078,10 @@ impl Analysis {
             d.transports_elements and element_origins.scalar(fc.pool, body.ty_of(id).unwrap().core);
         for i in 0usize..d.facts.len() {
             let fact = d.facts.get(i).unwrap();
+            if fact.action == .drop_outcomes {
+                self.instantiate_drop(graph, id, site, fact.place)!;
+                continue;
+            }
             continue while scalar and fact.action == .returned;
             if not results.is_empty() and d.renewed_results.as_slice().contains(fact.place.ref) {
                 continue while fact.action == .returned;
@@ -1208,6 +1266,7 @@ fn run_region(
     region: Region,
     table: *FlowTable,
     work: *Worklist<>,
+    .projected_drops: Slice<Fact> = Slice<Fact>.empty(),
 ) -> !VerifyErr void {
     let body = ctx.body.*;
     let fc = ctx.fc.*;
@@ -1239,8 +1298,16 @@ fn run_region(
             let site = sites[j].*;
             cleanup = table.next.get(j).unwrap();
 
+            var projected = false;
+            if projected_drops.get(j) is permission? do {
+                if permission.action == .drop_outcomes {
+                    projected = true;
+                    ctx.output.resources.record(permission, id, .verified_drop = true)!;
+                }
+            }
             let wi? = site.witness else {
-                drop_effects.opaque_drop(ctx.output.resources, ctx.output.calls, id, true)!;
+                drop_effects
+                    .opaque_drop(ctx.output.resources, ctx.output.calls, id, true, .projected = projected)!;
                 continue;
             }
 
@@ -1254,6 +1321,7 @@ fn run_region(
                 site,
                 wi,
                 paths,
+                .projected = projected,
             )!;
         }
 
@@ -1270,6 +1338,8 @@ fn analyze(
     sites: Slice<CleanupSite>,
     paths: Slice<u32>,
     sig: *Signature,
+    .projected_drops: Slice<Fact> = Slice<Fact>.empty(),
+    .drop_calls: ?*drop_effects.DropCalls = null,
 ) -> !VerifyErr MemoryEffects {
     let bounds = declared(body, .pool = fc.pool)!;
     let id = body.owner.*;
@@ -1309,6 +1379,7 @@ fn analyze(
     }
 
     var ctx = Analysis { fc: fc, body: body, oracle: oracle, output: output, root: cfg.entry.* }
+    ctx.drop_calls = drop_calls;
     let count = body.expr_count();
     if body.flags.*.has_async_effect or body.ops_slice().contains(RawOp.effect_handle.ref) {
         for _ in 0usize..body.locals_slice().len() {
@@ -1404,7 +1475,16 @@ fn analyze(
             ctx.scalar_signature = signature;
         }
     }
-    run_region(ctx.ref, cfg, sites, paths, cfg.regions[0usize].*, table.ref, work.ref)!;
+    run_region(
+        ctx.ref,
+        cfg,
+        sites,
+        paths,
+        cfg.regions[0usize].*,
+        table.ref,
+        work.ref,
+        .projected_drops = projected_drops,
+    )!;
     if ctx.output.resources.missing_return is issue? do {
         sig.missing.extend_from_slice(ctx.output.resources.missing.as_slice());
 

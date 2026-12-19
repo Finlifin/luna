@@ -240,6 +240,7 @@ fn excluded(selected: Slice<Place>, base: Place, arm: ?u32) -> bool {
 }
 
 struct Entry {
+    bindings: Vec<contracts.Binding> = Vec<contracts.Binding>.new(),
     choices: Vec<Place> = Vec<Place>.new(),
     saved: Vec<?ExprId> = Vec<?ExprId>.new(),
     pool: ?*luna_pool.SemanticPool<> = null,
@@ -320,13 +321,13 @@ impl Entry {
             }
             child = parent;
         }
-        var scope = Vec<contracts.Binding>.new();
+        self.bindings.clear();
         while arms.pop() is arm? do {
             let v = BodyExprView<.body = body> { id: graph.parent(arm).unwrap() }
             let .control_flow(.select_arm { scrutinee, plan, ... }) = v else {
                 return error VerifyErr.CfgMalformed;
             }
-            self.choose(body, scrutinee, plan, arm, scope.ref)!;
+            self.choose(body, scrutinee, plan, arm, self.bindings)!;
         }
     }
 

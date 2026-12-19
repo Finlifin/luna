@@ -2142,6 +2142,68 @@ test carried_separation_survives_forwarding_without_authorizing_an_alias {
     repair(7307u16, bad.as_str(), good.as_str());
 }
 
+test declared_destructor_effects_require_the_owned_value {
+    repair(
+        7301u16,
+        "pub fn discard(x:T) where T, outcomes empty_effect() {}",
+        "pub fn discard(x:T) where T, outcomes x'drop_outcomes {}",
+    );
+    let start = "pub fn io() where outcomes system() {} pub fn discard(x:T) where T, outcomes ";
+    let bad = assemble(start, "x'drop_outcomes", " { io(); }");
+    let good = assemble(start, "x'drop_outcomes and system()", " { io(); }");
+    repair(7301u16, bad.as_str(), good.as_str());
+}
+
+test projected_destructor_instantiates_at_the_call {
+    let decl = "pub fn discard(x:T) where T, outcomes x'drop_outcomes {} ";
+    let wrapper = "pub fn relay(y:T) where T, outcomes ";
+    let bad = assemble(decl, wrapper, "empty_effect() { discard(y); }");
+    let good = assemble(decl, wrapper, "y'drop_outcomes { discard(y); }");
+    let inert = assemble(decl, "pub fn bounded() where outcomes empty_effect() ", "{ discard(1u32); }");
+    repair(7301u16, bad.as_str(), good.as_str());
+    repair(7301u16, bad.as_str(), inert.as_str());
+}
+
+test error_payloads_require_distinct_drop_permissions {
+    let head = "pub fn inspect(p:!E T) -> bool where T, E, outcomes p match { ";
+    let tail = " } { p match { _! => true, error _ => false, } }";
+    let both = assemble(head, "v! => v'drop_outcomes, error e => e'drop_outcomes,", tail);
+    let no_ok = assemble(head, "_! => empty_effect(), error e => e'drop_outcomes,", tail);
+    let no_err = assemble(head, "v! => v'drop_outcomes, error _ => empty_effect(),", tail);
+    repair(7301u16, no_ok.as_str(), both.as_str());
+    repair(7301u16, no_err.as_str(), both.as_str());
+}
+
+test cleanup_after_a_join_requires_the_live_predecessors_permission {
+    let head =
+        "pub fn choose(p:?T, q:T) -> &(p match {v? => v'reach, null => q'reach,}) T "
+        "where T, outcomes p match { ";
+    let tail = " } { p match { v? => v, null => q, } }";
+    let bad = assemble(head, "null => q'drop_outcomes, _? => empty_effect(),", tail);
+    let good = assemble(head, "null => empty_effect(), _? => q'drop_outcomes,", tail);
+    repair(7301u16, bad.as_str(), good.as_str());
+}
+
+test calling_a_callback_does_not_project_the_cleanup_of_an_unused_callback {
+    let head = "pub fn run(p:?T,f:%c fn(T)->bool) -> bool where T,c:Type.vars.Closure, outcomes p match { ";
+    let tail = " } { p match { v? => f(v), null => false, } }";
+    let bad = assemble(head, "v? => f(v)'call_outcomes and f'drop_outcomes, null => empty_effect(),", tail);
+    let good = assemble(head, "v? => f(v)'call_outcomes, null => f'drop_outcomes,", tail);
+    repair(7301u16, bad.as_str(), good.as_str());
+}
+
+test cleanup_tracks_outer_bindings_across_nested_matches {
+    let head =
+        "pub fn run(p:?T,other:?T,f:%c fn(T,T)->bool) -> bool where T,c:Type.vars.Closure, "
+        "outcomes p match { left? => other match {right? => f(left,right)'call_outcomes, null => ";
+    let tail =
+        ", }, null => other'drop_outcomes and f'drop_outcomes, } "
+        "{ p match { left? => other match {right? => f(left,right),null => false,},null => false, } }";
+    let bad = assemble(head, "f'drop_outcomes", tail);
+    let good = assemble(head, "left'drop_outcomes and f'drop_outcomes", tail);
+    repair(7301u16, bad.as_str(), good.as_str());
+}
+
 test borrowed_optional_views_preserve_selector_field_and_method_identity {
     let root = "compiler-neo/driver/fixtures/wave5/sysroot";
     let api =
@@ -2191,4 +2253,45 @@ test separation_distinguishes_empty_record_reach_from_an_embedded_alias {
     let bad = assemble("struct Item { index:*u32, } ", accept, "p } accept(p,value); }");
     let good = assemble("struct Item { index:u32, } ", accept, "n } accept(p,value); }");
     repair(7307u16, bad.as_str(), good.as_str());
+}
+
+test concrete_drop_projection_uses_the_selected_destructor_contract {
+    let head = "use builtin.Drop; struct Token {} impl Drop for Token { fn drop(*self) where outcomes ";
+    let tail =
+        " {} } pub fn discard(value:T) where T, outcomes value'drop_outcomes {} "
+        "pub fn check() where outcomes empty_effect() { discard(Token {}); }";
+    let effectful = assemble(head, "system()", tail);
+    let inert = assemble(head, "empty_effect()", tail);
+    repair(
+        7301u16,
+        effectful.as_str(),
+        inert.as_str(),
+        .sysroot = "compiler-neo/driver/fixtures/wave5/sysroot",
+    );
+}
+
+test immutable_moves_keep_their_cleanup_origin {
+    let head = "pub fn discard(x:T,y:T) where T, outcomes x'drop_outcomes";
+    let tail = " { let a=x; let b=a; let c=y; }";
+    let bad = assemble(head, "", tail);
+    let good = assemble(head, " and y'drop_outcomes", tail);
+    repair(7301u16, bad.as_str(), good.as_str());
+}
+
+test every_owned_field_contributes_its_destructor_contract {
+    let root = "compiler-neo/driver/fixtures/wave5/sysroot";
+    let head =
+        "use builtin.Drop; struct A {} struct B {} struct Pair { left:A, right:B, } "
+        "impl Drop for A { fn drop(*self) where outcomes ";
+    let second = " {} } impl Drop for B { fn drop(*self) where outcomes ";
+    let tail =
+        " {} } pub fn discard(x:T) where T, outcomes x'drop_outcomes {} "
+        "pub fn observe(p:*u32, pair:Pair) where outcomes read(p'refcell) { discard(pair); }";
+    let read = assemble(head, "read(self'refcell)", second);
+    let system = assemble(head, "system()", second);
+    let good = assemble(read.as_str(), "read(self'refcell)", tail);
+    let left = assemble(system.as_str(), "read(self'refcell)", tail);
+    let right = assemble(read.as_str(), "system()", tail);
+    repair(7301u16, left.as_str(), good.as_str(), .sysroot = root);
+    repair(7301u16, right.as_str(), good.as_str(), .sysroot = root);
 }

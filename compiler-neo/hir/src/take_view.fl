@@ -27,6 +27,7 @@ pure fn kind_of(text: str) -> ?HirTakeViewKind {
         "refcell" => .take_ref_cell,
         "reach" => .take_reach,
         "call_outcomes" => .take_call_outcomes,
+        "drop_outcomes" => .take_drop_outcomes,
         "call_view" => .take_call_view,
         "tuple_enumerate" => .take_tuple_enumerate,
         "tuple_indexed" => .take_tuple_indexed,

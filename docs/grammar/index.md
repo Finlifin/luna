@@ -50,7 +50,7 @@ let kind = age match {
 const SomeType: Type = some_val'type;
 ```
 
-已有多种 view kind，例如 `bitvec`、`tuple_enumerate`、`multi_deref`、`old`、`cell`、`refcell`、`reach`、`call_outcomes`、`call_view`、`unfold`、`fold`（用于编写 specification）等，扩展空间很大。
+已有多种 view kind，例如 `bitvec`、`tuple_enumerate`、`multi_deref`、`old`、`cell`、`refcell`、`reach`、`call_outcomes`、`drop_outcomes`、`call_view`、`unfold`、`fold`（用于编写 specification）等，扩展空间很大。
 
 目标操作使用 `expr'intrinsic(argument*)`。紧接这种调用的 `.as(T)` 指定操作的输出类型，省略时按 void 处理；这里的 as 不先取得 void 再转换。具体写法与目标检查见 [Intrinsic 与输出类型](../pipeline-projection/intrinsics.md)。
 

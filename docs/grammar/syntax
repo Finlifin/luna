@@ -180,6 +180,7 @@ typed_intrinsic_application -> intrinsic_application.as(expr)
 -- 紧接 intrinsic 调用的 as 指定输出类型；缺省为 void，外围期望类型不替代它。
 reach_view -> expr'reach
 call_outcomes_view -> application'call_outcomes
+drop_outcomes_view -> expr'drop_outcomes
 call_view_projection -> application'call_view
 dyn_cast -> expr.dyn(expr)
 handler_application -> expr.use(expr)

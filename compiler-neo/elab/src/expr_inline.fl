@@ -324,6 +324,7 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
                 or .take_reach
                 or .take_call_view
                 or .take_call_outcomes
+                or .take_drop_outcomes
         {
             let owner = self.input.*.owner(self.source_owner()).ok_or(ElabErr.InvalidDeclaration)!;
             return error ElabErr.InvalidExpression while not owner.modifiers.is_spec

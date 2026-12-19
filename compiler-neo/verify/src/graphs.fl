@@ -45,6 +45,7 @@ impl ResourceGraph {
         .fc: ?*luna_fcu.Fcu<> = null,
         .receiver_read: bool = false,
         .projected: bool = false,
+        .verified_drop: bool = false,
         .created: ?ExprId = null,
         .local: ?LocalIdx = null,
     ) -> !VerifyErr void {
@@ -98,6 +99,7 @@ impl ResourceGraph {
 
         if
             self.explicit.*
+                and not (verified_drop and fact.action == .drop_outcomes)
                 and not (fact.action matches .returned or .separated or .empty)
                 and not fact.permits(self.obligations.as_slice())
         {
@@ -186,7 +188,7 @@ impl ResourceGraph {
         for i in 0usize..self.facts.len() {
             let f = self.facts.get(i).unwrap();
             continue while f.action matches .returned or .empty or .separated or .sub_view or .capability;
-            return 4u8 while f.action == .system_event;
+            return 4u8 while f.action matches .system_event or .drop_outcomes;
             read = true;
             general = general or not (f.place.root matches .param or .env_param);
             modifies = modifies or f.action != .read;

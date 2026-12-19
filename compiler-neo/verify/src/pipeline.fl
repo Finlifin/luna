@@ -74,6 +74,8 @@ fn solve(
             proof.cleanup.sites.as_slice(),
             proof.cleanup.paths.as_slice(),
             proof.sig,
+            .projected_drops = proof.cleanup.projected_drops.as_slice(),
+            .drop_calls = proof.cleanup.drop_calls,
         )!;
     let required =
         callbacks

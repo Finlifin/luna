@@ -595,6 +595,13 @@ fn explicit_cell(
         let source = state.check_place(target)!;
         return state.emit(row, RawOp.mem_spec_unary, pack_sub(3u8, source.raw_u32()), m);
     }
+    if take.kind == .take_drop_outcomes {
+        -- This projection observes a cleanup obligation. It neither invokes
+        -- a callback nor consumes the value being observed.
+        let source = state.check_place(target)!;
+        let packet = pack_sub(6u8, source.raw_u32());
+        return state.emit(row, RawOp.mem_spec_unary, packet, ty(TermId.ty_memory_effect));
+    }
     if take.kind matches .take_call_outcomes or .take_call_view {
         return error state
             .reject(
@@ -1657,4 +1664,23 @@ test ghost_access_is_a_proof_operand_without_a_runtime_load {
     std.panic.assert(not expr_tests.contains(body.ref, RawOp.read_ptr));
     let bad = expr_tests.program("fn f(p:*u32) where requires p.ghost.alignment >= 3 {}", code.ref);
     std.panic.assert(bad matches error ElabErr.InvalidExpression);
+}
+
+test destructor_projection_retains_its_operand_without_a_runtime_drop {
+    var code = 0u16;
+    let body =
+        expr_tests
+            .program("fn discard(value:T) where T, outcomes value'drop_outcomes {}", code.ref)
+            .unwrap();
+    let index = body.contracts.outcomes_exprs.start_usize();
+    let id = ExprId.new(body.extra_slice()[index].*).unwrap();
+    let view = luna_body_ir.BodyExprView<.body = body.ref> { id: id }
+    let .spec_op(.unary { kind: 6u8, operand }) = view else {
+        std.panic.panic("missing destructor projection");
+    }
+    let x = luna_body_ir.BodyExprView<.body = body.ref> { id: operand }
+    std.panic.assert(x matches .local_read(_));
+    let invalid =
+        expr_tests.program("fn project(value:u32) -> MemoryEffect { value'drop_outcomes }", code.ref);
+    std.panic.assert(invalid matches error ElabErr.InvalidExpression);
 }

@@ -260,7 +260,7 @@ fn classify(memory: *MemoryEffects, behavior: *Behavior) {
     for i in 0usize..memory.resources.facts.len() {
         let item = memory.resources.facts.get(i).unwrap();
         item.action match {
-            .system_event => {
+            .system_event or .drop_outcomes => {
                 f.no_free = false;
                 f.no_sync = false;
                 f.no_trap_or_unwind = false;

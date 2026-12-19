@@ -92,7 +92,7 @@ impl HirItemId {
     pub pure fn index(self) -> usize = self.raw_u32().as(usize);
 }
 
--- 全部 13 种源码级 Take View（零通用字符串投影）
+-- 源码级 Take View 使用独立变体，避免通用字符串投影。
 pub enum HirTakeViewKind {
     builtin_sym, -- .sym'builtin（仅 6 内置包绑定层）
     take_reach,
@@ -110,6 +110,7 @@ pub enum HirTakeViewKind {
     type_of,              -- x'type
     multi_deref,          -- p'multi_deref
     dst_deref,            -- p'dst_deref
+    take_drop_outcomes,   -- value'drop_outcomes
 }
 
 derive Clone, Copy, Eq, Ord, Hash, Debug for HirTakeViewKind;
@@ -528,6 +529,7 @@ impl HirTakeViewKind {
             .take_reach => 13u8,
             .take_call_outcomes => 14u8,
             .take_call_view => 15u8,
+            .take_drop_outcomes => 16u8,
         }
     }
 }

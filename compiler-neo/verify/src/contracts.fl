@@ -594,6 +594,13 @@ fn collect(
             let payload = Place { root: .external, ordinal: tag }
             out.push(Fact { action: .capability, place: path, target: payload });
         },
+        .spec_op(.unary { kind: 6u8, operand }) if not requirement => {
+            let path = formal_path(pool, body, operand, bindings)!;
+            return error VerifyErr.CfgMalformed while path.root != .param
+                or path.indirect != 0u32
+                or path.carried;
+            out.push(Fact { action: .drop_outcomes, place: path });
+        },
         .spec_op(.unary { kind: 4u8, operand }) if not requirement => {
             let site = (calls.Call.read(body, operand)!).ok_or(VerifyErr.CfgMalformed)!;
             let callback = site.function.ok_or(VerifyErr.CfgMalformed)!;
@@ -637,8 +644,26 @@ fn collect(
             if op == RawOp.mem_separated
                 and requirement => action(pool, body, id, .separated, left, right, out)!,
         .spec_op(.binary { op, left, right }) if op == RawOp.mem_effect_join => {
-            collect(pool, body, left, out, depth + 1u32, requirement, .bindings = bindings)!;
-            collect(pool, body, right, out, depth + 1u32, requirement, .bindings = bindings)!;
+            collect(
+                pool,
+                body,
+                left,
+                out,
+                depth + 1u32,
+                requirement,
+                .bindings = bindings,
+                .choices = choices,
+            )!;
+            collect(
+                pool,
+                body,
+                right,
+                out,
+                depth + 1u32,
+                requirement,
+                .bindings = bindings,
+                .choices = choices,
+            )!;
         },
 
         _ if requirement => {},

@@ -19,7 +19,7 @@ fn declared(fc: *luna_fcu.Fcu<>, id: luna_base.DeclId) -> !VerifyErr bool {
     return error VerifyErr.CfgMalformed while words.len() % Fact.WIDTH != 0usize;
     for i in 0usize..words.len() / Fact.WIDTH {
         let item = Fact.decode(words.as_slice(), i * Fact.WIDTH).ok_or(VerifyErr.CfgMalformed)!;
-        return true while item.action == .call_outcomes;
+        return true while item.action matches .call_outcomes or .drop_outcomes;
     }
     false
 }

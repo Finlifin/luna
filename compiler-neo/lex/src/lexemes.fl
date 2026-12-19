@@ -100,6 +100,7 @@ test numeric_boundaries {
 }
 
 test quotes_and_views {
+    check_kinds("value'drop_outcomes", [K.ident, K.punct_quote, K.ident]);
     check_kinds("值 {- middle -}'a'b", [K.ident, K.punct_quote, K.ident, K.punct_quote, K.ident]);
     check_kinds("ptr.*'old", [K.ident, K.punct_dot, K.punct_star, K.punct_quote, K.ident]);
     check_kinds(

@@ -118,6 +118,25 @@ fn view_count(hir: *FileHir<>, kind: HirTakeViewKind) -> usize {
     seen
 }
 
+test drop_outcomes_preserves_the_operand_and_has_a_distinct_projection {
+    var pool = StringPool<>.new();
+    let source = "fn observe(value:u32) where outcomes value'drop_outcomes {}";
+    let hir = build(source, pool.ref);
+    std.panic.assert_eq(view_count(hir.ref, .take_drop_outcomes), 1usize);
+    std.panic.assert_eq(view_count(hir.ref, .take_call_outcomes), 0usize);
+    std.panic.assert_eq(HirTakeViewKind.take_drop_outcomes.code(), 16u8);
+    for i in 0usize..hir.node_count() {
+        let node = hir.node(HirNodeId.new(i).unwrap()).unwrap();
+        let view? = node.view else { continue; }
+        std.panic.assert(not view.called and view.output.is_none());
+        std.panic.assert_eq(node.children.len_usize(), 1usize);
+        let operand = hir.edge(node.children, 0usize).unwrap();
+        std.panic.assert_eq(hir.node(operand).unwrap().name, pool.lookup("value"));
+    }
+    let text = dump(hir.ref, pool.ref);
+    std.panic.assert(text.as_str().contains("(take_drop_outcomes "));
+}
+
 test dedicated_view_kinds {
     var pool = StringPool<>.new();
     let source =

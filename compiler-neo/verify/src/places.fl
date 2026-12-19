@@ -257,6 +257,7 @@ enum Action {
     call_outcomes,
     call_argument,
     capability,
+    drop_outcomes,
     returned,
 
     -- A declaration-only template for opaque element provenance.
@@ -284,6 +285,7 @@ impl Action {
             .call_outcomes => 15u32,
             .call_argument => 16u32,
             .capability => 17u32,
+            .drop_outcomes => 18u32,
             .returned => 8u32,
             .element_source => 10u32,
             .repeatable => 11u32,
@@ -306,6 +308,7 @@ impl Action {
             15u32 => .call_outcomes,
             16u32 => .call_argument,
             17u32 => .capability,
+            18u32 => .drop_outcomes,
             8u32 => .returned,
             10u32 => .element_source,
             11u32 => .repeatable,
@@ -339,6 +342,11 @@ impl Fact {
         let action = Action.decode(words[at].*)?;
         let place = Place.decode(words, at + 1usize)?;
         let target = Place.decode(words, at + 5usize)?;
+        return null while action == .drop_outcomes
+            and (place.root != .param
+                or place.indirect != 0u32
+                or place.carried
+                or target != Place.EXTERNAL);
         return null while action == .capability
             and (target.root != .external
                 or luna_body_ir.AccessRequirement.decode(target.ordinal).is_none());
@@ -428,4 +436,26 @@ test carried_view_roundtrips_only_on_formals {
     std.panic.assert_eq(Place.decode(words.as_slice(), 0usize).unwrap(), p);
     words.set(0usize, 256u32 + Root.stack.tag());
     std.panic.assert(Place.decode(words.as_slice(), 0usize).is_none());
+}
+
+test projected_cleanup_roundtrips_only_owned_formal_paths {
+    let at = ExprId.new(1u32).unwrap();
+    let input = Place { root: .param, ordinal: 2u32 }
+    let success = input.payload(0u32, 0u32, at).unwrap();
+    let failure = input.payload(1u32, 0u32, at).unwrap();
+    let declared = Fact { action: .drop_outcomes, place: failure }
+    var data = Vec<u32>.new();
+    declared.encode(data.ref);
+    std.panic.assert_eq(data.get(0usize).unwrap(), 18u32);
+    std.panic.assert_eq(Fact.decode(data.as_slice(), 0usize).unwrap(), declared);
+    std.panic.assert(not declared.covers(Fact { action: .drop_outcomes, place: success }));
+    std.panic.assert(not declared.covers(Fact { action: .system_event, place: Place.EXTERNAL }));
+
+    let stack_slot = Place { root: .stack, ordinal: 0u32 }
+    for invalid in [stack_slot, input.pointee(at).unwrap(), Place.EXTERNAL] {
+        data.clear();
+        let not_owned = Fact { action: .drop_outcomes, place: invalid }
+        not_owned.encode(data.ref);
+        std.panic.assert(Fact.decode(data.as_slice(), 0usize).is_none());
+    }
 }
