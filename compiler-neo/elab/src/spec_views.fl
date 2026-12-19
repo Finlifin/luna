@@ -252,7 +252,17 @@ fn forwarded_view(
         return null while fc.pool.extra_word(sig, 1usize) != 1u32;
         let formal = TermId.from_raw(fc.pool.extra_word(sig, 2usize)?)?;
         return null while fc.pool.tag_of(formal) != RawTermTag.pointer;
-        let path = transparent_path(pt, input.for_decl(selected)?, selected, fuel)?;
+        let file = input.for_decl(selected)?;
+        return null while not file.owner(selected)?.modifiers.is_spec;
+        let path = transparent_path(pt, file, selected, fuel)?;
+        if fc.pool.tag_of(path) == RawTermTag.comptime_call {
+            -- Keep the selected declaration's binder intact. Its symbolic
+            -- projections are relative to this receiver, not to the
+            -- enclosing method's first parameter or type arguments.
+            let args =
+                [selected.raw_u32(), TermId.ty_memory_view.raw_u32(), 0u32, 1u32, receiver.raw_u32()];
+            return fc.pool.intern(RawTermTag.comptime_call, 0u32, args.as_slice());
+        }
         return on_receiver(fc, path, receiver, 0u32);
     }
 

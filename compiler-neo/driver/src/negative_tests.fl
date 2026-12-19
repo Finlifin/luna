@@ -1313,3 +1313,20 @@ test default_effects_do_not_add_borrows_to_closed_interface_inputs {
     let invalid = std.fmt.format("{}{}", borrowed, relay);
     repair(7304u16, invalid.as_str(), valid.as_str());
 }
+
+test nested_inherent_spec_preserves_the_actual_receiver_of_a_trait_projection {
+    let common =
+        "trait Access { spec fn view(*self) -> MemoryView; "
+        "fn get(*self) -> &Self.as(Access).view(self) ?*u32; } "
+        "struct Inner where T :- Access { slot:T, } "
+        "impl Inner<T> where T :- Access { "
+        "spec fn source(*self) -> MemoryView { T.as(Access).view(self.slot) } "
+        "fn read(*self) -> &self.source() ?*u32 { T.as(Access).get(self.slot) } } "
+        "struct Outer where T :- Access { left:Inner<T>, right:Inner<T>, } "
+        "impl Outer<T> where T :- Access { "
+        "spec fn owner(*self) -> MemoryView { self.left.source() } "
+        "pub fn first(*self) -> &self.owner() ?*u32 ";
+    let ok = std.fmt.format("{}{{ self.left.read() }} }}", common);
+    let sibling = std.fmt.format("{}{{ self.right.read() }} }}", common);
+    repair(7304u16, sibling.as_str(), ok.as_str());
+}
