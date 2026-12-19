@@ -709,7 +709,7 @@ fn counter_widget(total_clicks: *u64) -> #widget_wait CoroutineStep {
 test silver_gui_proposal0006_pooled_stack_instances_1000_bounded_pool {
     -- Mount 1,000 concurrent Layer-1 StackInstance widget coroutines on a single
     -- contiguous BoundedStackPool slab via Zero-TLS `.use(pool)`!
-    var pool = BoundedStackPool<16384usize>.new(1024usize)! {
+    var pool = unsafe { BoundedStackPool<16384usize>.new(1024usize) }! {
         _ => {
             check(false);
             return;
@@ -881,7 +881,7 @@ test silver_gui_proposal0006_flagship_10k_control_chain_dashboard {
     --    with mid-flight OSDCU interruption and live TaskTreeSnapshot telemetry.
     -- 3. Render live spring progress into SilverApp's retained LayoutScene
     --    differential patcher + single-pass Instanced Analytic-SDF batcher!
-    var pool = BoundedStackPool<8192usize>.new(2048usize)! {
+    var pool = unsafe { BoundedStackPool<8192usize>.new(2048usize) }! {
         _ => {
             check(false);
             return;

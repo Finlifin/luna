@@ -362,7 +362,7 @@ pub fn main() -> i32 {
     })! { _ => abort() };
 
     let t2 = thread.spawn(|| -> u32 {
-        var bpool = BoundedStackPool<1024usize>.new_default_slab()! { _ => abort() };
+        var bpool = unsafe { BoundedStackPool<1024usize>.new_default_slab() }! { _ => abort() };
         let res = (coro_worker(5u32)# {
             yield_val(v, _k) => { resume (v * 2u32); },
         }).use(bpool.ref);

@@ -1,7 +1,7 @@
 # Issue 0330: Safe `BoundedStackPool<128usize>.new(1)` + `.use(pool)` Triggers Unguarded Heap Stack-Buffer Overflow (`SIGSEGV`) & `GuardedStackPool` Silently Drops Guard Pages on Custom Allocators
 
 - **Severity**: Sev-0 (100% safe heap stack-buffer overflow smashing `SlabHeader` / adjacent heap slots -> `SIGSEGV` at both `-O0` and `-O2`; plus silent removal of `PROT_NONE` guard pages in `GuardedStackPool` on custom allocators / non-x86_64-Linux)
-- **Status**: Open on `dev@c0029b89` (`luna-s1-perf2`)
+- **Status**: Resolved (upgraded `StackPool` to `pub unsafe trait StackPool` with `&self` reachability on `acquire_stack`, gated unguarded `BoundedStackPool.{new, new_default_slab}` behind `unsafe fn` per DR-0018 Option 1a, and made `GuardedStackPool.{new, acquire_stack}` fail explicitly with `StackPoolErr.GuardPageSetupFailed` whenever hardware guard pages cannot be established per DR-0018 Option 1b)
 - **Affected Subsystem**:
   - `library/std/runtime/stack_pool.fl:299-315,408-473` (`BoundedStackPool<slot_bytes>.new` is a 100%-safe constructor allocating contiguous heap slabs with **zero** guard pages, preceded directly by `SlabHeader`)
   - `library/std/runtime/stack_pool.fl:620-719` (`GuardedStackPool.acquire_stack` silently drops `mmap` + `mprotect(PROT_NONE)` guard pages whenever `!is_default_allocator(alloc)` or target is not Linux x86-64, falling back to unguarded `alloc.allocate(layout)` while still reporting `pool.guard_bytes() == 4096`)

@@ -1664,8 +1664,8 @@ impl CustomStackPool {
     }
 }
 
-impl StackPool for CustomStackPool {
-    fn acquire_stack(*self, min_bytes: usize) -> !StackPoolErr StackSlot {
+unsafe impl StackPool for CustomStackPool {
+    fn acquire_stack(*self, min_bytes: usize) -> &self !StackPoolErr StackSlot {
         let default_sz = self.default_bytes.*;
         if self.fixed_cap.* and min_bytes > default_sz {
             return error StackPoolErr.StackSizeOverflow(min_bytes, default_sz);
@@ -2404,7 +2404,7 @@ where
 {
     fn try_create(virtual_clock: bool, slots_per_slab: usize) -> !AllocErr Self {
         let bp_nn: NonNull<u8> = inline if is_default_allocator(alloc) {
-            let bpool = BoundedStackPool<slot_bytes>.new(slots_per_slab)! {
+            let bpool = unsafe { BoundedStackPool<slot_bytes>.new(slots_per_slab) }! {
                 _ => return error AllocErr.OutOfMemory,
             }
             try_alloc_typed<BoundedStackPool<slot_bytes>, A, alloc>(bpool)!.cast<u8>()
