@@ -614,3 +614,173 @@ fn main() -> i32 {
         );
     });
 }
+
+/// Issue #0104: `IoSlice`/`IoSliceMut` must gate `from_raw_parts` behind
+/// `unsafe fn`, carry `&slice`/`&text` reachability through `Slice<u8>` so
+/// dangling local escapes (`E7306`) and stale backing buffers (`E7302`) are
+/// rejected, while preserving Linux `struct iovec` ABI compatibility.
+#[test]
+fn issue_0104_ioslice_reachability_and_unsafe_raw_parts() {
+    with_large_stack(|| {
+        let dir = TempCaseDir::new("0104");
+
+        // 1. Safe `IoSlice.from_raw_parts` and `IoSliceMut.from_raw_parts` rejected (`E2262`).
+        for (name, src) in [
+            (
+                "raw_parts_ro",
+                r#"
+use std.io.IoSlice;
+fn main() -> i32 {
+    let _ = IoSlice.from_raw_parts(0x1000usize, 8usize);
+    0
+}
+"#,
+            ),
+            (
+                "raw_parts_mut",
+                r#"
+use std.io.IoSliceMut;
+fn main() -> i32 {
+    let _ = IoSliceMut.from_raw_parts(0x1000usize, 8usize);
+    0
+}
+"#,
+            ),
+        ] {
+            let (errs, diag) = check_case(dir.path(), name, src);
+            assert!(
+                errs > 0 && diag.contains("E2262"),
+                "case `{name}`: expected E2262, got errs={errs}:\n{diag}"
+            );
+        }
+
+        // 2. Dangling `IoSlice`/`IoSliceMut` escaping local backing buffers rejected (`E7306`).
+        for (name, src) in [
+            (
+                "escape_from_str",
+                r#"
+use std.io.IoSlice;
+use std.string.String;
+fn make_dangling() -> IoSlice {
+    var s = String.from_str("AAAAAAAAAAAAAAAA");
+    IoSlice.from_str(s.as_str())
+}
+fn main() -> i32 {
+    let iov = make_dangling();
+    iov.len().as(i32)
+}
+"#,
+            ),
+            (
+                "escape_from_slice",
+                r#"
+use std.io.IoSlice;
+fn make_dangling() -> IoSlice {
+    var arr = [65u8, 66u8, 67u8, 68u8];
+    IoSlice.from_slice(arr.as_slice())
+}
+fn main() -> i32 {
+    let iov = make_dangling();
+    iov.len().as(i32)
+}
+"#,
+            ),
+            (
+                "escape_mut_from_slice",
+                r#"
+use std.io.IoSliceMut;
+use std.collections.Vec;
+fn make_dangling() -> IoSliceMut {
+    var v = Vec<u8>.new();
+    v.push(65u8);
+    IoSliceMut.from_slice(v.as_slice())
+}
+fn main() -> i32 {
+    let iov = make_dangling();
+    iov.len().as(i32)
+}
+"#,
+            ),
+        ] {
+            let (errs, diag) = check_case(dir.path(), name, src);
+            assert!(
+                errs > 0 && diag.contains("E7306"),
+                "case `{name}`: expected E7306, got errs={errs}:\n{diag}"
+            );
+        }
+
+        // 3. Clearing backing `String` invalidates `Vec<IoSlice>` passed to `write_vectored` (`E7302`).
+        let (errs, diag) = check_case(
+            dir.path(),
+            "stale_vec_ioslice",
+            r#"
+use std.io.IoSlice;
+use std.collections.Vec;
+use std.net.UnixStream;
+use std.string.String;
+
+fn main() -> i32 {
+    var s = String.from_str("AAAAAAAAAAAAAAAA");
+    let iov = IoSlice.from_str(s.as_str());
+    var iovs = Vec<IoSlice>.new();
+    iovs.push(iov);
+    s.clear();
+    let (a, _b) = UnixStream.pair() match {
+        p! => p,
+        error _ => return 1,
+    };
+    let _ = a.write_vectored(iovs.as_slice());
+    0
+}
+"#,
+        );
+        assert!(
+            errs > 0 && diag.contains("E7302"),
+            "expected E7302 on stale Vec<IoSlice> after s.clear(), got errs={errs}:\n{diag}"
+        );
+
+        // 4. Positive O0/O2 roundtrip via `UnixStream.pair()` verifying exact iovec ABI.
+        let ok_src = r#"
+use std.io.{IoSlice, IoSliceMut};
+use std.net.UnixStream;
+use std.string.String;
+
+fn main() -> i32 {
+    let (a, b) = UnixStream.pair() match {
+        p! => p,
+        error _ => return 1,
+    };
+    let s = String.from_str("hello");
+    var tail = [33u8, 63u8];
+    var wiovs = [IoSlice.from_str(s.as_str()), IoSlice.from_slice(tail.as_slice())];
+    let wn = a.write_vectored(wiovs.as_slice()) match {
+        n! => n,
+        error _ => return 2,
+    };
+    if wn != 7usize { return 3; }
+
+    var r1 = [0u8, 0u8, 0u8];
+    var r2 = [0u8, 0u8, 0u8, 0u8];
+    var riovs = [IoSliceMut.from_slice(r1.as_slice()), IoSliceMut.from_slice(r2.as_slice())];
+    let rn = b.read_vectored(riovs.as_slice()) match {
+        n! => n,
+        error _ => return 4,
+    };
+    if rn != 7usize { return 5; }
+    if r1[0usize].* == 104u8 and r1[2usize].* == 108u8 and r2[2usize].* == 33u8 and r2[3usize].* == 63u8 {
+        0
+    } else {
+        6
+    }
+}
+"#;
+        assert_exit_zero(
+            &build_and_run_output(dir.path(), "ok_o0", ok_src, OptimizationLevel::O0),
+            "0104 ok O0",
+        );
+        assert_exit_zero(
+            &build_and_run_output(dir.path(), "ok_o2", ok_src, OptimizationLevel::O2),
+            "0104 ok O2",
+        );
+    });
+}
