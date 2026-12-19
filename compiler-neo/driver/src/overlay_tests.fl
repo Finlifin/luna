@@ -769,3 +769,44 @@ test pointer_view_uses_the_package_that_defines_the_protocol {
     std.panic.assert_eq(failed.diagnostics.len(), 1usize);
     std.panic.assert_eq(failed.diagnostics[0usize].code.*.number, 7301u16);
 }
+
+test implicit_context_construction_keeps_protocol_fields_package_visible {
+    let path = overlay_path("luna-implicit-context");
+    let req = SemanticRequest { path: path.as_str(), sysroot: "compiler-neo/driver/fixtures/wave5/sysroot" }
+    var engine = DriverEngine<>.new(SessionOptions.default_options());
+    let source =
+        "fn value(implicit chosen:u32) -> u32 { chosen } "
+        "fn run() -> u32 { value() + value(.chosen = 1u32) }";
+    engine.set_overlay(req.path, source).unwrap();
+    std.panic.assert_eq(engine.execute_semantic(.check_cmd, req).unwrap().exit_code, 0i32);
+
+    let illegal = "fn leaked(ctx: builtin.Context) -> str { ctx.package_name_val }";
+    engine.set_overlay(req.path, illegal).unwrap();
+    let rejected = engine.execute_semantic(.check_cmd, req).unwrap();
+    std.panic.assert_eq(rejected.exit_code, 1i32);
+    std.panic.assert_eq(rejected.diagnostics[0usize].code.*.number, 2271u16);
+}
+
+test implicit_sources_use_the_actual_call_even_after_multiline_arguments {
+    let path = overlay_path("luna-implicit-site");
+    let req = SemanticRequest { path: path.as_str(), sysroot: "compiler-neo/driver/fixtures/wave5/sysroot" }
+    var engine = DriverEngine<>.new(SessionOptions.default_options());
+    let prefix =
+        "fn with_arg(n:u32, implicit __line__:u32) -> u32 { __line__ }\n"
+        "fn main() -> i32 {\n"
+        "    let a = with_arg(\n"
+        "        5u32);\n"
+        "    let b = builtin.capture_line();\n"
+        "    if a != 3u32 or b != 5u32 { return 1; }\n"
+        "    if builtin.capture_line(.__line__ = 9u32) != 9u32 { return 2; }\n"
+        "    if not builtin.capture_caller(\"main\") { return 3; }\n"
+        "    if not builtin.capture_package(\"standalone\") { return 4; }\n"
+        "    if not builtin.capture_module(\"standalone\") { return 5; }\n"
+        "    if not builtin.capture_file(\"";
+    let suffix = "\") { return 6; } 42 }";
+    let source = std.fmt.format("{}{}{}", prefix, req.path, suffix);
+    engine.set_overlay(req.path, source.as_str()).unwrap();
+    let result = engine.execute_semantic(.run_cmd, req).unwrap();
+    std.panic.assert(result.diagnostics.is_empty());
+    std.panic.assert_eq(result.exit_code, 42i32);
+}

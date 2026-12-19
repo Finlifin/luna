@@ -37,6 +37,7 @@ struct Vm {
     depth: u32 = 0u32,
     spent: u64 = 0u64,
     staged: Vec<reflection.Staged>,
+    implicit_site: ?Tuple<SymId, u32> = null,
     session: ?*meta_session.MetaSession = null,
     saved: ?meta_session.Mark = null,
     projected: Vec<receivers.Loan> = Vec<receivers.Loan>.new(),

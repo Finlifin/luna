@@ -173,9 +173,15 @@ impl:protocol_calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase
         self.finish_steps(n, steps.as_slice(), collected)
     }
 
-    fn call_context(*self, n: HirNode, t: TypeRef, d: ?DeclId) -> !ElabErr ExprId {
+    fn call_context(*self, n: HirNode, t: TypeRef, d: ?DeclId, protocol: DeclId) -> !ElabErr ExprId {
         let decl = self.nominal(t.core).ok_or(ElabErr.InvalidType)!;
         let fields = self.field_names(t)!;
+
+        -- Only these synthetic initializers belong to the selected
+        -- protocol. Do not grant its access rights to the caller or to
+        -- user code in a pass implementation.
+        let definition = self.input.*.for_decl(protocol).ok_or(ElabErr.InvalidDeclaration)!;
+        let at = definition.owner(protocol).ok_or(ElabErr.InvalidDeclaration)!.node;
         var packet = Vec<BodyOperand>.new();
         packet.push(.word(fields.len().as(u32)));
         for i in 0usize..fields.len() {
@@ -189,7 +195,10 @@ impl:protocol_calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase
                 name == "callable_name_val" => input.owner(id).unwrap().name,
                 else => return error ElabErr.InvalidCall,
             }
-            return error ElabErr.TypeMismatch while self.field(t, key)!.t != ty(TermId.ty_str);
+            return error ElabErr.TypeMismatch while self
+                .field(t, key, .constructing = true, .scope = protocol, .access = at)!
+                .t
+                != ty(TermId.ty_str);
             packet.push(.expr(self.emit(n, RawOp.lit_str, value.raw_u32().as(u64), ty(TermId.ty_str))));
         }
         self.packet(n, RawOp.record, .decl(decl), packet.as_slice(), t)
@@ -227,12 +236,20 @@ impl:protocol_calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase
         let sig = self.callable(self.value_type(member).core).ok_or(ElabErr.InvalidCall)!;
         return error ElabErr.InvalidCall while fc.pool.extra_word(sig, 1usize) != 3u32;
 
-        let caller = self.call_context(n, ty(self.signature_term(sig, 2usize)!), self.unit.*.owner.*)!;
-        let target = self.call_context(n, ty(self.signature_term(sig, 3usize)!), callee)!;
-        let site = self.call_context(n, ty(self.signature_term(sig, 4usize)!), null)!;
+        let protocol = call.record.trait_decl;
+        let caller =
+            self.call_context(n, ty(self.signature_term(sig, 2usize)!), self.unit.*.owner.*, protocol)!;
+        let target = self.call_context(n, ty(self.signature_term(sig, 3usize)!), callee, protocol)!;
+        let site = self.call_context(n, ty(self.signature_term(sig, 4usize)!), null, protocol)!;
         let actuals = [caller, target, site];
         let code = self.protocol_apply(n, call, member, actuals.as_slice())!;
-        let proof = self.generator(n, code, mark)! {
+
+        -- Argument checking can advance the diagnostic cursor. Use the
+        -- call's own head, never the last checked argument or pass body.
+        let file = self.input.*;
+        let start = file.span(self.child(n, 0usize)!).start;
+        let site_info = file.hir.source_position(start);
+        let proof = self.generator(n, code, mark, .implicit_site = site_info)! {
             err =>
                 return error self
                     .reject(

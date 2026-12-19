@@ -530,8 +530,13 @@ pub fn eval_code(
     args: Slice<TermId>,
     budget: *VmBudget,
     .root: ?ExprId = null,
+    .implicit_site: ?Tuple<SymId, u32> = null,
 ) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr CodeWitness {
     var vm = Vm.new(pool, budget.*);
+
+    -- Nested comptime calls share the generator's site. A different
+    -- generator gets a fresh VM and cannot observe this invocation.
+    vm.implicit_site = implicit_site;
     let argv = values(args);
     let flags = body.flags.*;
     var bc = bytecode.create(body.owner.*);

@@ -92,6 +92,14 @@ where
         origin: 0u32,
     }
     builder.walk()!;
+    if map.name(file) is path? do {
+        hir.source_name.* = builder.intern(path)!;
+        for i in 0usize..map.line_count(file).unwrap_or(0usize) {
+            let start = map.line(file, i).unwrap().byte_start;
+            break while start > u32.MAX.as(usize) or i >= u32.MAX.as(usize);
+            hir.line_starts.try_push(start.as(u32))!;
+        }
+    }
     for issue in builder.issues {
         emit_diag(issue)#;
     }

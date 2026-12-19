@@ -358,6 +358,11 @@ where
     pub module: ModuleId,
     root: ?HirNodeId,
 
+    -- Source snapshots need not outlive HIR. Keep byte offsets in a
+    -- cold column for line-sensitive call metadata, including CRLF.
+    source_name: ?SymId = null,
+    line_starts: Vec<u32, .A = A, .allocator = allocator>,
+
     -- Candidate spellings are cold metadata for unresolved references.
     -- They never participate in result identity or declaration hashes.
     spellings: Vec<Tuple<ModuleId, SymId>, .A = A, .allocator = allocator>,
@@ -396,6 +401,7 @@ where
             file: file,
             module: module,
             root: null,
+            line_starts: Vec<u32, .A = A, .allocator = alloc>.new(),
             spellings: Vec<Tuple<ModuleId, SymId>, .A = A, .allocator = alloc>.new(),
             unresolved: Vec<Tuple<HirNodeId, ModuleId>, .A = A, .allocator = alloc>.new(),
             origins: Vec<Tuple<usize, u32>, .A = A, .allocator = alloc>.new(),
@@ -430,6 +436,22 @@ where
         }
         let index = luna_base.best_did_you_mean(query, candidates.as_slice())?;
         pool.lookup(candidates[index].*)
+    }
+
+    pub fn source_position(*self, offset: u32) -> ?Tuple<SymId, u32> {
+        let name = self.source_name.*?;
+        var low = 0usize;
+        var high = self.line_starts.len();
+        while low < high {
+            let mid = low + (high - low) / 2usize;
+            if self.line_starts[mid].* <= offset {
+                low = mid + 1usize;
+            } else {
+                high = mid;
+            }
+        }
+        return null while low == 0usize;
+        (name, low.as(u32))
     }
 
     pub fn diag_span(*self, id: HirNodeId) -> ?DiagSpan {

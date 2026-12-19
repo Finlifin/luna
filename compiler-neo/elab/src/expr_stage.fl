@@ -42,6 +42,7 @@ fn evaluate(
     budget: *VmBudget,
     events: *Vec<host.Event>,
     input: UnitInput,
+    site: ?Tuple<SymId, u32>,
 ) -> !ComptimeErr CodeWitness
 where
     quote fc: *Fcu,
@@ -50,7 +51,7 @@ where
     quote body: *BodyIr<>,
 {
     let limit = budget.max_synth_defs.*;
-    eval_code(fc.pool, body, args, budget, .root = root)# {
+    eval_code(fc.pool, body, args, budget, .root = root, .implicit_site = site)# {
         comptime_host_observe(req, k) => {
             let response = host.observe<fc, pt, unit, body>(req, input);
             resume response;
@@ -289,7 +290,13 @@ impl:staged Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         self.emit(n, RawOp.comptime_value, term.raw_u32().as(u64), t)
     }
 
-    fn generator(*self, n: HirNode, root: ExprId, mark: luna_body_ir.BodyMark) -> !ElabErr CodeWitness {
+    fn generator(
+        *self,
+        n: HirNode,
+        root: ExprId,
+        mark: luna_body_ir.BodyMark,
+        .implicit_site: ?Tuple<SymId, u32> = null,
+    ) -> !ElabErr CodeWitness {
         -- A generator runs in a fresh VM frame. It may read immutable
         -- values frozen before this quote. Never replay the surrounding
         -- statements or copy an outer runtime local into the frame.
@@ -319,7 +326,11 @@ impl:staged Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         let body = unit.body.body;
         var events = Vec<host.Event>.new();
         let answer =
-            evaluate<fc, pt, unit, body>(entry, args.as_slice(), budget.ref, events.ref, self.input.*);
+            evaluate<
+                fc,
+                pt,
+                unit,
+                body>(entry, args.as_slice(), budget.ref, events.ref, self.input.*, implicit_site);
         self.unit.*.budgets.steps.* = budget.max_steps;
         self.record_events(events.ref)!;
         answer! {
