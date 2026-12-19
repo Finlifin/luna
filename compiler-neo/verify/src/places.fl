@@ -65,7 +65,7 @@ struct Place {
     path: u64 = 0u64,
 
     -- One bit per step. A dereference and field zero have distinct
-    -- provenance even though both use an all - zero ordinal byte.
+    -- provenance even though both use an zero ordinal.
     indirect: u32 = 0u32,
 
     -- A formal carried view may be empty after specialization.
@@ -81,7 +81,53 @@ struct Place {
 derive Clone, Copy, Eq, Debug for Place;
 
 impl Place {
-    const MAX_DEPTH: u32 = 8u32;
+    -- Four summary words provide 64 path bits and 15 indirection bits.
+    -- Short paths retain the original byte per field. For deeper paths
+    -- use the largest equal-width slots that fit, without losing ordinals.
+    const MAX_DEPTH: u32 = 15u32;
+
+    fn stride(depth: u32) -> u32 {
+        if depth <= 8u32 { 8u32 } else { 64u32 / depth }
+    }
+
+    fn field_from_end(self, offset: u32) -> u32 {
+        let bits = Self.stride(self.depth);
+        let value = self.path.wrapping_shr(bits * offset);
+        builtin.math.bit_and(value, 1u64.wrapping_shl(bits) - 1u64).as(u32)
+    }
+
+    -- Copy a subpath in root-to-leaf order. Narrowing always checks
+    -- each ordinal, including earlier ones in the destination prefix.
+    fn segment(self, skip: u32, count: u32, width: u32, id: ExprId) -> !VerifyErr u64 {
+        return 0u64 while count == 0u32;
+        let bits = Self.stride(self.depth);
+        if bits == width {
+            let value = self.path.wrapping_shr(bits * skip);
+            return value while count + skip == self.depth;
+            return builtin.math.bit_and(value, 1u64.wrapping_shl(bits * count) - 1u64);
+        }
+        var out = 0u64;
+        var i = skip + count;
+        while i > skip {
+            i -= 1u32;
+            let index = self.field_from_end(i);
+            return error VerifyErr.MemoryBudgetExceeded(id) while index.wrapping_shr(width) != 0u32;
+            out = out.wrapping_shl(width) + index.as(u64);
+        }
+        out
+    }
+
+    fn prefix(self, count: u32, id: ExprId) -> !VerifyErr Self {
+        return error VerifyErr.CfgMalformed while count > self.depth;
+        let skip = self.depth - count;
+        Self {
+            root: self.root,
+            ordinal: self.ordinal,
+            depth: count,
+            path: self.segment(skip, count, Self.stride(count), id)!,
+            indirect: self.indirect.wrapping_shr(skip),
+        }
+    }
 
     const EXTERNAL: Self = Self { root: .external, ordinal: 0u32 }
 
@@ -115,11 +161,14 @@ impl Place {
     fn project(self, field: u32, id: ExprId) -> !VerifyErr Self {
         return error VerifyErr
             .MemoryBudgetExceeded(id) while field > 255u32 or self.depth >= Self.MAX_DEPTH;
+        let width = Self.stride(self.depth + 1u32);
+        return error VerifyErr.MemoryBudgetExceeded(id) while field.wrapping_shr(width) != 0u32;
+        let previous = self.segment(0u32, self.depth, width, id)!;
         Self {
             root: self.root,
             ordinal: self.ordinal,
             depth: self.depth + 1u32,
-            path: self.path.wrapping_shl(8u32) + field.as(u64),
+            path: previous.wrapping_shl(width) + field.as(u64),
             indirect: self.indirect.wrapping_shl(1u32),
         }
     }
@@ -151,7 +200,7 @@ impl Place {
             .MemoryBudgetExceeded(id) while count >= self.depth or count >= Self.MAX_DEPTH;
         var rest = self;
         rest.depth = count;
-        rest.path = builtin.math.bit_and(self.path, 1u64.wrapping_shl(count * 8u32) - 1u64);
+        rest.path = self.segment(0u32, count, Self.stride(count), id)!;
         rest.indirect = builtin.math.bit_and(self.indirect, 1u32.wrapping_shl(count) - 1u32);
         rest.rebase(base, id)
     }
@@ -159,11 +208,14 @@ impl Place {
     fn rebase(self, base: Self, id: ExprId) -> !VerifyErr Self {
         let depth = base.depth + self.depth;
         return error VerifyErr.MemoryBudgetExceeded(id) while depth > Self.MAX_DEPTH;
+        let width = Self.stride(depth);
+        let start = base.segment(0u32, base.depth, width, id)!;
+        let end = self.segment(0u32, self.depth, width, id)!;
         Self {
             root: base.root,
             ordinal: base.ordinal,
             depth: depth,
-            path: base.path.wrapping_shl(8u32 * self.depth) + self.path,
+            path: start.wrapping_shl(width * self.depth) + end,
             indirect: base.indirect.wrapping_shl(self.depth) + self.indirect,
             projection: if base.projection.is_none() {
                 self.projection
@@ -180,9 +232,17 @@ impl Place {
         return false while self.root != other.root
             or self.ordinal != other.ordinal
             or self.depth > other.depth;
-        self.depth == 0u32
-            or (other.path.wrapping_shr((other.depth - self.depth) * 8u32) == self.path
-                and other.indirect.wrapping_shr(other.depth - self.depth) == self.indirect)
+        return true while self.depth == 0u32;
+        let skip = other.depth - self.depth;
+        return false while other.indirect.wrapping_shr(skip) != self.indirect;
+        let width = Self.stride(self.depth);
+        if width == Self.stride(other.depth) {
+            return other.path.wrapping_shr(skip * width) == self.path;
+        }
+        for i in 0u32..self.depth {
+            return false while self.field_from_end(i) != other.field_from_end(i + skip);
+        }
+        true
     }
 
     fn overlaps(self, other: Self) -> bool = self.covers(other) or other.covers(self);
@@ -195,20 +255,21 @@ impl Place {
     }
 
     fn encode(self, out: *Vec<u32>) {
-        -- Reserve eight bits for the dereference mask. The upper
+        -- Mask bits 8..15 use the spare root bits 9..16. The upper
         -- halves of the root and metadata words carry the high four
         -- steps, preserving the existing encoding for shorter paths.
         out
             .push(
                 self.root.tag()
                     + self.carried.select(256u32, 0u32)
+                    + self.indirect'bitvec[8..15].as(u32).wrapping_shl(9u32)
                     + self.path'bitvec[48..64].as(u32).wrapping_shl(16u32),
             );
         out.push(self.ordinal);
         out
             .push(
                 self.depth
-                    + self.indirect.wrapping_shl(8u32)
+                    + self.indirect'bitvec[0..8].as(u32).wrapping_shl(8u32)
                     + self.path'bitvec[32..48].as(u32).wrapping_shl(16u32),
             );
         out.push(self.path'bitvec[0..32].as(u32));
@@ -217,23 +278,24 @@ impl Place {
     fn decode(words: Slice<u32>, at: usize) -> ?Self {
         return null while at > words.len() or words.len() - at < 4usize;
         let first = words[at].*;
-        return null while first'bitvec[9..16].as(u32) != 0u32;
         let root = Root.decode(first'bitvec[0..8].as(u32))?;
         let carried = first'bitvec[8..9].as(u32) != 0u32;
         return null while carried and root != .param;
         let packed = words[at + 2usize].*;
         let depth = packed'bitvec[0..8].as(u32);
-        let indirect = packed'bitvec[8..16].as(u32);
+        let indirect = packed'bitvec[8..16].as(u32) + first'bitvec[9..16].as(u32).wrapping_shl(8u32);
         let path =
             words[at + 3usize].*.as(u64)
                 + packed'bitvec[16..32].as(u64).wrapping_shl(32u32)
                 + first'bitvec[16..32].as(u64).wrapping_shl(48u32);
         return null while depth > Self.MAX_DEPTH or indirect.wrapping_shr(depth) != 0u32;
+        let width = Self.stride(depth);
+        let mask = 1u64.wrapping_shl(width) - 1u64;
         for i in 0u32..depth {
             return null while builtin.math.bit_and(indirect.wrapping_shr(i), 1u32) != 0u32
-                and builtin.math.bit_and(path.wrapping_shr(8u32 * i), 255u64) > 1u64;
+                and builtin.math.bit_and(path.wrapping_shr(width * i), mask) > 1u64;
         }
-        return null while (depth < Self.MAX_DEPTH and path.wrapping_shr(8u32 * depth) != 0u64);
+        return null while (width * depth < 64u32 and path.wrapping_shr(width * depth) != 0u64);
         Self {
             root: root,
             ordinal: words[at + 1usize].*,
@@ -458,4 +520,30 @@ test projected_cleanup_roundtrips_only_owned_formal_paths {
         not_owned.encode(data.ref);
         std.panic.assert(Fact.decode(data.as_slice(), 0usize).is_none());
     }
+}
+
+test dense_projection_steps_roundtrip_without_aliasing_dereferences {
+    let id = ExprId.new(0u32).unwrap();
+    let root = Place { root: .param, ordinal: 1u32 }
+    let prefix = root.pointee(id).unwrap().project(3u32, id).unwrap();
+    let sibling = root.project(0u32, id).unwrap().project(3u32, id).unwrap();
+    var nested = prefix;
+    var words = Vec<u32>.new();
+    for i in 2u32..15u32 {
+        nested = nested.project(i, id).unwrap();
+        std.panic.assert(prefix.covers(nested) and not sibling.covers(nested));
+        std.panic.assert_eq(nested.prefix(2u32, id).unwrap(), prefix);
+        std.panic.assert_eq(nested.tail(i - 1u32, prefix, id).unwrap(), nested);
+        std.panic.assert_eq(nested.field_from_end(0u32), i);
+        words.truncate(0usize);
+        nested.encode(words.ref);
+        std.panic.assert_eq(words.len(), 4usize);
+        std.panic.assert_eq(Place.decode(words.as_slice(), 0usize).unwrap(), nested);
+    }
+    std.panic.assert(nested.pointee(id) matches error VerifyErr.MemoryBudgetExceeded(_));
+    let short = nested.prefix(8u32, id).unwrap();
+    std.panic.assert(short.project(128u32, id) matches error VerifyErr.MemoryBudgetExceeded(_));
+    let first = words.get(0usize).unwrap();
+    words.set(0usize, first + 512u32);
+    std.panic.assert(Place.decode(words.as_slice(), 0usize).is_none());
 }

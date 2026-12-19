@@ -2295,3 +2295,15 @@ test every_owned_field_contributes_its_destructor_contract {
     repair(7301u16, left.as_str(), good.as_str(), .sysroot = root);
     repair(7301u16, right.as_str(), good.as_str(), .sysroot = root);
 }
+
+test borrowed_payload_read_crosses_the_byte_path_boundary {
+    let head =
+        "struct Leaf { payload:i32, } struct N0 { next:?Leaf, } "
+        "struct N1 { inner:N0, } struct N2 { inner:N1, } struct N3 { inner:N2, } "
+        "struct N4 { inner:N3, } struct N5 { inner:N4, } "
+        "pub fn val(p:*N5)->i32 where outcomes ";
+    let tail = " { p.inner.inner.inner.inner.inner.next match { x? => x.payload.*, null => 0i32, } }";
+    let bad = assemble(head, "empty_effect()", tail);
+    let good = assemble(head, "read(p)", tail);
+    repair(7301u16, bad.as_str(), good.as_str());
+}

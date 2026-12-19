@@ -637,13 +637,13 @@ fn subject(fc: *Fcu<>, base: TypeRef, path: Place) -> !VerifyErr ?TypeRef {
     var left = path.depth;
     while left > 0u32 {
         left -= 1u32;
-        let field = path.path.wrapping_shr(left * 8u32)'bitvec[0..8].as(usize);
+        let field = path.field_from_end(left).as(usize);
         let tag = fc.pool.tag_of(fc.pool.callback_base(ty.core));
         var index = field;
         if tag matches .optional or .error_qualified {
             return null while left == 0u32;
             left -= 1u32;
-            return null while path.path.wrapping_shr(left * 8u32)'bitvec[0..8].as(u32) != 0u32;
+            return null while path.field_from_end(left) != 0u32;
             if tag == .optional {
                 return null while field != 1usize;
                 index = 0usize;

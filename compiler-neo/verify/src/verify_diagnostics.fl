@@ -207,14 +207,14 @@ impl Context {
                 continue;
             }
 
-            let k = p.path.wrapping_shr(depth * 8u32)'bitvec[0..8].as(usize);
+            let k = p.field_from_end(depth).as(usize);
             let entry = self.field(ty, k);
             let (field, next, unary) = entry.unwrap_or((SymId.empty, TermId.ty_any, false));
             if unary and depth != 0u32 {
                 let position = depth - 1u32;
                 if
                     builtin.math.bit_and(p.indirect.wrapping_shr(position), 1u32) == 0u32
-                        and p.path.wrapping_shr(position * 8u32)'bitvec[0..8].as(u32) == 0u32
+                        and p.field_from_end(position) == 0u32
                 {
                     depth = position;
                 }

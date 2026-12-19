@@ -137,7 +137,7 @@ fn receiver_term(pool: *SemanticPool<>, path: Place) -> !VerifyErr TermId {
     var depth = path.depth;
     while depth > 0u32 {
         depth -= 1u32;
-        let field = path.path.wrapping_shr(depth * 8u32)'bitvec[0..8].as(u32);
+        let field = path.field_from_end(depth);
         let indirect = path.indirect.wrapping_shr(depth)'bitvec[0..1].as(u32) != 0u32;
         let part = [actual.raw_u32(), if indirect { u32.MAX - field } else { field }];
         actual = pool.intern(luna_pool.RawTermTag.runtime_field, 0u32, part.as_slice());

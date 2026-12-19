@@ -234,7 +234,7 @@ fn excluded(selected: Slice<Place>, base: Place, arm: ?u32) -> bool {
     for i in 0usize..selected.len() {
         let path = selected[i].*;
         continue while path.depth != base.depth + 1u32 or not base.covers(path);
-        return path.path'bitvec[0..8].as(u32) != tag;
+        return path.field_from_end(0u32) != tag;
     }
     false
 }

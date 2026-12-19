@@ -566,14 +566,14 @@ impl Analysis {
         while left != 0u32 {
             let head = left - 1u32;
             break while builtin.math.bit_and(path.indirect.wrapping_shr(head), 1u32) != 0u32;
-            let index = path.path.wrapping_shr(8u32 * head)'bitvec[0..8].as(u32);
+            let index = path.field_from_end(head);
             let v = BodyExprView<.body = body> { id: value }
             v match {
                 .aggregate(.variant { decl: _, index: tag, fields }) => {
                     break while left < 2u32;
                     return null while tag != index;
                     left -= 2u32;
-                    let field = path.path.wrapping_shr(8u32 * left)'bitvec[0..8].as(usize);
+                    let field = path.field_from_end(left).as(usize);
                     value = extra_expr(body, fields, field)!;
                 },
                 .aggregate(.record { decl: _, fields }) => {
@@ -669,23 +669,14 @@ impl Analysis {
                 continue while builtin.math.bit_and(path.indirect.wrapping_shr(suffix), 1u32) == 0u32;
 
                 -- A cell projection describes the slot itself.
-                break while builtin.math.bit_and(path.path.wrapping_shr(suffix * 8u32), 255u64) != 0u64;
+                break while path.field_from_end(suffix) != 0u32;
 
                 -- Loading a pointer through a local consumes only the
                 -- dereference. Retain the fields leading to the pointer
                 -- on intact inputs. A repacked value already carries its
                 -- component origins directly.
                 let consumed = suffix + 1u32;
-                let field = Place {
-                    root: path.root,
-                    ordinal: path.ordinal,
-                    depth: path.depth - consumed,
-                    path: if consumed == path.depth {
-                        0u64
-                    } else {
-                        path.path.wrapping_shr(consumed * 8u32)
-                    },
-                }
+                let field = path.prefix(path.depth - consumed, id)!;
                 let sources = graph.origins(.local(local), id, .component = field)!;
                 if sources.is_empty() {
                     -- An opaque descriptor can carry a dependency even
