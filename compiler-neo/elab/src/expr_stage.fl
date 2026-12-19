@@ -98,6 +98,7 @@ fn open_comptime_call(
     mark: luna_body_ir.BodyMark,
     bindings: *Vec<ExprId>,
     .selector: bool = false,
+    .open_receiver: bool = false,
 ) -> bool {
     -- Track explicit producer edges. A second, unquoted read of the
     -- same slot still requires a runtime value.
@@ -113,7 +114,7 @@ fn open_comptime_call(
         }
     }
 
-    var dependent = false;
+    var dependent = open_receiver;
     var open_quote = false;
     for i in mark.expr_len..body.expr_count() {
         let id = ExprId.new(i.as(u32)).unwrap();
@@ -149,6 +150,9 @@ fn open_comptime_call(
             },
             .constant(.type_value(t) or .comptime_value(t)) => {
                 dependent = dependent or not luna_pool.all_closed(fc.pool, [t.core].as_slice());
+            },
+            .residual(_) if fc.pool.tag_of(body.ty_of(id).unwrap().core) != .lift_op => {
+                dependent = true;
             },
             -- An impl quote is supplied by the receiver. Its bound
             -- identity can occur directly as a term, without a local
@@ -264,6 +268,7 @@ impl:staged Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         n: HirNode,
         root: ExprId,
         mark: luna_body_ir.BodyMark,
+        .open_receiver: bool = false,
         .failure: luna_base.DiagCode = luna_base.diag_codes.E2501,
         .at: ?luna_base.DiagSpan = null,
     ) -> !ElabErr ExprId {
@@ -272,8 +277,14 @@ impl:staged Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         return root while self.checking_inline.*;
         var bindings = Vec<ExprId>.new();
         if
-            open_comptime_call(fc, self.unit.*.body.body, mark, bindings.ref)
-                and not self.fixed_projection(root, mark).unwrap_or(false)
+            open_comptime_call(
+                fc,
+                self.unit.*.body.body,
+                mark,
+                bindings.ref,
+                .open_receiver = open_receiver,
+            )
+                and (open_receiver or not self.fixed_projection(root, mark).unwrap_or(false))
         {
             return self.emit(n, RawOp.residual_comptime, root.raw_u32().as(u64), t);
         }

@@ -1114,3 +1114,21 @@ test tuple_domain_follows_only_required_operands_of_a_boolean_guard {
     std.panic.assert(loop_source(either) matches error ElabErr.InvalidType);
     std.panic.assert(loop_source(outside) matches error ElabErr.InvalidType);
 }
+
+test static_methods_with_an_open_receiver_are_checked_before_folding {
+    let api =
+        "impl Product<.Es = Es> where Es:Types<Type> { "
+        "pub pure comptime fn width()->usize { 1usize } "
+        "pub pure comptime fn Slot(i:usize)->Type { u8 } } ";
+    let good =
+        "fn read(comptime i:usize)->usize where T:Type, requires Type.predicates.is_tuple(T) "
+        "{ T.width() + Type.size_of(T.Slot(i)) }";
+    let open = loop_source(std.fmt.format("{}{}", api, good).as_str()).unwrap();
+    std.panic.assert(expr_tests.contains(open.ref, RawOp.residual_comptime));
+    let bad =
+        "fn read(i:usize)->usize where T:Type, requires Type.predicates.is_tuple(T) "
+        "{ Type.size_of(T.Slot(i)) }";
+    std.panic.assert(loop_source(std.fmt.format("{}{}", api, bad).as_str()) matches error _);
+    let unknown = "fn read()->usize where T:Type { T.width() }";
+    std.panic.assert(loop_source(std.fmt.format("{}{}", api, unknown).as_str()) matches error _);
+}

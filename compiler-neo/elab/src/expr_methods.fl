@@ -25,6 +25,10 @@ struct Invocation {
     subject: ?TypeRef = null,
     by_ref: bool = false,
     dynamic: bool = false,
+
+    -- A shape proof permits signature checking before the receiver's
+    -- actual constructor arguments are available to the VM.
+    open_receiver: bool = false,
 }
 
 derive Copy, Clone for Invocation;
@@ -891,8 +895,12 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
 
             return Invocation { callee: method, receiver: receiver, by_ref: by_ref, subject: t }
         }
-        let contract_member = (self.checking_contract.* or self.checking_inline.*) and receiver.is_none();
-        if self.phase() == .comptime_phase or contract_member {
+        let static_member =
+            receiver.is_none()
+                and (self.checking_contract.*
+                    or self.checking_inline.*
+                    or not luna_pool.all_closed(fc.pool, [t.core].as_slice()));
+        if self.phase() == .comptime_phase or static_member {
             var binder = Binder.open(fc, self.input.*, self.source_owner())!;
 
             if infra_inherent.tentative(binder.ref, t.core, name)! is id? do {
@@ -927,7 +935,13 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                 let member = Inherent { id: id, parent: parent, inputs: inputs }
                 let method = self.inherent_callee(n, member.ref, selected)!;
 
-                return Invocation { callee: method, receiver: receiver, by_ref: true, subject: selected }
+                return Invocation {
+                    callee: method,
+                    receiver: receiver,
+                    by_ref: true,
+                    subject: selected,
+                    open_receiver: proof matches .category(_),
+                }
             }
         }
 

@@ -1401,6 +1401,7 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                             n,
                             call,
                             mark,
+                            .open_receiver = selected.open_receiver,
                             .failure = luna_base.diag_codes.E2502,
                             .at = self.input.*.span(candidate),
                         );
