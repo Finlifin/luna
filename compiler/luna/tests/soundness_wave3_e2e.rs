@@ -439,7 +439,7 @@ pub fn main() -> i32 {
     }
 
     let lazy = wrap_lazy(|| -> i32 { x + y });
-    let r2 = lazy.force().*;
+    let r2 = lazy.force_copy();
     if r2 != 42i32 {
         return 2i32;
     }

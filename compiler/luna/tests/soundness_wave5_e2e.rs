@@ -552,7 +552,7 @@ fn wrap_lazy(f: %c fn() -> T) -> LazyLock<T, c> where T: Type, c: Type.vars.Clos
 }
 pub fn main() -> i32 {
     let r = Rc<i32>.new(42);
-    let lz = wrap_lazy(|| -> i32 { r.as_ptr().* });
+    let lz = wrap_lazy(|| -> i32 { r.get() });
     require_send(lz);
     0
 }

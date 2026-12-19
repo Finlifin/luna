@@ -1333,3 +1333,272 @@ fn main() -> i32 {
         );
     });
 }
+
+/// Issue #0201: `std.sync.stm` must retain `TVarCell<T>` via atomic refcounting
+/// across active `Tx.reads`/`Tx.writes` so dropping a local `TVar` inside
+/// `atomically` cannot cause heap UAF, double-free, or address-reuse type
+/// confusion (`SIGSEGV`).
+#[test]
+fn issue_0201_stm_refcounted_tvar_cell_prevents_uaf_and_type_confusion() {
+    with_large_stack(|| {
+        let dir = TempCaseDir::new("0201");
+
+        let src = r#"
+use std.sync.{Send, Sync};
+use std.mem.Box;
+use std.sync.stm.{StmErr, TVar, Tx, atomically};
+use std.sync.atomics.{AtomicOrdering, AtomicU32, static_atomic_u32};
+
+static DROPS: AtomicU32 = static_atomic_u32(0u32);
+
+struct TrackBox {
+    b: Box<i32>,
+}
+
+impl Clone for TrackBox {
+    fn clone(*self) -> Self {
+        TrackBox { b: Box<i32>.new(self.b.get()) }
+    }
+}
+
+impl Drop for TrackBox {
+    fn drop(*self) {
+        let _ = DROPS.fetch_add(1u32, AtomicOrdering.relaxed);
+    }
+}
+
+impl Send for TrackBox {}
+impl Sync for TrackBox {}
+
+struct FakeWords {
+    w0: usize,
+    w1: usize,
+    w2: usize,
+}
+derive Clone, Copy for FakeWords;
+impl Send for FakeWords {}
+impl Sync for FakeWords {}
+
+struct RealBox {
+    bx: Box<u64>,
+}
+impl Clone for RealBox {
+    fn clone(*self) -> Self {
+        RealBox { bx: Box<u64>.new(self.bx.get()) }
+    }
+}
+impl Send for RealBox {}
+impl Sync for RealBox {}
+
+fn main() -> i32 {
+    let d_before = DROPS.load(AtomicOrdering.acquire);
+    let r = atomically(|tx: *Tx| -> !StmErr i32 {
+        do {
+            let local_tv = TVar<TrackBox>.new(TrackBox { b: Box<i32>.new(111) });
+            tx.write(local_tv.ref, TrackBox { b: Box<i32>.new(222) })!;
+        };
+        42
+    });
+    let d_after = DROPS.load(AtomicOrdering.acquire);
+    if r != 42 or (d_after - d_before) != 2u32 {
+        return 1;
+    }
+
+    let r2 = atomically(|tx: *Tx| -> !StmErr u64 {
+        do {
+            let tv1 = TVar<FakeWords>.new(FakeWords { w0: 1usize, w1: 2usize, w2: 3usize });
+            tx.write(tv1.ref, FakeWords { w0: 0x4141414141414141usize, w1: 8usize, w2: 8usize })!;
+        };
+        let tv2 = TVar<RealBox>.new(RealBox { bx: Box<u64>.new(99u64) });
+        let got = tx.read(tv2.ref)!;
+        got.bx.get()
+    });
+    if r2 != 99u64 { 2 } else { 0 }
+}
+"#;
+        assert_exit_zero(
+            &build_and_run_output(dir.path(), "stm_o0", src, OptimizationLevel::O0),
+            "0201 stm O0",
+        );
+        assert_exit_zero(
+            &build_and_run_output(dir.path(), "stm_o2", src, OptimizationLevel::O2),
+            "0201 stm O2",
+        );
+    });
+}
+
+/// Issues #0071, #0175, #0189, #0210:
+/// - `Rc.{as_ptr, with_ref}` require `unsafe`; safe code uses `RcRef<T>`,
+///   `get`, `clone_inner`, or unique `get_mut` (invalidated by `Rc.clone` with
+///   `E7302`, matching `Arc`).
+/// - `Mutex.get_mut`, `RwLock.get_mut`, `RwLockReadGuard.as_ptr`,
+///   `OnceLock.{take, get, get_or_init, get_or_try_init, with_ref}`, and
+///   `LazyLock.{force, get, with_ref}` require `unsafe`; safe read-only value
+///   accessors work without `unsafe`.
+#[test]
+fn issue_0071_0175_0189_0210_rc_and_locks_shared_mut_safety() {
+    with_large_stack(|| {
+        let dir = TempCaseDir::new("rc_locks");
+
+        let unsafe_cases: &[(&str, &str)] = &[
+            (
+                "rc_as_ptr",
+                r#"
+use std.mem.Rc;
+fn main() -> i32 {
+    let r = Rc<i32>.new(10);
+    r.as_ptr().*
+}
+"#,
+            ),
+            (
+                "rc_with_ref",
+                r#"
+use std.mem.Rc;
+fn main() -> i32 {
+    let r = Rc<i32>.new(10);
+    r.with_ref(|p: *i32| -> i32 { p.* })
+}
+"#,
+            ),
+            (
+                "mutex_get_mut",
+                r#"
+use std.sync.Mutex;
+fn main() -> i32 {
+    let m = Mutex<i32>.new(10);
+    m.get_mut().* = 20;
+    0
+}
+"#,
+            ),
+            (
+                "rwlock_get_mut",
+                r#"
+use std.sync.RwLock;
+fn main() -> i32 {
+    let rw = RwLock<i32>.new(10);
+    rw.get_mut().* = 20;
+    0
+}
+"#,
+            ),
+            (
+                "rwlock_read_guard_as_ptr",
+                r#"
+use std.sync.RwLock;
+fn main() -> i32 {
+    let rw = RwLock<i32>.new(10);
+    let g = rw.read();
+    g.as_ptr().* = 20;
+    0
+}
+"#,
+            ),
+            (
+                "oncelock_take",
+                r#"
+use std.sync.OnceLock;
+fn main() -> i32 {
+    let c = OnceLock<i32>.new();
+    let _ = c.set(10);
+    let _ = c.take();
+    0
+}
+"#,
+            ),
+            (
+                "oncelock_get",
+                r#"
+use std.sync.OnceLock;
+fn main() -> i32 {
+    let c = OnceLock<i32>.new();
+    let _ = c.set(10);
+    let _ = c.get();
+    0
+}
+"#,
+            ),
+            (
+                "lazylock_force",
+                r#"
+use std.sync.LazyLock;
+fn main() -> i32 {
+    let l = LazyLock<i32, _>.new(|| -> i32 { 10 });
+    l.force().* = 20;
+    0
+}
+"#,
+            ),
+        ];
+
+        for (name, src) in unsafe_cases {
+            let (errs, diag) = check_case(dir.path(), name, src);
+            assert!(
+                errs > 0 && diag.contains("E2262"),
+                "case `{name}`: expected E2262, got errs={errs}:\n{diag}"
+            );
+        }
+
+        // `Rc.get_mut()` pointer invalidated by `Rc.clone()` (`E7302`).
+        let (errs, diag) = check_case(
+            dir.path(),
+            "rc_get_mut_clone_invalidated",
+            r#"
+use std.mem.Rc;
+fn main() -> i32 {
+    let r = Rc<i32>.new(10);
+    let p? = r.get_mut() else { return 1; }
+    let r2 = r.clone();
+    p.* = 55;
+    let _ = r2.get();
+    0
+}
+"#,
+        );
+        assert!(
+            errs > 0 && diag.contains("E7302"),
+            "expected E7302 when using Rc.get_mut() after Rc.clone(), got errs={errs}:\n{diag}"
+        );
+
+        // Positive O0/O2: safe `RcRef`, `Rc.get_mut` when unique, `RwLockReadGuard.get`,
+        // `OnceLock.{get_copy, into_inner}`, `LazyLock.force_copy`.
+        let ok_src = r#"
+use std.mem.Rc;
+use std.sync.{LazyLock, OnceLock, RwLock};
+
+fn main() -> i32 {
+    let r = Rc<i32>.new(10);
+    r.get_mut() match {
+        p? => { p.* = 25; },
+        null => return 1,
+    };
+    let r2 = r.clone();
+    if r.get_mut().is_some() { return 2; }
+    let view = r2.as_ref();
+    if view.get() != 25 { return 3; }
+
+    let rw = RwLock<i32>.new(7);
+    let rg = rw.read();
+    if rg.get() != 7 { return 4; }
+
+    let cell = OnceLock<i32>.new();
+    let _ = cell.set(9);
+    if cell.get_copy().unwrap_or(0) != 9 { return 5; }
+    if cell.into_inner().unwrap_or(0) != 9 { return 6; }
+
+    let lz = LazyLock<i32, _>.new(|| -> i32 { 11 });
+    if lz.force_copy() != 11 { return 7; }
+    0
+}
+"#;
+        assert_exit_zero(
+            &build_and_run_output(dir.path(), "ok_o0", ok_src, OptimizationLevel::O0),
+            "rc_locks ok O0",
+        );
+        assert_exit_zero(
+            &build_and_run_output(dir.path(), "ok_o2", ok_src, OptimizationLevel::O2),
+            "rc_locks ok O2",
+        );
+    });
+}

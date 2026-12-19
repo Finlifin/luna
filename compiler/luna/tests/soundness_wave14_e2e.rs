@@ -377,7 +377,7 @@ fn rwlock_read_return(rw: *RwLock<i32>) -> i32 {
     }# {
         ping() => {
             let r2 = rw.read();
-            return r2.as_ptr().*;
+            return r2.get();
         },
     }
 }

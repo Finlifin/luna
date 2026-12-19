@@ -352,9 +352,9 @@ use std.mem.Box;
 pub fn main() -> i32 {
     var cell = OnceLock<Box<i32>>.new();
     let _ = cell.set(Box<i32>.new(11));
-    let p_box? = cell.get() else { return 0; };
+    let p_box? = unsafe { cell.get() } else { return 0; };
     let p_val = p_box.as_ptr();
-    let _ = cell.take();
+    let _ = unsafe { cell.take() };
     p_val.*
 }
 "#,
@@ -367,7 +367,7 @@ use std.sync.OnceLock;
 fn make_dangling() -> ?*i32 {
     var cell = OnceLock<i32>.new();
     let _ = cell.set(42);
-    cell.with_ref(|p| p)
+    unsafe { cell.with_ref(|p| p) }
 }
 pub fn main() -> i32 {
     make_dangling() match { p? => p.*, null => 0 }

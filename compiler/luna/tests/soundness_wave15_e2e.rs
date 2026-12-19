@@ -861,7 +861,7 @@ fn single_cap_abort_rvalue_rwlock(rw: *RwLock<i32>) -> i32 {
             error _ => std.process.abort(),
         };
         let v = outer_bail()#;
-        v + r.as_ptr().*
+        v + r.get()
     }# {
         outer_bail(k) => {
             let _ = k;
@@ -904,7 +904,7 @@ fn single_cap_abort_local_rwlock(rw: *RwLock<i32>) -> i32 {
             error _ => std.process.abort(),
         };
         let v = outer_bail()#;
-        v + r.as_ptr().*
+        v + r.get()
     }# {
         outer_bail(k) => {
             let _ = k;
