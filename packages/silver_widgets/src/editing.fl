@@ -1,0 +1,162 @@
+-- Copyright (c) 2026 Finlifin
+-- SPDX-License-Identifier: MPL-2.0
+use compact;
+use outline.{Outline, Rule}
+use popups.Menu;
+use silver_gui.style.linear_rgb;
+use silver_gui.{Action, AlignItems, LogicalInsets, UiChildren, UiNode, WidgetEvent, flow, hbox, theme_ctx}
+use std.prelude.*;
+use widgets.{Palette, px}
+
+pub enum InlineEdit {
+    accept,
+    cancel,
+    input,
+    ignored,
+}
+
+impl InlineEdit {
+    pub fn classify(event: WidgetEvent) -> Self {
+        event match {
+            .desktop_key(.escape, _) => .cancel,
+            .desktop_key(.enter, _) => .accept,
+            .desktop_key(_, _)
+            or .commit_text
+            or .text_char(_)
+            or .caret_at(_, _)
+            or .preedit(_, _)
+            or .delete_surrounding(_, _)
+            or .clipboard_ready(_, _) => .input,
+            _ => .ignored,
+        }
+    }
+}
+
+pub struct ActionRow {
+    pub width: f32,
+    pub height: f32,
+    pub surface: u32,
+    pub inset: f32 = 8.0f32,
+    pub gap: f32 = 6.0f32,
+    pub radius: f32 = 13.0f32,
+}
+
+impl ActionRow {
+    pub fn view(self, parts: UiChildren) -> &parts UiNode {
+        hbox {
+            width: px(self.width),
+            height: px(self.height),
+            padding: LogicalInsets.symmetric(self.inset, 0.0f32),
+            align_items: AlignItems.center,
+            gap: self.gap,
+            bg: linear_rgb(self.surface),
+            radius: self.radius,
+            parts,
+        }
+    }
+}
+
+pub struct InlineSelect {
+    pub width: f32,
+    pub background: u32,
+    pub ink: u32,
+}
+
+impl InlineSelect {
+    pub fn trigger(self, id: u32, name: str) -> #[theme_ctx] UiNode {
+        let title = std.fmt.format("{}   ⌄", name);
+        compact.action(id, title.as_str(), self.width, .bg = self.background, .ink = self.ink)#
+    }
+}
+
+-- A bounded selection for fields with at most 64 choices.
+pub struct MultiSelect {
+    pub bits: u64 = 0u64,
+}
+
+derive Clone, Copy for MultiSelect;
+
+impl MultiSelect {
+    pub fn contains(self, index: usize) -> bool = index < 64usize and builtin.math.bit_and(self.bits, Rule.bit(index)) != 0u64;
+
+    pub fn toggle(self, index: usize) -> Self {
+        return self while index >= 64usize;
+        MultiSelect { bits: builtin.math.bit_xor(self.bits, Rule.bit(index)) }
+    }
+
+    pub fn choices(self, palette: Palette, labels: Slice<str>, width: f32, first: u32) -> #[theme_ctx] Menu {
+        var menu = Menu.new(palette, width);
+        for i in 0usize..labels.len().min(64usize) {
+            menu.item(labels[i].*, Action { id: first + i.as(u32), checked: self.contains(i) })#;
+        }
+        menu
+    }
+}
+
+pub struct TagInput {
+    pub width: f32,
+    pub surface: u32,
+    pub chip: u32,
+    pub accent: u32,
+}
+
+impl TagInput {
+    pub fn view(self, labels: Slice<str>, picked: MultiSelect, remove: u32, open: u32, hint: str) -> #[theme_ctx] UiNode {
+        var chips = UiChildren.new();
+        for i in 0usize..labels.len().min(64usize) {
+            continue while not picked.contains(i);
+            let name = labels[i].*;
+            let chip = std.fmt.format("{}  ×", name);
+            let width = (name.byte_length().as(f32) * 7.0f32 + 39.0f32).min(self.width);
+            chips.push(compact.action(remove + i.as(u32), chip.as_str(), width, .h = 29.0f32, .bg = self.chip, .size = 13u16)#);
+        }
+        chips
+            .push(
+                compact
+                    .action(
+                        open,
+                        if picked.bits == 0u64 { hint } else { "+" },
+                        if picked.bits == 0u64 { 100.0f32 } else { 32.0f32 },
+                        .h = 29.0f32,
+                        .bg = self.surface,
+                        .ink = self.accent,
+                    )#,
+            );
+        flow { width: px(self.width), gap: 6.0f32, chips }
+    }
+}
+
+pub struct RuleBuilder {}
+
+impl RuleBuilder {
+    pub fn add(tree: *Outline<Rule>, parent: ?usize, item: Rule) -> ?usize
+    where
+        outcomes modify(tree) and read(.heap) and write(.heap) and kill(.heap) and system() and kill(tree.items.buffer()),
+    {
+        tree.append(parent, item, .folder = item matches .group(_))
+    }
+
+    pub fn select(tree: *Outline<Rule>, key: usize, field: usize, selected: MultiSelect, negated: bool) -> bool {
+        let row? = tree.find(key) else { return false; }
+        return false while row.folder;
+        tree.set(key, .member(field, selected.bits, negated))
+    }
+
+    pub fn toggle_value(tree: *Outline<Rule>, key: usize, index: usize) -> bool {
+        let row? = tree.find(key) else { return false; }
+        let .member(field, mask, neg) = row.data else { return false; }
+        let selected = MultiSelect { bits: mask }
+        Self.select(tree, key, field, selected.toggle(index), neg)
+    }
+}
+
+test group_and_multi_select {
+    var tree = Outline<Rule>.new();
+    let g = RuleBuilder.add(tree.ref, null, .group(true)).unwrap();
+    let item = RuleBuilder.add(tree.ref, g, .member(2usize, 1u64, false)).unwrap();
+    assert(not RuleBuilder.toggle_value(tree.ref, g, 1usize));
+    assert(RuleBuilder.toggle_value(tree.ref, item, 2usize));
+    assert(tree.find(item).unwrap().data == Rule.member(2usize, 5u64, false));
+    let set = MultiSelect { bits: 5u64 }
+    assert(set.contains(2usize) and not set.contains(64usize) and set.toggle(64usize).bits == 5u64);
+}

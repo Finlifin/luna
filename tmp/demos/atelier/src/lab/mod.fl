@@ -2,6 +2,7 @@
 -- SPDX-License-Identifier: MPL-2.0
 use silver_gui.style.linear_rgb;
 use silver_gui.{AlignItems, LogicalInsets, UiChildren, UiNode, Vec2, button, hbox, label, svg_button, svg_image, theme_ctx, vbox}
+use silver_widgets.compact;
 use silver_widgets.widgets.px;
 use std.prelude.*;
 
@@ -10,16 +11,11 @@ use silver_gui.{Animator, BindingSet, MountableView, SilverApp, SvgIcon, Visual,
 
 mod glass;
 mod weekly;
-mod rows;
+
 mod project;
 mod rules;
 
-const BG: u32 = 0x151516u32;
-const PANEL: u32 = 0x212123u32;
-const INK: u32 = 0xF5F4F1u32;
-const DIM: u32 = 0xAEAEB4u32;
-const MINT: u32 = 0x97E8BAu32;
-const PEACH: u32 = 0xFFA894u32;
+use silver_widgets.compact.{BG, DIM, INK, MINT, PANEL, PEACH}
 
 pub struct Icons {
     court: ?silver_gui.Monochrome,
@@ -82,31 +78,7 @@ impl Icons {
     }
 }
 
-fn txt(s: str, w: f32, h: f32, .size: u16 = 15u16, .color: u32 = INK, .align: f32 = 0.0f32) -> #[theme_ctx] UiNode {
-    label { s, width: px(w), height: px(h), single_line: true, font_px: size, color: linear_rgb(color), text_align: align }#
-}
-
-fn btn(tag: u32, s: str, w: f32, .h: f32 = 34.0f32, .bg: u32 = PANEL, .ink: u32 = INK, .size: u16 = 14u16) -> #[theme_ctx] UiNode {
-    button {
-        s,
-        tag: tag,
-        width: px(w),
-        height: px(h),
-        font_px: size,
-        single_line: true,
-        text_align: 0.5f32,
-        padding: 0.0f32,
-        radius: 10.0f32,
-        color: linear_rgb(ink),
-        bg: linear_rgb(bg),
-    }#
-        .motion(demo_controls.press(.rail = true))
-}
-
--- A zero-advance layer places a child in its vertical stack's coordinates.
-fn at(x: f32, y: f32, w: f32, h: f32, item: UiNode) -> &item UiNode {
-    vbox { width: px(w), height: px(h), flex_shrink: 0.0f32, margin: LogicalInsets.new(x, y, 0.0f32, -y - h), item }
-}
+fn tag(key: usize, part: u32) -> u32 = 1000u32 + key.as(u32) * 32u32 + part;
 
 typealias Scope = BindingSet<Lab, usize, u32>;
 
@@ -147,7 +119,11 @@ impl Lab {
         var tabs = UiChildren.new();
         for i in 0usize..names.len() {
             let on = self.page.* == i;
-            tabs.push(btn(10u32 + i.as(u32), names[i].*, 124.0f32, .bg = if on { 0x313133u32 } else { BG }, .ink = if on { INK } else { DIM })#);
+            tabs
+                .push(
+                    compact
+                        .action(10u32 + i.as(u32), names[i].*, 124.0f32, .bg = if on { 0x313133u32 } else { BG }, .ink = if on { INK } else { DIM })#,
+                );
         }
         hbox {
             width: 1040px,
@@ -157,10 +133,10 @@ impl Lab {
             align_items: AlignItems.center,
             svg_image(self.icons.logo.*),
             hbox { width: 10px },
-            txt("Atelier", 210.0f32, 38.0f32, .size = 19u16)#,
+            compact.caption("Atelier", 210.0f32, 38.0f32, .size = 19u16)#,
             hbox { width: 696px, height: 34px, gap: 6.0f32, tabs },
             svg_button { self.icons.reset.*, "Reset this view", tag: 1u32, width: 42px, height: 38px, radius: 14.0f32, bg: linear_rgb(PANEL) }#
-                .motion(demo_controls.press()),
+                .motion(silver_gui.feedback.press()),
         }
     }
 
@@ -237,38 +213,45 @@ impl MountableView<usize, u32> for Lab {
         false
     }
 
+    fn inputs_ready(*self) -> bool {
+        self.page.* == 0usize and self.rules.rows.running() or self.page.* == 1usize and self.project.rows.running()
+    }
+
     fn sample_inputs(*self, dt: f32, scope: *Scope) -> bool {
         if self.tick(dt) {
             scope.refresh();
         }
-        self.rules.rows.direction.* != 0i32 or self.project.rows.direction.* != 0i32
+        self.inputs_ready()
     }
 
     fn receive(*self, event: WidgetEvent, win: *DesktopWindow, s: *Scope) -> bool {
+        if
+            (self.page.* == 1usize or event matches .viewport_changed(_))
+                and self.project.panes.input(312u32, silver_gui.Size.new(1000.0f32, 660.0f32), event)
+        {
+            if self.page.* == 1usize {
+                s.refresh();
+            }
+            return true;
+        }
         if self.page.* == 1usize and self.project.editing.* {
-            if event matches .desktop_key(.escape, _) {
-                self.project.editing.* = false;
-                s.refresh();
-                return true;
-            }
-            if event matches .desktop_key(.enter, _) {
-                s.refresh();
-                self.project.action(305u32);
-                return true;
-            }
-            if
-                event
-                    matches .desktop_key(_, _)
-                    or .commit_text
-                    or .text_char(_)
-                    or .caret_at(_, _)
-                    or .preedit(_, _)
-                    or .delete_surrounding(_, _)
-                    or .clipboard_ready(_, _)
-            {
-                s.refresh();
-                let _ = self.project.edit.input(event, win);
-                return true;
+            silver_widgets.InlineEdit.classify(event) match {
+                .accept => {
+                    s.refresh();
+                    self.project.action(305u32);
+                    return true;
+                },
+                .cancel => {
+                    self.project.editing.* = false;
+                    s.refresh();
+                    return true;
+                },
+                .input => {
+                    s.refresh();
+                    let _ = self.project.edit.input(event, win);
+                    return true;
+                },
+                .ignored => {},
             }
         }
         event match {
@@ -307,6 +290,10 @@ impl MountableView<usize, u32> for Lab {
                 if id % 32u32 == 0u32 {
                     let done = event matches .pointer_up(_);
                     let key = (id / 32u32).as(usize);
+                    let gesture = silver_gui.DragGesture { origin: self.origin.* }
+                    if gesture.started(p) or self.project.rows.dragging.* or self.rules.rows.dragging.* {
+                        s.refresh();
+                    }
                     let changed = if self.page.* == 1usize {
                         self.project.rows.motion(self.project.tree, key, p, self.origin.*, done)
                     } else {
@@ -321,13 +308,12 @@ impl MountableView<usize, u32> for Lab {
                             }
                         }
                         self.suppress.* = true;
-                        s.refresh();
                     }
                 }
             },
             .pointer_up(p) if self.held.* >= 406u32 and self.held.* <= 417u32 and self.held.* % 10u32 >= 6u32 => {
-                let delta = p.sub(self.origin.*);
-                if delta.x * delta.x + delta.y * delta.y > 36.0f32 {
+                let gesture = silver_gui.DragGesture { origin: self.origin.* }
+                if gesture.started(p) {
                     self.suppress.* = true;
                     s.refresh();
                     self.rules.move_effect(self.held.*, p);

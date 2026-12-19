@@ -465,6 +465,8 @@ where
                         app.fit_surface(width.*, height.*)! {
                             _ => return driver.finish_session(3i32)#,
                         }
+                        let dpi = win.dpi_scale().max(0.01f32);
+                        queue.post(root, WidgetEvent.viewport_changed(silver_layout.Size.new(width.*.as(f32) / dpi, height.*.as(f32) / dpi)));
                         present = true;
                     },
                     .exposed => {

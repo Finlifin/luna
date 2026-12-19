@@ -1,8 +1,9 @@
 -- Copyright (c) 2026 Finlifin
 -- SPDX-License-Identifier: MPL-2.0
-use lab.{DIM, INK, Icons, MINT, PEACH, at, btn, txt}
+use lab.{DIM, INK, Icons, MINT, PEACH}
 use silver_gui.style.linear_rgb;
 use silver_gui.{AlignItems, LogicalInsets, Rect, UiChildren, UiNode, Vec2, WideTrack, hbox, svg_button, theme_ctx, vbox, wide_slider}
+use silver_widgets.compact;
 use silver_widgets.widgets.px;
 use std.prelude.*;
 
@@ -23,8 +24,8 @@ fn metric(name: str, value: u32, unit: str, color: u32) -> #[theme_ctx] UiNode {
     hbox {
         width: 184px,
         height: 30px,
-        txt(name, 85.0f32, 30.0f32, .color = 0xD1D4DBu32, .size = 14u16)#,
-        txt(data.as_str(), 99.0f32, 30.0f32, .align = 1.0f32, .color = color)#,
+        compact.caption(name, 85.0f32, 30.0f32, .color = 0xD1D4DBu32, .size = 14u16)#,
+        compact.caption(data.as_str(), 99.0f32, 30.0f32, .align = 1.0f32, .color = color)#,
     }
 }
 
@@ -33,7 +34,7 @@ fn stats(value: u32, goal: bool) -> #[theme_ctx] UiNode {
     vbox {
         width: 184px,
         height: 158px,
-        txt(if goal { "Potential" } else { "Shot speed" }, 184.0f32, 38.0f32, .size = 17u16)#,
+        compact.caption(if goal { "Potential" } else { "Shot speed" }, 184.0f32, 38.0f32, .size = 17u16)#,
         metric("Pace", value, "km/h", ink)#,
         metric("Spin", value * 16u32 + 16u32, "rpm", ink)#,
         metric("Center hit", 54u32 + value / 2u32, "%", INK)#,
@@ -111,8 +112,8 @@ impl Sport {
                 width: 408px,
                 height: 46px,
                 align_items: AlignItems.center,
-                txt("Strike analysis", 220.0f32, 46.0f32, .size = 21u16)#,
-                txt(names[self.shot.*].*, 120.0f32, 46.0f32, .color = 0xD1D4DBu32)#,
+                compact.caption("Strike analysis", 220.0f32, 46.0f32, .size = 21u16)#,
+                compact.caption(names[self.shot.*].*, 120.0f32, 46.0f32, .color = 0xD1D4DBu32)#,
                 svg_button {
                     icons.next,
                     "Next shot",
@@ -122,14 +123,14 @@ impl Sport {
                     radius: 22.0f32,
                     bg: linear_rgb(INK).with_alpha(0.055f32),
                 }#
-                    .motion(demo_controls.press()),
+                    .motion(silver_gui.feedback.press()),
             },
             hbox { height: 20px },
             hbox {
                 width: 408px,
                 height: 26px,
-                txt("Contact angle", 316.0f32, 26.0f32, .size = 14u16, .color = 0xD1D4DBu32)#,
-                txt(angle_text.as_str(), 92.0f32, 26.0f32, .color = MINT, .align = 1.0f32, .size = 18u16)#,
+                compact.caption("Contact angle", 316.0f32, 26.0f32, .size = 14u16, .color = 0xD1D4DBu32)#,
+                compact.caption(angle_text.as_str(), 92.0f32, 26.0f32, .color = MINT, .align = 1.0f32, .size = 18u16)#,
             },
             wide_slider {
                 self.angle.*,
@@ -147,7 +148,7 @@ impl Sport {
                 width: 408px,
                 height: 158px,
                 stats(value, false)#,
-                txt("→", 40.0f32, 158.0f32, .align = 0.5f32, .size = 18u16)#,
+                compact.caption("→", 40.0f32, 158.0f32, .align = 0.5f32, .size = 18u16)#,
                 stats((value + 15u32).min(92u32), true)#,
             },
         }
@@ -156,7 +157,7 @@ impl Sport {
     }
 
     fn floating_panel(*self, icons: Icons) -> #[theme_ctx] UiNode {
-        at(self.x.*, self.y.*, 476.0f32, 390.0f32, self.panel(icons)#)
+        silver_gui.positioned(self.x.*, self.y.*, 476.0f32, 390.0f32, self.panel(icons)#)
     }
 
     fn view(*self, icons: Icons, panel: UiNode) -> #[theme_ctx] &panel UiNode {
@@ -177,14 +178,15 @@ impl Sport {
             padding: LogicalInsets.symmetric(22.0f32, 0.0f32),
             radius: 26.0f32,
             bg: linear_rgb(0x191A1Cu32),
-            btn(203u32, if self.clay.* { "Clay tone  ↗" } else { "Mono  ↗" }, 122.0f32, .bg = 0x303239u32)#,
-            txt("Blur", 38.0f32, 34.0f32, .size = 14u16)#,
+            compact.action(203u32, if self.clay.* { "Clay tone  ↗" } else { "Mono  ↗" }, 122.0f32, .bg = 0x303239u32)#,
+            compact.caption("Blur", 38.0f32, 34.0f32, .size = 14u16)#,
             silver_gui.slider { self.blur.*, tag: 205u32, width: 128px, height: 30px, bg: linear_rgb(MINT) }#.named("Blur"),
-            txt("Refraction", 78.0f32, 34.0f32, .size = 14u16)#,
+            compact.caption("Refraction", 78.0f32, 34.0f32, .size = 14u16)#,
             silver_gui.slider { self.bend.*, tag: 206u32, width: 128px, height: 30px, bg: linear_rgb(MINT) }#.named("Refraction"),
-            txt("Drag the card", 136.0f32, 34.0f32, .size = 14u16, .color = DIM, .align = 1.0f32)#,
+            compact.caption("Drag the card", 136.0f32, 34.0f32, .size = 14u16, .color = DIM, .align = 1.0f32)#,
         }
-        vbox { width: 1040px, height: 692px, clip: true, panel, at(138.0f32, 600.0f32, 764.0f32, 64.0f32, controls) }.monochrome(photo)
+        silver_gui.stack { width: 1040px, height: 692px, clip: true, panel, silver_gui.positioned(138.0f32, 600.0f32, 764.0f32, 64.0f32, controls) }
+            .monochrome(photo)
     }
 }
 

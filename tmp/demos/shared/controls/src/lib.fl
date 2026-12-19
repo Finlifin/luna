@@ -1,45 +1,11 @@
 -- Copyright (c) 2026 Finlifin
 -- SPDX-License-Identifier: MPL-2.0
-use silver_gui.colors.{Accent, ColorScheme, SchemeMode, foreground, mix, readable}
-use silver_gui.{Motion, Pose, Theme, Transition, UiNode}
+use silver_gui.colors.mix;
+use silver_gui.{Motion, Pose, UiNode}
 use std.prelude.*;
+pub use silver_gui.feedback.{press, scheme}
 
--- Match the reader without making the other applications load Markdown.
-pub pure fn scheme(.mode: SchemeMode = .dark, .accent: Accent = .teal) -> ColorScheme {
-    let dark = mode == SchemeMode.dark;
-    var c = ColorScheme.new(mode, .accent = accent);
-    c.canvas = if dark { demo_style.CANVAS } else { 0xF2F1ECu32 }
-    c.surface = if dark { demo_style.SURFACE } else { 0xFCFBF7u32 }
-    c.subtle = if dark { demo_style.SUBTLE } else { 0xF0F0EAu32 }
-    c.edge = if dark { demo_style.EDGE } else { 0xDFE1DBu32 }
-    c.ink = if dark { demo_style.INK } else { 0x272F2Du32 }
-    c.muted = if dark { demo_style.MUTED } else { 0x606B68u32 }
-    c.accent = readable(mix(c.accent, c.muted, 0.46f32), c.surface);
-    c.on_accent = foreground(c.accent);
-    c.tint = mix(c.surface, c.accent, 0.14f32);
-    c.on_tint = readable(c.accent, c.tint);
-    c.hover = mix(c.surface, c.accent, 0.08f32);
-    c.pressed = mix(c.surface, c.accent, 0.22f32);
-    c.selected = mix(c.surface, c.accent, 0.38f32);
-    c.stripe = mix(c.surface, c.subtle, 0.45f32);
-    c.positive = if dark { 0x96C6AEu32 } else { 0x346955u32 }
-    c
-}
-
-pub fn theme(.mode: SchemeMode = .dark) -> Theme {
-    var t = Theme.from_colors(scheme(.mode = mode));
-    t.use_squircle = false;
-    t
-}
-
--- Hover tint is supplied by SilverApp. Only deliberate presses move.
-pub pure fn press(.rail: bool = false) -> Motion {
-    Motion
-        .new(
-            .press = Pose.new(.scale = if rail { 0.985f32 } else { 0.95f32 }),
-            .transition = Transition.spring(demo_style.PRESS_K, demo_style.PRESS_D),
-        )
-}
+pub fn theme(.mode: silver_gui.SchemeMode = .dark) -> silver_gui.Theme = silver_gui.feedback.reader_theme(.mode = mode);
 
 pub pure fn enter(index: usize) -> Motion {
     var motion = press();

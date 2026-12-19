@@ -79,6 +79,7 @@ impl WidgetFlags {
 
 -- ── Layer-1 WidgetEvent & Bounded-Stack `pull_event` Effect ──────────────────
 pub enum WidgetEvent {
+    viewport_changed(silver_layout.Size),
     pointer_enter,
     pointer_leave,
     pointer_down(Vec2),

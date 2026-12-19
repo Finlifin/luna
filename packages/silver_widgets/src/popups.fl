@@ -14,7 +14,7 @@ impl Menu {
         Menu { palette: p, width: width.max(48.0f32), items: UiChildren.new() }
     }
 
-    pub fn item(*self, title: str, command: Action) -> #[theme_ctx] void
+    pub fn item(*self, title: str, command: Action, .danger: bool = false) -> #[theme_ctx] void
     where
         outcomes modify(self) and read(.heap) and write(.heap) and kill(.heap) and system() and kill(self.items),
     {
@@ -28,7 +28,15 @@ impl Menu {
                 single_line: true,
                 text_align: 0.08f32,
                 interaction: Interaction { role: .menu_item },
-                color: linear_rgb(if command.enabled { p.ink } else { p.muted }),
+                color: linear_rgb(
+                    if not command.enabled {
+                        p.muted
+                    } else if danger {
+                        p.negative
+                    } else {
+                        p.ink
+                    },
+                ),
                 bg: linear_rgb(if command.checked { p.tint } else { p.surface }),
             }#;
         self.items.push(row.action(command));

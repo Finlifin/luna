@@ -1,12 +1,15 @@
 -- Copyright (c) 2026 Finlifin
 -- SPDX-License-Identifier: MPL-2.0
-use lab.rows.{Rows, guide, marker, tag}
-use lab.{BG, DIM, Icons, MINT, PANEL, PEACH, btn, txt}
+use lab.tag;
+use lab.{BG, DIM, Icons, MINT, PANEL, PEACH}
+use silver_gui.Action;
 use silver_gui.style.linear_rgb;
-use silver_gui.{Action, Overlay}
 use silver_gui.{AlignItems, LogicalInsets, Rect, Size, UiChildren, UiNode, Vec2, hbox, svg_image, theme_ctx, vbox}
+use silver_widgets.TreeView;
+use silver_widgets.compact;
 use silver_widgets.widgets.px;
 use silver_widgets.{EditBuffer, Palette}
+use silver_widgets.{Menu, TreeRow}
 use silver_widgets.{Outline}
 use std.prelude.*;
 
@@ -23,9 +26,13 @@ struct Endpoint {
 derive Clone, Copy for Endpoint;
 
 struct Project {
+    panes: silver_gui.MasterDetail = silver_gui.MasterDetail {
+        split: silver_gui.Splitter.new(.horizontal, .minimum = 384.0f32, .ratio = 0.42f32),
+        responsive: silver_gui.ResponsiveLayout { breakpoint: 820.0f32 },
+    },
     tree: Outline<Endpoint>,
     titles: Vec<String>,
-    rows: Rows,
+    rows: TreeView,
     active: usize = 0usize,
     edit: EditBuffer,
     editing: bool = false,
@@ -50,9 +57,10 @@ impl Project {
             tree: Outline<Endpoint>.new(),
             titles: Vec<String>.new(),
             edit: EditBuffer.new(.text, .limit = 36usize),
-            rows: Rows { area: Rect.new(36.0f32, 164.0f32, 352.0f32, 546.0f32), count: 13usize },
+            rows: TreeView { reflow: silver_gui.Reflow.new(), area: Rect.new(36.0f32, 164.0f32, 352.0f32, 546.0f32), count: 13usize },
         }
         let _ = p.insert(null, "Auth", false, 1usize, 200u32);
+        p.panes.split.trailing_minimum = 510.0f32;
         let m = p.insert(null, "Missions", true, 0usize, 0u32);
         let _ = p.insert(m, "Pre-mission test", false, 1usize, 201u32);
         let _ = p.insert(m, "Ongoing", true, 0usize, 0u32);
@@ -82,6 +90,7 @@ impl Project {
     fn select(*self, key: usize) {
         let row? = self.tree.find(key) else { return; }
         self.active.* = key;
+        self.panes.detail.* = not row.folder;
         self.editing.* = false;
         if row.folder {
             let _ = self.tree.toggle(key);
@@ -130,7 +139,11 @@ impl Project {
             self.rows.scroll(0i32, self.tree.visible().len());
             self.editing.* = false;
         }
+        if id == 311u32 {
+            self.panes.detail.* = false;
+        }
         if id == 304u32 {
+            self.panes.detail.* = true;
             self.start_edit();
         }
         if id == 305u32 and not self.edit.text().is_empty() {
@@ -156,22 +169,15 @@ impl Project {
 
     fn popup(*self, base: UiNode) -> #[theme_ctx] &base UiNode {
         let p? = self.menu.* else { return base; }
-        let pos =
-            Overlay.anchored(Size.new(1040.0f32, 760.0f32), Rect.new(p.x, p.y, 1.0f32, 1.0f32), Size.new(190.0f32, 166.0f32), .dismiss = 300u32);
-        let menu = vbox {
-            width: 190px,
-            height: 166px,
-            padding: 10.0f32,
-            radius: 16.0f32,
-            bg: linear_rgb(PANEL),
-            elevated: true,
-            gap: 3.0f32,
-            btn(301u32, "Add request", 170.0f32)#,
-            btn(302u32, "Add folder", 170.0f32)#,
-            btn(304u32, "Rename", 170.0f32)#,
-            btn(303u32, "Delete", 170.0f32, .ink = PEACH)#,
-        }
-        pos.wrap(base, menu)
+        var palette = Palette.current()#;
+        palette.surface = PANEL;
+        palette.metrics.height = 38.0f32;
+        var menu = Menu.new(palette, 190.0f32);
+        menu.item("Add request", Action { id: 301u32 })#;
+        menu.item("Add folder", Action { id: 302u32 })#;
+        menu.item("Rename", Action { id: 304u32 })#;
+        menu.item("Delete", Action { id: 303u32 }, .danger = true)#;
+        menu.popup(base, Size.new(1040.0f32, 760.0f32), Rect.new(p.x, p.y, 1.0f32, 1.0f32), 300u32)
     }
 
     fn row(*self, i: usize, icons: Icons) -> #[theme_ctx] UiNode {
@@ -179,7 +185,7 @@ impl Project {
         let data = r.data;
         let d = r.depth.min(6usize);
         let color = if d == 1usize { MINT } else { 0xAE9B85u32 }
-        let w = 352.0f32 - d.as(f32) * 20.0f32;
+        let w = self.rows.area.width.* - d.as(f32) * 20.0f32;
         let name = self.titles[data.title].as_str();
         let shade = if self.rows.dragging.* and self.rows.source.* == r.key {
             0x34443Cu32
@@ -193,18 +199,19 @@ impl Project {
                 width: 64px,
                 height: 38px,
                 align_items: AlignItems.center,
-                txt(if r.expanded { "⌄" } else { "›" }, 24.0f32, 36.0f32, .align = 0.5f32, .color = DIM)#,
+                compact.caption(if r.expanded { "⌄" } else { "›" }, 24.0f32, 36.0f32, .align = 0.5f32, .color = DIM)#,
                 svg_image(icons.folder),
             }
         } else {
-            txt(
-                METHODS[data.method].*,
-                64.0f32,
-                38.0f32,
-                .size = 11u16,
-                .color = if data.method == 2usize { 0xFFB179u32 } else { DIM },
-                .align = 0.5f32,
-            )#
+            compact
+                .caption(
+                    METHODS[data.method].*,
+                    64.0f32,
+                    38.0f32,
+                    .size = 11u16,
+                    .color = if data.method == 2usize { 0xFFB179u32 } else { DIM },
+                    .align = 0.5f32,
+                )#
         }
         let status = if r.folder {
             std.fmt.format("{}", self.tree.end_index(i) - i - 1usize)
@@ -222,21 +229,16 @@ impl Project {
                 radius: 10.0f32,
                 align_items: AlignItems.center,
                 icon,
-                txt(name, w - 118.0f32, 38.0f32, .size = 16u16)#,
-                txt(status.as_str(), 40.0f32, 38.0f32, .align = 1.0f32, .size = 13u16, .color = tone(data.status))#,
+                compact.caption(name, w - 118.0f32, 38.0f32, .size = 16u16, .ellipsis = true)#,
+                compact.status_badge(status.as_str(), 40.0f32, 38.0f32, tone(data.status))#,
             }
                 .named(name);
-        hbox {
-            width: 352px,
-            height: 42px,
-            align_items: AlignItems.center,
-            guide(self.tree, i, d, 42.0f32, 20.0f32, color),
-            marker(self.rows.hint(r.key), w, 38.0f32, row),
-        }
+        let layout = TreeRow { width: self.rows.area.width.*, height: 38.0f32, pitch: 42.0f32, indent: 20.0f32, accent: color }
+        layout.wrap(self.tree, i, d, self.rows.hint(r.key), row)
     }
 
     fn details(*self) -> #[theme_ctx] UiNode {
-        let r? = self.tree.find(self.active.*) else { return btn(308u32, "+ New folder", 220.0f32)#; }
+        let r? = self.tree.find(self.active.*) else { return compact.action(308u32, "+ New folder", 220.0f32)#; }
         let item = r.data;
         let name = self.titles[item.title].as_str();
         var body = UiChildren.new();
@@ -249,25 +251,25 @@ impl Project {
                         gap: 16.0f32,
                         align_items: AlignItems.center,
                         self.edit.field(Palette.current()#, "Name", true, 376.0f32)#.action(Action { id: 310u32 }),
-                        btn(305u32, "Save", 104.0f32, .ink = MINT)#,
+                        compact.action(305u32, "Save", 104.0f32, .ink = MINT)#,
                     },
                 );
         } else {
-            body.push(txt(name, 510.0f32, 62.0f32, .size = 32u16)#);
+            body.push(compact.caption(name, 510.0f32, 62.0f32, .size = 32u16)#);
         }
         if r.folder {
             let index = self.tree.index(r.key).unwrap();
             let count = std.fmt.format("{} items in this folder", self.tree.end_index(index) - index - 1usize);
-            body.push(txt(count.as_str(), 510.0f32, 48.0f32, .color = DIM)#);
+            body.push(compact.caption(count.as_str(), 510.0f32, 48.0f32, .color = DIM)#);
             body
                 .push(
                     hbox {
                         width: 510px,
                         height: 42px,
                         gap: 12.0f32,
-                        btn(301u32, "+ Request", 130.0f32)#,
-                        btn(302u32, "+ Folder", 124.0f32)#,
-                        btn(307u32, if r.expanded { "Collapse" } else { "Expand" }, 116.0f32)#,
+                        compact.action(301u32, "+ Request", 130.0f32)#,
+                        compact.action(302u32, "+ Folder", 124.0f32)#,
+                        compact.action(307u32, if r.expanded { "Collapse" } else { "Expand" }, 116.0f32)#,
                     },
                 );
         } else {
@@ -282,9 +284,9 @@ impl Project {
                         height: 54px,
                         align_items: AlignItems.center,
                         gap: 14.0f32,
-                        btn(309u32, method.as_str(), 102.0f32, .ink = MINT)#,
-                        txt(path.as_str(), 238.0f32, 40.0f32, .color = DIM)#,
-                        btn(306u32, "Run sample  →", 142.0f32, .bg = 0xA0E9BFu32, .ink = BG)#,
+                        compact.action(309u32, method.as_str(), 102.0f32, .ink = MINT)#,
+                        compact.caption(path.as_str(), 238.0f32, 40.0f32, .color = DIM)#,
+                        compact.action(306u32, "Run sample  →", 142.0f32, .bg = 0xA0E9BFu32, .ink = BG)#,
                     },
                 );
             body.push(hbox { height: 30px });
@@ -317,20 +319,20 @@ impl Project {
                         hbox {
                             width: 454px,
                             height: 28px,
-                            txt("Response", 228.0f32, 28.0f32, .color = DIM)#,
-                            txt("Latency", 226.0f32, 28.0f32, .color = DIM, .align = 1.0f32)#,
+                            compact.caption("Response", 228.0f32, 28.0f32, .color = DIM)#,
+                            compact.caption("Latency", 226.0f32, 28.0f32, .color = DIM, .align = 1.0f32)#,
                         },
                         hbox {
                             width: 454px,
                             height: 54px,
-                            txt(status.as_str(), 228.0f32, 54.0f32, .size = 28u16, .color = tone(item.status))#,
-                            txt(time.as_str(), 226.0f32, 54.0f32, .align = 1.0f32, .size = 28u16)#,
+                            compact.caption(status.as_str(), 228.0f32, 54.0f32, .size = 28u16, .color = tone(item.status))#,
+                            compact.caption(time.as_str(), 226.0f32, 54.0f32, .align = 1.0f32, .size = 28u16)#,
                         },
                         hbox { height: 20px },
                         hbox { width: 454px, height: 130px, gap: 7.2f32, bars },
                     },
                 );
-            body.push(txt("Local sample   ·   Last 24 responses", 510.0f32, 40.0f32, .color = DIM, .size = 13u16)#);
+            body.push(compact.caption("Local sample   ·   Last 24 responses", 510.0f32, 40.0f32, .color = DIM, .size = 13u16)#);
         }
         vbox {
             width: 510px,
@@ -340,50 +342,61 @@ impl Project {
                 width: 510px,
                 height: 40px,
                 align_items: AlignItems.center,
-                txt(if r.folder { "FOLDER" } else { "REQUEST" }, 306.0f32, 34.0f32, .size = 13u16, .color = DIM)#,
-                btn(304u32, "Rename", 102.0f32, .bg = BG, .ink = DIM)#,
-                btn(303u32, "Delete", 102.0f32, .bg = BG, .ink = PEACH)#,
+                compact.caption(if r.folder { "FOLDER" } else { "REQUEST" }, 306.0f32, 34.0f32, .size = 13u16, .color = DIM)#,
+                compact.action(304u32, "Rename", 102.0f32, .bg = BG, .ink = DIM)#,
+                compact.action(303u32, "Delete", 102.0f32, .bg = BG, .ink = PEACH)#,
             },
             body,
         }
     }
 
     fn view(*self, icons: Icons) -> #[theme_ctx] UiNode {
+        let size = Size.new(1000.0f32, 660.0f32);
+        let narrow = self.panes.responsive.narrow.*;
+        let extent = if narrow { size.width } else { self.panes.split.*.extent(size) }
+        let width = extent - 32.0f32;
+        self.rows.area.width.* = width;
         let vis = self.tree.visible();
         var rows = UiChildren.new();
         for j in self.rows.first.*..(self.rows.first.* + 13usize).min(vis.len()) {
-            rows.push(self.row(vis[j].*, icons)#);
+            let index = vis[j].*;
+            let key = self.tree.row(index).unwrap().key;
+            let row = self.row(index, icons)#;
+            rows.push(self.rows.place(key, j, row));
         }
         let hint = std.fmt.format("{} / {}", (self.rows.first.* + 13usize).min(vis.len()), vis.len());
-        hbox {
-            width: 1040px,
-            height: 692px,
-            padding: LogicalInsets.symmetric(20.0f32, 16.0f32),
-            gap: 56.0f32,
-            vbox {
-                width: 384px,
-                height: 660px,
-                padding: LogicalInsets.symmetric(16.0f32, 0.0f32),
-                bg: linear_rgb(SIDE),
-                radius: 22.0f32,
-                hbox {
-                    width: 352px,
-                    height: 80px,
-                    align_items: AlignItems.center,
-                    txt("  Orbital project", 218.0f32, 44.0f32, .size = 19u16)#,
-                    btn(301u32, "+ Request", 98.0f32, .bg = SIDE, .ink = MINT)#,
-                    btn(308u32, "+", 36.0f32, .bg = 0x363234u32, .size = 19u16)#.named("New root folder"),
-                },
-                vbox { width: 352px, height: 546px, rows },
-                hbox {
-                    width: 352px,
-                    height: 34px,
-                    txt("  Drag to move  ·  Right-click for actions", 285.0f32, 28.0f32, .size = 12u16, .color = DIM)#,
-                    txt(hint.as_str(), 58.0f32, 28.0f32, .align = 1.0f32, .size = 12u16, .color = DIM)#,
-                },
+        let sidebar = vbox {
+            width: px(extent),
+            height: 660px,
+            padding: LogicalInsets.symmetric(16.0f32, 0.0f32),
+            bg: linear_rgb(SIDE),
+            radius: 22.0f32,
+            hbox {
+                width: px(width),
+                height: 80px,
+                align_items: AlignItems.center,
+                compact.caption("  Orbital project", width - 134.0f32, 44.0f32, .size = 19u16)#,
+                compact.action(301u32, "+ Request", 98.0f32, .bg = SIDE, .ink = MINT)#,
+                compact.action(308u32, "+", 36.0f32, .bg = 0x363234u32, .size = 19u16)#.named("New root folder"),
             },
-            vbox { width: 510px, height: 660px, hbox { height: 28px }, self.details()# },
+            self.rows.view(rows),
+            hbox {
+                width: px(width),
+                height: 34px,
+                compact.caption("  Drag to move  ·  Right-click for actions", width - 67.0f32, 28.0f32, .size = 12u16, .color = DIM)#,
+                compact.caption(hint.as_str(), 58.0f32, 28.0f32, .align = 1.0f32, .size = 12u16, .color = DIM)#,
+            },
         }
+        let back = if narrow { compact.action(311u32, "‹  Project", 128.0f32)# } else { hbox { height: 28px } }
+        let details = vbox {
+            width: px(if narrow { size.width } else { size.width - extent - self.panes.split.thickness.* }),
+            height: 660px,
+            align_items: AlignItems.center,
+            back,
+            self.details()#,
+        }
+        let panes = self.panes.*.view(312u32, size, linear_rgb(0x252527u32), sidebar, details);
+        hbox { width: 1040px, height: 692px, padding: LogicalInsets.symmetric(20.0f32, 16.0f32), panes }
     }
 }
 

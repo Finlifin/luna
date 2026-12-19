@@ -1,6 +1,7 @@
 -- Copyright (c) 2026 Finlifin
 -- SPDX-License-Identifier: MPL-2.0
-use lab.{at, txt}
+use silver_widgets.compact;
+
 use silver_gui.style.linear_rgb;
 use silver_gui.{AlignItems, FillStyle, LogicalInsets, UiChildren, UiNode, Vec2, button, hbox, theme_ctx, vbox}
 use silver_gui.{BezierPrimitive, MeshGradient}
@@ -138,7 +139,7 @@ fn round_button(id: u32, text: str, selected: bool) -> #[theme_ctx] UiNode {
         font_px: if id < 710u32 { 24u16 } else { 17u16 },
         color: linear_rgb(if selected { 0x131C27u32 } else { 0xE3F0F4u32 }),
     }#
-        .motion(demo_controls.press())
+        .motion(silver_gui.feedback.press())
 }
 
 impl Week {
@@ -307,16 +308,16 @@ impl Week {
             radius: 38.0f32,
             bg: swatch(i),
             tag: 720u32 + i.as(u32),
-            txt(metric_name(i), 216.0f32, 32.0f32, .size = 16u16, .color = WHITE)#,
+            compact.caption(metric_name(i), 216.0f32, 32.0f32, .size = 16u16, .color = WHITE)#,
             hbox {
                 width: 216px,
                 height: 64px,
-                txt(sample.as_str(), 176.0f32, 64.0f32, .size = 34u16, .color = WHITE)#,
-                txt(direction, 40.0f32, 64.0f32, .size = 24u16, .align = 1.0f32)#,
+                compact.caption(sample.as_str(), 176.0f32, 64.0f32, .size = 34u16, .color = WHITE)#,
+                compact.caption(direction, 40.0f32, 64.0f32, .size = 24u16, .align = 1.0f32)#,
             },
         }
             .named(metric_name(i))
-            .motion(demo_controls.press(.rail = true))
+            .motion(silver_gui.feedback.press(.rail = true))
     }
 
     fn view(*self, portrait: bool) -> #[theme_ctx] UiNode {
@@ -348,13 +349,13 @@ impl Week {
                 vbox {
                     width: 436px,
                     height: 80px,
-                    txt(metric_name(i), 420.0f32, 30.0f32, .size = 18u16, .color = WHITE)#,
+                    compact.caption(metric_name(i), 420.0f32, 30.0f32, .size = 18u16, .color = WHITE)#,
                     hbox {
                         width: 436px,
                         height: 50px,
                         align_items: AlignItems.center,
-                        txt(sample.as_str(), 144.0f32, 50.0f32, .size = 32u16, .color = WHITE)#,
-                        txt(detail, 270.0f32, 44.0f32, .size = 15u16, .color = 0xDFE8F5u32)#,
+                        compact.caption(sample.as_str(), 144.0f32, 50.0f32, .size = 32u16, .color = WHITE)#,
+                        compact.caption(detail, 270.0f32, 44.0f32, .size = 15u16, .color = 0xDFE8F5u32)#,
                     },
                 },
                 round_button(701u32, if self.detail.* { "↙" } else { "↗" }, false)#.named("Toggle weekly average"),
@@ -374,7 +375,7 @@ impl Week {
                 padding: LogicalInsets.symmetric(145.0f32, 0.0f32),
                 align_items: AlignItems.center,
                 round_button(702u32, "‹", false)#.named("Previous week"),
-                txt(range.as_str(), 174.0f32, 48.0f32, .align = 0.5f32, .size = 18u16, .color = WHITE)#,
+                compact.caption(range.as_str(), 174.0f32, 48.0f32, .align = 0.5f32, .size = 18u16, .color = WHITE)#,
                 round_button(703u32, "›", false)#.named("Next week"),
             },
         }

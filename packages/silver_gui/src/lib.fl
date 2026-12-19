@@ -40,7 +40,7 @@ pub use mounting.{BindingSet, CellEffect, Handle, MountableView, MountedState}
 pub mod control_chain;
 pub mod motion;
 
-pub use motion.InteractionSprings;
+pub use motion.{InteractionSprings, Reflow, Tween}
 
 pub mod dsl;
 pub mod runtime;
@@ -180,8 +180,12 @@ pub use wgpu_kit.LinearColor;
 
 pub mod workspace;
 
-pub use workspace.{DocumentTabs, PageStack, Splitter}
+pub use workspace.{DocumentTabs, MasterDetail, PageStack, ResponsiveLayout, Splitter}
 
 pub mod model;
 
 pub use model.{ColumnHeader, EditableModel, Expansion, ItemModel, Record, RowMap, Select, SelectionModel, SortColumn}
+
+pub mod feedback;
+
+pub use feedback.DragGesture;

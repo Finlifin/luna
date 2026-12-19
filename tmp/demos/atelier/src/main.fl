@@ -49,7 +49,8 @@ pub fn main() -> i32 {
     }
     win.accept_text(true);
     let cfg = window_config { title: "Silver Atelier", width: width, height: height, target_hz: 120u32 }
-    var app = SilverApp.new_wgpu_fallback(cfg, demo_controls.theme().with_colors(demo_controls.scheme(.accent = .custom(0xAECEB7u32))))! {
+    var app = SilverApp
+        .new_wgpu_fallback(cfg, silver_gui.feedback.reader_theme().with_colors(silver_gui.feedback.scheme(.accent = .custom(0xAECEB7u32))))! {
         _ => return 4i32,
     }
     let icons = Icons.load(app.ref, args[0usize].as_str(), portrait)! {
