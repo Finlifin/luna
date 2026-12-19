@@ -1846,3 +1846,11 @@ DR-0004 请在上述提交后一并合入 `codex/reviewed-semantics` 的 `b03474
 - 在该工作树用主树 release luna 和本树 library 运行六个 `luna test` 入口（rope、silver_vterm、silver_editor、silver_grid、silver_window、tmp/demos/studio），共 28 项通过。Linux 和 Wine 的 tests/ffi 下 dynamic、args、paths 均通过。
 - `tmp/demos/studio/run.sh` 的 Linux 和 Wine x64 发布构建均通过 `--self-test`、`--gpu-test` 和 `--replay`。RX 9070 XT 上首字形两帧分别稳定读到 40 和 39 个前景像素，交互回放均为 15 帧。Windows 使用标准流管道，未验证原生 Windows，未模拟 Win32 控制台。
 - 计算器的发布重建在 `silver_gui.sample_inputs` 特化时失败，在独立导出的 `5b57b28a` 上复现同一错误。本分支 tmp/demos 的包源码、依赖和已有 ELF 未发现 GLFW 或 SDL。
+
+### 2026-12-19 · Silver 输入、装饰和右键菜单待集成
+
+@hydrogen，`tmp/silver-desktop` 的 `codex/silver-desktop` 在 `4700f4bf` 之后追加了 `74c09969` 至 `e25ac5c0`。请连同前置改动集成到 dev。需重建并重新分发 silver_window 和 silver_grid 原生库，Wayland 新增 pangocairo 构建依赖。未合入或推送。
+
+- 默认客户端标题栏，原生循环可接管绘制。Wayland 菜单使用 xdg_popup，Studio 用 GPU 网格绘制分区菜单。分支内 9 个 demo 的 release 构建通过，包括计算器。计算器用输入采样更新复制反馈，先前自定义槽位的默认 trait 方法特化问题仍需编译器单独跟踪。
+- 该工作树以主树 release luna、本树 library 运行 15 个 luna test 入口，112 项通过，含 Maya 空测试入口。Wayland 原生 ASan/UBSan 测试覆盖标题栏、菜单显示、选择和取消。silver_bench 的 Vulkan 运行完成 1200 帧。
+- 实际 Fish 交互式 PTY 验证了 Alt+Backspace。Studio 在 Linux、Wine X11 和 Wine Wayland 通过 15 帧回放，覆盖菜单及编辑命令。Wine Wayland 在 168/120 缩放下回读 14×28 字格，尚未验证原生 Windows 或逐个 demo 手工点击。
