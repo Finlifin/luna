@@ -1281,3 +1281,26 @@ test private_method_forwards_quoted_static_reads_to_the_public_contract {
         std.fmt.format("{}pub fn run() -> u32 where outcomes read(base'cell) and system() {}", defs, call);
     repair(7301u16, missing.as_str(), valid.as_str());
 }
+
+test projection_union_preserves_each_receiver_and_excludes_siblings {
+    let defs =
+        "spec fn uninspectable(p:*T) -> MemoryView where T; "
+        "spec fn both(...views:MemoryView) -> MemoryView { views } "
+        "trait Access { spec fn view(*self) -> MemoryView; "
+        "fn get(*self) -> &Self.as(Access).view(self) ?*u32; } "
+        "struct Wrap where T :- Access { a:T,b:T,c:T, } "
+        "impl Access for Wrap<T> where T :- Access { ";
+    let paired =
+        "spec fn view(*self) -> MemoryView { both(T.as(Access).view(self.a),T.as(Access).view(self.b)) } ";
+    let partial =
+        "spec fn view(*self) -> MemoryView { both(uninspectable(self.a),T.as(Access).view(self.b)) } ";
+    let method = "fn get(*self) -> ?*u32 ";
+    let api = std.fmt.format("{}{}{}", defs, paired, method);
+    let bad = std.fmt.format("{}{{ T.as(Access).get(self.c) }} }}", api.as_str());
+    let first = std.fmt.format("{}{{ T.as(Access).get(self.a) }} }}", api.as_str());
+    let last = std.fmt.format("{}{{ T.as(Access).get(self.b) }} }}", api.as_str());
+    let incomplete = std.fmt.format("{}{}{}{{ T.as(Access).get(self.b) }} }}", defs, partial, method);
+    repair(7304u16, bad.as_str(), first.as_str());
+    repair(7304u16, bad.as_str(), last.as_str());
+    repair(7304u16, incomplete.as_str(), last.as_str());
+}

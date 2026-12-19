@@ -462,11 +462,6 @@ pub fn transparent_view_roots(
             return Vec<TermId>.new();
         }
 
-        -- A symbolic component cannot be dropped from a union, nor
-        -- substituted for its other operands.
-        if fc.pool.tag_of(path) == RawTermTag.comptime_call and id != root {
-            return Vec<TermId>.new();
-        }
         roots.push(path);
     }
     roots

@@ -87,18 +87,40 @@ fn projection(
     result
 }
 
--- Follow the checked single-parameter helpers after all contracts
--- have been published. Only an actual projection ends the proof.
-fn selected_projection(fc: *Fcu<>, recipe: TermId) -> !VerifyErr ?Place {
+struct ViewOperand {
+    term_id: TermId,
+    receiver: Place,
+}
+
+derive Clone, Copy for ViewOperand;
+
+-- Rebase every leaf on the original receiver. Keep the temporary set
+-- private until the last operand succeeds. An opaque operand invalidates
+-- the proof, whereas a trusted empty operand contributes no roots.
+fn selected_projections(fc: *Fcu<>, recipes: Slice<TermId>) -> !VerifyErr ?Vec<Place> {
     let pool = fc.pool;
     let site = luna_body_ir.ExprId.new(0u32).unwrap();
-    var receiver: ?Place = null;
-    var call = recipe;
-    for _ in 0usize..128usize {
-        if (projection(pool, call, .selected = true)!) is p? do {
-            let parent? = receiver else { return p; }
+    let root = Place { root: .param, ordinal: 0u32 }
+    var pending = Vec<ViewOperand>.new();
+    var result = Vec<Place>.new();
+    var fuel = 4096usize;
+    for i in 0usize..recipes.len() {
+        pending.push(ViewOperand { term_id: recipes[i].*, receiver: root });
+    }
+    while pending.pop() is item? do {
+        return error VerifyErr.MemoryBudgetExceeded(site) while fuel == 0usize;
+        fuel -= 1usize;
+        let call = item.term_id;
+        continue while empty_projection(pool, call);
+        let projected = if pool.tag_of(call) == RawTermTag.comptime_call {
+            projection(pool, call, .selected = true)!
+        } else {
+            return_root(pool, call)!
+        }
+        if projected is p? do {
             return null while p.ordinal != 0u32;
-            return p.rebase(parent, site)!;
+            result.push(p.rebase(item.receiver, site)!);
+            continue;
         }
         return null while pool.tag_of(call) != RawTermTag.comptime_call
             or pool.extra_word(call, 1usize) != TermId.ty_memory_view.raw_u32()
@@ -106,18 +128,17 @@ fn selected_projection(fc: *Fcu<>, recipe: TermId) -> !VerifyErr ?Place {
             or pool.extra_word(call, 3usize) != 1u32;
         let arg = term(pool, call, 4usize)!;
         let path? = return_root(pool, arg)! else { return null; }
-        if receiver is base? do {
-            return null while path.ordinal != 0u32;
-            receiver = path.rebase(base, site)!;
-        } else {
-            receiver = path;
-        }
+        return null while path.ordinal != 0u32;
+        let base = path.rebase(item.receiver, site)!;
         let raw = pool.extra_word(call, 0usize).ok_or(VerifyErr.CfgMalformed)!;
         let decl = DeclId.new(raw).ok_or(VerifyErr.CfgMalformed)!;
-        let next? = fc.decls.forwarded_view(decl) else { return null; }
-        call = next;
+        let next? = fc.decls.forwarded_views(decl) else { return null; }
+        return error VerifyErr.MemoryBudgetExceeded(site) while pending.len() + next.len() > fuel;
+        for j in 0usize..next.len() {
+            pending.push(ViewOperand { term_id: next.get(j).unwrap(), receiver: base });
+        }
     }
-    error VerifyErr.MemoryBudgetExceeded(site)
+    result
 }
 
 -- Only the declaration barrier can publish a zero-argument
@@ -245,15 +266,10 @@ impl Signature {
     fn inherited_roots(*self, fc: *Fcu<>, member: DeclId) -> !VerifyErr void {
         let source? = fc.decls.source(member) else { return; }
         return while source.owner.modifiers.is_spec;
-        if fc.decls.forwarded_view(member) is call? do {
-            if empty_projection(fc.pool, call) {
-                self.proved_empty.* = true;
-                self.views.clear();
-                return;
-            }
-            let projected? = selected_projection(fc, call)! else { return; }
-            return while projected.ordinal != 0u32;
-            self.returns.push(projected);
+        if fc.decls.forwarded_views(member) is paths? do {
+            let roots? = selected_projections(fc, paths.as_slice())! else { return; }
+            self.proved_empty.* = roots.is_empty();
+            self.returns.extend_from_slice(roots.as_slice());
             self.views.clear();
             return;
         }
@@ -298,18 +314,19 @@ impl Signature {
                 selected = concrete;
             }
 
-            if fc.decls.forwarded_view(selected) is recipe? do {
-                if empty_projection(pool, recipe) {
+            if fc.decls.forwarded_views(selected) is paths? do {
+                let roots? = selected_projections(fc, paths.as_slice())! else { continue; }
+                if roots.is_empty() {
                     self.proved_empty.* = true;
-                    let _ = unresolved.pop();
-                    continue;
+                } else {
+                    continue while count != 1usize;
+                    let actual = term(pool, call, 4usize + types)!;
+                    let base? = return_root(pool, actual)! else { continue; }
+                    let site = luna_body_ir.ExprId.new(0u32).unwrap();
+                    for j in 0usize..roots.len() {
+                        self.returns.push(roots.get(j).unwrap().rebase(base, site)!);
+                    }
                 }
-                let p? = selected_projection(fc, recipe)! else { continue; }
-                continue while count != 1usize or p.ordinal != 0u32;
-                let actual = term(pool, call, 4usize + types)!;
-                let base? = return_root(pool, actual)! else { continue; }
-                let site = luna_body_ir.ExprId.new(0u32).unwrap();
-                self.returns.push(p.rebase(base, site)!);
                 let _ = unresolved.pop();
                 continue;
             }

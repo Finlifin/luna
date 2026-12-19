@@ -940,7 +940,8 @@ fn result_from_view(proved: bool) -> !VerifyErr void {
     if proved {
         let closed = [symbol.raw_u32(), memory, 0u32, 0u32];
         let proof = pool.intern(RawTermTag.comptime_call, 0u32, closed.as_slice());
-        std.panic.assert(fc.decls.set_contract(view, Slice<u32>.empty(), .forwarding = proof));
+        let recipes = [proof];
+        std.panic.assert(fc.decls.set_contract(view, Slice<u32>.empty(), .forwarding = recipes.as_slice()));
     }
     var b = BodyIrBuilder<>.new(owner);
     let formal = b.push_local(param(ptr)).unwrap();

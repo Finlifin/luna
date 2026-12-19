@@ -71,7 +71,7 @@ fn register(pt: *PerThread<fc>, input: UnitInput, id: DeclId) -> !DriverErr void
     let h = input.hir;
     var words = Vec<u32>.new();
     var declared = false;
-    var forwarding: ?luna_pool.TermId = null;
+    var forwarding = Vec<luna_pool.TermId>.new();
     for i in 0usize..h.node(owner.node).unwrap().children.len_usize() {
         let child = h.child(owner.node, i).unwrap();
         continue while not (h.node(child).unwrap().element
@@ -126,15 +126,20 @@ fn register(pt: *PerThread<fc>, input: UnitInput, id: DeclId) -> !DriverErr void
         } else {
             luna_elab.inherited_view_roots(pt, input, id)
         }
+
+        -- A symbolic union is one local proof. Never publish a proper
+        -- subset as the portable footprint of the full declaration.
         for i in 0usize..paths.len() {
-            let path = paths.get(i).unwrap();
-            if fc.pool.tag_of(path) == luna_pool.RawTermTag.comptime_call {
-                return error DriverErr.CompilationFailed while paths.len() != 1usize;
-                forwarding = path;
-                continue;
+            if fc.pool.tag_of(paths.get(i).unwrap()) == luna_pool.RawTermTag.comptime_call {
+                forwarding.extend_from_slice(paths.as_slice());
+                break;
             }
-            luna_verify.append_view_root(fc.pool, path, words.ref)! {
-                _ => return error DriverErr.CompilationFailed,
+        }
+        if forwarding.is_empty() {
+            for i in 0usize..paths.len() {
+                luna_verify.append_view_root(fc.pool, paths.get(i).unwrap(), words.ref)! {
+                    _ => return error DriverErr.CompilationFailed,
+                }
             }
         }
     }
@@ -142,14 +147,18 @@ fn register(pt: *PerThread<fc>, input: UnitInput, id: DeclId) -> !DriverErr void
     let direct = luna_elab.direct_view_root(pt, input, id);
     let bound = applied_bound(pt, input, id)!;
     if
-        not bound.is_empty() or declared or not words.is_empty() or forwarding.is_some() or direct.is_some()
+        not bound.is_empty()
+            or declared
+            or not words.is_empty()
+            or not forwarding.is_empty()
+            or direct.is_some()
     {
         return error DriverErr.CompilationFailed while not fc
             .decls
             .set_contract(
                 id,
                 words.as_slice(),
-                .forwarding = forwarding,
+                .forwarding = forwarding.as_slice(),
                 .direct_view = direct,
                 .trait_bound = bound.as_slice(),
             );

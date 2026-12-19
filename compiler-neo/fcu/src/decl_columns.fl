@@ -18,7 +18,7 @@ impl Send for DeclColumns {}
 
 impl Sync for DeclColumns {}
 
--- The optional checked projection refines one local result bound. Only
+-- The checked projection list refines one local result bound. Only
 -- the portable footprint can cross the package boundary. Without the
 -- recipe a reader must retain the abstract view from the signature.
 struct Contract {
@@ -26,7 +26,7 @@ struct Contract {
     -- own effect summary. The two bounds must never be unioned.
     trait_bound: ?ExtraSlice,
     words: ExtraSlice,
-    forwarding: ?TermId,
+    forwarding: ?ExtraSlice,
 
     -- A method can narrow an inherited view with its own explicit
     -- qualifier. Keep the two independently checked projections apart.
