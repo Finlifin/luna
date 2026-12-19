@@ -1,6 +1,6 @@
 use model.{Change, Command, Gallery, Page, Scope}
 use silver_gui.style.linear_rgb;
-use silver_gui.{AlignItems, Motion, Pose, UiChildren, UiNode, hbox, label, progress, slider, theme_ctx, vbox}
+use silver_gui.{AlignItems, Motion, Pose, UiChildren, UiNode, WideTrack, hbox, label, theme_ctx, vbox, wide_progress, wide_slider}
 use silver_widgets.widgets.{press_motion, px}
 use silver_widgets.{ActionStyle, Bars, Mark, Palette, Tone}
 use std.prelude.*;
@@ -38,8 +38,19 @@ impl Gallery {
         for i in 0usize..5usize {
             let _ = s.action(300u32 + i.as(u32), Command.rate(i + 1usize));
         }
-        let track = slider { 0.0f32, width: 472px, height: 20px, bg: linear_rgb(p.accent) }#;
-        let value = p.text("", 72.0f32, 24.0f32, .ink = p.accent, .align = 1.0f32)#;
+        let value = p.text("", 72.0f32, 24.0f32, .align = 1.0f32)#;
+        let track =
+            wide_slider {
+                0.0f32,
+                width: 544px,
+                height: 56px,
+                padding: silver_gui.LogicalInsets.symmetric(24.0f32, 0.0f32),
+                track: WideTrack { ticks: 10u8, background: p.subtle },
+                bg: linear_rgb(p.accent).with_alpha(0.28f32),
+                p.text("Intensity", 424.0f32, 24.0f32, .ink = p.ink)#,
+                s.text(Change.amount, value, Gallery.percent),
+            }#
+                .named("Intensity");
         let n = std.fmt.format("{} of 5", rating);
         vbox {
             width: 544px,
@@ -62,24 +73,8 @@ impl Gallery {
                 s.on(.pick(1usize), p.radio("Priority", pick == 1usize, 168.0f32)#),
                 s.on(.pick(2usize), p.radio("Silent", pick == 2usize, 168.0f32)#),
             },
-            vbox {
-                width: 544px,
-                height: 104px,
-                padding: 16.0f32,
-                gap: 8.0f32,
-                radius: 12.0f32,
-                bg: linear_rgb(p.tint),
-                hbox { width: 512px, height: 28px, p.text("Intensity", 440.0f32, 24.0f32)#, s.text(Change.amount, value, Gallery.percent) },
-                hbox {
-                    width: 512px,
-                    height: 28px,
-                    gap: 12.0f32,
-                    align_items: AlignItems.center,
-                    p.text("−", 8.0f32, 22.0f32)#,
-                    s.on(Command.amount, s.value(Change.amount, track, Gallery.fraction)),
-                    p.text("+", 8.0f32, 22.0f32)#,
-                },
-            },
+            s.on(Command.amount, s.value(Change.amount, track, Gallery.fraction)),
+            Gallery.meter(s, p)#,
             hbox {
                 width: 544px,
                 height: 40px,
@@ -89,6 +84,22 @@ impl Gallery {
                 p.text(n.as_str(), 284.0f32, 32.0f32, .align = 1.0f32, .ink = p.muted)#,
             },
         }
+    }
+
+    fn meter(s: *Scope, p: Palette) -> #[theme_ctx] UiNode {
+        let value = p.text("", 72.0f32, 24.0f32, .align = 1.0f32)#;
+        let bar =
+            wide_progress {
+                0.0f32,
+                width: 544px,
+                height: 52px,
+                padding: silver_gui.LogicalInsets.symmetric(24.0f32, 0.0f32),
+                track: WideTrack { background: p.subtle },
+                p.text("Progress", 424.0f32, 24.0f32)#,
+                s.text(Change.amount, value, Gallery.percent),
+            }#
+                .named("Progress");
+        s.value(Change.amount, bar, Gallery.fraction)
     }
 
     fn action(animate: bool, s: *Scope, p: Palette, title: str, style: ActionStyle) -> #[theme_ctx] UiNode {
@@ -281,8 +292,7 @@ impl Gallery {
                     p.notice("Saved", "All changes synced", .positive, 544.0f32)#,
                     p.notice("Storage almost full", "Review large downloads", .caution, 544.0f32)#,
                     p.notice("Upload interrupted", "Check your connection and retry", .negative, 544.0f32)#,
-                    s.value(Change.amount, progress { 0.0f32, width: 544px, height: 10px, bg: linear_rgb(p.accent) }#, Gallery.fraction),
-                    s.text(Change.amount, p.caption("", 220.0f32)#, Gallery.percent),
+                    Gallery.meter(s, p)#,
                 },
             .typography =>
                 vbox {

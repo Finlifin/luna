@@ -109,6 +109,7 @@ pub use dsl.{
     UiNodeKind,
     UiProps,
     Visual,
+    WideTrack,
     branch,
     button,
     canvas,
@@ -128,6 +129,8 @@ pub use dsl.{
     spacer,
     toggle_button,
     vbox,
+    wide_progress,
+    wide_slider,
 }
 pub use runtime.{
     CoroutineStep,

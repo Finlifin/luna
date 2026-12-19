@@ -264,6 +264,7 @@ pure fn props_visual_eq(a: UiProps, b: UiProps) -> bool {
         and a.text_align == b.text_align
         and a.font_px == b.font_px
         and opt_u32_eq(a.tag, b.tag)
+        and a.track == b.track
         and a.progress_value == b.progress_value
         and opt_u32_eq(a.spring_slot, b.spring_slot)
         and a.clip_children == b.clip_children
@@ -2308,6 +2309,75 @@ impl SilverApp {
         self.stream.emit_pop_clip();
     }
 
+    fn track_quad(*self, rect: Rect, radius: f32, fill: FillStyle, local: ?u32) {
+        return while rect.width <= 0.0f32 or rect.height <= 0.0f32;
+        self
+            .stream
+            .emit_quad(
+                QuadPrimitive {
+                    bounds: rect,
+                    radii: CornerRadii.uniform(radius.min(rect.width * 0.5f32).min(rect.height * 0.5f32)),
+                    fill: fill,
+                    border_width: 0.0f32,
+                    border_color: LinearColor.transparent(),
+                    flags: LayerFlags.standard(),
+                    spring_slot: local,
+                },
+            );
+    }
+
+    fn emit_wide(*self, rect: Rect, props: UiProps, style: dsl.WideTrack, adjustable: bool, local: ?u32) {
+        let track = controls.SliderTrack.wide(rect, self.direction.*);
+        let scale = self.surface_scale.*;
+        let theme = self.theme.*;
+        let backdrop = style.background match {
+            rgb? => LinearColor.from_hex(rgb, style.opacity),
+            null => theme.card.with_alpha(style.opacity),
+        }
+        let radius = props.radius.unwrap_or(14.0f32) * scale;
+        self.track_quad(rect, radius, FillStyle.solid(backdrop), local);
+        let ratio = props.progress_value;
+        let grip = track.center(ratio);
+        let width = if adjustable and style.grip {
+            -- Keep the marker under the pointer even at the endpoints.
+            let edge = track.rail.width * ratio + track.diameter;
+            edge.min(ratio * rect.width * 3.0f32)
+        } else {
+            rect.width * ratio
+        }
+        let start = if track.rtl { rect.right() - width } else { rect.x }
+        self.track_quad(Rect.new(start, rect.y, width, rect.height), radius, props.fill.unwrap_or(FillStyle.solid(theme.border)), local);
+
+        let ticks = style.ticks.min(64u8).as(usize);
+        let ink = theme.text_primary;
+        let dot = (scale * 3.0f32).min(rect.height * 0.12f32);
+        let gutter = (rect.height * 1.7f32).min(rect.width * 0.29f32);
+        for i in 1usize..ticks.max(1usize) {
+            let x = track.center(i.as(f32) / ticks.as(f32));
+            continue while x < rect.x + gutter or x > rect.right() - gutter;
+            continue while (adjustable and style.grip and f32_abs(x - grip) < dot * 2.0f32);
+            let mid = rect.y + rect.height * 0.5f32;
+            self.track_quad(Rect.new(x - dot * 0.5f32, mid - dot * 0.5f32, dot, dot), dot * 0.5f32, FillStyle.solid(ink.with_alpha(0.13f32)), local);
+        }
+        if adjustable and style.grip {
+            let line = (scale * 2.0f32).min(track.diameter);
+            let edge = (grip - rect.x).min(rect.right() - grip);
+            let over_text = edge > track.diameter * 0.82f32 and edge < gutter;
+            let height = rect.height * if over_text { 0.12f32 } else { 0.5f32 }
+            let top = rect.y + rect.height * if over_text { 0.10f32 } else { 0.25f32 }
+            self.track_quad(Rect.new(grip - line * 0.5f32, top, line, height), line * 0.5f32, FillStyle.solid(ink.with_alpha(0.74f32)), local);
+            if over_text {
+                self
+                    .track_quad(
+                        Rect.new(grip - line * 0.5f32, rect.bottom() - rect.height * 0.22f32, line, height),
+                        line * 0.5f32,
+                        FillStyle.solid(ink.with_alpha(0.74f32)),
+                        local,
+                    );
+            }
+        }
+    }
+
     fn emit_subtree_commands(*self, nid: NodeId, damage: ?Rect) -> !GuiErr void {
         let idx = nid.index();
         if idx >= self.mounted.len() {
@@ -2394,7 +2464,9 @@ impl SilverApp {
                 );
         }
 
-        if kind == UiNodeKind.progress or kind == UiNodeKind.slider {
+        if props.track is style? do {
+            self.emit_wide(rect, props, style, kind == UiNodeKind.slider, local);
+        } else if kind == UiNodeKind.progress or kind == UiNodeKind.slider {
             let slider = kind == UiNodeKind.slider;
             let track = controls.SliderTrack.new(rect, self.direction.*);
             let rail = if slider { track.rail } else { rect }
@@ -2679,6 +2751,9 @@ impl SilverApp {
     fn slider_at(*self, tag: u32, point: Vec2) -> ?f32 {
         let id? = self.focused_slider(tag) else { return null; }
         let (rect, pos)? = self.local_point(id, point) else { return null; }
+        if self.mounted[id.index()].props.track.* matches _? {
+            return controls.SliderTrack.wide(rect, self.direction.*).at(pos.x);
+        }
         controls.SliderTrack.new(rect, self.direction.*).at(pos.x)
     }
 

@@ -1,5 +1,10 @@
 # Silver Gallery
 
+Selection 页的 Intensity、Progress 和右侧细滑条共享同一数值。
+`silver_gui.wide_slider` 可拖动，支持方向键、Home 和 End。
+`wide_progress` 只读。两者接受普通子节点，可直接放置标签和绑定数值。
+`WideTrack` 可选背景色、透明度、刻度分段数和滑条手柄，刻度不限制连续输入。
+
 在仓库根目录执行以下命令之一。脚本优先使用 `LUNA` 环境变量指定的编译器，其次查找本工作树和主工作树的 `target/release/luna`。需要
 [silver_window](../../../packages/silver_window/) 所列的 Linux Wayland 开发环境。
 

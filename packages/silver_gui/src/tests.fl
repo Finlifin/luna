@@ -2582,3 +2582,49 @@ test stable_hover_and_reversible_visual_feedback {
     app.step_feedback(0.01f32);
     check(app.feedback.len() == 0usize and app.mounted[id.index()].props.visual.x.* == 0.0f32);
 }
+
+test wide_track_shares_capture_and_value_semantics {
+    let cfg = window_config { title: "Track", width: 300u32, height: 136u32 }
+    let theme = Theme.silver_dark();
+    var app = SilverApp.new_wgpu_fallback(cfg, theme)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    let view = || -> #[theme_ctx] UiNode {
+        vbox {
+            width: 300px,
+            height: 136px,
+            gap: 8.0f32,
+            dsl.wide_slider {
+                0.375f32,
+                tag: 20u32,
+                width: 300px,
+                track: dsl.WideTrack { ticks: 10u8 },
+                label { "Weight", width: 120px, height: 24px }#,
+            }#,
+            dsl.wide_progress { 1.25f32, width: 300px, tag: 21u32 }#,
+        }
+    }
+    let root = view()# {
+        theme_ctx() => theme,
+    }
+    let _ = app.render_tree(root, null)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    let inside = Vec2.new(14.0f32, 26.0f32);
+    check(app.hit_test_tag(inside).contains(20u32));
+    app.focus_tag(20u32);
+    let rect? = app.rect_of_tag(20u32) else { builtin.control.runtime_abort(); }
+    check(rect.height == 56.0f32);
+    check(app.slider_at(20u32, Vec2.new(0.0f32, 4.0f32)).unwrap_or(-1.0f32) == 0.0f32);
+    check(app.slider_at(20u32, Vec2.new(310.0f32, 40.0f32)).unwrap_or(-1.0f32) == 1.0f32);
+    check(app.slider_key(20u32, .end).unwrap_or(-1.0f32) == 1.0f32);
+    app.set_direction(.rtl);
+    check(app.slider_at(20u32, Vec2.new(0.0f32, 42.0f32)).unwrap_or(-1.0f32) == 1.0f32);
+    app.focus_tag(21u32);
+    check(app.slider_key(21u32, .home) matches null);
+    for dir in [Direction.ltr, Direction.rtl] {
+        let track = controls.SliderTrack.wide(rect, dir);
+        let grip = track.center(0.375f32);
+        check(f32_abs(track.at(grip).unwrap() - 0.375f32) < 0.001f32);
+    }
+}

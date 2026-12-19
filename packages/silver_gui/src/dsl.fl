@@ -160,7 +160,18 @@ struct Editing {
 
 derive Clone, Copy, Debug, Eq for Editing;
 
+-- The track and its labels share one control, focus target and hit area.
+pub struct WideTrack {
+    pub background: ?u32 = null,
+    pub opacity: f32 = 1.0f32,
+    pub ticks: u8 = 0u8,
+    pub grip: bool = true,
+}
+
+derive Clone, Copy, Debug, Eq for WideTrack;
+
 pub struct UiProps {
+    track: ?WideTrack = null,
     overlay: ?overlay.Policy = null,
     interaction: interaction.Interaction,
     editing: ?Editing,
@@ -292,6 +303,9 @@ impl ExtendedVariadicCollector for WidgetProps<kind> where kind: Symbol {
                         and kind != .button
                 {
                     meta.compilation.err("text properties require a label or button")
+                }
+                inline if key == .track and kind != .wide_slider and kind != .wide_progress {
+                    meta.compilation.err("track requires wide_slider or wide_progress")
                 }
                 inline if key == .value or key == .progress_value {
                     meta.compilation.err("pass the progress ratio as the first argument")
@@ -751,6 +765,35 @@ fn make_toggle(title: str, selected: bool, props: WidgetProps<.button>) -> #[the
         }
     }
     make_button(title, config)#
+}
+
+pub fn wide_slider(value: f32, ...children: UiChildren, ...props: WidgetProps<.wide_slider>) -> #[theme_ctx] &children UiNode {
+    make_wide(value, children, props.props, true)#
+}
+
+pub fn wide_progress(value: f32, ...children: UiChildren, ...props: WidgetProps<.wide_progress>) -> #[theme_ctx] &children UiNode {
+    make_wide(value, children, props.props, false)#
+}
+
+fn make_wide(value: f32, children: UiChildren, props: UiProps, adjustable: bool) -> #[theme_ctx] &children UiNode {
+    let t = theme_ctx()#;
+    var p = props;
+    p.track = p.track.unwrap_or(WideTrack {});
+    p.style.mode = LayoutMode.flex;
+    p.style.direction = FlexDirection.row;
+    p.style.align_items = AlignItems.center;
+    if not p.style.height.is_definite() {
+        p.style.height = 56px;
+    }
+    if p.radius matches null {
+        p.radius = 14.0f32;
+    }
+    if p.fill matches null {
+        p.fill = FillStyle.solid(t.accent.to_linear().with_alpha(0.24f32));
+    }
+    p.progress_value = f32_clamp(value, 0.0f32, 1.0f32);
+    let kind = if adjustable { UiNodeKind.slider } else { UiNodeKind.progress }
+    UiNode { projection: null, decoration: null, kind: kind, props: p, text: String.new(), children: children.items }
 }
 
 pub fn slider(value: f32, ...props: WidgetProps<.slider>) -> #[theme_ctx] UiNode {
