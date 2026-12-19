@@ -7348,6 +7348,7 @@ impl<'a> UnitLowerer<'a> {
             | ExprView::MemEffectAtomic { .. }
             | ExprView::MemEffectJoin(_, _)
             | ExprView::MemSeparated(_, _)
+            | ExprView::MemSubView(_, _)
             | ExprView::QuoteExpr { .. } => Ok(self.unit.push_inst(
                 IirOp::Unit,
                 0,

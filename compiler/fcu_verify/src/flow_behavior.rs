@@ -653,6 +653,7 @@ fn visit_flow_exprs(
             | ExprView::MemEffectAtomic { .. }
             | ExprView::MemEffectJoin(_, _)
             | ExprView::MemSeparated(_, _)
+            | ExprView::MemSubView(_, _)
             | ExprView::QuoteExpr { .. }
             | ExprView::SpliceExpr { .. }
             | ExprView::Unknown(_, _) => {}
@@ -1220,6 +1221,7 @@ fn is_non_runtime_precondition(fcu: &fcu::Fcu, body: BodyIrRef<'_>, expr: ExprId
     }
     match body.expr_view(expr) {
         ExprView::MemSeparated(_, _)
+        | ExprView::MemSubView(_, _)
         | ExprView::TypeEqual(_, _)
         | ExprView::ImplicitQuery { .. }
         | ExprView::TypeHasField { .. }
@@ -1239,7 +1241,12 @@ fn is_non_runtime_precondition(fcu: &fcu::Fcu, body: BodyIrRef<'_>, expr: ExprId
                 fcu.decls.meta(decl).is_some_and(|m| {
                     matches!(
                         fcu.pool.sym_str(m.name),
-                        "repeatable" | "nonescaping_args"
+                        "repeatable"
+                            | "nonescaping_args"
+                            | "sub_view"
+                            | "separated"
+                            | "reach_subset"
+                            | "reach_static"
                     )
                 })
             })
@@ -3767,6 +3774,7 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
             | ExprView::MemEffectAtomic { .. }
             | ExprView::MemEffectJoin(_, _)
             | ExprView::MemSeparated(_, _)
+            | ExprView::MemSubView(_, _)
             | ExprView::QuoteExpr { .. }
             | ExprView::SpliceExpr { .. }
             | ExprView::Unknown(_, _) => WalkResult::empty(),

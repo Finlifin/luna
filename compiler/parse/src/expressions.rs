@@ -2352,6 +2352,15 @@ mod cmtt_qualifier_tests {
             "pub fn f() -> &.constant str { \"hi\" }",
             "pub fn f(a: i32) -> &a'cell *i32 { a.ref }",
             "pub fn f(a: *i32, n: usize) -> &a'refcell(0..n) *i32 { a }",
+            "pub fn f(a: T) -> &a'reach T where T { a }",
+            "pub spec fn reach_subset(a: T, b: U) -> bool where T, U { sub_view(a'reach, b'reach) }",
+            "pub spec fn reach_static(a: T) -> bool where T { sub_view(a'reach, .immortal) }",
+            r#"pub fn apply(f: %c fn(T) -> U, x: T) -> &f(x)'call_view U
+               where T, U, c: Type.vars.Closure,
+                   outcomes f(x)'call_outcomes { f(x) }"#,
+            r#"pub fn opt_map(opt: ?T, f: %c fn(T) -> U) -> &(opt match { value? => f(value)'call_view, null => empty_view() }) ?U
+               where T, U, c: Type.vars.Closure,
+                   outcomes opt match { value? => f(value)'call_outcomes, null => empty_effect() } { null }"#,
             "pub fn f(a: *i32) -> &a ?*i32 { null }",
             "pub fn f(a: str) -> &a !IoErr str { a }",
             "pub fn f(a: str) -> !IoErr &a str { a }",

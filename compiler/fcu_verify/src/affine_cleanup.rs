@@ -3424,6 +3424,7 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
             | ExprView::MemEffectAtomic { .. }
             | ExprView::MemEffectJoin(_, _)
             | ExprView::MemSeparated(_, _)
+            | ExprView::MemSubView(_, _)
             | ExprView::QuoteExpr { .. } => None,
 
             ExprView::AssertReachability { value, .. } => self.check_expr(state, value),

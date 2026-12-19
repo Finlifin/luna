@@ -3670,7 +3670,8 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
             | ExprView::MemViewUnion(_)
             | ExprView::MemEffectAtomic { .. }
             | ExprView::MemEffectJoin(..)
-            | ExprView::MemSeparated(..) => Ok(EvalFlow::Value(VmVal::UNIT)),
+            | ExprView::MemSeparated(..)
+            | ExprView::MemSubView(..) => Ok(EvalFlow::Value(VmVal::UNIT)),
             ExprView::QuoteExpr { fragment, .. } => {
                 let mut frag = body
                     .quote_fragments

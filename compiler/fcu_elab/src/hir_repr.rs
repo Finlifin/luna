@@ -869,6 +869,9 @@ pub enum OwnedExprKind {
         target: OwnedExprId,
         range: Option<OwnedExprId>,
     },
+    TakeReach(OwnedExprId),
+    TakeCallOutcomes(OwnedExprId),
+    TakeCallView(OwnedExprId),
     TakeBitVec(OwnedExprId),
     TakeTagName(OwnedExprId),
     TakeAttribute(OwnedExprId),
@@ -1900,6 +1903,11 @@ impl<'a, 'hir> FileHirLowerer<'a, 'hir> {
                 target: self.lower_expr(target),
                 range: range.map(|e| self.lower_expr(e)),
             },
+            hir::ExprKind::TakeReach(e) => OwnedExprKind::TakeReach(self.lower_expr(e)),
+            hir::ExprKind::TakeCallOutcomes(e) => {
+                OwnedExprKind::TakeCallOutcomes(self.lower_expr(e))
+            }
+            hir::ExprKind::TakeCallView(e) => OwnedExprKind::TakeCallView(self.lower_expr(e)),
             hir::ExprKind::TakeBitVec(e) => OwnedExprKind::TakeBitVec(self.lower_expr(e)),
             hir::ExprKind::TakeIntrinsic(e) => OwnedExprKind::TakeIntrinsic(self.lower_expr(e)),
             hir::ExprKind::TakeTagName(e) => OwnedExprKind::TakeTagName(self.lower_expr(e)),
@@ -2681,6 +2689,9 @@ fn hash_expr(h: &mut Sha256, file: &OwnedFileHir, id: OwnedExprId) -> u32 {
         | OwnedExprKind::Invariant(e)
         | OwnedExprKind::Decreases(e)
         | OwnedExprKind::TakeCell(e)
+        | OwnedExprKind::TakeReach(e)
+        | OwnedExprKind::TakeCallOutcomes(e)
+        | OwnedExprKind::TakeCallView(e)
         | OwnedExprKind::TakeBitVec(e)
         | OwnedExprKind::TakeIntrinsic(e)
         | OwnedExprKind::TypeOf(e) => {
@@ -4694,6 +4705,18 @@ fn enc_expr(e: &mut Enc, ex: &OwnedExpr) {
             e.u32(target.0);
             e.opt_expr(*range);
         }
+        OwnedExprKind::TakeReach(x) => {
+            e.u8(104);
+            e.u32(x.0);
+        }
+        OwnedExprKind::TakeCallOutcomes(x) => {
+            e.u8(105);
+            e.u32(x.0);
+        }
+        OwnedExprKind::TakeCallView(x) => {
+            e.u8(106);
+            e.u32(x.0);
+        }
         OwnedExprKind::TakeBitVec(x) => {
             e.u8(61);
             e.u32(x.0);
@@ -5177,6 +5200,9 @@ fn dec_expr(d: &mut Dec<'_>) -> Result<OwnedExpr, String> {
         },
         99 => OwnedExprKind::DstDeref(OwnedExprId(d.u32()?)),
         100 => OwnedExprKind::Attributed(OwnedExprId(d.u32()?), OwnedExprId(d.u32()?)),
+        104 => OwnedExprKind::TakeReach(OwnedExprId(d.u32()?)),
+        105 => OwnedExprKind::TakeCallOutcomes(OwnedExprId(d.u32()?)),
+        106 => OwnedExprKind::TakeCallView(OwnedExprId(d.u32()?)),
         _ => return Err(format!("invalid expr tag {tag}")),
     };
     Ok(OwnedExpr {

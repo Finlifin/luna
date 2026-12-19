@@ -1926,7 +1926,8 @@ impl<'a> BcCompiler<'a> {
             | ExprView::MemViewUnion(_)
             | ExprView::MemEffectAtomic { .. }
             | ExprView::MemEffectJoin(_, _)
-            | ExprView::MemSeparated(_, _) => {
+            | ExprView::MemSeparated(_, _)
+            | ExprView::MemSubView(_, _) => {
                 let (mode, imm) = self.push_desc(&[expr.0])?;
                 self.emit_a(bc_op::MEM_SPEC, mode, dst, 0, imm, expr);
             }

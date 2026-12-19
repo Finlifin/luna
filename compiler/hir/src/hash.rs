@@ -163,6 +163,9 @@ fn expr_contains_placeholder(expr: &Expr<'_>) -> bool {
         | ExprKind::LiftType(inner)
         | ExprKind::TakeOld(inner)
         | ExprKind::TakeCell(inner)
+        | ExprKind::TakeReach(inner)
+        | ExprKind::TakeCallOutcomes(inner)
+        | ExprKind::TakeCallView(inner)
         | ExprKind::TakeBitVec(inner)
         | ExprKind::TakeTagName(inner)
         | ExprKind::TakeAttribute(inner)
@@ -1984,6 +1987,18 @@ impl<'a> HashCtx<'a> {
                 self.tag(b"e:take-refcell");
                 self.hash_expr(target);
                 self.opt(*range, |h, r| h.hash_expr(r));
+            }
+            ExprKind::TakeReach(e) => {
+                self.tag(b"e:take-reach");
+                self.hash_expr(e);
+            }
+            ExprKind::TakeCallOutcomes(e) => {
+                self.tag(b"e:take-call-outcomes");
+                self.hash_expr(e);
+            }
+            ExprKind::TakeCallView(e) => {
+                self.tag(b"e:take-call-view");
+                self.hash_expr(e);
             }
             ExprKind::TakeBitVec(e) => {
                 self.tag(b"e:take-bitvec");

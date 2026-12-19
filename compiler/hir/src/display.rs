@@ -1098,6 +1098,9 @@ impl Display for ExprKind<'_> {
             Self::TakeRefCell { target, range } => {
                 form!(f, "take-refcell", "target" => target, "range" => Maybe(*range))
             }
+            Self::TakeReach(value) => form!(f, "take-reach", "value" => value),
+            Self::TakeCallOutcomes(call) => form!(f, "take-call-outcomes", "call" => call),
+            Self::TakeCallView(call) => form!(f, "take-call-view", "call" => call),
             Self::TakeIntrinsic(value) => form!(f, "take-intrinsic", "tag" => value),
             Self::TakeAttribute(value) => form!(f, "take-attribute", "value" => value),
             Self::TakeTagName(value) => form!(f, "take-tag-name", "value" => value),

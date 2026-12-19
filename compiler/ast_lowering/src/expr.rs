@@ -481,6 +481,33 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
                             span,
                         }
                     }
+                    "reach" => {
+                        let inner_expr = self.lower_expr(ctx, children[0]);
+                        let inner_ref = self.arena.alloc_expr(inner_expr);
+                        Expr {
+                            hir_id: self.next_hir_id(),
+                            kind: ExprKind::TakeReach(inner_ref),
+                            span,
+                        }
+                    }
+                    "call_outcomes" => {
+                        let inner_expr = self.lower_expr(ctx, children[0]);
+                        let inner_ref = self.arena.alloc_expr(inner_expr);
+                        Expr {
+                            hir_id: self.next_hir_id(),
+                            kind: ExprKind::TakeCallOutcomes(inner_ref),
+                            span,
+                        }
+                    }
+                    "call_view" => {
+                        let inner_expr = self.lower_expr(ctx, children[0]);
+                        let inner_ref = self.arena.alloc_expr(inner_expr);
+                        Expr {
+                            hir_id: self.next_hir_id(),
+                            kind: ExprKind::TakeCallView(inner_ref),
+                            span,
+                        }
+                    }
                     "tuple_enumerate" => {
                         let value = self.lower_expr(ctx, children[0]);
                         Expr {

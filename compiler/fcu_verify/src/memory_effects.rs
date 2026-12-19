@@ -977,7 +977,7 @@ struct TwoGraphState {
     /// Statement-scoped rvalue temporary nodes killed at the end of the enclosing statement.
     stmt_temps: Vec<ResourceNodeId>,
     /// Fixed root region nodes (`MemoryRootKind`).
-    root_region_nodes: [ResourceNodeId; 6],
+    root_region_nodes: [ResourceNodeId; 7],
     constant_node: ResourceNodeId,
     /// Path-sensitive boolean facts established by dominating `if` conditions (and surviving
     /// early-return guards), invalidated on reassignment of the tracked local.
@@ -1042,6 +1042,11 @@ impl TwoGraphState {
             alloc_node(
                 &mut nodes,
                 ResourceOrigin::RootRegion(MemoryRootKind::External),
+                false,
+            ),
+            alloc_node(
+                &mut nodes,
+                ResourceOrigin::RootRegion(MemoryRootKind::Immortal),
                 false,
             ),
         ];
@@ -5766,11 +5771,12 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
 
             // ── Spec-layer Memory Operations & Disjointness ─────────────────
             ExprView::MemSpecUnary { op, operand } => {
-                let deps = self.eval_expr(state, operand);
                 match op {
                     MemSpecUnaryOp::CellView
                     | MemSpecUnaryOp::StrView
-                    | MemSpecUnaryOp::AddrPtr => deps,
+                    | MemSpecUnaryOp::AddrPtr
+                    | MemSpecUnaryOp::ReachView => self.eval_expr(state, operand),
+                    MemSpecUnaryOp::CallOutcomes | MemSpecUnaryOp::CallView => DepSet::new(),
                 }
             }
 
@@ -5814,6 +5820,12 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 let l_deps = self.eval_expr(state, left);
                 let r_deps = self.eval_expr(state, right);
                 self.verify_separated(state, &l_deps, &r_deps, expr, None, Some((left, right)));
+                DepSet::new()
+            }
+
+            ExprView::MemSubView(left, right) => {
+                let _ = self.eval_expr(state, left);
+                let _ = self.eval_expr(state, right);
                 DepSet::new()
             }
 
