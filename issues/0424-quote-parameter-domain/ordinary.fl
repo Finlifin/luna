@@ -1,0 +1,8 @@
+fn inspect(p: *u32) -> u32 {
+    1u32
+}
+
+fn probe() -> u32 {
+    var value = 7u16;
+    inspect(value.ref)
+}
