@@ -1,0 +1,15 @@
+use std.collections.Vec;
+
+struct Item {
+    index: u32,
+}
+
+fn accept(p: *Vec<Item>, value: Item)
+where
+    requires separated(p.buffer(), value'reach),
+{}
+
+pub fn store(p: *Vec<Item>, n: u32) {
+    let value = Item { index: n }
+    accept(p, value);
+}
