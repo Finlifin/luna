@@ -26,6 +26,7 @@ impl SecondaryTable<Tag, T, .A = A, .allocator = alloc> where Tag, T, A :- Alloc
 
     pub fn try_insert(*self, id: Idx<Tag>, value: T) -> !AllocErr ?T
     where
+        requires separated(self.slots.buffer(), value'reach),
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and kill(self.slots.buffer())
@@ -56,6 +57,7 @@ impl SecondaryTable<Tag, T, .A = A, .allocator = alloc> where Tag, T, A :- Alloc
 
     pub fn insert(*self, id: Idx<Tag>, value: T) -> !DecideAllocErr(alloc) ?T
     where
+        requires separated(self.slots.buffer(), value'reach),
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and kill(self.slots.buffer())
