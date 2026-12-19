@@ -1558,6 +1558,7 @@ pub struct Protocols {
     pub lt_trait: Option<DeclId>,
     pub gt_trait: Option<DeclId>,
     pub ord_trait: Option<DeclId>,
+    pub eq_trait: Option<DeclId>,
     pub comptime_add_trait: Option<DeclId>,
     pub comptime_sub_trait: Option<DeclId>,
     pub comptime_mul_trait: Option<DeclId>,
@@ -1566,6 +1567,7 @@ pub struct Protocols {
     pub comptime_lt_trait: Option<DeclId>,
     pub comptime_gt_trait: Option<DeclId>,
     pub comptime_ord_trait: Option<DeclId>,
+    pub comptime_eq_trait: Option<DeclId>,
     pub builtin_implementation_packages: BTreeSet<PackageId>,
 }
 

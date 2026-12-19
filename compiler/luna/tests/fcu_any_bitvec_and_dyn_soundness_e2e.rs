@@ -3904,3 +3904,158 @@ fn main() -> i32 {
         assert_eq!(build_and_run_opt("dr0016_positive_static_and_static_var", positive, opt), 42);
     }
 }
+
+#[test]
+fn issue_0186_eq_and_ne_dispatch_through_eq_and_comptime_eq_traits() {
+    // 1. Non-`Eq` struct, `?NonEq == ?NonEq`, `(NonEq, i32) == (NonEq, i32)`, and `Array<NonEq, 1>`
+    //    MUST be rejected (`E2269`) instead of falling back to raw structural comparison!
+    assert_check_rejects(
+        "issue_0186_non_eq_struct_rejected",
+        r#"
+struct NonEq { x: i32 }
+fn main() -> i32 {
+    let a = NonEq { x: 1i32 };
+    let b = NonEq { x: 1i32 };
+    if a == b { 1i32 } else { 0i32 }
+}
+"#,
+        &["E2269", "Eq"],
+    );
+    assert_check_rejects(
+        "issue_0186_optional_non_eq_rejected",
+        r#"
+struct NonEq { x: i32 }
+fn main() -> i32 {
+    let a: ?NonEq = NonEq { x: 1i32 };
+    let b: ?NonEq = NonEq { x: 1i32 };
+    if a == b { 1i32 } else { 0i32 }
+}
+"#,
+        &["E2269", "Eq"],
+    );
+    assert_check_rejects(
+        "issue_0186_tuple_non_eq_rejected",
+        r#"
+struct NonEq { x: i32 }
+fn main() -> i32 {
+    let a = (NonEq { x: 1i32 }, 2i32);
+    let b = (NonEq { x: 1i32 }, 2i32);
+    if a == b { 1i32 } else { 0i32 }
+}
+"#,
+        &["E2269", "Eq"],
+    );
+    assert_check_rejects(
+        "issue_0186_array_non_eq_rejected",
+        r#"
+struct NonEq { x: i32 }
+fn main() -> i32 {
+    let a: Array<NonEq, 1> = [NonEq { x: 1i32 }];
+    let b: Array<NonEq, 1> = [NonEq { x: 1i32 }];
+    if a == b { 1i32 } else { 0i32 }
+}
+"#,
+        &["E2269", "Eq"],
+    );
+    assert_check_rejects(
+        "issue_0186_unconstrained_generic_eq_rejected",
+        r#"
+fn eq_any(a: T, b: T) -> bool where T { a == b }
+fn main() -> i32 { 0i32 }
+"#,
+        &["E2269", "Eq"],
+    );
+
+    // 2. Full runtime + comptime dispatch parity at O0 and O2:
+    //    - `String == String`, `String == "hello"` (`Eq<.Rhs = str>`)
+    //    - `Vec<i32> == Vec<i32>`
+    //    - Custom `Mod10` (`==`, `!=`, `?Mod10 == ?Mod10`, `(Mod10, i32) == (Mod10, i32)`)
+    //    - `TotalFloat<f64>` IEEE-754 `totalOrder` (`-0.0 != +0.0`, `NaN == NaN`)
+    //    - `ComptimeEq` on `CMod10` inside `comptime` block
+    //    - `?NonEq == null` tag check remains valid!
+    let positive = r#"
+use std.prelude.*;
+use std.string.String;
+use std.collections.Vec;
+
+struct Mod10 { v: i32 }
+impl Eq for Mod10 {
+    fn eq(*self, other: *Self) -> bool {
+        (self.v.* % 10i32) == (other.v.* % 10i32)
+    }
+}
+
+struct CMod10 { v: i32 }
+comptime impl ComptimeEq for CMod10 {
+    pure comptime fn eq(self, other: Self) -> bool {
+        (self.v % 10i32) == (other.v % 10i32)
+    }
+}
+
+struct NonEq { x: i32 }
+
+const CT_EQ: bool = comptime {
+    let a = CMod10 { v: 13i32 };
+    let b = CMod10 { v: 23i32 };
+    let c = CMod10 { v: 24i32 };
+    (a == b) and (a != c)
+};
+
+fn main() -> i32 {
+    var fails = 0i32;
+
+    -- 1. String == String and heterogeneous String == str
+    let s1 = String.from_str("hello");
+    let s2 = String.from_str("hello");
+    if not (s1 == s2) { fails = fails + 1i32; }
+    if not (s1 == "hello") { fails = fails + 2i32; }
+
+    -- 2. Vec == Vec
+    var v1 = Vec<i32>.new();
+    var v2 = Vec<i32>.new();
+    v1.ref.push(1i32);
+    v1.ref.push(2i32);
+    v2.ref.push(1i32);
+    v2.ref.push(2i32);
+    if not (v1 == v2) { fails = fails + 4i32; }
+
+    -- 3. Custom Eq `==`, `!=`, `?Mod10 == ?Mod10`, `(Mod10, i32) == (Mod10, i32)`
+    let a = Mod10 { v: 13i32 };
+    let b = Mod10 { v: 23i32 };
+    if not (a == b) { fails = fails + 8i32; }
+    if a != b { fails = fails + 16i32; }
+    let oa: ?Mod10 = Mod10 { v: 13i32 };
+    let ob: ?Mod10 = Mod10 { v: 23i32 };
+    if not (oa == ob) { fails = fails + 32i32; }
+    let ta = (Mod10 { v: 13i32 }, 7i32);
+    let tb = (Mod10 { v: 23i32 }, 7i32);
+    if not (ta == tb) { fails = fails + 64i32; }
+
+    -- 4. ComptimeEq
+    if not CT_EQ { fails = fails + 128i32; }
+
+    -- 5. TotalFloat IEEE-754 totalOrder: -0.0 != +0.0, NaN == NaN
+    let t_neg = TotalFloat<f64>.new(-0.0f64);
+    let t_pos = TotalFloat<f64>.new(0.0f64);
+    if t_neg == t_pos { fails = fails + 256i32; }
+    let nan = 0.0f64 / 0.0f64;
+    let tn1 = TotalFloat<f64>.new(nan);
+    let tn2 = TotalFloat<f64>.new(nan);
+    if not (tn1 == tn2) { fails = fails + 512i32; }
+
+    -- 6. `?NonEq == null` tag check stays valid
+    let opt_ne: ?NonEq = null;
+    if not (opt_ne == null) { fails = fails + 1024i32; }
+
+    -- 7. Rvalue struct and rvalue tuple equality dispatch
+    if not (Mod10 { v: 13i32 } == Mod10 { v: 23i32 }) { fails = fails + 2048i32; }
+    if not ((Mod10 { v: 13i32 }, 7i32) == (Mod10 { v: 23i32 }, 7i32)) { fails = fails + 4096i32; }
+
+    if fails == 0i32 { return 42i32; }
+    fails
+}
+"#;
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        assert_eq!(build_and_run_opt("issue_0186_eq_comptime_eq_dispatch", positive, opt), 42);
+    }
+}

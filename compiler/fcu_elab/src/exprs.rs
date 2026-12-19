@@ -26395,7 +26395,25 @@ fn elaborate_binary_expr(
                         TermData::Rigid { .. } | TermData::Bound { .. }
                     )))
         {
-            Some(lty_val)
+            let is_eq_cmp = matches!(op, OwnedBinOp::Eq | OwnedBinOp::Ne);
+            if is_eq_cmp
+                && !is_eq_scalar_type(elab.pool(), lty_val.core)
+                && !matches!(
+                    elab.pool().view(lty_val.core),
+                    TermData::Optional(_)
+                        | TermData::ErrorResult { .. }
+                        | TermData::Rigid { .. }
+                        | TermData::Bound { .. }
+                )
+                && !is_unsuffixed_lit(rhs)
+                && !matches!(file.expr(rhs).kind, OwnedExprKind::Null)
+            {
+                // Preserve heterogeneous `Eq<.Rhs = R>` (e.g. `String == "hello"`):
+                // do not force `rhs` to unify with `lhs`'s nominal type before trait dispatch.
+                None
+            } else {
+                Some(lty_val)
+            }
         } else {
             None
         };
@@ -26463,6 +26481,7 @@ fn elaborate_binary_expr(
     );
     let is_ord_cmp = matches!(op, OwnedBinOp::Le | OwnedBinOp::Ge)
         || matches!(op, OwnedBinOp::Lt(p) | OwnedBinOp::Gt(p) if p.is_empty());
+    let is_eq_cmp = matches!(op, OwnedBinOp::Eq | OwnedBinOp::Ne);
     let lhs_is_scalar_cmp = lhs_is_prim_num
         || lhs_is_bitvec
         || matches!(
@@ -26470,14 +26489,30 @@ fn elaborate_binary_expr(
             TermData::Primitive(Primitive::Bool | Primitive::Char | Primitive::Str)
                 | TermData::Pointer(_)
         );
+    let is_null_tag_cmp = is_eq_cmp
+        && (matches!(file.expr(lhs).kind, OwnedExprKind::Null)
+            || matches!(file.expr(rhs).kind, OwnedExprKind::Null)
+            || matches!(elab.pool().view(l_ty.core), TermData::Optional(t) if t == TermId::ANY_TYPE)
+            || matches!(elab.pool().view(r_ty.core), TermData::Optional(t) if t == TermId::ANY_TYPE));
+    let eq_uses_fast_path = is_eq_cmp
+        && (is_null_tag_cmp
+            || (is_eq_scalar_type(elab.pool(), l_ty.core)
+                && is_eq_scalar_type(elab.pool(), r_ty.core)));
     let use_fast_path = is_logical
-        || (is_cmp && (!is_ord_cmp || lhs_is_scalar_cmp))
+        || eq_uses_fast_path
+        || (is_ord_cmp && lhs_is_scalar_cmp)
         || (is_plain_arith && lhs_is_prim_num && rhs_is_prim_num)
         || (is_wrapping_arith && lhs_is_fixed_int && rhs_is_fixed_int)
         || (is_concat && ((lhs_is_bitvec && rhs_is_bitvec) || is_comptime_fallback_concat));
 
     if !use_fast_path {
-        if is_ord_cmp && !lhs_is_scalar_cmp {
+        if is_eq_cmp {
+            if let Some(res) = try_elaborate_eq_via_protocol(
+                exec, elab, file, op, l_e, l_ty, r_e, r_ty, span, range, 0,
+            )? {
+                return Ok(res);
+            }
+        } else if is_ord_cmp && !lhs_is_scalar_cmp {
             if let Some(ord_trait) = elab.pt.fcu.protocols.ord_trait {
                 let ord_method = match op {
                     OwnedBinOp::Lt(_) => "lt",
@@ -26794,6 +26829,605 @@ fn operator_protocol_for_binop(
         }
         _ => None,
     }
+}
+
+/// True when `core` is a built-in scalar/primitive/pointer/function type whose `==`/`!=`
+/// is lowered directly via `IntegerOp::Equal`/`NotEqual` without invoking `Eq`/`ComptimeEq`.
+fn is_eq_scalar_type(pool: &semantic_pool::SemanticPool, core: TermId) -> bool {
+    if is_unresolved_binop_term(pool, core) {
+        return true;
+    }
+    match pool.view(core) {
+        TermData::Primitive(_)
+        | TermData::Pointer(_)
+        | TermData::Function { .. }
+        | TermData::PureFunction(_)
+        | TermData::UnsafeFunction(_)
+        | TermData::AbiFunction { .. }
+        | TermData::ComptimeFunction(_)
+        | TermData::NormalFormFunction { .. } => true,
+        TermData::RefinedCallback { base, .. } | TermData::RefinedTrait { base, .. } => {
+            is_eq_scalar_type(pool, base)
+        }
+        _ => false,
+    }
+}
+
+fn is_unit_only_enum_nominal(
+    exec: &FcuElabExecutor,
+    elab: &mut UnitElab<'_, '_, '_>,
+    decl: DeclId,
+) -> bool {
+    let Ok(nh) = elab.pt.ensure_nominal_header(decl, exec).copied() else {
+        return false;
+    };
+    if !matches!(nh.kind, DeclKind::Enum | DeclKind::SyntheticEnum) {
+        return false;
+    }
+    let words = elab.pool().extra_slice(nh.variants);
+    if words.is_empty() {
+        return true;
+    }
+    let count = words[0] as usize;
+    let mut cursor = 1usize;
+    for _ in 0..count {
+        if cursor + 3 > words.len() {
+            return false;
+        }
+        let field_count = words[cursor + 2] as usize;
+        if field_count > 0 {
+            return false;
+        }
+        cursor += 3;
+    }
+    true
+}
+
+fn eq_method_param_expects_ptr(
+    exec: &FcuElabExecutor,
+    elab: &mut UnitElab<'_, '_, '_>,
+    method_decl: DeclId,
+    param_idx: usize,
+) -> bool {
+    elab.pt
+        .ensure_decl_sig(method_decl, exec)
+        .ok()
+        .is_some_and(|sig| {
+            let mut cur = sig.sig;
+            for _ in 0..4 {
+                match elab.pool().view(cur) {
+                    TermData::PureFunction(inner)
+                    | TermData::UnsafeFunction(inner)
+                    | TermData::ComptimeFunction(inner)
+                    | TermData::AbiFunction { inner, .. } => cur = inner,
+                    _ => break,
+                }
+            }
+            matches!(
+                elab.pool().view(cur),
+                TermData::Function { params, .. }
+                    if params
+                        .get(param_idx)
+                        .is_some_and(|p| matches!(elab.pool().view(p.ty), TermData::Pointer(_)))
+            )
+        })
+}
+
+fn materialize_eq_rvalue_if_needed(
+    elab: &mut UnitElab<'_, '_, '_>,
+    expr: ExprId,
+    ty: TypeRef,
+    range: SourceRange,
+) -> (ExprId, Option<ExprId>) {
+    if is_addressable_place_expr(elab, expr) {
+        return (expr, None);
+    }
+    let tmp_loc = elab.alloc_local(
+        ty,
+        LocalSlotFlags::SYNTHETIC | LocalSlotFlags::LEXICAL_STORAGE,
+        crate::locals::NO_HIR_LOCAL,
+        OptSymId::NONE,
+    );
+    let let_tmp = elab
+        .body
+        .emit_let(tmp_loc, expr, TypeRef::from_closed(TermId::VOID), range);
+    let tmp_e = elab.body.emit_local(tmp_loc, ty, range);
+    (tmp_e, Some(let_tmp))
+}
+
+fn adapt_eq_rhs_arg(
+    exec: &FcuElabExecutor,
+    elab: &mut UnitElab<'_, '_, '_>,
+    r_e: ExprId,
+    r_ty: TypeRef,
+    expects_ptr: bool,
+    range: SourceRange,
+) -> ElabResult<(ExprId, TypeRef, Option<ExprId>)> {
+    if !expects_ptr || matches!(elab.pool().view(r_ty.core), TermData::Pointer(_)) {
+        return Ok((r_e, r_ty, None));
+    }
+    if expr_projects_packed_field(exec, elab, r_e) && !elab.undo.in_speculative_probe() {
+        let diag = elab.emit_error(
+            SourceSpan::new(range.start, range.end),
+            Some(2211),
+            "cannot take an aligned pointer to a field of a packed struct",
+        );
+        return Err(ElabError::Failed(diag));
+    }
+    if !is_in_unsafe_or_exempt(elab)
+        && !elab.undo.in_speculative_probe()
+        && expr_projects_volatile_losing_provenance(exec, elab, r_e, r_ty.core)
+    {
+        let diag = elab.emit_error(
+            SourceSpan::new(range.start, range.end),
+            Some(2263),
+            "cannot take a plain pointer to a volatile location outside an `unsafe` block or function; access it directly or wrap the pointee in a `^attrs.mem.volatile` type",
+        );
+        return Err(ElabError::Failed(diag));
+    }
+    let r_ptr_core = elab
+        .pool()
+        .intern_term(elab.tid(), &TermKey::Pointer(r_ty.core));
+    let r_ptr_ty = TypeRef::new(r_ptr_core, r_ty.env);
+    if let body_ir::ExprView::ReadPtr(base_p) = elab.body.expr_view(r_e) {
+        elab.cancel_pending_static_read(r_e);
+        return Ok((base_p, r_ptr_ty, None));
+    }
+    // Materialize rvalue operands (literals, call results) into a lexical temporary so
+    // the callee receives a pointer to caller-owned storage spanning the call.
+    let (r_place, r_prep) = materialize_eq_rvalue_if_needed(elab, r_e, r_ty, range);
+    let r_addr = elab.body.emit_address_of(r_place, r_ptr_ty, range);
+    Ok((r_addr, r_ptr_ty, r_prep))
+}
+
+/// True when `e` denotes caller-owned addressable storage (local or field path thereof).
+fn is_addressable_place_expr(elab: &UnitElab<'_, '_, '_>, mut e: ExprId) -> bool {
+    for _ in 0..32 {
+        match elab.body.expr_view(e) {
+            body_ir::ExprView::Local(_) | body_ir::ExprView::ReadPtr(_) => return true,
+            body_ir::ExprView::Field { value, .. }
+            | body_ir::ExprView::AnonField { value, .. }
+            | body_ir::ExprView::NamedField { value, .. } => e = value,
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// Dispatch `==` / `!=` through `builtin.Eq` (runtime) or `meta.ComptimeEq` (comptime),
+/// with recursive element-wise dispatch for tuples and strict rejection (`E2269`) for
+/// non-`Eq` types (Issue 0186).
+#[allow(clippy::too_many_arguments)]
+fn try_elaborate_eq_via_protocol(
+    exec: &FcuElabExecutor,
+    elab: &mut UnitElab<'_, '_, '_>,
+    file: &OwnedFileHir,
+    op: OwnedBinOp,
+    mut l_e: ExprId,
+    mut l_ty: TypeRef,
+    mut r_e: ExprId,
+    mut r_ty: TypeRef,
+    span: SourceSpan,
+    range: SourceRange,
+    depth: u32,
+) -> ElabResult<Option<(ExprId, TypeRef)>> {
+    let bool_ty = TypeRef::from_closed(TermId::BOOL);
+    if depth > 16 {
+        return Ok(None);
+    }
+    if is_eq_scalar_type(elab.pool(), l_ty.core) && is_eq_scalar_type(elab.pool(), r_ty.core) {
+        check_binary_op_types(exec, elab, op, l_ty, r_ty, span)?;
+        let e = emit_binary_op(elab, op, l_e, r_e, bool_ty, range);
+        return Ok(Some((e, bool_ty)));
+    }
+    let in_comptime = elab.modal.contains(UnitModalFlags::IN_COMPTIME);
+    let Some(eq_trait) = (if in_comptime {
+        elab.pt.fcu.protocols.comptime_eq_trait
+    } else {
+        elab.pt.fcu.protocols.eq_trait
+    }) else {
+        return Ok(None);
+    };
+
+    // Lift a non-optional operand into `?T` when comparing against `?T` (e.g. `opt == val`).
+    if matches!(elab.pool().view(l_ty.core), TermData::Optional(_))
+        && !matches!(elab.pool().view(r_ty.core), TermData::Optional(_))
+    {
+        (r_e, r_ty) = coerce_to_expected_wrapper(elab, r_e, r_ty, Some(l_ty), range);
+    } else if matches!(elab.pool().view(r_ty.core), TermData::Optional(_))
+        && !matches!(elab.pool().view(l_ty.core), TermData::Optional(_))
+    {
+        (l_e, l_ty) = coerce_to_expected_wrapper(elab, l_e, l_ty, Some(r_ty), range);
+    }
+
+    let phase = if in_comptime {
+        QueryPhase::Comptime
+    } else {
+        QueryPhase::Runtime
+    };
+    let subj_inf = elab.inf.frozen(l_ty);
+    let rhs_inf = elab.inf.frozen(r_ty);
+    let run_select = |elab: &mut UnitElab<'_, '_, '_>, args_inf: &[semantic_pool::InferTermId]| {
+        let qctx = ImplQueryContext::new(&elab.local_impl_overlay, &elab.mounted_named_impls)
+            .with_caller_pkg(elab.pkg);
+        let mut world = FcuPtcWorld::new(elab.pt.fcu);
+        let mut ptc_adapter = FcuPtcAdapter::new(&elab.ptc, &mut world, elab.tid());
+        let mut budget = TyBudget::default();
+        select_impl_driving(
+            elab.pt,
+            exec,
+            &mut elab.inf,
+            &qctx,
+            &elab.capabilities,
+            eq_trait,
+            subj_inf,
+            args_inf,
+            phase,
+            &mut ptc_adapter,
+            &mut budget,
+        )
+    };
+    let mut sel = run_select(elab, &[rhs_inf]);
+    if matches!(sel, ImplSelection::NotFound) && l_ty.core == r_ty.core {
+        sel = run_select(elab, &[]);
+    }
+
+    if let ImplSelection::Selected(s) = sel {
+        let eq_sym = elab.intern_sym("eq");
+        let ne_sym = elab.intern_sym("ne");
+        let impl_methods = elab
+            .pt
+            .ensure_impl_header(s.impl_decl, exec)
+            .ok()
+            .map(|hdr| decode_decl_slice(elab.pool(), hdr.methods))
+            .unwrap_or_default();
+        let find_in_impl = |sym: fcu::SymId| {
+            impl_methods
+                .iter()
+                .copied()
+                .find(|&d| elab.pt.fcu.decls.meta(d).is_some_and(|m| m.name == sym))
+        };
+        let (method_decl_opt, negate_result) = if op == OwnedBinOp::Ne {
+            if let Some(ne_decl) = find_in_impl(ne_sym) {
+                (Some(ne_decl), false)
+            } else {
+                (
+                    find_in_impl(eq_sym).or_else(|| {
+                        find_member_in_trait_hierarchy(exec, elab.pt, eq_trait, eq_sym)
+                    }),
+                    true,
+                )
+            }
+        } else {
+            (
+                find_in_impl(eq_sym)
+                    .or_else(|| find_member_in_trait_hierarchy(exec, elab.pt, eq_trait, eq_sym)),
+                false,
+            )
+        };
+        if let Some(method_decl) = method_decl_opt {
+            let mut prep: SmallVec<[ExprId; 2]> = SmallVec::new();
+            let lhs_expects_ptr = eq_method_param_expects_ptr(exec, elab, method_decl, 0);
+            if lhs_expects_ptr
+                && !matches!(elab.pool().view(l_ty.core), TermData::Pointer(_))
+                && !matches!(elab.body.expr_view(l_e), body_ir::ExprView::ReadPtr(_))
+            {
+                let (l_place, l_prep) = materialize_eq_rvalue_if_needed(elab, l_e, l_ty, range);
+                l_e = l_place;
+                if let Some(p) = l_prep {
+                    prep.push(p);
+                }
+            }
+            let (l_recv, l_recv_ty) = adapt_method_receiver_for_subject(
+                exec,
+                elab,
+                method_decl,
+                l_e,
+                l_ty,
+                Some(l_ty.core),
+                range,
+            )?;
+            let rhs_expects_ptr = eq_method_param_expects_ptr(exec, elab, method_decl, 1);
+            let (r_arg, r_arg_ty, r_prep) =
+                adapt_eq_rhs_arg(exec, elab, r_e, r_ty, rhs_expects_ptr, range)?;
+            if let Some(p) = r_prep {
+                prep.push(p);
+            }
+            let is_trait_default = elab
+                .pt
+                .fcu
+                .decls
+                .meta(method_decl)
+                .and_then(|m| m.parent.get())
+                .and_then(|p| elab.pt.fcu.decls.meta(p))
+                .is_some_and(|pm| pm.kind == DeclKind::Trait);
+            let subst_clauses: SmallVec<[TermId; 8]> =
+                s.subst_args.iter().map(|tr| tr.core).collect();
+            let (explicit_terms, fallback_terms): (&[TermId], &[TermId]) = if is_trait_default {
+                (&[r_ty.core], &[])
+            } else {
+                (&[], &subst_clauses)
+            };
+            let (mut call_e, _) = finish_decl_call_full(
+                exec,
+                elab,
+                file,
+                method_decl,
+                vec![(l_recv, l_recv_ty), (r_arg, r_arg_ty)],
+                explicit_terms,
+                &[],
+                fallback_terms,
+                &[],
+                &[],
+                Some(bool_ty),
+                Some(l_ty.core),
+                span,
+            )?;
+            call_e = wrap_call_prep_if_needed(elab, &prep, call_e, bool_ty, range);
+            if negate_result {
+                call_e = elab.body.emit_not(call_e, bool_ty, range);
+            }
+            return Ok(Some((call_e, bool_ty)));
+        }
+    }
+
+    // Generic / trait-object subject: check lexical capabilities + PTC.
+    let is_generic_or_dyn = matches!(
+        elab.pool().view(l_ty.core),
+        TermData::Rigid { .. } | TermData::Bound { .. } | TermData::TraitObject { .. }
+    );
+    if is_generic_or_dyn {
+        if is_ptc_refined_numeric_prim(elab, l_ty.core)
+            || ptc_case_split_all_eq_scalar(elab, l_ty.core)
+        {
+            return Ok(None);
+        }
+        let outcome = {
+            let qctx = ImplQueryContext::new(&elab.local_impl_overlay, &elab.mounted_named_impls)
+                .with_caller_pkg(elab.pkg);
+            let mut world = FcuPtcWorld::new(elab.pt.fcu);
+            let mut adapter = FcuPtcAdapter::new(&elab.ptc, &mut world, elab.tid());
+            let mut budget = TyBudget::default();
+            let goal = fcu_tyres::TraitGoal::new(
+                l_ty,
+                eq_trait,
+                smallvec::smallvec![r_ty.core],
+                phase,
+            );
+            fcu_tyres::discharge_trait_goal(
+                elab.pt,
+                Some(exec),
+                &qctx,
+                &elab.capabilities,
+                &goal,
+                &mut adapter,
+                &mut budget,
+            )
+        };
+        if !matches!(outcome, fcu_tyres::CapabilityOutcome::Unsatisfied) {
+            let eq_sym = elab.intern_sym("eq");
+            if let Some(method_decl) =
+                find_member_in_trait_hierarchy(exec, elab.pt, eq_trait, eq_sym)
+            {
+                let mut prep: SmallVec<[ExprId; 2]> = SmallVec::new();
+                let lhs_expects_ptr = eq_method_param_expects_ptr(exec, elab, method_decl, 0);
+                if lhs_expects_ptr
+                    && !matches!(elab.pool().view(l_ty.core), TermData::Pointer(_))
+                    && !matches!(elab.body.expr_view(l_e), body_ir::ExprView::ReadPtr(_))
+                {
+                    let (l_place, l_prep) =
+                        materialize_eq_rvalue_if_needed(elab, l_e, l_ty, range);
+                    l_e = l_place;
+                    if let Some(p) = l_prep {
+                        prep.push(p);
+                    }
+                }
+                let (l_recv, l_recv_ty) = adapt_method_receiver_for_subject(
+                    exec,
+                    elab,
+                    method_decl,
+                    l_e,
+                    l_ty,
+                    Some(l_ty.core),
+                    range,
+                )?;
+                let rhs_expects_ptr = eq_method_param_expects_ptr(exec, elab, method_decl, 1);
+                let (r_arg, r_arg_ty, r_prep) =
+                    adapt_eq_rhs_arg(exec, elab, r_e, r_ty, rhs_expects_ptr, range)?;
+                if let Some(p) = r_prep {
+                    prep.push(p);
+                }
+                let (mut call_e, _) = finish_decl_call_full(
+                    exec,
+                    elab,
+                    file,
+                    method_decl,
+                    vec![(l_recv, l_recv_ty), (r_arg, r_arg_ty)],
+                    &[r_ty.core],
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    Some(bool_ty),
+                    Some(l_ty.core),
+                    span,
+                )?;
+                call_e = wrap_call_prep_if_needed(elab, &prep, call_e, bool_ty, range);
+                if op == OwnedBinOp::Ne {
+                    call_e = elab.body.emit_not(call_e, bool_ty, range);
+                }
+                return Ok(Some((call_e, bool_ty)));
+            }
+        }
+        if in_comptime
+            || elab.modal.contains(UnitModalFlags::ALLOW_OPEN_DEFER)
+            || elab.modal.contains(UnitModalFlags::IN_QUOTE)
+        {
+            return Ok(None);
+        }
+        let op_str = format_owned_binop(op);
+        let l_str = elab.format_type_ref(l_ty);
+        let tr_name = if in_comptime { "ComptimeEq" } else { "Eq" };
+        let diag = elab.emit_error(
+            span,
+            Some(2269),
+            format!("cannot compare `{l_str}` with `{op_str}`: type does not implement `{tr_name}`"),
+        );
+        return Err(ElabError::Failed(diag));
+    }
+
+    // Tuple element-wise equality: enforce `Eq`/`ComptimeEq` on every element and dispatch
+    // through each element's protocol instead of raw structural comparison.
+    if let (Some(l_elems), Some(r_elems)) = (
+        tuple_field_types(elab.pt.fcu, l_ty.core),
+        tuple_field_types(elab.pt.fcu, r_ty.core),
+    ) {
+        if l_elems.len() != r_elems.len() {
+            unify_expected(elab, r_ty, l_ty, span)?;
+            return Ok(None);
+        }
+        if l_elems.is_empty() {
+            let e = elab.body.emit_lit_bool(op == OwnedBinOp::Eq, bool_ty, range);
+            return Ok(Some((e, bool_ty)));
+        }
+        if l_elems
+            .iter()
+            .zip(r_elems.iter())
+            .all(|(&lt, &rt)| is_eq_scalar_type(elab.pool(), lt) && is_eq_scalar_type(elab.pool(), rt))
+        {
+            return Ok(None);
+        }
+        let mut tup_prep: SmallVec<[ExprId; 2]> = SmallVec::new();
+        if !matches!(elab.body.expr_view(l_e), body_ir::ExprView::ReadPtr(_)) {
+            let (l_place, l_p) = materialize_eq_rvalue_if_needed(elab, l_e, l_ty, range);
+            l_e = l_place;
+            if let Some(p) = l_p {
+                tup_prep.push(p);
+            }
+        }
+        if !matches!(elab.body.expr_view(r_e), body_ir::ExprView::ReadPtr(_)) {
+            let (r_place, r_p) = materialize_eq_rvalue_if_needed(elab, r_e, r_ty, range);
+            r_e = r_place;
+            if let Some(p) = r_p {
+                tup_prep.push(p);
+            }
+        }
+        let (l_base_ptr, r_base_ptr) = if !in_comptime {
+            let l_ptr_ty = TypeRef::new(
+                elab.pool()
+                    .intern_term(elab.tid(), &TermKey::Pointer(l_ty.core)),
+                l_ty.env,
+            );
+            let r_ptr_ty = TypeRef::new(
+                elab.pool()
+                    .intern_term(elab.tid(), &TermKey::Pointer(r_ty.core)),
+                r_ty.env,
+            );
+            let lp = if let body_ir::ExprView::ReadPtr(bp) = elab.body.expr_view(l_e) {
+                elab.cancel_pending_static_read(l_e);
+                bp
+            } else {
+                elab.body.emit_address_of(l_e, l_ptr_ty, range)
+            };
+            let rp = if let body_ir::ExprView::ReadPtr(bp) = elab.body.expr_view(r_e) {
+                elab.cancel_pending_static_read(r_e);
+                bp
+            } else {
+                elab.body.emit_address_of(r_e, r_ptr_ty, range)
+            };
+            (Some(lp), Some(rp))
+        } else {
+            (None, None)
+        };
+        let mut combined: Option<ExprId> = None;
+        for (idx, (&lt_core, &rt_core)) in l_elems.iter().zip(r_elems.iter()).enumerate() {
+            let lt = TypeRef::new(lt_core, l_ty.env);
+            let rt = TypeRef::new(rt_core, r_ty.env);
+            let (li_e, ri_e) = if let (Some(lp), Some(rp)) = (l_base_ptr, r_base_ptr) {
+                let l_fptr_ty = TypeRef::new(
+                    elab.pool()
+                        .intern_term(elab.tid(), &TermKey::Pointer(lt_core)),
+                    lt.env,
+                );
+                let r_fptr_ty = TypeRef::new(
+                    elab.pool()
+                        .intern_term(elab.tid(), &TermKey::Pointer(rt_core)),
+                    rt.env,
+                );
+                let l_fp =
+                    elab.body
+                        .emit_ptr_anon_field(lp, OptSymId::NONE, idx as u32, l_fptr_ty, range);
+                let r_fp =
+                    elab.body
+                        .emit_ptr_anon_field(rp, OptSymId::NONE, idx as u32, r_fptr_ty, range);
+                (
+                    elab.body.emit_read_ptr(l_fp, lt, range),
+                    elab.body.emit_read_ptr(r_fp, rt, range),
+                )
+            } else {
+                (
+                    elab.body
+                        .emit_anon_field(l_e, OptSymId::NONE, idx as u32, lt, range),
+                    elab.body
+                        .emit_anon_field(r_e, OptSymId::NONE, idx as u32, rt, range),
+                )
+            };
+            let (elem_eq, _) = try_elaborate_eq_via_protocol(
+                exec,
+                elab,
+                file,
+                OwnedBinOp::Eq,
+                li_e,
+                lt,
+                ri_e,
+                rt,
+                span,
+                range,
+                depth + 1,
+            )?
+            .unwrap_or_else(|| {
+                (
+                    emit_binary_op(elab, OwnedBinOp::Eq, li_e, ri_e, bool_ty, range),
+                    bool_ty,
+                )
+            });
+            combined = Some(match combined {
+                None => elem_eq,
+                Some(prev) => elab
+                    .body
+                    .emit_binary(body_ir::RawOp::AND, prev, elem_eq, bool_ty, range),
+            });
+        }
+        let mut res_e = combined.unwrap_or_else(|| elab.body.emit_lit_bool(true, bool_ty, range));
+        if op == OwnedBinOp::Ne {
+            res_e = elab.body.emit_not(res_e, bool_ty, range);
+        }
+        res_e = wrap_call_prep_if_needed(elab, &tup_prep, res_e, bool_ty, range);
+        return Ok(Some((res_e, bool_ty)));
+    }
+
+    // Pure unit-only tag enums without an explicit `Eq` impl may fall back to tag equality.
+    if l_ty.core == r_ty.core
+        && let TermData::Nominal { decl, .. } = elab.pool().view(l_ty.core)
+        && is_unit_only_enum_nominal(exec, elab, decl)
+    {
+        return Ok(None);
+    }
+
+    let op_str = format_owned_binop(op);
+    let tr_name = if in_comptime { "ComptimeEq" } else { "Eq" };
+    let msg = if l_ty.core == r_ty.core {
+        let l_str = elab.format_type_ref(l_ty);
+        format!("cannot compare `{l_str}` with `{op_str}`: type does not implement `{tr_name}`")
+    } else {
+        let l_str = elab.format_type_ref(l_ty);
+        let r_str = elab.format_type_ref(r_ty);
+        format!(
+            "cannot compare `{l_str}` and `{r_str}` with `{op_str}`: no `{tr_name}` implementation found"
+        )
+    };
+    let diag = elab.emit_error(span, Some(2269), msg);
+    Err(ElabError::Failed(diag))
 }
 
 /// Elaborate a separated binary operator (with optional postfix) via its protocol trait
@@ -27909,6 +28543,20 @@ fn collect_ptc_eq_disjuncts(
             .all(|b| collect_ptc_eq_disjuncts(b, target, out)),
         _ => false,
     }
+}
+
+/// Case-elimination over finite PTC type-equality assumptions (e.g.
+/// `requires T == i8 or T == i16 or ...`): `true` iff some assumption restricts `ty`
+/// to a finite set of built-in scalar types, so `==`/`!=` coincides with their `Eq`.
+fn ptc_case_split_all_eq_scalar(elab: &UnitElab<'_, '_, '_>, ty: TermId) -> bool {
+    elab.ptc.assumptions().iter().any(|fact| {
+        let mut disjuncts = SmallVec::<[TermId; 8]>::new();
+        collect_ptc_eq_disjuncts(fact, ty, &mut disjuncts)
+            && !disjuncts.is_empty()
+            && disjuncts
+                .iter()
+                .all(|&d| d != TermId::ANY_TYPE && is_eq_scalar_type(elab.pool(), d))
+    })
 }
 
 fn discharge_copy_trait(

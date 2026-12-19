@@ -1,7 +1,7 @@
 # Issue 0186: `==` and `!=` Completely Bypass `Eq` / `ComptimeEq` Trait Dispatch and Perform Raw Structural Comparison
 
 - **Severity**: Sev-1 (Semantic Soundness / Correctness: silently breaks `std.string.String == String`, `std.collections.Vec == Vec`, `TotalFloat` IEEE-754 `totalOrder`, `ComptimeEq`, all user `impl Eq` types, and accepts `==` on non-`Eq` types inside `?T` and tuples)
-- **Status**: Open (verified on `sound/fixes@caae69a5`, `luna-s1-wave17`)
+- **Status**: Resolved (`builtin.Eq` and `meta.ComptimeEq` registered in `Protocols`; `elaborate_binary_expr` dispatches non-scalar `==`/`!=` through `Eq`/`ComptimeEq`, supports heterogeneous `Eq<.Rhs = R>`, recursively dispatches tuples, preserves primitive/`null`/unit-enum fast paths, and rejects non-`Eq` types with `E2269`)
 - **Affected Subsystems**:
   - `compiler/fcu/src/tables.rs:1420-1435` (`ProtocolRegistry` missing `eq_trait` / `comptime_eq_trait`)
   - `compiler/fcu_elab/src/ingest.rs:1613-1625` (registers `Ord`/`ComptimeOrd` but never `Eq`/`ComptimeEq`)

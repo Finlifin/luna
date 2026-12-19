@@ -1704,6 +1704,7 @@ pub(crate) fn register_protocol_if_match(
         ("builtin", "Lt", DeclKind::Trait) => fcu.protocols.lt_trait = Some(decl),
         ("builtin", "Gt", DeclKind::Trait) => fcu.protocols.gt_trait = Some(decl),
         ("builtin", "Ord", DeclKind::Trait) => fcu.protocols.ord_trait = Some(decl),
+        ("builtin", "Eq", DeclKind::Trait) => fcu.protocols.eq_trait = Some(decl),
         ("meta", "ComptimeAdd", DeclKind::Trait) => fcu.protocols.comptime_add_trait = Some(decl),
         ("meta", "ComptimeSub", DeclKind::Trait) => fcu.protocols.comptime_sub_trait = Some(decl),
         ("meta", "ComptimeMul", DeclKind::Trait) => fcu.protocols.comptime_mul_trait = Some(decl),
@@ -1712,6 +1713,7 @@ pub(crate) fn register_protocol_if_match(
         ("meta", "ComptimeLt", DeclKind::Trait) => fcu.protocols.comptime_lt_trait = Some(decl),
         ("meta", "ComptimeGt", DeclKind::Trait) => fcu.protocols.comptime_gt_trait = Some(decl),
         ("meta", "ComptimeOrd", DeclKind::Trait) => fcu.protocols.comptime_ord_trait = Some(decl),
+        ("meta", "ComptimeEq", DeclKind::Trait) => fcu.protocols.comptime_eq_trait = Some(decl),
         ("std", "DefaultAllocator", _) => {
             fcu.protocols.default_allocator_decl = Some(decl);
         }
