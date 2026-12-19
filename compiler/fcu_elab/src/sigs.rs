@@ -4660,6 +4660,10 @@ pub(crate) fn eval_assoc_type_closure_app(
                         .copied()
                         .map(|t| RawTypeArg::Positional(t, span))
                         .collect();
+                    let all_concrete = bound_args
+                        .iter()
+                        .chain(args.iter())
+                        .all(|&t| t != TermId::ANY_TYPE && !term_contains_symbolic(&pt.fcu.pool, t, 0));
                     if let Some(result) = eval_applied_comptime_fn(
                         exec,
                         pt,
@@ -4670,6 +4674,19 @@ pub(crate) fn eval_assoc_type_closure_app(
                         span,
                     )? {
                         result
+                    } else if all_concrete {
+                        let mut all = bound;
+                        all.extend_from_slice(&raw_call_args);
+                        resolve_decl_as_type_with_raw_args(
+                            exec,
+                            pt,
+                            fn_decl,
+                            &all,
+                            true,
+                            scope.self_ty,
+                            file.file_id,
+                            span,
+                        )?
                     } else if let Some((fn_file, fn_item)) = exec.load_decl_hir(pt.fcu, fn_decl)
                         && let OwnedItemKind::Fn(fn_sig, fn_body) = &fn_item.kind
                         && !fn_body.is_none()
