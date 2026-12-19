@@ -1,0 +1,19 @@
+pub fn visit(p: *i32, q: i32) -> i32
+where
+    outcomes read(p) and connect(q'cell, .external),
+{
+    p.*
+}
+
+pub fn apply(f: %c fn(*i32) -> i32) -> i32
+where
+    c: Type.vars.Closure,
+    requires nonescaping_args(f),
+{
+    var n = 42i32;
+    f(n.ref)
+}
+
+pub fn main() -> i32 {
+    apply(|p: *i32| -> i32 { visit(p, 7i32) })
+}
