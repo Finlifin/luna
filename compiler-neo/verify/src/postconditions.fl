@@ -1,0 +1,487 @@
+{-
+    A result relation is usable only after the implementation establishes
+    its declared equation at every normal exit. Recursive calls have no
+    provisional facts. A proof records the public observation separately
+    from the defining module's field projection.
+-}
+use luna_base.DeclId;
+use luna_base.emit_diag;
+use luna_body_ir.{BodyExprView, BodyIr, ExprId, LocalIdx, PatId, RawOp}
+use luna_fcu.Fcu;
+use luna_pool.TermId;
+use passes.VerifyErr;
+use places.Place;
+use std.prelude.*;
+
+struct Value {
+    ty: TermId,
+    origin: ?Place = null,
+    literal: i128 = 0i128,
+}
+
+derive Clone, Copy, Eq for Value;
+
+impl Value {
+    const WIDTH: usize = 7usize;
+
+    -- Physical paths stay in their defining module. The exported
+    -- observation can only name an independently public spec member.
+    fn visible(self, fc: *Fcu<>) -> bool {
+        let p? = self.origin else { return true; }
+        return false while p.depth != 0u32;
+        let member? = p.projection else { return true; }
+        let source? = fc.decls.source(member) else { return false; }
+        source.owner.modifiers.is_spec and source.owner.visibility == .public
+    }
+
+    fn encode(self, words: *Vec<u32>) {
+        words.push(self.ty.raw_u32());
+        if self.origin is p? do {
+            words.push(1u32);
+            p.encode(words);
+            words.push(if p.projection is d? do { d.raw_u32() + 1u32 } else { 0u32 });
+        } else {
+            words.push(0u32);
+            let n = self.literal;
+            words.push(n'bitvec[0..32].as(u32));
+            words.push(n'bitvec[32..64].as(u32));
+            words.push(n'bitvec[64..96].as(u32));
+            words.push(n'bitvec[96..128].as(u32));
+            words.push(0u32);
+        }
+    }
+
+    fn decode(words: Slice<u32>, offset: usize) -> ?Self {
+        let ty = TermId.from_raw(words.get(offset)?)?;
+        if words.get(offset + 1usize)? == 1u32 {
+            var path = Place.decode(words, offset + 2usize)?;
+            let code = words.get(offset + 6usize)?;
+            if code != 0u32 {
+                path.projection = DeclId.new(code - 1u32)?;
+            }
+            return Self { ty: ty, origin: path }
+        }
+        var value = 0i128;
+        for j in 0usize..4usize {
+            let bits = words.get(offset + 2usize + j)?.as(i128);
+            value = builtin.math.bit_or(value, bits.wrapping_shl(j.as(u32) * 32u32));
+        }
+        Self { ty: ty, literal: value }
+    }
+}
+
+-- Zero denotes a scalar result equation. Nonzero masks are the possible
+-- orderings (<, ==, >) on which an optional result must be present.
+struct Rule {
+    mask: u8,
+    left: Value,
+    right: Value,
+}
+
+derive Clone, Copy, Eq for Rule;
+
+impl Rule {
+    const WIDTH: usize = 1usize + 2usize * Value.WIDTH;
+
+    fn encode(self, words: *Vec<u32>) {
+        words.push(self.mask.as(u32));
+        self.left.encode(words);
+        self.right.encode(words);
+    }
+
+    fn decode(words: Slice<u32>, at: usize) -> ?Self {
+        let mask = words.get(at)?;
+        return null while mask >= 7u32;
+        Self {
+            mask: mask.as(u8),
+            left: Value.decode(words, at + 1usize)?,
+            right: Value.decode(words, at + 1usize + Value.WIDTH)?,
+        }
+    }
+
+    fn relative(self, target: Self) -> ?u8 {
+        return null while self.mask == 0u8 or target.mask == 0u8;
+        return self.mask while self.left == target.left and self.right == target.right;
+        return null while self.left != target.right or self.right != target.left;
+        builtin.math.bit_and(self.mask, 1u8) * 4u8 + builtin.math.bit_and(self.mask, 2u8) + self.mask / 4u8
+    }
+}
+
+fn present(body: *BodyIr<>, pat: PatId) -> bool {
+    let node = pattern_tree.Node.read(body, pat)! {
+        _ => return false,
+    }
+    return false while node.op != .optional_present;
+    let inner = node.child(body, 0usize)! {
+        _ => return false,
+    }
+    let payload = pattern_tree.Node.read(body, inner)! {
+        _ => return false,
+    }
+    return true while payload.op == .wild;
+    return false while not (payload.op matches .binding or .observe);
+    let sub = payload.child(body, 0usize)! {
+        _ => return false,
+    }
+    body.pat_op(sub) == .wild
+}
+
+fn is_result(body: *BodyIr<>, id: ExprId, result: LocalIdx) -> bool {
+    let v = BodyExprView<.body = body> { id: id }
+    let .local_read(slot) = v else { return false; }
+    result == slot
+}
+
+fn present_test(body: *BodyIr<>, id: ExprId, result: LocalIdx) -> bool {
+    let v = BodyExprView<.body = body> { id: id }
+    let .control_flow(.select_arm { scrutinee, plan, ... }) = v else { return false; }
+    return false while not is_result(body, scrutinee, result);
+    let p? = body.plan_of(plan) else { return false; }
+    return false while p.arms.len != 2u32;
+    let arms = body.arms_slice();
+    let yes = arms[p.arms.start_usize()].*;
+    let no = arms[p.arms.start_usize() + 1usize].*;
+    return false while yes.guard.is_some()
+        or no.guard.is_some()
+        or not present(body, yes.pattern)
+        or body.pat_op(no.pattern) != .wild;
+    let y = BodyExprView<.body = body> { id: yes.body }
+    let n = BodyExprView<.body = body> { id: no.body }
+    return (y matches .constant(.boolean(true))) and (n matches .constant(.boolean(false)));
+}
+
+struct Context {
+    fc: *Fcu<>,
+    body: *BodyIr<>,
+    methods: Slice<DeclId>,
+}
+
+impl Context {
+    fn bits(*self, ty: TermId) -> ?u32 {
+        let fc = self.fc.*;
+        return fc.target.pointer_bits.*.as(u32) while ty == TermId.ty_usize;
+        let shape = fc.pool.integer_shape(ty)?;
+        return null while shape.signed or shape.width > 64u16;
+        shape.width.as(u32)
+    }
+
+    fn scalar(*self, id: ExprId, depth: u32) -> ?Value {
+        return null while depth >= 32u32;
+        let body = self.body.*;
+        let fc = self.fc.*;
+        let t = body.ty_of(id)?;
+        return null while t.has_runtime_env();
+        let ty = t.core;
+        return null while ty != TermId.ty_bool
+            and ty != TermId.ty_usize
+            and ty != TermId.ty_isize
+            and fc.pool.integer_shape(ty).is_none();
+        let node = BodyExprView<.body = body> { id: id }
+        if node is .arithmetic(.convert { value, ... }) do {
+            let original = self.scalar(value, depth + 1u32)?;
+            return null while original.origin.is_some() or self.bits(original.ty)? > self.bits(ty)?;
+            return Value { ty: ty, literal: original.literal }
+        }
+        let encoding = outcome_cases.Encoding { pool: fc.pool, methods: self.methods.* }
+        if outcome_cases.operand(body, id, null, 0u32, encoding.ref) is subject? do {
+            subject match {
+                .param(slot) => {
+                    let p = Place.local(body, slot)! {
+                        _ => return null,
+                    }
+                    return null while p.root != .param;
+                    return Value { ty: ty, origin: p }
+                },
+                .field(path) => return Value { ty: ty, origin: path },
+                .literal(n) => {
+                    return null while self.bits(ty).is_none()
+                        and not (node matches .constant(.signed(_) or .boolean(_)));
+                    return Value { ty: ty, literal: n }
+                },
+                _ => return null,
+            }
+        }
+        let rule = self.call(id, depth + 1u32)?;
+        return null while rule.mask != 0u8 or rule.left.ty != ty;
+        rule.left
+    }
+
+    fn substitute(*self, site: calls.Call, value: Value, depth: u32) -> ?Value {
+        let source? = value.origin else { return value; }
+        let body = self.body.*;
+        return null while source.root != .param or source.ordinal.as(usize) >= site.count();
+        let arg = site.argument(body, source.ordinal.as(usize))! {
+            _ => return null,
+        }
+        if source.depth == 0u32 and source.projection.is_none() {
+            let actual = self.scalar(arg, depth + 1u32)?;
+            return null while actual.ty != value.ty;
+            return actual;
+        }
+        let path = outcome_cases.formal_path(body, arg, 0u32)?;
+        let mapped = source.rebase(path, arg)! {
+            _ => return null,
+        }
+        Value { ty: value.ty, origin: mapped }
+    }
+
+    fn call(*self, id: ExprId, depth: u32) -> ?Rule {
+        return null while depth >= 32u32;
+        let body = self.body.*;
+        let fc = self.fc.*;
+        let checked = calls.Call.read(body, id)! {
+            _ => return null,
+        }
+        let site? = checked else { return null; }
+        return null while site.dynamic or site.witness.is_some() or not site.environments.is_empty();
+        let target = site.callee?;
+        let words = fc.decls.proven_exit(target)?;
+        let caller = fc.decls.source(body.owner.*)?;
+        let callee = fc.decls.source(target)?;
+        let local = caller.pkg == callee.pkg and caller.owner.module == callee.owner.module;
+        let rule = Rule.decode(words.as_slice(), local.select(0usize, Rule.WIDTH))?;
+        let left = self.substitute(site, rule.left, depth)?;
+        let right = if rule.mask == 0u8 { left } else { self.substitute(site, rule.right, depth)? }
+        Rule { mask: rule.mask, left: left, right: right }
+    }
+
+    fn comparison(*self, id: ExprId) -> ?Rule {
+        let body = self.body.*;
+        let v = BodyExprView<.body = body> { id: id }
+        let .arithmetic(.binary { op, left, right }) = v else { return null; }
+        let mask = op match {
+            .int_lt => 1u8,
+            .int_eq => 2u8,
+            .int_le => 3u8,
+            .int_gt => 4u8,
+            .int_ne => 5u8,
+            .int_ge => 6u8,
+            _ => return null,
+        }
+        let a = self.scalar(left, 0u32)?;
+        let b = self.scalar(right, 0u32)?;
+        return null while a.ty != b.ty;
+        Rule { mask: mask, left: a, right: b }
+    }
+
+    fn claim(*self, id: ExprId) -> ?Rule {
+        let body = self.body.*;
+        let slot = body.contracts.result_local.*?;
+        let v = BodyExprView<.body = body> { id: id }
+        let .arithmetic(.binary { op, left, right }) = v else { return null; }
+        return null while not (op matches .int_eq or .scalar_eq);
+        if is_result(body, left, slot) {
+            let value = self.scalar(right, 0u32)?;
+            return Rule { mask: 0u8, left: value, right: value }
+        }
+        return null while not present_test(body, left, slot);
+        self.comparison(right)
+    }
+
+    fn proves(*self, id: ExprId, rule: Rule, domain: u8, depth: u32) -> ?bool {
+        return null while depth >= 32u32;
+        return true while domain == 0u8;
+        let body = self.body.*;
+        let v = BodyExprView<.body = body> { id: id }
+        v match {
+            .control_flow(.ret(value?)) => self.proves(value, rule, domain, depth + 1u32),
+            .control_flow(.block { statements, result, ... }) => {
+                if statements.is_empty() {
+                    return self.proves(result?, rule, domain, depth + 1u32);
+                }
+                return null while statements.len != 1u32;
+                let first = contracts.extra_expr(body, statements, 0usize)! {
+                    _ => return null,
+                }
+                let stmt = BodyExprView<.body = body> { id: first }
+                if stmt matches .control_flow(.ret(_)) {
+                    return self.proves(first, rule, domain, depth + 1u32);
+                }
+                let .control_flow(.branch { condition, yes, no: null }) = stmt else { return null; }
+                return null while body.ty_of(yes)?.core != TermId.ty_noreturn;
+                self.both(condition, yes, result?, rule, domain, depth)
+            },
+            .control_flow(
+                .branch { condition, yes, no: no? },
+            ) => self.both(condition, yes, no, rule, domain, depth),
+            .constant(.present(_)) => builtin.math.bit_and(rule.mask, domain) == domain,
+            .constant(.absent) => builtin.math.bit_and(rule.mask, domain) == 0u8,
+            _ if rule.mask == 0u8 => self.scalar(id, 0u32)? == rule.left,
+            _ => {
+                let actual = self.call(id, 0u32)?;
+                let mask? = actual.relative(rule) else { return false; }
+                builtin.math.bit_and(mask, domain) == builtin.math.bit_and(rule.mask, domain)
+            },
+        }
+    }
+
+    fn both(
+        *self,
+        condition: ExprId,
+        yes: ExprId,
+        no: ExprId,
+        rule: Rule,
+        domain: u8,
+        depth: u32,
+    ) -> ?bool {
+        let cond = self.comparison(condition)?;
+        let mask = cond.relative(rule)?;
+        let a = self.proves(yes, rule, builtin.math.bit_and(domain, mask), depth + 1u32)?;
+        let b = self.proves(no, rule, builtin.math.bit_and(domain, 7u8 - mask), depth + 1u32)?;
+        a and b
+    }
+}
+
+fn outer_exit(graph: *cfg.Cfg, body: *BodyIr<>, id: ExprId) -> bool {
+    var child = id;
+    while graph.parent(child) is parent? do {
+        let view = BodyExprView<.body = body> { id: parent }
+        view match {
+            .control_flow(.branch { yes, no, ... }) => return false while child != yes and no != child,
+            .control_flow(.block { ... }) => {},
+            _ => return false,
+        }
+        child = parent;
+    }
+    body.root.* == child
+}
+
+-- A returned tag cannot certify an earlier observation if evaluating
+-- its payload might have changed that observation.
+fn transparent(fc: *Fcu<>, body: *BodyIr<>, graph: *cfg.Cfg) -> bool {
+    -- An implicit destructor may run after computing the tail value.
+    -- Unknown drops cannot preserve a relation to the exit state.
+    let locals = body.locals_slice();
+    for i in 0usize..locals.len() {
+        let input = locals[i].*;
+        continue while not input.is_param or input.is_comptime;
+        let ty = input.ty.core;
+        return false while fc.pool.tag_of(ty) != .pointer
+            and ty != TermId.ty_bool
+            and ty != TermId.ty_usize
+            and ty != TermId.ty_isize
+            and fc.pool.integer_shape(ty).is_none();
+    }
+    for i in 0usize..body.expr_count() {
+        let id = ExprId.new(i.as(u32)).unwrap();
+        continue while not graph.reachable(id);
+        let view = BodyExprView<.body = body> { id: id }
+        if view matches .control_flow(.ret(_)) {
+            return false while not outer_exit(graph, body, id);
+            continue;
+        }
+        return false while view matches .local_write(_);
+        if view matches .aggregate(_) {
+            continue;
+        }
+        return false while not memory_effects.preserves_entry(body, id);
+        let target = calls.Call.read(body, id)! {
+            _ => return false,
+        }
+        if target is call? do {
+            let decl? = call.callee else { return false; }
+            return false while call.witness.is_some()
+                or call.dynamic
+                or fc.decls.proven_exit(decl).is_none();
+        }
+    }
+    true
+}
+
+pub fn prove_exit(
+    fc: *Fcu<>,
+    body: *BodyIr<>,
+    symbolic: *BodyIr<>,
+    methods: Slice<DeclId>,
+    hir: *luna_hir.FileHir<>,
+) -> #emit_diag !VerifyErr ?Vec<u32> {
+    let all = body.contracts.ensures_exprs.*;
+    let exported = symbolic.contracts.ensures_exprs.*;
+    return null while all.len != 1u32 or exported.len != 1u32;
+    let id = contracts.extra_expr(body, all, 0usize)!;
+    let abstract_id = contracts.extra_expr(symbolic, exported, 0usize)!;
+    let public_context = Context { fc: fc, body: symbolic, methods: methods }
+    let context = Context { fc: fc, body: body, methods: methods }
+    let root? = body.root.* else { return null; }
+    let graph = cfg.build_cfg(body)!;
+    return null while not transparent(fc, body, graph.ref);
+    let rule? = context.ref.claim(id) else { return null; }
+    let public_rule? = public_context.ref.claim(abstract_id) else { return null; }
+    let proved? = context.ref.proves(root, rule, 7u8, 0u32) else { return null; }
+    if not proved {
+        return error verify_diagnostics.diagnostic(fc, body, .UnprovedAssertion(id), hir)#;
+    }
+    var words = Vec<u32>.new();
+    rule.encode(words.ref);
+    if public_rule.left.visible(fc) and public_rule.right.visible(fc) {
+        public_rule.encode(words.ref);
+    }
+    words
+}
+
+-- A tag observation may exclude the first outcome only on its actual
+-- failure path. The tested invocation must observe the entry state.
+fn rejected_guard(fc: *Fcu<>, body: *BodyIr<>, graph: *cfg.Cfg) -> ?ExprId {
+    let branch = outcome_cases.split(body)?;
+    let root = BodyExprView<.body = body> { id: body.root.*? }
+    let .control_flow(.block { statements, ... }) = root else { return null; }
+    return null while statements.is_empty();
+    let first = contracts.extra_expr(body, statements, 0usize)! {
+        _ => return null,
+    }
+    let stmt = BodyExprView<.body = body> { id: first }
+    let .local_write(.pattern { pattern, value, guard: null, otherwise: fallback? }) = stmt else {
+        return null;
+    }
+    return null while not present(body, pattern);
+    let checked = calls.Call.read(body, value)! {
+        _ => return null,
+    }
+    let site? = checked else { return null; }
+    var current = graph.entry.*;
+    for _ in 0usize..body.expr_count() {
+        break while current == value;
+        return null while not memory_effects.preserves_entry(body, current);
+        let call = calls.Call.read(body, current)! {
+            _ => return null,
+        }
+        return null while call.is_some();
+        let edges = graph.outgoing(current);
+        return null while edges.len() != 1usize or edges[0usize].kind.* != .normal;
+        current = edges[0usize].to.*;
+    }
+    return null while current != value;
+    let caller = Context { fc: fc, body: body, methods: Slice<DeclId>.empty() }
+    let rule = caller.ref.call(value, 0u32)?;
+    return null while rule.mask == 0u8;
+    var methods = Vec<DeclId>.new();
+    if rule.left.origin is a? and a.projection is m? do {
+        methods.push(m);
+    }
+    if rule.right.origin is b? and b.projection is n? do {
+        methods.push(n);
+    }
+    let context = Context { fc: fc, body: body, methods: methods.as_slice() }
+    if context.ref.comparison(branch.condition) is test_rule? do {
+        let mask = test_rule.relative(rule)?;
+        return fallback while builtin.math.bit_and(mask, rule.mask) == mask;
+        return null;
+    }
+
+    -- The local conditional recipe authenticates receiver observations
+    -- and guarantees there are no unrecorded parameters on spec calls.
+    let words = fc.decls.conditional_effects(body.owner.*)?;
+    return null while words.get(0usize)? >= words.get(1usize)?;
+    let comparison = BodyExprView<.body = body> { id: branch.condition }
+    let .arithmetic(.binary { op: .int_lt, left, right }) = comparison else { return null; }
+    let encoding = outcome_cases.Encoding { pool: fc.pool, call: site }
+    let limit = outcome_cases.lower_limit(body, right, encoding.ref)?;
+    let upper = Rule {
+        mask: 1u8,
+        left: context.ref.scalar(left, 0u32)?,
+        right: context.ref.scalar(limit.ceiling, 0u32)?,
+    }
+    let mask = upper.relative(rule)?;
+    return fallback while builtin.math.bit_and(mask, rule.mask) == mask;
+    null
+}

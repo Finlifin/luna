@@ -423,6 +423,8 @@ fn excluded(selected: Slice<Place>, base: Place, arm: ?u32) -> bool {
 }
 
 struct Entry {
+    excluded_at: ?ExprId = null,
+    in_fallback: bool = false,
     bindings: Vec<contracts.Binding> = Vec<contracts.Binding>.new(),
     choices: Vec<Place> = Vec<Place>.new(),
     saved: Snapshots = Snapshots {},
@@ -506,10 +508,14 @@ impl Entry {
     }
 
     fn at_site(*self, body: *BodyIr<>, graph: *Cfg, id: ExprId) -> !VerifyErr void {
+        self.in_fallback.* = self.excluded_at.* == id;
         self.choices.clear();
         var arms = Vec<ExprId>.new();
         var child = id;
         while graph.parent(child) is parent? do {
+            if self.excluded_at.* == parent {
+                self.in_fallback.* = true;
+            }
             let v = BodyExprView<.body = body> { id: parent }
             if v is .control_flow(.block { statements, ... }) do {
                 self.prior_branches(body, statements, child)!;
@@ -558,7 +564,11 @@ impl Entry {
             }
 
             level += 1u32;
-            let selected = truth(body, condition, self.facts.as_slice(), 0u32);
+            let selected: ?bool = if self.in_fallback.* and implementation and cursor == id {
+                false
+            } else {
+                truth(body, condition, self.facts.as_slice(), 0u32)
+            }
             if selected != false {
                 alternative(self.pool.*, body, yes, out, level, start, restrict, .choices = choices)!;
                 restrict = implementation;
@@ -1211,6 +1221,9 @@ impl Bounds {
             continue while op != RawOp.if_op and op != RawOp.match_op;
             self.entry.* = Entry.new(body, .pool = pool)!;
             self.entry.saved.* = snapshots(body, graph, fc);
+            if fc is context? do {
+                self.entry.excluded_at.* = postconditions.rejected_guard(context, body, graph);
+            }
             self.original.extend_from_slice(declared);
             self.active.* = true;
             break;

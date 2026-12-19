@@ -225,6 +225,41 @@ impl:verified_products DenseDeclTable {
         contract.direct_view
     }
 
+    pub fn set_proven_exit(*self, id: DeclId, words: Slice<u32>) -> bool
+    where
+        outcomes
+            modify(self)
+                and read(words, .heap, .external)
+                and write(.heap, .external)
+                and kill(self.storage, .heap, .external)
+                and system(),
+    {
+        let guard = self.storage.write();
+        let cols = guard.as_ptr();
+        let index? = cols.local_index(id) else { return false; }
+        let current? = cols.contracts.get(index).unwrap() else { return false; }
+        var row = current;
+        let start = cols.contract_extra.len();
+        return false while row.proven_exit.is_some()
+            or words.is_empty()
+            or words.len() > u32.MAX.as(usize) - start;
+        row.proven_exit = ExtraSlice.new(start.as(u32), words.len().as(u32));
+        cols.contract_extra.extend_from_slice(words);
+        cols.contracts[index].* = row;
+        true
+    }
+
+    pub fn proven_exit(*self, id: DeclId) -> ?Vec<u32> {
+        let guard = self.storage.read();
+        let cols = guard.as_ptr();
+        let i = cols.local_index(id)?;
+        let span = cols.contracts.get(i).unwrap()?.proven_exit?;
+        var result = Vec<u32>.new();
+        result
+            .extend_from_slice(cols.contract_extra.as_slice().slice(span.start_usize(), span.end_usize())?);
+        result
+    }
+
     -- Local signature evidence. Imported declarations without this
     -- refinement retain the portable union of all possible effects.
     pub fn conditional_effects(*self, id: DeclId) -> ?Vec<u32> {

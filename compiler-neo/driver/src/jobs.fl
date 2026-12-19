@@ -229,6 +229,7 @@ fn analyze(
     var pt = PerThread<fc>.new(0u8);
     var local = Vec<Pending>.new();
     var interfaces = Vec<Pending>.new();
+    var exits = Vec<Pending>.new();
     let invalid_contract = Failures.new();
     var contracts = TaskGroup<Job>.new();
 
@@ -249,6 +250,9 @@ fn analyze(
             continue while owner.body.is_none() or owner.item_tag == .fn_decl;
 
             let job = Pending { source: i, module: input.hir.module.*.index(), decl: id }
+            if verify_units.exit_candidate(input, id) {
+                exits.push(job);
+            }
             if luna_verify.boundary(fc, id) {
                 interfaces.push(job);
             } else {
@@ -265,6 +269,7 @@ fn analyze(
         _ => return error DriverErr.CompilationFailed,
     }
     return error DriverErr.CompilationFailed while invalid_contract.any();
+    verify_units.certify_exits(pt.ref, inputs, exits.ref)!;
     local
         .as_slice()
         .sort_unstable_by(

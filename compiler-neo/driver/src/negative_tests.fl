@@ -2649,3 +2649,53 @@ test block_aliases_are_lexically_scoped_and_resolve_to_their_target {
         "fn use_alias() { typealias Name = u32; typealias Other = bool; }",
     );
 }
+
+test prove_scalar_exit_before_forwarding_the_call {
+    let start = "pub fn wrapper(n:usize) -> r:usize where ensures r == n, { identity(";
+    let end = ") } pub fn identity(x:usize) -> r:usize where ensures r == x, { x }";
+    let bad = assemble(start, "0usize", end);
+    let good = assemble(start, "n", end);
+    repair(7504u16, bad.as_str(), good.as_str());
+}
+
+test prove_optional_discriminants_before_excluding_cleanup {
+    let start =
+        "pub enum FullErr { Full, } pub struct Pair where T { used:usize, room:usize, } "
+        "impl Pair<T> where T { pub spec fn size(*self)->usize = self.used.*; "
+        "pub spec fn cap(*self)->usize = self.room.*; pub fn next(*self)->r:?usize "
+        "where outcomes read(self), ensures (r matches _?) == (self.size() < self.cap()), { ";
+    let end =
+        " } pub fn forward(*self,x:T) -> !FullErr T where outcomes "
+        "case self.size() < self.cap() => read(self), case else => modify(self) and system(), "
+        "{ let i? = self.next() else { return error FullErr.Full; } x } }";
+    let wrong = assemble(start, "if self.used.* <= self.room.* { self.used.* } else { null }", end);
+    let cycle = assemble(start, "self.next()", end);
+    let good = assemble(start, "if self.used.* < self.room.* { self.used.* } else { null }", end);
+    repair(7504u16, wrong.as_str(), good.as_str());
+    repair(7301u16, cycle.as_str(), good.as_str());
+}
+
+test checked_exit_uses_public_observations_and_a_strict_capacity_bound {
+    let start =
+        "pub enum FullErr { Full, } const LIMIT:u32 = 4294967295u32; "
+        "pub struct Id { value:u32, } impl Id { "
+        "pub pure fn checked(i:usize) -> r:?Id where ensures (r matches _?) == (i < LIMIT.as(usize)), "
+        "{ return null while i >= LIMIT.as(usize); Id { value:i.as(u32) } } } "
+        "pub mod inner { pub struct Store { private used:usize, private room:usize, } impl Store { "
+        "pub spec fn size(*self)->usize = self.used.*; pub spec fn cap(*self)->usize = self.room.*; "
+        "pub fn len(*self)->r:usize where outcomes read(self), ensures r == self.size(), { self.used.* } } } "
+        "pub struct Table where T { store:inner.Store, } impl Table<T> where T { "
+        "pub spec fn size(*self)->usize = self.store.size(); pub spec fn cap(*self)->usize { "
+        "let n=LIMIT.as(usize); if Type.size_of(T) == 0usize or self.store.cap() > n { n } "
+        "else { self.store.cap() } } pub fn len(*self)->r:usize "
+        "where outcomes read(self), ensures r == self.size(), { self.store.len() } "
+        "pub fn next(*self)->r:?Id where outcomes read(self), "
+        "ensures (r matches _?) == (self.size() < LIMIT.as(usize)), { Id.checked(self.len()) } "
+        "pub fn forward(*self,x:T) -> !FullErr T where outcomes case self.size() ";
+    let end =
+        " self.cap() => read(self), case else => modify(self) and system(), "
+        "{ let i? = self.next() else { return error FullErr.Full; } x } }";
+    let inclusive = assemble(start, "<=", end);
+    let strict = assemble(start, "<", end);
+    repair(7301u16, inclusive.as_str(), strict.as_str());
+}
