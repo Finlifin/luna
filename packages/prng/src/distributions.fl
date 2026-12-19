@@ -78,7 +78,12 @@ pub fn next_exponential(rng: *R, rate: f64) -> !PrngErr f64 where R :- RngCore {
 }
 
 {- Fisher-Yates in-place uniform shuffle over a contiguous slice. -}
-pub fn shuffle(rng: *R, slice: Slice<T>) where R :- RngCore, T {
+pub fn shuffle(rng: *R, slice: Slice<T>)
+where
+    R :- RngCore,
+    T,
+    outcomes modify(rng, slice) and read(.heap) and write(.heap) and kill(slice) and system(),
+{
     -- Each draw has a positive bound and both swap indices are in range.
     var remaining = slice.len();
     while remaining > 1usize {

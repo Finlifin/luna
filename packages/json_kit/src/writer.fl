@@ -534,7 +534,7 @@ impl JsonRawSink {
         let kind = alloc_kind_of(A);
         let len = vec.len();
         let cap = vec.capacity();
-        let base = vec.as_ptr();
+        let base = unsafe { vec.as_ptr() };
         JsonRawSink {
             cur: unsafe { base.padding_add(len) },
             end: unsafe { base.padding_add(cap) },

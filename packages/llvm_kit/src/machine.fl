@@ -133,7 +133,7 @@ impl:machine TargetMachine {
         let features = CString<>.new(options.features)! {
             _ => return error LlvmErr.InvalidName,
         }
-        let pointer = c.ConstPtr<u8>.from_flurry_ptr(triple.as_ptr());
+        let pointer = c.ConstPtr<u8>.from_flurry_ptr(unsafe { triple.as_ptr() });
         while registry.swap(1u32, .acquire) != 0u32 {}
         let result = lookup(api, arch, pointer);
         registry.store(0u32, .release);

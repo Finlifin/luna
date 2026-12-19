@@ -192,7 +192,7 @@ impl Codec<.http1_chunked> for ChunkedCodec {
         if len == 0usize {
             return null;
         }
-        let base = src.ref.as_ptr();
+        let base = unsafe { src.ref.as_ptr() };
         let line_end = unsafe { find_slice_crlf_raw(base, 0usize, len) }! match {
             idx? => idx,
             null => return null,
@@ -291,7 +291,7 @@ where
         let total = self.pending.len();
         let rem = total - consumed;
         if rem > 0usize and consumed > 0usize {
-            let base = self.pending.as_ptr();
+            let base = unsafe { self.pending.as_ptr() };
             unsafe {
                 raw_mem.copy(base.padding_add(consumed), base, rem);
             }

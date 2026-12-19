@@ -957,7 +957,7 @@ where
             and system(),
 {
     let len = s.len();
-    let base = s.ptr();
+    let base = unsafe { s.ptr() };
     var chunk_start: usize = 0usize;
     var i: usize = 0usize;
     while i < len {
@@ -1128,7 +1128,7 @@ fn {name}(bytes: builtin.mem.Slice<u8>) -> usize {{
             r#"
 ^attrs.compilation.inline_never
 fn {name}(s: str) -> Tuple<u64, usize> {{
-    let base = s.ptr();
+    let base = unsafe {{ s.ptr() }};
     let len = s.len();
     var i: usize = 0usize;
     var acc: u64 = 0u64;
@@ -1148,7 +1148,7 @@ fn {name}(s: str) -> Tuple<u64, usize> {{
         r#"
 ^attrs.compilation.inline_never
 fn absolute_digit(s: str) -> u64 {
-    let base = s.ptr();
+    let base = unsafe { s.ptr() };
     let len = s.len();
     var i: usize = 0usize;
     var acc: u64 = 0u64;
@@ -1163,7 +1163,7 @@ fn absolute_digit(s: str) -> u64 {
 
 ^attrs.compilation.inline_never
 fn framed(s: str) -> usize {
-    let base = s.ptr();
+    let base = unsafe { s.ptr() };
     let len = s.len();
     var i: usize = 0usize;
     while i < len {

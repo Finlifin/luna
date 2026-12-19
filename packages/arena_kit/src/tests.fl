@@ -129,7 +129,7 @@ test text_packing_rollback_and_freeze {
     check(pool.get(oversized).contains("label: compiler bootstrap"));
     check(pool.slab_count() == 2usize);
     check(leading == "雪");
-    check(leading.ptr() == pool.get(han).unwrap().ptr());
+    check(unsafe { leading.ptr() } == unsafe { pool.get(han).unwrap().ptr() });
     pool.rollback(mark).unwrap();
     check(pool.slab_count() == 1usize);
     check(not pool.contains(oversized));

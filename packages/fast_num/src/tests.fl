@@ -40,7 +40,7 @@ test formatted_integer_round_trip {
 
 test integer_prefix_consumes_only_digits {
     let text = "-42,7";
-    let start = text.ptr();
+    let start = unsafe { text.ptr() };
     let end = unsafe { start.padding_add(text.len()) }
     let (value, used) = unsafe { fast_num.parse_int_prefix(i16, start, end) }.unwrap();
     std.panic.assert(value == -42i16);

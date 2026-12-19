@@ -246,7 +246,7 @@ impl Sha512 {
             self.total_hi.* = self.total_hi.*.wrapping_add(1u64);
         }
 
-        var cur = data.ref.as_ptr();
+        var cur = unsafe { data.ref.as_ptr() };
         var rem = len;
 
         let bl = self.buf_len.*;

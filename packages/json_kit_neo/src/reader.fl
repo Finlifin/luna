@@ -60,13 +60,13 @@ fn map_num_err(e: NumParseErr) -> JsonErr {
 
 impl JsonReader {
     pub fn from_str(input: str) -> &input Self {
-        let base = input.ptr();
+        let base = unsafe { input.ptr() };
         let end = unsafe { base.padding_add(input.len()) }
         JsonReader { base: base, cur: base, end: end }
     }
 
     pub fn from_slice(input: Slice<u8>) -> &input !JsonErr Self {
-        let base = input.as_ptr();
+        let base = unsafe { input.as_ptr() };
         let len = input.len();
         unsafe { validate_utf8_raw(base, len) } match {
             _! => {},

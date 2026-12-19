@@ -2068,13 +2068,13 @@ where
             }
             var p = p0;
             let sink = unsafe { out.as(*JsonRawSink) }
-            let slab_base = self.string_slab.as_str().ptr();
+            let slab_base = unsafe { self.string_slab.as_str().ptr() };
             let slab_len = self.string_slab.len();
-            let items_base = self.array_items.as_ptr();
+            let items_base = unsafe { self.array_items.as_ptr() };
             var ctx = EmitCtx {
-                nodes_base: self.nodes.as_ptr(),
+                nodes_base: unsafe { self.nodes.as_ptr() },
                 nodes_len: self.nodes.len(),
-                entries_base: self.object_entries.as_ptr(),
+                entries_base: unsafe { self.object_entries.as_ptr() },
                 entries_len: self.object_entries.len(),
                 items_base: items_base,
                 items_len: self.array_items.len(),
@@ -3533,7 +3533,7 @@ where
     if sc_len.wrapping_add(cnt) > sc.entries_cap.* {
         let rc = grow_scratch_entries(heap_entries, sc.entries_base.*, sc_len, cnt);
         return rc while rc != DOM_ERR_OK;
-        sc.entries_base.* = heap_entries.as_ptr();
+        sc.entries_base.* = unsafe { heap_entries.as_ptr() };
         sc.entries_cap.* = heap_entries.capacity();
     }
     if cnt > 0usize {
@@ -3585,7 +3585,7 @@ where
     if sc_len.wrapping_add(cnt) > sc.items_cap.* {
         let rc = grow_scratch_items(heap_items, sc.items_base.*, sc_len, cnt);
         return rc while rc != DOM_ERR_OK;
-        sc.items_base.* = heap_items.as_ptr();
+        sc.items_base.* = unsafe { heap_items.as_ptr() };
         sc.items_cap.* = heap_items.capacity();
     }
     if cnt > 0usize {
@@ -3626,7 +3626,7 @@ where
     if len >= sc.entries_cap.* {
         let rc = grow_scratch_entries(heap_entries, sc.entries_base.*, len, 1usize);
         return rc while rc != DOM_ERR_OK;
-        sc.entries_base.* = heap_entries.as_ptr();
+        sc.entries_base.* = unsafe { heap_entries.as_ptr() };
         sc.entries_cap.* = heap_entries.capacity();
     }
     unsafe {
@@ -3652,7 +3652,7 @@ where
     if len >= sc.items_cap.* {
         let rc = grow_scratch_items(heap_items, sc.items_base.*, len, 1usize);
         return rc while rc != DOM_ERR_OK;
-        sc.items_base.* = heap_items.as_ptr();
+        sc.items_base.* = unsafe { heap_items.as_ptr() };
         sc.items_cap.* = heap_items.capacity();
     }
     unsafe {
@@ -3835,7 +3835,7 @@ fn push_new_frame_helper(
     if sp >= sc.frames_cap.* {
         let rc = grow_scratch_frames(heap_frames, sc.frames_base.*, sp);
         return rc while rc != DOM_ERR_OK;
-        sc.frames_base.* = heap_frames.as_ptr();
+        sc.frames_base.* = unsafe { heap_frames.as_ptr() };
         sc.frames_cap.* = heap_frames.capacity();
     }
     unsafe {
@@ -6860,13 +6860,13 @@ where
             base,
             end,
             max_depth,
-            nodes.as_ptr(),
+            unsafe { nodes.as_ptr() },
             nodes.capacity(),
-            entries.as_ptr(),
+            unsafe { entries.as_ptr() },
             entries.capacity(),
-            items.as_ptr(),
+            unsafe { items.as_ptr() },
             items.capacity(),
-            slab.as_ptr(),
+            unsafe { slab.as_ptr() },
             slab.capacity(),
             null,
         );
@@ -6899,7 +6899,7 @@ where
     requires A :- Allocator,
     quote .allocator: lift *A = DefaultAllocator.default,
 {
-    let base = input.ptr();
+    let base = unsafe { input.ptr() };
     let len = input.len();
     let end = unsafe { base.padding_add(len) }
 
@@ -7562,11 +7562,11 @@ where
             base,
             end,
             max_depth,
-            nodes.as_ptr(),
+            unsafe { nodes.as_ptr() },
             nodes.capacity(),
-            entries.as_ptr(),
+            unsafe { entries.as_ptr() },
             entries.capacity(),
-            items.as_ptr(),
+            unsafe { items.as_ptr() },
             items.capacity(),
             base,
             0usize,
@@ -7603,7 +7603,7 @@ where
     requires A :- Allocator,
     quote .allocator: lift *A = DefaultAllocator.default,
 {
-    let base = input.ptr();
+    let base = unsafe { input.ptr() };
     let len = input.len();
     let end = unsafe { base.padding_add(len) }
     var max_nodes: usize = 0usize;

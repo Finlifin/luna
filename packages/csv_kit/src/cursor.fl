@@ -241,7 +241,7 @@ impl CsvCursor {
     }
 
     fn scan_quoted(*self, open_pos: usize, record_idx: usize, col: usize, is_header: bool) -> !CsvErr Tuple<CsvFieldEvent, usize, usize> {
-        let base = self.input.*.ptr();
+        let base = unsafe { self.input.*.ptr() };
         let len = self.len.*;
         let qch = self.options.quote_char.*;
         let quote_open_line = self.line.*;
@@ -290,7 +290,7 @@ impl CsvCursor {
     }
 
     fn scan_unquoted(*self, raw_start: usize, record_idx: usize, col: usize, is_header: bool) -> !CsvErr Tuple<CsvFieldEvent, usize> {
-        let base = self.input.*.ptr();
+        let base = unsafe { self.input.*.ptr() };
         let len = self.len.*;
         let delim = self.options.delimiter.*;
         let qch = self.options.quote_char.*;
@@ -372,7 +372,7 @@ impl CsvCursor {
         let col = self.col.*;
         let raw_start = pos;
 
-        let base = self.input.*.ptr();
+        let base = unsafe { self.input.*.ptr() };
         if self.options.trim_whitespace.* {
             pos = unsafe { skip_ws_raw(base, pos, len, self.options.delimiter.*) }
         }

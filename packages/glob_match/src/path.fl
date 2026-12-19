@@ -194,7 +194,7 @@ where
     outcomes read(path, .heap) and modify(A.as(Allocator).alloc_state_view(alloc)) and write(.heap) and kill(.heap) and system(),
 {
     let is_abs = path_is_absolute(path);
-    let ptr = path.ptr();
+    let ptr = unsafe { path.ptr() };
     let len = path.len();
     var stack = Vec<SegSpan, .A = A, .allocator = alloc>.new();
     var i: usize = 0;
@@ -304,8 +304,8 @@ where
     if t_abs != b_abs {
         return error GlobErr.IncompatiblePathRoots;
     }
-    let t_ptr = target.ptr();
-    let b_ptr = base.ptr();
+    let t_ptr = unsafe { target.ptr() };
+    let b_ptr = unsafe { base.ptr() };
     let tlen = t_segs.ref.len();
     let blen = b_segs.ref.len();
     var common: usize = 0;

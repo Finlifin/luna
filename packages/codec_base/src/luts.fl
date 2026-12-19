@@ -164,11 +164,11 @@ pub fn hex_dec_lut() -> *u8 {
 }
 
 pub fn b64_std_enc_lut() -> *u8 {
-    B64_STD_STR.ptr()
+    unsafe { B64_STD_STR.ptr() }
 }
 
 pub fn b64_url_enc_lut() -> *u8 {
-    B64_URL_STR.ptr()
+    unsafe { B64_URL_STR.ptr() }
 }
 
 pub fn b64_std_dec_lut() -> *u8 {
@@ -180,11 +180,11 @@ pub fn b64_url_dec_lut() -> *u8 {
 }
 
 pub fn b32_rfc_enc_lut() -> *u8 {
-    B32_RFC.ptr()
+    unsafe { B32_RFC.ptr() }
 }
 
 pub fn b32_crockford_enc_lut() -> *u8 {
-    B32_CROCKFORD.ptr()
+    unsafe { B32_CROCKFORD.ptr() }
 }
 
 pub fn b32_rfc_dec_lut() -> *u8 {

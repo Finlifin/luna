@@ -939,7 +939,7 @@ pub fn bad_mutex_in_vec(v: *Vec<Mutex<u8>>, extra: Mutex<u8>)
 where
     outcomes modify(v) and read(.heap) and write(.heap) and kill(v.buffer(), .heap) and system(),
 {
-    let guard = v.as_ptr().lock();
+    let guard = unsafe { v.as_ptr() }.lock();
     v.push(extra);
 }
 "#;
@@ -1141,7 +1141,7 @@ pub fn bad_rwlock_in_vec(v: *Vec<RwLock<u8>>, extra: RwLock<u8>)
 where
     outcomes modify(v) and read(.heap) and write(.heap) and kill(v.buffer(), .heap) and system(),
 {
-    let guard = v.as_ptr().write();
+    let guard = unsafe { v.as_ptr() }.write();
     v.push(extra);
 }
 "#;

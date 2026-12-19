@@ -460,7 +460,7 @@ where
             sink_write_word_u64(out, 0x5D5Bu64, 2usize)!;
             return;
         }
-        let fast_done = encode_vec_numeric_fast(self.as_ptr(), len, out)!;
+        let fast_done = encode_vec_numeric_fast(unsafe { self.as_ptr() }, len, out)!;
         return while fast_done;
         let stride = elem_stride_for(T);
         if sink_is_raw(W) and len >= 4usize and len <= 16777216usize {
@@ -475,7 +475,7 @@ where
             let _ = sink_reserve_spare(out, len.wrapping_mul(est_per).wrapping_add(16))!;
         }
         sink_write_byte(out, 91u8)!;
-        let base = self.as_ptr();
+        let base = unsafe { self.as_ptr() };
         var i: usize = 0usize;
         while i < len {
             if i != 0usize {
@@ -835,7 +835,7 @@ where
     var cap = items.capacity();
     var cur_len: usize = 16usize;
     do {
-        var base_ptr = items.as_ptr();
+        var base_ptr = unsafe { items.as_ptr() };
         unsafe {
             builtin.mem.copy_nonoverlapping(stack_ptr, base_ptr, 16usize);
         }
@@ -877,7 +877,7 @@ where
                         }
                     },
                 }
-                base_ptr = items.as_ptr();
+                base_ptr = unsafe { items.as_ptr() };
                 cap = items.capacity();
             }
             unsafe {
@@ -1023,7 +1023,7 @@ where
         var cap = items.capacity();
         var cur_len: usize = 16usize;
         do {
-            var base_ptr = items.as_ptr();
+            var base_ptr = unsafe { items.as_ptr() };
             unsafe {
                 builtin.mem.copy_nonoverlapping(stack_ptr, base_ptr, 16usize);
             }
@@ -1042,7 +1042,7 @@ where
                         items.set_len(cur_len);
                     }
                     vec_reserve_de(items.ref, cur_len)!;
-                    base_ptr = items.as_ptr();
+                    base_ptr = unsafe { items.as_ptr() };
                     cap = items.capacity();
                 }
                 unsafe {
@@ -1111,7 +1111,7 @@ where
     var cur_len: usize = 1usize;
 
     do {
-        var base_ptr = items.as_ptr();
+        var base_ptr = unsafe { items.as_ptr() };
         unsafe {
             base_ptr.* = v0;
         }
@@ -1201,7 +1201,7 @@ where
                     items.set_len(cur_len);
                 }
                 vec_reserve_de(items.ref, cur_len)!;
-                base_ptr = items.as_ptr();
+                base_ptr = unsafe { items.as_ptr() };
                 cap = items.capacity();
             }
             unsafe {
@@ -1650,7 +1650,7 @@ where
         var cur_len: usize = 1usize;
 
         do {
-            let first_ptr = items.as_ptr();
+            let first_ptr = unsafe { items.as_ptr() };
             unsafe {
                 first_ptr.write_ptr(first_elem);
             }
@@ -1723,7 +1723,7 @@ where
                     vec_reserve_de(items.ref, cur_len)!;
                     cap = items.capacity();
                 }
-                let base_ptr = items.as_ptr();
+                let base_ptr = unsafe { items.as_ptr() };
                 let dst_ptr = unsafe { base_ptr.padding_add(cur_len.wrapping_mul(stride)) }
                 let np = if next_depth < max_depth { T.try_decode_inline(elem_p, e, dst_ptr) } else { null }
                 np match {

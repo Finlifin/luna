@@ -390,7 +390,7 @@ where
     requires separated(buf, reader),
     quote alloc: lift *A,
 {
-    var base = buf.as_ptr();
+    var base = unsafe { buf.as_ptr() };
     var cap = buf.capacity();
     var out_len = out_len_in;
     let unesc_lut = unsafe { UNESC_CHAR_LUT.as_ptr().as(*u8) }
@@ -428,7 +428,7 @@ where
                             }
                         },
                     }
-                    base = buf.as_ptr();
+                    base = unsafe { buf.as_ptr() };
                     cap = buf.capacity();
                 }
                 unsafe {
@@ -479,7 +479,7 @@ where
                     }
                 },
             }
-            base = buf.as_ptr();
+            base = unsafe { buf.as_ptr() };
             cap = buf.capacity();
         }
         let esc = unsafe { p.* }
@@ -630,7 +630,7 @@ where
     var done = false;
 
     do {
-        var base = buf.as_ptr();
+        var base = unsafe { buf.as_ptr() };
         if first_clean > 0 {
             unsafe {
                 if first_clean <= 64 {
@@ -656,7 +656,7 @@ where
                         }
                     },
                 }
-                base = buf.as_ptr();
+                base = unsafe { buf.as_ptr() };
                 cap = buf.capacity();
             }
             let next_p = unsafe { unescape_chunk_64(p, e, base, out_len.ref, unesc_lut, done_pos.ref) } match {
@@ -700,7 +700,7 @@ where
 impl JsonRawReader {
     pub fn from_str(input: str) -> &input Self {
         let len = input.len();
-        let base = input.ptr();
+        let base = unsafe { input.ptr() };
         JsonRawReader { base: base, pos: base, end: unsafe { base.padding_add(len) }, batch_dst: null, batch_limit: 0usize, batch_written: 0usize }
     }
 
@@ -709,7 +709,7 @@ impl JsonRawReader {
     }
 
     pub fn from_validated_slice(input: Slice<u8>) -> &input !DeserializeErr Self {
-        let base = input.as_ptr();
+        let base = unsafe { input.as_ptr() };
         let len = input.len();
         if not simd.bytes.validate_utf8(unsafe { Slice<u8>.from_raw_parts(base.addr(), len) }) {
             return error DeserializeErr.InvalidUtf8;

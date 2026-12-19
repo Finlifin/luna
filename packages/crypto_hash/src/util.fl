@@ -133,8 +133,8 @@ pub fn ct_eq(a: Slice<u8>, b: Slice<u8>) -> bool {
     return false while la != b.len();
     return true while la == 0usize;
 
-    var pa = a.ref.as_ptr();
-    var pb = b.ref.as_ptr();
+    var pa = unsafe { a.ref.as_ptr() };
+    var pb = unsafe { b.ref.as_ptr() };
     var rem = la;
     var diff64: u64 = 0u64;
     var diff8: u8 = 0u8;

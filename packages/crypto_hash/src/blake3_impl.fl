@@ -242,7 +242,10 @@ impl Blake3Output {
         out_slice.slice(pos, pos + take).unwrap()
     }
 
-    pub fn fill(*self, dest: Slice<u8>) {
+    pub fn fill(*self, dest: Slice<u8>)
+    where
+        outcomes modify(self, dest) and read(.heap) and write(.heap) and kill(dest) and system(),
+    {
         var written = 0usize;
         while written < dest.len() {
             let bytes = self.next_bytes(dest.len() - written);
@@ -434,7 +437,10 @@ impl Blake3 {
         self.push_cv(cv);
     }
 
-    pub fn update(*self, input: Slice<u8>) {
+    pub fn update(*self, input: Slice<u8>)
+    where
+        outcomes modify(self) and read(input) and read(.heap) and write(.heap) and kill(self.chunk_state'cell) and system(),
+    {
         let len = input.len();
         return while len == 0usize;
 
@@ -455,7 +461,10 @@ impl Blake3 {
         }
     }
 
-    pub fn update_str(*self, text: str) {
+    pub fn update_str(*self, text: str)
+    where
+        outcomes modify(self) and read(text) and read(.heap) and write(.heap) and kill(self.chunk_state'cell) and system(),
+    {
         self.update(str_as_bytes(text));
     }
 

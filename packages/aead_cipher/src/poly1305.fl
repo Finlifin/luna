@@ -208,7 +208,7 @@ impl Poly1305 {
         let len = data.len();
         return while len == 0usize;
 
-        var cur = data.ref.as_ptr();
+        var cur = unsafe { data.ref.as_ptr() };
         var rem = len;
 
         let bl = self.buf_len.*;

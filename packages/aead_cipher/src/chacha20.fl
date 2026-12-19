@@ -148,7 +148,7 @@ fn words_to_block_bytes(w: Array<u32, 16>) -> Array<u8, 64> {
 
 {- RFC 8439 §2.3 ChaCha20 block function producing 64 keystream bytes. -}
 pub fn chacha20_block(key: Slice<u8>, counter: u32, nonce: Array<u8, 12>) -> Array<u8, 64> {
-    let k_ptr = key.ref.as_ptr();
+    let k_ptr = unsafe { key.ref.as_ptr() };
     let w = unsafe {
         let n_ptr = nonce.as_ptr();
         chacha20_block_words(
@@ -171,7 +171,7 @@ pub fn chacha20_block(key: Slice<u8>, counter: u32, nonce: Array<u8, 12>) -> Arr
 
 {- draft-irtf-cfrg-xchacha §2.2 HChaCha20 subkey derivation. -}
 pub fn hchacha20(key: Slice<u8>, nonce16: Array<u8, 16>) -> Array<u8, 32> {
-    let k_ptr = key.ref.as_ptr();
+    let k_ptr = unsafe { key.ref.as_ptr() };
     var x0 = SIGMA_0;
     var x1 = SIGMA_1;
     var x2 = SIGMA_2;
@@ -237,7 +237,7 @@ pub fn chacha20_apply_keystream(key: Slice<u8>, initial_counter: u32, nonce: Arr
     let total = buffer.len();
     return while total == 0usize;
 
-    let k_ptr = key.ref.as_ptr();
+    let k_ptr = unsafe { key.ref.as_ptr() };
     var k0: u32 = 0u32;
     var k1: u32 = 0u32;
     var k2: u32 = 0u32;
@@ -264,7 +264,7 @@ pub fn chacha20_apply_keystream(key: Slice<u8>, initial_counter: u32, nonce: Arr
         n2 = load_u32_le_raw(n_ptr.padding_add(8usize));
     }
 
-    var cur = buffer.ref.as_ptr();
+    var cur = unsafe { buffer.ref.as_ptr() };
     var rem = total;
     var counter = initial_counter;
 
@@ -312,7 +312,7 @@ impl ChaCha20 {
         let total = buffer.len();
         return while total == 0usize;
 
-        let dst_base = buffer.ref.as_ptr();
+        let dst_base = unsafe { buffer.ref.as_ptr() };
         var written: usize = 0usize;
         while written < total {
             if self.block_pos.* >= 64usize {

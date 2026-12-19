@@ -297,7 +297,7 @@ unsafe fn swar_remove_dot(sub: u64, dot_sh: u32) -> u64 {
 -}
 pub fn parse_number(comptime T: Type, text: str) -> !NumParseErr T {
     return error NumParseErr.UnexpectedEof while text.is_empty();
-    let start = text.ptr();
+    let start = unsafe { text.ptr() };
     let end = unsafe { start.padding_add(text.len()) }
 
     -- The string owns the entire readable range for this call. The raw

@@ -464,7 +464,7 @@ pub fn main() -> i32 {
 use std.mem.Rc;
 fn make_dangling() -> *i32 {
     let r = Rc<i32>.new(42);
-    r.with_ref(|p| p)
+    unsafe { r.with_ref(|p| p) }
 }
 pub fn main() -> i32 {
     make_dangling().*

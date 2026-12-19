@@ -135,7 +135,7 @@ fn parse_timestamp_core(input: str, allow_compact_offset: bool) -> !DateTimeErr 
     if len < 20usize {
         return error DateTimeErr.ParseFailed;
     }
-    let base = input.ptr();
+    let base = unsafe { input.ptr() };
     unsafe {
         let sep_d0 = base.read_padding(4usize, u8);
         let sep_d1 = base.read_padding(7usize, u8);

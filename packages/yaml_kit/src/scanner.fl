@@ -80,7 +80,7 @@ impl YamlCursor {
 
     pub fn from_slice(input: Slice<u8>) -> &input !YamlErr Self {
         validate_utf8_slice(input).use(utf8_err_to_yaml_err)!;
-        let ptr = input.as_ptr();
+        let ptr = unsafe { input.as_ptr() };
 
         -- SAFETY: `validate_utf8_slice` just proved `input[0..input.len()]` is valid RFC 3629 UTF-8.
         let text = unsafe { builtin.mem.borrow_str(ptr, ptr.addr(), input.len()) }

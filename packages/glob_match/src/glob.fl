@@ -304,8 +304,8 @@ where
     let suf = branch.suffix_lit.as_slice();
     let pref_len = pref.len();
     let suf_len = suf.len();
-    let pref_ptr = pref.ref.as_ptr();
-    let suf_ptr = suf.ref.as_ptr();
+    let pref_ptr = unsafe { pref.ref.as_ptr() };
+    let suf_ptr = unsafe { suf.ref.as_ptr() };
 
     let is_fast = branch.fast_kind.* match {
         .general => false,
@@ -384,7 +384,7 @@ where
     }
 
     pub fn is_match_raw(*self, path: str) -> !AllocErr bool {
-        let text_ptr = path.ptr();
+        let text_ptr = unsafe { path.ptr() };
         let n = path.len();
         let slice = self.branches.as_slice();
         let cnt = slice.ref.len();

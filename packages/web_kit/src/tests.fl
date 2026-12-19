@@ -139,8 +139,8 @@ fn str_contains(hay: str, needle: str) -> bool {
     if nn > hn {
         return false;
     }
-    let hb = hay.ptr();
-    let nb = needle.ptr();
+    let hb = unsafe { hay.ptr() };
+    let nb = unsafe { needle.ptr() };
     var i: usize = 0usize;
     while i + nn <= hn {
         var j: usize = 0usize;
@@ -269,7 +269,7 @@ test bench2_http_json_keepalive_pipelining_and_sse_gateway_e2e {
                                 let sl = unsafe { builtin.Slice<u8>.from_raw_parts(chunk_ptr.addr(), n) }
                                 let _ = resp.extend_from_slice(sl);
                             }
-                            let rp = resp.as_ptr();
+                            let rp = unsafe { resp.as_ptr() };
                             let rs = unsafe { builtin.mem.borrow_str<u8>(rp, rp.addr(), resp.len()) }
                             str_contains(rs, "HTTP/1.1 200 OK")
                                 and str_contains(rs, "\r\n\r\nOK")
@@ -299,7 +299,7 @@ test bench2_http_json_keepalive_pipelining_and_sse_gateway_e2e {
                                 let sl = unsafe { builtin.Slice<u8>.from_raw_parts(chunk_ptr.addr(), n) }
                                 let _ = resp.extend_from_slice(sl);
                             }
-                            let rp = resp.as_ptr();
+                            let rp = unsafe { resp.as_ptr() };
                             let rs = unsafe { builtin.mem.borrow_str<u8>(rp, rp.addr(), resp.len()) }
                             str_contains(rs, "text/event-stream")
                                 and str_contains(rs, "event: tick\ndata: {\"n\":1}\n\n")
