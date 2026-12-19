@@ -1,0 +1,87 @@
+use grid.{CellPos, CellSelection, TermColor, TermGrid}
+use parser.VtParser;
+use std.prelude.*;
+
+fn grid_of(w: u16, h: u16) -> TermGrid =
+    TermGrid.new(w, h, 4usize)! {
+        _ => builtin.control.runtime_abort(),
+    }
+
+fn feed(g: *TermGrid, txt: str) {
+    var vt = VtParser.new();
+    let data = String.from_str(txt);
+    vt.feed_bytes(data.as_bytes(), g);
+}
+
+test stream_boundaries_and_colors {
+    let data = String.from_str("A\x{1b}[1;38;2;90;80;70;48;5;199m水😀é\x{1b}]2;title\x{1b}\\");
+    for split in 0usize..data.len() {
+        var g = grid_of(15u16, 4u16);
+        var vt = VtParser.new();
+        vt.feed_bytes(data.as_bytes().slice(0usize, split).unwrap(), g.ref);
+        vt.feed_bytes(data.as_bytes().slice(split, data.len()).unwrap(), g.ref);
+        assert(g.row_text(0u16).equals_str("A水😀é"));
+        assert(g.title_str() == "title");
+        let cell = g.cell_at(1u16, 0u16);
+        assert(cell.attrs.bold and cell.fg == TermColor.rgb(90u8, 80u8, 70u8) and cell.bg == TermColor.indexed(199u8));
+        assert(g.cell_at(2u16, 0u16).attrs.wide_cont);
+        assert(g.cursor().col == 6u16);
+    }
+}
+
+test scroll_ring_and_secondary {
+    var g = grid_of(5u16, 2u16);
+    feed(g.ref, "0\r\n1\r\n2\r\n3\r\n4\r\n5\r\n6");
+    assert(g.history_len() == 4usize);
+    g.set_scroll_offset(4usize);
+    assert(g.visible_cell(0u16, 0u16).ch == 49u32);
+    g.resize(7u16, 3u16)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    assert(g.visible_cell(0u16, 0u16).ch == 49u32);
+    g.set_scroll_offset(0usize);
+    feed(g.ref, "\x{1b}[?1049hALT\x{1b}[?1049l");
+    assert(g.row_text(0u16).equals_str("5") and g.row_text(1u16).equals_str("6"));
+    feed(g.ref, "\x{1b}[3J");
+    assert(g.history_len() == 0usize and g.row_text(1u16).equals_str("6"));
+}
+
+test input_modes_and_reports {
+    var g = grid_of(10u16, 5u16);
+    feed(g.ref, "\x{1b}[2;4r\x{1b}[?6h\x{1b}[1;2Hx\x{1b}[?1;2004;1000;1006h");
+    assert(g.cell_at(1u16, 1u16).ch == 120u32);
+    assert(g.arrow(.left) == "\x{1b}OD");
+    assert(g.paste("abc").equals_str("\x{1b}[200~abc\x{1b}[201~"));
+    let mouse = g.report_mouse(0u8, CellPos.new(2u16, 1u16), false, false).unwrap();
+    assert(mouse.equals_str("\x{1b}[<0;3;2M"));
+    feed(g.ref, "\x{1b}[?6l\x{1b}[3;5H\x{1b}[6n\x{1b}[5n");
+    var reply = Vec<u8>.new();
+    let _ = g.drain_replies(reply.ref);
+    assert(String.from_utf8_vec_lossy(reply).equals_str("\x{1b}[3;5R\x{1b}[0n"));
+}
+
+test controls_and_bounds {
+    var g = grid_of(12u16, 4u16);
+    feed(g.ref, "\x{1b}(0lqk\x{1b}(Babc\x{1b}[3D\x{1b}[4hZ\x{1b}[4l");
+    assert(g.row_text(0u16).equals_str("┌─┐Zabc"));
+    g.select(CellSelection { anchor: CellPos.new(2u16, 0u16), focus: CellPos.new(0u16, 0u16), active: true });
+    assert(g.extract_selection_text().equals_str("┌─┐"));
+    feed(g.ref, "\x{1b}[65535P\x{1b}[65535@\x{1b}[65535X");
+    assert(g.row_text(0u16).equals_str("┌─┐Z"));
+    assert(TermGrid.new(1u16, 1u16, usize.MAX) matches error _);
+}
+
+test unicode_recovery {
+    var g = grid_of(10u16, 4u16);
+    var vt = VtParser.new();
+    var bytes = Vec<u8>.new();
+    bytes.push(237u8);
+    bytes.push(160u8);
+    bytes.push(128u8);
+    bytes.push(240u8);
+    bytes.push(65u8);
+    vt.feed_bytes(bytes.as_slice(), g.ref);
+    assert(g.row_text(0u16).equals_str("��A"));
+    feed(g.ref, "\r水\x{1b}[1D!");
+    assert(g.cell_at(0u16, 0u16).ch == 32u32 and g.cell_at(1u16, 0u16).ch == 33u32);
+}

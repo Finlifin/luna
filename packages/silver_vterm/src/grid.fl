@@ -1,0 +1,1016 @@
+{-
+    O(1) Flat Ring-Buffer Terminal Grid, Zero-Alloc Scrollback, Alternate Screen
+    (`?1049h/l`), 1-byte `^attrs.packed.bit` `CellAttrs` & `TermModes`, and
+    ANSI-16 / xterm-256 / 24-bit TrueColor palette resolution.
+-}
+use std.cmp.{clamp, max, min}
+use std.collections.Vec;
+use std.prelude.*;
+
+pub enum TermErr {
+    InvalidGeometry,
+}
+
+derive Clone, Copy, Eq, Debug for TermErr;
+
+^attrs.packed.bit
+pub struct CellAttrs {
+    pub bold: bool,
+    pub dim: bool,
+    pub italic: bool,
+    pub underline: bool,
+    pub inverse: bool,
+    pub strikethrough: bool,
+    pub wide_lead: bool,
+    pub wide_cont: bool,
+}
+
+derive Clone, Copy, Eq, Default for CellAttrs;
+
+^attrs.packed.bit
+pub struct TermModes {
+    pub cursor_visible: bool,
+    pub alt_screen: bool,
+    pub auto_wrap: bool,
+    pub bracketed_paste: bool,
+    pub origin_mode: bool,
+    pub insert_mode: bool,
+    pub has_bell: bool,
+    pub dirty_viewport: bool,
+}
+
+derive Clone, Copy, Eq, Default for TermModes;
+
+impl TermModes {
+    pub fn standard() -> Self {
+        var m = TermModes.default();
+        m.cursor_visible = true;
+        m.auto_wrap = true;
+        m.dirty_viewport = true;
+        m
+    }
+}
+
+pub enum TermColor {
+    default_fg,
+    default_bg,
+    indexed(u8),
+    rgb(u8, u8, u8),
+}
+
+derive Clone, Copy, Eq, Debug for TermColor;
+
+pub struct Rgb8 {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+}
+
+derive Clone, Copy, Eq, Debug for Rgb8;
+
+impl Rgb8 {
+    pub pure fn new(r: u8, g: u8, b: u8) -> Self = Rgb8 { r, g, b }
+    pub pure fn hex(n: u32) -> Self = Self.new((n / 65536u32 % 256u32).as(u8), (n / 256u32 % 256u32).as(u8), (n % 256u32).as(u8));
+    pub pure fn rgb(self) -> u32 = self.r.as(u32) * 65536u32 + self.g.as(u32) * 256u32 + self.b.as(u32);
+}
+
+const ANSI16_HEX: Array<u32, 16> =
+    [
+        0x24283Bu32,
+        0xF7768Eu32,
+        0x9ECE6Au32,
+        0xE0AF68u32,
+        0x7AA2F7u32,
+        0xBB9AF7u32,
+        0x7DCFFFu32,
+        0xC0CAF5u32,
+        0x565F89u32,
+        0xFF899Du32,
+        0xB9F27Cu32,
+        0xFFC876u32,
+        0x92B8FFu32,
+        0xD2B3FFu32,
+        0xA4E8FFu32,
+        0xF2F6FFu32,
+    ];
+
+pub struct TermPalette {
+    pub fg_default: Rgb8,
+    pub bg_default: Rgb8,
+    pub cursor_bg: Rgb8,
+    pub selection_bg: Rgb8,
+}
+
+derive Clone, Copy for TermPalette;
+
+pure fn cube_chan(i: u32) -> u8 = if i == 0u32 { 0u8 } else { (55u32 + i * 40u32).as(u8) }
+
+impl TermPalette {
+    pub pure fn silver_obsidian() -> Self =
+        TermPalette {
+            fg_default: Rgb8.hex(0xD6DEEB),
+            bg_default: Rgb8.hex(0x11141C),
+            cursor_bg: Rgb8.hex(0x7DCFFF),
+            selection_bg: Rgb8.hex(0x364A72),
+        }
+
+    pub fn resolve(*self, color: TermColor, _is_fg: bool) -> Rgb8 =
+        color match {
+            .default_fg => self.fg_default.*,
+            .default_bg => self.bg_default.*,
+            .rgb(r, g, b) => Rgb8 { r, g, b },
+            .indexed(
+                idx,
+            ) =>
+                when {
+                    idx < 16u8 => Rgb8.hex(ANSI16_HEX[idx.as(usize)].*),
+                    idx
+                        < 232u8 =>
+                        do {
+                            let c = (idx - 16u8).as(u32);
+                            Rgb8.new(cube_chan(c / 36u32), cube_chan(c / 6u32 % 6u32), cube_chan(c % 6u32))
+                        },
+                    else =>
+                        do {
+                            let g = (8u32 + (idx - 232u8).as(u32) * 10u32).as(u8);
+                            Rgb8 { r: g, g, b: g }
+                        },
+                },
+        }
+
+    pub fn resolve_cell(*self, cell: TermCell, sel: bool, cur: bool) -> Tuple<Rgb8, Rgb8, bool> {
+        let fg = self.resolve(cell.fg, true);
+        let bg = self.resolve(cell.bg, false);
+        let efg = when {
+            cur => self.bg_default.*,
+            cell.attrs.inverse => bg,
+            else => fg,
+        }
+        let ebg = when {
+            cur => self.cursor_bg.*,
+            sel => self.selection_bg.*,
+            cell.attrs.inverse => fg,
+            else => bg,
+        };
+        (efg, ebg, cur or sel or cell.attrs.inverse or (cell.bg != TermColor.default_bg))
+    }
+}
+
+pub struct TermCell {
+    pub ch: u32,
+    pub mark: u32 = 0u32,
+    pub fg: TermColor,
+    pub bg: TermColor,
+    pub attrs: CellAttrs,
+}
+
+derive Clone, Copy for TermCell;
+
+impl TermCell {
+    pub fn blank() -> Self = Self.blank_with_bg(TermColor.default_bg);
+    fn blank_with_bg(bg: TermColor) -> Self = TermCell { ch: 32u32, fg: TermColor.default_fg, bg: bg, attrs: CellAttrs.default() }
+}
+
+pub struct CellPos {
+    pub col: u16,
+    pub row: u16,
+}
+
+derive Clone, Copy, Eq, Debug, Default for CellPos;
+
+impl CellPos {
+    pub pure fn new(col: u16, row: u16) -> Self = CellPos { col, row }
+    pub pure fn linear_key(self, cols: u16) -> u32 = self.row.as(u32) * cols.as(u32) + self.col.as(u32);
+}
+
+pub struct CellSelection {
+    pub anchor: CellPos,
+    pub focus: CellPos,
+    pub active: bool,
+}
+
+derive Clone, Copy, Eq, Debug, Default for CellSelection;
+
+impl CellSelection {
+    pub fn none() -> Self = CellSelection.default();
+
+    pub fn contains(self, col: u16, row: u16, cols: u16) -> bool {
+        return false while not self.active;
+        let a = self.anchor.linear_key(cols);
+        let b = self.focus.linear_key(cols);
+        let p = CellPos.new(col, row).linear_key(cols);
+        p >= min(a, b) and p <= max(a, b)
+    }
+}
+
+-- Bound both arithmetic and storage before allocating the two screen planes.
+fn geometry(cols: u16, rows: u16, history: usize) -> bool =
+    cols > 0u16
+        and rows > 0u16
+        and cols <= 4096u16
+        and rows <= 4096u16
+        and history <= 16000000usize
+        and history + rows.as(usize) * 2usize <= 16000000usize / cols.as(usize);
+
+fn alloc_cells(count: usize) -> Vec<TermCell> {
+    var v = Vec<TermCell>.with_capacity(count);
+    for _ in 0usize..count {
+        v.push(TermCell.blank());
+    }
+    v
+}
+
+pub struct TermGrid {
+    cols: u16,
+    rows: u16,
+    ring_rows: usize,
+    ring: Vec<TermCell>,
+    alt_cells: Vec<TermCell>,
+    view_top: usize,
+    scrollback_count: usize,
+    max_scrollback: usize,
+    scroll_offset: usize,
+    scroll_top: u16,
+    scroll_bottom: u16,
+    cursor_col: u16,
+    cursor_row: u16,
+    pending_wrap: bool,
+    saved_col: u16,
+    saved_row: u16,
+    saved_alt_col: u16,
+    saved_alt_row: u16,
+    cur_fg: TermColor,
+    cur_bg: TermColor,
+    cur_attrs: CellAttrs,
+    modes: TermModes,
+    saved_pen: TermCell = TermCell.blank(),
+    alt_pen: TermCell = TermCell.blank(),
+    g0_line: bool = false,
+    g1_line: bool = false,
+    shifted: bool = false,
+    mouse_mode: u16 = 0u16,
+    mouse_sgr: bool = false,
+    sync_output: bool,
+    app_cursor_keys: bool,
+    last_char: u32,
+    title: String,
+    title_dirty: bool,
+    selection: CellSelection,
+    pending_reply: Vec<u8>,
+}
+
+impl TermGrid {
+    pub fn new(cols: u16, rows: u16, max_scrollback: usize) -> !TermErr Self {
+        return error TermErr.InvalidGeometry while not geometry(cols, rows, max_scrollback);
+        let ring_rows = rows.as(usize) + max_scrollback;
+        var title = String.new();
+        title.push_str("silver-term");
+        TermGrid {
+            cols: cols,
+            rows: rows,
+            ring_rows: ring_rows,
+            ring: alloc_cells(cols.as(usize) * ring_rows),
+            alt_cells: alloc_cells(cols.as(usize) * rows.as(usize)),
+            view_top: 0usize,
+            scrollback_count: 0usize,
+            max_scrollback: max_scrollback,
+            scroll_offset: 0usize,
+            scroll_top: 0u16,
+            scroll_bottom: rows - 1u16,
+            cursor_col: 0u16,
+            cursor_row: 0u16,
+            pending_wrap: false,
+            saved_col: 0u16,
+            saved_row: 0u16,
+            saved_alt_col: 0u16,
+            saved_alt_row: 0u16,
+            cur_fg: TermColor.default_fg,
+            cur_bg: TermColor.default_bg,
+            cur_attrs: CellAttrs.default(),
+            modes: TermModes.standard(),
+            sync_output: false,
+            app_cursor_keys: false,
+            last_char: 32u32,
+            title: title,
+            title_dirty: true,
+            selection: CellSelection.default(),
+            pending_reply: Vec<u8>.new(),
+        }
+    }
+
+    pub fn arrow(*self, direction: Arrow) -> str {
+        direction match {
+            .up => if self.app_cursor_keys.* { "\x{1b}OA" } else { "\x{1b}[A" },
+            .down => if self.app_cursor_keys.* { "\x{1b}OB" } else { "\x{1b}[B" },
+            .left => if self.app_cursor_keys.* { "\x{1b}OD" } else { "\x{1b}[D" },
+            .right => if self.app_cursor_keys.* { "\x{1b}OC" } else { "\x{1b}[C" },
+        }
+    }
+
+    pub fn paste(*self, text: str) -> String {
+        let bracket = self.modes.*.bracketed_paste;
+        var result = String.new();
+        if bracket {
+            result.push_str("\x{1b}[200~");
+        }
+        var it = text.chars();
+        while it.next() is ch? do {
+            continue while ch.as(u32) == 27u32 or ch.as(u32) == 0x9bu32;
+            result.push_char(ch);
+        }
+        if bracket {
+            result.push_str("\x{1b}[201~");
+        }
+        result
+    }
+
+    pub fn report_mouse(*self, button: u8, pos: CellPos, release: bool, motion: bool) -> ?String {
+        let mode = self.mouse_mode.*;
+        return null while mode == 0u16 or not self.mouse_sgr.* or pos.row >= self.rows.* or pos.col >= self.cols.*;
+        return null while motion and (mode == 1000u16 or (mode == 1002u16 and button == 3u8));
+        let code = button.as(u16) + motion.select(32u16, 0u16);
+        std.fmt.format("\x{1b}[<{};{};{}{}", code, pos.col + 1u16, pos.row + 1u16, if release { "m" } else { "M" })
+    }
+
+    pub fn cols(*self) -> u16 = self.cols.*;
+    pub fn rows(*self) -> u16 = self.rows.*;
+    pub fn cursor(*self) -> CellPos = CellPos.new(self.cursor_col.*, self.cursor_row.*);
+    pub fn history_len(*self) -> usize = self.scrollback_count.*;
+    pub fn offset(*self) -> usize = self.scroll_offset.*;
+    pub fn synchronized(*self) -> bool = self.sync_output.*;
+    pub fn application_cursor(*self) -> bool = self.app_cursor_keys.*;
+
+    pub fn select(*self, sel: CellSelection) {
+        self.selection.* = sel;
+    }
+
+    pub fn modes(*self) -> TermModes = self.modes.*;
+    pub fn title_str(*self) -> &self str = self.title.as_str();
+
+    fn is_alt(*self) -> bool {
+        let m = self.modes.*;
+        m.alt_screen
+    }
+
+    fn is_wrap(*self) -> bool {
+        let m = self.modes.*;
+        m.auto_wrap
+    }
+
+    pub fn set_scroll_offset(*self, off: usize) {
+        self.scroll_offset.* = min(off, self.scrollback_count.*);
+    }
+
+    fn repeat_last_char(*self, n: u16) {
+        let ch = self.last_char.*;
+        for _ in 0u16..n {
+            self.put_char(ch);
+        }
+    }
+
+    fn set_title(*self, t: str) {
+        self.title.clear();
+        self.title.push_str(t);
+        self.title_dirty.* = true;
+    }
+
+    pub fn take_title_dirty(*self) -> bool {
+        let d = self.title_dirty.*;
+        self.title_dirty.* = false;
+        d
+    }
+
+    fn push_reply_str(*self, s: str) {
+        return while self.pending_reply.len() > 65504usize;
+        for i in 0usize..s.len() {
+            self.pending_reply.push(s.byte(i.as(u64)).unwrap());
+        }
+    }
+
+    pub fn drain_replies(*self, out: *Vec<u8>) -> usize
+    where
+        outcomes
+            modify(self, out)
+                and read(.heap)
+                and write(.heap)
+                and kill(out.buffer())
+                and kill(self.pending_reply.buffer())
+                and kill(.heap)
+                and system(),
+    {
+        let n = self.pending_reply.len();
+        for i in 0usize..n {
+            out.push(self.pending_reply[i].*);
+        }
+        self.pending_reply.clear();
+        n
+    }
+
+    fn row_base(*self, row: u16) -> usize = (self.view_top.* + row.as(usize)) % self.ring_rows.* * self.cols.*.as(usize);
+
+    fn active_row(*self, row: u16) -> Tuple<*Vec<TermCell>, usize> =
+        if self.is_alt() { (self.alt_cells, row.as(usize) * self.cols.*.as(usize)) } else { (self.ring, self.row_base(row)) }
+
+    fn clear_row(*self, row: u16, blank: TermCell) {
+        let (buf, base) = self.active_row(row);
+        for c in 0usize..self.cols.*.as(usize) {
+            buf[base + c].* = blank;
+        }
+    }
+
+    fn copy_row(*self, dst_r: u16, src_r: u16) {
+        let (buf, dst) = self.active_row(dst_r);
+        let (_, src) = self.active_row(src_r);
+        for c in 0usize..self.cols.*.as(usize) {
+            buf[dst + c].* = buf[src + c].*;
+        }
+    }
+
+    fn shift_up(*self, top: u16, bot: u16, lines: u16) {
+        let n = min(lines, bot - top + 1u16);
+        return while n == 0u16;
+        let blank = TermCell.blank_with_bg(self.cur_bg.*);
+        var r = top;
+        while r + n <= bot {
+            self.copy_row(r, r + n);
+            r += 1u16;
+        }
+        for cr in (bot + 1u16 - n)..(bot + 1u16) {
+            self.clear_row(cr, blank);
+        }
+    }
+
+    pub fn cell_at(*self, col: u16, row: u16) -> TermCell {
+        return TermCell.blank() while col >= self.cols.* or row >= self.rows.*;
+        let (buf, base) = self.active_row(row);
+        buf[base + col.as(usize)].*
+    }
+
+    pub fn visible_cell(*self, col: u16, row: u16) -> TermCell {
+        return TermCell.blank() while col >= self.cols.* or row >= self.rows.*;
+        return self.alt_cells[row.as(usize) * self.cols.*.as(usize) + col.as(usize)].* while self.is_alt();
+        let rr = self.ring_rows.*;
+        let off = min(self.scroll_offset.*, self.scrollback_count.*);
+        self.ring[(self.view_top.* + rr - off + row.as(usize)) % rr * self.cols.*.as(usize) + col.as(usize)].*
+    }
+
+    fn set_cell(*self, col: u16, row: u16, cell: TermCell) {
+        return while col >= self.cols.* or row >= self.rows.*;
+        let (buf, base) = self.active_row(row);
+        buf[base + col.as(usize)].* = cell;
+    }
+
+    fn clear_split(*self, col: u16, row: u16) {
+        return while col == 0u16 or col >= self.cols.*;
+        if self.cell_at(col, row).attrs.wide_cont {
+            self.set_cell(col - 1u16, row, TermCell.blank());
+            self.set_cell(col, row, TermCell.blank());
+        }
+    }
+
+    fn put_ascii_run(*self, data: Slice<u8>, start: usize, end: usize) {
+        if self.line_drawing() or self.modes.*.insert_mode {
+            for i in start..end {
+                self.put_char(data.get(i).unwrap().as(u32));
+            }
+            return;
+        }
+        var pos = start;
+        let cols = self.cols.*;
+        let wrap = self.is_wrap();
+        var attrs = self.cur_attrs.*;
+        attrs.wide_lead = false;
+        attrs.wide_cont = false;
+        let fg = self.cur_fg.*;
+        let bg = self.cur_bg.*;
+        if end > start {
+            self.last_char.* = data.get(end - 1usize).unwrap().as(u32);
+        }
+        while pos < end {
+            if self.pending_wrap.* and wrap {
+                self.pending_wrap.* = false;
+                self.cursor_col.* = 0u16;
+                self.linefeed();
+            }
+            let col = self.cursor_col.*;
+            let n = min(end - pos, (cols - col).as(usize));
+            self.clear_split(col, self.cursor_row.*);
+            self.clear_split(col + n.as(u16), self.cursor_row.*);
+            let (buf, base) = self.active_row(self.cursor_row.*);
+            for k in 0usize..n {
+                buf[base + col.as(usize) + k].* = TermCell { ch: data.get(pos + k).unwrap().as(u32), fg: fg, bg: bg, attrs: attrs }
+            }
+            pos += n;
+            if col.as(usize) + n >= cols.as(usize) {
+                self.cursor_col.* = cols - 1u16;
+                self.pending_wrap.* = true;
+            } else {
+                self.cursor_col.* = (col.as(usize) + n).as(u16);
+            }
+        }
+    }
+
+    pub fn resize(*self, new_cols: u16, new_rows: u16) -> !TermErr void
+    where
+        outcomes
+            modify(self) and read(.heap) and write(.heap) and kill(self.ring.buffer()) and kill(self.alt_cells.buffer()) and kill(.heap) and system(),
+    {
+        return error TermErr.InvalidGeometry while not geometry(new_cols, new_rows, self.max_scrollback.*);
+        return while (new_cols == self.cols.* and new_rows == self.rows.*);
+        let old_cols = self.cols.*;
+        let copy_rows = min(self.rows.*, new_rows);
+        let copy_cols = min(old_cols, new_cols);
+        let new_rr = new_rows.as(usize) + self.max_scrollback.*;
+        var new_ring = alloc_cells(new_cols.as(usize) * new_rr);
+        var new_alt = alloc_cells(new_cols.as(usize) * new_rows.as(usize));
+        for back in 0usize..self.scrollback_count.* {
+            let old = (self.view_top.* + self.ring_rows.* - 1usize - back) % self.ring_rows.* * old_cols.as(usize);
+            let dest = (new_rr - 1usize - back) * new_cols.as(usize);
+            for c in 0usize..copy_cols.as(usize) {
+                new_ring[dest + c].* = self.ring[old + c].*;
+            }
+        }
+        for r in 0u16..copy_rows {
+            let ob = self.row_base(r);
+            let nb = r.as(usize) * new_cols.as(usize);
+            let ao = r.as(usize) * old_cols.as(usize);
+            for c in 0u16..copy_cols {
+                let cu = c.as(usize);
+                new_ring[nb + cu].* = self.ring[ob + cu].*;
+                new_alt[nb + cu].* = self.alt_cells[ao + cu].*;
+            }
+        }
+        if new_cols < old_cols {
+            for i in 0usize..new_rr {
+                let last = (i + 1usize) * new_cols.as(usize) - 1usize;
+                if new_ring[last].*.attrs.wide_lead {
+                    new_ring[last].* = TermCell.blank();
+                }
+                if i < new_rows.as(usize) and new_alt[last].*.attrs.wide_lead {
+                    new_alt[last].* = TermCell.blank();
+                }
+            }
+        }
+        self.ring.* = new_ring;
+        self.alt_cells.* = new_alt;
+        self.ring_rows.* = new_rr;
+        self.view_top.* = 0usize;
+        self.saved_alt_row.* = min(self.saved_alt_row.*, new_rows - 1u16);
+        self.saved_alt_col.* = min(self.saved_alt_col.*, new_cols - 1u16);
+        self.saved_row.* = min(self.saved_row.*, new_rows - 1u16);
+        self.saved_col.* = min(self.saved_col.*, new_cols - 1u16);
+        self.cols.* = new_cols;
+        self.rows.* = new_rows;
+        self.scroll_top.* = 0u16;
+        self.scroll_bottom.* = new_rows - 1u16;
+        self.cursor_col.* = min(self.cursor_col.*, new_cols - 1u16);
+        self.cursor_row.* = min(self.cursor_row.*, new_rows - 1u16);
+        self.pending_wrap.* = false;
+        self.selection.* = CellSelection.default();
+    }
+
+    pub fn extract_selection_text(*self) -> String {
+        let sel = self.selection.*;
+        return String.new() while not sel.active;
+        let cols = self.cols.*;
+        let a = sel.anchor.linear_key(cols);
+        let b = sel.focus.linear_key(cols);
+        let sr = min(a, b) / cols.as(u32);
+        let er = min(max(a, b) / cols.as(u32), self.rows.*.as(u32) - 1u32);
+        var text = String.new();
+        return text while sr > er;
+        for rr in sr..(er + 1u32) {
+            let r = rr.as(u16);
+            if rr > sr {
+                text.push_str("\n");
+            }
+            var trim = text.len();
+            for c in 0u16..cols {
+                continue while not sel.contains(c, r, cols);
+                let cell = self.visible_cell(c, r);
+                let ch = cell.ch;
+                continue while ch == 0u32;
+                text.push_char(char.from_u32(ch).unwrap());
+                if cell.mark != 0u32 {
+                    text.push_char(char.from_u32(cell.mark).unwrap());
+                }
+                if ch != 32u32 {
+                    trim = text.len();
+                }
+            }
+            let _ = text.truncate(trim);
+        }
+        text
+    }
+
+    pub fn row_text(*self, row: u16) -> String {
+        var text = String.new();
+        return text while row >= self.rows.*;
+        var trim = 0usize;
+        for c in 0u16..self.cols.* {
+            let cell = self.cell_at(c, row);
+            let ch = cell.ch;
+            continue while ch == 0u32;
+            text.push_char(char.from_u32(ch).unwrap());
+            if cell.mark != 0u32 {
+                text.push_char(char.from_u32(cell.mark).unwrap());
+            }
+            if ch != 32u32 {
+                trim = text.len();
+            }
+        }
+        let _ = text.truncate(trim);
+        text
+    }
+
+    fn reset_sgr(*self) {
+        self.cur_fg.* = TermColor.default_fg;
+        self.cur_bg.* = TermColor.default_bg;
+        self.cur_attrs.* = CellAttrs.default();
+    }
+
+    fn pen(*self) -> TermCell = TermCell { ch: 32u32, fg: self.cur_fg.*, bg: self.cur_bg.*, attrs: self.cur_attrs.* }
+
+    fn restore_pen(*self, pen: TermCell) {
+        self.cur_fg.* = pen.fg;
+        self.cur_bg.* = pen.bg;
+        self.cur_attrs.* = pen.attrs;
+    }
+
+    fn save_cursor(*self) {
+        self.saved_pen.* = self.pen();
+        self.saved_col.* = self.cursor_col.*;
+        self.saved_row.* = self.cursor_row.*;
+    }
+
+    fn restore_cursor(*self) {
+        self.restore_pen(self.saved_pen.*);
+        self.cursor_col.* = min(self.saved_col.*, self.cols.* - 1u16);
+        self.cursor_row.* = min(self.saved_row.*, self.rows.* - 1u16);
+        self.pending_wrap.* = false;
+    }
+
+    fn enter_alt_screen(*self) {
+        var m = self.modes.*;
+        return while m.alt_screen;
+        self.alt_pen.* = self.pen();
+        m.alt_screen = true;
+        self.modes.* = m;
+        self.saved_alt_col.* = self.cursor_col.*;
+        self.saved_alt_row.* = self.cursor_row.*;
+        for i in 0usize..self.alt_cells.len() {
+            self.alt_cells[i].* = TermCell.blank();
+        }
+        self.cursor_col.* = 0u16;
+        self.cursor_row.* = 0u16;
+        self.pending_wrap.* = false;
+        self.scroll_top.* = 0u16;
+        self.scroll_bottom.* = self.rows.* - 1u16;
+    }
+
+    fn leave_alt_screen(*self) {
+        var m = self.modes.*;
+        return while not m.alt_screen;
+        self.restore_pen(self.alt_pen.*);
+        m.alt_screen = false;
+        self.modes.* = m;
+        self.cursor_col.* = self.saved_alt_col.*;
+        self.cursor_row.* = self.saved_alt_row.*;
+        self.pending_wrap.* = false;
+        self.scroll_top.* = 0u16;
+        self.scroll_bottom.* = self.rows.* - 1u16;
+    }
+
+    fn full_reset(*self) {
+        self.g0_line.* = false;
+        self.g1_line.* = false;
+        self.shifted.* = false;
+        self.mouse_mode.* = 0u16;
+        self.mouse_sgr.* = false;
+        self.app_cursor_keys.* = false;
+        self.sync_output.* = false;
+        self.scrollback_count.* = 0usize;
+        self.scroll_offset.* = 0usize;
+        self.leave_alt_screen();
+        self.reset_sgr();
+        self.modes.* = TermModes.standard();
+        self.cursor_col.* = 0u16;
+        self.cursor_row.* = 0u16;
+        self.pending_wrap.* = false;
+        self.scroll_top.* = 0u16;
+        self.scroll_bottom.* = self.rows.* - 1u16;
+        self.erase_display(2u16);
+    }
+
+    fn set_scroll_region(*self, top_1: u16, bot_1: u16) {
+        let t = if top_1 == 0u16 { 0u16 } else { top_1 - 1u16 }
+        let b = if bot_1 == 0u16 or bot_1 > self.rows.* { self.rows.* - 1u16 } else { bot_1 - 1u16 }
+        return while t >= b;
+        self.scroll_top.* = t;
+        self.scroll_bottom.* = b;
+        self.move_cursor_to(1u16, 1u16);
+        self.pending_wrap.* = false;
+    }
+
+    fn scroll_up(*self, lines: u16) {
+        let top = self.scroll_top.*;
+        let bot = self.scroll_bottom.*;
+        let n = min(lines, bot - top + 1u16);
+        return while n == 0u16;
+        if not self.is_alt() and top == 0u16 and bot == self.rows.* - 1u16 {
+            let nu = n.as(usize);
+            if self.scroll_offset.* != 0usize {
+                self.scroll_offset.* = min(self.scroll_offset.* + nu, self.max_scrollback.*);
+            }
+            self.view_top.* = (self.view_top.* + nu) % self.ring_rows.*;
+            self.scrollback_count.* = min(self.scrollback_count.* + nu, self.max_scrollback.*);
+            let blank = TermCell.blank_with_bg(self.cur_bg.*);
+            for k in 0u16..n {
+                self.clear_row(self.rows.* - n + k, blank);
+            }
+            return;
+        }
+        self.shift_up(top, bot, n);
+    }
+
+    fn scroll_down(*self, lines: u16) {
+        let top = self.scroll_top.*;
+        let bot = self.scroll_bottom.*;
+        let n = min(lines, bot - top + 1u16);
+        return while n == 0u16;
+        var r = bot;
+        while r >= top + n {
+            self.copy_row(r, r - n);
+            if r == 0u16 {
+                break;
+            }
+            r -= 1u16;
+        }
+        let blank = TermCell.blank_with_bg(self.cur_bg.*);
+        for cr in top..(top + n) {
+            self.clear_row(cr, blank);
+        }
+    }
+
+    fn insert_lines(*self, lines: u16) {
+        let cur = self.cursor_row.*;
+        return while cur < self.scroll_top.* or cur > self.scroll_bottom.*;
+        let saved = self.scroll_top.*;
+        self.scroll_top.* = cur;
+        self.scroll_down(lines);
+        self.scroll_top.* = saved;
+    }
+
+    fn delete_lines(*self, lines: u16) {
+        let cur = self.cursor_row.*;
+        let bot = self.scroll_bottom.*;
+        if cur >= self.scroll_top.* and cur <= bot {
+            self.shift_up(cur, bot, lines);
+        }
+    }
+
+    fn line_drawing(*self) -> bool = self.shifted.*.select(self.g1_line.*, self.g0_line.*);
+
+    fn put_char(*self, raw: u32) {
+        let cp = if raw >= 95u32 and raw <= 126u32 and self.line_drawing() { DEC_GRAPHICS[(raw - 95u32).as(usize)].* } else { raw }
+        if is_mark(cp) {
+            var col = self.cursor_col.*;
+            if not self.pending_wrap.* {
+                return while col == 0u16;
+                col -= 1u16;
+            }
+            if col > 0u16 and self.cell_at(col, self.cursor_row.*).attrs.wide_cont {
+                col -= 1u16;
+            }
+            var prev = self.cell_at(col, self.cursor_row.*);
+            prev.mark = cp;
+            self.set_cell(col, self.cursor_row.*, prev);
+            return;
+        }
+        self.last_char.* = cp;
+        let wrap = self.is_wrap();
+        if self.pending_wrap.* and wrap {
+            self.pending_wrap.* = false;
+            self.cursor_col.* = 0u16;
+            self.linefeed();
+        }
+        let wide = self.cols.* > 1u16 and is_wide_codepoint(cp);
+        if wide and self.cursor_col.* + 1u16 >= self.cols.* and wrap {
+            self.set_cell(self.cursor_col.*, self.cursor_row.*, TermCell.blank_with_bg(self.cur_bg.*));
+            self.cursor_col.* = 0u16;
+            self.linefeed();
+        }
+        if self.modes.*.insert_mode {
+            self.insert_chars(wide.select(2u16, 1u16));
+        }
+        self.clear_split(self.cursor_col.*, self.cursor_row.*);
+        self.clear_split(self.cursor_col.* + wide.select(2u16, 1u16), self.cursor_row.*);
+        var attrs = self.cur_attrs.*;
+        attrs.wide_lead = wide and self.cursor_col.* + 1u16 < self.cols.*;
+        attrs.wide_cont = false;
+        self.set_cell(self.cursor_col.*, self.cursor_row.*, TermCell { ch: cp, fg: self.cur_fg.*, bg: self.cur_bg.*, attrs: attrs });
+        if wide and self.cursor_col.* + 1u16 < self.cols.* {
+            attrs.wide_lead = false;
+            attrs.wide_cont = true;
+            self.set_cell(self.cursor_col.* + 1u16, self.cursor_row.*, TermCell { ch: 0u32, fg: self.cur_fg.*, bg: self.cur_bg.*, attrs: attrs });
+            if self.cursor_col.* + 2u16 >= self.cols.* {
+                self.cursor_col.* = self.cols.* - 1u16;
+                self.pending_wrap.* = true;
+            } else {
+                self.cursor_col.* += 2u16;
+            }
+        } else if self.cursor_col.* + 1u16 >= self.cols.* {
+            self.pending_wrap.* = true;
+        } else {
+            self.cursor_col.* += 1u16;
+        }
+    }
+
+    fn carriage_return(*self) {
+        self.cursor_col.* = 0u16;
+        self.pending_wrap.* = false;
+    }
+
+    fn backspace(*self) {
+        self.pending_wrap.* = false;
+        if self.cursor_col.* > 0u16 {
+            self.cursor_col.* -= 1u16;
+        }
+    }
+
+    fn tab(*self) {
+        self.pending_wrap.* = false;
+        self.cursor_col.* = min(((self.cursor_col.* / 8u16) + 1u16) * 8u16, self.cols.* - 1u16);
+    }
+
+    fn linefeed(*self) {
+        self.pending_wrap.* = false;
+        if self.cursor_row.* == self.scroll_bottom.* {
+            self.scroll_up(1u16);
+        } else if self.cursor_row.* + 1u16 < self.rows.* {
+            self.cursor_row.* += 1u16;
+        }
+    }
+
+    fn reverse_index(*self) {
+        self.pending_wrap.* = false;
+        if self.cursor_row.* == self.scroll_top.* {
+            self.scroll_down(1u16);
+        } else if self.cursor_row.* > 0u16 {
+            self.cursor_row.* -= 1u16;
+        }
+    }
+
+    fn move_cursor_to(*self, row_1: u16, col_1: u16) {
+        let relative = self.modes.*.origin_mode;
+        let start = relative.select(self.scroll_top.*, 0u16);
+        let last = relative.select(self.scroll_bottom.*, self.rows.* - 1u16);
+        self.cursor_row.* = start + min(row_1.saturating_sub(1u16), last - start);
+        self.cursor_col.* = min(if col_1 == 0u16 { 0u16 } else { col_1 - 1u16 }, self.cols.* - 1u16);
+        self.pending_wrap.* = false;
+    }
+
+    fn move_cursor_rel(*self, dr: i32, dc: i32) {
+        self.cursor_row.* =
+            clamp(
+                self.cursor_row.*.as(i32) + dr,
+                self.modes.*.origin_mode.select(self.scroll_top.*, 0u16).as(i32),
+                self.modes.*.origin_mode.select(self.scroll_bottom.*, self.rows.* - 1u16).as(i32),
+            )
+                .as(u16);
+        self.cursor_col.* = clamp(self.cursor_col.*.as(i32) + dc, 0i32, (self.cols.* - 1u16).as(i32)).as(u16);
+        self.pending_wrap.* = false;
+    }
+
+    fn erase_line(*self, mode: u16) {
+        return while mode > 2u16;
+        if mode == 0u16 {
+            self.clear_split(self.cursor_col.*, self.cursor_row.*);
+        }
+        if mode == 1u16 {
+            self.clear_split(self.cursor_col.* + 1u16, self.cursor_row.*);
+        }
+        let blank = TermCell.blank_with_bg(self.cur_bg.*);
+        let start = if mode == 0u16 { self.cursor_col.* } else { 0u16 }
+        let end = if mode == 1u16 { min(self.cursor_col.* + 1u16, self.cols.*) } else { self.cols.* }
+        for c in start..end {
+            self.set_cell(c, self.cursor_row.*, blank);
+        }
+    }
+
+    fn erase_display(*self, mode: u16) {
+        let blank = TermCell.blank_with_bg(self.cur_bg.*);
+        when {
+            mode == 2u16 => {
+                for r in 0u16..self.rows.* {
+                    self.clear_row(r, blank);
+                }
+            },
+            mode == 3u16 => {
+                self.scrollback_count.* = 0usize;
+                self.scroll_offset.* = 0usize;
+            },
+            mode == 0u16 => {
+                self.erase_line(0u16);
+                for r in (self.cursor_row.* + 1u16)..self.rows.* {
+                    self.clear_row(r, blank);
+                }
+            },
+            mode == 1u16 => {
+                for r in 0u16..self.cursor_row.* {
+                    self.clear_row(r, blank);
+                }
+                self.erase_line(1u16);
+            },
+            else => {},
+        }
+    }
+
+    fn erase_chars(*self, n: u16) {
+        self.clear_split(self.cursor_col.*, self.cursor_row.*);
+        self.clear_split(self.cursor_col.*.saturating_add(n), self.cursor_row.*);
+        let blank = TermCell.blank_with_bg(self.cur_bg.*);
+        for c in self.cursor_col.*..min(self.cursor_col.*.saturating_add(n), self.cols.*) {
+            self.set_cell(c, self.cursor_row.*, blank);
+        }
+    }
+
+    fn delete_chars(*self, n: u16) {
+        self.clear_split(self.cursor_col.*, self.cursor_row.*);
+        self.clear_split(self.cursor_col.*.saturating_add(n), self.cursor_row.*);
+        let r = self.cursor_row.*;
+        let blank = TermCell.blank_with_bg(self.cur_bg.*);
+        for c in self.cursor_col.*..self.cols.* {
+            self.set_cell(c, r, if n < self.cols.* - c { self.cell_at(c + n, r) } else { blank });
+        }
+    }
+
+    fn insert_chars(*self, n: u16) {
+        self.clear_split(self.cursor_col.*, self.cursor_row.*);
+        self.clear_split(self.cols.*.saturating_sub(n), self.cursor_row.*);
+        let r = self.cursor_row.*;
+        let col = self.cursor_col.*;
+        let blank = TermCell.blank_with_bg(self.cur_bg.*);
+        var c = self.cols.* - 1u16;
+        while c >= col {
+            self.set_cell(c, r, if c - col >= n { self.cell_at(c - n, r) } else { blank });
+            if c == 0u16 {
+                break;
+            }
+            c -= 1u16;
+        }
+    }
+}
+
+pub pure fn is_wide_codepoint(cp: u32) -> bool =
+    (cp >= 0x4E00u32 and cp <= 0x9FFFu32)
+        or (cp >= 0x3000u32 and cp <= 0x30FFu32)
+        or (cp >= 0xAC00u32 and cp <= 0xD7AFu32)
+        or (cp >= 0xFF01u32 and cp <= 0xFF60u32)
+        or (cp >= 0x1F300u32 and cp <= 0x1FAFFu32);
+
+const DEC_GRAPHICS: Array<u32, 32> =
+    [
+        32u32,
+        9670u32,
+        9618u32,
+        9225u32,
+        9228u32,
+        9229u32,
+        9226u32,
+        176u32,
+        177u32,
+        9252u32,
+        9227u32,
+        9496u32,
+        9488u32,
+        9484u32,
+        9492u32,
+        9532u32,
+        9146u32,
+        9147u32,
+        9472u32,
+        9148u32,
+        9149u32,
+        9500u32,
+        9508u32,
+        9524u32,
+        9516u32,
+        9474u32,
+        8804u32,
+        8805u32,
+        960u32,
+        8800u32,
+        163u32,
+        183u32,
+    ];
+pub pure fn is_mark(cp: u32) -> bool = (cp >= 0x300u32 and cp <= 0x36fu32) or (cp >= 0xfe00u32 and cp <= 0xfe0fu32);
+
+pub enum Arrow {
+    up,
+    down,
+    left,
+    right,
+}
+
+derive Clone, Copy, Eq for Arrow;
