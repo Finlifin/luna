@@ -1,0 +1,16 @@
+use std.thread;
+
+fn twice(x: i32) -> i32 {
+    x * 2i32
+}
+
+pub fn main() -> i32 {
+    let handle = thread.spawn_with(21i32, twice) match {
+        h! => h,
+        error _ => return 1i32,
+    }
+    handle.join() match {
+        value! => value,
+        error _ => 2i32,
+    }
+}

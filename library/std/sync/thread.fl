@@ -735,9 +735,9 @@ where
         requires:lasting reach_static(arg),
         outcomes
             modify(self'cell, next_thread_id_seq'cell, park_tls_init_state'cell, park_tls_key'cell, A.as(Allocator).alloc_state_view(alloc))
-                and read(.external)
-                and write(.external)
-                and kill(.external)
+                and read(.heap, .external)
+                and write(.heap, .external)
+                and kill(.heap, .external)
                 and connect(arg'cell, .external)
                 and system(),
     {
@@ -1287,9 +1287,9 @@ where
     requires:lasting reach_static(arg),
     outcomes
         modify(next_thread_id_seq'cell, park_tls_init_state'cell, park_tls_key'cell, A.as(Allocator).alloc_state_view(allocator))
-            and read(.external)
-            and write(.external)
-            and kill(.external)
+            and read(.heap, .external)
+            and write(.heap, .external)
+            and kill(.heap, .external)
             and connect(arg'cell, .external)
             and system(),
 {

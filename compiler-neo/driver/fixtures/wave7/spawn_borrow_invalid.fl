@@ -1,0 +1,15 @@
+use std.mem.{Arc, ArcRef}
+use std.thread;
+
+pub fn main() -> i32 {
+    let x = Arc<i32>.new(42i32);
+    let h = thread.spawn_with(x.as_ref(), |item: ArcRef<i32>| -> i32 { item.get() }) match {
+        handle! => handle,
+        error _ => return 1i32,
+    }
+    builtin.mem.drop(x);
+    h.join() match {
+        value! => value,
+        error _ => 2i32,
+    }
+}
