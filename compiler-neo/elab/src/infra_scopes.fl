@@ -325,6 +325,23 @@ impl:scopes Binder {
         self.fc.*.pool.intern(RawTermTag.refinement, 0u32, words.as_slice())
     }
 
+    -- Keep the existing value path. In particular a dereference in
+    -- carried_view(p.*) is distinct from the cell of p or p's target.
+    fn carried_operand(*self, id: HirNodeId) -> ?HirNodeId {
+        let file = self.input.*;
+        let h = file.hir;
+        let row = h.node(id)?;
+        return null while row.children.len != 2u32 or row.flags != 0u16;
+        let head = h.child(id, 0usize)?;
+        let .expr(e)? = h.element(head) else { return null; }
+        let kind = h.expr_tag(e)?;
+        return null while not (kind matches .path or .resolved_def);
+        let key = h.node(head)?.name?;
+        let name = infra_contracts.declared_protocol(self.fc.*, file, head, key, kind == .path)?;
+        return null while name != "carried_view";
+        h.child(id, 1usize)
+    }
+
     fn reach(*self, id: HirNodeId) -> !ElabErr TermId {
         let file = self.input.*;
         let h = file.hir;
@@ -332,7 +349,15 @@ impl:scopes Binder {
         let .expr(e) = row.element else { return error ElabErr.InvalidType; }
         let kind = h.expr_tag(e).unwrap();
         let fc = self.fc.*;
-        return self.recipe(id, true) while kind == .call;
+        if kind == .call {
+            if self.carried_operand(id) is source? do {
+                let .expr(arg)? = h.element(source) else { return error ElabErr.InvalidType; }
+                return error ElabErr.InvalidType while not (h.expr_tag(arg).unwrap()
+                    matches .self_value or .resolved_param or .path or .deref or .projection);
+                return self.reach(source);
+            }
+            return self.recipe(id, true);
+        }
 
         if kind == .take_view and row.view.unwrap().kind == .take_cell {
             let (parent, _) = self.reach_path(self.child(id, 0usize)!, 0u32)!;

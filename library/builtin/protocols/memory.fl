@@ -67,6 +67,10 @@ where
     }
 }
 
+-- Union of external dependencies already carried by the value.
+-- This excludes its storage slot, even for a by-value parameter.
+pub spec fn carried_view(value: T) -> MemoryView where T;
+
 pub spec fn read(...views: MemoryView) -> MemoryEffect {
     mem_read(views)
 }

@@ -1,0 +1,8 @@
+pub fn pair(x: u32, p: *u32)
+where
+    requires separated(carried_view(x), p),
+{}
+
+pub fn example(y: u32) {
+    pair(1u32, y.ref);
+}

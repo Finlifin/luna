@@ -65,6 +65,10 @@ struct Place {
     -- provenance even though both use an all - zero ordinal byte.
     indirect: u32 = 0u32,
 
+    -- A formal carried view may be empty after specialization.
+    -- This bit describes the substitution, not a new alias class.
+    carried: bool = false,
+
     -- Only a result contract uses this refinement. Alias, kill and
     -- separation checks still see the full receiver. Encoding erases
     -- the local proof and retains that same conservative footprint.
@@ -190,7 +194,12 @@ impl Place {
         -- Reserve eight bits for the dereference mask. The upper
         -- halves of the root and metadata words carry the high four
         -- steps, preserving the existing encoding for shorter paths.
-        out.push(self.root.tag() + self.path'bitvec[48..64].as(u32).wrapping_shl(16u32));
+        out
+            .push(
+                self.root.tag()
+                    + self.carried.select(256u32, 0u32)
+                    + self.path'bitvec[48..64].as(u32).wrapping_shl(16u32),
+            );
         out.push(self.ordinal);
         out
             .push(
@@ -204,7 +213,10 @@ impl Place {
     fn decode(words: Slice<u32>, at: usize) -> ?Self {
         return null while at > words.len() or words.len() - at < 4usize;
         let first = words[at].*;
-        let root = Root.decode(first'bitvec[0..16].as(u32))?;
+        return null while first'bitvec[9..16].as(u32) != 0u32;
+        let root = Root.decode(first'bitvec[0..8].as(u32))?;
+        let carried = first'bitvec[8..9].as(u32) != 0u32;
+        return null while carried and root != .param;
         let packed = words[at + 2usize].*;
         let depth = packed'bitvec[0..8].as(u32);
         let indirect = packed'bitvec[8..16].as(u32);
@@ -218,7 +230,14 @@ impl Place {
                 and builtin.math.bit_and(path.wrapping_shr(8u32 * i), 255u64) > 1u64;
         }
         return null while (depth < Self.MAX_DEPTH and path.wrapping_shr(8u32 * depth) != 0u64);
-        Self { root: root, ordinal: words[at + 1usize].*, depth: depth, path: path, indirect: indirect }
+        Self {
+            root: root,
+            ordinal: words[at + 1usize].*,
+            depth: depth,
+            path: path,
+            indirect: indirect,
+            carried: carried,
+        }
     }
 }
 
@@ -378,4 +397,13 @@ test deep_paths_keep_their_prefix_and_dereference_mask_across_summaries {
     std.panic.assert_eq(Fact.decode(words.as_slice(), 0usize).unwrap(), edge);
     words.set(3usize, 2u32);
     std.panic.assert(Fact.decode(words.as_slice(), 0usize).is_none());
+}
+
+test carried_view_roundtrips_only_on_formals {
+    let p = Place { root: .param, ordinal: 2u32, carried: true }
+    var words = Vec<u32>.new();
+    p.encode(words.ref);
+    std.panic.assert_eq(Place.decode(words.as_slice(), 0usize).unwrap(), p);
+    words.set(0usize, 256u32 + Root.stack.tag());
+    std.panic.assert(Place.decode(words.as_slice(), 0usize).is_none());
 }

@@ -186,6 +186,19 @@ fn views(
                 out.set(i, out.get(i).unwrap().pointee(id)!);
             }
         },
+        -- carried_view retains the provenance path, never the
+        -- formal's stack slot, including in a separation clause.
+        .spec_op(.unary { kind: 3u8, operand: x }) => {
+            let start = out.len();
+            views(pool, body, x, out, depth + 1u32, .bindings = bindings)!;
+            for i in start..out.len() {
+                var source = out.get(i).unwrap();
+                if source.root == .param {
+                    source.carried = true;
+                    out.set(i, source);
+                }
+            }
+        },
         .spec_op(.unary { kind: _, operand: x })
         or .spec_op(.cell { target: x, range: _ })
         or .memory(

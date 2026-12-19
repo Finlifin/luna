@@ -80,6 +80,13 @@ pub spec fn modify(v: builtin.MemoryView) -> builtin.MemoryEffect = read(v) and 
 检查器仍须拒绝将该地址发布到 `.external`。这条规则仅适用于 `connect` 的来源，
 `read(p'cell)` 和 `write(p'cell)` 仍描述形参槽位自身。
 
+用 `spec fn carried_view(value: T) -> MemoryView where T` 描述传入值已携带的外部依赖的并集。
+它不包含存放这个值的参数槽位，也不凭空建立对值自身存储的借用。没有外部依赖的值给出空视图。
+例如，`carried_view(p)` 对指针描述其指向的区域，`carried_view(p.*)` 描述读出的值携带的依赖。
+`read(carried_view(x))` 与 `write(carried_view(x))` 分别声明对这些区域的读写，
+`requires separated(carried_view(x), dst)` 要求它们与目标分离。
+返回限定 `&carried_view(x) T` 允许结果继承这些依赖。该规格不授予移动、释放或逃逸权限。
+
 两张图的区分直接消除了两类经典混淆：
 1. **移动容器 vs 扩容重分配**：`let v2 = v1` 在资源图上转移 `owns` 边而不 `kill` 堆分配，因此指向堆缓冲区的视图仍然有效；`v1.push(...)` 扩容则在资源图上 `kill(old_buffer)` 并建立新分配节点，指向旧世代缓冲区的视图立即失效，而扩容后重新获取的视图绑定到新世代节点。
 2. **释放分配 vs 清空元素**：`Vec.push` 扩容 `kill(self.buffer())` 终结整块堆分配；`Vec.clear` 仅 `kill(self.sub_view(0, self.length()))` 终结已初始化元素值而保留堆分配本身。

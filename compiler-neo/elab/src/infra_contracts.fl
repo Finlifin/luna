@@ -704,6 +704,14 @@ fn view(
     let row = state.node(id);
     let m = ty(TermId.ty_memory_view);
     return explicit_cell(state, id) while state.kind(id) == .take_view;
+    if state.kind(id) == .call and contract_protocol(state, state.child(row, 0usize)!) == "carried_view" {
+        return error ElabErr.InvalidCall while row.children.len != 2u32 or row.flags != 0u16;
+
+        -- Observe the value itself. AsCell adaptation would select a
+        -- different region and taking its address would expose the slot.
+        let source = state.check_place(state.child(row, 1usize)!)!;
+        return state.emit(row, RawOp.mem_spec_unary, pack_sub(3u8, source.raw_u32()), m);
+    }
     if state.kind(id) == .symbol {
         let key? = row.name else { return error ElabErr.InvalidExpression; }
         let root = fc.strings.get(key).unwrap_or("") match {

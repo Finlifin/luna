@@ -707,6 +707,17 @@ impl Analysis {
         graph.depend(.register(id), path);
     }
 
+    fn empty_carried(*self, site: Call, path: Place) -> !VerifyErr bool {
+        return false while not path.carried or path.root != .param or path.depth != 0u32;
+        let body = self.body.*;
+        let actual = site.argument(body, path.ordinal.as(usize))!;
+        let ty = body.ty_of(actual).ok_or(VerifyErr.CfgMalformed)!;
+
+        -- An empty graph alone cannot discharge an abstract or
+        -- recursive operand. Require independent type evidence.
+        ty.env.is_empty() and element_origins.scalar(self.fc.*.pool, ty.core)
+    }
+
     fn relocate(
         *self,
         graph: *DependencyGraph,
@@ -734,6 +745,8 @@ impl Analysis {
         -- A recursive return may still lack its draft origins. Once the
         -- component stabilizes every separation claim must be justified.
         if f.action == .separated and (from.is_empty() or to.is_empty()) and self.oracle.*.final_round.* {
+            return while (from.is_empty() and self.empty_carried(site, f.place)!)
+                or (to.is_empty() and self.empty_carried(site, f.target)!);
             return error VerifyErr
                 .SeparationUnproven(passes.MemoryIssue { id: id, fact: f, declaration: site.callee });
         }

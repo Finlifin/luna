@@ -1630,3 +1630,61 @@ test refined_callback_fields_require_both_proofs_before_reuse {
     repair(7306u16, escaping.as_str(), ok.as_str());
     repair(7402u16, consuming.as_str(), ok.as_str());
 }
+
+test carried_views_refer_to_the_input_dependencies_and_exclude_the_slot {
+    repair(
+        7301u16,
+        "pub fn load(p:*u32) -> u32 where outcomes read(p'cell) { p.* }",
+        "pub fn load(p:*u32) -> u32 where outcomes read(carried_view(p)) { p.* }",
+    );
+    repair(
+        7301u16,
+        "pub fn store(p:*u32) where outcomes write(p'cell) { p.* = 9u32; }",
+        "pub fn store(p:*u32) where outcomes write(carried_view(p)) { p.* = 9u32; }",
+    );
+    repair(
+        7304u16,
+        "pub fn relay(p:*u32,q:*u32) -> &carried_view(q) *u32 { p }",
+        "pub fn relay(p:*u32,q:*u32) -> &carried_view(p) *u32 { p }",
+    );
+    repair(
+        7306u16,
+        "struct Message { data:*u32, } "
+        "pub fn send(x:Message) where outcomes connect(carried_view(x),.external) {} "
+        "fn leak(n:u32) { send(Message {data:n.ref}); }",
+        "pub fn send(x:u32) where outcomes connect(carried_view(x),.external) {} "
+        "fn send_number(n:u32) { send(n); }",
+    );
+}
+
+test carried_separation_distinguishes_aliases_from_empty_inputs {
+    repair(
+        7307u16,
+        "pub fn pair(p:*u32,q:*u32) where requires separated(carried_view(p),q) {} "
+        "fn test_pair(x:u32) { pair(x.ref,x.ref); }",
+        "pub fn pair(x:u32,p:*u32) where requires separated(carried_view(x),p) {} "
+        "fn test_pair(y:u32) { pair(1u32,y.ref); }",
+    );
+}
+
+test carried_view_keeps_dereference_paths_and_respects_local_names {
+    repair(
+        7304u16,
+        "pub fn load(p:**u32,q:**u32) -> &carried_view(q.*) *u32 { p.* }",
+        "pub fn load(p:**u32,q:**u32) -> &carried_view(p.*) *u32 { p.* }",
+    );
+    repair(
+        2202u16,
+        "fn carried_view(x:*u32) -> bool { true } "
+        "pub fn reader(p:*u32) -> u32 where outcomes read(carried_view(p)) { p.* }",
+        "pub fn reader(p:*u32) -> u32 where outcomes read(carried_view(p)) { p.* }",
+    );
+}
+
+test observing_a_carried_view_does_not_allow_moving_a_noncopy_pointee {
+    repair(
+        2225u16,
+        "struct Payload { p:*u32, } fn load(x:*Payload) -> Payload { x.* }",
+        "struct Payload { p:*u32, } spec fn contents(x:*Payload) -> MemoryView { carried_view(x.*) }",
+    );
+}

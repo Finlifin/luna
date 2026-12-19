@@ -303,6 +303,11 @@ fn forwarded_view(
     let head = h.child(id, 0usize)?;
     let .expr(e)? = h.element(head) else { return null; }
 
+    if not cell and binder.carried_operand(id).is_some() {
+        return binder.reach(id)! {
+            _ => return null,
+        }
+    }
     if not cell and call.children.len == 1u32 and h.expr_tag(e) == .resolved_def {
         return empty_projection(fc, input, id);
     }
