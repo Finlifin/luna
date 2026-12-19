@@ -1,7 +1,7 @@
 # Issue 0259: Effect Handler Diverging Arm Skips Outer-Local Move Verification and Guard-Failure State Propagation
 
 - **Severity**: Sev-0 (Missing `E7406` / `E7401` affine verification diagnostic resulting in duplicate moves and duplicate `Drop` calls)
-- **Status**: Open on `luna-s1-astra1` (`dev@652734f3`)
+- **Status**: Resolved on branch `swarm/fix-verify` (`EffectHandle` validates `arm.guard` outer moves immediately and propagates guard-false outer-local state to subsequent arms and `joined_exit`, and `EffectResume` validates outer moves for all repeatable non-`DirectPassing` handler arms before resuming).
 - **Affected Subsystem**:
   - `compiler/fcu_verify/src/affine_cleanup.rs:2924-3003` (`ExprView::EffectHandle` Phase 4 handler arm loop skips `verify_handler_arm_moves` and `joined_exit` when `arm_diverged == true`, and drops failing-guard moves before subsequent arms / post-handle state)
 

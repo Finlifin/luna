@@ -1,0 +1,500 @@
+//! End-to-end verification soundness regression tests (Wave 2):
+//! - Issue 0259: Effect handler diverging arm guard moves & post-resume outer moves (`E7406`/`E7401`)
+//! - Issue 0234 / 0263: Depth >= 3 local field move & depth >= 2 rvalue projection (`E7408`/`E7409`)
+//! - Issue 0235 / 0262: `AssignPlace` moved-root check & nested conditionally-moved parent (`E7401`/`E7402`)
+//! - Issue 0194: `Loop` back-edge `PartialMoved` check (`E7406`) & loop reinit fixed-point (`E7409` / drops)
+
+mod common;
+
+use common::TempDir;
+
+use std::fs;
+use std::path::PathBuf;
+use std::process::Command;
+
+use fcu_iir::OptimizationLevel;
+use luna::fcu_driver::{FcuBuildOptions, build_path_fcu, check_path_fcu};
+
+fn repo_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf()
+}
+
+fn fresh_temp_dir(label: &str) -> TempDir {
+    TempDir::new(label)
+}
+
+fn check_case(dir: &PathBuf, name: &str, src: &str) -> (usize, String) {
+    let sysroot = repo_root().join("library");
+    let cache_dir = common::shared_cache_dir();
+    let path = dir.join(format!("{name}.fl"));
+    fs::write(&path, src).unwrap();
+    let rep = check_path_fcu(&path, &sysroot, cache_dir, 2).unwrap();
+    (rep.error_count, rep.diagnostics.join("\n"))
+}
+
+fn build_and_run_case(dir: &PathBuf, name: &str, src: &str, opt_level: OptimizationLevel) -> i32 {
+    let sysroot = repo_root().join("library");
+    let cache_dir = common::shared_cache_dir();
+    let path = dir.join(format!("{name}.fl"));
+    let bin = dir.join(format!("{name}_{opt_level:?}_bin"));
+    fs::write(&path, src).unwrap();
+    let opts = FcuBuildOptions {
+        jobs: 2,
+        opt_level,
+        ..Default::default()
+    };
+    build_path_fcu(&path, &sysroot, cache_dir, &bin, opts)
+        .unwrap_or_else(|e| panic!("expected `{name}` ({opt_level:?}) to build cleanly, got: {e}"));
+    let out = Command::new(&bin).output().unwrap();
+    out.status.code().unwrap_or(-1)
+}
+
+#[test]
+fn issue_0259_effect_handler_diverging_arm_checks_guard_and_pre_resume_moves() {
+    let dir = fresh_temp_dir("issue-0259");
+
+    // Repro A: guard moves outer local before a diverging arm body (`return 99u64`).
+    let bad_guard_diverge = r#"
+struct Track { id: u64 }
+impl Drop for Track {
+    fn drop(*self) -> void {}
+}
+
+effect ping(n: u64) -> u64;
+
+fn consume_false(t: Track) -> bool {
+    let _ = t;
+    return false;
+}
+
+fn check_guard_diverge() -> u64 {
+    let outer = Track { id: 10u64 };
+    let _ = do {
+        let _ = ping(1u64)#;
+        0u64
+    }# {
+        ping(_n) if consume_false(outer) => return 99u64,
+        ping(n) => resume(n),
+    };
+    let _second = outer;
+    0u64
+}
+
+fn main() -> i32 {
+    let _ = check_guard_diverge();
+    0
+}
+"#;
+    let (errs, diags) = check_case(&dir, "bad_guard_diverge", bad_guard_diverge);
+    assert!(
+        errs > 0 && (diags.contains("E7406") || diags.contains("E7401")),
+        "Issue 0259 Repro A must reject guard move before diverging arm, got errs={errs}:\n{diags}"
+    );
+
+    // Repro B: arm moves outer local, calls `resume(n)`, then diverges (`return 0u64`).
+    let bad_resume_diverge = r#"
+struct Track { id: u64 }
+impl Drop for Track {
+    fn drop(*self) -> void {}
+}
+
+effect ping(n: u64) -> u64;
+
+fn check_resume_then_return() -> u64 {
+    let outer = Track { id: 10u64 };
+    let _ = do {
+        let a = ping(1u64)#;
+        let b = ping(2u64)#;
+        a + b
+    }# {
+        ping(n) => {
+            let _moved = outer;
+            resume(n);
+            return 0u64;
+        },
+    };
+    1u64
+}
+
+fn main() -> i32 {
+    let _ = check_resume_then_return();
+    0
+}
+"#;
+    let (errs, diags) = check_case(&dir, "bad_resume_diverge", bad_resume_diverge);
+    assert!(
+        errs > 0 && diags.contains("E7406"),
+        "Issue 0259 Repro B must reject outer move before `resume` + diverging tail, got errs={errs}:\n{diags}"
+    );
+
+    // Positive: moving outer local in an aborting arm WITHOUT guard move or `resume`.
+    let good_abort_move = r#"
+struct Track { id: u64 }
+impl Drop for Track {
+    fn drop(*self) -> void {}
+}
+
+effect ping(n: u64) -> u64;
+
+fn check_abort_move() -> u64 {
+    let outer = Track { id: 10u64 };
+    let _ = do {
+        let _ = ping(1u64)#;
+        0u64
+    }# {
+        ping(_n) => {
+            let _moved = outer;
+            return 99u64;
+        },
+    };
+    0u64
+}
+
+fn main() -> i32 {
+    let _ = check_abort_move();
+    0
+}
+"#;
+    let (errs, diags) = check_case(&dir, "good_abort_move", good_abort_move);
+    assert_eq!(
+        errs, 0,
+        "Issue 0259 positive aborting arm without resume must pass, got:\n{diags}"
+    );
+}
+
+#[test]
+fn issue_0234_0263_deep_local_and_rvalue_field_moves_enforce_drop_and_linear() {
+    let dir = fresh_temp_dir("issue-0263");
+
+    // Repro A1: depth-3 local field move out of custom-Drop Level3Drop + sibling Track.
+    let bad_depth3_drop = r#"
+struct Track { id: u64 }
+impl Drop for Track {
+    fn drop(*self) -> void {}
+}
+
+struct Level3Drop { keep: Track, sibling: Track }
+impl Drop for Level3Drop {
+    fn drop(*self) -> void {}
+}
+struct Level2Drop { inner: Level3Drop }
+struct Level1Drop { mid: Level2Drop }
+
+fn move_depth3() -> u64 {
+    let o = Level1Drop {
+        mid: Level2Drop {
+            inner: Level3Drop { keep: Track { id: 10u64 }, sibling: Track { id: 20u64 } },
+        },
+    };
+    let k = o.mid.inner.keep;
+    let _ = k;
+    0u64
+}
+
+fn main() -> i32 {
+    let _ = move_depth3();
+    0
+}
+"#;
+    let (errs, diags) = check_case(&dir, "bad_depth3_drop", bad_depth3_drop);
+    assert!(
+        errs > 0 && diags.contains("E7408"),
+        "Issue 0234/0263 depth-3 custom Drop + sibling must fail E7408, got errs={errs}:\n{diags}"
+    );
+
+    // Repro A2: depth-3 local field move with Linear sibling.
+    let bad_depth3_linear = r#"
+struct Track { id: u64 }
+impl Drop for Track {
+    fn drop(*self) -> void {}
+}
+struct Token { id: i32 }
+impl Linear for Token {}
+
+struct Level3Lin { keep: Track, tok: Token }
+struct Level2Lin { inner: Level3Lin }
+struct Level1Lin { mid: Level2Lin }
+
+fn move_depth3_lin() -> u64 {
+    let o = Level1Lin {
+        mid: Level2Lin {
+            inner: Level3Lin { keep: Track { id: 5u64 }, tok: Token { id: 7 } },
+        },
+    };
+    let k = o.mid.inner.keep;
+    let _ = k;
+    0u64
+}
+
+fn main() -> i32 {
+    let _ = move_depth3_lin();
+    0
+}
+"#;
+    let (errs, diags) = check_case(&dir, "bad_depth3_linear", bad_depth3_linear);
+    assert!(
+        errs > 0 && diags.contains("E7409"),
+        "Issue 0234/0263 depth-3 Linear sibling must fail E7409, got errs={errs}:\n{diags}"
+    );
+
+    // Repro B: depth-2 rvalue temporary projection out of custom-Drop Inner + sibling Track.
+    let bad_rvalue_depth2 = r#"
+struct Track { id: u64 }
+impl Drop for Track {
+    fn drop(*self) -> void {}
+}
+
+struct Inner { keep: Track, sibling: Track }
+impl Drop for Inner {
+    fn drop(*self) -> void {}
+}
+struct Outer { mid: Inner }
+
+fn make_outer() -> Outer {
+    Outer { mid: Inner { keep: Track { id: 10u64 }, sibling: Track { id: 20u64 } } }
+}
+
+fn main() -> i32 {
+    let k = make_outer().mid.keep;
+    let _ = k;
+    0
+}
+"#;
+    let (errs, diags) = check_case(&dir, "bad_rvalue_depth2", bad_rvalue_depth2);
+    assert!(
+        errs > 0 && diags.contains("E7408"),
+        "Issue 0263 depth-2 rvalue projection must fail E7408, got errs={errs}:\n{diags}"
+    );
+
+    // Positive: depth-3 move when intermediate levels have no custom Drop and only Copy siblings.
+    let good_depth3_copy_siblings = r#"
+struct Track { id: u64 }
+impl Drop for Track {
+    fn drop(*self) -> void {}
+}
+struct L3 { keep: Track, tag: u64 }
+struct L2 { inner: L3, tag: u64 }
+struct L1 { mid: L2, other: Track }
+
+fn main() -> i32 {
+    let o = L1 {
+        mid: L2 { inner: L3 { keep: Track { id: 1u64 }, tag: 2u64 }, tag: 3u64 },
+        other: Track { id: 4u64 },
+    };
+    let k = o.mid.inner.keep;
+    let _ = k;
+    0
+}
+"#;
+    let (errs, diags) = check_case(&dir, "good_depth3_copy_siblings", good_depth3_copy_siblings);
+    assert_eq!(
+        errs, 0,
+        "Issue 0263 positive depth-3 move with Copy intermediate siblings must pass, got:\n{diags}"
+    );
+}
+
+#[test]
+fn issue_0235_0262_assign_place_checks_moved_root_and_cond_moved_parent() {
+    let dir = fresh_temp_dir("issue-0262");
+
+    // Repro A: nested field assignment into conditionally moved parent field -> E7401.
+    let bad_cond_nested = r#"
+struct Track { id: u64 }
+impl Drop for Track {
+    fn drop(*self) -> void {}
+}
+struct Inner { header: u64, leaf: Track }
+struct Outer { mid: Inner, other: u64 }
+
+fn check_cond(flag: bool) -> i32 {
+    var o = Outer {
+        mid: Inner { header: 1u64, leaf: Track { id: 10u64 } },
+        other: 2u64,
+    };
+    if flag {
+        let _moved = o.mid;
+    }
+    o.mid.leaf = Track { id: 20u64 };
+    0
+}
+
+fn main() -> i32 { check_cond(true) }
+"#;
+    let (errs, diags) = check_case(&dir, "bad_cond_nested", bad_cond_nested);
+    assert!(
+        errs > 0 && diags.contains("E7401"),
+        "Issue 0235/0262 Repro A must fail E7401, got errs={errs}:\n{diags}"
+    );
+
+    // Repro B: depth-1 field assignment on completely moved root -> E7402.
+    let bad_moved_root_drop = r#"
+struct Track { id: u64 }
+impl Drop for Track {
+    fn drop(*self) -> void {}
+}
+struct Pair { a: Track, b: Track }
+
+fn main() -> i32 {
+    var p = Pair { a: Track { id: 10u64 }, b: Track { id: 20u64 } };
+    let _moved = p;
+    p.a = Track { id: 99u64 };
+    0
+}
+"#;
+    let (errs, diags) = check_case(&dir, "bad_moved_root_drop", bad_moved_root_drop);
+    assert!(
+        errs > 0 && (diags.contains("E7401") || diags.contains("E7402")),
+        "Issue 0262 Repro B must fail E7401/E7402, got errs={errs}:\n{diags}"
+    );
+
+    // Repro C: depth-1 Linear field assignment on completely moved root -> E7402.
+    let bad_moved_root_linear = r#"
+struct Token { id: i32 }
+impl Linear for Token {}
+struct Holder { tok: Token, tag: u64 }
+
+fn consume_holder(h: Holder) -> i32 {
+    let Holder { tok, tag } = h;
+    let Token { id } = tok;
+    id + tag.as(i32)
+}
+
+fn main() -> i32 {
+    var h = Holder { tok: Token { id: 1 }, tag: 2u64 };
+    let r = consume_holder(h);
+    h.tok = Token { id: 99 };
+    r
+}
+"#;
+    let (errs, diags) = check_case(&dir, "bad_moved_root_linear", bad_moved_root_linear);
+    assert!(
+        errs > 0 && (diags.contains("E7401") || diags.contains("E7402") || diags.contains("E7409")),
+        "Issue 0262 Repro C must fail E7401/E7402/E7409, got errs={errs}:\n{diags}"
+    );
+
+    // Positive: reinitializing a depth-1 moved field of a PartialMoved struct remains valid.
+    let good_partial_reinit = r#"
+struct Track { id: u64 }
+impl Drop for Track {
+    fn drop(*self) -> void {}
+}
+struct Pair { a: Track, b: Track }
+
+fn main() -> i32 {
+    var p = Pair { a: Track { id: 10u64 }, b: Track { id: 20u64 } };
+    let _a = p.a;
+    p.a = Track { id: 30u64 };
+    let _all = p;
+    0
+}
+"#;
+    let (errs, diags) = check_case(&dir, "good_partial_reinit", good_partial_reinit);
+    assert_eq!(
+        errs, 0,
+        "Issue 0262 positive depth-1 partial reinit must pass, got:\n{diags}"
+    );
+}
+
+#[test]
+fn issue_0194_loop_back_edge_partial_moved_and_reinit_fixed_point() {
+    let dir = fresh_temp_dir("issue-0194");
+
+    // Repro 1: moving live field `s.b` of a `PartialMoved` struct inside a loop -> E7406.
+    let bad_partial_loop = r#"
+struct Track { id: i32 }
+impl Drop for Track {
+    fn drop(*self) -> void {}
+}
+struct TrackPair { a: Track, b: Track }
+
+fn main() -> i32 {
+    let s = TrackPair { a: Track { id: 1 }, b: Track { id: 2 } };
+    let _a = s.a;
+    var i: i32 = 0;
+    while i < 3 {
+        let _b = s.b;
+        i = i + 1;
+    }
+    0
+}
+"#;
+    let (errs, diags) = check_case(&dir, "bad_partial_loop", bad_partial_loop);
+    assert!(
+        errs > 0 && diags.contains("E7406"),
+        "Issue 0194 Repro 1 must fail E7406, got errs={errs}:\n{diags}"
+    );
+
+    // Repro 2a: reinitializing a moved `Linear` local inside a loop without consuming -> E7409.
+    let bad_linear_reinit_loop = r#"
+struct LinToken { id: i32 }
+impl Linear for LinToken {}
+fn consume_lin(t: LinToken) -> i32 { let { id } = t; id }
+
+fn main() -> i32 {
+    var tok = LinToken { id: 0 };
+    let _ = consume_lin(tok);
+    var i: i32 = 0;
+    while i < 3 {
+        if i >= 1 {
+            tok = LinToken { id: i };
+        }
+        i = i + 1;
+    }
+    0
+}
+"#;
+    let (errs, diags) = check_case(&dir, "bad_linear_reinit_loop", bad_linear_reinit_loop);
+    assert!(
+        errs > 0 && diags.contains("E7409"),
+        "Issue 0194 Repro 2a (Linear reinit in loop) must fail E7409, got errs={errs}:\n{diags}"
+    );
+
+    // Repro 2b (Runtime O0): reinitializing a moved `Drop` local in a loop MUST drop every
+    // overwritten value AND the final value at scope exit (`DROPS == 6`, NOT `1`).
+    let run_track_reinit_loop = r#"
+use std.prelude.*;
+
+static DROPS: i32 = 0;
+struct Track { id: i32 }
+impl Drop for Track {
+    fn drop(*self) -> void {
+        DROPS = DROPS + 1;
+    }
+}
+
+fn test_track_loop_reinit() -> i32 {
+    DROPS = 0;
+    do {
+        var x = Track { id: 0 };
+        let _m = x;
+        var i: i32 = 0;
+        while i < 6 {
+            if i >= 1 {
+                x = Track { id: i };
+            }
+            i = i + 1;
+        }
+    };
+    DROPS
+}
+
+fn main() -> i32 {
+    test_track_loop_reinit()
+}
+"#;
+    let rc = build_and_run_case(
+        &dir,
+        "run_track_reinit_loop",
+        run_track_reinit_loop,
+        OptimizationLevel::O0,
+    );
+    assert_eq!(
+        rc, 6,
+        "Issue 0194 Repro 2b: all 6 Track values (initial + 5 loop reinits) must drop (got {rc})"
+    );
+}

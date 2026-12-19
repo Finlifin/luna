@@ -1,7 +1,7 @@
 # Issue 0235 · Nested `AssignPlace` (`o.inner.v = ...`) on `MaybeMoved`/`Moved` parent field double-drops moved value and silently leaks new `Drop`/`Linear` value
 
 - **Severity**: Sev-0 (Soundness Breach — 100%-safe DOUBLE-DROP / DOUBLE-FREE of already-moved value + silent leak of newly assigned `Drop` and `Linear` values)
-- **Status**: Open (reproduced on `luna-s1-wave18` / `dev@ba924ba9`)
+- **Status**: Resolved on branch `swarm/fix-verify` (`ExprView::AssignPlace` rejects assigning into moved/maybe-moved/uninitialized roots and requires depth >= 2 parent fields to be unconditionally live).
 - **Affected Subsystem**: `compiler/fcu_verify/src/affine_cleanup.rs:1168-1284` (`ExprView::AssignPlace`)
 - **Authoritative Spec**:
   - `docs/resource-management/moves-and-initialization.md`: overwriting an already-moved/uninitialized sub-field must neither drop uninitialized/moved storage nor leak the newly stored `Drop`/`Linear` value.

@@ -1,7 +1,7 @@
 # Issue 0194: `ExprView::Loop` / `verify_loop_back_edge` Ignores Non-`Live` Entry States (`PartialMoved`, `Moved`, `MaybeMoved`), Causing 5-Line 100%-Safe Double-Free, `Mutex` Deadlock, and `Linear` Discard
 
 - **Severity**: Sev-0 (Critical Memory-Safety & Resource Soundness: 5 lines of 100%-safe Flurry cause heap use-after-free & N-fold double-free on `PartialMoved` structs in loops, silent leaks / permanent `std.sync.Mutex` lock leaks, and silent discarding of `Linear` obligations on `Moved` locals re-initialized in loops!)
-- **Status**: Open (verified on `sound/fixes@caae69a5`, `luna-s1-wave17`)
+- **Status**: Resolved on branch `swarm/fix-verify` (`verify_loop_back_edge` enforces `E7406` on `PartialMoved` entries and `ExprView::Loop` runs a probe pass to widen reinitialized `Moved`/`Uninitialized`/`PartialMoved` locals at the loop header with drop flags and `E7409` checks).
 - **Affected Subsystem**:
   - `compiler/fcu_verify/src/affine_cleanup.rs:1604-1661` (`ExprView::Loop`: single-pass non-fixed-point loop analysis; top-of-loop `while` `Break` snapshots iteration-0 entry state before body runs!)
   - `compiler/fcu_verify/src/affine_cleanup.rs:4502-4558` (`verify_loop_back_edge`: line 4514 ONLY checks `if matches!(entry.state, InitState::Live)`, completely ignoring `PartialMoved`, `Moved`, and `MaybeMoved`!)
