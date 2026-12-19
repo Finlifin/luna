@@ -1,0 +1,10 @@
+use std.simd.backend.zero_lane;
+
+pub fn main() -> i32 {
+    let a = zero_lane(u8) == 0u8 and zero_lane(i8) == 0i8;
+    let b = zero_lane(u16) == 0u16 and zero_lane(i16) == 0i16;
+    let c = zero_lane(u32) == 0u32 and zero_lane(i32) == 0i32;
+    let d = zero_lane(u64) == 0u64 and zero_lane(i64) == 0i64;
+    let e = zero_lane(f32) == 0.0f32 and zero_lane(f64) == 0.0f64;
+    if a and b and c and d and e { 42i32 } else { 1i32 }
+}

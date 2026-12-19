@@ -114,7 +114,10 @@ pub pure comptime fn is_valid_lane_count(N: usize) -> bool {
     N == 2usize or N == 4usize or N == 8usize or N == 16usize or N == 32usize or N == 64usize
 }
 
-pub pure fn zero_lane(comptime T: Type) -> T {
+pub pure fn zero_lane(comptime T: Type) -> T
+where
+    requires is_simd_lane(T),
+{
     inline when {
         T == u8 => 0u8,
         T == i8 => 0i8,
@@ -126,7 +129,7 @@ pub pure fn zero_lane(comptime T: Type) -> T {
         T == i64 => 0i64,
         T == f32 => 0.0f32,
         T == f64 => 0.0f64,
-        else => 0u8.as(T),
+        else => builtin.compiler.compile_error("zero_lane requires a supported SIMD lane type"),
     }
 }
 
