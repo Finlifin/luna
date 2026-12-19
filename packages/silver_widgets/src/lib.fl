@@ -19,3 +19,6 @@ pub use widgets.{ActionStyle, Icon, Mark, Metrics, Palette, SegmentStyle, Tone}
 
 pub mod popups;
 pub use popups.{ComboBox, Menu}
+
+pub mod outline;
+pub use outline.{Branch, Outline, Placement, Rule}
