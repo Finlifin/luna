@@ -2,6 +2,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 #include <wayland-client.h>
 typedef struct {
   uint32_t x, y, w, h, color;
@@ -20,6 +21,13 @@ typedef struct {
 } GpuFrame;
 _Static_assert(offsetof(GpuFrame, atlas_id) == 96, "legacy frame prefix");
 _Static_assert(sizeof(GpuFrame) == 112, "GPU frame ABI");
+
+static inline bool glass_at(const GpuFrame *frame, uint32_t i) {
+  uint32_t flags;
+  memcpy(&flags, (const char *)frame->instances + 144ull * i + 132,
+         sizeof flags);
+  return (flags & 64u) != 0;
+}
 
 // Optional hardware module. The caller owns the window and frame spans.
 typedef struct {
@@ -45,8 +53,8 @@ static inline bool atlas_continues(AtlasCursor c, const GpuFrame *f) {
 }
 
 static inline AtlasCursor atlas_cursor(const GpuFrame *f) {
-  return (AtlasCursor){f->atlas_id, f->generation, f->entries,
-                       f->mask_w, f->mask_h, f->color_w, f->color_h};
+  return (AtlasCursor){f->atlas_id, f->generation, f->entries, f->mask_w,
+                       f->mask_h,   f->color_w,    f->color_h};
 }
 
 typedef struct {
@@ -55,7 +63,8 @@ typedef struct {
   const uint8_t *src;
 } AtlasPatch;
 
-static inline bool atlas_patch(const GpuFrame *f, AtlasRegion r, AtlasPatch *p) {
+static inline bool atlas_patch(const GpuFrame *f, AtlasRegion r,
+                               AtlasPatch *p) {
   uint32_t w = r.color ? f->color_w : f->mask_w;
   uint32_t h = r.color ? f->color_h : f->mask_h;
   size_t channels = r.color ? 4 : 1;

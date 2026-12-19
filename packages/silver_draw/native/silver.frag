@@ -43,7 +43,13 @@ vec3 sampleVideo(vec2 uv){
 }
 #endif
 #ifdef SILVER_GLASS
+#ifdef SILVER_WEBGPU
+layout(binding=5) uniform texture2D previousScene;
+layout(binding=6) uniform sampler sceneFilter;
+#define scene sampler2D(previousScene,sceneFilter)
+#else
 layout(binding=6) uniform sampler2D scene;
+#endif
 vec3 frosted(vec2 uv, float radius) {
   if(radius<=0.0) return textureLod(scene,uv,0.0).rgb;
   vec3 sum=vec3(0);
@@ -170,11 +176,13 @@ void main(){
  }
  if((flags&1u)!=0u)ink=mix(s.border,ink,clamp(0.5-d-s.params.x,0,1)/alpha);
 #ifdef SILVER_GLASS
+ if((flags&64u)!=0u && all(equal(textureSize(scene,0),ivec2(pc.surface)))){
  vec2 halfSize=max(s.box.zw*0.5,vec2(0.5));
  float edge=clamp(1.0+d/max(min(halfSize.x,halfSize.y)*0.25,1.0),0.0,1.0);
  vec2 shift=(p-s.box.xy-halfSize)/halfSize*(edge*edge*s.params.z);
  vec3 bg=frosted((gl_FragCoord.xy-shift)/pc.surface,s.params.y);
  ink=vec4(mix(bg,ink.rgb,ink.a),1.0);
+ }
 #endif
  pixel=vec4(ink.rgb,ink.a*alpha*opacity);
 }

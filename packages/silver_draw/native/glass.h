@@ -3,13 +3,6 @@
 
 // Each glass surface reads the preceding draw calls, including earlier
 // glass surfaces. One device-local image is reused in graphics queue order.
-static bool glass_at(const GpuFrame *frame, uint32_t i) {
-  uint32_t flags;
-  memcpy(&flags, (const char *)frame->instances + 144ull * i + 132,
-         sizeof flags);
-  return (flags & 64u) != 0;
-}
-
 static bool glass_bind(Gpu *g, Flight *f) {
   if (!g->scene.view && !make_attachment(g, &g->scene, false, true)) {
     drop_attachment(g, &g->scene);

@@ -27,7 +27,11 @@ typedef struct {
   WGPUBindGroup group;
   WGPUBuffer buffers[5];
   size_t capacity[5];
-  WGPUTexture texture;
+  WGPUTexture texture, snapshot;
+  WGPUTextureView scene;
+  WGPUSampler sampler;
+  uint32_t scene_width, scene_height;
+  bool can_copy, glass;
   WGPUTextureFormat format;
   uint32_t width, height;
   AtlasCursor atlas;
@@ -78,6 +82,12 @@ static void web_close(void *ctx) {
   for (int i = 0; i < 5; i++)
     if (w->buffers[i])
       wgpuBufferRelease(w->buffers[i]);
+  if (w->scene)
+    wgpuTextureViewRelease(w->scene);
+  if (w->snapshot)
+    wgpuTextureRelease(w->snapshot);
+  if (w->sampler)
+    wgpuSamplerRelease(w->sampler);
   if (w->layout)
     wgpuBindGroupLayoutRelease(w->layout);
   if (w->pipeline)
@@ -195,6 +205,7 @@ static Web *open_backend(struct wl_display *display, struct wl_surface *surface,
       break;
     }
   }
+  w->can_copy = (caps.usages & WGPUTextureUsage_CopySrc) != 0;
   wgpuSurfaceCapabilitiesFreeMembers(caps);
   if (!w->format)
     goto fail;
@@ -209,6 +220,11 @@ static Web *open_backend(struct wl_display *display, struct wl_surface *surface,
   while (!w->device && !w->failed)
     wgpuInstanceProcessEvents(w->instance);
   if (!w->device)
+    goto fail;
+  WGPUSamplerDescriptor sampler = WGPU_SAMPLER_DESCRIPTOR_INIT;
+  sampler.minFilter = sampler.magFilter = WGPUFilterMode_Linear;
+  w->sampler = wgpuDeviceCreateSampler(w->device, &sampler);
+  if (!w->sampler)
     goto fail;
   w->queue = wgpuDeviceGetQueue(w->device);
   if (!w->queue || !create_pipeline(w))
@@ -253,10 +269,50 @@ static bool upload(Web *w, unsigned i, const void *src, size_t size) {
     wgpuQueueWriteBuffer(w->queue, w->buffers[i], 0, src, size);
   return !w->failed;
 }
+// Ordinary frames bind a single dummy texel. Allocate a full snapshot
+// only for a filtered scene and replace it on resize, before acquisition.
+static bool prepare_scene(Web *w, const GpuFrame *frame) {
+  uint32_t width = w->glass ? frame->width : 1;
+  uint32_t height = w->glass ? frame->height : 1;
+  if (width == w->scene_width && height == w->scene_height && w->scene)
+    return true;
+  if (w->group) {
+    wgpuBindGroupRelease(w->group);
+    w->group = NULL;
+  }
+  if (w->scene) {
+    wgpuTextureViewRelease(w->scene);
+    w->scene = NULL;
+  }
+  if (w->snapshot)
+    wgpuTextureRelease(w->snapshot);
+  WGPUTextureDescriptor desc = WGPU_TEXTURE_DESCRIPTOR_INIT;
+  desc.size = (WGPUExtent3D){width, height, 1};
+  desc.usage = WGPUTextureUsage_CopyDst | WGPUTextureUsage_TextureBinding;
+  desc.format = w->format;
+  desc.dimension = WGPUTextureDimension_2D;
+  w->snapshot = wgpuDeviceCreateTexture(w->device, &desc);
+  if (!w->snapshot || w->failed)
+    return false;
+  w->scene = wgpuTextureCreateView(w->snapshot, NULL);
+  w->scene_width = width;
+  w->scene_height = height;
+  return w->scene && !w->failed;
+}
+
 static bool update(Web *w, const GpuFrame *frame) {
   if (!frame->commit || frame->commit != w->commit) {
     if (!upload(w, 0, frame->instances, (size_t)frame->count * 144))
       return false;
+    w->glass = false;
+    if (w->can_copy) {
+      for (uint32_t i = 0; i < frame->count; i++) {
+        if (glass_at(frame, i)) {
+          w->glass = true;
+          break;
+        }
+      }
+    }
     w->commit = frame->commit;
   }
   if (!atlas_continues(w->atlas, frame)) {
@@ -303,8 +359,10 @@ static bool update(Web *w, const GpuFrame *frame) {
   if (!upload(w, 3, frame->layers, (size_t)frame->layer_count * 48) ||
       !upload(w, 4, &params, sizeof params))
     return false;
+  if (!prepare_scene(w, frame))
+    return false;
   if (!w->group) {
-    WGPUBindGroupEntry entries[5] = {0};
+    WGPUBindGroupEntry entries[7] = {0};
     for (int i = 0; i < 5; i++) {
       entries[i].binding = i;
       entries[i].buffer = w->buffers[i];
@@ -312,7 +370,11 @@ static bool update(Web *w, const GpuFrame *frame) {
     }
     WGPUBindGroupDescriptor desc = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
     desc.layout = w->layout;
-    desc.entryCount = 5;
+    entries[5].binding = 5;
+    entries[5].textureView = w->scene;
+    entries[6].binding = 6;
+    entries[6].sampler = w->sampler;
+    desc.entryCount = 7;
     desc.entries = entries;
     w->group = wgpuDeviceCreateBindGroup(w->device, &desc);
   }
@@ -323,6 +385,8 @@ static bool acquire(Web *w, const GpuFrame *frame) {
     if (attempt || w->width != frame->width || w->height != frame->height) {
       WGPUSurfaceConfiguration config = WGPU_SURFACE_CONFIGURATION_INIT;
       config.device = w->device;
+      config.usage = WGPUTextureUsage_RenderAttachment |
+                     (w->can_copy ? WGPUTextureUsage_CopySrc : 0);
       config.format = w->format;
       config.width = w->width = frame->width;
       config.height = w->height = frame->height;
@@ -363,16 +427,38 @@ static bool web_draw(void *ctx, const GpuFrame *frame) {
   desc.colorAttachmentCount = 1;
   desc.colorAttachments = &color;
   WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(w->device, NULL);
-  WGPURenderPassEncoder pass =
-      enc ? wgpuCommandEncoderBeginRenderPass(enc, &desc) : NULL;
-  if (pass) {
-    wgpuRenderPassEncoderSetPipeline(pass, w->pipeline);
-    wgpuRenderPassEncoderSetBindGroup(pass, 0, w->group, 0, NULL);
-    wgpuRenderPassEncoderDraw(pass, 6, frame->count, 0, 0);
+  bool ok = enc != NULL;
+  uint32_t first = 0;
+  // Close the color pass before copying its attachment. The resumed pass
+  // starts at the filtered quad and ends just before the next filter.
+  for (uint32_t i = w->glass ? 0 : frame->count; ok; i++) {
+    bool last = i == frame->count;
+    if (!last && !glass_at(frame, i))
+      continue;
+    WGPURenderPassEncoder pass = wgpuCommandEncoderBeginRenderPass(enc, &desc);
+    if (!pass) {
+      ok = false;
+      break;
+    }
+    if (i > first) {
+      wgpuRenderPassEncoderSetPipeline(pass, w->pipeline);
+      wgpuRenderPassEncoderSetBindGroup(pass, 0, w->group, 0, NULL);
+      wgpuRenderPassEncoderDraw(pass, 6, i - first, 0, first);
+    }
     wgpuRenderPassEncoderEnd(pass);
     wgpuRenderPassEncoderRelease(pass);
+    if (last)
+      break;
+    WGPUTexelCopyTextureInfo src = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
+    WGPUTexelCopyTextureInfo dst = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
+    src.texture = w->texture;
+    dst.texture = w->snapshot;
+    WGPUExtent3D extent = {frame->width, frame->height, 1};
+    wgpuCommandEncoderCopyTextureToTexture(enc, &src, &dst, &extent);
+    first = i;
+    color.loadOp = WGPULoadOp_Load;
   }
-  WGPUCommandBuffer cmd = pass ? wgpuCommandEncoderFinish(enc, NULL) : NULL;
+  WGPUCommandBuffer cmd = ok ? wgpuCommandEncoderFinish(enc, NULL) : NULL;
   if (enc)
     wgpuCommandEncoderRelease(enc);
   wgpuTextureViewRelease(color.view);

@@ -19,6 +19,8 @@ pub fn main() -> i32 {
         let arg = args[i].as_str();
         if arg == "--cpu" {
             backend = .wgpu_fallback;
+        } else if arg == "--wgpu" {
+            backend = .wgpu_native;
         } else if arg == "--vulkan" {
             backend = .vulkan_native;
         } else if arg == "--profile" {
