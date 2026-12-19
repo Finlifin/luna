@@ -69,7 +69,7 @@ static LRESULT CALLBACK dispatch(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
     return DefWindowProcW(hwnd, msg, w, l);
   switch (msg) {
   case WM_CLOSE:
-    p->closed = true;
+    post(p, 1, 0, 0, 0);
     return 0;
   case WM_SIZE:
     if (w != SIZE_MINIMIZED) {
@@ -106,8 +106,7 @@ static LRESULT CALLBACK dispatch(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
     post(p, 7, GET_X_LPARAM(l), GET_Y_LPARAM(l), 1);
     return 0;
   case WM_MOUSEMOVE:
-    if (w & MK_LBUTTON)
-      post(p, 6, GET_X_LPARAM(l), GET_Y_LPARAM(l), 0);
+    post(p, 6, GET_X_LPARAM(l), GET_Y_LPARAM(l), 0);
     return 0;
   case WM_MOUSEWHEEL:
     post(p, 8, GET_WHEEL_DELTA_WPARAM(w) / WHEEL_DELTA, 0, 0);

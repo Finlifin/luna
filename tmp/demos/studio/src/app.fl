@@ -1,0 +1,628 @@
+use silver_editor.{Editor, Move}
+use silver_grid.{DesktopEvent, DesktopKey, EditorView, KeyMod, Surface, TerminalView}
+use silver_vterm.{Activity, CellPos, CellSelection, Session, TermGrid}
+use std.prelude.*;
+
+const SAMPLE: str =
+    "-- Silver    /    scratch.fl\n\nuse std.prelude.*;\n\npub fn main() -> i32 {\n    let message = \"Hello, Silver\";\n    std.fmt.println(\"{}\", message)! {\n        _ => return 1i32,\n    }\n    0i32\n}\n\n-- F6 switches focus.  Drag to select.  Ctrl+F searches.\n-- Run with a file path to edit a document on disk.";
+const ACCENT: u32 = 0x73dfc9u32;
+const BAR: u32 = 0x1e2633u32;
+const TEXT: u32 = 0xdae2efu32;
+const SUB: u32 = 0x94a4bdu32;
+const ENTRY: u32 = 0x101a24u32;
+
+pub enum Mode {
+    both,
+    editor,
+    terminal,
+}
+
+derive Clone, Copy, Eq for Mode;
+
+struct Layout {
+    editor_rows: usize,
+    term_top: usize,
+    term_rows: usize,
+    term_cols: usize,
+    footer: usize,
+}
+
+derive Clone, Copy for Layout;
+
+fn layout(mode: Mode, w: usize, h: usize) -> Layout {
+    let footer = h.saturating_sub(2usize);
+    let available = footer.saturating_sub(2usize);
+    let term_height = mode match {
+        .editor => 0usize,
+        .terminal => available,
+        .both => (available * 2usize / 5usize).max(4usize).min(available),
+    }
+    let editor_rows = if mode == Mode.editor { footer.saturating_sub(1usize) } else { available - term_height }
+    let reserved = inline if build.target.is_windows() { 1usize } else { 0usize }
+    Layout {
+        editor_rows: editor_rows,
+        term_top: editor_rows + 2usize,
+        term_rows: term_height.saturating_sub(reserved).max(1usize),
+        term_cols: w.saturating_sub(3usize).max(1usize),
+        footer: footer,
+    }
+}
+
+struct App {
+    doc: Editor,
+    path: String,
+    view: EditorView,
+    term: TermGrid,
+    port: ?Session,
+    terminal: TerminalView,
+    command: Editor,
+    focused: bool,
+    layout: Layout,
+    mode: Mode,
+    dragging: bool = false,
+    search: bool = false,
+    query: String,
+    status: str = "",
+    closing: bool = false,
+    tracking: bool = false,
+    hover: ?CellPos = null,
+    deferred: usize = 0usize,
+}
+
+fn letter(key: DesktopKey) -> u8 {
+    key match {
+        .char(c) => if c >= 65u8 and c <= 90u8 { c + 32u8 } else { c },
+        _ => 0u8,
+    }
+}
+
+fn edit(doc: *Editor, key: DesktopKey, mods: KeyMod) -> bool {
+    if mods.ctrl {
+        let c = letter(key);
+        when {
+            c == 97u8 => doc.select_all(),
+            c == 121u8 or (c == 122u8 and mods.shift) => return doc.redo(),
+            c == 122u8 => return doc.undo(),
+            key == DesktopKey.home => doc.navigate(.first, .selecting = mods.shift),
+            key == DesktopKey.end => doc.navigate(.last, .selecting = mods.shift),
+            else => return false,
+        }
+        return true;
+    }
+    let movement = key match {
+        .left => Move.left,
+        .right => Move.right,
+        .up => Move.up,
+        .down => Move.down,
+        .home => Move.home,
+        .end => Move.end,
+        .backspace or .delete => {
+            doc.erase(.backward = key == DesktopKey.backspace)! {
+                _ => return false,
+            }
+            return true;
+        },
+        .enter or .tab => {
+            doc.insert(if key == DesktopKey.enter { "\n" } else { "    " })! {
+                _ => return false,
+            }
+            return true;
+        },
+        _ => return false,
+    }
+    doc.navigate(movement, .selecting = mods.shift);
+    true
+}
+
+impl App {
+    fn reveal(*self) {
+        self.view.reveal(self.doc, self.layout.editor_rows.*, self.layout.term_cols.* + 3usize);
+    }
+
+    fn resize(*self, s: *Surface) -> bool {
+        s.resize()! {
+            _ => return false,
+        }
+        let l = layout(self.mode.*, s.cols(), s.rows());
+        self.layout.* = l;
+        if self.port is port? do {
+            port.resize(self.term, l.term_cols.as(u16), l.term_rows.as(u16))! {
+                _ => return false,
+            }
+        }
+        self.terminal.selection.* = CellSelection.none();
+        self.reveal();
+        true
+    }
+
+    fn paint(*self, s: *Surface) -> bool {
+        let l = self.layout.*;
+        let focus = self.focused.*;
+        s.band(0usize, BAR);
+        s.label(2usize, 0usize, "SILVER", ACCENT, BAR, .flags = 1u32);
+        let name = if self.mode.* == Mode.terminal {
+            "Terminal"
+        } else if self.path.is_empty() {
+            "scratch.fl"
+        } else {
+            self.path.as_str()
+        }
+        s.label(12usize, 0usize, name, TEXT, BAR);
+        if self.doc.dirty() {
+            s.label(10usize, 0usize, "*", 0xf7bf79u32, BAR);
+        }
+        if self.mode.* == Mode.both and s.cols() > 66usize {
+            s.label(s.cols() - 17usize, 0usize, "F6  Switch pane", SUB, BAR);
+        }
+        if self.mode.* != Mode.terminal {
+            self.view.paint(self.doc, s, 1usize, l.editor_rows, not focus);
+        }
+        if self.mode.* != Mode.editor {
+            let y = l.term_top - 1usize;
+            s.band(y, BAR);
+            s.label(2usize, y, "TERMINAL", focus.select(ACCENT, SUB), BAR, .flags = 1u32);
+            let source = inline if build.target.is_windows() { "cmd.exe  /  pipes" } else { "shell  /  PTY" }
+            s.label(14usize, y, if self.port matches null { "Session ended" } else { source }, SUB, BAR);
+            if self.term.offset() != 0usize {
+                let info = std.fmt.format("scrollback -{}", self.term.offset());
+                s.label(36usize, y, info.as_str(), ACCENT, BAR);
+            }
+            self.terminal.paint(self.term, s, l.term_top, focus and not build.target.is_windows());
+            inline if build.target.is_windows() {
+                let row = l.term_top + l.term_rows;
+                var input = EditorView {}
+                input.reveal(self.command, 1usize, s.cols());
+                input.paint(self.command, s, row, 1usize, focus);
+                s.label(0usize, row, "  cmd >", ACCENT, ENTRY);
+            }
+        }
+        let y = l.footer;
+        s.band(y, BAR);
+        if self.search.* {
+            s.label(2usize, y, "Find", ACCENT, BAR);
+            s.label(9usize, y, self.query.as_str(), TEXT, BAR);
+        } else if self.status.* != "" {
+            s.label(2usize, y, self.status.*, 0xf3c68cu32, BAR);
+        } else if focus {
+            s.label(2usize, y, "Ctrl+Shift+C  Copy    Ctrl+Shift+V  Paste     Shift+PgUp  Scroll", TEXT, BAR);
+        } else {
+            let pos = self.doc.position();
+            let info =
+                std.fmt.format("Ln {}   Col {}     UTF-8     Ctrl+F  Find     Ctrl+S  Save     Ctrl+Z  Undo", pos.line + 1usize, pos.column + 1usize);
+            s.label(2usize, y, info.as_str(), TEXT, BAR);
+        }
+        if y + 1usize < s.rows() {
+            s.band(y + 1usize, BAR);
+        }
+        s.present()! {
+            _ => return false,
+        }
+        true
+    }
+
+    fn write(*self, text: str) {
+        let port? = self.port else {
+            self.status.* = "Session ended";
+            return;
+        }
+        port.send(text)! {
+            _ => {
+                self.status.* = "Input queue full";
+                return;
+            },
+        }
+        self.term.set_scroll_offset(0usize);
+    }
+
+    fn input(*self, text: str) {
+        if self.search.* {
+            self.query.push_str(text);
+            return;
+        }
+        if not self.focused.* {
+            self.doc.insert(text)! {
+                _ => {
+                    self.status.* = "Edit failed";
+                    return;
+                },
+            }
+            self.reveal();
+            return;
+        }
+        inline if build.target.is_windows() {
+            if text.find("\n") != null or text.find("\r") != null {
+                self.status.* = "Paste one command at a time";
+                return;
+            }
+            self.command.insert(text)! {
+                _ => {
+                    self.status.* = "Input too long";
+                    return;
+                },
+            }
+        } else {
+            self.write(text);
+        }
+    }
+
+    fn term_key(*self, key: DesktopKey, mods: KeyMod) {
+        if mods.shift and (key == DesktopKey.page_up or key == DesktopKey.page_down) {
+            self
+                .term
+                .set_scroll_offset(
+                    if key == DesktopKey.page_up {
+                        self.term.offset() + self.layout.term_rows.*
+                    } else {
+                        self.term.offset().saturating_sub(self.layout.term_rows.*)
+                    },
+                );
+            return;
+        }
+        inline if build.target.is_windows() {
+            if key == DesktopKey.enter {
+                var line = self.command.contents();
+                line.push_str("\r\n");
+                self.write(line.as_str());
+                if self.status.* == "" {
+                    self.command.* = Editor.new("");
+                }
+            } else {
+                let _ = edit(self.command, key, mods);
+            }
+            return;
+        }
+        if mods.ctrl {
+            let c = letter(key);
+            if c >= 97u8 and c <= 122u8 {
+                var ctrl = String.new();
+                ctrl.push_char((c - 96u8).as(char));
+                self.write(ctrl.as_str());
+            }
+            return;
+        }
+        let code = key match {
+            .enter => "\r",
+            .tab => "\t",
+            .escape => "\x{1b}",
+            .backspace => "\x{7f}",
+            .delete => "\x{1b}[3~",
+            .up => self.term.arrow(.up),
+            .down => self.term.arrow(.down),
+            .left => self.term.arrow(.left),
+            .right => self.term.arrow(.right),
+            .home => "\x{1b}[H",
+            .end => "\x{1b}[F",
+            .page_up => "\x{1b}[5~",
+            .page_down => "\x{1b}[6~",
+            _ => return,
+        }
+        self.write(code);
+    }
+
+    fn save(*self) {
+        if self.path.is_empty() {
+            self.status.* = "Scratch buffer   /   launch with a file path to save";
+            return;
+        }
+        let text = self.doc.contents();
+        std.fs.write_str(self.path.as_str(), text.as_str())! {
+            _ => {
+                self.status.* = "Write failed";
+                return;
+            },
+        }
+        self.doc.mark_saved();
+        self.status.* = "Saved";
+    }
+
+    fn key(*self, s: *Surface, key: DesktopKey, mods: KeyMod) {
+        let c = letter(key);
+        if key == DesktopKey.fn_key(6u8) and self.mode.* == Mode.both {
+            self.focused.* = not self.focused.*;
+            self.search.* = false;
+            return;
+        }
+        if self.search.* {
+            key match {
+                .escape => self.search.* = false,
+                .backspace => {
+                    let _ = self.query.pop_char();
+                },
+                .enter => {
+                    if self.doc.find_next(self.query.as_str()) {
+                        self.reveal();
+                    } else {
+                        self.status.* = "No match";
+                    }
+                    self.search.* = false;
+                },
+                _ => {},
+            }
+            return;
+        }
+        if mods.ctrl and (not self.focused.* or mods.shift) {
+            if c == 99u8 or (c == 120u8 and not self.focused.*) {
+                let text = if self.focused.* {
+                    self.term.select(self.terminal.selection.*);
+                    self.term.extract_selection_text()
+                } else {
+                    self.doc.selected()
+                }
+                if not text.is_empty() and s.copy(text.as_str()) and c == 120u8 {
+                    self.input("");
+                }
+                return;
+            }
+            if c == 118u8 {
+                let text = s.paste();
+                return while text.is_empty();
+                if self.focused.* {
+                    let wrapped = self.term.paste(text.as_str());
+                    self.input(wrapped.as_str());
+                } else {
+                    self.input(text.as_str());
+                }
+                return;
+            }
+        }
+        if self.focused.* {
+            self.term_key(key, mods);
+            return;
+        }
+        when {
+            mods.ctrl and c == 115u8 => self.save(),
+            mods.ctrl and c == 102u8 => {
+                self.search.* = true;
+                self.query.clear();
+            },
+            key == DesktopKey.fn_key(3u8) => {
+                if self.doc.find_next(self.query.as_str()) {
+                    self.reveal();
+                }
+            },
+            key == DesktopKey.page_up or key == DesktopKey.page_down => {
+                let direction = if key == DesktopKey.page_up { Move.up } else { Move.down }
+                for _ in 0usize..self.layout.editor_rows.* {
+                    self.doc.navigate(direction, .selecting = mods.shift);
+                }
+                self.reveal();
+            },
+            else => {
+                if edit(self.doc, key, mods) {
+                    self.reveal();
+                }
+            },
+        }
+    }
+}
+
+impl App {
+    fn report(*self, button: u8, pos: CellPos, release: bool, motion: bool) -> bool {
+        let bytes? = self.term.report_mouse(button, pos, release, motion) else { return false; }
+        self.write(bytes.as_str());
+        true
+    }
+
+    fn pointer(*self, s: *Surface, px: i32, py: i32, down: bool) {
+        let (x, y) = s.at(px, py);
+        let l = self.layout.*;
+        let point =
+            CellPos.new(x.saturating_sub(1usize).min(l.term_cols - 1usize).as(u16), y.saturating_sub(l.term_top).min(l.term_rows - 1usize).as(u16));
+        let inside = self.mode.* != Mode.editor and y >= l.term_top and y < l.term_top + l.term_rows and x > 0usize and x <= l.term_cols;
+        if inside or self.tracking.* {
+            self.hover.* = point;
+        } else {
+            self.hover.* = null;
+        }
+        if not down and not self.dragging.* {
+            if inside {
+                let _ = self.report(3u8, point, false, true);
+            }
+            return;
+        }
+        if down {
+            self.dragging.* = true;
+            self.focused.* = self.mode.* == Mode.terminal or (self.mode.* == Mode.both and y >= l.term_top - 1usize);
+            self.search.* = false;
+        }
+        if self.focused.* {
+            if down and inside and self.report(0u8, point, false, false) {
+                self.terminal.selection.* = CellSelection.none();
+                self.tracking.* = true;
+                return;
+            }
+            if self.tracking.* {
+                let _ = self.report(0u8, point, false, true);
+                return;
+            }
+            let start = if down { point } else { self.terminal.selection.anchor.* }
+            self.terminal.selection.* = CellSelection { anchor: start, focus: point, active: not down }
+        } else {
+            let offset = self.view.hit(self.doc, x, y.saturating_sub(1usize).min(l.editor_rows.saturating_sub(1usize)));
+            let _ = self.doc.move_to(offset, not down);
+        }
+    }
+
+    fn event(*self, s: *Surface, event: DesktopEvent) -> bool {
+        event match {
+            .key_down(key, mods) => {
+                self.closing.* = false;
+                self.status.* = "";
+                self.key(s, key, mods);
+            },
+            .text_input(text) => self.input(text.as_str()),
+            .mouse_down(x, y, button) if button == 1u8 => self.pointer(s, x, y, true),
+            .mouse_move(x, y) => {
+                self.pointer(s, x, y, false);
+                return self.dragging.*;
+            },
+            .mouse_up(_, _, _) or .focus_lost => {
+                if self.tracking.* {
+                    if self.hover.* is pos? do {
+                        let _ = self.report(0u8, pos, true, false);
+                    }
+                }
+                self.tracking.* = false;
+                self.dragging.* = false;
+            },
+            .mouse_wheel(dy) => {
+                let delta = dy.max(-30i32).min(30i32) * 3i32;
+                if self.hover.* is pos? do {
+                    if self.report(if delta > 0i32 { 64u8 } else { 65u8 }, pos, false, false) {
+                        return true;
+                    }
+                }
+                if (self.hover.* matches _?) or self.mode.* == Mode.terminal {
+                    let off = self.term.offset();
+                    self.term.set_scroll_offset(if delta > 0i32 { off + delta.as(usize) } else { off.saturating_sub((0i32 - delta).as(usize)) });
+                } else {
+                    self.view.scroll(self.doc, 0i32 - delta);
+                }
+            },
+            .exposed => {},
+            _ => return false,
+        }
+        true
+    }
+
+    fn tick(*self) -> bool {
+        let port? = self.port else { return false; }
+        let state = port.pump(self.term)! {
+            _ => {
+                self.status.* = "Session I/O failed";
+                Activity.closed
+            },
+        }
+        if state == Activity.closed {
+            self.port.* = null;
+            return true;
+        }
+
+        -- Bound a missing synchronized-output terminator even on an idle pipe.
+        if self.term.synchronized() and self.deferred.* < 80usize and (self.deferred.* != 0usize or state == Activity.updated) {
+            self.deferred.* += 1usize;
+            return false;
+        }
+        let pending = self.deferred.* != 0usize;
+        self.deferred.* = 0usize;
+        pending or state == Activity.updated
+    }
+}
+
+fn run(mode: Mode, path: str, replay: bool) -> i32 {
+    let text = if path.is_empty() {
+        String.from_str(SAMPLE)
+    } else {
+        std.fs.read_to_string(path)! {
+            _ => return 40i32,
+        }
+    }
+    var s = Surface.open("Silver Studio")! {
+        _ => return 41i32,
+    }
+    let l = layout(mode, s.cols(), s.rows());
+    var term = TermGrid.new(l.term_cols.as(u16), l.term_rows.as(u16), 2048usize)! {
+        _ => return 42i32,
+    }
+    var port: ?Session = null;
+    if mode != Mode.editor {
+        port = Session.open(term.ref)! {
+            _ => return 43i32,
+        }
+    }
+    var app = App {
+        doc: Editor.new(text.as_str()),
+        path: String.from_str(path),
+        view: EditorView {},
+        term: term,
+        port: port,
+        terminal: TerminalView.new(),
+        command: Editor.new(""),
+        focused: mode == Mode.terminal,
+        layout: l,
+        mode: mode,
+        query: String.new(),
+    }
+    var dirty = true;
+    var frames = 0usize;
+    while true {
+        for _ in 0usize..128usize {
+            let ev? = s.poll() else { break; }
+            ev match {
+                .quit => {
+                    if not app.doc.dirty() or app.closing {
+                        return 0i32;
+                    }
+                    app.closing = true;
+                    app.status = "Unsaved changes   /   close again to discard";
+                    dirty = true;
+                },
+                .backend_failed => return 44i32,
+                .resized(_, _) => {
+                    return 45i32 while not app.resize(s.ref);
+                    dirty = true;
+                },
+                _ => dirty = app.event(s.ref, ev) or dirty,
+            }
+        }
+        if app.tick() {
+            dirty = true;
+        }
+        if replay {
+            if frames == 1usize {
+                app.input("test");
+            }
+            if frames == 2usize {
+                return 49i32 while not app.doc.undo() or app.doc.dirty();
+                app.key(s.ref, .fn_key(6u8), KeyMod.default());
+                app.input("echo Silver");
+                app.key(s.ref, .enter, KeyMod.default());
+            }
+            dirty = true;
+        }
+        if dirty {
+            return 46i32 while not app.paint(s.ref);
+            dirty = false;
+            frames += 1usize;
+            if replay and frames == 15usize {
+                std.fmt.println("Studio replay: {} frames, {} x {} cells", frames, s.cols(), s.rows())! {
+                    _ => return 47i32,
+                }
+                return 0i32;
+            }
+        }
+        s
+            .wait(
+                if replay {
+                    15i32
+                } else if app.port.ref matches null {
+                    -1i32
+                } else {
+                    12i32
+                },
+            );
+    }
+}
+
+test pane_bounds {
+    for rows in 5usize..120usize {
+        let l = layout(.both, 80usize, rows);
+        let input = inline if build.target.is_windows() { 1usize } else { 0usize }
+        if rows > 5usize {
+            assert(l.term_top + l.term_rows + input == l.footer);
+        }
+        assert(l.editor_rows + 2usize == l.term_top and l.footer + 2usize == rows);
+    }
+    let small = layout(.terminal, 0usize, 0usize);
+    assert(small.term_rows == 1usize and small.term_cols == 1usize);
+}
+
+test edit_commands {
+    var doc = Editor.new("水ab");
+    let plain = KeyMod.default();
+    assert(edit(doc.ref, .right, KeyMod.from_xkb(1u16)));
+    assert(doc.selected().equals_str("水"));
+    assert(edit(doc.ref, .delete, plain) and doc.contents().equals_str("ab"));
+    assert(edit(doc.ref, .char(90u8), KeyMod.from_xkb(2u16)) and not doc.dirty());
+    assert(edit(doc.ref, .char(122u8), KeyMod.from_xkb(3u16)) and doc.contents().equals_str("ab"));
+}
