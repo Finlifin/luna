@@ -174,10 +174,13 @@ index_application -> expr [argument*]
 -- BitVec 下标可为索引或半开范围；结果位宽必须在 comptime 确定，位置可以来自 runtime。
 -- 直接作用于合法可写位置的 bitvec 位段可赋值；读出的 BitVec 值不持续关联源存储。
 type_cast -> expr.as(expr)
--- intrinsic 调用复用 take_view 与 application；以下是组合形式，不是新增关键字。
+-- intrinsic 与规格投影复用 take_view 与 application；以下是组合形式，不是新增关键字。
 intrinsic_application -> expr'intrinsic(argument*)
 typed_intrinsic_application -> intrinsic_application.as(expr)
 -- 紧接 intrinsic 调用的 as 指定输出类型；缺省为 void，外围期望类型不替代它。
+reach_view -> expr'reach
+call_outcomes_view -> application'call_outcomes
+call_view_projection -> application'call_view
 dyn_cast -> expr.dyn(expr)
 handler_application -> expr.use(expr)
 async_await -> expr.await

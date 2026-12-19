@@ -26,7 +26,7 @@
 - `attrs.quote_fn_template.{for_match_arms, allow_non_exhaustive_instance}`：分别产生 `{ __flurry_quote_fn_template_for_match_arms: true }` 与 `{ __flurry_quote_fn_template_allow_non_exhaustive_instance: true }`，标记用于 `match` `use` 规则接入的无体 `template quote fn` 声明及其单臂非穷尽许可。
 - `attrs.derivation.default`：产生 `{ __flurry_derivation_default: true }`，标记可在无 `.use(...)` 时参与可见默认策略选择的 `derive fn`。
 
-`attrs/bindings.fl` 集中绑定属性构造所需的六个编译器原语类型别名（`Object`、`Symbol`、`Type`、`bool`、`str`、`usize`），使 `attrs` 作为无依赖根包位于严格无环的 sysroot DAG 最底层（`attrs <- builtin <- meta <- build <- std <- verification`）；这些透明类型别名与 `builtin`/`meta` 的对应绑定共享完全相同的底层编译器类型身份。
+`attrs/bindings.fl` 集中绑定属性构造所需的六个编译器原语类型别名（`Object`、`Symbol`、`Type`、`bool`、`str`、`usize`），使 `attrs` 作为无依赖根包位于严格无环的 sysroot DAG 最底层（`attrs <- verification <- builtin <- meta <- build <- std`）；这些透明类型别名与 `verification`/`builtin`/`meta` 的对应绑定共享完全相同的底层编译器类型身份。
 
 需要逐成员指定阶段的混合 trait 可以复用 `^attrs.comptime_phase`，不重复写属性
 Object。只包含 comptime 内容的协议使用 `pure comptime trait`；例如 meta 的

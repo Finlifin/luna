@@ -11,7 +11,7 @@
 | attrs | `calling_convention/`、`staging/` | `layout/`、`effects/`、`compilation/`、`derivation/`、`quote_fn_template/` |
 | build | `info/` | `package/`、`targets/`、`tasks/`、`generated/`、`util/` |
 | std | 根与显式 prelude、`io_impl/`、`fmt_impl/`、`fs_impl/`、`mem_impl/`、`collections_impl/`、`string_impl/`、`time_impl/`、`process_impl/`、`platform/` | `runtime/`、`sync/`（含高级构建/时钟/进程扩展） |
-| verification | 包根与空 prelude | 高级程序验证库暂缓，见该包 README |
+| verification | `bindings.fl`、`memory.fl`、`contracts.fl`、`lib.fl` | 高级 OSL 证明库与引理辅助，见该包 README |
 
 ## 公开入口与实现路径
 
@@ -50,9 +50,7 @@ math、text 和 build.target 冲突。内部目录名不成为新增的公开 AP
 构造与观察等职责拆分；避免为了拆文件复制 trait、类型或 intrinsic 声明。
 编译器专用原语入口集中封装，普通库实现复用公开别名与接口。
 
-builtin/mem 承载 safe mode 也需要的基础内存规格；verification 的高级 API
-暂缓不影响前者。meta/runtime 是编译期宿主桥接，std/runtime 是目标程序的
-效应 runtime。std 容器与 I/O 实现应使用分配器和资源契约，不能填入虚假空实现。
+`verification` 承载 `safe`（HO-DOSL）与未来 `verified`（OSL）共享的规格原语（`MemoryView`、`MemoryEffect`、`AsCell`、`read`/`write`/`kill`/`move`/`connect`/`system`、`sub_view`/`separated`、`reach_subset`/`reach_static`、`repeatable`/`nonescaping_args` 等），位于严格无环 sysroot DAG `attrs <- verification <- builtin <- meta <- build <- std` 中。`builtin/protocols/resources.fl` 保留 `Once`/`Linear`/`Clone`/`Copy`/`Drop` 等核心值语义与清理协议。`meta/runtime` 是编译期宿主桥接，`std/runtime` 是目标程序的效应 runtime。`std` 容器与 I/O 实现应使用分配器和资源契约，不能填入虚假空实现。
 
 历史原型继续保留在 development/library-prototypes，不纳入 sysroot 源码发现。
 教程不是本布局或任何语言语义的权威来源。
