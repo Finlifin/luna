@@ -2,7 +2,7 @@ use exprs.{Expressions, ty}
 use luna_base.SymId;
 use luna_body_ir.{BodyOperand, ExprId, LocalIdx, RawOp}
 use luna_fcu.Fcu;
-use luna_hir.HirNode;
+use luna_hir.{HirNode, HirNodeId}
 use luna_pool.{RawTermTag, SemanticPool, TermId, TypeRef}
 use std.prelude.*;
 use unit_elab.ElabErr;
@@ -27,7 +27,18 @@ fn contextual(pool: *SemanticPool<>, sig: TypeRef, captures: Slice<TypeRef>) -> 
     pool.subst_term(core, inputs.as_slice())
 }
 
+struct Propagation {
+    site: HirNodeId,
+    row: TypeRef,
+}
+
+struct FrameMark {
+    captures: usize,
+    pending: usize,
+}
+
 struct Frame {
+    pending: Vec<Propagation> = Vec<Propagation>.new(),
     base: usize,
     captures: Vec<LocalIdx>,
 }
@@ -44,6 +55,24 @@ impl Frame {
 }
 
 impl:closures Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
+    fn frame_marks(*self) -> Vec<FrameMark> {
+        var marks = Vec<FrameMark>.new();
+        for i in 0usize..self.frames.len() {
+            let f = self.frames.get_ref(i).unwrap();
+            marks.push(FrameMark { captures: f.captures.len(), pending: f.pending.len() });
+        }
+        marks
+    }
+
+    fn restore_frames(*self, marks: Slice<FrameMark>) {
+        self.frames.truncate(marks.len());
+        for i in 0usize..marks.len() {
+            let f = self.frames.get_ref(i).unwrap();
+            f.captures.truncate(marks[i].captures.*);
+            f.pending.truncate(marks[i].pending.*);
+        }
+    }
+
     fn capture(*self, slot: LocalIdx) -> ?u32 {
         var captured: ?u32 = null;
         for i in 0usize..self.frames.len() {
@@ -154,6 +183,18 @@ impl:closures Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         self.unit.*.slots.truncate(mark);
 
         let frame = self.frames.pop().unwrap();
+        let output = result.unwrap_or(self.value_type(body));
+        for i in 0usize..frame.pending.len() {
+            let obligation = frame.pending.get_ref(i).unwrap();
+            self.accepts_row(output, obligation.row.*)! {
+                err => {
+                    self.site.* = obligation.site.*;
+                    return error self
+                        .propagate_failure(err, "inferred closure result does not cover this error");
+                },
+            }
+        }
+
         var packet = Vec<BodyOperand>.new();
         packet.push(.word(locals.len().as(u32)));
         packet.push(.word(frame.captures.len().as(u32)));
@@ -172,7 +213,7 @@ impl:closures Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
             context.push(t);
         }
 
-        components.set(0usize, result.unwrap_or(self.value_type(body)));
+        components.set(0usize, output);
         words.set(1usize, locals.len().as(u32));
         for i in 0usize..(locals.len() + 15usize) / 16usize {
             let fields = (locals.len() - i * 16usize).min(16usize);
@@ -283,4 +324,20 @@ test comptime_closure_captures_match_an_open_method_signature {
         "comptime fn run(h:Holder<u32>, limit:u32) -> bool { h.accepts(|x| x < limit) }";
     let body = expr_tests.program(source, code.ref).unwrap();
     std.panic.assert(expr_tests.contains(body.ref, RawOp.closure));
+}
+
+test inferred_lambda_rows_discharge_earlier_propagations {
+    let defs =
+        "enum OutputErr { Closed, } enum InputErr { Empty, } "
+        "fn send(x:u32) -> !OutputErr u32 { x } fn recv(x:u32) -> !InputErr u32 { x } "
+        "fn apply(f:%c fn(u32) -> !E u32) -> !E u32 where E,c:Type.vars.Closure { f(42u32) } ";
+    let run = "fn run() -> !OutputErr u32 { let y = apply(|x| { let v = send(x)!; send(v) })!; y }";
+    var code = 0u16;
+    let b = expr_tests.program(std.fmt.format("{}{}", defs, run).as_str(), code.ref).unwrap();
+    std.panic.assert(expr_tests.contains(b.ref, RawOp.error_propagate));
+
+    let wrong = "fn run() -> !OutputErr u32 { let y = apply(|x| { let v = recv(x)!; send(v) })!; y }";
+    let rejected = expr_tests.program(std.fmt.format("{}{}", defs, wrong).as_str(), code.ref);
+    std.panic.assert(rejected.is_err());
+    std.panic.assert_eq(code, 2241u16);
 }

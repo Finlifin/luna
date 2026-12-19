@@ -325,10 +325,7 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
             exits.push(self.loops.get(i).unwrap());
         }
 
-        var captures = Vec<usize>.new();
-        for i in 0usize..self.frames.len() {
-            captures.push(self.frames.get_ref(i).unwrap().captures.len());
-        }
+        let frames = self.frame_marks();
 
         let parent = self.checking_inline.*;
         let outer = self.observing_inline.*;
@@ -352,10 +349,7 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
             self.loops.set(i, exits.get(i).unwrap());
         }
 
-        self.frames.truncate(captures.len());
-        for i in 0usize..captures.len() {
-            self.frames.get_ref(i).unwrap().captures.truncate(captures.get(i).unwrap());
-        }
+        self.restore_frames(frames.as_slice());
         checked
     }
 

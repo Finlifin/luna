@@ -5,6 +5,7 @@
     Packet: [pre_pat?,pre_body?,post_pat?,post_body?,count,(error,plan?)...].
     A failed plan without a suffix catch propagates to the checked return row.
 -}
+use closures.Propagation;
 use exprs.{Expressions, ty}
 use luna_base.{DeclId, SymId}
 use luna_body_ir.{BodyOperand, ExprId, LocalIdx, MatchArm, RawOp, VariantDomain, pack2, pack_sub}
@@ -367,10 +368,23 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         let value = self.check(self.child(n, 0usize)!, null)!;
         return value while self.propagates_remainder(value);
         let row = self.value_type(value);
-        self.accepts_row(self.returns.*, row)! {
-            err =>
-                return error self
-                    .propagate_failure(err, "cannot propagate `!` into the enclosing return type"),
+
+        -- A lambda without a result expectation gets its type from the
+        -- tail. Retain the obligation until that type is known.
+        let operand = self.value_operand(row).ok_or(ElabErr.InvalidType)!;
+        if
+            self.returns.*.is_none()
+                and not self.frames.is_empty()
+                and (fc.pool.tag_of(operand.core) matches .error_qualified or .deferred_error_result)
+        {
+            let frame = self.frames.get_ref(self.frames.len() - 1usize).unwrap();
+            frame.pending.push(Propagation { site: self.site.*, row: row });
+        } else {
+            self.accepts_row(self.returns.*, row)! {
+                err =>
+                    return error self
+                        .propagate_failure(err, "cannot propagate `!` into the enclosing return type"),
+            }
         }
         self.emit(n, RawOp.error_propagate, value.raw_u32().as(u64), self.operand_type(row).unwrap())
     }
