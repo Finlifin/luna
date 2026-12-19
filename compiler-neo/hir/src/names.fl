@@ -278,10 +278,20 @@ where
             },
 
             .module_ref(child)? => (HirExprTag.resolved_module, child.raw_u32().as(u64)),
-            .decl(decl)?
-            or .named_impl(decl)?
-            or .named_derive(decl)?
-            or .macro_def(decl)? => (HirExprTag.resolved_def, decl.raw_u32().as(u64)),
+            .named_impl(decl)? or .named_derive(decl)? => {
+                if self.resolved.*.tree.mount_of(decl).is_some() {
+                    self
+                        .complain(
+                            frame.node,
+                            "mounted implementations cannot be selected by name",
+                            .code = diag_codes.E4003,
+                        )!;
+                    return (HirExprTag.invalid, 0u64);
+                }
+                (HirExprTag.resolved_def, decl.raw_u32().as(u64))
+            },
+
+            .decl(decl)? or .macro_def(decl)? => (HirExprTag.resolved_def, decl.raw_u32().as(u64)),
             _ if module.is_some() => {
                 let diag =
                     self

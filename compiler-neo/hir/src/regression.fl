@@ -207,6 +207,20 @@ fn owner_for(text: str, name: str) -> HirOwnerRecord {
     std.panic.panic("owner not found")
 }
 
+test mounted_implementation_identity_excludes_member_bodies {
+    let a = "mod m { impl:part S { pub fn f()->u32 { 1u32 } } } struct S { impl use @m.part; }";
+    let b = "mod m { impl:part S { pub fn f()->u32 { 2u32 } } } struct S { impl use @m.part; }";
+    let c = "mod m { impl:part S { pub fn f()->u32 { 1u32 } } } struct S {} impl use @m.part;";
+    let first = owner_for(a, "part");
+    let second = owner_for(b, "part");
+    std.panic.assert(first.named_impl_or_derive.is_none());
+    std.panic.assert(first.mount_parent.is_some());
+    std.panic.assert_eq(first.header_hash, second.header_hash);
+    std.panic.assert(first.body_hash != second.body_hash);
+    std.panic.assert_eq(owner_for(a, "S").header_hash, owner_for(b, "S").header_hash);
+    std.panic.assert(first.header_hash != owner_for(c, "part").header_hash);
+}
+
 test stable_definition_identity {
     let a =
         owner_for(

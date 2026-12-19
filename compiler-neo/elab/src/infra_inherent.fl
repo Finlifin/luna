@@ -188,7 +188,10 @@ fn lookup(b: *Binder, receiver: TermId, key: SymId, view: bool, .symbol: ?SymId 
             let source? = input.for_decl(id) else { continue; }
             let parent? = source.relocate(local) else { continue; }
             let item? = source.owner(parent) else { continue; }
-            continue while item.item_tag != .impl_def;
+
+            -- Signature and comptime lookup can run before the index is
+            -- frozen. Use the same canonical set as the runtime selector.
+            continue while item.item_tag != .impl_def or item.named_impl_or_derive.is_some();
 
             var binder = b.nested(parent)!;
             let subject = binder.subject()!;

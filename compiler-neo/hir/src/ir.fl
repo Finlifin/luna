@@ -322,6 +322,11 @@ pub struct HirOwnerRecord {
     pub visibility: Visibility,
     pub modifiers: FnModifiers,
     pub named_impl_or_derive: ?SymId,
+
+    -- A mounted implementation keeps its original lexical module. Only
+    -- the coherence check sees its containing type and allowed scopes.
+    pub mount_parent: ?DeclId,
+    pub mount_scopes: ExtraSlice,
     pub is_transparent_body: bool,
     pub header_hash: Digest128,
     pub body_hash: Digest128,
@@ -478,6 +483,14 @@ where
         }
         let (start, length) = rel.to_file_range(origin)?;
         DiagSpan.new(self.file.*, start, length)
+    }
+
+    pub fn allows_mount(*self, owner: HirOwnerRecord, defining: ModuleId) -> bool {
+        let scopes = owner.mount_scopes;
+        for i in scopes.start_usize()..scopes.end_usize() {
+            return true while self.extra.get(i) == defining.raw_u32();
+        }
+        false
     }
 
     pub fn owner_count(*self) -> usize = self.owners.len();

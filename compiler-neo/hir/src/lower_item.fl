@@ -54,7 +54,7 @@ pure fn item_kind(tag: AstTag, body: bool) -> ?HirItemTag {
 use graph.{HirClauseTag, HirElement, HirNodeId}
 use ir.{HirItemId, HirOwnerRecord}
 use lower.{Builder, Frame}
-use luna_base.{Digest128, ExtraSlice, SymId, Visibility}
+use luna_base.{DeclId, Digest128, ExtraSlice, ModuleId, SymId, Visibility}
 use source_map.{FileId, SourceMap}
 use std.mem.{AllocErr, Allocator}
 
@@ -79,6 +79,19 @@ where
             continue while node.element != HirElement.clause(filter);
             return error AllocErr.OutOfMemory while self.hir.*.extra.len() >= u32.MAX.as(usize);
             self.hir.*.extra.try_push(child.raw_u32())!;
+        }
+        ExtraSlice.new(start.as(u32), (self.hir.*.extra.len() - start).as(u32)).unwrap()
+    }
+
+    fn mount_scopes(*self, from: ModuleId) -> !AllocErr ExtraSlice {
+        let tree = self.resolved.*.tree;
+        let start = self.hir.*.extra.len();
+        var next: ?ModuleId = from;
+        while next is scope? do {
+            break while not tree.within_impl_scope(from, scope);
+            return error AllocErr.OutOfMemory while self.hir.*.extra.len() >= u32.MAX.as(usize);
+            self.hir.*.extra.try_push(scope.raw_u32())!;
+            next = tree.get(scope).unwrap().parent;
         }
         ExtraSlice.new(start.as(u32), (self.hir.*.extra.len() - start).as(u32)).unwrap()
     }
@@ -129,9 +142,19 @@ where
         }
 
         let key = ast.symbol(frame.node);
-        let named = kind match {
+        var named = kind match {
             .impl_def or .impl_trait_def or .derive_def => key,
             _ => null,
+        }
+
+        var container: ?DeclId = null;
+        var scopes = ExtraSlice.new(0u32, 0u32).unwrap();
+        if named.is_some() {
+            if self.resolved.*.tree.mount_of(frame.decl.unwrap()) is (site, parent)? do {
+                container = parent;
+                scopes = self.mount_scopes(site)!;
+                named = null;
+            }
         }
 
         let flags = ast.fn_modifiers(frame.node);
@@ -167,6 +190,8 @@ where
                     visibility: vis,
                     modifiers: flags,
                     named_impl_or_derive: named,
+                    mount_parent: container,
+                    mount_scopes: scopes,
                     is_transparent_body: transparent,
                     header_hash: Digest128.ZERO,
                     body_hash: Digest128.ZERO,

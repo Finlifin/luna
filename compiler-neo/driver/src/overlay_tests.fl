@@ -608,6 +608,95 @@ test reflected_generic_fields_preserve_the_callers_trait_evidence {
     std.panic.assert_eq(failed.diagnostics[0usize].code.*.number, 2901u16);
 }
 
+test canonical_mounts_preserve_lexical_scope_and_compete_in_the_ordinary_index {
+    let path = overlay_path("luna-mount");
+    let req = SemanticRequest { path: path.as_str() }
+    var engine = DriverEngine<>.new(SessionOptions.default_options());
+    let parts =
+        "pub mod parts { fn seven()->u32 { 7u32 } "
+        "impl:build Thing { pub fn value()->u32 { seven() } } "
+        "impl:extra Thing { pub fn add()->u32 { 3u32 } } } ";
+    let calls = "fn main()->i32 { (Thing.value() + Thing.add()).as(i32) }";
+    for
+        location in [
+            "pub struct Thing { impl use @parts.{build, extra}; } ",
+            "pub struct Thing {} impl use @parts.build; impl use @parts.extra; ",
+        ]
+    {
+        let source = std.fmt.format("{}{}{}", parts, location, calls);
+        engine.set_overlay(req.path, source.as_str()).unwrap();
+        std.panic.assert_eq(engine.execute_semantic(.check_cmd, req).unwrap().exit_code, 0i32);
+    }
+
+    let api = "trait Key { fn read(*self)->u32; } ";
+    let consumer =
+        "struct Thing { p:u32, impl use @parts.show; } "
+        "fn main()->i32 { Thing { p:1u32 }.as(Key).read().as(i32) }";
+    for
+        provider in [
+            "pub mod parts { impl:show Key for Thing { pub fn read(*self)->u32 { 7u32 } } } ",
+            "pub mod parts { derive fn make for Key { fn read(*self)->u32 { 7u32 } } "
+            "derive:show Key.use(make) for Thing; } ",
+        ]
+    {
+        let source = std.fmt.format("{}{}{}", api, provider, consumer);
+        engine.set_overlay(req.path, source.as_str()).unwrap();
+        std.panic.assert_eq(engine.execute_semantic(.check_cmd, req).unwrap().exit_code, 0i32);
+        let conflict = "impl Key for Thing { pub fn read(*self)->u32 { 8u32 } }";
+        let invalid = std.fmt.format("{}{}", source.as_str(), conflict);
+        engine.set_overlay(req.path, invalid.as_str()).unwrap();
+        std.panic.assert_eq(engine.execute_semantic(.check_cmd, req).unwrap().exit_code, 1i32);
+    }
+}
+
+test signatures_cannot_observe_unmounted_spec_methods {
+    let path = overlay_path("luna-mount-view");
+    let req = SemanticRequest { path: path.as_str() }
+    var engine = DriverEngine<>.new(SessionOptions.default_options());
+    let prefix =
+        "struct Inner { ptr:*u8, } "
+        "impl:views Inner { spec fn region(*self) -> MemoryView { self.ptr.*'refcell } } ";
+    let use_site = "fn inspect(q:*Inner) -> &q.region() *u8 { q.ptr.* }";
+    let hidden = std.fmt.format("{}{}", prefix, use_site);
+    engine.set_overlay(req.path, hidden.as_str()).unwrap();
+    std.panic.assert_eq(engine.execute_semantic(.check_cmd, req).unwrap().exit_code, 1i32);
+    let visible = std.fmt.format("{}impl use views; {}", prefix, use_site);
+    engine.set_overlay(req.path, visible.as_str()).unwrap();
+    std.panic.assert_eq(engine.execute_semantic(.check_cmd, req).unwrap().exit_code, 0i32);
+}
+
+test invalid_mounts_do_not_bind_or_reactivate_the_fragment {
+    let path = overlay_path("luna-mount-errors");
+    let req = SemanticRequest { path: path.as_str() }
+    var engine = DriverEngine<>.new(SessionOptions.default_options());
+    let parts =
+        "pub struct Thing {} pub mod parts { impl:build Thing { pub fn value()->u32 { 7u32 } } "
+        "pub impl:exposed Thing {} } ";
+    for
+        invalid in [
+            "impl use @parts.build; impl use @parts.build;",
+            "use parts.build as b; impl use b; impl use @parts.build;",
+            "impl use @parts.exposed;",
+            "struct Wrong { impl use @parts.build; }",
+            "mod wrong { impl use @parts.build; }",
+            "impl use @parts.build as chosen;",
+            "impl use @parts.*;",
+            "pub impl use @parts.build;",
+            "comptime impl use @parts.build;",
+            "trait Other { impl use @parts.build; }",
+            "impl Thing { impl use @parts.build; }",
+            "impl use @Thing;",
+            "impl use @parts.build; fn w(t:Thing)->Thing { t.as(parts.build) }",
+            "impl use @parts.build; fn w()->u32 { build.value() }",
+            "use parts.build; fn w()->u32 { Thing.value() }",
+        ]
+    {
+        let source = std.fmt.format("{}{}", parts, invalid);
+        engine.set_overlay(req.path, source.as_str()).unwrap();
+        std.panic.assert_eq(engine.execute_semantic(.check_cmd, req).unwrap().exit_code, 1i32);
+    }
+}
+
 test inline_deriver_selects_the_known_head_of_an_open_subject {
     let path = overlay_path("luna-open-head");
     let req = SemanticRequest { path: path.as_str(), sysroot: "compiler-neo/driver/fixtures/wave5/sysroot" }

@@ -114,6 +114,8 @@ derive Clone, Copy, Eq, Debug for ModuleMeta;
 struct SourceItem {
     first_token: TokenId,
     canonical: ?ExportSlotKey,
+    mount_scope: ?ModuleId = null,
+    mount_parent: ?DeclId = null,
 }
 
 derive Clone, Copy for SourceItem;
@@ -241,6 +243,12 @@ impl ModuleTree<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: l
         let item? = self.items.get(decl.index()) else { return null; }
         let key? = item.canonical else { return null; }
         (key.module, key.name)
+    }
+
+    -- Mounts belong to the original declaration even through an alias.
+    pub fn mount_of(*self, decl: DeclId) -> ?Tuple<ModuleId, ?DeclId> {
+        let item = self.items.get(decl.index())?;
+        (item.mount_scope?, item.mount_parent)
     }
 
     fn item_range(*self, file: FileId) -> ?ExtraSlice {
