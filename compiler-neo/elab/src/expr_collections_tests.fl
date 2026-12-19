@@ -218,3 +218,50 @@ test nested_success_and_presence_preserve_sequence_element_hints {
             program(wrong.as_str(), code.ref, .builtin_protocols = true) matches error ElabErr.TypeMismatch,
         );
 }
+
+test nested_index_protocol_keeps_the_borrow_on_each_argument {
+    let definitions =
+        "pub const Array: pure comptime fn<T:Type,N:usize> -> Type = .Array'builtin; "
+        "trait Index where Idx { assoc Output:Type; fn index(*self,i:Idx) -> &self.* *Output; } "
+        "impl Index<usize> for Array<T,N> where T, N:usize { "
+        "assoc Output:Type=T; fn index(*self,i:usize) -> &self.* *T; } "
+        "struct Bucket where T {} impl Index<usize> for Bucket<T> where T { "
+        "assoc Output:Type=T; fn index(*self,i:usize) -> &self.* *T; } "
+        "typealias Plane = Array<Array<u32,16>,16>; ";
+    let success = "fn run(t:Bucket<Plane>,i:usize,j:usize,k:usize)->u32 { t[i][j][k].* }";
+    let wrong = "fn run(t:Bucket<Plane>,i:usize,j:usize,k:usize)->bool { t[i][j][k].* }";
+    var code = 0u16;
+    let src = std.fmt.format("{}{}", definitions, success);
+    let body = program(src.as_str(), code.ref, .builtin_protocols = true).unwrap();
+    std.panic.assert_eq(body.witnesses_slice().len(), 3usize);
+    std.panic.assert(contains(body.ref, RawOp.read_ptr));
+    let bad = std.fmt.format("{}{}", definitions, wrong);
+    std
+        .panic
+        .assert(
+            program(bad.as_str(), code.ref, .builtin_protocols = true) matches error ElabErr.TypeMismatch,
+        );
+}
+
+test indexing_retains_the_selected_element_owner {
+    let definitions =
+        "pub const Array: pure comptime fn<T:Type,N:usize> -> Type = .Array'builtin; "
+        "trait Index where Idx { assoc Output:Type; fn index(*self,i:Idx) -> &self.* *Output; } "
+        "impl Index<usize> for Array<T,N> where T, N:usize { "
+        "assoc Output:Type=T; fn index(*self,i:usize) -> &self.* *T; } "
+        "struct Ticket where quote token:lift *u32 {} "
+        "fn run()->u32 { var owner=7u32; var other=8u32; "
+        "var matrix:Array<Array<Ticket<owner.ref>,1>,1> = [[Ticket<owner.ref> {}]]; ";
+    let success = "let cell:*Ticket<owner.ref> = matrix[0][0]; 0u32 }";
+    let wrong = "let cell:*Ticket<other.ref> = matrix[0][0]; 0u32 }";
+    var code = 0u16;
+    let src = std.fmt.format("{}{}", definitions, success);
+    let body = program(src.as_str(), code.ref, .builtin_protocols = true).unwrap();
+    std.panic.assert_eq(body.witnesses_slice().len(), 2usize);
+    let bad = std.fmt.format("{}{}", definitions, wrong);
+    std
+        .panic
+        .assert(
+            program(bad.as_str(), code.ref, .builtin_protocols = true) matches error ElabErr.TypeMismatch,
+        );
+}

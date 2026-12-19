@@ -80,7 +80,16 @@ impl:protocol_calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase
         if extra is param? do {
             inputs.push(param);
         }
-        let sig = self.member_signature(original, record.trait_decl, record.subject, inputs.as_slice())!;
+        let sig =
+            infra_methods
+                .specialize_ref(
+                    fc,
+                    TypeRef.with_env(original, record.subject.env),
+                    record.trait_decl,
+                    record.subject,
+                    inputs.as_slice(),
+                    false,
+                )!;
         let words =
             [
                 BodyOperand.decl(record.trait_decl),
@@ -88,7 +97,7 @@ impl:protocol_calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase
                 BodyOperand.word(0u32),
                 BodyOperand.ty(record.subject),
             ];
-        self.packet(n, RawOp.trait_method, .decl(d), words.as_slice(), ty(sig))
+        self.packet(n, RawOp.trait_method, .decl(d), words.as_slice(), sig)
     }
 
     fn protocol_apply(
@@ -98,18 +107,27 @@ impl:protocol_calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase
         method: ExprId,
         args: Slice<ExprId>,
     ) -> !ElabErr ExprId {
-        let sig = self.callable(self.value_type(method).core).ok_or(ElabErr.InvalidCall)!;
+        let signature = self.value_type(method);
+        let sig = self.callable(signature.core).ok_or(ElabErr.InvalidCall)!;
         return error ElabErr.InvalidCall while fc.pool.extra_word(sig, 1usize) != args.len().as(u32);
         var values = Vec<ExprId>.new();
         values.push(method);
         for i in 0usize..args.len() {
             let value = args[i].*;
-            let formal = self.signature_term(sig, 2usize + i)!;
-            return error ElabErr.TypeMismatch while self.value_type(value).core != formal;
+
+            -- A preceding protocol call may carry its own reach paths.
+            -- Compare the underlying values, retaining the original
+            -- argument and its borrow for verification.
+            let term = self.signature_term(sig, 2usize + i)!;
+            let expected =
+                self.value_operand(TypeRef.with_env(term, signature.env)).ok_or(ElabErr.InvalidType)!;
+            let actual = self.value_operand(self.value_type(value)).ok_or(ElabErr.InvalidType)!;
+            return error ElabErr.TypeMismatch while self.component(actual, actual.core)
+                != self.component(expected, expected.core);
             values.push(value);
         }
         let result = self.signature_term(sig, 0usize)!;
-        let out = if result == call.record.subject.core { call.record.subject } else { ty(result) }
+        let out = self.component(signature, result);
         self.unit.*.body.call_witness(call.slot, values.as_slice(), out, .span = n.span)! {
             _ => return error ElabErr.InvalidCall,
         }
