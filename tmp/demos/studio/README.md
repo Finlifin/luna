@@ -14,6 +14,8 @@ tmp/demos/studio/run.sh --wine
 tmp/demos/studio/run.sh --wine --terminal
 ```
 
+Ctrl+F 打开查找，已有查询会被选中。支持 Shift 扩选、鼠标拖选、剪贴板和独立的撤销历史。Enter 查找，F3 继续，Esc 退出查找。
+
 脚本使用本工作树的 library 和 release 版 luna，可用 LUNA 指定编译器。
 需要 OpenGL 4.3、glslangValidator、C 编译器和 OpenGL 开发头文件。
 Linux 使用 Wayland、EGL、FreeType、Fontconfig 及 silver_window 的原生构建依赖。

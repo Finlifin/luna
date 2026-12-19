@@ -5,11 +5,11 @@ use std.prelude.*;
 
 const SAMPLE: str =
     "-- Silver    /    scratch.fl\n\nuse std.prelude.*;\n\npub fn main() -> i32 {\n    let message = \"Hello, Silver\";\n    std.fmt.println(\"{}\", message)! {\n        _ => return 1i32,\n    }\n    0i32\n}\n\n-- F6 switches focus.  Drag to select.  Ctrl+F searches.\n-- Run with a file path to edit a document on disk.";
-const ACCENT: u32 = 0x73dfc9u32;
-const BAR: u32 = 0x1e2633u32;
-const TEXT: u32 = 0xdae2efu32;
-const SUB: u32 = 0x94a4bdu32;
-const ENTRY: u32 = 0x101a24u32;
+const ACCENT: u32 = demo_style.ACCENT;
+const BAR: u32 = demo_style.SURFACE;
+const TEXT: u32 = demo_style.INK;
+const SUB: u32 = demo_style.MUTED;
+const ENTRY: u32 = demo_style.CANVAS;
 
 pub enum Mode {
     both,
@@ -62,7 +62,9 @@ struct App {
     mode: Mode,
     dragging: bool = false,
     search: bool = false,
-    query: String,
+    query: Editor,
+    query_view: EditorView = EditorView {},
+    flash: u32 = 0u32,
     status: str = "",
     closing: bool = false,
     tracking: bool = false,
@@ -209,6 +211,22 @@ fn erase_command_word(doc: *Editor) {
     }
 }
 
+-- Ten short frames with a final repaint at rest. Never poll an idle editor.
+fn notice_color(step: u32) -> u32 {
+    let t = step * step;
+    let ink = silver_vterm.Rgb8.hex(ACCENT);
+    let base = silver_vterm.Rgb8.hex(BAR);
+    let rest = 500u32 - t;
+    silver_vterm
+        .Rgb8
+        .new(
+            ((ink.r.as(u32) * t + base.r.as(u32) * rest) / 500u32).as(u8),
+            ((ink.g.as(u32) * t + base.g.as(u32) * rest) / 500u32).as(u8),
+            ((ink.b.as(u32) * t + base.b.as(u32) * rest) / 500u32).as(u8),
+        )
+        .rgb()
+}
+
 impl App {
     fn reveal(*self) {
         self.view.reveal(self.doc, self.layout.editor_rows.*, self.layout.term_cols.* + 3usize);
@@ -251,7 +269,7 @@ impl App {
             s.label(s.cols() - 17usize, 0usize, "F6  Switch pane", SUB, BAR);
         }
         if self.mode.* != Mode.terminal {
-            self.view.paint(self.doc, s, 1usize, l.editor_rows, not focus);
+            self.view.paint(self.doc, s, 1usize, l.editor_rows, not focus and not self.search.*);
         }
         if self.mode.* != Mode.editor {
             let y = l.term_top - 1usize;
@@ -277,25 +295,27 @@ impl App {
             }
         }
         let y = l.footer;
-        s.band(y, BAR);
+        let footer = notice_color(self.flash.*);
+        s.band(y, footer);
         if self.search.* {
-            s.label(2usize, y, "Find", ACCENT, BAR);
-            s.label(9usize, y, self.query.as_str(), TEXT, BAR);
+            self.query_view.reveal(self.query, 1usize, s.cols());
+            self.query_view.paint(self.query, s, y, 1usize, true);
+            s.label(0usize, y, "  Find ", ACCENT, ENTRY);
         } else if self.status.* != "" {
-            s.label(2usize, y, self.status.*, 0xf3c68cu32, BAR);
+            s.label(2usize, y, self.status.*, 0xf3c68cu32, footer);
         } else if focus and build.target.is_windows() and self.client.* != Client.shell {
             let hint = std.fmt.format("Ctrl+J  LF    {}    Right-click to copy    Ctrl+Shift+V  Paste", size_command(l));
-            s.label(2usize, y, hint.as_str(), TEXT, BAR);
+            s.label(2usize, y, hint.as_str(), TEXT, footer);
         } else if focus {
-            s.label(2usize, y, "Ctrl+Shift+C  Copy    Ctrl+Shift+V  Paste     Shift+PgUp  Scroll", TEXT, BAR);
+            s.label(2usize, y, "Ctrl+Shift+C  Copy    Ctrl+Shift+V  Paste     Shift+PgUp  Scroll", TEXT, footer);
         } else {
             let pos = self.doc.position();
             let info =
                 std.fmt.format("Ln {}   Col {}     UTF-8     Ctrl+F  Find     Ctrl+S  Save     Ctrl+Z  Undo", pos.line + 1usize, pos.column + 1usize);
-            s.label(2usize, y, info.as_str(), TEXT, BAR);
+            s.label(2usize, y, info.as_str(), TEXT, footer);
         }
         if y + 1usize < s.rows() {
-            s.band(y + 1usize, BAR);
+            s.band(y + 1usize, footer);
         }
         if self.menu is menu? do {
             for i in 0usize..menu_count(self.focused.*, self.client.*) {
@@ -325,7 +345,12 @@ impl App {
 
     fn input(*self, text: str) {
         if self.search.* {
-            self.query.push_str(text);
+            return while text.find("\n") != null or text.find("\r") != null;
+            self.query.insert(text)! {
+                _ => {
+                    self.status.* = "Query too long";
+                },
+            }
             return;
         }
         if not self.focused.* {
@@ -414,23 +439,31 @@ impl App {
         if self.search.* {
             if mods.ctrl and c == 118u8 {
                 let paste = s.paste();
-                self.query.push_str(paste.as_str());
+                self.input(paste.as_str());
+                return;
+            }
+            if mods.ctrl and (c == 99u8 or c == 120u8) {
+                let value = self.query.selected();
+                if not value.is_empty() and s.copy(value.as_str()) and c == 120u8 {
+                    let _ = edit(self.query, .delete, KeyMod.default(), .single_line = true);
+                }
                 return;
             }
             key match {
                 .escape => self.search.* = false,
-                .backspace => {
-                    let _ = self.query.pop_char();
-                },
                 .enter => {
-                    if self.doc.find_next(self.query.as_str()) {
+                    let query = self.query.contents();
+                    if self.doc.find_next(query.as_str()) {
                         self.reveal();
                     } else {
                         self.status.* = "No match";
                     }
                     self.search.* = false;
                 },
-                _ => {},
+                .tab => {},
+                _ => {
+                    let _ = edit(self.query, key, mods, .single_line = true);
+                },
             }
             return;
         }
@@ -489,10 +522,11 @@ impl App {
             mods.ctrl and c == 115u8 => self.save(),
             mods.ctrl and c == 102u8 => {
                 self.search.* = true;
-                self.query.clear();
+                self.query.select_all();
             },
             key == DesktopKey.fn_key(3u8) => {
-                if self.doc.find_next(self.query.as_str()) {
+                let query = self.query.contents();
+                if self.doc.find_next(query.as_str()) {
                     self.reveal();
                 }
             },
@@ -522,6 +556,12 @@ impl App {
     fn pointer(*self, s: *Surface, px: i32, py: i32, down: bool) {
         let (x, y) = s.at(px, py);
         let l = self.layout.*;
+        if self.search.* and ((down and y == l.footer) or (not down and self.dragging.*)) {
+            self.dragging.* = true;
+            let hit = self.query_view.hit(self.query, x, 0usize);
+            let _ = self.query.move_to(hit, not down);
+            return;
+        }
         let point =
             CellPos.new(x.saturating_sub(1usize).min(l.term_cols - 1usize).as(u16), y.saturating_sub(l.term_top).min(l.term_rows - 1usize).as(u16));
         let inside = self.mode.* != Mode.editor and y >= l.term_top and y < l.term_top + l.term_rows and x > 0usize and x <= l.term_cols;
@@ -729,11 +769,19 @@ fn run(mode: Mode, path: str, replay: bool, decorated: bool, client: Client, des
         focused: mode == Mode.terminal,
         layout: l,
         mode: mode,
-        query: String.new(),
+        query: Editor.new(""),
+    }
+    app.terminal.palette = silver_vterm.TermPalette {
+        fg_default: silver_vterm.Rgb8.hex(TEXT),
+        bg_default: silver_vterm.Rgb8.hex(ENTRY),
+        cursor_bg: silver_vterm.Rgb8.hex(ACCENT),
+        selection_bg: silver_vterm.Rgb8.hex(0x385b55u32),
     }
     var dirty = true;
     var frames = 0usize;
     while true {
+        let previous_status = app.status;
+        let previous_focus = app.focused;
         for _ in 0usize..128usize {
             let ev? = s.poll() else { break; }
             ev match {
@@ -786,7 +834,20 @@ fn run(mode: Mode, path: str, replay: bool, decorated: bool, client: Client, des
                 let _ = app.event(s.ref, .key_down(.char(90u8), KeyMod.from_xkb(2u16)));
                 return 54i32 while app.doc.dirty() or not app.doc.selected().equals_str(SAMPLE);
             }
+            if frames == 6usize {
+                app.key(s.ref, .char(102u8), KeyMod.from_xkb(2u16));
+                app.input("Silvex");
+                app.key(s.ref, .left, KeyMod.from_xkb(1u16));
+                app.input("r");
+                app.input("bad\npaste");
+                return 57i32 while not app.query.contents().equals_str("Silver");
+                app.key(s.ref, .char(122u8), KeyMod.from_xkb(2u16));
+                return 58i32 while not app.query.contents().equals_str("Silvex");
+                app.key(s.ref, .char(121u8), KeyMod.from_xkb(2u16));
+            }
             if frames == 7usize {
+                app.key(s.ref, .enter, KeyMod.default());
+                return 59i32 while app.search or app.doc.dirty() or not app.doc.selected().equals_str("Silver");
                 let _ = app.event(s.ref, .mouse_down(240i32, s.pixel_y(app.layout.term_top), 3u8));
                 return 55i32 while not app.focused or (app.menu.ref matches null);
             }
@@ -796,9 +857,13 @@ fn run(mode: Mode, path: str, replay: bool, decorated: bool, client: Client, des
             }
             dirty = true;
         }
-        if dirty {
+        if previous_focus != app.focused or (app.status != "" and previous_status != app.status) {
+            app.flash = 10u32;
+        }
+        if dirty or app.flash != 0u32 {
             return 46i32 while not app.paint(s.ref);
-            dirty = false;
+            dirty = app.flash != 0u32;
+            app.flash = app.flash.saturating_sub(1u32);
             frames += 1usize;
             if replay and frames == 15usize {
                 std.fmt.println("Studio replay: {} frames, {} x {} cells", frames, s.cols(), s.rows())! {
@@ -809,7 +874,7 @@ fn run(mode: Mode, path: str, replay: bool, decorated: bool, client: Client, des
         }
         s
             .wait(
-                if replay {
+                if replay or dirty {
                     15i32
                 } else if app.port.ref matches null {
                     -1i32
