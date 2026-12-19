@@ -228,6 +228,14 @@ impl MountableView<Change, Command> for Gallery {
     fn tick(*self, dt: f32) -> bool = false;
 
     fn receive(*self, event: WidgetEvent, win: *DesktopWindow, scope: *Scope) -> bool {
+        if event is .focus_changed(target) do {
+            self.focused.* = null;
+            if target is tag? do {
+                if scope.message(tag) is .focus(index)? do { self.focused.* = index; }
+            }
+            scope.refresh();
+            return true;
+        }
         if self.focused.* is index? do {
             if self.field(index).input(event, win) {
                 scope.refresh();
@@ -270,16 +278,6 @@ impl MountableView<Change, Command> for Gallery {
                         return key != .escape while self.focused.* matches null;
                         self.focused.* = null;
                         scope.refresh();
-                    },
-                    .tab => {
-                        let next = if mods.shift { 2usize } else { 1usize }
-                        if self.page.* == Page.forms {
-                            self.focused.* = self.focused.* match {
-                                i? => (i + next) % 3usize,
-                                null => if mods.shift { 2usize } else { 0usize },
-                            }
-                            scope.refresh();
-                        }
                     },
                     .up or .down => {
                         let delta = if key == .up { 11usize } else { 1usize }

@@ -19,6 +19,7 @@
 -}
 use control_chain.SpringState;
 use dsl.{Animator, Component, DirtyMask, Identity, UiNode, UiNodeKind, UiProps, Visual}
+use interaction.{KeyResponse, Phase, Role, SemanticNode}
 use raster_port.RasterPort;
 use silver_draw.{
     BackendKind,
@@ -51,6 +52,7 @@ use silver_layout.{
 }
 use silver_raster.{FillStyle, OklchColor, RasterCanvas}
 use silver_text.{FontErr, GlyphAtlas, InkSpans, TextShaper, TextStyle}
+use silver_window.native.{DesktopKey, KeyMod}
 use silver_window.{WindowConfig, WindowErr, WindowId, WindowManager}
 use std.collections.{HashMap, Vec}
 use std.prelude.*;
@@ -253,6 +255,7 @@ pure fn props_visual_eq(a: UiProps, b: UiProps) -> bool {
         and a.elevated == b.elevated
         and same_visual(a.visual, b.visual)
         and opt_u32_eq(a.motion_slot, b.motion_slot)
+        and a.interaction == b.interaction
         and a.editing == b.editing
         and opt_u32_eq(a.snapped_text_dx, b.snapped_text_dx)
         and a.single_line == b.single_line
@@ -326,6 +329,7 @@ pub struct SilverApp {
     frame_budget: u64,
     subscriptions_changed: bool,
     retired_watches: DirtyMask,
+    keyboard_focus: bool = false,
     focused: ?NodeId,
     motion_dirty: bool,
     visibility_dirty: bool,
@@ -750,6 +754,7 @@ impl SilverApp {
             null => false,
         }
 
+        let restore = self.focused_tag();
         let existing_root = self.root_node.*;
         if env_same and existing_root matches _? {
             let root_id = existing_root match {
@@ -782,6 +787,9 @@ impl SilverApp {
                 self.layout_skipped_frames.* = self.layout_skipped_frames.* + 1u64;
             }
 
+            if self.focused_tag() != restore or ((self.focused.* matches _?) and not self.enabled_in(self.focused.*.unwrap(), root_id)) {
+                self.restore_focus(restore);
+            }
             return self.submit_scene(root_id, damage);
         }
 
@@ -817,7 +825,14 @@ impl SilverApp {
         }
         let _ = self.scene.cull_viewport(root_id, Rect.new(0.0f32, 0.0f32, metrics.logical_width, metrics.logical_height));
 
+        self.restore_focus(restore);
         self.submit_scene(root_id, damage)
+    }
+
+    fn restore_focus(*self, tag: ?u32) {
+        let keyboard = self.keyboard_focus.*;
+        self.focus_tag(tag);
+        self.keyboard_focus.* = keyboard and (self.focused.* matches _?);
     }
 
     fn submit_scene(*self, root_id: NodeId, damage: ?Rect) -> !GuiErr FrameSubmission {
@@ -1313,15 +1328,224 @@ impl SilverApp {
         self.retired_watches.mark(bit);
     }
 
-    pub fn focus_tag(*self, tag: ?u32) {
-        self.focused.* = null;
-        let target? = tag else { return; }
-        for i in 0usize..self.mounted.len() {
-            if self.mounted[i].props.tag.*.contains(target) {
-                self.focused.* = self.mounted[i].layout_id.*;
-                return;
+    -- Follow sibling links, not arena indices. Recycled keyed rows retain
+    -- their allocation order across reorders.
+    fn following(*self, start: NodeId, root: NodeId) -> ?NodeId {
+        if self.scene.first_child(start) is child? do {
+            return child;
+        }
+        var id = start;
+        while id != root {
+            if self.scene.next_sibling(id) is next? do {
+                return next;
+            }
+            let parent? = self.scene.parent_of(id) else { return null; }
+            id = parent;
+        }
+        null
+    }
+
+    fn enabled_in(*self, id: NodeId, root: NodeId) -> bool {
+        var current = id;
+        while true {
+            let f? = self.scene.flags(current) else { return false; }
+            return false while not f.visible or f.occluded or self.mounted[current.index()].props.interaction.disabled.*;
+            return true while current == root;
+            let up? = self.scene.parent_of(current) else { return false; }
+            current = up;
+        }
+        false
+    }
+
+    fn role_of(*self, id: NodeId) -> Role {
+        let node = self.mounted[id.index()];
+        let p = node.props.*;
+        return p.interaction.role while p.interaction.role != .automatic;
+        return Role.text_field while p.editing matches _?;
+        node.kind.* match {
+            .slider => Role.slider,
+            .progress => Role.progress,
+            .scroll_horizontal or .scroll_vertical => Role.scroll_area,
+            .button => Role.button,
+            .label => Role.label,
+            _ => if p.tag matches _? { Role.button } else { Role.group },
+        }
+    }
+
+    pub fn semantics(*self) -> Vec<SemanticNode> {
+        var result = Vec<SemanticNode>.new();
+        let root? = self.root_node.* else { return result; }
+        var next = self.root_node.*;
+        while next is id? do {
+            next = self.following(id, root);
+            let node = self.mounted[id.index()];
+            let flags? = self.scene.flags(id) else { continue; }
+            continue while not flags.visible or flags.occluded;
+            let r? = self.scene.computed_rect(id) else { continue; }
+            let p = node.props.*;
+            result
+                .push(
+                    SemanticNode {
+                        id: id,
+                        parent: self.scene.parent_of(id),
+                        bounds: r,
+                        role: self.role_of(id),
+                        name: String.from_str(node.text.as_str()),
+                        tag: p.tag,
+                        checked: p.interaction.checked,
+                        focused: self.focused.*.contains(id),
+                        disabled: not self.enabled_in(id, root),
+                        value: p.progress_value,
+                    },
+                );
+        }
+        result
+    }
+
+    fn focus_root(*self) -> ?NodeId {
+        var cur = self.focused.*;
+        while cur is id? do {
+            return id while self.mounted[id.index()].props.interaction.scope.*;
+            cur = self.scene.parent_of(id);
+        }
+        self.root_node.*
+    }
+
+    fn change_focus(*self, id: ?NodeId, keyboard: bool) {
+        return while self.focused.* == id and self.keyboard_focus.* == keyboard;
+        if self.keyboard_focus.* or keyboard {
+            self.springs_dirty.* = true;
+        }
+        self.keyboard_focus.* = keyboard;
+        self.focused.* = id;
+    }
+
+    pub fn focus_next(*self, .reverse: bool = false) -> ?u32 {
+        let root? = self.focus_root() else { return null; }
+        var next: ?NodeId = root;
+        var first: ?NodeId = null;
+        var last: ?NodeId = null;
+        var selected: ?NodeId = null;
+        var found = false;
+        while next is id? do {
+            next = self.following(id, root);
+            let node = self.mounted[id.index()];
+            let p = node.props.*;
+            continue while (p.tag matches null) or not p.interaction.focusable.unwrap_or(node.kind.* != .scroll_track);
+            continue while not self.enabled_in(id, root);
+            if first matches null {
+                first = id;
+            }
+            if self.focused.*.contains(id) {
+                found = true;
+                if reverse {
+                    selected = last;
+                }
+            } else if found and not reverse {
+                selected = id;
+                break;
+            }
+            last = id;
+        }
+        if selected matches null {
+            selected = if reverse { last } else { first }
+        }
+        self.change_focus(selected, true);
+        self.focused_tag()
+    }
+
+    -- A matching action consumes the key. Capture descends from the scope
+    -- root, then the focused node and its nearest bubbling ancestor win.
+    fn bound_key(*self, id: NodeId, key: DesktopKey, mods: KeyMod, phase: Phase) -> ?u32 {
+        let props = self.mounted[id.index()].props.*;
+        return null while props.interaction.phase != phase;
+        let shortcut? = props.interaction.shortcut else { return null; }
+        return null while not shortcut.matches_key(key, mods);
+        props.tag
+    }
+
+    pub fn route_key(*self, key: DesktopKey, mods: KeyMod) -> KeyResponse {
+        let root? = self.focus_root() else { return KeyResponse.unhandled; }
+        var capture: ?u32 = null;
+        var bubble: ?u32 = null;
+        var cur = self.focused.*;
+        while cur is id? do {
+            if self.enabled_in(id, root) {
+                if self.bound_key(id, key, mods, .capture) is tag? do {
+                    capture = tag;
+                }
+                if bubble matches null {
+                    bubble = self.bound_key(id, key, mods, .bubble);
+                }
+            }
+            break while id == root;
+            cur = self.scene.parent_of(id);
+        }
+        if capture is tag? do {
+            return KeyResponse.activate(tag);
+        }
+        if self.focused.* is id? do {
+            if self.enabled_in(id, root) {
+                if self.bound_key(id, key, mods, .target) is tag? do {
+                    return KeyResponse.activate(tag);
+                }
+                if not mods.ctrl and not mods.alt and (key == .enter or key == .char(32u8)) {
+                    let role = self.role_of(id);
+                    let tag? = self.focused_tag() else { return KeyResponse.unhandled; }
+                    if
+                        role == .button
+                            or role == .checkbox
+                            or role == .radio
+                            or role == .switch_control
+                            or role == .menu_item
+                            or role == .tab
+                            or role == .list_item
+                    {
+                        return KeyResponse.activate(tag);
+                    }
+                }
             }
         }
+        if bubble is tag? do {
+            return KeyResponse.activate(tag);
+        }
+        if not mods.ctrl and not mods.alt and (key == .down or key == .up or key == .left or key == .right) {
+            if self.focused.* is id? do {
+                let role = self.role_of(id);
+                if role == .radio or role == .tab or role == .menu_item or role == .list_item {
+                    return KeyResponse.focus(self.focus_next(.reverse = key == .up or key == .left));
+                }
+            }
+        }
+        if key == .tab and not mods.ctrl and not mods.alt {
+            return KeyResponse.focus(self.focus_next(.reverse = mods.shift));
+        }
+
+        -- Window shortcuts are resolved in visual order, scoped by focus.
+        if mods.ctrl or mods.alt or key matches .fn_key(_) {
+            var next: ?NodeId = root;
+            while next is id? do {
+                next = self.following(id, root);
+                let tag? = self.bound_key(id, key, mods, .target) else { continue; }
+                return KeyResponse.activate(tag) while self.enabled_in(id, root);
+            }
+        }
+        KeyResponse.unhandled
+    }
+
+    pub fn focus_tag(*self, tag: ?u32) {
+        if tag is target? do {
+            if self.root_node.* is root? do {
+                for i in 0usize..self.mounted.len() {
+                    let id = self.mounted[i].layout_id.*;
+                    if self.mounted[i].props.tag.*.contains(target) and self.enabled_in(id, root) {
+                        self.change_focus(id, false);
+                        return;
+                    }
+                }
+            }
+        }
+        self.change_focus(null, false);
     }
 
     pub fn focused_tag(*self) -> ?u32 {
@@ -2044,6 +2268,24 @@ impl SilverApp {
         if props.clip_children {
             self.stream.emit_pop_clip();
         }
+        if self.keyboard_focus.* and self.focused.*.contains(nid) {
+            var ring = LayerFlags.standard();
+            ring.has_border = true;
+            let ink = style.linear_rgb(t.colors().accent);
+            self
+                .stream
+                .emit_quad(
+                    QuadPrimitive {
+                        bounds: rect,
+                        radii: radii,
+                        fill: FillStyle.solid(ink.with_alpha(0.0f32)),
+                        border_width: 2.0f32 * scale,
+                        border_color: ink,
+                        flags: ring,
+                        spring_slot: null,
+                    },
+                );
+        }
         if self.raster.gpu.* {
             if not (props.spring_slot matches null) {
                 self.stream.end_layer();
@@ -2209,6 +2451,8 @@ impl SilverApp {
 
     pub fn hit_test_tag(*self, point: Vec2) -> ?u32 {
         let hit? = self.hit_node(point) else { return null; }
+        let root? = self.root_node.* else { return null; }
+        return null while not self.enabled_in(hit, root);
         var node = hit;
         while node.index() < self.mounted.len() {
             if self.mounted[node.index()].props.*.tag is tag? do {

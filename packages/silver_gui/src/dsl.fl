@@ -159,6 +159,7 @@ struct Editing {
 derive Clone, Copy, Debug, Eq for Editing;
 
 pub struct UiProps {
+    interaction: interaction.Interaction,
     editing: ?Editing,
     watch: ?u8,
     binding: ?u32,
@@ -191,6 +192,7 @@ derive Clone, Copy, Debug for UiProps;
 impl UiProps {
     pub pure fn default() -> Self {
         UiProps {
+            interaction: interaction.Interaction {},
             editing: null,
             style: LayoutStyle.default(),
             watch: null,
@@ -371,6 +373,21 @@ impl UiNode {
         self.decorate().identity.* = id;
     }
 
+    pub fn interactive(self, behavior: interaction.Interaction) -> &self Self {
+        var item = self;
+        item.props.interaction = behavior;
+        item
+    }
+
+    pub fn action(self, command: interaction.Action) -> &self Self {
+        var item = self;
+        item.props.tag = command.id;
+        item.props.interaction.shortcut = command.shortcut;
+        item.props.interaction.disabled = not command.enabled;
+        item.props.interaction.checked = command.checked;
+        item
+    }
+
     pub fn motion(self, config: Motion) -> &self Self {
         var node = self;
         node.decorate().animation.* = config;
@@ -467,7 +484,11 @@ impl UiChildren {
         }
     }
 
-    pub fn from_fn(count: usize, build: %c fn(usize) -> UiNode) -> Self where c: Type.vars.Closure, requires repeatable(build) {
+    pub fn from_fn(count: usize, build: %c fn(usize) -> UiNode) -> Self
+    where
+        c: Type.vars.Closure,
+        requires repeatable(build),
+    {
         var items = Vec<UiNode>.with_capacity(count);
         for index in 0usize..count {
             items.push(build(index));
@@ -487,11 +508,13 @@ pub fn branch(
     child
 }
 
-pub fn each(
-    count: usize,
-    key: %k fn(usize) -> u64,
-    build: %c fn(usize) -> #[theme_ctx] UiNode,
-) -> #[theme_ctx] UiChildren where k: Type.vars.Closure, c: Type.vars.Closure, requires repeatable(key), requires repeatable(build) {
+pub fn each(count: usize, key: %k fn(usize) -> u64, build: %c fn(usize) -> #[theme_ctx] UiNode) -> #[theme_ctx] UiChildren
+where
+    k: Type.vars.Closure,
+    c: Type.vars.Closure,
+    requires repeatable(key),
+    requires repeatable(build),
+{
     var items = Vec<UiNode>.with_capacity(count);
     for i in 0usize..count {
         let id = key(i);
@@ -502,7 +525,11 @@ pub fn each(
     UiChildren { items: items }
 }
 
-pub fn repeat(count: usize, build: %c fn(usize) -> #[theme_ctx] UiNode) -> #[theme_ctx] UiChildren where c: Type.vars.Closure, requires repeatable(build) {
+pub fn repeat(count: usize, build: %c fn(usize) -> #[theme_ctx] UiNode) -> #[theme_ctx] UiChildren
+where
+    c: Type.vars.Closure,
+    requires repeatable(build),
+{
     var items = Vec<UiNode>.with_capacity(count);
     for index in 0usize..count {
         items.push(build(index)#);

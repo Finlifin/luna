@@ -52,6 +52,7 @@ pub fn main() -> i32 {
     if backend is choice? do {
         ui.use_renderer(choice);
     }
+    ui.enable_navigation();
     ui.profile_renderer(trace);
     ui.run()
 }

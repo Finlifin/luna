@@ -2368,3 +2368,68 @@ test grid_scroll_rebinds_only_at_cell_boundaries {
     grid.apply_scroll(h, cell, 100000usize, 10usize);
     check(grid.left() == 2usize and grid.top() == 99996usize);
 }
+
+use interaction.{Action, ActionGroup, Interaction, Shortcut}
+use silver_window.native.KeyMod;
+
+test keyboard_routing_and_semantics {
+    let cfg = window_config { title: "Keys", width: 300u32, height: 200u32 }
+    let theme = Theme.silver_dark();
+    var app = SilverApp.new_wgpu_fallback(cfg, theme)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    let save = Shortcut.new(.char(83u8), .ctrl = true);
+    let accept = Action { id: 1u32, shortcut: save }
+    let disabled = Action { id: 2u32, enabled: false }
+    var group = ActionGroup {}
+    check(group.activate(accept) and not group.activate(disabled) and group.selected == 1u32);
+    let view = action_test_view(accept, disabled)# {
+        theme_ctx() => theme,
+    }
+    let _ = app.render_tree(view, null)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    let mods = KeyMod.default();
+    check(app.focus_next() == 1u32 and app.focus_next() == 3u32);
+    check(app.route_key(.enter, mods) == .activate(3u32));
+    check(app.route_key(.char(115u8), save.modifiers) == .activate(1u32));
+    check(app.focus_next(.reverse = true) == 1u32);
+    check(app.hit_test_tag(app.rect_of_tag(2u32).unwrap().center()) matches null);
+    let tree = app.semantics();
+    check(tree.len() == 4usize and tree[1].focused.* and tree[1].name.as_str() == "Save");
+    check(tree[2].disabled.* and tree[2].role.* == .button);
+}
+
+fn action_test_view(accept: Action, disabled: Action) -> #[theme_ctx] UiNode {
+    vbox {
+        width: 300px,
+        height: 200px,
+        (button { "Save", width: 100px, height: 32px }#).action(accept),
+        (button { "Empty", width: 100px, height: 32px }#).action(disabled),
+        button { "Exit", width: 100px, height: 32px, tag: 3u32 }#,
+    }
+}
+
+test scoped_key_precedence {
+    let cfg = window_config { title: "Routes", width: 240u32, height: 120u32 }
+    var app = SilverApp.new_wgpu_fallback(cfg, Theme.silver_light())! {
+        _ => builtin.control.runtime_abort(),
+    }
+    let chord = Shortcut.new(.char(83u8), .ctrl = true);
+    for capture in [true, false] {
+        let outer = Interaction { phase: if capture { .capture } else { .bubble }, shortcut: chord, focusable: false, scope: true }
+        let inner = Interaction { shortcut: if capture { chord } else { null } }
+        let ui = vbox {
+            width: 240px,
+            height: 120px,
+            tag: 1u32,
+            interaction: outer,
+            hbox { width: 100px, height: 40px, tag: 2u32, interaction: inner },
+        }
+        let _ = app.render_tree(ui, null)! {
+            _ => builtin.control.runtime_abort(),
+        }
+        check(app.focus_next() == 2u32);
+        check(app.route_key(chord.key, chord.modifiers) == .activate(1u32));
+    }
+}

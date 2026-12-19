@@ -35,7 +35,11 @@ impl Viewport {
         }
     }
 
-    pub fn items(*self, build: %c fn(usize) -> #[theme_ctx] UiNode) -> #[theme_ctx] UiChildren where c: Type.vars.Closure, requires repeatable(build) {
+    pub fn items(*self, build: %c fn(usize) -> #[theme_ctx] UiNode) -> #[theme_ctx] UiChildren
+    where
+        c: Type.vars.Closure,
+        requires repeatable(build),
+    {
         let start = self.first.*;
         let end = self.end();
         var children = UiChildren.with_capacity(end - start);

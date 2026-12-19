@@ -198,6 +198,7 @@ pub struct DesktopSession where T: Type {
     app: SilverApp,
     view: T,
     state: DriverState,
+    keyboard_navigation: bool = false,
     confirm_close: bool,
     renderer: ?silver_draw.BackendKind,
     factories: HashMap<u64, fn(*T, *SilverApp) -> #widget_wait CoroutineStep>,
@@ -239,6 +240,10 @@ where
 
     pub fn handle_close_requests(*self) {
         self.confirm_close.* = true;
+    }
+
+    pub fn enable_navigation(*self) {
+        self.keyboard_navigation.* = true;
     }
 
     pub fn run(*self) -> i32
@@ -507,6 +512,11 @@ where
                         queue.post(routes.target(queue.ref, tag), WidgetEvent.hover_tag(tag));
                     },
                     .mouse_down(x, y, b) => {
+                        if b.* == 3u8 {
+                            let at = app.surface_point(Vec2.new(x.*.as(f32), y.*.as(f32)));
+                            queue.post(root, WidgetEvent.context_menu(app.hit_test_tag(at), at));
+                            continue;
+                        }
                         blink_at = 0u64;
                         app.show_caret(true);
                         if b.* == 1u8 {
@@ -523,6 +533,9 @@ where
                             }
                             capture = app.hit_test_tag(point);
                             app.focus_tag(capture);
+                            if self.keyboard_navigation.* {
+                                queue.post(root, WidgetEvent.focus_changed(app.focused_tag()));
+                            }
                             hover = capture;
                             queue.post(routes.target(queue.ref, capture), WidgetEvent.press_tag(capture));
                             queue.post(routes.target(queue.ref, capture), WidgetEvent.pointer_down(point));
@@ -581,6 +594,21 @@ where
                     .key_down(key, mods) => {
                         blink_at = 0u64;
                         app.show_caret(true);
+                        if self.keyboard_navigation.* {
+                            app.route_key(key.*, mods.*) match {
+                                .activate(tag) => {
+                                    queue.post(routes.target(queue.ref, tag), WidgetEvent.action(tag));
+                                    continue;
+                                },
+                                .focus(tag) => {
+                                    queue.post(root, WidgetEvent.focus_changed(tag));
+                                    present = true;
+                                    continue;
+                                },
+                                .consumed => continue,
+                                .unhandled => {},
+                            }
+                        }
                         if mods.ctrl.* or mods.alt.* {
                             queue.post(root, WidgetEvent.desktop_key(key.*, mods.*));
                             continue;

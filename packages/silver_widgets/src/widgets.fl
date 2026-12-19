@@ -232,6 +232,7 @@ impl Palette {
             self.check(state)#,
             self.text(title, width - 30.0f32, 32.0f32)#,
         }
+            .interactive(silver_gui.Interaction { role: .checkbox, checked: state == Mark.on })
     }
 
     pub fn radio(self, title: str, selected: bool, width: f32) -> #[theme_ctx] UiNode {
@@ -254,6 +255,7 @@ impl Palette {
             },
             self.text(title, width - 30.0f32, 32.0f32)#,
         }
+            .interactive(silver_gui.Interaction { role: .radio, checked: selected })
     }
 
     pub fn toggle(self, on: bool) -> UiNode {
@@ -279,6 +281,7 @@ impl Palette {
             self.text(title, width - 56.0f32, 36.0f32)#,
             self.toggle(on),
         }
+            .interactive(silver_gui.Interaction { role: .switch_control, checked: on })
     }
 
     pub fn chip(self, title: str, selected: bool, width: f32) -> #[theme_ctx] UiNode {

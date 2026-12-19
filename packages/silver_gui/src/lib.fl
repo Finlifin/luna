@@ -15,6 +15,8 @@
 -}
 pub use silver_draw.{Ease, Motion, Pose, Transition}
 
+pub mod interaction;
+pub use interaction.{Action, ActionGroup, Interaction, KeyResponse, Phase, Role, SemanticNode, Shortcut}
 pub mod app;
 pub mod fixed;
 pub mod mounting;

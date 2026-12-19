@@ -96,6 +96,8 @@ pub enum WidgetEvent {
     idle,
     action(u32),
     value_changed(u32, f32),
+    focus_changed(?u32),
+    context_menu(?u32, Vec2),
     hover_tag(?u32),
     press_tag(?u32),
     desktop_key(silver_window.native.DesktopKey, silver_window.native.KeyMod),
