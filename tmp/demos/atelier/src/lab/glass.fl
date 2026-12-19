@@ -2,7 +2,7 @@
 -- SPDX-License-Identifier: MPL-2.0
 use lab.{DIM, INK, Icons, MINT, PEACH}
 use silver_gui.style.linear_rgb;
-use silver_gui.{AlignItems, LogicalInsets, Rect, UiChildren, UiNode, Vec2, WideTrack, hbox, svg_button, theme_ctx, vbox, wide_slider}
+use silver_gui.{AlignItems, LogicalInsets, Rect, UiChildren, UiNode, Vec2, hbox, svg_button, theme_ctx, vbox}
 use silver_gui.{BackdropFilter, FloatingPanel, GlassPanel, ImageBackground, Size}
 use silver_widgets.compact;
 use silver_widgets.widgets.px;

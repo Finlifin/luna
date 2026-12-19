@@ -4,8 +4,7 @@ use silver_widgets.compact;
 
 use silver_charts.{Scale, Sparkline}
 use silver_gui.style.linear_rgb;
-use silver_gui.{AlignItems, FillStyle, LogicalInsets, UiChildren, UiNode, Vec2, button, hbox, theme_ctx, vbox}
-use silver_gui.{BezierPrimitive, MeshGradient}
+use silver_gui.{AlignItems, FillStyle, LogicalInsets, UiNode, hbox, theme_ctx, vbox}
 use silver_gui.{PathStroke, Rect, Size, Tween}
 use silver_widgets.widgets.px;
 use silver_widgets.{MetricCard, Month, WeekPicker, WeekRange}

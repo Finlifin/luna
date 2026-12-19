@@ -1,7 +1,7 @@
 -- Copyright (c) 2026 Finlifin
 -- SPDX-License-Identifier: MPL-2.0
 use silver_gui.style.linear_rgb;
-use silver_gui.{AlignItems, LogicalInsets, UiChildren, UiNode, Vec2, button, hbox, label, svg_button, svg_image, theme_ctx, vbox}
+use silver_gui.{AlignItems, LogicalInsets, UiNode, Vec2, hbox, svg_button, svg_image, theme_ctx, vbox}
 use silver_widgets.compact;
 use silver_widgets.widgets.px;
 use std.prelude.*;
@@ -140,7 +140,9 @@ impl Lab {
             if self.page.* == 0usize {
                 self.rules.* = rules.Rules.new();
             } else if self.page.* == 1usize {
+                let narrow = self.project.panes.responsive.narrow.*;
                 self.project.* = project.Project.new();
+                self.project.panes.responsive.narrow.* = narrow;
             } else if self.page.* == 3usize {
                 self.week.* = weekly.Week.new();
             } else {

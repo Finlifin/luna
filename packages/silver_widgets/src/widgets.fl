@@ -82,7 +82,11 @@ impl Palette {
 
     pub fn current() -> #[theme_ctx] Self {
         let theme = theme_ctx()#;
-        Self.from_colors(theme.colors())
+        Self
+            .from_colors(
+                theme.colors(),
+                .metrics = Metrics { height: theme.density.height(), radius: theme.button_radius, font: theme.density.font_size() },
+            )
     }
 
     pub pure fn from_colors(p: ColorScheme, .metrics: Metrics = Metrics {}) -> Self {

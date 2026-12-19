@@ -126,6 +126,40 @@ impl TagInput {
     }
 }
 
+-- Callers own the labels, option domain and action IDs. The row
+-- produces the field, operator, and selected values in that order.
+pub struct ConditionEditor {
+    pub field: InlineSelect,
+    pub operator: InlineSelect,
+    pub values: TagInput,
+    pub field_id: u32,
+    pub operator_id: u32,
+    pub open_id: u32,
+    pub remove_first: u32,
+}
+
+impl ConditionEditor {
+    pub fn view(self, name: str, operator: str, labels: Slice<str>, picked: MultiSelect, hint: str, .gap: f32 = 6.0f32) -> #[theme_ctx] UiNode {
+        let width = self.field.width + self.operator.width + self.values.width + gap * 2.0f32;
+        hbox {
+            width: px(width),
+            height: 34px,
+            align_items: AlignItems.center,
+            gap: gap,
+            self.field.trigger(self.field_id, name)#,
+            self.operator.trigger(self.operator_id, operator)#,
+            self.values.view(labels, picked, self.remove_first, self.open_id, hint)#,
+        }
+    }
+}
+
+pub enum RuleChange {
+    field(usize, MultiSelect),
+    negate(bool),
+    toggle(usize),
+    toggle_group,
+}
+
 pub struct RuleBuilder {}
 
 impl RuleBuilder {
@@ -142,7 +176,22 @@ impl RuleBuilder {
         tree.set(key, .member(field, selected.bits, negated))
     }
 
+    pub fn change(tree: *Outline<Rule>, key: usize, change: RuleChange) -> bool {
+        let row? = tree.find(key) else { return false; }
+        if row.data is .group(either) do {
+            return (change matches .toggle_group) and tree.set(key, .group(not either));
+        }
+        let .member(field, mask, neg) = row.data else { return false; }
+        change match {
+            .field(i, initial) => if field == i { false } else { Self.select(tree, key, i, initial, neg) },
+            .negate(value) => Self.select(tree, key, field, MultiSelect { bits: mask }, value),
+            .toggle(i) => Self.toggle_value(tree, key, i),
+            .toggle_group => false,
+        }
+    }
+
     pub fn toggle_value(tree: *Outline<Rule>, key: usize, index: usize) -> bool {
+        return false while index >= 64usize;
         let row? = tree.find(key) else { return false; }
         let .member(field, mask, neg) = row.data else { return false; }
         let selected = MultiSelect { bits: mask }
@@ -159,4 +208,19 @@ test group_and_multi_select {
     assert(tree.find(item).unwrap().data == Rule.member(2usize, 5u64, false));
     let set = MultiSelect { bits: 5u64 }
     assert(set.contains(2usize) and not set.contains(64usize) and set.toggle(64usize).bits == 5u64);
+}
+
+test rule_changes_keep_choice_domains_separate {
+    var tree = Outline<Rule>.new();
+    let g = RuleBuilder.add(tree.ref, null, .group(true)).unwrap();
+    let item = RuleBuilder.add(tree.ref, g, .member(2usize, 5u64, false)).unwrap();
+    assert(RuleBuilder.change(tree.ref, g, .toggle_group));
+    assert(not RuleBuilder.change(tree.ref, g, .negate(true)));
+    assert(not RuleBuilder.change(tree.ref, item, .toggle_group));
+    assert(not RuleBuilder.change(tree.ref, item, .toggle(64usize)));
+    assert(not RuleBuilder.change(tree.ref, item, .field(2usize, MultiSelect {})));
+    assert(RuleBuilder.change(tree.ref, item, .negate(true)));
+    assert(tree.find(item).unwrap().data == Rule.member(2usize, 5u64, true));
+    assert(RuleBuilder.change(tree.ref, item, .field(3usize, MultiSelect { bits: 2u64 })));
+    assert(tree.find(item).unwrap().data == Rule.member(3usize, 2u64, true));
 }

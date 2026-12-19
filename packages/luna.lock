@@ -942,6 +942,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "silver_widgets"
+namespace = "lang.flurry.packages"
+version = "0.1.0"
+path = "silver_widgets"
+entry = "src/lib.fl"
+checksum = "sha256:f0371a4ced1540b672e6b03e2395cbb17f113c4e0f1b58153f43cd0bb8b4281f"
+dependencies = [
+  "silver_gui = silver_gui 0.1.0 (silver_gui)",
+  "silver_layout = silver_layout 0.1.0 (silver_layout)",
+  "silver_text = silver_text 0.1.0 (silver_text)",
+  "silver_window = silver_window 0.1.0 (silver_window)",
+  "std = std (sysroot)",
+]
+
+[[package]]
 name = "silver_window"
 namespace = "lang.flurry.packages"
 version = "0.1.0"

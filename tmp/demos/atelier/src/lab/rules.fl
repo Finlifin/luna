@@ -7,7 +7,7 @@ use silver_gui.{AlignItems, LogicalInsets, Rect, Size, UiChildren, UiNode, Vec2,
 use silver_widgets.TreeView;
 use silver_widgets.compact;
 use silver_widgets.widgets.px;
-use silver_widgets.{ActionRow, InlineSelect, MultiSelect, Palette, ReorderableList, RuleBuilder, TagInput, TreeRow}
+use silver_widgets.{ActionRow, ConditionEditor, InlineSelect, MultiSelect, Palette, ReorderableList, RuleBuilder, TagInput, TreeRow}
 use silver_widgets.{Outline, Rule}
 use std.prelude.*;
 
@@ -74,10 +74,6 @@ impl Rules {
         self.rows.reveal(self.tree, key);
     }
 
-    fn toggle_value(*self, key: usize, i: usize) {
-        let _ = RuleBuilder.toggle_value(self.tree, key, i);
-    }
-
     fn change(*self, id: u32, i: usize) {
         if id < 1000u32 {
             let a = id < 410u32;
@@ -90,18 +86,13 @@ impl Rules {
             return;
         }
         let key = ((id - 1000u32) / 32u32).as(usize);
-        let row? = self.tree.find(key) else { return; }
-        let .member(f, mask, neg) = row.data else { return; }
-        let mode = (id - 1000u32) % 32u32;
-        if mode == 1u32 {
-            let _ = self.tree.set(key, .member(i, if f == i { mask } else { 1u64 }, neg));
+        let change = ((id - 1000u32) % 32u32) match {
+            1u32 => silver_widgets.RuleChange.field(i, MultiSelect { bits: 1u64 }),
+            2u32 => silver_widgets.RuleChange.negate(i == 1usize),
+            3u32 => silver_widgets.RuleChange.toggle(i),
+            _ => return,
         }
-        if mode == 2u32 {
-            let _ = self.tree.set(key, .member(f, mask, i == 1usize));
-        }
-        if mode == 3u32 {
-            self.toggle_value(key, i);
-        }
+        let _ = RuleBuilder.change(self.tree, key, change);
     }
 
     fn action(*self, id: u32, point: Vec2) {
@@ -167,10 +158,10 @@ impl Rules {
             self.add(key, part == 6u32);
         }
         if part == 7u32 and (row.data matches .group(_)) {
-            let _ = self.tree.set(key, .group(row.data == Rule.group(false)));
+            let _ = RuleBuilder.change(self.tree, key, .toggle_group);
         }
         if part >= 8u32 and part <= 10u32 {
-            self.toggle_value(key, (part - 8u32).as(usize));
+            let _ = RuleBuilder.change(self.tree, key, .toggle((part - 8u32).as(usize)));
         }
     }
 
@@ -239,23 +230,19 @@ impl Rules {
                 parts.push(compact.action(tag(k, 6u32), "+ Group", 94.0f32, .bg = shade, .ink = DIM)#);
             },
             .member(field, mask, neg) => {
-                let field_button = InlineSelect { width: 159.0f32, background: 0x2A2A2Eu32, ink: INK }
-                let op_button = InlineSelect { width: 105.0f32, background: shade, ink: DIM }
-                parts.push(field_button.trigger(tag(k, 1u32), FIELDS[field].*)#);
-                parts.push(op_button.trigger(tag(k, 2u32), if neg { "None of" } else { "Any of" })#);
-                let tags = TagInput { width: w - 374.0f32, surface: shade, chip: 0x323236u32, accent: MINT }
+                let editor = ConditionEditor {
+                    field: InlineSelect { width: 159.0f32, background: 0x2A2A2Eu32, ink: INK },
+                    operator: InlineSelect { width: 105.0f32, background: shade, ink: DIM },
+                    values: TagInput { width: w - 374.0f32, surface: shade, chip: 0x323236u32, accent: MINT },
+                    field_id: tag(k, 1u32),
+                    operator_id: tag(k, 2u32),
+                    open_id: tag(k, 3u32),
+                    remove_first: tag(k, 8u32),
+                }
                 let opts = OPTIONS;
-                parts
-                    .push(
-                        tags
-                            .view(
-                                opts.as_slice().slice(field * 3usize, field * 3usize + 3usize).unwrap(),
-                                MultiSelect { bits: mask },
-                                tag(k, 8u32),
-                                tag(k, 3u32),
-                                "Choose  ⌄",
-                            )#,
-                    );
+                let options = opts.as_slice();
+                let labels = options.slice(field * 3usize, field * 3usize + 3usize).unwrap();
+                parts.push(editor.view(FIELDS[field].*, if neg { "None of" } else { "Any of" }, labels, MultiSelect { bits: mask }, "Choose  ⌄")#);
             },
         }
         parts

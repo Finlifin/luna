@@ -31,7 +31,7 @@ pub use tree.TreeView;
 
 pub mod editing;
 
-pub use editing.{ActionRow, InlineEdit, InlineSelect, MultiSelect, RuleBuilder, TagInput}
+pub use editing.{ActionRow, ConditionEditor, InlineEdit, InlineSelect, MultiSelect, RuleBuilder, RuleChange, TagInput}
 pub use tree.{ReorderableList, TreeRow}
 
 pub mod week;

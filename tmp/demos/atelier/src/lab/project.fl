@@ -103,6 +103,7 @@ impl Project {
         self.edit.* = EditBuffer.new(.text, .limit = 36usize);
         let _ = self.edit.paste(self.titles[r.data.title].as_str());
         let _ = self.edit.select(0usize, self.edit.cursor());
+        self.panes.detail.* = true;
         self.editing.* = true;
     }
 
@@ -132,6 +133,7 @@ impl Project {
                 self.titles[self.tree.row(j).unwrap().data.title].* = String.new();
             }
             let _ = self.tree.erase(k);
+            self.panes.detail.* = false;
             self.active.* = self.tree.row(0usize) match {
                 item? => item.key,
                 null => 0usize,
@@ -141,9 +143,9 @@ impl Project {
         }
         if id == 311u32 {
             self.panes.detail.* = false;
+            self.editing.* = false;
         }
         if id == 304u32 {
-            self.panes.detail.* = true;
             self.start_edit();
         }
         if id == 305u32 and not self.edit.text().is_empty() {
@@ -225,7 +227,7 @@ impl Project {
                 width: px(w),
                 height: 38px,
                 tag: tag(r.key, 0u32),
-                bg: linear_rgb(shade),
+                bg: linear_rgb(shade).with_alpha(if shade == SIDE { 0.0f32 } else { 1.0f32 }),
                 radius: 10.0f32,
                 align_items: AlignItems.center,
                 icon,
@@ -408,4 +410,17 @@ test project_folder_drop_and_rename {
     p.select(4usize);
     p.action(303u32);
     assert(p.tree.find(k) matches null);
+}
+
+test narrow_project_exposes_edits_and_returns_to_tree {
+    var p = Project.new();
+    p.panes.responsive.narrow = true;
+    p.action(308u32);
+    assert(p.panes.detail and p.editing);
+    p.action(311u32);
+    assert(not p.panes.detail and not p.editing);
+    p.action(304u32);
+    assert(p.editing and p.panes.detail);
+    p.action(303u32);
+    assert(not p.editing and not p.panes.detail);
 }
