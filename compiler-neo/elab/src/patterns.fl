@@ -1006,9 +1006,10 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         domains: Slice<VariantDomain>,
         out: TypeRef,
         warn: bool,
+        .contract_shape: ?TypeRef = null,
     ) -> !ElabErr ExprId {
         let actual = self.value_type(value);
-        let shape = self.pointee(actual).unwrap_or(actual);
+        let shape = contract_shape.unwrap_or(self.pointee(actual).unwrap_or(actual));
         let t = self.value_operand(shape).ok_or(ElabErr.InvalidType)!;
         var errors = Vec<TermId>.new();
         if fc.pool.tag_of(t.core) == RawTermTag.error_qualified {
@@ -1094,6 +1095,79 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         self.finish_match(n, value, arms.as_slice(), domains.as_slice(), out, false)
     }
 
+    -- A trait contract may destructure Self before its representation is
+    -- known. A projected invocation constrains the payload by the callable
+    -- parameter domain. Implementations must satisfy this constraint when
+    -- the receiver is substituted (Binder.check_applied_views).
+    fn payload_domain(*self, id: HirNodeId, name: SymId, depth: u32) -> !ElabErr ?TermId {
+        return error ElabErr.BudgetExhausted while depth >= 128u32;
+        let row = self.node(id);
+        if row.view is view? do {
+            if view.kind matches .take_call_outcomes or .take_call_view {
+                let call = self.node(self.child(row, 0usize)!);
+                let head = self.node(self.child(call, 0usize)!);
+                let key = head.name.ok_or(ElabErr.InvalidCall)!;
+                let slot = self.local(key).ok_or(ElabErr.InvalidCall)!;
+                let ty = self.unit.*.body.body.locals_slice()[slot.index()].ty.*;
+                let sig = self.callable(ty.core).ok_or(ElabErr.InvalidCall)!;
+                for i in 1usize..call.children.len_usize() {
+                    let actual = self.child(call, i)!;
+                    continue while self.node(actual).name != name
+                        or not (self.kind(actual) matches .resolved_local or .path);
+                    let formal = self.signature_term(sig, 1usize + i)!;
+                    return self.open_slot(formal, 0u32, .consume = true)!;
+                }
+                return null;
+            }
+        }
+        for i in 0usize..row.children.len_usize() {
+            let child = self.child(row, i)!;
+            if (self.payload_domain(child, name, depth + 1u32)!) is domain? do {
+                return domain;
+            }
+        }
+        null
+    }
+
+    -- The symbolic shape is local to pattern checking. Keep the original
+    -- Self operand and formal slot in the frozen graph for relocation.
+    fn receiver_shape(*self, n: HirNode, base: TermId) -> !ElabErr ?TypeRef {
+        let hir = self.input.*.hir;
+        let first = self.node(self.child(n, 1usize)!);
+        let .pattern(p) = self.node(self.child(first, 0usize)!).element else { return null; }
+        let kind = hir.pat_tag(p).unwrap();
+        return null while not (kind matches .opt_some or .opt_null or .err_ok or .err_err);
+        let optional = kind matches .opt_some or .opt_null;
+        var values = [TermId.val_int_0, TermId.val_int_1];
+        for i in 0usize..2usize {
+            let args = [base.raw_u32(), values[i].*.raw_u32(), TermId.val_int_0.raw_u32()];
+            values[i].* = fc.pool.intern(RawTermTag.variant_field_type, 0u32, args.as_slice());
+        }
+        for i in 1usize..n.children.len_usize() {
+            let arm = self.node(self.child(n, i)!);
+            let pat = self.node(self.child(arm, 0usize)!);
+            let .pattern(q) = pat.element else { return error ElabErr.InvalidPattern; }
+            let index = hir.pat_tag(q).unwrap() match {
+                .opt_null if optional => continue,
+                .opt_some if optional => 1usize,
+                .err_ok if not optional => 0usize,
+                .err_err if not optional => 1usize,
+                _ => return error ElabErr.InvalidPattern,
+            }
+            let binding = self.node(self.child(pat, 0usize)!);
+            let key? = binding.name else { continue; }
+            let body = self.child(arm, 1usize)!;
+            if (self.payload_domain(body, key, 0u32)!) is domain? do {
+                values[index].* = domain;
+            }
+        }
+        if optional {
+            return ty(fc.pool.alloc_term(RawTermTag.optional, values[1usize].*.raw_u32()));
+        }
+        let errors = [values[1usize].*];
+        ty(fc.pool.error_result(values[0usize].*, errors.as_slice()))
+    }
+
     fn match_node(*self, n: HirNode, tag: HirExprTag, want: ?TypeRef) -> !ElabErr ExprId {
         let source = self.child(n, 0usize)!;
 
@@ -1123,7 +1197,18 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         value: ExprId,
         observing: bool,
     ) -> !ElabErr ExprId {
-        let subject = self.value_type(value);
+        var subject = self.value_type(value);
+        var contract_shape: ?TypeRef = null;
+        let effect_bound = self.checking_contract.* and want == ty(TermId.ty_memory_effect);
+        if
+            effect_bound
+                and tag == .match_expr
+                and fc.pool.tag_of(subject.core) == .rigid_type
+                and self.kind(self.child(n, 0usize)!) == .self_value
+        {
+            contract_shape = self.receiver_shape(n, subject.core)!;
+            subject = contract_shape.unwrap_or(subject);
+        }
         let shape = self.value_operand(subject).ok_or(ElabErr.InvalidType)!;
         return error ElabErr.TypeMismatch while tag == .opt_handle
             and fc.pool.tag_of(shape.core) != RawTermTag.optional;
@@ -1154,7 +1239,12 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
             let checked = self.pattern(pattern_id, subject, domains.ref);
             self.observing_pattern.* = previous;
             let p = checked!;
-            let body = self.check(self.child(arm, 1usize)!, result)!;
+            let value_id = self.child(arm, 1usize)!;
+            let body = if effect_bound {
+                infra_contracts.effect_word(self, value_id, 0u32)!
+            } else {
+                self.check(value_id, result)!
+            }
             let t = self.value_type(body);
 
             if result.is_none() and t.core != TermId.ty_noreturn {
@@ -1173,6 +1263,7 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                 domains.as_slice(),
                 result.unwrap_or(ty(TermId.ty_noreturn)),
                 true,
+                .contract_shape = contract_shape,
             )
     }
 }

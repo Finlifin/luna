@@ -326,6 +326,11 @@ where
         specialize(fc, signature(declared.ref)!, iface, TypeRef.pure_core(subject), args, nested)!;
     let expected = sigs.function_core(fc, instantiated).ok_or(ElabErr.InvalidDeclaration)!;
     let given = sigs.function_core(fc, signature(provided.ref)!).ok_or(ElabErr.InvalidDeclaration)!;
+
+    -- Replay abstract receiver patterns against the specialized trait
+    -- signature even when the implementation repeats its result verbatim.
+    declared.reach_signature = expected;
+    declared.ref.check_applied_views()!;
     return while expected == given;
 
     let count = pool.extra_word(expected, 1usize).unwrap().as(usize);
@@ -607,4 +612,64 @@ test associated_projection_inputs_keep_only_their_own_runtime_origins {
     std.panic.assert_eq(pool.env_len(right.env), 1usize);
     std.panic.assert_eq(pool.env_atom(left.env, 0usize).unwrap(), a);
     std.panic.assert_eq(pool.env_atom(right.env, 0usize).unwrap(), b);
+}
+
+test trait_receiver_projections_keep_symbolic_self_in_the_contract {
+    var fc = Fcu<>.new(luna_base.TargetSpec.host_x86_64_linux());
+    let file =
+        expr_tests
+            .frontend(
+                "trait Apply where T { fn apply(self, f:fn(T)->T, q:T) -> "
+                "&(self match { v? => f(v)'call_view, null => q'reach, }) T "
+                "where outcomes self match { v? => f(v)'call_outcomes, null => empty_effect(), }; }",
+                fc.ref.strings,
+            );
+    let input = UnitInput.new(file.ref, ingest.ingest_file(fc.ref, file.ref)).unwrap();
+    literals.prepare_literals(fc.ref, input);
+    var pt = PerThread<fc.ref>.new(0u8);
+    infra_tests.register(input, pt.ref);
+    let iface = infra_tests.find(fc.ref, input, "Apply");
+    var unit = UnitElab<>.new(fc.associated(iface, 0usize).unwrap());
+    let checked = exprs.elaborate_contract(pt.ref, input, unit.ref)# {
+        emit_diag(_) => {},
+    }
+    checked.unwrap();
+    std.panic.assert(expr_tests.contains(unit.ref.body.body, luna_body_ir.RawOp.match_op));
+    std.panic.assert(expr_tests.contains(unit.ref.body.body, luna_body_ir.RawOp.mem_effect_atomic));
+    let receiver = unit.ref.body.body.locals_slice()[0usize].ty.core.*;
+    std.panic.assert_eq(fc.ref.pool.tag_of(receiver), RawTermTag.rigid_type);
+}
+
+test trait_receiver_outcomes_recheck_the_applied_shape_and_callback_domain {
+    var code = 0u16;
+    let accepted =
+        expr_tests
+            .program(
+                "trait Apply where T { fn apply(self, f:fn(T)->T, q:T) -> T "
+                "where outcomes self match { v? => f(v)'call_outcomes, null => f(q)'call_outcomes, }; } "
+                "impl Apply<u32> for ?u32 { fn apply(self, f:fn(u32)->u32, q:u32) -> u32 { q } } "
+                "fn main() {}",
+                code.ref,
+            );
+    std.panic.assert(accepted matches _!);
+    let wrong_shape =
+        expr_tests
+            .program(
+                "trait Apply where T { fn apply(self, f:fn(T)->T, q:T) -> T "
+                "where outcomes self match { v? => f(v)'call_outcomes, null => f(q)'call_outcomes, }; } "
+                "impl Apply<u32> for u32 { fn apply(self, f:fn(u32)->u32, q:u32) -> u32 { q } } "
+                "fn main() {}",
+                code.ref,
+            );
+    std.panic.assert(wrong_shape matches error ElabErr.InvalidPattern);
+    let wrong_argument =
+        expr_tests
+            .program(
+                "trait Apply where T { fn apply(self, f:fn(T)->T, q:T) -> T "
+                "where outcomes self match { v? => f(v)'call_outcomes, null => f(q)'call_outcomes, }; } "
+                "impl Apply<u32> for ?bool { fn apply(self, f:fn(u32)->u32, q:u32) -> u32 { q } } "
+                "fn main() {}",
+                code.ref,
+            );
+    std.panic.assert(wrong_argument matches error ElabErr.InvalidType);
 }
