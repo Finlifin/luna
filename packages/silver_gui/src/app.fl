@@ -2371,48 +2371,58 @@ impl SilverApp {
             let dy = props.visual.y * scale;
             let snap = props.snapped_text_dx matches _?;
             let fixed = not props.single_line and snap;
-            if snap or not props.single_line or not self.stream.reuse_line(txt, px, rect, props.text_align, dy, tc) {
-                let raster_scale = fixed.select(scale, 1.0f32);
-                let tstyle = TextStyle.new(fixed.select(props.font_px, px)).with_direction(self.direction.*);
-                let wrap = if props.single_line { 0.0f32 } else { rect.width / raster_scale }
-                var tl = self.shaper.layout_text(self.atlas, self.mounted[idx].text.as_str(), tstyle, wrap, .raster_scale = raster_scale)! {
-                    e => return error GuiErr.FontFailed(e),
-                }
-                if props.single_line and tl.bounds().width > rect.width {
-                    px = (px.as(f32) * rect.width / tl.bounds().width).as(u16).max(1u16);
-                    tl = self
-                        .shaper
-                        .layout_text(self.atlas, self.mounted[idx].text.as_str(), TextStyle.new(px).with_direction(self.direction.*), 0.0f32)! {
-                        e => return error GuiErr.FontFailed(e),
-                    }
-                }
-                let text_origin = if props.single_line {
-                    let x = rect.x + (rect.width - tl.bounds().width) * f32_clamp(props.text_align, 0.0f32, 1.0f32);
-                    let baseline = (rect.center().y - dy + px.as(f32) * 0.36f32).round();
-                    Vec2.new(x, baseline - tl.line_at(0usize).baseline_y)
-                } else if kind == UiNodeKind.button {
-                    let ox = rect.x + f32_max(0.0f32, (rect.width - tl.bounds().width) * 0.5f32);
-                    let oy = rect.y + f32_max(0.0f32, (rect.height - tl.bounds().height) * 0.5f32);
-                    Vec2.new(ox, oy)
-                } else {
-                    Vec2.new(rect.x, rect.y)
+            let raster_scale = fixed.select(scale, 1.0f32);
+            let style = TextStyle.new(fixed.select(props.font_px, px)).with_direction(self.direction.*);
+            let wrap = if props.single_line { 0.0f32 } else { rect.width / raster_scale }
+            if not props.single_line and kind != UiNodeKind.button {
+                let origin = props.snapped_text_dx match {
+                    dx? => Vec2.new(rect.x.round() + dx.as(f32), rect.y),
+                    null => Vec2.new(rect.x, rect.y),
                 }
                 self
                     .stream
-                    .emit_text(
-                        tl,
-                        props.snapped_text_dx match {
-                            dx? => Vec2.new(text_origin.x.round() + dx.as(f32), text_origin.y),
-                            null => text_origin,
-                        },
-                        tc,
-                        .offset_y = props.single_line.select(dy, 0.0f32),
-                        .line = if props.single_line { self.mounted[idx].text.as_str() } else { "" },
-                        .px = props.single_line.select(px, 0u16),
-                    );
+                    .emit_shaped(self.shaper, self.atlas, txt, style, wrap, self.mounted[idx].inks, origin, tc, .raster_scale = raster_scale)! {
+                    e => return error GuiErr.FontFailed(e),
+                }
+            } else {
+                if snap or not props.single_line or not self.stream.reuse_line(txt, px, rect, props.text_align, dy, tc) {
+                    var tl = self.shaper.layout_text(self.atlas, txt, style, wrap, .raster_scale = raster_scale)! {
+                        e => return error GuiErr.FontFailed(e),
+                    }
+                    if props.single_line and tl.bounds().width > rect.width {
+                        px = (px.as(f32) * rect.width / tl.bounds().width).as(u16).max(1u16);
+                        tl = self
+                            .shaper
+                            .layout_text(self.atlas, self.mounted[idx].text.as_str(), TextStyle.new(px).with_direction(self.direction.*), 0.0f32)! {
+                            e => return error GuiErr.FontFailed(e),
+                        }
+                    }
+                    let text_origin = if props.single_line {
+                        let x = rect.x + (rect.width - tl.bounds().width) * f32_clamp(props.text_align, 0.0f32, 1.0f32);
+                        let baseline = (rect.center().y - dy + px.as(f32) * 0.36f32).round();
+                        Vec2.new(x, baseline - tl.line_at(0usize).baseline_y)
+                    } else {
+                        let ox = rect.x + f32_max(0.0f32, (rect.width - tl.bounds().width) * 0.5f32);
+                        let oy = rect.y + f32_max(0.0f32, (rect.height - tl.bounds().height) * 0.5f32);
+                        Vec2.new(ox, oy)
+                    }
+                    self
+                        .stream
+                        .emit_text(
+                            tl,
+                            props.snapped_text_dx match {
+                                dx? => Vec2.new(text_origin.x.round() + dx.as(f32), text_origin.y),
+                                null => text_origin,
+                            },
+                            tc,
+                            .offset_y = props.single_line.select(dy, 0.0f32),
+                            .line = if props.single_line { self.mounted[idx].text.as_str() } else { "" },
+                            .px = props.single_line.select(px, 0u16),
+                        );
+                }
+                let run = self.stream.text_count() - 1usize;
+                self.stream.text_run_at(run).set_inks(self.mounted[idx].inks);
             }
-            let run = self.stream.text_count() - 1usize;
-            self.stream.text_run_at(run).set_inks(self.mounted[idx].inks);
         }
 
         if props.clip_children {

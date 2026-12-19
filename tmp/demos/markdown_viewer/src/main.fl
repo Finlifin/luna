@@ -100,6 +100,43 @@ fn run_bench() -> i32 {
     0i32
 }
 
+-- Exercise the same label tree and snapped glyphs as the desktop reader.
+fn run_window_bench(scale: f32) -> i32 {
+    let cfg = window_config { title: "Silver Markdown", width: 1200u32, height: 800u32 }
+    let theme = Theme.from_colors(MarkdownTheme.reading_colors(.dark));
+    var app = SilverApp.new_wgpu_fallback(cfg, theme)! {
+        _ => return 30i32,
+    }
+    app.fit_surface((1200.0f32 * scale).round().as(u32), (800.0f32 * scale).round().as(u32))! {
+        _ => return 30i32,
+    }
+    var v = Viewer.new("Preview");
+    v.load_tab(.stress);
+    return 31i32 while v.md.doc.top_block_count() == 0usize;
+    for i in 0usize..132usize {
+        let forward = i < 72usize;
+        let start = std.time.Instant.now();
+        v.scroll_px(if forward { 36.0f32 } else { -36.0f32 });
+        var scope = viewer.Scope.new();
+        let tree = v.build_ui(scope.ref)# {
+            silver_gui.theme_ctx() => theme,
+        }
+        let root = scope.mount(v.ref, tree)# {
+            silver_gui.theme_ctx() => theme,
+        }
+        let _ = app.render_tree(root, null)! {
+            _ => return 32i32,
+        }
+        let us = start.elapsed().as_micros().as(u64);
+        if i >= 12usize {
+            std.fmt.println("frame {} {}", forward.select(0usize, 1usize), us)! {
+                _ => return 33i32,
+            }
+        }
+    }
+    0i32
+}
+
 fn run_window_snapshot(out_path: str, scroll_y: f32, with_selection: bool, light: bool, scale: f32) -> i32 {
     let cfg = window_config { title: "Silver Markdown", width: 1200u32, height: 800u32 }
     let theme = Theme.from_colors(MarkdownTheme.reading_colors(if light { .light } else { .dark }));
@@ -160,6 +197,7 @@ pub fn main() -> i32 {
     var backend: ?BackendKind = null;
     var trace = false;
     var bench = false;
+    var window_bench = false;
     var light = false;
     var select_demo = false;
     var scale = 1.0f32;
@@ -176,6 +214,7 @@ pub fn main() -> i32 {
             arg == "--vulkan" => backend = BackendKind.vulkan_native,
             arg == "--profile" => trace = true,
             arg == "--bench" => bench = true,
+            arg == "--bench-window" => window_bench = true,
             arg == "--scale" and i + 1usize < args.len() => {
                 i += 1usize;
                 scale = f32.from_str(args[i].as_str())! {
@@ -199,6 +238,9 @@ pub fn main() -> i32 {
         i += 1usize;
     }
 
+    if window_bench {
+        return run_window_bench(scale);
+    }
     if bench {
         return run_bench();
     }
