@@ -159,6 +159,7 @@ struct Editing {
 derive Clone, Copy, Debug, Eq for Editing;
 
 pub struct UiProps {
+    overlay: ?overlay.Policy = null,
     interaction: interaction.Interaction,
     editing: ?Editing,
     watch: ?u8,

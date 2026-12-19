@@ -255,6 +255,7 @@ pure fn props_visual_eq(a: UiProps, b: UiProps) -> bool {
         and a.elevated == b.elevated
         and same_visual(a.visual, b.visual)
         and opt_u32_eq(a.motion_slot, b.motion_slot)
+        and a.overlay == b.overlay
         and a.interaction == b.interaction
         and a.editing == b.editing
         and opt_u32_eq(a.snapped_text_dx, b.snapped_text_dx)
@@ -329,6 +330,8 @@ pub struct SilverApp {
     frame_budget: u64,
     subscriptions_changed: bool,
     retired_watches: DirtyMask,
+    dismissed_by: ?u32 = null,
+    return_to: ?u32 = null,
     keyboard_focus: bool = false,
     focused: ?NodeId,
     motion_dirty: bool,
@@ -755,6 +758,17 @@ impl SilverApp {
         }
 
         let restore = self.focused_tag();
+        let next_dialog: ?u32 = root_ui.props.overlay match {
+            .modal(tag)? => tag,
+            _ => null,
+        }
+        if next_dialog != self.dismissed_by.* {
+            if next_dialog matches _? {
+                if self.dismissed_by.* matches null {
+                    self.return_to.* = restore;
+                }
+            }
+        }
         let existing_root = self.root_node.*;
         if env_same and existing_root matches _? {
             let root_id = existing_root match {
@@ -790,6 +804,7 @@ impl SilverApp {
             if self.focused_tag() != restore or ((self.focused.* matches _?) and not self.enabled_in(self.focused.*.unwrap(), root_id)) {
                 self.restore_focus(restore);
             }
+            self.sync_dialog(next_dialog);
             return self.submit_scene(root_id, damage);
         }
 
@@ -826,6 +841,7 @@ impl SilverApp {
         let _ = self.scene.cull_viewport(root_id, Rect.new(0.0f32, 0.0f32, metrics.logical_width, metrics.logical_height));
 
         self.restore_focus(restore);
+        self.sync_dialog(next_dialog);
         self.submit_scene(root_id, damage)
     }
 
@@ -1402,7 +1418,26 @@ impl SilverApp {
         result
     }
 
+    fn sync_dialog(*self, next: ?u32) {
+        return while next == self.dismissed_by.*;
+        self.dismissed_by.* = next;
+        if next matches _? {
+            self.change_focus(null, true);
+            let _ = self.focus_next();
+        } else {
+            let target = self.return_to.*;
+            self.return_to.* = null;
+            self.restore_focus(target);
+        }
+    }
+
     fn focus_root(*self) -> ?NodeId {
+        if self.dismissed_by.* matches _? {
+            let root? = self.root_node.* else { return null; }
+            let base? = self.scene.first_child(root) else { return null; }
+            let barrier? = self.scene.next_sibling(base) else { return null; }
+            return self.scene.next_sibling(barrier);
+        }
         var cur = self.focused.*;
         while cur is id? do {
             return id while self.mounted[id.index()].props.interaction.scope.*;
@@ -1465,6 +1500,9 @@ impl SilverApp {
     }
 
     pub fn route_key(*self, key: DesktopKey, mods: KeyMod) -> KeyResponse {
+        if self.dismissed_by.* is tag? do {
+            return KeyResponse.activate(tag) while key == .escape;
+        }
         let root? = self.focus_root() else { return KeyResponse.unhandled; }
         var capture: ?u32 = null;
         var bubble: ?u32 = null;
@@ -1530,7 +1568,7 @@ impl SilverApp {
                 return KeyResponse.activate(tag) while self.enabled_in(id, root);
             }
         }
-        KeyResponse.unhandled
+        if self.dismissed_by.* matches _? { KeyResponse.consumed } else { KeyResponse.unhandled }
     }
 
     pub fn focus_tag(*self, tag: ?u32) {
@@ -2406,6 +2444,10 @@ impl SilverApp {
         let root = self.root_node.* match {
             r? => r,
             null => return null,
+        }
+        if self.mounted[root.index()].props.overlay.* matches .passive? {
+            let base? = self.scene.first_child(root) else { return null; }
+            return self.scene.hit_test(base, point);
         }
         if self.raster.gpu.* and self.stream.spring_count() > 0usize { self.hit_presented(root, point) } else { self.scene.hit_test(root, point) }
     }

@@ -226,6 +226,7 @@ pub fn main() -> i32 {
     if backend is choice? do {
         ui.use_renderer(choice);
     }
+    ui.enable_navigation();
     ui.profile_renderer(trace);
     ui.run()
 }
@@ -242,6 +243,11 @@ test demo_documents_mount_and_render_on_gpu {
     var v = Viewer.new("GPU");
     for tab in [viewer.DocTab.showcase, viewer.DocTab.architecture, viewer.DocTab.stress] {
         v.load_tab(tab);
+        if tab == viewer.DocTab.architecture {
+            v.menu = silver_gui.Vec2.new(1199.0f32, 799.0f32);
+        } else {
+            v.menu = null;
+        }
         var scope = viewer.Scope.new();
         let tree = v.build_ui(scope.ref)# {
             silver_gui.theme_ctx() => theme,
@@ -254,6 +260,12 @@ test demo_documents_mount_and_render_on_gpu {
                 assert(false);
                 return;
             },
+        }
+        if tab == viewer.DocTab.architecture {
+            let row = app.rect_of_tag(60002u32).unwrap();
+            assert(app.hit_test_tag(row.center()) == 60002u32);
+            assert(app.hit_test_tag(silver_gui.Vec2.new(20.0f32, 20.0f32)) == 60000u32);
+            assert(app.focused_tag() == 60002u32);
         }
         assert(frame.instanced_draw_calls == 1u32);
         assert(frame.instanced_sdf_count > 10usize);

@@ -74,6 +74,7 @@ pub enum Command {
     copy_selection,
     select_all,
     clear_selection,
+    dismiss,
 }
 
 derive Clone, Copy for Command;
@@ -86,6 +87,7 @@ pure fn px(n: f32) -> Dimension = Dimension.px(if n < 0.0f32 { 0.0f32 } else { n
 pure fn abs_f32(x: f32) -> f32 = if x < 0.0f32 { 0.0f32 - x } else { x }
 
 pub struct Viewer {
+    menu: ?Vec2 = null,
     tab: DocTab,
     md: MarkdownView,
     dark: bool,
@@ -242,6 +244,7 @@ impl Viewer {
         -- Snapshot `self` fields and build the exact GPU-projected `MarkdownView`
         -- BEFORE registering actions on `scope` (satisfies two-graph aliasing!).
         let tab = self.tab.*;
+        let anchor = self.menu.*;
         let dark = self.dark.*;
         let accent_idx = self.accent_idx.*;
         let has_sel = self.md.has_selection();
@@ -349,7 +352,14 @@ impl Viewer {
 
         let main_pane = vbox { width: px(MAIN_W), height: px(WINDOW_H), flex_shrink: 0.0f32, bg: linear_rgb(p.surface), doc_view, status_bar }
 
-        hbox { width: px(WINDOW_W), height: px(WINDOW_H), bg: linear_rgb(p.surface), sidebar, main_pane }
+        let base = hbox { width: px(WINDOW_W), height: px(WINDOW_H), bg: linear_rgb(p.surface), sidebar, main_pane }
+        let at? = anchor else { return base; }
+        var menu = silver_widgets.Menu.new(p, 194.0f32);
+        menu.item("Copy", silver_gui.Action { id: scope.action(60001u32, .copy_selection), enabled: has_sel })#;
+        menu.item("Select all", silver_gui.Action { id: scope.action(60002u32, .select_all) })#;
+        menu.item("Clear selection", silver_gui.Action { id: scope.action(60003u32, .clear_selection), enabled: has_sel })#;
+        menu.item(if dark { "Light mode" } else { "Dark mode" }, silver_gui.Action { id: scope.action(60004u32, .toggle_dark) })#;
+        menu.popup(base, silver_gui.Size.new(WINDOW_W, WINDOW_H), silver_gui.Rect.new(at.x, at.y, 0.0f32, 0.0f32), scope.action(60000u32, .dismiss))
     }
 }
 
@@ -373,6 +383,17 @@ impl MountableView<Change, Command> for Viewer {
     }
 
     fn receive(*self, event: WidgetEvent, win: *DesktopWindow, scope: *Scope) -> bool {
+        if event is .context_menu(_, at) do {
+            self.menu.* = at;
+            self.dragging.* = false;
+            scope.refresh();
+            return true;
+        }
+        if self.menu.* matches _? {
+            return true while not (event matches .action(_));
+            self.menu.* = null;
+            scope.refresh();
+        }
         event match {
             .pointer_down(pt) => {
                 -- Start text selection when pressing inside the Markdown canvas area.
@@ -451,6 +472,7 @@ impl MountableView<Change, Command> for Viewer {
             .action(tag) => {
                 if scope.message(tag) is cmd? do {
                     cmd match {
+                        .dismiss => {},
                         .select_doc(tab) => {
                             self.load_tab(tab);
                             scope.refresh();

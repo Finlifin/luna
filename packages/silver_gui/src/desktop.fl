@@ -578,6 +578,7 @@ where
                         }
                     },
                     .mouse_wheel(amount) => {
+                        continue while app.dismissed_by.* matches _?;
                         continue while scroll_pointer.held matches _?;
                         if scroll_pointer.point is point? do {
                             var chain = WheelChain.at(app, point, -amount.*.as(f32) * 56.0f32);
@@ -594,7 +595,7 @@ where
                     .key_down(key, mods) => {
                         blink_at = 0u64;
                         app.show_caret(true);
-                        if self.keyboard_navigation.* {
+                        if self.keyboard_navigation.* or (app.dismissed_by.* matches _?) {
                             app.route_key(key.*, mods.*) match {
                                 .activate(tag) => {
                                     queue.post(routes.target(queue.ref, tag), WidgetEvent.action(tag));
@@ -626,6 +627,7 @@ where
                         queue.post(root, WidgetEvent.desktop_key(key.*, mods.*));
                     },
                     .text_input(s) => {
+                        continue while app.dismissed_by.* matches _?;
                         blink_at = 0u64;
                         app.show_caret(true);
                         for ch in s.as_str().chars() {

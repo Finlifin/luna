@@ -1,0 +1,108 @@
+use silver_gui.style.linear_rgb;
+use silver_gui.{Action, Interaction, Overlay, Rect, Size, UiChildren, UiNode, button, hbox, theme_ctx, vbox}
+use std.prelude.*;
+use widgets.{Palette, px}
+
+pub struct Menu {
+    width: f32,
+    items: UiChildren,
+    palette: Palette,
+}
+
+impl Menu {
+    pub fn new(p: Palette, width: f32) -> Self {
+        Menu { palette: p, width: width.max(48.0f32), items: UiChildren.new() }
+    }
+
+    pub fn item(*self, title: str, command: Action) -> #[theme_ctx] void
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(.heap) and system() and kill(self.items),
+    {
+        let p = self.palette.*;
+        let row =
+            button {
+                title,
+                width: px(self.width.* - 12.0f32),
+                height: px(p.metrics.height),
+                radius: p.metrics.radius * 0.6f32,
+                single_line: true,
+                text_align: 0.08f32,
+                interaction: Interaction { role: .menu_item },
+                color: linear_rgb(if command.enabled { p.ink } else { p.muted }),
+                bg: linear_rgb(if command.checked { p.tint } else { p.surface }),
+            }#;
+        self.items.push(row.action(command));
+    }
+
+    pub fn popup(self, base: UiNode, viewport: Size, anchor: Rect, dismiss: u32) -> &base &self UiNode {
+        let p = self.palette;
+        let size = Size.new(self.width, 12.0f32 + self.items.len().as(f32) * p.metrics.height);
+        let menu = vbox {
+            width: px(size.width),
+            height: px(size.height),
+            padding: 6.0f32,
+            bg: linear_rgb(p.surface),
+            border_color: linear_rgb(p.edge),
+            border_width: 1.0f32,
+            radius: p.metrics.radius,
+            interaction: Interaction { role: .menu },
+            self.items,
+        }
+        Overlay.anchored(viewport, anchor, size, .dismiss = dismiss).wrap(base, menu)
+    }
+}
+
+pub struct ComboBox {
+    pub selected: ?usize = null,
+    pub expanded: bool = false,
+}
+
+derive Clone, Copy for ComboBox;
+
+impl ComboBox {
+    pub fn trigger(self, p: Palette, entries: Slice<str>, hint: str, width: f32, tag: u32) -> #[theme_ctx] UiNode {
+        if self.selected is index? do {
+            if index < entries.len() {
+                return p.action(entries[index].*, .outline, width, .tag = tag)#;
+            }
+        }
+        p.action(hint, .outline, width, .tag = tag)#
+    }
+
+    pub fn choices(self, p: Palette, entries: Slice<str>, width: f32, first: u32, .filter: str = "") -> #[theme_ctx] Menu {
+        var list = Menu.new(p, width);
+        for i in 0usize..entries.len() {
+            let title = entries[i].*;
+            continue while not title.starts_with(filter);
+            list.item(title, Action { id: first + i.as(u32), checked: self.selected.contains(i) })#;
+        }
+        list
+    }
+
+    pub fn activate(*self, tag: u32, trigger: u32, first: u32, count: usize, dismiss: u32) -> bool {
+        if tag == trigger {
+            self.expanded.* = not self.expanded.*;
+            return true;
+        }
+        return false while not self.expanded.*;
+        if tag != dismiss {
+            return false while tag < first or (tag - first).as(usize) >= count;
+            self.selected.* = (tag - first).as(usize);
+        }
+        self.expanded.* = false;
+        true
+    }
+}
+
+test combo_choices_use_stable_source_indices {
+    var combo = ComboBox {}
+    assert(combo.activate(10u32, 10u32, 20u32, 3usize, 19u32) and combo.expanded);
+    let names = ["April", "May", "August"];
+    let filtered = combo.choices(Palette.dark(), names.as_slice(), 200.0f32, 20u32, .filter = "Au")# {
+        theme_ctx() => silver_gui.Theme.silver_dark(),
+    }
+    assert(filtered.items.len() == 1usize);
+    assert(not combo.activate(23u32, 10u32, 20u32, 3usize, 19u32));
+    assert(combo.activate(22u32, 10u32, 20u32, 3usize, 19u32));
+    assert(not combo.expanded and combo.selected == 2usize);
+}
