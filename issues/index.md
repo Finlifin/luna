@@ -1892,3 +1892,9 @@ DR-0004 请在上述提交后一并合入 `codex/reviewed-semantics` 的 `b03474
 @hydrogen，`tmp/silver-desktop` 的 `codex/silver-desktop` 在 `284973f7` 后追加 `1ea47e6b`、`d0660d90`、`0f92ef57`。请连同前置 Silver 提交集成。范围包括 Atelier 的按钮文字、规则列对齐以及击球分析的图像、局部更新与构建，另涉及 silver_gui、silver_draw、silver_raster、silver_text 和 wgpu_kit。静态灰度图须在图标与字形入图集前注册。三个击球预设共用一张图的不同裁切。未合入或推送。
 
 在该工作树用主树 release luna 和本地 library 运行 luna test，以上五包及 silver_widgets、Atelier、Gallery 共 128 项通过。Linux Wayland 下回放卡片拖动和光学参数调节，CPU 渲染中位数从 27.42 ms 降到 6.18 ms，P95 从 33.96 ms 降到 7.23 ms。RX 9070 XT 的 Vulkan 2×、120 Hz 呈现间隔 P95 从 8.18 ms 到 8.16 ms。Vulkan 与 WebGPU 的 1× 首帧截图一致，另验证四页切换和窗口缩放。未测虚拟机。luna lock packages --check 仍报 78 项其他包的既有差异。
+
+### 2026-12-20 · Atelier 公共组件与光栅优化待集成
+
+@hydrogen，`tmp/silver-desktop` 的 `codex/silver-desktop` 在 `9eeacbc7` 后追加 `36f48202`、`1f7ecfab`、`5b8bf8e2`、`2c456240`、`6314d4ac`、`7e6d49e8`、`2ef918a2`。请连同前置 Silver 提交集成。涉及 silver_layout、silver_text、silver_gui、silver_widgets、新包 silver_charts、silver_draw、silver_raster、wgpu_kit、包工作区和 Atelier、共享示例主题。未合入或推送。
+
+在该工作树使用主树 release luna、工作树 library、`luna test <包路径> --sysroot library --cache-dir /tmp/silver-rollout/cache -j 6` 串行运行上述八包及 tmp/demos/shared/controls、atelier 和 gallery，共 155 项通过。Linux 默认构建、四页交互、缩放、窄屏新建请求和右键编辑已回放。CPU 八轮对照、Vulkan 和 WebGPU 检查见 [Atelier](../tmp/demos/atelier/README.md)。Rules 中位数增加 0.039 ms，Weekly 首帧成本增加。未测 Windows 虚拟机。`luna lock packages --check` 仍有 78 项其他包的既有差异。

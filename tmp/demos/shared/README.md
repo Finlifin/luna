@@ -2,10 +2,10 @@
 
 Copyright (c) 2026 Finlifin · [MPL-2.0](../../../LICENSE)
 
-两个示例主题包都在 tmp/demos。Silver 的默认主题保持原状。DesktopSession 对可操作控件提供悬停和按下高亮，使用 motion_slot 的控件自行绘制反馈。UiNode.transition_visual 在状态变更时用 160 ms 过渡颜色和偏移，BindingSet.set_reduced_motion 可关闭过渡。
+示例通过两个适配包复用 Silver 的配色和交互。DesktopSession 对可操作控件提供悬停和按下高亮，使用 motion_slot 的控件自行绘制反馈。UiNode.transition_visual 在状态变更时用 160 ms 过渡颜色和偏移，BindingSet.set_reduced_motion 可关闭过渡。
 
 - [style](style/src/lib.fl) 只存放颜色、圆角与弹簧参数。Studio 可以单独引用它。
-- [controls](controls/src/lib.fl) 根据阅读器的明暗配色生成主题，提供悬停、按压、分批入场与短暂变色反馈。自绘工具栏只对填色做动画，命中区域保持原位。
+- [controls](controls/src/lib.fl) 转出 [silver_gui.feedback](../../../packages/silver_gui/src/feedback.fl) 的配色和按压反馈，另外提供示例用的分批入场与短暂变色反馈。自绘工具栏只对填色做动画，命中区域保持原位。
 - Gallery、CSV 和 Maya 复用现有的 silver_widgets.EditBuffer。Studio 查找框使用 silver_editor.Editor，保留网格命中和独立历史。终端交互仍由相应会话处理。
 
 ## 试用顺序
