@@ -273,6 +273,12 @@ where
     quote alloc: lift *A,
     D :- Allocator,
     quote diag_alloc: lift *D,
+    outcomes
+        modify(items)
+            and read(sources, .heap, .external)
+            and write(.heap, .external)
+            and kill(items.ref.*, .heap, .external)
+            and system(),
 {
     items
         .sort_by(

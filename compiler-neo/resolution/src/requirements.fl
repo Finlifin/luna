@@ -353,6 +353,13 @@ where
                 {
                     self.open_qualifier.* = ImplRequirement.test_type(raw, axis);
                 }
+                if overlay.abstract_head(tag) {
+                    return while self.ptc.*.proven_type_pred(pool, raw, code);
+                    return error TrialErr.Rejected while self
+                        .ptc
+                        .*
+                        .proven_type_pred(pool, raw, code +% 0x80000000u32);
+                }
                 return error TrialErr
                     .Failed(
                         .unresolved_requirement(.unprovable),

@@ -25,7 +25,8 @@ fn sample_wait_goal(wait_key: WaitKey, observed: *u64) -> #await_fact GoalStep {
 }
 
 test algebraic_effect_local_suspend_and_resume_on_bounded_stack_pool {
-    var pool = BoundedStackPool<16384usize>.new(4usize)! {
+    -- Pool outlives the local delimited continuation resumed in this test.
+    var pool = unsafe { BoundedStackPool<16384usize>.new(4usize) }! {
         _ => std.panic.panic("pool init failed"),
     }
     var observed: u64 = 0u64;

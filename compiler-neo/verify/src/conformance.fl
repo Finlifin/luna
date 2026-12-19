@@ -161,7 +161,7 @@ fn check_bounds(resources: *ResourceGraph, contract: *Draft, root: ExprId) -> !V
     let required = contract.facts.as_slice();
     for i in 0usize..resources.obligations.len() {
         let obligation = resources.obligations.get(i).unwrap();
-        if obligation.action == .drop_outcomes {
+        if obligation.action matches .drop_outcomes or .trait_effect {
             return error VerifyErr
                 .TraitContract(
                     passes.MemoryIssue { id: root, fact: obligation, declaration: resources.requirement.* },

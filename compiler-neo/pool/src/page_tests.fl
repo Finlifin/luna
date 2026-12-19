@@ -58,7 +58,7 @@ struct LaneJob {
     group: u32,
 }
 
-impl Send for LaneJob {}
+unsafe impl Send for LaneJob {}
 
 impl Task for LaneJob {
     fn run(self, worker: usize) -> Control {
@@ -107,7 +107,7 @@ struct MountJob {
     lane: u8,
 }
 
-impl Send for MountJob {}
+unsafe impl Send for MountJob {}
 
 impl Task for MountJob {
     fn run(self, worker: usize) -> Control {

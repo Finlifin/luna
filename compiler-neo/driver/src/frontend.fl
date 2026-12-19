@@ -53,27 +53,29 @@ fn dump(path: str, source: str, stage: DumpStage) -> !DriverErr DriverResponse<>
         _ => return error DriverErr.CompilationFailed,
     }
 
-    var pool = StringPool<>.new();
     var diagnostics = Vec<CompilerDiag<>>.new();
-    var tokens = scan<map.ref, file>(pool.ref, diagnostics.ref)! {
-        _ => return error DriverErr.CompilationFailed,
-    }
-
-    var tree = parse(tokens.ref, pool.ref, diagnostics.ref);
     var out = String<>.new();
-    stage match {
-        .ast =>
-            dump_ast_sexpr(tree.ref, tokens.ref, pool.ref, out.ref)! {
-                _ => return error DriverErr.CompilationFailed,
+    do {
+        var pool = StringPool<>.new();
+        var tokens = scan<map.ref, file>(pool.ref, diagnostics.ref)! {
+            _ => return error DriverErr.CompilationFailed,
+        }
+
+        var tree = parse(tokens.ref, pool.ref, diagnostics.ref);
+        stage match {
+            .ast =>
+                dump_ast_sexpr(tree.ref, tokens.ref, pool.ref, out.ref)! {
+                    _ => return error DriverErr.CompilationFailed,
+                },
+
+            .hir => {
+                if not has_errors(diagnostics.ref) {
+                    out = lowering.dump_hir(tree.ref, pool.ref, diagnostics.ref)!;
+                }
             },
 
-        .hir => {
-            if not has_errors(diagnostics.ref) {
-                out = lowering.dump_hir(tree.ref, pool.ref, diagnostics.ref)!;
-            }
-        },
-
-        _ => return error DriverErr.InvalidRequest,
+            _ => return error DriverErr.InvalidRequest,
+        }
     }
     if not out.is_empty() and not out.as_str().ends_with("\n") {
         out.push_str("\n");
@@ -149,7 +151,15 @@ fn same_report(a: *CompilerDiag<>, b: *CompilerDiag<>) -> bool {
     true
 }
 
-fn finish_diagnostics(items: *Vec<CompilerDiag<>>, sources: *SourceMap<>) {
+fn finish_diagnostics(items: *Vec<CompilerDiag<>>, sources: *SourceMap<>)
+where
+    outcomes
+        modify(items)
+            and read(sources, .heap, .external)
+            and write(.heap, .external)
+            and kill(items.buffer(), .heap, .external)
+            and system(),
+{
     sort_diagnostics(items.as_slice(), sources);
     var kept = 0usize;
     for i in 0usize..items.len() {

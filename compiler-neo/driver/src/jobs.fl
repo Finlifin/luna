@@ -52,7 +52,7 @@ struct Pending {
 
 derive Clone, Copy for Pending;
 
-impl Send for Job {}
+unsafe impl Send for Job {}
 
 impl Task for Job {
     fn run(self, worker: usize) -> Control {

@@ -357,7 +357,7 @@ struct InternBatch {
     target: *SemanticPool<>,
 }
 
-impl Send for InternBatch {}
+unsafe impl Send for InternBatch {}
 
 impl Task for InternBatch {
     fn run(self, worker: usize) -> Control {

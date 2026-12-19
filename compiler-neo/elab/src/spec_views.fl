@@ -899,21 +899,24 @@ fn actual(
 fn applied_spec(
     state: *Expressions<fc, OwnerPhase>,
     resolved: Invocation,
-) -> !ElabErr Invocation where quote fc: *Fcu, OwnerPhase: Type {
-    let instance? = state.unit.*.spec_instance.* else { return resolved; }
+) -> !ElabErr Tuple<Invocation, bool> where quote fc: *Fcu, OwnerPhase: Type {
+    let instance? = state.unit.*.spec_instance.* else { return (resolved, false); }
     let (iface, implementation) = instance;
     let body = state.unit.*.body.body;
     let target = BodyExprView<.body = body> { id: resolved.target }
     let .call(.method { iface: protocol, subject, interface_arguments, ... }) = target else {
-        return resolved;
+        return (resolved, false);
     }
-    return resolved while protocol != iface
+    return (
+        resolved,
+        false,
+    ) while protocol != iface
         or subject.has_runtime_env()
         or fc.pool.tag_of(subject.core) != RawTermTag.rigid_type
         or fc.pool.data_of(subject.core) != iface.raw_u32();
     let source = state.input.*.for_decl(resolved.func).ok_or(ElabErr.InvalidDeclaration)!;
     let required = source.owner(resolved.func).ok_or(ElabErr.InvalidDeclaration)!;
-    return resolved while not required.modifiers.is_spec;
+    return (resolved, false) while not required.modifiers.is_spec;
     let caller = state.unit.*.owner.*;
     var binder =
         sigs.Binder.open(fc, state.input.*.for_decl(caller).ok_or(ElabErr.InvalidDeclaration)!, caller)!;
@@ -921,14 +924,17 @@ fn applied_spec(
     scope.frames = binder.ref.outer_frames();
     let application = scope.ref.nominal(iface)!;
     let count = fc.pool.extra_slice(application).len_usize().saturating_sub(2usize);
-    return resolved while interface_arguments.len_usize() != 2usize * count;
+    return (resolved, false) while interface_arguments.len_usize() != 2usize * count;
     for i in 0usize..count {
         let at = interface_arguments.start_usize() + i * 2usize;
-        return resolved while fc.pool.extra_word(application, i + 2usize) != body.extra_slice()[at].*
+        return (
+            resolved,
+            false,
+        ) while fc.pool.extra_word(application, i + 2usize) != body.extra_slice()[at].*
             or body.extra_slice()[at + 1usize].* != luna_pool.RuntimeEnvId.empty.raw_u32();
     }
 
-    let selected? = binder.ref.member(implementation, required.name) else { return resolved; }
+    let selected? = binder.ref.member(implementation, required.name) else { return (resolved, true); }
     let file = state.input.*.for_decl(selected).ok_or(ElabErr.InvalidDeclaration)!;
     let supplied = file.owner(selected).ok_or(ElabErr.InvalidDeclaration)!;
     return error ElabErr.InvalidDeclaration while not supplied.modifiers.is_spec or supplied.body.is_none();
@@ -936,7 +942,7 @@ fn applied_spec(
     call.func = selected;
     call.implementation = implementation;
     state.unit.*.used_spec_override.* = true;
-    call
+    (call, true)
 }
 
 -- The invocation already identifies the selected member, including an
@@ -945,8 +951,22 @@ fn effect_result(
     state: *Expressions<fc, OwnerPhase>,
     value: ExprId,
 ) -> !ElabErr ExprId where quote fc: *Fcu, OwnerPhase: Type {
-    let resolved? = invocation(state.unit.*.body.body, value) else { return value; }
-    let call = applied_spec(state, resolved)!;
+    let body = state.unit.*.body.body;
+    let resolved? = invocation(body, value) else { return value; }
+    let (call, bound_to_instance) = applied_spec(state, resolved)!;
+    if not bound_to_instance {
+        let site = BodyExprView<.body = body> { id: value }
+        if site is .call_witness(w) do {
+            let witness = body.witness_of(w.witness).ok_or(ElabErr.InvalidCall)!;
+            if
+                (witness.kind matches .caller_assumption(_))
+                    and not luna_pool
+                        .closed_identity(fc.pool, witness.subject.core, .env = witness.subject.env)
+            {
+                return value;
+            }
+        }
+    }
     let file? = state.input.*.for_decl(call.func) else { return value; }
     let owner = file.owner(call.func).ok_or(ElabErr.InvalidDeclaration)!;
     return value while not owner.modifiers.is_spec;
@@ -1163,7 +1183,7 @@ fn referent(
     value: ExprId,
 ) -> !ElabErr ExprId where quote fc: *Fcu, OwnerPhase: Type {
     let resolved? = invocation(state.unit.*.body.body, value) else { return value; }
-    let call = applied_spec(state, resolved)!;
+    let (call, _) = applied_spec(state, resolved)!;
     let file? = state.input.*.for_decl(call.func) else { return value; }
     let owner = file.owner(call.func).ok_or(ElabErr.InvalidDeclaration)!;
     return value while not owner.modifiers.is_spec;

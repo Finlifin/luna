@@ -34,16 +34,16 @@
 
 在 Wave 7 中，未打四份补丁的原始 `library` 报 `E7308 × 19`、`E7306 × 1`、`E7302 × 2`；打补丁后 M1 0 错，M2 六包在测试运行前共报 108 条错误：
 
-| 里程碑 / 目标 | Wave 7 (`667cd02f4`, 带 4 补丁) 错误数 | 当前 `dev` HEAD（合入 `silver-desktop` 后）实测错误数 | 主要诊断码与根因分类 |
+| 里程碑 / 目标 | Wave 7 (`667cd02f4`, 带 4 补丁) 错误数 | 当前 `dev` HEAD（Stage-0 `7530f071` + Batch A–D 后）实测错误数 | 主要诊断码与根因分类 |
 |---|---:|---:|---|
-| M1: `hello_std.fl` (`--sysroot library`) | 0（原样 22） | *待 `[silver-merged]` 后实测* | *待实测* |
-| M2: `packages/index_vec` | 4 | *待 `[silver-merged]` 后实测* | *待实测* |
-| M2: `packages/hash_kit` | 1 | *待 `[silver-merged]` 后实测* | *待实测* |
-| M2: `packages/source_map` | 6 | *待 `[silver-merged]` 后实测* | *待实测* |
-| M2: `packages/soa_kit` | 51 | *待 `[silver-merged]` 后实测* | *待实测* |
-| M2: `packages/diagnostic` | 13 | *待 `[silver-merged]` 后实测* | *待实测* |
-| M2: `packages/llvm_kit` | 33 | *待 `[silver-merged]` 后实测* | *待实测* |
-| M3: `compiler-neo --workspace` | *待测* | *待 M1/M2 清零或大幅收敛后实测* | *待实测* |
+| M1: `hello_std.fl` (`--sysroot library`) | 0（原样 22） | 33（全部来自单文件解析阻塞） | `E2002 × 14, E2001 × 11, E2004 × 5, E2003 × 2, E4004 × 1`：仅 `library/meta/deriving/runtime/clone.fl:66,67,72,90` 使用 DR-0021 新增的 `unsafe < src: *Self |- Any >` 不安全代码引用类型语法，`compiler-neo/syntax` 尚未支持，导致 `meta` 模块解析阶段即中止，尚未进入 `std`/M2 语义阶段 |
+| M2: `packages/index_vec` | 4 | 33（同 M1 sysroot 解析阻塞） | 同 M1（`clone.fl` 33 条，0 条来自 `index_vec`；待补齐 `unsafe < ctx |- T >` 语法后重测语义阶段） |
+| M2: `packages/hash_kit` | 1 | 33（同 M1 sysroot 解析阻塞） | 同 M1（0 条来自 `hash_kit`） |
+| M2: `packages/source_map` | 6 | 33（同 M1 sysroot 解析阻塞） | 同 M1（0 条来自 `source_map`） |
+| M2: `packages/soa_kit` | 51 | 33（同 M1 sysroot 解析阻塞） | 同 M1（0 条来自 `soa_kit`） |
+| M2: `packages/diagnostic` | 13 | 33（同 M1 sysroot 解析阻塞） | 同 M1（0 条来自 `diagnostic`） |
+| M2: `packages/llvm_kit` | 33 | 33（同 M1 sysroot 解析阻塞） | 同 M1（0 条来自 `llvm_kit`） |
+| M3: `compiler-neo --workspace` | *待测* | *待 `unsafe < ctx |- T >` 语法落地并清零 M1 后实测* | *待实测* |
 
 > **注意**：`ca8d9d1e` 已明确说明 `issues/0423-empty-carried-record/{vec-contract.patch,deque-contract.patch}` 在 Stage-0 侧暂缓应用（因部分调用方传递真携带类型如 `String`/`ReadyRoot`），因此合入后的 `library/` 已包含 `0419`、`0422` 与 `1c5d7311`，但不包含 `vec-contract.patch`/`deque-contract.patch`；实测 M1 时需区分 `vec`/`deque` 既有契约与本次新增诊断。
 
@@ -66,7 +66,21 @@ timeout 600 ./target/release/luna build compiler-neo/luna --sysroot library --ca
 | **Stage-0 Bug 5** | 18 | `E2271` | `luna_hir` 内 `derive SoaRecord for Link` 经 `packages/soa_kit/src/record.fl:115` 调 `meta.structs.field_ptr(src_ptr, sym)` 时，可见性检查误用 `soa_kit` 而非 `derive` 站点的 `luna_hir` 包，拒绝访问同包私有字段。复现：`./target/release/luna check compiler-neo/hir --sysroot library -j 4`。 | Stage-0 (`meta.structs.field_ptr` / derive 可见性) |
 | **合法迁移项** | ~150（`E2001` × 112 + 级联 `E2266` × 100 + `E7301`/`E7302`/`E7304`/`E7306`/`E7403`/`E2202`） | `E2001`、`E7301` 等 | `DR-0021` 要求 `impl Send`/`Sync` 改为 `unsafe impl`（分布在 `compiler-neo/{base,syntax,hir,pool,fcu,driver,...}`，级联导致 `DenseDeclTable`/`ComptimeMemo`/`Scheduler` 字段缺失 `E2266`）；`packages/index_vec/src/primary.fl:159` `case :within_cap` 缺 `value'drop_outcomes`；`compiler-neo/body_ir/src/tests.fl:715` `quote` 需稳定绑定 `let snap = body`；`compiler-neo/{base,body_ir,fcu,pool,resolve,driver,iir/src/cgu.fl}` 若干显式 `outcomes`/借用契约更新。 | `compiler-neo/` + `packages/index_vec/` |
 
-> 以上五项 Stage-0 / `library/` 缺陷已按协作协议以 `@coordinator [stage0-bug]` 上报，待 Stage-0 修复并刷新 `./target/release/luna` 后，立即重跑 Batch 0 完成 Stage-1 M1/M2 实测并推进 Batch 1–3。
+> 以上五项 Stage-0 / `library/` 缺陷（及 Bug 6 `PatView::Observe`）已在 Stage-0 `7530f071` 全部修复并刷新 `./target/release/luna`。
+
+### 2.3 Stage-0 `7530f071` 全工作区验证与 Stage-1 M1/M2 实测结果
+
+在 Stage-0 `7530f071`（`./target/release/luna`，可用内存 `24,283–24,866 MiB`，`-j 4`，`timeout 600`）上完成全量验证：
+
+1. **格式校验（`fmt --check`）**：`packages/index_vec/src/primary.fl` 与全部 17 个 `compiler-neo` 包 **0 diff**。
+2. **Stage-0 全工作区检查（`check compiler-neo --workspace --sysroot library -j 4`）**：**17/17 包通过，0 错误**（858 → 0）。
+3. **Stage-0 单元测试**：
+   - `packages/index_vec`：**10 passed, 0 failed**。
+   - `compiler-neo --workspace`：**17/17 包全部通过，1482 passed, 0 failed, 0 filtered**（含修复的 3 项回归：`elab/src/spec_views.fl` 在 `effect_result` 中先执行 `applied_spec` 识别 `spec_instance` 绑定再对非实例化 `caller_assumption` 保留符号 `call_witness`，修复 `effect_overrides_apply_only_to_the_trait_method_being_checked` 与 `concrete_calls_use_the_selected_spec_effect_without_inventing_writes`；`verify/src/{call_projections.fl,memory_effects.fl}` 从 `call_projections.instantiate` 精确传回 `(inst_no_sync, inst_no_free)`，仅对已声明 `.call_outcomes`/`.drop_outcomes` 投影的契约按实例化结果恢复 `no_sync`/`no_free`，既修复 `projected_closure_result_uses_its_checked_region` 又杜绝私有推断函数误放宽）。
+4. **Stage-1 构建**：`./target/release/luna build compiler-neo/luna --sysroot library -j 4 -o /tmp/luna-neo-fe2-stage1` **成功（exit 0，48.4 MB）**。
+5. **Stage-1 M1/M2 实测（`/tmp/luna-neo-fe2-stage1 check ... --sysroot library -j 4 --max-diagnostics 500 --format json`）**：
+   - 全部 7 个目标（M1 `hello_std.fl` + M2 六包）均在 sysroot `meta` 包解析阶段报相同的 **33 条诊断**（`E2002 × 14, E2001 × 11, E2004 × 5, E2003 × 2, E4004 × 1`），**100% 源自单文件 `library/meta/deriving/runtime/clone.fl:66,67,72,90`**（其余 `builtin`/`meta`/`build`/`attrs`/`std`/`verification` 全量文件零解析错误）。
+   - **唯一解析阻塞根因**：`library/meta/deriving/runtime/clone.fl` 使用了 DR-0021 新增的不安全代码引用类型语法 `unsafe < src: *Self |- Any >`，而 `compiler-neo/{syntax,hir,pool,elab,comptime}` 尚未支持 `unsafe` 修饰的 code-quote 类型（`unsafe < ctx |- T >`）。下一批次补齐 `unsafe < ctx |- T >` 前中端通路后即可完整打通 M1/M2 语义阶段实测。
 
 ---
 
@@ -112,6 +126,30 @@ timeout 600 ./target/release/luna build compiler-neo/luna --sysroot library --ca
 
 ### Batch 3 — M3 工作区检查推进与回归固化
 - 运行 Stage-1 `check compiler-neo --workspace --sysroot library -j 4` 测量 M3 误差收敛，将新增回归全部沉淀到对应 `compiler-neo/{elab,resolution,verify,hir,iir}/src/*tests*.fl`。
+
+## 4. 已落地的对齐实现（待 Stage-0 构建槽实测与 M1/M2 验收）
+
+在 `stage0-fixer` 完成 Stage-0 6 个回归与健全性修复（#65，`@verifier` #66 通过）期间，已完成以下纯编辑对齐与迁移：
+
+1. **DR-0021 / `#0422` / 内存契约迁移（Stage-0 构建清零，858 → 0 目标）**：
+   - 全工作区 113 处 `impl Send`/`Sync` → `unsafe impl Send`/`Sync`（含 `backend_llvm` 4 处授权补丁、`Binding`/`Entry` `Sync`），37 处 `unsafe` 调用包装（`RwLock` guard `as_ptr`/`get_mut`、`OnceLock.{take,get_or_try_init}`、`BoundedStackPool.new`）。
+   - `packages/index_vec/src/primary.fl` 补齐 `try_push`/`push` 的 `value'drop_outcomes`；`base`/`pool`/`body_ir`/`resolve`/`fcu`/`verify`/`iir`/`driver` 补齐显式 `outcomes` 与借用作用域（含 `iir/src/opt_tests.fl` `do { ... }` 词法作用域；触发的 Stage-0 `PatView::Observe` 借用泄漏 Bug 6 已在 #65 修复）。
+2. **Batch A（`#65` Bug 1 & Bug 3 + P8）**：
+   - `resolution/src/{ptc.fl,requirements.fl}` + `elab/src/{infra_contracts.fl,operators.fl}`：新增 `PtcSolver.proven_type_pred`，在 `provide_trait` 中传播 trait `requires` 谓词子句，支持 `Type.predicates.is_integer`/signed/unsigned/float 的 PTC 证明与拒绝（覆盖 `SizedInt` 算术/转换与 `Copy`/`Clone` 推导）。
+   - `elab/src/{operators.fl,expr_methods.fl,expr_overloads.fl}`：递归 `projects_packed_field` 守卫（显式 `.ref` 与 `*self` 自动借用报 `E2211`），`invoke_operator` 将 `Copy` packed 字段物化为对齐临时量（非 `Copy` 仍报 `E2211`）；`==`/`!=` 在 `.comptime_phase` 通过 `overlay.lookup(.comptime_trait(iface))` 切换 `ComptimeEq`；`operators.fl` 补齐双侧 `.variant`/`.group.variant`/`.variant(args)` 上下文简写。
+3. **Batch B（P1、P3、P4、P7）**：
+   - `resolution/src/fields.fl` + `elab/src/closures.fl`：抽象 `%c pure fn` 判为无析构（非纯 `%c fn` 保持保守 `unresolved`），`pure_function` 目标捕获可析构值报 `E2202`。
+   - `elab/src/expr_type_app.fl`：`quoted_input` 允许非 `lift` 名义 `quote` 参数域并严格校验载体类型（#0424）。
+   - `elab/src/patterns.fl`：`error_pattern` 支持 `deferred_error_result`（`*!DecideAllocErr(...) T`）并对借用多错误通配绑定显式报 `E2236`。
+   - `base/src/modifiers.fl`（2B packed `is_mutable`/`is_negative`）+ `syntax/src/parse_item.fl` + `elab/src/infra_impls.fl` + `verify/src/graphs.fl`：支持 `static var` 解析与 DR-0016 不可变 `static` 只读判定，以及 `impl !Trait` 解析与正向候选过滤。
+4. **Batch C（P5 & P6）**：
+   - `fcu/src/{decl_table.fl,decl_columns.fl,flimg_decl.fl}` + `elab/src/infra_headers.fl`：在 `DeclMeta` 及 `.flimg` 中记录 `has_quote_params`。
+   - `verify/src/{element_origins.fl,memory_effects.fl}`：`dependency_free` 覆盖 `error_qualified` 并对 `deferred_error_result`、抽象 `contextual_closure` 及含 `quote` 参数名义闭环失败；`empty_carried` 检查直接 `.closure` 捕获并在 `relocate` 源对检查前短路（#0423）。
+   - `verify/src/{calls.fl,memory_effects.fl}`：`ground_impl_callee` 识别 ground 具体 `.frozen_impl`/`.mounted_named_impl` witness 并加载其公开接口契约 `Draft.from_declaration`（遵循 DR-0013 不内联私有摘要）。
+5. **Batch D（`#65` Bug 2 & Bug 5 & Bug 6 对齐）**：
+   - **Bug 5（`derive_site` 可见性）**：`compiler-neo/hir/src/instantiate.fl:224-226` 按设计在 `derive` 应用点的 `(site.pkg, site.file, owner.module)` 直接展开独立 `impl_trait_def`，`expr_values.fl` 与 `reflection_projections.fl` 天生按精确 `derive` 站点检查可见性且无跨包串扰风险。
+   - **Bug 2（`TraitEffect` 与 `NO_SYNC`/`NO_FREE`）**：`elab/src/spec_views.fl`（`effect_result` 在 `.caller_assumption` 下保留符号 `call_witness`，在具体 impl 下展开覆写或紧默认）+ `verify/src/{places,contracts,oracle,memory_effects,graphs,purity_stack,conformance,call_projections,verify_diagnostics,affine_cleanup}.fl`（新增 `Action.trait_effect` 符号委托与契约检查；`oracle.fl` 为 `pure` 及显式只读 `outcomes` 认证 `no_sync`/`no_free`）。
+   - **Bug 6（`PatView::Observe`）**：`compiler-neo/verify/src/affine_cleanup.fl` 已通过 `life.observed` 跳过析构/线性检查，无 Stage-0 泄漏缺陷。
 
 ### 每个 Batch 的强制验证闸门
 1. `./target/release/luna fmt --check compiler-neo` 通过（0 diff）。

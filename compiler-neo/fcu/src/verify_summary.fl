@@ -43,9 +43,9 @@ impl Eq for VerifyFlags {
     fn eq(*self, other: *Self) -> bool = self.*'bitvec.as(u32) == other.*'bitvec.as(u32);
 }
 
-impl Send for VerifyFlags {}
+unsafe impl Send for VerifyFlags {}
 
-impl Sync for VerifyFlags {}
+unsafe impl Sync for VerifyFlags {}
 
 impl VerifyFlags {
     pub const EMPTY: Self = Self {
@@ -96,9 +96,9 @@ impl Clone for FnVerificationSummary {
 
 impl Copy for FnVerificationSummary {}
 
-impl Send for FnVerificationSummary {}
+unsafe impl Send for FnVerificationSummary {}
 
-impl Sync for FnVerificationSummary {}
+unsafe impl Sync for FnVerificationSummary {}
 
 use luna_base.Blake3Hasher;
 use luna_pool.SemanticPool;

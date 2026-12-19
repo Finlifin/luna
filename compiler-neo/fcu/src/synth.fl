@@ -160,9 +160,9 @@ fn publish(cols: *DeclColumns, owner: ?DeclId, keys: Slice<SynthDefinition>) -> 
 where
     outcomes
         modify(cols)
-            and read(keys, .heap)
-            and write(.heap)
-            and kill(cols.synth.buffer(), .heap)
+            and read(keys, .heap, .external)
+            and write(.heap, .external)
+            and kill(cols.synth.buffer(), .heap, .external)
             and system(),
 {
     let mark = cols.synth.len();
@@ -299,17 +299,17 @@ where
 impl:synth_products DenseDeclTable {
     pub fn synth_count(*self) -> usize {
         let guard = self.storage.read();
-        guard.as_ptr().synth.len()
+        unsafe { guard.as_ptr() }.synth.len()
     }
 
     pub fn synth_key(*self, index: usize) -> ?SynthDeclKey {
         let guard = self.storage.read();
-        guard.as_ptr().synth.get(index)?.key
+        unsafe { guard.as_ptr() }.synth.get(index)?.key
     }
 
     pub fn synth_definition(*self, index: usize) -> ?SynthDefinition {
         let guard = self.storage.read();
-        guard.as_ptr().synth.get(index)
+        unsafe { guard.as_ptr() }.synth.get(index)
     }
 
     pub fn publish_synth(*self, keys: Slice<SynthDeclKey>) -> bool
@@ -340,7 +340,7 @@ impl:synth_products DenseDeclTable {
 
     pub fn generated_names(*self, d: DeclId) -> ?TermId {
         let guard = self.storage.read();
-        let cols = guard.as_ptr();
+        let cols = unsafe { guard.as_ptr() }
         for i in 0usize..cols.generated.len() {
             let g = cols.generated.get(i).unwrap();
             return g.names while g.decl == d;

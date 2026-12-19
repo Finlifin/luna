@@ -25,6 +25,8 @@ pub struct MemoryEffects {
     resources: ResourceGraph,
     calls: Behavior,
     callsite_behaviors: Vec<u32>,
+    non_delegated_no_sync: bool = true,
+    non_delegated_no_free: bool = true,
 }
 
 struct Analysis {
@@ -754,6 +756,20 @@ impl Analysis {
         return false while not path.carried or path.root != .param or path.depth != 0u32;
         let body = self.body.*;
         let actual = site.argument(body, path.ordinal.as(usize))!;
+        let view = BodyExprView<.body = body> { id: actual }
+        if view is .closure(c) do {
+            let words = body.extra_slice();
+            var pos = c.captures.start_usize();
+            while pos < c.captures.end_usize() {
+                return false while c.captures.end_usize() - pos < 4usize;
+                let core? = luna_pool.TermId.from_raw(words[pos + 1usize].*) else { return false; }
+                let env? = luna_pool.RuntimeEnvId.new(words[pos + 2usize].*) else { return false; }
+                return false while not element_origins
+                    .dependency_free(self.fc.*, luna_pool.TypeRef.with_env(core, env));
+                pos += 4usize;
+            }
+            return true;
+        }
         let ty = body.ty_of(actual).ok_or(VerifyErr.CfgMalformed)!;
 
         -- An empty graph alone cannot discharge an abstract or
@@ -802,6 +818,15 @@ impl Analysis {
             }
             return;
         }
+
+        -- A value proven to carry zero storage dependencies has an empty
+        -- carried view regardless of where the by-value argument was copied.
+        if f.action == .separated {
+            return while self.empty_carried(site, f.place)! or self.empty_carried(site, f.target)!;
+        }
+        if f.action == .sub_view {
+            return while self.empty_carried(site, f.place)!;
+        }
         let to = self.origins(graph, site, id, f.target)!;
 
         -- A recursive return may still lack its draft origins. Once the
@@ -811,8 +836,6 @@ impl Analysis {
                 and (from.is_empty() or to.is_empty())
                 and self.oracle.*.final_round.*
         {
-            return while (from.is_empty() and self.empty_carried(site, f.place)!)
-                or (f.action == .separated and to.is_empty() and self.empty_carried(site, f.target)!);
             return error VerifyErr
                 .SeparationUnproven(passes.MemoryIssue { id: id, fact: f, declaration: site.callee });
         }
@@ -860,7 +883,9 @@ impl Analysis {
     fn invoke(*self, graph: *DependencyGraph, id: ExprId, site: Call, cfg: *Cfg) -> !VerifyErr void {
         let body = self.body.*;
         let fc = self.fc.*;
-        let d = if site.callee is decl? do {
+        let d = if calls.ground_impl_callee(fc, body, site) is concrete? do {
+            self.oracle.*.resolve(fc, body.owner.*, concrete)!
+        } else if site.callee is decl? do {
             self.oracle.*.resolve(fc, body.owner.*, decl)!
         } else if site.function is value? do {
             let t = body.ty_of(value).ok_or(VerifyErr.CfgMalformed)!;
@@ -990,7 +1015,7 @@ impl Analysis {
                 for j in 0usize..selected.effects.len() {
                     let other = selected.effects.get(j).unwrap();
                     if
-                        (other.action matches .call_outcomes or .drop_outcomes)
+                        (other.action matches .call_outcomes or .drop_outcomes or .trait_effect)
                             or other.covers(f)
                             or f.covers(other)
                     {
@@ -1019,14 +1044,54 @@ impl Analysis {
         let body = self.body.*;
         let fc = self.fc.*;
         var d = draft;
-        if site.callee.is_some() {
-            call_projections.instantiate(fc, self.oracle.*, self.output.scoped, body, id, site, d.ref)!;
+        var had_projected_outcomes = false;
+        if not d.default_bound {
+            for i in 0usize..d.facts.len() {
+                if d.facts.get(i).unwrap().action matches .call_outcomes or .drop_outcomes {
+                    had_projected_outcomes = true;
+                    break;
+                }
+            }
+        }
+        let (inst_no_sync, inst_no_free) = if site.callee.is_some() {
+            call_projections.instantiate(fc, self.oracle.*, self.output.scoped, body, id, site, d.ref)!
+        } else {
+            (true, true)
+        }
+        let pure_trait_call = if self.empty_views.* is ev? do { ev.is_pure_trait_site(id) } else { false }
+        var has_delegated_te = false;
+        var post_inst_read_only = not d.default_bound;
+        for i in 0usize..d.facts.len() {
+            let act = d.facts.get(i).unwrap().action;
+            continue while act matches .sub_view or .separated or .capability or .returned;
+            if act == .trait_effect {
+                if not pure_trait_call {
+                    has_delegated_te = true;
+                    post_inst_read_only = false;
+                }
+                continue;
+            }
+            if not (act matches .read or .empty or .drop_outcomes) {
+                post_inst_read_only = false;
+            }
         }
         var behavior = d.behavior;
         var flags = behavior.flags;
+        if pure_trait_call {
+            behavior.purity = behavior.purity.max(4u8);
+            flags.no_sync = true;
+            flags.no_free = true;
+        } else if had_projected_outcomes and post_inst_read_only {
+            flags.no_sync = flags.no_sync or inst_no_sync;
+            flags.no_free = flags.no_free or inst_no_free;
+        }
         flags.has_dynamic_call = flags.has_dynamic_call or site.dynamic or site.callee.is_none();
         flags.conservative_fallback = flags.conservative_fallback or d.default_bound;
         behavior.flags = flags;
+        if not has_delegated_te {
+            self.output.non_delegated_no_sync.* = self.output.non_delegated_no_sync.* and flags.no_sync;
+            self.output.non_delegated_no_free.* = self.output.non_delegated_no_free.* and flags.no_free;
+        }
         self.output.calls.absorb(behavior);
         self.output.callsite_behaviors.set(id.index(), flags.bits());
 
@@ -1143,6 +1208,44 @@ impl Analysis {
             let fact = d.facts.get(i).unwrap();
             if fact.action == .drop_outcomes {
                 self.instantiate_drop(graph, id, site, fact.place)!;
+                continue;
+            }
+            if fact.action == .trait_effect {
+                if pure_trait_call {
+                    if fact.place.root == .param {
+                        self
+                            .relocate(
+                                graph,
+                                site,
+                                id,
+                                Fact { action: .read, place: fact.place },
+                                pending.ref,
+                            )!;
+                    }
+                    continue;
+                }
+                if fact.place.root == .param {
+                    let from = self.origins(graph, site, id, fact.place)!;
+                    if from.is_empty() {
+                        self.output.resources.record(fact, id, .fc = fc)!;
+                    } else {
+                        for k in 0usize..from.len() {
+                            let relocated = Fact {
+                                action: .trait_effect,
+                                place: from.get(k).unwrap(),
+                                target: fact.target,
+                            }
+                            self.output.resources.record(relocated, id, .fc = fc)!;
+                        }
+                    }
+                } else {
+                    self.output.resources.record(fact, id, .fc = fc)!;
+                }
+                self.output.calls.purity.* = 0u8;
+                var f = self.output.calls.flags.*;
+                f.no_sync = false;
+                f.no_free = false;
+                self.output.calls.flags.* = f;
                 continue;
             }
             continue while empty_elements and fact.action == .returned;

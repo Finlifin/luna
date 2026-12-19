@@ -21,7 +21,7 @@ pub struct ReadyRoot {
 }
 
 -- Owned observations and a noncapturing function can move between workers.
-impl Send for ReadyRoot {}
+unsafe impl Send for ReadyRoot {}
 
 struct Scheduler {
     lanes: Vec<Mutex<VecDeque<ReadyRoot>>>,

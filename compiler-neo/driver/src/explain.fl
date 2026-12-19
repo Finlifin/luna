@@ -22,6 +22,10 @@ struct Entry {
 
 derive Clone, Copy for Entry;
 
+unsafe impl Send for Entry {}
+
+unsafe impl Sync for Entry {}
+
 impl AsCell for Entry {
     spec fn as_cell(self) -> verification.MemoryView =
         verification

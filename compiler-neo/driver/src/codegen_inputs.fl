@@ -329,9 +329,9 @@ fn collect_debug(
     hash.write_u64((table.locals.len() - first).as(u64));
     for i in first..table.locals.len() {
         let local = table.locals.get(i).unwrap();
-        let name = fc.strings.get(local.name).unwrap_or("");
-        hash.write_u64(name.byte_length());
-        hash.write_str(name);
+        let name_len = fc.strings.get(local.name).unwrap_or("").byte_length();
+        hash.write_u64(name_len);
+        hash.write_str(fc.strings.get(local.name).unwrap_or(""));
         hash.write_u32(local.position.line);
         hash.write_u32(local.position.column);
         hash.write_u32(local.argument.unwrap_or(0u32));

@@ -104,7 +104,7 @@ impl MappedBytes {
 
     pub fn len(*self) -> usize = self.length.*;
 
-    pub fn window(*self, start: usize, length: usize) -> !PoolErr Self
+    pub fn window(*self, start: usize, length: usize) -> &self !PoolErr Self
     where
         outcomes read(self, .heap) and write(.heap) and kill(self.buffer()) and system(),
     {

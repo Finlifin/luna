@@ -978,6 +978,7 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         if fc.pool.tag_of(first) == RawTermTag.pointer and fc.pool.data_of(first) == expected.raw_u32() {
             let target = self.pointer_to(subject);
             call.receiver = if actual == subject {
+                return error self.packed_address() while self.projects_packed_field(receiver);
                 self.emit(n, RawOp.address_of, receiver.raw_u32().as(u64), target)
             } else {
                 self.coerce(n, receiver, target)!

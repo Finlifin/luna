@@ -26,9 +26,9 @@ pub struct Digest128 {
 
 derive Clone, Copy, Eq, Ord, Hash, Debug for Digest128;
 
-impl Send for Digest128 {}
+unsafe impl Send for Digest128 {}
 
-impl Sync for Digest128 {}
+unsafe impl Sync for Digest128 {}
 
 impl Digest128 {
     pub const ZERO: Self = Self {
@@ -59,9 +59,9 @@ pub struct Digest256 {
 
 derive Clone, Copy, Eq, Ord, Hash, Debug for Digest256;
 
-impl Send for Digest256 {}
+unsafe impl Send for Digest256 {}
 
-impl Sync for Digest256 {}
+unsafe impl Sync for Digest256 {}
 
 impl Digest256 {
     pub const ZERO: Self = Self {
@@ -171,20 +171,36 @@ impl Blake3Hasher {
         Self { inner: Blake3.new() }
     }
 
-    pub fn write_bytes(*self, data: Slice<u8>) {
+    pub spec fn state_view(*self) -> verification.MemoryView = self.inner'cell;
+
+    pub fn write_bytes(*self, data: Slice<u8>)
+    where
+        outcomes
+            modify(self) and read(data, .heap) and write(.heap) and kill(self.state_view()) and system(),
+    {
         self.inner.update(data);
     }
 
-    pub fn write_str(*self, text: str) {
+    pub fn write_str(*self, text: str)
+    where
+        outcomes
+            modify(self) and read(text, .heap) and write(.heap) and kill(self.state_view()) and system(),
+    {
         self.inner.update_str(text);
     }
 
-    pub fn write_u32(*self, v: u32) {
+    pub fn write_u32(*self, v: u32)
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.state_view()) and system(),
+    {
         var buf = v.to_le_bytes();
         self.inner.update(buf.as_slice());
     }
 
-    pub fn write_u64(*self, v: u64) {
+    pub fn write_u64(*self, v: u64)
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.state_view()) and system(),
+    {
         var buf = v.to_le_bytes();
         self.inner.update(buf.as_slice());
     }

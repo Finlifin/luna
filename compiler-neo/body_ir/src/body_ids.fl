@@ -69,9 +69,9 @@ impl Debug for Id<Tag> where Tag {
     }
 }
 
-impl Send for Id<Tag> where Tag {}
+unsafe impl Send for Id<Tag> where Tag {}
 
-impl Sync for Id<Tag> where Tag {}
+unsafe impl Sync for Id<Tag> where Tag {}
 
 impl Id<Tag> where Tag {
     pub pure fn new(raw: u32) -> ?Self {

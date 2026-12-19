@@ -626,6 +626,28 @@ fn collect(
                 out.push(Fact { action: .call_argument, place: function, target: path });
             }
         },
+        .call_witness(w) if not requirement => {
+            let ty? = body.ty_of(id) else { return error VerifyErr.CfgMalformed; }
+            return error VerifyErr.CfgMalformed while ty.core != luna_pool.TermId.ty_memory_effect;
+            let record = body.witness_of(w.witness).ok_or(VerifyErr.MissingWitness)!;
+            let head = extra_expr(body, w.arguments, 0usize)!;
+            let member = calls.target(body, head).ok_or(VerifyErr.CfgMalformed)!;
+            var place = Place { root: .global, ordinal: record.trait_decl.raw_u32() }
+            if w.actuals() is actuals? do {
+                if not actuals.is_empty() {
+                    let first = extra_expr(body, actuals, 0usize)!;
+                    place = formal_path(pool, body, first, bindings)!;
+                }
+            }
+            out
+                .push(
+                    Fact {
+                        action: .trait_effect,
+                        place: place,
+                        target: Place { root: .global, ordinal: member.raw_u32() },
+                    },
+                );
+        },
         .control_flow(.branch { ... })
             if not requirement => outcome_cases.collect(pool, body, id, out, depth)!,
         .spec_op(.atomic_effect { kind, view, target }) if not requirement => {

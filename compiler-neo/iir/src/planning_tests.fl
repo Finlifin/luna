@@ -74,7 +74,7 @@ struct PlanJob {
     expected: Digest256,
 }
 
-impl std.sync.Send for PlanJob {}
+unsafe impl std.sync.Send for PlanJob {}
 
 impl Task for PlanJob {
     fn run(self, worker: usize) -> Control {

@@ -47,20 +47,22 @@ fn dependencies(
     var buffer = String<>.new();
     do {
         let out = buffer.ref;
-        var aliases = Vec<str>.new();
+        var order = Vec<usize>.new();
 
         for j in 0usize..deps.len() {
-            aliases.push(deps[j].alias.as_str());
+            order.push(j);
         }
 
-        aliases.as_slice().sort_unstable_by(|a, b| pkg_model.compare(a.*, b.*));
+        order
+            .as_slice()
+            .sort_unstable_by(|a, b| pkg_model.compare(deps[a.*].alias.as_str(), deps[b.*].alias.as_str()));
         if json {
             out.push_str("[");
         }
 
-        for j in 0usize..aliases.len() {
+        for j in 0usize..order.len() {
             comma(out, j);
-            let name = aliases[j].*;
+            let name = deps[order[j].*].alias.as_str();
 
             if not json {
                 out.push_str(name);

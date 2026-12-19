@@ -1,4 +1,4 @@
-static storage: u32 = 17u32;
+static var storage: u32 = 17u32;
 const default: *u32 = storage.ref;
 
 fn value() -> u32 where quote .allocator: lift *u32 = default {

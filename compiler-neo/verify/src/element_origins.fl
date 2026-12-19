@@ -52,7 +52,7 @@ fn dependency_free(fc: *Fcu<>, ty: TypeRef, .transported: bool = false) -> bool 
         -- A plain function has no captured environment.
         continue while fc.pool.tag_of(core) == .function;
         let tag = fc.pool.tag_of(core);
-        if tag matches .optional or .lift_op or .record {
+        if tag matches .optional or .lift_op or .record or .error_qualified {
             let children = fields(fc, core)! {
                 _ => return false,
             }
@@ -69,6 +69,25 @@ fn dependency_free(fc: *Fcu<>, ty: TypeRef, .transported: bool = false) -> bool 
             or .contextual_closure
             or .closure_qualified
             or .closure_context_value);
+
+        -- An abstract contextual closure (even `%c pure fn`) can capture
+        -- read-only pointers and therefore cannot be proven non-carrying.
+        if tag == .contextual_closure {
+            let ctx_raw? = fc.pool.extra_word(core, 0usize) else { return false; }
+            let ctx? = TermId.from_raw(ctx_raw) else { return false; }
+            return false while ctx != TermId.val_empty_closure_ctx
+                and fc.pool.tag_of(ctx) != RawTermTag.closure_context_value;
+        }
+
+        -- A nominal carrying `quote` runtime parameters can bind a global
+        -- singleton (empty local `env`) while still referencing storage.
+        if tag matches .nominal or .nominal_nullary {
+            let decl? = luna_resolution.nominal_head(fc, core) else { return false; }
+            let meta = fc.metadata(decl)! {
+                _ => return false,
+            }
+            return false while meta.has_quote_params;
+        }
 
         -- A generic result can be an owning descriptor with no pointer
         -- fields. Its elements may still be stored out of line, as in

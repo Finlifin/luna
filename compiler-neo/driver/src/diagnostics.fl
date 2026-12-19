@@ -72,11 +72,11 @@ fn fixes(out: *String<>, map: *SourceMap<>, diag: *CompilerDiag<>) {
 fn details(out: *String<>, map: *SourceMap<>, diag: *CompilerDiag<>) {
     out.push_str(",\"labels\":[");
     var comma = false;
-    var unlocated = Vec<str>.new();
+    var unlocated = Vec<usize>.new();
 
     for j in 0usize..diag.labels.len() {
         let span? = encoded_span(map, diag.labels[j].span.*) else {
-            unlocated.push(diag.labels[j].message.as_str());
+            unlocated.push(j);
             continue;
         }
 
@@ -101,7 +101,8 @@ fn details(out: *String<>, map: *SourceMap<>, diag: *CompilerDiag<>) {
             out.push_char(',');
         }
 
-        json_quote(out, unlocated[i].*);
+        let idx = unlocated[i].*;
+        json_quote(out, diag.labels[idx].message.as_str());
     }
     for i in 0usize..diag.notes.len() {
         if i != 0usize or not unlocated.is_empty() {

@@ -485,7 +485,9 @@ impl Machine {
                 return error VerifyErr
                     .UseAfterMove(
                         issue,
-                    ) while needed.overlaps(access.place) or needed.overlaps(access.target);
+                    ) while access.action == .trait_effect
+                    or needed.overlaps(access.place)
+                    or needed.overlaps(access.target);
             }
             return;
         }

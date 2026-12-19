@@ -62,9 +62,9 @@ impl Debug for IirInstId {
     }
 }
 
-impl Send for IirInstId {}
+unsafe impl Send for IirInstId {}
 
-impl Sync for IirInstId {}
+unsafe impl Sync for IirInstId {}
 
 impl IirInstId {
     pub pure fn new(raw: u32) -> ?Self = Self.try_from(raw);

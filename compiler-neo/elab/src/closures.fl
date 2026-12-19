@@ -227,16 +227,23 @@ impl:closures Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         var out = contextual(fc.pool, inferred, context.as_slice());
 
         var known_plain = false;
+        var target_pure = false;
         if want is target? do {
             let head = fc.pool.tag_of(target.core);
             if infer_context {
                 out = contextual(fc.pool, target, context.as_slice());
+                target_pure = head == RawTermTag.pure_function;
             } else if head == RawTermTag.contextual_closure {
                 let sig = self.component(target, self.signature_term(target.core, 1usize)!);
                 out = contextual(fc.pool, sig, context.as_slice());
-            } else if head != RawTermTag.closure_qualified {
+                target_pure = fc.pool.tag_of(sig.core) == RawTermTag.pure_function;
+            } else if head == RawTermTag.closure_qualified {
+                let sig_term = self.signature_term(target.core, 0usize)!;
+                target_pure = fc.pool.tag_of(sig_term) == RawTermTag.pure_function;
+            } else {
                 known_plain = true;
                 out = target;
+                target_pure = head == RawTermTag.pure_function;
             }
         }
 
@@ -247,6 +254,25 @@ impl:closures Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                 "a capturing closure cannot coerce to a plain function",
                 .hint = "accept a closure parameter or pass the captured values explicitly",
             ) while (plain or known_plain) and not context.is_empty();
+
+        if target_pure {
+            let u = self.unit.*;
+            for j in 0usize..context.len() {
+                let cap_ty = context.get(j).unwrap();
+                let droppable = luna_resolution
+                    .classify_resource_traits(self.pt.*, cap_ty, u.overlay, u.inf, u.ptc) match {
+                    traits! => traits.needs_drop,
+                    error _ => true,
+                }
+                return error self
+                    .reject(
+                        .TypeMismatch,
+                        luna_base.diag_codes.E2202,
+                        "a pure contextual closure cannot capture a value that requires `Drop`",
+                        .hint = "capture only drop-free values or use an impure `%c fn` closure target",
+                    ) while droppable;
+            }
+        }
 
         self.unit.*.body.packet_expr(RawOp.closure, .expr(body), packet.as_slice(), out, .span = n.span)! {
             _ => return error ElabErr.InvalidExpression,

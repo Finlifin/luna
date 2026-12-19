@@ -99,7 +99,7 @@ test iir_pool_scope_acquires_and_releases_the_selected_stack_once {
 
 fn run_bounded(install: bool) {
     let backend = LlvmBackend.open().unwrap();
-    var pool = Pool.new(4usize).unwrap();
+    var pool = unsafe { Pool.new(4usize) }.unwrap();
     for mode in 0u8..2u8 {
         let cfg = config(2u8 * mode, .native_object);
         let bytes = if install {

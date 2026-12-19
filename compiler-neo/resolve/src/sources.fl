@@ -86,7 +86,7 @@ impl PackageSources {
             modify(sources, snapshot, package, strings)
                 and read(snapshot.buffer(), .heap, .external)
                 and write(.heap, .external)
-                and kill(sources.buffer(), strings.buffer(), strings.meta_view(), .heap)
+                and kill(sources.buffer(), strings.buffer(), strings.meta_view(), .heap, .external)
                 and system(),
     {
         let name = strings.intern(package.name.as_str())! {
@@ -127,7 +127,7 @@ impl PackageSources {
             modify(sources, snapshot)
                 and read(entry, snapshot.buffer(), .heap, .external)
                 and write(.heap, .external)
-                and kill(sources.buffer(), .heap)
+                and kill(sources.buffer(), .heap, .external)
                 and system(),
     {
         let contents = snapshot.text(entry)! {

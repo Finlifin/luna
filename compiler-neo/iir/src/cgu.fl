@@ -157,7 +157,14 @@ impl CguPlan {
         pool: *luna_pool.SemanticPool<>,
         .backend: Digest128 = Digest128.ZERO,
         .single_module: bool = false,
-    ) -> &units Self {
+    ) -> &units Self
+    where
+        outcomes
+            read(pool, .heap, .external)
+                and write(.heap, .external)
+                and kill(units.buffer(), .heap, .external)
+                and system(),
+    {
         var sorted = units;
         sorted.as_slice().sort_unstable_by(|a, b| compare(b, a));
         var groups = Vec<CguUnit<>>.new();

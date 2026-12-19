@@ -17,7 +17,7 @@ struct Product {
     write_failed: bool = false,
 }
 
-impl Send for Product {}
+unsafe impl Send for Product {}
 
 struct Batch {
     host: *LlvmBackend,
@@ -34,7 +34,7 @@ struct Compile {
 }
 
 -- The pool and frozen CGU are borrowed until ThreadPool.run joins.
-impl Send for Compile {}
+unsafe impl Send for Compile {}
 
 impl Compile {
     fn generate(*self) -> Product {
@@ -99,7 +99,9 @@ fn compile_all(
 
     for i in 0usize..count {
         var slot = work.slots.pop().unwrap();
-        let product = slot.take().ok_or(DriverErr.CompilationFailed)!;
+
+        -- All worker tasks have joined in `dispatch`, so this slot is uniquely owned.
+        let product = unsafe { slot.take() }.ok_or(DriverErr.CompilationFailed)!;
         if product.fault is fault? do {
             let group = plan.groups[i];
 

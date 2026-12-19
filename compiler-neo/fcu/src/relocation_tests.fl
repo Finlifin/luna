@@ -261,7 +261,7 @@ struct Publish {
 
 -- The FCU outlives the joined group. Declaration guards protect each
 -- publish operation, including growth of all variable-length slabs.
-impl Send for Publish {}
+unsafe impl Send for Publish {}
 
 impl Task for Publish {
     fn run(self, worker: usize) -> Control {

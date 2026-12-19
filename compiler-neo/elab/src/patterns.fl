@@ -360,7 +360,11 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
 
         -- [success type, label count, labels...] has one more word
         -- than the number of alternatives including success.
-        let count = fc.pool.extra_slice(row).len - 1u32;
+        let count = if fc.pool.tag_of(row) == RawTermTag.deferred_error_result {
+            2u32
+        } else {
+            fc.pool.extra_slice(row).len - 1u32
+        }
         domains.errors.push(id, count);
         id
     }
@@ -376,16 +380,37 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         return error self
             .pointer_at_comptime() while borrowed.is_some() and self.phase() == .comptime_phase;
         let subject = self.value_operand(borrowed.unwrap_or(input_type)).ok_or(ElabErr.InvalidType)!;
-        return error ElabErr.InvalidPattern while fc.pool.tag_of(subject.core)
-            != RawTermTag.error_qualified;
+        let subject_tag = fc.pool.tag_of(subject.core);
+        return error ElabErr.InvalidPattern while not (subject_tag
+            matches .error_qualified or .deferred_error_result);
         let child = self.child(n, 0usize)!;
 
         if success {
-            let payload = self.component(subject, self.signature_term(subject.core, 0usize)!);
+            let payload_index = if subject_tag == RawTermTag.deferred_error_result {
+                1usize
+            } else {
+                0usize
+            }
+            let payload = self.component(subject, self.signature_term(subject.core, payload_index)!);
             let value = if borrowed.is_some() { self.pointer_to(payload) } else { payload }
             let inner = self.pattern(child, value, domains)!;
 
             return self.result_pattern(n, subject.core, inner, u32.MAX, domains);
+        }
+
+        if subject_tag == RawTermTag.deferred_error_result {
+            let .pattern(p) = self.node(child).element else { return error ElabErr.InvalidPattern; }
+            let ptag = self.input.hir.*.pat_tag(p).unwrap();
+            if borrowed.is_some() and ptag != .wild {
+                return error self
+                    .reject(
+                        .InvalidPattern,
+                        luna_base.diag_codes.E2236,
+                        "cannot borrow a deferred error union in place; match specific error types or dereference the scrutinee",
+                    );
+            }
+            let inner = self.pattern(child, ty(TermId.ty_any), domains)!;
+            return self.result_pattern(n, subject.core, inner, 0u32, domains);
         }
 
         let outer = self.alternatives.*;
@@ -408,6 +433,14 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
             if alternatives.is_empty() {
                 end = slots.len();
             } else {
+                if borrowed.is_some() and end > start {
+                    return error self
+                        .reject(
+                            .InvalidPattern,
+                            luna_base.diag_codes.E2236,
+                            "cannot borrow a multi-error catch-all union in place; match specific error types or dereference the scrutinee",
+                        );
+                }
                 return error ElabErr.InvalidPattern while slots.len() - end != end - start;
                 slots.truncate(end);
             }
@@ -415,6 +448,14 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         }
 
         return error ElabErr.InvalidPattern while alternatives.is_empty();
+        if borrowed.is_some() and alternatives.len() > 1usize and end > start {
+            return error self
+                .reject(
+                    .InvalidPattern,
+                    luna_base.diag_codes.E2236,
+                    "cannot borrow a multi-error catch-all union in place; match specific error types or dereference the scrutinee",
+                );
+        }
         return alternatives.get(0usize).unwrap() while alternatives.len() == 1usize;
         self.unit.*.body.or_pattern(alternatives.as_slice(), .span = n.span)! {
             _ => return error ElabErr.InvalidPattern,

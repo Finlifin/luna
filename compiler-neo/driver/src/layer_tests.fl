@@ -53,7 +53,7 @@ struct SignatureJob {
 
 -- Workers publish to the shared declaration table before completing the
 -- unit. Every waiter reads that table while other workers may be active.
-impl Send for SignatureJob {}
+unsafe impl Send for SignatureJob {}
 
 impl Task for SignatureJob {
     fn run(self, worker: usize) -> Control {

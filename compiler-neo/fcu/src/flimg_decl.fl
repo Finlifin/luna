@@ -155,10 +155,13 @@ fn declarations(
                 + row.transparent.select(2u32, 0u32)
                 + row.comptime_phase.select(4u32, 0u32);
 
-        -- Operation ABI and trait receiver contracts are disjoint.
+        -- Operation ABI, trait receiver contracts, and nominal quote params are disjoint.
         if row.value_receiver {
-            return error FlimgErr.InvalidRecord while row.operation_abi.is_some();
+            return error FlimgErr.InvalidRecord while row.operation_abi.is_some() or row.has_quote_params;
             flags += 5u32 * 8u32;
+        } else if row.has_quote_params {
+            return error FlimgErr.InvalidRecord while row.operation_abi.is_some();
+            flags += 6u32 * 8u32;
         } else if row.operation_abi is op? do {
             flags += (op.as(u32) + 1u32) * 8u32;
         }
@@ -410,7 +413,7 @@ impl:decl_access MappedFlimg {
         let flags = col(v, 2usize);
         var abi: ?SymId = null;
         let op = flags'bitvec[3..6].as(u8);
-        return error FlimgErr.InvalidRecord while op > 5u8;
+        return error FlimgErr.InvalidRecord while op > 6u8;
 
         if flags >= 64u32 {
             abi = pool.mapped_symbol(self.lane.*, flags / 64u32 - 1u32).ok_or(FlimgErr.InvalidHandle)!;
@@ -452,7 +455,8 @@ impl:decl_access MappedFlimg {
             intrinsic_enum: col(v, 4usize) % MODULE >= INTRINSIC_ENUM,
             is_module: col(v, 4usize) >= MODULE,
             value_receiver: op == 5u8,
-            operation_abi: if op == 0u8 or op == 5u8 { null } else { op - 1u8 },
+            has_quote_params: op == 6u8,
+            operation_abi: if op == 0u8 or op >= 5u8 { null } else { op - 1u8 },
             comptime_phase: flags % 8u32 >= 4u32,
             kind: kind,
             fields: fields,

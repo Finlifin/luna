@@ -260,7 +260,7 @@ fn classify(memory: *MemoryEffects, behavior: *Behavior) {
     for i in 0usize..memory.resources.facts.len() {
         let item = memory.resources.facts.get(i).unwrap();
         item.action match {
-            .system_event or .drop_outcomes => {
+            .system_event or .drop_outcomes or .trait_effect => {
                 f.no_free = false;
                 f.no_sync = false;
                 f.no_trap_or_unwind = false;
@@ -304,7 +304,9 @@ fn certify(
     let root = body.root.*.ok_or(VerifyErr.CfgMalformed)!;
     var behavior = memory.calls.*;
     classify(memory, behavior.ref);
-    controls(body, graph, scalar, behavior.ref)!;
+    var body_controls = Behavior.identity();
+    controls(body, graph, scalar, body_controls.ref)!;
+    behavior.absorb(body_controls);
 
     if recursive {
         behavior.recurse();
@@ -332,11 +334,20 @@ fn certify(
     }
 
     flags.is_pure = behavior.purity >= 4u8;
+    let violates_read_only =
+        memory.resources.forbids_sync_and_free() and (not flags.no_sync or not flags.no_free);
+    let violates_delegated =
+        memory.resources.has_trait_effect()
+            and (not memory.non_delegated_no_sync.*
+                or not memory.non_delegated_no_free.*
+                or not body_controls.flags.no_sync
+                or not body_controls.flags.no_free);
     return error VerifyErr
         .PurityViolation(
             impure_site(body, graph, memory, root),
         ) while (not sig.comptime_phase.* and sig.pure_call.* and not flags.is_pure)
-        or (flags.is_spec and behavior.purity < 3u8);
+        or (flags.is_spec and behavior.purity < 3u8)
+        or (not sig.comptime_phase.* and (violates_read_only or violates_delegated));
     var bytes: ?u32 = null;
 
     if behavior.stack is callee? do {

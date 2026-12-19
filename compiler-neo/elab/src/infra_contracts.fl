@@ -219,7 +219,18 @@ fn provide_trait(
     let node = outer.owner.node;
     for i in 0usize..file.hir.node(node).unwrap().children.len_usize() {
         let edge = outer.child(node, i)!;
-        continue while not (file.hir.element(edge).unwrap() matches .expr(_));
+        let elem = file.hir.element(edge).unwrap();
+        if elem is .clause(.requires_clause) do {
+            let clause = file.hir.node(edge).unwrap();
+            for j in 0usize..clause.children.len_usize() {
+                let parts = conjuncts<fc>(file, outer.child(edge, j)!)!;
+                for k in 0usize..parts.len() {
+                    bind_fact<fc>(outer.ref, unit, file, parts[k].*, phase)!;
+                }
+            }
+            continue;
+        }
+        continue while not (elem matches .expr(_));
         assumption(outer.ref, unit, subject, edge, phase)!;
     }
 }

@@ -47,8 +47,12 @@ impl:type_app Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         domain: luna_pool.TypeRef,
         source: input.UnitInput,
     ) -> !ElabErr ExprId {
-        return error ElabErr.InvalidType while fc.pool.tag_of(domain.core) != .lift_op;
-        let inner = TermId.from_raw(fc.pool.data_of(domain.core)).ok_or(ElabErr.InvalidType)!;
+        let lifted = fc.pool.tag_of(domain.core) == .lift_op;
+        let inner = if lifted {
+            TermId.from_raw(fc.pool.data_of(domain.core)).ok_or(ElabErr.InvalidType)!
+        } else {
+            domain.core
+        }
         if not arg.defaulted and self.kind(arg.source) == .refer {
             let token = self.type_at(arg.source)!;
             var binder = Binder.open(fc, self.input.*, self.source_owner())!;
@@ -59,7 +63,7 @@ impl:type_app Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         let mark = self.unit.*.body.checkpoint();
         let value = self.check_argument(arg, null, source)!;
         let carrier = self.value_type(value);
-        if fc.pool.tag_of(carrier.core) == .lift_op {
+        if lifted and fc.pool.tag_of(carrier.core) == .lift_op {
             let t = TermId.from_raw(fc.pool.data_of(carrier.core)).ok_or(ElabErr.InvalidType)!;
             return error ElabErr.TypeMismatch while inner != TermId.ty_any and inner != t;
             return value;

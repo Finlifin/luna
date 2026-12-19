@@ -19,7 +19,7 @@ fn declared(fc: *luna_fcu.Fcu<>, id: luna_base.DeclId) -> !VerifyErr bool {
     return error VerifyErr.CfgMalformed while words.len() % Fact.WIDTH != 0usize;
     for i in 0usize..words.len() / Fact.WIDTH {
         let item = Fact.decode(words.as_slice(), i * Fact.WIDTH).ok_or(VerifyErr.CfgMalformed)!;
-        return true while item.action matches .call_outcomes or .drop_outcomes;
+        return true while item.action matches .call_outcomes or .drop_outcomes or .trait_effect;
     }
     false
 }
@@ -257,7 +257,7 @@ fn instantiate(
     id: ExprId,
     site: Call,
     d: *Draft,
-) -> !VerifyErr void {
+) -> !VerifyErr Tuple<bool, bool> {
     var projected = false;
     for i in 0usize..d.facts.len() {
         let item = d.facts.get(i).unwrap();
@@ -273,7 +273,9 @@ fn instantiate(
         let view = d.callback_views.get(i).unwrap();
         result_roots(fc, oracle, scoped, body, id, site, view, d.facts)!;
     }
-    return while not projected;
+    return (true, true) while not projected;
+    var inst_no_sync = true;
+    var inst_no_free = true;
     var expanded = Vec<Fact>.new();
     var i = 0usize;
     while i < d.facts.len() {
@@ -296,12 +298,18 @@ fn instantiate(
         let nested? = concrete(fc, oracle, scoped, body, site, fact.place)! else {
             d.default_bound.* = true;
             d.declared_bound.* = false;
+            inst_no_sync = false;
+            inst_no_free = false;
             continue;
         }
         d.behavior.absorb(nested.behavior);
+        inst_no_sync = inst_no_sync and nested.behavior.flags.no_sync;
+        inst_no_free = inst_no_free and nested.behavior.flags.no_free;
         if nested.default_bound {
             d.default_bound.* = true;
             d.declared_bound.* = false;
+            inst_no_sync = false;
+            inst_no_free = false;
         }
         let list = d.facts.as_slice();
         let args = list.slice(start, i).unwrap();
@@ -311,6 +319,8 @@ fn instantiate(
             if access.action matches .call_outcomes or .call_argument {
                 d.default_bound.* = true;
                 d.declared_bound.* = false;
+                inst_no_sync = false;
+                inst_no_free = false;
                 continue;
             }
             let p = substitute(access.place, args, fact.place, id)!;
@@ -319,6 +329,7 @@ fn instantiate(
         }
     }
     d.facts.* = expanded;
+    (inst_no_sync, inst_no_free)
 }
 
 test callback_view_selectors_are_neither_arguments_nor_borrow_roots {

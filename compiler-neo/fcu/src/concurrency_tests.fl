@@ -37,7 +37,7 @@ struct Job {
     cycle: u32,
 }
 
-impl Send for Job {}
+unsafe impl Send for Job {}
 
 impl Task for Job {
     fn run(self, worker: usize) -> Control {
@@ -377,7 +377,7 @@ struct Rendezvous {
     holder: bool,
 }
 
-impl Send for Rendezvous {}
+unsafe impl Send for Rendezvous {}
 
 impl Task for Rendezvous {
     fn run(self, worker: usize) -> Control {

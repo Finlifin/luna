@@ -1334,7 +1334,7 @@ test private_inherent_methods_infer_reach_without_changing_dispatch_contracts {
 
 test private_method_forwards_quoted_static_reads_to_the_public_contract {
     let defs =
-        "static base:u32=6u32; struct Slot where quote a:lift *u32 { value:u8, } "
+        "static var base:u32=6u32; struct Slot where quote a:lift *u32 { value:u8, } "
         "impl Slot<a> where quote a:lift *u32 { fn load(self) -> u32 { a.* } } ";
     let call = "{ let x=Slot<base.ref> { value:1u8 } x.load() }";
     let missing = std.fmt.format("{}pub fn run() -> u32 {}", defs, call);

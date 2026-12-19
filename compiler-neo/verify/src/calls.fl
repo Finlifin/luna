@@ -41,6 +41,53 @@ fn runtime_for(body: *BodyIr<>, expr: ExprId) -> luna_pool.RuntimeEnvId {
     }
 }
 
+fn witness_is_ground(
+    pool: *luna_pool.SemanticPool<>,
+    body: *BodyIr<>,
+    record: luna_body_ir.BodyWitnessRecord,
+) -> bool {
+    return false while not luna_pool.closed_identity(pool, record.subject.core, .env = record.subject.env);
+    let words = body.extra_slice();
+    var pos = record.impl_subst.start_usize();
+    while pos + 1usize < record.impl_subst.end_usize() {
+        let core? = luna_pool.TermId.from_raw(words[pos].*) else { return false; }
+        let env? = luna_pool.RuntimeEnvId.new(words[pos + 1usize].*) else { return false; }
+        return false while not luna_pool.closed_identity(pool, core, .env = env);
+        pos += 2usize;
+    }
+    true
+}
+
+fn ground_impl_callee(fc: *luna_fcu.Fcu<>, body: *BodyIr<>, site: Call) -> ?DeclId {
+    let slot = site.witness?;
+    let record = body.witness_of(slot)?;
+    let impl_decl = record.kind match {
+        .frozen_impl(d) or .mounted_named_impl(d) => d,
+        _ => return null,
+    }
+    return null while not witness_is_ground(fc.pool, body, record);
+    let callee = site.callee?;
+    if fc.decls.source(callee) is src? do {
+        return callee while src.trait_impl == impl_decl;
+    }
+    let callee_meta = fc.metadata(callee)! {
+        _ => return null,
+    }
+    let impl_meta = fc.metadata(impl_decl)! {
+        _ => return null,
+    }
+    for i in 0usize..impl_meta.associated.len_usize() {
+        let member = fc.associated(impl_decl, i)! {
+            _ => return null,
+        }
+        let meta = fc.metadata(member)! {
+            _ => continue,
+        }
+        return member while meta.name == callee_meta.name;
+    }
+    null
+}
+
 impl Call {
     fn read(body: *BodyIr<>, id: ExprId) -> !VerifyErr ?Self {
         let v = BodyExprView<.body = body> { id: id }

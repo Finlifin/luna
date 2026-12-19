@@ -330,6 +330,10 @@ struct Binding {
 
 derive Clone, Copy for Binding;
 
+unsafe impl Send for Binding {}
+
+unsafe impl Sync for Binding {}
+
 static BINDINGS: Array<Binding, 310usize> =
     [
         Binding { family: "Scalar", member: "ctpop", op: .count_ones },

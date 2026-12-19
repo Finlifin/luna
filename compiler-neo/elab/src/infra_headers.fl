@@ -233,10 +233,16 @@ fn fields(binder: *Binder, layout: ?NominalKind, encoding: ?luna_pool.EnumRepr) 
         names.push(luna_base.SymId.empty);
     }
 
+    var has_quote = false;
     for i in 0usize..h.node(item).unwrap().children.len_usize() {
         let edge = h.child(item, i).unwrap();
         let node = h.node(edge).unwrap();
         node.element match {
+            .clause(.clause_parameter) => {
+                if infra_binders.has(node.flags, 1u16) {
+                    has_quote = true;
+                }
+            },
             .clause(.field) or .clause(.union_variant) => {
                 terms.push(binder.resolve(binder.child(edge, 0usize)!)!);
                 names.push(node.name.unwrap_or(luna_base.SymId.empty));
@@ -262,7 +268,14 @@ fn fields(binder: *Binder, layout: ?NominalKind, encoding: ?luna_pool.EnumRepr) 
         .fc
         .*
         .decls
-        .set_fields(decl, terms.as_slice(), .names = names.as_slice(), .kind = kind, .encoding = encoding);
+        .set_fields(
+            decl,
+            terms.as_slice(),
+            .names = names.as_slice(),
+            .kind = kind,
+            .encoding = encoding,
+            .has_quote_params = has_quote,
+        );
     core
 }
 

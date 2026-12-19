@@ -101,6 +101,34 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         row.kind matches .packed_bit or .packed_byte
     }
 
+    fn projects_packed_field(*self, id: ExprId) -> bool {
+        let body = self.unit.*.body.body;
+        var cur = id;
+        for _ in 0usize..32usize {
+            let op = body.op_of(cur);
+            if op == RawOp.field {
+                let base = ExprId.new(body.raw_data_of(cur).unwrap().as(u32)).unwrap();
+                return true while self.packed_field(self.value_type(base));
+                cur = base;
+                continue;
+            }
+            if op == RawOp.anon_field or op == RawOp.read_ptr {
+                cur = ExprId.new(body.raw_data_of(cur).unwrap().as(u32)).unwrap();
+                continue;
+            }
+            if op == RawOp.ptr_field {
+                let base = ExprId.new(body.raw_data_of(cur).unwrap().as(u32)).unwrap();
+                if self.pointee(self.value_type(base)) is inner? do {
+                    return true while self.packed_field(inner);
+                }
+                cur = base;
+                continue;
+            }
+            return false;
+        }
+        false
+    }
+
     fn packed_address(*self) -> ElabErr {
         self
             .reject(
@@ -171,7 +199,12 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
             let payload = fc.field_type(d, j).ok_or(ElabErr.InvalidDeclaration)!;
             return null while payload != TermId.ty_unit;
         }
-        if ingest.builtin_trait(fc, self.input.*, "Eq") is iface? do {
+        if ingest.builtin_trait(fc, self.input.*, "Eq") is runtime_iface? do {
+            let iface = if self.phase() == .comptime_phase {
+                self.unit.*.overlay.lookup(.comptime_trait(runtime_iface)).unwrap_or(runtime_iface)
+            } else {
+                runtime_iface
+            }
             return null while self.trial_method(t, iface, [t].as_slice(), false)!.is_some();
         }
         let domain = VariantDomain { decl: d, tag_count: meta.fields.len, stable: true, witness: null }
@@ -181,6 +214,22 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         self.emit(n, op, pack2(lhs.raw_u32(), rhs.raw_u32()), ty(TermId.ty_bool))
     }
 
+    fn proven_scalar(*self, t: TermId) -> ?TermId {
+        let unit = self.unit.*;
+        if unit.ptc.proven_constructor(fc.pool, t) is concrete? do {
+            return concrete;
+        }
+        if
+            unit.ptc.proven_type_pred(fc.pool, t, 19u32)
+                or unit.ptc.proven_type_pred(fc.pool, t, 20u32)
+                or unit.ptc.proven_type_pred(fc.pool, t, 21u32)
+        {
+            return TermId.ty_integer;
+        }
+        return TermId.ty_float while unit.ptc.proven_type_pred(fc.pool, t, 22u32);
+        null
+    }
+
     -- The IR retains its abstract operand type. Only the operation is
     -- fixed here, and only when every admissible constructor agrees.
     fn scalar_operation(*self, t: TypeRef, symbol: str, unary: bool) -> !ElabErr ?RawOp {
@@ -188,13 +237,13 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         return null while t.has_runtime_env()
             or not (tag matches .bound or .bound_large or .rigid_type or .associated_type);
         let unit = self.unit.*;
-        if unit.ptc.proven_constructor(fc.pool, t.core) is concrete? do {
+        if self.proven_scalar(t.core) is concrete? do {
             return scalar_code(fc, symbol, concrete, unary);
         }
 
         var common: ?RawOp = null;
         let uniform = requirements.by_cases<fc>(self.input.*, unit, 0u32) do || -> !ElabErr bool {
-            let concrete? = unit.ptc.proven_constructor(fc.pool, t.core) else { return false; }
+            let concrete? = self.proven_scalar(t.core) else { return false; }
             let op? = scalar_code(fc, symbol, concrete, unary) else { return false; }
             return false while common.is_some() and common != op;
             common = op;
@@ -211,12 +260,12 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         return false while not (fc.pool.tag_of(t)
             matches .bound or .bound_large or .rigid_type or .associated_type);
         let unit = self.unit.*;
-        if unit.ptc.proven_constructor(fc.pool, t) is known? do {
+        if self.proven_scalar(t) is known? do {
             return scalar_cast_type(fc, known, source);
         }
 
         requirements.by_cases<fc>(self.input.*, unit, 0u32) do || -> !ElabErr bool {
-            let known? = unit.ptc.proven_constructor(fc.pool, t) else { return false; }
+            let known? = self.proven_scalar(t) else { return false; }
             scalar_cast_type(fc, known, source)
         }
     }
@@ -320,6 +369,28 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         self.kind(child) == .lit
     }
 
+    fn is_symbol_chain(*self, id: HirNodeId) -> bool {
+        var cur = id;
+        for _ in 0usize..16usize {
+            let k = self.kind(cur);
+            return true while k == .symbol;
+            return false while k != .projection;
+            cur = self.child(self.node(cur), 0usize)! {
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    fn contextual_shorthand(*self, id: HirNodeId) -> bool {
+        return true while self.kind(id) == .null_val or self.is_symbol_chain(id);
+        return false while self.kind(id) != .call;
+        let head = self.child(self.node(id), 0usize)! {
+            _ => return false,
+        }
+        self.is_symbol_chain(head)
+    }
+
     fn operator(*self, n: HirNode, tag: HirExprTag, want: ?TypeRef) -> !ElabErr ExprId {
         let a = self.child(n, 0usize)!;
         if tag == .binary {
@@ -341,20 +412,23 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
                 _ => self.operand_type(want),
             }
 
-            let infer_left = self.contextual_literal(a);
-            let infer_right = self.contextual_literal(b);
+            let equality = sign matches "==" or "!=";
+            let shorthand_left = equality and self.contextual_shorthand(a);
+            let shorthand_right = equality and self.contextual_shorthand(b);
+            let infer_left = self.contextual_literal(a) or shorthand_left;
+            let infer_right = self.contextual_literal(b) or shorthand_right;
             if infer_left and not infer_right {
                 let right = self.check(b, null)!;
                 let t = self.value_type(right);
                 let numeric = int_info(fc, t.core).is_some() or is_float(t.core) or self.bit_vector(t);
-                let left = self.check(a, if numeric { t } else { null })!;
+                let left = self.check(a, if shorthand_left or numeric { t } else { null })!;
 
                 return self.apply_binary(n, left, right);
             }
             let left = self.check(a, if infer_left { context } else { null })!;
             let t = self.value_type(left);
             let hint: ?TypeRef = when {
-                self.kind(b) matches .null_val or .symbol => t,
+                shorthand_right or (self.kind(b) matches .null_val or .symbol) => t,
                 infer_right
                     and (self.bit_vector(t) or int_info(fc, t.core).is_some() or is_float(t.core)) => t,
                 else => null,
@@ -421,12 +495,7 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
 
             let source = self.value_type(value);
             if tag == .refer {
-                let body = self.unit.*.body.body;
-
-                if body.op_of(value) == RawOp.field {
-                    let base = ExprId.new(body.raw_data_of(value).unwrap().as(u32)).unwrap();
-                    return error self.packed_address() while self.packed_field(self.value_type(base));
-                }
+                return error self.packed_address() while self.projects_packed_field(value);
 
                 return self.emit(n, RawOp.address_of, value.raw_u32().as(u64), self.pointer_to(source));
             }

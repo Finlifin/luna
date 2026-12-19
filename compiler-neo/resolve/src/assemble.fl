@@ -622,7 +622,7 @@ where
         modify(sources, strings, packages)
             and read(.heap, .external)
             and write(.heap, .external)
-            and kill(sources.buffer(), strings.buffer(), strings.meta_view(), .heap)
+            and kill(sources.buffer(), strings.buffer(), strings.meta_view(), .heap, .external)
             and system(),
 {
     var b = Builder.new(ModuleTree<>.new());
@@ -656,7 +656,7 @@ where
         modify(base, sources, strings, packages)
             and read(.heap, .external)
             and write(.heap, .external)
-            and kill(sources.buffer(), strings.buffer(), strings.meta_view(), .heap)
+            and kill(sources.buffer(), strings.buffer(), strings.meta_view(), .heap, .external)
             and system(),
 {
     var b = Builder.new(copy_base(base));
@@ -686,7 +686,7 @@ where
         modify(ast, strings, map)
             and read(.heap, .external)
             and write(.heap, .external)
-            and kill(.heap)
+            and kill(.heap, .external)
             and system(),
 {
     return error ResolveErr.InvalidPath while strings.get(name).is_none();

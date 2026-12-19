@@ -34,7 +34,12 @@ fn immutable_storage(fc: ?*luna_fcu.Fcu<>, p: Place) -> bool {
     let unit? = fc else { return false; }
     let decl? = luna_base.DeclId.new(p.ordinal) else { return false; }
     let source? = unit.decls.source(decl) else { return false; }
-    source.owner.item_tag == .const_def
+    return true while source.owner.item_tag == .const_def;
+    return false while source.owner.item_tag != .static_def
+        or source.owner.modifiers.is_mutable
+        or source.owner.body.is_none();
+    let ty? = unit.decls.signature(decl) else { return false; }
+    element_origins.scalar(unit.pool, ty.term())
 }
 
 impl ResourceGraph {
@@ -181,6 +186,34 @@ impl ResourceGraph {
         return error VerifyErr.SeparationUnproven(MemoryIssue { id: id, fact: f });
     }
 
+    fn forbids_sync_and_free(*self) -> bool {
+        return false while not self.explicit.*;
+        var any = false;
+        for i in 0usize..self.obligations.len() {
+            let action = self.obligations.get(i).unwrap().action;
+            continue while action matches .sub_view or .separated or .capability or .returned;
+            return false while not (action matches .read or .empty);
+            any = true;
+        }
+        any
+    }
+
+    fn has_trait_effect(*self) -> bool {
+        return false while not self.explicit.*;
+        var found = false;
+        for i in 0usize..self.obligations.len() {
+            let action = self.obligations.get(i).unwrap().action;
+            continue while action
+                matches .sub_view or .separated or .capability or .returned or .read or .empty;
+            if action == .trait_effect {
+                found = true;
+                continue;
+            }
+            return false;
+        }
+        found
+    }
+
     fn kind(*self) -> u8 {
         var read = false;
         var general = false;
@@ -188,7 +221,7 @@ impl ResourceGraph {
         for i in 0usize..self.facts.len() {
             let f = self.facts.get(i).unwrap();
             continue while f.action matches .returned or .empty or .separated or .sub_view or .capability;
-            return 4u8 while f.action matches .system_event or .drop_outcomes;
+            return 4u8 while f.action matches .system_event or .drop_outcomes or .trait_effect;
             read = true;
             general = general or not (f.place.root matches .param or .env_param);
             modifies = modifies or f.action != .read;

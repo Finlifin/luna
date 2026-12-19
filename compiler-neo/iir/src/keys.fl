@@ -65,9 +65,9 @@ impl RuntimeEnvShapeId {
     pub pure fn is_empty(self) -> bool = self matches .empty;
 }
 
-impl Send for RuntimeEnvShapeId {}
+unsafe impl Send for RuntimeEnvShapeId {}
 
-impl Sync for RuntimeEnvShapeId {}
+unsafe impl Sync for RuntimeEnvShapeId {}
 
 pub enum EnvAbiKind {
     zero_default_alloc,

@@ -261,6 +261,28 @@ where
         proof.representative
     }
 
+    -- Check whether a unary type predicate (`Type.predicates.*`, including
+    -- `is_integer` = 19, `is_signed_integer` = 20, `is_unsigned_integer` = 21,
+    -- `is_float` = 22) is proven in the active scope for `term`.
+    pub fn proven_type_pred(*self, pool: *SemanticPool<>, term: TermId, code: u32) -> bool {
+        var at = 0usize;
+        while at < self.guards.len() {
+            let item = self.guards.get(at).unwrap();
+            let width = item match {
+                .either(a, b) => 1usize + a.as(usize) + b.as(usize),
+                _ => 1usize,
+            }
+            at += width;
+            continue while width != 1usize;
+            let .test_type(subject, axis) = item else { continue; }
+            let implied = axis == code or (code == 19u32 and (axis == 20u32 or axis == 21u32));
+            continue while not implied;
+            return true while subject == term
+                or self.prove_in(.ty_eq(subject, term), pool, 4096u32).outcome matches .proved(_);
+        }
+        false
+    }
+
     pub fn prove(
         *self,
         prop: PtcProp,

@@ -22,9 +22,9 @@ pub enum TriviaKind {
 
 derive Clone, Copy, Eq, Ord, Hash, Debug for TriviaKind;
 
-impl Send for TriviaKind {}
+unsafe impl Send for TriviaKind {}
 
-impl Sync for TriviaKind {}
+unsafe impl Sync for TriviaKind {}
 
 pub struct TriviaPiece {
     pub kind: TriviaKind,
@@ -34,9 +34,9 @@ pub struct TriviaPiece {
 
 derive Clone, Copy, Eq, Debug for TriviaPiece;
 
-impl Send for TriviaPiece {}
+unsafe impl Send for TriviaPiece {}
 
-impl Sync for TriviaPiece {}
+unsafe impl Sync for TriviaPiece {}
 
 impl TriviaPiece {
     pub pure fn end(self) -> u32 = self.start.saturating_add(self.len);

@@ -574,6 +574,7 @@ test real_attrs_package_links_across_files {
         [
             "library/attrs/bindings.fl",
             "library/attrs/calling_convention/constructors.fl",
+            "library/attrs/codegen/mod.fl",
             "library/attrs/compilation/mod.fl",
             "library/attrs/derivation/mod.fl",
             "library/attrs/effects/mod.fl",
@@ -581,6 +582,7 @@ test real_attrs_package_links_across_files {
             "library/attrs/lib.fl",
             "library/attrs/macros/mod.fl",
             "library/attrs/mem/mod.fl",
+            "library/attrs/pipeline/mod.fl",
             "library/attrs/purity/mod.fl",
             "library/attrs/quote_fn_template/mod.fl",
             "library/attrs/staging/phase.fl",

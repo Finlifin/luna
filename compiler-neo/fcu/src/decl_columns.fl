@@ -14,9 +14,9 @@ use std.sync.{Send, Sync}
 use synth.SynthDefinition;
 use verify_summary.FnVerificationSummary;
 
-impl Send for DeclColumns {}
+unsafe impl Send for DeclColumns {}
 
-impl Sync for DeclColumns {}
+unsafe impl Sync for DeclColumns {}
 
 -- The checked projection list refines one local result bound. Only
 -- the portable footprint can cross the package boundary. Without the
@@ -237,6 +237,7 @@ impl DeclColumns {
         .names: Slice<SymId> = Slice<SymId>.empty(),
         .kind: NominalKind = .structure,
         .encoding: ?luna_pool.EnumRepr = null,
+        .has_quote_params: bool = false,
     ) -> bool
     where
         outcomes
@@ -270,6 +271,7 @@ impl DeclColumns {
         self.meta[i].fields.* = r;
         self.meta[i].encoding.* = encoding;
         self.meta[i].kind.* = kind;
+        self.meta[i].has_quote_params.* = has_quote_params;
         true
     }
 

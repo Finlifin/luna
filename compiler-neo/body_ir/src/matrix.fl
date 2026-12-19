@@ -524,7 +524,7 @@ impl:matrix BodyIrBuilder<.A = A, .allocator = alloc> where A :- Allocator, quot
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and kill(self.body.state_view(), .heap)
                 and read(arms, domains, errors, error_domains'reach, .heap)
-                and write(.heap)
+                and write(domains'cell, .heap)
                 and system(),
     {
         deliver_domain_alloc<

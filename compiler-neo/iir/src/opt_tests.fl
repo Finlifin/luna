@@ -153,13 +153,16 @@ test scan_hint_preserves_checked_scalar_loop {
     verify_iir_unit(ir.ref, pool.ref).unwrap();
     let baseline = ir.raw_data_of(body).unwrap();
     std.panic.assert_eq(mark_byte_scans(ir.ref, pool.ref), 1usize);
-    let view = IirInstView<.unit = ir.ref> { id: root }
-    let .loop_op(loop_data) = view else {
-        std.panic.assert(false);
-        return;
+    do {
+        let ir_ptr = ir.ref;
+        let view = IirInstView<.unit = ir_ptr> { id: root }
+        let .loop_op(loop_data) = view else {
+            std.panic.assert(false);
+            return;
+        }
+        std.panic.assert_eq(loop_data.vector_width, 16u32);
+        std.panic.assert_eq(loop_data.body, body);
     }
-    std.panic.assert_eq(loop_data.vector_width, 16u32);
-    std.panic.assert_eq(loop_data.body, body);
     std.panic.assert_eq(ir.raw_data_of(body).unwrap(), baseline);
     std.panic.assert_eq(mark_byte_scans(ir.ref, pool.ref), 0usize);
     verify_iir_unit(ir.ref, pool.ref).unwrap();

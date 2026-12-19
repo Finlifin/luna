@@ -37,17 +37,17 @@ struct Entries {
     idle: Vec<ComptimeArena<>> = Vec<ComptimeArena<>>.new(),
 }
 
-impl Send for Entries {}
+unsafe impl Send for Entries {}
 
-impl Sync for Entries {}
+unsafe impl Sync for Entries {}
 
 pub struct ComptimeMemo {
     entries: RwLock<Entries>,
 }
 
-impl Send for ComptimeMemo {}
+unsafe impl Send for ComptimeMemo {}
 
-impl Sync for ComptimeMemo {}
+unsafe impl Sync for ComptimeMemo {}
 
 impl ComptimeMemo {
     pub fn new() -> Self =
@@ -79,7 +79,7 @@ impl ComptimeMemo {
 
     pub fn len(*self) -> usize {
         let guard = self.entries.read();
-        count_entries(guard.as_ptr())
+        count_entries(unsafe { guard.as_ptr() })
     }
 }
 
@@ -157,7 +157,7 @@ impl Query {
 
     fn lookup(*self, cache: *ComptimeMemo, hash: u64) -> ?Hit {
         let guard = cache.entries.read();
-        let storage = guard.as_ptr();
+        let storage = unsafe { guard.as_ptr() }
         let i = self.find(storage, hash)?;
         let entry = storage.calls.get_ref(i).unwrap();
         var observed = Vec<Observation>.new();

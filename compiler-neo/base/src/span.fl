@@ -25,9 +25,9 @@ pub struct ItemRelSpan {
 
 derive Clone, Copy, Eq, Hash, Debug for ItemRelSpan;
 
-impl Send for ItemRelSpan {}
+unsafe impl Send for ItemRelSpan {}
 
-impl Sync for ItemRelSpan {}
+unsafe impl Sync for ItemRelSpan {}
 
 impl ItemRelSpan {
     pub const SYNTHETIC: Self = Self { rel_start: 0u32, rel_len: 0u32 }
@@ -64,9 +64,9 @@ pub struct ExtraSlice {
 
 derive Clone, Copy, Eq, Hash, Debug for ExtraSlice;
 
-impl Send for ExtraSlice {}
+unsafe impl Send for ExtraSlice {}
 
-impl Sync for ExtraSlice {}
+unsafe impl Sync for ExtraSlice {}
 
 impl ExtraSlice {
     pub const EMPTY: Self = Self { start: 0u32, len: 0u32 }
@@ -94,9 +94,9 @@ pub struct DiagSpan {
 
 derive Clone, Copy, Eq, Debug for DiagSpan;
 
-impl Send for DiagSpan {}
+unsafe impl Send for DiagSpan {}
 
-impl Sync for DiagSpan {}
+unsafe impl Sync for DiagSpan {}
 
 impl DiagSpan {
     pub pure fn new(file: FileId, start: u32, len: u32, .expansion: ?ExpansionId = null) -> Self {

@@ -162,7 +162,7 @@ impl:image_access Fcu<.A = A, .allocator = alloc> where A :- Allocator, quote al
 
     pub fn export_flimg(*self, pkg: PackageId, out_path: str) -> !FlimgErr Digest256 {
         let snapshot = self.decls.storage.read();
-        let table = snapshot.as_ptr();
+        let table = unsafe { snapshot.as_ptr() }
         let start = TermPlan.make(self.pool, table.first_local())!;
         let (p1, terms) = start.encode(self.pool)!;
         let (p2, decls) = declarations(table, p1, pkg)!;
@@ -258,7 +258,8 @@ impl:image_access Fcu<.A = A, .allocator = alloc> where A :- Allocator, quote al
 
         -- The registration guard still owns the write lock. Reborrow the
         -- inline table after growing the pool and image directory.
-        self.decls.storage.get_mut().base.* = end;
-        self.decls.storage.get_mut().vector_storage.* = storage;
+        -- Exclusive mount initialization before publication.
+        unsafe { self.decls.storage.get_mut() }.base.* = end;
+        unsafe { self.decls.storage.get_mut() }.vector_storage.* = storage;
     }
 }

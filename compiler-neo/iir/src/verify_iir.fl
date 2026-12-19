@@ -211,7 +211,8 @@ pub fn verify_iir_unit(
     .site: ?*VerificationSite = null,
 ) -> !IirVerifyErr void where A :- Allocator, quote alloc: lift *A {
     if site is cursor? do {
-        cursor.* = VerificationSite { started: true }
+        cursor.started.* = true;
+        cursor.span.* = ItemRelSpan.SYNTHETIC;
     }
 
     let n = unit.inst_count();

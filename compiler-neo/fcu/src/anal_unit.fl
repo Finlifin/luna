@@ -44,9 +44,9 @@ pub struct AnalUnit {
 
 derive Clone, Copy, Eq, Ord, Hash, Debug for AnalUnit;
 
-impl Send for AnalUnit {}
+unsafe impl Send for AnalUnit {}
 
-impl Sync for AnalUnit {}
+unsafe impl Sync for AnalUnit {}
 
 impl AnalUnit {
     pub pure fn new(kind: u16, id: u32, .sub: u16 = 0u16) -> Self {

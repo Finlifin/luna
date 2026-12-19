@@ -262,6 +262,7 @@ impl Context {
                 }
             },
             .drop_outcomes => return std.fmt.format("{}'drop_outcomes", name.as_str()),
+            .trait_effect => return String<>.from_str("trait effect"),
             .call_argument => "argument",
             .call_outcomes => return std.fmt.format("{}(...)'call_outcomes", name.as_str()),
             .returned or .element_source => return std.fmt.format("&{}", name.as_str()),
@@ -294,7 +295,14 @@ fn diagnostic(
     e: VerifyErr,
     hir: ?*FileHir<>,
     .sig: ?*Signature = null,
-) -> #emit_diag VerifyErr {
+) -> #emit_diag VerifyErr
+where
+    outcomes
+        read(fc, body, hir, sig, .heap, .external)
+            and write(.heap, .external)
+            and kill(.heap, .external)
+            and system(),
+{
     let source? = fc.decls.source(body.owner.*) else { return e; }
     let ctx = Context { fc: fc, body: body, source: source, hir: hir, sig: sig }
     var d = build(ctx, e);

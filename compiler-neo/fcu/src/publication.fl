@@ -228,7 +228,7 @@ impl:verified_products DenseDeclTable {
 
     pub fn forwarded_views(*self, id: DeclId) -> ?Vec<TermId> {
         let guard = self.storage.read();
-        let cols = guard.as_ptr();
+        let cols = unsafe { guard.as_ptr() }
         let i = cols.local_index(id)?;
         let contract = cols.contracts.get(i).unwrap()?;
         let span = contract.forwarding?;
@@ -241,7 +241,7 @@ impl:verified_products DenseDeclTable {
 
     pub fn direct_view(*self, id: DeclId) -> ?TermId {
         let guard = self.storage.read();
-        let cols = guard.as_ptr();
+        let cols = unsafe { guard.as_ptr() }
         let i = cols.local_index(id)?;
         let contract = cols.contracts.get(i).unwrap()?;
         contract.direct_view
@@ -273,7 +273,7 @@ impl:verified_products DenseDeclTable {
 
     pub fn proven_exit(*self, id: DeclId) -> ?Vec<u32> {
         let guard = self.storage.read();
-        let cols = guard.as_ptr();
+        let cols = unsafe { guard.as_ptr() }
         let i = cols.local_index(id)?;
         let span = cols.contracts.get(i).unwrap()?.proven_exit?;
         var result = Vec<u32>.new();
@@ -286,7 +286,7 @@ impl:verified_products DenseDeclTable {
     -- refinement retain the portable union of all possible effects.
     pub fn conditional_effects(*self, id: DeclId) -> ?Vec<u32> {
         let guard = self.storage.read();
-        let cols = guard.as_ptr();
+        let cols = unsafe { guard.as_ptr() }
         let i = cols.local_index(id)?;
         let contract = cols.contracts.get(i).unwrap()?;
         let span = contract.conditions?;
@@ -298,7 +298,7 @@ impl:verified_products DenseDeclTable {
 
     pub fn effect_views(*self, id: DeclId) -> ?Vec<u32> {
         let guard = self.storage.read();
-        let cols = guard.as_ptr();
+        let cols = unsafe { guard.as_ptr() }
         let i = cols.local_index(id)?;
         let contract = cols.contracts.get(i).unwrap()?;
         let span = contract.effect_views?;
@@ -310,7 +310,7 @@ impl:verified_products DenseDeclTable {
 
     pub fn contract_words(*self, id: DeclId, .trait_bound: bool = false) -> ?Vec<u32> {
         let guard = self.storage.read();
-        let cols = guard.as_ptr();
+        let cols = unsafe { guard.as_ptr() }
         let i = cols.local_index(id)?;
         let contract = cols.contracts.get(i).unwrap()?;
         let span = if trait_bound { contract.trait_bound? } else { contract.words }
@@ -415,7 +415,7 @@ impl:verified_queries Fcu<.A = A, .allocator = alloc> where A :- Allocator, quot
             -- The portable summary and its projection evidence belong
             -- to the same revision. Read them under one shared guard.
             let guard = self.decls.storage.read();
-            let cols = guard.as_ptr();
+            let cols = unsafe { guard.as_ptr() }
             let s? = cols.summary(id) else { return null; }
             let index = cols.local_index(id).ok_or(FlimgErr.InvalidRecord)!;
             let span = cols.effect_members.get(index).unwrap();

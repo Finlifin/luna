@@ -94,7 +94,12 @@ impl:overloads Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         left: ExprId,
         right: ?ExprId,
     ) -> !ElabErr ExprId {
-        let iface = ingest.builtin_trait(fc, self.input.*, op.protocol).ok_or(ElabErr.TypeMismatch)!;
+        var iface = ingest.builtin_trait(fc, self.input.*, op.protocol).ok_or(ElabErr.TypeMismatch)!;
+        if self.phase() == .comptime_phase {
+            if self.unit.*.overlay.lookup(.comptime_trait(iface)) is dual? do {
+                iface = dual;
+            }
+        }
         let arguments = self.operator_parameters(op, right)!;
         let target = self.value_type(left);
         if op.comparison and op.rhs and fc.pool.tag_of(target.core) == RawTermTag.optional {
@@ -145,7 +150,18 @@ impl:overloads Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
             subject = inner;
         }
         let key = fc.strings.lookup(op.member).ok_or(ElabErr.InvalidCall)!;
-        let invocation = self.commit_method(n, subject, key, left, iface, parameters)!;
+        var steps = Vec<ExprId>.new();
+        var invocation = self.commit_method(n, subject, key, left, iface, parameters)!;
+        let pre_sig = self.callable(self.value_type(invocation.callee).core).ok_or(ElabErr.InvalidCall)!;
+        let pre_first = self.signature_term(pre_sig, 2usize)!;
+        if
+            self.phase() == .runtime_phase
+                and fc.pool.tag_of(pre_first) == RawTermTag.pointer
+                and self.projects_packed_field(left)
+                and not self.needs_move(self.value_type(left))
+        {
+            invocation.receiver = self.materialize(n, left)!.append(steps.ref);
+        }
         let call = self.adapt_receiver(n, invocation, subject)!;
         let slot = call.witness.ok_or(ElabErr.InvalidCall)!;
         let evidence = ProtocolCall {
@@ -166,9 +182,20 @@ impl:overloads Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
                 self.phase() == .runtime_phase
                     and self.pointee(TypeRef.with_env(formal, method.env)) == ty_rhs
             {
+                var rhs_place = operand;
+                if self.projects_packed_field(rhs_place) {
+                    return error self.packed_address() while self.needs_move(ty_rhs);
+                    rhs_place = self.materialize(n, rhs_place)!.append(steps.ref);
+                }
                 values
                     .push(
-                        self.emit(n, RawOp.address_of, operand.raw_u32().as(u64), self.pointer_to(ty_rhs)),
+                        self
+                            .emit(
+                                n,
+                                RawOp.address_of,
+                                rhs_place.raw_u32().as(u64),
+                                self.pointer_to(ty_rhs),
+                            ),
                     );
             } else {
                 values.push(operand);
@@ -178,7 +205,7 @@ impl:overloads Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         let value = self.protocol_apply(n, evidence, call.callee, values.as_slice())!;
         return error ElabErr.TypeMismatch while op.comparison
             and self.value_type(value) != ty(TermId.ty_bool);
-        value
+        self.finish_steps(n, steps.as_slice(), value)
     }
 }
 

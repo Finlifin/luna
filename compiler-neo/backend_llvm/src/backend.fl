@@ -46,9 +46,9 @@ pub struct LlvmBackend {
 
 -- Dynamic loader lookups are thread-safe. The once cell is private,
 -- never replaced, and remains the sole owner until all workers join.
-impl Send for LlvmBackend {}
+unsafe impl Send for LlvmBackend {}
 
-impl Sync for LlvmBackend {}
+unsafe impl Sync for LlvmBackend {}
 
 impl LlvmBackend {
     pub fn new(.llvm_major_version: u32 = 0u32) -> Self {
@@ -63,7 +63,7 @@ impl LlvmBackend {
     }
 
     fn api(*self) -> &self !LlvmBackendErr Llvm {
-        let lib = self.library.get_or_try_init(|| Llvm.system_library())! {
+        let lib = unsafe { self.library.get_or_try_init(|| Llvm.system_library()) }! {
             e => return error LlvmBackendErr.LlvmInitFailed(e),
         }
 

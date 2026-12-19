@@ -33,9 +33,9 @@ pub typealias EffectRowId = TermHandle<EffectDomain>;
 
 derive Clone, Copy, Eq, Ord, Hash, Debug for TermHandle<Domain> where Domain;
 
-impl Send for TermHandle<Domain> where Domain {}
+unsafe impl Send for TermHandle<Domain> where Domain {}
 
-impl Sync for TermHandle<Domain> where Domain {}
+unsafe impl Sync for TermHandle<Domain> where Domain {}
 
 impl TermHandle<Domain> where Domain {
     pub pure fn term(self) -> TermId = self.raw;

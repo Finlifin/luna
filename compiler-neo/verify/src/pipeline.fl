@@ -402,6 +402,7 @@ struct EmptyViews {
     sites: Vec<ExprId> = Vec<ExprId>.new(),
     receivers: Vec<places.Place> = Vec<places.Place>.new(),
     members: Vec<DeclId> = Vec<DeclId>.new(),
+    pure_trait_sites: Vec<ExprId> = Vec<ExprId>.new(),
 }
 
 impl EmptyViews {
@@ -421,6 +422,114 @@ impl EmptyViews {
         }
         false
     }
+
+    fn add_pure_trait_site(*self, site: ExprId) {
+        return while self.is_pure_trait_site(site);
+        self.pure_trait_sites.push(site);
+    }
+
+    fn is_pure_trait_site(*self, site: ExprId) -> bool {
+        self.pure_trait_sites.as_slice().contains(site.ref)
+    }
+}
+
+fn trait_owns_member(fc: *Fcu<>, trait_decl: DeclId, member: DeclId) -> bool {
+    let meta = fc.metadata(trait_decl)! {
+        _ => return false,
+    }
+    for i in 0usize..meta.associated.len_usize() {
+        let item = fc.associated(trait_decl, i)! {
+            _ => return false,
+        }
+        return true while item == member;
+    }
+    false
+}
+
+fn trait_method_is_read_only(
+    pt: *PerThread<fc>,
+    overlay: *ImplOverlay<>,
+    subject: luna_pool.TypeRef,
+    trait_decl: DeclId,
+    method_name: luna_base.SymId,
+    depth: u32,
+) -> !VerifyErr bool where quote fc: *Fcu {
+    return false while depth >= 16u32
+        or not luna_pool.closed_identity(fc.pool, subject.core, .env = subject.env);
+    var inf = luna_pool.InferenceArena<>.new();
+    var solver = luna_resolution.PtcSolver<>.new();
+    var scratch = luna_body_ir.BodyIrBuilder<>.new(trait_decl);
+    let choice =
+        luna_resolution
+            .select_trait_impl(
+                pt,
+                subject,
+                trait_decl,
+                Slice<luna_pool.TypeRef>.empty(),
+                .runtime_phase,
+                overlay,
+                inf.ref,
+                solver.ref,
+                .builder = scratch.ref,
+            );
+    let .selected(witness) = choice else { return false; }
+    let owner = witness.kind match {
+        .frozen_impl(d) or .mounted_named_impl(d) => d,
+        _ => return false,
+    }
+    let impl_meta = fc.metadata(owner)! {
+        _ => return false,
+    }
+    var target: ?DeclId = null;
+    for j in 0usize..impl_meta.associated.len_usize() {
+        let candidate = fc.associated(owner, j)! {
+            _ => return false,
+        }
+        let meta = fc.metadata(candidate)! {
+            _ => continue,
+        }
+        if meta.name == method_name {
+            target = candidate;
+            break;
+        }
+    }
+    let concrete? = target else { return false; }
+    let draft = oracle.Draft.from_declaration(fc, concrete)!;
+    return true while not draft.default_bound and draft.read_only_outcomes();
+    return false while draft.default_bound;
+    var has_te = false;
+    for i in 0usize..draft.facts.len() {
+        let f = draft.facts.get(i).unwrap();
+        continue while f.action
+            matches .sub_view or .separated or .capability or .returned or .read or .empty;
+        if f.action == .trait_effect {
+            let te_member? = DeclId.new(f.target.ordinal) else { return false; }
+            return false while not trait_owns_member(fc, trait_decl, te_member);
+            has_te = true;
+            continue;
+        }
+        return false;
+    }
+    return false while not has_te;
+    let words = scratch.body.extra_slice();
+    var any_ty = false;
+    var pos = witness.impl_subst.start_usize();
+    while pos + 1usize < witness.impl_subst.end_usize() {
+        let core? = luna_pool.TermId.from_raw(words[pos].*) else { return false; }
+        let env? = luna_pool.RuntimeEnvId.new(words[pos + 1usize].*) else { return false; }
+        pos += 2usize;
+        continue while fc.pool.sort(core) != .ty;
+        any_ty = true;
+        return false while not trait_method_is_read_only(
+            pt,
+            overlay,
+            luna_pool.TypeRef.with_env(core, env),
+            trait_decl,
+            method_name,
+            depth + 1u32,
+        )!;
+    }
+    any_ty
 }
 
 fn empty_override(
@@ -473,6 +582,69 @@ fn select_empty_views(
     for i in 0usize..body.expr_count() {
         let id = ExprId.new(i.as(u32)).unwrap();
         let site? = calls.Call.read(body, id)! else { continue; }
+        if calls.ground_impl_callee(fc, body, site) is concrete? do {
+            let draft = oracle.Draft.from_declaration(fc, concrete)!;
+            var has_te = false;
+            var clean = not draft.default_bound;
+            let slot = site.witness.unwrap();
+            let record = body.witness_of(slot).unwrap();
+            for k in 0usize..draft.facts.len() {
+                let f = draft.facts.get(k).unwrap();
+                continue while f.action
+                    matches .sub_view or .separated or .capability or .returned or .read or .empty;
+                if f.action == .trait_effect {
+                    let te_member? = DeclId.new(f.target.ordinal) else {
+                        clean = false;
+                        break;
+                    }
+                    if not trait_owns_member(fc, record.trait_decl, te_member) {
+                        clean = false;
+                        break;
+                    }
+                    has_te = true;
+                    continue;
+                }
+                clean = false;
+                break;
+            }
+            if clean and has_te {
+                if fc.metadata(concrete) is cmeta! do {
+                    let words = body.extra_slice();
+                    var any_ty = false;
+                    var all_ok = true;
+                    var pos = record.impl_subst.start_usize();
+                    while pos + 1usize < record.impl_subst.end_usize() {
+                        let core? = luna_pool.TermId.from_raw(words[pos].*) else {
+                            all_ok = false;
+                            break;
+                        }
+                        let env? = luna_pool.RuntimeEnvId.new(words[pos + 1usize].*) else {
+                            all_ok = false;
+                            break;
+                        }
+                        pos += 2usize;
+                        continue while fc.pool.sort(core) != .ty;
+                        any_ty = true;
+                        let ok =
+                            trait_method_is_read_only(
+                                pt,
+                                overlay,
+                                luna_pool.TypeRef.with_env(core, env),
+                                record.trait_decl,
+                                cmeta.name,
+                                0u32,
+                            )!;
+                        if not ok {
+                            all_ok = false;
+                            break;
+                        }
+                    }
+                    if any_ty and all_ok {
+                        result.ref.add_pure_trait_site(id);
+                    }
+                }
+            }
+        }
         let callee? = site.callee else { continue; }
         let views? = fc.decls.effect_views(callee) else { continue; }
         let words = fc.decls.contract_words(callee).ok_or(VerifyErr.CfgMalformed)!;
