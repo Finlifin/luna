@@ -214,13 +214,19 @@ pub fn elaborate_code_quote(
     }
 
     // Swap `elab.body`, `elab.locals`, `elab.expr_code_handles`, `elab.control`,
+    // `elab.captures`, `elab.effects`, `elab.handled_effect_ops`, `elab.expected_return_ty`,
     // `elab.uninit_locals`, and `elab.active_quote_hole` temporarily with isolated fragment state!
     let prev_modal = elab.modal;
     let prev_in_comptime_block = elab.in_comptime_block;
     let prev_in_const_local_init = elab.in_const_local_init;
     let prev_quote_hole = elab.active_quote_hole.replace(None);
+    let prev_expected_return = elab.expected_return_ty.take();
+    let prev_had_body_error = elab.had_body_error;
     let mut frag_expr_handles = rustc_hash::FxHashMap::default();
     let mut frag_control = Vec::new();
+    let mut frag_captures = Vec::new();
+    let mut frag_effects = Vec::new();
+    let mut frag_handled_ops = Vec::new();
     let mut frag_uninit = rustc_hash::FxHashSet::default();
     // Start captures without an input. A read before definite assignment
     // records a requirement to discharge when the fragment is actually used.
@@ -241,19 +247,31 @@ pub fn elaborate_code_quote(
     std::mem::swap(&mut elab.locals, &mut frag_locals);
     std::mem::swap(&mut elab.expr_code_handles, &mut frag_expr_handles);
     std::mem::swap(&mut elab.control, &mut frag_control);
+    std::mem::swap(&mut elab.captures, &mut frag_captures);
+    std::mem::swap(&mut elab.effects, &mut frag_effects);
+    std::mem::swap(&mut elab.handled_effect_ops, &mut frag_handled_ops);
     std::mem::swap(&mut elab.uninit_locals, &mut frag_uninit);
     let quoted_res = elaborate_expr(exec, elab, file, quoted_expr, code_result_exp);
     std::mem::swap(&mut elab.uninit_locals, &mut frag_uninit);
+    std::mem::swap(&mut elab.handled_effect_ops, &mut frag_handled_ops);
+    std::mem::swap(&mut elab.effects, &mut frag_effects);
+    std::mem::swap(&mut elab.captures, &mut frag_captures);
     std::mem::swap(&mut elab.control, &mut frag_control);
     std::mem::swap(&mut elab.expr_code_handles, &mut frag_expr_handles);
     std::mem::swap(&mut elab.locals, &mut frag_locals);
     std::mem::swap(&mut elab.body, &mut frag_builder);
+    elab.expected_return_ty = prev_expected_return;
     elab.active_quote_hole = prev_quote_hole;
     elab.in_const_local_init = prev_in_const_local_init;
     elab.in_comptime_block = prev_in_comptime_block;
     elab.modal = prev_modal;
 
     let (frag_root, raw_result_ty) = quoted_res?;
+    if prev_had_body_error.is_none()
+        && let Some(diag) = elab.had_body_error
+    {
+        return Err(ElabError::Failed(diag));
+    }
     let result_ty = if raw_result_ty.core == TermId::NEVER {
         code_result_exp.unwrap_or(raw_result_ty)
     } else {
@@ -751,8 +769,13 @@ pub fn elaborate_code_pattern_quote(
     let prev_in_comptime_block = elab.in_comptime_block;
     let prev_in_const_local_init = elab.in_const_local_init;
     let prev_quote_hole = elab.active_quote_hole.replace(None);
+    let prev_expected_return = elab.expected_return_ty.take();
+    let prev_had_body_error = elab.had_body_error;
     let mut frag_expr_handles = rustc_hash::FxHashMap::default();
     let mut frag_control = Vec::new();
+    let mut frag_captures = Vec::new();
+    let mut frag_effects = Vec::new();
+    let mut frag_handled_ops = Vec::new();
     let mut frag_uninit = rustc_hash::FxHashSet::default();
     elab.modal.remove(crate::undo::UnitModalFlags::IN_COMPTIME);
     elab.modal.insert(crate::undo::UnitModalFlags::IN_QUOTE);
@@ -762,20 +785,32 @@ pub fn elaborate_code_pattern_quote(
     std::mem::swap(&mut elab.locals, &mut frag_locals);
     std::mem::swap(&mut elab.expr_code_handles, &mut frag_expr_handles);
     std::mem::swap(&mut elab.control, &mut frag_control);
+    std::mem::swap(&mut elab.captures, &mut frag_captures);
+    std::mem::swap(&mut elab.effects, &mut frag_effects);
+    std::mem::swap(&mut elab.handled_effect_ops, &mut frag_handled_ops);
     std::mem::swap(&mut elab.uninit_locals, &mut frag_uninit);
     let pat_res =
         crate::patterns::elaborate_pattern(exec, elab, file, quoted_pat, subject_ty, false);
     std::mem::swap(&mut elab.uninit_locals, &mut frag_uninit);
+    std::mem::swap(&mut elab.handled_effect_ops, &mut frag_handled_ops);
+    std::mem::swap(&mut elab.effects, &mut frag_effects);
+    std::mem::swap(&mut elab.captures, &mut frag_captures);
     std::mem::swap(&mut elab.control, &mut frag_control);
     std::mem::swap(&mut elab.expr_code_handles, &mut frag_expr_handles);
     std::mem::swap(&mut elab.locals, &mut frag_locals);
     std::mem::swap(&mut elab.body, &mut frag_builder);
+    elab.expected_return_ty = prev_expected_return;
     elab.active_quote_hole = prev_quote_hole;
     elab.in_const_local_init = prev_in_const_local_init;
     elab.in_comptime_block = prev_in_comptime_block;
     elab.modal = prev_modal;
 
     let elab_pat = pat_res?;
+    if prev_had_body_error.is_none()
+        && let Some(diag) = elab.had_body_error
+    {
+        return Err(ElabError::Failed(diag));
+    }
 
     let mut outputs: Vec<PatternOutputEntry> = Vec::new();
     let mut code_ctx_pairs: SmallVec<[(fcu::SymId, TermId); 4]> = SmallVec::new();
@@ -963,18 +998,30 @@ pub fn eval_code_producing_comptime_call(
     let prev_modal = elab.modal;
     let prev_exp_ret = elab.expected_return_ty;
     let prev_ct_block = elab.in_comptime_block;
+    let prev_had_body_error = elab.had_body_error;
     let prev_loc = (elab.file, elab.pkg, elab.module);
     let prev_clause_scope = std::mem::replace(&mut elab.clause_scope, new_clause_scope);
     let mut callee_expr_handles = rustc_hash::FxHashMap::default();
+    let mut callee_control = Vec::new();
+    let mut callee_captures = Vec::new();
+    let mut callee_effects = Vec::new();
+    let mut callee_handled_ops = Vec::new();
+    let mut callee_uninit = rustc_hash::FxHashSet::default();
     elab.file = callee_file.file_id;
     elab.pkg = callee_file.pkg;
     elab.module = callee_file.module;
     elab.modal |= crate::undo::UnitModalFlags::IN_COMPTIME;
+    elab.modal.remove(crate::undo::UnitModalFlags::IN_QUOTE);
     elab.in_comptime_block = true;
     elab.expected_return_ty = Some(final_ret);
     std::mem::swap(&mut elab.body, &mut callee_builder);
     std::mem::swap(&mut elab.locals, &mut callee_locals);
     std::mem::swap(&mut elab.expr_code_handles, &mut callee_expr_handles);
+    std::mem::swap(&mut elab.control, &mut callee_control);
+    std::mem::swap(&mut elab.captures, &mut callee_captures);
+    std::mem::swap(&mut elab.effects, &mut callee_effects);
+    std::mem::swap(&mut elab.handled_effect_ops, &mut callee_handled_ops);
+    std::mem::swap(&mut elab.uninit_locals, &mut callee_uninit);
     let body_res = elaborate_expr(
         exec,
         elab,
@@ -982,6 +1029,11 @@ pub fn eval_code_producing_comptime_call(
         callee_body_hir.value,
         Some(final_ret),
     );
+    std::mem::swap(&mut elab.uninit_locals, &mut callee_uninit);
+    std::mem::swap(&mut elab.handled_effect_ops, &mut callee_handled_ops);
+    std::mem::swap(&mut elab.effects, &mut callee_effects);
+    std::mem::swap(&mut elab.captures, &mut callee_captures);
+    std::mem::swap(&mut elab.control, &mut callee_control);
     std::mem::swap(&mut elab.expr_code_handles, &mut callee_expr_handles);
     std::mem::swap(&mut elab.locals, &mut callee_locals);
     std::mem::swap(&mut elab.body, &mut callee_builder);
@@ -994,6 +1046,11 @@ pub fn eval_code_producing_comptime_call(
     elab.modal = prev_modal;
 
     let (ret_expr, ret_ty) = body_res?;
+    if prev_had_body_error.is_none()
+        && let Some(diag) = elab.had_body_error
+    {
+        return Err(ElabError::Failed(diag));
+    }
     let static_handle = resolve_expr_code_handle_in(
         &callee_builder,
         &callee_locals,

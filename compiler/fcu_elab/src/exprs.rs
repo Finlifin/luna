@@ -2603,6 +2603,18 @@ fn elaborate_expr_guarded(
             Ok((e, ty))
         }
         OwnedExprKind::Return(opt_val) => {
+            if elab.expected_return_ty.is_none() && elab.captures.is_empty() {
+                if elab.undo.in_speculative_probe() {
+                    return Err(ElabError::TransitiveFail);
+                }
+                let msg = if elab.modal.contains(UnitModalFlags::IN_QUOTE) {
+                    "`return` cannot target an enclosing function across a CMTT quote boundary"
+                } else {
+                    "`return` is only valid inside a function or closure"
+                };
+                let diag = elab.emit_error(span, Some(2212), msg);
+                return Err(ElabError::Failed(diag));
+            }
             let ret_exp = elab
                 .expected_return_ty
                 .map(|e| unwrap_computation(elab.pool(), e));

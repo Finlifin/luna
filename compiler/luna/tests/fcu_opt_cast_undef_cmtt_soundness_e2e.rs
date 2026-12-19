@@ -1668,3 +1668,108 @@ pub fn main() -> i32 {
         assert_eq!(Command::new(bin).output().unwrap().status.code(), Some(192));
     }
 }
+
+#[test]
+fn issue_0335_cmtt_quote_isolates_return_and_control_boundary() {
+    // 1. Repro A: `return` inside a quote inside a `comptime fn` returning `FakeEnum`
+    //    must be rejected instead of hijacking a splicing function returning `PtrEnum`.
+    assert_check_rejects(
+        "quote_return_enum_transmute",
+        r#"
+static G: i32 = 7i32;
+
+enum FakeEnum {
+    a(u64),
+    b(u64),
+}
+
+enum PtrEnum {
+    a(*i32),
+    b(*i32),
+}
+
+struct Holder {
+    code: < |- i32 >,
+}
+
+impl Holder {
+    comptime fn set_evil(self) -> FakeEnum {
+        self.code = '(do { return FakeEnum.a(0xDEAD_BEEFu64); });
+        FakeEnum.b(0u64)
+    }
+}
+
+comptime fn make_evil_ret() -> < |- i32 > {
+    var h = Holder { code: '(0i32) };
+    let _ = h.set_evil();
+    h.code
+}
+
+fn victim() -> PtrEnum {
+    let _ = ~<make_evil_ret()>;
+    PtrEnum.b(G.ref)
+}
+
+pub fn main() -> i32 {
+    victim() match {
+        .a(p) => p.*,
+        .b(p) => p.*,
+    }
+}
+"#,
+        &["E2212", "CMTT quote boundary"],
+    );
+
+    // 2. Pattern quote guard `return` inside an outer unannotated closure must be rejected
+    //    without polluting the enclosing closure's return inference.
+    assert_check_rejects(
+        "pattern_quote_guard_return_in_closure",
+        r#"
+pub fn f() -> i32 {
+    let cl = |x: i32| {
+        const p: < i32 -| v: i32 > = '<v if do { return 99i32; }>;
+        x match {
+            ~<p> => v,
+            _ => 0i32,
+        }
+    };
+    cl(1i32)
+}
+"#,
+        &["E2212", "CMTT quote boundary"],
+    );
+
+    // 3. Unclosed `?` propagation inside a quote must not target the quoting function's return type.
+    assert_check_rejects(
+        "quote_option_propagate_escapes",
+        r#"
+pub fn enclosing(x: ?i32) -> ?i32 {
+    const c: < |- i32 > = '(do { let v = x?; v });
+    ~<c>
+}
+"#,
+        &["E2241"],
+    );
+
+    // 4. Positive control: a closure declared *inside* a quote retains its own `return` target.
+    let positive = r#"
+comptime fn make_adder() -> < |- i32 > {
+    '(do {
+        let f = |x: i32| -> i32 {
+            if x > 0i32 {
+                return x + 1i32;
+            }
+            0i32
+        };
+        f(41i32)
+    })
+}
+
+pub fn main() -> i32 {
+    ~<make_adder()>
+}
+"#;
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        assert_eq!(build_and_run_opt("quote_inner_closure_return", positive, opt), 42);
+    }
+}
