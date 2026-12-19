@@ -322,6 +322,14 @@ where
 
             -- A PTC equality can expose any constructor, including a
             -- nominal head in an imported declaration namespace.
+            if source == 0u8 {
+                let local = fcu.impl_index.owner_range(id);
+                add_range(output.ref, fcu, source, id, null, local)!;
+                continue;
+            }
+
+            -- Imported handles are remapped into the current namespace.
+            -- Local owner order cannot be assumed for disk buckets.
             let count = fcu.impl_count(source)!;
             let all = ExtraSlice.new(0u32, count.as(u32)).ok_or(FlimgErr.InvalidRecord)!;
             add_range(output.ref, fcu, source, id, null, all)!;

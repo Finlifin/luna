@@ -310,6 +310,32 @@ impl FrozenImplIndex {
 
     pub fn len(*self) -> usize = self.rows.len();
 
+    -- Owner is the leading key of every sorted bucket. A query with
+    -- an unresolved subject must keep all its constructor families,
+    -- including blanket impls. Named and inherent rows still need the
+    -- usual visibility checks when their owner number coincides.
+    pub fn owner_range(*self, decl: DeclId) -> ExtraSlice {
+        let key = decl.raw_u32();
+        let start = self.owner_limit(key, false);
+        let end = self.owner_limit(key, true);
+        ExtraSlice.new(start.as(u32), (end - start).as(u32)).unwrap()
+    }
+
+    fn owner_limit(*self, key: u32, inclusive: bool) -> usize {
+        var low = 0usize;
+        var high = self.rows.len();
+        while low < high {
+            let mid = low + (high - low) / 2usize;
+            let owner = self.rows.get(mid).unwrap().key().owner;
+            if owner < key or (inclusive and owner == key) {
+                low = mid + 1usize;
+            } else {
+                high = mid;
+            }
+        }
+        low
+    }
+
     pub fn bucket(*self, trait_decl: DeclId, head: u32) -> ExtraSlice {
         return ExtraSlice.EMPTY while head > 255u32 and head != BLANKET;
         self.buckets.get(Head { tag: head }.bucket(trait_decl.raw_u32(), false)).unwrap_or(ExtraSlice.EMPTY)

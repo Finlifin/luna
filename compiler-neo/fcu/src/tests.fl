@@ -213,6 +213,15 @@ test bucket_partitions_and_freeze_order {
         let decl = frozen.entry(i).unwrap().impl_decl;
         std.panic.assert_eq(frozen.unique_row(decl).unwrap(), i);
     }
+    let range = frozen.owner_range(id);
+    std.panic.assert_eq(range.len, 4u32);
+    for i in range.start_usize()..range.end_usize() {
+        std.panic.assert_eq(frozen.entry(i).unwrap().trait_decl, id);
+        std.panic.assert(not frozen.entry(i).unwrap().inherent);
+        std.panic.assert(frozen.entry(i).unwrap().name.is_none());
+    }
+    std.panic.assert_eq(frozen.owner_range(DeclId.new(5u32).unwrap()).len, 0u32);
+    std.panic.assert_eq(frozen.owner_range(e.impl_decl).len, 1u32);
     let group = frozen.bucket(id, 0u32);
     std.panic.assert_eq(group.len, 3u32);
     std.panic.assert_eq(frozen.entry(group.start_usize()).unwrap().impl_decl.raw_u32(), 4u32);
