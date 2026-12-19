@@ -228,6 +228,9 @@ pub struct UnitElab<'pt, 'fcu, 'bump> {
     pub in_symbolic_inline_fallback: bool,
     /// True while elaborating the immediate callee of a typed intrinsic cast `expr'intrinsic(...).as(T)`.
     pub in_typed_intrinsic_cast: bool,
+    /// Nesting depth of enclosing whole-value pattern bindings (`pat as whole`) or negations
+    /// (`not pat`) where inner struct patterns are purely observational (DR-0020).
+    pub pattern_whole_binding_depth: u32,
     /// Shared binding map active while elaborating an `OwnedPatternKind::Or` pattern so all
     /// alternatives write identically-named bindings into the same `LocalIdx`.
     pub(crate) or_pat_bindings: Option<crate::patterns::AlternativeBindings>,
@@ -329,6 +332,7 @@ impl<'pt, 'fcu, 'bump> UnitElab<'pt, 'fcu, 'bump> {
             in_runtime_const_probe: false,
             in_symbolic_inline_fallback: false,
             in_typed_intrinsic_cast: false,
+            pattern_whole_binding_depth: 0,
             or_pat_bindings: None,
             match_view_collector: None,
             expected_return_ty: None,

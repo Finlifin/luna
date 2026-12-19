@@ -1,7 +1,7 @@
 # Issue 0273: `elaborate_struct_payload_fields` (`VariantPatternView`) Omits `check_struct_field_visibility` — Safe Overwrite of Private `Vec.raw_addr` & `SIGSEGV`
 
 - **Severity**: Sev-0 (2nd-order bypass of Issue `0062`: 10-line safe `VariantPatternView` extracts writable `*usize` pointers to cross-package package-private `Vec.raw_addr` / `Vec.raw_len`, causing 100%-safe arbitrary memory read/write `SIGSEGV` at both `-O0` and `-O2`)
-- **Status**: Open on `luna-s1-astra2` (`dev@f5b1ca64`)
+- **Status**: Resolved on `swarm/fix-elab` (`elaborate_struct_payload_fields` now enforces `check_struct_pattern_access` including `E2271` field visibility, `E2272` union `unsafe` checks, and DR-0020 owning destructuring checks)
 - **Affected Subsystem**:
   - `compiler/fcu_elab/src/patterns.rs:6715-6835` (`elaborate_struct_payload_fields` validates field existence at line `6772` but never calls `crate::exprs::check_struct_field_visibility`)
 

@@ -4025,37 +4025,15 @@ fn elaborate_expr_guarded(
                     _ => None,
                 }
             };
-            if let Some((dst_ctx, _dst_is_ptr, dst_iface, dst_args)) =
+            if let Some((dst_ctx, dst_is_ptr, dst_iface, dst_args)) =
                 extract_dyn_shape(target_ty.core)
             {
-                if let Some((src_ctx, _src_is_ptr, src_iface, src_args)) =
-                    extract_dyn_shape(v_ty.core)
-                {
-                    if src_iface != dst_iface || src_args.len() != dst_args.len() {
-                        if elab.undo.in_speculative_probe() {
-                            return Err(ElabError::TransitiveFail);
-                        }
-                        let src_str = elab.format_type_ref(v_ty);
-                        let dst_str = elab.format_type_ref(target_ty);
-                        let diag = elab.emit_error(
-                            span,
-                            Some(2237),
-                            format!(
-                                "cannot cast `{src_str}` to `{dst_str}`: incompatible trait object interface or type arguments"
-                            ),
-                        );
-                        return Err(ElabError::Failed(diag));
-                    }
-                    for (&sa, &da) in src_args.iter().zip(dst_args.iter()) {
-                        if sa != da {
-                            unify_expected(
-                                elab,
-                                TypeRef::from_closed(sa),
-                                TypeRef::from_closed(da),
-                                span,
-                            )?;
-                        }
-                    }
+                let check_dyn_context = |elab: &mut UnitElab<'_, '_, '_>,
+                                         src_ctx: Option<TermId>,
+                                         dst_ctx: Option<TermId>,
+                                         src_ty: TypeRef,
+                                         dst_ty: TypeRef|
+                 -> ElabResult<()> {
                     match (src_ctx, dst_ctx) {
                         (Some(sc), None) => {
                             let src_empty = matches!(
@@ -4066,8 +4044,8 @@ fn elaborate_expr_guarded(
                                 if elab.undo.in_speculative_probe() {
                                     return Err(ElabError::TransitiveFail);
                                 }
-                                let src_str = elab.format_type_ref(v_ty);
-                                let dst_str = elab.format_type_ref(target_ty);
+                                let src_str = elab.format_type_ref(src_ty);
+                                let dst_str = elab.format_type_ref(dst_ty);
                                 let diag = elab.emit_error(
                                     span,
                                     Some(2237),
@@ -4096,8 +4074,8 @@ fn elaborate_expr_guarded(
                                 if elab.undo.in_speculative_probe() {
                                     return Err(ElabError::TransitiveFail);
                                 }
-                                let src_str = elab.format_type_ref(v_ty);
-                                let dst_str = elab.format_type_ref(target_ty);
+                                let src_str = elab.format_type_ref(src_ty);
+                                let dst_str = elab.format_type_ref(dst_ty);
                                 let diag = elab.emit_error(
                                     span,
                                     Some(2237),
@@ -4110,33 +4088,73 @@ fn elaborate_expr_guarded(
                         }
                         (None, None) => {}
                     }
+                    Ok(())
+                };
+                if let Some((src_ctx, src_is_ptr, src_iface, src_args)) =
+                    extract_dyn_shape(v_ty.core)
+                {
+                    if src_is_ptr != dst_is_ptr {
+                        if elab.undo.in_speculative_probe() {
+                            return Err(ElabError::TransitiveFail);
+                        }
+                        let src_str = elab.format_type_ref(v_ty);
+                        let dst_str = elab.format_type_ref(target_ty);
+                        let diag = elab.emit_error(
+                            span,
+                            Some(2268),
+                            format!(
+                                "cannot cast `{src_str}` to `{dst_str}`: dynamic ownership requires explicit storage"
+                            ),
+                        );
+                        return Err(ElabError::Failed(diag));
+                    }
+                    if src_iface != dst_iface || src_args.len() != dst_args.len() {
+                        if elab.undo.in_speculative_probe() {
+                            return Err(ElabError::TransitiveFail);
+                        }
+                        let src_str = elab.format_type_ref(v_ty);
+                        let dst_str = elab.format_type_ref(target_ty);
+                        let diag = elab.emit_error(
+                            span,
+                            Some(2237),
+                            format!(
+                                "cannot cast `{src_str}` to `{dst_str}`: incompatible trait object interface or type arguments"
+                            ),
+                        );
+                        return Err(ElabError::Failed(diag));
+                    }
+                    for (&sa, &da) in src_args.iter().zip(dst_args.iter()) {
+                        if sa != da {
+                            unify_expected(
+                                elab,
+                                TypeRef::from_closed(sa),
+                                TypeRef::from_closed(da),
+                                span,
+                            )?;
+                        }
+                    }
+                    check_dyn_context(elab, src_ctx, dst_ctx, v_ty, target_ty)?;
                     return Ok((v_e, target_ty));
+                }
+                if !dst_is_ptr {
+                    if elab.undo.in_speculative_probe() {
+                        return Err(ElabError::TransitiveFail);
+                    }
+                    let diag = elab.emit_error(
+                        span,
+                        Some(2268),
+                        "dynamic ownership requires explicit storage. Use `.ref.dyn(...)` or `*dyn ...` for a borrowed view",
+                    );
+                    return Err(ElabError::Failed(diag));
                 }
                 let (dyn_e, dyn_ty) = elaborate_dyn_cast_for_trait(
                     exec, elab, v_e, v_ty, dst_iface, dst_args, span, range,
                 )?;
-                if dst_ctx.is_none()
-                    && let TermData::ContextualClosure { context, .. } =
-                        elab.pool().view(dyn_ty.core)
-                    && !matches!(
-                        elab.pool().view(context),
-                        TermData::ClosureContextValue(elems) if elems.is_empty()
-                    )
-                {
-                    if elab.undo.in_speculative_probe() {
-                        return Err(ElabError::TransitiveFail);
-                    }
-                    let src_str = elab.format_type_ref(dyn_ty);
-                    let dst_str = elab.format_type_ref(target_ty);
-                    let diag = elab.emit_error(
-                        span,
-                        Some(2237),
-                        format!(
-                            "cannot cast `{src_str}` to `{dst_str}`: cannot erase `%c` closure context"
-                        ),
-                    );
-                    return Err(ElabError::Failed(diag));
-                }
+                let produced_ctx = match elab.pool().view(dyn_ty.core) {
+                    TermData::ContextualClosure { context, .. } => Some(context),
+                    _ => None,
+                };
+                check_dyn_context(elab, produced_ctx, dst_ctx, dyn_ty, target_ty)?;
                 return Ok((dyn_e, dyn_ty));
             }
             validate_as_cast(exec, elab, v_ty, target_ty, span)?;
@@ -21894,7 +21912,7 @@ fn check_projected_field(
     check_struct_field_visibility(exec, elab, decl, idx, field_name, span)
 }
 
-fn check_union_access(
+pub(crate) fn check_union_access(
     elab: &mut UnitElab<'_, '_, '_>,
     decl: DeclId,
     field: Option<&str>,

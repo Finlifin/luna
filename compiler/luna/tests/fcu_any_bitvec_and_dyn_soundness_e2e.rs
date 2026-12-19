@@ -1344,7 +1344,45 @@ fn main() -> i32 {
 "#,
         &["E2202", "expected `*i32`", "found `u64`"],
     );
-    // 5. Positive control: matching generic args `.as(*dyn Producer<u64>)` succeeds.
+    // 5. Reject stripping `*` (`*dyn -> dyn`) or fabricating bare `dyn` from concrete pointer (DR-0007).
+    assert_check_rejects(
+        "dyn_as_strips_pointer",
+        r#"
+trait Producer where T {
+    fn get(*self) -> T;
+}
+struct ValSource { val: u64 }
+impl Producer<u64> for ValSource {
+    fn get(*self) -> u64 { self.*.val }
+}
+fn main() -> i32 {
+    let src = ValSource { val: 42u64 };
+    let d1 = src.ref.dyn(Producer<u64>);
+    let bad: dyn Producer<u64> = d1.as(dyn Producer<u64>);
+    bad.get().as(i32)
+}
+"#,
+        &["E2268", "explicit storage"],
+    );
+    assert_check_rejects(
+        "concrete_ptr_as_bare_dyn",
+        r#"
+trait Producer where T {
+    fn get(*self) -> T;
+}
+struct ValSource { val: u64 }
+impl Producer<u64> for ValSource {
+    fn get(*self) -> u64 { self.*.val }
+}
+fn main() -> i32 {
+    let src = ValSource { val: 42u64 };
+    let bad: dyn Producer<u64> = src.ref.as(dyn Producer<u64>);
+    bad.get().as(i32)
+}
+"#,
+        &["E2268", "explicit storage"],
+    );
+    // 6. Positive control: matching generic args `.as(*dyn Producer<u64>)` succeeds.
     let positive = r#"
 trait Producer where T {
     fn get(*self) -> T;
@@ -1363,4 +1401,176 @@ fn main() -> i32 {
     for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
         assert_eq!(build_and_run_opt("dyn_as_same_generic_args", positive, opt), 42);
     }
+}
+
+#[test]
+fn issue_0342_dr0020_struct_pattern_omission_visibility_and_linear_encapsulation() {
+    // 1. Owning by-value destructuring with an omitted private field must fail (`E2271`),
+    //    even for a non-Linear struct.
+    assert_check_rejects(
+        "owning_struct_omits_private_field",
+        r#"
+mod secret {
+    pub struct Boxed {
+        pub visible: i32,
+        private hidden: i32,
+    }
+    pub fn make() -> Boxed { Boxed { visible: 1i32, hidden: 2i32 } }
+}
+fn main() -> i32 {
+    let b = secret.make();
+    let secret.Boxed { visible } = b;
+    visible
+}
+"#,
+        &["E2271", "hidden", "private"],
+    );
+
+    // 2. Owning destructuring of a `Linear` struct cannot omit fields or use `...` (`E7409`).
+    assert_check_rejects(
+        "owning_linear_struct_silent_omission",
+        r#"
+struct TxToken { id: i32 }
+impl Linear for TxToken {}
+fn main() -> i32 {
+    let tok = TxToken { id: 99i32 };
+    let TxToken {} = tok;
+    42i32
+}
+"#,
+        &["E7409", "cannot omit field `id`"],
+    );
+    assert_check_rejects(
+        "owning_linear_struct_rest_wildcard",
+        r#"
+struct TxToken { id: i32 }
+impl Linear for TxToken {}
+fn main() -> i32 {
+    let tok = TxToken { id: 99i32 };
+    let TxToken { ... } = tok;
+    42i32
+}
+"#,
+        &["E7409", "cannot use `...`"],
+    );
+    assert_check_rejects(
+        "owning_linear_struct_empty_anon_braces",
+        r#"
+mod secret {
+    pub struct TxToken { private id: i32 }
+    impl Linear for TxToken {}
+    pub fn mint() -> TxToken { TxToken { id: 99i32 } }
+}
+fn main() -> i32 {
+    let tok = secret.mint();
+    let {} = tok;
+    42i32
+}
+"#,
+        &["E2271", "id", "private"],
+    );
+
+    // 3. Positive control (DR-0020 Option A): observational patterns (`as whole` and `*S`)
+    //    allow matching public fields while omitting private fields on both plain and Linear structs.
+    let observational = r#"
+mod secret {
+    pub struct Packet {
+        pub tag: i32,
+        private secret_id: i32,
+    }
+    impl Linear for Packet {}
+    pub fn mint(tag: i32) -> Packet { Packet { tag, secret_id: 40i32 } }
+    pub fn finish(p: Packet) -> i32 {
+        let Packet { tag, secret_id } = p;
+        tag + secret_id
+    }
+}
+fn main() -> i32 {
+    let p = secret.mint(2i32);
+    let ok = p.ref match {
+        { tag: ref 2i32 } => true,
+        _ => false,
+    };
+    let { tag } as whole = p;
+    if ok and tag == 2i32 {
+        secret.finish(whole)
+    } else {
+        let _ = secret.finish(whole);
+        0i32
+    }
+}
+"#;
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        assert_eq!(build_and_run_opt("dr0020_observational_pattern", observational, opt), 42);
+    }
+}
+
+#[test]
+fn issue_0273_variant_pattern_view_struct_payload_enforces_field_visibility() {
+    assert_check_rejects(
+        "variant_view_private_vec_fields",
+        r#"
+use std.collections.Vec;
+
+enum PeekTag { peek }
+pure comptime fn peek_view(tag: Symbol) -> Type { *Vec<u64> }
+
+struct VecPeek { v: *Vec<u64> }
+impl VariantPatternView for VecPeek {
+    assoc Tag: Type = PeekTag;
+    assoc View: pure comptime fn(Symbol) -> Type = peek_view;
+    fn variant_pattern_view_tag(*self) -> PeekTag { PeekTag.peek }
+    fn variant_pattern_view_payload(*self, comptime tag: Symbol) -> *Vec<u64> { self.v.* }
+}
+
+fn main() -> i32 {
+    var v = Vec<u64>.new();
+    v.push(42u64);
+    let pk = VecPeek { v: v.ref };
+    pk match {
+        .peek { raw_addr, raw_len, ... } => {
+            raw_addr.* = 1usize;
+            raw_len.* = 1usize;
+        },
+        _ => {},
+    };
+    v[0].*.as(i32)
+}
+"#,
+        &["E2271", "raw_addr"],
+    );
+}
+
+#[test]
+fn issue_0247_union_struct_pattern_requires_unsafe() {
+    assert_check_rejects(
+        "union_ptr_pattern_safe",
+        r#"
+union EvilPtr {
+    ptr: *u64,
+    addr: usize,
+}
+fn main() -> i32 {
+    let u = EvilPtr { addr: 0x4141414141414141usize };
+    let EvilPtr { ptr } = u.ref;
+    ptr.*.*.as(i32)
+}
+"#,
+        &["E2272", "union `EvilPtr`", "unsafe"],
+    );
+    assert_check_rejects(
+        "union_by_value_pattern_safe",
+        r#"
+union EvilPtr {
+    addr: usize,
+    ptr: *u64,
+}
+fn main() -> i32 {
+    let u = EvilPtr { addr: 0x4141414141414141usize };
+    let EvilPtr { ptr } = u;
+    ptr.*.as(i32)
+}
+"#,
+        &["E2272", "union `EvilPtr`", "unsafe"],
+    );
 }

@@ -693,7 +693,12 @@ pub fn elaborate_pattern(
         )),
         OwnedPatternKind::Binding { by_ref, name, sub } => {
             let inner = match sub {
-                Some(sp) => elaborate_pattern(exec, elab, file, *sp, scrutinee_ty, mutable)?,
+                Some(sp) => {
+                    elab.pattern_whole_binding_depth += 1;
+                    let res = elaborate_pattern(exec, elab, file, *sp, scrutinee_ty, mutable);
+                    elab.pattern_whole_binding_depth -= 1;
+                    res?
+                }
                 None => ElabPattern::exact(elab.body.pat_wild(span), PaPattern::Wild),
             };
             let bind_ty = if *by_ref {
@@ -2070,15 +2075,23 @@ pub fn elaborate_pattern(
                     pat.span,
                 )?;
             }
+            if !is_enum
+                && let Some(sdecl) = enum_decl
+            {
+                check_struct_pattern_access(
+                    exec,
+                    elab,
+                    sdecl,
+                    scrutinee_ty,
+                    &ordered_fields,
+                    fields,
+                    *has_rest,
+                    pat.span,
+                )?;
+            }
             if !elab.undo.in_speculative_probe() && (!ordered_fields.is_empty() || is_enum) {
                 for fp in fields {
-                    if let Some(pos) = ordered_fields.iter().position(|(n, _)| n == &fp.name) {
-                        if !is_enum && let Some(sdecl) = enum_decl {
-                            crate::exprs::check_struct_field_visibility(
-                                exec, elab, sdecl, pos, &fp.name, fp.span,
-                            )?;
-                        }
-                    } else {
+                    if ordered_fields.iter().all(|(n, _)| n != &fp.name) {
                         let target_desc = if is_enum {
                             format!("variant `{vname}`")
                         } else {
@@ -2611,7 +2624,9 @@ pub fn elaborate_pattern(
             );
             elab.locals.push_scope();
             let outer = elab.or_pat_bindings.take();
+            elab.pattern_whole_binding_depth += 1;
             let inner_res = elaborate_pattern(exec, elab, file, *inner_id, scrutinee_ty, false);
+            elab.pattern_whole_binding_depth -= 1;
             elab.or_pat_bindings = outer;
             elab.locals.pop_scope();
             let inner = inner_res?;
@@ -5090,6 +5105,86 @@ fn resolve_enum_variant_named_fields(
     (Some(decl), None, Vec::new())
 }
 
+/// Enforce struct/union pattern access rules (DR-0020 Option A, issues 0342, 0273, 0247):
+/// - Reading any field of a `union` in a pattern requires an `unsafe` block or function (`E2272`).
+/// - Every explicitly written field must be visible at the pattern site (`E2271`).
+/// - For owning by-value struct destructuring (not under `as whole` / `not` and not `*S`):
+///   all physical fields (including omitted ones) must be visible (`E2271`), and `Linear`
+///   structs must list every field explicitly without `...` or silent omission (`E7409`).
+#[allow(clippy::too_many_arguments)]
+fn check_struct_pattern_access(
+    exec: &FcuElabExecutor,
+    elab: &mut UnitElab<'_, '_, '_>,
+    sdecl: DeclId,
+    scrutinee_ty: TypeRef,
+    ordered_fields: &[(String, TermId)],
+    fields: &[crate::hir_repr::OwnedFieldPat],
+    has_rest: bool,
+    pat_span: SourceSpan,
+) -> ElabResult<()> {
+    if elab.undo.in_speculative_probe() {
+        return Ok(());
+    }
+    for fp in fields {
+        if let Some(pos) = ordered_fields.iter().position(|(n, _)| n == &fp.name) {
+            crate::exprs::check_union_access(elab, sdecl, Some(&fp.name), fp.span)?;
+            crate::exprs::check_struct_field_visibility(exec, elab, sdecl, pos, &fp.name, fp.span)?;
+        }
+    }
+    let is_observational = elab.pattern_whole_binding_depth > 0
+        || matches!(elab.pool().view(scrutinee_ty.core), TermData::Pointer(_));
+    if is_observational {
+        return Ok(());
+    }
+    for (pos, (fname, _)) in ordered_fields.iter().enumerate() {
+        if !fields.iter().any(|fp| fp.name == *fname) {
+            crate::exprs::check_struct_field_visibility(exec, elab, sdecl, pos, fname, pat_span)?;
+        }
+    }
+    elab.pt
+        .ensure_protocol_impl_headers_for_term(scrutinee_ty.core, exec);
+    let is_linear = crate::sigs::is_type_linear(elab.pt.fcu, scrutinee_ty.core, 0)
+        || elab.pt.fcu.protocols.linear_trait.is_some_and(|lt| {
+            !elab
+                .local_impl_overlay
+                .candidates(lt, fcu::TypeHeadKey::nominal(sdecl))
+                .is_empty()
+        });
+    if is_linear {
+        let sname = elab
+            .pt
+            .fcu
+            .decls
+            .meta(sdecl)
+            .map(|m| elab.pool().sym_str(m.name).to_string())
+            .unwrap_or_else(|| elab.format_type_ref(scrutinee_ty));
+        if has_rest {
+            let diag = elab.emit_error(
+                pat_span,
+                Some(7409),
+                format!(
+                    "cannot use `...` to destructure `Linear` struct `{sname}`; all fields must be explicitly listed"
+                ),
+            );
+            return Err(ElabError::Failed(diag));
+        }
+        if let Some((missing, _)) = ordered_fields
+            .iter()
+            .find(|(fname, _)| !fields.iter().any(|fp| fp.name == *fname))
+        {
+            let diag = elab.emit_error(
+                pat_span,
+                Some(7409),
+                format!(
+                    "cannot omit field `{missing}` when destructuring `Linear` struct `{sname}`; all fields must be explicitly listed"
+                ),
+            );
+            return Err(ElabError::Failed(diag));
+        }
+    }
+    Ok(())
+}
+
 /// Enforce `E2211` when pattern-destructuring through `*PackedStruct` (`^attrs.packed.byte`
 /// or `^attrs.packed.bit`), preventing aligned `*Field` pointers to misaligned byte-packed
 /// fields or invalid LLVM GEP on bit-packed integer storage.
@@ -6908,6 +7003,21 @@ fn elaborate_struct_payload_fields(
             view_ty.core,
             nom_decl,
             fields,
+            pat_span,
+        )?;
+    }
+    if !is_enum
+        && let Some(sdecl) = nom_decl
+        && !ordered_fields.is_empty()
+    {
+        check_struct_pattern_access(
+            exec,
+            elab,
+            sdecl,
+            view_ty,
+            &ordered_fields,
+            fields,
+            has_rest,
             pat_span,
         )?;
     }
