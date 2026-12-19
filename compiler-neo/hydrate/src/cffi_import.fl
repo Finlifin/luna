@@ -1,0 +1,334 @@
+{-
+    `luna_hydrate.cffi_import` — External C FFI ELF64 `.o` (`ET_REL`), `.a` (GNU/BSD ar),
+    and `.so` (`ET_DYN`) importer reusing `packages/object_kit` and `packages/archive_kit`.
+
+    Zero invocation of system `cc`/`ld`: pure-Flurry builds emit zero `PT_INTERP`/`.dynamic`,
+    while C FFI builds cleanly import external objects, pull needed archive members, and
+    synthesize `.dynamic`/`.dynsym`/`.dynstr`/`.gnu.hash` metadata on demand!
+-}
+use archive_kit.Archive;
+use elf64_emit.{ELF_CLASS_64, ELF_DATA_2LSB, EM_X86_64, ET_DYN, ET_REL, PT_DYNAMIC}
+use errors.CffiImportErr;
+use luna_base.{StringPool, SymId, str_as_bytes}
+use object_kit.ObjectFile;
+use std.mem.AllocErr;
+use std.prelude.*;
+
+pub const LINUX_X86_64_INTERP: str = "/lib64/ld-linux-x86-64.so.2";
+
+pub struct ExternalSection {
+    pub name: SymId,
+    pub bytes: Vec<u8>,
+    pub orig_index: usize,
+    pub is_tls: bool,
+}
+
+pub struct ExternalSymbol {
+    pub name: SymId,
+    pub value: u64,
+    pub section_index: ?usize,
+    pub is_defined: bool,
+}
+
+derive Clone, Copy, Eq, Debug for ExternalSymbol;
+
+pub struct ExternalReloc {
+    pub section_index: usize,
+    pub offset: u64,
+    pub kind: u32,
+    pub symbol_index: ?usize,
+    pub addend: i64,
+}
+
+derive Clone, Copy, Eq, Debug for ExternalReloc;
+
+pub struct ExternalObjUnit {
+    pub sections: Vec<ExternalSection>,
+    pub symbols: Vec<ExternalSymbol>,
+    pub relocs: Vec<ExternalReloc>,
+    pub has_c_tls: bool,
+}
+
+fn intern_bytes_name(raw: Slice<u8>, strings: *StringPool<>) -> ![AllocErr, CffiImportErr] SymId {
+    let text = std.text.from_utf8(raw.ref)! {
+        _ => return error CffiImportErr.InvalidObject,
+    }
+    strings.try_intern(text)! {
+        luna_base.BaseErr.SymbolTableOverflow => return error CffiImportErr.InvalidObject,
+        luna_base.BaseErr.BufferOverflow => return error CffiImportErr.InvalidObject,
+        luna_base.BaseErr.InvalidUtf8Slice => return error CffiImportErr.InvalidObject,
+    }
+}
+
+{-
+    Import an external ELF64 relocatable object (`.o`, `ET_REL`) via `object_kit.ObjectFile`.
+-}
+pub fn import_elf64_object(
+    data: Slice<u8>,
+    strings: *StringPool<>,
+) -> ![AllocErr, CffiImportErr] ExternalObjUnit
+where
+    outcomes
+        modify(strings)
+            and read(data, .heap)
+            and write(.heap)
+            and kill(strings.buffer(), strings.meta_view(), .heap)
+            and system(),
+{
+    let obj = ObjectFile.parse(data)! {
+        _ => return error CffiImportErr.InvalidObject,
+    }
+    return error CffiImportErr.UnsupportedFormat while not (obj.format() matches .elf64);
+
+    var sections = Vec<ExternalSection>.new();
+    var relocs = Vec<ExternalReloc>.new();
+    var has_c_tls = false;
+
+    for i in 0usize..obj.section_count() {
+        let sec = obj.section(i)! {
+            _ => return error CffiImportErr.InvalidObject,
+        }
+        let name_bytes = sec.name().bytes();
+        let name_sym = intern_bytes_name(name_bytes, strings)!;
+        let name_str = strings.get(name_sym).unwrap_or("");
+        let is_tls = name_str == ".tdata" or name_str == ".tbss";
+        if is_tls {
+            has_c_tls = true;
+        }
+        let sec_data = sec.data();
+        var copied = Vec<u8>.try_with_capacity(sec_data.len())!;
+        for b in 0usize..sec_data.len() {
+            copied.try_push(sec_data[b].*)!;
+        }
+        sections
+            .try_push(ExternalSection { name: name_sym, bytes: copied, orig_index: i, is_tls: is_tls })!;
+
+        let rels = obj.relocations(i)! {
+            _ => return error CffiImportErr.InvalidObject,
+        }
+        for r in 0usize..rels.len() {
+            let rel = rels.get(r)! {
+                _ => return error CffiImportErr.InvalidObject,
+            }
+            relocs
+                .try_push(
+                    ExternalReloc {
+                        section_index: i,
+                        offset: rel.offset(),
+                        kind: rel.kind(),
+                        symbol_index: rel.symbol_index(),
+                        addend: rel.addend().unwrap_or(0i64),
+                    },
+                )!;
+        }
+    }
+
+    var symbols = Vec<ExternalSymbol>.new();
+    var sym_idx: usize = 0usize;
+    while sym_idx < obj.symbol_slots() {
+        let sym = obj.symbol(sym_idx)! {
+            _ => return error CffiImportErr.InvalidObject,
+        }
+        let name_sym = intern_bytes_name(sym.name().bytes(), strings)!;
+        let sec_opt = sym.section_index();
+        symbols
+            .try_push(
+                ExternalSymbol {
+                    name: name_sym,
+                    value: sym.value(),
+                    section_index: sec_opt,
+                    is_defined: sec_opt.is_some(),
+                },
+            )!;
+        sym_idx = sym.next_index();
+    }
+
+    ExternalObjUnit { sections: sections, symbols: symbols, relocs: relocs, has_c_tls: has_c_tls }
+}
+
+{-
+    Import needed ELF64 `.o` members from a static archive (`.a`) via `archive_kit.Archive`.
+    When `whole_archive == false`, pulls ONLY members resolving symbols in `needed_symbols`
+    (deduplicating by member offset for deterministic iterative closure).
+-}
+pub fn import_static_archive(
+    archive_bytes: Slice<u8>,
+    needed_symbols: Slice<str>,
+    whole_archive: bool,
+    strings: *StringPool<>,
+) -> ![AllocErr, CffiImportErr] Vec<ExternalObjUnit>
+where
+    outcomes
+        modify(strings)
+            and read(archive_bytes, needed_symbols, .heap)
+            and write(.heap)
+            and kill(strings.buffer(), strings.meta_view(), .heap)
+            and system(),
+{
+    let ar = Archive.parse(archive_bytes)! {
+        _ => return error CffiImportErr.InvalidArchive,
+    }
+    var units = Vec<ExternalObjUnit>.new();
+    var pulled_offsets = Vec<usize>.new();
+
+    if whole_archive {
+        var pos = ar.first_offset();
+        while pos < archive_bytes.len() {
+            let member_opt = ar.member_at(pos)! {
+                _ => return error CffiImportErr.InvalidArchive,
+            }
+            let member? = member_opt else { break; }
+            let unit = import_elf64_object(member.bytes(), strings)!;
+            units.try_push(unit)!;
+            pos = member.next_offset();
+        }
+        return units;
+    }
+
+    for i in 0usize..needed_symbols.len() {
+        let sym_name = needed_symbols[i].*;
+        let found = ar.lookup(sym_name)! {
+            _ => return error CffiImportErr.InvalidArchive,
+        }
+        if found is member? do {
+            let off = member.offset();
+            var already = false;
+            for k in 0usize..pulled_offsets.len() {
+                if pulled_offsets.get(k).unwrap() == off {
+                    already = true;
+                    break;
+                }
+            }
+            if not already {
+                pulled_offsets.try_push(off)!;
+                let unit = import_elf64_object(member.bytes(), strings)!;
+                units.try_push(unit)!;
+            }
+        }
+    }
+    units
+}
+
+pub struct SharedLibraryImport {
+    pub soname: SymId,
+    pub interp_path: str,
+    pub exported_symbols: Vec<SymId>,
+}
+
+fn rd16(data: Slice<u8>, off: usize) -> !CffiImportErr u16 {
+    return error CffiImportErr.InvalidSharedLibrary while off + 2usize > data.len();
+    builtin.math.bit_or(data[off].*.as(u16), builtin.math.wrapping_shl(data[off + 1usize].*.as(u16), 8u32))
+}
+
+fn rd32(data: Slice<u8>, off: usize) -> !CffiImportErr u32 {
+    return error CffiImportErr.InvalidSharedLibrary while off + 4usize > data.len();
+    builtin
+        .math
+        .bit_or(
+            builtin
+                .math
+                .bit_or(data[off].*.as(u32), builtin.math.wrapping_shl(data[off + 1usize].*.as(u32), 8u32)),
+            builtin
+                .math
+                .bit_or(
+                    builtin.math.wrapping_shl(data[off + 2usize].*.as(u32), 16u32),
+                    builtin.math.wrapping_shl(data[off + 3usize].*.as(u32), 24u32),
+                ),
+        )
+}
+
+fn rd64(data: Slice<u8>, off: usize) -> !CffiImportErr u64 {
+    let lo = rd32(data, off)!.as(u64);
+    let hi = rd32(data, off + 4usize)!.as(u64);
+    builtin.math.bit_or(lo, builtin.math.wrapping_shl(hi, 32u32))
+}
+
+{-
+    Validate and inspect an external ELF64 shared library (`.so`, `ET_DYN`), extracting its
+    `.dynsym`/`.dynstr` exported global symbols so `luna_hydrate` can synthesize `PT_INTERP`
+    and `PT_DYNAMIC` without ever invoking system `ld`.
+-}
+pub fn import_shared_library(
+    so_bytes: Slice<u8>,
+    soname: str,
+    strings: *StringPool<>,
+) -> ![AllocErr, CffiImportErr] SharedLibraryImport
+where
+    outcomes
+        modify(strings)
+            and read(so_bytes, soname, .heap)
+            and write(.heap)
+            and kill(strings.buffer(), strings.meta_view(), .heap)
+            and system(),
+{
+    return error CffiImportErr.InvalidSharedLibrary while so_bytes.len() < 64usize;
+    return error CffiImportErr.InvalidSharedLibrary while so_bytes[0usize].* != 0x7Fu8
+        or so_bytes[1usize].* != 0x45u8
+        or so_bytes[2usize].* != 0x4Cu8
+        or so_bytes[3usize].* != 0x46u8;
+    return error CffiImportErr.InvalidSharedLibrary while so_bytes[4usize].* != ELF_CLASS_64
+        or so_bytes[5usize].* != ELF_DATA_2LSB;
+    return error CffiImportErr.InvalidSharedLibrary while rd16(so_bytes, 16usize)! != ET_DYN
+        or rd16(so_bytes, 18usize)! != EM_X86_64;
+
+    let soname_sym = strings.try_intern(soname)! {
+        luna_base.BaseErr.SymbolTableOverflow => return error CffiImportErr.InvalidSharedLibrary,
+        luna_base.BaseErr.BufferOverflow => return error CffiImportErr.InvalidSharedLibrary,
+        luna_base.BaseErr.InvalidUtf8Slice => return error CffiImportErr.InvalidSharedLibrary,
+    }
+    var exported = Vec<SymId>.new();
+
+    -- Locate SHT_DYNSYM (type 11) via Section Header Table when present (with checked bounds)
+    let shoff = rd64(so_bytes, 40usize)!.as(usize);
+    let shentsize = rd16(so_bytes, 58usize)!.as(usize);
+    let shnum = rd16(so_bytes, 60usize)!.as(usize);
+    let sh_bytes? = shnum.checked_mul(64usize) else { return error CffiImportErr.InvalidSharedLibrary; }
+    let sh_end? = shoff.checked_add(sh_bytes) else { return error CffiImportErr.InvalidSharedLibrary; }
+    if shoff > 0usize and shentsize == 64usize and sh_end <= so_bytes.len() {
+        for i in 0usize..shnum {
+            let hdr = shoff + i * 64usize;
+            let sh_type = rd32(so_bytes, hdr + 4usize)!;
+            continue while sh_type != 11u32; -- SHT_DYNSYM
+            let sym_off = rd64(so_bytes, hdr + 24usize)!.as(usize);
+            let sym_size = rd64(so_bytes, hdr + 32usize)!.as(usize);
+            let str_idx = rd32(so_bytes, hdr + 40usize)!.as(usize);
+            let sym_end? = sym_off.checked_add(sym_size) else { continue; }
+            continue while str_idx >= shnum or sym_end > so_bytes.len();
+            let str_hdr = shoff + str_idx * 64usize;
+            let str_off = rd64(so_bytes, str_hdr + 24usize)!.as(usize);
+            let str_size = rd64(so_bytes, str_hdr + 32usize)!.as(usize);
+            let str_end? = str_off.checked_add(str_size) else { continue; }
+            continue while str_end > so_bytes.len();
+            let dynstr = so_bytes.slice(str_off, str_end).unwrap();
+
+            let count = sym_size / 24usize;
+            for s in 1usize..count {
+                let row = sym_off + s * 24usize;
+                let st_name = rd32(so_bytes, row)!.as(usize);
+                let st_shndx = rd16(so_bytes, row + 6usize)!;
+                continue while st_shndx == 0u16 or st_name >= dynstr.len();
+                var end = st_name;
+                while end < dynstr.len() and dynstr[end].* != 0u8 {
+                    end += 1usize;
+                }
+                continue while end == st_name;
+                let sym = intern_bytes_name(dynstr.slice(st_name, end).unwrap(), strings)!;
+                exported.try_push(sym)!;
+            }
+        }
+    }
+
+    SharedLibraryImport { soname: soname_sym, interp_path: LINUX_X86_64_INTERP, exported_symbols: exported }
+}
+
+{-
+    Standard `.gnu.hash` DJB2 hash function (System V ABI GNU extension) for dynamic symbol tables.
+-}
+pub fn gnu_hash_symbol(name: str) -> u32 {
+    let raw = str_as_bytes(name);
+    var h: u32 = 5381u32;
+    for i in 0usize..raw.len() {
+        h = (h *% 33u32) +% raw[i].*.as(u32);
+    }
+    h
+}

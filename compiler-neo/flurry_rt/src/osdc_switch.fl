@@ -1,0 +1,165 @@
+{-
+    `flurry_rt.osdc_switch` — Zero-TLS 64B x86-64 context-switch frame layout, seeding,
+    and canonical native machine-code CGU byte templates (`flurry_ctx_switch`,
+    `flurry_ctx_seed`, `flurry_ctx_trampoline`).
+
+    Replaces the GNU-assembler text strings in `backend_llvm/src/rt_switch.fl` with
+    typed Flurry structures and direct machine-code bytes so `luna_hydrate` links
+    OSDC context switches with zero external assembler or libc.
+-}
+use std.prelude.*;
+
+pub const AMD64_SWITCH_FRAME_BYTES: usize = 64usize;
+pub const AARCH64_SWITCH_FRAME_BYTES: usize = 176usize;
+
+pub const X86_DEFAULT_MXCSR: u32 = 0x1F80u32;
+pub const X86_DEFAULT_FCW: u16 = 0x037Fu16;
+
+{-
+    Exact 64-byte x86-64 saved register frame laid out on a suspended continuation stack:
+      +0x00: mxcsr (u32), fcw (u16), _pad (u16)
+      +0x08: r15
+      +0x10: r14
+      +0x18: r13 (seeded with `ContFrame*` k)
+      +0x20: r12 (seeded with `flurry_cont_entry` address)
+      +0x28: rbx
+      +0x30: rbp
+      +0x38: rip (seeded with `flurry_ctx_trampoline` address)
+-}
+^attrs.packed.byte
+pub struct SwitchFrame64 {
+    pub mxcsr: u32,
+    pub fcw: u16,
+    pub _pad: u16,
+    pub r15: u64,
+    pub r14: u64,
+    pub r13: u64,
+    pub r12: u64,
+    pub rbx: u64,
+    pub rbp: u64,
+    pub rip: u64,
+}
+
+derive Clone, Copy, Eq, Debug for SwitchFrame64;
+
+impl SwitchFrame64 {
+    pub pure fn zeroed() -> Self {
+        Self {
+            mxcsr: 0u32,
+            fcw: 0u16,
+            _pad: 0u16,
+            r15: 0u64,
+            r14: 0u64,
+            r13: 0u64,
+            r12: 0u64,
+            rbx: 0u64,
+            rbp: 0u64,
+            rip: 0u64,
+        }
+    }
+}
+
+{-
+    Pure-Flurry equivalent of `flurry_ctx_seed(sp, cont_frame, entry_fn)` for x86-64.
+    Populates the 64B `SwitchFrame64` so the first `flurry_ctx_switch` pops
+    `r13 = cont_frame`, `r12 = entry_fn` and returns into `trampoline_addr`.
+-}
+pub fn flurry_ctx_seed_frame(
+    frame: *SwitchFrame64,
+    cont_addr: usize,
+    entry_addr: usize,
+    trampoline_addr: usize,
+) {
+    frame.* = SwitchFrame64 {
+        mxcsr: X86_DEFAULT_MXCSR,
+        fcw: X86_DEFAULT_FCW,
+        _pad: 0u16,
+        r15: 0u64,
+        r14: 0u64,
+        r13: cont_addr.as(u64),
+        r12: entry_addr.as(u64),
+        rbx: 0u64,
+        rbp: 0u64,
+        rip: trampoline_addr.as(u64),
+    }
+}
+
+{-
+    Exact x86-64 machine code for `flurry_ctx_switch(save_sp: *usize, next_sp: usize)`:
+      push rbp; push rbx; push r12; push r13; push r14; push r15
+      sub rsp, 8
+      stmxcsr [rsp]; fnstcw [rsp+4]
+      mov [rdi], rsp
+      mov rsp, rsi
+      ldmxcsr [rsp]; fldcw [rsp+4]
+      add rsp, 8
+      pop r15; pop r14; pop r13; pop r12; pop rbx; pop rbp
+      ret
+    Total: 51 bytes (using non-trapping `fnstcw` without `fwait`), zero external relocations, zero TLS.
+-}
+pub pure fn flurry_ctx_switch_x86_64_bytes() -> Array<u8, 51usize> {
+    [
+        0x55u8, -- push rbp
+        0x53u8, -- push rbx
+        0x41u8,
+        0x54u8, -- push r12
+        0x41u8,
+        0x55u8, -- push r13
+        0x41u8,
+        0x56u8, -- push r14
+        0x41u8,
+        0x57u8, -- push r15
+        0x48u8,
+        0x83u8,
+        0xECu8,
+        0x08u8, -- sub rsp, 8
+        0x0Fu8,
+        0xAEu8,
+        0x1Cu8,
+        0x24u8, -- stmxcsr [rsp]
+        0xD9u8,
+        0x7Cu8,
+        0x24u8,
+        0x04u8, -- fnstcw [rsp+4]
+        0x48u8,
+        0x89u8,
+        0x27u8, -- mov [rdi], rsp
+        0x48u8,
+        0x89u8,
+        0xF4u8, -- mov rsp, rsi
+        0x0Fu8,
+        0xAEu8,
+        0x14u8,
+        0x24u8, -- ldmxcsr [rsp]
+        0xD9u8,
+        0x6Cu8,
+        0x24u8,
+        0x04u8, -- fldcw [rsp+4]
+        0x48u8,
+        0x83u8,
+        0xC4u8,
+        0x08u8, -- add rsp, 8
+        0x41u8,
+        0x5Fu8, -- pop r15
+        0x41u8,
+        0x5Eu8, -- pop r14
+        0x41u8,
+        0x5Du8, -- pop r13
+        0x41u8,
+        0x5Cu8, -- pop r12
+        0x5Bu8, -- pop rbx
+        0x5Du8, -- pop rbp
+        0xC3u8, -- ret
+    ]
+}
+
+{-
+    Exact x86-64 machine code for `flurry_ctx_trampoline`:
+      mov rdi, r13    ; 4c 89 ef
+      call r12        ; 41 ff d4
+      ud2             ; 0f 0b
+    Total: 8 bytes.
+-}
+pub pure fn flurry_ctx_trampoline_x86_64_bytes() -> Array<u8, 8usize> {
+    [0x4Cu8, 0x89u8, 0xEFu8, 0x41u8, 0xFFu8, 0xD4u8, 0x0Fu8, 0x0Bu8]
+}

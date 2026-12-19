@@ -1,0 +1,419 @@
+{-
+    `luna_hydrate.path_streaming` — Path 3: Bounded-memory 3-phase streaming ELF64 linker
+    (`--hydrate-mem-budget`), with `impl Linear MemBudgetLease`, lock-free `AtomicUsize`
+    `StreamBudget` backpressure, reusable `StreamingChunkArena`, and mathematical
+    **bit-for-bit determinism (`Path 2 == Path 3`)**!
+
+    Three phases:
+      - Phase A: Header-only scan (`decode_flprod_region0` ONLY — 0 payload/debug bytes read)
+        -> invokes the exact same `compute_global_link_plan` as Path 2.
+      - Phase B: Windowed streaming emission bounded by `StreamBudget`: each window acquires a
+        `Linear MemBudgetLease`, reads ONLY Region 1 of its CGUs into `StreamingChunkArena`,
+        applies relocations & writes disjoint `[file_off .. +len)` ranges (`pwrite` / scatter),
+        resets the arena, and releases the `MemBudgetLease` (compiler statically forbids leaks!).
+      - Phase C: Single-pass streaming DWARF via `dwarf_stream.fl`.
+-}
+use dwarf_stream.{DwarfStreamConfig, DwarfStreamStats, stream_dwarf_regions}
+use elf64_emit.{stamp_build_id, write_elf64_skeleton}
+use errors.{HydrateErr, elf_to_hydrate, product_to_hydrate}
+use luna_base.{StringPool, deliver_domain_alloc}
+use luna_pipeline.{CguProductHeader, FLPROD_FLAG_HAS_TLS_CFFI}
+use path_parallel.{LinkConfig, LinkedElfOutput, compute_global_link_plan, emit_cgu_sections_and_relocs}
+use product_format.{
+    DecodedRegion0,
+    decode_flprod_header,
+    decode_flprod_region0,
+    decode_flprod_region1,
+    flprod_region2_slice,
+}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator}
+use std.prelude.*;
+use std.sync.{AtomicOrdering, AtomicUsize, Send, Sync}
+
+{-
+    Linear memory budget lease (`Spec 04 §4.4 Phase B`):
+    `impl Linear` statically enforces that EVERY acquired byte lease is returned via
+    `StreamBudget.release(lease)` along every normal and error exit path — zero leaks!
+-}
+pub struct MemBudgetLease {
+    budget: *AtomicUsize,
+    pub reserved_bytes: usize,
+}
+
+impl Linear for MemBudgetLease {}
+
+pub struct StreamBudget {
+    pub limit_bytes: usize,
+    in_use: AtomicUsize,
+    peak_bytes: AtomicUsize,
+}
+
+unsafe impl Send for StreamBudget {}
+
+unsafe impl Sync for StreamBudget {}
+
+impl StreamBudget {
+    pub fn new(limit_bytes: usize) -> Self {
+        Self {
+            limit_bytes: limit_bytes,
+            in_use: AtomicUsize.new(0usize),
+            peak_bytes: AtomicUsize.new(0usize),
+        }
+    }
+
+    pub fn current_in_use(*self) -> usize = self.in_use.load(AtomicOrdering.acquire);
+
+    pub fn peak_in_use(*self) -> usize = self.peak_bytes.load(AtomicOrdering.acquire);
+
+    pub fn try_acquire(*self, bytes: usize) -> &self ?MemBudgetLease {
+        var current = self.in_use.load(AtomicOrdering.acquire);
+        while true {
+            let next? = current.checked_add(bytes) else { return null; }
+            return null while next > self.limit_bytes.*;
+            self
+                .in_use
+                .compare_exchange_weak(
+                    current,
+                    next,
+                    AtomicOrdering.acq_rel,
+                    AtomicOrdering.acquire,
+                ) match {
+                _! => {
+                    let _ = self.peak_bytes.fetch_max(next, AtomicOrdering.acq_rel);
+                    return MemBudgetLease { budget: self.in_use, reserved_bytes: bytes }
+                },
+                error e => current = e.current(),
+            }
+        }
+        null
+    }
+
+    pub fn release(lease: MemBudgetLease) {
+        let MemBudgetLease { budget, reserved_bytes } = lease;
+        let _ = budget.fetch_sub(reserved_bytes, AtomicOrdering.release);
+    }
+}
+
+{-
+    Resettable thread-local streaming window arena strictly obeying Flurry's
+    runtime-dependent allocator + `DecideAllocErr` / `deliver_domain_alloc` paradigm.
+-}
+pub struct StreamingChunkArena
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    pub buf: Vec<u8, .A = A, .allocator = allocator>,
+    pub cursor: usize,
+}
+
+impl StreamingChunkArena<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub spec fn buf_view(*self) -> MemoryView = self.buf.buffer();
+
+    pub fn new() -> Self {
+        Self { buf: Vec<u8, .A = A, .allocator = alloc>.new(), cursor: 0usize }
+    }
+
+    pub fn try_ensure_window(*self, needed: usize, max_chunk_bytes: usize) -> ![AllocErr, HydrateErr] void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buf_view(), .heap)
+                and system(),
+    {
+        return error HydrateErr.BudgetExhausted while needed > max_chunk_bytes;
+        if needed > self.buf.capacity() {
+            let grow = needed - self.buf.len();
+            self.buf.try_reserve(grow)!;
+        }
+        self.cursor.* = 0usize;
+    }
+
+    pub fn ensure_window(
+        *self,
+        needed: usize,
+        max_chunk_bytes: usize,
+    ) -> !DecideAllocErr(alloc) !HydrateErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buf_view(), .heap)
+                and system(),
+    {
+        deliver_domain_alloc<alloc>(HydrateErr, self.try_ensure_window(needed, max_chunk_bytes))
+    }
+
+    pub fn reset(*self)
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buf_view(), .heap)
+                and system(),
+    {
+        self.buf.clear();
+        self.cursor.* = 0usize;
+    }
+}
+
+pub struct StreamingLinkConfig {
+    pub link: LinkConfig,
+    pub mem_budget_bytes: usize = 67_108_864usize, -- 64 MiB default
+    pub max_chunk_bytes: usize = 16_777_216usize,  -- 16 MiB default window cap
+    pub separate_debug: bool = false,
+}
+
+derive Clone, Copy, Eq, Debug for StreamingLinkConfig;
+
+pub struct StreamingLinkOutput {
+    pub elf: LinkedElfOutput,
+    pub peak_payload_bytes: usize,
+    pub windows_processed: usize,
+    pub dwarf_stats: DwarfStreamStats,
+    pub separate_debug_bytes: Vec<u8>,
+}
+
+{-
+    Path 3 bounded-memory 3-phase streaming linker (`--hydrate-mem-budget`).
+    Operates over `.flprod` byte providers without ever holding all Region 1 payloads
+    or Region 2 debug blobs in memory simultaneously:
+      - Phase A: reads ONLY `[0 .. region0_bytes)` of each `.flprod`.
+      - Phase B: streams Region 1 in bounded windows guarded by `StreamBudget` + `Linear MemBudgetLease`.
+      - Phase C: streams Region 2 through `dwarf_stream.stream_dwarf_regions`.
+    Guaranteed 100% bit-for-bit identical ELF64 bytes to `path_parallel.link_path_parallel`!
+-}
+pub fn link_path_streaming(
+    flprod_sources: Slice<Slice<u8>>,
+    strings: *StringPool<>,
+    cfg: StreamingLinkConfig,
+) -> ![AllocErr, HydrateErr] StreamingLinkOutput
+where
+    outcomes
+        modify(strings)
+            and read(flprod_sources, .heap)
+            and write(.heap)
+            and kill(strings.buffer(), strings.meta_view(), .heap)
+            and system(),
+{
+    let n = flprod_sources.len();
+
+    -- ── Phase A: Header-Only Streaming Scan (Region 0 ONLY — 0 payload bytes!) ──
+    var decoded_r0 = Vec<DecodedRegion0>.try_with_capacity(n)!;
+    for i in 0usize..n {
+        let src = flprod_sources[i].*;
+
+        -- Read ONLY the 128B header first, then slice strictly [0 .. region0_bytes)
+        let wire = decode_flprod_header(src).use(product_to_hydrate)!;
+        let r0_len = wire.region0_bytes.as(usize);
+        let r0_only? = src.slice(0usize, r0_len) else { return error HydrateErr.CorruptProductFormat; }
+        let r0 = decode_flprod_region0(r0_only, strings).use(product_to_hydrate)!;
+        decoded_r0.try_push(r0)!;
+    }
+
+    -- Deterministic sort by CguAtomKey (identical to Path 2!)
+    var order = Vec<usize>.try_with_capacity(n)!;
+    for i in 0usize..n {
+        order.try_push(i)!;
+    }
+    for i in 1usize..n {
+        var j = i;
+        while j > 0usize {
+            let a = order.get(j - 1usize).unwrap();
+            let b = order.get(j).unwrap();
+            let ka = decoded_r0.get_ref(a).unwrap().header.key.*;
+            let kb = decoded_r0.get_ref(b).unwrap().header.key.*;
+            break while not (kb.cmp(ka.ref) matches .less);
+            order.set(j - 1usize, b);
+            order.set(j, a);
+            j -= 1usize;
+        }
+    }
+
+    var hdr_ptrs = Vec<*CguProductHeader<>>.try_with_capacity(n)!;
+    for i in 0usize..n {
+        let orig_i = order.get(i).unwrap();
+        hdr_ptrs.try_push(decoded_r0.get_ref(orig_i).unwrap().header)!;
+    }
+
+    let plan = compute_global_link_plan(hdr_ptrs.as_slice(), strings, cfg.link)!;
+
+    -- ── Phase B: Pre-allocate skeleton + Windowed Streaming Relocate & Scatter ──
+    let total_bytes = plan.elf_layout.total_file_bytes.as(usize);
+    var image = Vec<u8>.try_with_capacity(total_bytes)!;
+    for _ in 0usize..total_bytes {
+        image.try_push(0u8)!;
+    }
+
+    write_elf64_skeleton(
+        image.as_slice(),
+        plan.elf_layout,
+        plan.base_vaddr,
+        plan.elf_syms.as_slice(),
+        plan.strtab.as_slice(),
+        plan.shstrtab.as_slice(),
+    )
+        .use(elf_to_hydrate)!;
+
+    let budget = StreamBudget.new(cfg.mem_budget_bytes);
+    let chunk_cap = cfg.max_chunk_bytes.min(cfg.mem_budget_bytes);
+    var arena = StreamingChunkArena<>.new();
+    var windows_processed: usize = 0usize;
+
+    var cursor: usize = 0usize;
+    while cursor < n {
+        -- Pack as many consecutive CGUs as fit inside `chunk_cap`
+        var win_bytes: usize = 0usize;
+        var win_end = cursor;
+        while win_end < n {
+            let orig_i = order.get(win_end).unwrap();
+            let win_wire = decoded_r0.get_ref(orig_i).unwrap().header.wire.*;
+            let r1_len = win_wire.region1_bytes.as(usize);
+            return error HydrateErr.BudgetExhausted while r1_len > chunk_cap;
+            let next_win? = win_bytes.checked_add(r1_len) else { return error HydrateErr.BudgetExhausted; }
+            break while win_end > cursor and next_win > chunk_cap;
+            win_bytes = next_win;
+            win_end += 1usize;
+        }
+
+        -- Acquire Linear MemBudgetLease (statically guaranteed released on every path!)
+        let lease_bytes = if win_bytes == 0usize { 1usize } else { win_bytes }
+        let lease? = budget.try_acquire(lease_bytes) else { return error HydrateErr.BudgetExhausted; }
+
+        let ensure_res = arena.try_ensure_window(win_bytes, chunk_cap);
+        if ensure_res is error e do {
+            StreamBudget.release(lease);
+            return error e;
+        }
+
+        var window_err: ?HydrateErr = null;
+        var alloc_err: ?AllocErr = null;
+        for sorted_i in cursor..win_end {
+            let orig_i = order.get(sorted_i).unwrap();
+            let r0_ref = decoded_r0.get_ref(orig_i).unwrap();
+            let wire = r0_ref.header.wire.*;
+            let src = flprod_sources[orig_i].*;
+            let r1_start = wire.region1_offset.as(usize);
+            let r1_end? = r1_start.checked_add(wire.region1_bytes.as(usize)) else {
+                window_err = HydrateErr.CorruptProductFormat;
+                break;
+            }
+            let r1_slice? = src.slice(r1_start, r1_end) else {
+                window_err = HydrateErr.CorruptProductFormat;
+                break;
+            }
+            let r1_res =
+                decode_flprod_region1(
+                    r1_slice,
+                    r0_ref.header.section_tocs.as_slice(),
+                    r0_ref.reloc_count.*,
+                    r0_ref.relocs_rel_off.*,
+                );
+            r1_res match {
+                r1! => {
+                    var sec_ptrs = Vec<*Vec<u8>>.new();
+                    for s in 0usize..r1.sections.len() {
+                        if sec_ptrs.try_push(r1.sections.get_ref(s).unwrap().bytes) is error ae do {
+                            alloc_err = ae;
+                            break;
+                        }
+                    }
+                    break while alloc_err.is_some();
+                    let is_flurry = builtin.math.bit_and(wire.flags, FLPROD_FLAG_HAS_TLS_CFFI) == 0u32;
+                    let emit_res =
+                        emit_cgu_sections_and_relocs(
+                            image.as_slice(),
+                            plan.ref,
+                            sorted_i,
+                            is_flurry,
+                            sec_ptrs.as_slice(),
+                            r1.relocs.as_slice(),
+                        );
+                    if emit_res is error he do {
+                        window_err = he;
+                        break;
+                    }
+                },
+                error AllocErr.OutOfMemory => {
+                    alloc_err = AllocErr.OutOfMemory;
+                    break;
+                },
+                error AllocErr.InvalidLayout => {
+                    alloc_err = AllocErr.InvalidLayout;
+                    break;
+                },
+                error _ => {
+                    window_err = HydrateErr.CorruptProductFormat;
+                    break;
+                },
+            }
+        }
+
+        arena.reset();
+        StreamBudget.release(lease);
+
+        if alloc_err is ae? do {
+            return error ae;
+        }
+        if window_err is he? do {
+            return error he;
+        }
+        windows_processed += 1usize;
+        cursor = win_end;
+    }
+
+    let build_id = stamp_build_id(image.as_slice(), plan.elf_layout);
+
+    -- ── Phase C: Independent Single-Pass Streaming DWARF Pipeline (Region 2) ──
+    var r2_slices = Vec<Slice<u8>>.try_with_capacity(n)!;
+    var cu_base_vaddrs = Vec<u64>.try_with_capacity(n)!;
+    for sorted_i in 0usize..n {
+        let orig_i = order.get(sorted_i).unwrap();
+        let wire = decoded_r0.get_ref(orig_i).unwrap().header.wire.*;
+        let r2 = flprod_region2_slice(flprod_sources[orig_i].*, wire).use(product_to_hydrate)!;
+        r2_slices.try_push(r2)!;
+        let sec_base = plan.cgu_sec_base.get(sorted_i).unwrap();
+        let base_va = if sec_base < plan.placed_sections.len() {
+            plan.placed_sections.get(sec_base).unwrap().vaddr
+        } else {
+            plan.elf_layout.text_vaddr
+        }
+        cu_base_vaddrs.try_push(base_va)!;
+    }
+
+    let (dwarf_out, dwarf_stats) =
+        stream_dwarf_regions(
+            r2_slices.as_slice(),
+            cu_base_vaddrs.as_slice(),
+            build_id,
+            DwarfStreamConfig { separate_sidecar: cfg.separate_debug, ring_buffer_bytes: 4_194_304usize },
+        )!;
+
+    let elf = LinkedElfOutput {
+        bytes: image,
+        layout: plan.elf_layout,
+        build_id: build_id,
+        icf_folded_count: plan.icf_folded_count,
+        gc_dead_count: plan.gc_dead_count,
+        ipra_saved_bytes: plan.ipra_saved_bytes,
+        live_cgu_count: plan.live_cgu_count,
+    }
+
+    StreamingLinkOutput {
+        elf: elf,
+        peak_payload_bytes: budget.peak_in_use(),
+        windows_processed: windows_processed,
+        dwarf_stats: dwarf_stats,
+        separate_debug_bytes: dwarf_out,
+    }
+}

@@ -1,0 +1,30 @@
+{-
+    `luna_hydrate`: Zero-round-trip 4 KiB mmap `CguProduct` codec, 5-primitive
+    Hydration Graph executor, 3-path ELF64 linker (Wild hot-patch / mold+Propeller
+    parallel / bounded-memory streaming), Wasm32 merge, streaming DWARF 5,
+    and external C FFI ELF64 `.o`/`.a`/`.so` importer.
+-}
+pub const PACKAGE = {
+    namespace: "lang.flurry.compiler",
+    name: "luna_hydrate",
+    version: "0.1.0",
+    entry: "src/lib.fl",
+    description: "3-path parallel, incremental hot-patch and bounded-memory streaming hydration linker",
+    dependencies: {
+        std: { namespace: "lang.flurry" },
+        luna_base: { path: "../base" },
+        luna_iir: { path: "../iir" },
+        luna_pipeline: { path: "../pipeline" },
+        mmap_kit: { path: "../../packages/mmap_kit" },
+        object_kit: { path: "../../packages/object_kit" },
+        archive_kit: { path: "../../packages/archive_kit" },
+        dwarf_kit: { path: "../../packages/dwarf_kit" },
+        binary_kit: { path: "../../packages/binary_kit" },
+        codec_base: { path: "../../packages/codec_base" },
+        crypto_hash: { path: "../../packages/crypto_hash" },
+        parallel_kit: { path: "../../packages/parallel_kit" },
+        soa_kit: { path: "../../packages/soa_kit" },
+        graph_kit: { path: "../../packages/graph_kit" },
+        index_vec: { path: "../../packages/index_vec" },
+    },
+}

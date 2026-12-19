@@ -1,0 +1,373 @@
+{-
+    `luna_hydrate.layout_ext_tsp` — Zero-disassembly ASPLOS '23 Propeller `Ext-TSP`
+    basic-block & function chain layout + CDSort inter-function clustering +
+    3-tier `.text.hot` / `.text` / `.text.cold` partitioning.
+
+    Uses exact integer fixed-point scoring (`SCORE_SCALE = 10000`) so layout decisions
+    are 100% bit-deterministic across CPUs, optimization levels, and Path 2 vs Path 3!
+-}
+use luna_pipeline.{BB_FLAG_COLD, BbEdgeSummary, BbLayoutEntry}
+use std.mem.AllocErr;
+use std.prelude.*;
+
+pub const EXT_TSP_FWD_DIST: i64 = 1024i64;
+pub const EXT_TSP_BWD_DIST: i64 = 640i64;
+pub const EXT_TSP_SCORE_SCALE: i64 = 10000i64; -- W_ft = 1.0 -> 10000; W_fwd/W_bwd = 0.1 -> 1000
+pub const EXT_TSP_FT_WEIGHT: i64 = 10000i64;
+pub const EXT_TSP_JUMP_WEIGHT: i64 = 1000i64;
+pub const EXT_TSP_MAX_SPLIT_LEN: usize = 64usize;
+
+pub struct LayoutBlock {
+    pub id: u32,
+    pub byte_len: u32,
+    pub exec_weight: u32,
+    pub is_cold: bool,
+    pub is_entry: bool,
+}
+
+derive Clone, Copy, Eq, Debug for LayoutBlock;
+
+pub struct LayoutEdge {
+    pub from: u32,
+    pub to: u32,
+    pub weight: u32,
+}
+
+derive Clone, Copy, Eq, Debug for LayoutEdge;
+
+{-
+    Exact integer fixed-point `Ext-TSP` edge score (IEEE TC '20 / ASPLOS '23 Propeller):
+      - `dist == 0`: `weight * 1.0`
+      - `0 < dist < 1024`: `weight * 0.1 * (1 - dist / 1024)`
+      - `-640 < dist < 0`: `weight * 0.1 * (1 - |dist| / 640)`
+      - otherwise: `0`
+-}
+pub pure fn ext_tsp_edge_score(weight: u32, dist: i64) -> i64 {
+    return 0i64 while weight == 0u32;
+    let w = weight.as(i64);
+    when {
+        dist == 0i64 => w * EXT_TSP_FT_WEIGHT,
+        dist > 0i64
+            and dist
+                < EXT_TSP_FWD_DIST =>
+            w * EXT_TSP_JUMP_WEIGHT * (EXT_TSP_FWD_DIST - dist) / EXT_TSP_FWD_DIST,
+        dist < 0i64
+            and dist
+                > -EXT_TSP_BWD_DIST =>
+            w * EXT_TSP_JUMP_WEIGHT * (EXT_TSP_BWD_DIST + dist) / EXT_TSP_BWD_DIST,
+        else => 0i64,
+    }
+}
+
+{-
+    Evaluate total `Ext-TSP` score for a linear ordering of block IDs.
+-}
+pub fn score_block_order(
+    order: Slice<u32>,
+    blocks: Slice<LayoutBlock>,
+    edges: Slice<LayoutEdge>,
+) -> !AllocErr i64 {
+    let n = blocks.len();
+    var pos = Vec<i64>.try_with_capacity(n)!;
+    for _ in 0usize..n {
+        pos.try_push(-1i64)!;
+    }
+    var cursor: i64 = 0i64;
+    for i in 0usize..order.len() {
+        let bid = order[i].*.as(usize);
+        if bid < n {
+            pos.set(bid, cursor);
+            cursor += blocks[bid].*.byte_len.as(i64);
+        }
+    }
+
+    var total: i64 = 0i64;
+    for i in 0usize..edges.len() {
+        let e = edges[i].*;
+        let u = e.from.as(usize);
+        let v = e.to.as(usize);
+        continue while u >= n or v >= n;
+        let pu = pos.get(u).unwrap();
+        let pv = pos.get(v).unwrap();
+        continue while pu < 0i64 or pv < 0i64;
+        let dist = pv - (pu + blocks[u].*.byte_len.as(i64));
+        total += ext_tsp_edge_score(e.weight, dist);
+    }
+    total
+}
+
+struct Chain {
+    nodes: Vec<u32>,
+    total_bytes: u64,
+    total_weight: u64,
+    has_entry: bool,
+    alive: bool,
+}
+
+fn concat_order(a: Slice<u32>, b: Slice<u32>) -> !AllocErr Vec<u32> {
+    var out = Vec<u32>.try_with_capacity(a.len() + b.len())!;
+    for i in 0usize..a.len() {
+        out.try_push(a[i].*)!;
+    }
+    for i in 0usize..b.len() {
+        out.try_push(b[i].*)!;
+    }
+    out
+}
+
+fn split_merge_candidate(c1: Slice<u32>, c2: Slice<u32>, split_k: usize, mode: u8) -> !AllocErr Vec<u32> {
+    let x = c1.slice(0usize, split_k).unwrap();
+    let y = c1.slice(split_k, c1.len()).unwrap();
+    var out = Vec<u32>.try_with_capacity(c1.len() + c2.len())!;
+    mode match {
+        0u8 => {
+            -- X · C2 · Y
+            for i in 0usize..x.len() {
+                out.try_push(x[i].*)!;
+            }
+            for i in 0usize..c2.len() {
+                out.try_push(c2[i].*)!;
+            }
+            for i in 0usize..y.len() {
+                out.try_push(y[i].*)!;
+            }
+        },
+        1u8 => {
+            -- Y · C2 · X
+            for i in 0usize..y.len() {
+                out.try_push(y[i].*)!;
+            }
+            for i in 0usize..c2.len() {
+                out.try_push(c2[i].*)!;
+            }
+            for i in 0usize..x.len() {
+                out.try_push(x[i].*)!;
+            }
+        },
+        2u8 => {
+            -- C2 · Y · X
+            for i in 0usize..c2.len() {
+                out.try_push(c2[i].*)!;
+            }
+            for i in 0usize..y.len() {
+                out.try_push(y[i].*)!;
+            }
+            for i in 0usize..x.len() {
+                out.try_push(x[i].*)!;
+            }
+        },
+        _ => {
+            -- Y · X · C2
+            for i in 0usize..y.len() {
+                out.try_push(y[i].*)!;
+            }
+            for i in 0usize..x.len() {
+                out.try_push(x[i].*)!;
+            }
+            for i in 0usize..c2.len() {
+                out.try_push(c2[i].*)!;
+            }
+        },
+    }
+    out
+}
+
+pub struct ExtTspLayoutResult {
+    pub hot_order: Vec<u32>,
+    pub cold_order: Vec<u32>,
+    pub score: i64,
+}
+
+{-
+    Compute deterministic `Ext-TSP` layout with greedy chain splitting & merging
+    (concat + 4 split-remerge orientations, preserving pinned entry block at head,
+    separating cold blocks into `.text.cold`, and sorting residual chains by
+    execution density with deterministic lowest-ID tie-breaking).
+-}
+pub fn compute_ext_tsp_layout(
+    blocks: Slice<LayoutBlock>,
+    edges: Slice<LayoutEdge>,
+) -> !AllocErr ExtTspLayoutResult {
+    var chains = Vec<Chain>.new();
+    var cold_order = Vec<u32>.new();
+
+    for i in 0usize..blocks.len() {
+        let b = blocks[i].*;
+        if b.is_cold and not b.is_entry {
+            cold_order.try_push(b.id)!;
+            continue;
+        }
+        var nodes = Vec<u32>.try_with_capacity(1usize)!;
+        nodes.try_push(b.id)!;
+        chains
+            .try_push(
+                Chain {
+                    nodes: nodes,
+                    total_bytes: b.byte_len.as(u64),
+                    total_weight: b.exec_weight.as(u64),
+                    has_entry: b.is_entry,
+                    alive: true,
+                },
+            )!;
+    }
+
+    -- Greedy chain merging loop until no strictly positive gain exists
+    while true {
+        var best_gain: i64 = 0i64;
+        var best_i: usize = 0usize;
+        var best_j: usize = 0usize;
+        var best_order = Vec<u32>.new();
+        var found = false;
+
+        let m = chains.len();
+        for i in 0usize..m {
+            let ci = chains.get_ref(i).unwrap();
+            continue while not ci.alive.*;
+            let base_i = score_block_order(ci.nodes.as_slice(), blocks, edges)!;
+
+            for j in 0usize..m {
+                continue while i == j;
+                let cj = chains.get_ref(j).unwrap();
+                continue while not cj.alive.*;
+
+                -- Entry chain cannot be placed after another chain
+                continue while cj.has_entry.*;
+
+                let base_j = score_block_order(cj.nodes.as_slice(), blocks, edges)!;
+                let base_sum = base_i + base_j;
+
+                -- Candidate 1: direct concatenation Ci · Cj
+                let cat = concat_order(ci.nodes.as_slice(), cj.nodes.as_slice())!;
+                let cat_gain = score_block_order(cat.as_slice(), blocks, edges)! - base_sum;
+                if cat_gain > best_gain {
+                    best_gain = cat_gain;
+                    best_i = i;
+                    best_j = j;
+                    best_order = cat;
+                    found = true;
+                }
+
+                -- Candidate 2: split-and-merge when |Ci| in 2..=MAX_SPLIT_LEN
+                let len_i = ci.nodes.len();
+                if len_i >= 2usize and len_i <= EXT_TSP_MAX_SPLIT_LEN {
+                    for k in 1usize..len_i {
+                        -- If Ci owns entry block (at index 0), only mode 0 (X · C2 · Y) keeps entry at head!
+                        let max_mode: u8 = if ci.has_entry.* { 1u8 } else { 4u8 }
+                        for mode in 0u8..max_mode {
+                            let cand =
+                                split_merge_candidate(ci.nodes.as_slice(), cj.nodes.as_slice(), k, mode)!;
+                            let gain = score_block_order(cand.as_slice(), blocks, edges)! - base_sum;
+                            if gain > best_gain {
+                                best_gain = gain;
+                                best_i = i;
+                                best_j = j;
+                                best_order = cand;
+                                found = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        break while not found;
+
+        let j_bytes = chains.get_ref(best_j).unwrap().total_bytes.*;
+        let j_weight = chains.get_ref(best_j).unwrap().total_weight.*;
+        let j_entry = chains.get_ref(best_j).unwrap().has_entry.*;
+        chains.get_ref(best_j).unwrap().alive.* = false;
+
+        let target = chains.get_ref(best_i).unwrap();
+        target.nodes.* = best_order;
+        target.total_bytes.* += j_bytes;
+        target.total_weight.* += j_weight;
+        target.has_entry.* = target.has_entry.* or j_entry;
+    }
+
+    -- Collect remaining live chains and sort by: entry first, then descending execution density (weight/bytes), then head ID
+    var live_idx = Vec<usize>.new();
+    for i in 0usize..chains.len() {
+        if chains.get_ref(i).unwrap().alive.* {
+            live_idx.try_push(i)!;
+        }
+    }
+
+    -- Deterministic insertion sort over live chains (preserves tie-breaking cleanly without closure capture issues)
+    for i in 1usize..live_idx.len() {
+        var j = i;
+        while j > 0usize {
+            let a_idx = live_idx.get(j - 1usize).unwrap();
+            let b_idx = live_idx.get(j).unwrap();
+            let ca = chains.get_ref(a_idx).unwrap();
+            let cb = chains.get_ref(b_idx).unwrap();
+
+            let b_before_a = when {
+                cb.has_entry.* and not ca.has_entry.* => true,
+                ca.has_entry.* and not cb.has_entry.* => false,
+                else => {
+                    let da = if ca.total_bytes.* == 0u64 { 1u64 } else { ca.total_bytes.* }
+                    let db = if cb.total_bytes.* == 0u64 { 1u64 } else { cb.total_bytes.* }
+
+                    -- Compare cb.weight / db > ca.weight / da via cross-multiply
+                    let lhs = cb.total_weight.* *% da;
+                    let rhs = ca.total_weight.* *% db;
+                    when {
+                        lhs > rhs => true,
+                        lhs < rhs => false,
+                        else => cb.nodes.get(0usize).unwrap() < ca.nodes.get(0usize).unwrap(),
+                    }
+                },
+            }
+            break while not b_before_a;
+            live_idx.set(j - 1usize, b_idx);
+            live_idx.set(j, a_idx);
+            j -= 1usize;
+        }
+    }
+
+    var hot_order = Vec<u32>.new();
+    for i in 0usize..live_idx.len() {
+        let c = chains.get_ref(live_idx.get(i).unwrap()).unwrap();
+        for k in 0usize..c.nodes.len() {
+            hot_order.try_push(c.nodes.get(k).unwrap())!;
+        }
+    }
+
+    let final_score = score_block_order(hot_order.as_slice(), blocks, edges)!;
+    ExtTspLayoutResult { hot_order: hot_order, cold_order: cold_order, score: final_score }
+}
+
+{-
+    Convenience adapter directly consuming `.flprod` Region 0 `BbLayoutEntry` & `BbEdgeSummary`
+    (zero disassembly!).
+-}
+pub fn layout_from_flprod_bb_summaries(
+    bbs: Slice<BbLayoutEntry>,
+    edges: Slice<BbEdgeSummary>,
+) -> !AllocErr ExtTspLayoutResult {
+    var blocks = Vec<LayoutBlock>.try_with_capacity(bbs.len())!;
+    for i in 0usize..bbs.len() {
+        let bb = bbs[i].*;
+        blocks
+            .try_push(
+                LayoutBlock {
+                    id: i.as(u32),
+                    byte_len: bb.byte_len,
+                    exec_weight: bb.exec_weight,
+                    is_cold: builtin.math.bit_and(bb.flags, BB_FLAG_COLD) != 0u16,
+                    is_entry: i == 0usize,
+                },
+            )!;
+    }
+    var local_edges = Vec<LayoutEdge>.new();
+    for i in 0usize..edges.len() {
+        let e = edges[i].*;
+        e.to_target match {
+            .local { index } => {
+                local_edges.try_push(LayoutEdge { from: e.from_bb, to: index.as(u32), weight: e.weight })!;
+            },
+            .imported { index: _ } => {},
+        }
+    }
+    compute_ext_tsp_layout(blocks.as_slice(), local_edges.as_slice())
+}

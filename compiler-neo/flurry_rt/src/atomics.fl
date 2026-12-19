@@ -1,0 +1,153 @@
+{-
+    `flurry_rt.atomics` — Pure-Flurry 128-bit atomic operations with a 64-stripe
+    cache-line-padded lock table fallback (replacing external `libatomic`).
+
+    When hardware `cmpxchg16b` is absent or unavailable in portable targets,
+    addresses hash onto 64 independent 64B-padded stripes (preventing false sharing)
+    with TTAS spinlocks and `std.platform.linux.sched_yield()` backoff.
+-}
+use std.os.linux;
+use std.prelude.*;
+use std.sync.{AtomicOrdering, AtomicU32, Send, Sync}
+
+pub const STRIPE_COUNT: usize = 64usize;
+const STRIPE_MASK: usize = 63usize;
+
+pub struct U128Word {
+    pub lo: u64,
+    pub hi: u64,
+}
+
+derive Clone, Copy, Eq, Debug for U128Word;
+
+impl U128Word {
+    pub pure fn zero() -> Self = Self { lo: 0u64, hi: 0u64 }
+
+    pub pure fn from_u128(v: u128) -> Self {
+        Self { lo: v'bitvec[0..64].as(u64), hi: v'bitvec[64..128].as(u64) }
+    }
+
+    pub pure fn to_u128(self) -> u128 {
+        (self.hi'bitvec ++ self.lo'bitvec).as(u128)
+    }
+}
+
+-- 64-byte padded lock stripe to isolate concurrent atomic128 operations to separate cache lines.
+pub struct PaddedStripeLock {
+    state: AtomicU32,
+    _pad: Array<u32, 15usize>,
+}
+
+unsafe impl Send for PaddedStripeLock {}
+
+unsafe impl Sync for PaddedStripeLock {}
+
+impl PaddedStripeLock {
+    pub fn new() -> Self {
+        Self { state: AtomicU32.new(0u32), _pad: Array<u32, 15usize>.from_repeat(0u32) }
+    }
+
+    pub fn lock(*self) {
+        var spins: u32 = 0u32;
+        while true {
+            if self.state.load(AtomicOrdering.relaxed) == 0u32 {
+                self
+                    .state
+                    .compare_exchange_weak(
+                        0u32,
+                        1u32,
+                        AtomicOrdering.acquire,
+                        AtomicOrdering.relaxed,
+                    ) match {
+                    _! => return,
+                    error _ => {},
+                }
+            }
+            spins += 1u32;
+            if spins >= 64u32 {
+                let _ = linux.sched_yield();
+                spins = 0u32;
+            }
+        }
+    }
+
+    pub fn unlock(*self) {
+        self.state.store(0u32, AtomicOrdering.release);
+    }
+}
+
+pub struct Atomic128StripeTable {
+    stripes: Array<PaddedStripeLock, 64usize>,
+}
+
+unsafe impl Send for Atomic128StripeTable {}
+
+unsafe impl Sync for Atomic128StripeTable {}
+
+impl Atomic128StripeTable {
+    pub fn new() -> Self {
+        Self { stripes: Array<PaddedStripeLock, 64usize>.from_fn(|_i| PaddedStripeLock.new()) }
+    }
+
+    pub pure fn stripe_index(addr: usize) -> usize {
+        -- Mix address bits above 16-byte alignment to spread nearby 128-bit slots across stripes.
+        let shifted = builtin.math.wrapping_shr(addr, 4u32);
+        let mixed = builtin.math.bit_xor(shifted, builtin.math.wrapping_shr(shifted, 6u32));
+        builtin.math.bit_and(mixed, STRIPE_MASK)
+    }
+
+    pub fn load_16(*self, target: *U128Word) -> U128Word {
+        let idx = Self.stripe_index(unsafe { builtin.mem.ptr_addr(target) });
+        let stripe = self.stripes[idx];
+        stripe.lock();
+        let val = target.*;
+        stripe.unlock();
+        val
+    }
+
+    pub fn store_16(*self, target: *U128Word, value: U128Word) {
+        let idx = Self.stripe_index(unsafe { builtin.mem.ptr_addr(target) });
+        let stripe = self.stripes[idx];
+        stripe.lock();
+        target.* = value;
+        stripe.unlock();
+    }
+
+    pub fn exchange_16(*self, target: *U128Word, desired: U128Word) -> U128Word {
+        let idx = Self.stripe_index(unsafe { builtin.mem.ptr_addr(target) });
+        let stripe = self.stripes[idx];
+        stripe.lock();
+        let prev = target.*;
+        target.* = desired;
+        stripe.unlock();
+        prev
+    }
+
+    pub fn compare_exchange_16(*self, target: *U128Word, expected: *U128Word, desired: U128Word) -> bool {
+        let idx = Self.stripe_index(unsafe { builtin.mem.ptr_addr(target) });
+        let stripe = self.stripes[idx];
+        stripe.lock();
+        let cur = target.*;
+        let matched = cur.lo == expected.lo.* and cur.hi == expected.hi.*;
+        if matched {
+            target.* = desired;
+        } else {
+            expected.* = cur;
+        }
+        stripe.unlock();
+        matched
+    }
+
+    pub fn fetch_add_16(*self, target: *U128Word, delta: U128Word) -> U128Word {
+        let idx = Self.stripe_index(unsafe { builtin.mem.ptr_addr(target) });
+        let stripe = self.stripes[idx];
+        stripe.lock();
+        let prev = target.*;
+        let next_lo = prev.lo +% delta.lo;
+        let carry = if next_lo < prev.lo { 1u64 } else { 0u64 }
+        let next_hi = prev.hi +% delta.hi +% carry;
+        target.* = U128Word { lo: next_lo, hi: next_hi }
+        stripe.unlock();
+        prev
+    }
+}

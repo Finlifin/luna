@@ -1,0 +1,283 @@
+{-
+    `flurry_rt.abi_types` — Proposal 0004 zero-TLS OSDC continuation & unwind ABI records.
+
+    Field order and byte sizes mirror `compiler-neo/backend_llvm/src/runtime_abi.fl`
+    so generated native code and pure-Flurry runtime primitives agree byte-for-byte
+    with zero TLS slots and zero external libc dependencies.
+-}
+use std.prelude.*;
+use std.sync.{AtomicOrdering, AtomicU32, AtomicUsize, Send, Sync}
+
+pub const CLEANUP_DROP: u32 = 0u32;
+pub const CLEANUP_BOUNDARY: u32 = 1u32;
+pub const CLEANUP_BARRIER: u32 = 2u32;
+
+pub const STATE_RUNNING: u32 = 0u32;
+pub const STATE_SUSPENDED: u32 = 1u32;
+pub const STATE_COMPLETED: u32 = 2u32;
+pub const STATE_ABORTED: u32 = 3u32;
+pub const STATE_PREPARED: u32 = 4u32;
+
+pub const CANCEL_MASK: u32 = 2u32;
+pub const KEEP_NON_CANCEL: u32 = u32.MAX - CANCEL_MASK;
+pub const ABORT_MASK: u32 = 4u32;
+
+pub const FRAME_RESERVE: usize = 256usize;
+pub const STACK_MARGIN: usize = 512usize;
+pub const DEFAULT_STACK_BYTES: usize = 262144usize;
+pub const STACK_ALIGN_BYTES: usize = 16usize;
+
+^attrs.layout.base_type(u32)
+^attrs.layout.width(32)
+^attrs.layout.discrete_tag
+pub enum ContState {
+    running = 0,
+    suspended = 1,
+    completed = 2,
+    aborted = 3,
+    prepared = 4,
+}
+
+impl Clone for ContState {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for ContState {}
+
+impl Eq for ContState {
+    fn eq(*self, other: *Self) -> bool = self.*.raw_u32() == other.*.raw_u32();
+}
+
+impl ContState {
+    pub pure fn raw_u32(self) -> u32 = self'bitvec.as(u32);
+
+    pub pure fn from_raw(raw: u32) -> ?Self = Self.try_from(raw);
+}
+
+pub enum RtErr {
+    StackAllocationFailed,
+    StackTooSmall,
+    InvalidStackReceipt,
+    BarrierMismatch,
+    UnwindCrossedCBarrier,
+    MissingCleanupNode,
+    InvalidContinuationState,
+    WrongOriginThread,
+    AnswerSizeMismatch,
+    MissingActiveContinuation,
+    MissingOperationEvidence,
+    DoubleAbort,
+    DivisionByZero,
+    SignedDivisionOverflow,
+}
+
+derive Clone, Copy, Eq, Debug for RtErr;
+
+{-
+    Custom stack pool vtable (`24B`: acquire fn ptr, release fn ptr, owner ptr).
+    Stored as raw addresses to keep `Copy` + zero-overhead C-compatible layout.
+-}
+pub struct StackPoolVtable {
+    pub acquire_fn: usize,
+    pub release_fn: usize,
+    pub owner: usize,
+}
+
+derive Clone, Copy, Eq, Debug for StackPoolVtable;
+
+impl StackPoolVtable {
+    pub pure fn zeroed() -> Self {
+        Self { acquire_fn: 0usize, release_fn: 0usize, owner: 0usize }
+    }
+
+    pub pure fn is_custom(self) -> bool = self.acquire_fn != 0usize;
+}
+
+{-
+    Lease receipt returned by custom stack pools (`24B`: top, owner, token).
+-}
+pub struct StackReceipt {
+    pub top: u64,
+    pub owner: u64,
+    pub token: u64,
+}
+
+derive Clone, Copy, Eq, Debug for StackReceipt;
+
+impl StackReceipt {
+    pub pure fn zeroed() -> Self {
+        Self { top: 0u64, owner: 0u64, token: 0u64 }
+    }
+}
+
+{-
+    Intrusive OSDC cleanup node (`32B` on x86-64: prev, thunk, frame, live_mask, kind).
+    Allocated on the owning continuation stack frame; linked into `TaskContext.cleanup_head`.
+-}
+pub struct DropNode {
+    pub prev: usize,
+    pub thunk: usize,
+    pub frame: usize,
+    pub live_mask: u32,
+    pub kind: u32,
+}
+
+derive Clone, Copy, Eq, Debug for DropNode;
+
+impl DropNode {
+    pub pure fn zeroed() -> Self {
+        Self { prev: 0usize, thunk: 0usize, frame: 0usize, live_mask: 0u32, kind: CLEANUP_DROP }
+    }
+
+    pub pure fn new_drop(prev: usize, thunk: usize, frame: usize, live_mask: u32) -> Self {
+        Self { prev: prev, thunk: thunk, frame: frame, live_mask: live_mask, kind: CLEANUP_DROP }
+    }
+
+    pub pure fn new_boundary(prev: usize) -> Self {
+        Self { prev: prev, thunk: 0usize, frame: 0usize, live_mask: 0u32, kind: CLEANUP_BOUNDARY }
+    }
+
+    pub pure fn new_barrier(prev: usize) -> Self {
+        Self { prev: prev, thunk: 0usize, frame: 0usize, live_mask: 0u32, kind: CLEANUP_BARRIER }
+    }
+}
+
+{-
+    Direct-passing algebraic effect evidence node (`48B`: next, key, entry, env, prev, owner).
+-}
+pub struct EvidenceBinding {
+    pub next: usize,
+    pub key: u64,
+    pub entry: usize,
+    pub env: usize,
+    pub prev: usize,
+    pub owner: usize,
+}
+
+derive Clone, Copy, Eq, Debug for EvidenceBinding;
+
+impl EvidenceBinding {
+    pub pure fn zeroed() -> Self {
+        Self { next: 0usize, key: 0u64, entry: 0usize, env: 0usize, prev: 0usize, owner: 0usize }
+    }
+}
+
+{-
+    Zero-TLS task execution context (`64B` natural layout on 64-bit targets, passed explicitly
+    in register through effectful call chains — zero `%fs` / TLS consumption).
+-}
+pub struct TaskContext {
+    pub cleanup_head: usize,
+    pub active_cont: usize,
+    pub pool: usize,
+    pub state_flags: AtomicU32,
+    pub generation: u32,
+    pub abort_payload: usize,
+    pub task_id: u64,
+    pub evidence_head: usize,
+    pub ancestor: usize,
+}
+
+unsafe impl Send for TaskContext {}
+
+unsafe impl Sync for TaskContext {}
+
+impl TaskContext {
+    pub fn zeroed() -> Self {
+        Self {
+            cleanup_head: 0usize,
+            active_cont: 0usize,
+            pool: 0usize,
+            state_flags: AtomicU32.new(0u32),
+            generation: 0u32,
+            abort_payload: 0usize,
+            task_id: 0u64,
+            evidence_head: 0usize,
+            ancestor: 0usize,
+        }
+    }
+
+    pub fn is_cancelling(*self) -> bool {
+        builtin.math.bit_and(self.state_flags.load(AtomicOrdering.acquire), CANCEL_MASK) != 0u32
+    }
+
+    pub fn is_aborting(*self) -> bool {
+        builtin.math.bit_and(self.state_flags.load(AtomicOrdering.acquire), ABORT_MASK) != 0u32
+    }
+}
+
+{-
+    Continuation control block placed inside the top `FRAME_RESERVE` (256B) of a
+    continuation stack. Field order matches `runtime_abi.ContFrame` exactly.
+-}
+pub struct ContFrame {
+    pub saved_sp: usize,
+    pub parent_sp: usize,
+    pub entry: usize,
+    pub env: usize,
+    pub output: usize,
+    pub output_bytes: u64,
+    pub stack_base: usize,
+    pub stack_bytes: u64,
+    pub pool: StackPoolVtable,
+    pub inner: TaskContext,
+    pub state: AtomicU32,
+    pub _pad_state: u32,
+    pub args: usize,
+    pub answer: usize,
+    pub answer_bytes: u64,
+    pub operation: u64,
+    pub child: usize,
+    pub receipt: StackReceipt,
+    pub origin_thread: u64,
+}
+
+unsafe impl Send for ContFrame {}
+
+unsafe impl Sync for ContFrame {}
+
+impl ContFrame {
+    pub fn zeroed() -> Self {
+        Self {
+            saved_sp: 0usize,
+            parent_sp: 0usize,
+            entry: 0usize,
+            env: 0usize,
+            output: 0usize,
+            output_bytes: 0u64,
+            stack_base: 0usize,
+            stack_bytes: 0u64,
+            pool: StackPoolVtable.zeroed(),
+            inner: TaskContext.zeroed(),
+            state: AtomicU32.new(STATE_RUNNING),
+            _pad_state: 0u32,
+            args: 0usize,
+            answer: 0usize,
+            answer_bytes: 0u64,
+            operation: 0u64,
+            child: 0usize,
+            receipt: StackReceipt.zeroed(),
+            origin_thread: 0u64,
+        }
+    }
+
+    pub fn load_state(*self) -> ?ContState {
+        ContState.from_raw(self.state.load(AtomicOrdering.acquire))
+    }
+
+    pub fn store_state(*self, next: ContState) {
+        self.state.store(next.raw_u32(), AtomicOrdering.release);
+    }
+}
+
+{-
+    Export descriptor for `flurry_rt` atomic CGU symbols (`EntryRole.rt_primitive`).
+-}
+pub struct RtSymbolSpec {
+    pub name: str,
+    pub min_frame_bytes: u32,
+    pub zero_tls: bool,
+    pub cold: bool,
+}
+
+derive Clone, Copy, Eq, Debug for RtSymbolSpec;

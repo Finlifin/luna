@@ -1,0 +1,111 @@
+{-
+    `luna_hydrate.errors` — Canonical error enums (`PascalCaseErr` + `PascalCase` variants)
+    and zero-size `HandleError` adaptors for composing across codec, ELF, C FFI, and linker stages.
+-}
+use std.prelude.*;
+use std.sync.{Send, Sync}
+
+pub enum HydrateErr {
+    UnresolvedSymbol,
+    DuplicateStrongSymbol,
+    InterfaceHashMismatch,
+    CertifiedBoundExceeded,
+    TargetFeatureMismatch,
+    HydrationGraphCycle,
+    CorruptProductFormat,
+    BudgetExhausted,
+    RelocationOverflow,
+    IncrementalSlackExhausted,
+    FlurryTlsForbidden,
+    ExternalObjectUnsupported,
+    IoFailed,
+}
+
+derive Clone, Copy, Eq, Debug for HydrateErr;
+
+unsafe impl Send for HydrateErr {}
+
+unsafe impl Sync for HydrateErr {}
+
+pub enum ProductErr {
+    InvalidMagic,
+    UnsupportedVersion,
+    MisalignedRegion,
+    TruncatedBuffer,
+    InvalidEnumTag,
+    InvalidUtf8String,
+    CountOverflow,
+    DigestMismatch,
+}
+
+derive Clone, Copy, Eq, Debug for ProductErr;
+
+unsafe impl Send for ProductErr {}
+
+unsafe impl Sync for ProductErr {}
+
+pub enum ElfErr {
+    InvalidMagic,
+    UnsupportedClassOrArch,
+    InvalidSectionTable,
+    RelocationOverflow,
+    UnsupportedRelocKind,
+    LayoutOverflow,
+    EmptyImage,
+    IoFailed,
+}
+
+derive Clone, Copy, Eq, Debug for ElfErr;
+
+unsafe impl Send for ElfErr {}
+
+unsafe impl Sync for ElfErr {}
+
+pub enum CffiImportErr {
+    InvalidObject,
+    InvalidArchive,
+    InvalidSharedLibrary,
+    UnsupportedFormat,
+    UnsupportedRelocation,
+    UnresolvedArchiveCycle,
+}
+
+derive Clone, Copy, Eq, Debug for CffiImportErr;
+
+unsafe impl Send for CffiImportErr {}
+
+unsafe impl Sync for CffiImportErr {}
+
+pub struct ProductToHydrate {}
+
+impl HandleError<ProductErr, !HydrateErr T> for ProductToHydrate where T: Type {
+    fn handle_error(*self, _err: ProductErr) -> !HydrateErr T {
+        error HydrateErr.CorruptProductFormat
+    }
+}
+
+pub const product_to_hydrate: ProductToHydrate = ProductToHydrate {}
+
+pub struct ElfToHydrate {}
+
+impl HandleError<ElfErr, !HydrateErr T> for ElfToHydrate where T: Type {
+    fn handle_error(*self, err: ElfErr) -> !HydrateErr T {
+        err match {
+            ElfErr.RelocationOverflow => error HydrateErr.RelocationOverflow,
+            ElfErr.IoFailed => error HydrateErr.IoFailed,
+            _ => error HydrateErr.CorruptProductFormat,
+        }
+    }
+}
+
+pub const elf_to_hydrate: ElfToHydrate = ElfToHydrate {}
+
+pub struct CffiToHydrate {}
+
+impl HandleError<CffiImportErr, !HydrateErr T> for CffiToHydrate where T: Type {
+    fn handle_error(*self, _err: CffiImportErr) -> !HydrateErr T {
+        error HydrateErr.ExternalObjectUnsupported
+    }
+}
+
+pub const cffi_to_hydrate: CffiToHydrate = CffiToHydrate {}

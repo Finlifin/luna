@@ -1,0 +1,13 @@
+{-
+    `flurry_rt`: Pure-Flurry CGU-native low-level runtime replacing external
+    crt*.o, libcompiler_rt.a, and libc startup dependencies. Every primitive is
+    compiled on-demand as an ordinary atomic CGU (`EntryRole.rt_primitive`).
+-}
+pub const PACKAGE = {
+    namespace: "lang.flurry.compiler",
+    name: "flurry_rt",
+    version: "0.1.0",
+    entry: "src/lib.fl",
+    description: "Pure-Flurry atomic-CGU runtime: _start, OSDC unwind, soft arith, SIMD mem, atomics",
+    dependencies: { std: { namespace: "lang.flurry" } },
+}

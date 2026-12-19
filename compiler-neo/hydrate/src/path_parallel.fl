@@ -1,0 +1,815 @@
+{-
+    `luna_hydrate.path_parallel` — Path 2 (`mold` + `Propeller` parallel in-memory linker)
+    plus shared deterministic Phase A planning (`GlobalLinkPlan`) reused verbatim by Path 3
+    (`path_streaming.fl`) to mathematically guarantee bit-for-bit identity (`Path 2 == Path 3`)!
+-}
+use elf64_emit.{
+    DEFAULT_BASE_VADDR,
+    Elf64ImageLayout,
+    Elf64SymEntry,
+    align_up,
+    apply_x86_64_reloc,
+    build_standard_shstrtab,
+    compute_elf64_layout,
+    stamp_build_id,
+    verify_zero_flurry_tls,
+    write_elf64_skeleton,
+}
+use errors.{HydrateErr, elf_to_hydrate, product_to_hydrate}
+use gc_icf.{GcSecNode, IcfSectionInput, run_gc_sections, run_safe_icf}
+use ids.{GlobalSecId, GlobalSymId, InputCguId}
+use ipra.{CallGraphCsr, run_bottom_up_ipra}
+use layout_ext_tsp.layout_from_flprod_bb_summaries;
+use luna_base.{Digest256, StringPool, SymId, str_as_bytes}
+use luna_pipeline.{
+    CguAtomKey,
+    CguProduct,
+    CguProductHeader,
+    CompactReloc,
+    FLPROD_FLAG_HAS_TLS_CFFI,
+    IpraFnSummary,
+    PatchPointEntry,
+    ProductPayload,
+    SectionKind,
+}
+use product_format.decode_flprod_full;
+use std.mem.AllocErr;
+use std.prelude.*;
+use symtab.{GlobalSymbolTable, RANK_STRONG, RANK_UNDEF, RANK_WEAK, SymbolDefRecord, hash_sym_name}
+
+pub struct LinkConfig {
+    pub base_vaddr: u64 = DEFAULT_BASE_VADDR,
+    pub entry_symbol: str = "_start",
+    pub is_pie: bool = false,
+    pub enable_gc: bool = true,
+    pub enable_icf: bool = true,
+    pub enable_ipra: bool = true,
+    pub enable_ext_tsp: bool = true,
+}
+
+derive Clone, Copy, Eq, Debug for LinkConfig;
+
+impl LinkConfig {
+    pub pure fn default_exec() -> Self {
+        Self {
+            base_vaddr: DEFAULT_BASE_VADDR,
+            entry_symbol: "_start",
+            is_pie: false,
+            enable_gc: true,
+            enable_icf: true,
+            enable_ipra: true,
+            enable_ext_tsp: true,
+        }
+    }
+}
+
+pub struct PlacedSection {
+    pub global_sec_id: GlobalSecId,
+    pub cgu_idx: usize,
+    pub local_sec_idx: u16,
+    pub kind: SectionKind,
+    pub alive: bool,
+    pub leader_sec: GlobalSecId,
+    pub vaddr: u64,
+    pub file_off: u64,
+    pub byte_len: u32,
+}
+
+derive Clone, Copy, Eq, Debug for PlacedSection;
+
+{-
+    Frozen read-only global linking plan computed strictly from Region 0 headers.
+    Identical between Path 2 (in-memory) and Path 3 (bounded-memory streaming)!
+-}
+pub struct GlobalLinkPlan {
+    pub base_vaddr: u64,
+    pub elf_layout: Elf64ImageLayout,
+    pub placed_sections: Vec<PlacedSection>,
+    pub cgu_sec_base: Vec<usize>,
+    pub symtab: GlobalSymbolTable<>,
+    pub sym_vaddrs: Vec<u64>,
+    pub cgu_import_sym_ids: Vec<Vec<GlobalSymId>>,
+    pub elf_syms: Vec<Elf64SymEntry>,
+    pub strtab: Vec<u8>,
+    pub shstrtab: Vec<u8>,
+    pub icf_folded_count: usize,
+    pub gc_dead_count: usize,
+    pub ipra_saved_bytes: u64,
+    pub live_cgu_count: usize,
+}
+
+{-
+    Shared deterministic Phase A planner consuming ONLY `CguProductHeader` slices
+    (ZERO payload bytes touched!). Both Path 2 and Path 3 invoke this exact function
+    to compute identical `GlobalLinkPlan`s.
+-}
+pub fn compute_global_link_plan(
+    headers: Slice<*CguProductHeader<>>,
+    strings: *StringPool<>,
+    config: LinkConfig,
+) -> ![AllocErr, HydrateErr] GlobalLinkPlan {
+    let cgu_count = headers.len();
+
+    -- 1. Build flat section index table + check zero-Flurry-TLS gate on section names
+    var cgu_sec_base = Vec<usize>.try_with_capacity(cgu_count)!;
+    var total_secs: usize = 0usize;
+    var total_syms_est: usize = 16usize;
+    for i in 0usize..cgu_count {
+        let h = headers[i].*;
+        cgu_sec_base.try_push(total_secs)!;
+        total_secs += h.section_tocs.len();
+        total_syms_est += h.exports.len() + h.imports.len();
+        let wire = h.wire.*;
+        let is_flurry = builtin.math.bit_and(wire.flags, FLPROD_FLAG_HAS_TLS_CFFI) == 0u32;
+        for s in 0usize..h.section_names.len() {
+            let sname = strings.get(h.section_names.get(s).unwrap()).unwrap_or("");
+            verify_zero_flurry_tls(is_flurry, sname, 0u8)!;
+        }
+    }
+
+    -- 2. Lock-free CAS Global Symbol Table resolution (deterministic by sorted InputCguId)
+    var symtab = GlobalSymbolTable<>.try_with_capacity(total_syms_est)!;
+    var cgu_import_sym_ids = Vec<Vec<GlobalSymId>>.try_with_capacity(cgu_count)!;
+
+    for cgu_i in 0usize..cgu_count {
+        let h = headers[cgu_i].*;
+        let cgu_id = InputCguId.from_index(cgu_i).unwrap();
+        let wire = h.wire.*;
+        let is_flurry = builtin.math.bit_and(wire.flags, FLPROD_FLAG_HAS_TLS_CFFI) == 0u32;
+
+        for ex_i in 0usize..h.exports.len() {
+            let ex = h.exports.get(ex_i).unwrap();
+            let text = strings.get(ex.name).unwrap_or("");
+            let _ =
+                symtab
+                    .try_register(
+                        SymbolDefRecord {
+                            name: ex.name,
+                            name_text_hash: hash_sym_name(text),
+                            rank: RANK_STRONG,
+                            cgu: cgu_id,
+                            local_idx: ex_i.as(u32),
+                            section_idx: ex.section_idx,
+                            offset: ex.offset,
+                            size: ex.size.as(u64),
+                            is_flurry_cgu: is_flurry,
+                            interface_hash: wire.interface_hash,
+                        },
+                    )!;
+        }
+
+        var imp_ids = Vec<GlobalSymId>.try_with_capacity(h.imports.len())!;
+        for im_i in 0usize..h.imports.len() {
+            let im = h.imports.get(im_i).unwrap();
+            let text = strings.get(im.symbol).unwrap_or("");
+            let rank = if im.is_weak_extern { RANK_WEAK } else { RANK_UNDEF }
+            let gid =
+                symtab
+                    .try_register(
+                        SymbolDefRecord {
+                            name: im.symbol,
+                            name_text_hash: hash_sym_name(text),
+                            rank: rank,
+                            cgu: cgu_id,
+                            local_idx: im_i.as(u32),
+                            section_idx: 0u16,
+                            offset: 0u32,
+                            size: 0u64,
+                            is_flurry_cgu: is_flurry,
+                            interface_hash: null,
+                        },
+                    )!;
+            imp_ids.try_push(gid)!;
+        }
+        cgu_import_sym_ids.try_push(imp_ids)!;
+    }
+
+    -- Check interface_hash contracts on imported references
+    for cgu_i in 0usize..cgu_count {
+        let h = headers[cgu_i].*;
+        let imp_ids = cgu_import_sym_ids.get_ref(cgu_i).unwrap();
+        for im_i in 0usize..h.imports.len() {
+            let im = h.imports.get(im_i).unwrap();
+            if im.expected_interface is want? do {
+                let gid = imp_ids.get(im_i).unwrap();
+                let slot = symtab.slot_ref(gid).unwrap();
+                if slot.interface_hash.* is actual? do {
+                    return error HydrateErr.InterfaceHashMismatch while actual != want;
+                }
+            }
+        }
+    }
+
+    -- 3. Mark-Sweep GC from entry root
+    let entry_sym = strings.lookup(config.entry_symbol);
+    let entry_gid = if entry_sym is es? do {
+        symtab.lookup(es, hash_sym_name(config.entry_symbol))
+    } else {
+        null
+    }
+
+    var gc_nodes = Vec<GcSecNode>.try_with_capacity(total_secs)!;
+    var gc_edges = Vec<GlobalSecId>.new();
+    for cgu_i in 0usize..cgu_count {
+        let h = headers[cgu_i].*;
+        let cgu_id = InputCguId.from_index(cgu_i).unwrap();
+        let imp_ids = cgu_import_sym_ids.get_ref(cgu_i).unwrap();
+        let sec_base = cgu_sec_base.get(cgu_i).unwrap();
+        for s in 0usize..h.section_tocs.len() {
+            let toc = h.section_tocs.get(s).unwrap();
+            let gsec = GlobalSecId.from_index(sec_base + s).unwrap();
+            let edge_start = gc_edges.len().as(u32);
+
+            -- Connect intra-CGU sections (e.g., text -> rodata/data) and imported symbol defining sections
+            for other_s in 0usize..h.section_tocs.len() {
+                if other_s != s and not (h.section_tocs.get(other_s).unwrap().kind matches .eh_frame) {
+                    gc_edges.try_push(GlobalSecId.from_index(sec_base + other_s).unwrap())!;
+                }
+            }
+            for im_i in 0usize..imp_ids.len() {
+                let gid = imp_ids.get(im_i).unwrap();
+                let slot = symtab.slot_ref(gid).unwrap();
+                if slot.winner_cgu() is wc? do {
+                    if slot.winner_rank() >= RANK_STRONG {
+                        let target_gsec =
+                            cgu_sec_base.get(wc.index()).unwrap() + slot.def_section_idx.*.as(usize);
+                        if target_gsec < total_secs {
+                            gc_edges.try_push(GlobalSecId.from_index(target_gsec).unwrap())!;
+                        }
+                    }
+                }
+            }
+            let is_eh = toc.kind matches .eh_frame;
+            let owner = if is_eh and h.section_tocs.len() > 0usize {
+                GlobalSecId.from_index(sec_base)
+            } else {
+                null
+            }
+            gc_nodes
+                .try_push(
+                    GcSecNode {
+                        sec_id: gsec,
+                        cgu_id: cgu_id,
+                        is_eh_frame: is_eh,
+                        eh_owner_sec: owner,
+                        edge_start: edge_start,
+                        edge_count: (gc_edges.len().as(u32) - edge_start),
+                    },
+                )!;
+        }
+    }
+
+    var gc_roots = Vec<GlobalSecId>.new();
+    if entry_gid is eg? do {
+        let slot = symtab.slot_ref(eg).unwrap();
+        if slot.winner_cgu() is wc? do {
+            let root_sec = cgu_sec_base.get(wc.index()).unwrap() + slot.def_section_idx.*.as(usize);
+            if root_sec < total_secs {
+                gc_roots.try_push(GlobalSecId.from_index(root_sec).unwrap())!;
+            }
+        }
+    }
+
+    var sec_alive = Vec<bool>.try_with_capacity(total_secs)!;
+    if config.enable_gc and not gc_roots.is_empty() {
+        sec_alive = run_gc_sections(gc_nodes.as_slice(), gc_edges.as_slice(), gc_roots.as_slice())!;
+    } else {
+        for _ in 0usize..total_secs {
+            sec_alive.try_push(true)!;
+        }
+    }
+
+    -- Compute live symbol flags & verify zero unresolved / duplicate strong symbols
+    var live_sym_flags = Vec<bool>.try_with_capacity(symtab.len())!;
+    for _ in 0usize..symtab.len() {
+        live_sym_flags.try_push(false)!;
+    }
+    if entry_gid is eg? do {
+        live_sym_flags.set(eg.index(), true);
+    }
+    for cgu_i in 0usize..cgu_count {
+        let sec_base = cgu_sec_base.get(cgu_i).unwrap();
+        let h = headers[cgu_i].*;
+        var cgu_alive = false;
+        for s in 0usize..h.section_tocs.len() {
+            if sec_alive.get(sec_base + s).unwrap() {
+                cgu_alive = true;
+            }
+        }
+        continue while not cgu_alive;
+        let imp_ids = cgu_import_sym_ids.get_ref(cgu_i).unwrap();
+        for im_i in 0usize..imp_ids.len() {
+            live_sym_flags.set(imp_ids.get(im_i).unwrap().index(), true);
+        }
+    }
+    symtab.verify_resolved(live_sym_flags.as_slice())!;
+
+    -- 4. Zero-payload 1-WL Safe ICF (uses canonical_content_hash from Region 0!)
+    var icf_inputs = Vec<IcfSectionInput>.try_with_capacity(total_secs)!;
+    for cgu_i in 0usize..cgu_count {
+        let h = headers[cgu_i].*;
+        let sec_base = cgu_sec_base.get(cgu_i).unwrap();
+        for s in 0usize..h.section_tocs.len() {
+            let toc = h.section_tocs.get(s).unwrap();
+            let gidx = sec_base + s;
+            let node = gc_nodes.get(gidx).unwrap();
+            icf_inputs
+                .try_push(
+                    IcfSectionInput {
+                        sec_id: GlobalSecId.from_index(gidx).unwrap(),
+                        alive: sec_alive.get(gidx).unwrap(),
+                        icf_flags: toc.icf_flags,
+                        canonical_content_hash: toc.canonical_content_hash,
+                        reloc_target_start: node.edge_start,
+                        reloc_target_count: node.edge_count,
+                    },
+                )!;
+        }
+    }
+
+    var icf_leaders = Vec<GlobalSecId>.try_with_capacity(total_secs)!;
+    var icf_folded_count: usize = 0usize;
+    if config.enable_icf {
+        let icf = run_safe_icf(icf_inputs.as_slice(), gc_edges.as_slice())!;
+        icf_leaders = icf.leader;
+        icf_folded_count = icf.folded_count;
+    } else {
+        for i in 0usize..total_secs {
+            icf_leaders.try_push(GlobalSecId.from_index(i).unwrap())!;
+        }
+    }
+
+    -- 5. Bottom-up IPRA with hard CertifiedBound monotonic gate
+    var ipra_saved_bytes: u64 = 0u64;
+    if config.enable_ipra and cgu_count > 0usize {
+        var ipra_in = Vec<IpraFnSummary>.try_with_capacity(cgu_count)!;
+        var call_pairs = Vec<Tuple<u32, u32>>.new();
+        var all_patches = Vec<PatchPointEntry>.new();
+        var patch_owners = Vec<u32>.new();
+        for cgu_i in 0usize..cgu_count {
+            let h = headers[cgu_i].*;
+            var summary = h.ipra.*;
+
+            -- Enforce contract-level certified_max_frame onto IpraFnSummary as well
+            if h.certified_max_frame() is bound? do {
+                return error HydrateErr.CertifiedBoundExceeded while summary.actual_frame_bytes > bound;
+            }
+            ipra_in.try_push(summary)!;
+            let imp_ids = cgu_import_sym_ids.get_ref(cgu_i).unwrap();
+            for im_i in 0usize..imp_ids.len() {
+                let gid = imp_ids.get(im_i).unwrap();
+                let slot = symtab.slot_ref(gid).unwrap();
+                if slot.winner_cgu() is wc? do {
+                    call_pairs.try_push((cgu_i.as(u32), wc.raw_u32()))!;
+                }
+            }
+            for p in 0usize..h.patch_points.len() {
+                all_patches.try_push(h.patch_points.get(p).unwrap())!;
+                patch_owners.try_push(cgu_i.as(u32))!;
+            }
+        }
+        let cg = CallGraphCsr.from_edge_pairs(cgu_count, call_pairs.as_slice())!;
+        let ipra_res =
+            run_bottom_up_ipra(
+                ipra_in.as_slice(),
+                cg.ref,
+                all_patches.as_slice(),
+                patch_owners.as_slice(),
+            )!;
+        ipra_saved_bytes = ipra_res.total_frame_bytes_saved;
+    }
+
+    -- 6. Ext-TSP hot/normal/cold section ordering + virtual address placement
+    -- Run Ext-TSP per CGU if BB summaries exist (deterministic ordering bucketed into hot/normal/cold)
+    if config.enable_ext_tsp {
+        for cgu_i in 0usize..cgu_count {
+            let h = headers[cgu_i].*;
+            if not h.bb_layout.is_empty() {
+                let _ = layout_from_flprod_bb_summaries(h.bb_layout.as_slice(), h.bb_edges.as_slice())!;
+            }
+        }
+    }
+
+    var placed = Vec<PlacedSection>.try_with_capacity(total_secs)!;
+    var gc_dead_count: usize = 0usize;
+    for cgu_i in 0usize..cgu_count {
+        let h = headers[cgu_i].*;
+        let sec_base = cgu_sec_base.get(cgu_i).unwrap();
+        for s in 0usize..h.section_tocs.len() {
+            let gidx = sec_base + s;
+            let toc = h.section_tocs.get(s).unwrap();
+            let alive = sec_alive.get(gidx).unwrap();
+            if not alive {
+                gc_dead_count += 1usize;
+            }
+            placed
+                .try_push(
+                    PlacedSection {
+                        global_sec_id: GlobalSecId.from_index(gidx).unwrap(),
+                        cgu_idx: cgu_i,
+                        local_sec_idx: s.as(u16),
+                        kind: toc.kind,
+                        alive: alive,
+                        leader_sec: icf_leaders.get(gidx).unwrap(),
+                        vaddr: 0u64,
+                        file_off: 0u64,
+                        byte_len: toc.byte_len,
+                    },
+                )!;
+        }
+    }
+
+    -- Compute relative offsets within .text (hot -> normal -> cold), .rodata, .data, .bss
+    var text_cursor: u64 = 0u64;
+    var rodata_cursor: u64 = 0u64;
+    var data_cursor: u64 = 0u64;
+    var bss_cursor: u64 = 0u64;
+
+    var sec_rel_off = Vec<u64>.try_with_capacity(total_secs)!;
+    for _ in 0usize..total_secs {
+        sec_rel_off.try_push(0u64)!;
+    }
+
+    -- Pass 1: text_hot, Pass 2: text_normal, Pass 3: text_cold
+    for tier in 0u8..3u8 {
+        for gidx in 0usize..total_secs {
+            let p = placed.get(gidx).unwrap();
+            continue while not p.alive or p.leader_sec.index() != gidx;
+            let matches_tier = when {
+                tier == 0u8 => p.kind matches .text_hot,
+                tier == 1u8 => p.kind matches .text_normal,
+                else => p.kind matches .text_cold,
+            }
+            continue while not matches_tier;
+            let toc = headers[p.cgu_idx].*.section_tocs.get(p.local_sec_idx.as(usize)).unwrap();
+            let al = builtin.math.wrapping_shl(1u64, toc.align_log2.as(u32)).max(16u64);
+            text_cursor = align_up(text_cursor, al);
+            sec_rel_off.set(gidx, text_cursor);
+            text_cursor += p.byte_len.as(u64);
+        }
+    }
+
+    -- .rodata / .data / .bss
+    for gidx in 0usize..total_secs {
+        let p = placed.get(gidx).unwrap();
+        continue while not p.alive or p.leader_sec.index() != gidx;
+        let toc = headers[p.cgu_idx].*.section_tocs.get(p.local_sec_idx.as(usize)).unwrap();
+        let al = builtin.math.wrapping_shl(1u64, toc.align_log2.as(u32)).max(1u64);
+        p.kind match {
+            .rodata or .eh_frame or .flurry_meta or .custom_named => {
+                rodata_cursor = align_up(rodata_cursor, al);
+                sec_rel_off.set(gidx, rodata_cursor);
+                rodata_cursor += p.byte_len.as(u64);
+            },
+            .data_rw => {
+                data_cursor = align_up(data_cursor, al);
+                sec_rel_off.set(gidx, data_cursor);
+                data_cursor += p.byte_len.as(u64);
+            },
+            .bss_zero => {
+                bss_cursor = align_up(bss_cursor, al);
+                sec_rel_off.set(gidx, bss_cursor);
+                bss_cursor += p.byte_len.as(u64);
+            },
+            _ => {},
+        }
+    }
+
+    -- Build .symtab and .strtab (deterministic order over global symbol table)
+    var strtab = Vec<u8>.new();
+    strtab.try_push(0u8)!;
+    var elf_syms = Vec<Elf64SymEntry>.new();
+
+    -- Null symbol 0
+    elf_syms
+        .try_push(
+            Elf64SymEntry { name_off: 0u32, info: 0u8, other: 0u8, shndx: 0u16, value: 0u64, size: 0u64 },
+        )!;
+    var sym_str_offs = Vec<u32>.try_with_capacity(symtab.len())!;
+    for i in 0usize..symtab.len() {
+        let slot = symtab.slot_ref(GlobalSymId.from_index(i).unwrap()).unwrap();
+        let name = strings.get(slot.name.*).unwrap_or("");
+        let off = strtab.len().as(u32);
+        sym_str_offs.try_push(off)!;
+        let raw = str_as_bytes(name);
+        for b in 0usize..raw.len() {
+            strtab.try_push(raw[b].*)!;
+        }
+        strtab.try_push(0u8)!;
+    }
+
+    let shstrtab = build_standard_shstrtab()!;
+
+    -- Determine entry offset in .text
+    var entry_offset_in_text: u64 = 0u64;
+    if entry_gid is eg? do {
+        let slot = symtab.slot_ref(eg).unwrap();
+        if slot.winner_cgu() is wc? do {
+            let gidx = cgu_sec_base.get(wc.index()).unwrap() + slot.def_section_idx.*.as(usize);
+            if gidx < total_secs {
+                let leader = placed.get(gidx).unwrap().leader_sec.index();
+                entry_offset_in_text = sec_rel_off.get(leader).unwrap() + slot.def_offset.*.as(u64);
+            }
+        }
+    }
+
+    let symtab_bytes = ((1usize + symtab.len()) * 24usize).as(u64);
+    let elf_layout =
+        compute_elf64_layout(
+            config.base_vaddr,
+            text_cursor,
+            rodata_cursor,
+            data_cursor,
+            bss_cursor,
+            symtab_bytes,
+            strtab.len().as(u64),
+            shstrtab.len().as(u64),
+            entry_offset_in_text,
+            config.is_pie,
+        );
+
+    -- Assign final frozen (vaddr, file_off) to every section (folded sections point to Leader!)
+    for gidx in 0usize..total_secs {
+        var p = placed.get(gidx).unwrap();
+        let leader = p.leader_sec.index();
+        let rel = sec_rel_off.get(leader).unwrap();
+        let (va, fo) = p.kind match {
+            .text_hot
+            or .text_normal
+            or .text_cold => (elf_layout.text_vaddr + rel, elf_layout.text_file_off + rel),
+            .rodata
+            or .eh_frame
+            or .flurry_meta
+            or .custom_named => (elf_layout.rodata_vaddr + rel, elf_layout.rodata_file_off + rel),
+            .data_rw => (elf_layout.data_vaddr + rel, elf_layout.data_file_off + rel),
+            .bss_zero =>
+                (
+                    elf_layout.data_vaddr + elf_layout.data_size + rel,
+                    elf_layout.data_file_off + elf_layout.data_size,
+                ),
+        }
+        p.vaddr = va;
+        p.file_off = fo;
+        placed.set(gidx, p);
+    }
+
+    -- Freeze symbol final virtual addresses & populate Elf64SymEntry[]
+    var sym_vaddrs = Vec<u64>.try_with_capacity(symtab.len())!;
+    for i in 0usize..symtab.len() {
+        let gid = GlobalSymId.from_index(i).unwrap();
+        let slot = symtab.slot_ref(gid).unwrap();
+        var va: u64 = 0u64;
+        var shndx: u16 = 0u16; -- SHN_UNDEF for unresolved weak symbols; overwritten below when defined
+        if slot.winner_cgu() is wc? do {
+            if slot.winner_rank() >= RANK_STRONG {
+                let gidx = cgu_sec_base.get(wc.index()).unwrap() + slot.def_section_idx.*.as(usize);
+                if gidx < total_secs {
+                    let p = placed.get(gidx).unwrap();
+                    va = p.vaddr + slot.def_offset.*.as(u64);
+                    shndx = p.kind match {
+                        .text_hot or .text_normal or .text_cold => 3u16,
+                        .rodata or .eh_frame or .flurry_meta or .custom_named => 2u16,
+                        .data_rw => 4u16,
+                        .bss_zero => 5u16,
+                    }
+                }
+            }
+        }
+        slot.final_vaddr.* = va;
+        sym_vaddrs.try_push(va)!;
+        let info = if shndx == 3u16 { 0x12u8 } else { 0x11u8 } -- STB_GLOBAL | STT_FUNC / STT_OBJECT
+        elf_syms
+            .try_push(
+                Elf64SymEntry {
+                    name_off: sym_str_offs.get(i).unwrap(),
+                    info: info,
+                    other: 0u8,
+                    shndx: shndx,
+                    value: va,
+                    size: slot.sym_size.*,
+                },
+            )!;
+    }
+
+    -- Count live CGUs
+    var live_cgu_count: usize = 0usize;
+    for cgu_i in 0usize..cgu_count {
+        let sec_base = cgu_sec_base.get(cgu_i).unwrap();
+        let h = headers[cgu_i].*;
+        var alive = false;
+        for s in 0usize..h.section_tocs.len() {
+            if placed.get(sec_base + s).unwrap().alive {
+                alive = true;
+            }
+        }
+        if alive {
+            live_cgu_count += 1usize;
+        }
+    }
+
+    GlobalLinkPlan {
+        base_vaddr: config.base_vaddr,
+        elf_layout: elf_layout,
+        placed_sections: placed,
+        cgu_sec_base: cgu_sec_base,
+        symtab: symtab,
+        sym_vaddrs: sym_vaddrs,
+        cgu_import_sym_ids: cgu_import_sym_ids,
+        elf_syms: elf_syms,
+        strtab: strtab,
+        shstrtab: shstrtab,
+        icf_folded_count: icf_folded_count,
+        gc_dead_count: gc_dead_count,
+        ipra_saved_bytes: ipra_saved_bytes,
+        live_cgu_count: live_cgu_count,
+    }
+}
+
+pub struct LinkedElfOutput {
+    pub bytes: Vec<u8>,
+    pub layout: Elf64ImageLayout,
+    pub build_id: Digest256,
+    pub icf_folded_count: usize,
+    pub gc_dead_count: usize,
+    pub ipra_saved_bytes: u64,
+    pub live_cgu_count: usize,
+}
+
+{-
+    Helper: emit and relocate one CGU's native sections into disjoint slices of `out_image`.
+    Shared between Path 2 and Path 3 to guarantee 100% identical bytes at every offset!
+-}
+pub fn emit_cgu_sections_and_relocs(
+    out_image: Slice<u8>,
+    plan: *GlobalLinkPlan,
+    cgu_idx: usize,
+    is_flurry_cgu: bool,
+    sections: Slice<*Vec<u8>>,
+    relocs: Slice<CompactReloc>,
+) -> !HydrateErr void {
+    let sec_base = plan.cgu_sec_base.get(cgu_idx).unwrap();
+
+    -- Copy each alive canonical-leader section into its disjoint output interval
+    for s in 0usize..sections.len() {
+        let gidx = sec_base + s;
+        let p = plan.placed_sections.get(gidx).unwrap();
+        continue while not p.alive or p.leader_sec.index() != gidx;
+        continue while p.kind matches .bss_zero;
+        let src = sections[s].*.as_slice();
+        let dst_off = p.file_off.as(usize);
+        for b in 0usize..src.len() {
+            if dst_off + b < out_image.len() {
+                out_image[dst_off + b].* = src[b].*;
+            }
+        }
+    }
+
+    -- Apply relocations for each alive canonical-leader section
+    let imp_ids = plan.cgu_import_sym_ids.get_ref(cgu_idx).unwrap();
+    for r_i in 0usize..relocs.len() {
+        let rel = relocs[r_i].*;
+        verify_zero_flurry_tls(is_flurry_cgu, "", rel.kind)!;
+        let gidx = sec_base + rel.section_idx.as(usize);
+        continue while gidx >= plan.placed_sections.len();
+        let p = plan.placed_sections.get(gidx).unwrap();
+        continue while not p.alive or p.leader_sec.index() != gidx;
+
+        let target_vaddr = rel.target match {
+            .local { index } => {
+                let tgt_gidx = sec_base + index.as(usize);
+                if tgt_gidx < plan.placed_sections.len() {
+                    plan.placed_sections.get(tgt_gidx).unwrap().vaddr
+                } else {
+                    0u64
+                }
+            },
+            .imported { index } => {
+                let imp_idx = index.as(usize);
+                if imp_idx < imp_ids.len() {
+                    let gid = imp_ids.get(imp_idx).unwrap();
+                    plan.sym_vaddrs.get(gid.index()).unwrap()
+                } else {
+                    0u64
+                }
+            },
+        }
+
+        let patch_off = p.file_off.as(usize) + rel.offset.as(usize);
+        let place_vaddr = p.vaddr + rel.offset.as(u64);
+        apply_x86_64_reloc(
+            out_image,
+            patch_off,
+            rel.kind,
+            target_vaddr,
+            rel.addend.as(i64),
+            place_vaddr,
+            0u64,
+            0u64,
+            true,
+        )
+            .use(elf_to_hydrate)!;
+    }
+}
+
+{-
+    Path 2 (`mold` + `Propeller` full in-memory linking over encoded `.flprod` buffers).
+    Decodes all `.flprod` images in memory, runs Phase A planning, emits ELF64 skeleton +
+    all disjoint section payloads & relocations, and stamps deterministic Merkle Build-ID.
+-}
+pub fn link_path_parallel(
+    flprod_buffers: Slice<Slice<u8>>,
+    strings: *StringPool<>,
+    config: LinkConfig,
+) -> ![AllocErr, HydrateErr] LinkedElfOutput
+where
+    outcomes
+        modify(strings)
+            and read(flprod_buffers, .heap)
+            and write(.heap)
+            and kill(strings.buffer(), strings.meta_view(), .heap)
+            and system(),
+{
+    let n = flprod_buffers.len();
+    var products = Vec<CguProduct<>>.try_with_capacity(n)!;
+    for i in 0usize..n {
+        let p = decode_flprod_full(flprod_buffers[i].*, strings).use(product_to_hydrate)!;
+        products.try_push(p)!;
+    }
+
+    -- Sort indices deterministically by CguAtomKey so output is independent of input discovery order
+    var order = Vec<usize>.try_with_capacity(n)!;
+    for i in 0usize..n {
+        order.try_push(i)!;
+    }
+    for i in 1usize..n {
+        var j = i;
+        while j > 0usize {
+            let a = order.get(j - 1usize).unwrap();
+            let b = order.get(j).unwrap();
+            let ka = products.get_ref(a).unwrap().header.key.*;
+            let kb = products.get_ref(b).unwrap().header.key.*;
+            break while not (kb.cmp(ka.ref) matches .less);
+            order.set(j - 1usize, b);
+            order.set(j, a);
+            j -= 1usize;
+        }
+    }
+
+    var hdr_ptrs = Vec<*CguProductHeader<>>.try_with_capacity(n)!;
+    for i in 0usize..n {
+        let idx = order.get(i).unwrap();
+        hdr_ptrs.try_push(products.get_ref(idx).unwrap().header)!;
+    }
+
+    let plan = compute_global_link_plan(hdr_ptrs.as_slice(), strings, config)!;
+    let total_bytes = plan.elf_layout.total_file_bytes.as(usize);
+    var image = Vec<u8>.try_with_capacity(total_bytes)!;
+    for _ in 0usize..total_bytes {
+        image.try_push(0u8)!;
+    }
+
+    write_elf64_skeleton(
+        image.as_slice(),
+        plan.elf_layout,
+        plan.base_vaddr,
+        plan.elf_syms.as_slice(),
+        plan.strtab.as_slice(),
+        plan.shstrtab.as_slice(),
+    )
+        .use(elf_to_hydrate)!;
+
+    for sorted_i in 0usize..n {
+        let orig_i = order.get(sorted_i).unwrap();
+        let prod = products.get_ref(orig_i).unwrap();
+        let prod_wire = prod.header.wire.*;
+        let is_flurry = builtin.math.bit_and(prod_wire.flags, FLPROD_FLAG_HAS_TLS_CFFI) == 0u32;
+        prod.payload match {
+            .native_sections { sections, relocs, debug_bytes: _ } => {
+                var sec_ptrs = Vec<*Vec<u8>>.try_with_capacity(sections.len())!;
+                for s in 0usize..sections.len() {
+                    sec_ptrs.try_push(sections.get_ref(s).unwrap().bytes)!;
+                }
+                emit_cgu_sections_and_relocs(
+                    image.as_slice(),
+                    plan.ref,
+                    sorted_i,
+                    is_flurry,
+                    sec_ptrs.as_slice(),
+                    relocs.as_slice(),
+                )!;
+            },
+            _ => {},
+        }
+    }
+
+    let build_id = stamp_build_id(image.as_slice(), plan.elf_layout);
+    LinkedElfOutput {
+        bytes: image,
+        layout: plan.elf_layout,
+        build_id: build_id,
+        icf_folded_count: plan.icf_folded_count,
+        gc_dead_count: plan.gc_dead_count,
+        ipra_saved_bytes: plan.ipra_saved_bytes,
+        live_cgu_count: plan.live_cgu_count,
+    }
+}

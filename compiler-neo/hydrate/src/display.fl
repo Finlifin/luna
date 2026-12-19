@@ -1,0 +1,368 @@
+{-
+    `luna_hydrate.display` — Mandatory Lisp-style S-expression `Display` adapters
+    for `CguProductHeader`, `HydrationGraph`, and `HydrationManifest` (`AGENTS.md` §5, Spec 04 §2.2).
+-}
+use builtin.fmt.{ByteWriter, Display}
+use graph.{BridgeKind, HydrationGraph, HydrationManifest, HydrationOp, MergeFormat}
+use luna_base.{Digest128, Digest256, StringPool, str_as_bytes}
+use luna_pipeline.{
+    CguProductHeader,
+    IPRA_FLAG_FLURRY_FAST,
+    ProductPayloadKind,
+    SECTION_FLAG_ICF_ELIGIBLE,
+    SectionKind,
+    SymbolVisibility,
+}
+use std.prelude.*;
+
+fn write_hex_byte(output: *W, b: u8) -> !W.Err void where W :- ByteWriter {
+    let digits = "0123456789abcdef";
+    let hi = builtin.math.wrapping_shr(b, 4u32).as(u64);
+    let lo = builtin.math.bit_and(b, 0x0Fu8).as(u64);
+    output.write_str(digits.slice(hi, hi + 1u64).unwrap())!;
+    output.write_str(digits.slice(lo, lo + 1u64).unwrap())
+}
+
+fn write_hex_u16(output: *W, v: u16) -> !W.Err void where W :- ByteWriter {
+    output.write_str("#x")!;
+    write_hex_byte(output, builtin.math.wrapping_shr(v, 8u32).as(u8))!;
+    write_hex_byte(output, builtin.math.bit_and(v, 0xFFu16).as(u8))
+}
+
+fn write_hex_u64(output: *W, v: u64) -> !W.Err void where W :- ByteWriter {
+    output.write_str("#x")!;
+    var shift: u32 = 56u32;
+    for _ in 0usize..8usize {
+        let byte = builtin.math.bit_and(builtin.math.wrapping_shr(v, shift), 0xFFu64).as(u8);
+        write_hex_byte(output, byte)!;
+        if shift >= 8u32 {
+            shift -= 8u32;
+        }
+    }
+}
+
+fn write_digest256_quoted(output: *W, d: Digest256) -> !W.Err void where W :- ByteWriter {
+    let arr = d.bytes;
+    output.write_byte(34u8)!;
+    for i in 0usize..32usize {
+        write_hex_byte(output, arr[i].*)!;
+    }
+    output.write_byte(34u8)
+}
+
+fn write_digest128_quoted(output: *W, d: Digest128) -> !W.Err void where W :- ByteWriter {
+    let arr = d.bytes;
+    output.write_byte(34u8)!;
+    for i in 0usize..16usize {
+        write_hex_byte(output, arr[i].*)!;
+    }
+    output.write_byte(34u8)
+}
+
+pub fn write_sexpr_quoted(output: *W, text: str) -> !W.Err void where W :- ByteWriter {
+    output.write_byte(34u8)!;
+    let raw = str_as_bytes(text);
+    for i in 0usize..raw.len() {
+        let b = raw[i].*;
+        b match {
+            34u8 => output.write_str("\\\"")!,
+            92u8 => output.write_str("\\\\")!,
+            10u8 => output.write_str("\\n")!,
+            13u8 => output.write_str("\\r")!,
+            9u8 => output.write_str("\\t")!,
+            _ => output.write_byte(b)!,
+        }
+    }
+    output.write_byte(34u8)
+}
+
+fn write_u64_dec(output: *W, v: u64) -> !W.Err void where W :- ByteWriter {
+    if v >= 10u64 {
+        write_u64_dec(output, v / 10u64)!;
+    }
+    output.write_byte((48u64 + (v % 10u64)).as(u8))
+}
+
+pure fn payload_kind_name(k: ProductPayloadKind) -> str {
+    k match {
+        .native_sections => "native_sections",
+        .frozen_mach_ir => "frozen_mach_ir",
+        .wasm_module => "wasm_module",
+        .llvm_bitcode => "llvm_bitcode",
+        .ext_blob => "ext_blob",
+    }
+}
+
+pure fn section_kind_name(k: SectionKind) -> str {
+    k match {
+        .text_hot => "text_hot",
+        .text_normal => "text_normal",
+        .text_cold => "text_cold",
+        .rodata => "rodata",
+        .data_rw => "data_rw",
+        .bss_zero => "bss_zero",
+        .eh_frame => "eh_frame",
+        .flurry_meta => "flurry_meta",
+        .custom_named => "custom_named",
+    }
+}
+
+pure fn visibility_name(v: SymbolVisibility) -> str {
+    v match {
+        .local_internal => "local",
+        .package_hidden => "hidden",
+        .global_export => "global",
+        .extern_dynamic => "dynamic",
+    }
+}
+
+pure fn merge_format_name(f: MergeFormat) -> str {
+    f match {
+        .elf64_executable => "elf64_executable",
+        .elf64_shared => "elf64_shared",
+        .elf64_static_archive => "elf64_static_archive",
+        .wasm32_module => "wasm32_module",
+    }
+}
+
+pure fn bridge_kind_name(k: BridgeKind) -> str {
+    k match {
+        .cpuid_multiversion_dispatch => "cpuid_multiversion_dispatch",
+        .wasm_host_guest_trampoline => "wasm_host_guest_trampoline",
+    }
+}
+
+pub struct CguProductDisplay {
+    pub header: *CguProductHeader<>,
+    pub strings: *StringPool<>,
+}
+
+impl Display for CguProductDisplay {
+    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void where W :- ByteWriter {
+        let h = self.header.*;
+        let wire = h.wire.*;
+        let ipra = h.ipra.*;
+        output.write_str("(cgu-product\n  (atom-key (domain ")!;
+        write_u64_dec(output, h.key.domain.*.raw_u16().as(u64))!;
+        output.write_str(") (decl ")!;
+        write_u64_dec(output, h.key.physical.decl.*.raw_u32().as(u64))!;
+        output.write_str("))\n  (digest ")!;
+        write_digest256_quoted(output, wire.cgu_digest)!;
+        output.write_str(") (interface-hash ")!;
+        write_digest128_quoted(output, wire.interface_hash)!;
+        output.write_str(")\n  (payload ")!;
+        output.write_str(payload_kind_name(wire.payload_kind))!;
+        output.write_str(" (region0 ")!;
+        write_u64_dec(output, wire.region0_bytes.as(u64))!;
+        output.write_str(") (region1 ")!;
+        write_u64_dec(output, wire.region1_bytes)!;
+        output.write_str(") (region2 ")!;
+        write_u64_dec(output, wire.region2_bytes)!;
+        output.write_str("))\n  (ipra (cc ")!;
+        let is_fast = builtin.math.bit_and(ipra.abi_flags, IPRA_FLAG_FLURRY_FAST) != 0u8;
+        output.write_str(if is_fast { "flurry_fast" } else { "sysv_c" })!;
+        output.write_str(") (gpr-clobber ")!;
+        write_hex_u16(output, ipra.gpr_clobber_mask)!;
+        output.write_str(") (vec-clobber ")!;
+        write_hex_u16(output, ipra.vec_clobber_mask)!;
+        output.write_str(") (frame-bytes ")!;
+        write_u64_dec(output, ipra.actual_frame_bytes.as(u64))!;
+        if ipra.has_certified_bound() {
+            output.write_str(") (certified-bound ")!;
+            write_u64_dec(output, ipra.certified_bound_bytes.as(u64))!;
+        }
+        output.write_str("))")!;
+
+        if not h.contracts.is_empty() {
+            output.write_str("\n  (contracts")!;
+            for i in 0usize..h.contracts.len() {
+                h.contracts.get(i).unwrap() match {
+                    .interface_match { expected } => {
+                        output.write_str("\n    (interface-match ")!;
+                        write_digest128_quoted(output, expected)!;
+                        output.write_str(")")!;
+                    },
+                    .certified_max_frame { bound_bytes } => {
+                        output.write_str("\n    (certified-max-frame ")!;
+                        write_u64_dec(output, bound_bytes.as(u64))!;
+                        output.write_str(")")!;
+                    },
+                    .layout_match { type_id, bytes, align } => {
+                        output.write_str("\n    (layout-match ")!;
+                        write_digest128_quoted(output, type_id)!;
+                        output.write_str(" ")!;
+                        write_u64_dec(output, bytes.as(u64))!;
+                        output.write_str(" ")!;
+                        write_u64_dec(output, align.as(u64))!;
+                        output.write_str(")")!;
+                    },
+                    .target_feature_gate { required_mask } => {
+                        output.write_str("\n    (target-feature-gate ")!;
+                        write_hex_u64(output, required_mask)!;
+                        output.write_str(")")!;
+                    },
+                }
+            }
+            output.write_str(")")!;
+        }
+
+        output.write_str("\n  (sections")!;
+        for i in 0usize..h.section_tocs.len() {
+            let toc = h.section_tocs.get(i).unwrap();
+            let align = builtin.math.wrapping_shl(1u64, toc.align_log2.as(u32));
+            let icf_ok = builtin.math.bit_and(toc.icf_flags, SECTION_FLAG_ICF_ELIGIBLE) != 0u8;
+            output.write_str("\n    (sec ")!;
+            write_u64_dec(output, i.as(u64))!;
+            output.write_str(" (kind ")!;
+            output.write_str(section_kind_name(toc.kind))!;
+            output.write_str(") (align ")!;
+            write_u64_dec(output, align)!;
+            output.write_str(") (len ")!;
+            write_u64_dec(output, toc.byte_len.as(u64))!;
+            output.write_str(") (icf-eligible ")!;
+            output.write_str(if icf_ok { "true" } else { "false" })!;
+            output.write_str(") (relocs ")!;
+            write_u64_dec(output, toc.reloc_count.as(u64))!;
+            output.write_str("))")!;
+        }
+        output.write_str(")")!;
+
+        output.write_str("\n  (exports")!;
+        for i in 0usize..h.exports.len() {
+            let ex = h.exports.get(i).unwrap();
+            let name = self.strings.*.get(ex.name).unwrap_or("");
+            output.write_str("\n    (sym ")!;
+            write_sexpr_quoted(output, name)!;
+            output.write_str(" (sec ")!;
+            write_u64_dec(output, ex.section_idx.as(u64))!;
+            output.write_str(") (off ")!;
+            write_u64_dec(output, ex.offset.as(u64))!;
+            output.write_str(") (size ")!;
+            write_u64_dec(output, ex.size.as(u64))!;
+            output.write_str(") (bind ")!;
+            output.write_str(visibility_name(ex.visibility))!;
+            output.write_str("))")!;
+        }
+        output.write_str(")")!;
+
+        output.write_str("\n  (imports")!;
+        for i in 0usize..h.imports.len() {
+            let im = h.imports.get(i).unwrap();
+            let name = self.strings.*.get(im.symbol).unwrap_or("");
+            output.write_str("\n    (ref ")!;
+            write_u64_dec(output, i.as(u64))!;
+            output.write_str(" ")!;
+            write_sexpr_quoted(output, name)!;
+            output.write_str(")")!;
+        }
+        output.write_str("))")
+    }
+}
+
+pub struct HydrationGraphDisplay {
+    pub graph: *HydrationGraph<>,
+    pub strings: *StringPool<>,
+}
+
+impl Display for HydrationGraphDisplay {
+    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void where W :- ByteWriter {
+        let g = self.graph.*;
+        output.write_str("(hydration-graph\n  (nodes")!;
+        for i in 0usize..g.node_count() {
+            let op = g.node_at(i).unwrap();
+            output.write_str("\n    (node ")!;
+            write_u64_dec(output, i.as(u64))!;
+            output.write_str(" ")!;
+            op match {
+                .merge { domain, hydrate_group: _, format, separate_debug, inputs } => {
+                    output.write_str("(merge (domain ")!;
+                    write_u64_dec(output, domain.raw_u16().as(u64))!;
+                    output.write_str(") (format ")!;
+                    output.write_str(merge_format_name(format))!;
+                    output.write_str(") (separate-debug ")!;
+                    output.write_str(if separate_debug { "true" } else { "false" })!;
+                    output.write_str(") (inputs ")!;
+                    write_u64_dec(output, inputs.len.as(u64))!;
+                    output.write_str("))")!;
+                },
+                .embed { source, target_section, symbol_prefix } => {
+                    output.write_str("(embed (source ")!;
+                    write_u64_dec(output, source.index().as(u64))!;
+                    output.write_str(") (section ")!;
+                    write_sexpr_quoted(output, self.strings.*.get(target_section).unwrap_or(""))!;
+                    output.write_str(") (prefix ")!;
+                    write_sexpr_quoted(output, self.strings.*.get(symbol_prefix).unwrap_or(""))!;
+                    output.write_str("))")!;
+                },
+                .sidecar { source, relative_path, embed_sha256_manifest } => {
+                    output.write_str("(sidecar (source ")!;
+                    write_u64_dec(output, source.index().as(u64))!;
+                    output.write_str(") (path ")!;
+                    write_sexpr_quoted(output, self.strings.*.get(relative_path).unwrap_or(""))!;
+                    output.write_str(") (manifest ")!;
+                    output.write_str(if embed_sha256_manifest { "true" } else { "false" })!;
+                    output.write_str("))")!;
+                },
+                .extract_meta { source, meta_kind } => {
+                    output.write_str("(extract-meta (source ")!;
+                    write_u64_dec(output, source.index().as(u64))!;
+                    output.write_str(") (kind ")!;
+                    write_sexpr_quoted(output, self.strings.*.get(meta_kind).unwrap_or(""))!;
+                    output.write_str("))")!;
+                },
+                .bridge { kind, interface_hash, meta_inputs } => {
+                    output.write_str("(bridge (kind ")!;
+                    output.write_str(bridge_kind_name(kind))!;
+                    output.write_str(") (interface-hash ")!;
+                    write_digest128_quoted(output, interface_hash)!;
+                    output.write_str(") (inputs ")!;
+                    write_u64_dec(output, meta_inputs.len.as(u64))!;
+                    output.write_str("))")!;
+                },
+            }
+            output.write_str(")")!;
+        }
+        output.write_str(")\n  (emits")!;
+        let emits = g.emits_slice();
+        for i in 0usize..emits.len() {
+            let slot = emits[i].*;
+            output.write_str("\n    (emit (node ")!;
+            write_u64_dec(output, slot.node.index().as(u64))!;
+            output.write_str(") (path ")!;
+            write_sexpr_quoted(output, self.strings.*.get(slot.output_rel_path).unwrap_or(""))!;
+            output.write_str(") (role ")!;
+            write_sexpr_quoted(output, self.strings.*.get(slot.role).unwrap_or(""))!;
+            output.write_str(") (exec ")!;
+            output.write_str(if slot.executable_perm { "true" } else { "false" })!;
+            output.write_str("))")!;
+        }
+        output.write_str("))")
+    }
+}
+
+pub struct HydrationManifestDisplay {
+    pub manifest: *HydrationManifest<>,
+    pub strings: *StringPool<>,
+}
+
+impl Display for HydrationManifestDisplay {
+    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void where W :- ByteWriter {
+        let m = self.manifest.*;
+        output.write_str("(hydration-manifest\n  (graph-digest ")!;
+        write_digest256_quoted(output, m.graph_digest.*)!;
+        output.write_str(")\n  (artifacts")!;
+        for i in 0usize..m.entries.len() {
+            let e = m.entries.get(i).unwrap();
+            output.write_str("\n    (artifact (path ")!;
+            write_sexpr_quoted(output, self.strings.*.get(e.rel_path).unwrap_or(""))!;
+            output.write_str(") (role ")!;
+            write_sexpr_quoted(output, self.strings.*.get(e.role).unwrap_or(""))!;
+            output.write_str(") (bytes ")!;
+            write_u64_dec(output, e.byte_len)!;
+            output.write_str(") (sha256 ")!;
+            write_digest256_quoted(output, e.sha256)!;
+            output.write_str("))")!;
+        }
+        output.write_str("))")
+    }
+}

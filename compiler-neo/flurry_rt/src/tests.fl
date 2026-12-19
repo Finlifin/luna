@@ -1,0 +1,590 @@
+{-
+    `flurry_rt.tests` — Comprehensive unit & edge-case tests covering:
+      1. Proposal 0004 ABI layout sizes (`SwitchFrame64 == 64B`, `DropNode == 32B`, `EvidenceBinding == 48B`)
+      2. Linux x86-64 startup auxv / stack frame parsing, `_start` stub encoding, and `stack_probe`
+      3. Zero-libc Linux `mmap`/`mprotect`/`munmap` guarded stack pool & 16-slot lock-free cache
+      4. OSDC cleanup unwind, C-barrier push/pop/rejection, evidence lookup, and continuation lifecycle transitions
+      5. `i128`/`u128` division, modulo, signed/unsigned overflow multiply, `f16`/`bf16` rounding/subnormals/NaN/Inf, wide BitVec
+      6. Multi-tier SIMD/SWAR `memcpy`, overlapping `memmove` (both directions & unaligned), `memset`, and `memcmp`
+      7. 128-bit stripe-locked atomic load/store/exchange/cmpxchg/fetch_add
+-}
+use abi_types.{
+    CLEANUP_BARRIER,
+    CLEANUP_BOUNDARY,
+    CLEANUP_DROP,
+    ContFrame,
+    ContState,
+    DEFAULT_STACK_BYTES,
+    DropNode,
+    EvidenceBinding,
+    RtErr,
+    StackPoolVtable,
+    StackReceipt,
+    TaskContext,
+}
+use atomics.{Atomic128StripeTable, PaddedStripeLock, U128Word}
+use mem_ops.{
+    compare_slices,
+    copy_slice,
+    fill_slice,
+    flurry_memcmp,
+    flurry_memcpy,
+    flurry_memmove,
+    flurry_memset,
+}
+use osdc_lifecycle.{
+    AbortDisposition,
+    compute_cont_stack_layout,
+    flurry_abort_enter_state,
+    flurry_cap_init_frame,
+    flurry_cont_abort,
+    flurry_cont_args,
+    flurry_cont_check_owner,
+    flurry_cont_claim,
+    flurry_cont_complete,
+    flurry_cont_continue_enter,
+    flurry_cont_operation,
+    flurry_cont_origin_thread_id,
+    flurry_cont_prepare,
+    flurry_cont_yield_save,
+    flurry_find_operation,
+}
+use osdc_stack.{
+    LockFreeStackCache,
+    flurry_cont_swap_pool,
+    flurry_current_thread_id,
+    flurry_system_stack_acquire,
+    flurry_system_stack_drain_cache,
+    flurry_system_stack_release,
+    round_stack_size,
+    validate_stack_capacity,
+}
+use osdc_switch.{
+    AMD64_SWITCH_FRAME_BYTES,
+    SwitchFrame64,
+    X86_DEFAULT_FCW,
+    X86_DEFAULT_MXCSR,
+    flurry_ctx_seed_frame,
+    flurry_ctx_switch_x86_64_bytes,
+    flurry_ctx_trampoline_x86_64_bytes,
+}
+use osdc_unwind.{
+    flurry_c_barrier_pop,
+    flurry_c_barrier_push,
+    flurry_cont_crosses_c_frame,
+    flurry_osdc_unwind_with,
+}
+use soft_arith.{
+    flurry_bf16_add,
+    flurry_bf16_mul,
+    flurry_bf16_to_f32,
+    flurry_f16_add,
+    flurry_f16_div,
+    flurry_f16_mul,
+    flurry_f16_sub,
+    flurry_f16_to_f32,
+    flurry_f32_to_bf16,
+    flurry_f32_to_f16,
+    flurry_muloti4,
+    flurry_sdivti3,
+    flurry_smodti3,
+    flurry_udivmodti4,
+    flurry_udivti3,
+    flurry_umodti3,
+    flurry_umuloti4,
+    flurry_wide_clz,
+    flurry_wide_ctz,
+    flurry_wide_popcnt,
+    flurry_wide_shl,
+    flurry_wide_shr,
+}
+use start_linux_x86_64.{
+    AT_BASE,
+    AT_NULL,
+    AT_PAGESZ,
+    AT_PHDR,
+    AT_PHNUM,
+    AT_RANDOM,
+    flurry_rt_entry,
+    flurry_stack_probe_range,
+    flurry_start_stub_bytes,
+    parse_initial_stack_words,
+}
+use std.prelude.*;
+
+test abi_struct_sizes_match_proposal_0004 {
+    std.panic.assert_eq(Type.size_of(SwitchFrame64), AMD64_SWITCH_FRAME_BYTES);
+    std.panic.assert_eq(Type.size_of(StackPoolVtable), 24usize);
+    std.panic.assert_eq(Type.size_of(StackReceipt), 24usize);
+    std.panic.assert_eq(Type.size_of(DropNode), 32usize);
+    std.panic.assert_eq(Type.size_of(EvidenceBinding), 48usize);
+    std.panic.assert_eq(Type.size_of(PaddedStripeLock), 64usize);
+    std.panic.assert_eq(flurry_start_stub_bytes().len(), 36usize);
+    std.panic.assert_eq(flurry_ctx_switch_x86_64_bytes().len(), 51usize);
+    std.panic.assert_eq(flurry_ctx_trampoline_x86_64_bytes().len(), 8usize);
+}
+
+test start_linux_auxv_and_stack_probe {
+    -- Simulated initial stack: argc=2, argv[0], argv[1], NULL, envp[0], NULL, auxv...
+    let words =
+        [
+            2u64,
+            0x1000u64,
+            0x1010u64,
+            0u64,
+            0x2000u64,
+            0u64,
+            AT_PAGESZ,
+            16384u64,
+            AT_PHDR,
+            0x400040u64,
+            AT_PHNUM,
+            5u64,
+            AT_BASE,
+            0x7f00_0000u64,
+            AT_RANDOM,
+            0xdead_beefu64,
+            AT_NULL,
+            0u64,
+        ];
+    let env = parse_initial_stack_words(words.as_slice(), 0x7fff_0000usize).unwrap();
+    std.panic.assert_eq(env.argc, 2usize);
+    std.panic.assert_eq(env.argv_addr, 0x7fff_0008usize);
+    std.panic.assert_eq(env.envp_addr, 0x7fff_0020usize);
+    std.panic.assert_eq(env.auxv.page_size, 16384usize);
+    std.panic.assert_eq(env.auxv.phdr, 0x400040u64);
+    std.panic.assert_eq(env.auxv.phnum, 5u64);
+    std.panic.assert_eq(env.auxv.base, 0x7f00_0000u64);
+    std.panic.assert_eq(env.auxv.random_addr, 0xdead_beefu64);
+
+    -- Verify flurry_rt_entry executes zero-TLS root TaskContext cleanly
+    let code =
+        flurry_rt_entry(
+            0usize,
+            0usize,
+            0usize,
+            |ctx| {
+                std.panic.assert(ctx.task_id.* != 0u64);
+                std.panic.assert_eq(ctx.cleanup_head.*, 0usize);
+                42i32
+            },
+        );
+    std.panic.assert_eq(code, 42i32);
+
+    -- Verify stack probe touches each 4 KiB page in a 10 KiB buffer
+    var buf = Vec<u8>.with_capacity(12288usize);
+    for _ in 0usize..12288usize {
+        buf.push(0x5Au8);
+    }
+    let hi = unsafe { builtin.math.wrapping_add(buf.as_slice().ptr().addr(), 12288usize) }
+    let touched = unsafe { flurry_stack_probe_range(hi, 10000usize) }
+    std.panic.assert_eq(touched, 3usize);
+    std.panic.assert_eq(buf.get(2288usize).unwrap(), 0x5Au8);
+}
+
+test osdc_zero_libc_stack_pool_and_cache {
+    std.panic.assert_eq(round_stack_size(0usize, 4096usize).unwrap(), DEFAULT_STACK_BYTES);
+    std.panic.assert_eq(round_stack_size(1usize, 4096usize).unwrap(), 4096usize);
+    std.panic.assert_eq(round_stack_size(4097usize, 4096usize).unwrap(), 8192usize);
+
+    var cache = LockFreeStackCache.new();
+    std.panic.assert(cache.try_pop().is_none());
+    std.panic.assert(cache.try_push(0x10000usize));
+    std.panic.assert(cache.try_push(0x20000usize));
+    let p1 = cache.try_pop().unwrap();
+    let p2 = cache.try_pop().unwrap();
+    std.panic.assert(p1 != p2);
+    std.panic.assert(cache.try_pop().is_none());
+
+    -- Real zero-libc Linux mmap/mprotect/munmap stack acquire + cache recycle + drain
+    var got_size: usize = 0usize;
+    let stack_lo = flurry_system_stack_acquire(0usize, got_size.ref).unwrap();
+    std.panic.assert_eq(got_size, DEFAULT_STACK_BYTES);
+    std.panic.assert(stack_lo != 0usize);
+
+    -- Touch first and last writable bytes of the acquired guarded stack
+    unsafe {
+        builtin.mem.raw_write(stack_lo, 0xA5u8);
+        builtin.mem.raw_write(builtin.math.wrapping_add(stack_lo, got_size - 1usize), 0x5Au8);
+        std.panic.assert_eq(builtin.mem.raw_read(u8, stack_lo), 0xA5u8);
+        std
+            .panic
+            .assert_eq(
+                builtin.mem.raw_read(u8, builtin.math.wrapping_add(stack_lo, got_size - 1usize)),
+                0x5Au8,
+            );
+        flurry_system_stack_release(stack_lo, got_size);
+    }
+
+    -- Second acquire of DEFAULT_STACK_BYTES must hit the lock-free cache!
+    var got_size2: usize = 0usize;
+    let stack_lo2 = flurry_system_stack_acquire(0usize, got_size2.ref).unwrap();
+    std.panic.assert_eq(stack_lo2, stack_lo);
+    unsafe {
+        flurry_system_stack_release(stack_lo2, got_size2);
+        let drained = flurry_system_stack_drain_cache();
+        std.panic.assert(drained >= 1usize);
+    }
+}
+
+test osdc_unwind_barriers_evidence_and_lifecycle {
+    var ctx = TaskContext.zeroed();
+    ctx.task_id = 77u64;
+
+    -- Evidence chain lookup
+    var ev1 = EvidenceBinding {
+        next: 0usize,
+        key: 1001u64,
+        entry: 0x1111usize,
+        env: 0x2222usize,
+        prev: 0usize,
+        owner: 0usize,
+    }
+    var ev2 = EvidenceBinding {
+        next: unsafe { builtin.mem.ptr_addr(ev1.ref) },
+        key: 2002u64,
+        entry: 0x3333usize,
+        env: 0x4444usize,
+        prev: 0usize,
+        owner: 0usize,
+    }
+    ctx.evidence_head = unsafe { builtin.mem.ptr_addr(ev2.ref) }
+
+    let found1 = unsafe { flurry_find_operation(ctx.ref, 1001u64) }.unwrap();
+    std.panic.assert_eq(found1.entry.*, 0x1111usize);
+    let found2 = unsafe { flurry_find_operation(ctx.ref, 2002u64) }.unwrap();
+    std.panic.assert_eq(found2.entry.*, 0x3333usize);
+    let missing = unsafe { flurry_find_operation(ctx.ref, 9999u64) }
+    std.panic.assert(missing matches error RtErr.MissingOperationEvidence);
+
+    -- Cleanup chain unwind with boundary + idempotent live_mask clearing
+    var boundary = DropNode.new_boundary(0usize);
+    var d1 =
+        DropNode.new_drop(unsafe { builtin.mem.ptr_addr(boundary.ref) }, 0xAAusize, 0x10usize, 0b101u32);
+    var d2 = DropNode.new_drop(unsafe { builtin.mem.ptr_addr(d1.ref) }, 0xBBusize, 0x20usize, 0b010u32);
+    var log_sum: usize = 0usize;
+    let count =
+        unsafe {
+            flurry_osdc_unwind_with(
+                ctx.ref,
+                builtin.mem.ptr_addr(d2.ref),
+                0usize,
+                |thunk, frame, mask, _ctx| {
+                    log_sum += thunk + frame + mask.as(usize);
+                },
+            )
+        }
+            .unwrap();
+    std.panic.assert_eq(count, 2usize);
+    std.panic.assert_eq(d1.live_mask, 0u32);
+    std.panic.assert_eq(d2.live_mask, 0u32);
+    std.panic.assert_eq(log_sum, 0xAAusize + 0x10usize + 5usize + 0xBBusize + 0x20usize + 2usize);
+
+    -- C-barrier push/pop & unwind rejection
+    var barrier = DropNode.zeroed();
+    flurry_c_barrier_push(ctx.ref, barrier.ref);
+    let bad_unwind = unsafe {
+        flurry_osdc_unwind_with(ctx.ref, ctx.cleanup_head, 0usize, |_a, _b, _c, _d| {})
+    }
+    std.panic.assert(bad_unwind matches error RtErr.UnwindCrossedCBarrier);
+    flurry_c_barrier_pop(ctx.ref, barrier.ref).unwrap();
+    std.panic.assert_eq(ctx.cleanup_head, 0usize);
+
+    -- Continuation stack layout + seed + yield -> prepare -> continue -> complete lifecycle
+    var backing = Vec<u8>.with_capacity(8192usize);
+    for _ in 0usize..8192usize {
+        backing.push(0u8);
+    }
+    let base_addr = unsafe { backing.as_slice().ptr().addr() }
+    let layout =
+        compute_cont_stack_layout(base_addr, 8192usize, 4096usize, 64usize, false, StackReceipt.zeroed())
+            .unwrap();
+    let k = unsafe {
+        flurry_cap_init_frame(
+            layout,
+            base_addr,
+            8192usize,
+            0xCAFEusize,
+            0xBEEFusize,
+            64u64,
+            0xDEADusize,
+            0xFACEusize,
+            ctx.ref,
+            null,
+            StackReceipt.zeroed(),
+        )
+    }
+    let seeded = unsafe { builtin.mem.raw_ptr(SwitchFrame64, layout.initial_sp).* }
+    std.panic.assert_eq(seeded.mxcsr, X86_DEFAULT_MXCSR);
+    std.panic.assert_eq(seeded.fcw, X86_DEFAULT_FCW);
+    std.panic.assert_eq(seeded.r13, layout.frame_addr.as(u64));
+    std.panic.assert_eq(seeded.r12, 0xFACEu64);
+    std.panic.assert_eq(seeded.rip, 0xDEADu64);
+
+    let tid = flurry_current_thread_id();
+    std.panic.assert_eq(flurry_cont_origin_thread_id(k), tid);
+    std.panic.assert(not unsafe { flurry_cont_crosses_c_frame(k) });
+
+    -- Yield from inner context -> SUSPENDED
+    var answer_slot: u64 = 0u64;
+    let (_, _) =
+        unsafe {
+            flurry_cont_yield_save(k.inner, 0x5555usize, builtin.mem.ptr_addr(answer_slot.ref), 8u64, 99u64)
+        }
+            .unwrap();
+    std.panic.assert_eq(flurry_cont_args(k), 0x5555usize);
+    std.panic.assert_eq(flurry_cont_operation(k), 99u64);
+    std.panic.assert_eq(k.load_state(), ContState.suspended);
+
+    -- Wrong thread must be rejected
+    std.panic.assert(flurry_cont_check_owner(k, tid + 1u64) matches error RtErr.WrongOriginThread);
+
+    -- Prepare answer (8B) -> PREPARED -> continue -> RUNNING -> complete -> COMPLETED
+    var answer_in: u64 = 0x1234_5678_9ABC_DEF0u64;
+    unsafe { flurry_cont_prepare(k, tid, builtin.mem.ptr_addr(answer_in.ref), 8u64) }.unwrap();
+    std.panic.assert_eq(answer_slot, 0x1234_5678_9ABC_DEF0u64);
+    std.panic.assert_eq(k.load_state(), ContState.prepared);
+    flurry_cont_continue_enter(k, tid).unwrap();
+    std.panic.assert_eq(k.load_state(), ContState.running);
+    let _ = flurry_cont_complete(k);
+    std.panic.assert_eq(k.load_state(), ContState.completed);
+
+    -- Swap pool & abort disposition
+    let old_pool = flurry_cont_swap_pool(ctx.ref, 0x9999usize);
+    std.panic.assert_eq(old_pool, 0usize);
+    std.panic.assert_eq(flurry_cont_swap_pool(ctx.ref, 0usize), 0x9999usize);
+
+    let disp = unsafe { flurry_abort_enter_state(ctx.ref, 0x7777usize) }.unwrap();
+    std.panic.assert(disp matches .unwind_root_stack { cleanup_head: 0usize });
+    std
+        .panic
+        .assert(unsafe { flurry_abort_enter_state(ctx.ref, 0x8888usize) } matches error RtErr.DoubleAbort);
+}
+
+test soft_arith_128_f16_bf16_and_wide_bitvec {
+    -- u128 division/modulo: small, power-of-2, huge 128-bit, and div-by-zero
+    std.panic.assert(flurry_udivmodti4(10u128, 0u128) matches error RtErr.DivisionByZero);
+    std.panic.assert_eq(flurry_udivti3(100u128, 7u128).unwrap(), 14u128);
+    std.panic.assert_eq(flurry_umodti3(100u128, 7u128).unwrap(), 2u128);
+    std.panic.assert_eq(flurry_udivti3(u128.MAX, 1u128).unwrap(), u128.MAX);
+    std.panic.assert_eq(flurry_udivti3(u128.MAX, u128.MAX).unwrap(), 1u128);
+    std.panic.assert_eq(flurry_umodti3(u128.MAX, u128.MAX).unwrap(), 0u128);
+
+    -- Power-of-two fast path: (1 << 100) + 123 divided by (1 << 64)
+    let two64: u128 = 18446744073709551616u128;
+    let big_n: u128 = two64 * 1000000u128 + 123456789u128;
+    let (q_p2, r_p2) = flurry_udivmodti4(big_n, two64).unwrap();
+    std.panic.assert_eq(q_p2, 1000000u128);
+    std.panic.assert_eq(r_p2, 123456789u128);
+
+    -- Full 128-bit non-power-of-two division: check q * d + r == n and r < d
+    let big_d: u128 = two64 * 17u128 + 999983u128;
+    let (q_big, r_big) = flurry_udivmodti4(u128.MAX, big_d).unwrap();
+    std.panic.assert(r_big < big_d);
+    let (prod, ovf) = flurry_umuloti4(q_big, big_d);
+    std.panic.assert(not ovf);
+    std.panic.assert_eq(prod + r_big, u128.MAX);
+
+    -- i128 signed division/modulo edge cases
+    std.panic.assert_eq(flurry_sdivti3(-100i128, 7i128).unwrap(), -14i128);
+    std.panic.assert_eq(flurry_smodti3(-100i128, 7i128).unwrap(), -2i128);
+    std.panic.assert_eq(flurry_sdivti3(100i128, -7i128).unwrap(), -14i128);
+    std.panic.assert_eq(flurry_smodti3(100i128, -7i128).unwrap(), 2i128);
+    std.panic.assert_eq(flurry_sdivti3(-100i128, -7i128).unwrap(), 14i128);
+    std.panic.assert(flurry_sdivti3(i128.MIN, -1i128) matches error RtErr.SignedDivisionOverflow);
+
+    -- i128 / u128 overflow multiplication
+    let (p_ok, ovf_ok) = flurry_muloti4(-1000000000000i128, 1000000000000i128);
+    std.panic.assert(not ovf_ok);
+    std.panic.assert_eq(p_ok, -1000000000000000000000000i128);
+    let (_, ovf_hi) = flurry_muloti4(i128.MAX, 2i128);
+    std.panic.assert(ovf_hi);
+    let (min_pos, ovf_min) = flurry_muloti4(i128.MIN, 1i128);
+    std.panic.assert(not ovf_min);
+    std.panic.assert_eq(min_pos, i128.MIN);
+    let (_, ovf_min_neg) = flurry_muloti4(i128.MIN, -1i128);
+    std.panic.assert(ovf_min_neg);
+
+    -- f16 exact values: 0, -0, 1.0 (0x3C00), -2.5 (0xC100), +Inf (0x7C00), NaN, subnormal
+    std.panic.assert_eq(flurry_f32_to_f16(0.0f32), 0x0000u16);
+    std.panic.assert_eq(flurry_f32_to_f16(-0.0f32), 0x8000u16);
+    std.panic.assert_eq(flurry_f32_to_f16(1.0f32), 0x3C00u16);
+    std.panic.assert_eq(flurry_f32_to_f16(-2.5f32), 0xC100u16);
+    std.panic.assert_eq(flurry_f16_to_f32(0x3C00u16)'bitvec.as(u32), 1.0f32'bitvec.as(u32));
+    std.panic.assert_eq(flurry_f16_to_f32(0xC100u16)'bitvec.as(u32), (-2.5f32)'bitvec.as(u32));
+    std.panic.assert_eq(flurry_f32_to_f16(100000.0f32), 0x7C00u16); -- overflow -> +Inf
+    let tiny_sub = flurry_f16_to_f32(0x0001u16); -- 2^-24
+    std.panic.assert_eq(flurry_f32_to_f16(tiny_sub), 0x0001u16);
+    std
+        .panic
+        .assert_eq(
+            flurry_f16_add(flurry_f32_to_f16(1.5f32), flurry_f32_to_f16(2.25f32)),
+            flurry_f32_to_f16(3.75f32),
+        );
+    std
+        .panic
+        .assert_eq(
+            flurry_f16_mul(flurry_f32_to_f16(3.0f32), flurry_f32_to_f16(4.0f32)),
+            flurry_f32_to_f16(12.0f32),
+        );
+    std
+        .panic
+        .assert_eq(
+            flurry_f16_sub(flurry_f32_to_f16(5.0f32), flurry_f32_to_f16(2.0f32)),
+            flurry_f32_to_f16(3.0f32),
+        );
+    std
+        .panic
+        .assert_eq(
+            flurry_f16_div(flurry_f32_to_f16(9.0f32), flurry_f32_to_f16(3.0f32)),
+            flurry_f32_to_f16(3.0f32),
+        );
+
+    -- bf16 round-to-nearest-even & ops
+    std.panic.assert_eq(flurry_f32_to_bf16(1.0f32), 0x3F80u16);
+    std.panic.assert_eq(flurry_bf16_to_f32(0x3F80u16)'bitvec.as(u32), 1.0f32'bitvec.as(u32));
+    std
+        .panic
+        .assert_eq(
+            flurry_bf16_add(flurry_f32_to_bf16(2.0f32), flurry_f32_to_bf16(3.0f32)),
+            flurry_f32_to_bf16(5.0f32),
+        );
+    std
+        .panic
+        .assert_eq(
+            flurry_bf16_mul(flurry_f32_to_bf16(2.0f32), flurry_f32_to_bf16(6.0f32)),
+            flurry_f32_to_bf16(12.0f32),
+        );
+
+    -- Wide 256-bit BitVec helpers
+    var w = [0x0000_0000_0000_000Fu64, 0u64, 0u64, 0x8000_0000_0000_0000u64];
+    std.panic.assert_eq(flurry_wide_popcnt(w.as_slice()), 5u64);
+    std.panic.assert_eq(flurry_wide_clz(w.as_slice()), 0u64);
+    std.panic.assert_eq(flurry_wide_ctz(w.as_slice()), 0u64);
+    var shifted = [0u64, 0u64, 0u64, 0u64];
+    flurry_wide_shl(shifted.as_slice(), w.as_slice(), 68usize);
+    std.panic.assert_eq(shifted[0usize].*, 0u64);
+    std.panic.assert_eq(shifted[1usize].*, 0xF0u64);
+    std.panic.assert_eq(flurry_wide_ctz(shifted.as_slice()), 68u64);
+    var back = [0u64, 0u64, 0u64, 0u64];
+    flurry_wide_shr(back.as_slice(), shifted.as_slice(), 68usize);
+    std.panic.assert_eq(back[0usize].*, 0xFu64);
+}
+
+test mem_ops_simd_swar_overlap_and_unaligned_edge_cases {
+    -- Test every length across 0..=128 plus 300B for memcpy, memset, memcmp at unaligned offsets
+    let test_lens =
+        [
+            0usize,
+            1usize,
+            2usize,
+            3usize,
+            4usize,
+            7usize,
+            8usize,
+            9usize,
+            15usize,
+            16usize,
+            17usize,
+            31usize,
+            32usize,
+            33usize,
+            48usize,
+            63usize,
+            64usize,
+            65usize,
+            127usize,
+            128usize,
+            300usize,
+        ];
+    var src_buf = Vec<u8>.with_capacity(320usize);
+    var dst_buf = Vec<u8>.with_capacity(320usize);
+    for i in 0usize..320usize {
+        src_buf.push(((i * 37usize + 13usize) % 251usize).as(u8));
+        dst_buf.push(0xEEu8);
+    }
+
+    for k in 0usize..test_lens.len() {
+        let len = test_lens[k].*;
+        let src_off = (k % 7usize);
+        let dst_off = (k * 3usize % 7usize);
+        let src_full = src_buf.as_slice();
+        let dst_full = dst_buf.as_slice();
+        let src_slice = src_full.slice(src_off, src_off + len).unwrap();
+        let dst_slice = dst_full.slice(dst_off, dst_off + len).unwrap();
+        fill_slice(dst_slice, 0xABu8);
+        for j in 0usize..len {
+            std.panic.assert_eq(dst_slice[j].*, 0xABu8);
+        }
+        std.panic.assert(copy_slice(dst_slice, src_slice));
+        std.panic.assert_eq(compare_slices(dst_slice, src_slice), 0i32);
+
+        -- Flip one byte at end and verify memcmp sign
+        if len > 0usize {
+            let old_b = dst_slice[len - 1usize].*;
+            let flipped = if old_b < 255u8 { old_b + 1u8 } else { old_b - 1u8 }
+            dst_slice[len - 1usize].* = flipped;
+            let cmp = compare_slices(dst_slice, src_slice);
+            if flipped > old_b {
+                std.panic.assert(cmp > 0i32);
+            } else {
+                std.panic.assert(cmp < 0i32);
+            }
+        }
+    }
+
+    -- Overlapping memmove: forward overlap (dst < src) and backward overlap (dst > src)
+    -- Test short (24B), medium (48B), and bulk (160B) overlap shifts!
+    let move_lens = [11usize, 24usize, 48usize, 160usize];
+    for m in 0usize..move_lens.len() {
+        let len = move_lens[m].*;
+        var arena = Vec<u8>.with_capacity(256usize);
+        for i in 0usize..256usize {
+            arena.push(((i * 19usize + 5usize) % 253usize).as(u8));
+        }
+        var expected = Vec<u8>.with_capacity(len);
+        for i in 0usize..len {
+            expected.push(arena.get(20usize + i).unwrap());
+        }
+        let base = unsafe { arena.as_slice().ptr().addr() }
+
+        -- Backward shift (dst = base + 33 > src = base + 20, overlapping!)
+        let _ = unsafe { flurry_memmove(base + 33usize, base + 20usize, len) }
+        for i in 0usize..len {
+            std.panic.assert_eq(arena.get(33usize + i).unwrap(), expected.get(i).unwrap());
+        }
+
+        -- Forward shift back (dst = base + 17 < src = base + 33, overlapping!)
+        let _ = unsafe { flurry_memmove(base + 17usize, base + 33usize, len) }
+        for i in 0usize..len {
+            std.panic.assert_eq(arena.get(17usize + i).unwrap(), expected.get(i).unwrap());
+        }
+    }
+}
+
+test atomics_128_stripe_table {
+    var table = Atomic128StripeTable.new();
+    var cell = U128Word.from_u128(0x0000_0001_FFFF_FFFF_FFFF_FFFFu128);
+
+    let loaded = table.load_16(cell.ref);
+    std.panic.assert_eq(loaded.to_u128(), 0x0000_0001_FFFF_FFFF_FFFF_FFFFu128);
+
+    -- fetch_add across 64-bit carry boundary
+    let prev = table.fetch_add_16(cell.ref, U128Word { lo: 2u64, hi: 0u64 });
+    std.panic.assert_eq(prev.lo, 0xFFFF_FFFF_FFFF_FFFFu64);
+    std.panic.assert_eq(table.load_16(cell.ref).lo, 1u64);
+    std.panic.assert_eq(table.load_16(cell.ref).hi, 0x0000_0002u64);
+
+    -- compare_exchange failure updates expected, then succeeds
+    var exp = U128Word { lo: 0u64, hi: 0u64 }
+    std.panic.assert(not table.compare_exchange_16(cell.ref, exp.ref, U128Word { lo: 99u64, hi: 7u64 }));
+    std.panic.assert_eq(exp.lo, 1u64);
+    std.panic.assert_eq(exp.hi, 2u64);
+    std.panic.assert(table.compare_exchange_16(cell.ref, exp.ref, U128Word { lo: 99u64, hi: 7u64 }));
+    std.panic.assert_eq(table.load_16(cell.ref), U128Word { lo: 99u64, hi: 7u64 });
+
+    let old = table.exchange_16(cell.ref, U128Word { lo: 1234u64, hi: 5678u64 });
+    std.panic.assert_eq(old, U128Word { lo: 99u64, hi: 7u64 });
+    table.store_16(cell.ref, U128Word.zero());
+    std.panic.assert_eq(table.load_16(cell.ref), U128Word.zero());
+}

@@ -1,0 +1,859 @@
+{-
+    `luna_hydrate.elf64_emit` — Pure-Flurry Linux x86-64 ELF64 binary emitter,
+    full `R_X86_64_*` relocation & relaxation engine, `DT_RELR` bitmap packer,
+    `.eh_frame_hdr` builder, deterministic 1 MiB chunked Merkle SHA-256 Build-ID,
+    zero-Flurry-TLS gate, and atomic file publisher.
+
+    Pure-Flurry executables emit ZERO `PT_INTERP`, ZERO `.dynamic`, ZERO `libc`,
+    and ZERO `crt*.o`, running natively on Linux x86-64 with entry at `_start`.
+-}
+use errors.{ElfErr, HydrateErr}
+use luna_base.{Digest256, Sha256Hasher, str_as_bytes}
+use std.mem.AllocErr;
+use std.os.linux;
+use std.prelude.*;
+
+-- ELF64 constants
+pub const ELF_CLASS_64: u8 = 2u8;
+pub const ELF_DATA_2LSB: u8 = 1u8;
+pub const EV_CURRENT: u8 = 1u8;
+pub const ET_REL: u16 = 1u16;
+pub const ET_EXEC: u16 = 2u16;
+pub const ET_DYN: u16 = 3u16;
+pub const EM_X86_64: u16 = 62u16;
+
+pub const EHDR_SIZE: u16 = 64u16;
+pub const PHDR_SIZE: u16 = 56u16;
+pub const SHDR_SIZE: u16 = 64u16;
+
+-- Program header types
+pub const PT_LOAD: u32 = 1u32;
+pub const PT_DYNAMIC: u32 = 2u32;
+pub const PT_INTERP: u32 = 3u32;
+pub const PT_NOTE: u32 = 4u32;
+pub const PT_TLS: u32 = 7u32;
+pub const PT_GNU_EH_FRAME: u32 = 0x6474_E550u32;
+pub const PT_GNU_STACK: u32 = 0x6474_E551u32;
+pub const PT_GNU_RELRO: u32 = 0x6474_E552u32;
+
+-- Program header flags
+pub const PF_X: u32 = 1u32;
+pub const PF_W: u32 = 2u32;
+pub const PF_R: u32 = 4u32;
+
+-- Section header types
+pub const SHT_NULL: u32 = 0u32;
+pub const SHT_PROGBITS: u32 = 1u32;
+pub const SHT_SYMTAB: u32 = 2u32;
+pub const SHT_STRTAB: u32 = 3u32;
+pub const SHT_RELA: u32 = 4u32;
+pub const SHT_NOTE: u32 = 7u32;
+pub const SHT_NOBITS: u32 = 8u32;
+pub const SHT_RELR: u32 = 19u32;
+
+-- Section header flags
+pub const SHF_WRITE: u64 = 1u64;
+pub const SHF_ALLOC: u64 = 2u64;
+pub const SHF_EXECINSTR: u64 = 4u64;
+
+-- System V AMD64 Relocation Types (Paper §5.1)
+pub const R_X86_64_NONE: u8 = 0u8;
+pub const R_X86_64_64: u8 = 1u8;
+pub const R_X86_64_PC32: u8 = 2u8;
+pub const R_X86_64_GOT32: u8 = 3u8;
+pub const R_X86_64_PLT32: u8 = 4u8;
+pub const R_X86_64_GLOB_DAT: u8 = 6u8;
+pub const R_X86_64_JUMP_SLOT: u8 = 7u8;
+pub const R_X86_64_RELATIVE: u8 = 8u8;
+pub const R_X86_64_GOTPCREL: u8 = 9u8;
+pub const R_X86_64_32: u8 = 10u8;
+pub const R_X86_64_32S: u8 = 11u8;
+pub const R_X86_64_TPOFF64: u8 = 18u8;
+pub const R_X86_64_GOTTPOFF: u8 = 22u8;
+pub const R_X86_64_TPOFF32: u8 = 23u8;
+pub const R_X86_64_GOTPCRELX: u8 = 41u8;
+pub const R_X86_64_REX_GOTPCRELX: u8 = 42u8;
+
+pub const DEFAULT_BASE_VADDR: u64 = 0x0040_0000u64;
+pub const ELF_PAGE_SIZE: u64 = 4096u64;
+pub const BUILD_ID_CHUNK_BYTES: usize = 1048576usize; -- 1 MiB Merkle chunks
+
+pub pure fn align_up(v: u64, align: u64) -> u64 {
+    return v while align <= 1u64;
+    let rem = v % align;
+    if rem == 0u64 { v } else { v + (align - rem) }
+}
+
+pub fn write_u16_le_at(buf: Slice<u8>, off: usize, v: u16) -> !ElfErr void {
+    return error ElfErr.LayoutOverflow while off + 2usize > buf.len();
+    let b = v.to_le_bytes();
+    buf[off].* = b[0].*;
+    buf[off + 1usize].* = b[1].*;
+}
+
+pub fn write_u32_le_at(buf: Slice<u8>, off: usize, v: u32) -> !ElfErr void {
+    return error ElfErr.LayoutOverflow while off + 4usize > buf.len();
+    let b = v.to_le_bytes();
+    for i in 0usize..4usize {
+        buf[off + i].* = b[i].*;
+    }
+}
+
+pub fn write_u64_le_at(buf: Slice<u8>, off: usize, v: u64) -> !ElfErr void {
+    return error ElfErr.LayoutOverflow while off + 8usize > buf.len();
+    let b = v.to_le_bytes();
+    for i in 0usize..8usize {
+        buf[off + i].* = b[i].*;
+    }
+}
+
+pub fn push_u16_le(out: *Vec<u8>, v: u16) -> !AllocErr void
+where
+    outcomes modify(out) and read(.heap) and write(.heap) and kill(out.buffer(), .heap) and system(),
+{
+    let b = v.to_le_bytes();
+    out.try_push(b[0].*)!;
+    out.try_push(b[1].*)!;
+}
+
+pub fn push_u32_le(out: *Vec<u8>, v: u32) -> !AllocErr void
+where
+    outcomes modify(out) and read(.heap) and write(.heap) and kill(out.buffer(), .heap) and system(),
+{
+    let b = v.to_le_bytes();
+    for i in 0usize..4usize {
+        out.try_push(b[i].*)!;
+    }
+}
+
+pub fn push_u64_le(out: *Vec<u8>, v: u64) -> !AllocErr void
+where
+    outcomes modify(out) and read(.heap) and write(.heap) and kill(out.buffer(), .heap) and system(),
+{
+    let b = v.to_le_bytes();
+    for i in 0usize..8usize {
+        out.try_push(b[i].*)!;
+    }
+}
+
+{-
+    Apply a single `R_X86_64_*` relocation in-place inside `buf` at `patch_off`.
+    Performs strict signed/unsigned range checks (`ElfErr.RelocationOverflow`) and
+    supports `R_X86_64_REX_GOTPCRELX` `movq -> leaq` relaxation when `relax_got_local == true`!
+-}
+pub fn apply_x86_64_reloc(
+    buf: Slice<u8>,
+    patch_off: usize,
+    kind: u8,
+    sym_vaddr: u64,
+    addend: i64,
+    place_vaddr: u64,
+    got_slot_vaddr: u64,
+    plt_slot_vaddr: u64,
+    relax_got_local: bool,
+) -> !ElfErr void {
+    let s_plus_a = sym_vaddr.as(i64) +% addend;
+    when {
+        kind == R_X86_64_NONE => {},
+        kind == R_X86_64_64 => {
+            write_u64_le_at(buf, patch_off, s_plus_a'bitvec.as(u64))!;
+        },
+        kind == R_X86_64_PC32 => {
+            let val = s_plus_a -% place_vaddr.as(i64);
+            return error ElfErr.RelocationOverflow while val < i32.MIN.as(i64) or val > i32.MAX.as(i64);
+            write_u32_le_at(buf, patch_off, val.as(i32)'bitvec.as(u32))!;
+        },
+        kind == R_X86_64_PLT32 => {
+            let target = if plt_slot_vaddr != 0u64 { plt_slot_vaddr } else { sym_vaddr }
+            let val = target.as(i64) +% addend -% place_vaddr.as(i64);
+            return error ElfErr.RelocationOverflow while val < i32.MIN.as(i64) or val > i32.MAX.as(i64);
+            write_u32_le_at(buf, patch_off, val.as(i32)'bitvec.as(u32))!;
+        },
+        kind == R_X86_64_32 => {
+            let val = s_plus_a'bitvec.as(u64);
+            return error ElfErr.RelocationOverflow while val > u32.MAX.as(u64);
+            write_u32_le_at(buf, patch_off, val.as(u32))!;
+        },
+        kind == R_X86_64_32S => {
+            return error ElfErr.RelocationOverflow while s_plus_a < i32.MIN.as(i64)
+                or s_plus_a > i32.MAX.as(i64);
+            write_u32_le_at(buf, patch_off, s_plus_a.as(i32)'bitvec.as(u32))!;
+        },
+        kind == R_X86_64_GOTPCREL => {
+            let val = got_slot_vaddr.as(i64) +% addend -% place_vaddr.as(i64);
+            return error ElfErr.RelocationOverflow while val < i32.MIN.as(i64) or val > i32.MAX.as(i64);
+            write_u32_le_at(buf, patch_off, val.as(i32)'bitvec.as(u32))!;
+        },
+        kind == R_X86_64_GOTPCRELX or kind == R_X86_64_REX_GOTPCRELX => {
+            let end_off? = patch_off.checked_add(4usize) else { return error ElfErr.LayoutOverflow; }
+            return error ElfErr.LayoutOverflow while end_off > buf.len();
+
+            -- Relax `movq sym@GOTPCREL(%rip), %reg` (opcode 0x8B @ patch_off - 2) -> `leaq` (0x8D)
+            if relax_got_local and patch_off >= 2usize and buf[patch_off - 2usize].* == 0x8Bu8 {
+                let rel = s_plus_a -% place_vaddr.as(i64);
+                if rel >= i32.MIN.as(i64) and rel <= i32.MAX.as(i64) {
+                    buf[patch_off - 2usize].* = 0x8Du8;
+                    write_u32_le_at(buf, patch_off, rel.as(i32)'bitvec.as(u32))!;
+                    return;
+                }
+            }
+            let val = got_slot_vaddr.as(i64) +% addend -% place_vaddr.as(i64);
+            return error ElfErr.RelocationOverflow while val < i32.MIN.as(i64) or val > i32.MAX.as(i64);
+            write_u32_le_at(buf, patch_off, val.as(i32)'bitvec.as(u32))!;
+        },
+        kind == R_X86_64_TPOFF32 => {
+            return error ElfErr.RelocationOverflow while s_plus_a < i32.MIN.as(i64)
+                or s_plus_a > i32.MAX.as(i64);
+            write_u32_le_at(buf, patch_off, s_plus_a.as(i32)'bitvec.as(u32))!;
+        },
+        else => return error ElfErr.UnsupportedRelocKind,
+    }
+}
+
+{-
+    `DT_RELR` / `SHT_RELR` odd/even 63-bit bitmap encoder (Paper §1.5).
+    Compresses sorted 8-byte-aligned relative relocation addresses from 24B/entry to ~1 bit/entry.
+-}
+pub fn encode_relr(sorted_addrs: Slice<u64>) -> !AllocErr Vec<u64> {
+    var out = Vec<u64>.new();
+    var i: usize = 0usize;
+    let n = sorted_addrs.len();
+    while i < n {
+        let base = sorted_addrs[i].*;
+
+        -- Even entry (bit 0 == 0): relocate `*base += load_bias`, set cursor `where_addr = base + 8`
+        out.try_push(base)!;
+        var where_addr = base + 8u64;
+        i += 1usize;
+
+        while true {
+            var bitmap: u64 = 0u64;
+            while i < n {
+                let addr = sorted_addrs[i].*;
+                break while addr < where_addr or addr >= where_addr + 63u64 * 8u64;
+                let delta = addr - where_addr;
+                break while (delta % 8u64) != 0u64;
+                let bit_idx = (delta / 8u64).as(u32);
+                bitmap = builtin.math.bit_or(bitmap, builtin.math.wrapping_shl(1u64, bit_idx + 1u32));
+                i += 1usize;
+            }
+            break while bitmap == 0u64;
+            out.try_push(builtin.math.bit_or(bitmap, 1u64))!;
+            where_addr += 63u64 * 8u64;
+        }
+    }
+    out
+}
+
+{-
+    Decode `DT_RELR` stream back to sorted relative relocation addresses (for verification & tests).
+-}
+pub fn decode_relr(entries: Slice<u64>) -> !AllocErr Vec<u64> {
+    var addrs = Vec<u64>.new();
+    var where_addr: u64 = 0u64;
+    for i in 0usize..entries.len() {
+        let entry = entries[i].*;
+        if builtin.math.bit_and(entry, 1u64) == 0u64 {
+            addrs.try_push(entry)!;
+            where_addr = entry + 8u64;
+        } else {
+            for bit in 0u32..63u32 {
+                if builtin.math.bit_and(builtin.math.wrapping_shr(entry, bit + 1u32), 1u64) != 0u64 {
+                    addrs.try_push(where_addr + bit.as(u64) * 8u64)!;
+                }
+            }
+            where_addr += 63u64 * 8u64;
+        }
+    }
+    addrs
+}
+
+{-
+    Build a compact `.eh_frame_hdr` binary search table (`PT_GNU_EH_FRAME`) for sorted `(pc, fde_vaddr)` pairs.
+-}
+pub fn build_eh_frame_hdr(
+    hdr_vaddr: u64,
+    eh_frame_vaddr: u64,
+    fdes: Slice<Tuple<u64, u64>>,
+) -> !AllocErr Vec<u8> {
+    var out = Vec<u8>.try_with_capacity(12usize + fdes.len() * 8usize)!;
+    out.try_push(1u8)!; -- version = 1
+    out.try_push(0x1Bu8)!; -- eh_frame_ptr_enc = DW_EH_PE_pcrel | DW_EH_PE_sdata4
+    out.try_push(0x03u8)!; -- fde_count_enc = DW_EH_PE_udata4
+    out.try_push(0x3Bu8)!; -- table_enc = DW_EH_PE_datarel | DW_EH_PE_sdata4
+    let eh_rel = (eh_frame_vaddr.as(i64) -% (hdr_vaddr + 4u64).as(i64)).as(i32);
+    push_u32_le(out.ref, eh_rel'bitvec.as(u32))!;
+    push_u32_le(out.ref, fdes.len().as(u32))!;
+    for i in 0usize..fdes.len() {
+        let (init_loc, fde_addr) = fdes[i].*;
+        let loc_rel = (init_loc.as(i64) -% hdr_vaddr.as(i64)).as(i32);
+        let fde_rel = (fde_addr.as(i64) -% hdr_vaddr.as(i64)).as(i32);
+        push_u32_le(out.ref, loc_rel'bitvec.as(u32))!;
+        push_u32_le(out.ref, fde_rel'bitvec.as(u32))!;
+    }
+    out
+}
+
+{-
+    Build a 16-byte Intel-CET-compatible `.plt` entry (`endbr64; jmp [rip+disp]; nop5`).
+-}
+pub fn build_plt_slot_bytes(slot_vaddr: u64, got_slot_vaddr: u64) -> Array<u8, 16usize> {
+    let disp = (got_slot_vaddr.as(i64) -% (slot_vaddr + 10u64).as(i64)).as(i32)'bitvec.as(u32);
+    let db = disp.to_le_bytes();
+    [
+        0xF3u8,
+        0x0Fu8,
+        0x1Eu8,
+        0xFAu8, -- endbr64
+        0xFFu8,
+        0x25u8, -- jmp qword ptr [rip + disp32]
+        db[0].*,
+        db[1].*,
+        db[2].*,
+        db[3].*,
+        0x0Fu8,
+        0x1Fu8,
+        0x44u8,
+        0x00u8,
+        0x00u8, -- 5B nop
+        0x90u8, -- 1B nop
+    ]
+}
+
+{-
+    Deterministic 2-level Merkle SHA-256 `NT_GNU_BUILD_ID` over fixed 1 MiB chunks (`threads=1 == threads=N`).
+    Zeroes out `[build_id_slot_off .. +32)` while hashing so the Build-ID is reproducible!
+-}
+pub fn compute_deterministic_build_id(image: Slice<u8>, build_id_slot_off: usize) -> Digest256 {
+    var root = Sha256Hasher.new();
+    root.write_str("luna.hydrate.build-id.v1");
+    var pos: usize = 0usize;
+    let slot_end = build_id_slot_off + 32usize;
+    let zeros = Array<u8, 32usize>.from_repeat(0u8);
+
+    while pos < image.len() {
+        let end = (pos + BUILD_ID_CHUNK_BYTES).min(image.len());
+        var leaf = Sha256Hasher.new();
+        if end <= build_id_slot_off or pos >= slot_end {
+            leaf.write_bytes(image.slice(pos, end).unwrap());
+        } else {
+            if pos < build_id_slot_off {
+                leaf.write_bytes(image.slice(pos, build_id_slot_off).unwrap());
+            }
+            let z_lo = pos.max(build_id_slot_off);
+            let z_hi = end.min(slot_end);
+            leaf.write_bytes(zeros.as_slice().slice(0usize, z_hi - z_lo).unwrap());
+            if end > slot_end {
+                leaf.write_bytes(image.slice(slot_end, end).unwrap());
+            }
+        }
+        let leaf_digest = leaf.finish_256();
+        let leaf_bytes = leaf_digest.bytes;
+        root.write_bytes(leaf_bytes.as_slice());
+        pos = end;
+    }
+    root.finish_256()
+}
+
+pub struct OutputSectionLayout {
+    pub name: str,
+    pub sh_type: u32,
+    pub sh_flags: u64,
+    pub vaddr: u64,
+    pub file_off: u64,
+    pub size: u64,
+    pub align: u64,
+    pub link: u32,
+    pub info: u32,
+    pub entsize: u64,
+}
+
+derive Clone, Copy, Eq, Debug for OutputSectionLayout;
+
+pub struct Elf64ImageLayout {
+    pub is_pie: bool,
+    pub entry_vaddr: u64,
+    pub total_file_bytes: u64,
+    pub phdr_count: u16,
+    pub text_vaddr: u64,
+    pub text_file_off: u64,
+    pub text_size: u64,
+    pub rodata_vaddr: u64,
+    pub rodata_file_off: u64,
+    pub rodata_size: u64,
+    pub build_id_file_off: u64,
+    pub data_vaddr: u64,
+    pub data_file_off: u64,
+    pub data_size: u64,
+    pub bss_size: u64,
+    pub symtab_file_off: u64,
+    pub symtab_size: u64,
+    pub strtab_file_off: u64,
+    pub strtab_size: u64,
+    pub shstrtab_file_off: u64,
+    pub shstrtab_size: u64,
+    pub shdr_file_off: u64,
+    pub shdr_count: u16,
+    pub shstrndx: u16,
+}
+
+derive Clone, Copy, Eq, Debug for Elf64ImageLayout;
+
+pub struct Elf64SymEntry {
+    pub name_off: u32,
+    pub info: u8,
+    pub other: u8,
+    pub shndx: u16,
+    pub value: u64,
+    pub size: u64,
+}
+
+derive Clone, Copy, Eq, Debug for Elf64SymEntry;
+
+{-
+    Compute deterministic page-aligned ELF64 file/virtual layout for a pure-Flurry
+    zero-libc Linux x86-64 executable (3 PT_LOAD segments: RO headers+rodata+build-id,
+    RX `.text`, RW `.data`+`.bss`, plus `PT_GNU_STACK` RW non-exec).
+-}
+pub fn compute_elf64_layout(
+    base_vaddr: u64,
+    text_size: u64,
+    rodata_size: u64,
+    data_size: u64,
+    bss_size: u64,
+    symtab_size: u64,
+    strtab_size: u64,
+    shstrtab_size: u64,
+    entry_offset_in_text: u64,
+    is_pie: bool,
+) -> Elf64ImageLayout {
+    -- Program headers: 3 PT_LOAD (RO, RX, RW) + PT_NOTE (Build-ID) + PT_GNU_STACK = 5
+    let phdr_count: u16 = 5u16;
+    let headers_end = EHDR_SIZE.as(u64) + phdr_count.as(u64) * PHDR_SIZE.as(u64);
+
+    -- Build-ID note (48B: namesz=4, descsz=32, type=3, "GNU\0", 32B SHA-256) sits right after PHDRs
+    let note_off = align_up(headers_end, 4u64);
+    let build_id_payload_off = note_off + 16u64;
+    let rodata_off = align_up(note_off + 48u64, 16u64);
+    let rodata_vaddr = base_vaddr + rodata_off;
+    let ro_seg_end = rodata_off + rodata_size;
+
+    -- RX segment on next 4 KiB page boundary
+    let text_off = align_up(ro_seg_end, ELF_PAGE_SIZE);
+    let text_vaddr = base_vaddr + text_off;
+    let entry_vaddr = text_vaddr + entry_offset_in_text;
+    let rx_seg_end = text_off + text_size;
+
+    -- RW segment on next 4 KiB page boundary
+    let data_off = align_up(rx_seg_end, ELF_PAGE_SIZE);
+    let data_vaddr = base_vaddr + data_off;
+    let rw_file_end = data_off + data_size;
+
+    -- Non-alloc metadata: .symtab, .strtab, .shstrtab, Shdr[]
+    let symtab_off = align_up(rw_file_end, 8u64);
+    let strtab_off = symtab_off + symtab_size;
+    let shstrtab_off = strtab_off + strtab_size;
+    let shdr_off = align_up(shstrtab_off + shstrtab_size, 8u64);
+
+    -- Sections: 0=NULL, 1=.note.gnu.build-id, 2=.rodata, 3=.text, 4=.data, 5=.bss, 6=.symtab, 7=.strtab, 8=.shstrtab
+    let shdr_count: u16 = 9u16;
+    let total_file_bytes = shdr_off + shdr_count.as(u64) * SHDR_SIZE.as(u64);
+
+    Elf64ImageLayout {
+        is_pie: is_pie,
+        entry_vaddr: entry_vaddr,
+        total_file_bytes: total_file_bytes,
+        phdr_count: phdr_count,
+        text_vaddr: text_vaddr,
+        text_file_off: text_off,
+        text_size: text_size,
+        rodata_vaddr: rodata_vaddr,
+        rodata_file_off: rodata_off,
+        rodata_size: rodata_size,
+        build_id_file_off: build_id_payload_off,
+        data_vaddr: data_vaddr,
+        data_file_off: data_off,
+        data_size: data_size,
+        bss_size: bss_size,
+        symtab_file_off: symtab_off,
+        symtab_size: symtab_size,
+        strtab_file_off: strtab_off,
+        strtab_size: strtab_size,
+        shstrtab_file_off: shstrtab_off,
+        shstrtab_size: shstrtab_size,
+        shdr_file_off: shdr_off,
+        shdr_count: shdr_count,
+        shstrndx: 8u16,
+    }
+}
+
+fn write_phdr_at(
+    buf: Slice<u8>,
+    off: usize,
+    p_type: u32,
+    p_flags: u32,
+    p_offset: u64,
+    p_vaddr: u64,
+    p_filesz: u64,
+    p_memsz: u64,
+    p_align: u64,
+) -> !ElfErr void {
+    write_u32_le_at(buf, off, p_type)!;
+    write_u32_le_at(buf, off + 4usize, p_flags)!;
+    write_u64_le_at(buf, off + 8usize, p_offset)!;
+    write_u64_le_at(buf, off + 16usize, p_vaddr)!;
+    write_u64_le_at(buf, off + 24usize, p_vaddr)!; -- p_paddr == p_vaddr
+    write_u64_le_at(buf, off + 32usize, p_filesz)!;
+    write_u64_le_at(buf, off + 40usize, p_memsz)!;
+    write_u64_le_at(buf, off + 48usize, p_align)!;
+}
+
+fn write_shdr_at(
+    buf: Slice<u8>,
+    off: usize,
+    sh_name: u32,
+    sh_type: u32,
+    sh_flags: u64,
+    sh_addr: u64,
+    sh_offset: u64,
+    sh_size: u64,
+    sh_link: u32,
+    sh_info: u32,
+    sh_addralign: u64,
+    sh_entsize: u64,
+) -> !ElfErr void {
+    write_u32_le_at(buf, off, sh_name)!;
+    write_u32_le_at(buf, off + 4usize, sh_type)!;
+    write_u64_le_at(buf, off + 8usize, sh_flags)!;
+    write_u64_le_at(buf, off + 16usize, sh_addr)!;
+    write_u64_le_at(buf, off + 24usize, sh_offset)!;
+    write_u64_le_at(buf, off + 32usize, sh_size)!;
+    write_u32_le_at(buf, off + 40usize, sh_link)!;
+    write_u32_le_at(buf, off + 44usize, sh_info)!;
+    write_u64_le_at(buf, off + 48usize, sh_addralign)!;
+    write_u64_le_at(buf, off + 56usize, sh_entsize)!;
+}
+
+pub fn build_standard_shstrtab() -> !AllocErr Vec<u8> {
+    let names = "\0.note.gnu.build-id\0.rodata\0.text\0.data\0.bss\0.symtab\0.strtab\0.shstrtab\0";
+    let raw = str_as_bytes(names);
+    var out = Vec<u8>.try_with_capacity(raw.len())!;
+    for i in 0usize..raw.len() {
+        out.try_push(raw[i].*)!;
+    }
+    out
+}
+
+{-
+    Write the ELF64 header, Program Headers, `.note.gnu.build-id` header, `.symtab`,
+    `.strtab`, `.shstrtab`, and Section Header Table into a pre-allocated output image buffer.
+    Shared by BOTH Path 2 (in-memory) and Path 3 (streaming skeleton) to guarantee 100% bit identity!
+-}
+pub fn write_elf64_skeleton(
+    image: Slice<u8>,
+    layout: Elf64ImageLayout,
+    base_vaddr: u64,
+    syms: Slice<Elf64SymEntry>,
+    strtab: Slice<u8>,
+    shstrtab: Slice<u8>,
+) -> !ElfErr void {
+    return error ElfErr.LayoutOverflow while image.len() < layout.total_file_bytes.as(usize);
+
+    -- 1. ELF64 Header (64B)
+    image[0usize].* = 0x7Fu8;
+    image[1usize].* = 0x45u8; -- 'E'
+    image[2usize].* = 0x4Cu8; -- 'L'
+    image[3usize].* = 0x46u8; -- 'F'
+    image[4usize].* = ELF_CLASS_64;
+    image[5usize].* = ELF_DATA_2LSB;
+    image[6usize].* = EV_CURRENT;
+    image[7usize].* = 0u8; -- ELFOSABI_NONE (SysV)
+    write_u16_le_at(image, 16usize, if layout.is_pie { ET_DYN } else { ET_EXEC })!;
+    write_u16_le_at(image, 18usize, EM_X86_64)!;
+    write_u32_le_at(image, 20usize, 1u32)!; -- e_version
+    write_u64_le_at(image, 24usize, layout.entry_vaddr)!;
+    write_u64_le_at(image, 32usize, EHDR_SIZE.as(u64))!; -- e_phoff
+    write_u64_le_at(image, 40usize, layout.shdr_file_off)!; -- e_shoff
+    write_u32_le_at(image, 48usize, 0u32)!; -- e_flags
+    write_u16_le_at(image, 52usize, EHDR_SIZE)!;
+    write_u16_le_at(image, 54usize, PHDR_SIZE)!;
+    write_u16_le_at(image, 56usize, layout.phdr_count)!;
+    write_u16_le_at(image, 58usize, SHDR_SIZE)!;
+    write_u16_le_at(image, 60usize, layout.shdr_count)!;
+    write_u16_le_at(image, 62usize, layout.shstrndx)!;
+
+    -- 2. Program Headers (5 entries @ offset 64)
+    let note_off = layout.build_id_file_off - 16u64;
+    let ro_filesz = layout.rodata_file_off + layout.rodata_size;
+    let rx_filesz = if layout.text_size == 0u64 { 1u64 } else { layout.text_size }
+    let rw_filesz = layout.data_size;
+    let rw_memsz = layout.data_size + layout.bss_size;
+
+    write_phdr_at(image, 64usize, PT_LOAD, PF_R, 0u64, base_vaddr, ro_filesz, ro_filesz, ELF_PAGE_SIZE)!;
+    write_phdr_at(
+        image,
+        64usize + 56usize,
+        PT_LOAD,
+        builtin.math.bit_or(PF_R, PF_X),
+        layout.text_file_off,
+        layout.text_vaddr,
+        rx_filesz,
+        rx_filesz,
+        ELF_PAGE_SIZE,
+    )!;
+    write_phdr_at(
+        image,
+        64usize + 112usize,
+        PT_LOAD,
+        builtin.math.bit_or(PF_R, PF_W),
+        layout.data_file_off,
+        layout.data_vaddr,
+        rw_filesz,
+        if rw_memsz == 0u64 { 1u64 } else { rw_memsz },
+        ELF_PAGE_SIZE,
+    )!;
+    write_phdr_at(
+        image,
+        64usize + 168usize,
+        PT_NOTE,
+        PF_R,
+        note_off,
+        base_vaddr + note_off,
+        48u64,
+        48u64,
+        4u64,
+    )!;
+    write_phdr_at(
+        image,
+        64usize + 224usize,
+        PT_GNU_STACK,
+        builtin.math.bit_or(PF_R, PF_W),
+        0u64,
+        0u64,
+        0u64,
+        0u64,
+        16u64,
+    )!;
+
+    -- 3. Build-ID Note header (48B: namesz=4, descsz=32, type=NT_GNU_BUILD_ID=3, "GNU\0")
+    let n = note_off.as(usize);
+    write_u32_le_at(image, n, 4u32)!;
+    write_u32_le_at(image, n + 4usize, 32u32)!;
+    write_u32_le_at(image, n + 8usize, 3u32)!;
+    image[n + 12usize].* = 71u8; -- 'G'
+    image[n + 13usize].* = 78u8; -- 'N'
+    image[n + 14usize].* = 85u8; -- 'U'
+    image[n + 15usize].* = 0u8;
+
+    -- 4. .symtab (24B per Elf64_Sym)
+    var sym_pos = layout.symtab_file_off.as(usize);
+    for i in 0usize..syms.len() {
+        let s = syms[i].*;
+        write_u32_le_at(image, sym_pos, s.name_off)!;
+        image[sym_pos + 4usize].* = s.info;
+        image[sym_pos + 5usize].* = s.other;
+        write_u16_le_at(image, sym_pos + 6usize, s.shndx)!;
+        write_u64_le_at(image, sym_pos + 8usize, s.value)!;
+        write_u64_le_at(image, sym_pos + 16usize, s.size)!;
+        sym_pos += 24usize;
+    }
+
+    -- 5. .strtab & .shstrtab
+    let st_off = layout.strtab_file_off.as(usize);
+    for i in 0usize..strtab.len() {
+        image[st_off + i].* = strtab[i].*;
+    }
+    let shst_off = layout.shstrtab_file_off.as(usize);
+    for i in 0usize..shstrtab.len() {
+        image[shst_off + i].* = shstrtab[i].*;
+    }
+
+    -- 6. Section Header Table (9 entries @ layout.shdr_file_off)
+    let sh = layout.shdr_file_off.as(usize);
+
+    -- Offsets inside build_standard_shstrtab():
+    -- 0: "", 1: ".note.gnu.build-id", 20: ".rodata", 28: ".text", 34: ".data", 40: ".bss", 45: ".symtab", 53: ".strtab", 61: ".shstrtab"
+    write_shdr_at(image, sh, 0u32, SHT_NULL, 0u64, 0u64, 0u64, 0u64, 0u32, 0u32, 0u64, 0u64)!;
+    write_shdr_at(
+        image,
+        sh + 64usize,
+        1u32,
+        SHT_NOTE,
+        SHF_ALLOC,
+        base_vaddr + note_off,
+        note_off,
+        48u64,
+        0u32,
+        0u32,
+        4u64,
+        0u64,
+    )!;
+    write_shdr_at(
+        image,
+        sh + 128usize,
+        20u32,
+        SHT_PROGBITS,
+        SHF_ALLOC,
+        layout.rodata_vaddr,
+        layout.rodata_file_off,
+        layout.rodata_size,
+        0u32,
+        0u32,
+        16u64,
+        0u64,
+    )!;
+    write_shdr_at(
+        image,
+        sh + 192usize,
+        28u32,
+        SHT_PROGBITS,
+        builtin.math.bit_or(SHF_ALLOC, SHF_EXECINSTR),
+        layout.text_vaddr,
+        layout.text_file_off,
+        layout.text_size,
+        0u32,
+        0u32,
+        16u64,
+        0u64,
+    )!;
+    write_shdr_at(
+        image,
+        sh + 256usize,
+        34u32,
+        SHT_PROGBITS,
+        builtin.math.bit_or(SHF_ALLOC, SHF_WRITE),
+        layout.data_vaddr,
+        layout.data_file_off,
+        layout.data_size,
+        0u32,
+        0u32,
+        16u64,
+        0u64,
+    )!;
+    write_shdr_at(
+        image,
+        sh + 320usize,
+        40u32,
+        SHT_NOBITS,
+        builtin.math.bit_or(SHF_ALLOC, SHF_WRITE),
+        layout.data_vaddr + layout.data_size,
+        layout.data_file_off + layout.data_size,
+        layout.bss_size,
+        0u32,
+        0u32,
+        16u64,
+        0u64,
+    )!;
+    write_shdr_at(
+        image,
+        sh + 384usize,
+        45u32,
+        SHT_SYMTAB,
+        0u64,
+        0u64,
+        layout.symtab_file_off,
+        layout.symtab_size,
+        7u32,
+        1u32,
+        8u64,
+        24u64,
+    )!;
+    write_shdr_at(
+        image,
+        sh + 448usize,
+        53u32,
+        SHT_STRTAB,
+        0u64,
+        0u64,
+        layout.strtab_file_off,
+        layout.strtab_size,
+        0u32,
+        0u32,
+        1u64,
+        0u64,
+    )!;
+    write_shdr_at(
+        image,
+        sh + 512usize,
+        61u32,
+        SHT_STRTAB,
+        0u64,
+        0u64,
+        layout.shstrtab_file_off,
+        layout.shstrtab_size,
+        0u32,
+        0u32,
+        1u64,
+        0u64,
+    )!;
+}
+
+{-
+    Stamp the deterministic 32-byte Merkle SHA-256 `NT_GNU_BUILD_ID` into the finalized image.
+-}
+pub fn stamp_build_id(image: Slice<u8>, layout: Elf64ImageLayout) -> Digest256 {
+    let slot_off = layout.build_id_file_off.as(usize);
+    let digest = compute_deterministic_build_id(image, slot_off);
+    let arr = digest.bytes;
+    for i in 0usize..32usize {
+        if slot_off + i < image.len() {
+            image[slot_off + i].* = arr[i].*;
+        }
+    }
+    digest
+}
+
+{-
+    Zero-Flurry-TLS Gate (Spec 04 §4.1 #4):
+    Verifies no Flurry CGU emits `.tdata`/`.tbss` or `R_X86_64_TPOFF*` / `GOTTPOFF` relocations.
+-}
+pub pure fn verify_zero_flurry_tls(is_flurry_cgu: bool, sec_name: str, reloc_kind: u8) -> !HydrateErr void {
+    return while not is_flurry_cgu;
+    return error HydrateErr.FlurryTlsForbidden while sec_name == ".tdata" or sec_name == ".tbss";
+    let is_tls_reloc =
+        reloc_kind == R_X86_64_TPOFF32 or reloc_kind == R_X86_64_TPOFF64 or reloc_kind == R_X86_64_GOTTPOFF;
+    return error HydrateErr.FlurryTlsForbidden while is_tls_reloc;
+}
+
+{-
+    Atomic file publish (write temp file -> `fsync` -> atomic `rename_str`) using
+    zero-libc `std.platform.linux` syscalls.
+-}
+pub fn atomic_publish_file(
+    target_path: str,
+    tmp_path: str,
+    data: Slice<u8>,
+    executable: bool,
+) -> !ElfErr void {
+    let mode: u32 = if executable { 493u32 } else { 420u32 } -- 0755 vs 0644
+    let flags = builtin.math.bit_or(linux.write_only, builtin.math.bit_or(linux.create, linux.truncate));
+    let fd_res = linux.open_str(tmp_path, flags, mode);
+    return error ElfErr.IoFailed while linux.is_syscall_err(fd_res);
+    let fd = fd_res.as(i32);
+
+    var written: usize = 0usize;
+    let base_addr = unsafe { data.ptr().addr() }
+    while written < data.len() {
+        let rem = (data.len() - written).as(u64);
+        let n = unsafe { linux.write_raw(fd, builtin.math.wrapping_add(base_addr, written), rem) }
+        if n <= 0i64 {
+            let _ = unsafe { linux.close(fd) }
+            let _ = linux.unlink_str(tmp_path);
+            return error ElfErr.IoFailed;
+        }
+        written += n.as(usize);
+    }
+
+    let sync_res = linux.fsync(fd);
+    let close_res = unsafe { linux.close(fd) }
+    if linux.is_syscall_err(sync_res) or linux.is_syscall_err(close_res) {
+        let _ = linux.unlink_str(tmp_path);
+        return error ElfErr.IoFailed;
+    }
+
+    let ren_res = linux.rename_str(tmp_path, target_path);
+    if linux.is_syscall_err(ren_res) {
+        let _ = linux.unlink_str(tmp_path);
+        return error ElfErr.IoFailed;
+    }
+}

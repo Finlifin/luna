@@ -1,0 +1,291 @@
+{-
+    `luna_hydrate.symtab` — `mold`-style lock-free CAS global symbol table with
+    strict deterministic total-order winner resolution (`threads=1 == threads=N`).
+
+    Winner word packing (`AtomicU64`):
+      `[rank: 4 | inv_file_prio: 28 | sym_slot: 32]`
+    Strict rank hierarchy:
+      5 = Strong Defined (`STB_GLOBAL` defined)
+      4 = Weak Defined (`STB_WEAK` defined — C FFI only)
+      3 = Common (`SHN_COMMON` — C FFI only)
+      2 = Shared Library (`ET_DYN` DSO export)
+      1 = Undefined Reference (`SHN_UNDEF`)
+      0 = Empty slot
+-}
+use errors.HydrateErr;
+use ids.{GlobalSymId, InputCguId}
+use luna_base.{Digest128, SymId, stable_hash64_str}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.prelude.*;
+use std.sync.{AtomicOrdering, AtomicU32, AtomicU64, Send, Sync}
+
+pub const RANK_EMPTY: u8 = 0u8;
+pub const RANK_UNDEF: u8 = 1u8;
+pub const RANK_SHARED: u8 = 2u8;
+pub const RANK_COMMON: u8 = 3u8;
+pub const RANK_WEAK: u8 = 4u8;
+pub const RANK_STRONG: u8 = 5u8;
+
+pub const MAX_FILE_PRIO: u32 = 0x0FFF_FFFFu32;
+
+pub struct LockFreeSymbolSlot {
+    pub name: SymId,
+    pub name_hash: u64,
+    pub winner_word: AtomicU64,
+    pub dup_strong_count: AtomicU32,
+    pub final_vaddr: u64,
+    pub sym_size: u64,
+    pub def_section_idx: u16,
+    pub def_offset: u32,
+    pub is_flurry_cgu: bool,
+    pub interface_hash: ?Digest128,
+    pub got_slot_idx: ?u32,
+    pub plt_slot_idx: ?u32,
+}
+
+unsafe impl Send for LockFreeSymbolSlot {}
+
+unsafe impl Sync for LockFreeSymbolSlot {}
+
+impl LockFreeSymbolSlot {
+    pub fn empty() -> Self {
+        Self {
+            name: SymId.empty,
+            name_hash: 0u64,
+            winner_word: AtomicU64.new(0u64),
+            dup_strong_count: AtomicU32.new(0u32),
+            final_vaddr: 0u64,
+            sym_size: 0u64,
+            def_section_idx: 0u16,
+            def_offset: 0u32,
+            is_flurry_cgu: true,
+            interface_hash: null,
+            got_slot_idx: null,
+            plt_slot_idx: null,
+        }
+    }
+
+    pub pure fn pack_winner(rank: u8, input_cgu_idx: u32, sym_local_idx: u32) -> u64 {
+        let clamped_prio = if input_cgu_idx > MAX_FILE_PRIO { MAX_FILE_PRIO } else { input_cgu_idx }
+        let inv_prio = MAX_FILE_PRIO - clamped_prio;
+
+        -- Pack MSB-first `[rank: 4 | inv_prio: 28 | sym_slot: 32]` (`lhs ++ rhs` = `(lhs << w_r) | rhs`)
+        (rank'bitvec[0..4] ++ inv_prio'bitvec[0..28] ++ sym_local_idx'bitvec).as(u64)
+    }
+
+    pub pure fn unpack_rank(word: u64) -> u8 = word'bitvec[60..64].as(u8);
+
+    pub pure fn unpack_cgu_idx(word: u64) -> u32 {
+        let inv = word'bitvec[32..60].as(u32);
+        MAX_FILE_PRIO - inv
+    }
+
+    pub pure fn unpack_sym_slot(word: u64) -> u32 = word'bitvec[0..32].as(u32);
+
+    {-
+        Lock-free CAS claim matching `mold` ASPLOS '27 §1.2.
+        Detects duplicate strong definitions deterministically regardless of thread schedule.
+    -}
+    pub fn try_claim(*self, rank: u8, input_cgu_idx: u32, sym_local_idx: u32) -> bool {
+        let cand = Self.pack_winner(rank, input_cgu_idx, sym_local_idx);
+        var cur = self.winner_word.load(AtomicOrdering.acquire);
+        while true {
+            let cur_rank = Self.unpack_rank(cur);
+            if rank == RANK_STRONG and cur_rank == RANK_STRONG and cur != cand {
+                let _ = self.dup_strong_count.fetch_add(1u32, AtomicOrdering.acq_rel);
+            }
+            return false while cand <= cur;
+            self
+                .winner_word
+                .compare_exchange_weak(cur, cand, AtomicOrdering.acq_rel, AtomicOrdering.acquire) match {
+                _! => return true,
+                error e => cur = e.current(),
+            }
+        }
+        false
+    }
+
+    pub fn winner_rank(*self) -> u8 = Self.unpack_rank(self.winner_word.load(AtomicOrdering.acquire));
+
+    pub fn winner_cgu(*self) -> ?InputCguId {
+        let w = self.winner_word.load(AtomicOrdering.acquire);
+        return null while Self.unpack_rank(w) == RANK_EMPTY;
+        InputCguId.new(Self.unpack_cgu_idx(w))
+    }
+
+    pub fn winner_sym_local(*self) -> u32 =
+        Self.unpack_sym_slot(self.winner_word.load(AtomicOrdering.acquire));
+
+    pub fn has_duplicate_strong(*self) -> bool = self.dup_strong_count.load(AtomicOrdering.acquire) > 0u32;
+}
+
+pub struct SymbolDefRecord {
+    pub name: SymId,
+    pub name_text_hash: u64,
+    pub rank: u8,
+    pub cgu: InputCguId,
+    pub local_idx: u32,
+    pub section_idx: u16,
+    pub offset: u32,
+    pub size: u64,
+    pub is_flurry_cgu: bool,
+    pub interface_hash: ?Digest128,
+}
+
+derive Clone, Copy, Eq, Debug for SymbolDefRecord;
+
+{-
+    Deterministic open-addressed global symbol table backed by `LockFreeSymbolSlot`.
+    Table capacity is always a power of two (load factor <= 0.5).
+-}
+pub struct GlobalSymbolTable
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    slots: Vec<LockFreeSymbolSlot, .A = A, .allocator = allocator>,
+    buckets: Vec<u32, .A = A, .allocator = allocator>,
+}
+
+impl GlobalSymbolTable<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub spec fn slots_view(*self) -> MemoryView = self.slots.buffer();
+
+    pub fn try_with_capacity(expected_syms: usize) -> !AllocErr Self {
+        var cap: usize = 64usize;
+        while cap < expected_syms * 2usize {
+            cap *= 2usize;
+        }
+        var buckets = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(cap)!;
+        for _ in 0usize..cap {
+            buckets.try_push(u32.MAX)!;
+        }
+        Self {
+            slots: Vec<LockFreeSymbolSlot, .A = A, .allocator = alloc>.try_with_capacity(expected_syms)!,
+            buckets: buckets,
+        }
+    }
+
+    pub fn with_capacity(expected_syms: usize) -> !DecideAllocErr(alloc) Self {
+        deliver_alloc<alloc>(Self.try_with_capacity(expected_syms))
+    }
+
+    pub fn len(*self) -> usize = self.slots.len();
+
+    pub fn slot_ref(*self, id: GlobalSymId) -> &self.slots_view() ?*LockFreeSymbolSlot {
+        self.slots.get_ref(id.index())
+    }
+
+    fn try_rehash(*self) -> !AllocErr void {
+        let new_cap = self.buckets.len() * 2usize;
+        var next = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(new_cap)!;
+        for _ in 0usize..new_cap {
+            next.try_push(u32.MAX)!;
+        }
+        let mask = new_cap - 1usize;
+        for i in 0usize..self.slots.len() {
+            let h = self.slots.get_ref(i).unwrap().name_hash.*;
+            var pos = builtin.math.bit_and(h.as(usize), mask);
+            while next.get(pos).unwrap() != u32.MAX {
+                pos = builtin.math.bit_and(pos + 1usize, mask);
+            }
+            next.set(pos, i.as(u32));
+        }
+        self.buckets.* = next;
+    }
+
+    pub fn lookup(*self, name: SymId, name_hash: u64) -> ?GlobalSymId {
+        let cap = self.buckets.len();
+        return null while cap == 0usize;
+        let mask = cap - 1usize;
+        var pos = builtin.math.bit_and(name_hash.as(usize), mask);
+        for _ in 0usize..cap {
+            let idx = self.buckets.get(pos).unwrap();
+            return null while idx == u32.MAX;
+            let slot = self.slots.get_ref(idx.as(usize)).unwrap();
+            return GlobalSymId.new(idx) while slot.name.* == name;
+            pos = builtin.math.bit_and(pos + 1usize, mask);
+        }
+        null
+    }
+
+    pub fn try_intern_slot(*self, name: SymId, name_hash: u64) -> ![AllocErr, HydrateErr] GlobalSymId
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.slots_view(), self.buckets.buffer(), .heap)
+                and system(),
+    {
+        if self.lookup(name, name_hash) is existing? do {
+            return existing;
+        }
+        if (self.slots.len() + 1usize) * 2usize >= self.buckets.len() {
+            self.try_rehash()!;
+        }
+        let idx = self.slots.len();
+        let id? = GlobalSymId.from_index(idx) else { return error HydrateErr.BudgetExhausted; }
+        var slot = LockFreeSymbolSlot.empty();
+        slot.name = name;
+        slot.name_hash = name_hash;
+        self.slots.try_push(slot)!;
+
+        let mask = self.buckets.len() - 1usize;
+        var pos = builtin.math.bit_and(name_hash.as(usize), mask);
+        while self.buckets.get(pos).unwrap() != u32.MAX {
+            pos = builtin.math.bit_and(pos + 1usize, mask);
+        }
+        self.buckets.set(pos, idx.as(u32));
+        id
+    }
+
+    {-
+        Register a symbol definition or undefined reference using the deterministic
+        lock-free CAS priority order.
+    -}
+    pub fn try_register(*self, rec: SymbolDefRecord) -> ![AllocErr, HydrateErr] GlobalSymId
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.slots_view(), self.buckets.buffer(), .heap)
+                and system(),
+    {
+        let id = self.try_intern_slot(rec.name, rec.name_text_hash)!;
+        let slot = self.slots.get_ref(id.index()).unwrap();
+        let won = slot.try_claim(rec.rank, rec.cgu.raw_u32(), rec.local_idx);
+        if won {
+            slot.sym_size.* = rec.size;
+            slot.def_section_idx.* = rec.section_idx;
+            slot.def_offset.* = rec.offset;
+            slot.is_flurry_cgu.* = rec.is_flurry_cgu;
+            slot.interface_hash.* = rec.interface_hash;
+        }
+        id
+    }
+
+    {-
+        Enforce global symbol gates across all live symbols:
+          1. Reject duplicate strong definitions (`DuplicateStrongSymbol`).
+          2. Reject unresolved non-weak symbols (`UnresolvedSymbol`).
+    -}
+    pub fn verify_resolved(*self, live_sym_flags: Slice<bool>) -> !HydrateErr void {
+        for i in 0usize..self.slots.len() {
+            let slot = self.slots.get_ref(i).unwrap();
+            return error HydrateErr.DuplicateStrongSymbol while slot.has_duplicate_strong();
+            let is_live = if i < live_sym_flags.len() { live_sym_flags[i].* } else { true }
+            continue while not is_live;
+            let rank = slot.winner_rank();
+            return error HydrateErr.UnresolvedSymbol while rank <= RANK_UNDEF;
+        }
+    }
+}
+
+pub fn hash_sym_name(text: str) -> u64 = stable_hash64_str(text);

@@ -1,0 +1,297 @@
+{-
+    `flurry_rt.mem_ops` — Pure-Flurry multi-tier SIMD (`std.simd`) + 64-bit SWAR
+    `memcpy`, `memmove`, `memset`, and `memcmp` replacing libc / compiler-rt.
+
+    Tier strategy:
+      - `0..=32B`: Branchless head/tail overlapping loads & stores (ideal for cross-CGU inlining).
+      - `33..=256B`: Unrolled 16B/32B `std.simd.{u8x16, u8x32}` vector copy/fill/compare.
+      - `> 256B`: 64B (2x32B or 4x16B) unrolled SIMD bulk loop with trailing overlap cleanup.
+-}
+use std.prelude.*;
+use std.simd.{swar, u8x16, u8x32}
+
+unsafe fn load_u16_u(addr: usize) -> u16 {
+    builtin.mem.read_unaligned(builtin.mem.raw_ptr(u16, addr))
+}
+
+unsafe fn store_u16_u(addr: usize, v: u16) {
+    builtin.mem.write_unaligned(builtin.mem.raw_ptr(u16, addr), v);
+}
+
+unsafe fn load_u32_u(addr: usize) -> u32 {
+    builtin.mem.read_unaligned(builtin.mem.raw_ptr(u32, addr))
+}
+
+unsafe fn store_u32_u(addr: usize, v: u32) {
+    builtin.mem.write_unaligned(builtin.mem.raw_ptr(u32, addr), v);
+}
+
+unsafe fn load_u64_u(addr: usize) -> u64 {
+    builtin.mem.read_unaligned(builtin.mem.raw_ptr(u64, addr))
+}
+
+unsafe fn store_u64_u(addr: usize, v: u64) {
+    builtin.mem.write_unaligned(builtin.mem.raw_ptr(u64, addr), v);
+}
+
+{-
+    Branchless overlapping head+tail copy for `len <= 32`.
+    Reads both head and tail before storing so it is ALSO safe for overlapping `memmove`!
+-}
+unsafe fn copy_small_overlapping(dst: usize, src: usize, len: usize) {
+    when {
+        len == 0usize => return,
+        len == 1usize => {
+            let b = builtin.mem.raw_read(u8, src);
+            builtin.mem.raw_write(dst, b);
+        },
+        len <= 3usize => {
+            let h = load_u16_u(src);
+            let t = builtin.mem.raw_read(u8, builtin.math.wrapping_add(src, len - 1usize));
+            store_u16_u(dst, h);
+            builtin.mem.raw_write(builtin.math.wrapping_add(dst, len - 1usize), t);
+        },
+        len <= 8usize => {
+            let h = load_u32_u(src);
+            let tail_off = len - 4usize;
+            let t = load_u32_u(builtin.math.wrapping_add(src, tail_off));
+            store_u32_u(dst, h);
+            store_u32_u(builtin.math.wrapping_add(dst, tail_off), t);
+        },
+        len <= 16usize => {
+            let h = load_u64_u(src);
+            let tail_off = len - 8usize;
+            let t = load_u64_u(builtin.math.wrapping_add(src, tail_off));
+            store_u64_u(dst, h);
+            store_u64_u(builtin.math.wrapping_add(dst, tail_off), t);
+        },
+        else => {
+            -- 17..=32 bytes: two overlapping 16B SIMD vectors loaded prior to store
+            let tail_off = len - 16usize;
+            let v0 = u8x16.load_unaligned_addr(src);
+            let v1 = u8x16.load_unaligned_addr(builtin.math.wrapping_add(src, tail_off));
+            v0.store_unaligned_addr(dst);
+            v1.store_unaligned_addr(builtin.math.wrapping_add(dst, tail_off));
+        },
+    }
+}
+
+{-
+    Non-overlapping multi-tier SIMD/SWAR `memcpy`.
+    Safety: `[src .. src + len)` and `[dst .. dst + len)` must be valid and non-overlapping.
+-}
+pub unsafe fn flurry_memcpy(dst: usize, src: usize, len: usize) -> usize {
+    if len <= 32usize {
+        copy_small_overlapping(dst, src, len);
+        return dst;
+    }
+    if len <= 64usize {
+        let tail_off = len - 32usize;
+        let v0 = u8x32.load_unaligned_addr(src);
+        let v1 = u8x32.load_unaligned_addr(builtin.math.wrapping_add(src, tail_off));
+        v0.store_unaligned_addr(dst);
+        v1.store_unaligned_addr(builtin.math.wrapping_add(dst, tail_off));
+        return dst;
+    }
+
+    var off: usize = 0usize;
+    let bulk_end = len - 64usize;
+
+    -- Preload final 64B tail vectors BEFORE the forward loop so forward-overlapping
+    -- `memmove` (`dst < src < dst + len`) never overwrites unread tail source bytes.
+    let tail_a = u8x32.load_unaligned_addr(builtin.math.wrapping_add(src, bulk_end));
+    let tail_b = u8x32.load_unaligned_addr(builtin.math.wrapping_add(src, bulk_end + 32usize));
+    while off < bulk_end {
+        let a = u8x32.load_unaligned_addr(builtin.math.wrapping_add(src, off));
+        let b = u8x32.load_unaligned_addr(builtin.math.wrapping_add(src, off + 32usize));
+        a.store_unaligned_addr(builtin.math.wrapping_add(dst, off));
+        b.store_unaligned_addr(builtin.math.wrapping_add(dst, off + 32usize));
+        off += 64usize;
+    }
+
+    -- Store preloaded 64B tail vectors to finish [len - 64 .. len)
+    tail_a.store_unaligned_addr(builtin.math.wrapping_add(dst, bulk_end));
+    tail_b.store_unaligned_addr(builtin.math.wrapping_add(dst, bulk_end + 32usize));
+    dst
+}
+
+{-
+    Overlap-safe multi-tier SIMD/SWAR `memmove`.
+    Safety: `[src .. src + len)` must be readable and `[dst .. dst + len)` must be writable.
+-}
+pub unsafe fn flurry_memmove(dst: usize, src: usize, len: usize) -> usize {
+    return dst while len == 0usize or dst == src;
+    if len <= 32usize {
+        -- Reads all source bytes into registers before any store, so arbitrary overlap is safe.
+        copy_small_overlapping(dst, src, len);
+        return dst;
+    }
+    if len <= 64usize {
+        let tail_off = len - 32usize;
+        let v0 = u8x32.load_unaligned_addr(src);
+        let v1 = u8x32.load_unaligned_addr(builtin.math.wrapping_add(src, tail_off));
+        v0.store_unaligned_addr(dst);
+        v1.store_unaligned_addr(builtin.math.wrapping_add(dst, tail_off));
+        return dst;
+    }
+
+    -- Forward direction is safe whenever dst < src or ranges do not overlap.
+    let diff = builtin.math.wrapping_sub(dst, src);
+    if diff >= len {
+        return flurry_memcpy(dst, src, len);
+    }
+
+    -- Backward SIMD copy when `src < dst < src + len`: save leading 32B first,
+    -- sweep backwards in 32B chunks, then store the saved head.
+    let head_vec = u8x32.load_unaligned_addr(src);
+    var rem = len;
+    while rem > 32usize {
+        rem -= 32usize;
+        let v = u8x32.load_unaligned_addr(builtin.math.wrapping_add(src, rem));
+        v.store_unaligned_addr(builtin.math.wrapping_add(dst, rem));
+    }
+    head_vec.store_unaligned_addr(dst);
+    dst
+}
+
+{-
+    Multi-tier SWAR/SIMD `memset`.
+    Safety: `[dst .. dst + len)` must be valid writable memory.
+-}
+pub unsafe fn flurry_memset(dst: usize, val: u8, len: usize) -> usize {
+    return dst while len == 0usize;
+    let word = swar.splat_u8_u64(val);
+    when {
+        len == 1usize => {
+            builtin.mem.raw_write(dst, val);
+            return dst;
+        },
+        len <= 3usize => {
+            let h = word'bitvec[0..16].as(u16);
+            store_u16_u(dst, h);
+            builtin.mem.raw_write(builtin.math.wrapping_add(dst, len - 1usize), val);
+            return dst;
+        },
+        len <= 8usize => {
+            let w32 = word'bitvec[0..32].as(u32);
+            store_u32_u(dst, w32);
+            store_u32_u(builtin.math.wrapping_add(dst, len - 4usize), w32);
+            return dst;
+        },
+        len <= 16usize => {
+            store_u64_u(dst, word);
+            store_u64_u(builtin.math.wrapping_add(dst, len - 8usize), word);
+            return dst;
+        },
+        len <= 32usize => {
+            let v = u8x16.splat(val);
+            v.store_unaligned_addr(dst);
+            v.store_unaligned_addr(builtin.math.wrapping_add(dst, len - 16usize));
+            return dst;
+        },
+        else => {},
+    }
+
+    let v32 = u8x32.splat(val);
+    if len <= 64usize {
+        v32.store_unaligned_addr(dst);
+        v32.store_unaligned_addr(builtin.math.wrapping_add(dst, len - 32usize));
+        return dst;
+    }
+
+    var off: usize = 0usize;
+    let bulk_end = len - 64usize;
+    while off < bulk_end {
+        v32.store_unaligned_addr(builtin.math.wrapping_add(dst, off));
+        v32.store_unaligned_addr(builtin.math.wrapping_add(dst, off + 32usize));
+        off += 64usize;
+    }
+    v32.store_unaligned_addr(builtin.math.wrapping_add(dst, bulk_end));
+    v32.store_unaligned_addr(builtin.math.wrapping_add(dst, bulk_end + 32usize));
+    dst
+}
+
+{-
+    Multi-tier SIMD/SWAR lexicographical byte compare (`flurry_memcmp`).
+    Returns `< 0` if `a < b`, `0` if equal, `> 0` if `a > b`.
+-}
+pub unsafe fn flurry_memcmp(a: usize, b: usize, len: usize) -> i32 {
+    return 0i32 while len == 0usize or a == b;
+    var off: usize = 0usize;
+
+    -- 32-byte SIMD scan
+    while len - off >= 32usize {
+        let va = u8x32.load_unaligned_addr(builtin.math.wrapping_add(a, off));
+        let vb = u8x32.load_unaligned_addr(builtin.math.wrapping_add(b, off));
+        let neq = va.ne(vb);
+        if neq.first_set() is idx? do {
+            let ba = builtin.mem.raw_read(u8, builtin.math.wrapping_add(a, off + idx));
+            let bb = builtin.mem.raw_read(u8, builtin.math.wrapping_add(b, off + idx));
+            return ba.as(i32) - bb.as(i32);
+        }
+        off += 32usize;
+    }
+
+    -- 16-byte SIMD scan
+    if len - off >= 16usize {
+        let va = u8x16.load_unaligned_addr(builtin.math.wrapping_add(a, off));
+        let vb = u8x16.load_unaligned_addr(builtin.math.wrapping_add(b, off));
+        let neq = va.ne(vb);
+        if neq.first_set() is idx? do {
+            let ba = builtin.mem.raw_read(u8, builtin.math.wrapping_add(a, off + idx));
+            let bb = builtin.mem.raw_read(u8, builtin.math.wrapping_add(b, off + idx));
+            return ba.as(i32) - bb.as(i32);
+        }
+        off += 16usize;
+    }
+
+    -- 8-byte SWAR scan with trailing_zeros byte localization
+    if len - off >= 8usize {
+        let wa = load_u64_u(builtin.math.wrapping_add(a, off));
+        let wb = load_u64_u(builtin.math.wrapping_add(b, off));
+        let diff = builtin.math.bit_xor(wa, wb);
+        if diff != 0u64 {
+            let byte_idx = (diff.trailing_zeros() / 8u32).as(usize);
+            let ba = builtin.mem.raw_read(u8, builtin.math.wrapping_add(a, off + byte_idx));
+            let bb = builtin.mem.raw_read(u8, builtin.math.wrapping_add(b, off + byte_idx));
+            return ba.as(i32) - bb.as(i32);
+        }
+        off += 8usize;
+    }
+
+    while off < len {
+        let ba = builtin.mem.raw_read(u8, builtin.math.wrapping_add(a, off));
+        let bb = builtin.mem.raw_read(u8, builtin.math.wrapping_add(b, off));
+        if ba != bb {
+            return ba.as(i32) - bb.as(i32);
+        }
+        off += 1usize;
+    }
+    0i32
+}
+
+-- Safe slice wrappers for idiomatic Flurry consumers and tests.
+pub fn copy_slice(dst: Slice<u8>, src: Slice<u8>) -> bool {
+    return false while dst.len() < src.len();
+    return true while src.is_empty();
+    let _ = unsafe { flurry_memcpy(dst.ptr().addr(), src.ptr().addr(), src.len()) }
+    true
+}
+
+pub fn fill_slice(dst: Slice<u8>, val: u8) {
+    return while dst.is_empty();
+    let _ = unsafe { flurry_memset(dst.ptr().addr(), val, dst.len()) }
+}
+
+pub fn compare_slices(a: Slice<u8>, b: Slice<u8>) -> i32 {
+    let min_len = if a.len() < b.len() { a.len() } else { b.len() }
+    if min_len > 0usize {
+        let cmp = unsafe { flurry_memcmp(a.ptr().addr(), b.ptr().addr(), min_len) }
+        return cmp while cmp != 0i32;
+    }
+    when {
+        a.len() < b.len() => -1i32,
+        a.len() > b.len() => 1i32,
+        else => 0i32,
+    }
+}

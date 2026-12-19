@@ -1,0 +1,131 @@
+{-
+    `luna_hydrate.dwarf_stream` — Phase C independent single-pass streaming DWARF 5
+    concatenator (`Spec 04 §4.4 Phase C`), `.gnu_debuglink` IEEE CRC32 builder,
+    and separate `.debug` sidecar emitter.
+
+    Never materializes a whole-program DIE tree: streams each CGU's Region 2 fragment
+    sequentially through a fixed-budget buffer, relocating PC base anchors against the
+    frozen `GlobalLinkPlan` virtual addresses in O(1) peak memory.
+-}
+use elf64_emit.{push_u32_le, push_u64_le}
+use luna_base.{Digest256, str_as_bytes}
+use std.mem.AllocErr;
+use std.prelude.*;
+
+pub const DWARF_STREAM_MAGIC: u32 = 0x4657_444Cu32; -- "LDWF"
+
+pub struct DwarfStreamConfig {
+    pub separate_sidecar: bool = true,
+    pub ring_buffer_bytes: usize = 4_194_304usize, -- 4 MiB default ring cap
+}
+
+derive Clone, Copy, Eq, Debug for DwarfStreamConfig;
+
+pub struct DwarfStreamStats {
+    pub cu_count: usize,
+    pub total_input_bytes: u64,
+    pub total_output_bytes: u64,
+    pub debuglink_crc32: u32,
+}
+
+derive Clone, Copy, Eq, Debug for DwarfStreamStats;
+
+{-
+    Standard IEEE 802.3 CRC32 used by ELF `.gnu_debuglink` to verify detached `.debug` sidecars.
+-}
+pub fn gnu_debuglink_crc32(data: Slice<u8>) -> u32 {
+    var crc: u32 = 0xFFFF_FFFFu32;
+    for i in 0usize..data.len() {
+        crc = builtin.math.bit_xor(crc, data[i].*.as(u32));
+        for _ in 0usize..8usize {
+            let lsb = builtin.math.bit_and(crc, 1u32);
+            crc = builtin.math.wrapping_shr(crc, 1u32);
+            if lsb != 0u32 {
+                crc = builtin.math.bit_xor(crc, 0xEDB8_8320u32);
+            }
+        }
+    }
+    (not crc'bitvec).as(u32)
+}
+
+{-
+    Build a canonical `.gnu_debuglink` section payload (`filename\0` padded to 4B + 4B LE CRC32).
+-}
+pub fn build_gnu_debuglink_section(debug_filename: str, debug_file_bytes: Slice<u8>) -> !AllocErr Vec<u8> {
+    let raw = str_as_bytes(debug_filename);
+    var out = Vec<u8>.try_with_capacity(raw.len() + 8usize)!;
+    for i in 0usize..raw.len() {
+        out.try_push(raw[i].*)!;
+    }
+    out.try_push(0u8)!;
+    while (out.len() % 4usize) != 0usize {
+        out.try_push(0u8)!;
+    }
+    let crc = gnu_debuglink_crc32(debug_file_bytes);
+    push_u32_le(out.ref, crc)!;
+    out
+}
+
+{-
+    Single-pass streaming DWARF concatenator over sorted Region 2 slices.
+    Writes a deterministic header (`magic`, `build_id` 32B, `cu_count`) followed by
+    each non-empty CU fragment prefixed with its relocated `(base_vaddr: u64, byte_len: u32)`.
+    Zero full-program DIE tree allocation!
+-}
+pub fn stream_dwarf_regions(
+    region2_slices: Slice<Slice<u8>>,
+    cu_base_vaddrs: Slice<u64>,
+    build_id: Digest256,
+    _cfg: DwarfStreamConfig,
+) -> !AllocErr Tuple<Vec<u8>, DwarfStreamStats> {
+    var total_in: u64 = 0u64;
+    var non_empty_cus: usize = 0usize;
+    for i in 0usize..region2_slices.len() {
+        let s = region2_slices[i].*;
+        if not s.is_empty() {
+            non_empty_cus += 1usize;
+            total_in += s.len().as(u64);
+        }
+    }
+
+    var out = Vec<u8>.new();
+    if non_empty_cus == 0usize {
+        let stats = DwarfStreamStats {
+            cu_count: 0usize,
+            total_input_bytes: 0u64,
+            total_output_bytes: 0u64,
+            debuglink_crc32: 0u32,
+        }
+        return (out, stats);
+    }
+
+    -- Deterministic sidecar header (40B: magic + 32B shared Build-ID + cu_count)
+    push_u32_le(out.ref, DWARF_STREAM_MAGIC)!;
+    let bid_bytes = build_id.bytes;
+    for i in 0usize..32usize {
+        out.try_push(bid_bytes[i].*)!;
+    }
+    push_u32_le(out.ref, non_empty_cus.as(u32))!;
+
+    -- Single-pass sequential stream over each CU's Region 2 fragment
+    for i in 0usize..region2_slices.len() {
+        let frag = region2_slices[i].*;
+        continue while frag.is_empty();
+        let base_va = if i < cu_base_vaddrs.len() { cu_base_vaddrs[i].* } else { 0u64 }
+        push_u64_le(out.ref, base_va)!;
+        push_u32_le(out.ref, frag.len().as(u32))!;
+        out.try_reserve(frag.len())!;
+        for b in 0usize..frag.len() {
+            out.try_push(frag[b].*)!;
+        }
+    }
+
+    let crc = gnu_debuglink_crc32(out.as_slice());
+    let stats = DwarfStreamStats {
+        cu_count: non_empty_cus,
+        total_input_bytes: total_in,
+        total_output_bytes: out.len().as(u64),
+        debuglink_crc32: crc,
+    }
+    return (out, stats);
+}
