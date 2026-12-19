@@ -52,6 +52,15 @@ impl Drop for TempCaseDir {
     }
 }
 
+fn with_large_stack<F: FnOnce() + Send + 'static>(f: F) {
+    std::thread::Builder::new()
+        .stack_size(32 * 1024 * 1024)
+        .spawn(f)
+        .expect("spawn test thread")
+        .join()
+        .unwrap_or_else(|e| std::panic::resume_unwind(e));
+}
+
 fn check_case(dir: &Path, name: &str, src: &str) -> (usize, String) {
     let path = dir.join(format!("{name}.fl"));
     fs::write(&path, src).unwrap();
@@ -257,4 +266,262 @@ fn main() -> i32 {
         &build_and_run_output(dir.path(), "underinit", underinit_src, OptimizationLevel::O0),
         "0240 underinit trap",
     );
+}
+
+/// Issue #0249: `Slice` and `Array` in-place element mutators (`swap`,
+/// `swap_with_slice`, `reverse`, `rotate_left`, `rotate_right`,
+/// `copy_from_slice`, `sort*`, `select_nth_unstable`) must declare
+/// `outcomes ... kill(...)` so live interior enum payload views are rejected
+/// with `E7302`.
+#[test]
+fn issue_0249_slice_and_array_mutators_kill_views() {
+    with_large_stack(|| {
+    let dir = TempCaseDir::new("0249");
+
+    let cases: &[(&str, &str)] = &[
+        (
+            "slice_swap",
+            r#"
+enum TagPtr { num(usize), ptr(*u64) }
+fn main() -> i32 {
+    var x: u64 = 42u64;
+    var arr = [TagPtr.num(0x4141414141414141usize), TagPtr.ptr(x.ref)];
+    var s = arr.as_slice();
+    arr[1] match {
+        TagPtr.ptr(q) => {
+            let _ = s.swap(0usize, 1usize);
+            return q.*.*.as(i32);
+        },
+        TagPtr.num(_) => return 0,
+    }
+}
+"#,
+        ),
+        (
+            "array_swap",
+            r#"
+enum TagPtr { num(usize), ptr(*u64) }
+fn main() -> i32 {
+    var x: u64 = 42u64;
+    var arr = [TagPtr.num(0x4141414141414141usize), TagPtr.ptr(x.ref)];
+    arr[1] match {
+        TagPtr.ptr(q) => {
+            let _ = arr.swap(0usize, 1usize);
+            return q.*.*.as(i32);
+        },
+        TagPtr.num(_) => return 0,
+    }
+}
+"#,
+        ),
+        (
+            "slice_reverse",
+            r#"
+enum TagPtr { num(usize), ptr(*u64) }
+fn main() -> i32 {
+    var x: u64 = 42u64;
+    var arr = [TagPtr.num(0x4141414141414141usize), TagPtr.ptr(x.ref)];
+    var s = arr.as_slice();
+    arr[1] match {
+        TagPtr.ptr(q) => {
+            s.reverse();
+            return q.*.*.as(i32);
+        },
+        TagPtr.num(_) => return 0,
+    }
+}
+"#,
+        ),
+        (
+            "array_reverse",
+            r#"
+enum TagPtr { num(usize), ptr(*u64) }
+fn main() -> i32 {
+    var x: u64 = 42u64;
+    var arr = [TagPtr.num(0x4141414141414141usize), TagPtr.ptr(x.ref)];
+    arr[1] match {
+        TagPtr.ptr(q) => {
+            arr.reverse();
+            return q.*.*.as(i32);
+        },
+        TagPtr.num(_) => return 0,
+    }
+}
+"#,
+        ),
+        (
+            "slice_rotate_left",
+            r#"
+enum TagPtr { num(usize), ptr(*u64) }
+fn main() -> i32 {
+    var x: u64 = 42u64;
+    var arr = [TagPtr.num(0x4141414141414141usize), TagPtr.ptr(x.ref)];
+    var s = arr.as_slice();
+    arr[1] match {
+        TagPtr.ptr(q) => {
+            s.rotate_left(1usize);
+            return q.*.*.as(i32);
+        },
+        TagPtr.num(_) => return 0,
+    }
+}
+"#,
+        ),
+        (
+            "slice_rotate_right",
+            r#"
+enum TagPtr { num(usize), ptr(*u64) }
+fn main() -> i32 {
+    var x: u64 = 42u64;
+    var arr = [TagPtr.num(0x4141414141414141usize), TagPtr.ptr(x.ref)];
+    var s = arr.as_slice();
+    arr[1] match {
+        TagPtr.ptr(q) => {
+            s.rotate_right(1usize);
+            return q.*.*.as(i32);
+        },
+        TagPtr.num(_) => return 0,
+    }
+}
+"#,
+        ),
+        (
+            "slice_swap_with_slice_lhs",
+            r#"
+enum TagPtr { num(usize), ptr(*u64) }
+fn main() -> i32 {
+    var x: u64 = 42u64;
+    var a = [TagPtr.ptr(x.ref)];
+    var b = [TagPtr.num(0x4141414141414141usize)];
+    var sa = a.as_slice();
+    var sb = b.as_slice();
+    a[0] match {
+        TagPtr.ptr(q) => {
+            let _ = sa.swap_with_slice(sb.ref);
+            return q.*.*.as(i32);
+        },
+        TagPtr.num(_) => return 0,
+    }
+}
+"#,
+        ),
+        (
+            "slice_swap_with_slice_rhs",
+            r#"
+enum TagPtr { num(usize), ptr(*u64) }
+fn main() -> i32 {
+    var x: u64 = 42u64;
+    var a = [TagPtr.num(0x4141414141414141usize)];
+    var b = [TagPtr.ptr(x.ref)];
+    var sa = a.as_slice();
+    var sb = b.as_slice();
+    b[0] match {
+        TagPtr.ptr(q) => {
+            let _ = sa.swap_with_slice(sb.ref);
+            return q.*.*.as(i32);
+        },
+        TagPtr.num(_) => return 0,
+    }
+}
+"#,
+        ),
+        (
+            "slice_copy_from_slice",
+            r#"
+enum TagPtr { num(usize), ptr(*u64) }
+derive Clone, Copy for TagPtr;
+fn main() -> i32 {
+    var x: u64 = 42u64;
+    var a = [TagPtr.ptr(x.ref)];
+    var b = [TagPtr.num(0x4141414141414141usize)];
+    var sa = a.as_slice();
+    var sb = b.as_slice();
+    a[0] match {
+        TagPtr.ptr(q) => {
+            let _ = sa.copy_from_slice(sb);
+            return q.*.*.as(i32);
+        },
+        TagPtr.num(_) => return 0,
+    }
+}
+"#,
+        ),
+        (
+            "slice_sort_unstable_by",
+            r#"
+enum TagPtr { num(usize), ptr(*u64) }
+fn main() -> i32 {
+    var x: u64 = 42u64;
+    var arr = [TagPtr.num(0x4141414141414141usize), TagPtr.ptr(x.ref)];
+    var s = arr.as_slice();
+    arr[1] match {
+        TagPtr.ptr(q) => {
+            s.sort_unstable_by(|_a: *TagPtr, _b: *TagPtr| -> Order { .greater });
+            return q.*.*.as(i32);
+        },
+        TagPtr.num(_) => return 0,
+    }
+}
+"#,
+        ),
+        (
+            "slice_sort_by",
+            r#"
+enum TagPtr { num(usize), ptr(*u64) }
+fn main() -> i32 {
+    var x: u64 = 42u64;
+    var arr = [TagPtr.num(0x4141414141414141usize), TagPtr.ptr(x.ref)];
+    var s = arr.as_slice();
+    arr[1] match {
+        TagPtr.ptr(q) => {
+            s.sort_by(|_a: *TagPtr, _b: *TagPtr| -> Order { .greater });
+            return q.*.*.as(i32);
+        },
+        TagPtr.num(_) => return 0,
+    }
+}
+"#,
+        ),
+    ];
+
+    for (name, src) in cases {
+        let (errs, diag) = check_case(dir.path(), name, src);
+        assert!(
+            errs > 0 && diag.contains("E7302"),
+            "case `{name}`: expected E7302 invalidation, got errs={errs}:\n{diag}"
+        );
+    }
+
+    // Positive end-to-end check at O0 and O2: normal mutation without stale views.
+    let ok_src = r#"
+fn main() -> i32 {
+    var arr = [3i32, 1i32, 4i32, 2i32];
+    let _ = arr.swap(0usize, 1usize);
+    arr.reverse();
+    var s = arr.as_slice();
+    s.rotate_left(1usize);
+    s.rotate_right(1usize);
+    s.sort();
+    var other = [10i32, 20i32, 30i32, 40i32];
+    var s2 = other.as_slice();
+    let _ = s.swap_with_slice(s2.ref);
+    let _ = s.copy_from_slice(s2);
+    s.sort_unstable();
+    let mid = s.select_nth_unstable(2usize);
+    let ok = mid match {
+        (_, p, _)? => p.* == 3i32,
+        null => false,
+    };
+    if ok { 0 } else { 1 }
+}
+"#;
+    assert_exit_zero(
+        &build_and_run_output(dir.path(), "ok_o0", ok_src, OptimizationLevel::O0),
+        "0249 ok O0",
+    );
+    assert_exit_zero(
+        &build_and_run_output(dir.path(), "ok_o2", ok_src, OptimizationLevel::O2),
+        "0249 ok O2",
+    );
+    });
 }

@@ -244,7 +244,10 @@ impl Array<T, N> where T, N: usize {
         buf.into_array()
     }
 
-    pub fn swap(*self, i: usize, j: usize) -> ?void {
+    pub fn swap(*self, i: usize, j: usize) -> ?void
+    where
+        outcomes modify(self) and kill(self.*'cell) and system(),
+    {
         if i >= N or j >= N {
             return null;
         }
@@ -257,7 +260,10 @@ impl Array<T, N> where T, N: usize {
         ()
     }
 
-    pub fn reverse(*self) {
+    pub fn reverse(*self)
+    where
+        outcomes modify(self) and kill(self.*'cell) and system(),
+    {
         var lo: usize = 0;
         var hi: usize = N;
         let base = unsafe { self.as_mut_ptr() }

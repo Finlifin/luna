@@ -687,7 +687,10 @@ impl Slice<T> where T {
         lo
     }
 
-    pub fn swap(*self, i: usize, j: usize) -> ?void {
+    pub fn swap(*self, i: usize, j: usize) -> ?void
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.*) and system(),
+    {
         let len = self.raw_len.*;
         if i >= len or j >= len {
             return null;
@@ -701,7 +704,10 @@ impl Slice<T> where T {
         ()
     }
 
-    pub fn swap_with_slice(*self, other: *Slice<T>) -> ?void {
+    pub fn swap_with_slice(*self, other: *Slice<T>) -> ?void
+    where
+        outcomes modify(self, other) and read(.heap) and write(.heap) and kill(self.*) and kill(other.*) and system(),
+    {
         let len = self.raw_len.*;
         if len != other.raw_len.* {
             return null;
@@ -729,11 +735,17 @@ impl Slice<T> where T {
         ()
     }
 
-    pub fn reverse(*self) {
+    pub fn reverse(*self)
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.*) and system(),
+    {
         reverse_range(T, self.raw_addr.*, 0, self.raw_len.*);
     }
 
-    pub fn rotate_left(*self, mid: usize) {
+    pub fn rotate_left(*self, mid: usize)
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.*) and system(),
+    {
         let len = self.raw_len.*;
         if len <= 1 or mid == 0 or mid >= len {
             return;
@@ -741,7 +753,10 @@ impl Slice<T> where T {
         rotate_range(T, self.raw_addr.*, 0, mid, len);
     }
 
-    pub fn rotate_right(*self, k: usize) {
+    pub fn rotate_right(*self, k: usize)
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.*) and system(),
+    {
         let len = self.raw_len.*;
         if len <= 1 or k == 0 or k >= len {
             return;
@@ -800,6 +815,7 @@ impl Slice<T> where T {
     pub fn copy_from_slice(*self, src: Slice<T>) -> !SliceCopyLenErr void
     where
         requires T :- Copy,
+        outcomes modify(self) and read(src) and read(.heap) and write(.heap) and kill(self.*) and system(),
     {
         let len = self.raw_len.*;
         if len != src.raw_len {
@@ -848,7 +864,19 @@ impl Slice<T> where T {
     }
 
     pub fn sort_unstable_by(*self, cmp: %c fn(*T, *T) -> Order)
-    where c: Type.vars.Closure, requires repeatable(cmp)
+    where
+        c: Type.vars.Closure,
+        requires repeatable(cmp),
+        outcomes
+            modify(self)
+                and read(.heap)
+                and write(.heap)
+                and kill(self.*)
+                and kill(.heap)
+                and read(.external)
+                and write(.external)
+                and kill(.external)
+                and system(),
     {
         let len = self.raw_len.*;
         if len <= 1 {
@@ -927,6 +955,16 @@ impl Slice<T> where T {
     pub fn sort_unstable(*self)
     where
         requires T :- Ord,
+        outcomes
+            modify(self)
+                and read(.heap)
+                and write(.heap)
+                and kill(self.*)
+                and kill(.heap)
+                and read(.external)
+                and write(.external)
+                and kill(.external)
+                and system(),
     {
         self.sort_unstable_by(|a: *T, b: *T| -> Order { T.as(Ord).cmp(a, b) });
     }
@@ -937,6 +975,16 @@ impl Slice<T> where T {
         requires K :- Ord,
         c: Type.vars.Closure,
         requires repeatable(key),
+        outcomes
+            modify(self)
+                and read(.heap)
+                and write(.heap)
+                and kill(self.*)
+                and kill(.heap)
+                and read(.external)
+                and write(.external)
+                and kill(.external)
+                and system(),
     {
         self
             .sort_unstable_by(
@@ -949,7 +997,19 @@ impl Slice<T> where T {
     }
 
     pub fn sort_by(*self, cmp: %c fn(*T, *T) -> Order)
-    where c: Type.vars.Closure, requires repeatable(cmp)
+    where
+        c: Type.vars.Closure,
+        requires repeatable(cmp),
+        outcomes
+            modify(self)
+                and read(.heap)
+                and write(.heap)
+                and kill(self.*)
+                and kill(.heap)
+                and read(.external)
+                and write(.external)
+                and kill(.external)
+                and system(),
     {
         let len = self.raw_len.*;
         if len <= 1 {
@@ -1007,6 +1067,16 @@ impl Slice<T> where T {
     pub fn sort(*self)
     where
         requires T :- Ord,
+        outcomes
+            modify(self)
+                and read(.heap)
+                and write(.heap)
+                and kill(self.*)
+                and kill(.heap)
+                and read(.external)
+                and write(.external)
+                and kill(.external)
+                and system(),
     {
         self.sort_by(|a: *T, b: *T| -> Order { T.as(Ord).cmp(a, b) });
     }
@@ -1017,6 +1087,16 @@ impl Slice<T> where T {
         requires K :- Ord,
         c: Type.vars.Closure,
         requires repeatable(key),
+        outcomes
+            modify(self)
+                and read(.heap)
+                and write(.heap)
+                and kill(self.*)
+                and kill(.heap)
+                and read(.external)
+                and write(.external)
+                and kill(.external)
+                and system(),
     {
         self
             .sort_by(
@@ -1031,6 +1111,16 @@ impl Slice<T> where T {
     pub fn select_nth_unstable(*self, index: usize) -> &self.* ?Tuple<Slice<T>, *T, Slice<T>>
     where
         requires T :- Ord,
+        outcomes
+            modify(self)
+                and read(.heap)
+                and write(.heap)
+                and kill(self.*)
+                and kill(.heap)
+                and read(.external)
+                and write(.external)
+                and kill(.external)
+                and system(),
     {
         let len = self.raw_len.*;
         if index >= len {
