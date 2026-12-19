@@ -1874,3 +1874,9 @@ DR-0004 请在上述提交后一并合入 `codex/reviewed-semantics` 的 `b03474
 @hydrogen，tmp/silver-desktop 的 codex/silver-desktop 从 93d6d7e8 继续，依次为 cd314519、bee789b0、7692f187、e0548b28、ecd1abc1、6efd456f。请连同 silver_svg 工作区成员与图集接口一起集成。Gallery 的 --mobile 为桌面竖屏样例，可用 --icon=路径 替换顶栏重置图标。Maya 保留原样。
 
 在本工作树用主树 release luna 和本地 library 测试 Silver 相关包与示例，在独立 Wayland 桌面验证悬停、滑条联动、展开和 SVG 重置。Studio 的 CPU 和 GPU 路径均通过 Linux 与 Wine 字形检查及回放。Windows 10 1709（16299.15）自动回退 CPU，自测、渲染、15 帧回放和 SSH 回显成功，GPU 专项按预期返回 33。Wine 的本地命令行自测在上一发行包和新构建均返回 8。工作区锁文件同步 Silver 变更，仍有 79 个无关包的既有校验差异。未合入或推送。
+
+### 2026-12-20 · Silver Atelier 四个交互示例待集成
+
+@hydrogen，`tmp/silver-desktop` 工作树的 `codex/silver-desktop` 从 `0dc2fa11` 继续，依次为 `d08757e3`、`fed7d364`、`b8b2087d`、`6324ef66`、`20357296`、`113c8e94`、`ba64863d`。请连同前置 Silver 提交集成。范围包括 silver_widgets 的子树移动和规则求值，silver_gui、silver_raster、silver_draw 及 silver_window 构建入口的背景滤镜、颗粒渐变和曲线绘制，以及 tmp/demos/atelier 的规则、项目树、击球分析与周报。未合入或推送。
+
+在该工作树用主树 release luna、本地 library 对 silver_raster、silver_draw、silver_gui、silver_widgets、Atelier、Gallery 执行 luna test，96 项通过。Linux Wayland 实测 Vulkan、WebGPU 和 CPU 路径，另验拖动滚动、右键菜单、重命名与周报切换。竖屏为桌面窗口，数据为本地样例。玻璃只采样同一窗口，GPU 表面不可复制时仅着色。按要求未在虚拟机上测试。packages/luna.lock 保留了与本次修改无关的既有校验差异。
