@@ -3241,6 +3241,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
             active_local_direct_aborts: Vec::new(),
             active_dp_drop_frames: Vec::new(),
             capturing_resume: None,
+            enclosing_unconsumed_ks: smallvec::SmallVec::new(),
             direct_resume: None,
             active_wild_drops: PatternDropState::default(),
             osdc_frame: None,
@@ -3458,6 +3459,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     active_local_direct_aborts: Vec::new(),
                     active_dp_drop_frames: Vec::new(),
                     capturing_resume: None,
+                    enclosing_unconsumed_ks: smallvec::SmallVec::new(),
                     direct_resume: None,
                     active_wild_drops: PatternDropState::default(),
                     osdc_frame: None,
@@ -3637,6 +3639,19 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     }
                 });
 
+                let mut hdl_enclosing_ks: smallvec::SmallVec<[(LlvmValId, LocalIdx); 2]> =
+                    smallvec::SmallVec::with_capacity(hdl.enclosing_unconsumed_k_specs.len());
+                for &(idx, k_loc) in &hdl.enclosing_unconsumed_k_specs {
+                    let kgep = self.sink.build_struct_gep(
+                        hdl.env_frame_ty,
+                        env_ptr,
+                        idx,
+                        "eff_unk_gep",
+                    );
+                    let k_slot = self.sink.build_load(ptr_ty, kgep, "eff_unk_slot");
+                    hdl_enclosing_ks.push((k_slot, k_loc));
+                }
+
                 let is_void_ret = self.is_void_term(hdl.ret_term);
                 let mut hdl_ctx = FnEmitCtx {
                     func: hdl_fn,
@@ -3672,6 +3687,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     active_local_direct_aborts: Vec::new(),
                     active_dp_drop_frames: Vec::new(),
                     capturing_resume: None,
+                    enclosing_unconsumed_ks: hdl_enclosing_ks,
                     direct_resume: Some(DirectResumeCtx {
                         is_void: is_void_ret,
                         self_aborted_slot: aborted_slot,
@@ -3995,6 +4011,19 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     }
                 });
 
+                let mut body_enclosing_ks: smallvec::SmallVec<[(LlvmValId, LocalIdx); 2]> =
+                    smallvec::SmallVec::with_capacity(cap_body.enclosing_unconsumed_k_specs.len());
+                for &(idx, k_loc) in &cap_body.enclosing_unconsumed_k_specs {
+                    let kgep = self.sink.build_struct_gep(
+                        cap_body.env_frame_ty,
+                        env_ptr,
+                        idx,
+                        "cap_body_unk_gep",
+                    );
+                    let k_slot = self.sink.build_load(ptr_ty, kgep, "cap_body_unk_slot");
+                    body_enclosing_ks.push((k_slot, k_loc));
+                }
+
                 let mut body_ctx = FnEmitCtx {
                     func: body_fn,
                     unit,
@@ -4028,6 +4057,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     active_local_direct_aborts: Vec::new(),
                     active_dp_drop_frames: Vec::new(),
                     capturing_resume: None,
+                    enclosing_unconsumed_ks: body_enclosing_ks,
                     direct_resume: None,
                     active_wild_drops: PatternDropState::default(),
                     osdc_frame: None,
@@ -4208,6 +4238,19 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     }
                 });
 
+                let mut cap_enclosing_ks: smallvec::SmallVec<[(LlvmValId, LocalIdx); 2]> =
+                    smallvec::SmallVec::with_capacity(cap_hdl.enclosing_unconsumed_k_specs.len());
+                for &(idx, k_loc) in &cap_hdl.enclosing_unconsumed_k_specs {
+                    let kgep = self.sink.build_struct_gep(
+                        cap_hdl.env_frame_ty,
+                        outer_env_frame,
+                        idx,
+                        "cap_unk_gep",
+                    );
+                    let k_slot = self.sink.build_load(ptr_ty, kgep, "cap_unk_slot");
+                    cap_enclosing_ks.push((k_slot, k_loc));
+                }
+
                 let mut hdl_ctx = FnEmitCtx {
                     func: hdl_fn,
                     unit,
@@ -4241,6 +4284,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     active_local_direct_aborts: Vec::new(),
                     active_dp_drop_frames: Vec::new(),
                     capturing_resume: None,
+                    enclosing_unconsumed_ks: cap_enclosing_ks,
                     direct_resume: None,
                     active_wild_drops: PatternDropState::default(),
                     osdc_frame: None,
@@ -4335,6 +4379,9 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                         ev_entry,
                         old_disabled,
                     });
+                    if let Some(kl) = k_local {
+                        hdl_ctx.enclosing_unconsumed_ks.push((unconsumed_k_slot, kl));
+                    }
                     if arm.guard.is_some() && !hdl_ctx.terminated {
                         let gv = self.emit_inst(&mut hdl_ctx, arm.guard)?;
                         if !hdl_ctx.terminated {
@@ -4350,6 +4397,9 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
 
                     if !hdl_ctx.terminated {
                         let arm_val = self.emit_inst(&mut hdl_ctx, arm.body)?;
+                        if k_local.is_some() {
+                            hdl_ctx.enclosing_unconsumed_ks.pop();
+                        }
                         hdl_ctx.capturing_resume = None;
                         if !hdl_ctx.terminated {
                             // Arm returned without tail-resuming: if `k` was NOT consumed/escaped,
@@ -4366,6 +4416,9 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                             hdl_ctx.terminated = true;
                         }
                     } else {
+                        if k_local.is_some() {
+                            hdl_ctx.enclosing_unconsumed_ks.pop();
+                        }
                         hdl_ctx.capturing_resume = None;
                     }
 
@@ -6546,12 +6599,12 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 self.emit_const_term_val(term, inst_ty, Some(&phys))
             }
             IirInstView::Local(l) => {
-                if let Some(cr) = &ctx.capturing_resume
-                    && cr.k_local == Some(l)
-                {
-                    let ptr_ty = self.sink.define_type(LlvmTypeDesc::Ptr);
-                    let null_p = self.sink.const_null(ptr_ty);
-                    self.sink.build_store(null_p, cr.unconsumed_k_slot);
+                for &(k_slot, k_loc) in &ctx.enclosing_unconsumed_ks {
+                    if k_loc == l {
+                        let ptr_ty = self.sink.define_type(LlvmTypeDesc::Ptr);
+                        let null_p = self.sink.const_null(ptr_ty);
+                        self.sink.build_store(null_p, k_slot);
+                    }
                 }
                 // Issue 0111: occurrence-typed `if x != null` narrows a local of slot type `?T`
                 // (`{ i1, T }`) to expression type `T`; GEP into the payload slot instead of
@@ -10319,13 +10372,20 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                         (None, None, None)
                     };
 
-                let (env_frame_ty, env_frame) = if has_lifted {
+                let (env_frame_ty, env_frame, enclosing_unconsumed_k_specs) = if has_lifted {
                     let mut frame_fields = vec![ptr_ty; outer_slot_count];
                     if nonlocal_tag_slot.is_some() {
                         frame_fields.push(ptr_ty);
                     }
                     if nonlocal_val_slot.is_some() {
                         frame_fields.push(ptr_ty);
+                    }
+                    let mut unk_specs: smallvec::SmallVec<[(u32, LocalIdx); 2]> =
+                        smallvec::SmallVec::with_capacity(ctx.enclosing_unconsumed_ks.len());
+                    for &(_, k_loc) in &ctx.enclosing_unconsumed_ks {
+                        let idx = frame_fields.len() as u32;
+                        frame_fields.push(ptr_ty);
+                        unk_specs.push((idx, k_loc));
                     }
                     if frame_fields.is_empty() {
                         frame_fields.push(ptr_ty);
@@ -10351,9 +10411,15 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                             self.sink.build_store(vslot, vgep);
                         }
                     }
-                    (eft, ef)
+                    for (&(k_slot, _), &(idx, _)) in
+                        ctx.enclosing_unconsumed_ks.iter().zip(unk_specs.iter())
+                    {
+                        let kgep = self.sink.build_struct_gep(eft, ef, idx, "eff_env_unk");
+                        self.sink.build_store(k_slot, kgep);
+                    }
+                    (eft, ef, unk_specs)
                 } else {
-                    (ptr_ty, self.sink.const_null(ptr_ty))
+                    (ptr_ty, self.sink.const_null(ptr_ty), smallvec::SmallVec::new())
                 };
 
                 // Saved Zero-TLS `EvEntry` pointers popped on exit (LIFO).
@@ -10538,6 +10604,8 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                                     outer_slot_count,
                                     hdl_env_ty,
                                     nonlocal_exit_spec: nonlocal_exit_spec.clone(),
+                                    enclosing_unconsumed_k_specs: enclosing_unconsumed_k_specs
+                                        .clone(),
                                     arms: hd.arms.clone(),
                                     initialized_locals: ctx.initialized_locals.clone(),
                                 });
@@ -10705,6 +10773,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                                 hdl_env_ty,
                                 outer_slot_count,
                                 nonlocal_exit_spec: nonlocal_exit_spec.clone(),
+                                enclosing_unconsumed_k_specs: enclosing_unconsumed_k_specs.clone(),
                                 outer_ev_fields,
                                 ev_ctx_fields,
                                 arms: hd.arms.clone(),
@@ -10832,6 +10901,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     env_frame_ty,
                     outer_slot_count,
                     nonlocal_exit_spec: nonlocal_exit_spec.clone(),
+                    enclosing_unconsumed_k_specs,
                     computation,
                     initialized_locals: ctx.initialized_locals.clone(),
                 });
@@ -11085,12 +11155,12 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     ctx.current_bb = done_bb;
                     return Ok(self.sink.const_null(inst_ty));
                 }
-                if let Some(cr) = &ctx.capturing_resume
-                    && cr.k_local == Some(local)
-                {
-                    let ptr_ty = self.sink.define_type(LlvmTypeDesc::Ptr);
-                    let null_p = self.sink.const_null(ptr_ty);
-                    self.sink.build_store(null_p, cr.unconsumed_k_slot);
+                for &(k_slot, k_loc) in &ctx.enclosing_unconsumed_ks {
+                    if k_loc == local {
+                        let ptr_ty = self.sink.define_type(LlvmTypeDesc::Ptr);
+                        let null_p = self.sink.const_null(ptr_ty);
+                        self.sink.build_store(null_p, k_slot);
+                    }
                 }
                 let fid = self.drop_callee(ctx.unit, drop_glue_idx)?;
                 let void_ty = self.sink.define_type(LlvmTypeDesc::Void);
@@ -17325,6 +17395,7 @@ struct PendingEffectHandler {
     hdl_env_ty: LlvmTypeId,
     outer_slot_count: usize,
     nonlocal_exit_spec: Option<NonLocalExitEnvSpec>,
+    enclosing_unconsumed_k_specs: smallvec::SmallVec<[(u32, LocalIdx); 2]>,
     /// Outer active evidence entries packed into `hdl_env` starting at field 2:
     /// `(op_key, is_direct_passing, first_field_idx)`.
     outer_ev_fields: Vec<((DeclId, u64), bool, u32)>,
@@ -17341,6 +17412,7 @@ struct PendingCapturingBody {
     env_frame_ty: LlvmTypeId,
     outer_slot_count: usize,
     nonlocal_exit_spec: Option<NonLocalExitEnvSpec>,
+    enclosing_unconsumed_k_specs: smallvec::SmallVec<[(u32, LocalIdx); 2]>,
     computation: IirId,
     initialized_locals: FxHashSet<LocalIdx>,
 }
@@ -17354,6 +17426,7 @@ struct PendingCapturingHandler {
     outer_slot_count: usize,
     hdl_env_ty: LlvmTypeId,
     nonlocal_exit_spec: Option<NonLocalExitEnvSpec>,
+    enclosing_unconsumed_k_specs: smallvec::SmallVec<[(u32, LocalIdx); 2]>,
     arms: Vec<crate::unit::IirMatchArm>,
     initialized_locals: FxHashSet<LocalIdx>,
 }
@@ -17609,6 +17682,11 @@ struct FnEmitCtx<'a> {
     active_local_direct_aborts: Vec<LocalDirectAbortCtx>,
     active_dp_drop_frames: Vec<ActiveDpDropFrame>,
     capturing_resume: Option<CapturingResumeCtx>,
+    /// Enclosing capturing handler `(unconsumed_k_slot, k_local)` pairs visible in this
+    /// scope (including inherited across nested lifted handlers/bodies). Any move (`Local`)
+    /// or `DropCall` of `k_local` clears `*unconsumed_k_slot = null` BEFORE moving/dropping
+    /// so the enclosing capturing handler and its OSDCU frame never double-abort `k` (#0167).
+    enclosing_unconsumed_ks: smallvec::SmallVec<[(LlvmValId, LocalIdx); 2]>,
     direct_resume: Option<DirectResumeCtx>,
     active_wild_drops: PatternDropState,
     /// OSDCU intrusive `DropNode` + compact `DropFrame` (present ONLY when this function has
