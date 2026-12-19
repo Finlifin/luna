@@ -181,6 +181,7 @@ impl Array<T, N> where T, N: usize {
     pub fn get(*self, index: usize) -> ?T
     where
         requires T :- Copy,
+        outcomes read(self),
     {
         if index < N {
             unsafe { raw.read(raw.ptr_add(self.as_ptr(), index)) }
@@ -189,7 +190,10 @@ impl Array<T, N> where T, N: usize {
         }
     }
 
-    pub fn get_ref(*self, index: usize) -> &self ?*T {
+    pub fn get_ref(*self, index: usize) -> &self ?*T
+    where
+        outcomes empty_effect(),
+    {
         if index < N {
             unsafe { raw.ptr_add(self.as_ptr(), index) }
         } else {
@@ -434,7 +438,10 @@ unsafe impl StableListPatternView for Array<T, N> where T :- Copy, N: usize {}
 impl Index<usize> for Array<T, N> where T, N: usize {
     assoc Output: Type = T;
 
-    fn index(*self, idx: usize) -> *T {
+    fn index(*self, idx: usize) -> *T
+    where
+        outcomes read(self),
+    {
         assumes idx < N;
         unsafe { raw.ptr_add(self.as_ptr(), idx) }
     }
