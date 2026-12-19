@@ -366,6 +366,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
+    requires separated(out, alloc),
     outcomes
         modify(out, A.as(Allocator).alloc_state_view(alloc)) and read(.heap) and write(.heap) and kill(out.buffer()) and kill(.heap) and system(),
 {

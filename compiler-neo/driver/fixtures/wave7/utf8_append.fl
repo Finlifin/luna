@@ -1,0 +1,19 @@
+use std.mem.ArenaAllocator;
+use std.string.String;
+use std.text.push_utf8_codepoint;
+
+pub fn main() -> i32 {
+    var plain = String<>.new();
+    if not push_utf8_codepoint(plain.ref, 65u32) {
+        return 1i32;
+    }
+    if push_utf8_codepoint(plain.ref, 0xd800u32) {
+        return 2i32;
+    }
+    var arena = ArenaAllocator<>.new();
+    var text = String<.A = ArenaAllocator<>, .allocator = arena.ref>.new();
+    if not push_utf8_codepoint(text.ref, 0x4e2du32).unwrap() {
+        return 3i32;
+    }
+    if plain.equals_str("A") and text.equals_str("中") { 42i32 } else { 4i32 }
+}
