@@ -345,11 +345,11 @@ fn analyze(
                 continue;
             }
 
-            -- Never replace a missing private certificate with the
-            -- callee's declaration. Other modules use interface facts
-            -- and can still report independent checking failures.
-            if unavailable.contains(public_jobs[i].module.*) {
-                let needs_group = luna_verify.uses_local_summary(fc, public_jobs[i].decl.*)! {
+            -- Check the actual targets. A failed private group may be
+            -- used from another module in the very same package.
+            if not unavailable.is_empty() {
+                let needs_group = luna_verify
+                    .uses_local_summary(fc, public_jobs[i].decl.*, .unavailable = unavailable.as_slice())! {
                     _ => return error DriverErr.CompilationFailed,
                 }
                 continue while needs_group;
@@ -418,4 +418,53 @@ test failed_private_groups_do_not_hide_independent_interface_errors {
         let fixed = compiler.execute_semantic(.check_cmd, req).unwrap();
         std.panic.assert_eq(fixed.exit_code, 0i32);
     }
+}
+
+test package_private_effects_are_sealed_before_interface_checks {
+    let root = std.fmt.format("/tmp/luna-sealed-effects-{}", std.process.id());
+    let src = std.fmt.format("{}/src", root.as_str());
+    let manifest = std.fmt.format("{}/package.fl", root.as_str());
+    let entry = std.fmt.format("{}/lib.fl", src.as_str());
+    let provider = std.fmt.format("{}/helper.fl", src.as_str());
+    std.fs.create_dir_all(src.as_str()).unwrap();
+    std
+        .fs
+        .write_str(
+            manifest.as_str(),
+            "pub const PACKAGE = {name:\"sealed\",version:\"1.0.0\",entry:\"src/lib.fl\"}",
+        )
+        .unwrap();
+    let consumer =
+        "mod helper; use helper.inspect; "
+        "pub fn run(p:*u32)->u32 where outcomes read(p) { inspect(p) }";
+    std.fs.write_str(entry.as_str(), consumer).unwrap();
+    let req = requests.SemanticRequest { path: root.as_str() }
+    let sources =
+        [
+            "fn inspect(p:*u32)->u32 { p.* }",
+            "fn inspect(p:*u32)->u32 { p.* = 1u32; p.* }",
+            "pub fn inspect(p:*u32)->u32 { p.* }",
+            "fn inspect(p:*u32)->u32 { p.* }",
+        ];
+    let workers = [1u16, 4u16];
+    for i in 0usize..workers.len() {
+        var opts = requests.SessionOptions.default_options();
+        opts.jobs = workers[i].*;
+        var compiler = engine.DriverEngine<>.new(opts);
+        for j in 0usize..sources.len() {
+            std.fs.write_str(provider.as_str(), sources[j].*).unwrap();
+            let response = compiler.execute_semantic(.check_cmd, req).unwrap();
+            if j == 1usize or j == 2usize {
+                std.panic.assert_eq(response.exit_code, 1i32);
+                std.panic.assert_eq(response.diagnostics[0usize].code.number.*, 7301u16);
+            } else {
+                std.panic.assert_eq(response.exit_code, 0i32);
+            }
+        }
+    }
+    std.fs.remove_file(provider.as_str()).unwrap();
+    std.fs.remove_file(entry.as_str()).unwrap();
+    std.fs.remove_file(manifest.as_str()).unwrap();
+    std.fs.remove_dir(src.as_str()).unwrap();
+    std.fs.remove_dir(root.as_str()).unwrap();
 }

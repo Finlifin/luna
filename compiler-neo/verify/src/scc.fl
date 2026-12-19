@@ -117,7 +117,11 @@ struct PrivateGroup {
 
 -- Recovery only. Include nested and unreachable calls conservatively
 -- because the caller has no verified CFG yet.
-pub fn uses_local_summary(fc: *Fcu<>, owner: DeclId) -> !VerifyErr bool {
+pub fn uses_local_summary(
+    fc: *Fcu<>,
+    owner: DeclId,
+    .unavailable: ?Slice<usize> = null,
+) -> !VerifyErr bool {
     let guard = fc.decls.body(owner).ok_or(VerifyErr.CfgMalformed)!;
     let body = guard.view();
     let module = fc.decls.metadata(body.owner.*).ok_or(VerifyErr.CfgMalformed)!.module;
@@ -127,7 +131,11 @@ pub fn uses_local_summary(fc: *Fcu<>, owner: DeclId) -> !VerifyErr bool {
         let target? = call.callee else { continue; }
         continue while boundary(fc, target);
         let info = fc.decls.metadata(target).ok_or(VerifyErr.CfgMalformed)!;
-        return true while info.module == module;
+        if unavailable is failed? do {
+            return true while failed.contains(info.module.as(usize).ref);
+        } else {
+            return true while info.module == module;
+        }
     }
     false
 }

@@ -1,6 +1,7 @@
 {-
     Each recursive component reads the previous round's drafts. A private
-    callee outside this table is consulted only within its own module.
+    callee in another module is available to interface checks only after
+    the package's private verification groups have sealed.
     Public, imported and method declarations use signature data alone.
 -}
 use contracts.boundary;
@@ -332,6 +333,17 @@ struct Oracle {
     table: Vec<Draft> = Vec<Draft>.new(),
 }
 
+-- Never make a private fixed point depend on which other module ran
+-- first. Interface bodies run after the private publication barrier.
+fn published_scope(fc: *Fcu<>, caller: DeclId, callee: DeclId) -> !VerifyErr bool {
+    let a = fc.decls.metadata(caller).ok_or(VerifyErr.CfgMalformed)!;
+    let b = fc.decls.metadata(callee).ok_or(VerifyErr.CfgMalformed)!;
+    let same = a.module == b.module;
+    let owner? = fc.decls.source(caller) else { return same; }
+    let target? = fc.decls.source(callee) else { return same; }
+    owner.pkg == target.pkg and (same or boundary(fc, caller))
+}
+
 impl Oracle {
     fn resolve(*self, fc: *Fcu<>, caller: DeclId, id: DeclId) -> !VerifyErr Draft {
         -- An SCC draft contains concrete effects, not ordered callback
@@ -347,9 +359,7 @@ impl Oracle {
             return d;
         }
         if not boundary(fc, id) {
-            let a = fc.decls.metadata(caller).ok_or(VerifyErr.CfgMalformed)!;
-            let b = fc.decls.metadata(id).ok_or(VerifyErr.CfgMalformed)!;
-            if a.module == b.module {
+            if (published_scope(fc, caller, id)!) {
                 let cert = fc.certificate(id)! {
                     _ => return error VerifyErr.CfgMalformed,
                 }
