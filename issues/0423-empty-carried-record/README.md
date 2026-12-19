@@ -13,3 +13,11 @@
 [待迁移的 Vec 契约](vec-contract.patch) 同时暴露了四处 E7307，
 涉及 `snapshot_test` 的插入排序以及编译器的表达式交付与代码生成输入。
 修复空视图后需要分别核对复合值的来源。不得将未知来源当作空视图。
+
+[待迁移的 VecDeque 队尾契约](deque-contract.patch) 在全仓检查中同样
+暴露了 E7307。检查入口为
+`./target/release/luna check compiler-neo/fcu --sysroot library --no-cache`。
+`Scheduler.push` 的 `ReadyRoot` 包含拥有的观察记录向量和无捕获函数。
+在互斥锁保护的队列上调用 `push_back` 时，Stage‑0 无法证明该值与
+队列缓冲区分离。即使给外层入口增加分离前提，经过锁和字段投影后
+仍需证明来源。修复简单记录后，应当分别复核这一复合场景及其调用方。

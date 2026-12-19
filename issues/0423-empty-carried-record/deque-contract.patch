@@ -1,0 +1,16 @@
+diff --git a/library/std/collections/vec_deque.fl b/library/std/collections/vec_deque.fl
+index 22e8ee92f..a0cb015ae 100644
+--- a/library/std/collections/vec_deque.fl
++++ b/library/std/collections/vec_deque.fl
+@@ -208,4 +208,5 @@ where
+     pub fn try_push_back(*self, value: T) -> !AllocErr void
+     where
++        requires separated(self.buffer(), value'reach),
+         outcomes
+             modify(self, A.as(Allocator).alloc_state_view(alloc))
+@@ -237,4 +238,5 @@ where
+     pub fn push_back(*self, value: T) -> !DecideAllocErr(alloc) void
+     where
++        requires separated(self.buffer(), value'reach),
+         outcomes
+             modify(self, A.as(Allocator).alloc_state_view(alloc))
