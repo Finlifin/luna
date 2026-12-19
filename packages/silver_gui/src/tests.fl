@@ -2535,3 +2535,50 @@ test canvas_drag_threshold_is_logical_and_once_per_grab {
     check(surface.drag_candidate() == 42u32);
     check(surface.drag_candidate() matches null);
 }
+
+test stable_hover_and_reversible_visual_feedback {
+    let cfg = window_config { title: "Tint", width: 160u32, height: 60u32 }
+    let theme = Theme.silver_dark();
+    var app = SilverApp.new_wgpu_fallback(cfg, theme)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    let make = |x: f32| {
+        let control = button { "Click", tag: 93u32, width: 120px, height: 40px }# {
+            theme_ctx() => theme,
+        }
+        vbox { width: 160px, height: 60px, control.transition_visual(dsl.Visual.offset(x, 0.0f32)) }
+    }
+    let _ = app.render_tree(make(0.0f32), null)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    let layouts = app.layout_passes();
+    let edge = Vec2.new(0.25f32, 16.0f32);
+    let id? = app.hit_node(edge) else { builtin.control.runtime_abort(); }
+    app.set_motion_input(93u32, null);
+    app.step_feedback(0.008f32);
+    let faint = app.mounted[id.index()].highlight.*;
+    check(faint > 0.0f32 and faint < 0.46f32);
+    app.set_motion_input(93u32, 93u32);
+    app.step_feedback(0.016f32);
+    check(app.mounted[id.index()].highlight.* > faint);
+    app.set_motion_input(null, null);
+    for _ in 0usize..48usize {
+        app.step_feedback(0.008f32);
+        check(app.hit_test_tag(edge).contains(93u32));
+    }
+    check(app.feedback.len() == 0usize and app.layout_passes() == layouts);
+    let _ = app.render_tree(make(20.0f32), null)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    app.step_feedback(0.04f32);
+    let partial = app.mounted[id.index()].props.visual.x.*;
+    check(partial > 0.0f32 and partial < 20.0f32);
+    let _ = app.render_tree(make(0.0f32), null)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    app.step_feedback(0.02f32);
+    check(app.mounted[id.index()].props.visual.x.* < partial);
+    app.set_reduced_motion(true);
+    app.step_feedback(0.01f32);
+    check(app.feedback.len() == 0usize and app.mounted[id.index()].props.visual.x.* == 0.0f32);
+}

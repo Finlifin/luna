@@ -773,6 +773,7 @@ where
             }
             if
                 not present
+                    and app.feedback.len() == 0usize
                     and app.widths.len() == 0usize
                     and not queue.needs_frame()
                     and driver.vsync_waiter_count() == 0usize
@@ -805,6 +806,7 @@ where
                 return driver.finish_session(report("binding update", err))#;
             }
             return driver.finish_session(0i32)# while state.exiting.*;
+            app.step_feedback(dt);
             let _ = app.step_layout(dt)! {
                 err => return driver.finish_session(report("layout transition", err))#,
             }

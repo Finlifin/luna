@@ -138,6 +138,7 @@ pub struct BindingSet where M, S, A {
     cells: Vec<usize>,
     root: u64,
     rebuild: bool,
+    next_reduced: ?bool = null,
     next_colors: ?colors.ColorScheme,
     patch_target: ?silver_layout.NodeId,
     pending: bool,
@@ -497,6 +498,11 @@ where
     }
 
     -- Resolve defaults and bound children against the same theme in one flush.
+    pub fn set_reduced_motion(*self, reduced: bool) {
+        self.next_reduced.* = reduced;
+        self.refresh();
+    }
+
     pub fn set_colors(*self, scheme: colors.ColorScheme) {
         self.next_colors.* = scheme;
         self.refresh();
@@ -606,6 +612,9 @@ where
     {
         if self.scope.rebuild.* {
             let target? = app.bindings.get(self.scope.root.*) else { return error GuiErr.NotMounted; }
+            if self.scope.next_reduced.* is reduced? do {
+                app.set_reduced_motion(reduced);
+            }
             if self.scope.next_colors.* is scheme? do {
                 let next = app.theme().with_colors(scheme);
                 app.set_theme(next);

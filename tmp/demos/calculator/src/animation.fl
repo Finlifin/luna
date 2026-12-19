@@ -20,7 +20,7 @@ struct Motion {
 impl Motion {
     fn new() -> Self {
         Motion {
-            keys: InteractionSprings.new(KEY_COUNT, .hover_value = 0.32f32, .stiffness = demo_style.PRESS_K, .damping = demo_style.PRESS_D),
+            keys: InteractionSprings.new(KEY_COUNT, .hover_value = 0.0f32, .stiffness = demo_style.PRESS_K, .damping = demo_style.PRESS_D),
             intro: SpringState.at_rest(1.0f32),
             roll: SpringState.at_rest(0.0f32),
             reduced: false,

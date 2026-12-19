@@ -177,7 +177,10 @@ impl Gallery {
             .visit(page) => self.visit(page),
             .dark => self.dark.* = not self.dark.*,
             .color(index) => self.color.* = index,
-            .animate => self.animate.* = not self.animate.*,
+            .animate => {
+                self.animate.* = not self.animate.*;
+                scope.set_reduced_motion(not self.animate.*);
+            },
             .copy => self.copied.* = win.set_clipboard(self.page.*.example()),
             .reset => {
                 let page = self.page.*;
@@ -186,6 +189,7 @@ impl Gallery {
                 self.* = Gallery.new(name);
                 self.dark.* = dark;
                 self.visit(page);
+                scope.set_reduced_motion(not self.animate.*);
             },
             .toggle => self.enabled.* = not self.enabled.*,
             .mark => {

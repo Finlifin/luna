@@ -8,12 +8,7 @@ use std.prelude.*;
 impl Gallery {
     fn effects(*self, s: *Scope, p: Palette) -> #[theme_ctx] UiNode {
         let animate = self.animate.*;
-        let motions =
-            [
-                press_motion(),
-                Motion.new(.hover = Pose.new(.y = -12.0f32), .press = Pose.new(.y = 6.0f32)),
-                Motion.new(.hover = Pose.new(.opacity = 0.60f32), .press = Pose.new(.opacity = 0.32f32)),
-            ];
+        let motions = [press_motion(), Motion.new(.press = Pose.new(.y = -6.0f32)), Motion.new(.press = Pose.new(.opacity = 0.32f32))];
         let titles = ["Scale", "Lift", "Fade"];
         var targets = UiChildren.new();
         for i in 0usize..3usize {

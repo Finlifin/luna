@@ -375,7 +375,7 @@ impl CanvasView for Viewer {
         event match {
             .controls(hover, pressed) => {
                 let changed = self.hover.* != hover or self.pressed.* != pressed;
-                if changed and hover != null {
+                if self.pressed.* != pressed and pressed != null {
                     self.feedback.flash();
                 }
                 self.hover.* = hover;

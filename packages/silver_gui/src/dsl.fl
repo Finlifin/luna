@@ -168,6 +168,7 @@ pub struct UiProps {
     binding: ?u32,
     motion_slot: ?u32,
     visual: Visual,
+    transition_visual: bool = false,
     style: LayoutStyle,
     fill: ?FillStyle,
     text_color: ?LinearColor,
@@ -396,6 +397,15 @@ impl UiNode {
         item.props.interaction.disabled = not command.enabled;
         item.props.interaction.checked = command.checked;
         item
+    }
+
+    -- Tween between successive retained paint states in logical pixels.
+    -- No entry animation. Explicit motion slots retain ownership of Visual.
+    pub fn transition_visual(self, target: Visual) -> &self Self {
+        var node = self;
+        node.props.visual = target;
+        node.props.transition_visual = true;
+        node
     }
 
     pub fn motion(self, config: Motion) -> &self Self {

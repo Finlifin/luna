@@ -32,11 +32,10 @@ pub fn theme(.mode: SchemeMode = .dark) -> Theme {
     t
 }
 
--- Keep content hit boxes stationary. Only the compositor layer moves.
+-- Hover tint is supplied by SilverApp. Only deliberate presses move.
 pub pure fn press(.rail: bool = false) -> Motion {
     Motion
         .new(
-            .hover = if rail { Pose.new(.x = 2.0f32) } else { Pose.new(.y = -1.5f32, .scale = 1.018f32) },
             .press = Pose.new(.scale = if rail { 0.985f32 } else { 0.95f32 }),
             .transition = Transition.spring(demo_style.PRESS_K, demo_style.PRESS_D),
         )
@@ -55,7 +54,7 @@ pub fn interactive(node: UiNode, enabled: bool, .rail: bool = false) -> &node Ui
 test feedback {
     let motion = press();
     assert(motion.target(true, true).scale < 1.0f32);
-    assert(motion.target(true, false).y < 0.0f32);
+    assert(motion.target(true, false) == Pose.new());
     assert(motion.target(false, false) == Pose.new());
     assert(enter(1usize).delay > enter(0usize).delay);
     assert(press(.rail = true).target(true, false).scale == 1.0f32);

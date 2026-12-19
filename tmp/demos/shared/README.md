@@ -2,7 +2,7 @@
 
 Copyright (c) 2026 Finlifin · [MPL-2.0](../../../LICENSE)
 
-本轮试用范围是 tmp/demos。两个共享包都在这里，Silver 库的默认主题和公开接口保持原状。
+两个示例主题包都在 tmp/demos。Silver 的默认主题保持原状。DesktopSession 对可操作控件提供悬停和按下高亮，使用 motion_slot 的控件自行绘制反馈。UiNode.transition_visual 在状态变更时用 160 ms 过渡颜色和偏移，BindingSet.set_reduced_motion 可关闭过渡。
 
 - [style](style/src/lib.fl) 只存放颜色、圆角与弹簧参数。Studio 可以单独引用它。
 - [controls](controls/src/lib.fl) 根据阅读器的明暗配色生成主题，提供悬停、按压、分批入场与短暂变色反馈。自绘工具栏只对填色做动画，命中区域保持原位。
@@ -16,7 +16,7 @@ Copyright (c) 2026 Finlifin · [MPL-2.0](../../../LICENSE)
 | --- | --- | --- |
 | A 明暗配色与强调色 | Markdown 切换明暗和色调，再打开 Gallery | 正文、弱化标签、选中态和表面之间的对比度 |
 | B 按钮、导航和圆角 | SVG 打开多个文档，在播放器中播放和暂停 | 按钮层级、工具栏密度、当前标签 |
-| C 悬停与按压弹簧 | 连续按计算器数字键，切换 Gallery 的 Motion | 按下、移出、松开和连续触发时的响应 |
+| C 悬停高亮与按压反馈 | 连续按计算器数字键，切换 Gallery 的 Motion | 按下、移出、松开和连续触发时的响应 |
 | D 错峰入场、选中和通知反馈 | 打开 CSV，切换单元格和 Inspector。Studio 用 F6 切换焦点 | 反馈持续时间、收放过程中反向操作、静止后停止重绘 |
 | E 输入框与编辑快捷键 | 在 Gallery 输入中文。CSV 按 F2 编辑、Shift+Enter 换行。Maya 搜索 loop。Studio 用 Ctrl+F 查找 | 选区覆盖、撤销、重做、草稿与文档的历史隔离 |
 | F Markdown 阅读排版 | 对照中英文、代码块和长文档，切换明暗并跨段选择 | 正文 18 px、代码 15 px、最大内容宽度 712 px、内容留白 40 px |

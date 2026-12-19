@@ -270,7 +270,22 @@ pure fn props_visual_eq(a: UiProps, b: UiProps) -> bool {
 }
 
 -- ── Retained Node Metadata & SilverApp ───────────────────────────────────────
+struct VisualTween {
+    start: Visual,
+    end: Visual,
+    elapsed: f32 = 0.0f32,
+}
+
+struct Feedback {
+    index: usize,
+    tween: ?VisualTween = null,
+}
+
+derive Clone, Copy for VisualTween;
+derive Clone, Copy for Feedback;
+
 struct MountedNodeMeta {
+    highlight: f32 = 0.0f32,
     accessible_name: ?Box<String> = null,
     inks: InkSpans,
     scroll_x: f32,
@@ -329,6 +344,7 @@ impl WidthTrack {
 
 pub struct SilverApp {
     raster: RasterPort,
+    feedback: Vec<Feedback>,
     widths: Vec<WidthTrack>,
     frame_budget: u64,
     subscriptions_changed: bool,
@@ -423,6 +439,7 @@ impl SilverApp {
             feed_dirty: false,
             bindings: HashMap<u64, NodeId>.new(),
             pending_damage: null,
+            feedback: Vec<Feedback>.new(),
             widths: Vec<WidthTrack>.new(),
             pending_layout: false,
             surface_scale: 1.0f32,
@@ -533,6 +550,7 @@ impl SilverApp {
                 and read(.heap)
                 and write(.heap)
                 and kill(self.mounted.buffer())
+                and kill(self.feedback.buffer())
                 and kill(self.widths.buffer())
                 and kill(self.free_nodes.buffer())
                 and kill(self.bindings.buffer())
@@ -660,6 +678,7 @@ impl SilverApp {
                 and write(.heap)
                 and kill(.heap)
                 and kill(self.mounted.buffer())
+                and kill(self.feedback.buffer())
                 and kill(self.widths.buffer())
                 and kill(self.free_nodes.buffer())
                 and kill(self.bindings.buffer())
@@ -725,6 +744,7 @@ impl SilverApp {
                 and read(.heap)
                 and write(.heap)
                 and kill(self.mounted.buffer())
+                and kill(self.feedback.buffer())
                 and kill(self.widths.buffer())
                 and kill(self.free_nodes.buffer())
                 and kill(self.bindings.buffer())
@@ -818,6 +838,7 @@ impl SilverApp {
         self.scene.* = LayoutScene.new();
         self.scene.set_direction(self.direction.*);
         self.scene.set_scale_factor(metrics.scale_factor);
+        self.feedback.clear();
         self.widths.clear();
         self.focused.* = null;
         for i in 0usize..self.mounted.len() {
@@ -1132,6 +1153,7 @@ impl SilverApp {
                 and read(.heap)
                 and write(.heap)
                 and kill(self.mounted.buffer())
+                and kill(self.feedback.buffer())
                 and kill(self.widths.buffer())
                 and kill(self.free_nodes.buffer())
                 and kill(self.bindings.buffer())
@@ -1320,14 +1342,94 @@ impl SilverApp {
         let old_held = self.motion_held.*;
         self.motion_hover.* = hover;
         self.motion_held.* = held;
-        return while self.stream.spring_count() == 0usize;
         for i in 0usize..self.mounted.len() {
-            continue while self.mounted[i].group.* matches null;
-            let tag? = self.mounted[i].props.tag.* else { continue; }
-            if old_hover.contains(tag) or old_held.contains(tag) or hover.contains(tag) or held.contains(tag) {
+            let props = self.mounted[i].props.*;
+            let tag? = props.tag else { continue; }
+            continue while not (old_hover.contains(tag) or old_held.contains(tag) or hover.contains(tag) or held.contains(tag));
+            if self.mounted[i].group.* matches _? {
                 self.springs_dirty.* = true;
+            }
+
+            -- A custom Animator owns its own tint. Never change hit geometry
+            -- for the default feedback, including rows with tagged children.
+            continue while props.interaction.disabled or (props.motion_slot matches _?);
+            let role = self.role_of(self.mounted[i].layout_id.*);
+            continue while not role.activatable() and role != .slider and role != .text_field;
+            let _ = self.wake_feedback(i);
+        }
+    }
+
+    fn wake_feedback(*self, index: usize) -> usize {
+        for i in 0usize..self.feedback.len() {
+            return i while self.feedback[i].index.* == index;
+        }
+        self.feedback.push(Feedback { index: index });
+        self.feedback.len() - 1usize
+    }
+
+    fn cancel_feedback(*self, index: usize) {
+        for i in 0usize..self.feedback.len() {
+            if self.feedback[i].index.* == index {
+                let _ = self.feedback.swap_remove(i);
                 return;
             }
+        }
+    }
+
+    -- Only changing controls need a frame. A reversal
+    -- starts at the current shade, never at a fixed animation endpoint.
+    fn step_feedback(*self, dt: f32) {
+        var j = self.feedback.len();
+        while j > 0usize {
+            j -= 1usize;
+            let i = self.feedback[j].index.*;
+            let props = self.mounted[i].props.*;
+            var visual = props.visual;
+            if self.feedback[j].tween.* is anim? do {
+                var track = anim;
+                track.elapsed += dt.max(0.0f32);
+                visual = track.end;
+                if self.reduced_motion.* or track.elapsed >= 0.16f32 {
+                    self.feedback[j].tween.* = null;
+                } else {
+                    self.feedback[j].tween.* = track;
+                    let u = silver_draw.Ease.ease_out.sample(track.elapsed / 0.16f32);
+                    let a = track.start;
+                    let b = track.end;
+                    visual.x = a.x + (b.x - a.x) * u;
+                    visual.y = a.y + (b.y - a.y) * u;
+                    visual.inset = a.inset + (b.inset - a.inset) * u;
+                    if a.tint is src? do {
+                        if b.tint is dst? do {
+                            visual.tint = src.lerp_oklab(dst, u);
+                        }
+                    }
+                }
+            }
+            var target = 0.0f32;
+            if props.tag is tag? do {
+                if not props.interaction.disabled {
+                    if self.motion_held.*.contains(tag) {
+                        target = 1.0f32;
+                    } else if self.motion_hover.*.contains(tag) {
+                        target = 0.46f32;
+                    }
+                }
+            }
+            let current = self.mounted[i].highlight.*;
+            let speed = if target > current { 32.0f32 } else { 23.0f32 }
+            let delta = (target - current) * (dt.max(0.0f32) * speed).min(1.0f32);
+            var next = current + delta;
+            if self.reduced_motion.* or f32_abs(target - next) < 0.004f32 {
+                next = target;
+                if self.feedback[j].tween.* matches null {
+                    let _ = self.feedback.swap_remove(j);
+                }
+            }
+            continue while next == current and same_visual(props.visual, visual);
+            self.mounted[i].highlight.* = next;
+            self.mounted[i].props.visual.* = visual;
+            self.pending_damage.* = self.damage_for(self.mounted[i].layout_id.*, props, visual, self.pending_damage.*);
         }
     }
 
@@ -1669,6 +1771,7 @@ impl SilverApp {
         if self.focused.*.contains(id) {
             self.focused.* = null;
         }
+        self.cancel_feedback(id.index());
         self.release_motion(id.index());
         while self.scene.first_child(id) is child? do {
             self.unmount(child);
@@ -1756,6 +1859,9 @@ impl SilverApp {
         let kind_changed = self.mounted[idx].kind.* != node.kind;
         self.mounted[idx].kind.* = node.kind;
         let identity = node.identity();
+        if kind_changed or not opt_u32_eq(self.mounted[idx].props.tag.*, node.props.tag) or node.props.interaction.disabled {
+            self.mounted[idx].highlight.* = 0.0f32;
+        }
         self.mounted[idx].identity.* = identity;
         var needs_layout = kind_changed;
         var needs_paint = kind_changed;
@@ -1859,6 +1965,31 @@ impl SilverApp {
             needs_paint = true;
         }
         self.mounted[idx].props.* = node.props;
+        let continuous =
+            not kind_changed
+                and old_props.transition_visual
+                and node.props.transition_visual
+                and opt_u32_eq(old_props.tag, node.props.tag)
+                and not node.props.interaction.disabled
+                and (node.props.motion_slot matches null)
+                and not self.reduced_motion.*;
+        if continuous and not same_visual(old_props.visual, node.props.visual) {
+            let j = self.wake_feedback(idx);
+            let same = self.feedback[j].tween.* match {
+                t? => same_visual(t.end, node.props.visual),
+                null => false,
+            }
+            if not same {
+                self.feedback[j].tween.* = VisualTween { start: old_props.visual, end: node.props.visual }
+            }
+            self.mounted[idx].props.visual.* = old_props.visual;
+        } else if old_props.transition_visual or kind_changed or not opt_u32_eq(old_props.tag, node.props.tag) {
+            for j in 0usize..self.feedback.len() {
+                if self.feedback[j].index.* == idx {
+                    self.feedback[j].tween.* = null;
+                }
+            }
+        }
 
         (needs_layout, needs_paint, node.children)
     }
@@ -2359,6 +2490,26 @@ impl SilverApp {
             };
         }
 
+        let intensity = self.mounted[idx].highlight.*;
+        if intensity > 0.0f32 {
+            var flags = LayerFlags.standard();
+            flags.use_squircle = squircle;
+            let tone = t.accent.to_linear().lerp_oklab(t.text_primary, 0.36f32);
+            let edge = if radius > 0.0f32 { radius } else { t.button_radius.min(bounds.height * 0.5f32) }
+            self
+                .stream
+                .emit_quad(
+                    QuadPrimitive {
+                        bounds: rect,
+                        radii: CornerRadii.uniform(edge * scale),
+                        fill: FillStyle.solid(tone.with_alpha(0.17f32 * intensity)),
+                        border_width: 0.0f32,
+                        border_color: LinearColor.transparent(),
+                        flags: flags,
+                        spring_slot: local,
+                    },
+                );
+        }
         let txt = self.mounted[idx].text.as_str();
         if props.editing is editing? do {
             self.emit_editor(nid, rect, props, editing, local)!;

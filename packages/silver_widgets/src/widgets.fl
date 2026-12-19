@@ -1,7 +1,7 @@
 use silver_gui.ColorScheme;
 use silver_gui.colors.{foreground, readable}
 use silver_gui.style.linear_rgb;
-use silver_gui.{AlignItems, Appearance, JustifyContent, LogicalInsets, Motion, Pose, UiChildren, UiNode, button, hbox, label, theme_ctx, vbox}
+use silver_gui.{AlignItems, Appearance, LogicalInsets, Motion, Pose, UiChildren, UiNode, Visual, button, hbox, label, theme_ctx, vbox}
 use silver_layout.Dimension;
 use std.prelude.*;
 
@@ -69,6 +69,12 @@ pub struct Palette {
 derive Clone, Copy for Palette;
 
 pub pure fn px(n: f32) -> Dimension = Dimension.px(n.max(0.0f32));
+
+fn shade(rgb: u32, .x: f32 = 0.0f32) -> Visual {
+    var v = Visual.offset(x, 0.0f32);
+    v.tint = linear_rgb(rgb);
+    v
+}
 
 impl Palette {
     pub pure fn light() -> Self = Self.from_colors(ColorScheme.new(.light));
@@ -221,6 +227,7 @@ impl Palette {
             border_color: linear_rgb(edge),
             border_width: 1.5f32,
         }#
+            .transition_visual(shade(fill))
     }
 
     pub fn checkbox(self, title: str, state: Mark, width: f32) -> #[theme_ctx] UiNode {
@@ -251,7 +258,7 @@ impl Palette {
                 border_width: 1.8f32,
                 bg: linear_rgb(self.surface),
                 padding: 5.0f32,
-                hbox { width: 10px, height: 10px, radius: 5.0f32, bg: linear_rgb(fill) },
+                hbox { width: 10px, height: 10px, radius: 5.0f32, bg: linear_rgb(fill) }.transition_visual(shade(fill)),
             },
             self.text(title, width - 30.0f32, 32.0f32)#,
         }
@@ -260,16 +267,16 @@ impl Palette {
 
     pub fn toggle(self, on: bool) -> UiNode {
         let track = if on { self.accent } else { self.muted }
-        let side = if on { JustifyContent.end } else { JustifyContent.start }
         hbox {
             width: 44px,
             height: 24px,
             radius: 12.0f32,
             padding: 3.0f32,
             bg: linear_rgb(track),
-            justify_content: side,
-            hbox { width: 18px, height: 18px, radius: 9.0f32, bg: linear_rgb(self.on_accent) },
+            hbox { width: 18px, height: 18px, radius: 9.0f32, bg: linear_rgb(self.on_accent) }
+                .transition_visual(shade(self.on_accent, .x = on.select(20.0f32, 0.0f32))),
         }
+            .transition_visual(shade(track))
     }
 
     pub fn switch_row(self, title: str, on: bool, width: f32) -> #[theme_ctx] UiNode {
@@ -303,6 +310,7 @@ impl Palette {
             bg: linear_rgb(fill),
             color: linear_rgb(ink),
         }#
+            .transition_visual(shade(fill))
     }
 
     pub fn segment(self, title: str, selected: bool, width: f32, style: SegmentStyle) -> #[theme_ctx] UiNode {
@@ -315,7 +323,8 @@ impl Palette {
                 width: px(width),
                 height: 36px,
                 self.text(title, width, 34.0f32, .ink = ink, .align = 0.5f32)#,
-                hbox { width: px(width), height: 2px, bg: linear_rgb(if selected { ink } else { self.edge }) },
+                hbox { width: px(width), height: 2px, bg: linear_rgb(if selected { ink } else { self.edge }) }
+                    .transition_visual(shade(if selected { ink } else { self.edge })),
             }
         }
         let fill = if selected { self.surface } else { self.subtle }
@@ -330,6 +339,7 @@ impl Palette {
             radius: 7.0f32,
             font_px: 13u16,
         }#
+            .transition_visual(shade(fill))
     }
 
     pub fn rating(self, value: usize, count: usize, first_tag: u32) -> #[theme_ctx] UiNode {
@@ -405,7 +415,7 @@ impl Palette {
 }
 
 pub pure fn press_motion() -> Motion {
-    Motion.new(.hover = Pose.new(.scale = 1.035f32), .press = Pose.new(.scale = 0.94f32))
+    Motion.new(.press = Pose.new(.scale = 0.94f32))
 }
 
 impl Palette {
@@ -460,6 +470,7 @@ impl Palette {
             hbox { width: 7px, height: 7px, radius: 3.5f32, bg: linear_rgb(if selected { ink } else { self.edge }) },
             self.text(title, width - 47.0f32, 38.0f32, .ink = ink)#,
         }
+            .transition_visual(shade(bg))
     }
 
     pub fn swatch(self, color: u32, selected: bool) -> UiNode {
