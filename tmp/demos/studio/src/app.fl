@@ -76,9 +76,45 @@ fn letter(key: DesktopKey) -> u8 {
     }
 }
 
-fn edit(doc: *Editor, key: DesktopKey, mods: KeyMod) -> bool {
+fn edit(doc: *Editor, key: DesktopKey, mods: KeyMod, .single_line: bool = false) -> bool {
+    let selected = not doc.selection().empty();
+    let c = letter(key);
+    if key == DesktopKey.escape {
+        return doc.move_to(doc.selection().caret, false);
+    }
+    if not single_line {
+        if mods.ctrl and c == 108u8 {
+            let lines = doc.whole_lines();
+            return doc.select(lines.anchor, lines.caret);
+        }
+        let cmd: ?silver_editor.LineEdit = when {
+            mods.ctrl and c == 100u8 => .duplicate,
+            mods.ctrl and mods.shift and c == 107u8 => .remove,
+            mods.ctrl and c == 47u8 => .toggle_comment,
+            (mods.ctrl and c == 91u8) or (mods.shift and key == DesktopKey.tab) => .outdent,
+            (mods.ctrl and c == 93u8) or (selected and key == DesktopKey.tab) => .indent,
+            else => null,
+        }
+        if cmd is action? do {
+            doc.edit_lines(action)! {
+                _ => return false,
+            }
+            return true;
+        }
+    }
+    if mods.alt or mods.ctrl {
+        if key == DesktopKey.left or key == DesktopKey.right {
+            doc.navigate(if key == DesktopKey.left { Move.word_left } else { Move.word_right }, .selecting = mods.shift);
+            return true;
+        }
+        if key == DesktopKey.backspace or key == DesktopKey.delete {
+            doc.erase(.backward = key == DesktopKey.backspace, .word = true)! {
+                _ => return false,
+            }
+            return true;
+        }
+    }
     if mods.ctrl {
-        let c = letter(key);
         when {
             c == 97u8 => doc.select_all(),
             c == 121u8 or (c == 122u8 and mods.shift) => return doc.redo(),
@@ -103,7 +139,7 @@ fn edit(doc: *Editor, key: DesktopKey, mods: KeyMod) -> bool {
             return true;
         },
         .enter or .tab => {
-            doc.insert(if key == DesktopKey.enter { "\n" } else { "    " })! {
+            doc.insert(if key == DesktopKey.enter { doc.line_ending() } else { "    " })! {
                 _ => return false,
             }
             return true;
@@ -294,7 +330,7 @@ impl App {
                     self.command.* = Editor.new("");
                 }
             } else {
-                let _ = edit(self.command, key, mods);
+                let _ = edit(self.command, key, mods, .single_line = true);
             }
             return;
         }
@@ -328,6 +364,11 @@ impl App {
             return;
         }
         if self.search.* {
+            if mods.ctrl and c == 118u8 {
+                let paste = s.paste();
+                self.query.push_str(paste.as_str());
+                return;
+            }
             key match {
                 .escape => self.search.* = false,
                 .backspace => {
@@ -345,16 +386,38 @@ impl App {
             }
             return;
         }
+        if not self.focused.* and mods.shift and key == DesktopKey.delete {
+            self.key(s, .char(120u8), KeyMod.from_xkb(2u16));
+            return;
+        }
         if mods.ctrl and not mods.alt and (not self.focused.* or mods.shift) {
             if c == 99u8 or (c == 120u8 and not self.focused.*) {
+                let line_copy = not self.focused.* and self.doc.selection().empty();
                 let text = if self.focused.* {
                     self.term.select(self.terminal.selection.*);
                     self.term.extract_selection_text()
+                } else if line_copy {
+                    var line = self.doc.line(self.doc.cursor_line()).unwrap();
+                    line.push_str(self.doc.line_ending());
+                    line
                 } else {
                     self.doc.selected()
                 }
-                if not text.is_empty() and s.copy(text.as_str()) and c == 120u8 {
-                    self.input("");
+                if not text.is_empty() {
+                    if not s.copy(text.as_str()) {
+                        self.status.* = "Clipboard unavailable";
+                    } else if c == 120u8 {
+                        if line_copy {
+                            self.doc.edit_lines(.remove)! {
+                                _ => return,
+                            }
+                            self.reveal();
+                        } else {
+                            self.input("");
+                        }
+                    } else {
+                        self.status.* = "Copied";
+                    }
                 }
                 return;
             }
@@ -646,4 +709,18 @@ test local_command_word {
     let _ = doc.select(5usize, 8usize);
     erase_command_word(doc.ref);
     assert(doc.contents().equals_str("echo é  next"));
+}
+
+test editor_shortcuts {
+    var doc = Editor.new("foo bar\r\nend");
+    let ctrl = KeyMod.from_xkb(2u16);
+    let ctrl_shift = KeyMod.from_xkb(3u16);
+    assert(edit(doc.ref, .right, ctrl) and doc.selection().caret == 4usize);
+    assert(edit(doc.ref, .right, ctrl_shift) and doc.selected().equals_str("bar"));
+    assert(edit(doc.ref, .char(76u8), ctrl) and doc.selected().equals_str("foo bar\r\n"));
+    assert(edit(doc.ref, .tab, KeyMod.default()) and doc.selected().equals_str("    foo bar\r\n"));
+    assert(edit(doc.ref, .tab, KeyMod.from_xkb(1u16)) and doc.selected().equals_str("foo bar\r\n"));
+    assert(edit(doc.ref, .char(47u8), ctrl) and doc.selected().equals_str("-- foo bar\r\n"));
+    assert(edit(doc.ref, .char(75u8), ctrl_shift) and doc.contents().equals_str("end"));
+    assert(edit(doc.ref, .char(100u8), ctrl) and doc.contents().equals_str("end\r\nend"));
 }

@@ -69,3 +69,48 @@ test search_across_boundaries {
     assert(not ed.find_next("a", .wrap = false) and ed.find_next("aa"));
     assert(ed.selection().anchor == 0usize);
 }
+
+test word_editing {
+    var doc = Editor.new("foo_bar éxy\r\n水 z");
+    doc.navigate(.word_right);
+    assert(doc.selection().caret == 8usize);
+    doc.navigate(.word_right);
+    assert(doc.position().column == 11usize);
+    doc.erase(.word = true)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    assert(doc.contents().equals_str("foo_bar \r\n水 z"));
+    assert(doc.undo() and doc.selection().caret == 13usize);
+    doc.navigate(.word_right);
+    assert(doc.position().line == 1usize and doc.position().column == 0usize);
+}
+
+test multiline_commands {
+    var doc = Editor.new("a\r\n水\r\nlast");
+    assert(doc.line_ending() == "\r\n");
+    let _ = doc.select(8usize, 0usize);
+    doc.edit_lines(.indent)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    assert(doc.contents().equals_str("    a\r\n    水\r\nlast") and doc.selection().caret == 0usize);
+    doc.edit_lines(.outdent)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    doc.edit_lines(.toggle_comment)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    assert(doc.contents().equals_str("-- a\r\n-- 水\r\nlast"));
+    doc.edit_lines(.toggle_comment)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    assert(doc.contents().equals_str("a\r\n水\r\nlast"));
+    doc.navigate(.last);
+    doc.edit_lines(.duplicate)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    assert(doc.contents().equals_str("a\r\n水\r\nlast\r\nlast"));
+    doc.edit_lines(.remove)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    assert(doc.contents().equals_str("a\r\n水\r\nlast") and doc.undo() and doc.redo());
+}

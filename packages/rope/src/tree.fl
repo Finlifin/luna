@@ -296,6 +296,27 @@ impl Rope<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A
     }
 
     pub fn char_to_byte(*self, index: usize) -> ?usize = self.translate(self.tree.*, index, false);
+    -- Raw lookups may point to continuation bytes, unlike scalar offsets.
+    pub fn byte_at(*self, offset: usize) -> ?u8 {
+        return null while offset >= self.byte_len();
+        var tree = self.tree.*;
+        var at = offset;
+        while tree.root is id? do {
+            self.nodes[id].* match {
+                .leaf { source, start } => return self.sources[source].as_str().byte((start + at).as(u64)),
+                .branch { left, right } => {
+                    if at < left.bytes {
+                        tree = left;
+                    } else {
+                        at -= left.bytes;
+                        tree = right;
+                    }
+                },
+            }
+        }
+        null
+    }
+
     pub fn byte_to_char(*self, offset: usize) -> ?usize = self.translate(self.tree.*, offset, true);
 
     fn check(*self, lo: usize, hi: usize) -> !EditErr void {

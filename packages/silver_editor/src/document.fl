@@ -1,4 +1,4 @@
-use motion.{cluster_end, locate, measure}
+use motion.{cluster_end, locate, measure, word_boundary}
 use rope.{Checkpoint, EditErr, Rope}
 use std.prelude.*;
 
@@ -22,7 +22,19 @@ pub struct Position {
 
 derive Clone, Copy, Eq, Debug for Position;
 
+pub enum LineEdit {
+    indent,
+    outdent,
+    toggle_comment,
+    duplicate,
+    remove,
+}
+
+derive Clone, Copy, Eq for LineEdit;
+
 pub enum Move {
+    word_left,
+    word_right,
     left,
     right,
     up,
@@ -45,6 +57,7 @@ derive Clone, Copy for Revision;
 
 pub struct Editor {
     text: Rope<>,
+    crlf: bool,
     selection: Selection,
     undo_stack: Vec<Revision>,
     redo_stack: Vec<Revision>,
@@ -55,8 +68,20 @@ pub struct Editor {
 }
 
 impl Editor {
-    pub fn new(text: str) -> Self =
-        Editor { text: Rope<>.from_str(text), selection: Selection.default(), undo_stack: Vec<Revision>.new(), redo_stack: Vec<Revision>.new() }
+    pub fn new(text: str) -> Self {
+        let crlf = text.find("\n") match {
+            i? => i > 0u64 and text.byte(i - 1u64) == 13u8,
+            null => false,
+        }
+        Editor {
+            text: Rope<>.from_str(text),
+            crlf: crlf,
+            selection: Selection.default(),
+            undo_stack: Vec<Revision>.new(),
+            redo_stack: Vec<Revision>.new(),
+        }
+    }
+
     pub fn byte_len(*self) -> usize = self.text.byte_len();
     pub fn line_count(*self) -> usize = self.text.line_count();
     pub fn line_start(*self, line: usize) -> ?usize = self.text.line_start(line);
@@ -133,6 +158,14 @@ impl Editor {
             .end => start + text.len(),
             .up => self.hit(index.saturating_sub(1usize), goal),
             .down => self.hit((index + 1usize).min(self.line_count() - 1usize), goal),
+            .word_left =>
+                if rel == 0usize and index > 0usize { self.hit(index - 1usize, usize.MAX) } else { start + word_boundary(text.as_str(), rel, true) },
+            .word_right =>
+                if rel >= text.len() {
+                    self.line_start(index + 1usize).unwrap_or(self.byte_len())
+                } else {
+                    start + word_boundary(text.as_str(), rel, false)
+                },
             .left =>
                 when {
                     not selecting and not sel.empty() => sel.start(),
@@ -242,7 +275,7 @@ impl Editor {
         self.record(before);
     }
 
-    pub fn erase(*self, .backward: bool = true) -> !EditErr void
+    pub fn erase(*self, .backward: bool = true, .word: bool = false) -> !EditErr void
     where
         outcomes
             modify(self)
@@ -256,7 +289,12 @@ impl Editor {
     {
         let original = self.selection.*;
         if original.empty() {
-            self.navigate(if backward { Move.left } else { Move.right }, .selecting = true);
+            let dir = if word {
+                if backward { Move.word_left } else { Move.word_right }
+            } else {
+                if backward { Move.left } else { Move.right }
+            }
+            self.navigate(dir, .selecting = true);
         }
         return while self.selection.*.empty();
         self.insert("")! {
@@ -266,6 +304,118 @@ impl Editor {
             },
         }
         self.undo_stack[self.undo_stack.len() - 1usize].selection.* = original;
+    }
+
+    -- If the selection ends at the start of the next line, leave that
+    -- next line alone. The returned span includes its final line separator.
+    pub fn whole_lines(*self) -> Selection {
+        let sel = self.selection.*;
+        let first = self.text.line_at(sel.start()).unwrap();
+        var last = self.text.line_at(sel.end()).unwrap();
+        if last > first and self.line_start(last) == sel.end() {
+            last -= 1usize;
+        }
+        Selection { anchor: self.line_start(first).unwrap(), caret: self.line_start(last + 1usize).unwrap_or(self.byte_len()) }
+    }
+
+    pub fn line_ending(*self) -> str = if self.crlf.* { "\r\n" } else { "\n" }
+
+    pub fn edit_lines(*self, action: LineEdit) -> !EditErr void
+    where
+        outcomes
+            modify(self)
+                and read(.heap)
+                and write(.heap)
+                and kill(self.text)
+                and kill(self.undo_stack.buffer())
+                and kill(self.redo_stack.buffer())
+                and kill(.heap)
+                and system(),
+    {
+        let original = self.selection.*;
+        let span = self.whole_lines();
+        let start = span.anchor;
+        let end = span.caret;
+        let before = self.snapshot();
+        var result = String.new();
+        var dest = start;
+        if action == LineEdit.duplicate {
+            let block = self.span(start, end);
+            if not block.as_str().ends_with("\n") {
+                result.push_str(self.line_ending());
+            }
+            let delta = block.len() + result.len();
+            result.push_str(block.as_str());
+            self.text.replace(end, end, result.as_str())!;
+            self.selection.* = Selection { anchor: original.anchor + delta, caret: original.caret + delta }
+        } else if action == LineEdit.remove {
+            if end == self.byte_len() and start > 0usize and (end == start or self.text.byte_at(end - 1usize) != 10u8) {
+                dest -= 1usize;
+                if dest > 0usize and self.text.byte_at(dest - 1usize) == 13u8 {
+                    dest -= 1usize;
+                }
+            }
+            return while dest == end;
+            self.text.replace(dest, end, "")!;
+            self.selection.* = Selection { anchor: dest, caret: dest }
+        } else {
+            let block = self.span(start, end);
+            let text = block.as_str();
+            var at = 0usize;
+            var remove = action == LineEdit.toggle_comment;
+            while remove and at < text.len() {
+                let tail = text.slice(at.as(u64), text.byte_length()).unwrap();
+                if not tail.starts_with("-- ") {
+                    remove = false;
+                    break;
+                }
+                let n? = tail.find("\n") else { break; }
+                at += n.as(usize) + 1usize;
+            }
+            at = 0usize;
+            var caret = original.caret;
+            while true {
+                let tail = text.slice(at.as(u64), text.byte_length()).unwrap();
+                let size = tail.find("\n") match {
+                    n? => n.as(usize) + 1usize,
+                    null => tail.len(),
+                }
+                var skip = 0usize;
+                if action == LineEdit.indent {
+                    result.push_str("    ");
+                } else if action == LineEdit.outdent {
+                    if tail.starts_with("\t") {
+                        skip = 1usize;
+                    } else {
+                        while skip < 4usize and tail.byte(skip.as(u64)) == 32u8 {
+                            skip += 1usize;
+                        }
+                    }
+                } else if remove {
+                    skip = 3usize;
+                } else {
+                    result.push_str("-- ");
+                }
+                if original.empty() {
+                    caret = start + result.len() + (original.caret - start).saturating_sub(skip);
+                }
+                result.push_str(tail.slice(skip.as(u64), size.as(u64)).unwrap());
+                at += size;
+                break while at >= text.len();
+            }
+            return while result.equals_str(text);
+            self.text.replace(start, end, result.as_str())!;
+            let finish = start + result.len();
+            self.selection.* = if original.empty() {
+                Selection { anchor: caret, caret: caret }
+            } else if original.anchor > original.caret {
+                Selection { anchor: finish, caret: start }
+            } else {
+                Selection { anchor: start, caret: finish }
+            }
+        }
+        self.preferred.* = null;
+        self.record(before);
     }
 
     -- Read a bounded window including the overlap needed by a match that

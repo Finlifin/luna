@@ -5,3 +5,7 @@ UTF-8 文档模型。Editor.new(text) 使用持久化 AVL Rope。行号、选区
 insert 替换当前选区。replace_ranges 对原文中按升序排列、互不重叠的选区执行一次批量替换。undo、redo 通过根切换恢复内容和选区，mark_saved 设置保存点。旧根保留到 compact 或对象销毁，compact 会清空撤销和重做历史。find_next 是带重叠区的分块精确搜索。Ctrl 键绑定和 GPU 输出由宿主处理。
 
 运行 `luna test packages/silver_editor --sysroot library`。
+
+word_left 和 word_right 按标识符、标点和空白移动，erase 支持 .word = true。
+whole_lines 排除选区末端刚好到达的下一行。edit_lines 提供缩进、反缩进、切换 Flurry
+行注释、复制和删除整行，每次只进入一次撤销历史。新增换行采用初始文档的首个换行格式。

@@ -51,3 +51,38 @@ fn measure(line: str, end: usize) -> Tuple<usize, usize> {
     }
     (x, prev)
 }
+
+-- Treat punctuation runs separately from identifiers. Walk whole clusters,
+-- including when looking backwards from the start of a combining sequence.
+fn word_class(line: str, at: usize) -> u8 {
+    let (ch, _) = builtin.text.decode_utf8_char(line, at.as(u64)).unwrap();
+    return 0u8 while ch.is_whitespace();
+    if ch == '_' or ch.is_alphanumeric() { 1u8 } else { 2u8 }
+}
+
+fn word_boundary(line: str, at: usize, backward: bool) -> usize {
+    if backward {
+        var last = 0usize;
+        var kind = 0u8;
+        var pos = 0usize;
+        while pos < at and pos < line.len() {
+            let next = word_class(line, pos);
+            if next != 0u8 and next != kind {
+                last = pos;
+            }
+            kind = next;
+            pos = cluster_end(line, pos);
+        }
+        return last;
+    }
+    var pos = at;
+    return line.len() while pos >= line.len();
+    let kind = word_class(line, pos);
+    while pos < line.len() and word_class(line, pos) == kind {
+        pos = cluster_end(line, pos);
+    }
+    while pos < line.len() and word_class(line, pos) == 0u8 {
+        pos = cluster_end(line, pos);
+    }
+    pos
+}

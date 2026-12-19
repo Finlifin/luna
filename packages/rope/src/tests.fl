@@ -16,6 +16,11 @@ test scalar_offsets {
         _ => fail(),
     }
     std.panic.assert(rope.to_string().equals_str("a水πb"));
+    let expected = "a水πb";
+    for i in 0usize..rope.byte_len() {
+        std.panic.assert(rope.byte_at(i) == expected.byte(i.as(u64)));
+    }
+    std.panic.assert(rope.byte_at(rope.byte_len()) == null);
     let span = rope.slice(1usize, 6usize)! {
         _ => fail(),
     }

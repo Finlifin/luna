@@ -29,6 +29,12 @@ static void post(Platform *p, int kind, int x, int y, int d) {
 }
 static int key(int k) {
   switch (k) {
+  case VK_OEM_2:
+    return '/';
+  case VK_OEM_4:
+    return '[';
+  case VK_OEM_6:
+    return ']';
   case VK_LEFT:
     return 0xff51;
   case VK_UP:
