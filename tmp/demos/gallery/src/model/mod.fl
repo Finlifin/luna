@@ -328,6 +328,36 @@ impl MountableView<Change, Command> for Gallery {
     }
 }
 
+fn bench() -> i32 {
+    let cfg = window_config { title: "Gallery", width: 1200u32, height: 800u32 }
+    let theme = Theme.silver_light();
+    var app = SilverApp.new_wgpu_fallback(cfg, theme)! {
+        _ => return 1i32,
+    }
+    var gallery = Gallery.new(.wgpu_fallback);
+    for i in 0usize..132usize {
+        let start = std.time.Instant.now();
+        gallery.visit(PAGES[i % 12usize].*);
+        var scope = Scope.new();
+        let view = gallery.shell(scope.ref)# {
+            theme_ctx() => theme,
+        }
+        let root = scope.mount(gallery.ref, view)# {
+            theme_ctx() => theme,
+        }
+        let _ = app.render_tree(root, null)! {
+            _ => return 2i32,
+        }
+        let us = start.elapsed().as_micros().as(u64);
+        if i >= 12usize {
+            std.fmt.println("frame {} {}", i % 12usize, us)! {
+                _ => return 3i32,
+            }
+        }
+    }
+    0i32
+}
+
 test every_page_mounts_and_routes_navigation {
     let cfg = window_config { title: "Gallery", width: 1200u32, height: 800u32 }
     let theme = Theme.silver_light();

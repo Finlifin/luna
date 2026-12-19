@@ -29,6 +29,9 @@ pub fn main() -> i32 {
     var trace = false;
     for i in 1usize..args.len() {
         let arg = args[i].as_str();
+        if arg == "--bench" {
+            return model.bench();
+        }
         if arg == "--wgpu" {
             backend = BackendKind.wgpu_native;
         } else if arg == "--cpu" {

@@ -48,6 +48,11 @@ text and gradients are unsupported.
 
 ## Headless checks
 
+`--bench [FILE.svg]` replays pointer drags and wheel zooms on a 1540 × 1036
+software surface at 1.4×. Each phase skips 12 warmup frames and prints
+120 lines of `frame PHASE MICROSECONDS` (0 pan, 1 zoom). Timings cover
+input, widget updates and paint, excluding file I/O and presentation.
+
 ```sh
 tmp/demos/svg_viewer/run.sh --snapshot /tmp/silver-svg.ppm
 tmp/demos/svg_viewer/run.sh --snapshot /tmp/custom.ppm "art/my drawing.svg"

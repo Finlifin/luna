@@ -15,6 +15,8 @@ out="$demo/target/luna"
 sample="$root/packages/silver_svg/examples/landscape/valley.svg"
 if [ "$#" -eq 0 ]; then
   set -- "$sample"
+elif [ "$1" = --bench ] && [ "$#" -eq 1 ]; then
+  set -- "$@" "$sample"
 elif [ "$1" = --snapshot ] && [ "$#" -eq 2 ]; then
   set -- "$@" "$sample"
 fi

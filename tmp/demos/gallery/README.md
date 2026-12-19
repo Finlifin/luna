@@ -9,6 +9,8 @@ tmp/demos/gallery/run.sh --wgpu
 tmp/demos/gallery/run.sh --cpu
 ```
 
+`--bench` 在 1200 × 800 离屏 CPU 画布上轮换 12 页。跳过一轮预热，输出十轮 `frame 页码 微秒`，包含页面构建、挂载和绘制，不含窗口呈现。
+
 省略参数时自动选择。显式选择 GPU 后端时初始化失败会退出。
 --wgpu 构建并加载硬件 WebGPU 模块，首次运行需要 pip 或本地 SILVER_WGPU_DIR。
 --cpu 使用仓库的 wgpu_kit 命令编码和 CPU 参考光栅器，经 Wayland SHM 呈现。
