@@ -1,0 +1,6 @@
+use std.mem.{AllocErr, DefaultAllocator, deliver_alloc}
+
+pub fn main() -> i32 {
+    let input: !AllocErr i32 = error AllocErr.OutOfMemory;
+    deliver_alloc<DefaultAllocator.default>(input)
+}

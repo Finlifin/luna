@@ -1,0 +1,49 @@
+use std.mem.{AllocErr, DefaultAllocator, SystemAllocator, deliver_alloc}
+
+struct Watch {
+    drops: *u32,
+}
+
+impl Drop for Watch {
+    fn drop(*self) {
+        let counter = self.drops.*;
+        counter.* += 1u32;
+    }
+}
+
+fn by_default(value: !AllocErr Watch) -> &value Watch
+where
+    outcomes empty_effect(),
+{
+    deliver_alloc<DefaultAllocator.default>(value)
+}
+
+fn by_local(value: !AllocErr Watch) -> &value !AllocErr Watch
+where
+    outcomes empty_effect(),
+{
+    var local = SystemAllocator {}
+    deliver_alloc<local.ref>(value)
+}
+
+pub fn main() -> i32 {
+    var drops = 0u32;
+    do {
+        let item = by_default(Watch { drops: drops.ref });
+        return 1i32 while item.drops.* != 0u32;
+    }
+    return 2i32 while drops != 1u32;
+    do {
+        let item = by_local(Watch { drops: drops.ref })! {
+            _ => return 3i32,
+        }
+        return 4i32 while item.drops.* != 1u32;
+    }
+    return 5i32 while drops != 2u32;
+    by_local(error AllocErr.InvalidLayout) match {
+        error AllocErr.InvalidLayout => {},
+        _ => return 6i32,
+    }
+    return 7i32 while drops != 2u32;
+    42i32
+}

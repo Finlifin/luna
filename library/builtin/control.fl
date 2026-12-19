@@ -16,6 +16,9 @@ pub fn runtime_panic(message: str) -> NoReturn {
     unsafe { target.Control.panic'intrinsic(message).as(NoReturn) }
 }
 
-pub fn runtime_abort() -> NoReturn {
+pub fn runtime_abort() -> NoReturn
+where
+    outcomes empty_effect(),
+{
     unsafe { target.Control.abort'intrinsic().as(NoReturn) }
 }
