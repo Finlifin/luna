@@ -709,6 +709,114 @@ fn type_contains_volatile_env(
     }
 }
 
+/// Returns `true` iff `ty` may contain interior-mutable or opaque/volatile storage that can
+/// change behind an immutable `static` binding (DR-0016, Issue 0182).
+///
+/// Without a language-level interior-mutability marker, only primitives, function pointers,
+/// and structural aggregates composed strictly of them (fixed `Array`, `Tuple`, anonymous
+/// `Record`, `Optional`, `ErrorResult`) are provably free of interior mutability; all nominal
+/// types (including `Atomic*`, `Mutex`, `OnceLock`, and user structs) fail closed (`true`).
+pub(crate) fn type_has_interior_mutability(fcu: &Fcu, ty: TermId) -> bool {
+    type_has_interior_mutability_env(fcu, ty, None, 0)
+}
+
+fn type_has_interior_mutability_env(
+    fcu: &Fcu,
+    ty: TermId,
+    env: Option<&BoundEnv<'_>>,
+    depth: u32,
+) -> bool {
+    if depth > 12 {
+        return true;
+    }
+    let (ty, env) = resolve_bound_in_env(fcu, ty, env);
+    match fcu.pool.view(ty) {
+        TermData::Primitive(
+            semantic_pool::Primitive::Bool
+            | semantic_pool::Primitive::I8
+            | semantic_pool::Primitive::I16
+            | semantic_pool::Primitive::I32
+            | semantic_pool::Primitive::I64
+            | semantic_pool::Primitive::I128
+            | semantic_pool::Primitive::Isize
+            | semantic_pool::Primitive::U8
+            | semantic_pool::Primitive::U16
+            | semantic_pool::Primitive::U32
+            | semantic_pool::Primitive::U64
+            | semantic_pool::Primitive::U128
+            | semantic_pool::Primitive::Usize
+            | semantic_pool::Primitive::F16
+            | semantic_pool::Primitive::Bf16
+            | semantic_pool::Primitive::F32
+            | semantic_pool::Primitive::F64
+            | semantic_pool::Primitive::BitVec(_)
+            | semantic_pool::Primitive::SizedInt { .. }
+            | semantic_pool::Primitive::Char
+            | semantic_pool::Primitive::Str
+            | semantic_pool::Primitive::Symbol
+            | semantic_pool::Primitive::Unit
+            | semantic_pool::Primitive::Void
+            | semantic_pool::Primitive::Never
+            | semantic_pool::Primitive::Type,
+        )
+        | TermData::Function { .. }
+        | TermData::PureFunction(_)
+        | TermData::UnsafeFunction(_)
+        | TermData::ComptimeFunction(_)
+        | TermData::NormalFormFunction { .. }
+        | TermData::AbiFunction { .. }
+        | TermData::ValUnit
+        | TermData::ValBool(_)
+        | TermData::ValChar(_)
+        | TermData::ValFloat16(_)
+        | TermData::ValBFloat16(_)
+        | TermData::ValFloat32(_)
+        | TermData::ValFloat64(_)
+        | TermData::ValInt(_)
+        | TermData::ValDecimal(_)
+        | TermData::ValBitVec(_)
+        | TermData::ValString(_)
+        | TermData::ValSymbol(_) => false,
+
+        TermData::Optional(inner)
+        | TermData::Lift(inner)
+        | TermData::TypeCore { body: inner, .. }
+        | TermData::RefinedTrait { base: inner, .. }
+        | TermData::RefinedCallback { base: inner, .. } => {
+            type_has_interior_mutability_env(fcu, inner, env, depth + 1)
+        }
+        TermData::Tuple(elems) | TermData::ValTuple(elems) => elems
+            .iter()
+            .any(|&e| type_has_interior_mutability_env(fcu, e, env, depth + 1)),
+        TermData::ValListConcat { parts, .. } => parts
+            .iter()
+            .any(|&e| type_has_interior_mutability_env(fcu, e, env, depth + 1)),
+        TermData::Record(fields) | TermData::ValRecord(fields) => fields
+            .iter()
+            .any(|&(_, fty)| type_has_interior_mutability_env(fcu, fty, env, depth + 1)),
+        TermData::ErrorResult { errors, result } => {
+            type_has_interior_mutability_env(fcu, result, env, depth + 1)
+                || errors
+                    .iter()
+                    .any(|&e| type_has_interior_mutability_env(fcu, e, env, depth + 1))
+        }
+        TermData::DeferredErrorResult { errors, result } => {
+            type_has_interior_mutability_env(fcu, result, env, depth + 1)
+                || type_has_interior_mutability_env(fcu, errors, env, depth + 1)
+        }
+        TermData::NormalForm { head, args, .. }
+            if fcu.protocols.array_nf_decl == Some(head)
+                || fcu.protocols.tuple_nf_decl == Some(head) =>
+        {
+            args.iter()
+                .any(|&a| type_has_interior_mutability_env(fcu, a, env, depth + 1))
+        }
+        // Fail closed on all nominals (Atomic*, Mutex, OnceLock, user structs), opaque
+        // normal forms, pointers, closures, trait objects, continuations, rigids/bounds, etc.
+        _ => true,
+    }
+}
+
 /// Extract the unwrapped value return type from a function signature `TermId`.
 pub(crate) fn inspect_fn_signature_return_ty(fcu: &Fcu, mut sig: TermId) -> Option<TermId> {
     loop {

@@ -459,16 +459,16 @@ fn main() -> i32 {
     let run_track_reinit_loop = r#"
 use std.prelude.*;
 
-static DROPS: i32 = 0;
+static var DROPS: i32 = 0;
 struct Track { id: i32 }
 impl Drop for Track {
     fn drop(*self) -> void {
-        DROPS = DROPS + 1;
+        unsafe { DROPS = DROPS + 1; }
     }
 }
 
 fn test_track_loop_reinit() -> i32 {
-    DROPS = 0;
+    unsafe { DROPS = 0; };
     do {
         var x = Track { id: 0 };
         let _m = x;
@@ -480,7 +480,7 @@ fn test_track_loop_reinit() -> i32 {
             i = i + 1;
         }
     };
-    DROPS
+    unsafe { DROPS }
 }
 
 fn main() -> i32 {
@@ -689,12 +689,12 @@ fn main() -> i32 {
     // Repro C (Runtime O0): unmatched local scrutinee in `let Two.a(t) = e else { return ... }`
     // and guard-fail `let Two.a(t) if false = e else { return ... }` MUST drop `e` (`7 + 13 = 20`)!
     let run_else_drops_scrut = r#"
-static DROPS: i32 = 0;
+static var DROPS: i32 = 0;
 
 struct Track { id: i32 }
 impl Drop for Track {
     fn drop(*self) -> void {
-        DROPS = DROPS + self.id.*;
+        unsafe { DROPS = DROPS + self.id.*; }
     }
 }
 enum Two { a(Track), b(Track) }
@@ -714,11 +714,11 @@ fn run_guard_fail() -> i32 {
 }
 
 fn main() -> i32 {
-    DROPS = 0;
+    unsafe { DROPS = 0; }
     let _ = run_mismatch();
-    let d1 = DROPS;
+    let d1 = unsafe { DROPS };
     let _ = run_guard_fail();
-    let d2 = DROPS;
+    let d2 = unsafe { DROPS };
     if d1 == 7 and d2 == 20 { return 0; }
     100 + d1 + d2
 }
@@ -1078,11 +1078,11 @@ fn main() -> i32 { test_linear_discharge() }
     // Positive + Runtime O0: `o != null` borrows `o: ?Track`, allows occurrence-typed move inside
     // `if o != null`, AND drops `o` at scope exit when not moved (`DROPS == 1`).
     let run_opt_null_cmp_drop = r#"
-static DROPS: i32 = 0;
+static var DROPS: i32 = 0;
 struct Track { id: i32 }
 impl Drop for Track {
     fn drop(*self) -> void {
-        DROPS = DROPS + 1;
+        unsafe { DROPS = DROPS + 1; }
     }
 }
 
@@ -1096,12 +1096,12 @@ fn test_occ_narrow_use() -> i32 {
 }
 
 fn test_local_ne_null_drop() -> i32 {
-    DROPS = 0;
+    unsafe { DROPS = 0; };
     do {
         let o: ?Track = Track { id: 1 };
         if o != null { let _z = 1; }
     };
-    DROPS
+    unsafe { DROPS }
 }
 
 fn main() -> i32 {
@@ -1559,8 +1559,9 @@ fn main() -> i32 {{ 0 }}
         "alloc_state_view returning OTHER'cell while mutating DEALLOCS must fail E7308, got errs={errs}:\n{diags}"
     );
 
-    // Negative 3: `Vec<Box<i32>>.truncate(0usize)` kills depth-2 borrowed pointee -> E7302.
-    let vec_truncate_uaf = r#"
+    // Negative 3: element-value kill `Vec<Box<i32>>.clear()` (`kill(self.sub_view(..))`) destroys
+    // the boxed element and must invalidate the depth-2 borrowed pointee -> E7302.
+    let vec_clear_uaf = r#"
 use std.collections.Vec;
 use std.mem.Box;
 
@@ -1569,13 +1570,222 @@ fn main() -> i32 {
     v.push(Box<i32>.new(42));
     let elem_p? = v.get_ref(0usize) else { return 1; };
     let inner_p: *i32 = elem_p.as_ptr();
-    v.truncate(0usize);
+    v.clear();
     inner_p.*
 }
 "#;
-    let (errs, diags) = check_case(&dir, "vec_truncate_nested_uaf", vec_truncate_uaf);
+    let (errs, diags) = check_case(&dir, "vec_clear_nested_uaf", vec_clear_uaf);
     assert!(
         errs > 0 && diags.contains("E7302"),
-        "Vec<Box<i32>>.truncate must invalidate depth-2 inner_p with E7302, got errs={errs}:\n{diags}"
+        "Vec<Box<i32>>.clear must invalidate depth-2 inner_p with E7302, got errs={errs}:\n{diags}"
     );
+
+    // Positive 4: allocation-only kill `Vec.push` reallocation (`kill(self.buffer())`) moves
+    // elements; a depth-2 pointee view into a boxed element survives
+    // (`docs/resource-management/memory-effects.md`).
+    let vec_push_keeps_nested = r#"
+use std.collections.Vec;
+use std.mem.Box;
+
+fn main() -> i32 {
+    var v = Vec<Box<i32>>.new();
+    v.push(Box<i32>.new(42));
+    let elem_p? = v.get_ref(0usize) else { return 1; };
+    let inner_p: *i32 = elem_p.as_ptr();
+    v.push(Box<i32>.new(7));
+    inner_p.*
+}
+"#;
+    let (errs, diags) = check_case(&dir, "vec_push_keeps_nested", vec_push_keeps_nested);
+    assert_eq!(
+        errs, 0,
+        "Vec.push reallocation must not invalidate depth-2 boxed pointee views, got:\n{diags}"
+    );
+}
+
+#[test]
+fn dr_0016_issue_0182_static_purity_and_interprocedural_readonly_soundness() {
+    let dir = TempDir::new("luna_dr0016_0182");
+
+    // Negative 1: `pure fn` reading `static var G` (via `unsafe`) must fail E7501.
+    let bad_pure_static_var = r#"
+static var G: i32 = 10;
+
+pure fn read_g_pure() -> i32 {
+    unsafe { G }
+}
+
+fn main() -> i32 { read_g_pure() }
+"#;
+    let (errs, diags) = check_case(&dir, "bad_pure_static_var", bad_pure_static_var);
+    assert!(
+        errs > 0 && diags.contains("E7501"),
+        "DR-0016 / #0182: pure fn reading static var must fail E7501, got errs={errs}:\n{diags}"
+    );
+
+    // Negative 2: `pure fn` calling helper reading `static var G` must fail E7501.
+    let bad_pure_helper_static_var = r#"
+static var G: i32 = 10;
+
+fn read_g() -> i32 { unsafe { G } }
+
+pure fn caller_pure() -> i32 { read_g() }
+
+fn main() -> i32 { caller_pure() }
+"#;
+    let (errs, diags) = check_case(
+        &dir,
+        "bad_pure_helper_static_var",
+        bad_pure_helper_static_var,
+    );
+    assert!(
+        errs > 0 && diags.contains("E7501"),
+        "DR-0016 / #0182: pure fn calling helper reading static var must fail E7501, got errs={errs}:\n{diags}"
+    );
+
+    // Negative 3: `pure fn` reading interior-mutable `static C: AtomicU64` must fail E7501.
+    let bad_pure_atomic = r#"
+use std.sync.atomics.{AtomicU64, AtomicOrdering, static_atomic_u64};
+
+static C: AtomicU64 = static_atomic_u64(1u64);
+
+pure fn read_atomic_pure() -> u64 {
+    C.load(AtomicOrdering.relaxed)
+}
+
+fn main() -> i32 { read_atomic_pure().as(i32) }
+"#;
+    let (errs, diags) = check_case(&dir, "bad_pure_atomic", bad_pure_atomic);
+    assert!(
+        errs > 0 && diags.contains("E7501"),
+        "DR-0016 / #0182: pure fn reading interior-mutable AtomicU64 static must fail E7501, got errs={errs}:\n{diags}"
+    );
+
+    // Negative 4: interprocedural mutable write `smash(IMM.ref)` on immutable `static` -> E7305.
+    let bad_interproc_write = r#"
+static IMM: i32 = 10;
+
+fn smash(p: *i32) {
+    p.* = 42;
+}
+
+fn main() -> i32 {
+    smash(IMM.ref);
+    IMM
+}
+"#;
+    let (errs, diags) = check_case(&dir, "bad_interproc_write", bad_interproc_write);
+    assert!(
+        errs > 0 && diags.contains("E7305"),
+        "DR-0016 / #0182: interprocedural write via IMM.ref must fail E7305, got errs={errs}:\n{diags}"
+    );
+
+    // Negative 5: interprocedural element write on immutable `Array` `static` -> E7305.
+    let bad_interproc_array_write = r#"
+static ARR: Array<i32, 2> = [1, 2];
+
+fn smash(p: *i32) {
+    p.* = 99;
+}
+
+fn main() -> i32 {
+    let q = ARR.ref[0usize];
+    smash(q);
+    ARR[0usize].*
+}
+"#;
+    let (errs, diags) = check_case(&dir, "bad_interproc_array_write", bad_interproc_array_write);
+    assert!(
+        errs > 0 && diags.contains("E7305"),
+        "DR-0016 / #0182: interprocedural element write on immutable array static must fail E7305, got errs={errs}:\n{diags}"
+    );
+
+    // Negative 6: laundering `IMM.ref` through a helper `get_imm()` into `smash(...)` -> E7305.
+    let bad_laundered_write = r#"
+static IMM: i32 = 10;
+
+fn get_imm() -> *i32 { IMM.ref }
+
+fn smash(p: *i32) { p.* = 42; }
+
+fn main() -> i32 {
+    smash(get_imm());
+    IMM
+}
+"#;
+    let (errs, diags) = check_case(&dir, "bad_laundered_write", bad_laundered_write);
+    assert!(
+        errs > 0 && diags.contains("E7305"),
+        "DR-0016 / #0182: laundered immutable static write via helper must fail E7305, got errs={errs}:\n{diags}"
+    );
+
+    // Negative 7: without an interior-mutability marker, user nominals fail closed in `pure fn` -> E7501.
+    let bad_pure_nominal = r#"
+struct UserCell { val: i32 }
+unsafe impl std.sync.Sync for UserCell {}
+
+static CELL: UserCell = UserCell { val: 7 };
+
+pure fn read_cell_pure() -> i32 {
+    CELL.val
+}
+
+fn main() -> i32 { read_cell_pure() }
+"#;
+    let (errs, diags) = check_case(&dir, "bad_pure_nominal", bad_pure_nominal);
+    assert!(
+        errs > 0 && diags.contains("E7501"),
+        "DR-0016 / #0182: pure fn reading nominal static must fail closed with E7501, got errs={errs}:\n{diags}"
+    );
+
+    // Positive + O0/O2 native run:
+    // - `pure fn` reading pure immutable `static` (scalar + `Array` + `Tuple`) succeeds;
+    // - interior-mutable `static C: AtomicU64` mutates safely in non-pure fn;
+    // - `static var V` mutates inside `unsafe { ... }`.
+    let good_dr0016 = r#"
+use std.sync.atomics.{AtomicU64, AtomicOrdering, static_atomic_u64};
+
+static K: i32 = 12;
+static LUT: Array<u8, 4> = [1u8, 2u8, 3u8, 4u8];
+static P: Tuple<i32, i32> = (10, 20);
+static C: AtomicU64 = static_atomic_u64(0u64);
+static var V: i32 = 0;
+
+pure fn pure_sum() -> i32 {
+    let _lut = LUT;
+    let (pa, pb) = P;
+    K + pa + pb
+}
+
+fn smash(p: *i32) {
+    p.* = p.* + 5;
+}
+
+fn main() -> i32 {
+    let s = pure_sum();
+    let _ = C.fetch_add(7u64, AtomicOrdering.seq_cst);
+    let c = C.load(AtomicOrdering.seq_cst).as(i32);
+    unsafe {
+        V = 1;
+        smash(V.ref);
+    }
+    let v = unsafe { V };
+    if s == 42 and c == 7 and v == 6 {
+        return 0;
+    }
+    1
+}
+"#;
+    let (errs, diags) = check_case(&dir, "good_dr0016", good_dr0016);
+    assert_eq!(
+        errs, 0,
+        "DR-0016 positive: pure immutable static reads + AtomicU64 + unsafe static var must pass, got:\n{diags}"
+    );
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        let rc = build_and_run_case(&dir, "good_dr0016", good_dr0016, opt);
+        assert_eq!(
+            rc, 0,
+            "DR-0016 positive runtime ({opt:?}) expected exit 0, got {rc}"
+        );
+    }
 }

@@ -1,7 +1,7 @@
 # Issue 0182: `classify_static_read` Falsely Classifies Writable `static` Declarations as `StaticReadKind::Immutable`, Allowing `pure fn` (`P4`) to Observe Mutable Global State
 
 - **Severity**: **Sev-1 (Unsound `pure fn` / P4 Referential Transparency Certification)**
-- **Status**: Open (verified on `sound/fixes@5836c08d`, `luna-s1-wave16`)
+- **Status**: Resolved (DR-0016 `static var` + `T :- Sync` immutable `static` in `f165f6d4`, plus `fcu_verify` 4-way `StaticReadKind` P4 purity & interprocedural `E7305` read-only enforcement in `swarm/fix-verify`)
 - **Affected Subsystems**:
   - `compiler/fcu_verify/src/memory_effects.rs:2772-2783`, `10142-10167` (`classify_static_read`), `10189-10194` (`enforce_contract_boundaries`)
   - `compiler/fcu_elab/src/executor.rs:807-813` (`let is_mut = init.is_none() || volatile || is_c_abi;`)

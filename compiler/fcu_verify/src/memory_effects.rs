@@ -1795,11 +1795,16 @@ struct MemoryVerifier<'a, 'fcu> {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum StaticReadKind {
-    /// Non-volatile Flurry `static` storage. Until `DR-0016` introduces a genuinely non-writable
-    /// read-only `static` form, all non-volatile Flurry `static` declarations are writable in safe
-    /// code (`G = ...` and `G.ref.* = ...`) and therefore MUST NOT be certified as `P4` immutable
-    /// constants (Issue 0182).
+    /// Initialized immutable `static` whose type contains no volatile or interior-mutable storage
+    /// (DR-0016, Issue 0182). Safe to read in P4 `pure fn`; any write/kill/move is rejected.
+    Immutable,
+    /// Immutable `static` holding `Sync` interior-mutable synchronization state (`Atomic*`,
+    /// `Mutex`, `RwLock`, `OnceLock`, etc.). Interior mutation is allowed; reading is at most P3
+    /// and rejected in `pure fn` (`E7501`).
+    InteriorMutable,
+    /// Explicitly mutable `static var`, uninitialized `static`, or extern/C-ABI `static`.
     Mutable,
+    /// `^attrs.mem.volatile` static or static containing a volatile field (DR-0015).
     Volatile,
 }
 
@@ -2623,6 +2628,9 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 self.check_constant_access(fp.kind, site.expr);
             }
             Some(fcu::GlobalRuntimeOrigin::StaticAddr(decl)) => {
+                if self.classify_static_read(decl) == StaticReadKind::Immutable {
+                    self.check_immutable_static_access(decl, fp.kind, site.expr);
+                }
                 let mut relocated = fp.clone();
                 relocated.root_kind = FootprintRootKind::GlobalStatic;
                 relocated.slot = decl.0;
@@ -3921,11 +3929,15 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         self.output.memory_effect = MemoryEffect::Unknown;
                         self.output.purity_tier = PurityTier::P0;
                     }
-                    StaticReadKind::Mutable => {
+                    StaticReadKind::Mutable | StaticReadKind::InteriorMutable => {
                         self.output.memory_effect =
                             join_memory_effect(self.output.memory_effect, MemoryEffect::ReadOnly);
                         self.output.purity_tier =
                             join_purity_tier(self.output.purity_tier, PurityTier::P3);
+                    }
+                    StaticReadKind::Immutable => {
+                        // DR-0016 (Issue 0182): pure initialized immutable `static` reads are
+                        // referentially transparent (P4/P5), matching `MemoryRootKind::Constant`.
                     }
                 }
             }
@@ -4184,6 +4196,10 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         };
         if node.origin == ResourceOrigin::Constant {
             self.check_constant_access(kind, site_expr);
+        } else if let ResourceOrigin::GlobalStatic(decl) = node.origin
+            && self.classify_static_read(decl) == StaticReadKind::Immutable
+        {
+            self.check_immutable_static_access(decl, kind, site_expr);
         }
         if matches!(
             kind,
@@ -4857,6 +4873,30 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 diag_code::LOCAL_REACHABILITY_VIOLATION,
                 "cannot mutate read-only constant storage",
                 Vec::new(),
+            );
+        }
+    }
+
+    fn check_immutable_static_access(&mut self, decl: DeclId, kind: FootprintKind, expr: ExprId) {
+        if matches!(
+            kind,
+            FootprintKind::Write | FootprintKind::Kill | FootprintKind::Move
+        ) && self.try_mark_reported(diag_code::LOCAL_REACHABILITY_VIOLATION, expr, decl.0)
+        {
+            let sname = self.decl_short_name(decl);
+            let mut notes = Vec::new();
+            self.push_help(
+                &mut notes,
+                format!(
+                    "help: declare `static var {sname}` (accessed inside `unsafe`) or wrap shared mutable state in a `Sync` interior-mutable primitive (`Atomic*` / `Mutex`)"
+                ),
+            );
+            self.emit_error_with_notes(
+                expr,
+                None,
+                diag_code::LOCAL_REACHABILITY_VIOLATION,
+                format!("cannot mutate immutable `static` `{sname}`"),
+                notes,
             );
         }
     }
@@ -9690,7 +9730,14 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         // evidence of an actual store. The contract of an
                         // unsafe function pointer may specify a read-only
                         // input. Keep the clobber for flow analysis.
-                        if state.nodes[adep.node.0 as usize].origin == ResourceOrigin::Constant
+                        let is_read_only_global = match state.nodes[adep.node.0 as usize].origin {
+                            ResourceOrigin::Constant => true,
+                            ResourceOrigin::GlobalStatic(decl) => {
+                                self.classify_static_read(decl) == StaticReadKind::Immutable
+                            }
+                            _ => false,
+                        };
+                        if is_read_only_global
                             && crate::provider::inspect_fn_signature(self.pt.fcu, callee_ty).4
                         {
                             continue;
@@ -11129,15 +11176,30 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             if fp.kind == FootprintKind::Kill {
                                 let is_interior = fp.field_or_target.is_interior();
                                 if is_interior {
-                                    // `KillAllocation` / `KillInterior` at depth `d` may drop or
-                                    // replace elements stored inside that allocation (e.g.
-                                    // `Box.set`/`Box.replace` dropping `T = Box<i32>`/`String`,
-                                    // Issue 0163, or `Vec.truncate`/`pop`), so the kill MUST
-                                    // extend through all deeper nested allocations `[d..=u8::MAX]`.
-                                    // Lower-bounding `kill_min_depth` at `adep.buffer_depth + 1`
-                                    // still preserves outer-buffer views (depth <= `buffer_depth`,
-                                    // e.g. Issue 0390 outer `MutexGuard`) when mutating an inner
-                                    // owned container.
+                                    // `docs/resource-management/memory-effects.md` ("释放分配 vs
+                                    // 清空元素"): a pure allocation kill (`KillAllocation`, e.g.
+                                    // `kill(self.buffer())` on reallocation) terminates only the
+                                    // allocation at depth `d`; elements are moved and their own
+                                    // nested allocations survive. Element-value / interior kills
+                                    // (`kill(self.sub_view(..))`, `KillInterior`) destroy the
+                                    // element values and therefore extend to `[d..=u8::MAX]`.
+                                    let is_alloc_only = SignatureGuarantee::decode(guarantees)
+                                        .any(|g| {
+                                            matches!(
+                                                g,
+                                                SignatureGuarantee::KillAllocation(slot)
+                                                    | SignatureGuarantee::KillAllocationPath(slot, _)
+                                                    if slot == fp.slot
+                                            )
+                                        })
+                                        && !SignatureGuarantee::decode(guarantees).any(|g| {
+                                            matches!(
+                                                g,
+                                                SignatureGuarantee::KillInterior(_)
+                                                    | SignatureGuarantee::KillInteriorPath(_, _)
+                                                    | SignatureGuarantee::Kill(_)
+                                            )
+                                        });
                                     let arg_pointee_is_owned = arg_exprs
                                         .get(fp.slot as usize)
                                         .copied()
@@ -11157,7 +11219,11 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                         });
                                     let (kill_min_depth, kill_max_depth) =
                                         if adep.interior_generation.is_none() {
-                                            (1u8, u8::MAX)
+                                            if !adep.indirect_deref && is_alloc_only {
+                                                (1u8, 1u8)
+                                            } else {
+                                                (1u8, u8::MAX)
+                                            }
                                         } else if !adep.field_aliased
                                             && !adep.from_connect
                                             && !matches!(adep.field, Projection::DerefPath(_))
@@ -11165,7 +11231,11 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                             && adep.buffer_depth >= 1
                                         {
                                             let target_depth = adep.buffer_depth.saturating_add(1);
-                                            (target_depth, u8::MAX)
+                                            if is_alloc_only {
+                                                (target_depth, target_depth)
+                                            } else {
+                                                (target_depth, u8::MAX)
+                                            }
                                         } else {
                                             (1u8, u8::MAX)
                                         };
@@ -11390,6 +11460,13 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                         continue;
                                     }
                                     Some(fcu::GlobalRuntimeOrigin::StaticAddr(decl)) => {
+                                        if self.classify_static_read(decl)
+                                            == StaticReadKind::Immutable
+                                        {
+                                            self.check_immutable_static_access(
+                                                decl, fp.kind, call_expr,
+                                            );
+                                        }
                                         relocated.root_kind = FootprintRootKind::GlobalStatic;
                                         relocated.slot = decl.0;
                                     }
@@ -13009,7 +13086,9 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     .locals
                     .get(l.index())
                     .is_some_and(|m| m.flags.contains(body_ir::LocalFlags::MUTABLE)),
-                ResourceOrigin::GlobalStatic(_) => true,
+                ResourceOrigin::GlobalStatic(decl) => {
+                    self.classify_static_read(decl) != StaticReadKind::Immutable
+                }
                 _ => false,
             },
             SignatureGuarantee::GhostReadOnly(_) => match node.origin {
@@ -13022,6 +13101,9 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         )
                 }
                 ResourceOrigin::Constant => true,
+                ResourceOrigin::GlobalStatic(decl) => {
+                    self.classify_static_read(decl) == StaticReadKind::Immutable
+                }
                 ResourceOrigin::Local(l) => self
                     .body
                     .locals
@@ -15539,12 +15621,19 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         {
             return StaticReadKind::Volatile;
         }
-        // Issue 0182: Flurry currently has a single `static id: T = init` syntax whose storage is
-        // writable in safe code (`G = ...` and `G.ref.* = ...`) regardless of `StaticData.is_mut`.
-        // Until `DR-0016` introduces a genuinely non-writable read-only `static` form, classify
-        // all non-volatile `static` reads as `Mutable` (at most `P3`, rejected in `pure fn`);
-        // compile-time `const` and `MemoryRootKind::Constant` remain `P4`/`P5` pure.
-        StaticReadKind::Mutable
+        if self.pt.fcu.decls.is_mutable_static(decl) {
+            return StaticReadKind::Mutable;
+        }
+        match self.pt.fcu.decls.statics.get(decl.0) {
+            Some(st) if !st.is_mut && !st.volatile && st.init != TermId::ANY_TYPE => {
+                if crate::provider::type_has_interior_mutability(self.pt.fcu, st.ty) {
+                    StaticReadKind::InteriorMutable
+                } else {
+                    StaticReadKind::Immutable
+                }
+            }
+            _ => StaticReadKind::Mutable,
+        }
     }
 
     fn trait_view_accesses(
@@ -16352,6 +16441,12 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 if e.kind == FootprintKind::Read
                     && e.root_kind == FootprintRootKind::RootRegion
                     && e.slot == MemoryRootKind::Constant as u32
+                {
+                    return false;
+                }
+                if e.kind == FootprintKind::Read
+                    && e.root_kind == FootprintRootKind::GlobalStatic
+                    && self.classify_static_read(DeclId(e.slot)) == StaticReadKind::Immutable
                 {
                     return false;
                 }
