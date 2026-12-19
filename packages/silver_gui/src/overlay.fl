@@ -1,4 +1,4 @@
-use dsl.{UiNode, vbox}
+use dsl.{UiNode, stack, vbox}
 use silver_layout.{AlignItems, Dimension, LogicalInsets, Rect, Size, Vec2}
 use silver_raster.FillStyle;
 use std.prelude.*;
@@ -47,13 +47,11 @@ impl Overlay {
         let r = self.bounds;
         let w = Dimension.px(self.viewport.width);
         let h = Dimension.px(self.viewport.height);
-        let margin = LogicalInsets.new(0.0f32, 0.0f32, 0.0f32, -self.viewport.height);
-        let base = vbox { width: w, height: h, flex_shrink: 0.0f32, margin: margin, content }
         let dismiss: ?u32 = self.policy match {
             .modal(tag) => tag,
             .passive => null,
         }
-        var barrier = vbox { width: w, height: h, flex_shrink: 0.0f32, margin: margin, tag: dismiss }
+        var barrier = vbox { width: w, height: h, tag: dismiss }
         if scrim is color? do {
             barrier.props.fill = FillStyle.solid(color);
         }
@@ -66,7 +64,7 @@ impl Overlay {
             margin: LogicalInsets.new(r.x, r.y, 0.0f32, 0.0f32),
             floating,
         }
-        var root = vbox { width: w, height: h, align_items: AlignItems.start, clip: true, base, barrier, panel }
+        var root = stack { width: w, height: h, clip: true, content, barrier, panel }
         root.props.overlay = self.policy;
         root
     }

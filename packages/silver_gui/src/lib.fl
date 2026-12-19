@@ -116,17 +116,20 @@ pub use dsl.{
     card,
     components,
     each,
+    flow,
     framebuffer,
     grid,
     hbox,
     label,
     panel,
+    positioned,
     progress,
     repeat,
     secondary_button,
     show_if,
     slider,
     spacer,
+    stack,
     svg_button,
     svg_image,
     toggle_button,
@@ -148,7 +151,7 @@ pub use runtime.{
     pull_event,
     widget_wait,
 }
-pub use theme.{Theme, theme_ctx}
+pub use theme.{Density, Theme, theme_ctx}
 
 -- Convenient top-level re-exports from independent Silver packages
 pub use silver_draw.BezierPrimitive;

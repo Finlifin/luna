@@ -197,6 +197,10 @@ pub struct UiProps {
     -- The optional offset is in physical pixels, after snapping.
     snapped_text_dx: ?u32,
     single_line: bool,
+    explicit_font: bool = false,
+    explicit_padding: bool = false,
+    tabular: bool = false,
+    ellipsis: bool = false,
     text_align: f32,
     font_px: u16,
     tag: ?u32,
@@ -302,7 +306,13 @@ impl ExtendedVariadicCollector for WidgetProps<kind> where kind: Symbol {
                     meta.compilation.err("grid_cols requires a grid")
                 }
                 inline if
-                    (key == .snapped_text_dx or key == .single_line or key == .text_align or key == .font_px or key == .color)
+                    (key == .tabular
+                        or key == .ellipsis
+                        or key == .snapped_text_dx
+                        or key == .single_line
+                        or key == .text_align
+                        or key == .font_px
+                        or key == .color)
                         and kind != .label
                         and kind != .button
                 {
@@ -348,6 +358,18 @@ impl ExtendedVariadicCollector for WidgetProps<kind> where kind: Symbol {
         inline if Type.predicates.has_field(Ps, .grid_cols) {
             p.style.mode = LayoutMode.grid;
             p.style.grid_cols = p.style.grid_cols.max(1u16);
+        }
+        inline if Type.predicates.has_field(Ps, .font_px) or Type.predicates.has_field(Ps, .appearance) {
+            p.explicit_font = true;
+        }
+        inline if Type.predicates.has_field(Ps, .padding) {
+            p.explicit_padding = true;
+        }
+        inline if kind == .button and not Type.predicates.has_field(Ps, .single_line) {
+            p.single_line = true;
+        }
+        inline if kind == .button and not Type.predicates.has_field(Ps, .text_align) {
+            p.text_align = 0.5f32;
         }
         WidgetProps<kind> { props: p }
     }
@@ -678,6 +700,22 @@ pub fn hbox(...children: UiChildren, ...props: WidgetProps<.hbox>) -> &children 
     UiNode { projection: null, decoration: null, kind: UiNodeKind.container, props: p, text: String.new(), children: children.items }
 }
 
+pub fn stack(...children: UiChildren, ...props: WidgetProps<.vbox>) -> &children UiNode {
+    var p = props.props;
+    p.style.mode = LayoutMode.stack;
+    UiNode { projection: null, decoration: null, kind: UiNodeKind.container, props: p, text: String.new(), children: children.items }
+}
+
+pub fn flow(...children: UiChildren, ...props: WidgetProps<.hbox>) -> &children UiNode {
+    var p = props.props;
+    p.style.mode = LayoutMode.flow;
+    UiNode { projection: null, decoration: null, kind: UiNodeKind.container, props: p, text: String.new(), children: children.items }
+}
+
+pub fn positioned(x: f32, y: f32, w: f32, h: f32, item: UiNode) -> &item UiNode {
+    vbox { width: Dimension.px(w), height: Dimension.px(h), margin: LogicalInsets.new(x, y, 0.0f32, 0.0f32), item }
+}
+
 pub fn grid(...children: UiChildren, ...props: WidgetProps<.grid>) -> &children UiNode {
     var p = props.props;
     var s = p.style;
@@ -719,11 +757,8 @@ pub fn card(...children: UiChildren, ...props: WidgetProps<.card>) -> #[theme_ct
     if p.fill matches null {
         p.fill = FillStyle.solid(t.card);
     }
-    if p.border_color matches null {
+    if p.border_width > 0.0f32 and p.border_color matches null {
         p.border_color = t.border;
-        if p.border_width <= 0.0f32 {
-            p.border_width = 1.0f32;
-        }
     }
     if p.radius matches null {
         p.radius = t.radius;
@@ -738,12 +773,22 @@ pub fn label(content: str, ...props: WidgetProps<.label>) -> #[theme_ctx] UiNode
     make_label(content, props)#
 }
 
+fn text_baseline(p: *UiProps) {
+    if p.single_line.* and p.style.baseline.* matches null {
+        let height = p.style.height.*.unwrap_px_or(0.0f32);
+        if height > 0.0f32 {
+            p.style.baseline.* = height * 0.5f32 + p.font_px.*.as(f32) * 0.36f32;
+        }
+    }
+}
+
 fn make_label(content: str, props: WidgetProps<.label>) -> #[theme_ctx] UiNode {
     let t = theme_ctx()#;
     var p = props.props;
     if p.text_color matches null {
         p.text_color = t.text_primary;
     }
+    text_baseline(p.ref);
     UiNode { projection: null, decoration: null, kind: UiNodeKind.label, props: p, text: owned_text(content), children: Vec<UiNode>.new() }
 }
 
@@ -794,12 +839,16 @@ fn make_button(title: str, props: WidgetProps<.button>) -> #[theme_ctx] UiNode {
     }
     var s = p.style;
     if not s.height.is_definite() {
-        s.height = 36px;
+        s.height = Dimension.px(t.density.height());
     }
-    if s.padding.inline_start <= 0.0f32 {
-        s.padding = LogicalInsets.symmetric(14.0f32, 8.0f32);
+    if not p.explicit_font {
+        p.font_px = t.density.font_size();
+    }
+    if not p.explicit_padding and s.padding.inline_start <= 0.0f32 {
+        s.padding = LogicalInsets.symmetric(t.density.inset(), t.density.gap());
     }
     p.style = s;
+    text_baseline(p.ref);
     UiNode { projection: null, decoration: null, kind: UiNodeKind.button, props: p, text: owned_text(title), children: Vec<UiNode>.new() }
 }
 

@@ -660,3 +660,29 @@ test color_bitmap_does_not_alias_text_on_index_growth {
     let pixel = atlas.sample_rgba(image.atlas_x, image.atlas_y);
     check(pixel[0usize].* == 5u8 and pixel[3usize].* == 230u8);
 }
+
+test bounded_single_line_and_digit_metrics {
+    var shaper = TextShaper.new(32usize)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    var atlas = GlyphAtlas.new(512u32, 512u32, 64u32, 64u32)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    let style = TextStyle.new(16u16).with_tabular_digits(true);
+    let a = shaper.layout_text(atlas.ref, "111", style, 0.0f32)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    let b = shaper.layout_text(atlas.ref, "890", style, 0.0f32)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    check(a.bounds().width == b.bounds().width);
+    let c = shaper.layout_text(atlas.ref, "中文 very long label", style.ellipsize(56.0f32), 0.0f32)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    check(c.bounds().width <= 56.0f32 and c.glyph_count() > 0usize);
+    check(c.glyph_at(c.glyph_count() - 1usize).entry.codepoint == 8230u32);
+    let empty = shaper.layout_text(atlas.ref, "abc", style.ellipsize(0.0f32), 0.0f32)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    check(empty.glyph_count() == 0usize);
+}

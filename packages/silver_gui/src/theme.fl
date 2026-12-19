@@ -8,7 +8,43 @@ use std.prelude.*;
 use style.linear_rgb;
 use wgpu_kit.LinearColor;
 
+pub enum Density {
+    compact,
+    regular,
+    touch,
+}
+
+derive Clone, Copy, Eq, Debug for Density;
+
+impl Density {
+    pub pure fn height(self) -> f32 =
+        self match {
+            .compact => 30.0f32,
+            .regular => 36.0f32,
+            .touch => 48.0f32,
+        }
+    pub pure fn inset(self) -> f32 =
+        self match {
+            .compact => 9.0f32,
+            .regular => 14.0f32,
+            .touch => 18.0f32,
+        }
+    pub pure fn gap(self) -> f32 =
+        self match {
+            .compact => 4.0f32,
+            .regular => 8.0f32,
+            .touch => 12.0f32,
+        }
+    pub pure fn font_size(self) -> u16 =
+        self match {
+            .compact => 13u16,
+            .regular => 14u16,
+            .touch => 16u16,
+        }
+}
+
 pub struct Theme {
+    pub density: Density = .regular,
     scheme: ColorScheme,
     pub shadow: LinearColor,
     pub selection: LinearColor,
@@ -63,8 +99,25 @@ impl Theme {
         }
     }
 
+    pub pure fn with_density(self, density: Density) -> Self {
+        var next = self;
+        next.density = density;
+        next.button_radius = density match {
+            .compact => 8.0f32,
+            .regular => 10.0f32,
+            .touch => 16.0f32,
+        }
+        next.radius = density match {
+            .compact => 12.0f32,
+            .regular => 18.0f32,
+            .touch => 30.0f32,
+        }
+        next
+    }
+
     pub pure fn with_colors(self, p: ColorScheme) -> Self {
         var next = Self.from_colors(p);
+        next.density = self.density;
         next.radius = self.radius;
         next.button_radius = self.button_radius;
         next.use_squircle = self.use_squircle;

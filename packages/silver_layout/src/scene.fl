@@ -538,8 +538,15 @@ where
             content_h = intr.height;
         } else {
             style.mode match {
+                .stack or .flow => {
+                    let size = self.layout_layers(id, style, Rect.new(0.0f32, 0.0f32, inner_avail_w, inner_avail_h), dir, false);
+                    content_w = size.width;
+                    content_h = size.height;
+                },
                 .flex => {
                     let horiz = style.direction.is_horizontal();
+                    var above = 0.0f32;
+                    var below = 0.0f32;
                     var visible_children: u32 = 0u32;
                     var cur = self.col_first_child(idx);
                     while true {
@@ -554,7 +561,14 @@ where
                                     let outer_h = csz.height + cm.vertical();
                                     if horiz {
                                         content_w = content_w + outer_w;
-                                        content_h = f32_max(content_h, outer_h);
+                                        if style.align_items == .baseline {
+                                            let top = cm.top + cs.baseline.unwrap_or(csz.height);
+                                            above = above.max(top);
+                                            below = below.max(outer_h - top);
+                                            content_h = above + below;
+                                        } else {
+                                            content_h = f32_max(content_h, outer_h);
+                                        }
                                     } else {
                                         content_w = f32_max(content_w, outer_w);
                                         content_h = content_h + outer_h;
@@ -674,9 +688,53 @@ where
         let inner = snapped.inset(pad);
 
         style.mode match {
+            .stack or .flow => {
+                let _ = self.layout_layers(id, style, inner, dir, true);
+            },
             .flex => self.layout_flex_children(id, style, inner, dir),
             .grid => self.layout_grid_children(id, style, inner, dir),
         }
+    }
+
+    -- A stack starts every child at the content origin. Flow advances in
+    -- logical order, wrapping whole margin boxes. Share the measurement pass
+    -- with placement so an auto-height flow reserves exactly its line heights.
+    fn layout_layers(*self, parent: NodeId, style: LayoutStyle, inner: Rect, dir: Direction, place: bool) -> Size {
+        var cur = self.col_first_child(parent.index());
+        var x = 0.0f32;
+        var y = 0.0f32;
+        var row = 0.0f32;
+        var width = 0.0f32;
+        var occupied = false;
+        while true {
+            let child? = cur else { break; }
+            let idx = child.index();
+            cur = self.col_next_sibling(idx);
+            continue while not self.col_flags(idx).visible;
+            let margin = self.col_style(idx).margin.resolve(dir);
+            let size = self.measure(child, inner.width, inner.height);
+            let w = size.width + margin.horizontal();
+            if style.mode == .flow and occupied {
+                if x + style.gap + w > inner.width {
+                    y += row + style.row_gap;
+                    x = 0.0f32;
+                    row = 0.0f32;
+                } else {
+                    x += style.gap;
+                }
+            }
+            if place {
+                let extent = mirror_x(dir, inner.x, inner.width, inner.x + x, w);
+                self.layout_node(child, Rect.new(extent + margin.left, inner.y + y + margin.top, size.width, size.height));
+            }
+            row = row.max(size.height + margin.vertical());
+            width = width.max(x + w);
+            if style.mode == .flow {
+                x += w;
+            }
+            occupied = true;
+        }
+        Size.new(width, y + row)
     }
 
     fn layout_flex_children(*self, parent: NodeId, style: LayoutStyle, inner: Rect, dir: Direction) {
@@ -687,6 +745,7 @@ where
 
         var kids = Vec<NodeId>.new();
         var base_sizes = Vec<Size>.new();
+        var baseline = 0.0f32;
         var total_base_main: f32 = 0.0f32;
         var total_grow: f32 = 0.0f32;
         var total_shrink: f32 = 0.0f32;
@@ -700,6 +759,9 @@ where
                         let cs = self.col_style(c_idx);
                         let cm = cs.margin.resolve(dir);
                         let sz = self.measure(cid, inner.width, inner.height);
+                        if horiz and style.align_items == .baseline {
+                            baseline = baseline.max(cm.top + cs.baseline.unwrap_or(sz.height));
+                        }
                         kids.push(cid);
                         base_sizes.push(sz);
                         let main_span = if horiz { sz.width + cm.horizontal() } else { sz.height + cm.vertical() }
@@ -792,7 +854,7 @@ where
                 .stretch => {
                     if has_definite_cross { child_cross_base } else { f32_max(0.0f32, cross_avail - cross_margin) }
                 },
-                .start => child_cross_base,
+                .start or .baseline => child_cross_base,
                 .center => child_cross_base,
                 .end => child_cross_base,
             }
@@ -803,6 +865,7 @@ where
                 .stretch => 0.0f32,
                 .center => cross_free * 0.5f32,
                 .end => cross_free,
+                .baseline => if horiz { baseline - cm.top - cs.baseline.unwrap_or(sz.height) } else { 0.0f32 },
             }
 
             let child_rect = if horiz {

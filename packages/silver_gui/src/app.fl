@@ -170,6 +170,7 @@ pure fn insets_eq(a: LogicalInsets, b: LogicalInsets) -> bool {
 pure fn layout_style_eq(a: LayoutStyle, b: LayoutStyle) -> bool {
     a.mode == b.mode
         and a.direction == b.direction
+        and opt_f32_eq(a.baseline, b.baseline)
         and a.align_items == b.align_items
         and a.justify_content == b.justify_content
         and dim_eq(a.width, b.width)
@@ -288,6 +289,8 @@ pure fn props_visual_eq(a: UiProps, b: UiProps) -> bool {
         and a.interaction == b.interaction
         and a.editing == b.editing
         and opt_u32_eq(a.snapped_text_dx, b.snapped_text_dx)
+        and a.tabular == b.tabular
+        and a.ellipsis == b.ellipsis
         and a.single_line == b.single_line
         and a.text_align == b.text_align
         and a.font_px == b.font_px
@@ -2805,7 +2808,10 @@ impl SilverApp {
             let snap = props.snapped_text_dx matches _?;
             let fixed = not props.single_line and snap;
             let raster_scale = fixed.select(scale, 1.0f32);
-            let style = TextStyle.new(fixed.select(props.font_px, px)).with_direction(self.direction.*);
+            var style = TextStyle.new(fixed.select(props.font_px, px)).with_direction(self.direction.*).with_tabular_digits(props.tabular);
+            if props.single_line and props.ellipsis {
+                style = style.ellipsize(rect.width);
+            }
             let wrap = if props.single_line { 0.0f32 } else { rect.width / raster_scale }
             if not props.single_line and kind != UiNodeKind.button {
                 let origin = props.snapped_text_dx match {
@@ -2818,7 +2824,13 @@ impl SilverApp {
                     e => return error GuiErr.FontFailed(e),
                 }
             } else {
-                if snap or not props.single_line or not self.stream.reuse_line(txt, px, rect, props.text_align, dy, tc) {
+                if
+                    snap
+                        or props.tabular
+                        or props.ellipsis
+                        or not props.single_line
+                        or not self.stream.reuse_line(txt, px, rect, props.text_align, dy, tc)
+                {
                     var tl = self.shaper.layout_text(self.atlas, txt, style, wrap, .raster_scale = raster_scale)! {
                         e => return error GuiErr.FontFailed(e),
                     }
@@ -2826,7 +2838,12 @@ impl SilverApp {
                         px = (px.as(f32) * rect.width / tl.bounds().width).as(u16).max(1u16);
                         tl = self
                             .shaper
-                            .layout_text(self.atlas, self.mounted[idx].text.as_str(), TextStyle.new(px).with_direction(self.direction.*), 0.0f32)! {
+                            .layout_text(
+                                self.atlas,
+                                self.mounted[idx].text.as_str(),
+                                TextStyle.new(px).with_direction(self.direction.*).with_tabular_digits(props.tabular),
+                                0.0f32,
+                            )! {
                             e => return error GuiErr.FontFailed(e),
                         }
                     }
@@ -2849,7 +2866,7 @@ impl SilverApp {
                             },
                             tc,
                             .offset_y = props.single_line.select(dy, 0.0f32),
-                            .line = if props.single_line { self.mounted[idx].text.as_str() } else { "" },
+                            .line = if props.single_line and not props.tabular and not props.ellipsis { self.mounted[idx].text.as_str() } else { "" },
                             .px = props.single_line.select(px, 0u16),
                         );
                 }

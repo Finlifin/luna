@@ -38,6 +38,8 @@ pub struct TextRunFlags {
 derive Clone, Copy, Eq for TextRunFlags;
 
 pub struct TextStyle {
+    tabular: bool = false,
+    ellipsis_width: ?f32 = null,
     font_px: u16,
     line_height_mul: f32,
     letter_spacing: f32,
@@ -56,6 +58,18 @@ impl TextStyle {
             base_direction: Direction.ltr,
             flags: TextRunFlags { is_rtl: false, has_combining: false, cjk_kinsoku: true, monospace: false, bold: false, italic: false },
         }
+    }
+
+    pub pure fn with_tabular_digits(self, enabled: bool) -> Self {
+        var next = self;
+        next.tabular = enabled;
+        next
+    }
+
+    pub pure fn ellipsize(self, width: f32) -> Self {
+        var next = self;
+        next.ellipsis_width = width.max(0.0f32);
+        next
     }
 
     pub pure fn with_direction(self, dir: Direction) -> Self {
@@ -386,7 +400,9 @@ where
     }
 
     fn measure_advance(*self, atlas: *GlyphAtlas, cp: u32, style: TextStyle) -> !FontErr f32 {
-        let key = (cp.as(u64) * 131072u64) + style.font_px.as(u64) * 2u64 + if style.flags.monospace { 1u64 } else { 0u64 }
+        let digit = style.tabular and cp >= 48u32 and cp <= 57u32;
+        let scalar = if digit { 1114112u32 } else { cp }
+        let key = (scalar.as(u64) * 131072u64) + style.font_px.as(u64) * 2u64 + if style.flags.monospace { 1u64 } else { 0u64 }
         self.advance_cache.get(key) match {
             cached? => {
                 self.cache_hits.* = self.cache_hits.* + 1u64;
@@ -396,7 +412,13 @@ where
         }
         self.cache_misses.* = self.cache_misses.* + 1u64;
         let entry = atlas.get_or_rasterize(cp, style.font_px, 0u8)!;
-        let adv = if style.flags.monospace { f32_max(6.0f32, style.font_px.as(f32)) * 0.62f32 } else { entry.advance }
+        var adv = if style.flags.monospace { f32_max(6.0f32, style.font_px.as(f32)) * 0.62f32 } else { entry.advance }
+        if digit and not style.flags.monospace {
+            for i in 48u32..58u32 {
+                let entry = atlas.get_or_rasterize(i, style.font_px, 0u8)!;
+                adv = adv.max(entry.advance);
+            }
+        }
         if self.advance_cache.len() >= self.cache_capacity.* {
             self.advance_cache.clear();
         }
@@ -445,6 +467,7 @@ where
         -- Bound the initial estimate for multibyte and long input.
         var items = Vec<DecodedCluster>.with_capacity(total.min(256u64).as(usize));
         var reorder = base_level != 0u8;
+        var line_width = 0.0f32;
         var pos: u64 = 0u64;
         while pos < total {
             let pair = builtin.text.decode_utf8_char(text, pos) match {
@@ -468,6 +491,32 @@ where
             }
             reorder = reorder or level != 0u8;
             let adv = if is_nl { 0.0f32 } else { self.measure_advance(atlas, cp, style)! }
+            if style.ellipsis_width is limit? do {
+                if is_nl or line_width + adv > limit {
+                    let dots = self.measure_advance(atlas, 8230u32, style)!;
+                    while items.len() > 0usize and line_width + dots > limit {
+                        let removed = items.pop().unwrap();
+                        pos = removed.byte_start.as(u64);
+                        line_width -= removed.advance;
+                    }
+                    if dots <= limit {
+                        items
+                            .push(
+                                DecodedCluster {
+                                    cp: 8230u32,
+                                    byte_start: pos.as(usize),
+                                    byte_end: total.as(usize),
+                                    bidi_level: base_level,
+                                    advance: dots,
+                                    is_break_space: false,
+                                    is_newline: false,
+                                },
+                            );
+                    }
+                    break;
+                }
+                line_width += adv;
+            }
             items
                 .push(
                     DecodedCluster {
