@@ -110,6 +110,15 @@ static void test_transfers(void) {
 
 int main(void) {
   test_transfers();
+  GpuFrame plane = {.atlas_id = 10, .mask_w = 1024, .mask_h = 32,
+                    .color_w = 64, .color_h = 4};
+  AtlasCursor previous = atlas_cursor(&plane);
+  assert(atlas_continues(previous, &plane));
+  plane.mask_h *= 2;
+  assert(!atlas_continues(previous, &plane));
+  previous = atlas_cursor(&plane);
+  plane.color_h *= 2;
+  assert(!atlas_continues(previous, &plane));
   Window sample = {0};
   GVariantBuilder b;
   g_variant_builder_init(&b, G_VARIANT_TYPE_VARDICT);

@@ -522,3 +522,50 @@ test opaque_backdrop_keeps_repaint_edges_and_respects_clips {
     let kept = arena.batch.compile_stream(layers.ref, 200u32, 120u32, null, 0u64);
     check(kept.instance_count() == 4u32);
 }
+
+fn verify_compact(arena: *FrameArena, atlas: *GlyphAtlas) {
+    var stream = PrimitiveStream.new();
+    arena.capture(stream.ref, atlas, 220u32, 120u32, 1.0f32);
+    check(arena.mask_w.* == atlas.r8_width() and arena.color_w.* == atlas.rgba_width());
+    let masks = atlas.mask_bytes();
+    let mask = masks.slice(0usize, arena.mask.len()).unwrap();
+    let colors = atlas.color_bytes();
+    let color = colors.slice(0usize, arena.color.len()).unwrap();
+    check(arena.mask.as_slice().eq(mask.ref) and arena.color.as_slice().eq(color.ref));
+    for i in 0usize..arena.regions.len() {
+        let region = arena.regions[i].*;
+        if region.w != 0u32 and region.h != 0u32 {
+            let rows = if region.color != 0u32 { arena.color_h.* } else { arena.mask_h.* }
+            check(region.y + region.h <= rows);
+        }
+    }
+}
+
+test compact_atlas_keeps_all_glyphs_on_growth_and_reset {
+    var a = FrameArena.new(.compact_atlas = true);
+    var b = FrameArena.new(.compact_atlas = true);
+    var atlas = GlyphAtlas.new(128u32, 256u32, 64u32, 64u32)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    verify_compact(a.ref, atlas.ref);
+    let empty = a.mask.len();
+    check(empty < atlas.mask_bytes().len());
+    for i in 33u32..120u32 {
+        add_glyph(atlas.ref, i);
+        if i % 4u32 == 0u32 {
+            verify_compact(a.ref, atlas.ref);
+        }
+        if i % 9u32 == 0u32 {
+            verify_compact(b.ref, atlas.ref);
+        }
+    }
+    check(a.mask.len() > empty);
+    add_glyph(atlas.ref, 0x1F680u32);
+    verify_compact(a.ref, atlas.ref);
+    verify_compact(b.ref, atlas.ref);
+    atlas.reset();
+    verify_compact(b.ref, atlas.ref);
+    check(b.mask.len() == empty);
+    add_glyph(atlas.ref, 75u32);
+    verify_compact(a.ref, atlas.ref);
+}

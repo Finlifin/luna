@@ -34,15 +34,19 @@ typedef struct {
 typedef struct {
   uint64_t id;
   uint32_t generation, entries;
+  uint32_t mask_w, mask_h, color_w, color_h;
 } AtlasCursor;
 
 static inline bool atlas_continues(AtlasCursor c, const GpuFrame *f) {
   return f->atlas_id && c.id == f->atlas_id && c.generation == f->generation &&
+         c.mask_w == f->mask_w && c.mask_h == f->mask_h &&
+         c.color_w == f->color_w && c.color_h == f->color_h &&
          c.entries <= f->entries && (!f->entries || f->regions);
 }
 
 static inline AtlasCursor atlas_cursor(const GpuFrame *f) {
-  return (AtlasCursor){f->atlas_id, f->generation, f->entries};
+  return (AtlasCursor){f->atlas_id, f->generation, f->entries,
+                       f->mask_w, f->mask_h, f->color_w, f->color_h};
 }
 
 typedef struct {
