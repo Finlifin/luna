@@ -87,6 +87,7 @@ fn is_definition_only_node_kind(kind: NodeKind) -> bool {
             | NodeKind::TypealiasDef
             | NodeKind::NewtypeDef
             | NodeKind::StaticDef
+            | NodeKind::StaticVarDef
             | NodeKind::ModuleDef
             | NodeKind::ModStatement
             | NodeKind::TestDef

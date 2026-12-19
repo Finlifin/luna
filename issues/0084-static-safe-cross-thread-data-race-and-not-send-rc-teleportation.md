@@ -1,7 +1,7 @@
 # Issue 0084: `static` Allows 100% Safe Unsynchronized Cross-Thread Mutation, Data Races, and `!Send` `Rc<T>` Teleportation Across `thread.spawn`
 
 - **Severity**: Critical (Sev-0 Concurrency Soundness & `Send`/`Sync` Bypass)
-- **Status**: Open (verified on `dev@84a05d05`)
+- **Status**: Resolved (DR-0016 implemented: default `static id: T = init` is immutable and enforces `T :- std.sync.Sync` (`E2237`), forbids direct and pointer-deref writes in safe code (`E2262`), and explicit `static var` / uninitialized statics require `unsafe` for reads, writes, and `.ref` (`E2262`))
 - **Affected Subsystem**:
   - `compiler/fcu_elab/src/exprs.rs` (`DeclKind::Static` reads `L19472–19482` and assignments `L19924–19980`)
   - `compiler/fcu_verify/src/memory_effects.rs` (missing `unsafe` / `Sync` enforcement on mutable/process-shared `static` accesses)

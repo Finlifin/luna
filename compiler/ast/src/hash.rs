@@ -234,7 +234,7 @@ fn hash_item_split(
         }
 
         // const / static: (id, ty, init)
-        NodeKind::ConstDef | NodeKind::StaticDef => {
+        NodeKind::ConstDef | NodeKind::StaticDef | NodeKind::StaticVarDef => {
             let id = children[0];
             let ty = children[1];
             let init = children[2];

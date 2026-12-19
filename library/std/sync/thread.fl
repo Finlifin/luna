@@ -1565,7 +1565,7 @@ impl Debug for PanicInfo {
 -- lifetime guarantee in the slot, including across take and restore.
 pub typealias PanicHook = refines { nonescaping_args(itself) } (fn(*PanicInfo));
 
-static panic_hook_slot: ?PanicHook = null;
+static var panic_hook_slot: ?PanicHook = null;
 
 pub fn set_panic_hook(hook: fn(*PanicInfo)) -> void
 where requires nonescaping_args(hook)

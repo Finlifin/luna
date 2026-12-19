@@ -15,7 +15,7 @@ use symbol::DefId;
 /// Magic header for serialized per-file `OwnedFileHir` payloads inside `FileHirBacking::InMemory`.
 pub const OWNED_FILE_HIR_MAGIC: [u8; 4] = *b"FHIR";
 
-pub const OWNED_FILE_HIR_VERSION: u32 = 9;
+pub const OWNED_FILE_HIR_VERSION: u32 = 10;
 
 /// Dense expression index inside one [`OwnedFileHir`].
 #[repr(transparent)]
@@ -357,6 +357,7 @@ pub enum OwnedItemKind {
     Static {
         ty: OwnedExprId,
         init: Option<OwnedExprId>,
+        is_mut: bool,
     },
     Mod {
         items: Vec<DeclId>,
@@ -1311,9 +1312,10 @@ impl<'a, 'hir> FileHirLowerer<'a, 'hir> {
                 ty: self.lower_expr(ty),
                 init: self.lower_expr(init),
             },
-            hir::ItemKind::Static(ty, init) => OwnedItemKind::Static {
+            hir::ItemKind::Static(ty, init, is_mut) => OwnedItemKind::Static {
                 ty: self.lower_expr(ty),
                 init: init.map(|e| self.lower_expr(e)),
+                is_mut: *is_mut,
             },
             hir::ItemKind::Mod(m) => OwnedItemKind::Mod {
                 items: m.items.iter().filter_map(|o| self.owner_decl(*o)).collect(),
@@ -2375,8 +2377,8 @@ pub fn hash_owned_item(file: &OwnedFileHir, item: &OwnedItem) -> ([u8; 16], [u8;
             hash_expr(&mut hh, file, *ty);
             weight = hash_expr(&mut bh, file, *init);
         }
-        OwnedItemKind::Static { ty, init } => {
-            hh.update(b"static");
+        OwnedItemKind::Static { ty, init, is_mut } => {
+            hh.update(if *is_mut { b"static_var" } else { b"static" });
             hash_expr(&mut hh, file, *ty);
             if let Some(init) = init {
                 weight = hash_expr(&mut bh, file, *init);
@@ -3516,10 +3518,11 @@ fn enc_item(e: &mut Enc, item: &OwnedItem) {
             e.u32(ty.0);
             e.u32(init.0);
         }
-        OwnedItemKind::Static { ty, init } => {
+        OwnedItemKind::Static { ty, init, is_mut } => {
             e.u8(13);
             e.u32(ty.0);
             e.opt_expr(*init);
+            e.bool(*is_mut);
         }
         OwnedItemKind::Mod { items } => {
             e.u8(14);
@@ -3785,6 +3788,7 @@ fn dec_item(d: &mut Dec<'_>) -> Result<OwnedItem, String> {
         13 => OwnedItemKind::Static {
             ty: OwnedExprId(d.u32()?),
             init: d.opt_expr()?,
+            is_mut: d.bool()?,
         },
         14 => {
             let n = d.u32()? as usize;

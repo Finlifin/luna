@@ -599,8 +599,9 @@ fn compute_owner_hash(
             body.tag(b"body:const");
             body.hash_expr(val);
         }
-        ItemKind::Static(ty, init) => {
+        ItemKind::Static(ty, init, is_mut) => {
             header.tag(b"kind:static");
+            header.bool(*is_mut);
             header.hash_expr(ty);
             body.tag(b"body:static");
             body.opt(*init, HashCtx::hash_expr);

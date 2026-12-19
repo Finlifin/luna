@@ -3777,3 +3777,130 @@ fn main() -> i32 {
         assert_eq!(build_and_run_opt("dr0014_positive_derive_send_sync", positive, opt), 42);
     }
 }
+
+#[test]
+fn dr_0016_issue_0084_static_immutable_sync_and_static_var_unsafe_soundness() {
+    // 1. Issue 0084 Repro 1: assigning to default immutable `static G: i32` is rejected (`E2262`).
+    assert_check_rejects(
+        "dr0016_assign_immutable_static_rejected",
+        r#"
+static G: i32 = 0i32;
+fn main() -> i32 {
+    G = 42i32;
+    G
+}
+"#,
+        &["E2262", "cannot assign to immutable `static`"],
+    );
+
+    // 2. Writing through `G.ref.* = ...` or `let p = G.ref; p.* = ...` on immutable `static`
+    //    in safe code is rejected (`E2262`).
+    assert_check_rejects(
+        "dr0016_deref_write_immutable_static_rejected",
+        r#"
+static G: i32 = 10i32;
+fn main() -> i32 {
+    G.ref.* = 42i32;
+    G
+}
+"#,
+        &["E2262", "immutable `static`"],
+    );
+    assert_check_rejects(
+        "dr0016_local_ptr_write_immutable_static_rejected",
+        r#"
+static G: i32 = 10i32;
+fn main() -> i32 {
+    let p = G.ref;
+    p.* = 42i32;
+    G
+}
+"#,
+        &["E2262", "immutable `static`"],
+    );
+
+    // 3. Issue 0084 Repro 3: non-`Sync` immutable `static` (`?Rc<i32>`, `*i32`, non-Sync struct)
+    //    MUST be rejected (`E2237`).
+    assert_check_rejects(
+        "dr0016_non_sync_rc_static_rejected",
+        r#"
+use std.mem.Rc;
+static TELEPORT: ?Rc<i32> = null;
+fn main() -> i32 { 0i32 }
+"#,
+        &["E2237", "Sync"],
+    );
+    assert_check_rejects(
+        "dr0016_non_sync_struct_static_rejected",
+        r#"
+struct NotSync { x: i32 }
+static BAD: NotSync = NotSync { x: 1i32 };
+fn main() -> i32 { BAD.x }
+"#,
+        &["E2237", "Sync"],
+    );
+
+    // 4. `static var` reads, writes, and `.ref` outside `unsafe` MUST be rejected (`E2262`).
+    assert_check_rejects(
+        "dr0016_static_var_safe_write_rejected",
+        r#"
+static var G: i32 = 0i32;
+fn main() -> i32 {
+    G = 42i32;
+    0i32
+}
+"#,
+        &["E2262", "unsafe"],
+    );
+    assert_check_rejects(
+        "dr0016_static_var_safe_read_rejected",
+        r#"
+static var G: i32 = 10i32;
+fn main() -> i32 {
+    G
+}
+"#,
+        &["E2262", "unsafe"],
+    );
+    assert_check_rejects(
+        "dr0016_static_var_safe_ref_rejected",
+        r#"
+static var G: i32 = 10i32;
+fn main() -> i32 {
+    let _p = G.ref;
+    0i32
+}
+"#,
+        &["E2262", "unsafe"],
+    );
+
+    // 5. Positive controls (O0 & O2):
+    //    - Safe read of immutable `static` scalar, `derive Sync` struct, and `AtomicU64`
+    //    - `unsafe` read/write of `static var` (both initialized and uninitialized)
+    let positive = r#"
+use std.sync.Sync;
+use std.sync.atomics.{AtomicOrdering, AtomicU64, static_atomic_u64};
+
+struct Config { base: i32 }
+derive Sync for Config;
+
+static CFG: Config = Config { base: 10i32 };
+static SHARED: AtomicU64 = static_atomic_u64(0u64);
+static var MUT_COUNTER: i32 = 2i32;
+static var UNINIT_SLOT: i32;
+
+fn main() -> i32 {
+    let _ = SHARED.fetch_add(10u64, AtomicOrdering.seq_cst);
+    let a = SHARED.load(AtomicOrdering.seq_cst).as(i32);
+    let b = unsafe {
+        MUT_COUNTER = MUT_COUNTER + 8i32;
+        UNINIT_SLOT = 12i32;
+        MUT_COUNTER + UNINIT_SLOT
+    };
+    CFG.base + a + b
+}
+"#;
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        assert_eq!(build_and_run_opt("dr0016_positive_static_and_static_var", positive, opt), 42);
+    }
+}

@@ -2039,6 +2039,9 @@ fn elaborate_expr_guarded(
                     if decl.comptime {
                         flags |= LocalSlotFlags::COMPTIME;
                     }
+                    if expr_is_immutable_static_ptr(elab, init_expr) {
+                        flags |= LocalSlotFlags::IMMUTABLE_STATIC_PTR;
+                    }
                     let code_handle_opt = if elab.control.iter().any(|c| c.is_loop) {
                         None
                     } else {
@@ -22031,6 +22034,27 @@ fn elaborate_decl_ref(
         }
         DeclKind::Static => {
             let st = *elab.pt.ensure_static_decl(decl, exec)?;
+            if st.is_mut
+                && !st.volatile
+                && !is_in_unsafe_or_exempt(elab)
+                && !elab.undo.in_speculative_probe()
+            {
+                let sname = elab
+                    .pt
+                    .fcu
+                    .decls
+                    .meta(decl)
+                    .map(|m| elab.pool().sym_str(m.name).to_string())
+                    .unwrap_or_else(|| "<static>".to_string());
+                let diag = elab.emit_error(
+                    span,
+                    Some(2262),
+                    format!(
+                        "accessing mutable `static var` `{sname}` requires an `unsafe` block or function"
+                    ),
+                );
+                return Err(ElabError::Failed(diag));
+            }
             let ptr_ty = TypeRef::from_closed(
                 elab.pool()
                     .intern_term(elab.tid(), &TermKey::Pointer(st.ty)),
@@ -23330,16 +23354,7 @@ fn resolve_assign_place_inner(
                     .meta(decl)
                     .is_some_and(|m| m.kind == DeclKind::Static)
             {
-                let st = *elab.pt.ensure_static_decl(decl, exec)?;
-                let ptr_ty = TypeRef::from_closed(
-                    elab.pool()
-                        .intern_term(elab.tid(), &TermKey::Pointer(st.ty)),
-                );
-                let addr_e = elab.body.emit_static_address(decl, ptr_ty, range);
-                return Ok(AssignPlace::PtrPlace {
-                    ptr_e: addr_e,
-                    elem_ty: Some(TypeRef::from_closed(st.ty)),
-                });
+                return resolve_static_assign_place(exec, elab, decl, lhs_span, range);
             }
             let diag = elab.emit_error(
                 lhs_span,
@@ -23366,16 +23381,7 @@ fn resolve_assign_place_inner(
                     .meta(decl)
                     .is_some_and(|m| m.kind == DeclKind::Static)
             {
-                let st = *elab.pt.ensure_static_decl(decl, exec)?;
-                let ptr_ty = TypeRef::from_closed(
-                    elab.pool()
-                        .intern_term(elab.tid(), &TermKey::Pointer(st.ty)),
-                );
-                let addr_e = elab.body.emit_static_address(decl, ptr_ty, range);
-                return Ok(AssignPlace::PtrPlace {
-                    ptr_e: addr_e,
-                    elem_ty: Some(TypeRef::from_closed(st.ty)),
-                });
+                return resolve_static_assign_place(exec, elab, decl, lhs_span, range);
             }
             let diag = elab.emit_error(
                 lhs_span,
@@ -23393,16 +23399,7 @@ fn resolve_assign_place_inner(
                     .meta(decl)
                     .is_some_and(|m| m.kind == DeclKind::Static)
             {
-                let st = *elab.pt.ensure_static_decl(decl, exec)?;
-                let ptr_ty = TypeRef::from_closed(
-                    elab.pool()
-                        .intern_term(elab.tid(), &TermKey::Pointer(st.ty)),
-                );
-                let addr_e = elab.body.emit_static_address(decl, ptr_ty, range);
-                return Ok(AssignPlace::PtrPlace {
-                    ptr_e: addr_e,
-                    elem_ty: Some(TypeRef::from_closed(st.ty)),
-                });
+                return resolve_static_assign_place(exec, elab, decl, lhs_span, range);
             }
             let diag = elab.emit_error(
                 lhs_span,
@@ -23433,6 +23430,17 @@ fn resolve_assign_place_inner(
                     },
                     _ => break,
                 }
+            }
+            if !is_in_unsafe_or_exempt(elab)
+                && !elab.undo.in_speculative_probe()
+                && expr_is_immutable_static_ptr(elab, cur_e)
+            {
+                let diag = elab.emit_error(
+                    lhs_span,
+                    Some(2262),
+                    "cannot write through pointer to immutable `static` in safe code",
+                );
+                return Err(ElabError::Failed(diag));
             }
             let elem_ty = match elab.pool().view(cur_ty.core) {
                 TermData::Pointer(inner) => Some(TypeRef::new(inner, cur_ty.env)),
@@ -23473,6 +23481,17 @@ fn resolve_assign_place_inner(
                     lhs_span,
                     Some(2268),
                     "cannot replace a hidden object through a borrowed dynamic interface",
+                );
+                return Err(ElabError::Failed(diag));
+            }
+            if !is_in_unsafe_or_exempt(elab)
+                && !elab.undo.in_speculative_probe()
+                && expr_is_immutable_static_ptr(elab, ptr_e)
+            {
+                let diag = elab.emit_error(
+                    lhs_span,
+                    Some(2262),
+                    "cannot write through pointer to immutable `static` in safe code",
                 );
                 return Err(ElabError::Failed(diag));
             }
@@ -37011,17 +37030,94 @@ fn allow_any_wildcard(elab: &UnitElab<'_, '_, '_>) -> bool {
         )
 }
 
-/// True when a `BodyIr` pointer expression is rooted at `StaticAddress` (possibly via `PtrField`).
-fn is_static_rooted_ptr(elab: &UnitElab<'_, '_, '_>, mut ptr: ExprId) -> bool {
+/// Resolve assignment target for a `DeclKind::Static`, enforcing DR-0016 mutability
+/// and `unsafe` access rules (`docs/resource-management/bindings.md:45-47`).
+fn resolve_static_assign_place(
+    exec: &FcuElabExecutor,
+    elab: &mut UnitElab<'_, '_, '_>,
+    decl: DeclId,
+    lhs_span: SourceSpan,
+    range: body_ir::SourceRange,
+) -> ElabResult<AssignPlace> {
+    let st = *elab.pt.ensure_static_decl(decl, exec)?;
+    let sname = elab
+        .pt
+        .fcu
+        .decls
+        .meta(decl)
+        .map(|m| elab.pool().sym_str(m.name).to_string())
+        .unwrap_or_else(|| "<static>".to_string());
+    if !st.is_mut {
+        let diag = elab.emit_error(
+            lhs_span,
+            Some(2262),
+            format!(
+                "cannot assign to immutable `static` `{sname}`; declare `static var` (with `unsafe` access) or use interior mutability (`Atomic*` / `Mutex`)"
+            ),
+        );
+        return Err(ElabError::Failed(diag));
+    }
+    if !st.volatile && !is_in_unsafe_or_exempt(elab) && !elab.undo.in_speculative_probe() {
+        let diag = elab.emit_error(
+            lhs_span,
+            Some(2262),
+            format!("mutating `static var` `{sname}` requires an `unsafe` block or function"),
+        );
+        return Err(ElabError::Failed(diag));
+    }
+    let ptr_ty = TypeRef::from_closed(
+        elab.pool()
+            .intern_term(elab.tid(), &TermKey::Pointer(st.ty)),
+    );
+    let addr_e = elab.body.emit_static_address(decl, ptr_ty, range);
+    Ok(AssignPlace::PtrPlace {
+        ptr_e: addr_e,
+        elem_ty: Some(TypeRef::from_closed(st.ty)),
+    })
+}
+
+/// Extract the root `DeclId` when a `BodyIr` pointer expression is rooted at `StaticAddress`.
+fn static_root_of_ptr(elab: &UnitElab<'_, '_, '_>, mut ptr: ExprId) -> Option<DeclId> {
     for _ in 0..32 {
         match elab.body.expr_view(ptr) {
-            body_ir::ExprView::StaticAddress(_) => return true,
+            body_ir::ExprView::StaticAddress(decl) => return Some(decl),
             body_ir::ExprView::PtrField { pointer, .. }
             | body_ir::ExprView::PtrAnonField { pointer, .. } => ptr = pointer,
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// True when a `BodyIr` pointer expression is rooted at an immutable `static` (DR-0016).
+fn expr_is_immutable_static_ptr(elab: &UnitElab<'_, '_, '_>, mut expr: ExprId) -> bool {
+    for _ in 0..32 {
+        match elab.body.expr_view(expr) {
+            body_ir::ExprView::StaticAddress(decl) => {
+                return !elab.pt.fcu.decls.is_mutable_static(decl);
+            }
+            body_ir::ExprView::PtrField { pointer, .. }
+            | body_ir::ExprView::PtrAnonField { pointer, .. } => expr = pointer,
+            body_ir::ExprView::AddressOf(inner) => match elab.body.expr_view(inner) {
+                body_ir::ExprView::ReadPtr(p) => expr = p,
+                _ => return false,
+            },
+            body_ir::ExprView::Local(loc) => {
+                return elab
+                    .locals
+                    .slots
+                    .get(loc.0 as usize)
+                    .is_some_and(|s| s.flags.contains(LocalSlotFlags::IMMUTABLE_STATIC_PTR));
+            }
             _ => return false,
         }
     }
     false
+}
+
+/// True when a `BodyIr` pointer expression is rooted at `StaticAddress` (possibly via `PtrField`).
+fn is_static_rooted_ptr(elab: &UnitElab<'_, '_, '_>, ptr: ExprId) -> bool {
+    static_root_of_ptr(elab, ptr).is_some()
 }
 
 /// Extract the root `LocalIdx` of a `BodyIr` place expression (`Local`, `Field(Local)`).

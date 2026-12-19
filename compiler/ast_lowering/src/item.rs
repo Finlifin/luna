@@ -449,7 +449,7 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
             NodeKind::ConstDef => self.lower_const_def(node),
             // TODO: parser还不是能很好地区分ConstDef和ConstDecl，先将两者都当成ConstDef来处理，后续再完善parser以区分两者
             NodeKind::ConstDecl => self.lower_const_def(node),
-            NodeKind::StaticDef => self.lower_static_def(node),
+            NodeKind::StaticDef | NodeKind::StaticVarDef => self.lower_static_def(node),
 
             NodeKind::Pub => {
                 let Some(&inner_node) = children.first() else {
@@ -1705,6 +1705,7 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
                     | NodeKind::ConstDef
                     | NodeKind::ConstDecl
                     | NodeKind::StaticDef
+                    | NodeKind::StaticVarDef
                     | NodeKind::ImplDef
                     | NodeKind::NamedImplDef
                     | NodeKind::ImplTraitDef
@@ -1733,6 +1734,7 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
                                     | NodeKind::ConstDef
                                     | NodeKind::ConstDecl
                                     | NodeKind::StaticDef
+                    | NodeKind::StaticVarDef
                                     | NodeKind::NamedImplDef
                                     | NodeKind::NamedImplTraitDef
                                     | NodeKind::NamedDeriveDef
@@ -1758,6 +1760,7 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
                                     | NodeKind::ConstDef
                                     | NodeKind::ConstDecl
                                     | NodeKind::StaticDef
+                    | NodeKind::StaticVarDef
                                     | NodeKind::ImplDef
                                     | NodeKind::NamedImplDef
                                     | NodeKind::ImplTraitDef
@@ -2168,6 +2171,7 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
                     | NodeKind::ConstDef
                     | NodeKind::ConstDecl
                     | NodeKind::StaticDef
+                    | NodeKind::StaticVarDef
                     | NodeKind::ImplUse,
                 ) => {
                     let owner = self.lower_top_level_node(elem);
@@ -2189,6 +2193,7 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
                                     | NodeKind::ConstDef
                                     | NodeKind::ConstDecl
                                     | NodeKind::StaticDef
+                    | NodeKind::StaticVarDef
                             )
                         )
                     }) =>
@@ -2210,6 +2215,7 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
                                     | NodeKind::ConstDef
                                     | NodeKind::ConstDecl
                                     | NodeKind::StaticDef
+                    | NodeKind::StaticVarDef
                             )
                         )
                     }) =>
@@ -2493,6 +2499,7 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
                     | NodeKind::ConstDef
                     | NodeKind::ConstDecl
                     | NodeKind::StaticDef
+                    | NodeKind::StaticVarDef
                     | NodeKind::StructDef
                     | NodeKind::EnumDef
                     | NodeKind::UnionDef
@@ -3428,7 +3435,9 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
     }
 
     fn lower_static_def(&mut self, node: NodeIndex) -> OwnerId {
-        let Some((NodeKind::StaticDef, span, children)) = self.ast.get_node(node) else {
+        let Some((kind @ (NodeKind::StaticDef | NodeKind::StaticVarDef), span, children)) =
+            self.ast.get_node(node)
+        else {
             let fallback_span = self.ast.get_span(node).unwrap_or_default();
             self.emit_malformed(
                 &format!("invalid static definition node index {node}"),
@@ -3467,7 +3476,7 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
         let item = Item {
             owner_id,
             ident,
-            kind: ItemKind::Static(type_expr, init_expr),
+            kind: ItemKind::Static(type_expr, init_expr, kind == NodeKind::StaticVarDef),
             span,
         };
         let item_ref = self.arena.alloc_item(item);

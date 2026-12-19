@@ -421,13 +421,15 @@ pub fn main() -> i32 {
     let out = build_and_run("div_05_04_ok_const_run", ok_const, OptimizationLevel::O0);
     assert_eq!(out.status.code(), Some(17));
 
-    // 2. Writing a static in `pure fn` MUST fail with `E7501`.
+    // 2. Writing a `static var` in `pure fn` MUST fail with `E7501`.
     let bad_write_static = r#"
-static COUNTER: i32 = 0i32;
+static var COUNTER: i32 = 0i32;
 
 pure fn bump() -> i32 {
-    COUNTER += 1i32;
-    COUNTER
+    unsafe {
+        COUNTER += 1i32;
+        COUNTER
+    }
 }
 
 pub fn main() -> i32 { 0i32 }

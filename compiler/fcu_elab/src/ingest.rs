@@ -1476,7 +1476,10 @@ fn classify_hir_item(
             flags |= DeclFlags::IS_COMPTIME;
             DeclKind::Const
         }
-        hir::ItemKind::Static(..) => DeclKind::Static,
+        hir::ItemKind::Static(_, _, is_mut) => {
+            flags.set(DeclFlags::IS_MUTABLE_STATIC, *is_mut);
+            DeclKind::Static
+        }
         hir::ItemKind::Mod(..) => DeclKind::Module,
         hir::ItemKind::Deriver(..) => DeclKind::CodeGenerator,
         hir::ItemKind::Derive(d) => {

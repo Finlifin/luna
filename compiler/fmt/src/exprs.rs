@@ -697,7 +697,9 @@ impl<'a> Formatter<'a> {
             }
 
             // CMTT Contextual types & Quote/Splice expressions
-            NodeKind::ContextualExprType => (self.format_contextual_expr_type(node, slot), false),
+            NodeKind::ContextualExprType | NodeKind::UnsafeContextualExprType => {
+                (self.format_contextual_expr_type(node, slot), false)
+            }
             NodeKind::ContextualPatternType => {
                 (self.format_contextual_pattern_type(node, slot), false)
             }
@@ -1663,18 +1665,20 @@ impl<'a> Formatter<'a> {
     }
 
     fn format_contextual_expr_type(&mut self, node: NodeIndex, slot: TokenSlot) -> Doc {
-        // `< x: T, y: U |- R >` or `< |- R >` (`|-` is `Pipe` + `Minus`/`SeparatedMinus`)
+        // `(unsafe )?< x: T, y: U |- R >` or `(unsafe )?< |- R >` (`|-` is `Pipe` + `Minus`/`SeparatedMinus`)
+        let is_unsafe = self.parsed.ast.get_node_kind(node) == Some(NodeKind::UnsafeContextualExprType);
+        let lt_tok = if is_unsafe { slot.first + 1 } else { slot.first };
         let ch = self.parsed.ast.get_children(node);
         let res_ty = ch[0];
         let bindings = self.parsed.ast.get_multi_child_slice(ch[1]).unwrap_or(&[]);
 
-        let res_start = if self.parsed.sig_tokens[slot.first].kind
+        let res_start = if self.parsed.sig_tokens[lt_tok].kind
             == TokenKind::SeparatedLt(ast::OpPostfix::PIPE_MINUS)
         {
-            slot.first + 1
+            lt_tok + 1
         } else {
-            let mut pipe_tok = slot.first + 1;
-            for idx in (slot.first + 1)..slot.last {
+            let mut pipe_tok = lt_tok + 1;
+            for idx in (lt_tok + 1)..slot.last {
                 if self.parsed.sig_tokens[idx].kind == TokenKind::Pipe
                     && matches!(
                         self.parsed.sig_tokens[idx + 1].kind,
@@ -1694,12 +1698,13 @@ impl<'a> Formatter<'a> {
         );
         let res_doc = self.format_expr(res_ty, res_slot);
 
+        let prefix = if is_unsafe { "unsafe " } else { "" };
         if bindings.is_empty() {
-            return Doc::concat([Doc::str("< |- "), res_doc, Doc::str(" >")]);
+            return Doc::concat([Doc::str(prefix), Doc::str("< |- "), res_doc, Doc::str(" >")]);
         }
 
         let mut b_docs = Vec::with_capacity(bindings.len());
-        let mut cursor = slot.first + 1;
+        let mut cursor = lt_tok + 1;
         let b_bound = TokenSlot::new(cursor, pipe_tok.saturating_sub(1).max(cursor));
         for &b in bindings {
             let bs = b_bound.child_slot_from(self.parsed, cursor, b);
@@ -1711,6 +1716,7 @@ impl<'a> Formatter<'a> {
         }
         let tab = self.tab_spaces();
         Doc::group(Doc::concat([
+            Doc::str(prefix),
             Doc::str("<"),
             Doc::indent(
                 tab,
@@ -2926,6 +2932,7 @@ fn can_single_line_block_elem(
                 | NodeKind::ConstDecl
                 | NodeKind::ConstDef
                 | NodeKind::StaticDef
+                | NodeKind::StaticVarDef
                 | NodeKind::TypealiasDef
                 | NodeKind::NewtypeDef
                 | NodeKind::UseStatement

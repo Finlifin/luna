@@ -1583,7 +1583,7 @@ impl<'a> IndexBuilder<'a> {
                     self.walk_expr(&ctx, ty, false);
                     self.walk_expr(&ctx, init, false);
                 }
-                ItemKind::Static(ty, init) => {
+                ItemKind::Static(ty, init, _) => {
                     self.walk_expr(&ctx, ty, false);
                     if let Some(init) = init {
                         self.walk_expr(&ctx, init, false);
@@ -3341,7 +3341,7 @@ pub fn format_item_signature(
                 Vec::new(),
             )
         }
-        ItemKind::Static(ty, init) => {
+        ItemKind::Static(ty, init, _) => {
             let ty_s = format_expr_compact(ty, source_map);
             if let Some(init) = init {
                 let init_s = format_expr_compact(init, source_map);

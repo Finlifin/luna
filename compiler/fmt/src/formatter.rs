@@ -1135,6 +1135,7 @@ fn declaration_requires_semicolon_without_brace(kind: Option<NodeKind>) -> bool 
                 | NodeKind::ConstDecl
                 | NodeKind::ConstDef
                 | NodeKind::StaticDef
+            | NodeKind::StaticVarDef
                 | NodeKind::TypealiasDef
                 | NodeKind::NewtypeDef
                 | NodeKind::UseStatement
@@ -1190,6 +1191,7 @@ fn ends_in_open_expr(base_kind: Option<NodeKind>, ast: &ast::Ast, mut node: Node
             NodeKind::ExprStatement
             | NodeKind::ConstDef
             | NodeKind::StaticDef
+            | NodeKind::StaticVarDef
             | NodeKind::TypealiasDef
             | NodeKind::NewtypeDef
             | NodeKind::Assign

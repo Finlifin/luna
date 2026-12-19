@@ -101,7 +101,7 @@ pub enum ItemKind<'hir> {
     /// Canonical mounting of same-package named implementations (`impl use path;`).
     ImplUse(ImplUse<'hir>),
     Const(&'hir Expr<'hir>, &'hir Expr<'hir>),
-    Static(&'hir Expr<'hir>, Option<&'hir Expr<'hir>>),
+    Static(&'hir Expr<'hir>, Option<&'hir Expr<'hir>>, bool),
     Invalid,
 }
 

@@ -2155,14 +2155,20 @@ impl Parser<'_> {
         })
     }
 
-    // static id : expr (= expr)?
+    // static var? id : expr (= expr)?
     pub fn try_static_def(&mut self) -> ParseResult {
         self.scoped_with_expected_prefix(TokenKind::Static.as_ref(), |p| {
             p.eat_tokens(1); // eat 'static'
+            let is_mut = p.eat_token(TokenKind::Var);
             let id = p.try_id()?;
             if id == 0 {
                 return Err(ParseError::invalid_syntax(
-                    "expected an identifier after `static`".to_string(),
+                    if is_mut {
+                        "expected an identifier after `static var`"
+                    } else {
+                        "expected an identifier after `static`"
+                    }
+                    .to_string(),
                     p.peek_next_token().kind,
                     p.next_token_span(),
                 ));
@@ -2199,7 +2205,12 @@ impl Parser<'_> {
                 0
             };
 
-            Ok(NodeBuilder::new(NodeKind::StaticDef, p.current_span())
+            let kind = if is_mut {
+                NodeKind::StaticVarDef
+            } else {
+                NodeKind::StaticDef
+            };
+            Ok(NodeBuilder::new(kind, p.current_span())
                 .add_single_child(id)
                 .add_single_child(ty)
                 .add_single_child(init)

@@ -2112,6 +2112,7 @@ fn extract_expanded_top_item(
         NodeKind::NewtypeDef => "newtype",
         NodeKind::ConstDef => "const",
         NodeKind::StaticDef => "static",
+        NodeKind::StaticVarDef => "static var",
         NodeKind::ModuleDef | NodeKind::ModStatement => "module",
         NodeKind::AlgebraicEffect | NodeKind::EffectEnumDef => "effect",
         NodeKind::DeriveDef | NodeKind::NamedDeriveDef => "derive",

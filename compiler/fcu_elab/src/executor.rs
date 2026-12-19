@@ -889,7 +889,12 @@ impl FcuElabExecutor {
         let Some((file, item)) = self.load_decl_hir(pt.fcu, decl) else {
             return Err(ElabError::MissingData(unit));
         };
-        let OwnedItemKind::Static { ty, init } = &item.kind else {
+        let OwnedItemKind::Static {
+            ty,
+            init,
+            is_mut: explicit_var,
+        } = &item.kind
+        else {
             return Err(ElabError::MissingData(unit));
         };
         let scope = TypeEvalScope::new();
@@ -1036,7 +1041,51 @@ impl FcuElabExecutor {
             .decls
             .meta(decl)
             .is_some_and(|m| m.flags.contains(DeclFlags::C_ABI));
-        let is_mut = init.is_none() || volatile || is_c_abi;
+        let is_mut = *explicit_var || init.is_none() || volatile || is_c_abi;
+
+        // DR-0016 (`docs/resource-management/bindings.md:45`): default immutable `static`
+        // declarations (`static id: T = init`) are safely shareable across threads and MUST
+        // satisfy `T :- std.sync.Sync`. Non-`Sync` globals require `static var` with `unsafe`
+        // access (or wrapping in a `Sync` synchronization primitive like `Atomic*`/`Mutex`).
+        if !is_mut
+            && static_ty != TermId::ANY_TYPE
+            && let Some(sync_tr) = pt.fcu.protocols.sync_trait
+        {
+            let empty_overlay = fcu_tyres::LocalImplOverlay::new();
+            let empty_named = fcu_tyres::MountedNamedImpls::new();
+            let qctx = fcu_tyres::ImplQueryContext::new(&empty_overlay, &empty_named)
+                .with_caller_pkg(file.pkg);
+            let empty_caps = fcu_tyres::CapabilityEnv::new();
+            let ptc_stack = fcu_ptc::LocalPtcStack::new();
+            let mut vis = smallvec::SmallVec::new();
+            if !crate::pipeline::type_satisfies_send_or_sync(
+                pt,
+                self,
+                &qctx,
+                &empty_caps,
+                &ptc_stack,
+                sync_tr,
+                fcu_tyres::QueryPhase::Runtime,
+                static_ty,
+                &mut vis,
+                0,
+            ) {
+                let ty_str = crate::type_display::format_term(pt.fcu, static_ty);
+                let diag = pt.fcu.diags.emit(
+                    unit,
+                    file.file_id,
+                    item.span,
+                    Severity::Error,
+                    Some(2237),
+                    format!(
+                        "immutable `static` `{}` of type `{ty_str}` requires `{ty_str} :- Sync`; implement `Sync` or declare `static var` with `unsafe` access",
+                        item.name
+                    ),
+                );
+                return Err(ElabError::Failed(diag));
+            }
+        }
+
         pt.fcu.decls.statics.publish(
             decl.0,
             StaticData {

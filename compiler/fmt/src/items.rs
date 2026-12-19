@@ -337,7 +337,9 @@ impl<'a> Formatter<'a> {
                 self.format_typealias_or_newtype(inner_node, kind, inner_slot)
             }
             NodeKind::ConstDef => self.format_const_def(inner_node, inner_slot),
-            NodeKind::StaticDef => self.format_static_def(inner_node, inner_slot),
+            NodeKind::StaticDef | NodeKind::StaticVarDef => {
+                self.format_static_def(inner_node, inner_slot)
+            }
             NodeKind::TestDef => {
                 let ch = self.parsed.ast.get_children(inner_node);
                 let id = ch[0];
@@ -1689,12 +1691,15 @@ impl<'a> Formatter<'a> {
     }
 
     fn format_static_def(&mut self, node: NodeIndex, slot: TokenSlot) -> (Doc, bool) {
+        let is_mut = self.parsed.ast.get_node_kind(node) == Some(NodeKind::StaticVarDef);
+        let prefix = if is_mut { "static var " } else { "static " };
+        let id_tok = slot.first + if is_mut { 2 } else { 1 };
         let ch = self.parsed.ast.get_children(node);
-        let id_str = self.decode_id(ch[0], slot.first + 1);
+        let id_str = self.decode_id(ch[0], id_tok);
         let ty = ch[1];
         let init = ch[2];
 
-        let mut cursor = slot.first + 2;
+        let mut cursor = id_tok + 1;
         let colon_tok = self
             .parsed
             .find_depth_zero_token(cursor, slot.last, |k| k == TokenKind::Colon, false)
@@ -1705,7 +1710,7 @@ impl<'a> Formatter<'a> {
 
         if init == 0 {
             let doc = Doc::concat([
-                Doc::str("static "),
+                Doc::str(prefix),
                 Doc::text(id_str),
                 Doc::str(": "),
                 ty_doc,
@@ -1722,7 +1727,7 @@ impl<'a> Formatter<'a> {
         let tab = self.tab_spaces();
         let doc = if ends_b {
             Doc::concat([
-                Doc::str("static "),
+                Doc::str(prefix),
                 Doc::text(id_str),
                 Doc::str(": "),
                 ty_doc,
@@ -1731,7 +1736,7 @@ impl<'a> Formatter<'a> {
             ])
         } else {
             Doc::group(Doc::concat([
-                Doc::str("static "),
+                Doc::str(prefix),
                 Doc::text(id_str),
                 Doc::str(": "),
                 ty_doc,

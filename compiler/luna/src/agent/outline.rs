@@ -1042,7 +1042,7 @@ impl<'a> ExtractCtx<'a> {
                 })
             }
 
-            NodeKind::ConstDef | NodeKind::StaticDef => {
+            NodeKind::ConstDef | NodeKind::StaticDef | NodeKind::StaticVarDef => {
                 // Children: [id, type, init]
                 let name = self
                     .node_ident_text(children.first().copied().unwrap_or(0))

@@ -590,7 +590,8 @@ pub enum NodeKind {
     // const id (: expr)? = expr
     ConstDef, // a, b, c
     // static id : expr (= expr)?
-    StaticDef, // a, b, c
+    StaticDef, // a, b, c (`static id: T = init`)
+    StaticVarDef, // a, b, c (`static var id: T (= init)?`, DR-0016)
 
     // mod id { (definition | statement)* }
     ModuleDef, // a, b
@@ -1069,6 +1070,7 @@ impl NodeKind {
             NewtypeDef,
             ConstDef,
             StaticDef,
+            StaticVarDef,
             ModuleDef,
             TestDef,
             TestTemplateDef,
@@ -1298,6 +1300,7 @@ impl NodeKind {
             // Triple children (a, b, c)
             ConstDef
             | StaticDef
+            | StaticVarDef
             | TestTemplateInstance
             | FunctionTemplateInstance
             | IfStatement

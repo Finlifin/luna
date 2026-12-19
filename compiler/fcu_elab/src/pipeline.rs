@@ -2431,7 +2431,7 @@ fn type_satisfies_copy_or_clone(
 /// and user structs/enums) and type parameters must discharge `target_trait` via `impl` or
 /// lexical `where` capabilities.
 #[allow(clippy::too_many_arguments)]
-fn type_satisfies_send_or_sync(
+pub(crate) fn type_satisfies_send_or_sync(
     pt: &mut fcu::PerThread<'_>,
     exec: &FcuElabExecutor,
     qctx: &fcu_tyres::ImplQueryContext<'_>,
@@ -2450,8 +2450,11 @@ fn type_satisfies_send_or_sync(
     };
     use semantic_pool::{Primitive, TermData};
 
-    if depth > 24 || visited.contains(&ty) {
+    if visited.contains(&ty) {
         return true;
+    }
+    if depth > 24 {
+        return false;
     }
     visited.push(ty);
 
@@ -2489,7 +2492,9 @@ fn type_satisfies_send_or_sync(
         } => true,
         TermData::Optional(inner)
         | TermData::Lift(inner)
-        | TermData::Computation { result: inner, .. } => type_satisfies_send_or_sync(
+        | TermData::Computation { result: inner, .. }
+        | TermData::RefinedCallback { base: inner, .. }
+        | TermData::RefinedTrait { base: inner, .. } => type_satisfies_send_or_sync(
             pt,
             exec,
             qctx,

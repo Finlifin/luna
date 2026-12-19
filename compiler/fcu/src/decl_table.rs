@@ -482,6 +482,8 @@ bitflags! {
         const NEWTYPE_PUB_REPR           = 1 << 29;
         /// Explicit negative trait implementation (`impl not C for T where ...`, DR-0013 A1).
         const IS_NEGATIVE_IMPL           = 1 << 30;
+        /// Explicitly mutable global static (`static var id: T (= init)?`, DR-0016).
+        const IS_MUTABLE_STATIC          = 1 << 31;
     }
 }
 
@@ -1069,6 +1071,14 @@ impl DenseDeclTable {
     #[inline]
     pub fn decl_count(&self) -> u32 {
         self.next_decl.load(Ordering::Acquire)
+    }
+
+    /// Returns `true` if `decl` is an explicitly mutable `static var` or mutable static.
+    #[inline]
+    pub fn is_mutable_static(&self, decl: DeclId) -> bool {
+        self.meta(decl)
+            .is_some_and(|m| m.flags.contains(DeclFlags::IS_MUTABLE_STATIC))
+            || self.statics.get(decl.0).is_some_and(|s| s.is_mut)
     }
 
     /// Returns `true` if `decl` is an explicit negative trait implementation (`impl not C for T`).
