@@ -1,0 +1,13 @@
+{-
+    Official code generation constraint attributes (`^attrs.codegen.*`).
+-}
+use bindings.{Object, usize}
+
+{- Push-mode hard stack frame upper bound in bytes, enforced by RA and CertifiedBound contracts. -}
+pub pure comptime fn max_frame(bytes: usize) -> Object {
+    let attr = { __flurry_codegen_max_frame: bytes }
+    attr
+}
+
+{- Emit a naked function with zero compiler-generated prologue/epilogue (e.g. `flurry_rt._start`). -}
+pub const naked = { __flurry_naked: true }

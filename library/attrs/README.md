@@ -16,6 +16,9 @@
 - `attrs.macros.ast(variadic)`、`attrs.macros.peg(grammar)`、`attrs.macros.macro3` 与 `attrs.macros.macro4` 声明宏处理器的输入模式，展开器读取顶层的 `__flurry_macro_kind` 及对应参数。
 - `attrs.compilation.intrinsic_enum`：产生 `{ __flurry_intrinsic_enum: true }`，标记由编译器提供表示的内置枚举，仅可附着在 `enum` 声明上。
 - `attrs.compilation.pipeline`：产生 `{ __flurry_pipeline: true }`，标记编译管线回调函数，仅可附着在 `comptime fn` 声明上。
+- `attrs.compilation.project(protocol)`：产生 `{ __flurry_pipeline_projection: protocol }`，将 `fn`、`static` 或 `mod` 路由至指定编译域与主 Pass DAG。
+- `attrs.pipeline.{with_rules, with_pass, schedule, profile, joint_ra_sched, multiversion, hydrate_group, section, align_section}`：向所选管线声明式叠加规则包、锚点 Pass、`Exo 2` Cursor 调度、优化/RA 档位、多版本化、水合分组与段位/对齐配置（`package -> mod -> item` 确定性合并并哈希为 `augment_hash`）。
+- `attrs.codegen.{max_frame, naked}`：声明 Push 模式栈帧硬上限（`__flurry_codegen_max_frame`，由后端 RA 与 `CertifiedBound` 核验）及零序言/尾声裸函数标记（`__flurry_naked`，用于 `flurry_rt._start` 等入口）。
 - `attrs.compilation.inline_always`、`attrs.compilation.inline_never` 与 `attrs.compilation.cold`：分别产生 `{ __flurry_inline_always: true }`、`{ __flurry_inline_never: true }` 与 `{ __flurry_cold: true }`，为运行时函数提供内联与冷路径提示（分别对应 LLVM `alwaysinline`、`noinline` 与 `cold noinline`）；`inline_always` 与 `inline_never` 不能同时为真。
 - `attrs.compilation.target_feature(features: str)`：产生 `{ __flurry_target_feature: features }`，为单个运行时函数附加目标 ISA 特性列表（例如 `"+avx2,+fma"`），由 host LLVM 后端发射 `"target-features"` 函数属性。
 - `attrs.effects.direct_passing`：产生 `{ __flurry_direct_passing: true }`，供直接传递效应声明检查消费。

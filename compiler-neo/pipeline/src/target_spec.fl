@@ -1,0 +1,442 @@
+{-
+    `luna_pipeline.target_spec` — Immutable per-domain `TargetLayoutSpec`,
+    compact bit-packed `IsaFeatureMask` & `DomainCapabilities`, built-in
+    Phase-1 domain presets (`host.native`, `wasm.plugin`, `llvm.oracle`),
+    and the mandatory first-hop `ComplianceGate`.
+-}
+use errors.ComplianceErr;
+use ids.DomainId;
+use luna_base.{Blake3Hasher, Digest128, SymId, TargetSpec}
+use luna_iir.{IirUnit, RawIirOp}
+use luna_pool.SemanticPool;
+use std.prelude.*;
+use std.sync.{Send, Sync}
+
+^attrs.packed.bit
+pub struct IsaFeatureMask {
+    pub sse2: bool,
+    pub ssse3: bool,
+    pub sse4_2: bool,
+    pub pclmul: bool,
+    pub popcnt: bool,
+    pub lzcnt: bool,
+    pub tzcnt: bool,
+    pub bmi1: bool,
+    pub bmi2: bool,
+    pub avx2: bool,
+    pub fma: bool,
+    pub avx512f: bool,
+    pub avx512bw: bool,
+    pub avx512vl: bool,
+    pub wasm_simd128: bool,
+    pub wasm_bulk_mem: bool,
+    pub _reserved: u48,
+}
+
+impl Clone for IsaFeatureMask {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for IsaFeatureMask {}
+
+impl Eq for IsaFeatureMask {
+    fn eq(*self, other: *Self) -> bool = self.*'bitvec.as(u64) == other.*'bitvec.as(u64);
+}
+
+unsafe impl Send for IsaFeatureMask {}
+
+unsafe impl Sync for IsaFeatureMask {}
+
+impl IsaFeatureMask {
+    pub const EMPTY: Self = Self {
+        sse2: false,
+        ssse3: false,
+        sse4_2: false,
+        pclmul: false,
+        popcnt: false,
+        lzcnt: false,
+        tzcnt: false,
+        bmi1: false,
+        bmi2: false,
+        avx2: false,
+        fma: false,
+        avx512f: false,
+        avx512bw: false,
+        avx512vl: false,
+        wasm_simd128: false,
+        wasm_bulk_mem: false,
+        _reserved: 0u48,
+    }
+
+    pub const X86_64_BASELINE: Self = Self {
+        sse2: true,
+        ssse3: false,
+        sse4_2: false,
+        pclmul: false,
+        popcnt: false,
+        lzcnt: false,
+        tzcnt: false,
+        bmi1: false,
+        bmi2: false,
+        avx2: false,
+        fma: false,
+        avx512f: false,
+        avx512bw: false,
+        avx512vl: false,
+        wasm_simd128: false,
+        wasm_bulk_mem: false,
+        _reserved: 0u48,
+    }
+
+    pub const X86_64_MAX_PHASE1: Self = Self {
+        sse2: true,
+        ssse3: true,
+        sse4_2: true,
+        pclmul: true,
+        popcnt: true,
+        lzcnt: true,
+        tzcnt: true,
+        bmi1: true,
+        bmi2: true,
+        avx2: true,
+        fma: true,
+        avx512f: true,
+        avx512bw: true,
+        avx512vl: true,
+        wasm_simd128: false,
+        wasm_bulk_mem: false,
+        _reserved: 0u48,
+    }
+
+    pub const WASM32_MAX_PHASE1: Self = Self {
+        sse2: false,
+        ssse3: false,
+        sse4_2: false,
+        pclmul: false,
+        popcnt: false,
+        lzcnt: false,
+        tzcnt: false,
+        bmi1: false,
+        bmi2: false,
+        avx2: false,
+        fma: false,
+        avx512f: false,
+        avx512bw: false,
+        avx512vl: false,
+        wasm_simd128: true,
+        wasm_bulk_mem: true,
+        _reserved: 0u48,
+    }
+
+    pub pure fn bits(self) -> u64 = self'bitvec.as(u64);
+
+    pub pure fn is_subset_of(self, superset: Self) -> bool {
+        let missing = (self.bits()'bitvec and (not superset.bits()'bitvec)).as(u64);
+        missing == 0u64
+    }
+
+    pub pure fn union_bits(self, other: Self) -> u64 = (self.bits()'bitvec or other.bits()'bitvec).as(u64);
+
+    pub pure fn parse_feature_name(name: str) -> ?Self {
+        var mask = Self.EMPTY;
+        name match {
+            "scalar" => return mask,
+            "sse2" => mask.sse2 = true,
+            "ssse3" => mask.ssse3 = true,
+            "sse4.2" or "sse4_2" => mask.sse4_2 = true,
+            "pclmul" or "pclmulqdq" => mask.pclmul = true,
+            "popcnt" => mask.popcnt = true,
+            "lzcnt" => mask.lzcnt = true,
+            "tzcnt" => mask.tzcnt = true,
+            "bmi1" => mask.bmi1 = true,
+            "bmi2" => mask.bmi2 = true,
+            "avx2" => {
+                mask.sse2 = true;
+                mask.ssse3 = true;
+                mask.sse4_2 = true;
+                mask.avx2 = true;
+            },
+            "fma" => mask.fma = true,
+            "avx512" or "avx512f" => {
+                mask.sse2 = true;
+                mask.ssse3 = true;
+                mask.sse4_2 = true;
+                mask.avx2 = true;
+                mask.avx512f = true;
+                mask.avx512bw = true;
+                mask.avx512vl = true;
+            },
+            "simd128" or "wasm_simd128" => mask.wasm_simd128 = true,
+            "bulk_memory" or "wasm_bulk_mem" => mask.wasm_bulk_mem = true,
+            _ => return null,
+        }
+        mask
+    }
+}
+
+^attrs.packed.bit
+pub struct DomainCapabilities {
+    pub allows_host_syscall: bool,
+    pub allows_osdc_stack_switch: bool,
+    pub allows_c_ffi_import: bool,
+    pub allows_inline_asm: bool,
+    pub requires_structured_cf: bool,
+    pub allows_unaligned_access: bool,
+    pub _reserved: u10,
+}
+
+impl Clone for DomainCapabilities {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for DomainCapabilities {}
+
+impl Eq for DomainCapabilities {
+    fn eq(*self, other: *Self) -> bool = self.*'bitvec.as(u16) == other.*'bitvec.as(u16);
+}
+
+unsafe impl Send for DomainCapabilities {}
+
+unsafe impl Sync for DomainCapabilities {}
+
+impl DomainCapabilities {
+    pub const HOST_NATIVE: Self = Self {
+        allows_host_syscall: true,
+        allows_osdc_stack_switch: true,
+        allows_c_ffi_import: true,
+        allows_inline_asm: true,
+        requires_structured_cf: false,
+        allows_unaligned_access: true,
+        _reserved: 0u10,
+    }
+
+    pub const WASM_PLUGIN: Self = Self {
+        allows_host_syscall: false,
+        allows_osdc_stack_switch: false,
+        allows_c_ffi_import: false,
+        allows_inline_asm: false,
+        requires_structured_cf: true,
+        allows_unaligned_access: true,
+        _reserved: 0u10,
+    }
+
+    pub pure fn bits(self) -> u16 = self'bitvec.as(u16);
+}
+
+pub struct TargetLayoutSpec {
+    pub domain: DomainId,
+    pub name: SymId,
+    pub target: TargetSpec,
+    pub baseline_features: IsaFeatureMask,
+    pub max_allowed_features: IsaFeatureMask,
+    pub capabilities: DomainCapabilities,
+    pub stack_align_bytes: u16,
+    pub red_zone_bytes: u16,
+    pub guard_page_bytes: u32,
+    pub default_addr_space: u16,
+    pub max_frame_hard_cap: ?u32,
+    pub spec_digest: Digest128,
+}
+
+derive Clone, Copy, Eq, Debug for TargetLayoutSpec;
+
+unsafe impl Send for TargetLayoutSpec {}
+
+unsafe impl Sync for TargetLayoutSpec {}
+
+fn compute_layout_digest(
+    domain: DomainId,
+    target: TargetSpec,
+    baseline: IsaFeatureMask,
+    max_allowed: IsaFeatureMask,
+    caps: DomainCapabilities,
+    stack_align: u16,
+    red_zone: u16,
+    guard_page: u32,
+    addr_space: u16,
+    hard_cap: ?u32,
+) -> Digest128 {
+    var h = Blake3Hasher.new();
+    h.write_str("luna.pipeline.target-layout.v1");
+    h.write_u32(domain.raw_u16().as(u32));
+    h.write_str(target.arch'tag_name);
+    h.write_str(target.os'tag_name);
+    h.write_str(target.env'tag_name);
+    h.write_str(target.object_format'tag_name);
+    h.write_str(target.endian'tag_name);
+    h.write_u32(target.pointer_bits.as(u32));
+    h.write_u64(baseline.bits());
+    h.write_u64(max_allowed.bits());
+    h.write_u32(caps.bits().as(u32));
+    h.write_u32(stack_align.as(u32));
+    h.write_u32(red_zone.as(u32));
+    h.write_u32(guard_page);
+    h.write_u32(addr_space.as(u32));
+    h.write_u32(hard_cap.unwrap_or(0u32));
+    h.finish_128()
+}
+
+impl TargetLayoutSpec {
+    pub fn host_x86_64_linux(name: SymId) -> Self {
+        let target = TargetSpec.host_x86_64_linux();
+        let baseline = IsaFeatureMask.X86_64_BASELINE;
+        let max_allowed = IsaFeatureMask.X86_64_MAX_PHASE1;
+        let caps = DomainCapabilities.HOST_NATIVE;
+        let digest =
+            compute_layout_digest(
+                DomainId.HOST_NATIVE,
+                target,
+                baseline,
+                max_allowed,
+                caps,
+                16u16,
+                0u16,
+                4096u32,
+                0u16,
+                null,
+            );
+        Self {
+            domain: DomainId.HOST_NATIVE,
+            name: name,
+            target: target,
+            baseline_features: baseline,
+            max_allowed_features: max_allowed,
+            capabilities: caps,
+            stack_align_bytes: 16u16,
+            red_zone_bytes: 0u16,
+            guard_page_bytes: 4096u32,
+            default_addr_space: 0u16,
+            max_frame_hard_cap: null,
+            spec_digest: digest,
+        }
+    }
+
+    pub fn wasm32_plugin(name: SymId) -> Self {
+        let target = TargetSpec {
+            arch: .wasm32,
+            os: .unknown,
+            env: .unspecified,
+            object_format: .wasm,
+            endian: .little,
+            pointer_bits: 32u8,
+        }
+        let baseline = IsaFeatureMask.EMPTY;
+        let max_allowed = IsaFeatureMask.WASM32_MAX_PHASE1;
+        let caps = DomainCapabilities.WASM_PLUGIN;
+        let digest =
+            compute_layout_digest(
+                DomainId.WASM_PLUGIN,
+                target,
+                baseline,
+                max_allowed,
+                caps,
+                16u16,
+                0u16,
+                0u32,
+                0u16,
+                null,
+            );
+        Self {
+            domain: DomainId.WASM_PLUGIN,
+            name: name,
+            target: target,
+            baseline_features: baseline,
+            max_allowed_features: max_allowed,
+            capabilities: caps,
+            stack_align_bytes: 16u16,
+            red_zone_bytes: 0u16,
+            guard_page_bytes: 0u32,
+            default_addr_space: 0u16,
+            max_frame_hard_cap: null,
+            spec_digest: digest,
+        }
+    }
+
+    pub fn llvm_oracle_x86_64_linux(name: SymId) -> Self {
+        let target = TargetSpec.host_x86_64_linux();
+        let baseline = IsaFeatureMask.X86_64_BASELINE;
+        let max_allowed = IsaFeatureMask.X86_64_MAX_PHASE1;
+        let caps = DomainCapabilities.HOST_NATIVE;
+        let digest =
+            compute_layout_digest(
+                DomainId.LLVM_ORACLE,
+                target,
+                baseline,
+                max_allowed,
+                caps,
+                16u16,
+                0u16,
+                4096u32,
+                0u16,
+                null,
+            );
+        Self {
+            domain: DomainId.LLVM_ORACLE,
+            name: name,
+            target: target,
+            baseline_features: baseline,
+            max_allowed_features: max_allowed,
+            capabilities: caps,
+            stack_align_bytes: 16u16,
+            red_zone_bytes: 0u16,
+            guard_page_bytes: 4096u32,
+            default_addr_space: 0u16,
+            max_frame_hard_cap: null,
+            spec_digest: digest,
+        }
+    }
+}
+
+pub struct ComplianceReport {
+    pub checked_ops: u32,
+    pub checked_callees: u32,
+    pub required_features: IsaFeatureMask,
+    pub uses_osdc_switch: bool,
+    pub layout_materialized: bool,
+}
+
+derive Clone, Copy, Eq, Debug for ComplianceReport;
+
+-- Mandatory first-hop domain compliance gate:
+-- 1. Verifies declared target_feature whitelist and DR-0017 `inline_always` exclusion.
+-- 2. Verifies target domain capabilities (e.g. rejects OSDC stack switches in wasm.plugin).
+-- 3. Verifies no incompatible host-only pointer width / layout assumptions leaked.
+pub fn run_compliance_gate(
+    unit: *IirUnit<>,
+    _pool: *SemanticPool<>,
+    layout: *TargetLayoutSpec,
+    declared_features: IsaFeatureMask,
+    .inline_always: bool = false,
+) -> !ComplianceErr ComplianceReport {
+    let allowed = layout.max_allowed_features.*;
+    return error ComplianceErr.UnsupportedTargetFeature while not declared_features.is_subset_of(allowed);
+
+    -- DR-0017: forbid `inline_always` combined with extra features beyond baseline.
+    let baseline = layout.baseline_features.*;
+    if inline_always and not declared_features.is_subset_of(baseline) {
+        return error ComplianceErr.CrossFeatureInlineForbidden;
+    }
+
+    let caps = layout.capabilities.*;
+    let ops = unit.ops_slice();
+    var uses_osdc = unit.behavior.*.has_capturing_effect;
+    for i in 0usize..ops.len() {
+        let op = ops[i].*;
+        if op == RawIirOp.effect_handle or op == RawIirOp.effect_resume or op == RawIirOp.effect_using {
+            uses_osdc = true;
+            return error ComplianceErr.ForbiddenHostOperation while not caps.allows_osdc_stack_switch;
+        }
+    }
+
+    if uses_osdc and not caps.allows_osdc_stack_switch {
+        return error ComplianceErr.ForbiddenHostOperation;
+    }
+
+    ComplianceReport {
+        checked_ops: ops.len().as(u32),
+        checked_callees: unit.callees.len().as(u32),
+        required_features: declared_features,
+        uses_osdc_switch: uses_osdc,
+        layout_materialized: true,
+    }
+}

@@ -1,0 +1,363 @@
+{-
+    `luna_pipeline.pass_dag` — Strongly-typed IR stage tokens, `PassAnchor`
+    insertion rules, `PipelinePass` protocol with `1 -> N` forking, content-addressed
+    `PassCacheKey`, flat DOD `PassDag` topology validator, and Tier 0/1/2 plugin
+    sandbox bridge contract.
+-}
+use atom.CguAtomKey;
+use attrs_plan.{AugmentPlan, PassAnchor}
+use errors.PipelineErr;
+use ids.{CguAtomId, PassId}
+use luna_base.{
+    AmbientBuild,
+    Blake3Hasher,
+    BudgetErr,
+    Digest128,
+    Digest256,
+    ExtraSlice,
+    SymId,
+    deliver_domain_alloc,
+    emit_diag,
+    spend_fuel,
+}
+use soa_kit.{SoaRecord, SoaVec}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator}
+use std.prelude.*;
+use std.sync.{Send, Sync}
+use target_spec.{IsaFeatureMask, TargetLayoutSpec}
+
+-- Zero-sized phantom IR stage tokens enforcing compile-time pass composition safety.
+pub struct StageIir {}
+
+pub struct StageFlow {}
+
+pub struct StageMach {}
+
+pub struct StageProduct {}
+
+pub enum StageKind {
+    iir,
+    flow,
+    mach,
+    product,
+}
+
+derive Clone, Copy, Eq, Ord, Hash, Debug for StageKind;
+
+unsafe impl Send for StageKind {}
+
+unsafe impl Sync for StageKind {}
+
+pub pure fn anchor_stage(anchor: PassAnchor) -> StageKind {
+    anchor match {
+        .after_iir => .iir,
+        .before_inline or .after_inline or .before_egraph or .after_egraph or .before_isel => .flow,
+        .post_ra or .before_emit => .mach,
+    }
+}
+
+pub struct ForkedPayload where O: Type {
+    pub child_index: u32,
+    pub extra_features: IsaFeatureMask,
+    pub payload: O,
+}
+
+pub enum PassOutput
+where
+    O: Type,
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    single(O),
+    forked { dispatch_stub: ?O, children: Vec<ForkedPayload<O>, .A = A, .allocator = allocator> },
+}
+
+pub struct PassRunCtx {
+    pub atom_id: CguAtomId,
+    pub atom_key: CguAtomKey,
+    pub layout: *TargetLayoutSpec,
+    pub augment: *AugmentPlan<>,
+    pub certified_max_frame: ?u32,
+    pub input_digest: Digest256,
+}
+
+-- Strongly-typed single-atom Pass protocol. Ambient target/mode arrives zero-cost
+-- via `^attrs.effects.direct_passing` `AmbientBuild`.
+pub trait PipelinePass where InStage: Type, OutStage: Type, InData: Type, OutData: Type {
+    fn pass_name(*self) -> str;
+    fn pass_abi_hash(*self) -> Digest128;
+
+    fn run(
+        *self,
+        ctx: *PassRunCtx,
+        input: InData,
+    ) -> #[
+        AmbientBuild.target,
+        AmbientBuild.mode,
+        emit_diag,
+        spend_fuel,
+    ] ![PipelineErr, BudgetErr] PassOutput<OutData>;
+}
+
+pub struct PassCacheKey {
+    pub atom_key: CguAtomKey,
+    pub pass_abi_hash: Digest128,
+    pub input_digest: Digest256,
+    pub target_layout_digest: Digest128,
+    pub inline_deps_digest: Digest128,
+    pub rules_digest: Digest128,
+    pub certified_bound_bytes: u32,
+    pub key_digest: Digest256,
+}
+
+derive Clone, Copy, Eq, Hash, Debug for PassCacheKey;
+
+unsafe impl Send for PassCacheKey {}
+
+unsafe impl Sync for PassCacheKey {}
+
+impl PassCacheKey {
+    pub fn seal(
+        atom_key: CguAtomKey,
+        pass_abi_hash: Digest128,
+        input_digest: Digest256,
+        target_layout_digest: Digest128,
+        inline_deps_digest: Digest128,
+        rules_digest: Digest128,
+        certified_bound_bytes: u32,
+    ) -> Self {
+        var h = Blake3Hasher.new();
+        h.write_str("luna.pipeline.pass-cache-key.v1");
+        let ak = atom_key.digest_256().bytes;
+        h.write_bytes(ak.as_slice());
+        let abi = pass_abi_hash.bytes;
+        h.write_bytes(abi.as_slice());
+        let inp = input_digest.bytes;
+        h.write_bytes(inp.as_slice());
+        let layout = target_layout_digest.bytes;
+        h.write_bytes(layout.as_slice());
+        let inl = inline_deps_digest.bytes;
+        h.write_bytes(inl.as_slice());
+        let rules = rules_digest.bytes;
+        h.write_bytes(rules.as_slice());
+        h.write_u32(certified_bound_bytes);
+        Self {
+            atom_key: atom_key,
+            pass_abi_hash: pass_abi_hash,
+            input_digest: input_digest,
+            target_layout_digest: target_layout_digest,
+            inline_deps_digest: inline_deps_digest,
+            rules_digest: rules_digest,
+            certified_bound_bytes: certified_bound_bytes,
+            key_digest: h.finish_256(),
+        }
+    }
+}
+
+pub struct PassNodeRow {
+    pub name: SymId,
+    pub abi_hash: Digest128,
+    pub in_stage: StageKind,
+    pub out_stage: StageKind,
+    pub anchor: ?PassAnchor,
+    pub deps: ExtraSlice,
+    pub can_fork: bool,
+}
+
+derive Clone, Copy, Eq, Debug, SoaRecord for PassNodeRow;
+
+pub struct PassDag
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    nodes: SoaVec<PassNodeRow, .A = A, .allocator = allocator>,
+    extra: Vec<u32, .A = A, .allocator = allocator>,
+}
+
+impl PassDag<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub spec fn nodes_view(*self) -> MemoryView = self.nodes.buffer();
+
+    pub spec fn extra_view(*self) -> MemoryView = self.extra.buffer();
+
+    pub fn new() -> Self {
+        Self {
+            nodes: SoaVec<PassNodeRow, .A = A, .allocator = alloc>.new(),
+            extra: Vec<u32, .A = A, .allocator = alloc>.new(),
+        }
+    }
+
+    pub fn len(*self) -> usize = self.nodes.len();
+
+    pub fn is_empty(*self) -> bool = self.nodes.is_empty();
+
+    pub fn row_at(*self, index: usize) -> ?PassNodeRow = self.nodes.get(index);
+
+    pub fn dep_at(*self, deps: ExtraSlice, index: usize) -> ?PassId {
+        return null while index >= deps.len_usize();
+        PassId.new(self.extra.get(deps.start_usize() + index)?)
+    }
+
+    pub fn try_add_pass(
+        *self,
+        name: SymId,
+        abi_hash: Digest128,
+        in_stage: StageKind,
+        out_stage: StageKind,
+        deps: Slice<PassId>,
+        .anchor: ?PassAnchor = null,
+        .can_fork: bool = false,
+    ) -> ![AllocErr, PipelineErr] PassId
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(deps, .heap)
+                and write(.heap)
+                and kill(self.nodes_view(), self.extra_view(), .heap)
+                and system(),
+    {
+        if anchor is a? do {
+            let expected = anchor_stage(a);
+            return error PipelineErr.StageMismatch while in_stage != expected or out_stage != expected;
+        }
+        let idx = self.nodes.len();
+        let new_id = PassId.from_index(idx).ok_or(AllocErr.InvalidLayout)!;
+        for i in 0usize..deps.len() {
+            let dep = deps[i].*;
+            return error PipelineErr.CyclicPassDag while dep.index() >= idx;
+            let dep_row = self.nodes.get(dep.index()).unwrap();
+            return error PipelineErr.StageMismatch while dep_row.out_stage != in_stage;
+        }
+        let start = self.extra.len();
+        self.nodes.try_reserve(1usize)!;
+        self.extra.try_reserve(deps.len())!;
+        for i in 0usize..deps.len() {
+            self.extra.try_push(deps[i].*.raw_u32())!;
+        }
+        let slice = ExtraSlice.new(start.as(u32), deps.len().as(u32)).ok_or(AllocErr.InvalidLayout)!;
+        self
+            .nodes
+            .try_push(
+                PassNodeRow {
+                    name: name,
+                    abi_hash: abi_hash,
+                    in_stage: in_stage,
+                    out_stage: out_stage,
+                    anchor: anchor,
+                    deps: slice,
+                    can_fork: can_fork,
+                },
+            )!;
+        new_id
+    }
+
+    pub fn add_pass(
+        *self,
+        name: SymId,
+        abi_hash: Digest128,
+        in_stage: StageKind,
+        out_stage: StageKind,
+        deps: Slice<PassId>,
+        .anchor: ?PassAnchor = null,
+        .can_fork: bool = false,
+    ) -> !DecideAllocErr(alloc) !PipelineErr PassId
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(deps, .heap)
+                and write(.heap)
+                and kill(self.nodes_view(), self.extra_view(), .heap)
+                and system(),
+    {
+        deliver_domain_alloc<alloc>(
+            PipelineErr,
+            self
+                .try_add_pass(
+                    name,
+                    abi_hash,
+                    in_stage,
+                    out_stage,
+                    deps,
+                    .anchor = anchor,
+                    .can_fork = can_fork,
+                ),
+        )
+    }
+
+    pub fn verify_dag(*self) -> !PipelineErr void {
+        for i in 0usize..self.nodes.len() {
+            let row = self.nodes.get(i).unwrap();
+            for j in 0usize..row.deps.len_usize() {
+                let raw = self.extra.get(row.deps.start_usize() + j).unwrap();
+                let dep? = PassId.new(raw) else { return error PipelineErr.CyclicPassDag; }
+                return error PipelineErr.CyclicPassDag while dep.index() >= i;
+                let dep_row = self.nodes.get(dep.index()).unwrap();
+                return error PipelineErr.StageMismatch while dep_row.out_stage != row.in_stage;
+            }
+        }
+    }
+}
+
+-- Tier 0 / Tier 1 (WASM sandbox) / Tier 2 (authorized host subprocess) plugin contract
+pub enum PluginTrustTier {
+    tier0_declarative,
+    tier1_wasm_sandbox,
+    tier2_trusted_host,
+}
+
+derive Clone, Copy, Eq, Ord, Hash, Debug for PluginTrustTier;
+
+unsafe impl Send for PluginTrustTier {}
+
+unsafe impl Sync for PluginTrustTier {}
+
+pub struct SandboxLimits {
+    pub fuel_budget: u64 = 50_000_000u64,
+    pub max_linear_mem_bytes: u32 = 67_108_864u32,
+    pub wall_timeout_ms: u32 = 10_000u32,
+}
+
+derive Clone, Copy, Eq, Debug for SandboxLimits;
+
+impl SandboxLimits {
+    pub pure fn standard() -> Self {
+        Self { fuel_budget: 50_000_000u64, max_linear_mem_bytes: 67_108_864u32, wall_timeout_ms: 10_000u32 }
+    }
+}
+
+pub struct PluginSnapshotMeta {
+    pub schema_version: u32,
+    pub stage: StageKind,
+    pub trust_tier: PluginTrustTier,
+    pub input_interface_hash: Digest128,
+    pub output_interface_hash: Digest128,
+    pub certified_max_frame: ?u32,
+    pub actual_frame_after: u32,
+    pub requires_proof_cert: bool,
+    pub has_valid_proof_cert: bool,
+    pub tier2_authorized: bool,
+}
+
+derive Clone, Copy, Eq, Debug for PluginSnapshotMeta;
+
+-- Hard security & soundness gates enforced on every plugin response across Tier 0/1/2.
+pub pure fn verify_plugin_response(meta: PluginSnapshotMeta) -> !PipelineErr void {
+    if meta.trust_tier == .tier2_trusted_host and not meta.tier2_authorized {
+        return error PipelineErr.PluginTierUnauthorized;
+    }
+    return error PipelineErr.InterfaceHashMutated while meta.output_interface_hash
+        != meta.input_interface_hash;
+    if meta.requires_proof_cert and not meta.has_valid_proof_cert {
+        return error PipelineErr.MissingProofCert;
+    }
+    if meta.certified_max_frame is bound? do {
+        return error PipelineErr.PassExecutionFailed while meta.actual_frame_after > bound;
+    }
+}

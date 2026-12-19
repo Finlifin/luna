@@ -1,0 +1,280 @@
+{-
+    `luna_pipeline.atom` — Deterministic atomic CGU identities (`CguAtomKey`),
+    atom kinds/roles, and multi-domain closure differentiation replacing legacy
+    256-declaration LLVM bucketing.
+-}
+use ids.{CguAtomId, DomainId, HydrateGroupId}
+use luna_base.{Blake3Hasher, DeclId, Digest128, Digest256, ModuleId, PackageId, SymId}
+use luna_iir.PhysicalCodegenKey;
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.prelude.*;
+use std.sync.{Send, Sync}
+
+pub enum AtomKind {
+    fn_unit,
+    data_unit,
+    table_unit,
+    synthetic_unit,
+}
+
+derive Clone, Copy, Eq, Ord, Hash, Debug for AtomKind;
+
+unsafe impl Send for AtomKind {}
+
+unsafe impl Sync for AtomKind {}
+
+pub enum EntryRole {
+    normal_fn,
+    domain_entry(SymId),
+    domain_helper,
+    rt_primitive,
+    data_blob,
+    split_child(u32),
+}
+
+derive Clone, Copy, Eq, Ord, Hash, Debug for EntryRole;
+
+unsafe impl Send for EntryRole {}
+
+unsafe impl Sync for EntryRole {}
+
+pub struct CguAtomKey {
+    pub domain: DomainId,
+    pub role: EntryRole,
+    pub kind: AtomKind,
+    pub augment_hash: Digest128,
+    pub physical: PhysicalCodegenKey,
+}
+
+derive Clone, Copy, Eq, Hash, Debug for CguAtomKey;
+
+unsafe impl Send for CguAtomKey {}
+
+unsafe impl Sync for CguAtomKey {}
+
+impl Ord for CguAtomKey {
+    fn cmp(*self, other: *Self) -> Order {
+        when {
+            self.domain.* != other.domain.* => self.domain.*.cmp(other.domain),
+            self.kind.* != other.kind.* => self.kind.*.cmp(other.kind),
+            self.role.* != other.role.* => self.role.*.cmp(other.role),
+            self.physical.decl.* != other.physical.decl.* => self.physical.decl.*.cmp(other.physical.decl),
+            self.physical.erased_abi_args.*
+                != other
+                    .physical
+                    .erased_abi_args
+                    .* => self.physical.erased_abi_args.*.cmp(other.physical.erased_abi_args),
+            self.physical.env_abi_kind.*
+                != other
+                    .physical
+                    .env_abi_kind
+                    .* => self.physical.env_abi_kind.*.cmp(other.physical.env_abi_kind),
+            self.physical.dispatch_hash.*
+                != other
+                    .physical
+                    .dispatch_hash
+                    .* => self.physical.dispatch_hash.*.cmp(other.physical.dispatch_hash),
+            else => self.augment_hash.*.cmp(other.augment_hash),
+        }
+    }
+}
+
+impl CguAtomKey {
+    pub fn digest_256(self) -> Digest256 {
+        var h = Blake3Hasher.new();
+        h.write_str("luna.pipeline.atom-key.v1");
+        h.write_u32(self.domain.raw_u16().as(u32));
+        h.write_str(self.kind'tag_name);
+        h.write_str(self.role'tag_name);
+        self.role match {
+            .domain_entry(sym) => h.write_u32(sym.raw_u32()),
+            .split_child(idx) => h.write_u32(idx),
+            _ => {},
+        }
+        let aug = self.augment_hash.bytes;
+        h.write_bytes(aug.as_slice());
+        h.write_u32(self.physical.decl.raw_u32());
+        let erased = self.physical.erased_abi_args.bytes;
+        h.write_bytes(erased.as_slice());
+        h.write_str(self.physical.env_abi_kind'tag_name);
+        let disp = self.physical.dispatch_hash.bytes;
+        h.write_bytes(disp.as_slice());
+        h.finish_256()
+    }
+}
+
+pub struct CguAtomMeta {
+    pub id: CguAtomId,
+    pub key: CguAtomKey,
+    pub owner_pkg: PackageId,
+    pub owner_module: ModuleId,
+    pub symbol: SymId,
+    pub hydrate_group: HydrateGroupId,
+    pub interface_hash: Digest128,
+    pub body_hash: Digest256,
+    pub verified_hash: Digest128,
+    pub is_entry: bool,
+    pub is_test: bool,
+    pub uses_capturing_effect: bool,
+}
+
+derive Clone, Copy, Eq, Debug for CguAtomMeta;
+
+unsafe impl Send for CguAtomMeta {}
+
+unsafe impl Sync for CguAtomMeta {}
+
+pub struct AtomicCguSet
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    atoms: Vec<CguAtomMeta, .A = A, .allocator = allocator>,
+    has_capturing_continuations: bool,
+}
+
+impl AtomicCguSet<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub spec fn atoms_view(*self) -> MemoryView = self.atoms.buffer();
+
+    pub fn new() -> Self {
+        Self {
+            atoms: Vec<CguAtomMeta, .A = A, .allocator = alloc>.new(),
+            has_capturing_continuations: false,
+        }
+    }
+
+    pub fn len(*self) -> usize = self.atoms.len();
+
+    pub fn is_empty(*self) -> bool = self.atoms.is_empty();
+
+    pub fn uses_capturing_continuations(*self) -> bool = self.has_capturing_continuations.*;
+
+    pub fn slice(*self) -> &self.atoms_view() Slice<CguAtomMeta> = self.atoms.as_slice();
+
+    pub fn get(*self, id: CguAtomId) -> ?CguAtomMeta = self.atoms.get(id.index());
+
+    pub fn find_by_key(*self, key: CguAtomKey) -> ?CguAtomId {
+        for i in 0usize..self.atoms.len() {
+            let row = self.atoms.get(i).unwrap();
+            return row.id while row.key == key;
+        }
+        null
+    }
+
+    -- Insert or return existing atom ID for `(domain, role, kind, augment_hash, physical)`.
+    pub fn try_intern_atom(
+        *self,
+        key: CguAtomKey,
+        owner_pkg: PackageId,
+        owner_module: ModuleId,
+        symbol: SymId,
+        hydrate_group: HydrateGroupId,
+        interface_hash: Digest128,
+        body_hash: Digest256,
+        verified_hash: Digest128,
+        .is_entry: bool = false,
+        .is_test: bool = false,
+        .uses_capturing_effect: bool = false,
+    ) -> !AllocErr CguAtomId
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.atoms_view(), .heap)
+                and system(),
+    {
+        if self.find_by_key(key) is existing? do {
+            return existing;
+        }
+        let idx = self.atoms.len();
+        let id = CguAtomId.from_index(idx).ok_or(AllocErr.InvalidLayout)!;
+        self.atoms.try_reserve(1usize)!;
+        self
+            .atoms
+            .try_push(
+                CguAtomMeta {
+                    id: id,
+                    key: key,
+                    owner_pkg: owner_pkg,
+                    owner_module: owner_module,
+                    symbol: symbol,
+                    hydrate_group: hydrate_group,
+                    interface_hash: interface_hash,
+                    body_hash: body_hash,
+                    verified_hash: verified_hash,
+                    is_entry: is_entry,
+                    is_test: is_test,
+                    uses_capturing_effect: uses_capturing_effect,
+                },
+            )!;
+        if uses_capturing_effect {
+            self.has_capturing_continuations.* = true;
+        }
+        id
+    }
+
+    pub fn intern_atom(
+        *self,
+        key: CguAtomKey,
+        owner_pkg: PackageId,
+        owner_module: ModuleId,
+        symbol: SymId,
+        hydrate_group: HydrateGroupId,
+        interface_hash: Digest128,
+        body_hash: Digest256,
+        verified_hash: Digest128,
+        .is_entry: bool = false,
+        .is_test: bool = false,
+        .uses_capturing_effect: bool = false,
+    ) -> !DecideAllocErr(alloc) CguAtomId
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.atoms_view(), .heap)
+                and system(),
+    {
+        deliver_alloc<alloc>(
+            self
+                .try_intern_atom(
+                    key,
+                    owner_pkg,
+                    owner_module,
+                    symbol,
+                    hydrate_group,
+                    interface_hash,
+                    body_hash,
+                    verified_hash,
+                    .is_entry = is_entry,
+                    .is_test = is_test,
+                    .uses_capturing_effect = uses_capturing_effect,
+                ),
+        )
+    }
+
+    -- Canonicalize atom ordering by `CguAtomKey` and reassign dense `CguAtomId`s
+    -- so downstream parallel execution is 100% independent of discovery order.
+    pub fn canonicalize(*self)
+    where
+        outcomes
+            modify(self)
+                and read(.heap, .external)
+                and write(.heap, .external)
+                and kill(self.atoms_view(), .heap, .external)
+                and system(),
+    {
+        self.atoms.as_slice().sort_unstable_by(|a, b| a.key.cmp(b.key));
+        for i in 0usize..self.atoms.len() {
+            let id = CguAtomId.from_index(i).unwrap();
+            self.atoms[i].id.* = id;
+        }
+    }
+}

@@ -1,0 +1,450 @@
+{-
+    `luna_pipeline.attrs_plan` — Resolved pipeline routing and augmentation plans
+    (`^attrs.compilation.project`, `^attrs.pipeline.*`, `^attrs.codegen.{max_frame, naked}`),
+    deterministic `package -> module -> item` merge rules, validation, and canonical
+    128-bit `augment_hash` computation.
+-}
+use errors.PipelineErr;
+use ids.{DomainId, HydrateGroupId, RulePkgId}
+use luna_base.{Blake3Hasher, DeclId, Digest128, Digest256, StringPool, SymId, deliver_domain_alloc}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.prelude.*;
+use std.sync.{Send, Sync}
+
+pub const MAX_SECTION_ALIGN: u32 = 536_870_912u32; -- 2^29 bytes
+
+pub enum OptProfile {
+    debug,
+    o1,
+    release_safe,
+    max_opt,
+    release_small,
+}
+
+derive Clone, Copy, Eq, Ord, Hash, Debug for OptProfile;
+
+unsafe impl Send for OptProfile {}
+
+unsafe impl Sync for OptProfile {}
+
+impl OptProfile {
+    pub pure fn parse(name: str) -> ?Self {
+        name match {
+            "debug" => .debug,
+            "o1" => .o1,
+            "release_safe" => .release_safe,
+            "max_opt" => .max_opt,
+            "release_small" => .release_small,
+            _ => null,
+        }
+    }
+}
+
+pub enum JointRaSchedMode {
+    auto_select,
+    spl_dp,
+    bounded_unison,
+    ssa_chordal,
+}
+
+derive Clone, Copy, Eq, Ord, Hash, Debug for JointRaSchedMode;
+
+unsafe impl Send for JointRaSchedMode {}
+
+unsafe impl Sync for JointRaSchedMode {}
+
+impl JointRaSchedMode {
+    pub pure fn parse(name: str) -> ?Self {
+        name match {
+            "auto" or "auto_select" => .auto_select,
+            "spl_dp" => .spl_dp,
+            "bounded_unison" => .bounded_unison,
+            "ssa_chordal" => .ssa_chordal,
+            _ => null,
+        }
+    }
+}
+
+pub enum PassAnchor {
+    after_iir,
+    before_inline,
+    after_inline,
+    before_egraph,
+    after_egraph,
+    before_isel,
+    post_ra,
+    before_emit,
+}
+
+derive Clone, Copy, Eq, Ord, Hash, Debug for PassAnchor;
+
+unsafe impl Send for PassAnchor {}
+
+unsafe impl Sync for PassAnchor {}
+
+impl PassAnchor {
+    pub pure fn parse(name: str) -> ?Self {
+        name match {
+            "after_iir" => .after_iir,
+            "before_inline" => .before_inline,
+            "after_inline" => .after_inline,
+            "before_egraph" => .before_egraph,
+            "after_egraph" => .after_egraph,
+            "before_isel" => .before_isel,
+            "post_ra" => .post_ra,
+            "before_emit" => .before_emit,
+            _ => null,
+        }
+    }
+}
+
+pub struct RuleBinding {
+    pub rule_pkg: RulePkgId,
+    pub package_digest: Digest256,
+    pub priority: u16,
+}
+
+derive Clone, Copy, Eq, Hash, Debug for RuleBinding;
+
+unsafe impl Send for RuleBinding {}
+
+unsafe impl Sync for RuleBinding {}
+
+pub struct AnchoredPass {
+    pub anchor: PassAnchor,
+    pub pass_decl: DeclId,
+    pub pass_digest: Digest256,
+    pub order_index: u32,
+}
+
+derive Clone, Copy, Eq, Hash, Debug for AnchoredPass;
+
+unsafe impl Send for AnchoredPass {}
+
+unsafe impl Sync for AnchoredPass {}
+
+pub struct ScheduleBinding {
+    pub cursor_decl: DeclId,
+    pub cursor_digest: Digest256,
+    pub order_index: u32,
+}
+
+derive Clone, Copy, Eq, Hash, Debug for ScheduleBinding;
+
+unsafe impl Send for ScheduleBinding {}
+
+unsafe impl Sync for ScheduleBinding {}
+
+pub fn validate_section_name(name: str) -> !PipelineErr void {
+    let bytes = luna_base.str_as_bytes(name);
+    return error PipelineErr.InvalidSectionName while bytes.is_empty();
+    for i in 0usize..bytes.len() {
+        let b = bytes[i].*;
+
+        -- Reject control chars, spaces, quotes, and NUL bytes inside section names.
+        return error PipelineErr.InvalidSectionName while b <= 0x20u8 or b >= 0x7Fu8 or b == 0x22u8;
+    }
+}
+
+pub pure fn validate_section_align(bytes: usize) -> !PipelineErr u32 {
+    return error PipelineErr.InvalidSectionAlign while bytes == 0usize
+        or bytes > MAX_SECTION_ALIGN.as(usize);
+    let n = bytes.as(u32);
+    return error PipelineErr.InvalidSectionAlign while (n'bitvec and (n - 1u32)'bitvec).as(u32) != 0u32;
+    n
+}
+
+pub struct AugmentPlan
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    pub route_domain: ?DomainId = null,
+    pub profile: ?OptProfile = null,
+    pub joint_ra_sched: ?JointRaSchedMode = null,
+    pub hydrate_group: HydrateGroupId = .primary,
+    pub has_explicit_group: bool = false,
+    pub section: ?SymId = null,
+    pub align_section: ?u32 = null,
+    pub max_frame_bytes: ?u32 = null,
+    pub is_naked: bool = false,
+    pub rules: Vec<RuleBinding, .A = A, .allocator = allocator>,
+    pub passes: Vec<AnchoredPass, .A = A, .allocator = allocator>,
+    pub schedules: Vec<ScheduleBinding, .A = A, .allocator = allocator>,
+    pub multiversion: Vec<SymId, .A = A, .allocator = allocator>,
+}
+
+impl AugmentPlan<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub spec fn rules_view(*self) -> MemoryView = self.rules.buffer();
+
+    pub spec fn passes_view(*self) -> MemoryView = self.passes.buffer();
+
+    pub spec fn schedules_view(*self) -> MemoryView = self.schedules.buffer();
+
+    pub spec fn multiversion_view(*self) -> MemoryView = self.multiversion.buffer();
+
+    pub fn new() -> Self {
+        Self {
+            rules: Vec<RuleBinding, .A = A, .allocator = alloc>.new(),
+            passes: Vec<AnchoredPass, .A = A, .allocator = alloc>.new(),
+            schedules: Vec<ScheduleBinding, .A = A, .allocator = alloc>.new(),
+            multiversion: Vec<SymId, .A = A, .allocator = alloc>.new(),
+        }
+    }
+
+    pub fn effective_domain(*self) -> DomainId = self.route_domain.*.unwrap_or(DomainId.HOST_NATIVE);
+
+    -- Enforce mutually-exclusive route conflict check within the same declaration scope.
+    pub fn set_route_same_scope(*self, domain: DomainId) -> !PipelineErr void {
+        if self.route_domain.* is existing? do {
+            return error PipelineErr.ConflictingRoute while existing != domain;
+            return;
+        }
+        self.route_domain.* = domain;
+    }
+
+    pub fn set_section_align(*self, align_bytes: usize) -> !PipelineErr void {
+        let checked = validate_section_align(align_bytes)!;
+        if self.align_section.* is prev? do {
+            return error PipelineErr.DuplicateScalarAttr while prev != checked;
+        }
+        self.align_section.* = checked;
+    }
+
+    pub fn set_max_frame(*self, bytes: u32) -> !PipelineErr void {
+        return error PipelineErr.InvalidFrameBound while bytes == 0u32;
+        if self.max_frame_bytes.* is prev? do {
+            return error PipelineErr.RelaxedFrameBound while bytes > prev;
+            self.max_frame_bytes.* = bytes;
+            return;
+        }
+        self.max_frame_bytes.* = bytes;
+    }
+
+    pub fn try_push_rule(*self, rule: RuleBinding) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.rules_view(), .heap)
+                and system(),
+    {
+        for i in 0usize..self.rules.len() {
+            let cur = self.rules.get(i).unwrap();
+            return while cur.rule_pkg == rule.rule_pkg and cur.priority == rule.priority;
+        }
+        self.rules.try_push(rule)
+    }
+
+    pub fn push_rule(*self, rule: RuleBinding) -> !DecideAllocErr(alloc) void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.rules_view(), .heap)
+                and system(),
+    {
+        deliver_alloc<alloc>(self.try_push_rule(rule))
+    }
+
+    pub fn try_push_pass(*self, pass: AnchoredPass) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.passes_view(), .heap)
+                and system(),
+    {
+        for i in 0usize..self.passes.len() {
+            let cur = self.passes.get(i).unwrap();
+            return while cur.anchor == pass.anchor and cur.pass_decl == pass.pass_decl;
+        }
+        self.passes.try_push(pass)
+    }
+
+    pub fn push_pass(*self, pass: AnchoredPass) -> !DecideAllocErr(alloc) void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.passes_view(), .heap)
+                and system(),
+    {
+        deliver_alloc<alloc>(self.try_push_pass(pass))
+    }
+
+    pub fn try_push_schedule(*self, sched: ScheduleBinding) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.schedules_view(), .heap)
+                and system(),
+    {
+        for i in 0usize..self.schedules.len() {
+            let cur = self.schedules.get(i).unwrap();
+            return while cur.cursor_decl == sched.cursor_decl;
+        }
+        self.schedules.try_push(sched)
+    }
+
+    pub fn push_schedule(*self, sched: ScheduleBinding) -> !DecideAllocErr(alloc) void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.schedules_view(), .heap)
+                and system(),
+    {
+        deliver_alloc<alloc>(self.try_push_schedule(sched))
+    }
+
+    -- Deterministic `parent -> child` merge (`package -> module -> item`):
+    -- - Route & scalar overrides: child overrides parent (when specified).
+    -- - `max_frame`: strictly monotonic tightening (`child <= parent`, else `RelaxedFrameBound`).
+    -- - Ordered lists (`rules`, `passes`, `schedules`): parent items first, then child items,
+    --   with stable deduplication preserving first occurrence.
+    pub fn try_merge_child(parent: *Self, child: *Self) -> ![AllocErr, PipelineErr] Self {
+        var out = Self.new();
+
+        out.route_domain = if child.route_domain.* is d? do { d } else { parent.route_domain.* }
+        out.profile = if child.profile.* is p? do { p } else { parent.profile.* }
+        out.joint_ra_sched = if child.joint_ra_sched.* is m? do { m } else { parent.joint_ra_sched.* }
+
+        if child.has_explicit_group.* {
+            out.hydrate_group = child.hydrate_group.*;
+            out.has_explicit_group = true;
+        } else {
+            out.hydrate_group = parent.hydrate_group.*;
+            out.has_explicit_group = parent.has_explicit_group.*;
+        }
+
+        out.section = if child.section.* is s? do { s } else { parent.section.* }
+        out.align_section = if child.align_section.* is a? do { a } else { parent.align_section.* }
+        out.is_naked = child.is_naked.* or parent.is_naked.*;
+
+        if parent.max_frame_bytes.* is p_bound? do {
+            if child.max_frame_bytes.* is c_bound? do {
+                return error PipelineErr.RelaxedFrameBound while c_bound > p_bound;
+                out.max_frame_bytes = c_bound;
+            } else {
+                out.max_frame_bytes = p_bound;
+            }
+        } else {
+            out.max_frame_bytes = child.max_frame_bytes.*;
+        }
+
+        for i in 0usize..parent.rules.len() {
+            out.try_push_rule(parent.rules.get(i).unwrap())!;
+        }
+        for i in 0usize..child.rules.len() {
+            out.try_push_rule(child.rules.get(i).unwrap())!;
+        }
+
+        for i in 0usize..parent.passes.len() {
+            out.try_push_pass(parent.passes.get(i).unwrap())!;
+        }
+        for i in 0usize..child.passes.len() {
+            out.try_push_pass(child.passes.get(i).unwrap())!;
+        }
+
+        for i in 0usize..parent.schedules.len() {
+            out.try_push_schedule(parent.schedules.get(i).unwrap())!;
+        }
+        for i in 0usize..child.schedules.len() {
+            out.try_push_schedule(child.schedules.get(i).unwrap())!;
+        }
+
+        let mv_src = if not child.multiversion.is_empty() {
+            child.multiversion
+        } else {
+            parent.multiversion
+        }
+        for i in 0usize..mv_src.len() {
+            out.multiversion.try_push(mv_src.get(i).unwrap())!;
+        }
+
+        out
+    }
+
+    pub fn merge_child(parent: *Self, child: *Self) -> !DecideAllocErr(alloc) !PipelineErr Self {
+        deliver_domain_alloc<alloc>(PipelineErr, Self.try_merge_child(parent, child))
+    }
+
+    -- Canonical 128-bit Blake3 fingerprint of the effective augmentation plan.
+    -- Excludes source spans, process-local declaration indices, and struct padding.
+    pub fn compute_augment_hash(*self, strings: *StringPool<>) -> Digest128 {
+        var h = Blake3Hasher.new();
+        h.write_str("luna.pipeline.augment.v1");
+
+        if self.profile.* is p? do {
+            h.write_u32(1u32);
+            h.write_str(p'tag_name);
+        } else {
+            h.write_u32(0u32);
+        }
+
+        if self.joint_ra_sched.* is m? do {
+            h.write_u32(1u32);
+            h.write_str(m'tag_name);
+        } else {
+            h.write_u32(0u32);
+        }
+
+        h.write_u32(self.hydrate_group.*.raw_u16().as(u32));
+
+        if self.section.* is sec? do {
+            h.write_u32(1u32);
+            h.write_str(strings.get(sec).unwrap_or(""));
+        } else {
+            h.write_u32(0u32);
+        }
+
+        h.write_u32(self.align_section.*.unwrap_or(0u32));
+        h.write_u32(self.max_frame_bytes.*.unwrap_or(0u32));
+        h.write_u32(if self.is_naked.* { 1u32 } else { 0u32 });
+
+        h.write_u64(self.rules.len().as(u64));
+        for i in 0usize..self.rules.len() {
+            let r = self.rules.get(i).unwrap();
+            let d = r.package_digest.bytes;
+            h.write_bytes(d.as_slice());
+            h.write_u32(r.priority.as(u32));
+        }
+
+        h.write_u64(self.passes.len().as(u64));
+        for i in 0usize..self.passes.len() {
+            let p = self.passes.get(i).unwrap();
+            h.write_str(p.anchor'tag_name);
+            let d = p.pass_digest.bytes;
+            h.write_bytes(d.as_slice());
+        }
+
+        h.write_u64(self.schedules.len().as(u64));
+        for i in 0usize..self.schedules.len() {
+            let s = self.schedules.get(i).unwrap();
+            let d = s.cursor_digest.bytes;
+            h.write_bytes(d.as_slice());
+        }
+
+        h.write_u64(self.multiversion.len().as(u64));
+        for i in 0usize..self.multiversion.len() {
+            let feat = self.multiversion.get(i).unwrap();
+            h.write_str(strings.get(feat).unwrap_or(""));
+        }
+
+        h.finish_128()
+    }
+}
