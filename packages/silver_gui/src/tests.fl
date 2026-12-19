@@ -2629,3 +2629,43 @@ test wide_track_shares_capture_and_value_semantics {
         check(f32_abs(track.at(grip).unwrap() - 0.375f32) < 0.001f32);
     }
 }
+
+test svg_buttons_share_color_pages_and_follow_display_scale {
+    let cfg = window_config { title: "Icon", width: 96u32, height: 48u32 }
+    let theme = Theme.silver_dark();
+    var app = SilverApp.new_wgpu_fallback(cfg, theme)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    let src = "<svg viewBox='0 0 20 20'><path d='M0 0H10V20H0Z' fill='red'/><rect x='10' width='10' height='20' fill='blue'/></svg>";
+    let icon = app.svg_icon(src)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    let same = app.svg_icon(src)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    check(icon == same and app.atlas.entry_count() == 1usize);
+    let rejected = app.svg_icon("<svg><bogus/></svg>") match {
+        _! => false,
+        error GuiErr.SvgFailed(_) => true,
+        error _ => false,
+    }
+    check(rejected and app.atlas.entry_count() == 1usize);
+    for factor in [1u32, 2u32] {
+        app.fit_surface(96u32 * factor, 48u32 * factor)! {
+            _ => builtin.control.runtime_abort(),
+        }
+        let b = dsl.svg_button { icon, "Reset", width: 48px, height: 48px, tag: 8u32 }# {
+            theme_ctx() => theme,
+        }
+        let tree = hbox { width: 96px, height: 48px, b, dsl.svg_image(icon) }
+        let _ = app.render_tree(tree, null)! {
+            _ => builtin.control.runtime_abort(),
+        }
+        check(app.surface_hit(Vec2.new(21.0f32 * factor.as(f32), 25.0f32 * factor.as(f32))).contains(8u32));
+        let left = app.backend.pixel_srgb(19u32 * factor, 24u32 * factor);
+        let right = app.backend.pixel_srgb(29u32 * factor, 24u32 * factor);
+        check(left[0usize].* == 255u8 and left[2usize].* == 0u8);
+        check(right[0usize].* == 0u8 and right[2usize].* == 255u8);
+        check(app.atlas.entry_count() == 1usize and app.atlas.entry_at(0usize).unwrap().width == 20u32 * factor);
+    }
+}

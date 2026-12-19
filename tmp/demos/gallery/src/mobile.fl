@@ -15,6 +15,7 @@ use silver_gui.{
     MountableView,
     MountedState,
     SilverApp,
+    SvgIcon,
     Theme,
     UiChildren,
     UiNode,
@@ -24,6 +25,7 @@ use silver_gui.{
     WidgetEvent,
     hbox,
     label,
+    svg_button,
     theme_ctx,
     vbox,
     wide_slider,
@@ -49,7 +51,34 @@ derive Clone, Copy for Action;
 typealias Scope = BindingSet<Dashboard, usize, Action>;
 typealias Screen = MountedState<Dashboard, usize, Action>;
 
+struct Buttons {
+    reset: SvgIcon,
+    tone: SvgIcon,
+}
+
+derive Clone, Copy for Buttons;
+
+fn load_buttons(app: *SilverApp, path: str) -> !silver_gui.GuiErr Buttons {
+    let reset = if path.len() == 0usize {
+        app
+            .svg_icon(
+                "<svg viewBox='0 0 24 24'><path d='M4 11a8 8 0 1 1 2 7M4 5v6h6' fill='none' stroke='#f5f2f1' stroke-linejoin='round' stroke-linecap='round' stroke-width='1.8'/></svg>",
+                .size = 22u16,
+            )!
+    } else {
+        app.load_svg_icon(path, .size = 22u16)!
+    }
+    let tone =
+        app
+            .svg_icon(
+                "<svg viewBox='0 0 24 24'><path d='M5 4v16M12 4v16M19 4v16' stroke='#f5f2f1' stroke-linecap='round' stroke-width='1.5'/><circle cx='5' cy='9' r='2.6' fill='#f5f2f1'/><circle cx='12' cy='15' r='2.6' fill='#f4b2a4'/><circle cx='19' cy='7' r='2.6' fill='#b3d2f2'/></svg>",
+                .size = 22u16,
+            )!;
+    Buttons { reset: reset, tone: tone }
+}
+
 struct Dashboard {
+    icons: Buttons,
     open: usize = 2usize,
     cool: bool = false,
     goals: Array<u32, 3> = [537u32, 40u32, 8u32],
@@ -59,13 +88,11 @@ fn text(s: str, w: f32, h: f32, .size: u16 = 15u16, .color: u32 = PAPER, .align:
     label { s, width: px(w), height: px(h), single_line: true, font_px: size, color: linear_rgb(color), text_align: align }#
 }
 
-fn icon(title: str, name: str) -> #[theme_ctx] UiNode {
-    hbox { width: 52px, height: 52px, radius: 18.0f32, bg: linear_rgb(GRAPHITE), text(title, 52.0f32, 52.0f32, .size = 23u16, .align = 0.5f32)# }
-        .named(name)
-        .motion(demo_controls.press())
+fn icon(image: SvgIcon, name: str) -> #[theme_ctx] UiNode {
+    svg_button { image, name, width: 52px, height: 52px, radius: 18.0f32, bg: linear_rgb(GRAPHITE) }#.motion(demo_controls.press())
 }
 
-fn header(s: *Scope, cool: bool) -> #[theme_ctx] UiNode {
+fn header(s: *Scope, icons: Buttons) -> #[theme_ctx] UiNode {
     var bars = UiChildren.new();
     for n in [9.0f32, 18.0f32, 25.0f32, 15.0f32, 8.0f32] {
         bars.push(hbox { width: 3px, height: px(n), radius: 1.5f32, bg: linear_rgb(PAPER) });
@@ -89,8 +116,8 @@ fn header(s: *Scope, cool: bool) -> #[theme_ctx] UiNode {
             bars,
         },
         vbox { width: 202px, height: 52px, dots },
-        s.on(.reset, icon("↺", "Reset goals")#),
-        s.on(.tone, icon(if cool { "◑" } else { "◐" }, "Switch palette")#),
+        s.on(.reset, icon(icons.reset, "Reset goals")#),
+        s.on(.tone, icon(icons.tone, "Switch palette")#),
     }
 }
 
@@ -283,7 +310,7 @@ impl MountableView<usize, Action> for Dashboard {
         let cool = self.cool.*;
         let active = self.open.*;
         var s = scope.fresh();
-        let top = header(s.ref, cool)#;
+        let top = header(s.ref, self.icons.*)#;
         var cards = UiChildren.new();
         for i in 0usize..3usize {
             cards.push(panel(i, active == i, cool, s.ref)#);
@@ -342,14 +369,22 @@ impl MountableView<usize, Action> for Dashboard {
 
 fn config() -> silver_gui.WindowConfig = window_config { title: "Silver Activity", width: 416u32, height: 822u32, target_hz: 120u32 }
 
-pub fn run(backend: ?BackendKind, trace: bool) -> i32 {
+pub fn run(backend: ?BackendKind, trace: bool, path: str) -> i32 {
     let win = DesktopWindow.open("Silver Activity", 416u32, 822u32)! {
         _ => return 3i32,
     }
-    let app = SilverApp.new_wgpu_fallback(config(), demo_controls.theme().with_colors(demo_controls.scheme(.accent = .custom(0xBEB0A9u32))))! {
+    var app = SilverApp.new_wgpu_fallback(config(), demo_controls.theme().with_colors(demo_controls.scheme(.accent = .custom(0xBEB0A9u32))))! {
         _ => return 4i32,
     }
-    var session = DesktopSession<Screen>.new(win, app, Screen.new(Dashboard {}));
+    let images = load_buttons(app.ref, path)! {
+        _ => {
+            std.fmt.eprintln("Cannot load SVG icon: {}", path)! {
+                _ => return 5i32,
+            }
+            return 5i32;
+        },
+    }
+    var session = DesktopSession<Screen>.new(win, app, Screen.new(Dashboard { icons: images }));
     if backend is selected? do {
         session.use_renderer(selected);
     }
@@ -363,7 +398,10 @@ test portrait_controls {
     var app = SilverApp.new_wgpu_fallback(config(), theme)! {
         _ => builtin.control.runtime_abort(),
     }
-    var dashboard = Dashboard {}
+    let images = load_buttons(app.ref, "")! {
+        _ => builtin.control.runtime_abort(),
+    }
+    var dashboard = Dashboard { icons: images }
     var scope = Scope.new();
     for i in 0usize..3usize {
         dashboard.apply(.panel(i), 0.0f32, scope.ref);

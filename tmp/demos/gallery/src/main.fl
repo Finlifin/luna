@@ -31,12 +31,17 @@ pub fn main() -> i32 {
     var backend: ?BackendKind = null;
     var trace = false;
     var compact = false;
+    var icon_path = String.new();
     for i in 1usize..args.len() {
         let arg = args[i].as_str();
         if arg == "--bench" {
             return model.bench();
         }
-        if arg == "--mobile" {
+        if arg.starts_with("--icon=") {
+            icon_path = String.from_str(arg.slice(7u64, arg.byte_length()).unwrap());
+            return 2i32 while icon_path.is_empty();
+            compact = true;
+        } else if arg == "--mobile" {
             compact = true;
         } else if arg == "--wgpu" {
             backend = BackendKind.wgpu_native;
@@ -51,7 +56,7 @@ pub fn main() -> i32 {
         }
     }
     if compact {
-        return mobile.run(backend, trace);
+        return mobile.run(backend, trace, icon_path.as_str());
     }
     var win = DesktopWindow.open("Silver Gallery", 1200u32, 800u32)! {
         _ => return 3i32,

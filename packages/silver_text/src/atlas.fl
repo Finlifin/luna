@@ -38,6 +38,7 @@ pub struct GlyphEntryFlags {
     pub subpixel_bit0: bool,
     pub subpixel_bit1: bool,
     pub valid: bool,
+    bitmap: bool,
 }
 
 derive Clone, Copy, Eq for GlyphEntryFlags;
@@ -51,6 +52,7 @@ impl GlyphEntryFlags {
             subpixel_bit0: (p % 2u8) != 0u8,
             subpixel_bit1: (p / 2u8) != 0u8,
             valid: true,
+            bitmap: false,
         }
     }
 
@@ -427,6 +429,55 @@ where
         self.insert_glyph(codepoint, font_px, eff_phase, color, hash)
     }
 
+    -- Insert a straight-alpha sRGB bitmap into the shared color pages.
+    -- Its lifetime follows the atlas generation, but it is never searchable
+    -- by Unicode codepoint, even when the text index is rebuilt.
+    pub fn insert_bitmap(*self, w: u32, h: u32, pixels: Slice<u8>) -> !FontErr GlyphEntry
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(pixels)
+                and read(.heap)
+                and write(.heap)
+                and kill(.heap)
+                and kill(self.entries.buffer())
+                and system(),
+    {
+        return error FontErr.AtlasFull while w == 0u32 or h == 0u32 or w > 65535u32 or h > 65535u32;
+        let stride = w.as(usize) * 4usize;
+        return error FontErr.TruncatedTable while pixels.len().as(u64) != stride.as(u64) * h.as(u64);
+        self.entries.ensure_spare(1usize)! {
+            _ => return error FontErr.OutOfMemory,
+        }
+        let (ax, ay)? = self.rgba_packer.allocate(w, h) else { return error FontErr.AtlasFull; }
+        let pitch = self.rgba_width().as(usize) * 4usize;
+        for y in 0usize..h.as(usize) {
+            let offset = (ay.as(usize) + y) * pitch + ax.as(usize) * 4usize;
+            for x in 0usize..stride {
+                self.rgba_pixels[offset + x].* = pixels[y * stride + x].*;
+            }
+        }
+        var flags = GlyphEntryFlags.new(true, false, 0u8);
+        flags.bitmap = true;
+        let entry = GlyphEntry {
+            codepoint: 0u32,
+            glyph_id: GlyphId.from_index(0u32),
+            font_px: 0u16,
+            atlas_x: ax,
+            atlas_y: ay,
+            width: w,
+            height: h,
+            bearing_x: 0.0f32,
+            bearing_y: 0.0f32,
+            advance: 0.0f32,
+            flags: flags,
+        }
+        self.entries.try_push(entry)! {
+            _ => return error FontErr.OutOfMemory,
+        }
+        entry
+    }
+
     -- Entries are append-only until reset. At half load every probe has
     -- an empty terminator, and rebuilding never moves a glyph bitmap.
     fn index_entry(*self, hash: usize, index: usize) {
@@ -452,6 +503,7 @@ where
         self.buckets.* = buckets;
         for i in 0usize..self.entries.len() {
             let e = self.entries[i].*;
+            continue while e.flags.bitmap;
             self.index_entry(glyph_hash(e.codepoint, e.font_px, e.flags.subpixel_phase()), i);
         }
     }

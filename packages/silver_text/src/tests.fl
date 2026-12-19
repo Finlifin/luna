@@ -633,3 +633,30 @@ test grapheme_navigation_preserves_emoji_and_accents {
     check(cursor.next(text, 14usize) == 15usize);
     check(cursor.previous(text, 15usize) == 14usize);
 }
+
+test color_bitmap_does_not_alias_text_on_index_growth {
+    var atlas = GlyphAtlas.new(512u32, 256u32, 64u32, 64u32)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    let bytes = [5u8, 8u8, 12u8, 230u8];
+    let invalid = atlas.insert_bitmap(2u32, 1u32, bytes.as_slice()) match {
+        error FontErr.TruncatedTable => true,
+        error _ => false,
+        _! => false,
+    }
+    check(invalid and atlas.entry_count() == 0usize);
+    let image = atlas.insert_bitmap(1u32, 1u32, bytes.as_slice())! {
+        _ => builtin.control.runtime_abort(),
+    }
+    for cp in 32u32..120u32 {
+        let _ = atlas.get_or_rasterize(cp, 12u16, 0u8)! {
+            _ => builtin.control.runtime_abort(),
+        }
+    }
+    let zero = atlas.get_or_rasterize(0u32, 0u16, 0u8)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    check(not zero.flags.is_color);
+    let pixel = atlas.sample_rgba(image.atlas_x, image.atlas_y);
+    check(pixel[0usize].* == 5u8 and pixel[3usize].* == 230u8);
+}

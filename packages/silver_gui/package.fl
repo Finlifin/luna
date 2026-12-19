@@ -5,7 +5,7 @@
     zero-macro dual-variadic declarative DSL (`VariadicCollector` +
     `ExtendedVariadicCollector`), reactive `State<T>` + `DirtyMask` coalescing,
     direct-passing `#theme_ctx` & `#locale_ctx`, and end-to-end integration of
-    `silver_i18n`, `silver_layout`, `silver_text`, `silver_raster`,
+    `silver_i18n`, `silver_layout`, `silver_text`, `silver_raster`, `silver_svg`,
     `silver_draw` (Vulkan-first -> WGPU fallback), `silver_window`, and `async_rt`.
 -}
 pub const PACKAGE = {
@@ -24,6 +24,7 @@ pub const PACKAGE = {
         silver_i18n: { namespace: "lang.flurry.packages", version: "^0.1.0", path: "../silver_i18n" },
         silver_layout: { namespace: "lang.flurry.packages", version: "^0.1.0", path: "../silver_layout" },
         silver_text: { namespace: "lang.flurry.packages", version: "^0.1.0", path: "../silver_text" },
+        silver_svg: { namespace: "lang.flurry.packages", version: "^0.1.0", path: "../silver_svg" },
         silver_raster: { namespace: "lang.flurry.packages", version: "^0.1.0", path: "../silver_raster" },
         silver_draw: { namespace: "lang.flurry.packages", version: "^0.1.0", path: "../silver_draw" },
         silver_window: { namespace: "lang.flurry.packages", version: "^0.1.0", path: "../silver_window" },

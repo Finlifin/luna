@@ -94,6 +94,7 @@ pub const UMBRELLA = {
         "silver_layout",
         "silver_text",
         "silver_raster",
+        "silver_svg",
         "silver_draw",
         "silver_window",
         "silver_gui",

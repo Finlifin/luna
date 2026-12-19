@@ -781,6 +781,7 @@ impl DualRenderBackend {
                     let tl = stream.text_run_at(run_idx);
                     self.canvas.blit_text_layout(atlas, tl, origin, color, .offset_y = stream.text_offset_y(run_idx));
                 },
+                .bitmap(rect, ax, ay) => self.canvas.blit_bitmap(atlas, rect, ax, ay),
                 .bezier(bz) => {
                     self.canvas.stroke_quad_bezier(bz.a, bz.b, bz.c, bz.stroke_width, bz.color);
                 },

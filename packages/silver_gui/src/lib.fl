@@ -77,7 +77,7 @@ pub use style.{Appearance, StyleSheet}
 
 mod tests;
 
-pub use app.{GuiErr, SilverApp}
+pub use app.{GuiErr, SilverApp, SvgIcon}
 pub use colors.{Accent, ColorScheme, SchemeMode}
 pub use control_chain.{
     ActiveAnimGuard,
@@ -127,6 +127,8 @@ pub use dsl.{
     show_if,
     slider,
     spacer,
+    svg_button,
+    svg_image,
     toggle_button,
     vbox,
     wide_progress,

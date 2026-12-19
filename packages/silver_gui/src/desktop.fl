@@ -22,6 +22,9 @@ fn report(stage: str, err: GuiErr) -> i32 {
         .DuplicateKey(_) => "duplicate child key",
         .MissingBinding(_) => "binding is not mounted",
         .InvalidBinding(_) => "invalid label binding",
+        .InvalidIcon => "invalid icon handle",
+        .IconReadFailed => "cannot read SVG file",
+        .SvgFailed(_) => "cannot render SVG",
         .NotMounted => "scene is not mounted",
         .InvalidFixedContainer => "fixed children require an empty, unbound container",
         .WindowFailed(_) => "window metrics unavailable",
@@ -496,6 +499,7 @@ where
                         }
                         samples.push_sample(PointerSample { pos: raw, timestamp_ns: win.motion_ns(), pressure: 1.0f32 });
                         let (pos, velocity)? = samples.predict(clock.target(win.now_ns()), clock.interval_ns()) else { continue; }
+
                         -- Predicted motion can cross a narrow edge after the pointer
                         -- has stopped. Only use it for continuous drag samples.
                         let tag = app.surface_hit(raw);

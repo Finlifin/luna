@@ -409,6 +409,20 @@ impl RasterCanvas {
         a + fx * (b - a)
     }
 
+    pub fn blit_bitmap(*self, atlas: *GlyphAtlas, rect: Rect, ax: u32, ay: u32) {
+        let (x0, y0, x1, y1)? = self.pixel_bounds(rect) else { return; }
+        let dx = rect.x.as(i32);
+        let dy = rect.y.as(i32);
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let c = atlas.sample_rgba(ax + (x.as(i32) - dx).as(u32), ay + (y.as(i32) - dy).as(u32));
+                if c[3usize].* > 0u8 {
+                    self.fb.blend_pixel(x.as(i32), y.as(i32), LinearColor.from_srgb_u8(c[0usize].*, c[1usize].*, c[2usize].*, c[3usize].*));
+                }
+            }
+        }
+    }
+
     fn color_texel(atlas: *GlyphAtlas, e: GlyphEntry, x: u32, y: u32) -> LinearColor {
         return LinearColor.transparent() while x >= e.width or y >= e.height;
         let rgba = atlas.sample_rgba(e.atlas_x + x, e.atlas_y + y);

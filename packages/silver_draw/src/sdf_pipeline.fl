@@ -275,6 +275,25 @@ pub struct SdfInstanceBatch {
 }
 
 impl SdfInstanceBatch {
+    fn atlas_quad(*self, rect: Rect, cur_clip: Rect, ax: u32, ay: u32, color: bool, col4: Array<f32, 4>) {
+        let gflags = if color { SDF_FLAG_COLOR_GLYPH } else { 0u32 }
+        self
+            .instances
+            .push(
+                SdfInstance {
+                    bounds: [rect.x, rect.y, rect.width, rect.height],
+                    radii: [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+                    color_a: col4,
+                    color_b: col4,
+                    border_color: [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+                    clip_rect: [cur_clip.x, cur_clip.y, cur_clip.right(), cur_clip.bottom()],
+                    grad_pts: [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+                    params: [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+                    meta: [SDF_KIND_GLYPH, gflags, pack_u16_pair(ax, ay), pack_u16_pair(rect.width.as(u32), rect.height.as(u32))],
+                },
+            );
+    }
+
     pub fn new() -> Self {
         SdfInstanceBatch { layers: Vec<LayerSpec>.new(), instances: Vec<SdfInstance>.new(), clip_stack: Vec<Rect>.new(), last_plan: null }
     }
@@ -536,28 +555,16 @@ impl SdfInstanceBatch {
                             culled = culled + 1usize;
                         } else {
                             backdrop.include(grect);
-                            let gflags = if pg.entry.flags.is_color { SDF_FLAG_COLOR_GLYPH } else { 0u32 }
-                            self
-                                .instances
-                                .push(
-                                    SdfInstance {
-                                        bounds: [gx, gy, gw, gh],
-                                        radii: [0.0f32, 0.0f32, 0.0f32, 0.0f32],
-                                        color_a: col4,
-                                        color_b: col4,
-                                        border_color: [0.0f32, 0.0f32, 0.0f32, 0.0f32],
-                                        clip_rect: [cur_clip.x, cur_clip.y, cur_clip.right(), cur_clip.bottom()],
-                                        grad_pts: [0.0f32, 0.0f32, 0.0f32, 0.0f32],
-                                        params: [0.0f32, 0.0f32, 0.0f32, 1.0f32],
-                                        meta: [
-                                            SDF_KIND_GLYPH,
-                                            gflags,
-                                            pack_u16_pair(pg.entry.atlas_x, pg.entry.atlas_y),
-                                            pack_u16_pair(pg.entry.width, pg.entry.height),
-                                        ],
-                                    },
-                                );
+                            self.atlas_quad(grect, cur_clip, pg.entry.atlas_x, pg.entry.atlas_y, pg.entry.flags.is_color, col4);
                         }
+                    }
+                },
+                .bitmap(rect, ax, ay) => {
+                    if layer == 0u32 and not rects_overlap(rect, cur_clip) {
+                        culled += 1usize;
+                    } else {
+                        backdrop.include(rect);
+                        self.atlas_quad(rect, cur_clip, ax, ay, true, [1.0f32, 1.0f32, 1.0f32, 1.0f32]);
                     }
                 },
                 .bezier(bz) => {

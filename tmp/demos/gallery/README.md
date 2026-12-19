@@ -49,3 +49,6 @@ Copy 复制关键调用片段，完整的组件组合和事件接线见 src/mode
 在 Wayland 会话内构建 Gallery 后可运行 `python3 tmp/demos/gallery/atspi.py`。
 此测试使用 PyGObject、Atspi 2.0 和独立的 D-Bus 会话，按名称找到 Buttons，
 激活后检查是否出现 Duplicate。测试仅对自己的子进程启用无障碍桥接。
+
+--mobile 顶栏的两个按钮使用 SVG。可传 --icon=/absolute/path/icon.svg 替换重置图标，
+从文件加载的彩色图标仍使用原来的动作和无障碍名称。

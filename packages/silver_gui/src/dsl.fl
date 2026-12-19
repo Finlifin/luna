@@ -172,6 +172,7 @@ pub struct WideTrack {
 derive Clone, Copy, Debug, Eq for WideTrack;
 
 pub struct UiProps {
+    icon: ?app.SvgIcon = null,
     track: ?WideTrack = null,
     overlay: ?overlay.Policy = null,
     interaction: interaction.Interaction,
@@ -304,6 +305,9 @@ impl ExtendedVariadicCollector for WidgetProps<kind> where kind: Symbol {
                         and kind != .button
                 {
                     meta.compilation.err("text properties require a label or button")
+                }
+                inline if key == .icon {
+                    meta.compilation.err("use svg_button or svg_image")
                 }
                 inline if key == .track and kind != .wide_slider and kind != .wide_progress {
                     meta.compilation.err("track requires wide_slider or wide_progress")
@@ -713,6 +717,32 @@ fn make_label(content: str, props: WidgetProps<.label>) -> #[theme_ctx] UiNode {
         p.text_color = t.text_primary;
     }
     UiNode { projection: null, decoration: null, kind: UiNodeKind.label, props: p, text: owned_text(content), children: Vec<UiNode>.new() }
+}
+
+-- The accessible name is independent of the graphic. Retain the same
+-- keyboard, pointer, focus and activation contract as a text button.
+pub fn svg_button(icon: app.SvgIcon, name: str, ...props: WidgetProps<.button>) -> #[theme_ctx] UiNode {
+    var config = props;
+    config.props.icon = icon;
+    if not config.props.style.width.is_definite() {
+        config.props.style.width = Dimension.px((icon.size.as(f32) + 16.0f32).max(36.0f32));
+    }
+    if not config.props.style.height.is_definite() {
+        config.props.style.height = Dimension.px((icon.size.as(f32) + 16.0f32).max(36.0f32));
+    }
+    if config.props.fill matches null {
+        config.props.fill = FillStyle.solid(LinearColor.transparent());
+    }
+    make_button("", config)#.named(name)
+}
+
+pub fn svg_image(icon: app.SvgIcon) -> UiNode {
+    var p = UiProps.default();
+    p.icon = icon;
+    p.interaction.role = .image;
+    p.style.width = Dimension.px(icon.size.as(f32));
+    p.style.height = Dimension.px(icon.size.as(f32));
+    UiNode { projection: null, decoration: null, kind: UiNodeKind.container, props: p, text: String.new(), children: Vec<UiNode>.new() }
 }
 
 pub fn button(title: str, ...props: WidgetProps<.button>) -> #[theme_ctx] UiNode {

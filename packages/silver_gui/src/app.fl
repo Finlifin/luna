@@ -60,7 +60,25 @@ use std.prelude.*;
 use theme.{Theme, theme_ctx}
 use wgpu_kit.LinearColor;
 
+pub struct SvgIcon {
+    owner: u64,
+    index: usize,
+    size: u16,
+}
+
+derive Clone, Copy, Eq, Debug for SvgIcon;
+
+struct IconAsset {
+    source: String,
+    size: u16,
+    generation: u32,
+    entry: silver_text.GlyphEntry,
+}
+
 pub enum GuiErr {
+    IconReadFailed,
+    SvgFailed(silver_svg.SvgErr),
+    InvalidIcon,
     WindowFailed(WindowErr),
     LayoutFailed(LayoutErr),
     FontFailed(FontErr),
@@ -264,6 +282,7 @@ pure fn props_visual_eq(a: UiProps, b: UiProps) -> bool {
         and a.text_align == b.text_align
         and a.font_px == b.font_px
         and opt_u32_eq(a.tag, b.tag)
+        and a.icon == b.icon
         and a.track == b.track
         and a.progress_value == b.progress_value
         and opt_u32_eq(a.spring_slot, b.spring_slot)
@@ -367,6 +386,7 @@ pub struct SilverApp {
     windows: WindowManager,
     window_id: WindowId,
     scene: LayoutScene,
+    icons: Vec<IconAsset>,
     atlas: GlyphAtlas,
     shaper: TextShaper,
     stream: PrimitiveStream,
@@ -395,7 +415,82 @@ pub struct SilverApp {
     repaint_skipped_frames: u64,
 }
 
+fn raster_icon(atlas: *GlyphAtlas, source: str, size: u16, scale: f32) -> !GuiErr silver_text.GlyphEntry {
+    let px = (size.as(f32) * scale).round().max(1.0f32);
+    return error GuiErr.FontFailed(FontErr.AtlasFull) while px > atlas.rgba_width().as(f32) - 2.0f32;
+    let canvas = silver_svg.render_svg(source, px.as(u32), px.as(u32))! {
+        err => return error GuiErr.SvgFailed(err),
+    }
+    atlas.insert_bitmap(px.as(u32), px.as(u32), canvas.framebuffer().rgba_bytes())! {
+        err => return error GuiErr.FontFailed(err),
+    }
+}
+
 impl SilverApp {
+    -- Load at the application boundary, never inside a per-frame view.
+    pub fn load_svg_icon(*self, path: str, .size: u16 = 20u16) -> !GuiErr SvgIcon
+    where
+        outcomes
+            modify(self)
+                and read(path)
+                and read(.heap)
+                and write(.heap)
+                and kill(.heap)
+                and kill(self.icons.buffer())
+                and kill(self.atlas)
+                and system(),
+    {
+        let info = std.fs.metadata(path)! {
+            _ => return error GuiErr.IconReadFailed,
+        }
+        return error GuiErr.IconReadFailed while not info.is_file();
+        return error GuiErr.SvgFailed(silver_svg.SvgErr.LimitExceeded) while info.len() > 4194304u64;
+        let source = std.fs.read_to_string(path)! {
+            _ => return error GuiErr.IconReadFailed,
+        }
+        self.svg_icon(source.as_str(), .size = size)!
+    }
+
+    pub fn svg_icon(*self, source: str, .size: u16 = 20u16) -> !GuiErr SvgIcon
+    where
+        outcomes
+            modify(self)
+                and read(source)
+                and read(.heap)
+                and write(.heap)
+                and kill(.heap)
+                and kill(self.icons.buffer())
+                and kill(self.atlas)
+                and system(),
+    {
+        return error GuiErr.SvgFailed(silver_svg.SvgErr.InvalidViewport) while size == 0u16;
+        let owner = self.atlas.identity();
+        for i in 0usize..self.icons.len() {
+            if self.icons[i].size.* == size and self.icons[i].source.equals_str(source) {
+                return SvgIcon { owner: owner, index: i, size: size }
+            }
+        }
+        let entry = raster_icon(self.atlas, source, size, self.surface_scale.*)!;
+        let id = SvgIcon { owner: owner, index: self.icons.len(), size: size }
+        self.icons.push(IconAsset { source: String.from_str(source), size: size, generation: self.atlas.generation(), entry: entry });
+        id
+    }
+
+    fn emit_icon(*self, icon: SvgIcon, rect: Rect) -> !GuiErr void {
+        return error GuiErr.InvalidIcon while icon.owner != self.atlas.identity() or icon.index >= self.icons.len();
+        let generation = self.atlas.generation();
+        if self.icons[icon.index].generation.* != generation {
+            let entry = raster_icon(self.atlas, self.icons[icon.index].source.as_str(), icon.size, self.surface_scale.*)!;
+            self.icons[icon.index].entry.* = entry;
+            self.icons[icon.index].generation.* = generation;
+        }
+        let entry = self.icons[icon.index].entry.*;
+        let origin = Vec2.new(rect.center().x - entry.width.as(f32) * 0.5f32, rect.center().y - entry.height.as(f32) * 0.5f32);
+        self.stream.emit_push_clip(rect);
+        self.stream.emit_bitmap(entry, origin);
+        self.stream.emit_pop_clip();
+    }
+
     {-
         Create a `SilverApp` with the preferred dual backend (Vulkan 1.3+ first,
         automatic WGPU fallback when Vulkan is unavailable).
@@ -421,7 +516,7 @@ impl SilverApp {
         }
         var scene = LayoutScene.new();
         scene.set_scale_factor(cfg.scale_factor);
-        let atlas = GlyphAtlas.new(1024u32, 1024u32, 64u32, 64u32)! {
+        let atlas = GlyphAtlas.new(1024u32, 1024u32, 256u32, 256u32)! {
             e => return error GuiErr.FontFailed(e),
         }
         let shaper = TextShaper.new(512usize)! {
@@ -448,6 +543,7 @@ impl SilverApp {
             windows: wm,
             window_id: win_id,
             scene: scene,
+            icons: Vec<IconAsset>.new(),
             atlas: atlas,
             shaper: shaper,
             stream: PrimitiveStream.new(),
@@ -2574,13 +2670,16 @@ impl SilverApp {
                     QuadPrimitive {
                         bounds: rect,
                         radii: CornerRadii.uniform(edge * scale),
-                        fill: FillStyle.solid(tone.with_alpha(0.17f32 * intensity)),
+                        fill: FillStyle.solid(tone.with_alpha(0.115f32 * intensity)),
                         border_width: 0.0f32,
                         border_color: LinearColor.transparent(),
                         flags: flags,
                         spring_slot: local,
                     },
                 );
+        }
+        if props.icon is icon? do {
+            self.emit_icon(icon, rect)!;
         }
         let txt = self.mounted[idx].text.as_str();
         if props.editing is editing? do {
