@@ -13,6 +13,13 @@ struct Candidate {
 derive Copy, Clone for Candidate;
 
 impl Candidate {
+    -- The public result contains only the ordinal. Never forward the
+    -- borrowed version metadata to a callback.
+    fn winner_index(best: ?Self) -> ?usize {
+        let winner? = best else { return null; }
+        winner.index
+    }
+
     fn beats(self, previous: ?Self) -> bool {
         let best? = previous else { return true; }
         self.version.cmp_version(best.version) matches .greater
@@ -54,7 +61,7 @@ where
             best = candidate;
         }
     }
-    best.map(|winner| winner.index)
+    Candidate.winner_index(best)
 }
 
 -- Both public names select among owned versions without cloning them.
@@ -92,7 +99,7 @@ where
             best = candidate;
         }
     }
-    best.map(|winner| winner.index)
+    Candidate.winner_index(best)
 }
 
 pub enum ConflictKind {
@@ -162,7 +169,7 @@ where
             }
         }
 
-        let index = best.map(|winner| winner.index);
+        let index = Candidate.winner_index(best);
         let resolved = best_count == total and index.is_some();
         if not resolved {
             for i in 0usize..total {

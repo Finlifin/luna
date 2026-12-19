@@ -1,0 +1,9 @@
+use std.prelude.*;
+
+pub fn main() -> i32 {
+    let a: ?i32 = 4i32;
+    let b: ?i32 = 2i32;
+    let c = a.map(|x: i32| -> i32 { x * 10i32 });
+    let sum = c.zip_with(b, |x: i32, y: i32| -> i32 { x + y });
+    sum.unwrap()
+}

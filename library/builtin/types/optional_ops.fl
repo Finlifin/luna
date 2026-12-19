@@ -7,7 +7,7 @@ use control.{runtime_abort, runtime_panic}
 use mem.raw;
 use numeric.comparison.Eq;
 use primitives.{Type, bool, str}
-use protocols.memory.{kill, modify, read, system, write}
+use protocols.memory.{carried_view, connect, kill, modify, read, system, write}
 use protocols.resources.{Clone, Copy, nonescaping_args}
 use protocols.traits.Default;
 use types.tuple.Tuple;
@@ -15,8 +15,20 @@ use types.tuple.Tuple;
 pub trait OptionalOps where T {
     fn is_some(self) -> bool;
     fn is_none(self) -> bool;
-    fn is_some_and(self, pred: %c fn(T) -> bool) -> bool where c: Type.vars.Closure;
-    fn is_none_or(self, pred: %c fn(T) -> bool) -> bool where c: Type.vars.Closure;
+    fn is_some_and(self, pred: %c fn(T) -> bool) -> bool
+    where
+        c: Type.vars.Closure,
+        outcomes
+            modify(carried_view(self), carried_view(pred), .heap, .external)
+                and connect(carried_view(self), .external)
+                and system();
+    fn is_none_or(self, pred: %c fn(T) -> bool) -> bool
+    where
+        c: Type.vars.Closure,
+        outcomes
+            modify(carried_view(self), carried_view(pred), .heap, .external)
+                and connect(carried_view(self), .external)
+                and system();
     fn contains(self, expected: T) -> bool
     where
         requires T :- Eq;
@@ -27,11 +39,35 @@ pub trait OptionalOps where T {
     where
         requires T :- Default;
 
-    fn map(self, f: %c fn(T) -> U) -> ?U where U, c: Type.vars.Closure;
-    fn map_or(self, default_val: U, f: %c fn(T) -> U) -> U where U, c: Type.vars.Closure;
-    fn map_or_else(self, default_fn: %c1 fn() -> U, f: %c2 fn(T) -> U) -> U where U, c1: Type.vars.Closure, c2: Type.vars.Closure;
+    fn map(self, f: %c fn(T) -> U) -> &(carried_view(self), carried_view(f)) ?U
+    where
+        U, c: Type.vars.Closure,
+        outcomes
+            modify(carried_view(self), carried_view(f), .heap, .external)
+                and connect(carried_view(self), .external)
+                and system();
+    fn map_or(self, default_val: U, f: %c fn(T) -> U) -> &(carried_view(self), carried_view(default_val), carried_view(f)) U
+    where
+        U, c: Type.vars.Closure,
+        outcomes
+            modify(carried_view(self), carried_view(default_val), carried_view(f), .heap, .external)
+                and connect(carried_view(self), .external)
+                and system();
+    fn map_or_else(self, default_fn: %c1 fn() -> U, f: %c2 fn(T) -> U) -> &(carried_view(self), carried_view(default_fn), carried_view(f)) U
+    where
+        U, c1: Type.vars.Closure, c2: Type.vars.Closure,
+        outcomes
+            modify(carried_view(self), carried_view(default_fn), carried_view(f), .heap, .external)
+                and connect(carried_view(self), .external)
+                and system();
 
-    fn and_then(self, f: %c fn(T) -> ?U) -> ?U where U, c: Type.vars.Closure;
+    fn and_then(self, f: %c fn(T) -> ?U) -> &(carried_view(self), carried_view(f)) ?U
+    where
+        U, c: Type.vars.Closure,
+        outcomes
+            modify(carried_view(self), carried_view(f), .heap, .external)
+                and connect(carried_view(self), .external)
+                and system();
     fn or_opt(self, fallback: ?T) -> ?T;
     fn or_else(self, fallback: %c fn() -> ?T) -> ?T where c: Type.vars.Closure;
     fn xor(self, other: ?T) -> ?T;
@@ -41,7 +77,14 @@ pub trait OptionalOps where T {
     where c: Type.vars.Closure, requires nonescaping_args(observer);
 
     fn zip(self, other: ?U) -> ?Tuple<T, U> where U;
-    fn zip_with(self, other: ?U, combine: %c fn(T, U) -> V) -> ?V where U, V, c: Type.vars.Closure;
+    fn zip_with(self, other: ?U, combine: %c fn(T, U) -> V) -> &(carried_view(self), carried_view(other), carried_view(combine)) ?V
+    where
+        U, V, c: Type.vars.Closure,
+        outcomes
+            modify(carried_view(self), carried_view(other), carried_view(combine), .heap, .external)
+                and connect(carried_view(self), .external)
+                and connect(carried_view(other), .external)
+                and system();
     fn unzip(self) -> Tuple<?A, ?B>
     where
         A,
@@ -71,7 +114,7 @@ pub trait OptionalOps where T {
                 and system();
     fn replace(*self, value: T) -> ?T
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.*'cell) and kill(.heap) and system();
+        outcomes modify(self, carried_view(value)) and read(.heap) and write(.heap) and kill(self.*'cell) and kill(.heap) and system();
 
     fn ok_or(self, err: E) -> !E T where E;
     fn ok_or_else(self, err: %c fn() -> E) -> !E T where E, c: Type.vars.Closure;
@@ -80,7 +123,7 @@ pub trait OptionalOps where T {
         Inner,
         requires T == *Inner,
         requires Inner :- Copy;
-    fn cloned(self) -> ?Inner
+    fn cloned(self) -> &carried_view(self) ?Inner
     where
         Inner,
         requires T == *Inner,
@@ -107,13 +150,27 @@ impl OptionalOps<T> for ?T where T {
 
     fn is_none(self) -> bool = not self.as(OptionalOps<T>).is_some();
 
-    fn is_some_and(self, pred: %c fn(T) -> bool) -> bool where c: Type.vars.Closure =
+    fn is_some_and(self, pred: %c fn(T) -> bool) -> bool
+    where
+        c: Type.vars.Closure,
+        outcomes
+            modify(carried_view(self), carried_view(pred), .heap, .external)
+                and connect(carried_view(self), .external)
+                and system(),
+    =
         self match {
             value? => pred(value),
             null => false,
         }
 
-    fn is_none_or(self, pred: %c fn(T) -> bool) -> bool where c: Type.vars.Closure =
+    fn is_none_or(self, pred: %c fn(T) -> bool) -> bool
+    where
+        c: Type.vars.Closure,
+        outcomes
+            modify(carried_view(self), carried_view(pred), .heap, .external)
+                and connect(carried_view(self), .external)
+                and system(),
+    =
         self match {
             value? => pred(value),
             null => true,
@@ -148,26 +205,54 @@ impl OptionalOps<T> for ?T where T {
             null => T.as(Default).default(),
         }
 
-    fn map(self, f: %c fn(T) -> U) -> ?U where U, c: Type.vars.Closure =
+    fn map(self, f: %c fn(T) -> U) -> &(carried_view(self), carried_view(f)) ?U
+    where
+        U, c: Type.vars.Closure,
+        outcomes
+            modify(carried_view(self), carried_view(f), .heap, .external)
+                and connect(carried_view(self), .external)
+                and system(),
+    =
         self match {
             value? => f(value),
             null => null,
         }
 
-    fn map_or(self, default_val: U, f: %c fn(T) -> U) -> U where U, c: Type.vars.Closure =
+    fn map_or(self, default_val: U, f: %c fn(T) -> U) -> &(carried_view(self), carried_view(default_val), carried_view(f)) U
+    where
+        U, c: Type.vars.Closure,
+        outcomes
+            modify(carried_view(self), carried_view(default_val), carried_view(f), .heap, .external)
+                and connect(carried_view(self), .external)
+                and system(),
+    =
         self match {
             value? => f(value),
             null => default_val,
         }
 
-    fn map_or_else(self, default_fn: %c1 fn() -> U, f: %c2 fn(T) -> U) -> U where U, c1: Type.vars.Closure, c2: Type.vars.Closure {
+    fn map_or_else(self, default_fn: %c1 fn() -> U, f: %c2 fn(T) -> U) -> &(carried_view(self), carried_view(default_fn), carried_view(f)) U
+    where
+        U, c1: Type.vars.Closure, c2: Type.vars.Closure,
+        outcomes
+            modify(carried_view(self), carried_view(default_fn), carried_view(f), .heap, .external)
+                and connect(carried_view(self), .external)
+                and system(),
+    {
         self match {
             value? => f(value),
             null => default_fn(),
         }
     }
 
-    fn and_then(self, f: %c fn(T) -> ?U) -> ?U where U, c: Type.vars.Closure =
+    fn and_then(self, f: %c fn(T) -> ?U) -> &(carried_view(self), carried_view(f)) ?U
+    where
+        U, c: Type.vars.Closure,
+        outcomes
+            modify(carried_view(self), carried_view(f), .heap, .external)
+                and connect(carried_view(self), .external)
+                and system(),
+    =
         self match {
             value? => f(value),
             null => null,
@@ -228,7 +313,15 @@ impl OptionalOps<T> for ?T where T {
 
     {- Both inputs are ordinary, eagerly evaluated arguments. Only combination
        is conditional; an unmatched payload still has its normal cleanup. -}
-    fn zip_with(self, other: ?U, combine: %c fn(T, U) -> V) -> ?V where U, V, c: Type.vars.Closure {
+    fn zip_with(self, other: ?U, combine: %c fn(T, U) -> V) -> &(carried_view(self), carried_view(other), carried_view(combine)) ?V
+    where
+        U, V, c: Type.vars.Closure,
+        outcomes
+            modify(carried_view(self), carried_view(other), carried_view(combine), .heap, .external)
+                and connect(carried_view(self), .external)
+                and connect(carried_view(other), .external)
+                and system(),
+    {
         self match {
             left? =>
                 other match {
@@ -306,7 +399,7 @@ impl OptionalOps<T> for ?T where T {
 
     fn replace(*self, value: T) -> ?T
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.*'cell) and kill(.heap) and system(),
+        outcomes modify(self, carried_view(value)) and read(.heap) and write(.heap) and kill(self.*'cell) and kill(.heap) and system(),
     {
         unsafe { raw.replace(self, value) }
     }
@@ -338,7 +431,7 @@ impl OptionalOps<T> for ?T where T {
         }
     }
 
-    fn cloned(self) -> ?Inner
+    fn cloned(self) -> &carried_view(self) ?Inner
     where
         Inner,
         requires T == *Inner,
