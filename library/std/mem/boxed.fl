@@ -167,6 +167,6 @@ where
     quote alloc: lift *A,
 {
     fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
-        self.with_ref(|inner| inner.as(Debug).write_debug(output))
+        self.as_ptr().as(Debug).write_debug(output)
     }
 }
