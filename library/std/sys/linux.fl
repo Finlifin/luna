@@ -218,7 +218,7 @@ pub fn yield_now() {
 pub fn sleep_ns(secs: u64, nanos: u32) {
     inline if build.target.is_arch(.x86_64) {
         var req = raw_linux.Timespec.new(secs'bitvec.as(i64), nanos.as(i64));
-        let _ = unsafe { raw_linux.nanosleep(req.ref, 0usize.as(*raw_linux.Timespec)) }
+        let _ = unsafe { raw_linux.nanosleep(req.ref, null) }
     } else {
         posix_unix.sleep_ns(secs, nanos);
     }
