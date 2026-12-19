@@ -1347,6 +1347,10 @@ struct FlowBehaviorChecker<'a, 'fcu> {
     provider: &'a dyn VerifyBodyProvider,
     oracle: &'a dyn CalleeOracle,
     calls: &'a [CallsiteBehaviorEntry],
+    /// Expression nodes at which `affine_cleanup` schedules an implicit `Drop` execution
+    /// (block exit, reassignment overwrite, temporary retirement), used to havoc address-taken
+    /// locals in `ArithEnv` after `Drop.drop` may mutate them (Issue 0252).
+    drop_exprs: &'a FxHashSet<ExprId>,
     flow_elisions: FlowElisionBitset,
     has_unbounded_loop: bool,
     has_self_recursion: bool,
@@ -1394,6 +1398,7 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
         provider: &'a dyn VerifyBodyProvider,
         oracle: &'a dyn CalleeOracle,
         calls: &'a [CallsiteBehaviorEntry],
+        drop_exprs: &'a FxHashSet<ExprId>,
         root: ExprId,
         text_active: bool,
         params: impl IntoIterator<Item = LocalIdx>,
@@ -1441,6 +1446,7 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
             provider,
             oracle,
             calls,
+            drop_exprs,
             flow_elisions: FlowElisionBitset::new(),
             has_unbounded_loop: false,
             has_self_recursion: false,
@@ -1496,6 +1502,7 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
             self.provider,
             self.oracle,
             self.calls,
+            self.drop_exprs,
             body,
             self.text_active,
             parameters.iter(),
@@ -2533,7 +2540,7 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
         let expr_dom =
             primitive_int_domain(self.pt.fcu, self.body.ty(expr).core).unwrap_or(Interval::TOP);
 
-        match self.body.expr_view(expr) {
+        let res = match self.body.expr_view(expr) {
             ExprView::LitStr(_) => {
                 let text = if self.text_active {
                     let entry = TextRegionEntry {
@@ -3461,8 +3468,22 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
                 }
             }
 
-            ExprView::Discard(e)
-            | ExprView::OptionalPresent(e)
+            ExprView::Discard(e) => {
+                let r = self.walk_expr(env, e);
+                if e.is_some()
+                    && e.index() < self.body.node_count()
+                    && self.provider.needs_drop_type(self.pt, self.body.ty(e).core)
+                {
+                    self.havoc_address_taken(env);
+                    self.havoc_active_handler_locals(env);
+                }
+                WalkResult {
+                    text: r.text,
+                    arith: ArithVal::unknown_with_domain(expr_dom),
+                }
+            }
+
+            ExprView::OptionalPresent(e)
             | ExprView::ErrorConvert { value: e, .. }
             | ExprView::EffectComputation { body: e, .. }
             | ExprView::FloatNeg(e)
@@ -3803,6 +3824,16 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
                 otherwise,
             } => {
                 self.walk_expr(env, value);
+                if matches!(self.body.pat_view(pattern), PatView::Wild)
+                    && value.is_some()
+                    && value.index() < self.body.node_count()
+                    && self
+                        .provider
+                        .needs_drop_type(self.pt, self.body.ty(value).core)
+                {
+                    self.havoc_address_taken(env);
+                    self.havoc_active_handler_locals(env);
+                }
                 let pre_pat_env = env.clone();
                 let irrefutable = pat_is_irrefutable_without_exprs(self.body, pattern);
                 self.walk_pattern_exprs(env, pattern);
@@ -3970,7 +4001,12 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
             | ExprView::QuoteExpr { .. }
             | ExprView::SpliceExpr { .. }
             | ExprView::Unknown(_, _) => WalkResult::empty(),
+        };
+        if self.drop_exprs.contains(&expr) {
+            self.havoc_address_taken(env);
+            self.havoc_active_handler_locals(env);
         }
+        res
     }
 
     fn check_text_return(&mut self, origin: &TextOriginSet, ret_expr: ExprId) {
@@ -4064,6 +4100,22 @@ pub fn verify_flow_and_certify_summary(
             && body.root.index() < body.node_count()
             && type_contains_str(pt.fcu, body.ty(body.root).core));
 
+    let drop_exprs: FxHashSet<ExprId> = affine
+        .cleanup_sites
+        .iter()
+        .filter(|s| {
+            matches!(
+                s.action,
+                crate::codec::CleanupAction::DropUnconditional
+                    | crate::codec::CleanupAction::DropConditional
+                    | crate::codec::CleanupAction::DropPartialField
+                    | crate::codec::CleanupAction::ScopeExitDrop
+                    | crate::codec::CleanupAction::DropOnRoot
+            )
+        })
+        .map(|s| ExprId(s.expr_id))
+        .collect();
+
     let param_count = (body.header.param_count as usize).min(body.locals.len());
     let (mut checker, mut env, body_defined_locals) = FlowBehaviorChecker::for_callable(
         pt,
@@ -4074,6 +4126,7 @@ pub fn verify_flow_and_certify_summary(
         provider,
         oracle,
         &mem.callsite_behaviors,
+        &drop_exprs,
         body.root,
         text_active,
         (0..param_count).map(|i| LocalIdx::new(i as u32)),

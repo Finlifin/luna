@@ -11796,9 +11796,31 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     }
                     let is_deref_elem = edge.field_index.is_deref_value()
                         || edge.field_index == PARAMETRIC_ELEM_PROVENANCE_FIELD;
+                    let arg_is_rvalue_addr =
+                        arg_exprs.get(edge.param_slot as usize).is_some_and(|&ae| {
+                            let mut cur = ae;
+                            for _ in 0..8 {
+                                if cur.is_none() || cur.index() >= self.body.node_count() {
+                                    break;
+                                }
+                                match self.body.expr_view(cur) {
+                                    ExprView::Block { result, .. }
+                                    | ExprView::CallPrep { result, .. }
+                                        if result.is_some() =>
+                                    {
+                                        cur = result;
+                                    }
+                                    ExprView::AddressOf(inner) => {
+                                        return self.resolve_root_local(inner).is_none();
+                                    }
+                                    _ => break,
+                                }
+                            }
+                            false
+                        });
                     if let Some(actuals) = arg_deps.get(edge.param_slot as usize) {
                         for (adep_idx, adep) in actuals.iter().enumerate() {
-                            if is_deref_elem {
+                            if is_deref_elem && !arg_is_rvalue_addr {
                                 if let Some(node) = state.nodes.get(adep.node.0 as usize) {
                                     if let ResourceOrigin::Local(loc) = node.origin {
                                         if let Some(carried) =
@@ -11810,7 +11832,8 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                                 // `interior_generation` with a fresher node epoch!
                                                 self.check_dep_valid(state, &cdep, call_expr);
                                                 let mut propagated = cdep.clone();
-                                                if propagated.interior_generation.is_none()
+                                                if !edge.field_index.is_deref_value()
+                                                    && propagated.interior_generation.is_none()
                                                     && let Some(cnode) =
                                                         state.nodes.get(cdep.node.0 as usize)
                                                 {
@@ -12030,8 +12053,13 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             {
                                 propagated.rebind_generation = Some(node.rebind_generation);
                             }
+                            // Copying/reading a value via `DEREF_VALUE_PROVENANCE_FIELD` (e.g.
+                            // `(*T).clone()`, `Slice.clone()`) preserves the dereferenced value's
+                            // existing `interior_generation` and `buffer_depth` without entering
+                            // an interior buffer level (Issue 0188).
                             if !slot_only
-                                && (arg_is_ptr || edge.field_index.is_deref_value())
+                                && !edge.field_index.is_deref_value()
+                                && arg_is_ptr
                                 && edge.field_index != PARAMETRIC_ELEM_PROVENANCE_FIELD
                                 && let Some(node) = state.nodes.get(adep.node.0 as usize)
                             {
@@ -13435,7 +13463,11 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     }
                 } else {
                     // Success (`Ok`) branch: inspect the scrutinee's `result` type.
-                    let ok_ty = match self.pt.fcu.pool.view(scrutinee_ty) {
+                    let unwrapped_scrut = match self.pt.fcu.pool.view(scrutinee_ty) {
+                        semantic_pool::TermData::Pointer(inner_p) => inner_p,
+                        _ => scrutinee_ty,
+                    };
+                    let ok_ty = match self.pt.fcu.pool.view(unwrapped_scrut) {
                         semantic_pool::TermData::ErrorResult { result, .. }
                         | semantic_pool::TermData::DeferredErrorResult { result, .. } => result,
                         _ => TermId::ANY_TYPE,
@@ -13453,7 +13485,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         scrutinee_deps,
                         scrutinee_node,
                         scrutinee_is_ptr,
-                        inside_variant,
+                        true,
                         branch_ty,
                         site,
                     );
@@ -13467,14 +13499,18 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         &[],
                         scrutinee_node,
                         scrutinee_is_ptr,
-                        inside_variant,
+                        true,
                         branch_ty,
                         site,
                     );
                 }
             }
             PatView::OptionalPresent(inner) => {
-                let inner_ty = match self.pt.fcu.pool.view(scrutinee_ty) {
+                let unwrapped_scrut = match self.pt.fcu.pool.view(scrutinee_ty) {
+                    semantic_pool::TermData::Pointer(inner_p) => inner_p,
+                    _ => scrutinee_ty,
+                };
+                let inner_ty = match self.pt.fcu.pool.view(unwrapped_scrut) {
                     semantic_pool::TermData::Optional(t) => t,
                     _ => TermId::ANY_TYPE,
                 };
@@ -13484,7 +13520,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     scrutinee_deps,
                     scrutinee_node,
                     scrutinee_is_ptr,
-                    inside_variant,
+                    true,
                     inner_ty,
                     site,
                 );

@@ -1,7 +1,7 @@
 # Issue 0188: `AddressOf(AddressOf(local))` / `AddressOf(PtrField(...))` (`x.ref.clone()`, `s.ref.a.clone()`) Completely Launders Memory-View Provenance — 3-Line Safe Stack & Heap UAF + Cross-Thread Race
 
 - **Severity**: Sev-0 (Critical Memory-Safety Unsoundness: 3 lines of 100%-safe code return a dangling stack pointer, cause heap use-after-free on `Vec<T>` and `Box<T>`, and cause unsynchronized cross-thread data races on `Arc<T>`)
-- **Status**: Open (verified on `sound/fixes@caae69a5`, `luna-s1-wave17`)
+- **Status**: Resolved on branch `swarm/fix-verify` (`eval_call` preserves direct provenance for rvalue `AddressOf` receivers and keeps existing `interior_generation`/`buffer_depth` across `DEREF_VALUE_PROVENANCE_FIELD` calls).
 - **Affected Subsystem**:
   - `compiler/fcu_verify/src/memory_effects.rs:4120-4156` (`ExprView::AddressOf` non-local target branch)
   - `compiler/fcu_verify/src/memory_effects.rs:8791-8823` (`eval_call` `is_deref_elem` `continue;` dropping `adep`)

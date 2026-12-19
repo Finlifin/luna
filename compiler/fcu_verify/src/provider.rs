@@ -1807,7 +1807,8 @@ pub fn type_is_pointer(fcu: &Fcu, ty: TermId) -> bool {
     matches!(fcu.pool.view(ty), TermData::Pointer(_))
 }
 
-/// Returns `true` if `ty` is a nominal `enum` declaration (for `LayoutStable` tracking).
+/// Returns `true` if `ty` is a tagged/niche sum type (`enum`, `?T`, or `!E T`)
+/// whose payload views require `LayoutStable` tracking (Issue 0251).
 #[inline]
 pub fn type_is_enum(fcu: &Fcu, ty: TermId) -> bool {
     match fcu.pool.view(ty) {
@@ -1820,6 +1821,8 @@ pub fn type_is_enum(fcu: &Fcu, ty: TermId) -> bool {
                 false
             }
         }
+        TermData::Optional(_) | TermData::DeferredErrorResult { .. } => true,
+        TermData::ErrorResult { errors, .. } => !errors.is_empty(),
         _ => false,
     }
 }

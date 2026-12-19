@@ -917,4 +917,244 @@ fn main() -> i32 {
     );
 }
 
+#[test]
+fn issue_0251_optional_and_error_result_overwrite_invalidates_layout() {
+    let dir = fresh_temp_dir("issue-0251");
+
+    // Repro 1a: `opt.ref match { p? => { opt = null; return p.*.*; } }` -> E7303/E7302.
+    let bad_opt_assign = r#"
+fn test_opt_ptr_niche_sigsegv() -> u64 {
+    var x: u64 = 42u64;
+    var opt: ?*u64 = x.ref;
+    opt.ref match {
+        p? => {
+            opt = null;
+            return p.*.*;
+        },
+        null => return 0u64,
+    }
+}
+fn main() -> i32 { test_opt_ptr_niche_sigsegv().as(i32) }
+"#;
+    let (errs, diags) = check_case(&dir, "bad_opt_assign", bad_opt_assign);
+    assert!(
+        errs > 0 && (diags.contains("E7303") || diags.contains("E7302")),
+        "Issue 0251: overwriting ?*u64 with null while payload ptr is live must fail E7303/E7302, got errs={errs}:\n{diags}"
+    );
+
+    // Repro 1b: `opt.ref.* = null;` through WritePtr -> E7303/E7302.
+    let bad_opt_writeptr = r#"
+fn test_opt_writeptr_sigsegv() -> u64 {
+    var x: u64 = 42u64;
+    var opt: ?*u64 = x.ref;
+    opt.ref match {
+        p? => {
+            opt.ref.* = null;
+            return p.*.*;
+        },
+        null => return 0u64,
+    }
+}
+fn main() -> i32 { test_opt_writeptr_sigsegv().as(i32) }
+"#;
+    let (errs, diags) = check_case(&dir, "bad_opt_writeptr", bad_opt_writeptr);
+    assert!(
+        errs > 0 && (diags.contains("E7303") || diags.contains("E7302")),
+        "Issue 0251: WritePtr overwriting ?*u64 with null must fail E7303/E7302, got errs={errs}:\n{diags}"
+    );
+
+    // Repro 2: `let p? = opt.ref else { return 0; }; opt = null; p.*.*` -> E7303/E7302.
+    let bad_opt_let_else = r#"
+fn main() -> i32 {
+    var x: u64 = 42u64;
+    var opt: ?*u64 = x.ref;
+    let p? = opt.ref else { return 0; };
+    opt = null;
+    return p.*.*.as(i32);
+}
+"#;
+    let (errs, diags) = check_case(&dir, "bad_opt_let_else", bad_opt_let_else);
+    assert!(
+        errs > 0 && (diags.contains("E7303") || diags.contains("E7302")),
+        "Issue 0251: let-else borrowing ?*u64 overwritten with null must fail E7303/E7302, got errs={errs}:\n{diags}"
+    );
+
+    // Positive: reading `p.*.*` without overwriting `opt` must still pass.
+    let good_opt_read = r#"
+fn main() -> i32 {
+    var x: u64 = 42u64;
+    var opt: ?*u64 = x.ref;
+    let p? = opt.ref else { return 0; };
+    return p.*.*.as(i32);
+}
+"#;
+    let (errs, diags) = check_case(&dir, "good_opt_read", good_opt_read);
+    assert_eq!(
+        errs, 0,
+        "Issue 0251: non-mutating borrow of ?*u64 must pass, got:\n{diags}"
+    );
+}
+
+#[test]
+fn issue_0252_implicit_drop_havocs_address_taken_locals_in_flow_prover() {
+    let dir = fresh_temp_dir("issue-0252");
+
+    // In `verified fn`, `Drop` mutating address-taken `x` must prevent proving stale `x < 2` or `n + 1` no-overflow.
+    let bad_drop_assumes = r#"
+struct SetUsizeOnDrop { p: *usize, v: usize }
+impl Drop for SetUsizeOnDrop {
+    fn drop(*self) { self.p.*.* = self.v.*; }
+}
+
+verified fn drop_breaks_assumes() -> usize {
+    var x: usize = 0usize;
+    do {
+        let g = SetUsizeOnDrop { p: x.ref, v: 100usize };
+        let _ = g;
+    };
+    asserts x < 2usize;
+    x
+}
+fn main() -> i32 { drop_breaks_assumes().as(i32) }
+"#;
+    let (errs, diags) = check_case(&dir, "bad_drop_assumes", bad_drop_assumes);
+    assert!(
+        errs > 0 && diags.contains("E7504"),
+        "Issue 0252: implicit Drop mutating address-taken `x` must havoc ArithEnv so `asserts x < 2` fails E7504, got errs={errs}:\n{diags}"
+    );
+
+    // Runtime check: safe `assumes x < 2usize` after `Drop` mutates `x = 100` MUST NOT be elided (must trap, exit != 100).
+    let runtime_drop_trap = r#"
+struct SetUsizeOnDrop { p: *usize, v: usize }
+impl Drop for SetUsizeOnDrop {
+    fn drop(*self) { self.p.*.* = self.v.*; }
+}
+
+^attrs.compilation.inline_never
+fn drop_must_not_elide_assumes() -> usize {
+    var x: usize = 0usize;
+    do {
+        let g = SetUsizeOnDrop { p: x.ref, v: 100usize };
+        let _ = g;
+    };
+    assumes x < 2usize;
+    x
+}
+
+fn main() -> i32 {
+    drop_must_not_elide_assumes().as(i32)
+}
+"#;
+    let rc = build_and_run_case(&dir, "runtime_drop_trap", runtime_drop_trap, OptimizationLevel::O0);
+    assert_ne!(
+        rc, 100,
+        "Issue 0252: `assumes x < 2usize` after Drop mutating x=100 must trap (not return 100)"
+    );
+}
+
+#[test]
+fn issue_0188_nested_addressof_and_ptrfield_clone_preserve_provenance() {
+    let dir = fresh_temp_dir("issue-0188");
+
+    // Vector 1: `x.ref.clone()` returning local stack pointer -> E7306.
+    let bad_stack_clone = r#"
+use std.prelude.*;
+
+fn return_dangling_stack_ptr() -> *i32 {
+    var x: i32 = 12345;
+    x.ref.clone()
+}
+fn main() -> i32 {
+    let _ = return_dangling_stack_ptr();
+    0
+}
+"#;
+    let (errs, diags) = check_case(&dir, "bad_stack_clone", bad_stack_clone);
+    assert!(
+        errs > 0 && diags.contains("E7306"),
+        "Issue 0188: `x.ref.clone()` must preserve local provenance and fail E7306, got errs={errs}:\n{diags}"
+    );
+
+    // Vector 2: `s.ref.a.clone()` returning local struct field pointer -> E7306.
+    let bad_ptrfield_clone = r#"
+use std.prelude.*;
+struct Pair { a: i32, b: i32 }
+
+fn return_dangling_field_ptr() -> *i32 {
+    var s = Pair { a: 55, b: 66 };
+    s.ref.a.clone()
+}
+fn main() -> i32 {
+    let _ = return_dangling_field_ptr();
+    0
+}
+"#;
+    let (errs, diags) = check_case(&dir, "bad_ptrfield_clone", bad_ptrfield_clone);
+    assert!(
+        errs > 0 && diags.contains("E7306"),
+        "Issue 0188: `s.ref.a.clone()` must preserve local field provenance and fail E7306, got errs={errs}:\n{diags}"
+    );
+
+    // Vector 3: `v.ref.clone().as_slice()[0]` after `v.ref.push(...)` -> E7302.
+    let bad_vec_clone = r#"
+use std.prelude.*;
+use std.collections.Vec;
+
+fn test_vec_uaf() -> i32 {
+    var v = Vec<i32>.new();
+    v.ref.push(111);
+    let vp: *Vec<i32> = v.ref.clone();
+    let sl = vp.as_slice();
+    let p: *i32 = sl[0usize];
+    v.ref.push(222);
+    p.*
+}
+fn main() -> i32 { test_vec_uaf() }
+"#;
+    let (errs, diags) = check_case(&dir, "bad_vec_clone", bad_vec_clone);
+    assert!(
+        errs > 0 && diags.contains("E7302"),
+        "Issue 0188: `v.ref.clone()` must preserve Vec provenance and fail E7302 after push, got errs={errs}:\n{diags}"
+    );
+
+    // Vector 4: `let vp = v.ref; vp.clone().as_slice()[0]` and `v.ref.as_slice().clone()[0]`
+    // must keep `buffer_depth` intact (not promote to nested depth 2) and fail E7302 after push.
+    let bad_slice_clone = r#"
+use std.prelude.*;
+use std.collections.Vec;
+
+fn test_slice_clone_uaf() -> i32 {
+    var v = Vec<i32>.new();
+    v.ref.push(111);
+    let sl = v.ref.as_slice().clone();
+    let p: *i32 = sl[0usize];
+    v.ref.push(222);
+    p.*
+}
+fn main() -> i32 { test_slice_clone_uaf() }
+"#;
+    let (errs, diags) = check_case(&dir, "bad_slice_clone", bad_slice_clone);
+    assert!(
+        errs > 0 && diags.contains("E7302"),
+        "Issue 0188: `v.ref.as_slice().clone()` must keep buffer_depth=1 and fail E7302 after push, got errs={errs}:\n{diags}"
+    );
+
+    // Positive: cloning a pointer to a static or within-scope local remains valid.
+    let good_local_clone = r#"
+use std.prelude.*;
+
+fn main() -> i32 {
+    var x: i32 = 42;
+    let p: *i32 = x.ref.clone();
+    p.*
+}
+"#;
+    let (errs, diags) = check_case(&dir, "good_local_clone", good_local_clone);
+    assert_eq!(
+        errs, 0,
+        "Issue 0188: non-escaping `x.ref.clone()` within scope must pass, got:\n{diags}"
+    );
+}
+
+
 
