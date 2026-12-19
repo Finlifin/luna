@@ -1,0 +1,22 @@
+struct Ticket {
+    number: i32,
+}
+
+fn consume(t: Ticket) -> i32 {
+    t.number
+}
+
+struct Task where c: Type.vars.Closure {
+    make: refines { repeatable(itself) } (%c fn() -> i32),
+}
+
+pub fn wrap(f: %c fn() -> i32) -> Task<c> where c: Type.vars.Closure {
+    Task<c> { make: f }
+}
+
+pub fn main() -> i32 {
+    let t = Ticket { number: 42i32 }
+    let task = wrap(|| consume(t));
+    let make = task.make;
+    make()
+}
