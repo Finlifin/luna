@@ -12,24 +12,27 @@ use mem.allocator.{AllocErr, Allocator, RawBlock, SystemAllocator}
 use mem.arena.{ArenaAllocator, FixedBufferAllocator}
 use mem.boxed.Box;
 use mem.layout.Layout;
+use mem.rc.{Rc, RcRef}
 use process.command.{Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus, Output, Stdio}
 use process.process.ExitCode;
+use runtime.continuation.TypedContinuation;
 use string.string.{String, Utf8Err}
+use sync.locks.{MutexGuard, RwLockReadGuard, RwLockWriteGuard}
 use sync.stm.{StmErr, TVar}
 use sync.thread.{CallerLocation, PanicInfo, PanicStrategy}
 use time.duration.Duration;
 
 {-
-    Thread-safety marker traits:
+    Thread-safety marker traits (DR-0014):
     - `Send`: ownership can be transferred safely across thread boundaries.
     - `Sync`: shared access via `*T` is safe across threads.
 
-    Note: Compiler auto-derivation of `Send`/`Sync` for user structs/enums
-    is not yet landed in `HEAD`, so core primitives and standard library types
-    provide explicit implementations here. `builtin.Continuation`,
-    `TypedContinuation`, lock guards, raw pointers `*T`, and `builtin.Slice<T>`
-    (which is `Copy` and safely mutable, like `*T`) intentionally do NOT
-    implement `Send` or `Sync`.
+    User structs and enums can obtain compiler-verified structural
+    `derive Send, Sync`; hand-written implementations require `unsafe impl`.
+    Non-thread-safe primitives and wrappers (`*T`, `Slice<T>`, `Rc<T>`,
+    `RcRef<T>`, lock guards, `builtin.Continuation`, `TypedContinuation`)
+    declare explicit negative implementations (`impl not Send` / `impl not
+    Sync`) so coherence rejects downstream `unsafe impl` forgery.
 -}
 pub unsafe trait Send {}
 
@@ -405,4 +408,77 @@ where
     A: Type,
     requires A :- Allocator + Sync,
     quote alloc: lift *A,
+{}
+
+-- ── Explicit Negative Implementations (DR-0014) ─────────────────────────────
+impl not Send for *T where T {}
+
+impl not Sync for *T where T {}
+
+impl not Send for Slice<T> where T {}
+
+impl not Sync for Slice<T> where T {}
+
+impl not Send for builtin.Continuation {}
+
+impl not Sync for builtin.Continuation {}
+
+impl not Send for TypedContinuation<Y, B> where Y: Type, B: Type {}
+
+impl not Sync for TypedContinuation<Y, B> where Y: Type, B: Type {}
+
+impl not Send for Rc<T, .A = A, .allocator = alloc>
+where
+    T,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{}
+
+impl not Sync for Rc<T, .A = A, .allocator = alloc>
+where
+    T,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{}
+
+impl not Send for RcRef<T> where T {}
+
+impl not Sync for RcRef<T> where T {}
+
+impl not Send for MutexGuard<T>
+where
+    T: Type,
+    requires T :- Send,
+{}
+
+impl not Sync for MutexGuard<T>
+where
+    T: Type,
+    requires T :- Send,
+{}
+
+impl not Send for RwLockReadGuard<T>
+where
+    T: Type,
+    requires T :- Send + Sync,
+{}
+
+impl not Sync for RwLockReadGuard<T>
+where
+    T: Type,
+    requires T :- Send + Sync,
+{}
+
+impl not Send for RwLockWriteGuard<T>
+where
+    T: Type,
+    requires T :- Send + Sync,
+{}
+
+impl not Sync for RwLockWriteGuard<T>
+where
+    T: Type,
+    requires T :- Send + Sync,
 {}

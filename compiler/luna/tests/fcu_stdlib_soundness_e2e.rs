@@ -1834,6 +1834,138 @@ fn main() -> i32 {
     });
 }
 
+/// DR-0014: Explicit `impl not Send` / `impl not Sync` in `std.sync.marker`
+/// must block even `unsafe impl Send`/`Sync` forgery on external `!Send`/`!Sync`
+/// wrappers parameterized by a local type (`Rc<Local>`, `*Local`,
+/// `MutexGuard<Local>`, `Slice<Local>`) via coherence (`E2601`), while making
+/// `requires not (T :- Send)` / `requires not (T :- Sync)` provable in open-world
+/// generic code.
+#[test]
+fn dr0014_negative_send_sync_impls_block_coherence_forgery() {
+    with_large_stack(|| {
+        let dir = TempCaseDir::new("dr0014_neg");
+
+        let overlap_cases: &[(&str, &str)] = &[
+            (
+                "unsafe_send_rc_local",
+                r#"
+use std.mem.Rc;
+use std.sync.Send;
+struct Local { x: i32 }
+unsafe impl Send for Rc<Local> {}
+fn main() -> i32 { 0 }
+"#,
+            ),
+            (
+                "unsafe_sync_rc_local",
+                r#"
+use std.mem.Rc;
+use std.sync.Sync;
+struct Local { x: i32 }
+unsafe impl Sync for Rc<Local> {}
+fn main() -> i32 { 0 }
+"#,
+            ),
+            (
+                "unsafe_send_ptr_local",
+                r#"
+use std.sync.Send;
+struct Local { x: i32 }
+unsafe impl Send for *Local {}
+fn main() -> i32 { 0 }
+"#,
+            ),
+            (
+                "unsafe_sync_ptr_local",
+                r#"
+use std.sync.Sync;
+struct Local { x: i32 }
+unsafe impl Sync for *Local {}
+fn main() -> i32 { 0 }
+"#,
+            ),
+            (
+                "unsafe_send_mutex_guard_local",
+                r#"
+use std.sync.{MutexGuard, Send};
+struct Local { x: i32 }
+unsafe impl Send for Local {}
+unsafe impl Send for MutexGuard<Local> {}
+fn main() -> i32 { 0 }
+"#,
+            ),
+            (
+                "unsafe_sync_mutex_guard_local",
+                r#"
+use std.sync.{MutexGuard, Send, Sync};
+struct Local { x: i32 }
+unsafe impl Send for Local {}
+unsafe impl Sync for MutexGuard<Local> {}
+fn main() -> i32 { 0 }
+"#,
+            ),
+            (
+                "unsafe_send_slice_local",
+                r#"
+use std.sync.Send;
+struct Local { x: i32 }
+unsafe impl Send for Slice<Local> {}
+fn main() -> i32 { 0 }
+"#,
+            ),
+            (
+                "unsafe_sync_slice_local",
+                r#"
+use std.sync.Sync;
+struct Local { x: i32 }
+unsafe impl Sync for Slice<Local> {}
+fn main() -> i32 { 0 }
+"#,
+            ),
+        ];
+
+        for (name, src) in overlap_cases {
+            let (errs, diag) = check_case(dir.path(), name, src);
+            assert!(
+                errs > 0 && diag.contains("E2601"),
+                "case `{name}`: expected coherence overlap E2601, got errs={errs}:\n{diag}"
+            );
+        }
+
+        // Positive O0/O2: open-world negative bounds are provably discharged by
+        // `impl not Send` / `impl not Sync` in `std.sync.marker`.
+        let neg_bound_ok = r#"
+use std.mem.Rc;
+use std.sync.{MutexGuard, Send, Sync};
+
+fn require_not_send() -> i32 where T, requires not (T :- Send) { 1 }
+fn require_not_sync() -> i32 where T, requires not (T :- Sync) { 1 }
+
+fn main() -> i32 {
+    let sum = require_not_send<*i32>()
+        + require_not_sync<*i32>()
+        + require_not_send<Rc<i32>>()
+        + require_not_sync<Rc<i32>>()
+        + require_not_send<MutexGuard<i32>>()
+        + require_not_sync<MutexGuard<i32>>()
+        + require_not_send<Slice<i32>>()
+        + require_not_sync<Slice<i32>>()
+        + require_not_send<builtin.Continuation>()
+        + require_not_sync<builtin.Continuation>();
+    if sum == 10 { 0 } else { sum }
+}
+"#;
+        assert_exit_zero(
+            &build_and_run_output(dir.path(), "neg_bound_o0", neg_bound_ok, OptimizationLevel::O0),
+            "dr0014 neg bounds O0",
+        );
+        assert_exit_zero(
+            &build_and_run_output(dir.path(), "neg_bound_o2", neg_bound_ok, OptimizationLevel::O2),
+            "dr0014 neg bounds O2",
+        );
+    });
+}
+
 /// Issue #0219: Built-in `derive Eq`, `Clone`, `Debug`, `Hash`, `Ord` on
 /// `^attrs.packed.byte` structs must copy misaligned fields (`align_of(F) >
 /// align_of(Self)`) via `read_unaligned` into aligned `ManuallyDrop<F>` locals
