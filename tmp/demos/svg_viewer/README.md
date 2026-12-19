@@ -22,6 +22,11 @@ KDialog or Zenity is used if the portal fails.
 A path argument also works without a file picker. Cancelling the picker
 or opening an invalid file leaves the current document in place.
 
+Open several paths on the command line, select multiple files in the
+portal, or drop local files. Each tab retains its own viewport and grid.
+Use Ctrl+Tab and Ctrl+Shift+Tab to cycle, Ctrl+W to close a tab, and Escape
+to quit. The strip disappears when one document remains.
+
 | Action | Controls |
 |---|---|
 | Open a local file | Open SVG, Ctrl+O or O |

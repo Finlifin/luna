@@ -21,6 +21,7 @@ impl Splitter {
     pub pure fn new(axis: ScrollAxis, .minimum: f32 = 48.0f32, .ratio: f32 = 0.5f32) -> Self {
         Splitter { axis: axis, minimum: minimum, ratio: ratio }
     }
+
     pub pure fn extent(self, size: Size) -> f32 {
         let room = (self.axis.length(size) - self.thickness.max(0.0f32)).max(0.0f32);
         let min = self.minimum.max(0.0f32).min(room * 0.5f32);
@@ -141,4 +142,72 @@ test split_drag_and_page_history {
     assert(pages.navigate(false));
     pages.show(8usize);
     assert(not pages.navigate(true));
+}
+
+-- Always has a current document. Closing the last document is a decision
+-- for the host (close the window, prompt, or install a blank document).
+pub struct DocumentTabs where T: Type {
+    items: Vec<T>,
+    selected: usize = 0usize,
+}
+
+impl DocumentTabs<T> where T: Type {
+    pub fn new(initial: T) -> &initial Self {
+        var items = Vec<T>.new();
+        items.push(initial);
+        DocumentTabs<T> { items: items }
+    }
+
+    pub fn len(*self) -> usize = self.items.len();
+    pub fn index(*self) -> usize = self.selected.*;
+    pub fn at(*self, i: usize) -> &self.items.buffer() ?*T = self.items.get_ref(i);
+    pub fn current(*self) -> &self.items.buffer() *T = self.items[self.selected.*];
+
+    pub fn open(*self, value: T)
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(.heap) and kill(self.items.buffer()) and system(),
+    {
+        self.selected.* = self.items.len();
+        self.items.push(value);
+    }
+
+    pub fn select(*self, i: usize) -> bool {
+        return false while i >= self.len() or i == self.selected.*;
+        self.selected.* = i;
+        true
+    }
+
+    pub fn cycle(*self, reverse: bool) -> bool {
+        let n = self.len();
+        self.select((self.selected.* + if reverse { n - 1usize } else { 1usize }) % n)
+    }
+
+    pub fn close(*self, i: usize) -> &self ?T
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(.heap) and kill(self.items.buffer()) and system(),
+    {
+        return null while self.len() == 1usize or i >= self.len();
+        let old = self.items.remove(i);
+        if self.selected.* > i or self.selected.* == self.len() {
+            self.selected.* = self.selected.* - 1usize;
+        }
+        old
+    }
+
+    pub fn visible_start(*self, capacity: usize) -> usize {
+        let slots = capacity.max(1usize);
+        self.index().saturating_sub(slots / 2usize).min(self.len().saturating_sub(slots))
+    }
+}
+
+test document_tabs_own_distinct_pages {
+    var tabs = DocumentTabs<String>.new(String.from_str("A"));
+    tabs.open(String.from_str("B"));
+    tabs.open(String.from_str("C"));
+    assert(tabs.visible_start(2usize) == 1usize);
+    assert(tabs.cycle(false) and tabs.current().as_str() == "A");
+    assert(tabs.cycle(true) and tabs.current().as_str() == "C");
+    assert(tabs.close(0usize).unwrap().as_str() == "A" and tabs.index() == 1usize);
+    assert(tabs.close(1usize).unwrap().as_str() == "C" and tabs.current().as_str() == "B");
+    assert(tabs.close(0usize) matches null);
 }

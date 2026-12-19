@@ -2,7 +2,7 @@ use files.Document;
 use silver_desktop.DesktopEvent;
 use silver_gui.{CanvasSurface, Size, Viewport}
 use std.prelude.*;
-use viewer.{FIT, IN, Viewer, config, stage}
+use viewer.{CLOSE, FIT, GRID, IN, TAB, Viewer, config, stage}
 
 fn near(a: f32, b: f32) {
     assert((a - b).abs() < 0.001f32);
@@ -26,12 +26,12 @@ test real_tree_at_high_dpi_and_pointer_capture {
     }
     var v = Viewer.new();
     let size = Size.new(100.0f32, 100.0f32);
-    v.doc = Document {
+    v.tabs.current().doc.* = Document {
         path: String.from_str("a file.svg"),
         source: String.from_str("<svg viewBox='0 0 100 100'><rect width='100' height='100' fill='#ff0000'/></svg>"),
         size: size,
     }
-    v.camera = Viewport.new(size, stage(surface.size));
+    v.tabs.current().camera.* = Viewport.new(size, stage(surface.size));
     let _ = surface.draw(v.ref)! {
         _ => builtin.control.runtime_abort(),
     }
@@ -39,37 +39,37 @@ test real_tree_at_high_dpi_and_pointer_capture {
         _ => builtin.control.runtime_abort(),
     }
     assert(not skipped);
-    let initial = v.camera.zoom;
+    let initial = v.tabs.current().camera.zoom.*;
     let center = surface.app.pixel_srgb(700u32, 490u32);
     assert(center[0usize].* == 255u8 and center[1usize].* == 0u8);
     click(v.ref, surface.ref, IN);
-    assert(v.camera.zoom > initial);
+    assert(v.tabs.current().camera.zoom.* > initial);
     click(v.ref, surface.ref, FIT);
-    near(v.camera.zoom, initial);
+    near(v.tabs.current().camera.zoom.*, initial);
     send(v.ref, surface.ref, DesktopEvent.mouse_move(700i32, 490i32));
     send(v.ref, surface.ref, DesktopEvent.mouse_wheel(1i32));
-    assert(v.camera.zoom > initial);
-    v.camera.fit();
+    assert(v.tabs.current().camera.zoom.* > initial);
+    v.tabs.current().camera.fit();
     send(v.ref, surface.ref, DesktopEvent.mouse_down(700i32, 490i32, 1u8));
     send(v.ref, surface.ref, DesktopEvent.mouse_move(840i32, 560i32));
-    near(v.camera.pan.x, 100.0f32);
-    near(v.camera.pan.y, 50.0f32);
+    near(v.tabs.current().camera.pan.x.*, 100.0f32);
+    near(v.tabs.current().camera.pan.y.*, 50.0f32);
     send(v.ref, surface.ref, DesktopEvent.focus_lost);
     send(v.ref, surface.ref, DesktopEvent.mouse_move(700i32, 490i32));
-    near(v.camera.pan.x, 100.0f32);
+    near(v.tabs.current().camera.pan.x.*, 100.0f32);
     send(v.ref, surface.ref, DesktopEvent.mouse_down(700i32, 490i32, 2u8));
     send(v.ref, surface.ref, DesktopEvent.mouse_up(700i32, 490i32, 1u8));
     send(v.ref, surface.ref, DesktopEvent.mouse_move(728i32, 504i32));
-    near(v.camera.pan.x, 120.0f32);
-    near(v.camera.pan.y, 60.0f32);
+    near(v.tabs.current().camera.pan.x.*, 120.0f32);
+    near(v.tabs.current().camera.pan.y.*, 60.0f32);
     send(v.ref, surface.ref, DesktopEvent.mouse_up(728i32, 504i32, 2u8));
     send(v.ref, surface.ref, DesktopEvent.mouse_move(700i32, 5i32));
     send(v.ref, surface.ref, DesktopEvent.mouse_wheel(1i32));
-    near(v.camera.zoom, initial);
-    near(v.camera.pan.x, 120.0f32);
+    near(v.tabs.current().camera.zoom.*, initial);
+    near(v.tabs.current().camera.pan.x.*, 120.0f32);
     v.open("");
-    assert(v.doc.name() == "a file.svg" and not v.status.is_empty());
-    v.camera.zoom_at(v.camera.stage.center(), 50.0f32);
+    assert(v.tabs.current().doc.name() == "a file.svg" and not v.status.is_empty());
+    v.tabs.current().camera.zoom_at(v.tabs.current().camera.stage.*.center(), 50.0f32);
     surface.request_repaint();
     let _ = surface.draw(v.ref)! {
         _ => builtin.control.runtime_abort(),
@@ -83,14 +83,14 @@ test malformed_paint_is_discarded_and_next_frame_recovers {
         _ => builtin.control.runtime_abort(),
     }
     var v = Viewer.new();
-    v.doc.source = String.from_str("<svg><rect width='300' height='150' fill='red'/><unknown/></svg>");
+    v.tabs.current().doc.source.* = String.from_str("<svg><rect width='300' height='150' fill='red'/><unknown/></svg>");
     let _ = surface.draw(v.ref)! {
         _ => builtin.control.runtime_abort(),
     }
     assert(v.render_failed and not v.status.is_empty());
     let center = surface.app.pixel_srgb(320u32, 200u32);
     assert(center[0usize].* != 255u8);
-    v.doc.source = String.from_str("<svg><rect width='300' height='150' fill='red'/></svg>");
+    v.tabs.current().doc.source.* = String.from_str("<svg><rect width='300' height='150' fill='red'/></svg>");
     surface.request_repaint();
     let _ = surface.draw(v.ref)! {
         _ => builtin.control.runtime_abort(),
@@ -105,7 +105,7 @@ test drag_frames_match_a_fresh_paint {
         _ => builtin.control.runtime_abort(),
     }
     var v = Viewer.new();
-    v.doc.source = String.from_str("<svg width='300' height='150'><circle cx='150' cy='75' r='74' fill='#f036'/></svg>");
+    v.tabs.current().doc.source.* = String.from_str("<svg width='300' height='150'><circle cx='150' cy='75' r='74' fill='#f036'/></svg>");
     let _ = surface.draw(v.ref)! {
         _ => builtin.control.runtime_abort(),
     }
@@ -127,4 +127,52 @@ test drag_frames_match_a_fresh_paint {
         let expected = fresh.app.rgba_bytes();
         assert(actual.eq(expected.ref));
     }
+}
+
+fn sample(name: str) -> Document {
+    Document {
+        path: String.from_str(name),
+        source: String.from_str("<svg width='100' height='100'><rect width='100' height='100' fill='red'/></svg>"),
+        size: Size.new(100.0f32, 100.0f32),
+    }
+}
+
+test multiple_documents_restore_view_and_leave_no_tab_pixels {
+    var surface = CanvasSurface.new(config(), 1400u32, 980u32, 1.4f32)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    var v = Viewer.new();
+    v.add(sample("one.svg"));
+    let _ = surface.draw(v.ref)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    click(v.ref, surface.ref, IN);
+    click(v.ref, surface.ref, GRID);
+    let zoom = v.tabs.current().camera.zoom.*;
+    v.add(sample("two.svg"));
+    surface.request_repaint();
+    let _ = surface.draw(v.ref)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    assert(v.tabs.current().grid.* and v.tabs.index() == 1usize);
+    click(v.ref, surface.ref, TAB);
+    let _ = surface.draw(v.ref)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    assert(v.tabs.index() == 0usize and not v.tabs.current().grid.*);
+    near(v.tabs.current().camera.zoom.*, zoom);
+    click(v.ref, surface.ref, CLOSE);
+    let _ = surface.draw(v.ref)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    assert(v.tabs.len() == 1usize and v.tabs.current().doc.name() == "two.svg");
+    assert(surface.app.rect_of_tag(TAB) matches null);
+    var fresh = CanvasSurface.new(config(), 1400u32, 980u32, 1.4f32)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    let _ = fresh.draw(v.ref)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    let expected = fresh.app.rgba_bytes();
+    assert(surface.app.rgba_bytes().eq(expected.ref));
 }

@@ -9,9 +9,12 @@ use silver_gui.{
     CanvasView,
     Component,
     Dimension,
+    DocumentTabs,
+    Interaction,
     Rect,
     Size,
     Theme,
+    UiChildren,
     UiNode,
     Vec2,
     Viewport,
@@ -38,6 +41,11 @@ const ACTUAL: u32 = 5u32;
 const GRID: u32 = 6u32;
 
 const STAGE: u32 = 7u32;
+const PREV: u32 = 8u32;
+const NEXT: u32 = 9u32;
+const CLOSE: u32 = 10u32;
+const TAB: u32 = 100u32;
+const STRIP: f32 = 44.0f32;
 
 fn config() -> CanvasConfig {
     CanvasConfig { tag: STAGE, minimum: Size.new(500.0f32, 240.0f32), theme: Theme.silver_dark() }
@@ -47,13 +55,17 @@ fn stage(size: Size) -> Rect {
     Rect.new(0.0f32, BAR, size.width, (size.height - BAR - FOOT).max(1.0f32))
 }
 
-struct Viewer {
+struct Sheet {
     doc: Document,
     camera: Viewport,
+    grid: bool = true,
+}
+
+struct Viewer {
+    tabs: DocumentTabs<Sheet>,
     status: str = "",
     choose_pending: bool = false,
     render_failed: bool = false,
-    grid: bool = true,
     hover: ?u32 = null,
     pressed: ?u32 = null,
 }
@@ -72,10 +84,14 @@ fn px(v: f32) -> Dimension = Dimension.px(v.max(0.0f32));
 impl Viewer {
     fn new() -> Self {
         let size = Size.new(300.0f32, 150.0f32);
-        Viewer { doc: Document { path: String.new(), source: String.new(), size: size }, camera: Viewport.new(size, Rect.zero()) }
+        let empty = Sheet { doc: Document { path: String.new(), source: String.new(), size: size }, camera: Viewport.new(size, Rect.zero()) }
+        Viewer { tabs: DocumentTabs<Sheet>.new(empty) }
     }
 
-    fn open(*self, path: str) {
+    fn open(*self, path: str)
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(.heap) and kill(self) and system(),
+    {
         self.render_failed.* = false;
         let doc = Document.read(path)! {
             OpenErr.Invalid(e) => {
@@ -87,9 +103,46 @@ impl Viewer {
                 return;
             },
         }
-        self.camera.* = Viewport.new(doc.size, self.camera.stage.*);
-        self.doc.* = doc;
+        self.add(doc);
+    }
+
+    fn add(*self, doc: Document) {
+        let size = doc.size;
+        let page = Sheet { camera: Viewport.new(size, self.tabs.current().camera.stage.*), doc: doc }
+        if self.tabs.current().doc.source.is_empty() {
+            self.tabs.current().* = page;
+        } else {
+            self.tabs.open(page);
+        }
         self.status.* = "";
+    }
+
+    fn strip(*self, width: f32) -> #[theme_ctx] UiNode {
+        if self.tabs.len() == 1usize {
+            return hbox { width: px(width), height: 0px }
+        }
+        let room = (width - 146.0f32).max(80.0f32);
+        let count = (room / 134.0f32).as(usize).max(1usize).min(self.tabs.len());
+        let start = self.tabs.visible_start(count);
+        var items = UiChildren.new();
+        for i in start..(start + count) {
+            let page? = self.tabs.at(i) else { continue; }
+            let selected = i == self.tabs.index();
+            let tab = self.control(TAB + i.as(u32), page.doc.name(), room / count.as(f32) - 4.0f32, selected)#;
+            items.push(tab.interactive(Interaction { role: .tab, checked: selected }));
+        }
+        hbox {
+            width: px(width),
+            height: px(STRIP),
+            gap: 4.0f32,
+            padding: 5.0f32,
+            align_items: AlignItems.center,
+            bg: linear_rgb(0x10141du32),
+            (self.control(PREV, "‹", 34.0f32, false)#).named("Previous document"),
+            items,
+            (self.control(NEXT, "›", 34.0f32, false)#).named("Next document"),
+            (self.control(CLOSE, "×", 34.0f32, false)#).named("Close document"),
+        }
     }
 
     fn pick(*self) {
@@ -143,15 +196,16 @@ impl Viewer {
 
 impl Component for Viewer {
     fn view(*self) -> #[theme_ctx] UiNode {
-        let stage = self.camera.stage.*;
+        let stage = self.tabs.current().camera.stage.*;
         let w = stage.width;
-        let name = if self.doc.source.is_empty() { "Silver SVG" } else { self.doc.name() }
-        let percent = (self.camera.zoom.* * 100.0f32).round().min(1000000000.0f32).as(u32);
+        let name = if self.tabs.current().doc.source.is_empty() { "Silver SVG" } else { self.tabs.current().doc.name() }
+        let percent = (self.tabs.current().camera.zoom.* * 100.0f32).round().min(1000000000.0f32).as(u32);
         let zoom = std.fmt.format("{}%", percent);
-        let dimensions = std.fmt.format("{} × {} px", self.doc.size.width.*.round().as(u32), self.doc.size.height.*.round().as(u32));
+        let dimensions =
+            std.fmt.format("{} × {} px", self.tabs.current().doc.size.width.*.round().as(u32), self.tabs.current().doc.size.height.*.round().as(u32));
         let message = when {
             not self.status.*.is_empty() => self.status.*,
-            self.doc.source.is_empty() => "Open an SVG to begin",
+            self.tabs.current().doc.source.is_empty() => "Open an SVG to begin",
             w < 760.0f32 => "Scroll to zoom   /   Drag to pan",
             else => "Scroll to zoom     ·     Drag to pan     ·     F to fit     ·     Ctrl+O to open",
         }
@@ -183,9 +237,9 @@ impl Component for Viewer {
                 color: linear_rgb(0xe1e7f1u32),
             }#,
             self.control(IN, "+", 36.0f32, false)#,
-            self.control(FIT, "Fit", 52.0f32, self.camera.fitting.*)#,
-            self.control(ACTUAL, "1:1", 52.0f32, self.camera.zoom.* == 1.0f32)#,
-            self.control(GRID, "Grid", 64.0f32, self.grid.*)#,
+            self.control(FIT, "Fit", 52.0f32, self.tabs.current().camera.fitting.*)#,
+            self.control(ACTUAL, "1:1", 52.0f32, self.tabs.current().camera.zoom.* == 1.0f32)#,
+            self.control(GRID, "Grid", 64.0f32, self.tabs.current().grid.*)#,
         }
         let footer = hbox {
             width: px(w),
@@ -193,7 +247,7 @@ impl Component for Viewer {
             align_items: AlignItems.center,
             bg: linear_rgb(0x181e29u32),
             label {
-                if self.doc.source.is_empty() { "" } else { dimensions.as_str() },
+                if self.tabs.current().doc.source.is_empty() { "" } else { dimensions.as_str() },
                 width: 154px,
                 height: 24px,
                 text_align: 0.5f32,
@@ -213,9 +267,12 @@ impl Component for Viewer {
         }
         vbox {
             width: px(w),
-            height: px(stage.height + BAR + FOOT),
+            height: px(stage.height + stage.y + FOOT),
             bar,
-            canvas { tag: STAGE, width: px(w), height: px(stage.height), bg: linear_rgb(STAGE_BG) },
+            self.strip(w)#,
+            (canvas { tag: STAGE, width: px(w), height: px(stage.height), bg: linear_rgb(STAGE_BG) })
+                .interactive(Interaction { role: .image, focusable: false })
+                .named(name),
             footer,
         }
     }
@@ -223,17 +280,26 @@ impl Component for Viewer {
 
 impl Viewer {
     fn action(*self, tag: u32) -> bool {
-        let center = self.camera.stage.*.center();
+        let center = self.tabs.current().camera.stage.*.center();
         when {
+            tag >= TAB or tag == PREV or tag == NEXT or tag == CLOSE => {
+                let changed = when {
+                    tag == CLOSE => self.tabs.close(self.tabs.index()) matches _?,
+                    tag >= TAB => self.tabs.select((tag - TAB).as(usize)),
+                    else => self.tabs.cycle(tag == PREV),
+                }
+                return false while not changed;
+                self.status.* = "";
+            },
             tag == OPEN => {
                 self.choose_pending.* = true;
             },
-            tag == OUT => self.camera.zoom_at(center, self.camera.zoom.* / 1.25f32),
-            tag == IN => self.camera.zoom_at(center, self.camera.zoom.* * 1.25f32),
-            tag == ACTUAL => self.camera.zoom_at(center, 1.0f32),
-            tag == FIT => self.camera.fit(),
+            tag == OUT => self.tabs.current().camera.zoom_at(center, self.tabs.current().camera.zoom.* / 1.25f32),
+            tag == IN => self.tabs.current().camera.zoom_at(center, self.tabs.current().camera.zoom.* * 1.25f32),
+            tag == ACTUAL => self.tabs.current().camera.zoom_at(center, 1.0f32),
+            tag == FIT => self.tabs.current().camera.fit(),
             tag == GRID => {
-                self.grid.* = not self.grid.*;
+                self.tabs.current().grid.* = not self.tabs.current().grid.*;
             },
             else => return false,
         }
@@ -243,13 +309,15 @@ impl Viewer {
     fn keyboard(*self, key: DesktopKey, mods: KeyMod) -> bool {
         let step = if mods.shift { 120.0f32 } else { 36.0f32 }
         key match {
-            .left => self.camera.translate(Vec2.new(-step, 0.0f32)),
-            .right => self.camera.translate(Vec2.new(step, 0.0f32)),
-            .up => self.camera.translate(Vec2.new(0.0f32, -step)),
-            .down => self.camera.translate(Vec2.new(0.0f32, step)),
-            .home => self.camera.fit(),
+            .tab if mods.ctrl => return self.action(if mods.shift { PREV } else { NEXT }),
+            .left => self.tabs.current().camera.translate(Vec2.new(-step, 0.0f32)),
+            .right => self.tabs.current().camera.translate(Vec2.new(step, 0.0f32)),
+            .up => self.tabs.current().camera.translate(Vec2.new(0.0f32, -step)),
+            .down => self.tabs.current().camera.translate(Vec2.new(0.0f32, step)),
+            .home => self.tabs.current().camera.fit(),
             .char(c) => {
                 return c match {
+                    87u8 or 119u8 if mods.ctrl => self.action(CLOSE),
                     79u8 or 111u8 => self.action(OPEN),
                     43u8 or 61u8 => self.action(IN),
                     45u8 or 95u8 => self.action(OUT),
@@ -269,7 +337,7 @@ impl CanvasView for Viewer {
     fn window_requests(*self, win: *DesktopWindow) -> bool {
         return false while not self.choose_pending.*;
         self.choose_pending.* = false;
-        return false while win.choose_file(.open, "Open SVG", .pattern = "*.[sS][vV][gG]");
+        return false while win.choose_file(.multiple, "Open SVG", .pattern = "*.[sS][vV][gG]");
         self.file_dialog_failed()
     }
 
@@ -288,7 +356,12 @@ impl CanvasView for Viewer {
             self.status.* = "";
             self.render_failed.* = false;
         }
-        self.camera.resize(stage(size));
+        var area = stage(size);
+        if self.tabs.len() > 1usize {
+            area.y = area.y + STRIP;
+            area.height = (area.height - STRIP).max(1.0f32);
+        }
+        self.tabs.current().camera.resize(area);
     }
 
     fn canvas_event(*self, event: CanvasEvent) -> bool {
@@ -302,22 +375,22 @@ impl CanvasView for Viewer {
             .activate(tag) => self.action(tag),
             .key(key, mods) => self.keyboard(key, mods),
             .wheel(point, steps) => {
-                self.camera.wheel(point, steps);
+                self.tabs.current().camera.wheel(point, steps);
                 true
             },
             .drag(delta) => {
-                self.camera.translate(delta);
+                self.tabs.current().camera.translate(delta);
                 true
             },
         }
     }
 
     fn paint(*self, target: *RasterCanvas, frame: CanvasFrame) -> bool {
-        return true while self.doc.source.is_empty();
-        let viewport = frame.pixels(self.camera.bounds());
-        let gray: ?u32 = if self.grid.* { 0xe5e8edu32 } else { null }
+        return true while self.tabs.current().doc.source.is_empty();
+        let viewport = frame.pixels(self.tabs.current().camera.bounds());
+        let gray: ?u32 = if self.tabs.current().grid.* { 0xe5e8edu32 } else { null }
         frame.backdrop(target, viewport, 0xffffffu32, .alternate = gray);
-        render_in(self.doc.source.as_str(), target, viewport)! {
+        render_in(self.tabs.current().doc.source.as_str(), target, viewport)! {
             e => {
                 self.status.* = svg_message(e);
                 self.render_failed.* = true;

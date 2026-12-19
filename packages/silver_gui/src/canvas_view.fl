@@ -263,6 +263,11 @@ impl CanvasSurface {
                     .key_down(key, _) if key.* == DesktopKey.escape => {
                         return;
                     },
+                    .accessible_action(id, tag) => {
+                        if surface.app.accepts_activation(id.*, tag.*) and tag.* != config.tag {
+                            surface.dispatch(view, CanvasEvent.activate(tag.*));
+                        }
+                    },
                     .file_failed => {
                         if view.file_dialog_failed() {
                             surface.request_repaint();
@@ -290,7 +295,10 @@ impl CanvasSurface {
                     surface = Self.new(config, width, height, win.dpi_scale())!;
                     resize = false;
                 }
-                let _ = surface.draw(view)!;
+                let drawn = surface.draw(view)!;
+                if drawn {
+                    surface.app.publish_semantics(win);
+                }
                 pending = not win.present_bytes(surface.app.rgba_bytes());
             }
             win.wait_event();

@@ -163,7 +163,7 @@ pub use wgpu_kit.LinearColor;
 
 pub mod workspace;
 
-pub use workspace.{PageStack, Splitter}
+pub use workspace.{DocumentTabs, PageStack, Splitter}
 
 pub mod model;
 
