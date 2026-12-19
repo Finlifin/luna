@@ -1,7 +1,7 @@
 # Issue 0218: `meta.structs.{field_ptr, construct_struct}` & `meta.enums.{enum_variant_field_ptr, construct_enum}` Destroy Module Privacy, Type Safety, and Arity Safety in 100%-Safe Code
 
 - **Severity**: Sev-0 (Catastrophic memory safety & type-system collapse in 4 lines of 100%-safe Flurry: arbitrary private-field mutation, private-struct forgery, arbitrary `*T -> *U` pointer transmute, `undef` struct forgery, and live `SIGSEGV`)
-- **Status**: Open on `dev@ba924ba9` (`luna-s1-wave18`)
+- **Status**: Resolved on `swarm/fix-elab` (`fcu_elab` enforces caller field/nominal visibility, exact field arity & types, packed alignment, union safety, and volatile pointer escape on `meta.structs.*` / `meta.enums.*` and structural builtins)
 - **Affected Subsystem**:
   - `library/meta/structs.fl`: lines 5–14 (publicly re-exports `field_ptr`, `construct_struct`, `field_value`)
   - `library/meta/bindings.fl`: lines 440–484 (`pub pure fn field_ptr`, `pub fn construct_struct`), lines 619–633 (`pub pure fn enum_variant_field_ptr`, `pub fn construct_enum`)

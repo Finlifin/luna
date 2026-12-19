@@ -2044,6 +2044,7 @@ struct RawNominalRec {
     variants: Vec<(u32, u8, Vec<(u32, u32)>)>,
     is_volatile: bool,
     volatile_fields: Vec<u32>,
+    field_aligns: Vec<u32>,
     field_flags: Vec<u8>,
 }
 
@@ -2265,6 +2266,7 @@ fn decode_semantic_meta_blob(
                 variants,
                 is_volatile: r.get_u8()? != 0,
                 volatile_fields: r.get_u32_vec()?,
+                field_aligns: r.get_u32_vec()?,
                 field_flags: r.get_u8_vec()?,
             })
         } else {
@@ -2928,6 +2930,13 @@ pub fn export_package_to_flimg_with_exec<S: std::hash::BuildHasher>(
                     .copied()
                     .unwrap_or(ExtraSlice::EMPTY);
                 meta_blob.put_raw_u32_slice(&fcu.pool, vfields);
+                let faligns = fcu
+                    .decls
+                    .nominal_field_aligns
+                    .get(decl.0)
+                    .copied()
+                    .unwrap_or(ExtraSlice::EMPTY);
+                meta_blob.put_raw_u32_slice(&fcu.pool, faligns);
                 let fflags = fcu.decls.nominal_field_flags_slice(decl).unwrap_or(&[]);
                 meta_blob.put_u32(fflags.len() as u32);
                 meta_blob.buf.extend_from_slice(fflags);
@@ -3648,6 +3657,12 @@ pub fn mount_upstream_flimg(
                     fcu.decls
                         .nominal_volatile_fields
                         .publish(decl_id.0, vf_slice);
+                }
+                if !n.field_aligns.is_empty() {
+                    let fa_slice = fcu.pool.alloc_extra(ThreadId::MAIN, &n.field_aligns);
+                    fcu.decls
+                        .nominal_field_aligns
+                        .publish(decl_id.0, fa_slice);
                 }
                 if !n.field_flags.is_empty() {
                     fcu.decls

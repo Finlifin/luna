@@ -83,6 +83,7 @@ pub struct FcuElabExecutor {
     flimg_pkg_indices: RwLock<FxHashMap<PackageId, Option<Arc<crate::flimg_codec::FlimgHirIndex>>>>,
     flimg_decoded_files: RwLock<FxHashMap<(PackageId, u32), Arc<OwnedFileHir>>>,
     open_instance_bodies: RwLock<FxHashMap<OpenInstanceId, BodyIrHandle>>,
+    pending_called_derives: RwLock<Vec<(DeclId, Vec<TermId>)>>,
 }
 
 impl Default for FcuElabExecutor {
@@ -101,7 +102,24 @@ impl FcuElabExecutor {
             flimg_pkg_indices: RwLock::new(FxHashMap::default()),
             flimg_decoded_files: RwLock::new(FxHashMap::default()),
             open_instance_bodies: RwLock::new(FxHashMap::default()),
+            pending_called_derives: RwLock::new(Vec::new()),
         }
+    }
+
+    pub(crate) fn record_called_derive(&self, decl: DeclId, args: Vec<TermId>) {
+        self.pending_called_derives
+            .write()
+            .expect("pending_called_derives lock poisoned")
+            .push((decl, args));
+    }
+
+    pub(crate) fn take_pending_called_derives(&self) -> Vec<(DeclId, Vec<TermId>)> {
+        std::mem::take(
+            &mut *self
+                .pending_called_derives
+                .write()
+                .expect("pending_called_derives lock poisoned"),
+        )
     }
 
     /// Queue a layout-only `NormalFormRole` candidate (e.g. `Tuple`, `List`, `Array`).

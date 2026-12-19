@@ -204,6 +204,7 @@ pub fn elaborate_and_check_fcu_with_executor(
     drive_wave(wave_layouts);
     verify_trait_impls_and_coherence(fcu, exec, roots);
     drive_wave(body_wave);
+    elaborate_called_derive_specializations(fcu, exec);
 
     // A factory can publish a method after package roots have been collected, and calls to
     // open / comptime-parameterized runtime functions can specialize `OpenInstance` bodies
@@ -428,6 +429,32 @@ fn estimate_unit_weight(fcu: &Fcu, unit: AnalUnit) -> u32 {
             .get(meta.hir_item as usize)
             .map_or(1, |it| it.body_weight.max(1)),
         FileHirBacking::MappedFlimg { .. } => 1,
+    }
+}
+
+/// Elaborate concrete `CodeGenerator` (`derive fn`) method specializations actually
+/// referenced by elaborated user bodies during `check`, so body-level errors in called
+/// derives (e.g. `E2211` misaligned packed-field pointers in `derive Eq/Clone/Debug`,
+/// `#0219`) are reported at `luna check` time rather than slipping through to codegen.
+fn elaborate_called_derive_specializations(fcu: &Fcu, exec: &FcuElabExecutor) {
+    let mut seen: rustc_hash::FxHashSet<(DeclId, Vec<fcu::TermId>)> =
+        rustc_hash::FxHashSet::default();
+    let mut pt = fcu.per_thread(ThreadId::MAIN);
+    loop {
+        let pending = exec.take_pending_called_derives();
+        if pending.is_empty() {
+            break;
+        }
+        let mut any = false;
+        for (decl, args) in pending {
+            if seen.insert((decl, args.clone())) {
+                any = true;
+                let _ = exec.elaborate_specialized_fn_body(&mut pt, decl, &args, false);
+            }
+        }
+        if !any {
+            break;
+        }
     }
 }
 

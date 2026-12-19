@@ -3201,3 +3201,245 @@ fn main() -> i32 {
         assert_eq!(build_and_run_opt("dr0019_positive_unsafe_quote", positive, opt), 42);
     }
 }
+
+#[test]
+fn dr0013_issue_0120_blanket_assoc_symbolic_and_ptr_receiver_specialization() {
+    // 1. DR-0013 B1 / Issue `#0120` Repro C: overridable blanket `assoc Out = T` must stay
+    //    symbolic in ordinary normalization (`E2202` when returning `T` as `T.as(Id).Out`).
+    assert_check_rejects(
+        "dr0013_issue_0120_blanket_assoc_not_prematurely_reduced",
+        r#"
+trait Id {
+    assoc Out: Type;
+    fn into_out(self) -> Self.as(Id).Out;
+}
+impl Id for T where T {
+    assoc Out: Type = T;
+    fn into_out(self) -> T { self }
+}
+impl Id for usize {
+    assoc Out: Type = *i32;
+    fn into_out(self) -> *i32 { builtin.control.runtime_abort() }
+}
+fn generic_cast(x: T) -> T.as(Id).Out where T {
+    x
+}
+fn main() -> i32 { 0i32 }
+"#,
+        &["E2202"],
+    );
+
+    // 2. Issue `#0120` Repro B: `x.as(Pick).val()` on `x: *T` must dispatch to specialized
+    //    `impl Pick for i32` (20) rather than letting blanket `impl Pick for T` steal `*i32` (10).
+    let positive = r#"
+trait Pick { fn val(*self) -> i32; }
+impl Pick for T where T { fn val(*self) -> i32 { 10i32 } }
+impl Pick for i32 { fn val(*self) -> i32 { 20i32 } }
+
+fn call_gen(x: *T) -> i32 where T {
+    x.as(Pick).val()
+}
+
+fn main() -> i32 {
+    var n: i32 = 5i32;
+    let direct = n.as(Pick).val();
+    let via_gen = call_gen(n.ref);
+    direct + via_gen + 2i32
+}
+"#;
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        assert_eq!(build_and_run_opt("dr0013_issue_0120_ptr_receiver_spec", positive, opt), 42);
+    }
+}
+
+#[test]
+fn issue_0218_and_0219_meta_struct_enum_visibility_types_arity_and_packed_align() {
+    // 1. `#0218` Repro 1: `meta.structs.field_ptr` on private stdlib field `Vec.raw_addr` -> rejected.
+    assert_check_rejects(
+        "issue_0218_field_ptr_private_stdlib_rejected",
+        r#"
+use std.collections.Vec;
+fn main() -> i32 {
+    var v = Vec<u8>.new();
+    let p: *usize = meta.structs.field_ptr(v.ref, .raw_addr);
+    p.*.as(i32)
+}
+"#,
+        &["E2271"],
+    );
+
+    // 2. `#0218` Repro 2: `meta.structs.construct_struct` on `Slice<u8>` with private fields -> rejected.
+    assert_check_rejects(
+        "issue_0218_construct_struct_private_stdlib_rejected",
+        r#"
+use builtin.mem.Slice;
+fn main() -> i32 {
+    let forged = meta.structs.construct_struct(Slice<u8>, (0xdeadbeefusize, 100usize));
+    let _ = forged;
+    0i32
+}
+"#,
+        &["E2271"],
+    );
+
+    // 3. `#0218` Repro 3: wrong field type (`*u8` vs `*u64`) and wrong arity (`()` vs 1 field) -> `E2202`.
+    assert_check_rejects(
+        "issue_0218_construct_struct_ptr_transmute_rejected",
+        r#"
+struct PtrU64 { p: *u64 }
+fn main() -> i32 {
+    var tiny: u8 = 90u8;
+    let c: PtrU64 = meta.structs.construct_struct(PtrU64, (tiny.ref,));
+    let _ = c;
+    0i32
+}
+"#,
+        &["E2202"],
+    );
+    assert_check_rejects(
+        "issue_0218_construct_struct_wrong_arity_rejected",
+        r#"
+struct PtrU64 { p: *u64 }
+fn main() -> i32 {
+    let c: PtrU64 = meta.structs.construct_struct(PtrU64, ());
+    let _ = c;
+    0i32
+}
+"#,
+        &["E2202"],
+    );
+
+    // 4. `#0218`: `meta.enums.construct_enum` wrong payload type / arity -> `E2202`.
+    assert_check_rejects(
+        "issue_0218_construct_enum_wrong_type_rejected",
+        r#"
+enum Boxed { num(i32), ptr(*u64) }
+fn main() -> i32 {
+    var tiny: u8 = 1u8;
+    let e: Boxed = meta.enums.construct_enum(Boxed, 1usize, (tiny.ref,));
+    let _ = e;
+    0i32
+}
+"#,
+        &["E2202"],
+    );
+
+    // 5. `#0219`: `field_ptr` (direct or via `derive Eq`) on misaligned `^attrs.packed.byte` field -> `E2211`.
+    assert_check_rejects(
+        "issue_0219_field_ptr_packed_misaligned_rejected",
+        r#"
+^attrs.packed.byte
+struct PackedPair { tag: u8, big: u64 }
+fn main() -> i32 {
+    var s = PackedPair { tag: 1u8, big: 42u64 };
+    let p: *u64 = meta.structs.field_ptr(s.ref, .big);
+    p.*.as(i32)
+}
+"#,
+        &["E2211"],
+    );
+    assert_check_rejects(
+        "issue_0219_derive_eq_packed_misaligned_rejected",
+        r#"
+use std.simd.Simd;
+^attrs.packed.byte
+struct PackedSimd {
+    tag: u8,
+    vec: Simd<f64, 4>,
+}
+derive Clone, Copy, Eq for PackedSimd;
+fn main() -> i32 {
+    let a = PackedSimd { tag: 1u8, vec: Simd<f64, 4>.splat(3.25f64) };
+    if a.ref.as(Eq).eq(a.ref) { 0i32 } else { 1i32 }
+}
+"#,
+        &["E2211"],
+    );
+
+    // 6. Positive controls: visible local struct/enum with exact matching arity and types.
+    let positive = r#"
+struct Pair { a: i32, b: i32 }
+enum Val { single(i32), empty }
+
+fn main() -> i32 {
+    var p: Pair = meta.structs.construct_struct(Pair, (20i32, 12i32));
+    let pa: *i32 = meta.structs.field_ptr(p.ref, .a);
+    let e: Val = meta.enums.construct_enum(Val, 0usize, (10i32,));
+    let ev = e match { Val.single(x) => x, Val.empty => 0i32 };
+    pa.* + p.b + ev
+}
+"#;
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        assert_eq!(build_and_run_opt("issue_0218_positive_meta_structs", positive, opt), 42);
+    }
+}
+
+#[test]
+fn issue_0198_and_0246_field_level_layout_align_and_tagged_enum_base_type() {
+    // 1. `#0198` Repro 2: field-level `^attrs.layout.align(64)` combined with `^attrs.layout.byte` -> `E2107`.
+    assert_check_rejects(
+        "issue_0198_packed_field_align_conflict",
+        r#"
+^attrs.layout.byte
+struct BadPackedFieldAlign {
+    tag: u8,
+    ^attrs.layout.align(64)
+    val: u64,
+}
+fn main() -> i32 {
+    let s = BadPackedFieldAlign { tag: 1u8, val: 2u64 };
+    s.tag.as(i32)
+}
+"#,
+        &["E2107"],
+    );
+
+    // 2. `#0198`: non-power-of-two field alignment -> `E2107`.
+    assert_check_rejects(
+        "issue_0198_invalid_field_align",
+        r#"
+struct BadFieldAlign {
+    tag: u8,
+    ^attrs.layout.align(3)
+    val: u64,
+}
+fn main() -> i32 { 0i32 }
+"#,
+        &["E2107"],
+    );
+
+    // 3. `#0246` Defect B part 2: `^attrs.layout.base_type(u64)` on non-pattern tagged data enum -> `E2105`.
+    assert_check_rejects(
+        "issue_0246_base_type_on_tagged_data_enum_rejected",
+        r#"
+^attrs.layout.base_type(u64)
+enum WideTagged {
+    a(u8),
+    b(u16),
+}
+fn main() -> i32 { 0i32 }
+"#,
+        &["E2105"],
+    );
+
+    // 4. Positive `#0198` elaboration layout reflection (`fcu_elab::FcuLayoutWorld::field_alignment`):
+    //    `Type.align_of(FieldAligned) == 64` and `Type.size_of(FieldAligned) == 128`.
+    let positive = r#"
+struct FieldAligned {
+    tag: u8,
+    ^attrs.layout.align(64)
+    val: u64,
+}
+
+fn main() -> i32 {
+    inline if Type.align_of(FieldAligned) == 64usize and Type.size_of(FieldAligned) == 128usize {
+        42i32
+    } else {
+        1i32
+    }
+}
+"#;
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        assert_eq!(build_and_run_opt("issue_0198_positive_field_align_reflection", positive, opt), 42);
+    }
+}

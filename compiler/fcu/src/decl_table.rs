@@ -980,6 +980,9 @@ pub struct DenseDeclTable {
     pub nominal_volatile: ChunkedOnceSlab<bool>,
     /// Field indices (`ExtraSlice` of `u32`) on a `struct` carrying field-level `^attrs.mem.volatile`.
     pub nominal_volatile_fields: ChunkedOnceSlab<ExtraSlice>,
+    /// Per-field alignment overrides (`ExtraSlice` of `(field_idx: u32, align_bytes: u32)` pairs)
+    /// on a `struct`/`union` carrying field-level `^attrs.layout.align(N)` (`#0198`).
+    pub nominal_field_aligns: ChunkedOnceSlab<ExtraSlice>,
     /// Per-field compact flags for `struct` and `union` nominals:
     /// bits `0..=1` store field visibility (`0 = package`, `1 = pub`, `2 = private`, `3 = protected`),
     /// bit `2` (`0x04`) records whether the field declares a default value.
@@ -1019,6 +1022,7 @@ impl DenseDeclTable {
             nominals: ChunkedOnceSlab::new(),
             nominal_volatile: ChunkedOnceSlab::new(),
             nominal_volatile_fields: ChunkedOnceSlab::new(),
+            nominal_field_aligns: ChunkedOnceSlab::new(),
             nominal_field_flags: ChunkedOnceSlab::new(),
             layouts: ChunkedOnceSlab::new(),
             traits: ChunkedOnceSlab::new(),
@@ -1099,6 +1103,24 @@ impl DenseDeclTable {
         self.nominal_volatile_fields
             .get(decl.0)
             .is_some_and(|sl| !pool.extra_slice(*sl).is_empty())
+    }
+
+    /// Returns the explicit minimum alignment override in bytes for field `field_idx` of
+    /// nominal `decl` (`^attrs.layout.align(N)`), if specified (`#0198`).
+    #[inline]
+    pub fn field_alignment(
+        &self,
+        pool: &semantic_pool::SemanticPool,
+        decl: DeclId,
+        field_idx: u32,
+    ) -> Option<u64> {
+        let sl = self.nominal_field_aligns.get(decl.0)?;
+        for pair in pool.extra_slice(*sl).chunks_exact(2) {
+            if pair[0] == field_idx && pair[1] > 0 {
+                return Some(pair[1] as u64);
+            }
+        }
+        None
     }
 
     /// Returns the packed per-field flag slice for `struct`/`union` nominal `decl`, if recorded.
