@@ -69,6 +69,7 @@ pub use slots::{
     CellState, ComptimeSlots, FieldPathSeg, FreezeMode, MAX_REF_PATH_DEPTH, SlotCell, SlotCellId,
     SlotRefMeta, SlotsCheckpoint,
 };
+pub use stacker::maybe_grow as maybe_grow_stack;
 pub use synth::{
     STAGED_DECL_BIT, StagedFunctionDef, StagedImplDef, StagedLocalDef, StagedMethodDef,
     StagedModuleDef, StagedNominalDef, StagedSynthDefs, StagedTraitAssocSpec, StagedTraitDef,

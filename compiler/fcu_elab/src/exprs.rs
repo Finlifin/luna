@@ -1929,13 +1929,16 @@ fn elaborate_expr_guarded(
                     .filter(|t| t.core != TermId::ANY_TYPE)
                     .unwrap_or(init_val_ty)
             };
-            if decl.comptime && !elab.undo.in_speculative_probe() && bind_ty.core != TermId::ANY_TYPE {
+            if decl.comptime
+                && !elab.undo.in_speculative_probe()
+                && bind_ty.core != TermId::ANY_TYPE
+            {
                 elab.pt
                     .ensure_protocol_impl_headers_for_term(bind_ty.core, exec);
                 let local_linear = matches!(elab.pool().view(bind_ty.core), TermData::Nominal { decl: nd, .. }
-                    if elab.pt.fcu.protocols.linear_trait.is_some_and(|lt| {
-                        !elab.local_impl_overlay.candidates(lt, fcu::TypeHeadKey::nominal(nd)).is_empty()
-                    }));
+                if elab.pt.fcu.protocols.linear_trait.is_some_and(|lt| {
+                    !elab.local_impl_overlay.candidates(lt, fcu::TypeHeadKey::nominal(nd)).is_empty()
+                }));
                 if local_linear || crate::sigs::is_type_linear(elab.pt.fcu, bind_ty.core, 0) {
                     let ty_str = elab.format_type_ref(bind_ty);
                     let diag = elab.emit_error(
@@ -4061,39 +4064,41 @@ fn elaborate_expr_guarded(
             // Route `.as(dyn Trait)` / `.as(*dyn Trait)` / `.as(%c dyn Trait)` / `.as(%c *dyn Trait)`
             // through checked dyn conversion so generic trait args, `%c` closure context,
             // and `Linear`/vtable checks are never bypassed!
-            let extract_dyn_shape = |ty: TermId| -> Option<(
-                Option<TermId>,
-                bool,
-                DeclId,
-                SmallVec<[TermId; 2]>,
-            )> {
-                match elab.pool().view(ty) {
-                    TermData::TraitObject { interface, args } => {
-                        Some((None, false, interface, args.into_iter().collect()))
-                    }
-                    TermData::Pointer(inner) => match elab.pool().view(inner) {
+            let extract_dyn_shape =
+                |ty: TermId| -> Option<(Option<TermId>, bool, DeclId, SmallVec<[TermId; 2]>)> {
+                    match elab.pool().view(ty) {
                         TermData::TraitObject { interface, args } => {
-                            Some((None, true, interface, args.into_iter().collect()))
+                            Some((None, false, interface, args.into_iter().collect()))
+                        }
+                        TermData::Pointer(inner) => match elab.pool().view(inner) {
+                            TermData::TraitObject { interface, args } => {
+                                Some((None, true, interface, args.into_iter().collect()))
+                            }
+                            _ => None,
+                        },
+                        TermData::ContextualClosure { context, signature } => {
+                            match elab.pool().view(signature) {
+                                TermData::TraitObject { interface, args } => Some((
+                                    Some(context),
+                                    false,
+                                    interface,
+                                    args.into_iter().collect(),
+                                )),
+                                TermData::Pointer(inner) => match elab.pool().view(inner) {
+                                    TermData::TraitObject { interface, args } => Some((
+                                        Some(context),
+                                        true,
+                                        interface,
+                                        args.into_iter().collect(),
+                                    )),
+                                    _ => None,
+                                },
+                                _ => None,
+                            }
                         }
                         _ => None,
-                    },
-                    TermData::ContextualClosure { context, signature } => {
-                        match elab.pool().view(signature) {
-                            TermData::TraitObject { interface, args } => {
-                                Some((Some(context), false, interface, args.into_iter().collect()))
-                            }
-                            TermData::Pointer(inner) => match elab.pool().view(inner) {
-                                TermData::TraitObject { interface, args } => {
-                                    Some((Some(context), true, interface, args.into_iter().collect()))
-                                }
-                                _ => None,
-                            },
-                            _ => None,
-                        }
                     }
-                    _ => None,
-                }
-            };
+                };
             if let Some((dst_ctx, dst_is_ptr, dst_iface, dst_args)) =
                 extract_dyn_shape(target_ty.core)
             {
@@ -5869,14 +5874,10 @@ fn elaborate_comptime_block_expr(
             let code_ty = if matches!(elab.pool().view(ty.core), TermData::CodeExpr { .. }) {
                 ty
             } else {
-                let is_unsafe =
-                    crate::cmtt_elab::fragment_contains_unsafe(elab.pool(), &frag.ir);
-                let ct_core = elab.pool().intern_code_expr(
-                    elab.tid(),
-                    &[],
-                    frag.result_ty.core,
-                    is_unsafe,
-                );
+                let is_unsafe = crate::cmtt_elab::fragment_contains_unsafe(elab.pool(), &frag.ir);
+                let ct_core =
+                    elab.pool()
+                        .intern_code_expr(elab.tid(), &[], frag.result_ty.core, is_unsafe);
                 TypeRef::from_closed(ct_core)
             };
             let expr_id = elab.body.emit_quote_expr(frag_idx, &[], code_ty, range);
@@ -8264,7 +8265,11 @@ fn collect_body_unhandled_effects(
                 join_effect_occurrences(out, &residual);
                 for h in handlers.iter() {
                     for arm in h.arms() {
-                        push_pattern_exprs_for_effects(|p| body.pat_view(p), arm.pattern, &mut stack);
+                        push_pattern_exprs_for_effects(
+                            |p| body.pat_view(p),
+                            arm.pattern,
+                            &mut stack,
+                        );
                         stack.push(arm.guard);
                         stack.push(arm.body);
                     }
@@ -12646,17 +12651,16 @@ fn elaborate_call_expr(
                 .copied()
                 .filter(|&m| is_inherent_member_visible(elab, m))
                 .collect();
-            let invisible_inherent_candidate =
-                if visible_inherent.len() < inherent.len() {
-                    let invisible: Vec<DeclId> = inherent
-                        .iter()
-                        .copied()
-                        .filter(|&m| !is_inherent_member_visible(elab, m))
-                        .collect();
-                    select_inherent_member(exec, elab, &invisible, target_ty, span)?
-                } else {
-                    None
-                };
+            let invisible_inherent_candidate = if visible_inherent.len() < inherent.len() {
+                let invisible: Vec<DeclId> = inherent
+                    .iter()
+                    .copied()
+                    .filter(|&m| !is_inherent_member_visible(elab, m))
+                    .collect();
+                select_inherent_member(exec, elab, &invisible, target_ty, span)?
+            } else {
+                None
+            };
             let inherent_method = select_inherent_member_matching_phase(
                 exec,
                 elab,
@@ -18747,9 +18751,9 @@ fn finish_decl_call_with_positionals(
             .protocols
             .builtin_implementation_packages
             .contains(&elab.pkg)
-        && !frozen_core_inputs.iter().any(|&t| {
-            t == TermId::ANY_TYPE || fcu_tyres::contains_symbolic_param(elab.pool(), t)
-        })
+        && !frozen_core_inputs
+            .iter()
+            .any(|&t| t == TermId::ANY_TYPE || fcu_tyres::contains_symbolic_param(elab.pool(), t))
     {
         exec.record_called_derive(decl, frozen_core_inputs.to_vec());
     }
@@ -20840,13 +20844,17 @@ fn elaborate_projection_inner(
         } else {
             None
         };
-        let assoc_decl = match select_inherent_member(exec, elab, &visible_inherent, target_ty, span)?
-        {
-            Some(m) => Some(m),
-            None => {
-                resolve_trait_member(exec, elab, target_inf, field_sym, Some((target_ty, span)))?
-            }
-        };
+        let assoc_decl =
+            match select_inherent_member(exec, elab, &visible_inherent, target_ty, span)? {
+                Some(m) => Some(m),
+                None => resolve_trait_member(
+                    exec,
+                    elab,
+                    target_inf,
+                    field_sym,
+                    Some((target_ty, span)),
+                )?,
+            };
         if assoc_decl.is_none()
             && let Some(invis) = invisible_inherent_candidate
         {
@@ -21411,7 +21419,9 @@ fn elaborate_closure_expr(
         },
     );
     let sig_core = if !matches!(elab.pool().view(sig_result), TermData::Computation { .. })
-        && !env_tys.iter().any(|&ty| type_may_have_implicit_drop(elab, ty))
+        && !env_tys
+            .iter()
+            .any(|&ty| type_may_have_implicit_drop(elab, ty))
         && is_closure_body_provably_pure(elab, body_e, outer_cutoff)
     {
         elab.pool()
@@ -22227,11 +22237,8 @@ fn elaborate_decl_ref(
                         if matches!(elab.pool().view(inner), TermData::UnsafeFunction(_))
                 )
             {
-                let extra = crate::sigs::missing_target_features_for_callee(
-                    elab.pt.fcu,
-                    None,
-                    decl,
-                );
+                let extra =
+                    crate::sigs::missing_target_features_for_callee(elab.pt.fcu, None, decl);
                 if !extra.is_empty() {
                     let fn_name = elab
                         .pt
@@ -22326,7 +22333,9 @@ fn extract_comptime_type_arg(elab: &UnitElab<'_, '_, '_>, expr: ExprId) -> Optio
         body_ir::ExprView::TypeValue(tr)
         | body_ir::ExprView::ComptimeValue(tr)
         | body_ir::ExprView::StagedValue(tr) => Some(tr.core),
-        body_ir::ExprView::Local(loc) => elab.locals.extra(loc).and_then(|ex| ex.comptime_const_val),
+        body_ir::ExprView::Local(loc) => {
+            elab.locals.extra(loc).and_then(|ex| ex.comptime_const_val)
+        }
         _ => None,
     }
 }
@@ -22408,10 +22417,12 @@ fn extract_tuple_field_types(
             }) =>
         {
             let elems = crate::sigs::extract_subject_clause_args(elab.pool(), fields_ty);
-            if elems
-                .iter()
-                .any(|&e| matches!(elab.pool().view(e), TermData::Bound { .. } | TermData::Rigid { .. }))
-            {
+            if elems.iter().any(|&e| {
+                matches!(
+                    elab.pool().view(e),
+                    TermData::Bound { .. } | TermData::Rigid { .. }
+                )
+            }) {
                 return None;
             }
             Some(Ok(elems.into_iter().collect()))
@@ -22463,10 +22474,7 @@ fn check_meta_structural_builtin_call(
             };
             let field_name = elab.pool().sym_str(field_sym).to_string();
             let fields = decode_nominal_fields(elab.pool(), hdr.fields);
-            let Some((idx, f)) = fields
-                .iter()
-                .enumerate()
-                .find(|(_, f)| f.name == field_sym)
+            let Some((idx, f)) = fields.iter().enumerate().find(|(_, f)| f.name == field_sym)
             else {
                 return Ok(());
             };
@@ -22511,7 +22519,11 @@ fn check_meta_structural_builtin_call(
                     }
                 }
                 if (elab.pt.fcu.decls.is_nominal_volatile(sdecl)
-                    || elab.pt.fcu.decls.is_field_volatile(elab.pool(), sdecl, idx as u32))
+                    || elab
+                        .pt
+                        .fcu
+                        .decls
+                        .is_field_volatile(elab.pool(), sdecl, idx as u32))
                     && !is_type_self_volatile(exec, elab, fty)
                 {
                     let diag = elab.emit_error(
@@ -22797,11 +22809,15 @@ fn check_nominal_visibility(
     let Some(meta) = elab.pt.fcu.decls.meta(decl).copied() else {
         return Ok(());
     };
-    if meta.flags.contains(DeclFlags::IS_PUBLIC) || elab.pkg == meta.pkg {
-        if meta.flags.contains(DeclFlags::IS_PRIVATE)
-            && !(elab.pkg == meta.pkg
-                && is_module_within_subtree(elab.pt.fcu, elab.module, meta.module))
-        {
+    let pkg_visible = |p: fcu::PackageId| p == meta.pkg;
+    let mod_visible = |p: fcu::PackageId, m: fcu::ModuleId| {
+        p == meta.pkg && is_module_within_subtree(elab.pt.fcu, m, meta.module)
+    };
+    let in_pkg = pkg_visible(elab.pkg) || elab.derive_site.is_some_and(|(dp, _)| pkg_visible(dp));
+    if meta.flags.contains(DeclFlags::IS_PUBLIC) || in_pkg {
+        let in_mod = mod_visible(elab.pkg, elab.module)
+            || elab.derive_site.is_some_and(|(dp, dm)| mod_visible(dp, dm));
+        if meta.flags.contains(DeclFlags::IS_PRIVATE) && !in_mod {
             let name = elab.pool().sym_str(meta.name).to_string();
             let diag = elab.emit_error(
                 span,
@@ -22877,9 +22893,12 @@ pub(crate) fn is_inherent_member_visible(elab: &UnitElab<'_, '_, '_>, decl: Decl
         return true;
     }
     if meta.flags.contains(DeclFlags::IS_PRIVATE) {
-        elab.pkg == meta.pkg && is_module_within_subtree(elab.pt.fcu, elab.module, meta.module)
+        (elab.pkg == meta.pkg && is_module_within_subtree(elab.pt.fcu, elab.module, meta.module))
+            || elab.derive_site.is_some_and(|(dp, dm)| {
+                dp == meta.pkg && is_module_within_subtree(elab.pt.fcu, dm, meta.module)
+            })
     } else {
-        elab.pkg == meta.pkg
+        elab.pkg == meta.pkg || elab.derive_site.is_some_and(|(dp, _)| dp == meta.pkg)
     }
 }
 
@@ -22951,8 +22970,9 @@ pub(crate) fn check_struct_field_visibility(
         });
     let message = match field_vis {
         Some(0) => {
-            // Package visibility (default): accessible only inside the declaring package.
-            if elab.pkg == meta.pkg {
+            // Package visibility (default): accessible only inside the declaring package
+            // (or from a `derive` site located in the declaring package).
+            if elab.pkg == meta.pkg || elab.derive_site.is_some_and(|(dp, _)| dp == meta.pkg) {
                 return Ok(());
             }
             let struct_name = elab.pool().sym_str(meta.name).to_string();
@@ -22973,10 +22993,14 @@ pub(crate) fn check_struct_field_visibility(
             }
         }
         Some(2) => {
-            // Private visibility: accessible only inside the declaring module and its submodules.
-            if elab.pkg == meta.pkg
-                && is_module_within_subtree(elab.pt.fcu, elab.module, meta.module)
-            {
+            // Private visibility: accessible only inside the declaring module and its submodules
+            // (or from a `derive` site inside that module subtree).
+            let in_mod = (elab.pkg == meta.pkg
+                && is_module_within_subtree(elab.pt.fcu, elab.module, meta.module))
+                || elab.derive_site.is_some_and(|(dp, dm)| {
+                    dp == meta.pkg && is_module_within_subtree(elab.pt.fcu, dm, meta.module)
+                });
+            if in_mod {
                 return Ok(());
             }
             let struct_name = elab.pool().sym_str(meta.name).to_string();
@@ -24543,7 +24567,7 @@ fn enforce_instantiated_capabilities(
                            inst_args: &SmallVec<[TermId; 4]>|
      -> bool {
         let qctx = ImplQueryContext::new(&elab.local_impl_overlay, &elab.mounted_named_impls)
-                            .with_caller_pkg(elab.pkg);
+            .with_caller_pkg(elab.pkg);
         let mut world = FcuPtcWorld::new(elab.pt.fcu);
         let mut ptc_adapter = FcuPtcAdapter::new(&elab.ptc, &mut world, elab.tid());
         let mut budget = TyBudget::default();
@@ -26071,7 +26095,7 @@ fn bit_operator_inputs(
         QueryPhase::Runtime
     };
     let mut qctx = ImplQueryContext::new(&elab.local_impl_overlay, &elab.mounted_named_impls)
-                            .with_caller_pkg(elab.pkg);
+        .with_caller_pkg(elab.pkg);
     let heads;
     let head = match plan {
         BitSelectionPlan::Fixed(_, ty) => fcu_tyres::type_head_key_of_term(elab.pool(), ty.core),
@@ -26379,9 +26403,8 @@ fn elaborate_binary_expr(
             return true;
         }
         match file.expr(eid).kind {
-            OwnedExprKind::Application(callee, _) | OwnedExprKind::ExtendedApplication(callee, _) => {
-                is_symbol_chain(callee)
-            }
+            OwnedExprKind::Application(callee, _)
+            | OwnedExprKind::ExtendedApplication(callee, _) => is_symbol_chain(callee),
             _ => false,
         }
     };
@@ -26602,11 +26625,20 @@ fn elaborate_binary_expr(
                             find_member_in_trait_hierarchy(exec, elab.pt, ord_trait, m_sym)
                         });
                     if let Some(method_decl) = m_decl {
+                        let mut ord_prep: SmallVec<[ExprId; 2]> = SmallVec::new();
+                        let mut l_ord = l_e;
+                        if !matches!(elab.pool().view(l_ty.core), TermData::Pointer(_))
+                            && let Some((l_tmp, l_let)) =
+                                materialize_packed_copy_operand(exec, elab, l_ord, l_ty, range)
+                        {
+                            l_ord = l_tmp;
+                            ord_prep.push(l_let);
+                        }
                         let (l_recv, l_recv_ty) = adapt_method_receiver_for_subject(
                             exec,
                             elab,
                             method_decl,
-                            l_e,
+                            l_ord,
                             l_ty,
                             Some(l_ty.core),
                             range,
@@ -26617,7 +26649,14 @@ fn elaborate_binary_expr(
                         ) {
                             (r_e, r_ty)
                         } else {
-                            if expr_projects_packed_field(exec, elab, r_e) {
+                            let mut r_ord = r_e;
+                            if let Some((r_tmp, r_let)) =
+                                materialize_packed_copy_operand(exec, elab, r_ord, r_ty, range)
+                            {
+                                r_ord = r_tmp;
+                                ord_prep.push(r_let);
+                            }
+                            if expr_projects_packed_field(exec, elab, r_ord) {
                                 if !elab.undo.in_speculative_probe() {
                                     let diag = elab.emit_error(
                                             SourceSpan::new(range.start, range.end),
@@ -26630,7 +26669,7 @@ fn elaborate_binary_expr(
                             if !is_in_unsafe_or_exempt(elab)
                                 && !elab.undo.in_speculative_probe()
                                 && expr_projects_volatile_losing_provenance(
-                                    exec, elab, r_e, r_ty.core,
+                                    exec, elab, r_ord, r_ty.core,
                                 )
                             {
                                 let diag = elab.emit_error(
@@ -26645,12 +26684,12 @@ fn elaborate_binary_expr(
                                 .intern_term(elab.tid(), &TermKey::Pointer(r_ty.core));
                             let r_ptr_ty = TypeRef::new(r_ptr_core, r_ty.env);
                             let r_addr = if let body_ir::ExprView::ReadPtr(base_p) =
-                                elab.body.expr_view(r_e)
+                                elab.body.expr_view(r_ord)
                             {
-                                elab.cancel_pending_static_read(r_e);
+                                elab.cancel_pending_static_read(r_ord);
                                 base_p
                             } else {
-                                elab.body.emit_address_of(r_e, r_ptr_ty, range)
+                                elab.body.emit_address_of(r_ord, r_ptr_ty, range)
                             };
                             (r_addr, r_ptr_ty)
                         };
@@ -26668,7 +26707,7 @@ fn elaborate_binary_expr(
                         } else {
                             s.subst_args.iter().map(|tr| tr.core).collect()
                         };
-                        return finish_decl_call_full(
+                        let (mut call_e, call_ty) = finish_decl_call_full(
                             exec,
                             elab,
                             file,
@@ -26682,7 +26721,9 @@ fn elaborate_binary_expr(
                             expected,
                             rigid_self,
                             span,
-                        );
+                        )?;
+                        call_e = wrap_call_prep_if_needed(elab, &ord_prep, call_e, call_ty, range);
+                        return Ok((call_e, call_ty));
                     }
                 }
             }
@@ -26814,6 +26855,23 @@ fn is_fixed_width_int_term(pool: &semantic_pool::SemanticPool, t: TermId) -> boo
 }
 
 fn is_ptc_refined_numeric_prim(elab: &mut UnitElab<'_, '_, '_>, ty: TermId) -> bool {
+    {
+        use fcu_tyres::PtcOracle;
+        let mut world = FcuPtcWorld::new(elab.pt.fcu);
+        let mut adapter = FcuPtcAdapter::new(&elab.ptc, &mut world, elab.tid());
+        let mut budget = TyBudget::default();
+        for pred in [
+            "is_integer",
+            "is_signed_integer",
+            "is_unsigned_integer",
+            "is_float",
+        ] {
+            if adapter.prove_type_pred(ty, pred, true, &mut budget) == fcu_tyres::PtcDecision::Valid
+            {
+                return true;
+            }
+        }
+    }
     let numeric_prims = [
         TermId::I8,
         TermId::I16,
@@ -26930,24 +26988,40 @@ fn eq_method_param_expects_ptr(
         .ensure_decl_sig(method_decl, exec)
         .ok()
         .is_some_and(|sig| {
-            let mut cur = sig.sig;
-            for _ in 0..4 {
-                match elab.pool().view(cur) {
-                    TermData::PureFunction(inner)
-                    | TermData::UnsafeFunction(inner)
-                    | TermData::ComptimeFunction(inner)
-                    | TermData::AbiFunction { inner, .. } => cur = inner,
-                    _ => break,
-                }
-            }
-            matches!(
-                elab.pool().view(cur),
-                TermData::Function { params, .. }
-                    if params
-                        .get(param_idx)
-                        .is_some_and(|p| matches!(elab.pool().view(p.ty), TermData::Pointer(_)))
-            )
+            let (param_tys, _) = extract_callable_sig(elab.pool(), sig.sig);
+            param_tys
+                .get(param_idx)
+                .is_some_and(|&ty| matches!(elab.pool().view(ty), TermData::Pointer(_)))
         })
+}
+
+/// Copy a `Copy` field projected out of a `^attrs.packed.byte`/`^attrs.packed.bit` struct
+/// into an aligned lexical stack temporary so by-value operators (`==`, `!=`, `<`, `<=`, `>`,
+/// `>=`) that lower through `*self`/`*Rhs` trait methods never form an unaligned pointer (`E2211`)
+/// and never silently move a non-`Copy` field.
+fn materialize_packed_copy_operand(
+    exec: &FcuElabExecutor,
+    elab: &mut UnitElab<'_, '_, '_>,
+    expr: ExprId,
+    ty: TypeRef,
+    range: SourceRange,
+) -> Option<(ExprId, ExprId)> {
+    if !expr_projects_packed_field(exec, elab, expr)
+        || !is_type_provably_copy_rec(exec, elab, ty.core, 0)
+    {
+        return None;
+    }
+    let tmp_loc = elab.alloc_local(
+        ty,
+        LocalSlotFlags::SYNTHETIC | LocalSlotFlags::LEXICAL_STORAGE,
+        crate::locals::NO_HIR_LOCAL,
+        OptSymId::NONE,
+    );
+    let let_tmp = elab
+        .body
+        .emit_let(tmp_loc, expr, TypeRef::from_closed(TermId::VOID), range);
+    let tmp_e = elab.body.emit_local(tmp_loc, ty, range);
+    Some((tmp_e, let_tmp))
 }
 
 fn materialize_eq_rvalue_if_needed(
@@ -26975,13 +27049,18 @@ fn materialize_eq_rvalue_if_needed(
 fn adapt_eq_rhs_arg(
     exec: &FcuElabExecutor,
     elab: &mut UnitElab<'_, '_, '_>,
-    r_e: ExprId,
+    mut r_e: ExprId,
     r_ty: TypeRef,
     expects_ptr: bool,
     range: SourceRange,
 ) -> ElabResult<(ExprId, TypeRef, Option<ExprId>)> {
     if !expects_ptr || matches!(elab.pool().view(r_ty.core), TermData::Pointer(_)) {
         return Ok((r_e, r_ty, None));
+    }
+    let mut packed_prep = None;
+    if let Some((r_tmp, r_let)) = materialize_packed_copy_operand(exec, elab, r_e, r_ty, range) {
+        r_e = r_tmp;
+        packed_prep = Some(r_let);
     }
     if expr_projects_packed_field(exec, elab, r_e) && !elab.undo.in_speculative_probe() {
         let diag = elab.emit_error(
@@ -27008,13 +27087,13 @@ fn adapt_eq_rhs_arg(
     let r_ptr_ty = TypeRef::new(r_ptr_core, r_ty.env);
     if let body_ir::ExprView::ReadPtr(base_p) = elab.body.expr_view(r_e) {
         elab.cancel_pending_static_read(r_e);
-        return Ok((base_p, r_ptr_ty, None));
+        return Ok((base_p, r_ptr_ty, packed_prep));
     }
     // Materialize rvalue operands (literals, call results) into a lexical temporary so
     // the callee receives a pointer to caller-owned storage spanning the call.
     let (r_place, r_prep) = materialize_eq_rvalue_if_needed(elab, r_e, r_ty, range);
     let r_addr = elab.body.emit_address_of(r_place, r_ptr_ty, range);
-    Ok((r_addr, r_ptr_ty, r_prep))
+    Ok((r_addr, r_ptr_ty, packed_prep.or(r_prep)))
 }
 
 /// True when `e` denotes caller-owned addressable storage (local or field path thereof).
@@ -27075,6 +27154,18 @@ fn try_elaborate_eq_via_protocol(
         && !matches!(elab.pool().view(l_ty.core), TermData::Optional(_))
     {
         (l_e, l_ty) = coerce_to_expected_wrapper(elab, l_e, l_ty, Some(r_ty), range);
+    }
+
+    // PTC-refined primitive numeric generics (e.g. `requires Type.predicates.is_integer(T)`
+    // inside `impl Eq for T`, or `requires T == i8 or T == i16 or ...`): lower directly to the
+    // scalar equality instruction instead of recursively selecting `impl Eq for T`!
+    if matches!(
+        elab.pool().view(l_ty.core),
+        TermData::Rigid { .. } | TermData::Bound { .. }
+    ) && (is_ptc_refined_numeric_prim(elab, l_ty.core)
+        || ptc_case_split_all_eq_scalar(elab, l_ty.core))
+    {
+        return Ok(None);
     }
 
     let phase = if in_comptime {
@@ -27145,14 +27236,18 @@ fn try_elaborate_eq_via_protocol(
         if let Some(method_decl) = method_decl_opt {
             let mut prep: SmallVec<[ExprId; 2]> = SmallVec::new();
             let lhs_expects_ptr = eq_method_param_expects_ptr(exec, elab, method_decl, 0);
-            if lhs_expects_ptr
-                && !matches!(elab.pool().view(l_ty.core), TermData::Pointer(_))
-                && !matches!(elab.body.expr_view(l_e), body_ir::ExprView::ReadPtr(_))
-            {
-                let (l_place, l_prep) = materialize_eq_rvalue_if_needed(elab, l_e, l_ty, range);
-                l_e = l_place;
-                if let Some(p) = l_prep {
-                    prep.push(p);
+            if lhs_expects_ptr && !matches!(elab.pool().view(l_ty.core), TermData::Pointer(_)) {
+                if let Some((l_tmp, l_let)) =
+                    materialize_packed_copy_operand(exec, elab, l_e, l_ty, range)
+                {
+                    l_e = l_tmp;
+                    prep.push(l_let);
+                } else if !matches!(elab.body.expr_view(l_e), body_ir::ExprView::ReadPtr(_)) {
+                    let (l_place, l_prep) = materialize_eq_rvalue_if_needed(elab, l_e, l_ty, range);
+                    l_e = l_place;
+                    if let Some(p) = l_prep {
+                        prep.push(p);
+                    }
                 }
             }
             let (l_recv, l_recv_ty) = adapt_method_receiver_for_subject(
@@ -27225,12 +27320,8 @@ fn try_elaborate_eq_via_protocol(
             let mut world = FcuPtcWorld::new(elab.pt.fcu);
             let mut adapter = FcuPtcAdapter::new(&elab.ptc, &mut world, elab.tid());
             let mut budget = TyBudget::default();
-            let goal = fcu_tyres::TraitGoal::new(
-                l_ty,
-                eq_trait,
-                smallvec::smallvec![r_ty.core],
-                phase,
-            );
+            let goal =
+                fcu_tyres::TraitGoal::new(l_ty, eq_trait, smallvec::smallvec![r_ty.core], phase);
             fcu_tyres::discharge_trait_goal(
                 elab.pt,
                 Some(exec),
@@ -27248,15 +27339,19 @@ fn try_elaborate_eq_via_protocol(
             {
                 let mut prep: SmallVec<[ExprId; 2]> = SmallVec::new();
                 let lhs_expects_ptr = eq_method_param_expects_ptr(exec, elab, method_decl, 0);
-                if lhs_expects_ptr
-                    && !matches!(elab.pool().view(l_ty.core), TermData::Pointer(_))
-                    && !matches!(elab.body.expr_view(l_e), body_ir::ExprView::ReadPtr(_))
-                {
-                    let (l_place, l_prep) =
-                        materialize_eq_rvalue_if_needed(elab, l_e, l_ty, range);
-                    l_e = l_place;
-                    if let Some(p) = l_prep {
-                        prep.push(p);
+                if lhs_expects_ptr && !matches!(elab.pool().view(l_ty.core), TermData::Pointer(_)) {
+                    if let Some((l_tmp, l_let)) =
+                        materialize_packed_copy_operand(exec, elab, l_e, l_ty, range)
+                    {
+                        l_e = l_tmp;
+                        prep.push(l_let);
+                    } else if !matches!(elab.body.expr_view(l_e), body_ir::ExprView::ReadPtr(_)) {
+                        let (l_place, l_prep) =
+                            materialize_eq_rvalue_if_needed(elab, l_e, l_ty, range);
+                        l_e = l_place;
+                        if let Some(p) = l_prep {
+                            prep.push(p);
+                        }
                     }
                 }
                 let (l_recv, l_recv_ty) = adapt_method_receiver_for_subject(
@@ -27308,7 +27403,9 @@ fn try_elaborate_eq_via_protocol(
         let diag = elab.emit_error(
             span,
             Some(2269),
-            format!("cannot compare `{l_str}` with `{op_str}`: type does not implement `{tr_name}`"),
+            format!(
+                "cannot compare `{l_str}` with `{op_str}`: type does not implement `{tr_name}`"
+            ),
         );
         return Err(ElabError::Failed(diag));
     }
@@ -27324,25 +27421,33 @@ fn try_elaborate_eq_via_protocol(
             return Ok(None);
         }
         if l_elems.is_empty() {
-            let e = elab.body.emit_lit_bool(op == OwnedBinOp::Eq, bool_ty, range);
+            let e = elab
+                .body
+                .emit_lit_bool(op == OwnedBinOp::Eq, bool_ty, range);
             return Ok(Some((e, bool_ty)));
         }
-        if l_elems
-            .iter()
-            .zip(r_elems.iter())
-            .all(|(&lt, &rt)| is_eq_scalar_type(elab.pool(), lt) && is_eq_scalar_type(elab.pool(), rt))
-        {
+        if l_elems.iter().zip(r_elems.iter()).all(|(&lt, &rt)| {
+            is_eq_scalar_type(elab.pool(), lt) && is_eq_scalar_type(elab.pool(), rt)
+        }) {
             return Ok(None);
         }
         let mut tup_prep: SmallVec<[ExprId; 2]> = SmallVec::new();
-        if !matches!(elab.body.expr_view(l_e), body_ir::ExprView::ReadPtr(_)) {
+        if let Some((l_tmp, l_let)) = materialize_packed_copy_operand(exec, elab, l_e, l_ty, range)
+        {
+            l_e = l_tmp;
+            tup_prep.push(l_let);
+        } else if !matches!(elab.body.expr_view(l_e), body_ir::ExprView::ReadPtr(_)) {
             let (l_place, l_p) = materialize_eq_rvalue_if_needed(elab, l_e, l_ty, range);
             l_e = l_place;
             if let Some(p) = l_p {
                 tup_prep.push(p);
             }
         }
-        if !matches!(elab.body.expr_view(r_e), body_ir::ExprView::ReadPtr(_)) {
+        if let Some((r_tmp, r_let)) = materialize_packed_copy_operand(exec, elab, r_e, r_ty, range)
+        {
+            r_e = r_tmp;
+            tup_prep.push(r_let);
+        } else if !matches!(elab.body.expr_view(r_e), body_ir::ExprView::ReadPtr(_)) {
             let (r_place, r_p) = materialize_eq_rvalue_if_needed(elab, r_e, r_ty, range);
             r_e = r_place;
             if let Some(p) = r_p {
@@ -27430,9 +27535,10 @@ fn try_elaborate_eq_via_protocol(
             });
             combined = Some(match combined {
                 None => elem_eq,
-                Some(prev) => elab
-                    .body
-                    .emit_binary(body_ir::RawOp::AND, prev, elem_eq, bool_ty, range),
+                Some(prev) => {
+                    elab.body
+                        .emit_binary(body_ir::RawOp::AND, prev, elem_eq, bool_ty, range)
+                }
             });
         }
         let mut res_e = combined.unwrap_or_else(|| elab.body.emit_lit_bool(true, bool_ty, range));
@@ -27526,7 +27632,7 @@ fn try_elaborate_binary_op_via_protocol(
 
     let sel = {
         let qctx = ImplQueryContext::new(&elab.local_impl_overlay, &elab.mounted_named_impls)
-                            .with_caller_pkg(elab.pkg);
+            .with_caller_pkg(elab.pkg);
         let mut world = FcuPtcWorld::new(elab.pt.fcu);
         let mut ptc_adapter = FcuPtcAdapter::new(&elab.ptc, &mut world, elab.tid());
         let mut budget = TyBudget::default();
@@ -27588,7 +27694,7 @@ fn try_elaborate_binary_op_via_protocol(
     if is_generic_or_dyn {
         let outcome = {
             let qctx = ImplQueryContext::new(&elab.local_impl_overlay, &elab.mounted_named_impls)
-                            .with_caller_pkg(elab.pkg);
+                .with_caller_pkg(elab.pkg);
             let mut world = FcuPtcWorld::new(elab.pt.fcu);
             let mut adapter = FcuPtcAdapter::new(&elab.ptc, &mut world, elab.tid());
             let mut budget = TyBudget::default();
@@ -27924,7 +28030,7 @@ fn try_eval_comptime_bool(
             };
             let caps = build_lexical_capability_env(exec, elab, phase);
             let qctx = ImplQueryContext::new(&elab.local_impl_overlay, &elab.mounted_named_impls)
-                            .with_caller_pkg(elab.pkg);
+                .with_caller_pkg(elab.pkg);
             let mut world = FcuPtcWorld::new(elab.pt.fcu);
             let mut ptc_adapter = FcuPtcAdapter::new(&elab.ptc, &mut world, elab.tid());
             let mut budget = TyBudget::default();
@@ -28424,9 +28530,9 @@ fn is_type_provably_copy_rec(
         | TermData::AbiFunction { .. }
         | TermData::ComptimeFunction(_)
         | TermData::NormalFormFunction { .. } => true,
-        TermData::DomainMarker(_)
-        | TermData::Bound { .. }
-        | TermData::Hole { .. } => allow_any_wildcard(elab),
+        TermData::DomainMarker(_) | TermData::Bound { .. } | TermData::Hole { .. } => {
+            allow_any_wildcard(elab)
+        }
         TermData::FieldType { .. }
         | TermData::VariantFieldType { .. }
         | TermData::ComptimeCall { .. } => {
@@ -28621,7 +28727,7 @@ fn discharge_copy_trait(
         }
     }
     let qctx = ImplQueryContext::new(&elab.local_impl_overlay, &elab.mounted_named_impls)
-                            .with_caller_pkg(elab.pkg);
+        .with_caller_pkg(elab.pkg);
     let mut world = FcuPtcWorld::new(elab.pt.fcu);
     let mut ptc_adapter = FcuPtcAdapter::new(&elab.ptc, &mut world, elab.tid());
     let mut budget = TyBudget::default();
@@ -29929,7 +30035,7 @@ fn iteration_method(
     elab.pt
         .ensure_trait_impl_headers_for_term(trait_id, ty.core, exec);
     let qctx = ImplQueryContext::new(&elab.local_impl_overlay, &elab.mounted_named_impls)
-                            .with_caller_pkg(elab.pkg);
+        .with_caller_pkg(elab.pkg);
     let mut world = FcuPtcWorld::new(elab.pt.fcu);
     let mut ptc = FcuPtcAdapter::new(&elab.ptc, &mut world, elab.tid());
     let goal = TraitGoal::new(ty, trait_id, SmallVec::new(), phase);
@@ -30994,7 +31100,7 @@ fn check_view_argument(
     if let Some(protocol) = elab.pt.fcu.protocols.as_cell_trait {
         let caps = build_lexical_capability_env(exec, elab, QueryPhase::Runtime);
         let qctx = ImplQueryContext::new(&elab.local_impl_overlay, &elab.mounted_named_impls)
-                            .with_caller_pkg(elab.pkg);
+            .with_caller_pkg(elab.pkg);
         let mut world = FcuPtcWorld::new(elab.pt.fcu);
         let mut adapter = FcuPtcAdapter::new(&elab.ptc, &mut world, elab.tid());
         let goal = fcu_tyres::TraitGoal::new(ty, protocol, SmallVec::new(), QueryPhase::Runtime);
@@ -31320,8 +31426,7 @@ fn unify_expected_inner(
             let exp_is_unsafe =
                 matches!(elab.pool().view(expected.core), TermData::UnsafeFunction(_));
             let fnd_is_pure = matches!(elab.pool().view(signature), TermData::PureFunction(_));
-            let exp_is_pure =
-                matches!(elab.pool().view(expected.core), TermData::PureFunction(_));
+            let exp_is_pure = matches!(elab.pool().view(expected.core), TermData::PureFunction(_));
             if (!fnd_is_unsafe || exp_is_unsafe) && (!exp_is_pure || fnd_is_pure) {
                 let exp_sig = match elab.pool().view(expected.core) {
                     TermData::PureFunction(inner) | TermData::UnsafeFunction(inner) => inner,
@@ -32177,14 +32282,8 @@ fn unify_expected_inner(
                     }
                 }
                 (
-                    TermData::Nominal {
-                        decl: ed,
-                        args: ea,
-                    },
-                    TermData::Nominal {
-                        decl: fd,
-                        args: fa,
-                    },
+                    TermData::Nominal { decl: ed, args: ea },
+                    TermData::Nominal { decl: fd, args: fa },
                 ) if envs_compatible && ed == fd && ea.len() == fa.len() => {
                     let exp_vec: SmallVec<[TermId; 4]> = ea.into_iter().collect();
                     let fnd_vec: SmallVec<[TermId; 4]> = fa.into_iter().collect();
@@ -32211,14 +32310,10 @@ fn unify_expected_inner(
                 }
                 (
                     TermData::NormalForm {
-                        head: eh,
-                        args: ea,
-                        ..
+                        head: eh, args: ea, ..
                     },
                     TermData::NormalForm {
-                        head: fh,
-                        args: fa,
-                        ..
+                        head: fh, args: fa, ..
                     },
                 ) if envs_compatible && eh == fh && ea.len() == fa.len() => {
                     let exp_vec: SmallVec<[TermId; 4]> = ea.into_iter().collect();
@@ -33208,7 +33303,7 @@ fn probe_trait_member(
     };
     let tr_params = decode_param_decls(elab.pool(), tr_hdr.type_params);
     let qctx = ImplQueryContext::new(&elab.local_impl_overlay, &elab.mounted_named_impls)
-                            .with_caller_pkg(elab.pkg);
+        .with_caller_pkg(elab.pkg);
     let mut world = FcuPtcWorld::new(elab.pt.fcu);
     let mut ptc_adapter = FcuPtcAdapter::new(&elab.ptc, &mut world, elab.tid());
     let mut budget = TyBudget::default();
@@ -33238,7 +33333,7 @@ fn probe_trait_member(
             query_trait_args.push(elab.inf.meta_term(m));
         }
         let qctx2 = ImplQueryContext::new(&elab.local_impl_overlay, &elab.mounted_named_impls)
-                            .with_caller_pkg(elab.pkg);
+            .with_caller_pkg(elab.pkg);
         let mut world2 = FcuPtcWorld::new(elab.pt.fcu);
         let mut ptc_adapter2 = FcuPtcAdapter::new(&elab.ptc, &mut world2, elab.tid());
         let mut budget2 = TyBudget::default();
@@ -33301,7 +33396,7 @@ fn probe_trait_member(
                 let mut w2 = FcuPtcWorld::new(elab.pt.fcu);
                 let mut p2 = FcuPtcAdapter::new(&elab.ptc, &mut w2, tid);
                 let mut b2 = TyBudget::default();
-                let ok = unify_with_ptc(
+                let mut ok = unify_with_ptc(
                     &mut elab.inf,
                     pool,
                     tid,
@@ -33312,6 +33407,47 @@ fn probe_trait_member(
                     &mut b2,
                 )
                 .is_ok();
+                if ok {
+                    let decoded_clauses = fcu_tyres::decode_impl_clauses(elab.pool(), hdr.clauses);
+                    if !decoded_clauses.requirements.is_empty() {
+                        let frozen_args: SmallVec<[TermId; 4]> = p_metas
+                            .iter()
+                            .map(|&m| {
+                                fcu_tyres::freeze_type_ref(&elab.inf, pool, tid, m)
+                                    .map(|tr| tr.core)
+                                    .unwrap_or(TermId::ANY_TYPE)
+                            })
+                            .collect();
+                        for req in &decoded_clauses.requirements {
+                            if let fcu_tyres::ClauseItem::TypePred {
+                                pred,
+                                subject,
+                                expected,
+                            } = req
+                            {
+                                let s = if frozen_args.is_empty() {
+                                    *subject
+                                } else {
+                                    subst_term(pool, tid, *subject, 0, &frozen_args)
+                                };
+                                let pred_name = pool.sym_str(*pred);
+                                let satisfied =
+                                    match elab.pt.fcu.eval_builtin_type_predicate(pred_name, s) {
+                                        Some(actual) => actual == *expected,
+                                        None => {
+                                            use fcu_tyres::PtcOracle;
+                                            p2.prove_type_pred(s, pred_name, *expected, &mut b2)
+                                                == fcu_tyres::PtcDecision::Valid
+                                        }
+                                    };
+                                if !satisfied {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
                 elab.inf.rollback(cp);
                 if ok {
                     matched = Some(impl_decl);
@@ -33387,7 +33523,7 @@ fn require_qualified_trait(
     }
     let caps = build_lexical_capability_env(exec, elab, phase);
     let qctx = ImplQueryContext::new(&elab.local_impl_overlay, &elab.mounted_named_impls)
-                            .with_caller_pkg(elab.pkg);
+        .with_caller_pkg(elab.pkg);
     let mut world = FcuPtcWorld::new(elab.pt.fcu);
     let mut adapter = FcuPtcAdapter::new(&elab.ptc, &mut world, elab.tid());
     let goal = fcu_tyres::TraitGoal::new(subject, trait_decl, SmallVec::from_slice(args), phase);
@@ -33468,7 +33604,7 @@ pub(crate) fn find_specific_trait_method_for_receiver(
             }
         }
         let qctx_lex = ImplQueryContext::new(&elab.local_impl_overlay, &elab.mounted_named_impls)
-                            .with_caller_pkg(elab.pkg);
+            .with_caller_pkg(elab.pkg);
         let mut world_lex = FcuPtcWorld::new(elab.pt.fcu);
         let mut ptc_lex = FcuPtcAdapter::new(&elab.ptc, &mut world_lex, elab.tid());
         let mut budget_lex = TyBudget::default();
@@ -33490,7 +33626,7 @@ pub(crate) fn find_specific_trait_method_for_receiver(
     }
 
     let qctx = ImplQueryContext::new(&elab.local_impl_overlay, &elab.mounted_named_impls)
-                            .with_caller_pkg(elab.pkg);
+        .with_caller_pkg(elab.pkg);
     let mut world = FcuPtcWorld::new(elab.pt.fcu);
     let mut ptc_adapter = FcuPtcAdapter::new(&elab.ptc, &mut world, elab.tid());
     let mut budget = TyBudget::default();
@@ -33520,7 +33656,7 @@ pub(crate) fn find_specific_trait_method_for_receiver(
             query_trait_args.push(elab.inf.meta_term(m));
         }
         let qctx2 = ImplQueryContext::new(&elab.local_impl_overlay, &elab.mounted_named_impls)
-                            .with_caller_pkg(elab.pkg);
+            .with_caller_pkg(elab.pkg);
         let mut world2 = FcuPtcWorld::new(elab.pt.fcu);
         let mut ptc_adapter2 = FcuPtcAdapter::new(&elab.ptc, &mut world2, elab.tid());
         let mut budget2 = TyBudget::default();
@@ -33589,6 +33725,47 @@ pub(crate) fn find_specific_trait_method_for_receiver(
                     &mut b2,
                 )
                 .is_ok();
+                if ok {
+                    let decoded_clauses = fcu_tyres::decode_impl_clauses(elab.pool(), hdr.clauses);
+                    if !decoded_clauses.requirements.is_empty() {
+                        let frozen_args: SmallVec<[TermId; 4]> = p_metas
+                            .iter()
+                            .map(|&m| {
+                                fcu_tyres::freeze_type_ref(&elab.inf, pool, tid, m)
+                                    .map(|tr| tr.core)
+                                    .unwrap_or(TermId::ANY_TYPE)
+                            })
+                            .collect();
+                        for req in &decoded_clauses.requirements {
+                            if let fcu_tyres::ClauseItem::TypePred {
+                                pred,
+                                subject,
+                                expected,
+                            } = req
+                            {
+                                let s = if frozen_args.is_empty() {
+                                    *subject
+                                } else {
+                                    subst_term(pool, tid, *subject, 0, &frozen_args)
+                                };
+                                let pred_name = pool.sym_str(*pred);
+                                let satisfied =
+                                    match elab.pt.fcu.eval_builtin_type_predicate(pred_name, s) {
+                                        Some(actual) => actual == *expected,
+                                        None => {
+                                            use fcu_tyres::PtcOracle;
+                                            p2.prove_type_pred(s, pred_name, *expected, &mut b2)
+                                                == fcu_tyres::PtcDecision::Valid
+                                        }
+                                    };
+                                if !satisfied {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
                 if ok && !explicit_trait_args.is_empty() {
                     let decoded_clauses = fcu_tyres::decode_impl_clauses(elab.pool(), hdr.clauses);
                     if decoded_clauses.trait_args.len() < explicit_trait_args.len() {
@@ -33927,7 +34104,7 @@ fn elaborate_dyn_cast_for_trait(
             QueryPhase::Runtime
         };
         let qctx = ImplQueryContext::new(&elab.local_impl_overlay, &elab.mounted_named_impls)
-                            .with_caller_pkg(elab.pkg);
+            .with_caller_pkg(elab.pkg);
         let mut world = FcuPtcWorld::new(elab.pt.fcu);
         let mut adapter = FcuPtcAdapter::new(&elab.ptc, &mut world, elab.tid());
         let mut budget = TyBudget::default();
@@ -35057,14 +35234,16 @@ fn expr_projects_volatile_losing_provenance(
             _ => None,
         }
     };
-    let is_volatile_decl_or_field =
-        |exec: &FcuElabExecutor, elab: &mut UnitElab<'_, '_, '_>, decl: DeclId, field: Option<u32>| {
-            let _ = elab.pt.ensure_nominal_header(decl, exec);
-            if elab.pt.fcu.decls.is_nominal_volatile(decl) {
-                return true;
-            }
-            field.is_some_and(|fi| elab.pt.fcu.decls.is_field_volatile(elab.pool(), decl, fi))
-        };
+    let is_volatile_decl_or_field = |exec: &FcuElabExecutor,
+                                     elab: &mut UnitElab<'_, '_, '_>,
+                                     decl: DeclId,
+                                     field: Option<u32>| {
+        let _ = elab.pt.ensure_nominal_header(decl, exec);
+        if elab.pt.fcu.decls.is_nominal_volatile(decl) {
+            return true;
+        }
+        field.is_some_and(|fi| elab.pt.fcu.decls.is_field_volatile(elab.pool(), decl, fi))
+    };
 
     for _ in 0..32 {
         match elab.body.expr_view(expr) {
@@ -35599,7 +35778,11 @@ fn infer_open_instance_return_ty(
                 stack.push(computation);
                 for h in handlers.iter() {
                     for arm in h.arms() {
-                        push_pattern_exprs_for_effects(|p| body.pat_view(p), arm.pattern, &mut stack);
+                        push_pattern_exprs_for_effects(
+                            |p| body.pat_view(p),
+                            arm.pattern,
+                            &mut stack,
+                        );
                         stack.push(arm.guard);
                         stack.push(arm.body);
                     }
@@ -37161,7 +37344,11 @@ fn body_expr_may_exit_early(body: &body_ir::BodyIrBuilder, root: ExprId) -> bool
                 stack.push(computation);
                 for h in handlers.iter() {
                     for arm in h.arms() {
-                        push_pattern_exprs_for_effects(|p| body.pat_view(p), arm.pattern, &mut stack);
+                        push_pattern_exprs_for_effects(
+                            |p| body.pat_view(p),
+                            arm.pattern,
+                            &mut stack,
+                        );
                         stack.push(arm.guard);
                         stack.push(arm.body);
                     }
@@ -37327,7 +37514,10 @@ fn is_closure_body_provably_pure(
             ExprView::Function(declaration) | ExprView::FunctionInstance { declaration, .. } => {
                 fcu.decls.meta(declaration).is_some_and(|m| {
                     m.flags.contains(DeclFlags::IS_PURE) || m.flags.contains(DeclFlags::IS_COMPTIME)
-                }) || matches!(pool.view(body.expr_ty(callee_e).core), TermData::PureFunction(_))
+                }) || matches!(
+                    pool.view(body.expr_ty(callee_e).core),
+                    TermData::PureFunction(_)
+                )
             }
             ExprView::TraitMethod { member, .. } => fcu
                 .decls

@@ -1047,7 +1047,7 @@ impl Fcu {
                 .meta(decl)
                 .is_some_and(|m| m.kind == DeclKind::Trait)),
             "is_primitive" => matches!(view, TermData::Primitive(_)),
-            "is_integer" => matches!(
+            "is_integer" | "is_int" => matches!(
                 view,
                 TermData::Primitive(
                     Primitive::I8
@@ -1062,10 +1062,11 @@ impl Fcu {
                         | Primitive::U64
                         | Primitive::U128
                         | Primitive::Usize
+                        | Primitive::SizedInt { .. }
                         | Primitive::Integer
                 )
             ),
-            "is_signed_integer" => matches!(
+            "is_signed_integer" | "is_signed_int" | "is_signed" => matches!(
                 view,
                 TermData::Primitive(
                     Primitive::I8
@@ -1074,9 +1075,10 @@ impl Fcu {
                         | Primitive::I64
                         | Primitive::I128
                         | Primitive::Isize
+                        | Primitive::SizedInt { signed: true, .. }
                 )
             ),
-            "is_unsigned_integer" => matches!(
+            "is_unsigned_integer" | "is_unsigned_int" | "is_unsigned" => matches!(
                 view,
                 TermData::Primitive(
                     Primitive::U8
@@ -1085,6 +1087,7 @@ impl Fcu {
                         | Primitive::U64
                         | Primitive::U128
                         | Primitive::Usize
+                        | Primitive::SizedInt { signed: false, .. }
                 )
             ),
             "is_float" => matches!(

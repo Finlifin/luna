@@ -86,6 +86,10 @@ pub struct MemoryEffectOutput {
     pub clears_no_trap: bool,
     pub clears_no_free: bool,
     pub clears_no_sync: bool,
+    pub non_delegated_clears_no_free: bool,
+    pub non_delegated_clears_no_sync: bool,
+    pub trait_effect_forbids_sync: bool,
+    pub trait_effect_forbids_free: bool,
     pub may_abort_oom: bool,
     pub has_non_direct_effect: bool,
     pub has_dynamic_call: bool,
@@ -111,6 +115,10 @@ impl Default for MemoryEffectOutput {
             clears_no_trap: false,
             clears_no_free: false,
             clears_no_sync: false,
+            non_delegated_clears_no_free: false,
+            non_delegated_clears_no_sync: false,
+            trait_effect_forbids_sync: false,
+            trait_effect_forbids_free: false,
             may_abort_oom: false,
             has_non_direct_effect: false,
             has_dynamic_call: false,
@@ -1874,6 +1882,84 @@ struct MemoryVerifier<'a, 'fcu> {
     /// Active closure body `(param_idx, param_node)` + recorded effects during closure evaluation.
     active_closure_param_nodes_indexed: SmallVec<[(u32, ResourceNodeId); 4]>,
     active_closure_effects: Option<Vec<CallEffectItem>>,
+    declared_trait_effect: Option<SpecEffectAcc>,
+    declared_trait_effect_spec_decl: Option<DeclId>,
+    has_delegated_trait_effect_call: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SpecViewOrigin {
+    Param(u32),
+    RootRegion(MemoryRootKind),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SymbolicTraitEffectObligation {
+    trait_decl: DeclId,
+    effect_ord: u32,
+    subject: TermId,
+    arg_origins: SmallVec<[SmallVec<[SpecViewOrigin; 2]>; 3]>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct SpecEffectAcc {
+    footprints: SmallVec<[FootprintEntry; 4]>,
+    symbolic_effects: SmallVec<[SymbolicTraitEffectObligation; 4]>,
+    has_system: bool,
+}
+
+impl SpecEffectAcc {
+    fn empty() -> Self {
+        Self::default()
+    }
+
+    fn system() -> Self {
+        Self {
+            footprints: SmallVec::new(),
+            symbolic_effects: SmallVec::new(),
+            has_system: true,
+        }
+    }
+
+    fn push_origin(&mut self, kind: FootprintKind, origin: SpecViewOrigin) {
+        let fp = match origin {
+            SpecViewOrigin::Param(slot) => FootprintEntry {
+                kind,
+                root_kind: FootprintRootKind::Param,
+                slot,
+                field_or_target: FootprintEntry::WHOLE_SLOT,
+            },
+            SpecViewOrigin::RootRegion(root) => FootprintEntry {
+                kind,
+                root_kind: FootprintRootKind::RootRegion,
+                slot: root as u32,
+                field_or_target: FootprintEntry::WHOLE_SLOT,
+            },
+        };
+        if !self.footprints.contains(&fp) {
+            self.footprints.push(fp);
+        }
+    }
+
+    fn merge(&mut self, other: Self) {
+        if other.has_system {
+            self.has_system = true;
+            return;
+        }
+        if self.has_system {
+            return;
+        }
+        for fp in other.footprints {
+            if !self.footprints.contains(&fp) {
+                self.footprints.push(fp);
+            }
+        }
+        for sym in other.symbolic_effects {
+            if !self.symbolic_effects.contains(&sym) {
+                self.symbolic_effects.push(sym);
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3797,12 +3883,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     label,
                     source,
                 };
-                self.collect_allowed_outcomes_into_branch(
-                    state,
-                    expr,
-                    param_bindings,
-                    &mut branch,
-                );
+                self.collect_allowed_outcomes_into_branch(state, expr, param_bindings, &mut branch);
                 out.push(branch);
             }
         }
@@ -4034,7 +4115,8 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             footprints.push(fp);
                         }
                     }
-                    if !had_non_param_fp && (drop_summary.purity_tier as u8) < (PurityTier::P4 as u8)
+                    if !had_non_param_fp
+                        && (drop_summary.purity_tier as u8) < (PurityTier::P4 as u8)
                     {
                         unknown_impure_drop = true;
                     }
@@ -4078,13 +4160,10 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         let closure_captures_no_drop =
             if let ExprView::Closure { captures, .. } = self.body.expr_view(drop_expr) {
                 captures.iter().all(|cap| {
-                    self.body
-                        .locals
-                        .get(cap.binding.index())
-                        .is_some_and(|m| {
-                            self.provider.is_copy_type(self.pt, m.ty.core)
-                                || !self.provider.needs_drop_type(self.pt, m.ty.core)
-                        })
+                    self.body.locals.get(cap.binding.index()).is_some_and(|m| {
+                        self.provider.is_copy_type(self.pt, m.ty.core)
+                            || !self.provider.needs_drop_type(self.pt, m.ty.core)
+                    })
                 })
             } else {
                 false
@@ -4167,7 +4246,10 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     if drop_summary.flags.contains(VerifyFlags::MAY_ABORT_OOM) {
                         self.output.may_abort_oom = true;
                     }
-                    if drop_summary.flags.contains(VerifyFlags::HAS_TEXT_PROVENANCE) {
+                    if drop_summary
+                        .flags
+                        .contains(VerifyFlags::HAS_TEXT_PROVENANCE)
+                    {
                         self.output.has_callee_text_provenance = true;
                     }
                     let mut had_non_param_fp = false;
@@ -4231,7 +4313,8 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             self.record_footprint_guarded(fp, &state.path_facts, site);
                         }
                     }
-                    if !had_non_param_fp && (drop_summary.purity_tier as u8) < (PurityTier::P4 as u8)
+                    if !had_non_param_fp
+                        && (drop_summary.purity_tier as u8) < (PurityTier::P4 as u8)
                     {
                         unknown_impure_drop = true;
                     }
@@ -4279,10 +4362,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 .map(|sym| format!("`{}`", self.pt.fcu.pool.sym_str(sym)))
                 .unwrap_or_else(|| "value".to_string())
         } else {
-            format!(
-                "value of type `{}`",
-                self.format_type_short(obl.drop_ty)
-            )
+            format!("value of type `{}`", self.format_type_short(obl.drop_ty))
         };
         let primary_expr = if obl.expr.is_some() {
             obl.expr
@@ -6154,8 +6234,9 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         }
                     }
                     let cb_invals = self.closure_invalidations_of_expr(state, value);
-                    if let Some(slot) =
-                        state.local_closure_invalidations.get_mut(place.root.index())
+                    if let Some(slot) = state
+                        .local_closure_invalidations
+                        .get_mut(place.root.index())
                     {
                         match (slot, cb_invals) {
                             (Some(dst), Some(src)) => {
@@ -6621,7 +6702,8 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                     let gen_stale = d.generation != n.generation;
                                     let int_stale =
                                         has_slot_layout && n.interior_invalidation(d).is_some();
-                                    if d.explicit_handle || (n.reallocated && (gen_stale || int_stale))
+                                    if d.explicit_handle
+                                        || (n.reallocated && (gen_stale || int_stale))
                                     {
                                         self.check_dep_valid(state, d, expr);
                                     }
@@ -8591,7 +8673,10 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 let pre_state = state.clone();
                 let arm_pre_node_count = pre_state.nodes.len() as u32;
                 let mut saved_kills: SmallVec<
-                    [(DeclId, Option<SmallVec<[(ResourceNodeId, ArmInvalidationKind); 4]>>); 4],
+                    [(
+                        DeclId,
+                        Option<SmallVec<[(ResourceNodeId, ArmInvalidationKind); 4]>>,
+                    ); 4],
                 > = SmallVec::new();
                 let mut all_arm_kills: SmallVec<
                     [(ResourceNodeId, ArmInvalidationKind, ExprId); 4],
@@ -10311,8 +10396,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         // If `outcomes` is branch-structured (`self match { ... }`), every branch consistent with
         // `state.path_facts` must authorize this call projection (never borrow permission from
         // another branch such as a `null => f'drop_outcomes` arm!).
-        if let Some(CompactOutcomesRef::Unconditional { effect, .. }) =
-            self.body.contracts.outcomes
+        if let Some(CompactOutcomesRef::Unconditional { effect, .. }) = self.body.contracts.outcomes
         {
             let mut branches = Vec::new();
             let mut bindings = SmallVec::new();
@@ -10828,6 +10912,17 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 return DepSet::new();
             }
         };
+        let ground_trait_effect =
+            self.resolve_ground_trait_effect_contract(callee_expr, callee_decl, &contract);
+        let delegated_trait_effect_call = ground_trait_effect.is_none()
+            && !self.body.header.flags.contains(BodyFlags::PURE)
+            && self.matches_declared_symbolic_trait_effect(
+                state,
+                callee_expr,
+                callee_decl,
+                arg_deps,
+            );
+        let contract = ground_trait_effect.unwrap_or(contract);
 
         // Option (a) non-borrowing callable contract enforcement (Issue 0103 & 0121):
         // When passing a closure or function pointer to a callback parameter whose signature
@@ -10931,7 +11026,9 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         if !contract.flags.contains(VerifyFlags::NO_TRAP_OR_UNWIND) {
             self.output.clears_no_trap = true;
         }
-        if !has_poly_outcomes_param {
+        if delegated_trait_effect_call {
+            self.has_delegated_trait_effect_call = true;
+        } else if !has_poly_outcomes_param {
             if !contract.flags.contains(VerifyFlags::NO_FREE) {
                 self.output.clears_no_free = true;
             }
@@ -11627,7 +11724,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 entry.push(slot);
             }
         };
-        for fp in if ho_instantiated_effects {
+        for fp in if ho_instantiated_effects || delegated_trait_effect_call {
             &[][..]
         } else {
             contract.footprint.as_slice()
@@ -14764,8 +14861,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         branch_ty,
                         site,
                     );
-                } else if label.get().is_none()
-                    && scrutinee_deps.iter().any(|d| d.explicit_handle)
+                } else if label.get().is_none() && scrutinee_deps.iter().any(|d| d.explicit_handle)
                 {
                     let handle_deps: DepSet = scrutinee_deps
                         .iter()
@@ -14878,10 +14974,13 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 );
                 let saved_guard = self.guard_protected_nodes.len();
                 let scrut_loc = scrutinee_node.and_then(|(nid, _)| {
-                    state.nodes.get(nid.0 as usize).and_then(|n| match n.origin {
-                        ResourceOrigin::Local(loc) => Some(loc),
-                        _ => None,
-                    })
+                    state
+                        .nodes
+                        .get(nid.0 as usize)
+                        .and_then(|n| match n.origin {
+                            ResourceOrigin::Local(loc) => Some(loc),
+                            _ => None,
+                        })
                 });
                 self.push_guard_protected_for_pattern(
                     state,
@@ -16485,6 +16584,1196 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         }
     }
 
+    fn resolve_ground_trait_effect_contract(
+        &mut self,
+        callee_expr: ExprId,
+        callee_decl: DeclId,
+        base: &crate::CalleeContractView,
+    ) -> Option<crate::CalleeContractView> {
+        if callee_expr.is_none() || callee_expr.index() >= self.body.node_count() {
+            return None;
+        }
+        let sig_data = self.provider.resolve_decl_sig(self.pt, callee_decl)?;
+        let trait_effect_ord =
+            SignatureGuarantee::decode(self.pt.fcu.pool.extra_slice(sig_data.result_guarantees))
+                .find_map(|g| match g {
+                    SignatureGuarantee::TraitEffect(ord) => Some(ord),
+                    _ => None,
+                })?;
+
+        let (spec_decl, spec_type_args) =
+            self.resolve_trait_effect_spec_target(callee_expr, callee_decl, trait_effect_ord)?;
+
+        let mut visiting = FxHashSet::default();
+        let acc = self.eval_ground_spec_effect_fn(spec_decl, &spec_type_args, &mut visiting, 0);
+        if acc.has_system || !acc.symbolic_effects.is_empty() {
+            return None;
+        }
+
+        let mut refined = base.clone();
+        refined.footprint.clear();
+        for fp in &acc.footprints {
+            if !refined.footprint.contains(fp) {
+                refined.footprint.push(fp.clone());
+            }
+        }
+        let param_tys = crate::provider::inspect_fn_signature(self.pt.fcu, sig_data.sig).0;
+        let has_ptr_param = param_tys.iter().any(|&pt| {
+            matches!(
+                self.pt.fcu.pool.view(pt),
+                semantic_pool::TermData::Pointer(_)
+            )
+        });
+        let all_direct_param_mem = refined.footprint.iter().all(|fp| {
+            fp.kind == FootprintKind::Connect
+                || (fp.root_kind == FootprintRootKind::Param
+                    && !fp.field_or_target.is_deref_value()
+                    && fp.field_or_target != Projection::Interior
+                    && param_tys.get(fp.slot as usize).is_some_and(|&pt| {
+                        matches!(
+                            self.pt.fcu.pool.view(pt),
+                            semantic_pool::TermData::Pointer(inner)
+                                if !matches!(
+                                    self.pt.fcu.pool.view(inner),
+                                    semantic_pool::TermData::Pointer(_)
+                                )
+                        )
+                    }))
+        });
+
+        if refined.footprint.is_empty() {
+            refined.flags = refined
+                .flags
+                .with(VerifyFlags::IS_PURE)
+                .with(VerifyFlags::NO_SYNC)
+                .with(VerifyFlags::NO_FREE);
+            refined.purity_tier = PurityTier::P4;
+            refined.memory_effect = MemoryEffect::None;
+            for pc in &mut refined.param_contracts {
+                if pc.disposition == crate::AffineParamDisposition::BorrowMut {
+                    pc.disposition = crate::AffineParamDisposition::BorrowRead;
+                    pc.ptr_attrs |= PointerParamAttrs::READONLY;
+                }
+            }
+        } else if refined
+            .footprint
+            .iter()
+            .all(|fp| matches!(fp.kind, FootprintKind::Read))
+        {
+            refined.flags = refined
+                .flags
+                .with(VerifyFlags::NO_SYNC)
+                .with(VerifyFlags::NO_FREE);
+            refined.purity_tier = PurityTier::P2;
+            refined.memory_effect = if all_direct_param_mem && has_ptr_param {
+                MemoryEffect::ArgMemRead
+            } else {
+                MemoryEffect::ReadOnly
+            };
+            for pc in &mut refined.param_contracts {
+                if pc.disposition == crate::AffineParamDisposition::BorrowMut {
+                    pc.disposition = crate::AffineParamDisposition::BorrowRead;
+                    pc.ptr_attrs |= PointerParamAttrs::READONLY;
+                }
+            }
+        } else {
+            refined.purity_tier = PurityTier::P1;
+            refined.memory_effect = if all_direct_param_mem && has_ptr_param {
+                MemoryEffect::ArgMemReadWrite
+            } else {
+                MemoryEffect::Unknown
+            };
+        }
+        Some(refined)
+    }
+
+    fn resolve_trait_effect_spec_target(
+        &self,
+        callee_expr: ExprId,
+        callee_decl: DeclId,
+        trait_effect_ord: u32,
+    ) -> Option<(DeclId, SmallVec<[TermId; 4]>)> {
+        let fcu = self.pt.fcu;
+        let find_spec_in_parent = |trait_decl: DeclId,
+                                   impl_methods: &[u32],
+                                   fallback_parent: Option<DeclId>|
+         -> Option<DeclId> {
+            let tr_hdr = fcu.decls.traits.get(trait_decl.0)?;
+            let tr_member = DeclId(
+                *fcu.pool
+                    .extra_slice(tr_hdr.members)
+                    .get(trait_effect_ord as usize)?,
+            );
+            let name = fcu.decls.meta(tr_member)?.name;
+            if let Some(ov) = impl_methods
+                .iter()
+                .copied()
+                .map(DeclId)
+                .find(|&m| fcu.decls.meta(m).is_some_and(|meta| meta.name == name))
+            {
+                return Some(ov);
+            }
+            if let Some(parent) = fallback_parent {
+                let target_parent = fcu::OptDeclId::some(parent);
+                for raw_id in 0..fcu.decls.decl_count() {
+                    let cand = DeclId(raw_id);
+                    if fcu.decls.meta(cand).is_some_and(|m| {
+                        m.parent == target_parent
+                            && m.name == name
+                            && m.flags.contains(DeclFlags::IS_SPEC)
+                    }) {
+                        return Some(cand);
+                    }
+                }
+            }
+            Some(tr_member)
+        };
+
+        match self.body.expr_view(callee_expr) {
+            ExprView::TraitMethod {
+                interface,
+                interface_arguments,
+                subject,
+                ..
+            } => {
+                if !crate::provider::term_is_ground_for_trait_dispatch(fcu, subject.core, 0) {
+                    return None;
+                }
+                let iface_args: SmallVec<[TermId; 4]> = fcu
+                    .pool
+                    .term_slice(interface_arguments)
+                    .iter()
+                    .copied()
+                    .collect();
+                if !iface_args
+                    .iter()
+                    .all(|&a| crate::provider::term_is_ground_for_trait_dispatch(fcu, a, 0))
+                {
+                    return None;
+                }
+                let imp_decl = fcu.find_matching_trait_impl_with_args(
+                    interface,
+                    subject.core,
+                    &iface_args,
+                    &[],
+                    &[],
+                )?;
+                let imp = fcu.decls.impls.get(imp_decl.0)?;
+                let methods = fcu.pool.extra_slice(imp.methods);
+                let spec_decl = find_spec_in_parent(interface, methods, None)?;
+                let mut targs = SmallVec::new();
+                let spec_parent_kind = fcu
+                    .decls
+                    .meta(spec_decl)
+                    .and_then(|m| m.parent.get())
+                    .and_then(|p| fcu.decls.meta(p))
+                    .map(|pm| pm.kind);
+                if spec_parent_kind == Some(fcu::DeclKind::CodeGenerator) {
+                    targs.push(subject.core);
+                    targs.extend(iface_args);
+                } else if spec_parent_kind != Some(fcu::DeclKind::Trait)
+                    && !fcu_tyres::decode_param_decls(&fcu.pool, imp.type_params).is_empty()
+                {
+                    if let Some(matched) =
+                        Self::match_impl_type_args_for_subject(fcu, imp, subject.core, &iface_args)
+                    {
+                        targs = matched;
+                    } else {
+                        return None;
+                    }
+                }
+                Some((spec_decl, targs))
+            }
+            ExprView::Function(d) | ExprView::FunctionInstance { declaration: d, .. } => {
+                let raw_args: SmallVec<[TermId; 4]> = match self.body.expr_view(callee_expr) {
+                    ExprView::FunctionInstance { arguments, .. } => {
+                        fcu.pool.term_slice(arguments).iter().copied().collect()
+                    }
+                    _ => SmallVec::new(),
+                };
+                if !raw_args
+                    .iter()
+                    .all(|&a| crate::provider::term_is_ground_for_trait_dispatch(fcu, a, 0))
+                {
+                    return None;
+                }
+                let target = if d == callee_decl { d } else { callee_decl };
+                let meta = fcu.decls.meta(target)?;
+                let parent = meta.parent.get()?;
+                let pmeta = fcu.decls.meta(parent)?;
+                match pmeta.kind {
+                    fcu::DeclKind::Impl => {
+                        let imp = fcu.decls.impls.get(parent.0)?;
+                        let trait_decl = imp.trait_decl;
+                        if trait_decl.0 == DeclId::NONE_RAW {
+                            return None;
+                        }
+                        let methods = fcu.pool.extra_slice(imp.methods);
+                        let spec_decl = find_spec_in_parent(trait_decl, methods, None)?;
+                        let spec_is_trait_default = fcu
+                            .decls
+                            .meta(spec_decl)
+                            .and_then(|m| m.parent.get())
+                            .and_then(|p| fcu.decls.meta(p))
+                            .is_some_and(|pm| pm.kind == fcu::DeclKind::Trait);
+                        if spec_is_trait_default {
+                            return Some((spec_decl, SmallVec::new()));
+                        }
+                        let spec_tp_len = fcu
+                            .decls
+                            .sigs
+                            .get(spec_decl.0)
+                            .map(|s| fcu_tyres::decode_param_decls(&fcu.pool, s.type_params).len())
+                            .unwrap_or(0);
+                        let spec_args: SmallVec<[TermId; 4]> =
+                            raw_args.iter().copied().take(spec_tp_len).collect();
+                        if spec_tp_len > 0 && spec_args.len() < spec_tp_len {
+                            return None;
+                        }
+                        Some((spec_decl, spec_args))
+                    }
+                    fcu::DeclKind::CodeGenerator => {
+                        let mut trait_decl = None;
+                        for raw_id in 0..fcu.decls.decl_count() {
+                            if let Some(imp) = fcu.decls.impls.get(raw_id)
+                                && imp.trait_decl.0 != DeclId::NONE_RAW
+                                && fcu.pool.extra_slice(imp.methods).contains(&target.0)
+                            {
+                                trait_decl = Some(imp.trait_decl);
+                                break;
+                            }
+                        }
+                        let trait_decl = trait_decl?;
+                        let spec_decl = find_spec_in_parent(trait_decl, &[], Some(parent))?;
+                        if raw_args.is_empty() {
+                            return None;
+                        }
+                        Some((spec_decl, raw_args))
+                    }
+                    fcu::DeclKind::Trait => {
+                        let subject_ty = *raw_args.first()?;
+                        let iface_args: SmallVec<[TermId; 4]> =
+                            raw_args.iter().skip(1).copied().collect();
+                        let imp_decl = fcu.find_matching_trait_impl_with_args(
+                            parent,
+                            subject_ty,
+                            &iface_args,
+                            &[],
+                            &[],
+                        )?;
+                        let imp = fcu.decls.impls.get(imp_decl.0)?;
+                        let methods = fcu.pool.extra_slice(imp.methods);
+                        let spec_decl = find_spec_in_parent(parent, methods, None)?;
+                        let mut targs = SmallVec::new();
+                        let spec_parent_kind = fcu
+                            .decls
+                            .meta(spec_decl)
+                            .and_then(|m| m.parent.get())
+                            .and_then(|p| fcu.decls.meta(p))
+                            .map(|pm| pm.kind);
+                        if spec_parent_kind == Some(fcu::DeclKind::CodeGenerator) {
+                            targs.push(subject_ty);
+                            targs.extend(iface_args);
+                        } else if spec_parent_kind != Some(fcu::DeclKind::Trait)
+                            && !fcu_tyres::decode_param_decls(&fcu.pool, imp.type_params).is_empty()
+                        {
+                            if let Some(matched) = Self::match_impl_type_args_for_subject(
+                                fcu,
+                                imp,
+                                subject_ty,
+                                &iface_args,
+                            ) {
+                                targs = matched;
+                            } else {
+                                return None;
+                            }
+                        }
+                        Some((spec_decl, targs))
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn match_impl_type_args_for_subject(
+        fcu: &fcu::Fcu,
+        imp: &fcu::ImplHeaderData,
+        subject: TermId,
+        iface_args: &[TermId],
+    ) -> Option<SmallVec<[TermId; 4]>> {
+        let params = fcu_tyres::decode_param_decls(&fcu.pool, imp.type_params);
+        let mut bound: SmallVec<[Option<TermId>; 4]> = smallvec::smallvec![None; params.len()];
+        fn bind_pattern(
+            fcu: &fcu::Fcu,
+            pat: TermId,
+            actual: TermId,
+            bound: &mut [Option<TermId>],
+            depth: u32,
+        ) -> bool {
+            if depth > 12 {
+                return false;
+            }
+            match (fcu.pool.view(pat), fcu.pool.view(actual)) {
+                (semantic_pool::TermData::Bound { index, .. }, _) => {
+                    let idx = index as usize;
+                    if idx >= bound.len() {
+                        return false;
+                    }
+                    match bound[idx] {
+                        None => {
+                            bound[idx] = Some(actual);
+                            true
+                        }
+                        Some(prev) => prev == actual,
+                    }
+                }
+                (semantic_pool::TermData::Optional(p), semantic_pool::TermData::Optional(a))
+                | (semantic_pool::TermData::Pointer(p), semantic_pool::TermData::Pointer(a)) => {
+                    bind_pattern(fcu, p, a, bound, depth + 1)
+                }
+                (
+                    semantic_pool::TermData::ErrorResult {
+                        errors: pe,
+                        result: pr,
+                    },
+                    semantic_pool::TermData::ErrorResult {
+                        errors: ae,
+                        result: ar,
+                    },
+                ) => {
+                    pe.len() == ae.len()
+                        && bind_pattern(fcu, pr, ar, bound, depth + 1)
+                        && pe
+                            .iter()
+                            .zip(ae.iter())
+                            .all(|(&p, &a)| bind_pattern(fcu, p, a, bound, depth + 1))
+                }
+                (
+                    semantic_pool::TermData::Nominal { decl: pd, args: pa },
+                    semantic_pool::TermData::Nominal { decl: ad, args: aa },
+                ) => {
+                    pd == ad
+                        && pa.len() == aa.len()
+                        && pa
+                            .iter()
+                            .zip(aa.iter())
+                            .all(|(&p, &a)| bind_pattern(fcu, p, a, bound, depth + 1))
+                }
+                (
+                    semantic_pool::TermData::NormalForm {
+                        head: ph, args: pa, ..
+                    },
+                    semantic_pool::TermData::NormalForm {
+                        head: ah, args: aa, ..
+                    },
+                ) => {
+                    ph == ah
+                        && pa.len() == aa.len()
+                        && pa
+                            .iter()
+                            .zip(aa.iter())
+                            .all(|(&p, &a)| bind_pattern(fcu, p, a, bound, depth + 1))
+                }
+                (semantic_pool::TermData::Tuple(pa), semantic_pool::TermData::Tuple(aa)) => {
+                    pa.len() == aa.len()
+                        && pa
+                            .iter()
+                            .zip(aa.iter())
+                            .all(|(&p, &a)| bind_pattern(fcu, p, a, bound, depth + 1))
+                }
+                _ => pat == actual,
+            }
+        }
+        if !bind_pattern(fcu, imp.subject, subject, &mut bound, 0) {
+            return None;
+        }
+        let clauses = fcu_tyres::decode_impl_clauses(&fcu.pool, imp.clauses);
+        for (&pat_a, &act_a) in clauses.trait_args.iter().zip(iface_args.iter()) {
+            let _ = bind_pattern(fcu, pat_a, act_a, &mut bound, 0);
+        }
+        let mut out = SmallVec::with_capacity(params.len());
+        for slot in bound {
+            out.push(slot?);
+        }
+        Some(out)
+    }
+
+    fn eval_ground_spec_effect_fn(
+        &mut self,
+        spec_decl: DeclId,
+        type_args: &[TermId],
+        visiting: &mut FxHashSet<(DeclId, SmallVec<[TermId; 4]>)>,
+        depth: u32,
+    ) -> SpecEffectAcc {
+        if depth > 12 {
+            return SpecEffectAcc::system();
+        }
+        let key: (DeclId, SmallVec<[TermId; 4]>) = (spec_decl, type_args.into());
+        if !visiting.insert(key.clone()) {
+            // Recursive type cycle (e.g. recursive enum/struct): least fixed point adds no extra
+            // effect beyond non-recursive fields/arms.
+            return SpecEffectAcc::empty();
+        }
+        let parent_is_cg = self
+            .pt
+            .fcu
+            .decls
+            .meta(spec_decl)
+            .and_then(|m| m.parent.get())
+            .and_then(|p| self.pt.fcu.decls.meta(p))
+            .is_some_and(|pm| pm.kind == fcu::DeclKind::CodeGenerator);
+        let body_opt = if !type_args.is_empty() || parent_is_cg {
+            self.provider
+                .specialized_spec_body(self.pt, spec_decl, type_args)
+        } else {
+            self.provider
+                .body_for(self.pt, VerifyKey::Decl(spec_decl))
+                .ok()
+                .flatten()
+        };
+        let Some(body_arc) = body_opt else {
+            visiting.remove(&key);
+            return SpecEffectAcc::system();
+        };
+        let spec_body = body_arc.as_ref().as_ref();
+        let mut local_effects: FxHashMap<LocalIdx, SpecEffectAcc> = FxHashMap::default();
+        let mut local_origins: FxHashMap<LocalIdx, SmallVec<[SpecViewOrigin; 2]>> =
+            FxHashMap::default();
+        for (i, loc) in spec_body.locals.iter().enumerate() {
+            if loc.flags.contains(body_ir::LocalFlags::PARAM) {
+                local_origins.insert(
+                    LocalIdx(i as u32),
+                    smallvec::smallvec![SpecViewOrigin::Param(i as u32)],
+                );
+            }
+        }
+        let res = self.eval_spec_effect_expr(
+            spec_body,
+            spec_body.root,
+            &mut local_effects,
+            &mut local_origins,
+            visiting,
+            depth,
+        );
+        visiting.remove(&key);
+        res
+    }
+
+    fn resolve_spec_view_origins(
+        &self,
+        spec_body: BodyIrRef<'_>,
+        expr: ExprId,
+        local_origins: &FxHashMap<LocalIdx, SmallVec<[SpecViewOrigin; 2]>>,
+        depth: u32,
+    ) -> Option<SmallVec<[SpecViewOrigin; 2]>> {
+        if depth > 16 || expr.is_none() || expr.index() >= spec_body.node_count() {
+            return None;
+        }
+        match spec_body.expr_view(expr) {
+            ExprView::Local(l) => local_origins.get(&l).cloned(),
+            ExprView::MemoryViewRoot(r) => Some(smallvec::smallvec![SpecViewOrigin::RootRegion(r)]),
+            ExprView::LitSym(sym) => MemoryRootKind::from_symbol(self.pt.fcu.pool.sym_str(sym))
+                .map(|r| smallvec::smallvec![SpecViewOrigin::RootRegion(r)]),
+            ExprView::Block { statements, result } if statements.is_empty() => {
+                self.resolve_spec_view_origins(spec_body, result, local_origins, depth + 1)
+            }
+            ExprView::ReadPtr(inner)
+            | ExprView::AddressOf(inner)
+            | ExprView::UnsafeScope(inner)
+            | ExprView::Field { value: inner, .. }
+            | ExprView::PtrField { pointer: inner, .. }
+            | ExprView::AnonField { value: inner, .. }
+            | ExprView::PtrAnonField { pointer: inner, .. }
+            | ExprView::NamedField { value: inner, .. }
+            | ExprView::MemSpecUnary { operand: inner, .. } => {
+                self.resolve_spec_view_origins(spec_body, inner, local_origins, depth + 1)
+            }
+            ExprView::Tuple(items) | ExprView::MemViewUnion(items) | ExprView::Array(items) => {
+                let mut out = SmallVec::new();
+                for it in items.iter() {
+                    let sub =
+                        self.resolve_spec_view_origins(spec_body, it, local_origins, depth + 1)?;
+                    for o in sub {
+                        if !out.contains(&o) {
+                            out.push(o);
+                        }
+                    }
+                }
+                Some(out)
+            }
+            ExprView::Call {
+                callee, arguments, ..
+            } => {
+                let args: SmallVec<[ExprId; 4]> = arguments.iter().map(|a| a.value).collect();
+                self.resolve_spec_view_call_origins(spec_body, callee, &args, local_origins, depth)
+            }
+            ExprView::CallSimple { callee, arguments } => {
+                let args: SmallVec<[ExprId; 4]> = arguments.iter().collect();
+                self.resolve_spec_view_call_origins(spec_body, callee, &args, local_origins, depth)
+            }
+            ExprView::Intrinsic {
+                family,
+                variant,
+                binding,
+                inputs,
+            } => {
+                let canon_name = if binding.is_some() || family == DeclId(0x4249_4C54) {
+                    self.pt
+                        .fcu
+                        .pool
+                        .try_sym_str(semantic_pool::SymId(variant))
+                        .unwrap_or("")
+                } else {
+                    ""
+                };
+                let op_short = canon_name.rsplit('.').next().unwrap_or(canon_name);
+                let target_arg = match op_short {
+                    "field_ptr" | "ptr_add" | "ptr_offset" | "ptr_sub" | "cast_ptr" | "as_ptr"
+                    | "as_mut_ptr" => inputs.iter().next(),
+                    "observe_variant_field_ptr" | "enum_variant_field_ptr" => inputs.iter().nth(1),
+                    _ => None,
+                };
+                target_arg.and_then(|a| {
+                    self.resolve_spec_view_origins(spec_body, a, local_origins, depth + 1)
+                })
+            }
+            _ => None,
+        }
+    }
+
+    fn resolve_spec_view_call_origins(
+        &self,
+        spec_body: BodyIrRef<'_>,
+        callee: ExprId,
+        args: &[ExprId],
+        local_origins: &FxHashMap<LocalIdx, SmallVec<[SpecViewOrigin; 2]>>,
+        depth: u32,
+    ) -> Option<SmallVec<[SpecViewOrigin; 2]>> {
+        let callee_decl = match spec_body.expr_view(callee) {
+            ExprView::Function(d) | ExprView::FunctionInstance { declaration: d, .. } => Some(d),
+            ExprView::TraitMethod { member, .. } => Some(member),
+            _ => None,
+        };
+        let cname = callee_decl
+            .and_then(|d| self.pt.fcu.decls.meta(d))
+            .map(|m| self.pt.fcu.pool.sym_str(m.name));
+        match cname {
+            Some("field_ptr" | "as_ptr" | "as_mut_ptr" | "ptr_add" | "cast_ptr") => {
+                args.first().and_then(|&a| {
+                    self.resolve_spec_view_origins(spec_body, a, local_origins, depth + 1)
+                })
+            }
+            Some("observe_variant_field_ptr" | "enum_variant_field_ptr") => {
+                args.get(1).and_then(|&a| {
+                    self.resolve_spec_view_origins(spec_body, a, local_origins, depth + 1)
+                })
+            }
+            Some("empty_view" | "mem_empty_view") => Some(SmallVec::new()),
+            Some("union_view") => {
+                let mut out = SmallVec::new();
+                for &a in args {
+                    let sub =
+                        self.resolve_spec_view_origins(spec_body, a, local_origins, depth + 1)?;
+                    for o in sub {
+                        if !out.contains(&o) {
+                            out.push(o);
+                        }
+                    }
+                }
+                Some(out)
+            }
+            _ => None,
+        }
+    }
+
+    fn bind_spec_pat_origins(
+        spec_body: BodyIrRef<'_>,
+        pat: PatId,
+        origins: &SmallVec<[SpecViewOrigin; 2]>,
+        local_origins: &mut FxHashMap<LocalIdx, SmallVec<[SpecViewOrigin; 2]>>,
+    ) {
+        if pat.is_none() || pat.index() >= spec_body.patterns.len() {
+            return;
+        }
+        match spec_body.pat_view(pat) {
+            PatView::Binding { local, inner, .. } => {
+                local_origins.insert(local, origins.clone());
+                if inner.is_some() {
+                    Self::bind_spec_pat_origins(spec_body, inner, origins, local_origins);
+                }
+            }
+            PatView::OptionalPresent(inner)
+            | PatView::ErrorResult { inner, .. }
+            | PatView::Observe { inner, .. }
+            | PatView::Remap { pattern: inner, .. }
+            | PatView::Guard { pattern: inner, .. } => {
+                Self::bind_spec_pat_origins(spec_body, inner, origins, local_origins);
+            }
+            PatView::Tuple(fields)
+            | PatView::Variant { fields, .. }
+            | PatView::Record { fields, .. }
+            | PatView::Or(fields) => {
+                for f in fields.iter() {
+                    Self::bind_spec_pat_origins(spec_body, f, origins, local_origins);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn eval_spec_effect_expr(
+        &mut self,
+        spec_body: BodyIrRef<'_>,
+        expr: ExprId,
+        local_effects: &mut FxHashMap<LocalIdx, SpecEffectAcc>,
+        local_origins: &mut FxHashMap<LocalIdx, SmallVec<[SpecViewOrigin; 2]>>,
+        visiting: &mut FxHashSet<(DeclId, SmallVec<[TermId; 4]>)>,
+        depth: u32,
+    ) -> SpecEffectAcc {
+        if depth > 24 || expr.is_none() || expr.index() >= spec_body.node_count() {
+            return SpecEffectAcc::system();
+        }
+        match spec_body.expr_view(expr) {
+            ExprView::Block { statements, result } | ExprView::CallPrep { statements, result } => {
+                let mut acc = SpecEffectAcc::empty();
+                for stmt in statements.iter() {
+                    let sub = self.eval_spec_effect_expr(
+                        spec_body,
+                        stmt,
+                        local_effects,
+                        local_origins,
+                        visiting,
+                        depth + 1,
+                    );
+                    if sub.has_system
+                        || !sub.footprints.is_empty()
+                        || !sub.symbolic_effects.is_empty()
+                        || spec_body.ty(stmt).core == TermId::MEMORY_EFFECT
+                        || matches!(spec_body.expr_view(stmt), ExprView::Return(_))
+                    {
+                        acc.merge(sub);
+                    }
+                }
+                if result.is_some() {
+                    let sub = self.eval_spec_effect_expr(
+                        spec_body,
+                        result,
+                        local_effects,
+                        local_origins,
+                        visiting,
+                        depth + 1,
+                    );
+                    if sub.has_system
+                        || !sub.footprints.is_empty()
+                        || !sub.symbolic_effects.is_empty()
+                        || spec_body.ty(result).core == TermId::MEMORY_EFFECT
+                        || matches!(spec_body.expr_view(result), ExprView::Return(_))
+                    {
+                        acc.merge(sub);
+                    }
+                }
+                acc
+            }
+            ExprView::Let { binding, value } => {
+                if spec_body.ty(value).core == TermId::MEMORY_EFFECT {
+                    let eff = self.eval_spec_effect_expr(
+                        spec_body,
+                        value,
+                        local_effects,
+                        local_origins,
+                        visiting,
+                        depth + 1,
+                    );
+                    local_effects.insert(binding, eff);
+                } else if let Some(orig) =
+                    self.resolve_spec_view_origins(spec_body, value, local_origins, 0)
+                {
+                    local_origins.insert(binding, orig);
+                }
+                SpecEffectAcc::empty()
+            }
+            ExprView::AssignLocal { root, value } => {
+                if spec_body.ty(value).core == TermId::MEMORY_EFFECT {
+                    let eff = self.eval_spec_effect_expr(
+                        spec_body,
+                        value,
+                        local_effects,
+                        local_origins,
+                        visiting,
+                        depth + 1,
+                    );
+                    local_effects.insert(root, eff);
+                } else if let Some(orig) =
+                    self.resolve_spec_view_origins(spec_body, value, local_origins, 0)
+                {
+                    local_origins.insert(root, orig);
+                }
+                SpecEffectAcc::empty()
+            }
+            ExprView::Discard(v) | ExprView::Return(v) | ExprView::UnsafeScope(v) => self
+                .eval_spec_effect_expr(
+                    spec_body,
+                    v,
+                    local_effects,
+                    local_origins,
+                    visiting,
+                    depth + 1,
+                ),
+            ExprView::Unit
+            | ExprView::LitBool(_)
+            | ExprView::LitI64(_)
+            | ExprView::LitU64(_)
+            | ExprView::LitSym(_)
+            | ExprView::LitStr(_)
+            | ExprView::LitTerm(_)
+            | ExprView::TypeValue(_)
+            | ExprView::ComptimeValue(_)
+            | ExprView::StagedValue(_) => SpecEffectAcc::empty(),
+            ExprView::Local(l) => local_effects
+                .get(&l)
+                .cloned()
+                .unwrap_or_else(SpecEffectAcc::system),
+            ExprView::MemEffectJoin(l, r) | ExprView::And(l, r) => {
+                let mut acc = self.eval_spec_effect_expr(
+                    spec_body,
+                    l,
+                    local_effects,
+                    local_origins,
+                    visiting,
+                    depth + 1,
+                );
+                acc.merge(self.eval_spec_effect_expr(
+                    spec_body,
+                    r,
+                    local_effects,
+                    local_origins,
+                    visiting,
+                    depth + 1,
+                ));
+                acc
+            }
+            ExprView::MemEffectAtomic { kind, view, .. } => match kind {
+                AtomicMemoryEffectKind::Empty => SpecEffectAcc::empty(),
+                AtomicMemoryEffectKind::System => SpecEffectAcc::system(),
+                _ => {
+                    let fk = match kind {
+                        AtomicMemoryEffectKind::Read => FootprintKind::Read,
+                        AtomicMemoryEffectKind::Write => FootprintKind::Write,
+                        AtomicMemoryEffectKind::Kill => FootprintKind::Kill,
+                        AtomicMemoryEffectKind::Move => FootprintKind::Move,
+                        AtomicMemoryEffectKind::Connect => FootprintKind::Connect,
+                        AtomicMemoryEffectKind::System | AtomicMemoryEffectKind::Empty => {
+                            unreachable!()
+                        }
+                    };
+                    let Some(origins) =
+                        self.resolve_spec_view_origins(spec_body, view, local_origins, 0)
+                    else {
+                        return SpecEffectAcc::system();
+                    };
+                    let mut acc = SpecEffectAcc::empty();
+                    for o in origins {
+                        acc.push_origin(fk, o);
+                    }
+                    acc
+                }
+            },
+            ExprView::If {
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                let mut acc = SpecEffectAcc::empty();
+                if then_branch.is_some() {
+                    let mut le = local_effects.clone();
+                    let mut lo = local_origins.clone();
+                    acc.merge(self.eval_spec_effect_expr(
+                        spec_body,
+                        then_branch,
+                        &mut le,
+                        &mut lo,
+                        visiting,
+                        depth + 1,
+                    ));
+                    for (k, v) in le {
+                        local_effects
+                            .entry(k)
+                            .or_insert_with(SpecEffectAcc::empty)
+                            .merge(v);
+                    }
+                    for (k, vs) in lo {
+                        let entry = local_origins.entry(k).or_default();
+                        for o in vs {
+                            if !entry.contains(&o) {
+                                entry.push(o);
+                            }
+                        }
+                    }
+                }
+                if else_branch.is_some() {
+                    let mut le = local_effects.clone();
+                    let mut lo = local_origins.clone();
+                    acc.merge(self.eval_spec_effect_expr(
+                        spec_body,
+                        else_branch,
+                        &mut le,
+                        &mut lo,
+                        visiting,
+                        depth + 1,
+                    ));
+                    for (k, v) in le {
+                        local_effects
+                            .entry(k)
+                            .or_insert_with(SpecEffectAcc::empty)
+                            .merge(v);
+                    }
+                    for (k, vs) in lo {
+                        let entry = local_origins.entry(k).or_default();
+                        for o in vs {
+                            if !entry.contains(&o) {
+                                entry.push(o);
+                            }
+                        }
+                    }
+                }
+                acc
+            }
+            ExprView::Match {
+                value, arms_raw, ..
+            } => {
+                let val_origins = self
+                    .resolve_spec_view_origins(spec_body, value, local_origins, 0)
+                    .unwrap_or_default();
+                let mut acc = SpecEffectAcc::empty();
+                for arm in ExprView::match_arms(arms_raw) {
+                    let mut arm_effects = local_effects.clone();
+                    let mut arm_origins = local_origins.clone();
+                    if !val_origins.is_empty() {
+                        Self::bind_spec_pat_origins(
+                            spec_body,
+                            arm.pattern,
+                            &val_origins,
+                            &mut arm_origins,
+                        );
+                    }
+                    acc.merge(self.eval_spec_effect_expr(
+                        spec_body,
+                        arm.body,
+                        &mut arm_effects,
+                        &mut arm_origins,
+                        visiting,
+                        depth + 1,
+                    ));
+                    for (k, v) in arm_effects {
+                        local_effects
+                            .entry(k)
+                            .or_insert_with(SpecEffectAcc::empty)
+                            .merge(v);
+                    }
+                    for (k, vs) in arm_origins {
+                        let entry = local_origins.entry(k).or_default();
+                        for o in vs {
+                            if !entry.contains(&o) {
+                                entry.push(o);
+                            }
+                        }
+                    }
+                }
+                acc
+            }
+            ExprView::Call {
+                callee, arguments, ..
+            } => {
+                let args: SmallVec<[ExprId; 4]> = arguments.iter().map(|a| a.value).collect();
+                self.eval_spec_effect_call(
+                    spec_body,
+                    callee,
+                    &args,
+                    local_origins,
+                    visiting,
+                    depth + 1,
+                )
+            }
+            ExprView::CallSimple { callee, arguments } => {
+                let args: SmallVec<[ExprId; 4]> = arguments.iter().collect();
+                self.eval_spec_effect_call(
+                    spec_body,
+                    callee,
+                    &args,
+                    local_origins,
+                    visiting,
+                    depth + 1,
+                )
+            }
+            _ => SpecEffectAcc::system(),
+        }
+    }
+
+    fn eval_spec_effect_call(
+        &mut self,
+        spec_body: BodyIrRef<'_>,
+        callee: ExprId,
+        args: &[ExprId],
+        local_origins: &FxHashMap<LocalIdx, SmallVec<[SpecViewOrigin; 2]>>,
+        visiting: &mut FxHashSet<(DeclId, SmallVec<[TermId; 4]>)>,
+        depth: u32,
+    ) -> SpecEffectAcc {
+        let fcu = self.pt.fcu;
+        // 1. Built-in `verification` atomic effect constructors (`read`, `write`, `modify`, ...).
+        let direct_decl = match spec_body.expr_view(callee) {
+            ExprView::Function(d) | ExprView::FunctionInstance { declaration: d, .. } => Some(d),
+            _ => None,
+        };
+        if let Some(d) = direct_decl
+            && let Some(meta) = fcu.decls.meta(d)
+            && fcu
+                .protocols
+                .builtin_implementation_packages
+                .contains(&meta.pkg)
+        {
+            match fcu.pool.sym_str(meta.name) {
+                "empty_effect" | "mem_empty_eff" => return SpecEffectAcc::empty(),
+                "system" | "mem_system_eff" => return SpecEffectAcc::system(),
+                "read" | "mem_read_eff" => {
+                    let mut acc = SpecEffectAcc::empty();
+                    for &a in args {
+                        let Some(origs) =
+                            self.resolve_spec_view_origins(spec_body, a, local_origins, 0)
+                        else {
+                            return SpecEffectAcc::system();
+                        };
+                        for o in origs {
+                            acc.push_origin(FootprintKind::Read, o);
+                        }
+                    }
+                    return acc;
+                }
+                "write" | "mem_write_eff" => {
+                    let mut acc = SpecEffectAcc::empty();
+                    for &a in args {
+                        let Some(origs) =
+                            self.resolve_spec_view_origins(spec_body, a, local_origins, 0)
+                        else {
+                            return SpecEffectAcc::system();
+                        };
+                        for o in origs {
+                            acc.push_origin(FootprintKind::Write, o);
+                        }
+                    }
+                    return acc;
+                }
+                "modify" | "mem_modify_eff" => {
+                    let mut acc = SpecEffectAcc::empty();
+                    for &a in args {
+                        let Some(origs) =
+                            self.resolve_spec_view_origins(spec_body, a, local_origins, 0)
+                        else {
+                            return SpecEffectAcc::system();
+                        };
+                        for o in origs {
+                            acc.push_origin(FootprintKind::Read, o);
+                            acc.push_origin(FootprintKind::Write, o);
+                        }
+                    }
+                    return acc;
+                }
+                "kill" | "mem_kill_eff" => {
+                    let mut acc = SpecEffectAcc::empty();
+                    for &a in args {
+                        let Some(origs) =
+                            self.resolve_spec_view_origins(spec_body, a, local_origins, 0)
+                        else {
+                            return SpecEffectAcc::system();
+                        };
+                        for o in origs {
+                            acc.push_origin(FootprintKind::Kill, o);
+                        }
+                    }
+                    return acc;
+                }
+                _ => {}
+            }
+        }
+
+        // 2. Recursive call to another `spec fn -> MemoryEffect` (e.g. `fty.as(Eq).eq_effect(...)`).
+        let (sub_decl, sub_type_args): (DeclId, SmallVec<[TermId; 4]>) = match spec_body
+            .expr_view(callee)
+        {
+            ExprView::TraitMethod {
+                interface,
+                member,
+                interface_arguments,
+                subject,
+                ..
+            } => {
+                let iface_args: SmallVec<[TermId; 4]> = fcu
+                    .pool
+                    .term_slice(interface_arguments)
+                    .iter()
+                    .copied()
+                    .collect();
+                let is_ground =
+                    crate::provider::term_is_ground_for_trait_dispatch(fcu, subject.core, 0)
+                        && iface_args.iter().all(|&a| {
+                            crate::provider::term_is_ground_for_trait_dispatch(fcu, a, 0)
+                        });
+                if !is_ground {
+                    // Record symbolic polymorphic `TraitEffect` delegation (e.g.
+                    // `T.as(Eq).eq_effect(left, right)`) for verifying generic impls without
+                    // collapsing to `system()`. Ground callers still fail closed on non-empty
+                    // `symbolic_effects`.
+                    let Some(tr_hdr) = fcu.decls.traits.get(interface.0) else {
+                        return SpecEffectAcc::system();
+                    };
+                    let Some(ord) = fcu
+                        .pool
+                        .extra_slice(tr_hdr.members)
+                        .iter()
+                        .position(|&m| m == member.0)
+                    else {
+                        return SpecEffectAcc::system();
+                    };
+                    if !fcu
+                        .decls
+                        .meta(member)
+                        .is_some_and(|m| m.flags.contains(DeclFlags::IS_SPEC))
+                    {
+                        return SpecEffectAcc::system();
+                    }
+                    let mut arg_origins = SmallVec::with_capacity(args.len());
+                    for &a in args {
+                        let Some(origs) =
+                            self.resolve_spec_view_origins(spec_body, a, local_origins, 0)
+                        else {
+                            return SpecEffectAcc::system();
+                        };
+                        arg_origins.push(origs);
+                    }
+                    let mut acc = SpecEffectAcc::empty();
+                    acc.symbolic_effects.push(SymbolicTraitEffectObligation {
+                        trait_decl: interface,
+                        effect_ord: ord as u32,
+                        subject: subject.core,
+                        arg_origins,
+                    });
+                    return acc;
+                }
+                let Some(member_name) = fcu.decls.meta(member).map(|m| m.name) else {
+                    return SpecEffectAcc::system();
+                };
+                let Some(imp_decl) = fcu.find_matching_trait_impl_with_args(
+                    interface,
+                    subject.core,
+                    &iface_args,
+                    &[],
+                    &[],
+                ) else {
+                    return SpecEffectAcc::system();
+                };
+                let Some(imp) = fcu.decls.impls.get(imp_decl.0) else {
+                    return SpecEffectAcc::system();
+                };
+                let ov = fcu
+                    .pool
+                    .extra_slice(imp.methods)
+                    .iter()
+                    .copied()
+                    .map(DeclId)
+                    .find(|&m| {
+                        fcu.decls
+                            .meta(m)
+                            .is_some_and(|meta| meta.name == member_name)
+                    })
+                    .unwrap_or(member);
+                let mut targs = SmallVec::new();
+                let ov_parent_kind = fcu
+                    .decls
+                    .meta(ov)
+                    .and_then(|m| m.parent.get())
+                    .and_then(|p| fcu.decls.meta(p))
+                    .map(|pm| pm.kind);
+                if ov_parent_kind == Some(fcu::DeclKind::CodeGenerator) {
+                    targs.push(subject.core);
+                    targs.extend(iface_args);
+                } else if ov != member
+                    && ov_parent_kind != Some(fcu::DeclKind::Trait)
+                    && !fcu_tyres::decode_param_decls(&fcu.pool, imp.type_params).is_empty()
+                {
+                    let Some(matched) =
+                        Self::match_impl_type_args_for_subject(fcu, imp, subject.core, &iface_args)
+                    else {
+                        return SpecEffectAcc::system();
+                    };
+                    targs = matched;
+                }
+                (ov, targs)
+            }
+            ExprView::Function(d) => {
+                if !fcu
+                    .decls
+                    .meta(d)
+                    .is_some_and(|m| m.flags.contains(DeclFlags::IS_SPEC))
+                {
+                    return SpecEffectAcc::system();
+                }
+                (d, SmallVec::new())
+            }
+            ExprView::FunctionInstance {
+                declaration: d,
+                arguments,
+            } => {
+                if !fcu
+                    .decls
+                    .meta(d)
+                    .is_some_and(|m| m.flags.contains(DeclFlags::IS_SPEC))
+                {
+                    return SpecEffectAcc::system();
+                }
+                let targs: SmallVec<[TermId; 4]> =
+                    fcu.pool.term_slice(arguments).iter().copied().collect();
+                if !targs
+                    .iter()
+                    .all(|&a| crate::provider::term_is_ground_for_trait_dispatch(fcu, a, 0))
+                {
+                    return SpecEffectAcc::system();
+                }
+                (d, targs)
+            }
+            _ => return SpecEffectAcc::system(),
+        };
+
+        let sub_acc = self.eval_ground_spec_effect_fn(sub_decl, &sub_type_args, visiting, depth);
+        if sub_acc.has_system {
+            return SpecEffectAcc::system();
+        }
+        let mut relocated = SpecEffectAcc::empty();
+        for fp in sub_acc.footprints {
+            match fp.root_kind {
+                FootprintRootKind::Param => {
+                    let Some(&arg_e) = args.get(fp.slot as usize) else {
+                        return SpecEffectAcc::system();
+                    };
+                    let Some(origs) =
+                        self.resolve_spec_view_origins(spec_body, arg_e, local_origins, 0)
+                    else {
+                        return SpecEffectAcc::system();
+                    };
+                    for o in origs {
+                        relocated.push_origin(fp.kind, o);
+                    }
+                }
+                _ => {
+                    if !relocated.footprints.contains(&fp) {
+                        relocated.footprints.push(fp);
+                    }
+                }
+            }
+        }
+        relocated
+    }
+
     fn trait_view_accesses(
         &mut self,
         ordinal: u32,
@@ -16560,9 +17849,9 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         work.extend(arguments.iter());
                     }
                 }
-                ExprView::Call { callee, arguments, .. }
-                    if body.ty(e).core == TermId::MEMORY_VIEW =>
-                {
+                ExprView::Call {
+                    callee, arguments, ..
+                } if body.ty(e).core == TermId::MEMORY_VIEW => {
                     let args = view_call_args(body, e);
                     if let Some(items) =
                         self.view_arguments(body, e, callee, &args, &mut ViewMemo::default())
@@ -17236,9 +18525,393 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         }
     }
 
+    fn init_declared_trait_effect(&mut self) {
+        let fcu = self.pt.fcu;
+        let decl = self.body.header.decl;
+        let Some(meta) = fcu.decls.meta(decl) else {
+            return;
+        };
+        let Some(parent) = meta.parent.get() else {
+            return;
+        };
+        let Some(pmeta) = fcu.decls.meta(parent) else {
+            return;
+        };
+        match pmeta.kind {
+            fcu::DeclKind::Trait => {
+                let Some(sig) = self.provider.resolve_decl_sig(self.pt, decl) else {
+                    return;
+                };
+                let words = fcu.pool.extra_slice(sig.result_guarantees);
+                let Some(ord) = SignatureGuarantee::decode(words).find_map(|g| match g {
+                    SignatureGuarantee::TraitEffect(o) => Some(o),
+                    _ => None,
+                }) else {
+                    return;
+                };
+                let Some(tr_hdr) = fcu.decls.traits.get(parent.0) else {
+                    return;
+                };
+                let mut acc = SpecEffectAcc::empty();
+                for g in SignatureGuarantee::decode(words) {
+                    if let Some(fp) = FootprintEntry::from_guarantee(g)
+                        && !acc.footprints.contains(&fp)
+                    {
+                        acc.footprints.push(fp);
+                    }
+                }
+                let param_count = self
+                    .body
+                    .locals
+                    .iter()
+                    .filter(|l| l.flags.contains(body_ir::LocalFlags::PARAM))
+                    .count();
+                let arg_origins: SmallVec<[SmallVec<[SpecViewOrigin; 2]>; 3]> = (0..param_count)
+                    .map(|i| smallvec::smallvec![SpecViewOrigin::Param(i as u32)])
+                    .collect();
+                acc.symbolic_effects.push(SymbolicTraitEffectObligation {
+                    trait_decl: parent,
+                    effect_ord: ord,
+                    subject: tr_hdr.self_param,
+                    arg_origins,
+                });
+                self.declared_trait_effect = Some(acc);
+                self.declared_trait_effect_spec_decl = Some(decl);
+            }
+            fcu::DeclKind::Impl => {
+                let Some(member) = crate::flow_behavior::resolve_impl_trait_member(fcu, decl)
+                else {
+                    return;
+                };
+                let Some(sig) = self.provider.resolve_decl_sig(self.pt, member) else {
+                    return;
+                };
+                let words = fcu.pool.extra_slice(sig.result_guarantees);
+                let Some(ord) = SignatureGuarantee::decode(words).find_map(|g| match g {
+                    SignatureGuarantee::TraitEffect(o) => Some(o),
+                    _ => None,
+                }) else {
+                    return;
+                };
+                let Some(imp) = fcu.decls.impls.get(parent.0) else {
+                    return;
+                };
+                let Some(tr_hdr) = fcu.decls.traits.get(imp.trait_decl.0) else {
+                    return;
+                };
+                let Some(&tr_member_raw) = fcu.pool.extra_slice(tr_hdr.members).get(ord as usize)
+                else {
+                    return;
+                };
+                let tr_member = DeclId(tr_member_raw);
+                let Some(name) = fcu.decls.meta(tr_member).map(|m| m.name) else {
+                    return;
+                };
+                // Enforce BOTH overridden `spec fn`s AND unoverridden trait default `spec fn`s
+                // (so tighter non-`system()` defaults on custom traits are never skipped).
+                let spec_decl = fcu
+                    .pool
+                    .extra_slice(imp.methods)
+                    .iter()
+                    .copied()
+                    .map(DeclId)
+                    .find(|&m| fcu.decls.meta(m).is_some_and(|meta| meta.name == name))
+                    .unwrap_or(tr_member);
+                let mut visiting = FxHashSet::default();
+                let acc = self.eval_ground_spec_effect_fn(spec_decl, &[], &mut visiting, 0);
+                self.declared_trait_effect = Some(acc);
+                self.declared_trait_effect_spec_decl = Some(spec_decl);
+            }
+            fcu::DeclKind::CodeGenerator => {
+                let Some(sig) = self.provider.resolve_decl_sig(self.pt, decl) else {
+                    return;
+                };
+                let words = fcu.pool.extra_slice(sig.result_guarantees);
+                let Some(ord) = SignatureGuarantee::decode(words).find_map(|g| match g {
+                    SignatureGuarantee::TraitEffect(o) => Some(o),
+                    _ => None,
+                }) else {
+                    return;
+                };
+                let Some(p0_ty) = self
+                    .body
+                    .locals
+                    .first()
+                    .filter(|l| l.flags.contains(body_ir::LocalFlags::PARAM))
+                    .map(|l| l.ty.core)
+                else {
+                    return;
+                };
+                let self_ty = match fcu.pool.view(p0_ty) {
+                    semantic_pool::TermData::Pointer(inner) => inner,
+                    _ => p0_ty,
+                };
+                if !crate::provider::term_is_ground_for_trait_dispatch(fcu, self_ty, 0) {
+                    return;
+                }
+                let mut trait_decl = None;
+                for raw_id in 0..fcu.decls.decl_count() {
+                    if let Some(imp) = fcu.decls.impls.get(raw_id)
+                        && imp.trait_decl.0 != DeclId::NONE_RAW
+                        && fcu.pool.extra_slice(imp.methods).contains(&decl.0)
+                    {
+                        trait_decl = Some(imp.trait_decl);
+                        break;
+                    }
+                }
+                let Some(trait_decl) = trait_decl else {
+                    return;
+                };
+                let Some(tr_hdr) = fcu.decls.traits.get(trait_decl.0) else {
+                    return;
+                };
+                let Some(&tr_member_raw) = fcu.pool.extra_slice(tr_hdr.members).get(ord as usize)
+                else {
+                    return;
+                };
+                let tr_member = DeclId(tr_member_raw);
+                let Some(name) = fcu.decls.meta(tr_member).map(|m| m.name) else {
+                    return;
+                };
+                let target_parent = fcu::OptDeclId::some(parent);
+                let mut spec_decl = tr_member;
+                for raw_id in 0..fcu.decls.decl_count() {
+                    let cand = DeclId(raw_id);
+                    if fcu.decls.meta(cand).is_some_and(|m| {
+                        m.parent == target_parent
+                            && m.name == name
+                            && m.flags.contains(DeclFlags::IS_SPEC)
+                    }) {
+                        spec_decl = cand;
+                        break;
+                    }
+                }
+                let spec_args: SmallVec<[TermId; 2]> = if spec_decl == tr_member {
+                    SmallVec::new()
+                } else {
+                    smallvec::smallvec![self_ty]
+                };
+                let mut visiting = FxHashSet::default();
+                let acc = self.eval_ground_spec_effect_fn(spec_decl, &spec_args, &mut visiting, 0);
+                self.declared_trait_effect = Some(acc);
+                self.declared_trait_effect_spec_decl = Some(spec_decl);
+            }
+            _ => {}
+        }
+    }
+
+    fn trait_effect_subjects_match(
+        &self,
+        spec_subj: TermId,
+        call_subj: TermId,
+        depth: u32,
+    ) -> bool {
+        if depth > 16 {
+            return false;
+        }
+        if spec_subj == call_subj {
+            return true;
+        }
+        let fcu = self.pt.fcu;
+        match (fcu.pool.view(spec_subj), fcu.pool.view(call_subj)) {
+            (
+                semantic_pool::TermData::Rigid { decl: sd, .. },
+                semantic_pool::TermData::Rigid { decl: cd, .. },
+            ) => {
+                let Some(spec_owner) = self.declared_trait_effect_spec_decl else {
+                    return false;
+                };
+                let body_owner = self.body.header.decl;
+                let parent_param_count = fcu
+                    .decls
+                    .meta(body_owner)
+                    .and_then(|m| m.parent.get())
+                    .and_then(|p| fcu.decls.impls.get(p.0))
+                    .map(|imp| fcu_tyres::decode_param_decls(&fcu.pool, imp.type_params).len())
+                    .unwrap_or(0);
+                (0..parent_param_count).any(|i| {
+                    sd == fcu::runtime_env::clause_rigid(spec_owner, i)
+                        && cd == fcu::runtime_env::clause_rigid(body_owner, i)
+                })
+            }
+            (semantic_pool::TermData::Pointer(s), semantic_pool::TermData::Pointer(c))
+            | (semantic_pool::TermData::Optional(s), semantic_pool::TermData::Optional(c)) => {
+                self.trait_effect_subjects_match(s, c, depth + 1)
+            }
+            (
+                semantic_pool::TermData::Nominal { decl: sd, args: sa },
+                semantic_pool::TermData::Nominal { decl: cd, args: ca },
+            ) => {
+                sd == cd
+                    && sa.len() == ca.len()
+                    && sa
+                        .iter()
+                        .zip(ca.iter())
+                        .all(|(&s, &c)| self.trait_effect_subjects_match(s, c, depth + 1))
+            }
+            (semantic_pool::TermData::Tuple(sa), semantic_pool::TermData::Tuple(ca)) => {
+                sa.len() == ca.len()
+                    && sa
+                        .iter()
+                        .zip(ca.iter())
+                        .all(|(&s, &c)| self.trait_effect_subjects_match(s, c, depth + 1))
+            }
+            (
+                semantic_pool::TermData::ErrorResult {
+                    errors: se,
+                    result: sr,
+                },
+                semantic_pool::TermData::ErrorResult {
+                    errors: ce,
+                    result: cr,
+                },
+            ) => {
+                self.trait_effect_subjects_match(sr, cr, depth + 1)
+                    && se.len() == ce.len()
+                    && se
+                        .iter()
+                        .zip(ce.iter())
+                        .all(|(&s, &c)| self.trait_effect_subjects_match(s, c, depth + 1))
+            }
+            _ => false,
+        }
+    }
+
+    fn dep_origins_covered_by_spec(
+        &self,
+        state: &TwoGraphState,
+        deps: &DepSet,
+        allowed: &[SpecViewOrigin],
+        depth: u32,
+    ) -> bool {
+        if depth > 8 {
+            return false;
+        }
+        for dep in deps {
+            let Some(node) = state.nodes.get(dep.node.0 as usize) else {
+                return false;
+            };
+            match node.origin {
+                ResourceOrigin::Param(p) => {
+                    if !allowed.contains(&SpecViewOrigin::Param(p)) {
+                        return false;
+                    }
+                }
+                ResourceOrigin::Constant => {}
+                ResourceOrigin::Local(loc) => {
+                    if let Some(carried) = state.local_deps.get(loc.index())
+                        && !carried.is_empty()
+                        && !self.dep_origins_covered_by_spec(state, carried, allowed, depth + 1)
+                    {
+                        return false;
+                    }
+                }
+                ResourceOrigin::Temporary(_) => {}
+                ResourceOrigin::HeapAlloc(_) => {
+                    if !allowed.contains(&SpecViewOrigin::RootRegion(MemoryRootKind::Heap)) {
+                        return false;
+                    }
+                }
+                ResourceOrigin::GlobalStatic(_) => {
+                    if !allowed.contains(&SpecViewOrigin::RootRegion(MemoryRootKind::Global)) {
+                        return false;
+                    }
+                }
+                ResourceOrigin::RootRegion(r) => {
+                    if !allowed.contains(&SpecViewOrigin::RootRegion(r)) {
+                        return false;
+                    }
+                }
+                ResourceOrigin::EnvParam(_) => {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    fn matches_declared_symbolic_trait_effect(
+        &self,
+        state: &TwoGraphState,
+        callee_expr: ExprId,
+        callee_decl: DeclId,
+        arg_deps: &[DepSet],
+    ) -> bool {
+        let Some(ref te) = self.declared_trait_effect else {
+            return false;
+        };
+        if te.has_system || te.symbolic_effects.is_empty() {
+            return false;
+        }
+        let ExprView::TraitMethod {
+            interface, subject, ..
+        } = self.body.expr_view(callee_expr)
+        else {
+            return false;
+        };
+        let Some(sig) = self.pt.fcu.decls.sigs.get(callee_decl.0) else {
+            return false;
+        };
+        let Some(callee_ord) =
+            SignatureGuarantee::decode(self.pt.fcu.pool.extra_slice(sig.result_guarantees))
+                .find_map(|g| match g {
+                    SignatureGuarantee::TraitEffect(ord) => Some(ord),
+                    _ => None,
+                })
+        else {
+            return false;
+        };
+        te.symbolic_effects.iter().any(|ob| {
+            ob.trait_decl == interface
+                && ob.effect_ord == callee_ord
+                && self.trait_effect_subjects_match(ob.subject, subject.core, 0)
+                && ob.arg_origins.len() == arg_deps.len()
+                && arg_deps
+                    .iter()
+                    .zip(ob.arg_origins.iter())
+                    .all(|(deps, allowed)| {
+                        self.dep_origins_covered_by_spec(state, deps, allowed, 0)
+                    })
+        })
+    }
+
     // A method's own outcomes do not replace the guarantees visible to
     // generic callers. Use parameter slots, not implementation names.
     fn check_trait_accesses(&mut self) {
+        if let Some(acc) = self.declared_trait_effect.clone() {
+            if !acc.has_system {
+                let empty = acc.footprints.is_empty() && acc.symbolic_effects.is_empty();
+                self.output.trait_effect_forbids_sync = true;
+                self.output.trait_effect_forbids_free = acc
+                    .footprints
+                    .iter()
+                    .all(|fp| fp.kind == FootprintKind::Read);
+                for actual in self.output.footprint.clone() {
+                    if actual.kind == FootprintKind::Read
+                        && actual.root_kind == FootprintRootKind::RootRegion
+                        && actual.slot == MemoryRootKind::Constant as u32
+                    {
+                        continue;
+                    }
+                    let covered = match actual.kind {
+                        FootprintKind::Read | FootprintKind::Write | FootprintKind::Kill => {
+                            footprint_subsumed(&actual, &acc.footprints)
+                        }
+                        FootprintKind::System => false,
+                        _ => !empty,
+                    };
+                    if !covered {
+                        self.emit_outcome_violation(
+                            diag_code::TRAIT_CONTRACT_VIOLATION,
+                            actual,
+                            body_ir::SourceRange::DUMMY,
+                            None,
+                        );
+                    }
+                }
+            }
+            return;
+        }
         let Some(member) =
             crate::flow_behavior::resolve_impl_trait_member(self.pt.fcu, self.body.header.decl)
         else {
@@ -17454,7 +19127,29 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         self.check_trait_accesses();
         self.check_trait_return_views();
         // 2. Explicit `outcomes` upper-bound check (enforced on ALL boundaries when present!).
-        if let Some(outcomes) = self.body.contracts.outcomes {
+        // When a trait default method declares a polymorphic `TraitEffect` (`outcomes
+        // Self.as(Trait).effect_fn(...)`), its unspecialized body cannot expand `Self`'s concrete
+        // `effect_fn`; concrete impls verify their own `effect_fn` in `check_trait_accesses`.
+        let is_trait_decl_member = self
+            .pt
+            .fcu
+            .decls
+            .meta(self.body.header.decl)
+            .and_then(|m| m.parent.get())
+            .and_then(|p| self.pt.fcu.decls.meta(p))
+            .is_some_and(|pm| pm.kind == fcu::DeclKind::Trait);
+        let is_unspecialized_trait_effect = (self.boundary == ContractBoundary::TraitMethod
+            || is_trait_decl_member)
+            && self
+                .provider
+                .resolve_decl_sig(self.pt, self.body.header.decl)
+                .is_some_and(|s| {
+                    SignatureGuarantee::decode(self.pt.fcu.pool.extra_slice(s.result_guarantees))
+                        .any(|g| matches!(g, SignatureGuarantee::TraitEffect(_)))
+                });
+        if let Some(outcomes) = self.body.contracts.outcomes
+            && !is_unspecialized_trait_effect
+        {
             let code = if self.boundary == ContractBoundary::TraitMethod {
                 diag_code::TRAIT_CONTRACT_VIOLATION
             } else {
@@ -17477,8 +19172,8 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     for b in &all_branches {
                         export_allowed.extend(b.footprints.iter().cloned());
                     }
-                    let branch_sensitive = all_branches.len() > 1
-                        && all_branches.iter().any(|b| !b.guards.is_empty());
+                    let branch_sensitive =
+                        all_branches.len() > 1 && all_branches.iter().any(|b| !b.guards.is_empty());
                     if branch_sensitive {
                         let guarded = self.guarded_footprints.clone();
                         let mut reported: SmallVec<[FootprintEntry; 4]> = SmallVec::new();
@@ -17600,7 +19295,8 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             let mut applicable: SmallVec<
                                 [(&[FootprintEntry], Option<String>, body_ir::SourceRange); 4],
                             > = SmallVec::new();
-                            for (cond_fact, is_else, case_allowed, _, lbl, crange) in &case_entries {
+                            for (cond_fact, is_else, case_allowed, _, lbl, crange) in &case_entries
+                            {
                                 if *is_else {
                                     applicable.push((
                                         case_allowed.as_slice(),
@@ -18305,7 +20001,15 @@ pub fn verify_memory_effects(
         local_closure_ret_outer_deps: vec![DepSet::new(); body.locals.len()],
         active_closure_param_nodes_indexed: SmallVec::new(),
         active_closure_effects: None,
+        declared_trait_effect: None,
+        declared_trait_effect_spec_decl: None,
+        has_delegated_trait_effect_call: false,
     };
+
+    // 0. Pre-evaluate any active `TraitEffect` (`spec fn -> MemoryEffect`) contract so
+    //    symbolic delegated calls in generic impls & trait default methods are discharged
+    //    algebraically while non-delegated side effects are strictly rejected.
+    verifier.init_declared_trait_effect();
 
     // 1. Register `separated(param_i, param_j)` preconditions before evaluating body.
     verifier.collect_precondition_separations(&state);
@@ -18696,6 +20400,15 @@ pub fn verify_memory_effects(
             MemoryEffect::ArgMemReadWrite => MemoryEffect::Unknown,
             other => other,
         };
+    }
+
+    verifier.output.non_delegated_clears_no_sync = verifier.output.clears_no_sync;
+    verifier.output.non_delegated_clears_no_free = verifier.output.clears_no_free;
+    if verifier.has_delegated_trait_effect_call {
+        verifier.output.clears_no_sync = true;
+        verifier.output.clears_no_free = true;
+        verifier.output.purity_tier = PurityTier::P0;
+        verifier.output.memory_effect = MemoryEffect::Unknown;
     }
 
     verifier.output

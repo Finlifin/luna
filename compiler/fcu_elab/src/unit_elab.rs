@@ -151,6 +151,11 @@ pub struct UnitElab<'pt, 'fcu, 'bump> {
     pub pkg: PackageId,
     pub file: FileId,
     pub module: ModuleId,
+    /// When elaborating a specialized `derive fn` (`DeclKind::CodeGenerator`) method for a
+    /// concrete `derive ... for Self;` site, records the `(pkg, module)` of the `derive` site
+    /// so field/nominal visibility checks on the derived target honor the `derive` site's
+    /// access rights (matching a handwritten `impl` at the `derive` site).
+    pub derive_site: Option<(PackageId, ModuleId)>,
 
     // ── Ephemeral bump lease (automatically reset to 0 & returned to ThreadScratch on drop) ─
     pub bump: BumpSlabLease<'fcu>,
@@ -298,6 +303,7 @@ impl<'pt, 'fcu, 'bump> UnitElab<'pt, 'fcu, 'bump> {
             pkg,
             file,
             module,
+            derive_site: None,
             bump,
             inf: InferenceArena::new(inf_bump),
             ptc: LocalPtcStack::new(),

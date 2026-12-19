@@ -667,6 +667,9 @@ pub enum SignatureGuarantee<'a> {
     CallViewParam(u32, &'a [u32]),
     /// Cleanup `outcomes` projection `value'drop_outcomes`: parameter slot `slot`.
     DropOutcomesParam(u32),
+    /// Associated `spec fn` effect member ordinal within the declaring trait
+    /// (e.g. `outcomes Self.as(Eq<.Rhs = Rhs>).eq_effect(self, other)`).
+    TraitEffect(u32),
 }
 
 impl<'a> SignatureGuarantee<'a> {
@@ -698,6 +701,7 @@ impl<'a> SignatureGuarantee<'a> {
                 out.extend_from_slice(args);
             }
             Self::DropOutcomesParam(slot) => out.extend([40, slot]),
+            Self::TraitEffect(member_ordinal) => out.extend([41, member_ordinal]),
             Self::System => out.push(2),
             Self::Kill(slot) => out.extend([3, slot]),
             Self::Reach(slot, []) => out.extend([4, slot]),
@@ -787,6 +791,7 @@ impl<'a> SignatureGuarantee<'a> {
                             }
                         }
                         40 => Self::DropOutcomesParam(slot),
+                        41 => Self::TraitEffect(slot),
                         7 => Self::ReachDeref(slot, &[]),
                         12 => Self::Connect(slot, *words.split_off_first()?),
                         15 => Self::GhostWritable(slot),

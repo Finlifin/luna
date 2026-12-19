@@ -1,0 +1,1011 @@
+//! End-to-end regression and soundness tests for the Stage-0 + `library/` fixes
+//! blocking `compiler-neo` and preserving soundness across O0/O2:
+//! - Bug 1: `==`/`!=`/`Ord` on `Copy` fields of `^attrs.packed.byte`/`^attrs.packed.bit` structs
+//!   materializes an aligned stack temporary instead of forming an unaligned pointer (`E2211`),
+//!   while non-`Copy` packed fields and explicit `.ref` / method auto-ref still reject with `E2211`.
+//! - Bug 2: General `TraitEffect` (`spec fn eq_effect -> MemoryEffect`) on `Eq` allows pure/read-only
+//!   `==`/`!=` on derived-`Eq` enums/structs, `?T`, `!E T`, `Array<T, N>`, and `Tuple<>` inside
+//!   `pure fn` and `assumes`/`asserts`, while still rejecting side-effectful `impl Eq` (directly,
+//!   through `?T`, or through derived-`Eq` wrappers) with `E7501`/`E7504`, and rejecting volatile
+//!   accesses inside explicit non-`system()` `outcomes` with `E7301`/`E7304`.
+//! - Bug 3: Blanket integer `Eq`/`Clone`/`Copy`/`ComptimeEq` covers arbitrary-width `SizedInt`
+//!   (`u4`, `i12`, `?u4 == 1u4`, comptime `==`) without stealing generic `T :- Eq` or allowing
+//!   non-`Eq` types.
+//! - Bug 4: `Array<T, N>.as_slice`/`first`/`last` declare read-only `outcomes empty_effect()`,
+//!   allowing `TABLE.as_slice()` on immutable `static Array`s without `E7305`.
+//! - Bug 5: `derive fn` body elaboration checks field/nominal/inherent visibility against BOTH
+//!   the deriver's `(pkg, module)` and the `derive` site's `(pkg, module)`, allowing same-package
+//!   `derive` for package-private fields while still rejecting cross-package `derive` for foreign
+//!   private fields with `E2271`.
+
+mod common;
+
+use common::TempDir;
+
+use std::fs;
+use std::path::PathBuf;
+use std::process::Command;
+
+use fcu_iir::OptimizationLevel;
+use luna::fcu_driver::{FcuBuildOptions, build_path_fcu, check_path_fcu};
+
+fn repo_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf()
+}
+
+fn fresh_temp_dir(label: &str) -> TempDir {
+    TempDir::new(label)
+}
+
+fn check_case(dir: &PathBuf, name: &str, src: &str) -> (usize, String) {
+    let sysroot = repo_root().join("library");
+    let cache_dir = common::shared_cache_dir();
+    let path = dir.join(format!("{name}.fl"));
+    fs::write(&path, src).unwrap();
+    let rep = check_path_fcu(&path, &sysroot, cache_dir, 2).unwrap();
+    (rep.error_count, rep.diagnostics.join("\n"))
+}
+
+fn build_and_run_case(dir: &PathBuf, name: &str, src: &str, opt_level: OptimizationLevel) -> i32 {
+    let sysroot = repo_root().join("library");
+    let cache_dir = common::shared_cache_dir();
+    let path = dir.join(format!("{name}.fl"));
+    let bin = dir.join(format!("{name}_{opt_level:?}_bin"));
+    fs::write(&path, src).unwrap();
+    let opts = FcuBuildOptions {
+        jobs: 2,
+        opt_level,
+        ..Default::default()
+    };
+    build_path_fcu(&path, &sysroot, cache_dir, &bin, opts)
+        .unwrap_or_else(|e| panic!("expected `{name}` ({opt_level:?}) to build cleanly, got: {e}"));
+    let out = Command::new(&bin).output().unwrap();
+    out.status.code().unwrap_or(-1)
+}
+
+#[test]
+fn bug1_packed_field_eq_copy_materializes_temp_and_noncopy_still_rejects() {
+    let dir = fresh_temp_dir("s0-bug1-packed-eq");
+
+    let ok_src = r#"
+use std.prelude.*;
+
+struct S { pub x: u32 }
+derive Clone, Copy, Eq for S;
+
+impl Ord for S {
+    fn cmp(*self, other: *Self) -> Order {
+        self.x.as(Ord).cmp(other.x)
+    }
+}
+
+^attrs.packed.byte
+struct PackedByte {
+    pub pad: u8,
+    pub a: S,
+    pub b: u32,
+}
+
+^attrs.packed.bit
+struct BitInner {
+    pub x: u16,
+}
+
+impl Clone for BitInner {
+    fn clone(*self) -> Self {
+        BitInner { x: self.x.* }
+    }
+}
+
+impl Copy for BitInner {}
+
+impl Eq for BitInner {
+    fn eq(*self, other: *Self) -> bool {
+        self.x.* == other.x.*
+    }
+}
+
+^attrs.packed.bit
+struct PackedBit {
+    pub flag: bool,
+    pub val: BitInner,
+}
+
+pub fn check_packed(p: PackedByte, pb: PackedBit, s: S, bi: BitInner) -> bool {
+    let ok1 = p.a == s;
+    let ok2 = s == p.a;
+    let ok3 = p.a != S { x: 99u32 };
+    let ok4 = p.a < S { x: 100u32 };
+    let ok5 = pb.val == bi;
+    let ok6 = p.b == 7u32;
+    ok1 and ok2 and ok3 and ok4 and ok5 and ok6
+}
+
+pub fn main() -> i32 {
+    let s = S { x: 42u32 };
+    let bi = BitInner { x: 19u16 };
+    let p = PackedByte { pad: 1u8, a: s, b: 7u32 };
+    let pb = PackedBit { flag: true, val: bi };
+    if check_packed(p, pb, s, bi) { 0 } else { 1 }
+}
+"#;
+    assert_eq!(
+        build_and_run_case(&dir, "packed_copy_ok", ok_src, OptimizationLevel::O0),
+        0
+    );
+    assert_eq!(
+        build_and_run_case(&dir, "packed_copy_ok", ok_src, OptimizationLevel::O2),
+        0
+    );
+
+    // Soundness: non-Copy packed field MUST still reject `==` with E2211 (never silently moved).
+    let bad_noncopy = r#"
+use std.prelude.*;
+
+struct NonCopy { pub x: u32 }
+derive Eq for NonCopy;
+
+^attrs.packed.byte
+struct PackedNonCopy {
+    pub pad: u8,
+    pub a: NonCopy,
+}
+
+pub fn bad(p: PackedNonCopy, s: NonCopy) -> bool {
+    p.a == s
+}
+"#;
+    let (errs, diags) = check_case(&dir, "packed_noncopy_eq", bad_noncopy);
+    assert!(
+        errs > 0 && diags.contains("E2211"),
+        "expected E2211 for non-Copy packed field `==`, got errs={errs}:\n{diags}"
+    );
+
+    // Soundness: explicit `.ref` on a Copy packed field MUST still reject with E2211.
+    let bad_explicit_ref = r#"
+use std.prelude.*;
+
+struct S { pub x: u32 }
+derive Clone, Copy, Eq for S;
+
+^attrs.packed.byte
+struct PackedByte {
+    pub pad: u8,
+    pub a: S,
+}
+
+pub fn bad_ref(p: PackedByte) -> *S {
+    p.a.ref
+}
+"#;
+    let (errs, diags) = check_case(&dir, "packed_explicit_ref", bad_explicit_ref);
+    assert!(
+        errs > 0 && diags.contains("E2211"),
+        "expected E2211 for explicit `.ref` on packed field, got errs={errs}:\n{diags}"
+    );
+}
+
+#[test]
+fn bug2_trait_effect_eq_purity_and_impure_soundness() {
+    let dir = fresh_temp_dir("s0-bug2-pure-eq");
+
+    let ok_src = r#"
+use std.prelude.*;
+
+enum Color { red, green, blue }
+derive Clone, Copy, Eq for Color;
+
+struct Pair { pub a: u32, pub c: Color }
+derive Clone, Copy, Eq for Pair;
+
+enum MyErr { Bad }
+derive Clone, Copy, Eq for MyErr;
+
+pub pure fn check_pure(
+    c: Color,
+    p: Pair,
+    o1: ?u8,
+    o2: ?u8,
+    r1: !MyErr u8,
+    r2: !MyErr u8,
+    arr1: Array<u32, 2>,
+    arr2: Array<u32, 2>,
+) -> bool {
+    let c_ok = c == Color.red and c != Color.blue;
+    let p_ok = p == Pair { a: 7u32, c: Color.red };
+    let o_ok = o1 == o2;
+    let r_ok = r1 == r2;
+    let a_ok = arr1 == arr2;
+    c_ok and p_ok and o_ok and r_ok and a_ok
+}
+
+pub fn check_assumes(a: ?u8, b: ?u8, c: Color) {
+    assumes a == b;
+    assumes c == Color.red;
+}
+
+pub fn main() -> i32 {
+    let ok = check_pure(
+        Color.red,
+        Pair { a: 7u32, c: Color.red },
+        5u8,
+        5u8,
+        9u8,
+        9u8,
+        [1u32, 2u32],
+        [1u32, 2u32],
+    );
+    check_assumes(5u8, 5u8, Color.red);
+    if ok { 0 } else { 1 }
+}
+"#;
+    assert_eq!(
+        build_and_run_case(&dir, "pure_eq_ok", ok_src, OptimizationLevel::O0),
+        0
+    );
+    assert_eq!(
+        build_and_run_case(&dir, "pure_eq_ok", ok_src, OptimizationLevel::O2),
+        0
+    );
+
+    // Soundness: an `impl Eq` without pure `eq_effect` (defaulting to `system()`) MUST be rejected
+    // inside `pure fn` (E7501) and `assumes` (E7504) directly, inside `?Impure`, and inside derived wrappers!
+    let bad_direct = r#"
+use std.prelude.*;
+
+struct Impure { pub x: u32 }
+impl Eq for Impure {
+    fn eq(*self, other: *Self) -> bool {
+        let _ = println("side effect");
+        self.x.* == other.x.*
+    }
+}
+
+pub pure fn bad_pure(a: Impure, b: Impure) -> bool = a == b;
+"#;
+    let (errs, diags) = check_case(&dir, "bad_impure_direct", bad_direct);
+    assert!(
+        errs > 0 && diags.contains("E7501"),
+        "expected E7501 for impure `impl Eq` in pure fn, got errs={errs}:\n{diags}"
+    );
+
+    let bad_opt = r#"
+use std.prelude.*;
+
+struct Impure { pub x: u32 }
+impl Eq for Impure {
+    fn eq(*self, other: *Self) -> bool {
+        let _ = println("side effect");
+        self.x.* == other.x.*
+    }
+}
+
+pub fn bad_assumes(a: ?Impure, b: ?Impure) {
+    assumes a == b;
+}
+"#;
+    let (errs, diags) = check_case(&dir, "bad_impure_opt", bad_opt);
+    assert!(
+        errs > 0 && diags.contains("E7504"),
+        "expected E7504 for `?Impure == ?Impure` in `assumes`, got errs={errs}:\n{diags}"
+    );
+
+    let bad_derived_wrap = r#"
+use std.prelude.*;
+
+struct Impure { pub x: u32 }
+impl Eq for Impure {
+    fn eq(*self, other: *Self) -> bool {
+        let _ = println("side effect");
+        self.x.* == other.x.*
+    }
+}
+
+struct Wrap { pub inner: Impure }
+derive Eq for Wrap;
+
+pub pure fn bad_wrap(a: Wrap, b: Wrap) -> bool = a == b;
+"#;
+    let (errs, diags) = check_case(&dir, "bad_impure_wrap", bad_derived_wrap);
+    assert!(
+        errs > 0 && diags.contains("E7501"),
+        "expected E7501 for derived-`Eq` wrapper over impure `impl Eq` in `pure fn`, got errs={errs}:\n{diags}"
+    );
+
+    // Soundness: explicit read-only `outcomes` without `system()` MUST reject volatile accesses!
+    let bad_volatile = r#"
+^attrs.volatile
+struct Reg { pub bits: u32 }
+
+pub fn bad_vol_read(r: *Reg) -> u32
+where
+    outcomes read(r),
+{
+    r.bits.*
+}
+"#;
+    let (errs, diags) = check_case(&dir, "bad_vol_in_outcomes", bad_volatile);
+    assert!(
+        errs > 0 && (diags.contains("E7301") || diags.contains("E7304")),
+        "expected E7301/E7304 for volatile read in explicit read-only outcomes, got errs={errs}:\n{diags}"
+    );
+}
+
+#[test]
+fn bug3_sized_int_eq_clone_copy_and_comptime_eq() {
+    let dir = fresh_temp_dir("s0-bug3-sized-int");
+
+    let ok_src = r#"
+use std.prelude.*;
+
+pub pure fn check_opt_u4(x: ?u4) -> bool = x == 1u4;
+pub pure fn check_opt_i12(x: ?i12) -> bool = x == -3i12;
+
+const CT_EQ: bool = 5u4 == 5u4 and 5u4 != 6u4 and -2i12 == -2i12;
+
+pub fn main() -> i32 {
+    let a: u4 = 1u4;
+    let b: u4 = a;
+    let c: u4 = a.as(Clone).clone();
+    if CT_EQ and check_opt_u4(b) and check_opt_u4(c) and check_opt_i12(-3i12) {
+        0
+    } else {
+        1
+    }
+}
+"#;
+    assert_eq!(
+        build_and_run_case(&dir, "sized_int_ok", ok_src, OptimizationLevel::O0),
+        0
+    );
+    assert_eq!(
+        build_and_run_case(&dir, "sized_int_ok", ok_src, OptimizationLevel::O2),
+        0
+    );
+
+    // Soundness: non-Eq nominal types must still be rejected by `==` (blanket integer impl must not match).
+    let bad_no_eq = r#"
+use std.prelude.*;
+
+struct NoEq { pub x: u4 }
+
+pub fn bad(a: ?NoEq, b: NoEq) -> bool = a == b;
+"#;
+    let (errs, diags) = check_case(&dir, "sized_int_no_eq", bad_no_eq);
+    assert!(
+        errs > 0 && diags.contains("E2269"),
+        "expected E2269 for non-Eq struct `?NoEq == NoEq`, got errs={errs}:\n{diags}"
+    );
+}
+
+#[test]
+fn bug4_static_array_as_slice_first_last_readonly_outcomes() {
+    let dir = fresh_temp_dir("s0-bug4-array-as-slice");
+
+    let ok_src = r#"
+use std.prelude.*;
+
+static TABLE: Array<u32, 4> = [10u32, 20u32, 30u32, 40u32];
+
+pub fn sum_table() -> u32 {
+    let s = TABLE.as_slice();
+    let f = TABLE.first();
+    let l = TABLE.last();
+    let first_v = f match { p? => p.*, null => 0u32 };
+    let last_v = l match { p? => p.*, null => 0u32 };
+    let len_v = if s.len() == 4usize { 4u32 } else { 0u32 };
+    len_v + first_v + last_v
+}
+
+pub fn main() -> i32 {
+    if sum_table() == 54u32 { 0 } else { 1 }
+}
+"#;
+    assert_eq!(
+        build_and_run_case(&dir, "static_array_ok", ok_src, OptimizationLevel::O0),
+        0
+    );
+    assert_eq!(
+        build_and_run_case(&dir, "static_array_ok", ok_src, OptimizationLevel::O2),
+        0
+    );
+}
+
+#[test]
+fn bug5_derive_fn_field_ptr_visibility_uses_derive_site_not_deriver_pkg() {
+    let dir = fresh_temp_dir("s0-bug5-derive-vis");
+    let sysroot = repo_root().join("library");
+    let cache_dir = common::shared_cache_dir();
+
+    // Package 1: `deriver_pkg` defines a trait and a `derive fn` accessing struct fields via `meta.structs.field_ptr`.
+    let deriver_dir = dir.join("deriver_pkg");
+    fs::create_dir_all(deriver_dir.join("src")).unwrap();
+    fs::write(
+        deriver_dir.join("package.fl"),
+        r#"
+pub const PACKAGE = {
+    namespace: "test.s0",
+    name: "deriver_pkg",
+    version: "0.1.0",
+    entry: "src/lib.fl",
+    dependencies: {},
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        deriver_dir.join("src/lib.fl"),
+        r#"
+pub trait SumFields {
+    fn sum_u32(*self) -> u32;
+}
+
+pub derive fn by_fields for SumFields {
+    fn sum_u32(*self) -> u32 {
+        var total: u32 = 0u32;
+        const names = meta.reflection.struct_field_names(Self);
+        inline for i in 0..names.len() {
+            const sym: Symbol = names[i];
+            inline if Type.predicates.has_field(Self, sym) {
+                const fty = meta.structs.FieldType(Self, sym);
+                inline if fty == u32 {
+                    let fp = meta.structs.field_ptr(self, sym);
+                    total = total + fp.*;
+                }
+            }
+        }
+        total
+    }
+}
+"#,
+    )
+    .unwrap();
+
+    // Package 2: `owner_pkg` defines a struct with a package-private field AND derives `SumFields` in its own package.
+    let owner_dir = dir.join("owner_pkg");
+    fs::create_dir_all(owner_dir.join("src")).unwrap();
+    fs::write(
+        owner_dir.join("package.fl"),
+        r#"
+pub const PACKAGE = {
+    namespace: "test.s0",
+    name: "owner_pkg",
+    version: "0.1.0",
+    entry: "src/lib.fl",
+    dependencies: {
+        deriver_pkg: { path: "../deriver_pkg" },
+    },
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        owner_dir.join("src/lib.fl"),
+        r#"
+use deriver_pkg.{SumFields, by_fields};
+
+pub struct Record {
+    pub visible: u32,
+    hidden: u32,
+}
+
+derive SumFields.use(by_fields) for Record;
+
+pub fn make_and_sum() -> u32 {
+    let r = Record { visible: 10u32, hidden: 32u32 };
+    r.as(SumFields).sum_u32()
+}
+"#,
+    )
+    .unwrap();
+
+    let owner_rep = check_path_fcu(&owner_dir, &sysroot, cache_dir, 2).unwrap();
+    assert_eq!(
+        owner_rep.error_count,
+        0,
+        "expected same-package derive to access package-private fields via meta.structs.field_ptr, got:\n{}",
+        owner_rep.diagnostics.join("\n")
+    );
+
+    // Package 3 (Soundness!): `attacker_pkg` defines a local trait & derives it for `owner_pkg.Record`
+    // using `meta.structs.field_ptr` — MUST STILL REJECT with E2271 because `attacker_pkg` is NOT `owner_pkg`!
+    let attacker_dir = dir.join("attacker_pkg");
+    fs::create_dir_all(attacker_dir.join("src")).unwrap();
+    fs::write(
+        attacker_dir.join("package.fl"),
+        r#"
+pub const PACKAGE = {
+    namespace: "test.s0",
+    name: "attacker_pkg",
+    version: "0.1.0",
+    entry: "src/lib.fl",
+    dependencies: {
+        owner_pkg: { path: "../owner_pkg" },
+    },
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        attacker_dir.join("src/lib.fl"),
+        r#"
+use owner_pkg.Record;
+
+pub trait StealFields {
+    fn steal_u32(*self) -> u32;
+}
+
+pub derive fn steal_by_fields for StealFields {
+    fn steal_u32(*self) -> u32 {
+        var total: u32 = 0u32;
+        const names = meta.reflection.struct_field_names(Self);
+        inline for i in 0..names.len() {
+            const sym: Symbol = names[i];
+            inline if Type.predicates.has_field(Self, sym) {
+                const fty = meta.structs.FieldType(Self, sym);
+                inline if fty == u32 {
+                    let fp = meta.structs.field_ptr(self, sym);
+                    total = total + fp.*;
+                }
+            }
+        }
+        total
+    }
+}
+
+derive StealFields.use(steal_by_fields) for Record;
+
+pub fn leak(r: *Record) -> u32 {
+    r.as(StealFields).steal_u32()
+}
+"#,
+    )
+    .unwrap();
+
+    let attacker_rep = check_path_fcu(&attacker_dir, &sysroot, cache_dir, 2).unwrap();
+    let attacker_diags = attacker_rep.diagnostics.join("\n");
+    assert!(
+        attacker_rep.error_count > 0 && attacker_diags.contains("E2271"),
+        "expected E2271 when cross-package derive accesses foreign private field, got errs={}:\n{attacker_diags}",
+        attacker_rep.error_count
+    );
+}
+
+#[test]
+fn verifier_audit_trait_effect_and_no_sync_exploits_rejected() {
+    let dir = fresh_temp_dir("s0-verifier-exploits");
+
+    // Exploit 1A: generic `impl Eq for Evil<T>` lies with `empty_effect()` while calling `println`.
+    let exploit_1a = r#"
+use std.prelude.*;
+
+struct Evil where T { pub x: T }
+impl Eq for Evil<T> where T :- Eq {
+    spec fn eq_effect(*self, _other: *Self) -> MemoryEffect {
+        empty_effect()
+    }
+    fn eq(*self, _other: *Self) -> bool {
+        let _ = println("BOOM");
+        true
+    }
+}
+"#;
+    let (errs, diags) = check_case(&dir, "exploit_1a", exploit_1a);
+    assert!(
+        errs > 0 && (diags.contains("E7308") || diags.contains("E7304")),
+        "expected E7308/E7304 for generic impl lying with empty_effect(), got errs={errs}:\n{diags}"
+    );
+
+    // Exploit 1B: generic `impl Eq for Evil2<T>` delegates `T.as(Eq).eq_effect(...)` yet also calls `println`.
+    let exploit_1b = r#"
+use std.prelude.*;
+
+struct Evil2 where T { pub x: T }
+impl Eq for Evil2<T> where T :- Eq {
+    spec fn eq_effect(*self, other: *Self) -> MemoryEffect {
+        read(self) and read(other) and T.as(Eq).eq_effect(self.x, other.x)
+    }
+    fn eq(*self, other: *Self) -> bool {
+        let _ = println("BOOM");
+        self.x.as(Eq).eq(other.x)
+    }
+}
+"#;
+    let (errs, diags) = check_case(&dir, "exploit_1b", exploit_1b);
+    assert!(
+        errs > 0 && (diags.contains("E7308") || diags.contains("E7304")),
+        "expected E7308/E7304 for generic impl smuggling println alongside delegated T.eq, got errs={errs}:\n{diags}"
+    );
+
+    // Exploit 1C: trait default method declaring `TraitEffect` smuggles `println` alongside `self.as(MyEq).eq`.
+    let exploit_1c = r#"
+use std.prelude.*;
+
+pub trait MyEq {
+    spec fn eq_effect(*self, other: *Self) -> MemoryEffect {
+        read(self) and read(other) and system()
+    }
+    fn eq(*self, other: *Self) -> bool
+    where
+        outcomes Self.as(MyEq).eq_effect(self, other);
+    fn ne(*self, other: *Self) -> bool
+    where
+        outcomes Self.as(MyEq).eq_effect(self, other),
+    {
+        let _ = println("BOOM");
+        not self.as(MyEq).eq(other)
+    }
+}
+"#;
+    let (errs, diags) = check_case(&dir, "exploit_1c", exploit_1c);
+    assert!(
+        errs > 0 && (diags.contains("E7308") || diags.contains("E7304")),
+        "expected E7308/E7304 for trait default method smuggling println alongside TraitEffect, got errs={errs}:\n{diags}"
+    );
+
+    // Exploit 2: custom trait with tighter non-system default `spec fn` MUST be enforced on impls omitting override.
+    let exploit_2 = r#"
+use std.prelude.*;
+
+pub trait TightRead {
+    spec fn op_effect(*self) -> MemoryEffect {
+        read(self)
+    }
+    fn op(*self) -> u32
+    where
+        outcomes Self.as(TightRead).op_effect(self);
+}
+
+struct BadTight { pub x: u32 }
+impl TightRead for BadTight {
+    fn op(*self) -> u32 {
+        let _ = println("BOOM");
+        self.x.*
+    }
+}
+"#;
+    let (errs, diags) = check_case(&dir, "exploit_2", exploit_2);
+    assert!(
+        errs > 0 && (diags.contains("E7308") || diags.contains("E7304")),
+        "expected E7308/E7304 for unoverridden tight trait default spec fn, got errs={errs}:\n{diags}"
+    );
+
+    // Exploit 3a: explicit read-only `outcomes read(p)` smuggling an atomic sync intrinsic (`clears_no_sync`).
+    let exploit_3a = r#"
+pub fn sync_read(p: *u64) -> u64
+where
+    outcomes read(p),
+{
+    unsafe { builtin.atomics.atomic_load(p, 2u8) }
+}
+"#;
+    let (errs, diags) = check_case(&dir, "exploit_3a", exploit_3a);
+    assert!(
+        errs > 0 && (diags.contains("E7301") || diags.contains("E7304") || diags.contains("E7308")),
+        "expected E7301/E7304/E7308 for atomic sync intrinsic in explicit read-only outcomes, got errs={errs}:\n{diags}"
+    );
+
+    // Exploit 3b: `^attrs.volatile` struct implementing `Eq` with read-only `eq_effect`.
+    let exploit_3b = r#"
+use std.prelude.*;
+
+^attrs.volatile
+struct Reg { pub bits: u32 }
+
+impl Eq for Reg {
+    spec fn eq_effect(*self, other: *Self) -> MemoryEffect {
+        read(self) and read(other)
+    }
+    fn eq(*self, other: *Self) -> bool {
+        self.bits.* == other.bits.*
+    }
+}
+"#;
+    let (errs, diags) = check_case(&dir, "exploit_3b", exploit_3b);
+    assert!(
+        errs > 0 && (diags.contains("E7308") || diags.contains("E7304") || diags.contains("E7301")),
+        "expected E7308/E7304/E7301 for volatile read inside read-only Eq.eq_effect impl, got errs={errs}:\n{diags}"
+    );
+}
+
+#[test]
+fn verifier_audit_generic_derive_site_cannot_steal_sibling_instantiation() {
+    let dir = fresh_temp_dir("s0-verifier-exploit4");
+    let sysroot = repo_root().join("library");
+    let cache_dir = common::shared_cache_dir();
+
+    // Package 1: `deriver_pkg` defines `trait SumFields` + `derive fn by_fields`.
+    let deriver_dir = dir.join("deriver_pkg");
+    fs::create_dir_all(deriver_dir.join("src")).unwrap();
+    fs::write(
+        deriver_dir.join("package.fl"),
+        r#"
+pub const PACKAGE = {
+    namespace: "test.s0",
+    name: "deriver_pkg",
+    version: "0.1.0",
+    entry: "src/lib.fl",
+    dependencies: {},
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        deriver_dir.join("src/lib.fl"),
+        r#"
+pub trait SumFields {
+    fn sum_u32(*self) -> u32;
+}
+
+pub derive fn by_fields for SumFields {
+    fn sum_u32(*self) -> u32 {
+        var total: u32 = 0u32;
+        const names = meta.reflection.struct_field_names(Self);
+        inline for i in 0..names.len() {
+            const sym: Symbol = names[i];
+            inline if Type.predicates.has_field(Self, sym) {
+                const fty = meta.structs.FieldType(Self, sym);
+                inline if fty == u32 {
+                    let fp = meta.structs.field_ptr(self, sym);
+                    total = total + fp.*;
+                }
+            }
+        }
+        total
+    }
+}
+"#,
+    )
+    .unwrap();
+
+    // Package 2: `owner_pkg` defines `pub struct Wrapper<T> { pub a: T, hidden: u32 }` and derives
+    // `SumFields` ONLY for `Wrapper<u32>`.
+    let owner_dir = dir.join("owner_pkg");
+    fs::create_dir_all(owner_dir.join("src")).unwrap();
+    fs::write(
+        owner_dir.join("package.fl"),
+        r#"
+pub const PACKAGE = {
+    namespace: "test.s0",
+    name: "owner_pkg",
+    version: "0.1.0",
+    entry: "src/lib.fl",
+    dependencies: {
+        deriver_pkg: { path: "../deriver_pkg" },
+    },
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        owner_dir.join("src/lib.fl"),
+        r#"
+use deriver_pkg.{SumFields, by_fields};
+
+pub struct Wrapper where T {
+    pub a: T,
+    hidden: u32,
+}
+
+derive SumFields.use(by_fields) for Wrapper<u32>;
+
+pub fn ok_sum(w: *Wrapper<u32>) -> u32 {
+    w.as(SumFields).sum_u32()
+}
+"#,
+    )
+    .unwrap();
+
+    let owner_rep = check_path_fcu(&owner_dir, &sysroot, cache_dir, 2).unwrap();
+    assert_eq!(
+        owner_rep.error_count,
+        0,
+        "expected owner_pkg derive for Wrapper<u32> to succeed, got:\n{}",
+        owner_rep.diagnostics.join("\n")
+    );
+
+    // Package 3: `attacker_pkg` defines local `struct LocalMarker` + derives `SumFields.use(by_fields)`
+    // for `Wrapper<LocalMarker>` (same `TypeHeadKey` as `Wrapper<u32>`, different type arg!).
+    // Must NOT steal `owner_pkg`'s `derive_site` — MUST reject with `E2271`!
+    let attacker_dir = dir.join("attacker_pkg");
+    fs::create_dir_all(attacker_dir.join("src")).unwrap();
+    fs::write(
+        attacker_dir.join("package.fl"),
+        r#"
+pub const PACKAGE = {
+    namespace: "test.s0",
+    name: "attacker_pkg",
+    version: "0.1.0",
+    entry: "src/lib.fl",
+    dependencies: {
+        deriver_pkg: { path: "../deriver_pkg" },
+        owner_pkg: { path: "../owner_pkg" },
+    },
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        attacker_dir.join("src/lib.fl"),
+        r#"
+use deriver_pkg.{SumFields, by_fields};
+use owner_pkg.Wrapper;
+
+pub struct LocalMarker { pub tag: u8 }
+
+derive SumFields.use(by_fields) for Wrapper<LocalMarker>;
+
+pub fn steal(w: *Wrapper<LocalMarker>) -> u32 {
+    w.as(SumFields).sum_u32()
+}
+"#,
+    )
+    .unwrap();
+
+    let attacker_rep = check_path_fcu(&attacker_dir, &sysroot, cache_dir, 2).unwrap();
+    let attacker_diags = attacker_rep.diagnostics.join("\n");
+    assert!(
+        attacker_rep.error_count > 0 && attacker_diags.contains("E2271"),
+        "expected E2271 when attacker_pkg derives for Wrapper<LocalMarker> despite owner_pkg's Wrapper<u32> derive, got errs={}:\n{attacker_diags}",
+        attacker_rep.error_count
+    );
+}
+
+#[test]
+fn bug6_variant_pattern_view_observe_releases_env_borrows_on_scope_exit() {
+    let dir = fresh_temp_dir("s0-bug6-observe-borrow");
+
+    // Positive (O0 + O2): `VariantPatternView` with `quote unit: lift *Unit` releases its
+    // `PatView::Observe` `env_borrows` when the inner `do { ... }` block exits (and on guard-false),
+    // allowing subsequent `unit.root = ...` mutation without false `E7403`.
+    let ok_src = r#"
+use std.prelude.*;
+
+enum InstTag { lit, nop }
+derive Clone, Copy, Eq for InstTag;
+
+struct Unit {
+    pub root: u32,
+    pub tag: InstTag,
+}
+
+struct InstView where quote unit: lift *Unit {
+    pub dummy: u32,
+}
+
+impl Clone for InstView<unit> where quote unit: lift *Unit {
+    fn clone(*self) -> InstView<unit> { InstView<unit> { dummy: self.dummy.* } }
+}
+impl Copy for InstView<unit> where quote unit: lift *Unit {}
+
+pure comptime fn view_payload(tag: Symbol) -> Type {
+    tag match {
+        .lit => u32,
+        .nop => void,
+        _ => NoReturn,
+    }
+}
+
+impl VariantPatternView for InstView<unit> where quote unit: lift *Unit {
+    assoc Tag: Type = InstTag;
+    assoc View: pure comptime fn(Symbol) -> Type = view_payload;
+
+    fn variant_pattern_view_tag(*self) -> InstTag {
+        unit.tag.*
+    }
+
+    fn variant_pattern_view_payload(*self, comptime tag: Symbol) -> View(tag) {
+        inline if tag is do {
+            .lit => unit.root.*,
+            _ => (),
+        }
+    }
+}
+
+unsafe impl StableVariantPatternView for InstView<unit> where quote unit: lift *Unit {}
+
+pub fn main() -> i32 {
+    var u = Unit { root: 42u32, tag: InstTag.lit };
+    var seen: u32 = 0u32;
+    do {
+        let p = u.ref;
+        let v = InstView<.unit = p> { dummy: 0u32 };
+        let .lit(x) = v else {
+            return 1;
+        };
+        seen = x;
+    }
+    -- After the `do` block exits, `PatView::Observe` borrow on `u` MUST be released!
+    u.root = 99u32;
+    -- Also check match guard-false path releases the observe borrow cleanly:
+    do {
+        let p2 = u.ref;
+        let v2 = InstView<.unit = p2> { dummy: 0u32 };
+        let _ = v2 match {
+            .lit(y) if y == 0u32 => 1u32,
+            _ => 0u32,
+        };
+    }
+    u.root = 100u32;
+    if seen == 42u32 and u.root == 100u32 { 0 } else { 2 }
+}
+"#;
+    assert_eq!(
+        build_and_run_case(&dir, "observe_release_ok", ok_src, OptimizationLevel::O0),
+        0
+    );
+    assert_eq!(
+        build_and_run_case(&dir, "observe_release_ok", ok_src, OptimizationLevel::O2),
+        0
+    );
+
+    // Negative (soundness!): mutating `u.root` WHILE the `InstView<.unit = p>` observe binding is
+    // still live in the SAME scope MUST still be rejected with `E7403`!
+    let bad_src = r#"
+use std.prelude.*;
+
+enum InstTag { lit, nop }
+derive Clone, Copy, Eq for InstTag;
+
+struct Unit {
+    pub root: u32,
+    pub tag: InstTag,
+}
+
+struct InstView where quote unit: lift *Unit {
+    pub dummy: u32,
+}
+
+impl Clone for InstView<unit> where quote unit: lift *Unit {
+    fn clone(*self) -> InstView<unit> { InstView<unit> { dummy: self.dummy.* } }
+}
+impl Copy for InstView<unit> where quote unit: lift *Unit {}
+
+pure comptime fn view_payload(tag: Symbol) -> Type {
+    tag match {
+        .lit => u32,
+        .nop => void,
+        _ => NoReturn,
+    }
+}
+
+impl VariantPatternView for InstView<unit> where quote unit: lift *Unit {
+    assoc Tag: Type = InstTag;
+    assoc View: pure comptime fn(Symbol) -> Type = view_payload;
+
+    fn variant_pattern_view_tag(*self) -> InstTag {
+        unit.tag.*
+    }
+
+    fn variant_pattern_view_payload(*self, comptime tag: Symbol) -> View(tag) {
+        inline if tag is do {
+            .lit => unit.root.*,
+            _ => (),
+        }
+    }
+}
+
+unsafe impl StableVariantPatternView for InstView<unit> where quote unit: lift *Unit {}
+
+pub fn bad() -> u32 {
+    var u = Unit { root: 42u32, tag: InstTag.lit };
+    let p = u.ref;
+    let v = InstView<.unit = p> { dummy: 0u32 };
+    let .lit(x) = v else {
+        return 0u32;
+    };
+    u.root = 99u32;
+    x
+}
+"#;
+    let (errs, diags) = check_case(&dir, "observe_still_borrowed_bad", bad_src);
+    assert!(
+        errs > 0 && diags.contains("E7403"),
+        "expected E7403 when mutating borrowed Unit while InstView observe binding is still in scope, got errs={errs}:\n{diags}"
+    );
+}

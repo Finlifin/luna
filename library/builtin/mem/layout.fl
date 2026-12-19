@@ -8,6 +8,7 @@ use protocols.formatting.writer.ByteWriter;
 use protocols.hash.{Hash, Hasher}
 use protocols.resources.{Clone, Copy}
 use types.tuple.Tuple;
+use verification.read;
 
 {-
     Allocation layouts validate arithmetic before a future allocator receives
@@ -143,6 +144,10 @@ pure fn usize_to_u64(value: usize) -> ?u64 {
 }
 
 impl Eq for Layout {
+    spec fn eq_effect(*self, other: *Self) -> MemoryEffect {
+        read(self) and read(other)
+    }
+
     fn eq(*self, other: *Self) -> bool {
         self.size.* == other.size.* and self.alignment.* == other.alignment.*
     }

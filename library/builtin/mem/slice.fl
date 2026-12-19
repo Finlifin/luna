@@ -367,7 +367,7 @@ impl Slice<T> where T {
         Slice<T> { raw_addr: 0, raw_len: 0 }
     }
 
-    pub unsafe fn from_raw_parts(addr: usize, len: usize) -> Self {
+    pub pure unsafe fn from_raw_parts(addr: usize, len: usize) -> Self {
         Slice<T> { raw_addr: if Type.size_of(T) == 0 or len == 0 { 0 } else { addr }, raw_len: len }
     }
 
@@ -629,7 +629,9 @@ impl Slice<T> where T {
     }
 
     pub fn binary_search_by(*self, f: %c fn(*T) -> Order) -> BinarySearch
-    where c: Type.vars.Closure, requires repeatable(f)
+    where
+        c: Type.vars.Closure,
+        requires repeatable(f),
     {
         let base = self.raw_addr.*;
         var lo: usize = 0;
@@ -670,7 +672,9 @@ impl Slice<T> where T {
     }
 
     pub fn partition_point(*self, pred: %c fn(*T) -> bool) -> usize
-    where c: Type.vars.Closure, requires repeatable(pred)
+    where
+        c: Type.vars.Closure,
+        requires repeatable(pred),
     {
         let base = self.raw_addr.*;
         var lo: usize = 0;

@@ -176,6 +176,8 @@ impl CalleeContractView {
                     | SignatureGuarantee::DropOutcomesParam(..)
             )
         });
+        let has_trait_effect = SignatureGuarantee::decode(guarantees)
+            .any(|g| matches!(g, SignatureGuarantee::TraitEffect(_)));
         let precise_accesses = abstract_views
             || has_poly_outcomes
             || SignatureGuarantee::decode(guarantees).any(|g| {
@@ -337,10 +339,13 @@ impl CalleeContractView {
             });
             (PurityTier::P0, MemoryEffect::Unknown)
         } else if sig_declares_empty {
-            flags = flags.with(VerifyFlags::IS_PURE);
+            flags = flags
+                .with(VerifyFlags::IS_PURE)
+                .with(VerifyFlags::NO_SYNC)
+                .with(VerifyFlags::NO_FREE);
             footprint.clear();
             (PurityTier::P4, MemoryEffect::None)
-        } else if precise_accesses || has_explicit_outcomes {
+        } else if (precise_accesses || has_explicit_outcomes) && !has_trait_effect {
             // Only emit `ArgMemRead`/`ArgMemReadWrite` when every non-connect footprint
             // directly accesses a flat pointer parameter (no nested pointer deref, no
             // interior buffer kill, and no non-param root; Issue 0032).
@@ -364,6 +369,9 @@ impl CalleeContractView {
                     .iter()
                     .all(|fp| matches!(fp.kind, FootprintKind::Read));
             let mem = if all_reads {
+                // Explicit read-only `outcomes` (no `system()`, no `write`, no `kill`, no
+                // volatile access) soundly guarantees `NO_SYNC` and `NO_FREE`.
+                flags = flags.with(VerifyFlags::NO_SYNC).with(VerifyFlags::NO_FREE);
                 if all_direct_param_mem && has_ptr_param {
                     MemoryEffect::ArgMemRead
                 } else {
@@ -733,13 +741,8 @@ pub(crate) fn resolve_ground_trait_method_impl(
     {
         return None;
     }
-    let imp_decl = fcu.find_matching_trait_impl_with_args(
-        interface,
-        subject.core,
-        &iface_args,
-        &[],
-        &[],
-    )?;
+    let imp_decl =
+        fcu.find_matching_trait_impl_with_args(interface, subject.core, &iface_args, &[], &[])?;
     let member_name = fcu.decls.meta(member)?.name;
     let imp = fcu.decls.impls.get(imp_decl.0)?;
     for &w in fcu.pool.extra_slice(imp.methods) {
@@ -1385,6 +1388,19 @@ pub trait VerifyBodyProvider: Sync {
             }
             VerifyKey::Instance(_) | VerifyKey::DropGlue(_) => None,
         }
+    }
+
+    /// Elaborate or fetch a specialized `BodyIr` for a generic or `derive fn` `spec fn`
+    /// instantiated at ground `type_args` (used to evaluate trait `spec fn` effect contracts
+    /// such as `Self.as(Eq).eq_effect(self, other)`).
+    fn specialized_spec_body(
+        &self,
+        pt: &mut PerThread<'_>,
+        decl: DeclId,
+        type_args: &[TermId],
+    ) -> Option<Arc<BodyIr>> {
+        let _ = (pt, decl, type_args);
+        None
     }
 
     /// Verification options (`check_mode`, bounded iteration caps).

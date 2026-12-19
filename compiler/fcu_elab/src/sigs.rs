@@ -1485,6 +1485,8 @@ fn elaborate_fn_sig_data(
             )
         };
         let has_own_reach = SignatureGuarantee::decode(&guarantee_words).any(is_reach);
+        let has_own_trait_effect = SignatureGuarantee::decode(&guarantee_words)
+            .any(|g| matches!(g, SignatureGuarantee::TraitEffect(_)));
         if let Ok(tr_hdr) = pt.ensure_trait_header(tr_decl, exec).copied() {
             for m_decl in fcu_tyres::decode_decl_slice(&pt.fcu.pool, tr_hdr.members) {
                 if pt
@@ -1497,10 +1499,19 @@ fn elaborate_fn_sig_data(
                     if !fn_sig.modifiers.is_comptime {
                         attrs |= tr_sig.attrs & DeclAttrBits::VALUE_RECEIVER;
                     }
-                    if !has_own_reach && !tr_sig.result_guarantees.is_empty() {
+                    if !tr_sig.result_guarantees.is_empty() {
                         let words = pt.fcu.pool.extra_slice(tr_sig.result_guarantees);
-                        for g in SignatureGuarantee::decode(words).filter(|g| is_reach(*g)) {
-                            g.encode(&mut guarantee_words);
+                        if !has_own_reach {
+                            for g in SignatureGuarantee::decode(words).filter(|g| is_reach(*g)) {
+                                g.encode(&mut guarantee_words);
+                            }
+                        }
+                        if outcome_words.is_empty() && !has_own_trait_effect {
+                            for g in SignatureGuarantee::decode(words)
+                                .filter(|g| matches!(g, SignatureGuarantee::TraitEffect(_)))
+                            {
+                                g.encode(&mut guarantee_words);
+                            }
                         }
                     }
                     break;
@@ -11663,6 +11674,29 @@ fn sig_access_path(
     {
         return Some((slot, SmallVec::new()));
     }
+    if let OwnedExprKind::Application(head, args) = &file.expr(expr).kind
+        && let [OwnedArg::Positional(actual)] = args.as_slice()
+        && let Some(decl) = resolve_expr_to_decl(pt, file, *head)
+        && pt
+            .fcu
+            .decls
+            .meta(decl)
+            .is_some_and(|m| m.flags.contains(DeclFlags::IS_SPEC))
+        && let Ok(sig) = pt.ensure_decl_sig(decl, exec).copied()
+    {
+        let pool = &pt.fcu.pool;
+        let formal = pool.term_slice(sig.param_domains);
+        if formal.len() == 1
+            && matches!(pool.view(formal[0]), TermData::Primitive(p) if integer(p))
+            && matches!(
+                pool.view(extract_fn_ret_ty(pool, sig.sig)),
+                TermData::Pointer(_)
+            )
+            && let Some(slot) = sig_expr_root_param(file, *actual, params)
+        {
+            return Some((slot, SmallVec::new()));
+        }
+    }
     let OwnedExprKind::TakeRefCell { target, .. } = &file.expr(expr).kind else {
         return sig_param_path(exec, pt, file, expr, params, domains);
     };
@@ -11818,6 +11852,88 @@ fn trait_receiver_view(
     Some((slot, index as u32))
 }
 
+/// Recognize an associated `spec fn` returning `MemoryEffect` in a trait method's `outcomes`
+/// clause (e.g. `Self.as(Eq<.Rhs = Rhs>).eq_effect(self, other)` or
+/// `Self.as(Splice).splice_effect()`), returning its member ordinal within `parent_trait`.
+fn trait_effect_spec(
+    exec: &FcuElabExecutor,
+    pt: &mut PerThread<'_>,
+    file: &OwnedFileHir,
+    expr: OwnedExprId,
+    members: &[DeclId],
+    parent_trait: Option<DeclId>,
+) -> Option<u32> {
+    if members.is_empty() || expr.is_none() {
+        return None;
+    }
+    let OwnedExprKind::Application(head, _) = &file.expr(expr).kind else {
+        return None;
+    };
+    let OwnedExprKind::Projection(base, name) = &file.expr(*head).kind else {
+        return None;
+    };
+    let is_self_expr = |e: OwnedExprId| {
+        matches!(
+            &file.expr(e).kind,
+            OwnedExprKind::TySelf | OwnedExprKind::SelfValue
+        ) || matches!(&file.expr(e).kind, OwnedExprKind::UnresolvedIdent(n) if n == "Self")
+    };
+    let as_trait_expr: Option<OwnedExprId> = match &file.expr(*base).kind {
+        OwnedExprKind::Cast(subj, tr_expr) | OwnedExprKind::DynCast(subj, tr_expr)
+            if is_self_expr(*subj) =>
+        {
+            Some(*tr_expr)
+        }
+        OwnedExprKind::Application(as_head, as_args) if as_args.len() == 1 => {
+            if let (OwnedExprKind::Projection(subj, as_name), OwnedArg::Positional(tr_expr)) =
+                (&file.expr(*as_head).kind, &as_args[0])
+                && as_name == "as"
+                && is_self_expr(*subj)
+            {
+                Some(*tr_expr)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
+    let target_ok = if is_self_expr(*base) {
+        true
+    } else if let Some(tr_expr) = as_trait_expr {
+        if let Some(pt_decl) = parent_trait {
+            let mut tr_head = tr_expr;
+            while let OwnedExprKind::NFApplication(h, _)
+            | OwnedExprKind::Application(h, _)
+            | OwnedExprKind::ExtendedApplication(h, _) = &file.expr(tr_head).kind
+            {
+                tr_head = *h;
+            }
+            let resolved_tr = resolve_expr_to_decl(pt, file, tr_head);
+            let name_matches = pt.fcu.decls.meta(pt_decl).is_some_and(|m| {
+                sig_expr_head_name(file, tr_head) == Some(pt.fcu.pool.sym_str(m.name))
+            });
+            resolved_tr == Some(pt_decl) || name_matches
+        } else {
+            true
+        }
+    } else {
+        false
+    };
+    if !target_ok {
+        return None;
+    }
+    let index = members.iter().position(|&member| {
+        pt.fcu.decls.meta(member).is_some_and(|m| {
+            m.flags.contains(DeclFlags::IS_SPEC) && pt.fcu.pool.sym_str(m.name) == name.as_str()
+        })
+    })?;
+    let signature = pt.ensure_decl_sig(members[index], exec).ok()?.sig;
+    if extract_fn_ret_ty(&pt.fcu.pool, signature) != TermId::MEMORY_EFFECT {
+        return None;
+    }
+    Some(index as u32)
+}
+
 fn collect_sig_accesses(
     exec: &FcuElabExecutor,
     pt: &mut PerThread<'_>,
@@ -11920,6 +12036,10 @@ fn collect_sig_accesses(
             )
         }),
         OwnedExprKind::Application(head, args) | OwnedExprKind::ExtendedApplication(head, args) => {
+            if let Some(ord) = trait_effect_spec(exec, pt, file, expr, members, parent_trait) {
+                SignatureGuarantee::TraitEffect(ord).encode(out);
+                return true;
+            }
             if matches!(
                 sig_expr_head_name(file, *head),
                 Some("connect" | "mem_connect" | "mem_connect_eff")

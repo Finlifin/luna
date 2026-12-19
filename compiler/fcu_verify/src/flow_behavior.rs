@@ -3236,7 +3236,8 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
                 let is_self_call = callee_decl == Some(self.body.header.decl);
                 self.walk_expr(env, callee);
                 let mut arg_origins = TextOriginSet::default();
-                let mut arg_snaps: SmallVec<[LocalIdx; 8]> = SmallVec::with_capacity(arguments.len());
+                let mut arg_snaps: SmallVec<[LocalIdx; 8]> =
+                    SmallVec::with_capacity(arguments.len());
                 for arg in arguments.iter() {
                     let o = self.walk_expr(env, arg.value);
                     arg_origins.join(&o.text);
@@ -3281,7 +3282,8 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
                 let is_self_call = callee_decl == Some(self.body.header.decl);
                 self.walk_expr(env, callee);
                 let mut arg_origins = TextOriginSet::default();
-                let mut arg_snaps: SmallVec<[LocalIdx; 8]> = SmallVec::with_capacity(arguments.len());
+                let mut arg_snaps: SmallVec<[LocalIdx; 8]> =
+                    SmallVec::with_capacity(arguments.len());
                 for arg in arguments.iter() {
                     let o = self.walk_expr(env, arg);
                     arg_origins.join(&o.text);
@@ -4642,6 +4644,111 @@ pub fn verify_flow_and_certify_summary(
             body.root,
             diag_code::PURE_VIOLATION,
             "`pure fn` cannot perform volatile or synchronization memory access (P4)",
+        );
+    }
+
+    // DR-0015 / explicit `outcomes` & `TraitEffect` soundness: whenever a signature certifies
+    // `NO_SYNC` / `NO_FREE` (empty or read-only explicit `outcomes`, or non-`system()`
+    // `TraitEffect` contract), enforce that the body performs NO volatile accesses, NO
+    // synchronization/atomic operations (`non_delegated_clears_no_sync`), and (for read-only /
+    // empty contracts) NO deallocations (`non_delegated_clears_no_free`).
+    let has_explicit_outcomes = body.contracts.outcomes.is_some();
+    let (
+        sig_declares_empty,
+        has_any_read_guarantee,
+        declared_allows_volatile,
+        declared_allows_sync,
+        declared_allows_free,
+    ) = if let Some(s) = decl_sig {
+        let mut is_empty = false;
+        let mut has_read = false;
+        let mut allows_volatile = false;
+        let mut allows_sync = false;
+        let mut allows_write_or_kill = false;
+        for g in fcu::decl_table::SignatureGuarantee::decode(
+            checker.pt.fcu.pool.extra_slice(s.result_guarantees),
+        ) {
+            match g {
+                fcu::decl_table::SignatureGuarantee::Empty => {
+                    is_empty = true;
+                }
+                fcu::decl_table::SignatureGuarantee::Read(..)
+                | fcu::decl_table::SignatureGuarantee::ReadView(..)
+                | fcu::decl_table::SignatureGuarantee::ReadEnv(_)
+                | fcu::decl_table::SignatureGuarantee::ReadRegion(_) => {
+                    has_read = true;
+                }
+                fcu::decl_table::SignatureGuarantee::System
+                | fcu::decl_table::SignatureGuarantee::TraitEffect(_)
+                | fcu::decl_table::SignatureGuarantee::CallOutcomesParam(..)
+                | fcu::decl_table::SignatureGuarantee::DropOutcomesParam(..) => {
+                    allows_volatile = true;
+                    allows_sync = true;
+                    allows_write_or_kill = true;
+                }
+                fcu::decl_table::SignatureGuarantee::Write(..)
+                | fcu::decl_table::SignatureGuarantee::WriteView(..)
+                | fcu::decl_table::SignatureGuarantee::WriteEnv(_)
+                | fcu::decl_table::SignatureGuarantee::WriteRegion(_)
+                | fcu::decl_table::SignatureGuarantee::Kill(..)
+                | fcu::decl_table::SignatureGuarantee::Connect(..) => {
+                    allows_sync = true;
+                    allows_write_or_kill = true;
+                }
+                _ => {}
+            }
+        }
+        (
+            is_empty,
+            has_read,
+            allows_volatile,
+            allows_sync,
+            allows_write_or_kill,
+        )
+    } else {
+        (false, false, false, false, false)
+    };
+    let sig_certifies_readonly_or_empty = has_explicit_outcomes
+        && (sig_declares_empty || (has_any_read_guarantee && !declared_allows_sync));
+    let forbids_volatile =
+        (has_explicit_outcomes && !declared_allows_volatile) || mem.trait_effect_forbids_sync;
+    let forbids_sync = sig_certifies_readonly_or_empty || mem.trait_effect_forbids_sync;
+    let forbids_free =
+        (sig_certifies_readonly_or_empty && !declared_allows_free) || mem.trait_effect_forbids_free;
+    if ((forbids_volatile && checker.has_volatile_access)
+        || (forbids_sync && (mem.non_delegated_clears_no_sync || affine.drop_clears_no_sync)))
+        && mem.first_error.is_none()
+        && checker.first_error.is_none()
+    {
+        let code = if mem.trait_effect_forbids_sync
+            || body.header.boundary() == Some(body_ir::ContractBoundary::TraitMethod)
+        {
+            diag_code::TRAIT_CONTRACT_VIOLATION
+        } else {
+            diag_code::OUTCOME_FOOTPRINT_EXCEEDED
+        };
+        checker.emit_error(
+            body.root,
+            code,
+            "volatile or synchronization memory access requires `system()` in declared `outcomes`",
+        );
+    }
+    if forbids_free
+        && (mem.non_delegated_clears_no_free || affine.drop_clears_no_free)
+        && mem.first_error.is_none()
+        && checker.first_error.is_none()
+    {
+        let code = if mem.trait_effect_forbids_free
+            || body.header.boundary() == Some(body_ir::ContractBoundary::TraitMethod)
+        {
+            diag_code::TRAIT_CONTRACT_VIOLATION
+        } else {
+            diag_code::OUTCOME_FOOTPRINT_EXCEEDED
+        };
+        checker.emit_error(
+            body.root,
+            code,
+            "memory deallocation exceeds declared read-only/empty `outcomes`",
         );
     }
 

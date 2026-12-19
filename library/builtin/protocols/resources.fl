@@ -61,6 +61,22 @@ impl Clone for void {
 
 impl Copy for void {}
 
+impl Clone for T
+where
+    T,
+    requires Type.predicates.is_integer(T),
+{
+    fn clone(*self) -> Self {
+        self.*
+    }
+}
+
+impl Copy for T
+where
+    T,
+    requires Type.predicates.is_integer(T),
+{}
+
 impl Clone for u8 {
     fn clone(*self) -> Self {
         self.*
