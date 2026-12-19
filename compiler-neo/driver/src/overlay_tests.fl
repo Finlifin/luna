@@ -621,6 +621,30 @@ test inline_deriver_selects_the_known_head_of_an_open_subject {
     std.panic.assert_eq(checked.exit_code, 0i32);
 }
 
+test generic_deriver_keeps_impl_and_method_shape_parameters_distinct {
+    let path = std.fmt.format("/tmp/luna-generic-guard-{}.fl", std.process.id());
+    let req = SemanticRequest { path: path.as_str(), sysroot: "compiler-neo/driver/fixtures/wave5/sysroot" }
+    var engine = DriverEngine<>.new(SessionOptions.default_options());
+    let before =
+        "struct Record where T { raw:u32, } "
+        "trait Code { fn code(*self, other:*Record<U>) -> usize where U; } "
+        "derive fn by_kind for Code where requires Type.predicates.is_struct(Self) or "
+        "Type.predicates.is_enum(Self) { fn code(*self, other:*Record<U>) -> usize where U { "
+        "inline if Type.predicates.is_struct(Self) { 42usize } else { meta.enum_variant_index(";
+    let after = ") } } } derive Code.use(by_kind) for Record<T> where T;";
+    let valid = std.fmt.format("{}self{}", before, after);
+    engine.set_overlay(req.path, valid.as_str()).unwrap();
+    std.panic.assert_eq(engine.execute_semantic(.check_cmd, req).unwrap().exit_code, 0i32);
+
+    -- Record<U> shares the head and slot number of Record<T>, but U
+    -- is bound by the method. It has no evidence for this operation.
+    let invalid = std.fmt.format("{}other{}", before, after);
+    engine.set_overlay(req.path, invalid.as_str()).unwrap();
+    let rejected = engine.execute_semantic(.check_cmd, req).unwrap();
+    std.panic.assert_eq(rejected.exit_code, 1i32);
+    std.panic.assert_eq(rejected.diagnostics[0usize].code.*.number, 2202u16);
+}
+
 test inline_deriver_cannot_apply_subject_guards_to_unrelated_operands {
     let path = std.fmt.format("/tmp/luna-shape-guard-{}.fl", std.process.id());
     let req = SemanticRequest { path: path.as_str(), sysroot: "compiler-neo/driver/fixtures/wave5/sysroot" }

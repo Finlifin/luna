@@ -68,10 +68,17 @@ fn admits(
 ) -> bool where quote fc: *Fcu, Phase: Type {
     return false while not state.observing_inline.*;
     let file = state.input.*;
-    let method? = file.owner(state.source_owner()) else { return false; }
-    let outer? = method.lexical_parent else { return false; }
-    let parent? = file.relocate(outer) else { return false; }
-    var binder = Binder.open(fc, file, parent)! {
+    var method = Binder.open(fc, file, state.source_owner())! {
+        _ => return false,
+    }
+    let parent? = method.ref.parent() else { return false; }
+
+    -- The guard belongs to the generated impl, but its Self is compared
+    -- to a value in the method body. Enter the impl through the method
+    -- so its parameters skip the method's own binders, just as they do
+    -- when resolving the receiver.
+    method.evidence = state.unit.*;
+    var binder = method.ref.enclosing(parent)! {
         _ => return false,
     }
     let root = binder.owner.node;
