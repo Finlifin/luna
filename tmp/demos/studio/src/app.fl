@@ -1,6 +1,6 @@
 use silver_editor.{Editor, Move}
 use silver_grid.{DesktopEvent, DesktopKey, EditorView, KeyMod, Surface, TerminalView}
-use silver_vterm.{Activity, CellPos, CellSelection, Session, TermGrid}
+use silver_vterm.{Activity, CellPos, CellSelection, Client, Session, TermGrid}
 use std.prelude.*;
 
 const SAMPLE: str =
@@ -29,7 +29,7 @@ struct Layout {
 
 derive Clone, Copy for Layout;
 
-fn layout(mode: Mode, w: usize, h: usize) -> Layout {
+fn layout(mode: Mode, w: usize, h: usize, .client: Client = Client.shell) -> Layout {
     let footer = h.saturating_sub(2usize);
     let available = footer.saturating_sub(2usize);
     let term_height = mode match {
@@ -38,7 +38,7 @@ fn layout(mode: Mode, w: usize, h: usize) -> Layout {
         .both => (available * 2usize / 5usize).max(4usize).min(available),
     }
     let editor_rows = if mode == Mode.editor { footer.saturating_sub(1usize) } else { available - term_height }
-    let reserved = inline if build.target.is_windows() { 1usize } else { 0usize }
+    let reserved = client.local_input().select(1usize, 0usize);
     Layout {
         editor_rows: editor_rows,
         term_top: editor_rows + 2usize,
@@ -54,6 +54,7 @@ struct App {
     view: EditorView,
     term: TermGrid,
     port: ?Session,
+    client: Client,
     terminal: TerminalView,
     command: Editor,
     focused: bool,
@@ -70,7 +71,12 @@ struct App {
     menu: ?silver_grid.GridMenu = null,
 }
 
-fn menu_count(terminal: bool) -> usize = if terminal { 5usize } else { 10usize }
+fn menu_count(terminal: bool, client: Client) -> usize {
+    return 10usize while not terminal;
+    if build.target.is_windows() and client != Client.shell { 6usize } else { 5usize }
+}
+
+fn size_command(l: Layout) -> String = std.fmt.format("stty rows {} cols {}", l.term_rows, l.term_cols);
 
 fn menu_item(terminal: bool, index: usize) -> Tuple<str, str, u8> {
     if terminal {
@@ -79,7 +85,8 @@ fn menu_item(terminal: bool, index: usize) -> Tuple<str, str, u8> {
             1usize => ("Paste", "Ctrl+Shift+V", 118u8),
             2usize => ("Select visible text", "", 0u8),
             3usize => ("Scroll to top", "", 1u8),
-            _ => ("Scroll to bottom", "", 2u8),
+            4usize => ("Scroll to bottom", "", 2u8),
+            _ => ("Copy stty command", "", 3u8),
         }
     }
     index match {
@@ -177,7 +184,7 @@ fn edit(doc: *Editor, key: DesktopKey, mods: KeyMod, .single_line: bool = false)
     true
 }
 
--- Only the Windows pipe frontend edits a local command. PTY clients own
+-- Only the Windows cmd frontend edits a local command. PTY clients own
 -- their own word boundaries and receive the original key sequence.
 fn erase_command_word(doc: *Editor) {
     let sel = doc.selection();
@@ -212,7 +219,7 @@ impl App {
         s.resize()! {
             _ => return false,
         }
-        let l = layout(self.mode.*, s.cols(), s.rows());
+        let l = layout(self.mode.*, s.cols(), s.rows(), .client = self.client.*);
         self.layout.* = l;
         if self.port is port? do {
             port.resize(self.term, l.term_cols.as(u16), l.term_rows.as(u16))! {
@@ -250,14 +257,18 @@ impl App {
             let y = l.term_top - 1usize;
             s.band(y, BAR);
             s.label(2usize, y, "TERMINAL", focus.select(ACCENT, SUB), BAR, .flags = 1u32);
-            let source = inline if build.target.is_windows() { "cmd.exe  /  pipes" } else { "shell  /  PTY" }
+            let source = self.client.* match {
+                .ssh => "OpenSSH  /  SSH",
+                .plink => "Plink  /  SSH",
+                .shell => if self.client.*.local_input() { "cmd.exe  /  pipes" } else { "shell  /  PTY" },
+            }
             s.label(14usize, y, if self.port matches null { "Session ended" } else { source }, SUB, BAR);
             if self.term.offset() != 0usize {
                 let info = std.fmt.format("scrollback -{}", self.term.offset());
                 s.label(36usize, y, info.as_str(), ACCENT, BAR);
             }
-            self.terminal.paint(self.term, s, l.term_top, focus and not build.target.is_windows());
-            inline if build.target.is_windows() {
+            self.terminal.paint(self.term, s, l.term_top, focus and not self.client.*.local_input());
+            if self.client.*.local_input() {
                 let row = l.term_top + l.term_rows;
                 var input = EditorView {}
                 input.reveal(self.command, 1usize, s.cols());
@@ -272,6 +283,9 @@ impl App {
             s.label(9usize, y, self.query.as_str(), TEXT, BAR);
         } else if self.status.* != "" {
             s.label(2usize, y, self.status.*, 0xf3c68cu32, BAR);
+        } else if focus and build.target.is_windows() and self.client.* != Client.shell {
+            let hint = std.fmt.format("Ctrl+J  LF    {}    Right-click to copy    Ctrl+Shift+V  Paste", size_command(l));
+            s.label(2usize, y, hint.as_str(), TEXT, BAR);
         } else if focus {
             s.label(2usize, y, "Ctrl+Shift+C  Copy    Ctrl+Shift+V  Paste     Shift+PgUp  Scroll", TEXT, BAR);
         } else {
@@ -284,7 +298,7 @@ impl App {
             s.band(y + 1usize, BAR);
         }
         if self.menu is menu? do {
-            for i in 0usize..menu_count(self.focused.*) {
+            for i in 0usize..menu_count(self.focused.*, self.client.*) {
                 let (label, shortcut, _) = menu_item(self.focused.*, i);
                 menu.draw_item(s, i, label, shortcut);
             }
@@ -324,7 +338,7 @@ impl App {
             self.reveal();
             return;
         }
-        inline if build.target.is_windows() {
+        if self.client.*.local_input() {
             if text.find("\n") != null or text.find("\r") != null {
                 self.status.* = "Paste one command at a time";
                 return;
@@ -353,7 +367,7 @@ impl App {
                 );
             return;
         }
-        inline if build.target.is_windows() {
+        if self.client.*.local_input() {
             if key == DesktopKey.backspace and mods.alt {
                 erase_command_word(self.command);
             } else if key == DesktopKey.enter {
@@ -559,7 +573,7 @@ impl App {
                 let _ = self.doc.move_to(pos, false);
             }
         }
-        self.menu.* = silver_grid.GridMenu.place(x, y, s.cols(), s.rows(), menu_count(terminal));
+        self.menu.* = silver_grid.GridMenu.place(x, y, s.cols(), s.rows(), menu_count(terminal, self.client.*));
     }
 
     fn choose(*self, s: *Surface, selected: ?usize) {
@@ -567,6 +581,10 @@ impl App {
         let i? = selected else { return; }
         let (_, _, code) = menu_item(self.focused.*, i);
         code match {
+            3u8 => {
+                let cmd = size_command(self.layout.*);
+                self.status.* = if s.copy(cmd.as_str()) { "Copied stty command" } else { "Clipboard unavailable" }
+            },
             0u8 =>
                 self
                     .terminal
@@ -675,7 +693,7 @@ impl App {
     }
 }
 
-fn run(mode: Mode, path: str, replay: bool, decorated: bool) -> i32 {
+fn run(mode: Mode, path: str, replay: bool, decorated: bool, client: Client, destination: str, service: u16) -> i32 {
     let text = if path.is_empty() {
         String.from_str(SAMPLE)
     } else {
@@ -686,14 +704,17 @@ fn run(mode: Mode, path: str, replay: bool, decorated: bool) -> i32 {
     var s = Surface.open("Silver Studio", .decorated = decorated)! {
         _ => return 41i32,
     }
-    let l = layout(mode, s.cols(), s.rows());
+    let l = layout(mode, s.cols(), s.rows(), .client = client);
     var term = TermGrid.new(l.term_cols.as(u16), l.term_rows.as(u16), 2048usize)! {
         _ => return 42i32,
     }
     var port: ?Session = null;
     if mode != Mode.editor {
-        port = Session.open(term.ref)! {
-            _ => return 43i32,
+        port = Session.open(term.ref, .client = client, .destination = destination, .port = service)! {
+            _ => {
+                let _ = std.fmt.eprintln("Unable to start terminal session. Check the destination and installed client path.");
+                return 43i32;
+            },
         }
     }
     var app = App {
@@ -702,6 +723,7 @@ fn run(mode: Mode, path: str, replay: bool, decorated: bool) -> i32 {
         view: EditorView {},
         term: term,
         port: port,
+        client: client,
         terminal: TerminalView.new(),
         command: Editor.new(""),
         focused: mode == Mode.terminal,
@@ -807,6 +829,9 @@ test pane_bounds {
         }
         assert(l.editor_rows + 2usize == l.term_top and l.footer + 2usize == rows);
     }
+    let remote = layout(.terminal, 120usize, 40usize, .client = Client.plink);
+    assert(remote.term_top + remote.term_rows == remote.footer and not Client.ssh.local_input());
+    assert(size_command(remote).equals_str("stty rows 36 cols 117"));
     let small = layout(.terminal, 0usize, 0usize);
     assert(small.term_rows == 1usize and small.term_cols == 1usize);
 }

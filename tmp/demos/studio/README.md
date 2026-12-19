@@ -17,6 +17,19 @@ Wine 在 Wayland 下优先使用原生 Wayland 驱动，若可用则从 wlr-rand
 Windows x64 从 Linux 用 Zig 交叉编译，运行需要 Wine。只构建时在可选的
 `--wine` 后加 `--build-only`。产物在本目录的 target/luna 下，运行时请保留同目录动态库。
 
+## 登录 Linux
+
+Windows x64 解压后在程序目录运行。使用已有的 Plink 或 OpenSSH，支持客户端主机别名和非默认端口。
+
+```powershell
+.\studio.exe --plink user@host
+.\studio.exe --ssh user@host --port=2222
+```
+
+默认查找 Program Files 下的 PuTTY、系统 OpenSSH 和 PATH 中的绝对目录。可用 SILVER_PLINK_EXE 或 SILVER_SSH_EXE 指定完整 exe 路径。Linux 可用相同选项，客户端从 PATH 查找。
+
+远程会话直接透传输入。首次连接先核对客户端显示的主机指纹。Plink 的管道提示以 Ctrl+J 提交，登录后回车仍按 VT 模式发送。OpenSSH 建议使用已配置的主机密钥与密钥代理，部分 Windows 版本的交互认证需要控制台。Windows 的管道无法同步远端 PTY 大小。在 Linux shell 提示符处右键选择 Copy stty command，按 Ctrl+Shift+V 粘贴并回车。调整窗口后可重复。程序不会自动执行远端命令。
+
 ## 操作
 
 右键打开当前区域的菜单。点击或用上下键和 Enter 选择，Esc 或点击外部关闭。编辑器保留右键点击处的选区，终端可选择可见文本或跳转至滚动历史两端。

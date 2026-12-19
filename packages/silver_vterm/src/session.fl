@@ -5,6 +5,7 @@ use std.prelude.*;
 
 const Port: Type = DynamicLink {
     sv_start: fn(i32, i32) -> usize,
+    sv_remote: fn(i32, i32, i32, usize, i32) -> usize,
     sv_end: fn(usize) -> void,
     sv_read: fn(usize, usize, u32) -> i32,
     sv_write: fn(usize, usize, u32) -> i32,
@@ -14,7 +15,20 @@ const Port: Type = DynamicLink {
     error _ => builtin.compiler.compile_error("invalid session ABI"),
 }
 
+pub enum Client {
+    shell,
+    ssh,
+    plink,
+}
+
+derive Clone, Copy, Eq for Client;
+
+impl Client {
+    pub fn local_input(self) -> bool = build.target.is_windows() and self == Client.shell;
+}
+
 pub enum SessionErr {
+    InvalidDestination,
     Unavailable,
     SpawnFailed,
     IoFailed,
@@ -41,13 +55,31 @@ pub struct Session {
     sent: usize = 0usize,
 }
 
+fn start(api: *Port, cols: i32, rows: i32, client: Client, destination: str, port: u16) -> !SessionErr usize {
+    if client == Client.shell {
+        unsafe { api.sv_start(cols, rows) }
+    } else {
+        let kind = if client == Client.ssh { 1i32 } else { 2i32 }
+        std.ffi.with_cstr(destination, |s| unsafe { api.sv_remote(cols, rows, kind, s.addr(), port.as(i32)) })! {
+            _ => return error SessionErr.InvalidDestination,
+        }
+    }
+}
+
 impl Session {
-    pub fn open(grid: *TermGrid) -> !SessionErr Self {
+    pub fn open(grid: *TermGrid, .client: Client = Client.shell, .destination: str = "", .port: u16 = 0u16) -> !SessionErr Self {
+        return error SessionErr.InvalidDestination while (client == Client.shell and not destination.is_empty())
+            or (client != Client.shell and destination.is_empty())
+            or (client == Client.shell and port != 0u16)
+            or destination.len() > 512usize
+            or destination.starts_with("-");
         let path = inline if build.target.is_windows() { "silver_session.dll" } else { "\$ORIGIN/libsilver_session.so" }
         let api = Port.instantiate(path)! {
             _ => return error SessionErr.Unavailable,
         }
-        let handle = unsafe { api.sv_start(grid.cols().as(i32), grid.rows().as(i32)) }
+        let cols = grid.cols().as(i32);
+        let rows = grid.rows().as(i32);
+        let handle = start(api.ref, cols, rows, client, destination, port)!;
         return error SessionErr.SpawnFailed while handle == 0usize;
         Session { api: api, handle: handle, parser: VtParser.new(), read_buf: Vec<u8>.with_capacity(65536usize), outgoing: Vec<u8>.new() }
     }

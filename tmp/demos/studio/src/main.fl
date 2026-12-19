@@ -2,7 +2,7 @@ mod app;
 mod stress;
 
 use silver_editor.Editor;
-use silver_vterm.{Activity, Session, TermColor, TermGrid, VtParser}
+use silver_vterm.{Activity, Client, Session, TermColor, TermGrid, VtParser}
 use std.prelude.*;
 
 pub fn main() -> i32 {
@@ -41,12 +41,23 @@ pub fn main() -> i32 {
     }
     var mode = app.Mode.both;
     var file = String.new();
+    var client = Client.shell;
+    var port = 0u16;
     var replay = false;
     var decorated = true;
     for i in 1usize..args.len() {
         let arg = args[i].as_str();
         when {
             arg == "--no-decoration" => decorated = false,
+            arg == "--ssh" or arg == "--plink" => {
+                return 30i32 while client != Client.shell;
+                client = if arg == "--ssh" { Client.ssh } else { Client.plink }
+            },
+            arg.starts_with("--port=") => {
+                return 30i32 while port != 0u16;
+                let n? = parse_port(arg.slice(7u64, arg.byte_length()).unwrap()) else { return 30i32; }
+                port = n;
+            },
             arg == "--terminal" => mode = app.Mode.terminal,
             arg == "--editor" => mode = app.Mode.editor,
             arg == "--replay" => replay = true,
@@ -54,9 +65,31 @@ pub fn main() -> i32 {
             else => file.push_str(arg),
         }
     }
-    return 30i32 while mode == app.Mode.terminal and not file.is_empty();
+    if client != Client.shell {
+        return 30i32 while file.is_empty() or mode == app.Mode.editor or replay;
+        return app.run(app.Mode.terminal, "", false, decorated, client, file.as_str(), port);
+    }
+    return 30i32 while port != 0u16 or (mode == app.Mode.terminal and not file.is_empty());
     return 30i32 while replay and (mode != app.Mode.both or not file.is_empty());
-    app.run(mode, file.as_str(), replay, decorated)
+    app.run(mode, file.as_str(), replay, decorated, client, "", port)
+}
+
+fn parse_port(text: str) -> ?u16 {
+    var n = 0u32;
+    var iter = text.bytes();
+    while iter.next() is ch? do {
+        return null while ch < 48u8 or ch > 57u8;
+        n = n * 10u32 + (ch - 48u8).as(u32);
+        return null while n > 65535u32;
+    }
+    return null while n == 0u32;
+    n.as(u16)
+}
+
+test remote_port {
+    assert(parse_port("22") == 22u16 and parse_port("65535") == 65535u16);
+    assert(parse_port("65536") == null and parse_port("0") == null);
+    assert(parse_port("-1") == null and parse_port("22 -v") == null);
 }
 
 fn self_test() -> i32 {

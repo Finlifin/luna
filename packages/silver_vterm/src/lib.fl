@@ -3,7 +3,7 @@ mod parser;
 mod tests;
 mod session;
 
-pub use session.{Activity, Session, SessionErr}
+pub use session.{Activity, Client, Session, SessionErr}
 
 pub use grid.{
     Arrow,
