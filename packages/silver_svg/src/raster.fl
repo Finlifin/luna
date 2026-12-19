@@ -57,7 +57,7 @@ derive Clone, Copy for Crossing;
 
 -- Deposit a signed step in two neighboring cells. Prefix summation then
 -- gives exact horizontal coverage for the sub-row without visiting its span.
-fn step(row: *Vec<f32>, x: f32, weight: f32) {
+fn step(row: *Vec<f32>, touched: *Vec<u64>, x: f32, weight: f32) {
     let limit = row.len() - 1usize;
     let p = x.max(0.0f32).min(limit.as(f32));
     let i = p.as(usize);
@@ -65,9 +65,18 @@ fn step(row: *Vec<f32>, x: f32, weight: f32) {
     let fraction = p - i.as(f32);
     row[i].* += weight * (1.0f32 - fraction);
     row[i + 1usize].* += weight * fraction;
+
+    -- Preserve the original sum order within each pixel. A bit marks a
+    -- possible change of coverage, including two cells across a word edge.
+    let word = i / 64usize;
+    let bit = (i % 64usize).as(u32);
+    touched[word].* = builtin.math.bit_or(touched[word].*, 3u64.wrapping_shl(bit));
+    if bit == 63u32 {
+        touched[word + 1usize].* = builtin.math.bit_or(touched[word + 1usize].*, 1u64);
+    }
 }
 
-fn sample(edges: *Vec<Edge>, y: f32, x0: f32, even: bool, hits: *Vec<Crossing>, row: *Vec<f32>, budget: *usize) -> !SvgErr void {
+fn sample(edges: *Vec<Edge>, y: f32, x0: f32, even: bool, hits: *Vec<Crossing>, row: *Vec<f32>, touched: *Vec<u64>, budget: *usize) -> !SvgErr void {
     hits.clear();
     for i in 0usize..edges.len() {
         let edge = edges[i].*;
@@ -93,7 +102,7 @@ fn sample(edges: *Vec<Edge>, y: f32, x0: f32, even: bool, hits: *Vec<Crossing>, 
         winding = if even { 1i32 - winding } else { winding + hit.direction }
         let after = winding != 0i32;
         if before != after {
-            step(row, hit.x, if after { 0.25f32 } else { -0.25f32 });
+            step(row, touched, hit.x, if after { 0.25f32 } else { -0.25f32 });
         }
     }
 }
@@ -133,23 +142,52 @@ fn fill(canvas: *RasterCanvas, clip: Rect, path: *Path, matrix: Matrix, color: L
         row.push(0.0f32);
     }
     var hits = Vec<Crossing>.new();
+    let words = size / 64usize + 1usize;
+    var touched = Vec<u64>.with_capacity(words);
+    for _ in 0usize..words {
+        touched.push(0u64);
+    }
     let fb = canvas.framebuffer();
+    var active = Vec<Edge>.new();
+    let bands = edges.len() > 8usize and y1 - y0 > 16usize;
     for y in y0..y1 {
+        -- Filter in path order, so ties and the sorting work charged against
+        -- the input budget stay identical. Reuse the subset for 64 samples.
+        if bands and (y - y0) % 16usize == 0usize {
+            active.clear();
+            for i in 0usize..edges.len() {
+                let e = edges[i].*;
+                continue while e.a.y.max(e.b.y) <= y.as(f32) or e.a.y.min(e.b.y) >= (y + 16usize).as(f32);
+                active.push(e);
+            }
+        }
+        let candidates = if bands { active.ref } else { edges.ref }
         for k in 0usize..4usize {
             let sy = y.as(f32) + (k.as(f32) + 0.5f32) * 0.25f32;
-            sample(edges.ref, sy, x0.as(f32), even, hits.ref, row.ref, budget)!;
+            sample(candidates, sy, x0.as(f32), even, hits.ref, row.ref, touched.ref, budget)!;
         }
+
+        -- The right clip edge terminates any remaining span. Visit set bits
+        -- in increasing x order instead of probing every pixel in the row.
+        touched[words - 1usize].* = builtin.math.bit_or(touched[words - 1usize].*, 1u64.wrapping_shl((size % 64usize).as(u32)));
         var alpha = 0.0f32;
         var start = 0usize;
-        for j in 0usize..(size + 1usize) {
-            let inc = row[j].*;
-            continue while inc == 0.0f32 and j < size;
-            if alpha > 0.0f32 and start < j {
-                fb.blend_span((x0 + start).as(u32), (x0 + j).as(u32), y.as(u32), color.with_alpha(color.a * alpha.min(1.0f32)));
+        for word in 0usize..words {
+            var changes = touched[word].*;
+            continue while changes == 0u64;
+            touched[word].* = 0u64;
+            while changes != 0u64 {
+                let j = word * 64usize + changes.trailing_zeros().as(usize);
+                changes = builtin.math.bit_and(changes, changes - 1u64);
+                let inc = row[j].*;
+                continue while inc == 0.0f32 and j < size;
+                if alpha > 0.0f32 and start < j {
+                    fb.blend_span((x0 + start).as(u32), (x0 + j).as(u32), y.as(u32), color.with_alpha(color.a * alpha.min(1.0f32)));
+                }
+                alpha += inc;
+                row[j].* = 0.0f32;
+                start = j;
             }
-            alpha += inc;
-            row[j].* = 0.0f32;
-            start = j;
         }
     }
 }
