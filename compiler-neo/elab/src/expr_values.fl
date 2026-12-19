@@ -196,7 +196,7 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         }
 
         let sig = self.signature(d)!;
-        if self.runtime_static(n, d, sig) is value? do {
+        if self.runtime_static(n, d, sig)! is value? do {
             return value;
         }
         if sigs.function_core(fc, sig).is_some() {

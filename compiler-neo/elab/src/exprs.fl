@@ -141,15 +141,30 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
 
     fn value_type(*self, e: ExprId) -> TypeRef = self.unit.*.body.body.ty_of(e).unwrap();
 
+    -- A field of a dereferenced record is also a place. Build only
+    -- the pointer chain when borrowing it. Keep the original load for
+    -- by-value users and never treat a loaded pointer as its slot.
+    fn borrowed_address(*self, n: HirNode, place: ExprId, result: TypeRef) -> ?ExprId {
+        let body = self.unit.*.body.body;
+        let view = luna_body_ir.BodyExprView<.body = body> { id: place }
+        if view is .memory(.unary { op: .read_ptr, value }) do {
+            return value while self.value_type(value) == result;
+        }
+        let .aggregate(.field { op, value, index }) = view else { return null; }
+        return null while not (op matches .field or .anon_field);
+        let base = self.value_type(value);
+        return null while self.packed_field(base);
+        let pointer = self.borrowed_address(n, value, self.pointer_to(base))?;
+        let kind = if op == RawOp.field { RawOp.ptr_field } else { RawOp.ptr_anon_field }
+        let packed = luna_body_ir.pack2(pointer.raw_u32(), index);
+        self.unit.*.body.push_expr(kind, packed, result, .span = n.span)
+    }
+
     fn emit(*self, n: HirNode, op: RawOp, data: u64, result: TypeRef) -> ExprId {
-        -- Borrowing a dereferenced place uses the original pointer.
-        -- No load occurs, so no read effect or temporary is introduced.
         if op == RawOp.address_of {
-            let body = self.unit.*.body.body;
             let place = ExprId.new(data.as(u32)).unwrap();
-            let view = luna_body_ir.BodyExprView<.body = body> { id: place }
-            if view is .memory(.unary { op: .read_ptr, value }) do {
-                return value while self.value_type(value) == result;
+            if self.borrowed_address(n, place, result) is address? do {
+                return address;
             }
         }
         self.unit.*.body.push_expr(op, data, result, .span = n.span)
@@ -211,12 +226,17 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     -- A static has a frozen initializer and a distinct storage identity.
     -- Read its place at runtime so address formation (including an implicit
     -- method borrow) can recover that identity through the dereference.
-    fn runtime_static(*self, n: HirNode, d: DeclId, sig: TermId) -> ?ExprId {
-        return null while self.phase() != .runtime_phase;
-        let source = fc.decls.source(d)?;
+    fn runtime_static(*self, n: HirNode, d: DeclId, sig: TermId) -> !ElabErr ?ExprId {
+        let source? = fc.decls.source(d) else { return null; }
         return null while source.owner.item_tag != .static_def;
-        let owner = self.input.*.owner(self.source_owner())?;
-        return null while owner.item_tag == .static_def;
+        let owner = self.input.*.owner(self.source_owner()).ok_or(ElabErr.InvalidDeclaration)!;
+        return error self
+            .reject(
+                .ComptimeFailed,
+                luna_base.diag_codes.E2503,
+                "a static storage location cannot be read at comptime",
+                .hint = "use a const binding for a compile-time value",
+            ) while self.phase() == .comptime_phase or owner.item_tag == .static_def;
         let addr = self.emit(n, RawOp.static_address, d.raw_u32().as(u64), self.pointer_to(ty(sig)));
         self.emit(n, RawOp.read_ptr, addr.raw_u32().as(u64), ty(sig))
     }
@@ -352,7 +372,7 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             }
 
             let sig = self.signature(d)!;
-            if self.runtime_static(n, d, sig) is value? do {
+            if self.runtime_static(n, d, sig)! is value? do {
                 return value;
             }
             if sigs.function_core(fc, sig).is_some() {

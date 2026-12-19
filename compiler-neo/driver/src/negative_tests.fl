@@ -2406,3 +2406,15 @@ test implicit_receiver_borrows_static_storage_only_for_a_static_place {
     let good = assemble(head, "item", ".get() }");
     repair(7306u16, bad.as_str(), good.as_str());
 }
+
+test static_reads_require_runtime_but_field_borrows_do_not_load_storage {
+    let head = "struct Data { x:u32, } static global:Data = Data { x:42u32 } ";
+    let read = assemble(head, "pub fn get()->u32 where outcomes empty_effect() { ", "global.x }");
+    let addr = assemble(head, "pub fn addr()->*u32 where outcomes empty_effect() { ", "global.x.ref }");
+    repair(7301u16, read.as_str(), addr.as_str());
+    repair(
+        2503u16,
+        "static slot:u32=42u32; const copy:u32=slot;",
+        "const slot:u32=42u32; const copy:u32=slot;",
+    );
+}
