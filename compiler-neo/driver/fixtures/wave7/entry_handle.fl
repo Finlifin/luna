@@ -14,6 +14,9 @@ pub fn main() -> i32 {
     }
     open(map.ref, 1u32) match {
         .vacant(v) => 2i32,
-        .occupied(o) => o.get_mut().*,
+        .occupied(o) => {
+            return 3i32 while o.key().* != 1u32;
+            o.get_mut().*
+        },
     }
 }

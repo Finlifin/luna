@@ -2,9 +2,25 @@ use std.collections.HashMap;
 
 pub fn main() -> i32 {
     var map = HashMap<u32, i32>.new();
-    let _ = map.entry(1u32).or_insert(40i32);
+    let _ = map.entry(1u32).or_insert(38i32);
     let _ = map.entry(1u32).or_insert_with(|| -> i32 { 99i32 });
+    let _ =
+        map
+            .entry(1u32)
+            .and_modify(
+                |p: *i32| {
+                    p.* += 2i32;
+                },
+            );
 
+    let _ =
+        map
+            .entry(2u32)
+            .and_modify(
+                |p: *i32| {
+                    p.* += 4i32;
+                },
+            );
     let _ = map.entry(2u32).or_insert_with(|| -> i32 { 2i32 });
     let _ = map.entry(2u32).or_insert(99i32);
     map.get(1u32).unwrap() + map.get(2u32).unwrap()
