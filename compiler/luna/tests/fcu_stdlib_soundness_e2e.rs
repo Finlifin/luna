@@ -1123,3 +1123,213 @@ fn main() -> i32 {
         );
     });
 }
+
+/// Issue #0220: `VecDeque<Zst>[idx]` must not trap with `SIGILL` (`cap == 0`
+/// is the valid ZST invariant) and `as_slices()` must use non-null aligned
+/// `Type.align_of(T)` rather than `0usize`.
+#[test]
+fn issue_0220_vecdeque_zst_index_and_as_slices() {
+    with_large_stack(|| {
+        let dir = TempCaseDir::new("0220");
+
+        let src = r#"
+use std.collections.VecDeque;
+
+^attrs.compilation.inline_never
+fn test_zst_deque() -> i32 {
+    var d = VecDeque<void>.new();
+    d.push_back(());
+    d.push_back(());
+    let p0: *void = d[0usize];
+    let p1: *void = d[1usize];
+    let slices = d.as_slices();
+    let addr0 = unsafe { builtin.mem.ptr_addr(p0) };
+    let addr1 = unsafe { builtin.mem.ptr_addr(p1) };
+    if d.len() == 2usize and slices.len() == 2usize and addr0 != 0usize and addr1 != 0usize {
+        0
+    } else {
+        1
+    }
+}
+
+fn main() -> i32 {
+    test_zst_deque()
+}
+"#;
+        assert_exit_zero(
+            &build_and_run_output(dir.path(), "zst_o0", src, OptimizationLevel::O0),
+            "0220 zst O0",
+        );
+        assert_exit_zero(
+            &build_and_run_output(dir.path(), "zst_o2", src, OptimizationLevel::O2),
+            "0220 zst O2",
+        );
+    });
+}
+
+/// Issue #0250: `String` must not implement safe `AsRef<Vec<u8>>` (which would
+/// expose a writable `*Vec<u8>` breaking the UTF-8 invariant); mutable backing
+/// access is gated behind `unsafe fn as_mut_vec`.
+#[test]
+fn issue_0250_string_no_safe_as_ref_vec_u8() {
+    with_large_stack(|| {
+        let dir = TempCaseDir::new("0250");
+
+        let (errs, diag) = check_case(
+            dir.path(),
+            "as_ref_vec_rejected",
+            r#"
+use std.collections.Vec;
+use std.string.String;
+
+fn main() -> i32 {
+    var s = String.from_str("hello");
+    let raw_vec = s.as(AsRef<Vec<u8>>).as_ref();
+    raw_vec.push(0xFFu8);
+    0
+}
+"#,
+        );
+        assert!(
+            errs > 0,
+            "expected `String.as(AsRef<Vec<u8>>)` to be rejected, got:\n{diag}"
+        );
+
+        let (errs, diag) = check_case(
+            dir.path(),
+            "safe_as_mut_vec_rejected",
+            r#"
+use std.string.String;
+
+fn main() -> i32 {
+    var s = String.from_str("hello");
+    let _ = s.as_mut_vec();
+    0
+}
+"#,
+        );
+        assert!(
+            errs > 0 && diag.contains("E2262"),
+            "expected E2262 on safe `String.as_mut_vec()`, got errs={errs}:\n{diag}"
+        );
+
+        let ok_src = r#"
+use std.string.String;
+
+fn main() -> i32 {
+    var s = String.from_str("hi");
+    unsafe {
+        s.as_mut_vec().push(33u8);
+    }
+    if s.is_valid_utf8() and s.len() == 3usize { 0 } else { 1 }
+}
+"#;
+        assert_exit_zero(
+            &build_and_run_output(dir.path(), "ok_o0", ok_src, OptimizationLevel::O0),
+            "0250 ok O0",
+        );
+        assert_exit_zero(
+            &build_and_run_output(dir.path(), "ok_o2", ok_src, OptimizationLevel::O2),
+            "0250 ok O2",
+        );
+    });
+}
+
+/// Issue #0209: `MpscSender.try_send` and `MpmcSender.try_send` must transfer
+/// ZST ownership with `builtin.mem.forget(value)` rather than dropping `value`
+/// on send (preventing double-drop on receive or channel teardown).
+#[test]
+fn issue_0209_channel_zst_send_does_not_drop_on_send() {
+    with_large_stack(|| {
+        let dir = TempCaseDir::new("0209");
+
+        // Type/effect verification of ZST Drop channel roundtrip (native build
+        // of `TrySendErr<ZstDrop>` awaits backend #0208).
+        let (errs, diag) = check_case(
+            dir.path(),
+            "zst_drop_check",
+            r#"
+use std.sync.atomics.{AtomicOrdering, AtomicU64, static_atomic_u64};
+use std.sync.{mpsc_channel, mpmc_channel, Send};
+
+static MPSC_DROPS: AtomicU64 = static_atomic_u64(0u64);
+static MPMC_DROPS: AtomicU64 = static_atomic_u64(0u64);
+
+struct ZstDropMpsc {}
+impl Send for ZstDropMpsc {}
+impl Drop for ZstDropMpsc {
+    fn drop(*self) { let _ = MPSC_DROPS.fetch_add(1u64, AtomicOrdering.acq_rel); }
+}
+
+struct ZstDropMpmc {}
+impl Send for ZstDropMpmc {}
+impl Drop for ZstDropMpmc {
+    fn drop(*self) { let _ = MPMC_DROPS.fetch_add(1u64, AtomicOrdering.acq_rel); }
+}
+
+fn main() -> i32 {
+    let (tx, rx) = mpsc_channel<ZstDropMpsc>();
+    let _ = tx.try_send(ZstDropMpsc {});
+    let _ = rx.try_recv();
+    let (tx2, rx2) = mpmc_channel<ZstDropMpmc>(4usize);
+    let _ = tx2.try_send(ZstDropMpmc {});
+    let _ = rx2.try_recv();
+    0
+}
+"#,
+        );
+        assert_eq!(errs, 0, "expected ZST Drop channel check to pass, got:\n{diag}");
+
+        // End-to-end O0/O2 execution for ZST `void` and non-ZST `Drop` values.
+        let ok_src = r#"
+use std.sync.atomics.{AtomicOrdering, AtomicU64, static_atomic_u64};
+use std.sync.{mpsc_channel, mpmc_channel, Send};
+
+static BOX_DROPS: AtomicU64 = static_atomic_u64(0u64);
+
+struct CountDrop {
+    tag: u64,
+}
+impl Send for CountDrop {}
+impl Drop for CountDrop {
+    fn drop(*self) {
+        let _ = BOX_DROPS.fetch_add(1u64, AtomicOrdering.acq_rel);
+    }
+}
+
+fn main() -> i32 {
+    do {
+        let (tx, rx) = mpsc_channel<void>();
+        tx.try_send(())! { _ => return 1, };
+        let _ = rx.try_recv()! { _ => return 2, };
+    };
+    do {
+        let (tx2, rx2) = mpmc_channel<void>(4usize);
+        tx2.try_send(())! { _ => return 3, };
+        let _ = rx2.try_recv()! { _ => return 4, };
+    };
+    do {
+        let (tx3, rx3) = mpsc_channel<CountDrop>();
+        tx3.try_send(CountDrop { tag: 1u64 })! { _ => return 5, };
+        let v = rx3.try_recv()! { _ => return 6, };
+        let _ = v;
+    };
+    do {
+        let (tx4, rx4) = mpmc_channel<CountDrop>(4usize);
+        tx4.try_send(CountDrop { tag: 2u64 })! { _ => return 7, };
+        let v2 = rx4.try_recv()! { _ => return 8, };
+        let _ = v2;
+    };
+    if BOX_DROPS.load(AtomicOrdering.acquire) == 2u64 { 0 } else { 9 }
+}
+"#;
+        assert_exit_zero(
+            &build_and_run_output(dir.path(), "ok_o0", ok_src, OptimizationLevel::O0),
+            "0209 ok O0",
+        );
+        assert_exit_zero(
+            &build_and_run_output(dir.path(), "ok_o2", ok_src, OptimizationLevel::O2),
+            "0209 ok O2",
+        );
+    });
+}

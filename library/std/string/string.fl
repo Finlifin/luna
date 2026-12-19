@@ -232,6 +232,14 @@ where
 
     pub fn into_bytes(self) -> Vec<u8, .A = A, .allocator = a> = self.bytes;
 
+    {-
+        Returns a mutable pointer to the backing UTF-8 byte vector.
+
+        Safety: Callers must preserve valid RFC 3629 UTF-8 across the entire
+        buffer before any subsequent `String` or `str` operation observes it.
+    -}
+    pub unsafe fn as_mut_vec(*self) -> &self *Vec<u8, .A = A, .allocator = a> = self.bytes;
+
     pub fn try_reserve(*self, additional: usize) -> !AllocErr void
     where
         outcomes
@@ -611,15 +619,6 @@ where
         state.write(self.bytes.as_slice());
         state.write_u8(0xFFu8);
     }
-}
-
-impl AsRef<Vec<u8, .A = A, .allocator = a>> for String<.A = A, .allocator = a>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote a: lift *A,
-{
-    fn as_ref(*self) -> *Vec<u8, .A = A, .allocator = a> = self.bytes;
 }
 
 impl ConcatPatternView for String<.A = A, .allocator = a>

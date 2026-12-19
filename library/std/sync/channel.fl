@@ -424,7 +424,7 @@ where
                 builtin.mem.raw_write(slot_addr_at<T>(st.buf_addr.*, tail), value);
             }
         } else {
-            retire_value(value);
+            builtin.mem.forget(value);
         }
         let cur_len = st.len.*;
         st.len.* = builtin.mem.checked_add_usize(cur_len, 1) match {
@@ -768,7 +768,7 @@ where
                 builtin.mem.raw_write(slot_addr_at<T>(st.buf_addr.*, tail), value);
             }
         } else {
-            retire_value(value);
+            builtin.mem.forget(value);
         }
         let cur_len = st.len.*;
         st.len.* = builtin.mem.checked_add_usize(cur_len, 1) match {

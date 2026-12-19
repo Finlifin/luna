@@ -650,7 +650,7 @@ where
         let len = self.raw_len.*;
         return VecDequeSlice<T>.empty() while len == 0usize;
         if Type.size_of(T) == 0usize {
-            return VecDequeSlice<T> { first_part: unsafe { Slice<T>.from_raw_parts(0usize, len) }, second_part: Slice<T>.empty() }
+            return VecDequeSlice<T> { first_part: unsafe { Slice<T>.from_raw_parts(Type.align_of(T), len) }, second_part: Slice<T>.empty() }
         }
         let cap = self.raw_cap.*;
         let head = self.raw_head.*;
@@ -722,7 +722,7 @@ where
     fn index(*self, idx: usize) -> *T {
         let len = self.raw_len.*;
         let cap = self.raw_cap.*;
-        assumes idx < len and cap > 0usize;
+        assumes idx < len and (Type.size_of(T) == 0usize or cap > 0usize);
         let slot = ring_index(self.raw_head.*, idx, cap);
         unsafe { builtin.mem.raw_ptr(T, slot_address(T, self.raw_addr.*, slot)) }
     }
