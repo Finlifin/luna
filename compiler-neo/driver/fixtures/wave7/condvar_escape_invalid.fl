@@ -1,0 +1,8 @@
+use std.prelude.*;
+use std.sync.{Condvar, Mutex, MutexGuard}
+
+pub fn bad() -> MutexGuard<i32> {
+    let m = Mutex<i32>.new(42i32);
+    let cv = Condvar.new();
+    cv.wait_while(m.lock(), |value| false)
+}

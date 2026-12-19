@@ -377,7 +377,7 @@ impl Condvar {
         Condvar { seq: AtomicU32.new(0) }
     }
 
-    pub fn wait(*self, guard: MutexGuard<T>) -> &guard MutexGuard<T>
+    pub fn wait(*self, guard: MutexGuard<T>) -> &carried_view(guard) MutexGuard<T>
     where
         T: Type,
         requires T :- Send,
@@ -393,7 +393,7 @@ impl Condvar {
         res
     }
 
-    pub fn wait_while(*self, guard: MutexGuard<T>, cond: %c fn(*T) -> bool) -> &guard MutexGuard<T>
+    pub fn wait_while(*self, guard: MutexGuard<T>, cond: %c fn(*T) -> bool) -> &carried_view(guard) MutexGuard<T>
     where
         T: Type,
         requires T :- Send,
@@ -401,7 +401,10 @@ impl Condvar {
         requires repeatable(cond),
         requires nonescaping_args(cond),
         outcomes
-            modify(self) and read(.external) and write(.external) and read(guard) and write(guard.as_cell()) and kill(guard.lock) and kill(.external) and system(),
+            modify(self, carried_view(guard), carried_view(cond), .external)
+                and kill(guard.lock)
+                and kill(.external)
+                and system(),
     {
         var cur = guard;
         while cond(cur.as_ptr()) {
@@ -410,7 +413,7 @@ impl Condvar {
         cur
     }
 
-    pub fn wait_timeout(*self, guard: MutexGuard<T>, dur: Duration) -> &guard Tuple<MutexGuard<T>, WaitTimeoutResult>
+    pub fn wait_timeout(*self, guard: MutexGuard<T>, dur: Duration) -> &carried_view(guard) Tuple<MutexGuard<T>, WaitTimeoutResult>
     where
         T: Type,
         requires T :- Send,
