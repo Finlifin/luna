@@ -711,3 +711,33 @@ test flat_snapshots_reject_type_handles_without_reporting_missing_dependencies {
         .panic
         .assert(diagnostic.message.as_str().contains("cannot be represented in an FLV1 comptime snapshot"));
 }
+
+test pointer_view_uses_the_package_that_defines_the_protocol {
+    let path = std.fmt.format("/tmp/luna-pointer-view-{}.fl", std.process.id());
+    let req = SemanticRequest { path: path.as_str(), sysroot: "compiler-neo/driver/fixtures/wave5/sysroot" }
+    var engine = DriverEngine<>.new(SessionOptions.default_options());
+    let protocols =
+        "pub const convert = .mem_addr_ptr'builtin; "
+        "pub spec fn from_bits(x:usize) -> *T where T { convert(x) } "
+        "pub trait AsCell { spec fn as_cell(self) -> MemoryView; } "
+        "impl AsCell for *T where T { spec fn as_cell(self) -> MemoryView { self'refcell } } "
+        "pub mod prelude {}";
+    engine
+        .set_overlay("compiler-neo/driver/fixtures/wave5/sysroot/verification/lib.fl", protocols)
+        .unwrap();
+
+    let allowed = "pub fn observe(x:usize) where outcomes read(verification.from_bits<u8>(x)) {}";
+    engine.set_overlay(req.path, allowed).unwrap();
+    let clean = engine.execute_semantic(.check_cmd, req).unwrap();
+    std.panic.assert_eq(clean.exit_code, 0i32);
+    std.panic.assert(clean.diagnostics.is_empty());
+
+    let unrelated =
+        "pub fn observe(x:usize, other:*u8) where outcomes read(verification.from_bits<u8>(x)) "
+        "{ let _ = other.*; }";
+    engine.set_overlay(req.path, unrelated).unwrap();
+    let failed = engine.execute_semantic(.check_cmd, req).unwrap();
+    std.panic.assert_eq(failed.exit_code, 1i32);
+    std.panic.assert_eq(failed.diagnostics.len(), 1usize);
+    std.panic.assert_eq(failed.diagnostics[0usize].code.*.number, 7301u16);
+}
