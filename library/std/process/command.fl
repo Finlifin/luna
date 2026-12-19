@@ -854,6 +854,15 @@ where
         deliver_alloc<alloc>(self.try_args(args))
     }
 
+    -- Replacing the optional path retires the old allocation. The
+    -- command descriptor and its other fields keep their addresses.
+    pub spec fn cwd_storage(*self) -> MemoryView {
+        self.cwd match {
+            path? => path.buffer(),
+            null => empty_view(),
+        }
+    }
+
     pub fn try_current_dir(*self, dir: str) -> !AllocErr &self *Self
     where
         outcomes
@@ -861,7 +870,7 @@ where
                 and read(dir)
                 and read(.heap)
                 and write(.heap)
-                and kill(self.cwd)
+                and kill(self.cwd_storage())
                 and kill(.heap)
                 and system(),
     {
@@ -877,7 +886,7 @@ where
                 and read(dir)
                 and read(.heap)
                 and write(.heap)
-                and kill(self.cwd)
+                and kill(self.cwd_storage())
                 and kill(.heap)
                 and system(),
     {

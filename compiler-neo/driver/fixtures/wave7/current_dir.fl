@@ -1,0 +1,8 @@
+use std.process.Command;
+
+pub fn main() -> i32 {
+    var cmd = Command<>.new("tool");
+    let alias = cmd.current_dir("./old");
+    let changed = alias.current_dir("./new");
+    if changed.get_program() == "tool" { 42i32 } else { 1i32 }
+}
