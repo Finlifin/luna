@@ -316,9 +316,7 @@ impl:calls Lower {
             or (w.kind matches .caller_assumption(_) or .dependent_member(_));
         let begin = call.arguments.start_usize();
         let callee = BodyExprView<.body = body> { id: self.edge(begin)! }
-        let .call(
-            .method { member, iface, subject, interface_arguments, method_arguments: _ },
-        ) = callee else {
+        let .call(.method { member, iface, subject, interface_arguments, method_arguments }) = callee else {
             return error IirVerifyErr.UnresolvedMetaOrEvidence;
         }
 
@@ -337,6 +335,15 @@ impl:calls Lower {
         let types = if inherited { interface_arguments } else { w.impl_subst }
         let instance = luna_body_ir.InstanceArgs { types: types, runtime: subject.env }
         var carried = self.carried_atoms(instance)!;
+        let own = method_arguments.ok_or(IirVerifyErr.UnresolvedMetaOrEvidence)!;
+        let method = luna_body_ir.InstanceArgs { types: own, runtime: call.runtime }
+        let origins = self.carried_atoms(method)!;
+        for i in 0usize..origins.len() {
+            let atom = origins.get(i).unwrap();
+            if not carried.as_slice().contains(atom.ref) {
+                carried.push(atom);
+            }
+        }
         if inherited {
             let value = self.specialize(subject)!;
             let pool = self.fc.*.pool;
@@ -350,19 +357,14 @@ impl:calls Lower {
         let runtime =
             self.runtime_arguments(f, call.environments, call.runtime, carried.as_slice(), delivered.ref)!;
 
+        var omit = Vec<u32>.new();
+        self.static_positions(member, omit.ref);
+        return error IirVerifyErr.MalformedTypeRef while omit.len() > count.as(usize);
         p.word(member.raw_u32());
-        p.word(count);
+        p.word(count - omit.len().as(u32));
         p.word((carried.len() + delivered.len()).as(u32));
         p.word(0u32);
-
-        if call.indexed {
-            self.arguments(p.ref, args)!;
-        } else {
-            for i in 0usize..count.as(usize) {
-                p.word(i.as(u32) * 256u32);
-                p.push(self.visit(self.edge(begin + i + 1usize)!)!);
-            }
-        }
+        self.runtime_inputs(p.ref, args, call.indexed, omit.as_slice())!;
 
         for i in 0usize..carried.len() {
             p.push(self.carry(f, carried.get(i).unwrap())!);
@@ -371,9 +373,11 @@ impl:calls Lower {
             p.push(self.visit(delivered.get(i).unwrap())!);
         }
 
-        p.word(types.len / 2u32);
-        for i in 0usize..types.len_usize() / 2usize {
-            p.ty(self.type_at(types.start_usize() + i * 2usize)!);
+        p.word((types.len + own.len) / 2u32);
+        for group in [types, own] {
+            for i in 0usize..group.len_usize() / 2usize {
+                p.ty(self.type_at(group.start_usize() + i * 2usize)!);
+            }
         }
 
         p.word(runtime.raw_u32());

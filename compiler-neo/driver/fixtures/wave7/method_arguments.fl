@@ -1,0 +1,37 @@
+trait Invoke {
+    fn apply(self, value: T, f: %c fn(T) -> u32) -> u32
+    where
+        T,
+        c: Type.vars.Closure,
+        requires nonescaping_args(f),
+    {
+        f(value)
+    }
+}
+
+struct DefaultRunner {}
+
+impl Invoke for DefaultRunner {}
+
+struct Runner where A {
+    context: A,
+}
+
+impl Invoke for Runner<A> where A {
+    fn apply(self, value: T, f: %c fn(T) -> u32) -> u32
+    where
+        T,
+        c: Type.vars.Closure,
+        requires nonescaping_args(f),
+    {
+        f(value)
+    }
+}
+
+pub fn main() -> u32 {
+    let a = DefaultRunner {}
+    let b = Runner<bool> { context: true }
+    let first = a.as(Invoke).apply(20u32, |x: u32| -> u32 { x });
+    let second = b.as(Invoke).apply(11u32, |x: u32| -> u32 { x + x });
+    first + second
+}

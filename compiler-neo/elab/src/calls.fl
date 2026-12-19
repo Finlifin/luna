@@ -981,14 +981,33 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         -- Quote contracts address this prefix by substitution ordinal.
         let body = self.unit.*.body.body;
         let view = BodyExprView<.body = body> { id: callee }
-        let inherited = view match {
-            .call(.function { arguments, ... }) => expr_methods.type_arguments(body, arguments.types)!,
-            _ => Vec<TypeRef>.new(),
-        }
-        words.push(.word((inherited.len() + metas.len() + positional.len()).as(u32)));
-        words.push(.env(env));
-        for i in 0usize..inherited.len() {
-            words.push(.ty(inherited.get(i).unwrap()));
+        let count = metas.len() + positional.len();
+        var operation = RawOp.function_instance;
+        if view is .call(.method { iface, subject, interface_arguments, method_arguments, ... }) do {
+            -- The witness owns the impl arguments. Keep method-local
+            -- arguments in the separate suffix of its typed call head.
+            return error ElabErr.InvalidCall while not method_arguments
+                .ok_or(ElabErr.InvalidCall)!
+                .is_empty();
+            operation = RawOp.trait_method;
+            let inherited = expr_methods.type_arguments(body, interface_arguments)!;
+            words.push(.decl(iface));
+            words.push(.word(inherited.len().as(u32)));
+            words.push(.word(count.as(u32)));
+            words.push(.ty(subject));
+            for i in 0usize..inherited.len() {
+                words.push(.ty(inherited.get(i).unwrap()));
+            }
+        } else {
+            let inherited = view match {
+                .call(.function { arguments, ... }) => expr_methods.type_arguments(body, arguments.types)!,
+                _ => Vec<TypeRef>.new(),
+            }
+            words.push(.word((inherited.len() + count).as(u32)));
+            words.push(.env(env));
+            for i in 0usize..inherited.len() {
+                words.push(.ty(inherited.get(i).unwrap()));
+            }
         }
         for i in 0usize..metas.len() {
             let actual = self
@@ -1007,7 +1026,7 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         for i in 0usize..positional.len() {
             words.push(.ty(positional[i].*));
         }
-        self.packet(n, RawOp.function_instance, .decl(decl), words.as_slice(), self.value_type(callee))
+        self.packet(n, operation, .decl(decl), words.as_slice(), self.value_type(callee))
     }
 
     fn call(*self, n: HirNode, want: ?TypeRef, trailing: ?HirNodeId) -> !ElabErr ExprId {
@@ -1135,7 +1154,7 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             },
         }
 
-        if invoke.witness.is_none() and self.phase() == .runtime_phase {
+        if self.phase() == .runtime_phase {
             if target_decl is d? do {
                 if clauses.input.owner(d) is owner? do {
                     if not owner.modifiers.is_comptime and not owner.modifiers.is_quote {
@@ -1322,14 +1341,15 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
 
         var selected = invoke;
         var positional = Vec<TypeRef>.new();
-        if invoke.witness.is_none() and self.phase() == .runtime_phase {
+        if self.phase() == .runtime_phase {
             if target_decl is d? do {
                 self.positional_actuals(clauses.input, d, params, args.as_slice(), positional.ref)!;
             }
         }
         if
-            invoke.witness.is_none()
-                and (not metas.is_empty() or clauses.env != RuntimeEnvId.empty or not positional.is_empty())
+            not metas.is_empty()
+                or not positional.is_empty()
+                or (invoke.witness.is_none() and clauses.env != RuntimeEnvId.empty)
         {
             let decl = target_decl.ok_or(ElabErr.InvalidCall)!;
             selected.callee =

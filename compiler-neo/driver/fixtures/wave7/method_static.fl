@@ -1,0 +1,19 @@
+trait Transform {
+    fn reduce(self, x: u32, comptime .increment: u32 = 2u32) -> u32;
+}
+
+struct TransformImpl {}
+
+impl Transform for TransformImpl {
+    fn reduce(self, x: u32, comptime .increment: u32 = 2u32) -> u32 {
+        x + increment
+    }
+}
+
+pub fn main() -> u32 {
+    let a = TransformImpl {}
+    let b = TransformImpl {}
+    let first = a.as(Transform).reduce(18u32);
+    let second = b.as(Transform).reduce(.increment = 3u32, .x = 19u32);
+    first + second
+}

@@ -1143,8 +1143,8 @@ impl Remap<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         let member = requested.unwrap_or(original);
         return error ElabErr.InvalidCall while original != member
             or abstract != proof.subject
-            or iface != proof.trait_decl
-            or method_arguments.ok_or(ElabErr.InvalidCall)!.len != 0u32;
+            or iface != proof.trait_decl;
+        let suffix = expr_methods.type_arguments(source, method_arguments.ok_or(ElabErr.InvalidCall)!)!;
         let originals = expr_methods.type_arguments(source, interface_arguments)!;
         var args = Vec<TypeRef>.new();
         for i in 0usize..originals.len() {
@@ -1187,10 +1187,13 @@ impl Remap<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         var words = Vec<BodyOperand>.new();
         words.push(.decl(iface));
         words.push(.word(args.len().as(u32)));
-        words.push(.word(0u32));
+        words.push(.word(suffix.len().as(u32)));
         words.push(.ty(subject));
         for i in 0usize..args.len() {
             words.push(.ty(args.get(i).unwrap()));
+        }
+        for i in 0usize..suffix.len() {
+            words.push(.ty(caller.captured_type(self.witness.*, suffix.get(i).unwrap())!));
         }
         let emitted = self.packet(RawOp.trait_method, .decl(target), words.as_slice(), sig)!;
         self.cache[method.index()].* = emitted;

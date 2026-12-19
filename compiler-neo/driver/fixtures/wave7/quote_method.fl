@@ -1,0 +1,24 @@
+trait Pass {
+    fn apply(*self, x: X) -> X where X;
+}
+
+struct Word {}
+
+impl Pass for Word {
+    fn apply(*self, x: X) -> X where X {
+        x
+    }
+}
+
+fn relay(p: *T, a: u32) -> u32 where T :- Pass {
+    const code: < x: *T, y: u32 |- u32 > = do {
+        const target = T;
+        '(target.as(Pass).apply(x, y))
+    }
+    ~[x = p, y = a]<code>
+}
+
+pub fn main() -> u32 {
+    let a = Word {}
+    relay(a.ref, 42u32)
+}

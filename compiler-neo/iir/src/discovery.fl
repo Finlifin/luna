@@ -188,7 +188,9 @@ fn call(fc: *Fcu<>, body: *BodyIr<>, id: ExprId) -> !MonoErr ?Target {
             let first =
                 ExprId.new(body.extra_slice()[w.arguments.start_usize()].*).ok_or(MonoErr.InvalidWitness)!;
             let method = BodyExprView<.body = body> { id: first }
-            let .call(.method { member, iface, subject, interface_arguments, ... }) = method else {
+            let .call(
+                .method { member, iface, subject, interface_arguments, method_arguments },
+            ) = method else {
                 return error MonoErr.InvalidWitness;
             }
             return error MonoErr.InvalidWitness while iface != r.trait_decl or subject != r.subject;
@@ -200,6 +202,12 @@ fn call(fc: *Fcu<>, body: *BodyIr<>, id: ExprId) -> !MonoErr ?Target {
                 for i in 0usize..params.len() {
                     candidate.args.push(params.get(body.extra_slice(), i).ok_or(MonoErr.InvalidWitness)!);
                 }
+            }
+
+            let method_types = method_arguments.ok_or(MonoErr.InvalidWitness)!;
+            let own = InstanceArgs { types: method_types, runtime: w.runtime }
+            for i in 0usize..own.len() {
+                candidate.args.push(own.get(body.extra_slice(), i).ok_or(MonoErr.InvalidWitness)!);
             }
 
             if not w.runtime.is_empty() or not w.environments.is_empty() {

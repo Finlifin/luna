@@ -609,3 +609,20 @@ test propagated_errors_exit_the_lambda_before_the_enclosing_function {
         .sysroot = "compiler-neo/driver/fixtures/wave5/sysroot",
     );
 }
+
+test default_and_override_witnesses_retain_method_arguments_after_receiver_binders {
+    native("method_arguments.fl", 42i32, .fixtures = "compiler-neo/driver/fixtures/wave7");
+}
+
+test witness_instances_omit_comptime_parameters_from_the_runtime_call {
+    native("method_static.fl", 42i32, .fixtures = "compiler-neo/driver/fixtures/wave7");
+}
+
+test splicing_rebinds_generic_method_arguments_alongside_the_witness {
+    native(
+        "quote_method.fl",
+        42i32,
+        .fixtures = "compiler-neo/driver/fixtures/wave7",
+        .sysroot = "compiler-neo/driver/fixtures/wave5/sysroot",
+    );
+}
