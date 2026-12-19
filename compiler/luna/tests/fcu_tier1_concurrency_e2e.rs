@@ -194,7 +194,7 @@ pub fn main() -> i32 {
 
     let efd_i64 = linux.eventfd2(0u32, linux.EFD_NONBLOCK + linux.EFD_CLOEXEC);
     if linux.is_syscall_err(efd_i64) {
-        let _ = linux.close(epfd);
+        let _ = unsafe { linux.close(epfd) };
         return 2;
     }
     let efd = efd_i64'bitvec[0..32].as(i32);
@@ -205,16 +205,16 @@ pub fn main() -> i32 {
         linux.epoll_ctl(epfd, linux.EPOLL_CTL_ADD, efd, builtin.mem.ptr_addr(reg_ev.ref))
     };
     if linux.is_syscall_err(reg_rc) {
-        let _ = linux.close(efd);
-        let _ = linux.close(epfd);
+        let _ = unsafe { linux.close(efd) };
+        let _ = unsafe { linux.close(epfd) };
         return 3;
     }
 
     var sig_val: u64 = 1u64;
     let wr = unsafe { linux.write_raw(efd, builtin.mem.ptr_addr(sig_val.ref), 8u64) };
     if wr != 8 {
-        let _ = linux.close(efd);
-        let _ = linux.close(epfd);
+        let _ = unsafe { linux.close(efd) };
+        let _ = unsafe { linux.close(epfd) };
         return 4;
     }
 
@@ -223,30 +223,30 @@ pub fn main() -> i32 {
         linux.epoll_pwait(epfd, builtin.mem.ptr_addr(out_ev.ref), 1, 1000, 0usize, 0usize)
     };
     if n != 1 {
-        let _ = linux.close(efd);
-        let _ = linux.close(epfd);
+        let _ = unsafe { linux.close(efd) };
+        let _ = unsafe { linux.close(epfd) };
         return 5;
     }
     if out_ev.data() != magic {
-        let _ = linux.close(efd);
-        let _ = linux.close(epfd);
+        let _ = unsafe { linux.close(efd) };
+        let _ = unsafe { linux.close(epfd) };
         return 6;
     }
     if builtin.math.bit_and(out_ev.events(), linux.EPOLLIN) == 0u32 {
-        let _ = linux.close(efd);
-        let _ = linux.close(epfd);
+        let _ = unsafe { linux.close(efd) };
+        let _ = unsafe { linux.close(epfd) };
         return 7;
     }
 
-    let _ = linux.close(efd);
-    let _ = linux.close(epfd);
+    let _ = unsafe { linux.close(efd) };
+    let _ = unsafe { linux.close(epfd) };
 
     -- Probe io_uring_setup(8, zeroed 120-byte io_uring_params):
     -- Either succeeds with fd >= 0 (which we close) or returns -EPERM/-ENOSYS in restricted sandboxes.
     var params = unsafe { builtin.mem.zeroed(Array<u8, 120>) };
     let ring_fd = unsafe { linux.io_uring_setup(8u32, builtin.mem.ptr_addr(params.ref)) };
     if ring_fd >= 0 {
-        let _ = linux.close(ring_fd'bitvec[0..32].as(i32));
+        let _ = unsafe { linux.close(ring_fd'bitvec[0..32].as(i32)) };
     } else if ring_fd != -1 and ring_fd != -38 and ring_fd != -13 {
         -- Unexpected errno (not EPERM=-1, ENOSYS=-38, EACCES=-13)
         return 8;

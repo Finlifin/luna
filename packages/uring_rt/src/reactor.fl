@@ -353,7 +353,7 @@ impl IoUringEngine {
         let mflags = bit_or(linux.MAP_SHARED, linux.MAP_POPULATE);
         let sq_raw = unsafe { linux.mmap(0, sq_map_sz, prot, mflags, ring_fd, IoUringMmapOffset.sq_ring.as(i64)) }
         if linux.is_syscall_err(sq_raw) {
-            let _ = linux.close(ring_fd);
+            let _ = unsafe { linux.close(ring_fd) };
             return error UringErr.MmapFailed(0 - sq_raw);
         }
 
@@ -363,7 +363,7 @@ impl IoUringEngine {
             let p = unsafe { linux.mmap(0, cq_sz, prot, mflags, ring_fd, IoUringMmapOffset.cq_ring.as(i64)) }
             if linux.is_syscall_err(p) {
                 let _ = unsafe { linux.munmap(sq_raw.as(usize), sq_map_sz) }
-                let _ = linux.close(ring_fd);
+                let _ = unsafe { linux.close(ring_fd) };
                 return error UringErr.MmapFailed(0 - p);
             }
             p
@@ -376,7 +376,7 @@ impl IoUringEngine {
                 let _ = unsafe { linux.munmap(cq_raw.as(usize), cq_sz) }
             }
             let _ = unsafe { linux.munmap(sq_raw.as(usize), sq_map_sz) }
-            let _ = linux.close(ring_fd);
+            let _ = unsafe { linux.close(ring_fd) };
             return error UringErr.MmapFailed(0 - sqes_raw);
         }
 
@@ -538,7 +538,7 @@ impl IoUringEngine {
             null => {},
         }
         if self.ring_fd.* >= 0 {
-            let _ = linux.close(self.ring_fd.*);
+            let _ = unsafe { linux.close(self.ring_fd.*) };
             self.ring_fd.* = -1;
         }
     }
@@ -659,7 +659,7 @@ impl EpollEngine {
 
     fn destroy(*self) {
         if self.epfd.* >= 0 {
-            let _ = linux.close(self.epfd.*);
+            let _ = unsafe { linux.close(self.epfd.*) };
             self.epfd.* = -1;
         }
     }
@@ -752,7 +752,7 @@ impl IoReactor {
                 },
                 error e => {
                     if event_fd >= 0 {
-                        let _ = linux.close(event_fd);
+                        let _ = unsafe { linux.close(event_fd) };
                     }
                     return error e;
                 },
@@ -762,7 +762,7 @@ impl IoReactor {
         let ep = EpollEngine.setup(event_fd)! {
             e => {
                 if event_fd >= 0 {
-                    let _ = linux.close(event_fd);
+                    let _ = unsafe { linux.close(event_fd) };
                 }
                 return error e;
             },
@@ -1021,7 +1021,7 @@ impl IoReactor {
             -- A successful accept can race the cancellation. No task will
             -- receive the descriptor or a selected receive buffer.
             if res >= 0 and (node.op_kind.* matches .accept) {
-                let _ = linux.close(res.as(i32));
+                let _ = unsafe { linux.close(res.as(i32)) };
             }
             if flags.buffer_id() is bid? do {
                 self.uring.pbuf.recycle(bid);
@@ -1159,7 +1159,7 @@ impl Drop for IoReactor {
         self.uring.destroy();
         self.epoll.destroy();
         if self.event_fd.* >= 0 {
-            let _ = linux.close(self.event_fd.*);
+            let _ = unsafe { linux.close(self.event_fd.*) };
             self.event_fd.* = -1;
         }
     }

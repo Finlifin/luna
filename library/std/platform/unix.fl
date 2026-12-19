@@ -54,7 +54,7 @@ pub fn read_byte(fd: i32) -> !IoErr ?u8 {
     }
 }
 
-pub fn close(fd: i32) -> !IoErr void {
+pub unsafe fn close(fd: i32) -> !IoErr void {
     let result = check(linux.close(fd))!;
 }
 

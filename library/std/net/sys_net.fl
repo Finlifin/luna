@@ -628,7 +628,7 @@ pub fn open_socket(domain: i32, sock_type: i32, nonblocking: bool) -> !NetErr i6
 pub fn close_socket(handle: i64) {
     inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
         if handle >= 0 and handle <= 2147483647 {
-            let _ = unix.close(handle'bitvec[0..32].as(i32)) match {
+            let _ = unsafe { unix.close(handle'bitvec[0..32].as(i32)) } match {
                 _! => {},
                 error _ => {},
             }
@@ -1305,7 +1305,7 @@ pub fn get_sock_timeout(handle: i64, opt: i32) -> !NetErr ?Duration {
 pub fn set_socket_nonblocking(handle: i64, nonblocking: bool) -> !NetErr void {
     inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
         let fd = handle_to_posix_fd(handle)!;
-        let cur = check_linux_net(linux.fcntl(fd, linux.F_GETFL, 0))!;
+        let cur = check_linux_net(unsafe { linux.fcntl(fd, linux.F_GETFL, 0) })!;
         let cur_u64 = cur'bitvec.as(u64);
         let nb_u64 = linux.nonblock.as(i64)'bitvec.as(u64);
         let next: u64 = if nonblocking {
@@ -1314,7 +1314,7 @@ pub fn set_socket_nonblocking(handle: i64, nonblocking: bool) -> !NetErr void {
             let inv = builtin.math.bit_xor(18446744073709551615u64, nb_u64);
             builtin.math.bit_and(cur_u64, inv)
         }
-        let _ = check_linux_net(linux.fcntl(fd, linux.F_SETFL, next))!;
+        let _ = check_linux_net(unsafe { linux.fcntl(fd, linux.F_SETFL, next) })!;
     } else {
         inline if build.target.is_windows() {
             let s = handle_to_win_socket(handle)!;
@@ -1338,7 +1338,7 @@ pub fn set_socket_nonblocking(handle: i64, nonblocking: bool) -> !NetErr void {
 pub fn dup_socket_cloexec(handle: i64) -> !NetErr i64 {
     inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
         let fd = handle_to_posix_fd(handle)!;
-        check_linux_net(linux.fcntl(fd, linux.F_DUPFD_CLOEXEC, 0))
+        check_linux_net(unsafe { linux.fcntl(fd, linux.F_DUPFD_CLOEXEC, 0) })
     } else {
         inline if build.target.is_macos() or build.target.is_unix() or build.target.is_linux() {
             let fd = handle_to_posix_fd(handle)!;

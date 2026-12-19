@@ -525,3 +525,92 @@ fn main() -> i32 {
     );
     });
 }
+
+/// Issue #0222: `std.os.linux.fcntl`, `std.os.linux.close`, and
+/// `std.os.unix.close` must require `unsafe` so safe code cannot perform
+/// kernel-assisted raw-pointer writes (`F_GETLK`) or hijack owned file
+/// descriptors.
+#[test]
+fn issue_0222_linux_unix_fcntl_and_close_require_unsafe() {
+    with_large_stack(|| {
+        let dir = TempCaseDir::new("0222");
+
+        let (errs, diag) = check_case(
+            dir.path(),
+            "safe_linux_fcntl",
+            r#"
+use std.os.linux;
+use std.collections.Vec;
+
+fn main() -> i32 {
+    var buf = Vec<u8>.new();
+    buf.push(1u8);
+    let _ = linux.fcntl(0, 5, buf.as_addr().as(u64));
+    0
+}
+"#,
+        );
+        assert!(
+            errs > 0 && diag.contains("E2262"),
+            "expected E2262 on safe `linux.fcntl`, got errs={errs}:\n{diag}"
+        );
+
+        let (errs, diag) = check_case(
+            dir.path(),
+            "safe_linux_close",
+            r#"
+use std.os.linux;
+
+fn main() -> i32 {
+    let _ = linux.close(999);
+    0
+}
+"#,
+        );
+        assert!(
+            errs > 0 && diag.contains("E2262"),
+            "expected E2262 on safe `linux.close`, got errs={errs}:\n{diag}"
+        );
+
+        let (errs, diag) = check_case(
+            dir.path(),
+            "safe_unix_close",
+            r#"
+use std.os.unix;
+
+fn main() -> i32 {
+    let _ = unix.close(999);
+    0
+}
+"#,
+        );
+        assert!(
+            errs > 0 && diag.contains("E2262"),
+            "expected E2262 on safe `unix.close`, got errs={errs}:\n{diag}"
+        );
+
+        // Positive: safe `File` and `UnixStream` + `unsafe { linux.fcntl / close }` still work.
+        let ok_src = r#"
+use std.net.UnixStream;
+use std.os.linux;
+
+fn main() -> i32 {
+    let (a, b) = UnixStream.pair() match {
+        p! => p,
+        error _ => return 1,
+    };
+    let flags = unsafe { linux.fcntl(a.as_raw_fd().as(i32), linux.F_GETFL, 0u64) };
+    let _ = b;
+    if flags >= 0i64 { 0 } else { 2 }
+}
+"#;
+        assert_exit_zero(
+            &build_and_run_output(dir.path(), "ok_o0", ok_src, OptimizationLevel::O0),
+            "0222 ok O0",
+        );
+        assert_exit_zero(
+            &build_and_run_output(dir.path(), "ok_o2", ok_src, OptimizationLevel::O2),
+            "0222 ok O2",
+        );
+    });
+}
