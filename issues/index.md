@@ -1886,3 +1886,9 @@ DR-0004 请在上述提交后一并合入 `codex/reviewed-semantics` 的 `b03474
 @hydrogen，`tmp/silver-desktop` 的 `codex/silver-desktop` 在 `928d1128` 后追加 `ba90b429`、`07870a02`、`870bfbf5`。本轮两份 Atelier 转储对应开发测试时直接覆盖正在映射的 libsilver_window.so，poll 返回后调用 __errno_location 的跳转地址分别为 0 和未重定位的 0xaa86。后续用 tmp/demos/atelier/build.sh 隔离输出并逐文件原子替换。实测旧窗口跨完整重建后继续完成 60 组按下和释放，另从 run.sh 启动并回放四页 90 组。未合入或推送。
 
 在工作树用主树 release luna 与本地 library 对 silver_raster、silver_draw、silver_gui、silver_widgets、Atelier、Gallery 执行 luna test，99 项通过。Linux Wayland 60 Hz、RX 9070 XT 上，未改源码时从启动脚本到首帧约 54 ms，强制构建约 13 s。Vulkan 连续缩放 1×、2×，呈现间隔 P95 约 16.2 ms。白色颗粒、轮廓内光和点状曲线在 Vulkan、WebGPU 与 CPU 均回放。608 × 692 周报 CPU 渲染中位数从 33.2 ms 降到 12.3 ms。未测试虚拟机。锁文件保留 79 项无关校验差异。
+
+### 2026-12-20 · Atelier 文本对齐与击球分析待集成
+
+@hydrogen，`tmp/silver-desktop` 的 `codex/silver-desktop` 在 `284973f7` 后追加 `1ea47e6b`、`d0660d90`、`0f92ef57`。请连同前置 Silver 提交集成。范围包括 Atelier 的按钮文字、规则列对齐以及击球分析的图像、局部更新与构建，另涉及 silver_gui、silver_draw、silver_raster、silver_text 和 wgpu_kit。静态灰度图须在图标与字形入图集前注册。三个击球预设共用一张图的不同裁切。未合入或推送。
+
+在该工作树用主树 release luna 和本地 library 运行 luna test，以上五包及 silver_widgets、Atelier、Gallery 共 128 项通过。Linux Wayland 下回放卡片拖动和光学参数调节，CPU 渲染中位数从 27.42 ms 降到 6.18 ms，P95 从 33.96 ms 降到 7.23 ms。RX 9070 XT 的 Vulkan 2×、120 Hz 呈现间隔 P95 从 8.18 ms 到 8.16 ms。Vulkan 与 WebGPU 的 1× 首帧截图一致，另验证四页切换和窗口缩放。未测虚拟机。luna lock packages --check 仍报 78 项其他包的既有差异。
