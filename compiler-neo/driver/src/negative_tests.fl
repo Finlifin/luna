@@ -1560,3 +1560,27 @@ test a_match_arm_may_forward_another_view_of_the_selected_field {
     let bad = assemble(api, "other", end);
     repair(7304u16, bad.as_str(), ok.as_str());
 }
+
+test replaced_variant_views_renew_only_the_result_of_the_current_call {
+    let api =
+        "struct Cell { ptr:*u32, } enum Choice { a(*Cell), b(*Cell), } "
+        "impl Choice { pub spec fn region(self) -> MemoryView { "
+        "self match { .a(x) => x.ptr.*'refcell, .b(x) => x.ptr.*'refcell, } } "
+        "pub spec fn owner(self) -> MemoryView { "
+        "self match { .a(x) => x'refcell, .b(x) => x'refcell, } } "
+        "pub fn renew(self) -> &self.region() *u32 "
+        "where outcomes modify(self.owner()) and kill(self.region()) "
+        "{ self match { .a(x) => x.ptr.*, .b(x) => x.ptr.*, } } } ";
+    let use_view = "fn observe(c:Choice,d:Choice) -> u32 { let p = c.renew(); ";
+    let stale = assemble(api, use_view, "let _ = d.renew(); p.* }");
+    let fresh = assemble(api, use_view, "p.* }");
+    repair(7302u16, stale.as_str(), fresh.as_str());
+
+    let packed = "fn observe(c:*Cell) -> u32 { ";
+    let current = assemble(api, packed, "let p = Choice.a(c).renew(); p.* }");
+    let before = assemble(api, packed, "let p = c.ptr.*; let _ = Choice.a(c).renew(); p.* }");
+    repair(7302u16, before.as_str(), current.as_str());
+
+    let stored = assemble(api, packed, "let p = c.ptr.*; let x = Choice.b(c); let _ = x.renew(); p.* }");
+    repair(7302u16, stored.as_str(), current.as_str());
+}

@@ -342,6 +342,17 @@ impl DependencyGraph {
         }
     }
 
+    fn intact(*self, source: Slot) -> bool {
+        var found = false;
+        for i in 0usize..self.edges.len() {
+            let link = self.edges.get(i).unwrap();
+            continue while link.slot != source;
+            return false while found or not link.structural;
+            found = true;
+        }
+        found
+    }
+
     fn origins(*self, source: Slot, id: ExprId, .component: ?Place = null) -> !VerifyErr Vec<Place> {
         var list = Vec<Place>.new();
         for i in 0usize..self.edges.len() {

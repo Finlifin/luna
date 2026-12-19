@@ -69,7 +69,7 @@ struct Draft {
     parametric_returns: bool = false,
     empty_result: bool = false,
     transports_elements: bool = false,
-    renewed_result: ?Place = null,
+    renewed_results: Vec<Place> = Vec<Place>.new(),
     required_callbacks: Vec<callbacks.Requirement> = Vec<callbacks.Requirement>.new(),
 }
 
@@ -263,14 +263,8 @@ impl Draft {
     -- An explicit indirect return bound names the live storage on
     -- exit. Only a writable owner can replace the storage reached
     -- through it. A bare address cannot acquire another generation.
-    fn renewal(*self, sig: *Signature) -> ?Place {
-        return null while not self.declared_bound.*
-            or self.default_bound.*
-            or not sig.declares_reach.*
-            or not sig.views.is_empty()
-            or sig.returns.len() != 1usize;
-        let path = sig.returns.get(0usize).unwrap();
-        return null while path.root != .param
+    fn replaces(*self, path: Place) -> bool {
+        return false while path.root != .param
             or path.projection.is_some()
             or builtin.math.bit_and(path.indirect, 1u32) == 0u32;
 
@@ -285,12 +279,30 @@ impl Draft {
                 kill_target = true;
             }
         }
-        return path while write_owner and kill_target;
-        null
+        write_owner and kill_target
+    }
+
+    -- A view may select disjoint subobjects of a single formal, for
+    -- example the backing store of either variant. Require the complete
+    -- set of alternatives to have an explicit replacement contract.
+    fn collect_renewals(*self, sig: *Signature) {
+        return while not self.declared_bound.*
+            or self.default_bound.*
+            or not sig.declares_reach.*
+            or not sig.views.is_empty();
+        let first? = sig.returns.get(0usize) else { return; }
+        for i in 0usize..sig.returns.len() {
+            let path = sig.returns.get(i).unwrap();
+            return while path.ordinal != first.ordinal or not self.replaces(path);
+            for j in 0usize..i {
+                return while not path.disjoint(sig.returns.get(j).unwrap());
+            }
+        }
+        self.renewed_results.extend_from_slice(sig.returns.as_slice());
     }
 
     fn add_returns(*self, sig: *Signature) {
-        self.renewed_result.* = self.renewal(sig);
+        self.collect_renewals(sig);
         self.empty_result.* = sig.proved_empty.* and sig.views.is_empty() and sig.returns.is_empty();
         self.transports_elements.* = sig.transports_elements.*;
         self.parametric_returns.* =

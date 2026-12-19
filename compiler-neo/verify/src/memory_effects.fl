@@ -552,6 +552,36 @@ impl Analysis {
 }
 
 impl Analysis {
+    -- A constructor has no storage of its own at this call. Consume its
+    -- tag and field in the formal path before reaching the actual operand.
+    -- Inactive variants have no source, even if their field numbers agree.
+    fn projected_input(*self, actual: ExprId, path: Place) -> !VerifyErr ?Tuple<ExprId, u32> {
+        let body = self.body.*;
+        var value = actual;
+        var left = path.depth;
+        while left != 0u32 {
+            let head = left - 1u32;
+            break while builtin.math.bit_and(path.indirect.wrapping_shr(head), 1u32) != 0u32;
+            let index = path.path.wrapping_shr(8u32 * head)'bitvec[0..8].as(u32);
+            let v = BodyExprView<.body = body> { id: value }
+            v match {
+                .aggregate(.variant { decl: _, index: tag, fields }) => {
+                    break while left < 2u32;
+                    return null while tag != index;
+                    left -= 2u32;
+                    let field = path.path.wrapping_shr(8u32 * left)'bitvec[0..8].as(usize);
+                    value = extra_expr(body, fields, field)!;
+                },
+                .aggregate(.record { decl: _, fields }) => {
+                    left -= 1u32;
+                    value = extra_expr(body, fields, index.as(usize))!;
+                },
+                _ => break,
+            }
+        }
+        (value, left)
+    }
+
     fn origins(*self, graph: *DependencyGraph, site: Call, id: ExprId, p: Place) -> !VerifyErr Vec<Place> {
         let body = self.body.*;
         var out = Vec<Place>.new();
@@ -603,9 +633,11 @@ impl Analysis {
             extra_expr(body, site.environments, k)!
         }
 
-        let paths = graph.origins(.register(actual), id)!;
+        let (operand, left)? = self.projected_input(actual, p)! else { return out; }
+        let paths = graph.origins(.register(operand), id)!;
         for i in 0usize..paths.len() {
-            out.push(p.rebase(paths.get(i).unwrap(), id)!);
+            let source = paths.get(i).unwrap();
+            out.push(if left == p.depth { p.rebase(source, id)! } else { p.tail(left, source, id)! });
         }
         out
     }
@@ -803,19 +835,42 @@ impl Analysis {
         -- in a single footprint may designate overlapping actuals.
         var pending = Vec<Fact>.new();
         var previous = Vec<Fact>.new();
-        var result: ?Place = null;
-        if d.renewed_result is formal? do {
-            let paths = self.origins(graph, site, id, formal)!;
-            if paths.len() == 1usize {
-                result = paths.get(0usize);
+        var results = Vec<Place>.new();
+        for i in 0usize..d.renewed_results.len() {
+            let formal = d.renewed_results.get(i).unwrap();
+            if d.renewed_results.len() > 1usize {
+                let input = site.argument(body, formal.ordinal.as(usize))!;
+                let (operand, _)? = self.projected_input(input, formal)! else { continue; }
+                if not graph.intact(.register(operand)) {
+                    results.clear();
+                    break;
+                }
             }
+            let paths = self.origins(graph, site, id, formal)!;
+            if paths.len() != 1usize {
+                results.clear();
+                break;
+            }
+            let result = paths.get(0usize).unwrap();
+            var independent = true;
+            for j in 0usize..results.len() {
+                if not result.disjoint(results.get(j).unwrap()) {
+                    independent = false;
+                    break;
+                }
+            }
+            if not independent {
+                results.clear();
+                break;
+            }
+            results.push(result);
         }
         let scalar =
             d.transports_elements and element_origins.scalar(fc.pool, body.ty_of(id).unwrap().core);
         for i in 0usize..d.facts.len() {
             let fact = d.facts.get(i).unwrap();
             continue while scalar and fact.action == .returned;
-            if result.is_some() and fact.place == d.renewed_result.unwrap() {
+            if not results.is_empty() and d.renewed_results.as_slice().contains(fact.place.ref) {
                 continue while fact.action == .returned;
                 if fact.action == .kill {
                     self.relocate(graph, site, id, fact, previous.ref)!;
@@ -834,8 +889,8 @@ impl Analysis {
                 for i in 0usize..previous.len() {
                     graph.apply(previous.get(i).unwrap(), id, self.output.resources)!;
                 }
-                if result is path? do {
-                    self.return_path(graph, id, path, 4u32)!;
+                for i in 0usize..results.len() {
+                    self.return_path(graph, id, results.get(i).unwrap(), 4u32)!;
                 }
             }
             for i in 0usize..pending.len() {
