@@ -1031,3 +1031,95 @@ fn main() -> i32 {
         );
     });
 }
+
+/// Issue #0285: `std.sync.Barrier.wait` must serialize `(count, generation_id)`
+/// under `Mutex<BarrierState>` + `Condvar` so there are no duplicate leaders,
+/// premature barrier releases, lost arrivals, or deadlocks across reuse and
+/// `k > n` concurrent arrivals.
+#[test]
+fn issue_0285_barrier_wait_no_race_deadlock_or_dup_leader() {
+    with_large_stack(|| {
+        let dir = TempCaseDir::new("0285");
+
+        let src = r#"
+use std.mem.Arc;
+use std.sync.Barrier;
+use std.sync.atomics.{AtomicUsize, AtomicOrdering};
+use std.sync.thread;
+
+fn worker_4x200(b: Arc<Barrier>, leaders: Arc<AtomicUsize>, stage: Arc<AtomicUsize>) -> i32 {
+    var r: usize = 0usize;
+    while r < 200usize {
+        let _ = unsafe { stage.as_ptr().fetch_add(1usize, AtomicOrdering.acq_rel) };
+        let res = unsafe { b.as_ptr().wait() };
+        let seen = unsafe { stage.as_ptr().load(AtomicOrdering.acquire) };
+        if seen < (r + 1usize) * 4usize {
+            return 77;
+        }
+        if res.is_leader() {
+            let _ = unsafe { leaders.as_ptr().fetch_add(1usize, AtomicOrdering.acq_rel) };
+        }
+        r = r + 1usize;
+    }
+    0
+}
+
+fn worker_race_pair(b: Arc<Barrier>, leaders: Arc<AtomicUsize>) -> i32 {
+    let res = unsafe { b.as_ptr().wait() };
+    if res.is_leader() {
+        let _ = unsafe { leaders.as_ptr().fetch_add(1usize, AtomicOrdering.acq_rel) };
+    }
+    0
+}
+
+fn main() -> i32 {
+    let b4 = Arc<Barrier>.new(Barrier.new(4usize));
+    let l4 = Arc<AtomicUsize>.new(AtomicUsize.new(0usize));
+    let st = Arc<AtomicUsize>.new(AtomicUsize.new(0usize));
+    let b4_1 = b4.clone(); let l4_1 = l4.clone(); let st_1 = st.clone();
+    let b4_2 = b4.clone(); let l4_2 = l4.clone(); let st_2 = st.clone();
+    let b4_3 = b4.clone(); let l4_3 = l4.clone(); let st_3 = st.clone();
+    let b4_4 = b4.clone(); let l4_4 = l4.clone(); let st_4 = st.clone();
+    let h1 = thread.spawn(|| -> i32 { worker_4x200(b4_1, l4_1, st_1) }) match { ok! => ok, error _ => return 11 };
+    let h2 = thread.spawn(|| -> i32 { worker_4x200(b4_2, l4_2, st_2) }) match { ok! => ok, error _ => return 12 };
+    let h3 = thread.spawn(|| -> i32 { worker_4x200(b4_3, l4_3, st_3) }) match { ok! => ok, error _ => return 13 };
+    let h4 = thread.spawn(|| -> i32 { worker_4x200(b4_4, l4_4, st_4) }) match { ok! => ok, error _ => return 14 };
+    let r1 = h1.join() match { v! => v, error _ => return 15 };
+    let r2 = h2.join() match { v! => v, error _ => return 16 };
+    let r3 = h3.join() match { v! => v, error _ => return 17 };
+    let r4 = h4.join() match { v! => v, error _ => return 18 };
+    if r1 != 0 or r2 != 0 or r3 != 0 or r4 != 0 { return 19; }
+    if unsafe { l4.as_ptr().load(AtomicOrdering.acquire) } != 200usize { return 20; }
+
+    let b2 = Arc<Barrier>.new(Barrier.new(2usize));
+    let l2 = Arc<AtomicUsize>.new(AtomicUsize.new(0usize));
+    var iter: usize = 0usize;
+    while iter < 20usize {
+        let p1 = b2.clone(); let lp1 = l2.clone();
+        let p2 = b2.clone(); let lp2 = l2.clone();
+        let p3 = b2.clone(); let lp3 = l2.clone();
+        let p4 = b2.clone(); let lp4 = l2.clone();
+        let t1 = thread.spawn(|| -> i32 { worker_race_pair(p1, lp1) }) match { ok! => ok, error _ => return 31 };
+        let t2 = thread.spawn(|| -> i32 { worker_race_pair(p2, lp2) }) match { ok! => ok, error _ => return 32 };
+        let t3 = thread.spawn(|| -> i32 { worker_race_pair(p3, lp3) }) match { ok! => ok, error _ => return 33 };
+        let t4 = thread.spawn(|| -> i32 { worker_race_pair(p4, lp4) }) match { ok! => ok, error _ => return 34 };
+        let _ = t1.join();
+        let _ = t2.join();
+        let _ = t3.join();
+        let _ = t4.join();
+        iter = iter + 1usize;
+    }
+    if unsafe { l2.as_ptr().load(AtomicOrdering.acquire) } != 40usize { return 35; }
+    0
+}
+"#;
+        assert_exit_zero(
+            &build_and_run_output(dir.path(), "barrier_o0", src, OptimizationLevel::O0),
+            "0285 barrier O0",
+        );
+        assert_exit_zero(
+            &build_and_run_output(dir.path(), "barrier_o2", src, OptimizationLevel::O2),
+            "0285 barrier O2",
+        );
+    });
+}

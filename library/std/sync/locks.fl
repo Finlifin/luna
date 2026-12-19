@@ -760,34 +760,42 @@ impl Send for BarrierWaitResult {}
 
 impl Sync for BarrierWaitResult {}
 
+struct BarrierState {
+    count: usize,
+    generation_id: usize,
+}
+
+impl Send for BarrierState {}
+
 pub struct Barrier {
+    lock: Mutex<BarrierState>,
+    cvar: Condvar,
     num_threads: usize,
-    count: AtomicUsize,
-    generation: AtomicU32,
 }
 
 impl Barrier {
     pub fn new(n: usize) -> Self {
-        Barrier { num_threads: if n == 0 { 1 } else { n }, count: AtomicUsize.new(0), generation: AtomicU32.new(0) }
+        Barrier {
+            lock: Mutex<BarrierState>.new(BarrierState { count: 0usize, generation_id: 0usize }),
+            cvar: Condvar.new(),
+            num_threads: if n == 0usize { 1usize } else { n },
+        }
     }
 
     pub fn wait(*self) -> BarrierWaitResult {
-        let gen = self.generation.load(AtomicOrdering.acquire);
-        let prev = self.count.fetch_add(1, AtomicOrdering.acq_rel);
-        let arrived = builtin.mem.checked_add_usize(prev, 1) match {
-            v? => v,
-            null => self.num_threads.*,
-        }
-        if arrived >= self.num_threads.* {
-            self.count.store(0, AtomicOrdering.release);
-            let _ = self.generation.fetch_add(1, AtomicOrdering.release);
-            futex_wake_all(self.generation);
-            BarrierWaitResult.new(true)
-        } else {
-            while self.generation.load(AtomicOrdering.acquire) == gen {
-                futex_wait(self.generation, gen);
+        var guard = self.lock.lock();
+        let local_gen = guard.as_ptr().generation_id.*;
+        guard.as_ptr().count.* += 1usize;
+        if guard.as_ptr().count.* < self.num_threads.* {
+            while local_gen == guard.as_ptr().generation_id.* {
+                guard = self.cvar.wait(guard);
             }
             BarrierWaitResult.new(false)
+        } else {
+            guard.as_ptr().count.* = 0usize;
+            guard.as_ptr().generation_id.* = guard.as_ptr().generation_id.*.wrapping_add(1usize);
+            self.cvar.notify_all();
+            BarrierWaitResult.new(true)
         }
     }
 }
