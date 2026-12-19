@@ -1,0 +1,24 @@
+use std.prelude.*;
+
+struct Empty {}
+
+pub fn main() -> i32 {
+    var a = Vec<Empty>.new();
+    a.push(Empty {});
+    a.push(Empty {});
+    if a.len() != 2usize {
+        return 1i32;
+    }
+    var n = Vec<i32>.new();
+    n.reserve(8usize);
+    let addr = n.as_addr();
+    n.push(42i32);
+    n.reserve(7usize);
+    if addr != n.as_addr() {
+        return 2i32;
+    }
+    n.try_reserve(usize.MAX) match {
+        _! => 3i32,
+        error err => n.pop().unwrap(),
+    }
+}

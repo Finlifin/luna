@@ -222,7 +222,7 @@ where
     pub fn try_reserve(*self, additional: usize) -> !AllocErr void
     where
         outcomes
-            case:within_cap self.length() + additional <= self.cap() => read(self),
+            case:within_cap self.length() <= self.cap() and additional <= self.cap() - self.length() => read(self),
             case:need_realloc else =>
                 modify(self, A.as(Allocator).alloc_state_view(alloc))
                     and read(.heap)
@@ -233,14 +233,17 @@ where
     {
         let len = self.raw_len.*;
         let cap = self.raw_cap.*;
-        return while len <= cap and additional <= cap - len;
-        self.reserve_slow(len, cap, additional)
+        if len > cap {
+            return self.reserve_slow(len, cap, additional);
+        } else if additional > cap - len {
+            return self.reserve_slow(len, cap, additional);
+        }
     }
 
     pub fn reserve(*self, additional: usize) -> !DecideAllocErr(alloc) void
     where
         outcomes
-            case:within_cap self.length() + additional <= self.cap() => read(self),
+            case:within_cap self.length() <= self.cap() and additional <= self.cap() - self.length() => read(self),
             case:need_realloc else =>
                 modify(self, A.as(Allocator).alloc_state_view(alloc))
                     and read(.heap)
@@ -339,22 +342,15 @@ where
     {
         let len = self.raw_len.*;
         let cap = self.raw_cap.*;
-        if Type.size_of(T) == 0usize {
-            let next_len? = builtin.mem.checked_add_usize(len, 1usize) else { return error AllocErr.InvalidLayout; }
-            let _? = Layout.of(T) else { return error AllocErr.InvalidLayout; }
-            unsafe {
-                builtin.mem.write(self.slot_ptr(len), value);
-            }
-            self.raw_len.* = next_len;
-        } else {
-            if len >= cap {
-                self.reserve_slow(len, cap, 1usize)!;
-            }
-            unsafe {
-                builtin.mem.write(self.slot_ptr(len), value);
-            }
-            self.raw_len.* = len +% 1usize;
+        -- ZST vectors never allocate. Their raw capacity is zero,
+        -- so the slow path checks both length overflow and layout.
+        if len >= cap {
+            self.reserve_slow(len, cap, 1usize)!;
         }
+        unsafe {
+            builtin.mem.write(self.slot_ptr(len), value);
+        }
+        self.raw_len.* = len +% 1usize;
     }
 
     pub fn try_push(*self, value: T) -> !AllocErr void

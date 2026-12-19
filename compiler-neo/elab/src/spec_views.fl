@@ -919,6 +919,33 @@ fn effect_result(
     expand(state, file, call, root, value)
 }
 
+fn scalar_observation(pool: *luna_pool.SemanticPool<>, kind: TermId) -> bool {
+    (kind matches .ty_usize or .ty_isize or .ty_bool) or pool.integer_shape(kind).is_some()
+}
+
+-- Only transparent scalar projections denote entry observations.
+-- Keep computed or abstract specs opaque, even at the same result type.
+fn observation(
+    state: *Expressions<fc, OwnerPhase>,
+    value: ExprId,
+) -> !ElabErr ExprId where quote fc: *Fcu, OwnerPhase: Type {
+    let call? = invocation(state.unit.*.body.body, value) else { return value; }
+    let file? = state.input.*.for_decl(call.func) else { return value; }
+    let owner? = file.owner(call.func) else { return value; }
+    return value while not owner.modifiers.is_spec or call.implementation.is_some();
+    let root? = owner.body else { return value; }
+    let id? = single_expression(file, root) else { return value; }
+    let h = file.hir;
+    let .expr(e)? = h.element(id) else { return value; }
+    return value while h.expr_tag(e) != .deref;
+    var path = Path { steps: Vec<Step>.new() }
+    return value while trace(fc, file, owner, id, path.ref).is_none();
+    for i in 0usize..path.steps.len() {
+        return value while not (path.steps.get(i).unwrap() matches .field(_) or .deref);
+    }
+    expand_body(state, file, call, id, value)
+}
+
 -- An override can refer to protocols on the implementation's generic
 -- parameters. Limit their evidence to the expression that declares it.
 fn expand(
@@ -954,7 +981,8 @@ fn expand_body(
     original: ExprId,
 ) -> !ElabErr ExprId where quote fc: *Fcu, OwnerPhase: Type {
     let kind = state.value_type(original).core;
-    return original while kind != TermId.ty_memory_view and kind != TermId.ty_memory_effect;
+    let scalar = scalar_observation(fc.pool, kind);
+    return original while not scalar and kind != TermId.ty_memory_view and kind != TermId.ty_memory_effect;
     let h = file.hir;
     var id = root;
     for _ in 0usize..128usize {
@@ -965,6 +993,7 @@ fn expand_body(
             id = h.child(id, 0usize).unwrap();
             continue;
         }
+        break while scalar and tag == .deref;
         if kind == TermId.ty_memory_effect {
             return original while not (tag matches .call or .binary or .resolved_param);
             break;

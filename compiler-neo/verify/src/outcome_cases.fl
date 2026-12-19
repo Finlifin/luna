@@ -1,8 +1,8 @@
 {-
     A conditional footprint is evaluated on entry, not against the memory
-    graph at a later store. Only immutable scalar arguments and literal
-    values can identify an entry observation here. Dereferences, calls and
-    mutable locals provide no persistent evidence.
+    graph at a later store. Immutable arguments and
+    field snapshots taken on the straight-line entry path can participate.
+    Later loads cannot justify an assumption about the entry state.
 -}
 use cfg.Cfg;
 use luna_body_ir.{BodyExprView, BodyIr, ExprId, LocalIdx, RawOp}
@@ -11,24 +11,96 @@ use passes.VerifyErr;
 use places.{Fact, Place}
 use std.prelude.*;
 
+struct Projection {
+    base: LocalIdx,
+    index: u32,
+}
+
+derive Clone, Copy, Eq for Projection;
+
+fn projection(body: *BodyIr<>, id: ExprId) -> ?Projection {
+    let load = BodyExprView<.body = body> { id: id }
+    let .memory(.unary { op: .read_ptr, value }) = load else { return null; }
+    let field = BodyExprView<.body = body> { id: value }
+    let .memory(.field { op: .ptr_field, pointer, index }) = field else { return null; }
+    let receiver = BodyExprView<.body = body> { id: pointer }
+    let .local_read(base) = receiver else { return null; }
+    let row = body.locals_slice().get(base.index())?;
+    return null while not row.is_param or row.is_mutable;
+    Projection { base: base, index: index }
+}
+
+-- Stop at any join, branch or potentially effectful instruction.
+fn snapshots(body: *BodyIr<>, graph: *Cfg) -> Vec<?ExprId> {
+    var list = Vec<?ExprId>.new();
+    for _ in 0usize..body.locals_slice().len() {
+        list.push(null);
+    }
+    var incoming = Vec<usize>.new();
+    for _ in 0usize..body.expr_count() {
+        incoming.push(0usize);
+    }
+    for i in 0usize..body.expr_count() {
+        let edges = graph.outgoing(ExprId.new(i.as(u32)).unwrap());
+        for j in 0usize..edges.len() {
+            let k = edges[j].to.*.index();
+            incoming.set(k, incoming.get(k).unwrap() + 1usize);
+        }
+    }
+    var id = graph.entry.*;
+    return list while incoming.get(id.index()).unwrap() != 0usize;
+    for _ in 0usize..body.expr_count() {
+        let view = BodyExprView<.body = body> { id: id }
+        view match {
+            .local_read(_)
+            or .constant(_)
+            or .memory(.field { op: .ptr_field, ... })
+            or .memory(.unary { op: .read_ptr, ... }) => {},
+            .local_write(.bind { local, value }) => {
+                if local.index() < list.len() {
+                    list.set(local.index(), value);
+                }
+            },
+            _ => break,
+        }
+        let next = graph.outgoing(id);
+        break while next.len() != 1usize or next[0usize].kind.* != .normal;
+        id = next[0usize].to.*;
+        break while incoming.get(id.index()).unwrap() != 1usize;
+    }
+    list
+}
+
 enum Operand {
+    field(Projection),
+    difference(Projection, Projection),
     param(LocalIdx),
     literal(i128),
 }
 
 derive Clone, Copy, Eq for Operand;
 
-fn operand(body: *BodyIr<>, id: ExprId) -> ?Operand {
+fn operand(body: *BodyIr<>, id: ExprId, saved: ?Slice<?ExprId>, depth: u32) -> ?Operand {
     let v = BodyExprView<.body = body> { id: id }
+    return null while depth >= 4u32;
     v match {
+        .memory(.unary { op: .read_ptr, ... }) if saved.is_none() => .field(projection(body, id)?),
+        .arithmetic(.binary { op: .int_sub, left, right }) => {
+            let .field(x) = operand(body, left, saved, depth + 1u32)? else { return null; }
+            let .field(y) = operand(body, right, saved, depth + 1u32)? else { return null; }
+            .difference(x, y)
+        },
         .constant(.boolean(b)) => .literal(b.select(1i128, 0i128)),
         .constant(.signed(n)) => .literal(n.as(i128)),
         .constant(.unsigned(n)) => .literal(n.as(i128)),
         .local_read(slot) => {
             return null while slot.index() >= body.locals_slice().len();
             let row = body.locals_slice()[slot.index()].*;
-            return null while not row.is_param or row.is_mutable;
-            .param(slot)
+            return null while row.is_mutable;
+            return .param(slot) while row.is_param;
+            let items = saved?;
+            return null while slot.index() >= items.len();
+            .field(projection(body, items[slot.index()].*?)?)
         },
         _ => null,
     }
@@ -71,12 +143,12 @@ impl Predicate {
     }
 }
 
-fn relation(body: *BodyIr<>, id: ExprId, depth: u32) -> ?Predicate {
+fn relation(body: *BodyIr<>, id: ExprId, depth: u32, .saved: ?Slice<?ExprId> = null) -> ?Predicate {
     return null while depth >= 64u32 or body.ty_of(id)?.core != TermId.ty_bool;
     let v = BodyExprView<.body = body> { id: id }
     if v is .arithmetic(.unary { op, value }) do {
         return null while op != RawOp.not_op;
-        return relation(body, value, depth + 1u32)?.negate();
+        return relation(body, value, depth + 1u32, .saved = saved)?.negate();
     }
     if v is .arithmetic(.binary { op, left, right }) do {
         -- Floating comparisons are unordered in the presence of NaNs.
@@ -92,21 +164,32 @@ fn relation(body: *BodyIr<>, id: ExprId, depth: u32) -> ?Predicate {
                 and body.ty_of(right)?.core == TermId.ty_bool => 2u8,
             else => return null,
         }
-        return Predicate { left: operand(body, left)?, right: operand(body, right)?, allowed: bits }
+        return Predicate {
+            left: operand(body, left, saved, 0u32)?,
+            right: operand(body, right, saved, 0u32)?,
+            allowed: bits,
+        }
     }
-    Predicate { left: operand(body, id)?, right: .literal(1i128), allowed: 2u8 }
+    Predicate { left: operand(body, id, saved, 0u32)?, right: .literal(1i128), allowed: 2u8 }
 }
 
-fn assume(body: *BodyIr<>, id: ExprId, yes: bool, facts: *Vec<Predicate>, depth: u32) -> !VerifyErr void {
+fn assume(
+    body: *BodyIr<>,
+    id: ExprId,
+    yes: bool,
+    facts: *Vec<Predicate>,
+    depth: u32,
+    .saved: ?Slice<?ExprId> = null,
+) -> !VerifyErr void {
     return error VerifyErr.MemoryBudgetExceeded(id) while depth >= 64u32 or facts.len() >= 65536usize;
     let v = BodyExprView<.body = body> { id: id }
     if v is .arithmetic(.binary { op, left, right }) do {
         if (op == RawOp.and_op and yes) or (op == RawOp.or_op and not yes) {
-            assume(body, left, yes, facts, depth + 1u32)!;
-            return assume(body, right, yes, facts, depth + 1u32);
+            assume(body, left, yes, facts, depth + 1u32, .saved = saved)!;
+            return assume(body, right, yes, facts, depth + 1u32, .saved = saved);
         }
     }
-    if relation(body, id, 0u32) is proposition? do {
+    if relation(body, id, 0u32, .saved = saved) is proposition? do {
         facts.push(if yes { proposition } else { proposition.negate() });
     }
 }
@@ -129,6 +212,7 @@ fn truth(body: *BodyIr<>, id: ExprId, facts: Slice<Predicate>, depth: u32) -> ?b
 }
 
 struct Entry {
+    saved: Vec<?ExprId> = Vec<?ExprId>.new(),
     pool: ?*luna_pool.SemanticPool<> = null,
     facts: Vec<Predicate> = Vec<Predicate>.new(),
 }
@@ -149,7 +233,14 @@ impl Entry {
             let v = BodyExprView<.body = body> { id: parent }
             if v is .control_flow(.branch { condition, yes, no }) do {
                 if child == yes or no == child {
-                    assume(body, condition, child == yes, self.facts, 0u32)!;
+                    assume(
+                        body,
+                        condition,
+                        child == yes,
+                        self.facts,
+                        0u32,
+                        .saved = self.saved.as_slice(),
+                    )!;
                 }
             }
             child = parent;
@@ -257,6 +348,7 @@ impl Bounds {
     fn prepare(
         *self,
         body: *BodyIr<>,
+        graph: *Cfg,
         declared: Slice<Fact>,
         .pool: ?*luna_pool.SemanticPool<> = null,
     ) -> !VerifyErr void {
@@ -265,6 +357,7 @@ impl Bounds {
             let id = contracts.extra_expr(body, list, i)!;
             continue while body.op_of(id) != RawOp.if_op;
             self.entry.* = Entry.new(body, .pool = pool)!;
+            self.entry.saved.* = snapshots(body, graph);
             self.original.extend_from_slice(declared);
             self.active.* = true;
             break;

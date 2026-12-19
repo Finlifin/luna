@@ -1819,3 +1819,23 @@ test separation_visits_nested_value_fields {
     let good = assemble("struct Item { index:u32, } ", body, "22u32 } }) }");
     repair(7307u16, bad.as_str(), good.as_str());
 }
+
+test entry_snapshots_do_not_survive_a_prior_write_or_opaque_call {
+    let prefix =
+        "struct Pair { len:usize, cap:usize, } "
+        "pub fn event() where outcomes system() {} "
+        "pub fn change(p:*Pair) where outcomes modify(p) {} "
+        "impl Pair { spec fn length(*self) -> usize { self.len.* } "
+        "spec fn capacity(*self) -> usize { self.cap.* } "
+        "pub fn bump(*self) where outcomes case self.length() < self.capacity() => modify(self), "
+        "case else => modify(self) and system(), { ";
+    let check = "let n = self.len.*; let cap = self.cap.*; if n >= cap { event(); } } }";
+    let ok = assemble(prefix, "", check);
+    let mutated = assemble(prefix, "self.len.* = 99usize; ", check);
+    let call = assemble(prefix, "change(self); ", check);
+    let reversed =
+        assemble(prefix, "let n = self.len.*; let cap = self.cap.*; ", "if n < cap { event(); } } }");
+    repair(7301u16, mutated.as_str(), ok.as_str());
+    repair(7301u16, call.as_str(), ok.as_str());
+    repair(7301u16, reversed.as_str(), ok.as_str());
+}

@@ -1086,7 +1086,7 @@ fn run_region(
     var bounds = outcome_cases.Bounds {}
 
     if region.closure.is_none() {
-        bounds.ref.prepare(body, ctx.output.resources.obligations.as_slice(), .pool = fc.pool)!;
+        bounds.ref.prepare(body, cfg, ctx.output.resources.obligations.as_slice(), .pool = fc.pool)!;
     }
 
     let entry = region.entry.index();
