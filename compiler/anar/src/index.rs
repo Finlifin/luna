@@ -2177,6 +2177,7 @@ impl<'a> IndexBuilder<'a> {
             | ExprKind::TakeCell(inner)
             | ExprKind::TakeReach(inner)
             | ExprKind::TakeCallOutcomes(inner)
+            | ExprKind::TakeDropOutcomes(inner)
             | ExprKind::TakeCallView(inner)
             | ExprKind::TakeBitVec(inner)
             | ExprKind::TakeTagName(inner)

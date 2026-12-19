@@ -10499,6 +10499,7 @@ pub(crate) fn expr_mentions_value_refinement_subject(
             | OwnedExprKind::TakeCell(e)
             | OwnedExprKind::TakeReach(e)
             | OwnedExprKind::TakeCallOutcomes(e)
+            | OwnedExprKind::TakeDropOutcomes(e)
             | OwnedExprKind::TakeCallView(e) => walk(file, *e, d),
             OwnedExprKind::LiteralConversion { literal, .. } => walk(file, *literal, d),
             OwnedExprKind::Application(head, args)
@@ -11387,6 +11388,12 @@ fn collect_sig_outcome_guarantees(
                 *has_call_outcomes = true;
             }
         }
+        OwnedExprKind::TakeDropOutcomes(target) => {
+            if let Some(slot) = sig_expr_root_param_with_bindings(file, *target, params, bindings) {
+                SignatureGuarantee::DropOutcomesParam(slot).encode(out);
+                *has_call_outcomes = true;
+            }
+        }
         OwnedExprKind::Application(head, args) | OwnedExprKind::ExtendedApplication(head, args) => {
             match sig_expr_head_name(file, *head) {
                 Some("system" | "mem_system_eff") => {
@@ -11852,7 +11859,7 @@ fn collect_sig_accesses(
                 out,
             )
         }
-        OwnedExprKind::TakeCallOutcomes(_) => true,
+        OwnedExprKind::TakeCallOutcomes(_) | OwnedExprKind::TakeDropOutcomes(_) => true,
         OwnedExprKind::Block(b) => b.expr.is_some_and(|e| {
             collect_sig_accesses(
                 exec,

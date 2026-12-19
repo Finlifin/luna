@@ -1797,7 +1797,7 @@ impl fmt::Display for MemoryRootKind {
     }
 }
 
-/// 6 unary memory-specification view/effect operations (`0x92 MEM_SPEC_UNARY`).
+/// 7 unary memory-specification view/effect operations (`0x92 MEM_SPEC_UNARY`).
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum MemSpecUnaryOp {
@@ -1807,6 +1807,7 @@ pub enum MemSpecUnaryOp {
     ReachView = 3,
     CallOutcomes = 4,
     CallView = 5,
+    DropOutcomes = 6,
 }
 
 impl MemSpecUnaryOp {
@@ -1817,6 +1818,7 @@ impl MemSpecUnaryOp {
         Self::ReachView,
         Self::CallOutcomes,
         Self::CallView,
+        Self::DropOutcomes,
     ];
 
     #[inline]
@@ -1828,6 +1830,7 @@ impl MemSpecUnaryOp {
             3 => Some(Self::ReachView),
             4 => Some(Self::CallOutcomes),
             5 => Some(Self::CallView),
+            6 => Some(Self::DropOutcomes),
             _ => None,
         }
     }
@@ -1841,6 +1844,7 @@ impl MemSpecUnaryOp {
             Self::ReachView => "mem-reach-view",
             Self::CallOutcomes => "mem-call-outcomes",
             Self::CallView => "mem-call-view",
+            Self::DropOutcomes => "mem-drop-outcomes",
         }
     }
 }

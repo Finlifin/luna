@@ -874,6 +874,7 @@ pub enum OwnedExprKind {
     },
     TakeReach(OwnedExprId),
     TakeCallOutcomes(OwnedExprId),
+    TakeDropOutcomes(OwnedExprId),
     TakeCallView(OwnedExprId),
     TakeBitVec(OwnedExprId),
     TakeTagName(OwnedExprId),
@@ -1925,6 +1926,9 @@ impl<'a, 'hir> FileHirLowerer<'a, 'hir> {
             hir::ExprKind::TakeCallOutcomes(e) => {
                 OwnedExprKind::TakeCallOutcomes(self.lower_expr(e))
             }
+            hir::ExprKind::TakeDropOutcomes(e) => {
+                OwnedExprKind::TakeDropOutcomes(self.lower_expr(e))
+            }
             hir::ExprKind::TakeCallView(e) => OwnedExprKind::TakeCallView(self.lower_expr(e)),
             hir::ExprKind::TakeBitVec(e) => OwnedExprKind::TakeBitVec(self.lower_expr(e)),
             hir::ExprKind::TakeIntrinsic(e) => OwnedExprKind::TakeIntrinsic(self.lower_expr(e)),
@@ -2709,6 +2713,7 @@ fn hash_expr(h: &mut Sha256, file: &OwnedFileHir, id: OwnedExprId) -> u32 {
         | OwnedExprKind::TakeCell(e)
         | OwnedExprKind::TakeReach(e)
         | OwnedExprKind::TakeCallOutcomes(e)
+        | OwnedExprKind::TakeDropOutcomes(e)
         | OwnedExprKind::TakeCallView(e)
         | OwnedExprKind::TakeBitVec(e)
         | OwnedExprKind::TakeIntrinsic(e)
@@ -4741,6 +4746,10 @@ fn enc_expr(e: &mut Enc, ex: &OwnedExpr) {
             e.u8(105);
             e.u32(x.0);
         }
+        OwnedExprKind::TakeDropOutcomes(x) => {
+            e.u8(108);
+            e.u32(x.0);
+        }
         OwnedExprKind::TakeCallView(x) => {
             e.u8(106);
             e.u32(x.0);
@@ -5232,6 +5241,7 @@ fn dec_expr(d: &mut Dec<'_>) -> Result<OwnedExpr, String> {
         105 => OwnedExprKind::TakeCallOutcomes(OwnedExprId(d.u32()?)),
         106 => OwnedExprKind::TakeCallView(OwnedExprId(d.u32()?)),
         107 => OwnedExprKind::UnsafeContextualExprType(dec_code_ctx(d)?, OwnedExprId(d.u32()?)),
+        108 => OwnedExprKind::TakeDropOutcomes(OwnedExprId(d.u32()?)),
         _ => return Err(format!("invalid expr tag {tag}")),
     };
     Ok(OwnedExpr {

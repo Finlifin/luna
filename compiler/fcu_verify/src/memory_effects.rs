@@ -977,9 +977,40 @@ fn reanchor_valid_deps(
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum MatchBranchTag {
+    OptionalSome,
+    OptionalNull,
+    ErrorOk,
+    ErrorErr,
+    Variant(u32),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum PathFact {
     Local(LocalIdx),
     Entry(ExprId),
+    MatchBranch(u32, MatchBranchTag),
+}
+
+#[derive(Clone, Debug)]
+struct DropOutcomeObligation {
+    param_slot: Option<u32>,
+    local: Option<LocalIdx>,
+    drop_ty: TermId,
+    expr: ExprId,
+    path_facts: SmallVec<[(PathFact, bool); 4]>,
+    footprints: SmallVec<[FootprintEntry; 4]>,
+    unknown_impure_drop: bool,
+}
+
+#[derive(Clone, Debug)]
+struct AllowedOutcomeBranch {
+    guards: SmallVec<[(PathFact, bool); 4]>,
+    footprints: Vec<FootprintEntry>,
+    drop_params: SmallVec<[u32; 4]>,
+    call_projections: SmallVec<[(u32, SmallVec<[u32; 4]>); 2]>,
+    label: Option<String>,
+    source: body_ir::SourceRange,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -1036,6 +1067,12 @@ struct TwoGraphState {
     /// Path-sensitive boolean facts established by dominating `if` conditions (and surviving
     /// early-return guards), invalidated on reassignment of the tracked local.
     path_facts: SmallVec<[(PathFact, bool); 4]>,
+    /// Per-local flag recording whether a non-Copy local/parameter has been consumed/moved along
+    /// the current execution path (used for branch-sensitive `'drop_outcomes` verification).
+    consumed_locals: SmallVec<[bool; 16]>,
+    /// Collected leaf branch `(path_facts, consumed_locals)` snapshots surviving across `match`/`if`
+    /// merges for branch-sensitive exit drop verification.
+    leaf_branches: Vec<(SmallVec<[(PathFact, bool); 4]>, SmallVec<[bool; 16]>)>,
     diverged: bool,
 }
 
@@ -1223,7 +1260,40 @@ impl TwoGraphState {
             root_region_nodes,
             constant_node,
             path_facts: SmallVec::new(),
+            consumed_locals: smallvec::smallvec![false; body.locals.len()],
+            leaf_branches: Vec::new(),
             diverged: false,
+        }
+    }
+
+    fn mark_local_consumed(&mut self, local_idx: u32) {
+        if let Some(slot) = self.consumed_locals.get_mut(local_idx as usize) {
+            *slot = true;
+        }
+        for (_, consumed) in &mut self.leaf_branches {
+            if let Some(slot) = consumed.get_mut(local_idx as usize) {
+                *slot = true;
+            }
+        }
+    }
+
+    fn push_leaf_exits(
+        &self,
+        out: &mut Vec<(SmallVec<[(PathFact, bool); 4]>, SmallVec<[bool; 16]>)>,
+    ) {
+        const MAX_LEAF_BRANCHES: usize = 32;
+        if out.len() >= MAX_LEAF_BRANCHES {
+            return;
+        }
+        if self.leaf_branches.is_empty() {
+            out.push((self.path_facts.clone(), self.consumed_locals.clone()));
+        } else {
+            for b in &self.leaf_branches {
+                if out.len() >= MAX_LEAF_BRANCHES {
+                    break;
+                }
+                out.push(b.clone());
+            }
         }
     }
 
@@ -1615,6 +1685,13 @@ impl TwoGraphState {
         self.initialized_statics
             .retain(|d| other.initialized_statics.contains(d));
         self.path_facts.retain(|f| other.path_facts.contains(f));
+        for (a, &b) in self
+            .consumed_locals
+            .iter_mut()
+            .zip(other.consumed_locals.iter())
+        {
+            *a &= b;
+        }
     }
 
     fn set_path_fact(&mut self, local: PathFact, value: bool) {
@@ -1693,6 +1770,12 @@ struct MemoryVerifier<'a, 'fcu> {
     /// Set of `(exit_expr, local)` pairs where Sub-Verifier 1 scheduled a drop cleanup.
     scheduled_drops: FxHashMap<(ExprId, LocalIdx), SmallVec<[PointerParamAttrs; 2]>>,
     scheduled_drops_by_expr: FxHashMap<ExprId, SmallVec<[LocalIdx; 4]>>,
+    /// True iff the current function declares an explicit `outcomes` clause.
+    has_explicit_outcomes: bool,
+    /// Parameters (`0..param_count`) that have at least one scheduled drop site in `affine.cleanup_sites`.
+    param_drop_sites: SmallVec<[(u32, TermId, ExprId); 8]>,
+    /// Per-branch cleanup obligations verified against `'drop_outcomes` and concrete `outcomes`.
+    drop_obligations: Vec<DropOutcomeObligation>,
     /// Canonical memory-view protocol traits (`AsCell`, `MemoryView`, `AsRange`) cached for this pass.
     proven_copy_rigids: SmallVec<[TermId; 4]>,
     view_protocol_traits: SmallVec<[DeclId; 4]>,
@@ -2574,6 +2657,43 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         };
         let ty = meta.ty.core;
         let env_id = meta.ty.env;
+        if self.has_explicit_outcomes
+            && idx >= (self.body.header.param_count as usize)
+            && !self.provider.is_copy_type(self.pt, ty)
+            && self.provider.needs_drop_type(self.pt, ty)
+        {
+            let origin_param = state.local_deps.get(idx).and_then(|deps| {
+                let mut found: Option<u32> = None;
+                for dep in deps {
+                    if let Some(ResourceOrigin::Param(p)) =
+                        state.nodes.get(dep.node.0 as usize).map(|n| n.origin)
+                    {
+                        if let Some(prev) = found {
+                            if prev != p {
+                                return None;
+                            }
+                        } else {
+                            found = Some(p);
+                        }
+                    }
+                }
+                found
+            });
+            let mut branch_exits = Vec::new();
+            state.push_leaf_exits(&mut branch_exits);
+            for (branch_facts, branch_consumed) in &branch_exits {
+                if !branch_consumed.get(idx).copied().unwrap_or(false) {
+                    let obl = self.build_drop_obligation(
+                        origin_param,
+                        Some(local),
+                        ty,
+                        site_expr,
+                        branch_facts,
+                    );
+                    self.drop_obligations.push(obl);
+                }
+            }
+        }
         let is_cont = type_contains_continuation(self.pt.fcu, ty, 0);
         let has_local_env = env_id != semantic_pool::RuntimeEnvId::EMPTY
             && self
@@ -3598,6 +3718,610 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             span: SourceSpan::DUMMY,
             message,
         });
+    }
+
+    fn collect_allowed_outcome_branches(
+        &mut self,
+        state: &TwoGraphState,
+        expr: ExprId,
+        guards: &SmallVec<[(PathFact, bool); 4]>,
+        param_bindings: &mut SmallVec<[(LocalIdx, u32); 4]>,
+        label: Option<String>,
+        source: body_ir::SourceRange,
+        out: &mut Vec<AllowedOutcomeBranch>,
+    ) {
+        if expr.is_none() || expr.index() >= self.body.node_count() {
+            out.push(AllowedOutcomeBranch {
+                guards: guards.clone(),
+                footprints: Vec::new(),
+                drop_params: SmallVec::new(),
+                call_projections: SmallVec::new(),
+                label,
+                source,
+            });
+            return;
+        }
+        match self.body.expr_view(expr) {
+            ExprView::Block { result, .. } => {
+                self.collect_allowed_outcome_branches(
+                    state,
+                    result,
+                    guards,
+                    param_bindings,
+                    label,
+                    source,
+                    out,
+                );
+            }
+            ExprView::Match {
+                value, arms_raw, ..
+            } => {
+                let scrut_param =
+                    self.resolve_param_slot_with_bindings(state, value, param_bindings);
+                for arm in ExprView::match_arms(arms_raw) {
+                    let mut arm_guards = guards.clone();
+                    if let (Some(sp), Some(tag)) =
+                        (scrut_param, pattern_branch_tag(self.body, arm.pattern))
+                    {
+                        if let Some(slot) = arm_guards
+                            .iter_mut()
+                            .find(|(f, _)| *f == PathFact::MatchBranch(sp, tag))
+                        {
+                            slot.1 = true;
+                        } else {
+                            arm_guards.push((PathFact::MatchBranch(sp, tag), true));
+                        }
+                    }
+                    let saved_len = param_bindings.len();
+                    if let Some(sp) = scrut_param {
+                        collect_pat_param_bindings(self.body, arm.pattern, sp, param_bindings);
+                    }
+                    self.collect_allowed_outcome_branches(
+                        state,
+                        arm.body,
+                        &arm_guards,
+                        param_bindings,
+                        label.clone(),
+                        source,
+                        out,
+                    );
+                    param_bindings.truncate(saved_len);
+                }
+            }
+            _ => {
+                let mut branch = AllowedOutcomeBranch {
+                    guards: guards.clone(),
+                    footprints: Vec::new(),
+                    drop_params: SmallVec::new(),
+                    call_projections: SmallVec::new(),
+                    label,
+                    source,
+                };
+                self.collect_allowed_outcomes_into_branch(
+                    state,
+                    expr,
+                    param_bindings,
+                    &mut branch,
+                );
+                out.push(branch);
+            }
+        }
+    }
+
+    fn resolve_param_slot_with_bindings(
+        &self,
+        state: &TwoGraphState,
+        expr: ExprId,
+        param_bindings: &[(LocalIdx, u32)],
+    ) -> Option<u32> {
+        if expr.is_none() || expr.index() >= self.body.node_count() {
+            return None;
+        }
+        if let ExprView::Local(loc) = self.body.expr_view(expr)
+            && let Some(&(_, slot)) = param_bindings.iter().rev().find(|&&(l, _)| l == loc)
+        {
+            return Some(slot);
+        }
+        self.resolve_param_slot(state, expr)
+    }
+
+    fn collect_allowed_outcomes_into_branch(
+        &mut self,
+        state: &TwoGraphState,
+        expr: ExprId,
+        param_bindings: &[(LocalIdx, u32)],
+        branch: &mut AllowedOutcomeBranch,
+    ) {
+        if expr.is_none() || expr.index() >= self.body.node_count() {
+            return;
+        }
+        match self.body.expr_view(expr) {
+            ExprView::MemEffectJoin(left, right) | ExprView::And(left, right) => {
+                self.collect_allowed_outcomes_into_branch(state, left, param_bindings, branch);
+                self.collect_allowed_outcomes_into_branch(state, right, param_bindings, branch);
+            }
+            ExprView::Block { result, .. } => {
+                self.collect_allowed_outcomes_into_branch(state, result, param_bindings, branch);
+            }
+            ExprView::MemSpecUnary {
+                op: MemSpecUnaryOp::DropOutcomes,
+                operand,
+            } => {
+                if let Some(slot) =
+                    self.resolve_param_slot_with_bindings(state, operand, param_bindings)
+                    && !branch.drop_params.contains(&slot)
+                {
+                    branch.drop_params.push(slot);
+                }
+            }
+            ExprView::MemSpecUnary {
+                op: MemSpecUnaryOp::CallOutcomes,
+                operand,
+            } => {
+                let (callee, args): (ExprId, SmallVec<[ExprId; 4]>) =
+                    match self.body.expr_view(operand) {
+                        ExprView::CallSimple { callee, arguments } => {
+                            (callee, arguments.iter().collect())
+                        }
+                        ExprView::Call {
+                            callee, arguments, ..
+                        } => (callee, arguments.iter().map(|a| a.value).collect()),
+                        _ => return,
+                    };
+                if let Some(fn_slot) =
+                    self.resolve_param_slot_with_bindings(state, callee, param_bindings)
+                {
+                    let mut arg_slots = SmallVec::new();
+                    for a in args {
+                        arg_slots.push(
+                            self.resolve_param_slot_with_bindings(state, a, param_bindings)
+                                .unwrap_or(u32::MAX),
+                        );
+                    }
+                    branch.call_projections.push((fn_slot, arg_slots));
+                }
+            }
+            _ => {
+                self.collect_allowed_outcomes(state, expr, &mut branch.footprints);
+            }
+        }
+    }
+
+    fn collect_call_projection_branches(
+        &self,
+        state: &TwoGraphState,
+        expr: ExprId,
+        guards: &SmallVec<[(PathFact, bool); 4]>,
+        param_bindings: &mut SmallVec<[(LocalIdx, u32); 4]>,
+        out: &mut Vec<(
+            SmallVec<[(PathFact, bool); 4]>,
+            SmallVec<[(u32, SmallVec<[u32; 4]>); 2]>,
+        )>,
+    ) {
+        if expr.is_none() || expr.index() >= self.body.node_count() {
+            out.push((guards.clone(), SmallVec::new()));
+            return;
+        }
+        match self.body.expr_view(expr) {
+            ExprView::Block { result, .. } => {
+                self.collect_call_projection_branches(state, result, guards, param_bindings, out);
+            }
+            ExprView::Match {
+                value, arms_raw, ..
+            } => {
+                let scrut_param =
+                    self.resolve_param_slot_with_bindings(state, value, param_bindings);
+                for arm in ExprView::match_arms(arms_raw) {
+                    let mut arm_guards = guards.clone();
+                    if let (Some(sp), Some(tag)) =
+                        (scrut_param, pattern_branch_tag(self.body, arm.pattern))
+                    {
+                        if let Some(slot) = arm_guards
+                            .iter_mut()
+                            .find(|(f, _)| *f == PathFact::MatchBranch(sp, tag))
+                        {
+                            slot.1 = true;
+                        } else {
+                            arm_guards.push((PathFact::MatchBranch(sp, tag), true));
+                        }
+                    }
+                    let saved_len = param_bindings.len();
+                    if let Some(sp) = scrut_param {
+                        collect_pat_param_bindings(self.body, arm.pattern, sp, param_bindings);
+                    }
+                    self.collect_call_projection_branches(
+                        state,
+                        arm.body,
+                        &arm_guards,
+                        param_bindings,
+                        out,
+                    );
+                    param_bindings.truncate(saved_len);
+                }
+            }
+            _ => {
+                let mut calls = SmallVec::new();
+                self.collect_branch_calls_only(state, expr, param_bindings, &mut calls);
+                out.push((guards.clone(), calls));
+            }
+        }
+    }
+
+    fn collect_branch_calls_only(
+        &self,
+        state: &TwoGraphState,
+        expr: ExprId,
+        param_bindings: &[(LocalIdx, u32)],
+        calls: &mut SmallVec<[(u32, SmallVec<[u32; 4]>); 2]>,
+    ) {
+        if expr.is_none() || expr.index() >= self.body.node_count() {
+            return;
+        }
+        match self.body.expr_view(expr) {
+            ExprView::MemEffectJoin(left, right) | ExprView::And(left, right) => {
+                self.collect_branch_calls_only(state, left, param_bindings, calls);
+                self.collect_branch_calls_only(state, right, param_bindings, calls);
+            }
+            ExprView::Block { result, .. } => {
+                self.collect_branch_calls_only(state, result, param_bindings, calls);
+            }
+            ExprView::MemSpecUnary {
+                op: MemSpecUnaryOp::CallOutcomes,
+                operand,
+            } => {
+                let (callee, args): (ExprId, SmallVec<[ExprId; 4]>) =
+                    match self.body.expr_view(operand) {
+                        ExprView::CallSimple { callee, arguments } => {
+                            (callee, arguments.iter().collect())
+                        }
+                        ExprView::Call {
+                            callee, arguments, ..
+                        } => (callee, arguments.iter().map(|a| a.value).collect()),
+                        _ => return,
+                    };
+                if let Some(fn_slot) =
+                    self.resolve_param_slot_with_bindings(state, callee, param_bindings)
+                {
+                    let mut arg_slots = SmallVec::new();
+                    for a in args {
+                        arg_slots.push(
+                            self.resolve_param_slot_with_bindings(state, a, param_bindings)
+                                .unwrap_or(u32::MAX),
+                        );
+                    }
+                    calls.push((fn_slot, arg_slots));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn build_drop_obligation(
+        &mut self,
+        param_slot: Option<u32>,
+        local: Option<LocalIdx>,
+        drop_ty: TermId,
+        expr: ExprId,
+        path_facts: &SmallVec<[(PathFact, bool); 4]>,
+    ) -> DropOutcomeObligation {
+        let mut footprints = SmallVec::new();
+        let mut unknown_impure_drop = false;
+        let Some(components) = crate::provider::cleanup_summary_types(self.pt, drop_ty) else {
+            return DropOutcomeObligation {
+                param_slot,
+                local,
+                drop_ty,
+                expr,
+                path_facts: path_facts.clone(),
+                footprints,
+                unknown_impure_drop: true,
+            };
+        };
+        for component in components {
+            match self.oracle.resolve_drop_glue(self.pt, component) {
+                Ok(drop_summary) => {
+                    let mut had_non_param_fp = false;
+                    for fp in drop_summary.footprint {
+                        if fp.root_kind == FootprintRootKind::Param {
+                            continue;
+                        }
+                        if fp.root_kind == FootprintRootKind::EnvParam {
+                            had_non_param_fp = true;
+                            continue;
+                        }
+                        had_non_param_fp = true;
+                        if !footprints.contains(&fp) {
+                            footprints.push(fp);
+                        }
+                    }
+                    if !had_non_param_fp && (drop_summary.purity_tier as u8) < (PurityTier::P4 as u8)
+                    {
+                        unknown_impure_drop = true;
+                    }
+                }
+                Err(_) => {
+                    unknown_impure_drop = true;
+                }
+            }
+        }
+        DropOutcomeObligation {
+            param_slot,
+            local,
+            drop_ty,
+            expr,
+            path_facts: path_facts.clone(),
+            footprints,
+            unknown_impure_drop,
+        }
+    }
+
+    fn instantiate_drop_outcomes_arg(
+        &mut self,
+        state: &TwoGraphState,
+        call_expr: ExprId,
+        callee_decl: DeclId,
+        drop_expr: ExprId,
+    ) {
+        if drop_expr.is_none() || drop_expr.index() >= self.body.node_count() {
+            self.output.clears_no_sync = true;
+            self.output.clears_no_free = true;
+            self.output.memory_effect =
+                join_memory_effect(self.output.memory_effect, MemoryEffect::Unknown);
+            self.output.purity_tier = join_purity_tier(self.output.purity_tier, PurityTier::P2);
+            if self.impure_call_site.is_none() {
+                self.impure_call_site = Some((call_expr, Some(callee_decl)));
+            }
+            return;
+        }
+        let arg_ty_ref = self.body.ty(drop_expr);
+        let arg_ty = arg_ty_ref.core;
+        let closure_captures_no_drop =
+            if let ExprView::Closure { captures, .. } = self.body.expr_view(drop_expr) {
+                captures.iter().all(|cap| {
+                    self.body
+                        .locals
+                        .get(cap.binding.index())
+                        .is_some_and(|m| {
+                            self.provider.is_copy_type(self.pt, m.ty.core)
+                                || !self.provider.needs_drop_type(self.pt, m.ty.core)
+                        })
+                })
+            } else {
+                false
+            };
+        if closure_captures_no_drop
+            || self.provider.is_copy_type(self.pt, arg_ty)
+            || !self.provider.needs_drop_type(self.pt, arg_ty)
+        {
+            return;
+        }
+
+        let mut components: SmallVec<[TermId; 8]> = SmallVec::new();
+        let mut budget_exceeded = false;
+        if let ExprView::Closure { captures, .. } = self.body.expr_view(drop_expr) {
+            for cap in captures.iter() {
+                if let Some(m) = self.body.locals.get(cap.binding.index()) {
+                    if let Some(cs) = crate::provider::cleanup_summary_types(self.pt, m.ty.core) {
+                        for c in cs {
+                            if !components.contains(&c) {
+                                components.push(c);
+                            }
+                        }
+                    } else {
+                        budget_exceeded = true;
+                    }
+                }
+            }
+        } else if let Some(cs) = crate::provider::cleanup_summary_types(self.pt, arg_ty) {
+            components.extend(cs);
+        } else {
+            budget_exceeded = true;
+        }
+
+        let site = FootprintSite {
+            expr: call_expr,
+            callee: Some(callee_decl),
+            drop_local: None,
+            drop_ty: Some(arg_ty),
+        };
+        let mut obl_footprints = SmallVec::<[FootprintEntry; 4]>::new();
+        let mut unknown_impure_drop = budget_exceeded;
+
+        if budget_exceeded {
+            self.output.clears_no_sync = true;
+            self.output.clears_no_free = true;
+            self.output.clears_no_trap = true;
+            self.output.clears_terminates = true;
+            self.output.memory_effect =
+                join_memory_effect(self.output.memory_effect, MemoryEffect::Unknown);
+            self.output.purity_tier = join_purity_tier(self.output.purity_tier, PurityTier::P0);
+            if self.impure_call_site.is_none() {
+                self.impure_call_site = Some((call_expr, Some(callee_decl)));
+            }
+        }
+
+        for component in components {
+            match self.oracle.resolve_drop_glue(self.pt, component) {
+                Ok(drop_summary) => {
+                    self.output.memory_effect =
+                        join_memory_effect(self.output.memory_effect, drop_summary.memory_effect);
+                    self.output.purity_tier =
+                        join_purity_tier(self.output.purity_tier, drop_summary.purity_tier);
+                    if (drop_summary.purity_tier as u8) < (PurityTier::P4 as u8)
+                        && self.impure_call_site.is_none()
+                    {
+                        self.impure_call_site = Some((call_expr, Some(callee_decl)));
+                    }
+                    if !drop_summary.flags.contains(VerifyFlags::NO_FREE) {
+                        self.output.clears_no_free = true;
+                    }
+                    if !drop_summary.flags.contains(VerifyFlags::NO_SYNC) {
+                        self.output.clears_no_sync = true;
+                    }
+                    if !drop_summary.flags.contains(VerifyFlags::NO_TRAP_OR_UNWIND) {
+                        self.output.clears_no_trap = true;
+                    }
+                    if !drop_summary.flags.contains(VerifyFlags::TERMINATES) {
+                        self.output.clears_terminates = true;
+                    }
+                    if drop_summary.flags.contains(VerifyFlags::MAY_ABORT_OOM) {
+                        self.output.may_abort_oom = true;
+                    }
+                    if drop_summary.flags.contains(VerifyFlags::HAS_TEXT_PROVENANCE) {
+                        self.output.has_callee_text_provenance = true;
+                    }
+                    let mut had_non_param_fp = false;
+                    for fp in drop_summary.footprint {
+                        if fp.root_kind == FootprintRootKind::Param {
+                            continue;
+                        }
+                        if fp.root_kind == FootprintRootKind::EnvParam {
+                            had_non_param_fp = true;
+                            if let Some(actual) = crate::provider::drop_env_param_term(
+                                self.pt.fcu,
+                                component,
+                                fp.slot,
+                            ) {
+                                match self.pt.fcu.pool.view(actual) {
+                                    semantic_pool::TermData::RuntimeGlobal(gid) => {
+                                        self.relocate_drop_env_global(state, gid, &fp, site);
+                                    }
+                                    semantic_pool::TermData::Rigid {
+                                        decl,
+                                        sort: fcu::Sort::Runtime,
+                                    } => {
+                                        if let Some(caller_slot) = self.rigid_env_slot(decl) {
+                                            let mut relocated = fp.clone();
+                                            relocated.slot = caller_slot;
+                                            if self.has_explicit_outcomes {
+                                                if !obl_footprints.contains(&relocated) {
+                                                    obl_footprints.push(relocated);
+                                                }
+                                            } else {
+                                                self.record_footprint_guarded(
+                                                    relocated,
+                                                    &state.path_facts,
+                                                    site,
+                                                );
+                                            }
+                                        }
+                                    }
+                                    semantic_pool::TermData::Hole { index, .. } => {
+                                        self.relocate_drop_env_atom(
+                                            state,
+                                            arg_ty_ref.env,
+                                            u32::from(index),
+                                            &fp,
+                                            fp.field_or_target.clone(),
+                                            site,
+                                            0,
+                                        );
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            continue;
+                        }
+                        had_non_param_fp = true;
+                        if self.has_explicit_outcomes {
+                            if !obl_footprints.contains(&fp) {
+                                obl_footprints.push(fp);
+                            }
+                        } else {
+                            self.record_footprint_guarded(fp, &state.path_facts, site);
+                        }
+                    }
+                    if !had_non_param_fp && (drop_summary.purity_tier as u8) < (PurityTier::P4 as u8)
+                    {
+                        unknown_impure_drop = true;
+                    }
+                }
+                Err(_) => {
+                    unknown_impure_drop = true;
+                    self.output.clears_no_sync = true;
+                    self.output.clears_no_free = true;
+                    self.output.memory_effect =
+                        join_memory_effect(self.output.memory_effect, MemoryEffect::Unknown);
+                    self.output.purity_tier =
+                        join_purity_tier(self.output.purity_tier, PurityTier::P2);
+                }
+            }
+        }
+
+        if self.has_explicit_outcomes && (unknown_impure_drop || !obl_footprints.is_empty()) {
+            let param_slot = self.resolve_param_slot(state, drop_expr);
+            self.drop_obligations.push(DropOutcomeObligation {
+                param_slot,
+                local: None,
+                drop_ty: arg_ty,
+                expr: call_expr,
+                path_facts: state.path_facts.clone(),
+                footprints: obl_footprints,
+                unknown_impure_drop,
+            });
+        }
+    }
+
+    fn emit_drop_outcome_violation(
+        &mut self,
+        code: u32,
+        obl: &DropOutcomeObligation,
+        outcomes_source: body_ir::SourceRange,
+        failing_case: Option<(Option<String>, body_ir::SourceRange)>,
+    ) {
+        let target_desc = if let Some(slot) = obl.param_slot {
+            format!("`{}`", self.param_name(slot))
+        } else if let Some(loc) = obl.local {
+            self.body
+                .locals
+                .get(loc.index())
+                .and_then(|m| m.name.get())
+                .map(|sym| format!("`{}`", self.pt.fcu.pool.sym_str(sym)))
+                .unwrap_or_else(|| "value".to_string())
+        } else {
+            format!(
+                "value of type `{}`",
+                self.format_type_short(obl.drop_ty)
+            )
+        };
+        let primary_expr = if obl.expr.is_some() {
+            obl.expr
+        } else {
+            self.body.root
+        };
+        let msg = if let Some((ref lbl, _)) = failing_case {
+            if let Some(name) = lbl {
+                format!(
+                    "undeclared cleanup effect for {target_desc} on outcomes branch `case :{name}`"
+                )
+            } else {
+                format!(
+                    "undeclared cleanup effect for {target_desc}: branch `outcomes` does not cover dropping {target_desc}"
+                )
+            }
+        } else {
+            format!(
+                "undeclared cleanup effect for {target_desc}: function `outcomes` does not cover dropping {target_desc}"
+            )
+        };
+        let mut notes = Vec::new();
+        if outcomes_source.start < outcomes_source.end {
+            self.push_note_span(
+                &mut notes,
+                SourceSpan::new(outcomes_source.start, outcomes_source.end),
+                "declared `outcomes` contract here".to_string(),
+            );
+        }
+        if let Some(slot) = obl.param_slot {
+            let pname = self.param_name(slot);
+            self.push_help(
+                &mut notes,
+                format!(
+                    "help: declare `{pname}'drop_outcomes` on every branch that drops `{pname}`"
+                ),
+            );
+        }
+        self.emit_error_with_notes(primary_expr, None, code, msg, notes);
     }
 
     fn extract_bool_fact(&self, expr: ExprId) -> Option<(PathFact, bool)> {
@@ -5025,6 +5749,11 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             // ── Locals ──────────────────────────────────────────────────────
             ExprView::Local(local) => {
                 self.record_comp_local_node(state, local, expr);
+                if let Some(meta) = self.body.locals.get(local.index())
+                    && !self.provider.is_copy_type(self.pt, meta.ty.core)
+                {
+                    state.mark_local_consumed(local.0);
+                }
                 let deps = state
                     .local_deps
                     .get(local.index())
@@ -5455,6 +6184,8 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 }
                 let mut then_state = state.clone();
                 let mut else_state = state.clone();
+                then_state.leaf_branches.clear();
+                else_state.leaf_branches.clear();
                 if let Some((cond_local, cond_val)) = self.branch_fact(state, condition) {
                     then_state.set_path_fact(cond_local, cond_val);
                     else_state.set_path_fact(cond_local, !cond_val);
@@ -5499,8 +6230,12 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     (false, false) => {
                         let then_valid_flags = snapshot_dep_validity(&then_state, &then_deps);
                         let else_valid_flags = snapshot_dep_validity(&else_state, &else_deps);
+                        let mut collected_leafs = Vec::new();
+                        then_state.push_leaf_exits(&mut collected_leafs);
+                        else_state.push_leaf_exits(&mut collected_leafs);
                         *state = then_state;
                         state.join_from(&else_state);
+                        state.leaf_branches = collected_leafs;
                         let mut out = reanchor_valid_deps(state, then_deps, &then_valid_flags);
                         let else_reanchored =
                             reanchor_valid_deps(state, else_deps, &else_valid_flags);
@@ -5513,7 +6248,12 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             ExprView::Match {
                 value, arms_raw, ..
             } => {
+                let saved_consumed = state.consumed_locals.clone();
+                let saved_leafs = state.leaf_branches.clone();
                 let scrutinee_deps = self.eval_expr(state, value);
+                state.consumed_locals = saved_consumed;
+                state.leaf_branches = saved_leafs;
+                let scrutinee_param = self.resolve_param_slot(state, value);
                 let scrutinee_node = self.resolve_expr_local_node(state, value);
                 let scrutinee_ty = if value.is_some() && value.index() < self.body.node_count() {
                     self.body.ty(value).core
@@ -5547,6 +6287,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 let pre_match_susp: SmallVec<[bool; 4]> =
                     self.effect_comp_dep_sets.iter().map(|(_, s)| *s).collect();
                 let mut any_arm_susp = pre_match_susp.clone();
+                let mut collected_leafs = Vec::new();
                 for arm in arms {
                     if fallthrough_state.diverged {
                         break;
@@ -5562,6 +6303,12 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     let pat_irrefutable =
                         !has_pat_expr && pattern_is_irrefutable(self.body, arm.pattern);
                     let mut arm_state = fallthrough_state.clone();
+                    arm_state.leaf_branches.clear();
+                    if let (Some(sp), Some(tag)) =
+                        (scrutinee_param, pattern_branch_tag(self.body, arm.pattern))
+                    {
+                        arm_state.set_path_fact(PathFact::MatchBranch(sp, tag), true);
+                    }
                     arm_state.push_scope();
                     self.bind_pattern_deps(
                         &mut arm_state,
@@ -5611,9 +6358,11 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     if !arm_state.diverged
                         && let Some(scrut_loc) = scrutinee_local
                         && pattern_consumes_or_is_unit(self.body, arm.pattern)
-                        && let Some(slot) = arm_state.local_deps.get_mut(scrut_loc.index())
                     {
-                        slot.clear();
+                        arm_state.mark_local_consumed(scrut_loc.0);
+                        if let Some(slot) = arm_state.local_deps.get_mut(scrut_loc.index()) {
+                            slot.clear();
+                        }
                     }
                     let arm_deps = self.eval_expr(&mut arm_state, arm.body);
                     for (acc, &(_, s)) in any_arm_susp
@@ -5624,6 +6373,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     }
                     self.exit_top_scope_with_dropck(&mut arm_state, arm.body);
                     if !arm_state.diverged {
+                        arm_state.push_leaf_exits(&mut collected_leafs);
                         let valid_flags = snapshot_dep_validity(&arm_state, &arm_deps);
                         arm_results.push((arm_deps, valid_flags));
                         if let Some(ref mut acc) = merged_state {
@@ -5642,7 +6392,8 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     *s = acc;
                 }
                 let mut merged_deps = DepSet::new();
-                if let Some(s) = merged_state {
+                if let Some(mut s) = merged_state {
+                    s.leaf_branches = collected_leafs;
                     *state = s;
                     for (arm_deps, valid_flags) in arm_results {
                         let reanchored = reanchor_valid_deps(state, arm_deps, &valid_flags);
@@ -6516,7 +7267,9 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         deps
                     }
                 }
-                MemSpecUnaryOp::CallOutcomes | MemSpecUnaryOp::CallView => DepSet::new(),
+                MemSpecUnaryOp::CallOutcomes
+                | MemSpecUnaryOp::CallView
+                | MemSpecUnaryOp::DropOutcomes => DepSet::new(),
             },
 
             ExprView::MemRefCellView { target, range } => {
@@ -9523,12 +10276,8 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             return false;
         };
         let words = self.pt.fcu.pool.extra_slice(sig.result_guarantees);
-        SignatureGuarantee::decode(words).any(|g| {
-            let SignatureGuarantee::CallOutcomesParam(slot, formals) = g else {
-                return false;
-            };
-            cb.0 == slot
-                && formals.len() == args.len()
+        let matches_args = |formals: &[u32]| -> bool {
+            formals.len() == args.len()
                 && args.iter().zip(formals).all(|(&expr, &expected)| {
                     if expected == u32::MAX || expr.is_none() {
                         return false;
@@ -9543,12 +10292,53 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         !deps.is_empty()
                             && deps.iter().all(|d| {
                                 matches!(
-                            state.nodes.get(d.node.0 as usize).map(|n| n.origin),
-                            Some(ResourceOrigin::Param(p)) if p == expected)
+                                    state.nodes.get(d.node.0 as usize).map(|n| n.origin),
+                                    Some(ResourceOrigin::Param(p)) if p == expected
+                                )
                             })
                     })
                 })
-        })
+        };
+        let sig_match = SignatureGuarantee::decode(words).any(|g| {
+            let SignatureGuarantee::CallOutcomesParam(slot, formals) = g else {
+                return false;
+            };
+            cb.0 == slot && matches_args(formals)
+        });
+        if !sig_match {
+            return false;
+        }
+        // If `outcomes` is branch-structured (`self match { ... }`), every branch consistent with
+        // `state.path_facts` must authorize this call projection (never borrow permission from
+        // another branch such as a `null => f'drop_outcomes` arm!).
+        if let Some(CompactOutcomesRef::Unconditional { effect, .. }) =
+            self.body.contracts.outcomes
+        {
+            let mut branches = Vec::new();
+            let mut bindings = SmallVec::new();
+            self.collect_call_projection_branches(
+                state,
+                effect,
+                &SmallVec::new(),
+                &mut bindings,
+                &mut branches,
+            );
+            if branches.len() > 1 && branches.iter().any(|(g, _)| !g.is_empty()) {
+                let matching: SmallVec<[&SmallVec<[(u32, SmallVec<[u32; 4]>); 2]>; 4]> = branches
+                    .iter()
+                    .filter(|(g, _)| path_facts_compatible(&state.path_facts, g))
+                    .map(|(_, c)| c)
+                    .collect();
+                if !matching.is_empty() {
+                    return matching.iter().all(|calls| {
+                        calls
+                            .iter()
+                            .any(|(slot, formals)| cb.0 == *slot && matches_args(formals))
+                    });
+                }
+            }
+        }
+        true
     }
 
     fn eval_call(
@@ -9685,6 +10475,29 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 self.output.purity_tier = PurityTier::P0;
                 if self.impure_call_site.is_none() {
                     self.impure_call_site = Some((call_expr, None));
+                }
+                if !projected {
+                    let (cb_spec, _) = self.extract_call_spec_for_expr(state, callee_expr);
+                    let opaque_or_system = !cb_spec.is_known
+                        || cb_spec
+                            .outcomes
+                            .iter()
+                            .any(|o| matches!(o, CallEffectItem::System));
+                    if opaque_or_system {
+                        self.record_footprint_guarded(
+                            FootprintEntry {
+                                kind: FootprintKind::System,
+                                root_kind: FootprintRootKind::RootRegion,
+                                slot: MemoryRootKind::External as u32,
+                                field_or_target: FootprintEntry::WHOLE_SLOT,
+                            },
+                            &state.path_facts,
+                            FootprintSite {
+                                expr: call_expr,
+                                ..Default::default()
+                            },
+                        );
+                    }
                 }
                 // Conservative memory-effect upper bound for unannotated impure indirect calls
                 // (`docs/resource-management/memory-effects.md`):
@@ -10102,6 +10915,9 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         let guarantees: &[u32] = &guarantees_owned;
         let has_call_outcomes_param = SignatureGuarantee::decode(guarantees)
             .any(|g| matches!(g, SignatureGuarantee::CallOutcomesParam(..)));
+        let has_drop_outcomes_param = SignatureGuarantee::decode(guarantees)
+            .any(|g| matches!(g, SignatureGuarantee::DropOutcomesParam(..)));
+        let has_poly_outcomes_param = has_call_outcomes_param || has_drop_outcomes_param;
         let has_call_view_param = SignatureGuarantee::decode(guarantees)
             .any(|g| matches!(g, SignatureGuarantee::CallViewParam(..)));
 
@@ -10115,7 +10931,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         if !contract.flags.contains(VerifyFlags::NO_TRAP_OR_UNWIND) {
             self.output.clears_no_trap = true;
         }
-        if !has_call_outcomes_param {
+        if !has_poly_outcomes_param {
             if !contract.flags.contains(VerifyFlags::NO_FREE) {
                 self.output.clears_no_free = true;
             }
@@ -10433,11 +11249,24 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         let mut nodes_to_bump_gen: SmallVec<[ResourceNodeId; 4]> = SmallVec::new();
         let mut ho_instantiated_effects = false;
         let mut ho_any_opaque_callback = false;
-        if has_call_outcomes_param {
+        if has_poly_outcomes_param {
             ho_instantiated_effects = true;
-            // Instantiate every higher-order `f(args...)'call_outcomes` from the actual callable's `CallSpec`.
+            // Instantiate every higher-order `f(args...)'call_outcomes` and `v'drop_outcomes`
+            // projection from the actual argument's `CallSpec` or `DropGlue`.
             for g in SignatureGuarantee::decode(guarantees) {
                 match g {
+                    SignatureGuarantee::DropOutcomesParam(drop_slot) => {
+                        let drop_expr = arg_exprs
+                            .get(drop_slot as usize)
+                            .copied()
+                            .unwrap_or(ExprId::NONE);
+                        self.instantiate_drop_outcomes_arg(
+                            state,
+                            call_expr,
+                            callee_decl,
+                            drop_expr,
+                        );
+                    }
                     SignatureGuarantee::CallOutcomesParam(fn_slot, arg_slots) => {
                         let fn_expr = arg_exprs
                             .get(fn_slot as usize)
@@ -14325,10 +15154,10 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     self.collect_allowed_outcomes(state, arm.body, out);
                 }
             }
-            // Call projections authorize only the matching invocation. They
-            // contribute no ambient permission to the wrapper's own code.
+            // Call and drop projections authorize only the matching invocation/cleanup.
+            // They contribute no ambient permission to the wrapper's own code.
             ExprView::MemSpecUnary {
-                op: MemSpecUnaryOp::CallOutcomes,
+                op: MemSpecUnaryOp::CallOutcomes | MemSpecUnaryOp::DropOutcomes,
                 ..
             } => {}
             ExprView::Call {
@@ -16632,22 +17461,65 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 diag_code::OUTCOME_FOOTPRINT_EXCEEDED
             };
             let mut export_allowed = Vec::new();
-            match outcomes {
+            let mut all_branches: Vec<AllowedOutcomeBranch> = Vec::new();
+            let outcomes_source = match outcomes {
                 CompactOutcomesRef::Unconditional { effect, source } => {
-                    self.collect_allowed_outcomes(state, effect, &mut export_allowed);
-                    let actuals = self.output.footprint.clone();
-                    for actual in actuals {
-                        // `read(.constant)` is implicitly allowed without surface annotation (`memory-effects.md`).
-                        if actual.kind == FootprintKind::Read
-                            && actual.root_kind == FootprintRootKind::RootRegion
-                            && actual.slot == MemoryRootKind::Constant as u32
-                        {
-                            continue;
+                    let mut bindings = SmallVec::new();
+                    self.collect_allowed_outcome_branches(
+                        state,
+                        effect,
+                        &SmallVec::new(),
+                        &mut bindings,
+                        None,
+                        source,
+                        &mut all_branches,
+                    );
+                    for b in &all_branches {
+                        export_allowed.extend(b.footprints.iter().cloned());
+                    }
+                    let branch_sensitive = all_branches.len() > 1
+                        && all_branches.iter().any(|b| !b.guards.is_empty());
+                    if branch_sensitive {
+                        let guarded = self.guarded_footprints.clone();
+                        let mut reported: SmallVec<[FootprintEntry; 4]> = SmallVec::new();
+                        for (actual, facts) in guarded {
+                            if actual.kind == FootprintKind::Read
+                                && actual.root_kind == FootprintRootKind::RootRegion
+                                && actual.slot == MemoryRootKind::Constant as u32
+                            {
+                                continue;
+                            }
+                            let applicable: SmallVec<[&AllowedOutcomeBranch; 4]> = all_branches
+                                .iter()
+                                .filter(|b| path_facts_compatible(&facts, &b.guards))
+                                .collect();
+                            let failing = applicable.iter().find_map(|b| {
+                                (!footprint_subsumed(&actual, &b.footprints))
+                                    .then(|| (b.label.clone(), b.source))
+                            });
+                            if (applicable.is_empty() || failing.is_some())
+                                && !reported.contains(&actual)
+                            {
+                                reported.push(actual.clone());
+                                self.emit_outcome_violation(code, actual, source, failing);
+                            }
                         }
-                        if !footprint_subsumed(&actual, &export_allowed) {
-                            self.emit_outcome_violation(code, actual, source, None);
+                    } else {
+                        let actuals = self.output.footprint.clone();
+                        for actual in actuals {
+                            // `read(.constant)` is implicitly allowed without surface annotation (`memory-effects.md`).
+                            if actual.kind == FootprintKind::Read
+                                && actual.root_kind == FootprintRootKind::RootRegion
+                                && actual.slot == MemoryRootKind::Constant as u32
+                            {
+                                continue;
+                            }
+                            if !footprint_subsumed(&actual, &export_allowed) {
+                                self.emit_outcome_violation(code, actual, source, None);
+                            }
                         }
                     }
+                    source
                 }
                 CompactOutcomesRef::Conditional { cases, source } => {
                     let mut case_entries: SmallVec<
@@ -16655,6 +17527,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             Option<(PathFact, bool)>,
                             bool,
                             Vec<FootprintEntry>,
+                            SmallVec<[u32; 4]>,
                             Option<String>,
                             body_ir::SourceRange,
                         ); 4],
@@ -16674,14 +17547,44 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         if cond_fact.is_some() {
                             has_tracked_bool_cond = true;
                         }
-                        let mut case_allowed = Vec::new();
-                        self.collect_allowed_outcomes(state, c.effect, &mut case_allowed);
-                        export_allowed.extend(case_allowed.iter().cloned());
                         let label_name = c
                             .label
                             .get()
                             .map(|sym| self.pt.fcu.pool.sym_str(sym).to_string());
-                        case_entries.push((cond_fact, is_else, case_allowed, label_name, c.source));
+                        let mut c_guards = SmallVec::new();
+                        if let Some(cf) = cond_fact {
+                            c_guards.push(cf);
+                        }
+                        let mut bindings = SmallVec::new();
+                        let start_idx = all_branches.len();
+                        self.collect_allowed_outcome_branches(
+                            state,
+                            c.effect,
+                            &c_guards,
+                            &mut bindings,
+                            label_name.clone(),
+                            c.source,
+                            &mut all_branches,
+                        );
+                        let mut case_allowed = Vec::new();
+                        let mut case_drops = SmallVec::new();
+                        for b in &all_branches[start_idx..] {
+                            case_allowed.extend(b.footprints.iter().cloned());
+                            for &dp in &b.drop_params {
+                                if !case_drops.contains(&dp) {
+                                    case_drops.push(dp);
+                                }
+                            }
+                        }
+                        export_allowed.extend(case_allowed.iter().cloned());
+                        case_entries.push((
+                            cond_fact,
+                            is_else,
+                            case_allowed,
+                            case_drops,
+                            label_name,
+                            c.source,
+                        ));
                     }
 
                     if has_tracked_bool_cond {
@@ -16697,7 +17600,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             let mut applicable: SmallVec<
                                 [(&[FootprintEntry], Option<String>, body_ir::SourceRange); 4],
                             > = SmallVec::new();
-                            for (cond_fact, is_else, case_allowed, lbl, crange) in &case_entries {
+                            for (cond_fact, is_else, case_allowed, _, lbl, crange) in &case_entries {
                                 if *is_else {
                                     applicable.push((
                                         case_allowed.as_slice(),
@@ -16751,6 +17654,49 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                 self.emit_outcome_violation(code, actual, source, None);
                             }
                         }
+                    }
+                    source
+                }
+            };
+
+            // Verify every cleanup obligation (`DropOutcomeObligation`) branch-sensitively against
+            // explicit `'drop_outcomes` projections or subsuming concrete `outcomes`.
+            let drop_obligations = self.drop_obligations.clone();
+            let mut reported_drops: SmallVec<[(Option<u32>, Option<LocalIdx>, TermId); 4]> =
+                SmallVec::new();
+            for obl in &drop_obligations {
+                let applicable: SmallVec<[&AllowedOutcomeBranch; 4]> = all_branches
+                    .iter()
+                    .filter(|b| path_facts_compatible(&obl.path_facts, &b.guards))
+                    .collect();
+                let branch_covers = |b: &AllowedOutcomeBranch| -> bool {
+                    if obl
+                        .param_slot
+                        .is_some_and(|slot| b.drop_params.contains(&slot))
+                    {
+                        return true;
+                    }
+                    if obl.unknown_impure_drop {
+                        b.footprints.iter().any(|fp| {
+                            fp.kind == FootprintKind::System
+                                || (fp.root_kind == FootprintRootKind::RootRegion
+                                    && fp.slot == MemoryRootKind::External as u32
+                                    && fp.kind == FootprintKind::Kill)
+                        })
+                    } else {
+                        obl.footprints
+                            .iter()
+                            .all(|fp| footprint_subsumed(fp, &b.footprints))
+                    }
+                };
+                let failing = applicable
+                    .iter()
+                    .find_map(|b| (!branch_covers(b)).then(|| (b.label.clone(), b.source)));
+                if applicable.is_empty() || failing.is_some() {
+                    let key = (obl.param_slot, obl.local, obl.drop_ty);
+                    if !reported_drops.contains(&key) {
+                        reported_drops.push(key);
+                        self.emit_drop_outcome_violation(code, obl, outcomes_source, failing);
                     }
                 }
             }
@@ -17257,6 +18203,7 @@ pub fn verify_memory_effects(
     let mut scheduled_drops: FxHashMap<_, SmallVec<[PointerParamAttrs; 2]>> = FxHashMap::default();
     let mut scheduled_drops_by_expr: FxHashMap<ExprId, SmallVec<[LocalIdx; 4]>> =
         FxHashMap::default();
+    let mut param_drop_sites: SmallVec<[(u32, TermId, ExprId); 8]> = SmallVec::new();
     for site in &affine.cleanup_sites {
         if matches!(
             site.action,
@@ -17280,9 +18227,15 @@ pub fn verify_memory_effects(
             if !entry.contains(&site.local) {
                 entry.push(site.local);
             }
+            if (site.local.0 as usize) < param_count
+                && !param_drop_sites.iter().any(|&(p, _, _)| p == site.local.0)
+            {
+                param_drop_sites.push((site.local.0, site.drop_ty, site_expr));
+            }
         }
     }
 
+    let has_explicit_outcomes = body.contracts.outcomes.is_some();
     let signature = provider.resolve_decl_sig(pt, body.header.decl);
     let value_receiver =
         signature.is_some_and(|sig| sig.attrs.contains(fcu::DeclAttrBits::VALUE_RECEIVER));
@@ -17313,6 +18266,9 @@ pub fn verify_memory_effects(
         returned_abstract_views: Vec::new(),
         scheduled_drops,
         scheduled_drops_by_expr,
+        has_explicit_outcomes,
+        param_drop_sites,
+        drop_obligations: Vec::new(),
         proven_copy_rigids: affine.proven_copy_rigids.clone(),
         view_protocol_traits,
         guarded_footprints: Vec::new(),
@@ -17365,33 +18321,35 @@ pub fn verify_memory_effects(
     verifier.output.clears_terminates |= affine.drop_clears_terminates;
     verifier.output.may_abort_oom |= affine.drop_may_abort_oom;
     verifier.output.has_callee_text_provenance |= affine.drop_has_text_provenance;
-    if !affine.drop_footprint_sources.is_empty() {
-        for (fp, drop_ty, drop_site) in affine.drop_footprint_sources.iter().cloned() {
-            let (expr, drop_local) = match drop_site {
-                Some((loc, de)) => (de, Some(loc)),
-                None => (body.root, None),
-            };
-            verifier.record_footprint_guarded(
-                fp,
-                &[],
-                FootprintSite {
-                    expr,
-                    callee: None,
-                    drop_local,
-                    drop_ty: Some(drop_ty),
-                },
-            );
-        }
-    } else {
-        for fp in affine.drop_footprints.iter().cloned() {
-            verifier.record_footprint_guarded(
-                fp,
-                &[],
-                FootprintSite {
-                    expr: body.root,
-                    ..Default::default()
-                },
-            );
+    if !verifier.has_explicit_outcomes {
+        if !affine.drop_footprint_sources.is_empty() {
+            for (fp, drop_ty, drop_site) in affine.drop_footprint_sources.iter().cloned() {
+                let (expr, drop_local) = match drop_site {
+                    Some((loc, de)) => (de, Some(loc)),
+                    None => (body.root, None),
+                };
+                verifier.record_footprint_guarded(
+                    fp,
+                    &[],
+                    FootprintSite {
+                        expr,
+                        callee: None,
+                        drop_local,
+                        drop_ty: Some(drop_ty),
+                    },
+                );
+            }
+        } else {
+            for fp in affine.drop_footprints.iter().cloned() {
+                verifier.record_footprint_guarded(
+                    fp,
+                    &[],
+                    FootprintSite {
+                        expr: body.root,
+                        ..Default::default()
+                    },
+                );
+            }
         }
     }
 
@@ -17638,8 +18596,56 @@ pub fn verify_memory_effects(
     }
 
     // 4. Enforce `ContractBoundary`, `pure fn`, explicit `outcomes`, and `&r T` reachability.
+    if verifier.has_explicit_outcomes {
+        let mut exit_branches = Vec::new();
+        if !state.diverged {
+            state.push_leaf_exits(&mut exit_branches);
+        }
+        let param_drops = verifier.param_drop_sites.clone();
+        for (branch_facts, branch_consumed) in &exit_branches {
+            for &(param_slot, drop_ty, site_expr) in &param_drops {
+                if !branch_consumed
+                    .get(param_slot as usize)
+                    .copied()
+                    .unwrap_or(false)
+                {
+                    let obl = verifier.build_drop_obligation(
+                        Some(param_slot),
+                        Some(LocalIdx::new(param_slot)),
+                        drop_ty,
+                        site_expr,
+                        branch_facts,
+                    );
+                    verifier.drop_obligations.push(obl);
+                }
+            }
+        }
+        for (fp, drop_ty, drop_site) in affine.drop_footprint_sources.iter().cloned() {
+            if drop_site.is_none() {
+                verifier.drop_obligations.push(DropOutcomeObligation {
+                    param_slot: None,
+                    local: None,
+                    drop_ty,
+                    expr: body.root,
+                    path_facts: SmallVec::new(),
+                    footprints: smallvec::smallvec![fp],
+                    unknown_impure_drop: false,
+                });
+            }
+        }
+    }
     let is_pure_declared = declared_pure || body.header.flags.contains(BodyFlags::PURE);
     verifier.enforce_contract_boundaries(&state, is_pure_declared);
+    if verifier.has_explicit_outcomes {
+        for fp in affine.drop_footprints.iter().cloned() {
+            verifier.record_footprint(fp);
+        }
+        for obl in verifier.drop_obligations.clone() {
+            for fp in obl.footprints {
+                verifier.record_footprint(fp);
+            }
+        }
+    }
 
     // Publish the same declared upper bounds used for signature-only calls, including
     // accesses that may not occur on every branch of the implementation.
@@ -20280,6 +21286,97 @@ fn type_can_hold_pointer_or_view_inner(
 /// Returns `true` iff matching a by-value scrutinee against `pat` either proves the scrutinee
 /// is in a fieldless variant (`VariantUnit`, `OptionalAbsent`) or moves every payload value out
 /// into pattern bindings without leaving an unmoved wildcard payload behind.
+fn pattern_branch_tag(body: BodyIrRef<'_>, pat: PatId) -> Option<MatchBranchTag> {
+    if pat.is_none() || pat.index() >= body.patterns.len() {
+        return None;
+    }
+    match body.patterns.view(pat) {
+        PatView::OptionalPresent(_) => Some(MatchBranchTag::OptionalSome),
+        PatView::OptionalAbsent => Some(MatchBranchTag::OptionalNull),
+        PatView::ErrorResult { label, .. } => Some(if label.is_none() {
+            MatchBranchTag::ErrorOk
+        } else {
+            MatchBranchTag::ErrorErr
+        }),
+        PatView::VariantUnit { index, .. } | PatView::Variant { index, .. } => {
+            Some(MatchBranchTag::Variant(index))
+        }
+        PatView::Binding { inner, .. } | PatView::Observe { inner, .. } => {
+            if inner.is_some() {
+                pattern_branch_tag(body, inner)
+            } else {
+                None
+            }
+        }
+        PatView::Guard { pattern, .. } | PatView::Remap { pattern, .. } => {
+            pattern_branch_tag(body, pattern)
+        }
+        _ => None,
+    }
+}
+
+fn collect_pat_param_bindings(
+    body: BodyIrRef<'_>,
+    pat: PatId,
+    param_slot: u32,
+    out: &mut SmallVec<[(LocalIdx, u32); 4]>,
+) {
+    if pat.is_none() || pat.index() >= body.patterns.len() {
+        return;
+    }
+    match body.patterns.view(pat) {
+        PatView::Binding { local, inner } | PatView::Observe { local, inner } => {
+            out.push((local, param_slot));
+            if inner.is_some() {
+                collect_pat_param_bindings(body, inner, param_slot, out);
+            }
+        }
+        PatView::OptionalPresent(inner) | PatView::ErrorResult { inner, .. } => {
+            collect_pat_param_bindings(body, inner, param_slot, out);
+        }
+        PatView::Variant { fields, .. }
+        | PatView::Tuple(fields)
+        | PatView::Record { fields, .. } => {
+            for f in fields.iter() {
+                collect_pat_param_bindings(body, f, param_slot, out);
+            }
+        }
+        PatView::AnonRecord(fields) => {
+            for (_, f) in fields.iter() {
+                collect_pat_param_bindings(body, f, param_slot, out);
+            }
+        }
+        PatView::Guard { pattern, .. } | PatView::Remap { pattern, .. } => {
+            collect_pat_param_bindings(body, pattern, param_slot, out);
+        }
+        _ => {}
+    }
+}
+
+fn path_facts_compatible(
+    actual_facts: &[(PathFact, bool)],
+    branch_guards: &[(PathFact, bool)],
+) -> bool {
+    for &(gf, gv) in branch_guards {
+        if let Some(&(_, av)) = actual_facts.iter().find(|&&(af, _)| af == gf) {
+            if av != gv {
+                return false;
+            }
+            continue;
+        }
+        if let PathFact::MatchBranch(g_param, g_tag) = gf
+            && gv
+            && actual_facts.iter().any(|&(af, av)| {
+                matches!(af, PathFact::MatchBranch(a_param, a_tag) if a_param == g_param && a_tag != g_tag)
+                    && av
+            })
+        {
+            return false;
+        }
+    }
+    true
+}
+
 fn pattern_consumes_or_is_unit(body: BodyIrRef<'_>, pat: PatId) -> bool {
     if pat.is_none() || pat.index() >= body.patterns.len() {
         return false;

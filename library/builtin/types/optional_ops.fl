@@ -20,7 +20,7 @@ pub trait OptionalOps where T {
         outcomes
             self match {
                 value? => pred(value)'call_outcomes,
-                null => empty_effect(),
+                null => pred'drop_outcomes,
             };
     fn is_none_or(self, pred: %c fn(T) -> bool) -> bool
     where
@@ -28,7 +28,7 @@ pub trait OptionalOps where T {
         outcomes
             self match {
                 value? => pred(value)'call_outcomes,
-                null => empty_effect(),
+                null => pred'drop_outcomes,
             };
     fn contains(self, expected: T) -> bool
     where
@@ -40,7 +40,7 @@ pub trait OptionalOps where T {
         c: Type.vars.Closure,
         outcomes
             self match {
-                _? => empty_effect(),
+                _? => fallback'drop_outcomes,
                 null => fallback()'call_outcomes,
             };
     fn unwrap_or_default(self) -> T
@@ -59,7 +59,7 @@ pub trait OptionalOps where T {
         outcomes
             self match {
                 value? => f(value)'call_outcomes,
-                null => empty_effect(),
+                null => f'drop_outcomes,
             };
     fn map_or(
         self,
@@ -73,8 +73,8 @@ pub trait OptionalOps where T {
         U, c: Type.vars.Closure,
         outcomes
             self match {
-                value? => f(value)'call_outcomes,
-                null => empty_effect(),
+                value? => f(value)'call_outcomes and default_val'drop_outcomes,
+                null => f'drop_outcomes,
             };
     fn map_or_else(
         self,
@@ -88,8 +88,8 @@ pub trait OptionalOps where T {
         U, c1: Type.vars.Closure, c2: Type.vars.Closure,
         outcomes
             self match {
-                value? => f(value)'call_outcomes,
-                null => default_fn()'call_outcomes,
+                value? => f(value)'call_outcomes and default_fn'drop_outcomes,
+                null => default_fn()'call_outcomes and f'drop_outcomes,
             };
 
     fn and_then(
@@ -104,7 +104,7 @@ pub trait OptionalOps where T {
         outcomes
             self match {
                 value? => f(value)'call_outcomes,
-                null => empty_effect(),
+                null => f'drop_outcomes,
             };
     fn or_opt(self, fallback: ?T) -> ?T;
     fn or_else(self, fallback: %c fn() -> ?T) -> &(self'reach, fallback()'call_view) ?T
@@ -112,7 +112,7 @@ pub trait OptionalOps where T {
         c: Type.vars.Closure,
         outcomes
             self match {
-                _? => empty_effect(),
+                _? => fallback'drop_outcomes,
                 null => fallback()'call_outcomes,
             };
     fn xor(self, other: ?T) -> ?T;
@@ -141,9 +141,9 @@ pub trait OptionalOps where T {
                 left? =>
                     other match {
                         right? => combine(left, right)'call_outcomes,
-                        null => empty_effect(),
+                        null => left'drop_outcomes and combine'drop_outcomes,
                     },
-                null => empty_effect(),
+                null => other'drop_outcomes and combine'drop_outcomes,
             };
     fn unzip(self) -> Tuple<?A, ?B>
     where
@@ -182,7 +182,7 @@ pub trait OptionalOps where T {
         E, c: Type.vars.Closure,
         outcomes
             self match {
-                _? => empty_effect(),
+                _? => err'drop_outcomes,
                 null => err()'call_outcomes,
             };
     fn copied(self) -> &self'reach ?Inner
@@ -223,7 +223,7 @@ impl OptionalOps<T> for ?T where T {
         outcomes
             self match {
                 value? => pred(value)'call_outcomes,
-                null => empty_effect(),
+                null => pred'drop_outcomes,
             },
     =
         self match {
@@ -237,7 +237,7 @@ impl OptionalOps<T> for ?T where T {
         outcomes
             self match {
                 value? => pred(value)'call_outcomes,
-                null => empty_effect(),
+                null => pred'drop_outcomes,
             },
     =
         self match {
@@ -265,7 +265,7 @@ impl OptionalOps<T> for ?T where T {
         c: Type.vars.Closure,
         outcomes
             self match {
-                _? => empty_effect(),
+                _? => fallback'drop_outcomes,
                 null => fallback()'call_outcomes,
             },
     =
@@ -294,7 +294,7 @@ impl OptionalOps<T> for ?T where T {
         outcomes
             self match {
                 value? => f(value)'call_outcomes,
-                null => empty_effect(),
+                null => f'drop_outcomes,
             },
     =
         self match {
@@ -314,8 +314,8 @@ impl OptionalOps<T> for ?T where T {
         U, c: Type.vars.Closure,
         outcomes
             self match {
-                value? => f(value)'call_outcomes,
-                null => empty_effect(),
+                value? => f(value)'call_outcomes and default_val'drop_outcomes,
+                null => f'drop_outcomes,
             },
     =
         self match {
@@ -335,8 +335,8 @@ impl OptionalOps<T> for ?T where T {
         U, c1: Type.vars.Closure, c2: Type.vars.Closure,
         outcomes
             self match {
-                value? => f(value)'call_outcomes,
-                null => default_fn()'call_outcomes,
+                value? => f(value)'call_outcomes and default_fn'drop_outcomes,
+                null => default_fn()'call_outcomes and f'drop_outcomes,
             },
     {
         self match {
@@ -357,7 +357,7 @@ impl OptionalOps<T> for ?T where T {
         outcomes
             self match {
                 value? => f(value)'call_outcomes,
-                null => empty_effect(),
+                null => f'drop_outcomes,
             },
     =
         self match {
@@ -377,7 +377,7 @@ impl OptionalOps<T> for ?T where T {
         c: Type.vars.Closure,
         outcomes
             self match {
-                _? => empty_effect(),
+                _? => fallback'drop_outcomes,
                 null => fallback()'call_outcomes,
             },
     =
@@ -447,9 +447,9 @@ impl OptionalOps<T> for ?T where T {
                 left? =>
                     other match {
                         right? => combine(left, right)'call_outcomes,
-                        null => empty_effect(),
+                        null => left'drop_outcomes and combine'drop_outcomes,
                     },
-                null => empty_effect(),
+                null => other'drop_outcomes and combine'drop_outcomes,
             },
     {
         self match {
@@ -545,7 +545,7 @@ impl OptionalOps<T> for ?T where T {
         E, c: Type.vars.Closure,
         outcomes
             self match {
-                _? => empty_effect(),
+                _? => err'drop_outcomes,
                 null => err()'call_outcomes,
             },
     =

@@ -502,7 +502,7 @@ pub fn accept_refined(
 ) -> i32
 where
     c: Type.vars.Closure,
-    outcomes read(.external),
+    outcomes system() and read(.external),
 {
     let local: i32 = 5;
     let _holder = CallbackHolder { cb: read_only_cb };
@@ -511,7 +511,7 @@ where
 
 pub fn test_refined_ok() -> i32
 where
-    outcomes read(.external),
+    outcomes system() and read(.external),
 {
     accept_refined(|p: *i32| p.*)
 }

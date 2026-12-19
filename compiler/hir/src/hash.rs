@@ -165,6 +165,7 @@ fn expr_contains_placeholder(expr: &Expr<'_>) -> bool {
         | ExprKind::TakeCell(inner)
         | ExprKind::TakeReach(inner)
         | ExprKind::TakeCallOutcomes(inner)
+        | ExprKind::TakeDropOutcomes(inner)
         | ExprKind::TakeCallView(inner)
         | ExprKind::TakeBitVec(inner)
         | ExprKind::TakeTagName(inner)
@@ -2001,6 +2002,10 @@ impl<'a> HashCtx<'a> {
             }
             ExprKind::TakeCallOutcomes(e) => {
                 self.tag(b"e:take-call-outcomes");
+                self.hash_expr(e);
+            }
+            ExprKind::TakeDropOutcomes(e) => {
+                self.tag(b"e:take-drop-outcomes");
                 self.hash_expr(e);
             }
             ExprKind::TakeCallView(e) => {

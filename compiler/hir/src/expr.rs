@@ -267,6 +267,8 @@ pub enum ExprKind<'hir> {
     TakeReach(&'hir Expr<'hir>),
     /// Projected memory effects of a specification-context call `f(a1, ...)'call_outcomes`.
     TakeCallOutcomes(&'hir Expr<'hir>),
+    /// Projected cleanup memory effects of a value `value'drop_outcomes`.
+    TakeDropOutcomes(&'hir Expr<'hir>),
     /// Projected return reachability view of a specification-context call `f(a1, ...)'call_view`.
     TakeCallView(&'hir Expr<'hir>),
     TakeBitVec(&'hir Expr<'hir>),

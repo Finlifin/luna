@@ -2191,6 +2191,10 @@ impl WorkspaceAnalyzer {
                     "Projected memory effects of a spec call ('call_outcomes)",
                 ),
                 (
+                    "drop_outcomes",
+                    "Projected cleanup memory effects of a value ('drop_outcomes)",
+                ),
+                (
                     "call_view",
                     "Projected return reachability view of a spec call ('call_view)",
                 ),

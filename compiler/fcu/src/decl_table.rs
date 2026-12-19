@@ -665,6 +665,8 @@ pub enum SignatureGuarantee<'a> {
     CallOutcomesParam(u32, &'a [u32]),
     /// Higher-order return reachability projection `f(args...)'call_view`: `(fn_slot, arg_slots)`.
     CallViewParam(u32, &'a [u32]),
+    /// Cleanup `outcomes` projection `value'drop_outcomes`: parameter slot `slot`.
+    DropOutcomesParam(u32),
 }
 
 impl<'a> SignatureGuarantee<'a> {
@@ -695,6 +697,7 @@ impl<'a> SignatureGuarantee<'a> {
                 out.extend([tag, slot, args.len() as u32]);
                 out.extend_from_slice(args);
             }
+            Self::DropOutcomesParam(slot) => out.extend([40, slot]),
             Self::System => out.push(2),
             Self::Kill(slot) => out.extend([3, slot]),
             Self::Reach(slot, []) => out.extend([4, slot]),
@@ -783,6 +786,7 @@ impl<'a> SignatureGuarantee<'a> {
                                 Self::CallViewParam(slot, args)
                             }
                         }
+                        40 => Self::DropOutcomesParam(slot),
                         7 => Self::ReachDeref(slot, &[]),
                         12 => Self::Connect(slot, *words.split_off_first()?),
                         15 => Self::GhostWritable(slot),

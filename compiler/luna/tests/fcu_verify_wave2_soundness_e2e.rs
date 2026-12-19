@@ -2065,3 +2065,269 @@ fn main() -> i32 { 0 }
         .join()
         .unwrap();
 }
+
+#[test]
+fn issue_0422_drop_outcomes_projection_and_branch_soundness() {
+    let dir = TempDir::new("luna_issue_0422_drop_outcomes");
+
+    // Positive + O0/O2 native run:
+    // - `discard(value: T) where outcomes value'drop_outcomes` and transitive forwarding;
+    // - Copy/no-drop instantiation stays pure (`pure fn`);
+    // - OptionalOps and ErrorResultOps both called and uncalled branches work cleanly at O0 & O2.
+    let good_drop_outcomes = r#"
+enum MyErr { Fail }
+
+pub fn discard(value: T)
+where
+    T,
+    outcomes value'drop_outcomes,
+{}
+
+pub fn forward_discard(value: T)
+where
+    T,
+    outcomes value'drop_outcomes,
+{
+    discard(value);
+}
+
+pure fn pure_discard_copy() -> i32 {
+    discard(42i32);
+    forward_discard(10i32);
+    42
+}
+
+pure fn pure_opt_map_both(x: ?i32) -> i32 {
+    x.map(|n: i32| n + 1) match {
+        v? => v,
+        null => 0,
+    }
+}
+
+fn check_both_branches() -> i32 {
+    let some_v: ?i32 = 10;
+    let none_v: ?i32 = null;
+    let a = pure_opt_map_both(some_v);
+    let b = pure_opt_map_both(none_v);
+    let c = some_v.map_or(7, |n: i32| n + 2);
+    let d = none_v.map_or(7, |n: i32| n + 2);
+    let e = some_v.zip_with(none_v, |x: i32, y: i32| x + y) match {
+        v? => v,
+        null => 3,
+    };
+    let ok_r: !MyErr i32 = 5!;
+    let err_r: !MyErr i32 = error MyErr.Fail;
+    let f = if ok_r.is_ok_and(|n: i32| n == 5) { 1 } else { 0 };
+    let g = if err_r.is_ok_and(|n: i32| n == 5) { 100 } else { 2 };
+    if pure_discard_copy() == 42 and a == 11 and b == 0 and c == 12 and d == 7 and e == 3 and f == 1 and g == 2 {
+        return 0;
+    }
+    1
+}
+
+fn main() -> i32 {
+    check_both_branches()
+}
+"#;
+    let (errs, diags) = check_case(&dir, "good_drop_outcomes", good_drop_outcomes);
+    assert_eq!(
+        errs, 0,
+        "Issue 0422 positive: drop_outcomes + pure Copy caller + OptionalOps/ErrorResultOps must pass, got:\n{diags}"
+    );
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        let rc = build_and_run_case(&dir, "good_drop_outcomes", good_drop_outcomes, opt);
+        assert_eq!(
+            rc, 0,
+            "Issue 0422 positive runtime ({opt:?}) expected exit 0, got {rc}"
+        );
+    }
+
+    // Negative 1: dropping generic `value: T` under `outcomes empty_effect()` -> E7308.
+    let bad_discard_empty = r#"
+pub fn discard_empty(value: T)
+where
+    T,
+    outcomes empty_effect(),
+{}
+fn main() -> i32 { 0 }
+"#;
+    let (errs, diags) = check_case(&dir, "bad_discard_empty", bad_discard_empty);
+    assert!(
+        errs > 0 && diags.contains("E7301"),
+        "Issue 0422: generic drop under empty_effect() must fail E7301, got errs={errs}:\n{diags}"
+    );
+
+    // Negative 2: `a'drop_outcomes` does NOT cover dropping unrelated parameter `b`.
+    let bad_wrong_param = r#"
+pub fn discard_wrong(a: T, b: U)
+where
+    T, U,
+    outcomes a'drop_outcomes,
+{}
+fn main() -> i32 { 0 }
+"#;
+    let (errs, diags) = check_case(&dir, "bad_wrong_param", bad_wrong_param);
+    assert!(
+        errs > 0 && diags.contains("E7301"),
+        "Issue 0422: a'drop_outcomes must not cover dropping b (expected E7301), got errs={errs}:\n{diags}"
+    );
+
+    // Negative 3: `f'drop_outcomes` MUST NOT authorize calling `f()`.
+    let bad_call_under_drop = r#"
+pub fn call_under_drop(f: %c fn() -> i32) -> i32
+where
+    c: Type.vars.Closure,
+    outcomes f'drop_outcomes,
+{
+    f()
+}
+fn main() -> i32 { 0 }
+"#;
+    let (errs, diags) = check_case(&dir, "bad_call_under_drop", bad_call_under_drop);
+    assert!(
+        errs > 0 && diags.contains("E7301"),
+        "Issue 0422: f'drop_outcomes must not authorize calling f() (expected E7301), got errs={errs}:\n{diags}"
+    );
+
+    // Negative 4: `value'drop_outcomes` MUST NOT authorize extra `system()` calls.
+    let bad_system_under_drop = r#"
+fn do_io() where outcomes system() {}
+
+pub fn system_under_drop(value: T)
+where
+    T,
+    outcomes value'drop_outcomes,
+{
+    do_io();
+}
+fn main() -> i32 { 0 }
+"#;
+    let (errs, diags) = check_case(&dir, "bad_system_under_drop", bad_system_under_drop);
+    assert!(
+        errs > 0 && diags.contains("E7301"),
+        "Issue 0422: value'drop_outcomes must not authorize system() (expected E7301), got errs={errs}:\n{diags}"
+    );
+
+    // Negative 5: missing `f'drop_outcomes` on the uncalled `null` branch -> E7308.
+    let bad_missing_null_drop = r#"
+pub fn bad_map(opt: ?T, f: %c fn(T) -> i32) -> i32
+where
+    T,
+    c: Type.vars.Closure,
+    outcomes opt match {
+        value? => f(value)'call_outcomes,
+        null => empty_effect(),
+    },
+{
+    opt match {
+        value? => f(value),
+        null => 0,
+    }
+}
+fn main() -> i32 { 0 }
+"#;
+    let (errs, diags) = check_case(&dir, "bad_missing_null_drop", bad_missing_null_drop);
+    assert!(
+        errs > 0 && diags.contains("E7301"),
+        "Issue 0422: uncalled null branch missing f'drop_outcomes must fail E7301, got errs={errs}:\n{diags}"
+    );
+
+    // Negative 6: missing `default_val'drop_outcomes` on the called `value?` branch -> E7308.
+    let bad_missing_default_drop = r#"
+pub fn bad_map_or(opt: ?T, default_val: U, f: %c fn(T) -> U) -> U
+where
+    T, U,
+    c: Type.vars.Closure,
+    outcomes opt match {
+        value? => f(value)'call_outcomes,
+        null => f'drop_outcomes,
+    },
+{
+    opt match {
+        value? => f(value),
+        null => default_val,
+    }
+}
+fn main() -> i32 { 0 }
+"#;
+    let (errs, diags) = check_case(&dir, "bad_missing_default_drop", bad_missing_default_drop);
+    assert!(
+        errs > 0 && diags.contains("E7301"),
+        "Issue 0422: called value? branch missing default_val'drop_outcomes must fail E7301, got errs={errs}:\n{diags}"
+    );
+
+    // Negative 7: cannot infer purity from unknown generic destructor (`discard(value: T)` in `pure fn`) -> E7501.
+    let bad_pure_generic_drop = r#"
+pub fn discard(value: T)
+where
+    T,
+    outcomes value'drop_outcomes,
+{}
+
+pure fn bad_pure(value: T) where T {
+    discard(value);
+}
+fn main() -> i32 { 0 }
+"#;
+    let (errs, diags) = check_case(&dir, "bad_pure_generic_drop", bad_pure_generic_drop);
+    assert!(
+        errs > 0 && diags.contains("E7501"),
+        "Issue 0422: pure fn calling discard(T) with unknown destructor must fail E7501, got errs={errs}:\n{diags}"
+    );
+
+    // Negative 8: concrete `Drop` with `outcomes system()` propagated via `discard(g)` and via
+    // closure capture in `opt.map(...)` MUST fail `outcomes empty_effect()` (`E7308`) and `pure fn` (`E7501`).
+    let bad_concrete_io_drop = r#"
+fn do_io() where outcomes system() {}
+
+struct IoDrop { id: i32 }
+impl Drop for IoDrop {
+    fn drop(*self) where outcomes system() {
+        do_io();
+    }
+}
+
+pub fn discard(value: T)
+where
+    T,
+    outcomes value'drop_outcomes,
+{}
+
+fn bad_caller() where outcomes empty_effect() {
+    let g = IoDrop { id: 1 };
+    discard(g);
+}
+fn main() -> i32 { 0 }
+"#;
+    let (errs, diags) = check_case(&dir, "bad_concrete_io_drop", bad_concrete_io_drop);
+    assert!(
+        errs > 0 && diags.contains("E7301"),
+        "Issue 0422: concrete Drop with system() through discard(g) must fail E7301 under empty_effect(), got errs={errs}:\n{diags}"
+    );
+
+    let bad_pure_capture_io_drop = r#"
+fn do_io() where outcomes system() {}
+
+struct IoDrop { id: i32 }
+impl Drop for IoDrop {
+    fn drop(*self) where outcomes system() {
+        do_io();
+    }
+}
+
+pure fn bad_pure_opt_map() -> i32 {
+    let g = IoDrop { id: 1 };
+    let opt: ?i32 = null;
+    opt.map(|n: i32| { let _ = g; n + 1 }) match {
+        v? => v,
+        null => 0,
+    }
+}
+fn main() -> i32 { 0 }
+"#;
+    let (errs, diags) = check_case(&dir, "bad_pure_capture_io_drop", bad_pure_capture_io_drop);
+    assert!(
+        errs > 0 && diags.contains("E7501"),
+        "Issue 0422: pure fn passing closure capturing system()-Drop value to opt.map must fail E7501, got errs={errs}:\n{diags}"
+    );
+}

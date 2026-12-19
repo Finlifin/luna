@@ -3743,6 +3743,21 @@ fn elaborate_expr_guarded(
                 .emit_mem_spec_unary(MemSpecUnaryOp::CallOutcomes, c_e, ty, range);
             Ok((e, ty))
         }
+        OwnedExprKind::TakeDropOutcomes(target) => {
+            elab.body.header.flags |= BodyFlags::HAS_SPEC_OPS;
+            let prev_spec = elab.modal.contains(UnitModalFlags::IN_SPEC);
+            elab.modal.insert(UnitModalFlags::IN_SPEC);
+            let res = elaborate_expr(exec, elab, file, *target, None);
+            if !prev_spec {
+                elab.modal.remove(UnitModalFlags::IN_SPEC);
+            }
+            let (t_e, _) = res?;
+            let ty = TypeRef::from_closed(TermId::MEMORY_EFFECT);
+            let e = elab
+                .body
+                .emit_mem_spec_unary(MemSpecUnaryOp::DropOutcomes, t_e, ty, range);
+            Ok((e, ty))
+        }
         OwnedExprKind::TakeCallView(call) => {
             elab.body.header.flags |= BodyFlags::HAS_SPEC_OPS;
             let is_call = matches!(

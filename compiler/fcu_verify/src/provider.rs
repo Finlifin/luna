@@ -169,7 +169,15 @@ impl CalleeContractView {
                 SignatureGuarantee::ReadView(..) | SignatureGuarantee::WriteView(..)
             )
         });
+        let has_poly_outcomes = SignatureGuarantee::decode(guarantees).any(|g| {
+            matches!(
+                g,
+                SignatureGuarantee::CallOutcomesParam(..)
+                    | SignatureGuarantee::DropOutcomesParam(..)
+            )
+        });
         let precise_accesses = abstract_views
+            || has_poly_outcomes
             || SignatureGuarantee::decode(guarantees).any(|g| {
                 matches!(
                     g,
@@ -179,7 +187,6 @@ impl CalleeContractView {
                         | SignatureGuarantee::WriteRegion(_)
                         | SignatureGuarantee::ReadEnv(_)
                         | SignatureGuarantee::WriteEnv(_)
-                        | SignatureGuarantee::CallOutcomesParam(..)
                 )
             });
         let mut footprint = Vec::new();
@@ -352,6 +359,7 @@ impl CalleeContractView {
                             }))
                 });
             let all_reads = precise_accesses
+                && !has_poly_outcomes
                 && footprint
                     .iter()
                     .all(|fp| matches!(fp.kind, FootprintKind::Read));
@@ -2187,10 +2195,11 @@ fn default_needs_drop_rec(fcu: &Fcu, ty: TermId, env: Option<&BoundEnv<'_>>, dep
             }
             let (ctx_res, ctx_env) = resolve_bound_in_env(fcu, context, env);
             match fcu.pool.view(ctx_res) {
+                TermData::Primitive(Primitive::Unit) => false,
                 TermData::ClosureContextValue(elems) | TermData::Tuple(elems) => elems
                     .iter()
                     .any(|&e| default_needs_drop_rec(fcu, e, ctx_env, depth + 1)),
-                _ => false,
+                _ => true,
             }
         }
         TermData::NormalForm { head, args, .. } => {
@@ -2393,12 +2402,13 @@ fn default_needs_drop_tid_rec(pt: &mut PerThread<'_>, ty: TermId, depth: u32) ->
                 return true;
             }
             match fcu.pool.view(context) {
+                TermData::Primitive(Primitive::Unit) => false,
                 TermData::ClosureContextValue(elems) | TermData::Tuple(elems) => {
                     let es: SmallVec<[TermId; 8]> = elems.iter().copied().collect();
                     es.into_iter()
                         .any(|e| default_needs_drop_tid_rec(pt, e, depth + 1))
                 }
-                _ => false,
+                _ => true,
             }
         }
         TermData::NormalForm { head, args, .. } => {
