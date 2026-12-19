@@ -12,6 +12,12 @@ tmp/demos/atelier/run.sh --portrait
 tmp/demos/atelier/run.sh --glass --vulkan
 ```
 
+启动脚本复用本地构建。修改编译器、库或 demo 源文件会自动重建。
+更换系统工具链后可以用 `SILVER_REBUILD=1 tmp/demos/atelier/run.sh` 强制重建。
+只构建用 `tmp/demos/atelier/build.sh`，可用 `SILVER_ATELIER_OUT` 指定独立输出目录。
+构建时通过同文件系统重命名发布产物，已打开的窗口继续使用原文件。
+请勿用 cp 直接覆盖运行中进程映射的共享库。
+
 默认窗口为 1040 × 760，可在四页之间切换，右上角的 SVG 按钮重置当前页。
 `--portrait` 单独显示 608 × 692 的周报。窗口缩放时内容等比缩放。
 所有数据都保存在内存里，退出后重置。审批动作和请求响应仅供演示，不连接外部服务。
