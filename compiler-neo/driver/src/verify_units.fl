@@ -79,7 +79,8 @@ fn register(pt: *PerThread<fc>, input: UnitInput, id: DeclId) -> !DriverErr void
             matches .clause(.outcomes_clause) or .clause(.requires_clause));
         var unit = UnitElab<>.new(id);
         var reported = false;
-        let checked = luna_elab.elaborate_contract(pt, input, unit.ref)# {
+        var methods = Vec<DeclId>.new();
+        let checked = luna_elab.elaborate_contract(pt, input, unit.ref, .scalar_specs = methods.ref)# {
             emit_diag(d) => {
                 if d.severity == .error_sev {
                     reported = true;
@@ -113,7 +114,21 @@ fn register(pt: *PerThread<fc>, input: UnitInput, id: DeclId) -> !DriverErr void
         }
 
         if not owner.modifiers.is_spec {
-            conditions = luna_verify.conditional_effects(fc.pool, unit.ref.body.body)! {
+            -- Keep public scalar calls intact in a separate recipe. The
+            -- ordinary pass above is authoritative for checks and effects.
+            let body = unit.ref.body.body;
+            var abstract_unit = UnitElab<>.new(id);
+            var symbolic: ?*BodyIr<> = null;
+            if not methods.is_empty() and body.contracts.outcomes_exprs.len.* == 1u32 {
+                let replay = luna_elab
+                    .elaborate_contract(pt, input, abstract_unit.ref, .abstract_scalars = true)# {
+                    emit_diag(_) => {},
+                }
+                if replay matches _! {
+                    symbolic = abstract_unit.ref.body.body;
+                }
+            }
+            conditions = luna_verify.conditional_effects(fc.pool, body, methods.as_slice(), symbolic)! {
                 _ => return error DriverErr.CompilationFailed,
             }
             luna_verify.append_parametric_roots(fc, id, unit.ref.ptc, words.ref)! {

@@ -90,20 +90,68 @@ fn snapshots(body: *BodyIr<>, graph: *Cfg) -> Vec<?ExprId> {
 enum Operand {
     field(Place),
     difference(Place, Place),
+    layout(u8, TypeRef),
     param(LocalIdx),
     literal(i128),
 }
 
 derive Clone, Copy, Eq for Operand;
 
-fn operand(body: *BodyIr<>, id: ExprId, saved: ?Slice<?ExprId>, depth: u32) -> ?Operand {
+-- Only use abstract observations in structural contract comparison.
+-- The publishing side authenticates eligible declarations in the HIR.
+-- The applying side must match the exact published identity and place.
+fn observed(body: *BodyIr<>, id: ExprId, encoding: *Encoding) -> ?Place {
+    let checked = calls.Call.read(body, id)! {
+        _ => return null,
+    }
+    let site? = checked else { return null; }
+    return null while site.dynamic or site.witness.is_some() or site.count() != 1usize;
+    let method = site.callee?;
+    if encoding.call.*.is_none() {
+        let methods = encoding.methods.*;
+        var declared = false;
+        for i in 0usize..methods.len() {
+            if methods[i].* == method {
+                declared = true;
+                break;
+            }
+        }
+        return null while not declared;
+    }
+    let receiver = site.argument(body, 0usize)! {
+        _ => return null,
+    }
+    var path = formal_path(body, receiver, 0u32)?;
+    path.projection = method;
+    path
+}
+
+fn operand(
+    body: *BodyIr<>,
+    id: ExprId,
+    saved: ?Slice<?ExprId>,
+    depth: u32,
+    encoding: ?*Encoding,
+) -> ?Operand {
     let v = BodyExprView<.body = body> { id: id }
     return null while depth >= 4u32;
     v match {
+        .call(_) if saved.is_none() => .field(observed(body, id, encoding?)?),
         .memory(.unary { op: .read_ptr, ... }) if saved.is_none() => .field(projection(body, id)?),
+        .residual(inner) => {
+            let .layout(selector, t) = operand(body, inner, saved, depth + 1u32, encoding)? else {
+                return null;
+            }
+            .layout(selector, t)
+        },
+        .reflection(.query { op: .type_layout, selector, operand: input }) => {
+            let ty = BodyExprView<.body = body> { id: input }
+            let .constant(.type_value(t)) = ty else { return null; }
+            .layout(selector, t)
+        },
         .arithmetic(.binary { op: .int_sub, left, right }) => {
-            let .field(x) = operand(body, left, saved, depth + 1u32)? else { return null; }
-            let .field(y) = operand(body, right, saved, depth + 1u32)? else { return null; }
+            let .field(x) = operand(body, left, saved, depth + 1u32, encoding)? else { return null; }
+            let .field(y) = operand(body, right, saved, depth + 1u32, encoding)? else { return null; }
             .difference(x, y)
         },
         .constant(.boolean(b)) => .literal(b.select(1i128, 0i128)),
@@ -159,12 +207,18 @@ impl Predicate {
     }
 }
 
-fn relation(body: *BodyIr<>, id: ExprId, depth: u32, .saved: ?Slice<?ExprId> = null) -> ?Predicate {
+fn relation(
+    body: *BodyIr<>,
+    id: ExprId,
+    depth: u32,
+    .saved: ?Slice<?ExprId> = null,
+    .encoding: ?*Encoding = null,
+) -> ?Predicate {
     return null while depth >= 64u32 or body.ty_of(id)?.core != TermId.ty_bool;
     let v = BodyExprView<.body = body> { id: id }
     if v is .arithmetic(.unary { op, value }) do {
         return null while op != RawOp.not_op;
-        return relation(body, value, depth + 1u32, .saved = saved)?.negate();
+        return relation(body, value, depth + 1u32, .saved = saved, .encoding = encoding)?.negate();
     }
     if v is .arithmetic(.binary { op, left, right }) do {
         -- Floating comparisons are unordered in the presence of NaNs.
@@ -181,12 +235,12 @@ fn relation(body: *BodyIr<>, id: ExprId, depth: u32, .saved: ?Slice<?ExprId> = n
             else => return null,
         }
         return Predicate {
-            left: operand(body, left, saved, 0u32)?,
-            right: operand(body, right, saved, 0u32)?,
+            left: operand(body, left, saved, 0u32, encoding)?,
+            right: operand(body, right, saved, 0u32, encoding)?,
             allowed: bits,
         }
     }
-    Predicate { left: operand(body, id, saved, 0u32)?, right: .literal(1i128), allowed: 2u8 }
+    Predicate { left: operand(body, id, saved, 0u32, encoding)?, right: .literal(1i128), allowed: 2u8 }
 }
 
 fn assume(
@@ -309,12 +363,39 @@ impl Entry {
         }
     }
 
+    -- Reaching the next statement excludes a non-returning arm. As
+    -- with direct branch evidence, use only immutable operands and
+    -- snapshots saved before any possible mutation of their storage.
+    fn prior_branches(
+        *self,
+        body: *BodyIr<>,
+        statements: luna_base.ExtraSlice,
+        child: ExprId,
+    ) -> !VerifyErr void {
+        for i in 0usize..statements.len_usize() {
+            let previous = contracts.extra_expr(body, statements, i)!;
+            break while previous == child;
+            let stmt = BodyExprView<.body = body> { id: previous }
+            let .control_flow(.branch { condition, yes, no }) = stmt else { continue; }
+            let yes_exits = body.ty_of(yes).ok_or(VerifyErr.CfgMalformed)!.core == TermId.ty_noreturn;
+            var no_exits = false;
+            if no is other? do {
+                no_exits = body.ty_of(other).ok_or(VerifyErr.CfgMalformed)!.core == TermId.ty_noreturn;
+            }
+            continue while yes_exits == no_exits;
+            assume(body, condition, no_exits, self.facts, 0u32, .saved = self.saved.as_slice())!;
+        }
+    }
+
     fn at_site(*self, body: *BodyIr<>, graph: *Cfg, id: ExprId) -> !VerifyErr void {
         self.choices.clear();
         var arms = Vec<ExprId>.new();
         var child = id;
         while graph.parent(child) is parent? do {
             let v = BodyExprView<.body = body> { id: parent }
+            if v is .control_flow(.block { statements, ... }) do {
+                self.prior_branches(body, statements, child)!;
+            }
             if v matches .control_flow(.select_arm { ... }) {
                 arms.push(child);
             }
@@ -478,17 +559,22 @@ fn split(body: *BodyIr<>) -> ?Split {
 
 -- The recipe uses formal ordinals, never local expression numbers.
 -- Prefix tags give every operand an unambiguous fixed or recursive width.
-fn encode_projection(path: Place, inputs: Slice<Place>, out: *Vec<u32>) -> bool {
+fn encode_projection(path: Place, encoding: *Encoding, out: *Vec<u32>) -> bool {
+    let inputs = encoding.inputs.*;
+
+    -- Public scalar recipes must never name a field of the receiver.
+    return false while encoding.external.* and (path.projection.is_none() or path.depth != 0u32);
     var depth = path.depth;
     if not inputs.is_empty() {
         let actual? = inputs.get(path.ordinal.as(usize)) else { return false; }
 
         -- Compare in callee coordinates, removing exactly the receiver
         -- prefix. A sibling with equal field ordinals must not match.
-        return false while not actual.covers(path) or actual.depth >= depth;
+        return false while not actual.covers(path) or (actual.depth == depth and path.projection.is_none());
         depth -= actual.depth;
     }
     out.push(path.ordinal);
+    out.push(if path.projection is d? do { d.raw_u32() } else { u32.MAX });
     out.push(depth);
     for i in 0u32..depth {
         out.push(path.field_from_end(depth - 1u32 - i));
@@ -496,7 +582,39 @@ fn encode_projection(path: Place, inputs: Slice<Place>, out: *Vec<u32>) -> bool 
     true
 }
 
-fn encode_operand(body: *BodyIr<>, value: Operand, inputs: Slice<Place>, out: *Vec<u32>) -> bool {
+-- Raw bound-variable numbers belong to individual binders. When
+-- comparing declarations, name each layout query by the callee's
+-- formal type parameter after checking the actual type substitution.
+struct Encoding {
+    methods: Slice<luna_base.DeclId> = Slice<luna_base.DeclId>.empty(),
+    external: bool = false,
+    pool: *luna_pool.SemanticPool<>,
+    inputs: Slice<Place> = Slice<Place>.empty(),
+    call: ?calls.Call = null,
+    facts: Slice<Predicate> = Slice<Predicate>.empty(),
+}
+
+impl Encoding {
+    fn layout_parameter(*self, body: *BodyIr<>, ty: TypeRef) -> ?u32 {
+        if self.call.* is site? do {
+            let args = site.instance_args(body)! {
+                _ => return null,
+            }
+            for i in 0usize..args.len() {
+                return i.as(u32) while args.get(body.extra_slice(), i) == ty;
+            }
+            return null;
+        }
+        let pool = self.pool.*;
+        return null while ty.has_runtime_env() or not (pool.tag_of(ty.core) matches .bound or .bound_large);
+        let (level, idx, sort) = pool.bound_parts(ty.core);
+        return null while level != 0u32 or sort != 0u32;
+        idx
+    }
+}
+
+fn encode_operand(body: *BodyIr<>, value: Operand, encoding: *Encoding, out: *Vec<u32>) -> bool {
+    let inputs = encoding.inputs.*;
     value match {
         .param(slot) => {
             let place = Place.local(body, slot)! {
@@ -519,49 +637,85 @@ fn encode_operand(body: *BodyIr<>, value: Operand, inputs: Slice<Place>, out: *V
             out.push(n'bitvec[96..128].as(u32));
             true
         },
+        .layout(selector, t) => {
+            let index? = encoding.layout_parameter(body, t) else { return false; }
+            out.push(4u32);
+            out.push(selector.as(u32));
+            out.push(index);
+            true
+        },
         .field(x) => {
             out.push(2u32);
-            encode_projection(x, inputs, out)
+            encode_projection(x, encoding, out)
         },
         .difference(x, y) => {
             out.push(3u32);
-            encode_projection(x, inputs, out) and encode_projection(y, inputs, out)
+            encode_projection(x, encoding, out) and encode_projection(y, encoding, out)
         },
     }
 }
 
-fn encode_condition(
-    body: *BodyIr<>,
-    id: ExprId,
-    out: *Vec<u32>,
-    depth: u32,
-    .inputs: Slice<Place> = Slice<Place>.empty(),
-) -> bool {
+fn encode_condition(body: *BodyIr<>, id: ExprId, out: *Vec<u32>, depth: u32, encoding: *Encoding) -> bool {
     return false while depth >= 64u32 or out.len() >= 4096usize;
     let view = BodyExprView<.body = body> { id: id }
     if view is .arithmetic(.binary { op, left, right }) do {
         if op matches .and_op or .or_op {
+            -- At a particular call the path may already prove one
+            -- conjunct or exclude one disjunct. Keep the remaining
+            -- expression intact and require a full structural match.
+            let facts = encoding.facts.*;
+            if not facts.is_empty() {
+                let identity = op == RawOp.and_op;
+                if truth(body, left, facts, depth + 1u32) == identity {
+                    return encode_condition(body, right, out, depth + 1u32, encoding);
+                }
+                if truth(body, right, facts, depth + 1u32) == identity {
+                    return encode_condition(body, left, out, depth + 1u32, encoding);
+                }
+            }
             out.push((op == .and_op).select(8u32, 9u32));
-            return encode_condition(body, left, out, depth + 1u32, .inputs = inputs)
-                and encode_condition(body, right, out, depth + 1u32, .inputs = inputs);
+            return encode_condition(body, left, out, depth + 1u32, encoding)
+                and encode_condition(body, right, out, depth + 1u32, encoding);
         }
     }
-    let fact? = relation(body, id, 0u32) else { return false; }
+    let fact? = relation(body, id, 0u32, .encoding = encoding) else { return false; }
     out.push(fact.allowed.as(u32));
-    encode_operand(body, fact.left, inputs, out) and encode_operand(body, fact.right, inputs, out)
+    encode_operand(body, fact.left, encoding, out) and encode_operand(body, fact.right, encoding, out)
 }
 
--- Header: end of condition, end of true facts. Remaining words encode
--- the false facts. The portable contract remains the conservative union.
-pub fn conditional_effects(pool: *luna_pool.SemanticPool<>, body: *BodyIr<>) -> !VerifyErr Vec<u32> {
+-- Revision-local header: end of public recipe, end of private recipe,
+-- end of true facts. The portable summary remains their conservative
+-- union and never receives this directory or any local declaration ID.
+pub fn conditional_effects(
+    pool: *luna_pool.SemanticPool<>,
+    body: *BodyIr<>,
+    methods: Slice<luna_base.DeclId>,
+    symbolic: ?*BodyIr<>,
+) -> !VerifyErr Vec<u32> {
     var out = Vec<u32>.new();
     let branches? = split(body) else { return out; }
     out.push(0u32);
     out.push(0u32);
-    return Vec<u32>.new() while not encode_condition(body, branches.condition, out.ref, 0u32);
+    out.push(0u32);
+    if symbolic.is_some() or methods.is_empty() {
+        let public_body = symbolic.unwrap_or(body);
+        if split(public_body) is exposed? do {
+            let encoding = Encoding { pool: pool, methods: methods, external: true }
+            if not encode_condition(public_body, exposed.condition, out.ref, 0u32, encoding.ref) {
+                out.truncate(3usize);
+            }
+        }
+    }
+    let end = out.len();
+    out.set(0usize, end.as(u32));
+    let encoding = Encoding { pool: pool, methods: methods }
+    if not encode_condition(body, branches.condition, out.ref, 0u32, encoding.ref) {
+        return Vec<u32>.new() while end == 3usize;
+        out.truncate(end);
+    }
     var effects = Vec<Fact>.new();
     for i in 0usize..2usize {
-        out.set(i, out.len().as(u32));
+        out.set(i + 1usize, out.len().as(u32));
         let expr = if i == 0usize { branches.yes } else { branches.no }
         effects.clear();
         contracts.collect(pool, body, expr, effects.ref, 0u32, false)!;
@@ -583,8 +737,14 @@ struct Forward {
 }
 
 -- Compare only explicit conditions under an exact projection of the
--- immutable formals. Opaque or computed arguments keep the normal union.
-fn forwarding(fc: *Fcu<>, body: *BodyIr<>, site: calls.Call) -> !VerifyErr ?Forward {
+-- immutable formals used by the condition. A computed actual cannot
+-- prove any field or scalar equality but may be unused by the guard.
+fn forwarding(
+    fc: *Fcu<>,
+    body: *BodyIr<>,
+    site: calls.Call,
+    facts: Slice<Predicate>,
+) -> !VerifyErr ?Forward {
     return null while site.dynamic or site.witness.is_some();
     let outer? = split(body) else { return null; }
     let decl? = site.callee else { return null; }
@@ -592,30 +752,33 @@ fn forwarding(fc: *Fcu<>, body: *BodyIr<>, site: calls.Call) -> !VerifyErr ?Forw
     var inputs = Vec<Place>.new();
     for i in 0usize..site.count() {
         let arg = site.argument(body, i)!;
-        let place? = formal_path(body, arg, 0u32) else { return null; }
-        return null while place.ordinal.as(usize) != i;
-        inputs.push(place);
+        let unknown = Place { root: .temporary, ordinal: arg.raw_u32() }
+        let place = formal_path(body, arg, 0u32).unwrap_or(unknown);
+        inputs.push(if place.ordinal.as(usize) == i { place } else { unknown });
     }
     let data = words.as_slice();
-    return error VerifyErr.CfgMalformed while data.len() < 2usize;
-    let start = data[0usize].*.as(usize);
-    let middle = data[1usize].*.as(usize);
-    return error VerifyErr.CfgMalformed while start < 2usize
+    return error VerifyErr.CfgMalformed while data.len() < 3usize;
+    let boundary = data[0usize].*.as(usize);
+    let start = data[1usize].*.as(usize);
+    let middle = data[2usize].*.as(usize);
+    return error VerifyErr.CfgMalformed while boundary < 3usize
+        or start < boundary
         or middle < start
         or middle > data.len()
         or (middle - start) % Fact.WIDTH != 0usize
         or (data.len() - middle) % Fact.WIDTH != 0usize;
+    let caller? = fc.decls.source(body.owner.*) else { return null; }
+    let callee? = fc.decls.source(decl) else { return null; }
+    let local = caller.pkg == callee.pkg and caller.owner.module == callee.owner.module;
+    let first = local.select(boundary, 3usize);
+    let last = local.select(start, boundary);
+    return null while first == last;
     var expected = Vec<u32>.new();
-    return null while not encode_condition(
-        body,
-        outer.condition,
-        expected.ref,
-        0u32,
-        .inputs = inputs.as_slice(),
-    )
-        or expected.len() != start - 2usize;
+    let encoding = Encoding { pool: fc.pool, inputs: inputs.as_slice(), call: site, facts: facts }
+    return null while not encode_condition(body, outer.condition, expected.ref, 0u32, encoding.ref)
+        or expected.len() != last - first;
     for i in 0usize..expected.len() {
-        return null while expected.get(i).unwrap() != data[i + 2usize].*;
+        return null while expected.get(i).unwrap() != data[i + first].*;
     }
     var out = Forward { yes: Cases {}, no: Cases {} }
     contracts.collect(fc.pool, body, outer.yes, out.ref.yes.allowed, 0u32, false)!;
@@ -662,10 +825,19 @@ impl Bounds {
         }
     }
 
-    fn install(*self, body: *BodyIr<>, graph: *Cfg, site: ExprId, out: *Vec<Fact>) -> !VerifyErr void {
+    fn install(
+        *self,
+        body: *BodyIr<>,
+        graph: *Cfg,
+        site: ExprId,
+        out: *Vec<Fact>,
+        facts: *Vec<Predicate>,
+    ) -> !VerifyErr void {
+        facts.clear();
         return while not self.active.*;
         let mark = self.entry.facts.len();
         self.entry.at_site(body, graph, site)!;
+        facts.extend_from_slice(self.entry.facts.as_slice());
         out.clear();
         for i in 0usize..self.original.len() {
             let fact = self.original.get(i).unwrap();

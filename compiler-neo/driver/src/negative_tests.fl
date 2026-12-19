@@ -2330,3 +2330,69 @@ test case_forwarding_requires_the_same_field_and_an_unchanged_entry_snapshot {
     repair(7301u16, changed.as_str(), good.as_str());
     repair(7301u16, joined.as_str(), good.as_str());
 }
+
+test scalar_forwarding_respects_private_modules_and_spec_identity {
+    let header =
+        "pub mod provider { pub struct Segment { private used:usize, private room:usize, } "
+        "impl Segment { pub spec fn size(*self) -> usize = self.used.*; "
+        "pub spec fn alias(*self) -> usize = self.used.*; "
+        "pub spec fn cap(*self) -> usize = self.room.*; "
+        "pub fn grow(*self, n:usize) where outcomes "
+        "case self.size() <= self.cap() and n <= self.cap() - self.size() => modify(self), "
+        "case else => modify(self) and system(), {} } } "
+        "struct Pair { a:provider.Segment, b:provider.Segment, } impl Pair { "
+        "pub spec fn size(*self) -> usize = self.a.size(); "
+        "pub spec fn cap(*self) -> usize = self.a.cap(); "
+        "pub fn forward(*self,n:usize) where outcomes ";
+    let tail = " => modify(self), case else => modify(self) and system(), { self.a.grow(n) } }";
+    let good = assemble(header, "case self.size() <= self.cap() and n <= self.cap() - self.size()", tail);
+    let hidden =
+        assemble(
+            header,
+            "case self.a.alias() <= self.a.cap() and n <= self.a.cap() - self.a.alias()",
+            tail,
+        );
+    let sibling =
+        assemble(header, "case self.b.size() <= self.b.cap() and n <= self.b.cap() - self.b.size()", tail);
+    repair(7301u16, hidden.as_str(), good.as_str());
+    repair(7301u16, sibling.as_str(), good.as_str());
+}
+
+test scalar_calls_with_extra_implicit_arguments_do_not_alias {
+    let first =
+        "struct Cell { raw:usize, } impl Cell { "
+        "spec fn size(*self, implicit bias:usize) -> usize = self.raw.* + bias; "
+        "pub fn change(*self) where outcomes case self.size(.bias = 1usize) > 4usize => read(self), "
+        "case else => modify(self) and system(), {} "
+        "pub fn forward(*self) where outcomes case self.size(.bias = 2usize) > 4usize => ";
+    let tail = ", case else => modify(self) and system(), { self.change() } }";
+    let bad = assemble(first, "read(self)", tail);
+    let good = assemble(first, "modify(self) and system()", tail);
+    repair(7301u16, bad.as_str(), good.as_str());
+}
+
+test guard_facts_follow_only_reaching_paths_and_actual_parameters {
+    let first =
+        "pub fn slow(b:bool,n:usize) where outcomes case b => empty_effect(), case else => system() {} "
+        "pub fn forward(b:bool,n:usize) where outcomes "
+        "case b or n == 0usize => empty_effect(), case else => system() { ";
+    let good = assemble(first, "if n != 0usize { slow(b,n + 1usize); }", " }");
+    let early = assemble(first, "if n == 0usize { return; } slow(b,n + 1usize);", " }");
+    let wrong = assemble(first, "if n == 0usize { slow(b,n + 1usize); }", " }");
+    let mismatch = assemble(first, "if n != 0usize { slow(not b,n + 1usize); }", " }");
+    repair(7301u16, wrong.as_str(), good.as_str());
+    repair(7301u16, mismatch.as_str(), early.as_str());
+}
+
+test layout_guard_retains_its_operation_and_polarity {
+    let first =
+        "pub fn event() where outcomes system() {} pub fn slow() "
+        "where T, outcomes case Type.size_of(T) == 0usize => empty_effect(), case else => system(), "
+        "{ if ";
+    let tail = " { event(); } }";
+    let good = assemble(first, "Type.size_of(T) != 0usize", tail);
+    let wrong = assemble(first, "Type.align_of(T) != 0usize", tail);
+    let reversed = assemble(first, "Type.size_of(T) == 0usize", tail);
+    repair(7301u16, wrong.as_str(), good.as_str());
+    repair(7301u16, reversed.as_str(), good.as_str());
+}
