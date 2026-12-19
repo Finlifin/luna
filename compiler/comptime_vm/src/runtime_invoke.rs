@@ -997,8 +997,17 @@ impl<H: ?Sized + ComptimeHost> ComptimeVm<'_, H> {
             }
         };
 
-        // 0. Validate target function signature (arity, input type, and OutputType) upfront.
+        // 0. Validate target function signature (arity, safety, input type, and OutputType) upfront.
+        let target_is_unsafe_decl = self
+            .host
+            .fcu()
+            .and_then(|f| f.decls.meta(target_decl))
+            .is_some_and(|m| m.flags.contains(fcu::DeclFlags::IS_UNSAFE));
+        let mut target_is_unsafe = target_is_unsafe_decl;
         let fn_sig = self.host.ensure_decl_sig(target_decl).ok().and_then(|sig| {
+            if sig.safety_level == fcu::SafetyLevel::Unsafe {
+                target_is_unsafe = true;
+            }
             let mut cur = sig.sig;
             for _ in 0..4 {
                 match self.pool().view(cur) {
@@ -1007,8 +1016,11 @@ impl<H: ?Sized + ComptimeHost> ComptimeVm<'_, H> {
                             params.into_iter().map(|p| p.ty).collect();
                         return Some((param_tys, result));
                     }
+                    TermData::UnsafeFunction(inner) => {
+                        target_is_unsafe = true;
+                        cur = inner;
+                    }
                     TermData::PureFunction(inner)
-                    | TermData::UnsafeFunction(inner)
                     | TermData::ComptimeFunction(inner)
                     | TermData::AbiFunction { inner, .. } => cur = inner,
                     _ => break,
@@ -1016,6 +1028,14 @@ impl<H: ?Sized + ComptimeHost> ComptimeVm<'_, H> {
             }
             None
         });
+        if target_is_unsafe {
+            return Ok(make_result(
+                self.pool(),
+                1,
+                &[],
+                "meta.runtime.invoke_fn cannot invoke unsafe function in Tier 1 sandbox",
+            ));
+        }
         let Some((param_tys, raw_ret_ty)) = fn_sig else {
             return Ok(make_result(
                 self.pool(),
@@ -1117,13 +1137,14 @@ impl<H: ?Sized + ComptimeHost> ComptimeVm<'_, H> {
             return Ok(make_result(self.pool(), 0, &cached_flv1_out, ""));
         }
 
-        // 3. Execute `target_decl` in Tier-1 fuel-bounded sandbox.
+        // 3. Execute `target_decl` in Tier-1 fuel-bounded sandbox (preserving outer sandbox state).
         let saved_steps = self.budget.remaining_steps;
         let sandbox_budget = max_fuel.min(saved_steps);
         self.budget.remaining_steps = sandbox_budget;
+        let was_sandbox = self.host.is_runtime_invoke_sandbox();
         self.host.set_runtime_invoke_sandbox(true);
         let call_res = self.call_decl(target_decl, &[VmVal::term(sandbox_in_term)]);
-        self.host.set_runtime_invoke_sandbox(false);
+        self.host.set_runtime_invoke_sandbox(was_sandbox);
         let spent = sandbox_budget.saturating_sub(self.budget.remaining_steps);
         self.budget.remaining_steps = saved_steps.saturating_sub(spent);
 
@@ -1472,7 +1493,15 @@ impl<H: ?Sized + ComptimeHost> ComptimeVm<'_, H> {
             }
         };
 
+        let mut target_is_unsafe = self
+            .host
+            .fcu()
+            .and_then(|f| f.decls.meta(target_decl))
+            .is_some_and(|m| m.flags.contains(fcu::DeclFlags::IS_UNSAFE));
         let fn_sig = self.host.ensure_decl_sig(target_decl).ok().and_then(|sig| {
+            if sig.safety_level == fcu::SafetyLevel::Unsafe {
+                target_is_unsafe = true;
+            }
             let mut cur = sig.sig;
             for _ in 0..4 {
                 match self.pool().view(cur) {
@@ -1481,8 +1510,11 @@ impl<H: ?Sized + ComptimeHost> ComptimeVm<'_, H> {
                             params.into_iter().map(|p| p.ty).collect();
                         return Some((param_tys, result));
                     }
+                    TermData::UnsafeFunction(inner) => {
+                        target_is_unsafe = true;
+                        cur = inner;
+                    }
                     TermData::PureFunction(inner)
-                    | TermData::UnsafeFunction(inner)
                     | TermData::ComptimeFunction(inner)
                     | TermData::AbiFunction { inner, .. } => cur = inner,
                     _ => break,
@@ -1490,6 +1522,14 @@ impl<H: ?Sized + ComptimeHost> ComptimeVm<'_, H> {
             }
             None
         });
+        if target_is_unsafe {
+            return Ok(self.make_host_tuple(
+                1,
+                -1,
+                "",
+                "meta.runtime.invoke cannot invoke unsafe function in Tier 1 sandbox",
+            ));
+        }
         let Some((param_tys, raw_ret_ty)) = fn_sig else {
             return Ok(self.make_host_tuple(
                 2,

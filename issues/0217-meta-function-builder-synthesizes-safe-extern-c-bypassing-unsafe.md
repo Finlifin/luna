@@ -1,7 +1,7 @@
 # Issue 0217: `meta.FunctionBuilder` / `ImplBuilder` Synthesizes 100%-Safe Bodyless `extern "C"` Functions Calling Arbitrary C Symbols Without `unsafe`
 
 - **Severity**: Sev-0 (100%-safe FFI safety bypass — allows arbitrary foreign C symbol invocation such as `exit`, `free`, `memcpy`, `system` without `unsafe`)
-- **Status**: Open on `dev@ba924ba9` (`luna-s1-wave18`)
+- **Status**: `Resolved` (fixed on `swarm/fix-backend`: `comptime_vm::synth::{stage_impl, stage_function}` rejects non-`unsafe` bodyless synthesized declarations, and `commit_to_fcu` enforces `DeclFlags::IS_UNSAFE`/`UnsafeFunction`/`SafetyLevel::Unsafe` defense-in-depth; regression-tested in `fcu_comptime_vm_soundness_e2e`)
 - **Affected Subsystem**:
   - `compiler/comptime_vm/src/vm.rs`: lines 7780–7822 (`build_impl` / `build_trait_impl` / `parse_staged_method_def` read `abi`, `link_name`, `body_source`, `is_unsafe` without requiring `is_unsafe == true` for bodyless foreign-ABI declarations)
   - `compiler/comptime_vm/src/synth.rs`: lines 1883–1925 (`commit_to_fcu` sets `DeclFlags::C_ABI` + `DeclAttrBits::NO_MANGLE` on bodyless `m.abi.is_some()` methods without forcing `DeclFlags::IS_UNSAFE` or rejecting safe foreign-ABI declarations)

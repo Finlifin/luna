@@ -7998,6 +7998,76 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                         type_bindings,
                     });
                 }
+                if let Some(tr_ty) = trait_ty
+                    && let Some(trait_decl) =
+                        crate::synth::extract_trait_decl(self.pool(), self.host.fcu(), tr_ty)
+                {
+                    if !crate::synth::is_staged_decl(trait_decl) {
+                        let _ = self.host.ensure_trait_header(trait_decl);
+                    }
+                    // Prewarm nominal headers & protocol impl buckets (`Copy`/`Drop`/`Linear`/
+                    // `trait_decl`) for the target type and its fields so `stage_impl` sees
+                    // source-declared impls even during early `ConstEval` (#0216).
+                    let mut prewarm_traits: smallvec::SmallVec<[DeclId; 5]> =
+                        smallvec::smallvec![trait_decl];
+                    if let Some(fcu) = self.host.fcu() {
+                        for pt in [
+                            fcu.protocols.copy_trait,
+                            fcu.protocols.drop_trait,
+                            fcu.protocols.linear_trait,
+                            fcu.protocols.clone_trait,
+                        ]
+                        .into_iter()
+                        .flatten()
+                        {
+                            if !prewarm_traits.contains(&pt) {
+                                prewarm_traits.push(pt);
+                            }
+                        }
+                    }
+                    let mut worklist: smallvec::SmallVec<[TermId; 8]> =
+                        smallvec::smallvec![target_ty];
+                    let mut seen: smallvec::SmallVec<[TermId; 8]> = smallvec::SmallVec::new();
+                    while let Some(cur_ty) = worklist.pop() {
+                        if seen.len() >= 16 || seen.contains(&cur_ty) {
+                            continue;
+                        }
+                        seen.push(cur_ty);
+                        if let Some(head) =
+                            crate::synth::type_head_of_committed_term(self.pool(), cur_ty)
+                        {
+                            for &tr in &prewarm_traits {
+                                if !crate::synth::is_staged_decl(tr) {
+                                    let _ = self.host.ensure_impl_bucket(tr, head);
+                                }
+                            }
+                        }
+                        if let TermData::Nominal { decl, args } = self.pool().view(cur_ty)
+                            && !crate::synth::is_staged_decl(decl)
+                        {
+                            let arg_vec: smallvec::SmallVec<[TermId; 4]> =
+                                args.into_iter().collect();
+                            if let Ok(hdr) = self.host.ensure_nominal_header(decl) {
+                                let field_words: Vec<u32> = self
+                                    .host
+                                    .fcu()
+                                    .map(|f| f.pool.extra_slice(hdr.fields).to_vec())
+                                    .unwrap_or_default();
+                                for w in field_words.chunks_exact(2) {
+                                    let raw_ft = TermId(w[1]);
+                                    let ft = match self.pool().view(raw_ft) {
+                                        TermData::Bound { index, .. } => arg_vec
+                                            .get(index as usize)
+                                            .copied()
+                                            .unwrap_or(raw_ft),
+                                        _ => raw_ft,
+                                    };
+                                    worklist.push(ft);
+                                }
+                            }
+                        }
+                    }
+                }
                 let max_synth = self.budget.max_synth_defs;
                 let result = self.staged_synth.stage_impl(
                     self.host.pool(),

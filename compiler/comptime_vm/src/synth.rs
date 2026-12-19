@@ -470,11 +470,29 @@ impl StagedSynthDefs {
             if m.name == SymId::EMPTY || !names.insert(m.name) {
                 return Ok(None);
             }
+            // Issue 0217: Bodyless declarations (including foreign-ABI / external `link_name`
+            // bindings) invoke unverified external machine code and MUST be marked `unsafe`.
+            if m.body_source.is_none() && !m.is_unsafe {
+                return Ok(None);
+            }
         }
         if let Some(tr_ty) = trait_ty {
             let Some(trait_decl) = extract_trait_decl(pool, fcu, tr_ty) else {
                 return Ok(None);
             };
+            // Issue 0216: Enforce trait-impl soundness invariants (unsafe trait gate, Copy/Drop/
+            // Linear mutual exclusion & structural Copy fields, Send/Sync structural safety,
+            // required trait method/assoc completeness, and method modifier parity).
+            if !self.validate_staged_trait_impl(
+                pool,
+                fcu,
+                target_ty,
+                trait_decl,
+                &assoc_bindings,
+                &methods,
+            ) {
+                return Ok(None);
+            }
             // Conflict against any prior staged trait impl for the same (trait, target).
             if self.impls.iter().any(|prior| {
                 prior.target_ty == target_ty
@@ -608,6 +626,367 @@ impl StagedSynthDefs {
             methods,
         });
         Ok(Some(staged_id))
+    }
+
+    fn validate_staged_trait_impl(
+        &self,
+        pool: &SemanticPool,
+        fcu: Option<&Fcu>,
+        target_ty: TermId,
+        trait_decl: DeclId,
+        assoc_bindings: &[(SymId, TermId)],
+        methods: &[StagedMethodDef],
+    ) -> bool {
+        // Every non-extern method in a trait impl must provide a body.
+        if methods
+            .iter()
+            .any(|m| m.body_source.is_none() && m.abi.is_none())
+        {
+            return false;
+        }
+
+        // Staged trait defined in the same unit: check required methods/assocs.
+        if is_staged_decl(trait_decl) {
+            if let Some(st) = self.lookup_trait(trait_decl) {
+                for tm in &st.methods {
+                    if tm.body_source.is_none() && !methods.iter().any(|m| m.name == tm.name) {
+                        return false;
+                    }
+                }
+                for ta in &st.assoc_items {
+                    if !assoc_bindings.iter().any(|(an, _)| *an == ta.name) {
+                        return false;
+                    }
+                }
+            }
+            return true;
+        }
+
+        let Some(fcu) = fcu else {
+            return true;
+        };
+        let Some(trait_meta) = fcu.decls.meta(trait_decl).copied() else {
+            return false;
+        };
+
+        // 1. Safe `meta.ImplBuilder.new_trait` cannot synthesize impls of `unsafe trait`s
+        //    (e.g. `Allocator`, `StackPool`, `Send`, `Sync`, or user `unsafe trait`s).
+        if trait_meta.flags.contains(DeclFlags::IS_UNSAFE) {
+            return false;
+        }
+
+        // 2. Structural `Send` / `Sync` safety (defense-in-depth even when not marked `IS_UNSAFE`).
+        let trait_path = fcu.cold_meta.decl_path(trait_decl);
+        let is_send_or_sync = matches!(
+            trait_path.as_deref(),
+            Some(
+                "std.Send"
+                    | "std.Sync"
+                    | "std.sync.marker.Send"
+                    | "std.sync.Send"
+                    | "std.sync.marker.Sync"
+                    | "std.sync.Sync"
+            )
+        );
+        if is_send_or_sync
+            && !self.target_fields_satisfy_marker_trait(pool, fcu, target_ty, trait_decl, 0)
+        {
+            return false;
+        }
+
+        // 3. `Copy` / `Drop` / `Linear` mutual exclusion and structural `Copy` field rules.
+        let copy_tr = fcu.protocols.copy_trait;
+        let drop_tr = fcu.protocols.drop_trait;
+        let linear_tr = fcu.protocols.linear_trait;
+        let clone_tr = fcu.protocols.clone_trait;
+
+        if copy_tr == Some(trait_decl) {
+            if let Some(dt) = drop_tr
+                && self.target_has_trait_impl(pool, fcu, target_ty, dt)
+            {
+                return false;
+            }
+            if let Some(lt) = linear_tr
+                && self.target_has_trait_impl(pool, fcu, target_ty, lt)
+            {
+                return false;
+            }
+            if !self.target_fields_satisfy_copy(pool, fcu, target_ty, trait_decl, drop_tr, linear_tr, 0)
+            {
+                return false;
+            }
+        } else if drop_tr == Some(trait_decl) {
+            let valid_drop_target = match pool.view(target_ty) {
+                TermData::Nominal { decl, .. } => {
+                    if is_staged_decl(decl) {
+                        self.lookup_nominal(decl).is_some()
+                    } else {
+                        fcu.decls.nominals.get(decl.0).is_some_and(|h| {
+                            matches!(
+                                h.kind,
+                                DeclKind::Struct
+                                    | DeclKind::SyntheticStruct
+                                    | DeclKind::Enum
+                                    | DeclKind::SyntheticEnum
+                                    | DeclKind::Newtype
+                            )
+                        })
+                    }
+                }
+                _ => false,
+            };
+            if !valid_drop_target {
+                return false;
+            }
+            if let Some(ct) = copy_tr
+                && self.target_has_trait_impl(pool, fcu, target_ty, ct)
+            {
+                return false;
+            }
+            if let Some(lt) = linear_tr
+                && self.target_has_trait_impl(pool, fcu, target_ty, lt)
+            {
+                return false;
+            }
+        } else if linear_tr == Some(trait_decl) {
+            for conflicting in [copy_tr, clone_tr, drop_tr].into_iter().flatten() {
+                if self.target_has_trait_impl(pool, fcu, target_ty, conflicting) {
+                    return false;
+                }
+            }
+        }
+
+        // 4. Required trait methods, associated items, and method modifier parity.
+        if let Some(th) = fcu.decls.traits.get(trait_decl.0) {
+            let trait_is_comptime_only = trait_meta.flags.contains(DeclFlags::IS_COMPTIME);
+            let members = fcu.pool.extra_slice(th.members);
+            let phases = fcu.pool.extra_slice(th.member_phases);
+            for (idx, &raw_member) in members.iter().enumerate() {
+                let member = DeclId(raw_member);
+                let phase = phases.get(idx).copied().unwrap_or(ImplPhase::Runtime as u32);
+                if !trait_is_comptime_only && phase == ImplPhase::Comptime as u32 {
+                    continue;
+                }
+                let Some(tm_meta) = fcu.decls.meta(member).copied() else {
+                    continue;
+                };
+                let required = is_required_trait_member(fcu, member, &tm_meta);
+                match tm_meta.kind {
+                    DeclKind::Function | DeclKind::Method => {
+                        let provided = methods.iter().find(|m| m.name == tm_meta.name);
+                        if required && provided.is_none() {
+                            return false;
+                        }
+                        if let Some(m) = provided {
+                            if tm_meta.flags.contains(DeclFlags::IS_PURE) && !m.is_pure {
+                                return false;
+                            }
+                            if m.is_unsafe != tm_meta.flags.contains(DeclFlags::IS_UNSAFE) {
+                                return false;
+                            }
+                        }
+                    }
+                    DeclKind::AssocType | DeclKind::AssocConst => {
+                        if required && !assoc_bindings.iter().any(|(an, _)| *an == tm_meta.name) {
+                            return false;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        true
+    }
+
+    fn target_has_trait_impl(
+        &self,
+        pool: &SemanticPool,
+        fcu: &Fcu,
+        target_ty: TermId,
+        trait_decl: DeclId,
+    ) -> bool {
+        if self.impls.iter().any(|prior| {
+            prior.target_ty == target_ty
+                && prior
+                    .trait_ty
+                    .and_then(|pt| extract_trait_decl(pool, Some(fcu), pt))
+                    == Some(trait_decl)
+        }) {
+            return true;
+        }
+        if fcu.type_satisfies_trait_impl(trait_decl, target_ty) {
+            return true;
+        }
+        if let Some(head) = type_head_of_committed_term(pool, target_ty) {
+            for imp_decl in fcu.hir.syntactic_impl_candidates(trait_decl, head) {
+                match fcu.decls.impls.get(imp_decl.0) {
+                    Some(hdr) => {
+                        if hdr.trait_decl == trait_decl
+                            && hdr.named_impl.is_none()
+                            && hdr.subject == target_ty
+                        {
+                            return true;
+                        }
+                    }
+                    // Candidate impl exists in HIR for this exact nominal head and has not been
+                    // elaborated yet — treat conservatively as present.
+                    None => return true,
+                }
+            }
+        }
+        false
+    }
+
+    fn collect_nominal_field_types(
+        &self,
+        pool: &SemanticPool,
+        fcu: &Fcu,
+        target_ty: TermId,
+    ) -> Option<(Vec<TermId>, Vec<TermId>)> {
+        let TermData::Nominal { decl, args } = pool.view(target_ty) else {
+            return None;
+        };
+        let arg_vec: Vec<TermId> = args.into_iter().collect();
+        if is_staged_decl(decl) {
+            let nom = self.lookup_nominal(decl)?;
+            let mut out = Vec::new();
+            for f in &nom.fields {
+                out.push(f.ty);
+            }
+            for v in &nom.variants {
+                for f in &v.fields {
+                    out.push(f.ty);
+                }
+            }
+            return Some((out, arg_vec));
+        }
+        let hdr = fcu.decls.nominals.get(decl.0)?;
+        let mut out = Vec::new();
+        match hdr.kind {
+            DeclKind::Struct | DeclKind::SyntheticStruct | DeclKind::Newtype | DeclKind::Union => {
+                let words = fcu.pool.extra_slice(hdr.fields);
+                for w in words.chunks_exact(2) {
+                    out.push(TermId(w[1]));
+                }
+            }
+            DeclKind::Enum | DeclKind::SyntheticEnum => {
+                let words = fcu.pool.extra_slice(hdr.variants);
+                if !words.is_empty() {
+                    let count = words[0] as usize;
+                    let mut cursor = 1usize;
+                    for _ in 0..count {
+                        if cursor + 3 > words.len() {
+                            break;
+                        }
+                        let field_count = words[cursor + 2] as usize;
+                        cursor += 3;
+                        for _ in 0..field_count {
+                            if cursor + 2 > words.len() {
+                                break;
+                            }
+                            out.push(TermId(words[cursor + 1]));
+                            cursor += 2;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        Some((out, arg_vec))
+    }
+
+    fn target_fields_satisfy_copy(
+        &self,
+        pool: &SemanticPool,
+        fcu: &Fcu,
+        target_ty: TermId,
+        copy_tr: DeclId,
+        drop_tr: Option<DeclId>,
+        linear_tr: Option<DeclId>,
+        depth: usize,
+    ) -> bool {
+        if depth > 16 {
+            return false;
+        }
+        let Some((fields, env)) = self.collect_nominal_field_types(pool, fcu, target_ty) else {
+            return true;
+        };
+        for raw_fty in fields {
+            let fty = match pool.view(raw_fty) {
+                TermData::Bound { index, .. } => env.get(index as usize).copied().unwrap_or(raw_fty),
+                _ => raw_fty,
+            };
+            if let Some(dt) = drop_tr
+                && self.target_has_trait_impl(pool, fcu, fty, dt)
+            {
+                return false;
+            }
+            if let Some(lt) = linear_tr
+                && self.target_has_trait_impl(pool, fcu, fty, lt)
+            {
+                return false;
+            }
+            let is_staged_nom = matches!(
+                pool.view(fty),
+                TermData::Nominal { decl, .. } if is_staged_decl(decl)
+            );
+            if is_staged_nom {
+                if !self.target_has_trait_impl(pool, fcu, fty, copy_tr)
+                    || !self.target_fields_satisfy_copy(
+                        pool,
+                        fcu,
+                        fty,
+                        copy_tr,
+                        drop_tr,
+                        linear_tr,
+                        depth + 1,
+                    )
+                {
+                    return false;
+                }
+            } else if !fcu.type_satisfies_trait_impl_with_env(copy_tr, fty, &env) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn target_fields_satisfy_marker_trait(
+        &self,
+        pool: &SemanticPool,
+        fcu: &Fcu,
+        target_ty: TermId,
+        marker_tr: DeclId,
+        depth: usize,
+    ) -> bool {
+        if depth > 16 {
+            return false;
+        }
+        let Some((fields, env)) = self.collect_nominal_field_types(pool, fcu, target_ty) else {
+            return true;
+        };
+        for raw_fty in fields {
+            let fty = match pool.view(raw_fty) {
+                TermData::Bound { index, .. } => env.get(index as usize).copied().unwrap_or(raw_fty),
+                _ => raw_fty,
+            };
+            if matches!(pool.view(fty), TermData::Pointer(_)) {
+                return false;
+            }
+            let is_staged_nom = matches!(
+                pool.view(fty),
+                TermData::Nominal { decl, .. } if is_staged_decl(decl)
+            );
+            if is_staged_nom {
+                if !self.target_fields_satisfy_marker_trait(pool, fcu, fty, marker_tr, depth + 1) {
+                    return false;
+                }
+            } else if !fcu.type_satisfies_trait_impl_with_env(marker_tr, fty, &env) {
+                return false;
+            }
+        }
+        true
     }
 
     #[inline]
@@ -949,6 +1328,11 @@ impl StagedSynthDefs {
         max_synth_defs: usize,
     ) -> VmResult<Option<DeclId>> {
         if method.name == SymId::EMPTY {
+            return Ok(None);
+        }
+        // Issue 0217: Bodyless declarations (including foreign-ABI / external `link_name`
+        // bindings) MUST be marked `unsafe`.
+        if method.body_source.is_none() && !method.is_unsafe {
             return Ok(None);
         }
         if self.functions.iter().any(|f| f.method.name == method.name) {
@@ -1449,9 +1833,10 @@ impl StagedSynthDefs {
                     .pool
                     .intern_term(tid, &TermKey::ComptimeFunction(sig_term));
             }
+            let eff_unsafe = m.is_unsafe || m.body_source.is_none();
             if m.is_pure {
                 sig_term = fcu.pool.intern_term(tid, &TermKey::PureFunction(sig_term));
-            } else if m.is_unsafe {
+            } else if eff_unsafe {
                 sig_term = fcu
                     .pool
                     .intern_term(tid, &TermKey::UnsafeFunction(sig_term));
@@ -1466,7 +1851,7 @@ impl StagedSynthDefs {
             if m.is_pure {
                 f_flags |= DeclFlags::IS_PURE;
             }
-            if m.is_unsafe {
+            if eff_unsafe {
                 f_flags |= DeclFlags::IS_UNSAFE;
             }
             if m.is_inline {
@@ -1530,7 +1915,7 @@ impl StagedSynthDefs {
                     result_guarantees: ExtraSlice::EMPTY,
                     defaults: ExtraSlice::EMPTY,
                     lexical_plan_id: 0,
-                    safety_level: if m.is_unsafe {
+                    safety_level: if eff_unsafe {
                         SafetyLevel::Unsafe
                     } else {
                         SafetyLevel::Safe
@@ -1872,9 +2257,10 @@ impl StagedSynthDefs {
                         .pool
                         .intern_term(tid, &TermKey::ComptimeFunction(sig_term));
                 }
+                let eff_unsafe = m.is_unsafe || m.body_source.is_none();
                 if m.is_pure {
                     sig_term = fcu.pool.intern_term(tid, &TermKey::PureFunction(sig_term));
-                } else if m.is_unsafe {
+                } else if eff_unsafe {
                     sig_term = fcu
                         .pool
                         .intern_term(tid, &TermKey::UnsafeFunction(sig_term));
@@ -1890,7 +2276,7 @@ impl StagedSynthDefs {
                 if m.is_pure {
                     m_flags |= DeclFlags::IS_PURE;
                 }
-                if m.is_unsafe {
+                if eff_unsafe {
                     m_flags |= DeclFlags::IS_UNSAFE;
                 }
                 if m.is_inline {
@@ -1977,7 +2363,7 @@ impl StagedSynthDefs {
                         fcu.pool.alloc_extra(tid, &default_indices)
                     },
                     lexical_plan_id: 0,
-                    safety_level: if m.is_unsafe {
+                    safety_level: if eff_unsafe {
                         SafetyLevel::Unsafe
                     } else {
                         SafetyLevel::Safe
@@ -2466,12 +2852,39 @@ fn hash_nominal_spec(
     StableDefHash128::from_u128(lo | (hi << 64))
 }
 
-fn extract_trait_decl(pool: &SemanticPool, fcu: Option<&Fcu>, ty: TermId) -> Option<DeclId> {
+fn is_required_trait_member(fcu: &Fcu, member: DeclId, meta: &DeclMeta) -> bool {
+    if !matches!(
+        meta.kind,
+        DeclKind::Function | DeclKind::Method | DeclKind::AssocType | DeclKind::AssocConst
+    ) {
+        return false;
+    }
+    let empty_body_hash: [u8; 16] = {
+        let digest = flurry_hash::Sha256::digest(b"fcu-src-body-v1:");
+        let mut out = [0u8; 16];
+        out.copy_from_slice(&digest[..16]);
+        out
+    };
+    if let Some(file_hir) = fcu.hir.file(meta.file)
+        && let Some(item) = file_hir.item(meta.hir_item)
+    {
+        return item.body_hash == empty_body_hash;
+    }
+    if let Some(fp) = fcu.deps.fingerprint(fcu::Dependee::SrcBodyHash(member)) {
+        return fp == u128::from_le_bytes(empty_body_hash);
+    }
+    !fcu.decls.synth_methods.read().contains_key(&member)
+}
+
+pub(crate) fn extract_trait_decl(pool: &SemanticPool, fcu: Option<&Fcu>, ty: TermId) -> Option<DeclId> {
     let decl = match pool.view(ty) {
         TermData::TraitObject { interface, .. } => interface,
         TermData::Nominal { decl, .. } | TermData::NormalForm { head: decl, .. } => decl,
         _ => return None,
     };
+    if is_staged_decl(decl) {
+        return Some(decl);
+    }
     if let Some(fcu) = fcu {
         if fcu
             .decls
@@ -2485,7 +2898,7 @@ fn extract_trait_decl(pool: &SemanticPool, fcu: Option<&Fcu>, ty: TermId) -> Opt
     Some(decl)
 }
 
-fn type_head_of_committed_term(pool: &SemanticPool, ty: TermId) -> Option<TypeHeadKey> {
+pub(crate) fn type_head_of_committed_term(pool: &SemanticPool, ty: TermId) -> Option<TypeHeadKey> {
     match pool.view(ty) {
         TermData::Nominal { decl, .. } if !is_staged_decl(decl) => Some(TypeHeadKey::nominal(decl)),
         TermData::NormalForm { head, .. } if !is_staged_decl(head) => {
