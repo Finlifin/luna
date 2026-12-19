@@ -20419,8 +20419,9 @@ fn check_local_carriers(
                 continue;
             };
             let domain = subst_term(pool, elab.tid(), pd.domain, 0, &args);
-            let TermData::Lift(expected) = pool.view(domain) else {
-                continue;
+            let expected = match pool.view(domain) {
+                TermData::Lift(inner) => inner,
+                _ => domain,
             };
             if !is_closed_concrete_term(pool, expected) || expected == TermId::ANY_TYPE {
                 continue;

@@ -5440,6 +5440,31 @@ pub(crate) fn resolve_decl_as_type_with_raw_args(
                                     arg,
                                     pd.domain,
                                 )?;
+                            } else if matches!(pool.view(arg), TermData::RuntimeGlobal(_)) {
+                                let domain = semantic_pool::subst_term(
+                                    pool,
+                                    tid,
+                                    pd.domain,
+                                    0,
+                                    &full_args[..i],
+                                );
+                                let pname = pd
+                                    .name
+                                    .get()
+                                    .map(|s| pool.sym_str(s).to_string())
+                                    .unwrap_or_else(|| format!("#{i}"));
+                                check_global_quote(exec, pt, arg, domain, &pname).map_err(
+                                    |msg| {
+                                        ElabError::Failed(pt.fcu.diags.emit(
+                                            pt.active_unit,
+                                            file,
+                                            app_span,
+                                            Severity::Error,
+                                            Some(2202),
+                                            msg,
+                                        ))
+                                    },
+                                )?;
                             }
                         }
                         if pd.sort == Sort::Runtime {
@@ -5706,37 +5731,40 @@ fn check_global_quote(
     name: &str,
 ) -> Result<(), String> {
     let pool = &pt.fcu.pool;
-    if let TermData::RuntimeGlobal(gid) = pool.view(value)
-        && let TermData::Lift(expected) = pool.view(domain)
-        && !is_any_domain(pool, expected)
-    {
-        let actual = match pt.fcu.runtime_origins.origin(gid) {
-            Some(fcu::GlobalRuntimeOrigin::ConstAddr { ty, .. }) => ty,
-            Some(fcu::GlobalRuntimeOrigin::StaticAddr(d)) => {
-                let ty = pt
-                    .ensure_decl_sig(d, exec)
-                    .map_err(|_| "cannot load static type")?
-                    .sig;
-                pool.intern_term(pt.tid, &TermKey::Pointer(ty))
-            }
-            Some(fcu::GlobalRuntimeOrigin::DefaultAllocator) => {
-                let d = pt
-                    .fcu
-                    .protocols
-                    .default_allocator_decl
-                    .ok_or("missing default allocator binding")?;
-                let ty = resolve_decl_as_type(exec, pt, d, &[])
-                    .map_err(|_| "cannot resolve default allocator type")?;
-                pool.intern_term(pt.tid, &TermKey::Pointer(ty))
-            }
-            None => return Err(format!("unknown runtime origin for `{name}`")),
+    if let TermData::RuntimeGlobal(gid) = pool.view(value) {
+        let expected = match pool.view(domain) {
+            TermData::Lift(inner) => inner,
+            _ => domain,
         };
-        if actual != expected {
-            let expected = crate::type_display::format_term(pt.fcu, expected);
-            let actual = crate::type_display::format_term(pt.fcu, actual);
-            return Err(format!(
-                "quoted argument `{name}` expects `{expected}`, found `{actual}`"
-            ));
+        if !is_any_domain(pool, expected) && !term_contains_symbolic(pool, expected, 0) {
+            let actual = match pt.fcu.runtime_origins.origin(gid) {
+                Some(fcu::GlobalRuntimeOrigin::ConstAddr { ty, .. }) => ty,
+                Some(fcu::GlobalRuntimeOrigin::StaticAddr(d)) => {
+                    let ty = pt
+                        .ensure_decl_sig(d, exec)
+                        .map_err(|_| "cannot load static type")?
+                        .sig;
+                    pool.intern_term(pt.tid, &TermKey::Pointer(ty))
+                }
+                Some(fcu::GlobalRuntimeOrigin::DefaultAllocator) => {
+                    let d = pt
+                        .fcu
+                        .protocols
+                        .default_allocator_decl
+                        .ok_or("missing default allocator binding")?;
+                    let ty = resolve_decl_as_type(exec, pt, d, &[])
+                        .map_err(|_| "cannot resolve default allocator type")?;
+                    pool.intern_term(pt.tid, &TermKey::Pointer(ty))
+                }
+                None => return Err(format!("unknown runtime origin for `{name}`")),
+            };
+            if actual != expected {
+                let expected = crate::type_display::format_term(pt.fcu, expected);
+                let actual = crate::type_display::format_term(pt.fcu, actual);
+                return Err(format!(
+                    "quoted argument `{name}` expects `{expected}`, found `{actual}`"
+                ));
+            }
         }
     }
     Ok(())

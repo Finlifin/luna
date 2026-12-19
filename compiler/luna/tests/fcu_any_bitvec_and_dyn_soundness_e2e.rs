@@ -4147,3 +4147,85 @@ fn main() -> i32 {
         );
     }
 }
+
+#[test]
+fn issue_0424_quote_parameter_domain_enforced_with_or_without_lift() {
+    // 1. Non-`lift` nominal `quote owner: *u32` rejects `*u16` with `E2202`.
+    assert_check_rejects(
+        "issue_0424_non_lift_quote_mismatch",
+        r#"
+fn inspect(p: *u32) -> u32 { 1u32 }
+struct Slot where quote owner: *u32 { index: u32 }
+impl Slot<owner> where quote owner: *u32 {
+    fn inspect_owner(*self) -> u32 { inspect(owner) }
+}
+fn main() -> u32 {
+    var value = 7u16;
+    let slot = Slot<value.ref> { index: 0u32 };
+    slot.inspect_owner()
+}
+"#,
+        &["E2202", "*u32", "*u16"],
+    );
+
+    // 2. `lift` nominal `quote owner: lift *u32` also rejects `*u16` with `E2202`.
+    assert_check_rejects(
+        "issue_0424_lift_quote_mismatch",
+        r#"
+fn inspect(p: *u32) -> u32 { 1u32 }
+struct Slot where quote owner: lift *u32 { index: u32 }
+impl Slot<owner> where quote owner: lift *u32 {
+    fn inspect_owner(*self) -> u32 { inspect(owner) }
+}
+fn main() -> u32 {
+    var value = 7u16;
+    let slot = Slot<value.ref> { index: 0u32 };
+    slot.inspect_owner()
+}
+"#,
+        &["E2202", "*u32", "*u16"],
+    );
+
+    // 3. Global `static` address supplied to non-`lift` `quote owner: *u32` also rejects `*u16`.
+    assert_check_rejects(
+        "issue_0424_global_non_lift_quote_mismatch",
+        r#"
+static BAD: u16 = 7u16;
+const BAD_PTR: *u16 = BAD.ref;
+struct Slot where quote owner: *u32 { index: u32 }
+fn main() -> i32 {
+    let _slot: Slot<BAD_PTR> = Slot<BAD_PTR> { index: 0u32 };
+    0i32
+}
+"#,
+        &["E2202", "*u32", "*u16"],
+    );
+
+    // 4. Matching `*u32` succeeds for both non-`lift` and `lift` quote parameters at O0 and O2.
+    let valid_src = r#"
+fn inspect(p: *u32) -> u32 { p.* }
+
+struct PlainSlot where quote owner: *u32 { index: u32 }
+impl PlainSlot<owner> where quote owner: *u32 {
+    fn inspect_owner(*self) -> u32 { inspect(owner) + self.index.* }
+}
+
+struct LiftSlot where quote owner: lift *u32 { index: u32 }
+impl LiftSlot<owner> where quote owner: lift *u32 {
+    fn inspect_owner(*self) -> u32 { inspect(owner) + self.index.* }
+}
+
+pub fn main() -> i32 {
+    var value = 20u32;
+    let s1 = PlainSlot<value.ref> { index: 1u32 };
+    let s2 = LiftSlot<value.ref> { index: 1u32 };
+    if (s1.inspect_owner() + s2.inspect_owner()) == 42u32 { 42i32 } else { 1i32 }
+}
+"#;
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        assert_eq!(
+            build_and_run_opt("issue_0424_quote_domain_valid", valid_src, opt),
+            42
+        );
+    }
+}
