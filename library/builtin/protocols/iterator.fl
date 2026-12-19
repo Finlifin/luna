@@ -96,7 +96,9 @@ pub trait Iterator {
         }
     }
 
-    inline fn map(self, f: %c fn(Item) -> U) -> MapIterator<Self, U, c> where U, c: IterationType.vars.Closure {
+    inline fn map(self, f: %c fn(Item) -> U) -> MapIterator<Self, U, c>
+    where U, c: IterationType.vars.Closure, requires repeatable(f)
+    {
         MapIterator<Self, U, c> { iter: self, f: f }
     }
 
@@ -107,35 +109,51 @@ pub trait Iterator {
         IntersperseIterator<Self, Item> { iter: self, separator: separator }
     }
 
-    inline fn intersperse_with(self, make: %c fn() -> Item) -> IntersperseWithIterator<Self, c> where c: IterationType.vars.Closure {
+    inline fn intersperse_with(self, make: %c fn() -> Item) -> IntersperseWithIterator<Self, c>
+    where c: IterationType.vars.Closure, requires repeatable(make)
+    {
         IntersperseWithIterator<Self, c> { iter: self, make: make }
     }
 
-    inline fn filter(self, pred: %c pure fn(*Item) -> bool) -> FilterIterator<Self, c> where c: IterationType.vars.Closure {
+    inline fn filter(self, pred: %c pure fn(*Item) -> bool) -> FilterIterator<Self, c>
+    where c: IterationType.vars.Closure, requires repeatable(pred), requires nonescaping_args(pred)
+    {
         FilterIterator<Self, c> { iter: self, pred: pred }
     }
 
-    inline fn filter_map(self, f: %c fn(Item) -> ?U) -> FilterMapIterator<Self, U, c> where U, c: IterationType.vars.Closure {
+    inline fn filter_map(self, f: %c fn(Item) -> ?U) -> FilterMapIterator<Self, U, c>
+    where U, c: IterationType.vars.Closure, requires repeatable(f)
+    {
         FilterMapIterator<Self, U, c> { iter: self, f: f }
     }
 
-    inline fn map_while(self, f: %c fn(Item) -> ?U) -> MapWhileIterator<Self, U, c> where U, c: IterationType.vars.Closure {
+    inline fn map_while(self, f: %c fn(Item) -> ?U) -> MapWhileIterator<Self, U, c>
+    where U, c: IterationType.vars.Closure, requires repeatable(f)
+    {
         MapWhileIterator<Self, U, c> { iter: self, f: f }
     }
 
-    inline fn scan(self, initial: A, f: %c fn(*A, Item) -> ?U) -> ScanIterator<Self, A, U, c> where A, U, c: IterationType.vars.Closure {
+    inline fn scan(self, initial: A, f: %c fn(*A, Item) -> ?U) -> ScanIterator<Self, A, U, c>
+    where A, U, c: IterationType.vars.Closure, requires repeatable(f), requires nonescaping_args(f)
+    {
         ScanIterator<Self, A, U, c> { iter: self, state: initial, f: f }
     }
 
-    inline fn inspect(self, f: %c fn(*Item)) -> InspectIterator<Self, c> where c: IterationType.vars.Closure {
+    inline fn inspect(self, f: %c fn(*Item)) -> InspectIterator<Self, c>
+    where c: IterationType.vars.Closure, requires repeatable(f), requires nonescaping_args(f)
+    {
         InspectIterator<Self, c> { iter: self, f: f }
     }
 
-    inline fn take_while(self, pred: %c fn(*Item) -> bool) -> TakeWhileIterator<Self, c> where c: IterationType.vars.Closure {
+    inline fn take_while(self, pred: %c fn(*Item) -> bool) -> TakeWhileIterator<Self, c>
+    where c: IterationType.vars.Closure, requires repeatable(pred), requires nonescaping_args(pred)
+    {
         TakeWhileIterator<Self, c> { iter: self, pred: pred }
     }
 
-    inline fn skip_while(self, pred: %c fn(*Item) -> bool) -> SkipWhileIterator<Self, c> where c: IterationType.vars.Closure {
+    inline fn skip_while(self, pred: %c fn(*Item) -> bool) -> SkipWhileIterator<Self, c>
+    where c: IterationType.vars.Closure, requires repeatable(pred), requires nonescaping_args(pred)
+    {
         SkipWhileIterator<Self, c> { iter: self, pred: pred }
     }
 
@@ -155,7 +173,9 @@ pub trait Iterator {
         StepByIterator<Self> { iter: self, step: step }
     }
 
-    inline fn flat_map(self, f: %c fn(Item) -> J) -> FlatMapIterator<Self, J, c> where J :- Iterator, c: IterationType.vars.Closure {
+    inline fn flat_map(self, f: %c fn(Item) -> J) -> FlatMapIterator<Self, J, c>
+    where J :- Iterator, c: IterationType.vars.Closure, requires repeatable(f)
+    {
         FlatMapIterator<Self, J, c> { iter: self, f: f }
     }
 
@@ -1266,7 +1286,7 @@ pub fn repeat(value: T) -> RepeatIter<T> where T :- Clone {
 }
 
 pub struct RepeatWithIter where T, c: IterationType.vars.Closure {
-    make: %c fn() -> T,
+    make: refines { repeatable(itself) } (%c fn() -> T),
 }
 
 impl Iterator for RepeatWithIter<T, c> where T, c: IterationType.vars.Closure {
@@ -1282,16 +1302,18 @@ impl Iterator for RepeatWithIter<T, c> where T, c: IterationType.vars.Closure {
 
 impl StepIterator for RepeatWithIter<T, c> where T, c: IterationType.vars.Closure {
     fn next(*self) -> ?T {
-        let f = unsafe { raw.read<%c fn() -> T>(self.make) }
+        let f = unsafe { raw.read(self.make) }
         let res = f();
-        unsafe { raw.write<%c fn() -> T>(self.make, f) }
+        unsafe { raw.write(self.make, f) }
         res
     }
 }
 
 impl FusedIterator for RepeatWithIter<T, c> where T, c: IterationType.vars.Closure {}
 
-pub fn repeat_with(f: %c fn() -> T) -> RepeatWithIter<T, c> where T, c: IterationType.vars.Closure {
+pub fn repeat_with(f: %c fn() -> T) -> RepeatWithIter<T, c>
+where T, c: IterationType.vars.Closure, requires repeatable(f)
+{
     RepeatWithIter<T, c> { make: f }
 }
 
@@ -1388,7 +1410,7 @@ pub fn repeat_n(value: T, count: IterationIndex) -> RepeatNIter<T> where T :- Cl
 
 pub struct SuccessorsIter where T, c: IterationType.vars.Closure {
     next_item: ?T,
-    step: %c fn(*T) -> ?T,
+    step: refines { repeatable(itself) and nonescaping_args(itself) } (%c fn(*T) -> ?T),
 }
 
 impl Iterator for SuccessorsIter<T, c> where T, c: IterationType.vars.Closure {
@@ -1419,9 +1441,9 @@ impl StepIterator for SuccessorsIter<T, c> where T, c: IterationType.vars.Closur
         let cur = unsafe { raw.replace(self.next_item, null) }
         cur match {
             val? => {
-                let step = unsafe { raw.read<%c fn(*T) -> ?T>(self.step) }
+                let step = unsafe { raw.read(self.step) }
                 let following = step(val.ref);
-                unsafe { raw.write<%c fn(*T) -> ?T>(self.step, step) }
+                unsafe { raw.write(self.step, step) }
                 unsafe { raw.write(self.next_item, following) }
                 val
             },
@@ -1432,12 +1454,14 @@ impl StepIterator for SuccessorsIter<T, c> where T, c: IterationType.vars.Closur
 
 impl FusedIterator for SuccessorsIter<T, c> where T, c: IterationType.vars.Closure {}
 
-pub fn successors(first: ?T, succ: %c fn(*T) -> ?T) -> SuccessorsIter<T, c> where T, c: IterationType.vars.Closure {
+pub fn successors(first: ?T, succ: %c fn(*T) -> ?T) -> SuccessorsIter<T, c>
+where T, c: IterationType.vars.Closure, requires repeatable(succ), requires nonescaping_args(succ)
+{
     SuccessorsIter<T, c> { next_item: first, step: succ }
 }
 
 pub struct FromFnIter where T, c: IterationType.vars.Closure {
-    make: %c fn() -> ?T,
+    make: refines { repeatable(itself) } (%c fn() -> ?T),
 }
 
 impl Iterator for FromFnIter<T, c> where T, c: IterationType.vars.Closure {
@@ -1459,14 +1483,16 @@ impl Iterator for FromFnIter<T, c> where T, c: IterationType.vars.Closure {
 
 impl StepIterator for FromFnIter<T, c> where T, c: IterationType.vars.Closure {
     fn next(*self) -> ?T {
-        let f = unsafe { raw.read<%c fn() -> ?T>(self.make) }
+        let f = unsafe { raw.read(self.make) }
         let res = f();
-        unsafe { raw.write<%c fn() -> ?T>(self.make, f) }
+        unsafe { raw.write(self.make, f) }
         res
     }
 }
 
-pub fn from_fn(f: %c fn() -> ?T) -> FromFnIter<T, c> where T, c: IterationType.vars.Closure {
+pub fn from_fn(f: %c fn() -> ?T) -> FromFnIter<T, c>
+where T, c: IterationType.vars.Closure, requires repeatable(f)
+{
     FromFnIter<T, c> { make: f }
 }
 
@@ -1529,7 +1555,7 @@ where
 
 pub struct TakeWhileIterator where I :- Iterator, c: IterationType.vars.Closure {
     iter: I,
-    pred: %c fn(*I.Item) -> bool,
+    pred: refines { repeatable(itself) and nonescaping_args(itself) } (%c fn(*I.Item) -> bool),
 }
 
 impl Iterator for TakeWhileIterator<I, c> where I :- Iterator, c: IterationType.vars.Closure {
@@ -1555,7 +1581,7 @@ where
     c: IterationType.vars.Closure,
 {
     iter: I,
-    f: %c fn(I.Item) -> J,
+    f: refines { repeatable(itself) } (%c fn(I.Item) -> J),
 }
 
 impl Iterator for FlatMapIterator<I, J, c>
@@ -1598,7 +1624,7 @@ where
 
 pub struct MapIterator where I :- Iterator, U, c: IterationType.vars.Closure {
     iter: I,
-    f: %c fn(I.Item) -> U,
+    f: refines { repeatable(itself) } (%c fn(I.Item) -> U),
 }
 
 impl Iterator for MapIterator<I, U, c> where I :- Iterator, U, c: IterationType.vars.Closure {
@@ -1616,9 +1642,9 @@ impl StepIterator for MapIterator<I, U, c> where I :- StepIterator, U, c: Iterat
     fn next(*self) -> ?U {
         self.iter.as(StepIterator).next() match {
             val? => {
-                let f = unsafe { raw.read<%c fn(I.Item) -> U>(self.f) }
+                let f = unsafe { raw.read(self.f) }
                 let out = f(val);
-                unsafe { raw.write<%c fn(I.Item) -> U>(self.f, f) }
+                unsafe { raw.write(self.f, f) }
                 out
             },
             null => null,
@@ -1634,9 +1660,9 @@ impl DoubleEndedIterator for MapIterator<I, U, c> where I :- DoubleEndedIterator
     fn next_back(*self) -> ?U {
         self.iter.as(DoubleEndedIterator).next_back() match {
             val? => {
-                let f = unsafe { raw.read<%c fn(I.Item) -> U>(self.f) }
+                let f = unsafe { raw.read(self.f) }
                 let out = f(val);
-                unsafe { raw.write<%c fn(I.Item) -> U>(self.f, f) }
+                unsafe { raw.write(self.f, f) }
                 out
             },
             null => null,
@@ -1654,7 +1680,7 @@ impl FusedIterator for MapIterator<I, U, c> where I :- FusedIterator, U, c: Iter
 
 pub struct FilterIterator where I :- Iterator, c: IterationType.vars.Closure {
     iter: I,
-    pred: %c pure fn(*I.Item) -> bool,
+    pred: refines { repeatable(itself) and nonescaping_args(itself) } (%c pure fn(*I.Item) -> bool),
 }
 
 impl Iterator for FilterIterator<I, c> where I :- Iterator, c: IterationType.vars.Closure {
@@ -1683,9 +1709,9 @@ impl StepIterator for FilterIterator<I, c> where I :- StepIterator, c: Iteration
         while searching {
             self.iter.as(StepIterator).next() match {
                 val? => {
-                    let pred = unsafe { raw.read<%c pure fn(*I.Item) -> bool>(self.pred) }
+                    let pred = unsafe { raw.read(self.pred) }
                     let keep = pred(val.ref);
-                    unsafe { raw.write<%c pure fn(*I.Item) -> bool>(self.pred, pred) }
+                    unsafe { raw.write(self.pred, pred) }
                     if keep {
                         return val;
                     }
@@ -1705,9 +1731,9 @@ impl DoubleEndedIterator for FilterIterator<I, c> where I :- DoubleEndedIterator
         while searching {
             self.iter.as(DoubleEndedIterator).next_back() match {
                 val? => {
-                    let pred = unsafe { raw.read<%c pure fn(*I.Item) -> bool>(self.pred) }
+                    let pred = unsafe { raw.read(self.pred) }
                     let keep = pred(val.ref);
-                    unsafe { raw.write<%c pure fn(*I.Item) -> bool>(self.pred, pred) }
+                    unsafe { raw.write(self.pred, pred) }
                     if keep {
                         return val;
                     }
@@ -1725,7 +1751,7 @@ impl FusedIterator for FilterIterator<I, c> where I :- FusedIterator, c: Iterati
 
 pub struct FilterMapIterator where I :- Iterator, U, c: IterationType.vars.Closure {
     iter: I,
-    f: %c fn(I.Item) -> ?U,
+    f: refines { repeatable(itself) } (%c fn(I.Item) -> ?U),
 }
 
 impl Iterator for FilterMapIterator<I, U, c> where I :- Iterator, U, c: IterationType.vars.Closure {
@@ -1751,9 +1777,9 @@ impl StepIterator for FilterMapIterator<I, U, c> where I :- StepIterator, U, c: 
         while searching {
             self.iter.as(StepIterator).next() match {
                 val? => {
-                    let f = unsafe { raw.read<%c fn(I.Item) -> ?U>(self.f) }
+                    let f = unsafe { raw.read(self.f) }
                     let mapped = f(val);
-                    unsafe { raw.write<%c fn(I.Item) -> ?U>(self.f, f) }
+                    unsafe { raw.write(self.f, f) }
                     mapped match {
                         out? => return out,
                         null => {},
@@ -1770,7 +1796,7 @@ impl StepIterator for FilterMapIterator<I, U, c> where I :- StepIterator, U, c: 
 
 pub struct InspectIterator where I :- Iterator, c: IterationType.vars.Closure {
     iter: I,
-    f: %c fn(*I.Item),
+    f: refines { repeatable(itself) and nonescaping_args(itself) } (%c fn(*I.Item)),
 }
 
 impl Iterator for InspectIterator<I, c> where I :- Iterator, c: IterationType.vars.Closure {
@@ -1789,7 +1815,7 @@ impl Iterator for InspectIterator<I, c> where I :- Iterator, c: IterationType.va
 
 pub struct SkipWhileIterator where I :- Iterator, c: IterationType.vars.Closure {
     iter: I,
-    pred: %c fn(*I.Item) -> bool,
+    pred: refines { repeatable(itself) and nonescaping_args(itself) } (%c fn(*I.Item) -> bool),
 }
 
 impl Iterator for SkipWhileIterator<I, c> where I :- Iterator, c: IterationType.vars.Closure {
@@ -1934,7 +1960,7 @@ where
 
 pub struct IntersperseWithIterator where I :- Iterator, c: IterationType.vars.Closure {
     iter: I,
-    make: %c fn() -> I.Item,
+    make: refines { repeatable(itself) } (%c fn() -> I.Item),
 }
 
 impl Iterator for IntersperseWithIterator<I, c> where I :- Iterator, c: IterationType.vars.Closure {
@@ -1958,7 +1984,7 @@ impl Iterator for IntersperseWithIterator<I, c> where I :- Iterator, c: Iteratio
 
 pub struct MapWhileIterator where I :- Iterator, U, c: IterationType.vars.Closure {
     iter: I,
-    f: %c fn(I.Item) -> ?U,
+    f: refines { repeatable(itself) } (%c fn(I.Item) -> ?U),
 }
 
 impl Iterator for MapWhileIterator<I, U, c> where I :- Iterator, U, c: IterationType.vars.Closure {
@@ -1983,7 +2009,7 @@ impl Iterator for MapWhileIterator<I, U, c> where I :- Iterator, U, c: Iteration
 pub struct ScanIterator where I :- Iterator, A, U, c: IterationType.vars.Closure {
     iter: I,
     state: A,
-    f: %c fn(*A, I.Item) -> ?U,
+    f: refines { repeatable(itself) and nonescaping_args(itself) } (%c fn(*A, I.Item) -> ?U),
 }
 
 impl Iterator for ScanIterator<I, A, U, c> where I :- Iterator, A, U, c: IterationType.vars.Closure {
@@ -2483,7 +2509,9 @@ where
     T,
     requires I.Item == T,
 {
-    pub fn peek_with(*self, f: %c fn(*T) -> R) -> ?R where R, c: IterationType.vars.Closure {
+    pub fn peek_with(*self, f: %c fn(*T) -> R) -> ?R
+    where R, c: IterationType.vars.Closure, requires nonescaping_args(f)
+    {
         let cur = unsafe { raw.replace(self.peeked, null) }
         let inner: ?T = cur match {
             stored? => stored,

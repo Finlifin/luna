@@ -1,0 +1,12 @@
+use std.prelude.*;
+
+pub fn main() -> i32 {
+    var repeated = builtin.repeat_with(|| -> i32 { 10i32 });
+    let first = repeated.next().unwrap();
+    let second = repeated.next().unwrap();
+    var generated = builtin.from_fn(|| -> ?i32 { 5i32 });
+    let third = generated.next().unwrap();
+    let fourth = generated.next().unwrap();
+    var steps = builtin.successors(5i32, |n: *i32| -> ?i32 { n.* + 2i32 });
+    first + second + third + fourth + steps.next().unwrap() + steps.next().unwrap()
+}

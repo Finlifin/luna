@@ -1,0 +1,13 @@
+struct Ticket {
+    number: i32,
+}
+
+fn consume(t: Ticket) -> i32 {
+    t.number
+}
+
+pub fn main() -> i32 {
+    let t = Ticket { number: 42i32 }
+    var it = builtin.repeat_with(|| consume(t));
+    it.next().unwrap()
+}
